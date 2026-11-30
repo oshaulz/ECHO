@@ -1,0 +1,227 @@
+#pragma once
+
+#include "core/grid.hpp"
+#include "core/reference_state.hpp"
+#include "core/surface_state.hpp"
+#include "core/types.hpp"
+
+namespace echo {
+
+// Batched 4D ensemble-first prognostic state (all fields reside permanently on device).
+// Index order: (ens, k, j, i) with LayoutRight so i is contiguous (100% CUDA warp coalesced
+// and 100% CPU SIMD vectorized for both horizontal stencils and vertical column solvers).
+struct State {
+    int n_ens = 1;
+    int nz = 0;
+    int ny_tot = 0;
+    int nx_tot = 0;
+
+    // Staggered C-grid velocities [m s^-1]
+    View4D<Real> u;        // (n_ens, nz,     ny_tot,     nx_tot + 1)
+    View4D<Real> v;        // (n_ens, nz,     ny_tot + 1, nx_tot)
+    View4D<Real> w;        // (n_ens, nz + 1, ny_tot,     nx_tot)
+
+    // Perturbation thermodynamics
+    View4D<Real> theta_p;  // (n_ens, nz, ny_tot, nx_tot) dry potential temp perturbation [K]
+    View4D<Real> pi_p;     // (n_ens, nz, ny_tot, nx_tot) Exner pressure perturbation
+
+    // P3 Microphysics prognostic fields (Morrison & Milbrandt 2015 single ice category + 2M cloud & rain)
+    View4D<Real> qv;       // Water vapor mixing ratio [kg kg^-1]
+    View4D<Real> qc;       // Cloud liquid water mixing ratio [kg kg^-1]
+    View4D<Real> nc;       // Cloud droplet number concentration [kg^-1] (Twomey 2-moment cloud)
+    View4D<Real> qr;       // Rain mass mixing ratio [kg kg^-1]
+    View4D<Real> nr;       // Rain number concentration [kg^-1]
+    View4D<Real> qi;       // P3 total ice mass mixing ratio [kg kg^-1]
+    View4D<Real> qir;      // P3 rime ice mass mixing ratio [kg kg^-1]
+    View4D<Real> bir;      // P3 rime ice volume mixing ratio [m^3 kg^-1]
+    View4D<Real> ni;       // P3 total ice number concentration [kg^-1]
+
+    // Subgrid turbulence & diagnostic eddy viscosity (kh computed inline from km / local PBL column)
+    View4D<Real> tke;      // Subgrid TKE [m^2 s^-2]
+    View4D<Real> km;       // Eddy viscosity [m^2 s^-1]
+
+    // Cached 3D radiative heating rate d(theta)/dt [K s^-1] (updated every rad_dt; BF16-capable)
+    View4D<StorageReal> rad_dth_dt;
+
+    // 2D Surface accumulated precipitation (n_ens, ny_tot, nx_tot)
+    View3D<Real> precip_rain;  // Accumulated liquid rain [mm]
+    View3D<Real> precip_ice;   // Accumulated frozen precipitation [mm liquid eq.]
+
+    // Preallocated sparse active-column worklist for warp-coherent P3 microphysics (n_ens * ny * nx)
+    View1D<int> p3_active_flags;
+    View1D<int64_t> p3_active_cols;
+
+    // Surface, lake/ice, 4-layer soil/snow, and 2m/10m diagnostics
+    SurfaceState sfc;
+
+    // Optional time-varying lateral boundary target (RDPS / RAP / RRFS)
+    LBCState lbc;
+
+    double sim_time_s = 0.0;   // Elapsed simulation time [s]
+
+    State() = default;
+
+    explicit State(const GridConfig& cfg)
+        : n_ens(cfg.n_ens), nz(cfg.nz), ny_tot(cfg.ny_tot()), nx_tot(cfg.nx_tot()),
+          sfc(cfg), lbc(cfg) {
+        u       = View4D<Real>("state.u", n_ens, nz, ny_tot, nx_tot + 1);
+        v       = View4D<Real>("state.v", n_ens, nz, ny_tot + 1, nx_tot);
+        w       = View4D<Real>("state.w", n_ens, nz + 1, ny_tot, nx_tot);
+        theta_p = View4D<Real>("state.theta_p", n_ens, nz, ny_tot, nx_tot);
+        pi_p    = View4D<Real>("state.pi_p", n_ens, nz, ny_tot, nx_tot);
+
+        qv  = View4D<Real>("state.qv", n_ens, nz, ny_tot, nx_tot);
+        qc  = View4D<Real>("state.qc", n_ens, nz, ny_tot, nx_tot);
+        nc  = View4D<Real>("state.nc", n_ens, nz, ny_tot, nx_tot);
+        qr  = View4D<Real>("state.qr", n_ens, nz, ny_tot, nx_tot);
+        nr  = View4D<Real>("state.nr", n_ens, nz, ny_tot, nx_tot);
+        qi  = View4D<Real>("state.qi", n_ens, nz, ny_tot, nx_tot);
+        qir = View4D<Real>("state.qir", n_ens, nz, ny_tot, nx_tot);
+        bir = View4D<Real>("state.bir", n_ens, nz, ny_tot, nx_tot);
+        ni  = View4D<Real>("state.ni", n_ens, nz, ny_tot, nx_tot);
+
+        tke = View4D<Real>("state.tke", n_ens, nz, ny_tot, nx_tot);
+        km  = View4D<Real>("state.km", n_ens, nz, ny_tot, nx_tot);
+        rad_dth_dt = View4D<StorageReal>("state.rad_dth_dt", n_ens, nz, ny_tot, nx_tot);
+
+        precip_rain = View3D<Real>("state.precip_rain", n_ens, ny_tot, nx_tot);
+        precip_ice  = View3D<Real>("state.precip_ice", n_ens, ny_tot, nx_tot);
+
+        const int64_t n_cols = static_cast<int64_t>(n_ens) * cfg.ny * cfg.nx;
+        p3_active_flags = View1D<int>("state.p3_flags", n_cols);
+        p3_active_cols  = View1D<int64_t>("state.p3_active", n_cols);
+
+        zero();
+    }
+
+    void zero() {
+        sim_time_s = 0.0;
+        Kokkos::deep_copy(u, Real(0.0));
+        Kokkos::deep_copy(v, Real(0.0));
+        Kokkos::deep_copy(w, Real(0.0));
+        Kokkos::deep_copy(theta_p, Real(0.0));
+        Kokkos::deep_copy(pi_p, Real(0.0));
+        Kokkos::deep_copy(qv, Real(0.0));
+        Kokkos::deep_copy(qc, Real(0.0));
+        Kokkos::deep_copy(nc, Real(0.0));
+        Kokkos::deep_copy(qr, Real(0.0));
+        Kokkos::deep_copy(nr, Real(0.0));
+        Kokkos::deep_copy(qi, Real(0.0));
+        Kokkos::deep_copy(qir, Real(0.0));
+        Kokkos::deep_copy(bir, Real(0.0));
+        Kokkos::deep_copy(ni, Real(0.0));
+        Kokkos::deep_copy(tke, Real(0.05));
+        Kokkos::deep_copy(km, Real(0.0));
+        Kokkos::deep_copy(rad_dth_dt, StorageReal(0.0f));
+        Kokkos::deep_copy(precip_rain, Real(0.0));
+        Kokkos::deep_copy(precip_ice, Real(0.0));
+    }
+
+    // Initialize qv across all ensemble members from ReferenceState::qv_bar
+    void init_moisture_from_ref(const ReferenceState& ref) {
+        auto v_qv = qv;
+        auto v_qvb = ref.qv_bar;
+        Kokkos::parallel_for(
+            "state.init_qv",
+            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {n_ens, nz, ny_tot, nx_tot}),
+            KOKKOS_LAMBDA(int e, int k, int j, int i) { v_qv(e, k, j, i) = v_qvb(k, j, i); });
+    }
+
+    // Approximate device memory footprint in megabytes
+    double memory_mb() const {
+        const double b_real = static_cast<double>(sizeof(Real));
+        const double b_stor = static_cast<double>(sizeof(StorageReal));
+        double total = 0.0;
+        total += static_cast<double>(u.size()) * b_real;
+        total += static_cast<double>(v.size()) * b_real;
+        total += static_cast<double>(w.size()) * b_real;
+        total += 13.0 * static_cast<double>(theta_p.size()) * b_real;
+        total += static_cast<double>(rad_dth_dt.size()) * b_stor;
+        total += 2.0 * static_cast<double>(precip_rain.size()) * b_real;
+        return total / (1024.0 * 1024.0);
+    }
+};
+
+// Reusable RK3 tendencies, pre-factored static HEVI LU tables, and acoustic scratch buffers
+// (allocated once at startup; zero per-step malloc and 14 fewer 4D hydrometeor buffers via Stage-3 fusion!)
+struct DycoreWorkspace {
+    // Saved time-level n state for Wicker-Skamarock RK3 (dynamics + buoyancy-coupled qv only)
+    View4D<Real> u_n, v_n, w_n, theta_n, pi_n, qv_n;
+
+    // Slow tendencies R_* computed at RK3 star state (BF16-capable StorageReal halves tendency VRAM & BW!)
+    View4D<StorageReal> ru, rv, rw, rtheta, rpi, rqv;
+
+    // Reusable 1-field scratch for Stage-3-only fused hydrometeor advection (replaces 14 4D arrays!)
+    View4D<Real> hydro_tmp;
+
+    // Acoustic scratch: contravariant vertical velocity Omega and divergence-damped pi_dag
+    View4D<Real> omega;
+    View4D<Real> pi_dag;
+
+    // Upper-lid Klemp implicit Rayleigh damping coefficient gamma_ray(k, j, i) [s^-1]
+    View3D<Real> rayleigh_gamma;
+
+    // Lateral Davies relaxation weights (ny_tot, nx_tot) in [0, 1]
+    View2D<Real> davies_weight;
+
+    // Pre-factored static HEVI tridiagonal LU tables (shared across all ensemble members in L2!)
+    // Eliminates all inner-loop divisions, rho*thv*jac recomputations, and 6 KB/thread CUDA stack spills.
+    double hevi_cached_dtau = -1.0;
+    View3D<SolverReal> hevi_M;       // (nz + 1, ny_tot, nx_tot) face mass weight (rho_bar * thv_bar)
+    View3D<SolverReal> hevi_A;       // (nz,     ny_tot, nx_tot) cp * thv_w / dz_w
+    View3D<SolverReal> hevi_B;       // (nz,     ny_tot, nx_tot) (Rd/cv) * pi_bar / (rho_bar * thv_bar * dz_s)
+    View3D<SolverReal> hevi_a;       // (nz,     ny_tot, nx_tot) lower tridiagonal subdiagonal a_k
+    View3D<SolverReal> hevi_cp;      // (nz,     ny_tot, nx_tot) pre-factored Thomas c'_k
+    View3D<SolverReal> hevi_inv_den; // (nz,     ny_tot, nx_tot) pre-factored Thomas 1 / (b_k - a_k * c'_{k-1})
+    View3D<SolverReal> hevi_c_top;   // (nz,     ny_tot, nx_tot) c_{nz-1} for upper boundary (0 when w_top=0)
+    View3D<Real> rthj_e;             // (nz, ny_tot, nx_tot) face ratio (rthj)_{i+1/2} / (rthj)_i
+    View3D<Real> rthj_w;             // (nz, ny_tot, nx_tot) face ratio (rthj)_{i-1/2} / (rthj)_i
+    View3D<Real> rthj_n;             // (nz, ny_tot, nx_tot) face ratio (rthj)_{j+1/2} / (rthj)_j
+    View3D<Real> rthj_s;             // (nz, ny_tot, nx_tot) face ratio (rthj)_{j-1/2} / (rthj)_j
+
+    DycoreWorkspace() = default;
+
+    explicit DycoreWorkspace(const GridConfig& cfg) {
+        const int ne = cfg.n_ens;
+        const int nz = cfg.nz;
+        const int ny = cfg.ny_tot();
+        const int nx = cfg.nx_tot();
+
+        u_n     = View4D<Real>("ws.u_n", ne, nz, ny, nx + 1);
+        v_n     = View4D<Real>("ws.v_n", ne, nz, ny + 1, nx);
+        w_n     = View4D<Real>("ws.w_n", ne, nz + 1, ny, nx);
+        theta_n = View4D<Real>("ws.theta_n", ne, nz, ny, nx);
+        pi_n    = View4D<Real>("ws.pi_n", ne, nz, ny, nx);
+        qv_n    = View4D<Real>("ws.qv_n", ne, nz, ny, nx);
+
+        ru     = View4D<StorageReal>("ws.ru", ne, nz, ny, nx + 1);
+        rv     = View4D<StorageReal>("ws.rv", ne, nz, ny + 1, nx);
+        rw     = View4D<StorageReal>("ws.rw", ne, nz + 1, ny, nx);
+        rtheta = View4D<StorageReal>("ws.rtheta", ne, nz, ny, nx);
+        rpi    = View4D<StorageReal>("ws.rpi", ne, nz, ny, nx);
+        rqv    = View4D<StorageReal>("ws.rqv", ne, nz, ny, nx);
+
+        hydro_tmp = View4D<Real>("ws.hydro_tmp", ne, nz, ny, nx);
+
+        omega  = View4D<Real>("ws.omega", ne, nz + 1, ny, nx);
+        pi_dag = View4D<Real>("ws.pi_dag", ne, nz, ny, nx);
+
+        rayleigh_gamma = View3D<Real>("ws.rayleigh_gamma", nz + 1, ny, nx);
+        davies_weight  = View2D<Real>("ws.davies_weight", ny, nx);
+
+        hevi_M       = View3D<SolverReal>("ws.hevi_M", nz + 1, ny, nx);
+        hevi_A       = View3D<SolverReal>("ws.hevi_A", nz, ny, nx);
+        hevi_B       = View3D<SolverReal>("ws.hevi_B", nz, ny, nx);
+        hevi_a       = View3D<SolverReal>("ws.hevi_a", nz, ny, nx);
+        hevi_cp      = View3D<SolverReal>("ws.hevi_cp", nz, ny, nx);
+        hevi_inv_den = View3D<SolverReal>("ws.hevi_inv_den", nz, ny, nx);
+        hevi_c_top   = View3D<SolverReal>("ws.hevi_c_top", nz, ny, nx);
+
+        rthj_e = View3D<Real>("ws.rthj_e", nz, ny, nx);
+        rthj_w = View3D<Real>("ws.rthj_w", nz, ny, nx);
+        rthj_n = View3D<Real>("ws.rthj_n", nz, ny, nx);
+        rthj_s = View3D<Real>("ws.rthj_s", nz, ny, nx);
+    }
+};
+
+}  // namespace echo

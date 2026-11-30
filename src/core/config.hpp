@@ -1,0 +1,93 @@
+#pragma once
+
+#include "core/types.hpp"
+
+#include <string>
+#include <vector>
+
+namespace echo {
+
+// Plain runtime settings for LETKF + IAU assimilation (mirrors echo::da::LETKFConfig without heavy includes)
+struct LETKFRunSettings {
+    bool enabled = true;
+    int iau_steps = 10;
+    double horiz_loc_m = 40000.0;
+    double vert_loc_m = 3000.0;
+    double mult_inflation = 1.05;
+    bool adaptive_inflation = true;
+    double rtps_alpha = 0.70;
+    bool mask_aware_surface = true;
+    bool hydrostatic_rebalance = true;
+    int weight_stride_xy = 1;
+    int weight_stride_z = 1;
+};
+
+// Plain runtime I/O & forecast horizon settings
+struct IORunSettings {
+    std::string init_path;
+    std::string lbc_path;
+    std::string obs_path;
+    std::string fused_radar_path;
+    std::string restart_in_path;
+    std::string restart_out_path;
+    std::string out_path = "echo_forecast.nc";
+
+    bool radar_nudge = false;
+    bool save_members = true;
+    double duration_s = 6.0 * 3600.0;
+    double out_interval_s = 1800.0;
+};
+
+// Unified lightweight configuration for an ECHO forecast / cycling run
+struct RunConfig {
+    std::string preset = "great_lakes_2km";
+    GridConfig grid = GridConfig::great_lakes_2km(16);
+    ModelConfig model;
+    LETKFRunSettings letkf;
+    IORunSettings io;
+};
+
+// Enum string helpers
+const char* to_string(BoundaryType bc);
+const char* to_string(PulseMode mode);
+const char* to_string(DycoreType dy);
+
+// Create a ready-to-run configuration from a named preset:
+//   "hrrr_hrdps_2km", "great_lakes_2km", "north_america_stretched_gl2km", "north_america_6to12km", "custom"
+bool make_preset_config(const std::string& preset_name, RunConfig& out,
+                        bool enable_pulse = false);
+
+// Parse TOML-subset / INI text into RunConfig (preset is applied first, then explicit overrides).
+// Returns false and populates err with line number on syntax or unknown-key errors.
+bool load_config_string(const std::string& text, RunConfig& cfg, std::string& err);
+
+// Load RunConfig from a .toml / .cfg file on disk.
+bool load_config_file(const std::string& path, RunConfig& cfg, std::string& err);
+
+// Apply a single CLI override of the form "section.key=value" (e.g. "pulse.enabled=true", "run.hours=12").
+bool apply_config_override(RunConfig& cfg, const std::string& expr, std::string& err);
+
+// Validate physical, numerical, and PULSE configuration invariants.
+// Fatal misconfigurations return false with err; non-fatal advisories are appended to warnings.
+bool validate_config(const RunConfig& cfg, std::vector<std::string>& warnings, std::string& err);
+
+// Serialize RunConfig to a clean, commented TOML string (roundtrip-compatible with load_config_string).
+std::string serialize_config_toml(const RunConfig& cfg);
+
+// Write serialized TOML to disk.
+bool write_config_file(const std::string& path, const RunConfig& cfg, std::string& err);
+
+// Audited device VRAM estimate [MB] (State + Grid/Ref + Compact LBC + Dycore + optional PULSE)
+struct ConfigMemoryEstimate {
+    double state_mb       = 0.0;
+    double grid_ref_mb    = 0.0;
+    double lbc_mb         = 0.0;
+    double dycore_mb      = 0.0;
+    double grid_state_mb  = 0.0;  // state_mb + grid_ref_mb + lbc_mb + dycore_mb
+    double pulse_pools_mb = 0.0;
+    double total_mb       = 0.0;
+    double bytes_per_cell = 0.0;  // total bytes / (n_ens * nx * ny * nz)
+};
+ConfigMemoryEstimate estimate_config_memory_mb(const RunConfig& cfg);
+
+}  // namespace echo
