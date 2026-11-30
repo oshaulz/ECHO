@@ -1,0 +1,163 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "apple-openmp",
+      "displayName": "Apple Silicon (Kokkos OpenMP)",
+      "description": "Fast multi-core OpenMP build for Apple Silicon development and testing",
+      "binaryDir": "${sourceDir}/build/apple-openmp",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ECHO_BACKEND": "OPENMP",
+        "ECHO_USE_FP64_SOLVER": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "apple-metal-sycl",
+      "displayName": "Apple Silicon GPU (Kokkos SYCL via AdaptiveCpp Metal)",
+      "description": "Apple Silicon GPU execution via AdaptiveCpp SSCP Metal backend (requires acpp)",
+      "binaryDir": "${sourceDir}/build/apple-metal-sycl",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "acpp",
+        "ECHO_BACKEND": "SYCL_METAL",
+        "ECHO_USE_FP64_SOLVER": "OFF",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "cuda-release",
+      "displayName": "NVIDIA GPU (Kokkos CUDA)",
+      "description": "Production NVIDIA CUDA build (FP32 prognostic, FP64 HEVI, CUDA Graphs)",
+      "binaryDir": "${sourceDir}/build/cuda-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ECHO_BACKEND": "CUDA",
+        "ECHO_USE_FP64_SOLVER": "ON",
+        "ECHO_USE_BF16_STORAGE": "OFF",
+        "ECHO_USE_CUDA_GRAPH": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "cuda-lean",
+      "displayName": "NVIDIA GPU Lean Continental / MIG (Kokkos CUDA + BF16)",
+      "description": "Ultra-lean VRAM NVIDIA CUDA build (BF16 tendency/aux storage, FP32 HEVI, CUDA Graphs) for 1g.10gb MIG & single-GPU continental domains",
+      "binaryDir": "${sourceDir}/build/cuda-lean",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ECHO_BACKEND": "CUDA",
+        "ECHO_USE_FP64_SOLVER": "OFF",
+        "ECHO_USE_BF16_STORAGE": "ON",
+        "ECHO_USE_CUDA_GRAPH": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "cuda-mpi",
+      "displayName": "Multi-GPU NVIDIA Cluster (Kokkos CUDA + GPU-Aware MPI + BF16)",
+      "description": "Multi-GPU production build (e.g. 8x H100 node) with 2D GPU-aware MPI halo exchange",
+      "binaryDir": "${sourceDir}/build/cuda-mpi",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ECHO_BACKEND": "CUDA",
+        "ECHO_USE_FP64_SOLVER": "OFF",
+        "ECHO_USE_BF16_STORAGE": "ON",
+        "ECHO_USE_CUDA_GRAPH": "ON",
+        "ECHO_ENABLE_MPI": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "rocm-release",
+      "displayName": "AMD GPU (Kokkos HIP / ROCm)",
+      "description": "Production AMD ROCm/HIP build (set CMAKE_CXX_COMPILER=hipcc)",
+      "binaryDir": "${sourceDir}/build/rocm-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "hipcc",
+        "ECHO_BACKEND": "HIP",
+        "ECHO_USE_FP64_SOLVER": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "serial-debug",
+      "displayName": "CPU Serial (Debug)",
+      "description": "Deterministic single-threaded debug build for numerical verification",
+      "binaryDir": "${sourceDir}/build/serial-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "ECHO_BACKEND": "SERIAL",
+        "ECHO_USE_FP64_SOLVER": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "apple-openmp",
+      "configurePreset": "apple-openmp"
+    },
+    {
+      "name": "apple-metal-sycl",
+      "configurePreset": "apple-metal-sycl"
+    },
+    {
+      "name": "cuda-release",
+      "configurePreset": "cuda-release"
+    },
+    {
+      "name": "cuda-lean",
+      "configurePreset": "cuda-lean"
+    },
+    {
+      "name": "cuda-mpi",
+      "configurePreset": "cuda-mpi"
+    },
+    {
+      "name": "rocm-release",
+      "configurePreset": "rocm-release"
+    },
+    {
+      "name": "serial-debug",
+      "configurePreset": "serial-debug"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "apple-openmp",
+      "configurePreset": "apple-openmp",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cuda-release",
+      "configurePreset": "cuda-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cuda-lean",
+      "configurePreset": "cuda-lean",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "serial-debug",
+      "configurePreset": "serial-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

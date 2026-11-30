@@ -1,0 +1,55 @@
+# Private notes & LaTeX manuscripts
+notes/
+*.tex
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.out
+*.synctex.gz
+
+# Build directories & compiled artifacts
+build/
+build-*/
+out/
+*.o
+*.a
+*.dylib
+*.so
+compile_commands.json
+
+# Third-party vendored dependencies
+third_party/kokkos/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Outputs, plots & data caches
+data/
+output/
+*.nc
+*.zarr/
+*.grib2
+*.idx
+*.csv
+*.png
+!assets/echo-logo.png
+*.gif
+viz_na/
+viz_na_*/
+static_geo/
+*.npz
+*.tmp
+case_*/
+prep/.ne50m_cache/
+prep/.static_geo/
+
+# Editor & OS artifacts
+.DS_Store
+.vscode/
+.idea/
