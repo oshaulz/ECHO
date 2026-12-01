@@ -1,0 +1,666 @@
+#include "ensemble/diagnostics.hpp"
+#include "physics/microphysics/p3.hpp"
+#include <cmath>
+
+namespace echo::ensemble {
+
+namespace {
+
+constexpr int MAX_NZ_DIAG = 128;
+
+// Pseudoadiabatic parcel lift returning CAPE [J/kg], CIN [J/kg] (<=0), and LCL height [m AGL]
+ECHO_INLINE void lift_parcel_cape_cin(int nz, Real th_p0, Real qv_p0, Real T_p0, Real p_p0,
+                                      const Real* z_agl, const Real* dz_c, const Real* pi_c,
+                                      const Real* p_c, const Real* thv_env,
+                                      Real& cape_out, Real& cin_out, Real& lcl_out) {
+    constexpr Real g_r  = static_cast<Real>(phys::g);
+    constexpr Real cp_r = static_cast<Real>(phys::cp);
+    constexpr Real lv_r = static_cast<Real>(phys::Lv);
+    constexpr Real rv_r = static_cast<Real>(phys::Rv);
+
+    // Exact Bolton (1980) LCL temperature & height estimate (clamped against non-positive T or denom)
+    Real T_safe = Kokkos::max(Real(120.0), T_p0);
+    Real e_pa = qv_p0 * p_p0 / (static_cast<Real>(phys::eps_v) + qv_p0);
+    Real es_0 = microphysics::esat_liquid(T_safe);
+    Real rh_0 = Kokkos::max(Real(0.02), Kokkos::min(Real(1.0), e_pa / Kokkos::max(Real(1.0), es_0)));
+    Real lcl_denom = Kokkos::max(
+        Real(1.0),
+        Real(3.5) * Kokkos::log(T_safe) - Kokkos::log(Kokkos::max(Real(0.1), e_pa * Real(0.01))) - Real(4.805));
+    Real t_lcl = Real(55.0) + Real(2840.0) / lcl_denom;
+    // Fallback / guard via Espy relation ~125 m per K dewpoint depression
+    Real lcl_z = Kokkos::max(Real(0.0), (T_safe - Kokkos::min(T_safe, t_lcl)) * (cp_r / g_r));
+    if (rh_0 > Real(0.995)) lcl_z = Real(0.0);
+    lcl_out = Kokkos::min(Real(5000.0), lcl_z);
+
+    Real th_par = th_p0;
+    Real qv_par = qv_p0;
+    Real cape = Real(0.0);
+    Real cin  = Real(0.0);
+    Real cin_pending = Real(0.0);
+    bool reached_lfc = false;
+
+    for (int k = 1; k < nz; ++k) {
+        Real pi_k = pi_c[k];
+        Real T_par = th_par * pi_k;
+        Real es = microphysics::esat_liquid(T_par);
+        Real qs = microphysics::qsat_from_es(es, p_c[k]);
+        if (qv_par > qs) {
+            Real dqs_dT = qs * lv_r / (rv_r * T_par * T_par);
+            Real dq = (qv_par - qs) / (Real(1.0) + (lv_r / cp_r) * dqs_dT);
+            qv_par -= dq;
+            th_par += (lv_r / (cp_r * pi_k)) * dq;
+        }
+        Real thv_par = th_par * (Real(1.0) + static_cast<Real>(phys::rv_rd_m1) * qv_par);
+        Real buoy = g_r * ((thv_par - thv_env[k]) / thv_env[k]) * dz_c[k];
+        if (buoy > Real(0.0)) {
+            if (!reached_lfc) {
+                cin = cin_pending;
+                reached_lfc = true;
+            }
+            cape += buoy;
+        } else if (!reached_lfc && z_agl[k] < Real(6000.0)) {
+            cin_pending += buoy;  // Negative energy below LFC
+        }
+    }
+
+    cape_out = cape;
+    cin_out  = reached_lfc ? cin : Real(0.0);
+}
+
+// Compute Bunkers (2000) right-mover storm motion, 0-6 km bulk shear, and 0-1 / 0-3 km SRH
+ECHO_INLINE void compute_bunkers_srh(int nz, const Real* z_agl, const Real* u_c, const Real* v_c,
+                                     Real& srh_0_1, Real& srh_0_3, Real& shear_0_6) {
+    // 0-6 km non-pressure-weighted mean wind, 0-0.5 km low wind, 5.5-6 km upper wind
+    Real u_mean = Real(0.0), v_mean = Real(0.0);
+    Real u_low = Real(0.0), v_low = Real(0.0);
+    Real u_hi  = Real(0.0), v_hi  = Real(0.0);
+    int n_mean = 0, n_low = 0, n_hi = 0;
+
+    for (int k = 0; k < nz; ++k) {
+        Real z = z_agl[k];
+        if (z <= Real(6000.0)) {
+            u_mean += u_c[k]; v_mean += v_c[k]; ++n_mean;
+        }
+        if (z <= Real(500.0)) {
+            u_low += u_c[k]; v_low += v_c[k]; ++n_low;
+        }
+        if (z >= Real(5000.0) && z <= Real(6500.0)) {
+            u_hi += u_c[k]; v_hi += v_c[k]; ++n_hi;
+        }
+    }
+    if (n_mean == 0) {
+        srh_0_1 = srh_0_3 = shear_0_6 = Real(0.0);
+        return;
+    }
+    u_mean /= static_cast<Real>(n_mean);
+    v_mean /= static_cast<Real>(n_mean);
+    if (n_low > 0) { u_low /= static_cast<Real>(n_low); v_low /= static_cast<Real>(n_low); }
+    else           { u_low = u_c[0]; v_low = v_c[0]; }
+    if (n_hi > 0)  { u_hi /= static_cast<Real>(n_hi); v_hi /= static_cast<Real>(n_hi); }
+    else           { u_hi = u_c[nz - 1]; v_hi = v_c[nz - 1]; }
+
+    Real su = u_hi - u_low;
+    Real sv = v_hi - v_low;
+    Real smag = Kokkos::sqrt(su * su + sv * sv);
+    shear_0_6 = smag;
+
+    // Bunkers (2000) right-mover deviation: 7.5 m/s perpendicular to the right of 0-6 km shear
+    Real c_u = u_mean;
+    Real c_v = v_mean;
+    if (smag > Real(0.5)) {
+        Real inv_s = Real(7.5) / smag;
+        c_u += sv * inv_s;
+        c_v -= su * inv_s;
+    }
+
+    // Discrete SRH = sum ( (u_{k+1} - c_u)*(v_k - c_v) - (u_k - c_u)*(v_{k+1} - c_v) )
+    Real srh1 = Real(0.0);
+    Real srh3 = Real(0.0);
+    for (int k = 0; k < nz - 1; ++k) {
+        Real z_mid = Real(0.5) * (z_agl[k] + z_agl[k + 1]);
+        if (z_mid > Real(3000.0)) break;
+        Real hel = (u_c[k + 1] - c_u) * (v_c[k] - c_v) - (u_c[k] - c_u) * (v_c[k + 1] - c_v);
+        srh3 += hel;
+        if (z_mid <= Real(1000.0)) srh1 += hel;
+    }
+    srh_0_1 = srh1;
+    srh_0_3 = srh3;
+}
+
+}  // namespace
+
+void compute_convective_diagnostics(const Grid& grid, const ReferenceState& ref,
+                                    const State& state, EnsembleDiagnostics& out) {
+    const int ne = grid.cfg.n_ens;
+    const int nz = grid.cfg.nz;
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+    const Real inv_dx = static_cast<Real>(1.0 / grid.cfg.dx);
+    const Real inv_dy = static_cast<Real>(1.0 / grid.cfg.dy);
+    const bool has_y = (ny > 1);
+
+    auto u   = state.u;
+    auto v   = state.v;
+    auto w   = state.w;
+    auto thp = state.theta_p;
+    auto pip = state.pi_p;
+    auto qv  = state.qv;
+    auto qr  = state.qr;
+    auto nr  = state.nr;
+    auto qi  = state.qi;
+    auto qir = state.qir;
+    auto bir = state.bir;
+    auto ni  = state.ni;
+    auto tke = state.tke;
+    auto u10 = state.sfc.u10m;
+    auto v10 = state.sfc.v10m;
+    auto t2m = state.sfc.t2m;
+    auto pblh = state.sfc.pblh;
+
+    auto th_bar  = ref.theta_bar;
+    auto pi_bar  = ref.pi_bar;
+    auto rho_bar = ref.rho_bar;
+    auto z_s     = grid.z_s;
+    auto z_w     = grid.z_w;
+    auto dz_s    = grid.dz_s;
+
+    auto dbz_out   = out.dbz_comp;
+    auto dbz1k_out = out.dbz_1km;
+    auto uh25_out  = out.uh_2_5;
+    auto uh03_out  = out.uh_0_3;
+    auto cape_out  = out.cape;
+    auto cin_out   = out.sbcin;
+    auto mlc_out   = out.mlcape;
+    auto lcl_out   = out.lcl_m;
+    auto pwat_out  = out.pwat_mm;
+    auto srh1_out  = out.srh_0_1;
+    auto srh3_out  = out.srh_0_3;
+    auto shr6_out  = out.shear_0_6;
+    auto stp_out   = out.stp;
+    auto gust_out  = out.gust_10m;
+    auto hail_out  = out.hail_diam_mm;
+    auto hke_out   = out.hail_ke;
+    auto ltng_out  = out.lightning_rate;
+    auto slr_out   = out.slr;
+    auto ptype_out = out.ptype;
+
+    constexpr Real p0_r  = static_cast<Real>(phys::p0);
+    constexpr Real rd_r  = static_cast<Real>(phys::Rd);
+    constexpr Real t0_r  = static_cast<Real>(phys::T0);
+
+    if (nz <= 0 || nz > MAX_NZ_DIAG) return;
+
+    Kokkos::parallel_for(
+        "diag.severe_winter_column",
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, ng, ng}, {ne, ng + ny, ng + nx}),
+        KOKKOS_LAMBDA(int e, int j, int i) {
+            Real z_sfc = z_w(0, j, i);
+
+            Real z_agl[MAX_NZ_DIAG];
+            Real dz_c[MAX_NZ_DIAG];
+            Real pi_c[MAX_NZ_DIAG];
+            Real p_c[MAX_NZ_DIAG];
+            Real T_c[MAX_NZ_DIAG];
+            Real thv_env[MAX_NZ_DIAG];
+            Real u_c[MAX_NZ_DIAG];
+            Real v_c[MAX_NZ_DIAG];
+
+            Real max_dbz = Real(-30.0);
+            Real dbz_1km_val = Real(-30.0);
+            Real best_1km_dist = Real(1.0e9);
+            Real uh25_sum = Real(0.0);
+            Real uh03_sum = Real(0.0);
+            Real pwat_sum = Real(0.0);
+            Real t_max_col = Real(220.0);
+            Real rho_eff_weighted = Real(0.0);
+            Real qi_weight_sum = Real(0.0);
+
+            // Mixed-layer (0-1 km) parcel averages
+            Real ml_th_sum = Real(0.0), ml_qv_sum = Real(0.0), ml_dz_sum = Real(0.0);
+
+            // P3 hail & McCaul lightning accumulators
+            Real max_hail_aloft_mm = Real(0.0);
+            Real warm_melt_deg_m   = Real(0.0);
+            Real iwp_rime = Real(0.0);
+            Real w_qir_flux_m15 = Real(0.0);
+
+            // PBL & downdraft gust tracking
+            Real max_pbl_spd = Real(0.0);
+            Real max_low_dn  = Real(0.0);
+            Real max_low_tke = Real(0.0);
+            Real h_pbl = Kokkos::max(Real(300.0), pblh(e, j, i));
+            bool has_low_precip = false;
+
+            for (int k = 0; k < nz; ++k) {
+                Real zk = z_s(k, j, i) - z_sfc;
+                Real dzk = dz_s(k, j, i);
+                Real rho_k = rho_bar(k, j, i);
+                Real pi_k = Kokkos::max(Real(0.05), pi_bar(k, j, i) + pip(e, k, j, i));
+                Real p_k  = p0_r * pi_k * pi_k * pi_k * Kokkos::sqrt(pi_k);
+                Real th_k = th_bar(k, j, i) + thp(e, k, j, i);
+                Real T_k  = th_k * pi_k;
+                Real qv_k = Kokkos::max(Real(0.0), qv(e, k, j, i));
+                Real uk   = Real(0.5) * (u(e, k, j, i) + u(e, k, j, i + 1));
+                Real vk   = has_y ? Real(0.5) * (v(e, k, j, i) + v(e, k, j + 1, i)) : Real(0.0);
+                Real wk   = Real(0.5) * (w(e, k, j, i) + w(e, k + 1, j, i));
+
+                z_agl[k]   = zk;
+                dz_c[k]    = dzk;
+                pi_c[k]    = pi_k;
+                p_c[k]     = p_k;
+                T_c[k]     = T_k;
+                thv_env[k] = th_k * (Real(1.0) + static_cast<Real>(phys::rv_rd_m1) * qv_k);
+                u_c[k]     = uk;
+                v_c[k]     = vk;
+
+                pwat_sum += rho_k * qv_k * dzk;  // kg m^-2 == mm
+                if (zk < Real(5000.0) && T_k > t_max_col) t_max_col = T_k;
+                if (zk <= Real(1000.0)) {
+                    ml_th_sum += th_k * dzk;
+                    ml_qv_sum += qv_k * dzk;
+                    ml_dz_sum += dzk;
+                }
+
+                // Gust contributors in PBL & low-level downdrafts
+                Real spd_k = Kokkos::sqrt(uk * uk + vk * vk);
+                if (zk <= h_pbl && spd_k > max_pbl_spd) max_pbl_spd = spd_k;
+                if (zk <= Real(2500.0) && -wk > max_low_dn) max_low_dn = -wk;
+                if (zk <= Real(500.0) && tke(e, k, j, i) > max_low_tke) max_low_tke = tke(e, k, j, i);
+
+                // 1. Composite & 1 km AGL P3 Reflectivity
+                Real qr_k = Kokkos::max(Real(0.0), qr(e, k, j, i));
+                Real qi_k = Kokkos::max(Real(0.0), qi(e, k, j, i));
+                Real qir_k = Kokkos::min(qi_k, Kokkos::max(Real(0.0), qir(e, k, j, i)));
+                Real bir_k = Kokkos::max(Real(0.0), bir(e, k, j, i));
+                Real ni_k  = Kokkos::max(Real(0.0), ni(e, k, j, i));
+
+                if (zk < Real(2000.0) && (qr_k + qi_k > Real(1.0e-6))) has_low_precip = true;
+
+                Real dbz_k = compute_p3_reflectivity_dbz(rho_k, qr_k, nr(e, k, j, i),
+                                                         qi_k, qir_k, bir_k, ni_k);
+                if (dbz_k > max_dbz) max_dbz = dbz_k;
+                Real d1k = Kokkos::abs(zk - Real(1000.0));
+                if (d1k < best_1km_dist) {
+                    best_1km_dist = d1k;
+                    dbz_1km_val = dbz_k;
+                }
+
+                // 2. Two-layer Updraft Helicity (0-3 km & 2-5 km)
+                if (has_y && wk > Real(0.0) && zk <= Real(5000.0)) {
+                    Real dv_dx = Real(0.25) * ((v(e, k, j, i + 1) + v(e, k, j + 1, i + 1)) -
+                                               (v(e, k, j, i - 1) + v(e, k, j + 1, i - 1))) * inv_dx;
+                    Real du_dy = Real(0.25) * ((u(e, k, j + 1, i) + u(e, k, j + 1, i + 1)) -
+                                               (u(e, k, j - 1, i) + u(e, k, j - 1, i + 1))) * inv_dy;
+                    Real uh_k = wk * (dv_dx - du_dy) * dzk;
+                    if (zk >= Real(2000.0)) uh25_sum += uh_k;
+                    if (zk <= Real(3000.0)) uh03_sum += uh_k;
+                }
+
+                // 3. P3 Rime Density, Prognostic Hail Sizing & McCaul (2009) Lightning Flux
+                if (T_k > t0_r && zk < Real(5500.0)) {
+                    warm_melt_deg_m += (T_k - t0_r) * dzk;
+                }
+                if (qi_k > Real(1.0e-7)) {
+                    Real fr = qir_k / qi_k;
+                    Real rho_r = (bir_k > Real(1.0e-15) && qir_k > Real(1.0e-9))
+                                     ? Kokkos::max(Real(50.0), Kokkos::min(Real(900.0), qir_k / bir_k))
+                                     : Real(300.0);
+                    Real rho_eff = (Real(1.0) - fr) * Real(100.0) + fr * rho_r;
+                    if (zk < Real(4000.0)) {
+                        rho_eff_weighted += qi_k * rho_eff;
+                        qi_weight_sum += qi_k;
+                    }
+                    // McCaul et al. (2009) lightning contributors
+                    iwp_rime += rho_k * qir_k * dzk;
+                    if (T_k >= Real(250.0) && T_k <= Real(266.0) && wk > Real(0.0)) {
+                        Real flux = wk * rho_k * qir_k;
+                        if (flux > w_qir_flux_m15) w_qir_flux_m15 = flux;
+                    }
+                    // P3 prognostic hail sizing from rimed mass, density, and predicted number concentration:
+                    // Combines P3 (qir, bir, ni) exponential tail with Cheng & English (1983) hail DSD slope
+                    if (qir_k > Real(1.0e-4) && rho_r > Real(400.0)) {
+                        Real m_stone = qir_k / Kokkos::max(Real(10.0), ni_k);
+                        Real d_p3_mm = Real(6500.0) * Kokkos::cbrt(Real(6.0) * m_stone / (static_cast<Real>(phys::pi_num) * rho_r));
+                        // Cheng-English / Milbrandt-Yau hail DSD slope (N0h = 4e4 m^-4 -> D_max ~ 13 / lam_h)
+                        Real lam_h = Kokkos::pow(static_cast<Real>(phys::pi_num) * rho_r * Real(4.0e4) /
+                                                 Kokkos::max(Real(1.0e-6), rho_k * qir_k), Real(0.25));
+                        Real d_dsd_mm = Real(13000.0) / Kokkos::max(Real(100.0), lam_h);
+                        Real d_mm = Kokkos::max(d_p3_mm, d_dsd_mm) * Kokkos::sqrt(rho_r / Real(900.0));
+                        d_mm = Kokkos::min(Real(95.0), d_mm);
+                        if (d_mm > max_hail_aloft_mm) max_hail_aloft_mm = d_mm;
+                    }
+                }
+            }
+
+            // 4. Surface-Based & Mixed-Layer CAPE / CIN / LCL
+            Real sb_cape = Real(0.0), sb_cin = Real(0.0), sb_lcl = Real(0.0);
+            lift_parcel_cape_cin(nz, th_bar(0, j, i) + thp(e, 0, j, i),
+                                 Kokkos::max(Real(0.0), qv(e, 0, j, i)), T_c[0], p_c[0],
+                                 z_agl, dz_c, pi_c, p_c, thv_env, sb_cape, sb_cin, sb_lcl);
+
+            Real ml_cape = sb_cape, ml_cin = sb_cin, ml_lcl = sb_lcl;
+            if (ml_dz_sum > Real(1.0)) {
+                Real th_ml = ml_th_sum / ml_dz_sum;
+                Real qv_ml = ml_qv_sum / ml_dz_sum;
+                lift_parcel_cape_cin(nz, th_ml, qv_ml, th_ml * pi_c[0], p_c[0],
+                                     z_agl, dz_c, pi_c, p_c, thv_env, ml_cape, ml_cin, ml_lcl);
+            }
+
+            // 5. Bunkers Right-Mover SRH (0-1 & 0-3 km), 0-6 km Shear & Significant Tornado Parameter (STP)
+            Real srh1 = Real(0.0), srh3 = Real(0.0), shr6 = Real(0.0);
+            if (has_y) {
+                compute_bunkers_srh(nz, z_agl, u_c, v_c, srh1, srh3, shr6);
+            }
+            Real stp_lcl = (ml_lcl >= Real(2000.0)) ? Real(0.0)
+                                                    : Kokkos::min(Real(1.0), (Real(2000.0) - ml_lcl) / Real(1000.0));
+            Real stp_shr = (shr6 < Real(12.5)) ? Real(0.0) : Kokkos::min(Real(1.5), shr6 / Real(20.0));
+            Real stp_cin = (ml_cin <= Real(-200.0)) ? Real(0.0)
+                                                    : Kokkos::min(Real(1.0), (Real(200.0) + ml_cin) / Real(150.0));
+            Real stp_val = (ml_cape / Real(1500.0)) * stp_lcl * (Kokkos::max(Real(0.0), srh1) / Real(150.0)) *
+                           stp_shr * stp_cin;
+
+            // 6. Diagnostic 10m Surface Wind Gust Envelope (PBL downmixing + TKE + convective downdraft)
+            Real spd10 = Kokkos::sqrt(u10(e, j, i) * u10(e, j, i) + v10(e, j, i) * v10(e, j, i));
+            Real gust_pbl = spd10 + Real(0.55) * Kokkos::max(Real(0.0), max_pbl_spd - spd10) +
+                            Real(1.8) * Kokkos::sqrt(max_low_tke);
+            Real gust_conv = spd10 + Real(1.35) * max_low_dn;  // Microburst / derecho outflow surge
+            Real gust_val  = Kokkos::max(spd10, Kokkos::max(gust_pbl, gust_conv));
+
+            // 7. Surface Hail Diameter via Rasmussen-Heymsfield quadratic melting law:
+            //    d(D^2)/dt ~ -const*(T-T0) -> small graupel melts completely; large hail loses only 2-5 mm!
+            Real d2_sfc = max_hail_aloft_mm * max_hail_aloft_mm - Real(0.0035) * warm_melt_deg_m;
+            Real d_sfc_mm = (d2_sfc > Real(25.0)) ? Kokkos::sqrt(d2_sfc) : Real(0.0);
+            Real hke_val = Real(0.0);
+            if (d_sfc_mm >= Real(5.0)) {
+                // Terminal fall speed vt ~ 1.4 * sqrt(D_mm) [m/s] (approx for dense hail)
+                Real vt = Kokkos::max(Real(8.0), Real(4.2) * Kokkos::sqrt(d_sfc_mm));
+                Real oblique = Kokkos::min(Real(3.0), Real(1.0) + (spd10 * spd10) / (vt * vt));
+                // Oblique hail KE flux [J m^-2] ~ 0.004 * D_mm^3.2 * oblique
+                Real d32 = d_sfc_mm * d_sfc_mm * d_sfc_mm * Kokkos::pow(d_sfc_mm, Real(0.2));
+                hke_val = Real(0.004) * d32 * oblique;
+            }
+
+            // 8. McCaul et al. (2009) Blended Lightning Threat [flashes km^-2 (5 min)^-1]
+            //    F1 = 0.042 * (w * rho * qir)|_{-15C} (convective core), F2 = 0.20 * IWP_rime (anvil)
+            Real ltng_val = Real(0.95) * (Real(42.0) * w_qir_flux_m15) + Real(0.05) * (Real(0.20) * iwp_rime);
+            if (ltng_val < Real(0.01)) ltng_val = Real(0.0);
+
+            // 9. P3-informed Snow-to-Liquid Ratio (SLR)
+            Real slr_kuch = (t_max_col > Real(271.16))
+                                ? Real(12.0) + Real(2.0) * (Real(271.16) - t_max_col)
+                                : Real(12.0) + Real(1.0) * (Real(271.16) - t_max_col);
+            slr_kuch = Kokkos::max(Real(4.0), Kokkos::min(Real(25.0), slr_kuch));
+            Real slr_val = slr_kuch;
+            if (qi_weight_sum > Real(1.0e-7)) {
+                Real mean_rho_ice = rho_eff_weighted / qi_weight_sum;
+                Real slr_p3 = Kokkos::max(Real(5.0), Kokkos::min(Real(25.0), Real(2200.0) / mean_rho_ice));
+                slr_val = Real(0.5) * slr_kuch + Real(0.5) * slr_p3;
+            }
+
+            // 10. Bourgouin (2000) Physical Precipitation-Type Classifier (Rain / FZRA / Sleet / Snow)
+            //     Integrates warm-nose positive area PA and sub-nose cold refreezing area NA [J kg^-1]
+            Real pt_code = Real(0.0);
+            if (has_low_precip || max_dbz >= Real(5.0)) {
+                // Scan downward from 5 km AGL to detect warm nose (T > 273.15 K) and sub-nose cold layer
+                Real pa_warm = Real(0.0);
+                Real na_cold = Real(0.0);
+                bool seen_warm_nose = false;
+                int k_top5 = nz - 1;
+                for (int k = nz - 1; k >= 0; --k) {
+                    if (z_agl[k] <= Real(5500.0)) { k_top5 = k; break; }
+                }
+                for (int k = k_top5; k >= 0; --k) {
+                    Real dlnp = (k > 0) ? Kokkos::log(Kokkos::max(Real(1.0001), p_c[k - 1] / Kokkos::max(Real(100.0), p_c[k])))
+                                        : Real(0.005);
+                    if (T_c[k] > t0_r) {
+                        seen_warm_nose = true;
+                        pa_warm += rd_r * (T_c[k] - t0_r) * dlnp;
+                    } else if (seen_warm_nose) {
+                        na_cold += rd_r * (t0_r - T_c[k]) * dlnp;
+                    }
+                }
+                Real t_sfc_eff = Kokkos::min(T_c[0], t2m(e, j, i));
+                if (pa_warm < Real(2.0)) {
+                    // Cold column throughout -> Snow (or Rain if surface layer > 274.5 K)
+                    pt_code = (t_sfc_eff > Real(274.5)) ? Real(1.0) : Real(4.0);
+                } else if (t_sfc_eff > t0_r && na_cold < Real(2.0)) {
+                    // Melted aloft and warm at surface -> Rain
+                    pt_code = Real(1.0);
+                } else {
+                    // Classic Bourgouin (2000) freezing-rain vs ice-pellet boundary: NA_crit = 46 + 0.66 * PA
+                    Real na_crit = Real(46.0) + Real(0.66) * pa_warm;
+                    if (na_cold >= na_crit) {
+                        pt_code = Real(3.0);  // Ice Pellets / Sleet (refroze in deep cold layer)
+                    } else {
+                        pt_code = Real(2.0);  // Freezing Rain (supercooled liquid hits sub-0C surface!)
+                    }
+                }
+            }
+
+            dbz_out(e, j, i)   = max_dbz;
+            dbz1k_out(e, j, i) = dbz_1km_val;
+            uh25_out(e, j, i)  = uh25_sum;
+            uh03_out(e, j, i)  = uh03_sum;
+            cape_out(e, j, i)  = sb_cape;
+            cin_out(e, j, i)   = sb_cin;
+            mlc_out(e, j, i)   = ml_cape;
+            lcl_out(e, j, i)   = sb_lcl;
+            pwat_out(e, j, i)  = pwat_sum;
+            srh1_out(e, j, i)  = srh1;
+            srh3_out(e, j, i)  = srh3;
+            shr6_out(e, j, i)  = shr6;
+            stp_out(e, j, i)   = stp_val;
+            gust_out(e, j, i)  = gust_val;
+            hail_out(e, j, i)  = d_sfc_mm;
+            hke_out(e, j, i)   = hke_val;
+            ltng_out(e, j, i)  = ltng_val;
+            slr_out(e, j, i)   = slr_val;
+            ptype_out(e, j, i) = pt_code;
+        });
+
+    // 11. Ensemble-mean 500 hPa grid-relative winds (log-pressure interpolated strictly above ground;
+    //     explicitly voided to -999.0f wherever p_sfc < 50000 Pa so underground levels are never extrapolated)
+    auto u500_out = out.u500_mean;
+    auto v500_out = out.v500_mean;
+    if (u500_out.extent(0) > 0 && v500_out.extent(0) > 0) {
+        constexpr Real p500_pa  = Real(50000.0);
+        constexpr Real fill_val = Real(-999.0);
+        constexpr Real g_over_cp = static_cast<Real>(phys::g / phys::cp);
+        const Real ln_p500 = Kokkos::log(p500_pa);
+
+        Kokkos::parallel_for(
+            "diag.jet_500hpa",
+            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({ng, ng}, {ng + ny, ng + nx}),
+            KOKKOS_LAMBDA(int j, int i) {
+                Real u_sum = Real(0.0);
+                Real v_sum = Real(0.0);
+                int n_valid = 0;
+                const Real z_sfc = z_w(0, j, i);
+                const Real z_agl0 = Kokkos::max(Real(0.0), z_s(0, j, i) - z_sfc);
+
+                for (int e = 0; e < ne; ++e) {
+                    const Real pi0 = Kokkos::max(Real(0.05), pi_bar(0, j, i) + pip(e, 0, j, i));
+                    const Real th0 = th_bar(0, j, i) + thp(e, 0, j, i);
+                    const Real qv0 = Kokkos::max(Real(0.0), qv(e, 0, j, i));
+                    const Real thv0 = Kokkos::max(Real(150.0), th0 * (Real(1.0) + static_cast<Real>(phys::rv_rd_m1) * qv0));
+                    const Real pi_sfc = pi0 + g_over_cp * (z_agl0 / thv0);
+                    const Real p_sfc  = p0_r * pi_sfc * pi_sfc * pi_sfc * Kokkos::sqrt(pi_sfc);
+                    if (p_sfc < p500_pa) {
+                        continue;  // 500 hPa is underground -> never extrapolate
+                    }
+
+                    Real p_prev = p0_r * pi0 * pi0 * pi0 * Kokkos::sqrt(pi0);
+                    Real u_prev = Real(0.5) * (u(e, 0, j, i) + u(e, 0, j, i + 1));
+                    Real v_prev = has_y ? Real(0.5) * (v(e, 0, j, i) + v(e, 0, j + 1, i)) : Real(0.0);
+
+                    if (p_prev <= p500_pa) {
+                        // 500 hPa lies within the lowest half-cell [z_sfc, z_s(0)]
+                        u_sum += u_prev;
+                        v_sum += v_prev;
+                        ++n_valid;
+                        continue;
+                    }
+
+                    for (int k = 1; k < nz; ++k) {
+                        const Real pi_k = Kokkos::max(Real(0.05), pi_bar(k, j, i) + pip(e, k, j, i));
+                        const Real p_k  = p0_r * pi_k * pi_k * pi_k * Kokkos::sqrt(pi_k);
+                        const Real u_k  = Real(0.5) * (u(e, k, j, i) + u(e, k, j, i + 1));
+                        const Real v_k  = has_y ? Real(0.5) * (v(e, k, j, i) + v(e, k, j + 1, i)) : Real(0.0);
+
+                        if (p_k <= p500_pa) {
+                            const Real ln_p0 = Kokkos::log(Kokkos::max(Real(100.0), p_prev));
+                            const Real ln_p1 = Kokkos::log(Kokkos::max(Real(100.0), p_k));
+                            const Real denom = ln_p1 - ln_p0;
+                            const Real wt = (Kokkos::abs(denom) > Real(1.0e-7))
+                                                ? Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (ln_p500 - ln_p0) / denom))
+                                                : Real(0.0);
+                            u_sum += (Real(1.0) - wt) * u_prev + wt * u_k;
+                            v_sum += (Real(1.0) - wt) * v_prev + wt * v_k;
+                            ++n_valid;
+                            break;
+                        }
+                        p_prev = p_k;
+                        u_prev = u_k;
+                        v_prev = v_k;
+                    }
+                }
+
+                if (n_valid > 0) {
+                    const Real inv_n = Real(1.0) / static_cast<Real>(n_valid);
+                    u500_out(j, i) = u_sum * inv_n;
+                    v500_out(j, i) = v_sum * inv_n;
+                } else {
+                    u500_out(j, i) = fill_val;
+                    v500_out(j, i) = fill_val;
+                }
+            });
+    }
+}
+
+void update_hazard_swaths(const Grid& grid, const ReferenceState& ref,
+                          const State& state, EnsembleDiagnostics& out) {
+    // Refresh instantaneous severe/winter fields then update running swept maxima & accumulators
+    compute_convective_diagnostics(grid, ref, state, out);
+
+    const int ne = grid.cfg.n_ens;
+    const int nz = grid.cfg.nz;
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+
+    auto w      = state.w;
+    auto z_w    = grid.z_w;
+    auto pr_r   = state.precip_rain;
+    auto pr_i   = state.precip_ice;
+    auto prev_r = out.prev_precip_rain;
+    auto prev_i = out.prev_precip_ice;
+
+    auto uh25   = out.uh_2_5;
+    auto uh03   = out.uh_0_3;
+    auto gust   = out.gust_10m;
+    auto dbz    = out.dbz_comp;
+    auto hail   = out.hail_diam_mm;
+    auto ltng   = out.lightning_rate;
+    auto slr    = out.slr;
+    auto ptype  = out.ptype;
+
+    auto s_uh25 = out.swath_uh_2_5;
+    auto s_uh03 = out.swath_uh_0_3;
+    auto s_wup  = out.swath_w_up;
+    auto s_wdn  = out.swath_w_dn;
+    auto s_gust = out.swath_gust_10m;
+    auto s_dbz  = out.swath_dbz;
+    auto s_hail = out.swath_hail_mm;
+    auto s_ltng = out.swath_lightning;
+    auto fzra   = out.fzra_accum_mm;
+    auto snowcm = out.snow_accum_cm;
+
+    // Exclude outer dist < 4 Davies lateral sponge cells and mid-stratospheric Rayleigh sponge
+    // levels (z > 18 km MSL) from convective updraft/downdraft swath maxima so boundary/lid
+    // transients never pollute tropospheric convective swaths (full-column max|w| remains in main.cpp).
+    const bool dav_rim_x = (grid.cfg.bc_x == BoundaryType::Davies) && (nx > 12);
+    const bool dav_rim_y = (grid.cfg.bc_y == BoundaryType::Davies) && (ny > 12);
+    constexpr Real w_swath_z_max = Real(18000.0);
+
+    Kokkos::parallel_for(
+        "diag.update_swaths",
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, ng, ng}, {ne, ng + ny, ng + nx}),
+        KOKKOS_LAMBDA(int e, int j, int i) {
+            const int i_loc = i - ng;
+            const int j_loc = j - ng;
+            const bool in_rim4 = (dav_rim_x && (i_loc < 4 || i_loc >= nx - 4)) ||
+                                 (dav_rim_y && (j_loc < 4 || j_loc >= ny - 4));
+            Real w_up = Real(0.0), w_dn = Real(0.0);
+            if (!in_rim4) {
+                for (int k = 1; k < nz; ++k) {
+                    if (z_w(k, j, i) > w_swath_z_max) break;
+                    Real wk = w(e, k, j, i);
+                    if (wk > w_up) w_up = wk;
+                    if (-wk > w_dn) w_dn = -wk;
+                }
+            }
+            s_uh25(e, j, i) = Kokkos::max(s_uh25(e, j, i), uh25(e, j, i));
+            s_uh03(e, j, i) = Kokkos::max(s_uh03(e, j, i), uh03(e, j, i));
+            if (!in_rim4) {
+                s_wup(e, j, i) = Kokkos::max(s_wup(e, j, i), w_up);
+                s_wdn(e, j, i) = Kokkos::max(s_wdn(e, j, i), w_dn);
+            }
+            s_gust(e, j, i) = Kokkos::max(s_gust(e, j, i), gust(e, j, i));
+            s_dbz(e, j, i)  = Kokkos::max(s_dbz(e, j, i), dbz(e, j, i));
+            s_hail(e, j, i) = Kokkos::max(s_hail(e, j, i), hail(e, j, i));
+            s_ltng(e, j, i) = Kokkos::max(s_ltng(e, j, i), ltng(e, j, i));
+
+            // Incremental freezing-rain ice accretion [mm] & P3 snowfall depth [cm]
+            Real cur_r = pr_r(e, j, i);
+            Real cur_i = pr_i(e, j, i);
+            Real dr = Kokkos::max(Real(0.0), cur_r - prev_r(e, j, i));
+            Real di = Kokkos::max(Real(0.0), cur_i - prev_i(e, j, i));
+            prev_r(e, j, i) = cur_r;
+            prev_i(e, j, i) = cur_i;
+
+            int pt = static_cast<int>(ptype(e, j, i) + Real(0.5));
+            if (pt == static_cast<int>(PrecipType::FreezingRain)) {
+                fzra(e, j, i) += dr + di;
+            } else if (pt == static_cast<int>(PrecipType::Snow)) {
+                snowcm(e, j, i) += Real(0.1) * (di + dr) * slr(e, j, i);
+            } else if (di > Real(0.0)) {
+                snowcm(e, j, i) += Real(0.1) * di * slr(e, j, i);
+            }
+        });
+}
+
+void compute_ensemble_stats(const GridConfig& cfg, const View3D<Real>& field3d, Real threshold,
+                            View2D<Real>& mean2d, View2D<Real>& spread2d, View2D<Real>& prob2d) {
+    const int ne = cfg.n_ens;
+    const int ny = cfg.ny;
+    const int nx = cfg.nx;
+    const int ng = cfg.ng;
+
+    Kokkos::parallel_for(
+        "diag.ensemble_stats",
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({ng, ng}, {ng + ny, ng + nx}),
+        KOKKOS_LAMBDA(int j, int i) {
+            Real sum = Real(0.0);
+            int hits = 0;
+            for (int e = 0; e < ne; ++e) {
+                Real v = field3d(e, j, i);
+                sum += v;
+                if (v >= threshold) ++hits;
+            }
+            Real mean = sum / static_cast<Real>(ne);
+            Real var = Real(0.0);
+            if (ne > 1) {
+                for (int e = 0; e < ne; ++e) {
+                    Real d = field3d(e, j, i) - mean;
+                    var += d * d;
+                }
+                var /= static_cast<Real>(ne - 1);
+            }
+            mean2d(j, i)   = mean;
+            spread2d(j, i) = Kokkos::sqrt(var);
+            prob2d(j, i)   = static_cast<Real>(hits) / static_cast<Real>(ne);
+        });
+}
+
+}  // namespace echo::ensemble

@@ -1,0 +1,125 @@
+#pragma once
+
+#include "core/grid.hpp"
+#include "core/reference_state.hpp"
+#include "core/state.hpp"
+#include "core/types.hpp"
+#include <vector>
+
+namespace echo::da {
+
+enum class ObsType : int {
+    T2m      = 0,  // SWOB-ML / METAR / Buoy 2-meter temperature [K]
+    Q2m      = 1,  // SWOB-ML / METAR / Buoy 2-meter mixing ratio [kg kg^-1]
+    U10m     = 2,  // SWOB-ML / Buoy 10-meter u-wind [m s^-1]
+    V10m     = 3,  // SWOB-ML / Buoy 10-meter v-wind [m s^-1]
+    Theta3D  = 4,  // Upper-air / sounding potential temperature [K]
+    Qv3D     = 5,  // Upper-air / sounding water vapor mixing ratio [kg kg^-1]
+    U3D      = 6,  // Upper-air / fused-radar 3D u-wind [m s^-1]
+    V3D      = 7,  // Upper-air / fused-radar 3D v-wind [m s^-1]
+    RadarDBZ = 8,  // 3D Radar reflectivity [dBZ] (via P3 forward operator)
+    W3D      = 9,  // Fused multi-radar 3D vertical air velocity [m s^-1]
+    T3D      = 10  // AMDAR aircraft / radiosonde 3D air temperature [K]
+};
+
+// Single observation record (POD struct safe for Kokkos device views)
+struct Observation {
+    Real x_m = Real(0.0);         // Grid-relative x coordinate [m] from west interior edge
+    Real y_m = Real(0.0);         // Grid-relative y coordinate [m] from south interior edge
+    Real z_m = Real(2.0);         // Height above ground [m]
+    Real value = Real(0.0);       // Observed physical value
+    Real error_std = Real(1.0);   // Observation error standard deviation sigma_o
+    Real land_mask = Real(1.0);   // Station surface type: 1.0 = land (SWOB), 0.0 = water (buoy)
+    int type = 0;                 // static_cast<int>(ObsType)
+    Real time_s = Real(0.0);      // Observation timestamp [s] for 4D-LETKF asynchronous DA
+};
+
+struct LETKFConfig {
+    double horiz_loc_m = 40000.0;   // Gaspari-Cohn half-width R_h [m] (cutoff = 2 * R_h)
+    double vert_loc_m  = 3000.0;    // Gaspari-Cohn vertical half-width R_z [m]
+    double mult_inflation = 1.05;   // Baseline multiplicative covariance inflation rho >= 1.0
+    bool adaptive_inflation = true; // Desroziers et al. (2005) online adaptive inflation
+    double max_adaptive_inflation = 1.50; // Upper cap on adaptive inflation factor
+    double adaptive_blend = 0.70;         // Blend weight toward Desroziers innovation estimate in [0, 1]
+    double rtps_alpha = 0.70;       // Relaxation-to-Prior-Spread alpha in [0, 1] (Whitaker & Hamill 2012)
+    double qc_sigma = 5.0;          // Innovation gross-error rejection threshold
+    bool mask_aware_surface = true; // Prevent land SWOB obs from smearing across warm Great Lakes water
+    bool hydrostatic_rebalance = true; // Recompute discrete hydrostatic pi_p after analysis update
+    bool assimilate_hydrometeors = true; // Update qr/qi when radar obs are present
+    bool assimilate_w = true;            // Update interior vertical velocity w (fused multi-radar wind)
+    int weight_stride_xy = 1;            // Coarse-grid weight interpolation stride in x/y (e.g. 4 -> 16x fewer eigensolves)
+    int weight_stride_z  = 1;            // Coarse-grid weight interpolation stride in z (e.g. 2 -> 32x total speedup)
+};
+
+struct LETKFStats {
+    int total_obs = 0;
+    int assimilated_obs = 0;
+    int rejected_qc = 0;
+    double prior_rmse = 0.0;
+    double posterior_rmse = 0.0;
+    double mean_prior_spread = 0.0;
+    double mean_posterior_spread = 0.0;
+    double applied_inflation = 1.0; // Effective multiplicative inflation applied (incl. Desroziers)
+};
+
+// 4D-LETKF asynchronous observation-space trajectory buffer (Hunt et al. 2007):
+// Evaluates H(x^b_e(t_m)) on-the-fly at each observation's exact timestamp t_m during
+// the ensemble forward integration, then assimilates all time slots simultaneously at t_a.
+struct EnsembleObsTrajectory {
+    std::vector<Observation> obs_host;
+    View1D<Observation> obs_dev;
+    View2D<Real> yb_vals;     // (n_obs, n_ens) recorded H(x^b_e(t_m))
+    View1D<int> recorded;     // (n_obs) 1 once H(x^b_e(t_m)) has been recorded
+    int n_obs = 0;
+    int n_ens = 0;
+
+    EnsembleObsTrajectory() = default;
+    EnsembleObsTrajectory(const std::vector<Observation>& obs, int ensemble_members);
+
+    // Count how many observations have been recorded along the forecast trajectory
+    int count_recorded() const;
+};
+
+// Record H(x^b_e(sim_time_s)) for all unrecorded obs with |obs.time_s - sim_time_s| <= slot_half_width_s
+int record_obs_slot(const Grid& grid, const ReferenceState& ref,
+                    const State& state, double sim_time_s,
+                    double slot_half_width_s,
+                    EnsembleObsTrajectory& traj);
+
+// 4D-LETKF asynchronous assimilation using pre-recorded multi-time H(x^b_e(t_m)) trajectory
+LETKFStats assimilate_4d_letkf(const Grid& grid, const ReferenceState& ref,
+                               const LETKFConfig& cfg,
+                               const EnsembleObsTrajectory& traj,
+                               State& state);
+
+// Custom GPU-native Kokkos Local Ensemble Transform Kalman Filter (Hunt, Kostelich & Szunyogh 2007):
+//  - Zero external linear-algebra dependencies (self-contained in-register symmetric Jacobi eigensolver)
+//  - Mask-aware Gaspari-Cohn horizontal/vertical localization
+//  - Supports SWOB-ML surface obs, Great Lakes buoys, upper-air sondes, and P3 3D radar dBZ
+//  - Applies RTPS inflation and discrete hydrostatic rebalance to prevent acoustic shockwaves
+LETKFStats assimilate_letkf(const Grid& grid, const ReferenceState& ref,
+                            const LETKFConfig& cfg,
+                            const std::vector<Observation>& obs_host,
+                            State& state);
+
+// Incremental Analysis Update (IAU) tendency buffer:
+// Spreads the LETKF analysis increment smoothly across N_iau spin-up steps to eliminate
+// initialization gravity-wave shocks (standard in operational RRFS / RDPS / ECMWF cycling).
+struct IAUIncrement {
+    View4D<Real> du, dv, dw, dtheta_p, dpi_p, dqv;
+    int n_steps = 1;
+
+    IAUIncrement() = default;
+    explicit IAUIncrement(const GridConfig& cfg, int steps = 10);
+};
+
+// Enforce exact discrete vertical hydrostatic balance on pi_p while preserving column-mean pressure
+void hydrostatic_rebalance(const Grid& grid, const ReferenceState& ref, State& state);
+
+// Compute per-step IAU increment (analysis - background) / n_steps on device
+void compute_iau_increment(const State& bg, const State& analysis, IAUIncrement& inc);
+
+// Apply one step of the IAU increment to the evolving ensemble state
+void apply_iau_step(const Grid& grid, const IAUIncrement& inc, State& state);
+
+}  // namespace echo::da
