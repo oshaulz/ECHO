@@ -1,0 +1,146 @@
+#include "physics/radiation/radiation.hpp"
+#include "physics/radiation/radiation_column.hpp"
+
+namespace echo::radiation {
+
+namespace {
+
+struct CGridRadColumn {
+    int e, j, i;
+    View4D<Real> v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke;
+    View4D<StorageReal> v_rad;
+    ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
+    Grid::MetricView v_dz_s;
+    View2D<Real> v_lat, v_lon, v_land_mask, v_ice_frac, v_alb_land, v_em_land;
+    View2D<Real> v_slope_x, v_slope_y, v_sky_view;
+    View3D<Real> v_snow_swe, v_t_skin, v_sw_down, v_sw_net_sfc, v_lw_down, v_lw_net_sfc;
+
+    ECHO_INLINE Real lat_deg() const     { return v_lat(j, i); }
+    ECHO_INLINE Real lon_deg() const     { return v_lon(j, i); }
+    ECHO_INLINE Real land_mask() const   { return v_land_mask(j, i); }
+    ECHO_INLINE Real ice_frac() const    { return v_ice_frac(j, i); }
+    ECHO_INLINE Real albedo_land() const { return v_alb_land(j, i); }
+    ECHO_INLINE Real emiss_land() const  { return v_em_land(j, i); }
+    ECHO_INLINE Real slope_x() const     { return v_slope_x(j, i); }
+    ECHO_INLINE Real slope_y() const     { return v_slope_y(j, i); }
+    ECHO_INLINE Real sky_view() const    { return v_sky_view(j, i); }
+    ECHO_INLINE Real snow_swe() const    { return v_snow_swe(e, j, i); }
+    ECHO_INLINE Real t_skin() const      { return v_t_skin(e, j, i); }
+
+    ECHO_INLINE Real th_bar(int k) const  { return v_th_bar(k, j, i); }
+    ECHO_INLINE Real pi_bar(int k) const  { return v_pi_bar(k, j, i); }
+    ECHO_INLINE Real rho_bar(int k) const { return v_rho_bar(k, j, i); }
+    ECHO_INLINE Real dz_s(int k) const    { return v_dz_s(k, j, i); }
+
+    ECHO_INLINE Real thp(int k) const { return v_thp(e, k, j, i); }
+    ECHO_INLINE Real pip(int k) const { return v_pip(e, k, j, i); }
+    ECHO_INLINE Real qv(int k) const  { return v_qv(e, k, j, i); }
+    ECHO_INLINE Real qc(int k) const  { return v_qc(e, k, j, i); }
+    ECHO_INLINE Real nc(int k) const  { return v_nc(e, k, j, i); }
+    ECHO_INLINE Real qi(int k) const  { return v_qi(e, k, j, i); }
+    ECHO_INLINE Real qir(int k) const { return v_qir(e, k, j, i); }
+    ECHO_INLINE Real bir(int k) const { return v_bir(e, k, j, i); }
+    ECHO_INLINE Real ni(int k) const  { return v_ni(e, k, j, i); }
+    ECHO_INLINE Real tke(int k) const { return v_tke(e, k, j, i); }
+
+    ECHO_INLINE void set_sfc_fluxes(Real sw_dn, Real sw_net, Real lw_dn, Real lw_net) {
+        v_sw_down(e, j, i)    = sw_dn;
+        v_sw_net_sfc(e, j, i) = sw_net;
+        v_lw_down(e, j, i)    = lw_dn;
+        v_lw_net_sfc(e, j, i) = lw_net;
+    }
+
+    ECHO_INLINE void set_rad_tend(int k, Real dth_dt) {
+        v_rad(e, k, j, i) = static_cast<StorageReal>(dth_dt);
+    }
+};
+
+}  // namespace
+
+void compute_radiation(const Grid& grid, const ReferenceState& ref,
+                       const ModelConfig& mcfg, State& state, double sim_time_s) {
+    if (!mcfg.enable_radiation) return;
+
+    const int ne = grid.cfg.n_ens;
+    const int nz = grid.cfg.nz;
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+
+    const int doy = mcfg.start_day_of_year;
+    const double utc_now = mcfg.start_utc_seconds + sim_time_s;
+    const bool has_moist = mcfg.enable_microphysics;
+    const bool has_ice = mcfg.enable_microphysics && mcfg.enable_p3_ice;
+
+    auto thp = state.theta_p;
+    auto pip = state.pi_p;
+    auto qv  = state.qv;
+    auto qc  = state.qc;
+    auto nc  = state.nc;
+    auto qi  = state.qi;
+    auto qir = state.qir;
+    auto bir = state.bir;
+    auto ni  = state.ni;
+    auto tke = state.tke;
+    auto rad = state.rad_dth_dt;
+
+    auto th_bar  = ref.theta_bar;
+    auto pi_bar  = ref.pi_bar;
+    auto rho_bar = ref.rho_bar;
+    auto dz_s    = grid.dz_s;
+    auto lat     = grid.lat;
+    auto lon     = grid.lon;
+
+    auto land_mask  = state.sfc.land_mask;
+    auto ice_frac   = state.sfc.ice_frac;
+    auto alb_land   = state.sfc.albedo_land;
+    auto em_land    = state.sfc.emiss_land;
+    auto slope_x    = state.sfc.slope_x;
+    auto slope_y    = state.sfc.slope_y;
+    auto sky_view   = state.sfc.sky_view;
+    auto snow_swe   = state.sfc.snow_swe;
+    auto t_skin     = state.sfc.t_skin;
+    auto sw_down    = state.sfc.sw_down;
+    auto sw_net_sfc = state.sfc.sw_net;
+    auto lw_down    = state.sfc.lw_down;
+    auto lw_net_sfc = state.sfc.lw_net;
+
+    Kokkos::parallel_for(
+        "radiation.correlated_k_column",
+        make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
+        KOKKOS_LAMBDA(int e, int j, int i) {
+            CGridRadColumn col{
+                e, j, i,
+                thp, pip, qv, qc, nc, qi, qir, bir, ni, tke, rad,
+                th_bar, pi_bar, rho_bar, dz_s,
+                lat, lon, land_mask, ice_frac, alb_land, em_land,
+                slope_x, slope_y, sky_view,
+                snow_swe, t_skin, sw_down, sw_net_sfc, lw_down, lw_net_sfc
+            };
+            compute_radiation_column(col, nz, doy, utc_now, has_moist, has_ice);
+        });
+}
+
+void apply_radiation_tendency(const Grid& grid, const ModelConfig& mcfg,
+                              State& state, double dt) {
+    if (!mcfg.enable_radiation) return;
+
+    const int ne = grid.cfg.n_ens;
+    const int nz = grid.cfg.nz;
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+    const Real dt_r = static_cast<Real>(dt);
+
+    auto thp = state.theta_p;
+    auto rad = state.rad_dth_dt;
+
+    Kokkos::parallel_for(
+        "radiation.apply_tend",
+        make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
+        KOKKOS_LAMBDA(int e, int k, int j, int i) {
+            thp(e, k, j, i) += dt_r * static_cast<Real>(rad(e, k, j, i));
+        });
+}
+
+}  // namespace echo::radiation
