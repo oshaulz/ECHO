@@ -1,0 +1,191 @@
+#pragma once
+
+#include "core/grid.hpp"
+#include "core/reference_state.hpp"
+#include "core/state.hpp"
+#include "core/types.hpp"
+#include "dynamics/gale/gale_duhamel.hpp"
+#include "dynamics/gale/gale_helmholtz_3d.hpp"
+#include "dynamics/gale/gale_mpi.hpp"
+#include "dynamics/gale/gale_qdeim.hpp"
+#include "dynamics/gale/gale_tucker.hpp"
+#include "dynamics/gale/gale_types.hpp"
+#include "ensemble/stochastic.hpp"
+
+#include <memory>
+#include <vector>
+
+namespace echo::gale {
+
+// Per-step diagnostic & compression audit metrics returned by Gale3DDycore
+struct GaleStepStats {
+    double helm_rel_res       = 0.0;
+    double max_helm_rel_res   = 0.0;
+    int    helm_iters         = 0;
+
+    // 3-slab Tucker + RH/flux guard + Q-DEIM statistics
+    double active_3d_col_frac = 1.0;
+    double pct_calm_slabs     = 0.0;
+    double pct_front_slabs    = 0.0;
+    double pct_raw_slabs      = 0.0;
+    double qdeim_rad_col_frac = 1.0;
+
+    // Wet-cell stream-compacted 2M P3 statistics
+    double wet_p3_cell_frac   = 0.0;
+    double wet_p3_col_frac    = 0.0;
+
+    // Conservation & timing diagnostics
+    double dry_mass_total     = 0.0;
+    double dry_mass_rel_drift = 0.0;
+    double water_mass_total   = 0.0;
+    double precip_mass_total  = 0.0;
+    double water_rel_drift    = 0.0;
+    double step_wall_ms       = 0.0;
+
+    GaleCompressionStats comp_stats;
+};
+
+// Complete 3D Non-Hydrostatic ECHO-GALE Dynamical Core (Gate 1)
+//   - Interoperates natively with ECHO's Grid, ReferenceState, ModelConfig, SurfaceState, and State
+//   - Ensemble-ready (n_ens >= 1)
+//   - Uniform timestep dt = 15-60 s with zero acoustic substeps (off-centered Crank-Nicolson +
+//     exact-adjoint 3D SLEVE Helmholtz solved via zero-Allreduce Fused Preconditioned Chebyshev)
+//   - Conservative 3D Strang-split FFSL for dry air mass, momentum, and tracers (with automatic
+//     Duhamel/FFSL regime selection and strict hydrometeor positivity)
+//   - Decoupled 2D horizontal Smagorinsky (WRF km_opt=4) + 6th-order monotonic filter
+//   - Full 4-physics coupling: 100% 2 km MOST surface + MYNN/EDMF TKE PBL + Q-DEIM clear-sky
+//     Delta-Eddington radiation + persistent-thread wet-cell stream-compacted 2M P3 + diabatic d(pi')
+class Gale3DDycore {
+public:
+    Gale3DDycore(const Grid& grid, const ReferenceState& ref,
+                 const ModelConfig& mcfg, const GaleSettings& gcfg = GaleSettings{});
+
+    // Optional solver / filtering / MPI controls
+    void set_use_pcg_reference(bool use_pcg) { use_pcg_reference_ = use_pcg; }
+    void set_fp16_local_modes(bool fp16) { fp16_local_modes_ = fp16; }
+    void set_diff_6th_factor(double f) { diff_6th_factor_ = f; }
+    void set_tucker_audit_interval(int steps) { tucker_audit_interval_ = std::max(1, steps); }
+    void set_diag_interval(int steps) { diag_interval_ = std::max(1, steps); }
+    void set_mpi_halo(const GaleMpiHalo* mpi) { mpi_halo_ = mpi; }
+
+    // Synchronize dry density and initial mass baselines from an ECHO State
+    void import_from_state(const State& state);
+    void export_to_state(State& state) const;
+    void reset_mass_baselines(const State& state);
+
+    // Operational Davies lateral boundary relaxation & large-scale spectral nudging
+    void apply_davies_lbc(State& state, double dt);
+    void apply_spectral_nudging(State& state, double dt);
+
+    // Advance one full semi-implicit ECHO-GALE step (dynamics + transport + 4-physics + diabatic d(pi'))
+    void step(State& state, double dt_override = -1.0);
+
+    // Advance n_steps timesteps
+    void advance(State& state, int n_steps, double dt_override = -1.0);
+
+    // Run 3-slab Tucker compression + RH>95% / flux-variance guard + Q-DEIM basis audit
+    GaleCompressionStats run_tucker_qdeim_audit(const State& state, int ens_idx = 0);
+
+    const GaleStepStats&   last_stats() const { return stats_; }
+    const Gale3DHelmholtz& helmholtz()  const { return helm_; }
+    const View4D<double>&  rho_dry()    const { return rho_dry_; }
+
+    // Public for NVCC extended __host__ __device__ lambda compatibility
+    void init_metrics_and_workspace(double dt_init);
+    void rebuild_for_dt(double dt_new);
+    void step_member_dynamics(State& state, int e, double dt, bool compute_res = true);
+    void apply_smagorinsky_and_filter6(double dt);
+    void step_wet_compacted_p3(State& state, double dt);
+    void step_qdeim_radiation(State& state, double dt);
+    void sync_qdeim_to_device();
+    void apply_diabatic_exner_coupling(State& state);
+    void compute_mass_stats(const State& state);
+
+private:
+    const Grid&           grid_;
+    const ReferenceState& ref_;
+    ModelConfig           mcfg_;
+    GaleSettings          gcfg_;
+    Gale3DHelmholtz       helm_;
+
+    double cached_dt_          = -1.0;
+    bool   use_pcg_reference_  = false;
+    bool   fp16_local_modes_   = true;
+    double diff_6th_factor_    = 0.06;
+    int    tucker_audit_interval_ = 10;
+    int    diag_interval_      = 1;
+    int    step_counter_       = 0;
+
+    // Radiation subcycling & baseline mass tracking
+    bool   rad_initialized_    = false;
+    double last_rad_time_s_    = -1.0e30;
+    bool   baselines_set_      = false;
+    double init_dry_mass_      = 0.0;
+    double init_water_mass_    = 0.0;
+
+    // Precomputed 2D helper arrays on interior (ny, nx)
+    // (3D reference/metric fields read directly from ref_ and grid_ -> 0 B/cell duplication!)
+    View2D<double> davies_wt_;   // (ny, nx)
+    View2D<double> coriolis_;    // (ny, nx)
+
+    // Conservative dry air density (n_ens, nz, ny, nx) in FP64 (i-stride-1 matching State) for < 1e-13 conservation
+    View4D<double> rho_dry_;
+
+    // Lean preallocated per-member dynamics scratch (5 GaleView3D<Real> + 2 GaleView3D<double> = 36 B/cell,
+    // warp-coalesced LayoutLeft on GPU / L1-contiguous LayoutRight on CPU; stages aggressively aliased +
+    // FFSL borrows idle helm_.s_xkm1/s_tmp/s_gz during non-Helmholtz phases!)
+    GaleView3D<Real>   u_adv_;    // (ny, nx + 1, nz): u_adv -> u_dag -> u_mid
+    GaleView3D<Real>   v_adv_;    // (ny + 1, nx, nz): v_adv -> v_dag -> v_mid
+    GaleView3D<Real>   w_buf_;    // (ny, nx, nz + 1): omega_n -> w_adv -> w_dag -> om_mid
+    GaleView3D<Real>   thp_buf_;  // (ny, nx, nz): thp_adv -> thp_dag (also pre-physics thp when n_ens == 1)
+    GaleView3D<Real>   phi_adv_;  // (ny, nx, nz): phi_adv (also pre-physics qv when n_ens == 1)
+    GaleView3D<double> rhs_;      // (ny, nx, nz): Helmholtz RHS (also FFSL/Smag/grad_z scratch)
+    GaleView3D<double> dphi_;     // (ny, nx, nz): Helmholtz solution (also FFSL/Smag/grad_z scratch)
+
+    // Pre-physics snapshots for exact diabatic Exner pressure expansion & SPPT
+    // (allocated only when n_ens > 1; for n_ens == 1, thp_buf_ & phi_adv_ hold the pre-physics snapshots!)
+    View4D<Real> thp_pre_;
+    View4D<Real> qv_pre_;
+
+    // Persistent-thread wet-column stream compaction queues for 2M P3 (0.08 B/cell; no 3D cell queues!)
+    View1D<uint8_t> wet_col_flags_;
+    View1D<int>     wet_col_queue_;
+
+    // Per-tile (nt_y * nt_x) cached Q-DEIM operators & clear-sky flags for radiation
+    int nt_x_ = 0;
+    int nt_y_ = 0;
+    std::vector<uint8_t>       tile_is_clear_;
+    std::vector<QDeimOperator> tile_qdeim_;
+
+    // Device-resident Q-DEIM tile tables & sample scratch (0 host copies in step_qdeim_radiation!)
+    View1D<uint8_t> d_tile_is_clear_;
+    View1D<int>     d_qdeim_tile_ns_;
+    View1D<int>     d_qdeim_tile_off_;
+    View1D<int>     d_qdeim_proj_off_;
+    View1D<int>     d_qdeim_samp_j_;
+    View1D<int>     d_qdeim_samp_i_;
+    View1D<double>  d_qdeim_proj_;
+    View2D<double>  d_qdeim_rad_samp_;
+    View2D<double>  d_qdeim_sfc_samp_;
+    int             total_qdeim_samples_ = 0;
+    int             total_qdeim_tiles_   = 0;
+
+    // Device-resident spectral nudging DCT-II tables & cached center z-profile
+    std::vector<double> z_center_host_;
+    View1D<double>      d_z_center_;
+    int                 nudge_nmx_ = 0;
+    int                 nudge_nmy_ = 0;
+    View2D<double>      d_nudge_cx_;
+    View2D<double>      d_nudge_cy_;
+    View3D<double>      d_nudge_tmp_y_;
+    View3D<double>      d_nudge_coeff_;
+    View3D<double>      d_nudge_row_x_;
+
+    // Optional ensemble stochastic physics (SPPT / SKEB) and MPI halo exchange
+    std::unique_ptr<echo::ensemble::StochasticEngine> stoch_;
+    const GaleMpiHalo* mpi_halo_ = nullptr;
+
+    GaleStepStats stats_;
+};
+
+}  // namespace echo::gale
