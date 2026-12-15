@@ -1,0 +1,1198 @@
+#include "core/config.hpp"
+#include "core/grid.hpp"
+#include "core/reference_state.hpp"
+#include "core/state.hpp"
+#include "dynamics/boundary.hpp"
+#include "dynamics/dycore.hpp"
+#include "dynamics/gale/gale_3d.hpp"
+#include "dynamics/gale/gale_da.hpp"
+#include "dynamics/gale/gale_hazards.hpp"
+#include "ensemble/diagnostics.hpp"
+#include "ensemble/letkf.hpp"
+#include "ensemble/stochastic.hpp"
+#include "io/real_case_io.hpp"
+#include "io/snapshot_writer.hpp"
+#include "physics/surface/surface_layer.hpp"
+
+#include <chrono>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace {
+
+// Propagate cold-start 3D IC perturbations into top soil/skin temperature (zero-mean across members)
+// and run zero-dt diagnostic MOST step_surface so every ensemble member carries physically consistent,
+// flow-correlated (t2m, q2m, u10m, v10m) spread before MM-LETKF / LETKF assimilation.
+void sync_surface_ic_diagnostics(const echo::Grid& grid,
+                                 const echo::ReferenceState& ref,
+                                 const echo::ModelConfig& mcfg,
+                                 echo::State& state,
+                                 bool perturb_soil) {
+    if (!mcfg.enable_surface) return;
+    const int ne = grid.cfg.n_ens;
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+
+    if (perturb_soil && ne > 1) {
+        auto thp   = state.theta_p;
+        auto pip   = state.pi_p;
+        auto pib   = ref.pi_bar;
+        auto land  = state.sfc.land_mask;
+        auto swe   = state.sfc.snow_swe;
+        auto tsoil = state.sfc.t_soil;
+        auto tskin = state.sfc.t_skin;
+        Kokkos::parallel_for(
+            "main.sync_ic_soil_pert",
+            Kokkos::MDRangePolicy<echo::ExecSpace, Kokkos::Rank<2>>({ng, ng}, {ng + ny, ng + nx}),
+            KOKKOS_LAMBDA(int j, int i) {
+                if (land(j, i) <= echo::Real(0.5)) return;
+                echo::Real thp_mean = echo::Real(0.0);
+                for (int e = 0; e < ne; ++e) thp_mean += thp(e, 0, j, i);
+                thp_mean /= static_cast<echo::Real>(ne);
+                for (int e = 0; e < ne; ++e) {
+                    echo::Real pi0 = Kokkos::max(echo::Real(0.2), pib(0, j, i) + pip(e, 0, j, i));
+                    echo::Real dt0 = echo::Real(0.5) * (thp(e, 0, j, i) - thp_mean) * pi0;
+                    echo::Real cap = (swe(e, j, i) > echo::Real(0.01)) ? echo::Real(273.15) : echo::Real(340.0);
+                    echo::Real ts0 = Kokkos::max(echo::Real(200.0), Kokkos::min(cap, tsoil(e, 0, j, i) + dt0));
+                    tsoil(e, 0, j, i) = ts0;
+                    tskin(e, j, i)    = ts0;
+                }
+            });
+    }
+
+    echo::surface::step_surface(grid, ref, mcfg, state, 0.0);
+    echo::bc::fill_2d_ens_halos_1(state.sfc.t2m, grid.cfg);
+    echo::bc::fill_2d_ens_halos_1(state.sfc.q2m, grid.cfg);
+    echo::bc::fill_2d_ens_halos_1(state.sfc.u10m, grid.cfg);
+    echo::bc::fill_2d_ens_halos_1(state.sfc.v10m, grid.cfg);
+}
+
+// Gently couple top two land soil layers (5 cm + 25 cm) to the lowest-level atmospheric DA increment
+// so ground thermal inertia supports rather than fights assimilated SWOB-ML T2m innovations.
+void couple_soil_to_da_increment(const echo::Grid& grid,
+                                 const echo::ReferenceState& ref,
+                                 const echo::View4D<echo::Real>& bg_thp,
+                                 echo::State& state) {
+    const int ne = grid.cfg.n_ens;
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+
+    auto thp   = state.theta_p;
+    auto pip   = state.pi_p;
+    auto pib   = ref.pi_bar;
+    auto land  = state.sfc.land_mask;
+    auto swe   = state.sfc.snow_swe;
+    auto tsoil = state.sfc.t_soil;
+    auto tskin = state.sfc.t_skin;
+
+    Kokkos::parallel_for(
+        "main.couple_soil_da",
+        echo::make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
+        KOKKOS_LAMBDA(int e, int j, int i) {
+            if (land(j, i) <= echo::Real(0.5)) return;
+            echo::Real pi0 = Kokkos::max(echo::Real(0.2), pib(0, j, i) + pip(e, 0, j, i));
+            echo::Real dT0 = (thp(e, 0, j, i) - bg_thp(e, 0, j, i)) * pi0;
+            dT0 = Kokkos::max(echo::Real(-8.0), Kokkos::min(echo::Real(8.0), dT0));
+            echo::Real cap = (swe(e, j, i) > echo::Real(0.01)) ? echo::Real(273.15) : echo::Real(340.0);
+            echo::Real t0_new = Kokkos::max(echo::Real(200.0), Kokkos::min(cap, tsoil(e, 0, j, i) + echo::Real(0.75) * dT0));
+            echo::Real t1_new = Kokkos::max(echo::Real(200.0), Kokkos::min(echo::Real(340.0), tsoil(e, 1, j, i) + echo::Real(0.35) * dT0));
+            tsoil(e, 0, j, i) = t0_new;
+            tsoil(e, 1, j, i) = t1_new;
+            tskin(e, j, i)    = t0_new;
+        });
+}
+
+void print_usage() {
+    std::cout << "\nUsage:\n"
+              << "  echo smoke [--rk3]                     Run 4-member ECHO (GALE) smoke test (--rk3 for RK3-HEVI)\n"
+              << "  echo info                              Print operational domain presets (incl. hrrr_hrdps_2km)\n"
+              << "  echo config-init [options]             Generate a commented .toml config file\n"
+              << "  echo config-check --config <file>      Validate a .toml config & print summary\n"
+              << "  echo run [--config <file>] [options]   Run a real-case forecast / DA cycle\n"
+              << "\nOptions for 'echo config-init':\n"
+              << "  --preset <name>       hrrr_hrdps_2km | great_lakes_2km | north_america_stretched_gl2km |\n"
+              << "                        north_america_6to12km | custom\n"
+              << "  --pulse               Enable optional ECHO-PULSE (Path A: plumes + super-particles)\n"
+              << "  --hybrid-amr          Enable optional ECHO-PULSE (Path B: sparse AMR + super-particles)\n"
+              << "  --out <file.toml>     Output path (prints to stdout if omitted)\n"
+              << "\nOptions for 'echo config-check':\n"
+              << "  --config <file.toml>  Path to ECHO TOML/INI config file\n"
+              << "  --set <sec.key=val>   Apply inline override (repeatable)\n"
+              << "\nOptions for 'echo run' (CLI flags override --config values):\n"
+              << "  --config <file.toml>  Load full run configuration from TOML/INI file\n"
+              << "  --dycore <name>       Dynamical core: gale (default) | rk3_hevi (reference baseline)\n"
+              << "  --set <sec.key=val>   Inline config override, e.g. --set gale.enable_hazards=true (repeatable)\n"
+              << "  --pulse / --no-pulse  Quick toggle for optional ECHO-PULSE sub-grid physics\n"
+              << "  --init <file>         Input echo_init.nc (GDPS/RDPS/RAP/RRFS + WCPS/GLERL + DEM)\n"
+              << "  --lbc <file>          Time-varying echo_lbc.nc for Davies boundary sponge & spectral nudging\n"
+              << "  --obs <file>          SWOB-ML / buoy / sonde observations CSV\n"
+              << "  --fused-radar <file>  Fused multi-radar CF-1.10 NetCDF-4 (u,v,w,dBZ,dual-pol)\n"
+              << "  --radar-nudge         Apply gentle dual-pol P3 & moisture spin-up nudging\n"
+              << "  --restart-in <file>   Warm-start ensemble state from previous cycle restart\n"
+              << "  --restart-out <file>  Save ensemble restart state at end of run (6-min/1h cycling)\n"
+              << "  --out <file>          Output CF-1.10 NetCDF-4 ensemble forecast (default: echo_forecast.nc)\n"
+              << "  --n-ens <N>           Ensemble member count (default: 16; 1 = deterministic)\n"
+              << "  --hours <H>           Forecast duration in hours (default: 6.0)\n"
+              << "  --minutes <M>         Forecast duration in minutes (overrides --hours)\n"
+              << "  --dt <sec>            Macro-timestep [s] (default: 60.0 GALE; 10.0 RK3-HEVI)\n"
+              << "  --out-interval <sec>  Forecast output cadence [s] (default: 1800)\n"
+              << "  --iau-steps <N>       IAU ramp steps after DA analysis (default: 10)\n"
+              << "  --horiz-loc <m>       LETKF horizontal localization half-width [m] (default: 40000)\n"
+              << "  --no-letkf            Skip LETKF / 4D-MM-LETKF assimilation even if obs are supplied\n"
+              << "  --no-stochastic       Disable SPPT/SKEB stochastic perturbations\n"
+              << "  --no-members          Omit per-member 4D arrays from forecast output (smaller file)\n"
+              << "  --seed <int>          PRNG seed for ensemble IC & SPPT/SKEB (default: 424242)\n";
+}
+
+void print_config_summary(const echo::RunConfig& rcfg, const std::vector<std::string>& warnings) {
+    auto est = echo::estimate_config_memory_mb(rcfg);
+    std::cout << "\n[ECHO Config Summary]\n"
+              << "  Preset    : " << rcfg.preset << "\n"
+              << "  Grid      : " << rcfg.grid.nx << " x " << rcfg.grid.ny << " x " << rcfg.grid.nz
+              << " (dx=" << std::fixed << std::setprecision(0) << rcfg.grid.dx
+              << " m, z_top=" << rcfg.grid.z_top << " m, n_ens=" << rcfg.grid.n_ens
+              << (rcfg.grid.enable_horiz_stretch ? ", C^2 stretched" : ", uniform") << ")\n"
+              << "  Dynamics  : dycore=" << echo::to_string(rcfg.model.dycore)
+              << ", dt=" << std::setprecision(1) << rcfg.model.dt << " s";
+    if (rcfg.model.dycore == echo::DycoreType::GALE) {
+        std::cout << ", 0 acoustic substeps";
+    } else {
+        std::cout << ", n_acoustic=" << rcfg.model.n_acoustic;
+    }
+    std::cout << ", spectral_nudging=" << (rcfg.model.enable_spectral_nudging ? "ON" : "OFF") << "\n";
+
+    if (rcfg.model.dycore == echo::DycoreType::GALE) {
+        const auto& g = rcfg.model.gale;
+        std::cout << "  ECHO-GALE : alpha_si=" << std::setprecision(2) << g.alpha_si
+                  << ", n_fast=" << g.n_fast_modes
+                  << ", cheb=" << g.cheb_outer_iters << "x" << g.cheb_local_sweeps
+                  << ", duhamel=" << (g.enable_duhamel ? "ON" : "OFF")
+                  << ", qdeim=" << (g.enable_qdeim ? "ON" : "OFF")
+                  << ", wet_p3=" << (g.enable_wet_p3_compaction ? "ON" : "OFF")
+                  << ", hazards_500m=" << (g.enable_hazards ? "ON" : "OFF") << "\n";
+    }
+
+    std::cout << "  Physics   : turb=" << (rcfg.model.enable_turbulence ? "ON" : "OFF")
+              << ", pbl=" << (rcfg.model.enable_pbl_tke ? "ON" : "OFF")
+              << ", sfc=" << (rcfg.model.enable_surface ? "ON" : "OFF")
+              << ", rad=" << (rcfg.model.enable_radiation ? "ON" : "OFF")
+              << ", p3=" << (rcfg.model.enable_microphysics ? "ON" : "OFF") << "\n";
+
+    if (rcfg.model.pulse.enabled) {
+        const auto& p = rcfg.model.pulse;
+        std::cout << "  PULSE     : ON (mode=" << echo::to_string(p.mode)
+                  << ", plumes=" << (p.enable_plumes ? "ON" : "OFF")
+                  << ", super_particles=" << (p.enable_super_particles ? "ON" : "OFF")
+                  << ", swath_2km=" << (p.enable_surface_swath_2km ? "ON" : "OFF")
+                  << ", sub_dt=" << std::setprecision(1) << p.sub_dt << " s)\n";
+    } else {
+        std::cout << "  PULSE     : OFF (optional; enable via [pulse] enabled=true or --pulse)\n";
+    }
+
+    std::cout << "  LETKF/IAU : " << (rcfg.letkf.enabled ? "ON" : "OFF")
+              << " (iau_steps=" << rcfg.letkf.iau_steps
+              << ", horiz_loc=" << std::setprecision(0) << rcfg.letkf.horiz_loc_m << " m)\n"
+              << "  Horizon   : " << std::setprecision(2) << (rcfg.io.duration_s / 3600.0)
+              << " h (output every " << std::setprecision(0) << rcfg.io.out_interval_s << " s)\n"
+              << "  Est. Mem  : " << std::setprecision(1) << est.total_mb / 1024.0
+              << " GiB total (" << std::setprecision(0) << est.bytes_per_cell
+              << " B/cell: state=" << std::setprecision(1) << est.state_mb / 1024.0
+              << ", grid+ref=" << est.grid_ref_mb / 1024.0
+              << ", lbc=" << est.lbc_mb / 1024.0
+              << ", dycore=" << est.dycore_mb / 1024.0
+              << ", pulse=" << est.pulse_pools_mb / 1024.0 << " GiB)\n";
+
+    for (const auto& w : warnings) {
+        std::cout << "  [WARN] " << w << "\n";
+    }
+}
+
+int run_config_init(int argc, char* argv[]) {
+    std::string preset = "great_lakes_2km";
+    std::string out_path;
+    bool enable_pulse = false;
+    bool hybrid_amr = false;
+
+    for (int a = 2; a < argc; ++a) {
+        std::string arg = argv[a];
+        if (arg == "--preset" && a + 1 < argc) {
+            preset = argv[++a];
+        } else if (arg == "--out" && a + 1 < argc) {
+            out_path = argv[++a];
+        } else if (arg == "--pulse") {
+            enable_pulse = true;
+        } else if (arg == "--hybrid-amr") {
+            enable_pulse = true;
+            hybrid_amr = true;
+        } else if (arg == "--help" || arg == "-h") {
+            print_usage();
+            return 0;
+        } else {
+            std::cerr << "[ECHO] Unknown option for config-init: " << arg << "\n";
+            return 1;
+        }
+    }
+
+    echo::RunConfig cfg;
+    if (!echo::make_preset_config(preset, cfg, enable_pulse)) {
+        std::cerr << "[ECHO] Unknown preset '" << preset << "'.\n";
+        return 1;
+    }
+    if (hybrid_amr) {
+        cfg.model.pulse.enabled = true;
+        cfg.model.pulse.mode = echo::PulseMode::HybridAmrPulseB;
+        cfg.model.pulse.enable_plumes = false;
+        cfg.model.pulse.enable_super_particles = true;
+    }
+
+    if (out_path.empty()) {
+        std::cout << "\n" << echo::serialize_config_toml(cfg);
+        return 0;
+    }
+
+    std::string err;
+    if (!echo::write_config_file(out_path, cfg, err)) {
+        std::cerr << "[ECHO] " << err << "\n";
+        return 1;
+    }
+    std::cout << "\n[ECHO] Wrote config preset '" << preset << "' (pulse="
+              << echo::to_string(cfg.model.pulse.mode) << ") -> " << out_path << "\n";
+    return 0;
+}
+
+int run_config_check(int argc, char* argv[]) {
+    std::string config_path;
+    std::vector<std::string> overrides;
+
+    for (int a = 2; a < argc; ++a) {
+        std::string arg = argv[a];
+        if (arg == "--config" && a + 1 < argc) {
+            config_path = argv[++a];
+        } else if (arg == "--set" && a + 1 < argc) {
+            overrides.push_back(argv[++a]);
+        } else if (arg == "--help" || arg == "-h") {
+            print_usage();
+            return 0;
+        } else {
+            std::cerr << "[ECHO] Unknown option for config-check: " << arg << "\n";
+            return 1;
+        }
+    }
+
+    if (config_path.empty()) {
+        std::cerr << "[ECHO] --config <file.toml> is required for 'echo config-check'.\n";
+        return 1;
+    }
+
+    echo::RunConfig cfg;
+    echo::make_preset_config("great_lakes_2km", cfg, false);
+    std::string err;
+    if (!echo::load_config_file(config_path, cfg, err)) {
+        std::cerr << "[ECHO] Config parse error: " << err << "\n";
+        return 1;
+    }
+    for (const auto& ov : overrides) {
+        if (!echo::apply_config_override(cfg, ov, err)) {
+            std::cerr << "[ECHO] Override error: " << err << "\n";
+            return 1;
+        }
+    }
+
+    std::vector<std::string> warnings;
+    if (!echo::validate_config(cfg, warnings, err)) {
+        std::cerr << "[ECHO] Config validation FAILED: " << err << "\n";
+        return 1;
+    }
+
+    print_config_summary(cfg, warnings);
+    std::cout << "\n[ECHO] Config OK.\n";
+    return 0;
+}
+
+int run_real_case_gale(const echo::RunConfig& rcfg) {
+    const std::string& init_path        = rcfg.io.init_path;
+    const std::string& lbc_path         = rcfg.io.lbc_path;
+    const std::string& obs_path         = rcfg.io.obs_path;
+    const std::string& fused_radar_path = rcfg.io.fused_radar_path;
+    const std::string& restart_in_path  = rcfg.io.restart_in_path;
+    const std::string& restart_out_path = rcfg.io.restart_out_path;
+    const std::string& out_path         = rcfg.io.out_path;
+
+    const int      n_ens              = rcfg.grid.n_ens;
+    const double   duration_s         = rcfg.io.duration_s;
+    const double   dt                 = rcfg.model.dt;
+    const double   out_interval_s     = rcfg.io.out_interval_s;
+    const int      iau_steps          = rcfg.letkf.iau_steps;
+    const bool     enable_letkf       = rcfg.letkf.enabled;
+    const bool     enable_radar_nudge = rcfg.io.radar_nudge;
+    const bool     save_members       = rcfg.io.save_members;
+    const uint64_t seed               = rcfg.model.rng_seed;
+
+    if (init_path.empty()) {
+        std::cerr << "[ECHO] --init <echo_init.nc> (or [io] init in --config) is required for 'echo run'.\n";
+        print_usage();
+        return 1;
+    }
+
+    // 1. Load real-case init file (Grid + SLEVE + ReferenceState + State + SurfaceState)
+    echo::io::CaseMetadata meta;
+    std::unique_ptr<echo::Grid> grid;
+    std::unique_ptr<echo::ReferenceState> ref;
+    std::unique_ptr<echo::State> state;
+    if (!echo::io::load_init_netcdf(init_path, n_ens, meta, grid, ref, state)) {
+        return 1;
+    }
+
+    std::cout << "\n[ECHO-GALE Run] Loaded " << init_path << " (" << meta.source_model << ", valid "
+              << meta.valid_time_utc << ")\n";
+    std::cout << "  Grid      : " << grid->cfg.nx << " x " << grid->cfg.ny << " x " << grid->cfg.nz
+              << " (dx=" << std::fixed << std::setprecision(0) << grid->cfg.dx
+              << " m, z_top=" << grid->cfg.z_top << " m, n_ens=" << grid->cfg.n_ens
+              << ", state=" << std::setprecision(1) << state->memory_mb() << " MB)\n";
+
+    // 2. Optional warm-cycling restart
+    bool warm_started = false;
+    if (!restart_in_path.empty()) {
+        if (echo::io::load_restart_netcdf(restart_in_path, *grid, *state)) {
+            warm_started = true;
+            std::cout << "  Warm Start: Loaded restart state from " << restart_in_path
+                      << " (t=" << state->sim_time_s << " s)\n";
+            state->sim_time_s = 0.0;
+        } else {
+            std::cerr << "[ECHO] Warning: Failed to load restart " << restart_in_path
+                      << "; proceeding with cold start.\n";
+        }
+    }
+
+    // 3. Finalize operational ModelConfig & GaleSettings from RunConfig + init metadata
+    echo::ModelConfig mcfg = rcfg.model;
+    mcfg.dycore = echo::DycoreType::GALE;
+    mcfg.start_day_of_year = static_cast<int>(std::lround(meta.day_of_year));
+    mcfg.start_utc_seconds = meta.utc_hour * 3600.0;
+    mcfg.enable_sppt = rcfg.model.enable_sppt && (n_ens > 1);
+    mcfg.enable_skeb = rcfg.model.enable_skeb && (n_ens > 1);
+
+    // Clamp n_fast_modes cleanly if the loaded init file has fewer vertical levels than preset
+    echo::GaleSettings gcfg = mcfg.gale;
+    gcfg.n_fast_modes = std::max(1, std::min(grid->cfg.nz, gcfg.n_fast_modes));
+
+    // 4. Balanced zero-mean IC perturbations for cold-started ensembles
+    if (n_ens > 1 && !warm_started) {
+        echo::ensemble::StochasticEngine::add_ic_perturbations(
+            *grid, *state, echo::Real(0.8), echo::Real(1.2), echo::Real(0.0006), seed, 8);
+        echo::gale::hydrostatic_terrain_rebalance(*grid, *ref, *state, true);
+        sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/true);
+        std::cout << "  Ensemble  : Generated " << n_ens << " hydrostatically balanced IC members\n";
+    } else if (!warm_started) {
+        sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
+    }
+
+    // 5. Optional gentle fused-radar dual-pol P3 spin-up nudging
+    echo::io::FusedRadarConfig radar_cfg;
+    if (!fused_radar_path.empty() && enable_radar_nudge) {
+        if (echo::io::apply_fused_radar_nudging(fused_radar_path, *grid, *ref, radar_cfg, *state)) {
+            std::cout << "  RadarSpin : Applied dual-pol P3 hydrometeor & moisture nudging from "
+                      << fused_radar_path << "\n";
+        }
+    }
+
+    // 5b. Load surface/upper-air obs CSV; for deterministic (n_ens == 1) / --no-letkf runs,
+    // apply zero-VRAM host-CPU Barnes/OI assimilation BEFORE Gale3DDycore allocates GPU workspace!
+    std::vector<echo::da::Observation> all_obs;
+    int holdout_skipped = 0;
+    if (!obs_path.empty()) {
+        if (echo::io::load_obs_csv(obs_path, *grid, all_obs, &holdout_skipped)) {
+            std::cout << "  Obs CSV   : Loaded " << all_obs.size() << " observations from " << obs_path
+                      << " (" << holdout_skipped << " blind holdout stations excluded)\n";
+        }
+    }
+    if (!(enable_letkf && n_ens >= 2) && !all_obs.empty()) {
+        echo::io::apply_surface_obs_oi(*grid, *ref, all_obs, *state);
+    }
+
+    // 6. Initialize ECHO-GALE 3D semi-implicit dynamical core (with SPPT/SKEB & 3D SLEVE Helmholtz)
+    echo::gale::Gale3DDycore dycore(*grid, *ref, mcfg, gcfg);
+    dycore.import_from_state(*state);
+
+    // 7. Load fused multi-radar superobs and run Horizontal-SO(2) 4D-MM-LETKF (when n_ens >= 2)
+    if (!fused_radar_path.empty()) {
+        size_t before = all_obs.size();
+        if (echo::io::load_fused_radar_obs(fused_radar_path, *grid, radar_cfg, all_obs)) {
+            std::cout << "  FusedRadar: Extracted " << (all_obs.size() - before)
+                      << " support-weighted (u,v,w,dBZ) superobs from " << fused_radar_path << "\n";
+        }
+    }
+
+    bool use_iau = false;
+    echo::da::IAUIncrement iau_inc;
+    if (enable_letkf && n_ens >= 2 && !all_obs.empty()) {
+        // Stash only the 6 IAU background fields directly into iau_inc (eliminates 5.83 GB bg_copy State!)
+        if (iau_steps > 0) {
+            iau_inc = echo::da::IAUIncrement(grid->cfg, iau_steps);
+            Kokkos::deep_copy(iau_inc.du, state->u);
+            Kokkos::deep_copy(iau_inc.dv, state->v);
+            Kokkos::deep_copy(iau_inc.dw, state->w);
+            Kokkos::deep_copy(iau_inc.dtheta_p, state->theta_p);
+            Kokkos::deep_copy(iau_inc.dpi_p, state->pi_p);
+            Kokkos::deep_copy(iau_inc.dqv, state->qv);
+        }
+
+        echo::gale::MorphLETKFConfig mda_cfg;
+        mda_cfg.letkf_cfg.horiz_loc_m           = rcfg.letkf.horiz_loc_m;
+        mda_cfg.letkf_cfg.vert_loc_m            = rcfg.letkf.vert_loc_m;
+        mda_cfg.letkf_cfg.mult_inflation        = rcfg.letkf.mult_inflation;
+        mda_cfg.letkf_cfg.adaptive_inflation    = rcfg.letkf.adaptive_inflation;
+        mda_cfg.letkf_cfg.rtps_alpha            = rcfg.letkf.rtps_alpha;
+        mda_cfg.letkf_cfg.mask_aware_surface    = rcfg.letkf.mask_aware_surface;
+        mda_cfg.letkf_cfg.hydrostatic_rebalance = rcfg.letkf.hydrostatic_rebalance;
+        mda_cfg.letkf_cfg.weight_stride_xy      = rcfg.letkf.weight_stride_xy;
+        mda_cfg.letkf_cfg.weight_stride_z       = rcfg.letkf.weight_stride_z;
+        bool has_w3d_obs = false;
+        for (const auto& o : all_obs) {
+            if (o.type == static_cast<int>(echo::da::ObsType::W3D)) { has_w3d_obs = true; break; }
+        }
+        mda_cfg.letkf_cfg.assimilate_w          = has_w3d_obs;
+        mda_cfg.enable_hydrostatic_rebalance    = rcfg.letkf.hydrostatic_rebalance;
+        mda_cfg.enable_continuity_projection    = true;
+        mda_cfg.projection_dt_s                 = dt;
+
+        auto t_da0 = std::chrono::steady_clock::now();
+        auto mstats = echo::gale::GaleMorphingLETKF::assimilate(
+            *grid, *ref, dycore.helmholtz(), mda_cfg, all_obs, *state);
+        Kokkos::fence();
+        double da_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_da0).count();
+
+        std::cout << "  MM-LETKF  : " << mstats.letkf_stats.assimilated_obs << "/"
+                  << mstats.letkf_stats.total_obs << " assimilated ("
+                  << mstats.letkf_stats.rejected_qc << " QC rejected) in "
+                  << std::setprecision(2) << da_s << " s | RMSE " << std::setprecision(3)
+                  << mstats.prior_obs_rmse << " -> " << mstats.posterior_obs_rmse
+                  << " | shift=" << std::setprecision(0) << mstats.mean_shift_mag_m
+                  << " m | min_detJ=" << std::setprecision(3) << mstats.min_jacobian_det << "\n";
+
+        if (iau_steps > 0 && mstats.letkf_stats.assimilated_obs > 0) {
+            if (mcfg.enable_surface) {
+                couple_soil_to_da_increment(*grid, *ref, iau_inc.dtheta_p, *state);
+            }
+            const echo::Real inv_n = echo::Real(1.0) / static_cast<echo::Real>(std::max(1, iau_inc.n_steps));
+            const int ne = state->n_ens;
+            const int nz = state->nz;
+            const int ny = state->ny_tot;
+            const int nx = state->nx_tot;
+
+            auto du   = iau_inc.du;       auto s_u = state->u;
+            auto dv   = iau_inc.dv;       auto s_v = state->v;
+            auto dw   = iau_inc.dw;       auto s_w = state->w;
+            auto dt_v = iau_inc.dtheta_p; auto s_t = state->theta_p;
+            auto dp_v = iau_inc.dpi_p;    auto s_p = state->pi_p;
+            auto dq_v = iau_inc.dqv;      auto s_q = state->qv;
+
+            Kokkos::parallel_for(
+                "iau.swap_u",
+                Kokkos::MDRangePolicy<echo::ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, ny, nx + 1}),
+                KOKKOS_LAMBDA(int e, int k, int j, int i) {
+                    const echo::Real bg = du(e, k, j, i);
+                    du(e, k, j, i) = (s_u(e, k, j, i) - bg) * inv_n;
+                    s_u(e, k, j, i) = bg;
+                });
+
+            Kokkos::parallel_for(
+                "iau.swap_v",
+                Kokkos::MDRangePolicy<echo::ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, ny + 1, nx}),
+                KOKKOS_LAMBDA(int e, int k, int j, int i) {
+                    const echo::Real bg = dv(e, k, j, i);
+                    dv(e, k, j, i) = (s_v(e, k, j, i) - bg) * inv_n;
+                    s_v(e, k, j, i) = bg;
+                });
+
+            Kokkos::parallel_for(
+                "iau.swap_w",
+                Kokkos::MDRangePolicy<echo::ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz + 1, ny, nx}),
+                KOKKOS_LAMBDA(int e, int k, int j, int i) {
+                    const echo::Real bg = dw(e, k, j, i);
+                    dw(e, k, j, i) = (k > 0 && k < nz) ? ((s_w(e, k, j, i) - bg) * inv_n) : echo::Real(0.0);
+                    s_w(e, k, j, i) = bg;
+                });
+
+            Kokkos::parallel_for(
+                "iau.swap_scalars",
+                Kokkos::MDRangePolicy<echo::ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, ny, nx}),
+                KOKKOS_LAMBDA(int e, int k, int j, int i) {
+                    const echo::Real bg_t = dt_v(e, k, j, i);
+                    const echo::Real bg_p = dp_v(e, k, j, i);
+                    const echo::Real bg_q = dq_v(e, k, j, i);
+                    dt_v(e, k, j, i) = (s_t(e, k, j, i) - bg_t) * inv_n;
+                    dp_v(e, k, j, i) = (s_p(e, k, j, i) - bg_p) * inv_n;
+                    dq_v(e, k, j, i) = (s_q(e, k, j, i) - bg_q) * inv_n;
+                    s_t(e, k, j, i) = bg_t;
+                    s_p(e, k, j, i) = bg_p;
+                    s_q(e, k, j, i) = bg_q;
+                });
+            use_iau = true;
+        } else if (iau_steps > 0) {
+            iau_inc = echo::da::IAUIncrement();
+        }
+        dycore.import_from_state(*state);
+    }
+
+    // 8. Open optional time-varying Davies LBC & spectral-nudging streamer
+    echo::io::LBCStreamer lbc;
+    if (!lbc_path.empty()) {
+        if (lbc.open(lbc_path, *grid)) {
+            lbc.update(0.0, *ref, *state);
+            std::cout << "  LBC Stream: Opened " << lbc_path << " (" << lbc.num_times() << " time levels)\n";
+        }
+    }
+
+    // 9. Initialize sparse 500 m active-storm hazard canvas, P3 hail tracker, and CF-1.10 ForecastWriter
+    echo::ensemble::EnsembleDiagnostics ens_diag(grid->cfg);
+    echo::gale::GaleHailTracker hail_tracker;
+    echo::gale::SparseHazardCanvas500m hazard_canvas;
+    if (gcfg.enable_hazards) {
+        hazard_canvas.init(grid->cfg.nx, grid->cfg.ny, grid->cfg.dx, grid->cfg.dy,
+                           grid->cfg.bc_x == echo::BoundaryType::Periodic,
+                           grid->cfg.bc_y == echo::BoundaryType::Periodic);
+    }
+
+    echo::io::ForecastWriter writer;
+    bool has_writer = writer.create(out_path, meta, *grid, *state, save_members);
+    if (has_writer) {
+        writer.append_step(0.0, *grid, *ref, *state, ens_diag);
+    }
+
+    const int total_steps  = static_cast<int>(std::llround(duration_s / dt));
+    const int out_stride   = std::max(1, static_cast<int>(std::llround(out_interval_s / dt)));
+    const int swath_stride = std::max(1, static_cast<int>(std::llround(300.0 / dt)));
+    dycore.set_diag_interval(out_stride);
+    std::cout << "\nIntegrating " << total_steps << " ECHO-GALE semi-implicit steps ("
+              << std::setprecision(2) << duration_s / 3600.0 << " h, dt=" << dt
+              << " s, output every " << out_interval_s << " s)...\n" << std::flush;
+
+    auto t_run0 = std::chrono::steady_clock::now();
+    auto t_last_log = t_run0;
+    for (int step = 1; step <= total_steps; ++step) {
+        if (use_iau && step <= iau_steps) {
+            echo::da::apply_iau_step(*grid, iau_inc, *state);
+            if (step == iau_steps) {
+                echo::gale::hydrostatic_terrain_rebalance(*grid, *ref, *state, true);
+                echo::gale::sturm_liouville_continuity_project(
+                    *grid, *ref, dycore.helmholtz(), *state, dt);
+                dycore.import_from_state(*state);
+            }
+        }
+        if (lbc.is_open()) {
+            lbc.update(state->sim_time_s, *ref, *state);
+        }
+
+        dycore.step(*state, dt);
+
+        if (step % swath_stride == 0 || step % out_stride == 0 || step == total_steps) {
+            echo::ensemble::update_hazard_swaths(*grid, *ref, *state, ens_diag);
+            if (gcfg.enable_hazards) {
+                hail_tracker.seed_embryos(*grid, *ref, *state, 0);
+                hail_tracker.step(*grid, *ref, *state, dt, hazard_canvas, 0);
+                hazard_canvas.update_convective_swaths(*grid, *ref, *state, 0);
+            }
+        }
+
+        const bool is_out_step = (step % out_stride == 0 || step == total_steps);
+        const auto t_now = std::chrono::steady_clock::now();
+        const double since_log_s = std::chrono::duration<double>(t_now - t_last_log).count();
+        const bool is_heartbeat = (step == 1 || since_log_s >= 5.0);
+
+        if (is_out_step) {
+            if (has_writer) {
+                writer.append_step(state->sim_time_s, *grid, *ref, *state, ens_diag);
+            }
+            auto d0 = echo::io::compute_diagnostics(*grid, *ref, *state, 0);
+            const auto& gst = dycore.last_stats();
+            const double elapsed_s = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - t_run0).count();
+            const double avg_ms = (elapsed_s * 1000.0) / static_cast<double>(step);
+            const double eta_s = (elapsed_s / static_cast<double>(step)) * static_cast<double>(total_steps - step);
+            std::cout << "  [step " << std::setw(4) << step << "/" << total_steps
+                      << " | NWP t=" << std::setw(6) << std::fixed << std::setprecision(0) << state->sim_time_s
+                      << " s] max|w|=" << std::setprecision(2) << d0.max_abs_w
+                      << " m/s | max|u|=" << d0.max_abs_u
+                      << " m/s | max_qr=" << d0.max_qr * 1000.0
+                      << " g/kg | max_qi=" << d0.max_qi * 1000.0
+                      << " g/kg | helm=" << std::scientific << std::setprecision(1) << gst.helm_rel_res
+                      << std::fixed << " | " << std::setprecision(0) << avg_ms << " ms/step"
+                      << " (ETA " << std::setprecision(0) << eta_s << " s)";
+            if (gcfg.enable_hazards) {
+                std::cout << " | hail500m=" << std::setprecision(1) << hazard_canvas.max_hail_diam_mm() << " mm";
+            }
+            std::cout << "\n" << std::flush;
+            t_last_log = std::chrono::steady_clock::now();
+        } else if (is_heartbeat) {
+            const auto& gst = dycore.last_stats();
+            const double elapsed_s = std::chrono::duration<double>(t_now - t_run0).count();
+            const double avg_ms = (elapsed_s * 1000.0) / static_cast<double>(step);
+            const double eta_s = (elapsed_s / static_cast<double>(step)) * static_cast<double>(total_steps - step);
+            std::cout << "  [step " << std::setw(4) << step << "/" << total_steps
+                      << " | NWP t=" << std::setw(6) << std::fixed << std::setprecision(0) << state->sim_time_s
+                      << " s] helm=" << std::scientific << std::setprecision(1) << gst.helm_rel_res
+                      << std::fixed << " | step=" << std::setprecision(0) << gst.step_wall_ms
+                      << " ms (avg " << avg_ms << " ms/step, ETA " << eta_s << " s)\n" << std::flush;
+            t_last_log = t_now;
+        }
+    }
+    Kokkos::fence();
+    double run_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_run0).count();
+    writer.close();
+
+    if (!restart_out_path.empty()) {
+        if (echo::io::save_restart_netcdf(restart_out_path, *grid, *state)) {
+            std::cout << "  Restart   : Saved warm-cycling checkpoint to " << restart_out_path << "\n";
+        }
+    }
+
+    if (gcfg.enable_hazards) {
+        const auto hrep = hazard_canvas.memory_report();
+        std::cout << "  Hazards500: active_tiles=" << hrep.active_tiles << "/" << hrep.total_tiles
+                  << " (" << std::setprecision(1) << hrep.active_fraction * 100.0
+                  << "%), max_hail=" << hazard_canvas.max_hail_diam_mm()
+                  << " mm, max_UH=" << hazard_canvas.max_uh_2_5() << " m^2/s^2\n";
+    }
+
+    double mcups = (run_s > 0.0)
+                       ? (static_cast<double>(grid->cfg.n_ens) * grid->cfg.nx * grid->cfg.ny *
+                          grid->cfg.nz * total_steps / (run_s * 1.0e6))
+                       : 0.0;
+    std::cout << "\nCompleted ECHO-GALE forecast in " << std::setprecision(2) << run_s
+              << " s (" << mcups << " MCUPS) -> " << out_path << "\n";
+    return 0;
+}
+
+int run_real_case(int argc, char* argv[]) {
+    echo::RunConfig rcfg;
+    echo::make_preset_config("great_lakes_2km", rcfg, false);
+    bool explicit_stoch_override = false;
+    bool cli_stoch_val = true;
+
+    // Pass 1: load optional --config <file.toml> first so CLI flags cleanly override it
+    std::string config_path;
+    for (int a = 2; a < argc; ++a) {
+        std::string arg = argv[a];
+        if (arg == "--config" && a + 1 < argc) {
+            config_path = argv[++a];
+        }
+    }
+    if (!config_path.empty()) {
+        std::string err;
+        if (!echo::load_config_file(config_path, rcfg, err)) {
+            std::cerr << "[ECHO] Config error in " << config_path << ": " << err << "\n";
+            return 1;
+        }
+        std::cout << "\n[ECHO Config] Loaded " << config_path << " (preset=" << rcfg.preset << ")\n";
+    }
+
+    // Pass 2: apply --set overrides and direct CLI flags in order
+    for (int a = 2; a < argc; ++a) {
+        std::string arg = argv[a];
+        bool missing_val = false;
+        auto next_val = [&](const std::string& flag) -> std::string {
+            if (a + 1 >= argc) {
+                std::cerr << "[ECHO] Missing argument for " << flag << "\n";
+                missing_val = true;
+                return "";
+            }
+            return argv[++a];
+        };
+        try {
+            if (arg == "--config")            { (void)next_val(arg); }
+            else if (arg == "--dycore") {
+                std::string dv = next_val(arg);
+                if (missing_val) return 1;
+                std::string err;
+                if (!echo::apply_config_override(rcfg, "dynamics.dycore=" + dv, err)) {
+                    std::cerr << "[ECHO] " << err << "\n";
+                    return 1;
+                }
+                if (rcfg.model.dycore == echo::DycoreType::RK3Hevi && rcfg.model.dt > 36.0) {
+                    rcfg.model.dt = 10.0;
+                    rcfg.model.n_acoustic = 6;
+                }
+            }
+            else if (arg == "--set") {
+                std::string ov = next_val(arg);
+                if (missing_val) return 1;
+                std::string err;
+                if (!echo::apply_config_override(rcfg, ov, err)) {
+                    std::cerr << "[ECHO] " << err << "\n";
+                    return 1;
+                }
+            }
+            else if (arg == "--pulse") {
+                rcfg.model.pulse.enabled = true;
+                if (rcfg.model.pulse.mode == echo::PulseMode::Off) {
+                    rcfg.model.pulse.mode = echo::PulseMode::HardenedPulse;
+                }
+            }
+            else if (arg == "--no-pulse") {
+                rcfg.model.pulse.enabled = false;
+                rcfg.model.pulse.mode = echo::PulseMode::Off;
+            }
+            else if (arg == "--init")         rcfg.io.init_path = next_val(arg);
+            else if (arg == "--lbc")          rcfg.io.lbc_path = next_val(arg);
+            else if (arg == "--obs")          rcfg.io.obs_path = next_val(arg);
+            else if (arg == "--fused-radar")  rcfg.io.fused_radar_path = next_val(arg);
+            else if (arg == "--restart-in")   rcfg.io.restart_in_path = next_val(arg);
+            else if (arg == "--restart-out")  rcfg.io.restart_out_path = next_val(arg);
+            else if (arg == "--out")          rcfg.io.out_path = next_val(arg);
+            else if (arg == "--n-ens")        rcfg.grid.n_ens = std::max(1, std::stoi(next_val(arg)));
+            else if (arg == "--hours")        rcfg.io.duration_s = std::max(0.0, std::stod(next_val(arg)) * 3600.0);
+            else if (arg == "--minutes")      rcfg.io.duration_s = std::max(0.0, std::stod(next_val(arg)) * 60.0);
+            else if (arg == "--dt")           rcfg.model.dt = std::max(0.5, std::stod(next_val(arg)));
+            else if (arg == "--out-interval") rcfg.io.out_interval_s = std::max(1.0, std::stod(next_val(arg)));
+            else if (arg == "--iau-steps")    rcfg.letkf.iau_steps = std::max(0, std::stoi(next_val(arg)));
+            else if (arg == "--horiz-loc")    rcfg.letkf.horiz_loc_m = std::max(1000.0, std::stod(next_val(arg)));
+            else if (arg == "--no-letkf")     rcfg.letkf.enabled = false;
+            else if (arg == "--no-stochastic") { explicit_stoch_override = true; cli_stoch_val = false; }
+            else if (arg == "--radar-nudge")  rcfg.io.radar_nudge = true;
+            else if (arg == "--no-members")   rcfg.io.save_members = false;
+            else if (arg == "--seed")         rcfg.model.rng_seed = std::stoull(next_val(arg));
+            else if (arg == "--help" || arg == "-h") {
+                print_usage();
+                return 0;
+            } else {
+                std::cerr << "[ECHO] Unknown option: " << arg << "\n";
+                return 1;
+            }
+            if (missing_val) return 1;
+        } catch (const std::exception& ex) {
+            std::cerr << "[ECHO] Invalid value for " << arg << ": " << ex.what() << "\n";
+            return 1;
+        }
+    }
+
+    if (explicit_stoch_override) {
+        rcfg.model.enable_sppt = cli_stoch_val;
+        rcfg.model.enable_skeb = cli_stoch_val;
+    }
+
+    std::vector<std::string> warnings;
+    std::string val_err;
+    if (!echo::validate_config(rcfg, warnings, val_err)) {
+        std::cerr << "[ECHO] Invalid configuration: " << val_err << "\n";
+        return 1;
+    }
+    for (const auto& w : warnings) {
+        std::cout << "[ECHO] Warning: " << w << "\n";
+    }
+
+    if (rcfg.model.dycore == echo::DycoreType::GALE) {
+        return run_real_case_gale(rcfg);
+    }
+
+    const std::string& init_path = rcfg.io.init_path;
+    const std::string& lbc_path = rcfg.io.lbc_path;
+    const std::string& obs_path = rcfg.io.obs_path;
+    const std::string& fused_radar_path = rcfg.io.fused_radar_path;
+    const std::string& restart_in_path = rcfg.io.restart_in_path;
+    const std::string& restart_out_path = rcfg.io.restart_out_path;
+    const std::string& out_path = rcfg.io.out_path;
+
+    const int n_ens = rcfg.grid.n_ens;
+    const double duration_s = rcfg.io.duration_s;
+    const double dt = rcfg.model.dt;
+    const double out_interval_s = rcfg.io.out_interval_s;
+    const int iau_steps = rcfg.letkf.iau_steps;
+    const bool enable_letkf = rcfg.letkf.enabled;
+    const bool enable_radar_nudge = rcfg.io.radar_nudge;
+    const bool save_members = rcfg.io.save_members;
+    const uint64_t seed = rcfg.model.rng_seed;
+
+    if (init_path.empty()) {
+        std::cerr << "[ECHO] --init <echo_init.nc> (or [io] init in --config) is required for 'echo run'.\n";
+        print_usage();
+        return 1;
+    }
+
+    // 1. Load real-case init file (Grid + SLEVE + ReferenceState + State + SurfaceState)
+    echo::io::CaseMetadata meta;
+    std::unique_ptr<echo::Grid> grid;
+    std::unique_ptr<echo::ReferenceState> ref;
+    std::unique_ptr<echo::State> state;
+    if (!echo::io::load_init_netcdf(init_path, n_ens, meta, grid, ref, state)) {
+        return 1;
+    }
+
+    std::cout << "\n[ECHO Run] Loaded " << init_path << " (" << meta.source_model << ", valid "
+              << meta.valid_time_utc << ")\n";
+    std::cout << "  Grid      : " << grid->cfg.nx << " x " << grid->cfg.ny << " x " << grid->cfg.nz
+              << " (dx=" << grid->cfg.dx << " m, n_ens=" << grid->cfg.n_ens
+              << ", state=" << std::fixed << std::setprecision(1) << state->memory_mb() << " MB)\n";
+    if (rcfg.model.pulse.enabled) {
+        std::cout << "  PULSE     : ON (mode=" << echo::to_string(rcfg.model.pulse.mode)
+                  << ", sub_dt=" << rcfg.model.pulse.sub_dt << " s)\n";
+    }
+
+    // Optional warm-cycling restart
+    bool warm_started = false;
+    if (!restart_in_path.empty()) {
+        if (echo::io::load_restart_netcdf(restart_in_path, *grid, *state)) {
+            warm_started = true;
+            std::cout << "  Warm Start: Loaded restart state from " << restart_in_path
+                      << " (t=" << state->sim_time_s << " s)\n";
+            state->sim_time_s = 0.0;
+        } else {
+            std::cerr << "[ECHO] Warning: Failed to load restart " << restart_in_path
+                      << "; proceeding with cold start.\n";
+        }
+    }
+
+    // 2. Finalize operational ModelConfig from RunConfig + init metadata
+    echo::ModelConfig mcfg = rcfg.model;
+    mcfg.start_day_of_year = static_cast<int>(std::lround(meta.day_of_year));
+    mcfg.start_utc_seconds = meta.utc_hour * 3600.0;
+    mcfg.enable_sppt = rcfg.model.enable_sppt && (n_ens > 1);
+    mcfg.enable_skeb = rcfg.model.enable_skeb && (n_ens > 1);
+
+    // 3. Add balanced zero-mean initial-condition perturbations for cold-started ensembles
+    if (n_ens > 1 && !warm_started) {
+        echo::ensemble::StochasticEngine::add_ic_perturbations(
+            *grid, *state, echo::Real(0.8), echo::Real(1.2), echo::Real(0.0006), seed, 8);
+        echo::da::hydrostatic_rebalance(*grid, *ref, *state);
+        sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/true);
+        std::cout << "  Ensemble  : Generated " << n_ens << " hydrostatically balanced IC members\n";
+    } else if (!warm_started) {
+        sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
+    }
+
+    // 4. Optional gentle fused-radar dual-pol P3 spin-up nudging
+    echo::io::FusedRadarConfig radar_cfg;
+    if (!fused_radar_path.empty() && enable_radar_nudge) {
+        if (echo::io::apply_fused_radar_nudging(fused_radar_path, *grid, *ref, radar_cfg, *state)) {
+            std::cout << "  RadarSpin : Applied dual-pol P3 hydrometeor & moisture nudging from "
+                      << fused_radar_path << "\n";
+        }
+    }
+
+    // 5. Load surface/upper-air obs + fused multi-radar obs and run GPU LETKF + IAU (or host OI if deterministic)
+    std::vector<echo::da::Observation> all_obs;
+    int holdout_skipped = 0;
+    if (!obs_path.empty()) {
+        if (echo::io::load_obs_csv(obs_path, *grid, all_obs, &holdout_skipped)) {
+            std::cout << "  Obs CSV   : Loaded " << all_obs.size() << " observations from " << obs_path
+                      << " (" << holdout_skipped << " blind holdout stations excluded)\n";
+        }
+    }
+    if (!(enable_letkf && n_ens >= 2) && !all_obs.empty()) {
+        echo::io::apply_surface_obs_oi(*grid, *ref, all_obs, *state);
+    }
+    if (!fused_radar_path.empty()) {
+        size_t before = all_obs.size();
+        if (echo::io::load_fused_radar_obs(fused_radar_path, *grid, radar_cfg, all_obs)) {
+            std::cout << "  FusedRadar: Extracted " << (all_obs.size() - before)
+                      << " support-weighted (u,v,w,dBZ) superobs from " << fused_radar_path << "\n";
+        }
+    }
+
+    bool use_iau = false;
+    echo::da::IAUIncrement iau_inc;
+    if (enable_letkf && n_ens >= 2 && !all_obs.empty()) {
+        echo::State bg_copy(grid->cfg);
+        if (iau_steps > 0) {
+            Kokkos::deep_copy(bg_copy.u, state->u);
+            Kokkos::deep_copy(bg_copy.v, state->v);
+            Kokkos::deep_copy(bg_copy.w, state->w);
+            Kokkos::deep_copy(bg_copy.theta_p, state->theta_p);
+            Kokkos::deep_copy(bg_copy.pi_p, state->pi_p);
+            Kokkos::deep_copy(bg_copy.qv, state->qv);
+        }
+
+        echo::da::LETKFConfig lcfg;
+        lcfg.horiz_loc_m = rcfg.letkf.horiz_loc_m;
+        lcfg.vert_loc_m = rcfg.letkf.vert_loc_m;
+        lcfg.mult_inflation = rcfg.letkf.mult_inflation;
+        lcfg.adaptive_inflation = rcfg.letkf.adaptive_inflation;
+        lcfg.rtps_alpha = rcfg.letkf.rtps_alpha;
+        lcfg.mask_aware_surface = rcfg.letkf.mask_aware_surface;
+        lcfg.hydrostatic_rebalance = rcfg.letkf.hydrostatic_rebalance;
+        lcfg.weight_stride_xy = rcfg.letkf.weight_stride_xy;
+        lcfg.weight_stride_z = rcfg.letkf.weight_stride_z;
+        bool has_w3d_obs = false;
+        for (const auto& o : all_obs) {
+            if (o.type == static_cast<int>(echo::da::ObsType::W3D)) { has_w3d_obs = true; break; }
+        }
+        lcfg.assimilate_w = has_w3d_obs;
+
+        auto t_da0 = std::chrono::steady_clock::now();
+        auto stats = echo::da::assimilate_letkf(*grid, *ref, lcfg, all_obs, *state);
+        Kokkos::fence();
+        double da_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_da0).count();
+
+        std::cout << "  LETKF DA  : " << stats.assimilated_obs << "/" << stats.total_obs
+                  << " assimilated (" << stats.rejected_qc << " QC rejected) in "
+                  << std::setprecision(2) << da_s << " s | RMSE " << std::setprecision(3)
+                  << stats.prior_rmse << " -> " << stats.posterior_rmse
+                  << " | Spread " << stats.mean_prior_spread << " -> " << stats.mean_posterior_spread << "\n";
+
+        if (iau_steps > 0 && stats.assimilated_obs > 0) {
+            iau_inc = echo::da::IAUIncrement(grid->cfg, iau_steps);
+            echo::da::compute_iau_increment(bg_copy, *state, iau_inc);
+            // Reset dynamics to background and ramp analysis smoothly across iau_steps
+            Kokkos::deep_copy(state->u, bg_copy.u);
+            Kokkos::deep_copy(state->v, bg_copy.v);
+            Kokkos::deep_copy(state->w, bg_copy.w);
+            Kokkos::deep_copy(state->theta_p, bg_copy.theta_p);
+            Kokkos::deep_copy(state->pi_p, bg_copy.pi_p);
+            Kokkos::deep_copy(state->qv, bg_copy.qv);
+            use_iau = true;
+        }
+    }
+
+    // 6. Open optional time-varying Davies LBC streamer
+    echo::io::LBCStreamer lbc;
+    if (!lbc_path.empty()) {
+        if (lbc.open(lbc_path, *grid)) {
+            lbc.update(0.0, *ref, *state);
+            std::cout << "  LBC Stream: Opened " << lbc_path << " (" << lbc.num_times() << " time levels)\n";
+        }
+    }
+
+    // 7. Create CF-1.10 ensemble forecast writer & run forecast integration
+    echo::Dycore dycore(*grid, *ref, mcfg);
+    echo::ensemble::EnsembleDiagnostics ens_diag(grid->cfg);
+    echo::io::ForecastWriter writer;
+    bool has_writer = writer.create(out_path, meta, *grid, *state, save_members);
+    if (has_writer) {
+        writer.append_step(0.0, *grid, *ref, *state, ens_diag);
+    }
+
+    const int total_steps = static_cast<int>(std::llround(duration_s / dt));
+    const int out_stride = std::max(1, static_cast<int>(std::llround(out_interval_s / dt)));
+    const int swath_stride = std::max(1, static_cast<int>(std::llround(60.0 / dt)));  // Track swaths every 60 s
+    std::cout << "\nIntegrating " << total_steps << " RK3 steps (" << std::setprecision(2)
+              << duration_s / 3600.0 << " h, dt=" << dt << " s, output every "
+              << out_interval_s << " s)...\n";
+
+    auto t_run0 = std::chrono::steady_clock::now();
+    for (int step = 1; step <= total_steps; ++step) {
+        if (use_iau && step <= iau_steps) {
+            echo::da::apply_iau_step(*grid, iau_inc, *state);
+        }
+        if (lbc.is_open() && (step % 6 == 1 || step == total_steps)) {
+            lbc.update(state->sim_time_s, *ref, *state);
+        }
+        dycore.step(*state, dt);
+
+        if (step % swath_stride == 0 || step % out_stride == 0 || step == total_steps) {
+            echo::ensemble::update_hazard_swaths(*grid, *ref, *state, ens_diag);
+        }
+
+        if (step % out_stride == 0 || step == total_steps) {
+            if (has_writer) {
+                writer.append_step(state->sim_time_s, *grid, *ref, *state, ens_diag);
+            }
+            auto d0 = echo::io::compute_diagnostics(*grid, *ref, *state, 0);
+            std::cout << "  [t=" << std::setw(6) << std::fixed << std::setprecision(0) << state->sim_time_s
+                      << " s] max|w|=" << std::setprecision(2) << d0.max_abs_w
+                      << " m/s | max|u|=" << d0.max_abs_u
+                      << " m/s | max_qr=" << std::setprecision(2) << d0.max_qr * 1000.0
+                      << " g/kg | max_qi=" << d0.max_qi * 1000.0 << " g/kg\n";
+        }
+    }
+    Kokkos::fence();
+    double run_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_run0).count();
+    writer.close();
+
+    if (!restart_out_path.empty()) {
+        if (echo::io::save_restart_netcdf(restart_out_path, *grid, *state)) {
+            std::cout << "  Restart   : Saved warm-cycling checkpoint to " << restart_out_path << "\n";
+        }
+    }
+
+    double mcups = (run_s > 0.0)
+                       ? (static_cast<double>(grid->cfg.n_ens) * grid->cfg.nx * grid->cfg.ny *
+                          grid->cfg.nz * total_steps / (run_s * 1.0e6))
+                       : 0.0;
+    std::cout << "\nCompleted forecast in " << std::setprecision(2) << run_s
+              << " s (" << mcups << " MCUPS) -> " << out_path << "\n";
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    Kokkos::initialize(argc, argv);
+    int exit_code = 0;
+    {
+        std::cout << "====================================================================\n";
+        std::cout << "  ECHO — Explicit Convection & Hydrodynamics Optimizer (ECHO-GALE)\n";
+        std::cout << "====================================================================\n";
+        std::cout << "Execution Space : " << echo::ExecSpace::name() << "\n";
+        std::cout << "Concurrency     : " << echo::ExecSpace().concurrency() << "\n";
+        std::cout << "FP64 HEVI Solver: "
+#if defined(ECHO_USE_FP64_SOLVER) && (ECHO_USE_FP64_SOLVER == 1)
+                  << "ON\n";
+#else
+                  << "OFF (Pure FP32)\n";
+#endif
+        std::cout << "BF16 Aux Storage: "
+#if defined(ECHO_USE_BF16_STORAGE) && (ECHO_USE_BF16_STORAGE == 1)
+                  << "ON (2 B/cell tendencies)\n";
+#else
+                  << "OFF (FP32)\n";
+#endif
+        std::cout << "CUDA Graph RK3  : "
+#if defined(KOKKOS_ENABLE_CUDA) && defined(ECHO_USE_CUDA_GRAPH) && (ECHO_USE_CUDA_GRAPH == 1)
+                  << "ON\n";
+#else
+                  << "OFF\n";
+#endif
+        std::cout << "NetCDF4 I/O     : "
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+                  << "ON\n";
+#else
+                  << "OFF\n";
+#endif
+
+        std::string mode = (argc > 1) ? argv[1] : "smoke";
+        if (mode == "run") {
+            exit_code = run_real_case(argc, argv);
+        } else if (mode == "config-init") {
+            exit_code = run_config_init(argc, argv);
+        } else if (mode == "config-check") {
+            exit_code = run_config_check(argc, argv);
+        } else if (mode == "--help" || mode == "-h" || mode == "help") {
+            print_usage();
+        } else {
+            // Display operational presets
+            auto hh = echo::GridConfig::hrrr_hrdps_2km(1);
+            echo::LambertConformalProjection hh_proj(hh.ref_lat, hh.ref_lon, hh.truelat1, hh.truelat2);
+            double hh_sw_lat, hh_sw_lon, hh_sw_m, hh_sw_f;
+            double hh_ne_lat, hh_ne_lon, hh_ne_m, hh_ne_f;
+            hh_proj.xy_to_latlon(-0.5 * hh.nx * hh.dx, -0.5 * hh.ny * hh.dy, hh_sw_lat, hh_sw_lon, hh_sw_m, hh_sw_f);
+            hh_proj.xy_to_latlon(+0.5 * hh.nx * hh.dx, +0.5 * hh.ny * hh.dy, hh_ne_lat, hh_ne_lon, hh_ne_m, hh_ne_f);
+            echo::RunConfig hh_rcfg;
+            echo::make_preset_config("hrrr_hrdps_2km", hh_rcfg, false);
+            auto hh_est = echo::estimate_config_memory_mb(hh_rcfg);
+
+            auto gl = echo::GridConfig::great_lakes_2km(16);
+            echo::LambertConformalProjection proj(gl.ref_lat, gl.ref_lon, gl.truelat1, gl.truelat2);
+            double sw_lat, sw_lon, sw_m, sw_f;
+            double ne_lat, ne_lon, ne_m, ne_f;
+            proj.xy_to_latlon(-0.5 * gl.nx * gl.dx, -0.5 * gl.ny * gl.dy, sw_lat, sw_lon, sw_m, sw_f);
+            proj.xy_to_latlon(+0.5 * gl.nx * gl.dx, +0.5 * gl.ny * gl.dy, ne_lat, ne_lon, ne_m, ne_f);
+
+            std::cout << "\nDefault Dycore  : ECHO-GALE (semi-implicit FFSL + Fused Chebyshev 3D SLEVE, dt=60 s)\n";
+            std::cout << "Baseline Dycore : RK3-HEVI  (Wicker-Skamarock RK3 + WENO5-Z + HEVI, --dycore rk3_hevi)\n";
+            std::cout << "\nOperational Presets (configs/*.toml | echo config-init --preset <name>):\n";
+            std::cout << "  1. hrrr_hrdps_2km                : " << hh.nx << " x " << hh.ny << " x " << hh.nz
+                      << " (dx=2 km, z_top=32 km, 491.5M cells, ~" << std::fixed << std::setprecision(1)
+                      << hh_est.total_mb / 1024.0 << " GB VRAM, SW " << std::setprecision(2)
+                      << hh_sw_lat << "N/" << hh_sw_lon << "E -> NE " << hh_ne_lat << "N/" << hh_ne_lon << "E)\n";
+            std::cout << "  2. great_lakes_2km               : " << gl.nx << " x " << gl.ny << " x " << gl.nz
+                      << " (dx=2 km, ECHO-GALE default, SW " << std::fixed << std::setprecision(2)
+                      << sw_lat << "N/" << sw_lon << "E -> NE " << ne_lat << "N/" << ne_lon << "E)\n";
+            auto na6 = echo::GridConfig::north_america_6to12km(1);
+            std::cout << "  3. north_america_6to12km         : " << na6.nx << " x " << na6.ny << " x " << na6.nz
+                      << " (6->12 km C^2 stretch, RK3-HEVI baseline, optional ECHO-PULSE/AMR)\n";
+            auto na = echo::GridConfig::north_america_stretched_gl2km(16);
+            std::cout << "  4. north_america_stretched_gl2km : " << na.nx << " x " << na.ny << " x " << na.nz
+                      << " (2->7 km C^2 stretch, RK3-HEVI baseline)\n";
+
+            if (mode == "smoke") {
+                bool use_rk3 = false;
+                for (int a = 2; a < argc; ++a) {
+                    std::string flag = argv[a];
+                    if (flag == "--rk3" || flag == "--rk3-hevi" || flag == "--rk3_hevi") {
+                        use_rk3 = true;
+                    }
+                }
+
+                if (use_rk3) {
+                    echo::GridConfig cfg;
+                    cfg.nx = 64;
+                    cfg.ny = 64;
+                    cfg.nz = 40;
+                    cfg.n_ens = 4;
+                    cfg.dx = 2000.0;
+                    cfg.dy = 2000.0;
+                    cfg.z_top = 18000.0;
+
+                    echo::Grid grid(cfg);
+                    echo::ReferenceState ref(grid);
+                    ref.init_constant_N(grid, 300.0, 0.01);
+
+                    echo::ModelConfig mcfg;
+                    mcfg.dycore = echo::DycoreType::RK3Hevi;
+                    mcfg.dt = 10.0;
+                    mcfg.n_acoustic = 6;
+                    mcfg.enable_microphysics = true;
+                    mcfg.enable_p3_ice = true;
+
+                    echo::State state(cfg);
+                    state.init_moisture_from_ref(ref);
+                    echo::Dycore dycore(grid, ref, mcfg);
+
+                    std::cout << "\nRunning 4-member RK3-HEVI reference smoke test (" << cfg.nx << "x" << cfg.ny
+                              << "x" << cfg.nz << ", state=" << std::setprecision(1)
+                              << state.memory_mb() << " MB)...\n";
+
+                    auto t0 = std::chrono::steady_clock::now();
+                    dycore.advance(state, 10, mcfg.dt);
+                    Kokkos::fence();
+                    auto t1 = std::chrono::steady_clock::now();
+                    double secs = std::chrono::duration<double>(t1 - t0).count();
+                    auto diag = echo::io::compute_diagnostics(grid, ref, state, 0);
+
+                    std::cout << "Completed 10 RK3-HEVI steps in " << std::setprecision(3) << secs
+                              << " s | max|w|=" << std::scientific << diag.max_abs_w << " m/s\n";
+                } else {
+                    echo::GridConfig cfg;
+                    cfg.nx = 32;
+                    cfg.ny = 32;
+                    cfg.nz = 32;
+                    cfg.n_ens = 4;
+                    cfg.dx = 2000.0;
+                    cfg.dy = 2000.0;
+                    cfg.z_top = 20000.0;
+
+                    echo::Grid grid(cfg);
+                    echo::ReferenceState ref(grid);
+                    ref.init_constant_N(grid, 300.0, 0.01);
+
+                    echo::ModelConfig mcfg;
+                    mcfg.dycore = echo::DycoreType::GALE;
+                    mcfg.dt = 60.0;
+                    mcfg.enable_microphysics = true;
+                    mcfg.enable_p3_ice = true;
+                    mcfg.gale.n_fast_modes = 10;
+
+                    echo::State state(cfg);
+                    state.init_moisture_from_ref(ref);
+                    echo::gale::Gale3DDycore dycore(grid, ref, mcfg, mcfg.gale);
+                    dycore.import_from_state(state);
+
+                    std::cout << "\nRunning 4-member ECHO-GALE smoke test (" << cfg.nx << "x" << cfg.ny
+                              << "x" << cfg.nz << ", dt=60 s, state=" << std::setprecision(1)
+                              << state.memory_mb() << " MB)...\n";
+
+                    auto t0 = std::chrono::steady_clock::now();
+                    dycore.advance(state, 4, mcfg.dt);
+                    Kokkos::fence();
+                    auto t1 = std::chrono::steady_clock::now();
+                    double secs = std::chrono::duration<double>(t1 - t0).count();
+                    auto diag = echo::io::compute_diagnostics(grid, ref, state, 0);
+                    const auto& gst = dycore.last_stats();
+
+                    std::cout << "Completed 4 ECHO-GALE steps (240 s) in " << std::setprecision(3) << secs
+                              << " s | max|w|=" << std::scientific << diag.max_abs_w
+                              << " m/s | helm_res=" << gst.helm_rel_res
+                              << " | dry_mass_drift=" << gst.dry_mass_rel_drift << "\n";
+                }
+            }
+        }
+    }
+    Kokkos::finalize();
+    return exit_code;
+}

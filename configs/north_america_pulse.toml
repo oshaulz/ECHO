@@ -1,0 +1,68 @@
+# North America 6 -> 12 km Continental Configuration with Optional ECHO-PULSE / Hybrid-AMR Enabled
+# Usage:
+#   ./build/apple-openmp/echo config-check --config configs/north_america_pulse.toml
+#   ./build/apple-openmp/echo config-check --config configs/north_america_pulse.toml --set run.n_ens=8 --set pulse.mode=hybrid_amr
+
+[run]
+preset = "north_america_6to12km"
+n_ens = 4
+hours = 24.0
+out_interval_s = 1800.0
+rng_seed = 424242
+
+[dynamics]
+dycore = "rk3_hevi"
+dt = 36.0
+n_acoustic = 6
+enable_spectral_nudging = true
+spectral_nudge_wavelength_m = 2_000_000.0
+spectral_nudge_tau = 3600.0
+
+[physics]
+enable_turbulence = true
+enable_pbl_tke = true
+enable_surface = true
+enable_radiation = true
+enable_microphysics = true
+enable_p3_ice = true
+
+# Optional ECHO-PULSE / Hybrid-AMR (toggle off anytime via --set pulse.enabled=false)
+[pulse]
+enabled = true
+mode = "pulse"                    # off | pulse | hybrid_amr
+enable_plumes = true              # Species A: 3D buoyant updrafts & cold-pool downdrafts
+enable_super_particles = true     # Species B: 3D P3 rain/snow/graupel/hail trajectories
+enable_surface_swath_2km = true   # 2 km 2D FP32 rain/snow/hail/UH hazard swath canvas
+enable_lake_fetch_plumes = true   # Sub-grid 1 km Great Lakes snowband spawning
+enable_cold_pool_wake = true      # Sub-grid cold-pool wake parameterization
+enable_dynamic_suction = true     # Rotunno-Klemp dynamic suction & Magnus drift
+enable_plume_merging = true       # Conservative proximity plume merging
+enable_anvil_radiation = true     # Detrained anvil qc/qi fed into correlated-k radiation
+enable_post_da_sync = true        # CMRA V3 post-4D-LETKF particle sync across IAU
+sub_dt = 6.0
+plumes_per_member = 250_000
+super_particles_per_member = 1_000_000
+overflow_merge_frac = 0.85
+sort_interval_steps = 5
+spatial_hash_dx_m = 2000.0
+spatial_hash_dz_m = 500.0
+entrainment_coeff = 0.20
+virtual_mass_gamma = 0.50
+drag_coeff = 0.25
+dx_explicit_m = 1500.0
+dx_param_m = 12000.0
+stochastic_spawn = true
+
+[ensemble]
+enable_sppt = true
+enable_skeb = true
+
+[letkf]
+enabled = true
+iau_steps = 10
+horiz_loc_m = 40000.0
+mask_aware_surface = true
+
+[io]
+out = "echo_north_america_pulse.nc"
+save_members = true

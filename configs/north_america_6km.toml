@@ -1,0 +1,37 @@
+# North America 6 -> 12 km Continental Configuration (GDPS 10.0.0 Driven, ECHO-PULSE off)
+# Covers ~9,662 x 8,413 km (0.2N -> 81.8N) with a 4,440 x 3,696 km uniform 6.0 km core.
+# Usage:
+#   ./build/apple-openmp/echo config-check --config configs/north_america_6km.toml
+#   ./build/apple-openmp/echo run --config configs/north_america_6km.toml --init ./echo_case/echo_init.nc
+
+[run]
+preset = "north_america_6to12km"
+n_ens = 1
+hours = 24.0
+out_interval_s = 3600.0
+rng_seed = 424242
+
+[dynamics]
+dycore = "rk3_hevi"
+dt = 36.0
+n_acoustic = 6
+enable_spectral_nudging = true
+spectral_nudge_wavelength_m = 2_000_000.0
+spectral_nudge_tau = 3600.0
+
+[physics]
+enable_turbulence = true
+enable_pbl_tke = true
+enable_surface = true
+enable_radiation = true
+enable_microphysics = true
+enable_p3_ice = true
+
+# Optional ECHO-PULSE disabled (pure Eulerian 6 -> 12 km host)
+[pulse]
+enabled = false
+mode = "off"
+
+[io]
+out = "echo_north_america_6km.nc"
+save_members = false
