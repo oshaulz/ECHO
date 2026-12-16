@@ -1,0 +1,738 @@
+#!/usr/bin/env python3
+"""echo-prep: Unified real-case data preparation pipeline for ECHO.
+
+Prepares:
+  1. echo_init.nc       (DEM terrain, land/water mask, 1 km WCPS/GLERL SST & ice, 3D RDPS/RAP/RRFS IC)
+  2. echo_lbc.nc        (Time-varying 3D lateral boundaries for Davies relaxation sponge)
+  3. echo_obs.csv       (ECCC SWOB-ML + NDBC/GLOS buoys with mask tags & 20% blind holdout)
+  4. fused_radar.nc     (Optional normalized CF-1.10 fused multi-radar 4D wind & dual-pol analysis)
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta
+from pathlib import Path
+import sys
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from fetch_drivers import (
+    build_great_lakes_static_geography,
+    build_hrrr_grib_url,
+    build_north_america_static_geography,
+    build_rap_grib_url,
+    build_rrfs_grib_url,
+    build_synthetic_great_lakes_case,
+    build_synthetic_north_america_case,
+    check_eccc_cycle_ready,
+    download_file,
+    estimate_compact_lbc_gb,
+    extract_compact_lbc_slice,
+    fetch_eccc_multilevel_grib,
+    fetch_eccc_surface_grib,
+    fetch_glsea_sst,
+    latest_valid_cycle,
+    regrid_grib_to_echo,
+    regrid_surface_grib_to_echo,
+)
+from fetch_obs import fetch_amdar_obs, fetch_eccc_swob, fetch_ndbc_buoys, fetch_raob_sondes, fetch_us_metar_obs, write_obs_csv
+from grid import PRESETS, build_grid_coords, build_sleve_z_s
+from ingest_fused_radar import fetch_mrms_goes_fused_radar, normalize_fused_radar
+from static_geo import build_highres_static_geography, classify_na_biome_surface_params
+
+try:
+    from netCDF4 import Dataset
+except ImportError:
+    import ctypes
+    import ctypes.util
+
+    def _load_libnetcdf():
+        candidates = [
+            "/opt/homebrew/opt/netcdf/lib/libnetcdf.dylib",
+            "/usr/local/opt/netcdf/lib/libnetcdf.dylib",
+            "/usr/lib/x86_64-linux-gnu/libnetcdf.so",
+            "/usr/lib/aarch64-linux-gnu/libnetcdf.so",
+            ctypes.util.find_library("netcdf"),
+        ]
+        for path in candidates:
+            if not path:
+                continue
+            try:
+                return ctypes.CDLL(path)
+            except OSError:
+                continue
+        return None
+
+    _LIBNC = _load_libnetcdf()
+
+    if _LIBNC is not None:
+        _NC_INT = 4
+        _NC_FLOAT = 5
+        _NC_DOUBLE = 6
+        _NC_CLOBBER = 0x0000
+        _NC_NETCDF4 = 0x1000
+        _NC_GLOBAL = -1
+
+        class _CtypesNC4Var:
+            def __init__(self, ds, varid: int, dtype_code: int, shape: tuple[int, ...]):
+                self._ds = ds
+                self._varid = varid
+                self._dtype_code = dtype_code
+                self._shape = shape
+
+            def __setitem__(self, key, value) -> None:
+                self._ds._ensure_data_mode()
+                if self._dtype_code == _NC_FLOAT:
+                    arr = np.ascontiguousarray(value, dtype=np.float32)
+                    c_ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                    put_all = _LIBNC.nc_put_var_float
+                    put_slice = _LIBNC.nc_put_vara_float
+                else:
+                    arr = np.ascontiguousarray(value, dtype=np.float64)
+                    c_ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                    put_all = _LIBNC.nc_put_var_double
+                    put_slice = _LIBNC.nc_put_vara_double
+
+                if isinstance(key, slice) and key == slice(None):
+                    rc = put_all(ctypes.c_int(self._ds._ncid), ctypes.c_int(self._varid), c_ptr)
+                elif isinstance(key, int):
+                    ndim = len(self._shape)
+                    start = (ctypes.c_size_t * ndim)(key, *([0] * (ndim - 1)))
+                    count = (ctypes.c_size_t * ndim)(1, *self._shape[1:])
+                    rc = put_slice(
+                        ctypes.c_int(self._ds._ncid), ctypes.c_int(self._varid), start, count, c_ptr
+                    )
+                else:
+                    raise TypeError(f"Unsupported slice key in ctypes NetCDF4 writer: {key!r}")
+                if rc != 0:
+                    raise RuntimeError(f"libnetcdf write error (rc={rc})")
+
+        class _CtypesNC4Dataset:
+            """Zero-dependency ctypes fallback wrapping system libnetcdf when netCDF4 wheel is absent."""
+
+            def __init__(self, path: str, mode: str = "w", format: str = "NETCDF4"):
+                if mode != "w":
+                    raise RuntimeError("ctypes NetCDF4 fallback only supports write mode 'w'")
+                ncid = ctypes.c_int(-1)
+                rc = _LIBNC.nc_create(
+                    path.encode("utf-8"),
+                    ctypes.c_int(_NC_NETCDF4 | _NC_CLOBBER),
+                    ctypes.byref(ncid),
+                )
+                if rc != 0:
+                    raise RuntimeError(f"nc_create failed for {path} (rc={rc})")
+                object.__setattr__(self, "_ncid", ncid.value)
+                object.__setattr__(self, "_dims", {})
+                object.__setattr__(self, "_dim_lens", {})
+                object.__setattr__(self, "_in_define", True)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                self.close()
+
+            def _ensure_data_mode(self) -> None:
+                if self._in_define:
+                    rc = _LIBNC.nc_enddef(ctypes.c_int(self._ncid))
+                    if rc != 0:
+                        raise RuntimeError(f"nc_enddef failed (rc={rc})")
+                    object.__setattr__(self, "_in_define", False)
+
+            def createDimension(self, name: str, size: int) -> None:
+                dimid = ctypes.c_int(-1)
+                rc = _LIBNC.nc_def_dim(
+                    ctypes.c_int(self._ncid),
+                    name.encode("utf-8"),
+                    ctypes.c_size_t(int(size)),
+                    ctypes.byref(dimid),
+                )
+                if rc != 0:
+                    raise RuntimeError(f"nc_def_dim failed for {name} (rc={rc})")
+                self._dims[name] = dimid.value
+                self._dim_lens[name] = int(size)
+
+            def createVariable(
+                self, name: str, dtype: str, dims: tuple[str, ...], zlib: bool = False, complevel: int = 0
+            ) -> _CtypesNC4Var:
+                code = _NC_FLOAT if dtype in ("f4", "float32") else _NC_DOUBLE
+                dim_arr = (ctypes.c_int * len(dims))(*[self._dims[d] for d in dims])
+                varid = ctypes.c_int(-1)
+                rc = _LIBNC.nc_def_var(
+                    ctypes.c_int(self._ncid),
+                    name.encode("utf-8"),
+                    ctypes.c_int(code),
+                    ctypes.c_int(len(dims)),
+                    dim_arr,
+                    ctypes.byref(varid),
+                )
+                if rc != 0:
+                    raise RuntimeError(f"nc_def_var failed for {name} (rc={rc})")
+                if zlib and complevel > 0:
+                    _LIBNC.nc_def_var_deflate(
+                        ctypes.c_int(self._ncid),
+                        varid,
+                        ctypes.c_int(1),
+                        ctypes.c_int(1),
+                        ctypes.c_int(int(complevel)),
+                    )
+                shape = tuple(self._dim_lens[d] for d in dims)
+                return _CtypesNC4Var(self, varid.value, code, shape)
+
+            def __setattr__(self, name: str, value) -> None:
+                if name.startswith("_"):
+                    object.__setattr__(self, name, value)
+                    return
+                if isinstance(value, str):
+                    enc = value.encode("utf-8")
+                    rc = _LIBNC.nc_put_att_text(
+                        ctypes.c_int(self._ncid),
+                        ctypes.c_int(_NC_GLOBAL),
+                        name.encode("utf-8"),
+                        ctypes.c_size_t(len(enc)),
+                        enc,
+                    )
+                elif isinstance(value, int):
+                    v = ctypes.c_int(value)
+                    rc = _LIBNC.nc_put_att_int(
+                        ctypes.c_int(self._ncid),
+                        ctypes.c_int(_NC_GLOBAL),
+                        name.encode("utf-8"),
+                        ctypes.c_int(_NC_INT),
+                        ctypes.c_size_t(1),
+                        ctypes.byref(v),
+                    )
+                else:
+                    v = ctypes.c_double(float(value))
+                    rc = _LIBNC.nc_put_att_double(
+                        ctypes.c_int(self._ncid),
+                        ctypes.c_int(_NC_GLOBAL),
+                        name.encode("utf-8"),
+                        ctypes.c_int(_NC_DOUBLE),
+                        ctypes.c_size_t(1),
+                        ctypes.byref(v),
+                    )
+                if rc != 0:
+                    raise RuntimeError(f"nc_put_att failed for {name} (rc={rc})")
+
+            def close(self) -> None:
+                if self._ncid >= 0:
+                    _LIBNC.nc_close(ctypes.c_int(self._ncid))
+                    object.__setattr__(self, "_ncid", -1)
+
+        Dataset = _CtypesNC4Dataset
+    else:
+        Dataset = None
+
+
+def write_echo_init(path: Path, preset, fields: dict) -> None:
+    if Dataset is None:
+        raise RuntimeError("netCDF4 package is required to write echo_init.nc")
+    with Dataset(str(path), "w", format="NETCDF4") as nc:
+        nc.createDimension("z", preset.nz)
+        nc.createDimension("y", preset.ny)
+        nc.createDimension("x", preset.nx)
+
+        nc.dx = float(preset.dx)
+        nc.dy = float(preset.dy)
+        nc.z_top = float(preset.z_top)
+        nc.dz_stretch = float(preset.dz_stretch)
+        nc.ref_lat = float(preset.ref_lat)
+        nc.ref_lon = float(preset.ref_lon)
+        nc.truelat1 = float(preset.truelat1)
+        nc.truelat2 = float(preset.truelat2)
+        nc.day_of_year = float(fields["day_of_year"])
+        nc.utc_hour = float(fields["utc_hour"])
+        nc.p_sfc_ref = 100000.0
+        nc.valid_time_utc = str(fields["valid_time_utc"])
+        nc.source_model = str(fields["source_model"])
+
+        for v3 in ("u", "v", "theta", "qv", "pi_p"):
+            if v3 in fields:
+                var = nc.createVariable(v3, "f4", ("z", "y", "x"))
+                var[:] = fields[v3].astype(np.float32)
+
+        for v2 in (
+            "h_topo", "land_mask", "sst", "ice_frac", "p_sfc",
+            "z0_land", "albedo_land", "emiss_land", "soil_avail",
+            "slope_x", "slope_y", "sky_view",
+            "snow_swe", "t_skin", "t2m", "q2m", "u10m", "v10m",
+        ):
+            if v2 in fields:
+                var = nc.createVariable(v2, "f4", ("y", "x"))
+                var[:] = fields[v2].astype(np.float32)
+
+        if "t_soil" in fields or "q_soil" in fields:
+            nc.createDimension("soil", 4)
+            for vs in ("t_soil", "q_soil"):
+                if vs in fields:
+                    var = nc.createVariable(vs, "f4", ("soil", "y", "x"))
+                    var[:] = fields[vs].astype(np.float32)
+
+
+def write_echo_lbc(path: Path, preset, times_s: list[float], slices: list[dict[str, np.ndarray]]) -> None:
+    if Dataset is None:
+        raise RuntimeError("netCDF4 package is required to write echo_lbc.nc")
+    with Dataset(str(path), "w", format="NETCDF4") as nc:
+        nc.createDimension("time", len(times_s))
+        nc.createDimension("z", preset.nz)
+        nc.createDimension("y", preset.ny)
+        nc.createDimension("x", preset.nx)
+
+        vt = nc.createVariable("time_s", "f8", ("time",))
+        vt[:] = np.asarray(times_s, dtype=np.float64)
+
+        lbc_vars = ("u", "v", "theta", "qv", "pi_p") if (slices and "pi_p" in slices[0]) else ("u", "v", "theta", "qv")
+        for name in lbc_vars:
+            var = nc.createVariable(name, "f4", ("time", "z", "y", "x"))
+            for ti, sl in enumerate(slices):
+                var[ti] = sl[name].astype(np.float32)
+
+
+def write_echo_compact_lbc(
+    path: Path,
+    preset,
+    times_s: list[float],
+    slices: list[dict[str, np.ndarray]],
+    n_rim: int = 4,
+    stride_syn: int = 8,
+    source_model: str = "GDPS_10.0.0",
+) -> None:
+    """Write ECHO_COMPACT_LBC_V1 NetCDF-4 file (4 rim strips + coarse synoptic interior).
+
+    Compresses a full 5-day (120 h) North America forecast into ~0.4-0.8 GB on disk!
+    """
+    if Dataset is None:
+        raise RuntimeError("netCDF4 package is required to write compact echo_lbc.nc")
+    packed = [
+        sl if "u_syn" in sl else extract_compact_lbc_slice(sl, n_rim=n_rim, stride_syn=stride_syn)
+        for sl in slices
+    ]
+    nr = int(packed[0]["n_rim"])
+    nxs = int(packed[0]["nx_syn"])
+    nys = int(packed[0]["ny_syn"])
+
+    with Dataset(str(path), "w", format="NETCDF4") as nc:
+        nc.createDimension("time", len(times_s))
+        nc.createDimension("z", preset.nz)
+        nc.createDimension("y_e", preset.ny)
+        nc.createDimension("x_e", preset.nx)
+        nc.createDimension("y_syn", nys)
+        nc.createDimension("x_syn", nxs)
+        if nr > 0:
+            nc.createDimension("rim", nr)
+
+        nc.format = "ECHO_COMPACT_LBC_V1"
+        nc.source_model = str(source_model)
+        nc.nx_e = int(preset.nx)
+        nc.ny_e = int(preset.ny)
+        nc.nz = int(preset.nz)
+        nc.n_rim = int(nr)
+        nc.nx_syn = int(nxs)
+        nc.ny_syn = int(nys)
+        nc.dx_e = float(preset.dx)
+        nc.dy_e = float(preset.dy)
+        nc.z_top = float(preset.z_top)
+        nc.dz_stretch = float(preset.dz_stretch)
+
+        vt = nc.createVariable("time_s", "f8", ("time",))
+        vt[:] = np.asarray(times_s, dtype=np.float64)
+
+        compact_vars = ("u", "v", "theta", "qv", "pi_p") if (packed and "pi_p_syn" in packed[0]) else ("u", "v", "theta", "qv")
+        for name in compact_vars:
+            vs = nc.createVariable(f"{name}_syn", "f4", ("time", "z", "y_syn", "x_syn"), zlib=True, complevel=1)
+            for ti, pk in enumerate(packed):
+                vs[ti] = pk[f"{name}_syn"]
+            if nr > 0:
+                vw = nc.createVariable(f"{name}_west", "f4", ("time", "z", "y_e", "rim"), zlib=True, complevel=1)
+                ve = nc.createVariable(f"{name}_east", "f4", ("time", "z", "y_e", "rim"), zlib=True, complevel=1)
+                vs2 = nc.createVariable(f"{name}_south", "f4", ("time", "z", "rim", "x_e"), zlib=True, complevel=1)
+                vn = nc.createVariable(f"{name}_north", "f4", ("time", "z", "rim", "x_e"), zlib=True, complevel=1)
+                for ti, pk in enumerate(packed):
+                    vw[ti] = pk[f"{name}_west"]
+                    ve[ti] = pk[f"{name}_east"]
+                    vs2[ti] = pk[f"{name}_south"]
+                    vn[ti] = pk[f"{name}_north"]
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="ECHO real-case data preparation pipeline (echo-prep)")
+    p.add_argument("--preset", "--domain", dest="preset", choices=sorted(PRESETS.keys()), default="great_lakes_2km")
+    p.add_argument("--driver", choices=["gdps", "geps", "rdps", "rap", "rrfs", "hrrr", "synthetic"], default="gdps")
+    p.add_argument("--synthetic", action="store_true", help="Shorthand for --driver synthetic")
+    p.add_argument("--synthetic-regime", choices=["auto", "lake_effect", "derecho", "north_america_5day"], default="auto")
+    p.add_argument("--geps-member", type=int, default=0, help="GEPS ensemble member index (0=control, 1..20=perturbed)")
+    p.add_argument("--cycle", default=None, help="Cycle UTC ISO timestamp, e.g. 2026-11-30T12:00Z")
+    p.add_argument("--hours", type=int, default=6, help="LBC forecast horizon [hours] (use 120 for 5-day GDPS/GEPS)")
+    p.add_argument("--lbc-step", type=int, default=3, help="LBC interval [hours]")
+    p.add_argument("--compact-lbc", action="store_true", help="Write ECHO compact Rim + Coarse-Synoptic echo_lbc.nc")
+    p.add_argument("--rim-width", type=int, default=4, help="Compact LBC lateral rim width in elements (default 4 = 48 km)")
+    p.add_argument("--synoptic-stride", type=int, default=8, help="Compact LBC synoptic interior stride (default 8 = ~96 km)")
+    p.add_argument("--fetch-obs", action="store_true", help="Fetch live ECCC SWOB-ML + NDBC buoys + upper-air AMDAR/RAOB")
+    p.add_argument("--fetch-upper-air", action="store_true", help="Fetch live AMDAR aircraft + 00Z/12Z RAOB sondes")
+    p.add_argument("--no-upper-air", action="store_true", help="Skip upper-air AMDAR/RAOB when --fetch-obs is set")
+    p.add_argument("--holdout-frac", type=float, default=0.20, help="Fraction of obs stations held out blindly")
+    p.add_argument("--fetch-radar", action="store_true", help="Fetch live NOAA MRMS 3D reflectivity + GOES ABI C13 IR -> fused_radar.nc")
+    p.add_argument("--fused-radar", default=None, help="Optional raw multi-radar NetCDF-4 to normalize")
+    p.add_argument("--highres-geo", action="store_true", help="Use cached ~1.8 km NOAA ETOPO 2022 DEM + 2 km Natural Earth 10m water mask (falls back to GDPS 15 km if offline)")
+    p.add_argument("--static-geo-dir", default=None, help="Cache directory for ETOPO 2022 DEM & Natural Earth 10m polygons (default: prep/.static_geo)")
+    p.add_argument("--out-dir", default="./echo_case", help="Output directory for prepared case files")
+    args = p.parse_args()
+    if args.synthetic:
+        args.driver = "synthetic"
+
+    preset = PRESETS[args.preset]
+    if args.synthetic_regime == "auto":
+        args.synthetic_regime = (
+            "north_america_5day"
+            if (preset.name.startswith("hrrr_hrdps") or preset.z_top >= 25000.0)
+            else "lake_effect"
+        )
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    coords = build_grid_coords(preset)
+    bbox = tuple(coords["bbox"].tolist())
+
+    if args.cycle:
+        cycle_utc = datetime.fromisoformat(args.cycle.replace("Z", "+00:00"))
+    else:
+        cycle_utc = latest_valid_cycle(args.driver, hours=args.hours)
+        if args.driver in ("rdps", "gdps", "geps") and not check_eccc_cycle_ready(args.driver, cycle_utc, args.hours):
+            step_h = 6 if args.driver == "rdps" else 12
+            fallback = cycle_utc - timedelta(hours=step_h)
+            print(
+                f"[echo-prep] Cycle {cycle_utc.strftime('%Y-%m-%dT%H:%MZ')} incomplete at f{args.hours:03d}; "
+                f"falling back to {fallback.strftime('%Y-%m-%dT%H:%MZ')}",
+                flush=True,
+            )
+            cycle_utc = fallback
+
+    print(f"[echo-prep] Preset={preset.name} ({preset.nx}x{preset.ny}x{preset.nz}, dx={preset.dx}m, z_top={preset.z_top}m)")
+    print(f"[echo-prep] Driver={args.driver} | Cycle={cycle_utc.strftime('%Y-%m-%dT%H:%MZ')} | Horizon={args.hours}h (step={args.lbc_step}h)")
+    print(f"[echo-prep] BBox: lat [{bbox[0]:.2f}, {bbox[2]:.2f}], lon [{bbox[1]:.2f}, {bbox[3]:.2f}]")
+
+    if args.driver == "synthetic":
+        if args.synthetic_regime == "north_america_5day":
+            fields, times_s, slices = build_synthetic_north_america_case(
+                preset, coords, hours=args.hours, lbc_step_hr=args.lbc_step,
+                member=args.geps_member, cycle_utc=cycle_utc,
+            )
+            write_echo_init(out_dir / "echo_init.nc", preset, fields)
+            if args.compact_lbc:
+                write_echo_compact_lbc(
+                    out_dir / "echo_lbc.nc", preset, times_s, slices,
+                    n_rim=args.rim_width, stride_syn=args.synoptic_stride,
+                    source_model=fields["source_model"],
+                )
+                est_gb = estimate_compact_lbc_gb(preset.nx, preset.ny, preset.nz, args.rim_width, args.synoptic_stride, len(times_s))
+                print(f"[echo-prep] Wrote compact LBC ({len(times_s)} slices, {est_gb*1024:.2f} MB raw) -> {out_dir / 'echo_lbc.nc'}")
+            else:
+                write_echo_lbc(out_dir / "echo_lbc.nc", preset, times_s, slices)
+        else:
+            fields = build_synthetic_great_lakes_case(preset, coords, args.synthetic_regime, cycle_utc)
+            write_echo_init(out_dir / "echo_init.nc", preset, fields)
+            times_s = [float(h * 3600) for h in range(0, args.hours + 1, max(1, args.lbc_step))]
+            slices = []
+            for ts in times_s:
+                drift = 0.05 * (ts / 3600.0)
+                sl_item = {
+                    "u": fields["u"] + drift,
+                    "v": fields["v"],
+                    "theta": fields["theta"] - 0.1 * (ts / 3600.0),
+                    "qv": fields["qv"],
+                }
+                if "pi_p" in fields:
+                    sl_item["pi_p"] = fields["pi_p"]
+                slices.append(sl_item)
+            if args.compact_lbc:
+                write_echo_compact_lbc(out_dir / "echo_lbc.nc", preset, times_s, slices,
+                                       n_rim=args.rim_width, stride_syn=args.synoptic_stride,
+                                       source_model=fields["source_model"])
+            else:
+                write_echo_lbc(out_dir / "echo_lbc.nc", preset, times_s, slices)
+        print(f"[echo-prep] Wrote synthetic {args.synthetic_regime} init & {len(times_s)}-slice LBC -> {out_dir}")
+    else:
+        is_continental = (
+            preset.name.startswith("hrrr_hrdps")
+            or preset.name.startswith("canada")
+            or preset.z_top >= 25000.0
+        )
+        geo = (
+            build_north_america_static_geography(coords["lat"], coords["lon"])
+            if is_continental
+            else build_great_lakes_static_geography(coords["lat"], coords["lon"])
+        )
+        using_highres_mask = False
+        using_highres_dem = False
+        if args.highres_geo:
+            try:
+                hr_geo = build_highres_static_geography(
+                    preset, coords["lat"], coords["lon"], cache_dir=args.static_geo_dir, cycle_utc=cycle_utc
+                )
+                geo.update(hr_geo)
+                using_highres_mask = True
+                using_highres_dem = "h_topo" in hr_geo
+                w_pct = 100.0 * float(np.mean(geo["land_mask"] < 0.5))
+                if using_highres_dem:
+                    print(
+                        f"[echo-prep] Loaded high-res ~1.8 km ETOPO DEM (max={float(np.max(geo['h_topo'])):.0f} m) "
+                        f"+ 2 km Natural Earth 10m water mask ({w_pct:.1f}% water)",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[echo-prep] Loaded 2 km Natural Earth 10m water mask ({w_pct:.1f}% water); "
+                        f"using driver OROG for terrain",
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(f"[echo-prep] Warning: --highres-geo unavailable ({exc}); falling back to driver 15 km geography", flush=True)
+
+        raw_dir = out_dir / "raw_grib"
+        # Fetch real winter/summer surface state (OROG terrain, snowpack SWE, skin/soil temp, SST, ice, 2m/10m) at f000
+        # BEFORE building 3D SLEVE z_s_3d so real terrain feeds consistently into every vertical interpolation!
+        sfc_obs: dict[str, np.ndarray] = {}
+        h_topo_driver: np.ndarray | None = None
+        if args.driver in ("gdps", "geps", "rdps"):
+            try:
+                sfc_grib = fetch_eccc_surface_grib(
+                    args.driver, cycle_utc, 0, raw_dir, member=args.geps_member
+                )
+                if sfc_grib is not None:
+                    p_est = (101325.0 * (1.0 - 2.25577e-5 * np.clip(geo["h_topo"].astype(np.float64), 0.0, 6500.0)) ** 5.25588).astype(np.float32)
+                    sfc_obs = regrid_surface_grib_to_echo(
+                        sfc_grib, coords["lat"], coords["lon"], geo["land_mask"],
+                        p_sfc=p_est, preserve_land_mask=using_highres_mask,
+                    )
+                    if "h_topo" in sfc_obs:
+                        h_topo_driver = sfc_obs["h_topo"]
+                    if not using_highres_mask and "land_mask" in sfc_obs:
+                        lm_real = sfc_obs["land_mask"]
+                        w_real = lm_real < 0.5
+                        geo["land_mask"] = lm_real
+                        geo["z0_land"] = np.where(w_real, 0.001, 0.38).astype(np.float32)
+                        geo["albedo_land"] = np.where(w_real, 0.08, 0.20).astype(np.float32)
+                        geo["emiss_land"] = np.where(w_real, 0.985, 0.96).astype(np.float32)
+                        geo["soil_avail"] = np.where(w_real, 1.0, 0.45).astype(np.float32)
+                    if not using_highres_dem and "h_topo" in sfc_obs:
+                        geo["h_topo"] = np.where(geo["land_mask"] < 0.5, 0.0, sfc_obs["h_topo"]).astype(np.float32)
+                    if using_highres_mask and ("albedo_land" in sfc_obs or "snow_swe" in sfc_obs):
+                        bio = classify_na_biome_surface_params(
+                            coords["lat"], coords["lon"], geo["land_mask"], geo["h_topo"],
+                            sigma_h=geo.get("sigma_h"), urban_mask=geo.get("urban_mask"),
+                            driver_albedo=sfc_obs.get("albedo_land"), snow_swe=sfc_obs.get("snow_swe"),
+                            cache_dir=args.static_geo_dir, cycle_utc=cycle_utc,
+                        )
+                        geo["z0_land"] = bio["z0_land"]
+                        geo["emiss_land"] = bio["emiss_land"]
+                        geo["soil_avail"] = bio["soil_avail"]
+                    if "albedo_land" in sfc_obs:
+                        geo["albedo_land"] = np.where(geo["land_mask"] < 0.5, 0.08, sfc_obs["albedo_land"]).astype(np.float32)
+                    if sfc_obs:
+                        print(f"[echo-prep] Ingested live {args.driver.upper()} surface fields: {sorted(sfc_obs.keys())}", flush=True)
+            except Exception as exc:
+                print(f"[echo-prep] Warning: surface GRIB fetch/regrid skipped ({exc})", flush=True)
+
+        z_s_3d = build_sleve_z_s(coords["zeta_w"], geo["h_topo"], preset.z_top)
+        lead_hours = list(range(0, args.hours + 1, max(1, args.lbc_step)))
+        slices = []
+        s0 = None
+        f000_ref_prof = None
+        for h in lead_hours:
+            print(f"[echo-prep] Fetching & regridding {args.driver.upper()} f{h:03d}...", flush=True)
+            if args.driver in ("gdps", "geps", "rdps"):
+                grib_file = fetch_eccc_multilevel_grib(
+                    args.driver, cycle_utc, h, raw_dir, member=args.geps_member
+                )
+            else:
+                if args.driver == "rap":
+                    url = build_rap_grib_url(cycle_utc, h)
+                elif args.driver == "rrfs":
+                    url = build_rrfs_grib_url(cycle_utc, h)
+                elif args.driver == "hrrr":
+                    url = build_hrrr_grib_url(cycle_utc, h)
+                else:
+                    raise ValueError(f"Unsupported driver: {args.driver}")
+                grib_file = download_file(url, raw_dir / f"{args.driver}_f{h:03d}.grib2")
+            sl = regrid_grib_to_echo(
+                grib_file,
+                coords["lat"],
+                coords["lon"],
+                coords["zeta_s"],
+                h_topo=geo["h_topo"],
+                z_s_3d=z_s_3d,
+                z_top=preset.z_top,
+                ref_prof=f000_ref_prof,
+            )
+            if f000_ref_prof is None and "ref_prof" in sl:
+                f000_ref_prof = sl["ref_prof"]
+            if s0 is None:
+                s0 = sl
+            if args.compact_lbc:
+                slices.append(extract_compact_lbc_slice(sl, n_rim=args.rim_width, stride_syn=args.synoptic_stride))
+                if sl is not s0:
+                    del sl
+            else:
+                slices.append(sl)
+
+        src_tag = "GDPS_15km" if args.driver == "gdps" else (
+            f"GEPS_MEM{args.geps_member:02d}" if args.driver == "geps" else args.driver.upper()
+        )
+        water = geo["land_mask"] < 0.5
+        sst_def = np.clip(301.0 - 0.55 * np.maximum(0.0, coords["lat"] - 22.0), 271.5, 303.0).astype(np.float32)
+        ice_def = np.where(water & (coords["lat"] > 62.0), np.clip((coords["lat"] - 62.0) / 10.0, 0.0, 1.0), 0.0).astype(np.float32)
+        sst_use = sfc_obs.get("sst", sst_def if is_continental else np.full_like(coords["lat"], 278.0, dtype=np.float32))
+        # Patch 1.3 km NOAA GLERL GLSEA satellite Great Lakes SST whenever domain overlaps Great Lakes
+        gl_box = (coords["lat"] >= 41.0) & (coords["lat"] <= 49.5) & (coords["lon"] >= -93.0) & (coords["lon"] <= -75.5)
+        gl_water = water & gl_box
+        if np.any(gl_water):
+            if not is_continental:
+                glsea = fetch_glsea_sst(cycle_utc, coords["lat"], coords["lon"], geo["land_mask"], raw_dir)
+                if glsea is not None:
+                    sst_use = glsea
+                    print(f"[echo-prep] Ingested 1.3 km NOAA GLERL GLSEA Great Lakes SST (water mean={float(np.mean(sst_use[water])):.2f} K)", flush=True)
+            else:
+                jj_gl, ii_gl = np.where(gl_water)
+                j0g, j1g = int(jj_gl.min()), int(jj_gl.max()) + 1
+                i0g, i1g = int(ii_gl.min()), int(ii_gl.max()) + 1
+                glsea_sub = fetch_glsea_sst(
+                    cycle_utc,
+                    coords["lat"][j0g:j1g, i0g:i1g],
+                    coords["lon"][j0g:j1g, i0g:i1g],
+                    geo["land_mask"][j0g:j1g, i0g:i1g],
+                    raw_dir,
+                )
+                if glsea_sub is not None:
+                    sst_use = sst_use.copy()
+                    sub_m = gl_water[j0g:j1g, i0g:i1g]
+                    sst_use[j0g:j1g, i0g:i1g] = np.where(sub_m, glsea_sub, sst_use[j0g:j1g, i0g:i1g])
+                    print(f"[echo-prep] Patched 1.3 km NOAA GLERL GLSEA SST onto Great Lakes ({int(np.sum(gl_water)):,} water cells, mean={float(np.mean(sst_use[gl_water])):.2f} K)", flush=True)
+        ice_use = sfc_obs.get("ice_frac", ice_def if is_continental else np.zeros_like(coords["lat"], dtype=np.float32))
+        # Convert lowest-level potential temperature theta[0] to true sensible 2m air temperature
+        # using hydrostatic surface Exner pi_sfc = (p_sfc / p0)^(Rd/cp) (fallback when driver 2m T absent)
+        p_sfc_arr = np.clip(s0["p_sfc"].astype(np.float64), 30000.0, 120000.0)
+        pi_sfc = (p_sfc_arr / 100000.0) ** (287.05 / 1004.5)
+        pi_2m = pi_sfc - (9.80665 / (1004.5 * np.maximum(150.0, s0["theta"][0].astype(np.float64)))) * 2.0
+        t2m_air = (s0["theta"][0].astype(np.float64) * pi_2m).astype(np.float32)
+        t2m_init = sfc_obs.get("t2m", np.where(water, 0.65 * t2m_air + 0.35 * sst_use, t2m_air).astype(np.float32))
+        t_skin_init = sfc_obs.get("t_skin", np.where(water, sst_use, t2m_air).astype(np.float32))
+        if "t_skin" in sfc_obs:
+            t_skin_init = np.where(water, sst_use, t_skin_init).astype(np.float32)
+        # Hydrostatic lapse-rate adjustment (-6.5 K/km) when 1.8 km ETOPO terrain differs from 15 km driver terrain
+        dt_elev = None
+        if using_highres_dem and h_topo_driver is not None:
+            dh = geo["h_topo"].astype(np.float64) - h_topo_driver.astype(np.float64)
+            dt_elev = np.where(water, 0.0, np.clip(-0.0065 * dh, -12.0, 12.0)).astype(np.float32)
+            if "t2m" in sfc_obs:
+                t2m_init = np.clip(t2m_init + dt_elev, 200.0, 340.0).astype(np.float32)
+            if "t_skin" in sfc_obs:
+                t_skin_init = np.clip(t_skin_init + dt_elev, 200.0, 340.0).astype(np.float32)
+        z1_agl = np.maximum(5.0, z_s_3d[0] - geo["h_topo"].astype(np.float64))
+        z0_eff = np.where(water, 0.0005, np.maximum(1.0e-4, geo["z0_land"].astype(np.float64)))
+        u10_fac = np.clip(np.log(10.0 / z0_eff) / np.log(np.maximum(12.0, z1_agl) / z0_eff), 0.5, 1.0).astype(np.float32)
+        fields = {
+            **geo,
+            **s0,
+            "sst": sst_use,
+            "ice_frac": ice_use,
+            "t_skin": t_skin_init,
+            "t2m": t2m_init,
+            "q2m": sfc_obs.get("q2m", s0["qv"][0].copy()),
+            "u10m": sfc_obs.get("u10m", (u10_fac * s0["u"][0]).astype(np.float32)),
+            "v10m": sfc_obs.get("v10m", (u10_fac * s0["v"][0]).astype(np.float32)),
+            "day_of_year": float(cycle_utc.timetuple().tm_yday),
+            "utc_hour": float(cycle_utc.hour + cycle_utc.minute / 60.0),
+            "valid_time_utc": cycle_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "source_model": src_tag,
+        }
+        for opt_k in ("snow_swe", "t_soil", "q_soil"):
+            if opt_k in sfc_obs:
+                fields[opt_k] = sfc_obs[opt_k]
+        if dt_elev is not None and "t_soil" in fields:
+            fields["t_soil"] = np.clip(fields["t_soil"] + dt_elev[None, :, :], 200.0, 340.0).astype(np.float32)
+        if "snow_swe" in fields:
+            fields["snow_swe"] = np.where(water, 0.0, fields["snow_swe"]).astype(np.float32)
+        # Over snowpack, top soil thermal slab (layer 0) represents the cold snow-air interface,
+        # not insulated ~0 C sub-snow soil underneath (deeper layers 1..3 keep GDPS soil temp).
+        if "snow_swe" in fields and "t_soil" in fields:
+            f_sn = np.clip(fields["snow_swe"] / 25.0, 0.0, 1.0)
+            t_sn_top = np.minimum(273.15, np.minimum(t_skin_init, t2m_init))
+            t_soil_adj = fields["t_soil"].copy()
+            t_soil_adj[0] = np.where(water, t_soil_adj[0], (1.0 - f_sn) * t_soil_adj[0] + f_sn * t_sn_top).astype(np.float32)
+            fields["t_soil"] = t_soil_adj
+            fields["t_skin"] = np.where(water, sst_use, t_soil_adj[0]).astype(np.float32)
+        write_echo_init(out_dir / "echo_init.nc", preset, fields)
+        del fields, s0
+        times_s = [float(h * 3600) for h in lead_hours]
+        if args.compact_lbc:
+            write_echo_compact_lbc(
+                out_dir / "echo_lbc.nc", preset, times_s, slices,
+                n_rim=args.rim_width, stride_syn=args.synoptic_stride, source_model=src_tag,
+            )
+        else:
+            write_echo_lbc(out_dir / "echo_lbc.nc", preset, times_s, slices)
+        print(f"[echo-prep] Wrote live {src_tag} init & {len(lead_hours)}-slice LBC -> {out_dir}")
+
+    if args.fetch_obs or args.fetch_upper_air:
+        rows = []
+        if args.fetch_obs:
+            swob_coords: list[tuple[float, float]] = []
+            try:
+                swob = fetch_eccc_swob(bbox, cycle_utc=cycle_utc)
+                rows.extend(swob)
+                swob_coords = list({(float(r["lat"]), float(r["lon"])) for r in swob})
+                print(f"[echo-prep] Fetched {len(swob)} QA-passed ECCC SWOB-ML observations (cycle-matched)")
+            except Exception as exc:
+                print(f"[echo-prep] Warning: SWOB-ML fetch failed ({exc})")
+            try:
+                metar = fetch_us_metar_obs(bbox, cycle_utc=cycle_utc, existing_coords=swob_coords)
+                rows.extend(metar)
+                print(f"[echo-prep] Fetched {len(metar)} QA-passed US/CA ASOS/METAR observations (deduplicated)")
+            except Exception as exc:
+                print(f"[echo-prep] Warning: US METAR fetch failed ({exc})")
+            try:
+                buoys = fetch_ndbc_buoys(bbox, cycle_utc=cycle_utc)
+                rows.extend(buoys)
+                print(f"[echo-prep] Fetched {len(buoys)} cycle-matched NDBC/GLOS buoy observations")
+            except Exception as exc:
+                print(f"[echo-prep] Warning: NDBC buoy fetch failed ({exc})")
+        if (args.fetch_upper_air or (args.fetch_obs and not args.no_upper_air)):
+            try:
+                amdar = fetch_amdar_obs(bbox, cycle_utc=cycle_utc)
+                rows.extend(amdar)
+                print(f"[echo-prep] Fetched {len(amdar)} QA-passed AMDAR/PIREP upper-air observations")
+            except Exception as exc:
+                print(f"[echo-prep] Warning: AMDAR fetch failed ({exc})")
+            try:
+                raob = fetch_raob_sondes(bbox, cycle_utc=cycle_utc)
+                rows.extend(raob)
+                if raob:
+                    print(f"[echo-prep] Fetched {len(raob)} synoptic 00Z/12Z RAOB radiosonde observations")
+            except Exception as exc:
+                print(f"[echo-prep] Warning: RAOB fetch failed ({exc})")
+        if rows:
+            n_a, n_h = write_obs_csv(out_dir / "echo_obs.csv", rows, holdout_frac=args.holdout_frac)
+            print(f"[echo-prep] Wrote echo_obs.csv ({n_a} assimilated, {n_h} blind holdout)")
+
+    if args.fused_radar:
+        summary = normalize_fused_radar(args.fused_radar, out_dir / "fused_radar.nc")
+        print(f"[echo-prep] Normalized fused radar -> {out_dir / 'fused_radar.nc'} ({summary})")
+    elif args.fetch_radar:
+        try:
+            r_summary = fetch_mrms_goes_fused_radar(
+                cycle_utc, bbox, out_dir / "fused_radar.nc", out_dir / "raw_radar"
+            )
+            if r_summary is not None:
+                print(f"[echo-prep] Wrote live MRMS+GOES fused_radar.nc ({r_summary})", flush=True)
+            else:
+                print("[echo-prep] Warning: live MRMS+GOES radar unavailable/offline; skipped fused_radar.nc", flush=True)
+        except Exception as exc:
+            print(f"[echo-prep] Warning: MRMS+GOES radar fetch skipped ({exc})", flush=True)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
