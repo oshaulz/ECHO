@@ -125,15 +125,18 @@ if [ "$REUSE_DRIVE_ARCHIVE" = "1" ] && [ -s "${CASE_ARCHIVE}/echo_init.nc" ]; th
     echo "[Step A] Reusing archived case from Google Drive: ${CASE_ARCHIVE}"
     for f in echo_init.nc echo_lbc.nc echo_obs.csv fused_radar.nc; do
         if [ -s "${CASE_ARCHIVE}/${f}" ]; then
-            cp -f "${CASE_ARCHIVE}/${f}" "${CASE_DIR}/${f}"
-            echo "  Restored ${f} ($(du -h "${CASE_DIR}/${f}" | awk '{print $1}'))"
+            src_sz="$(stat -c%s "${CASE_ARCHIVE}/${f}" 2>/dev/null || stat -f%z "${CASE_ARCHIVE}/${f}")"
+            dst_sz="$(stat -c%s "${CASE_DIR}/${f}" 2>/dev/null || stat -f%z "${CASE_DIR}/${f}" 2>/dev/null || echo 0)"
+            if [ -s "${CASE_DIR}/${f}" ] && [ "$src_sz" = "$dst_sz" ]; then
+                echo "  Kept local ${f} ($(du -h "${CASE_DIR}/${f}" | awk '{print $1}'))"
+            else
+                cp -f "${CASE_ARCHIVE}/${f}" "${CASE_DIR}/${f}"
+                echo "  Restored ${f} ($(du -h "${CASE_DIR}/${f}" | awk '{print $1}'))"
+            fi
         fi
     done
-    if [ -d "${CASE_ARCHIVE}/raw" ]; then
-        mkdir -p "${CASE_DIR}/raw_grib"
-        cp -rf "${CASE_ARCHIVE}/raw/." "${CASE_DIR}/raw_grib/"
-        echo "  Restored raw/ -> case/raw_grib/"
-    fi
+    # Leave raw GRIBs on Drive only (not needed by echo run; saves ~8-10 GB on /content)
+    rm -rf "${CASE_DIR}/raw_grib"
     REUSED_ARCHIVE=1
 else
     echo ""
