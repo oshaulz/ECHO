@@ -4,7 +4,8 @@ Observed NOAA MRMS vs. ECHO 2 km vs. NOAA HRRR 3 km (REFC).
 
 Computes FSS (r=10, 20, 40 km) and CSI/POD/FAR/FBI at >=15, 25, 35 dBZ over valid
 MRMS CONUS/Southern-Canada coverage, and renders crisp 3-pane minimal CMRA-style
-comparison PNGs (f003, f006) + animated GIF (+1h..+6h) with real Natural Earth 50m outlines.
+comparison PNGs (f003, f006) + animated H.264 MP4 (or legacy GIF) at native 15-min
+or hourly cadence with real Natural Earth 50m outlines.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from grid import LambertConformalProjection
 from plot_branding import draw_branded_header
 from ingest_fused_radar import MRMS_AWS_BASE, _read_mrms_grib2_grid, _s3_list_keys
 from make_gifs import (
+    MP4PipeWriter,
     _DBZ_CMAP,
     _FRAME_GRAY,
     _TEXT_DARK,
@@ -38,6 +40,11 @@ from make_gifs import (
     _save_gif,
     _to_rgba_with_alpha_ramp,
     build_projected_map_layers,
+    format_lead_label,
+    format_lead_tag,
+    format_valid_lead,
+    has_subhourly_cadence,
+    infer_default_fps,
 )
 
 try:
@@ -109,15 +116,32 @@ def _fetch_mrms_composite(valid_dt: datetime, cache_dir: Path, timeout: int = 20
     return _read_mrms_grib2_grid(gb_path)
 
 
-def _fetch_hrrr_refc(init_dt: datetime, lead_h: int, cache_dir: Path, timeout: int = 20) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """Fetch ONLY the :REFC:entire atmosphere: byte range (~1-2 MB) from NOAA AWS HRRR 3 km."""
+def _fetch_hrrr_refc(init_dt: datetime, lead_h: float | int, cache_dir: Path, timeout: int = 20) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Fetch ONLY the :REFC:entire atmosphere: byte range (~1-2 MB) from NOAA AWS HRRR 3 km.
+
+    Uses hourly `wrfsfcf{HH}.grib2` on exact integer hours and 15-min sub-hourly
+    `wrfsubhf{HH}.grib2` (up to f18) for fractional-hour leads (:15, :30, :45).
+    """
     if requests is None:
         return None
     cyc = init_dt.astimezone(timezone.utc)
-    ymd, hh, ff = cyc.strftime("%Y%m%d"), f"{cyc.hour:02d}", f"{lead_h:02d}"
-    base_url = f"{HRRR_AWS_BASE}/hrrr.{ymd}/conus/hrrr.t{hh}z.wrfsfcf{ff}.grib2"
+    ymd, hh = cyc.strftime("%Y%m%d"), f"{cyc.hour:02d}"
+    total_min = max(0, int(round(float(lead_h) * 60.0)))
+    h_int, m_rem = divmod(total_min, 60)
+    is_subh = (m_rem != 0)
+    if is_subh:
+        file_hr = h_int + 1
+        if file_hr > 18:
+            return None
+        base_url = f"{HRRR_AWS_BASE}/hrrr.{ymd}/conus/hrrr.t{hh}z.wrfsubhf{file_hr:02d}.grib2"
+        cache_name = f"hrrr_refc_{ymd}{hh}_f{h_int:02d}m{m_rem:02d}.grib2"
+        subh_tok = f":{total_min} min fcst"
+    else:
+        base_url = f"{HRRR_AWS_BASE}/hrrr.{ymd}/conus/hrrr.t{hh}z.wrfsfcf{h_int:02d}.grib2"
+        cache_name = f"hrrr_refc_{ymd}{hh}_f{h_int:02d}.grib2"
+        subh_tok = None
     cache_dir.mkdir(parents=True, exist_ok=True)
-    gb_path = cache_dir / f"hrrr_refc_{ymd}{hh}_f{ff}.grib2"
+    gb_path = cache_dir / cache_name
     if not (gb_path.exists() and gb_path.stat().st_size > 4096):
         r_idx = requests.get(base_url + ".idx", timeout=timeout)
         if r_idx.status_code != 200:
@@ -126,7 +150,7 @@ def _fetch_hrrr_refc(init_dt: datetime, lead_h: int, cache_dir: Path, timeout: i
         offsets = [(int(ln.split(":")[1]), ln) for ln in lines if len(ln.split(":")) >= 5]
         rg = None
         for i, (start, ln) in enumerate(offsets):
-            if ":REFC:entire atmosphere:" in ln:
+            if ":REFC:entire atmosphere:" in ln and (subh_tok is None or subh_tok in ln):
                 end = (offsets[i + 1][0] - 1) if (i + 1 < len(offsets)) else None
                 rg = (start, end)
                 break
@@ -223,15 +247,22 @@ def run_comparison(
     forecast_nc: str | Path,
     out_dir: str | Path,
     cache_dir: str | Path = "/tmp/echo_mrms_hrrr_cache",
-    lead_hours: tuple[int, ...] = (1, 2, 3, 4, 5, 6),
-    eval_leads: tuple[int, ...] = (3, 6, 9, 12),
+    lead_hours: tuple[float, ...] | None = None,
+    eval_leads: tuple[float, ...] = (3.0, 6.0, 9.0, 12.0),
     stride: int = 2,
     dpi: int = 120,
     ne_cache_dir: str | Path | None = None,
     forecast_radar_nc: str | Path | None = None,
-) -> dict[str, Any]:
+    fmt: str = "mp4",
+    fps: float | None = None,
+    crf: int = 20,
+    duration_ms: int | None = None,
+    max_lead_h: float = 6.0,
+) -> dict[Any, dict[str, Any]]:
     if Dataset is None:
         raise RuntimeError("netCDF4 required for compare_mrms_hrrr.py")
+    if fmt not in ("mp4", "gif"):
+        raise ValueError(f"Unsupported format {fmt!r}; expected 'mp4' or 'gif'")
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     c_p = Path(cache_dir)
@@ -245,6 +276,29 @@ def run_comparison(
         init_dt = _parse_init_utc(nc)
         if init_dt is None:
             raise ValueError("Forecast NetCDF missing valid_time_init_utc attribute")
+
+        if lead_hours is None:
+            sel_s = times_s[(times_s > 0.0) & (times_s <= max_lead_h * 3600.0 + 30.0)]
+            if sel_s.size == 0:
+                sel_s = times_s[times_s >= 0.0]
+            target_leads_s = [float(s) for s in sel_s]
+        else:
+            target_leads_s = [float(lh) * 3600.0 for lh in lead_hours]
+
+        subhourly = has_subhourly_cadence(target_leads_s)
+        diffs_s = np.diff(times_s)
+        pos_diffs = diffs_s[diffs_s > 0.0]
+        dt_cadence_s = float(np.median(pos_diffs)) if pos_diffs.size > 0 else 3600.0
+        match_tol_s = min(420.0, max(60.0, 0.45 * dt_cadence_s))
+
+        if fps is not None:
+            eff_fps = max(0.5, float(fps))
+        elif duration_ms is not None:
+            eff_fps = 1000.0 / max(1.0, float(duration_ms))
+        else:
+            eff_fps = infer_default_fps(target_leads_s, hourly_fps=2.0, half_hourly_fps=5.0, quarter_hourly_fps=8.0)
+        eff_dur_ms = int(duration_ms) if (duration_ms is not None and fps is None) else max(20, int(round(1000.0 / eff_fps)))
+
         lat_full = np.asarray(nc.variables["lat"][:], dtype=np.float32)
         lon_full = np.asarray(nc.variables["lon"][:], dtype=np.float32)
         ny, nx = lat_full.shape
@@ -278,28 +332,40 @@ def run_comparison(
 
         nc_rad = Dataset(str(forecast_radar_nc), "r") if forecast_radar_nc is not None else None
         rad_times_s = np.asarray(nc_rad.variables["time_s"][:], dtype=np.float64) if nc_rad is not None else None
+        stem = "compare_mrms_hrrr_ab" if forecast_radar_nc is not None else "compare_mrms_hrrr"
+        anim_p = out_p / f"{stem}.{fmt}"
+        mp4_writer = MP4PipeWriter(anim_p, fps=eff_fps, crf=crf) if fmt == "mp4" else None
+        gif_frames: list[Any] = []
+        n_frames = 0
         try:
             hrrr_nn = None
             hrrr_in = None
-            frames = []
-            all_scores: dict[int, dict[str, Any]] = {}
+            all_scores: dict[Any, dict[str, Any]] = {}
 
-            for lh in lead_hours:
-                ti = int(np.argmin(np.abs(times_s - lh * 3600.0)))
-                if abs(times_s[ti] - lh * 3600.0) > 1200.0:
+            for lead_s in target_leads_s:
+                ti = int(np.argmin(np.abs(times_s - lead_s)))
+                if abs(float(times_s[ti]) - lead_s) > match_tol_s:
                     continue
-                vdt = init_dt + timedelta(hours=lh)
+                actual_s = float(times_s[ti])
+                lh_f = actual_s / 3600.0
+                score_key: int | float = int(round(lh_f)) if abs(actual_s - round(lh_f) * 3600.0) <= 30.0 else round(lh_f, 4)
+                lead_lbl = format_lead_label(actual_s, include_minutes_always=subhourly)
+                ftag = format_lead_tag(actual_s)
+                hdr_time = format_valid_lead(actual_s, init_dt, subhourly=subhourly)
+                is_eval = any(abs(actual_s - float(eh) * 3600.0) <= 30.0 for eh in eval_leads)
+
+                vdt = init_dt + timedelta(seconds=actual_s)
                 echo_dbz = np.asarray(nc.variables["dbz_comp_mean"][ti, ::stride, ::stride], dtype=np.float32)[j0:j1, i0:i1]
                 echo_rad_dbz = None
                 if nc_rad is not None and rad_times_s is not None:
-                    tir = int(np.argmin(np.abs(rad_times_s - lh * 3600.0)))
-                    if abs(rad_times_s[tir] - lh * 3600.0) <= 1200.0:
+                    tir = int(np.argmin(np.abs(rad_times_s - actual_s)))
+                    if abs(float(rad_times_s[tir]) - actual_s) <= match_tol_s:
                         echo_rad_dbz = np.asarray(nc_rad.variables["dbz_comp_mean"][tir, ::stride, ::stride], dtype=np.float32)[j0:j1, i0:i1]
 
                 mrms_raw = _fetch_mrms_composite(vdt, c_p)
-                hrrr_raw = _fetch_hrrr_refc(init_dt, lh, c_p)
+                hrrr_raw = _fetch_hrrr_refc(init_dt, lh_f, c_p)
                 if mrms_raw is None:
-                    print(f"[compare] Warning: MRMS unavailable at +{lh:02d}h ({vdt.strftime('%H:%MZ')})", flush=True)
+                    print(f"[compare] Warning: MRMS unavailable at {lead_lbl} ({vdt.strftime('%H:%MZ')})", flush=True)
                     continue
                 mrms_dbz = _sample_regular_latlon(mrms_raw[0], mrms_raw[1], mrms_raw[2], lat_c, lon_c)
                 hrrr_dbz = np.full((ny_c, nx_c), -999.0, dtype=np.float32)
@@ -318,10 +384,10 @@ def run_comparison(
                 echo_m = compute_radar_metrics(echo_dbz, mrms_dbz, valid_m, dx_km)
                 echo_rad_m = compute_radar_metrics(echo_rad_dbz, mrms_dbz, valid_m, dx_km) if echo_rad_dbz is not None else None
                 hrrr_m = compute_radar_metrics(hrrr_dbz, mrms_dbz, valid_m, dx_km) if hrrr_ok else None
-                all_scores[lh] = {"echo": echo_m, "echo_radar": echo_rad_m, "hrrr": hrrr_m, "valid_cells": int(np.sum(valid_m))}
+                all_scores[score_key] = {"echo": echo_m, "echo_radar": echo_rad_m, "hrrr": hrrr_m, "valid_cells": int(np.sum(valid_m))}
 
-                if lh in eval_leads:
-                    print(f"\n=== Radar Reflectivity Verification vs. Observed MRMS | +{lh:02d}h ({vdt.strftime('%Y-%m-%d %H:%MZ')}) | n_valid={int(np.sum(valid_m)):,} ({dx_km:.0f} km) ===", flush=True)
+                if is_eval:
+                    print(f"\n=== Radar Reflectivity Verification vs. Observed MRMS | {lead_lbl} ({vdt.strftime('%Y-%m-%d %H:%MZ')}) | n_valid={int(np.sum(valid_m)):,} ({dx_km:.0f} km) ===", flush=True)
                     print(f"{'Thresh':<7} {'Model':<11} | {'FSS10':>6} {'FSS20':>6} {'FSS40':>6} | {'CSI':>6} {'POD':>6} {'FAR':>6} {'FBI':>6}")
                     print("-" * 72)
                     rows = (
@@ -344,7 +410,7 @@ def run_comparison(
                     fig_h = max(6.6, min(9.2, (2.0 * fig_w * pw * aspect) / 0.80))
                     ph = (fig_w * pw * aspect) / fig_h
                     fig = plt.figure(figsize=(fig_w, fig_h), facecolor="#FFFFFF")
-                    draw_branded_header(fig, "Composite Reflectivity \u00b7 MRMS vs. ECHO (No-Radar / +Radar) vs. HRRR 3 km", f"{vdt.strftime('%Y-%m-%d %H:%MZ')}  (+{lh:02d}h)", y_center=0.962, logo_height=0.044, title_fontsize=10.8, right_fontsize=9.6, text_dark=_TEXT_DARK, text_muted=_TEXT_MUTED)
+                    draw_branded_header(fig, "Composite Reflectivity \u00b7 MRMS vs. ECHO (No-Radar / +Radar) vs. HRRR 3 km", hdr_time, y_center=0.962, logo_height=0.044, title_fontsize=10.8, right_fontsize=9.6, text_dark=_TEXT_DARK, text_muted=_TEXT_MUTED)
                     cax = fig.add_axes([0.044, 0.055, 0.014, 0.855])
                     y_bot = 0.055
                     y_top = min(0.91 - ph, y_bot + ph + 0.055)
@@ -359,7 +425,7 @@ def run_comparison(
                     panel_h_in = (fig_w * panel_w) * aspect
                     fig_h = max(3.6, min(6.2, panel_h_in / 0.78))
                     fig = plt.figure(figsize=(fig_w, fig_h), facecolor="#FFFFFF")
-                    draw_branded_header(fig, "Composite Reflectivity \u00b7 MRMS vs. ECHO 2 km vs. HRRR 3 km", f"{vdt.strftime('%Y-%m-%d %H:%MZ')}  (+{lh:02d}h)", y_center=0.946, logo_height=0.058, title_fontsize=11.0, right_fontsize=9.8, text_dark=_TEXT_DARK, text_muted=_TEXT_MUTED)
+                    draw_branded_header(fig, "Composite Reflectivity \u00b7 MRMS vs. ECHO 2 km vs. HRRR 3 km", hdr_time, y_center=0.946, logo_height=0.058, title_fontsize=11.0, right_fontsize=9.8, text_dark=_TEXT_DARK, text_muted=_TEXT_MUTED)
                     cax = fig.add_axes([0.042, 0.06, 0.012, 0.78])
                     panel_specs = [
                         ("Observed MRMS", mrms_dbz, [0.068, 0.06, panel_w, 0.78]),
@@ -395,19 +461,32 @@ def run_comparison(
 
                 im_pil = _fig_to_pil(fig, dpi=dpi)
                 plt.close(fig)
-                frames.append(im_pil)
-                if lh in eval_leads:
-                    stem = "compare_mrms_hrrr_ab" if echo_rad_dbz is not None else "compare_mrms_hrrr"
-                    png_p = out_p / f"{stem}_f{lh:03d}.png"
+                if is_eval:
+                    eval_stem = "compare_mrms_hrrr_ab" if echo_rad_dbz is not None else "compare_mrms_hrrr"
+                    png_p = out_p / f"{eval_stem}_{ftag}.png"
                     im_pil.save(str(png_p))
                     print(f"[compare] Wrote {png_p}", flush=True)
 
-            if frames:
-                stem = "compare_mrms_hrrr_ab" if forecast_radar_nc is not None else "compare_mrms_hrrr"
-                gif_p = out_p / f"{stem}.gif"
-                _save_gif(frames, gif_p, duration_ms=800)
-                print(f"[compare] Wrote {gif_p} ({len(frames)} frames, {gif_p.stat().st_size / 1e6:.2f} MB)", flush=True)
+                if mp4_writer is not None:
+                    mp4_writer.write_frame(im_pil)
+                    im_pil.close()
+                else:
+                    gif_frames.append(im_pil)
+                n_frames += 1
+
+            if n_frames > 0:
+                if mp4_writer is not None:
+                    mp4_writer.close()
+                elif gif_frames:
+                    _save_gif(gif_frames, anim_p, duration_ms=eff_dur_ms)
+                    for gf in gif_frames:
+                        if hasattr(gf, "close"):
+                            gf.close()
+                if anim_p.exists():
+                    print(f"[compare] Wrote {anim_p} ({n_frames} frames @ {eff_fps:g} fps, {anim_p.stat().st_size / 1e6:.2f} MB)", flush=True)
         finally:
+            if mp4_writer is not None:
+                mp4_writer.close()
             if nc_rad is not None:
                 nc_rad.close()
 
@@ -415,24 +494,33 @@ def run_comparison(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Head-to-head ECHO 2 km vs. MRMS vs. HRRR 3 km reflectivity comparison")
+    ap = argparse.ArgumentParser(description="Head-to-head ECHO 2 km vs. MRMS vs. HRRR 3 km reflectivity comparison (MP4/GIF)")
     ap.add_argument("--forecast", required=True, help="ECHO continental forecast NetCDF-4 file (Run A / baseline)")
     ap.add_argument("--forecast-radar", default=None, help="Optional ECHO +MRMS/GOES radar spin-up forecast NetCDF-4 (enables 4-pane A/B)")
-    ap.add_argument("--out-dir", default="./viz_na", help="Output directory for PNGs & GIF")
+    ap.add_argument("--out-dir", default="./viz_na", help="Output directory for PNGs & MP4/GIF")
     ap.add_argument("--cache-dir", default="/tmp/echo_mrms_hrrr_cache", help="Cache directory for MRMS/HRRR downloads")
-    ap.add_argument("--leads", default="1,2,3,4,5,6", help="Comma-separated forecast lead hours for GIF/eval (e.g. 1..12 or 3,6,9,12)")
+    ap.add_argument("--leads", default="auto", help="Comma-separated float lead hours (e.g. 0.25,0.5,0.75,1 or 1,2,3,4,5,6) or 'auto' for all steps up to --max-lead-h")
+    ap.add_argument("--max-lead-h", type=float, default=6.0, help="Max lead hour when --leads auto (default: 6.0)")
     ap.add_argument("--eval-leads", default="3,6,9,12", help="Comma-separated lead hours to print scorecards & save PNGs")
     ap.add_argument("--stride", type=int, default=2, help="Pool stride on ECHO 2 km grid (default 2 = 4 km)")
     ap.add_argument("--dpi", type=int, default=120, help="Output DPI")
+    ap.add_argument("--format", choices=("mp4", "gif"), default="mp4", help="Animation format (default: mp4)")
+    ap.add_argument("--gif", action="store_true", help="Shorthand for --format gif (legacy GIF export)")
+    ap.add_argument("--fps", type=float, default=None, help="Playback FPS (default: auto 8 fps @ 15-min, 5 fps @ 30-min, 2 fps @ 1-h)")
+    ap.add_argument("--crf", type=int, default=20, help="H.264 CRF quality for MP4 (default: 20)")
+    ap.add_argument("--duration-ms", type=int, default=None, help="Legacy frame duration [ms] (overrides auto FPS if --fps unset)")
     ap.add_argument("--ne-cache", default=None, help="Cache directory for Natural Earth 50m GeoJSON")
     args = ap.parse_args()
-    leads = tuple(int(x) for x in args.leads.split(",") if x.strip())
-    eval_leads = tuple(int(x) for x in args.eval_leads.split(",") if x.strip())
+    leads = None if args.leads.strip().lower() == "auto" else tuple(float(x) for x in args.leads.split(",") if x.strip())
+    eval_leads = tuple(float(x) for x in args.eval_leads.split(",") if x.strip())
+    fmt = "gif" if args.gif else args.format
     run_comparison(
         args.forecast, args.out_dir, cache_dir=args.cache_dir,
         lead_hours=leads, eval_leads=eval_leads,
         stride=args.stride, dpi=args.dpi, ne_cache_dir=args.ne_cache,
         forecast_radar_nc=args.forecast_radar,
+        fmt=fmt, fps=args.fps, crf=args.crf, duration_ms=args.duration_ms,
+        max_lead_h=args.max_lead_h,
     )
     return 0
 

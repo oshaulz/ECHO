@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Minimal CMRA-style animated GIF generator & hotspot diagnostics for ECHO forecasts.
+"""Minimal CMRA-style animated MP4 (or legacy GIF) generator & hotspot diagnostics for ECHO forecasts.
 
 Single-pane, pure-white (#FFFFFF) layout with slim left-hand colorbar, real Natural Earth
 50m vector coastlines/lakes/states/provinces/country borders projected into ECHO's exact
 Lambert Conformal grid (zero cartopy dependency, zero cartoon fallback), minimal top header,
-and smooth low-end alpha ramps:
-  1. na_dbz.gif       — Composite Reflectivity (0..75 dBZ, <6 transparent, 6..16 alpha ramp)
-  2. na_t2m.gif       — 2 m Temperature (-35..+30 C) with thin dashed 0 C isotherm
-  3. na_wind_mslp.gif — 10 m Wind Speed (0..30 m/s, smooth low-wind ramp) + 4 hPa MSLP isobars
-  4. na_precip.gif    — Total Accumulated Precipitation (mm, <0.25 transparent, 0.25..1.5 ramp)
+smooth low-end alpha ramps, and native 15-minute (or hourly) cadence support:
+  1. na_dbz.mp4       — Composite Reflectivity (0..75 dBZ, <6 transparent, 6..16 alpha ramp)
+  2. na_t2m.mp4       — 2 m Temperature (-35..+30 C) with thin dashed 0 C isotherm
+  3. na_wind_mslp.mp4 — 10 m Wind Speed (0..30 m/s, smooth low-wind ramp) + 4 hPa MSLP isobars
+  4. na_precip.mp4    — Total Accumulated Precipitation (mm, <0.25 transparent, 0.25..1.5 ramp)
 """
 
 from __future__ import annotations
@@ -18,8 +18,10 @@ from datetime import datetime, timedelta, timezone
 import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
-from typing import Any
+from typing import Any, Iterable
 from urllib.request import urlopen
 import numpy as np
 
@@ -253,16 +255,263 @@ def _fig_to_pil(fig: plt.Figure, dpi: int) -> Any:
     return im
 
 
+def has_subhourly_cadence(times_s: Any) -> bool:
+    """Return True if any timestamp is sub-hourly or median step interval < 3500 s."""
+    arr = np.asarray(times_s, dtype=np.float64)
+    if arr.size == 0:
+        return False
+    if np.any(np.abs(np.round(arr / 60.0) % 60.0) > 1.0e-6):
+        return True
+    if arr.size >= 2:
+        diffs = np.diff(arr)
+        pos = diffs[diffs > 0.0]
+        if pos.size > 0 and float(np.median(pos)) < 3500.0:
+            return True
+    return False
+
+
+def format_lead_label(lead_sec: float, include_minutes_always: bool = False) -> str:
+    """Format forecast lead time without hourly collisions: '+01h15m' (or '+01h' if hourly-only)."""
+    total_min = int(round(float(lead_sec) / 60.0))
+    sign = "-" if total_min < 0 else "+"
+    h, m = divmod(abs(total_min), 60)
+    if include_minutes_always or m != 0:
+        return f"{sign}{h:02d}h{m:02d}m"
+    return f"{sign}{h:02d}h"
+
+
+def format_valid_lead(lead_sec: float, init_dt: datetime | None, subhourly: bool = False) -> str:
+    """Format top-right valid-time + lead-time header string."""
+    lbl = format_lead_label(lead_sec, include_minutes_always=subhourly)
+    if init_dt is not None:
+        vdt = init_dt + timedelta(seconds=float(lead_sec))
+        return f"{vdt.strftime('%Y-%m-%d %H:%MZ')}  ({lbl})"
+    return lbl
+
+
+def format_lead_tag(lead_sec: float) -> str:
+    """Collision-free filename tag: 'f000'/'f012' on exact hours, 'f000m15'/'f012m30' sub-hourly."""
+    total_min = max(0, int(round(float(lead_sec) / 60.0)))
+    h, m = divmod(total_min, 60)
+    return f"f{h:03d}" if m == 0 else f"f{h:03d}m{m:02d}"
+
+
+def is_key_lead_hour(
+    lead_sec: float,
+    key_hours: Iterable[int],
+    tol_s: float = 30.0,
+) -> int | None:
+    """Return matching integer hour if lead_sec is within tol_s of a key hour, else None."""
+    ls = float(lead_sec)
+    for kh in key_hours:
+        if abs(ls - float(kh) * 3600.0) <= tol_s:
+            return int(kh)
+    return None
+
+
+def infer_default_fps(
+    times_s: Any | None,
+    hourly_fps: float = 3.0,
+    half_hourly_fps: float = 6.0,
+    quarter_hourly_fps: float = 10.0,
+) -> float:
+    """Auto-scale playback FPS from frame cadence (10 fps @ 15-min, 6 fps @ 30-min, 3 fps @ 1-h)."""
+    if times_s is None:
+        return float(quarter_hourly_fps)
+    arr = np.asarray(times_s, dtype=np.float64)
+    if arr.size < 2:
+        return float(hourly_fps)
+    diffs = np.diff(arr)
+    pos = diffs[diffs > 0.0]
+    if pos.size == 0:
+        return float(hourly_fps)
+    dt_s = float(np.median(pos))
+    if dt_s <= 950.0:
+        return float(quarter_hourly_fps)
+    if dt_s <= 1900.0:
+        return float(half_hourly_fps)
+    return float(hourly_fps)
+
+
+def find_ffmpeg_exe() -> str | None:
+    """Locate ffmpeg on PATH or via bundled imageio-ffmpeg fallback."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg  # type: ignore[import-not-found]
+        return str(imageio_ffmpeg.get_ffmpeg_exe())
+    except Exception:
+        return None
+
+
+def _frame_to_rgb_array(frame: Any) -> np.ndarray:
+    """Convert PIL Image or HxWx{3,4} array into contiguous uint8 RGB array composited on pure white."""
+    if Image is not None and isinstance(frame, Image.Image):
+        if frame.mode == "RGBA":
+            bg = Image.new("RGB", frame.size, (255, 255, 255))
+            bg.paste(frame, mask=frame.split()[3])
+            return np.ascontiguousarray(np.asarray(bg, dtype=np.uint8))
+        return np.ascontiguousarray(np.asarray(frame.convert("RGB"), dtype=np.uint8))
+    arr = np.asarray(frame)
+    if arr.ndim == 3 and arr.shape[2] == 4:
+        a = arr[..., 3:4].astype(np.float32) / 255.0
+        rgb = arr[..., :3].astype(np.float32) * a + 255.0 * (1.0 - a)
+        return np.ascontiguousarray(np.clip(np.rint(rgb), 0, 255).astype(np.uint8))
+    return np.ascontiguousarray(arr[..., :3].astype(np.uint8, copy=False))
+
+
+def _pad_rgb_to_shape(rgb: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
+    """Ensure RGB frame has exact even (out_h, out_w) dimensions, white-padding if odd/smaller."""
+    h, w, _ = rgb.shape
+    if h == out_h and w == out_w:
+        return np.ascontiguousarray(rgb)
+    canvas = np.full((out_h, out_w, 3), 255, dtype=np.uint8)
+    ch = min(h, out_h)
+    cw = min(w, out_w)
+    canvas[:ch, :cw, :] = rgb[:ch, :cw, :]
+    return canvas
+
+
+class MP4PipeWriter:
+    """Zero-temp-file streaming H.264 MP4 writer via ffmpeg rawvideo stdin pipe.
+
+    Auto-pads odd width/height by 1 px (pure white) so yuv420p never fails, and encodes
+    crisp universally playable H.264 (-c:v libx264 -pix_fmt yuv420p -crf 20 -movflags +faststart).
+    """
+
+    def __init__(
+        self,
+        out_path: str | Path,
+        fps: float = 10.0,
+        crf: int = 20,
+        preset: str = "medium",
+        ffmpeg_exe: str | None = None,
+    ) -> None:
+        self.out_path = Path(out_path)
+        self.fps = max(0.5, float(fps))
+        self.crf = int(crf)
+        self.preset = str(preset)
+        self._ffmpeg = ffmpeg_exe or find_ffmpeg_exe()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self.width: int = 0
+        self.height: int = 0
+        self.frame_count: int = 0
+
+    def _start(self, h: int, w: int) -> None:
+        if not self._ffmpeg:
+            raise RuntimeError(
+                "MP4 export requires ffmpeg (not found on PATH and imageio-ffmpeg is not installed). "
+                "Install via 'apt-get install -y ffmpeg' (Colab/Linux), 'brew install ffmpeg' (macOS), "
+                "or 'pip install imageio-ffmpeg', or pass --format gif."
+            )
+        self.out_path.parent.mkdir(parents=True, exist_ok=True)
+        self.width = w + (w & 1)
+        self.height = h + (h & 1)
+        cmd = [
+            self._ffmpeg,
+            "-y",
+            "-f", "rawvideo",
+            "-vcodec", "rawvideo",
+            "-pix_fmt", "rgb24",
+            "-s", f"{self.width}x{self.height}",
+            "-r", f"{self.fps:g}",
+            "-i", "pipe:0",
+            "-an",
+            "-c:v", "libx264",
+            "-preset", self.preset,
+            "-crf", str(self.crf),
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            str(self.out_path),
+        ]
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+    def write_frame(self, frame: Any) -> None:
+        rgb = _frame_to_rgb_array(frame)
+        if self._proc is None:
+            self._start(rgb.shape[0], rgb.shape[1])
+        padded = _pad_rgb_to_shape(rgb, self.height, self.width)
+        assert self._proc is not None and self._proc.stdin is not None
+        try:
+            self._proc.stdin.write(padded.tobytes())
+        except BrokenPipeError as exc:
+            err_txt = ""
+            if self._proc.stderr is not None:
+                err_txt = self._proc.stderr.read().decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"ffmpeg pipe closed while writing {self.out_path}: {err_txt}") from exc
+        self.frame_count += 1
+
+    def close(self) -> Path | None:
+        if self._proc is None:
+            return None
+        proc = self._proc
+        self._proc = None
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+        stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+        if proc.stderr is not None:
+            proc.stderr.close()
+        rc = proc.wait()
+        if rc != 0:
+            err_txt = stderr_bytes.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"ffmpeg failed (rc={rc}) writing {self.out_path}:\n{err_txt}")
+        return self.out_path
+
+    def __enter__(self) -> "MP4PipeWriter":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if exc_type is not None:
+            if self._proc is not None:
+                try:
+                    if self._proc.stdin is not None:
+                        self._proc.stdin.close()
+                except Exception:
+                    pass
+                self._proc.kill()
+                self._proc.wait()
+                self._proc = None
+        else:
+            self.close()
+
+
+def save_mp4(
+    frames: Iterable[Any],
+    out_path: str | Path,
+    fps: float = 10.0,
+    crf: int = 20,
+    preset: str = "medium",
+    ffmpeg_exe: str | None = None,
+) -> int:
+    """Encode an iterable of PIL Images / RGB arrays into a crisp H.264 yuv420p MP4."""
+    with MP4PipeWriter(out_path, fps=fps, crf=crf, preset=preset, ffmpeg_exe=ffmpeg_exe) as writer:
+        for fr in frames:
+            writer.write_frame(fr)
+        return writer.frame_count
+
+
 def _save_gif(frames: list[Any], out_path: Path, duration_ms: int = 750) -> None:
     if not frames:
         return
     if Image is not None:
-        pal_frames = [f.convert("RGB").convert("P", palette=Image.Palette.ADAPTIVE, colors=256) for f in frames]
+        pal_frames = [
+            f if f.mode == "P" else f.convert("RGB").convert("P", palette=Image.Palette.ADAPTIVE, colors=256)
+            for f in frames
+        ]
         pal_frames[0].save(
             str(out_path),
             save_all=True,
             append_images=pal_frames[1:],
-            duration=duration_ms,
+            duration=max(20, int(duration_ms)),
             loop=0,
             optimize=True,
         )
@@ -271,9 +520,31 @@ def _save_gif(frames: list[Any], out_path: Path, duration_ms: int = 750) -> None
         imageio.mimsave(str(out_path), [np.asarray(f) for f in frames], duration=duration_ms / 1000.0, loop=0)
 
 
+def save_animation(
+    frames: Iterable[Any],
+    out_path: str | Path,
+    fmt: str = "mp4",
+    fps: float = 10.0,
+    duration_ms: int | None = None,
+    crf: int = 20,
+    ffmpeg_exe: str | None = None,
+) -> Path:
+    """Write animation in requested format ('mp4' default, or legacy 'gif')."""
+    p = Path(out_path)
+    if fmt == "gif":
+        flist = list(frames)
+        dur = int(duration_ms) if duration_ms is not None else max(20, int(round(1000.0 / max(0.5, fps))))
+        _save_gif(flist, p, duration_ms=dur)
+    else:
+        eff_fps = float(fps) if duration_ms is None else (1000.0 / max(1.0, float(duration_ms)))
+        save_mp4(frames, p, fps=eff_fps, crf=crf, ffmpeg_exe=ffmpeg_exe)
+    return p
+
+
 def print_hotspot_diagnostics(nc: Any) -> None:
     """Print full-resolution (t, j, i, lat, lon, h_topo) hotspot locations for precip/dBZ/w/wind/T2m."""
     times_s = np.asarray(nc.variables["time_s"][:], dtype=np.float64)
+    subhourly = has_subhourly_cadence(times_s)
     lat = np.asarray(nc.variables["lat"][:], dtype=np.float32) if "lat" in nc.variables else None
     lon = np.asarray(nc.variables["lon"][:], dtype=np.float32) if "lon" in nc.variables else None
     topo = np.asarray(nc.variables["h_topo"][:], dtype=np.float32) if "h_topo" in nc.variables else None
@@ -291,18 +562,26 @@ def print_hotspot_diagnostics(nc: Any) -> None:
 
     print("=== Full-Resolution Forecast Hotspot Diagnostics ===", flush=True)
     prev_p: np.ndarray | None = None
+    prev_ts: float | None = None
     for ti, ts in enumerate(times_s):
-        lh = ts / 3600.0
-        segs = [f"t={ti} (+{lh:.1f}h):"]
+        tlbl = format_lead_label(float(ts), include_minutes_always=subhourly)
+        segs = [f"t={ti} ({tlbl}):"]
         if "precip_total_mean" in nc.variables:
             p = np.asarray(nc.variables["precip_total_mean"][ti], dtype=np.float32)
             j, i = divmod(int(np.nanargmax(p)), p.shape[1])
             segs.append(f"max_precip={float(p[j, i]):.1f}mm @{_loc(j, i)}")
-            if prev_p is not None:
+            if prev_p is not None and prev_ts is not None:
                 dp = p - prev_p
                 dj, di = divmod(int(np.nanargmax(dp)), dp.shape[1])
-                segs.append(f"max_dPrecip={float(dp[dj, di]):.1f}mm @{_loc(dj, di)}")
+                dt_hr = max(1.0 / 3600.0, (float(ts) - prev_ts) / 3600.0)
+                dt_min = int(round((float(ts) - prev_ts) / 60.0))
+                rate_hr = float(dp[dj, di]) / dt_hr
+                if dt_min != 60:
+                    segs.append(f"max_dPrecip={float(dp[dj, di]):.1f}mm/{dt_min}m ({rate_hr:.1f}mm/h) @{_loc(dj, di)}")
+                else:
+                    segs.append(f"max_dPrecip={float(dp[dj, di]):.1f}mm @{_loc(dj, di)}")
             prev_p = p
+            prev_ts = float(ts)
         if "dbz_comp_mean" in nc.variables:
             dbz = np.asarray(nc.variables["dbz_comp_mean"][ti], dtype=np.float32)
             j, i = divmod(int(np.nanargmax(dbz)), dbz.shape[1])
@@ -325,13 +604,19 @@ def generate_gifs(
     out_dir: str | Path,
     stride: int | None = None,
     dpi: int = 120,
-    duration_ms: int = 750,
+    duration_ms: int | None = None,
     prefix: str = "na",
     save_last_png: bool = True,
     ne_cache_dir: str | Path | None = None,
+    fmt: str = "mp4",
+    fps: float | None = None,
+    crf: int = 20,
 ) -> list[Path]:
+    """Render minimal CMRA-style forecast animations (.mp4 default, or legacy .gif) with 15-min cadence support."""
     if Dataset is None:
         raise RuntimeError("netCDF4 package is required for make_gifs.py")
+    if fmt not in ("mp4", "gif"):
+        raise ValueError(f"Unsupported format {fmt!r}; expected 'mp4' or 'gif'")
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     cache_dir = Path(ne_cache_dir) if ne_cache_dir is not None else (Path(__file__).resolve().parent / ".ne50m_cache")
@@ -348,6 +633,15 @@ def generate_gifs(
         print_hotspot_diagnostics(nc)
         times_s = np.asarray(nc.variables["time_s"][:], dtype=np.float64)
         nt = len(times_s)
+        subhourly = has_subhourly_cadence(times_s)
+        if fps is not None:
+            eff_fps = max(0.5, float(fps))
+        elif duration_ms is not None:
+            eff_fps = 1000.0 / max(1.0, float(duration_ms))
+        else:
+            eff_fps = infer_default_fps(times_s, hourly_fps=2.0, half_hourly_fps=5.0, quarter_hourly_fps=10.0)
+        eff_dur_ms = int(duration_ms) if (duration_ms is not None and fps is None) else max(20, int(round(1000.0 / eff_fps)))
+
         init_dt = _parse_init_utc(nc)
         ref_var = next(v for v in ("t2m_mean", "dbz_comp_mean", "wind10m_mean", "precip_total_mean") if v in nc.variables)
         ny, nx = nc.variables[ref_var].shape[1:]
@@ -364,6 +658,7 @@ def generate_gifs(
         )
         dx = float(getattr(nc, "dx", 2000.0))
         dy = float(getattr(nc, "dy", 2000.0))
+        dx_lbl = f"{dx / 1000.0:g} km"
         map_layers = build_projected_map_layers(proj, nx, ny, dx, dy, stride, cache_dir)
 
         aspect = nx / max(1.0, float(ny))
@@ -373,15 +668,11 @@ def generate_gifs(
         fig_h = map_h + 0.65
 
         def _time_str(ti: int) -> str:
-            lh = int(round(times_s[ti] / 3600.0))
-            if init_dt is not None:
-                vdt = init_dt + timedelta(seconds=float(times_s[ti]))
-                return f"{vdt.strftime('%Y-%m-%d %H:%MZ')}  (+{lh:02d}h)"
-            return f"+{times_s[ti] / 3600.0:04.1f}h"
+            return format_valid_lead(float(times_s[ti]), init_dt, subhourly=subhourly)
 
         def _setup_canvas(title_txt: str, ti: int, cmap: Any, vmin: float, vmax: float, unit_lbl: str, ticks: list[float]):
             fig = plt.figure(figsize=(fig_w, fig_h), facecolor="#FFFFFF")
-            draw_branded_header(fig, f"2 km \u00b7 {title_txt}", _time_str(ti), y_center=0.955, logo_height=0.052, title_fontsize=11.2, right_fontsize=9.8, text_dark=_TEXT_DARK, text_muted=_TEXT_MUTED)
+            draw_branded_header(fig, f"{dx_lbl} \u00b7 {title_txt}", _time_str(ti), y_center=0.955, logo_height=0.052, title_fontsize=11.2, right_fontsize=9.8, text_dark=_TEXT_DARK, text_muted=_TEXT_MUTED)
 
             cax = fig.add_axes([0.068, 0.045, 0.020, 0.865])
             sm = plt.cm.ScalarMappable(norm=Normalize(vmin=vmin, vmax=vmax), cmap=cmap)
@@ -407,43 +698,76 @@ def generate_gifs(
                 sp.set_linewidth(0.6)
             return fig, ax
 
-        def _finish_series(name: str, frames: list[Any]) -> None:
-            gif_p = out_path / f"{prefix}_{name}.gif"
-            _save_gif(frames, gif_p, duration_ms=duration_ms)
-            written.append(gif_p)
-            if save_last_png and frames:
-                frames[-1].save(str(out_path / f"{prefix}_{name}_final.png"))
-            print(f"[make-gifs] Wrote {gif_p} ({len(frames)} frames, stride={stride}, {gif_p.stat().st_size / 1e6:.2f} MB)", flush=True)
+        def _stream_series(name: str, render_fn: Any) -> None:
+            anim_p = out_path / f"{prefix}_{name}.{fmt}"
+            last_im: Any = None
+            n_written = 0
+            if fmt == "mp4":
+                with MP4PipeWriter(anim_p, fps=eff_fps, crf=crf) as writer:
+                    for ti in range(nt):
+                        im = render_fn(ti)
+                        writer.write_frame(im)
+                        n_written += 1
+                        if save_last_png and ti == nt - 1:
+                            last_im = im
+                        else:
+                            im.close()
+            else:
+                gif_frames: list[Any] = []
+                for ti in range(nt):
+                    im = render_fn(ti)
+                    if save_last_png and ti == nt - 1:
+                        last_im = im.copy()
+                    if Image is not None:
+                        gif_frames.append(im.convert("RGB").convert("P", palette=Image.Palette.ADAPTIVE, colors=256))
+                        im.close()
+                    else:
+                        gif_frames.append(im)
+                    n_written += 1
+                _save_gif(gif_frames, anim_p, duration_ms=eff_dur_ms)
+                for gf in gif_frames:
+                    if hasattr(gf, "close"):
+                        gf.close()
+
+            if n_written > 0 and anim_p.exists():
+                written.append(anim_p)
+                if save_last_png and last_im is not None:
+                    last_im.save(str(out_path / f"{prefix}_{name}_final.png"))
+                    last_im.close()
+                print(
+                    f"[make-viz] Wrote {anim_p} ({n_written} frames @ {eff_fps:g} fps, stride={stride}, "
+                    f"{anim_p.stat().st_size / 1e6:.2f} MB)",
+                    flush=True,
+                )
 
         # 1. Composite Reflectivity (0..75 dBZ, <6 transparent, 6..16 alpha ramp on pure white)
         if "dbz_comp_mean" in nc.variables:
-            frames = []
-            for ti in range(nt):
+            def _render_dbz(ti: int) -> Any:
                 fig, ax = _setup_canvas("Composite Reflectivity", ti, _DBZ_CMAP, 0.0, 75.0, "dBZ", [0, 10, 20, 30, 40, 50, 60, 70])
                 d = _pool2d(np.asarray(nc.variables["dbz_comp_mean"][ti], dtype=np.float32), stride, "max")
                 rgba = _to_rgba_with_alpha_ramp(d, _DBZ_CMAP, 0.0, 75.0, alpha_lo=6.0, alpha_hi=16.0, min_alpha=0.0)
                 ax.imshow(rgba, origin="lower", interpolation="bilinear", zorder=2)
-                frames.append(_fig_to_pil(fig, dpi))
+                im = _fig_to_pil(fig, dpi)
                 plt.close(fig)
-            _finish_series("dbz", frames)
+                return im
+            _stream_series("dbz", _render_dbz)
 
         # 2. 2 m Temperature (-35..+30 C) + thin dashed 0 C isotherm
         if "t2m_mean" in nc.variables:
-            frames = []
-            for ti in range(nt):
+            def _render_t2m(ti: int) -> Any:
                 fig, ax = _setup_canvas("2 m Temperature", ti, plt.get_cmap("RdYlBu_r"), -35.0, 30.0, "\u00b0C", [-30, -20, -10, 0, 10, 20, 30])
                 t = _pool2d(np.asarray(nc.variables["t2m_mean"][ti], dtype=np.float32) - 273.15, stride, "mean")
                 ax.imshow(t, origin="lower", cmap="RdYlBu_r", vmin=-35.0, vmax=30.0, interpolation="bilinear", zorder=1)
                 ax.contour(t, levels=[0.0], colors="#1F2937", linewidths=0.85, linestyles="--", origin="lower", zorder=7)
-                frames.append(_fig_to_pil(fig, dpi))
+                im = _fig_to_pil(fig, dpi)
                 plt.close(fig)
-            _finish_series("t2m", frames)
+                return im
+            _stream_series("t2m", _render_t2m)
 
         # 3. 10 m Wind Speed (0..30 m/s, smooth low-wind ramp) + thin 4 hPa MSLP isobars if present
         if "wind10m_mean" in nc.variables:
             has_mslp = "mslp_mean" in nc.variables
-            frames = []
-            for ti in range(nt):
+            def _render_wind(ti: int) -> Any:
                 ttl = "10 m Wind & MSLP" if has_mslp else "10 m Wind Speed"
                 fig, ax = _setup_canvas(ttl, ti, _WIND_CMAP, 0.0, 30.0, "m/s", [0, 5, 10, 15, 20, 25, 30])
                 w = _pool2d(np.asarray(nc.variables["wind10m_mean"][ti], dtype=np.float32), stride, "mean")
@@ -455,36 +779,42 @@ def generate_gifs(
                         p = p * 0.01
                     cs = ax.contour(p, levels=np.arange(940.0, 1060.0, 4.0), colors=_TEXT_MUTED, linewidths=0.6, origin="lower", zorder=7)
                     ax.clabel(cs, fmt="%d", fontsize=6, inline=True, colors=_TEXT_MUTED)
-                frames.append(_fig_to_pil(fig, dpi))
+                im = _fig_to_pil(fig, dpi)
                 plt.close(fig)
-            _finish_series("wind_mslp", frames)
+                return im
+            _stream_series("wind_mslp", _render_wind)
 
         # 4. Total Accumulated Precipitation (0..75 mm, <0.25 transparent, 0.25..1.5 alpha ramp)
         if "precip_total_mean" in nc.variables:
-            frames = []
-            for ti in range(nt):
+            def _render_precip(ti: int) -> Any:
                 fig, ax = _setup_canvas("Accumulated Precipitation", ti, _QPF_CMAP, 0.0, 75.0, "mm", [0, 5, 15, 25, 40, 55, 75])
                 p = _pool2d(np.asarray(nc.variables["precip_total_mean"][ti], dtype=np.float32), stride, "max")
                 rgba = _to_rgba_with_alpha_ramp(p, _QPF_CMAP, 0.0, 75.0, alpha_lo=0.25, alpha_hi=1.5, min_alpha=0.0)
                 ax.imshow(rgba, origin="lower", interpolation="bilinear", zorder=2)
-                frames.append(_fig_to_pil(fig, dpi))
+                im = _fig_to_pil(fig, dpi)
                 plt.close(fig)
-            _finish_series("precip", frames)
+                return im
+            _stream_series("precip", _render_precip)
 
     return written
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Minimal CMRA-style GIF generator & hotspot diagnostics for ECHO")
+    ap = argparse.ArgumentParser(description="Minimal CMRA-style MP4/GIF generator & hotspot diagnostics for ECHO")
     ap.add_argument("--forecast", required=True, help="ECHO forecast NetCDF-4 file")
-    ap.add_argument("--out-dir", default="./viz_na", help="Output directory for GIFs")
+    ap.add_argument("--out-dir", default="./viz_na", help="Output directory for animations & PNGs")
     ap.add_argument("--stride", type=int, default=None, help="Downsample stride (default: auto 4 for continental, 2 for regional)")
     ap.add_argument("--dpi", type=int, default=120, help="Frame DPI (default: 120)")
-    ap.add_argument("--duration-ms", type=int, default=750, help="Frame duration in milliseconds")
+    ap.add_argument("--format", choices=("mp4", "gif"), default="mp4", help="Animation format (default: mp4)")
+    ap.add_argument("--gif", action="store_true", help="Shorthand for --format gif (legacy GIF export)")
+    ap.add_argument("--fps", type=float, default=None, help="Frames per second (default: auto 10 fps @ 15-min, 5 fps @ 30-min, 2 fps @ 1-h)")
+    ap.add_argument("--crf", type=int, default=20, help="H.264 CRF quality for MP4 (default: 20)")
+    ap.add_argument("--duration-ms", type=int, default=None, help="Legacy frame duration [ms] (overrides auto FPS if --fps unset)")
     ap.add_argument("--prefix", default="na", help="Output filename prefix (default: na)")
     ap.add_argument("--ne-cache", default=None, help="Cache directory for Natural Earth 50m GeoJSON vector layers")
     ap.add_argument("--no-png", action="store_true", help="Skip saving final-frame PNG previews")
     args = ap.parse_args()
+    fmt = "gif" if args.gif else args.format
     generate_gifs(
         args.forecast,
         args.out_dir,
@@ -494,6 +824,9 @@ def main() -> int:
         prefix=args.prefix,
         save_last_png=not args.no_png,
         ne_cache_dir=args.ne_cache,
+        fmt=fmt,
+        fps=args.fps,
+        crf=args.crf,
     )
     return 0
 

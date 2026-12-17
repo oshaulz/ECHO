@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Memory-safe, parallel, frame-streaming 72-hour ECHO 2 km operational showcase generator.
 
-Streams one timestep at a time from CF-1.10 NetCDF-4 forecasts (<1.5 GB RAM even across
-73 frames of 3200x2560 and ~90 animated products!), stamps the official ECHO logo cleanly
-top-left on every figure via `plot_branding.py`, overlays Natural Earth 50m coastlines,
-lakes, and political borders, and renders EVERY native NetCDF variable written by
-`ForecastWriter` (`src/io/real_case_io.cpp`) plus high-value derived meteorological fields:
+Streams one timestep at a time from CF-1.10 NetCDF-4 forecasts (handles 289+ frames at 15-min
+cadence cleanly without RAM blowup), exports crisp H.264 `.mp4` animations by default (or legacy
+`.gif` via `--format gif`), stamps the official ECHO logo cleanly top-left on every figure via
+`plot_branding.py`, overlays Natural Earth 50m coastlines, lakes, and political borders, and
+renders EVERY native NetCDF variable written by `ForecastWriter` (`src/io/real_case_io.cpp`)
+plus high-value derived meteorological fields:
 
-  1. Continental 72 h GIFs + key-lead PNGs (`continental/`):
+  1. Continental 72 h MP4s + key-lead PNGs (`continental/`):
      - Synced 2x2 synoptic overview (`4panel`)
      - Composite & 1 km AGL Reflectivity + 0 C (`dbz`, `dbz_1km`)
      - Precipitation Type Radar (`ptype`: Rain/FZRA/Sleet/Snow modulated by dBZ)
@@ -65,6 +66,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from compare_hrrr_fields import _JET_CMAP, _T2M_CMAP, _TD_CMAP, q2m_to_dewpoint_c
 from grid import LambertConformalProjection
 from make_gifs import (
+    MP4PipeWriter,
     _DBZ_CMAP,
     _FRAME_GRAY,
     _QPF_CMAP,
@@ -76,6 +78,12 @@ from make_gifs import (
     _pool2d,
     _to_rgba_with_alpha_ramp,
     build_projected_map_layers,
+    format_lead_label,
+    format_lead_tag,
+    format_valid_lead,
+    has_subhourly_cadence,
+    infer_default_fps,
+    is_key_lead_hour,
 )
 from plot_branding import draw_branded_header
 
@@ -233,6 +241,22 @@ def _theta_e_k(t_k: np.ndarray, q_kgkg: np.ndarray, h_topo_m: np.ndarray) -> np.
     return np.where(np.isfinite(t_k) & np.isfinite(q_kgkg), np.clip(te, 210.0, 400.0), np.nan).astype(np.float32)
 
 
+def _earth_to_grid_wind(
+    u_e: np.ndarray,
+    v_n: np.ndarray,
+    lon_deg: np.ndarray,
+    proj: LambertConformalProjection,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Rotate Earth-relative (u_E, v_N) to LCC grid-relative (u_g, v_g), exact mirror of map_projection.hpp."""
+    dlon = ((np.deg2rad(np.asarray(lon_deg, dtype=np.float64)) - proj.lon0 + math.pi) % (2.0 * math.pi)) - math.pi
+    alpha = proj.cone_n * dlon
+    ca = np.cos(alpha)
+    sa = np.sin(alpha)
+    ue = np.asarray(u_e, dtype=np.float64)
+    vn = np.asarray(v_n, dtype=np.float64)
+    return (ue * ca - vn * sa).astype(np.float32), (ue * sa + vn * ca).astype(np.float32)
+
+
 def _wind_convergence_1e4(u: np.ndarray, v: np.ndarray, dx_m: float, dy_m: float) -> np.ndarray:
     """Horizontal 10 m wind convergence (-div v) in [10^-4 s^-1] (positive = convergence/lift)."""
     u0 = np.nan_to_num(u.astype(np.float64), nan=0.0)
@@ -284,11 +308,35 @@ def _crop_layers(layers: list[tuple[list[np.ndarray], str, float, int]], i0: int
 
 
 def _pil_to_compact_png_bytes(im: Image.Image) -> bytes:
-    """Quantize once to 8-bit adaptive palette PNG bytes (~45 KB/frame) for <350 MB RAM across 6,500 frames."""
+    """Quantize once to 8-bit adaptive palette PNG bytes (~45 KB/frame) for compact GIF buffering."""
     buf = io.BytesIO()
     pal = getattr(getattr(Image, "Palette", Image), "ADAPTIVE", 1)
     im.convert("RGB").convert("P", palette=pal, colors=256).save(buf, format="PNG", optimize=False)
     return buf.getvalue()
+
+
+def _pil_to_frame_blob(im: Image.Image, fmt: str = "mp4") -> bytes:
+    """Encode rendered frame compactly: crisp 24-bit 4:4:4 JPEG for MP4 (~55 KB), 8-bit PNG for GIF."""
+    if fmt == "gif":
+        return _pil_to_compact_png_bytes(im)
+    buf = io.BytesIO()
+    if im.mode == "RGBA":
+        bg = Image.new("RGB", im.size, (255, 255, 255))
+        bg.paste(im, mask=im.split()[3])
+        rgb = bg
+    else:
+        rgb = im.convert("RGB")
+    rgb.save(buf, format="JPEG", quality=92, subsampling=0)
+    return buf.getvalue()
+
+
+def _save_mp4_from_blobs(blobs: list[bytes], out_path: Path, fps: float = 10.0, crf: int = 20) -> None:
+    if len(blobs) < 2:
+        return
+    with MP4PipeWriter(out_path, fps=fps, crf=crf) as writer:
+        for b in blobs:
+            with Image.open(io.BytesIO(b)) as im:
+                writer.write_frame(im)
 
 
 def _save_gif_from_blobs(blobs: list[bytes], out_path: Path, duration_ms: int = 300) -> None:
@@ -586,7 +634,7 @@ def _render_task(task: dict[str, Any]) -> tuple[str, str, bytes]:
     if png_out:
         Path(png_out).parent.mkdir(parents=True, exist_ok=True)
         im.save(str(png_out))
-    blob = _pil_to_compact_png_bytes(im)
+    blob = _pil_to_frame_blob(im, fmt=task.get("fmt", "mp4"))
     im.close()
     return task["group"], task["var_key"], blob
 
@@ -599,8 +647,13 @@ def _load_city_obs(obs_dir: Path | None, cities: tuple[tuple[str, float, float],
         return out
     import re
     for fp in sorted(obs_dir.glob("*.csv")):
-        m = re.search(r"f(\d{2,3})", fp.stem)
-        lead_h = float(int(m.group(1))) if m else (0.0 if "echo_obs" in fp.stem or "f000" in fp.stem else None)
+        m = re.search(r"f(\d{2,3})(?:m(\d{2}))?", fp.stem)
+        if m:
+            lead_h = float(int(m.group(1))) + (float(int(m.group(2))) / 60.0 if m.group(2) else 0.0)
+        elif "echo_obs" in fp.stem or "f000" in fp.stem:
+            lead_h = 0.0
+        else:
+            lead_h = None
         if lead_h is None:
             continue
         per_city: dict[str, dict[str, list[float]]] = {c[0]: {"t2m_c": [], "td2m_c": [], "wind10m": []} for c in cities}
@@ -679,7 +732,9 @@ def _plot_city_meteogram(
 
     # Row 3: Reflectivity + Cumulative Precip & Snowfall
     ax2 = axes[2]
-    ax2.bar(hours, np.maximum(0.0, np.nan_to_num(series["dbz"], nan=0.0)), width=0.65, color="#16A34A", alpha=0.45, label="Comp dBZ")
+    dt_hr = float(np.median(np.diff(hours))) if len(hours) >= 2 else 1.0
+    bar_w = max(0.08, min(0.65, 0.72 * dt_hr))
+    ax2.bar(hours, np.maximum(0.0, np.nan_to_num(series["dbz"], nan=0.0)), width=bar_w, color="#16A34A", alpha=0.45, label="Comp dBZ")
     dbz_max = float(np.nanmax(series["dbz"])) if np.any(np.isfinite(series["dbz"])) else 0.0
     ax2.set_ylim(0.0, max(50.0, dbz_max + 5.0))
     ax2.set_ylabel("dBZ", fontsize=8.8, color="#15803D")
@@ -714,7 +769,8 @@ def _plot_city_meteogram(
     else:
         ax3.legend(loc="upper right", ncol=2, frameon=False, fontsize=7.8)
 
-    x_ticks = np.arange(0, int(math.ceil(hours[-1])) + 1, 6 if hours[-1] >= 36 else 3)
+    tick_step = 6 if hours[-1] >= 36 else (3 if hours[-1] > 8 else 1)
+    x_ticks = np.arange(0, int(math.ceil(hours[-1])) + 1, tick_step)
     for k, ax in enumerate(axes):
         ax.set_xlim(hours[0], hours[-1])
         ax.set_xticks(x_ticks)
@@ -814,17 +870,22 @@ def generate_showcase(
     out_dir: str | Path,
     stride: int = 4,
     dpi: int = 100,
-    duration_ms: int = 300,
+    duration_ms: int | None = None,
     ne_cache_dir: str | Path | None = None,
     key_hours: tuple[int, ...] = (0, 12, 24, 36, 48, 60, 72),
     skip_regions: bool = False,
     workers: int | None = None,
     gif_step: int = 1,
     obs_dir: str | Path | None = None,
+    fmt: str = "mp4",
+    fps: float | None = None,
+    crf: int = 20,
 ) -> dict[str, int]:
     """Stream 0..72 h NetCDF once and build full continental, swath, regional zoom, and city showcase gallery."""
     if Dataset is None:
         raise RuntimeError("netCDF4 required for make_showcase_graphics.py")
+    if fmt not in ("mp4", "gif"):
+        raise ValueError(f"Unsupported format {fmt!r}; expected 'mp4' or 'gif'")
 
     out_p = Path(out_dir)
     d_cont = out_p / "continental"
@@ -837,14 +898,25 @@ def generate_showcase(
     plt.rcParams.update({"font.family": "sans-serif", "font.sans-serif": ["DejaVu Sans", "Helvetica", "Arial"]})
 
     n_workers = max(1, workers if workers is not None else min(8, os.cpu_count() or 1))
-    counts = {"gifs": 0, "pngs": 0}
+    counts = {"mp4s": 0, "gifs": 0, "pngs": 0}
 
     with Dataset(str(forecast_nc), "r") as nc:
         times_s = np.asarray(nc.variables["time_s"][:], dtype=np.float64)
         hours = times_s / 3600.0
         nt = len(times_s)
+        subhourly = has_subhourly_cadence(times_s)
         span_h = int(round(hours[-1]))
         init_dt = _parse_init_utc(nc)
+
+        frame_step = max(1, int(gif_step))
+        eff_times = times_s[::frame_step]
+        if fps is not None:
+            eff_fps = max(0.5, float(fps))
+        elif duration_ms is not None:
+            eff_fps = 1000.0 / max(1.0, float(duration_ms))
+        else:
+            eff_fps = infer_default_fps(eff_times, hourly_fps=3.5, half_hourly_fps=6.0, quarter_hourly_fps=10.0)
+        eff_dur_ms = int(duration_ms) if (duration_ms is not None and fps is None) else max(20, int(round(1000.0 / eff_fps)))
 
         lat_full = np.asarray(nc.variables["lat"][:], dtype=np.float32)
         lon_full = np.asarray(nc.variables["lon"][:], dtype=np.float32)
@@ -858,6 +930,12 @@ def generate_showcase(
             float(getattr(nc, "ref_lat", 46.0)), float(getattr(nc, "ref_lon", -97.0)),
             float(getattr(nc, "truelat1", 35.0)), float(getattr(nc, "truelat2", 57.0)),
         )
+        # Precompute Earth -> LCC grid wind rotation cosines/sines (mirror of map_projection.hpp)
+        _dlon_full = ((np.deg2rad(lon_full.astype(np.float64)) - proj.lon0 + math.pi) % (2.0 * math.pi)) - math.pi
+        _alpha_full = proj.cone_n * _dlon_full
+        cos_a_full = np.cos(_alpha_full).astype(np.float32)
+        sin_a_full = np.sin(_alpha_full).astype(np.float32)
+        del _dlon_full, _alpha_full
 
         ht_c = _pool2d(ht_full, stride, "mean")
         ny_c, nx_c = ht_c.shape
@@ -938,21 +1016,21 @@ def generate_showcase(
         frame_blobs: dict[tuple[str, str], list[bytes]] = {}
 
         def _tlabel(ti: int) -> str:
-            lh = int(round(hours[ti]))
-            if init_dt is not None:
-                vdt = init_dt + timedelta(seconds=float(times_s[ti]))
-                return f"{vdt.strftime('%Y-%m-%d %H:%MZ')}  (+{lh:02d}h)"
-            return f"+{lh:02d}h"
+            return format_valid_lead(float(times_s[ti]), init_dt, subhourly=subhourly)
 
         _init_worker(layer_map)
         main_mod = sys.modules.get("__main__")
         can_spawn = bool(main_mod is not None and getattr(main_mod, "__file__", None) and Path(str(main_mod.__file__)).exists())
         pool = ProcessPoolExecutor(max_workers=n_workers, initializer=_init_worker, initargs=(layer_map,)) if (n_workers > 1 and can_spawn) else None
+        log_every = max(6, nt // 16)
         try:
             for ti in range(nt):
-                lh = int(round(hours[ti]))
-                is_key = (lh in key_hours) or (ti == nt - 1)
-                do_render = is_key or (ti % max(1, gif_step) == 0)
+                ts = float(times_s[ti])
+                t_min = int(round(ts / 60.0))
+                key_h = is_key_lead_hour(ts, key_hours)
+                is_key = (key_h is not None) or (ti == nt - 1)
+                ftag = f"f{key_h:03d}" if key_h is not None else format_lead_tag(ts)
+                do_render = is_key or (ti % frame_step == 0)
                 tlbl = _tlabel(ti)
 
                 # Stream exactly 1 timestep from NetCDF
@@ -962,11 +1040,21 @@ def generate_showcase(
                 t2k_f   = _clean(v["t2m_mean"][ti])
                 q2_f    = _clean(v["q2m_mean"][ti]) if _has("q2m_mean") else None
                 w10_f   = _clean(v["wind10m_mean"][ti])
-                u10_f   = _clean(v["u10m_mean"][ti]) if _has("u10m_mean") else None
-                v10_f   = _clean(v["v10m_mean"][ti]) if _has("v10m_mean") else None
+                u10_e   = _clean(v["u10m_mean"][ti]) if _has("u10m_mean") else None
+                v10_e   = _clean(v["v10m_mean"][ti]) if _has("v10m_mean") else None
+                if u10_e is not None and v10_e is not None:
+                    u10_f = (u10_e * cos_a_full - v10_e * sin_a_full).astype(np.float32)
+                    v10_f = (u10_e * sin_a_full + v10_e * cos_a_full).astype(np.float32)
+                else:
+                    u10_f, v10_f = u10_e, v10_e
                 g10_f   = _clean(v["gust_10m_mean"][ti]) if _has("gust_10m_mean") else None
-                u5_f    = _clean(v["u500_mean"][ti]) if _has("u500_mean") else None
-                v5_f    = _clean(v["v500_mean"][ti]) if _has("v500_mean") else None
+                u5_e    = _clean(v["u500_mean"][ti]) if _has("u500_mean") else None
+                v5_e    = _clean(v["v500_mean"][ti]) if _has("v500_mean") else None
+                if u5_e is not None and v5_e is not None:
+                    u5_f = (u5_e * cos_a_full - v5_e * sin_a_full).astype(np.float32)
+                    v5_f = (u5_e * sin_a_full + v5_e * cos_a_full).astype(np.float32)
+                else:
+                    u5_f, v5_f = u5_e, v5_e
                 shr_f   = _clean(v["shear_0_6_mean"][ti]) if _has("shear_0_6_mean") else None
                 cap_f   = _clean(v["cape_mean"][ti]) if _has("cape_mean") else None
                 cin_f   = _clean(v["sbcin_mean"][ti]) if _has("sbcin_mean") else None
@@ -1040,7 +1128,9 @@ def generate_showcase(
                     ms_c = _pool2d(ms_f, stride, "mean")
                     if float(np.nanmedian(ms_c)) > 2000.0:
                         ms_c = ms_c * 0.01
-                    mslp_hist[lh] = ms_c
+                    mslp_hist[t_min] = ms_c
+                    for old_m in [k for k in mslp_hist if k < t_min - 240]:
+                        del mslp_hist[old_m]
 
                 sw_c["dbz"]    = np.fmax(sw_c["dbz"], dbz_c)
                 sw_c["w10"]    = np.fmax(sw_c["w10"], g10_c if g10_c is not None else w10_c)
@@ -1078,8 +1168,8 @@ def generate_showcase(
                         "kind": "single", "group": group, "var_key": vkey, "layer_key": lkey,
                         "data": data, "title": title, "right_txt": tlbl,
                         "cmap": cmap, "vmin": vmin, "vmax": vmax, "units": units, "ticks": ticks,
-                        "dpi": dpi,
-                        "png_out": str(png_dir / f"{prefix}_{vkey}_f{lh:03d}.png") if is_key else None,
+                        "dpi": dpi, "fmt": fmt,
+                        "png_out": str(png_dir / f"{prefix}_{vkey}_{ftag}.png") if is_key else None,
                     }
                     t.update(kw)
                     tasks.append(t)
@@ -1127,8 +1217,8 @@ def generate_showcase(
                         "kind": "two", "group": "continental", "var_key": "sfc_flux", "layer_key": "continental",
                         "left":  ("Sensible Heat Flux (HFX)", hfx_c, "hfx", -150.0, 350.0, "W/m\u00b2", [-150, -50, 0, 100, 200, 350], None),
                         "right": ("Latent Heat Flux (LHFX)", lhfx_c, "lhfx", 0.0, 400.0, "W/m\u00b2", [0, 80, 160, 240, 320, 400], None),
-                        "title": "2 km \u00b7 Surface Sensible & Latent Heat Flux", "right_txt": tlbl, "dpi": dpi,
-                        "png_out": str(d_cont / f"na_sfc_flux_f{lh:03d}.png") if is_key else None,
+                        "title": "2 km \u00b7 Surface Sensible & Latent Heat Flux", "right_txt": tlbl, "dpi": dpi, "fmt": fmt,
+                        "png_out": str(d_cont / f"na_sfc_flux_{ftag}.png") if is_key else None,
                     })
                 if pw_f is not None:
                     _q_single("continental", "pwat", "continental", d_cont, "na", _pool2d(pw_f, stride, "mean"), "2 km \u00b7 Total Precipitable Water (PWAT)", "pwat", 0.0, 55.0, "mm", [0, 10, 20, 30, 40, 50])
@@ -1146,8 +1236,8 @@ def generate_showcase(
                     uh_c = _pool2d(uh25_f, stride, "max")
                     lt_c = _pool2d(ltng_f, stride, "max") if ltng_f is not None else None
                     _q_single("continental", "uh_ltng", "continental", d_cont, "na", uh_c, "2 km \u00b7 2\u20135 km Updraft Helicity & Lightning", "wup", 0.0, 150.0, "m\u00b2/s\u00b2", [0, 25, 50, 75, 100, 150], alpha_ramp=(10.0, 25.0, 0.0), contour_data=lt_c, contour_levels=[0.1, 1.0] if lt_c is not None else None, contour_color="#2563EB", contour_ls="-")
-                if ms_c is not None and (lh - 3) in mslp_hist:
-                    _q_single("continental", "dmslp3h", "continental", d_cont, "na", ms_c - mslp_hist[lh - 3], "2 km \u00b7 3-Hour MSLP Tendency (\u0394MSLP)", "dmslp", -10.0, 10.0, "hPa/3h", [-10, -6, -3, 0, 3, 6, 10])
+                if ms_c is not None and (t_min - 180) in mslp_hist:
+                    _q_single("continental", "dmslp3h", "continental", d_cont, "na", ms_c - mslp_hist[t_min - 180], "2 km \u00b7 3-Hour MSLP Tendency (\u0394MSLP)", "dmslp", -10.0, 10.0, "hPa/3h", [-10, -6, -3, 0, 3, 6, 10])
 
                 # Continental Synced 2x2 4-Panel
                 p2_cont = {"title": "500 hPa Jet Stream", "data": j5_c, "cmap": "jet", "vmin": 10.0, "vmax": 70.0, "units": "m/s", "ticks": [10, 25, 40, 55, 70], "quiver_uv": uv5_c} if j5_c is not None else {
@@ -1155,8 +1245,8 @@ def generate_showcase(
                 }
                 tasks.append({
                     "kind": "four", "group": "continental", "var_key": "4panel", "layer_key": "continental",
-                    "title": "2 km \u00b7 Continental Synoptic Overview (4-Panel)", "right_txt": tlbl, "dpi": max(85, dpi - 8),
-                    "png_out": str(d_cont / f"na_4panel_f{lh:03d}.png") if is_key else None,
+                    "title": "2 km \u00b7 Continental Synoptic Overview (4-Panel)", "right_txt": tlbl, "dpi": max(85, dpi - 8), "fmt": fmt,
+                    "png_out": str(d_cont / f"na_4panel_{ftag}.png") if is_key else None,
                     "panels": (
                         {"title": "Composite Reflectivity + 0\u00b0C", "data": dbz_c, "cmap": "dbz", "vmin": 0.0, "vmax": 75.0, "units": "dBZ", "ticks": [0, 20, 40, 60], "alpha_ramp": (6.0, 16.0, 0.0), "contour": t2c_c_sm, "contour_levels": [0.0]},
                         p2_cont,
@@ -1204,8 +1294,8 @@ def generate_showcase(
                     }
                     tasks.append({
                         "kind": "four", "group": rkey, "var_key": "4panel", "layer_key": rkey,
-                        "title": f"2 km Zoom \u00b7 {rt} (4-Panel)", "right_txt": tlbl, "dpi": max(85, dpi - 8),
-                        "png_out": str(rdir / f"{rkey}_4panel_f{lh:03d}.png") if is_key else None,
+                        "title": f"2 km Zoom \u00b7 {rt} (4-Panel)", "right_txt": tlbl, "dpi": max(85, dpi - 8), "fmt": fmt,
+                        "png_out": str(rdir / f"{rkey}_4panel_{ftag}.png") if is_key else None,
                         "panels": (
                             {"title": "Reflectivity + 0\u00b0C", "data": r_dbz, "cmap": "dbz", "vmin": 0.0, "vmax": 75.0, "units": "dBZ", "ticks": [0, 20, 40, 60], "alpha_ramp": (6.0, 16.0, 0.0), "contour": r_t2c_sm, "contour_levels": [0.0]},
                             {"title": "10 m Wind & Vectors", "data": r_w10, "cmap": "wind", "vmin": 0.0, "vmax": 30.0, "units": "m/s", "ticks": [0, 10, 20, 30], "alpha_ramp": (2.0, 8.0, 0.12), "quiver_uv": r_uv10, "mslp": r_ms},
@@ -1251,18 +1341,23 @@ def generate_showcase(
                     frame_blobs.setdefault((grp, vkey), []).append(blob)
                 if is_key:
                     counts["pngs"] += sum(1 for t in tasks if t.get("png_out"))
-                if ti % 6 == 0 or ti == nt - 1:
-                    print(f"[showcase] Rendered step {ti + 1}/{nt} (+{lh:02d}h, {len(tasks)} panels)", flush=True)
+                if ti % log_every == 0 or ti == nt - 1:
+                    lead_txt = format_lead_label(ts, include_minutes_always=subhourly)
+                    print(f"[showcase] Rendered step {ti + 1}/{nt} ({lead_txt}, {len(tasks)} panels)", flush=True)
         finally:
             if pool is not None:
                 pool.shutdown(wait=True)
 
-        # Save all continental + regional GIFs and immediately free frame blobs
+        # Encode all continental + regional MP4s (or legacy GIFs) and immediately free frame blobs
         for (grp, vkey), blobs in list(frame_blobs.items()):
             if len(blobs) >= 2:
-                out_gif = (d_cont / f"na_{vkey}_{span_h}h.gif") if grp == "continental" else (reg_meta[grp]["dir"] / f"{grp}_{vkey}_{span_h}h.gif")
-                _save_gif_from_blobs(blobs, out_gif, duration_ms=duration_ms)
-                counts["gifs"] += 1
+                out_anim = (d_cont / f"na_{vkey}_{span_h}h.{fmt}") if grp == "continental" else (reg_meta[grp]["dir"] / f"{grp}_{vkey}_{span_h}h.{fmt}")
+                if fmt == "mp4":
+                    _save_mp4_from_blobs(blobs, out_anim, fps=eff_fps, crf=crf)
+                    counts["mp4s"] += 1
+                else:
+                    _save_gif_from_blobs(blobs, out_anim, duration_ms=eff_dur_ms)
+                    counts["gifs"] += 1
             del frame_blobs[(grp, vkey)]
 
         # ── Continental 72 h Peak Swath & Hazard Summary Gallery ──
@@ -1407,33 +1502,40 @@ def generate_showcase(
             _plot_city_meteogram(cname, hours, cdict, obs_by_city.get(cname), init_dt, d_met / f"meteogram_{slug}_{span_h}h.png", dpi=130)
             counts["pngs"] += 1
 
-    print(f"[showcase] Complete -> {out_p} ({counts['gifs']} GIFs, {counts['pngs']} PNGs)", flush=True)
+    anim_lbl = f"{counts['mp4s']} MP4s" if fmt == "mp4" else f"{counts['gifs']} GIFs"
+    print(f"[showcase] Complete -> {out_p} ({anim_lbl} @ {eff_fps:g} fps, {counts['pngs']} PNGs)", flush=True)
     return counts
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="ECHO 2 km 72-hour showcase graphics & verification skill dashboard")
+    ap = argparse.ArgumentParser(description="ECHO 2 km 72-hour showcase graphics (MP4/GIF) & verification skill dashboard")
     ap.add_argument("--forecast", default=None, help="ECHO forecast NetCDF-4 file (e.g. out_na_gdps_v4_72h.nc)")
     ap.add_argument("--out-dir", default="./viz_na/showcase_72h", help="Output showcase directory")
     ap.add_argument("--stride", type=int, default=4, help="Continental downsample stride (default 4 = 8 km)")
     ap.add_argument("--dpi", type=int, default=100, help="Frame DPI (default 100)")
-    ap.add_argument("--duration-ms", type=int, default=300, help="GIF frame duration [ms]")
+    ap.add_argument("--format", choices=("mp4", "gif"), default="mp4", help="Animation format (default: mp4)")
+    ap.add_argument("--gif", action="store_true", help="Shorthand for --format gif (legacy GIF export)")
+    ap.add_argument("--fps", type=float, default=None, help="Playback FPS (default: auto 10 fps @ 15-min, 6 fps @ 30-min, 3.5 fps @ 1-h)")
+    ap.add_argument("--crf", type=int, default=20, help="H.264 CRF quality for MP4 (default: 20)")
+    ap.add_argument("--duration-ms", type=int, default=None, help="Legacy frame duration [ms] (overrides auto FPS if --fps unset)")
     ap.add_argument("--ne-cache", default=None, help="Natural Earth 50m GeoJSON cache dir")
     ap.add_argument("--key-hours", default="0,12,24,36,48,60,72", help="Comma-separated key lead hours for PNG stills")
     ap.add_argument("--skip-regions", action="store_true", help="Skip 4 regional zoom galleries")
     ap.add_argument("--workers", type=int, default=None, help="Parallel render workers (default min(8, cpu_count))")
-    ap.add_argument("--gif-step", type=int, default=1, help="Render every Nth timestep into GIFs (default 1 = hourly)")
+    ap.add_argument("--frame-step", "--gif-step", dest="frame_step", type=int, default=1, help="Render every Nth timestep into animations (default 1 = every output step, e.g. 15 min)")
     ap.add_argument("--obs-dir", default=None, help="Optional dir with obs_*.csv files to overlay on city meteograms")
     ap.add_argument("--skill-json", default=None, help="Optional verification summary JSON to plot skill_dashboard.png")
     args = ap.parse_args()
 
     if args.forecast:
         khrs = tuple(int(x) for x in args.key_hours.split(",") if x.strip())
+        fmt = "gif" if args.gif else args.format
         generate_showcase(
             args.forecast, args.out_dir, stride=args.stride, dpi=args.dpi,
             duration_ms=args.duration_ms, ne_cache_dir=args.ne_cache,
             key_hours=khrs, skip_regions=args.skip_regions,
-            workers=args.workers, gif_step=args.gif_step, obs_dir=args.obs_dir,
+            workers=args.workers, gif_step=args.frame_step, obs_dir=args.obs_dir,
+            fmt=fmt, fps=args.fps, crf=args.crf,
         )
     if args.skill_json:
         plot_skill_dashboard(args.skill_json, Path(args.out_dir) / "verification" / "skill_dashboard.png")

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Fast live binary stream renderer for ECHO 2 km forecasts (<3 s/update, zero HDF5 lock risk).
 
-Reads atomic `$ECHO_STREAM_DIR/f{HHH}.bin` snapshots written by ECHO's async ForecastWriter:
+Reads atomic `$ECHO_STREAM_DIR/f{HHH}.bin` and sub-hourly `f{HHH}m{MM}.bin` snapshots written by
+ECHO's async ForecastWriter:
   Header (<6if, 28 B): magic=0x45434853, version=1, ny_s, nx_s, n_fields=8, hour_idx, lead_sec
   Slabs (8 x ny_s x nx_s float32): dbz_comp, precip_total, t2m, q2m, wind10m, u500, v500, h_topo
 
-Renders crisp minimal CMRA-style real-map PNGs + rolling animated GIFs using Natural Earth 50m outlines.
+Renders crisp minimal CMRA-style real-map PNGs + rolling animated H.264 MP4s (or legacy GIFs)
+at 15-minute or hourly cadence using Natural Earth 50m outlines.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from grid import LambertConformalProjection, PRESETS
 from plot_branding import draw_branded_header
 from make_gifs import (
+    MP4PipeWriter,
     _DBZ_CMAP,
     _FRAME_GRAY,
     _QPF_CMAP,
@@ -39,6 +42,11 @@ from make_gifs import (
     _save_gif,
     _to_rgba_with_alpha_ramp,
     build_projected_map_layers,
+    format_lead_label,
+    format_lead_tag,
+    format_valid_lead,
+    has_subhourly_cadence,
+    infer_default_fps,
 )
 
 STREAM_MAGIC = 0x45434853
@@ -71,13 +79,26 @@ def read_stream_bin(path: str | Path) -> dict[str, Any]:
     return out
 
 
+def _read_stream_lead_sec(path: str | Path) -> float:
+    """Fast 28-byte header peek to sort snapshots strictly by lead_sec."""
+    with Path(path).open("rb") as f:
+        hdr = f.read(28)
+    if len(hdr) < 28:
+        return float("inf")
+    magic, ver, _ny, _nx, _nf, _hr, lead_sec = struct.unpack("<6if", hdr)
+    if magic != STREAM_MAGIC or ver != 1:
+        return float("inf")
+    return float(lead_sec)
+
+
 def _render_single(
     data: np.ndarray,
     layers: list[tuple[list[np.ndarray], str, float, int]],
     title: str,
     units: str,
-    vdt: datetime,
-    lead_h: float,
+    init_dt: datetime,
+    lead_sec: float,
+    subhourly: bool,
     cmap: Any,
     vmin: float,
     vmax: float,
@@ -89,7 +110,7 @@ def _render_single(
     fig_w = 8.4
     fig_h = max(4.6, min(7.6, (fig_w * 0.87) * (ny_s / max(1.0, float(nx_s))) / 0.84))
     fig = plt.figure(figsize=(fig_w, fig_h), facecolor="#FFFFFF")
-    t_str = f"{vdt.strftime('%Y-%m-%d %H:%MZ')}  (+{lead_h:04.1f}h)" if (lead_h % 1) else f"{vdt.strftime('%Y-%m-%d %H:%MZ')}  (+{int(round(lead_h)):02d}h)"
+    t_str = format_valid_lead(lead_sec, init_dt, subhourly=subhourly)
     draw_branded_header(fig, f"2 km \u00b7 {title}", t_str, y_center=0.948, logo_height=0.052, title_fontsize=10.8, right_fontsize=9.6, text_dark=_TEXT_DARK, text_muted=_TEXT_MUTED)
 
     cax = fig.add_axes([0.070, 0.055, 0.018, 0.835])
@@ -132,13 +153,29 @@ def render_stream_dir(
     ne_cache_dir: str | Path | None = None,
     dpi: int = 110,
     force: bool = False,
-) -> list[int]:
+    fmt: str = "mp4",
+    fps: float | None = None,
+    crf: int = 20,
+    duration_ms: int | None = None,
+) -> list[float]:
+    if fmt not in ("mp4", "gif"):
+        raise ValueError(f"Unsupported format {fmt!r}; expected 'mp4' or 'gif'")
     s_p, o_p = Path(stream_dir), Path(out_dir)
     o_p.mkdir(parents=True, exist_ok=True)
-    bins = sorted(s_p.glob("f*.bin"))
-    if not bins:
+    raw_bins = list(s_p.glob("f*.bin"))
+    if not raw_bins:
         print(f"[stream] No f*.bin snapshots found in {s_p}", flush=True)
         return []
+    bins = sorted(raw_bins, key=lambda p: (_read_stream_lead_sec(p), p.name))
+    lead_secs_all = [_read_stream_lead_sec(p) for p in bins]
+    subhourly = has_subhourly_cadence(lead_secs_all)
+    if fps is not None:
+        eff_fps = max(0.5, float(fps))
+    elif duration_ms is not None:
+        eff_fps = 1000.0 / max(1.0, float(duration_ms))
+    else:
+        eff_fps = infer_default_fps(lead_secs_all, hourly_fps=2.0, half_hourly_fps=5.0, quarter_hourly_fps=10.0)
+    eff_dur_ms = int(duration_ms) if (duration_ms is not None and fps is None) else max(20, int(round(1000.0 / eff_fps)))
 
     preset = PRESETS[preset_name]
     init_dt = datetime.fromisoformat(init_utc.replace("Z", "+00:00")).astimezone(timezone.utc)
@@ -157,15 +194,17 @@ def render_stream_dir(
         ("500mb", "500 hPa Jet Speed", "m/s", _JET_CMAP, 10.0, 70.0, [10, 20, 30, 40, 50, 60, 70], None),
         ("precip", "Accumulated Precipitation", "mm", _QPF_CMAP, 0.0, 75.0, [0, 5, 15, 25, 40, 55, 75], (0.25, 1.5, 0.0)),
     )
-    gif_frames: dict[str, list[Image.Image]] = {s[0]: [] for s in field_specs}
-    hours_seen: list[int] = []
+    png_series: dict[str, list[Path]] = {s[0]: [] for s in field_specs}
+    leads_seen_h: list[float] = []
 
     for bp in bins:
         d = read_stream_bin(bp)
-        hr = int(d["hour_idx"])
-        hours_seen.append(hr)
-        lead_h = d["lead_sec"] / 3600.0
-        vdt = init_dt + timedelta(seconds=d["lead_sec"])
+        lead_sec = float(d["lead_sec"])
+        lead_h = lead_sec / 3600.0
+        leads_seen_h.append(lead_h)
+        ftag = format_lead_tag(lead_sec)
+        lead_lbl = format_lead_label(lead_sec, include_minutes_always=subhourly)
+        vdt = init_dt + timedelta(seconds=lead_sec)
         jet500 = np.hypot(d["u500"], d["v500"]).astype(np.float32)
         arrays = {
             "dbz": d["dbz_comp"],
@@ -175,7 +214,7 @@ def render_stream_dir(
             "precip": d["precip_total"],
         }
         print(
-            f"[stream] +{hr:02d}h ({vdt.strftime('%H:%MZ')}): "
+            f"[stream] {lead_lbl} ({vdt.strftime('%H:%MZ')}): "
             f"T2m=[{float(np.nanmin(arrays['t2m'])):.1f},{float(np.nanmax(arrays['t2m'])):.1f}]C | "
             f"dBZ_max={float(np.nanmax(arrays['dbz'])):.1f} | "
             f"W10_p99={float(np.nanpercentile(arrays['wind'], 99)):.1f} max={float(np.nanmax(arrays['wind'])):.1f} m/s | "
@@ -183,33 +222,52 @@ def render_stream_dir(
             flush=True,
         )
         for key, title, units, cmap, vmin, vmax, ticks, aramp in field_specs:
-            png_p = o_p / f"live_{key}_f{hr:03d}.png"
-            if png_p.exists() and not force and png_p.stat().st_mtime >= bp.stat().st_mtime:
-                im = Image.open(png_p).convert("RGB")
-            else:
-                im = _render_single(arrays[key], layers, title, units, vdt, lead_h, cmap, vmin, vmax, ticks, aramp, dpi=dpi)
+            png_p = o_p / f"live_{key}_{ftag}.png"
+            if not (png_p.exists() and not force and png_p.stat().st_mtime >= bp.stat().st_mtime):
+                im = _render_single(arrays[key], layers, title, units, init_dt, lead_sec, subhourly, cmap, vmin, vmax, ticks, aramp, dpi=dpi)
                 im.save(str(png_p))
-            gif_frames[key].append(im)
+                im.close()
+            png_series[key].append(png_p)
 
-    if len(hours_seen) >= 2:
-        for key, frames in gif_frames.items():
-            _save_gif(frames, o_p / f"live_{key}.gif", duration_ms=650)
-    return hours_seen
+    if len(leads_seen_h) >= 2:
+        for key, paths in png_series.items():
+            anim_p = o_p / f"live_{key}.{fmt}"
+            if fmt == "mp4":
+                with MP4PipeWriter(anim_p, fps=eff_fps, crf=crf) as writer:
+                    for pp in paths:
+                        with Image.open(pp) as im:
+                            writer.write_frame(im)
+            else:
+                frames = []
+                for pp in paths:
+                    with Image.open(pp) as im:
+                        frames.append(im.convert("RGB").convert("P", palette=Image.Palette.ADAPTIVE, colors=256))
+                _save_gif(frames, anim_p, duration_ms=eff_dur_ms)
+                for fr in frames:
+                    fr.close()
+    return leads_seen_h
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Render live ECHO binary stream snapshots into CMRA-style PNGs & GIFs")
-    ap.add_argument("--stream-dir", required=True, help="Directory containing atomic f{HHH}.bin snapshots")
-    ap.add_argument("--out-dir", required=True, help="Output directory for live_*.png and live_*.gif")
+    ap = argparse.ArgumentParser(description="Render live ECHO binary stream snapshots into CMRA-style PNGs & MP4/GIFs")
+    ap.add_argument("--stream-dir", required=True, help="Directory containing atomic f{HHH}.bin / f{HHH}m{MM}.bin snapshots")
+    ap.add_argument("--out-dir", required=True, help="Output directory for live_*.png and live_*.mp4 (or live_*.gif)")
     ap.add_argument("--preset", default="hrrr_hrdps_2km", help="ECHO domain preset (default hrrr_hrdps_2km)")
     ap.add_argument("--init-utc", default="2026-12-15T12:00:00Z", help="Forecast init UTC ISO timestamp")
     ap.add_argument("--ne-cache", default=None, help="Cache directory for Natural Earth 50m GeoJSON")
     ap.add_argument("--dpi", type=int, default=110, help="Output DPI")
+    ap.add_argument("--format", choices=("mp4", "gif"), default="mp4", help="Animation format (default: mp4)")
+    ap.add_argument("--gif", action="store_true", help="Shorthand for --format gif (legacy GIF export)")
+    ap.add_argument("--fps", type=float, default=None, help="Playback FPS (default: auto 10 fps @ 15-min, 5 fps @ 30-min, 2 fps @ 1-h)")
+    ap.add_argument("--crf", type=int, default=20, help="H.264 CRF quality for MP4 (default: 20)")
+    ap.add_argument("--duration-ms", type=int, default=None, help="Legacy frame duration [ms] (overrides auto FPS if --fps unset)")
     ap.add_argument("--force", action="store_true", help="Re-render existing PNGs")
     args = ap.parse_args()
+    fmt = "gif" if args.gif else args.format
     render_stream_dir(
         args.stream_dir, args.out_dir, preset_name=args.preset, init_utc=args.init_utc,
         ne_cache_dir=args.ne_cache, dpi=args.dpi, force=args.force,
+        fmt=fmt, fps=args.fps, crf=args.crf, duration_ms=args.duration_ms,
     )
     return 0
 
