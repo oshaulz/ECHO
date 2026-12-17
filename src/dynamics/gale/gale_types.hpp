@@ -13,6 +13,8 @@ inline constexpr int PAD_N     = 32;   // Padded 16x32 lossless integer-shear ti
 inline constexpr int HALO_CHEB = 6;    // 6-cell halo for 6-sweep fused-SRAM local Chebyshev
 inline constexpr int N_SLABS   = 3;    // 3 dynamically decoupled vertical slabs (PBL, trop, strat)
 inline constexpr int MAX_NZ    = 128;  // Static register-buffer ceiling for on-the-fly column Cholesky
+inline constexpr int FFSL_TRANS_TILE = 32;  // 32x32 SRAM transpose tile for dual-coalesced LayoutRight <-> GaleLayout
+inline constexpr int FFSL_TRANS_PAD  = 33;  // +1 padding eliminates 32-way CUDA shared-memory bank conflicts
 
 // Canonical runtime configuration (defined in core/types.hpp to avoid circular includes)
 using ::echo::GaleSettings;
@@ -79,6 +81,21 @@ inline GaleMixedPolicy3D make_gale_mixed_policy_3d(int ny, int nx, int nz, int k
 #else
     return GaleMixedPolicy3D({0, 0, k0}, {ny, nx, nz});
 #endif
+}
+
+// TeamPolicy for bank-free 32x33 SRAM transpose kernels bridging i-stride-1 LayoutRight (State/rdry)
+// and j-stride-1 GaleLayout views with 100% 128-byte coalesced HBM3 access in BOTH directions.
+// Note: uses Kokkos::AUTO on CPU OpenMP/Serial even under ECHO_FORCE_GPU_LAYOUT!
+inline Kokkos::TeamPolicy<ExecSpace> make_gale_trans_team_policy(int n_teams, size_t scratch_bytes) {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
+    Kokkos::TeamPolicy<ExecSpace> policy(n_teams, 256);
+#else
+    Kokkos::TeamPolicy<ExecSpace> policy(n_teams, Kokkos::AUTO);
+#endif
+    if (scratch_bytes > 0) {
+        policy.set_scratch_size(0, Kokkos::PerTeam(scratch_bytes));
+    }
+    return policy;
 }
 
 // Portable IEEE-754 binary16 (FP16: 1 sign, 5 exponent, 10 mantissa bits) for materialized

@@ -386,6 +386,7 @@ struct VerticalEigenspace {
     std::vector<double> lambda;   // [nz] horizontal Yukawa screening lengths 1 / sqrt(kappa_m^2) [m]
     std::vector<double> c_eff;    // [nz] effective modal phase speeds lambda_m / (alpha * dt) [m/s]
     std::vector<double> Ez;       // [nz * nz] row-major Ez(k, m) = Ez[k * nz + m], Ez^T Dh Ez = I
+    std::vector<double> Qz;       // [nz * nz] row-major orthonormal Qz = L_F^T Ez diag(1/kappa), Qz^T Qz = I
     std::vector<double> Dh;       // [nz] diagonal weight matrix dz_k * varpi_k
     std::vector<double> LF_diag;  // [nz] lower bidiagonal Cholesky diagonal of A_z^{flat}
     std::vector<double> LF_sub;   // [nz - 1] lower bidiagonal Cholesky sub-diagonal of A_z^{flat}
@@ -397,6 +398,7 @@ struct VerticalEigenspace {
     View1D<double> d_lambda;
     View1D<double> d_c_eff;
     View2D<double> d_Ez;
+    View2D<double> d_Qz;
     View1D<double> d_Dh;
     View1D<double> d_LF_diag;
     View1D<double> d_LF_sub;
@@ -473,6 +475,7 @@ struct VerticalEigenspace {
         lambda.resize(static_cast<size_t>(nz));
         c_eff.resize(static_cast<size_t>(nz));
         Ez.resize(static_cast<size_t>(nz) * static_cast<size_t>(nz));
+        Qz.resize(static_cast<size_t>(nz) * static_cast<size_t>(nz));
 
         for (int m = 0; m < nz; ++m) {
             const int src = perm[static_cast<size_t>(m)];
@@ -486,6 +489,20 @@ struct VerticalEigenspace {
             for (int k = 0; k < nz; ++k) {
                 Ez[static_cast<size_t>(k) * nz + m] =
                     sign * inv_sDh[static_cast<size_t>(k)] * raw_evecs[static_cast<size_t>(k) * nz + src];
+            }
+        }
+
+        // Exact orthonormal vertical-congruence transform Q_z = L_F^T E_z diag(1 / kappa_m):
+        //   Q_z^T Q_z = diag(1/kappa) E_z^T (L_F L_F^T) E_z diag(1/kappa) = I  (cond(Q_z) === 1.0!)
+        // Eliminates L_F / L_F^T multiplication and kappa(L_F) ~ 170 cancellation amplification.
+        for (int m = 0; m < nz; ++m) {
+            const double inv_kap = lambda[static_cast<size_t>(m)];  // 1 / sqrt(kappa_m^2)
+            for (int k = 0; k < nz; ++k) {
+                double val = LF_diag[static_cast<size_t>(k)] * Ez[static_cast<size_t>(k) * nz + m];
+                if (k < nz - 1) {
+                    val += LF_sub[static_cast<size_t>(k)] * Ez[static_cast<size_t>(k + 1) * nz + m];
+                }
+                Qz[static_cast<size_t>(k) * nz + m] = val * inv_kap;
             }
         }
 
@@ -541,6 +558,7 @@ struct VerticalEigenspace {
         d_LF_diag = View1D<double>("gale.LF_diag", nz);
         d_LF_sub  = View1D<double>("gale.LF_sub", std::max(1, nz - 1));
         d_Ez      = View2D<double>("gale.Ez", nz, nz);
+        d_Qz      = View2D<double>("gale.Qz", nz, nz);
 
         auto h_k2  = Kokkos::create_mirror_view(d_kappa2);
         auto h_lam = Kokkos::create_mirror_view(d_lambda);
@@ -549,6 +567,7 @@ struct VerticalEigenspace {
         auto h_lfd = Kokkos::create_mirror_view(d_LF_diag);
         auto h_lfs = Kokkos::create_mirror_view(d_LF_sub);
         auto h_ez  = Kokkos::create_mirror_view(d_Ez);
+        auto h_qz  = Kokkos::create_mirror_view(d_Qz);
 
         for (int k = 0; k < nz; ++k) {
             h_k2(k)  = kappa2[static_cast<size_t>(k)];
@@ -559,6 +578,7 @@ struct VerticalEigenspace {
             if (k < nz - 1) h_lfs(k) = LF_sub[static_cast<size_t>(k)];
             for (int m = 0; m < nz; ++m) {
                 h_ez(k, m) = Ez[static_cast<size_t>(k) * nz + m];
+                h_qz(k, m) = Qz[static_cast<size_t>(k) * nz + m];
             }
         }
         if (nz == 1) h_lfs(0) = 0.0;
@@ -570,6 +590,7 @@ struct VerticalEigenspace {
         Kokkos::deep_copy(d_LF_diag, h_lfd);
         Kokkos::deep_copy(d_LF_sub, h_lfs);
         Kokkos::deep_copy(d_Ez, h_ez);
+        Kokkos::deep_copy(d_Qz, h_qz);
     }
 
     // Exact orthogonality check: max_{m,n} |(Ez^T Dh Ez)_{m,n} - delta_{m,n}|
@@ -582,6 +603,23 @@ struct VerticalEigenspace {
                     s += Ez[static_cast<size_t>(k) * nz + m] *
                          Dh[static_cast<size_t>(k)] *
                          Ez[static_cast<size_t>(k) * nz + n];
+                }
+                const double target = (m == n) ? 1.0 : 0.0;
+                max_err = std::max(max_err, std::abs(s - target));
+            }
+        }
+        return max_err;
+    }
+
+    // Exact orthonormality check: max_{m,n} |(Q_z^T Q_z)_{m,n} - delta_{m,n}| (< 1e-14)
+    double qz_orthogonality_error() const {
+        double max_err = 0.0;
+        for (int m = 0; m < nz; ++m) {
+            for (int n = 0; n < nz; ++n) {
+                double s = 0.0;
+                for (int k = 0; k < nz; ++k) {
+                    s += Qz[static_cast<size_t>(k) * nz + m] *
+                         Qz[static_cast<size_t>(k) * nz + n];
                 }
                 const double target = (m == n) ? 1.0 : 0.0;
                 max_err = std::max(max_err, std::abs(s - target));

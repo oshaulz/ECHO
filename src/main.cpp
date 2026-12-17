@@ -580,6 +580,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg) {
     for (int step = 1; step <= total_steps; ++step) {
         if (use_iau && step <= iau_steps) {
             echo::da::apply_iau_step(*grid, iau_inc, *state);
+            dycore.invalidate_halos();
             if (step == iau_steps) {
                 echo::gale::hydrostatic_terrain_rebalance(*grid, *ref, *state, true);
                 echo::gale::sturm_liouville_continuity_project(
