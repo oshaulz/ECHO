@@ -49,8 +49,9 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
     constexpr Real c_k    = Real(0.50);
     constexpr Real c_eps  = Real(0.14);
 
-    constexpr bool has_nc_acc   = requires(PBLColumnAccessor& c) { c.nc(0); };
-    constexpr bool has_rad_tend = requires(const PBLColumnAccessor& c) { c.rad_tend(0); };
+    constexpr bool has_nc_acc     = requires(PBLColumnAccessor& c) { c.nc(0); };
+    constexpr bool has_rad_tend   = requires(const PBLColumnAccessor& c) { c.rad_tend(0); };
+    constexpr bool has_latent_sfc = requires(const PBLColumnAccessor& c) { c.latent_sfc(); };
 
     // Lean FP32 column scratch (4 x Real[MAX_K] = 1,024 B at MAX_K=64 vs 5,632 B previously!)
     Real c_p[MAX_K];
@@ -71,11 +72,16 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
     Real raw_us   = has_sfc ? col.ustar() : Real(0.1);
     Real sfc_hfx  = Kokkos::isfinite(raw_hfx)  ? raw_hfx  : Real(0.0);
     Real sfc_lhfx = Kokkos::isfinite(raw_lhfx) ? raw_lhfx : Real(0.0);
-    Real us       = Kokkos::isfinite(raw_us)   ? Kokkos::max(Real(0.05), raw_us) : Real(0.1);
+    Real us       = Kokkos::isfinite(raw_us)   ? Kokkos::max(Real(0.02), raw_us) : Real(0.1);
 
-    // Surface buoyancy flux w'theta_v'|_0 [K m s^-1]
+    // Surface buoyancy flux w'theta_v'|_0 [K m s^-1] (use Ls over snow/ice via optional latent_sfc())
+    Real l_sfc_eff = lv_r;
+    if constexpr (has_latent_sfc) {
+        Real raw_lsfc = col.latent_sfc();
+        if (Kokkos::isfinite(raw_lsfc) && raw_lsfc > Real(1.0e5)) l_sfc_eff = raw_lsfc;
+    }
     Real wt0  = sfc_hfx / (rho0 * cp_r * pi0);
-    Real wq0  = has_moist ? (sfc_lhfx / (rho0 * lv_r)) : Real(0.0);
+    Real wq0  = has_moist ? (sfc_lhfx / (rho0 * l_sfc_eff)) : Real(0.0);
     Real wtv0 = wt0 + rv_m1 * Kokkos::max(Real(140.0), th0) * wq0;
 
     // Diagnose PBL height h_PBL via bulk Richardson number Ri_b >= 0.25
@@ -173,7 +179,8 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
             n2 = g_r * ((num_m / den_m) * dln_the_dz - dqt_dz);
         }
 
-        Real e_old  = Kokkos::max(Real(0.01), col.tke(k));
+        constexpr Real e_floor = Real(1.0e-3);
+        Real e_old  = Kokkos::max(e_floor, col.tke(k));
         Real sqrt_e = Kokkos::sqrt(e_old);
 
         // Blackadar + buoyancy + gray-zone scale-aware master mixing length
@@ -184,19 +191,29 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
         l_mix = Kokkos::min(l_mix, l_gz);
         if (n2 > Real(1.0e-6)) {
             Real l_buoy = Real(0.76) * sqrt_e / Kokkos::sqrt(n2);
-            l_mix = Kokkos::min(l_mix, Kokkos::max(Real(5.0), l_buoy));
+            l_mix = Kokkos::min(l_mix, Kokkos::max(Real(1.5), l_buoy));
         }
 
-        Real km_k = Kokkos::min(Real(350.0), c_k * l_mix * sqrt_e);
-        // Stability-dependent turbulent Prandtl number (MYNN/Louis): suppresses excessive downward
-        // heat entrainment across strong winter inversions without affecting neutral/CBL regimes!
+        // Operational long-tail MYNN/Louis stable damping for Ri > 0 (neutral/CBL n2 <= 0 untouched!):
+        //   - Because TKE and l_buoy already damp strongly with stability, use linear long-tail
+        //     fm_s = 1/(1 + 3.5*Ri), fh_s = 1/(0.90*(1 + 8.0*Ri)) rather than quadratic damping so
+        //     windy nocturnal SBLs (Ug ~ 10 m/s) stay actively mixed while calm nights decouple cleanly.
+        //   - Decouples TKE buoyancy destruction from Pr_t -> 4 (which previously raised critical
+        //     Ri_c to 4.0 and sustained runaway TKE/Kh in strongly stable nocturnal shear layers!).
         Real ri_loc = (n2 > Real(0.0)) ? (n2 / Kokkos::max(Real(1.0e-5), shear2)) : Real(0.0);
-        Real pr_t = (n2 < Real(0.0))
-                        ? Real(0.70)
-                        : Kokkos::min(Real(4.0), Real(0.90) + Real(3.0) * ri_loc);
-        Real kh_k = Kokkos::min(Real(400.0), km_k / pr_t);
+        Real fm_s   = Real(1.0);
+        Real fh_s   = Real(1.0) / Real(0.70);
+        if (n2 >= Real(0.0)) {
+            fm_s = Real(1.0) / (Real(1.0) + Real(3.5) * ri_loc);
+            fh_s = Real(1.0) / (Real(0.90) * (Real(1.0) + Real(8.0) * ri_loc));
+        }
+        Real km_k = Kokkos::min(Real(350.0), c_k * l_mix * sqrt_e * fm_s);
+        Real kh_k = Kokkos::min(Real(400.0), c_k * l_mix * sqrt_e * fh_s);
 
-        Real prod = km_k * shear2 - kh_k * n2;
+        // TKE buoyancy destruction uses physical Pr_t_tke = 1.0 for Ri > 0 so net shear-minus-buoyancy
+        // TKE production shuts off cleanly in strong inversions instead of running away up to Ri = 4.0!
+        Real kh_buoy = (n2 > Real(0.0)) ? km_k : kh_k;
+        Real prod = km_k * shear2 - kh_buoy * n2;
         if (k == 0 && wtv0 > Real(0.0)) {
             prod += (g_r / thv0_s) * wtv0;
         }
@@ -212,17 +229,17 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
                 }
             }
         }
-        Real eps_coef = c_eps * sqrt_e / Kokkos::max(Real(2.0), l_mix);
+        Real eps_coef = c_eps * sqrt_e / Kokkos::max(Real(1.0), l_mix);
         Real e_new = (e_old + dt_r * Kokkos::max(Real(-0.5) * e_old / dt_r, prod)) /
                      (Real(1.0) + dt_r * eps_coef);
-        e_new = Kokkos::max(Real(0.01), Kokkos::min(Real(25.0), e_new));
+        e_new = Kokkos::max(e_floor, Kokkos::min(Real(25.0), e_new));
 
-        // Guarded free-troposphere km_min: preserve 500 hPa jet sharpness in strongly stratified
-        // aloft layers (Ri > 0.5 & z_agl > 1500 m) while keeping 0.2 m^2/s inside PBL/mountain shear!
-        Real km_min = (ri_loc > Real(0.5) && z_agl > Real(1500.0)) ? Real(0.05) : Real(0.2);
-        Real km_upd = Kokkos::max(km_min, Kokkos::min(Real(350.0), c_k * l_mix * Kokkos::sqrt(e_new)));
-        Real kh_min = (ri_loc > Real(0.25)) ? Real(0.05) : Real(0.2);
-        Real kh_upd = Kokkos::max(kh_min, Kokkos::min(Real(400.0), km_upd / pr_t));
+        // Guarded nocturnal SBL & free-troposphere floors: allow realistic nocturnal decoupling
+        // when Ri > 0.25 without over-collapsing windy nocturnal layers or steep-terrain shear.
+        Real km_min = (ri_loc > Real(0.25)) ? Real(0.05) : Real(0.15);
+        Real km_upd = Kokkos::max(km_min, Kokkos::min(Real(350.0), c_k * l_mix * Kokkos::sqrt(e_new) * fm_s));
+        Real kh_min = (ri_loc > Real(0.25)) ? Real(0.015) : Real(0.05);
+        Real kh_upd = Kokkos::max(kh_min, Kokkos::min(Real(400.0), c_k * l_mix * Kokkos::sqrt(e_new) * fh_s));
 
         // Scale-aware Shin-Hong / YSU convective CBL K-profile inside z < h_PBL
         if (wtv0 > Real(0.0) && z_agl < h_pbl && h_pbl > Real(100.0)) {
@@ -245,7 +262,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
     //         + Unconditionally stable implicit EDMF updraft mass-flux (entraining surface plume +
     //         implicit upwind compensating subsidence on super-diagonal -> exact machine conservation!)
     const Real sfc_flux_th = sfc_hfx / (cp_r * pi0);
-    const Real sfc_flux_qv = has_moist ? (sfc_lhfx / lv_r) : Real(0.0);
+    const Real sfc_flux_qv = has_moist ? (sfc_lhfx / l_sfc_eff) : Real(0.0);
     const Real inv_hpbl    = ((gamma_c > Real(0.0)) || (gamma_q > Real(0.0)))
                                  ? (Real(1.0) / h_pbl)
                                  : Real(0.0);
@@ -452,10 +469,10 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
         }
     }
     Real e_next = d_th[nz - 1];
-    col.tke(nz - 1) = Kokkos::max(Real(0.01), e_next);
+    col.tke(nz - 1) = Kokkos::max(Real(1.0e-3), e_next);
     for (int k = nz - 2; k >= 0; --k) {
         e_next = d_th[k] - c_p[k] * e_next;
-        col.tke(k) = Kokkos::max(Real(0.01), e_next);
+        col.tke(k) = Kokkos::max(Real(1.0e-3), e_next);
     }
 }
 

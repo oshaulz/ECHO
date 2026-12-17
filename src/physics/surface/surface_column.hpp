@@ -5,7 +5,10 @@
 
 namespace echo::surface {
 
-// Integrated Monin-Obukhov stability functions psi_m(zeta) and psi_h(zeta) (Jimenez et al. 2012)
+// Integrated Monin-Obukhov stability functions psi_m(zeta) and psi_h(zeta):
+// - Unstable (zeta < 0): Businger-Dyer / Paulson blended to free-convection limit
+// - Stable   (zeta >= 0): Beljaars & Holtslag (1991, JAM 30, 327-336; ECMWF IFS / WRF MYNN),
+//   preserving monotonic nocturnal decoupling in strong inversions (unlike log-asymptotic functions)
 ECHO_INLINE Real psi_m(Real zeta) {
     if (zeta < Real(0.0)) {
         // Unstable (Businger-Dyer / Paulson blended to free-convection limit)
@@ -16,10 +19,14 @@ ECHO_INLINE Real psi_m(Real zeta) {
                      Real(2.0) * Kokkos::atan(x) + static_cast<Real>(0.5 * phys::pi_num);
         return Kokkos::min(Real(4.0), psi_k);
     } else {
-        // Stable (Cheng & Brutsaert 2005 — z^2.5 computed via z*z*sqrt(z) to avoid general pow!)
-        Real z = Kokkos::min(Real(10.0), zeta);
-        Real z25 = z * z * Kokkos::sqrt(z);
-        return Real(-6.1) * Kokkos::log(z + Kokkos::pow(Real(1.0) + z25, Real(0.4)));
+        // Stable (Beljaars & Holtslag 1991: a=1, b=2/3, c=5, d=0.35; c/d = 100/7, bc/d = 200/21)
+        // Operational long-tail cap z <= 3.5 prevents complete turbulent shutdown & over-decoupled T2m
+        constexpr Real b_bh      = Real(2.0 / 3.0);
+        constexpr Real c_over_d  = Real(5.0 / 0.35);
+        constexpr Real bc_over_d = b_bh * c_over_d;
+        Real z  = Kokkos::min(Real(3.5), zeta);
+        Real ez = Kokkos::exp(Real(-0.35) * z);
+        return -(z + b_bh * (z - c_over_d) * ez + bc_over_d);
     }
 }
 
@@ -29,9 +36,14 @@ ECHO_INLINE Real psi_h(Real zeta) {
         Real y = Kokkos::sqrt(Real(1.0) - Real(16.0) * z);
         return Kokkos::min(Real(4.5), Real(2.0) * Kokkos::log(Real(0.5) * (Real(1.0) + y)));
     } else {
-        Real z = Kokkos::min(Real(10.0), zeta);
-        Real z11 = z * Kokkos::pow(Kokkos::max(Real(1.0e-6), z), Real(0.1));
-        return Real(-5.3) * Kokkos::log(z + Kokkos::pow(Real(1.0) + z11, Real(1.0 / 1.1)));
+        // Stable (Beljaars & Holtslag 1991: -(1 + 2/3*z)^1.5 - b*(z - c/d)*exp(-d*z) - bc/d + 1)
+        constexpr Real b_bh      = Real(2.0 / 3.0);
+        constexpr Real c_over_d  = Real(5.0 / 0.35);
+        constexpr Real bc_over_d = b_bh * c_over_d;
+        Real z  = Kokkos::min(Real(3.5), zeta);
+        Real u  = Real(1.0) + b_bh * z;
+        Real ez = Kokkos::exp(Real(-0.35) * z);
+        return -(u * Kokkos::sqrt(u) + b_bh * (z - c_over_d) * ez + bc_over_d - Real(1.0));
     }
 }
 
@@ -59,12 +71,15 @@ ECHO_INLINE TileFlux compute_most_tile(Real z1, Real u1_spd, Real th1, Real thv1
     constexpr Real cp_r  = static_cast<Real>(phys::cp);
     constexpr Real g_r   = static_cast<Real>(phys::g);
 
-    Real th1_s  = Kokkos::max(Real(140.0), th1);
-    Real thv1_s = Kokkos::max(Real(140.0), thv1);
-    Real es_sfc = is_ice_or_snow ? microphysics::esat_ice(t_sfc) : microphysics::esat_liquid(t_sfc);
-    Real qs_sfc = microphysics::qsat_from_es(es_sfc, p1);
-    Real q_sfc  = beta_evap * qs_sfc + (Real(1.0) - beta_evap) * Kokkos::min(qv1, qs_sfc);
-    Real th_sfc = t_sfc / pi1;
+    Real th1_s   = Kokkos::max(Real(140.0), th1);
+    Real thv1_s  = Kokkos::max(Real(140.0), thv1);
+    Real z1_safe = Kokkos::max(Real(5.0), z1);
+    Real es_sfc  = is_ice_or_snow ? microphysics::esat_ice(t_sfc) : microphysics::esat_liquid(t_sfc);
+    Real qs_sfc  = microphysics::qsat_from_es(es_sfc, p1);
+    Real q_sfc   = beta_evap * qs_sfc + (Real(1.0) - beta_evap) * Kokkos::min(qv1, qs_sfc);
+    // Hydrostatic Exner pressure at the surface (z = 0) from level 1 (z = z1_safe)
+    Real pi_sfc  = pi1 + (g_r / (cp_r * Kokkos::max(Real(150.0), thv1_s))) * z1_safe;
+    Real th_sfc  = t_sfc / pi_sfc;
     Real thv_sfc = th_sfc * (Real(1.0) + static_cast<Real>(phys::rv_rd_m1) * q_sfc);
 
     // Convective gustiness velocity w* prevents zero-flux collapse over warm lakes in light winds
@@ -74,33 +89,35 @@ ECHO_INLINE TileFlux compute_most_tile(Real z1, Real u1_spd, Real th1, Real thv1
                       : Real(0.0);
     Real wspd = Kokkos::sqrt(u1_spd * u1_spd + w_gust * w_gust + Real(0.25));
 
-    Real z1_safe = Kokkos::max(Real(5.0), z1);
     Real z0m_c = Kokkos::max(Real(1.0e-4), Kokkos::min(Real(0.25) * z1_safe, z0m));
     Real z0h_c = Kokkos::max(Real(1.0e-6), Kokkos::min(z0m_c, z0h));
 
     // Bulk Richardson number Rib
     Real rib = (g_r * z1_safe / thv1_s) * dthv / (wspd * wspd);
-    rib = Kokkos::max(Real(-10.0), Kokkos::min(Real(1.5), rib));
+    rib = Kokkos::max(Real(-10.0), Kokkos::min(Real(1.2), rib));
 
     Real ln_zm = Kokkos::log(z1_safe / z0m_c);
     Real ln_zh = Kokkos::log(z1_safe / z0h_c);
 
-    // 3 fixed-point iterations for stability parameter zeta = z1 / L
+    // Damped fixed-point iterations for stability parameter zeta = z1 / L
     Real zeta = (rib < Real(0.0))
                     ? Kokkos::max(Real(-5.0), rib * ln_zm)
-                    : Kokkos::min(Real(5.0), rib * ln_zm / Kokkos::max(Real(0.1), Real(1.0) - Real(5.0) * Kokkos::min(Real(0.18), rib)));
+                    : Kokkos::min(Real(3.5), rib * ln_zm / Kokkos::max(Real(0.1), Real(1.0) - Real(4.5) * Kokkos::min(Real(0.20), rib)));
 
     Real fm = ln_zm;
     Real fh = ln_zh;
-    for (int it = 0; it < 3; ++it) {
+    for (int it = 0; it < 6; ++it) {
         Real psim1 = psi_m(zeta);
         Real psih1 = psi_h(zeta);
         Real psim0 = psi_m(zeta * (z0m_c / z1_safe));
         Real psih0 = psi_h(zeta * (z0h_c / z1_safe));
         fm = Kokkos::max(Real(1.5), ln_zm - psim1 + psim0);
         fh = Kokkos::max(Real(1.5), ln_zh - psih1 + psih0);
-        zeta = Kokkos::max(Real(-10.0), Kokkos::min(Real(10.0), rib * (fm * fm) / fh));
+        Real zeta_new = Kokkos::max(Real(-10.0), Kokkos::min(Real(3.5), rib * (fm * fm) / fh));
+        zeta = (rib > Real(0.0)) ? (Real(0.35) * zeta + Real(0.65) * zeta_new) : zeta_new;
     }
+    fm = Kokkos::max(Real(1.5), ln_zm - psi_m(zeta) + psi_m(zeta * (z0m_c / z1_safe)));
+    fh = Kokkos::max(Real(1.5), ln_zh - psi_h(zeta) + psi_h(zeta * (z0h_c / z1_safe)));
 
     Real cd = (kappa * kappa) / (fm * fm);
     Real ch = (kappa * kappa) / (fm * fh);
@@ -237,7 +254,8 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
         Real r_net_ice = r_net_cached;
         if (use_live_lw) {
             Real ti2 = ts_i * ts_i;
-            r_net_ice = sw_net_v + (lw_dn_v - em_ice_v * sigma_sb * ti2 * ti2);
+            // Kirchhoff's Law: absorbed LW = em * lw_dn, emitted = em * sigma * T^4 (reflects (1-em)*lw_dn)
+            r_net_ice = sw_net_v + em_ice_v * (lw_dn_v - sigma_sb * ti2 * ti2);
         }
         Real c_ice = Real(2.0e5);
         Real g_cond = Real(6.0) * (t0_r - ts_i);
@@ -308,27 +326,47 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
         Real r_net_land = r_net_cached;
         if (use_live_lw) {
             Real tl2 = ts_l * ts_l;
-            r_net_land = sw_net_v + (lw_dn_v - em_land_eff * sigma_sb * tl2 * tl2);
+            // Kirchhoff's Law: LW_net = em * (LW_dn - sigma * T^4), consistent with radiation_column.hpp
+            r_net_land = sw_net_v + em_land_eff * (lw_dn_v - sigma_sb * tl2 * tl2);
         }
 
         // 5x5 fully-implicit coupled [T_skin, T_soil(0..3)] tridiagonal solver with linearized
         // radiative + sensible + latent feedback on the skin diagonal (unconditionally stable for any dt!)
         const SolverReal dz_soil[4] = {0.10, 0.30, 0.60, 1.00};
-        const SolverReal c_vol = 2.1e6;
-        const SolverReal k_soil = 1.2;
+        SolverReal q_moist = SolverReal(0.28);
+        if constexpr (has_qsoil0) {
+            const Real qs0 = col.q_soil0();
+            if (qs0 > Real(0.0)) {
+                q_moist = Kokkos::max(SolverReal(0.05), Kokkos::min(SolverReal(0.45), static_cast<SolverReal>(qs0)));
+            }
+        }
+        const SolverReal q_norm = (q_moist - SolverReal(0.05)) / SolverReal(0.40);
+        const SolverReal k_soil = SolverReal(0.65) + SolverReal(0.55) * q_norm;       // 0.65 (dry) -> 1.20 (wet) W m^-1 K^-1
+        const SolverReal c_vol  = SolverReal(1.60e6) + SolverReal(0.55e6) * q_norm;   // 1.60e6 -> 2.15e6 J m^-3 K^-1
         const SolverReal dt_s = static_cast<SolverReal>(dt);
         const SolverReal ts0  = static_cast<SolverReal>(ts_l);
         const SolverReal fs_s = static_cast<SolverReal>(f_snow);
 
-        // Diurnal active-layer snowpack capacity scales with SWE (3.5e4 -> 8.5e4 J m^-2 K^-1, ~10-15 cm
-        // optical SW penetration depth) so midday solar radiation cannot superheat an artificially thin snow skin!
-        const SolverReal c_snow_eff = Kokkos::min(SolverReal(8.5e4),
-                                                  SolverReal(3.5e4) + SolverReal(1.0e3) * static_cast<SolverReal>(swe));
-        const SolverReal c_skin  = (SolverReal(1.0) - fs_s) * SolverReal(4.5e4) + fs_s * c_snow_eff;
-        const SolverReal d_snow  = static_cast<SolverReal>(swe) / SolverReal(250.0);
+        // Radiative active-layer skin heat capacity: ~22-35 kJ m^-2 K^-1 over snow (diurnal active snow layer,
+        // with <=273.15 K melt cap preventing midday superheating) and ~25 kJ m^-2 K^-1 over bare land/litter.
+        const SolverReal c_snow_eff = Kokkos::min(SolverReal(3.5e4),
+                                                  SolverReal(2.2e4) + SolverReal(200.0) * static_cast<SolverReal>(swe));
+        const SolverReal c_skin  = (SolverReal(1.0) - fs_s) * SolverReal(2.5e4) + fs_s * c_snow_eff;
+        // Cap 1-layer snow conduction path to the diurnal damping depth (~6.5 cm at k_snow = 0.16 W m^-1 K^-1)
+        // so deep snowpacks retain realistic interior snowpack admittance (~2.2 W m^-2 K^-1 instead of 0.39),
+        // plus stability-aware bare-land skin/litter resistance (IFS HTESSEL Lambda_sk ~ 10 W m^-2 K^-1 stable, ~15 unstable).
+        const SolverReal d_snow  = static_cast<SolverReal>(swe) / SolverReal(200.0);
         const SolverReal r_soil0 = SolverReal(0.5) * dz_soil[0] / k_soil;
-        const SolverReal r_snow  = Kokkos::min(SolverReal(0.80), d_snow) / SolverReal(0.18);
-        const SolverReal g_skin  = SolverReal(1.0) / (r_soil0 + r_snow);
+        const SolverReal pi_sfc_l = static_cast<SolverReal>(pi1_v) +
+                                    (static_cast<SolverReal>(g_r) /
+                                     (static_cast<SolverReal>(phys::cp) * Kokkos::max(SolverReal(150.0), static_cast<SolverReal>(thv1)))) *
+                                    static_cast<SolverReal>(Kokkos::max(Real(5.0), z1));
+        const SolverReal dth_sk = static_cast<SolverReal>(th1) - ts0 / pi_sfc_l;
+        const SolverReal s_stab = Kokkos::max(SolverReal(0.0), Kokkos::min(SolverReal(1.0),
+                                  (dth_sk + SolverReal(0.5)) / SolverReal(2.0)));
+        const SolverReal r_skin_bare = (SolverReal(1.0) - fs_s) * (SolverReal(0.015) + SolverReal(0.030) * s_stab);
+        const SolverReal r_snow  = Kokkos::min(SolverReal(0.5) * d_snow, SolverReal(0.055)) / SolverReal(0.16);
+        const SolverReal g_skin  = SolverReal(1.0) / (r_soil0 + r_skin_bare + r_snow);
 
         const SolverReal d_lw = use_live_lw
                                     ? (SolverReal(4.0) * static_cast<SolverReal>(em_land_eff) *
@@ -419,7 +457,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
         if (use_live_lw) {
             Real em_sfc = f_land * em_land_out + f_ice * em_ice_v + f_wat * em_wat_v;
             Real ts2 = tot_tskin * tot_tskin;
-            col.lw_net() = lw_dn_v - em_sfc * sigma_sb * ts2 * ts2;
+            col.lw_net() = em_sfc * (lw_dn_v - sigma_sb * ts2 * ts2);
         }
     }
     col.t2m()    = tot_t2;

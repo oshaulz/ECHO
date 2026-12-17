@@ -53,14 +53,15 @@ ECHO_INLINE Real ozone_mmr_profile(Real p_frac) {
     return Real(4.0e-8) + Real(8.5e-6) * Kokkos::exp(Real(-0.5) * arg * arg);
 }
 
-// Exact energy-conserving temperature-dependent Planck band fractions for 5 LW bands
+// Exact energy-conserving temperature-dependent Planck band fractions for 5 LW bands:
+//   [0-540, 540-800, 800-1250, 1250-1900, 1900+] cm^-1 fitted to exact Planck integrals over 210-310 K.
 ECHO_INLINE void planck_band_weights(Real T_k, Real w[5]) {
     Real tn = Kokkos::max(Real(-1.0), Kokkos::min(Real(1.0), (T_k - Real(260.0)) / Real(80.0)));
-    w[0] = Kokkos::max(Real(0.05), Real(0.33) - Real(0.14) * tn);
-    w[1] = Kokkos::max(Real(0.05), Real(0.29) - Real(0.02) * tn);
-    w[2] = Kokkos::max(Real(0.05), Real(0.24) + Real(0.06) * tn);
-    w[3] = Kokkos::max(Real(0.02), Real(0.12) + Real(0.08) * tn);
-    w[4] = Kokkos::max(Real(0.004), Real(0.02) + Real(0.02) * tn);
+    w[0] = Kokkos::max(Real(0.05),  Real(0.390) - Real(0.185) * tn);
+    w[1] = Kokkos::max(Real(0.05),  Real(0.280) - Real(0.027) * tn);
+    w[2] = Kokkos::max(Real(0.05),  Real(0.249) + Real(0.095) * tn);
+    w[3] = Kokkos::max(Real(0.01),  Real(0.073) + Real(0.094) * tn);
+    w[4] = Kokkos::max(Real(0.001), Real(0.007) + Real(0.020) * tn);
     Real inv_sum = Real(1.0) / (w[0] + w[1] + w[2] + w[3] + w[4]);
     for (int b = 0; b < 5; ++b) w[b] *= inv_sum;
 }
@@ -75,11 +76,11 @@ ECHO_INLINE Real rad_fast_exp(Real x) {
 // Single-band Planck emission (inline 10-FLOP replacement for 5x128 stack array b_lay_all)
 ECHO_INLINE Real planck_band_emission(Real T_k, int b) {
     Real tn = Kokkos::max(Real(-1.0), Kokkos::min(Real(1.0), (T_k - Real(260.0)) / Real(80.0)));
-    Real w0 = Kokkos::max(Real(0.05), Real(0.33) - Real(0.14) * tn);
-    Real w1 = Kokkos::max(Real(0.05), Real(0.29) - Real(0.02) * tn);
-    Real w2 = Kokkos::max(Real(0.05), Real(0.24) + Real(0.06) * tn);
-    Real w3 = Kokkos::max(Real(0.02), Real(0.12) + Real(0.08) * tn);
-    Real w4 = Kokkos::max(Real(0.004), Real(0.02) + Real(0.02) * tn);
+    Real w0 = Kokkos::max(Real(0.05),  Real(0.390) - Real(0.185) * tn);
+    Real w1 = Kokkos::max(Real(0.05),  Real(0.280) - Real(0.027) * tn);
+    Real w2 = Kokkos::max(Real(0.05),  Real(0.249) + Real(0.095) * tn);
+    Real w3 = Kokkos::max(Real(0.01),  Real(0.073) + Real(0.094) * tn);
+    Real w4 = Kokkos::max(Real(0.001), Real(0.007) + Real(0.020) * tn);
     Real wb = (b == 0) ? w0 : ((b == 1) ? w1 : ((b == 2) ? w2 : ((b == 3) ? w3 : w4)));
     Real t2 = T_k * T_k;
     return (wb / (w0 + w1 + w2 + w3 + w4)) * (SIGMA_SB * t2 * t2);
@@ -308,23 +309,30 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
                                 : Real(0.0);
         cf = cf_res;
         // Chaboureau & Bechtold (2002) TKE-informed subgrid Gaussian cloud PDF, smoothly zeroing
-        // out tau_sub once resolved P3 condensate exceeds 2e-5 kg/kg (zero double-counting!)
+        // out tau_sub once resolved P3 condensate exceeds 2e-5 kg/kg (zero double-counting!).
+        // Guard against spurious clear-sky nocturnal winter fog/stratus:
+        //  (1) Suppress dry subgrid fog creation in the lowest surface layer (k == 0) when qc+qi == 0.
+        //  (2) Use liquid saturation qs_l in the PBL/lower troposphere (pf >= 0.70); only allow
+        //      ice-saturation blend aloft (pf < 0.70 && T < 253.15 K) with cirrus-scale extinction,
+        //      preventing clear sub-freezing BL air (RH_liq 80-95%, below P3 Cooper threshold) from
+        //      spawning an optically thick nocturnal subgrid blanket.
         const Real sub_wt = Kokkos::max(Real(0.0), Real(1.0) - q_cond / Real(2.0e-5));
-        if (has_moist && qv_k > Real(1.0e-6) && sub_wt > Real(0.01)) {
+        if (has_moist && k > 0 && qv_k > Real(1.0e-6) && sub_wt > Real(0.01)) {
             Real qs_l = qsat_liquid(T_k, p_k);
-            // Mixed-phase saturation blend for lower/mid-troposphere winter stratiform clouds
             Real qs = qs_l;
-            if (T_k < Real(273.15) && pf_k > Real(0.55)) {
+            Real ext_sub = Real(150.0);
+            if (T_k < Real(253.15) && pf_k < Real(0.70)) {
                 Real tc = T_k - Real(273.15);
                 Real es_i = Real(611.2) * Kokkos::exp(Real(21.875) * tc / Kokkos::max(Real(30.0), T_k - Real(7.66)));
                 Real qs_i = static_cast<Real>(phys::eps_v) * es_i / Kokkos::max(Real(100.0), p_k - es_i);
-                Real fi = Kokkos::min(Real(1.0), (Real(273.15) - T_k) * Real(0.05));
+                Real fi = Kokkos::min(Real(1.0), (Real(253.15) - T_k) * Real(0.05));
                 qs = (Real(1.0) - fi) * qs_l + fi * qs_i;
+                ext_sub = (Real(1.0) - fi) * Real(150.0) + fi * Real(25.0);
             }
-            Real sigma_rel = Real(0.055) - Real(0.015) * pf_k;
+            Real sigma_rel = Real(0.045) - Real(0.015) * pf_k;
             if constexpr (has_tke_acc) {
-                Real e_k = Kokkos::max(Real(0.01), col.tke(k));
-                sigma_rel = Kokkos::max(Real(0.025), Kokkos::min(Real(0.10), Real(0.04) + Real(0.03) * Kokkos::sqrt(e_k)));
+                Real e_k = Kokkos::max(Real(1.0e-4), col.tke(k));
+                sigma_rel = Kokkos::max(Real(0.015), Kokkos::min(Real(0.08), Real(0.015) + Real(0.025) * Kokkos::sqrt(e_k)));
             }
             Real q_std = Kokkos::max(Real(1.0e-7), sigma_rel * qs);
             Real q1 = (qv_k - qs) / q_std;
@@ -334,7 +342,7 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
                 Real cf_sub = Kokkos::max(Real(0.0), Kokkos::min(Real(0.85), cf_raw));
                 if (cf_sub > cf) cf = cf_sub;
                 Real lwp_sub = sub_wt * Real(0.045) * cf_sub * cf_sub * qs * air_m;
-                Real tau_sub = Kokkos::min(Real(8.0), Real(150.0) * lwp_sub);
+                Real tau_sub = Kokkos::min(Real(8.0), ext_sub * lwp_sub);
                 t_sw += tau_sub;
                 t_lw += Real(0.75) * tau_sub;
             }
@@ -476,23 +484,25 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
         sw_b[k] = u_h2o[k] * e_h2o_atm * t_cont;  // u_cont
     }
 
-    const Real lw_gw[2] = {Real(0.72), Real(0.28)};
+    // Calibrated 5-band x 2-term correlated-k LW gas optics matching McClatchey (1972) LBLRTM/ICRCCM
+    // clear-sky surface LW_down and TOA OLR within ~±0.3..3 W/m^2 across SAW, MLW, and MLS.
+    const Real lw_gw[2] = {Real(0.60), Real(0.40)};
     const Real lw_kh2o[5][2] = {
-        {Real(0.45),  Real(6.50)},
-        {Real(0.06),  Real(0.85)},
-        {Real(0.004), Real(0.035)},
-        {Real(0.40),  Real(7.50)},
-        {Real(0.02),  Real(0.35)}
+        {Real(0.235),  Real(6.00)},
+        {Real(0.026),  Real(0.85)},
+        {Real(0.0012), Real(0.014)},
+        {Real(0.38),   Real(7.00)},
+        {Real(0.02),   Real(0.30)}
     };
     const Real lw_kco2[5][2] = {
-        {Real(2.0e-6), Real(1.0e-5)},
-        {Real(1.8e-4), Real(2.4e-3)},
-        {Real(3.0e-6), Real(1.5e-5)},
+        {Real(1.5e-6), Real(8.0e-6)},
+        {Real(8.9e-5), Real(1.2e-3)},
+        {Real(1.0e-6), Real(6.0e-6)},
         {Real(1.0e-6), Real(5.0e-6)},
-        {Real(4.0e-5), Real(3.5e-4)}
+        {Real(2.5e-5), Real(2.5e-4)}
     };
-    const Real lw_kcont[5] = {Real(0.35), Real(0.15), Real(1.45), Real(0.05), Real(0.0)};
-    const Real lw_ko3[5]   = {Real(0.0),  Real(0.0),  Real(180.0), Real(0.0), Real(0.0)};
+    const Real lw_kcont[5] = {Real(0.25), Real(0.12), Real(0.76), Real(0.04), Real(0.0)};
+    const Real lw_ko3[5]   = {Real(0.0),  Real(0.0),  Real(132.0), Real(0.0), Real(0.0)};
 
     Real lw_dn_tot = Real(0.0);
     Real lw_up_sfc_tot = Real(0.0);

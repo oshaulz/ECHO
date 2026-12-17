@@ -10,7 +10,8 @@ struct CGridPBLScalarColumn {
     int e, j, i;
     View4D<Real> v_u, v_v, v_thp, v_pip, v_qv, v_qc, v_nc, v_tke, v_km;
     View4D<StorageReal> v_rad;
-    View3D<Real> v_hfx, v_lhfx, v_ustar, v_pblh;
+    View3D<Real> v_hfx, v_lhfx, v_ustar, v_pblh, v_snow_swe;
+    View2D<Real> v_land_mask, v_ice_frac;
     ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
     Grid::MetricView v_z_s, v_z_w, v_dz_s, v_dz_w;
 
@@ -38,6 +39,13 @@ struct CGridPBLScalarColumn {
     ECHO_INLINE Real lhfx() const  { return v_lhfx(e, j, i); }
     ECHO_INLINE Real ustar() const { return v_ustar(e, j, i); }
     ECHO_INLINE Real& pblh()       { return v_pblh(e, j, i); }
+    ECHO_INLINE Real latent_sfc() const {
+        const Real f_land = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), v_land_mask(j, i)));
+        const Real f_ice  = (Real(1.0) - f_land) * Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), v_ice_frac(j, i)));
+        const Real f_snow = Kokkos::min(Real(1.0), v_snow_swe(e, j, i) / Real(25.0));
+        const Real f_subl = f_ice + f_land * ((f_snow > Real(0.5)) ? Real(1.0) : Real(0.0));
+        return (Real(1.0) - f_subl) * static_cast<Real>(phys::Lv) + f_subl * static_cast<Real>(phys::Ls);
+    }
 };
 
 struct CGridStaggeredUColumn {
@@ -174,10 +182,13 @@ void launch_pbl_scalars(const Grid& grid, const ReferenceState& ref,
     auto km  = state.km;
     auto rad = state.rad_dth_dt;
 
-    auto hfx   = state.sfc.hfx;
-    auto lhfx  = state.sfc.lhfx;
-    auto ustar = state.sfc.ustar;
-    auto pblh  = state.sfc.pblh;
+    auto hfx       = state.sfc.hfx;
+    auto lhfx      = state.sfc.lhfx;
+    auto ustar     = state.sfc.ustar;
+    auto pblh      = state.sfc.pblh;
+    auto snow_swe  = state.sfc.snow_swe;
+    auto land_mask = state.sfc.land_mask;
+    auto ice_frac  = state.sfc.ice_frac;
 
     auto th_bar  = ref.theta_bar;
     auto pi_bar  = ref.pi_bar;
@@ -197,7 +208,7 @@ void launch_pbl_scalars(const Grid& grid, const ReferenceState& ref,
             CGridPBLScalarColumn col{
                 e, j, i,
                 u, v, thp, pip, qv, qc, nc, tke, km, rad,
-                hfx, lhfx, ustar, pblh,
+                hfx, lhfx, ustar, pblh, snow_swe, land_mask, ice_frac,
                 th_bar, pi_bar, rho_bar, z_s, z_w, dz_s, dz_w
             };
             step_pbl_scalars_and_tke_column<MAX_K>(col, nz, dt, dx_loc, has_moist, has_sfc);

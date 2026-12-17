@@ -14,4 +14,9 @@ namespace echo::surface {
 void step_surface(const Grid& grid, const ReferenceState& ref,
                   const ModelConfig& mcfg, State& state, double dt);
 
+// Refresh 2 m (t2m, q2m) and 10 m (u10m, v10m) MOST diagnostics from the current lowest-level
+// atmosphere and skin/soil/ice state (after PBL, radiation, microphysics, and Davies LBC).
+void refresh_surface_diagnostics(const Grid& grid, const ReferenceState& ref,
+                                 const ModelConfig& mcfg, State& state);
+
 }  // namespace echo::surface

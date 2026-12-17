@@ -134,7 +134,9 @@ ECHO_INLINE void step_p3_column(ColumnAccessor& col, int nz, double dt,
     const SolverReal dt_s = static_cast<SolverReal>(dt_sub);
 
     const Real f_land = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), col.land_frac()));
-    const Real ccn_scale = Kokkos::max(Real(0.05), nc0 / Real(2.5e8));
+    // Sublinear Twomey CCN scaling anchored at default p3_nc0 = 1.0e8 kg^-1 (condensational
+    // supersaturation depletion limits Nc growth when aerosol loading nc0 increases).
+    const Real ccn_scale = fast_pow_pos(Kokkos::max(Real(0.05), nc0 / Real(1.0e8)), Real(0.25));
     // Twomey CCN spectrum C [kg^-1 at 1% supersat]: continental/urban 4.0e8 vs clean lake/marine 1.0e8
     const Real c_ccn = ccn_scale * (f_land * Real(4.0e8) + (Real(1.0) - f_land) * Real(1.0e8));
 
@@ -172,7 +174,7 @@ ECHO_INLINE void step_p3_column(ColumnAccessor& col, int nz, double dt,
                 }
                 Real es_i0 = esat_ice(T);
                 Real qs_i0 = qsat_from_es(es_i0, p_tot);
-                if (qv_k <= Real(1.08) * qs_i0) {
+                if (qv_k <= Real(1.15) * qs_i0) {
                     continue;
                 }
             }
@@ -186,9 +188,11 @@ ECHO_INLINE void step_p3_column(ColumnAccessor& col, int nz, double dt,
             Real bir_k = enable_ice ? Kokkos::max(Real(0.0), col.bir(k)) : Real(0.0);
             Real ni_k  = enable_ice ? Kokkos::max(Real(0.0), col.ni(k)) : Real(0.0);
 
-            // Twomey (1959) updraft CCN activation
-            Real w_up = Kokkos::max(Real(0.05), Real(0.5) * (col.w_half(k) + col.w_half(k + 1)));
-            Real s_max_pct = Kokkos::min(Real(2.5), Real(0.25) * fast_pow_pos(w_up, Real(0.75)));
+            // Twomey (1959) updraft CCN activation (0.25 m/s subgrid turbulent activation floor +
+            // condensational supersaturation depletion cap at 0.45% so marine stratiform stays ~55-70 cm^-3,
+            // continental stays ~215-260 cm^-3, and strong convective updrafts never over-suppress warm rain)
+            Real w_up = Kokkos::max(Real(0.25), Real(0.5) * (col.w_half(k) + col.w_half(k + 1)));
+            Real s_max_pct = Kokkos::min(Real(0.45), Real(0.36) * fast_pow_pos(w_up, Real(0.35)));
             Real n_act_twomey = c_ccn * Kokkos::sqrt(s_max_pct);
 
             if (qc_k > q_tiny && nc_k < Real(1.0)) {
@@ -262,12 +266,12 @@ ECHO_INLINE void step_p3_column(ColumnAccessor& col, int nz, double dt,
                     }
                 }
 
-                // Ice nucleation (Cooper 1986: requires liquid water OR >= 8% ice supersaturation + Bigg 1953)
+                // Ice nucleation (Cooper 1986: requires liquid water OR >= 15% ice supersaturation [H3] + Bigg 1953)
                 if (T < Real(268.15)) {
                     Real es_i = esat_ice(T);
                     Real qs_i = qsat_from_es(es_i, p_tot);
                     Real super_i = qv_k - qs_i;
-                    if ((qc_k > q_tiny || qv_k > Real(1.08) * qs_i) && super_i > Real(1.0e-6)) {
+                    if ((qc_k > q_tiny || qv_k > Real(1.15) * qs_i) && super_i > Real(1.0e-6)) {
                         Real dT_nuc = Kokkos::max(Real(0.0), Kokkos::min(Real(45.0), t0_r - T));
                         Real n_cooper = Real(5.0) * Kokkos::exp(Real(0.304) * dT_nuc) / rho;
                         n_cooper = Kokkos::min(Real(5.0e5), n_cooper);
@@ -583,16 +587,17 @@ ECHO_INLINE void step_p3_column(ColumnAccessor& col, int nz, double dt,
             const Real qr_k = (k <= k_top_rain) ? col.qr(k) : Real(0.0);
             const Real qi_k = (k <= k_top_ice)  ? col.qi(k) : Real(0.0);
             if (qr_k <= q_tiny && qi_k <= q_tiny) continue;
-            Real dz_k  = Kokkos::max(Real(1.0), col.dz_s(k));
-            Real rho_k = col.rho_bar(k);
+            Real dz_k   = Kokkos::max(Real(1.0), col.dz_s(k));
+            Real dz_cfl = (k > 0) ? Kokkos::min(dz_k, Kokkos::max(Real(1.0), col.dz_s(k - 1))) : dz_k;
+            Real rho_k  = col.rho_bar(k);
             if (qr_k > q_tiny) {
                 Real d_r = Real(0.0), vtr_m = Real(0.0), vtr_n = Real(0.0);
                 compute_rain_fallspeed(qr_k, col.nr(k), rho_k, d_r, vtr_m, vtr_n);
-                cfl_max = Kokkos::max(cfl_max, vtr_m * dt_r / dz_k);
+                cfl_max = Kokkos::max(cfl_max, vtr_m * dt_r / dz_cfl);
             }
             if (qi_k > q_tiny) {
                 IceProps ip = compute_p3_ice_props(qi_k, col.qir(k), col.bir(k), col.ni(k), rho_k);
-                cfl_max = Kokkos::max(cfl_max, ip.vt_mass * dt_r / dz_k);
+                cfl_max = Kokkos::max(cfl_max, ip.vt_mass * dt_r / dz_cfl);
             }
         }
         const int n_sed = Kokkos::max(1, Kokkos::min(16, static_cast<int>(Kokkos::ceil(cfl_max))));

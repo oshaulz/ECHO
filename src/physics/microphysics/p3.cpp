@@ -118,7 +118,7 @@ void step_p3(const Grid& grid, const ReferenceState& ref,
                         break;
                     }
                     if (enable_ice && T < Real(268.15) &&
-                        qv_k > Real(1.08) * qsat_from_es(esat_ice(T), p_tot)) {
+                        qv_k > Real(1.15) * qsat_from_es(esat_ice(T), p_tot)) {
                         active = 1;
                         break;
                     }
