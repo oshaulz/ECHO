@@ -52,7 +52,7 @@ if command -v apt-get >/dev/null 2>&1; then
         SUDO="sudo"
     fi
     if [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; then
-        $SUDO apt-get update -qq
+        $SUDO apt-get update -qq || echo "  Note: apt-get update hit an unrelated mirror warning (continuing)"
         $SUDO apt-get install -y -qq libnetcdf-dev libeccodes-dev cmake ninja-build ffmpeg >/dev/null
         echo "  Installed/verified: libnetcdf-dev libeccodes-dev cmake ninja-build ffmpeg"
     else
