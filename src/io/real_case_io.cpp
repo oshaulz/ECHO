@@ -2657,8 +2657,14 @@ bool ForecastWriter::create(const std::string& path,
     put_text_att(ncid_, v_sst, "units", "K");
 
     static constexpr float FORECAST_FILL_VAL = -999.0f;
+    const size_t cy = static_cast<size_t>(std::max(1, std::min(ny, 512)));
+    const size_t cx = static_cast<size_t>(std::max(1, std::min(nx, 512)));
+    const size_t chunk3[3] = {1, cy, cx};
+    const size_t chunk4[4] = {1, 1, cy, cx};
     auto def3 = [&](const char* name, const char* units, int& vid) {
         nc_def_var(ncid_, name, NC_FLOAT, 3, d3t, &vid);
+        nc_def_var_chunking(ncid_, vid, NC_CHUNKED, chunk3);
+        nc_def_var_deflate(ncid_, vid, /*shuffle=*/1, /*deflate=*/1, /*deflate_level=*/1);
         nc_def_var_fill(ncid_, vid, NC_FILL, &FORECAST_FILL_VAL);
         put_text_att(ncid_, vid, "units", units);
     };
@@ -2715,18 +2721,17 @@ bool ForecastWriter::create(const std::string& path,
     def3("snow_swe_mean", "mm", v_snow_mean_);
 
     if (save_members_) {
-        nc_def_var(ncid_, "member_t2m", NC_FLOAT, 4, d4te, &v_mem_t2m_);
-        nc_def_var_fill(ncid_, v_mem_t2m_, NC_FILL, &FORECAST_FILL_VAL);
-        put_text_att(ncid_, v_mem_t2m_, "units", "K");
-        nc_def_var(ncid_, "member_wind10m", NC_FLOAT, 4, d4te, &v_mem_wspd10m_);
-        nc_def_var_fill(ncid_, v_mem_wspd10m_, NC_FILL, &FORECAST_FILL_VAL);
-        put_text_att(ncid_, v_mem_wspd10m_, "units", "m s-1");
-        nc_def_var(ncid_, "member_dbz_comp", NC_FLOAT, 4, d4te, &v_mem_dbz_);
-        nc_def_var_fill(ncid_, v_mem_dbz_, NC_FILL, &FORECAST_FILL_VAL);
-        put_text_att(ncid_, v_mem_dbz_, "units", "dBZ");
-        nc_def_var(ncid_, "member_precip_total", NC_FLOAT, 4, d4te, &v_mem_precip_);
-        nc_def_var_fill(ncid_, v_mem_precip_, NC_FILL, &FORECAST_FILL_VAL);
-        put_text_att(ncid_, v_mem_precip_, "units", "mm");
+        auto def4 = [&](const char* name, const char* units, int& vid) {
+            nc_def_var(ncid_, name, NC_FLOAT, 4, d4te, &vid);
+            nc_def_var_chunking(ncid_, vid, NC_CHUNKED, chunk4);
+            nc_def_var_deflate(ncid_, vid, /*shuffle=*/1, /*deflate=*/1, /*deflate_level=*/1);
+            nc_def_var_fill(ncid_, vid, NC_FILL, &FORECAST_FILL_VAL);
+            put_text_att(ncid_, vid, "units", units);
+        };
+        def4("member_t2m", "K", v_mem_t2m_);
+        def4("member_wind10m", "m s-1", v_mem_wspd10m_);
+        def4("member_dbz_comp", "dBZ", v_mem_dbz_);
+        def4("member_precip_total", "mm", v_mem_precip_);
     }
 
     put_text_att(ncid_, NC_GLOBAL, "Conventions", "CF-1.10");
