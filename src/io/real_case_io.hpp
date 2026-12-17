@@ -201,8 +201,13 @@ private:
     int v_mem_t2m_ = -1, v_mem_wspd10m_ = -1, v_mem_dbz_ = -1, v_mem_precip_ = -1;
 };
 
-// Save / load full batched ensemble prognostic state for warm 6-min / hourly cycling
-bool save_restart_netcdf(const std::string& path, const Grid& grid, const State& state);
-bool load_restart_netcdf(const std::string& path, const Grid& grid, State& state);
+// Save / load full batched ensemble prognostic state for warm 6-min / hourly cycling.
+// When ref != nullptr, stores the 1D ReferenceState (theta_bar/pi_bar) tables so loading onto
+// a new cycle's ReferenceState automatically re-references (theta_p, pi_p) with exact total parity.
+bool save_restart_netcdf(const std::string& path, const Grid& grid, const State& state,
+                         const ReferenceState* ref = nullptr);
+bool load_restart_netcdf(const std::string& path, const Grid& grid, State& state,
+                         const ReferenceState* ref = nullptr,
+                         bool* loaded_sfc_diag = nullptr);
 
 }  // namespace echo::io

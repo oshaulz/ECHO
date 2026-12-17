@@ -358,8 +358,9 @@ int run_real_case_gale(const echo::RunConfig& rcfg) {
 
     // 2. Optional warm-cycling restart
     bool warm_started = false;
+    bool restart_has_sfc_diag = false;
     if (!restart_in_path.empty()) {
-        if (echo::io::load_restart_netcdf(restart_in_path, *grid, *state)) {
+        if (echo::io::load_restart_netcdf(restart_in_path, *grid, *state, ref.get(), &restart_has_sfc_diag)) {
             warm_started = true;
             std::cout << "  Warm Start: Loaded restart state from " << restart_in_path
                       << " (t=" << state->sim_time_s << " s)\n";
@@ -389,7 +390,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg) {
         echo::gale::hydrostatic_terrain_rebalance(*grid, *ref, *state, true);
         sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/true);
         std::cout << "  Ensemble  : Generated " << n_ens << " hydrostatically balanced IC members\n";
-    } else if (!warm_started) {
+    } else if (!warm_started || !restart_has_sfc_diag) {
         sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
     }
 
@@ -648,7 +649,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg) {
     writer.close();
 
     if (!restart_out_path.empty()) {
-        if (echo::io::save_restart_netcdf(restart_out_path, *grid, *state)) {
+        if (echo::io::save_restart_netcdf(restart_out_path, *grid, *state, ref.get())) {
             std::cout << "  Restart   : Saved warm-cycling checkpoint to " << restart_out_path << "\n";
         }
     }
@@ -836,8 +837,9 @@ int run_real_case(int argc, char* argv[]) {
 
     // Optional warm-cycling restart
     bool warm_started = false;
+    bool restart_has_sfc_diag = false;
     if (!restart_in_path.empty()) {
-        if (echo::io::load_restart_netcdf(restart_in_path, *grid, *state)) {
+        if (echo::io::load_restart_netcdf(restart_in_path, *grid, *state, ref.get(), &restart_has_sfc_diag)) {
             warm_started = true;
             std::cout << "  Warm Start: Loaded restart state from " << restart_in_path
                       << " (t=" << state->sim_time_s << " s)\n";
@@ -862,7 +864,7 @@ int run_real_case(int argc, char* argv[]) {
         echo::da::hydrostatic_rebalance(*grid, *ref, *state);
         sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/true);
         std::cout << "  Ensemble  : Generated " << n_ens << " hydrostatically balanced IC members\n";
-    } else if (!warm_started) {
+    } else if (!warm_started || !restart_has_sfc_diag) {
         sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
     }
 
@@ -1005,7 +1007,7 @@ int run_real_case(int argc, char* argv[]) {
     writer.close();
 
     if (!restart_out_path.empty()) {
-        if (echo::io::save_restart_netcdf(restart_out_path, *grid, *state)) {
+        if (echo::io::save_restart_netcdf(restart_out_path, *grid, *state, ref.get())) {
             std::cout << "  Restart   : Saved warm-cycling checkpoint to " << restart_out_path << "\n";
         }
     }

@@ -1436,12 +1436,15 @@ int apply_surface_obs_oi(const Grid& grid,
     const double dx = grid.cfg.dx;
     const double dy = grid.cfg.dy;
 
-    constexpr double kWeight    = 0.65;
-    constexpr double kLhSfc     = 60000.0;   // 60 km horizontal radius for surface stations
-    constexpr double kLhUa      = 120000.0;  // 120 km horizontal radius for AMDAR/RAOB
-    constexpr double kDhScale   = 400.0;     // 400 m elevation-barrier penalty scale
-    constexpr double kZpblScale = 800.0;     // 800 m PBL vertical decay scale
-    constexpr double kZuaScale  = 1500.0;    // 1500 m vertical correlation for AMDAR/RAOB
+    constexpr double kWeight      = 0.65;
+    constexpr double kLhSfcPass1  = 80000.0;   // H4 Pass 1: 80 km synoptic Barnes radius
+    constexpr double kWgtSfcPass1 = 0.45;
+    constexpr double kLhSfcPass2  = 20000.0;   // H4 Pass 2: 20 km mesoscale residual Barnes radius
+    constexpr double kWgtSfcPass2 = 0.364;     // Single-station gain 1-(1-0.45)*(1-0.364)=0.6502
+    constexpr double kLhUa        = 120000.0;  // 120 km horizontal radius for AMDAR/RAOB
+    constexpr double kDhScale     = 400.0;     // 400 m elevation-barrier penalty scale
+    constexpr double kZpblScale   = 800.0;     // 800 m PBL vertical decay scale
+    constexpr double kZuaScale    = 1500.0;    // 1500 m vertical correlation for AMDAR/RAOB
 
     auto h_topo  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, grid.h_topo);
     auto h_lm    = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.land_mask);
@@ -1457,6 +1460,7 @@ int apply_surface_obs_oi(const Grid& grid,
     auto h_v10m  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.v10m);
     auto h_tskin = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.t_skin);
     auto h_tsoil = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.t_soil);
+    auto h_snow  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.snow_swe);
 
     auto h_thp   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.theta_p);
     auto h_pip   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.pi_p);
@@ -1501,15 +1505,44 @@ int apply_surface_obs_oi(const Grid& grid,
 
         if (tp == da::ObsType::T2m || tp == da::ObsType::Q2m ||
             tp == da::ObsType::U10m || tp == da::ObsType::V10m) {
+            // Mask-aware +-2 cell coastal snap so land stations never sample water background (or buoys land)
+            int i_s = i0, j_s = j0;
+            const float o_lm = static_cast<float>(o.land_mask);
+            if (std::abs(static_cast<float>(h_lm(gj, gi)) - o_lm) > 0.5f) {
+                int best_d2 = 999;
+                bool found = false;
+                for (int dj = -2; dj <= 2; ++dj) {
+                    const int jj = j0 + dj;
+                    if (jj < 0 || jj >= ny) continue;
+                    for (int di = -2; di <= 2; ++di) {
+                        const int ii = i0 + di;
+                        if (ii < 0 || ii >= nx) continue;
+                        if (std::abs(static_cast<float>(h_lm(jj + ng, ii + ng)) - o_lm) <= 0.5f) {
+                            const int d2 = di * di + dj * dj;
+                            if (d2 < best_d2) {
+                                best_d2 = d2;
+                                i_s = ii;
+                                j_s = jj;
+                                found = true;
+                            }
+                        }
+                    }
+                }
+                if (!found) { ++n_rej; continue; }
+            }
+            const int gj_s = j_s + ng;
+            const int gi_s = i_s + ng;
+            const float hm_s = static_cast<float>(h_topo(gj_s, gi_s));
+
             float bg = 0.0f, max_d = 0.0f;
             int vidx = 0;
-            if (tp == da::ObsType::T2m)       { bg = static_cast<float>(h_t2m(0, gj, gi));  max_d = 8.0f;   vidx = 0; }
-            else if (tp == da::ObsType::Q2m)  { bg = static_cast<float>(h_q2m(0, gj, gi));  max_d = 0.004f; vidx = 1; }
-            else if (tp == da::ObsType::U10m) { bg = static_cast<float>(h_u10m(0, gj, gi)); max_d = 12.0f;  vidx = 2; }
-            else                              { bg = static_cast<float>(h_v10m(0, gj, gi)); max_d = 12.0f;  vidx = 3; }
+            if (tp == da::ObsType::T2m)       { bg = static_cast<float>(h_t2m(0, gj_s, gi_s));  max_d = 8.0f;   vidx = 0; }
+            else if (tp == da::ObsType::Q2m)  { bg = static_cast<float>(h_q2m(0, gj_s, gi_s));  max_d = 0.004f; vidx = 1; }
+            else if (tp == da::ObsType::U10m) { bg = static_cast<float>(h_u10m(0, gj_s, gi_s)); max_d = 12.0f;  vidx = 2; }
+            else                              { bg = static_cast<float>(h_v10m(0, gj_s, gi_s)); max_d = 12.0f;  vidx = 3; }
             float d = static_cast<float>(o.value) - bg;
             if (!std::isfinite(d) || std::abs(d) > max_d) { ++n_rej; continue; }
-            sfc_items.push_back({i0, j0, vidx, hm, static_cast<float>(o.land_mask), d});
+            sfc_items.push_back({i_s, j_s, vidx, hm_s, o_lm, d});
             if (vidx == 0) { ++n_t; sum_dt2 += static_cast<double>(d) * d; ++cnt_dt; }
             else if (vidx == 1) { ++n_q; }
             else { ++n_uv; sum_duv2 += static_cast<double>(d) * d; ++cnt_duv; }
@@ -1525,7 +1558,7 @@ int apply_surface_obs_oi(const Grid& grid,
                 if (dz < best_dz) { best_dz = dz; best_k = k; }
             }
             if (best_dz > 1500.0f) continue;
-            float pi_bg = std::max(0.05f, static_cast<float>(h_pibar(best_k, gj, gi)));
+            float pi_bg = std::max(0.05f, static_cast<float>(h_pibar(best_k, gj, gi) + h_pip(0, best_k, gj, gi)));
             float d = 0.0f, max_d = 0.0f;
             int vidx = 0;
             if (tp == da::ObsType::T3D) {
@@ -1566,57 +1599,127 @@ int apply_surface_obs_oi(const Grid& grid,
         wmax[v].assign(n2, 0.0f);
     }
 
-    // 1. Surface Barnes/OI scatter-add with elevation-barrier & land/water mask
+    // 1. H4 2-Pass Surface Barnes/OI scatter-add (80 km synoptic + 20 km mesoscale residual)
+    //    with elevation-barrier & land/water masking
     if (!sfc_items.empty()) {
-        const float inv_lh2 = static_cast<float>(1.0 / (kLhSfc * kLhSfc));
         const float inv_dh2 = static_cast<float>(1.0 / (kDhScale * kDhScale));
-        const float r_cut   = static_cast<float>(2.5 * kLhSfc);
-        const float r_cut2  = r_cut * r_cut;
-        const int rx = std::max(1, static_cast<int>(std::ceil(r_cut / dx)));
-        const int ry = std::max(1, static_cast<int>(std::ceil(r_cut / dy)));
         const float dx_f = static_cast<float>(dx);
         const float dy_f = static_cast<float>(dy);
+        const float max_inc[4] = {6.0f, 0.003f, 10.0f, 10.0f};
 
-        for (const auto& it : sfc_items) {
-            const int j_lo = std::max(0, it.j0 - ry);
-            const int j_hi = std::min(ny - 1, it.j0 + ry);
-            const int i_lo = std::max(0, it.i0 - rx);
-            const int i_hi = std::min(nx - 1, it.i0 + rx);
-            auto& nv = num[it.vidx];
-            auto& dv = den[it.vidx];
-            auto& wv = wmax[it.vidx];
-            for (int j = j_lo; j <= j_hi; ++j) {
-                const float dy_m = static_cast<float>(j - it.j0) * dy_f;
-                const float dy2  = dy_m * dy_m;
-                const int gj = j + ng;
-                const size_t row = static_cast<size_t>(j) * nx;
-                for (int i = i_lo; i <= i_hi; ++i) {
-                    const float dx_m = static_cast<float>(i - it.i0) * dx_f;
-                    const float r2 = dx_m * dx_m + dy2;
-                    if (r2 > r_cut2) continue;
-                    const int gi = i + ng;
-                    if (std::abs(static_cast<float>(h_lm(gj, gi)) - it.lm) > 0.5f) continue;
-                    const float dh = static_cast<float>(h_topo(gj, gi)) - it.h_m;
-                    const float arg = r2 * inv_lh2 + (dh * dh) * inv_dh2;
-                    if (arg > 12.0f) continue;
-                    const float w = std::exp(-arg);
-                    const size_t idx = row + i;
-                    nv[idx] += w * it.innov;
-                    dv[idx] += w;
-                    if (w > wv[idx]) wv[idx] = w;
+        // Pass 1: Synoptic scale (80 km, w1 = 0.45)
+        {
+            const float inv_lh2 = static_cast<float>(1.0 / (kLhSfcPass1 * kLhSfcPass1));
+            const float r_cut   = static_cast<float>(2.5 * kLhSfcPass1);
+            const float r_cut2  = r_cut * r_cut;
+            const int rx = std::max(1, static_cast<int>(std::ceil(r_cut / dx)));
+            const int ry = std::max(1, static_cast<int>(std::ceil(r_cut / dy)));
+
+            for (const auto& it : sfc_items) {
+                const int j_lo = std::max(0, it.j0 - ry);
+                const int j_hi = std::min(ny - 1, it.j0 + ry);
+                const int i_lo = std::max(0, it.i0 - rx);
+                const int i_hi = std::min(nx - 1, it.i0 + rx);
+                auto& nv = num[it.vidx];
+                auto& dv = den[it.vidx];
+                auto& wv = wmax[it.vidx];
+                for (int j = j_lo; j <= j_hi; ++j) {
+                    const float dy_m = static_cast<float>(j - it.j0) * dy_f;
+                    const float dy2  = dy_m * dy_m;
+                    const int gj = j + ng;
+                    const size_t row = static_cast<size_t>(j) * nx;
+                    for (int i = i_lo; i <= i_hi; ++i) {
+                        const float dx_m = static_cast<float>(i - it.i0) * dx_f;
+                        const float r2 = dx_m * dx_m + dy2;
+                        if (r2 > r_cut2) continue;
+                        const int gi = i + ng;
+                        if (std::abs(static_cast<float>(h_lm(gj, gi)) - it.lm) > 0.5f) continue;
+                        const float dh = static_cast<float>(h_topo(gj, gi)) - it.h_m;
+                        const float arg = r2 * inv_lh2 + (dh * dh) * inv_dh2;
+                        if (arg > 12.0f) continue;
+                        const float w = std::exp(-arg);
+                        const size_t idx = row + i;
+                        nv[idx] += w * it.innov;
+                        dv[idx] += w;
+                        if (w > wv[idx]) wv[idx] = w;
+                    }
+                }
+            }
+
+            // Store Pass-1 synoptic increments in-place in num[v]
+            for (int v = 0; v < 4; ++v) {
+                for (size_t idx = 0; idx < n2; ++idx) {
+                    if (den[v][idx] > 1.0e-6f) {
+                        float inc1 = static_cast<float>(kWgtSfcPass1) * wmax[v][idx] * (num[v][idx] / den[v][idx]);
+                        num[v][idx] = std::max(-max_inc[v], std::min(max_inc[v], inc1));
+                    } else {
+                        num[v][idx] = 0.0f;
+                    }
                 }
             }
         }
 
-        // Convert accumulated surface sums into bounded increments (reuse num[v] in-place)
-        const float max_inc[4] = {6.0f, 0.003f, 10.0f, 10.0f};
-        for (int v = 0; v < 4; ++v) {
-            for (size_t idx = 0; idx < n2; ++idx) {
-                if (den[v][idx] > 1.0e-6f) {
-                    float inc = static_cast<float>(kWeight) * wmax[v][idx] * (num[v][idx] / den[v][idx]);
-                    num[v][idx] = std::max(-max_inc[v], std::min(max_inc[v], inc));
-                } else {
-                    num[v][idx] = 0.0f;
+        // Pass 2: Mesoscale residual pass (20 km, w2 = 0.364) reusing den[v]/wmax[v] + 1 scratch vector
+        {
+            std::vector<float> res_innov(sfc_items.size(), 0.0f);
+            for (size_t m = 0; m < sfc_items.size(); ++m) {
+                const auto& it = sfc_items[m];
+                const size_t idx = static_cast<size_t>(it.j0) * nx + it.i0;
+                res_innov[m] = it.innov - num[it.vidx][idx];
+            }
+
+            const float inv_lh2 = static_cast<float>(1.0 / (kLhSfcPass2 * kLhSfcPass2));
+            const float r_cut   = static_cast<float>(2.5 * kLhSfcPass2);
+            const float r_cut2  = r_cut * r_cut;
+            const int rx = std::max(1, static_cast<int>(std::ceil(r_cut / dx)));
+            const int ry = std::max(1, static_cast<int>(std::ceil(r_cut / dy)));
+
+            std::vector<float> num2(n2, 0.0f);
+            for (int v = 0; v < 4; ++v) {
+                std::fill(num2.begin(), num2.end(), 0.0f);
+                std::fill(den[v].begin(), den[v].end(), 0.0f);
+                std::fill(wmax[v].begin(), wmax[v].end(), 0.0f);
+                auto& dv = den[v];
+                auto& wv = wmax[v];
+                bool any_v = false;
+                for (size_t m = 0; m < sfc_items.size(); ++m) {
+                    const auto& it = sfc_items[m];
+                    if (it.vidx != v) continue;
+                    any_v = true;
+                    const float d_res = res_innov[m];
+                    const int j_lo = std::max(0, it.j0 - ry);
+                    const int j_hi = std::min(ny - 1, it.j0 + ry);
+                    const int i_lo = std::max(0, it.i0 - rx);
+                    const int i_hi = std::min(nx - 1, it.i0 + rx);
+                    for (int j = j_lo; j <= j_hi; ++j) {
+                        const float dy_m = static_cast<float>(j - it.j0) * dy_f;
+                        const float dy2  = dy_m * dy_m;
+                        const int gj = j + ng;
+                        const size_t row = static_cast<size_t>(j) * nx;
+                        for (int i = i_lo; i <= i_hi; ++i) {
+                            const float dx_m = static_cast<float>(i - it.i0) * dx_f;
+                            const float r2 = dx_m * dx_m + dy2;
+                            if (r2 > r_cut2) continue;
+                            const int gi = i + ng;
+                            if (std::abs(static_cast<float>(h_lm(gj, gi)) - it.lm) > 0.5f) continue;
+                            const float dh = static_cast<float>(h_topo(gj, gi)) - it.h_m;
+                            const float arg = r2 * inv_lh2 + (dh * dh) * inv_dh2;
+                            if (arg > 12.0f) continue;
+                            const float w = std::exp(-arg);
+                            const size_t idx = row + i;
+                            num2[idx] += w * d_res;
+                            dv[idx] += w;
+                            if (w > wv[idx]) wv[idx] = w;
+                        }
+                    }
+                }
+                if (!any_v) continue;
+                for (size_t idx = 0; idx < n2; ++idx) {
+                    if (dv[idx] > 1.0e-6f) {
+                        const float inc2 = static_cast<float>(kWgtSfcPass2) * wv[idx] * (num2[idx] / dv[idx]);
+                        const float tot  = num[v][idx] + inc2;
+                        num[v][idx] = std::max(-max_inc[v], std::min(max_inc[v], tot));
+                    }
                 }
             }
         }
@@ -1670,8 +1773,13 @@ int apply_surface_obs_oi(const Grid& grid,
                 for (int e = 0; e < ne; ++e) {
                     if (dT != 0.0f) {
                         h_t2m(e, gj, gi) += static_cast<Real>(dT);
-                        h_tskin(e, gj, gi) += static_cast<Real>(0.8f * dT);
-                        if (is_land) h_tsoil(e, 0, gj, gi) += static_cast<Real>(0.8f * dT);
+                        if (is_land) {
+                            const Real t_cap = (h_snow(e, gj, gi) > Real(5.0)) ? static_cast<Real>(phys::T0) : Real(340.0);
+                            h_tskin(e, gj, gi) = std::max(
+                                Real(200.0), std::min(t_cap, h_tskin(e, gj, gi) + static_cast<Real>(0.8f * dT)));
+                            h_tsoil(e, 0, gj, gi) = std::max(
+                                Real(200.0), std::min(t_cap, h_tsoil(e, 0, gj, gi) + static_cast<Real>(0.8f * dT)));
+                        }
                     }
                     if (dQ != 0.0f) {
                         h_q2m(e, gj, gi) = std::max(Real(0.0), h_q2m(e, gj, gi) + static_cast<Real>(dQ));
@@ -2244,12 +2352,14 @@ bool apply_fused_radar_nudging(const std::string& path,
                     col_mrms_echo[cid] = 1;
                 }
                 if (zdbz < static_cast<float>(rcfg.min_dbz)) continue;
+                // MRMS 3D reflectivity levels z_vec[kr] are altitude MSL; skip underground radar bins
+                if (z_vec[kr] < static_cast<double>(z_sfc) + 50.0) continue;
 
-                // Find nearest ECHO vertical level
+                // Find nearest ECHO vertical level in true MSL height h_zs
                 int best_k = 0;
                 double best_dz = 1.0e9;
                 for (int ke = 0; ke < nz; ++ke) {
-                    double dz = std::abs(static_cast<double>(h_zs(ke, ej + ng, ei + ng) - z_sfc) - z_vec[kr]);
+                    double dz = std::abs(static_cast<double>(h_zs(ke, ej + ng, ei + ng)) - z_vec[kr]);
                     if (dz < best_dz) { best_dz = dz; best_k = ke; }
                 }
                 if (best_dz > 1200.0) continue;
@@ -2404,8 +2514,10 @@ bool apply_fused_radar_nudging(const std::string& path,
     }
 
     // MRMS + GOES-19 clear-air drying: where MRMS confirms valid clear-air coverage (-150 < dbz <= -50)
-    // AND GOES IR confirms no cold cloud deck (bt > 260 K), remove spurious initial hydrometeors and cap
-    // qv <= 0.85 * qsat_eff (never touching cells outside MRMS coverage <= -900 or cold-cloud columns).
+    // AND GOES IR confirms no cold cloud deck relative to surface skin (bt >= T_skin - 12 K), remove
+    // spurious initial hydrometeors across [0, z_clear_top] and cap qv <= 0.90 * qsat_eff strictly aloft
+    // (z_agl >= 600 m) so cold winter snowpacks dry cleanly while warm stratus & PBL moisture stay intact.
+    auto h_tskin = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.t_skin);
     const double z_clear_top = (z_mrms_max > 500.0) ? (z_mrms_max + 2000.0) : 12000.0;
     size_t n_mrms_cov_cols = 0;
     size_t n_clear_cols    = 0;
@@ -2417,12 +2529,17 @@ bool apply_fused_radar_nudging(const std::string& path,
             if (col_mrms_cov[cid] == 0) continue;
             ++n_mrms_cov_cols;
             if (col_mrms_echo[cid] != 0) continue;
-            if (!has_goes || col_goes_bt[cid] <= 260.0f || col_goes_bt[cid] >= 340.0f) continue;
+            const float ts_col = static_cast<float>(h_tskin(0, gj, gi));
+            const float bt_thresh = (std::isfinite(ts_col) && ts_col > 180.0f && ts_col < 340.0f)
+                                        ? (ts_col - 12.0f)
+                                        : 260.0f;
+            if (!has_goes || col_goes_bt[cid] < bt_thresh || col_goes_bt[cid] >= 340.0f) continue;
             ++n_clear_cols;
 
             const Real z_sfc = h_zw(0, gj, gi);
             for (int k = 0; k < nz; ++k) {
-                if (static_cast<double>(h_zs(k, gj, gi) - z_sfc) > z_clear_top) break;
+                const double z_agl = static_cast<double>(h_zs(k, gj, gi) - z_sfc);
+                if (z_agl > z_clear_top) break;
                 double pi_a = std::max(0.2, static_cast<double>(h_pibar(k, gj, gi)));
                 double p_pa = phys::p0 * std::pow(pi_a, phys::cp / phys::Rd);
                 for (int e = 0; e < ne; ++e) {
@@ -2435,10 +2552,12 @@ bool apply_fused_radar_nudging(const std::string& path,
                     h_bir(e, k, gj, gi) = Real(0.0);
                     h_ni(e, k, gj, gi)  = Real(0.0);
 
-                    double T_k = static_cast<double>(h_thbar(k, gj, gi) + h_thp(e, k, gj, gi)) * pi_a;
-                    Real q_cap = static_cast<Real>(0.85 * calc_qsat_eff(T_k, p_pa));
-                    if (h_qv(e, k, gj, gi) > q_cap) {
-                        h_qv(e, k, gj, gi) = q_cap;
+                    if (z_agl >= 600.0) {
+                        double T_k = static_cast<double>(h_thbar(k, gj, gi) + h_thp(e, k, gj, gi)) * pi_a;
+                        Real q_cap = static_cast<Real>(0.90 * calc_qsat_eff(T_k, p_pa));
+                        if (h_qv(e, k, gj, gi) > q_cap) {
+                            h_qv(e, k, gj, gi) = q_cap;
+                        }
                     }
                 }
             }
@@ -2448,7 +2567,7 @@ bool apply_fused_radar_nudging(const std::string& path,
         std::cout << "[ECHO RadarSpin] Wet echo cells=" << n_wet_cells
                   << ", MRMS-covered cols=" << n_mrms_cov_cols
                   << ", clear-air dried cols=" << n_clear_cols
-                  << " (MRMS clear-air + GOES IR > 260 K)\n";
+                  << " (MRMS clear-air + GOES IR >= T_skin - 12 K, qv cap z_agl >= 600 m)\n";
     }
 
     Kokkos::deep_copy(state.qv, h_qv);
@@ -3001,7 +3120,8 @@ bool ForecastWriter::append_step(double sim_time_s,
 // ============================================================================
 // Warm-Cycling Ensemble Restart Save / Load (for 6-min / hourly cycling)
 // ============================================================================
-bool save_restart_netcdf(const std::string& path, const Grid& grid, const State& state) {
+bool save_restart_netcdf(const std::string& path, const Grid& grid, const State& state,
+                         const ReferenceState* ref) {
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
     std::lock_guard<std::recursive_mutex> lk(netcdf_io_mutex());
     int ncid = -1;
@@ -3036,6 +3156,12 @@ bool save_restart_netcdf(const std::string& path, const Grid& grid, const State&
     int vqr = -1, vnr = -1, vqi = -1, vqir = -1, vbir = -1, vni = -1, vtke = -1, vpr = -1, vpic = -1;
     int vtsoil = -1, vqsoil = -1, vswe = -1, vtice = -1, vtskin = -1, vustar = -1;
     int vswd = -1, vswn = -1, vlwd = -1, vlwn = -1;
+    int vt2m = -1, vq2m = -1, vu10m = -1, vv10m = -1, vpblh = -1;
+    int dref = -1, vref_th = -1, vref_pi = -1;
+    const bool save_ref = (ref != nullptr &&
+                           ref->h_theta_tab_.extent(0) >= 2 &&
+                           ref->h_pi_tab_.extent(0) == ref->h_theta_tab_.extent(0) &&
+                           static_cast<double>(ref->inv_dz_tab_) > 0.0);
     chk(nc_def_var(ncid, "u", NC_FLOAT, 4, du, &vu));
     chk(nc_def_var(ncid, "v", NC_FLOAT, 4, dv, &vv));
     chk(nc_def_var(ncid, "w", NC_FLOAT, 4, dw, &vw));
@@ -3063,6 +3189,19 @@ bool save_restart_netcdf(const std::string& path, const Grid& grid, const State&
     chk(nc_def_var(ncid, "sw_net", NC_FLOAT, 3, d3, &vswn));
     chk(nc_def_var(ncid, "lw_down", NC_FLOAT, 3, d3, &vlwd));
     chk(nc_def_var(ncid, "lw_net", NC_FLOAT, 3, d3, &vlwn));
+    chk(nc_def_var(ncid, "t2m", NC_FLOAT, 3, d3, &vt2m));
+    chk(nc_def_var(ncid, "q2m", NC_FLOAT, 3, d3, &vq2m));
+    chk(nc_def_var(ncid, "u10m", NC_FLOAT, 3, d3, &vu10m));
+    chk(nc_def_var(ncid, "v10m", NC_FLOAT, 3, d3, &vv10m));
+    chk(nc_def_var(ncid, "pblh", NC_FLOAT, 3, d3, &vpblh));
+    if (save_ref) {
+        const size_t n_ref = ref->h_theta_tab_.extent(0);
+        chk(nc_def_dim(ncid, "ref_tab", n_ref, &dref));
+        chk(nc_def_var(ncid, "ref_theta_tab", NC_FLOAT, 1, &dref, &vref_th));
+        chk(nc_def_var(ncid, "ref_pi_tab", NC_FLOAT, 1, &dref, &vref_pi));
+        const double inv_dz_d = static_cast<double>(ref->inv_dz_tab_);
+        chk(nc_put_att_double(ncid, NC_GLOBAL, "ref_inv_dz_tab", NC_DOUBLE, 1, &inv_dz_d));
+    }
     chk(nc_put_att_double(ncid, NC_GLOBAL, "sim_time_s", NC_DOUBLE, 1, &state.sim_time_s));
     chk(nc_enddef(ncid));
 
@@ -3102,19 +3241,36 @@ bool save_restart_netcdf(const std::string& path, const Grid& grid, const State&
     put_v3(vustar, state.sfc.ustar);
     put_v3(vswd, state.sfc.sw_down); put_v3(vswn, state.sfc.sw_net);
     put_v3(vlwd, state.sfc.lw_down); put_v3(vlwn, state.sfc.lw_net);
+    put_v3(vt2m, state.sfc.t2m);     put_v3(vq2m, state.sfc.q2m);
+    put_v3(vu10m, state.sfc.u10m);   put_v3(vv10m, state.sfc.v10m);
+    put_v3(vpblh, state.sfc.pblh);
+    if (save_ref && ok) {
+        const size_t n_ref = ref->h_theta_tab_.extent(0);
+        std::vector<float> b_th(n_ref), b_pi(n_ref);
+        for (size_t k = 0; k < n_ref; ++k) {
+            b_th[k] = static_cast<float>(ref->h_theta_tab_(k));
+            b_pi[k] = static_cast<float>(ref->h_pi_tab_(k));
+        }
+        chk(nc_put_var_float(ncid, vref_th, b_th.data()));
+        chk(nc_put_var_float(ncid, vref_pi, b_pi.data()));
+    }
 
     chk(nc_close(ncid));
     (void)grid;
     return ok;
 #else
-    (void)path; (void)grid; (void)state;
+    (void)path; (void)grid; (void)state; (void)ref;
     return false;
 #endif
 }
 
-bool load_restart_netcdf(const std::string& path, const Grid& grid, State& state) {
+bool load_restart_netcdf(const std::string& path, const Grid& grid, State& state,
+                         const ReferenceState* ref, bool* loaded_sfc_diag) {
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
     bool ok = false;
+    bool got_sfc_diag = false;
+    std::vector<float> old_ref_th, old_ref_pi;
+    double old_inv_dz = 0.0;
     {
         std::lock_guard<std::recursive_mutex> lk(netcdf_io_mutex());
         int ncid = -1;
@@ -3166,16 +3322,90 @@ bool load_restart_netcdf(const std::string& path, const Grid& grid, State& state
         (void)get_v3("sw_net", state.sfc.sw_net);
         (void)get_v3("lw_down", state.sfc.lw_down);
         (void)get_v3("lw_net", state.sfc.lw_net);
+        const bool got_t2m  = get_v3("t2m", state.sfc.t2m);
+        const bool got_q2m  = get_v3("q2m", state.sfc.q2m);
+        const bool got_u10m = get_v3("u10m", state.sfc.u10m);
+        const bool got_v10m = get_v3("v10m", state.sfc.v10m);
+        (void)get_v3("pblh", state.sfc.pblh);
+        got_sfc_diag = (got_t2m && got_q2m && got_u10m && got_v10m);
+
+        if (ok && ref != nullptr) {
+            if (read_var_float_opt(ncid, "ref_theta_tab", old_ref_th) &&
+                read_var_float_opt(ncid, "ref_pi_tab", old_ref_pi)) {
+                get_att_double_opt(ncid, "ref_inv_dz_tab", old_inv_dz);
+            }
+        }
         get_att_double_opt(ncid, "sim_time_s", state.sim_time_s);
         nc_close(ncid);
     }
+    if (loaded_sfc_diag != nullptr) {
+        *loaded_sfc_diag = got_sfc_diag;
+    }
+
+    // Re-reference (theta_p, pi_p) when loading a restart onto a shifted ReferenceState (e.g. L1 hourly cycling)
+    if (ok && ref != nullptr && old_inv_dz > 0.0 &&
+        old_ref_th.size() >= 2 && old_ref_pi.size() == old_ref_th.size()) {
+        const size_t n_old = old_ref_th.size();
+        bool ref_differs = (n_old != ref->h_theta_tab_.extent(0) ||
+                            std::abs(old_inv_dz - static_cast<double>(ref->inv_dz_tab_)) > 1.0e-12);
+        if (!ref_differs) {
+            for (size_t idx = 0; idx < n_old; ++idx) {
+                if (std::abs(static_cast<double>(old_ref_th[idx]) - static_cast<double>(ref->h_theta_tab_(idx))) > 1.0e-6 ||
+                    std::abs(static_cast<double>(old_ref_pi[idx]) - static_cast<double>(ref->h_pi_tab_(idx))) > 1.0e-7) {
+                    ref_differs = true;
+                    break;
+                }
+            }
+        }
+        if (ref_differs) {
+            const int n_tab_old = static_cast<int>(n_old) - 1;
+            const double inv_dz_old = old_inv_dz;
+            auto eval_old = [&](const std::vector<float>& tab, double z) -> double {
+                const double f = z * inv_dz_old;
+                if (f <= 0.0) return static_cast<double>(tab[0]);
+                const int idx = static_cast<int>(f);
+                if (idx >= n_tab_old) return static_cast<double>(tab[static_cast<size_t>(n_tab_old)]);
+                const double frac = f - static_cast<double>(idx);
+                const double v0 = static_cast<double>(tab[static_cast<size_t>(idx)]);
+                const double v1 = static_cast<double>(tab[static_cast<size_t>(idx + 1)]);
+                return v0 + frac * (v1 - v0);
+            };
+
+            auto h_zs    = grid.host_z_s();
+            auto h_thbar = ref->host_theta_bar();
+            auto h_pibar = ref->host_pi_bar();
+            auto h_thp   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.theta_p);
+            auto h_pip   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.pi_p);
+
+            const int ne = state.n_ens;
+            const int nz = state.nz;
+            const int ny = state.ny_tot;
+            const int nx = state.nx_tot;
+            for (int k = 0; k < nz; ++k) {
+                for (int j = 0; j < ny; ++j) {
+                    for (int i = 0; i < nx; ++i) {
+                        const double z = static_cast<double>(h_zs(k, j, i));
+                        const double dth = eval_old(old_ref_th, z) - static_cast<double>(h_thbar(k, j, i));
+                        const double dpi = eval_old(old_ref_pi, z) - static_cast<double>(h_pibar(k, j, i));
+                        for (int e = 0; e < ne; ++e) {
+                            h_thp(e, k, j, i) = static_cast<Real>(static_cast<double>(h_thp(e, k, j, i)) + dth);
+                            h_pip(e, k, j, i) = static_cast<Real>(static_cast<double>(h_pip(e, k, j, i)) + dpi);
+                        }
+                    }
+                }
+            }
+            Kokkos::deep_copy(state.theta_p, h_thp);
+            Kokkos::deep_copy(state.pi_p, h_pip);
+        }
+    }
+
     if (ok) {
         bc::fill_dynamics_halos(state, grid.cfg);
         bc::fill_moisture_halos(state, grid.cfg);
     }
     return ok;
 #else
-    (void)path; (void)grid; (void)state;
+    (void)path; (void)grid; (void)state; (void)ref; (void)loaded_sfc_diag;
     return false;
 #endif
 }
