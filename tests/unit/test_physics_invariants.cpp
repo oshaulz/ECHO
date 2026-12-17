@@ -79,6 +79,7 @@ struct StandalonePBLCol {
     std::vector<echo::Real> thb, pib, rhob, u, v, pip_v;
     std::vector<echo::Real> thp_v, qv_v, qc_v, nc_v, tke_v, km_v, kh_v;
     echo::Real hfx_v = 0.0f, lhfx_v = 0.0f, ustar_v = 0.4f, pblh_v = 500.0f;
+    echo::Real lat_sfc_v = static_cast<echo::Real>(echo::phys::Lv);
 
     echo::Real z_sfc() const { return zw[0]; }
     echo::Real z_s(int k) const { return zs[k]; }
@@ -101,6 +102,7 @@ struct StandalonePBLCol {
     echo::Real hfx() const { return hfx_v; }
     echo::Real lhfx() const { return lhfx_v; }
     echo::Real ustar() const { return ustar_v; }
+    echo::Real latent_sfc() const { return lat_sfc_v; }
     echo::Real& pblh() { return pblh_v; }
 };
 
@@ -229,6 +231,36 @@ void test_pbl_mynn_and_cbl() {
     }
     check(monotonic_no_flip,
           "Implicit surface momentum drag decays smoothly with zero oscillation on thin dz0=10 m, dt=60 s");
+
+    // 2D. Snow/ice surface latent heat flux uses Ls (sublimation/frost) when col.latent_sfc() == Ls
+    {
+        StandalonePBLCol scol = col;
+        scol.qv_v.assign(nz, 0.002f);
+        scol.thp_v.assign(nz, 0.0f);
+        scol.u.assign(nz, 3.0f);
+        scol.tke_v.assign(nz, 0.01f);
+        scol.hfx_v = -10.0f;
+        scol.lhfx_v = -20.0f;
+        scol.ustar_v = 0.15f;
+        scol.lat_sfc_v = static_cast<echo::Real>(echo::phys::Ls);
+
+        double w0_s = 0.0;
+        for (int k = 0; k < nz; ++k) w0_s += scol.rhob[k] * scol.dzs[k] * scol.qv_v[k];
+        const double dt_s = 60.0;
+        echo::turbulence::step_pbl_scalars_and_tke_column(scol, nz, dt_s, 2000.0f, true, true);
+        double w1_s = 0.0;
+        for (int k = 0; k < nz; ++k) w1_s += scol.rhob[k] * scol.dzs[k] * scol.qv_v[k];
+        double dw_actual = w1_s - w0_s;
+        double dw_ls = (static_cast<double>(scol.lhfx_v) / echo::phys::Ls) * dt_s;
+        double dw_lv = (static_cast<double>(scol.lhfx_v) / echo::phys::Lv) * dt_s;
+        double err_ls = std::abs(dw_actual - dw_ls) / std::abs(dw_ls);
+        double err_lv = std::abs(dw_actual - dw_lv) / std::abs(dw_lv);
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  Snow PBL Ls flux parity: dw=" << dw_actual
+                  << " (Ls_err=" << err_ls << ", Lv_err=" << err_lv << ")\n" << std::fixed;
+        check(err_ls < 1.0e-3 && err_lv > 0.05,
+              "Snow-covered PBL divides surface frost/sublimation lhfx by Ls (not Lv)");
+    }
 }
 
 // ============================================================================
@@ -241,6 +273,7 @@ struct StandaloneP3Col {
     std::vector<echo::Real> qi_v, qir_v, bir_v, ni_v;
     std::vector<echo::Real> thb, pib, rhob, dzs;
     echo::Real pr_rain = 0.0f, pr_ice = 0.0f;
+    echo::Real lf_v = 1.0f;
 
     echo::Real& thp(int k) { return thp_v[k]; }
     echo::Real  pip(int k) const { return pip_v[k]; }
@@ -258,7 +291,7 @@ struct StandaloneP3Col {
     echo::Real  pi_bar(int k) const { return pib[k]; }
     echo::Real  rho_bar(int k) const { return rhob[k]; }
     echo::Real  dz_s(int k) const { return dzs[k]; }
-    echo::Real  land_frac() const { return 1.0f; }
+    echo::Real  land_frac() const { return lf_v; }
     void add_precip_rain(echo::Real dmm) { pr_rain += dmm; }
     void add_precip_ice(echo::Real dmm) { pr_ice += dmm; }
 };
@@ -340,26 +373,91 @@ void test_p3_cold_pool_and_sedimentation() {
     check(sed.qr_v[6] > 1.0e-4f && sed.qr_v[5] > 1.0e-5f && rel_cons < 1.0e-5,
           "Empty-cell sedimentation passes rain cleanly through >1 level/step with exact water conservation");
 
-    // 3C. Exponential-PSD rain fallspeed check (vt_m > vt_n >= 0) & Cooper 1.08*qs_i threshold
+    // 3C. Exponential-PSD rain fallspeed check (vt_m > vt_n >= 0) & H3 Cooper 1.15*qs_i threshold
     echo::Real d_r = 0.0f, vtm = 0.0f, vtn = 0.0f;
     echo::microphysics::compute_rain_fallspeed(0.002f, 2.0e4f, 1.2f, d_r, vtm, vtn);
     check(vtm > 4.0f && vtm < 10.0f && vtn >= 0.0f && vtn < vtm,
           "Exponential-PSD analytical rain fallspeed produces physical vt_m > vt_n >= 0");
 
     StandaloneP3Col ice_c = col;
-    ice_c.thb.assign(nz, 255.0f);
+    ice_c.thb.assign(nz, 258.15f);   // -15 C winter air
     ice_c.thp_v.assign(nz, 0.0f);
     ice_c.qc_v.assign(nz, 0.0f);
+    ice_c.nc_v.assign(nz, 0.0f);
     ice_c.qr_v.assign(nz, 0.0f);
+    ice_c.nr_v.assign(nz, 0.0f);
     ice_c.qi_v.assign(nz, 0.0f);
     ice_c.ni_v.assign(nz, 0.0f);
-    echo::Real qs_i_255 = echo::microphysics::qsat_from_es(echo::microphysics::esat_ice(255.0f), 100000.0f);
-    ice_c.qv_v.assign(nz, 0.5f * qs_i_255);
-    ice_c.qv_v[4] = 1.02f * qs_i_255;  // Below 1.08*qs_i threshold -> must NOT nucleate
-    ice_c.qv_v[6] = 1.12f * qs_i_255;  // Above 1.08*qs_i threshold -> MUST nucleate
+    echo::Real qs_i_258 = echo::microphysics::qsat_from_es(echo::microphysics::esat_ice(258.15f), 100000.0f);
+    echo::Real qs_l_258 = echo::microphysics::qsat_from_es(echo::microphysics::esat_liquid(258.15f), 100000.0f);
+    ice_c.qv_v.assign(nz, 0.5f * qs_i_258);
+    ice_c.qv_v[3] = 0.90f * qs_l_258;  // Clear winter air RH_liq=90% (~1.04*qs_i) -> must NOT nucleate!
+    ice_c.qv_v[4] = 1.10f * qs_i_258;  // Below H3 1.15*qs_i threshold -> must NOT nucleate!
+    ice_c.qv_v[6] = 1.18f * qs_i_258;  // Above H3 1.15*qs_i threshold -> MUST nucleate!
+    ice_c.qv_v[8] = 1.02f * qs_i_258;  // Immersion freezing with qc > 0 -> MUST still nucleate!
+    ice_c.qc_v[8] = 2.0e-4f;
+    ice_c.nc_v[8] = 1.0e8f;
     echo::microphysics::step_p3_column(ice_c, nz, 10.0, true, 1.0e8f, 1);
-    check(ice_c.qi_v[4] == 0.0f && ice_c.qi_v[6] > 0.0f,
-          "Cooper ice nucleation respects 1.08*qs_i supersaturation threshold when qc=0");
+    check(ice_c.qi_v[3] == 0.0f && ice_c.qi_v[4] == 0.0f &&
+              ice_c.qi_v[6] > 0.0f && ice_c.ni_v[6] > 0.0f && ice_c.qi_v[8] > 0.0f,
+          "H3 Cooper ice nucleation respects 1.15*qs_i (zero false ice at -15C RH_liq=90%) while keeping immersion freezing");
+
+    // 3D. Twomey CCN activation (p3_nc0 = 1e8 default) & KK2000 warm-rain autoconversion parity (marine vs land)
+    {
+        auto run_ccn = [&](echo::Real land_f, echo::Real w_up) {
+            StandaloneP3Col cc = col;
+            cc.lf_v = land_f;
+            cc.thb.assign(nz, 288.0f);
+            cc.pib.assign(nz, 1.0f);
+            cc.rhob.assign(nz, 1.18f);
+            cc.w_v.assign(nz + 1, w_up);
+            echo::Real qsl = echo::microphysics::qsat_from_es(echo::microphysics::esat_liquid(288.0f), 100000.0f);
+            cc.qv_v.assign(nz, qsl);
+            cc.qc_v.assign(nz, 0.0f);
+            cc.nc_v.assign(nz, 0.0f);
+            cc.qr_v.assign(nz, 0.0f);
+            cc.nr_v.assign(nz, 0.0f);
+            cc.qc_v[4] = 3.0e-4f;
+            cc.nc_v[4] = 0.0f;  // Force Twomey activation on step
+            echo::microphysics::step_p3_column(cc, nz, 60.0, false, 1.0e8f, 1);
+            double nc_cm3 = static_cast<double>(cc.nc_v[4] * cc.rhob[4]) * 1.0e-6;
+            double auto_frac = static_cast<double>(cc.qr_v[4]) /
+                               std::max(1.0e-9, static_cast<double>(cc.qc_v[4] + cc.qr_v[4]));
+            return std::make_pair(nc_cm3, auto_frac);
+        };
+        auto [nc_mar, auto_mar] = run_ccn(0.0f, 0.3f);
+        auto [nc_lnd, auto_lnd] = run_ccn(1.0f, 0.5f);
+        std::cout << std::fixed << std::setprecision(1)
+                  << "  Twomey CCN (nc0=1e8): marine nc=" << nc_mar << " cm^-3 (auto=" << auto_mar * 100.0
+                  << "%), land nc=" << nc_lnd << " cm^-3 (auto=" << auto_lnd * 100.0 << "%)\n";
+        check(nc_mar >= 45.0 && nc_mar <= 120.0 && auto_mar < 0.10 &&
+                  nc_lnd >= 160.0 && nc_lnd <= 380.0 && nc_lnd > 2.5 * nc_mar,
+              "Twomey CCN at nc0=1e8 yields realistic marine/land nc & non-runaway KK2000 autoconversion");
+    }
+
+    // 3E. Bottom-level sedimentation CFL safety: rain falling from thick k=1 (400 m) into thin empty k=0 (42 m)
+    {
+        StandaloneP3Col bs = sed;
+        bs.dzs.assign(nz, 400.0f);
+        bs.dzs[0] = 42.0f;
+        bs.qr_v.assign(nz, 0.0f);
+        bs.nr_v.assign(nz, 0.0f);
+        bs.pr_rain = 0.0f;
+        bs.qr_v[1] = 0.002f;
+        bs.nr_v[1] = 1.0e4f;
+        double bw0 = 0.0;
+        for (int k = 0; k < nz; ++k) bw0 += bs.rhob[k] * bs.dzs[k] * (bs.qv_v[k] + bs.qr_v[k]);
+        echo::microphysics::step_p3_column(bs, nz, 60.0, false, 1.0e8f, 1);
+        double bw1 = bs.pr_rain;
+        bool b_ok = std::isfinite(bs.pr_rain) && bs.pr_rain >= 0.0f;
+        for (int k = 0; k < nz; ++k) {
+            bw1 += bs.rhob[k] * bs.dzs[k] * (bs.qv_v[k] + bs.qr_v[k]);
+            if (!std::isfinite(bs.qr_v[k]) || bs.qr_v[k] < 0.0f) b_ok = false;
+        }
+        double b_err = std::abs(bw1 - bw0) / std::max(1.0e-12, bw0);
+        check(b_ok && b_err < 1.0e-5 && (bs.qr_v[0] > 0.0f || bs.pr_rain > 0.0f),
+              "Thick-to-thin k=1->k=0 sedimentation conserves water cleanly (<1e-5) with zero negativity");
+    }
 }
 
 // ============================================================================
@@ -479,30 +577,31 @@ void test_surface_pi1_and_live_lw() {
     std::cout << "\n[Test 6] Surface hfx pi1 Scaling, Live lw_net, & Snow Accumulation\n";
 
     // Dry air (qv=0, beta=0) with identical (th_sfc - th1) at pi1 = 1.0 vs pi1 = 0.85 -> hfx ratio == 0.85!
+    const float dpi_sfc = static_cast<float>((echo::phys::g / (echo::phys::cp * 290.0)) * 20.0);
     auto tf1 = echo::surface::compute_most_tile(
         20.0f, 8.0f, 290.0f, 290.0f, 0.0f, 1.0f, 100000.0f, 1.00f,
-        295.0f * 1.00f, 0.1f, 0.01f, 0.0f, false);
+        295.0f * (1.00f + dpi_sfc), 0.1f, 0.01f, 0.0f, false);
     auto tf2 = echo::surface::compute_most_tile(
         20.0f, 8.0f, 290.0f, 290.0f, 0.0f, 1.0f, 100000.0f, 0.85f,
-        295.0f * 0.85f, 0.1f, 0.01f, 0.0f, false);
+        295.0f * (0.85f + dpi_sfc), 0.1f, 0.01f, 0.0f, false);
     double hfx_ratio = static_cast<double>(tf2.hfx) / static_cast<double>(tf1.hfx);
     std::cout << std::fixed << std::setprecision(4)
               << "  hfx(pi=0.85) / hfx(pi=1.00) = " << hfx_ratio << " (exact = 0.8500)\n";
     check(std::abs(hfx_ratio - 0.85) < 1.0e-4,
           "Surface sensible heat flux hfx includes exact pi1 scaling");
 
-    // Live lw_net recomputed from cached lw_down and updated T_skin every step
+    // Live lw_net recomputed from cached lw_down and updated T_skin every step (Kirchhoff's Law)
     StandaloneSurfaceCol scol;
     scol.lwn_v = 999.0f;  // Stale cached value that must be overwritten!
     scol.lwd_v = 310.0f;
     scol.tsoil[0] = 300.0f;
     echo::surface::step_surface_column(scol, 10.0, 2.5f);
-    double expected_lw = 310.0 - 0.96 * 5.670374419e-8 * std::pow(static_cast<double>(scol.tskin_v), 4.0);
+    double expected_lw = 0.96 * (310.0 - 5.670374419e-8 * std::pow(static_cast<double>(scol.tskin_v), 4.0));
     std::cout << std::setprecision(2)
               << "  Live lw_net = " << scol.lwn_v << " W/m^2 (expected " << expected_lw
               << " W/m^2), snow_swe = " << scol.swe_v << " mm\n";
     check(std::abs(static_cast<double>(scol.lwn_v) - expected_lw) < 0.05 && scol.swe_v >= 0.0f,
-          "Surface step updates lw_net live from lw_down - em*sigma*T_skin^4");
+          "Surface step updates lw_net live from em*(lw_down - sigma*T_skin^4)");
 }
 
 // ============================================================================
@@ -823,6 +922,554 @@ void test_mount_logan_k0_p3_and_surface_stress() {
     }
 }
 
+// ============================================================================
+// 9. Clear-Sky LW Radiation Calibration (McClatchey) & Coupled Nocturnal/Diurnal Column Suite
+// ============================================================================
+struct CoupledDiurnalCol {
+    int nz = 60;
+    std::vector<echo::Real> zs, zw, dzs, dzw;
+    std::vector<echo::Real> thb, pib, rhob;
+    std::vector<echo::Real> u, v, thp_v, pip_v, qv_v, qc_v, nc_v;
+    std::vector<echo::Real> qi_v, qir_v, bir_v, ni_v;
+    std::vector<echo::Real> tke_v, km_v, rad_v;
+
+    echo::Real lat_v = 50.0f, lon_v = -100.0f;
+    echo::Real lm_v = 1.0f, z0l_v = 0.05f, alb_v = 0.70f, eml_v = 0.96f;
+    echo::Real sa_v = 0.35f, qs0_v = 0.25f, sst_v = 273.15f, ice_v = 0.0f;
+    echo::Real slx_v = 0.0f, sly_v = 0.0f, svf_v = 1.0f;
+    echo::Real swd_v = 0.0f, swn_v = 0.0f, lwd_v = 200.0f, lwn_v = -80.0f;
+    echo::Real tsoil[4] = {268.0f, 270.0f, 272.0f, 273.0f};
+    echo::Real swe_v = 60.0f, tice_v = 268.0f, tskin_v = 268.0f;
+    echo::Real hfx_v = 0.0f, lhfx_v = 0.0f, us_v = 0.2f, tx_v = 0.0f, ty_v = 0.0f;
+    echo::Real pblh_v = 200.0f, t2_v = 268.0f, q2_v = 0.0015f, u10_v = 3.0f, v10_v = 0.0f;
+
+    // Radiation accessor methods
+    echo::Real lat_deg() const     { return lat_v; }
+    echo::Real lon_deg() const     { return lon_v; }
+    echo::Real land_mask() const   { return lm_v; }
+    echo::Real ice_frac() const    { return ice_v; }
+    echo::Real albedo_land() const { return alb_v; }
+    echo::Real emiss_land() const  { return eml_v; }
+    echo::Real slope_x() const     { return slx_v; }
+    echo::Real slope_y() const     { return sly_v; }
+    echo::Real sky_view() const    { return svf_v; }
+    echo::Real snow_swe() const    { return swe_v; }
+    echo::Real t_skin() const      { return tskin_v; }
+    echo::Real th_bar(int k) const  { return thb[k]; }
+    echo::Real pi_bar(int k) const  { return pib[k]; }
+    echo::Real rho_bar(int k) const { return rhob[k]; }
+    echo::Real dz_s(int k) const    { return dzs[k]; }
+    echo::Real thp(int k) const { return thp_v[k]; }
+    echo::Real pip(int k) const { return pip_v[k]; }
+    echo::Real qv(int k) const  { return qv_v[k]; }
+    echo::Real qc(int k) const  { return qc_v[k]; }
+    echo::Real nc(int k) const  { return nc_v[k]; }
+    echo::Real qi(int k) const  { return qi_v[k]; }
+    echo::Real qir(int k) const { return qir_v[k]; }
+    echo::Real bir(int k) const { return bir_v[k]; }
+    echo::Real ni(int k) const  { return ni_v[k]; }
+    echo::Real tke(int k) const { return tke_v[k]; }
+    void set_sfc_fluxes(echo::Real sw_dn, echo::Real sw_net, echo::Real lw_dn, echo::Real lw_net) {
+        swd_v = sw_dn; swn_v = sw_net; lwd_v = lw_dn; lwn_v = lw_net;
+    }
+    void set_rad_tend(int k, echo::Real dth_dt) { rad_v[k] = dth_dt; }
+
+    // Surface accessor methods
+    echo::Real dz0() const  { return dzs[0]; }
+    echo::Real u1() const   { return u[0]; }
+    echo::Real v1() const   { return v[0]; }
+    echo::Real pi1() const  { return pib[0] + pip_v[0]; }
+    echo::Real rho1() const { return rhob[0]; }
+    echo::Real th1() const  { return thb[0] + thp_v[0]; }
+    echo::Real qv1() const  { return qv_v[0]; }
+    echo::Real z0_land() const    { return z0l_v; }
+    echo::Real soil_avail() const { return sa_v; }
+    echo::Real q_soil0() const    { return qs0_v; }
+    echo::Real sst() const        { return sst_v; }
+    echo::Real sw_net() const     { return swn_v; }
+    echo::Real lw_down() const    { return lwd_v; }
+    echo::Real& lw_net()          { return lwn_v; }
+    echo::Real& t_soil(int l)     { return tsoil[l]; }
+    echo::Real& snow_swe()        { return swe_v; }
+    echo::Real& t_ice()           { return tice_v; }
+    echo::Real& t_skin()          { return tskin_v; }
+    echo::Real& hfx()             { return hfx_v; }
+    echo::Real& lhfx()            { return lhfx_v; }
+    echo::Real& ustar()           { return us_v; }
+    echo::Real& taux()            { return tx_v; }
+    echo::Real& tauy()            { return ty_v; }
+    echo::Real& t2m()             { return t2_v; }
+    echo::Real& q2m()             { return q2_v; }
+    echo::Real& u10m()            { return u10_v; }
+    echo::Real& v10m()            { return v10_v; }
+
+    // PBL accessor methods
+    echo::Real z_sfc() const       { return zw[0]; }
+    echo::Real z_s(int k) const    { return zs[k]; }
+    echo::Real z_w(int kh) const   { return zw[kh]; }
+    echo::Real dz_w(int kh) const  { return dzw[kh]; }
+    echo::Real u_col(int k) const  { return u[k]; }
+    echo::Real v_col(int k) const  { return v[k]; }
+    echo::Real rad_tend(int k) const { return rad_v[k]; }
+    echo::Real& thp(int k) { return thp_v[k]; }
+    echo::Real& qv(int k)  { return qv_v[k]; }
+    echo::Real& qc(int k)  { return qc_v[k]; }
+    echo::Real& nc(int k)  { return nc_v[k]; }
+    echo::Real& tke(int k) { return tke_v[k]; }
+    echo::Real& km(int k)  { return km_v[k]; }
+    echo::Real hfx() const   { return hfx_v; }
+    echo::Real lhfx() const  { return lhfx_v; }
+    echo::Real ustar() const { return us_v; }
+    echo::Real& pblh()       { return pblh_v; }
+
+    double T_at(int k) const {
+        return static_cast<double>(thb[k] + thp_v[k]) * static_cast<double>(pib[k] + pip_v[k]);
+    }
+    double T_interp(double z_m) const {
+        if (z_m <= zs[0]) return T_at(0);
+        for (int k = 1; k < nz; ++k) {
+            if (zs[k] >= z_m) {
+                double f = (z_m - zs[k - 1]) / std::max(1.0e-6, static_cast<double>(zs[k] - zs[k - 1]));
+                return (1.0 - f) * T_at(k - 1) + f * T_at(k);
+            }
+        }
+        return T_at(nz - 1);
+    }
+};
+
+struct DiurnalMomCol {
+    const std::vector<echo::Real>& rhob;
+    const std::vector<echo::Real>& km_v;
+    const std::vector<echo::Real>& dzs;
+    const std::vector<echo::Real>& dzw;
+    std::vector<echo::Real>& v_arr;
+
+    echo::SolverReal rho(int k) const  { return static_cast<echo::SolverReal>(rhob[k]); }
+    echo::SolverReal km(int k) const   { return static_cast<echo::SolverReal>(km_v[k]); }
+    echo::SolverReal dz_s(int k) const { return static_cast<echo::SolverReal>(dzs[k]); }
+    echo::SolverReal dz_w(int k) const { return static_cast<echo::SolverReal>(dzw[k]); }
+    echo::Real& vel(int k)             { return v_arr[k]; }
+};
+
+void init_stretched_60_metrics(CoupledDiurnalCol& col, const echo::Grid& g60) {
+    const int nz = g60.cfg.nz;
+    const int ng = g60.cfg.ng;
+    auto h_zs  = g60.host_z_s();
+    auto h_zw  = g60.host_z_w();
+    auto h_dzs = g60.host_dz_s();
+    auto h_dzw = g60.host_dz_w();
+    col.nz = nz;
+    col.zs.resize(nz); col.dzs.resize(nz);
+    col.zw.resize(nz + 1); col.dzw.resize(nz + 1);
+    for (int k = 0; k < nz; ++k) {
+        col.zs[k]  = h_zs(k, ng, ng);
+        col.dzs[k] = h_dzs(k, ng, ng);
+    }
+    for (int k = 0; k <= nz; ++k) {
+        col.zw[k]  = h_zw(k, ng, ng);
+        col.dzw[k] = h_dzw(k, ng, ng);
+    }
+    col.thb.assign(nz, 280.0f);
+    col.pib.assign(nz, 1.0f);
+    col.rhob.assign(nz, 1.2f);
+    col.u.assign(nz, 0.0f);
+    col.v.assign(nz, 0.0f);
+    col.thp_v.assign(nz, 0.0f);
+    col.pip_v.assign(nz, 0.0f);
+    col.qv_v.assign(nz, 0.0f);
+    col.qc_v.assign(nz, 0.0f);
+    col.nc_v.assign(nz, 0.0f);
+    col.qi_v.assign(nz, 0.0f);
+    col.qir_v.assign(nz, 0.0f);
+    col.bir_v.assign(nz, 0.0f);
+    col.ni_v.assign(nz, 0.0f);
+    col.tke_v.assign(nz, 0.05f);
+    col.km_v.assign(nz, 0.5f);
+    col.rad_v.assign(nz, 0.0f);
+}
+
+void init_mcclatchey_col(CoupledDiurnalCol& col, const echo::Grid& g60,
+                         const std::vector<double>& z_km,
+                         const std::vector<double>& p_hpa,
+                         const std::vector<double>& t_k,
+                         const std::vector<double>& rhov_gm3) {
+    init_stretched_60_metrics(col, g60);
+    const int ntab = static_cast<int>(z_km.size());
+    auto interp_lin = [&](double zk, const std::vector<double>& y) {
+        if (zk <= z_km.front()) return y.front();
+        if (zk >= z_km.back())  return y.back();
+        for (int i = 1; i < ntab; ++i) {
+            if (z_km[i] >= zk) {
+                double f = (zk - z_km[i - 1]) / (z_km[i] - z_km[i - 1]);
+                return (1.0 - f) * y[i - 1] + f * y[i];
+            }
+        }
+        return y.back();
+    };
+    auto interp_log = [&](double zk, const std::vector<double>& y) {
+        if (zk <= z_km.front()) return y.front();
+        if (zk >= z_km.back())  return y.back();
+        for (int i = 1; i < ntab; ++i) {
+            if (z_km[i] >= zk) {
+                double f = (zk - z_km[i - 1]) / (z_km[i] - z_km[i - 1]);
+                return std::exp((1.0 - f) * std::log(std::max(1.0e-12, y[i - 1])) +
+                                f * std::log(std::max(1.0e-12, y[i])));
+            }
+        }
+        return y.back();
+    };
+    const double rd_cp = echo::phys::Rd / echo::phys::cp;
+    for (int k = 0; k < col.nz; ++k) {
+        double zk   = static_cast<double>(col.zs[k]) * 1.0e-3;
+        double pk   = interp_log(zk, p_hpa) * 100.0;
+        double tk   = interp_lin(zk, t_k);
+        double rv_g = interp_log(zk, rhov_gm3);
+        double pik  = std::pow(pk / echo::phys::p0, rd_cp);
+        double rhok = pk / (echo::phys::Rd * tk);
+        double qvk  = std::max(0.0, (rv_g * 1.0e-3) / rhok);
+        col.pib[k]  = static_cast<echo::Real>(pik);
+        col.thb[k]  = static_cast<echo::Real>(tk / pik);
+        col.rhob[k] = static_cast<echo::Real>(rhok);
+        col.qv_v[k] = static_cast<echo::Real>(qvk);
+        col.tke_v[k] = 0.01f;
+    }
+    col.lm_v = 1.0f;
+    col.swe_v = 0.0f;
+    col.eml_v = 1.0f;  // Blackbody surface for exact ICRCCM LW_dn / OLR reference
+    col.tskin_v = static_cast<echo::Real>(t_k.front());
+    col.lat_v = 50.0f;
+    col.lon_v = -100.0f;
+}
+
+double compute_olr_from_col(const CoupledDiurnalCol& col) {
+    // At night (SW = 0): F_net[k+1] - F_net[k] = rho*dz*cp*pi*dth_dt, F_net[0] = lw_net, F_net[nz] = -OLR
+    double sum_df = 0.0;
+    for (int k = 0; k < col.nz; ++k) {
+        double pik = static_cast<double>(col.pib[k] + col.pip_v[k]);
+        sum_df += static_cast<double>(col.rhob[k]) * static_cast<double>(col.dzs[k]) *
+                  echo::phys::cp * pik * static_cast<double>(col.rad_v[k]);
+    }
+    return -(static_cast<double>(col.lwn_v) + sum_df);
+}
+
+void init_winter_sounding(CoupledDiurnalCol& col, const echo::Grid& g60,
+                          double t_sfc, double rh_sfc, double u_geo,
+                          double lat_deg, double lon_deg,
+                          double swe_mm, double z0_m, double alb, double emiss,
+                          double soil_avail, double q_soil0,
+                          const double t_soil_init[4]) {
+    init_stretched_60_metrics(col, g60);
+    col.lat_v = static_cast<echo::Real>(lat_deg);
+    col.lon_v = static_cast<echo::Real>(lon_deg);
+    col.lm_v  = 1.0f;
+    col.swe_v = static_cast<echo::Real>(swe_mm);
+    col.z0l_v = static_cast<echo::Real>(z0_m);
+    col.alb_v = static_cast<echo::Real>(alb);
+    col.eml_v = static_cast<echo::Real>(emiss);
+    col.sa_v  = static_cast<echo::Real>(soil_avail);
+    col.qs0_v = static_cast<echo::Real>(q_soil0);
+    col.tskin_v = static_cast<echo::Real>(t_sfc);
+    for (int l = 0; l < 4; ++l) col.tsoil[l] = static_cast<echo::Real>(t_soil_init[l]);
+
+    // Hydrostatic integration from p_sfc = 101325 Pa with realistic winter lapse & tropopause at 10.5 km
+    const double rd_cp = echo::phys::Rd / echo::phys::cp;
+    const double pi_sfc = std::pow(101325.0 / echo::phys::p0, rd_cp);
+    double pi_cur = pi_sfc;
+    double z_prev = 0.0;
+    for (int k = 0; k < col.nz; ++k) {
+        double z = static_cast<double>(col.zs[k]);
+        double th_k = 0.0;
+        if (z <= 2000.0) {
+            th_k = (t_sfc / pi_sfc) + 0.0035 * z;
+        } else if (z <= 10500.0) {
+            th_k = (t_sfc / pi_sfc) + 7.0 + 0.0045 * (z - 2000.0);
+        } else {
+            // Isothermal stratosphere above 10.5 km
+            double th_trop = (t_sfc / pi_sfc) + 7.0 + 0.0045 * 8500.0;
+            th_k = th_trop * std::exp((echo::phys::g / (echo::phys::cp * 218.0)) * (z - 10500.0));
+        }
+        double dz_step = z - z_prev;
+        // Two-step hydrostatic Exner update
+        double pi_mid = std::max(0.15, pi_cur - (echo::phys::g / (echo::phys::cp * th_k)) * dz_step);
+        double tk = std::max(210.0, th_k * pi_mid);
+        double pk = echo::phys::p0 * std::pow(pi_mid, 1.0 / rd_cp);
+        double rh_k = (z <= 10500.0) ? (rh_sfc * std::exp(-z / 6500.0)) : 0.02;
+        double qs_k = static_cast<double>(echo::radiation::qsat_liquid(static_cast<echo::Real>(tk),
+                                                                       static_cast<echo::Real>(pk)));
+        double qv_k = std::max(3.0e-6, rh_k * qs_k);
+        double thv_k = th_k * (1.0 + echo::phys::rv_rd_m1 * qv_k);
+        pi_cur = std::max(0.15, pi_cur - (echo::phys::g / (echo::phys::cp * thv_k)) * dz_step);
+        pk = echo::phys::p0 * std::pow(pi_cur, 1.0 / rd_cp);
+        tk = th_k * pi_cur;
+        double rhok = pk / (echo::phys::Rd * tk * (1.0 + echo::phys::rv_rd_m1 * qv_k));
+
+        col.thb[k]  = static_cast<echo::Real>(th_k);
+        col.pib[k]  = static_cast<echo::Real>(pi_cur);
+        col.rhob[k] = static_cast<echo::Real>(rhok);
+        col.qv_v[k] = static_cast<echo::Real>(qv_k);
+        col.u[k]    = static_cast<echo::Real>(u_geo);
+        col.v[k]    = 0.0f;
+        col.tke_v[k] = 0.05f;
+        z_prev = z;
+    }
+    col.t2_v = static_cast<echo::Real>(t_sfc);
+    col.q2_v = col.qv_v[0];
+    col.u10_v = static_cast<echo::Real>(0.8 * u_geo);
+    col.v10_v = 0.0f;
+}
+
+struct DiurnalRunStats {
+    double tskin_0 = 0.0, tskin_end = 0.0, tskin_min = 1e9, tskin_max = -1e9;
+    double t2m_0 = 0.0, t2m_end = 0.0, t2m_min = 1e9, t2m_max = -1e9, t2m_midday_max = -1e9;
+    double tk0_end = 0.0, t150_end = 0.0;
+    double lwd_0 = 0.0, lwd_end = 0.0, lwn_0 = 0.0, lwn_end = 0.0;
+    double swd_max = 0.0;
+    double hfx_end = 0.0, kh0_end = 0.0, pblh_end = 0.0, u10_end = 0.0;
+    double max_step_dtskin = 0.0;
+    double max_t2m_bound_err = 0.0;
+    bool all_finite = true;
+};
+
+DiurnalRunStats run_coupled_column(CoupledDiurnalCol& col, int doy, double utc_start_s,
+                                   int n_hours, double u_geo, const std::string& label,
+                                   bool keep_cloud_fixed = false) {
+    const double dt = 60.0;
+    const int n_steps = n_hours * 60;
+    const double f_cor = 1.0e-4;  // Mid-latitude Coriolis [s^-1]
+    std::vector<echo::Real> qc_fixed = col.qc_v;
+
+    // Initial radiation & surface diagnostics at t = 0
+    echo::radiation::compute_radiation_column(col, col.nz, doy, utc_start_s, true, true);
+    echo::surface::refresh_u10m_v10m_column(col);
+
+    DiurnalRunStats st;
+    st.tskin_0 = col.tskin_v;
+    st.t2m_0   = col.t2_v;
+    st.lwd_0   = col.lwd_v;
+    st.lwn_0   = col.lwn_v;
+
+    std::cout << "  --- " << label << " ---\n";
+    std::cout << std::fixed << std::setprecision(2)
+              << "    t= 0h: Tskin=" << col.tskin_v << " T2m=" << col.t2_v
+              << " Tk0=" << col.T_at(0) << " T150=" << col.T_interp(150.0)
+              << " LWdn=" << col.lwd_v << " LWnet=" << col.lwn_v
+              << " SWdn=" << col.swd_v << "\n";
+
+    echo::Real prev_tskin = col.tskin_v;
+    for (int step = 1; step <= n_steps; ++step) {
+        double sim_t = (step - 1) * dt;
+        if ((step - 1) % 5 == 0) {  // rad_dt = 300 s
+            echo::radiation::compute_radiation_column(col, col.nz, doy, utc_start_s + sim_t, true, true);
+            st.swd_max = std::max(st.swd_max, static_cast<double>(col.swd_v));
+        }
+
+        echo::surface::step_surface_column(col, dt, 0.0f);
+        echo::turbulence::step_pbl_scalars_and_tke_column(col, col.nz, dt, 2000.0f, true, true);
+
+        // Implicit momentum diffusion + scalar surface drag conductance (mirrors pbl_tke.cpp)
+        double spd0 = std::hypot(static_cast<double>(col.u[0]), static_cast<double>(col.v[0]));
+        double tmag = std::hypot(static_cast<double>(col.tx_v), static_cast<double>(col.ty_v));
+        double c_drag = (spd0 > 0.05) ? (tmag / spd0) : 0.0;
+        DiurnalMomCol ucol{col.rhob, col.km_v, col.dzs, col.dzw, col.u};
+        DiurnalMomCol vcol{col.rhob, col.km_v, col.dzs, col.dzw, col.v};
+        echo::turbulence::step_pbl_momentum_column(ucol, col.nz, dt, 0.0, c_drag);
+        echo::turbulence::step_pbl_momentum_column(vcol, col.nz, dt, 0.0, c_drag);
+
+        // Exact inertial-oscillation rotation around geostrophic wind (u_geo, 0) + radiative heating
+        const double ang = f_cor * dt;
+        const double ca = std::cos(ang), sa = std::sin(ang);
+        for (int k = 0; k < col.nz; ++k) {
+            double du = static_cast<double>(col.u[k]) - u_geo;
+            double dv = static_cast<double>(col.v[k]);
+            col.u[k] = static_cast<echo::Real>(u_geo + ca * du + sa * dv);
+            col.v[k] = static_cast<echo::Real>(-sa * du + ca * dv);
+            col.thp_v[k] += static_cast<echo::Real>(static_cast<double>(col.rad_v[k]) * dt);
+            if (keep_cloud_fixed) col.qc_v[k] = qc_fixed[k];
+        }
+
+        echo::surface::refresh_u10m_v10m_column(col);
+
+        if (!std::isfinite(col.tskin_v) || !std::isfinite(col.t2_v) || !std::isfinite(col.thp_v[0])) {
+            st.all_finite = false;
+        }
+        if (step > 60) {
+            st.max_step_dtskin = std::max(st.max_step_dtskin,
+                                          std::abs(static_cast<double>(col.tskin_v - prev_tskin)));
+        }
+        prev_tskin = col.tskin_v;
+        st.tskin_min = std::min(st.tskin_min, static_cast<double>(col.tskin_v));
+        st.tskin_max = std::max(st.tskin_max, static_cast<double>(col.tskin_v));
+        st.t2m_min   = std::min(st.t2m_min, static_cast<double>(col.t2_v));
+        st.t2m_max   = std::max(st.t2m_max, static_cast<double>(col.t2_v));
+        if (step >= 240 && step <= 720) {  // Hours 4..12 (daytime solar peak)
+            st.t2m_midday_max = std::max(st.t2m_midday_max, static_cast<double>(col.t2_v));
+        }
+
+        double tk0 = col.T_at(0);
+        double lo_b = std::min(static_cast<double>(col.tskin_v), tk0) - 0.5;
+        double hi_b = std::max(static_cast<double>(col.tskin_v), tk0) + 0.5;
+        if (col.t2_v < lo_b) st.max_t2m_bound_err = std::max(st.max_t2m_bound_err, lo_b - col.t2_v);
+        if (col.t2_v > hi_b) st.max_t2m_bound_err = std::max(st.max_t2m_bound_err, col.t2_v - hi_b);
+
+        if (step % 180 == 0) {
+            int hr = step / 60;
+            std::cout << "    t=" << std::setw(2) << hr << "h: Tskin=" << col.tskin_v
+                      << " T2m=" << col.t2_v << " Tk0=" << tk0
+                      << " T150=" << col.T_interp(150.0)
+                      << " LWdn=" << col.lwd_v << " LWnet=" << col.lwn_v
+                      << " HFX=" << col.hfx_v << " Km0=" << col.km_v[0]
+                      << " U10=" << std::hypot(col.u10_v, col.v10_v) << "\n";
+        }
+    }
+
+    st.tskin_end = col.tskin_v;
+    st.t2m_end   = col.t2_v;
+    st.tk0_end   = col.T_at(0);
+    st.t150_end  = col.T_interp(150.0);
+    st.lwd_end   = col.lwd_v;
+    st.lwn_end   = col.lwn_v;
+    st.hfx_end   = col.hfx_v;
+    st.kh0_end   = col.km_v[0];
+    st.pblh_end  = col.pblh_v;
+    st.u10_end   = std::hypot(static_cast<double>(col.u10_v), static_cast<double>(col.v10_v));
+    return st;
+}
+
+void test_nocturnal_diurnal_column_physics() {
+    std::cout << "\n[Test 9] McClatchey Clear-Sky LW Calibration & Coupled Nocturnal/Diurnal Column Suite\n";
+
+    // Build exact operational 60-level stretched vertical grid (z_top = 32 km, dz_stretch = 2.2)
+    echo::GridConfig gcfg;
+    gcfg.nx = 2; gcfg.ny = 2; gcfg.nz = 60;
+    gcfg.dx = 2000.0; gcfg.dy = 2000.0;
+    gcfg.z_top = 32000.0; gcfg.dz_stretch = 2.2;
+    echo::Grid g60(gcfg);
+
+    // -------------------------------------------------------------------------
+    // 9A. McClatchey Standard Atmospheres (SAW, MLW, MLS) Clear-Sky LW_dn & OLR
+    // -------------------------------------------------------------------------
+    const std::vector<double> z_tab = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 20, 25, 30, 35};
+    const std::vector<double> p_saw = {1013, 887.8, 777.5, 679.8, 593.2, 515.8, 446.7, 385.3, 330.8, 282.9, 241.8, 206.7, 176.6, 151.0, 110.3, 50.8, 23.4, 10.9, 5.18};
+    const std::vector<double> t_saw = {257.2, 259.1, 255.9, 252.7, 247.7, 240.9, 234.1, 227.3, 220.6, 217.2, 217.2, 217.2, 217.2, 217.2, 217.2, 214.1, 211.0, 216.0, 222.3};
+    const std::vector<double> q_saw = {1.2, 1.2, 0.94, 0.68, 0.41, 0.20, 0.098, 0.054, 0.011, 0.0084, 0.0055, 0.0036, 0.0024, 0.0016, 0.0007, 0.00017, 0.00009, 0.00005, 0.00002};
+
+    const std::vector<double> p_mlw = {1018, 897.3, 789.7, 693.8, 608.1, 531.3, 462.7, 401.6, 347.3, 299.2, 256.8, 219.9, 188.2, 161.0, 117.8, 55.2, 25.9, 12.2, 5.83};
+    const std::vector<double> t_mlw = {272.2, 268.7, 265.2, 261.7, 255.7, 249.7, 243.7, 237.7, 231.7, 225.7, 219.7, 219.2, 218.7, 218.2, 217.2, 215.2, 215.2, 217.4, 227.8};
+    const std::vector<double> q_mlw = {3.5, 2.5, 1.8, 1.2, 0.66, 0.38, 0.21, 0.085, 0.035, 0.016, 0.0075, 0.0069, 0.0060, 0.0018, 0.0010, 0.00025, 0.00013, 0.00006, 0.00003};
+
+    const std::vector<double> p_mls = {1013, 902.0, 802.0, 710.0, 628.0, 554.0, 487.0, 426.0, 372.0, 324.0, 281.0, 243.0, 209.0, 179.0, 132.0, 61.9, 29.0, 13.7, 6.65};
+    const std::vector<double> t_mls = {294.2, 289.7, 285.2, 279.2, 273.2, 267.2, 261.2, 254.7, 248.2, 241.7, 235.3, 228.8, 222.3, 215.7, 215.7, 219.2, 225.1, 233.7, 245.2};
+    const std::vector<double> q_mls = {14.0, 9.3, 5.9, 3.3, 1.9, 1.0, 0.61, 0.37, 0.21, 0.12, 0.064, 0.022, 0.006, 0.0018, 0.0010, 0.00026, 0.00013, 0.00006, 0.00003};
+
+    auto eval_mcclatchey = [&](const char* name, const std::vector<double>& pp,
+                               const std::vector<double>& tt, const std::vector<double>& qq,
+                               double ref_lwdn, double ref_olr) -> std::pair<double, double> {
+        CoupledDiurnalCol c;
+        init_mcclatchey_col(c, g60, z_tab, pp, tt, qq);
+        echo::radiation::compute_radiation_column(c, c.nz, 349, 6.0 * 3600.0, true, true);
+        double lwd = static_cast<double>(c.lwd_v);
+        double olr = compute_olr_from_col(c);
+        std::cout << std::fixed << std::setprecision(1)
+                  << "  McClatchey " << name << ": LW_dn=" << lwd << " W/m^2 (ref " << ref_lwdn
+                  << ", err=" << std::showpos << (lwd - ref_lwdn) << std::noshowpos
+                  << "), OLR=" << olr << " W/m^2 (ref " << ref_olr
+                  << ", err=" << std::showpos << (olr - ref_olr) << std::noshowpos << ")\n";
+        return {lwd, olr};
+    };
+    auto [lwd_saw, olr_saw] = eval_mcclatchey("SAW", p_saw, t_saw, q_saw, 166.0, 199.0);
+    auto [lwd_mlw, olr_mlw] = eval_mcclatchey("MLW", p_mlw, t_mlw, q_mlw, 220.0, 232.0);
+    auto [lwd_mls, olr_mls] = eval_mcclatchey("MLS", p_mls, t_mls, q_mls, 345.0, 283.0);
+
+    check(std::abs(lwd_saw - 166.0) <= 10.0 && std::abs(lwd_mlw - 220.0) <= 10.0 &&
+              std::abs(lwd_mls - 345.0) <= 12.0 &&
+              std::abs(olr_saw - 199.0) <= 15.0 && std::abs(olr_mlw - 232.0) <= 15.0 &&
+              std::abs(olr_mls - 283.0) <= 15.0,
+          "Clear-sky 5x2 LW radiation matches McClatchey SAW/MLW/MLS LW_dn (<=10-12 W/m^2) & OLR (<=15 W/m^2)");
+
+    // Cold high-RH (88% wrt liquid, >100% wrt ice, qc=qi=0) clear-sky nocturnal anti-fog check
+    CoupledDiurnalCol c_rh50, c_rh88;
+    init_mcclatchey_col(c_rh50, g60, z_tab, p_saw, t_saw, q_saw);
+    init_mcclatchey_col(c_rh88, g60, z_tab, p_saw, t_saw, q_saw);
+    for (int k = 0; k < 6; ++k) {
+        double tk = c_rh50.T_at(k);
+        double pk = echo::phys::p0 * std::pow(static_cast<double>(c_rh50.pib[k]), echo::phys::cp / echo::phys::Rd);
+        double qsl = static_cast<double>(echo::radiation::qsat_liquid(static_cast<echo::Real>(tk),
+                                                                      static_cast<echo::Real>(pk)));
+        c_rh50.qv_v[k] = static_cast<echo::Real>(0.50 * qsl);
+        c_rh88.qv_v[k] = static_cast<echo::Real>(0.88 * qsl);
+        c_rh50.tke_v[k] = 0.02f;
+        c_rh88.tke_v[k] = 0.02f;
+    }
+    echo::radiation::compute_radiation_column(c_rh50, c_rh50.nz, 349, 6.0 * 3600.0, true, true);
+    echo::radiation::compute_radiation_column(c_rh88, c_rh88.nz, 349, 6.0 * 3600.0, true, true);
+    double dlw_rh = static_cast<double>(c_rh88.lwd_v - c_rh50.lwd_v);
+    std::cout << std::fixed << std::setprecision(1)
+              << "  Cold SAW clear-sky RH_liq 50%->88% (qc=qi=0): LW_dn " << c_rh50.lwd_v
+              << " -> " << c_rh88.lwd_v << " W/m^2 (dLW=" << std::showpos << dlw_rh << std::noshowpos << ")\n";
+    check(dlw_rh >= 0.0 && dlw_rh < 25.0,
+          "Cold high-RH (88% liq, qc=qi=0) clear nocturnal air does NOT spawn fake subgrid ice-fog LW blanket");
+
+    // -------------------------------------------------------------------------
+    // 9B. Coupled 12h Clear-Sky Snow, Bare Plains, Windy SBL, Overcast, & 24h Diurnal Cycle
+    // -------------------------------------------------------------------------
+    const double tsoil_snow[4] = {268.0, 270.0, 272.0, 273.0};
+    const double tsoil_bare[4] = {283.0, 283.5, 284.0, 284.5};
+
+    // Case A: Clear-sky snow-covered winter night (12h, 00Z->12Z, 50N 100W, U_g=3.5 m/s)
+    CoupledDiurnalCol col_a;
+    init_winter_sounding(col_a, g60, 268.0, 0.55, 3.5, 50.0, -100.0, 60.0, 0.05, 0.70, 0.96, 0.35, 0.25, tsoil_snow);
+    auto st_a = run_coupled_column(col_a, 349, 0.0, 12, 3.5, "Case A: Clear Snow Night (12h, 50N 100W, Ug=3.5 m/s)");
+    double dt2_a = st_a.t2m_end - st_a.t2m_0;
+    double dts_a = st_a.tskin_end - st_a.tskin_0;
+    check(st_a.all_finite && dt2_a <= -5.5 && dt2_a >= -18.5 && dts_a <= -7.5 && dts_a >= -22.0 &&
+              (st_a.tk0_end - st_a.tskin_end) >= 2.0 && (st_a.t150_end - st_a.t2m_end) >= 2.5 &&
+              st_a.kh0_end < 0.5 && st_a.max_step_dtskin < 0.5,
+          "Clear snow night produces realistic cooling (-5.5..-18.5 K T2m), surface inversion, & SBL decoupling");
+
+    // Case B: Clear-sky bare-soil plains night (12h, 00Z->12Z, 35N 98W, U_g=3.0 m/s)
+    CoupledDiurnalCol col_b;
+    init_winter_sounding(col_b, g60, 283.0, 0.45, 3.0, 35.0, -98.0, 0.0, 0.10, 0.20, 0.95, 0.30, 0.20, tsoil_bare);
+    auto st_b = run_coupled_column(col_b, 349, 0.0, 12, 3.0, "Case B: Clear Bare Plains Night (12h, 35N 98W, Ug=3.0 m/s)");
+    double dt2_b = st_b.t2m_end - st_b.t2m_0;
+    double dts_b = st_b.tskin_end - st_b.tskin_0;
+    check(st_b.all_finite && dt2_b <= -4.0 && dt2_b >= -13.0 && dts_b <= -5.5 && dts_b >= -17.0 &&
+              (st_b.tk0_end - st_b.tskin_end) >= 1.5 && st_b.max_step_dtskin < 0.5,
+          "Clear bare-soil plains night produces realistic cooling (-4..-13 K T2m) & surface inversion");
+
+    // Case C: Windy clear snow night (12h, U_g=10.0 m/s) -> SBL shear test
+    CoupledDiurnalCol col_c;
+    init_winter_sounding(col_c, g60, 268.0, 0.55, 10.0, 50.0, -100.0, 60.0, 0.05, 0.70, 0.96, 0.35, 0.25, tsoil_snow);
+    auto st_c = run_coupled_column(col_c, 349, 0.0, 12, 10.0, "Case C: Windy Clear Snow Night (12h, Ug=10 m/s)");
+    double dt2_c = st_c.t2m_end - st_c.t2m_0;
+    check(st_c.all_finite && dt2_c <= -3.0 && dt2_c > dt2_a &&
+              (st_c.tk0_end - st_c.tskin_end) >= 1.0 && st_c.max_step_dtskin < 0.5,
+          "Windy clear snow night (10 m/s) cools physically without excessive mixing or full decoupling");
+
+    // Case D: Overcast winter stratus control (12h, qc=3e-4 in 800..1400 m)
+    CoupledDiurnalCol col_d;
+    init_winter_sounding(col_d, g60, 268.0, 0.55, 3.5, 50.0, -100.0, 60.0, 0.05, 0.70, 0.96, 0.35, 0.25, tsoil_snow);
+    for (int k = 0; k < col_d.nz; ++k) {
+        if (col_d.zs[k] >= 800.0f && col_d.zs[k] <= 1400.0f) {
+            col_d.qc_v[k] = 3.0e-4f;
+            col_d.nc_v[k] = 1.0e8f;
+        }
+    }
+    auto st_d = run_coupled_column(col_d, 349, 0.0, 12, 3.5, "Case D: Overcast Stratus Control (12h)", true);
+    double dt2_d = st_d.t2m_end - st_d.t2m_0;
+    check(st_d.all_finite && (st_d.lwd_0 - st_a.lwd_0) >= 50.0 && (dt2_d - dt2_a) >= 4.0,
+          "Overcast stratus increases LW_dn (>=+50 W/m^2) and damps nocturnal cooling by >=4 K vs clear sky");
+
+    // Case E: Full 24h winter snow diurnal cycle (12Z -> 12Z, 1440 x 60 s steps)
+    CoupledDiurnalCol col_e;
+    init_winter_sounding(col_e, g60, 268.0, 0.55, 3.5, 50.0, -100.0, 60.0, 0.05, 0.70, 0.96, 0.35, 0.25, tsoil_snow);
+    auto st_e = run_coupled_column(col_e, 349, 12.0 * 3600.0, 24, 3.5, "Case E: Full 24h Snow Diurnal Cycle (12Z->12Z)");
+    const double e_diurnal_drop = st_e.t2m_midday_max - st_e.t2m_end;
+    check(st_e.all_finite && st_e.swd_max > 150.0 && st_e.tskin_max <= 273.155 &&
+              e_diurnal_drop >= 5.5 && e_diurnal_drop <= 15.0 && st_e.max_step_dtskin < 0.5 &&
+              st_e.max_t2m_bound_err < 0.5,
+          "24h snow diurnal cycle warms midday (T_skin<=273.15 K), cools 5.5..15 K overnight, zero ringing, consistent T2m");
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -839,6 +1486,7 @@ int main(int argc, char* argv[]) {
         test_surface_pi1_and_live_lw();
         test_diff6_and_synoptic_rebalance();
         test_mount_logan_k0_p3_and_surface_stress();
+        test_nocturnal_diurnal_column_physics();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";

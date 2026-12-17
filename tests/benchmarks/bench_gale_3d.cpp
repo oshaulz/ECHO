@@ -608,7 +608,7 @@ bool run_gate_1d() {
     mcfg.enable_radiation = true;
     mcfg.rad_dt = 300.0;
     mcfg.start_day_of_year = 335;
-    mcfg.start_utc_seconds = 12.0 * 3600.0;
+    mcfg.start_utc_seconds = 16.0 * 3600.0;  // 11:00 EST daytime LES so upwind snow doesn't pre-dawn radiation-fog Tile 0
     mcfg.enable_microphysics = true;
     mcfg.enable_p3_ice = true;
     mcfg.p3_nc0 = 1.0e8;

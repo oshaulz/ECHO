@@ -132,6 +132,28 @@ int main(int argc, char* argv[]) {
         echo::ensemble::StochasticEngine::add_ic_perturbations(grid, state, 1.2f, 1.0f, 0.0f, 9001ULL, 10);
         echo::da::hydrostatic_rebalance(grid, ref, state);
 
+        // Couple initial land skin/top-soil temperatures to each member's k=0 thermal perturbation
+        // so ensemble T2m spread on this coarse dz=500 m, u=0 column isn't artificially suppressed
+        // by a static identical T_skin = 285 K across all 16 members (leaving open lake SST untouched).
+        {
+            auto h_thp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.theta_p);
+            auto h_ts  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_skin);
+            auto h_tsl = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_soil);
+            for (int e = 0; e < cfg.n_ens; ++e) {
+                for (int j = 0; j < cfg.ny_tot(); ++j) {
+                    for (int i = 0; i < cfg.nx_tot(); ++i) {
+                        if (h_land(j, i) >= 0.5f) {
+                            echo::Real dth = h_thp(e, 0, j, i);
+                            h_ts(e, j, i)     += dth;
+                            h_tsl(e, 0, j, i) += dth;
+                        }
+                    }
+                }
+            }
+            Kokkos::deep_copy(state.sfc.t_skin, h_ts);
+            Kokkos::deep_copy(state.sfc.t_soil, h_tsl);
+        }
+
         // Compute initial 2m/10m MOST diagnostics for all 16 members
         echo::surface::step_surface(grid, ref, mcfg, state, mcfg.dt);
         Kokkos::fence();
