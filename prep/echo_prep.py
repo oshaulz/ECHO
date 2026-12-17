@@ -587,31 +587,44 @@ def main() -> int:
         sst_def = np.clip(301.0 - 0.55 * np.maximum(0.0, coords["lat"] - 22.0), 271.5, 303.0).astype(np.float32)
         ice_def = np.where(water & (coords["lat"] > 62.0), np.clip((coords["lat"] - 62.0) / 10.0, 0.0, 1.0), 0.0).astype(np.float32)
         sst_use = sfc_obs.get("sst", sst_def if is_continental else np.full_like(coords["lat"], 278.0, dtype=np.float32))
-        # Patch 1.3 km NOAA GLERL GLSEA satellite Great Lakes SST whenever domain overlaps Great Lakes
+        # Patch 1.3 km NOAA GLERL ACSPO GLSEA satellite Great Lakes SST whenever domain overlaps Great Lakes.
+        # Pass existing driver sst_use as fallback_sst_arr so non-Great-Lakes inland lakes inside gl_box
+        # (Lake Nipigon, Lake Simcoe, Lake Nipissing, Lake Abitibi, Finger Lakes) keep their local SST.
         gl_box = (coords["lat"] >= 41.0) & (coords["lat"] <= 49.5) & (coords["lon"] >= -93.0) & (coords["lon"] <= -75.5)
         gl_water = water & gl_box
         if np.any(gl_water):
             if not is_continental:
-                glsea = fetch_glsea_sst(cycle_utc, coords["lat"], coords["lon"], geo["land_mask"], raw_dir)
-                if glsea is not None:
-                    sst_use = glsea
-                    print(f"[echo-prep] Ingested 1.3 km NOAA GLERL GLSEA Great Lakes SST (water mean={float(np.mean(sst_use[water])):.2f} K)", flush=True)
+                glsea_res = fetch_glsea_sst(
+                    cycle_utc, coords["lat"], coords["lon"], geo["land_mask"], raw_dir,
+                    fallback_sst_arr=sst_use, return_valid_mask=True,
+                )
+                if glsea_res is not None:
+                    glsea, gl_patched = glsea_res
+                    n_patched = int(np.sum(gl_patched))
+                    if n_patched > 0:
+                        sst_use = glsea
+                        print(f"[echo-prep] Ingested 1.3 km NOAA GLERL ACSPO GLSEA Great Lakes SST ({n_patched:,} water cells, mean={float(np.mean(sst_use[gl_patched])):.2f} K)", flush=True)
             else:
                 jj_gl, ii_gl = np.where(gl_water)
                 j0g, j1g = int(jj_gl.min()), int(jj_gl.max()) + 1
                 i0g, i1g = int(ii_gl.min()), int(ii_gl.max()) + 1
-                glsea_sub = fetch_glsea_sst(
+                glsea_res = fetch_glsea_sst(
                     cycle_utc,
                     coords["lat"][j0g:j1g, i0g:i1g],
                     coords["lon"][j0g:j1g, i0g:i1g],
                     geo["land_mask"][j0g:j1g, i0g:i1g],
                     raw_dir,
+                    fallback_sst_arr=sst_use[j0g:j1g, i0g:i1g],
+                    return_valid_mask=True,
                 )
-                if glsea_sub is not None:
-                    sst_use = sst_use.copy()
-                    sub_m = gl_water[j0g:j1g, i0g:i1g]
-                    sst_use[j0g:j1g, i0g:i1g] = np.where(sub_m, glsea_sub, sst_use[j0g:j1g, i0g:i1g])
-                    print(f"[echo-prep] Patched 1.3 km NOAA GLERL GLSEA SST onto Great Lakes ({int(np.sum(gl_water)):,} water cells, mean={float(np.mean(sst_use[gl_water])):.2f} K)", flush=True)
+                if glsea_res is not None:
+                    glsea_sub, gl_patched_sub = glsea_res
+                    sub_m = gl_water[j0g:j1g, i0g:i1g] & gl_patched_sub
+                    n_patched = int(np.sum(sub_m))
+                    if n_patched > 0:
+                        sst_use = sst_use.copy()
+                        sst_use[j0g:j1g, i0g:i1g] = np.where(sub_m, glsea_sub, sst_use[j0g:j1g, i0g:i1g])
+                        print(f"[echo-prep] Patched 1.3 km NOAA GLERL ACSPO GLSEA SST onto Great Lakes ({n_patched:,} water cells, mean={float(np.mean(sst_use[j0g:j1g, i0g:i1g][sub_m])):.2f} K)", flush=True)
         ice_use = sfc_obs.get("ice_frac", ice_def if is_continental else np.zeros_like(coords["lat"], dtype=np.float32))
         # Convert lowest-level potential temperature theta[0] to true sensible 2m air temperature
         # using hydrostatic surface Exner pi_sfc = (p_sfc / p0)^(Rd/cp) (fallback when driver 2m T absent)

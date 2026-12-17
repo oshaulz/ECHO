@@ -54,7 +54,13 @@ WCPS_DATAMART_BASE = "https://dd.weather.gc.ca/model_wcps/1km/netcdf"
 RAP_AWS_BASE = "https://noaa-rap-pds.s3.amazonaws.com"
 RRFS_AWS_BASE = "https://noaa-rrfs-pds.s3.amazonaws.com"
 HRRR_AWS_BASE = "https://noaa-hrrr-bdp-pds.s3.amazonaws.com"
-GLSEA_ERDDAP_BASE = "https://apps.glerl.noaa.gov/erddap/griddap/GLSEA_GCS.nc"
+GLSEA_ERDDAP_BASE = "https://apps.glerl.noaa.gov/erddap/griddap/GLSEA_ACSPO_GCS.nc"
+# Verified actual_range of GLSEA_ACSPO_GCS on apps.glerl.noaa.gov:
+# latitude: [38.874987, 50.605975], longitude: [-92.419951, -75.881640]
+_GLSEA_LAT_MIN = 38.90
+_GLSEA_LAT_MAX = 50.55
+_GLSEA_LON_MIN = -92.40
+_GLSEA_LON_MAX = -75.90
 
 # Full troposphere + stratosphere levels up to 10 hPa (~32 km) for ECHO 5-day planetary waves
 GDPS_PRESSURE_LEVELS_HPA = [
@@ -227,28 +233,42 @@ def coastline_preserving_lake_interp(
     fallback_sst_k: float = 281.0,
     local_tskin_k: np.ndarray | None = None,
     max_water_dist_deg: float = 1.5,
-) -> tuple[np.ndarray, np.ndarray]:
+    fallback_sst_arr: np.ndarray | None = None,
+    return_valid_mask: bool = False,
+) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Interpolate SST & ice strictly from valid water pixels onto ECHO water cells.
 
-    Prevents cold winter land skin temperatures from contaminating nearshore lake pixels,
-    while guarding isolated sub-grid inland lakes (>max_water_dist_deg from any resolved
-    driver water pixel) against pulling distant ocean SST by falling back to local skin temp.
+    Uses isotropic cosine-latitude-scaled KDTree distances so east-west and north-south
+    neighbors are weighted equally in physical distance. Guards isolated sub-grid inland
+    lakes (>max_water_dist_deg from any resolved water pixel) against pulling distant
+    ocean/Great Lakes SST:
+      - If ``fallback_sst_arr`` is provided (e.g. GDPS SST when patching GLSEA), water cells
+        beyond ``max_water_dist_deg`` preserve ``fallback_sst_arr``.
+      - Else if ``local_tskin_k`` is provided, water cells transition smoothly over
+        ``[0.65 * max_water_dist_deg, max_water_dist_deg]`` to clipped ``local_tskin_k``
+        (avoiding any discontinuous step-function seam across open lakes).
     """
     valid = np.isfinite(src_sst_k) & (src_sst_k > 265.0) & (src_sst_k < 315.0)
-    sst_out = np.full_like(dst_lat, fallback_sst_k, dtype=np.float32)
+    if fallback_sst_arr is not None:
+        sst_out = np.asarray(fallback_sst_arr, dtype=np.float32).copy()
+    else:
+        sst_out = np.full_like(dst_lat, fallback_sst_k, dtype=np.float32)
     ice_out = np.zeros_like(dst_lat, dtype=np.float32)
+    patched_mask = np.zeros(dst_lat.shape, dtype=bool)
 
     if not np.any(valid):
-        return sst_out, ice_out
+        return (sst_out, ice_out, patched_mask) if return_valid_mask else (sst_out, ice_out)
 
     if cKDTree is None:
-        return sst_out, ice_out
+        return (sst_out, ice_out, patched_mask) if return_valid_mask else (sst_out, ice_out)
 
-    src_pts = np.column_stack([src_lat[valid].ravel(), src_lon[valid].ravel()])
-    tree = cKDTree(src_pts)
     water_idx = dst_land_mask < 0.5
     if np.any(water_idx):
-        q_pts = np.column_stack([dst_lat[water_idx].ravel(), dst_lon[water_idx].ravel()])
+        lat_ref = float(np.median(dst_lat[water_idx]))
+        cos_lat = max(0.15, float(np.cos(np.deg2rad(lat_ref))))
+        src_pts = np.column_stack([src_lat[valid].ravel(), src_lon[valid].ravel() * cos_lat])
+        tree = cKDTree(src_pts)
+        q_pts = np.column_stack([dst_lat[water_idx].ravel(), dst_lon[water_idx].ravel() * cos_lat])
         k_idw = min(4, len(src_pts))
         dists, nn = tree.query(q_pts, k=k_idw)
         sst_src = src_sst_k[valid].ravel()
@@ -263,15 +283,25 @@ def coastline_preserving_lake_interp(
             sst_vals = np.sum(w * sst_src[nn], axis=-1)
             ice_vals = np.clip(np.sum(w * ice_src[nn], axis=-1), 0.0, 1.0)
             d_min = dists[:, 0]
-        if local_tskin_k is not None and max_water_dist_deg > 0.0:
-            far = d_min > max_water_dist_deg
-            if np.any(far):
-                ts_w = local_tskin_k[water_idx].ravel()
-                sst_vals = np.where(far, np.clip(ts_w, 273.15, 300.0), sst_vals)
-                ice_vals = np.where(far & (ts_w < 271.5), 1.0, ice_vals)
+        if fallback_sst_arr is not None and max_water_dist_deg > 0.0:
+            near = d_min <= max_water_dist_deg
+            fb_w = np.asarray(fallback_sst_arr, dtype=np.float64)[water_idx].ravel()
+            sst_vals = np.where(near, sst_vals, fb_w)
+            patched_mask[water_idx] = near
+        else:
+            if local_tskin_k is not None and max_water_dist_deg > 0.0:
+                blend_lo = 0.65 * max_water_dist_deg
+                if np.any(d_min > blend_lo):
+                    ts_w = local_tskin_k[water_idx].ravel()
+                    ts_clip = np.clip(ts_w, 273.15, 300.0)
+                    t_ramp = np.clip((d_min - blend_lo) / max(1.0e-6, max_water_dist_deg - blend_lo), 0.0, 1.0)
+                    alpha = 0.5 * (1.0 - np.cos(np.pi * t_ramp))
+                    sst_vals = (1.0 - alpha) * sst_vals + alpha * ts_clip
+                    ice_vals = np.where((d_min > max_water_dist_deg) & (ts_w < 271.5), 1.0, ice_vals)
+            patched_mask[water_idx] = True
         sst_out[water_idx] = sst_vals.astype(np.float32)
         ice_out[water_idx] = ice_vals.astype(np.float32)
-    return sst_out, ice_out
+    return (sst_out, ice_out, patched_mask) if return_valid_mask else (sst_out, ice_out)
 
 
 def build_gdps_grib_url(cycle_utc: datetime, var_code: str, level_code: str, lead_hr: int) -> str:
@@ -961,7 +991,7 @@ def regrid_surface_grib_to_echo(
                 ice_sub = ice_raw if ice_raw.shape == s2_lat.shape else np.zeros_like(s2_lat)
             sst_i, ice_i = coastline_preserving_lake_interp(
                 s2_lat, s2_lon, sst_sub, ice_sub, dst_lat, dst_lon, dst_land_mask,
-                fallback_sst_k=277.5, local_tskin_k=out.get("t_skin"), max_water_dist_deg=1.5,
+                fallback_sst_k=277.5, local_tskin_k=out.get("t_skin"), max_water_dist_deg=0.50,
             )
             out["sst"] = sst_i
             if raw_ice_da is not None and ice_raw.shape == s2_lat.shape:
@@ -993,49 +1023,126 @@ def fetch_glsea_sst(
     dst_lon: np.ndarray,
     dst_land_mask: np.ndarray,
     raw_dir: Path,
-    timeout: int = 15,
-) -> np.ndarray | None:
-    """Fetch 1.3 km NOAA GLERL GLSEA Great Lakes SST via ERDDAP (coastline-preserving, non-fatal)."""
+    timeout: int = 20,
+    fallback_sst_arr: np.ndarray | None = None,
+    max_water_dist_deg: float = 0.06,
+    return_valid_mask: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray] | None:
+    """Fetch 1.3 km NOAA GLERL ACSPO GLSEA Great Lakes SST via ERDDAP (coastline-preserving).
+
+    Clamps the ERDDAP lat/lon query strictly inside GLSEA_ACSPO_GCS's valid axis bounds
+    ([38.90, 50.55] N, [-92.40, -75.90] E) so continental queries never trigger HTTP 404.
+    When ``fallback_sst_arr`` is supplied, only water cells within ``max_water_dist_deg``
+    (~6.7 km, covering 100% of Great Lakes + Lake St. Clair shorelines/bays) are patched,
+    leaving inland lakes (Nipigon, Simcoe, Nipissing, Abitibi, Finger Lakes) untouched.
+    """
     if requests is None or cKDTree is None:
         return None
-    lat_min = max(40.5, float(np.min(dst_lat)) - 0.25)
-    lat_max = min(50.0, float(np.max(dst_lat)) + 0.25)
-    lon_min = max(-93.0, float(np.min(dst_lon)) - 0.25)
-    lon_max = min(-75.0, float(np.max(dst_lon)) + 0.25)
+    lat_min = max(_GLSEA_LAT_MIN, float(np.min(dst_lat)) - 0.25)
+    lat_max = min(_GLSEA_LAT_MAX, float(np.max(dst_lat)) + 0.25)
+    lon_min = max(_GLSEA_LON_MIN, float(np.min(dst_lon)) - 0.25)
+    lon_max = min(_GLSEA_LON_MAX, float(np.max(dst_lon)) + 0.25)
     if lat_min >= lat_max or lon_min >= lon_max:
         return None
-    dst_nc = raw_dir / f"glsea_sst_{cycle_utc.strftime('%Y%m%d')}.nc"
-    url = f"{GLSEA_ERDDAP_BASE}?sst[(last)][({lat_min:.2f}):({lat_max:.2f})][({lon_min:.2f}):({lon_max:.2f})]"
+
+    now_utc = datetime.now(timezone.utc)
+    cycle_aware = cycle_utc if cycle_utc.tzinfo is not None else cycle_utc.replace(tzinfo=timezone.utc)
+    age_days = (now_utc - cycle_aware).total_seconds() / 86400.0
+    if age_days > 7.0:
+        time_sel = f"({cycle_aware.strftime('%Y-%m-%d')}T12:00:00Z)"
+    else:
+        time_sel = "(last)"
+
+    dst_nc = raw_dir / f"glsea_acspo_sst_{cycle_aware.strftime('%Y%m%d')}.nc"
+    bbox_q = f"[({lat_min:.2f}):({lat_max:.2f})][({lon_min:.2f}):({lon_max:.2f})]"
+    url = f"{GLSEA_ERDDAP_BASE}?sst[{time_sel}]{bbox_q}"
     try:
-        download_file(url, dst_nc, timeout=timeout, retries=2)
+        try:
+            download_file(url, dst_nc, timeout=timeout, retries=2)
+        except Exception:
+            if time_sel != "(last)":
+                url = f"{GLSEA_ERDDAP_BASE}?sst[(last)]{bbox_q}"
+                download_file(url, dst_nc, timeout=timeout, retries=2)
+            else:
+                raise
+
+        glsea_time_s: float | None = None
         if xr is not None:
             ds = xr.open_dataset(str(dst_nc))
             try:
-                lat_1d = np.asarray(ds["lat"].values if "lat" in ds else ds["latitude"].values, dtype=np.float64)
-                lon_1d = np.asarray(ds["lon"].values if "lon" in ds else ds["longitude"].values, dtype=np.float64)
+                lat_1d = np.asarray(ds["latitude"].values if "latitude" in ds else ds["lat"].values, dtype=np.float64)
+                lon_1d = np.asarray(ds["longitude"].values if "longitude" in ds else ds["lon"].values, dtype=np.float64)
                 sst_raw = np.asarray(ds["sst"].values, dtype=np.float64)
+                if "time" in ds:
+                    t_vals = np.asarray(ds["time"].values).ravel()
+                    if t_vals.size > 0:
+                        if np.issubdtype(t_vals.dtype, np.datetime64):
+                            glsea_time_s = float(t_vals[0].astype("datetime64[s]").astype(np.int64))
+                        elif np.isfinite(float(t_vals[0])):
+                            glsea_time_s = float(t_vals[0])
             finally:
                 ds.close()
         else:
             from netCDF4 import Dataset as _NC4Dataset
             with _NC4Dataset(str(dst_nc), "r") as ds:
-                lat_1d = np.asarray(ds.variables["lat" if "lat" in ds.variables else "latitude"][:], dtype=np.float64)
-                lon_1d = np.asarray(ds.variables["lon" if "lon" in ds.variables else "longitude"][:], dtype=np.float64)
+                lat_1d = np.asarray(ds.variables["latitude" if "latitude" in ds.variables else "lat"][:], dtype=np.float64)
+                lon_1d = np.asarray(ds.variables["longitude" if "longitude" in ds.variables else "lon"][:], dtype=np.float64)
                 sst_raw = np.asarray(ds.variables["sst"][:], dtype=np.float64)
+                if "time" in ds.variables:
+                    t_vals = np.asarray(ds.variables["time"][:], dtype=np.float64).ravel()
+                    if t_vals.size > 0 and np.isfinite(t_vals[0]):
+                        glsea_time_s = float(t_vals[0])
+
+        if glsea_time_s is not None and glsea_time_s > 1.0e8:
+            glsea_dt = datetime.fromtimestamp(glsea_time_s, tz=timezone.utc)
+            lag_days = abs((cycle_aware - glsea_dt).total_seconds()) / 86400.0
+            if lag_days > 30.0:
+                print(
+                    f"[echo-prep] Warning: GLSEA_ACSPO_GCS timestamp {glsea_dt.strftime('%Y-%m-%d')} "
+                    f"is {lag_days:.0f} d from cycle {cycle_aware.strftime('%Y-%m-%d')}; skipping stale GLSEA patch",
+                    flush=True,
+                )
+                return None
+
         while sst_raw.ndim > 2:
             sst_raw = sst_raw[0]
+        if sst_raw.shape == (lon_1d.size, lat_1d.size) and sst_raw.shape != (lat_1d.size, lon_1d.size):
+            sst_raw = sst_raw.T
+        if sst_raw.shape != (lat_1d.size, lon_1d.size):
+            print(
+                f"[echo-prep] Warning: unexpected GLSEA SST shape {sst_raw.shape} vs "
+                f"(lat={lat_1d.size}, lon={lon_1d.size}); skipping GLSEA patch",
+                flush=True,
+            )
+            return None
+
         sst_raw = np.where((sst_raw > -5.0) & (sst_raw < 350.0), sst_raw, np.nan)
         if not np.any(np.isfinite(sst_raw)):
+            print("[echo-prep] Warning: GLSEA_ACSPO_GCS returned no finite water pixels; using driver SST", flush=True)
             return None
         if float(np.nanmedian(sst_raw)) < 150.0:
-            sst_raw = sst_raw + 273.15
+            sst_raw = np.where((sst_raw > -5.0) & (sst_raw < 45.0), sst_raw + 273.15, np.nan)
+        else:
+            sst_raw = np.where((sst_raw > 268.0) & (sst_raw < 318.0), sst_raw, np.nan)
+        if not np.any(np.isfinite(sst_raw)):
+            return None
+
         s2_lon, s2_lat = np.meshgrid(lon_1d, lat_1d)
-        sst_out, _ = coastline_preserving_lake_interp(
+        res = coastline_preserving_lake_interp(
             s2_lat, s2_lon, sst_raw, np.zeros_like(sst_raw),
-            dst_lat, dst_lon, dst_land_mask, fallback_sst_k=277.5,
+            dst_lat, dst_lon, dst_land_mask,
+            fallback_sst_k=277.5,
+            max_water_dist_deg=max_water_dist_deg,
+            fallback_sst_arr=fallback_sst_arr,
+            return_valid_mask=return_valid_mask,
         )
+        if return_valid_mask:
+            sst_out, _, patched_mask = res
+            return sst_out, patched_mask
+        sst_out, _ = res
         return sst_out
-    except Exception:
+    except Exception as exc:
+        print(f"[echo-prep] Warning: NOAA GLERL GLSEA_ACSPO_GCS fetch failed ({exc}); using driver SST", flush=True)
         return None
 
 
