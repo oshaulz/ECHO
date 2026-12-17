@@ -124,6 +124,7 @@ Grid::Grid(const GridConfig& config)
     h_topo   = View2D<Real>("grid.h_topo", ny_t, nx_t);
     h_topo1  = View2D<Real>("grid.h_topo1", ny_t, nx_t);
     h_topo2  = View2D<Real>("grid.h_topo2", ny_t, nx_t);
+    sigma_h  = View2D<Real>("grid.sigma_h", ny_t, nx_t);
     lat      = View2D<Real>("grid.lat", ny_t, nx_t);
     lon      = View2D<Real>("grid.lon", ny_t, nx_t);
     msf      = View2D<Real>("grid.msf", ny_t, nx_t);
@@ -258,6 +259,63 @@ void Grid::rebuild_metrics() {
     }
     Kokkos::deep_copy(h_topo1, h_h1_);
     Kokkos::deep_copy(h_topo2, h_h2_);
+
+    // Precompute high-pass subgrid terrain std-dev sigma_h [m] for Beljaars et al. (2004) TOFD
+    // (subtracts local resolved 2 km plane slope (hx, hy) so resolved ramps are never double-counted;
+    //  rebuilt automatically in Grid(), set_terrain(), and rebuild_metrics() so never stale).
+    if (static_cast<int>(sigma_h.extent(0)) != ny_t || static_cast<int>(sigma_h.extent(1)) != nx_t) {
+        sigma_h = View2D<Real>("grid.sigma_h", ny_t, nx_t);
+    }
+    auto h_sig = Kokkos::create_mirror_view(sigma_h);
+    for (int jc = 0; jc < ny_t; ++jc) {
+        const int jm = (jc > 0) ? (jc - 1) : 0;
+        const int jp = (jc + 1 < ny_t) ? (jc + 1) : (ny_t - 1);
+        for (int ic = 0; ic < nx_t; ++ic) {
+            const int im = (ic > 0) ? (ic - 1) : 0;
+            const int ip = (ic + 1 < nx_t) ? (ic + 1) : (nx_t - 1);
+            const float h_c = static_cast<float>(h_h(jc, ic));
+            if (h_c == 0.0f &&
+                static_cast<float>(h_h(jm, ic)) == 0.0f && static_cast<float>(h_h(jp, ic)) == 0.0f &&
+                static_cast<float>(h_h(jc, im)) == 0.0f && static_cast<float>(h_h(jc, ip)) == 0.0f &&
+                static_cast<float>(h_h(jm, im)) == 0.0f && static_cast<float>(h_h(jm, ip)) == 0.0f &&
+                static_cast<float>(h_h(jp, im)) == 0.0f && static_cast<float>(h_h(jp, ip)) == 0.0f) {
+                h_sig(jc, ic) = Real(0.0);
+                continue;
+            }
+            const float hx = (ip > im) ? ((static_cast<float>(h_h(jc, ip)) - static_cast<float>(h_h(jc, im))) /
+                                          static_cast<float>(ip - im))
+                                       : 0.0f;
+            const float hy = (jp > jm) ? ((static_cast<float>(h_h(jp, ic)) - static_cast<float>(h_h(jm, ic))) /
+                                          static_cast<float>(jp - jm))
+                                       : 0.0f;
+            float sum_r  = 0.0f;
+            float sum_r2 = 0.0f;
+            float r_min  = 0.0f;
+            float r_max  = 0.0f;
+            int n_pts = 0;
+            for (int jj = jm; jj <= jp; ++jj) {
+                const float dy_i = static_cast<float>(jj - jc);
+                for (int ii = im; ii <= ip; ++ii) {
+                    const float dx_i = static_cast<float>(ii - ic);
+                    const float r = (static_cast<float>(h_h(jj, ii)) - h_c) - (hx * dx_i + hy * dy_i);
+                    sum_r  += r;
+                    sum_r2 += r * r;
+                    if (r < r_min) r_min = r;
+                    if (r > r_max) r_max = r;
+                    ++n_pts;
+                }
+            }
+            if (n_pts <= 1 || (r_max - r_min) < 1.0f) {
+                h_sig(jc, ic) = Real(0.0);
+            } else {
+                const float inv_n  = 1.0f / static_cast<float>(n_pts);
+                const float mean_r = sum_r * inv_n;
+                const float var    = std::max(0.0f, sum_r2 * inv_n - mean_r * mean_r);
+                h_sig(jc, ic)      = static_cast<Real>(std::sqrt(var));
+            }
+        }
+    }
+    Kokkos::deep_copy(sigma_h, h_sig);
 
     // Build exact 1D SLEVE vertical decay basis tables (FP64 -> FP32, < 5 KB, 0 B/cell 3D arrays!)
     const double zt = cfg.z_top;

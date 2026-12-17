@@ -8,6 +8,7 @@ namespace {
 
 struct CGridPBLScalarColumn {
     int e, j, i;
+    Real h1_c, h2_c;
     View4D<Real> v_u, v_v, v_thp, v_pip, v_qv, v_qc, v_nc, v_tke, v_km;
     View4D<StorageReal> v_rad;
     View3D<Real> v_hfx, v_lhfx, v_ustar, v_pblh, v_snow_swe;
@@ -15,14 +16,14 @@ struct CGridPBLScalarColumn {
     ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
     Grid::MetricView v_z_s, v_z_w, v_dz_s, v_dz_w;
 
-    ECHO_INLINE Real z_sfc() const        { return v_z_w(0, j, i); }
-    ECHO_INLINE Real z_s(int k) const     { return v_z_s(k, j, i); }
-    ECHO_INLINE Real z_w(int kh_i) const  { return v_z_w(kh_i, j, i); }
-    ECHO_INLINE Real dz_s(int k) const    { return v_dz_s(k, j, i); }
-    ECHO_INLINE Real dz_w(int kh_i) const { return v_dz_w(kh_i, j, i); }
-    ECHO_INLINE Real th_bar(int k) const  { return v_th_bar(k, j, i); }
-    ECHO_INLINE Real pi_bar(int k) const  { return v_pi_bar(k, j, i); }
-    ECHO_INLINE Real rho_bar(int k) const { return v_rho_bar(k, j, i); }
+    ECHO_INLINE Real z_sfc() const        { return v_z_w.c0(0) + h1_c * v_z_w.b1(0) + h2_c * v_z_w.b2(0); }
+    ECHO_INLINE Real z_s(int k) const     { return v_z_s.c0(k) + h1_c * v_z_s.b1(k) + h2_c * v_z_s.b2(k); }
+    ECHO_INLINE Real z_w(int kh_i) const  { return v_z_w.c0(kh_i) + h1_c * v_z_w.b1(kh_i) + h2_c * v_z_w.b2(kh_i); }
+    ECHO_INLINE Real dz_s(int k) const    { return v_dz_s.c0(k) + h1_c * v_dz_s.b1(k) + h2_c * v_dz_s.b2(k); }
+    ECHO_INLINE Real dz_w(int kh_i) const { return v_dz_w.c0(kh_i) + h1_c * v_dz_w.b1(kh_i) + h2_c * v_dz_w.b2(kh_i); }
+    ECHO_INLINE Real th_bar(int k) const  { return v_th_bar.eval_at_z(z_s(k)); }
+    ECHO_INLINE Real pi_bar(int k) const  { return v_pi_bar.eval_at_z(z_s(k)); }
+    ECHO_INLINE Real rho_bar(int k) const { return v_rho_bar.eval_at_z(z_s(k)); }
     ECHO_INLINE Real u_col(int k) const   { return Real(0.5) * (v_u(e, k, j, i) + v_u(e, k, j, i + 1)); }
     ECHO_INLINE Real v_col(int k) const   { return Real(0.5) * (v_v(e, k, j, i) + v_v(e, k, j + 1, i)); }
     ECHO_INLINE Real pip(int k) const     { return v_pip(e, k, j, i); }
@@ -48,104 +49,6 @@ struct CGridPBLScalarColumn {
     }
 };
 
-struct CGridStaggeredUColumn {
-    int e, j, i;
-    View4D<Real> v_u, v_km;
-    ReferenceState::RefView v_rho_bar;
-    Grid::MetricView v_dz_s, v_dz_w;
-
-    ECHO_INLINE SolverReal rho(int k) const {
-        return SolverReal(0.5) * (static_cast<SolverReal>(v_rho_bar(k, j, i - 1)) +
-                                  static_cast<SolverReal>(v_rho_bar(k, j, i)));
-    }
-    ECHO_INLINE SolverReal km(int k) const {
-        return SolverReal(0.5) * (static_cast<SolverReal>(v_km(e, k, j, i - 1)) +
-                                  static_cast<SolverReal>(v_km(e, k, j, i)));
-    }
-    ECHO_INLINE SolverReal dz_s(int k) const {
-        return SolverReal(0.5) * (static_cast<SolverReal>(v_dz_s(k, j, i - 1)) +
-                                  static_cast<SolverReal>(v_dz_s(k, j, i)));
-    }
-    ECHO_INLINE SolverReal dz_w(int kh_i) const {
-        return SolverReal(0.5) * (static_cast<SolverReal>(v_dz_w(kh_i, j, i - 1)) +
-                                  static_cast<SolverReal>(v_dz_w(kh_i, j, i)));
-    }
-    ECHO_INLINE Real& vel(int k) { return v_u(e, k, j, i); }
-};
-
-struct CGridStaggeredVColumn {
-    int e, j, i;
-    View4D<Real> v_v, v_km;
-    ReferenceState::RefView v_rho_bar;
-    Grid::MetricView v_dz_s, v_dz_w;
-
-    ECHO_INLINE SolverReal rho(int k) const {
-        return SolverReal(0.5) * (static_cast<SolverReal>(v_rho_bar(k, j - 1, i)) +
-                                  static_cast<SolverReal>(v_rho_bar(k, j, i)));
-    }
-    ECHO_INLINE SolverReal km(int k) const {
-        return SolverReal(0.5) * (static_cast<SolverReal>(v_km(e, k, j - 1, i)) +
-                                  static_cast<SolverReal>(v_km(e, k, j, i)));
-    }
-    ECHO_INLINE SolverReal dz_s(int k) const {
-        return SolverReal(0.5) * (static_cast<SolverReal>(v_dz_s(k, j - 1, i)) +
-                                  static_cast<SolverReal>(v_dz_s(k, j, i)));
-    }
-    ECHO_INLINE SolverReal dz_w(int kh_i) const {
-        return SolverReal(0.5) * (static_cast<SolverReal>(v_dz_w(kh_i, j - 1, i)) +
-                                  static_cast<SolverReal>(v_dz_w(kh_i, j, i)));
-    }
-    ECHO_INLINE Real& vel(int k) { return v_v(e, k, j, i); }
-};
-
-// Zero-VRAM FP32 high-pass subgrid terrain std-dev sigma_h [m] around cell (jc, ic).
-// Subtracts the local resolved 2 km plane slope (hx, hy) so resolved mountain ramps are
-// NEVER double-counted as subgrid Beljaars et al. (2004) <2 km TOFD roughness!
-ECHO_INLINE float local_topo_sigma(const View2D<Real>& h_topo, int jc, int ic,
-                                   int ny_tot, int nx_tot) {
-    const int jm = (jc > 0) ? (jc - 1) : 0;
-    const int jp = (jc + 1 < ny_tot) ? (jc + 1) : (ny_tot - 1);
-    const int im = (ic > 0) ? (ic - 1) : 0;
-    const int ip = (ic + 1 < nx_tot) ? (ic + 1) : (nx_tot - 1);
-    const float h_c = static_cast<float>(h_topo(jc, ic));
-    // Fast flat/ocean early-out: check if center and all 8 neighbors are identically zero
-    if (h_c == 0.0f &&
-        static_cast<float>(h_topo(jm, ic)) == 0.0f && static_cast<float>(h_topo(jp, ic)) == 0.0f &&
-        static_cast<float>(h_topo(jc, im)) == 0.0f && static_cast<float>(h_topo(jc, ip)) == 0.0f &&
-        static_cast<float>(h_topo(jm, im)) == 0.0f && static_cast<float>(h_topo(jm, ip)) == 0.0f &&
-        static_cast<float>(h_topo(jp, im)) == 0.0f && static_cast<float>(h_topo(jp, ip)) == 0.0f) {
-        return 0.0f;
-    }
-    const float hx = (ip > im) ? ((static_cast<float>(h_topo(jc, ip)) - static_cast<float>(h_topo(jc, im))) /
-                                  static_cast<float>(ip - im))
-                               : 0.0f;
-    const float hy = (jp > jm) ? ((static_cast<float>(h_topo(jp, ic)) - static_cast<float>(h_topo(jm, ic))) /
-                                  static_cast<float>(jp - jm))
-                               : 0.0f;
-    float sum_r  = 0.0f;
-    float sum_r2 = 0.0f;
-    float r_min  = 0.0f;
-    float r_max  = 0.0f;
-    int n_pts = 0;
-    for (int jj = jm; jj <= jp; ++jj) {
-        const float dy_i = static_cast<float>(jj - jc);
-        for (int ii = im; ii <= ip; ++ii) {
-            const float dx_i = static_cast<float>(ii - ic);
-            const float r = (static_cast<float>(h_topo(jj, ii)) - h_c) - (hx * dx_i + hy * dy_i);
-            sum_r  += r;
-            sum_r2 += r * r;
-            if (r < r_min) r_min = r;
-            if (r > r_max) r_max = r;
-            ++n_pts;
-        }
-    }
-    if (n_pts <= 1 || (r_max - r_min) < 1.0f) return 0.0f;
-    const float inv_n  = 1.0f / static_cast<float>(n_pts);
-    const float mean_r = sum_r * inv_n;
-    const float var    = Kokkos::max(0.0f, sum_r2 * inv_n - mean_r * mean_r);
-    return Kokkos::sqrt(var);
-}
-
 // Beljaars, Brown & Wood (2004, QJRMS 130) turbulent orographic form drag coefficient [m^-1]:
 //   K_tofd(z) = 1.094e-7 * sigma_flt^2 * exp(-(z/1500)^1.5) * max(10, z)^(-1.2)
 // Pure FP32 SFU (__expf/__powf on CUDA) -> 10x faster than FP64 pow/exp on GPU!
@@ -160,6 +63,93 @@ ECHO_INLINE float beljaars_tofd_k(float sigma_flt, float z_agl) {
     return c_base * Kokkos::exp(-z_n15) * Kokkos::pow(z_eff, -1.2f);
 #endif
 }
+
+struct CGridStaggeredUColumn {
+    int e, j, i;
+    Real h1_l, h2_l, h1_r, h2_r, h1_m, h2_m;
+    float sig_u, z0_u, dt_f;
+    bool has_y;
+    View4D<Real> v_u, v_v, v_km;
+    ReferenceState::RefView v_rho_bar;
+    Grid::MetricView v_z_s, v_dz_s, v_dz_w;
+
+    ECHO_INLINE Real rho(int k) const {
+        const Real c0 = v_z_s.c0(k), b1 = v_z_s.b1(k), b2 = v_z_s.b2(k);
+        return Real(0.5) * (v_rho_bar.eval_at_z(c0 + h1_l * b1 + h2_l * b2) +
+                            v_rho_bar.eval_at_z(c0 + h1_r * b1 + h2_r * b2));
+    }
+    ECHO_INLINE Real km(int k) const {
+        return Real(0.5) * (v_km(e, k, j, i - 1) + v_km(e, k, j, i));
+    }
+    ECHO_INLINE Real dz_s(int k) const {
+        return v_dz_s.c0(k) + h1_m * v_dz_s.b1(k) + h2_m * v_dz_s.b2(k);
+    }
+    ECHO_INLINE Real dz_w(int kh_i) const {
+        return v_dz_w.c0(kh_i) + h1_m * v_dz_w.b1(kh_i) + h2_m * v_dz_w.b2(kh_i);
+    }
+    ECHO_INLINE Real& vel(int k) { return v_u(e, k, j, i); }
+
+    // Fused unconditionally stable implicit Beljaars (2004) TOFD during Thomas back-substitution
+    // (0 FLOPs on flat/ocean columns or above 4.5 km AGL; eliminates separate u re-read/write pass!)
+    ECHO_INLINE Real apply_tofd(int k, Real u_val) const {
+        if (sig_u <= 1.0f) return u_val;
+        const float z_agl = static_cast<float>(v_z_s.c0(k) + h1_m * v_z_s.b1(k) + h2_m * v_z_s.b2(k)) - z0_u;
+        if (z_agl > 4500.0f) return u_val;
+        const float uk = static_cast<float>(u_val);
+        const float vk = has_y
+                             ? 0.25f * (static_cast<float>(v_v(e, k, j, i - 1)) +
+                                        static_cast<float>(v_v(e, k, j + 1, i - 1)) +
+                                        static_cast<float>(v_v(e, k, j, i)) +
+                                        static_cast<float>(v_v(e, k, j + 1, i)))
+                             : 0.0f;
+        const float spd = Kokkos::sqrt(uk * uk + vk * vk);
+        if (spd <= 1.0e-3f) return u_val;
+        const float k_tofd = beljaars_tofd_k(sig_u, z_agl);
+        return static_cast<Real>(uk / (1.0f + dt_f * k_tofd * spd));
+    }
+};
+
+struct CGridStaggeredVColumn {
+    int e, j, i;
+    Real h1_s, h2_s, h1_n, h2_n, h1_m, h2_m;
+    float sig_v, z0_v, dt_f;
+    View4D<Real> v_u, v_v, v_km;
+    ReferenceState::RefView v_rho_bar;
+    Grid::MetricView v_z_s, v_dz_s, v_dz_w;
+
+    ECHO_INLINE Real rho(int k) const {
+        const Real c0 = v_z_s.c0(k), b1 = v_z_s.b1(k), b2 = v_z_s.b2(k);
+        return Real(0.5) * (v_rho_bar.eval_at_z(c0 + h1_s * b1 + h2_s * b2) +
+                            v_rho_bar.eval_at_z(c0 + h1_n * b1 + h2_n * b2));
+    }
+    ECHO_INLINE Real km(int k) const {
+        return Real(0.5) * (v_km(e, k, j - 1, i) + v_km(e, k, j, i));
+    }
+    ECHO_INLINE Real dz_s(int k) const {
+        return v_dz_s.c0(k) + h1_m * v_dz_s.b1(k) + h2_m * v_dz_s.b2(k);
+    }
+    ECHO_INLINE Real dz_w(int kh_i) const {
+        return v_dz_w.c0(kh_i) + h1_m * v_dz_w.b1(kh_i) + h2_m * v_dz_w.b2(kh_i);
+    }
+    ECHO_INLINE Real& vel(int k) { return v_v(e, k, j, i); }
+
+    ECHO_INLINE Real apply_tofd(int k, Real v_val) const {
+        if (sig_v <= 1.0f) return v_val;
+        const float z_agl = static_cast<float>(v_z_s.c0(k) + h1_m * v_z_s.b1(k) + h2_m * v_z_s.b2(k)) - z0_v;
+        if (z_agl > 4500.0f) return v_val;
+        const float vk = static_cast<float>(v_val);
+        const float uk = 0.25f * (static_cast<float>(v_u(e, k, j - 1, i)) +
+                                  static_cast<float>(v_u(e, k, j - 1, i + 1)) +
+                                  static_cast<float>(v_u(e, k, j, i)) +
+                                  static_cast<float>(v_u(e, k, j, i + 1)));
+        const float spd = Kokkos::sqrt(uk * uk + vk * vk);
+        if (spd <= 1.0e-3f) return v_val;
+        const float k_tofd = beljaars_tofd_k(sig_v, z_agl);
+        return static_cast<Real>(vk / (1.0f + dt_f * k_tofd * spd));
+    }
+};
+
+using UnmanagedView3DF = Kokkos::View<float***, Layout, MemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
 
 template <int MAX_K>
 void launch_pbl_scalars(const Grid& grid, const ReferenceState& ref,
@@ -197,6 +187,8 @@ void launch_pbl_scalars(const Grid& grid, const ReferenceState& ref,
     auto z_w     = grid.z_w;
     auto dz_s    = grid.dz_s;
     auto dz_w    = grid.dz_w;
+    auto h1      = grid.h_topo1;
+    auto h2      = grid.h_topo2;
     auto dx_s_v  = grid.dx_s;
     auto dy_s_v  = grid.dy_s;
 
@@ -206,7 +198,7 @@ void launch_pbl_scalars(const Grid& grid, const ReferenceState& ref,
         KOKKOS_LAMBDA(int e, int j, int i) {
             Real dx_loc = has_y ? Kokkos::sqrt(dx_s_v(i) * dy_s_v(j)) : dx_s_v(i);
             CGridPBLScalarColumn col{
-                e, j, i,
+                e, j, i, h1(j, i), h2(j, i),
                 u, v, thp, pip, qv, qc, nc, tke, km, rad,
                 hfx, lhfx, ustar, pblh, snow_swe, land_mask, ice_frac,
                 th_bar, pi_bar, rho_bar, z_s, z_w, dz_s, dz_w
@@ -266,8 +258,6 @@ void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
     const int ny = grid.cfg.ny;
     const int nx = grid.cfg.nx;
     const int ng = grid.cfg.ng;
-    const int ny_tot = grid.cfg.ny_tot();
-    const int nx_tot = grid.cfg.nx_tot();
     const float dt_f = static_cast<float>(dt);
 
     auto u       = state.u;
@@ -280,52 +270,54 @@ void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
     auto z_w     = grid.z_w;
     auto dz_s    = grid.dz_s;
     auto dz_w    = grid.dz_w;
-    auto h_topo  = grid.h_topo;
+    auto h1      = grid.h_topo1;
+    auto h2      = grid.h_topo2;
+    auto sigma_h = grid.sigma_h;
     const int nx_u = static_cast<int>(u.extent(3));
     const int ny_v = has_y ? static_cast<int>(v.extent(2)) : 1;
+
+    // Race-free 2D c_drag_u precomputation aliased into idle state.p3_active_cols (0 extra VRAM!
+    // Capacity = 2*ne*ny*nx floats >= ne*ny*(nx+1) for all nx >= 1; eliminates concurrent read/write
+    // race on neighbor u(e,0,j,i+-1) under both OpenMP and CUDA!).
+    const bool use_cdrag_buf = has_sfc && (static_cast<int64_t>(state.p3_active_cols.extent(0)) * 2 >=
+                                           static_cast<int64_t>(ne) * ny * (nx + 1));
+    UnmanagedView3DF cdrag_u(
+        use_cdrag_buf ? reinterpret_cast<float*>(state.p3_active_cols.data()) : nullptr,
+        use_cdrag_buf ? ne : 0, use_cdrag_buf ? ny : 0, use_cdrag_buf ? (nx + 1) : 0);
+
+    if (use_cdrag_buf) {
+        Kokkos::parallel_for(
+            "pbl.precompute_cdrag_u",
+            make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx + 1}),
+            KOKKOS_LAMBDA(int e, int j, int i) {
+                const float cd_l = cell_surface_cdrag_u(e, j, i - 1, nx_u, ny_v, has_y, taux, tauy, u, v);
+                const float cd_r = cell_surface_cdrag_u(e, j, i,     nx_u, ny_v, has_y, taux, tauy, u, v);
+                cdrag_u(e, j - ng, i - ng) = 0.5f * (cd_l + cd_r);
+            });
+    }
 
     Kokkos::parallel_for(
         "pbl.vdiff_u",
         make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx + 1}),
         KOKKOS_LAMBDA(int e, int j, int i) {
-            // Strictly non-negative C-grid scalar surface drag conductance c_drag = rho * C_d * |U| >= 0
-            // averaged from cells (i-1) and (i) onto the staggered u-face -> 100% implicit diagonal drag,
-            // guaranteeing strict energy dissipation even across steep-mountain lee-rotor wind reversals!
-            SolverReal c_drag_u = SolverReal(0.0);
-            if (has_sfc) {
-                const float cd_l = cell_surface_cdrag_u(e, j, i - 1, nx_u, ny_v, has_y, taux, tauy, u, v);
-                const float cd_r = cell_surface_cdrag_u(e, j, i,     nx_u, ny_v, has_y, taux, tauy, u, v);
-                c_drag_u = SolverReal(0.5) * static_cast<SolverReal>(cd_l + cd_r);
-            }
-            CGridStaggeredUColumn col{e, j, i, u, km, rho_bar, dz_s, dz_w};
-            step_pbl_momentum_column<MAX_K>(col, nz, dt, SolverReal(0.0), c_drag_u);
-
-            // Unconditionally stable implicit Beljaars (2004) <2 km subgrid TOFD (0 FLOPs on flat/ocean!)
+            const SolverReal c_drag_u = use_cdrag_buf
+                                            ? static_cast<SolverReal>(cdrag_u(e, j - ng, i - ng))
+                                            : SolverReal(0.0);
+            const Real h1_l = h1(j, i - 1), h2_l = h2(j, i - 1);
+            const Real h1_r = h1(j, i),     h2_r = h2(j, i);
+            const Real h1_m = Real(0.5) * (h1_l + h1_r);
+            const Real h2_m = Real(0.5) * (h2_l + h2_r);
             const float sig_u = Kokkos::min(
                 120.0f,
-                0.5f * (local_topo_sigma(h_topo, j, i - 1, ny_tot, nx_tot) +
-                        local_topo_sigma(h_topo, j, i, ny_tot, nx_tot)));
-            if (sig_u > 1.0f) {
-                const float z0_u = 0.5f * (static_cast<float>(z_w(0, j, i - 1)) +
-                                           static_cast<float>(z_w(0, j, i)));
-                for (int k = 0; k < nz; ++k) {
-                    const float z_agl = 0.5f * (static_cast<float>(z_s(k, j, i - 1)) +
-                                                static_cast<float>(z_s(k, j, i))) - z0_u;
-                    if (z_agl > 4500.0f) break;
-                    const float uk = static_cast<float>(u(e, k, j, i));
-                    const float vk = has_y
-                                         ? 0.25f * (static_cast<float>(v(e, k, j, i - 1)) +
-                                                    static_cast<float>(v(e, k, j + 1, i - 1)) +
-                                                    static_cast<float>(v(e, k, j, i)) +
-                                                    static_cast<float>(v(e, k, j + 1, i)))
-                                         : 0.0f;
-                    const float spd = Kokkos::sqrt(uk * uk + vk * vk);
-                    if (spd > 1.0e-3f) {
-                        const float k_tofd = beljaars_tofd_k(sig_u, z_agl);
-                        u(e, k, j, i) = static_cast<Real>(uk / (1.0f + dt_f * k_tofd * spd));
-                    }
-                }
-            }
+                0.5f * (static_cast<float>(sigma_h(j, i - 1)) + static_cast<float>(sigma_h(j, i))));
+            const float z0_u = (sig_u > 1.0f)
+                                   ? static_cast<float>(z_w.c0(0) + h1_m * z_w.b1(0) + h2_m * z_w.b2(0))
+                                   : 0.0f;
+            CGridStaggeredUColumn col{
+                e, j, i, h1_l, h2_l, h1_r, h2_r, h1_m, h2_m, sig_u, z0_u, dt_f, has_y,
+                u, v, km, rho_bar, z_s, dz_s, dz_w
+            };
+            step_pbl_momentum_column<MAX_K>(col, nz, dt, SolverReal(0.0), c_drag_u);
         });
 }
 
@@ -337,8 +329,6 @@ void launch_pbl_vdiff_v(const Grid& grid, const ReferenceState& ref,
     const int ny = grid.cfg.ny;
     const int nx = grid.cfg.nx;
     const int ng = grid.cfg.ng;
-    const int ny_tot = grid.cfg.ny_tot();
-    const int nx_tot = grid.cfg.nx_tot();
     const float dt_f = static_cast<float>(dt);
 
     auto u       = state.u;
@@ -351,48 +341,54 @@ void launch_pbl_vdiff_v(const Grid& grid, const ReferenceState& ref,
     auto z_w     = grid.z_w;
     auto dz_s    = grid.dz_s;
     auto dz_w    = grid.dz_w;
-    auto h_topo  = grid.h_topo;
+    auto h1      = grid.h_topo1;
+    auto h2      = grid.h_topo2;
+    auto sigma_h = grid.sigma_h;
     const int nx_u = static_cast<int>(u.extent(3));
     const int ny_v = static_cast<int>(v.extent(2));
+
+    // Race-free 2D c_drag_v precomputation aliased into idle state.p3_active_cols (0 extra VRAM!
+    // Capacity = 2*ne*ny*nx floats > ne*(ny+1)*nx for all ny >= 2; eliminates concurrent read/write
+    // race on neighbor v(e,0,j+-1,i) under both OpenMP and CUDA!).
+    const bool use_cdrag_buf = has_sfc && (static_cast<int64_t>(state.p3_active_cols.extent(0)) * 2 >=
+                                           static_cast<int64_t>(ne) * (ny + 1) * nx);
+    UnmanagedView3DF cdrag_v(
+        use_cdrag_buf ? reinterpret_cast<float*>(state.p3_active_cols.data()) : nullptr,
+        use_cdrag_buf ? ne : 0, use_cdrag_buf ? (ny + 1) : 0, use_cdrag_buf ? nx : 0);
+
+    if (use_cdrag_buf) {
+        Kokkos::parallel_for(
+            "pbl.precompute_cdrag_v",
+            make_policy_3d({0, ng, ng}, {ne, ng + ny + 1, ng + nx}),
+            KOKKOS_LAMBDA(int e, int j, int i) {
+                const float cd_s = cell_surface_cdrag_v(e, j - 1, i, nx_u, ny_v, taux, tauy, u, v);
+                const float cd_n = cell_surface_cdrag_v(e, j,     i, nx_u, ny_v, taux, tauy, u, v);
+                cdrag_v(e, j - ng, i - ng) = 0.5f * (cd_s + cd_n);
+            });
+    }
 
     Kokkos::parallel_for(
         "pbl.vdiff_v",
         make_policy_3d({0, ng, ng}, {ne, ng + ny + 1, ng + nx}),
         KOKKOS_LAMBDA(int e, int j, int i) {
-            // Strictly non-negative C-grid scalar surface drag conductance c_drag = rho * C_d * |U| >= 0
-            // averaged from cells (j-1) and (j) onto the staggered v-face -> 100% implicit diagonal drag!
-            SolverReal c_drag_v = SolverReal(0.0);
-            if (has_sfc) {
-                const float cd_s = cell_surface_cdrag_v(e, j - 1, i, nx_u, ny_v, taux, tauy, u, v);
-                const float cd_n = cell_surface_cdrag_v(e, j,     i, nx_u, ny_v, taux, tauy, u, v);
-                c_drag_v = SolverReal(0.5) * static_cast<SolverReal>(cd_s + cd_n);
-            }
-            CGridStaggeredVColumn col{e, j, i, v, km, rho_bar, dz_s, dz_w};
-            step_pbl_momentum_column<MAX_K>(col, nz, dt, SolverReal(0.0), c_drag_v);
-
+            const SolverReal c_drag_v = use_cdrag_buf
+                                            ? static_cast<SolverReal>(cdrag_v(e, j - ng, i - ng))
+                                            : SolverReal(0.0);
+            const Real h1_s = h1(j - 1, i), h2_s = h2(j - 1, i);
+            const Real h1_n = h1(j,     i), h2_n = h2(j,     i);
+            const Real h1_m = Real(0.5) * (h1_s + h1_n);
+            const Real h2_m = Real(0.5) * (h2_s + h2_n);
             const float sig_v = Kokkos::min(
                 120.0f,
-                0.5f * (local_topo_sigma(h_topo, j - 1, i, ny_tot, nx_tot) +
-                        local_topo_sigma(h_topo, j, i, ny_tot, nx_tot)));
-            if (sig_v > 1.0f) {
-                const float z0_v = 0.5f * (static_cast<float>(z_w(0, j - 1, i)) +
-                                           static_cast<float>(z_w(0, j, i)));
-                for (int k = 0; k < nz; ++k) {
-                    const float z_agl = 0.5f * (static_cast<float>(z_s(k, j - 1, i)) +
-                                                static_cast<float>(z_s(k, j, i))) - z0_v;
-                    if (z_agl > 4500.0f) break;
-                    const float vk = static_cast<float>(v(e, k, j, i));
-                    const float uk = 0.25f * (static_cast<float>(u(e, k, j - 1, i)) +
-                                              static_cast<float>(u(e, k, j - 1, i + 1)) +
-                                              static_cast<float>(u(e, k, j, i)) +
-                                              static_cast<float>(u(e, k, j, i + 1)));
-                    const float spd = Kokkos::sqrt(uk * uk + vk * vk);
-                    if (spd > 1.0e-3f) {
-                        const float k_tofd = beljaars_tofd_k(sig_v, z_agl);
-                        v(e, k, j, i) = static_cast<Real>(vk / (1.0f + dt_f * k_tofd * spd));
-                    }
-                }
-            }
+                0.5f * (static_cast<float>(sigma_h(j - 1, i)) + static_cast<float>(sigma_h(j, i))));
+            const float z0_v = (sig_v > 1.0f)
+                                   ? static_cast<float>(z_w.c0(0) + h1_m * z_w.b1(0) + h2_m * z_w.b2(0))
+                                   : 0.0f;
+            CGridStaggeredVColumn col{
+                e, j, i, h1_s, h2_s, h1_n, h2_n, h1_m, h2_m, sig_v, z0_v, dt_f,
+                u, v, km, rho_bar, z_s, dz_s, dz_w
+            };
+            step_pbl_momentum_column<MAX_K>(col, nz, dt, SolverReal(0.0), c_drag_v);
         });
 }
 
@@ -408,15 +404,19 @@ void launch_pbl_w_slope_project(const Grid& grid, State& state, bool has_y, floa
     const int ny = grid.cfg.ny;
     const int nx = grid.cfg.nx;
     const int ng = grid.cfg.ng;
+    const int ny_tot = grid.cfg.ny_tot();
+    const int nx_tot = grid.cfg.nx_tot();
 
-    auto u    = state.u;
-    auto v    = state.v;
-    auto w    = state.w;
-    auto gx_w = grid.gx_w;
-    auto gy_w = grid.gy_w;
-    auto h1   = grid.h_topo1;
-    auto h2   = grid.h_topo2;
-    auto msf  = grid.msf;
+    auto u       = state.u;
+    auto v       = state.v;
+    auto w       = state.w;
+    auto h1      = grid.h_topo1;
+    auto h2      = grid.h_topo2;
+    auto b1_w    = grid.b1_w;
+    auto b2_w    = grid.b2_w;
+    auto inv2dx  = grid.inv_2dx_s;
+    auto inv2dy  = grid.inv_2dy_s;
+    auto msf     = grid.msf;
 
     Kokkos::parallel_for(
         (sign < 0.0f) ? "pbl.w_slope_sub" : "pbl.w_slope_add",
@@ -426,32 +426,39 @@ void launch_pbl_w_slope_project(const Grid& grid, State& state, bool has_y, floa
             const bool flat_y = !has_y || ((h1(j - 1, i) == h1(j + 1, i)) && (h2(j - 1, i) == h2(j + 1, i)));
             if (flat_x && flat_y) return;
 
+            const int im = (i > 0) ? (i - 1) : 0;
+            const int ip = (i < nx_tot - 1) ? (i + 1) : (nx_tot - 1);
+            const int jm = (j > 0) ? (j - 1) : 0;
+            const int jp = (j < ny_tot - 1) ? (j + 1) : (ny_tot - 1);
+            const float dh1_x = (ip > im) ? static_cast<float>((h1(j, ip) - h1(j, im)) * inv2dx(i)) : 0.0f;
+            const float dh2_x = (ip > im) ? static_cast<float>((h2(j, ip) - h2(j, im)) * inv2dx(i)) : 0.0f;
+            const float dh1_y = (has_y && jp > jm) ? static_cast<float>((h1(jp, i) - h1(jm, i)) * inv2dy(j)) : 0.0f;
+            const float dh2_y = (has_y && jp > jm) ? static_cast<float>((h2(jp, i) - h2(jm, i)) * inv2dy(j)) : 0.0f;
             const float mc = static_cast<float>(msf(j, i));
-
-            if (sign > 0.0f) {
-                const float gxw0 = static_cast<float>(gx_w(0, j, i));
-                const float gyw0 = has_y ? static_cast<float>(gy_w(0, j, i)) : 0.0f;
-                const float u0 = 0.5f * (static_cast<float>(u(e, 0, j, i)) +
-                                         static_cast<float>(u(e, 0, j, i + 1)));
-                const float v0 = has_y ? 0.5f * (static_cast<float>(v(e, 0, j, i)) +
-                                                 static_cast<float>(v(e, 0, j + 1, i)))
-                                       : 0.0f;
-                w(e, 0, j, i) = static_cast<Real>(mc * (u0 * gxw0 + v0 * gyw0));
-            }
 
             float u_lo = 0.5f * (static_cast<float>(u(e, 0, j, i)) +
                                  static_cast<float>(u(e, 0, j, i + 1)));
             float v_lo = has_y ? 0.5f * (static_cast<float>(v(e, 0, j, i)) +
                                          static_cast<float>(v(e, 0, j + 1, i)))
                                : 0.0f;
+            if (sign > 0.0f) {
+                const float b1_0 = static_cast<float>(b1_w(0));
+                const float b2_0 = static_cast<float>(b2_w(0));
+                const float gxw0 = dh1_x * b1_0 + dh2_x * b2_0;
+                const float gyw0 = dh1_y * b1_0 + dh2_y * b2_0;
+                w(e, 0, j, i) = static_cast<Real>(mc * (u_lo * gxw0 + v_lo * gyw0));
+            }
+
             for (int k = 1; k < nz; ++k) {
                 const float u_hi = 0.5f * (static_cast<float>(u(e, k, j, i)) +
                                            static_cast<float>(u(e, k, j, i + 1)));
                 const float v_hi = has_y ? 0.5f * (static_cast<float>(v(e, k, j, i)) +
                                                    static_cast<float>(v(e, k, j + 1, i)))
                                          : 0.0f;
-                const float gxk = static_cast<float>(gx_w(k, j, i));
-                const float gyk = has_y ? static_cast<float>(gy_w(k, j, i)) : 0.0f;
+                const float b1_k = static_cast<float>(b1_w(k));
+                const float b2_k = static_cast<float>(b2_w(k));
+                const float gxk  = dh1_x * b1_k + dh2_x * b2_k;
+                const float gyk  = dh1_y * b1_k + dh2_y * b2_k;
                 if (gxk != 0.0f || gyk != 0.0f) {
                     const float w_slope = mc * (0.5f * (u_lo + u_hi) * gxk + 0.5f * (v_lo + v_hi) * gyk);
                     w(e, k, j, i) = static_cast<Real>(static_cast<float>(w(e, k, j, i)) + sign * w_slope);

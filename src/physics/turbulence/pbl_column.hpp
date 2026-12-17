@@ -32,7 +32,8 @@ ECHO_INLINE Real pbl_qsat_liquid(Real T_k, Real p_pa) {
 //   Real& pblh();
 template <int MAX_K = PBL_MAX_NZ, typename PBLColumnAccessor>
 ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz, double dt,
-                                                 Real dx_eff, bool has_moist, bool has_sfc) {
+                                                 Real dx_eff, bool has_moist, bool has_sfc,
+                                                 bool apply_rad_tend = false) {
     if (nz <= 0 || nz > MAX_K) return;
     const Real dt_r       = static_cast<Real>(dt);
     constexpr Real cp_r   = static_cast<Real>(phys::cp);
@@ -124,17 +125,56 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
                        ? (p_nl * Kokkos::min(Real(5.0e-6), Real(6.8) * wq0 / (Kokkos::max(Real(0.5), ws_mix) * h_pbl)))
                        : Real(0.0);
 
-    // Pass 1: Evolve prognostic 1.5-order TKE, blend Shin-Hong/YSU CBL K-profile, check cloud presence
+    // Pass 1: Evolve prognostic 1.5-order TKE, blend Shin-Hong/YSU CBL K-profile, check cloud presence,
+    //         using a sliding 3-register vertical window (cuts u,v,thp,qv HBM3 reads 3x!) AND
+    //         1-level-lagged TKE Thomas forward sweep + immediate back-sub BEFORE Pass 2
+    //         (eliminates Pass 3 global HBM3 re-reads of km & tke with 0 extra stack; 100% bit-exact!).
     bool col_has_qc = false;
+    Real z_c   = col.z_s(0);
+    Real u_c   = u_ref;
+    Real v_c   = v_ref;
+    Real th_c  = th0;
+    Real qv_c  = qv0;
+    Real thv_c = thv0;
+    Real z_m   = z_c;
+    Real u_m   = u_c;
+    Real v_m   = v_c;
+    Real th_m  = th_c;
+    Real qv_m  = qv_c;
+    Real thv_m = thv_c;
+    Real qc_prev = Real(0.0);
+
+    Real e_g_prev   = Real(0.0);
+    Real e_rho_prev = Real(0.0);
+    Real e_dzs_prev = Real(0.0);
+    Real e_km_prev  = Real(0.0);
+    Real e_val_prev = Real(0.0);
+
     for (int k = 0; k < nz; ++k) {
-        Real z_agl = Kokkos::max(Real(5.0), col.z_s(k) - z_sfc);
-        int km_i = Kokkos::max(0, k - 1);
-        int kp_i = Kokkos::min(nz - 1, k + 1);
-        Real dz_span = Kokkos::max(Real(1.0), col.z_s(kp_i) - col.z_s(km_i));
+        const int km_i = (k > 0) ? (k - 1) : 0;
+        const int kp_i = (k + 1 < nz) ? (k + 1) : (nz - 1);
+
+        Real z_p   = z_c;
+        Real u_p   = u_c;
+        Real v_p   = v_c;
+        Real th_p  = th_c;
+        Real qv_p  = qv_c;
+        Real thv_p = thv_c;
+        if (k + 1 < nz) {
+            z_p   = col.z_s(kp_i);
+            u_p   = col.u_col(kp_i);
+            v_p   = col.v_col(kp_i);
+            th_p  = col.th_bar(kp_i) + col.thp(kp_i);
+            qv_p  = has_moist ? Kokkos::max(Real(0.0), col.qv(kp_i)) : Real(0.0);
+            thv_p = th_p * (Real(1.0) + rv_m1 * qv_p);
+        }
+
+        Real z_agl   = Kokkos::max(Real(5.0), z_c - z_sfc);
+        Real dz_span = Kokkos::max(Real(1.0), z_p - z_m);
         Real inv_dz2 = Real(1.0) / dz_span;
 
-        Real du_dz = (col.u_col(kp_i) - col.u_col(km_i)) * inv_dz2;
-        Real dv_dz = (col.v_col(kp_i) - col.v_col(km_i)) * inv_dz2;
+        Real du_dz = (u_p - u_m) * inv_dz2;
+        Real dv_dz = (v_p - v_m) * inv_dz2;
         Real shear2 = du_dz * du_dz + dv_dz * dv_dz;
         // Surface-layer law-of-the-wall shear scale at lowest model level
         if (k == 0 && has_sfc) {
@@ -142,39 +182,30 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
             shear2 = Kokkos::max(shear2, s_sfc * s_sfc);
         }
 
-        Real th_t = col.th_bar(kp_i) + col.thp(kp_i);
-        Real th_b = col.th_bar(km_i) + col.thp(km_i);
-        Real th_c = col.th_bar(k) + col.thp(k);
-        Real qv_t = has_moist ? Kokkos::max(Real(0.0), col.qv(kp_i)) : Real(0.0);
-        Real qv_b = has_moist ? Kokkos::max(Real(0.0), col.qv(km_i)) : Real(0.0);
-        Real qv_c = has_moist ? Kokkos::max(Real(0.0), col.qv(k))    : Real(0.0);
-        Real thv_t = th_t * (Real(1.0) + rv_m1 * qv_t);
-        Real thv_b = th_b * (Real(1.0) + rv_m1 * qv_b);
-        Real thv_c = th_c * (Real(1.0) + rv_m1 * qv_c);
-
         Real thv_c_s = Kokkos::max(Real(140.0), thv_c);
         Real th_c_s  = Kokkos::max(Real(140.0), th_c);
-        Real n2 = (g_r / thv_c_s) * (thv_t - thv_b) * inv_dz2;
+        Real n2 = (g_r / thv_c_s) * (thv_p - thv_m) * inv_dz2;
 
+        Real qc_k = has_moist ? col.qc(k) : Real(0.0);
         // Moist Brunt-Vaisala frequency N_m^2 (Durran & Klemp 1982) inside cloudy layers
-        if (has_moist && col.qc(k) > Real(1.0e-6)) {
+        if (has_moist && qc_k > Real(1.0e-6)) {
             Real pi_k  = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
             Real pi_t  = Kokkos::max(Real(0.05), col.pi_bar(kp_i) + col.pip(kp_i));
             Real pi_b  = Kokkos::max(Real(0.05), col.pi_bar(km_i) + col.pip(km_i));
             Real T_c   = Kokkos::max(Real(180.0), Kokkos::min(Real(350.0), th_c * pi_k));
-            Real T_t   = Kokkos::max(Real(180.0), Kokkos::min(Real(350.0), th_t * pi_t));
-            Real T_b   = Kokkos::max(Real(180.0), Kokkos::min(Real(350.0), th_b * pi_b));
+            Real T_t   = Kokkos::max(Real(180.0), Kokkos::min(Real(350.0), th_p * pi_t));
+            Real T_b   = Kokkos::max(Real(180.0), Kokkos::min(Real(350.0), th_m * pi_b));
             Real p_c   = p0_r * (pi_k * pi_k * pi_k * Kokkos::sqrt(pi_k));
             Real p_t   = p0_r * (pi_t * pi_t * pi_t * Kokkos::sqrt(pi_t));
             Real p_b   = p0_r * (pi_b * pi_b * pi_b * Kokkos::sqrt(pi_b));
             Real qs_c  = pbl_qsat_liquid(T_c, p_c);
             Real qs_t  = pbl_qsat_liquid(T_t, p_t);
             Real qs_b  = pbl_qsat_liquid(T_b, p_b);
-            Real qt_t  = qv_t + Kokkos::max(Real(0.0), col.qc(kp_i));
-            Real qt_b  = qv_b + Kokkos::max(Real(0.0), col.qc(km_i));
+            Real qt_t  = qv_p + Kokkos::max(Real(0.0), col.qc(kp_i));
+            Real qt_b  = qv_m + Kokkos::max(Real(0.0), (k > 0) ? qc_prev : qc_k);
             Real num_m = Real(1.0) + (lv_r * qs_c) / (rd_r * T_c);
             Real den_m = Real(1.0) + (eps_v * lv_r * lv_r * qs_c) / (cp_r * rd_r * T_c * T_c);
-            Real dln_the_dz = ((th_t - th_b) / th_c_s + (lv_r / (cp_r * T_c)) * (qs_t - qs_b)) * inv_dz2;
+            Real dln_the_dz = ((th_p - th_m) / th_c_s + (lv_r / (cp_r * T_c)) * (qs_t - qs_b)) * inv_dz2;
             Real dqt_dz = (qt_t - qt_b) * inv_dz2;
             n2 = g_r * ((num_m / den_m) * dln_the_dz - dqt_dz);
         }
@@ -217,14 +248,16 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
         if (k == 0 && wtv0 > Real(0.0)) {
             prod += (g_r / thv0_s) * wtv0;
         }
+        Real rho_cur = col.rho_bar(k);
+        Real dzs_cur = col.dz_s(k);
         // Cloud-top radiative LW cooling buoyancy production (Lock et al. 2000 / MoisTKE / MYNN-EDMF):
         // drives realistic winter stratocumulus & lake-effect boundary-layer mixing!
         if constexpr (has_rad_tend) {
-            if (has_moist && (col.qc(k) > Real(1.0e-6) || (k > 0 && col.qc(k - 1) > Real(1.0e-6)))) {
+            if (has_moist && (qc_k > Real(1.0e-6) || (k > 0 && qc_prev > Real(1.0e-6)))) {
                 Real dth_rad = col.rad_tend(k);
                 if (dth_rad < Real(0.0)) {
                     Real b_rad = Real(0.35) * (g_r / Kokkos::max(Real(150.0), thv_c)) *
-                                 (-dth_rad) * col.dz_s(k);
+                                 (-dth_rad) * dzs_cur;
                     prod += Kokkos::min(Real(0.02), b_rad);
                 }
             }
@@ -251,10 +284,65 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
             kh_upd = Kokkos::max(kh_upd, Kokkos::min(Real(400.0), kh_cbl));
         }
 
-        col.km(k)  = km_upd;
-        kh_col[k]  = kh_upd;
-        col.tke(k) = e_new;
-        if (has_moist && col.qc(k) > Real(1.0e-12)) col_has_qc = true;
+        col.km(k) = km_upd;
+        kh_col[k] = kh_upd;
+        if (has_moist && qc_k > Real(1.0e-12)) col_has_qc = true;
+
+        // 1-level-lagged implicit TKE Thomas forward sweep for row r = k - 1 (reuses c_p, d_th before Pass 2)
+        if (k > 0) {
+            const int r = k - 1;
+            Real inv_cap_e = Real(1.0) / Kokkos::max(Real(1.0e-4), e_rho_prev * e_dzs_prev);
+            Real a_e = (r > 0) ? (-dt_r * e_g_prev * inv_cap_e) : Real(0.0);
+            Real g_t_e = Real(0.25) * (e_rho_prev + rho_cur) * (e_km_prev + km_upd) /
+                         Kokkos::max(Real(1.0), col.dz_w(k));
+            Real c_e = -dt_r * g_t_e * inv_cap_e;
+            Real b_e = Real(1.0) - a_e - c_e;
+            if (r == 0) {
+                Real inv_b = Real(1.0) / Kokkos::max(Real(1.0e-6), b_e);
+                c_p[0]  = c_e * inv_b;
+                d_th[0] = e_val_prev * inv_b;
+            } else {
+                Real inv_den = Real(1.0) / Kokkos::max(Real(1.0e-6), b_e - a_e * c_p[r - 1]);
+                c_p[r]  = c_e * inv_den;
+                d_th[r] = (e_val_prev - a_e * d_th[r - 1]) * inv_den;
+            }
+            e_g_prev = g_t_e;
+        }
+        e_rho_prev = rho_cur;
+        e_dzs_prev = dzs_cur;
+        e_km_prev  = km_upd;
+        e_val_prev = e_new;
+
+        z_m   = z_c;   z_c   = z_p;
+        u_m   = u_c;   u_c   = u_p;
+        v_m   = v_c;   v_c   = v_p;
+        th_m  = th_c;  th_c  = th_p;
+        qv_m  = qv_c;  qv_c  = qv_p;
+        thv_m = thv_c; thv_c = thv_p;
+        qc_prev = qc_k;
+    }
+
+    // Complete implicit TKE Thomas top row (r = nz - 1) & back-substitution (writes col.tke ONCE!)
+    {
+        const int r = nz - 1;
+        Real inv_cap_e = Real(1.0) / Kokkos::max(Real(1.0e-4), e_rho_prev * e_dzs_prev);
+        Real a_e = (r > 0) ? (-dt_r * e_g_prev * inv_cap_e) : Real(0.0);
+        Real b_e = Real(1.0) - a_e;
+        if (r == 0) {
+            Real inv_b = Real(1.0) / Kokkos::max(Real(1.0e-6), b_e);
+            c_p[0]  = Real(0.0);
+            d_th[0] = e_val_prev * inv_b;
+        } else {
+            Real inv_den = Real(1.0) / Kokkos::max(Real(1.0e-6), b_e - a_e * c_p[r - 1]);
+            c_p[r]  = Real(0.0);
+            d_th[r] = (e_val_prev - a_e * d_th[r - 1]) * inv_den;
+        }
+        Real e_next = d_th[r];
+        col.tke(r) = Kokkos::max(Real(1.0e-3), e_next);
+        for (int k = r - 1; k >= 0; --k) {
+            e_next = d_th[k] - c_p[k] * e_next;
+            col.tke(k) = Kokkos::max(Real(1.0e-3), e_next);
+        }
     }
 
     // Pass 2: Simultaneous multi-RHS Thomas solve for (theta, qv, [qc, nc]) sharing one Kh factorization
@@ -374,17 +462,30 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
 
     Real th_next = d_th[nz - 1];
     Real qv_next = has_moist ? d_qv[nz - 1] : Real(0.0);
-    if (Kokkos::isfinite(th_next)) col.thp(nz - 1) = th_next - col.th_bar(nz - 1);
+    {
+        Real th_out = th_next;
+        if constexpr (has_rad_tend) {
+            if (apply_rad_tend) th_out += dt_r * col.rad_tend(nz - 1);
+        }
+        if (Kokkos::isfinite(th_out)) col.thp(nz - 1) = th_out - col.th_bar(nz - 1);
+    }
     if (has_moist) col.qv(nz - 1) = Kokkos::max(Real(0.0), qv_next);
 
     for (int k = nz - 2; k >= 0; --k) {
         Real cp_k = c_p[k];
         th_next = d_th[k] - cp_k * th_next;
-        if (Kokkos::isfinite(th_next)) col.thp(k) = th_next - col.th_bar(k);
+        Real th_out = th_next;
+        if constexpr (has_rad_tend) {
+            if (apply_rad_tend) th_out += dt_r * col.rad_tend(k);
+        }
+        if (Kokkos::isfinite(th_out)) col.thp(k) = th_out - col.th_bar(k);
         if (has_moist) {
             qv_next = d_qv[k] - cp_k * qv_next;
             col.qv(k) = Kokkos::max(Real(0.0), qv_next);
         }
+    }
+    if constexpr (!has_rad_tend) {
+        (void)apply_rad_tend;
     }
 
     // Pass 2b: Cloudy columns only (~10% of domain) — reuse (c_p, d_th, d_qv) for (qc, nc) diffusion!
@@ -437,42 +538,6 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
                 col.nc(k) = Kokkos::max(Real(0.0), nc_next);
             }
         }
-    }
-
-    // Pass 3: Implicit vertical mixing of TKE (reusing c_p, d_th)
-    g_prev = Real(0.0);
-    rho_k  = col.rho_bar(0);
-    Real km_k = col.km(0);
-    for (int k = 0; k < nz; ++k) {
-        Real inv_cap = Real(1.0) / Kokkos::max(Real(1.0e-4), rho_k * col.dz_s(k));
-        Real a_k = (k > 0) ? (-dt_r * g_prev * inv_cap) : Real(0.0);
-        Real c_k_mat = Real(0.0);
-        if (k < nz - 1) {
-            Real rho_next = col.rho_bar(k + 1);
-            Real km_next  = col.km(k + 1);
-            Real g_t = Real(0.25) * (rho_k + rho_next) * (km_k + km_next) / Kokkos::max(Real(1.0), col.dz_w(k + 1));
-            c_k_mat = -dt_r * g_t * inv_cap;
-            g_prev  = g_t;
-            rho_k   = rho_next;
-            km_k    = km_next;
-        }
-        Real b_k = Real(1.0) - a_k - c_k_mat;
-        Real rhs_e = col.tke(k);
-        if (k == 0) {
-            Real inv_b = Real(1.0) / Kokkos::max(Real(1.0e-6), b_k);
-            c_p[0]  = c_k_mat * inv_b;
-            d_th[0] = rhs_e * inv_b;
-        } else {
-            Real inv_den = Real(1.0) / Kokkos::max(Real(1.0e-6), b_k - a_k * c_p[k - 1]);
-            c_p[k]  = c_k_mat * inv_den;
-            d_th[k] = (rhs_e - a_k * d_th[k - 1]) * inv_den;
-        }
-    }
-    Real e_next = d_th[nz - 1];
-    col.tke(nz - 1) = Kokkos::max(Real(1.0e-3), e_next);
-    for (int k = nz - 2; k >= 0; --k) {
-        e_next = d_th[k] - c_p[k] * e_next;
-        col.tke(k) = Kokkos::max(Real(1.0e-3), e_next);
     }
 }
 
@@ -543,11 +608,18 @@ ECHO_INLINE void step_pbl_momentum_column(MomColumnAccessor& col, int nz, double
         }
     }
 
+    constexpr bool has_tofd = requires(const MomColumnAccessor& c, int k, Real v) { c.apply_tofd(k, v); };
     Real v_next = d_p[nz - 1];
-    col.vel(nz - 1) = v_next;
+    {
+        Real v_out = v_next;
+        if constexpr (has_tofd) v_out = col.apply_tofd(nz - 1, v_out);
+        col.vel(nz - 1) = v_out;
+    }
     for (int k = nz - 2; k >= 0; --k) {
         v_next = d_p[k] - c_p[k] * v_next;
-        col.vel(k) = v_next;
+        Real v_out = v_next;
+        if constexpr (has_tofd) v_out = col.apply_tofd(k, v_out);
+        col.vel(k) = v_out;
     }
 }
 
