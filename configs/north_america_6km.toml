@@ -8,7 +8,7 @@
 preset = "north_america_6to12km"
 n_ens = 1
 hours = 24.0
-out_interval_s = 3600.0
+out_interval_s = 900.0
 rng_seed = 424242
 
 [dynamics]
