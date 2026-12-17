@@ -528,7 +528,10 @@ def main() -> int:
                         geo["z0_land"] = bio["z0_land"]
                         geo["emiss_land"] = bio["emiss_land"]
                         geo["soil_avail"] = bio["soil_avail"]
-                    if "albedo_land" in sfc_obs:
+                        # Preserve 1 km snow-free EarthEnv albedo_land so radiation_column.hpp can
+                        # dynamically blend live snowpack albedo without coarse 15 km GDPS artifacts.
+                        geo["albedo_land"] = bio["albedo_land"]
+                    elif not using_highres_mask and "albedo_land" in sfc_obs:
                         geo["albedo_land"] = np.where(geo["land_mask"] < 0.5, 0.08, sfc_obs["albedo_land"]).astype(np.float32)
                     if sfc_obs:
                         print(f"[echo-prep] Ingested live {args.driver.upper()} surface fields: {sorted(sfc_obs.keys())}", flush=True)

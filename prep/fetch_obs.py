@@ -393,20 +393,33 @@ def fetch_us_metar_obs(
 
         wspd = item.get("wspd")
         wdir = item.get("wdir")
-        if wspd is not None and wdir is not None and str(wdir).upper() != "VRB":
+        if wspd is not None:
             try:
                 spd_ms = float(wspd) * 0.514444
-                dir_deg = float(wdir)
-                if 0.0 <= spd_ms <= 60.0 and 0.0 <= dir_deg <= 360.0:
-                    rad = math.radians(dir_deg)
-                    rows.append({
-                        "station_id": f"METAR_{sid}", "lat": lat, "lon": lon, "z_m": 10.0,
-                        "type": "U10m", "value": -spd_ms * math.sin(rad), "error_std": 1.6, "land_mask": 1.0, "time_s": dt_s,
-                    })
-                    rows.append({
-                        "station_id": f"METAR_{sid}", "lat": lat, "lon": lon, "z_m": 10.0,
-                        "type": "V10m", "value": -spd_ms * math.cos(rad), "error_std": 1.6, "land_mask": 1.0, "time_s": dt_s,
-                    })
+                if 0.0 <= spd_ms <= 60.0:
+                    if spd_ms < 0.05:
+                        u10, v10 = 0.0, 0.0
+                        valid_wind = True
+                    elif wdir is not None and str(wdir).upper() != "VRB":
+                        dir_deg = float(wdir)
+                        if 0.0 <= dir_deg <= 360.0:
+                            rad = math.radians(dir_deg)
+                            u10 = -spd_ms * math.sin(rad)
+                            v10 = -spd_ms * math.cos(rad)
+                            valid_wind = True
+                        else:
+                            valid_wind = False
+                    else:
+                        valid_wind = False
+                    if valid_wind:
+                        rows.append({
+                            "station_id": f"METAR_{sid}", "lat": lat, "lon": lon, "z_m": 10.0,
+                            "type": "U10m", "value": u10, "error_std": 1.6, "land_mask": 1.0, "time_s": dt_s,
+                        })
+                        rows.append({
+                            "station_id": f"METAR_{sid}", "lat": lat, "lon": lon, "z_m": 10.0,
+                            "type": "V10m", "value": v10, "error_std": 1.6, "land_mask": 1.0, "time_s": dt_s,
+                        })
             except (TypeError, ValueError):
                 pass
 
@@ -576,7 +589,7 @@ def fetch_amdar_obs(
     raw = resp.json() if resp.text.strip() else []
     target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else None
     recs: list[dict[str, Any]] = []
-    for item in raw if isinstance(raw, list) else []:
+    for idx, item in enumerate(raw if isinstance(raw, list) else []):
         try:
             lat = float(item["lat"])
             lon = float(item["lon"])
@@ -616,8 +629,9 @@ def fetch_amdar_obs(
                     wspd_kt, wdir_deg = None, None
             except (TypeError, ValueError):
                 wspd_kt, wdir_deg = None, None
+        ac_raw = str(item.get("acType") or "AC").strip().replace(",", "_") or "AC"
         recs.append({
-            "flight_id": item.get("acType") or "AMDAR",
+            "flight_id": f"AMDAR_{idx:04d}_{ac_raw}",
             "lat": lat,
             "lon": lon,
             "fl_ft": fl,
