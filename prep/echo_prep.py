@@ -32,6 +32,8 @@ from fetch_drivers import (
     extract_compact_lbc_slice,
     fetch_eccc_multilevel_grib,
     fetch_eccc_surface_grib,
+    fetch_gfs_multilevel_grib,
+    fetch_gfs_surface_grib,
     fetch_glsea_sst,
     latest_valid_cycle,
     regrid_grib_to_echo,
@@ -360,7 +362,7 @@ def write_echo_compact_lbc(
 def main() -> int:
     p = argparse.ArgumentParser(description="ECHO real-case data preparation pipeline (echo-prep)")
     p.add_argument("--preset", "--domain", dest="preset", choices=sorted(PRESETS.keys()), default="great_lakes_2km")
-    p.add_argument("--driver", choices=["gdps", "geps", "rdps", "rap", "rrfs", "hrrr", "synthetic"], default="gdps")
+    p.add_argument("--driver", choices=["gdps", "geps", "rdps", "gfs", "rap", "rrfs", "hrrr", "synthetic"], default="gdps")
     p.add_argument("--synthetic", action="store_true", help="Shorthand for --driver synthetic")
     p.add_argument("--synthetic-regime", choices=["auto", "lake_effect", "derecho", "north_america_5day"], default="auto")
     p.add_argument("--geps-member", type=int, default=0, help="GEPS ensemble member index (0=control, 1..20=perturbed)")
@@ -495,10 +497,14 @@ def main() -> int:
         # BEFORE building 3D SLEVE z_s_3d so real terrain feeds consistently into every vertical interpolation!
         sfc_obs: dict[str, np.ndarray] = {}
         h_topo_driver: np.ndarray | None = None
-        if args.driver in ("gdps", "geps", "rdps"):
+        if args.driver in ("gdps", "geps", "rdps", "gfs"):
             try:
-                sfc_grib = fetch_eccc_surface_grib(
-                    args.driver, cycle_utc, 0, raw_dir, member=args.geps_member
+                sfc_grib = (
+                    fetch_gfs_surface_grib(cycle_utc, 0, raw_dir)
+                    if args.driver == "gfs"
+                    else fetch_eccc_surface_grib(
+                        args.driver, cycle_utc, 0, raw_dir, member=args.geps_member
+                    )
                 )
                 if sfc_grib is not None:
                     p_est = (101325.0 * (1.0 - 2.25577e-5 * np.clip(geo["h_topo"].astype(np.float64), 0.0, 6500.0)) ** 5.25588).astype(np.float32)
@@ -549,6 +555,8 @@ def main() -> int:
                 grib_file = fetch_eccc_multilevel_grib(
                     args.driver, cycle_utc, h, raw_dir, member=args.geps_member
                 )
+            elif args.driver == "gfs":
+                grib_file = fetch_gfs_multilevel_grib(cycle_utc, h, raw_dir)
             else:
                 if args.driver == "rap":
                     url = build_rap_grib_url(cycle_utc, h)
@@ -580,8 +588,12 @@ def main() -> int:
             else:
                 slices.append(sl)
 
-        src_tag = "GDPS_15km" if args.driver == "gdps" else (
-            f"GEPS_MEM{args.geps_member:02d}" if args.driver == "geps" else args.driver.upper()
+        src_tag = (
+            "GDPS_15km" if args.driver == "gdps" else (
+                f"GEPS_MEM{args.geps_member:02d}" if args.driver == "geps" else (
+                    "GFS_0p25" if args.driver == "gfs" else args.driver.upper()
+                )
+            )
         )
         water = geo["land_mask"] < 0.5
         sst_def = np.clip(301.0 - 0.55 * np.maximum(0.0, coords["lat"] - 22.0), 271.5, 303.0).astype(np.float32)

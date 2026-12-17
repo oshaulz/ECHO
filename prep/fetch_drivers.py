@@ -15,14 +15,22 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
+import ssl
 import time
 from typing import Any
+import urllib.error
+import urllib.request
 import numpy as np
 
 try:
     import requests
 except ImportError:
     requests = None
+
+try:
+    import certifi
+except ImportError:
+    certifi = None
 
 try:
     from scipy.spatial import cKDTree
@@ -54,6 +62,7 @@ WCPS_DATAMART_BASE = "https://dd.weather.gc.ca/model_wcps/1km/netcdf"
 RAP_AWS_BASE = "https://noaa-rap-pds.s3.amazonaws.com"
 RRFS_AWS_BASE = "https://noaa-rrfs-pds.s3.amazonaws.com"
 HRRR_AWS_BASE = "https://noaa-hrrr-bdp-pds.s3.amazonaws.com"
+GFS_AWS_BASE = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
 GLSEA_ERDDAP_BASE = "https://apps.glerl.noaa.gov/erddap/griddap/GLSEA_ACSPO_GCS.nc"
 # Verified actual_range of GLSEA_ACSPO_GCS on apps.glerl.noaa.gov:
 # latitude: [38.874987, 50.605975], longitude: [-92.419951, -75.881640]
@@ -77,6 +86,13 @@ RDPS_PRESSURE_LEVELS_HPA = [
     1015, 1000, 985, 970, 950, 925, 900, 875, 850, 800,
     750, 700, 650, 600, 550, 500, 450, 400, 350, 300,
     250, 200, 150, 100, 70, 50, 30, 20, 10,
+]
+
+# Standard GFS 0.25-deg troposphere + stratosphere isobaric levels up to 10 hPa (~32 km)
+GFS_PRESSURE_LEVELS_HPA = [
+    1000, 975, 950, 925, 900, 850, 800, 750, 700, 650,
+    600, 550, 500, 450, 400, 350, 300, 250, 200, 150,
+    100, 70, 50, 30, 20, 10,
 ]
 
 
@@ -374,12 +390,24 @@ def build_hrrr_grib_url(cycle_utc: datetime, lead_hr: int) -> str:
     return f"{HRRR_AWS_BASE}/hrrr.{ymd}/conus/hrrr.t{hh}z.wrfprsf{ff}.grib2"
 
 
+def build_gfs_grib_url(cycle_utc: datetime, lead_hr: int) -> str:
+    """Construct NOAA GFS 0.25-deg global AWS Open Data GRIB2 URL."""
+    ymd = cycle_utc.strftime("%Y%m%d")
+    hh = f"{cycle_utc.hour:02d}"
+    fff = f"{lead_hr:03d}"
+    return f"{GFS_AWS_BASE}/gfs.{ymd}/{hh}/atmos/gfs.t{hh}z.pgrb2.0p25.f{fff}"
+
+
 def latest_valid_cycle(driver: str, now_utc: datetime | None = None, hours: int = 0) -> datetime:
     """Return the latest published synoptic/hourly cycle UTC for a given NWP driver."""
     now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     if driver in ("gdps", "geps"):
         ref = now - timedelta(hours=5)
         hh = (ref.hour // 12) * 12
+        return ref.replace(hour=hh, minute=0, second=0, microsecond=0)
+    if driver == "gfs":
+        ref = now - timedelta(hours=5)
+        hh = (ref.hour // 6) * 6
         return ref.replace(hour=hh, minute=0, second=0, microsecond=0)
     if driver == "rdps":
         ref = now - timedelta(hours=3)
@@ -411,14 +439,27 @@ def latest_valid_cycle(driver: str, now_utc: datetime | None = None, hours: int 
 
 def _list_datamart_grib_links(dir_url: str, timeout: int = 30, retries: int = 3) -> list[str]:
     """Parse .grib2 href filenames from an ECCC MSC Datamart Apache directory index."""
-    if requests is None:
-        return []
     for attempt in range(retries):
         try:
-            r = requests.get(dir_url, timeout=timeout)
-            if r.status_code == 200:
-                return re.findall(r'href="([^"]+\.grib2)"', r.text)
-            if r.status_code == 404:
+            if requests is not None:
+                r = requests.get(dir_url, timeout=timeout)
+                if r.status_code == 200:
+                    return re.findall(r'href="([^"]+\.grib2)"', r.text)
+                if r.status_code == 404:
+                    return []
+            else:
+                req = urllib.request.Request(dir_url, headers={"User-Agent": "ECHO-NWP/1.0"})
+                ctx = (
+                    ssl.create_default_context(cafile=certifi.where())
+                    if certifi is not None
+                    else ssl.create_default_context()
+                )
+                with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                    if resp.status == 200:
+                        txt = resp.read().decode("utf-8", errors="replace")
+                        return re.findall(r'href="([^"]+\.grib2)"', txt)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
                 return []
         except Exception:
             pass
@@ -516,10 +557,18 @@ def fetch_eccc_multilevel_grib(
     dir_files: list[str] = []
     for durl in candidate_dirs:
         links = _list_datamart_grib_links(durl + "/", timeout=30)
-        if links:
-            found_dir = durl
-            dir_files = links
-            break
+        if not links:
+            continue
+        stamp_iso = cycle_utc.strftime("%Y%m%dT%HZ")
+        stamp_old = cycle_utc.strftime("%Y%m%d%H")
+        has_date_stamps = any(re.search(r"20\d{6}", fn) for fn in links)
+        dated_links = [fn for fn in links if (stamp_iso in fn or stamp_old in fn)]
+        if has_date_stamps and not dated_links:
+            # Never silently substitute today's /today/ files for a different requested cycle date!
+            continue
+        found_dir = durl
+        dir_files = dated_links if dated_links else links
+        break
 
     if found_dir and dir_files:
         stamp_iso = cycle_utc.strftime("%Y%m%dT%HZ")
@@ -638,10 +687,17 @@ def fetch_eccc_surface_grib(
     dir_files: list[str] = []
     for durl in candidate_dirs:
         links = _list_datamart_grib_links(durl + "/", timeout=25)
-        if links:
-            found_dir = durl
-            dir_files = links
-            break
+        if not links:
+            continue
+        stamp_iso = cycle_utc.strftime("%Y%m%dT%HZ")
+        stamp_old = cycle_utc.strftime("%Y%m%d%H")
+        has_date_stamps = any(re.search(r"20\d{6}", fn) for fn in links)
+        dated_links = [fn for fn in links if (stamp_iso in fn or stamp_old in fn)]
+        if has_date_stamps and not dated_links:
+            continue
+        found_dir = durl
+        dir_files = dated_links if dated_links else links
+        break
     if not found_dir or not dir_files:
         return None
 
@@ -725,6 +781,253 @@ def fetch_eccc_surface_grib(
     return merged_path
 
 
+def _http_fetch_bytes(
+    url: str,
+    byte_range: tuple[int, int | None] | None = None,
+    timeout: int = 60,
+    retries: int = 3,
+    session: Any = None,
+) -> bytes:
+    """Fetch raw bytes (full object or HTTP Range slice) with retry/backoff and urllib fallback."""
+    headers = {"User-Agent": "ECHO-NWP/1.0 (+https://github.com/echo-nwp)"}
+    if byte_range is not None:
+        b0, b1 = byte_range
+        headers["Range"] = f"bytes={b0}-{b1}" if b1 is not None else f"bytes={b0}-"
+
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        try:
+            if requests is not None:
+                getter = session.get if session is not None else requests.get
+                with getter(url, headers=headers, timeout=timeout) as r:
+                    if r.status_code not in (200, 206):
+                        r.raise_for_status()
+                    return r.content
+            req = urllib.request.Request(url, headers=headers)
+            ctx = (
+                ssl.create_default_context(cafile=certifi.where())
+                if certifi is not None
+                else ssl.create_default_context()
+            )
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                if resp.status not in (200, 206):
+                    raise RuntimeError(f"HTTP {resp.status} for {url}")
+                return resp.read()
+        except Exception as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(1.0 * (attempt + 1))
+    assert last_err is not None
+    raise last_err
+
+
+def _parse_gfs_idx(idx_text: str) -> list[dict[str, Any]]:
+    """Parse a NOAA GFS .idx inventory into ordered GRIB2 byte-range message descriptors."""
+    raw: list[dict[str, Any]] = []
+    for line in idx_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(":")
+        if len(parts) < 6:
+            continue
+        try:
+            offset = int(parts[1])
+        except ValueError:
+            continue
+        raw.append({
+            "offset": offset,
+            "end": None,
+            "var": parts[3].strip(),
+            "level": parts[4].strip(),
+            "fcst": parts[5].strip(),
+        })
+    raw.sort(key=lambda r: r["offset"])
+    for i in range(len(raw) - 1):
+        raw[i]["end"] = raw[i + 1]["offset"] - 1
+    return raw
+
+
+def _coalesce_contiguous_ranges(records: list[dict[str, Any]]) -> list[tuple[int, int | None]]:
+    """Merge strictly contiguous GRIB2 byte ranges (next_offset == cur_end + 1) to cut HTTP calls."""
+    if not records:
+        return []
+    ordered = sorted(records, key=lambda r: r["offset"])
+    spans: list[tuple[int, int | None]] = []
+    cur_start = int(ordered[0]["offset"])
+    cur_end: int | None = ordered[0]["end"]
+    for rec in ordered[1:]:
+        s = int(rec["offset"])
+        e = rec["end"]
+        if cur_end is not None and s == cur_end + 1:
+            cur_end = e
+        else:
+            spans.append((cur_start, cur_end))
+            cur_start = s
+            cur_end = e
+    spans.append((cur_start, cur_end))
+    return spans
+
+
+def _download_gfs_idx_subset(
+    grib_url: str,
+    dst_path: Path,
+    records: list[dict[str, Any]],
+    timeout: int = 60,
+    max_workers: int = 8,
+) -> Path:
+    """Download selected GFS .idx GRIB2 records via coalesced parallel HTTP Range requests."""
+    spans = _coalesce_contiguous_ranges(records)
+    if not spans:
+        raise RuntimeError(f"No matching GRIB2 records selected for {grib_url}")
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    sess = requests.Session() if requests is not None else None
+    try:
+        def _dl_span(sp: tuple[int, int | None]) -> bytes:
+            return _http_fetch_bytes(grib_url, byte_range=sp, timeout=timeout, retries=3, session=sess)
+
+        chunks: list[bytes] = []
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(spans))) as ex:
+            for blob in ex.map(_dl_span, spans):
+                chunks.append(blob)
+    finally:
+        if sess is not None:
+            sess.close()
+
+    tmp = dst_path.with_suffix(".grib2.tmp")
+    with open(tmp, "wb") as fout:
+        for blob in chunks:
+            fout.write(blob)
+    tmp.replace(dst_path)
+    return dst_path
+
+
+def fetch_gfs_multilevel_grib(
+    cycle_utc: datetime,
+    lead_hr: int,
+    raw_dir: Path,
+    timeout: int = 60,
+) -> Path:
+    """Download GFS 0.25-deg 3D isobaric GRIB2 subset via AWS S3 .idx byte-range requests.
+
+    Selects HGT, TMP, UGRD, VGRD, SPFH (falling back to RH on any level missing SPFH) on
+    GFS_PRESSURE_LEVELS_HPA (1000..10 hPa) plus surface PRES and HGT (~45 MB vs ~520 MB full file).
+    """
+    ymd = cycle_utc.strftime("%Y%m%d")
+    hh = f"{cycle_utc.hour:02d}"
+    dst_path = raw_dir / f"gfs_3d_{ymd}{hh}_f{lead_hr:03d}.grib2"
+    if dst_path.exists() and dst_path.stat().st_size > 16384:
+        return dst_path
+
+    grib_url = build_gfs_grib_url(cycle_utc, lead_hr)
+    idx_bytes = _http_fetch_bytes(grib_url + ".idx", timeout=min(30, timeout), retries=3)
+    entries = _parse_gfs_idx(idx_bytes.decode("utf-8", errors="replace"))
+    if not entries:
+        raise RuntimeError(f"Empty or unparseable GFS .idx inventory at {grib_url}.idx")
+
+    wanted_lvls = {f"{hpa} mb" for hpa in GFS_PRESSURE_LEVELS_HPA}
+    selected: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    spfh_lvls: set[str] = set()
+    rh_by_lvl: dict[str, dict[str, Any]] = {}
+
+    for rec in entries:
+        fcst_l = rec["fcst"].lower()
+        if "ave" in fcst_l or "acc" in fcst_l or "min" in fcst_l or "max" in fcst_l:
+            continue
+        var = rec["var"]
+        lvl = rec["level"]
+        key = (var, lvl)
+        if key in seen_keys:
+            continue
+        if lvl in wanted_lvls:
+            if var in ("HGT", "TMP", "UGRD", "VGRD", "SPFH"):
+                selected.append(rec)
+                seen_keys.add(key)
+                if var == "SPFH":
+                    spfh_lvls.add(lvl)
+            elif var == "RH":
+                rh_by_lvl[lvl] = rec
+        elif lvl == "surface" and var in ("PRES", "HGT"):
+            selected.append(rec)
+            seen_keys.add(key)
+
+    # Fallback to RH on any requested isobaric level where SPFH was absent
+    for lvl, rec in rh_by_lvl.items():
+        if lvl not in spfh_lvls:
+            selected.append(rec)
+
+    n_tmp = sum(1 for r in selected if r["var"] == "TMP" and r["level"] in wanted_lvls)
+    if n_tmp < 5:
+        raise RuntimeError(
+            f"GFS 3D .idx selection for {cycle_utc.isoformat()} f{lead_hr:03d} found only {n_tmp} TMP levels"
+        )
+    return _download_gfs_idx_subset(grib_url, dst_path, selected, timeout=timeout)
+
+
+def fetch_gfs_surface_grib(
+    cycle_utc: datetime,
+    lead_hr: int,
+    raw_dir: Path,
+    timeout: int = 60,
+) -> Path | None:
+    """Download GFS 0.25-deg surface/soil/2m/10m GRIB2 subset via AWS S3 .idx byte-range requests.
+
+    Non-fatal: returns None if unavailable. Fetches LAND, HGT, PRES, ICEC, TMP (skin + water SST),
+    WEASD, SNOD, top-layer TSOIL/SOILW (0-0.1 m), 2m TMP/SPFH/DPT/RH, and 10m UGRD/VGRD (~8 MB).
+    """
+    ymd = cycle_utc.strftime("%Y%m%d")
+    hh = f"{cycle_utc.hour:02d}"
+    dst_path = raw_dir / f"gfs_sfc_{ymd}{hh}_f{lead_hr:03d}.grib2"
+    if dst_path.exists() and dst_path.stat().st_size > 4096:
+        return dst_path
+
+    grib_url = build_gfs_grib_url(cycle_utc, lead_hr)
+    try:
+        idx_bytes = _http_fetch_bytes(grib_url + ".idx", timeout=min(30, timeout), retries=3)
+        entries = _parse_gfs_idx(idx_bytes.decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    if not entries:
+        return None
+
+    wanted_pairs = {
+        ("LAND", "surface"),
+        ("HGT", "surface"),
+        ("PRES", "surface"),
+        ("ICEC", "surface"),
+        ("TMP", "surface"),
+        ("WEASD", "surface"),
+        ("SNOD", "surface"),
+        ("TSOIL", "0-0.1 m below ground"),
+        ("SOILW", "0-0.1 m below ground"),
+        ("TMP", "2 m above ground"),
+        ("SPFH", "2 m above ground"),
+        ("DPT", "2 m above ground"),
+        ("RH", "2 m above ground"),
+        ("UGRD", "10 m above ground"),
+        ("VGRD", "10 m above ground"),
+    }
+    selected: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for rec in entries:
+        fcst_l = rec["fcst"].lower()
+        if "ave" in fcst_l or "acc" in fcst_l or "min" in fcst_l or "max" in fcst_l:
+            continue
+        key = (rec["var"], rec["level"])
+        if key in wanted_pairs and key not in seen_keys:
+            selected.append(rec)
+            seen_keys.add(key)
+
+    if not selected:
+        return None
+    try:
+        return _download_gfs_idx_subset(grib_url, dst_path, selected, timeout=timeout)
+    except Exception:
+        return None
+
+
 def regrid_surface_grib_to_echo(
     grib_path: str | Path,
     dst_lat: np.ndarray,
@@ -795,16 +1098,18 @@ def regrid_surface_grib_to_echo(
         return out.reshape(ny, nx)
 
     out: dict[str, np.ndarray] = {}
-    # Pass 0: Extract real driver land-sea mask FIRST (unless high-res 2 km mask is preserved!)
-    if not preserve_land_mask:
-        for ds in ds_list:
-            for vname, da in ds.data_vars.items():
-                vn = vname.lower()
-                sname = str(da.attrs.get("GRIB_shortName", vn)).lower()
-                gname = str(da.attrs.get("GRIB_name", da.attrs.get("long_name", ""))).lower()
-                lvl_type = str(da.attrs.get("GRIB_typeOfLevel", "")).lower()
-                if sname in ("lsm", "land", "sftlf") or ("land" in gname and ("mask" in gname or "cover" in gname or "proportion" in gname)):
-                    if lvl_type in ("surface", ""):
+    raw_land_da = None
+    # Pass 0: Extract real driver land-sea mask FIRST (always keep raw_land_da for water-masked SST!)
+    for ds in ds_list:
+        for vname, da in ds.data_vars.items():
+            vn = vname.lower()
+            sname = str(da.attrs.get("GRIB_shortName", vn)).lower()
+            gname = str(da.attrs.get("GRIB_name", da.attrs.get("long_name", ""))).lower()
+            lvl_type = str(da.attrs.get("GRIB_typeOfLevel", "")).lower()
+            if sname in ("lsm", "land", "sftlf") or ("land" in gname and ("mask" in gname or "cover" in gname or "proportion" in gname)):
+                if lvl_type in ("surface", ""):
+                    raw_land_da = da
+                    if not preserve_land_mask:
                         arr = _regrid_2d(da)
                         if arr is not None:
                             if float(np.nanmax(arr)) > 1.5:
@@ -814,6 +1119,7 @@ def regrid_surface_grib_to_echo(
                             water = dst_land_mask < 0.5
 
     raw_sst_da = None
+    raw_tskin_da = None
     raw_ice_da = None
     raw_u10_da = None
     raw_v10_da = None
@@ -858,6 +1164,7 @@ def regrid_surface_grib_to_echo(
                         arr = arr * 0.01
                     out["albedo_land"] = np.where(water, 0.08, np.clip(arr, 0.06, 0.85)).astype(np.float32)
             elif (sname in ("skt", "ts", "tg", "radt") or (sname == "t" and lvl_type == "surface") or ("skin temp" in gname or "radiative temp" in gname or "surface temp" in gname)):
+                raw_tskin_da = da
                 arr = _regrid_2d(da)
                 if arr is not None:
                     if float(np.nanmedian(arr)) < 150.0:
@@ -949,18 +1256,34 @@ def regrid_surface_grib_to_echo(
             out["u10m"] = u_rg.astype(np.float32)
             out["v10m"] = v_rg.astype(np.float32)
 
-    # Coastline-preserving water-only interpolation for SST & sea/lake ice cover
-    if raw_sst_da is not None or raw_ice_da is not None:
-        ref_da = raw_sst_da if raw_sst_da is not None else raw_ice_da
+    # Coastline-preserving water-only interpolation for SST & sea/lake ice cover.
+    # For drivers without a separate WTMP field (e.g. GFS 0.25-deg), derive ocean/lake SST cleanly
+    # from native TMP:surface masked strictly to water pixels (LAND < 0.5) so land never contaminates coastlines.
+    use_tskin_as_sst = (raw_sst_da is None and raw_tskin_da is not None and raw_land_da is not None)
+    if raw_sst_da is not None or use_tskin_as_sst or raw_ice_da is not None:
+        sst_src_da = raw_sst_da if raw_sst_da is not None else (raw_tskin_da if use_tskin_as_sst else None)
+        ref_da = sst_src_da if sst_src_da is not None else raw_ice_da
         slat = np.asarray(ref_da["latitude"].values, dtype=np.float64)
         slon = ((np.asarray(ref_da["longitude"].values, dtype=np.float64) + 180.0) % 360.0) - 180.0
         s2_lat, s2_lon = (np.meshgrid(slon, slat)[::-1]) if slat.ndim == 1 else (slat, slon)
-        if raw_sst_da is not None:
-            sst_raw = np.asarray(raw_sst_da.values, dtype=np.float64)
+        has_sst = False
+        if sst_src_da is not None:
+            sst_raw = np.asarray(sst_src_da.values, dtype=np.float64)
             while sst_raw.ndim > 2:
                 sst_raw = sst_raw[0]
             if np.any(np.isfinite(sst_raw)) and float(np.nanmedian(sst_raw)) < 150.0:
                 sst_raw = sst_raw + 273.15
+            if use_tskin_as_sst:
+                land_raw = np.asarray(raw_land_da.values, dtype=np.float64)
+                while land_raw.ndim > 2:
+                    land_raw = land_raw[0]
+                if land_raw.shape == sst_raw.shape:
+                    if np.any(np.isfinite(land_raw)) and float(np.nanmax(land_raw)) > 1.5:
+                        land_raw = land_raw * 0.01
+                    sst_raw = np.where(np.isfinite(land_raw) & (land_raw < 0.5), sst_raw, np.nan)
+                    has_sst = bool(np.any(np.isfinite(sst_raw)))
+            else:
+                has_sst = True
         else:
             sst_raw = np.full(s2_lat.shape, 277.0, dtype=np.float64)
         if raw_ice_da is not None:
@@ -973,12 +1296,12 @@ def regrid_surface_grib_to_echo(
         else:
             ice_raw = np.zeros(s2_lat.shape, dtype=np.float64)
 
-        if raw_sst_da is not None:
+        if has_sst:
             # Fill NaN SST on sea-ice covered water pixels with seawater freezing point (271.35 K)
             # so coastline_preserving_lake_interp never pulls warm southern SST into frozen Hudson Bay!
             if raw_ice_da is not None and ice_raw.shape == s2_lat.shape:
                 sst_raw = np.where((~np.isfinite(sst_raw)) & (ice_raw > 0.1), 271.35, sst_raw)
-            # Crop global GDPS grid to destination bbox + 2 deg margin before KDTree
+            # Crop global GDPS/GFS grid to destination bbox + 2 deg margin before KDTree
             in_box = (
                 (s2_lat >= float(np.min(q_lat)) - 2.0) & (s2_lat <= float(np.max(q_lat)) + 2.0) &
                 (s2_lon >= float(np.min(q_lon)) - 2.0) & (s2_lon <= float(np.max(q_lon)) + 2.0)
@@ -1147,24 +1470,37 @@ def fetch_glsea_sst(
 
 
 def download_file(url: str, dst: Path, timeout: int = 60, retries: int = 3) -> Path:
-    """Stream-download a remote GRIB2/NetCDF driver file with retry/backoff."""
-    if requests is None:
-        raise RuntimeError("requests package required for remote downloads")
+    """Stream-download a remote GRIB2/NetCDF driver file with retry/backoff (requests or stdlib urllib)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and dst.stat().st_size > 1024:
         return dst
     last_err: Exception | None = None
     for attempt in range(retries):
         try:
-            with requests.get(url, stream=True, timeout=timeout) as r:
-                r.raise_for_status()
-                tmp = dst.with_suffix(dst.suffix + ".part")
-                with open(tmp, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=1 << 20):
-                        if chunk:
+            tmp = dst.with_suffix(dst.suffix + ".part")
+            if requests is not None:
+                with requests.get(url, stream=True, timeout=timeout) as r:
+                    r.raise_for_status()
+                    with open(tmp, "wb") as f:
+                        for chunk in r.iter_content(chunk_size=1 << 20):
+                            if chunk:
+                                f.write(chunk)
+            else:
+                req = urllib.request.Request(url, headers={"User-Agent": "ECHO-NWP/1.0"})
+                ctx = (
+                    ssl.create_default_context(cafile=certifi.where())
+                    if certifi is not None
+                    else ssl.create_default_context()
+                )
+                with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                    with open(tmp, "wb") as f:
+                        while True:
+                            chunk = resp.read(1 << 20)
+                            if not chunk:
+                                break
                             f.write(chunk)
-                tmp.replace(dst)
-                return dst
+            tmp.replace(dst)
+            return dst
         except Exception as exc:
             last_err = exc
             if attempt + 1 < retries:

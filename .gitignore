@@ -41,6 +41,8 @@ output/
 !assets/echo-logo.png
 !assets/benchmarks/*.png
 *.gif
+*.mp4
+colab_bundle/
 viz_na/
 viz_na_*/
 static_geo/
