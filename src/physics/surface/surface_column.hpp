@@ -163,7 +163,6 @@ template <typename SurfaceColumnAccessor>
 ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
                                      Real d_precip_ice_mm = Real(0.0)) {
     constexpr Real p0_r     = static_cast<Real>(phys::p0);
-    constexpr Real cp_rd    = static_cast<Real>(phys::cp / phys::Rd);
     constexpr Real g_r      = static_cast<Real>(phys::g);
     constexpr Real t0_r     = static_cast<Real>(phys::T0);
     constexpr Real sigma_sb = Real(5.670374419e-8);
@@ -185,7 +184,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
     Real u1_spd = Kokkos::sqrt(u1_s * u1_s + v1_s * v1_s);
 
     Real pi1_v = Kokkos::max(Real(0.2), col.pi1());
-    Real p1    = p0_r * Kokkos::pow(pi1_v, cp_rd);
+    Real p1    = p0_r * (pi1_v * pi1_v * pi1_v * Kokkos::sqrt(pi1_v));
     Real rho1  = col.rho1();
     Real th1   = col.th1();
     Real qv1   = Kokkos::max(Real(0.0), col.qv1());
@@ -471,7 +470,6 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
 template <typename SurfaceColumnAccessor>
 ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
     constexpr Real p0_r   = static_cast<Real>(phys::p0);
-    constexpr Real cp_rd  = static_cast<Real>(phys::cp / phys::Rd);
     constexpr Real g_r    = static_cast<Real>(phys::g);
     constexpr Real nu_air = Real(1.5e-5);
     constexpr bool has_qsoil0  = requires(const SurfaceColumnAccessor& c) { c.q_soil0(); };
@@ -485,7 +483,7 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
     const Real u1_spd = Kokkos::sqrt(u1_v * u1_v + v1_v * v1_v);
 
     const Real pi1_v = Kokkos::max(Real(0.2), col.pi1());
-    const Real p1    = p0_r * Kokkos::pow(pi1_v, cp_rd);
+    const Real p1    = p0_r * (pi1_v * pi1_v * pi1_v * Kokkos::sqrt(pi1_v));
     const Real rho1  = col.rho1();
     const Real th1   = col.th1();
     const Real qv1   = Kokkos::max(Real(0.0), col.qv1());

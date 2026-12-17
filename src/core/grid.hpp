@@ -111,6 +111,7 @@ struct Grid {
     View2D<Real> h_topo;   // Total terrain height [m]
     View2D<Real> h_topo1;  // Large-scale SLEVE terrain component [m]
     View2D<Real> h_topo2;  // Small-scale SLEVE terrain component [m]
+    View2D<Real> sigma_h;  // Cached high-pass subgrid terrain std-dev [m] for Beljaars (2004) TOFD
     View2D<Real> lat;      // Latitude [deg]
     View2D<Real> lon;      // Longitude [deg]
     View2D<Real> msf;      // Map scale factor m (1.0 if disabled)

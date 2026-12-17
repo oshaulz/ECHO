@@ -7,10 +7,11 @@ namespace {
 
 struct CGridRadColumn {
     int e, j, i;
+    Real h1_c, h2_c;
     View4D<Real> v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke;
     View4D<StorageReal> v_rad;
     ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
-    Grid::MetricView v_dz_s;
+    Grid::MetricView v_z_s, v_dz_s;
     View2D<Real> v_lat, v_lon, v_land_mask, v_ice_frac, v_alb_land, v_em_land;
     View2D<Real> v_slope_x, v_slope_y, v_sky_view;
     View3D<Real> v_snow_swe, v_t_skin, v_sw_down, v_sw_net_sfc, v_lw_down, v_lw_net_sfc;
@@ -27,10 +28,11 @@ struct CGridRadColumn {
     ECHO_INLINE Real snow_swe() const    { return v_snow_swe(e, j, i); }
     ECHO_INLINE Real t_skin() const      { return v_t_skin(e, j, i); }
 
-    ECHO_INLINE Real th_bar(int k) const  { return v_th_bar(k, j, i); }
-    ECHO_INLINE Real pi_bar(int k) const  { return v_pi_bar(k, j, i); }
-    ECHO_INLINE Real rho_bar(int k) const { return v_rho_bar(k, j, i); }
-    ECHO_INLINE Real dz_s(int k) const    { return v_dz_s(k, j, i); }
+    ECHO_INLINE Real z_s_k(int k) const   { return v_z_s.c0(k) + h1_c * v_z_s.b1(k) + h2_c * v_z_s.b2(k); }
+    ECHO_INLINE Real th_bar(int k) const  { return v_th_bar.eval_at_z(z_s_k(k)); }
+    ECHO_INLINE Real pi_bar(int k) const  { return v_pi_bar.eval_at_z(z_s_k(k)); }
+    ECHO_INLINE Real rho_bar(int k) const { return v_rho_bar.eval_at_z(z_s_k(k)); }
+    ECHO_INLINE Real dz_s(int k) const    { return v_dz_s.c0(k) + h1_c * v_dz_s.b1(k) + h2_c * v_dz_s.b2(k); }
 
     ECHO_INLINE Real thp(int k) const { return v_thp(e, k, j, i); }
     ECHO_INLINE Real pip(int k) const { return v_pip(e, k, j, i); }
@@ -87,7 +89,10 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
     auto th_bar  = ref.theta_bar;
     auto pi_bar  = ref.pi_bar;
     auto rho_bar = ref.rho_bar;
+    auto z_s     = grid.z_s;
     auto dz_s    = grid.dz_s;
+    auto h1      = grid.h_topo1;
+    auto h2      = grid.h_topo2;
     auto lat     = grid.lat;
     auto lon     = grid.lon;
 
@@ -105,20 +110,37 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
     auto lw_down    = state.sfc.lw_down;
     auto lw_net_sfc = state.sfc.lw_net;
 
-    Kokkos::parallel_for(
-        "radiation.correlated_k_column",
-        make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
-        KOKKOS_LAMBDA(int e, int j, int i) {
-            CGridRadColumn col{
-                e, j, i,
-                thp, pip, qv, qc, nc, qi, qir, bir, ni, tke, rad,
-                th_bar, pi_bar, rho_bar, dz_s,
-                lat, lon, land_mask, ice_frac, alb_land, em_land,
-                slope_x, slope_y, sky_view,
-                snow_swe, t_skin, sw_down, sw_net_sfc, lw_down, lw_net_sfc
-            };
-            compute_radiation_column(col, nz, doy, utc_now, has_moist, has_ice);
-        });
+    if (nz <= 64) {
+        Kokkos::parallel_for(
+            "radiation.correlated_k_column_64",
+            make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
+            KOKKOS_LAMBDA(int e, int j, int i) {
+                CGridRadColumn col{
+                    e, j, i, h1(j, i), h2(j, i),
+                    thp, pip, qv, qc, nc, qi, qir, bir, ni, tke, rad,
+                    th_bar, pi_bar, rho_bar, z_s, dz_s,
+                    lat, lon, land_mask, ice_frac, alb_land, em_land,
+                    slope_x, slope_y, sky_view,
+                    snow_swe, t_skin, sw_down, sw_net_sfc, lw_down, lw_net_sfc
+                };
+                compute_radiation_column<64>(col, nz, doy, utc_now, has_moist, has_ice);
+            });
+    } else {
+        Kokkos::parallel_for(
+            "radiation.correlated_k_column",
+            make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
+            KOKKOS_LAMBDA(int e, int j, int i) {
+                CGridRadColumn col{
+                    e, j, i, h1(j, i), h2(j, i),
+                    thp, pip, qv, qc, nc, qi, qir, bir, ni, tke, rad,
+                    th_bar, pi_bar, rho_bar, z_s, dz_s,
+                    lat, lon, land_mask, ice_frac, alb_land, em_land,
+                    slope_x, slope_y, sky_view,
+                    snow_swe, t_skin, sw_down, sw_net_sfc, lw_down, lw_net_sfc
+                };
+                compute_radiation_column<RAD_MAX_NZ>(col, nz, doy, utc_now, has_moist, has_ice);
+            });
+    }
 }
 
 void apply_radiation_tendency(const Grid& grid, const ModelConfig& mcfg,
