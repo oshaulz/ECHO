@@ -66,10 +66,12 @@ struct MemberObsCache {
     std::vector<double> w_c;    // (nz * ny * nx)
     std::vector<double> dbz;    // (nz * ny * nx)
 
-    std::vector<double> t2m;    // (ny * nx)
-    std::vector<double> q2m;    // (ny * nx)
-    std::vector<double> u10m;   // (ny * nx)
-    std::vector<double> v10m;   // (ny * nx)
+    std::vector<double> t2m;     // (ny * nx)
+    std::vector<double> t2m_ref; // (ny * nx) SLEVE reference T_bar(0) = theta_bar(0)*pi_bar(0)
+    std::vector<double> q2m;     // (ny * nx)
+    std::vector<double> q2m_ref; // (ny * nx) SLEVE reference qv_bar(0)
+    std::vector<double> u10m;    // (ny * nx)
+    std::vector<double> v10m;    // (ny * nx)
 
     inline size_t idx2(int j, int i) const {
         return static_cast<size_t>(j) * static_cast<size_t>(nx) + static_cast<size_t>(i);
@@ -101,10 +103,20 @@ struct MemberObsCache {
             auto s_t2m = Kokkos::subview(state.sfc.t2m, e, Kokkos::ALL, Kokkos::ALL);
             auto h_t2m = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_t2m);
             t2m.resize(n2);
+            auto h_thb = ref.host_theta_bar();
+            auto h_pib = ref.host_pi_bar();
+            const bool has_tref = (h_thb.n_tab > 0 && h_pib.n_tab > 0);
+            t2m_ref.resize(has_tref ? n2 : 0u);
             for (int j = 0; j < ny; ++j) {
                 const int gj = ng + j;
                 for (int i = 0; i < nx; ++i) {
-                    t2m[idx2(j, i)] = static_cast<double>(h_t2m(gj, ng + i));
+                    const int gi = ng + i;
+                    const size_t id2 = idx2(j, i);
+                    t2m[id2] = static_cast<double>(h_t2m(gj, gi));
+                    if (has_tref) {
+                        t2m_ref[id2] = static_cast<double>(h_thb(0, gj, gi)) *
+                                       static_cast<double>(h_pib(0, gj, gi));
+                    }
                 }
             }
         }
@@ -112,10 +124,18 @@ struct MemberObsCache {
             auto s_q2m = Kokkos::subview(state.sfc.q2m, e, Kokkos::ALL, Kokkos::ALL);
             auto h_q2m = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_q2m);
             q2m.resize(n2);
+            auto h_qvb = ref.host_qv_bar();
+            const bool has_qref = (h_qvb.n_tab > 0);
+            q2m_ref.resize(has_qref ? n2 : 0u);
             for (int j = 0; j < ny; ++j) {
                 const int gj = ng + j;
                 for (int i = 0; i < nx; ++i) {
-                    q2m[idx2(j, i)] = static_cast<double>(h_q2m(gj, ng + i));
+                    const int gi = ng + i;
+                    const size_t id2 = idx2(j, i);
+                    q2m[id2] = static_cast<double>(h_q2m(gj, gi));
+                    if (has_qref) {
+                        q2m_ref[id2] = static_cast<double>(h_qvb(0, gj, gi));
+                    }
                 }
             }
         }
@@ -341,8 +361,24 @@ struct MemberObsCache {
         const auto t = static_cast<da::ObsType>(ob.type);
         const double z_m = static_cast<double>(ob.z_m);
         switch (t) {
-            case da::ObsType::T2m: return sample_2d(t2m, x_src, y_src);
-            case da::ObsType::Q2m: return sample_2d(q2m, x_src, y_src);
+            case da::ObsType::T2m: {
+                double val = sample_2d(t2m, x_src, y_src);
+                if (!t2m_ref.empty()) {
+                    const double ox = static_cast<double>(ob.x_m);
+                    const double oy = static_cast<double>(ob.y_m);
+                    val += sample_2d(t2m_ref, ox, oy) - sample_2d(t2m_ref, x_src, y_src);
+                }
+                return val;
+            }
+            case da::ObsType::Q2m: {
+                double val = sample_2d(q2m, x_src, y_src);
+                if (!q2m_ref.empty()) {
+                    const double ox = static_cast<double>(ob.x_m);
+                    const double oy = static_cast<double>(ob.y_m);
+                    val = std::max(0.0, val + (sample_2d(q2m_ref, ox, oy) - sample_2d(q2m_ref, x_src, y_src)));
+                }
+                return val;
+            }
             case da::ObsType::U10m: {
                 const double u0 = sample_2d(u10m, x_src, y_src);
                 const double v0 = sample_2d(v10m, x_src, y_src);
@@ -486,6 +522,49 @@ void copy_morphed_member_fields(const State& src, int e_src, State& dst, int e_d
     cp3(src.sfc.v10m, dst.sfc.v10m);
 }
 
+// Bilinearly sample an L1-cached ReferenceState::RefView on SLEVE level k at fractional (fi, fj).
+// Used to morph total T2m/Q2m/Qv as terrain-referenced anomalies relative to the hydrostatic
+// SLEVE reference state (exact identity on flat terrain; avoids dragging alpine lapse-rate
+// temperatures across sloped mountains during horizontal morphing).
+ECHO_INLINE double sample_ref_2d(const ReferenceState::RefView& f, int k, int ng,
+                                 int nx, int ny, bool per_x, bool per_y,
+                                 double fi, double fj) {
+    const int i0_raw = static_cast<int>(Kokkos::floor(fi));
+    const int j0_raw = static_cast<int>(Kokkos::floor(fj));
+    const double wx  = Kokkos::max(0.0, Kokkos::min(1.0, fi - static_cast<double>(i0_raw)));
+    const double wy  = (ny > 1) ? Kokkos::max(0.0, Kokkos::min(1.0, fj - static_cast<double>(j0_raw))) : 0.0;
+    const int i0 = ng + wrap_or_clamp_i(i0_raw, nx, per_x);
+    const int i1 = ng + wrap_or_clamp_i(i0_raw + 1, nx, per_x);
+    const int j0 = ng + wrap_or_clamp_i(j0_raw, ny, per_y);
+    const int j1 = ng + wrap_or_clamp_i(j0_raw + 1, ny, per_y);
+    const double v00 = static_cast<double>(f(k, j0, i0));
+    const double v10 = static_cast<double>(f(k, j0, i1));
+    const double v01 = static_cast<double>(f(k, j1, i0));
+    const double v11 = static_cast<double>(f(k, j1, i1));
+    return (1.0 - wy) * ((1.0 - wx) * v00 + wx * v10) +
+           wy * ((1.0 - wx) * v01 + wx * v11);
+}
+
+ECHO_INLINE double sample_ref_t2m_2d(const ReferenceState::RefView& th_bar,
+                                     const ReferenceState::RefView& pi_bar,
+                                     int ng, int nx, int ny, bool per_x, bool per_y,
+                                     double fi, double fj) {
+    const int i0_raw = static_cast<int>(Kokkos::floor(fi));
+    const int j0_raw = static_cast<int>(Kokkos::floor(fj));
+    const double wx  = Kokkos::max(0.0, Kokkos::min(1.0, fi - static_cast<double>(i0_raw)));
+    const double wy  = (ny > 1) ? Kokkos::max(0.0, Kokkos::min(1.0, fj - static_cast<double>(j0_raw))) : 0.0;
+    const int i0 = ng + wrap_or_clamp_i(i0_raw, nx, per_x);
+    const int i1 = ng + wrap_or_clamp_i(i0_raw + 1, nx, per_x);
+    const int j0 = ng + wrap_or_clamp_i(j0_raw, ny, per_y);
+    const int j1 = ng + wrap_or_clamp_i(j0_raw + 1, ny, per_y);
+    const double v00 = static_cast<double>(th_bar(0, j0, i0)) * static_cast<double>(pi_bar(0, j0, i0));
+    const double v10 = static_cast<double>(th_bar(0, j0, i1)) * static_cast<double>(pi_bar(0, j0, i1));
+    const double v01 = static_cast<double>(th_bar(0, j1, i0)) * static_cast<double>(pi_bar(0, j1, i0));
+    const double v11 = static_cast<double>(th_bar(0, j1, i1)) * static_cast<double>(pi_bar(0, j1, i1));
+    return (1.0 - wy) * ((1.0 - wx) * v00 + wx * v10) +
+           wy * ((1.0 - wx) * v01 + wx * v11);
+}
+
 // Single-field 3D GPU bicubic pullback using precomputed 2D cell-center inverse map (fi_c, fj_c)
 void pull_scalar_4d_from_map_2d(const View4D<Real>& src_f, int e_src,
                                 const View4D<Real>& dst_f, int e_dst,
@@ -503,10 +582,36 @@ void pull_scalar_4d_from_map_2d(const View4D<Real>& src_f, int e_src,
         });
 }
 
+// Terrain-referenced 3D GPU bicubic pullback for total vapor qv (morphs anomaly qv - qv_bar)
+void pull_qv_4d_from_map_2d(const View4D<Real>& src_qv, int e_src,
+                            const View4D<Real>& dst_qv, int e_dst,
+                            const ReferenceState::RefView& r_qvb,
+                            const View2D<double>& fi_c, const View2D<double>& fj_c,
+                            int nx, int ny, int nz, int ng,
+                            bool per_x, bool per_y) {
+    const bool has_qref = (r_qvb.n_tab > 0);
+    Kokkos::parallel_for(
+        "gale.morph2d_qv",
+        make_policy_3d({0, 0, 0}, {nz, ny, nx}),
+        KOKKOS_LAMBDA(int k, int j, int i) {
+            const double fi = fi_c(j, i);
+            const double fj = fj_c(j, i);
+            const int gj = ng + j;
+            const int gi = ng + i;
+            double val = sample_2d_clamped_cubic(src_qv, e_src, k, ng, nx, ny, per_x, per_y, fi, fj);
+            if (has_qref) {
+                val += static_cast<double>(r_qvb(k, gj, gi)) -
+                       sample_ref_2d(r_qvb, k, ng, nx, ny, per_x, per_y, fi, fj);
+            }
+            if (val < 0.0) val = 0.0;
+            dst_qv(e_dst, k, gj, gi) = static_cast<Real>(val);
+        });
+}
+
 // GPU-resident 5-pass Horizontal-SO(2) morph for k-uniform 2D morph fields (the common case!)
 // Precomputes 2D Newton inversions & SO(2) rotations once (60x fewer inversions) and pulls all
 // 3D & 2D fields directly on ExecSpace with ZERO host mirror copies of 4D State views.
-void apply_morph_2d_gpu(const Grid& grid,
+void apply_morph_2d_gpu(const Grid& grid, const ReferenceState& ref,
                         const View2D<double>& d_dx, const View2D<double>& d_dy,
                         const State& src, int e_src,
                         State& dst, int e_dst) {
@@ -539,7 +644,7 @@ void apply_morph_2d_gpu(const Grid& grid,
     // 1. Cell-centered 3D scalars & hydrometeors
     pull_scalar_4d_from_map_2d(src.theta_p, e_src, dst.theta_p, e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, false);
     pull_scalar_4d_from_map_2d(src.pi_p,    e_src, dst.pi_p,    e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, false);
-    pull_scalar_4d_from_map_2d(src.qv,      e_src, dst.qv,      e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
+    pull_qv_4d_from_map_2d(src.qv, e_src, dst.qv, e_dst, ref.qv_bar, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y);
     pull_scalar_4d_from_map_2d(src.qc,      e_src, dst.qc,      e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
     pull_scalar_4d_from_map_2d(src.nc,      e_src, dst.nc,      e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
     pull_scalar_4d_from_map_2d(src.qr,      e_src, dst.qr,      e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
@@ -651,7 +756,7 @@ void apply_morph_2d_gpu(const Grid& grid,
             });
     }
 
-    // 5. 2D Surface diagnostic fields (t2m, q2m, and SO(2)-rotated u10m, v10m)
+    // 5. 2D Surface diagnostic fields (terrain-referenced t2m, q2m, and SO(2)-rotated u10m, v10m)
     {
         auto s_t2m = src.sfc.t2m;
         auto s_q2m = src.sfc.q2m;
@@ -661,6 +766,11 @@ void apply_morph_2d_gpu(const Grid& grid,
         auto d_q2m = dst.sfc.q2m;
         auto d_u10 = dst.sfc.u10m;
         auto d_v10 = dst.sfc.v10m;
+        auto r_thb = ref.theta_bar;
+        auto r_pib = ref.pi_bar;
+        auto r_qvb = ref.qv_bar;
+        const bool has_tref = (r_thb.n_tab > 0 && r_pib.n_tab > 0);
+        const bool has_qref = (r_qvb.n_tab > 0);
         Kokkos::parallel_for(
             "gale.morph2d_sfc",
             Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}),
@@ -672,8 +782,18 @@ void apply_morph_2d_gpu(const Grid& grid,
                 const int gj = ng + j;
                 const int gi = ng + i;
 
-                const double t2_v = sample_2d_clamped_cubic(s_t2m, e_src, ng, nx, ny, per_x, per_y, fi, fj);
-                double q2_v       = sample_2d_clamped_cubic(s_q2m, e_src, ng, nx, ny, per_x, per_y, fi, fj);
+                double t2_v = sample_2d_clamped_cubic(s_t2m, e_src, ng, nx, ny, per_x, per_y, fi, fj);
+                if (has_tref) {
+                    const double tref_d = static_cast<double>(r_thb(0, gj, gi)) * static_cast<double>(r_pib(0, gj, gi));
+                    const double tref_s = sample_ref_t2m_2d(r_thb, r_pib, ng, nx, ny, per_x, per_y, fi, fj);
+                    t2_v += (tref_d - tref_s);
+                }
+                double q2_v = sample_2d_clamped_cubic(s_q2m, e_src, ng, nx, ny, per_x, per_y, fi, fj);
+                if (has_qref) {
+                    const double qref_d = static_cast<double>(r_qvb(0, gj, gi));
+                    const double qref_s = sample_ref_2d(r_qvb, 0, ng, nx, ny, per_x, per_y, fi, fj);
+                    q2_v += (qref_d - qref_s);
+                }
                 if (q2_v < 0.0) q2_v = 0.0;
                 const double u10_s = sample_2d_clamped_cubic(s_u10, e_src, ng, nx, ny, per_x, per_y, fi, fj);
                 const double v10_s = sample_2d_clamped_cubic(s_v10, e_src, ng, nx, ny, per_x, per_y, fi, fj);
@@ -693,7 +813,7 @@ void apply_morph_2d_gpu(const Grid& grid,
 }
 
 // GPU-resident 5-pass Horizontal-SO(2) morph for general k-varying 3D morph fields
-void apply_morph_3d_gpu(const Grid& grid,
+void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
                         const View3D<double>& d_dx, const View3D<double>& d_dy,
                         const State& src, int e_src,
                         State& dst, int e_dst) {
@@ -716,6 +836,8 @@ void apply_morph_3d_gpu(const Grid& grid,
         auto s_qc  = src.qc;      auto d_qc  = dst.qc;
         auto s_nc  = src.nc;      auto d_nc  = dst.nc;
         auto s_tke = src.tke;     auto d_tke = dst.tke;
+        auto r_qvb = ref.qv_bar;
+        const bool has_qref = (r_qvb.n_tab > 0);
         Kokkos::parallel_for(
             "gale.morph3d_scalars_a",
             make_policy_3d({0, 0, 0}, {nz, ny, nx}),
@@ -731,7 +853,12 @@ void apply_morph_3d_gpu(const Grid& grid,
 
                 d_thp(e_dst, k, gj, gi) = static_cast<Real>(sample_2d_clamped_cubic(s_thp, e_src, k, ng, nx, ny, per_x, per_y, fi, fj));
                 d_pip(e_dst, k, gj, gi) = static_cast<Real>(sample_2d_clamped_cubic(s_pip, e_src, k, ng, nx, ny, per_x, per_y, fi, fj));
-                d_qv(e_dst, k, gj, gi)  = static_cast<Real>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_qv,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
+                double qv_v = sample_2d_clamped_cubic(s_qv, e_src, k, ng, nx, ny, per_x, per_y, fi, fj);
+                if (has_qref) {
+                    qv_v += static_cast<double>(r_qvb(k, gj, gi)) -
+                            sample_ref_2d(r_qvb, k, ng, nx, ny, per_x, per_y, fi, fj);
+                }
+                d_qv(e_dst, k, gj, gi)  = static_cast<Real>(Kokkos::max(0.0, qv_v));
                 d_qc(e_dst, k, gj, gi)  = static_cast<Real>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_qc,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
                 d_nc(e_dst, k, gj, gi)  = static_cast<Real>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_nc,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
                 d_tke(e_dst, k, gj, gi) = static_cast<Real>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_tke, e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
@@ -839,7 +966,7 @@ void apply_morph_3d_gpu(const Grid& grid,
             });
     }
 
-    // 5. 2D Surface diagnostic fields (t2m, q2m, and SO(2)-rotated u10m, v10m)
+    // 5. 2D Surface diagnostic fields (terrain-referenced t2m, q2m, and SO(2)-rotated u10m, v10m)
     {
         auto s_t2m = src.sfc.t2m;
         auto s_q2m = src.sfc.q2m;
@@ -849,6 +976,11 @@ void apply_morph_3d_gpu(const Grid& grid,
         auto d_q2m = dst.sfc.q2m;
         auto d_u10 = dst.sfc.u10m;
         auto d_v10 = dst.sfc.v10m;
+        auto r_thb = ref.theta_bar;
+        auto r_pib = ref.pi_bar;
+        auto r_qvb = ref.qv_bar;
+        const bool has_tref = (r_thb.n_tab > 0 && r_pib.n_tab > 0);
+        const bool has_qref = (r_qvb.n_tab > 0);
         Kokkos::parallel_for(
             "gale.morph3d_sfc",
             Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}),
@@ -862,8 +994,18 @@ void apply_morph_3d_gpu(const Grid& grid,
                 const int gj = ng + j;
                 const int gi = ng + i;
 
-                const double t2_v = sample_2d_clamped_cubic(s_t2m, e_src, ng, nx, ny, per_x, per_y, fi, fj);
-                double q2_v       = sample_2d_clamped_cubic(s_q2m, e_src, ng, nx, ny, per_x, per_y, fi, fj);
+                double t2_v = sample_2d_clamped_cubic(s_t2m, e_src, ng, nx, ny, per_x, per_y, fi, fj);
+                if (has_tref) {
+                    const double tref_d = static_cast<double>(r_thb(0, gj, gi)) * static_cast<double>(r_pib(0, gj, gi));
+                    const double tref_s = sample_ref_t2m_2d(r_thb, r_pib, ng, nx, ny, per_x, per_y, fi, fj);
+                    t2_v += (tref_d - tref_s);
+                }
+                double q2_v = sample_2d_clamped_cubic(s_q2m, e_src, ng, nx, ny, per_x, per_y, fi, fj);
+                if (has_qref) {
+                    const double qref_d = static_cast<double>(r_qvb(0, gj, gi));
+                    const double qref_s = sample_ref_2d(r_qvb, 0, ng, nx, ny, per_x, per_y, fi, fj);
+                    q2_v += (qref_d - qref_s);
+                }
                 if (q2_v < 0.0) q2_v = 0.0;
                 const double u10_s = sample_2d_clamped_cubic(s_u10, e_src, ng, nx, ny, per_x, per_y, fi, fj);
                 const double v10_s = sample_2d_clamped_cubic(s_v10, e_src, ng, nx, ny, per_x, per_y, fi, fj);
@@ -1042,14 +1184,14 @@ void record_single_member_obs_slot(const Grid& grid, const ReferenceState& ref,
         });
 }
 
-template <typename ZsView, typename WxfView, typename WyfView>
+template <typename ZsView, typename WxfView, typename WyfView, typename WvView>
 void assemble_continuity_fluxes(int e, int nx, int ny, int nz, int ng,
                                 bool per_x, bool per_y, bool use_msf,
                                 const View4D<Real>& s_u, const View4D<Real>& s_v, const View4D<Real>& s_w,
                                 const GaleView3D<double>& thvb, const GaleView3D<double>& thvw,
                                 const GaleView3D<double>& dww, const ZsView& zs,
                                 const WxfView& wxf, const WyfView& wyf,
-                                const GaleView3D<float>& wv,
+                                const WvView& wv,
                                 const GaleView2D<float>& inv_m2_f,
                                 const GaleView3D<double>& fx, const GaleView3D<double>& fy,
                                 const GaleView3D<double>& fz) {
@@ -1649,7 +1791,7 @@ void HorizontalMorphField::mean_shift(double& mean_dx_m, double& mean_dy_m) cons
     mean_dy_m = sy * inv;
 }
 
-void HorizontalMorphField::apply_to_member(const Grid& grid, const ReferenceState& /*ref*/,
+void HorizontalMorphField::apply_to_member(const Grid& grid, const ReferenceState& ref,
                                            const State& src, int e_src,
                                            State& dst, int e_dst) const {
     const int nx = grid.cfg.nx;
@@ -1680,7 +1822,7 @@ void HorizontalMorphField::apply_to_member(const Grid& grid, const ReferenceStat
             Kokkos::deep_copy(d_dx, h_dx);
             Kokkos::deep_copy(d_dy, h_dy);
         }
-        apply_morph_2d_gpu(grid, d_dx, d_dy, src, e_src, dst, e_dst);
+        apply_morph_2d_gpu(grid, ref, d_dx, d_dy, src, e_src, dst, e_dst);
     } else {
         // Upload full 3D (nz, ny, nx) morph field for k-varying diffeomorphisms
         View3D<double> d_dx("gale.morph.dx3d", nz, ny, nx);
@@ -1706,7 +1848,7 @@ void HorizontalMorphField::apply_to_member(const Grid& grid, const ReferenceStat
             Kokkos::deep_copy(d_dx, h_dx);
             Kokkos::deep_copy(d_dy, h_dy);
         }
-        apply_morph_3d_gpu(grid, d_dx, d_dy, src, e_src, dst, e_dst);
+        apply_morph_3d_gpu(grid, ref, d_dx, d_dy, src, e_src, dst, e_dst);
     }
 
     bc::fill_dynamics_halos(dst, grid.cfg);

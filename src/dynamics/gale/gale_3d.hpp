@@ -72,6 +72,10 @@ public:
     void import_from_state(const State& state);
     void export_to_state(State& state) const;
     void reset_mass_baselines(const State& state);
+    void invalidate_halos() {
+        halos_valid_      = false;
+        qcond_mask_valid_ = false;
+    }
 
     // Operational Davies lateral boundary relaxation & large-scale spectral nudging
     void apply_davies_lbc(State& state, double dt);
@@ -125,8 +129,29 @@ private:
 
     // Precomputed 2D helper arrays on interior (ny, nx)
     // (3D reference/metric fields read directly from ref_ and grid_ -> 0 B/cell duplication!)
-    View2D<double> davies_wt_;   // (ny, nx)
-    View2D<double> coriolis_;    // (ny, nx)
+    View2D<double>      davies_wt_;      // (ny, nx)
+    View2D<double>      coriolis_;       // (ny, nx)
+    GaleView2D<float>   m_2d_;           // (ny, nx) coalesced FP32 map-scale factor m(j,i) (0 sqrt/div in FFSL!)
+    GaleView2D<uint8_t> flat_col_mask_;  // (ny, nx) static 2D terrain-slope bitmask for exact flat-terrain skips
+
+    // Preallocated 2D boundary velocity staging planes (eliminates per-step cudaMalloc/cudaFree!)
+    GaleView2D<float>   u_n_east_;       // (ny, nz)
+    GaleView2D<float>   v_n_north_;      // (nx, nz)
+
+    // Preallocated 16x16 active-tile uint64_t k-bitmasks for bit-exact 3x3 hydrometeor & qcond skipping
+    View2D<uint64_t>    hydro_mask1_;    // (nt_y, nt_x) raw active k-bits after Z1 (scalar 1)
+    View2D<uint64_t>    hydro_mask2_;    // (nt_y, nt_x) raw active k-bits after Z1 (scalar 2)
+    View2D<uint64_t>    hydro_p2_1_;     // (nt_y, nt_x) 1D-dilated active k-bits for Pass 2 (scalar 1)
+    View2D<uint64_t>    hydro_p2_2_;     // (nt_y, nt_x) 1D-dilated active k-bits for Pass 2 (scalar 2)
+    View2D<uint64_t>    hydro_dil1_;     // (nt_y, nt_x) 3x3 dilated active k-bits for Pass 3/Z2 (scalar 1)
+    View2D<uint64_t>    hydro_dil2_;     // (nt_y, nt_x) 3x3 dilated active k-bits for Pass 3/Z2 (scalar 2)
+    View2D<uint64_t>    qcond_tile_mask_;// (nt_y, nt_x) union active k-bits of (qc|qr|qi) for Step 2D/3.3
+    bool                qcond_mask_valid_ = false;
+
+    // Guarded single-halo-sync tracking (skips redundant top-of-step halo fill between consecutive steps)
+    bool                halos_valid_          = false;
+    const void*         last_halo_state_ptr_  = nullptr;
+    double              last_halo_sim_time_s_ = -1.0e30;
 
     // Conservative dry air density (n_ens, nz, ny, nx) in FP64 (i-stride-1 matching State) for < 1e-13 conservation
     View4D<double> rho_dry_;
