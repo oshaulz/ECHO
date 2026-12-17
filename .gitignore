@@ -39,6 +39,7 @@ output/
 *.csv
 *.png
 !assets/echo-logo.png
+!assets/benchmarks/*.png
 *.gif
 viz_na/
 viz_na_*/
