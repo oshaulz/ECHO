@@ -3027,7 +3027,7 @@ bool ForecastWriter::append_step(double sim_time_s,
             if (nc_sync(ncid) != NC_NOERR) ok = false;
         }
 
-        // Optional zero-HDF5-lock live binary frame stream ($ECHO_STREAM_DIR/f{HHH}.bin)
+        // Optional zero-HDF5-lock live binary frame stream ($ECHO_STREAM_DIR/f{HHH}.bin or f{HHH}m{MM}.bin)
         if (!stream_dir_.empty() && stream_stride_ > 0) {
             const int st   = stream_stride_;
             const int ny_s = j.ny / st;
@@ -3047,9 +3047,15 @@ bool ForecastWriter::append_step(double sim_time_s,
                     find_buf(v_v500_mean_)
                 };
                 std::vector<float> slab(n_s);
-                const int hour_idx = static_cast<int>(std::lround(j.sim_time_s / 3600.0));
+                const int total_min = std::max(0, static_cast<int>(std::lround(j.sim_time_s / 60.0)));
+                const int hour_idx  = total_min / 60;
+                const int min_rem   = total_min % 60;
                 char fname[32];
-                std::snprintf(fname, sizeof(fname), "f%03d.bin", std::max(0, hour_idx));
+                if (min_rem == 0) {
+                    std::snprintf(fname, sizeof(fname), "f%03d.bin", hour_idx);
+                } else {
+                    std::snprintf(fname, sizeof(fname), "f%03dm%02d.bin", hour_idx, min_rem);
+                }
                 const std::string final_path = stream_dir_ + "/" + fname;
                 const std::string tmp_path   = final_path + ".tmp";
                 std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
