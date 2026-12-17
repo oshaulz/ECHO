@@ -167,11 +167,11 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
     if (otype == ObsType::U10m) return interp2d(u10m);
     if (otype == ObsType::V10m) return interp2d(v10m);
 
-    // 3D observation: match upper-air RAOB/AMDAR obs (Theta3D/Qv3D/U3D/V3D/T3D) against true MSL z_s(k)
-    // (consistent with apply_surface_obs_oi), and keep radar/W3D heights in AGL.
+    // 3D observation: match upper-air RAOB/AMDAR and MRMS 3D radar obs against true MSL z_s(k)
+    // (consistent with apply_surface_obs_oi and prep/ingest_fused_radar.py), keeping W3D in AGL.
     const bool use_msl = (otype == ObsType::Theta3D || otype == ObsType::Qv3D ||
                           otype == ObsType::U3D || otype == ObsType::V3D ||
-                          otype == ObsType::T3D);
+                          otype == ObsType::T3D || otype == ObsType::RadarDBZ);
     Real z_ref = use_msl ? Real(0.0) : z_w(0, gj0, gi0);
     int k0 = 0;
     Real wz = Real(0.0);
@@ -629,7 +629,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                             const auto obt = static_cast<ObsType>(ob.type);
                             const bool is_ua_msl = (obt == ObsType::Theta3D || obt == ObsType::Qv3D ||
                                                     obt == ObsType::U3D || obt == ObsType::V3D ||
-                                                    obt == ObsType::T3D);
+                                                    obt == ObsType::T3D || obt == ObsType::RadarDBZ);
                             SolverReal gz_cmp = is_ua_msl ? gz_msl : gz_agl;
                             SolverReal rz = Kokkos::abs(gz_cmp - static_cast<SolverReal>(ob.z_m)) * inv_rz;
                             if (rz >= SolverReal(2.0)) continue;
@@ -985,7 +985,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                         const auto obt = static_cast<ObsType>(ob.type);
                         const bool is_ua_msl = (obt == ObsType::Theta3D || obt == ObsType::Qv3D ||
                                                 obt == ObsType::U3D || obt == ObsType::V3D ||
-                                                obt == ObsType::T3D);
+                                                obt == ObsType::T3D || obt == ObsType::RadarDBZ);
                         SolverReal gz_cmp = is_ua_msl ? gz_msl : gz_agl;
                         SolverReal dz_o = Kokkos::abs(gz_cmp - static_cast<SolverReal>(ob.z_m));
                         SolverReal rz = dz_o * inv_rz;
