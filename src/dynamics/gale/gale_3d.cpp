@@ -21,39 +21,6 @@ namespace echo::gale {
 
 namespace {
 
-// File-scope accessor for CUDA-safe post-PBL/post-Davies 10 m wind & 2 m T/q diagnostic refresh
-struct GaleRefreshU10Col {
-    int e, j, i;
-    View4D<Real> v_u, v_v, v_thp, v_pip, v_qv, v_t_soil, v_q_soil;
-    ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
-    Grid::MetricView v_dz_s;
-    View2D<Real> v_land_mask, v_z0_land, v_soil_avail, v_sst, v_ice_frac;
-    View3D<Real> v_snow_swe, v_t_ice, v_t_skin, v_ustar, v_u10m, v_v10m, v_t2m, v_q2m;
-
-    ECHO_INLINE Real dz0() const        { return v_dz_s(0, j, i); }
-    ECHO_INLINE Real u1() const         { return Real(0.5) * (v_u(e, 0, j, i) + v_u(e, 0, j, i + 1)); }
-    ECHO_INLINE Real v1() const         { return Real(0.5) * (v_v(e, 0, j, i) + v_v(e, 0, j + 1, i)); }
-    ECHO_INLINE Real pi1() const        { return v_pi_bar(0, j, i) + v_pip(e, 0, j, i); }
-    ECHO_INLINE Real rho1() const       { return v_rho_bar(0, j, i); }
-    ECHO_INLINE Real th1() const        { return v_th_bar(0, j, i) + v_thp(e, 0, j, i); }
-    ECHO_INLINE Real qv1() const        { return v_qv(e, 0, j, i); }
-    ECHO_INLINE Real land_mask() const  { return v_land_mask(j, i); }
-    ECHO_INLINE Real z0_land() const    { return v_z0_land(j, i); }
-    ECHO_INLINE Real soil_avail() const { return v_soil_avail(j, i); }
-    ECHO_INLINE Real q_soil0() const    { return v_q_soil(e, 0, j, i); }
-    ECHO_INLINE Real sst() const        { return v_sst(j, i); }
-    ECHO_INLINE Real ice_frac() const   { return v_ice_frac(j, i); }
-    ECHO_INLINE Real snow_swe() const   { return v_snow_swe(e, j, i); }
-    ECHO_INLINE Real t_ice() const      { return v_t_ice(e, j, i); }
-    ECHO_INLINE Real t_skin() const     { return v_t_skin(e, j, i); }
-    ECHO_INLINE Real t_soil(int l) const { return v_t_soil(e, l, j, i); }
-    ECHO_INLINE Real ustar() const      { return v_ustar(e, j, i); }
-    ECHO_INLINE Real& u10m()            { return v_u10m(e, j, i); }
-    ECHO_INLINE Real& v10m()            { return v_v10m(e, j, i); }
-    ECHO_INLINE Real& t2m()             { return v_t2m(e, j, i); }
-    ECHO_INLINE Real& q2m()             { return v_q2m(e, j, i); }
-};
-
 // Opt-in (ECHO_CHECK_NAN=1) per-phase NaN/Inf locator (0 overhead when unset).
 inline bool check_nan_enabled() {
     static const bool on = []() {
@@ -251,6 +218,96 @@ void apply_diff6_field(const GaleView3D<Real>& f, const TendView& df,
         make_gale_policy_3d(ny, nx, k_hi, k_lo),
         KOKKOS_LAMBDA(int j, int i, int k) {
             f(j, i, k) = static_cast<Real>(f(j, i, k) + static_cast<Real>(df(j, i, k)));
+        });
+}
+
+template <typename TendView>
+void apply_diff6_u_faces(const GaleView3D<Real>& u, const TendView& df,
+                         int ny, int nx, int k_lo, int k_hi,
+                         bool per_x, bool per_y, Real fac) {
+    using TendT = typename TendView::non_const_value_type;
+    const int n_faces_x = per_x ? nx : (nx + 1);
+    Kokkos::parallel_for(
+        "gale3d.diff6_u",
+        make_gale_policy_3d(ny, nx, k_hi, k_lo),
+        KOKKOS_LAMBDA(int j, int i, int k) {
+            if (!per_x && i == 0) {
+                df(j, i, k) = TendT(0);
+                return;
+            }
+            const int im3 = wrap_or_clamp_3d(i - 3, n_faces_x, per_x);
+            const int im2 = wrap_or_clamp_3d(i - 2, n_faces_x, per_x);
+            const int im1 = wrap_or_clamp_3d(i - 1, n_faces_x, per_x);
+            const int ip1 = wrap_or_clamp_3d(i + 1, n_faces_x, per_x);
+            const int ip2 = wrap_or_clamp_3d(i + 2, n_faces_x, per_x);
+            const int ip3 = wrap_or_clamp_3d(i + 3, n_faces_x, per_x);
+            const int jm3 = wrap_or_clamp_3d(j - 3, ny, per_y);
+            const int jm2 = wrap_or_clamp_3d(j - 2, ny, per_y);
+            const int jm1 = wrap_or_clamp_3d(j - 1, ny, per_y);
+            const int jp1 = wrap_or_clamp_3d(j + 1, ny, per_y);
+            const int jp2 = wrap_or_clamp_3d(j + 2, ny, per_y);
+            const int jp3 = wrap_or_clamp_3d(j + 3, ny, per_y);
+            const Real inc = echo::turbulence::diff_6th_monotonic(
+                u(j, im3, k), u(j, im2, k), u(j, im1, k), u(j, i, k),
+                u(j, ip1, k), u(j, ip2, k), u(j, ip3, k),
+                u(jm3, i, k), u(jm2, i, k), u(jm1, i, k),
+                u(jp1, i, k), u(jp2, i, k), u(jp3, i, k), fac);
+            df(j, i, k) = static_cast<TendT>(inc);
+        });
+    Kokkos::parallel_for(
+        "gale3d.diff6_u_apply",
+        make_gale_policy_3d(ny, nx + 1, k_hi, k_lo),
+        KOKKOS_LAMBDA(int j, int i, int k) {
+            if (i < nx) {
+                u(j, i, k) = static_cast<Real>(u(j, i, k) + static_cast<Real>(df(j, i, k)));
+            } else if (per_x) {
+                u(j, nx, k) = static_cast<Real>(u(j, nx, k) + static_cast<Real>(df(j, 0, k)));
+            }
+        });
+}
+
+template <typename TendView>
+void apply_diff6_v_faces(const GaleView3D<Real>& v, const TendView& df,
+                         int ny, int nx, int k_lo, int k_hi,
+                         bool per_x, bool per_y, Real fac) {
+    using TendT = typename TendView::non_const_value_type;
+    const int n_faces_y = per_y ? ny : (ny + 1);
+    Kokkos::parallel_for(
+        "gale3d.diff6_v",
+        make_gale_policy_3d(ny, nx, k_hi, k_lo),
+        KOKKOS_LAMBDA(int j, int i, int k) {
+            if (!per_y && j == 0) {
+                df(j, i, k) = TendT(0);
+                return;
+            }
+            const int im3 = wrap_or_clamp_3d(i - 3, nx, per_x);
+            const int im2 = wrap_or_clamp_3d(i - 2, nx, per_x);
+            const int im1 = wrap_or_clamp_3d(i - 1, nx, per_x);
+            const int ip1 = wrap_or_clamp_3d(i + 1, nx, per_x);
+            const int ip2 = wrap_or_clamp_3d(i + 2, nx, per_x);
+            const int ip3 = wrap_or_clamp_3d(i + 3, nx, per_x);
+            const int jm3 = wrap_or_clamp_3d(j - 3, n_faces_y, per_y);
+            const int jm2 = wrap_or_clamp_3d(j - 2, n_faces_y, per_y);
+            const int jm1 = wrap_or_clamp_3d(j - 1, n_faces_y, per_y);
+            const int jp1 = wrap_or_clamp_3d(j + 1, n_faces_y, per_y);
+            const int jp2 = wrap_or_clamp_3d(j + 2, n_faces_y, per_y);
+            const int jp3 = wrap_or_clamp_3d(j + 3, n_faces_y, per_y);
+            const Real inc = echo::turbulence::diff_6th_monotonic(
+                v(j, im3, k), v(j, im2, k), v(j, im1, k), v(j, i, k),
+                v(j, ip1, k), v(j, ip2, k), v(j, ip3, k),
+                v(jm3, i, k), v(jm2, i, k), v(jm1, i, k),
+                v(jp1, i, k), v(jp2, i, k), v(jp3, i, k), fac);
+            df(j, i, k) = static_cast<TendT>(inc);
+        });
+    Kokkos::parallel_for(
+        "gale3d.diff6_v_apply",
+        make_gale_policy_3d(ny + 1, nx, k_hi, k_lo),
+        KOKKOS_LAMBDA(int j, int i, int k) {
+            if (j < ny) {
+                v(j, i, k) = static_cast<Real>(v(j, i, k) + static_cast<Real>(df(j, i, k)));
+            } else if (per_y) {
+                v(ny, i, k) = static_cast<Real>(v(ny, i, k) + static_cast<Real>(df(0, i, k)));
+            }
         });
 }
 
@@ -3669,7 +3726,8 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(double dt) {
     const bool do_vert = !mcfg_.enable_pbl_tke;
 
     if (do_smag) {
-        const float cs2_dxdy = 0.25f * 0.25f * dx_f * dy_f;  // WRF km_opt=4 2D horizontal Smagorinsky
+        const float cs_smag  = static_cast<float>(std::max(0.0, mcfg_.smag_cs));
+        const float cs2_dxdy = cs_smag * cs_smag * dx_f * dy_f;  // WRF km_opt=4 2D horizontal Smagorinsky
         const float inv_pr   = static_cast<float>(1.0 / std::max(0.1, mcfg_.prandtl_t));
         const float k_min    = static_cast<float>(mcfg_.k_min);
         const float dh_min   = std::min(dx_f, dy_f);
@@ -3864,9 +3922,12 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(double dt) {
     // 6th-order monotonic filter (Knievel et al. 2007, diff_6th_monotonic from smagorinsky.hpp)
     // Suppresses 2*dx checkerboard noise without smearing resolved mesoscale fronts!
     if (diff_6th_factor_ > 0.0 && nx >= 8 && ny >= 8) {
-        const Real fac = static_cast<Real>(std::min(0.12, diff_6th_factor_));
+        const Real fac    = static_cast<Real>(std::min(0.12, diff_6th_factor_));
+        const Real fac_uv = static_cast<Real>(std::min(0.04, 0.5 * static_cast<double>(fac)));
         apply_diff6_field(thp, tend, ny, nx, 0, nz, per_x, per_y, fac);
         apply_diff6_field(w, tend, ny, nx, 1, nz, per_x, per_y, fac);
+        apply_diff6_u_faces(u, tend, ny, nx, 0, nz, per_x, per_y, fac_uv);
+        apply_diff6_v_faces(v, tend, ny, nx, 0, nz, per_x, per_y, fac_uv);
     }
 }
 
@@ -5482,18 +5543,39 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                     const int gj   = ng + j;
                     const int gi   = ng + i;
 
-                    double swd = 0.0, swn = 0.0, lwd = 0.0, lwn = 0.0;
+                    double swd = 0.0, lwd = 0.0;
                     for (int q = 0; q < ns; ++q) {
                         const double w = d_proj(p_row + q);
                         swd += w * d_ss(soff + q, 0);
-                        swn += w * d_ss(soff + q, 1);
                         lwd += w * d_ss(soff + q, 2);
-                        lwn += w * d_ss(soff + q, 3);
                     }
-                    v_swd(0, gj, gi) = static_cast<Real>(Kokkos::max(0.0, swd));
-                    v_swn(0, gj, gi) = static_cast<Real>(Kokkos::max(0.0, swn));
-                    v_lwd(0, gj, gi) = static_cast<Real>(Kokkos::max(0.0, lwd));
-                    v_lwn(0, gj, gi) = static_cast<Real>(lwn);
+                    const double swd_c = Kokkos::max(0.0, swd);
+                    const double lwd_c = Kokkos::max(0.0, lwd);
+
+                    // Compute local 2 km surface SW_net & LW_net from smooth projected downwelling fluxes
+                    // using local 2 km albedo, emissivity, snow cover, and skin temperature (Kirchhoff law)
+                    // so lake/land/snow/urban discontinuities inside clear-sky Q-DEIM tiles are exact.
+                    const double f_land = Kokkos::max(0.0, Kokkos::min(1.0, static_cast<double>(v_lm(gj, gi))));
+                    const double f_ice  = (1.0 - f_land) * Kokkos::max(0.0, Kokkos::min(1.0, static_cast<double>(v_if(gj, gi))));
+                    const double f_wat  = Kokkos::max(0.0, 1.0 - f_land - f_ice);
+                    const double f_snow = Kokkos::min(1.0, static_cast<double>(v_swe(0, gj, gi)) / 25.0);
+                    const double alb_base = static_cast<double>(v_alb(gj, gi));
+                    const double alb_l = (alb_base >= 0.24)
+                                             ? alb_base
+                                             : ((1.0 - f_snow) * alb_base + f_snow * 0.60);
+                    const double alb_sfc = f_land * alb_l + f_ice * 0.65 + f_wat * 0.07;
+                    const double f_snow_em = Kokkos::max(0.0, (f_snow - 0.2) / 0.8);
+                    const double em_land_v = static_cast<double>(v_em(gj, gi));
+                    const double em_land_eff = em_land_v + f_snow_em * Kokkos::max(0.0, 0.985 - em_land_v);
+                    const double em_sfc = f_land * em_land_eff + f_ice * 0.97 + f_wat * 0.985;
+                    const double ts_k = Kokkos::max(180.0, Kokkos::min(350.0, static_cast<double>(v_ts(0, gj, gi))));
+                    const double ts2 = ts_k * ts_k;
+                    const double b_sfc = 5.670374419e-8 * ts2 * ts2;
+
+                    v_swd(0, gj, gi) = static_cast<Real>(swd_c);
+                    v_swn(0, gj, gi) = static_cast<Real>(Kokkos::max(0.0, swd_c * (1.0 - alb_sfc)));
+                    v_lwd(0, gj, gi) = static_cast<Real>(lwd_c);
+                    v_lwn(0, gj, gi) = static_cast<Real>(em_sfc * (lwd_c - b_sfc));
 
                     for (int k = 0; k < nz; ++k) {
                         double acc = 0.0;
@@ -5514,7 +5596,9 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
         last_rad_time_s_ = state.sim_time_s;
     }
 
-    echo::radiation::apply_radiation_tendency(grid_, mcfg_, state, dt);
+    if (dt > 0.0) {
+        echo::radiation::apply_radiation_tendency(grid_, mcfg_, state, dt);
+    }
 }
 
 void Gale3DDycore::step_wet_compacted_p3(State& state, double dt) {
@@ -5598,7 +5682,7 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt) {
                         if (qv_k > echo::microphysics::qsat_from_es(echo::microphysics::esat_liquid(T), p_tot)) {
                             ++col_wet;
                         } else if (enable_ice && T < Real(268.15) &&
-                                   qv_k > Real(1.08) * echo::microphysics::qsat_from_es(echo::microphysics::esat_ice(T), p_tot)) {
+                                   qv_k > Real(1.15) * echo::microphysics::qsat_from_es(echo::microphysics::esat_ice(T), p_tot)) {
                             ++col_wet;
                         }
                     }
@@ -6159,16 +6243,11 @@ void Gale3DDycore::step(State& state, double dt_override) {
     }
     prof.ms_diab_stoch += prof_lap_ms(prof_on, t_lap);
 
-    // 3. Full 4-Physics Coupling:
-    //    (a) 100% full-2 km MOST surface fluxes & 4-layer soil / lake / snowpack
-    if (mcfg_.enable_surface) {
-        echo::surface::step_surface(grid_, ref_, mcfg_, state, dt);
-    }
-    prof.ms_surface += prof_lap_ms(prof_on, t_lap);
-
-    //    (b) 3-Slab Tucker / RH>95% / surface-flux-variance guard & Q-DEIM basis refresh
-    //        (auto-run on small verification grids <= 4096 cols; large operational GPU grids skip
-    //         the single-threaded CPU HOSVD so radiation stays 100% on GPU with zero 3D host copies!)
+    // 3. Full 4-Physics Coupling (matching RK3-HEVI sequencing: refresh radiation fluxes BEFORE surface
+    //    so surface SEB sees current-step SW_net / LW_down at t=0 and sunrise/sunset, then apply cached
+    //    radiative heating tendency after PBL):
+    //    (a) 3-Slab Tucker / RH>95% / surface-flux-variance guard & Q-DEIM basis refresh +
+    //        Conservative Delta-Eddington SW/LW radiation flux cache update
     const bool allow_cpu_tucker_audit =
         (static_cast<int64_t>(grid_.cfg.nx) * static_cast<int64_t>(grid_.cfg.ny) <= 4096);
     const bool rad_due = mcfg_.enable_radiation &&
@@ -6176,6 +6255,16 @@ void Gale3DDycore::step(State& state, double dt_override) {
     if (allow_cpu_tucker_audit && (rad_due || (step_counter_ % tucker_audit_interval_ == 0))) {
         run_tucker_qdeim_audit(state, 0);
     }
+    if (mcfg_.enable_radiation) {
+        step_qdeim_radiation(state, 0.0);
+    }
+    prof.ms_rad += prof_lap_ms(prof_on, t_lap);
+
+    //    (b) 100% full-2 km MOST surface fluxes & 4-layer soil / lake / snowpack
+    if (mcfg_.enable_surface) {
+        echo::surface::step_surface(grid_, ref_, mcfg_, state, dt);
+    }
+    prof.ms_surface += prof_lap_ms(prof_on, t_lap);
 
     //    (c) MYNN/EDMF scale-aware 1.5-order TKE PBL
     if (mcfg_.enable_pbl_tke) {
@@ -6184,9 +6273,9 @@ void Gale3DDycore::step(State& state, double dt_override) {
     prof.ms_pbl += prof_lap_ms(prof_on, t_lap);
     chk_state_nan("Surface_PBL");
 
-    //    (d) Conservative Delta-Eddington SW/LW radiation (pinned-constant Q-DEIM on clear-sky tiles + rad_dt)
+    //    (d) Apply cached atmospheric radiative heating tendency
     if (mcfg_.enable_radiation) {
-        step_qdeim_radiation(state, dt);
+        echo::radiation::apply_radiation_tendency(grid_, mcfg_, state, dt);
     }
     prof.ms_rad += prof_lap_ms(prof_on, t_lap);
 
@@ -6217,35 +6306,10 @@ void Gale3DDycore::step(State& state, double dt_override) {
     prof.ms_davies += prof_lap_ms(prof_on, t_lap);
     chk_state_nan("Davies_LBC");
 
-    // Refresh 10 m diagnostic winds AFTER PBL momentum drag, Beljaars TOFD, and Davies rim relaxation
-    // so u10m/v10m reflect true post-drag lowest-level winds rather than pre-drag winds.
-    if (mcfg_.enable_surface && mcfg_.enable_pbl_tke) {
-        const int ne = grid_.cfg.n_ens;
-        const int ny = grid_.cfg.ny;
-        const int nx = grid_.cfg.nx;
-        const int ng = grid_.cfg.ng;
-        auto u = state.u, v = state.v, thp = state.theta_p, pip = state.pi_p, qv = state.qv;
-        auto t_soil = state.sfc.t_soil, q_soil = state.sfc.q_soil;
-        auto th_bar = ref_.theta_bar, pi_bar = ref_.pi_bar, rho_bar = ref_.rho_bar;
-        auto dz_s = grid_.dz_s;
-        auto land_mask = state.sfc.land_mask, z0_land = state.sfc.z0_land;
-        auto soil_avail = state.sfc.soil_avail, sst = state.sfc.sst, ice_frac = state.sfc.ice_frac;
-        auto snow_swe = state.sfc.snow_swe, t_ice = state.sfc.t_ice, t_skin = state.sfc.t_skin;
-        auto ustar = state.sfc.ustar, u10m = state.sfc.u10m, v10m = state.sfc.v10m;
-        auto t2m = state.sfc.t2m, q2m = state.sfc.q2m;
-        Kokkos::parallel_for(
-            "gale3d.refresh_u10m",
-            make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
-            KOKKOS_LAMBDA(int e, int j, int i) {
-                GaleRefreshU10Col col{
-                    e, j, i,
-                    u, v, thp, pip, qv, t_soil, q_soil,
-                    th_bar, pi_bar, rho_bar, dz_s,
-                    land_mask, z0_land, soil_avail, sst, ice_frac,
-                    snow_swe, t_ice, t_skin, ustar, u10m, v10m, t2m, q2m
-                };
-                echo::surface::refresh_u10m_v10m_column(col);
-            });
+    // Refresh 2 m T/q and 10 m diagnostic winds AFTER PBL momentum drag, Beljaars TOFD, radiation,
+    // microphysics, and Davies rim relaxation so surface diagnostics match final lowest-level state.
+    if (mcfg_.enable_surface) {
+        echo::surface::refresh_surface_diagnostics(grid_, ref_, mcfg_, state);
     }
     prof.ms_surface += prof_lap_ms(prof_on, t_lap);
 

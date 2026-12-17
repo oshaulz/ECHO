@@ -295,7 +295,8 @@ struct MemberObsCache {
                wy * ((1.0 - wx) * f[idx2(j1, i0)] + wx * f[idx2(j1, i1)]);
     }
 
-    double sample_3d_agl(const std::vector<double>& f, double x_m, double y_m, double z_agl) const {
+    double sample_3d(const std::vector<double>& f, double x_m, double y_m,
+                     double z_m, bool use_msl) const {
         const double xw = wrap_or_clamp_da(x_m, lx, per_x);
         const double yw = wrap_or_clamp_da(y_m, ly, per_y);
         const double fi = xw / dx - 0.5;
@@ -309,19 +310,19 @@ struct MemberObsCache {
         const int j0 = wrap_or_clamp_i(j0_raw, ny, per_y);
         const int j1 = wrap_or_clamp_i(j0_raw + 1, ny, per_y);
 
-        // Match letkf.cpp vertical AGL bracket
-        const double z0 = z_sfc[idx2(j0, i0)];
+        // Match letkf.cpp vertical bracket (MSL for upper-air & MRMS 3D radar, AGL for W3D)
+        const double z_ref = use_msl ? 0.0 : z_sfc[idx2(j0, i0)];
         int k0 = 0;
         double wz = 0.0;
         for (int k = 0; k < nz - 1; ++k) {
-            const double zk0 = z_s[idx3(k, j0, i0)] - z0;
-            const double zk1 = z_s[idx3(k + 1, j0, i0)] - z0;
-            if (z_agl >= zk0 && z_agl <= zk1) {
+            const double zk0 = z_s[idx3(k, j0, i0)] - z_ref;
+            const double zk1 = z_s[idx3(k + 1, j0, i0)] - z_ref;
+            if (z_m >= zk0 && z_m <= zk1) {
                 k0 = k;
-                wz = (z_agl - zk0) / std::max(1.0, zk1 - zk0);
+                wz = (z_m - zk0) / std::max(1.0, zk1 - zk0);
                 break;
             }
-            if (z_agl > zk1) {
+            if (z_m > zk1) {
                 k0 = k + 1;
                 wz = 0.0;
             }
@@ -338,7 +339,7 @@ struct MemberObsCache {
     double eval_obs(const da::Observation& ob, double x_src, double y_src,
                     double cos_th, double sin_th) const {
         const auto t = static_cast<da::ObsType>(ob.type);
-        const double z_agl = static_cast<double>(ob.z_m);
+        const double z_m = static_cast<double>(ob.z_m);
         switch (t) {
             case da::ObsType::T2m: return sample_2d(t2m, x_src, y_src);
             case da::ObsType::Q2m: return sample_2d(q2m, x_src, y_src);
@@ -352,19 +353,19 @@ struct MemberObsCache {
                 const double v0 = sample_2d(v10m, x_src, y_src);
                 return sin_th * u0 + cos_th * v0;
             }
-            case da::ObsType::Theta3D:  return sample_3d_agl(th_tot, x_src, y_src, z_agl);
-            case da::ObsType::T3D:      return sample_3d_agl(T_tot, x_src, y_src, z_agl);
-            case da::ObsType::Qv3D:     return sample_3d_agl(qv, x_src, y_src, z_agl);
-            case da::ObsType::W3D:      return sample_3d_agl(w_c, x_src, y_src, z_agl);
-            case da::ObsType::RadarDBZ: return sample_3d_agl(dbz, x_src, y_src, z_agl);
+            case da::ObsType::Theta3D:  return sample_3d(th_tot, x_src, y_src, z_m, true);
+            case da::ObsType::T3D:      return sample_3d(T_tot, x_src, y_src, z_m, true);
+            case da::ObsType::Qv3D:     return sample_3d(qv, x_src, y_src, z_m, true);
+            case da::ObsType::W3D:      return sample_3d(w_c, x_src, y_src, z_m, false);
+            case da::ObsType::RadarDBZ: return sample_3d(dbz, x_src, y_src, z_m, true);
             case da::ObsType::U3D: {
-                const double u0 = sample_3d_agl(u_c, x_src, y_src, z_agl);
-                const double v0 = sample_3d_agl(v_c, x_src, y_src, z_agl);
+                const double u0 = sample_3d(u_c, x_src, y_src, z_m, true);
+                const double v0 = sample_3d(v_c, x_src, y_src, z_m, true);
                 return cos_th * u0 - sin_th * v0;
             }
             case da::ObsType::V3D: {
-                const double u0 = sample_3d_agl(u_c, x_src, y_src, z_agl);
-                const double v0 = sample_3d_agl(v_c, x_src, y_src, z_agl);
+                const double u0 = sample_3d(u_c, x_src, y_src, z_m, true);
+                const double v0 = sample_3d(v_c, x_src, y_src, z_m, true);
                 return sin_th * u0 + cos_th * v0;
             }
         }
@@ -951,12 +952,16 @@ ECHO_INLINE Real eval_obs_m0_dev(const da::Observation& obs, const GridConfig& g
                wy * ((Real(1.0) - wx) * v10m(0, gj1, gi0) + wx * v10m(0, gj1, gi1));
     }
 
-    Real z_sfc = z_w(0, gj0, gi0);
+    // Match letkf.cpp vertical coordinate: MSL for upper-air & MRMS 3D radar, AGL for W3D
+    const bool use_msl = (otype == da::ObsType::Theta3D || otype == da::ObsType::Qv3D ||
+                          otype == da::ObsType::U3D || otype == da::ObsType::V3D ||
+                          otype == da::ObsType::T3D || otype == da::ObsType::RadarDBZ);
+    Real z_ref = use_msl ? Real(0.0) : z_w(0, gj0, gi0);
     int k0 = 0;
     Real wz = Real(0.0);
     for (int k = 0; k < gcfg.nz - 1; ++k) {
-        Real zk0 = z_s(k, gj0, gi0) - z_sfc;
-        Real zk1 = z_s(k + 1, gj0, gi0) - z_sfc;
+        Real zk0 = z_s(k, gj0, gi0) - z_ref;
+        Real zk1 = z_s(k + 1, gj0, gi0) - z_ref;
         if (obs.z_m >= zk0 && obs.z_m <= zk1) {
             k0 = k;
             wz = (obs.z_m - zk0) / Kokkos::max(Real(1.0), zk1 - zk0);

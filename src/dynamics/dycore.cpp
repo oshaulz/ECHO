@@ -1376,6 +1376,11 @@ void Dycore::step(State& state, double dt) {
     // 6. Lateral Davies boundary relaxation (when enabled)
     apply_davies_sponge(state, dt);
 
+    // Refresh 2 m T/q and 10 m winds after PBL, radiation, microphysics, and Davies LBC
+    if (mcfg_.enable_surface) {
+        surface::refresh_surface_diagnostics(grid_, ref_, mcfg_, state);
+    }
+
     // 7. Advance clock & final halo refresh
     state.sim_time_s += dt;
     bc::fill_dynamics_halos(state, grid_.cfg);
