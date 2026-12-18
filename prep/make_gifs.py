@@ -349,13 +349,13 @@ def _render_frame_rgb(task: dict[str, Any], ctx: dict[str, Any] | None = None) -
             [0, 10, 20, 30, 40, 50, 60, 70],
         )
         rgba = _to_rgba_with_alpha_ramp(field, _DBZ_CMAP, 0.0, 75.0, alpha_lo=6.0, alpha_hi=16.0, min_alpha=0.0)
-        ax.imshow(rgba, origin="lower", interpolation="bilinear", zorder=2)
+        ax.imshow(rgba, origin="lower", interpolation="nearest", zorder=2)
     elif kind == "t2m":
         fig, ax = _setup_canvas_ctx(
             c, "2 m Temperature", time_str, plt.get_cmap("RdYlBu_r"), -35.0, 30.0, "\u00b0C",
             [-30, -20, -10, 0, 10, 20, 30],
         )
-        ax.imshow(field, origin="lower", cmap="RdYlBu_r", vmin=-35.0, vmax=30.0, interpolation="bilinear", zorder=1)
+        ax.imshow(field, origin="lower", cmap="RdYlBu_r", vmin=-35.0, vmax=30.0, interpolation="nearest", zorder=1)
     elif kind == "wind":
         mslp = task.get("mslp")
         ttl = "10 m Wind & MSLP" if mslp is not None else "10 m Wind Speed"
@@ -364,7 +364,7 @@ def _render_frame_rgb(task: dict[str, Any], ctx: dict[str, Any] | None = None) -
             [0, 5, 10, 15, 20, 25, 30],
         )
         rgba = _to_rgba_with_alpha_ramp(field, _WIND_CMAP, 0.0, 30.0, alpha_lo=2.0, alpha_hi=8.0, min_alpha=0.12)
-        ax.imshow(rgba, origin="lower", interpolation="bilinear", zorder=2)
+        ax.imshow(rgba, origin="lower", interpolation="nearest", zorder=2)
         if mslp is not None:
             p = mslp * 0.01 if float(np.nanmedian(mslp)) > 2000.0 else mslp
             cs = ax.contour(p, levels=np.arange(940.0, 1060.0, 4.0), colors=_TEXT_MUTED, linewidths=0.6, origin="lower", zorder=7)
@@ -375,7 +375,7 @@ def _render_frame_rgb(task: dict[str, Any], ctx: dict[str, Any] | None = None) -
             [0, 5, 15, 25, 40, 55, 75],
         )
         rgba = _to_rgba_with_alpha_ramp(field, _QPF_CMAP, 0.0, 75.0, alpha_lo=0.25, alpha_hi=1.5, min_alpha=0.0)
-        ax.imshow(rgba, origin="lower", interpolation="bilinear", zorder=2)
+        ax.imshow(rgba, origin="lower", interpolation="nearest", zorder=2)
     else:
         raise ValueError(f"Unknown render kind: {kind!r}")
 

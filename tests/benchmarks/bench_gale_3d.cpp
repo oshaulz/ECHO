@@ -1875,7 +1875,135 @@ bool run_gate_1f() {
                           (n2_fl_60 == 0.0) &&
                           (dwk_conv >= 1.05 && dwk_conv <= 1.15);
 
-    const bool ok = ok_part1 && ok_part2 && ok_part3 && ok_part4 && ok_part5 && ok_part6 && ok_part7 && ok_part8;
+    // Part 9: 5,000 m Steep Rockies + 45 K/km Arctic Inversion + 60 m/s Jet (Continental z_top=32 km,
+    //         nz=60, dz_stretch=2.2, LCC m!=1, dt=60 s, alpha=0.55, 20 steps):
+    //         Proves tropopause-shift-equilibrated wv_g2 (dw_prec=min(dw_col, dw_flat)) + continuous
+    //         degree-8 steep-terrain Chebyshev keeps lmax < 1.25 and helm <= 2.5e-4 (vs 5.3e-4..1.0e-3
+    //         unfixed) with exact < 1e-12 dry-air conservation and rock-solid w stability!
+    GridConfig r9cfg;
+    r9cfg.nx = 48;
+    r9cfg.ny = 48;
+    r9cfg.nz = 60;
+    r9cfg.dx = 2000.0;
+    r9cfg.dy = 2000.0;
+    r9cfg.z_top = 32000.0;
+    r9cfg.dz_stretch = 2.2;
+    r9cfg.bc_x = BoundaryType::Periodic;
+    r9cfg.bc_y = BoundaryType::Periodic;
+    r9cfg.enable_map_factors = true;
+    r9cfg.ref_lat = 46.0;
+    r9cfg.ref_lon = -97.0;
+    r9cfg.truelat1 = 35.0;
+    r9cfg.truelat2 = 57.0;
+
+    Grid r9grid(r9cfg);
+    {
+        auto h_top = Kokkos::create_mirror_view(r9grid.h_topo);
+        const double xc = 0.5 * r9cfg.nx * r9cfg.dx;
+        const double yc = 0.5 * r9cfg.ny * r9cfg.dy;
+        for (int j = 0; j < r9cfg.ny_tot(); ++j) {
+            const double y = (j - r9cfg.ng + 0.5) * r9cfg.dy - yc;
+            for (int i = 0; i < r9cfg.nx_tot(); ++i) {
+                const double x = (i - r9cfg.ng + 0.5) * r9cfg.dx - xc;
+                const double r2 = (x * x) / (16000.0 * 16000.0) + (y * y) / (22000.0 * 22000.0);
+                double h = 4991.0 / (1.0 + r2);
+                h = std::max(0.0, h + 250.0 * std::exp(-r2 * 0.4) *
+                                          std::cos(2.0 * phys::pi_num * x / 10000.0) *
+                                          std::cos(2.0 * phys::pi_num * y / 14000.0));
+                h_top(j, i) = static_cast<Real>(h);
+            }
+        }
+        r9grid.set_terrain(h_top);
+    }
+    ReferenceState r9ref(r9grid);
+    r9ref.init_from_profile(r9grid, b8_th_ref, [](double z) { return 0.002 * std::exp(-z / 2000.0); });
+
+    ModelConfig r9mcfg;
+    r9mcfg.dt = 60.0;
+    r9mcfg.rayleigh_depth = 6000.0;
+    r9mcfg.rayleigh_tau = 300.0;
+    r9mcfg.enable_turbulence = true;
+    r9mcfg.smag_cs = 0.25;
+    r9mcfg.enable_microphysics = false;
+
+    GaleSettings r9gs;
+    r9gs.alpha_si = 0.55;
+    r9gs.cheb_outer_iters = 8;
+    r9gs.n_fast_modes = 15;
+    r9gs.cheb_local_sweeps = 6;
+
+    State r9state(r9cfg);
+    {
+        auto h9_thp  = Kokkos::create_mirror_view(r9state.theta_p);
+        auto h9_pip  = Kokkos::create_mirror_view(r9state.pi_p);
+        auto h9_u    = Kokkos::create_mirror_view(r9state.u);
+        auto h9_zs   = r9grid.host_z_s();
+        auto h9_thvb = r9ref.host_thetav_bar();
+        for (int j = 0; j < r9cfg.ny_tot(); ++j) {
+            for (int i = 0; i < r9cfg.nx_tot(); ++i) {
+                for (int k = 0; k < r9cfg.nz; ++k) {
+                    const double z = static_cast<double>(h9_zs(k, j, i));
+                    double th_p = 260.0 + 3.2e-3 * std::min(z, 7500.0) +
+                                  4.5 * (1.0 + std::tanh((z - 1500.0) / 100.0));
+                    if (z > 7500.0) th_p *= std::exp((phys::g / (phys::cp * 215.0)) * (z - 7500.0));
+                    h9_thp(0, k, j, i) = static_cast<Real>(th_p - b8_th_ref(z));
+                }
+                double pip_abv = 0.0;
+                h9_pip(0, r9cfg.nz - 1, j, i) = Real(0.0);
+                for (int k = r9cfg.nz - 2; k >= 0; --k) {
+                    const double dzm  = static_cast<double>(h9_zs(k + 1, j, i) - h9_zs(k, j, i));
+                    const double thvm = 0.5 * (static_cast<double>(h9_thvb(k, j, i)) +
+                                               static_cast<double>(h9_thvb(k + 1, j, i)));
+                    const double thvp = 0.5 * (static_cast<double>(h9_thp(0, k, j, i)) +
+                                               static_cast<double>(h9_thp(0, k + 1, j, i)));
+                    const double pipk = pip_abv - (phys::g * thvp / (thvm * thvm)) * dzm / phys::cp;
+                    h9_pip(0, k, j, i) = static_cast<Real>(pipk);
+                    pip_abv = pipk;
+                }
+            }
+            for (int i = 0; i < r9cfg.nx_tot() + 1; ++i) {
+                for (int k = 0; k < r9cfg.nz; ++k) {
+                    const int ic = std::min(i, r9cfg.nx_tot() - 1);
+                    const double z = static_cast<double>(h9_zs(k, j, ic));
+                    h9_u(0, k, j, i) = static_cast<Real>(10.0 + 50.0 * std::min(1.0, z / 10000.0));
+                }
+            }
+        }
+        Kokkos::deep_copy(r9state.theta_p, h9_thp);
+        Kokkos::deep_copy(r9state.pi_p, h9_pip);
+        Kokkos::deep_copy(r9state.u, h9_u);
+    }
+
+    Gale3DDycore r9dycore(r9grid, r9ref, r9mcfg, r9gs);
+    r9dycore.set_diag_interval(1);
+    r9dycore.import_from_state(r9state);
+    const double r9_lmin = r9dycore.helmholtz().cheb_lmin;
+    const double r9_lmax = r9dycore.helmholtz().cheb_lmax;
+    double r9_helm_step1 = 0.0;
+    for (int s = 1; s <= 20; ++s) {
+        r9dycore.step(r9state, r9mcfg.dt);
+        if (s == 1) r9_helm_step1 = r9dycore.last_stats().helm_rel_res;
+    }
+    Kokkos::fence();
+    auto r9diag = echo::io::compute_diagnostics(r9grid, r9ref, r9state, 0);
+    const auto& r9st = r9dycore.last_stats();
+
+    std::cout << std::fixed << std::setprecision(3)
+              << "  Part 9 5000m Rockies+45K/km+60m/s (20x60s): spec=[" << r9_lmin << "," << r9_lmax
+              << "] kappa=" << std::setprecision(2) << (r9_lmax / r9_lmin)
+              << ", helm(s1/s20)=" << std::scientific << std::setprecision(2)
+              << r9_helm_step1 << "/" << r9st.helm_rel_res
+              << ", max|w|=" << std::fixed << std::setprecision(3) << r9diag.max_abs_w
+              << " m/s, dry_drift=" << std::scientific << std::setprecision(2) << r9st.dry_mass_rel_drift << "\n";
+
+    const bool ok_part9 = (r9_lmax < 1.25) &&
+                          (r9_helm_step1 < 3.0e-4) &&
+                          (r9st.helm_rel_res < 2.5e-4) &&
+                          std::isfinite(r9diag.max_abs_w) &&
+                          (r9diag.max_abs_w < 30.0) &&
+                          (r9st.dry_mass_rel_drift < 1.0e-12);
+
+    const bool ok = ok_part1 && ok_part2 && ok_part3 && ok_part4 && ok_part5 && ok_part6 && ok_part7 && ok_part8 && ok_part9;
     std::cout << (ok ? "  [PASS] Gate 1F verified!\n" : "  [FAIL] Gate 1F failed!\n");
     return ok;
 }

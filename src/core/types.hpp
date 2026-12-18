@@ -418,8 +418,9 @@ struct ModelConfig {
 
     // Physics switches
     bool enable_turbulence = true;
-    double smag_cs = 0.21;           // Smagorinsky-Lilly constant
-    double prandtl_t = 0.333333;     // Turbulent Prandtl number (Kh = Km / Pr_t)
+    double smag_cs = 0.20;           // 2D horizontal Smagorinsky constant (HRRR v4 km_opt=4 / ICON-D2)
+    double prandtl_t = 0.333333;     // 3D LES / vertical turbulent Prandtl number (Kh_v = Km / Pr_t)
+    double prandtl_t_horiz = 1.0;    // 2D horizontal scalar Prandtl number (Kh_h = Km / Pr_t_horiz; HRRR v4 / ICON-D2)
     double k_min = 0.0;              // Explicit background viscosity [m^2 s^-1]
 
     bool enable_pbl_tke = false;     // Scale-aware 1.5-order TKE PBL + nonlocal implicit vertical mixing

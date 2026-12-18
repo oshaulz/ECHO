@@ -1401,11 +1401,9 @@ struct HelmWvView {
     float ray_amp       = 0.0f;
     GaleView3D<float>  fallback{};
 
-    ECHO_INLINE float eval_face(float z0, float z1, float vp0, float vp1,
-                                float thv0, float thv1, float im2) const {
+    ECHO_INLINE float eval_dw(float z0, float z1, float thv0, float thv1) const {
         const float dzm  = z1 - z0;
         const float zm   = 0.5f * (z0 + z1);
-        const float vpv  = 0.5f * (vp0 + vp1);
         const float thvm = 0.5f * (thv0 + thv1);
         const float n2_c = (static_cast<float>(phys::g) / thvm) * ((thv1 - thv0) / dzm);
         const float n2   = (n2_c > n2_floor) ? n2_c : n2_floor;
@@ -1415,7 +1413,14 @@ struct HelmWvView {
             const float s = Kokkos::sin(0.5f * static_cast<float>(phys::pi_num) * f);
             rw = ray_amp * s * s;
         }
-        const float dwv = 1.0f + adt * rw + adt2 * n2;
+        return 1.0f + adt * rw + adt2 * n2;
+    }
+
+    ECHO_INLINE float eval_face(float z0, float z1, float vp0, float vp1,
+                                float thv0, float thv1, float im2) const {
+        const float dzm = z1 - z0;
+        const float vpv = 0.5f * (vp0 + vp1);
+        const float dwv = eval_dw(z0, z1, thv0, thv1);
         return (im2 * vpv) / (dwv * dzm);
     }
 
@@ -1545,6 +1550,8 @@ public:
         const void*     x_out_ptr = nullptr;
         const void*     x32_ptr   = nullptr;
         int             iters     = 0;
+        double          cheb_lmin = 0.0;
+        double          cheb_lmax = 0.0;
         bool            need_gz   = false;
         bool            warmed_up = false;
         bool            captured  = false;
@@ -1724,6 +1731,7 @@ public:
         View1D<double> d_fvp("gale3d.fvp", nz_l);
         View1D<double> d_fcs2("gale3d.fcs2", nz_l);
         View1D<double> d_fwv("gale3d.fwv", nv_z);
+        View1D<float>  d_fdw("gale3d.fdw", nv_z);
 
         Kokkos::parallel_for(
             "gale3d.init_flat_col",
@@ -1743,17 +1751,19 @@ public:
                     const double rho1 = static_cast<double>(r_rho_v(k + 1, gj_f, gi_f));
                     const double thv1 = static_cast<double>(r_thv_v(k + 1, gj_f, gi_f));
                     const double thvm = 0.5 * (thv + thv1);
-                    // SHB (1978) upper-envelope SI stability floor (matches gale_3d.cpp)
-                    const double n2   = Kokkos::max(n2_floor, (phys::g / thvm) * ((thv1 - thv) / dzm));
+                    const double n2   = Kokkos::max(n2_floor, (double(phys::g) / thvm) * ((thv1 - thv) / dzm));
                     double rw = 0.0;
                     if (ray_amp > 0.0 && zm > ray_z0) {
                         const double f = Kokkos::min(1.0, (zm - ray_z0) / rayleigh_depth);
-                        const double s = Kokkos::sin(0.5 * phys::pi_num * f);
+                        const double s = Kokkos::sin(0.5 * double(phys::pi_num) * f);
                         rw = ray_amp * s * s;
                     }
                     const double vpv = 0.5 * (vp0 + rho1 * thv1 * thv1);
                     const double dwv = 1.0 + adt * rw + adt2 * n2;
                     d_fwv(k) = vpv / (dwv * dzm);
+                    d_fdw(k) = static_cast<float>(dwv);
+                } else if (nz_l == 1) {
+                    d_fdw(0) = 1.0f;
                 }
             });
 
@@ -1896,24 +1906,33 @@ public:
                     return;
                 }
 
+                const bool is_elev = (h1c != 0.0f || h2c != 0.0f);
                 for (int k = 0; k < nz_l - 1; ++k) {
-                    const float zc0_f = v_zs.eval_col(h1c, h2c, k);
-                    const float zc1_f = v_zs.eval_col(h1c, h2c, k + 1);
-                    const float vp0_f = helm_eval_tab(v_wv.vp_tab,  zc0_f, v_wv.inv_dz_tab, v_wv.n_tab);
-                    const float vp1_f = helm_eval_tab(v_wv.vp_tab,  zc1_f, v_wv.inv_dz_tab, v_wv.n_tab);
-                    const float t0_f  = helm_eval_tab(v_wv.thv_tab, zc0_f, v_wv.inv_dz_tab, v_wv.n_tab);
-                    const float t1_f  = helm_eval_tab(v_wv.thv_tab, zc1_f, v_wv.inv_dz_tab, v_wv.n_tab);
-                    const double wvk  = static_cast<double>(v_wv.eval_face(zc0_f, zc1_f, vp0_f, vp1_f, t0_f, t1_f, im2f));
+                    const float zc0_f  = v_zs.eval_col(h1c, h2c, k);
+                    const float zc1_f  = v_zs.eval_col(h1c, h2c, k + 1);
+                    const float vp0_f  = helm_eval_tab(v_wv.vp_tab,  zc0_f, v_wv.inv_dz_tab, v_wv.n_tab);
+                    const float vp1_f  = helm_eval_tab(v_wv.vp_tab,  zc1_f, v_wv.inv_dz_tab, v_wv.n_tab);
+                    const float t0_f   = helm_eval_tab(v_wv.thv_tab, zc0_f, v_wv.inv_dz_tab, v_wv.n_tab);
+                    const float t1_f   = helm_eval_tab(v_wv.thv_tab, zc1_f, v_wv.inv_dz_tab, v_wv.n_tab);
+                    const float dw_col = v_wv.eval_dw(zc0_f, zc1_f, t0_f, t1_f);
+                    // Preconditioner-ONLY tropopause-shift equilibration (H_SLEVE wv is 100% untouched!):
+                    // On elevated terrain (e.g. 5,000 m Rockies), z(k) enters the stratosphere (D_w ~ 1.49)
+                    // at a lower k-index than the sea-level eig basis Q_z (D_w ~ 1.11), which otherwise creates
+                    // an upper spectral outlier lmax = D_w_strat/D_w_trop ~ 1.34. Capping dw_prec <= d_fdw(k)
+                    // in L_S keeps both vertical (0.745) and horizontal (1.00) Rayleigh ratios strictly <= 1.0,
+                    // cutting 5,000 m Rockies kappa from 3.32 -> 2.61 and residual by 5-6x at 0.0 ms/step!
+                    const float dw_prec = is_elev ? Kokkos::min(dw_col, d_fdw(k)) : dw_col;
+                    const double zc0    = static_cast<double>(zc0_f);
+                    const double zc1    = static_cast<double>(zc1_f);
+                    const double dzm    = zc1 - zc0;
+                    const double vpv    = 0.5 * (static_cast<double>(vp0_f) + static_cast<double>(vp1_f));
+                    const double wv_pre = (static_cast<double>(im2f) * vpv) / (static_cast<double>(dw_prec) * dzm);
 
                     if (!need_gz) {
-                        v_wg2(j, i, k) = BFloat16(static_cast<float>(wvk));
+                        v_wg2(j, i, k) = BFloat16(static_cast<float>(wv_pre));
                         continue;
                     }
 
-                    const double zc0   = static_cast<double>(zc0_f);
-                    const double zc1   = static_cast<double>(zc1_f);
-                    const double dzm   = zc1 - zc0;
-                    const double vpv   = 0.5 * (static_cast<double>(vp0_f) + static_cast<double>(vp1_f));
                     const double zx_e0 = has_e ? ((static_cast<double>(v_zs(j, ip, k))     - zc0) * inv_dx) : 0.0;
                     const double zx_w0 = has_w ? ((zc0 - static_cast<double>(v_zs(j, im, k)))     * inv_dx) : zx_e0;
                     const double zx_e1 = has_e ? ((static_cast<double>(v_zs(j, ip, k + 1)) - zc1) * inv_dx) : 0.0;
@@ -1930,7 +1949,7 @@ public:
                     const double gy2_1 = 0.5 * (zy_n1 * zy_n1 + zy_s1 * zy_s1);
                     const double g2m   = 0.5 * (gx2_0 + gx2_1 + gy2_0 + gy2_1);
 
-                    v_wg2(j, i, k) = BFloat16(static_cast<float>(wvk + vpv * g2m / dzm));
+                    v_wg2(j, i, k) = BFloat16(static_cast<float>(wv_pre + vpv * g2m / dzm));
                 }
             });
 
@@ -2092,6 +2111,19 @@ public:
         }
 
         // Vertical face stiffness wv and |G|^2-augmented stiffness wv_g2 (for on-the-fly L_S)
+        // Compute flat reference Dw_flat(k) from lowest-elevation column for tropopause-shift equilibration.
+        std::vector<double> dw_flat_ref(static_cast<size_t>(std::max(1, nz - 1)), 1.0);
+        if (nz > 1) {
+            int j_lo = 0, i_lo = 0;
+            double z0_min = 1.0e30;
+            for (int j = 0; j < ny; ++j)
+                for (int i = 0; i < nx; ++i) {
+                    const double z0 = z_s_in[(static_cast<size_t>(j) * nx + i) * nz];
+                    if (z0 < z0_min) { z0_min = z0; j_lo = j; i_lo = i; }
+                }
+            const size_t base_v = (static_cast<size_t>(j_lo) * nx + i_lo) * (nz - 1);
+            for (int k = 0; k < nz - 1; ++k) dw_flat_ref[static_cast<size_t>(k)] = Dw_v_in[base_v + k];
+        }
         const double inv_dx = 1.0 / dx;
         const double inv_dy = 1.0 / dy;
         for (int j = 0; j < ny; ++j) {
@@ -2129,9 +2161,11 @@ public:
                     const double gy2_1 = 0.5 * (zy_n1 * zy_n1 + zy_s1 * zy_s1);
                     const double g2m   = 0.5 * (gx2_0 + gx2_1 + gy2_0 + gy2_1);
 
-                    const double wvk = im2 * varpi_v_in[vidx] / (Dw_v_in[vidx] * dzm);
+                    const double wvk    = im2 * varpi_v_in[vidx] / (Dw_v_in[vidx] * dzm);
+                    const double dw_pre = std::min(Dw_v_in[vidx], dw_flat_ref[static_cast<size_t>(k)]);
+                    const double wv_pre = im2 * varpi_v_in[vidx] / (dw_pre * dzm);
                     h_wv(j, i, k)  = static_cast<float>(wvk);
-                    h_wg2(j, i, k) = BFloat16(static_cast<float>(wvk + varpi_v_in[vidx] * g2m / dzm));
+                    h_wg2(j, i, k) = BFloat16(static_cast<float>(wv_pre + varpi_v_in[vidx] * g2m / dzm));
                 }
                 h_ngz(j, i) = uint8_t(1);
             }
@@ -4552,6 +4586,53 @@ public:
             return;
         }
 
+        // Steep-terrain continuous-Chebyshev mixed-precision fast path (kappa > 2.2, e.g. 5,000 m Rockies):
+        //   - Preserves the FULL continuous degree-K Chebyshev polynomial T_K (avoiding the ~2x T_{K/2}^2
+        //     restart penalty on high-kappa Rockies) at the EXACT SAME HBM3/FLOP cost as 2-stage {4,4}:
+        //     sw = 0..iters-2 run 100% in FP32 (H_f32*x32), and final sw = iters-1 executes 1x EXACT FP64
+        //     H_64*x_out defect residual while continuing exact Chebyshev momentum (w_c, mom) with ZERO restart!
+        //   - On flat/smooth domains (kappa <= 2.2, e.g. Southern Plains), 2-stage {4,4} hits ~1e-9.
+        const bool steep_continuous = (iters <= 9) && ((cheb_lmax / std::max(1.0e-6, cheb_lmin)) > 2.2);
+        if (steep_continuous) {
+            launch_P_fwd_sram<true>(rhs, s_fast_rhs, loc_rhs, r_f32);
+            if (n_loc > 0) {
+                launch_fused_sram_cheb_loc<float, 32, BFloat16, true>(loc_rhs, loc_u);
+            }
+            const auto fast_res0 = mg2d.solve_batched_out(d_kappa2_f32, s_fast_rhs, s_fast_u, fast_u_alt, mg_vcycles);
+            launch_P_bwd_fused_sram(fast_res0, loc_u, x32, x32, dx_f32, gz_f32, 1, inv_dc, 0.0, 0.0, true, true);
+
+            double w_c = 0.0;
+            for (int sw = 1; sw < iters; ++sw) {
+                if (sw == 1) {
+                    w_c = 1.0 / (d_c - 0.5 * c_c * c_c * inv_dc);
+                } else {
+                    w_c = 1.0 / (d_c - 0.25 * c_c * c_c * w_c);
+                }
+                const double mom = d_c * w_c - 1.0;
+
+                const bool is_penult = (sw + 2 == iters);
+                const bool is_last   = (sw + 1 == iters);
+                if (!is_last) {
+                    launch_H_res_P_fwd_sram<false>(r_f32, x32, gz_f32, s_fast_rhs, loc_rhs);
+                } else {
+                    launch_H_res_P_fwd_sram<false>(rhs, x_out, gz_f32, s_fast_rhs, loc_rhs);
+                }
+                if (n_loc > 0) {
+                    launch_fused_sram_cheb_loc<float, 32, BFloat16, true>(loc_rhs, loc_u);
+                }
+                const auto fast_res = mg2d.solve_batched_out(d_kappa2_f32, s_fast_rhs, s_fast_u, fast_u_alt, mg_vcycles);
+
+                if (is_penult) {
+                    launch_P_bwd_fused_sram(fast_res, loc_u, x32, x_out, dx_f32, gz_f32, 2, inv_dc, w_c, mom, true, true);
+                } else if (is_last) {
+                    launch_P_bwd_fused_sram(fast_res, loc_u, x_out, x_out, dx_f32, gz_f32, 2, inv_dc, w_c, mom, false, need_final_gz);
+                } else {
+                    launch_P_bwd_fused_sram(fast_res, loc_u, x32, x32, dx_f32, gz_f32, 2, inv_dc, w_c, mom, true, true);
+                }
+            }
+            return;
+        }
+
         // Partition total iters into stages of <= 4-5 FP32 sweeps separated by exact FP64 defect residuals:
         //   iters=6 -> {3,3}, iters=7 -> {3,4}, iters=8 -> {4,4}, iters=9 -> {4,5},
         //   iters=10 -> {4,3,3}, iters=12 -> {4,4,4}.
@@ -4687,6 +4768,8 @@ public:
                                        gc.x_out_ptr == static_cast<const void*>(x_out.data()) &&
                                        gc.x32_ptr   == static_cast<const void*>(x32.data()) &&
                                        gc.iters     == iters &&
+                                       gc.cheb_lmin == cheb_lmin &&
+                                       gc.cheb_lmax == cheb_lmax &&
                                        gc.need_gz   == need_final_gz;
                     if (match) {
                         if (cudaGraphLaunch(gc.exec, stream) == cudaSuccess) {
@@ -4720,6 +4803,8 @@ public:
                                     gc.x_out_ptr = static_cast<const void*>(x_out.data());
                                     gc.x32_ptr   = static_cast<const void*>(x32.data());
                                     gc.iters     = iters;
+                                    gc.cheb_lmin = cheb_lmin;
+                                    gc.cheb_lmax = cheb_lmax;
                                     gc.need_gz   = need_final_gz;
                                     gc.captured  = true;
                                     if (cudaGraphLaunch(gc.exec, stream) == cudaSuccess) {

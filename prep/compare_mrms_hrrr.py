@@ -690,7 +690,7 @@ def run_comparison(
                 for ptitle, pdata, rect in panel_specs:
                     ax = fig.add_axes(rect, facecolor="#FFFFFF")
                     rgba = _to_rgba_with_alpha_ramp(pdata, _DBZ_CMAP, 0.0, 75.0, alpha_lo=6.0, alpha_hi=16.0, min_alpha=0.0)
-                    ax.imshow(rgba, origin="lower", interpolation="bilinear", zorder=2)
+                    ax.imshow(rgba, origin="lower", interpolation="nearest", zorder=2)
                     for segs, col, lw, zo in crop_layers:
                         if segs:
                             ax.add_collection(LineCollection(segs, colors=col, linewidths=lw * 0.8, zorder=zo, antialiased=True))

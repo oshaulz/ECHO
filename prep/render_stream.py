@@ -127,9 +127,9 @@ def _render_single(
     ax = fig.add_axes([0.115, 0.055, 0.860, 0.835], facecolor="#FFFFFF")
     if alpha_ramp is not None:
         rgba = _to_rgba_with_alpha_ramp(np.nan_to_num(data, nan=vmin - 10.0), cmap, vmin, vmax, alpha_lo=alpha_ramp[0], alpha_hi=alpha_ramp[1], min_alpha=alpha_ramp[2])
-        ax.imshow(rgba, origin="lower", interpolation="bilinear", zorder=2)
+        ax.imshow(rgba, origin="lower", interpolation="nearest", zorder=2)
     else:
-        ax.imshow(np.ma.masked_invalid(data), origin="lower", cmap=cmap, vmin=vmin, vmax=vmax, interpolation="bilinear", zorder=2)
+        ax.imshow(np.ma.masked_invalid(data), origin="lower", cmap=cmap, vmin=vmin, vmax=vmax, interpolation="nearest", zorder=2)
     for segs, col, lw, zo in layers:
         if segs:
             ax.add_collection(LineCollection(segs, colors=col, linewidths=lw * 0.85, zorder=zo, antialiased=True))
