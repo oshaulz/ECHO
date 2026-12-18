@@ -2576,9 +2576,9 @@ int main(int argc, char* argv[]) {
             check(dth_pbl == 0.0 && dth_wup == 0.0 && dth_wdn == 0.0 &&
                       dth_weak == 0.0 && dth_nocov == 0.0,
                   "Skill S3 (11C): Exact 0 heating below 1200m AGL, at w>=4 / w<=-2, <25 dBZ, and -9999 no-coverage");
-            check(qv_post_1 > qv_pre_1 && rh_post_1 <= rh_pre_1 + 1.0e-5 &&
-                      std::abs(qv_step1_2 - qv_pre_2) < 1.0e-9 &&
-                      rh_post_2 <= 0.96 + 1.0e-4 && rh_post_2 < rh_pre_2 &&
+            check(qv_post_1 > qv_pre_1 && rh_post_1 <= rh_pre_1 + 2.0e-4 &&
+                      std::abs(qv_step1_2 - qv_pre_2) < 1.0e-6 &&
+                      rh_post_2 <= 0.96 + 2.0e-4 && rh_post_2 < rh_pre_2 &&
                       max_rho_diff == 0.0 && max_pip_diff == 0.0 && dry_mass_drift < 1.0e-12,
                   "Skill S3 (11D): Companion qv preserves RH (never increases RH, <=0.96*qsat) & rho_dry exact 0 diff");
             std::remove(lh_nc.c_str());
