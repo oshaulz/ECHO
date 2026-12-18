@@ -2750,6 +2750,8 @@ public:
                 policy,
                 KOKKOS_LAMBDA(const TeamMember& team) {
                     (void)rhs_f32_out;
+                    (void)d_QzT64_bf;
+                    (void)d_QzT64_f;
                     ScratchYBF   s_a(team.team_scratch(0));
                     ScratchStrip s_strip(team.team_scratch(0));
 
@@ -3023,6 +3025,8 @@ public:
                 policy,
                 KOKKOS_LAMBDA(const TeamMember& team) {
                     (void)res_f32_out;
+                    (void)d_QzT64_bf;
+                    (void)d_QzT64_f;
                     ScratchYBF   s_y(team.team_scratch(0));
                     ScratchStrip s_strip(team.team_scratch(0));
 
@@ -3816,6 +3820,7 @@ public:
                     (void)mode; (void)inv_dc_t; (void)w_c_t; (void)mom_t;
                     (void)write_dx; (void)write_gz; (void)x_in; (void)x_out;
                     (void)dx_buf; (void)v_zs; (void)gz_out;
+                    (void)d_Qz64_bf; (void)d_Qz64_f;
                     Scratch64F  s_b(team.team_scratch(0));
                     Scratch64F  s_work_f(team.team_scratch(0));
                     Scratch64BF s_modal_bf(reinterpret_cast<BFloat16*>(s_work_f.data()));
