@@ -93,7 +93,7 @@ inline Kokkos::TeamPolicy<ExecSpace> make_gale_trans_team_policy(int n_teams, si
     Kokkos::TeamPolicy<ExecSpace> policy(n_teams, Kokkos::AUTO);
 #endif
     if (scratch_bytes > 0) {
-        policy.set_scratch_size(0, Kokkos::PerTeam(scratch_bytes));
+        policy.set_scratch_size(0, Kokkos::PerTeam(scratch_bytes + 512u));
     }
     return policy;
 }

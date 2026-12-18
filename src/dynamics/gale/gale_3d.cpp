@@ -753,7 +753,7 @@ inline Kokkos::TeamPolicy<ExecSpace> make_ffsl_y_team_policy(int n_teams, size_t
 #else
     Kokkos::TeamPolicy<ExecSpace> policy(n_teams, Kokkos::AUTO);
 #endif
-    policy.set_scratch_size(0, Kokkos::PerTeam(scratch_bytes));
+    policy.set_scratch_size(0, Kokkos::PerTeam(scratch_bytes + 512u));
     return policy;
 }
 
