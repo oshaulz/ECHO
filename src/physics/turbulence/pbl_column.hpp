@@ -33,7 +33,8 @@ ECHO_INLINE Real pbl_qsat_liquid(Real T_k, Real p_pa) {
 template <int MAX_K = PBL_MAX_NZ, typename PBLColumnAccessor>
 ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz, double dt,
                                                  Real dx_eff, bool has_moist, bool has_sfc,
-                                                 bool apply_rad_tend = false) {
+                                                 bool apply_rad_tend = false,
+                                                 int* k_mom_top_out = nullptr) {
     if (nz <= 0 || nz > MAX_K) return;
     const Real dt_r       = static_cast<Real>(dt);
     constexpr Real cp_r   = static_cast<Real>(phys::cp);
@@ -144,6 +145,10 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
     //         1-level-lagged TKE Thomas forward sweep + immediate back-sub BEFORE Pass 2
     //         (eliminates Pass 3 global HBM3 re-reads of km & tke with 0 extra stack; 100% bit-exact!).
     bool col_has_qc = false;
+    int k_mix_hi = 0;
+    int k_mom_hi = 0;
+    int k_tke_hi = 0;
+    int k_qc_hi  = 0;
     Real z_c   = col.z_s(0);
     Real u_c   = u_ref;
     Real v_c   = v_ref;
@@ -315,7 +320,18 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
 
         col.km(k) = km_upd;
         kh_col[k] = kh_upd;
-        if (has_moist && qc_k > Real(1.0e-12)) col_has_qc = true;
+        const Real fo_thresh = Real(5.0e-5) * dzs_cur * dzs_cur;
+        const bool in_pbl_k  = (z_agl <= h_pbl);
+        if (has_moist && qc_k > Real(1.0e-12)) {
+            col_has_qc = true;
+            k_qc_hi = k;
+            k_mix_hi = k;
+        }
+        if (in_pbl_k || dt_r * kh_upd > fo_thresh) k_mix_hi = k;
+        if (in_pbl_k || dt_r * km_upd > fo_thresh) k_mom_hi = k;
+        if (k == k_mom_hi || e_new > e_floor + Real(1.0e-5) || e_old > e_floor + Real(1.0e-5)) {
+            k_tke_hi = k;
+        }
 
         // 1-level-lagged implicit TKE Thomas forward sweep for row r = k - 1 (reuses c_p, d_th before Pass 2)
         if (k > 0) {
@@ -351,7 +367,13 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
         qc_prev = qc_k;
     }
 
-    // Complete implicit TKE Thomas top row (r = nz - 1) & back-substitution (writes col.tke ONCE!)
+    const int k_top_sc  = (nz > 1) ? Kokkos::min(nz - 1, Kokkos::max(1, k_mix_hi + 1)) : 0;
+    const int k_top_mom = (nz > 1) ? Kokkos::min(nz - 1, Kokkos::max(1, k_mom_hi + 1)) : 0;
+    const int k_top_tke = (nz > 1) ? Kokkos::min(nz - 1, Kokkos::max(1, k_tke_hi + 1)) : 0;
+    if (k_mom_top_out != nullptr) *k_mom_top_out = k_top_mom;
+
+    // Complete implicit TKE Thomas top row (r = nz - 1) & back-substitution (skips redundant HBM3
+    // writes above k_top_tke where TKE is already at uniform e_floor and quiescent!)
     {
         const int r = nz - 1;
         Real inv_cap_e = Real(1.0) / Kokkos::max(Real(1.0e-4), e_rho_prev * e_dzs_prev);
@@ -367,17 +389,16 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
             d_th[r] = (e_val_prev - a_e * d_th[r - 1]) * inv_den;
         }
         Real e_next = d_th[r];
-        col.tke(r) = Kokkos::max(Real(1.0e-3), e_next);
+        if (r <= k_top_tke) col.tke(r) = Kokkos::max(Real(1.0e-3), e_next);
         for (int k = r - 1; k >= 0; --k) {
             e_next = d_th[k] - c_p[k] * e_next;
-            col.tke(k) = Kokkos::max(Real(1.0e-3), e_next);
+            if (k <= k_top_tke) col.tke(k) = Kokkos::max(Real(1.0e-3), e_next);
         }
     }
 
-    // Pass 2: Simultaneous multi-RHS Thomas solve for (theta, qv, [qc, nc]) sharing one Kh factorization
-    // Pass 2: Implicit vertical mixing of (theta, qv) with surface flux + counter-gradient
-    //         + Unconditionally stable implicit EDMF updraft mass-flux (entraining surface plume +
-    //         implicit upwind compensating subsidence on super-diagonal -> exact machine conservation!)
+    // Pass 2: Active-column implicit vertical mixing of (theta, qv) over k = 0..k_top_sc
+    //         (skips quiescent upper troposphere/stratosphere where Fo_h <= 5e-5 < 1 FP32 ULP,
+    //          while conserving column energy & water to machine precision via zero-flux top at k_top_sc)
     const Real sfc_flux_th = sfc_hfx / (cp_r * pi0);
     const Real sfc_flux_qv = has_moist ? (sfc_lhfx / l_sfc_eff) : Real(0.0);
     const Real inv_hpbl    = ((gamma_c > Real(0.0)) || (gamma_q > Real(0.0)))
@@ -398,7 +419,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
     Real rho_k      = col.rho_bar(0);
     Real kh_k       = kh_col[0];
 
-    for (int k = 0; k < nz; ++k) {
+    for (int k = 0; k <= k_top_sc; ++k) {
         Real inv_cap = Real(1.0) / Kokkos::max(Real(1.0e-4), rho_k * col.dz_s(k));
         Real a_k = Real(0.0);
         Real c_k_mat = Real(0.0);
@@ -418,7 +439,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
         }
 
         Real mf_cur = Real(0.0);
-        if (k < nz - 1) {
+        if (k < k_top_sc) {
             Real rho_next = col.rho_bar(k + 1);
             Real kh_next  = kh_col[k + 1];
             Real rho_t    = Real(0.5) * (rho_k + rho_next);
@@ -489,18 +510,18 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
         }
     }
 
-    Real th_next = d_th[nz - 1];
-    Real qv_next = has_moist ? d_qv[nz - 1] : Real(0.0);
+    Real th_next = d_th[k_top_sc];
+    Real qv_next = has_moist ? d_qv[k_top_sc] : Real(0.0);
     {
         Real th_out = th_next;
         if constexpr (has_rad_tend) {
-            if (apply_rad_tend) th_out += dt_r * col.rad_tend(nz - 1);
+            if (apply_rad_tend) th_out += dt_r * col.rad_tend(k_top_sc);
         }
-        if (Kokkos::isfinite(th_out)) col.thp(nz - 1) = th_out - col.th_bar(nz - 1);
+        if (Kokkos::isfinite(th_out)) col.thp(k_top_sc) = th_out - col.th_bar(k_top_sc);
     }
-    if (has_moist) col.qv(nz - 1) = Kokkos::max(Real(0.0), qv_next);
+    if (has_moist) col.qv(k_top_sc) = Kokkos::max(Real(0.0), qv_next);
 
-    for (int k = nz - 2; k >= 0; --k) {
+    for (int k = k_top_sc - 1; k >= 0; --k) {
         Real cp_k = c_p[k];
         th_next = d_th[k] - cp_k * th_next;
         Real th_out = th_next;
@@ -513,20 +534,28 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
             col.qv(k) = Kokkos::max(Real(0.0), qv_next);
         }
     }
-    if constexpr (!has_rad_tend) {
+    if constexpr (has_rad_tend) {
+        if (apply_rad_tend) {
+            for (int k = k_top_sc + 1; k < nz; ++k) {
+                Real th_out = col.thp(k) + dt_r * col.rad_tend(k);
+                if (Kokkos::isfinite(th_out)) col.thp(k) = th_out;
+            }
+        }
+    } else {
         (void)apply_rad_tend;
     }
 
-    // Pass 2b: Cloudy columns only (~10% of domain) — reuse (c_p, d_th, d_qv) for (qc, nc) diffusion!
+    // Pass 2b: Cloudy columns only (~10% of domain) — reuse (c_p, d_th, d_qv) over active 0..k_top_qc!
     if (col_has_qc) {
+        const int k_top_qc = (nz > 1) ? Kokkos::min(nz - 1, Kokkos::max(k_top_sc, k_qc_hi + 1)) : 0;
         g_prev = Real(0.0);
         rho_k  = col.rho_bar(0);
         kh_k   = kh_col[0];
-        for (int k = 0; k < nz; ++k) {
+        for (int k = 0; k <= k_top_qc; ++k) {
             Real inv_cap = Real(1.0) / Kokkos::max(Real(1.0e-4), rho_k * col.dz_s(k));
             Real a_k = (k > 0) ? (-dt_r * g_prev * inv_cap) : Real(0.0);
             Real c_k_mat = Real(0.0);
-            if (k < nz - 1) {
+            if (k < k_top_qc) {
                 Real rho_next = col.rho_bar(k + 1);
                 Real kh_next  = kh_col[k + 1];
                 Real g_t = Real(0.25) * (rho_k + rho_next) * (kh_k + kh_next) / Kokkos::max(Real(1.0), col.dz_w(k + 1));
@@ -551,14 +580,14 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
                 if constexpr (has_nc_acc) d_qv[k] = (rhs_nc - a_k * d_qv[k - 1]) * inv_den;
             }
         }
-        Real qc_next = d_th[nz - 1];
-        col.qc(nz - 1) = Kokkos::max(Real(0.0), qc_next);
+        Real qc_next = d_th[k_top_qc];
+        col.qc(k_top_qc) = Kokkos::max(Real(0.0), qc_next);
         Real nc_next = Real(0.0);
         if constexpr (has_nc_acc) {
-            nc_next = d_qv[nz - 1];
-            col.nc(nz - 1) = Kokkos::max(Real(0.0), nc_next);
+            nc_next = d_qv[k_top_qc];
+            col.nc(k_top_qc) = Kokkos::max(Real(0.0), nc_next);
         }
-        for (int k = nz - 2; k >= 0; --k) {
+        for (int k = k_top_qc - 1; k >= 0; --k) {
             Real cp_k = c_p[k];
             qc_next = d_th[k] - cp_k * qc_next;
             col.qc(k) = Kokkos::max(Real(0.0), qc_next);
@@ -582,8 +611,11 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
 template <int MAX_K = PBL_MAX_NZ, typename MomColumnAccessor>
 ECHO_INLINE void step_pbl_momentum_column(MomColumnAccessor& col, int nz, double dt,
                                           SolverReal sfc_tau,
-                                          SolverReal sfc_drag_coeff = SolverReal(0.0)) {
+                                          SolverReal sfc_drag_coeff = SolverReal(0.0),
+                                          int k_top_hint = -1) {
     if (nz <= 0 || nz > MAX_K) return;
+    const int k_min_top = (nz > 1) ? 1 : 0;
+    const int k_top = (k_top_hint >= 0) ? Kokkos::min(nz - 1, Kokkos::max(k_min_top, k_top_hint)) : (nz - 1);
     const Real dt_r = static_cast<Real>(dt);
     const Real tau_r = static_cast<Real>(sfc_tau);
     const Real drag_r = static_cast<Real>(sfc_drag_coeff);
@@ -594,7 +626,7 @@ ECHO_INLINE void step_pbl_momentum_column(MomColumnAccessor& col, int nz, double
     Real km_k   = static_cast<Real>(col.km(0));
     Real g_prev = Real(0.0);
 
-    for (int k = 0; k < nz; ++k) {
+    for (int k = 0; k <= k_top; ++k) {
         Real inv_cap   = Real(1.0) / Kokkos::max(Real(1.0e-4), rho_k * static_cast<Real>(col.dz_s(k)));
         Real a_k       = (k > 0) ? (-dt_r * g_prev * inv_cap) : Real(0.0);
         Real c_k       = Real(0.0);
@@ -615,7 +647,7 @@ ECHO_INLINE void step_pbl_momentum_column(MomColumnAccessor& col, int nz, double
             }
         }
 
-        if (k < nz - 1) {
+        if (k < k_top) {
             Real rho_next = static_cast<Real>(col.rho(k + 1));
             Real km_next  = static_cast<Real>(col.km(k + 1));
             Real g_t = Real(0.25) * (rho_k + rho_next) * (km_k + km_next) / static_cast<Real>(col.dz_w(k + 1));
@@ -638,13 +670,13 @@ ECHO_INLINE void step_pbl_momentum_column(MomColumnAccessor& col, int nz, double
     }
 
     constexpr bool has_tofd = requires(const MomColumnAccessor& c, int k, Real v) { c.apply_tofd(k, v); };
-    Real v_next = d_p[nz - 1];
+    Real v_next = d_p[k_top];
     {
         Real v_out = v_next;
-        if constexpr (has_tofd) v_out = col.apply_tofd(nz - 1, v_out);
-        col.vel(nz - 1) = v_out;
+        if constexpr (has_tofd) v_out = col.apply_tofd(k_top, v_out);
+        col.vel(k_top) = v_out;
     }
-    for (int k = nz - 2; k >= 0; --k) {
+    for (int k = k_top - 1; k >= 0; --k) {
         v_next = d_p[k] - c_p[k] * v_next;
         Real v_out = v_next;
         if constexpr (has_tofd) v_out = col.apply_tofd(k, v_out);

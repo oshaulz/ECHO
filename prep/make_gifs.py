@@ -14,9 +14,13 @@ smooth low-end alpha ramps, and native 15-minute (or hourly) cadence support:
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timedelta, timezone
 import io
 import json
+import multiprocessing as mp
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -258,6 +262,127 @@ def _fig_to_pil(fig: plt.Figure, dpi: int) -> Any:
     im = Image.open(buf).convert("RGBA")
     im.load()
     return im
+
+
+def _fig_to_rgb(fig: plt.Figure, dpi: int) -> np.ndarray:
+    """Direct Agg canvas rasterization to contiguous uint8 RGB (avoids per-frame PNG encode/decode)."""
+    if int(round(fig.get_dpi())) != int(dpi):
+        fig.set_dpi(dpi)
+    fig.canvas.draw()
+    rgba = np.asarray(fig.canvas.buffer_rgba(), dtype=np.uint8)
+    return np.ascontiguousarray(rgba[..., :3])
+
+
+_WORKER_CTX: dict[str, Any] = {}
+
+
+def _init_render_worker(ctx: dict[str, Any]) -> None:
+    """One-time per-worker setup caching projected Natural Earth map layers and matplotlib style."""
+    global _WORKER_CTX
+    _WORKER_CTX = ctx
+    plt.rcParams.update({
+        "font.family": "sans-serif",
+        "font.sans-serif": ["DejaVu Sans", "Helvetica", "Arial"],
+        "axes.edgecolor": _FRAME_GRAY,
+        "axes.linewidth": 0.6,
+    })
+
+
+def _setup_canvas_ctx(
+    c: dict[str, Any],
+    title_txt: str,
+    time_str: str,
+    cmap: Any,
+    vmin: float,
+    vmax: float,
+    unit_lbl: str,
+    ticks: list[float],
+) -> tuple[plt.Figure, Any]:
+    fig = plt.figure(figsize=(c["fig_w"], c["fig_h"]), dpi=c["dpi"], facecolor="#FFFFFF")
+    draw_branded_header(
+        fig,
+        f"{c['dx_lbl']} \u00b7 {title_txt}",
+        time_str,
+        y_center=0.955,
+        logo_height=0.052,
+        title_fontsize=11.2,
+        right_fontsize=9.8,
+        text_dark=_TEXT_DARK,
+        text_muted=_TEXT_MUTED,
+    )
+
+    cax = fig.add_axes([0.068, 0.045, 0.020, 0.865])
+    sm = plt.cm.ScalarMappable(norm=Normalize(vmin=vmin, vmax=vmax), cmap=cmap)
+    sm.set_array([])
+    cb = fig.colorbar(sm, cax=cax, orientation="vertical", ticks=ticks)
+    cax.yaxis.set_ticks_position("left")
+    cax.yaxis.set_label_position("left")
+    cb.set_label(unit_lbl, fontsize=9.0, color=_TEXT_MUTED, labelpad=6)
+    cb.ax.tick_params(labelsize=8.0, length=2.5, width=0.6, color=_FRAME_GRAY, labelcolor=_TEXT_MUTED)
+    cb.outline.set_edgecolor(_FRAME_GRAY)
+    cb.outline.set_linewidth(0.6)
+
+    ax = fig.add_axes([0.115, 0.045, 0.860, 0.865], facecolor="#FFFFFF")
+    for segs, color, lw, zord in c["map_layers"]:
+        if segs:
+            ax.add_collection(LineCollection(segs, colors=color, linewidths=lw, zorder=zord, antialiased=True))
+    ax.set_xlim(-0.5, c["nx_d"] - 0.5)
+    ax.set_ylim(-0.5, c["ny_d"] - 0.5)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for sp in ax.spines.values():
+        sp.set_edgecolor(_FRAME_GRAY)
+        sp.set_linewidth(0.6)
+    return fig, ax
+
+
+def _render_frame_rgb(task: dict[str, Any], ctx: dict[str, Any] | None = None) -> np.ndarray:
+    """Top-level picklable frame renderer executed in-process or in ProcessPoolExecutor workers."""
+    c = _WORKER_CTX if ctx is None else ctx
+    kind = task["kind"]
+    time_str = task["time_str"]
+    field = task["field"]
+
+    if kind == "dbz":
+        fig, ax = _setup_canvas_ctx(
+            c, "Composite Reflectivity", time_str, _DBZ_CMAP, 0.0, 75.0, "dBZ",
+            [0, 10, 20, 30, 40, 50, 60, 70],
+        )
+        rgba = _to_rgba_with_alpha_ramp(field, _DBZ_CMAP, 0.0, 75.0, alpha_lo=6.0, alpha_hi=16.0, min_alpha=0.0)
+        ax.imshow(rgba, origin="lower", interpolation="bilinear", zorder=2)
+    elif kind == "t2m":
+        fig, ax = _setup_canvas_ctx(
+            c, "2 m Temperature", time_str, plt.get_cmap("RdYlBu_r"), -35.0, 30.0, "\u00b0C",
+            [-30, -20, -10, 0, 10, 20, 30],
+        )
+        ax.imshow(field, origin="lower", cmap="RdYlBu_r", vmin=-35.0, vmax=30.0, interpolation="bilinear", zorder=1)
+        ax.contour(field, levels=[0.0], colors="#1F2937", linewidths=0.85, linestyles="--", origin="lower", zorder=7)
+    elif kind == "wind":
+        mslp = task.get("mslp")
+        ttl = "10 m Wind & MSLP" if mslp is not None else "10 m Wind Speed"
+        fig, ax = _setup_canvas_ctx(
+            c, ttl, time_str, _WIND_CMAP, 0.0, 30.0, "m/s",
+            [0, 5, 10, 15, 20, 25, 30],
+        )
+        rgba = _to_rgba_with_alpha_ramp(field, _WIND_CMAP, 0.0, 30.0, alpha_lo=2.0, alpha_hi=8.0, min_alpha=0.12)
+        ax.imshow(rgba, origin="lower", interpolation="bilinear", zorder=2)
+        if mslp is not None:
+            p = mslp * 0.01 if float(np.nanmedian(mslp)) > 2000.0 else mslp
+            cs = ax.contour(p, levels=np.arange(940.0, 1060.0, 4.0), colors=_TEXT_MUTED, linewidths=0.6, origin="lower", zorder=7)
+            ax.clabel(cs, fmt="%d", fontsize=6, inline=True, colors=_TEXT_MUTED)
+    elif kind == "precip":
+        fig, ax = _setup_canvas_ctx(
+            c, "Accumulated Precipitation", time_str, _QPF_CMAP, 0.0, 75.0, "mm",
+            [0, 5, 15, 25, 40, 55, 75],
+        )
+        rgba = _to_rgba_with_alpha_ramp(field, _QPF_CMAP, 0.0, 75.0, alpha_lo=0.25, alpha_hi=1.5, min_alpha=0.0)
+        ax.imshow(rgba, origin="lower", interpolation="bilinear", zorder=2)
+    else:
+        raise ValueError(f"Unknown render kind: {kind!r}")
+
+    rgb = _fig_to_rgb(fig, c["dpi"])
+    plt.close(fig)
+    return rgb
 
 
 def has_subhourly_cadence(times_s: Any) -> bool:
@@ -616,6 +741,7 @@ def generate_gifs(
     fmt: str = "mp4",
     fps: float | None = None,
     crf: int = 20,
+    workers: int = 0,
 ) -> list[Path]:
     """Render minimal NWS-style forecast animations (.mp4 default, or legacy .gif) with 15-min cadence support."""
     if Dataset is None:
@@ -675,59 +801,74 @@ def generate_gifs(
         def _time_str(ti: int) -> str:
             return format_valid_lead(float(times_s[ti]), init_dt, subhourly=subhourly)
 
-        def _setup_canvas(title_txt: str, ti: int, cmap: Any, vmin: float, vmax: float, unit_lbl: str, ticks: list[float]):
-            fig = plt.figure(figsize=(fig_w, fig_h), facecolor="#FFFFFF")
-            draw_branded_header(fig, f"{dx_lbl} \u00b7 {title_txt}", _time_str(ti), y_center=0.955, logo_height=0.052, title_fontsize=11.2, right_fontsize=9.8, text_dark=_TEXT_DARK, text_muted=_TEXT_MUTED)
+        worker_ctx: dict[str, Any] = {
+            "fig_w": fig_w,
+            "fig_h": fig_h,
+            "dpi": dpi,
+            "nx_d": nx_d,
+            "ny_d": ny_d,
+            "dx_lbl": dx_lbl,
+            "map_layers": map_layers,
+        }
 
-            cax = fig.add_axes([0.068, 0.045, 0.020, 0.865])
-            sm = plt.cm.ScalarMappable(norm=Normalize(vmin=vmin, vmax=vmax), cmap=cmap)
-            sm.set_array([])
-            cb = fig.colorbar(sm, cax=cax, orientation="vertical", ticks=ticks)
-            cax.yaxis.set_ticks_position("left")
-            cax.yaxis.set_label_position("left")
-            cb.set_label(unit_lbl, fontsize=9.0, color=_TEXT_MUTED, labelpad=6)
-            cb.ax.tick_params(labelsize=8.0, length=2.5, width=0.6, color=_FRAME_GRAY, labelcolor=_TEXT_MUTED)
-            cb.outline.set_edgecolor(_FRAME_GRAY)
-            cb.outline.set_linewidth(0.6)
+        if workers <= 0:
+            eff_workers = min(os.cpu_count() or 1, 8) if nt >= 8 else 1
+        else:
+            eff_workers = max(1, min(int(workers), max(1, nt)))
 
-            ax = fig.add_axes([0.115, 0.045, 0.860, 0.865], facecolor="#FFFFFF")
-            for segs, color, lw, zord in map_layers:
-                if segs:
-                    ax.add_collection(LineCollection(segs, colors=color, linewidths=lw, zorder=zord, antialiased=True))
-            ax.set_xlim(-0.5, nx_d - 0.5)
-            ax.set_ylim(-0.5, ny_d - 0.5)
-            ax.set_xticks([])
-            ax.set_yticks([])
-            for sp in ax.spines.values():
-                sp.set_edgecolor(_FRAME_GRAY)
-                sp.set_linewidth(0.6)
-            return fig, ax
+        pool: ProcessPoolExecutor | None = None
+        if eff_workers > 1 and nt >= 2:
+            try:
+                pool = ProcessPoolExecutor(
+                    max_workers=eff_workers,
+                    mp_context=mp.get_context("spawn"),
+                    initializer=_init_render_worker,
+                    initargs=(worker_ctx,),
+                )
+            except Exception as exc:
+                print(f"[make-viz] Parallel worker pool unavailable ({exc}); falling back to serial rendering.", flush=True)
+                pool = None
+                eff_workers = 1
 
-        def _stream_series(name: str, render_fn: Any) -> None:
+        def _iter_rendered_frames(task_fn: Any) -> Iterable[tuple[int, np.ndarray]]:
+            if pool is None:
+                for ti in range(nt):
+                    yield ti, _render_frame_rgb(task_fn(ti), ctx=worker_ctx)
+                return
+            max_inflight = max(2, 2 * eff_workers)
+            inflight: deque[tuple[int, Any]] = deque()
+            for ti in range(nt):
+                fut = pool.submit(_render_frame_rgb, task_fn(ti))
+                inflight.append((ti, fut))
+                if len(inflight) >= max_inflight:
+                    done_ti, done_fut = inflight.popleft()
+                    yield done_ti, done_fut.result()
+            while inflight:
+                done_ti, done_fut = inflight.popleft()
+                yield done_ti, done_fut.result()
+
+        def _stream_series(name: str, task_fn: Any) -> None:
             anim_p = out_path / f"{prefix}_{name}.{fmt}"
-            last_im: Any = None
+            last_rgb: np.ndarray | None = None
             n_written = 0
             if fmt == "mp4":
                 with MP4PipeWriter(anim_p, fps=eff_fps, crf=crf) as writer:
-                    for ti in range(nt):
-                        im = render_fn(ti)
-                        writer.write_frame(im)
+                    for ti, rgb in _iter_rendered_frames(task_fn):
+                        writer.write_frame(rgb)
                         n_written += 1
                         if save_last_png and ti == nt - 1:
-                            last_im = im
-                        else:
-                            im.close()
+                            last_rgb = rgb
             else:
                 gif_frames: list[Any] = []
-                for ti in range(nt):
-                    im = render_fn(ti)
+                for ti, rgb in _iter_rendered_frames(task_fn):
                     if save_last_png and ti == nt - 1:
-                        last_im = im.copy()
+                        last_rgb = rgb
                     if Image is not None:
-                        gif_frames.append(im.convert("RGB").convert("P", palette=Image.Palette.ADAPTIVE, colors=256))
-                        im.close()
+                        gif_frames.append(
+                            Image.fromarray(rgb, mode="RGB").convert("P", palette=Image.Palette.ADAPTIVE, colors=256)
+                        )
                     else:
-                        gif_frames.append(im)
+                        gif_frames.append(rgb)
                     n_written += 1
                 _save_gif(gif_frames, anim_p, duration_ms=eff_dur_ms)
                 for gf in gif_frames:
@@ -736,70 +877,54 @@ def generate_gifs(
 
             if n_written > 0 and anim_p.exists():
                 written.append(anim_p)
-                if save_last_png and last_im is not None:
-                    last_im.save(str(out_path / f"{prefix}_{name}_final.png"))
-                    last_im.close()
+                if save_last_png and last_rgb is not None:
+                    png_p = out_path / f"{prefix}_{name}_final.png"
+                    if Image is not None:
+                        Image.fromarray(last_rgb, mode="RGB").save(str(png_p))
+                    else:
+                        plt.imsave(str(png_p), last_rgb)
                 print(
                     f"[make-viz] Wrote {anim_p} ({n_written} frames @ {eff_fps:g} fps, stride={stride}, "
-                    f"{anim_p.stat().st_size / 1e6:.2f} MB)",
+                    f"workers={eff_workers}, {anim_p.stat().st_size / 1e6:.2f} MB)",
                     flush=True,
                 )
 
-        # 1. Composite Reflectivity (0..75 dBZ, <6 transparent, 6..16 alpha ramp on pure white)
-        if "dbz_comp_mean" in nc.variables:
-            def _render_dbz(ti: int) -> Any:
-                fig, ax = _setup_canvas("Composite Reflectivity", ti, _DBZ_CMAP, 0.0, 75.0, "dBZ", [0, 10, 20, 30, 40, 50, 60, 70])
-                d = _pool2d(np.asarray(nc.variables["dbz_comp_mean"][ti], dtype=np.float32), stride, "max")
-                rgba = _to_rgba_with_alpha_ramp(d, _DBZ_CMAP, 0.0, 75.0, alpha_lo=6.0, alpha_hi=16.0, min_alpha=0.0)
-                ax.imshow(rgba, origin="lower", interpolation="bilinear", zorder=2)
-                im = _fig_to_pil(fig, dpi)
-                plt.close(fig)
-                return im
-            _stream_series("dbz", _render_dbz)
+        try:
+            # 1. Composite Reflectivity (0..75 dBZ, <6 transparent, 6..16 alpha ramp on pure white)
+            if "dbz_comp_mean" in nc.variables:
+                def _task_dbz(ti: int) -> dict[str, Any]:
+                    d = _pool2d(np.asarray(nc.variables["dbz_comp_mean"][ti], dtype=np.float32), stride, "max")
+                    return {"kind": "dbz", "time_str": _time_str(ti), "field": d}
+                _stream_series("dbz", _task_dbz)
 
-        # 2. 2 m Temperature (-35..+30 C) + thin dashed 0 C isotherm
-        if "t2m_mean" in nc.variables:
-            def _render_t2m(ti: int) -> Any:
-                fig, ax = _setup_canvas("2 m Temperature", ti, plt.get_cmap("RdYlBu_r"), -35.0, 30.0, "\u00b0C", [-30, -20, -10, 0, 10, 20, 30])
-                t = _pool2d(np.asarray(nc.variables["t2m_mean"][ti], dtype=np.float32) - 273.15, stride, "mean")
-                ax.imshow(t, origin="lower", cmap="RdYlBu_r", vmin=-35.0, vmax=30.0, interpolation="bilinear", zorder=1)
-                ax.contour(t, levels=[0.0], colors="#1F2937", linewidths=0.85, linestyles="--", origin="lower", zorder=7)
-                im = _fig_to_pil(fig, dpi)
-                plt.close(fig)
-                return im
-            _stream_series("t2m", _render_t2m)
+            # 2. 2 m Temperature (-35..+30 C) + thin dashed 0 C isotherm
+            if "t2m_mean" in nc.variables:
+                def _task_t2m(ti: int) -> dict[str, Any]:
+                    t = _pool2d(np.asarray(nc.variables["t2m_mean"][ti], dtype=np.float32) - 273.15, stride, "mean")
+                    return {"kind": "t2m", "time_str": _time_str(ti), "field": t}
+                _stream_series("t2m", _task_t2m)
 
-        # 3. 10 m Wind Speed (0..30 m/s, smooth low-wind ramp) + thin 4 hPa MSLP isobars if present
-        if "wind10m_mean" in nc.variables:
-            has_mslp = "mslp_mean" in nc.variables
-            def _render_wind(ti: int) -> Any:
-                ttl = "10 m Wind & MSLP" if has_mslp else "10 m Wind Speed"
-                fig, ax = _setup_canvas(ttl, ti, _WIND_CMAP, 0.0, 30.0, "m/s", [0, 5, 10, 15, 20, 25, 30])
-                w = _pool2d(np.asarray(nc.variables["wind10m_mean"][ti], dtype=np.float32), stride, "mean")
-                rgba = _to_rgba_with_alpha_ramp(w, _WIND_CMAP, 0.0, 30.0, alpha_lo=2.0, alpha_hi=8.0, min_alpha=0.12)
-                ax.imshow(rgba, origin="lower", interpolation="bilinear", zorder=2)
-                if has_mslp:
-                    p = _pool2d(np.asarray(nc.variables["mslp_mean"][ti], dtype=np.float32), stride, "mean")
-                    if float(np.nanmedian(p)) > 2000.0:
-                        p = p * 0.01
-                    cs = ax.contour(p, levels=np.arange(940.0, 1060.0, 4.0), colors=_TEXT_MUTED, linewidths=0.6, origin="lower", zorder=7)
-                    ax.clabel(cs, fmt="%d", fontsize=6, inline=True, colors=_TEXT_MUTED)
-                im = _fig_to_pil(fig, dpi)
-                plt.close(fig)
-                return im
-            _stream_series("wind_mslp", _render_wind)
+            # 3. 10 m Wind Speed (0..30 m/s, smooth low-wind ramp) + thin 4 hPa MSLP isobars if present
+            if "wind10m_mean" in nc.variables:
+                has_mslp = "mslp_mean" in nc.variables
+                def _task_wind(ti: int) -> dict[str, Any]:
+                    w = _pool2d(np.asarray(nc.variables["wind10m_mean"][ti], dtype=np.float32), stride, "mean")
+                    p = (
+                        _pool2d(np.asarray(nc.variables["mslp_mean"][ti], dtype=np.float32), stride, "mean")
+                        if has_mslp else None
+                    )
+                    return {"kind": "wind", "time_str": _time_str(ti), "field": w, "mslp": p}
+                _stream_series("wind_mslp", _task_wind)
 
-        # 4. Total Accumulated Precipitation (0..75 mm, <0.25 transparent, 0.25..1.5 alpha ramp)
-        if "precip_total_mean" in nc.variables:
-            def _render_precip(ti: int) -> Any:
-                fig, ax = _setup_canvas("Accumulated Precipitation", ti, _QPF_CMAP, 0.0, 75.0, "mm", [0, 5, 15, 25, 40, 55, 75])
-                p = _pool2d(np.asarray(nc.variables["precip_total_mean"][ti], dtype=np.float32), stride, "max")
-                rgba = _to_rgba_with_alpha_ramp(p, _QPF_CMAP, 0.0, 75.0, alpha_lo=0.25, alpha_hi=1.5, min_alpha=0.0)
-                ax.imshow(rgba, origin="lower", interpolation="bilinear", zorder=2)
-                im = _fig_to_pil(fig, dpi)
-                plt.close(fig)
-                return im
-            _stream_series("precip", _render_precip)
+            # 4. Total Accumulated Precipitation (0..75 mm, <0.25 transparent, 0.25..1.5 alpha ramp)
+            if "precip_total_mean" in nc.variables:
+                def _task_precip(ti: int) -> dict[str, Any]:
+                    p = _pool2d(np.asarray(nc.variables["precip_total_mean"][ti], dtype=np.float32), stride, "max")
+                    return {"kind": "precip", "time_str": _time_str(ti), "field": p}
+                _stream_series("precip", _task_precip)
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
 
     return written
 
@@ -818,6 +943,7 @@ def main() -> int:
     ap.add_argument("--prefix", default="na", help="Output filename prefix (default: na)")
     ap.add_argument("--ne-cache", default=None, help="Cache directory for Natural Earth 50m GeoJSON vector layers")
     ap.add_argument("--no-png", action="store_true", help="Skip saving final-frame PNG previews")
+    ap.add_argument("--workers", type=int, default=0, help="Parallel render worker processes (0=auto up to 8 for >=8 frames, 1=serial)")
     args = ap.parse_args()
     fmt = "gif" if args.gif else args.format
     generate_gifs(
@@ -832,6 +958,7 @@ def main() -> int:
         fmt=fmt,
         fps=args.fps,
         crf=args.crf,
+        workers=args.workers,
     )
     return 0
 

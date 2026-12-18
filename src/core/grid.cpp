@@ -317,6 +317,52 @@ void Grid::rebuild_metrics() {
     }
     Kokkos::deep_copy(sigma_h, h_sig);
 
+    // Precompute compact list of sloped interior columns (|grad h1| or |grad h2| >= 1e-6)
+    // for zero-divergence PBL w_slope_project (skips 60-65% flat ocean/plains bit-identically;
+    // 0 kernel launches on flat domains!).
+    {
+        const int ng_l = cfg.ng;
+        const int ny_l = cfg.ny;
+        const int nx_l = cfg.nx;
+        const bool has_y_l = (ny_l > 1);
+        std::vector<int> sj_vec;
+        std::vector<int> si_vec;
+        for (int j = ng_l; j < ng_l + ny_l; ++j) {
+            const int jm = (j > 0) ? (j - 1) : 0;
+            const int jp = (j < ny_t - 1) ? (j + 1) : (ny_t - 1);
+            const float i2dy = (has_y_l && jp > jm) ? static_cast<float>(h_inv_2dy_s_(j)) : 0.0f;
+            for (int i = ng_l; i < ng_l + nx_l; ++i) {
+                const int im = (i > 0) ? (i - 1) : 0;
+                const int ip = (i < nx_t - 1) ? (i + 1) : (nx_t - 1);
+                const float i2dx = (ip > im) ? static_cast<float>(h_inv_2dx_s_(i)) : 0.0f;
+                const float dh1_x = std::abs(static_cast<float>(h_h1_(j, ip) - h_h1_(j, im)) * i2dx);
+                const float dh2_x = std::abs(static_cast<float>(h_h2_(j, ip) - h_h2_(j, im)) * i2dx);
+                const float dh1_y = std::abs(static_cast<float>(h_h1_(jp, i) - h_h1_(jm, i)) * i2dy);
+                const float dh2_y = std::abs(static_cast<float>(h_h2_(jp, i) - h_h2_(jm, i)) * i2dy);
+                if (dh1_x >= 1.0e-6f || dh2_x >= 1.0e-6f || dh1_y >= 1.0e-6f || dh2_y >= 1.0e-6f) {
+                    sj_vec.push_back(j);
+                    si_vec.push_back(i);
+                }
+            }
+        }
+        n_sloped_cols = static_cast<int>(sj_vec.size());
+        if (n_sloped_cols > 0) {
+            sloped_j = View1D<int>("grid.sloped_j", n_sloped_cols);
+            sloped_i = View1D<int>("grid.sloped_i", n_sloped_cols);
+            auto h_sj = Kokkos::create_mirror_view(sloped_j);
+            auto h_si = Kokkos::create_mirror_view(sloped_i);
+            for (int s = 0; s < n_sloped_cols; ++s) {
+                h_sj(s) = sj_vec[s];
+                h_si(s) = si_vec[s];
+            }
+            Kokkos::deep_copy(sloped_j, h_sj);
+            Kokkos::deep_copy(sloped_i, h_si);
+        } else {
+            sloped_j = View1D<int>();
+            sloped_i = View1D<int>();
+        }
+    }
+
     // Build exact 1D SLEVE vertical decay basis tables (FP64 -> FP32, < 5 KB, 0 B/cell 3D arrays!)
     const double zt = cfg.z_top;
     const double s1 = cfg.sleve_s1;

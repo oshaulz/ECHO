@@ -13,7 +13,9 @@ namespace echo::turbulence {
 //  - Nonlocal convective counter-gradient flux (Troen-Mahrt / Holtslag-Boville) for unstable PBLs
 //  - Unconditionally stable per-column implicit tridiagonal vertical mixing of theta_p, qv, qc, u, v
 //    directly coupled to SurfaceState fluxes (hfx, lhfx, taux, tauy)
+//  - Optional apply_rad_tend fuses cached radiative heating rad_dth_dt into the theta_p writeback
 void step_pbl_tke(const Grid& grid, const ReferenceState& ref,
-                  const ModelConfig& mcfg, State& state, double dt);
+                  const ModelConfig& mcfg, State& state, double dt,
+                  bool apply_rad_tend = false);
 
 }  // namespace echo::turbulence

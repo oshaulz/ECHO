@@ -102,22 +102,31 @@ void smooth_coarse_2d(View3D<Real>& f, View3D<Real>& work,
 // C^2-continuous cubic B-spline upsampling from coarse (ne, ny_c, nx_c) to fine grid.
 //   - Cell-centered: out_ny = ny, out_nx = nx, j_off = ng, i_off = ng
 //   - Corner grid:   out_ny = ny + 1, out_nx = nx + 1, j_off = 0, i_off = 0
+//   - clamp_abs > 0: fuses symmetric [-clamp_abs, +clamp_abs] clamping inline (0 extra pass)
+//   - enforce_per_seam: maps periodic corner seam i==nx -> 0 and j==ny -> 0 directly during
+//     evaluation so psi(e, j, nx) == psi(e, j, 0), psi(e, ny, i) == psi(e, 0, i), and
+//     psi(e, ny, nx) == psi(e, 0, 0) bit-identically with 0 extra kernel & 0 write races!
 void upsample_bspline_2d(const View3D<Real>& coarse, const View3D<Real>& fine,
                          int ne, int ny, int nx,
                          int ny_c, int nx_c, int sy, int sx,
                          int out_ny, int out_nx, int j_off, int i_off,
-                         bool per_x, bool per_y) {
+                         bool per_x, bool per_y,
+                         Real clamp_abs = Real(0.0),
+                         bool enforce_per_seam = false) {
     const bool has_y = (ny_c > 1 && ny > 1);
     const Real inv_sx = Real(1.0) / static_cast<Real>(std::max(1, sx));
     const Real inv_sy = Real(1.0) / static_cast<Real>(std::max(1, sy));
     const Real scale_px = static_cast<Real>(nx_c) / static_cast<Real>(std::max(1, nx));
     const Real scale_py = static_cast<Real>(ny_c) / static_cast<Real>(std::max(1, ny));
+    const bool do_clamp = (clamp_abs > Real(0.0));
 
     Kokkos::parallel_for(
         "stoch.upsample_bspline",
         make_policy_3d({0, 0, 0}, {ne, out_ny, out_nx}),
         KOKKOS_LAMBDA(int e, int j, int i) {
-            const Real u = per_x ? (static_cast<Real>(i) * scale_px) : (static_cast<Real>(i) * inv_sx);
+            const int i_eff = (enforce_per_seam && per_x && i == nx) ? 0 : i;
+            const int j_eff = (enforce_per_seam && per_y && j == ny) ? 0 : j;
+            const Real u = per_x ? (static_cast<Real>(i_eff) * scale_px) : (static_cast<Real>(i_eff) * inv_sx);
             const int ix0 = static_cast<int>(Kokkos::floor(u));
             const Real tx = u - static_cast<Real>(ix0);
             Real wx[4];
@@ -125,8 +134,9 @@ void upsample_bspline_2d(const View3D<Real>& coarse, const View3D<Real>& fine,
             int ix[4];
             for (int a = 0; a < 4; ++a) ix[a] = map_coarse_idx(ix0 - 1 + a, nx_c, per_x);
 
+            Real sum = Real(0.0);
             if (has_y) {
-                const Real v = per_y ? (static_cast<Real>(j) * scale_py) : (static_cast<Real>(j) * inv_sy);
+                const Real v = per_y ? (static_cast<Real>(j_eff) * scale_py) : (static_cast<Real>(j_eff) * inv_sy);
                 const int iy0 = static_cast<int>(Kokkos::floor(v));
                 const Real ty = v - static_cast<Real>(iy0);
                 Real wy[4];
@@ -134,7 +144,6 @@ void upsample_bspline_2d(const View3D<Real>& coarse, const View3D<Real>& fine,
                 int iy[4];
                 for (int b = 0; b < 4; ++b) iy[b] = map_coarse_idx(iy0 - 1 + b, ny_c, per_y);
 
-                Real sum = Real(0.0);
                 for (int b = 0; b < 4; ++b) {
                     Real row = Real(0.0);
                     for (int a = 0; a < 4; ++a) {
@@ -142,14 +151,15 @@ void upsample_bspline_2d(const View3D<Real>& coarse, const View3D<Real>& fine,
                     }
                     sum += wy[b] * row;
                 }
-                fine(e, j_off + j, i_off + i) = sum;
             } else {
-                Real sum = Real(0.0);
                 for (int a = 0; a < 4; ++a) {
                     sum += wx[a] * coarse(e, 0, ix[a]);
                 }
-                fine(e, j_off + j, i_off + i) = sum;
             }
+            if (do_clamp) {
+                sum = Kokkos::max(-clamp_abs, Kokkos::min(clamp_abs, sum));
+            }
+            fine(e, j_off + j, i_off + i) = sum;
         });
 }
 
@@ -223,7 +233,8 @@ void gen_coarse_and_upsample_field(View3D<Real>& c_field, View3D<Real>& c_work, 
                                    int ne, int ny, int nx, int ny_c, int nx_c, int sy, int sx,
                                    int c_passes, bool per_x, bool per_y,
                                    uint64_t seed, uint64_t tag,
-                                   int out_ny, int out_nx, int j_off, int i_off) {
+                                   int out_ny, int out_nx, int j_off, int i_off,
+                                   bool enforce_per_seam = false) {
     auto cf = c_field;
     Kokkos::parallel_for(
         "stoch.ic_coarse_raw",
@@ -236,7 +247,8 @@ void gen_coarse_and_upsample_field(View3D<Real>& c_field, View3D<Real>& c_work, 
         smooth_coarse_2d(c_field, c_work, ne, ny_c, nx_c, per_x, per_y, c_passes);
     }
     upsample_bspline_2d(c_field, out, ne, ny, nx, ny_c, nx_c, sy, sx,
-                        out_ny, out_nx, j_off, i_off, per_x, per_y);
+                        out_ny, out_nx, j_off, i_off, per_x, per_y,
+                        Real(0.0), enforce_per_seam);
 }
 
 }  // namespace
@@ -299,41 +311,17 @@ void StochasticEngine::advance_patterns(const GridConfig& cfg, double dt, double
     const uint64_t s0 = seed_;
     const uint64_t sc = step_counter_;
 
-    // 1. Update independent coarse AR(1) SPPT pattern -> upsample C^2 to fine cell centers pat_
+    // 1. Update independent coarse AR(1) SPPT pattern -> upsample C^2 + fused [-3, 3] clamp
     update_coarse_ar1_field(pat_c_, tmp_c_, work_c_, ne, ny_c, nx_c, per_x, per_y,
                             s0, sc, 1ULL, phi, innov_scale);
     upsample_bspline_2d(pat_c_, pat_, ne, ny, nx, ny_c, nx_c, stride_y_, stride_x_,
-                        ny, nx, ng, ng, per_x, per_y);
-    {
-        auto pat = pat_;
-        Kokkos::parallel_for(
-            "stoch.clamp_pat",
-            make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
-            KOKKOS_LAMBDA(int e, int j, int i) {
-                pat(e, j, i) = Kokkos::max(Real(-3.0), Kokkos::min(Real(3.0), pat(e, j, i)));
-            });
-    }
+                        ny, nx, ng, ng, per_x, per_y, Real(3.0), false);
 
-    // 2. Update independent coarse AR(1) SKEB streamfunction -> upsample C^2 to fine corners psi_
+    // 2. Update independent coarse AR(1) SKEB streamfunction -> upsample C^2 + fused periodic seam
     update_coarse_ar1_field(psi_c_, tmp_c_, work_c_, ne, ny_c, nx_c, per_x, per_y,
                             s0, sc, 2ULL, phi, innov_scale);
     upsample_bspline_2d(psi_c_, psi_, ne, ny, nx, ny_c, nx_c, stride_y_, stride_x_,
-                        ny + 1, nx + 1, 0, 0, per_x, per_y);
-    if (per_x || per_y) {
-        auto psi = psi_;
-        Kokkos::parallel_for(
-            "stoch.psi_per_seam",
-            make_policy_3d({0, 0, 0}, {ne, ny + 1, nx + 1}),
-            KOKKOS_LAMBDA(int e, int j, int i) {
-                if (per_x && per_y && j == ny && i == nx) {
-                    psi(e, ny, nx) = psi(e, 0, 0);
-                } else if (per_x && i == nx) {
-                    psi(e, j, nx) = psi(e, j, 0);
-                } else if (per_y && j == ny) {
-                    psi(e, ny, i) = psi(e, 0, i);
-                }
-            });
-    }
+                        ny + 1, nx + 1, 0, 0, per_x, per_y, Real(0.0), true);
 }
 
 void StochasticEngine::apply_sppt(const Grid& grid, const ModelConfig& mcfg, State& state,
@@ -440,22 +428,20 @@ void StochasticEngine::apply_skeb(const Grid& grid, const ModelConfig& mcfg, Sta
     auto psi    = psi_;
     auto zeta_s = grid.zeta_s;
 
+    // Fused u/v solenoidal curl kernel: shares taper + psi(e, j, i) loads and warp-exits all k with z <= 500 m
     Kokkos::parallel_for(
-        "stoch.apply_skeb_u",
-        make_policy_4d({0, 0, 0, 0}, {ne, nz, ny, nx + 1}),
+        "stoch.apply_skeb_uv",
+        make_policy_4d({0, 0, 0, 0}, {ne, nz, ny + 1, nx + 1}),
         KOKKOS_LAMBDA(int e, int k, int j, int i) {
             const Real taper = mesoscale_vertical_taper(zeta_s(k), k, nz);
             if (taper <= Real(0.0)) return;
-            u(e, k, ng + j, ng + i) -= (amp_u * taper) * (psi(e, j + 1, i) - psi(e, j, i));
-        });
-
-    Kokkos::parallel_for(
-        "stoch.apply_skeb_v",
-        make_policy_4d({0, 0, 0, 0}, {ne, nz, ny + 1, nx}),
-        KOKKOS_LAMBDA(int e, int k, int j, int i) {
-            const Real taper = mesoscale_vertical_taper(zeta_s(k), k, nz);
-            if (taper <= Real(0.0)) return;
-            v(e, k, ng + j, ng + i) += (amp_v * taper) * (psi(e, j, i + 1) - psi(e, j, i));
+            const Real psi_c = psi(e, j, i);
+            if (j < ny) {
+                u(e, k, ng + j, ng + i) -= (amp_u * taper) * (psi(e, j + 1, i) - psi_c);
+            }
+            if (i < nx) {
+                v(e, k, ng + j, ng + i) += (amp_v * taper) * (psi(e, j, i + 1) - psi_c);
+            }
         });
 }
 
@@ -507,22 +493,7 @@ void StochasticEngine::add_ic_perturbations(const Grid& grid, State& state,
     Real wind_scale = Real(0.0);
     if (amp_wind > Real(0.0)) {
         gen_coarse_and_upsample_field(c_field, c_work, psi, ne, ny, nx, ny_c, nx_c, sy, sx,
-                                      c_passes, per_x, per_y, seed, 2ULL, ny + 1, nx + 1, 0, 0);
-        if (per_x || per_y) {
-            auto psi_v = psi;
-            Kokkos::parallel_for(
-                "stoch.ic_psi_per",
-                make_policy_3d({0, 0, 0}, {ne, ny + 1, nx + 1}),
-                KOKKOS_LAMBDA(int e, int j, int i) {
-                    if (per_x && per_y && j == ny && i == nx) {
-                        psi_v(e, ny, nx) = psi_v(e, 0, 0);
-                    } else if (per_x && i == nx) {
-                        psi_v(e, j, nx) = psi_v(e, j, 0);
-                    } else if (per_y && j == ny) {
-                        psi_v(e, ny, i) = psi_v(e, 0, i);
-                    }
-                });
-        }
+                                      c_passes, per_x, per_y, seed, 2ULL, ny + 1, nx + 1, 0, 0, true);
         // Subtract ensemble mean on psi (linear operator => exact zero ensemble mean on u', v'!)
         zero_ensemble_mean_3d(psi, ne, ny + 1, nx + 1, 0, 0);
 

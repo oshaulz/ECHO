@@ -18,6 +18,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(KOKKOS_ENABLE_CUDA)
+#include <cuda_runtime.h>
+#endif
+
 namespace echo::gale {
 class Gale3DHelmholtz;
 }  // namespace echo::gale
@@ -144,6 +148,25 @@ public:
     bool update(double sim_time_s, const ReferenceState& ref, State& state);
 
 private:
+    struct SlabGeom {
+        int ny = 0, nx = 0;
+        int n_rim_x = 0, n_rim_y = 0, ny_syn = 0, nx_syn = 0;
+    };
+    struct HostCompactSlab {
+        int nz = 0, ny = 0, nx = 0;
+        int n_rim_x = 0, n_rim_y = 0, ny_syn = 0, nx_syn = 0;
+        std::vector<Real> west, east, south, north, syn;
+    };
+    struct HostSlicePayload {
+        int tidx = -1;
+        bool ok = false;
+        HostCompactSlab u, v, thp, pip, qv;
+    };
+
+    bool load_slice_to_host_(int tidx, const ReferenceState::HostRefView& h_thb, HostSlicePayload& out) const;
+    void upload_payload_to_slot_(const HostSlicePayload& p, int slot);
+    void start_prefetch_(int tidx, const ReferenceState::HostRefView& h_thb);
+    void cancel_prefetch_();
     bool read_time_slice(int tidx, int slot, const ReferenceState& ref);
 
     int ncid_ = -1;
@@ -166,12 +189,20 @@ private:
     };
     CompactVarIds cv_u_{}, cv_v_{}, cv_th_{}, cv_qv_{}, cv_pi_{};
 
+    // Immutable slab geometry snapshots populated once in open() for race-free background prefetch
+    SlabGeom u_geom_{}, v_geom_{}, scalar_geom_{};
+
     int cached_idx_[2] = {-1, -1};
     CompactLBCField u_buf_[2];
     CompactLBCField v_buf_[2];
     CompactLBCField thp_buf_[2];
     CompactLBCField pip_buf_[2];
     CompactLBCField qv_buf_[2];
+
+    // Background host-only async prefetch of next LBC slice (i1 + 1)
+    std::thread prefetch_thread_;
+    int prefetch_tidx_ = -1;
+    HostSlicePayload prefetch_payload_;
 };
 
 // Load surface/upper-air observations from echo_obs.csv (SWOB-ML, NDBC/GLOS buoys, sondes).
@@ -323,10 +354,17 @@ private:
 #endif
     using StageHost2D = Kokkos::View<float**, Kokkos::LayoutRight, StageHostMemSpace>;
 
+    static constexpr int STAGE_RING_N = 4;
+
     View2D<Real> tmp_mean_, tmp_spread_, tmp_prob_, tmp_u_hold_;
     View3D<Real> tmp_wspd_, tmp_precip_tot_;
-    StageDev2D stage_d2d_, stage_d2d_b_;
-    StageHost2D stage_h2d_;
+    StageDev2D stage_d2d_ring_[STAGE_RING_N];
+    StageHost2D stage_h2d_ring_[STAGE_RING_N];
+#if defined(KOKKOS_ENABLE_CUDA)
+    cudaStream_t io_stream_ = nullptr;
+    cudaEvent_t pack_evts_[STAGE_RING_N] = {nullptr, nullptr, nullptr, nullptr};
+    cudaEvent_t d2h_evts_[STAGE_RING_N]  = {nullptr, nullptr, nullptr, nullptr};
+#endif
 
     // NetCDF variable IDs
     int v_time_ = -1;

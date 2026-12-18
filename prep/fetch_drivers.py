@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
 import ssl
+import threading
 import time
 from typing import Any
 import urllib.error
@@ -94,6 +95,119 @@ GFS_PRESSURE_LEVELS_HPA = [
     600, 550, 500, 450, 400, 350, 300, 250, 200, 150,
     100, 70, 50, 30, 20, 10,
 ]
+
+_REGRID_CACHE_MAX = 4
+_REGRID_CACHE_LOCK = threading.Lock()
+_KDTREE_REGRID_CACHE: dict[tuple[Any, ...], tuple[np.ndarray, np.ndarray | None, int]] = {}
+_RECT_REGRID_CACHE: dict[
+    tuple[Any, ...],
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+] = {}
+
+
+def _kdtree_query(tree: Any, q_pts: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
+    """Run multi-threaded SciPy cKDTree.query (workers=-1) with older-SciPy fallback."""
+    try:
+        return tree.query(q_pts, k=k, workers=-1)
+    except TypeError:
+        return tree.query(q_pts, k=k)
+
+
+def _grid_fingerprint(lat: np.ndarray, lon: np.ndarray) -> tuple[Any, ...]:
+    """Fast collision-resistant key for identical-grid LBC/driver time slices."""
+    a_lat = np.asarray(lat, dtype=np.float64).ravel()
+    a_lon = np.asarray(lon, dtype=np.float64).ravel()
+    s_lat = max(1, a_lat.size // 17)
+    s_lon = max(1, a_lon.size // 17)
+    return (
+        lat.shape,
+        lon.shape,
+        float(a_lat[0]) if a_lat.size else 0.0,
+        float(a_lat[a_lat.size // 2]) if a_lat.size else 0.0,
+        float(a_lat[-1]) if a_lat.size else 0.0,
+        float(np.sum(a_lat[::s_lat])) if a_lat.size else 0.0,
+        float(a_lon[0]) if a_lon.size else 0.0,
+        float(a_lon[a_lon.size // 2]) if a_lon.size else 0.0,
+        float(a_lon[-1]) if a_lon.size else 0.0,
+        float(np.sum(a_lon[::s_lon])) if a_lon.size else 0.0,
+    )
+
+
+def _get_rect_bilinear_plan(
+    src_lat_1d: np.ndarray,
+    src_lon_1d: np.ndarray,
+    dst_lat: np.ndarray,
+    dst_lon: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Precompute and cache vectorized bilinear indices/weights for rectilinear grids."""
+    key = (_grid_fingerprint(src_lat_1d, src_lon_1d), _grid_fingerprint(dst_lat, dst_lon))
+    with _REGRID_CACHE_LOCK:
+        cached = _RECT_REGRID_CACHE.get(key)
+        if cached is not None:
+            return cached
+
+    lat_ord = np.argsort(src_lat_1d)
+    lon_ord = np.argsort(src_lon_1d)
+    lat_1d = np.asarray(src_lat_1d[lat_ord], dtype=np.float64)
+    lon_1d = np.asarray(src_lon_1d[lon_ord], dtype=np.float64)
+    q_lat = np.clip(dst_lat.astype(np.float64), lat_1d[0], lat_1d[-1])
+    q_lon = np.clip(dst_lon.astype(np.float64), lon_1d[0], lon_1d[-1])
+
+    if lat_1d.size == 1:
+        j0 = np.zeros(q_lat.shape, dtype=np.intp)
+        j1 = j0
+        wy = np.zeros(q_lat.shape, dtype=np.float64)
+    else:
+        j1 = np.clip(np.searchsorted(lat_1d, q_lat, side="right"), 1, lat_1d.size - 1)
+        j0 = j1 - 1
+        wy = np.clip((q_lat - lat_1d[j0]) / np.maximum(lat_1d[j1] - lat_1d[j0], 1.0e-12), 0.0, 1.0)
+
+    if lon_1d.size == 1:
+        i0 = np.zeros(q_lon.shape, dtype=np.intp)
+        i1 = i0
+        wx = np.zeros(q_lon.shape, dtype=np.float64)
+    else:
+        i1 = np.clip(np.searchsorted(lon_1d, q_lon, side="right"), 1, lon_1d.size - 1)
+        i0 = i1 - 1
+        wx = np.clip((q_lon - lon_1d[i0]) / np.maximum(lon_1d[i1] - lon_1d[i0], 1.0e-12), 0.0, 1.0)
+
+    plan = (lat_ord, lon_ord, j0, j1, wy, i0, i1, wx)
+    with _REGRID_CACHE_LOCK:
+        if len(_RECT_REGRID_CACHE) >= _REGRID_CACHE_MAX:
+            _RECT_REGRID_CACHE.pop(next(iter(_RECT_REGRID_CACHE)))
+        _RECT_REGRID_CACHE[key] = plan
+    return plan
+
+
+def _get_kdtree_idw_plan(
+    src_lat_2d: np.ndarray,
+    src_lon_2d: np.ndarray,
+    dst_lat: np.ndarray,
+    dst_lon: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray | None, int]:
+    """Precompute and cache multi-threaded cKDTree 4-neighbor IDW indices/weights."""
+    key = (_grid_fingerprint(src_lat_2d, src_lon_2d), _grid_fingerprint(dst_lat, dst_lon))
+    with _REGRID_CACHE_LOCK:
+        cached = _KDTREE_REGRID_CACHE.get(key)
+        if cached is not None:
+            return cached
+
+    tree = cKDTree(np.column_stack([src_lat_2d.ravel(), src_lon_2d.ravel()]))
+    k_idw = min(4, src_lat_2d.size)
+    q_pts = np.column_stack([dst_lat.ravel().astype(np.float64), dst_lon.ravel().astype(np.float64)])
+    dists, nn = _kdtree_query(tree, q_pts, k=k_idw)
+    if k_idw > 1:
+        idw_w = 1.0 / np.maximum(dists, 1.0e-9) ** 2
+        idw_w /= np.sum(idw_w, axis=-1, keepdims=True)
+    else:
+        idw_w = None
+
+    plan = (nn, idw_w, k_idw)
+    with _REGRID_CACHE_LOCK:
+        if len(_KDTREE_REGRID_CACHE) >= _REGRID_CACHE_MAX:
+            _KDTREE_REGRID_CACHE.pop(next(iter(_KDTREE_REGRID_CACHE)))
+        _KDTREE_REGRID_CACHE[key] = plan
+    return plan
 
 
 def build_great_lakes_static_geography(lat: np.ndarray, lon: np.ndarray) -> dict[str, np.ndarray]:
@@ -286,7 +400,7 @@ def coastline_preserving_lake_interp(
         tree = cKDTree(src_pts)
         q_pts = np.column_stack([dst_lat[water_idx].ravel(), dst_lon[water_idx].ravel() * cos_lat])
         k_idw = min(4, len(src_pts))
-        dists, nn = tree.query(q_pts, k=k_idw)
+        dists, nn = _kdtree_query(tree, q_pts, k=k_idw)
         sst_src = src_sst_k[valid].ravel()
         ice_src = np.clip(np.nan_to_num(src_ice[valid].ravel(), nan=0.0), 0.0, 1.0)
         if k_idw == 1:
@@ -1057,8 +1171,6 @@ def regrid_surface_grib_to_echo(
     water = dst_land_mask < 0.5
     q_lat = dst_lat.astype(np.float64)
     q_lon = dst_lon.astype(np.float64)
-    q_pts = np.column_stack([q_lat.ravel(), q_lon.ravel()])
-    idw_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray | None]] = {}
 
     def _regrid_2d(da: Any) -> np.ndarray | None:
         vals = np.asarray(da.values, dtype=np.float64)
@@ -1068,29 +1180,18 @@ def regrid_surface_grib_to_echo(
             return None
         slat = np.asarray(da["latitude"].values, dtype=np.float64)
         slon = ((np.asarray(da["longitude"].values, dtype=np.float64) + 180.0) % 360.0) - 180.0
-        if slat.ndim == 1 and slon.ndim == 1 and RegularGridInterpolator is not None:
-            lo = np.argsort(slat)
-            ko = np.argsort(slon)
-            lat1, lon1 = slat[lo], slon[ko]
-            v2 = vals[lo, :][:, ko]
+        if slat.ndim == 1 and slon.ndim == 1:
+            lat_ord, lon_ord, j0, j1, wy, i0, i1, wx = _get_rect_bilinear_plan(slat, slon, q_lat, q_lon)
+            v2 = vals[lat_ord, :][:, lon_ord]
             if not np.all(np.isfinite(v2)):
                 med = float(np.nanmedian(v2)) if np.any(np.isfinite(v2)) else 0.0
                 v2 = np.where(np.isfinite(v2), v2, med)
-            pts = np.column_stack([np.clip(q_lat.ravel(), lat1[0], lat1[-1]), np.clip(q_lon.ravel(), lon1[0], lon1[-1])])
-            return RegularGridInterpolator((lat1, lon1), v2, method="linear", bounds_error=False, fill_value=None)(pts).reshape(ny, nx)
+            return (
+                (1.0 - wy) * ((1.0 - wx) * v2[j0, i0] + wx * v2[j0, i1])
+                + wy * ((1.0 - wx) * v2[j1, i0] + wx * v2[j1, i1])
+            )
         s2_lat, s2_lon = (np.meshgrid(slon, slat)[::-1]) if slat.ndim == 1 else (slat, slon)
-        key = s2_lat.shape
-        if key not in idw_cache:
-            tree = cKDTree(np.column_stack([s2_lat.ravel(), s2_lon.ravel()]))
-            k_idw = min(4, s2_lat.size)
-            dists, nn = tree.query(q_pts, k=k_idw)
-            if k_idw > 1:
-                w = 1.0 / np.maximum(dists, 1.0e-9) ** 2
-                w /= np.sum(w, axis=-1, keepdims=True)
-            else:
-                w = None
-            idw_cache[key] = (nn, w)
-        nn, w = idw_cache[key]
+        nn, w, _ = _get_kdtree_idw_plan(s2_lat, s2_lon, q_lat, q_lon)
         flat = vals.ravel()
         if not np.all(np.isfinite(flat)):
             med = float(np.nanmedian(flat)) if np.any(np.isfinite(flat)) else 0.0
@@ -1693,23 +1794,21 @@ def regrid_grib_to_echo(
         return np.where(np.isfinite(out), out, default_val)
 
     if is_rectilinear:
-        lat_ord = np.argsort(src_lat_raw)
-        lon_ord = np.argsort(src_lon_raw)
-        lat_1d = src_lat_raw[lat_ord]
-        lon_1d = src_lon_raw[lon_ord]
-        q_lat = np.clip(dst_lat.astype(np.float64), lat_1d[0], lat_1d[-1])
-        q_lon = np.clip(dst_lon.astype(np.float64), lon_1d[0], lon_1d[-1])
-        q_pts_reg = np.column_stack([q_lat.ravel(), q_lon.ravel()])
+        lat_ord, lon_ord, j0, j1, wy, i0, i1, wx = _get_rect_bilinear_plan(
+            src_lat_raw, src_lon_raw, dst_lat, dst_lon
+        )
 
         def _sample_raw(raw_full: np.ndarray) -> np.ndarray:
             raw = raw_full[:, lat_ord, :][:, :, lon_ord]
-            out_arr = np.empty((nlev, ny, nx), dtype=np.float32)
-            for l in range(nlev):
-                interp = RegularGridInterpolator(
-                    (lat_1d, lon_1d), raw[l], method="linear", bounds_error=False, fill_value=None
-                )
-                out_arr[l] = interp(q_pts_reg).reshape(ny, nx).astype(np.float32)
-            return out_arr
+            v00 = raw[:, j0, i0]
+            v01 = raw[:, j0, i1]
+            v10 = raw[:, j1, i0]
+            v11 = raw[:, j1, i1]
+            out_arr = (
+                (1.0 - wy) * ((1.0 - wx) * v00 + wx * v01)
+                + wy * ((1.0 - wx) * v10 + wx * v11)
+            )
+            return out_arr.astype(np.float32)
 
         def _sample(var_name: str, default_val: float = 0.0) -> np.ndarray:
             raw_full = _extract_3d(var_name, default_val)
@@ -1721,17 +1820,7 @@ def regrid_grib_to_echo(
             src_lon_2d, src_lat_2d = np.meshgrid(src_lon_raw, src_lat_raw)
         else:
             src_lat_2d, src_lon_2d = src_lat_raw, src_lon_raw
-        tree = cKDTree(np.column_stack([src_lat_2d.ravel(), src_lon_2d.ravel()]))
-        k_idw = min(4, src_lat_2d.size)
-        dists, nn = tree.query(
-            np.column_stack([dst_lat.ravel().astype(np.float64), dst_lon.ravel().astype(np.float64)]),
-            k=k_idw,
-        )
-        if k_idw > 1:
-            idw_w = 1.0 / np.maximum(dists, 1.0e-9) ** 2
-            idw_w /= np.sum(idw_w, axis=-1, keepdims=True)
-        else:
-            idw_w = None
+        nn, idw_w, k_idw = _get_kdtree_idw_plan(src_lat_2d, src_lon_2d, dst_lat, dst_lon)
 
         def _sample_raw(raw_full: np.ndarray) -> np.ndarray:
             flat = raw_full.reshape(nlev, -1)
