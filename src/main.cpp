@@ -140,6 +140,8 @@ void print_usage() {
               << "  --lbc <file>          Time-varying echo_lbc.nc for Davies boundary sponge & spectral nudging\n"
               << "  --obs <file>          SWOB-ML / buoy / sonde observations CSV\n"
               << "  --mrms-goes <file>    Full-domain MRMS+GOES NetCDF-4 (Pass A storm init + aloft clear-air)\n"
+              << "  --lh-iau-radar <file> Guarded pre-forecast radar latent-heating IAU NetCDF-4 (pre-cycling only)\n"
+              << "  --lh-iau-minutes <M>  LH-IAU ramp duration [min] (default: min(duration, 15); hard cap <= 60)\n"
               << "  --gridded-da <file>   Gridded DA: 4D multi-radar (u,v,dBZ,dual-pol) + Helmholtz balance (Pass B)\n"
               << "  --fused-radar <file>  Fused multi-radar CF-1.10 NetCDF-4 (u,v,w,dBZ,dual-pol)\n"
               << "  --radar-nudge         Enable Gridded DA (3D winds + dual-pol P3 + updraft/Helmholtz balance)\n"
@@ -327,7 +329,9 @@ int run_config_check(int argc, char* argv[]) {
     return 0;
 }
 
-int run_real_case_gale(const echo::RunConfig& rcfg) {
+int run_real_case_gale(const echo::RunConfig& rcfg,
+                       const std::string& lh_iau_radar_path = "",
+                       double lh_iau_minutes = -1.0) {
     const std::string& init_path        = rcfg.io.init_path;
     const std::string& lbc_path         = rcfg.io.lbc_path;
     const std::string& obs_path         = rcfg.io.obs_path;
@@ -595,6 +599,22 @@ int run_real_case_gale(const echo::RunConfig& rcfg) {
     }
     dycore.import_from_state(*state);
 
+    // 7d. Optional Guarded Pre-Forecast Radar Latent Heating IAU (pre-cycling only; 0 B / 0 ms when omitted)
+    echo::io::RadarLatentHeatingIAU lh_iau;
+    if (!lh_iau_radar_path.empty()) {
+        echo::io::LatentHeatingIAUConfig lh_cfg;
+        const double dur_min = duration_s / 60.0;
+        const double req_min = (lh_iau_minutes >= 0.0) ? lh_iau_minutes : std::min(dur_min, 15.0);
+        lh_cfg.duration_s = std::max(0.0, std::min(60.0, req_min)) * 60.0;
+        if (lh_iau.init(lh_iau_radar_path, *grid, lh_cfg)) {
+            std::cout << "  LH-IAU    : Guarded pre-forecast radar heating from " << lh_iau_radar_path
+                      << " (window=" << std::fixed << std::setprecision(1) << lh_iau.duration_s() / 60.0
+                      << " min, echo_cells=" << lh_iau.num_echo_cells()
+                      << ", Q_max=" << std::setprecision(4) << lh_cfg.max_rate_k_s
+                      << " K/s, dth_cap=" << std::setprecision(2) << lh_cfg.max_cum_dth_k << " K)\n";
+        }
+    }
+
     // 8. Open optional time-varying Davies LBC & spectral-nudging streamer
     echo::io::LBCStreamer lbc;
     if (!lbc_path.empty()) {
@@ -650,6 +670,9 @@ int run_real_case_gale(const echo::RunConfig& rcfg) {
         }
         if (lbc.is_open()) {
             lbc.update(state->sim_time_s, *ref, *state);
+        }
+        if (lh_iau.is_active() && lh_iau.apply_step(state->sim_time_s, dt, *grid, *ref, *state)) {
+            dycore.invalidate_halos();
         }
 
         dycore.step(*state, dt);
@@ -737,6 +760,8 @@ int run_real_case(int argc, char* argv[]) {
     echo::make_preset_config("great_lakes_2km", rcfg, false);
     bool explicit_stoch_override = false;
     bool cli_stoch_val = true;
+    std::string lh_iau_radar_path;
+    double lh_iau_minutes = -1.0;
 
     // Pass 1: load optional --config <file.toml> first so CLI flags cleanly override it
     std::string config_path;
@@ -805,6 +830,8 @@ int run_real_case(int argc, char* argv[]) {
             else if (arg == "--lbc")          rcfg.io.lbc_path = next_val(arg);
             else if (arg == "--obs")          rcfg.io.obs_path = next_val(arg);
             else if (arg == "--mrms-goes")    rcfg.io.mrms_goes_path = next_val(arg);
+            else if (arg == "--lh-iau-radar") lh_iau_radar_path = next_val(arg);
+            else if (arg == "--lh-iau-minutes") lh_iau_minutes = std::max(0.0, std::min(60.0, std::stod(next_val(arg))));
             else if (arg == "--gridded-da")   { rcfg.io.fused_radar_path = next_val(arg); rcfg.io.radar_nudge = true; }
             else if (arg == "--fused-radar")  rcfg.io.fused_radar_path = next_val(arg);
             else if (arg == "--restart-in")   rcfg.io.restart_in_path = next_val(arg);
@@ -888,7 +915,7 @@ int run_real_case(int argc, char* argv[]) {
     }
 
     if (rcfg.model.dycore == echo::DycoreType::GALE) {
-        return run_real_case_gale(rcfg);
+        return run_real_case_gale(rcfg, lh_iau_radar_path, lh_iau_minutes);
     }
 
     const std::string& init_path = rcfg.io.init_path;
@@ -1079,6 +1106,22 @@ int run_real_case(int argc, char* argv[]) {
         }
     }
 
+    // 5c. Optional Guarded Pre-Forecast Radar Latent Heating IAU (pre-cycling only; 0 B / 0 ms when omitted)
+    echo::io::RadarLatentHeatingIAU lh_iau;
+    if (!lh_iau_radar_path.empty()) {
+        echo::io::LatentHeatingIAUConfig lh_cfg;
+        const double dur_min = duration_s / 60.0;
+        const double req_min = (lh_iau_minutes >= 0.0) ? lh_iau_minutes : std::min(dur_min, 15.0);
+        lh_cfg.duration_s = std::max(0.0, std::min(60.0, req_min)) * 60.0;
+        if (lh_iau.init(lh_iau_radar_path, *grid, lh_cfg)) {
+            std::cout << "  LH-IAU    : Guarded pre-forecast radar heating from " << lh_iau_radar_path
+                      << " (window=" << std::fixed << std::setprecision(1) << lh_iau.duration_s() / 60.0
+                      << " min, echo_cells=" << lh_iau.num_echo_cells()
+                      << ", Q_max=" << std::setprecision(4) << lh_cfg.max_rate_k_s
+                      << " K/s, dth_cap=" << std::setprecision(2) << lh_cfg.max_cum_dth_k << " K, rk3_hevi)\n";
+        }
+    }
+
     // 6. Open optional time-varying Davies LBC streamer
     echo::io::LBCStreamer lbc;
     if (!lbc_path.empty()) {
@@ -1118,6 +1161,9 @@ int run_real_case(int argc, char* argv[]) {
         }
         if (lbc.is_open() && (step % 6 == 1 || step == total_steps)) {
             lbc.update(state->sim_time_s, *ref, *state);
+        }
+        if (lh_iau.is_active()) {
+            lh_iau.apply_step(state->sim_time_s, dt, *grid, *ref, *state);
         }
         dycore.step(*state, dt);
 

@@ -435,17 +435,22 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                             dep_rate = Real(2.0) * static_cast<Real>(phys::pi_num) * ni_k *
                                        ip.d_mean * f_vent * s_i / ab_i;
                         } else {
-                            // Sub-cloud snow sublimation in subsaturated air: account for porous dendritic
-                            // aggregate surface-area/PSD ventilation and guard against overly-aggregated ni
-                            // stalling virga sublimation in dry air.
-                            Real ni_sub = Kokkos::max(ni_k, (Real(1.0) - ip.fr) * Kokkos::min(Real(2.0e4), qi_k / Real(1.8e-7)));
+                            // Sub-cloud snow & porous rimed-outflow sublimation in subsaturated air:
+                            // weight dendritic surface-area/PSD ventilation by bulk porosity
+                            //   por = clamp(1 - (rho_eff - 100) / 800, 0, 1)
+                            // so fluffy low-density rimed anvil/outflow sublimates cleanly in dry mid-level
+                            // slots while dense solid hail (rho_eff ~ 800-900 kg/m^3) stays slow-sublimating.
+                            Real por = Kokkos::max(Real(0.0),
+                                                   Kokkos::min(Real(1.0),
+                                                               Real(1.0) - (ip.rho_eff - Real(100.0)) * Real(1.0 / 800.0)));
+                            Real ni_sub = Kokkos::max(ni_k, por * Kokkos::min(Real(2.0e4), qi_k / Real(1.8e-7)));
                             Real d_sub  = (ni_sub > ni_k)
                                               ? Kokkos::max(Real(2.0e-5),
                                                             Kokkos::min(Real(0.03),
                                                                         Kokkos::cbrt(Real(6.0) * (qi_k / Kokkos::max(Real(1.0), ni_sub)) /
                                                                                      (static_cast<Real>(phys::pi_num) * ip.rho_eff))))
                                               : ip.d_mean;
-                            Real psd_sub = Real(1.0) + Real(0.8) * (Real(1.0) - ip.fr);
+                            Real psd_sub = Real(1.0) + Real(0.8) * por;
                             dep_rate = Real(2.0) * static_cast<Real>(phys::pi_num) * psd_sub * ni_sub *
                                        d_sub * f_vent * s_i / ab_i;
                         }
@@ -478,8 +483,18 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                             Real rime_rate = e_ci * rho * ni_k * area_i * ip.vt_mass * qc_k;
                             Real dq_rim = Kokkos::min(qc_k, rime_rate * dt_r);
 
-                            Real tc_super = Kokkos::max(Real(0.5), t0_r - T);
-                            Real ri_param = Real(10.0) * ip.vt_mass / tc_super;
+                            // Macklin (1962) / Morrison & Milbrandt (2015) rime density using actual
+                            // cloud droplet effective radius r_eff(qc, nc) and Schumann-Ludlam
+                            // rimer surface warming dT_s = (Lf*e_ci*rho*qc*D*vt)/(8*ka*f_vent).
+                            // Preserves light winter snow (~100 kg/m^3) while restoring convective
+                            // graupel/hail wet-growth density (500-900 kg/m^3).
+                            Real nc_rim_safe = Kokkos::max(Real(1.0e5), nc_k);
+                            Real r_v_drop    = Kokkos::cbrt(Real(2.38732415e-4) * (qc_k / nc_rim_safe));
+                            Real r_eff_um    = Kokkos::max(Real(6.0), Kokkos::min(Real(25.0), Real(1.25e6) * r_v_drop));
+                            Real dT_s        = (lf_r * e_ci * rho * qc_k * ip.d_mean * ip.vt_mass) /
+                                               Kokkos::max(Real(1.0e-6), Real(8.0) * ka * f_vent);
+                            Real tc_surf     = Kokkos::max(Real(0.5), (t0_r - T) - dT_s);
+                            Real ri_param    = r_eff_um * ip.vt_mass / tc_surf;
                             Real rho_rim_new = Kokkos::max(Real(100.0),
                                                Kokkos::min(Real(900.0),
                                                            Real(110.0) * fast_pow_pos(Kokkos::max(Real(0.1), ri_param), Real(0.76))));

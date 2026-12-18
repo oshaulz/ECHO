@@ -176,7 +176,6 @@ private:
     View1D<float>       flat_thvm_;
     View1D<float>       flat_rw_;
     View1D<float>       flat_dwk_;
-    View1D<float>       flat_n2_ex_si_;
     bool                flat_lut_valid_ = false;
 
     // 1-word device flag replacing blocking parallel_reduce in Step 5b (backsub_w_thp)

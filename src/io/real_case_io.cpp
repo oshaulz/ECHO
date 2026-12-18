@@ -4552,6 +4552,309 @@ bool apply_gridded_radar_da(const std::string& path,
 #endif
 }
 
+namespace {
+
+// Free CUDA-safe GPU kernel for Guarded Pre-Forecast Radar Latent Heating IAU (LH-IAU).
+// Leaves Gale3DDycore::rho_dry_ untouched; bounds cumulative leg warming (baroclinic-safe) and keeps RH non-increasing.
+void lh_iau_apply_kernel_gpu(const Grid& grid,
+                             const ReferenceState& ref,
+                             const View3D<float>& d_dbz,
+                             const View4D<float>& d_cum_dth,
+                             const LatentHeatingIAUConfig& cfg,
+                             double f_t_d,
+                             double dt_eff_d,
+                             State& state) {
+    const int ne = state.n_ens;
+    const int nz = grid.cfg.nz;
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+
+    const float  min_dbz_f    = static_cast<float>(cfg.min_dbz);
+    const double min_dbz_d    = cfg.min_dbz;
+    const double dbz_span_d   = std::max(1.0e-6, cfg.full_dbz - cfg.min_dbz);
+    const double q_max_d      = std::max(0.0, cfg.max_rate_k_s);
+    const double z_min_d      = cfg.z_agl_min_m;
+    const double z_ramp_d     = std::max(z_min_d + 1.0, cfg.z_agl_ramp_m);
+    const double z_top0_d     = cfg.z_agl_top0_m;
+    const double z_top1_d     = std::max(z_top0_d + 1.0, cfg.z_agl_top1_m);
+    const double min_temp_d   = cfg.min_temp_k;
+    const double w_up_start_d = cfg.w_up_start;
+    const double w_up_zero_d  = std::max(w_up_start_d + 1.0e-6, cfg.w_up_zero);
+    const double w_dn_zero_d  = cfg.w_dn_zero;
+    const double w_dn_start_d = std::max(w_dn_zero_d + 1.0e-6, cfg.w_dn_start);
+    const double max_cum_d    = std::max(0.0, cfg.max_cum_dth_k);
+    const double cum_taper_d  = std::max(1.0e-6, cfg.cum_taper_k);
+    const double max_rh_cap_d = std::max(0.0, std::min(1.0, cfg.max_rh_cap));
+
+    auto zs  = grid.z_s;
+    auto zw  = grid.z_w;
+    auto thb = ref.theta_bar;
+    auto pib = ref.pi_bar;
+    auto w   = state.w;
+    auto thp = state.theta_p;
+    auto pip = state.pi_p;
+    auto qv  = state.qv;
+
+    Kokkos::parallel_for(
+        "io.lh_iau_apply",
+        make_policy_4d({0, 0, 0, 0}, {ne, nz, ny, nx}),
+        KOKKOS_LAMBDA(int e, int k, int j, int i) {
+            const float dbz = d_dbz(k, j, i);
+            if (!Kokkos::isfinite(dbz) || dbz <= -900.0f || dbz < min_dbz_f) return;
+
+            const double f_dbz = Kokkos::max(
+                0.0, Kokkos::min(1.0, (static_cast<double>(dbz) - min_dbz_d) / dbz_span_d));
+            if (f_dbz <= 0.0) return;
+
+            const int jg = j + ng;
+            const int ig = i + ng;
+
+            const double z_sfc = static_cast<double>(zw(0, jg, ig));
+            const double z_agl = static_cast<double>(zs(k, jg, ig)) - z_sfc;
+            if (z_agl < z_min_d || z_agl >= z_top1_d) return;
+
+            double f_z = 1.0;
+            if (z_agl < z_ramp_d) {
+                f_z = (z_agl - z_min_d) / (z_ramp_d - z_min_d);
+            } else if (z_agl > z_top0_d) {
+                f_z = (z_top1_d - z_agl) / (z_top1_d - z_top0_d);
+            }
+            f_z = Kokkos::max(0.0, Kokkos::min(1.0, f_z));
+            if (f_z <= 0.0) return;
+
+            const double w_c = 0.5 * (static_cast<double>(w(e, k, jg, ig)) +
+                                      static_cast<double>(w(e, k + 1, jg, ig)));
+            if (w_c >= w_up_zero_d || w_c <= w_dn_zero_d) return;
+            const double f_w_up = Kokkos::max(
+                0.0, Kokkos::min(1.0, (w_up_zero_d - w_c) / (w_up_zero_d - w_up_start_d)));
+            const double f_w_dn = Kokkos::max(
+                0.0, Kokkos::min(1.0, (w_c - w_dn_zero_d) / (w_dn_start_d - w_dn_zero_d)));
+            const double f_w = f_w_up * f_w_dn;
+            if (f_w <= 0.0) return;
+
+            // Baroclinic-safe cumulative leg warming ceiling (never gates on raw state.theta_p!)
+            const double cum = static_cast<double>(d_cum_dth(e, k, j, i));
+            const double rem = max_cum_d - cum;
+            if (rem <= 0.0) return;
+            const double f_th = Kokkos::max(0.0, Kokkos::min(1.0, rem / cum_taper_d));
+            if (f_th <= 0.0) return;
+
+            const double pi_tot = Kokkos::max(
+                0.05, static_cast<double>(pib(k, jg, ig)) + static_cast<double>(pip(e, k, jg, ig)));
+            const double th_old = static_cast<double>(thb(k, jg, ig)) + static_cast<double>(thp(e, k, jg, ig));
+            const double T_old  = th_old * pi_tot;
+            if (T_old <= min_temp_d) return;
+
+            const double dT_raw  = q_max_d * f_t_d * f_z * f_dbz * f_w * f_th * dt_eff_d;
+            const double dth_raw = dT_raw / pi_tot;
+            const double dth     = Kokkos::min(dth_raw, rem);
+            if (dth <= 0.0) return;
+
+            const double dT = dth * pi_tot;
+            thp(e, k, jg, ig)     = static_cast<Real>(static_cast<double>(thp(e, k, jg, ig)) + dth);
+            d_cum_dth(e, k, j, i) = static_cast<float>(cum + dth);
+
+            // Companion RH-preserving qv update (strictly non-increasing RH, <= max_rh_cap * qsat_new)
+            const double p_pa = double(phys::p0) *
+                                Kokkos::pow(pi_tot, double(phys::cp) / double(phys::Rd));
+            const double qsat_old = calc_qsat_eff_dev(T_old, p_pa);
+            const double qsat_new = calc_qsat_eff_dev(T_old + dT, p_pa);
+            const double qv_old   = Kokkos::max(0.0, static_cast<double>(qv(e, k, jg, ig)));
+            if (qsat_old > 1.0e-9 && qsat_new > qsat_old && qv_old > 0.0) {
+                const double qv_cap = max_rh_cap_d * qsat_new;
+                if (qv_old < qv_cap) {
+                    const double qv_iso_rh = qv_old * (qsat_new / qsat_old);
+                    const double qv_new    = Kokkos::min(qv_cap, qv_iso_rh);
+                    if (qv_new > qv_old) {
+                        qv(e, k, jg, ig) = static_cast<Real>(qv_new);
+                    }
+                }
+            }
+        });
+}
+
+}  // namespace
+
+bool RadarLatentHeatingIAU::init(const std::string& path,
+                                 const Grid& grid,
+                                 const LatentHeatingIAUConfig& cfg) {
+    active_ = false;
+    n_echo_cells_ = 0;
+    d_dbz_ = View3D<float>();
+    d_cum_dth_ = View4D<float>();
+    cfg_ = cfg;
+    // Hard safety cap: never heat stationary radar coordinates for > 60 min
+    cfg_.duration_s = std::max(0.0, std::min(3600.0, cfg.duration_s));
+    if (cfg_.duration_s <= 0.0) return false;
+
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+    std::vector<float> z_vec, lat_vec, lon_vec, dbz_rad;
+    int nz_r = 0, ny_r = 0, nx_r = 0;
+    bool has_z = false, has_lat = false, has_lon = false, has_dbz = false;
+    {
+        std::lock_guard<std::recursive_mutex> lk(netcdf_io_mutex());
+        int ncid = -1;
+        if (nc_open(path.c_str(), NC_NOWRITE, &ncid) != NC_NOERR) return false;
+
+        has_z   = read_var_float_opt(ncid, "z", z_vec) ||
+                  read_var_float_opt(ncid, "altitude", z_vec) ||
+                  read_var_float_opt(ncid, "height", z_vec);
+        has_lat = read_var_float_opt(ncid, "lat", lat_vec) ||
+                  read_var_float_opt(ncid, "latitude", lat_vec);
+        has_lon = read_var_float_opt(ncid, "lon", lon_vec) ||
+                  read_var_float_opt(ncid, "longitude", lon_vec);
+        has_dbz = read_var_3d_or_4d_last(ncid, "reflectivity", dbz_rad, nz_r, ny_r, nx_r) ||
+                  read_var_3d_or_4d_last(ncid, "DBZH", dbz_rad, nz_r, ny_r, nx_r) ||
+                  read_var_3d_or_4d_last(ncid, "dbz", dbz_rad, nz_r, ny_r, nx_r);
+        nc_close(ncid);
+    }
+
+    if (!has_z || !has_lat || !has_lon || !has_dbz || nz_r <= 0 || ny_r <= 0 || nx_r <= 0) {
+        return false;
+    }
+
+    const int nz = grid.cfg.nz;
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+    const double lx = nx * grid.cfg.dx;
+    const double ly = ny * grid.cfg.dy;
+    const size_t n2_echo = static_cast<size_t>(ny) * static_cast<size_t>(nx);
+    const size_t n_echo  = static_cast<size_t>(nz) * n2_echo;
+
+    auto h_zs = grid.host_z_s();
+    auto h_zw = grid.host_z_w();
+    std::vector<float> e_dbz(n_echo, -9999.0f);
+
+    const int nzr_eff = std::min(nz_r, static_cast<int>(z_vec.size()));
+    const bool is_1d_latlon = (lat_vec.size() == static_cast<size_t>(ny_r) &&
+                               lon_vec.size() == static_cast<size_t>(nx_r));
+    const bool is_2d_latlon = (lat_vec.size() == static_cast<size_t>(ny_r) * static_cast<size_t>(nx_r) &&
+                               lon_vec.size() == static_cast<size_t>(ny_r) * static_cast<size_t>(nx_r));
+
+    for (int j = 0; j < ny_r; ++j) {
+        for (int i = 0; i < nx_r; ++i) {
+            double lat = 0.0, lon = 0.0;
+            if (is_2d_latlon) {
+                const size_t id2r = static_cast<size_t>(j) * nx_r + i;
+                lat = lat_vec[id2r];
+                lon = lon_vec[id2r];
+            } else if (is_1d_latlon) {
+                lat = lat_vec[j];
+                lon = lon_vec[i];
+            } else {
+                continue;
+            }
+            double xc = 0.0, yc = 0.0;
+            grid.proj.latlon_to_xy(lat, lon, xc, yc);
+            const int ei = static_cast<int>(std::floor((xc + 0.5 * lx) / grid.cfg.dx));
+            const int ej = static_cast<int>(std::floor((yc + 0.5 * ly) / grid.cfg.dy));
+            if (ei < 0 || ei >= nx || ej < 0 || ej >= ny) continue;
+
+            const double z_sfc = static_cast<double>(h_zw(0, ej + ng, ei + ng));
+            for (int kr = 0; kr < nzr_eff; ++kr) {
+                const size_t rid = (static_cast<size_t>(kr) * ny_r + j) * nx_r + i;
+                const float zdbz = dbz_rad[rid];
+                if (!std::isfinite(zdbz) || zdbz <= -900.0f || zdbz >= 900.0f) continue;
+                if (zdbz < static_cast<float>(cfg_.min_dbz)) continue;
+                if (static_cast<double>(z_vec[kr]) < z_sfc + 50.0) continue;
+
+                int best_k = 0;
+                double best_dz = 1.0e9;
+                for (int ke = 0; ke < nz; ++ke) {
+                    const double dz = std::abs(static_cast<double>(h_zs(ke, ej + ng, ei + ng)) -
+                                               static_cast<double>(z_vec[kr]));
+                    if (dz < best_dz) {
+                        best_dz = dz;
+                        best_k = ke;
+                    }
+                }
+                const size_t eid = (static_cast<size_t>(best_k) * ny + ej) * nx + ei;
+                if (zdbz > e_dbz[eid]) {
+                    e_dbz[eid] = zdbz;
+                }
+            }
+        }
+    }
+
+    int n_echo_active = 0;
+    for (size_t idx = 0; idx < n_echo; ++idx) {
+        if (e_dbz[idx] >= static_cast<float>(cfg_.min_dbz)) {
+            ++n_echo_active;
+        }
+    }
+    n_echo_cells_ = n_echo_active;
+    if (n_echo_cells_ <= 0) {
+        // Valid file with zero >=min_dbz echoes: stay inactive (0 B VRAM, 0 kernels)
+        return true;
+    }
+
+    d_dbz_ = View3D<float>("lh_iau.dbz", nz, ny, nx);
+    auto h_dbz = Kokkos::create_mirror_view(d_dbz_);
+    if (h_dbz.span_is_contiguous()) {
+        std::memcpy(h_dbz.data(), e_dbz.data(), n_echo * sizeof(float));
+    } else {
+        for (int k = 0; k < nz; ++k) {
+            for (int j = 0; j < ny; ++j) {
+                for (int i = 0; i < nx; ++i) {
+                    h_dbz(k, j, i) = e_dbz[(static_cast<size_t>(k) * ny + j) * nx + i];
+                }
+            }
+        }
+    }
+    Kokkos::deep_copy(d_dbz_, h_dbz);
+
+    d_cum_dth_ = View4D<float>("lh_iau.cum_dth", std::max(1, grid.cfg.n_ens), nz, ny, nx);
+    Kokkos::deep_copy(d_cum_dth_, 0.0f);
+    active_ = true;
+    return true;
+#else
+    (void)path; (void)grid;
+    return false;
+#endif
+}
+
+bool RadarLatentHeatingIAU::apply_step(double sim_time_s,
+                                       double dt,
+                                       const Grid& grid,
+                                       const ReferenceState& ref,
+                                       State& state) {
+    if (!active_ || dt <= 0.0 || cfg_.duration_s <= 0.0 || sim_time_s >= cfg_.duration_s) {
+        return false;
+    }
+    const double t0 = std::max(0.0, sim_time_s);
+    const double dt_eff = std::min(dt, cfg_.duration_s - t0);
+    if (dt_eff <= 0.0) return false;
+
+    // Temporal Tukey taper (15% cosine ramp-in / 15% cosine ramp-out)
+    const double tau = std::max(0.0, std::min(1.0, (t0 + 0.5 * dt_eff) / cfg_.duration_s));
+    const double tf  = std::max(0.0, std::min(0.49, cfg_.tukey_frac));
+    constexpr double kPi = 3.14159265358979323846;
+    double f_t = 1.0;
+    if (tf > 0.0 && tau < tf) {
+        f_t = 0.5 * (1.0 - std::cos(kPi * tau / tf));
+    } else if (tf > 0.0 && tau > 1.0 - tf) {
+        f_t = 0.5 * (1.0 - std::cos(kPi * (1.0 - tau) / tf));
+    }
+    if (f_t <= 1.0e-12) return false;
+
+    const int ne = state.n_ens;
+    const int nz = grid.cfg.nz;
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    if (d_cum_dth_.extent_int(0) != ne || d_cum_dth_.extent_int(1) != nz ||
+        d_cum_dth_.extent_int(2) != ny || d_cum_dth_.extent_int(3) != nx) {
+        d_cum_dth_ = View4D<float>("lh_iau.cum_dth", ne, nz, ny, nx);
+        Kokkos::deep_copy(d_cum_dth_, 0.0f);
+    }
+
+    lh_iau_apply_kernel_gpu(grid, ref, d_dbz_, d_cum_dth_, cfg_, f_t, dt_eff, state);
+    bc::fill_scalar_halos(state.theta_p, grid.cfg);
+    bc::fill_scalar_halos(state.qv, grid.cfg);
+    return true;
+}
+
 // ============================================================================
 // CF-1.10 Ensemble Forecast NetCDF-4 Writer
 // ============================================================================

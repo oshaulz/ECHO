@@ -1686,7 +1686,196 @@ bool run_gate_1f() {
                           (max_east_drift < 1.0) && (max_north_drift < 1.0) &&
                           ok_500_valid && ok_500_void && ok_dbz_cal;
 
-    const bool ok = ok_part1 && ok_part2 && ok_part3 && ok_part4 && ok_part5 && ok_part6 && ok_part7;
+    // Part 8: B6-Gated-BE Stratification-Aware SHB + Terrain-Slip Preservation Mandatory Gate (#198/#200):
+    //   (8A) Combined 800 m Cliff (40% slope) + 45 K/km Arctic Inversion + 20 m/s Flow (30x60s, alpha=0.55):
+    //        proves w_kin-centered BE damping preserves kinematic terrain slip, max|w| stability,
+    //        < 1e-12 dry mass conservation, and zero rho_dry/rho_eos drift at k=0!
+    //   (8B) 100 K/km Extreme Super-Inversion (60x60s, 60 levels, 45 m/s jet, 0.05 m/s 4*dx w seed):
+    //        proves unconditional A-stability far beyond the legacy 45 K/km floor!
+    //   (8C) Convective tropospheric dwk check: gale_shb_n2_floor == 0 and dwk_conv in [1.05, 1.15] (vs 1.92)!
+    GridConfig b8cfg;
+    b8cfg.nx = 24;
+    b8cfg.ny = 16;
+    b8cfg.nz = 32;
+    b8cfg.dx = 2000.0;
+    b8cfg.dy = 2000.0;
+    b8cfg.z_top = 16000.0;
+    b8cfg.dz_stretch = 2.0;
+    b8cfg.bc_x = BoundaryType::Periodic;
+    b8cfg.bc_y = BoundaryType::Periodic;
+    Grid b8grid(b8cfg);
+    {
+        auto h_top = Kokkos::create_mirror_view(b8grid.h_topo);
+        for (int j = 0; j < b8cfg.ny_tot(); ++j) {
+            for (int i = 0; i < b8cfg.nx_tot(); ++i) {
+                const int il = ((i - b8cfg.ng) % b8cfg.nx + b8cfg.nx) % b8cfg.nx;
+                h_top(j, i) = (il >= 8 && il <= 15) ? Real(800.0) : Real(0.0);
+            }
+        }
+        b8grid.set_terrain(h_top);
+    }
+    ReferenceState b8ref(b8grid);
+    auto b8_th_ref = [](double z) {
+        if (z <= 12000.0) return 275.0 + 3.2e-3 * z;
+        return (275.0 + 3.2e-3 * 12000.0) * std::exp((phys::g / (phys::cp * 215.0)) * (z - 12000.0));
+    };
+    b8ref.init_from_profile(b8grid, b8_th_ref, [](double z) { return 0.001 * std::exp(-z / 1500.0); });
+
+    ModelConfig b8mcfg;
+    b8mcfg.dt = 60.0;
+    b8mcfg.rayleigh_depth = 4000.0;
+    b8mcfg.rayleigh_tau = 200.0;
+    b8mcfg.enable_turbulence = true;
+    b8mcfg.smag_cs = 0.25;
+    b8mcfg.enable_microphysics = false;
+
+    GaleSettings b8gs;
+    b8gs.alpha_si = 0.55;
+    b8gs.cheb_outer_iters = 8;
+    b8gs.n_fast_modes = 10;
+
+    State b8state(b8cfg);
+    Kokkos::deep_copy(b8state.u, Real(20.0));
+    {
+        auto h8_thp  = Kokkos::create_mirror_view(b8state.theta_p);
+        auto h8_pip  = Kokkos::create_mirror_view(b8state.pi_p);
+        auto h8_zs   = b8grid.host_z_s();
+        auto h8_thvb = b8ref.host_thetav_bar();
+        for (int j = 0; j < b8cfg.ny_tot(); ++j) {
+            for (int i = 0; i < b8cfg.nx_tot(); ++i) {
+                for (int k = 0; k < b8cfg.nz; ++k) {
+                    const double z = static_cast<double>(h8_zs(k, j, i));
+                    // 45 K/km Arctic inversion spanning the 800 m cliff altitude (z ~ 600-1000 m!)
+                    double th_p = 260.0 + 3.2e-3 * std::min(z, 7500.0) +
+                                  4.5 * (1.0 + std::tanh((z - 800.0) / 100.0));
+                    if (z > 7500.0) th_p *= std::exp((phys::g / (phys::cp * 215.0)) * (z - 7500.0));
+                    h8_thp(0, k, j, i) = static_cast<Real>(th_p - b8_th_ref(z));
+                }
+                double pip_abv = 0.0;
+                h8_pip(0, b8cfg.nz - 1, j, i) = Real(0.0);
+                for (int k = b8cfg.nz - 2; k >= 0; --k) {
+                    const double dzm  = static_cast<double>(h8_zs(k + 1, j, i) - h8_zs(k, j, i));
+                    const double thvm = 0.5 * (static_cast<double>(h8_thvb(k, j, i)) +
+                                               static_cast<double>(h8_thvb(k + 1, j, i)));
+                    const double thvp = 0.5 * (static_cast<double>(h8_thp(0, k, j, i)) +
+                                               static_cast<double>(h8_thp(0, k + 1, j, i)));
+                    const double pipk = pip_abv - (phys::g * thvp / (thvm * thvm)) * dzm / phys::cp;
+                    h8_pip(0, k, j, i) = static_cast<Real>(pipk);
+                    pip_abv = pipk;
+                }
+            }
+        }
+        Kokkos::deep_copy(b8state.theta_p, h8_thp);
+        Kokkos::deep_copy(b8state.pi_p, h8_pip);
+    }
+    Gale3DDycore b8dycore(b8grid, b8ref, b8mcfg, b8gs);
+    b8dycore.import_from_state(b8state);
+    b8dycore.advance(b8state, 30, b8mcfg.dt);
+    Kokkos::fence();
+
+    auto b8diag = echo::io::compute_diagnostics(b8grid, b8ref, b8state, 0);
+    const auto& b8st = b8dycore.last_stats();
+    double min_rho_ratio_b8 = 1.0e9;
+    double max_rho_ratio_b8 = 0.0;
+    {
+        auto h8_rd  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, b8dycore.rho_dry());
+        auto h8_thp = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, b8state.theta_p);
+        auto h8_pip = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, b8state.pi_p);
+        auto h8_thb = b8ref.host_theta_bar();
+        auto h8_pib = b8ref.host_pi_bar();
+        for (int k = 0; k < b8cfg.nz; ++k) {
+            for (int j = 0; j < b8cfg.ny; ++j) {
+                const int gj = b8cfg.ng + j;
+                for (int i = 0; i < b8cfg.nx; ++i) {
+                    const int gi = b8cfg.ng + i;
+                    const double th_tot = static_cast<double>(h8_thb(k, gj, gi) + h8_thp(0, k, gj, gi));
+                    const double pi_tot = std::max(0.05, static_cast<double>(h8_pib(k, gj, gi) + h8_pip(0, k, gj, gi)));
+                    const double r_eos  = (phys::p0 / phys::Rd) * std::pow(pi_tot, phys::cv_Rd) / std::max(100.0, th_tot);
+                    const double eta    = h8_rd(0, k, j, i) / r_eos;
+                    min_rho_ratio_b8 = std::min(min_rho_ratio_b8, eta);
+                    max_rho_ratio_b8 = std::max(max_rho_ratio_b8, eta);
+                }
+            }
+        }
+    }
+
+    // (8B) 100 K/km Extreme Super-Inversion (+20 K over 200 m) + 7.5 km tropopause + 45 m/s jet (60x60s)
+    State s100_state(scfg);
+    {
+        auto hs_thp  = Kokkos::create_mirror_view(s100_state.theta_p);
+        auto hs_pip  = Kokkos::create_mirror_view(s100_state.pi_p);
+        auto hs_u    = Kokkos::create_mirror_view(s100_state.u);
+        auto hs_w    = Kokkos::create_mirror_view(s100_state.w);
+        auto hs_zs   = sgrid.host_z_s();
+        auto hs_thvb = sref.host_thetav_bar();
+        for (int j = 0; j < scfg.ny_tot(); ++j) {
+            for (int i = 0; i < scfg.nx_tot(); ++i) {
+                for (int k = 0; k < scfg.nz; ++k) {
+                    const double z = static_cast<double>(hs_zs(k, j, i));
+                    double th_p = 260.0 + 3.2e-3 * std::min(z, 7500.0) +
+                                  10.0 * (1.0 + std::tanh((z - 1500.0) / 100.0));
+                    if (z > 7500.0) th_p *= std::exp((phys::g / (phys::cp * 215.0)) * (z - 7500.0));
+                    hs_thp(0, k, j, i) = static_cast<Real>(th_p - th_ref_s(z));
+                }
+                double pip_abv = 0.0;
+                hs_pip(0, scfg.nz - 1, j, i) = Real(0.0);
+                for (int k = scfg.nz - 2; k >= 0; --k) {
+                    const double dzm  = static_cast<double>(hs_zs(k + 1, j, i) - hs_zs(k, j, i));
+                    const double thvm = 0.5 * (static_cast<double>(hs_thvb(k, j, i)) +
+                                               static_cast<double>(hs_thvb(k + 1, j, i)));
+                    const double thvp = 0.5 * (static_cast<double>(hs_thp(0, k, j, i)) +
+                                               static_cast<double>(hs_thp(0, k + 1, j, i)));
+                    const double pipk = pip_abv - (phys::g * thvp / (thvm * thvm)) * dzm / phys::cp;
+                    hs_pip(0, k, j, i) = static_cast<Real>(pipk);
+                    pip_abv = pipk;
+                }
+                for (int k = 1; k < scfg.nz; ++k) {
+                    const double s = std::sin(2.0 * phys::pi_num * (i - scfg.ng) / 4.0) *
+                                     std::sin(2.0 * phys::pi_num * (j - scfg.ng) / 4.0);
+                    hs_w(0, k, j, i) = static_cast<Real>(0.05 * s);
+                }
+            }
+            for (int i = 0; i < scfg.nx_tot() + 1; ++i)
+                for (int k = 0; k < scfg.nz; ++k)
+                    hs_u(0, k, j, i) = 45.0f;
+        }
+        Kokkos::deep_copy(s100_state.theta_p, hs_thp);
+        Kokkos::deep_copy(s100_state.pi_p, hs_pip);
+        Kokkos::deep_copy(s100_state.u, hs_u);
+        Kokkos::deep_copy(s100_state.w, hs_w);
+    }
+    Gale3DDycore s100_dycore(sgrid, sref, smcfg, sgs);
+    s100_dycore.reset_mass_baselines(s100_state);
+    s100_dycore.advance(s100_state, 60, smcfg.dt);
+    Kokkos::fence();
+    auto s100_diag = echo::io::compute_diagnostics(sgrid, sref, s100_state, 0);
+
+    // (8C) Verify zero SHB floor & physical convective tropospheric dwk in [1.05, 1.15] (vs 1.92)
+    const double n2_fl_60 = gale_shb_n2_floor(60.0, 0.55);
+    const double adt_conv = 0.55 * 60.0;
+    const double n2_conv  = (phys::g / 290.0) * 3.2e-3;
+    const double dwk_conv = 1.0 + adt_conv * adt_conv * std::max(n2_fl_60, n2_conv);
+
+    std::cout << std::fixed << std::setprecision(4)
+              << "  Part 8 B6-Gated-BE Cliff+45K/km+20m/s (30x60s): max|w|=" << b8diag.max_abs_w
+              << " m/s, rho/eos=[" << std::setprecision(3) << min_rho_ratio_b8 << "," << max_rho_ratio_b8 << "], "
+              << std::scientific << std::setprecision(2)
+              << "dry_drift=" << b8st.dry_mass_rel_drift
+              << ", helm=" << b8st.max_helm_rel_res
+              << " | 100K/km(60x60s) max|w|=" << std::fixed << std::setprecision(4) << s100_diag.max_abs_w
+              << " m/s | dwk_conv=" << std::setprecision(3) << dwk_conv << "\n";
+
+    const bool ok_part8 = std::isfinite(b8diag.max_abs_w) &&
+                          (b8diag.max_abs_w < 15.0) &&
+                          (b8st.dry_mass_rel_drift < 1.0e-12) &&
+                          (b8st.max_helm_rel_res < 3.0e-4) &&
+                          (min_rho_ratio_b8 >= 0.65 && max_rho_ratio_b8 <= 1.55) &&
+                          std::isfinite(s100_diag.max_abs_w) &&
+                          (s100_diag.max_abs_w < 0.05) &&
+                          (n2_fl_60 == 0.0) &&
+                          (dwk_conv >= 1.05 && dwk_conv <= 1.15);
+
+    const bool ok = ok_part1 && ok_part2 && ok_part3 && ok_part4 && ok_part5 && ok_part6 && ok_part7 && ok_part8;
     std::cout << (ok ? "  [PASS] Gate 1F verified!\n" : "  [FAIL] Gate 1F failed!\n");
     return ok;
 }

@@ -2351,6 +2351,239 @@ int main(int argc, char* argv[]) {
                   "Perf #1 (10E): ForecastWriter persistent queue, None/Deflate/Zstd bit-parity & GPU LCC rotation exact");
         }
 
+        // 11. Track S3: Guarded Pre-Forecast Radar Latent Heating IAU (LH-IAU)
+        {
+            echo::GridConfig lcfg = cfg;
+            lcfg.nx = 8; lcfg.ny = 8; lcfg.nz = 24; lcfg.n_ens = 2;
+            lcfg.dx = 4000.0; lcfg.dy = 4000.0; lcfg.z_top = 18000.0;
+            lcfg.bc_x = echo::BoundaryType::Periodic;
+            lcfg.bc_y = echo::BoundaryType::Periodic;
+            echo::Grid lg(lcfg);
+            echo::ReferenceState lr(lg);
+            lr.init_constant_N(lg, 295.0, 0.01);
+            echo::State ls(lcfg);
+
+            auto h_zs  = lg.host_z_s();
+            auto h_zw  = lg.host_z_w();
+            auto h_thb = lr.host_theta_bar();
+            auto h_pib = lr.host_pi_bar();
+
+            auto h_thp = Kokkos::create_mirror_view(ls.theta_p);
+            auto h_pip = Kokkos::create_mirror_view(ls.pi_p);
+            auto h_qv  = Kokkos::create_mirror_view(ls.qv);
+            auto h_w   = Kokkos::create_mirror_view(ls.w);
+
+            auto qsat_eff_host = [](double T_k, double p_pa) {
+                double tc = T_k - 273.15;
+                double es_l = 611.2 * std::exp(17.67 * tc / std::max(30.0, tc + 243.5));
+                double es_eff = es_l;
+                if (T_k < 273.15) {
+                    double es_i = 611.2 * std::exp(21.875 * tc / std::max(30.0, T_k - 7.66));
+                    double fi = std::min(1.0, (273.15 - T_k) / 20.0);
+                    es_eff = (1.0 - fi) * es_l + fi * es_i;
+                }
+                return echo::phys::eps_v * es_eff / std::max(100.0, p_pa - es_eff);
+            };
+
+            const int ng_l = lcfg.ng;
+            // Column roles at j = ng_l + 4:
+            //   i = 1: active 45 dBZ in baroclinic warm sector (theta_p = +10 K), subsaturated RH=0.80
+            //   i = 2: active 45 dBZ, near-saturated RH=0.98 (qv must NOT increase -> RH drops)
+            //   i = 3: active 45 dBZ, strong updraft w_c = +4.5 m/s -> exact 0 heating
+            //   i = 4: active 45 dBZ, cold-pool downdraft w_c = -2.5 m/s -> exact 0 heating
+            //   i = 5: weak echo 20 dBZ (< 25 dBZ threshold) -> exact 0 heating
+            //   i = 6: no-coverage sentinel -9999.0f -> exact 0 heating
+            for (int e = 0; e < lcfg.n_ens; ++e) {
+                for (int k = 0; k < lcfg.nz; ++k) {
+                    for (int j = 0; j < lcfg.ny_tot(); ++j) {
+                        for (int i = 0; i < lcfg.nx_tot(); ++i) {
+                            const int ii = i - ng_l;
+                            h_thp(e, k, j, i) = echo::Real(10.0);  // Dec Southern Plains warm sector (+10 K!)
+                            h_pip(e, k, j, i) = echo::Real(0.0);
+                            const double pi_k = static_cast<double>(h_pib(k, j, i));
+                            const double T_k  = (static_cast<double>(h_thb(k, j, i)) + 10.0) * pi_k;
+                            const double p_pa = echo::phys::p0 * std::pow(pi_k, echo::phys::cp / echo::phys::Rd);
+                            const double qs   = qsat_eff_host(T_k, p_pa);
+                            const double rh0  = (ii == 2) ? 0.98 : 0.80;
+                            h_qv(e, k, j, i)  = static_cast<echo::Real>(rh0 * qs);
+                        }
+                    }
+                }
+                for (int k = 0; k <= lcfg.nz; ++k) {
+                    for (int j = 0; j < lcfg.ny_tot(); ++j) {
+                        for (int i = 0; i < lcfg.nx_tot(); ++i) {
+                            const int ii = i - ng_l;
+                            if (ii == 3)      h_w(e, k, j, i) = echo::Real(4.5);
+                            else if (ii == 4) h_w(e, k, j, i) = echo::Real(-2.5);
+                            else              h_w(e, k, j, i) = echo::Real(0.2);
+                        }
+                    }
+                }
+            }
+            Kokkos::deep_copy(ls.theta_p, h_thp);
+            Kokkos::deep_copy(ls.pi_p, h_pip);
+            Kokkos::deep_copy(ls.qv, h_qv);
+            Kokkos::deep_copy(ls.w, h_w);
+
+            echo::ModelConfig mcfg_lh;
+            mcfg_lh.dycore = echo::DycoreType::GALE;
+            mcfg_lh.enable_microphysics = false;
+            mcfg_lh.enable_pbl_tke = false;
+            mcfg_lh.enable_surface = false;
+            mcfg_lh.enable_radiation = false;
+            mcfg_lh.enable_sppt = false;
+            mcfg_lh.enable_skeb = false;
+            echo::GaleSettings gcfg_lh;
+            gcfg_lh.enable_hazards = false;
+            gcfg_lh.n_fast_modes = std::min(lcfg.nz, 8);
+            echo::gale::Gale3DDycore dyc_lh(lg, lr, mcfg_lh, gcfg_lh);
+            dyc_lh.import_from_state(ls);
+            auto h_rho_pre = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dyc_lh.rho_dry());
+
+            // Pick a PBL level (< 1200 m AGL) and mid-tropospheric level (3000..5000 m AGL)
+            int k_pbl = 0, k_mid = 0;
+            for (int k = 0; k < lcfg.nz; ++k) {
+                double zagl = static_cast<double>(h_zs(k, ng_l + 4, ng_l + 1) - h_zw(0, ng_l + 4, ng_l + 1));
+                if (zagl > 200.0 && zagl < 900.0) k_pbl = k;
+                if (zagl > 3000.0 && zagl < 5000.0 && k_mid == 0) k_mid = k;
+            }
+            const double z_pbl_msl = static_cast<double>(h_zs(k_pbl, ng_l + 4, ng_l + 1));
+            const double z_mid_msl = static_cast<double>(h_zs(k_mid, ng_l + 4, ng_l + 1));
+
+            const std::string lh_nc = "/tmp/echo_s3_lh_iau_radar.nc";
+            {
+                const int nz_r = 2, ny_r = lcfg.ny, nx_r = lcfg.nx;
+                int ncid = -1;
+                nc_create(lh_nc.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid);
+                int dz_d, dy_d, dx_d;
+                nc_def_dim(ncid, "z", nz_r, &dz_d);
+                nc_def_dim(ncid, "y", ny_r, &dy_d);
+                nc_def_dim(ncid, "x", nx_r, &dx_d);
+                int d2[2] = {dy_d, dx_d}, d3[3] = {dz_d, dy_d, dx_d};
+                int vz, vlat, vlon, vdbz;
+                nc_def_var(ncid, "z", NC_FLOAT, 1, &dz_d, &vz);
+                nc_def_var(ncid, "lat", NC_FLOAT, 2, d2, &vlat);
+                nc_def_var(ncid, "lon", NC_FLOAT, 2, d2, &vlon);
+                nc_def_var(ncid, "reflectivity", NC_FLOAT, 3, d3, &vdbz);
+                nc_enddef(ncid);
+
+                float z_arr[2] = {static_cast<float>(z_pbl_msl), static_cast<float>(z_mid_msl)};
+                nc_put_var_float(ncid, vz, z_arr);
+
+                std::vector<float> la_a(ny_r * nx_r), lo_a(ny_r * nx_r);
+                for (int j = 0; j < ny_r; ++j) {
+                    double yc = ((j + 0.5) - 0.5 * lcfg.ny) * lcfg.dy;
+                    for (int i = 0; i < nx_r; ++i) {
+                        double xc = ((i + 0.5) - 0.5 * lcfg.nx) * lcfg.dx;
+                        double la, lo, m, cf;
+                        lg.proj.xy_to_latlon(xc, yc, la, lo, m, cf);
+                        la_a[j * nx_r + i] = static_cast<float>(la);
+                        lo_a[j * nx_r + i] = static_cast<float>(lo);
+                    }
+                }
+                nc_put_var_float(ncid, vlat, la_a.data());
+                nc_put_var_float(ncid, vlon, lo_a.data());
+
+                std::vector<float> bdbz(static_cast<size_t>(nz_r) * ny_r * nx_r, -9999.0f);
+                for (int kr = 0; kr < nz_r; ++kr) {
+                    for (int i = 1; i <= 4; ++i) bdbz[(kr * ny_r + 4) * nx_r + i] = 45.0f;
+                    bdbz[(kr * ny_r + 4) * nx_r + 5] = 20.0f;    // < 25 dBZ
+                    bdbz[(kr * ny_r + 4) * nx_r + 6] = -9999.0f; // no-coverage
+                }
+                nc_put_var_float(ncid, vdbz, bdbz.data());
+                nc_close(ncid);
+            }
+
+            echo::io::RadarLatentHeatingIAU lh_iau;
+            echo::io::LatentHeatingIAUConfig lh_cfg;
+            lh_cfg.duration_s = 7200.0; // Exceeds 60 min -> MUST hard-cap to 3600 s!
+            check(lh_iau.init(lh_nc, lg, lh_cfg) && lh_iau.is_active() &&
+                      std::abs(lh_iau.duration_s() - 3600.0) < 1.0e-6,
+                  "Skill S3 (11A): RadarLatentHeatingIAU init succeeded & hard-capped duration to <= 60 min");
+
+            const int jm = ng_l + 4;
+            auto get_rh = [&](int k, int i, double thp_v, double qv_v) {
+                double pi_k = static_cast<double>(h_pib(k, jm, i));
+                double T_k  = (static_cast<double>(h_thb(k, jm, i)) + thp_v) * pi_k;
+                double p_pa = echo::phys::p0 * std::pow(pi_k, echo::phys::cp / echo::phys::Rd);
+                return qv_v / qsat_eff_host(T_k, p_pa);
+            };
+            const double rh_pre_1 = get_rh(k_mid, ng_l + 1, 10.0, static_cast<double>(h_qv(0, k_mid, jm, ng_l + 1)));
+            const double rh_pre_2 = get_rh(k_mid, ng_l + 2, 10.0, static_cast<double>(h_qv(0, k_mid, jm, ng_l + 2)));
+            const double qv_pre_1 = static_cast<double>(h_qv(0, k_mid, jm, ng_l + 1));
+            const double qv_pre_2 = static_cast<double>(h_qv(0, k_mid, jm, ng_l + 2));
+
+            // Run 60 steps (full 60-min hard-capped window) at dt = 60 s
+            int active_steps = 0;
+            double qv_step1_2 = 0.0;
+            for (int step = 0; step < 60; ++step) {
+                if (lh_iau.apply_step(step * 60.0, 60.0, lg, lr, ls)) ++active_steps;
+                if (step == 0) {
+                    auto h_qv1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ls.qv);
+                    qv_step1_2 = static_cast<double>(h_qv1(0, k_mid, jm, ng_l + 2));
+                }
+            }
+            // Step after window end MUST return false
+            const bool post_window = lh_iau.apply_step(3600.0, 60.0, lg, lr, ls);
+
+            auto h_thp_after = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ls.theta_p);
+            auto h_qv_after  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ls.qv);
+            auto h_pip_after = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ls.pi_p);
+            auto h_rho_after = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dyc_lh.rho_dry());
+
+            const double dth_warm_mid = static_cast<double>(h_thp_after(0, k_mid, jm, ng_l + 1)) - 10.0;
+            const double dth_pbl      = static_cast<double>(h_thp_after(0, k_pbl, jm, ng_l + 1)) - 10.0;
+            const double dth_wup      = static_cast<double>(h_thp_after(0, k_mid, jm, ng_l + 3)) - 10.0;
+            const double dth_wdn      = static_cast<double>(h_thp_after(0, k_mid, jm, ng_l + 4)) - 10.0;
+            const double dth_weak     = static_cast<double>(h_thp_after(0, k_mid, jm, ng_l + 5)) - 10.0;
+            const double dth_nocov    = static_cast<double>(h_thp_after(0, k_mid, jm, ng_l + 6)) - 10.0;
+
+            const double qv_post_1 = static_cast<double>(h_qv_after(0, k_mid, jm, ng_l + 1));
+            const double qv_post_2 = static_cast<double>(h_qv_after(0, k_mid, jm, ng_l + 2));
+            const double rh_post_1 = get_rh(k_mid, ng_l + 1, static_cast<double>(h_thp_after(0, k_mid, jm, ng_l + 1)), qv_post_1);
+            const double rh_post_2 = get_rh(k_mid, ng_l + 2, static_cast<double>(h_thp_after(0, k_mid, jm, ng_l + 2)), qv_post_2);
+
+            double max_rho_diff = 0.0;
+            double max_pip_diff = 0.0;
+            for (int e = 0; e < lcfg.n_ens; ++e)
+                for (int k = 0; k < lcfg.nz; ++k)
+                    for (int j = 0; j < lcfg.ny_tot(); ++j)
+                        for (int i = 0; i < lcfg.nx_tot(); ++i) {
+                            max_rho_diff = std::max(max_rho_diff,
+                                std::abs(h_rho_after(e, k, j, i) - h_rho_pre(e, k, j, i)));
+                            max_pip_diff = std::max(max_pip_diff,
+                                std::abs(static_cast<double>(h_pip_after(e, k, j, i))));
+                        }
+            // Verify one coupled GALE step after LH-IAU preserves exact dry mass conservation
+            dyc_lh.invalidate_halos();
+            dyc_lh.step(ls, 60.0);
+            const double dry_mass_drift = std::abs(dyc_lh.last_stats().dry_mass_rel_drift);
+
+            std::cout << std::fixed << std::setprecision(4)
+                      << "  [11] LH-IAU: steps=" << active_steps << ", dth_warm(+10K)=" << dth_warm_mid
+                      << " K (cap=1.20), dth_pbl=" << dth_pbl << ", dth_wup=" << dth_wup
+                      << ", dth_wdn=" << dth_wdn << ", dth_20dBZ=" << dth_weak
+                      << ", dth_-9999=" << dth_nocov
+                      << " | RH1: " << rh_pre_1 << "->" << rh_post_1
+                      << ", RH2: " << rh_pre_2 << "->" << rh_post_2
+                      << ", rho_diff=" << max_rho_diff << ", pip_diff=" << max_pip_diff
+                      << ", dry_drift=" << std::scientific << std::setprecision(2) << dry_mass_drift
+                      << std::fixed << "\n";
+
+            check(active_steps == 60 && !post_window &&
+                      dth_warm_mid > 0.8 && dth_warm_mid <= 1.2 + 1.0e-5,
+                  "Skill S3 (11B): Baroclinic warm sector (theta_p=+10K) heats cleanly and strictly caps <= 1.2 K");
+            check(dth_pbl == 0.0 && dth_wup == 0.0 && dth_wdn == 0.0 &&
+                      dth_weak == 0.0 && dth_nocov == 0.0,
+                  "Skill S3 (11C): Exact 0 heating below 1200m AGL, at w>=4 / w<=-2, <25 dBZ, and -9999 no-coverage");
+            check(qv_post_1 > qv_pre_1 && rh_post_1 <= rh_pre_1 + 1.0e-5 &&
+                      std::abs(qv_step1_2 - qv_pre_2) < 1.0e-9 &&
+                      rh_post_2 <= 0.96 + 1.0e-4 && rh_post_2 < rh_pre_2 &&
+                      max_rho_diff == 0.0 && max_pip_diff == 0.0 && dry_mass_drift < 1.0e-12,
+                  "Skill S3 (11D): Companion qv preserves RH (never increases RH, <=0.96*qsat) & rho_dry exact 0 diff");
+            std::remove(lh_nc.c_str());
+        }
+
         std::remove(init_nc.c_str());
         std::remove(lbc_nc.c_str());
         std::remove(obs_csv.c_str());
