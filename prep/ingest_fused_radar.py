@@ -1,8 +1,10 @@
-"""Backend-agnostic fused 3D/4D multi-radar CF-1.10 normalizer for ECHO.
+"""Backend-agnostic fused 3D/4D multi-radar CF-1.10 normalizer for ECHO Gridded DA.
 
-Accepts NetCDF-4 multi-radar analyses from any retrieval engine (CMRA V3, PyDDA,
-SAMURAI, FRACTL, or MRMS-like 3D mosaics) and normalizes variable names and null
-masks into ECHO's standard CF-1.10 fused-radar schema.
+Accepts NetCDF-4 multi-radar 4D analyses from any retrieval engine (PyDDA, SAMURAI,
+FRACTL, variational dual-Doppler solvers, or MRMS-like 3D mosaics) and normalizes
+mixed-resolution grids (e.g., 1.5 km winds + 750 m high-resolution reflectivity/dual-pol),
+projected CRS coordinates, variable names, and null masks into ECHO's standard CF-1.10
+Gridded DA schema.
 """
 
 from __future__ import annotations
@@ -15,9 +17,13 @@ import io
 from pathlib import Path
 import re
 import struct
+import sys
 from typing import Any
 import zlib
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from grid import LambertConformalProjection
 
 try:
     from netCDF4 import Dataset
@@ -30,6 +36,7 @@ except ImportError:
     requests = None
 
 MRMS_AWS_BASE = "https://noaa-mrms-pds.s3.amazonaws.com"
+FILL_VALUE = -9999.0
 
 
 VAR_ALIASES: dict[str, tuple[str, ...]] = {
@@ -43,16 +50,238 @@ VAR_ALIASES: dict[str, tuple[str, ...]] = {
     "support_class": ("support_class", "radar_support", "n_radars"),
 }
 
+OPTIONAL_2D_ALIASES: dict[str, tuple[tuple[str, ...], str, str]] = {
+    "zdr_col_depth": (("zdr_col_depth", "ZDR_COL_DEPTH"), "m", "max"),
+    "echo_top_msl": (("echo_top_msl", "ETOP18_MSL"), "m", "max"),
+    "echo_top_agl": (("echo_top_agl", "ETOP18"), "m", "max"),
+    "convective_gust": (("convective_gust", "CONV_GUST", "gust_envelope", "GUST_ENV"), "m s-1", "max"),
+    "goes_ir_bt": (("goes_ir_bt", "ir_bt"), "K", "mean"),
+}
 
-def _find_var(ds, aliases: tuple[str, ...]):
+
+def _find_var(ds: Any, aliases: tuple[str, ...]) -> Any:
     for name in aliases:
         if name in ds.variables:
             return ds.variables[name]
     return None
 
 
+def _read_masked_float32(var: Any, fill: float = FILL_VALUE) -> np.ndarray:
+    """Read NetCDF variable as float32, converting any masked entries cleanly to fill."""
+    raw = var[:]
+    if np.ma.isMaskedArray(raw):
+        return np.asarray(raw.filled(fill), dtype=np.float32)
+    return np.asarray(raw, dtype=np.float32)
+
+
+def _coord_to_meters(var: Any) -> np.ndarray:
+    arr = np.asarray(var[:], dtype=np.float64)
+    units = str(getattr(var, "units", "m")).strip().lower()
+    if units in ("km", "kilometer", "kilometers", "kilometre", "kilometres"):
+        arr = arr * 1000.0
+    return arr
+
+
+def _tangent_plane_latlon_2d(
+    x_m: np.ndarray, y_m: np.ndarray, origin_lat: float, origin_lon: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert projected local tangent-plane (x, y) [m] -> 2D (lat, lon) [deg]."""
+    r_earth = 6371000.0
+    lat_1d = float(origin_lat) + np.rad2deg(np.asarray(y_m, dtype=np.float64) / r_earth)
+    cos_lat0 = max(1.0e-6, float(np.cos(np.deg2rad(float(origin_lat)))))
+    lon_1d = float(origin_lon) + np.rad2deg(np.asarray(x_m, dtype=np.float64) / (r_earth * cos_lat0))
+    lat_2d = np.broadcast_to(lat_1d[:, None], (len(lat_1d), len(lon_1d))).astype(np.float32)
+    lon_2d = np.broadcast_to(lon_1d[None, :], (len(lat_1d), len(lon_1d))).astype(np.float32)
+    return lat_2d, lon_2d
+
+
+def _resolve_latlon_coords(src: Any) -> tuple[np.ndarray, np.ndarray, int, int]:
+    """Resolve (lat, lon, ny, nx) from explicit lat/lon or projected (y, x) + CF CRS / origin attrs."""
+    # 1. Explicit 1D or 2D lat/lon on the wind grid
+    lat_var = _find_var(src, ("lat", "latitude", "point_latitude"))
+    lon_var = _find_var(src, ("lon", "longitude", "point_longitude"))
+    if lat_var is not None and lon_var is not None:
+        lat_arr = np.asarray(lat_var[:], dtype=np.float32)
+        lon_arr = np.asarray(lon_var[:], dtype=np.float32)
+        if lat_arr.ndim == 2 and lon_arr.ndim == 2 and lat_arr.shape == lon_arr.shape:
+            return lat_arr, lon_arr, int(lat_arr.shape[0]), int(lat_arr.shape[1])
+        if lat_arr.ndim == 1 and lon_arr.ndim == 1:
+            return lat_arr, lon_arr, int(lat_arr.shape[0]), int(lon_arr.shape[0])
+
+    # 2. Projected (y, x) meters + CF grid-mapping variable or global origin_lat/origin_lon
+    y_var = _find_var(src, ("y", "projection_y_coordinate"))
+    x_var = _find_var(src, ("x", "projection_x_coordinate"))
+    if y_var is None or x_var is None:
+        raise ValueError("Missing lat/lon and projected (y, x) coordinates in radar analysis")
+    y_m = _coord_to_meters(y_var)
+    x_m = _coord_to_meters(x_var)
+    if y_m.ndim != 1 or x_m.ndim != 1:
+        raise ValueError(f"Expected 1D projected (y, x), got shapes {y_m.shape} and {x_m.shape}")
+
+    # Inspect CF grid-mapping variable if present
+    gm_var = None
+    for vname, vobj in src.variables.items():
+        if hasattr(vobj, "grid_mapping_name"):
+            gm_var = vobj
+            break
+    if gm_var is not None:
+        gname = str(getattr(gm_var, "grid_mapping_name", "")).strip().lower()
+        fe = float(getattr(gm_var, "false_easting", 0.0))
+        fn = float(getattr(gm_var, "false_northing", 0.0))
+        if gname == "lambert_conformal_conic":
+            ref_lat = float(getattr(gm_var, "latitude_of_projection_origin"))
+            ref_lon = float(getattr(gm_var, "longitude_of_central_meridian"))
+            sp = getattr(gm_var, "standard_parallel", (ref_lat, ref_lat))
+            sp_arr = np.atleast_1d(np.asarray(sp, dtype=np.float64))
+            tl1 = float(sp_arr[0])
+            tl2 = float(sp_arr[1]) if sp_arr.size >= 2 else tl1
+            proj = LambertConformalProjection(ref_lat, ref_lon, tl1, tl2)
+            xx, yy = np.meshgrid(x_m - fe, y_m - fn)
+            lat_2d, lon_2d = proj.xy_to_latlon(xx, yy)
+            return lat_2d.astype(np.float32), lon_2d.astype(np.float32), int(len(y_m)), int(len(x_m))
+        lat0 = getattr(gm_var, "latitude_of_projection_origin", None)
+        lon0 = getattr(gm_var, "longitude_of_projection_origin", getattr(gm_var, "longitude_of_central_meridian", None))
+        if lat0 is not None and lon0 is not None:
+            lat_2d, lon_2d = _tangent_plane_latlon_2d(x_m - fe, y_m - fn, float(lat0), float(lon0))
+            return lat_2d, lon_2d, int(len(y_m)), int(len(x_m))
+
+    # Global origin/reference lat/lon attributes fallback
+    origin_lat = None
+    origin_lon = None
+    for k in ("origin_lat", "ref_lat", "center_lat", "latitude_of_projection_origin"):
+        if hasattr(src, k):
+            origin_lat = float(getattr(src, k))
+            break
+    for k in ("origin_lon", "ref_lon", "center_lon", "longitude_of_projection_origin"):
+        if hasattr(src, k):
+            origin_lon = float(getattr(src, k))
+            break
+    if origin_lat is not None and origin_lon is not None:
+        lat_2d, lon_2d = _tangent_plane_latlon_2d(x_m, y_m, origin_lat, origin_lon)
+        return lat_2d, lon_2d, int(len(y_m)), int(len(x_m))
+
+    raise ValueError("Missing lat/lon coordinates and no CF grid-mapping or origin_lat/origin_lon attributes")
+
+
+def _bin_indices_1d(src_len: int, dst_len: int, src_coord: np.ndarray | None, dst_coord: np.ndarray | None) -> np.ndarray:
+    """Map each HR 1D index to its nearest coarse grid index."""
+    if src_coord is not None and dst_coord is not None and len(src_coord) == src_len and len(dst_coord) == dst_len and dst_len > 1:
+        asc = bool(dst_coord[-1] >= dst_coord[0])
+        dc = dst_coord if asc else dst_coord[::-1]
+        idx = np.searchsorted(dc, src_coord, side="left")
+        idx = np.clip(idx, 0, dst_len - 1)
+        prev = np.clip(idx - 1, 0, dst_len - 1)
+        use_prev = np.abs(src_coord - dc[prev]) < np.abs(src_coord - dc[idx])
+        best = np.where(use_prev, prev, idx)
+        return (best if asc else (dst_len - 1 - best)).astype(np.int32)
+    return np.clip(np.floor(np.arange(src_len, dtype=np.float64) * dst_len / max(1, src_len)).astype(np.int32), 0, dst_len - 1)
+
+
+def pool_hr_reflectivity_linear_z(
+    arr_hr: np.ndarray,
+    ny: int,
+    nx: int,
+    y_hr: np.ndarray | None = None,
+    x_hr: np.ndarray | None = None,
+    y_dst: np.ndarray | None = None,
+    x_dst: np.ndarray | None = None,
+) -> np.ndarray:
+    """Pool high-resolution reflectivity (nz, ny_hr, nx_hr) -> (nz, ny, nx) in linear Z = 10^(dBZ/10).
+
+    Strictly ignores -9999.0 / NaN nulls, bounds pooled echoes to [0.0, 75.0] dBZ, preserves
+    clear-air (-99.0 dBZ) when a cell contains only valid clear-air samples, and writes -9999.0
+    where no valid samples exist.
+    """
+    a = np.asarray(arr_hr, dtype=np.float32)
+    nz, ny_hr, nx_hr = a.shape
+    valid = np.isfinite(a) & (a > -900.0) & (a < 900.0)
+    is_echo = valid & (a >= -30.0)
+    is_clear = valid & (a > -200.0) & (a < -30.0)
+    z_lin = np.where(is_echo, np.power(10.0, np.clip(a.astype(np.float64), -30.0, 85.0) * 0.1), 0.0)
+
+    if ny_hr % ny == 0 and nx_hr % nx == 0 and ny_hr >= ny and nx_hr >= nx:
+        fy, fx = ny_hr // ny, nx_hr // nx
+        z_sum = z_lin.reshape(nz, ny, fy, nx, fx).sum(axis=(2, 4))
+        n_echo = is_echo.reshape(nz, ny, fy, nx, fx).sum(axis=(2, 4))
+        n_clear = is_clear.reshape(nz, ny, fy, nx, fx).sum(axis=(2, 4))
+    else:
+        jy = _bin_indices_1d(ny_hr, ny, y_hr, y_dst)
+        ix = _bin_indices_1d(nx_hr, nx, x_hr, x_dst)
+        z_sum = np.zeros((nz, ny, nx), dtype=np.float64)
+        n_echo = np.zeros((nz, ny, nx), dtype=np.int32)
+        n_clear = np.zeros((nz, ny, nx), dtype=np.int32)
+        jj, ii = np.broadcast_arrays(jy[:, None], ix[None, :])
+        for k in range(nz):
+            np.add.at(z_sum[k], (jj, ii), z_lin[k])
+            np.add.at(n_echo[k], (jj, ii), is_echo[k].astype(np.int32))
+            np.add.at(n_clear[k], (jj, ii), is_clear[k].astype(np.int32))
+
+    mean_z = z_sum / np.maximum(n_echo, 1)
+    echo_dbz = np.clip(10.0 * np.log10(np.maximum(mean_z, 1.0e-12)), 0.0, 75.0)
+    out = np.where(n_echo > 0, echo_dbz, np.where(n_clear > 0, -99.0, FILL_VALUE))
+    return out.astype(np.float32)
+
+
+def pool_hr_valid_stat(
+    arr_hr: np.ndarray,
+    ny: int,
+    nx: int,
+    mode: str = "mean",
+    y_hr: np.ndarray | None = None,
+    x_hr: np.ndarray | None = None,
+    y_dst: np.ndarray | None = None,
+    x_dst: np.ndarray | None = None,
+) -> np.ndarray:
+    """Pool 3D (nz, ny_hr, nx_hr) or 2D (ny_hr, nx_hr) HR fields onto (..., ny, nx) ignoring nulls."""
+    a = np.asarray(arr_hr, dtype=np.float32)
+    is_2d = a.ndim == 2
+    if is_2d:
+        a = a[None, :, :]
+    nz, ny_hr, nx_hr = a.shape
+    valid = np.isfinite(a) & (a > -9000.0) & (a < 1.0e6)
+
+    if ny_hr % ny == 0 and nx_hr % nx == 0 and ny_hr >= ny and nx_hr >= nx:
+        fy, fx = ny_hr // ny, nx_hr // nx
+        v_blk = valid.reshape(nz, ny, fy, nx, fx)
+        cnt = v_blk.sum(axis=(2, 4))
+        if mode == "max":
+            a_fill = np.where(valid, a, -np.inf).reshape(nz, ny, fy, nx, fx)
+            res = np.max(a_fill, axis=(2, 4))
+            out = np.where(cnt > 0, res, FILL_VALUE).astype(np.float32)
+        else:
+            a_sum = np.where(valid, a.astype(np.float64), 0.0).reshape(nz, ny, fy, nx, fx).sum(axis=(2, 4))
+            out = np.where(cnt > 0, a_sum / np.maximum(cnt, 1), FILL_VALUE).astype(np.float32)
+    else:
+        jy = _bin_indices_1d(ny_hr, ny, y_hr, y_dst)
+        ix = _bin_indices_1d(nx_hr, nx, x_hr, x_dst)
+        jj, ii = np.broadcast_arrays(jy[:, None], ix[None, :])
+        cnt = np.zeros((nz, ny, nx), dtype=np.int32)
+        if mode == "max":
+            res = np.full((nz, ny, nx), -np.inf, dtype=np.float32)
+            for k in range(nz):
+                np.add.at(cnt[k], (jj, ii), valid[k].astype(np.int32))
+                np.maximum.at(res[k], (jj, ii), np.where(valid[k], a[k], -np.inf))
+            out = np.where(cnt > 0, res, FILL_VALUE).astype(np.float32)
+        else:
+            acc = np.zeros((nz, ny, nx), dtype=np.float64)
+            for k in range(nz):
+                np.add.at(cnt[k], (jj, ii), valid[k].astype(np.int32))
+                np.add.at(acc[k], (jj, ii), np.where(valid[k], a[k].astype(np.float64), 0.0))
+            out = np.where(cnt > 0, acc / np.maximum(cnt, 1), FILL_VALUE).astype(np.float32)
+
+    return out[0] if is_2d else out
+
+
 def normalize_fused_radar(src_path: str | Path, dst_path: str | Path) -> dict[str, list[int]]:
-    """Normalize any multi-radar NetCDF-4 analysis into ECHO's CF-1.10 fused-radar schema."""
+    """Normalize any multi-radar 4D NetCDF-4 analysis into ECHO's CF-1.10 Gridded DA schema.
+
+    Handles:
+      - Explicit 1D/2D `lat`/`lon` OR projected `(y, x)` meters + CF CRS / `origin_lat`/`origin_lon`
+      - Mixed-resolution wind `(y, x)` + high-res radar `(y_hr, x_hr)` via linear-Z reflectivity
+        pooling (bounded `[0, 75] dBZ`) and valid-mean pooling for `zdr`, `rhohv`, `kdp`
+      - Optional 2D convective analysis fields (`zdr_col_depth`, `echo_top_msl`, `echo_top_agl`,
+        `convective_gust`, `goes_ir_bt`) with standardized `-9999.0` fill values.
+    """
     if Dataset is None:
         raise RuntimeError("netCDF4 package is required for normalize_fused_radar")
 
@@ -60,22 +289,21 @@ def normalize_fused_radar(src_path: str | Path, dst_path: str | Path) -> dict[st
     with Dataset(str(src_path), "r") as src, Dataset(str(dst_path), "w", format="NETCDF4") as dst:
         dst.Conventions = "CF-1.10"
         dst.source_radar_analysis = str(Path(src_path).name)
+        for attr in ("valid_time_utc", "ground_msl_m", "origin_lat", "origin_lon", "radars"):
+            if hasattr(src, attr):
+                setattr(dst, attr, getattr(src, attr))
 
         z_var = _find_var(src, ("z", "altitude", "height", "level"))
-        lat_var = _find_var(src, ("lat", "latitude", "point_latitude"))
-        lon_var = _find_var(src, ("lon", "longitude", "point_longitude"))
-        if z_var is None or lat_var is None or lon_var is None:
-            raise ValueError(f"Missing z/lat/lon coordinates in {src_path}")
-
-        z_arr = np.asarray(z_var[:], dtype=np.float32)
-        lat_arr = np.asarray(lat_var[:], dtype=np.float32)
-        lon_arr = np.asarray(lon_var[:], dtype=np.float32)
-
+        if z_var is None:
+            raise ValueError(f"Missing z/altitude coordinate in {src_path}")
+        z_arr = _coord_to_meters(z_var).astype(np.float32)
         nz = int(z_arr.shape[0])
-        if lat_arr.ndim == 2:
-            ny, nx = lat_arr.shape
-        else:
-            ny, nx = int(lat_arr.shape[0]), int(lon_arr.shape[0])
+
+        lat_arr, lon_arr, ny, nx = _resolve_latlon_coords(src)
+        y_dst = _coord_to_meters(src.variables["y"]) if "y" in src.variables and src.variables["y"].ndim == 1 else None
+        x_dst = _coord_to_meters(src.variables["x"]) if "x" in src.variables and src.variables["x"].ndim == 1 else None
+        y_hr = _coord_to_meters(src.variables["y_hr"]) if "y_hr" in src.variables and src.variables["y_hr"].ndim == 1 else None
+        x_hr = _coord_to_meters(src.variables["x_hr"]) if "x_hr" in src.variables and src.variables["x_hr"].ndim == 1 else None
 
         dst.createDimension("z", nz)
         dst.createDimension("y", ny)
@@ -84,6 +312,8 @@ def normalize_fused_radar(src_path: str | Path, dst_path: str | Path) -> dict[st
         vz = dst.createVariable("z", "f4", ("z",))
         vz[:] = z_arr
         vz.units = "m"
+        vz.positive = "up"
+        vz.standard_name = "altitude"
 
         if lat_arr.ndim == 2:
             vlat = dst.createVariable("lat", "f4", ("y", "x"))
@@ -95,19 +325,53 @@ def normalize_fused_radar(src_path: str | Path, dst_path: str | Path) -> dict[st
             vlon = dst.createVariable("lon", "f4", ("x",))
             vlat[:] = lat_arr
             vlon[:] = lon_arr
+        vlat.units = "degrees_north"
+        vlon.units = "degrees_east"
 
         for std_name, aliases in VAR_ALIASES.items():
             sv = _find_var(src, aliases)
             if sv is None:
                 continue
-            arr = np.asarray(sv[:], dtype=np.float32)
+            arr = _read_masked_float32(sv, fill=0.0 if std_name == "support_class" else FILL_VALUE)
             if arr.ndim == 4:
                 arr = arr[-1]  # Latest analysis time slice
-            if arr.shape != (nz, ny, nx):
+            if arr.ndim != 3 or arr.shape[0] != nz:
                 continue
-            # Standardize invalid / NaN voxels to -9999.0
-            arr = np.where(np.isfinite(arr) & (np.abs(arr) < 9000.0), arr, -9999.0).astype(np.float32)
-            dv = dst.createVariable(std_name, "f4", ("z", "y", "x"), fill_value=-9999.0)
+
+            if arr.shape == (nz, ny, nx):
+                if std_name == "support_class":
+                    arr = np.where(np.isfinite(arr) & (arr >= 0.0) & (arr < 1.0e6), np.clip(np.rint(arr), 0.0, 2.0), 0.0).astype(np.float32)
+                else:
+                    arr = np.where(np.isfinite(arr) & (arr > -9000.0) & (arr < 1.0e6), arr, FILL_VALUE).astype(np.float32)
+            elif std_name == "reflectivity" and arr.shape[1] >= ny and arr.shape[2] >= nx:
+                arr = pool_hr_reflectivity_linear_z(arr, ny, nx, y_hr=y_hr, x_hr=x_hr, y_dst=y_dst, x_dst=x_dst)
+            elif std_name in ("zdr", "rhohv", "kdp") and arr.shape[1] >= ny and arr.shape[2] >= nx:
+                arr = pool_hr_valid_stat(arr, ny, nx, mode="mean", y_hr=y_hr, x_hr=x_hr, y_dst=y_dst, x_dst=x_dst)
+            else:
+                continue
+
+            dv = dst.createVariable(std_name, "f4", ("z", "y", "x"), fill_value=FILL_VALUE, zlib=True, complevel=2)
+            dv[:] = arr
+            summary[std_name] = list(arr.shape)
+
+        # Pass through optional 2D convective / thermodynamic analysis fields onto (y, x)
+        for std_name, (aliases, units, pool_mode) in OPTIONAL_2D_ALIASES.items():
+            sv = _find_var(src, aliases)
+            if sv is None:
+                continue
+            arr = _read_masked_float32(sv, fill=FILL_VALUE)
+            if arr.ndim == 3:
+                arr = arr[-1]  # Latest time slice
+            if arr.ndim != 2:
+                continue
+            if arr.shape == (ny, nx):
+                arr = np.where(np.isfinite(arr) & (arr > -9000.0) & (arr < 1.0e6), arr, FILL_VALUE).astype(np.float32)
+            elif arr.shape[0] >= ny and arr.shape[1] >= nx:
+                arr = pool_hr_valid_stat(arr, ny, nx, mode=pool_mode, y_hr=y_hr, x_hr=x_hr, y_dst=y_dst, x_dst=x_dst)
+            else:
+                continue
+            dv = dst.createVariable(std_name, "f4", ("y", "x"), fill_value=FILL_VALUE, zlib=True, complevel=2)
+            dv.units = units
             dv[:] = arr
             summary[std_name] = list(arr.shape)
 
@@ -570,14 +834,22 @@ def fetch_mrms_goes_fused_radar(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Fetch live NOAA MRMS 3D + GOES-19/16/18 IR into ECHO CF-1.10 fused_radar.nc")
-    ap.add_argument("--cycle", required=True, help="UTC cycle timestamp, e.g. 2026-12-15T12:00:00Z")
+    ap = argparse.ArgumentParser(description="Normalize multi-radar 4D Gridded DA NetCDF-4 or fetch live NOAA MRMS+GOES")
+    ap.add_argument("--normalize", default=None, help="Normalize an existing multi-radar 4D NetCDF-4 file for Gridded DA")
+    ap.add_argument("--cycle", default=None, help="UTC cycle timestamp for MRMS/GOES fetch, e.g. 2026-12-15T12:00:00Z")
     ap.add_argument("--bbox", default="20.0,-130.0,55.0,-60.0", help="lat_min,lon_min,lat_max,lon_max")
     ap.add_argument("--out", required=True, help="Output CF-1.10 fused_radar.nc path")
     ap.add_argument("--raw-dir", default="/tmp/echo_mrms_raw", help="Raw MRMS/GOES download cache dir")
     ap.add_argument("--levels", default="0.75,1.25,1.75,2.25,2.75,3.5,4.5,6.0", help="Comma-separated MRMS heights [km]")
     ap.add_argument("--stride", type=int, default=2, help="MRMS 0.01 deg decimation stride (2 = ~2.2 km)")
     args = ap.parse_args()
+
+    if args.normalize:
+        summary = normalize_fused_radar(args.normalize, args.out)
+        print(f"[ingest_fused_radar] Normalized Gridded DA -> {args.out} ({summary})", flush=True)
+        return 0
+    if not args.cycle:
+        ap.error("Provide --normalize <src.nc> or --cycle <ISO-UTC>")
 
     cyc = datetime.fromisoformat(args.cycle.replace("Z", "+00:00")).astimezone(timezone.utc)
     bbox = tuple(float(x) for x in args.bbox.split(","))

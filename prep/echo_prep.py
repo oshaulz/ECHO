@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timedelta
 from pathlib import Path
+import shutil
 import sys
 import numpy as np
 
@@ -359,6 +360,67 @@ def write_echo_compact_lbc(
                     vn[ti] = pk[f"{name}_north"]
 
 
+def resolve_driver_cycle_offset(driver: str, cycle_utc: datetime) -> tuple[datetime, int]:
+    """Map off-synoptic GDPS/GEPS cycle times (e.g. 21Z) to the parent 00Z/12Z cycle + lead offset.
+
+    Returns `(driver_cycle_utc, lead_offset_h)`. For synoptic cycles or other drivers,
+    returns `(cycle_utc, 0)`.
+    """
+    if driver in ("gdps", "geps") and (cycle_utc.hour % 12 != 0):
+        lead_offset_h = int(cycle_utc.hour % 12)
+        if lead_offset_h % 3 != 0:
+            raise ValueError(
+                f"Off-synoptic {driver.upper()} cycle {cycle_utc.strftime('%Y-%m-%dT%H:%MZ')} "
+                f"has offset +{lead_offset_h}h which is not a multiple of the 3 h {driver.upper()} cadence"
+            )
+        driver_cycle = cycle_utc - timedelta(hours=lead_offset_h)
+        return driver_cycle, lead_offset_h
+    return cycle_utc, 0
+
+
+def resolve_driver_subhourly_bracket(
+    driver: str, cycle_utc: datetime
+) -> tuple[datetime, int, int, float] | None:
+    """Resolve sub-hourly GDPS/GEPS rapid-refresh cycles (e.g. 20:30Z, 20:45Z) to bracketing 3-h leads.
+
+    Returns `(parent_synoptic_utc, h_lo, h_hi, alpha)` where `alpha in (0, 1)` linearly blends
+    `h_lo` and `h_hi` from `parent_synoptic_utc`, or `None` when whole-hour handling applies.
+    """
+    if driver not in ("gdps", "geps"):
+        return None
+    if cycle_utc.minute == 0 and cycle_utc.second == 0:
+        return None
+    parent_syn = cycle_utc.replace(
+        hour=(cycle_utc.hour // 12) * 12, minute=0, second=0, microsecond=0
+    )
+    dt_h = (cycle_utc - parent_syn).total_seconds() / 3600.0
+    h_lo = int(dt_h // 3.0) * 3
+    h_hi = h_lo + 3
+    alpha = (dt_h - float(h_lo)) / 3.0
+    return parent_syn, h_lo, h_hi, alpha
+
+
+def _interp_driver_slice(sl_lo: dict, sl_hi: dict, alpha: float) -> dict:
+    """Linearly interpolate two regridded 3D driver slices in time."""
+    w0 = np.float32(1.0 - alpha)
+    w1 = np.float32(alpha)
+    out: dict = {}
+    for k, v0 in sl_lo.items():
+        if k == "ref_prof" and isinstance(v0, dict) and k in sl_hi:
+            out[k] = {
+                rk: ((1.0 - alpha) * np.asarray(rv, dtype=np.float64)
+                     + alpha * np.asarray(sl_hi[k][rk], dtype=np.float64)).astype(np.asarray(rv).dtype)
+                if isinstance(rv, np.ndarray)
+                else rv
+                for rk, rv in v0.items()
+            }
+        elif isinstance(v0, np.ndarray) and k in sl_hi:
+            out[k] = (w0 * v0.astype(np.float32) + w1 * sl_hi[k].astype(np.float32)).astype(np.float32)
+        else:
+            out[k] = v0
+    return out
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description="ECHO real-case data preparation pipeline (echo-prep)")
     p.add_argument("--preset", "--domain", dest="preset", choices=sorted(PRESETS.keys()), default="great_lakes_2km")
@@ -377,7 +439,7 @@ def main() -> int:
     p.add_argument("--no-upper-air", action="store_true", help="Skip upper-air AMDAR/RAOB when --fetch-obs is set")
     p.add_argument("--holdout-frac", type=float, default=0.20, help="Fraction of obs stations held out blindly")
     p.add_argument("--fetch-radar", action="store_true", help="Fetch live NOAA MRMS 3D reflectivity + GOES ABI C13 IR -> fused_radar.nc")
-    p.add_argument("--fused-radar", default=None, help="Optional raw multi-radar NetCDF-4 to normalize")
+    p.add_argument("--fused-radar", "--gridded-da", dest="fused_radar", default=None, help="Optional raw multi-radar 4D analysis NetCDF-4 to normalize for Gridded DA")
     p.add_argument("--highres-geo", action="store_true", help="Use cached ~1.8 km NOAA ETOPO 2022 DEM + 2 km Natural Earth 10m water mask (falls back to GDPS 15 km if offline)")
     p.add_argument("--static-geo-dir", default=None, help="Cache directory for ETOPO 2022 DEM & Natural Earth 10m polygons (default: prep/.static_geo)")
     p.add_argument("--out-dir", default="./echo_case", help="Output directory for prepared case files")
@@ -493,6 +555,25 @@ def main() -> int:
                 print(f"[echo-prep] Warning: --highres-geo unavailable ({exc}); falling back to driver 15 km geography", flush=True)
 
         raw_dir = out_dir / "raw_grib"
+        sub_bracket = resolve_driver_subhourly_bracket(args.driver, cycle_utc)
+        if sub_bracket is not None:
+            driver_cycle_utc, br_lo, br_hi, br_alpha = sub_bracket
+            lead_offset_h = br_lo if br_alpha < 0.5 else br_hi
+            print(
+                f"[echo-prep] Sub-hourly {args.driver.upper()} cycle {cycle_utc.strftime('%Y-%m-%dT%H:%MZ')} -> "
+                f"linearly interpolating parent {driver_cycle_utc.strftime('%Y-%m-%dT%H:%MZ')} "
+                f"f{br_lo:03d}..f{br_hi:03d} (alpha={br_alpha:.3f}, sfc=f{lead_offset_h:03d})",
+                flush=True,
+            )
+        else:
+            driver_cycle_utc, lead_offset_h = resolve_driver_cycle_offset(args.driver, cycle_utc)
+            if lead_offset_h > 0:
+                print(
+                    f"[echo-prep] Off-synoptic {args.driver.upper()} cycle {cycle_utc.strftime('%Y-%m-%dT%H:%MZ')} -> "
+                    f"fetching parent {driver_cycle_utc.strftime('%Y-%m-%dT%H:%MZ')} with lead offset +{lead_offset_h}h "
+                    f"(valid time remains {cycle_utc.strftime('%Y-%m-%dT%H:%MZ')})",
+                    flush=True,
+                )
         # Fetch real winter/summer surface state (OROG terrain, snowpack SWE, skin/soil temp, SST, ice, 2m/10m) at f000
         # BEFORE building 3D SLEVE z_s_3d so real terrain feeds consistently into every vertical interpolation!
         sfc_obs: dict[str, np.ndarray] = {}
@@ -503,7 +584,7 @@ def main() -> int:
                     fetch_gfs_surface_grib(cycle_utc, 0, raw_dir)
                     if args.driver == "gfs"
                     else fetch_eccc_surface_grib(
-                        args.driver, cycle_utc, 0, raw_dir, member=args.geps_member
+                        args.driver, driver_cycle_utc, lead_offset_h, raw_dir, member=args.geps_member
                     )
                 )
                 if sfc_grib is not None:
@@ -545,48 +626,110 @@ def main() -> int:
                 print(f"[echo-prep] Warning: surface GRIB fetch/regrid skipped ({exc})", flush=True)
 
         z_s_3d = build_sleve_z_s(coords["zeta_w"], geo["h_topo"], preset.z_top)
-        lead_hours = list(range(0, args.hours + 1, max(1, args.lbc_step)))
         slices = []
+        times_s: list[float] = []
         s0 = None
         f000_ref_prof = None
-        for h in lead_hours:
-            print(f"[echo-prep] Fetching & regridding {args.driver.upper()} f{h:03d}...", flush=True)
-            if args.driver in ("gdps", "geps", "rdps"):
-                grib_file = fetch_eccc_multilevel_grib(
-                    args.driver, cycle_utc, h, raw_dir, member=args.geps_member
+        if sub_bracket is not None:
+            _, br_lo, br_hi, br_alpha = sub_bracket
+            dt_cycle_h = float(br_lo) + 3.0 * br_alpha
+            step_h = max(3, int(args.lbc_step))
+            # Fetch bracketing 3-h leads for exact t=0 interpolation, then continue through forecast horizon
+            drv_leads = [br_lo, br_hi]
+            h_next = br_hi + step_h
+            while (h_next - dt_cycle_h) < float(args.hours) + 1.0e-6:
+                drv_leads.append(h_next)
+                h_next += step_h
+            if (drv_leads[-1] - dt_cycle_h) < float(args.hours) - 1.0e-6:
+                drv_leads.append(h_next)
+            regridded_by_drv: dict[int, dict] = {}
+            for drv_h in drv_leads:
+                print(
+                    f"[echo-prep] Fetching & regridding {args.driver.upper()} "
+                    f"parent {driver_cycle_utc.strftime('%HZ')} f{drv_h:03d}...",
+                    flush=True,
                 )
-            elif args.driver == "gfs":
-                grib_file = fetch_gfs_multilevel_grib(cycle_utc, h, raw_dir)
-            else:
-                if args.driver == "rap":
-                    url = build_rap_grib_url(cycle_utc, h)
-                elif args.driver == "rrfs":
-                    url = build_rrfs_grib_url(cycle_utc, h)
-                elif args.driver == "hrrr":
-                    url = build_hrrr_grib_url(cycle_utc, h)
-                else:
-                    raise ValueError(f"Unsupported driver: {args.driver}")
-                grib_file = download_file(url, raw_dir / f"{args.driver}_f{h:03d}.grib2")
-            sl = regrid_grib_to_echo(
-                grib_file,
-                coords["lat"],
-                coords["lon"],
-                coords["zeta_s"],
-                h_topo=geo["h_topo"],
-                z_s_3d=z_s_3d,
-                z_top=preset.z_top,
-                ref_prof=f000_ref_prof,
+                grib_file = fetch_eccc_multilevel_grib(
+                    args.driver, driver_cycle_utc, drv_h, raw_dir, member=args.geps_member
+                )
+                sl = regrid_grib_to_echo(
+                    grib_file,
+                    coords["lat"],
+                    coords["lon"],
+                    coords["zeta_s"],
+                    h_topo=geo["h_topo"],
+                    z_s_3d=z_s_3d,
+                    z_top=preset.z_top,
+                    ref_prof=f000_ref_prof,
+                )
+                if f000_ref_prof is None and "ref_prof" in sl:
+                    f000_ref_prof = sl["ref_prof"]
+                regridded_by_drv[drv_h] = sl
+            s0 = _interp_driver_slice(regridded_by_drv[br_lo], regridded_by_drv[br_hi], br_alpha)
+            del regridded_by_drv[br_lo]
+            times_s.append(0.0)
+            slices.append(
+                extract_compact_lbc_slice(s0, n_rim=args.rim_width, stride_syn=args.synoptic_stride)
+                if args.compact_lbc
+                else s0
             )
-            if f000_ref_prof is None and "ref_prof" in sl:
-                f000_ref_prof = sl["ref_prof"]
-            if s0 is None:
-                s0 = sl
-            if args.compact_lbc:
-                slices.append(extract_compact_lbc_slice(sl, n_rim=args.rim_width, stride_syn=args.synoptic_stride))
-                if sl is not s0:
-                    del sl
-            else:
-                slices.append(sl)
+            for drv_h in drv_leads[1:]:
+                sl = regridded_by_drv.pop(drv_h)
+                times_s.append(float((float(drv_h) - dt_cycle_h) * 3600.0))
+                slices.append(
+                    extract_compact_lbc_slice(sl, n_rim=args.rim_width, stride_syn=args.synoptic_stride)
+                    if args.compact_lbc
+                    else sl
+                )
+        else:
+            lead_hours = list(range(0, args.hours + 1, max(1, args.lbc_step)))
+            times_s = [float(h * 3600) for h in lead_hours]
+            for h in lead_hours:
+                drv_h = h + lead_offset_h
+                if lead_offset_h > 0:
+                    print(
+                        f"[echo-prep] Fetching & regridding {args.driver.upper()} f{h:03d} "
+                        f"(parent {driver_cycle_utc.strftime('%HZ')} f{drv_h:03d})...",
+                        flush=True,
+                    )
+                else:
+                    print(f"[echo-prep] Fetching & regridding {args.driver.upper()} f{h:03d}...", flush=True)
+                if args.driver in ("gdps", "geps", "rdps"):
+                    grib_file = fetch_eccc_multilevel_grib(
+                        args.driver, driver_cycle_utc, drv_h, raw_dir, member=args.geps_member
+                    )
+                elif args.driver == "gfs":
+                    grib_file = fetch_gfs_multilevel_grib(cycle_utc, h, raw_dir)
+                else:
+                    if args.driver == "rap":
+                        url = build_rap_grib_url(cycle_utc, h)
+                    elif args.driver == "rrfs":
+                        url = build_rrfs_grib_url(cycle_utc, h)
+                    elif args.driver == "hrrr":
+                        url = build_hrrr_grib_url(cycle_utc, h)
+                    else:
+                        raise ValueError(f"Unsupported driver: {args.driver}")
+                    grib_file = download_file(url, raw_dir / f"{args.driver}_f{h:03d}.grib2")
+                sl = regrid_grib_to_echo(
+                    grib_file,
+                    coords["lat"],
+                    coords["lon"],
+                    coords["zeta_s"],
+                    h_topo=geo["h_topo"],
+                    z_s_3d=z_s_3d,
+                    z_top=preset.z_top,
+                    ref_prof=f000_ref_prof,
+                )
+                if f000_ref_prof is None and "ref_prof" in sl:
+                    f000_ref_prof = sl["ref_prof"]
+                if s0 is None:
+                    s0 = sl
+                if args.compact_lbc:
+                    slices.append(extract_compact_lbc_slice(sl, n_rim=args.rim_width, stride_syn=args.synoptic_stride))
+                    if sl is not s0:
+                        del sl
+                else:
+                    slices.append(sl)
 
         src_tag = (
             "GDPS_15km" if args.driver == "gdps" else (
@@ -682,18 +825,22 @@ def main() -> int:
             fields["t_soil"] = np.clip(fields["t_soil"] + dt_elev[None, :, :], 200.0, 340.0).astype(np.float32)
         if "snow_swe" in fields:
             fields["snow_swe"] = np.where(water, 0.0, fields["snow_swe"]).astype(np.float32)
-        # Over snowpack, top soil thermal slab (layer 0) represents the cold snow-air interface,
-        # not insulated ~0 C sub-snow soil underneath (deeper layers 1..3 keep GDPS soil temp).
+        # Over snowpack, top soil thermal slab (layer 0) & skin represent the cold snow-air
+        # interface, not insulated ~0 C sub-snow soil underneath (deeper layers 1..3 keep GDPS
+        # soil temp). On snow-free land (f_sn == 0), strictly preserve GDPS radiative t_skin_init!
         if "snow_swe" in fields and "t_soil" in fields:
             f_sn = np.clip(fields["snow_swe"] / 25.0, 0.0, 1.0)
             t_sn_top = np.minimum(273.15, np.minimum(t_skin_init, t2m_init))
             t_soil_adj = fields["t_soil"].copy()
             t_soil_adj[0] = np.where(water, t_soil_adj[0], (1.0 - f_sn) * t_soil_adj[0] + f_sn * t_sn_top).astype(np.float32)
             fields["t_soil"] = t_soil_adj
-            fields["t_skin"] = np.where(water, sst_use, t_soil_adj[0]).astype(np.float32)
+            fields["t_skin"] = np.where(
+                water,
+                sst_use,
+                (1.0 - f_sn) * t_skin_init + f_sn * t_sn_top,
+            ).astype(np.float32)
         write_echo_init(out_dir / "echo_init.nc", preset, fields)
         del fields, s0
-        times_s = [float(h * 3600) for h in lead_hours]
         if args.compact_lbc:
             write_echo_compact_lbc(
                 out_dir / "echo_lbc.nc", preset, times_s, slices,
@@ -701,7 +848,7 @@ def main() -> int:
             )
         else:
             write_echo_lbc(out_dir / "echo_lbc.nc", preset, times_s, slices)
-        print(f"[echo-prep] Wrote live {src_tag} init & {len(lead_hours)}-slice LBC -> {out_dir}")
+        print(f"[echo-prep] Wrote live {src_tag} init & {len(times_s)}-slice LBC -> {out_dir}")
 
     if args.fetch_obs or args.fetch_upper_air:
         rows = []
@@ -747,15 +894,20 @@ def main() -> int:
     if args.fused_radar:
         summary = normalize_fused_radar(args.fused_radar, out_dir / "fused_radar.nc")
         print(f"[echo-prep] Normalized fused radar -> {out_dir / 'fused_radar.nc'} ({summary})")
-    elif args.fetch_radar:
+    if args.fetch_radar:
+        mrms_path = out_dir / "mrms_goes.nc"
         try:
             r_summary = fetch_mrms_goes_fused_radar(
-                cycle_utc, bbox, out_dir / "fused_radar.nc", out_dir / "raw_radar"
+                cycle_utc, bbox, mrms_path, out_dir / "raw_radar"
             )
             if r_summary is not None:
-                print(f"[echo-prep] Wrote live MRMS+GOES fused_radar.nc ({r_summary})", flush=True)
+                print(f"[echo-prep] Wrote live MRMS+GOES {mrms_path.name} ({r_summary})", flush=True)
+                # Preserve legacy single-flag callers expecting fused_radar.nc when --gridded-da is unset
+                if not args.fused_radar:
+                    shutil.copy2(mrms_path, out_dir / "fused_radar.nc")
+                    print(f"[echo-prep] Copied live MRMS+GOES -> {out_dir / 'fused_radar.nc'}", flush=True)
             else:
-                print("[echo-prep] Warning: live MRMS+GOES radar unavailable/offline; skipped fused_radar.nc", flush=True)
+                print("[echo-prep] Warning: live MRMS+GOES radar unavailable/offline; skipped mrms_goes.nc", flush=True)
         except Exception as exc:
             print(f"[echo-prep] Warning: MRMS+GOES radar fetch skipped ({exc})", flush=True)
 

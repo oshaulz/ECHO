@@ -47,17 +47,27 @@ public:
     // Apply rotational SKEB wind perturbations to (u, v)
     void apply_skeb(const Grid& grid, const ModelConfig& mcfg, State& state, double dt);
 
-    // Add smooth, spatially correlated, zero-ensemble-mean initial condition perturbations
+    // Add smooth, mesoscale, solenoidal, zero-ensemble-mean initial condition perturbations
+    // Optional ref enables exact 0.92 * qsat(T, p) moisture saturation cap.
     static void add_ic_perturbations(const Grid& grid, State& state,
                                      Real amp_theta, Real amp_wind, Real amp_qv,
-                                     uint64_t seed = 1337ULL, int smooth_passes = 8);
+                                     uint64_t seed = 1337ULL, int smooth_passes = 8,
+                                     const ReferenceState* ref = nullptr);
 
     const View3D<Real>& pattern() const { return pat_; }
+    const View3D<Real>& streamfunction() const { return psi_; }
 
 private:
-    View3D<Real> pat_;
-    View3D<Real> tmp_;
-    View3D<Real> work_;
+    View3D<Real> pat_;     // (n_ens, ny_tot, nx_tot) fine cell-center SPPT pattern
+    View3D<Real> psi_;     // (n_ens, ny + 1, nx + 1) fine corner SKEB streamfunction
+    View3D<Real> pat_c_;   // (n_ens, ny_c, nx_c) coarse AR(1) SPPT pattern
+    View3D<Real> psi_c_;   // (n_ens, ny_c, nx_c) coarse AR(1) SKEB streamfunction
+    View3D<Real> tmp_c_;   // (n_ens, ny_c, nx_c) coarse innovation scratch
+    View3D<Real> work_c_;  // (n_ens, ny_c, nx_c) coarse smoother scratch
+    int stride_x_ = 1;
+    int stride_y_ = 1;
+    int nx_c_     = 1;
+    int ny_c_     = 1;
     uint64_t seed_ = 424242ULL;
     uint64_t step_counter_ = 0;
     double time_since_update_ = 1.0e9;

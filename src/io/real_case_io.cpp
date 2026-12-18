@@ -1,5 +1,8 @@
 #include "io/real_case_io.hpp"
+#include "io/ensemble_products.hpp"
+#include "io/radar_p3_inverse.hpp"
 #include "dynamics/boundary.hpp"
+#include "dynamics/gale/gale_da.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -7,16 +10,29 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <mutex>
+#include <numeric>
 #include <sstream>
+#include <type_traits>
 #include <vector>
 
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
 #include <netcdf.h>
+#if defined(__has_include)
+#  if __has_include(<netcdf_meta.h>)
+#    include <netcdf_meta.h>
+#  endif
+#  if __has_include(<netcdf_filter.h>)
+#    include <netcdf_filter.h>
+#    define ECHO_HAS_NETCDF_FILTER_H 1
+#  endif
+#endif
 #endif
 
 namespace echo::io {
@@ -59,8 +75,8 @@ bool parse_obs_type(const std::string& tok, int& out_type) {
     return false;
 }
 
-// NVCC forbids defining KOKKOS_LAMBDA inside a host lambda, so keep ensemble-max
-// reduction as a free helper function.
+// NVCC forbids defining KOKKOS_LAMBDA inside a host lambda, so keep ensemble-max,
+// interior float32 packing, and LCC Earth-wind rotation as free helper functions.
 void compute_ens_max_2d(const View3D<Real>& f3, Real init_lo, int ne, int ng, int ny, int nx,
                         View2D<Real>& out2) {
     Kokkos::parallel_for(
@@ -70,6 +86,61 @@ void compute_ens_max_2d(const View3D<Real>& f3, Real init_lo, int ne, int ng, in
             Real mx = init_lo;
             for (int e = 0; e < ne; ++e) mx = Kokkos::max(mx, f3(e, j, i));
             out2(j, i) = mx;
+        });
+}
+
+using FWStageDev2D = Kokkos::View<float**, Kokkos::LayoutRight, MemSpace>;
+
+void pack_interior_2d_f32(const View2D<Real>& src, int ng, int ny, int nx,
+                          float fill_val, FWStageDev2D& dst) {
+    Kokkos::parallel_for(
+        "fw.pack_2d_f32",
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}),
+        KOKKOS_LAMBDA(int j, int i) {
+            const float v = static_cast<float>(src(j + ng, i + ng));
+            dst(j, i) = Kokkos::isfinite(v) ? v : fill_val;
+        });
+}
+
+void pack_interior_3d_slice_f32(const View3D<Real>& src, int e, int ng, int ny, int nx,
+                                float fill_val, FWStageDev2D& dst) {
+    Kokkos::parallel_for(
+        "fw.pack_3d_f32",
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}),
+        KOKKOS_LAMBDA(int j, int i) {
+            const float v = static_cast<float>(src(e, j + ng, i + ng));
+            dst(j, i) = Kokkos::isfinite(v) ? v : fill_val;
+        });
+}
+
+void rotate_lcc_winds_to_earth_2d_f32(const View2D<Real>& u_in,
+                                      const View2D<Real>& v_in,
+                                      const View2D<Real>& lon_deg,
+                                      const LambertConformalProjection& proj,
+                                      int ng, int ny, int nx,
+                                      bool check_fill_sentinel,
+                                      float fill_val,
+                                      FWStageDev2D& u_out,
+                                      FWStageDev2D& v_out) {
+    Kokkos::parallel_for(
+        "fw.rotate_lcc_winds",
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}),
+        KOKKOS_LAMBDA(int j, int i) {
+            const Real ug = u_in(j + ng, i + ng);
+            const Real vg = v_in(j + ng, i + ng);
+            if (check_fill_sentinel &&
+                (!Kokkos::isfinite(ug) || !Kokkos::isfinite(vg) ||
+                 ug <= Real(-900.0) || vg <= Real(-900.0))) {
+                u_out(j, i) = fill_val;
+                v_out(j, i) = fill_val;
+                return;
+            }
+            Real ue = Real(0.0), vn = Real(0.0);
+            proj.grid_to_earth_wind(ug, vg, static_cast<double>(lon_deg(j + ng, i + ng)), ue, vn);
+            const float fu = static_cast<float>(ue);
+            const float fv = static_cast<float>(vn);
+            u_out(j, i) = Kokkos::isfinite(fu) ? fu : fill_val;
+            v_out(j, i) = Kokkos::isfinite(fv) ? fv : fill_val;
         });
 }
 
@@ -181,6 +252,7 @@ bool read_var_3d_or_4d_last(int ncid, const char* name, std::vector<float>& out,
     std::vector<size_t> dims(ndims);
     for (int d = 0; d < ndims; ++d) {
         if (nc_inq_dimlen(ncid, dimids[d], &dims[d]) != NC_NOERR) return false;
+        if (dims[d] == 0) return false;
     }
     if (ndims == 3) {
         nz_out = static_cast<int>(dims[0]);
@@ -199,8 +271,240 @@ bool read_var_3d_or_4d_last(int ncid, const char* name, std::vector<float>& out,
     }
 }
 
+// Read the last time slice if 3D (time, y, x), or full 2D (y, x)
+bool read_var_2d_or_3d_last(int ncid, const char* name, std::vector<float>& out,
+                            int& ny_out, int& nx_out) {
+    int varid = -1;
+    if (nc_inq_varid(ncid, name, &varid) != NC_NOERR) return false;
+    int ndims = 0;
+    if (nc_inq_varndims(ncid, varid, &ndims) != NC_NOERR) return false;
+    if (ndims != 2 && ndims != 3) return false;
+    std::vector<int> dimids(ndims);
+    if (nc_inq_vardimid(ncid, varid, dimids.data()) != NC_NOERR) return false;
+    std::vector<size_t> dims(ndims);
+    for (int d = 0; d < ndims; ++d) {
+        if (nc_inq_dimlen(ncid, dimids[d], &dims[d]) != NC_NOERR) return false;
+        if (dims[d] == 0) return false;
+    }
+    if (ndims == 2) {
+        ny_out = static_cast<int>(dims[0]);
+        nx_out = static_cast<int>(dims[1]);
+        out.resize(dims[0] * dims[1]);
+        return (nc_get_var_float(ncid, varid, out.data()) == NC_NOERR);
+    } else {
+        ny_out = static_cast<int>(dims[1]);
+        nx_out = static_cast<int>(dims[2]);
+        size_t start[3] = {dims[0] - 1, 0, 0};
+        size_t count[3] = {1, dims[1], dims[2]};
+        out.resize(dims[1] * dims[2]);
+        return (nc_get_vara_float(ncid, varid, start, count, out.data()) == NC_NOERR);
+    }
+}
+
 bool is_valid_radar_val(float v) {
     return std::isfinite(v) && v > -9000.0f && v < 9000.0f;
+}
+
+bool is_valid_wind_val(float v) {
+    return std::isfinite(v) && v > -900.0f && v < 900.0f;
+}
+
+bool is_valid_meters_val(float v) {
+    return std::isfinite(v) && v >= 0.0f && v < 30000.0f;
+}
+
+// Blended liquid/ice saturation mixing ratio (consistent across moistening & updraft balance)
+double calc_qsat_eff(double T_k, double p_pa) {
+    double tc = T_k - 273.15;
+    double es_l = 611.2 * std::exp(17.67 * tc / std::max(30.0, tc + 243.5));
+    double es_eff = es_l;
+    if (T_k < 273.15) {
+        double es_i = 611.2 * std::exp(21.875 * tc / std::max(30.0, T_k - 7.66));
+        double fi = std::min(1.0, (273.15 - T_k) / 20.0);
+        es_eff = (1.0 - fi) * es_l + fi * es_i;
+    }
+    return phys::eps_v * es_eff / std::max(100.0, p_pa - es_eff);
+}
+
+// Exact inverse-bilinear horizontal quad mapping from a 1D/2D radar (lat, lon) grid
+// onto ECHO interior scalar cells (x_s, y_s) in ECHO's LCC projection.
+struct RadarHorizCellMap {
+    int jr = -1;
+    int ir = -1;
+    double tx = 0.0;      // [0, 1] along ir -> ir+1
+    double ty = 0.0;      // [0, 1] along jr -> jr+1
+    double err_m = 1.0e9;
+    bool valid = false;
+};
+
+void build_radar_horiz_map(const Grid& grid,
+                           int ny_r, int nx_r,
+                           const std::vector<float>& lat_vec,
+                           const std::vector<float>& lon_vec,
+                           std::vector<RadarHorizCellMap>& out_map) {
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+    out_map.assign(static_cast<size_t>(ny) * static_cast<size_t>(nx), RadarHorizCellMap{});
+    if (ny_r < 2 || nx_r < 2 || ny <= 0 || nx <= 0) return;
+
+    const bool is_1d = (lat_vec.size() == static_cast<size_t>(ny_r) &&
+                        lon_vec.size() == static_cast<size_t>(nx_r));
+    const bool is_2d = (lat_vec.size() == static_cast<size_t>(ny_r) * static_cast<size_t>(nx_r) &&
+                        lon_vec.size() == static_cast<size_t>(ny_r) * static_cast<size_t>(nx_r));
+    if (!is_1d && !is_2d) return;
+
+    // Project all radar nodes into ECHO LCC (x, y) meters
+    const size_t n2r = static_cast<size_t>(ny_r) * static_cast<size_t>(nx_r);
+    std::vector<double> rx(n2r, 0.0), ry(n2r, 0.0);
+    std::vector<uint8_t> rok(n2r, 0);
+    for (int jr = 0; jr < ny_r; ++jr) {
+        for (int ir = 0; ir < nx_r; ++ir) {
+            const size_t rid = static_cast<size_t>(jr) * nx_r + ir;
+            const double la = is_2d ? static_cast<double>(lat_vec[rid]) : static_cast<double>(lat_vec[jr]);
+            const double lo = is_2d ? static_cast<double>(lon_vec[rid]) : static_cast<double>(lon_vec[ir]);
+            if (!std::isfinite(la) || !std::isfinite(lo) || la < -89.9 || la > 89.9) continue;
+            double x_m = 0.0, y_m = 0.0;
+            grid.proj.latlon_to_xy(la, lo, x_m, y_m);
+            if (std::isfinite(x_m) && std::isfinite(y_m)) {
+                rx[rid] = x_m;
+                ry[rid] = y_m;
+                rok[rid] = 1;
+            }
+        }
+    }
+
+    // ECHO interior scalar coordinates (strictly ascending; handles both uniform & C^2 stretched grids)
+    auto h_xs = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, grid.x_s);
+    auto h_ys = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, grid.y_s);
+    std::vector<double> xs_int(nx), ys_int(ny);
+    for (int ei = 0; ei < nx; ++ei) xs_int[ei] = static_cast<double>(h_xs(ei + ng));
+    for (int ej = 0; ej < ny; ++ej) ys_int[ej] = static_cast<double>(h_ys(ej + ng));
+
+    // Exact quad-by-quad inverse bilinear solve via 2x2 Newton-Raphson
+    for (int jr = 0; jr < ny_r - 1; ++jr) {
+        for (int ir = 0; ir < nx_r - 1; ++ir) {
+            const size_t id00 = static_cast<size_t>(jr) * nx_r + ir;
+            const size_t id10 = id00 + 1;
+            const size_t id01 = id00 + static_cast<size_t>(nx_r);
+            const size_t id11 = id01 + 1;
+            if (!rok[id00] || !rok[id10] || !rok[id01] || !rok[id11]) continue;
+
+            const double x00 = rx[id00], y00 = ry[id00];
+            const double x10 = rx[id10], y10 = ry[id10];
+            const double x01 = rx[id01], y01 = ry[id01];
+            const double x11 = rx[id11], y11 = ry[id11];
+
+            const double xmin = std::min({x00, x10, x01, x11}) - 1.0;
+            const double xmax = std::max({x00, x10, x01, x11}) + 1.0;
+            const double ymin = std::min({y00, y10, y01, y11}) - 1.0;
+            const double ymax = std::max({y00, y10, y01, y11}) + 1.0;
+            if (xmax < xs_int.front() || xmin > xs_int.back() ||
+                ymax < ys_int.front() || ymin > ys_int.back()) {
+                continue;
+            }
+
+            const double diag = std::hypot(x11 - x00, y11 - y00);
+            if (diag < 1.0e-3) continue;
+            const double tol_m = std::max(1.0, 0.01 * diag);
+
+            const int ei_lo = static_cast<int>(std::lower_bound(xs_int.begin(), xs_int.end(), xmin) - xs_int.begin());
+            const int ei_hi = static_cast<int>(std::upper_bound(xs_int.begin(), xs_int.end(), xmax) - xs_int.begin());
+            const int ej_lo = static_cast<int>(std::lower_bound(ys_int.begin(), ys_int.end(), ymin) - ys_int.begin());
+            const int ej_hi = static_cast<int>(std::upper_bound(ys_int.begin(), ys_int.end(), ymax) - ys_int.begin());
+
+            for (int ej = ej_lo; ej < ej_hi; ++ej) {
+                const double ye = ys_int[ej];
+                for (int ei = ei_lo; ei < ei_hi; ++ei) {
+                    const double xe = xs_int[ei];
+                    double s = 0.5, t = 0.5;
+                    bool ok_nr = true;
+                    for (int it = 0; it < 6; ++it) {
+                        const double om_s = 1.0 - s;
+                        const double om_t = 1.0 - t;
+                        const double fx = om_s * om_t * x00 + s * om_t * x10 + om_s * t * x01 + s * t * x11 - xe;
+                        const double fy = om_s * om_t * y00 + s * om_t * y10 + om_s * t * y01 + s * t * y11 - ye;
+                        if (std::abs(fx) + std::abs(fy) < 1.0e-6) break;
+                        const double dfx_ds = om_t * (x10 - x00) + t * (x11 - x01);
+                        const double dfy_ds = om_t * (y10 - y00) + t * (y11 - y01);
+                        const double dfx_dt = om_s * (x01 - x00) + s * (x11 - x10);
+                        const double dfy_dt = om_s * (y01 - y00) + s * (y11 - y10);
+                        const double det = dfx_ds * dfy_dt - dfx_dt * dfy_ds;
+                        if (std::abs(det) < 1.0e-12) { ok_nr = false; break; }
+                        const double ds = (fx * dfy_dt - fy * dfx_dt) / det;
+                        const double dt = (dfx_ds * fy - dfy_ds * fx) / det;
+                        s -= ds;
+                        t -= dt;
+                        if (std::abs(ds) + std::abs(dt) < 1.0e-9) break;
+                    }
+                    if (!ok_nr || !std::isfinite(s) || !std::isfinite(t)) continue;
+                    if (s < -1.0e-4 || s > 1.0 + 1.0e-4 || t < -1.0e-4 || t > 1.0 + 1.0e-4) continue;
+
+                    const double sc = std::max(0.0, std::min(1.0, s));
+                    const double tc = std::max(0.0, std::min(1.0, t));
+                    const double px = (1.0 - sc) * (1.0 - tc) * x00 + sc * (1.0 - tc) * x10 +
+                                      (1.0 - sc) * tc * x01 + sc * tc * x11;
+                    const double py = (1.0 - sc) * (1.0 - tc) * y00 + sc * (1.0 - tc) * y10 +
+                                      (1.0 - sc) * tc * y01 + sc * tc * y11;
+                    const double err = std::hypot(px - xe, py - ye);
+                    if (err > tol_m) continue;
+
+                    const size_t cid = static_cast<size_t>(ej) * nx + ei;
+                    if (!out_map[cid].valid || err < out_map[cid].err_m) {
+                        out_map[cid] = RadarHorizCellMap{jr, ir, sc, tc, err, true};
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Compute smooth cosine edge taper in [0, 1] for a 2D (ny, nx) support mask:
+//   sup == 0 -> exact 0.0
+//   sup > 0 within radius R of any sup == 0 interior cell -> 0.5*(1 - cos(pi*(d - 0.5)/(R + 0.5)))
+//   sup > 0 strictly deeper than R cells from any sup == 0 -> 1.0
+void compute_support_edge_taper_2d(const uint8_t* sup_2d, int ny, int nx, int radius,
+                                   double* taper_out) {
+    const int R = std::max(0, radius);
+    const int R2 = R * R;
+    for (int j = 0; j < ny; ++j) {
+        for (int i = 0; i < nx; ++i) {
+            const size_t id = static_cast<size_t>(j) * nx + i;
+            if (sup_2d[id] == 0) {
+                taper_out[id] = 0.0;
+                continue;
+            }
+            if (R <= 0) {
+                taper_out[id] = 1.0;
+                continue;
+            }
+            int min_d2 = R2 + 1;
+            const int j0 = std::max(0, j - R);
+            const int j1 = std::min(ny - 1, j + R);
+            const int i0 = std::max(0, i - R);
+            const int i1 = std::min(nx - 1, i + R);
+            for (int jj = j0; jj <= j1; ++jj) {
+                const int dj = jj - j;
+                const int dj2 = dj * dj;
+                if (dj2 >= min_d2) continue;
+                const size_t row = static_cast<size_t>(jj) * nx;
+                for (int ii = i0; ii <= i1; ++ii) {
+                    if (sup_2d[row + ii] == 0) {
+                        const int di = ii - i;
+                        const int d2 = dj2 + di * di;
+                        if (d2 < min_d2) min_d2 = d2;
+                    }
+                }
+            }
+            if (min_d2 > R2) {
+                taper_out[id] = 1.0;
+            } else {
+                const double d = std::sqrt(static_cast<double>(min_d2));
+                const double s = std::max(0.0, std::min(1.0, (d - 0.5) / (static_cast<double>(R) + 0.5)));
+                taper_out[id] = 0.5 * (1.0 - std::cos(phys::pi_num * s));
+            }
+        }
+    }
 }
 
 void put_text_att(int ncid, int varid, const char* name, const std::string& val) {
@@ -1468,14 +1772,14 @@ int apply_surface_obs_oi(const Grid& grid,
     auto h_u     = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.u);
     auto h_v     = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.v);
 
-    // Track columns whose thermodynamic profile changed for exact hydrostatic pi_p rebalance
+    // Track columns whose thermodynamic profile changed for exact hydrostatic pi_p rebalance.
+    // Allocate independent host buffers (cannot alias state views on OpenMP/HostSpace!).
     std::vector<uint8_t> col_thermo_mod(static_cast<size_t>(ny) * nx, 0);
-    // Snapshot pre-OI column theta_v only on demand; store compact pre-OI (thp, qv) delta via incremental pi_p
-    // by saving pre-OI (thp, qv) on modified columns or applying exact incremental hydrostatic balance per pass.
-    auto h_thp_pre = Kokkos::create_mirror_view(state.theta_p);
-    auto h_qv_pre  = Kokkos::create_mirror_view(state.qv);
+    HostView4D<Real> h_thp_pre("oi.thp_pre", ne, nz, grid.cfg.ny_tot(), grid.cfg.nx_tot());
+    HostView4D<Real> h_qv_pre("oi.qv_pre", ne, nz, grid.cfg.ny_tot(), grid.cfg.nx_tot());
     Kokkos::deep_copy(h_thp_pre, h_thp);
     Kokkos::deep_copy(h_qv_pre, h_qv);
+    const float inv_ne_f = 1.0f / static_cast<float>(std::max(1, ne));
 
     struct SfcItem {
         int i0, j0, vidx;  // vidx: 0=T2m, 1=Q2m, 2=U10m, 3=V10m
@@ -1536,10 +1840,19 @@ int apply_surface_obs_oi(const Grid& grid,
 
             float bg = 0.0f, max_d = 0.0f;
             int vidx = 0;
-            if (tp == da::ObsType::T2m)       { bg = static_cast<float>(h_t2m(0, gj_s, gi_s));  max_d = 8.0f;   vidx = 0; }
-            else if (tp == da::ObsType::Q2m)  { bg = static_cast<float>(h_q2m(0, gj_s, gi_s));  max_d = 0.004f; vidx = 1; }
-            else if (tp == da::ObsType::U10m) { bg = static_cast<float>(h_u10m(0, gj_s, gi_s)); max_d = 12.0f;  vidx = 2; }
-            else                              { bg = static_cast<float>(h_v10m(0, gj_s, gi_s)); max_d = 12.0f;  vidx = 3; }
+            if (tp == da::ObsType::T2m) {
+                for (int e = 0; e < ne; ++e) bg += static_cast<float>(h_t2m(e, gj_s, gi_s));
+                bg *= inv_ne_f; max_d = 8.0f; vidx = 0;
+            } else if (tp == da::ObsType::Q2m) {
+                for (int e = 0; e < ne; ++e) bg += static_cast<float>(h_q2m(e, gj_s, gi_s));
+                bg *= inv_ne_f; max_d = 0.004f; vidx = 1;
+            } else if (tp == da::ObsType::U10m) {
+                for (int e = 0; e < ne; ++e) bg += static_cast<float>(h_u10m(e, gj_s, gi_s));
+                bg *= inv_ne_f; max_d = 12.0f; vidx = 2;
+            } else {
+                for (int e = 0; e < ne; ++e) bg += static_cast<float>(h_v10m(e, gj_s, gi_s));
+                bg *= inv_ne_f; max_d = 12.0f; vidx = 3;
+            }
             float d = static_cast<float>(o.value) - bg;
             if (!std::isfinite(d) || std::abs(d) > max_d) { ++n_rej; continue; }
             sfc_items.push_back({i_s, j_s, vidx, hm_s, o_lm, d});
@@ -1558,26 +1871,46 @@ int apply_surface_obs_oi(const Grid& grid,
                 if (dz < best_dz) { best_dz = dz; best_k = k; }
             }
             if (best_dz > 1500.0f) continue;
-            float pi_bg = std::max(0.05f, static_cast<float>(h_pibar(best_k, gj, gi) + h_pip(0, best_k, gj, gi)));
+            float pip_m = 0.0f;
+            for (int e = 0; e < ne; ++e) pip_m += static_cast<float>(h_pip(e, best_k, gj, gi));
+            pip_m *= inv_ne_f;
+            float pi_bg = std::max(0.05f, static_cast<float>(h_pibar(best_k, gj, gi)) + pip_m);
             float d = 0.0f, max_d = 0.0f;
             int vidx = 0;
             if (tp == da::ObsType::T3D) {
-                float T_bg = static_cast<float>(h_thbar(best_k, gj, gi) + h_thp(0, best_k, gj, gi)) * pi_bg;
+                float thp_m = 0.0f;
+                for (int e = 0; e < ne; ++e) thp_m += static_cast<float>(h_thp(e, best_k, gj, gi));
+                thp_m *= inv_ne_f;
+                float T_bg = (static_cast<float>(h_thbar(best_k, gj, gi)) + thp_m) * pi_bg;
                 float dT = static_cast<float>(o.value) - T_bg;
                 if (!std::isfinite(dT) || std::abs(dT) > 8.0f) { ++n_rej; continue; }
                 d = dT / pi_bg; max_d = 100.0f; vidx = 0;
                 sum_dt2 += static_cast<double>(dT) * dT; ++cnt_dt;
             } else if (tp == da::ObsType::Theta3D) {
-                float th_bg = static_cast<float>(h_thbar(best_k, gj, gi) + h_thp(0, best_k, gj, gi));
+                float thp_m = 0.0f;
+                for (int e = 0; e < ne; ++e) thp_m += static_cast<float>(h_thp(e, best_k, gj, gi));
+                thp_m *= inv_ne_f;
+                float th_bg = static_cast<float>(h_thbar(best_k, gj, gi)) + thp_m;
                 d = static_cast<float>(o.value) - th_bg; max_d = 10.0f; vidx = 0;
             } else if (tp == da::ObsType::Qv3D) {
-                d = static_cast<float>(o.value) - static_cast<float>(h_qv(0, best_k, gj, gi));
+                float qv_m = 0.0f;
+                for (int e = 0; e < ne; ++e) qv_m += static_cast<float>(h_qv(e, best_k, gj, gi));
+                qv_m *= inv_ne_f;
+                d = static_cast<float>(o.value) - qv_m;
                 max_d = 0.004f; vidx = 1;
             } else if (tp == da::ObsType::U3D) {
-                float u_bg = 0.5f * static_cast<float>(h_u(0, best_k, gj, gi) + h_u(0, best_k, gj, gi + 1));
+                float u_bg = 0.0f;
+                for (int e = 0; e < ne; ++e) {
+                    u_bg += 0.5f * static_cast<float>(h_u(e, best_k, gj, gi) + h_u(e, best_k, gj, gi + 1));
+                }
+                u_bg *= inv_ne_f;
                 d = static_cast<float>(o.value) - u_bg; max_d = 12.0f; vidx = 2;
             } else {
-                float v_bg = 0.5f * static_cast<float>(h_v(0, best_k, gj, gi) + h_v(0, best_k, gj + 1, gi));
+                float v_bg = 0.0f;
+                for (int e = 0; e < ne; ++e) {
+                    v_bg += 0.5f * static_cast<float>(h_v(e, best_k, gj, gi) + h_v(e, best_k, gj + 1, gi));
+                }
+                v_bg *= inv_ne_f;
                 d = static_cast<float>(o.value) - v_bg; max_d = 12.0f; vidx = 3;
             }
             if (!std::isfinite(d) || std::abs(d) > max_d) { ++n_rej; continue; }
@@ -1729,14 +2062,18 @@ int apply_surface_obs_oi(const Grid& grid,
         auto compute_zpbl_eff = [&](int gj, int gi) -> float {
             const float z_sfc = static_cast<float>(h_zw(0, gj, gi));
             const float z0_a  = static_cast<float>(h_zs(0, gj, gi)) - z_sfc;
-            const float th0   = static_cast<float>(h_thbar(0, gj, gi) + h_thp(0, 0, gj, gi));
+            float thp0_m = 0.0f;
+            for (int e = 0; e < ne; ++e) thp0_m += static_cast<float>(h_thp(e, 0, gj, gi));
+            const float th0   = static_cast<float>(h_thbar(0, gj, gi)) + thp0_m * inv_ne_f;
             int k_top = std::min(nz - 1, 1);
             for (int k = 1; k < nz; ++k) {
                 k_top = k;
                 if (static_cast<float>(h_zs(k, gj, gi)) - z_sfc >= 400.0f) break;
             }
+            float thpt_m = 0.0f;
+            for (int e = 0; e < ne; ++e) thpt_m += static_cast<float>(h_thp(e, k_top, gj, gi));
             const float dz_inv = std::max(50.0f, (static_cast<float>(h_zs(k_top, gj, gi)) - z_sfc) - z0_a);
-            const float dth_dz = (static_cast<float>(h_thbar(k_top, gj, gi) + h_thp(0, k_top, gj, gi)) - th0) / dz_inv;
+            const float dth_dz = ((static_cast<float>(h_thbar(k_top, gj, gi)) + thpt_m * inv_ne_f) - th0) / dz_inv;
             // Smoothly tighten 800 m (dth/dz <= 2 K/km) -> 250 m (dth/dz >= 6 K/km)
             const float s_frac = std::max(0.0f, std::min(1.0f, (dth_dz - 0.002f) / 0.004f));
             return static_cast<float>(kZpblScale) * (1.0f - s_frac) + 250.0f * s_frac;
@@ -1803,7 +2140,20 @@ int apply_surface_obs_oi(const Grid& grid,
                         const Real dqv = static_cast<Real>(wz * dQ);
                         for (int e = 0; e < ne; ++e) {
                             if (dT != 0.0f) h_thp(e, k, gj, gi) += dth;
-                            if (dQ != 0.0f) h_qv(e, k, gj, gi) = std::max(Real(0.0), h_qv(e, k, gj, gi) + dqv);
+                            if (dQ != 0.0f) {
+                                const Real q_old = h_qv(e, k, gj, gi);
+                                Real q_new = std::max(Real(0.0), q_old + dqv);
+                                if (dqv > Real(0.0)) {
+                                    const double pi_a = std::max(0.2, static_cast<double>(h_pibar(k, gj, gi)) +
+                                                                      static_cast<double>(h_pip(e, k, gj, gi)));
+                                    const double T_k  = (static_cast<double>(h_thbar(k, gj, gi)) +
+                                                         static_cast<double>(h_thp(e, k, gj, gi))) * pi_a;
+                                    const double p_pa = phys::p0 * std::pow(pi_a, phys::cp / phys::Rd);
+                                    const Real q_lim  = std::max(q_old, static_cast<Real>(0.94 * calc_qsat_eff(T_k, p_pa)));
+                                    if (q_new > q_lim) q_new = q_lim;
+                                }
+                                h_qv(e, k, gj, gi) = q_new;
+                            }
                         }
                     }
                 }
@@ -1940,8 +2290,21 @@ int apply_surface_obs_oi(const Grid& grid,
                     }
                     if (num[1][idx] != 0.0f) {
                         col_thermo_mod[idx] = 1;
-                        for (int e = 0; e < ne; ++e)
-                            h_qv(e, k, gj, gi) = std::max(Real(0.0), h_qv(e, k, gj, gi) + static_cast<Real>(num[1][idx]));
+                        const Real dqv = static_cast<Real>(num[1][idx]);
+                        for (int e = 0; e < ne; ++e) {
+                            const Real q_old = h_qv(e, k, gj, gi);
+                            Real q_new = std::max(Real(0.0), q_old + dqv);
+                            if (dqv > Real(0.0)) {
+                                const double pi_a = std::max(0.2, static_cast<double>(h_pibar(k, gj, gi)) +
+                                                                  static_cast<double>(h_pip(e, k, gj, gi)));
+                                const double T_k  = (static_cast<double>(h_thbar(k, gj, gi)) +
+                                                     static_cast<double>(h_thp(e, k, gj, gi))) * pi_a;
+                                const double p_pa = phys::p0 * std::pow(pi_a, phys::cp / phys::Rd);
+                                const Real q_lim  = std::max(q_old, static_cast<Real>(0.94 * calc_qsat_eff(T_k, p_pa)));
+                                if (q_new > q_lim) q_new = q_lim;
+                            }
+                            h_qv(e, k, gj, gi) = q_new;
+                        }
                     }
                 }
                 for (int i = 0; i <= nx; ++i) {
@@ -1965,42 +2328,48 @@ int apply_surface_obs_oi(const Grid& grid,
         }
     }
 
-    // 3. Exact incremental column hydrostatic pi_p rebalance on OI-modified columns:
-    //    preserves k=0 synoptic surface pressure anchor while eliminating t=0 gravity-wave shock!
+    // 3. Exact top-down incremental column hydrostatic pi_p rebalance on OI-modified columns:
+    //    pins dpi[nz-1] = 0 and integrates downward (k = nz-2..0) on the ensemble mean so surface/PBL
+    //    temperature increments remain strictly localized inside the PBL (0.0 Pa free-tropospheric
+    //    pressure domes) while preserving 100% of ensemble pi_p spread!
     constexpr double g_cp_d = phys::g / phys::cp;
+    const double inv_ne_d = 1.0 / static_cast<double>(std::max(1, ne));
     for (int j = 0; j < ny; ++j) {
         const int gj = j + ng;
         const size_t row = static_cast<size_t>(j) * nx;
         for (int i = 0; i < nx; ++i) {
             if (!col_thermo_mod[row + i]) continue;
             const int gi = i + ng;
-            for (int e = 0; e < ne; ++e) {
-                double dpi = 0.0;
-                double thv_old_prev = std::max(150.0,
-                    (static_cast<double>(h_thbar(0, gj, gi)) + static_cast<double>(h_thp_pre(e, 0, gj, gi))) *
-                    (1.0 + phys::rv_rd_m1 * std::max(0.0, static_cast<double>(h_qv_pre(e, 0, gj, gi)))));
-                double thv_new_prev = std::max(150.0,
-                    (static_cast<double>(h_thbar(0, gj, gi)) + static_cast<double>(h_thp(e, 0, gj, gi))) *
-                    (1.0 + phys::rv_rd_m1 * std::max(0.0, static_cast<double>(h_qv(e, 0, gj, gi)))));
-                double z_prev = static_cast<double>(h_zs(0, gj, gi));
-                for (int k = 1; k < nz; ++k) {
-                    const double thb = static_cast<double>(h_thbar(k, gj, gi));
-                    const double thv_old_k = std::max(150.0,
-                        (thb + static_cast<double>(h_thp_pre(e, k, gj, gi))) *
-                        (1.0 + phys::rv_rd_m1 * std::max(0.0, static_cast<double>(h_qv_pre(e, k, gj, gi)))));
-                    const double thv_new_k = std::max(150.0,
-                        (thb + static_cast<double>(h_thp(e, k, gj, gi))) *
-                        (1.0 + phys::rv_rd_m1 * std::max(0.0, static_cast<double>(h_qv(e, k, gj, gi)))));
-                    const double z_k = static_cast<double>(h_zs(k, gj, gi));
-                    const double dz_m = z_k - z_prev;
-                    const double thv_old_m = 0.5 * (thv_old_prev + thv_old_k);
-                    const double thv_new_m = 0.5 * (thv_new_prev + thv_new_k);
-                    dpi += g_cp_d * (1.0 / thv_old_m - 1.0 / thv_new_m) * dz_m;
-                    h_pip(e, k, gj, gi) = static_cast<Real>(static_cast<double>(h_pip(e, k, gj, gi)) + dpi);
-                    thv_old_prev = thv_old_k;
-                    thv_new_prev = thv_new_k;
-                    z_prev = z_k;
+            auto eval_mean_thv = [&](int k, const HostView4D<Real>& thp_v, const HostView4D<Real>& qv_v) -> double {
+                double thp_m = 0.0, qv_m = 0.0;
+                for (int e = 0; e < ne; ++e) {
+                    thp_m += static_cast<double>(thp_v(e, k, gj, gi));
+                    qv_m  += std::max(0.0, static_cast<double>(qv_v(e, k, gj, gi)));
                 }
+                thp_m *= inv_ne_d;
+                qv_m  *= inv_ne_d;
+                return std::max(150.0, (static_cast<double>(h_thbar(k, gj, gi)) + thp_m) *
+                                       (1.0 + phys::rv_rd_m1 * qv_m));
+            };
+            double dpi = 0.0;
+            double thv_old_above = eval_mean_thv(nz - 1, h_thp_pre, h_qv_pre);
+            double thv_new_above = eval_mean_thv(nz - 1, h_thp, h_qv);
+            double z_above = static_cast<double>(h_zs(nz - 1, gj, gi));
+            for (int k = nz - 2; k >= 0; --k) {
+                const double thv_old_k = eval_mean_thv(k, h_thp_pre, h_qv_pre);
+                const double thv_new_k = eval_mean_thv(k, h_thp, h_qv);
+                const double z_k = static_cast<double>(h_zs(k, gj, gi));
+                const double dz_m = z_above - z_k;
+                const double thv_old_m = 0.5 * (thv_old_k + thv_old_above);
+                const double thv_new_m = 0.5 * (thv_new_k + thv_new_above);
+                dpi -= g_cp_d * (1.0 / thv_old_m - 1.0 / thv_new_m) * dz_m;
+                const Real dpi_r = static_cast<Real>(dpi);
+                for (int e = 0; e < ne; ++e) {
+                    h_pip(e, k, gj, gi) += dpi_r;
+                }
+                thv_old_above = thv_old_k;
+                thv_new_above = thv_new_k;
+                z_above = z_k;
             }
         }
     }
@@ -2241,7 +2610,9 @@ bool apply_fused_radar_nudging(const std::string& path,
         int ncid = -1;
         if (nc_open(path.c_str(), NC_NOWRITE, &ncid) != NC_NOERR) return false;
 
-        has_z   = read_var_float_opt(ncid, "z", z_vec) || read_var_float_opt(ncid, "height", z_vec);
+        has_z   = read_var_float_opt(ncid, "z", z_vec) ||
+                  read_var_float_opt(ncid, "altitude", z_vec) ||
+                  read_var_float_opt(ncid, "height", z_vec);
         has_lat = read_var_float_opt(ncid, "lat", lat_vec) || read_var_float_opt(ncid, "latitude", lat_vec);
         has_lon = read_var_float_opt(ncid, "lon", lon_vec) || read_var_float_opt(ncid, "longitude", lon_vec);
 
@@ -2251,9 +2622,11 @@ bool apply_fused_radar_nudging(const std::string& path,
         has_zdr   = read_var_3d_or_4d_last(ncid, "zdr", zdr_rad, nz_d, ny_d, nx_d) && (nz_d == nz_r && ny_d == ny_r && nx_d == nx_r);
         has_kdp   = read_var_3d_or_4d_last(ncid, "kdp", kdp_rad, nz_d, ny_d, nx_d) && (nz_d == nz_r && ny_d == ny_r && nx_d == nx_r);
         has_rhohv = read_var_3d_or_4d_last(ncid, "rhohv", rhohv_rad, nz_d, ny_d, nx_d) && (nz_d == nz_r && ny_d == ny_r && nx_d == nx_r);
-        has_goes  = read_var_float_opt(ncid, "goes_ir_bt", goes_bt) ||
-                    read_var_float_opt(ncid, "goes_bt", goes_bt) ||
-                    read_var_float_opt(ncid, "ir_bt", goes_bt);
+        int ny_g = 0, nx_g = 0;
+        has_goes  = read_var_2d_or_3d_last(ncid, "goes_ir_bt", goes_bt, ny_g, nx_g) ||
+                    read_var_2d_or_3d_last(ncid, "goes_bt", goes_bt, ny_g, nx_g) ||
+                    read_var_2d_or_3d_last(ncid, "ir_bt", goes_bt, ny_g, nx_g);
+        has_goes  = has_goes && (ny_g == ny_r && nx_g == nx_r);
         nc_close(ncid);
     }
 
@@ -2437,7 +2810,9 @@ bool apply_fused_radar_nudging(const std::string& path,
         return phys::eps_v * es_eff / std::max(100.0, p_pa - es_eff);
     };
 
-    // Dual-pol aware Z-q mapping into P3 rain/ice/rime moments + gentle saturation inside active echo
+    // Dual-pol aware exact P3 forward-inverse Z-q mapping + aloft core moisture & qc seeding
+    const double w_nudge_d = static_cast<double>(w_nudge);
+    const double inv_ne_f  = 1.0 / static_cast<double>(std::max(1, ne));
     size_t n_wet_cells = 0;
     for (int k = 0; k < nz; ++k) {
         for (int j = 0; j < ny; ++j) {
@@ -2453,6 +2828,15 @@ bool apply_fused_radar_nudging(const std::string& path,
                 double rho_a = std::max(0.1, static_cast<double>(h_rho(k, gj, gi)));
                 double pi_a  = std::max(0.2, static_cast<double>(h_pibar(k, gj, gi)));
                 double p_pa  = phys::p0 * std::pow(pi_a, phys::cp / phys::Rd);
+                double z_agl = static_cast<double>(h_zs(k, gj, gi) - h_zw(0, gj, gi));
+
+                double thp_m = 0.0, qv_m = 0.0;
+                for (int e = 0; e < ne; ++e) {
+                    thp_m += static_cast<double>(h_thp(e, k, gj, gi));
+                    qv_m  += static_cast<double>(h_qv(e, k, gj, gi));
+                }
+                thp_m *= inv_ne_f;
+                qv_m  *= inv_ne_f;
 
                 for (int e = 0; e < ne; ++e) {
                     double T_k = static_cast<double>(h_thbar(k, gj, gi) + h_thp(e, k, gj, gi)) * pi_a;
@@ -2468,17 +2852,17 @@ bool apply_fused_radar_nudging(const std::string& path,
                     double bb_prox = 1.0 - std::min(1.0, std::abs(T_k - 273.15) / 2.0);
                     double ze_eff = confirmed_heavy_rain ? ze : (ze * (1.0 - 0.65 * bb_prox));
 
-                    // Rain mass (Marshall-Palmer / dual-pol KDP blend, capped at 4 g/kg for gentle spin-up)
-                    double qr_mp = std::min(0.004, 2.5e-6 * std::pow(ze_eff, 0.57) / rho_a);
+                    // Exact Marshall-Palmer rain inverse (matches diagnostics.hpp P3 forward operator!)
+                    double qr_mp = 0.0, nr_mp = 0.0;
+                    radar_p3::invert_ze_to_p3_rain(ze_eff, rho_a, qr_mp, nr_mp);
                     if (has_kdp && e_kdp[eid] > 0.3f && f_rain > 0.5) {
-                        double qr_kdp = std::min(0.004, 1.4e-3 * std::pow(static_cast<double>(e_kdp[eid]), 0.85) / rho_a);
+                        double qr_kdp = std::min(radar_p3::kQMaxHydrometeor,
+                                                 1.4e-3 * std::pow(static_cast<double>(e_kdp[eid]), 0.85) / rho_a);
                         qr_mp = 0.5 * (qr_mp + qr_kdp);
                     }
                     double qr_tgt = f_rain * qr_mp;
-                    double nr_tgt = (qr_tgt > 1.0e-7) ? (1.2e5 * std::pow(qr_tgt / 1.0e-3, 0.5)) : 0.0;
 
-                    // P3 Ice mass & dual-pol rime fraction/density (capped at 4 g/kg; zero direct dtheta forcing)
-                    double qi_tgt = (1.0 - f_rain) * std::min(0.004, 3.2e-6 * std::pow(ze_eff, 0.55) / rho_a);
+                    // Dual-pol rime fraction/density + exact P3 ice inverse
                     double f_rime = std::max(0.0, std::min(0.95, (static_cast<double>(zdbz) - 25.0) / 30.0));
                     double rho_rime = 300.0 + 500.0 * f_rime;
                     if (has_rhohv && e_rho[eid] < 0.94f && zdbz >= 45.0f) {
@@ -2488,37 +2872,54 @@ bool apply_fused_radar_nudging(const std::string& path,
                         f_rime = std::min(f_rime, 0.15);
                         rho_rime = 120.0;  // Unrimed dendrites (high SLR lake-effect snow)
                     }
-                    double qir_tgt = f_rime * qi_tgt;
-                    double bir_tgt = (qir_tgt > 1.0e-8) ? (qir_tgt / rho_rime) : 0.0;
-                    double ni_tgt  = (qi_tgt > 1.0e-7) ? (2.5e5 * std::pow(qi_tgt / 1.0e-3, 0.5)) : 0.0;
+                    double qi_full = 0.0, ni_full = 0.0;
+                    radar_p3::invert_ze_to_p3_ice(ze_eff, rho_a, f_rime, qi_full, ni_full, rho_rime);
+                    double qi_tgt = (1.0 - f_rain) * qi_full;
 
-                    h_qr(e, k, gj, gi)  += w_nudge * static_cast<Real>(std::max(0.0, qr_tgt - h_qr(e, k, gj, gi)));
-                    h_nr(e, k, gj, gi)  += w_nudge * static_cast<Real>(std::max(0.0, nr_tgt - h_nr(e, k, gj, gi)));
-                    h_qi(e, k, gj, gi)  += w_nudge * static_cast<Real>(std::max(0.0, qi_tgt - h_qi(e, k, gj, gi)));
-                    h_qir(e, k, gj, gi) += w_nudge * static_cast<Real>(std::max(0.0, qir_tgt - h_qir(e, k, gj, gi)));
-                    h_bir(e, k, gj, gi) += w_nudge * static_cast<Real>(std::max(0.0, bir_tgt - h_bir(e, k, gj, gi)));
-                    h_ni(e, k, gj, gi)  += w_nudge * static_cast<Real>(std::max(0.0, ni_tgt - h_ni(e, k, gj, gi)));
+                    double qr_v  = static_cast<double>(h_qr(e, k, gj, gi));
+                    double nr_v  = static_cast<double>(h_nr(e, k, gj, gi));
+                    double qi_v  = static_cast<double>(h_qi(e, k, gj, gi));
+                    double qir_v = static_cast<double>(h_qir(e, k, gj, gi));
+                    double bir_v = static_cast<double>(h_bir(e, k, gj, gi));
+                    double ni_v  = static_cast<double>(h_ni(e, k, gj, gi));
+                    double qc_v  = static_cast<double>(h_qc(e, k, gj, gi));
+                    double nc_v  = static_cast<double>(h_nc(e, k, gj, gi));
 
-                    // Gently moisten active precipitation cores (>= 25 dBZ) toward 90% mixed-phase RH
-                    // (uses blended liquid/ice qsat below 0C so sub-freezing echoes never supersaturate wrt ice
-                    // and trigger spurious Step-1 deposition latent heating!)
-                    if (zdbz >= 25.0f) {
-                        double q_tgt = 0.90 * calc_qsat_eff(T_k, p_pa);
-                        if (h_qv(e, k, gj, gi) < q_tgt) {
-                            h_qv(e, k, gj, gi) += w_nudge * static_cast<Real>(q_tgt - h_qv(e, k, gj, gi));
-                        }
-                    }
+                    radar_p3::nudge_p3_rain(qr_v, nr_v, qr_tgt, w_nudge_d, rho_a);
+                    radar_p3::nudge_p3_ice(qi_v, qir_v, bir_v, ni_v, qi_tgt, f_rime, rho_rime, w_nudge_d, rho_a);
+                    radar_p3::seed_updraft_qc(qc_v, nc_v, qr_tgt, qi_tgt, static_cast<double>(zdbz),
+                                              T_k, z_agl, 0.0, w_nudge_d);
+
+                    h_qr(e, k, gj, gi)  = static_cast<Real>(qr_v);
+                    h_nr(e, k, gj, gi)  = static_cast<Real>(nr_v);
+                    h_qi(e, k, gj, gi)  = static_cast<Real>(qi_v);
+                    h_qir(e, k, gj, gi) = static_cast<Real>(qir_v);
+                    h_bir(e, k, gj, gi) = static_cast<Real>(bir_v);
+                    h_ni(e, k, gj, gi)  = static_cast<Real>(ni_v);
+                    h_qc(e, k, gj, gi)  = static_cast<Real>(qc_v);
+                    h_nc(e, k, gj, gi)  = static_cast<Real>(nc_v);
+                }
+
+                // Aloft-only spread-preserving core moisture nudging (z_agl >= 600 m, dBZ >= 25 -> 0.96*qsat_eff)
+                const double T_m = (static_cast<double>(h_thbar(k, gj, gi)) + thp_m) * pi_a;
+                const double dqv = radar_p3::compute_core_qv_increment(
+                    qv_m, calc_qsat_eff(T_m, p_pa), z_agl, static_cast<double>(zdbz), w_nudge_d);
+                if (dqv > 0.0) {
+                    const Real dqv_r = static_cast<Real>(dqv);
+                    for (int e = 0; e < ne; ++e) h_qv(e, k, gj, gi) += dqv_r;
                 }
             }
         }
     }
 
-    // MRMS + GOES-19 clear-air drying: where MRMS confirms valid clear-air coverage (-150 < dbz <= -50)
-    // AND GOES IR confirms no cold cloud deck relative to surface skin (bt >= T_skin - 12 K), remove
-    // spurious initial hydrometeors across [0, z_clear_top] and cap qv <= 0.90 * qsat_eff strictly aloft
-    // (z_agl >= 600 m) so cold winter snowpacks dry cleanly while warm stratus & PBL moisture stay intact.
+    // MRMS + GOES clear-air drying: strictly gated to confirmed MRMS clear-air (-150 < dbz <= -50,
+    // NEVER -9999 no-coverage) AND GOES IR confirming no cold cloud deck relative to surface skin
+    // (bt >= T_skin - 10 K; 260 K fallback). Zeroes spurious hydrometeors and caps qv strictly aloft
+    // (z_agl >= rcfg.clear_air_z_min_m, RH <= rcfg.clear_air_qv_cap_rh) with zero PBL contamination.
     auto h_tskin = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.t_skin);
     const double z_clear_top = (z_mrms_max > 500.0) ? (z_mrms_max + 2000.0) : 12000.0;
+    const double z_clear_min = std::max(0.0, rcfg.clear_air_z_min_m);
+    const double rh_clear_cap = std::max(0.5, std::min(1.0, rcfg.clear_air_qv_cap_rh));
     size_t n_mrms_cov_cols = 0;
     size_t n_clear_cols    = 0;
     for (int j = 0; j < ny; ++j) {
@@ -2531,7 +2932,7 @@ bool apply_fused_radar_nudging(const std::string& path,
             if (col_mrms_echo[cid] != 0) continue;
             const float ts_col = static_cast<float>(h_tskin(0, gj, gi));
             const float bt_thresh = (std::isfinite(ts_col) && ts_col > 180.0f && ts_col < 340.0f)
-                                        ? (ts_col - 12.0f)
+                                        ? (ts_col - 10.0f)
                                         : 260.0f;
             if (!has_goes || col_goes_bt[cid] < bt_thresh || col_goes_bt[cid] >= 340.0f) continue;
             ++n_clear_cols;
@@ -2552,9 +2953,9 @@ bool apply_fused_radar_nudging(const std::string& path,
                     h_bir(e, k, gj, gi) = Real(0.0);
                     h_ni(e, k, gj, gi)  = Real(0.0);
 
-                    if (z_agl >= 600.0) {
+                    if (z_agl >= z_clear_min) {
                         double T_k = static_cast<double>(h_thbar(k, gj, gi) + h_thp(e, k, gj, gi)) * pi_a;
-                        Real q_cap = static_cast<Real>(0.90 * calc_qsat_eff(T_k, p_pa));
+                        Real q_cap = static_cast<Real>(rh_clear_cap * calc_qsat_eff(T_k, p_pa));
                         if (h_qv(e, k, gj, gi) > q_cap) {
                             h_qv(e, k, gj, gi) = q_cap;
                         }
@@ -2567,7 +2968,9 @@ bool apply_fused_radar_nudging(const std::string& path,
         std::cout << "[ECHO RadarSpin] Wet echo cells=" << n_wet_cells
                   << ", MRMS-covered cols=" << n_mrms_cov_cols
                   << ", clear-air dried cols=" << n_clear_cols
-                  << " (MRMS clear-air + GOES IR >= T_skin - 12 K, qv cap z_agl >= 600 m)\n";
+                  << " (MRMS clear-air + GOES IR >= T_skin - 10 K, qv cap "
+                  << static_cast<int>(std::lround(rh_clear_cap * 100.0))
+                  << "% for z_agl >= " << static_cast<int>(std::lround(z_clear_min)) << " m)\n";
     }
 
     Kokkos::deep_copy(state.qv, h_qv);
@@ -2588,18 +2991,1204 @@ bool apply_fused_radar_nudging(const std::string& path,
 }
 
 // ============================================================================
+// Full 3D Gridded DA (4D Multi-Radar Wind + Dual-Pol P3 + Updraft Balance + Helmholtz)
+// ============================================================================
+bool apply_gridded_radar_da(const std::string& path,
+                            const Grid& grid,
+                            const ReferenceState& ref,
+                            const GriddedDAConfig& gcfg,
+                            State& state,
+                            const gale::Gale3DHelmholtz* helm,
+                            GriddedDAStats* stats_out) {
+    GriddedDAStats st{};
+    if (stats_out) *stats_out = st;
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+    std::vector<float> z_vec, lat_vec, lon_vec;
+    std::vector<float> u_rad, v_rad, w_rad, sup_rad;
+    std::vector<float> dbz_rad, zdr_rad, kdp_rad, rhohv_rad;
+    std::vector<float> zdr_col_rad, etop_rad, goes_rad;
+
+    int nz_u = 0, ny_u = 0, nx_u = 0;
+    int nz_v = 0, ny_v = 0, nx_v = 0;
+    int nz_w = 0, ny_w = 0, nx_w = 0;
+    int nz_s = 0, ny_s = 0, nx_s = 0;
+    int nz_r = 0, ny_r = 0, nx_r = 0;
+    int nz_d = 0, ny_d = 0, nx_d = 0;
+    int ny_zc = 0, nx_zc = 0;
+    int ny_et = 0, nx_et = 0;
+    int ny_gb = 0, nx_gb = 0;
+
+    bool has_z = false, has_lat = false, has_lon = false;
+    bool has_u = false, has_v = false, has_w = false, has_sup = false;
+    bool has_dbz = false, has_zdr = false, has_kdp = false, has_rhohv = false;
+    bool has_zdr_col = false, has_etop = false, has_goes = false;
+
+    {
+        std::lock_guard<std::recursive_mutex> lk(netcdf_io_mutex());
+        int ncid = -1;
+        if (nc_open(path.c_str(), NC_NOWRITE, &ncid) != NC_NOERR) {
+            std::cerr << "[ECHO GriddedDA] Failed to open file: " << path << "\n";
+            return false;
+        }
+
+        has_z   = read_var_float_opt(ncid, "z", z_vec) ||
+                  read_var_float_opt(ncid, "altitude", z_vec) ||
+                  read_var_float_opt(ncid, "height", z_vec);
+        has_lat = read_var_float_opt(ncid, "lat", lat_vec) ||
+                  read_var_float_opt(ncid, "latitude", lat_vec);
+        has_lon = read_var_float_opt(ncid, "lon", lon_vec) ||
+                  read_var_float_opt(ncid, "longitude", lon_vec);
+
+        has_u = read_var_3d_or_4d_last(ncid, "u", u_rad, nz_u, ny_u, nx_u) ||
+                read_var_3d_or_4d_last(ncid, "U", u_rad, nz_u, ny_u, nx_u) ||
+                read_var_3d_or_4d_last(ncid, "eastward_wind", u_rad, nz_u, ny_u, nx_u);
+        has_v = read_var_3d_or_4d_last(ncid, "v", v_rad, nz_v, ny_v, nx_v) ||
+                read_var_3d_or_4d_last(ncid, "V", v_rad, nz_v, ny_v, nx_v) ||
+                read_var_3d_or_4d_last(ncid, "northward_wind", v_rad, nz_v, ny_v, nx_v);
+        has_w = read_var_3d_or_4d_last(ncid, "w", w_rad, nz_w, ny_w, nx_w) ||
+                read_var_3d_or_4d_last(ncid, "W", w_rad, nz_w, ny_w, nx_w) ||
+                read_var_3d_or_4d_last(ncid, "upward_air_velocity", w_rad, nz_w, ny_w, nx_w);
+        has_sup = read_var_3d_or_4d_last(ncid, "support_class", sup_rad, nz_s, ny_s, nx_s) ||
+                  read_var_3d_or_4d_last(ncid, "radar_support", sup_rad, nz_s, ny_s, nx_s);
+
+        has_dbz = read_var_3d_or_4d_last(ncid, "reflectivity", dbz_rad, nz_r, ny_r, nx_r) ||
+                  read_var_3d_or_4d_last(ncid, "DBZH", dbz_rad, nz_r, ny_r, nx_r) ||
+                  read_var_3d_or_4d_last(ncid, "dbz", dbz_rad, nz_r, ny_r, nx_r);
+        if (has_dbz) {
+            has_zdr   = read_var_3d_or_4d_last(ncid, "zdr", zdr_rad, nz_d, ny_d, nx_d) &&
+                        (nz_d == nz_r && ny_d == ny_r && nx_d == nx_r);
+            has_kdp   = read_var_3d_or_4d_last(ncid, "kdp", kdp_rad, nz_d, ny_d, nx_d) &&
+                        (nz_d == nz_r && ny_d == ny_r && nx_d == nx_r);
+            has_rhohv = read_var_3d_or_4d_last(ncid, "rhohv", rhohv_rad, nz_d, ny_d, nx_d) &&
+                        (nz_d == nz_r && ny_d == ny_r && nx_d == nx_r);
+        }
+
+        has_zdr_col = read_var_2d_or_3d_last(ncid, "zdr_col_depth", zdr_col_rad, ny_zc, nx_zc) ||
+                      read_var_2d_or_3d_last(ncid, "ZDR_COL_DEPTH", zdr_col_rad, ny_zc, nx_zc);
+        has_etop    = read_var_2d_or_3d_last(ncid, "echo_top_msl", etop_rad, ny_et, nx_et) ||
+                      read_var_2d_or_3d_last(ncid, "ETOP18_MSL", etop_rad, ny_et, nx_et);
+        has_goes    = read_var_2d_or_3d_last(ncid, "goes_ir_bt", goes_rad, ny_gb, nx_gb) ||
+                      read_var_2d_or_3d_last(ncid, "goes_bt", goes_rad, ny_gb, nx_gb) ||
+                      read_var_2d_or_3d_last(ncid, "ir_bt", goes_rad, ny_gb, nx_gb);
+        nc_close(ncid);
+    }
+    (void)has_etop;
+    (void)etop_rad;
+    (void)ny_et;
+    (void)nx_et;
+
+    if (!has_z || !has_lat || !has_lon || z_vec.empty()) {
+        std::cerr << "[ECHO GriddedDA] Missing z/lat/lon coordinates in: " << path << "\n";
+        return false;
+    }
+
+    const bool uv_avail = has_u && has_v && nz_u > 0 && ny_u > 0 && nx_u > 0 &&
+                          nz_u == nz_v && ny_u == ny_v && nx_u == nx_v;
+    const bool w_avail  = has_w && nz_w > 0 && ny_w > 0 && nx_w > 0;
+    const bool r_avail  = has_dbz && nz_r > 0 && ny_r > 0 && nx_r > 0;
+    if (!uv_avail && !w_avail && !r_avail) {
+        std::cerr << "[ECHO GriddedDA] No u/v/w or reflectivity fields found in: " << path << "\n";
+        return false;
+    }
+
+    // Determine primary horizontal/vertical radar grid dimensions
+    int nz_g = 0, ny_g = 0, nx_g = 0;
+    if (uv_avail) {
+        nz_g = nz_u; ny_g = ny_u; nx_g = nx_u;
+    } else if (w_avail) {
+        nz_g = nz_w; ny_g = ny_w; nx_g = nx_w;
+    } else {
+        nz_g = nz_r; ny_g = ny_r; nx_g = nx_r;
+    }
+    const int nz_eff = std::min(nz_g, static_cast<int>(z_vec.size()));
+    if (nz_eff <= 0 || ny_g < 2 || nx_g < 2) return false;
+
+    const bool uv_on_grid  = uv_avail && (nz_u >= nz_eff && ny_u == ny_g && nx_u == nx_g);
+    const bool w_on_grid   = w_avail  && (nz_w >= nz_eff && ny_w == ny_g && nx_w == nx_g);
+    const bool sup_on_grid = has_sup  && (nz_s >= nz_eff && ny_s == ny_g && nx_s == nx_g);
+    const bool dbz_on_grid = r_avail  && (nz_r >= nz_eff && ny_r == ny_g && nx_r == nx_g);
+    const bool zdr_col_ok  = has_zdr_col && (ny_zc == ny_g && nx_zc == nx_g);
+    const bool goes_ok     = has_goes    && (ny_gb == ny_g && nx_gb == nx_g);
+
+    // Sort radar z indices ascending (handles both ascending and descending z coordinates cleanly)
+    std::vector<int> z_ord(nz_eff);
+    std::iota(z_ord.begin(), z_ord.end(), 0);
+    std::sort(z_ord.begin(), z_ord.end(), [&](int a, int b) { return z_vec[a] < z_vec[b]; });
+
+    // Build exact inverse-bilinear horizontal quad map from radar (lat, lon) onto ECHO (ny, nx)
+    const int nz = grid.cfg.nz;
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+    const int ne = grid.cfg.n_ens;
+    const size_t n2_echo = static_cast<size_t>(ny) * static_cast<size_t>(nx);
+    const size_t n3_echo = static_cast<size_t>(nz) * n2_echo;
+
+    std::vector<RadarHorizCellMap> cell_map;
+    build_radar_horiz_map(grid, ny_g, nx_g, lat_vec, lon_vec, cell_map);
+
+    auto h_zs    = grid.host_z_s();
+    auto h_zw    = grid.host_z_w();
+    auto h_lon   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, grid.lon);
+    auto h_thbar = ref.host_theta_bar();
+    auto h_thvb  = ref.host_thetav_bar();
+    auto h_qvb   = ref.host_qv_bar();
+    auto h_pibar = ref.host_pi_bar();
+    auto h_rho   = ref.host_rho_bar();
+
+    // Helper: radar support class at (kr, j, i) -> {0, 1, 2}
+    auto get_rad_sup = [&](int kr, int jr, int ir) -> int {
+        const size_t rid = (static_cast<size_t>(kr) * ny_g + jr) * nx_g + ir;
+        if (sup_on_grid) {
+            const float sv = sup_rad[rid];
+            if (!std::isfinite(sv) || sv <= 0.0f) return 0;
+            return std::min(2, static_cast<int>(std::lround(sv)));
+        }
+        // Backend without support_class: default to 2 wherever wind is valid
+        if (uv_on_grid && is_valid_wind_val(u_rad[rid]) && is_valid_wind_val(v_rad[rid])) return 2;
+        if (w_on_grid && is_valid_wind_val(w_rad[rid])) return 2;
+        return 0;
+    };
+
+    // Helper: masked bilinear horizontal sample of (u, v) at radar level kr
+    // Strict zero-bleed rule: if nearest radar corner has support_class == 0, returns invalid!
+    auto sample_uv_horiz = [&](int kr, const RadarHorizCellMap& cm,
+                               double& u_out, double& v_out, int& sup_out) -> bool {
+        if (!uv_on_grid || !cm.valid) return false;
+        const int cj[4] = {cm.jr, cm.jr, cm.jr + 1, cm.jr + 1};
+        const int ci[4] = {cm.ir, cm.ir + 1, cm.ir, cm.ir + 1};
+        const double bw[4] = {
+            (1.0 - cm.tx) * (1.0 - cm.ty),
+            cm.tx * (1.0 - cm.ty),
+            (1.0 - cm.tx) * cm.ty,
+            cm.tx * cm.ty
+        };
+        const int near_q = ((cm.ty >= 0.5) ? 2 : 0) + ((cm.tx >= 0.5) ? 1 : 0);
+        const int sup_near = get_rad_sup(kr, cj[near_q], ci[near_q]);
+        if (sup_near <= 0) return false;
+
+        double wsum = 0.0, usum = 0.0, vsum = 0.0;
+        for (int q = 0; q < 4; ++q) {
+            if (bw[q] <= 0.0) continue;
+            if (get_rad_sup(kr, cj[q], ci[q]) <= 0) continue;
+            const size_t rid = (static_cast<size_t>(kr) * ny_g + cj[q]) * nx_g + ci[q];
+            if (!is_valid_wind_val(u_rad[rid]) || !is_valid_wind_val(v_rad[rid])) continue;
+            wsum += bw[q];
+            usum += bw[q] * static_cast<double>(u_rad[rid]);
+            vsum += bw[q] * static_cast<double>(v_rad[rid]);
+        }
+        if (wsum <= 1.0e-12) return false;
+        u_out = usum / wsum;
+        v_out = vsum / wsum;
+        sup_out = sup_near;
+        return true;
+    };
+
+    // Helper: masked bilinear horizontal sample of w at radar level kr
+    auto sample_w_horiz = [&](int kr, const RadarHorizCellMap& cm,
+                              double& w_out, int& sup_out) -> bool {
+        if (!w_on_grid || !cm.valid) return false;
+        const int cj[4] = {cm.jr, cm.jr, cm.jr + 1, cm.jr + 1};
+        const int ci[4] = {cm.ir, cm.ir + 1, cm.ir, cm.ir + 1};
+        const double bw[4] = {
+            (1.0 - cm.tx) * (1.0 - cm.ty),
+            cm.tx * (1.0 - cm.ty),
+            (1.0 - cm.tx) * cm.ty,
+            cm.tx * cm.ty
+        };
+        const int near_q = ((cm.ty >= 0.5) ? 2 : 0) + ((cm.tx >= 0.5) ? 1 : 0);
+        const int sup_near = get_rad_sup(kr, cj[near_q], ci[near_q]);
+        if (sup_near <= 0) return false;
+
+        double wsum = 0.0, vsum = 0.0;
+        for (int q = 0; q < 4; ++q) {
+            if (bw[q] <= 0.0) continue;
+            if (get_rad_sup(kr, cj[q], ci[q]) <= 0) continue;
+            const size_t rid = (static_cast<size_t>(kr) * ny_g + cj[q]) * nx_g + ci[q];
+            if (!is_valid_wind_val(w_rad[rid])) continue;
+            wsum += bw[q];
+            vsum += bw[q] * static_cast<double>(w_rad[rid]);
+        }
+        if (wsum <= 1.0e-12) return false;
+        w_out = vsum / wsum;
+        sup_out = sup_near;
+        return true;
+    };
+
+    // Exact flat-MSL -> ECHO SLEVE vertical bracket lookup
+    const double z_rad_min = static_cast<double>(z_vec[z_ord.front()]);
+    const double z_rad_max = static_cast<double>(z_vec[z_ord.back()]);
+    auto find_z_bracket = [&](double z_e, int& idx_lo, int& idx_hi, double& az) -> bool {
+        if (nz_eff == 1) {
+            if (std::abs(z_e - z_rad_min) > 500.0) return false;
+            idx_lo = idx_hi = z_ord[0];
+            az = 0.0;
+            return true;
+        }
+        if (z_e < z_rad_min - 1.0e-3 || z_e > z_rad_max + 1.0e-3) return false;
+        const double zc = std::max(z_rad_min, std::min(z_rad_max, z_e));
+        int lo = 0, hi = nz_eff - 1;
+        while (hi - lo > 1) {
+            int mid = (lo + hi) / 2;
+            if (static_cast<double>(z_vec[z_ord[mid]]) <= zc) lo = mid;
+            else hi = mid;
+        }
+        idx_lo = z_ord[lo];
+        idx_hi = z_ord[hi];
+        const double z0 = static_cast<double>(z_vec[idx_lo]);
+        const double z1 = static_cast<double>(z_vec[idx_hi]);
+        az = (z1 > z0 + 1.0e-6) ? std::max(0.0, std::min(1.0, (zc - z0) / (z1 - z0))) : 0.0;
+        return true;
+    };
+
+    // ------------------------------------------------------------------------
+    // Stage 1: Interpolate 3D (u, v) on ECHO scalar levels z_s, w on half-levels z_w
+    //          (plus w_ana_s on scalar levels for updraft-core balance), with strict
+    //          subterranean (z_msl < h_topo) and support_class == 0 masking.
+    // ------------------------------------------------------------------------
+    std::vector<double> u_ana_s(n3_echo, 0.0), v_ana_s(n3_echo, 0.0), w_ana_s(n3_echo, 0.0);
+    std::vector<uint8_t> sup_uv_s(n3_echo, 0);
+    std::vector<uint8_t> sup_ws_s(n3_echo, 0);
+
+    const size_t n3_w = static_cast<size_t>(nz + 1) * n2_echo;
+    std::vector<double> w_ana_w(n3_w, 0.0);
+    std::vector<uint8_t> sup_w_w(n3_w, 0);
+
+    if (uv_on_grid || w_on_grid) {
+        for (int j = 0; j < ny; ++j) {
+            const int gj = j + ng;
+            for (int i = 0; i < nx; ++i) {
+                const int gi = i + ng;
+                const size_t cid = static_cast<size_t>(j) * nx + i;
+                const RadarHorizCellMap& cm = cell_map[cid];
+                if (!cm.valid) continue;
+
+                const double h_topo = static_cast<double>(h_zw(0, gj, gi));
+                const double lon_deg = static_cast<double>(h_lon(gj, gi));
+
+                // Scalar levels k = 0 .. nz - 1 -> (u, v) and scalar w_ana_s
+                for (int k = 0; k < nz; ++k) {
+                    const double z_e = static_cast<double>(h_zs(k, gj, gi));
+                    if (z_e <= h_topo + 1.0e-3) continue;
+                    int klo = 0, khi = 0;
+                    double az = 0.0;
+                    if (!find_z_bracket(z_e, klo, khi, az)) continue;
+                    const bool lo_above = static_cast<double>(z_vec[klo]) >= h_topo - 1.0e-3;
+                    const bool hi_above = static_cast<double>(z_vec[khi]) >= h_topo - 1.0e-3;
+                    const bool near_hi = (az >= 0.5);
+                    const size_t eid = (static_cast<size_t>(k) * ny + j) * nx + i;
+
+                    if (uv_on_grid) {
+                        double ulo = 0.0, vlo = 0.0, uhi = 0.0, vhi = 0.0;
+                        int slo = 0, shi = 0;
+                        const bool ok_lo = lo_above && sample_uv_horiz(klo, cm, ulo, vlo, slo);
+                        const bool ok_hi = hi_above && sample_uv_horiz(khi, cm, uhi, vhi, shi);
+                        bool ok = false;
+                        double ue = 0.0, vn = 0.0;
+                        int eff_s = 0;
+                        if (near_hi && ok_hi) {
+                            ok = true;
+                            eff_s = shi;
+                            ue = ok_lo ? ((1.0 - az) * ulo + az * uhi) : uhi;
+                            vn = ok_lo ? ((1.0 - az) * vlo + az * vhi) : vhi;
+                        } else if (!near_hi && ok_lo) {
+                            ok = true;
+                            eff_s = slo;
+                            ue = ok_hi ? ((1.0 - az) * ulo + az * uhi) : ulo;
+                            vn = ok_hi ? ((1.0 - az) * vlo + az * vhi) : vlo;
+                        }
+                        if (ok && eff_s > 0) {
+                            double ug = ue, vg = vn;
+                            if (grid.cfg.enable_map_factors) {
+                                grid.proj.earth_to_grid_wind(ue, vn, lon_deg, ug, vg);
+                            }
+                            u_ana_s[eid] = ug;
+                            v_ana_s[eid] = vg;
+                            sup_uv_s[eid] = static_cast<uint8_t>(eff_s);
+                        }
+                    }
+
+                    if (w_on_grid) {
+                        double wlo = 0.0, whi = 0.0;
+                        int slo = 0, shi = 0;
+                        const bool ok_lo = lo_above && sample_w_horiz(klo, cm, wlo, slo);
+                        const bool ok_hi = hi_above && sample_w_horiz(khi, cm, whi, shi);
+                        if (near_hi && ok_hi && shi > 0) {
+                            w_ana_s[eid] = ok_lo ? ((1.0 - az) * wlo + az * whi) : whi;
+                            sup_ws_s[eid] = static_cast<uint8_t>(shi);
+                        } else if (!near_hi && ok_lo && slo > 0) {
+                            w_ana_s[eid] = ok_hi ? ((1.0 - az) * wlo + az * whi) : wlo;
+                            sup_ws_s[eid] = static_cast<uint8_t>(slo);
+                        }
+                    }
+                }
+
+                // Vertical velocity half-levels k = 1 .. nz - 1 (k = 0 ground BC and k = nz rigid lid untouched)
+                if (w_on_grid) {
+                    for (int k = 1; k < nz; ++k) {
+                        const double z_e = static_cast<double>(h_zw(k, gj, gi));
+                        if (z_e <= h_topo + 1.0e-3) continue;
+                        int klo = 0, khi = 0;
+                        double az = 0.0;
+                        if (!find_z_bracket(z_e, klo, khi, az)) continue;
+                        const bool lo_above = static_cast<double>(z_vec[klo]) >= h_topo - 1.0e-3;
+                        const bool hi_above = static_cast<double>(z_vec[khi]) >= h_topo - 1.0e-3;
+                        const bool near_hi = (az >= 0.5);
+
+                        double wlo = 0.0, whi = 0.0;
+                        int slo = 0, shi = 0;
+                        const bool ok_lo = lo_above && sample_w_horiz(klo, cm, wlo, slo);
+                        const bool ok_hi = hi_above && sample_w_horiz(khi, cm, whi, shi);
+                        const size_t wid = (static_cast<size_t>(k) * ny + j) * nx + i;
+                        if (near_hi && ok_hi && shi > 0) {
+                            w_ana_w[wid] = ok_lo ? ((1.0 - az) * wlo + az * whi) : whi;
+                            sup_w_w[wid] = static_cast<uint8_t>(shi);
+                        } else if (!near_hi && ok_lo && slo > 0) {
+                            w_ana_w[wid] = ok_hi ? ((1.0 - az) * wlo + az * whi) : wlo;
+                            sup_w_w[wid] = static_cast<uint8_t>(slo);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Stage 2: Compute smooth cosine edge taper (2-3 cells inside support > 0)
+    //          and combine with support-class weights.
+    // ------------------------------------------------------------------------
+    std::vector<double> taper_uv_s(n3_echo, 0.0);
+    std::vector<double> weight_uv_s(n3_echo, 0.0);
+    std::vector<double> taper_ws_s(n3_echo, 0.0);
+    std::vector<double> weight_w_w(n3_w, 0.0);
+
+    const double w_uv_2 = std::max(0.0, std::min(1.0, gcfg.w_uv_2plus));
+    const double w_uv_1 = std::max(0.0, std::min(1.0, gcfg.w_uv_1dir));
+    const double w_w_2  = std::max(0.0, std::min(1.0, gcfg.w_w_2plus));
+    const double w_w_1  = std::max(0.0, std::min(1.0, gcfg.w_w_1dir));
+
+    if (uv_on_grid) {
+        for (int k = 0; k < nz; ++k) {
+            const size_t off = static_cast<size_t>(k) * n2_echo;
+            compute_support_edge_taper_2d(sup_uv_s.data() + off, ny, nx, gcfg.edge_taper_cells,
+                                          taper_uv_s.data() + off);
+            for (size_t id = 0; id < n2_echo; ++id) {
+                const uint8_t s = sup_uv_s[off + id];
+                if (s >= 2) {
+                    weight_uv_s[off + id] = taper_uv_s[off + id] * w_uv_2;
+                    ++st.n_sup2_cells;
+                    if (weight_uv_s[off + id] > 0.0) ++st.n_uv_cells;
+                } else if (s == 1) {
+                    weight_uv_s[off + id] = taper_uv_s[off + id] * w_uv_1;
+                    ++st.n_sup1_cells;
+                    if (weight_uv_s[off + id] > 0.0) ++st.n_uv_cells;
+                }
+            }
+        }
+    }
+
+    if (w_on_grid) {
+        for (int k = 0; k < nz; ++k) {
+            const size_t off = static_cast<size_t>(k) * n2_echo;
+            compute_support_edge_taper_2d(sup_ws_s.data() + off, ny, nx, gcfg.edge_taper_cells,
+                                          taper_ws_s.data() + off);
+        }
+        std::vector<double> tmp_taper(n2_echo, 0.0);
+        for (int k = 1; k < nz; ++k) {
+            const size_t off = static_cast<size_t>(k) * n2_echo;
+            compute_support_edge_taper_2d(sup_w_w.data() + off, ny, nx, gcfg.edge_taper_cells,
+                                          tmp_taper.data());
+            for (size_t id = 0; id < n2_echo; ++id) {
+                const uint8_t s = sup_w_w[off + id];
+                if (s >= 2) {
+                    weight_w_w[off + id] = tmp_taper[id] * w_w_2;
+                    if (weight_w_w[off + id] > 0.0) ++st.n_w_levels;
+                } else if (s == 1) {
+                    weight_w_w[off + id] = tmp_taper[id] * w_w_1;
+                    if (weight_w_w[off + id] > 0.0) ++st.n_w_levels;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Stage 3: Map optional reflectivity, dual-pol, ZDR column depth, GOES IR
+    //          onto ECHO interior grid for dual-pol P3 nudging & updraft balance.
+    // ------------------------------------------------------------------------
+    std::vector<float> e_dbz(dbz_on_grid ? n3_echo : 0, -9999.0f);
+    std::vector<float> e_zdr((dbz_on_grid && has_zdr) ? n3_echo : 0, 0.0f);
+    std::vector<float> e_kdp((dbz_on_grid && has_kdp) ? n3_echo : 0, 0.0f);
+    std::vector<float> e_rho((dbz_on_grid && has_rhohv) ? n3_echo : 0, 0.98f);
+    std::vector<uint8_t> col_cov(dbz_on_grid ? n2_echo : 0, 0);
+    std::vector<uint8_t> col_echo(dbz_on_grid ? n2_echo : 0, 0);
+    std::vector<float> col_zdr_col(n2_echo, -9999.0f);
+    std::vector<float> col_goes_bt(n2_echo, -9999.0f);
+
+    // 2D fields (zdr_col_depth, goes_ir_bt) via exact HorizCellMap
+    if (zdr_col_ok || goes_ok) {
+        for (int j = 0; j < ny; ++j) {
+            for (int i = 0; i < nx; ++i) {
+                const size_t cid = static_cast<size_t>(j) * nx + i;
+                const RadarHorizCellMap& cm = cell_map[cid];
+                if (!cm.valid) continue;
+                const int cj[4] = {cm.jr, cm.jr, cm.jr + 1, cm.jr + 1};
+                const int ci[4] = {cm.ir, cm.ir + 1, cm.ir, cm.ir + 1};
+                const double bw[4] = {
+                    (1.0 - cm.tx) * (1.0 - cm.ty),
+                    cm.tx * (1.0 - cm.ty),
+                    (1.0 - cm.tx) * cm.ty,
+                    cm.tx * cm.ty
+                };
+                if (zdr_col_ok) {
+                    double wsum = 0.0, vsum = 0.0;
+                    for (int q = 0; q < 4; ++q) {
+                        const float v = zdr_col_rad[static_cast<size_t>(cj[q]) * nx_g + ci[q]];
+                        if (is_valid_meters_val(v)) {
+                            wsum += bw[q];
+                            vsum += bw[q] * static_cast<double>(v);
+                        }
+                    }
+                    if (wsum > 1.0e-12) col_zdr_col[cid] = static_cast<float>(vsum / wsum);
+                }
+                if (goes_ok) {
+                    double wsum = 0.0, vsum = 0.0;
+                    for (int q = 0; q < 4; ++q) {
+                        const float bt = goes_rad[static_cast<size_t>(cj[q]) * nx_g + ci[q]];
+                        if (std::isfinite(bt) && bt > 160.0f && bt < 340.0f) {
+                            wsum += bw[q];
+                            vsum += bw[q] * static_cast<double>(bt);
+                        }
+                    }
+                    if (wsum > 1.0e-12) col_goes_bt[cid] = static_cast<float>(vsum / wsum);
+                }
+            }
+        }
+    }
+
+    // 3D reflectivity & dual-pol onto ECHO scalar grid (nearest-valid corner via HorizCellMap
+    // so coarse radar -> fine ECHO has zero gaps, preserving sharp storm edges & -9999 nulls)
+    if (dbz_on_grid) {
+        for (int j = 0; j < ny; ++j) {
+            const int gj = j + ng;
+            for (int i = 0; i < nx; ++i) {
+                const int gi = i + ng;
+                const size_t cid = static_cast<size_t>(j) * nx + i;
+                const RadarHorizCellMap& cm = cell_map[cid];
+                if (!cm.valid) continue;
+
+                const int jn = cm.jr + ((cm.ty >= 0.5) ? 1 : 0);
+                const int in = cm.ir + ((cm.tx >= 0.5) ? 1 : 0);
+                const double h_topo = static_cast<double>(h_zw(0, gj, gi));
+
+                for (int kr_i = 0; kr_i < nz_eff; ++kr_i) {
+                    const int kr = z_ord[kr_i];
+                    const float zdbz = dbz_rad[(static_cast<size_t>(kr) * ny_g + jn) * nx_g + in];
+                    if (!std::isfinite(zdbz) || zdbz <= -900.0f || zdbz >= 900.0f) continue;
+                    col_cov[cid] = 1;
+                    if (zdbz > -50.0f) col_echo[cid] = 1;
+                }
+
+                for (int k = 0; k < nz; ++k) {
+                    const double z_e = static_cast<double>(h_zs(k, gj, gi));
+                    if (z_e <= h_topo + 50.0) continue;
+                    int klo = 0, khi = 0;
+                    double az = 0.0;
+                    if (!find_z_bracket(z_e, klo, khi, az)) continue;
+                    const int kn = (az >= 0.5) ? khi : klo;
+                    if (static_cast<double>(z_vec[kn]) < h_topo - 1.0e-3) continue;
+                    if (std::abs(static_cast<double>(z_vec[kn]) - z_e) > 1200.0) continue;
+
+                    const size_t rid = (static_cast<size_t>(kn) * ny_g + jn) * nx_g + in;
+                    const float zdbz = dbz_rad[rid];
+                    if (!std::isfinite(zdbz) || zdbz <= -900.0f || zdbz >= 900.0f) continue;
+                    if (zdbz < static_cast<float>(gcfg.min_dbz)) continue;
+
+                    const size_t eid = (static_cast<size_t>(k) * ny + j) * nx + i;
+                    e_dbz[eid] = zdbz;
+                    if (has_zdr && is_valid_radar_val(zdr_rad[rid]))     e_zdr[eid] = zdr_rad[rid];
+                    if (has_kdp && is_valid_radar_val(kdp_rad[rid]))     e_kdp[eid] = kdp_rad[rid];
+                    if (has_rhohv && is_valid_radar_val(rhohv_rad[rid])) e_rho[eid] = rhohv_rad[rid];
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Stage 4: Apply C-grid staggered (u, v, w) mean increments (exact spread preservation
+    //          for n_ens >= 2, bit-exact sup==0 invariance before Helmholtz projection)
+    // ------------------------------------------------------------------------
+    const bool any_wind = (st.n_uv_cells > 0 || st.n_w_levels > 0);
+    if (any_wind) {
+        auto h_u = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.u);
+        auto h_v = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.v);
+        auto h_w = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.w);
+
+        const double max_duv = std::max(0.0, gcfg.max_duv_ms);
+        const double max_dw  = std::max(0.0, gcfg.max_dw_ms);
+        const bool per_x = (grid.cfg.bc_x == BoundaryType::Periodic);
+        const bool per_y = (grid.cfg.bc_y == BoundaryType::Periodic);
+        const double inv_ne = 1.0 / static_cast<double>(std::max(1, ne));
+
+        // Store background ensemble mean when ne >= 2 and Helmholtz projection will run
+        const bool do_helm = (helm != nullptr && gcfg.enable_helmholtz_project);
+        const bool ens_proj_mean = (do_helm && ne >= 2);
+
+        const int ny_tot = grid.cfg.ny_tot();
+        const int nx_tot = grid.cfg.nx_tot();
+        std::vector<double> u_mean_bg_buf, v_mean_bg_buf, w_mean_bg_buf;
+        std::vector<Real> u0_bg_buf, v0_bg_buf, w0_bg_buf;
+        HostView3D<Real> h_u_mean_raw, h_v_mean_raw, h_w_mean_raw;
+        if (ens_proj_mean) {
+            const size_t nu3 = static_cast<size_t>(nz) * ny_tot * (nx_tot + 1);
+            const size_t nv3 = static_cast<size_t>(nz) * (ny_tot + 1) * nx_tot;
+            const size_t nw3 = static_cast<size_t>(nz + 1) * ny_tot * nx_tot;
+            u_mean_bg_buf.assign(nu3, 0.0);
+            v_mean_bg_buf.assign(nv3, 0.0);
+            w_mean_bg_buf.assign(nw3, 0.0);
+            u0_bg_buf.assign(nu3, Real(0.0));
+            v0_bg_buf.assign(nv3, Real(0.0));
+            w0_bg_buf.assign(nw3, Real(0.0));
+            h_u_mean_raw = HostView3D<Real>("gda.u_mean_raw", nz, ny_tot, nx_tot + 1);
+            h_v_mean_raw = HostView3D<Real>("gda.v_mean_raw", nz, ny_tot + 1, nx_tot);
+            h_w_mean_raw = HostView3D<Real>("gda.w_mean_raw", nz + 1, ny_tot, nx_tot);
+            for (int k = 0; k < nz; ++k) {
+                for (int gj = 0; gj < ny_tot; ++gj) {
+                    for (int gi = 0; gi <= nx_tot; ++gi) {
+                        const size_t idx = (static_cast<size_t>(k) * ny_tot + gj) * (nx_tot + 1) + gi;
+                        u0_bg_buf[idx] = h_u(0, k, gj, gi);
+                        double s = 0.0;
+                        for (int e = 0; e < ne; ++e) s += static_cast<double>(h_u(e, k, gj, gi));
+                        s *= inv_ne;
+                        u_mean_bg_buf[idx] = s;
+                        h_u_mean_raw(k, gj, gi) = static_cast<Real>(s);
+                    }
+                }
+            }
+            for (int k = 0; k < nz; ++k) {
+                for (int gj = 0; gj <= ny_tot; ++gj) {
+                    for (int gi = 0; gi < nx_tot; ++gi) {
+                        const size_t idx = (static_cast<size_t>(k) * (ny_tot + 1) + gj) * nx_tot + gi;
+                        v0_bg_buf[idx] = h_v(0, k, gj, gi);
+                        double s = 0.0;
+                        for (int e = 0; e < ne; ++e) s += static_cast<double>(h_v(e, k, gj, gi));
+                        s *= inv_ne;
+                        v_mean_bg_buf[idx] = s;
+                        h_v_mean_raw(k, gj, gi) = static_cast<Real>(s);
+                    }
+                }
+            }
+            for (int k = 0; k <= nz; ++k) {
+                for (int gj = 0; gj < ny_tot; ++gj) {
+                    for (int gi = 0; gi < nx_tot; ++gi) {
+                        const size_t idx = (static_cast<size_t>(k) * ny_tot + gj) * nx_tot + gi;
+                        w0_bg_buf[idx] = h_w(0, k, gj, gi);
+                        double s = 0.0;
+                        for (int e = 0; e < ne; ++e) s += static_cast<double>(h_w(e, k, gj, gi));
+                        s *= inv_ne;
+                        w_mean_bg_buf[idx] = s;
+                        h_w_mean_raw(k, gj, gi) = static_cast<Real>(s);
+                    }
+                }
+            }
+        }
+
+        // U-faces: interior faces require BOTH adjacent cells supported -> bit-exact sup==0 invariance
+        if (st.n_uv_cells > 0) {
+            for (int k = 0; k < nz; ++k) {
+                for (int j = 0; j < ny; ++j) {
+                    const int gj = j + ng;
+                    for (int i = 0; i <= nx; ++i) {
+                        const int gi = i + ng;
+                        double wf = 0.0, ua = 0.0;
+                        if (i > 0 && i < nx) {
+                            const size_t idL = (static_cast<size_t>(k) * ny + j) * nx + (i - 1);
+                            const size_t idR = idL + 1;
+                            if (weight_uv_s[idL] > 0.0 && weight_uv_s[idR] > 0.0) {
+                                wf = 0.5 * (weight_uv_s[idL] + weight_uv_s[idR]);
+                                ua = 0.5 * (u_ana_s[idL] + u_ana_s[idR]);
+                            }
+                        } else if (per_x) {
+                            const size_t idL = (static_cast<size_t>(k) * ny + j) * nx + (nx - 1);
+                            const size_t idR = (static_cast<size_t>(k) * ny + j) * nx + 0;
+                            if (weight_uv_s[idL] > 0.0 && weight_uv_s[idR] > 0.0) {
+                                wf = 0.5 * (weight_uv_s[idL] + weight_uv_s[idR]);
+                                ua = 0.5 * (u_ana_s[idL] + u_ana_s[idR]);
+                            }
+                        } else {
+                            const int ci_b = (i == 0) ? 0 : (nx - 1);
+                            const size_t idB = (static_cast<size_t>(k) * ny + j) * nx + ci_b;
+                            if (weight_uv_s[idB] > 0.0) {
+                                wf = weight_uv_s[idB];
+                                ua = u_ana_s[idB];
+                            }
+                        }
+                        if (wf <= 0.0) continue;
+
+                        double u_bg = 0.0;
+                        for (int e = 0; e < ne; ++e) u_bg += static_cast<double>(h_u(e, k, gj, gi));
+                        u_bg *= inv_ne;
+                        const double innov = std::max(-max_duv, std::min(max_duv, ua - u_bg));
+                        const double du = wf * innov;
+                        st.max_duv_applied = std::max(st.max_duv_applied, std::abs(du));
+
+                        if (ens_proj_mean) {
+                            h_u_mean_raw(k, gj, gi) = static_cast<Real>(u_bg + du);
+                        } else {
+                            for (int e = 0; e < ne; ++e) {
+                                h_u(e, k, gj, gi) += static_cast<Real>(du);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // V-faces: symmetric C-grid staggering
+            for (int k = 0; k < nz; ++k) {
+                for (int j = 0; j <= ny; ++j) {
+                    const int gj = j + ng;
+                    for (int i = 0; i < nx; ++i) {
+                        const int gi = i + ng;
+                        double wf = 0.0, va = 0.0;
+                        if (j > 0 && j < ny) {
+                            const size_t idS = (static_cast<size_t>(k) * ny + (j - 1)) * nx + i;
+                            const size_t idN = idS + static_cast<size_t>(nx);
+                            if (weight_uv_s[idS] > 0.0 && weight_uv_s[idN] > 0.0) {
+                                wf = 0.5 * (weight_uv_s[idS] + weight_uv_s[idN]);
+                                va = 0.5 * (v_ana_s[idS] + v_ana_s[idN]);
+                            }
+                        } else if (per_y) {
+                            const size_t idS = (static_cast<size_t>(k) * ny + (ny - 1)) * nx + i;
+                            const size_t idN = (static_cast<size_t>(k) * ny + 0) * nx + i;
+                            if (weight_uv_s[idS] > 0.0 && weight_uv_s[idN] > 0.0) {
+                                wf = 0.5 * (weight_uv_s[idS] + weight_uv_s[idN]);
+                                va = 0.5 * (v_ana_s[idS] + v_ana_s[idN]);
+                            }
+                        } else {
+                            const int cj_b = (j == 0) ? 0 : (ny - 1);
+                            const size_t idB = (static_cast<size_t>(k) * ny + cj_b) * nx + i;
+                            if (weight_uv_s[idB] > 0.0) {
+                                wf = weight_uv_s[idB];
+                                va = v_ana_s[idB];
+                            }
+                        }
+                        if (wf <= 0.0) continue;
+
+                        double v_bg = 0.0;
+                        for (int e = 0; e < ne; ++e) v_bg += static_cast<double>(h_v(e, k, gj, gi));
+                        v_bg *= inv_ne;
+                        const double innov = std::max(-max_duv, std::min(max_duv, va - v_bg));
+                        const double dv = wf * innov;
+                        st.max_duv_applied = std::max(st.max_duv_applied, std::abs(dv));
+
+                        if (ens_proj_mean) {
+                            h_v_mean_raw(k, gj, gi) = static_cast<Real>(v_bg + dv);
+                        } else {
+                            for (int e = 0; e < ne; ++e) {
+                                h_v(e, k, gj, gi) += static_cast<Real>(dv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // W half-levels: strictly interior k = 1 .. nz - 1 (k=0 ground BC & k=nz rigid lid preserved)
+        if (st.n_w_levels > 0) {
+            for (int k = 1; k < nz; ++k) {
+                for (int j = 0; j < ny; ++j) {
+                    const int gj = j + ng;
+                    for (int i = 0; i < nx; ++i) {
+                        const int gi = i + ng;
+                        const size_t wid = (static_cast<size_t>(k) * ny + j) * nx + i;
+                        const double ww = weight_w_w[wid];
+                        if (ww <= 0.0) continue;
+
+                        double w_bg = 0.0;
+                        for (int e = 0; e < ne; ++e) w_bg += static_cast<double>(h_w(e, k, gj, gi));
+                        w_bg *= inv_ne;
+                        const double innov = std::max(-max_dw, std::min(max_dw, w_ana_w[wid] - w_bg));
+                        const double dw = ww * innov;
+                        st.max_dw_applied = std::max(st.max_dw_applied, std::abs(dw));
+
+                        if (ens_proj_mean) {
+                            h_w_mean_raw(k, gj, gi) = static_cast<Real>(w_bg + dw);
+                        } else {
+                            for (int e = 0; e < ne; ++e) {
+                                h_w(e, k, gj, gi) += static_cast<Real>(dw);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // SLEVE Sturm-Liouville Helmholtz continuity projection (zero acoustic/gravity shock)
+        if (do_helm) {
+            if (!ens_proj_mean) {
+                // Deterministic (n_ens == 1): project full state directly in-place
+                Kokkos::deep_copy(state.u, h_u);
+                Kokkos::deep_copy(state.v, h_v);
+                Kokkos::deep_copy(state.w, h_w);
+                auto pst = gale::sturm_liouville_continuity_project(
+                    grid, ref, *helm, state, gcfg.projection_dt_s);
+                st.div_norm_before  = pst.div_norm_before;
+                st.div_norm_after   = pst.div_norm_after;
+                st.max_helm_rel_res = pst.max_helm_rel_res;
+                st.max_slip_err     = pst.max_slip_err;
+            } else {
+                // Ensemble (n_ens >= 2): project updated ensemble mean once in slot 0, then add the
+                // projected mean increment identically to all members -> 100% spread preservation!
+                auto s_u0 = Kokkos::subview(state.u, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
+                auto s_v0 = Kokkos::subview(state.v, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
+                auto s_w0 = Kokkos::subview(state.w, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
+                Kokkos::deep_copy(s_u0, h_u_mean_raw);
+                Kokkos::deep_copy(s_v0, h_v_mean_raw);
+                Kokkos::deep_copy(s_w0, h_w_mean_raw);
+
+                Grid grid_m1 = grid;
+                grid_m1.cfg.n_ens = 1;
+                auto pst = gale::sturm_liouville_continuity_project(
+                    grid_m1, ref, *helm, state, gcfg.projection_dt_s);
+                st.div_norm_before  = pst.div_norm_before;
+                st.div_norm_after   = pst.div_norm_after;
+                st.max_helm_rel_res = pst.max_helm_rel_res;
+                st.max_slip_err     = pst.max_slip_err;
+
+                // Copy projected mean out into independent host buffers (cannot alias state on HostSpace!)
+                HostView3D<Real> h_u0_proj("gda.u0_proj", nz, ny_tot, nx_tot + 1);
+                HostView3D<Real> h_v0_proj("gda.v0_proj", nz, ny_tot + 1, nx_tot);
+                HostView3D<Real> h_w0_proj("gda.w0_proj", nz + 1, ny_tot, nx_tot);
+                Kokkos::deep_copy(h_u0_proj, s_u0);
+                Kokkos::deep_copy(h_v0_proj, s_v0);
+                Kokkos::deep_copy(h_w0_proj, s_w0);
+
+                // Restore member 0 original background before applying projected mean increment to all members
+                for (int k = 0; k < nz; ++k) {
+                    for (int gj = 0; gj < ny_tot; ++gj) {
+                        for (int gi = 0; gi <= nx_tot; ++gi) {
+                            const size_t idx = (static_cast<size_t>(k) * ny_tot + gj) * (nx_tot + 1) + gi;
+                            h_u(0, k, gj, gi) = u0_bg_buf[idx];
+                        }
+                    }
+                }
+                for (int k = 0; k < nz; ++k) {
+                    for (int gj = 0; gj <= ny_tot; ++gj) {
+                        for (int gi = 0; gi < nx_tot; ++gi) {
+                            const size_t idx = (static_cast<size_t>(k) * (ny_tot + 1) + gj) * nx_tot + gi;
+                            h_v(0, k, gj, gi) = v0_bg_buf[idx];
+                        }
+                    }
+                }
+                for (int k = 0; k <= nz; ++k) {
+                    for (int gj = 0; gj < ny_tot; ++gj) {
+                        for (int gi = 0; gi < nx_tot; ++gi) {
+                            const size_t idx = (static_cast<size_t>(k) * ny_tot + gj) * nx_tot + gi;
+                            h_w(0, k, gj, gi) = w0_bg_buf[idx];
+                        }
+                    }
+                }
+
+                for (int k = 0; k < nz; ++k) {
+                    for (int gj = ng; gj < ng + ny; ++gj) {
+                        for (int gi = ng; gi <= ng + nx; ++gi) {
+                            const double bg_m = u_mean_bg_buf[(static_cast<size_t>(k) * ny_tot + gj) * (nx_tot + 1) + gi];
+                            const Real du_p = static_cast<Real>(static_cast<double>(h_u0_proj(k, gj, gi)) - bg_m);
+                            for (int e = 0; e < ne; ++e) h_u(e, k, gj, gi) += du_p;
+                        }
+                    }
+                }
+                for (int k = 0; k < nz; ++k) {
+                    for (int gj = ng; gj <= ng + ny; ++gj) {
+                        for (int gi = ng; gi < ng + nx; ++gi) {
+                            const double bg_m = v_mean_bg_buf[(static_cast<size_t>(k) * (ny_tot + 1) + gj) * nx_tot + gi];
+                            const Real dv_p = static_cast<Real>(static_cast<double>(h_v0_proj(k, gj, gi)) - bg_m);
+                            for (int e = 0; e < ne; ++e) h_v(e, k, gj, gi) += dv_p;
+                        }
+                    }
+                }
+                for (int k = 0; k <= nz; ++k) {
+                    for (int gj = ng; gj < ng + ny; ++gj) {
+                        for (int gi = ng; gi < ng + nx; ++gi) {
+                            if (k == nz) {
+                                for (int e = 0; e < ne; ++e) h_w(e, nz, gj, gi) = Real(0.0);
+                            } else {
+                                const double bg_m = w_mean_bg_buf[(static_cast<size_t>(k) * ny_tot + gj) * nx_tot + gi];
+                                const Real dw_p = static_cast<Real>(static_cast<double>(h_w0_proj(k, gj, gi)) - bg_m);
+                                for (int e = 0; e < ne; ++e) h_w(e, k, gj, gi) += dw_p;
+                            }
+                        }
+                    }
+                }
+                Kokkos::deep_copy(state.u, h_u);
+                Kokkos::deep_copy(state.v, h_v);
+                Kokkos::deep_copy(state.w, h_w);
+                bc::fill_dynamics_halos(state, grid.cfg);
+            }
+        } else {
+            Kokkos::deep_copy(state.u, h_u);
+            Kokkos::deep_copy(state.v, h_v);
+            Kokkos::deep_copy(state.w, h_w);
+            bc::fill_dynamics_halos(state, grid.cfg);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Stage 5: Dual-pol P3 hydrometeor nudging + Updraft-core thermodynamic balance
+    //          (strictly aloft z_agl >= 800 m, sup >= 1,
+    //           (zdr_col_depth >= 500 m && dBZ >= 25) || (w_ana >= 1.5 m/s && dBZ >= 20))
+    //          + local incremental hydrostatic pi_p balance on modified columns only.
+    // ------------------------------------------------------------------------
+    const bool need_thermo = dbz_on_grid;
+    bool any_moisture_changed = false;
+    if (need_thermo) {
+        auto h_thp = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.theta_p);
+        auto h_pip = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.pi_p);
+        auto h_qv  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qv);
+        auto h_qc  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qc);
+        auto h_nc  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.nc);
+        auto h_qr  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qr);
+        auto h_nr  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.nr);
+        auto h_qi  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qi);
+        auto h_qir = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qir);
+        auto h_bir = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.bir);
+        auto h_ni  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.ni);
+
+        const double w_p3 = std::max(0.0, std::min(1.0, gcfg.p3_nudge_weight));
+        const double inv_ne = 1.0 / static_cast<double>(std::max(1, ne));
+        bool any_thermo_changed = false;
+
+        // 5a. Dual-pol aware exact P3 forward-inverse Z-q mapping + aloft core qv & qc seeding
+        if (dbz_on_grid && w_p3 > 0.0) {
+            for (int k = 0; k < nz; ++k) {
+                for (int j = 0; j < ny; ++j) {
+                    const int gj = j + ng;
+                    for (int i = 0; i < nx; ++i) {
+                        const int gi = i + ng;
+                        const size_t eid = (static_cast<size_t>(k) * ny + j) * nx + i;
+                        const float zdbz = e_dbz[eid];
+                        if (zdbz < static_cast<float>(gcfg.min_dbz)) continue;
+                        ++st.n_wet_cells;
+                        any_moisture_changed = true;
+
+                        const double ze = std::pow(10.0, 0.1 * static_cast<double>(zdbz));
+                        const double rho_a = std::max(0.1, static_cast<double>(h_rho(k, gj, gi)));
+                        const double pi_a  = std::max(0.2, static_cast<double>(h_pibar(k, gj, gi)));
+                        const double p_pa  = phys::p0 * std::pow(pi_a, phys::cp / phys::Rd);
+                        const double z_agl = static_cast<double>(h_zs(k, gj, gi) - h_zw(0, gj, gi));
+                        const double wa_cell = (w_on_grid && sup_ws_s[eid] >= 1) ? w_ana_s[eid] : 0.0;
+
+                        double thp_m = 0.0, qv_m = 0.0;
+                        for (int e = 0; e < ne; ++e) {
+                            thp_m += static_cast<double>(h_thp(e, k, gj, gi));
+                            qv_m  += static_cast<double>(h_qv(e, k, gj, gi));
+                        }
+                        thp_m *= inv_ne;
+                        qv_m  *= inv_ne;
+
+                        for (int e = 0; e < ne; ++e) {
+                            const double T_k = static_cast<double>(h_thbar(k, gj, gi) + h_thp(e, k, gj, gi)) * pi_a;
+                            double f_rain = std::max(0.0, std::min(1.0, (T_k - 271.15) / 4.0));
+                            const bool confirmed_heavy_rain =
+                                (has_zdr && has_kdp && e_kdp[eid] > 0.5f && e_zdr[eid] > 0.8f && T_k > 268.0);
+                            if (confirmed_heavy_rain) f_rain = std::max(f_rain, 0.85);
+                            const double bb_prox = 1.0 - std::min(1.0, std::abs(T_k - 273.15) / 2.0);
+                            const double ze_eff = confirmed_heavy_rain ? ze : (ze * (1.0 - 0.65 * bb_prox));
+
+                            double qr_mp = 0.0, nr_mp = 0.0;
+                            radar_p3::invert_ze_to_p3_rain(ze_eff, rho_a, qr_mp, nr_mp);
+                            if (has_kdp && e_kdp[eid] > 0.3f && f_rain > 0.5) {
+                                double qr_kdp = std::min(radar_p3::kQMaxHydrometeor,
+                                                         1.4e-3 * std::pow(static_cast<double>(e_kdp[eid]), 0.85) / rho_a);
+                                qr_mp = 0.5 * (qr_mp + qr_kdp);
+                            }
+                            const double qr_tgt = f_rain * qr_mp;
+
+                            double f_rime = std::max(0.0, std::min(0.95, (static_cast<double>(zdbz) - 25.0) / 30.0));
+                            double rho_rime = 300.0 + 500.0 * f_rime;
+                            if (has_rhohv && e_rho[eid] < 0.94f && zdbz >= 45.0f) {
+                                f_rime = std::max(f_rime, 0.85);
+                                rho_rime = 800.0;
+                            } else if (has_zdr && e_zdr[eid] > 0.5f && zdbz < 35.0f && T_k < 268.0) {
+                                f_rime = std::min(f_rime, 0.15);
+                                rho_rime = 120.0;
+                            }
+                            double qi_full = 0.0, ni_full = 0.0;
+                            radar_p3::invert_ze_to_p3_ice(ze_eff, rho_a, f_rime, qi_full, ni_full, rho_rime);
+                            const double qi_tgt = (1.0 - f_rain) * qi_full;
+
+                            double qr_v  = static_cast<double>(h_qr(e, k, gj, gi));
+                            double nr_v  = static_cast<double>(h_nr(e, k, gj, gi));
+                            double qi_v  = static_cast<double>(h_qi(e, k, gj, gi));
+                            double qir_v = static_cast<double>(h_qir(e, k, gj, gi));
+                            double bir_v = static_cast<double>(h_bir(e, k, gj, gi));
+                            double ni_v  = static_cast<double>(h_ni(e, k, gj, gi));
+                            double qc_v  = static_cast<double>(h_qc(e, k, gj, gi));
+                            double nc_v  = static_cast<double>(h_nc(e, k, gj, gi));
+
+                            radar_p3::nudge_p3_rain(qr_v, nr_v, qr_tgt, w_p3, rho_a);
+                            radar_p3::nudge_p3_ice(qi_v, qir_v, bir_v, ni_v, qi_tgt, f_rime, rho_rime, w_p3, rho_a);
+                            radar_p3::seed_updraft_qc(qc_v, nc_v, qr_tgt, qi_tgt, static_cast<double>(zdbz),
+                                                      T_k, z_agl, wa_cell, w_p3);
+
+                            h_qr(e, k, gj, gi)  = static_cast<Real>(qr_v);
+                            h_nr(e, k, gj, gi)  = static_cast<Real>(nr_v);
+                            h_qi(e, k, gj, gi)  = static_cast<Real>(qi_v);
+                            h_qir(e, k, gj, gi) = static_cast<Real>(qir_v);
+                            h_bir(e, k, gj, gi) = static_cast<Real>(bir_v);
+                            h_ni(e, k, gj, gi)  = static_cast<Real>(ni_v);
+                            h_qc(e, k, gj, gi)  = static_cast<Real>(qc_v);
+                            h_nc(e, k, gj, gi)  = static_cast<Real>(nc_v);
+                        }
+
+                        // Aloft-only spread-preserving mean-increment moistening (z_agl >= 600 m, dBZ >= 25 -> 0.96*qsat)
+                        const double T_m = (static_cast<double>(h_thbar(k, gj, gi)) + thp_m) * pi_a;
+                        const double dqv = radar_p3::compute_core_qv_increment(
+                            qv_m, calc_qsat_eff(T_m, p_pa), z_agl, static_cast<double>(zdbz), w_p3);
+                        if (dqv > 0.0) {
+                            const Real dqv_r = static_cast<Real>(dqv);
+                            for (int e = 0; e < ne; ++e) h_qv(e, k, gj, gi) += dqv_r;
+                        }
+                    }
+                }
+            }
+
+            // Optional clear-air drying when explicit clear-air (-150 < dbz <= -50, NEVER -9999) + GOES IR confirm
+            if (goes_ok) {
+                auto h_tskin = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.t_skin);
+                const double z_clear_top = (z_rad_max > 500.0) ? (z_rad_max + 2000.0) : 12000.0;
+                const double z_clear_min = std::max(0.0, gcfg.clear_air_z_min_m);
+                const double rh_clear_cap = std::max(0.5, std::min(1.0, gcfg.clear_air_qv_cap_rh));
+                for (int j = 0; j < ny; ++j) {
+                    const int gj = j + ng;
+                    for (int i = 0; i < nx; ++i) {
+                        const int gi = i + ng;
+                        const size_t cid = static_cast<size_t>(j) * nx + i;
+                        if (col_cov[cid] == 0 || col_echo[cid] != 0) continue;
+                        const float ts_col = static_cast<float>(h_tskin(0, gj, gi));
+                        const float bt_thresh = (std::isfinite(ts_col) && ts_col > 180.0f && ts_col < 340.0f)
+                                                    ? (ts_col - 10.0f) : 260.0f;
+                        if (col_goes_bt[cid] < bt_thresh || col_goes_bt[cid] >= 340.0f) continue;
+                        any_moisture_changed = true;
+                        const double h_topo = static_cast<double>(h_zw(0, gj, gi));
+                        for (int k = 0; k < nz; ++k) {
+                            const double z_agl = static_cast<double>(h_zs(k, gj, gi)) - h_topo;
+                            if (z_agl > z_clear_top) break;
+                            const double pi_a = std::max(0.2, static_cast<double>(h_pibar(k, gj, gi)));
+                            const double p_pa = phys::p0 * std::pow(pi_a, phys::cp / phys::Rd);
+                            for (int e = 0; e < ne; ++e) {
+                                h_qc(e, k, gj, gi) = Real(0.0); h_nc(e, k, gj, gi) = Real(0.0);
+                                h_qr(e, k, gj, gi) = Real(0.0); h_nr(e, k, gj, gi) = Real(0.0);
+                                h_qi(e, k, gj, gi) = Real(0.0); h_qir(e, k, gj, gi) = Real(0.0);
+                                h_bir(e, k, gj, gi) = Real(0.0); h_ni(e, k, gj, gi) = Real(0.0);
+                                if (z_agl >= z_clear_min) {
+                                    const double T_k = static_cast<double>(h_thbar(k, gj, gi) + h_thp(e, k, gj, gi)) * pi_a;
+                                    const Real q_cap = static_cast<Real>(rh_clear_cap * calc_qsat_eff(T_k, p_pa));
+                                    if (h_qv(e, k, gj, gi) > q_cap) h_qv(e, k, gj, gi) = q_cap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5b. Updraft-core thermodynamic balance: strictly aloft (z_agl >= 800 m, sup >= 1, zero downdrafts)
+        //     triggered by (zdr_col_depth >= 500 m && dBZ >= 25) OR (w_ana >= 1.5 m/s && dBZ >= 20),
+        //     so it works natively even when direct w nudging is off (w_w_2plus == 0, w_w_1dir == 0).
+        const bool can_updraft = gcfg.enable_updraft_balance && dbz_on_grid &&
+                                 ((zdr_col_ok && (uv_on_grid || w_on_grid)) || w_on_grid);
+        if (can_updraft) {
+            std::vector<double> col_dth(nz, 0.0);
+            std::vector<double> col_dqv(nz, 0.0);
+            std::vector<double> col_dpi(nz, 0.0);
+
+            for (int j = 0; j < ny; ++j) {
+                const int gj = j + ng;
+                for (int i = 0; i < nx; ++i) {
+                    const int gi = i + ng;
+                    const size_t cid = static_cast<size_t>(j) * nx + i;
+                    const double h_topo = static_cast<double>(h_zw(0, gj, gi));
+                    const float zdr_col_m = col_zdr_col[cid];
+                    const bool has_zdr_col_up = (zdr_col_ok && zdr_col_m >= static_cast<float>(gcfg.updraft_zdr_col_min_m));
+
+                    bool col_mod = false;
+                    std::fill(col_dth.begin(), col_dth.end(), 0.0);
+                    std::fill(col_dqv.begin(), col_dqv.end(), 0.0);
+
+                    for (int k = 0; k < nz; ++k) {
+                        const double z_agl = static_cast<double>(h_zs(k, gj, gi)) - h_topo;
+                        if (z_agl < gcfg.updraft_z_agl_min_m) continue;
+
+                        const size_t eid = (static_cast<size_t>(k) * ny + j) * nx + i;
+                        const uint8_t sup_k = std::max(sup_uv_s[eid], sup_ws_s[eid]);
+                        if (sup_k < 1) continue;
+                        const double tap_k = (sup_uv_s[eid] > 0) ? taper_uv_s[eid] : taper_ws_s[eid];
+                        if (tap_k <= 0.0) continue;
+
+                        const bool has_w_s = (w_on_grid && sup_ws_s[eid] >= 1);
+                        const double wa = has_w_s ? w_ana_s[eid] : 0.0;
+                        // Strictly zero downdraft touch
+                        if (has_w_s && wa < 0.0) continue;
+
+                        const float zdbz = e_dbz[eid];
+                        const bool trig_zdr = has_zdr_col_up && (zdbz >= static_cast<float>(gcfg.updraft_zdr_dbz_min));
+                        const bool trig_w   = has_w_s && (wa >= gcfg.updraft_w_min_ms) &&
+                                              (zdbz >= static_cast<float>(gcfg.updraft_dbz_min));
+                        if (!trig_zdr && !trig_w) continue;
+
+                        const double sw_term  = trig_w ? std::max(0.0, wa / 8.0) : 0.0;
+                        const double zdr_term = trig_zdr ? std::max(0.0, static_cast<double>(zdr_col_m) / 2000.0) : 0.0;
+                        const double s_up     = std::max(0.0, std::min(1.0, std::max(sw_term, zdr_term)));
+                        const double f_sup    = tap_k * ((sup_k >= 2) ? 1.0 : 0.5);
+                        const double dtheta   = std::max(0.0, std::min(gcfg.updraft_max_dtheta_k,
+                                                gcfg.updraft_max_dtheta_k * s_up * f_sup));
+
+                        const double pi_a = std::max(0.2, static_cast<double>(h_pibar(k, gj, gi)));
+                        const double p_pa = phys::p0 * std::pow(pi_a, phys::cp / phys::Rd);
+
+                        double thp_m = 0.0, qv_m = 0.0;
+                        for (int e = 0; e < ne; ++e) {
+                            thp_m += static_cast<double>(h_thp(e, k, gj, gi));
+                            qv_m  += static_cast<double>(h_qv(e, k, gj, gi));
+                        }
+                        thp_m *= inv_ne;
+                        qv_m  *= inv_ne;
+
+                        const double T_new_m = (static_cast<double>(h_thbar(k, gj, gi)) + thp_m + dtheta) * pi_a;
+                        const double q_tgt = std::max(0.0, std::min(1.0, gcfg.updraft_rh_target)) *
+                                             calc_qsat_eff(T_new_m, p_pa);
+                        const double dqv = std::max(0.0, q_tgt - qv_m) * f_sup;
+
+                        if (dtheta > 0.0 || dqv > 0.0) {
+                            for (int e = 0; e < ne; ++e) {
+                                h_thp(e, k, gj, gi) += static_cast<Real>(dtheta);
+                                h_qv(e, k, gj, gi)  += static_cast<Real>(dqv);
+                            }
+                            col_dth[k] = dtheta;
+                            col_dqv[k] = dqv;
+                            col_mod = true;
+                            ++st.n_updraft_cells;
+                            st.max_dtheta_applied = std::max(st.max_dtheta_applied, dtheta);
+                        }
+                    }
+
+                    // Incremental local hydrostatic Exner pressure rebalance on ONLY modified updraft columns
+                    if (col_mod) {
+                        any_thermo_changed = true;
+                        any_moisture_changed = true;
+                        if (gcfg.enable_hydrostatic_rebal && nz >= 2) {
+                            col_dpi[nz - 1] = 0.0;
+                            for (int k = nz - 2; k >= 0; --k) {
+                                const double dzm = static_cast<double>(h_zs(k + 1, gj, gi) - h_zs(k, gj, gi));
+                                const double thv0 = static_cast<double>(h_thvb(k, gj, gi));
+                                const double thv1 = static_cast<double>(h_thvb(k + 1, gj, gi));
+                                const double thvm = std::max(100.0, 0.5 * (thv0 + thv1));
+                                const double dthv0 = col_dth[k] * (1.0 + phys::rv_rd_m1 * static_cast<double>(h_qvb(k, gj, gi))) +
+                                                     static_cast<double>(h_thbar(k, gj, gi)) * phys::rv_rd_m1 * col_dqv[k];
+                                const double dthv1 = col_dth[k + 1] * (1.0 + phys::rv_rd_m1 * static_cast<double>(h_qvb(k + 1, gj, gi))) +
+                                                     static_cast<double>(h_thbar(k + 1, gj, gi)) * phys::rv_rd_m1 * col_dqv[k + 1];
+                                const double ddpi_dz = (phys::g / (phys::cp * thvm * thvm)) * 0.5 * (dthv0 + dthv1);
+                                col_dpi[k] = col_dpi[k + 1] - ddpi_dz * dzm;
+                            }
+                            for (int k = 0; k < nz; ++k) {
+                                const Real dp = static_cast<Real>(col_dpi[k]);
+                                for (int e = 0; e < ne; ++e) h_pip(e, k, gj, gi) += dp;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (any_thermo_changed) {
+            Kokkos::deep_copy(state.theta_p, h_thp);
+            Kokkos::deep_copy(state.pi_p, h_pip);
+            bc::fill_scalar_halos(state.theta_p, grid.cfg);
+            bc::fill_scalar_halos(state.pi_p, grid.cfg);
+        }
+        if (any_moisture_changed) {
+            Kokkos::deep_copy(state.qv, h_qv);
+            Kokkos::deep_copy(state.qc, h_qc);
+            Kokkos::deep_copy(state.nc, h_nc);
+            Kokkos::deep_copy(state.qr, h_qr);
+            Kokkos::deep_copy(state.nr, h_nr);
+            Kokkos::deep_copy(state.qi, h_qi);
+            Kokkos::deep_copy(state.qir, h_qir);
+            Kokkos::deep_copy(state.bir, h_bir);
+            Kokkos::deep_copy(state.ni, h_ni);
+            bc::fill_moisture_halos(state, grid.cfg);
+        }
+    }
+
+    if (stats_out) *stats_out = st;
+    return (st.n_uv_cells > 0 || st.n_w_levels > 0 || st.n_wet_cells > 0 ||
+            st.n_updraft_cells > 0 || any_moisture_changed);
+#else
+    (void)path; (void)grid; (void)ref; (void)gcfg; (void)state; (void)helm;
+    return false;
+#endif
+}
+
+// ============================================================================
 // CF-1.10 Ensemble Forecast NetCDF-4 Writer
 // ============================================================================
 ForecastWriter::~ForecastWriter() { close(); }
 
-void ForecastWriter::flush() {
+void ForecastWriter::start_worker_() {
+    stop_worker_();
+    {
+        std::lock_guard<std::mutex> lk(queue_mtx_);
+        writer_stop_ = false;
+        writer_busy_ = false;
+        job_queue_.clear();
+    }
+    writer_thread_ = std::thread(&ForecastWriter::worker_loop_, this);
+}
+
+void ForecastWriter::stop_worker_() {
     if (writer_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(queue_mtx_);
+            writer_stop_ = true;
+        }
+        cv_not_empty_.notify_all();
         writer_thread_.join();
     }
 }
 
+void ForecastWriter::worker_loop_() {
+    while (true) {
+        PendingWriteJob job;
+        {
+            std::unique_lock<std::mutex> lk(queue_mtx_);
+            cv_not_empty_.wait(lk, [&]() { return writer_stop_ || !job_queue_.empty(); });
+            if (writer_stop_ && job_queue_.empty()) break;
+            job = std::move(job_queue_.front());
+            job_queue_.pop_front();
+            writer_busy_ = true;
+        }
+        cv_not_full_.notify_one();
+
+        execute_write_job_(std::move(job));
+
+        {
+            std::lock_guard<std::mutex> lk(queue_mtx_);
+            writer_busy_ = false;
+            if (job_queue_.empty()) {
+                cv_idle_.notify_all();
+            }
+        }
+    }
+}
+
+void ForecastWriter::flush() {
+    if (!writer_thread_.joinable()) return;
+    std::unique_lock<std::mutex> lk(queue_mtx_);
+    cv_idle_.wait(lk, [&]() { return job_queue_.empty() && !writer_busy_; });
+}
+
 void ForecastWriter::close() {
-    flush();
+    stop_worker_();
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
     if (ncid_ >= 0) {
         std::lock_guard<std::recursive_mutex> lk(netcdf_io_mutex());
@@ -2613,13 +4202,22 @@ bool ForecastWriter::create(const std::string& path,
                             const CaseMetadata& meta,
                             const Grid& grid,
                             const State& state,
-                            bool save_members) {
+                            const ForecastWriterOptions& opts) {
     close();
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
     cfg_ = grid.cfg;
-    save_members_ = save_members;
+    members_mode_ = opts.members_mode;
+    active_compress_ = opts.compress;
+    sync_interval_ = std::max(0, opts.sync_interval);
+    max_queue_depth_ = std::max<size_t>(1, opts.max_queue_depth);
     time_step_ = 0;
     async_write_ok_ = true;
+
+    // Reset all optional variable IDs cleanly on re-create
+    v_q2m_spr_ = v_u10m_spr_ = v_v10m_spr_ = -1;
+    v_dbz_pmm_ = v_dbz_med_ = v_precip_pmm_ = -1;
+    v_nmep_dbz40_ = v_nmep_dbz35_ = v_nmep_uh75_ = v_nmep_p10_ = -1;
+    v_mem_t2m_ = v_mem_wspd10m_ = v_mem_dbz_ = v_mem_precip_ = -1;
 
     const int ne = cfg_.n_ens;
     const int ny = cfg_.ny;
@@ -2630,6 +4228,24 @@ bool ForecastWriter::create(const std::string& path,
     if (nc_create(path.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid_) != NC_NOERR) {
         std::cerr << "[ECHO IO] Failed to create forecast file: " << path << "\n";
         return false;
+    }
+
+    // Probe runtime Zstd filter (HDF5 filter ID 32015) availability up front so every variable
+    // uses a consistent codec with graceful fallback to shuffle+deflate=1 when Zstd plugin is absent.
+    if (active_compress_ == ForecastCompression::Zstd) {
+        bool zstd_ok = false;
+#if defined(ECHO_HAS_NETCDF_FILTER_H) && (ECHO_HAS_NETCDF_FILTER_H == 1)
+        if (nc_inq_filter_avail(ncid_, 32015u) == NC_NOERR) {
+            zstd_ok = true;
+        }
+#elif defined(NC_HAS_ZSTD) && (NC_HAS_ZSTD == 1)
+        zstd_ok = true;
+#endif
+        if (!zstd_ok) {
+            std::cerr << "[ECHO IO] Warning: Zstd filter (32015) unavailable at runtime; "
+                      << "falling back to shuffle+deflate=1.\n";
+            active_compress_ = ForecastCompression::Deflate;
+        }
     }
 
     int d_t = -1, d_e = -1, d_y = -1, d_x = -1;
@@ -2657,14 +4273,39 @@ bool ForecastWriter::create(const std::string& path,
     put_text_att(ncid_, v_sst, "units", "K");
 
     static constexpr float FORECAST_FILL_VAL = -999.0f;
-    const size_t cy = static_cast<size_t>(std::max(1, std::min(ny, 512)));
-    const size_t cx = static_cast<size_t>(std::max(1, std::min(nx, 512)));
+    // 1024x1024 float32 chunks (~4 MB) align cleanly with Lustre stripes and cut chunk count 3.5x on 3200x2560
+    const size_t cy = static_cast<size_t>(std::max(1, std::min(ny, 1024)));
+    const size_t cx = static_cast<size_t>(std::max(1, std::min(nx, 1024)));
     const size_t chunk3[3] = {1, cy, cx};
     const size_t chunk4[4] = {1, 1, cy, cx};
+    static constexpr size_t VAR_CHUNK_CACHE_BYTES = 8u * 1024u * 1024u;
+
+    auto apply_var_compression = [&](int vid) {
+        if (active_compress_ == ForecastCompression::None) {
+            return;
+        }
+        if (active_compress_ == ForecastCompression::Zstd) {
+            nc_def_var_deflate(ncid_, vid, /*shuffle=*/1, /*deflate=*/0, /*deflate_level=*/0);
+            int zrc = -1;
+#if defined(NC_HAS_ZSTD) && (NC_HAS_ZSTD == 1) && defined(ECHO_HAS_NETCDF_FILTER_H) && (ECHO_HAS_NETCDF_FILTER_H == 1)
+            zrc = nc_def_var_zstandard(ncid_, vid, /*level=*/1);
+#elif defined(ECHO_HAS_NETCDF_FILTER_H) && (ECHO_HAS_NETCDF_FILTER_H == 1)
+            const unsigned int zstd_lvl = 1u;
+            zrc = nc_def_var_filter(ncid_, vid, 32015u, 1, &zstd_lvl);
+#endif
+            if (zrc == NC_NOERR) return;
+            std::cerr << "[ECHO IO] Warning: Zstd filter failed (rc=" << zrc
+                      << "); falling back to shuffle+deflate=1.\n";
+            active_compress_ = ForecastCompression::Deflate;
+        }
+        nc_def_var_deflate(ncid_, vid, /*shuffle=*/1, /*deflate=*/1, /*deflate_level=*/1);
+    };
+
     auto def3 = [&](const char* name, const char* units, int& vid) {
         nc_def_var(ncid_, name, NC_FLOAT, 3, d3t, &vid);
         nc_def_var_chunking(ncid_, vid, NC_CHUNKED, chunk3);
-        nc_def_var_deflate(ncid_, vid, /*shuffle=*/1, /*deflate=*/1, /*deflate_level=*/1);
+        nc_set_var_chunk_cache(ncid_, vid, VAR_CHUNK_CACHE_BYTES, 521u, 0.75f);
+        apply_var_compression(vid);
         nc_def_var_fill(ncid_, vid, NC_FILL, &FORECAST_FILL_VAL);
         put_text_att(ncid_, vid, "units", units);
     };
@@ -2672,8 +4313,11 @@ bool ForecastWriter::create(const std::string& path,
     def3("t2m_mean", "K", v_t2m_mean_);
     def3("t2m_spread", "K", v_t2m_spr_);
     def3("q2m_mean", "kg kg-1", v_q2m_mean_);
+    def3("q2m_spread", "kg kg-1", v_q2m_spr_);
     def3("u10m_mean", "m s-1", v_u10m_mean_);
+    def3("u10m_spread", "m s-1", v_u10m_spr_);
     def3("v10m_mean", "m s-1", v_v10m_mean_);
+    def3("v10m_spread", "m s-1", v_v10m_spr_);
     def3("wind10m_mean", "m s-1", v_wspd10m_mean_);
     def3("u500_mean", "m s-1", v_u500_mean_);
     def3("v500_mean", "m s-1", v_v500_mean_);
@@ -2684,6 +4328,22 @@ bool ForecastWriter::create(const std::string& path,
     def3("dbz_comp_max", "dBZ", v_dbz_max_);
     def3("dbz_1km_mean", "dBZ", v_dbz_1km_mean_);
     def3("prob_dbz_40", "1", v_prob_dbz40_);
+    if (ne >= 2) {
+        def3("dbz_comp_pmm", "dBZ", v_dbz_pmm_);
+        def3("dbz_comp_med", "dBZ", v_dbz_med_);
+        def3("precip_pmm", "mm", v_precip_pmm_);
+        auto def_nmep = [&](const char* name, int& vid) {
+            def3(name, "1", vid);
+            const double r_km = 40.0;
+            const double s_km = 40.0;
+            nc_put_att_double(ncid_, vid, "nmep_radius_km", NC_DOUBLE, 1, &r_km);
+            nc_put_att_double(ncid_, vid, "nmep_sigma_km", NC_DOUBLE, 1, &s_km);
+        };
+        def_nmep("nmep_dbz_40_40km", v_nmep_dbz40_);
+        def_nmep("nmep_dbz_35_40km", v_nmep_dbz35_);
+        def_nmep("nmep_uh_75_40km", v_nmep_uh75_);
+        def_nmep("nmep_precip_10mm_40km", v_nmep_p10_);
+    }
     def3("uh_2_5_mean", "m2 s-2", v_uh_mean_);
     def3("uh_0_3_mean", "m2 s-2", v_uh03_mean_);
     def3("prob_uh_75", "1", v_prob_uh75_);
@@ -2720,16 +4380,19 @@ bool ForecastWriter::create(const std::string& path,
     def3("prob_precip_10mm", "1", v_prob_p10_);
     def3("snow_swe_mean", "mm", v_snow_mean_);
 
-    if (save_members_) {
+    if (members_mode_ != MembersExportMode::None) {
         auto def4 = [&](const char* name, const char* units, int& vid) {
             nc_def_var(ncid_, name, NC_FLOAT, 4, d4te, &vid);
             nc_def_var_chunking(ncid_, vid, NC_CHUNKED, chunk4);
-            nc_def_var_deflate(ncid_, vid, /*shuffle=*/1, /*deflate=*/1, /*deflate_level=*/1);
+            nc_set_var_chunk_cache(ncid_, vid, VAR_CHUNK_CACHE_BYTES, 521u, 0.75f);
+            apply_var_compression(vid);
             nc_def_var_fill(ncid_, vid, NC_FILL, &FORECAST_FILL_VAL);
             put_text_att(ncid_, vid, "units", units);
         };
-        def4("member_t2m", "K", v_mem_t2m_);
-        def4("member_wind10m", "m s-1", v_mem_wspd10m_);
+        if (members_mode_ == MembersExportMode::All) {
+            def4("member_t2m", "K", v_mem_t2m_);
+            def4("member_wind10m", "m s-1", v_mem_wspd10m_);
+        }
         def4("member_dbz_comp", "dBZ", v_mem_dbz_);
         def4("member_precip_total", "mm", v_mem_precip_);
     }
@@ -2738,6 +4401,7 @@ bool ForecastWriter::create(const std::string& path,
     put_text_att(ncid_, NC_GLOBAL, "title", "ECHO Ensemble Non-Hydrostatic Forecast");
     put_text_att(ncid_, NC_GLOBAL, "valid_time_init_utc", meta.valid_time_utc);
     put_text_att(ncid_, NC_GLOBAL, "source_model", meta.source_model);
+    put_text_att(ncid_, NC_GLOBAL, "compression", to_string(active_compress_));
     nc_put_att_double(ncid_, NC_GLOBAL, "dx", NC_DOUBLE, 1, &cfg_.dx);
     nc_put_att_double(ncid_, NC_GLOBAL, "dy", NC_DOUBLE, 1, &cfg_.dy);
     nc_put_att_double(ncid_, NC_GLOBAL, "ref_lat", NC_DOUBLE, 1, &cfg_.ref_lat);
@@ -2787,11 +4451,21 @@ bool ForecastWriter::create(const std::string& path,
     tmp_mean_       = View2D<Real>("fw.mean", cfg_.ny_tot(), cfg_.nx_tot());
     tmp_spread_     = View2D<Real>("fw.spread", cfg_.ny_tot(), cfg_.nx_tot());
     tmp_prob_       = View2D<Real>("fw.prob", cfg_.ny_tot(), cfg_.nx_tot());
+    if (cfg_.enable_map_factors) {
+        tmp_u_hold_ = View2D<Real>("fw.u_hold", cfg_.ny_tot(), cfg_.nx_tot());
+    }
     tmp_wspd_       = View3D<Real>("fw.wspd", ne, cfg_.ny_tot(), cfg_.nx_tot());
     tmp_precip_tot_ = View3D<Real>("fw.ptot", ne, cfg_.ny_tot(), cfg_.nx_tot());
+    stage_d2d_      = StageDev2D("fw.stage_d2d", ny, nx);
+    stage_d2d_b_    = StageDev2D("fw.stage_d2d_b", ny, nx);
+    if constexpr (!std::is_same_v<MemSpace, StageHostMemSpace>) {
+        stage_h2d_  = StageHost2D("fw.stage_h2d", ny, nx);
+    }
+
+    start_worker_();
     return true;
 #else
-    (void)path; (void)meta; (void)grid; (void)state; (void)save_members;
+    (void)path; (void)meta; (void)grid; (void)state; (void)opts;
     return false;
 #endif
 }
@@ -2807,6 +4481,7 @@ bool ForecastWriter::append_step(double sim_time_s,
     const int ny = cfg_.ny;
     const int nx = cfg_.nx;
     const int ng = cfg_.ng;
+    const size_t n2 = static_cast<size_t>(ny) * static_cast<size_t>(nx);
 
     ensemble::compute_convective_diagnostics(grid, ref, state, diag);
 
@@ -2827,31 +4502,32 @@ bool ForecastWriter::append_step(double sim_time_s,
             ptot(e, j, i) = pr(e, j, i) + pi(e, j, i);
         });
 
-    struct PendingWriteJob {
-        size_t t_idx = 0;
-        double sim_time_s = 0.0;
-        int ne = 0, ny = 0, nx = 0;
-        std::vector<std::pair<int, std::vector<float>>> fields2d;
-        std::vector<std::pair<int, std::vector<float>>> fields3d;
-    };
     PendingWriteJob job;
     job.t_idx = static_cast<size_t>(time_step_);
     job.sim_time_s = sim_time_s;
     job.ne = ne;
     job.ny = ny;
     job.nx = nx;
-    job.fields2d.reserve(50);
+    job.dx_m = static_cast<float>(cfg_.dx);
+    job.dy_m = static_cast<float>(cfg_.dy);
+    job.fields2d.reserve(64);
 
     static constexpr float FORECAST_FILL_VAL = -999.0f;
+    auto download_stage_f32 = [&](const StageDev2D& dev_buf, float* dst) {
+        if constexpr (std::is_same_v<MemSpace, StageHostMemSpace>) {
+            Kokkos::fence();
+            std::memcpy(dst, dev_buf.data(), n2 * sizeof(float));
+        } else {
+            Kokkos::deep_copy(stage_h2d_, dev_buf);
+            std::memcpy(dst, stage_h2d_.data(), n2 * sizeof(float));
+        }
+    };
+
     auto stage2d = [&](int vid, const View2D<Real>& v2) {
         if (vid < 0) return;
-        auto hv = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, v2);
-        std::vector<float> b2(static_cast<size_t>(ny) * nx);
-        for (int j = 0; j < ny; ++j)
-            for (int i = 0; i < nx; ++i) {
-                float val = static_cast<float>(hv(j + ng, i + ng));
-                b2[static_cast<size_t>(j) * nx + i] = std::isfinite(val) ? val : FORECAST_FILL_VAL;
-            }
+        pack_interior_2d_f32(v2, ng, ny, nx, FORECAST_FILL_VAL, stage_d2d_);
+        std::vector<float> b2(n2);
+        download_stage_f32(stage_d2d_, b2.data());
         job.fields2d.emplace_back(vid, std::move(b2));
     };
 
@@ -2863,60 +4539,38 @@ bool ForecastWriter::append_step(double sim_time_s,
     };
 
     stats_and_write(state.sfc.t2m,      Real(273.15), v_t2m_mean_, v_t2m_spr_, -1);
-    stats_and_write(state.sfc.q2m,      Real(0.01),   v_q2m_mean_, -1, -1);
+    stats_and_write(state.sfc.q2m,      Real(0.01),   v_q2m_mean_, v_q2m_spr_, -1);
     if (cfg_.enable_map_factors) {
-        // Rotate ensemble-mean 10m winds back from LCC grid-relative to CF-1.10 Earth-relative (East/North)
+        // Rotate ensemble-mean 10m winds on GPU from LCC grid-relative to CF-1.10 Earth-relative (East/North)
         ensemble::compute_ensemble_stats(cfg_, state.sfc.u10m, Real(0.0), tmp_mean_, tmp_spread_, tmp_prob_);
-        auto h_um = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, tmp_mean_);
+        stage2d(v_u10m_spr_, tmp_spread_);
+        Kokkos::deep_copy(tmp_u_hold_, tmp_mean_);
         ensemble::compute_ensemble_stats(cfg_, state.sfc.v10m, Real(0.0), tmp_mean_, tmp_spread_, tmp_prob_);
-        auto h_vm = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, tmp_mean_);
-        auto h_lo = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, grid.lon);
-        std::vector<float> bu_e(static_cast<size_t>(ny) * nx);
-        std::vector<float> bv_e(static_cast<size_t>(ny) * nx);
-        for (int j = 0; j < ny; ++j) {
-            for (int i = 0; i < nx; ++i) {
-                Real ue = Real(0.0), vn = Real(0.0);
-                grid.proj.grid_to_earth_wind(h_um(j + ng, i + ng), h_vm(j + ng, i + ng),
-                                             static_cast<double>(h_lo(j + ng, i + ng)), ue, vn);
-                size_t idx2 = static_cast<size_t>(j) * nx + i;
-                float fu = static_cast<float>(ue);
-                float fv = static_cast<float>(vn);
-                bu_e[idx2] = std::isfinite(fu) ? fu : FORECAST_FILL_VAL;
-                bv_e[idx2] = std::isfinite(fv) ? fv : FORECAST_FILL_VAL;
-            }
-        }
+        stage2d(v_v10m_spr_, tmp_spread_);
+        rotate_lcc_winds_to_earth_2d_f32(tmp_u_hold_, tmp_mean_, grid.lon, grid.proj,
+                                         ng, ny, nx, /*check_fill_sentinel=*/false,
+                                         FORECAST_FILL_VAL, stage_d2d_, stage_d2d_b_);
+        std::vector<float> bu_e(n2), bv_e(n2);
+        download_stage_f32(stage_d2d_, bu_e.data());
+        download_stage_f32(stage_d2d_b_, bv_e.data());
         job.fields2d.emplace_back(v_u10m_mean_, std::move(bu_e));
         job.fields2d.emplace_back(v_v10m_mean_, std::move(bv_e));
     } else {
-        stats_and_write(state.sfc.u10m, Real(0.0), v_u10m_mean_, -1, -1);
-        stats_and_write(state.sfc.v10m, Real(0.0), v_v10m_mean_, -1, -1);
+        stats_and_write(state.sfc.u10m, Real(0.0), v_u10m_mean_, v_u10m_spr_, -1);
+        stats_and_write(state.sfc.v10m, Real(0.0), v_v10m_mean_, v_v10m_spr_, -1);
     }
     stats_and_write(tmp_wspd_,          Real(15.0),   v_wspd10m_mean_, -1, -1);
-    // 500 hPa jet ensemble-mean wind (explicitly -999.0f wherever p_sfc < 500 hPa; rotated to Earth-relative under LCC)
+    // 500 hPa jet ensemble-mean wind (explicitly -999.0f wherever p_sfc < 500 hPa; rotated on GPU under LCC)
     if (v_u500_mean_ >= 0 && v_v500_mean_ >= 0 &&
         diag.u500_mean.extent_int(0) >= ng + ny && diag.u500_mean.extent_int(1) >= ng + nx &&
         diag.v500_mean.extent_int(0) >= ng + ny && diag.v500_mean.extent_int(1) >= ng + nx) {
         if (cfg_.enable_map_factors) {
-            auto h_u5 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, diag.u500_mean);
-            auto h_v5 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, diag.v500_mean);
-            auto h_lo = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, grid.lon);
-            std::vector<float> bu5(static_cast<size_t>(ny) * nx, FORECAST_FILL_VAL);
-            std::vector<float> bv5(static_cast<size_t>(ny) * nx, FORECAST_FILL_VAL);
-            for (int j = 0; j < ny; ++j) {
-                for (int i = 0; i < nx; ++i) {
-                    float ug = static_cast<float>(h_u5(j + ng, i + ng));
-                    float vg = static_cast<float>(h_v5(j + ng, i + ng));
-                    if (!std::isfinite(ug) || !std::isfinite(vg) || ug <= -900.0f || vg <= -900.0f) continue;
-                    Real ue = Real(0.0), vn = Real(0.0);
-                    grid.proj.grid_to_earth_wind(static_cast<Real>(ug), static_cast<Real>(vg),
-                                                 static_cast<double>(h_lo(j + ng, i + ng)), ue, vn);
-                    size_t idx2 = static_cast<size_t>(j) * nx + i;
-                    float fu = static_cast<float>(ue);
-                    float fv = static_cast<float>(vn);
-                    bu5[idx2] = std::isfinite(fu) ? fu : FORECAST_FILL_VAL;
-                    bv5[idx2] = std::isfinite(fv) ? fv : FORECAST_FILL_VAL;
-                }
-            }
+            rotate_lcc_winds_to_earth_2d_f32(diag.u500_mean, diag.v500_mean, grid.lon, grid.proj,
+                                             ng, ny, nx, /*check_fill_sentinel=*/true,
+                                             FORECAST_FILL_VAL, stage_d2d_, stage_d2d_b_);
+            std::vector<float> bu5(n2), bv5(n2);
+            download_stage_f32(stage_d2d_, bu5.data());
+            download_stage_f32(stage_d2d_b_, bv5.data());
             job.fields2d.emplace_back(v_u500_mean_, std::move(bu5));
             job.fields2d.emplace_back(v_v500_mean_, std::move(bv5));
         } else {
@@ -2988,143 +4642,210 @@ bool ForecastWriter::append_step(double sim_time_s,
     stage2d(v_ptype_mode_, pt_mode);
     stage2d(v_prob_fzra_, p_fzra);
 
-    if (save_members_) {
-        job.fields3d.reserve(4);
-        auto stage_mem = [&](int vid, const View3D<Real>& f3) {
-            if (vid < 0) return;
-            auto hv = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, f3);
-            std::vector<float> b3(static_cast<size_t>(ne) * ny * nx);
-            for (int e = 0; e < ne; ++e)
-                for (int j = 0; j < ny; ++j)
-                    for (int i = 0; i < nx; ++i) {
-                        float val = static_cast<float>(hv(e, j + ng, i + ng));
-                        b3[(static_cast<size_t>(e) * ny + j) * nx + i] = std::isfinite(val) ? val : FORECAST_FILL_VAL;
-                    }
-            job.fields3d.emplace_back(vid, std::move(b3));
-        };
-        stage_mem(v_mem_t2m_, state.sfc.t2m);
-        stage_mem(v_mem_wspd10m_, tmp_wspd_);
-        stage_mem(v_mem_dbz_, diag.dbz_comp);
-        stage_mem(v_mem_precip_, tmp_precip_tot_);
+    auto copy_3d_interior = [&](const View3D<Real>& f3, float nonfinite_val) -> std::vector<float> {
+        std::vector<float> b3(static_cast<size_t>(ne) * n2);
+        for (int e = 0; e < ne; ++e) {
+            pack_interior_3d_slice_f32(f3, e, ng, ny, nx, nonfinite_val, stage_d2d_);
+            download_stage_f32(stage_d2d_, b3.data() + static_cast<size_t>(e) * n2);
+        }
+        return b3;
+    };
+
+    const bool need_ens_prod = (ne >= 2);
+    const bool want_mem_dbz  = (v_mem_dbz_ >= 0);
+    const bool want_mem_prp  = (v_mem_precip_ >= 0);
+    if (need_ens_prod || want_mem_dbz) {
+        job.mem_dbz = copy_3d_interior(diag.dbz_comp, -30.0f);
+        job.write_mem_dbz = want_mem_dbz;
+    }
+    if (need_ens_prod || want_mem_prp) {
+        job.mem_precip = copy_3d_interior(tmp_precip_tot_, 0.0f);
+        job.write_mem_precip = want_mem_prp;
+    }
+    if (need_ens_prod) {
+        job.mem_uh25 = copy_3d_interior(diag.uh_2_5, 0.0f);
+    }
+    if (members_mode_ == MembersExportMode::All) {
+        job.fields3d.reserve(2);
+        if (v_mem_t2m_ >= 0)     job.fields3d.emplace_back(v_mem_t2m_, copy_3d_interior(state.sfc.t2m, FORECAST_FILL_VAL));
+        if (v_mem_wspd10m_ >= 0) job.fields3d.emplace_back(v_mem_wspd10m_, copy_3d_interior(tmp_wspd_, FORECAST_FILL_VAL));
     }
 
-    // Join any prior background write so only one thread ever touches ncid_, then overlap NetCDF-4 I/O with GPU
-    flush();
-    const bool prev_ok = async_write_ok_;
-    async_write_ok_ = true;
-    const int ncid = ncid_;
-    const int v_time = v_time_;
-    writer_thread_ = std::thread([this, ncid, v_time, j = std::move(job)]() {
-        bool ok = true;
-        {
-            std::lock_guard<std::recursive_mutex> lk(netcdf_io_mutex());
-            ok = (nc_put_var1_double(ncid, v_time, &j.t_idx, &j.sim_time_s) == NC_NOERR);
-            const size_t s3[3] = {j.t_idx, 0, 0};
-            const size_t c3[3] = {1, static_cast<size_t>(j.ny), static_cast<size_t>(j.nx)};
-            for (const auto& f : j.fields2d) {
-                if (nc_put_vara_float(ncid, f.first, s3, c3, f.second.data()) != NC_NOERR) ok = false;
-            }
-            const size_t s4[4] = {j.t_idx, 0, 0, 0};
-            const size_t c4[4] = {1, static_cast<size_t>(j.ne), static_cast<size_t>(j.ny), static_cast<size_t>(j.nx)};
-            for (const auto& f : j.fields3d) {
-                if (nc_put_vara_float(ncid, f.first, s4, c4, f.second.data()) != NC_NOERR) ok = false;
-            }
-            if (nc_sync(ncid) != NC_NOERR) ok = false;
-        }
-
-        // Optional zero-HDF5-lock live binary frame stream ($ECHO_STREAM_DIR/f{HHH}.bin or f{HHH}m{MM}.bin)
-        if (!stream_dir_.empty() && stream_stride_ > 0) {
-            const int st   = stream_stride_;
-            const int ny_s = j.ny / st;
-            const int nx_s = j.nx / st;
-            if (ny_s > 0 && nx_s > 0) {
-                const size_t n_s = static_cast<size_t>(ny_s) * nx_s;
-                auto find_buf = [&](int vid) -> const std::vector<float>* {
-                    if (vid < 0) return nullptr;
-                    for (const auto& f : j.fields2d) {
-                        if (f.first == vid) return &f.second;
-                    }
-                    return nullptr;
-                };
-                const std::vector<float>* src[7] = {
-                    find_buf(v_dbz_mean_),    find_buf(v_precip_mean_), find_buf(v_t2m_mean_),
-                    find_buf(v_q2m_mean_),    find_buf(v_wspd10m_mean_), find_buf(v_u500_mean_),
-                    find_buf(v_v500_mean_)
-                };
-                std::vector<float> slab(n_s);
-                const int total_min = std::max(0, static_cast<int>(std::lround(j.sim_time_s / 60.0)));
-                const int hour_idx  = total_min / 60;
-                const int min_rem   = total_min % 60;
-                char fname[32];
-                if (min_rem == 0) {
-                    std::snprintf(fname, sizeof(fname), "f%03d.bin", hour_idx);
-                } else {
-                    std::snprintf(fname, sizeof(fname), "f%03dm%02d.bin", hour_idx, min_rem);
-                }
-                const std::string final_path = stream_dir_ + "/" + fname;
-                const std::string tmp_path   = final_path + ".tmp";
-                std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-                if (ofs.is_open()) {
-                    const int32_t hdr[6] = {0x45434853, 1, ny_s, nx_s, 8, hour_idx};
-                    const float lead_sec = static_cast<float>(j.sim_time_s);
-                    ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
-                    ofs.write(reinterpret_cast<const char*>(&lead_sec), sizeof(lead_sec));
-                    for (int f = 0; f < 7; ++f) {
-                        if (src[f] == nullptr || src[f]->size() < static_cast<size_t>(j.ny) * j.nx) {
-                            std::fill(slab.begin(), slab.end(), -999.0f);
-                        } else if (f == 0 || f == 1) {
-                            // Max-pool dbz_comp & precip_total so sharp bands survive downsampling
-                            const auto& b = *src[f];
-                            for (int js = 0; js < ny_s; ++js) {
-                                for (int is = 0; is < nx_s; ++is) {
-                                    float best = -999.0f;
-                                    bool any_valid = false;
-                                    for (int dj = 0; dj < st; ++dj) {
-                                        const size_t row = static_cast<size_t>(js * st + dj) * j.nx + is * st;
-                                        for (int di = 0; di < st; ++di) {
-                                            float v = b[row + di];
-                                            if (std::isfinite(v) && v > -900.0f) {
-                                                if (!any_valid || v > best) { best = v; any_valid = true; }
-                                            }
-                                        }
-                                    }
-                                    slab[static_cast<size_t>(js) * nx_s + is] = any_valid ? best : -999.0f;
-                                }
-                            }
-                        } else {
-                            const auto& b = *src[f];
-                            for (int js = 0; js < ny_s; ++js) {
-                                const size_t row = static_cast<size_t>(js * st) * j.nx;
-                                for (int is = 0; is < nx_s; ++is) {
-                                    float v = b[row + is * st];
-                                    slab[static_cast<size_t>(js) * nx_s + is] = std::isfinite(v) ? v : -999.0f;
-                                }
-                            }
-                        }
-                        ofs.write(reinterpret_cast<const char*>(slab.data()), static_cast<std::streamsize>(n_s * sizeof(float)));
-                    }
-                    if (stream_htopo_.size() == n_s) {
-                        ofs.write(reinterpret_cast<const char*>(stream_htopo_.data()), static_cast<std::streamsize>(n_s * sizeof(float)));
-                    } else {
-                        std::fill(slab.begin(), slab.end(), -999.0f);
-                        ofs.write(reinterpret_cast<const char*>(slab.data()), static_cast<std::streamsize>(n_s * sizeof(float)));
-                    }
-                    ofs.flush();
-                    ofs.close();
-                    if (ofs.good()) {
-                        std::rename(tmp_path.c_str(), final_path.c_str());
-                    }
-                }
-            }
-        }
-        async_write_ok_ = ok;
-    });
+    // Enqueue into persistent background worker (bounded queue depth absorbs Lustre jitter
+    // with zero GPU stall while capping peak host staging RAM)
+    {
+        std::unique_lock<std::mutex> lk(queue_mtx_);
+        cv_not_full_.wait(lk, [&]() { return job_queue_.size() < max_queue_depth_ || writer_stop_; });
+        job_queue_.push_back(std::move(job));
+    }
+    cv_not_empty_.notify_one();
 
     ++time_step_;
-    return prev_ok;
+    return async_write_ok_.load();
 #else
     (void)sim_time_s; (void)grid; (void)ref; (void)state; (void)diag;
     return false;
+#endif
+}
+
+void ForecastWriter::execute_write_job_(PendingWriteJob&& j) {
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+    // Compute PMM, Median & 40 km NMEP off-GPU & outside NetCDF lock
+    const size_t n2 = static_cast<size_t>(j.ny) * static_cast<size_t>(j.nx);
+    if (j.ne >= 2 && n2 > 0) {
+        if ((v_dbz_pmm_ >= 0 || v_dbz_med_ >= 0) && j.mem_dbz.size() == static_cast<size_t>(j.ne) * n2) {
+            std::vector<float> b_pmm(n2), b_med(n2);
+            ens_prod::compute_dbz_pmm_and_median(
+                j.mem_dbz.data(), j.ne, j.ny, j.nx,
+                (v_dbz_pmm_ >= 0) ? b_pmm.data() : nullptr,
+                (v_dbz_med_ >= 0) ? b_med.data() : nullptr);
+            if (v_dbz_pmm_ >= 0) j.fields2d.emplace_back(v_dbz_pmm_, std::move(b_pmm));
+            if (v_dbz_med_ >= 0) j.fields2d.emplace_back(v_dbz_med_, std::move(b_med));
+        }
+        if (v_precip_pmm_ >= 0 && j.mem_precip.size() == static_cast<size_t>(j.ne) * n2) {
+            std::vector<float> b_prp(n2);
+            ens_prod::compute_precip_pmm(j.mem_precip.data(), j.ne, j.ny, j.nx, b_prp.data());
+            j.fields2d.emplace_back(v_precip_pmm_, std::move(b_prp));
+        }
+        if (v_nmep_dbz40_ >= 0 && j.mem_dbz.size() == static_cast<size_t>(j.ne) * n2) {
+            std::vector<float> b_n40(n2);
+            ens_prod::compute_nmep_40km(j.mem_dbz.data(), j.ne, j.ny, j.nx, 40.0f,
+                                        j.dx_m, j.dy_m, b_n40.data(), 40.0f, 40.0f);
+            j.fields2d.emplace_back(v_nmep_dbz40_, std::move(b_n40));
+        }
+        if (v_nmep_dbz35_ >= 0 && j.mem_dbz.size() == static_cast<size_t>(j.ne) * n2) {
+            std::vector<float> b_n35(n2);
+            ens_prod::compute_nmep_40km(j.mem_dbz.data(), j.ne, j.ny, j.nx, 35.0f,
+                                        j.dx_m, j.dy_m, b_n35.data(), 40.0f, 40.0f);
+            j.fields2d.emplace_back(v_nmep_dbz35_, std::move(b_n35));
+        }
+        if (v_nmep_uh75_ >= 0 && j.mem_uh25.size() == static_cast<size_t>(j.ne) * n2) {
+            std::vector<float> b_nuh(n2);
+            ens_prod::compute_nmep_40km(j.mem_uh25.data(), j.ne, j.ny, j.nx, 75.0f,
+                                        j.dx_m, j.dy_m, b_nuh.data(), 40.0f, 40.0f);
+            j.fields2d.emplace_back(v_nmep_uh75_, std::move(b_nuh));
+        }
+        if (v_nmep_p10_ >= 0 && j.mem_precip.size() == static_cast<size_t>(j.ne) * n2) {
+            std::vector<float> b_np10(n2);
+            ens_prod::compute_nmep_40km(j.mem_precip.data(), j.ne, j.ny, j.nx, 10.0f,
+                                        j.dx_m, j.dy_m, b_np10.data(), 40.0f, 40.0f);
+            j.fields2d.emplace_back(v_nmep_p10_, std::move(b_np10));
+        }
+    }
+
+    bool ok = true;
+    {
+        std::lock_guard<std::recursive_mutex> lk(netcdf_io_mutex());
+        ok = (nc_put_var1_double(ncid_, v_time_, &j.t_idx, &j.sim_time_s) == NC_NOERR);
+        const size_t s3[3] = {j.t_idx, 0, 0};
+        const size_t c3[3] = {1, static_cast<size_t>(j.ny), static_cast<size_t>(j.nx)};
+        for (const auto& f : j.fields2d) {
+            if (nc_put_vara_float(ncid_, f.first, s3, c3, f.second.data()) != NC_NOERR) ok = false;
+        }
+        const size_t s4[4] = {j.t_idx, 0, 0, 0};
+        const size_t c4[4] = {1, static_cast<size_t>(j.ne), static_cast<size_t>(j.ny), static_cast<size_t>(j.nx)};
+        for (const auto& f : j.fields3d) {
+            if (nc_put_vara_float(ncid_, f.first, s4, c4, f.second.data()) != NC_NOERR) ok = false;
+        }
+        if (j.write_mem_dbz && v_mem_dbz_ >= 0 && !j.mem_dbz.empty()) {
+            if (nc_put_vara_float(ncid_, v_mem_dbz_, s4, c4, j.mem_dbz.data()) != NC_NOERR) ok = false;
+        }
+        if (j.write_mem_precip && v_mem_precip_ >= 0 && !j.mem_precip.empty()) {
+            if (nc_put_vara_float(ncid_, v_mem_precip_, s4, c4, j.mem_precip.data()) != NC_NOERR) ok = false;
+        }
+        if (sync_interval_ > 0 && ((j.t_idx + 1) % static_cast<size_t>(sync_interval_) == 0)) {
+            if (nc_sync(ncid_) != NC_NOERR) ok = false;
+        }
+    }
+
+    // Optional zero-HDF5-lock live binary frame stream ($ECHO_STREAM_DIR/f{HHH}.bin or f{HHH}m{MM}.bin)
+    if (!stream_dir_.empty() && stream_stride_ > 0) {
+        const int st   = stream_stride_;
+        const int ny_s = j.ny / st;
+        const int nx_s = j.nx / st;
+        if (ny_s > 0 && nx_s > 0) {
+            const size_t n_s = static_cast<size_t>(ny_s) * nx_s;
+            auto find_buf = [&](int vid) -> const std::vector<float>* {
+                if (vid < 0) return nullptr;
+                for (const auto& f : j.fields2d) {
+                    if (f.first == vid) return &f.second;
+                }
+                return nullptr;
+            };
+            const std::vector<float>* src[7] = {
+                find_buf(v_dbz_mean_),    find_buf(v_precip_mean_), find_buf(v_t2m_mean_),
+                find_buf(v_q2m_mean_),    find_buf(v_wspd10m_mean_), find_buf(v_u500_mean_),
+                find_buf(v_v500_mean_)
+            };
+            std::vector<float> slab(n_s);
+            const int total_min = std::max(0, static_cast<int>(std::lround(j.sim_time_s / 60.0)));
+            const int hour_idx  = total_min / 60;
+            const int min_rem   = total_min % 60;
+            char fname[32];
+            if (min_rem == 0) {
+                std::snprintf(fname, sizeof(fname), "f%03d.bin", hour_idx);
+            } else {
+                std::snprintf(fname, sizeof(fname), "f%03dm%02d.bin", hour_idx, min_rem);
+            }
+            const std::string final_path = stream_dir_ + "/" + fname;
+            const std::string tmp_path   = final_path + ".tmp";
+            std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+            if (ofs.is_open()) {
+                const int32_t hdr[6] = {0x45434853, 1, ny_s, nx_s, 8, hour_idx};
+                const float lead_sec = static_cast<float>(j.sim_time_s);
+                ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+                ofs.write(reinterpret_cast<const char*>(&lead_sec), sizeof(lead_sec));
+                for (int f = 0; f < 7; ++f) {
+                    if (src[f] == nullptr || src[f]->size() < static_cast<size_t>(j.ny) * j.nx) {
+                        std::fill(slab.begin(), slab.end(), -999.0f);
+                    } else if (f == 0 || f == 1) {
+                        // Max-pool dbz_comp & precip_total so sharp bands survive downsampling
+                        const auto& b = *src[f];
+                        for (int js = 0; js < ny_s; ++js) {
+                            for (int is = 0; is < nx_s; ++is) {
+                                float best = -999.0f;
+                                bool any_valid = false;
+                                for (int dj = 0; dj < st; ++dj) {
+                                    const size_t row = static_cast<size_t>(js * st + dj) * j.nx + is * st;
+                                    for (int di = 0; di < st; ++di) {
+                                        float v = b[row + di];
+                                        if (std::isfinite(v) && v > -900.0f) {
+                                            if (!any_valid || v > best) { best = v; any_valid = true; }
+                                        }
+                                    }
+                                }
+                                slab[static_cast<size_t>(js) * nx_s + is] = any_valid ? best : -999.0f;
+                            }
+                        }
+                    } else {
+                        const auto& b = *src[f];
+                        for (int js = 0; js < ny_s; ++js) {
+                            const size_t row = static_cast<size_t>(js * st) * j.nx;
+                            for (int is = 0; is < nx_s; ++is) {
+                                float v = b[row + is * st];
+                                slab[static_cast<size_t>(js) * nx_s + is] = std::isfinite(v) ? v : -999.0f;
+                            }
+                        }
+                    }
+                    ofs.write(reinterpret_cast<const char*>(slab.data()), static_cast<std::streamsize>(n_s * sizeof(float)));
+                }
+                if (stream_htopo_.size() == n_s) {
+                    ofs.write(reinterpret_cast<const char*>(stream_htopo_.data()), static_cast<std::streamsize>(n_s * sizeof(float)));
+                } else {
+                    std::fill(slab.begin(), slab.end(), -999.0f);
+                    ofs.write(reinterpret_cast<const char*>(slab.data()), static_cast<std::streamsize>(n_s * sizeof(float)));
+                }
+                ofs.flush();
+                ofs.close();
+                if (ofs.good()) {
+                    std::rename(tmp_path.c_str(), final_path.c_str());
+                }
+            }
+        }
+    }
+    if (!ok) async_write_ok_.store(false);
+#else
+    (void)j;
 #endif
 }
 

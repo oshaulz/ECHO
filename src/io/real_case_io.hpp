@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/config.hpp"
 #include "core/grid.hpp"
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
@@ -8,10 +9,18 @@
 #include "ensemble/letkf.hpp"
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
+
+namespace echo::gale {
+class Gale3DHelmholtz;
+}  // namespace echo::gale
 
 namespace echo::io {
 
@@ -26,7 +35,7 @@ struct CaseMetadata {
 };
 
 // Backend-agnostic configuration for assimilating fused 3D/4D multi-radar analyses
-// (supports CF-1.10 NetCDF-4 output from CMRA, PyDDA, SAMURAI, FRACTL, or radar mosaics).
+// (supports CF-1.10 NetCDF-4 multi-radar 4D analyses from PyDDA, SAMURAI, FRACTL, or radar mosaics).
 struct FusedRadarConfig {
     int horiz_stride = 8;            // Thinning stride in radar grid x/y (~16 km superobs)
     int vert_stride = 2;             // Thinning stride in radar vertical z
@@ -39,7 +48,62 @@ struct FusedRadarConfig {
     bool assimilate_uv    = true;
     bool assimilate_w     = true;
     bool assimilate_dbz   = true;
-    double nudge_weight   = 0.25;    // Gentle spin-up weight in [0, 1] for apply_fused_radar_nudging
+    double nudge_weight   = 0.25;    // Spin-up weight in [0, 1] for apply_fused_radar_nudging
+    double clear_air_z_min_m = 600.0; // Min AGL height [m] for confirmed clear-air qv cap
+    double clear_air_qv_cap_rh = 0.85; // Max mixed-phase RH in confirmed clear-air columns aloft
+};
+
+// Configuration for Gridded DA (4D multi-radar wind + dual-pol P3 hydrometeor assimilation,
+// updraft-core thermodynamic balance, and SLEVE Helmholtz continuity projection).
+struct GriddedDAConfig {
+    // Support-class blending weights in [0, 1]
+    double w_uv_2plus             = 0.75;   // Horizontal wind weight where support_class >= 2
+    double w_uv_1dir              = 0.08;   // Horizontal wind weight where support_class == 1
+    double w_w_2plus              = 0.0;    // Vertical velocity weight where support_class >= 2 (0 = Helmholtz-native w)
+    double w_w_1dir               = 0.0;    // Vertical velocity weight where support_class == 1 (0 = off by default)
+    double min_dbz                = 18.0;   // Minimum reflectivity [dBZ] for dual-pol P3 nudging
+    double p3_nudge_weight        = 0.65;   // Dual-pol P3 hydrometeor/moisture blending weight
+    double clear_air_z_min_m      = 1500.0; // Min AGL height [m] for confirmed clear-air qv cap (zero PBL touch)
+    double clear_air_qv_cap_rh    = 0.85;   // Max mixed-phase RH in confirmed clear-air columns aloft
+
+    // Gross-error innovation caps (shock protection)
+    double max_duv_ms             = 25.0;   // Cap |du|, |dv| [m/s]
+    double max_dw_ms              = 18.0;   // Cap |dw| [m/s]
+
+    // Support-footprint boundary taper (cells inside support > 0 adjacent to support == 0)
+    int    edge_taper_cells       = 3;      // Smooth 2-3 cell cosine ramp from 0 at edge to 1 inside
+
+    // Updraft-core thermodynamic balance (strictly aloft inside radar-supported updraft cores)
+    bool   enable_updraft_balance = true;
+    double updraft_w_min_ms       = 1.5;    // Minimum analyzed vertical velocity [m/s] (with dBZ >= updraft_dbz_min)
+    double updraft_dbz_min        = 20.0;   // Minimum reflectivity [dBZ] paired with w_ana >= updraft_w_min_ms
+    double updraft_zdr_dbz_min    = 25.0;   // Minimum reflectivity [dBZ] paired with zdr_col_depth >= threshold
+    double updraft_zdr_col_min_m  = 500.0;  // Minimum 2D ZDR column depth [m] corroborating updraft
+    double updraft_z_agl_min_m    = 800.0;  // Strictly aloft [m AGL] (zero PBL/surface contamination)
+    double updraft_rh_target      = 0.98;   // Target mixed-phase RH inside updraft core
+    double updraft_max_dtheta_k   = 1.2;    // Maximum gentle warm buoyancy increment [K]
+
+    // SLEVE Helmholtz continuity projection & incremental hydrostatic pressure balance
+    bool   enable_helmholtz_project = true;
+    double projection_dt_s          = 60.0; // Projection timescale [s] for Sturm-Liouville solve
+    bool   enable_hydrostatic_rebal = true; // Incremental hydrostatic pi_p balance on modified columns
+};
+
+// Diagnostics returned by apply_gridded_radar_da
+struct GriddedDAStats {
+    size_t n_uv_cells         = 0;   // ECHO interior scalar cells with non-zero (u, v) support weight
+    size_t n_w_levels         = 0;   // ECHO interior w half-levels with non-zero w support weight
+    size_t n_sup2_cells       = 0;   // ECHO cells with multi-radar support (support_class >= 2)
+    size_t n_sup1_cells       = 0;   // ECHO cells with single-direction support (support_class == 1)
+    size_t n_updraft_cells    = 0;   // ECHO cells receiving updraft-core saturation/buoyancy balance
+    size_t n_wet_cells        = 0;   // ECHO cells receiving dual-pol P3 hydrometeor nudging
+    double max_duv_applied    = 0.0; // Max |du| or |dv| applied [m/s] (before Helmholtz projection)
+    double max_dw_applied     = 0.0; // Max |dw| applied [m/s] (before Helmholtz projection)
+    double max_dtheta_applied = 0.0; // Max updraft theta_p increment [K]
+    double div_norm_before    = 0.0; // Weak continuity divergence norm before Helmholtz projection
+    double div_norm_after     = 0.0; // Weak continuity divergence norm after Helmholtz projection
+    double max_helm_rel_res   = 0.0; // Max relative residual from Sturm-Liouville Helmholtz solve
+    double max_slip_err       = 0.0; // Max terrain-slip residual |w_0 - m u_h . grad h|
 };
 
 // Load echo_init.nc -> builds Grid (with SLEVE terrain), ReferenceState, and initial State
@@ -126,7 +190,7 @@ int apply_surface_obs_oi(const Grid& grid,
                          State& state);
 
 // Extract LETKF observations (U3D, V3D, W3D, RadarDBZ) from a fused multi-radar CF-1.10 NetCDF-4 file
-// (CMRA, PyDDA, SAMURAI, FRACTL, etc.) using support_class-aware error scaling.
+// (multi-radar 4D analyses, PyDDA, SAMURAI, FRACTL, etc.) using support_class-aware error scaling.
 bool load_fused_radar_obs(const std::string& path,
                           const Grid& grid,
                           const FusedRadarConfig& rcfg,
@@ -134,12 +198,32 @@ bool load_fused_radar_obs(const std::string& path,
 
 // Optional warm-cycling / cold-start spin-up nudging from a fused multi-radar CF-1.10 NetCDF-4 file:
 // Maps 3D reflectivity + optional dual-pol (zdr, kdp, rhohv) into P3 rain/ice/rime moments and
-// gently nudges interior (u, v, w, qv, qr, nr, qi, qir, bir, ni) inside active radar echo.
+// gently nudges interior (qv, qr, nr, qi, qir, bir, ni) inside active radar echo.
 bool apply_fused_radar_nudging(const std::string& path,
                                const Grid& grid,
                                const ReferenceState& ref,
                                const FusedRadarConfig& rcfg,
                                State& state);
+
+// Full 3D Gridded DA: assimilates multi-radar 4D gridded (u, v, w) winds + optional dual-pol P3
+// hydrometeors + updraft-core thermodynamic balance into deterministic (n_ens == 1) and ensemble
+// (n_ens >= 2, exact spread-preserving mean increment) ECHO states. When helm != nullptr (GALE),
+// applies a SLEVE Sturm-Liouville Helmholtz continuity projection to prevent acoustic/gravity shocks.
+bool apply_gridded_radar_da(const std::string& path,
+                            const Grid& grid,
+                            const ReferenceState& ref,
+                            const GriddedDAConfig& gcfg,
+                            State& state,
+                            const gale::Gale3DHelmholtz* helm = nullptr,
+                            GriddedDAStats* stats_out = nullptr);
+
+// Runtime options for CF-1.10 ForecastWriter (compression, Lustre sync cadence, async queue depth)
+struct ForecastWriterOptions {
+    MembersExportMode members_mode = MembersExportMode::All;
+    ForecastCompression compress = ForecastCompression::Deflate;
+    int sync_interval = 4;        // nc_sync every N frames (0 = sync only on close)
+    size_t max_queue_depth = 2;   // Bounded FIFO depth for persistent async writer thread
+};
 
 // CF-1.10 NetCDF-4 Ensemble Forecast Writer (appends lead times along unlimited time dimension)
 class ForecastWriter {
@@ -154,7 +238,27 @@ public:
                 const CaseMetadata& meta,
                 const Grid& grid,
                 const State& state,
-                bool save_members = true);
+                const ForecastWriterOptions& opts);
+
+    bool create(const std::string& path,
+                const CaseMetadata& meta,
+                const Grid& grid,
+                const State& state,
+                MembersExportMode members_mode) {
+        ForecastWriterOptions opts;
+        opts.members_mode = members_mode;
+        return create(path, meta, grid, state, opts);
+    }
+
+    bool create(const std::string& path,
+                const CaseMetadata& meta,
+                const Grid& grid,
+                const State& state,
+                bool save_members = true) {
+        ForecastWriterOptions opts;
+        opts.members_mode = save_members ? MembersExportMode::All : MembersExportMode::None;
+        return create(path, meta, grid, state, opts);
+    }
 
     bool append_step(double sim_time_s,
                      const Grid& grid,
@@ -162,31 +266,79 @@ public:
                      const State& state,
                      ensemble::EnsembleDiagnostics& diag);
 
+    ForecastCompression active_compression() const { return active_compress_; }
+
     void flush();
     void close();
 
 private:
+    struct PendingWriteJob {
+        size_t t_idx = 0;
+        double sim_time_s = 0.0;
+        int ne = 0, ny = 0, nx = 0;
+        float dx_m = 2000.0f, dy_m = 2000.0f;
+        std::vector<std::pair<int, std::vector<float>>> fields2d;
+        std::vector<std::pair<int, std::vector<float>>> fields3d;
+        // Raw member slabs staged once for async PMM / Median / 40 km NMEP (+ reused for member_* export!)
+        std::vector<float> mem_dbz;
+        std::vector<float> mem_precip;
+        std::vector<float> mem_uh25;
+        bool write_mem_dbz = false;
+        bool write_mem_precip = false;
+    };
+
+    void start_worker_();
+    void stop_worker_();
+    void worker_loop_();
+    void execute_write_job_(PendingWriteJob&& job);
+
     int ncid_ = -1;
-    bool save_members_ = true;
+    MembersExportMode members_mode_ = MembersExportMode::All;
+    ForecastCompression active_compress_ = ForecastCompression::Deflate;
+    int sync_interval_ = 4;
+    size_t max_queue_depth_ = 2;
     int time_step_ = 0;
     GridConfig cfg_{};
+
     std::thread writer_thread_;
+    std::mutex queue_mtx_;
+    std::condition_variable cv_not_empty_;
+    std::condition_variable cv_not_full_;
+    std::condition_variable cv_idle_;
+    std::deque<PendingWriteJob> job_queue_;
+    bool writer_stop_ = false;
+    bool writer_busy_ = false;
     std::atomic<bool> async_write_ok_{true};
+
     std::string stream_dir_;
     int stream_stride_ = 1;
     std::vector<float> stream_htopo_;
 
-    // Reusable 2D scratch views for on-GPU ensemble mean / spread / probability reductions
-    View2D<Real> tmp_mean_, tmp_spread_, tmp_prob_;
+    // Reusable 2D scratch views for on-GPU ensemble reductions & fast contiguous float32 D2H staging
+    using StageDev2D = Kokkos::View<float**, Kokkos::LayoutRight, MemSpace>;
+#if defined(KOKKOS_ENABLE_CUDA)
+    using StageHostMemSpace = Kokkos::CudaHostPinnedSpace;
+#else
+    using StageHostMemSpace = HostMemSpace;
+#endif
+    using StageHost2D = Kokkos::View<float**, Kokkos::LayoutRight, StageHostMemSpace>;
+
+    View2D<Real> tmp_mean_, tmp_spread_, tmp_prob_, tmp_u_hold_;
     View3D<Real> tmp_wspd_, tmp_precip_tot_;
+    StageDev2D stage_d2d_, stage_d2d_b_;
+    StageHost2D stage_h2d_;
 
     // NetCDF variable IDs
     int v_time_ = -1;
     int v_t2m_mean_ = -1, v_t2m_spr_ = -1;
-    int v_q2m_mean_ = -1, v_u10m_mean_ = -1, v_v10m_mean_ = -1, v_wspd10m_mean_ = -1;
+    int v_q2m_mean_ = -1, v_q2m_spr_ = -1;
+    int v_u10m_mean_ = -1, v_u10m_spr_ = -1;
+    int v_v10m_mean_ = -1, v_v10m_spr_ = -1, v_wspd10m_mean_ = -1;
     int v_u500_mean_ = -1, v_v500_mean_ = -1;
     int v_pblh_mean_ = -1, v_hfx_mean_ = -1, v_lhfx_mean_ = -1;
     int v_dbz_mean_ = -1, v_dbz_max_ = -1, v_dbz_1km_mean_ = -1, v_prob_dbz40_ = -1;
+    int v_dbz_pmm_ = -1, v_dbz_med_ = -1, v_precip_pmm_ = -1;
+    int v_nmep_dbz40_ = -1, v_nmep_dbz35_ = -1, v_nmep_uh75_ = -1, v_nmep_p10_ = -1;
     int v_uh_mean_ = -1, v_uh03_mean_ = -1, v_prob_uh75_ = -1;
     int v_swath_uh25_max_ = -1, v_swath_uh03_max_ = -1, v_swath_wup_max_ = -1, v_swath_wdn_max_ = -1;
     int v_cape_mean_ = -1, v_mlcape_mean_ = -1, v_sbcin_mean_ = -1, v_lcl_mean_ = -1, v_pwat_mean_ = -1;

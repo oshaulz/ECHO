@@ -349,7 +349,7 @@ struct PulseConfig {
     bool enable_dynamic_suction = true;     // Rotunno-Klemp dynamic suction + Magnus drift
     bool enable_plume_merging = true;       // Conservative proximity plume merging
     bool enable_anvil_radiation = true;     // Detrained qc/qi anvil fraction fed into radiation
-    bool enable_post_da_sync = true;        // Post-4D-LETKF CMRA V3 particle reconciliation across IAU
+    bool enable_post_da_sync = true;        // Post-4D-LETKF gridded multi-radar particle reconciliation across IAU
 
     // Sub-stepping, pool sizing (scaled per ensemble member), and GPU tuning
     double sub_dt = 6.0;                    // Lagrangian particle substep [s]

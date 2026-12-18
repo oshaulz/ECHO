@@ -85,8 +85,25 @@ ECHO_INLINE IceProps compute_p3_ice_props(Real qi, Real qir, Real bir, Real ni, 
     p.rho_eff = rho_eff;
     p.d_mean = d_mean;
     p.vt_mass = vt_m;
-    p.vt_num = Real(0.75) * vt_m;
+    // Bound ice number fallspeed (0.85 * vt_m) to prevent excessive gravitational
+    // size-sorting collapse of ni/qi at falling graupel/snow leading edges.
+    p.vt_num = Real(0.85) * vt_m;
     return p;
+}
+
+// Physical lower bound on ice number concentration ni [kg^-1] matching max mean diameter
+// d_i <= 8 mm (prevents unbounded gravitational size-sorting collapse at leading edges).
+ECHO_INLINE Real p3_ice_ni_min(Real qi, Real qir, Real bir) {
+    constexpr Real q_tiny = Real(1.0e-12);
+    if (qi <= q_tiny) return Real(0.0);
+    Real fr = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), qir / qi));
+    Real rho_r = (bir > Real(1.0e-15) && qir > q_tiny)
+                     ? Kokkos::max(Real(50.0), Kokkos::min(Real(900.0), qir / bir))
+                     : Real(300.0);
+    Real rho_eff = Kokkos::max(Real(50.0), Kokkos::min(Real(917.0), (Real(1.0) - fr) * Real(100.0) + fr * rho_r));
+    // m_max(d_i = 8 mm) = (pi / 6) * rho_eff * (8e-3)^3 = 2.68082573e-7 * rho_eff [kg]
+    Real m_max = Real(2.68082573e-7) * rho_eff;
+    return qi / m_max;
 }
 
 // Raindrop mean diameter and analytical exponential-PSD mass/number-weighted fall speeds
@@ -116,7 +133,11 @@ ECHO_INLINE void compute_rain_fallspeed(Real qr, Real nr, Real rho_air,
     Real vtm_raw = (Real(9.65) - Real(10.3) * inv_fac4) * rho_fac;
     Real vtn_raw = (Real(9.65) - Real(10.3) * inv_fac)  * rho_fac;
     vt_m = Kokkos::max(Real(0.0), Kokkos::min(Real(12.0), vtm_raw));
-    vt_n = Kokkos::max(Real(0.0), Kokkos::min(vt_m, vtn_raw));
+    // Bound rain number fallspeed (vt_n >= 0.80 * vt_m, matching narrowed Gamma mu_r > 0
+    // PSD in Morrison & Milbrandt 2015 P3) to prevent unphysical 2M exponential size-sorting
+    // collapse of nr at rain-shaft leading edges (restores sub-cloud cold-pool evaporation
+    // and eliminates +14 dB big-drop reflectivity inflation).
+    vt_n = Kokkos::max(Real(0.80) * vt_m, Kokkos::min(vt_m, vtn_raw));
 }
 
 // Fast exact Exner->pressure approximation p = p0 * pi^(cp/Rd) using pi^3.5 = pi^3 * sqrt(pi)
@@ -456,12 +477,13 @@ ECHO_INLINE void step_p3_column(ColumnAccessor& col, int nz, double dt,
                             T = Kokkos::max(Real(150.0), Kokkos::min(Real(380.0), th_tot * pi_tot));
                         }
 
-                        // Ice self-collection (aggregation): only active in moist/near-saturated air (RH_i >= 95%),
-                        // with physical unrimed snow number floor so thin virga cannot collapse to 10 kg^-1.
-                        if (qi_k > q_tiny && qv_k >= Real(0.95) * qs_i) {
+                        // Ice self-collection (aggregation): active for unrimed/partially-rimed snow in
+                        // moist air (RH_i >= 95%), scaled by (1 - fr) so dense graupel/hail does not aggregate.
+                        if (qi_k > q_tiny && qv_k >= Real(0.95) * qs_i && ip.fr < Real(0.99)) {
                             Real ni_floor = Real(10.0) + (Real(1.0) - ip.fr) * Kokkos::min(Real(2.0e4), qi_k / Real(1.8e-7));
                             if (ni_k > ni_floor) {
-                                Real e_agg = Kokkos::min(Real(0.5), Real(0.1) * p3_fast_exp(Real(0.03) * (T - t0_r)));
+                                Real e_agg = (Real(1.0) - ip.fr) *
+                                             Kokkos::min(Real(0.5), Real(0.1) * p3_fast_exp(Real(0.03) * (T - t0_r)));
                                 Real agg_c = e_agg * rho * static_cast<Real>(phys::pi_num * 0.25) *
                                              ip.d_mean * ip.d_mean * Real(0.2) * ip.vt_mass;
                                 ni_k = Kokkos::max(ni_floor, ni_k / (Real(1.0) + agg_c * ni_k * dt_r));
@@ -469,6 +491,7 @@ ECHO_INLINE void step_p3_column(ColumnAccessor& col, int nz, double dt,
                         }
                     } else {
                         // Melting of ice above 0 C
+                        ni_k = Kokkos::max(ni_k, p3_ice_ni_min(qi_k, qir_k, bir_k));
                         Real ka = Real(2.43e-2);
                         Real re_i = rho * ip.vt_mass * ip.d_mean / Real(1.7e-5);
                         Real f_vent = Real(0.78) + Real(0.31) * Kokkos::sqrt(Kokkos::max(Real(0.0), re_i));
@@ -484,8 +507,11 @@ ECHO_INLINE void step_p3_column(ColumnAccessor& col, int nz, double dt,
                         bir_k *= (Real(1.0) - frac_m);
                         ni_k  = Kokkos::max(Real(0.0), ni_k - dn_melt);
 
+                        // Physical meltwater shedding floor: melting graupel/hail sheds raindrops
+                        // with mean-volume diameter <= 2.0 mm (m_shed = pi/6 * 1000 * 2e-3^3 = 4.18879e-6 kg)
+                        // instead of injecting giant 3+ mm raindrops into the sub-cloud layer.
                         qr_k += dq_melt;
-                        nr_k += dn_melt;
+                        nr_k += Kokkos::max(dn_melt, dq_melt / Real(4.18879e-6));
                         th_tot -= (lf_r / (cp_r * pi_tot)) * dq_melt;
                         T = Kokkos::max(Real(150.0), Kokkos::min(Real(380.0), th_tot * pi_tot));
                     }
@@ -496,6 +522,7 @@ ECHO_INLINE void step_p3_column(ColumnAccessor& col, int nz, double dt,
                 } else {
                     qir_k = Kokkos::min(qi_k, Kokkos::max(Real(0.0), qir_k));
                     bir_k = Kokkos::max(qir_k / Real(900.0), Kokkos::min(qir_k / Real(50.0), bir_k));
+                    ni_k  = Kokkos::max(ni_k, p3_ice_ni_min(qi_k, qir_k, bir_k));
                 }
             }
 
@@ -784,10 +811,15 @@ ECHO_INLINE void step_p3_column(ColumnAccessor& col, int nz, double dt,
 
                         if (qi_new > SolverReal(1.0e-12)) {
                             qir_new = (qir_new > qi_new) ? qi_new : qir_new;
-                            s0_buf[k] = static_cast<Real>(qi_new);
-                            s1_buf[k] = static_cast<Real>(qir_new);
-                            s2_buf[k] = static_cast<Real>(bir_new);
-                            s3_buf[k] = static_cast<Real>(ni_new);
+                            const Real qi_r  = static_cast<Real>(qi_new);
+                            const Real qir_r = static_cast<Real>(qir_new);
+                            const Real bir_r = static_cast<Real>(bir_new);
+                            const Real ni_r  = Kokkos::max(static_cast<Real>(ni_new),
+                                                           p3_ice_ni_min(qi_r, qir_r, bir_r));
+                            s0_buf[k] = qi_r;
+                            s1_buf[k] = qir_r;
+                            s2_buf[k] = bir_r;
+                            s3_buf[k] = ni_r;
                         } else {
                             s0_buf[k] = Real(0.0);
                             s1_buf[k] = Real(0.0);
@@ -850,10 +882,15 @@ ECHO_INLINE void step_p3_column(ColumnAccessor& col, int nz, double dt,
                         flux_ni  = rho_k * vti_n * ni_new;
                         if (qi_new > SolverReal(1.0e-12)) {
                             qir_new = (qir_new > qi_new) ? qi_new : qir_new;
-                            col.qi(k)  = static_cast<Real>(qi_new);
-                            col.qir(k) = static_cast<Real>(qir_new);
-                            col.bir(k) = static_cast<Real>(bir_new);
-                            col.ni(k)  = static_cast<Real>(ni_new);
+                            const Real qi_r  = static_cast<Real>(qi_new);
+                            const Real qir_r = static_cast<Real>(qir_new);
+                            const Real bir_r = static_cast<Real>(bir_new);
+                            const Real ni_r  = Kokkos::max(static_cast<Real>(ni_new),
+                                                           p3_ice_ni_min(qi_r, qir_r, bir_r));
+                            col.qi(k)  = qi_r;
+                            col.qir(k) = qir_r;
+                            col.bir(k) = bir_r;
+                            col.ni(k)  = ni_r;
                         } else {
                             col.qi(k)  = Real(0.0);
                             col.qir(k) = Real(0.0);

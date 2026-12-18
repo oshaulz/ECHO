@@ -22,11 +22,26 @@ struct LETKFRunSettings {
     int weight_stride_z = 1;
 };
 
+// Member 4D array export mode in CF-1.10 ForecastWriter (f32 + shuffle + deflate=1)
+enum class MembersExportMode : int {
+    None  = 0,  // Omit all 4D member_* arrays (PMM & 40 km NMEP still written when n_ens >= 2)
+    Radar = 1,  // Export member_dbz_comp + member_precip_total only (~165 MB / 6h @ 640x512x16)
+    All   = 2   // Export all 4 member_* arrays (t2m, wind10m, dbz_comp, precip_total)
+};
+
+// NetCDF-4 compression codec for CF-1.10 ForecastWriter
+enum class ForecastCompression : int {
+    None    = 0,  // Uncompressed chunked NetCDF-4 (fastest scratch I/O)
+    Deflate = 1,  // Shuffle + zlib deflate level 1 (default; universal reader compatibility)
+    Zstd    = 2   // Shuffle + Zstd level 1 (filter 32015, 4-8x faster; graceful fallback to deflate)
+};
+
 // Plain runtime I/O & forecast horizon settings
 struct IORunSettings {
     std::string init_path;
     std::string lbc_path;
     std::string obs_path;
+    std::string mrms_goes_path;
     std::string fused_radar_path;
     std::string restart_in_path;
     std::string restart_out_path;
@@ -34,6 +49,9 @@ struct IORunSettings {
 
     bool radar_nudge = false;
     bool save_members = true;
+    MembersExportMode members_mode = MembersExportMode::All;
+    ForecastCompression compress = ForecastCompression::Deflate;
+    int sync_interval = 4;  // nc_sync cadence in output frames (0 = sync only on close)
     double duration_s = 6.0 * 3600.0;
     double out_interval_s = 1800.0;
 };
@@ -51,6 +69,8 @@ struct RunConfig {
 const char* to_string(BoundaryType bc);
 const char* to_string(PulseMode mode);
 const char* to_string(DycoreType dy);
+const char* to_string(MembersExportMode mode);
+const char* to_string(ForecastCompression comp);
 
 // Create a ready-to-run configuration from a named preset:
 //   "hrrr_hrdps_2km", "great_lakes_2km", "north_america_stretched_gl2km", "north_america_6to12km", "custom"

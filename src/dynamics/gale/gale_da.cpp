@@ -462,6 +462,61 @@ void aggregate_obs_rmse_and_spread(const std::vector<da::Observation>& obs,
     spread_out = (count > 0) ? (sum_sp / static_cast<double>(count)) : 0.0;
 }
 
+// Filter observations used by Horizontal-SO(2) morph alignment:
+//   - Drops zero-spread (var_b <= 1e-10) and gross-outlier (|innov| > qc_sigma * sqrt(var_b + sigma_o^2)) obs.
+//   - For RadarDBZ, checks global ensemble reflectivity spread across the RadarDBZ set so genuine
+//     displaced storms (e.g., warm-cycling / Gate 2C) stay active while cold-start zero-spread
+//     RadarDBZ obs are completely skipped (preventing morph distortion).
+std::vector<da::Observation> filter_morph_obs(const std::vector<da::Observation>& obs,
+                                              int ne,
+                                              const std::vector<double>& vals_oe,
+                                              double qc_sigma) {
+    std::vector<da::Observation> out;
+    if (obs.empty() || ne < 2) return out;
+    out.reserve(obs.size());
+
+    const double qc_mult = (qc_sigma > 0.0) ? std::max(5.0, qc_sigma) : 5.0;
+    std::vector<double> means(obs.size(), 0.0);
+    std::vector<double> vars(obs.size(), 0.0);
+    bool any_dbz_spread = false;
+
+    for (size_t oi = 0; oi < obs.size(); ++oi) {
+        const size_t base = oi * static_cast<size_t>(ne);
+        double mean = 0.0;
+        for (int e = 0; e < ne; ++e) mean += vals_oe[base + static_cast<size_t>(e)];
+        mean /= static_cast<double>(ne);
+        double var = 0.0;
+        for (int e = 0; e < ne; ++e) {
+            const double d = vals_oe[base + static_cast<size_t>(e)] - mean;
+            var += d * d;
+        }
+        var /= static_cast<double>(ne - 1);
+        means[oi] = mean;
+        vars[oi]  = var;
+        if (static_cast<da::ObsType>(obs[oi].type) == da::ObsType::RadarDBZ && var > 1.0e-10) {
+            any_dbz_spread = true;
+        }
+    }
+
+    for (size_t oi = 0; oi < obs.size(); ++oi) {
+        const auto& ob = obs[oi];
+        const double var_b = vars[oi];
+        const double sig_o = std::max(1.0e-6, static_cast<double>(ob.error_std));
+        const double innov = std::abs(static_cast<double>(ob.value) - means[oi]);
+        const double sig_t = std::sqrt(var_b + sig_o * sig_o);
+        if (static_cast<da::ObsType>(ob.type) == da::ObsType::RadarDBZ) {
+            if (!any_dbz_spread) continue;
+            if (var_b <= 1.0e-10 && innov > 25.0 * sig_o) continue;
+            out.push_back(ob);
+        } else {
+            if (var_b <= 1.0e-10) continue;
+            if (innov > qc_mult * sig_t) continue;
+            out.push_back(ob);
+        }
+    }
+    return out;
+}
+
 // Evaluate Eulerian observation-space RMSE and ensemble spread (1 member cache at a time,
 // using surface-only fast path whenever no 3D obs are present).
 void compute_obs_rmse_and_spread(const Grid& grid, const ReferenceState& ref,
@@ -1905,35 +1960,25 @@ void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
                                : 0.0;
             }
 
-            const double pi0_old   = static_cast<double>(pip(e, 0, j, i));
             const double pitop_old = static_cast<double>(pip(e, nz - 1, j, i));
 
-            // Integrate exact discrete hydrostatic equilibrium downward from 0 anchor
-            // Matching Gale3DDycore's discrete vertical pressure-gradient & buoyancy balance:
-            //   (thv_bar_w + thvp_w) * cp * (pi_{k+1} - pi_k) / dz_m = g * (thvp_w / thv_bar_w - qcond_w)
-            pi_col[nz - 1] = 0.0;
+            // Strictly top-down discrete hydrostatic integration from upper-lid anchor pitop_old
+            // (zeroes free-tropospheric pressure domes for PBL/surface thermal perturbations while
+            //  preserving synoptic upper-level geostrophic balance; exact discrete match to
+            //  Gale3DDycore's linearized vertical PGF: thv_bar_w * cp * dpi/dz = g*(thvp_w/thv_bar_w - qcond_w)).
+            pi_col[nz - 1] = pitop_old;
             for (int k = nz - 2; k >= 0; --k) {
                 const double dzm    = static_cast<double>(z_s(k + 1, j, i) - z_s(k, j, i));
                 const double thvm   = 0.5 * (static_cast<double>(thv_bar(k, j, i)) +
                                              static_cast<double>(thv_bar(k + 1, j, i)));
                 const double thvpw  = 0.5 * (thvp[k] + thvp[k + 1]);
                 const double qcw    = 0.5 * (qcond[k] + qcond[k + 1]);
-                const double th_eff = Kokkos::max(100.0, thvm + thvpw);
-                const double dpi_dz = (phys::g / (phys::cp * th_eff)) * (thvpw / thvm - qcw);
+                const double th_ref = Kokkos::max(100.0, thvm);
+                const double dpi_dz = (double(phys::g) / (double(phys::cp) * th_ref)) * (thvpw / th_ref - qcw);
                 pi_col[k] = pi_col[k + 1] - dpi_dz * dzm;
             }
-
-            // Preserve existing surface or model-top synoptic pi_p anchor when nonzero
-            // (matches letkf.cpp::hydrostatic_rebalance — prevents wiping out synoptic highs/lows
-            //  and barotropic geostrophic balance at t=0 and post-DA/IAU!).
-            double shift = 0.0;
-            if (Kokkos::abs(pi0_old) > 1.0e-8) {
-                shift = pi0_old - pi_col[0];
-            } else if (Kokkos::abs(pitop_old) > 1.0e-8) {
-                shift = pitop_old - pi_col[nz - 1];
-            }
             for (int k = 0; k < nz; ++k) {
-                pip(e, k, j, i) = static_cast<Real>(pi_col[k] + shift);
+                pip(e, k, j, i) = static_cast<Real>(pi_col[k]);
             }
         });
 
@@ -2303,7 +2348,8 @@ MorphLETKFStats GaleMorphingLETKF::assimilate(const Grid& grid, const ReferenceS
     const int ne = grid.cfg.n_ens;
     if (obs.empty() || ne < 2) return stats;
 
-    // 1. Single-pass prior obs RMSE/spread + member-wise morph estimation (1 cache build per member!)
+    // 1. Evaluate prior obs stats across ensemble, filter zero-spread / gross-outlier obs for morphing,
+    //    then estimate member-wise morphs (1 cache build per member, skipping uninformative obs!)
     const ObsNeeds needs = ObsNeeds::analyze(obs);
     std::vector<double> prior_vals(obs.size() * static_cast<size_t>(ne), 0.0);
     std::vector<HorizontalMorphField> morphs(static_cast<size_t>(ne));
@@ -2312,7 +2358,6 @@ MorphLETKFStats GaleMorphingLETKF::assimilate(const Grid& grid, const ReferenceS
     stats.min_jacobian_det  = std::numeric_limits<double>::max();
     stats.max_so2_ortho_err = 0.0;
 
-    double sum_shift_mag = 0.0;
     MemberObsCache cache;
     for (int e = 0; e < ne; ++e) {
         cache.build(grid, ref, state, e, needs);
@@ -2321,18 +2366,35 @@ MorphLETKFStats GaleMorphingLETKF::assimilate(const Grid& grid, const ReferenceS
             prior_vals[oi * static_cast<size_t>(ne) + static_cast<size_t>(e)] =
                 cache.eval_obs(ob, static_cast<double>(ob.x_m), static_cast<double>(ob.y_m), 1.0, 0.0);
         }
-        estimate_member_morph_from_cache(grid.cfg, cache, obs, cfg, morphs[static_cast<size_t>(e)]);
-        double mx = 0.0, my = 0.0;
-        morphs[static_cast<size_t>(e)].mean_shift(mx, my);
-        stats.member_shift_x_m[static_cast<size_t>(e)] = mx;
-        stats.member_shift_y_m[static_cast<size_t>(e)] = my;
-        sum_shift_mag += std::hypot(mx, my);
-        stats.min_jacobian_det  = std::min(stats.min_jacobian_det, morphs[static_cast<size_t>(e)].min_jacobian_det());
-        stats.max_so2_ortho_err = std::max(stats.max_so2_ortho_err, morphs[static_cast<size_t>(e)].max_so2_ortho_error());
     }
-    stats.mean_shift_mag_m = sum_shift_mag / static_cast<double>(ne);
     aggregate_obs_rmse_and_spread(obs, ne, prior_vals, cfg.letkf_cfg.qc_sigma,
                                   stats.prior_obs_rmse, stats.prior_obs_spread);
+    const std::vector<da::Observation> morph_obs =
+        filter_morph_obs(obs, ne, prior_vals, cfg.letkf_cfg.qc_sigma);
+
+    double sum_shift_mag = 0.0;
+    if (morph_obs.empty()) {
+        for (int e = 0; e < ne; ++e) {
+            morphs[static_cast<size_t>(e)].init(grid.cfg);
+            morphs[static_cast<size_t>(e)].set_zero();
+        }
+        stats.min_jacobian_det  = 1.0;
+        stats.max_so2_ortho_err = 0.0;
+    } else {
+        const ObsNeeds morph_needs = ObsNeeds::analyze(morph_obs);
+        for (int e = 0; e < ne; ++e) {
+            cache.build(grid, ref, state, e, morph_needs);
+            estimate_member_morph_from_cache(grid.cfg, cache, morph_obs, cfg, morphs[static_cast<size_t>(e)]);
+            double mx = 0.0, my = 0.0;
+            morphs[static_cast<size_t>(e)].mean_shift(mx, my);
+            stats.member_shift_x_m[static_cast<size_t>(e)] = mx;
+            stats.member_shift_y_m[static_cast<size_t>(e)] = my;
+            sum_shift_mag += std::hypot(mx, my);
+            stats.min_jacobian_det  = std::min(stats.min_jacobian_det, morphs[static_cast<size_t>(e)].min_jacobian_det());
+            stats.max_so2_ortho_err = std::max(stats.max_so2_ortho_err, morphs[static_cast<size_t>(e)].max_so2_ortho_error());
+        }
+    }
+    stats.mean_shift_mag_m = sum_shift_mag / static_cast<double>(ne);
 
     // 2-4. Scoped 1-member scratch State eliminates the full n_ens-member State copy (4x-16x less VRAM!)
     {
@@ -2383,7 +2445,8 @@ MorphLETKFStats GaleMorphingLETKF::assimilate_4d(const Grid& grid, const Referen
     const int ne = grid.cfg.n_ens;
     if (obs.empty() || ne < 2) return stats;
 
-    // 1. Single-pass prior obs RMSE/spread + member-wise morph estimation
+    // 1. Evaluate prior obs stats across ensemble, filter zero-spread / gross-outlier obs for morphing,
+    //    then estimate member-wise morphs
     const ObsNeeds needs = ObsNeeds::analyze(obs);
     std::vector<double> prior_vals(obs.size() * static_cast<size_t>(ne), 0.0);
     std::vector<HorizontalMorphField> morphs(static_cast<size_t>(ne));
@@ -2392,7 +2455,6 @@ MorphLETKFStats GaleMorphingLETKF::assimilate_4d(const Grid& grid, const Referen
     stats.min_jacobian_det  = std::numeric_limits<double>::max();
     stats.max_so2_ortho_err = 0.0;
 
-    double sum_shift_mag = 0.0;
     MemberObsCache cache;
     for (int e = 0; e < ne; ++e) {
         cache.build(grid, ref, analysis_state, e, needs);
@@ -2401,18 +2463,35 @@ MorphLETKFStats GaleMorphingLETKF::assimilate_4d(const Grid& grid, const Referen
             prior_vals[oi * static_cast<size_t>(ne) + static_cast<size_t>(e)] =
                 cache.eval_obs(ob, static_cast<double>(ob.x_m), static_cast<double>(ob.y_m), 1.0, 0.0);
         }
-        estimate_member_morph_from_cache(grid.cfg, cache, obs, cfg, morphs[static_cast<size_t>(e)]);
-        double mx = 0.0, my = 0.0;
-        morphs[static_cast<size_t>(e)].mean_shift(mx, my);
-        stats.member_shift_x_m[static_cast<size_t>(e)] = mx;
-        stats.member_shift_y_m[static_cast<size_t>(e)] = my;
-        sum_shift_mag += std::hypot(mx, my);
-        stats.min_jacobian_det  = std::min(stats.min_jacobian_det, morphs[static_cast<size_t>(e)].min_jacobian_det());
-        stats.max_so2_ortho_err = std::max(stats.max_so2_ortho_err, morphs[static_cast<size_t>(e)].max_so2_ortho_error());
     }
-    stats.mean_shift_mag_m = sum_shift_mag / static_cast<double>(ne);
     aggregate_obs_rmse_and_spread(obs, ne, prior_vals, cfg.letkf_cfg.qc_sigma,
                                   stats.prior_obs_rmse, stats.prior_obs_spread);
+    const std::vector<da::Observation> morph_obs =
+        filter_morph_obs(obs, ne, prior_vals, cfg.letkf_cfg.qc_sigma);
+
+    double sum_shift_mag = 0.0;
+    if (morph_obs.empty()) {
+        for (int e = 0; e < ne; ++e) {
+            morphs[static_cast<size_t>(e)].init(grid.cfg);
+            morphs[static_cast<size_t>(e)].set_zero();
+        }
+        stats.min_jacobian_det  = 1.0;
+        stats.max_so2_ortho_err = 0.0;
+    } else {
+        const ObsNeeds morph_needs = ObsNeeds::analyze(morph_obs);
+        for (int e = 0; e < ne; ++e) {
+            cache.build(grid, ref, analysis_state, e, morph_needs);
+            estimate_member_morph_from_cache(grid.cfg, cache, morph_obs, cfg, morphs[static_cast<size_t>(e)]);
+            double mx = 0.0, my = 0.0;
+            morphs[static_cast<size_t>(e)].mean_shift(mx, my);
+            stats.member_shift_x_m[static_cast<size_t>(e)] = mx;
+            stats.member_shift_y_m[static_cast<size_t>(e)] = my;
+            sum_shift_mag += std::hypot(mx, my);
+            stats.min_jacobian_det  = std::min(stats.min_jacobian_det, morphs[static_cast<size_t>(e)].min_jacobian_det());
+            stats.max_so2_ortho_err = std::max(stats.max_so2_ortho_err, morphs[static_cast<size_t>(e)].max_so2_ortho_error());
+        }
+    }
+    stats.mean_shift_mag_m = sum_shift_mag / static_cast<double>(ne);
 
     // 2-4. Single 1-member scratch State replaces BOTH full n_ens slot_morphed & morphed_an clones!
     {

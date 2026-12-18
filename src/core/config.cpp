@@ -336,12 +336,60 @@ bool apply_entry(RunConfig& cfg, const std::string& section_in,
         if (key == "init")           { cfg.io.init_path = unquote(val_raw); return true; }
         if (key == "lbc")            { cfg.io.lbc_path = unquote(val_raw); return true; }
         if (key == "obs")            { cfg.io.obs_path = unquote(val_raw); return true; }
+        if (key == "mrms_goes")      { cfg.io.mrms_goes_path = unquote(val_raw); return true; }
         if (key == "fused_radar")    { cfg.io.fused_radar_path = unquote(val_raw); return true; }
         if (key == "restart_in")     { cfg.io.restart_in_path = unquote(val_raw); return true; }
         if (key == "restart_out")    { cfg.io.restart_out_path = unquote(val_raw); return true; }
         if (key == "out")            { cfg.io.out_path = unquote(val_raw); return true; }
         if (key == "radar_nudge")    return parse_bool(val_raw, cfg.io.radar_nudge) || fail_val("bool");
-        if (key == "save_members")   return parse_bool(val_raw, cfg.io.save_members) || fail_val("bool");
+        if (key == "save_members") {
+            bool sm = true;
+            if (!parse_bool(val_raw, sm)) return fail_val("bool");
+            cfg.io.save_members = sm;
+            cfg.io.members_mode = sm ? MembersExportMode::All : MembersExportMode::None;
+            return true;
+        }
+        if (key == "members_mode") {
+            std::string mv = to_lower(unquote(val_raw));
+            if (mv == "none" || mv == "off") {
+                cfg.io.members_mode = MembersExportMode::None;
+                cfg.io.save_members = false;
+                return true;
+            }
+            if (mv == "radar") {
+                cfg.io.members_mode = MembersExportMode::Radar;
+                cfg.io.save_members = true;
+                return true;
+            }
+            if (mv == "all") {
+                cfg.io.members_mode = MembersExportMode::All;
+                cfg.io.save_members = true;
+                return true;
+            }
+            return fail_val("members_mode (none | radar | all)");
+        }
+        if (key == "compress") {
+            std::string cv = to_lower(unquote(val_raw));
+            if (cv == "none" || cv == "off") {
+                cfg.io.compress = ForecastCompression::None;
+                return true;
+            }
+            if (cv == "deflate" || cv == "zlib") {
+                cfg.io.compress = ForecastCompression::Deflate;
+                return true;
+            }
+            if (cv == "zstd" || cv == "zstandard") {
+                cfg.io.compress = ForecastCompression::Zstd;
+                return true;
+            }
+            return fail_val("compress (deflate | zstd | none)");
+        }
+        if (key == "sync_interval") {
+            int si = 4;
+            if (!parse_int(val_raw, si) || si < 0) return fail_val("non-negative integer sync_interval");
+            cfg.io.sync_interval = si;
+            return true;
+        }
     }
 
     err = "Unknown config key: " + (sec.empty() ? key : (sec + "." + key));
@@ -376,6 +424,24 @@ const char* to_string(DycoreType dy) {
     return "gale";
 }
 
+const char* to_string(MembersExportMode mode) {
+    switch (mode) {
+        case MembersExportMode::None:  return "none";
+        case MembersExportMode::Radar: return "radar";
+        case MembersExportMode::All:   return "all";
+    }
+    return "all";
+}
+
+const char* to_string(ForecastCompression comp) {
+    switch (comp) {
+        case ForecastCompression::None:    return "none";
+        case ForecastCompression::Deflate: return "deflate";
+        case ForecastCompression::Zstd:    return "zstd";
+    }
+    return "deflate";
+}
+
 bool make_preset_config(const std::string& preset_name, RunConfig& out, bool enable_pulse) {
     const std::string name = to_lower(trim(preset_name));
     out = RunConfig{};
@@ -405,6 +471,7 @@ bool make_preset_config(const std::string& preset_name, RunConfig& out, bool ena
         out.io.duration_s = 120.0 * 3600.0;
         out.io.out_interval_s = 3600.0;
         out.io.save_members = false;
+        out.io.members_mode = MembersExportMode::None;
     } else if (name == "great_lakes_2km") {
         out.grid = GridConfig::great_lakes_2km(16);
         out.model.dycore = DycoreType::GALE;
@@ -840,12 +907,16 @@ std::string serialize_config_toml(const RunConfig& cfg) {
        << "init = \"" << cfg.io.init_path << "\"\n"
        << "lbc = \"" << cfg.io.lbc_path << "\"\n"
        << "obs = \"" << cfg.io.obs_path << "\"\n"
+       << "mrms_goes = \"" << cfg.io.mrms_goes_path << "\"\n"
        << "fused_radar = \"" << cfg.io.fused_radar_path << "\"\n"
        << "restart_in = \"" << cfg.io.restart_in_path << "\"\n"
        << "restart_out = \"" << cfg.io.restart_out_path << "\"\n"
        << "out = \"" << cfg.io.out_path << "\"\n"
        << "radar_nudge = " << bstr(cfg.io.radar_nudge) << "\n"
-       << "save_members = " << bstr(cfg.io.save_members) << "\n";
+       << "save_members = " << bstr(cfg.io.save_members) << "\n"
+       << "members_mode = \"" << to_string(cfg.io.members_mode) << "\"\n"
+       << "compress = \"" << to_string(cfg.io.compress) << "\"\n"
+       << "sync_interval = " << cfg.io.sync_interval << "\n";
 
     return os.str();
 }

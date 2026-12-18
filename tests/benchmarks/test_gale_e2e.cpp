@@ -148,6 +148,29 @@ int main(int argc, char* argv[]) {
             check(gl_ok && gl_cfg.model.dycore == echo::DycoreType::GALE &&
                       std::abs(gl_cfg.model.dt - 60.0) < 1e-6,
                   "configs/great_lakes_2km.toml loads & validates with ECHO-GALE (dt=60 s)");
+
+            echo::RunConfig sp_cfg;
+            warns.clear();
+            const bool sp_ok = echo::load_config_file(cfg_dir + "/southern_plains_2km.toml", sp_cfg, err) &&
+                               echo::validate_config(sp_cfg, warns, err);
+            const auto sp_mem = echo::estimate_config_memory_mb(sp_cfg);
+            const double sp_gb = sp_mem.total_mb / 1024.0;
+            std::cout << "  southern_plains_2km.toml audited VRAM (n_ens=" << sp_cfg.grid.n_ens
+                      << ") = " << std::fixed << std::setprecision(2) << sp_gb << " GiB\n";
+            check(sp_ok && sp_cfg.model.dycore == echo::DycoreType::GALE &&
+                      sp_cfg.grid.nx == 640 && sp_cfg.grid.ny == 512 && sp_cfg.grid.nz == 60 &&
+                      sp_cfg.grid.n_ens == 16 &&
+                      std::abs(sp_cfg.grid.dx - 2000.0) < 1e-6 &&
+                      std::abs(sp_cfg.grid.z_top - 32000.0) < 1e-6 &&
+                      std::abs(sp_cfg.grid.dz_stretch - 1.8) < 1e-6 &&
+                      std::abs(sp_cfg.grid.ref_lat - 35.5) < 1e-6 &&
+                      std::abs(sp_cfg.grid.ref_lon - (-95.0)) < 1e-6 &&
+                      std::abs(sp_cfg.grid.truelat1 - 30.0) < 1e-6 &&
+                      std::abs(sp_cfg.grid.truelat2 - 42.0) < 1e-6 &&
+                      std::abs(sp_cfg.model.dt - 60.0) < 1e-6 &&
+                      sp_cfg.model.gale.cheb_outer_iters == 8 &&
+                      sp_gb < 75.0,
+                  "configs/southern_plains_2km.toml validates (640x512x60, n_ens=16, cheb_outer=8, GALE dt=60 s, fits 1x H100)");
         }
 
         // ---------------------------------------------------------------------
@@ -452,6 +475,178 @@ int main(int argc, char* argv[]) {
         std::remove(obs_csv.c_str());
         std::remove(fcst_nc.c_str());
         std::remove(restart_nc.c_str());
+
+        // ---------------------------------------------------------------------
+        // 4. Operational Gridded DA Multi-Step ECHO-GALE Forecast Stability
+        //    Tests both n_ens=1 (deterministic) and n_ens=4 (ensemble + RadarDBZ-only
+        //    MM-LETKF) over steep terrain with 4 consecutive GALE steps (dt=60 s).
+        // ---------------------------------------------------------------------
+        {
+            const std::string gda_e2e_nc = "/tmp/echo_gale_e2e_gridded_da.nc";
+            echo::GridConfig gcfg2 = echo::GridConfig::hrrr_hrdps_2km(1);
+            gcfg2.nx = 24; gcfg2.ny = 24; gcfg2.nz = 20;
+            gcfg2.dx = 2000.0; gcfg2.dy = 2000.0; gcfg2.z_top = 16000.0;
+            gcfg2.dz_stretch = 1.5;
+
+            auto write_e2e_radar_file = [&](const echo::Grid& gg) {
+                const int nz_r = 8, ny_r = gg.cfg.ny, nx_r = gg.cfg.nx;
+                int ncid = -1;
+                nc_create(gda_e2e_nc.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid);
+                int dz_d, dy_d, dx_d;
+                nc_def_dim(ncid, "z", nz_r, &dz_d);
+                nc_def_dim(ncid, "y", ny_r, &dy_d);
+                nc_def_dim(ncid, "x", nx_r, &dx_d);
+                int d2[2] = {dy_d, dx_d}, d3[3] = {dz_d, dy_d, dx_d};
+                int vz, vlat, vlon, vu, vv, vw, vsup, vdbz, vzcol;
+                nc_def_var(ncid, "z", NC_FLOAT, 1, &dz_d, &vz);
+                nc_def_var(ncid, "lat", NC_FLOAT, 2, d2, &vlat);
+                nc_def_var(ncid, "lon", NC_FLOAT, 2, d2, &vlon);
+                nc_def_var(ncid, "u", NC_FLOAT, 3, d3, &vu);
+                nc_def_var(ncid, "v", NC_FLOAT, 3, d3, &vv);
+                nc_def_var(ncid, "w", NC_FLOAT, 3, d3, &vw);
+                nc_def_var(ncid, "support_class", NC_FLOAT, 3, d3, &vsup);
+                nc_def_var(ncid, "reflectivity", NC_FLOAT, 3, d3, &vdbz);
+                nc_def_var(ncid, "zdr_col_depth", NC_FLOAT, 2, d2, &vzcol);
+                nc_enddef(ncid);
+
+                float z_arr[nz_r] = {600.0f, 1600.0f, 3000.0f, 5000.0f, 7000.0f, 9500.0f, 12000.0f, 14500.0f};
+                nc_put_var_float(ncid, vz, z_arr);
+                auto h_lat = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, gg.lat);
+                auto h_lon = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, gg.lon);
+                std::vector<float> la_a(ny_r * nx_r), lo_a(ny_r * nx_r), bzcol(ny_r * nx_r, 0.0f);
+                for (int j = 0; j < ny_r; ++j) {
+                    for (int i = 0; i < nx_r; ++i) {
+                        la_a[j * nx_r + i] = static_cast<float>(h_lat(j + gg.cfg.ng, i + gg.cfg.ng));
+                        lo_a[j * nx_r + i] = static_cast<float>(h_lon(j + gg.cfg.ng, i + gg.cfg.ng));
+                        const double r2 = (i - 12.0) * (i - 12.0) + (j - 12.0) * (j - 12.0);
+                        bzcol[j * nx_r + i] = (r2 <= 16.0) ? 1100.0f : 0.0f;
+                    }
+                }
+                nc_put_var_float(ncid, vlat, la_a.data());
+                nc_put_var_float(ncid, vlon, lo_a.data());
+                nc_put_var_float(ncid, vzcol, bzcol.data());
+
+                const size_t n3 = static_cast<size_t>(nz_r) * ny_r * nx_r;
+                std::vector<float> bu(n3, -9999.0f), bv(n3, -9999.0f), bw(n3, -9999.0f);
+                std::vector<float> bsup(n3, 0.0f), bdbz(n3, -9999.0f);
+                for (int k = 0; k < nz_r; ++k) {
+                    for (int j = 3; j <= 20; ++j) {
+                        for (int i = 3; i <= 20; ++i) {
+                            const size_t id = (static_cast<size_t>(k) * ny_r + j) * nx_r + i;
+                            const double dx_c = static_cast<double>(i - 12);
+                            const double dy_c = static_cast<double>(j - 12);
+                            const double r2 = dx_c * dx_c + dy_c * dy_c;
+                            bsup[id] = (r2 <= 36.0) ? 2.0f : 1.0f;
+                            bu[id] = static_cast<float>(11.0 - 0.6 * dx_c);
+                            bv[id] = static_cast<float>(2.0 - 0.5 * dy_c);
+                            bw[id] = static_cast<float>(4.0 * std::exp(-r2 / 14.0));
+                            bdbz[id] = (r2 <= 20.0) ? 46.0f : 12.0f;
+                        }
+                    }
+                }
+                nc_put_var_float(ncid, vu, bu.data());
+                nc_put_var_float(ncid, vv, bv.data());
+                nc_put_var_float(ncid, vw, bw.data());
+                nc_put_var_float(ncid, vsup, bsup.data());
+                nc_put_var_float(ncid, vdbz, bdbz.data());
+                nc_close(ncid);
+            };
+
+            for (int n_ens_case : {1, 4}) {
+                echo::GridConfig gc = gcfg2;
+                gc.n_ens = n_ens_case;
+                echo::Grid gg(gc);
+                auto h_ht = Kokkos::create_mirror_view(gg.h_topo);
+                for (int j = 0; j < gc.ny_tot(); ++j) {
+                    for (int i = 0; i < gc.nx_tot(); ++i) {
+                        const double dxm = static_cast<double>(i - (gc.ng + 14)) * gc.dx;
+                        const double dym = static_cast<double>(j - (gc.ng + 12)) * gc.dy;
+                        h_ht(j, i) = static_cast<echo::Real>(
+                            450.0 * std::exp(-(dxm * dxm + dym * dym) / (2.0 * 7000.0 * 7000.0)));
+                    }
+                }
+                gg.set_terrain(h_ht);
+                if (n_ens_case == 1) write_e2e_radar_file(gg);
+
+                echo::ReferenceState rr(gg);
+                rr.init_constant_N(gg, 286.0, 0.01);
+                echo::State ss(gc);
+                ss.init_moisture_from_ref(rr);
+                Kokkos::deep_copy(ss.u, echo::Real(8.0));
+                Kokkos::deep_copy(ss.v, echo::Real(1.0));
+                if (n_ens_case >= 2) {
+                    echo::ensemble::StochasticEngine::add_ic_perturbations(
+                        gg, ss, echo::Real(0.5), echo::Real(1.0), echo::Real(0.0004), 20260718ULL, 5);
+                    echo::gale::hydrostatic_terrain_rebalance(gg, rr, ss, true);
+                    // Seed realistic per-member rain spread in the storm core for RadarDBZ MM-LETKF
+                    auto h_qr = Kokkos::create_mirror_view(ss.qr);
+                    auto h_nr = Kokkos::create_mirror_view(ss.nr);
+                    for (int e = 0; e < n_ens_case; ++e) {
+                        const double scale = 0.75 + 0.25 * static_cast<double>(e);
+                        for (int k = 0; k < gc.nz; ++k) {
+                            for (int j = gc.ng; j < gc.ng + gc.ny; ++j) {
+                                for (int i = gc.ng; i < gc.ng + gc.nx; ++i) {
+                                    h_qr(e, k, j, i) = static_cast<echo::Real>(0.0012 * scale);
+                                    h_nr(e, k, j, i) = static_cast<echo::Real>(2.0e4);
+                                }
+                            }
+                        }
+                    }
+                    Kokkos::deep_copy(ss.qr, h_qr);
+                    Kokkos::deep_copy(ss.nr, h_nr);
+                }
+
+                echo::ModelConfig mc = mcfg;
+                mc.enable_sppt = false;
+                mc.enable_skeb = false;
+                mc.enable_spectral_nudging = false;
+                echo::gale::Gale3DDycore dyc(gg, rr, mc, mc.gale);
+
+                echo::io::GriddedDAConfig gda_c;
+                gda_c.projection_dt_s = mc.dt;
+                echo::io::GriddedDAStats gda_s;
+                check(echo::io::apply_gridded_radar_da(
+                          gda_e2e_nc, gg, rr, gda_c, ss, &dyc.helmholtz(), &gda_s),
+                      "Gridded DA E2E (n_ens=" + std::to_string(n_ens_case) + "): apply_gridded_radar_da succeeded");
+                dyc.invalidate_halos();
+                dyc.import_from_state(ss);
+
+                check(gda_s.n_uv_cells > 0 && gda_s.n_w_levels == 0 && gda_s.n_updraft_cells > 0 &&
+                          gda_s.max_helm_rel_res < 1.0e-6,
+                      "Gridded DA E2E (n_ens=" + std::to_string(n_ens_case) +
+                          "): default w_w=0 assimilated (u,v) + updraft balance & Helmholtz helm_res<1e-6");
+
+                if (n_ens_case >= 2) {
+                    echo::io::FusedRadarConfig rcfg_e2e;
+                    rcfg_e2e.horiz_stride = 4;
+                    rcfg_e2e.vert_stride  = 2;
+                    rcfg_e2e.assimilate_uv = false;
+                    rcfg_e2e.assimilate_w  = false;
+                    std::vector<echo::da::Observation> dbz_obs;
+                    check(echo::io::load_fused_radar_obs(gda_e2e_nc, gg, rcfg_e2e, dbz_obs) && !dbz_obs.empty(),
+                          "Gridded DA E2E (n_ens=4): extracted RadarDBZ-only superobs for MM-LETKF");
+                    auto ms_e2e = echo::gale::GaleMorphingLETKF::assimilate(
+                        gg, rr, dyc.helmholtz(), mda_cfg, dbz_obs, ss);
+                    dyc.invalidate_halos();
+                    dyc.import_from_state(ss);
+                    check(ms_e2e.letkf_stats.assimilated_obs > 0 && ms_e2e.min_jacobian_det > 0.25,
+                          "Gridded DA E2E (n_ens=4): RadarDBZ-only MM-LETKF converged cleanly after Gridded DA");
+                }
+
+                double max_hres = 0.0;
+                for (int step = 1; step <= 4; ++step) {
+                    dyc.step(ss, mc.dt);
+                    max_hres = std::max(max_hres, dyc.last_stats().helm_rel_res);
+                }
+                auto d_gda = echo::io::compute_diagnostics(gg, rr, ss, 0);
+                check(std::isfinite(d_gda.max_abs_w) && std::isfinite(d_gda.max_abs_u) &&
+                          d_gda.max_abs_w < 50.0 && max_hres < 1.0e-3 &&
+                          std::abs(ss.sim_time_s - 240.0) < 1e-6,
+                      "Gridded DA E2E (n_ens=" + std::to_string(n_ens_case) +
+                          "): 4-step (240 s) GALE forecast finite, bounded & converged");
+            }
+            std::remove(gda_e2e_nc.c_str());
+        }
 #else
         std::cout << "[INFO] Built without NetCDF-C; skipped NetCDF file I/O portion.\n";
 #endif

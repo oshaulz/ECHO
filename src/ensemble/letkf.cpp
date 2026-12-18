@@ -635,7 +635,12 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                             if (rz >= SolverReal(2.0)) continue;
 
                             SolverReal w_loc = gaspari_cohn(Kokkos::sqrt(dh2) * inv_rh) * gaspari_cohn(rz);
-                            if (mask_aware && ob.type <= 3) {
+                            const SolverReal ob_z_agl = static_cast<SolverReal>(ob.z_m) - (gz_msl - gz_agl);
+                            const bool mask_pbl_cross =
+                                (ob.type <= 3) ||
+                                (is_ua_msl && obt != ObsType::RadarDBZ &&
+                                 gz_agl < SolverReal(800.0) && ob_z_agl < SolverReal(1000.0));
+                            if (mask_aware && mask_pbl_cross) {
                                 if (Kokkos::abs(g_land - static_cast<SolverReal>(ob.land_mask)) > SolverReal(0.5)) {
                                     w_loc *= SolverReal(0.02);
                                 }
@@ -993,7 +998,12 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
 
                         SolverReal rh = Kokkos::sqrt(dh2) * inv_rh;
                         SolverReal w_loc = gaspari_cohn(rh) * gaspari_cohn(rz);
-                        if (mask_aware && ob.type <= 3) {
+                        const SolverReal ob_z_agl = static_cast<SolverReal>(ob.z_m) - (gz_msl - gz_agl);
+                        const bool mask_pbl_cross =
+                            (ob.type <= 3) ||
+                            (is_ua_msl && obt != ObsType::RadarDBZ &&
+                             gz_agl < SolverReal(800.0) && ob_z_agl < SolverReal(1000.0));
+                        if (mask_aware && mask_pbl_cross) {
                             SolverReal diff_mask = Kokkos::abs(g_land - static_cast<SolverReal>(ob.land_mask));
                             if (diff_mask > SolverReal(0.5)) {
                                 w_loc *= SolverReal(0.02);
@@ -1347,13 +1357,14 @@ void hydrostatic_rebalance(const Grid& grid, const ReferenceState& ref, State& s
                 pi_hyd[k] = pi_hyd[k - 1] + dpi_dz * static_cast<SolverReal>(dz_w(k, j, i));
             }
 
-            // Preserve existing surface or model-top synoptic pi_p anchor when nonzero
-            // (prevents wiping out synoptic highs/lows by subtracting the column mean!).
+            // Prefer top-down anchoring to model-top pitop_old (zero free-tropospheric pressure
+            // domes for PBL thermal increments, matching gale_da.cpp); fall back to pi0_old only
+            // when a legacy init file populated surface p_sfc with pitop_old == 0.
             SolverReal shift = SolverReal(0.0);
-            if (Kokkos::abs(pi0_old) > SolverReal(1.0e-8)) {
-                shift = pi0_old - pi_hyd[0];
-            } else if (Kokkos::abs(pitop_old) > SolverReal(1.0e-8)) {
+            if (Kokkos::abs(pitop_old) > SolverReal(1.0e-8)) {
                 shift = pitop_old - pi_hyd[nz - 1];
+            } else if (Kokkos::abs(pi0_old) > SolverReal(1.0e-8)) {
+                shift = pi0_old - pi_hyd[0];
             } else {
                 shift = -pi_hyd[nz - 1];
             }

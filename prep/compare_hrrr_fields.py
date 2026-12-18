@@ -3,7 +3,7 @@
 
 Fetches only the required GRIB2 byte ranges (~1-2 MB/field) from NOAA AWS HRRR `.idx` files,
 computes spatial RMSE / Bias / Pearson r over HRRR CONUS coverage at +3h & +6h, and renders
-minimal CMRA-style 2-pane real-map PNGs with Natural Earth 50m vector outlines.
+minimal NWS-style 2-pane real-map PNGs with Natural Earth 50m vector outlines.
 """
 
 from __future__ import annotations

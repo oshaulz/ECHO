@@ -6,7 +6,7 @@ ECHO's async ForecastWriter:
   Header (<6if, 28 B): magic=0x45434853, version=1, ny_s, nx_s, n_fields=8, hour_idx, lead_sec
   Slabs (8 x ny_s x nx_s float32): dbz_comp, precip_total, t2m, q2m, wind10m, u500, v500, h_topo
 
-Renders crisp minimal CMRA-style real-map PNGs + rolling animated H.264 MP4s (or legacy GIFs)
+Renders crisp minimal NWS-style real-map PNGs + rolling animated H.264 MP4s (or legacy GIFs)
 at 15-minute or hourly cadence using Natural Earth 50m outlines.
 """
 
@@ -249,7 +249,7 @@ def render_stream_dir(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Render live ECHO binary stream snapshots into CMRA-style PNGs & MP4/GIFs")
+    ap = argparse.ArgumentParser(description="Render live ECHO binary stream snapshots into NWS-style PNGs & MP4/GIFs")
     ap.add_argument("--stream-dir", required=True, help="Directory containing atomic f{HHH}.bin / f{HHH}m{MM}.bin snapshots")
     ap.add_argument("--out-dir", required=True, help="Output directory for live_*.png and live_*.mp4 (or live_*.gif)")
     ap.add_argument("--preset", default="hrrr_hrdps_2km", help="ECHO domain preset (default hrrr_hrdps_2km)")
