@@ -29,26 +29,27 @@ https://github.com/user-attachments/assets/344ff4c4-641f-4e52-ad2e-ce99500e866e
 
 ## Benchmarks & Validation
 
-![ECHO 2 km v4 Validation](assets/benchmarks/echo_v4_validation.png)
+![ECHO 2 km Validation](assets/benchmarks/echo_validation.png)
 
-### Southern Plains 2 km Outbreak (`2026-12-05 21Z → 03Z`, ECHO v4 vs. v3, GDPS 15 km & NOAA HRRR 3 km)
+### Southern Plains 2 km Outbreak (`2026-12-05 21Z → 03Z`, ECHO 2 km vs. GDPS 15 km & NOAA HRRR 3 km)
 
 Verified against **133 live METAR/ASOS stations (`+03 h / 00Z`)** and **Observed MRMS (`+01..+06 h`)** on `640 × 512 × 60`:
 
-| Surface Metric (`+03 h`, n = 129–133) | GDPS 15 km (LBC) | ECHO 2 km v3 | **ECHO 2 km v4** | Skill vs. GDPS |
-| :--- | :---: | :---: | :---: | :---: |
-| **2 m Temp RMSE / Bias (K) ↓** | 1.886 / `-0.08` | 1.772 / `-1.28` | **1.266** / **`-0.50`** | **`+32.9%`** |
-| **2 m Moisture RMSE / Bias (g/kg) ↓** | 1.006 / `-0.37` | 0.905 / `-0.22` | **0.891** / **`-0.05`** | **`+11.4%`** |
-| **10 m Meridional Wind `V10m` RMSE (m/s) ↓** | 2.778 | 2.001 | **1.925** | **`+30.7%`** |
-| **10 m Wind Speed RMSE (m/s) ↓** | 2.427 | 1.923 | **1.854** | **`+23.6%`** |
-| **10 m Wind Vector RMSE / Dir MAE ↓** | 3.423 / `33.0°` | 2.632 / `26.3°` | **2.613** / **`25.1°`** | **`+23.7%`** |
-
-| Radar & Storm Structure (vs. MRMS) | HRRR 3 km | ECHO 2 km v3 | **ECHO 2 km v4** |
+| Surface Metric (`+03 h`, n = 129–133) | GDPS 15 km (LBC) | **ECHO 2 km** | Skill vs. GDPS |
 | :--- | :---: | :---: | :---: |
-| **`+03 h` MRMS FSS 20 km (`≥35 dBZ`) ↑** | 0.281 | 0.309 | **0.296** *(beats HRRR)* |
-| **`+06 h` MRMS FSS 20 / 40 km (`≥15 dBZ`) ↑** | 0.681 / 0.733 | 0.733 / 0.788 | **0.734 / 0.788** (`FBI = 0.94`) |
-| **Peak Updraft `max w` / `UH 2–5 km`** | — | `20.4 m/s` / `452 m²/s²` | **`25.7 m/s` (`+26%`) / `624 m²/s²` (`+38%`)** |
-| **Peak Hail / SW TX Core `dBZ p99`** | — / `49.1 dBZ` | `31.9 mm` / `49.9 dBZ` | **`35.2 mm` / `52.3 dBZ`** |
+| **2 m Temp RMSE / Bias (K) ↓** | 1.886 / `-0.08` | **1.266** / **`-0.50`** | **`+32.9%`** |
+| **2 m Moisture RMSE / Bias (g/kg) ↓** | 1.006 / `-0.37` | **0.891** / **`-0.05`** | **`+11.4%`** |
+| **10 m Zonal Wind `U10m` RMSE (m/s) ↓** | 2.000 | **1.767** | **`+11.6%`** |
+| **10 m Meridional Wind `V10m` RMSE (m/s) ↓** | 2.778 | **1.925** | **`+30.7%`** |
+| **10 m Wind Speed RMSE (m/s) ↓** | 2.427 | **1.854** | **`+23.6%`** |
+| **10 m Wind Vector RMSE / Dir MAE ↓** | 3.423 / `33.0°` | **2.613** / **`25.1°`** | **`+23.7%`** |
+
+| Radar & Storm Structure (vs. Observed MRMS) | NOAA HRRR 3 km | **ECHO 2 km** |
+| :--- | :---: | :---: |
+| **`+03 h` MRMS FSS 20 km / 40 km (`≥35 dBZ`) ↑** | 0.281 / 0.396 | **0.296 / 0.400** |
+| **`+06 h` MRMS FSS 20 km / 40 km (`≥15 dBZ`) ↑** | 0.681 / 0.733 | **0.734 / 0.788** (`FBI = 0.94`) |
+| **Peak Updraft `max w` / `UH 2–5 km`** | — | **`25.7 m/s`** / **`624 m²/s²`** |
+| **Peak Hail / SW TX Core `dBZ p99`** | — / `49.1 dBZ` | **`35.2 mm`** / **`52.3 dBZ`** |
 
 ### Continental North America 2 km (`3200 × 2560 × 60`, `2026-12-15 12Z`)
 
@@ -58,8 +59,6 @@ Verified against **133 live METAR/ASOS stations (`+03 h / 00Z`)** and **Observed
 | **500 hPa Jet VecRMSE (m/s) ↓** | 3.23 / **2.37** | **3.56** / 3.70 | **4.08** / 4.33 | **4.31** / 4.74 | **4.15** / 4.88 |
 | **MRMS FSS 20 km (≥15 dBZ) ↑** | **0.653** / 0.648 | 0.598 / **0.606** | **0.631** / 0.624 | 0.489 / **0.523** | 0.364 / **0.394** |
 | **2 m Temp RMSE (K) ↓** | **4.22** / 4.55 | 4.70 / **4.43** | 6.18 / **5.83** | 8.54 / **7.21** | 6.91 / **5.21** |
-
-*See [docs/ECHO_V4_AUDIT_AND_VALIDATION.md](docs/ECHO_V4_AUDIT_AND_VALIDATION.md) for the full physics, numerical stability, and H100 verification audit.*
 
 ## Quick Start
 
