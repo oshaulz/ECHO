@@ -71,6 +71,9 @@ public:
 
     // Synchronize dry density and initial mass baselines from an ECHO State
     void import_from_state(const State& state);
+    // Resync conservative rho_dry_ to EOS + enforce bottom terrain-slip w(0)=w_kin(u,v) after an
+    // IAU increment step without resetting mass baselines or injecting dphi_diab_ (TRAP-DA-1).
+    void sync_rho_dry_after_iau(State& state);
     void export_to_state(State& state) const;
     void reset_mass_baselines(const State& state);
     void invalidate_halos() {
@@ -91,9 +94,11 @@ public:
     // Run 3-slab Tucker compression + RH>95% / flux-variance guard + Q-DEIM basis audit
     GaleCompressionStats run_tucker_qdeim_audit(const State& state, int ens_idx = 0);
 
-    const GaleStepStats&   last_stats() const { return stats_; }
-    const Gale3DHelmholtz& helmholtz()  const { return helm_; }
-    const View4D<double>&  rho_dry()    const { return rho_dry_; }
+    const GaleStepStats&      last_stats()   const { return stats_; }
+    const Gale3DHelmholtz&    helmholtz()    const { return helm_; }
+    const View4D<double>&     rho_dry()      const { return rho_dry_; }
+    const GaleView3D<double>& scratch_rhs()  const { return rhs_; }
+    const GaleView3D<double>& scratch_dphi() const { return dphi_; }
 
     // Public for NVCC extended __host__ __device__ lambda compatibility
     void init_metrics_and_workspace(double dt_init);

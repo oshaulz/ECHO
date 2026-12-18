@@ -74,6 +74,8 @@ bool parse_obs_type(const std::string& tok, int& out_type) {
     if (t == "w3d" || t == "9")      { out_type = static_cast<int>(da::ObsType::W3D); return true; }
     if (t == "t3d" || t == "temp3d" || t == "10") { out_type = static_cast<int>(da::ObsType::T3D); return true; }
     if (t == "psfc" || t == "p_sfc" || t == "ps" || t == "11") { out_type = static_cast<int>(da::ObsType::Psfc); return true; }
+    if (t == "radaru3d" || t == "12") { out_type = static_cast<int>(da::ObsType::RadarU3D); return true; }
+    if (t == "radarv3d" || t == "13") { out_type = static_cast<int>(da::ObsType::RadarV3D); return true; }
     return false;
 }
 
@@ -1799,26 +1801,28 @@ bool load_obs_csv(const std::string& path,
         }
     }
 
-    // Rotate paired Earth-relative (U10m, V10m) and (U3D, V3D) observations onto LCC grid axes in O(N)
+    // Rotate paired Earth-relative (U10m, V10m), (U3D, V3D), and (RadarU3D, RadarV3D) onto LCC grid axes in O(N)
     int unpaired_wind_skipped = 0;
     const int u10_t = static_cast<int>(da::ObsType::U10m);
     const int v10_t = static_cast<int>(da::ObsType::V10m);
     const int u3d_t = static_cast<int>(da::ObsType::U3D);
     const int v3d_t = static_cast<int>(da::ObsType::V3D);
+    const int ru3d_t = static_cast<int>(da::ObsType::RadarU3D);
+    const int rv3d_t = static_cast<int>(da::ObsType::RadarV3D);
     if (grid.cfg.enable_map_factors) {
         std::unordered_map<std::string, std::vector<size_t>> v_index;
         v_index.reserve(parsed.size() / 2 + 16);
         for (size_t b = 0; b < parsed.size(); ++b) {
             const int tb = parsed[b].ob.type;
-            if (tb == v10_t || tb == v3d_t) {
+            if (tb == v10_t || tb == v3d_t || tb == rv3d_t) {
                 v_index[parsed[b].station].push_back(b);
             }
         }
         for (size_t a = 0; a < parsed.size(); ++a) {
             if (parsed[a].rotated) continue;
             const int ta = parsed[a].ob.type;
-            if (ta != u10_t && ta != u3d_t) continue;
-            const int match_t = (ta == u10_t) ? v10_t : v3d_t;
+            if (ta != u10_t && ta != u3d_t && ta != ru3d_t) continue;
+            const int match_t = (ta == u10_t) ? v10_t : (ta == u3d_t ? v3d_t : rv3d_t);
             auto it = v_index.find(parsed[a].station);
             if (it == v_index.end()) continue;
             for (size_t b : it->second) {
@@ -1839,7 +1843,7 @@ bool load_obs_csv(const std::string& path,
     for (const auto& p : parsed) {
         if (grid.cfg.enable_map_factors && !p.rotated) {
             int tp = p.ob.type;
-            if (tp == u10_t || tp == v10_t || tp == u3d_t || tp == v3d_t) {
+            if (tp == u10_t || tp == v10_t || tp == u3d_t || tp == v3d_t || tp == ru3d_t || tp == rv3d_t) {
                 ++unpaired_wind_skipped;
                 continue;
             }
@@ -4018,7 +4022,9 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                                        State& state,
                                        const gale::Gale3DHelmholtz* helm,
                                        const Balanced3DVarConfig& cfg,
-                                       Balanced3DVarStats* stats_out) {
+                                       Balanced3DVarStats* stats_out,
+                                       const gale::GaleView3D<double>* ext_rhs,
+                                       const gale::GaleView3D<double>* ext_dphi) {
     if (stats_out != nullptr) *stats_out = Balanced3DVarStats{};
     if (obs.empty()) return 0;
 
@@ -4169,7 +4175,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         gale::hydrostatic_terrain_rebalance(grid, ref, state, true, /*anchor_surface=*/(n_psfc > 0));
         if (cfg.project_helmholtz && has_syn) {
             const double dt_proj = (helm->dt > 0.0) ? helm->dt : 60.0;
-            gale::sturm_liouville_continuity_project(grid, ref, *helm, state, dt_proj);
+            gale::sturm_liouville_continuity_project(grid, ref, *helm, state, dt_proj, ext_rhs, ext_dphi);
         }
     } else {
         da::hydrostatic_rebalance(grid, ref, state, /*anchor_surface=*/(n_psfc > 0));
@@ -4269,6 +4275,89 @@ double verify_balanced_3dvar_adjoint(const Grid& grid,
                          std::max(1.0e-12, std::sqrt(det3dvar::dot_phys(ux, ux) * det3dvar::dot_phys(py, py)));
 
     return std::max(err_b, err_u);
+}
+
+void couple_soil_to_da_increment(const Grid& grid,
+                                 const ReferenceState& ref,
+                                 const View4D<Real>& dth0_4d,
+                                 State& state,
+                                 double weight) {
+    if (weight <= 0.0) return;
+    const int ne = grid.cfg.n_ens;
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+    const Real w_r = static_cast<Real>(weight);
+
+    auto pip   = state.pi_p;
+    auto pib   = ref.pi_bar;
+    auto land  = state.sfc.land_mask;
+    auto swe   = state.sfc.snow_swe;
+    auto tsoil = state.sfc.t_soil;
+    auto tskin = state.sfc.t_skin;
+
+    Kokkos::parallel_for(
+        "io.couple_soil_da",
+        make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
+        KOKKOS_LAMBDA(int e, int j, int i) {
+            const Real f_land = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), land(j, i)));
+            if (f_land <= Real(0.01)) return;
+            const Real pi0 = Kokkos::max(Real(0.2), pib(0, j, i) + pip(e, 0, j, i));
+            const Real dT0_tot = Kokkos::max(Real(-8.0), Kokkos::min(Real(8.0), dth0_4d(e, 0, j, i) * pi0));
+            const Real dT0 = w_r * dT0_tot;
+            if (dT0 == Real(0.0)) return;
+            const bool has_snow = (swe(e, j, i) > Real(1.0));
+            const Real soil_cap = has_snow ? Real(273.15) : Real(340.0);
+            const Real skin_cap = (f_land > Real(0.99)) ? soil_cap : Real(340.0);
+            const Real t0_old = tsoil(e, 0, j, i);
+            const Real t0_new = Kokkos::max(Real(200.0), Kokkos::min(soil_cap, t0_old + Real(0.75) * dT0));
+            const Real t1_new = Kokkos::max(Real(200.0), Kokkos::min(Real(340.0), tsoil(e, 1, j, i) + Real(0.35) * dT0));
+            tsoil(e, 0, j, i) = t0_new;
+            tsoil(e, 1, j, i) = t1_new;
+            tskin(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(skin_cap, tskin(e, j, i) + f_land * (t0_new - t0_old)));
+        });
+}
+
+void couple_soil_from_bg_thp0(const Grid& grid,
+                              const ReferenceState& ref,
+                              const View3D<Real>& bg_thp0,
+                              State& state,
+                              double weight) {
+    if (weight <= 0.0) return;
+    const int ne = grid.cfg.n_ens;
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+    const Real w_r = static_cast<Real>(weight);
+
+    auto thp   = state.theta_p;
+    auto pip   = state.pi_p;
+    auto pib   = ref.pi_bar;
+    auto land  = state.sfc.land_mask;
+    auto swe   = state.sfc.snow_swe;
+    auto tsoil = state.sfc.t_soil;
+    auto tskin = state.sfc.t_skin;
+
+    Kokkos::parallel_for(
+        "io.couple_soil_da_bg0",
+        make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
+        KOKKOS_LAMBDA(int e, int j, int i) {
+            const Real f_land = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), land(j, i)));
+            if (f_land <= Real(0.01)) return;
+            const Real pi0 = Kokkos::max(Real(0.2), pib(0, j, i) + pip(e, 0, j, i));
+            const Real dT0_tot = Kokkos::max(Real(-8.0), Kokkos::min(Real(8.0), (thp(e, 0, j, i) - bg_thp0(e, j, i)) * pi0));
+            const Real dT0 = w_r * dT0_tot;
+            if (dT0 == Real(0.0)) return;
+            const bool has_snow = (swe(e, j, i) > Real(1.0));
+            const Real soil_cap = has_snow ? Real(273.15) : Real(340.0);
+            const Real skin_cap = (f_land > Real(0.99)) ? soil_cap : Real(340.0);
+            const Real t0_old = tsoil(e, 0, j, i);
+            const Real t0_new = Kokkos::max(Real(200.0), Kokkos::min(soil_cap, t0_old + Real(0.75) * dT0));
+            const Real t1_new = Kokkos::max(Real(200.0), Kokkos::min(Real(340.0), tsoil(e, 1, j, i) + Real(0.35) * dT0));
+            tsoil(e, 0, j, i) = t0_new;
+            tsoil(e, 1, j, i) = t1_new;
+            tskin(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(skin_cap, tskin(e, j, i) + f_land * (t0_new - t0_old)));
+        });
 }
 
 // ============================================================================
@@ -4380,10 +4469,10 @@ bool load_fused_radar_obs(const std::string& path,
                         }
                         da::Observation ou{static_cast<Real>(xm), static_cast<Real>(ym), static_cast<Real>(zm),
                                            ug, sig_uv, Real(1.0),
-                                           static_cast<int>(da::ObsType::U3D)};
+                                           static_cast<int>(da::ObsType::RadarU3D)};
                         da::Observation ov{static_cast<Real>(xm), static_cast<Real>(ym), static_cast<Real>(zm),
                                            vg, sig_uv, Real(1.0),
-                                           static_cast<int>(da::ObsType::V3D)};
+                                           static_cast<int>(da::ObsType::RadarV3D)};
                         obs_out.push_back(ou);
                         obs_out.push_back(ov);
                     }
@@ -4871,7 +4960,9 @@ bool apply_gridded_radar_da(const std::string& path,
                             const GriddedDAConfig& gcfg,
                             State& state,
                             const gale::Gale3DHelmholtz* helm,
-                            GriddedDAStats* stats_out) {
+                            GriddedDAStats* stats_out,
+                            const gale::GaleView3D<double>* ext_rhs,
+                            const gale::GaleView3D<double>* ext_dphi) {
     GriddedDAStats st{};
     if (stats_out) *stats_out = st;
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
@@ -5602,7 +5693,7 @@ bool apply_gridded_radar_da(const std::string& path,
                 Kokkos::deep_copy(state.v, h_v);
                 Kokkos::deep_copy(state.w, h_w);
                 auto pst = gale::sturm_liouville_continuity_project(
-                    grid, ref, *helm, state, gcfg.projection_dt_s);
+                    grid, ref, *helm, state, gcfg.projection_dt_s, ext_rhs, ext_dphi);
                 st.div_norm_before  = pst.div_norm_before;
                 st.div_norm_after   = pst.div_norm_after;
                 st.max_helm_rel_res = pst.max_helm_rel_res;
@@ -5620,7 +5711,7 @@ bool apply_gridded_radar_da(const std::string& path,
                 Grid grid_m1 = grid;
                 grid_m1.cfg.n_ens = 1;
                 auto pst = gale::sturm_liouville_continuity_project(
-                    grid_m1, ref, *helm, state, gcfg.projection_dt_s);
+                    grid_m1, ref, *helm, state, gcfg.projection_dt_s, ext_rhs, ext_dphi);
                 st.div_norm_before  = pst.div_norm_before;
                 st.div_norm_after   = pst.div_norm_after;
                 st.max_helm_rel_res = pst.max_helm_rel_res;
@@ -5997,6 +6088,7 @@ bool apply_gridded_radar_da(const std::string& path,
             st.n_updraft_cells > 0 || any_moisture_changed);
 #else
     (void)path; (void)grid; (void)ref; (void)gcfg; (void)state; (void)helm;
+    (void)stats_out; (void)ext_rhs; (void)ext_dphi;
     return false;
 #endif
 }

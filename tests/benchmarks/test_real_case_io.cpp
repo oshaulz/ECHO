@@ -1673,6 +1673,8 @@ int main(int argc, char* argv[]) {
             for (const auto& o : obs_nodup) {
                 if (o.type == static_cast<int>(echo::da::ObsType::U3D) ||
                     o.type == static_cast<int>(echo::da::ObsType::V3D) ||
+                    o.type == static_cast<int>(echo::da::ObsType::RadarU3D) ||
+                    o.type == static_cast<int>(echo::da::ObsType::RadarV3D) ||
                     o.type == static_cast<int>(echo::da::ObsType::W3D)) {
                     ++n_wind_superobs;
                 } else if (o.type == static_cast<int>(echo::da::ObsType::RadarDBZ)) {
@@ -3779,6 +3781,214 @@ int main(int argc, char* argv[]) {
                 const double dth_lock = static_cast<double>(h_thp_lk_a(0, k_cold, jm, ng_l + 1)) - thp_before_lock;
                 check(dth_lock >= -1.0e-7,
                       "Phase A (13B-lock): Single-sign lock prevents heated [1200,2500)m cell from cooling/oscillating");
+            }
+
+            // -----------------------------------------------------------------
+            // [13C] Tier-0 Wave 2b Regression Suite:
+            //   13C-1: load_fused_radar_obs emits RadarU3D/RadarV3D (0 synoptic U3D/V3D)
+            //   13C-2: sturm_liouville_continuity_project borrowed scratch matches standalone < 1e-12
+            //   13C-3: Unified Bloom-Hann IAU + sync_rho_dry_after_iau has < 1e-6 EOS drift on EVERY step
+            //   13C-4: Coastal f_land=0.51 snowy-coast soil coupling (0 spike @ dT0=0, exact f_land*dT0)
+            // -----------------------------------------------------------------
+            {
+                // [13C-1] RadarU3D/RadarV3D emission from fused radar
+                std::vector<echo::da::Observation> rad_uv_obs;
+                echo::io::FusedRadarConfig rcfg_uv;
+                rcfg_uv.horiz_stride = 2;
+                rcfg_uv.vert_stride = 2;
+                rcfg_uv.assimilate_uv = true;
+                rcfg_uv.assimilate_w = true;
+                rcfg_uv.assimilate_dbz = true;
+                check(echo::io::load_fused_radar_obs(radar_nc, *grid, rcfg_uv, rad_uv_obs),
+                      "Tier-0 (13C-1): load_fused_radar_obs succeeded");
+                int n_ru = 0, n_rv = 0, n_syn_u = 0, n_syn_v = 0;
+                for (const auto& o : rad_uv_obs) {
+                    if (o.type == static_cast<int>(echo::da::ObsType::RadarU3D)) ++n_ru;
+                    else if (o.type == static_cast<int>(echo::da::ObsType::RadarV3D)) ++n_rv;
+                    else if (o.type == static_cast<int>(echo::da::ObsType::U3D)) ++n_syn_u;
+                    else if (o.type == static_cast<int>(echo::da::ObsType::V3D)) ++n_syn_v;
+                }
+                std::cout << "  [13C-1] FusedRadar ObsTypes: RadarU3D=" << n_ru << ", RadarV3D=" << n_rv
+                          << ", U3D=" << n_syn_u << ", V3D=" << n_syn_v << "\n";
+                check(n_ru > 0 && n_rv > 0 && n_syn_u == 0 && n_syn_v == 0,
+                      "Tier-0 (13C-1): load_fused_radar_obs emits RadarU3D/RadarV3D (0 synoptic U3D/V3D)");
+
+                // [13C-2] Borrowed scratch parity in sturm_liouville_continuity_project
+                echo::GridConfig pcfg;
+                pcfg.nx = 16; pcfg.ny = 16; pcfg.nz = 16; pcfg.n_ens = 1;
+                pcfg.dx = 2000.0; pcfg.dy = 2000.0; pcfg.z_top = 16000.0;
+                pcfg.bc_x = echo::BoundaryType::Open;
+                pcfg.bc_y = echo::BoundaryType::Open;
+                echo::Grid pg(pcfg);
+                echo::ReferenceState pr(pg);
+                pr.init_constant_N(pg, 290.0, 0.01);
+                echo::ModelConfig pmcfg;
+                pmcfg.dycore = echo::DycoreType::GALE;
+                pmcfg.dt = 60.0;
+                pmcfg.enable_microphysics = true;
+                pmcfg.gale.n_fast_modes = 8;
+                echo::gale::Gale3DDycore pdyc(pg, pr, pmcfg, pmcfg.gale);
+
+                echo::State ps_std(pcfg), ps_ext(pcfg);
+                ps_std.init_moisture_from_ref(pr);
+                {
+                    auto hu = Kokkos::create_mirror_view(ps_std.u);
+                    auto hv = Kokkos::create_mirror_view(ps_std.v);
+                    auto hw = Kokkos::create_mirror_view(ps_std.w);
+                    for (int k = 0; k < pcfg.nz; ++k) {
+                        for (int j = 0; j < pcfg.ny; ++j) {
+                            for (int i = 0; i < pcfg.nx; ++i) {
+                                const double sx = std::sin(2.0 * 3.141592653589793 * (i + 0.5) / pcfg.nx);
+                                const double sy = std::sin(2.0 * 3.141592653589793 * (j + 0.5) / pcfg.ny);
+                                const double sz = std::sin(3.141592653589793 * (k + 0.5) / pcfg.nz);
+                                hu(0, k, pcfg.ng + j, pcfg.ng + i) = static_cast<echo::Real>(3.0 * sx * sy * sz);
+                                hv(0, k, pcfg.ng + j, pcfg.ng + i) = static_cast<echo::Real>(-2.0 * sx * sy * sz);
+                                hw(0, k, pcfg.ng + j, pcfg.ng + i) = static_cast<echo::Real>(0.4 * sx * sy * sz);
+                            }
+                        }
+                    }
+                    Kokkos::deep_copy(ps_std.u, hu);
+                    Kokkos::deep_copy(ps_std.v, hv);
+                    Kokkos::deep_copy(ps_std.w, hw);
+                }
+                Kokkos::deep_copy(ps_ext.u, ps_std.u);
+                Kokkos::deep_copy(ps_ext.v, ps_std.v);
+                Kokkos::deep_copy(ps_ext.w, ps_std.w);
+                Kokkos::deep_copy(ps_ext.theta_p, ps_std.theta_p);
+                Kokkos::deep_copy(ps_ext.pi_p, ps_std.pi_p);
+                Kokkos::deep_copy(ps_ext.qv, ps_std.qv);
+
+                echo::gale::sturm_liouville_continuity_project(pg, pr, pdyc.helmholtz(), ps_std, 60.0);
+                echo::gale::sturm_liouville_continuity_project(
+                    pg, pr, pdyc.helmholtz(), ps_ext, 60.0, &pdyc.scratch_rhs(), &pdyc.scratch_dphi());
+
+                auto hu1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ps_std.u);
+                auto hu2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ps_ext.u);
+                auto hv1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ps_std.v);
+                auto hv2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ps_ext.v);
+                auto hw1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ps_std.w);
+                auto hw2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ps_ext.w);
+                double max_proj_diff = 0.0;
+                for (int k = 0; k < pcfg.nz; ++k) {
+                    for (int j = 0; j < pcfg.ny; ++j) {
+                        const int gj = pcfg.ng + j;
+                        for (int i = 0; i < pcfg.nx; ++i) {
+                            const int gi = pcfg.ng + i;
+                            max_proj_diff = std::max(max_proj_diff, std::abs(static_cast<double>(hu1(0, k, gj, gi) - hu2(0, k, gj, gi))));
+                            max_proj_diff = std::max(max_proj_diff, std::abs(static_cast<double>(hv1(0, k, gj, gi) - hv2(0, k, gj, gi))));
+                            max_proj_diff = std::max(max_proj_diff, std::abs(static_cast<double>(hw1(0, k, gj, gi) - hw2(0, k, gj, gi))));
+                        }
+                    }
+                }
+                std::cout << "  [13C-2] Borrowed-Scratch Continuity Projection: max_diff=" << std::scientific
+                          << std::setprecision(2) << max_proj_diff << std::fixed << "\n";
+                check(max_proj_diff < 1.0e-12,
+                      "Tier-0 (13C-2): borrowed scratch continuity projection matches standalone < 1e-12");
+
+                // [13C-3] Unified Bloom-Hann IAU + sync_rho_dry_after_iau: < 1e-6 EOS drift on EVERY step
+                echo::State is_st(pcfg);
+                is_st.init_moisture_from_ref(pr);
+                pdyc.import_from_state(is_st);
+                const int n_iau_t = 5;
+                echo::da::IAUIncrement inc_t(pcfg, n_iau_t);
+                Kokkos::deep_copy(inc_t.du, is_st.u);
+                Kokkos::deep_copy(inc_t.dv, is_st.v);
+                Kokkos::deep_copy(inc_t.dw, is_st.w);
+                Kokkos::deep_copy(inc_t.dtheta_p, is_st.theta_p);
+                Kokkos::deep_copy(inc_t.dpi_p, is_st.pi_p);
+                Kokkos::deep_copy(inc_t.dqv, is_st.qv);
+
+                // Synthesize analysis state (x_b + delta)
+                Kokkos::deep_copy(is_st.theta_p, echo::Real(2.0));
+                Kokkos::deep_copy(is_st.pi_p, echo::Real(0.0008));
+                Kokkos::deep_copy(is_st.u, echo::Real(4.0));
+                echo::da::init_iau_from_analysis(pg, is_st, inc_t);
+
+                auto h_thb_p = pr.host_theta_bar();
+                auto h_pib_p = pr.host_pi_bar();
+                double max_eos_drift = 0.0;
+                for (int s = 1; s <= n_iau_t; ++s) {
+                    echo::da::apply_iau_step(pg, inc_t, is_st, s);
+                    pdyc.sync_rho_dry_after_iau(is_st);
+                    auto h_rd = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, pdyc.rho_dry());
+                    auto h_tp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, is_st.theta_p);
+                    auto h_pp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, is_st.pi_p);
+                    auto h_qv = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, is_st.qv);
+                    for (int k = 0; k < pcfg.nz; ++k) {
+                        for (int j = 0; j < pcfg.ny; ++j) {
+                            const int gj = pcfg.ng + j;
+                            for (int i = 0; i < pcfg.nx; ++i) {
+                                const int gi = pcfg.ng + i;
+                                const double th_t = static_cast<double>(h_thb_p(k, gj, gi)) + static_cast<double>(h_tp(0, k, gj, gi));
+                                const double pi_t = static_cast<double>(h_pib_p(k, gj, gi)) + static_cast<double>(h_pp(0, k, gj, gi));
+                                const double qv_t = std::max(0.0, static_cast<double>(h_qv(0, k, gj, gi)));
+                                const double rho_eos = (echo::phys::p0 / (echo::phys::Rd * th_t * (1.0 + echo::phys::rv_rd_m1 * qv_t))) *
+                                                       std::pow(pi_t, echo::phys::cv / echo::phys::Rd);
+                                max_eos_drift = std::max(max_eos_drift, std::abs(h_rd(0, k, j, i) - rho_eos) / std::max(1.0e-12, rho_eos));
+                            }
+                        }
+                    }
+                }
+                auto h_tp_end = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, is_st.theta_p);
+                const double thp_rec_err = std::abs(static_cast<double>(h_tp_end(0, 2, pcfg.ng + 4, pcfg.ng + 4)) - 2.0);
+                std::cout << "  [13C-3] Bloom-Hann IAU + sync_rho_dry_after_iau: max_eos_drift="
+                          << std::scientific << std::setprecision(2) << max_eos_drift
+                          << ", thp_rec_err=" << thp_rec_err << std::fixed << "\n";
+                check(max_eos_drift < 1.0e-6 && thp_rec_err < 1.0e-5,
+                      "Tier-0 (13C-3): Bloom-Hann IAU + sync_rho_dry_after_iau maintains < 1e-6 EOS drift every step");
+
+                // [13C-4] Coastal f_land=0.51 snowy-coast soil coupling (zero -7.7 K spike & exact f_land shift)
+                echo::State cs_st(pcfg);
+                const int gjc = pcfg.ng + 4, gic = pcfg.ng + 4;
+                const double f_land_c = 0.51;
+                const double t0_init = 262.0, t1_init = 264.0, t_water_c = 278.0;
+                const double tskin_init = f_land_c * t0_init + (1.0 - f_land_c) * t_water_c;  // 269.84 K
+                {
+                    auto h_lm = Kokkos::create_mirror_view(cs_st.sfc.land_mask);
+                    auto h_sw = Kokkos::create_mirror_view(cs_st.sfc.snow_swe);
+                    auto h_ts = Kokkos::create_mirror_view(cs_st.sfc.t_skin);
+                    auto h_so = Kokkos::create_mirror_view(cs_st.sfc.t_soil);
+                    Kokkos::deep_copy(h_lm, echo::Real(0.0));
+                    Kokkos::deep_copy(h_sw, echo::Real(0.0));
+                    Kokkos::deep_copy(h_ts, echo::Real(278.0));
+                    Kokkos::deep_copy(h_so, echo::Real(278.0));
+                    h_lm(gjc, gic)    = static_cast<echo::Real>(f_land_c);
+                    h_sw(0, gjc, gic) = echo::Real(25.0);  // Snowy coast!
+                    h_ts(0, gjc, gic) = static_cast<echo::Real>(tskin_init);
+                    h_so(0, 0, gjc, gic) = static_cast<echo::Real>(t0_init);
+                    h_so(0, 1, gjc, gic) = static_cast<echo::Real>(t1_init);
+                    Kokkos::deep_copy(cs_st.sfc.land_mask, h_lm);
+                    Kokkos::deep_copy(cs_st.sfc.snow_swe, h_sw);
+                    Kokkos::deep_copy(cs_st.sfc.t_skin, h_ts);
+                    Kokkos::deep_copy(cs_st.sfc.t_soil, h_so);
+                }
+                // (a) Zero DA increment: MUST produce exact 0.0 K shift (no -7.7 K snowy-coast overwrite!)
+                echo::View4D<echo::Real> dth_zero("t13c.dth0", 1, pcfg.nz, pcfg.ny_tot(), pcfg.nx_tot());
+                Kokkos::deep_copy(dth_zero, echo::Real(0.0));
+                echo::io::couple_soil_to_da_increment(pg, pr, dth_zero, cs_st, 1.0);
+                auto h_ts_z = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cs_st.sfc.t_skin);
+                const double zero_spike = std::abs(static_cast<double>(h_ts_z(0, gjc, gic)) - tskin_init);
+
+                // (b) +2.0 K atmospheric increment ramped over 5 Bloom-Hann IAU steps
+                const double pi0_c = static_cast<double>(h_pib_p(0, gjc, gic));
+                Kokkos::deep_copy(dth_zero, static_cast<echo::Real>(2.0 / pi0_c));
+                for (int s = 1; s <= 5; ++s) {
+                    echo::io::couple_soil_to_da_increment(pg, pr, dth_zero, cs_st, echo::da::iau_hann_weight(s, 5));
+                }
+                auto h_ts_a = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cs_st.sfc.t_skin);
+                auto h_so_a = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cs_st.sfc.t_soil);
+                const double dt0_got = static_cast<double>(h_so_a(0, 0, gjc, gic)) - t0_init;
+                const double dt1_got = static_cast<double>(h_so_a(0, 1, gjc, gic)) - t1_init;
+                const double dts_got = static_cast<double>(h_ts_a(0, gjc, gic)) - tskin_init;
+                const double dts_exp = f_land_c * dt0_got;
+                std::cout << "  [13C-4] Coastal f_land=0.51 Snowy-Coast Soil Coupling: zero_spike="
+                          << std::scientific << std::setprecision(2) << zero_spike << std::fixed
+                          << std::setprecision(4) << " K | dT_soil0=" << dt0_got
+                          << " K, dT_soil1=" << dt1_got << " K, dT_skin=" << dts_got
+                          << " K (expect " << dts_exp << " K)\n";
+                check(zero_spike < 1.0e-5 && std::abs(dt0_got - 1.5) < 1.0e-3 &&
+                          std::abs(dt1_got - 0.7) < 1.0e-3 && std::abs(dts_got - dts_exp) < 1.0e-3,
+                      "Tier-0 (13C-4): snowy-coast soil coupling has 0 spike & exact f_land * dT0 composite shift");
             }
         }
 

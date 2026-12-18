@@ -6,7 +6,42 @@
 
 namespace echo::da {
 
+namespace detail {
+struct DesrAccum {
+    double sum_d2;
+    double sum_sp;
+    double d2_n[4];
+    double b2_n[4];
+    double chi2[4];
+    int    cnt[4];
+
+    ECHO_INLINE DesrAccum() : sum_d2(0.0), sum_sp(0.0) {
+        for (int c = 0; c < 4; ++c) {
+            d2_n[c] = 0.0;
+            b2_n[c] = 0.0;
+            chi2[c] = 0.0;
+            cnt[c]  = 0;
+        }
+    }
+    KOKKOS_DEFAULTED_FUNCTION DesrAccum(const DesrAccum&) = default;
+    KOKKOS_DEFAULTED_FUNCTION DesrAccum& operator=(const DesrAccum&) = default;
+
+    ECHO_INLINE void operator+=(const DesrAccum& o) {
+        sum_d2 += o.sum_d2;
+        sum_sp += o.sum_sp;
+        for (int c = 0; c < 4; ++c) {
+            d2_n[c] += o.d2_n[c];
+            b2_n[c] += o.b2_n[c];
+            chi2[c] += o.chi2[c];
+            cnt[c]  += o.cnt[c];
+        }
+    }
+};
+}  // namespace detail
+
 namespace {
+
+using detail::DesrAccum;
 
 constexpr int MAX_ENS = 64;
 
@@ -190,12 +225,13 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
                                  wy_d * ((1.0 - wx_d) * p01 + wx_d * p11));
     }
 
-    // 3D observation: match upper-air RAOB/AMDAR and fused 3D radar obs (U3D/V3D/W3D/RadarDBZ)
+    // 3D observation: match upper-air RAOB/AMDAR and fused 3D radar obs (U3D/V3D/W3D/RadarDBZ/RadarU3D/RadarV3D)
     // against true MSL z_s(k) (consistent with apply_surface_obs_oi and prep/ingest_fused_radar.py).
     const bool use_msl = (otype == ObsType::Theta3D || otype == ObsType::Qv3D ||
                           otype == ObsType::U3D || otype == ObsType::V3D ||
                           otype == ObsType::W3D || otype == ObsType::T3D ||
-                          otype == ObsType::RadarDBZ);
+                          otype == ObsType::RadarDBZ ||
+                          otype == ObsType::RadarU3D || otype == ObsType::RadarV3D);
     Real z_ref = use_msl ? Real(0.0) : z_w(0, gj0, gi0);
     int k0 = 0;
     Real wz = Real(0.0);
@@ -222,8 +258,10 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
                 return (th_bar(k, jj, ii) + thp(e, k, jj, ii)) * pi_t;
             }
             if (otype == ObsType::Qv3D)    return qv(e, k, jj, ii);
-            if (otype == ObsType::U3D)     return Real(0.5) * (u(e, k, jj, ii) + u(e, k, jj, ii + 1));
-            if (otype == ObsType::V3D)     return Real(0.5) * (v(e, k, jj, ii) + v(e, k, jj + 1, ii));
+            if (otype == ObsType::U3D || otype == ObsType::RadarU3D)
+                return Real(0.5) * (u(e, k, jj, ii) + u(e, k, jj, ii + 1));
+            if (otype == ObsType::V3D || otype == ObsType::RadarV3D)
+                return Real(0.5) * (v(e, k, jj, ii) + v(e, k, jj + 1, ii));
             if (otype == ObsType::W3D)     return Real(0.5) * (w(e, k, jj, ii) + w(e, k + 1, jj, ii));
             if (otype == ObsType::RadarDBZ) {
                 const Real pi_t = Kokkos::max(Real(0.05), pi_bar(k, jj, ii) + pip(e, k, jj, ii));
@@ -269,6 +307,38 @@ struct ObsLocRadii {
     SolverReal inv_rz;
 };
 
+ECHO_INLINE bool is_radar_obs(ObsType obt) {
+    return obt == ObsType::RadarDBZ || obt == ObsType::W3D ||
+           obt == ObsType::RadarU3D || obt == ObsType::RadarV3D;
+}
+
+// 4-class Desroziers/chi^2 partition: 0=Sfc, 1=Psfc, 2=UpperAir, 3=Radar
+ECHO_INLINE int obs_class_index(ObsType obt) {
+    if (obt == ObsType::T2m || obt == ObsType::Q2m ||
+        obt == ObsType::U10m || obt == ObsType::V10m) return 0;
+    if (obt == ObsType::Psfc) return 1;
+    if (is_radar_obs(obt))    return 3;
+    return 2;
+}
+
+inline double macro_avg_chi2(const DesrAccum& acc) {
+    double sum_ge10 = 0.0, sum_any = 0.0;
+    int n_ge10 = 0, n_any = 0;
+    for (int c = 0; c < 4; ++c) {
+        if (acc.cnt[c] > 0) {
+            const double avg_c = acc.chi2[c] / static_cast<double>(acc.cnt[c]);
+            sum_any += avg_c;
+            ++n_any;
+            if (acc.cnt[c] >= 10) {
+                sum_ge10 += avg_c;
+                ++n_ge10;
+            }
+        }
+    }
+    if (n_ge10 > 0) return sum_ge10 / static_cast<double>(n_ge10);
+    return (n_any > 0) ? (sum_any / static_cast<double>(n_any)) : 0.0;
+}
+
 ECHO_INLINE ObsLocRadii get_obs_loc_radii(ObsType obt, bool adaptive_obs_loc,
                                           SolverReal base_inv_rh, SolverReal base_cut2, SolverReal base_inv_rz,
                                           SolverReal rad_inv_rh, SolverReal rad_cut2, SolverReal rad_inv_rz,
@@ -277,7 +347,7 @@ ECHO_INLINE ObsLocRadii get_obs_loc_radii(ObsType obt, bool adaptive_obs_loc,
     if (!adaptive_obs_loc) {
         return ObsLocRadii{base_inv_rh, base_cut2, base_inv_rz};
     }
-    if (obt == ObsType::RadarDBZ || obt == ObsType::W3D) {
+    if (is_radar_obs(obt)) {
         return ObsLocRadii{rad_inv_rh, rad_cut2, rad_inv_rz};
     }
     if (obt == ObsType::T2m || obt == ObsType::Q2m ||
@@ -287,12 +357,91 @@ ECHO_INLINE ObsLocRadii get_obs_loc_radii(ObsType obt, bool adaptive_obs_loc,
     return ObsLocRadii{ua_inv_rh, ua_cut2, ua_inv_rz};
 }
 
-// Compute RMSE and mean spread in observation space
+ECHO_INLINE SolverReal eval_obs_loc_weight(
+    const Observation& ob,
+    SolverReal gx, SolverReal gy, SolverReal gz_msl, SolverReal gz_agl, SolverReal g_land,
+    bool has_y, bool mask_aware, bool adaptive_loc,
+    SolverReal inv_rh, SolverReal cutoff_h2, SolverReal inv_rz,
+    SolverReal rad_inv_rh, SolverReal rad_cut2, SolverReal rad_inv_rz,
+    SolverReal sfc_inv_rh, SolverReal sfc_cut2, SolverReal sfc_inv_rz,
+    SolverReal ua_inv_rh,  SolverReal ua_cut2,  SolverReal ua_inv_rz) {
+    const auto obt = static_cast<ObsType>(ob.type);
+    const ObsLocRadii loc = get_obs_loc_radii(
+        obt, adaptive_loc,
+        inv_rh, cutoff_h2, inv_rz,
+        rad_inv_rh, rad_cut2, rad_inv_rz,
+        sfc_inv_rh, sfc_cut2, sfc_inv_rz,
+        ua_inv_rh, ua_cut2, ua_inv_rz);
+    const SolverReal dx_o = gx - static_cast<SolverReal>(ob.x_m);
+    const SolverReal dy_o = has_y ? (gy - static_cast<SolverReal>(ob.y_m)) : SolverReal(0.0);
+    const SolverReal dh2  = dx_o * dx_o + dy_o * dy_o;
+    if (dh2 >= loc.cutoff_h2) return SolverReal(0.0);
+    const bool is_ua_msl = (obt == ObsType::Theta3D || obt == ObsType::Qv3D ||
+                            obt == ObsType::U3D || obt == ObsType::V3D ||
+                            obt == ObsType::W3D || obt == ObsType::T3D ||
+                            obt == ObsType::RadarDBZ ||
+                            obt == ObsType::RadarU3D || obt == ObsType::RadarV3D);
+    const SolverReal dz_o = (obt == ObsType::Psfc)
+                                ? Kokkos::max(SolverReal(0.0), gz_agl)
+                                : Kokkos::abs((is_ua_msl ? gz_msl : gz_agl) -
+                                              static_cast<SolverReal>(ob.z_m));
+    const SolverReal rz = dz_o * loc.inv_rz;
+    if (rz >= SolverReal(2.0)) return SolverReal(0.0);
+
+    SolverReal w_loc = gaspari_cohn(Kokkos::sqrt(dh2) * loc.inv_rh) * gaspari_cohn(rz);
+    const SolverReal ob_z_agl = static_cast<SolverReal>(ob.z_m) - (gz_msl - gz_agl);
+    const bool mask_pbl_cross =
+        (ob.type <= 3) ||
+        (is_ua_msl && !is_radar_obs(obt) &&
+         gz_agl < SolverReal(800.0) && ob_z_agl < SolverReal(1000.0));
+    if (mask_aware && mask_pbl_cross) {
+        if (Kokkos::abs(g_land - static_cast<SolverReal>(ob.land_mask)) > SolverReal(0.5)) {
+            w_loc *= SolverReal(0.02);
+        }
+    }
+    return (w_loc < SolverReal(1.0e-5)) ? SolverReal(0.0) : w_loc;
+}
+
+// Count radar observations in the 3x3 CSR tile neighborhood with w_loc > 0 (for Fisher R-inflation)
+ECHO_INLINE int count_local_radar_obs(
+    int tx_lo, int tx_hi, int ty_lo, int ty_hi, int n_tx,
+    const View1D<int>& tile_offsets, const View1D<int>& qc_ok, const View1D<Observation>& obs_dev,
+    SolverReal gx, SolverReal gy, SolverReal gz_msl, SolverReal gz_agl, SolverReal g_land,
+    bool has_y, bool mask_aware, bool adaptive_loc,
+    SolverReal inv_rh, SolverReal cutoff_h2, SolverReal inv_rz,
+    SolverReal rad_inv_rh, SolverReal rad_cut2, SolverReal rad_inv_rz,
+    SolverReal sfc_inv_rh, SolverReal sfc_cut2, SolverReal sfc_inv_rz,
+    SolverReal ua_inv_rh,  SolverReal ua_cut2,  SolverReal ua_inv_rz) {
+    int n_rad = 0;
+    for (int ty = ty_lo; ty <= ty_hi; ++ty) {
+        for (int tx = tx_lo; tx <= tx_hi; ++tx) {
+            const int tid   = ty * n_tx + tx;
+            const int m_beg = tile_offsets(tid);
+            const int m_end = tile_offsets(tid + 1);
+            for (int m = m_beg; m < m_end; ++m) {
+                if (qc_ok(m) == 0) continue;
+                const Observation ob = obs_dev(m);
+                if (!is_radar_obs(static_cast<ObsType>(ob.type))) continue;
+                if (eval_obs_loc_weight(ob, gx, gy, gz_msl, gz_agl, g_land,
+                                        has_y, mask_aware, adaptive_loc,
+                                        inv_rh, cutoff_h2, inv_rz,
+                                        rad_inv_rh, rad_cut2, rad_inv_rz,
+                                        sfc_inv_rh, sfc_cut2, sfc_inv_rz,
+                                        ua_inv_rh, ua_cut2, ua_inv_rz) > SolverReal(0.0)) {
+                    ++n_rad;
+                }
+            }
+        }
+    }
+    return n_rad;
+}
+
+// Compute RMSE, mean spread, and dimensionless macro-averaged chi^2 in observation space
 void evaluate_obs_space_stats(const Grid& grid, const ReferenceState& ref,
                               const View1D<Observation>& obs_dev,
                               const View1D<int>& qc_ok,
                               const State& state,
-                              double& rmse_out, double& spread_out) {
+                              double& rmse_out, double& spread_out, double& chi2_out) {
     const int n_obs = obs_dev.extent_int(0);
     const int ne = grid.cfg.n_ens;
     const GridConfig gcfg = grid.cfg;
@@ -319,13 +468,10 @@ void evaluate_obs_space_stats(const Grid& grid, const ReferenceState& ref,
     auto u10m = state.sfc.u10m;
     auto v10m = state.sfc.v10m;
 
-    double sum_sq = 0.0;
-    double sum_sp = 0.0;
-    int count = 0;
-
+    DesrAccum acc{};
     Kokkos::parallel_reduce(
         "letkf.obs_stats", n_obs,
-        KOKKOS_LAMBDA(int m, double& lsq, double& lsp, int& lcnt) {
+        KOKKOS_LAMBDA(int m, DesrAccum& lacc) {
             if (qc_ok(m) == 0) return;
             Observation ob = obs_dev(m);
             double mean = 0.0;
@@ -342,20 +488,27 @@ void evaluate_obs_space_stats(const Grid& grid, const ReferenceState& ref,
                 double d = vals[e] - mean;
                 var += d * d;
             }
-            double sp = Kokkos::sqrt(var / static_cast<double>(ne - 1));
-            double err = static_cast<double>(ob.value) - mean;
-            lsq += err * err;
-            lsp += sp;
-            lcnt += 1;
+            const double vb    = var / static_cast<double>(ne - 1);
+            const double sp    = Kokkos::sqrt(vb);
+            const double err   = static_cast<double>(ob.value) - mean;
+            const double sig_o = Kokkos::max(1.0e-6, static_cast<double>(ob.error_std));
+            const int    cls   = obs_class_index(static_cast<ObsType>(ob.type));
+            lacc.sum_d2    += err * err;
+            lacc.sum_sp    += sp;
+            lacc.chi2[cls] += (err * err) / (vb + sig_o * sig_o);
+            lacc.cnt[cls]  += 1;
         },
-        sum_sq, sum_sp, count);
+        acc);
 
+    const int count = acc.cnt[0] + acc.cnt[1] + acc.cnt[2] + acc.cnt[3];
     if (count > 0) {
-        rmse_out = std::sqrt(sum_sq / static_cast<double>(count));
-        spread_out = sum_sp / static_cast<double>(count);
+        rmse_out   = std::sqrt(acc.sum_d2 / static_cast<double>(count));
+        spread_out = acc.sum_sp / static_cast<double>(count);
+        chi2_out   = macro_avg_chi2(acc);
     } else {
-        rmse_out = 0.0;
+        rmse_out   = 0.0;
         spread_out = 0.0;
+        chi2_out   = 0.0;
     }
 }
 
@@ -395,17 +548,26 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
 
     // 1. Build 2D spatial hash CSR index (tile width = max active cutoff_h) and upload tile-ordered obs
     double max_rh_active = std::max(1.0, cfg.horiz_loc_m);
+    bool has_any_radar = false;
     if (cfg.adaptive_obs_loc) {
         max_rh_active = 1.0;
         for (int k_obs = 0; k_obs < n_obs; ++k_obs) {
             const auto obt = static_cast<ObsType>(obs_host[active_orig_idx[k_obs]].type);
-            if (obt == ObsType::RadarDBZ || obt == ObsType::W3D) {
+            if (is_radar_obs(obt)) {
+                has_any_radar = true;
                 max_rh_active = std::max(max_rh_active, cfg.radar_horiz_loc_m);
             } else if (obt == ObsType::T2m || obt == ObsType::Q2m ||
                        obt == ObsType::U10m || obt == ObsType::V10m) {
                 max_rh_active = std::max(max_rh_active, cfg.sfc_horiz_loc_m);
             } else {
                 max_rh_active = std::max(max_rh_active, cfg.ua_horiz_loc_m);
+            }
+        }
+    } else {
+        for (int k_obs = 0; k_obs < n_obs; ++k_obs) {
+            if (is_radar_obs(static_cast<ObsType>(obs_host[active_orig_idx[k_obs]].type))) {
+                has_any_radar = true;
+                break;
             }
         }
     }
@@ -584,54 +746,83 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     stats.rejected_qc = stats.total_obs - n_passed;
     if (n_passed == 0) return stats;
 
-    // 2B. Prior stats & Desroziers et al. (2005) Online Adaptive Covariance Inflation
-    //     Dimensionless normalized innovation consistency across heterogeneous obs types:
-    //       rho_desr = ( <d^2 / sigma_o^2> - 1 ) / <sigma_b^2 / sigma_o^2>
-    double sum_d2 = 0.0, sum_sp = 0.0, sum_d2_norm = 0.0, sum_b2_norm = 0.0;
-    int cnt_desr = 0;
-    int n_psfc_passed = 0;
+    // 2B. Per-Class (Sfc / Psfc / UpperAir / Radar) Desroziers Adaptive Inflation & chi^2 Consistency:
+    //     Macro-averages across populated classes (cnt >= 10, fallback > 0) so dense radar obs never
+    //     dilute surface/Psfc diagnostics or destabilize multiplicative inflation.
+    DesrAccum prior_acc{};
     Kokkos::parallel_reduce(
         "letkf.desroziers_prior", n_obs,
-        KOKKOS_LAMBDA(int m, double& ld2, double& lsp, double& ld2n, double& lb2n, int& lc, int& lpsfc) {
+        KOKKOS_LAMBDA(int m, DesrAccum& lacc) {
             if (qc_ok(m) == 0) return;
-            double d = static_cast<double>(innov(m));
+            const double d = static_cast<double>(innov(m));
             double vb = 0.0;
             for (int e = 0; e < ne; ++e) {
-                double p = static_cast<double>(yb_pert(m, e));
+                const double p = static_cast<double>(yb_pert(m, e));
                 vb += p * p;
             }
             vb /= static_cast<double>(ne - 1);
             const Observation ob_m = obs_dev(m);
-            double sig_o = Kokkos::max(1.0e-6, static_cast<double>(ob_m.error_std));
-            double inv_r = 1.0 / (sig_o * sig_o);
-            ld2  += d * d;
-            lsp  += Kokkos::sqrt(vb);
-            ld2n += d * d * inv_r;
-            lb2n += vb * inv_r;
-            lc   += 1;
-            if (static_cast<ObsType>(ob_m.type) == ObsType::Psfc) lpsfc += 1;
+            const double sig_o = Kokkos::max(1.0e-6, static_cast<double>(ob_m.error_std));
+            const double r_var = sig_o * sig_o;
+            const double inv_r = 1.0 / r_var;
+            const int cls      = obs_class_index(static_cast<ObsType>(ob_m.type));
+            lacc.sum_d2    += d * d;
+            lacc.sum_sp    += Kokkos::sqrt(vb);
+            lacc.d2_n[cls] += d * d * inv_r;
+            lacc.b2_n[cls] += vb * inv_r;
+            lacc.chi2[cls] += (d * d) / (vb + r_var);
+            lacc.cnt[cls]  += 1;
         },
-        sum_d2, sum_sp, sum_d2_norm, sum_b2_norm, cnt_desr, n_psfc_passed);
+        prior_acc);
+
+    const int cnt_desr = prior_acc.cnt[0] + prior_acc.cnt[1] + prior_acc.cnt[2] + prior_acc.cnt[3];
+    const int n_psfc_passed = prior_acc.cnt[1];
     stats.assimilated_psfc = n_psfc_passed;
 
     if (cnt_desr > 0) {
-        stats.prior_rmse        = std::sqrt(sum_d2 / static_cast<double>(cnt_desr));
-        stats.mean_prior_spread = sum_sp / static_cast<double>(cnt_desr);
+        stats.prior_rmse        = std::sqrt(prior_acc.sum_d2 / static_cast<double>(cnt_desr));
+        stats.mean_prior_spread = prior_acc.sum_sp / static_cast<double>(cnt_desr);
+        stats.prior_chi2        = macro_avg_chi2(prior_acc);
     }
 
     double applied_rho = std::max(1.0, cfg.mult_inflation);
     if (cfg.adaptive_inflation && cnt_desr > 0) {
-        double mean_d2_n = sum_d2_norm / static_cast<double>(cnt_desr);
-        double mean_b2_n = sum_b2_norm / static_cast<double>(cnt_desr);
-        if (mean_b2_n > 1.0e-6) {
-            double rho_desr = (mean_d2_n - 1.0) / mean_b2_n;
-            rho_desr = std::max(1.0, std::min(cfg.max_adaptive_inflation, rho_desr));
-            double blend = std::max(0.0, std::min(1.0, cfg.adaptive_blend));
+        double rho_sum_ge10 = 0.0, rho_sum_any = 0.0;
+        int n_rho_ge10 = 0, n_rho_any = 0;
+        for (int c = 0; c < 4; ++c) {
+            if (prior_acc.cnt[c] <= 0) continue;
+            const double inv_nc    = 1.0 / static_cast<double>(prior_acc.cnt[c]);
+            const double mean_d2_c = prior_acc.d2_n[c] * inv_nc;
+            const double mean_b2_c = prior_acc.b2_n[c] * inv_nc;
+            if (mean_b2_c > 1.0e-6) {
+                const double rho_c = std::max(1.0, std::min(cfg.max_adaptive_inflation,
+                                                            (mean_d2_c - 1.0) / mean_b2_c));
+                rho_sum_any += rho_c;
+                ++n_rho_any;
+                if (prior_acc.cnt[c] >= 10) {
+                    rho_sum_ge10 += rho_c;
+                    ++n_rho_ge10;
+                }
+            }
+        }
+        if (n_rho_any > 0) {
+            const double rho_desr = (n_rho_ge10 > 0)
+                                        ? (rho_sum_ge10 / static_cast<double>(n_rho_ge10))
+                                        : (rho_sum_any / static_cast<double>(n_rho_any));
+            const double blend = std::max(0.0, std::min(1.0, cfg.adaptive_blend));
             applied_rho = (1.0 - blend) * applied_rho + blend * rho_desr;
             applied_rho = std::max(1.0, std::min(cfg.max_adaptive_inflation, applied_rho));
         }
     }
     stats.applied_inflation = applied_rho;
+
+    // Spread-skill-adapted RTPS alpha in [0.50, 0.95] (Whitaker & Hamill 2012 + Ying & Zhang 2015);
+    // honors explicit rtps_alpha <= 0 disable.
+    double eff_rtps = std::max(0.0, std::min(1.0, cfg.rtps_alpha));
+    if (eff_rtps > 0.0 && cfg.adaptive_inflation && stats.prior_chi2 > 0.0) {
+        eff_rtps = std::max(0.50, std::min(0.95, eff_rtps + 0.15 * std::log(std::max(0.5, stats.prior_chi2))));
+    }
+    stats.applied_rtps_alpha = eff_rtps;
 
     // 3. Per-Gridpoint Team-Parallel LETKF Analysis Kernel (Hunt et al. 2007)
     //    - 2D spatial tile lookup (3x3 tiles of width 2*R_h) eliminates O(N_grid * N_obs) scan
@@ -655,7 +846,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     const SolverReal ua_inv_rz  = SolverReal(1.0 / std::max(1.0, cfg.ua_vert_loc_m));
     const SolverReal inv_tile_s = static_cast<SolverReal>(inv_tile);
     const SolverReal diag_reg   = static_cast<SolverReal>((ne - 1.0) / applied_rho);
-    const SolverReal rtps_a     = static_cast<SolverReal>(std::max(0.0, std::min(1.0, cfg.rtps_alpha)));
+    const SolverReal rtps_a     = static_cast<SolverReal>(eff_rtps);
     const bool mask_aware = cfg.mask_aware_surface;
     const bool has_y      = (ny > 1);
     const bool upd_hydro  = cfg.assimilate_hydrometeors;
@@ -735,6 +926,20 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                 int tx_lo = Kokkos::max(0, tx0 - 1), tx_hi = Kokkos::min(n_tx - 1, tx0 + 1);
                 int ty_lo = has_y ? Kokkos::max(0, ty0 - 1) : 0, ty_hi = has_y ? Kokkos::min(n_ty - 1, ty0 + 1) : 0;
 
+                const int n_rad_loc = has_any_radar
+                    ? count_local_radar_obs(tx_lo, tx_hi, ty_lo, ty_hi, n_tx,
+                                            tile_offsets, qc_ok, obs_dev,
+                                            gx, gy, gz_msl, gz_agl, g_land,
+                                            has_y, mask_aware, adaptive_loc,
+                                            inv_rh, cutoff_h2, inv_rz,
+                                            rad_inv_rh, rad_cut2, rad_inv_rz,
+                                            sfc_inv_rh, sfc_cut2, sfc_inv_rz,
+                                            ua_inv_rh, ua_cut2, ua_inv_rz)
+                    : 0;
+                const SolverReal rad_r_scale = (n_rad_loc > 8)
+                                                   ? (SolverReal(8.0) / static_cast<SolverReal>(n_rad_loc))
+                                                   : SolverReal(1.0);
+
                 int n_local = 0;
                 for (int ty = ty_lo; ty <= ty_hi; ++ty) {
                     for (int tx = tx_lo; tx <= tx_hi; ++tx) {
@@ -743,44 +948,19 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                         for (int m = m_beg; m < m_end; ++m) {
                             if (qc_ok(m) == 0) continue;
                             Observation ob = obs_dev(m);
-                            const auto obt = static_cast<ObsType>(ob.type);
-                            const ObsLocRadii loc = get_obs_loc_radii(
-                                obt, adaptive_loc,
+                            const SolverReal w_loc = eval_obs_loc_weight(
+                                ob, gx, gy, gz_msl, gz_agl, g_land,
+                                has_y, mask_aware, adaptive_loc,
                                 inv_rh, cutoff_h2, inv_rz,
                                 rad_inv_rh, rad_cut2, rad_inv_rz,
                                 sfc_inv_rh, sfc_cut2, sfc_inv_rz,
                                 ua_inv_rh, ua_cut2, ua_inv_rz);
-                            SolverReal dx_o = gx - static_cast<SolverReal>(ob.x_m);
-                            SolverReal dy_o = has_y ? (gy - static_cast<SolverReal>(ob.y_m)) : SolverReal(0.0);
-                            SolverReal dh2 = dx_o * dx_o + dy_o * dy_o;
-                            if (dh2 >= loc.cutoff_h2) continue;
-                            const bool is_ua_msl = (obt == ObsType::Theta3D || obt == ObsType::Qv3D ||
-                                                    obt == ObsType::U3D || obt == ObsType::V3D ||
-                                                    obt == ObsType::W3D || obt == ObsType::T3D ||
-                                                    obt == ObsType::RadarDBZ);
-                            SolverReal dz_o = (obt == ObsType::Psfc)
-                                                  ? Kokkos::max(SolverReal(0.0), gz_agl)
-                                                  : Kokkos::abs((is_ua_msl ? gz_msl : gz_agl) -
-                                                                static_cast<SolverReal>(ob.z_m));
-                            SolverReal rz = dz_o * loc.inv_rz;
-                            if (rz >= SolverReal(2.0)) continue;
-
-                            SolverReal w_loc = gaspari_cohn(Kokkos::sqrt(dh2) * loc.inv_rh) * gaspari_cohn(rz);
-                            const SolverReal ob_z_agl = static_cast<SolverReal>(ob.z_m) - (gz_msl - gz_agl);
-                            const bool mask_pbl_cross =
-                                (ob.type <= 3) ||
-                                (is_ua_msl && obt != ObsType::RadarDBZ && obt != ObsType::W3D &&
-                                 gz_agl < SolverReal(800.0) && ob_z_agl < SolverReal(1000.0));
-                            if (mask_aware && mask_pbl_cross) {
-                                if (Kokkos::abs(g_land - static_cast<SolverReal>(ob.land_mask)) > SolverReal(0.5)) {
-                                    w_loc *= SolverReal(0.02);
-                                }
-                            }
-                            if (w_loc < SolverReal(1.0e-5)) continue;
+                            if (w_loc <= SolverReal(0.0)) continue;
 
                             ++n_local;
                             SolverReal sig_o = Kokkos::max(SolverReal(1.0e-6), static_cast<SolverReal>(ob.error_std));
                             SolverReal r_inv = w_loc / (sig_o * sig_o);
+                            if (is_radar_obs(static_cast<ObsType>(ob.type))) r_inv *= rad_r_scale;
                             SolverReal d_m = static_cast<SolverReal>(innov(m));
 
                             for (int a = team.team_rank(); a < ne; a += team.team_size()) {
@@ -873,6 +1053,8 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                 int c_ids[8];
                 SolverReal c_w[8];
                 SolverReal g_land = static_cast<SolverReal>(land_mask(j, i));
+                SolverReal gz_agl = static_cast<SolverReal>(z_s(k, j, i) - z_w(0, j, i));
+                const bool apply_mask_interp = mask_aware && (gz_agl < SolverReal(800.0));
                 int any_active = 0;
                 SolverReal wsum_match = SolverReal(0.0);
                 SolverReal wsum_all   = SolverReal(0.0);
@@ -893,7 +1075,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                             SolverReal wt = wk * wj * wi;
                             wsum_all += wt;
                             if (has_obs_c(cid)) any_active = 1;
-                            if (mask_aware && Kokkos::abs(g_land - static_cast<SolverReal>(land_mask(jg, ig))) > SolverReal(0.5)) {
+                            if (apply_mask_interp && Kokkos::abs(g_land - static_cast<SolverReal>(land_mask(jg, ig))) > SolverReal(0.5)) {
                                 c_w[idx8] = SolverReal(0.0);
                             } else {
                                 c_w[idx8] = wt;
@@ -982,7 +1164,8 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                         var_a);
                     SolverReal std_a = Kokkos::sqrt(var_a / static_cast<SolverReal>(ne - 1));
                     SolverReal inf = (std_a > SolverReal(1.0e-10))
-                                         ? ((SolverReal(1.0) - rtps_a) * std_a + rtps_a * std_b) / std_a
+                                         ? Kokkos::min(SolverReal(2.5),
+                                                       ((SolverReal(1.0) - rtps_a) * std_a + rtps_a * std_b) / std_a)
                                          : SolverReal(1.0);
                     Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ne), [&](int e) {
                         SolverReal val = mean_a + inf * tmp2(e);
@@ -1049,7 +1232,8 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                             var_a);
                         SolverReal std_a = Kokkos::sqrt(var_a / static_cast<SolverReal>(ne - 1));
                         SolverReal inf = (std_a > SolverReal(1.0e-10))
-                                             ? ((SolverReal(1.0) - rtps_a) * std_a + rtps_a * std_b) / std_a
+                                             ? Kokkos::min(SolverReal(2.5),
+                                                           ((SolverReal(1.0) - rtps_a) * std_a + rtps_a * std_b) / std_a)
                                              : SolverReal(1.0);
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ne), [&](int e) {
                             SolverReal val = mean_a + inf * tmp2(e);
@@ -1111,6 +1295,20 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
             int ty_lo = has_y ? Kokkos::max(0, ty0 - 1) : 0;
             int ty_hi = has_y ? Kokkos::min(n_ty - 1, ty0 + 1) : 0;
 
+            const int n_rad_loc = has_any_radar
+                ? count_local_radar_obs(tx_lo, tx_hi, ty_lo, ty_hi, n_tx,
+                                        tile_offsets, qc_ok, obs_dev,
+                                        gx, gy, gz_msl, gz_agl, g_land,
+                                        has_y, mask_aware, adaptive_loc,
+                                        inv_rh, cutoff_h2, inv_rz,
+                                        rad_inv_rh, rad_cut2, rad_inv_rz,
+                                        sfc_inv_rh, sfc_cut2, sfc_inv_rz,
+                                        ua_inv_rh, ua_cut2, ua_inv_rz)
+                : 0;
+            const SolverReal rad_r_scale = (n_rad_loc > 8)
+                                               ? (SolverReal(8.0) / static_cast<SolverReal>(n_rad_loc))
+                                               : SolverReal(1.0);
+
             int n_local = 0;
             for (int ty = ty_lo; ty <= ty_hi; ++ty) {
                 for (int tx = tx_lo; tx <= tx_hi; ++tx) {
@@ -1120,47 +1318,19 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                     for (int m = m_beg; m < m_end; ++m) {
                         if (qc_ok(m) == 0) continue;
                         Observation ob = obs_dev(m);
-                        const auto obt = static_cast<ObsType>(ob.type);
-                        const ObsLocRadii loc = get_obs_loc_radii(
-                            obt, adaptive_loc,
+                        const SolverReal w_loc = eval_obs_loc_weight(
+                            ob, gx, gy, gz_msl, gz_agl, g_land,
+                            has_y, mask_aware, adaptive_loc,
                             inv_rh, cutoff_h2, inv_rz,
                             rad_inv_rh, rad_cut2, rad_inv_rz,
                             sfc_inv_rh, sfc_cut2, sfc_inv_rz,
                             ua_inv_rh, ua_cut2, ua_inv_rz);
-                        SolverReal dx_o = gx - static_cast<SolverReal>(ob.x_m);
-                        SolverReal dy_o = has_y ? (gy - static_cast<SolverReal>(ob.y_m)) : SolverReal(0.0);
-                        SolverReal dh2 = dx_o * dx_o + dy_o * dy_o;
-                        if (dh2 >= loc.cutoff_h2) continue;
-
-                        const bool is_ua_msl = (obt == ObsType::Theta3D || obt == ObsType::Qv3D ||
-                                                obt == ObsType::U3D || obt == ObsType::V3D ||
-                                                obt == ObsType::W3D || obt == ObsType::T3D ||
-                                                obt == ObsType::RadarDBZ);
-                        SolverReal dz_o = (obt == ObsType::Psfc)
-                                              ? Kokkos::max(SolverReal(0.0), gz_agl)
-                                              : Kokkos::abs((is_ua_msl ? gz_msl : gz_agl) -
-                                                            static_cast<SolverReal>(ob.z_m));
-                        SolverReal rz = dz_o * loc.inv_rz;
-                        if (rz >= SolverReal(2.0)) continue;
-
-                        SolverReal rh = Kokkos::sqrt(dh2) * loc.inv_rh;
-                        SolverReal w_loc = gaspari_cohn(rh) * gaspari_cohn(rz);
-                        const SolverReal ob_z_agl = static_cast<SolverReal>(ob.z_m) - (gz_msl - gz_agl);
-                        const bool mask_pbl_cross =
-                            (ob.type <= 3) ||
-                            (is_ua_msl && obt != ObsType::RadarDBZ && obt != ObsType::W3D &&
-                             gz_agl < SolverReal(800.0) && ob_z_agl < SolverReal(1000.0));
-                        if (mask_aware && mask_pbl_cross) {
-                            SolverReal diff_mask = Kokkos::abs(g_land - static_cast<SolverReal>(ob.land_mask));
-                            if (diff_mask > SolverReal(0.5)) {
-                                w_loc *= SolverReal(0.02);
-                            }
-                        }
-                        if (w_loc < SolverReal(1.0e-5)) continue;
+                        if (w_loc <= SolverReal(0.0)) continue;
 
                         ++n_local;
                         SolverReal sig_o = Kokkos::max(SolverReal(1.0e-6), static_cast<SolverReal>(ob.error_std));
                         SolverReal r_inv = w_loc / (sig_o * sig_o);
+                        if (is_radar_obs(static_cast<ObsType>(ob.type))) r_inv *= rad_r_scale;
                         SolverReal d_m = static_cast<SolverReal>(innov(m));
 
                         for (int a = team.team_rank(); a < ne; a += team.team_size()) {
@@ -1263,7 +1433,8 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                 SolverReal std_a = Kokkos::sqrt(var_a / static_cast<SolverReal>(ne - 1));
 
                 SolverReal inf = (std_a > SolverReal(1.0e-10))
-                                     ? ((SolverReal(1.0) - rtps_a) * std_a + rtps_a * std_b) / std_a
+                                     ? Kokkos::min(SolverReal(2.5),
+                                                   ((SolverReal(1.0) - rtps_a) * std_a + rtps_a * std_b) / std_a)
                                      : SolverReal(1.0);
 
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ne), [&](int e) {
@@ -1332,7 +1503,8 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                         var_a);
                     SolverReal std_a = Kokkos::sqrt(var_a / static_cast<SolverReal>(ne - 1));
                     SolverReal inf = (std_a > SolverReal(1.0e-10))
-                                         ? ((SolverReal(1.0) - rtps_a) * std_a + rtps_a * std_b) / std_a
+                                         ? Kokkos::min(SolverReal(2.5),
+                                                       ((SolverReal(1.0) - rtps_a) * std_a + rtps_a * std_b) / std_a)
                                          : SolverReal(1.0);
 
                     Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ne), [&](int e) {
@@ -1359,9 +1531,9 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     bc::fill_dynamics_halos(state, grid.cfg);
     bc::fill_moisture_halos(state, grid.cfg);
 
-    // 5. Evaluate posterior observation-space RMSE & spread
+    // 5. Evaluate posterior observation-space RMSE, spread, & dimensionless chi^2
     evaluate_obs_space_stats(grid, ref, obs_dev, qc_ok, state,
-                             stats.posterior_rmse, stats.mean_posterior_spread);
+                             stats.posterior_rmse, stats.mean_posterior_spread, stats.posterior_chi2);
 
     return stats;
 }
@@ -1490,7 +1662,7 @@ void hydrostatic_rebalance(const Grid& grid, const ReferenceState& ref, State& s
     constexpr int MAX_NZ_DA = 128;
     Kokkos::parallel_for(
         "letkf.hydrostatic_rebalance",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, ng, ng}, {ne, ng + ny, ng + nx}),
+        make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int e, int j, int i) {
             SolverReal pi_hyd[MAX_NZ_DA];
             const SolverReal pi0_old   = static_cast<SolverReal>(pip(e, 0, j, i));
@@ -1534,8 +1706,16 @@ void hydrostatic_rebalance(const Grid& grid, const ReferenceState& ref, State& s
     bc::fill_scalar_halos(state.pi_p, grid.cfg);
 }
 
+double iau_hann_weight(int step_1based, int n_steps) {
+    if (n_steps <= 1) return (step_1based == 1) ? 1.0 : 0.0;
+    if (step_1based < 1 || step_1based > n_steps) return 0.0;
+    const double s = std::sin(phys::pi_num * (static_cast<double>(step_1based) - 0.5) /
+                              static_cast<double>(n_steps));
+    return (2.0 / static_cast<double>(n_steps)) * s * s;
+}
+
 IAUIncrement::IAUIncrement(const GridConfig& cfg, int steps)
-    : n_steps(std::max(1, steps)) {
+    : n_steps(std::max(1, steps)), stores_total_increment(false), applied_steps(0) {
     const int ne = cfg.n_ens;
     const int nz = cfg.nz;
     const int ny = cfg.ny_tot();
@@ -1549,7 +1729,6 @@ IAUIncrement::IAUIncrement(const GridConfig& cfg, int steps)
 }
 
 void compute_iau_increment(const State& bg, const State& analysis, IAUIncrement& inc) {
-    const Real inv_n = Real(1.0) / static_cast<Real>(std::max(1, inc.n_steps));
     const int ne = bg.n_ens;
     const int nz = bg.nz;
     const int ny = bg.ny_tot;
@@ -1564,69 +1743,140 @@ void compute_iau_increment(const State& bg, const State& analysis, IAUIncrement&
 
     Kokkos::parallel_for(
         "iau.diff_u",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, ny, nx + 1}),
-        KOKKOS_LAMBDA(int e, int k, int j, int i) { du(e, k, j, i) = (u_a(e, k, j, i) - u_b(e, k, j, i)) * inv_n; });
+        make_policy_4d({0, 0, 0, 0}, {ne, nz, ny, nx + 1}),
+        KOKKOS_LAMBDA(int e, int k, int j, int i) { du(e, k, j, i) = u_a(e, k, j, i) - u_b(e, k, j, i); });
 
     Kokkos::parallel_for(
         "iau.diff_v",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, ny + 1, nx}),
-        KOKKOS_LAMBDA(int e, int k, int j, int i) { dv(e, k, j, i) = (v_a(e, k, j, i) - v_b(e, k, j, i)) * inv_n; });
+        make_policy_4d({0, 0, 0, 0}, {ne, nz, ny + 1, nx}),
+        KOKKOS_LAMBDA(int e, int k, int j, int i) { dv(e, k, j, i) = v_a(e, k, j, i) - v_b(e, k, j, i); });
 
     Kokkos::parallel_for(
         "iau.diff_w",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz + 1, ny, nx}),
+        make_policy_4d({0, 0, 0, 0}, {ne, nz + 1, ny, nx}),
         KOKKOS_LAMBDA(int e, int k, int j, int i) {
-            dw(e, k, j, i) = (k > 0 && k < nz) ? ((w_a(e, k, j, i) - w_b(e, k, j, i)) * inv_n) : Real(0.0);
+            dw(e, k, j, i) = (k > 0 && k < nz) ? (w_a(e, k, j, i) - w_b(e, k, j, i)) : Real(0.0);
         });
 
     Kokkos::parallel_for(
         "iau.diff_scalars",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, ny, nx}),
+        make_policy_4d({0, 0, 0, 0}, {ne, nz, ny, nx}),
         KOKKOS_LAMBDA(int e, int k, int j, int i) {
-            dt(e, k, j, i) = (t_a(e, k, j, i) - t_b(e, k, j, i)) * inv_n;
-            dp(e, k, j, i) = (p_a(e, k, j, i) - p_b(e, k, j, i)) * inv_n;
-            dq(e, k, j, i) = (q_a(e, k, j, i) - q_b(e, k, j, i)) * inv_n;
+            dt(e, k, j, i) = t_a(e, k, j, i) - t_b(e, k, j, i);
+            dp(e, k, j, i) = p_a(e, k, j, i) - p_b(e, k, j, i);
+            dq(e, k, j, i) = q_a(e, k, j, i) - q_b(e, k, j, i);
         });
+    inc.stores_total_increment = true;
+    inc.applied_steps = 0;
 }
 
-void apply_iau_step(const Grid& grid, const IAUIncrement& inc, State& state) {
+void init_iau_from_analysis(const Grid& grid, State& state, IAUIncrement& inc) {
+    const int ne = grid.cfg.n_ens;
+    const int nz = grid.cfg.nz;
+    const int ny = grid.cfg.ny_tot();
+    const int nx = grid.cfg.nx_tot();
+
+    auto du = inc.du;       auto s_u = state.u;
+    auto dv = inc.dv;       auto s_v = state.v;
+    auto dw = inc.dw;       auto s_w = state.w;
+    auto dt = inc.dtheta_p; auto s_t = state.theta_p;
+    auto dp = inc.dpi_p;    auto s_p = state.pi_p;
+    auto dq = inc.dqv;      auto s_q = state.qv;
+
+    Kokkos::parallel_for(
+        "iau.swap_u",
+        make_policy_4d({0, 0, 0, 0}, {ne, nz, ny, nx + 1}),
+        KOKKOS_LAMBDA(int e, int k, int j, int i) {
+            const Real bg = du(e, k, j, i);
+            du(e, k, j, i) = s_u(e, k, j, i) - bg;
+            s_u(e, k, j, i) = bg;
+        });
+
+    Kokkos::parallel_for(
+        "iau.swap_v",
+        make_policy_4d({0, 0, 0, 0}, {ne, nz, ny + 1, nx}),
+        KOKKOS_LAMBDA(int e, int k, int j, int i) {
+            const Real bg = dv(e, k, j, i);
+            dv(e, k, j, i) = s_v(e, k, j, i) - bg;
+            s_v(e, k, j, i) = bg;
+        });
+
+    Kokkos::parallel_for(
+        "iau.swap_w",
+        make_policy_4d({0, 0, 0, 0}, {ne, nz + 1, ny, nx}),
+        KOKKOS_LAMBDA(int e, int k, int j, int i) {
+            const Real bg = dw(e, k, j, i);
+            dw(e, k, j, i) = (k > 0 && k < nz) ? (s_w(e, k, j, i) - bg) : Real(0.0);
+            s_w(e, k, j, i) = bg;
+        });
+
+    Kokkos::parallel_for(
+        "iau.swap_scalars",
+        make_policy_4d({0, 0, 0, 0}, {ne, nz, ny, nx}),
+        KOKKOS_LAMBDA(int e, int k, int j, int i) {
+            const Real bg_t = dt(e, k, j, i);
+            const Real bg_p = dp(e, k, j, i);
+            const Real bg_q = dq(e, k, j, i);
+            dt(e, k, j, i) = s_t(e, k, j, i) - bg_t;
+            dp(e, k, j, i) = s_p(e, k, j, i) - bg_p;
+            dq(e, k, j, i) = s_q(e, k, j, i) - bg_q;
+            s_t(e, k, j, i) = bg_t;
+            s_p(e, k, j, i) = bg_p;
+            s_q(e, k, j, i) = bg_q;
+        });
+    inc.stores_total_increment = true;
+    inc.applied_steps = 0;
+}
+
+void apply_iau_step(const Grid& grid, const IAUIncrement& inc, State& state, int step_1based) {
     const int ne = grid.cfg.n_ens;
     const int nz = grid.cfg.nz;
     const int ny = grid.cfg.ny;
     const int nx = grid.cfg.nx;
     const int ng = grid.cfg.ng;
 
+    double w_d = 1.0;
+    if (step_1based >= 1) {
+        w_d = iau_hann_weight(step_1based, inc.n_steps);
+        if (!inc.stores_total_increment) w_d *= static_cast<double>(std::max(1, inc.n_steps));
+    } else if (inc.stores_total_increment) {
+        const int s = ++inc.applied_steps;
+        w_d = iau_hann_weight(s, inc.n_steps);
+    }
+    const Real w = static_cast<Real>(w_d);
+    if (w == Real(0.0)) return;
+
     auto du = inc.du;       auto u = state.u;
     auto dv = inc.dv;       auto v = state.v;
-    auto dw = inc.dw;       auto w = state.w;
+    auto dw = inc.dw;       auto wv = state.w;
     auto dt = inc.dtheta_p; auto t = state.theta_p;
     auto dp = inc.dpi_p;    auto p = state.pi_p;
     auto dq = inc.dqv;      auto q = state.qv;
 
     Kokkos::parallel_for(
         "iau.add_u",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx + 1}),
-        KOKKOS_LAMBDA(int e, int k, int j, int i) { u(e, k, j, i) += du(e, k, j, i); });
+        make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx + 1}),
+        KOKKOS_LAMBDA(int e, int k, int j, int i) { u(e, k, j, i) += w * du(e, k, j, i); });
 
     if (ny > 1) {
         Kokkos::parallel_for(
             "iau.add_v",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, ng, ng}, {ne, nz, ng + ny + 1, ng + nx}),
-            KOKKOS_LAMBDA(int e, int k, int j, int i) { v(e, k, j, i) += dv(e, k, j, i); });
+            make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny + 1, ng + nx}),
+            KOKKOS_LAMBDA(int e, int k, int j, int i) { v(e, k, j, i) += w * dv(e, k, j, i); });
     }
 
     Kokkos::parallel_for(
         "iau.add_w",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 1, ng, ng}, {ne, nz, ng + ny, ng + nx}),
-        KOKKOS_LAMBDA(int e, int k, int j, int i) { w(e, k, j, i) += dw(e, k, j, i); });
+        make_policy_4d({0, 1, ng, ng}, {ne, nz, ng + ny, ng + nx}),
+        KOKKOS_LAMBDA(int e, int k, int j, int i) { wv(e, k, j, i) += w * dw(e, k, j, i); });
 
     Kokkos::parallel_for(
         "iau.add_scalars",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
+        make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int e, int k, int j, int i) {
-            t(e, k, j, i) += dt(e, k, j, i);
-            p(e, k, j, i) += dp(e, k, j, i);
-            q(e, k, j, i) = Kokkos::max(Real(0.0), q(e, k, j, i) + dq(e, k, j, i));
+            t(e, k, j, i) += w * dt(e, k, j, i);
+            p(e, k, j, i) += w * dp(e, k, j, i);
+            q(e, k, j, i) = Kokkos::max(Real(0.0), q(e, k, j, i) + w * dq(e, k, j, i));
         });
 }
 

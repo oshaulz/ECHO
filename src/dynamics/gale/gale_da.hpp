@@ -409,11 +409,17 @@ struct ContinuityProjectStats {
 
 // Perform a single GALE 3D Sturm-Liouville Fused-Chebyshev continuity & terrain-slip
 // (w_0 = u_h . grad h, w_top = 0) rebalance projection across all ensemble members.
-ContinuityProjectStats sturm_liouville_continuity_project(const Grid& grid,
-                                                          const ReferenceState& ref,
-                                                          const Gale3DHelmholtz& helm,
-                                                          State& state,
-                                                          double dt_proj = 60.0);
+// Optional ext_rhs / ext_dphi pointers allow callers (e.g. Gale3DDycore) to lend idle
+// (ny, nx, nz) FP64 scratch buffers for 0 B extra VRAM (standalone peak: 2 views = 7.32 GiB
+// on 3200x2560x60 instead of 36.56 GiB).
+ContinuityProjectStats sturm_liouville_continuity_project(
+    const Grid& grid,
+    const ReferenceState& ref,
+    const Gale3DHelmholtz& helm,
+    State& state,
+    double dt_proj = 60.0,
+    const GaleView3D<double>* ext_rhs = nullptr,
+    const GaleView3D<double>* ext_dphi = nullptr);
 
 // =============================================================================
 // 4. Horizontal-SO(2) Balance-Projected Morphing 4D-LETKF (4D-MM-LETKF, Eq. 15)

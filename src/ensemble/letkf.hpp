@@ -20,7 +20,9 @@ enum class ObsType : int {
     RadarDBZ = 8,  // 3D Radar reflectivity [dBZ] (via P3 forward operator)
     W3D      = 9,  // Fused multi-radar 3D vertical air velocity [m s^-1]
     T3D      = 10, // AMDAR aircraft / radiosonde 3D air temperature [K]
-    Psfc     = 11  // Station surface pressure [Pa] at station elevation z_m [m MSL]
+    Psfc     = 11, // Station surface pressure [Pa] at station elevation z_m [m MSL]
+    RadarU3D = 12, // Storm-scale fused multi-radar 3D u-wind [m s^-1] (radar localization)
+    RadarV3D = 13  // Storm-scale fused multi-radar 3D v-wind [m s^-1] (radar localization)
 };
 
 // Single observation record (POD struct safe for Kokkos device views)
@@ -72,7 +74,10 @@ struct LETKFStats {
     double posterior_rmse = 0.0;
     double mean_prior_spread = 0.0;
     double mean_posterior_spread = 0.0;
-    double applied_inflation = 1.0; // Effective multiplicative inflation applied (incl. Desroziers)
+    double applied_inflation = 1.0;  // Effective multiplicative inflation applied (incl. Desroziers)
+    double prior_chi2 = 0.0;         // Dimensionless macro-averaged prior innovation chi^2 = <d^2 / (sig_b^2 + sig_o^2)>
+    double posterior_chi2 = 0.0;     // Dimensionless macro-averaged posterior residual chi^2
+    double applied_rtps_alpha = 0.0; // Effective spread-skill-adapted RTPS alpha in [0.50, 0.95] (or 0 if disabled)
 };
 
 // 4D-LETKF asynchronous observation-space trajectory buffer (Hunt et al. 2007):
@@ -115,16 +120,21 @@ LETKFStats assimilate_letkf(const Grid& grid, const ReferenceState& ref,
                             const std::vector<Observation>& obs_host,
                             State& state);
 
-// Incremental Analysis Update (IAU) tendency buffer:
-// Spreads the LETKF analysis increment smoothly across N_iau spin-up steps to eliminate
-// initialization gravity-wave shocks (standard in operational RRFS / RDPS / ECMWF cycling).
+// Incremental Analysis Update (IAU) tendency buffer (Bloom et al. 1996 cosine-bell / Hann weights):
+// Stores total analysis increment (x_a - x_b) and applies smooth sin^2 weights summing strictly to 1.0.
 struct IAUIncrement {
     View4D<Real> du, dv, dw, dtheta_p, dpi_p, dqv;
     int n_steps = 1;
+    bool stores_total_increment = false;
+    mutable int applied_steps = 0;
 
     IAUIncrement() = default;
     explicit IAUIncrement(const GridConfig& cfg, int steps = 10);
 };
+
+// Exact normalized Bloom-Hann (sin^2) IAU step weight for 1-based step s in [1..n_steps]:
+//   sum_{s=1}^N w_s === 1.0 identically for all N >= 1.
+double iau_hann_weight(int step_1based, int n_steps);
 
 // Enforce exact discrete vertical hydrostatic balance on pi_p.
 // When anchor_surface == true (e.g. after assimilating Psfc obs), anchors at k=0 so
@@ -133,10 +143,14 @@ struct IAUIncrement {
 void hydrostatic_rebalance(const Grid& grid, const ReferenceState& ref, State& state,
                            bool anchor_surface = false);
 
-// Compute per-step IAU increment (analysis - background) / n_steps on device
+// Compute total IAU increment (analysis - background) on device (weighted by Bloom-Hann at apply time)
 void compute_iau_increment(const State& bg, const State& analysis, IAUIncrement& inc);
 
-// Apply one step of the IAU increment to the evolving ensemble state
-void apply_iau_step(const Grid& grid, const IAUIncrement& inc, State& state);
+// In-place swap helper when inc holds background x_b and state holds analysis x_a:
+// writes total (x_a - x_b) into inc and rewinds state back to x_b in one coalesced pass.
+void init_iau_from_analysis(const Grid& grid, State& state, IAUIncrement& inc);
+
+// Apply one step of the IAU increment to the evolving ensemble state (step_1based < 1 auto-increments)
+void apply_iau_step(const Grid& grid, const IAUIncrement& inc, State& state, int step_1based = -1);
 
 }  // namespace echo::da

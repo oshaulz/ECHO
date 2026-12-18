@@ -49,22 +49,26 @@ void sync_surface_ic_diagnostics(const echo::Grid& grid,
         auto tskin = state.sfc.t_skin;
         Kokkos::parallel_for(
             "main.sync_ic_soil_pert",
-            Kokkos::MDRangePolicy<echo::ExecSpace, Kokkos::Rank<2>>({ng, ng}, {ng + ny, ng + nx}),
+            Kokkos::MDRangePolicy<echo::ExecSpace,
+                                  Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+                {ng, ng}, {ng + ny, ng + nx}),
             KOKKOS_LAMBDA(int j, int i) {
-                if (land(j, i) <= echo::Real(0.5)) return;
+                const echo::Real f_land = Kokkos::max(echo::Real(0.0), Kokkos::min(echo::Real(1.0), land(j, i)));
+                if (f_land <= echo::Real(0.01)) return;
                 echo::Real thp_mean = echo::Real(0.0);
                 for (int e = 0; e < ne; ++e) thp_mean += thp(e, 0, j, i);
                 thp_mean /= static_cast<echo::Real>(ne);
                 for (int e = 0; e < ne; ++e) {
-                    echo::Real pi0 = Kokkos::max(echo::Real(0.2), pib(0, j, i) + pip(e, 0, j, i));
-                    echo::Real dt0 = echo::Real(0.5) * (thp(e, 0, j, i) - thp_mean) * pi0;
+                    const echo::Real pi0 = Kokkos::max(echo::Real(0.2), pib(0, j, i) + pip(e, 0, j, i));
+                    const echo::Real dt0 = echo::Real(0.5) * (thp(e, 0, j, i) - thp_mean) * pi0;
                     const bool has_snow = (swe(e, j, i) > echo::Real(1.0));
-                    echo::Real cap = has_snow ? echo::Real(273.15) : echo::Real(340.0);
-                    echo::Real ts0 = Kokkos::max(echo::Real(200.0), Kokkos::min(cap, tsoil(e, 0, j, i) + dt0));
+                    const echo::Real soil_cap = has_snow ? echo::Real(273.15) : echo::Real(340.0);
+                    const echo::Real skin_cap = (f_land > echo::Real(0.99)) ? soil_cap : echo::Real(340.0);
+                    const echo::Real t0_old = tsoil(e, 0, j, i);
+                    const echo::Real ts0 = Kokkos::max(echo::Real(200.0), Kokkos::min(soil_cap, t0_old + dt0));
                     tsoil(e, 0, j, i) = ts0;
-                    tskin(e, j, i) = has_snow
-                                         ? ts0
-                                         : Kokkos::max(echo::Real(200.0), Kokkos::min(cap, tskin(e, j, i) + dt0));
+                    tskin(e, j, i) = Kokkos::max(
+                        echo::Real(200.0), Kokkos::min(skin_cap, tskin(e, j, i) + f_land * (ts0 - t0_old)));
                 }
             });
     }
@@ -76,43 +80,47 @@ void sync_surface_ic_diagnostics(const echo::Grid& grid,
     echo::bc::fill_2d_ens_halos_1(state.sfc.v10m, grid.cfg);
 }
 
-// Gently couple top two land soil layers (5 cm + 25 cm) to the lowest-level atmospheric DA increment
-// so ground thermal inertia supports rather than fights assimilated SWOB-ML T2m innovations.
-void couple_soil_to_da_increment(const echo::Grid& grid,
-                                 const echo::ReferenceState& ref,
-                                 const echo::View4D<echo::Real>& bg_thp,
-                                 echo::State& state) {
-    const int ne = grid.cfg.n_ens;
-    const int ny = grid.cfg.ny;
-    const int nx = grid.cfg.nx;
-    const int ng = grid.cfg.ng;
-
-    auto thp   = state.theta_p;
-    auto pip   = state.pi_p;
-    auto pib   = ref.pi_bar;
-    auto land  = state.sfc.land_mask;
-    auto swe   = state.sfc.snow_swe;
-    auto tsoil = state.sfc.t_soil;
-    auto tskin = state.sfc.t_skin;
-
+echo::View3D<echo::Real> snapshot_k0_thp(const echo::State& state) {
+    echo::View3D<echo::Real> out("main.bg_thp0", state.n_ens, state.ny_tot, state.nx_tot);
+    auto thp = state.theta_p;
     Kokkos::parallel_for(
-        "main.couple_soil_da",
-        echo::make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
-        KOKKOS_LAMBDA(int e, int j, int i) {
-            if (land(j, i) <= echo::Real(0.5)) return;
-            echo::Real pi0 = Kokkos::max(echo::Real(0.2), pib(0, j, i) + pip(e, 0, j, i));
-            echo::Real dT0 = (thp(e, 0, j, i) - bg_thp(e, 0, j, i)) * pi0;
-            dT0 = Kokkos::max(echo::Real(-8.0), Kokkos::min(echo::Real(8.0), dT0));
-            const bool has_snow = (swe(e, j, i) > echo::Real(1.0));
-            echo::Real cap = has_snow ? echo::Real(273.15) : echo::Real(340.0);
-            echo::Real t0_new = Kokkos::max(echo::Real(200.0), Kokkos::min(cap, tsoil(e, 0, j, i) + echo::Real(0.75) * dT0));
-            echo::Real t1_new = Kokkos::max(echo::Real(200.0), Kokkos::min(echo::Real(340.0), tsoil(e, 1, j, i) + echo::Real(0.35) * dT0));
-            tsoil(e, 0, j, i) = t0_new;
-            tsoil(e, 1, j, i) = t1_new;
-            tskin(e, j, i) = has_snow
-                                 ? t0_new
-                                 : Kokkos::max(echo::Real(200.0), Kokkos::min(cap, tskin(e, j, i) + echo::Real(0.75) * dT0));
-        });
+        "main.snap_thp0",
+        echo::make_policy_3d({0, 0, 0}, {state.n_ens, state.ny_tot, state.nx_tot}),
+        KOKKOS_LAMBDA(int e, int j, int i) { out(e, j, i) = thp(e, 0, j, i); });
+    return out;
+}
+
+void snapshot_soil0_skin(const echo::State& state,
+                         echo::View3D<echo::Real>& bg_tskin,
+                         echo::View3D<echo::Real>& bg_tsoil0) {
+    bg_tskin  = echo::View3D<echo::Real>("main.bg_tskin", state.n_ens, state.ny_tot, state.nx_tot);
+    bg_tsoil0 = echo::View3D<echo::Real>("main.bg_tsoil0", state.n_ens, state.ny_tot, state.nx_tot);
+    Kokkos::deep_copy(bg_tskin, state.sfc.t_skin);
+    auto tsoil = state.sfc.t_soil;
+    Kokkos::parallel_for(
+        "main.snap_tsoil0",
+        echo::make_policy_3d({0, 0, 0}, {state.n_ens, state.ny_tot, state.nx_tot}),
+        KOKKOS_LAMBDA(int e, int j, int i) { bg_tsoil0(e, j, i) = tsoil(e, 0, j, i); });
+}
+
+void restore_soil0_skin(const echo::View3D<echo::Real>& bg_tskin,
+                        const echo::View3D<echo::Real>& bg_tsoil0,
+                        echo::State& state) {
+    Kokkos::deep_copy(state.sfc.t_skin, bg_tskin);
+    auto tsoil = state.sfc.t_soil;
+    Kokkos::parallel_for(
+        "main.rest_tsoil0",
+        echo::make_policy_3d({0, 0, 0}, {state.n_ens, state.ny_tot, state.nx_tot}),
+        KOKKOS_LAMBDA(int e, int j, int i) { tsoil(e, 0, j, i) = bg_tsoil0(e, j, i); });
+}
+
+void stash_iau_bg(const echo::State& state, echo::da::IAUIncrement& iau_inc) {
+    Kokkos::deep_copy(iau_inc.du, state.u);
+    Kokkos::deep_copy(iau_inc.dv, state.v);
+    Kokkos::deep_copy(iau_inc.dw, state.w);
+    Kokkos::deep_copy(iau_inc.dtheta_p, state.theta_p);
+    Kokkos::deep_copy(iau_inc.dpi_p, state.pi_p);
+    Kokkos::deep_copy(iau_inc.dqv, state.qv);
 }
 
 void print_usage() {
@@ -445,14 +453,46 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     // 6. Initialize ECHO-GALE 3D semi-implicit dynamical core (with SPPT/SKEB & 3D SLEVE Helmholtz)
     echo::gale::Gale3DDycore dycore(*grid, *ref, mcfg, gcfg);
 
+    bool use_iau = false;
+    bool iau_anchor_surface = false;
+    echo::da::IAUIncrement iau_inc;
+
     const bool run_warm_letkf = (warm_started && enable_letkf && n_ens >= 2);
+    const bool will_run_radar_letkf = (enable_letkf && n_ens >= 2 && !fused_radar_path.empty() && !enable_radar_nudge);
     if (!run_warm_letkf && !all_obs.empty()) {
-        const int n_assimilated = should_use_det_3dvar(all_obs, force_det_3dvar)
-            ? echo::io::apply_balanced_3dvar_deterministic(
-                  *grid, *ref, all_obs, *state, &dycore.helmholtz())
-            : echo::io::apply_surface_obs_oi(*grid, *ref, all_obs, *state);
-        if (n_assimilated > 0) {
-            sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
+        const bool use_3dvar = should_use_det_3dvar(all_obs, force_det_3dvar);
+        if (use_3dvar) {
+            const bool arm_3dvar_iau = (iau_steps > 0 && !will_run_radar_letkf);
+            echo::View3D<echo::Real> bg_thp0, bg_tskin, bg_tsoil0;
+            if (mcfg.enable_surface) snapshot_soil0_skin(*state, bg_tskin, bg_tsoil0);
+            if (arm_3dvar_iau) {
+                iau_inc = echo::da::IAUIncrement(grid->cfg, iau_steps);
+                stash_iau_bg(*state, iau_inc);
+            } else if (mcfg.enable_surface) {
+                bg_thp0 = snapshot_k0_thp(*state);
+            }
+            echo::io::Balanced3DVarStats vstats{};
+            const int n_assimilated = echo::io::apply_balanced_3dvar_deterministic(
+                *grid, *ref, all_obs, *state, &dycore.helmholtz(), {}, &vstats,
+                &dycore.scratch_rhs(), &dycore.scratch_dphi());
+            if (n_assimilated > 0) {
+                if (mcfg.enable_surface) restore_soil0_skin(bg_tskin, bg_tsoil0, *state);
+                if (arm_3dvar_iau) {
+                    echo::da::init_iau_from_analysis(*grid, *state, iau_inc);
+                    iau_anchor_surface = (vstats.n_psfc_used > 0);
+                    use_iau = true;
+                } else if (mcfg.enable_surface) {
+                    echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0, *state, 1.0);
+                }
+                sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
+            } else if (arm_3dvar_iau) {
+                iau_inc = echo::da::IAUIncrement();
+            }
+        } else {
+            const int n_assimilated = echo::io::apply_surface_obs_oi(*grid, *ref, all_obs, *state);
+            if (n_assimilated > 0) {
+                sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
+            }
         }
     }
     dycore.import_from_state(*state);
@@ -465,7 +505,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     if (run_warm_letkf) {
         letkf_obs = all_obs;
     }
-    if (enable_letkf && n_ens >= 2 && !fused_radar_path.empty() && !enable_radar_nudge) {
+    if (will_run_radar_letkf) {
         echo::io::FusedRadarConfig radar_cfg;
         size_t before = letkf_obs.size();
         if (echo::io::load_fused_radar_obs(fused_radar_path, *grid, radar_cfg, letkf_obs)) {
@@ -474,19 +514,14 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         }
     }
 
-    bool use_iau = false;
-    bool iau_anchor_surface = false;
-    echo::da::IAUIncrement iau_inc;
     if (enable_letkf && n_ens >= 2 && !letkf_obs.empty()) {
         // Stash only the 6 IAU background fields directly into iau_inc (eliminates 5.83 GB bg_copy State!)
+        echo::View3D<echo::Real> bg_thp0;
         if (iau_steps > 0) {
             iau_inc = echo::da::IAUIncrement(grid->cfg, iau_steps);
-            Kokkos::deep_copy(iau_inc.du, state->u);
-            Kokkos::deep_copy(iau_inc.dv, state->v);
-            Kokkos::deep_copy(iau_inc.dw, state->w);
-            Kokkos::deep_copy(iau_inc.dtheta_p, state->theta_p);
-            Kokkos::deep_copy(iau_inc.dpi_p, state->pi_p);
-            Kokkos::deep_copy(iau_inc.dqv, state->qv);
+            stash_iau_bg(*state, iau_inc);
+        } else if (mcfg.enable_surface) {
+            bg_thp0 = snapshot_k0_thp(*state);
         }
 
         echo::gale::MorphLETKFConfig mda_cfg;
@@ -525,66 +560,13 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
 
         if (iau_steps > 0 && mstats.letkf_stats.assimilated_obs > 0) {
             iau_anchor_surface = (mstats.letkf_stats.assimilated_psfc > 0);
-            if (mcfg.enable_surface) {
-                couple_soil_to_da_increment(*grid, *ref, iau_inc.dtheta_p, *state);
-            }
-            const echo::Real inv_n = echo::Real(1.0) / static_cast<echo::Real>(std::max(1, iau_inc.n_steps));
-            const int ne = state->n_ens;
-            const int nz = state->nz;
-            const int ny = state->ny_tot;
-            const int nx = state->nx_tot;
-
-            auto du   = iau_inc.du;       auto s_u = state->u;
-            auto dv   = iau_inc.dv;       auto s_v = state->v;
-            auto dw   = iau_inc.dw;       auto s_w = state->w;
-            auto dt_v = iau_inc.dtheta_p; auto s_t = state->theta_p;
-            auto dp_v = iau_inc.dpi_p;    auto s_p = state->pi_p;
-            auto dq_v = iau_inc.dqv;      auto s_q = state->qv;
-
-            Kokkos::parallel_for(
-                "iau.swap_u",
-                Kokkos::MDRangePolicy<echo::ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, ny, nx + 1}),
-                KOKKOS_LAMBDA(int e, int k, int j, int i) {
-                    const echo::Real bg = du(e, k, j, i);
-                    du(e, k, j, i) = (s_u(e, k, j, i) - bg) * inv_n;
-                    s_u(e, k, j, i) = bg;
-                });
-
-            Kokkos::parallel_for(
-                "iau.swap_v",
-                Kokkos::MDRangePolicy<echo::ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, ny + 1, nx}),
-                KOKKOS_LAMBDA(int e, int k, int j, int i) {
-                    const echo::Real bg = dv(e, k, j, i);
-                    dv(e, k, j, i) = (s_v(e, k, j, i) - bg) * inv_n;
-                    s_v(e, k, j, i) = bg;
-                });
-
-            Kokkos::parallel_for(
-                "iau.swap_w",
-                Kokkos::MDRangePolicy<echo::ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz + 1, ny, nx}),
-                KOKKOS_LAMBDA(int e, int k, int j, int i) {
-                    const echo::Real bg = dw(e, k, j, i);
-                    dw(e, k, j, i) = (k > 0 && k < nz) ? ((s_w(e, k, j, i) - bg) * inv_n) : echo::Real(0.0);
-                    s_w(e, k, j, i) = bg;
-                });
-
-            Kokkos::parallel_for(
-                "iau.swap_scalars",
-                Kokkos::MDRangePolicy<echo::ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, ny, nx}),
-                KOKKOS_LAMBDA(int e, int k, int j, int i) {
-                    const echo::Real bg_t = dt_v(e, k, j, i);
-                    const echo::Real bg_p = dp_v(e, k, j, i);
-                    const echo::Real bg_q = dq_v(e, k, j, i);
-                    dt_v(e, k, j, i) = (s_t(e, k, j, i) - bg_t) * inv_n;
-                    dp_v(e, k, j, i) = (s_p(e, k, j, i) - bg_p) * inv_n;
-                    dq_v(e, k, j, i) = (s_q(e, k, j, i) - bg_q) * inv_n;
-                    s_t(e, k, j, i) = bg_t;
-                    s_p(e, k, j, i) = bg_p;
-                    s_q(e, k, j, i) = bg_q;
-                });
+            echo::da::init_iau_from_analysis(*grid, *state, iau_inc);
             use_iau = true;
         } else if (iau_steps > 0) {
             iau_inc = echo::da::IAUIncrement();
+        } else if (mstats.letkf_stats.assimilated_obs > 0 && mcfg.enable_surface) {
+            echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0, *state, 1.0);
+            sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
         }
     }
 
@@ -607,7 +589,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         gda_cfg.projection_dt_s = dt;
         echo::io::GriddedDAStats gda_st;
         if (echo::io::apply_gridded_radar_da(
-                fused_radar_path, *grid, *ref, gda_cfg, *state, &dycore.helmholtz(), &gda_st)) {
+                fused_radar_path, *grid, *ref, gda_cfg, *state, &dycore.helmholtz(), &gda_st,
+                &dycore.scratch_rhs(), &dycore.scratch_dphi())) {
             const bool assimilated_winds = (gda_st.n_uv_cells > 0 || gda_st.n_w_levels > 0);
             dycore.invalidate_halos();
             std::cout << "  GriddedDA : Assimilated 4D multi-radar analysis from " << fused_radar_path
@@ -697,14 +680,18 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     auto t_last_log = t_run0;
     for (int step = 1; step <= total_steps; ++step) {
         if (use_iau && step <= iau_steps) {
-            echo::da::apply_iau_step(*grid, iau_inc, *state);
-            dycore.invalidate_halos();
+            echo::da::apply_iau_step(*grid, iau_inc, *state, step);
+            if (mcfg.enable_surface) {
+                const double w_iau = echo::da::iau_hann_weight(step, iau_steps);
+                echo::io::couple_soil_to_da_increment(*grid, *ref, iau_inc.dtheta_p, *state, w_iau);
+            }
             if (step == iau_steps) {
                 echo::gale::hydrostatic_terrain_rebalance(*grid, *ref, *state, true, iau_anchor_surface);
                 echo::gale::sturm_liouville_continuity_project(
-                    *grid, *ref, dycore.helmholtz(), *state, dt);
-                dycore.import_from_state(*state);
+                    *grid, *ref, dycore.helmholtz(), *state, dt,
+                    &dycore.scratch_rhs(), &dycore.scratch_dphi());
             }
+            dycore.sync_rho_dry_after_iau(*state);
         }
         if (lbc.is_open()) {
             lbc.update(state->sim_time_s, *ref, *state);
@@ -790,13 +777,21 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         for (const auto& o : obs_4d_traj.obs_host) {
             if (o.type == static_cast<int>(echo::da::ObsType::W3D)) { lcfg_4d.assimilate_w = true; break; }
         }
+        echo::View3D<echo::Real> bg_thp0_4d;
+        if (mcfg.enable_surface) bg_thp0_4d = snapshot_k0_thp(*state);
         auto st4d = echo::da::assimilate_4d_letkf(*grid, *ref, lcfg_4d, obs_4d_traj, *state);
         if (st4d.assimilated_obs > 0) {
+            if (mcfg.enable_surface) {
+                echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0_4d, *state, 1.0);
+            }
             if (rcfg.letkf.hydrostatic_rebalance) {
                 echo::gale::hydrostatic_terrain_rebalance(*grid, *ref, *state, true,
                                                           /*anchor_surface=*/(st4d.assimilated_psfc > 0));
             }
-            echo::gale::sturm_liouville_continuity_project(*grid, *ref, dycore.helmholtz(), *state, dt);
+            echo::gale::sturm_liouville_continuity_project(
+                *grid, *ref, dycore.helmholtz(), *state, dt,
+                &dycore.scratch_rhs(), &dycore.scratch_dphi());
+            dycore.sync_rho_dry_after_iau(*state);
         }
         std::cout << "  4D-LETKF  : Assimilated " << st4d.assimilated_obs << "/" << st4d.total_obs
                   << " (" << st4d.rejected_qc << " QC rej) | RMSE " << std::setprecision(3)
@@ -1081,13 +1076,41 @@ int run_real_case(int argc, char* argv[]) {
                       << " (" << holdout_skipped << " blind holdout stations excluded)\n";
         }
     }
+    bool use_iau = false;
+    echo::da::IAUIncrement iau_inc;
     const bool run_warm_letkf = (warm_started && enable_letkf && n_ens >= 2);
+    const bool will_run_radar_letkf = (enable_letkf && n_ens >= 2 && !fused_radar_path.empty() && !enable_radar_nudge);
     if (!run_warm_letkf && !all_obs.empty()) {
-        const int n_assimilated = should_use_det_3dvar(all_obs, force_det_3dvar)
-            ? echo::io::apply_balanced_3dvar_deterministic(*grid, *ref, all_obs, *state, nullptr)
-            : echo::io::apply_surface_obs_oi(*grid, *ref, all_obs, *state);
-        if (n_assimilated > 0) {
-            sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
+        const bool use_3dvar = should_use_det_3dvar(all_obs, force_det_3dvar);
+        if (use_3dvar) {
+            const bool arm_3dvar_iau = (iau_steps > 0 && !will_run_radar_letkf);
+            echo::View3D<echo::Real> bg_thp0, bg_tskin, bg_tsoil0;
+            if (mcfg.enable_surface) snapshot_soil0_skin(*state, bg_tskin, bg_tsoil0);
+            if (arm_3dvar_iau) {
+                iau_inc = echo::da::IAUIncrement(grid->cfg, iau_steps);
+                stash_iau_bg(*state, iau_inc);
+            } else if (mcfg.enable_surface) {
+                bg_thp0 = snapshot_k0_thp(*state);
+            }
+            const int n_assimilated = echo::io::apply_balanced_3dvar_deterministic(
+                *grid, *ref, all_obs, *state, nullptr);
+            if (n_assimilated > 0) {
+                if (mcfg.enable_surface) restore_soil0_skin(bg_tskin, bg_tsoil0, *state);
+                if (arm_3dvar_iau) {
+                    echo::da::init_iau_from_analysis(*grid, *state, iau_inc);
+                    use_iau = true;
+                } else if (mcfg.enable_surface) {
+                    echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0, *state, 1.0);
+                }
+                sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
+            } else if (arm_3dvar_iau) {
+                iau_inc = echo::da::IAUIncrement();
+            }
+        } else {
+            const int n_assimilated = echo::io::apply_surface_obs_oi(*grid, *ref, all_obs, *state);
+            if (n_assimilated > 0) {
+                sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
+            }
         }
     }
 
@@ -1095,7 +1118,7 @@ int run_real_case(int argc, char* argv[]) {
     if (run_warm_letkf) {
         letkf_obs = all_obs;
     }
-    if (enable_letkf && n_ens >= 2 && !fused_radar_path.empty() && !enable_radar_nudge) {
+    if (will_run_radar_letkf) {
         echo::io::FusedRadarConfig radar_cfg;
         size_t before = letkf_obs.size();
         if (echo::io::load_fused_radar_obs(fused_radar_path, *grid, radar_cfg, letkf_obs)) {
@@ -1104,17 +1127,13 @@ int run_real_case(int argc, char* argv[]) {
         }
     }
 
-    bool use_iau = false;
-    echo::da::IAUIncrement iau_inc;
     if (enable_letkf && n_ens >= 2 && !letkf_obs.empty()) {
-        echo::State bg_copy(grid->cfg);
+        echo::View3D<echo::Real> bg_thp0;
         if (iau_steps > 0) {
-            Kokkos::deep_copy(bg_copy.u, state->u);
-            Kokkos::deep_copy(bg_copy.v, state->v);
-            Kokkos::deep_copy(bg_copy.w, state->w);
-            Kokkos::deep_copy(bg_copy.theta_p, state->theta_p);
-            Kokkos::deep_copy(bg_copy.pi_p, state->pi_p);
-            Kokkos::deep_copy(bg_copy.qv, state->qv);
+            iau_inc = echo::da::IAUIncrement(grid->cfg, iau_steps);
+            stash_iau_bg(*state, iau_inc);
+        } else if (mcfg.enable_surface) {
+            bg_thp0 = snapshot_k0_thp(*state);
         }
 
         echo::da::LETKFConfig lcfg;
@@ -1146,16 +1165,13 @@ int run_real_case(int argc, char* argv[]) {
                   << " | Spread " << stats.mean_prior_spread << " -> " << stats.mean_posterior_spread << "\n";
 
         if (iau_steps > 0 && stats.assimilated_obs > 0) {
-            iau_inc = echo::da::IAUIncrement(grid->cfg, iau_steps);
-            echo::da::compute_iau_increment(bg_copy, *state, iau_inc);
-            // Reset dynamics to background and ramp analysis smoothly across iau_steps
-            Kokkos::deep_copy(state->u, bg_copy.u);
-            Kokkos::deep_copy(state->v, bg_copy.v);
-            Kokkos::deep_copy(state->w, bg_copy.w);
-            Kokkos::deep_copy(state->theta_p, bg_copy.theta_p);
-            Kokkos::deep_copy(state->pi_p, bg_copy.pi_p);
-            Kokkos::deep_copy(state->qv, bg_copy.qv);
+            echo::da::init_iau_from_analysis(*grid, *state, iau_inc);
             use_iau = true;
+        } else if (iau_steps > 0) {
+            iau_inc = echo::da::IAUIncrement();
+        } else if (stats.assimilated_obs > 0 && mcfg.enable_surface) {
+            echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0, *state, 1.0);
+            sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
         }
     }
 
@@ -1251,7 +1267,11 @@ int run_real_case(int argc, char* argv[]) {
     auto t_run0 = std::chrono::steady_clock::now();
     for (int step = 1; step <= total_steps; ++step) {
         if (use_iau && step <= iau_steps) {
-            echo::da::apply_iau_step(*grid, iau_inc, *state);
+            echo::da::apply_iau_step(*grid, iau_inc, *state, step);
+            if (mcfg.enable_surface) {
+                const double w_iau = echo::da::iau_hann_weight(step, iau_steps);
+                echo::io::couple_soil_to_da_increment(*grid, *ref, iau_inc.dtheta_p, *state, w_iau);
+            }
         }
         if (lbc.is_open() && (step % 6 == 1 || step == total_steps)) {
             lbc.update(state->sim_time_s, *ref, *state);
@@ -1301,7 +1321,12 @@ int run_real_case(int argc, char* argv[]) {
         for (const auto& o : obs_4d_traj.obs_host) {
             if (o.type == static_cast<int>(echo::da::ObsType::W3D)) { lcfg_4d.assimilate_w = true; break; }
         }
+        echo::View3D<echo::Real> bg_thp0_4d;
+        if (mcfg.enable_surface) bg_thp0_4d = snapshot_k0_thp(*state);
         auto st4d = echo::da::assimilate_4d_letkf(*grid, *ref, lcfg_4d, obs_4d_traj, *state);
+        if (st4d.assimilated_obs > 0 && mcfg.enable_surface) {
+            echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0_4d, *state, 1.0);
+        }
         std::cout << "  4D-LETKF  : Assimilated " << st4d.assimilated_obs << "/" << st4d.total_obs
                   << " (" << st4d.rejected_qc << " QC rej) | RMSE " << std::setprecision(3)
                   << st4d.prior_rmse << " -> " << st4d.posterior_rmse

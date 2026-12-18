@@ -5,6 +5,7 @@
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
 #include "core/types.hpp"
+#include "dynamics/gale/gale_types.hpp"
 #include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
 
@@ -264,7 +265,9 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                                        State& state,
                                        const gale::Gale3DHelmholtz* helm = nullptr,
                                        const Balanced3DVarConfig& cfg = Balanced3DVarConfig{},
-                                       Balanced3DVarStats* stats_out = nullptr);
+                                       Balanced3DVarStats* stats_out = nullptr,
+                                       const gale::GaleView3D<double>* ext_rhs = nullptr,
+                                       const gale::GaleView3D<double>* ext_dphi = nullptr);
 
 // Algebraic adjoint verification for B^{1/2} and full U = K_bal B^{1/2}:
 // Returns max relative adjoint error across B^{1/2} and K_bal * B^{1/2} (< 1e-12 in FP64).
@@ -273,7 +276,25 @@ double verify_balanced_3dvar_adjoint(const Grid& grid,
                                      const State& state,
                                      const Balanced3DVarConfig& cfg = Balanced3DVarConfig{});
 
-// Extract LETKF observations (U3D, V3D, W3D, RadarDBZ) from a fused multi-radar CF-1.10 NetCDF-4 file
+// Coastal-safe land soil (layers 0 & 1) and composite skin coupling to lowest-level atmospheric DA
+// increment: applies `weight` (1.0 for direct DA; iau_hann_weight(step, N) for Bloom-Hann IAU) of
+// total increment `dth0_4d(e, 0, j, i)` and shifts composite t_skin strictly by f_land * (t0_new - t0_old)
+// (never overwrites warm-lake/snowy-coast composite t_skin).
+void couple_soil_to_da_increment(const Grid& grid,
+                                 const ReferenceState& ref,
+                                 const View4D<Real>& dth0_4d,
+                                 State& state,
+                                 double weight = 1.0);
+
+// Direct-DA overload (iau_steps == 0): computes dth0 = state.theta_p(e,0,j,i) - bg_thp0(e,j,i)
+// from a compact 3D (ne, ny_tot, nx_tot) pre-DA k=0 snapshot and applies exact coastal coupling.
+void couple_soil_from_bg_thp0(const Grid& grid,
+                              const ReferenceState& ref,
+                              const View3D<Real>& bg_thp0,
+                              State& state,
+                              double weight = 1.0);
+
+// Extract LETKF observations (RadarU3D, RadarV3D, W3D, RadarDBZ) from a fused multi-radar CF-1.10 NetCDF-4 file
 // (multi-radar 4D analyses, PyDDA, SAMURAI, FRACTL, etc.) using support_class-aware error scaling.
 bool load_fused_radar_obs(const std::string& path,
                           const Grid& grid,
@@ -299,7 +320,9 @@ bool apply_gridded_radar_da(const std::string& path,
                             const GriddedDAConfig& gcfg,
                             State& state,
                             const gale::Gale3DHelmholtz* helm = nullptr,
-                            GriddedDAStats* stats_out = nullptr);
+                            GriddedDAStats* stats_out = nullptr,
+                            const gale::GaleView3D<double>* ext_rhs = nullptr,
+                            const gale::GaleView3D<double>* ext_dphi = nullptr);
 
 // Guarded Pre-Forecast Radar Latent Heating IAU (LH-IAU):
 // Pre-cycling ONLY (100% OFF during free forecast -> 0 B alloc, 0 kernels, 0.0 ms/step).

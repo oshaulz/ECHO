@@ -14,6 +14,12 @@ namespace echo::gale {
 
 namespace {
 
+inline Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>
+make_policy_2d_da(int n0, int n1) {
+    return Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+        {0, 0}, {n0, n1});
+}
+
 // Determine which fields are actually required by the active observation set
 struct ObsNeeds {
     bool need_t2m   = false;
@@ -44,6 +50,9 @@ struct ObsNeeds {
                 case da::ObsType::W3D:      n.need_3d = true; n.need_w3d  = true; break;
                 case da::ObsType::RadarDBZ: n.need_3d = true; n.need_dbz  = true; break;
                 case da::ObsType::Psfc:     n.need_psfc = true; break;
+                default:
+                    if (ob.type == 12 || ob.type == 13) { n.need_3d = true; n.need_uv3d = true; }
+                    break;
             }
         }
         return n;
@@ -445,6 +454,14 @@ struct MemberObsCache {
                 const double pi_s = std::max(0.05, pi1 + (phys::g / (phys::cp * thv1)) * (z0 - z_m));
                 return phys::p0 * std::pow(pi_s, phys::cp / phys::Rd);
             }
+            default: {
+                if (ob.type == 12 || ob.type == 13) {
+                    const double u0 = sample_3d(u_c, x_src, y_src, z_m, true);
+                    const double v0 = sample_3d(v_c, x_src, y_src, z_m, true);
+                    return (ob.type == 12) ? (cos_th * u0 - sin_th * v0) : (sin_th * u0 + cos_th * v0);
+                }
+                break;
+            }
         }
         return 0.0;
     }
@@ -727,7 +744,7 @@ void apply_morph_2d_gpu(const Grid& grid, const ReferenceState& ref,
     View2D<double> fj_c("gale.morph.fj_c", ny, nx);
     Kokkos::parallel_for(
         "gale.morph2d_inv_c",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}),
+        make_policy_2d_da(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             const double y_c = (static_cast<double>(j) + 0.5) * dy;
             const double x_c = (static_cast<double>(i) + 0.5) * dx;
@@ -764,7 +781,7 @@ void apply_morph_2d_gpu(const Grid& grid, const ReferenceState& ref,
         View2D<double> su_u("gale.morph.su_u", ny, nx + 1);
         Kokkos::parallel_for(
             "gale.morph2d_inv_u",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx + 1}),
+            make_policy_2d_da(ny, nx + 1),
             KOKKOS_LAMBDA(int j, int i) {
                 const double y_u = (static_cast<double>(j) + 0.5) * dy;
                 const double x_u = static_cast<double>(i) * dx;
@@ -805,7 +822,7 @@ void apply_morph_2d_gpu(const Grid& grid, const ReferenceState& ref,
         View2D<double> sv_v("gale.morph.sv_v", ny + 1, nx);
         Kokkos::parallel_for(
             "gale.morph2d_inv_v",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny + 1, nx}),
+            make_policy_2d_da(ny + 1, nx),
             KOKKOS_LAMBDA(int j, int i) {
                 const double y_v = static_cast<double>(j) * dy;
                 const double x_v = (static_cast<double>(i) + 0.5) * dx;
@@ -869,7 +886,7 @@ void apply_morph_2d_gpu(const Grid& grid, const ReferenceState& ref,
         const bool has_qref = (r_qvb.n_tab > 0);
         Kokkos::parallel_for(
             "gale.morph2d_sfc",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}),
+            make_policy_2d_da(ny, nx),
             KOKKOS_LAMBDA(int j, int i) {
                 const double y_c = (static_cast<double>(j) + 0.5) * dy;
                 const double x_c = (static_cast<double>(i) + 0.5) * dx;
@@ -1079,7 +1096,7 @@ void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
         const bool has_qref = (r_qvb.n_tab > 0);
         Kokkos::parallel_for(
             "gale.morph3d_sfc",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}),
+            make_policy_2d_da(ny, nx),
             KOKKOS_LAMBDA(int j, int i) {
                 const double y_c = (static_cast<double>(j) + 0.5) * dy;
                 const double x_c = (static_cast<double>(i) + 0.5) * dx;
@@ -1136,8 +1153,12 @@ ECHO_INLINE Real eval_cell_3d_m0(da::ObsType otype, int k, int jj, int ii,
         return (th_bar(k, jj, ii) + thp(0, k, jj, ii)) * pi_t;
     }
     if (otype == da::ObsType::Qv3D) return qv(0, k, jj, ii);
-    if (otype == da::ObsType::U3D)  return Real(0.5) * (u(0, k, jj, ii) + u(0, k, jj, ii + 1));
-    if (otype == da::ObsType::V3D)  return Real(0.5) * (v(0, k, jj, ii) + v(0, k, jj + 1, ii));
+    if (otype == da::ObsType::U3D || static_cast<int>(otype) == 12) {
+        return Real(0.5) * (u(0, k, jj, ii) + u(0, k, jj, ii + 1));
+    }
+    if (otype == da::ObsType::V3D || static_cast<int>(otype) == 13) {
+        return Real(0.5) * (v(0, k, jj, ii) + v(0, k, jj + 1, ii));
+    }
     if (otype == da::ObsType::W3D)  return Real(0.5) * (w(0, k, jj, ii) + w(0, k + 1, jj, ii));
     if (otype == da::ObsType::RadarDBZ) {
         const Real pi_t = Kokkos::max(Real(0.05), pi_bar(k, jj, ii) + pip(0, k, jj, ii));
@@ -1225,6 +1246,7 @@ ECHO_INLINE Real eval_obs_m0_dev(const da::Observation& obs, const GridConfig& g
     // Match letkf.cpp vertical coordinate: MSL for all upper-air & 3D fused-radar obs (incl. W3D)
     const bool use_msl = (otype == da::ObsType::Theta3D || otype == da::ObsType::Qv3D ||
                           otype == da::ObsType::U3D || otype == da::ObsType::V3D ||
+                          static_cast<int>(otype) == 12 || static_cast<int>(otype) == 13 ||
                           otype == da::ObsType::W3D || otype == da::ObsType::T3D ||
                           otype == da::ObsType::RadarDBZ);
     Real z_ref = use_msl ? Real(0.0) : z_w(0, gj0, gi0);
@@ -1313,49 +1335,108 @@ void record_single_member_obs_slot(const Grid& grid, const ReferenceState& ref,
         });
 }
 
+// Zero-allocation fused inline weak continuity divergence D(F) = -G_phys^T [fx; fy; fz]
+// Bit-identical to assemble_continuity_fluxes + helm.apply_weak_div while eliminating 7 full
+// 3D FP64 views (thvb, thvw, dww, fx, fy, fz, div_v -> -25.6 GiB on 3200x2560x60!).
 template <typename ZsView, typename WxfView, typename WyfView, typename WvView>
-void assemble_continuity_fluxes(int e, int nx, int ny, int nz, int ng,
-                                bool per_x, bool per_y, bool use_msf,
-                                const View4D<Real>& s_u, const View4D<Real>& s_v, const View4D<Real>& s_w,
-                                const GaleView3D<double>& thvb, const GaleView3D<double>& thvw,
-                                const GaleView3D<double>& dww, const ZsView& zs,
-                                const WxfView& wxf, const WyfView& wyf,
-                                const WvView& wv,
-                                const GaleView2D<float>& inv_m2_f,
-                                const GaleView3D<double>& fx, const GaleView3D<double>& fy,
-                                const GaleView3D<double>& fz) {
+void compute_continuity_weak_div(int e, int nx, int ny, int nz, int ng,
+                                 double inv_dx, double inv_dy,
+                                 bool per_x, bool per_y, bool use_msf,
+                                 const View4D<Real>& s_u, const View4D<Real>& s_v, const View4D<Real>& s_w,
+                                 const ReferenceState::RefView& r_thvb, const ReferenceState::RefView& r_rhob,
+                                 const Grid::MetricView& g_zs, const ZsView& zs,
+                                 const WxfView& wxf, const WyfView& wyf, const WvView& wv,
+                                 const View2D<double>& h_im2, const GaleView2D<float>& inv_m2_f,
+                                 const GaleView3D<double>& div_out) {
     Kokkos::parallel_for(
-        "gale_da.build_fluxes",
+        "gale_da.fused_weak_div",
         make_gale_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
+            const int im = (i == 0) ? (nx - 1) : (i - 1);
             const int ip = (i + 1 == nx) ? 0 : (i + 1);
+            const int jm = (j == 0) ? (ny - 1) : (j - 1);
             const int jp = (j + 1 == ny) ? 0 : (j + 1);
-            const bool act_x = per_x || (i < nx - 1);
-            const bool act_y = per_y || (j < ny - 1);
-            const int gj = ng + j;
-            const int gi = ng + i;
+            const bool has_e = per_x || (i < nx - 1);
+            const bool has_w = per_x || (i > 0);
+            const bool has_n = per_y || (j < ny - 1);
+            const bool has_s = per_y || (j > 0);
+
+            const int gj = ng + j, gi = ng + i;
+            const int gi_m = ng + im, gi_p = ng + ip;
+            const int gj_m = ng + jm, gj_p = ng + jp;
+
             const double m_c = use_msf ? (1.0 / Kokkos::sqrt(static_cast<double>(inv_m2_f(j, i)))) : 1.0;
-            const double m_e = (use_msf && act_x) ? (0.5 * (m_c + 1.0 / Kokkos::sqrt(static_cast<double>(inv_m2_f(j, ip))))) : m_c;
-            const double m_n = (use_msf && act_y) ? (0.5 * (m_c + 1.0 / Kokkos::sqrt(static_cast<double>(inv_m2_f(jp, i))))) : m_c;
+            const double m_e = (use_msf && has_e) ? (0.5 * (m_c + 1.0 / Kokkos::sqrt(static_cast<double>(inv_m2_f(j, ip))))) : m_c;
+            const double m_w = (use_msf && has_w) ? (0.5 * (m_c + 1.0 / Kokkos::sqrt(static_cast<double>(inv_m2_f(j, im))))) : m_c;
+            const double m_n = (use_msf && has_n) ? (0.5 * (m_c + 1.0 / Kokkos::sqrt(static_cast<double>(inv_m2_f(jp, i))))) : m_c;
+            const double m_s = (use_msf && has_s) ? (0.5 * (m_c + 1.0 / Kokkos::sqrt(static_cast<double>(inv_m2_f(jm, i))))) : m_c;
+            const double im2_c = h_im2(j, i);
+
+            double val_prev = 0.0;
+            double f_prev   = 0.0;
+            double fv_prev  = 0.0;
 
             for (int k = 0; k < nz; ++k) {
-                if (act_x) {
-                    const double thv_f = 0.5 * (thvb(j, i, k) + thvb(j, ip, k));
-                    fx(j, i, k) = (static_cast<double>(wxf(j, i, k)) / (thv_f * m_e)) * static_cast<double>(s_u(e, k, gj, gi + 1));
-                } else {
-                    fx(j, i, k) = 0.0;
+                const double t0 = static_cast<double>(r_thvb(k, gj, gi));
+                const double fx_e = has_e
+                    ? (static_cast<double>(wxf(j, i, k)) / (0.5 * (t0 + static_cast<double>(r_thvb(k, gj, gi_p))) * m_e)) *
+                          static_cast<double>(s_u(e, k, gj, gi + 1))
+                    : 0.0;
+                const double fx_w = has_w
+                    ? (static_cast<double>(wxf(j, im, k)) / (0.5 * (static_cast<double>(r_thvb(k, gj, gi_m)) + t0) * m_w)) *
+                          static_cast<double>(s_u(e, k, gj, gi_m + 1))
+                    : 0.0;
+                const double fy_n = has_n
+                    ? (static_cast<double>(wyf(j, i, k)) / (0.5 * (t0 + static_cast<double>(r_thvb(k, gj_p, gi))) * m_n)) *
+                          static_cast<double>(s_v(e, k, gj + 1, gi))
+                    : 0.0;
+                const double fy_s = has_s
+                    ? (static_cast<double>(wyf(jm, i, k)) / (0.5 * (static_cast<double>(r_thvb(k, gj_m, gi)) + t0) * m_s)) *
+                          static_cast<double>(s_v(e, k, gj_m + 1, gi))
+                    : 0.0;
+
+                const double base_k = (fx_e - fx_w) * inv_dx + (fy_n - fy_s) * inv_dy;
+                if (nz <= 1) {
+                    div_out(j, i, 0) = base_k;
+                    return;
                 }
-                if (act_y) {
-                    const double thv_f = 0.5 * (thvb(j, i, k) + thvb(jp, i, k));
-                    fy(j, i, k) = (static_cast<double>(wyf(j, i, k)) / (thv_f * m_n)) * static_cast<double>(s_v(e, k, gj + 1, gi));
-                } else {
-                    fy(j, i, k) = 0.0;
+
+                const double z_c = static_cast<double>(zs(j, i, k));
+                const double zx_e = has_e ? ((static_cast<double>(zs(j, ip, k)) - z_c) * inv_dx) : 0.0;
+                const double zx_w = has_w ? ((z_c - static_cast<double>(zs(j, im, k))) * inv_dx) : 0.0;
+                const double zy_n = has_n ? ((static_cast<double>(zs(jp, i, k)) - z_c) * inv_dy) : 0.0;
+                const double zy_s = has_s ? ((z_c - static_cast<double>(zs(jm, i, k))) * inv_dy) : 0.0;
+
+                const double zf_k = 0.5 * (zx_e * fx_e + zx_w * fx_w + zy_n * fy_n + zy_s * fy_s);
+                const double fk   = zf_k * helm_inv_dz_c(zs, j, i, k, nz);
+
+                double fv_cur = 0.0;
+                if (k < nz - 1) {
+                    const double t1    = static_cast<double>(r_thvb(k + 1, gj, gi));
+                    const double thvw  = 0.5 * (t0 + t1);
+                    const double vpv   = 0.5 * (static_cast<double>(r_rhob(k, gj, gi)) * t0 * t0 +
+                                                static_cast<double>(r_rhob(k + 1, gj, gi)) * t1 * t1);
+                    const double dzm_g = static_cast<double>(g_zs(k + 1, gj, gi) - g_zs(k, gj, gi));
+                    const double wvk   = Kokkos::max(1.0e-30, static_cast<double>(wv(j, i, k)));
+                    const double dww_k = Kokkos::max(1.0, (im2_c * vpv) / (wvk * dzm_g));
+                    const double dzm_h = static_cast<double>(zs(j, i, k + 1)) - z_c;
+                    const double rhot_v = (static_cast<double>(wv(j, i, k)) * dww_k * dzm_h) / thvw;
+                    fv_cur = rhot_v * static_cast<double>(s_w(e, k + 1, gj, gi));
                 }
-            }
-            for (int k = 0; k < nz - 1; ++k) {
-                const double dzm    = static_cast<double>(zs(j, i, k + 1)) - static_cast<double>(zs(j, i, k));
-                const double rhot_v = (static_cast<double>(wv(j, i, k)) * dww(j, i, k) * dzm) / thvw(j, i, k);
-                fz(j, i, k) = rhot_v * static_cast<double>(s_w(e, k + 1, gj, gi));
+
+                double val_k = base_k + fv_cur - fv_prev;
+                if (k == 0) {
+                    val_k -= fk;
+                } else {
+                    div_out(j, i, k - 1) = val_prev - fk;
+                    val_k += f_prev;
+                    if (k == nz - 1) {
+                        div_out(j, i, k) = val_k + fk;
+                    }
+                }
+                val_prev = val_k;
+                f_prev   = fk;
+                fv_prev  = fv_cur;
             }
         });
 }
@@ -2014,7 +2095,7 @@ void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
 
     Kokkos::parallel_for(
         "gale.hydrostatic_terrain_rebalance",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, ng, ng}, {ne, ng + ny, ng + nx}),
+        make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int e, int j, int i) {
             double pi_col[MAX_NZ];
             double thvp[MAX_NZ];
@@ -2078,11 +2159,14 @@ void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
 // =============================================================================
 // 3. GALE 3D Sturm-Liouville Fused-Chebyshev Continuity & Terrain-Slip Projection
 // =============================================================================
-ContinuityProjectStats sturm_liouville_continuity_project(const Grid& grid,
-                                                          const ReferenceState& ref,
-                                                          const Gale3DHelmholtz& helm,
-                                                          State& state,
-                                                          double dt_proj) {
+ContinuityProjectStats sturm_liouville_continuity_project(
+    const Grid& grid,
+    const ReferenceState& ref,
+    const Gale3DHelmholtz& helm,
+    State& state,
+    double dt_proj,
+    const GaleView3D<double>* ext_rhs,
+    const GaleView3D<double>* ext_dphi) {
     ContinuityProjectStats st{};
     const int ne = grid.cfg.n_ens;
     const int nx = grid.cfg.nx;
@@ -2096,56 +2180,25 @@ ContinuityProjectStats sturm_liouville_continuity_project(const Grid& grid,
     const double alpha  = helm.settings.alpha_si;
     const double adt    = alpha * std::max(1.0, dt_proj);
 
-    // Precompute local thv_bar, Dw_w, gx_w, gy_w matching Gale3DHelmholtz layout (ny, nx, nz)
-    GaleView3D<double> thvb("gale_da.thvb", ny, nx, nz);
-    GaleView3D<double> thvw("gale_da.thvw", ny, nx, std::max(1, nz - 1));
-    GaleView3D<double> dww("gale_da.dww", ny, nx, std::max(1, nz - 1));
-    View2D<double> gxw0("gale_da.gxw0", ny, nx);
-    View2D<double> gyw0("gale_da.gyw0", ny, nx);
+    // Lean VRAM: allocate ONLY (rhs, dphi) = 7.32 GiB standalone on 3200x2560x60 (down from 36.56 GiB!),
+    // or 0.00 GiB extra VRAM when caller supplies idle dycore (rhs_, dphi_). Reuses helm.s_gz for grad_z!
+    const bool use_ext_rhs = (ext_rhs != nullptr) &&
+                             (ext_rhs->extent_int(0) == ny) &&
+                             (ext_rhs->extent_int(1) == nx) &&
+                             (ext_rhs->extent_int(2) == nz);
+    const bool use_ext_dphi = (ext_dphi != nullptr) &&
+                              (ext_dphi->extent_int(0) == ny) &&
+                              (ext_dphi->extent_int(1) == nx) &&
+                              (ext_dphi->extent_int(2) == nz) &&
+                              (!use_ext_rhs || ext_dphi->data() != ext_rhs->data());
+    GaleView3D<double> rhs  = use_ext_rhs  ? *ext_rhs  : GaleView3D<double>("gale_da.rhs",  ny, nx, nz);
+    GaleView3D<double> dphi = use_ext_dphi ? *ext_dphi : GaleView3D<double>("gale_da.dphi", ny, nx, nz);
 
-    // Precompute local thv_bar, Dw_w, gx_w, gy_w directly on ExecSpace (zero host copies!)
-    {
-        auto r_thvb = ref.thetav_bar;
-        auto r_rhob = ref.rho_bar;
-        auto g_zs   = grid.z_s;
-        auto g_gxw  = grid.gx_w;
-        auto g_gyw  = grid.gy_w;
-        auto h_wv   = helm.wv;
-        auto h_im2  = helm.inv_m2;
-        Kokkos::parallel_for(
-            "gale_da.init_proj_metrics",
-            make_gale_policy_2d(ny, nx),
-            KOKKOS_LAMBDA(int j, int i) {
-                const int gj = ng + j;
-                const int gi = ng + i;
-                gxw0(j, i) = static_cast<double>(g_gxw(0, gj, gi));
-                gyw0(j, i) = static_cast<double>(g_gyw(0, gj, gi));
-                for (int k = 0; k < nz; ++k) {
-                    thvb(j, i, k) = static_cast<double>(r_thvb(k, gj, gi));
-                }
-                for (int k = 0; k < nz - 1; ++k) {
-                    const double t0 = thvb(j, i, k);
-                    const double t1 = thvb(j, i, k + 1);
-                    thvw(j, i, k) = 0.5 * (t0 + t1);
-                    const double vp0 = static_cast<double>(r_rhob(k, gj, gi)) * t0 * t0;
-                    const double vp1 = static_cast<double>(r_rhob(k + 1, gj, gi)) * t1 * t1;
-                    const double vpv = 0.5 * (vp0 + vp1);
-                    const double dzm = static_cast<double>(g_zs(k + 1, gj, gi) - g_zs(k, gj, gi));
-                    // Recover exact Dw_w from helm.wv = inv_m2 * vpv / (Dw * dzm)
-                    const double wvk = Kokkos::max(1.0e-30, static_cast<double>(h_wv(j, i, k)));
-                    dww(j, i, k) = Kokkos::max(1.0, (h_im2(j, i) * vpv) / (wvk * dzm));
-                }
-            });
-    }
-
-    GaleView3D<double> fx("gale_da.fx", ny, nx, nz);
-    GaleView3D<double> fy("gale_da.fy", ny, nx, nz);
-    GaleView3D<double> fz("gale_da.fz", ny, nx, std::max(1, nz - 1));
-    GaleView3D<double> div_v("gale_da.div", ny, nx, nz);
-    GaleView3D<double> rhs("gale_da.rhs", ny, nx, nz);
-    GaleView3D<double> dphi("gale_da.dphi", ny, nx, nz);
-    GaleView3D<double> gz("gale_da.gz", ny, nx, nz);
-
+    auto r_thvb = ref.thetav_bar;
+    auto r_rhob = ref.rho_bar;
+    auto g_zs   = grid.z_s;
+    auto g_gxw  = grid.gx_w;
+    auto g_gyw  = grid.gy_w;
     auto s_u    = state.u;
     auto s_v    = state.v;
     auto s_w    = state.w;
@@ -2153,7 +2206,9 @@ ContinuityProjectStats sturm_liouville_continuity_project(const Grid& grid,
     auto wyf    = helm.wyf;
     auto wv     = helm.wv;
     auto zs     = helm.z_s;
+    auto h_im2  = helm.inv_m2;
     auto im2f   = helm.inv_m2_f;
+    auto gz     = helm.s_gz;
     const bool use_msf = grid.cfg.enable_map_factors;
 
     double sum_div_bef = 0.0;
@@ -2172,15 +2227,15 @@ ContinuityProjectStats sturm_liouville_continuity_project(const Grid& grid,
                                          static_cast<double>(s_u(e, 0, gj, gi + 1)));
                 const double vs = 0.5 * (static_cast<double>(s_v(e, 0, gj, gi)) +
                                          static_cast<double>(s_v(e, 0, gj + 1, gi)));
-                s_w(e, 0, gj, gi)  = static_cast<Real>(mc * (us * gxw0(j, i) + vs * gyw0(j, i)));
+                s_w(e, 0, gj, gi)  = static_cast<Real>(mc * (us * static_cast<double>(g_gxw(0, gj, gi)) +
+                                                             vs * static_cast<double>(g_gyw(0, gj, gi))));
                 s_w(e, nz, gj, gi) = Real(0.0);
             });
 
-        // 2. Assemble weak-form mass-weighted velocity fluxes matching Gale3DHelmholtz
-        assemble_continuity_fluxes(e, nx, ny, nz, ng, per_x, per_y, use_msf,
-                                   s_u, s_v, s_w, thvb, thvw, dww, zs, wxf, wyf, wv, im2f, fx, fy, fz);
-        helm.apply_weak_div(fx, fy, fz, div_v);
-        const double d_bef = helm.norm3d(div_v);
+        // 2. Compute weak-form continuity divergence directly into rhs (0 temporary flux/div views!)
+        compute_continuity_weak_div(e, nx, ny, nz, ng, inv_dx, inv_dy, per_x, per_y, use_msf,
+                                    s_u, s_v, s_w, r_thvb, r_rhob, g_zs, zs, wxf, wyf, wv, h_im2, im2f, rhs);
+        const double d_bef = helm.norm3d(rhs);
         sum_div_bef += d_bef;
 
         // 3. Solve single Sturm-Liouville Fused-Chebyshev Helmholtz projection:
@@ -2190,14 +2245,14 @@ ContinuityProjectStats sturm_liouville_continuity_project(const Grid& grid,
             "gale_da.proj_rhs",
             make_gale_policy_3d(ny, nx, nz),
             KOKKOS_LAMBDA(int j, int i, int k) {
-                rhs(j, i, k) = -inv_adt * div_v(j, i, k);
+                rhs(j, i, k) *= -inv_adt;
             });
 
         const double rel_res = helm.solve_fused_chebyshev(
             rhs, dphi, helm.settings.cheb_outer_iters, true, true);
         st.max_helm_rel_res = std::max(st.max_helm_rel_res, rel_res);
 
-        // 4. Project velocity field onto continuity-balanced, terrain-slip manifold
+        // 4. Project velocity field onto continuity-balanced, terrain-slip manifold (reusing helm.s_gz!)
         helm.apply_grad_z(dphi, gz);
 
         Kokkos::parallel_for(
@@ -2210,25 +2265,28 @@ ContinuityProjectStats sturm_liouville_continuity_project(const Grid& grid,
                 const bool act_y = per_y || (j < ny - 1);
                 const int gj = ng + j;
                 const int gi = ng + i;
+                const int gi_p = ng + ip;
+                const int gj_p = ng + jp;
                 const double mc  = use_msf ? (1.0 / Kokkos::sqrt(static_cast<double>(im2f(j, i)))) : 1.0;
                 const double m_e = (use_msf && act_x) ? (0.5 * (mc + 1.0 / Kokkos::sqrt(static_cast<double>(im2f(j, ip))))) : mc;
                 const double m_n = (use_msf && act_y) ? (0.5 * (mc + 1.0 / Kokkos::sqrt(static_cast<double>(im2f(jp, i))))) : mc;
 
                 for (int k = 0; k < nz; ++k) {
-                    const double z_c = static_cast<double>(zs(j, i, k));
+                    const double z_c   = static_cast<double>(zs(j, i, k));
+                    const double thv_c = static_cast<double>(r_thvb(k, gj, gi));
                     if (act_x) {
                         const double zx_e = (static_cast<double>(zs(j, ip, k)) - z_c) * inv_dx;
                         const double ddphi_dx = (dphi(j, ip, k) - dphi(j, i, k)) * inv_dx -
-                                                zx_e * 0.5 * (gz(j, i, k) + gz(j, ip, k));
-                        const double thv_f = 0.5 * (thvb(j, i, k) + thvb(j, ip, k));
+                                                zx_e * 0.5 * (static_cast<double>(gz(j, i, k)) + static_cast<double>(gz(j, ip, k)));
+                        const double thv_f = 0.5 * (thv_c + static_cast<double>(r_thvb(k, gj, gi_p)));
                         s_u(e, k, gj, gi + 1) = static_cast<Real>(
                             static_cast<double>(s_u(e, k, gj, gi + 1)) - adt * m_e * thv_f * ddphi_dx);
                     }
                     if (act_y) {
                         const double zy_n = (static_cast<double>(zs(jp, i, k)) - z_c) * inv_dy;
                         const double ddphi_dy = (dphi(jp, i, k) - dphi(j, i, k)) * inv_dy -
-                                                zy_n * 0.5 * (gz(j, i, k) + gz(jp, i, k));
-                        const double thv_f = 0.5 * (thvb(j, i, k) + thvb(jp, i, k));
+                                                zy_n * 0.5 * (static_cast<double>(gz(j, i, k)) + static_cast<double>(gz(jp, i, k)));
+                        const double thv_f = 0.5 * (thv_c + static_cast<double>(r_thvb(k, gj_p, gi)));
                         s_v(e, k, gj + 1, gi) = static_cast<Real>(
                             static_cast<double>(s_v(e, k, gj + 1, gi)) - adt * m_n * thv_f * ddphi_dy);
                     }
@@ -2236,10 +2294,9 @@ ContinuityProjectStats sturm_liouville_continuity_project(const Grid& grid,
             });
 
         // Periodic face wrap for u and v before bottom kinematic w_0
-        using Policy2R = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>;
         Kokkos::parallel_for(
             "gale_da.proj_u_face",
-            Policy2R({0, 0}, {ny, nz}),
+            make_policy_2d_da(ny, nz),
             KOKKOS_LAMBDA(int j, int k) {
                 const int gj = ng + j;
                 if (per_x) {
@@ -2250,7 +2307,7 @@ ContinuityProjectStats sturm_liouville_continuity_project(const Grid& grid,
             });
         Kokkos::parallel_for(
             "gale_da.proj_v_face",
-            Policy2R({0, 0}, {nx, nz}),
+            make_policy_2d_da(nx, nz),
             KOKKOS_LAMBDA(int i, int k) {
                 const int gi = ng + i;
                 if (per_y) {
@@ -2266,11 +2323,20 @@ ContinuityProjectStats sturm_liouville_continuity_project(const Grid& grid,
             KOKKOS_LAMBDA(int j, int i) {
                 const int gj = ng + j;
                 const int gi = ng + i;
+                const double im2_c = h_im2(j, i);
                 for (int k = 0; k < nz - 1; ++k) {
-                    const double dzm      = static_cast<double>(zs(j, i, k + 1)) - static_cast<double>(zs(j, i, k));
+                    const double t0    = static_cast<double>(r_thvb(k, gj, gi));
+                    const double t1    = static_cast<double>(r_thvb(k + 1, gj, gi));
+                    const double thvw  = 0.5 * (t0 + t1);
+                    const double vpv   = 0.5 * (static_cast<double>(r_rhob(k, gj, gi)) * t0 * t0 +
+                                                static_cast<double>(r_rhob(k + 1, gj, gi)) * t1 * t1);
+                    const double dzm_g = static_cast<double>(g_zs(k + 1, gj, gi) - g_zs(k, gj, gi));
+                    const double wvk   = Kokkos::max(1.0e-30, static_cast<double>(wv(j, i, k)));
+                    const double dww_k = Kokkos::max(1.0, (im2_c * vpv) / (wvk * dzm_g));
+                    const double dzm   = static_cast<double>(zs(j, i, k + 1)) - static_cast<double>(zs(j, i, k));
                     const double ddphi_dz = (dphi(j, i, k + 1) - dphi(j, i, k)) / dzm;
                     const double w_new    = static_cast<double>(s_w(e, k + 1, gj, gi)) -
-                                            (adt * thvw(j, i, k) / dww(j, i, k)) * ddphi_dz;
+                                            (adt * thvw / dww_k) * ddphi_dz;
                     s_w(e, k + 1, gj, gi) = static_cast<Real>(w_new);
                 }
                 // Exact terrain-slip bottom BC w_0 = m * u_h . grad_map(h) and rigid-lid top BC
@@ -2279,20 +2345,20 @@ ContinuityProjectStats sturm_liouville_continuity_project(const Grid& grid,
                                          static_cast<double>(s_u(e, 0, gj, gi + 1)));
                 const double vs = 0.5 * (static_cast<double>(s_v(e, 0, gj, gi)) +
                                          static_cast<double>(s_v(e, 0, gj + 1, gi)));
-                s_w(e, 0, gj, gi)  = static_cast<Real>(mc * (us * gxw0(j, i) + vs * gyw0(j, i)));
+                s_w(e, 0, gj, gi)  = static_cast<Real>(mc * (us * static_cast<double>(g_gxw(0, gj, gi)) +
+                                                             vs * static_cast<double>(g_gyw(0, gj, gi))));
                 s_w(e, nz, gj, gi) = Real(0.0);
             });
 
-        // Measure post-projection weak divergence and slip residual
-        assemble_continuity_fluxes(e, nx, ny, nz, ng, per_x, per_y, use_msf,
-                                   s_u, s_v, s_w, thvb, thvw, dww, zs, wxf, wyf, wv, im2f, fx, fy, fz);
-        helm.apply_weak_div(fx, fy, fz, div_v);
-        sum_div_aft += helm.norm3d(div_v);
+        // Measure post-projection weak divergence directly in dead rhs & check slip residual
+        compute_continuity_weak_div(e, nx, ny, nz, ng, inv_dx, inv_dy, per_x, per_y, use_msf,
+                                    s_u, s_v, s_w, r_thvb, r_rhob, g_zs, zs, wxf, wyf, wv, h_im2, im2f, rhs);
+        sum_div_aft += helm.norm3d(rhs);
 
         double slip_e = 0.0;
         Kokkos::parallel_reduce(
             "gale_da.check_slip",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}),
+            make_policy_2d_da(ny, nx),
             KOKKOS_LAMBDA(int j, int i, double& lmax) {
                 const int gj = ng + j;
                 const int gi = ng + i;
@@ -2302,7 +2368,8 @@ ContinuityProjectStats sturm_liouville_continuity_project(const Grid& grid,
                 const double vs = 0.5 * (static_cast<double>(s_v(e, 0, gj, gi)) +
                                          static_cast<double>(s_v(e, 0, gj + 1, gi)));
                 const double err = Kokkos::abs(static_cast<double>(s_w(e, 0, gj, gi)) -
-                                               mc * (us * gxw0(j, i) + vs * gyw0(j, i)));
+                                               mc * (us * static_cast<double>(g_gxw(0, gj, gi)) +
+                                                     vs * static_cast<double>(g_gyw(0, gj, gi))));
                 if (err > lmax) lmax = err;
             },
             Kokkos::Max<double>(slip_e));

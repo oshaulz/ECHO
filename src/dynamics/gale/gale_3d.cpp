@@ -8902,6 +8902,57 @@ void Gale3DDycore::import_from_state(const State& state) {
     invalidate_halos();
 }
 
+void Gale3DDycore::sync_rho_dry_after_iau(State& state) {
+    const int ne = grid_.cfg.n_ens;
+    const int ny = grid_.cfg.ny;
+    const int nx = grid_.cfg.nx;
+    const int nz = grid_.cfg.nz;
+    const int ng = grid_.cfg.ng;
+    const bool has_moist = mcfg_.enable_microphysics;
+    const bool use_msf   = grid_.cfg.enable_map_factors;
+    auto rd     = rho_dry_;
+    auto r_thb  = ref_.theta_bar;
+    auto r_pib  = ref_.pi_bar;
+    auto r_qvb  = ref_.qv_bar;
+    auto g_gxw  = grid_.gx_w;
+    auto g_gyw  = grid_.gy_w;
+    auto g_msf  = grid_.msf;
+    auto s_u    = state.u;
+    auto s_v    = state.v;
+    auto s_w    = state.w;
+    auto s_thp  = state.theta_p;
+    auto s_pip  = state.pi_p;
+    auto s_qv   = state.qv;
+
+    // Single coalesced pass: resync conservative rho_dry_ to EOS + enforce bottom terrain-slip
+    // w(0) = m * (u_s * gx_w(0) + v_s * gy_w(0)) & rigid-lid w(nz) = 0 after each IAU step.
+    // Strictly NO dphi_diab_ injection (IAU applies balanced dpi_p; TRAP-DA-1) and preserves
+    // initial mass baselines intact.
+    Kokkos::parallel_for(
+        "gale3d.sync_rho_after_iau",
+        make_policy_4d({0, 0, 0, 0}, {ne, nz, ny, nx}),
+        KOKKOS_LAMBDA(int e, int k, int j, int i) {
+            const int gj = ng + j;
+            const int gi = ng + i;
+            const double th_t = static_cast<double>(r_thb(k, gj, gi)) + static_cast<double>(s_thp(e, k, gj, gi));
+            const double pi_t = static_cast<double>(r_pib(k, gj, gi)) + static_cast<double>(s_pip(e, k, gj, gi));
+            const double qv_t = has_moist ? Kokkos::max(0.0, static_cast<double>(s_qv(e, k, gj, gi)))
+                                          : static_cast<double>(r_qvb(k, gj, gi));
+            rd(e, k, j, i) = compute_ideal_rho(th_t, pi_t, qv_t);
+            if (k == 0) {
+                const double mc = use_msf ? static_cast<double>(g_msf(gj, gi)) : 1.0;
+                const double us = 0.5 * (static_cast<double>(s_u(e, 0, gj, gi)) +
+                                         static_cast<double>(s_u(e, 0, gj, gi + 1)));
+                const double vs = 0.5 * (static_cast<double>(s_v(e, 0, gj, gi)) +
+                                         static_cast<double>(s_v(e, 0, gj + 1, gi)));
+                s_w(e, 0, gj, gi)  = static_cast<Real>(mc * (us * static_cast<double>(g_gxw(0, gj, gi)) +
+                                                             vs * static_cast<double>(g_gyw(0, gj, gi))));
+                s_w(e, nz, gj, gi) = Real(0.0);
+            }
+        });
+    invalidate_halos();
+}
+
 void Gale3DDycore::export_to_state(State& state) const {
     bc::fill_dynamics_halos(state, grid_.cfg);
     if (mcfg_.enable_microphysics) {
