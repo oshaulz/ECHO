@@ -1571,6 +1571,342 @@ def fetch_glsea_sst(
         return None
 
 
+# High-resolution ocean SST & sea-ice mirrors (ordered by resolution & North American coverage)
+RIOPS_SST_ICE_MIRRORS: tuple[str, ...] = (
+    "https://dd.weather.gc.ca/model_riops/netcdf/forecast/polar_stereographic/2d",
+    "https://hpfx.collab.science.gc.ca/{ymd}/WXO-DD/model_riops/netcdf/forecast/polar_stereographic/2d",
+)
+OSTIA_ERDDAP_MIRRORS: tuple[str, ...] = (
+    "https://coastwatch.pfeg.noaa.gov/erddap/griddap/jplMURSST41.nc",
+    "https://coastwatch.pfeg.noaa.gov/erddap/griddap/ncdcOisst21Agg_LonPM180.nc",
+)
+
+
+def _read_sst_ice_netcdf(
+    nc_path: Path,
+    sst_names: tuple[str, ...] = ("votemper", "analysed_sst", "sst", "TMP_SFC"),
+    ice_names: tuple[str, ...] = ("iiceconc", "sea_ice_fraction", "ice", "ICEC_SFC"),
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None] | None:
+    """Read (lat_2d, lon_2d, sst_k_2d, ice_frac_2d_or_None) from a downloaded SST/ice NetCDF file."""
+    lat_arr = lon_arr = sst_raw = ice_raw = None
+    if xr is not None:
+        ds = xr.open_dataset(str(nc_path))
+        try:
+            for k in ("latitude", "lat", "nav_lat"):
+                if k in ds:
+                    lat_arr = np.asarray(ds[k].values, dtype=np.float64)
+                    break
+            for k in ("longitude", "lon", "nav_lon"):
+                if k in ds:
+                    lon_arr = np.asarray(ds[k].values, dtype=np.float64)
+                    break
+            for k in sst_names:
+                if k in ds:
+                    sst_raw = np.asarray(ds[k].values, dtype=np.float64)
+                    break
+            for k in ice_names:
+                if k in ds:
+                    ice_raw = np.asarray(ds[k].values, dtype=np.float64)
+                    break
+        finally:
+            ds.close()
+    else:
+        from netCDF4 import Dataset as _NC4Dataset
+        with _NC4Dataset(str(nc_path), "r") as ds:
+            vs = ds.variables
+            for k in ("latitude", "lat", "nav_lat"):
+                if k in vs:
+                    lat_arr = np.asarray(vs[k][:], dtype=np.float64)
+                    break
+            for k in ("longitude", "lon", "nav_lon"):
+                if k in vs:
+                    lon_arr = np.asarray(vs[k][:], dtype=np.float64)
+                    break
+            for k in sst_names:
+                if k in vs:
+                    sst_raw = np.asarray(vs[k][:], dtype=np.float64)
+                    break
+            for k in ice_names:
+                if k in vs:
+                    ice_raw = np.asarray(vs[k][:], dtype=np.float64)
+                    break
+
+    if lat_arr is None or lon_arr is None or sst_raw is None:
+        return None
+    while sst_raw.ndim > 2:
+        sst_raw = sst_raw[0]
+    if ice_raw is not None:
+        while ice_raw.ndim > 2:
+            ice_raw = ice_raw[0]
+    if lat_arr.ndim == 1 and lon_arr.ndim == 1:
+        if sst_raw.shape == (lon_arr.size, lat_arr.size) and sst_raw.shape != (lat_arr.size, lon_arr.size):
+            sst_raw = sst_raw.T
+            if ice_raw is not None:
+                ice_raw = ice_raw.T
+        lon_2d, lat_2d = np.meshgrid(lon_arr, lat_arr)
+    else:
+        lat_2d, lon_2d = lat_arr, lon_arr
+    lon_2d = ((lon_2d + 180.0) % 360.0) - 180.0
+
+    sst_clean = np.where((sst_raw > -5.0) & (sst_raw < 350.0), sst_raw, np.nan)
+    if not np.any(np.isfinite(sst_clean)):
+        return None
+    if float(np.nanmedian(sst_clean)) < 150.0:
+        sst_clean = np.where((sst_clean > -5.0) & (sst_clean < 45.0), sst_clean + 273.15, np.nan)
+    else:
+        sst_clean = np.where((sst_clean > 268.0) & (sst_clean < 318.0), sst_clean, np.nan)
+    if not np.any(np.isfinite(sst_clean)):
+        return None
+
+    ice_clean: np.ndarray | None = None
+    if ice_raw is not None and ice_raw.shape == sst_clean.shape:
+        ice_v = np.where(np.isfinite(ice_raw) & (ice_raw >= 0.0) & (ice_raw <= 105.0), ice_raw, np.nan)
+        if np.any(np.isfinite(ice_v)):
+            if float(np.nanmax(ice_v)) > 1.5:
+                ice_v = ice_v * 0.01
+            ice_clean = np.clip(ice_v, 0.0, 1.0)
+    return lat_2d, lon_2d, sst_clean, ice_clean
+
+
+def fetch_riops_sst_ice(
+    cycle_utc: datetime,
+    dst_lat: np.ndarray,
+    dst_lon: np.ndarray,
+    dst_land_mask: np.ndarray,
+    raw_dir: Path,
+    *,
+    fallback_sst_arr: np.ndarray | None = None,
+    fallback_ice_arr: np.ndarray | None = None,
+    timeout: int = 20,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Fetch ECCC RIOPS 1/12-deg (~6-9 km) ocean SST & sea-ice concentration (coastline-preserving)."""
+    if cKDTree is None:
+        return None
+    cyc = cycle_utc.astimezone(timezone.utc) if cycle_utc.tzinfo is not None else cycle_utc.replace(tzinfo=timezone.utc)
+    riops_hr = (cyc.hour // 6) * 6
+    riops_dt = cyc.replace(hour=riops_hr, minute=0, second=0, microsecond=0)
+    ymd = riops_dt.strftime("%Y%m%d")
+    hh = f"{riops_hr:02d}"
+    dst_nc = raw_dir / f"riops_sst_ice_{ymd}{hh}.nc"
+
+    if not (dst_nc.exists() and dst_nc.stat().st_size > 1024):
+        fname = f"{ymd}T{hh}Z_MSC_RIOPS_VOTEMPER_DBS-0.5m_PS5km_P000.nc"
+        downloaded = False
+        for mirror in RIOPS_SST_ICE_MIRRORS:
+            url = f"{mirror.format(ymd=ymd)}/{hh}/000/{fname}"
+            try:
+                download_file(url, dst_nc, timeout=timeout, retries=1)
+                downloaded = True
+                break
+            except Exception:
+                continue
+        if not downloaded:
+            return None
+
+    parsed = _read_sst_ice_netcdf(dst_nc)
+    if parsed is None:
+        return None
+    s_lat, s_lon, s_sst, s_ice = parsed
+    ice_in = s_ice if s_ice is not None else np.zeros_like(s_sst)
+    sst_out, ice_out, patched = coastline_preserving_lake_interp(
+        s_lat, s_lon, s_sst, ice_in,
+        dst_lat, dst_lon, dst_land_mask,
+        fallback_sst_k=278.0,
+        max_water_dist_deg=0.20,
+        fallback_sst_arr=fallback_sst_arr,
+        return_valid_mask=True,
+    )
+    if s_ice is None and fallback_ice_arr is not None:
+        ice_out = fallback_ice_arr.astype(np.float32, copy=True)
+    elif fallback_ice_arr is not None:
+        ice_out = np.where(patched, ice_out, fallback_ice_arr).astype(np.float32)
+    return sst_out.astype(np.float32), np.clip(ice_out, 0.0, 1.0).astype(np.float32), patched
+
+
+def fetch_rtg_ostia_sst_ice(
+    cycle_utc: datetime,
+    dst_lat: np.ndarray,
+    dst_lon: np.ndarray,
+    dst_land_mask: np.ndarray,
+    raw_dir: Path,
+    *,
+    fallback_sst_arr: np.ndarray | None = None,
+    fallback_ice_arr: np.ndarray | None = None,
+    timeout: int = 20,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Fetch NOAA RTG / MUR / OISST high-res global ocean SST & sea-ice via ERDDAP mirrors."""
+    if cKDTree is None:
+        return None
+    cyc = cycle_utc.astimezone(timezone.utc) if cycle_utc.tzinfo is not None else cycle_utc.replace(tzinfo=timezone.utc)
+    lat_min = max(-89.5, float(np.min(dst_lat)) - 0.5)
+    lat_max = min(89.5, float(np.max(dst_lat)) + 0.5)
+    lon_min = max(-179.5, float(np.min(dst_lon)) - 0.5)
+    lon_max = min(179.5, float(np.max(dst_lon)) + 0.5)
+    ymd = cyc.strftime("%Y%m%d")
+    dst_nc = raw_dir / f"rtg_ostia_sst_ice_{ymd}.nc"
+
+    if not (dst_nc.exists() and dst_nc.stat().st_size > 1024):
+        now_utc = datetime.now(timezone.utc)
+        tsel = f"({cyc.strftime('%Y-%m-%d')}T09:00:00Z)" if (now_utc - cyc).total_seconds() > 7 * 86400 else "(last)"
+        downloaded = False
+        for mirror in OSTIA_ERDDAP_MIRRORS:
+            if "jplMURSST41" in mirror:
+                q = f"?analysed_sst[{tsel}][({lat_min:.2f}):5:({lat_max:.2f})][({lon_min:.2f}):5:({lon_max:.2f})],sea_ice_fraction[{tsel}][({lat_min:.2f}):5:({lat_max:.2f})][({lon_min:.2f}):5:({lon_max:.2f})]"
+            else:
+                q = f"?sst[{tsel}][(0.0)][({lat_min:.2f}):({lat_max:.2f})][({lon_min:.2f}):({lon_max:.2f})],ice[{tsel}][(0.0)][({lat_min:.2f}):({lat_max:.2f})][({lon_min:.2f}):({lon_max:.2f})]"
+            try:
+                download_file(mirror + q, dst_nc, timeout=timeout, retries=1)
+                downloaded = True
+                break
+            except Exception:
+                continue
+        if not downloaded:
+            return None
+
+    parsed = _read_sst_ice_netcdf(dst_nc)
+    if parsed is None:
+        return None
+    s_lat, s_lon, s_sst, s_ice = parsed
+    ice_in = s_ice if s_ice is not None else np.zeros_like(s_sst)
+    sst_out, ice_out, patched = coastline_preserving_lake_interp(
+        s_lat, s_lon, s_sst, ice_in,
+        dst_lat, dst_lon, dst_land_mask,
+        fallback_sst_k=278.0,
+        max_water_dist_deg=0.35,
+        fallback_sst_arr=fallback_sst_arr,
+        return_valid_mask=True,
+    )
+    if s_ice is None and fallback_ice_arr is not None:
+        ice_out = fallback_ice_arr.astype(np.float32, copy=True)
+    elif fallback_ice_arr is not None:
+        ice_out = np.where(patched, ice_out, fallback_ice_arr).astype(np.float32)
+    return sst_out.astype(np.float32), np.clip(ice_out, 0.0, 1.0).astype(np.float32), patched
+
+
+def fetch_highres_sst_ice_cascade(
+    cycle_utc: datetime,
+    dst_lat: np.ndarray,
+    dst_lon: np.ndarray,
+    dst_land_mask: np.ndarray,
+    raw_dir: Path,
+    base_sst: np.ndarray,
+    base_ice: np.ndarray,
+    *,
+    is_continental: bool = False,
+    timeout: int = 20,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Multi-source high-res SST & sea-ice cascade: ECCC RIOPS -> NOAA RTG/OSTIA -> GLSEA 1.3 km -> driver.
+
+    Returns `(sst_k, ice_frac, provenance)` with exact per-source cell counts and zero land bleed.
+    """
+    water = np.asarray(dst_land_mask, dtype=np.float32) < 0.5
+    sst_cur = np.asarray(base_sst, dtype=np.float32).copy()
+    ice_cur = np.clip(np.asarray(base_ice, dtype=np.float32).copy(), 0.0, 1.0)
+    provenance: dict[str, Any] = {
+        "sources": [],
+        "riops_cells": 0,
+        "rtg_ostia_cells": 0,
+        "glsea_cells": 0,
+        "driver_fallback_cells": int(np.sum(water)),
+    }
+    if not np.any(water):
+        return sst_cur, ice_cur, provenance
+
+    patched_any = np.zeros_like(water, dtype=bool)
+
+    # Tier 1: ECCC RIOPS 1/12-deg ocean SST + sea-ice
+    riops_res = None
+    try:
+        riops_res = fetch_riops_sst_ice(
+            cycle_utc, dst_lat, dst_lon, dst_land_mask, raw_dir,
+            fallback_sst_arr=sst_cur, fallback_ice_arr=ice_cur, timeout=timeout,
+        )
+    except Exception as exc:
+        print(f"[echo-prep] Warning: RIOPS SST/ice skipped ({exc})", flush=True)
+    if riops_res is not None:
+        r_sst, r_ice, r_mask = riops_res
+        use_r = water & r_mask
+        n_r = int(np.sum(use_r))
+        if n_r > 0:
+            sst_cur = np.where(use_r, r_sst, sst_cur).astype(np.float32)
+            ice_cur = np.where(use_r, r_ice, ice_cur).astype(np.float32)
+            patched_any |= use_r
+            provenance["riops_cells"] = n_r
+            provenance["sources"].append("RIOPS_1_12deg")
+
+    # Tier 2: NOAA RTG / OSTIA global fallback for remaining unpatched water cells
+    rem_water = water & (~patched_any)
+    if np.any(rem_water):
+        rtg_res = None
+        try:
+            rtg_res = fetch_rtg_ostia_sst_ice(
+                cycle_utc, dst_lat, dst_lon, dst_land_mask, raw_dir,
+                fallback_sst_arr=sst_cur, fallback_ice_arr=ice_cur, timeout=timeout,
+            )
+        except Exception as exc:
+            print(f"[echo-prep] Warning: NOAA RTG/OSTIA SST/ice skipped ({exc})", flush=True)
+        if rtg_res is not None:
+            o_sst, o_ice, o_mask = rtg_res
+            use_o = rem_water & o_mask
+            n_o = int(np.sum(use_o))
+            if n_o > 0:
+                sst_cur = np.where(use_o, o_sst, sst_cur).astype(np.float32)
+                ice_cur = np.where(use_o, o_ice, ice_cur).astype(np.float32)
+                patched_any |= use_o
+                provenance["rtg_ostia_cells"] = n_o
+                provenance["sources"].append("NOAA_RTG_OSTIA")
+
+    # Tier 3: 1.3 km NOAA GLERL ACSPO GLSEA override over Great Lakes
+    gl_box = (dst_lat >= 41.0) & (dst_lat <= 49.5) & (dst_lon >= -93.0) & (dst_lon <= -75.5)
+    gl_water = water & gl_box
+    if np.any(gl_water):
+        try:
+            if not is_continental:
+                glsea_res = fetch_glsea_sst(
+                    cycle_utc, dst_lat, dst_lon, dst_land_mask, raw_dir,
+                    timeout=timeout, fallback_sst_arr=sst_cur, return_valid_mask=True,
+                )
+                if glsea_res is not None:
+                    gl_sst, gl_mask = glsea_res
+                    use_g = gl_water & gl_mask
+                    n_g = int(np.sum(use_g))
+                    if n_g > 0:
+                        sst_cur = np.where(use_g, gl_sst, sst_cur).astype(np.float32)
+                        patched_any |= use_g
+                        provenance["glsea_cells"] = n_g
+                        provenance["sources"].append("GLSEA_1p3km")
+            else:
+                jj_gl, ii_gl = np.where(gl_water)
+                j0g, j1g = int(jj_gl.min()), int(jj_gl.max()) + 1
+                i0g, i1g = int(ii_gl.min()), int(ii_gl.max()) + 1
+                glsea_res = fetch_glsea_sst(
+                    cycle_utc,
+                    dst_lat[j0g:j1g, i0g:i1g],
+                    dst_lon[j0g:j1g, i0g:i1g],
+                    dst_land_mask[j0g:j1g, i0g:i1g],
+                    raw_dir,
+                    timeout=timeout,
+                    fallback_sst_arr=sst_cur[j0g:j1g, i0g:i1g],
+                    return_valid_mask=True,
+                )
+                if glsea_res is not None:
+                    gl_sub, gl_m_sub = glsea_res
+                    use_sub = gl_water[j0g:j1g, i0g:i1g] & gl_m_sub
+                    n_g = int(np.sum(use_sub))
+                    if n_g > 0:
+                        sst_cur[j0g:j1g, i0g:i1g] = np.where(use_sub, gl_sub, sst_cur[j0g:j1g, i0g:i1g]).astype(np.float32)
+                        patched_any[j0g:j1g, i0g:i1g] |= use_sub
+                        provenance["glsea_cells"] = n_g
+                        provenance["sources"].append("GLSEA_1p3km")
+        except Exception as exc:
+            print(f"[echo-prep] Warning: GLSEA SST patch skipped ({exc})", flush=True)
+
+    provenance["driver_fallback_cells"] = int(np.sum(water & (~patched_any)))
+    if not provenance["sources"]:
+        provenance["sources"].append("DRIVER_BASELINE")
+    return sst_cur, np.where(water, np.clip(ice_cur, 0.0, 1.0), 0.0).astype(np.float32), provenance
+
+
 def download_file(url: str, dst: Path, timeout: int = 60, retries: int = 3) -> Path:
     """Stream-download a remote GRIB2/NetCDF driver file with retry/backoff (requests or stdlib urllib)."""
     dst.parent.mkdir(parents=True, exist_ok=True)

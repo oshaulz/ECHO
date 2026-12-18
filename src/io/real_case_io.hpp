@@ -220,6 +220,59 @@ int apply_surface_obs_oi(const Grid& grid,
                          const std::vector<da::Observation>& obs,
                          State& state);
 
+// Configuration & diagnostics for Deterministic Balanced GPU 3D-Var (PCG control-variable solver)
+struct Balanced3DVarConfig {
+    int    max_cg_iters      = 60;       // Max PCG iterations on strictly SPD Hessian (I + U^T H^T R^-1 H U)
+    double cg_rel_tol        = 1.0e-5;   // Relative residual convergence tolerance ||r|| / ||b||
+    double syn_horiz_loc_m   = 100000.0; // Synoptic (Psfc / upper-air) horizontal correlation scale L_h [m]
+    double syn_vert_loc_m    = 3000.0;   // Synoptic vertical correlation scale L_z [m]
+    double sfc_horiz_loc_m   = 60000.0;  // Surface (T2m/Q2m/U10m/V10m) horizontal correlation scale [m]
+    double sfc_elev_bar_m    = 400.0;    // Surface topographic elevation-barrier scale [m]
+    double bg_sigma_ps_pi    = 1.0e-3;   // Background Exner surface-pressure std (~350 Pa)
+    double bg_sigma_theta_k  = 2.5;      // Background synoptic theta std [K]
+    double bg_sigma_qv       = 0.002;    // Background synoptic qv std [kg/kg]
+    double bg_sigma_uv_unb   = 2.5;      // Background unbalanced horizontal wind std [m/s]
+    double bg_sigma_t2m_k    = 2.5;      // Background T2m std [K]
+    double bg_sigma_q2m      = 0.002;    // Background Q2m std [kg/kg]
+    double bg_sigma_uv10     = 3.0;      // Background U10m/V10m std [m/s]
+    double geo_balance_w     = 0.85;     // Damped geostrophic / thermal-wind balance coupling weight
+    double f_min_s           = 5.0e-5;   // Minimum |f_eff| Coriolis floor [s^-1]
+    double psfc_max_dz_m     = 300.0;    // Max |z_stn - h_topo| elevation QC for Psfc [m]
+    bool   project_helmholtz = true;     // Apply GALE SLEVE continuity projection when helm != nullptr
+};
+
+struct Balanced3DVarStats {
+    int    n_obs_used     = 0;
+    int    n_obs_rejected = 0;
+    int    n_psfc_used    = 0;
+    int    n_ua_used      = 0;
+    int    n_sfc_used     = 0;
+    int    cg_iters       = 0;
+    double cost_initial   = 0.0;   // J(0) = 0.5 * d^T R^-1 d
+    double cost_final     = 0.0;   // J(v_a) = 0.5 * ||v_a||^2 + 0.5 * (H U v_a - d)^T R^-1 (H U v_a - d)
+    double cg_rel_res     = 0.0;
+    bool   cost_monotone  = true;
+};
+
+// Deterministic Balanced GPU 3D-Var (PCG control-variable solver, spread-preserving for n_ens >= 1):
+// Jointly assimilates Psfc, T2m, Q2m, U10m, V10m, U3D, V3D, T3D, Theta3D, Qv3D using an exact
+// self-adjoint implicit graph-Laplacian smoother B^{1/2} (mask-aware surface, synoptic 3D) and
+// exact linear hydrostatic + damped geostrophic/thermal-wind balance operator K_bal.
+int apply_balanced_3dvar_deterministic(const Grid& grid,
+                                       const ReferenceState& ref,
+                                       const std::vector<da::Observation>& obs,
+                                       State& state,
+                                       const gale::Gale3DHelmholtz* helm = nullptr,
+                                       const Balanced3DVarConfig& cfg = Balanced3DVarConfig{},
+                                       Balanced3DVarStats* stats_out = nullptr);
+
+// Algebraic adjoint verification for B^{1/2} and full U = K_bal B^{1/2}:
+// Returns max relative adjoint error across B^{1/2} and K_bal * B^{1/2} (< 1e-12 in FP64).
+double verify_balanced_3dvar_adjoint(const Grid& grid,
+                                     const ReferenceState& ref,
+                                     const State& state,
+                                     const Balanced3DVarConfig& cfg = Balanced3DVarConfig{});
+
 // Extract LETKF observations (U3D, V3D, W3D, RadarDBZ) from a fused multi-radar CF-1.10 NetCDF-4 file
 // (multi-radar 4D analyses, PyDDA, SAMURAI, FRACTL, etc.) using support_class-aware error scaling.
 bool load_fused_radar_obs(const std::string& path,
@@ -270,6 +323,21 @@ struct LatentHeatingIAUConfig {
     double cum_taper_k   = 0.4;     // Smooth taper width below max_cum_dth_k [K]
     double max_rh_cap    = 0.96;    // Companion RH-preserving qv cap (<= 0.96 * qsat_new)
     double tukey_frac    = 0.15;    // 15% cosine ramp-in / 15% cosine ramp-out
+    // Phase 2: Guarded Sub-Cloud Evaporative Cold-Pool Nudging (pre-cycling --lh-iau-radar ONLY)
+    bool   enable_cold_pool_cooling = true;
+    double cool_min_dbz             = 35.0;   // Heavy rain reflectivity gate [dBZ]
+    double cool_full_dbz            = 50.0;   // Reflectivity for peak evap cooling rate [dBZ]
+    double cool_max_rate_k_s        = 0.0025; // Peak sub-cloud cooling rate [K/s]
+    double cool_min_temp_k          = 274.15; // Strictly below melting level (T > +1 C) [K]
+    double cool_z_agl_max_m         = 2500.0; // Strict sub-cloud ceiling [m AGL]
+    double cool_z_agl_taper_m       = 1800.0; // Start of sub-cloud upper taper [m AGL]
+    double cool_rh_start            = 0.88;   // Subsaturated onset gate (exact 0 for RH >= 0.88)
+    double cool_rh_full             = 0.72;   // Full cooling below this RH
+    double cool_rh_cap              = 0.92;   // Wet-bulb moistening RH ceiling (<= 0.92)
+    double cool_w_up_start          = 1.0;    // Start of updraft protection taper [m/s]
+    double cool_w_up_zero           = 2.0;    // Exact 0 cooling in updrafts (w >= 2.0 m/s)
+    double cool_max_cum_dth_k       = 2.5;    // Cumulative leg cooling cap |Delta theta| <= 2.5 K
+    double cool_cum_taper_k         = 0.5;    // Smooth taper width approaching cool_max_cum_dth_k [K]
 };
 
 class RadarLatentHeatingIAU {

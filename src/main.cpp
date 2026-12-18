@@ -140,6 +140,7 @@ void print_usage() {
               << "  --lbc <file>          Time-varying echo_lbc.nc for Davies boundary sponge & spectral nudging\n"
               << "  --obs <file>          SWOB-ML / buoy / sonde observations CSV\n"
               << "  --obs-4d <file>       Opt-in 4D-LETKF async obs CSV (recorded along leg, assimilated before restart-out)\n"
+              << "  --det-3dvar           Force Deterministic Balanced GPU 3D-Var on cold-start / n_ens=1 runs\n"
               << "  --mrms-goes <file>    Full-domain MRMS+GOES NetCDF-4 (Pass A storm init + aloft clear-air)\n"
               << "  --lh-iau-radar <file> Guarded pre-forecast radar latent-heating IAU NetCDF-4 (pre-cycling only)\n"
               << "  --lh-iau-minutes <M>  LH-IAU ramp duration [min] (default: min(duration, 15); hard cap <= 60)\n"
@@ -330,10 +331,24 @@ int run_config_check(int argc, char* argv[]) {
     return 0;
 }
 
+bool should_use_det_3dvar(const std::vector<echo::da::Observation>& obs, bool force_det_3dvar) {
+    if (force_det_3dvar) return true;
+    for (const auto& o : obs) {
+        const auto tp = static_cast<echo::da::ObsType>(o.type);
+        if (tp == echo::da::ObsType::Psfc || tp == echo::da::ObsType::U3D ||
+            tp == echo::da::ObsType::V3D || tp == echo::da::ObsType::T3D ||
+            tp == echo::da::ObsType::Theta3D || tp == echo::da::ObsType::Qv3D) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int run_real_case_gale(const echo::RunConfig& rcfg,
                        const std::string& lh_iau_radar_path = "",
                        double lh_iau_minutes = -1.0,
-                       const std::string& obs_4d_path = "") {
+                       const std::string& obs_4d_path = "",
+                       bool force_det_3dvar = false) {
     const std::string& init_path        = rcfg.io.init_path;
     const std::string& lbc_path         = rcfg.io.lbc_path;
     const std::string& obs_path         = rcfg.io.obs_path;
@@ -427,15 +442,19 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                       << " (" << holdout_skipped << " blind holdout stations excluded)\n";
         }
     }
+    // 6. Initialize ECHO-GALE 3D semi-implicit dynamical core (with SPPT/SKEB & 3D SLEVE Helmholtz)
+    echo::gale::Gale3DDycore dycore(*grid, *ref, mcfg, gcfg);
+
     const bool run_warm_letkf = (warm_started && enable_letkf && n_ens >= 2);
     if (!run_warm_letkf && !all_obs.empty()) {
-        if (echo::io::apply_surface_obs_oi(*grid, *ref, all_obs, *state) > 0) {
+        const int n_assimilated = should_use_det_3dvar(all_obs, force_det_3dvar)
+            ? echo::io::apply_balanced_3dvar_deterministic(
+                  *grid, *ref, all_obs, *state, &dycore.helmholtz())
+            : echo::io::apply_surface_obs_oi(*grid, *ref, all_obs, *state);
+        if (n_assimilated > 0) {
             sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
         }
     }
-
-    // 6. Initialize ECHO-GALE 3D semi-implicit dynamical core (with SPPT/SKEB & 3D SLEVE Helmholtz)
-    echo::gale::Gale3DDycore dycore(*grid, *ref, mcfg, gcfg);
     dycore.import_from_state(*state);
 
     // 7. Run Horizontal-SO(2) 4D-MM-LETKF BEFORE Pass A/B radar assimilation (warm cycles, or legacy
@@ -816,6 +835,7 @@ int run_real_case(int argc, char* argv[]) {
     std::string lh_iau_radar_path;
     double lh_iau_minutes = -1.0;
     std::string obs_4d_path;
+    bool force_det_3dvar = false;
 
     // Pass 1: load optional --config <file.toml> first so CLI flags cleanly override it
     std::string config_path;
@@ -884,6 +904,7 @@ int run_real_case(int argc, char* argv[]) {
             else if (arg == "--lbc")          rcfg.io.lbc_path = next_val(arg);
             else if (arg == "--obs")          rcfg.io.obs_path = next_val(arg);
             else if (arg == "--obs-4d")       obs_4d_path = next_val(arg);
+            else if (arg == "--det-3dvar")    force_det_3dvar = true;
             else if (arg == "--mrms-goes")    rcfg.io.mrms_goes_path = next_val(arg);
             else if (arg == "--lh-iau-radar") lh_iau_radar_path = next_val(arg);
             else if (arg == "--lh-iau-minutes") lh_iau_minutes = std::max(0.0, std::min(60.0, std::stod(next_val(arg))));
@@ -970,7 +991,7 @@ int run_real_case(int argc, char* argv[]) {
     }
 
     if (rcfg.model.dycore == echo::DycoreType::GALE) {
-        return run_real_case_gale(rcfg, lh_iau_radar_path, lh_iau_minutes, obs_4d_path);
+        return run_real_case_gale(rcfg, lh_iau_radar_path, lh_iau_minutes, obs_4d_path, force_det_3dvar);
     }
 
     const std::string& init_path = rcfg.io.init_path;
@@ -1062,7 +1083,10 @@ int run_real_case(int argc, char* argv[]) {
     }
     const bool run_warm_letkf = (warm_started && enable_letkf && n_ens >= 2);
     if (!run_warm_letkf && !all_obs.empty()) {
-        if (echo::io::apply_surface_obs_oi(*grid, *ref, all_obs, *state) > 0) {
+        const int n_assimilated = should_use_det_3dvar(all_obs, force_det_3dvar)
+            ? echo::io::apply_balanced_3dvar_deterministic(*grid, *ref, all_obs, *state, nullptr)
+            : echo::io::apply_surface_obs_oi(*grid, *ref, all_obs, *state);
+        if (n_assimilated > 0) {
             sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
         }
     }

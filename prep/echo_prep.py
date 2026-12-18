@@ -36,11 +36,24 @@ from fetch_drivers import (
     fetch_gfs_multilevel_grib,
     fetch_gfs_surface_grib,
     fetch_glsea_sst,
+    fetch_highres_sst_ice_cascade,
     latest_valid_cycle,
     regrid_grib_to_echo,
     regrid_surface_grib_to_echo,
 )
-from fetch_obs import fetch_amdar_obs, fetch_eccc_swob, fetch_ndbc_buoys, fetch_raob_sondes, fetch_us_metar_obs, write_obs_csv
+from fetch_obs import (
+    fetch_acars_soundings,
+    fetch_amdar_obs,
+    fetch_eccc_swob,
+    fetch_goes_amv_obs,
+    fetch_gps_ipw_obs,
+    fetch_ndbc_buoys,
+    fetch_nexrad_vad_obs,
+    fetch_raob_sondes,
+    fetch_us_metar_obs,
+    mask_vad_inside_gridded_radar,
+    write_obs_csv,
+)
 from grid import PRESETS, build_grid_coords, build_sleve_z_s
 from ingest_fused_radar import fetch_mrms_goes_fused_radar, normalize_fused_radar
 from static_geo import build_highres_static_geography, classify_na_biome_surface_params
@@ -381,22 +394,24 @@ def resolve_driver_cycle_offset(driver: str, cycle_utc: datetime) -> tuple[datet
 def resolve_driver_subhourly_bracket(
     driver: str, cycle_utc: datetime
 ) -> tuple[datetime, int, int, float] | None:
-    """Resolve sub-hourly GDPS/GEPS rapid-refresh cycles (e.g. 20:30Z, 20:45Z) to bracketing 3-h leads.
+    """Resolve sub-hourly GDPS/GEPS/RDPS/GFS rapid-refresh cycles (e.g. 20:30Z, 20:45Z) to bracketing leads.
 
     Returns `(parent_synoptic_utc, h_lo, h_hi, alpha)` where `alpha in (0, 1)` linearly blends
     `h_lo` and `h_hi` from `parent_synoptic_utc`, or `None` when whole-hour handling applies.
     """
-    if driver not in ("gdps", "geps"):
+    if driver not in ("gdps", "geps", "rdps", "gfs"):
         return None
     if cycle_utc.minute == 0 and cycle_utc.second == 0:
         return None
+    cadence_h = 6 if driver in ("rdps", "gfs") else 12
     parent_syn = cycle_utc.replace(
-        hour=(cycle_utc.hour // 12) * 12, minute=0, second=0, microsecond=0
+        hour=(cycle_utc.hour // cadence_h) * cadence_h, minute=0, second=0, microsecond=0
     )
     dt_h = (cycle_utc - parent_syn).total_seconds() / 3600.0
-    h_lo = int(dt_h // 3.0) * 3
-    h_hi = h_lo + 3
-    alpha = (dt_h - float(h_lo)) / 3.0
+    step_h = 1 if driver in ("rdps", "gfs") else 3
+    h_lo = int(dt_h // float(step_h)) * step_h
+    h_hi = h_lo + step_h
+    alpha = (dt_h - float(h_lo)) / float(step_h)
     return parent_syn, h_lo, h_hi, alpha
 
 
@@ -434,13 +449,17 @@ def main() -> int:
     p.add_argument("--compact-lbc", action="store_true", help="Write ECHO compact Rim + Coarse-Synoptic echo_lbc.nc")
     p.add_argument("--rim-width", type=int, default=4, help="Compact LBC lateral rim width in elements (default 4 = 48 km)")
     p.add_argument("--synoptic-stride", type=int, default=8, help="Compact LBC synoptic interior stride (default 8 = ~96 km)")
-    p.add_argument("--fetch-obs", action="store_true", help="Fetch live ECCC SWOB-ML + NDBC buoys + upper-air AMDAR/RAOB")
-    p.add_argument("--fetch-upper-air", action="store_true", help="Fetch live AMDAR aircraft + 00Z/12Z RAOB sondes")
-    p.add_argument("--no-upper-air", action="store_true", help="Skip upper-air AMDAR/RAOB when --fetch-obs is set")
+    p.add_argument("--fetch-obs", action="store_true", help="Fetch live SWOB-ML, METAR, NDBC buoys + 24/7 upper-air (AMDAR/ACARS/VAD/AMV/RAOB)")
+    p.add_argument("--fetch-upper-air", action="store_true", help="Fetch live AMDAR/ACARS aircraft, NEXRAD VAD, GOES AMV, & 00Z/12Z RAOB sondes")
+    p.add_argument("--no-upper-air", action="store_true", help="Skip upper-air obs when --fetch-obs is set")
+    p.add_argument("--no-vad", action="store_true", help="Skip NEXRAD Level-III VAD wind profiles")
+    p.add_argument("--no-amv", action="store_true", help="Skip GOES-16/18 Atmospheric Motion Vectors (AMV)")
+    p.add_argument("--fetch-gps-ipw", action="store_true", help="Also fetch GPS-IPW integrated precipitable water diagnostics")
     p.add_argument("--holdout-frac", type=float, default=0.20, help="Fraction of obs stations held out blindly")
-    p.add_argument("--fetch-radar", action="store_true", help="Fetch live NOAA MRMS 3D reflectivity + GOES ABI C13 IR -> fused_radar.nc")
+    p.add_argument("--fetch-radar", action="store_true", help="Fetch live NOAA MRMS 3D reflectivity + GOES ABI C13 IR -> mrms_goes.nc")
     p.add_argument("--fused-radar", "--gridded-da", dest="fused_radar", default=None, help="Optional raw multi-radar 4D analysis NetCDF-4 to normalize for Gridded DA")
-    p.add_argument("--highres-geo", action="store_true", help="Use cached ~1.8 km NOAA ETOPO 2022 DEM + 2 km Natural Earth 10m water mask (falls back to GDPS 15 km if offline)")
+    p.add_argument("--highres-geo", action="store_true", help="Use cached ~1.8 km NOAA ETOPO 2022 DEM + 2 km Natural Earth 10m water mask + high-res SST/ice cascade")
+    p.add_argument("--highres-sst", action="store_true", help="Enable RIOPS -> RTG/OSTIA -> GLSEA high-res SST/ice cascade")
     p.add_argument("--static-geo-dir", default=None, help="Cache directory for ETOPO 2022 DEM & Natural Earth 10m polygons (default: prep/.static_geo)")
     p.add_argument("--out-dir", default="./echo_case", help="Output directory for prepared case files")
     args = p.parse_args()
@@ -566,7 +585,11 @@ def main() -> int:
                 flush=True,
             )
         else:
-            driver_cycle_utc, lead_offset_h = resolve_driver_cycle_offset(args.driver, cycle_utc)
+            if args.driver in ("rdps", "gfs") and (cycle_utc.hour % 6 != 0):
+                lead_offset_h = int(cycle_utc.hour % 6)
+                driver_cycle_utc = (cycle_utc - timedelta(hours=lead_offset_h)).replace(minute=0, second=0, microsecond=0)
+            else:
+                driver_cycle_utc, lead_offset_h = resolve_driver_cycle_offset(args.driver, cycle_utc)
             if lead_offset_h > 0:
                 print(
                     f"[echo-prep] Off-synoptic {args.driver.upper()} cycle {cycle_utc.strftime('%Y-%m-%dT%H:%MZ')} -> "
@@ -581,7 +604,7 @@ def main() -> int:
         if args.driver in ("gdps", "geps", "rdps", "gfs"):
             try:
                 sfc_grib = (
-                    fetch_gfs_surface_grib(cycle_utc, 0, raw_dir)
+                    fetch_gfs_surface_grib(driver_cycle_utc, lead_offset_h, raw_dir)
                     if args.driver == "gfs"
                     else fetch_eccc_surface_grib(
                         args.driver, driver_cycle_utc, lead_offset_h, raw_dir, member=args.geps_member
@@ -632,9 +655,10 @@ def main() -> int:
         f000_ref_prof = None
         if sub_bracket is not None:
             _, br_lo, br_hi, br_alpha = sub_bracket
-            dt_cycle_h = float(br_lo) + 3.0 * br_alpha
-            step_h = max(3, int(args.lbc_step))
-            # Fetch bracketing 3-h leads for exact t=0 interpolation, then continue through forecast horizon
+            br_span = float(br_hi - br_lo)
+            dt_cycle_h = float(br_lo) + br_span * br_alpha
+            step_h = max(1 if args.driver in ("rdps", "gfs") else 3, int(args.lbc_step))
+            # Fetch bracketing leads for exact t=0 interpolation, then continue through forecast horizon
             drv_leads = [br_lo, br_hi]
             h_next = br_hi + step_h
             while (h_next - dt_cycle_h) < float(args.hours) + 1.0e-6:
@@ -649,8 +673,12 @@ def main() -> int:
                     f"parent {driver_cycle_utc.strftime('%HZ')} f{drv_h:03d}...",
                     flush=True,
                 )
-                grib_file = fetch_eccc_multilevel_grib(
-                    args.driver, driver_cycle_utc, drv_h, raw_dir, member=args.geps_member
+                grib_file = (
+                    fetch_gfs_multilevel_grib(driver_cycle_utc, drv_h, raw_dir)
+                    if args.driver == "gfs"
+                    else fetch_eccc_multilevel_grib(
+                        args.driver, driver_cycle_utc, drv_h, raw_dir, member=args.geps_member
+                    )
                 )
                 sl = regrid_grib_to_echo(
                     grib_file,
@@ -699,7 +727,7 @@ def main() -> int:
                         args.driver, driver_cycle_utc, drv_h, raw_dir, member=args.geps_member
                     )
                 elif args.driver == "gfs":
-                    grib_file = fetch_gfs_multilevel_grib(cycle_utc, h, raw_dir)
+                    grib_file = fetch_gfs_multilevel_grib(driver_cycle_utc, drv_h, raw_dir)
                 else:
                     if args.driver == "rap":
                         url = build_rap_grib_url(cycle_utc, h)
@@ -741,46 +769,22 @@ def main() -> int:
         water = geo["land_mask"] < 0.5
         sst_def = np.clip(301.0 - 0.55 * np.maximum(0.0, coords["lat"] - 22.0), 271.5, 303.0).astype(np.float32)
         ice_def = np.where(water & (coords["lat"] > 62.0), np.clip((coords["lat"] - 62.0) / 10.0, 0.0, 1.0), 0.0).astype(np.float32)
-        sst_use = sfc_obs.get("sst", sst_def if is_continental else np.full_like(coords["lat"], 278.0, dtype=np.float32))
-        # Patch 1.3 km NOAA GLERL ACSPO GLSEA satellite Great Lakes SST whenever domain overlaps Great Lakes.
-        # Pass existing driver sst_use as fallback_sst_arr so non-Great-Lakes inland lakes inside gl_box
-        # (Lake Nipigon, Lake Simcoe, Lake Nipissing, Lake Abitibi, Finger Lakes) keep their local SST.
-        gl_box = (coords["lat"] >= 41.0) & (coords["lat"] <= 49.5) & (coords["lon"] >= -93.0) & (coords["lon"] <= -75.5)
-        gl_water = water & gl_box
-        if np.any(gl_water):
-            if not is_continental:
-                glsea_res = fetch_glsea_sst(
-                    cycle_utc, coords["lat"], coords["lon"], geo["land_mask"], raw_dir,
-                    fallback_sst_arr=sst_use, return_valid_mask=True,
-                )
-                if glsea_res is not None:
-                    glsea, gl_patched = glsea_res
-                    n_patched = int(np.sum(gl_patched))
-                    if n_patched > 0:
-                        sst_use = glsea
-                        print(f"[echo-prep] Ingested 1.3 km NOAA GLERL ACSPO GLSEA Great Lakes SST ({n_patched:,} water cells, mean={float(np.mean(sst_use[gl_patched])):.2f} K)", flush=True)
-            else:
-                jj_gl, ii_gl = np.where(gl_water)
-                j0g, j1g = int(jj_gl.min()), int(jj_gl.max()) + 1
-                i0g, i1g = int(ii_gl.min()), int(ii_gl.max()) + 1
-                glsea_res = fetch_glsea_sst(
-                    cycle_utc,
-                    coords["lat"][j0g:j1g, i0g:i1g],
-                    coords["lon"][j0g:j1g, i0g:i1g],
-                    geo["land_mask"][j0g:j1g, i0g:i1g],
-                    raw_dir,
-                    fallback_sst_arr=sst_use[j0g:j1g, i0g:i1g],
-                    return_valid_mask=True,
-                )
-                if glsea_res is not None:
-                    glsea_sub, gl_patched_sub = glsea_res
-                    sub_m = gl_water[j0g:j1g, i0g:i1g] & gl_patched_sub
-                    n_patched = int(np.sum(sub_m))
-                    if n_patched > 0:
-                        sst_use = sst_use.copy()
-                        sst_use[j0g:j1g, i0g:i1g] = np.where(sub_m, glsea_sub, sst_use[j0g:j1g, i0g:i1g])
-                        print(f"[echo-prep] Patched 1.3 km NOAA GLERL ACSPO GLSEA SST onto Great Lakes ({n_patched:,} water cells, mean={float(np.mean(sst_use[j0g:j1g, i0g:i1g][sub_m])):.2f} K)", flush=True)
-        ice_use = sfc_obs.get("ice_frac", ice_def if is_continental else np.zeros_like(coords["lat"], dtype=np.float32))
+        sst_base = sfc_obs.get("sst", sst_def if is_continental else np.full_like(coords["lat"], 278.0, dtype=np.float32))
+        ice_base = sfc_obs.get("ice_frac", ice_def if is_continental else np.zeros_like(coords["lat"], dtype=np.float32))
+        # Multi-source high-res SST & sea-ice cascade (RIOPS 1/12 deg -> NOAA RTG/OSTIA -> GLSEA 1.3 km Great Lakes)
+        if args.highres_sst or args.highres_geo or np.any(water & (coords["lat"] >= 41.0) & (coords["lat"] <= 49.5) & (coords["lon"] >= -93.0) & (coords["lon"] <= -75.5)):
+            sst_use, ice_use, sst_prov = fetch_highres_sst_ice_cascade(
+                cycle_utc, coords["lat"], coords["lon"], geo["land_mask"], raw_dir,
+                sst_base, ice_base, is_continental=is_continental,
+            )
+            print(
+                f"[echo-prep] SST/Ice cascade ({', '.join(sst_prov['sources'])}): "
+                f"RIOPS={sst_prov['riops_cells']:,}, RTG/OSTIA={sst_prov['rtg_ostia_cells']:,}, "
+                f"GLSEA={sst_prov['glsea_cells']:,}, driver_fallback={sst_prov['driver_fallback_cells']:,}",
+                flush=True,
+            )
+        else:
+            sst_use, ice_use = sst_base, ice_base
         # Convert lowest-level potential temperature theta[0] to true sensible 2m air temperature
         # using hydrostatic surface Exner pi_sfc = (p_sfc / p0)^(Rd/cp) (fallback when driver 2m T absent)
         p_sfc_arr = np.clip(s0["p_sfc"].astype(np.float64), 30000.0, 120000.0)
@@ -850,6 +854,14 @@ def main() -> int:
             write_echo_lbc(out_dir / "echo_lbc.nc", preset, times_s, slices)
         print(f"[echo-prep] Wrote live {src_tag} init & {len(times_s)}-slice LBC -> {out_dir}")
 
+    # Normalize regional 4D multi-radar analysis BEFORE writing echo_obs.csv so VAD winds
+    # inside valid multi-radar wind coverage can be cleanly excluded (zero double-counting).
+    gridded_da_nc: Path | None = None
+    if args.fused_radar:
+        gridded_da_nc = out_dir / "fused_radar.nc"
+        summary = normalize_fused_radar(args.fused_radar, gridded_da_nc)
+        print(f"[echo-prep] Normalized fused radar -> {gridded_da_nc} ({summary})")
+
     if args.fetch_obs or args.fetch_upper_air:
         rows = []
         if args.fetch_obs:
@@ -881,19 +893,51 @@ def main() -> int:
             except Exception as exc:
                 print(f"[echo-prep] Warning: AMDAR fetch failed ({exc})")
             try:
+                acars = fetch_acars_soundings(bbox, cycle_utc=cycle_utc)
+                rows.extend(acars)
+                if acars:
+                    print(f"[echo-prep] Fetched {len(acars)} QA-passed ACARS ascent/descent sounding observations")
+            except Exception as exc:
+                print(f"[echo-prep] Warning: ACARS fetch failed ({exc})")
+            if not args.no_vad:
+                try:
+                    vad = fetch_nexrad_vad_obs(bbox, cycle_utc=cycle_utc)
+                    rows.extend(vad)
+                    if vad:
+                        print(f"[echo-prep] Fetched {len(vad)} QA-passed NEXRAD Level-III VAD wind observations")
+                except Exception as exc:
+                    print(f"[echo-prep] Warning: NEXRAD VAD fetch failed ({exc})")
+            if not args.no_amv:
+                try:
+                    amv = fetch_goes_amv_obs(bbox, cycle_utc=cycle_utc)
+                    rows.extend(amv)
+                    if amv:
+                        print(f"[echo-prep] Fetched {len(amv)} QA-passed GOES-16/18 AMV wind observations")
+                except Exception as exc:
+                    print(f"[echo-prep] Warning: GOES AMV fetch failed ({exc})")
+            try:
                 raob = fetch_raob_sondes(bbox, cycle_utc=cycle_utc)
                 rows.extend(raob)
                 if raob:
                     print(f"[echo-prep] Fetched {len(raob)} synoptic 00Z/12Z RAOB radiosonde observations")
             except Exception as exc:
                 print(f"[echo-prep] Warning: RAOB fetch failed ({exc})")
+        if args.fetch_gps_ipw:
+            try:
+                ipw = fetch_gps_ipw_obs(bbox, cycle_utc=cycle_utc)
+                if ipw:
+                    print(f"[echo-prep] Fetched {len(ipw)} GPS-IPW diagnostic observations")
+            except Exception as exc:
+                print(f"[echo-prep] Warning: GPS-IPW fetch failed ({exc})")
+
+        if rows and gridded_da_nc is not None and gridded_da_nc.exists():
+            rows, n_vad_excl = mask_vad_inside_gridded_radar(rows, gridded_da_nc)
+            if n_vad_excl > 0:
+                print(f"[echo-prep] Excluded {n_vad_excl} NEXRAD VAD obs inside 4D multi-radar coverage (no double-counting)")
         if rows:
             n_a, n_h = write_obs_csv(out_dir / "echo_obs.csv", rows, holdout_frac=args.holdout_frac)
             print(f"[echo-prep] Wrote echo_obs.csv ({n_a} assimilated, {n_h} blind holdout)")
 
-    if args.fused_radar:
-        summary = normalize_fused_radar(args.fused_radar, out_dir / "fused_radar.nc")
-        print(f"[echo-prep] Normalized fused radar -> {out_dir / 'fused_radar.nc'} ({summary})")
     if args.fetch_radar:
         mrms_path = out_dir / "mrms_goes.nc"
         try:

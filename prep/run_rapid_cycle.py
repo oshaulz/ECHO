@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""ECHO Hourly Self-Cycling + 60-Min (4 x 15 min) HRRR-Style Hand-Holding Orchestrator.
+
+Workflow:
+  1. Cold-start ONCE from synoptic 00/12Z GDPS or fresh 6-hourly 00/06/12/18Z RDPS/GFS.
+  2. Self-cycle ECHO hourly (T_start -> ... -> T-60) with live obs (3D-Var / 4D-LETKF) + LBCs.
+  3. Run HRRR-style 4 x 15 min hand-holding spin-up (T-60 -> T-45 -> T-30 -> T-15 -> T-0)
+     with Dual-Phase --lh-iau-radar + --mrms-goes + optional --gridded-da + --obs-4d.
+  4. Launch a 100% free-running forecast at T-0 (NO --lh-iau-radar) for --forecast-hours.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from grid import PRESETS
+
+
+def _iso_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _tag_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y%m%d_%H%MZ")
+
+
+def _resolve_stage_gridded_da(
+    valid_dt: datetime,
+    is_final_t0: bool,
+    gridded_da: str | Path | None,
+    gridded_da_dir: str | Path | None,
+) -> str | None:
+    if is_final_t0 and gridded_da is not None:
+        return str(Path(gridded_da))
+    if gridded_da_dir is not None:
+        d = Path(gridded_da_dir)
+        for pat in (
+            f"*{valid_dt.strftime('%Y%m%d_%H%M')}*.nc",
+            f"*{valid_dt.strftime('%Y%m%d%H%M')}*.nc",
+        ):
+            matches = sorted(d.glob(pat))
+            if matches:
+                return str(matches[0])
+    return None
+
+
+def shift_obs_csv_for_4d_leg(
+    src_csv: str | Path,
+    dst_csv: str | Path,
+    leg_duration_s: float,
+) -> int:
+    """Shift an end-of-leg echo_obs.csv (time_s relative to leg end) into leg-start [0, leg_duration_s].
+
+    Keeps only observations whose shifted time falls inside (0.0, leg_duration_s] so each obs
+    is recorded along the leg and assimilated exactly once at leg end (zero double-counting).
+    Returns the number of written rows.
+    """
+    written = 0
+    with open(src_csv, "r", newline="", encoding="utf-8") as fin, \
+         open(dst_csv, "w", newline="", encoding="utf-8") as fout:
+        reader = csv.DictReader(fin)
+        if not reader.fieldnames:
+            return 0
+        writer = csv.DictWriter(fout, fieldnames=reader.fieldnames)
+        writer.writeheader()
+        for row in reader:
+            try:
+                t_rel_end = float(row.get("time_s", "0.0"))
+            except (TypeError, ValueError):
+                continue
+            t_from_start = float(leg_duration_s) + t_rel_end
+            if 0.0 < t_from_start <= float(leg_duration_s) + 1.0e-6:
+                row["time_s"] = f"{min(float(leg_duration_s), t_from_start):.2f}"
+                writer.writerow(row)
+                written += 1
+    return written
+
+
+def build_rapid_cycle_plan(
+    *,
+    target_cycle: datetime,
+    domain: str = "southern_plains_2km",
+    config_file: str = "configs/southern_plains_2km.toml",
+    echo_bin: str = "build/cuda-release/echo",
+    work_dir: str | Path = "./runs/rapid_cycle",
+    driver: str = "gdps",
+    spinup_hours: int = 3,
+    handhold_minutes: int = 60,
+    handhold_step_min: int = 15,
+    forecast_hours: int = 6,
+    out_interval_s: int = 900,
+    n_ens: int = 16,
+    members_mode: str = "all",
+    compress: str = "deflate",
+    gridded_da: str | Path | None = None,
+    gridded_da_dir: str | Path | None = None,
+    highres_geo: bool = True,
+    compact_lbc: bool = False,
+    det_3dvar: bool = True,
+    use_obs_4d: bool = False,
+) -> dict[str, Any]:
+    """Construct the complete hourly self-cycling + 4 x 15 min hand-holding + free-forecast DAG."""
+    if domain not in PRESETS:
+        raise ValueError(f"Unknown domain preset {domain!r}")
+    sel_driver = driver.strip().lower()
+    if sel_driver not in ("gdps", "geps", "rdps", "gfs"):
+        raise ValueError(f"Explicit synoptic driver required (gdps | geps | rdps | gfs), got {driver!r}")
+    if spinup_hours < 1:
+        raise ValueError("spinup_hours must be >= 1")
+    if handhold_minutes < 0 or (handhold_minutes > 0 and handhold_minutes % handhold_step_min != 0):
+        raise ValueError("handhold_minutes must be a non-negative multiple of handhold_step_min")
+
+    t0 = target_cycle.astimezone(timezone.utc)
+    t_handhold_start = t0 - timedelta(minutes=handhold_minutes)
+    t_start = t0 - timedelta(hours=spinup_hours)
+    if t_start > t_handhold_start:
+        raise ValueError("spinup_hours window must be >= handhold_minutes")
+
+    cadence_h = 6 if sel_driver in ("rdps", "gfs") else 12
+    sel_off_h = int(t_start.hour % cadence_h)
+    sel_parent = (t_start - timedelta(hours=sel_off_h)).replace(minute=0, second=0, microsecond=0)
+    sel_reason = f"single explicit driver={sel_driver} (parent {sel_parent.strftime('%HZ')} +{sel_off_h}h)"
+
+    root = Path(work_dir)
+    cases_root = root / "cases"
+    restarts_root = root / "restarts"
+    py_exe = sys.executable or "python3"
+    prep_script = str(Path(__file__).resolve().parent / "echo_prep.py")
+
+    stages: list[dict[str, Any]] = []
+    prev_restart: str | None = None
+    prev_assimilated_end_via_4d = False
+    enable_4d_legs = bool(use_obs_4d and n_ens >= 2)
+
+    def _add_stage(
+        phase: str,
+        name: str,
+        valid_dt: datetime,
+        duration_min: int,
+        *,
+        is_free_forecast: bool,
+        use_lh_iau: bool,
+        stage_hours_lbc: int,
+        raw_gda: str | None,
+    ) -> None:
+        nonlocal prev_restart, prev_assimilated_end_via_4d
+        tag = _tag_utc(valid_dt)
+        case_dir = cases_root / f"case_{tag}"
+        out_nc = str(root / "echo_forecast.nc") if is_free_forecast else str(restarts_root / f"{name}_{tag}.nc")
+        next_dt = valid_dt + timedelta(minutes=duration_min)
+        next_case_dir = cases_root / f"case_{_tag_utc(next_dt)}"
+        restart_out = None if is_free_forecast else str(restarts_root / f"restart_{_tag_utc(next_dt)}.nc")
+
+        prep_cmd = [
+            py_exe, prep_script,
+            "--domain", domain,
+            "--driver", sel_driver,
+            "--cycle", _iso_utc(valid_dt),
+            "--hours", str(max(1, stage_hours_lbc)),
+            "--fetch-obs",
+            "--fetch-radar",
+            "--out-dir", str(case_dir),
+        ]
+        if highres_geo:
+            prep_cmd.append("--highres-geo")
+        if compact_lbc:
+            prep_cmd.append("--compact-lbc")
+        if raw_gda is not None:
+            prep_cmd.extend(["--gridded-da", raw_gda])
+
+        # Strict non-double-counting DA schedule:
+        #   - If previous leg already assimilated valid_dt obs via --obs-4d, omit --obs at t=0 here!
+        #   - Never pass the same file to both --obs and --obs-4d on any stage.
+        use_t0_obs = not prev_assimilated_end_via_4d
+        obs_4d_file: str | None = None
+        obs_4d_src_csv: str | None = None
+        if enable_4d_legs and not is_free_forecast:
+            obs_4d_src_csv = str(next_case_dir / "echo_obs.csv")
+            obs_4d_file = str(case_dir / f"echo_obs_4d_to_{_tag_utc(next_dt)}.csv")
+
+        echo_cmd = [
+            str(echo_bin), "run",
+            "--config", str(config_file),
+            "--init", str(case_dir / "echo_init.nc"),
+            "--lbc", str(case_dir / "echo_lbc.nc"),
+            "--mrms-goes", str(case_dir / "mrms_goes.nc"),
+            "--n-ens", str(n_ens),
+            "--out-interval", str(out_interval_s if is_free_forecast else max(900, duration_min * 60)),
+            "--compress", compress,
+            "--out", out_nc,
+        ]
+        if use_t0_obs:
+            echo_cmd.extend(["--obs", str(case_dir / "echo_obs.csv")])
+        if obs_4d_file is not None:
+            echo_cmd.extend(["--obs-4d", obs_4d_file])
+        if is_free_forecast:
+            echo_cmd.extend(["--hours", str(forecast_hours), "--members-mode", members_mode])
+        else:
+            echo_cmd.extend(["--minutes", str(duration_min), "--members-mode", "none"])
+        if prev_restart is not None:
+            echo_cmd.extend(["--restart-in", prev_restart])
+        if restart_out is not None:
+            echo_cmd.extend(["--restart-out", restart_out])
+        if n_ens == 1 and det_3dvar:
+            echo_cmd.append("--det-3dvar")
+        if use_lh_iau and not is_free_forecast:
+            echo_cmd.extend([
+                "--lh-iau-radar", str(case_dir / "mrms_goes.nc"),
+                "--lh-iau-minutes", str(min(60, duration_min)),
+            ])
+        if raw_gda is not None:
+            echo_cmd.extend(["--gridded-da", str(case_dir / "fused_radar.nc")])
+
+        stages.append({
+            "index": len(stages),
+            "phase": phase,
+            "name": name,
+            "valid_utc": _iso_utc(valid_dt),
+            "end_utc": _iso_utc(next_dt),
+            "duration_min": duration_min,
+            "cold_start": prev_restart is None,
+            "is_free_forecast": is_free_forecast,
+            "lh_iau_enabled": bool(use_lh_iau and not is_free_forecast),
+            "case_dir": str(case_dir),
+            "obs_t0_csv": str(case_dir / "echo_obs.csv") if use_t0_obs else None,
+            "obs_4d_csv": obs_4d_file,
+            "obs_4d_src_csv": obs_4d_src_csv,
+            "restart_in": prev_restart,
+            "restart_out": restart_out,
+            "out_nc": out_nc,
+            "prep_cmd": prep_cmd,
+            "echo_cmd": echo_cmd,
+        })
+        prev_restart = restart_out
+        prev_assimilated_end_via_4d = (obs_4d_file is not None)
+
+    # Phase 1: Cold start + hourly self-cycling (T_start -> T_handhold_start)
+    cur = t_start
+    hr_idx = 0
+    while cur < t_handhold_start:
+        rem_min = int(round((t_handhold_start - cur).total_seconds() / 60.0))
+        step_min = min(60, rem_min)
+        _add_stage(
+            "hourly_cycle",
+            "cold_start" if hr_idx == 0 else f"hourly_{hr_idx:02d}",
+            cur,
+            step_min,
+            is_free_forecast=False,
+            use_lh_iau=False,
+            stage_hours_lbc=max(1, (step_min + 59) // 60),
+            raw_gda=None,
+        )
+        cur += timedelta(minutes=step_min)
+        hr_idx += 1
+
+    # Phase 2: HRRR-style 60-min (4 x 15 min) hand-holding spin-up (T-60 -> T-0)
+    hh_idx = 1
+    while cur < t0:
+        raw_gda = _resolve_stage_gridded_da(cur, False, gridded_da, gridded_da_dir)
+        _add_stage(
+            "handhold_15m",
+            f"handhold_{hh_idx:02d}",
+            cur,
+            handhold_step_min,
+            is_free_forecast=False,
+            use_lh_iau=True,
+            stage_hours_lbc=1,
+            raw_gda=raw_gda,
+        )
+        cur += timedelta(minutes=handhold_step_min)
+        hh_idx += 1
+
+    # Phase 3: Clean free forecast at T-0 (strictly NO --lh-iau-radar)
+    raw_gda_t0 = _resolve_stage_gridded_da(t0, True, gridded_da, gridded_da_dir)
+    _add_stage(
+        "free_forecast",
+        "forecast_t0",
+        t0,
+        forecast_hours * 60,
+        is_free_forecast=True,
+        use_lh_iau=False,
+        stage_hours_lbc=forecast_hours,
+        raw_gda=raw_gda_t0,
+    )
+
+    return {
+        "meta": {
+            "domain": domain,
+            "config_file": config_file,
+            "target_cycle_utc": _iso_utc(t0),
+            "spinup_start_utc": _iso_utc(t_start),
+            "handhold_start_utc": _iso_utc(t_handhold_start),
+            "spinup_hours": spinup_hours,
+            "handhold_minutes": handhold_minutes,
+            "handhold_step_min": handhold_step_min,
+            "forecast_hours": forecast_hours,
+            "n_ens": n_ens,
+            "driver": sel_driver,
+            "driver_parent_utc": _iso_utc(sel_parent),
+            "driver_lead_offset_h": sel_off_h,
+            "driver_reason": sel_reason,
+            "work_dir": str(root),
+            "raw_grib_cache": str(root / "raw_grib_cache"),
+        },
+        "stages": stages,
+    }
+
+
+def execute_rapid_cycle_plan(plan: dict[str, Any], *, dry_run: bool = False) -> int:
+    """Execute (or print under --dry-run) all stages of a rapid-cycle plan."""
+    meta = plan["meta"]
+    print("======================================================================")
+    print("  ECHO Hourly Self-Cycling + 60-Min HRRR-Style Hand-Holding Plan")
+    print("======================================================================")
+    print(f"  Domain / Ens   : {meta['domain']} (n_ens={meta['n_ens']})")
+    print(f"  Driver         : {meta['driver'].upper()} — {meta['driver_reason']}")
+    print(f"  Window         : {meta['spinup_start_utc']} -> {meta['handhold_start_utc']} -> {meta['target_cycle_utc']} (+{meta['forecast_hours']}h)")
+    print(f"  Stages         : {len(plan['stages'])} total | mode={'DRY-RUN' if dry_run else 'EXECUTE'}")
+    print("======================================================================")
+
+    raw_cache = Path(meta["raw_grib_cache"])
+    if not dry_run:
+        raw_cache.mkdir(parents=True, exist_ok=True)
+        (Path(meta["work_dir"]) / "restarts").mkdir(parents=True, exist_ok=True)
+
+    for st in plan["stages"]:
+        flags = []
+        if st["cold_start"]:
+            flags.append("COLD")
+        else:
+            flags.append("WARM")
+        if st["lh_iau_enabled"]:
+            flags.append("LH-IAU")
+        if st["is_free_forecast"]:
+            flags.append("FREE-FCST")
+        print(
+            f"\n[Stage {st['index']:02d} | {st['phase']:<13s} | {','.join(flags)}] "
+            f"{st['valid_utc']} -> {st['end_utc']} ({st['duration_min']} min)",
+            flush=True,
+        )
+        print("  PREP:", " ".join(st["prep_cmd"]), flush=True)
+        print("  ECHO:", " ".join(st["echo_cmd"]), flush=True)
+        if dry_run:
+            continue
+
+        cdir = Path(st["case_dir"])
+        cdir.mkdir(parents=True, exist_ok=True)
+        grib_link = cdir / "raw_grib"
+        if not grib_link.exists():
+            grib_link.symlink_to(raw_cache.resolve())
+        subprocess.run(st["prep_cmd"], check=True)
+        # In 4D-LETKF leg mode, prepare next-stage obs first and shift time_s into (0, duration_s]
+        if st.get("obs_4d_csv") and st.get("obs_4d_src_csv"):
+            nxt_idx = st["index"] + 1
+            if nxt_idx < len(plan["stages"]):
+                nxt_st = plan["stages"][nxt_idx]
+                ncdir = Path(nxt_st["case_dir"])
+                ncdir.mkdir(parents=True, exist_ok=True)
+                ngrib = ncdir / "raw_grib"
+                if not ngrib.exists():
+                    ngrib.symlink_to(raw_cache.resolve())
+                if not Path(st["obs_4d_src_csv"]).exists():
+                    subprocess.run(nxt_st["prep_cmd"], check=True)
+            if Path(st["obs_4d_src_csv"]).exists():
+                shift_obs_csv_for_4d_leg(st["obs_4d_src_csv"], st["obs_4d_csv"], float(st["duration_min"]) * 60.0)
+        subprocess.run(st["echo_cmd"], check=True)
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ECHO hourly self-cycling + 4x15-min hand-holding orchestrator")
+    ap.add_argument("--domain", choices=sorted(PRESETS.keys()), default="southern_plains_2km")
+    ap.add_argument("--config", default="configs/southern_plains_2km.toml")
+    ap.add_argument("--echo-bin", default="build/cuda-release/echo")
+    ap.add_argument("--target-cycle", required=True, help="Free-forecast launch UTC ISO timestamp (T-0), e.g. 2026-12-05T21:00:00Z")
+    ap.add_argument("--spinup-hours", type=int, default=3, help="Total pre-forecast cycling window [h] (default: 3)")
+    ap.add_argument("--handhold-minutes", type=int, default=60, help="Pre-forecast 15-min hand-holding window [min] (default: 60)")
+    ap.add_argument("--handhold-step-min", type=int, default=15, help="Hand-holding cycle step [min] (default: 15)")
+    ap.add_argument("--forecast-hours", type=int, default=6, help="Free-forecast horizon [h] (default: 6)")
+    ap.add_argument("--out-interval", type=int, default=900, help="Free-forecast output cadence [s] (default: 900)")
+    ap.add_argument("--n-ens", type=int, default=16, help="Ensemble size (1 = deterministic --det-3dvar; >=2 = ensemble)")
+    ap.add_argument("--driver", choices=["gdps", "geps", "rdps", "gfs"], default="gdps", help="Single explicit synoptic driver across all stages (default: gdps; no model-hopping)")
+    ap.add_argument("--members-mode", choices=["all", "radar", "none"], default="all")
+    ap.add_argument("--compress", choices=["deflate", "zstd", "none"], default="deflate")
+    ap.add_argument("--gridded-da", default=None, help="Optional raw 4D multi-radar NetCDF-4 for T-0 Gridded DA")
+    ap.add_argument("--gridded-da-dir", default=None, help="Optional directory of timestamped 4D multi-radar files for hand-holding legs")
+    ap.add_argument("--compact-lbc", action="store_true", help="Pass --compact-lbc to echo_prep.py")
+    ap.add_argument("--no-highres-geo", action="store_true", help="Disable --highres-geo in echo_prep.py")
+    ap.add_argument("--use-obs-4d", action="store_true", help="Use non-overlapping async --obs-4d across warm ensemble legs")
+    ap.add_argument("--work-dir", default="./runs/rapid_cycle")
+    ap.add_argument("--plan-json", default=None, help="Optional path to write the generated cycle DAG JSON")
+    ap.add_argument("--dry-run", action="store_true", help="Build & print full cycle DAG without executing binaries")
+    args = ap.parse_args()
+
+    t0 = datetime.fromisoformat(args.target_cycle.replace("Z", "+00:00")).astimezone(timezone.utc)
+    plan = build_rapid_cycle_plan(
+        target_cycle=t0,
+        domain=args.domain,
+        config_file=args.config,
+        echo_bin=args.echo_bin,
+        work_dir=args.work_dir,
+        driver=args.driver,
+        spinup_hours=args.spinup_hours,
+        handhold_minutes=args.handhold_minutes,
+        handhold_step_min=args.handhold_step_min,
+        forecast_hours=args.forecast_hours,
+        out_interval_s=args.out_interval,
+        n_ens=args.n_ens,
+        members_mode=args.members_mode,
+        compress=args.compress,
+        gridded_da=args.gridded_da,
+        gridded_da_dir=args.gridded_da_dir,
+        highres_geo=not args.no_highres_geo,
+        compact_lbc=args.compact_lbc,
+        use_obs_4d=args.use_obs_4d,
+    )
+    if args.plan_json:
+        pj = Path(args.plan_json)
+        pj.parent.mkdir(parents=True, exist_ok=True)
+        pj.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    return execute_rapid_cycle_plan(plan, dry_run=args.dry_run)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

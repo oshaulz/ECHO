@@ -35,8 +35,17 @@ IEM_ASOS_API      = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
 NDBC_LATEST_URL   = "https://www.ndbc.noaa.gov/data/latest_obs/latest_obs.txt"
 NDBC_REALTIME2_URL = "https://www.ndbc.noaa.gov/data/realtime2/{sid}.txt"
 MADIS_AMDAR_API   = "https://aviationweather.gov/api/data/pirep"
+ACARS_API_URL     = "https://madis-data.ncep.noaa.gov/madisPublic1/data/point/acarsProfiles/json"
+IEM_VAD_API       = "https://mesonet.agron.iastate.edu/api/1/nws/vad.json"
+GOES_AMV_API_URL  = "https://mesonet.agron.iastate.edu/api/1/goes/amv.json"
+GPS_IPW_API_URL   = "https://gpsmet.noaa.gov/cgi-bin/gnuplots/rti.cgi"
 UWYO_SONDE_URL    = "https://weather.uwyo.edu/cgi-bin/sounding"
 _HTTP_HEADERS     = {"User-Agent": "ECHO-NWP/1.0 (+https://github.com/echo-nwp)"}
+
+try:
+    from netCDF4 import Dataset as _NC4Dataset
+except ImportError:
+    _NC4Dataset = None
 
 
 class _UrllibResponse:
@@ -452,7 +461,7 @@ def _fetch_iem_asos_fallback(
     def _fetch_net(net: str) -> list[dict[str, Any]]:
         params = {
             "network": net,
-            "data": "tmpf,dwpf,drct,sknt,alti",
+            "data": "tmpf,dwpf,drct,sknt,alti,skyc1,skyc2,skyc3,skyl1,skyl2,skyl3",
             "year1": str(t0.year), "month1": str(t0.month), "day1": str(t0.day), "hour1": str(t0.hour),
             "year2": str(t1_q.year), "month2": str(t1_q.month), "day2": str(t1_q.day), "hour2": str(t1_q.hour),
             "tz": "Etc/UTC",
@@ -499,6 +508,13 @@ def _fetch_iem_asos_fallback(
                 wdir_val: Any = None
                 if wdir_raw and wdir_raw.upper() != "M":
                     wdir_val = "VRB" if wdir_raw.upper() == "VRB" else _flt_m(wdir_raw)
+                clouds_list: list[dict[str, Any]] = []
+                for li in (1, 2, 3):
+                    sc = (rec.get(f"skyc{li}") or "").strip().upper()
+                    if not sc or sc == "M":
+                        continue
+                    sl_ft = _flt_m(rec.get(f"skyl{li}"))
+                    clouds_list.append({"cover": sc, "base": sl_ft})
                 out.append({
                     "icaoId": sid,
                     "lat": lat,
@@ -509,6 +525,7 @@ def _fetch_iem_asos_fallback(
                     "dewp": ((df - 32.0) * 5.0 / 9.0) if df is not None else None,
                     "wspd": wspd_kt,
                     "wdir": wdir_val,
+                    "clouds": clouds_list,
                     "obsTime": odt.timestamp(),
                 })
             return out
@@ -652,6 +669,8 @@ def fetch_us_metar_obs(
         if ex_arr is not None and len(ex_arr) > 0:
             if np.any((np.abs(ex_arr[:, 0] - lat) < 0.02) & (np.abs(ex_arr[:, 1] - lon) < 0.02)):
                 continue
+        sky_info = parse_metar_sky_cover(item)
+        row_start = len(rows)
         raw_elev = item.get("elev")
         has_elev = False
         elev = 0.0
@@ -737,6 +756,11 @@ def fetch_us_metar_obs(
                         })
             except (TypeError, ValueError):
                 pass
+
+        if sky_info["sky_cover"] is not None:
+            for r_added in rows[row_start:]:
+                r_added["sky_cover"] = sky_info["sky_cover"]
+                r_added["ceil_m"] = sky_info["ceil_m"]
 
     cleaned, _ = qc_surface_obs_rows(rows)
     return cleaned
@@ -1290,6 +1314,808 @@ def parse_radiosonde_levels(
     return rows
 
 
+# ============================================================================
+# 24/7 Free-Troposphere & Cloud-Base Observations:
+#   - METAR / SWOB Ceilometer Cloud-Base & Sky-Cover (clear-sky suppression aid)
+#   - NEXRAD Level-III Clear-Air VAD Wind Profiles + non-double-counting mask
+#   - ACARS Ascent/Descent Soundings (U3D/V3D/T3D/Qv3D with signed time_s)
+#   - GOES-16/18 Atmospheric Motion Vectors (AMV, U3D/V3D)
+#   - GPS-IPW Total Precipitable Water (PWAT diagnostic)
+# ============================================================================
+
+_SKY_COVER_FRAC: dict[str, float] = {
+    "CLR": 0.0, "SKC": 0.0, "NCD": 0.0, "CAVOK": 0.0,
+    "FEW": 0.1875, "SCT": 0.4375, "BKN": 0.75, "OVC": 1.0, "VV": 1.0, "OVX": 1.0,
+}
+_CEILING_CODES = frozenset(("BKN", "OVC", "VV", "OVX"))
+
+
+def parse_metar_sky_cover(item: dict[str, Any]) -> dict[str, Any]:
+    """Parse METAR/ASOS/SWOB cloud layers into (ceil_m, sky_cover, sky_frac, is_clear_sky).
+
+    Supports AWC METAR JSON (`clouds: [{"cover": "BKN", "base": 2500}]`, `cover`),
+    IEM ASOS CSV (`skyc1..3`, `skyl1..3`), and ECCC SWOB-ML (`cld_amt_code`, `cld_base_hgt`).
+    """
+    layers: list[tuple[str, float | None]] = []
+    raw_clouds = item.get("clouds")
+    if isinstance(raw_clouds, list):
+        for cl in raw_clouds:
+            if not isinstance(cl, dict):
+                continue
+            code = str(cl.get("cover") or "").strip().upper()
+            if not code or code == "M":
+                continue
+            base_ft = cl.get("base")
+            base_m: float | None = None
+            if base_ft is not None:
+                try:
+                    bf = float(base_ft)
+                    if math.isfinite(bf) and bf >= 0.0:
+                        base_m = bf * 0.3048
+                except (TypeError, ValueError):
+                    pass
+            layers.append((code, base_m))
+    else:
+        for li in (1, 2, 3, 4):
+            code = str(item.get(f"skyc{li}") or "").strip().upper()
+            if not code or code == "M":
+                continue
+            bf_raw = item.get(f"skyl{li}")
+            base_m = None
+            if bf_raw is not None and str(bf_raw).strip().upper() != "M":
+                try:
+                    bf = float(bf_raw)
+                    if math.isfinite(bf) and bf >= 0.0:
+                        base_m = bf * 0.3048
+                except (TypeError, ValueError):
+                    pass
+            layers.append((code, base_m))
+
+    # ECCC SWOB-ML / flat fallback
+    if not layers:
+        flat_code = str(item.get("cover") or item.get("cld_amt_code") or "").strip().upper()
+        if flat_code and flat_code != "M":
+            base_m = None
+            if item.get("cld_base_hgt") is not None:
+                try:
+                    bm = float(item["cld_base_hgt"])
+                    if math.isfinite(bm) and bm >= 0.0:
+                        base_m = bm
+                except (TypeError, ValueError):
+                    pass
+            elif item.get("ceil_m") is not None:
+                try:
+                    bm = float(item["ceil_m"])
+                    if math.isfinite(bm) and bm >= 0.0:
+                        base_m = bm
+                except (TypeError, ValueError):
+                    pass
+            layers.append((flat_code, base_m))
+
+    if not layers:
+        return {"ceil_m": None, "sky_cover": None, "sky_frac": None, "is_clear_sky": False}
+
+    ceil_candidates = [
+        bm for code, bm in layers
+        if code in _CEILING_CODES and bm is not None and bm <= 15000.0
+    ]
+    ceil_m = min(ceil_candidates) if ceil_candidates else None
+
+    best_code = layers[0][0]
+    best_frac = _SKY_COVER_FRAC.get(best_code, -1.0)
+    for code, _ in layers[1:]:
+        fr = _SKY_COVER_FRAC.get(code, -1.0)
+        if fr > best_frac:
+            best_frac = fr
+            best_code = code
+
+    sky_frac = best_frac if best_frac >= 0.0 else None
+    is_clear = (best_code in ("CLR", "SKC", "NCD", "CAVOK")) or (
+        sky_frac is not None and sky_frac <= 0.05 and ceil_m is None
+    )
+    return {
+        "ceil_m": ceil_m,
+        "sky_cover": best_code,
+        "sky_frac": sky_frac,
+        "is_clear_sky": is_clear,
+    }
+
+
+def extract_clear_sky_ceilometer_obs(
+    raw_items: list[dict[str, Any]],
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime | None = None,
+    max_age_s: float = 2700.0,
+) -> list[dict[str, Any]]:
+    """Extract QA-checked METAR/SWOB ceilometer cloud-base & clear-sky station records for clear-sky checks."""
+    lat_min, lon_min, lat_max, lon_max = bbox
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else None
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_items):
+        try:
+            lat = float(item["lat"])
+            lon = float(item["lon"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (lat_min <= lat <= lat_max and lon_min <= lon <= lon_max):
+            continue
+        time_s = float(item.get("time_s", 0.0))
+        if target_utc is not None and "obsTime" in item and item["obsTime"] is not None:
+            ot = item["obsTime"]
+            odt = (
+                datetime.fromtimestamp(float(ot), tz=timezone.utc)
+                if isinstance(ot, (int, float))
+                else _parse_iso_utc(str(ot))
+            )
+            if odt is not None:
+                time_s = (odt - target_utc).total_seconds()
+                if abs(time_s) > max_age_s:
+                    continue
+        sky = parse_metar_sky_cover(item)
+        if sky["sky_cover"] is None:
+            continue
+        sid = str(item.get("icaoId") or item.get("station_id") or f"CEIL_{idx:04d}").strip()
+        out.append({
+            "station_id": f"CEIL_{sid}" if not sid.startswith("CEIL_") else sid,
+            "lat": lat,
+            "lon": lon,
+            "ceil_m": sky["ceil_m"],
+            "sky_cover": sky["sky_cover"],
+            "sky_frac": sky["sky_frac"],
+            "is_clear_sky": sky["is_clear_sky"],
+            "time_s": time_s,
+        })
+    return out
+
+
+def _pressure_hpa_to_msl_m(p_hpa: float) -> float:
+    """Convert pressure [hPa] to standard-atmosphere altitude [m MSL] (ICAO troposphere + stratosphere)."""
+    p = max(10.0, min(1080.0, float(p_hpa)))
+    if p >= 226.3206:
+        return 44330.77 * (1.0 - (p / 1013.25) ** 0.1902632)
+    return 11000.0 + 6341.62 * math.log(226.3206 / p)
+
+
+def _msl_m_to_pressure_hpa(z_m: float) -> float:
+    """Exact analytical inverse of _pressure_hpa_to_msl_m: altitude [m MSL] -> ICAO pressure [hPa]."""
+    z = max(-500.0, min(32000.0, float(z_m)))
+    if z <= 11000.0:
+        return 1013.25 * (max(0.05, 1.0 - z / 44330.77) ** (1.0 / 0.1902632))
+    return 226.3206 * math.exp(-(z - 11000.0) / 6341.62)
+
+
+# Curated CONUS WSR-88D NEXRAD sites for 24/7 clear-air Level-III VAD wind profiles (site, lat, lon, elev_m)
+_NEXRAD_VAD_STATIONS: tuple[tuple[str, float, float, float], ...] = (
+    ("KTLX", 35.333, -97.278, 370.0), ("KFWS", 32.573, -97.303, 208.0), ("KAMA", 35.233, -101.709, 1093.0),
+    ("KLBB", 33.654, -101.814, 993.0), ("KMAF", 31.943, -102.189, 874.0), ("KVNX", 36.741, -98.128, 369.0),
+    ("KICT", 37.655, -97.443, 407.0), ("KDDC", 37.761, -99.969, 790.0), ("KGLD", 39.367, -101.700, 1113.0),
+    ("KTWX", 38.997, -96.232, 417.0), ("KEAX", 38.810, -94.264, 303.0), ("KSGF", 37.235, -93.400, 390.0),
+    ("KINX", 36.175, -95.564, 203.0), ("KSRX", 35.290, -94.362, 195.0), ("KLZK", 34.836, -92.262, 173.0),
+    ("KSHV", 32.451, -93.841, 83.0),  ("KFDR", 34.362, -98.976, 386.0), ("KDYX", 32.538, -99.254, 463.0),
+    ("KGRK", 30.722, -97.383, 164.0), ("KEWX", 29.704, -98.029, 193.0), ("KHGX", 29.472, -95.079, 5.0),
+    ("KCRP", 27.784, -97.511, 14.0),  ("KDFX", 29.273, -100.280, 345.0), ("KSJT", 31.371, -100.492, 576.0),
+    ("KLCH", 30.125, -93.216, 4.0),   ("KPOE", 31.156, -92.976, 124.0), ("KLIX", 30.337, -89.825, 7.0),
+    ("KDGX", 32.280, -89.984, 149.0), ("KNQA", 35.345, -89.873, 86.0),  ("KPAH", 37.068, -88.772, 119.0),
+    ("KLSX", 38.699, -90.683, 185.0), ("KILX", 40.151, -89.337, 177.0), ("KDVN", 41.612, -90.581, 230.0),
+    ("KDMX", 41.731, -93.723, 299.0), ("KOAX", 41.320, -96.367, 350.0), ("KUEX", 40.321, -98.442, 602.0),
+    ("KLNX", 41.958, -100.576, 905.0), ("KFSD", 43.588, -96.729, 436.0), ("KABR", 45.456, -98.413, 397.0),
+    ("KBIS", 46.771, -100.760, 505.0), ("KUDX", 44.125, -102.830, 919.0), ("KMPX", 44.849, -93.565, 288.0),
+    ("KDLH", 46.837, -92.210, 435.0), ("KARX", 43.823, -91.191, 389.0), ("KMKX", 42.968, -88.551, 292.0),
+    ("KGRB", 44.499, -88.111, 208.0), ("KMQT", 46.531, -87.548, 430.0), ("KLOT", 41.604, -88.085, 202.0),
+    ("KGRR", 42.894, -85.545, 237.0), ("KAPX", 44.907, -84.720, 446.0), ("KDTX", 42.700, -83.472, 327.0),
+    ("KIWX", 41.359, -85.700, 292.0), ("KIND", 39.708, -86.280, 241.0), ("KILN", 39.420, -83.822, 322.0),
+    ("KCLE", 41.413, -81.860, 233.0), ("KPBZ", 40.532, -80.218, 361.0), ("KBUF", 42.949, -78.737, 211.0),
+    ("KTYX", 43.756, -75.680, 562.0), ("KBGM", 42.200, -75.985, 490.0), ("KENX", 42.587, -74.064, 557.0),
+    ("KBOX", 41.956, -71.137, 36.0),  ("KGYX", 43.891, -70.257, 125.0), ("KOKX", 40.866, -72.864, 26.0),
+    ("KDIX", 39.947, -74.411, 45.0),  ("KLWX", 38.975, -77.478, 83.0),  ("KFCX", 37.024, -80.274, 874.0),
+    ("KRAX", 35.665, -78.490, 106.0), ("KGSP", 34.883, -82.220, 287.0), ("KFFC", 33.364, -84.566, 262.0),
+    ("KBMX", 33.172, -86.770, 197.0), ("KOHX", 36.247, -86.563, 177.0), ("KLVX", 37.975, -85.944, 219.0),
+    ("KTLH", 30.398, -84.329, 19.0),  ("KJAX", 30.485, -81.702, 10.0),  ("KTBW", 27.706, -82.402, 12.0),
+    ("KAMX", 25.611, -80.413, 4.0),   ("KFTG", 39.787, -104.546, 1675.0), ("KPUX", 38.460, -104.181, 1600.0),
+    ("KABX", 35.150, -106.824, 1789.0), ("KEPZ", 31.873, -106.698, 1251.0), ("KMTX", 41.263, -112.448, 1969.0),
+    ("KBOI", 43.491, -116.236, 924.0), ("KOTX", 47.680, -117.627, 727.0), ("KATX", 48.195, -122.496, 151.0),
+    ("KRTX", 45.715, -122.965, 479.0), ("KMUX", 37.155, -121.898, 1057.0), ("KVTX", 34.412, -119.179, 831.0),
+    ("KNKX", 32.919, -117.042, 291.0), ("KIWA", 33.289, -111.670, 412.0), ("KESX", 35.701, -114.892, 1484.0),
+)
+
+
+def parse_nexrad_vad_profile(
+    site_id: str,
+    lat: float,
+    lon: float,
+    levels: list[dict[str, Any]],
+    *,
+    cycle_utc: datetime | None = None,
+    max_rms_ms: float = 6.0,
+    min_alt_m: float = 500.0,
+    max_alt_m: float = 12000.0,
+    max_age_s: float = 2700.0,
+) -> list[dict[str, Any]]:
+    """Parse NEXRAD Level-III VAD wind profile levels into ECHO U3D/V3D rows with RMS QC & signed time_s.
+
+    Each level dict may provide:
+      - `alt_m` (or `alt_ft` / `alt_kft`): altitude [m MSL]
+      - `wdir_deg` (or `drct`): meteorological wind direction [deg]
+      - `wspd_ms` (or `wspd_kt` / `sknt`): wind speed
+      - `rms_ms` (or `rms_kt` / `rms`): VAD RMS fit residual (levels > max_rms_ms rejected)
+      - `time_s` or `valid_utc` / `valid`: observation timestamp for signed 4D offset
+    """
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else None
+    sid = f"VAD_{site_id.upper()}" if not site_id.upper().startswith("VAD_") else site_id.upper()
+    rows: list[dict[str, Any]] = []
+    for lv in levels:
+        try:
+            if lv.get("alt_m") is not None:
+                z_m = float(lv["alt_m"])
+            elif lv.get("alt_ft") is not None:
+                z_m = float(lv["alt_ft"]) * 0.3048
+            elif lv.get("alt_kft") is not None:
+                z_m = float(lv["alt_kft"]) * 304.8
+            else:
+                continue
+        except (TypeError, ValueError):
+            continue
+        if not (min_alt_m <= z_m <= max_alt_m):
+            continue
+
+        rms_ms = 2.0
+        try:
+            if lv.get("rms_ms") is not None:
+                rms_ms = float(lv["rms_ms"])
+            elif lv.get("rms_kt") is not None:
+                rms_ms = float(lv["rms_kt"]) * 0.514444
+            elif lv.get("rms") is not None:
+                rms_ms = float(lv["rms"]) * 0.514444
+        except (TypeError, ValueError):
+            continue
+        if not (0.0 <= rms_ms <= max_rms_ms):
+            continue
+
+        try:
+            wdir_raw = lv.get("wdir_deg") if lv.get("wdir_deg") is not None else lv.get("drct")
+            if wdir_raw is None:
+                continue
+            wdir = float(wdir_raw)
+            if lv.get("wspd_ms") is not None:
+                spd = float(lv["wspd_ms"])
+            elif lv.get("wspd_kt") is not None:
+                spd = float(lv["wspd_kt"]) * 0.514444
+            elif lv.get("sknt") is not None:
+                spd = float(lv["sknt"]) * 0.514444
+            else:
+                continue
+        except (TypeError, ValueError):
+            continue
+        if not (0.0 <= spd <= 120.0 and 0.0 <= wdir <= 360.0):
+            continue
+
+        time_s = float(lv.get("time_s", 0.0))
+        ts_raw = lv.get("valid_utc") or lv.get("valid")
+        if target_utc is not None and ts_raw is not None:
+            odt = _parse_iso_utc(str(ts_raw))
+            if odt is not None:
+                time_s = (odt - target_utc).total_seconds()
+        if abs(time_s) > max_age_s:
+            continue
+
+        rad = math.radians(wdir)
+        err_uv = max(1.6, min(4.0, 0.5 * rms_ms + 1.0))
+        rows.append({
+            "station_id": sid, "lat": float(lat), "lon": float(lon), "z_m": z_m,
+            "type": "U3D", "value": -spd * math.sin(rad), "error_std": err_uv,
+            "land_mask": 1.0, "time_s": time_s, "source": "VAD",
+        })
+        rows.append({
+            "station_id": sid, "lat": float(lat), "lon": float(lon), "z_m": z_m,
+            "type": "V3D", "value": -spd * math.cos(rad), "error_std": err_uv,
+            "land_mask": 1.0, "time_s": time_s, "source": "VAD",
+        })
+    return rows
+
+
+def _select_closest_vad_levels(
+    data: list[dict[str, Any]],
+    target_utc: datetime,
+) -> list[dict[str, Any]]:
+    """Select the VAD profile timestamp group closest to target_utc, skipping unparseable timestamps."""
+    by_ts: dict[str, list[dict[str, Any]]] = {}
+    for rec in data:
+        if not isinstance(rec, dict):
+            continue
+        vk = str(rec.get("valid") or rec.get("valid_utc") or "").strip()
+        by_ts.setdefault(vk, []).append(rec)
+    best_lvls: list[dict[str, Any]] = []
+    best_dt = float("inf")
+    for vk, lvls in by_ts.items():
+        odt = _parse_iso_utc(vk)
+        if odt is None:
+            continue
+        dt_abs = abs((odt - target_utc).total_seconds())
+        if dt_abs < best_dt:
+            best_dt = dt_abs
+            best_lvls = lvls
+    return best_lvls
+
+
+def fetch_nexrad_vad_obs(
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime | None = None,
+    *,
+    max_rms_ms: float = 6.0,
+    window_min: int = 45,
+    timeout: int = 10,
+    max_sites: int = 60,
+) -> list[dict[str, Any]]:
+    """Fetch 24/7 NEXRAD Level-III clear-air VAD wind profiles inside bbox (non-fatal offline)."""
+    lat_min, lon_min, lat_max, lon_max = bbox
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else datetime.now(timezone.utc)
+    sites = [s for s in _NEXRAD_VAD_STATIONS if (lat_min <= s[1] <= lat_max and lon_min <= s[2] <= lon_max)]
+    if not sites:
+        return []
+    if len(sites) > max_sites:
+        step = len(sites) / float(max_sites)
+        sites = [sites[int(k * step)] for k in range(max_sites)]
+
+    t0 = target_utc - timedelta(minutes=window_min)
+    t1 = target_utc + timedelta(minutes=15)
+
+    def _fetch_site(item: tuple[str, float, float, float]) -> list[dict[str, Any]]:
+        sid, slat, slon, _ = item
+        try:
+            r = _http_get(
+                IEM_VAD_API,
+                params={
+                    "radar": sid[1:] if len(sid) == 4 and sid.startswith("K") else sid,
+                    "sts": t0.strftime("%Y-%m-%dT%H:%MZ"),
+                    "ets": t1.strftime("%Y-%m-%dT%H:%MZ"),
+                },
+                timeout=timeout,
+            )
+            if r.status_code != 200 or not r.text.strip():
+                return []
+            payload = r.json()
+            data = payload.get("data") if isinstance(payload, dict) else payload
+            if not isinstance(data, list) or not data:
+                return []
+            best_lvls = _select_closest_vad_levels(data, target_utc)
+            if not best_lvls:
+                return []
+            return parse_nexrad_vad_profile(
+                sid, slat, slon, best_lvls,
+                cycle_utc=target_utc, max_rms_ms=max_rms_ms, max_age_s=float(window_min) * 60.0,
+            )
+        except Exception:
+            return []
+
+    rows: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=min(8, len(sites))) as ex:
+        for batch in ex.map(_fetch_site, sites):
+            rows.extend(batch)
+    return rows
+
+
+def mask_vad_inside_gridded_radar(
+    obs_rows: list[dict[str, Any]],
+    gridded_radar_nc: str | Path,
+    *,
+    min_support: float = 1.0,
+    pad_deg: float = 0.05,
+    dataset_cls: Any = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Exclude NEXRAD VAD wind obs inside valid 4D multi-radar coverage to prevent double-counting.
+
+    Inspects `gridded_radar_nc` (`lat`, `lon`, optional `z`, and `support_class` or `u`/`v`).
+    Only rows tagged as VAD (`station_id.startswith("VAD_")` or `source == "VAD"`) falling within
+    `pad_deg` of a valid multi-radar wind column/level (`support_class >= min_support`) are dropped.
+    All non-VAD obs and clear-air VAD obs outside valid 4D radar coverage are preserved untouched.
+    Returns `(filtered_rows, n_excluded)`.
+    """
+    ds_opener = dataset_cls if dataset_cls is not None else _NC4Dataset
+    if ds_opener is None or not obs_rows:
+        return list(obs_rows), 0
+    nc_p = Path(gridded_radar_nc)
+    if dataset_cls is None and not nc_p.exists():
+        return list(obs_rows), 0
+
+    def _mat(var: Any) -> np.ndarray:
+        raw = var[:]
+        return np.asarray(raw.filled(-9999.0) if np.ma.isMaskedArray(raw) else raw, dtype=np.float64)
+
+    with ds_opener(str(nc_p), "r") as ds:
+        vs = ds.variables
+        if "lat" not in vs or "lon" not in vs:
+            return list(obs_rows), 0
+        lat = _mat(vs["lat"])
+        lon = _mat(vs["lon"])
+        if lat.ndim == 1 and lon.ndim == 1:
+            lon, lat = np.meshgrid(lon, lat)
+        z_1d = _mat(vs["z"]).ravel() if "z" in vs else None
+
+        valid_3d: np.ndarray | None = None
+        if "support_class" in vs:
+            sup = _mat(vs["support_class"])
+            while sup.ndim > 3:
+                sup = sup[-1]
+            valid_3d = np.isfinite(sup) & (sup >= float(min_support))
+        elif "u" in vs and "v" in vs:
+            u = _mat(vs["u"])
+            v = _mat(vs["v"])
+            while u.ndim > 3:
+                u = u[-1]
+            while v.ndim > 3:
+                v = v[-1]
+            valid_3d = np.isfinite(u) & np.isfinite(v) & (u > -9000.0) & (v > -9000.0)
+        if valid_3d is None or not np.any(valid_3d):
+            return list(obs_rows), 0
+
+        valid_col = np.any(valid_3d, axis=0) if valid_3d.ndim == 3 else valid_3d
+        # Auto-expand pad to cover at least 0.75 * cell diagonal so stations between grid centers are never missed
+        cell_step = 0.0
+        if lat.ndim == 2 and lat.shape[0] >= 2 and lat.shape[1] >= 2:
+            dlat = float(np.nanmedian(np.abs(np.diff(lat, axis=0))))
+            dlon = float(np.nanmedian(np.abs(np.diff(lon, axis=1))))
+            cell_step = math.hypot(dlat, dlon)
+        eff_pad = max(float(pad_deg), 0.75 * cell_step)
+        lat_min = float(np.nanmin(lat)) - eff_pad
+        lat_max = float(np.nanmax(lat)) + eff_pad
+        lon_min = float(np.nanmin(lon)) - eff_pad
+        lon_max = float(np.nanmax(lon)) + eff_pad
+        pad2 = eff_pad * eff_pad
+
+    kept: list[dict[str, Any]] = []
+    n_excluded = 0
+    for r in obs_rows:
+        is_vad = str(r.get("station_id", "")).upper().startswith("VAD_") or str(r.get("source", "")).upper() == "VAD"
+        if not is_vad:
+            kept.append(r)
+            continue
+        rlat = float(r["lat"])
+        rlon = float(r["lon"])
+        if not (lat_min <= rlat <= lat_max and lon_min <= rlon <= lon_max):
+            kept.append(r)
+            continue
+        d2 = (lat - rlat) ** 2 + (lon - rlon) ** 2
+        flat_idx = int(np.argmin(d2))
+        if float(d2.ravel()[flat_idx]) > pad2:
+            kept.append(r)
+            continue
+        jj, ii = np.unravel_index(flat_idx, lat.shape)
+        if valid_3d.ndim == 3 and z_1d is not None and z_1d.size == valid_3d.shape[0]:
+            rz = float(r.get("z_m", 0.0))
+            kz = int(np.argmin(np.abs(z_1d - rz)))
+            in_z = abs(float(z_1d[kz]) - rz) <= 1500.0 and bool(valid_3d[kz, jj, ii])
+        else:
+            in_z = bool(valid_col[jj, ii])
+        if in_z:
+            n_excluded += 1
+        else:
+            kept.append(r)
+    return kept, n_excluded
+
+
+def parse_acars_soundings(
+    records: list[dict[str, Any]],
+    bbox: tuple[float, float, float, float],
+    *,
+    cycle_utc: datetime | None = None,
+    max_age_s: float = 2700.0,
+    min_dz_m: float = 150.0,
+) -> list[dict[str, Any]]:
+    """Parse ACARS ascent/descent aircraft soundings into thinned U3D/V3D/T3D/Qv3D obs with signed time_s."""
+    lat_min, lon_min, lat_max, lon_max = bbox
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else None
+    rows: list[dict[str, Any]] = []
+    last_z_by_flight: dict[str, list[float]] = {}
+
+    for idx, rec in enumerate(records):
+        try:
+            lat = float(rec["lat"])
+            lon = float(rec["lon"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (lat_min <= lat <= lat_max and lon_min <= lon <= lon_max):
+            continue
+
+        z_m: float | None = None
+        p_hpa: float | None = None
+        try:
+            if rec.get("p_hpa") is not None:
+                p_hpa = float(rec["p_hpa"])
+            if rec.get("alt_m") is not None:
+                z_m = float(rec["alt_m"])
+            elif rec.get("fl_ft") is not None:
+                z_m = float(rec["fl_ft"]) * 0.3048
+            elif p_hpa is not None and 100.0 <= p_hpa <= 1050.0:
+                z_m = _pressure_hpa_to_msl_m(p_hpa)
+        except (TypeError, ValueError):
+            continue
+        if z_m is None or not (100.0 <= z_m <= 15000.0):
+            continue
+
+        time_s = float(rec.get("time_s", 0.0))
+        ts_raw = rec.get("obs_time") or rec.get("valid_utc")
+        if target_utc is not None and ts_raw is not None:
+            odt = (
+                datetime.fromtimestamp(float(ts_raw), tz=timezone.utc)
+                if isinstance(ts_raw, (int, float))
+                else _parse_iso_utc(str(ts_raw))
+            )
+            if odt is not None:
+                time_s = (odt - target_utc).total_seconds()
+        if abs(time_s) > max_age_s:
+            continue
+
+        fid = str(rec.get("flight_id") or rec.get("airport") or f"ACARS_{idx:04d}").strip()
+        sid = fid if fid.upper().startswith("ACARS_") else f"ACARS_{fid}"
+        prev_zs = last_z_by_flight.setdefault(sid, [])
+        if any(abs(z_m - pz) < min_dz_m for pz in prev_zs):
+            continue
+        prev_zs.append(z_m)
+
+        t_k: float | None = None
+        if rec.get("temp_c") is not None:
+            try:
+                tk = float(rec["temp_c"]) + 273.15
+                if 185.0 <= tk <= 330.0:
+                    t_k = tk
+                    rows.append({
+                        "station_id": sid, "lat": lat, "lon": lon, "z_m": z_m,
+                        "type": "T3D", "value": tk, "error_std": 0.85, "land_mask": 1.0, "time_s": time_s,
+                    })
+            except (TypeError, ValueError):
+                pass
+
+        p_pa = (
+            (p_hpa * 100.0)
+            if (p_hpa is not None and 10.0 <= p_hpa <= 1080.0)
+            else (_msl_m_to_pressure_hpa(z_m) * 100.0)
+        )
+        qv: float | None = None
+        try:
+            if rec.get("qv") is not None:
+                qv = float(rec["qv"])
+            elif rec.get("dewp_c") is not None:
+                qv = dewpoint_to_qv(float(rec["dewp_c"]), p_pa)
+            elif rec.get("rh_pct") is not None and t_k is not None:
+                rh = max(0.0, min(100.0, float(rec["rh_pct"]))) * 0.01
+                tc = t_k - 273.15
+                es = 611.2 * math.exp(17.67 * tc / (tc + 243.5))
+                e_v = rh * es
+                qv = max(0.0, 0.62199 * e_v / max(1000.0, p_pa - e_v))
+        except (TypeError, ValueError):
+            qv = None
+        if qv is not None and 0.0 <= qv <= 0.035:
+            rows.append({
+                "station_id": sid, "lat": lat, "lon": lon, "z_m": z_m,
+                "type": "Qv3D", "value": qv, "error_std": 0.0007, "land_mask": 1.0, "time_s": time_s,
+            })
+
+        if rec.get("wdir_deg") is not None and (rec.get("wspd_ms") is not None or rec.get("wspd_kt") is not None):
+            try:
+                spd = float(rec["wspd_ms"]) if rec.get("wspd_ms") is not None else float(rec["wspd_kt"]) * 0.514444
+                wdir = float(rec["wdir_deg"])
+                if 0.0 <= spd <= 120.0 and 0.0 <= wdir <= 360.0:
+                    rad = math.radians(wdir)
+                    rows.append({
+                        "station_id": sid, "lat": lat, "lon": lon, "z_m": z_m,
+                        "type": "U3D", "value": -spd * math.sin(rad), "error_std": 1.6, "land_mask": 1.0, "time_s": time_s,
+                    })
+                    rows.append({
+                        "station_id": sid, "lat": lat, "lon": lon, "z_m": z_m,
+                        "type": "V3D", "value": -spd * math.cos(rad), "error_std": 1.6, "land_mask": 1.0, "time_s": time_s,
+                    })
+            except (TypeError, ValueError):
+                pass
+    return rows
+
+
+def fetch_acars_soundings(
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime | None = None,
+    *,
+    window_min: int = 45,
+    timeout: int = 15,
+) -> list[dict[str, Any]]:
+    """Fetch ascent/descent ACARS aircraft soundings inside bbox (non-fatal offline)."""
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else datetime.now(timezone.utc)
+    lat_min, lon_min, lat_max, lon_max = bbox
+    try:
+        r = _http_get(
+            ACARS_API_URL,
+            params={
+                "bbox": f"{lat_min:.2f},{lon_min:.2f},{lat_max:.2f},{lon_max:.2f}",
+                "date": target_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "window_min": str(window_min),
+            },
+            timeout=timeout,
+        )
+        if r.status_code != 200 or not r.text.strip():
+            return []
+        payload = r.json()
+        recs = payload.get("profiles") if isinstance(payload, dict) else payload
+        if not isinstance(recs, list):
+            return []
+        return parse_acars_soundings(recs, bbox, cycle_utc=target_utc, max_age_s=float(window_min) * 60.0)
+    except Exception:
+        return []
+
+
+def parse_goes_amv_records(
+    records: list[dict[str, Any]],
+    bbox: tuple[float, float, float, float],
+    *,
+    cycle_utc: datetime | None = None,
+    min_qi: float = 80.0,
+    thin_deg: float = 0.75,
+    max_age_s: float = 2700.0,
+) -> list[dict[str, Any]]:
+    """Parse GOES-16/18 Atmospheric Motion Vectors into horizontally thinned U3D/V3D rows (pressure -> MSL)."""
+    lat_min, lon_min, lat_max, lon_max = bbox
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else None
+    best_by_bin: dict[tuple[int, int, int], tuple[float, dict[str, Any]]] = {}
+
+    for idx, rec in enumerate(records):
+        try:
+            lat = float(rec["lat"])
+            lon = float(rec["lon"])
+            p_hpa = float(rec["p_hpa"])
+            wdir = float(rec["wdir_deg"])
+            spd = float(rec["wspd_ms"]) if rec.get("wspd_ms") is not None else float(rec["wspd_kt"]) * 0.514444
+            qi = float(rec.get("qi", 100.0))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (lat_min <= lat <= lat_max and lon_min <= lon <= lon_max):
+            continue
+        if qi < min_qi or not (100.0 <= p_hpa <= 900.0) or not (0.0 <= spd <= 120.0 and 0.0 <= wdir <= 360.0):
+            continue
+        z_m = _pressure_hpa_to_msl_m(p_hpa)
+        if not (1500.0 <= z_m <= 15500.0):
+            continue
+        time_s = float(rec.get("time_s", 0.0))
+        ts_raw = rec.get("valid_utc") or rec.get("obs_time")
+        if target_utc is not None and ts_raw is not None:
+            odt = _parse_iso_utc(str(ts_raw))
+            if odt is not None:
+                time_s = (odt - target_utc).total_seconds()
+        if abs(time_s) > max_age_s:
+            continue
+
+        bkey = (
+            int(math.floor(lat / max(0.1, thin_deg))),
+            int(math.floor(lon / max(0.1, thin_deg))),
+            int(math.floor(z_m / 1500.0)),
+        )
+        prev = best_by_bin.get(bkey)
+        if prev is None or qi > prev[0]:
+            sat = str(rec.get("satellite") or "G16").upper().replace(" ", "")
+            best_by_bin[bkey] = (qi, {
+                "sid": f"AMV_{sat}_{idx:05d}",
+                "lat": lat, "lon": lon, "z_m": z_m, "wdir": wdir, "spd": spd, "time_s": time_s,
+            })
+
+    rows: list[dict[str, Any]] = []
+    for _, item in best_by_bin.values():
+        rad = math.radians(item["wdir"])
+        err_uv = 2.2 if item["z_m"] < 5000.0 else 2.8
+        rows.append({
+            "station_id": item["sid"], "lat": item["lat"], "lon": item["lon"], "z_m": item["z_m"],
+            "type": "U3D", "value": -item["spd"] * math.sin(rad), "error_std": err_uv,
+            "land_mask": 1.0, "time_s": item["time_s"], "source": "AMV",
+        })
+        rows.append({
+            "station_id": item["sid"], "lat": item["lat"], "lon": item["lon"], "z_m": item["z_m"],
+            "type": "V3D", "value": -item["spd"] * math.cos(rad), "error_std": err_uv,
+            "land_mask": 1.0, "time_s": item["time_s"], "source": "AMV",
+        })
+    return rows
+
+
+def fetch_goes_amv_obs(
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime | None = None,
+    *,
+    min_qi: float = 80.0,
+    thin_deg: float = 0.75,
+    window_min: int = 45,
+    timeout: int = 15,
+) -> list[dict[str, Any]]:
+    """Fetch GOES-16/18 Atmospheric Motion Vectors (AMV) inside bbox (non-fatal offline)."""
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else datetime.now(timezone.utc)
+    lat_min, lon_min, lat_max, lon_max = bbox
+    try:
+        r = _http_get(
+            GOES_AMV_API_URL,
+            params={
+                "bbox": f"{lat_min:.2f},{lon_min:.2f},{lat_max:.2f},{lon_max:.2f}",
+                "valid": target_utc.strftime("%Y-%m-%dT%H:%MZ"),
+                "window_min": str(window_min),
+            },
+            timeout=timeout,
+        )
+        if r.status_code != 200 or not r.text.strip():
+            return []
+        payload = r.json()
+        recs = payload.get("data") if isinstance(payload, dict) else payload
+        if not isinstance(recs, list):
+            return []
+        return parse_goes_amv_records(
+            recs, bbox, cycle_utc=target_utc, min_qi=min_qi, thin_deg=thin_deg,
+            max_age_s=float(window_min) * 60.0,
+        )
+    except Exception:
+        return []
+
+
+def parse_gps_ipw_records(
+    records: list[dict[str, Any]],
+    bbox: tuple[float, float, float, float],
+    *,
+    cycle_utc: datetime | None = None,
+    max_age_s: float = 2700.0,
+) -> list[dict[str, Any]]:
+    """Parse NOAA GSL/SuomiNet GPS-IPW integrated precipitable water [mm] records with QC."""
+    lat_min, lon_min, lat_max, lon_max = bbox
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else None
+    out: list[dict[str, Any]] = []
+    for idx, rec in enumerate(records):
+        try:
+            lat = float(rec["lat"])
+            lon = float(rec["lon"])
+            ipw_mm = float(rec["ipw_mm"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (lat_min <= lat <= lat_max and lon_min <= lon <= lon_max):
+            continue
+        if not (0.5 <= ipw_mm <= 90.0):
+            continue
+        time_s = float(rec.get("time_s", 0.0))
+        ts_raw = rec.get("valid_utc") or rec.get("obs_time")
+        if target_utc is not None and ts_raw is not None:
+            odt = _parse_iso_utc(str(ts_raw))
+            if odt is not None:
+                time_s = (odt - target_utc).total_seconds()
+        if abs(time_s) > max_age_s:
+            continue
+        sid = str(rec.get("station_id") or f"GPS_{idx:04d}").strip()
+        out.append({
+            "station_id": sid if sid.upper().startswith("GPS_") else f"GPS_{sid}",
+            "lat": lat, "lon": lon, "z_m": float(rec.get("elev_m", 0.0) or 0.0),
+            "type": "PWAT", "value": ipw_mm, "error_std": 1.5, "land_mask": 1.0, "time_s": time_s,
+        })
+    return out
+
+
+def fetch_gps_ipw_obs(
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime | None = None,
+    *,
+    window_min: int = 45,
+    timeout: int = 15,
+) -> list[dict[str, Any]]:
+    """Fetch GPS-IPW integrated precipitable water obs inside bbox (non-fatal offline)."""
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else datetime.now(timezone.utc)
+    lat_min, lon_min, lat_max, lon_max = bbox
+    try:
+        r = _http_get(
+            GPS_IPW_API_URL,
+            params={
+                "format": "json",
+                "bbox": f"{lat_min:.2f},{lon_min:.2f},{lat_max:.2f},{lon_max:.2f}",
+                "valid": target_utc.strftime("%Y-%m-%dT%H:%MZ"),
+            },
+            timeout=timeout,
+        )
+        if r.status_code != 200 or not r.text.strip():
+            return []
+        payload = r.json()
+        recs = payload.get("data") if isinstance(payload, dict) else payload
+        if not isinstance(recs, list):
+            return []
+        return parse_gps_ipw_records(recs, bbox, cycle_utc=target_utc, max_age_s=float(window_min) * 60.0)
+    except Exception:
+        return []
+
+
 def write_obs_csv(
     path: str | Path,
     rows: list[dict[str, Any]],
@@ -1335,7 +2161,8 @@ def main() -> int:
     ap.add_argument("--out", required=True, help="Output echo_obs.csv path")
     ap.add_argument("--holdout-frac", type=float, default=0.20, help="Station-level blind holdout fraction (default 0.20)")
     ap.add_argument("--seed", type=int, default=42, help="Holdout split PRNG seed")
-    ap.add_argument("--no-upper-air", action="store_true", help="Skip AMDAR/RAOB upper-air obs")
+    ap.add_argument("--no-upper-air", action="store_true", help="Skip upper-air (AMDAR/ACARS/VAD/AMV/RAOB) obs")
+    ap.add_argument("--gridded-da-mask", default=None, help="Optional normalized fused_radar.nc to exclude overlapping VAD obs")
     args = ap.parse_args()
 
     cyc = datetime.fromisoformat(args.cycle.replace("Z", "+00:00")).astimezone(timezone.utc)
@@ -1365,6 +2192,9 @@ def main() -> int:
     if not args.no_upper_air:
         for name, fn in (
             ("AMDAR", lambda: fetch_amdar_obs(bbox, cycle_utc=cyc)),
+            ("ACARS", lambda: fetch_acars_soundings(bbox, cycle_utc=cyc)),
+            ("NEXRAD-VAD", lambda: fetch_nexrad_vad_obs(bbox, cycle_utc=cyc)),
+            ("GOES-AMV", lambda: fetch_goes_amv_obs(bbox, cycle_utc=cyc)),
             ("RAOB", lambda: fetch_raob_sondes(bbox, cycle_utc=cyc)),
         ):
             try:
@@ -1373,6 +2203,11 @@ def main() -> int:
                 print(f"[fetch_obs] {name}: {len(got)} obs", flush=True)
             except Exception as exc:
                 print(f"[fetch_obs] Warning: {name} skipped ({exc})", flush=True)
+
+    if args.gridded_da_mask:
+        rows, n_vad_masked = mask_vad_inside_gridded_radar(rows, args.gridded_da_mask)
+        if n_vad_masked > 0:
+            print(f"[fetch_obs] Excluded {n_vad_masked} VAD obs overlapping 4D multi-radar coverage", flush=True)
 
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
