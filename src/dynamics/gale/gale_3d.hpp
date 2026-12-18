@@ -66,6 +66,7 @@ public:
     void set_diff_6th_factor(double f) { diff_6th_factor_ = f; }
     void set_tucker_audit_interval(int steps) { tucker_audit_interval_ = std::max(1, steps); }
     void set_diag_interval(int steps) { diag_interval_ = std::max(1, steps); }
+    void set_sfc_diag_interval(int steps) { sfc_diag_interval_ = std::max(1, steps); }
     void set_mpi_halo(const GaleMpiHalo* mpi) { mpi_halo_ = mpi; }
 
     // Synchronize dry density and initial mass baselines from an ECHO State
@@ -104,6 +105,8 @@ public:
     void sync_qdeim_to_device();
     void apply_diabatic_exner_coupling(State& state);
     void compute_mass_stats(const State& state);
+    void step_impl(State& state, double dt_override, bool force_diag);
+    double effective_rad_dt(double sim_time_s) const;
 
 private:
     const Grid&           grid_;
@@ -117,12 +120,18 @@ private:
     bool   fp16_local_modes_   = true;
     double diff_6th_factor_    = 0.10;
     int    tucker_audit_interval_ = 10;
-    int    diag_interval_      = 1;
+    int    diag_interval_      = 15;
+    int    sfc_diag_interval_  = 5;
     int    step_counter_       = 0;
 
-    // Radiation subcycling & baseline mass tracking
+    // Radiation subcycling (RAD-3 nocturnal cadence bounds) & baseline mass tracking
     bool   rad_initialized_    = false;
     double last_rad_time_s_    = -1.0e30;
+    bool   has_latlon_bounds_  = false;
+    double lat_min_deg_        = -90.0;
+    double lat_max_deg_        = 90.0;
+    double lon_min_deg_        = -180.0;
+    double lon_max_deg_        = 180.0;
     bool   baselines_set_      = false;
     double init_dry_mass_      = 0.0;
     double init_water_mass_    = 0.0;
@@ -141,12 +150,38 @@ private:
     // Preallocated 16x16 active-tile uint64_t k-bitmasks for bit-exact 3x3 hydrometeor & qcond skipping
     View2D<uint64_t>    hydro_mask1_;    // (nt_y, nt_x) raw active k-bits after Z1 (scalar 1)
     View2D<uint64_t>    hydro_mask2_;    // (nt_y, nt_x) raw active k-bits after Z1 (scalar 2)
+    View2D<uint64_t>    hydro_mask3_;    // (nt_y, nt_x) raw active k-bits after Z1 (scalar 3)
+    View2D<uint64_t>    hydro_mask4_;    // (nt_y, nt_x) raw active k-bits after Z1 (scalar 4)
     View2D<uint64_t>    hydro_p2_1_;     // (nt_y, nt_x) 1D-dilated active k-bits for Pass 2 (scalar 1)
     View2D<uint64_t>    hydro_p2_2_;     // (nt_y, nt_x) 1D-dilated active k-bits for Pass 2 (scalar 2)
+    View2D<uint64_t>    hydro_p2_3_;     // (nt_y, nt_x) 1D-dilated active k-bits for Pass 2 (scalar 3)
+    View2D<uint64_t>    hydro_p2_4_;     // (nt_y, nt_x) 1D-dilated active k-bits for Pass 2 (scalar 4)
     View2D<uint64_t>    hydro_dil1_;     // (nt_y, nt_x) 3x3 dilated active k-bits for Pass 3/Z2 (scalar 1)
     View2D<uint64_t>    hydro_dil2_;     // (nt_y, nt_x) 3x3 dilated active k-bits for Pass 3/Z2 (scalar 2)
-    View2D<uint64_t>    qcond_tile_mask_;// (nt_y, nt_x) union active k-bits of (qc|qr|qi) for Step 2D/3.3
+    View2D<uint64_t>    hydro_dil3_;     // (nt_y, nt_x) 3x3 dilated active k-bits for Pass 3/Z2 (scalar 3)
+    View2D<uint64_t>    hydro_dil4_;     // (nt_y, nt_x) 3x3 dilated active k-bits for Pass 3/Z2 (scalar 4)
+    View2D<uint64_t>    qcond_tile_mask_;// (nt_y, nt_x) union active k-bits of (qc|qr|qi) for Step 2D/3.3/6
     bool                qcond_mask_valid_ = false;
+
+    // Precomputed 1D flat-column (h1==h2==0) reference/Rayleigh LUTs (< 4 KB, L1-resident; 0 sin() on flat cols!)
+    View1D<float>       flat_z_s_;
+    View1D<float>       flat_dz_s_;
+    View1D<float>       flat_thb_;
+    View1D<float>       flat_thvb_;
+    View1D<float>       flat_qvb_;
+    View1D<float>       flat_rhob_;
+    View1D<float>       flat_dthdz_;
+    View1D<float>       flat_dz_span_;
+    View1D<float>       flat_dzm_;
+    View1D<float>       flat_thvm_;
+    View1D<float>       flat_rw_;
+    View1D<float>       flat_dwk_;
+    View1D<float>       flat_n2_ex_si_;
+    bool                flat_lut_valid_ = false;
+
+    // 1-word device flag replacing blocking parallel_reduce in Step 5b (backsub_w_thp)
+    View1D<int>                      d_om_viol_;
+    Kokkos::View<int*, HostMemSpace> h_om_viol_;
 
     // Guarded single-halo-sync tracking (skips redundant top-of-step halo fill between consecutive steps)
     bool                halos_valid_          = false;
@@ -175,10 +210,13 @@ private:
     // Deferred diabatic thermal expansion dphi_diab = cp*(Rd/cv)*(pi/thv)*dthv [m^2 s^-2 K^-1]
     // projected cleanly inside Step 3.4 Helmholtz RHS (eliminates end-of-step isochoric acoustic shocks!)
     View4D<Real> dphi_diab_;
+    bool         dphi_diab_pending_ = false;
 
-    // Persistent-thread wet-column stream compaction queues for 2M P3 (0.08 B/cell; no 3D cell queues!)
+    // Persistent-thread wet-column & 32-col warp-coherent strip compaction queues for 2M P3
     View1D<uint8_t> wet_col_flags_;
     View1D<int>     wet_col_queue_;
+    View1D<uint8_t> wet_strip_flags_;
+    View1D<int>     wet_strip_queue_;
 
     // Per-tile (nt_y * nt_x) cached Q-DEIM operators & clear-sky flags for radiation
     int nt_x_ = 0;
@@ -202,13 +240,14 @@ private:
     // Device-resident spectral nudging DCT-II tables & cached center z-profile
     std::vector<double> z_center_host_;
     View1D<double>      d_z_center_;
+    int                 nudge_k_start_ = 0;
     int                 nudge_nmx_ = 0;
     int                 nudge_nmy_ = 0;
     View2D<double>      d_nudge_cx_;
     View2D<double>      d_nudge_cy_;
     View3D<double>      d_nudge_tmp_y_;
     View3D<double>      d_nudge_coeff_;
-    View3D<double>      d_nudge_row_x_;
+    View4D<float>       d_nudge_row_x_;
 
     // Optional ensemble stochastic physics (SPPT / SKEB) and MPI halo exchange
     std::unique_ptr<echo::ensemble::StochasticEngine> stoch_;

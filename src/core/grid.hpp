@@ -117,6 +117,12 @@ struct Grid {
     View2D<Real> msf;      // Map scale factor m (1.0 if disabled)
     View2D<Real> coriolis; // Coriolis parameter f [s^-1] (0.0 if disabled)
 
+    // Precomputed compact list of sloped interior columns (|grad h1| or |grad h2| >= 1e-6)
+    // for zero-divergence PBL terrain w-slope projection (0 launches on flat domains)
+    View1D<int> sloped_j;  // (n_sloped_cols) global j in [ng, ng + ny)
+    View1D<int> sloped_i;  // (n_sloped_cols) global i in [ng, ng + nx)
+    int n_sloped_cols = 0;
+
     // Zero-VRAM on-the-fly 3D SLEVE physical heights & metric functors (same operator()(k,j,i) API!)
     MetricView z_w;      // (nz + 1, ny_tot, nx_tot) physical height of w-levels [m]
     MetricView z_s;      // (nz,     ny_tot, nx_tot) physical height of scalar-levels [m]

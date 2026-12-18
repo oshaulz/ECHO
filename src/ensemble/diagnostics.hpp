@@ -177,6 +177,11 @@ ECHO_INLINE Real compute_p3_reflectivity_dbz(Real rho, Real qr, Real nr,
 void compute_convective_diagnostics(const Grid& grid, const ReferenceState& ref,
                                     const State& state, EnsembleDiagnostics& out);
 
+// Lightweight 0-stack swath-only diagnostics (dbz, uh, gust, hail, lightning, slr, ptype):
+// skips parcel-lift CAPE/MLCAPE/CIN, Bunkers SRH/STP, PWAT, and 500 hPa jet on non-output swath steps.
+void compute_swath_only_diagnostics(const Grid& grid, const ReferenceState& ref,
+                                    const State& state, EnsembleDiagnostics& out);
+
 // Lightweight continuous swath tracker (call periodically between outputs so storms never
 // slip between snapshots): updates swept max UH/w/gust/dBZ/hail/lightning & FZRA/snowfall totals.
 void update_hazard_swaths(const Grid& grid, const ReferenceState& ref,
