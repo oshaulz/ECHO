@@ -822,7 +822,7 @@ struct Multigrid2DSolver {
         using ScratchSpace = typename ExecSpace::scratch_memory_space;
         using ScratchCell  = Kokkos::View<float[PX][PY_PAD], Kokkos::LayoutRight, ScratchSpace, Kokkos::MemoryUnmanaged>;
         using ScratchWX    = Kokkos::View<float[PX + 1][PY_PAD], Kokkos::LayoutRight, ScratchSpace, Kokkos::MemoryUnmanaged>;
-        const size_t shmem_bytes = 3u * ScratchCell::shmem_size() + ScratchWX::shmem_size();
+        const size_t shmem_bytes = 3u * ScratchCell::shmem_size() + ScratchWX::shmem_size() + 512u;
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
         const int scratch_lvl = (shmem_bytes <= 47104u) ? 0 : 1;
@@ -1063,7 +1063,7 @@ struct Multigrid2DSolver {
         using ScratchSpace = typename ExecSpace::scratch_memory_space;
         using ScratchCell  = Kokkos::View<float[PX][PY_PAD], Kokkos::LayoutRight, ScratchSpace, Kokkos::MemoryUnmanaged>;
         using ScratchWX    = Kokkos::View<float[PX + 1][PY_PAD], Kokkos::LayoutRight, ScratchSpace, Kokkos::MemoryUnmanaged>;
-        const size_t shmem_bytes = 3u * ScratchCell::shmem_size() + ScratchWX::shmem_size();
+        const size_t shmem_bytes = 3u * ScratchCell::shmem_size() + ScratchWX::shmem_size() + 512u;
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
         const int scratch_lvl = (shmem_bytes <= 47104u) ? 0 : 1;
@@ -2434,7 +2434,7 @@ public:
         using Scratch3D  = Kokkos::View<ScalarT[3][P][P_PAD], Kokkos::LayoutRight,
                                         typename ExecSpace::scratch_memory_space,
                                         Kokkos::MemoryUnmanaged>;
-        const size_t shmem_bytes = Scratch2D::shmem_size() + Scratch3D::shmem_size();
+        const size_t shmem_bytes = Scratch2D::shmem_size() + Scratch3D::shmem_size() + 256u;
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
         const int team_sz = (TileN >= 32) ? 256 : 128;
@@ -2741,7 +2741,7 @@ public:
             using ScratchYBF   = Kokkos::View<BFloat16[64][TEAM_COLS], Kokkos::LayoutRight, ScratchSpace, Kokkos::MemoryUnmanaged>;
             using ScratchStrip = Kokkos::View<float[16][TEAM_COLS], Kokkos::LayoutRight, ScratchSpace, Kokkos::MemoryUnmanaged>;
             // 16 KB BF16 s_a + 8 KB FP32 s_strip = 24 KB total SMEM (up to 100% H100 occ!)
-            const size_t shmem_bytes = ScratchYBF::shmem_size() + ScratchStrip::shmem_size();
+            const size_t shmem_bytes = ScratchYBF::shmem_size() + ScratchStrip::shmem_size() + 256u;
             TeamPolicy policy(n_teams, TEAM_COLS);
             policy.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
 
@@ -3016,7 +3016,7 @@ public:
             using ScratchYBF   = Kokkos::View<BFloat16[64][TEAM_COLS], Kokkos::LayoutRight, ScratchSpace, Kokkos::MemoryUnmanaged>;
             using ScratchStrip = Kokkos::View<float[16][TEAM_COLS], Kokkos::LayoutRight, ScratchSpace, Kokkos::MemoryUnmanaged>;
             // 16 KB BF16 s_y + 8 KB FP32 s_strip = 24 KB total SMEM (0 barriers in k-loop!)
-            const size_t shmem_bytes = ScratchYBF::shmem_size() + ScratchStrip::shmem_size();
+            const size_t shmem_bytes = ScratchYBF::shmem_size() + ScratchStrip::shmem_size() + 256u;
             TeamPolicy policy(n_teams, TEAM_COLS);
             policy.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
 
@@ -3809,7 +3809,7 @@ public:
             using Scratch32D    = Kokkos::View<double[32][TEAM_COLS], Kokkos::LayoutRight, ScratchSpace, Kokkos::MemoryUnmanaged>;
             // Layout: s_b (32 KB FP32) + s_work (32 KB FP32, aliased with 16 KB BF16 s_modal,
             //         32 KB FP32 s_inv_d / s_x_f32, or 32 KB FP64 s_x_f64) = 64 KB total (3 blocks/SM on H100!)
-            const size_t shmem_bytes = 2u * Scratch64F::shmem_size();
+            const size_t shmem_bytes = 2u * Scratch64F::shmem_size() + 256u;
             TeamPolicy policy(n_teams, TEAM_COLS);
             policy.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
 
@@ -4010,7 +4010,7 @@ public:
                                         typename ExecSpace::scratch_memory_space,
                                         Kokkos::MemoryUnmanaged>;
         const size_t shmem_bytes = 2u * Scratch2DF::shmem_size(nz_l, team_cols) +
-                                   Scratch2DB::shmem_size(nz_l, team_cols);
+                                   Scratch2DB::shmem_size(nz_l, team_cols) + 512u;
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
         const int scratch_lvl = (shmem_bytes <= 47104u) ? 0 : 1;
         TeamPolicy policy(n_teams, team_cols);
