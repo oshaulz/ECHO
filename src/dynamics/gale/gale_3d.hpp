@@ -81,9 +81,13 @@ public:
         qcond_mask_valid_ = false;
     }
 
-    // Operational Davies lateral boundary relaxation & large-scale spectral nudging
+    // Operational Davies lateral boundary relaxation, large-scale spectral nudging, & cycle-init blending
     void apply_davies_lbc(State& state, double dt);
     void apply_spectral_nudging(State& state, double dt);
+    void apply_large_scale_blend(State& state, const State& parent,
+                                 double alpha_blend = 0.5,
+                                 double lambda_lo_m = 600.0e3,
+                                 double lambda_hi_m = 1200.0e3);
 
     // Advance one full semi-implicit ECHO-GALE step (dynamics + transport + 4-physics + diabatic d(pi'))
     void step(State& state, double dt_override = -1.0);
@@ -108,6 +112,7 @@ public:
     void step_wet_compacted_p3(State& state, double dt);
     void step_qdeim_radiation(State& state, double dt);
     void sync_qdeim_to_device();
+    void ensure_dct2_tables(int req_nmx, int req_nmy, int req_nfields);
     void apply_diabatic_exner_coupling(State& state);
     void compute_mass_stats(const State& state);
     void step_impl(State& state, double dt_override, bool force_diag);
@@ -247,6 +252,9 @@ private:
     int                 nudge_k_start_ = 0;
     int                 nudge_nmx_ = 0;
     int                 nudge_nmy_ = 0;
+    int                 dct_cap_mx_ = 0;
+    int                 dct_cap_my_ = 0;
+    int                 dct_cap_fields_ = 0;
     View2D<double>      d_nudge_cx_;
     View2D<double>      d_nudge_cy_;
     View3D<double>      d_nudge_tmp_y_;

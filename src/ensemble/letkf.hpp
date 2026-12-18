@@ -22,7 +22,9 @@ enum class ObsType : int {
     T3D      = 10, // AMDAR aircraft / radiosonde 3D air temperature [K]
     Psfc     = 11, // Station surface pressure [Pa] at station elevation z_m [m MSL]
     RadarU3D = 12, // Storm-scale fused multi-radar 3D u-wind [m s^-1] (radar localization)
-    RadarV3D = 13  // Storm-scale fused multi-radar 3D v-wind [m s^-1] (radar localization)
+    RadarV3D = 13, // Storm-scale fused multi-radar 3D v-wind [m s^-1] (radar localization)
+    Ceil     = 14, // METAR/SWOB ceilometer cloud-base height [m AGL] (cloud analysis only)
+    ClrSky   = 15  // METAR/SWOB confirmed clear-sky below ceiling [m AGL] (cloud analysis only)
 };
 
 // Single observation record (POD struct safe for Kokkos device views)
@@ -109,6 +111,24 @@ LETKFStats assimilate_4d_letkf(const Grid& grid, const ReferenceState& ref,
                                const LETKFConfig& cfg,
                                const EnsembleObsTrajectory& traj,
                                State& state);
+
+// Shared Suspect-Only Spatial Buddy Check + SPD-Preserving Huber VarQC (callable by LETKF & 3D-Var):
+//   - Buddy check triggers strictly when |d|/sig_tot > c_huber (default 2.5); honors any pre-set qc_ok[m]==0.
+//   - Same-ObsType neighbors within R_bud (120 km Psfc/UA, 60 km Sfc matching land_mask, |dz| <= 500 m):
+//     >= 2 buddies -> median + 1.4826*MAD: reject if |d - d_bud| > 3.5*s_bud, else rescue up to c_gross_rescued.
+//     <  2 buddies (or radar obs) -> c_gross_isolated * sig_tot gross gate.
+//   - Passing obs receive w_H = (z <= c_huber) ? 1.0 : c_huber / z in (0, 1] (R_eff^{-1} = w_H * sig_o^{-2}).
+// Returns the count of passing observations.
+int apply_buddy_and_huber_qc(const std::vector<Observation>& obs,
+                             const std::vector<double>& bg_vals,
+                             const std::vector<double>& sig_b,
+                             const Grid& grid,
+                             const View2D<Real>& land_mask,
+                             std::vector<uint8_t>& qc_ok,
+                             std::vector<double>& huber_weight,
+                             double c_huber = 2.5,
+                             double c_gross_rescued = 8.0,
+                             double c_gross_isolated = 5.0);
 
 // Custom GPU-native Kokkos Local Ensemble Transform Kalman Filter (Hunt, Kostelich & Szunyogh 2007):
 //  - Zero external linear-algebra dependencies (self-contained in-register symmetric Jacobi eigensolver)

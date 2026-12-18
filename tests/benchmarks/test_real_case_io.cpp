@@ -8,6 +8,7 @@
 #include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
 #include "ensemble/stochastic.hpp"
+#include "io/cloud_soil_da.hpp"
 #include "io/ensemble_products.hpp"
 #include "io/radar_p3_inverse.hpp"
 #include "io/real_case_io.hpp"
@@ -3989,6 +3990,504 @@ int main(int argc, char* argv[]) {
                 check(zero_spike < 1.0e-5 && std::abs(dt0_got - 1.5) < 1.0e-3 &&
                           std::abs(dt1_got - 0.7) < 1.0e-3 && std::abs(dts_got - dts_exp) < 1.0e-3,
                       "Tier-0 (13C-4): snowy-coast soil coupling has 0 spike & exact f_land * dT0 composite shift");
+            }
+
+            // -----------------------------------------------------------------
+            // [13D] Tier-1 Operational DA Regression Suite ([13D-1..6]):
+            //   13D-1: Scale-Selective 2D DCT-II Large-Scale Blending
+            //   13D-2: Shared Buddy Check + Huber VarQC inside 3D-Var & LETKF
+            //   13D-3: CaLDAS dRH2 -> q_soil & multi-layer T_soil feedback
+            //   13D-4: Lean HRRR Cloud Analysis (cirrus-under clearing, winter inv, TRAP-DA-3 stratus)
+            //   13D-5: Innovation-Gated Dual-Phase LH-IAU + Houze + ICON-D2 clear-air + moving-storm
+            //   13D-6: Box-Averaged Radar Superobs (linear Ze, sigma_box, 0 dBZ clear-air)
+            // -----------------------------------------------------------------
+            {
+                // [13D-1] Scale-Selective 2D DCT-II Blending (apply_large_scale_blend)
+                echo::GridConfig bcfg;
+                bcfg.nx = 32; bcfg.ny = 32; bcfg.nz = 16; bcfg.n_ens = 2;
+                bcfg.dx = 20000.0; bcfg.dy = 20000.0; bcfg.z_top = 16000.0;
+                bcfg.bc_x = echo::BoundaryType::Open;
+                bcfg.bc_y = echo::BoundaryType::Open;
+                echo::Grid bg(bcfg);
+                echo::ReferenceState br(bg);
+                br.init_constant_N(bg, 290.0, 0.01);
+                echo::ModelConfig bmcfg;
+                bmcfg.dycore = echo::DycoreType::GALE;
+                bmcfg.dt = 60.0;
+                bmcfg.enable_microphysics = true;
+                bmcfg.gale.n_fast_modes = 8;
+                echo::gale::Gale3DDycore bdyc(bg, br, bmcfg, bmcfg.gale);
+
+                echo::State bs(bcfg);
+                bs.init_moisture_from_ref(br);
+                echo::GridConfig bpcfg = bcfg; bpcfg.n_ens = 1;
+                echo::State bpar(bpcfg);
+                bpar.init_moisture_from_ref(br);
+                const double pi_d = 3.14159265358979323846;
+                {
+                    auto h_th = Kokkos::create_mirror_view(bs.theta_p);
+                    auto h_pt = Kokkos::create_mirror_view(bpar.theta_p);
+                    for (int k = 0; k < bcfg.nz; ++k) {
+                        for (int j = 0; j < bcfg.ny; ++j) {
+                            const int gj = bcfg.ng + j;
+                            for (int i = 0; i < bcfg.nx; ++i) {
+                                const int gi = bcfg.ng + i;
+                                // Small-scale lambda = 80 km (< 160 km cutoff) + ±0.5 K ensemble spread
+                                const double ss = 2.0 * std::cos(2.0 * pi_d * (i + 0.5) / 4.0) *
+                                                        std::cos(2.0 * pi_d * (j + 0.5) / 4.0);
+                                h_th(0, k, gj, gi) = static_cast<echo::Real>(ss + 0.5);
+                                h_th(1, k, gj, gi) = static_cast<echo::Real>(ss - 0.5);
+                                h_pt(0, k, gj, gi) = echo::Real(4.0);  // Uniform large-scale +4 K in parent
+                            }
+                        }
+                    }
+                    Kokkos::deep_copy(bs.theta_p, h_th);
+                    Kokkos::deep_copy(bpar.theta_p, h_pt);
+                }
+                bdyc.import_from_state(bs);
+                bdyc.apply_large_scale_blend(bs, bpar, 0.5, 160.0e3, 320.0e3);
+
+                auto h_th_a = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bs.theta_p);
+                auto h_pi_a = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bs.pi_p);
+                auto h_zs_b = bg.host_z_s();
+                int k_pbl = 0, k_aloft = 6;
+                for (int k = 0; k < bcfg.nz; ++k) {
+                    const double z = static_cast<double>(h_zs_b(k, bcfg.ng, bcfg.ng));
+                    if (z < 1200.0) k_pbl = k;
+                    if (z > 4000.0 && k_aloft == 6) k_aloft = k;
+                }
+                double mean_pbl = 0.0, mean_aloft = 0.0, ss_proj = 0.0, ss_norm = 0.0, max_sp_err = 0.0;
+                for (int j = 0; j < bcfg.ny; ++j) {
+                    const int gj = bcfg.ng + j;
+                    for (int i = 0; i < bcfg.nx; ++i) {
+                        const int gi = bcfg.ng + i;
+                        const double m_p = 0.5 * (static_cast<double>(h_th_a(0, k_pbl, gj, gi)) +
+                                                  static_cast<double>(h_th_a(1, k_pbl, gj, gi)));
+                        const double m_a = 0.5 * (static_cast<double>(h_th_a(0, k_aloft, gj, gi)) +
+                                                  static_cast<double>(h_th_a(1, k_aloft, gj, gi)));
+                        const double basis = std::cos(2.0 * pi_d * (i + 0.5) / 4.0) *
+                                             std::cos(2.0 * pi_d * (j + 0.5) / 4.0);
+                        mean_pbl += m_p;
+                        mean_aloft += m_a;
+                        ss_proj += m_a * basis;
+                        ss_norm += basis * basis;
+                        const double sp = static_cast<double>(h_th_a(0, k_aloft, gj, gi) - h_th_a(1, k_aloft, gj, gi));
+                        max_sp_err = std::max(max_sp_err, std::abs(sp - 1.0));
+                    }
+                }
+                mean_pbl /= (bcfg.nx * bcfg.ny);
+                mean_aloft /= (bcfg.nx * bcfg.ny);
+                const double ss_amp = ss_proj / std::max(1.0e-12, ss_norm);
+                const double pi_top = static_cast<double>(h_pi_a(0, bcfg.nz - 1, bcfg.ng + 16, bcfg.ng + 16));
+                const double pi_bot = static_cast<double>(h_pi_a(0, 0, bcfg.ng + 16, bcfg.ng + 16));
+                std::cout << "  [13D-1] 2D DCT-II Blend: aloft_mean=" << std::fixed << std::setprecision(3)
+                          << mean_aloft << " K (exp 2.0), pbl_mean=" << mean_pbl
+                          << " K (exp 0.0), ss_amp=" << ss_amp << " (exp 2.0), sp_err="
+                          << std::scientific << std::setprecision(2) << max_sp_err
+                          << ", pi_top=" << pi_top << ", pi_bot=" << pi_bot << std::fixed << "\n";
+                check(std::abs(mean_aloft - 2.0) < 0.05 && std::abs(mean_pbl) < 1.0e-4 &&
+                          std::abs(ss_amp - 2.0) < 0.05 && max_sp_err < 1.0e-5 &&
+                          pi_top > 1.0e-5 && std::abs(pi_bot) < 1.0e-6,
+                      "Tier-1 (13D-1): 2D DCT-II large-scale blend updates aloft only, preserves small-scale & spread, & rebalances pi");
+
+                // [13D-2] Shared Buddy Check + Huber VarQC inside 3D-Var & LETKF helper
+                echo::GridConfig qcfg;
+                qcfg.nx = 16; qcfg.ny = 16; qcfg.nz = 10; qcfg.n_ens = 1;
+                qcfg.dx = 10000.0; qcfg.dy = 10000.0; qcfg.z_top = 12000.0;
+                qcfg.bc_x = echo::BoundaryType::Open; qcfg.bc_y = echo::BoundaryType::Open;
+                echo::Grid qg(qcfg);
+                echo::ReferenceState qr_ref(qg);
+                qr_ref.init_constant_N(qg, 285.0, 0.01);
+                echo::State qs(qcfg);
+                Kokkos::deep_copy(qs.sfc.land_mask, echo::Real(1.0));
+                Kokkos::deep_copy(qs.sfc.t2m, echo::Real(285.0));
+                echo::da::hydrostatic_rebalance(qg, qr_ref, qs);
+                auto h_pb_q = qr_ref.host_pi_bar();
+                auto h_tb_q = qr_ref.host_theta_bar();
+                auto h_zs_q = qg.host_z_s();
+                const double pis_q = static_cast<double>(h_pb_q(0, qcfg.ng + 8, qcfg.ng + 8)) +
+                                     (double(echo::phys::g) / double(echo::phys::cp) /
+                                      static_cast<double>(h_tb_q(0, qcfg.ng + 8, qcfg.ng + 8))) *
+                                     static_cast<double>(h_zs_q(0, qcfg.ng + 8, qcfg.ng + 8));
+                const double p_bg_q = double(echo::phys::p0) *
+                                      std::pow(pis_q, double(echo::phys::cp) / double(echo::phys::Rd));
+
+                // 3 normal Psfc buddies + 1 stuck barometer (+1600 Pa ~ 4.5 sigma -> REJECTED)
+                // + 4 corroborated -15.43 K (~6.0 sigma) T2m front stations (-> ALL 4 RESCUED) + 1 Ceil (skipped)
+                std::vector<echo::da::Observation> qc_obs = {
+                    {static_cast<echo::Real>(6.5 * qcfg.dx), static_cast<echo::Real>(8.5 * qcfg.dy), echo::Real(0.0),
+                     static_cast<echo::Real>(p_bg_q), echo::Real(60.0), echo::Real(1.0), static_cast<int>(echo::da::ObsType::Psfc), echo::Real(0.0)},
+                    {static_cast<echo::Real>(7.5 * qcfg.dx), static_cast<echo::Real>(7.5 * qcfg.dy), echo::Real(0.0),
+                     static_cast<echo::Real>(p_bg_q), echo::Real(60.0), echo::Real(1.0), static_cast<int>(echo::da::ObsType::Psfc), echo::Real(0.0)},
+                    {static_cast<echo::Real>(9.5 * qcfg.dx), static_cast<echo::Real>(8.5 * qcfg.dy), echo::Real(0.0),
+                     static_cast<echo::Real>(p_bg_q), echo::Real(60.0), echo::Real(1.0), static_cast<int>(echo::da::ObsType::Psfc), echo::Real(0.0)},
+                    {static_cast<echo::Real>(8.5 * qcfg.dx), static_cast<echo::Real>(8.5 * qcfg.dy), echo::Real(0.0),
+                     static_cast<echo::Real>(p_bg_q + 1600.0), echo::Real(60.0), echo::Real(1.0), static_cast<int>(echo::da::ObsType::Psfc), echo::Real(0.0)},
+                    {static_cast<echo::Real>(6.5 * qcfg.dx), static_cast<echo::Real>(6.5 * qcfg.dy), echo::Real(2.0),
+                     echo::Real(269.57), echo::Real(0.6), echo::Real(1.0), static_cast<int>(echo::da::ObsType::T2m), echo::Real(0.0)},
+                    {static_cast<echo::Real>(7.5 * qcfg.dx), static_cast<echo::Real>(6.5 * qcfg.dy), echo::Real(2.0),
+                     echo::Real(269.57), echo::Real(0.6), echo::Real(1.0), static_cast<int>(echo::da::ObsType::T2m), echo::Real(0.0)},
+                    {static_cast<echo::Real>(8.5 * qcfg.dx), static_cast<echo::Real>(6.5 * qcfg.dy), echo::Real(2.0),
+                     echo::Real(269.57), echo::Real(0.6), echo::Real(1.0), static_cast<int>(echo::da::ObsType::T2m), echo::Real(0.0)},
+                    {static_cast<echo::Real>(9.5 * qcfg.dx), static_cast<echo::Real>(6.5 * qcfg.dy), echo::Real(2.0),
+                     echo::Real(269.57), echo::Real(0.6), echo::Real(1.0), static_cast<int>(echo::da::ObsType::T2m), echo::Real(0.0)},
+                    {static_cast<echo::Real>(8.5 * qcfg.dx), static_cast<echo::Real>(8.5 * qcfg.dy), echo::Real(2.0),
+                     echo::Real(800.0), echo::Real(50.0), echo::Real(1.0), static_cast<int>(echo::da::ObsType::Ceil), echo::Real(0.0)},
+                };
+                // Direct Huber weight check via shared apply_buddy_and_huber_qc
+                std::vector<double> bg_v = {p_bg_q, p_bg_q, p_bg_q, p_bg_q, 285.0, 285.0, 285.0, 285.0, 0.0};
+                std::vector<double> sb_v = {350.0, 350.0, 350.0, 350.0, 2.5, 2.5, 2.5, 2.5, 1.0};
+                std::vector<uint8_t> q_ok(qc_obs.size(), 1);
+                std::vector<double> h_wt(qc_obs.size(), 1.0);
+                echo::da::apply_buddy_and_huber_qc(qc_obs, bg_v, sb_v, qg, qs.sfc.land_mask, q_ok, h_wt);
+                const double z_front = (285.0 - static_cast<double>(echo::Real(269.57))) / std::sqrt(2.5 * 2.5 + 0.6 * 0.6);
+                const double wh_exp = 2.5 / z_front;
+
+                echo::io::Balanced3DVarStats qst{};
+                echo::io::apply_balanced_3dvar_deterministic(qg, qr_ref, qc_obs, qs, nullptr, {}, &qst);
+                std::cout << "  [13D-2] Buddy+Huber 3D-Var: psfc_used=" << qst.n_psfc_used
+                          << "/4 (stuck rej=" << qst.n_obs_rejected << "), sfc_rescued=" << qst.n_sfc_used
+                          << "/4, w_H=" << std::setprecision(4) << h_wt[4] << " (exp " << wh_exp << ")\n";
+                check(q_ok[3] == 0 && q_ok[4] == 1 && std::abs(h_wt[4] - wh_exp) < 1.0e-5 &&
+                          qst.n_psfc_used == 3 && qst.n_sfc_used == 4 && qst.n_obs_rejected == 1,
+                      "Tier-1 (13D-2): Buddy+Huber QC rejects stuck barometer & rescues 6-sigma corroborated front in 3D-Var");
+
+                // [13D-3] CaLDAS dRH2 -> q_soil & multi-layer T_soil feedback
+                echo::State cs2(qcfg);
+                cs2.init_moisture_from_ref(qr_ref);
+                Kokkos::deep_copy(cs2.qc, echo::Real(0.0));
+                Kokkos::deep_copy(cs2.qi, echo::Real(0.0));
+                Kokkos::deep_copy(cs2.sfc.land_mask, echo::Real(1.0));
+                Kokkos::deep_copy(cs2.sfc.snow_swe, echo::Real(0.0));
+                Kokkos::deep_copy(cs2.sfc.sw_down, echo::Real(500.0));
+                Kokkos::deep_copy(cs2.sfc.t2m, echo::Real(295.0));
+                Kokkos::deep_copy(cs2.sfc.u10m, echo::Real(2.0));
+                Kokkos::deep_copy(cs2.sfc.v10m, echo::Real(0.0));
+                Kokkos::deep_copy(cs2.sfc.t_soil, echo::Real(295.0));
+                Kokkos::deep_copy(cs2.sfc.t_skin, echo::Real(295.0));
+                Kokkos::deep_copy(cs2.sfc.q_soil, echo::Real(0.22));
+                const double pi0_cal = static_cast<double>(h_pb_q(0, qcfg.ng + 4, qcfg.ng + 4));
+                const double p0_cal  = double(echo::phys::p0) * std::pow(pi0_cal, double(echo::phys::cp) / double(echo::phys::Rd));
+                const double qs_cal  = static_cast<double>(echo::microphysics::qsat_from_es(
+                    echo::microphysics::esat_liquid(echo::Real(295.0)), static_cast<echo::Real>(p0_cal)));
+                const double q2_init = 0.50 * qs_cal;
+                Kokkos::deep_copy(cs2.sfc.q2m, static_cast<echo::Real>(q2_init));
+                // Cell (4,4): hot+dry bias (-3 K, +0.002 -> wets soil); (4,5): exact const-RH; (4,6): night sw_down=0
+                {
+                    auto h_swd = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cs2.sfc.sw_down);
+                    h_swd(0, qcfg.ng + 4, qcfg.ng + 6) = echo::Real(0.0);
+                    Kokkos::deep_copy(cs2.sfc.sw_down, h_swd);
+                }
+                echo::View3D<echo::Real> d_t2("t13d.dt2", 1, qcfg.ny, qcfg.nx);
+                echo::View3D<echo::Real> d_q2("t13d.dq2", 1, qcfg.ny, qcfg.nx);
+                Kokkos::deep_copy(d_t2, echo::Real(0.0));
+                Kokkos::deep_copy(d_q2, echo::Real(0.0));
+                {
+                    auto ht = Kokkos::create_mirror_view(d_t2);
+                    auto hq = Kokkos::create_mirror_view(d_q2);
+                    ht(0, 4, 4) = echo::Real(-3.0);
+                    hq(0, 4, 4) = echo::Real(0.002);
+                    const double dt_crh = 2.0;
+                    const double dq_crh = 0.50 * qs_cal * (double(echo::phys::Lv) / (double(echo::phys::Rv) * 295.0 * 295.0)) * dt_crh;
+                    ht(0, 4, 5) = static_cast<echo::Real>(dt_crh);
+                    hq(0, 4, 5) = static_cast<echo::Real>(dq_crh);
+                    ht(0, 4, 6) = echo::Real(-3.0);
+                    hq(0, 4, 6) = echo::Real(0.002);
+                    Kokkos::deep_copy(d_t2, ht);
+                    Kokkos::deep_copy(d_q2, hq);
+                }
+                auto cal_st = echo::io::apply_caldas_soil_moisture_feedback(qg, qr_ref, d_t2, d_q2, cs2);
+                auto h_qs_a = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cs2.sfc.q_soil);
+                auto h_ts_a = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cs2.sfc.t_soil);
+                const double q0_base = static_cast<double>(echo::Real(0.22));
+                const double dw_wet  = static_cast<double>(h_qs_a(0, 0, qcfg.ng + 4, qcfg.ng + 4)) - q0_base;
+                const double dw_wet1 = static_cast<double>(h_qs_a(0, 1, qcfg.ng + 4, qcfg.ng + 4)) - q0_base;
+                const double dw_crh  = std::abs(static_cast<double>(h_qs_a(0, 0, qcfg.ng + 4, qcfg.ng + 5)) - q0_base);
+                const double dw_ngt  = std::abs(static_cast<double>(h_qs_a(0, 0, qcfg.ng + 4, qcfg.ng + 6)) - q0_base);
+                const double dt_l2   = static_cast<double>(h_ts_a(0, 2, qcfg.ng + 4, qcfg.ng + 4)) - 295.0;
+                std::cout << "  [13D-3] CaLDAS Soil DA: cols=" << cal_st.n_soil_cols
+                          << ", dw_wet=" << std::setprecision(5) << dw_wet
+                          << " (L1/L0=" << (dw_wet > 0 ? dw_wet1 / dw_wet : 0.0)
+                          << "), dw_constRH=" << std::scientific << std::setprecision(2) << dw_crh
+                          << ", dw_night=" << dw_ngt << std::fixed << std::setprecision(3)
+                          << ", dT_soil2=" << dt_l2 << " K\n";
+                check(dw_wet > 0.005 && dw_wet <= 0.025 + 1.0e-6 &&
+                          std::abs(dw_wet1 / dw_wet - 0.70) < 1.0e-3 &&
+                          dw_crh < 1.0e-6 && dw_ngt == 0.0 && std::abs(dt_l2 - (-0.45)) < 1.0e-3,
+                      "Tier-1 (13D-3): CaLDAS wets on hot+dry, ignores const-RH & night/snow, & updates 3 soil layers");
+
+                // [13D-4] Lean HRRR Cloud Analysis (wide 25 km spacing so all 4 columns are >150 km apart!)
+                echo::GridConfig clcfg = qcfg;
+                clcfg.dx = 25000.0; clcfg.dy = 25000.0;
+                echo::Grid clg(clcfg);
+                echo::ReferenceState clr(clg);
+                clr.init_constant_N(clg, 285.0, 0.01);
+                echo::State cls(clcfg);
+                cls.init_moisture_from_ref(clr);
+                auto h_pb_cl = clr.host_pi_bar();
+                auto h_tb_cl = clr.host_theta_bar();
+                Kokkos::deep_copy(cls.qc, echo::Real(0.0));
+                Kokkos::deep_copy(cls.qi, echo::Real(0.0));
+                Kokkos::deep_copy(cls.sfc.t_skin, echo::Real(285.0));
+                Kokkos::deep_copy(cls.sfc.pblh, echo::Real(1400.0));
+                // Col (j=2, i=2): false low cloud (k=0) UNDER cold cirrus (k=7), BT=T(k=7) + METAR ClrSky
+                // Col (j=2, i=13): winter snow inversion (T_skin=260 K < T_low), BT=260 K -> MUST PROTECT low cloud!
+                // Col (j=13, i=2): radar echo mask=1, BT=290 K + ClrSky -> MUST PROTECT!
+                // Col (j=13, i=13): dry clear model + METAR Ceil=800 m -> MUST BUILD stratus at qv >= 1.00*qsat (TRAP-DA-3)!
+                const float bt_cirrus = static_cast<float>(h_tb_cl(7, clcfg.ng + 2, clcfg.ng + 2) *
+                                                           h_pb_cl(7, clcfg.ng + 2, clcfg.ng + 2));
+                {
+                    auto h_qc = Kokkos::create_mirror_view(cls.qc);
+                    auto h_qi = Kokkos::create_mirror_view(cls.qi);
+                    auto h_qv = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cls.qv);
+                    auto h_ts = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cls.sfc.t_skin);
+                    h_qc(0, 0, clcfg.ng + 2,  clcfg.ng + 2)  = echo::Real(3.0e-4);  // False low stratus
+                    h_qi(0, 7, clcfg.ng + 2,  clcfg.ng + 2)  = echo::Real(2.0e-4);  // Real high cirrus
+                    h_qc(0, 0, clcfg.ng + 2,  clcfg.ng + 13) = echo::Real(3.0e-4);  // Protected winter inversion cloud
+                    h_ts(0,    clcfg.ng + 2,  clcfg.ng + 13) = echo::Real(260.0);   // Cold snow surface
+                    h_qc(0, 0, clcfg.ng + 13, clcfg.ng + 2)  = echo::Real(3.0e-4);  // Protected radar echo
+                    for (int k = 0; k < clcfg.nz; ++k) h_qv(0, k, clcfg.ng + 13, clcfg.ng + 13) = echo::Real(0.002);
+                    Kokkos::deep_copy(cls.qc, h_qc);
+                    Kokkos::deep_copy(cls.qi, h_qi);
+                    Kokkos::deep_copy(cls.qv, h_qv);
+                    Kokkos::deep_copy(cls.sfc.t_skin, h_ts);
+                }
+                echo::View2D<float> gbt("t13d.gbt", clcfg.ny, clcfg.nx);
+                echo::View2D<uint8_t> emk("t13d.emk", clcfg.ny, clcfg.nx);
+                Kokkos::deep_copy(gbt, -9999.0f);
+                Kokkos::deep_copy(emk, uint8_t(0));
+                {
+                    auto h_g = Kokkos::create_mirror_view(gbt);
+                    auto h_e = Kokkos::create_mirror_view(emk);
+                    h_g(2, 2)  = bt_cirrus;  // Cold cirrus top BT
+                    h_g(2, 13) = 260.0f;     // Winter snow inversion BT
+                    h_g(13, 2) = 290.0f;     // Warm BT over radar echo
+                    h_e(13, 2) = uint8_t(1);
+                    Kokkos::deep_copy(gbt, h_g);
+                    Kokkos::deep_copy(emk, h_e);
+                }
+                std::vector<echo::da::Observation> cld_obs = {
+                    {static_cast<echo::Real>(2.5 * clcfg.dx), static_cast<echo::Real>(2.5 * clcfg.dy), echo::Real(2.0),
+                     echo::Real(1.0), echo::Real(0.1), echo::Real(1.0), static_cast<int>(echo::da::ObsType::ClrSky), echo::Real(0.0)},
+                    {static_cast<echo::Real>(2.5 * clcfg.dx), static_cast<echo::Real>(13.5 * clcfg.dy), echo::Real(2.0),
+                     echo::Real(1.0), echo::Real(0.1), echo::Real(1.0), static_cast<int>(echo::da::ObsType::ClrSky), echo::Real(0.0)},
+                    {static_cast<echo::Real>(13.5 * clcfg.dx), static_cast<echo::Real>(13.5 * clcfg.dy), echo::Real(2.0),
+                     echo::Real(800.0), echo::Real(50.0), echo::Real(1.0), static_cast<int>(echo::da::ObsType::Ceil), echo::Real(0.0)},
+                };
+                auto cl_st = echo::io::apply_hrrr_cloud_analysis(clg, clr, cls, gbt, emk, cld_obs);
+                auto h_qc_c = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cls.qc);
+                auto h_qi_c = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cls.qi);
+                auto h_qv_c = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cls.qv);
+                const double low_clr_qc = static_cast<double>(h_qc_c(0, 0, clcfg.ng + 2,  clcfg.ng + 2));
+                const double cir_keep_qi = static_cast<double>(h_qi_c(0, 7, clcfg.ng + 2,  clcfg.ng + 2));
+                const double inv_keep_qc = static_cast<double>(h_qc_c(0, 0, clcfg.ng + 2,  clcfg.ng + 13));
+                const double rad_keep_qc = static_cast<double>(h_qc_c(0, 0, clcfg.ng + 13, clcfg.ng + 2));
+                double built_qc = 0.0, built_rh = 0.0;
+                for (int k = 0; k < clcfg.nz; ++k) {
+                    const double qck = static_cast<double>(h_qc_c(0, k, clcfg.ng + 13, clcfg.ng + 13));
+                    if (qck > built_qc) {
+                        built_qc = qck;
+                        const double pik = static_cast<double>(h_pb_cl(k, clcfg.ng + 13, clcfg.ng + 13));
+                        const double Tk  = static_cast<double>(h_tb_cl(k, clcfg.ng + 13, clcfg.ng + 13)) * pik;
+                        const double pk  = double(echo::phys::p0) * std::pow(pik, double(echo::phys::cp) / double(echo::phys::Rd));
+                        const double qsk = static_cast<double>(echo::microphysics::qsat_from_es(
+                            echo::microphysics::esat_liquid(static_cast<echo::Real>(Tk)), static_cast<echo::Real>(pk)));
+                        built_rh = static_cast<double>(h_qv_c(0, k, clcfg.ng + 13, clcfg.ng + 13)) / std::max(1.0e-8, qsk);
+                    }
+                }
+                std::cout << "  [13D-4] HRRR Cloud DA: metar_clr=" << cl_st.n_metar_cleared_cols
+                          << ", built=" << cl_st.n_stratus_built_cols
+                          << " | low_under_cirrus_qc=" << low_clr_qc << ", cirrus_qi=" << cir_keep_qi
+                          << ", inv_qc=" << inv_keep_qc << ", rad_qc=" << rad_keep_qc
+                          << ", built(qc=" << built_qc << ", RH=" << std::setprecision(4) << built_rh << ")\n";
+                check(low_clr_qc == 0.0 && cir_keep_qi > 1.0e-4 && inv_keep_qc > 1.0e-4 &&
+                          rad_keep_qc > 1.0e-4 && built_qc >= 1.4e-4 && built_rh >= 0.999,
+                      "Tier-1 (13D-4): HRRR Cloud Analysis clears low stratus under cirrus, guards inversion/echo, & builds stratus at 1.00*qsat");
+
+                // [13D-5] Innovation-Gated Dual-Phase LH-IAU + Houze + ICON-D2 Clear-Air + Moving-Storm
+                echo::GridConfig hcfg;
+                hcfg.nx = 8; hcfg.ny = 8; hcfg.nz = 16; hcfg.n_ens = 1;
+                hcfg.dx = 2000.0; hcfg.dy = 2000.0; hcfg.z_top = 12000.0;
+                hcfg.bc_x = echo::BoundaryType::Open; hcfg.bc_y = echo::BoundaryType::Open;
+                echo::Grid hg(hcfg);
+                echo::ReferenceState hr(hg);
+                hr.init_constant_N(hg, 292.0, 0.01);
+                echo::State hs(hcfg);
+                hs.init_moisture_from_ref(hr);
+                auto h_zs_h = hg.host_z_s();
+                auto h_tb_h = hr.host_theta_bar();
+                auto h_pb_h = hr.host_pi_bar();
+                int k_warm = 2, k_cold = 8;
+                for (int k = 0; k < hcfg.nz; ++k) {
+                    const double z = static_cast<double>(h_zs_h(k, hcfg.ng, hcfg.ng));
+                    const double T = static_cast<double>(h_tb_h(k, hcfg.ng, hcfg.ng) * h_pb_h(k, hcfg.ng, hcfg.ng));
+                    if (z >= 1800.0 && z <= 3500.0 && T > 275.0) k_warm = k;
+                    if (z >= 4500.0 && z <= 7500.0 && T < 268.0) k_cold = k;
+                }
+                const std::string lh_s_nc = "/tmp/echo_t13d_lh_start.nc";
+                const std::string lh_e_nc = "/tmp/echo_t13d_lh_end.nc";
+                auto write_lh_nc = [&](const std::string& path, const std::vector<float>& dbz3d) {
+                    int ncid = -1, dz, dy, dx, vz, vlat, vlon, vdbz;
+                    nc_create(path.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid);
+                    nc_def_dim(ncid, "z", hcfg.nz, &dz);
+                    nc_def_dim(ncid, "y", hcfg.ny, &dy);
+                    nc_def_dim(ncid, "x", hcfg.nx, &dx);
+                    int d2[2] = {dy, dx}, d3[3] = {dz, dy, dx};
+                    nc_def_var(ncid, "z", NC_FLOAT, 1, &dz, &vz);
+                    nc_def_var(ncid, "lat", NC_FLOAT, 2, d2, &vlat);
+                    nc_def_var(ncid, "lon", NC_FLOAT, 2, d2, &vlon);
+                    nc_def_var(ncid, "reflectivity", NC_FLOAT, 3, d3, &vdbz);
+                    nc_enddef(ncid);
+                    std::vector<float> zv(hcfg.nz), lat2(hcfg.ny * hcfg.nx), lon2(hcfg.ny * hcfg.nx);
+                    for (int k = 0; k < hcfg.nz; ++k) zv[k] = static_cast<float>(h_zs_h(k, hcfg.ng, hcfg.ng));
+                    for (int j = 0; j < hcfg.ny; ++j)
+                        for (int i = 0; i < hcfg.nx; ++i) {
+                            double lt = 0.0, ln = 0.0, m_dum = 0.0, f_dum = 0.0;
+                            hg.proj.xy_to_latlon((i + 0.5 - 0.5 * hcfg.nx) * hcfg.dx,
+                                                 (j + 0.5 - 0.5 * hcfg.ny) * hcfg.dy, lt, ln, m_dum, f_dum);
+                            lat2[j * hcfg.nx + i] = static_cast<float>(lt);
+                            lon2[j * hcfg.nx + i] = static_cast<float>(ln);
+                        }
+                    nc_put_var_float(ncid, vz, zv.data());
+                    nc_put_var_float(ncid, vlat, lat2.data());
+                    nc_put_var_float(ncid, vlon, lon2.data());
+                    nc_put_var_float(ncid, vdbz, dbz3d.data());
+                    nc_close(ncid);
+                };
+                std::vector<float> dbz_s(hcfg.nz * hcfg.ny * hcfg.nx, -9999.0f);
+                std::vector<float> dbz_e(hcfg.nz * hcfg.ny * hcfg.nx, -9999.0f);
+                auto idx3 = [&](int k, int j, int i) { return (k * hcfg.ny + j) * hcfg.nx + i; };
+                // (2,2): 45 dBZ obs over existing >=48 dBZ model rain -> 0 double-heating!
+                dbz_s[idx3(k_cold, 2, 2)] = 45.0f; dbz_e[idx3(k_cold, 2, 2)] = 45.0f;
+                // (2,4): Houze stratiform 30 dBZ at BOTH k_warm (T>275K -> 0) and k_cold (T<268K -> >0)
+                dbz_s[idx3(k_warm, 2, 4)] = 30.0f; dbz_e[idx3(k_warm, 2, 4)] = 30.0f;
+                dbz_s[idx3(k_cold, 2, 4)] = 30.0f; dbz_e[idx3(k_cold, 2, 4)] = 30.0f;
+                // (4,2): ICON-D2 clear air (0 dBZ obs over false >=35 dBZ model storm at k_cold) -> dries qv, dth==0!
+                dbz_s[idx3(k_cold, 4, 2)] = 0.0f;  dbz_e[idx3(k_cold, 4, 2)] = 0.0f;
+                // (4,5): Moving storm (only in end file!) -> heats at t=0.8*dur!
+                dbz_e[idx3(k_cold, 4, 5)] = 48.0f;
+                write_lh_nc(lh_s_nc, dbz_s);
+                write_lh_nc(lh_e_nc, dbz_e);
+
+                // Seed model >=48 dBZ rain at (k_cold,2,2) and false >=35 dBZ storm at (k_cold,4,2) with saturated qv
+                {
+                    auto h_qr = Kokkos::create_mirror_view(hs.qr);
+                    auto h_nr = Kokkos::create_mirror_view(hs.nr);
+                    auto h_qv = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, hs.qv);
+                    h_qr(0, k_cold, hcfg.ng + 2, hcfg.ng + 2) = echo::Real(4.0e-3);
+                    h_nr(0, k_cold, hcfg.ng + 2, hcfg.ng + 2) = echo::Real(2.0e3);
+                    h_qr(0, k_cold, hcfg.ng + 4, hcfg.ng + 2) = echo::Real(1.5e-3);
+                    h_nr(0, k_cold, hcfg.ng + 4, hcfg.ng + 2) = echo::Real(1.5e3);
+                    const double pik = static_cast<double>(h_pb_h(k_cold, hcfg.ng + 4, hcfg.ng + 2));
+                    const double Tk  = static_cast<double>(h_tb_h(k_cold, hcfg.ng + 4, hcfg.ng + 2)) * pik;
+                    const double pk  = double(echo::phys::p0) * std::pow(pik, double(echo::phys::cp) / double(echo::phys::Rd));
+                    const double qsk = static_cast<double>(echo::microphysics::qsat_from_es(
+                        echo::microphysics::esat_liquid(static_cast<echo::Real>(Tk)), static_cast<echo::Real>(pk)));
+                    h_qv(0, k_cold, hcfg.ng + 4, hcfg.ng + 2) = static_cast<echo::Real>(0.98 * qsk);
+                    Kokkos::deep_copy(hs.qr, h_qr);
+                    Kokkos::deep_copy(hs.nr, h_nr);
+                    Kokkos::deep_copy(hs.qv, h_qv);
+                }
+                const double qv_pre_val = static_cast<double>(
+                    Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, hs.qv)(0, k_cold, hcfg.ng + 4, hcfg.ng + 2));
+                echo::io::RadarLatentHeatingIAU lh_t1;
+                echo::io::LatentHeatingIAUConfig lhc1;
+                lhc1.duration_s = 900.0;
+                check(lh_t1.init(lh_s_nc, hg, lhc1) && lh_t1.set_end_reflectivity(lh_e_nc, hg),
+                      "Tier-1 (13D-5): LH-IAU init + set_end_reflectivity succeeded");
+                lh_t1.apply_step(720.0, 60.0, hg, hr, hs);  // t = 0.8 * 900 s
+                auto h_th_lh = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, hs.theta_p);
+                auto h_qv_lh = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, hs.qv);
+                const double dth_exist = static_cast<double>(h_th_lh(0, k_cold, hcfg.ng + 2, hcfg.ng + 2));
+                const double dth_stw   = static_cast<double>(h_th_lh(0, k_warm, hcfg.ng + 2, hcfg.ng + 4));
+                const double dth_stc   = static_cast<double>(h_th_lh(0, k_cold, hcfg.ng + 2, hcfg.ng + 4));
+                const double dth_clr   = static_cast<double>(h_th_lh(0, k_cold, hcfg.ng + 4, hcfg.ng + 2));
+                const double dqv_clr   = static_cast<double>(h_qv_lh(0, k_cold, hcfg.ng + 4, hcfg.ng + 2)) - qv_pre_val;
+                const double dth_mov   = static_cast<double>(h_th_lh(0, k_cold, hcfg.ng + 4, hcfg.ng + 5));
+                std::cout << "  [13D-5] Innovation-Gated LH-IAU: exist48dBZ=" << dth_exist
+                          << ", strat(warm/cold)=" << dth_stw << "/" << dth_stc
+                          << ", clr(dth/dqv)=" << dth_clr << "/" << std::scientific << std::setprecision(2) << dqv_clr
+                          << std::fixed << std::setprecision(4) << ", mov_end=" << dth_mov << "\n";
+                check(dth_exist == 0.0 && dth_stw == 0.0 && dth_stc > 0.005 &&
+                          dth_clr == 0.0 && dqv_clr < -1.0e-5 && dth_mov > 0.01,
+                      "Tier-1 (13D-5): LH-IAU innovation gate, Houze stratiform 0C, ICON-D2 clear-air drying, & moving-storm target exact");
+                std::remove(lh_s_nc.c_str());
+                std::remove(lh_e_nc.c_str());
+
+                // [13D-6] Box-Averaged Radar Superobs (linear Ze, sigma_box inflation, 0 dBZ clear-air)
+                const std::string box_nc = "/tmp/echo_t13d_box_rad.nc";
+                {
+                    int ncid = -1, dz, dy, dx, vz, vlat, vlon, vdbz, vsup;
+                    nc_create(box_nc.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid);
+                    nc_def_dim(ncid, "z", hcfg.nz, &dz);
+                    nc_def_dim(ncid, "y", hcfg.ny, &dy);
+                    nc_def_dim(ncid, "x", hcfg.nx, &dx);
+                    int d2[2] = {dy, dx}, d3[3] = {dz, dy, dx};
+                    nc_def_var(ncid, "z", NC_FLOAT, 1, &dz, &vz);
+                    nc_def_var(ncid, "lat", NC_FLOAT, 2, d2, &vlat);
+                    nc_def_var(ncid, "lon", NC_FLOAT, 2, d2, &vlon);
+                    nc_def_var(ncid, "reflectivity", NC_FLOAT, 3, d3, &vdbz);
+                    nc_def_var(ncid, "support_class", NC_FLOAT, 3, d3, &vsup);
+                    nc_enddef(ncid);
+                    std::vector<float> zv(hcfg.nz), lat2(hcfg.ny * hcfg.nx), lon2(hcfg.ny * hcfg.nx);
+                    for (int k = 0; k < hcfg.nz; ++k) zv[k] = static_cast<float>(h_zs_h(k, hcfg.ng, hcfg.ng));
+                    for (int j = 0; j < hcfg.ny; ++j)
+                        for (int i = 0; i < hcfg.nx; ++i) {
+                            double lt = 0.0, ln = 0.0, m_dum = 0.0, f_dum = 0.0;
+                            hg.proj.xy_to_latlon((i + 0.5 - 0.5 * hcfg.nx) * hcfg.dx,
+                                                 (j + 0.5 - 0.5 * hcfg.ny) * hcfg.dy, lt, ln, m_dum, f_dum);
+                            lat2[j * hcfg.nx + i] = static_cast<float>(lt);
+                            lon2[j * hcfg.nx + i] = static_cast<float>(ln);
+                        }
+                    std::vector<float> dbz_b(hcfg.nz * hcfg.ny * hcfg.nx, -9999.0f);
+                    std::vector<float> sup_b(hcfg.nz * hcfg.ny * hcfg.nx, 0.0f);
+                    // 2x2 box (j=0..1, i=0..1, k=2): (20, 20, 20, 50) dBZ -> linear Ze avg = 43.99 dBZ!
+                    dbz_b[idx3(2, 0, 0)] = 20.0f; dbz_b[idx3(2, 0, 1)] = 20.0f;
+                    dbz_b[idx3(2, 1, 0)] = 20.0f; dbz_b[idx3(2, 1, 1)] = 50.0f;
+                    sup_b[idx3(2, 0, 0)] = 2.0f;  sup_b[idx3(2, 0, 1)] = 2.0f;
+                    sup_b[idx3(2, 1, 0)] = 2.0f;  sup_b[idx3(2, 1, 1)] = 2.0f;
+                    // Confirmed clear-air box (j=4..5, i=4..5, k=2): -10 dBZ, support=1 -> emits 0 dBZ clear-air superob!
+                    for (int jj = 4; jj <= 5; ++jj)
+                        for (int ii = 4; ii <= 5; ++ii) {
+                            dbz_b[idx3(2, jj, ii)] = -10.0f;
+                            sup_b[idx3(2, jj, ii)] = 1.0f;
+                        }
+                    nc_put_var_float(ncid, vz, zv.data());
+                    nc_put_var_float(ncid, vlat, lat2.data());
+                    nc_put_var_float(ncid, vlon, lon2.data());
+                    nc_put_var_float(ncid, vdbz, dbz_b.data());
+                    nc_put_var_float(ncid, vsup, sup_b.data());
+                    nc_close(ncid);
+                }
+                echo::io::FusedRadarConfig brcfg;
+                brcfg.horiz_stride = 2;
+                brcfg.vert_stride = 2;
+                brcfg.assimilate_uv = false;
+                brcfg.assimilate_w = false;
+                brcfg.assimilate_dbz = true;
+                brcfg.assimilate_clear_air_dbz = true;
+                brcfg.clear_air_dbz_stride = 4;
+                std::vector<echo::da::Observation> box_obs;
+                check(echo::io::load_fused_radar_obs(box_nc, hg, brcfg, box_obs),
+                      "Tier-1 (13D-6): load_fused_radar_obs succeeded on box-average test");
+                double got_echo_dbz = -1.0, got_echo_sig = 0.0;
+                int n_clr_dbz = 0;
+                double got_clr_sig = 0.0;
+                for (const auto& o : box_obs) {
+                    if (o.type != static_cast<int>(echo::da::ObsType::RadarDBZ)) continue;
+                    if (o.value > echo::Real(30.0)) { got_echo_dbz = o.value; got_echo_sig = o.error_std; }
+                    else if (std::abs(static_cast<double>(o.value)) < 1.0e-3) { ++n_clr_dbz; got_clr_sig = o.error_std; }
+                }
+                const double exp_lin_dbz = 10.0 * std::log10((3.0 * 100.0 + 100000.0) / 4.0);
+                std::cout << "  [13D-6] Box-Averaged Superobs: linear_Ze=" << std::setprecision(2)
+                          << got_echo_dbz << " dBZ (exp " << exp_lin_dbz << "), sig_eff=" << got_echo_sig
+                          << " (> " << brcfg.sigma_dbz << "), clear_air_0dBZ=" << n_clr_dbz
+                          << " (sig=" << got_clr_sig << ")\n";
+                check(std::abs(got_echo_dbz - exp_lin_dbz) < 0.05 &&
+                          got_echo_sig > brcfg.sigma_dbz + 5.0 &&
+                          n_clr_dbz >= 1 && std::abs(got_clr_sig - 8.0) < 0.05,
+                      "Tier-1 (13D-6): linear-Ze box average, intra-box sigma inflation, & 0 dBZ clear-air superob exact");
+                std::remove(box_nc.c_str());
             }
         }
 

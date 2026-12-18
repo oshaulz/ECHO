@@ -547,6 +547,7 @@ def fetch_us_metar_obs(
     window_min: int = 35,
     timeout: int = 15,
     existing_coords: list[tuple[float, float]] | None = None,
+    include_cloud_obs: bool = False,
 ) -> list[dict[str, Any]]:
     """Fetch QA-filtered US/CA ASOS/AWOS METAR surface obs via NOAA AviationWeather.gov public JSON API.
 
@@ -763,6 +764,9 @@ def fetch_us_metar_obs(
                 r_added["ceil_m"] = sky_info["ceil_m"]
 
     cleaned, _ = qc_surface_obs_rows(rows)
+    if include_cloud_obs:
+        cloud_items = [item for _, item in best.values()]
+        cleaned.extend(build_cloud_obs_rows(cloud_items, bbox, cycle_utc=target_utc, max_age_s=float(window_min) * 60.0))
     return cleaned
 
 
@@ -1468,6 +1472,139 @@ def extract_clear_sky_ceilometer_obs(
     return out
 
 
+def build_cloud_obs_rows(
+    raw_items: list[dict[str, Any]],
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime | None = None,
+    max_age_s: float = 2700.0,
+) -> list[dict[str, Any]]:
+    """Convert METAR/SWOB ceilometer records into standard 10-col echo_obs.csv Ceil / ClrSky rows."""
+    ceil_recs = extract_clear_sky_ceilometer_obs(raw_items, bbox, cycle_utc=cycle_utc, max_age_s=max_age_s)
+    rows: list[dict[str, Any]] = []
+    for c in ceil_recs:
+        if c["is_clear_sky"]:
+            rows.append({
+                "station_id": c["station_id"], "lat": c["lat"], "lon": c["lon"], "z_m": 2.0,
+                "type": "ClrSky", "value": 1.0, "error_std": 0.1, "land_mask": 1.0, "time_s": c["time_s"],
+            })
+        elif c["ceil_m"] is not None:
+            rows.append({
+                "station_id": c["station_id"], "lat": c["lat"], "lon": c["lon"], "z_m": 2.0,
+                "type": "Ceil", "value": float(c["ceil_m"]), "error_std": 150.0,
+                "land_mask": 1.0, "time_s": c["time_s"],
+            })
+    return rows
+
+
+def parse_glm_fed_grid(
+    fed_5m: np.ndarray,
+    z_levels_m: np.ndarray,
+    *,
+    lcl_m: float | np.ndarray = 1500.0,
+    cloud_top_m: float | np.ndarray = 11000.0,
+    min_fed: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Map 5-min GOES-16/18 GLM Flash-Extent Density (FED) to 2D & 3D proxy convective reflectivity [dBZ].
+
+    HRRR v4 / Fierro et al. (2019) formula:
+      Z_GLM(j,i) = clamp(28 + 10*log10(max(0.1, FED_5m)), 28, 52) [dBZ]  for FED_5m >= min_fed
+      Z_3D_GLM(k,j,i) = Z_GLM(j,i) * sin(pi * (z_k - z_base) / (z_top - z_base))^0.7
+    anchored between z_base = max(LCL, 1500 m) and z_top = min(12000 m, cloud_top_m).
+    Cells without lightning or outside (z_base, z_top) are filled with -9999.0.
+    """
+    fed = np.asarray(fed_5m, dtype=np.float32)
+    z1d = np.asarray(z_levels_m, dtype=np.float32).ravel()
+    ny, nx = fed.shape
+    nz = z1d.size
+
+    active = np.isfinite(fed) & (fed >= float(min_fed))
+    z_2d = np.full((ny, nx), -9999.0, dtype=np.float32)
+    if np.any(active):
+        val = 28.0 + 10.0 * np.log10(np.maximum(0.1, fed[active]))
+        z_2d[active] = np.clip(val, 28.0, 52.0).astype(np.float32)
+
+    z_base = np.maximum(np.broadcast_to(np.asarray(lcl_m, dtype=np.float32), (ny, nx)), 1500.0)
+    z_top = np.minimum(
+        12000.0,
+        np.maximum(z_base + 500.0, np.broadcast_to(np.asarray(cloud_top_m, dtype=np.float32), (ny, nx))),
+    )
+    span = np.maximum(500.0, z_top - z_base)
+
+    z_3d = np.full((nz, ny, nx), -9999.0, dtype=np.float32)
+    if np.any(active):
+        for k in range(nz):
+            zk = float(z1d[k])
+            in_col = active & (zk > z_base) & (zk < z_top)
+            if np.any(in_col):
+                frac = (zk - z_base[in_col]) / span[in_col]
+                prof = np.power(np.sin(np.pi * frac), 0.7).astype(np.float32)
+                z_3d[k, in_col] = z_2d[in_col] * prof
+    return z_2d, z_3d
+
+
+def merge_glm_proxy_into_radar_3d(
+    radar_dbz_3d: np.ndarray,
+    z_glm_3d: np.ndarray,
+    *,
+    z_levels_m: np.ndarray | None = None,
+    temp_k_3d: np.ndarray | None = None,
+    lat_2d: np.ndarray | None = None,
+    lon_2d: np.ndarray | None = None,
+    stride: int = 4,
+    time_s: float = 0.0,
+) -> tuple[np.ndarray, list[dict[str, Any]]]:
+    """Merge GOES GLM 3D proxy dBZ into radar 3D dBZ without double-counting covered radar volumes.
+
+    - Strictly fills radar-gap cells (`radar_dbz <= -900` or non-finite) where `z_glm_3d > 0`.
+    - When `temp_k_3d` is supplied, also applies an early-CI `max()` floor strictly in the
+      `-25..-10 C` (`248.15..263.15 K`) mixed-phase charging zone.
+    - Emits thinned (`stride x stride`) radar-gap `RadarDBZ` pseudo-obs (`sigma = 7.5 dBZ`) when
+      `lat_2d`, `lon_2d`, and `z_levels_m` are provided.
+    """
+    rad = np.asarray(radar_dbz_3d, dtype=np.float32)
+    glm = np.asarray(z_glm_3d, dtype=np.float32)
+    if rad.shape != glm.shape:
+        raise ValueError(f"Shape mismatch: radar {rad.shape} vs GLM {glm.shape}")
+
+    merged = rad.copy()
+    no_cov = (~np.isfinite(rad)) | (rad <= -900.0)
+    glm_valid = np.isfinite(glm) & (glm > 0.0)
+    gap_fill = no_cov & glm_valid
+    merged[gap_fill] = glm[gap_fill]
+
+    if temp_k_3d is not None:
+        tk = np.asarray(temp_k_3d, dtype=np.float32)
+        if tk.shape == rad.shape:
+            chg_zone = (~no_cov) & glm_valid & np.isfinite(tk) & (tk >= 248.15) & (tk <= 263.15)
+            merged[chg_zone] = np.maximum(merged[chg_zone], glm[chg_zone])
+
+    pseudo_obs: list[dict[str, Any]] = []
+    if lat_2d is not None and lon_2d is not None and z_levels_m is not None and np.any(gap_fill):
+        nz, ny, nx = rad.shape
+        z1d = np.asarray(z_levels_m, dtype=np.float64).ravel()
+        lat = np.asarray(lat_2d, dtype=np.float64)
+        lon = np.asarray(lon_2d, dtype=np.float64)
+        st = max(1, int(stride))
+        for k in range(nz):
+            zk = float(z1d[k])
+            for j in range(0, ny, st):
+                for i in range(0, nx, st):
+                    if gap_fill[k, j, i] and glm[k, j, i] >= 28.0:
+                        pseudo_obs.append({
+                            "station_id": f"GLM_{j:03d}_{i:03d}",
+                            "lat": float(lat[j, i]),
+                            "lon": float(lon[j, i]),
+                            "z_m": zk,
+                            "type": "RadarDBZ",
+                            "value": float(glm[k, j, i]),
+                            "error_std": 7.5,
+                            "land_mask": 1.0,
+                            "time_s": float(time_s),
+                            "source": "GLM",
+                        })
+    return merged, pseudo_obs
+
+
 def _pressure_hpa_to_msl_m(p_hpa: float) -> float:
     """Convert pressure [hPa] to standard-atmosphere altitude [m MSL] (ICAO troposphere + stratosphere)."""
     p = max(10.0, min(1080.0, float(p_hpa)))
@@ -2162,6 +2299,7 @@ def main() -> int:
     ap.add_argument("--holdout-frac", type=float, default=0.20, help="Station-level blind holdout fraction (default 0.20)")
     ap.add_argument("--seed", type=int, default=42, help="Holdout split PRNG seed")
     ap.add_argument("--no-upper-air", action="store_true", help="Skip upper-air (AMDAR/ACARS/VAD/AMV/RAOB) obs")
+    ap.add_argument("--fetch-cloud-obs", action="store_true", help="Emit METAR Ceil / ClrSky rows for cloud analysis")
     ap.add_argument("--gridded-da-mask", default=None, help="Optional normalized fused_radar.nc to exclude overlapping VAD obs")
     args = ap.parse_args()
 
@@ -2180,7 +2318,7 @@ def main() -> int:
     except Exception as exc:
         print(f"[fetch_obs] Warning: SWOB-ML skipped ({exc})", flush=True)
     for name, fn in (
-        ("US-METAR", lambda: fetch_us_metar_obs(bbox, cycle_utc=cyc, existing_coords=swob_coords)),
+        ("US-METAR", lambda: fetch_us_metar_obs(bbox, cycle_utc=cyc, existing_coords=swob_coords, include_cloud_obs=args.fetch_cloud_obs)),
         ("NDBC", lambda: fetch_ndbc_buoys(bbox, cycle_utc=cyc)),
     ):
         try:

@@ -53,6 +53,9 @@ struct FusedRadarConfig {
     bool assimilate_uv    = true;
     bool assimilate_w     = true;
     bool assimilate_dbz   = true;
+    bool assimilate_clear_air_dbz = true;  // Emit sparse 0 dBZ no-precip superobs in radar-covered clear air
+    int  clear_air_dbz_stride     = 16;    // Clear-air no-precip stride (~32 km on 2 km grid)
+    double sigma_clear_air_dbz    = 8.0;   // Clear-air 0 dBZ observation error [dBZ]
     double nudge_weight   = 0.25;    // Spin-up weight in [0, 1] for apply_fused_radar_nudging
     double clear_air_z_min_m = 600.0; // Min AGL height [m] for confirmed clear-air qv cap
     double clear_air_qv_cap_rh = 0.85; // Max mixed-phase RH in confirmed clear-air columns aloft
@@ -294,6 +297,13 @@ void couple_soil_from_bg_thp0(const Grid& grid,
                               State& state,
                               double weight = 1.0);
 
+// Load 2D GOES-IR brightness temperature [K] and 2D radar-echo protection mask (1 where column-max
+// radar dBZ >= 10 dBZ) onto ECHO interior (ny, nx) for Lean HRRR Cloud Analysis (0 B 3D VRAM).
+bool load_goes_ir_and_echo_mask(const std::string& path,
+                                const Grid& grid,
+                                View2D<float>& goes_ir_bt_out,
+                                View2D<uint8_t>& radar_echo_mask_out);
+
 // Extract LETKF observations (RadarU3D, RadarV3D, W3D, RadarDBZ) from a fused multi-radar CF-1.10 NetCDF-4 file
 // (multi-radar 4D analyses, PyDDA, SAMURAI, FRACTL, etc.) using support_class-aware error scaling.
 bool load_fused_radar_obs(const std::string& path,
@@ -361,6 +371,13 @@ struct LatentHeatingIAUConfig {
     double cool_w_up_zero           = 2.0;    // Exact 0 cooling in updrafts (w >= 2.0 m/s)
     double cool_max_cum_dth_k       = 2.5;    // Cumulative leg cooling cap |Delta theta| <= 2.5 K
     double cool_cum_taper_k         = 0.5;    // Smooth taper width approaching cool_max_cum_dth_k [K]
+    // ICON-D2 clear-air false-storm suppression (strictly aloft >=1500 m, zero PBL cold-pool creation)
+    bool   enable_clear_air_suppress = true;  // Gently dry false aloft storms where radar confirms <5 dBZ
+    double clear_air_obs_max_dbz     = 5.0;   // Confirmed radar clear-air ceiling [dBZ] (> -900)
+    double clear_air_mod_min_dbz     = 25.0;  // False model storm threshold [dBZ]
+    double clear_air_z_min_m         = 1500.0;// Strictly aloft [m AGL]
+    double clear_air_target_rh       = 0.85;  // Target drying RH in false storms
+    double clear_air_tau_s           = 600.0; // Exponential drying timescale [s]
 };
 
 class RadarLatentHeatingIAU {
@@ -373,6 +390,10 @@ public:
               const Grid& grid,
               const LatentHeatingIAUConfig& cfg = LatentHeatingIAUConfig{});
 
+    // Optional end-of-leg 3D radar reflectivity for smooth moving-storm linear interpolation
+    // across a 15-min hand-holding leg (0 B VRAM when not called).
+    bool set_end_reflectivity(const std::string& path, const Grid& grid);
+
     // Apply one guarded LH-IAU step at [sim_time_s, sim_time_s + dt] right before dycore.step().
     // Returns true if heating was active on this step (caller should invalidate dycore halos).
     // Leaves Gale3DDycore::rho_dry_ and momentum/pressure fields untouched and never increases RH.
@@ -383,6 +404,7 @@ public:
                     State& state);
 
     bool is_active() const { return active_; }
+    bool has_end_reflectivity() const { return d_dbz_end_.size() > 0; }
     double duration_s() const { return cfg_.duration_s; }
     int num_echo_cells() const { return n_echo_cells_; }
     const View3D<float>& dbz_view() const { return d_dbz_; }
@@ -392,8 +414,9 @@ private:
     bool active_ = false;
     int n_echo_cells_ = 0;
     LatentHeatingIAUConfig cfg_{};
-    View3D<float> d_dbz_;     // (nz, ny, nx) interior binned radar dBZ (-9999.0f = no coverage)
-    View4D<float> d_cum_dth_; // (n_ens, nz, ny, nx) cumulative leg theta_p warming [K]
+    View3D<float> d_dbz_;     // (nz, ny, nx) start-of-leg binned radar dBZ (-9999.0f = no coverage)
+    View3D<float> d_dbz_end_; // Optional (nz, ny, nx) end-of-leg binned radar dBZ (0 B when unset)
+    View4D<float> d_cum_dth_; // (n_ens, nz, ny, nx) cumulative leg theta_p warming/cooling [K]
 };
 
 // Runtime options for CF-1.10 ForecastWriter (compression, Lustre sync cadence, async queue depth)

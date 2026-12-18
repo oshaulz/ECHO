@@ -10,6 +10,7 @@
 #include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
 #include "ensemble/stochastic.hpp"
+#include "io/cloud_soil_da.hpp"
 #include "io/real_case_io.hpp"
 #include "io/snapshot_writer.hpp"
 #include "physics/surface/surface_layer.hpp"
@@ -123,6 +124,74 @@ void stash_iau_bg(const echo::State& state, echo::da::IAUIncrement& iau_inc) {
     Kokkos::deep_copy(iau_inc.dqv, state.qv);
 }
 
+struct Tier1CLIOptions {
+    std::string lh_iau_radar_path;
+    std::string lh_iau_radar_end_path;
+    double      lh_iau_minutes        = -1.0;
+    std::string obs_4d_path;
+    bool        force_det_3dvar       = false;
+    double      ls_blend_alpha        = 0.0;
+    bool        enable_caldas_soil_da = false;
+    bool        enable_cloud_analysis = false;
+};
+
+bool has_cloud_obs(const std::vector<echo::da::Observation>& obs) {
+    for (const auto& o : obs) {
+        const auto tp = static_cast<echo::da::ObsType>(o.type);
+        if (tp == echo::da::ObsType::Ceil || tp == echo::da::ObsType::ClrSky) return true;
+    }
+    return false;
+}
+
+void snapshot_screen_tq(const echo::State& state,
+                        echo::View3D<echo::Real>& bg_t2m,
+                        echo::View3D<echo::Real>& bg_q2m) {
+    bg_t2m = echo::View3D<echo::Real>("main.bg_t2m", state.n_ens, state.ny_tot, state.nx_tot);
+    bg_q2m = echo::View3D<echo::Real>("main.bg_q2m", state.n_ens, state.ny_tot, state.nx_tot);
+    Kokkos::deep_copy(bg_t2m, state.sfc.t2m);
+    Kokkos::deep_copy(bg_q2m, state.sfc.q2m);
+}
+
+void compute_screen_inc(const echo::Grid& grid,
+                        const echo::View3D<echo::Real>& bg_t2m,
+                        const echo::View3D<echo::Real>& bg_q2m,
+                        const echo::State& state,
+                        echo::View3D<echo::Real>& d_t2m,
+                        echo::View3D<echo::Real>& d_q2m) {
+    const int ne = grid.cfg.n_ens, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
+    d_t2m = echo::View3D<echo::Real>("main.d_t2m", ne, ny, nx);
+    d_q2m = echo::View3D<echo::Real>("main.d_q2m", ne, ny, nx);
+    auto t2 = state.sfc.t2m;
+    auto q2 = state.sfc.q2m;
+    Kokkos::parallel_for(
+        "main.screen_inc",
+        echo::make_policy_3d({0, 0, 0}, {ne, ny, nx}),
+        KOKKOS_LAMBDA(int e, int j, int i) {
+            d_t2m(e, j, i) = t2(e, ng + j, ng + i) - bg_t2m(e, ng + j, ng + i);
+            d_q2m(e, j, i) = q2(e, ng + j, ng + i) - bg_q2m(e, ng + j, ng + i);
+        });
+}
+
+void run_cloud_analysis_if_enabled(const echo::Grid& grid,
+                                   const echo::ReferenceState& ref,
+                                   const std::string& mrms_goes_path,
+                                   const std::vector<echo::da::Observation>& obs,
+                                   bool force_cloud,
+                                   echo::State& state) {
+    if (!force_cloud && mrms_goes_path.empty() && !has_cloud_obs(obs)) return;
+    echo::View2D<float> goes_bt;
+    echo::View2D<uint8_t> echo_mask;
+    if (!mrms_goes_path.empty()) {
+        echo::io::load_goes_ir_and_echo_mask(mrms_goes_path, grid, goes_bt, echo_mask);
+    }
+    auto cst = echo::io::apply_hrrr_cloud_analysis(grid, ref, state, goes_bt, echo_mask, obs);
+    if (cst.n_goes_cleared_cols > 0 || cst.n_metar_cleared_cols > 0 || cst.n_stratus_built_cols > 0) {
+        std::cout << "  CloudDA   : Lean HRRR cloud analysis (GOES_clr=" << cst.n_goes_cleared_cols
+                  << ", METAR_clr=" << cst.n_metar_cleared_cols
+                  << ", stratus_built=" << cst.n_stratus_built_cols << ")\n";
+    }
+}
+
 void print_usage() {
     std::cout << "\nUsage:\n"
               << "  echo smoke [--rk3]                     Run 4-member ECHO (GALE) smoke test (--rk3 for RK3-HEVI)\n"
@@ -149,8 +218,12 @@ void print_usage() {
               << "  --obs <file>          SWOB-ML / buoy / sonde observations CSV\n"
               << "  --obs-4d <file>       Opt-in 4D-LETKF async obs CSV (recorded along leg, assimilated before restart-out)\n"
               << "  --det-3dvar           Force Deterministic Balanced GPU 3D-Var on cold-start / n_ens=1 runs\n"
+              << "  --ls-blend-alpha <A>  Scale-selective 2D DCT-II parent blending weight on warm cycles [0..1]\n"
+              << "  --caldas-soil-da      Enable CaLDAS/HRRR dRH2 -> root-zone q_soil & 3-layer T_soil feedback\n"
+              << "  --cloud-analysis      Force Lean HRRR GOES-IR + METAR Ceil/ClrSky cloud analysis\n"
               << "  --mrms-goes <file>    Full-domain MRMS+GOES NetCDF-4 (Pass A storm init + aloft clear-air)\n"
               << "  --lh-iau-radar <file> Guarded pre-forecast radar latent-heating IAU NetCDF-4 (pre-cycling only)\n"
+              << "  --lh-iau-radar-end <f> Optional end-of-leg radar NetCDF-4 for moving-storm LH-IAU interpolation\n"
               << "  --lh-iau-minutes <M>  LH-IAU ramp duration [min] (default: min(duration, 15); hard cap <= 60)\n"
               << "  --gridded-da <file>   Gridded DA: 4D multi-radar (u,v,dBZ,dual-pol) + Helmholtz balance (Pass B)\n"
               << "  --fused-radar <file>  Fused multi-radar CF-1.10 NetCDF-4 (u,v,w,dBZ,dual-pol)\n"
@@ -353,10 +426,15 @@ bool should_use_det_3dvar(const std::vector<echo::da::Observation>& obs, bool fo
 }
 
 int run_real_case_gale(const echo::RunConfig& rcfg,
-                       const std::string& lh_iau_radar_path = "",
-                       double lh_iau_minutes = -1.0,
-                       const std::string& obs_4d_path = "",
-                       bool force_det_3dvar = false) {
+                       const Tier1CLIOptions& t1 = Tier1CLIOptions{}) {
+    const std::string& lh_iau_radar_path     = t1.lh_iau_radar_path;
+    const std::string& lh_iau_radar_end_path = t1.lh_iau_radar_end_path;
+    const double       lh_iau_minutes        = t1.lh_iau_minutes;
+    const std::string& obs_4d_path           = t1.obs_4d_path;
+    const bool         force_det_3dvar       = t1.force_det_3dvar;
+    const double       ls_blend_alpha        = t1.ls_blend_alpha;
+    const bool         enable_caldas_soil_da = t1.enable_caldas_soil_da;
+    const bool         enable_cloud_analysis = t1.enable_cloud_analysis;
     const std::string& init_path        = rcfg.io.init_path;
     const std::string& lbc_path         = rcfg.io.lbc_path;
     const std::string& obs_path         = rcfg.io.obs_path;
@@ -398,16 +476,44 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
               << " m, z_top=" << grid->cfg.z_top << " m, n_ens=" << grid->cfg.n_ens
               << ", state=" << std::setprecision(1) << state->memory_mb() << " MB)\n";
 
-    // 2. Optional warm-cycling restart
+    // 2. Optional warm-cycling restart (stash compact n_ens=1 parent IC if --ls-blend-alpha > 0)
     bool warm_started = false;
     bool restart_has_sfc_diag = false;
+    std::unique_ptr<echo::State> parent_ic;
     if (!restart_in_path.empty()) {
+        if (ls_blend_alpha > 0.0) {
+            // Allocate ONLY the 3-4 views read by apply_large_scale_blend (7.35 GiB vs 32.5 GiB full State!)
+            parent_ic = std::make_unique<echo::State>();
+            parent_ic->n_ens  = 1;
+            parent_ic->nz     = state->nz;
+            parent_ic->ny_tot = state->ny_tot;
+            parent_ic->nx_tot = state->nx_tot;
+            parent_ic->u = echo::View4D<echo::Real>("parent.u", 1, state->nz, state->ny_tot, state->nx_tot + 1);
+            parent_ic->v = echo::View4D<echo::Real>("parent.v", 1, state->nz, state->ny_tot + 1, state->nx_tot);
+            parent_ic->theta_p = echo::View4D<echo::Real>("parent.theta_p", 1, state->nz, state->ny_tot, state->nx_tot);
+            Kokkos::deep_copy(
+                Kokkos::subview(parent_ic->u, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL),
+                Kokkos::subview(state->u, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL));
+            Kokkos::deep_copy(
+                Kokkos::subview(parent_ic->v, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL),
+                Kokkos::subview(state->v, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL));
+            Kokkos::deep_copy(
+                Kokkos::subview(parent_ic->theta_p, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL),
+                Kokkos::subview(state->theta_p, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL));
+            if (rcfg.model.enable_microphysics) {
+                parent_ic->qv = echo::View4D<echo::Real>("parent.qv", 1, state->nz, state->ny_tot, state->nx_tot);
+                Kokkos::deep_copy(
+                    Kokkos::subview(parent_ic->qv, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL),
+                    Kokkos::subview(state->qv, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL));
+            }
+        }
         if (echo::io::load_restart_netcdf(restart_in_path, *grid, *state, ref.get(), &restart_has_sfc_diag)) {
             warm_started = true;
             std::cout << "  Warm Start: Loaded restart state from " << restart_in_path
                       << " (t=" << state->sim_time_s << " s)\n";
             state->sim_time_s = 0.0;
         } else {
+            parent_ic.reset();
             std::cerr << "[ECHO] Warning: Failed to load restart " << restart_in_path
                       << "; proceeding with cold start.\n";
         }
@@ -453,14 +559,29 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     // 6. Initialize ECHO-GALE 3D semi-implicit dynamical core (with SPPT/SKEB & 3D SLEVE Helmholtz)
     echo::gale::Gale3DDycore dycore(*grid, *ref, mcfg, gcfg);
 
+    // 6a. Optional scale-selective 2D DCT-II parent large-scale blending BEFORE DA (warm cycles)
+    if (warm_started && parent_ic && ls_blend_alpha > 0.0) {
+        dycore.import_from_state(*state);
+        dycore.apply_large_scale_blend(*state, *parent_ic, ls_blend_alpha);
+        parent_ic.reset();
+        std::cout << "  LS-Blend  : Applied 2D DCT-II large-scale parent blend (alpha="
+                  << std::fixed << std::setprecision(2) << ls_blend_alpha << ", 600-1200 km)\n";
+    } else {
+        parent_ic.reset();
+    }
+
     bool use_iau = false;
     bool iau_anchor_surface = false;
+    bool caldas_iau_pending = false;
+    echo::View3D<echo::Real> caldas_dt2m, caldas_dq2m;
     echo::da::IAUIncrement iau_inc;
 
     const bool run_warm_letkf = (warm_started && enable_letkf && n_ens >= 2);
     const bool will_run_radar_letkf = (enable_letkf && n_ens >= 2 && !fused_radar_path.empty() && !enable_radar_nudge);
     if (!run_warm_letkf && !all_obs.empty()) {
         const bool use_3dvar = should_use_det_3dvar(all_obs, force_det_3dvar);
+        echo::View3D<echo::Real> bg_t2m, bg_q2m;
+        if (enable_caldas_soil_da && mcfg.enable_surface) snapshot_screen_tq(*state, bg_t2m, bg_q2m);
         if (use_3dvar) {
             const bool arm_3dvar_iau = (iau_steps > 0 && !will_run_radar_letkf);
             echo::View3D<echo::Real> bg_thp0, bg_tskin, bg_tsoil0;
@@ -478,19 +599,43 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             if (n_assimilated > 0) {
                 if (mcfg.enable_surface) restore_soil0_skin(bg_tskin, bg_tsoil0, *state);
                 if (arm_3dvar_iau) {
+                    if (enable_caldas_soil_da && mcfg.enable_surface) {
+                        compute_screen_inc(*grid, bg_t2m, bg_q2m, *state, caldas_dt2m, caldas_dq2m);
+                        caldas_iau_pending = true;
+                    }
                     echo::da::init_iau_from_analysis(*grid, *state, iau_inc);
                     iau_anchor_surface = (vstats.n_psfc_used > 0);
                     use_iau = true;
                 } else if (mcfg.enable_surface) {
-                    echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0, *state, 1.0);
+                    if (enable_caldas_soil_da) {
+                        compute_screen_inc(*grid, bg_t2m, bg_q2m, *state, caldas_dt2m, caldas_dq2m);
+                        auto cst = echo::io::apply_caldas_soil_moisture_feedback(
+                            *grid, *ref, caldas_dt2m, caldas_dq2m, *state);
+                        std::cout << "  CaLDAS    : Updated " << cst.n_soil_cols
+                                  << " soil cols (mean|dw|=" << std::scientific << std::setprecision(2)
+                                  << cst.mean_abs_dw << std::fixed << ")\n";
+                    } else {
+                        echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0, *state, 1.0);
+                    }
                 }
                 sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
             } else if (arm_3dvar_iau) {
                 iau_inc = echo::da::IAUIncrement();
             }
         } else {
+            echo::View3D<echo::Real> bg_tskin, bg_tsoil0;
+            if (enable_caldas_soil_da && mcfg.enable_surface) snapshot_soil0_skin(*state, bg_tskin, bg_tsoil0);
             const int n_assimilated = echo::io::apply_surface_obs_oi(*grid, *ref, all_obs, *state);
             if (n_assimilated > 0) {
+                if (enable_caldas_soil_da && mcfg.enable_surface) {
+                    restore_soil0_skin(bg_tskin, bg_tsoil0, *state);
+                    compute_screen_inc(*grid, bg_t2m, bg_q2m, *state, caldas_dt2m, caldas_dq2m);
+                    auto cst = echo::io::apply_caldas_soil_moisture_feedback(
+                        *grid, *ref, caldas_dt2m, caldas_dq2m, *state);
+                    std::cout << "  CaLDAS    : Updated " << cst.n_soil_cols
+                              << " soil cols (mean|dw|=" << std::scientific << std::setprecision(2)
+                              << cst.mean_abs_dw << std::fixed << ")\n";
+                }
                 sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
             }
         }
@@ -503,7 +648,13 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     //    double-assimilates winds or warps radar-locked storms.
     std::vector<echo::da::Observation> letkf_obs;
     if (run_warm_letkf) {
-        letkf_obs = all_obs;
+        letkf_obs.reserve(all_obs.size());
+        for (const auto& o : all_obs) {
+            const auto tp = static_cast<echo::da::ObsType>(o.type);
+            if (tp != echo::da::ObsType::Ceil && tp != echo::da::ObsType::ClrSky) {
+                letkf_obs.push_back(o);
+            }
+        }
     }
     if (will_run_radar_letkf) {
         echo::io::FusedRadarConfig radar_cfg;
@@ -516,7 +667,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
 
     if (enable_letkf && n_ens >= 2 && !letkf_obs.empty()) {
         // Stash only the 6 IAU background fields directly into iau_inc (eliminates 5.83 GB bg_copy State!)
-        echo::View3D<echo::Real> bg_thp0;
+        echo::View3D<echo::Real> bg_thp0, bg_t2m, bg_q2m;
+        if (enable_caldas_soil_da && mcfg.enable_surface) snapshot_screen_tq(*state, bg_t2m, bg_q2m);
         if (iau_steps > 0) {
             iau_inc = echo::da::IAUIncrement(grid->cfg, iau_steps);
             stash_iau_bg(*state, iau_inc);
@@ -559,13 +711,26 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                   << " m | min_detJ=" << std::setprecision(3) << mstats.min_jacobian_det << "\n";
 
         if (iau_steps > 0 && mstats.letkf_stats.assimilated_obs > 0) {
+            if (enable_caldas_soil_da && mcfg.enable_surface) {
+                compute_screen_inc(*grid, bg_t2m, bg_q2m, *state, caldas_dt2m, caldas_dq2m);
+                caldas_iau_pending = true;
+            }
             iau_anchor_surface = (mstats.letkf_stats.assimilated_psfc > 0);
             echo::da::init_iau_from_analysis(*grid, *state, iau_inc);
             use_iau = true;
         } else if (iau_steps > 0) {
             iau_inc = echo::da::IAUIncrement();
         } else if (mstats.letkf_stats.assimilated_obs > 0 && mcfg.enable_surface) {
-            echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0, *state, 1.0);
+            if (enable_caldas_soil_da) {
+                compute_screen_inc(*grid, bg_t2m, bg_q2m, *state, caldas_dt2m, caldas_dq2m);
+                auto cst = echo::io::apply_caldas_soil_moisture_feedback(
+                    *grid, *ref, caldas_dt2m, caldas_dq2m, *state);
+                std::cout << "  CaLDAS    : Updated " << cst.n_soil_cols
+                          << " soil cols (mean|dw|=" << std::scientific << std::setprecision(2)
+                          << cst.mean_abs_dw << std::fixed << ")\n";
+            } else {
+                echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0, *state, 1.0);
+            }
             sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
         }
     }
@@ -604,6 +769,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             std::cout << ")\n";
         }
     }
+    // 7c2. Lean HRRR Cloud Analysis (auto-enabled with --mrms-goes, Ceil/ClrSky obs, or --cloud-analysis)
+    run_cloud_analysis_if_enabled(*grid, *ref, mrms_goes_path, all_obs, enable_cloud_analysis, *state);
     dycore.import_from_state(*state);
 
     // 7d. Optional Guarded Pre-Forecast Radar Latent Heating IAU (pre-cycling only; 0 B / 0 ms when omitted)
@@ -614,9 +781,13 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         const double req_min = (lh_iau_minutes >= 0.0) ? lh_iau_minutes : std::min(dur_min, 15.0);
         lh_cfg.duration_s = std::max(0.0, std::min(60.0, req_min)) * 60.0;
         if (lh_iau.init(lh_iau_radar_path, *grid, lh_cfg)) {
+            if (!lh_iau_radar_end_path.empty()) {
+                lh_iau.set_end_reflectivity(lh_iau_radar_end_path, *grid);
+            }
             std::cout << "  LH-IAU    : Guarded pre-forecast radar heating from " << lh_iau_radar_path
                       << " (window=" << std::fixed << std::setprecision(1) << lh_iau.duration_s() / 60.0
                       << " min, echo_cells=" << lh_iau.num_echo_cells()
+                      << ", moving_end=" << (lh_iau.has_end_reflectivity() ? "ON" : "OFF")
                       << ", Q_max=" << std::setprecision(4) << lh_cfg.max_rate_k_s
                       << " K/s, dth_cap=" << std::setprecision(2) << lh_cfg.max_cum_dth_k << " K)\n";
         }
@@ -682,8 +853,15 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         if (use_iau && step <= iau_steps) {
             echo::da::apply_iau_step(*grid, iau_inc, *state, step);
             if (mcfg.enable_surface) {
-                const double w_iau = echo::da::iau_hann_weight(step, iau_steps);
-                echo::io::couple_soil_to_da_increment(*grid, *ref, iau_inc.dtheta_p, *state, w_iau);
+                if (!caldas_iau_pending) {
+                    const double w_iau = echo::da::iau_hann_weight(step, iau_steps);
+                    echo::io::couple_soil_to_da_increment(*grid, *ref, iau_inc.dtheta_p, *state, w_iau);
+                } else if (step == iau_steps) {
+                    echo::io::apply_caldas_soil_moisture_feedback(*grid, *ref, caldas_dt2m, caldas_dq2m, *state);
+                    caldas_dt2m = echo::View3D<echo::Real>{};
+                    caldas_dq2m = echo::View3D<echo::Real>{};
+                    caldas_iau_pending = false;
+                }
             }
             if (step == iau_steps) {
                 echo::gale::hydrostatic_terrain_rebalance(*grid, *ref, *state, true, iau_anchor_surface);
@@ -827,10 +1005,7 @@ int run_real_case(int argc, char* argv[]) {
     echo::make_preset_config("great_lakes_2km", rcfg, false);
     bool explicit_stoch_override = false;
     bool cli_stoch_val = true;
-    std::string lh_iau_radar_path;
-    double lh_iau_minutes = -1.0;
-    std::string obs_4d_path;
-    bool force_det_3dvar = false;
+    Tier1CLIOptions t1_opts;
 
     // Pass 1: load optional --config <file.toml> first so CLI flags cleanly override it
     std::string config_path;
@@ -898,11 +1073,15 @@ int run_real_case(int argc, char* argv[]) {
             else if (arg == "--init")         rcfg.io.init_path = next_val(arg);
             else if (arg == "--lbc")          rcfg.io.lbc_path = next_val(arg);
             else if (arg == "--obs")          rcfg.io.obs_path = next_val(arg);
-            else if (arg == "--obs-4d")       obs_4d_path = next_val(arg);
-            else if (arg == "--det-3dvar")    force_det_3dvar = true;
+            else if (arg == "--obs-4d")       t1_opts.obs_4d_path = next_val(arg);
+            else if (arg == "--det-3dvar")    t1_opts.force_det_3dvar = true;
+            else if (arg == "--ls-blend-alpha") t1_opts.ls_blend_alpha = std::max(0.0, std::min(1.0, std::stod(next_val(arg))));
+            else if (arg == "--caldas-soil-da") t1_opts.enable_caldas_soil_da = true;
+            else if (arg == "--cloud-analysis") t1_opts.enable_cloud_analysis = true;
             else if (arg == "--mrms-goes")    rcfg.io.mrms_goes_path = next_val(arg);
-            else if (arg == "--lh-iau-radar") lh_iau_radar_path = next_val(arg);
-            else if (arg == "--lh-iau-minutes") lh_iau_minutes = std::max(0.0, std::min(60.0, std::stod(next_val(arg))));
+            else if (arg == "--lh-iau-radar") t1_opts.lh_iau_radar_path = next_val(arg);
+            else if (arg == "--lh-iau-radar-end") t1_opts.lh_iau_radar_end_path = next_val(arg);
+            else if (arg == "--lh-iau-minutes") t1_opts.lh_iau_minutes = std::max(0.0, std::min(60.0, std::stod(next_val(arg))));
             else if (arg == "--gridded-da")   { rcfg.io.fused_radar_path = next_val(arg); rcfg.io.radar_nudge = true; }
             else if (arg == "--fused-radar")  rcfg.io.fused_radar_path = next_val(arg);
             else if (arg == "--restart-in")   rcfg.io.restart_in_path = next_val(arg);
@@ -986,8 +1165,15 @@ int run_real_case(int argc, char* argv[]) {
     }
 
     if (rcfg.model.dycore == echo::DycoreType::GALE) {
-        return run_real_case_gale(rcfg, lh_iau_radar_path, lh_iau_minutes, obs_4d_path, force_det_3dvar);
+        return run_real_case_gale(rcfg, t1_opts);
     }
+
+    const std::string& lh_iau_radar_path     = t1_opts.lh_iau_radar_path;
+    const std::string& lh_iau_radar_end_path = t1_opts.lh_iau_radar_end_path;
+    const double       lh_iau_minutes        = t1_opts.lh_iau_minutes;
+    const std::string& obs_4d_path           = t1_opts.obs_4d_path;
+    const bool         force_det_3dvar       = t1_opts.force_det_3dvar;
+    const bool         enable_cloud_analysis = t1_opts.enable_cloud_analysis;
 
     const std::string& init_path = rcfg.io.init_path;
     const std::string& lbc_path = rcfg.io.lbc_path;
@@ -1116,7 +1302,13 @@ int run_real_case(int argc, char* argv[]) {
 
     std::vector<echo::da::Observation> letkf_obs;
     if (run_warm_letkf) {
-        letkf_obs = all_obs;
+        letkf_obs.reserve(all_obs.size());
+        for (const auto& o : all_obs) {
+            const auto tp = static_cast<echo::da::ObsType>(o.type);
+            if (tp != echo::da::ObsType::Ceil && tp != echo::da::ObsType::ClrSky) {
+                letkf_obs.push_back(o);
+            }
+        }
     }
     if (will_run_radar_letkf) {
         echo::io::FusedRadarConfig radar_cfg;
@@ -1202,6 +1394,9 @@ int run_real_case(int argc, char* argv[]) {
         }
     }
 
+    // 5b2. Lean HRRR Cloud Analysis (RK3-HEVI)
+    run_cloud_analysis_if_enabled(*grid, *ref, mrms_goes_path, all_obs, enable_cloud_analysis, *state);
+
     // 5c. Optional Guarded Pre-Forecast Radar Latent Heating IAU (pre-cycling only; 0 B / 0 ms when omitted)
     echo::io::RadarLatentHeatingIAU lh_iau;
     if (!lh_iau_radar_path.empty()) {
@@ -1210,9 +1405,13 @@ int run_real_case(int argc, char* argv[]) {
         const double req_min = (lh_iau_minutes >= 0.0) ? lh_iau_minutes : std::min(dur_min, 15.0);
         lh_cfg.duration_s = std::max(0.0, std::min(60.0, req_min)) * 60.0;
         if (lh_iau.init(lh_iau_radar_path, *grid, lh_cfg)) {
+            if (!lh_iau_radar_end_path.empty()) {
+                lh_iau.set_end_reflectivity(lh_iau_radar_end_path, *grid);
+            }
             std::cout << "  LH-IAU    : Guarded pre-forecast radar heating from " << lh_iau_radar_path
                       << " (window=" << std::fixed << std::setprecision(1) << lh_iau.duration_s() / 60.0
                       << " min, echo_cells=" << lh_iau.num_echo_cells()
+                      << ", moving_end=" << (lh_iau.has_end_reflectivity() ? "ON" : "OFF")
                       << ", Q_max=" << std::setprecision(4) << lh_cfg.max_rate_k_s
                       << " K/s, dth_cap=" << std::setprecision(2) << lh_cfg.max_cum_dth_k << " K, rk3_hevi)\n";
         }

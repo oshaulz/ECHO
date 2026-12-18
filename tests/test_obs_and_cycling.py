@@ -184,6 +184,54 @@ class TestObsAndCycling(unittest.TestCase):
         self.assertEqual(ipw[0]["type"], "PWAT")
         self.assertAlmostEqual(ipw[0]["value"], 28.4, places=2)
 
+        # Ceil / ClrSky standard 10-col echo_obs.csv row builder
+        cloud_rows = fetch_obs.build_cloud_obs_rows(raw_metars, bbox, cycle_utc=cyc)
+        self.assertEqual(len(cloud_rows), 3)
+        by_cid = {r["station_id"]: r for r in cloud_rows}
+        self.assertEqual(by_cid["CEIL_KOKC"]["type"], "Ceil")
+        self.assertAlmostEqual(by_cid["CEIL_KOKC"]["value"], 2000.0 * 0.3048, places=2)
+        self.assertEqual(by_cid["CEIL_KAMA"]["type"], "ClrSky")
+        self.assertAlmostEqual(by_cid["CEIL_KAMA"]["value"], 1.0, places=3)
+        self.assertEqual(by_cid["CEIL_CYYZ"]["type"], "Ceil")
+        self.assertAlmostEqual(by_cid["CEIL_CYYZ"]["value"], 1400.0, places=2)
+
+    def test_goes_glm_fed_proxy_dbz_and_radar_gap_merge(self) -> None:
+        z_lvls = np.array([1000.0, 2000.0, 5000.0, 7000.0, 10000.0, 13000.0], dtype=np.float32)
+        fed = np.zeros((4, 4), dtype=np.float32)
+        fed[1, 1] = 10.0   # 28 + 10*log10(10) = 38.0 dBZ (radar gap cell)
+        fed[2, 2] = 500.0  # clamped to 52.0 dBZ (radar-covered cell)
+        fed[0, 0] = 0.5    # below min_fed=1.0 -> ignored
+
+        z2d, z3d = fetch_obs.parse_glm_fed_grid(fed, z_lvls, lcl_m=1500.0, cloud_top_m=11500.0, min_fed=1.0)
+        self.assertAlmostEqual(float(z2d[1, 1]), 38.0, places=3)
+        self.assertAlmostEqual(float(z2d[2, 2]), 52.0, places=3)
+        self.assertLess(float(z2d[0, 0]), -9000.0)
+        # Below z_base=1500 m (k=0) and above z_top=11500 m (k=5) must remain -9999
+        self.assertLess(float(z3d[0, 1, 1]), -9000.0)
+        self.assertLess(float(z3d[5, 1, 1]), -9000.0)
+        # Peak near mid-profile (z=6500 m -> k=3 at 7000 m is ~0.99 * 38 dBZ)
+        self.assertGreater(float(z3d[3, 1, 1]), 37.0)
+
+        # Merge into radar 3D: (1,1) is radar-gap (-9999), (2,2) has valid radar 20 dBZ
+        radar = np.full((6, 4, 4), -9999.0, dtype=np.float32)
+        radar[:, 2, 2] = 20.0
+        temp_k = np.full((6, 4, 4), 280.0, dtype=np.float32)
+        temp_k[3, :, :] = 255.0  # -18 C charging zone at k=3 only
+        lat2, lon2 = np.meshgrid(np.linspace(34.0, 37.0, 4), np.linspace(-98.0, -95.0, 4), indexing="ij")
+
+        merged, pseudo = fetch_obs.merge_glm_proxy_into_radar_3d(
+            radar, z3d, z_levels_m=z_lvls, temp_k_3d=temp_k, lat_2d=lat2, lon_2d=lon2, stride=1, time_s=-120.0,
+        )
+        # Radar gap (1,1) filled cleanly at k=1..4
+        self.assertAlmostEqual(float(merged[3, 1, 1]), float(z3d[3, 1, 1]), places=3)
+        # Radar-covered (2,2) untouched outside charging zone (k=1,2,4 remain 20.0 dBZ), primed ONLY in -10..-25 C (k=3)
+        self.assertAlmostEqual(float(merged[2, 2, 2]), 20.0, places=3)
+        self.assertGreater(float(merged[3, 2, 2]), 50.0)
+        # Pseudo-obs emitted strictly for radar-gap cell (1,1) with sigma=7.5 dBZ, NEVER for covered (2,2)
+        self.assertTrue(len(pseudo) >= 2)
+        self.assertTrue(all(r["type"] == "RadarDBZ" and r["error_std"] == 7.5 and r["station_id"] == "GLM_001_001" for r in pseudo))
+        self.assertTrue(all(r["time_s"] == -120.0 for r in pseudo))
+
     def test_sst_ice_cascade_and_fresh_6h_driver_selection(self) -> None:
         cyc = datetime(2026, 12, 5, 21, 0, tzinfo=timezone.utc)
         # 4x4 mixed domain: row 0 ocean (RIOPS), row 1 ocean (RTG fallback), row 2 Great Lakes (GLSEA), row 3 land

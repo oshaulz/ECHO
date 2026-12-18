@@ -454,6 +454,7 @@ def main() -> int:
     p.add_argument("--no-upper-air", action="store_true", help="Skip upper-air obs when --fetch-obs is set")
     p.add_argument("--no-vad", action="store_true", help="Skip NEXRAD Level-III VAD wind profiles")
     p.add_argument("--no-amv", action="store_true", help="Skip GOES-16/18 Atmospheric Motion Vectors (AMV)")
+    p.add_argument("--fetch-cloud-obs", action="store_true", help="Emit METAR Ceil / ClrSky rows for HRRR cloud analysis")
     p.add_argument("--fetch-gps-ipw", action="store_true", help="Also fetch GPS-IPW integrated precipitable water diagnostics")
     p.add_argument("--holdout-frac", type=float, default=0.20, help="Fraction of obs stations held out blindly")
     p.add_argument("--fetch-radar", action="store_true", help="Fetch live NOAA MRMS 3D reflectivity + GOES ABI C13 IR -> mrms_goes.nc")
@@ -874,7 +875,10 @@ def main() -> int:
             except Exception as exc:
                 print(f"[echo-prep] Warning: SWOB-ML fetch failed ({exc})")
             try:
-                metar = fetch_us_metar_obs(bbox, cycle_utc=cycle_utc, existing_coords=swob_coords)
+                metar = fetch_us_metar_obs(
+                    bbox, cycle_utc=cycle_utc, existing_coords=swob_coords,
+                    include_cloud_obs=args.fetch_cloud_obs,
+                )
                 rows.extend(metar)
                 print(f"[echo-prep] Fetched {len(metar)} QA-passed US/CA ASOS/METAR observations (deduplicated)")
             except Exception as exc:

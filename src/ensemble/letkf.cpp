@@ -307,6 +307,10 @@ struct ObsLocRadii {
     SolverReal inv_rz;
 };
 
+ECHO_INLINE bool is_cloud_only_obs(ObsType obt) {
+    return obt == ObsType::Ceil || obt == ObsType::ClrSky;
+}
+
 ECHO_INLINE bool is_radar_obs(ObsType obt) {
     return obt == ObsType::RadarDBZ || obt == ObsType::W3D ||
            obt == ObsType::RadarU3D || obt == ObsType::RadarV3D;
@@ -519,23 +523,31 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                                  const View1D<int>* precomputed_rec,
                                  State& state) {
     LETKFStats stats{};
-    stats.total_obs = static_cast<int>(obs_host.size());
+    const int n_total_in = static_cast<int>(obs_host.size());
     const int ne = grid.cfg.n_ens;
-    if (stats.total_obs == 0 || ne < 2 || ne > MAX_ENS) {
+    if (n_total_in == 0 || ne < 2 || ne > MAX_ENS) {
         return stats;
     }
 
     const bool use_4d = (precomputed_yb != nullptr && precomputed_rec != nullptr);
     std::vector<int> active_orig_idx;
     active_orig_idx.reserve(obs_host.size());
+    int n_eligible = 0;
     if (use_4d) {
         auto h_rec = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, *precomputed_rec);
-        for (int m = 0; m < stats.total_obs; ++m) {
+        for (int m = 0; m < n_total_in; ++m) {
+            if (is_cloud_only_obs(static_cast<ObsType>(obs_host[m].type))) continue;
+            ++n_eligible;
             if (h_rec(m) != 0) active_orig_idx.push_back(m);
         }
     } else {
-        for (int m = 0; m < stats.total_obs; ++m) active_orig_idx.push_back(m);
+        for (int m = 0; m < n_total_in; ++m) {
+            if (is_cloud_only_obs(static_cast<ObsType>(obs_host[m].type))) continue;
+            ++n_eligible;
+            active_orig_idx.push_back(m);
+        }
     }
+    stats.total_obs = n_eligible;
 
     const int n_obs = static_cast<int>(active_orig_idx.size());
     if (n_obs == 0) return stats;
@@ -604,19 +616,24 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
 
     View1D<Observation> obs_dev("letkf.obs", n_obs);
     auto h_obs = Kokkos::create_mirror_view(obs_dev);
+    std::vector<Observation> obs_ordered(n_obs);
     std::vector<int> perm_orig(n_obs, 0);
     for (int k_obs = 0; k_obs < n_obs; ++k_obs) {
         int dst = write_pos[obs_tile[k_obs]]++;
         int orig_m = active_orig_idx[k_obs];
         h_obs(dst) = obs_host[orig_m];
+        obs_ordered[dst] = obs_host[orig_m];
         perm_orig[dst] = orig_m;
     }
     Kokkos::deep_copy(obs_dev, h_obs);
 
-    // 2. Forward observation operator H(x^b_e) -> Yb(n_obs, ne), innovation d_y(n_obs), QC flag
+    // 2. Forward observation operator H(x^b_e) -> Yb(n_obs, ne), innovation d_y(n_obs), pre-QC flag
     View2D<Real> yb_pert("letkf.yb_pert", n_obs, ne);
     View1D<Real> innov("letkf.innov", n_obs);
+    View1D<double> bg_mean_dev("letkf.bg_mean", n_obs);
+    View1D<double> sig_b_dev("letkf.sig_b", n_obs);
     View1D<int> qc_ok("letkf.qc_ok", n_obs);
+    View1D<Real> huber_w_dev("letkf.huber_w", n_obs);
 
     auto z_s = grid.z_s;
     auto z_w = grid.z_w;
@@ -643,7 +660,6 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
 
     const double qc_sig = cfg.qc_sigma;
     const double psfc_max_dz = std::max(1.0, cfg.psfc_max_dz_m);
-    int n_passed = 0;
 
     if (use_4d) {
         // Reorder precomputed 4D trajectory H(x^b_e(t_m)) into tile order on device
@@ -653,15 +669,18 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
         Kokkos::deep_copy(perm_dev, h_perm);
 
         auto yb_4d = *precomputed_yb;
-        Kokkos::parallel_reduce(
+        Kokkos::parallel_for(
             "letkf.forward_obs_4d", n_obs,
-            KOKKOS_LAMBDA(int m, int& lpass) {
+            KOKKOS_LAMBDA(int m) {
                 Observation ob = obs_dev(m);
                 if (static_cast<ObsType>(ob.type) == ObsType::Psfc) {
                     const double h_m = eval_obs_topo_m(ob, gcfg, z_w);
                     if (!Kokkos::isfinite(ob.value) || ob.value < Real(50000.0) || ob.value > Real(110000.0) ||
                         Kokkos::abs(static_cast<double>(ob.z_m) - h_m) > psfc_max_dz) {
                         qc_ok(m) = 0;
+                        bg_mean_dev(m) = 0.0;
+                        sig_b_dev(m) = 0.0;
+                        innov(m) = Real(0.0);
                         return;
                     }
                 }
@@ -684,27 +703,23 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
 
                 SolverReal d = static_cast<SolverReal>(ob.value) - mean;
                 innov(m) = static_cast<Real>(d);
-
-                SolverReal sig_o = Kokkos::max(SolverReal(1.0e-6), static_cast<SolverReal>(ob.error_std));
-                SolverReal sig_tot = Kokkos::sqrt(sig_o * sig_o + var_b);
-                if (Kokkos::isfinite(d) && Kokkos::abs(d) <= static_cast<SolverReal>(qc_sig) * sig_tot) {
-                    qc_ok(m) = 1;
-                    lpass += 1;
-                } else {
-                    qc_ok(m) = 0;
-                }
-            },
-            n_passed);
+                bg_mean_dev(m) = static_cast<double>(mean);
+                sig_b_dev(m) = Kokkos::sqrt(Kokkos::max(0.0, static_cast<double>(var_b)));
+                qc_ok(m) = Kokkos::isfinite(d) ? 1 : 0;
+            });
     } else {
-        Kokkos::parallel_reduce(
+        Kokkos::parallel_for(
             "letkf.forward_obs", n_obs,
-            KOKKOS_LAMBDA(int m, int& lpass) {
+            KOKKOS_LAMBDA(int m) {
                 Observation ob = obs_dev(m);
                 if (static_cast<ObsType>(ob.type) == ObsType::Psfc) {
                     const double h_m = eval_obs_topo_m(ob, gcfg, z_w);
                     if (!Kokkos::isfinite(ob.value) || ob.value < Real(50000.0) || ob.value > Real(110000.0) ||
                         Kokkos::abs(static_cast<double>(ob.z_m) - h_m) > psfc_max_dz) {
                         qc_ok(m) = 0;
+                        bg_mean_dev(m) = 0.0;
+                        sig_b_dev(m) = 0.0;
+                        innov(m) = Real(0.0);
                         return;
                     }
                 }
@@ -728,18 +743,36 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
 
                 SolverReal d = static_cast<SolverReal>(ob.value) - mean;
                 innov(m) = static_cast<Real>(d);
+                bg_mean_dev(m) = static_cast<double>(mean);
+                sig_b_dev(m) = Kokkos::sqrt(Kokkos::max(0.0, static_cast<double>(var_b)));
+                qc_ok(m) = Kokkos::isfinite(d) ? 1 : 0;
+            });
+    }
 
-                // Gross-error QC check against total innovation variance (sigma_o^2 + sigma_b^2)
-                SolverReal sig_o = Kokkos::max(SolverReal(1.0e-6), static_cast<SolverReal>(ob.error_std));
-                SolverReal sig_tot = Kokkos::sqrt(sig_o * sig_o + var_b);
-                if (Kokkos::isfinite(d) && Kokkos::abs(d) <= static_cast<SolverReal>(qc_sig) * sig_tot) {
-                    qc_ok(m) = 1;
-                    lpass += 1;
-                } else {
-                    qc_ok(m) = 0;
-                }
-            },
-            n_passed);
+    // 2A. Suspect-only spatial buddy check + SPD-preserving Huber VarQC (shared with 3D-Var)
+    int n_passed = 0;
+    {
+        auto h_bg  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, bg_mean_dev);
+        auto h_sb  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, sig_b_dev);
+        auto h_qc  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, qc_ok);
+        std::vector<double>  bg_vals(n_obs), sig_b_vals(n_obs), w_huber(n_obs, 1.0);
+        std::vector<uint8_t> qc_u8(n_obs, 0u);
+        for (int m = 0; m < n_obs; ++m) {
+            bg_vals[m]    = h_bg(m);
+            sig_b_vals[m] = h_sb(m);
+            qc_u8[m]      = (h_qc(m) != 0) ? static_cast<uint8_t>(1u) : static_cast<uint8_t>(0u);
+        }
+        const double c_huber_eff   = std::min(2.5, std::max(0.5, qc_sig));
+        const double c_gross_resc  = std::max(qc_sig, 8.0);
+        n_passed = apply_buddy_and_huber_qc(obs_ordered, bg_vals, sig_b_vals, grid, land_mask,
+                                            qc_u8, w_huber, c_huber_eff, c_gross_resc, qc_sig);
+        auto h_hw = Kokkos::create_mirror_view(huber_w_dev);
+        for (int m = 0; m < n_obs; ++m) {
+            h_qc(m) = (qc_u8[m] != 0u) ? 1 : 0;
+            h_hw(m) = static_cast<Real>(w_huber[m]);
+        }
+        Kokkos::deep_copy(qc_ok, h_qc);
+        Kokkos::deep_copy(huber_w_dev, h_hw);
     }
 
     stats.assimilated_obs = n_passed;
@@ -762,15 +795,16 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
             }
             vb /= static_cast<double>(ne - 1);
             const Observation ob_m = obs_dev(m);
-            const double sig_o = Kokkos::max(1.0e-6, static_cast<double>(ob_m.error_std));
-            const double r_var = sig_o * sig_o;
-            const double inv_r = 1.0 / r_var;
-            const int cls      = obs_class_index(static_cast<ObsType>(ob_m.type));
+            const double sig_o     = Kokkos::max(1.0e-6, static_cast<double>(ob_m.error_std));
+            const double w_h       = Kokkos::max(1.0e-6, static_cast<double>(huber_w_dev(m)));
+            const double r_var_eff = (sig_o * sig_o) / w_h;
+            const double inv_r_eff = 1.0 / r_var_eff;
+            const int cls          = obs_class_index(static_cast<ObsType>(ob_m.type));
             lacc.sum_d2    += d * d;
             lacc.sum_sp    += Kokkos::sqrt(vb);
-            lacc.d2_n[cls] += d * d * inv_r;
-            lacc.b2_n[cls] += vb * inv_r;
-            lacc.chi2[cls] += (d * d) / (vb + r_var);
+            lacc.d2_n[cls] += d * d * inv_r_eff;
+            lacc.b2_n[cls] += vb * inv_r_eff;
+            lacc.chi2[cls] += (d * d) / (vb + r_var_eff);
             lacc.cnt[cls]  += 1;
         },
         prior_acc);
@@ -959,7 +993,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
 
                             ++n_local;
                             SolverReal sig_o = Kokkos::max(SolverReal(1.0e-6), static_cast<SolverReal>(ob.error_std));
-                            SolverReal r_inv = w_loc / (sig_o * sig_o);
+                            SolverReal r_inv = (w_loc * static_cast<SolverReal>(huber_w_dev(m))) / (sig_o * sig_o);
                             if (is_radar_obs(static_cast<ObsType>(ob.type))) r_inv *= rad_r_scale;
                             SolverReal d_m = static_cast<SolverReal>(innov(m));
 
@@ -1329,7 +1363,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
 
                         ++n_local;
                         SolverReal sig_o = Kokkos::max(SolverReal(1.0e-6), static_cast<SolverReal>(ob.error_std));
-                        SolverReal r_inv = w_loc / (sig_o * sig_o);
+                        SolverReal r_inv = (w_loc * static_cast<SolverReal>(huber_w_dev(m))) / (sig_o * sig_o);
                         if (is_radar_obs(static_cast<ObsType>(ob.type))) r_inv *= rad_r_scale;
                         SolverReal d_m = static_cast<SolverReal>(innov(m));
 
@@ -1540,6 +1574,139 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
 
 }  // namespace
 
+int apply_buddy_and_huber_qc(const std::vector<Observation>& obs,
+                             const std::vector<double>& bg_vals,
+                             const std::vector<double>& sig_b,
+                             const Grid& grid,
+                             const View2D<Real>& land_mask,
+                             std::vector<uint8_t>& qc_ok,
+                             std::vector<double>& huber_weight,
+                             double c_huber,
+                             double c_gross_rescued,
+                             double c_gross_isolated) {
+    (void)land_mask;
+    const size_t n = obs.size();
+    const bool respect_pre = (qc_ok.size() == n);
+    if (!respect_pre) qc_ok.assign(n, static_cast<uint8_t>(1u));
+    huber_weight.assign(n, 0.0);
+    if (n == 0 || bg_vals.size() != n || sig_b.size() != n) return 0;
+
+    const double ch = std::max(0.5, c_huber);
+    const double cg_iso = std::max(ch, c_gross_isolated);
+    const double cg_res = std::max(cg_iso, c_gross_rescued);
+
+    std::vector<double> d(n, 0.0), sig_tot(n, 1.0), z(n, 0.0);
+    std::vector<uint8_t> valid_pre(n, 0u);
+    int n_suspect = 0;
+    for (size_t m = 0; m < n; ++m) {
+        const auto obt = static_cast<ObsType>(obs[m].type);
+        if ((respect_pre && qc_ok[m] == 0u) || is_cloud_only_obs(obt) ||
+            !std::isfinite(static_cast<double>(obs[m].value)) ||
+            !std::isfinite(bg_vals[m]) || !std::isfinite(sig_b[m])) {
+            qc_ok[m] = 0u;
+            continue;
+        }
+        const double sig_o = std::max(1.0e-6, static_cast<double>(obs[m].error_std));
+        const double sb    = std::max(0.0, sig_b[m]);
+        d[m]       = static_cast<double>(obs[m].value) - bg_vals[m];
+        sig_tot[m] = std::sqrt(sig_o * sig_o + sb * sb);
+        z[m]       = std::abs(d[m]) / sig_tot[m];
+        valid_pre[m] = 1u;
+        if (z[m] > ch && !is_radar_obs(obt)) ++n_suspect;
+    }
+
+    // Build O(N_obs) 2D host spatial hash (120 km tiles) ONLY when >= 1 non-radar obs is suspect
+    constexpr double kBudTile = 120000.0;
+    const double inv_bt = 1.0 / kBudTile;
+    const double lx = (grid.domain_lx > 0.0) ? grid.domain_lx : (grid.cfg.nx * grid.cfg.dx);
+    const double ly = (grid.domain_ly > 0.0) ? grid.domain_ly : (grid.cfg.ny * grid.cfg.dy);
+    const bool has_y = (grid.cfg.ny > 1);
+    const int ntx = std::max(1, static_cast<int>(std::ceil(lx * inv_bt)));
+    const int nty = has_y ? std::max(1, static_cast<int>(std::ceil(ly * inv_bt))) : 1;
+    std::vector<std::vector<int>> buckets;
+    if (n_suspect > 0) {
+        buckets.resize(static_cast<size_t>(ntx) * static_cast<size_t>(nty));
+        for (size_t m = 0; m < n; ++m) {
+            if (!valid_pre[m] || z[m] > cg_res) continue;
+            const auto obt = static_cast<ObsType>(obs[m].type);
+            if (is_radar_obs(obt)) continue;
+            const int tx = std::max(0, std::min(ntx - 1, static_cast<int>(std::floor(static_cast<double>(obs[m].x_m) * inv_bt))));
+            const int ty = has_y ? std::max(0, std::min(nty - 1, static_cast<int>(std::floor(static_cast<double>(obs[m].y_m) * inv_bt)))) : 0;
+            buckets[static_cast<size_t>(ty) * ntx + tx].push_back(static_cast<int>(m));
+        }
+    }
+
+    auto median_sorted = [](const std::vector<double>& v) -> double {
+        const size_t k = v.size();
+        return (k & 1u) ? v[k / 2] : 0.5 * (v[k / 2 - 1] + v[k / 2]);
+    };
+
+    std::vector<double> bud_d, bud_dev;
+    int n_passed = 0;
+    for (size_t m = 0; m < n; ++m) {
+        if (!valid_pre[m]) {
+            qc_ok[m] = 0u;
+            huber_weight[m] = 0.0;
+            continue;
+        }
+        if (z[m] <= ch) {
+            qc_ok[m] = 1u;
+            huber_weight[m] = 1.0;
+            ++n_passed;
+            continue;
+        }
+        const auto obt = static_cast<ObsType>(obs[m].type);
+        bool pass = false;
+        if (is_radar_obs(obt)) {
+            pass = (z[m] <= cg_iso);
+        } else {
+            const bool is_sfc = (obt == ObsType::T2m || obt == ObsType::Q2m ||
+                                 obt == ObsType::U10m || obt == ObsType::V10m);
+            const double r_bud2 = is_sfc ? (60000.0 * 60000.0) : (120000.0 * 120000.0);
+            const int tx0 = std::max(0, std::min(ntx - 1, static_cast<int>(std::floor(static_cast<double>(obs[m].x_m) * inv_bt))));
+            const int ty0 = has_y ? std::max(0, std::min(nty - 1, static_cast<int>(std::floor(static_cast<double>(obs[m].y_m) * inv_bt)))) : 0;
+            const int tx_lo = std::max(0, tx0 - 1), tx_hi = std::min(ntx - 1, tx0 + 1);
+            const int ty_lo = has_y ? std::max(0, ty0 - 1) : 0, ty_hi = has_y ? std::min(nty - 1, ty0 + 1) : 0;
+            bud_d.clear();
+            for (int ty = ty_lo; ty <= ty_hi; ++ty) {
+                for (int tx = tx_lo; tx <= tx_hi; ++tx) {
+                    for (int nb : buckets[static_cast<size_t>(ty) * ntx + tx]) {
+                        if (nb == static_cast<int>(m)) continue;
+                        if (obs[nb].type != obs[m].type) continue;
+                        if (is_sfc && std::abs(static_cast<double>(obs[nb].land_mask) -
+                                               static_cast<double>(obs[m].land_mask)) > 0.5) continue;
+                        if (std::abs(static_cast<double>(obs[nb].z_m) -
+                                     static_cast<double>(obs[m].z_m)) > 500.0) continue;
+                        const double dxo = static_cast<double>(obs[nb].x_m) - static_cast<double>(obs[m].x_m);
+                        const double dyo = has_y ? (static_cast<double>(obs[nb].y_m) - static_cast<double>(obs[m].y_m)) : 0.0;
+                        if (dxo * dxo + dyo * dyo <= r_bud2) bud_d.push_back(d[nb]);
+                    }
+                }
+            }
+            if (bud_d.size() >= 2u) {
+                std::sort(bud_d.begin(), bud_d.end());
+                const double d_med = median_sorted(bud_d);
+                bud_dev.resize(bud_d.size());
+                for (size_t q = 0; q < bud_d.size(); ++q) bud_dev[q] = std::abs(bud_d[q] - d_med);
+                std::sort(bud_dev.begin(), bud_dev.end());
+                const double s_bud = std::max(sig_tot[m], 1.4826 * median_sorted(bud_dev));
+                pass = (std::abs(d[m] - d_med) <= 3.5 * s_bud) && (z[m] <= cg_res);
+            } else {
+                pass = (z[m] <= cg_iso);
+            }
+        }
+        if (pass) {
+            qc_ok[m] = 1u;
+            huber_weight[m] = ch / z[m];
+            ++n_passed;
+        } else {
+            qc_ok[m] = 0u;
+            huber_weight[m] = 0.0;
+        }
+    }
+    return n_passed;
+}
+
 LETKFStats assimilate_letkf(const Grid& grid, const ReferenceState& ref,
                             const LETKFConfig& cfg,
                             const std::vector<Observation>& obs_host,
@@ -1619,6 +1786,7 @@ int record_obs_slot(const Grid& grid, const ReferenceState& ref,
         KOKKOS_LAMBDA(int m, int& lcnt) {
             if (recorded(m) != 0) return;
             Observation ob = obs_dev(m);
+            if (is_cloud_only_obs(static_cast<ObsType>(ob.type))) return;
             if (Kokkos::abs(ob.time_s - t_now) > t_tol) return;
             for (int e = 0; e < ne; ++e) {
                 yb_vals(m, e) = eval_obs_operator(
