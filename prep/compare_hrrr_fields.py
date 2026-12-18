@@ -354,7 +354,7 @@ def _render_3pane_jet(
 
     for ptitle, pdata, x0 in ((truth_label, truth_2d, 0.068), ("ECHO 2 km", echo_2d, 0.378), ("HRRR 3 km", hrrr_2d, 0.688)):
         ax = fig.add_axes([x0, 0.06, pw, 0.78], facecolor="#FFFFFF")
-        ax.imshow(np.ma.masked_invalid(pdata), origin="lower", cmap=_JET_CMAP, vmin=10.0, vmax=70.0, interpolation="bilinear", zorder=2)
+        ax.imshow(np.ma.masked_invalid(pdata), origin="lower", cmap=_JET_CMAP, vmin=10.0, vmax=70.0, interpolation="nearest", zorder=2)
         for segs, col, lw, zo in crop_layers:
             if segs:
                 ax.add_collection(LineCollection(segs, colors=col, linewidths=lw * 0.8, zorder=zo, antialiased=True))
@@ -500,7 +500,7 @@ def _render_2pane(
     for ptitle, pdata, x0 in (("ECHO 2 km", echo_2d, 0.072), ("HRRR 3 km", hrrr_2d, 0.535)):
         ax = fig.add_axes([x0, 0.06, pw, 0.78], facecolor="#FFFFFF")
         ma = np.ma.masked_invalid(pdata)
-        ax.imshow(ma, origin="lower", cmap=cmap, vmin=vmin, vmax=vmax, interpolation="bilinear", zorder=2)
+        ax.imshow(ma, origin="lower", cmap=cmap, vmin=vmin, vmax=vmax, interpolation="nearest", zorder=2)
         for segs, col, lw, zo in crop_layers:
             if segs:
                 ax.add_collection(LineCollection(segs, colors=col, linewidths=lw * 0.85, zorder=zo, antialiased=True))

@@ -2114,6 +2114,205 @@ void test_p3_rime_density_and_porosity_sublimation() {
     }
 }
 
+// ============================================================================
+// 12. Track 2 Bare-Land Thermal Inertia, MYNN Ekman Backing, & Track 3 Deep-Cloud PBL Cap
+// ============================================================================
+void test_track2_and_track3_pbl_sfc_fixes() {
+    std::cout << "\n[Test 12] Track 2 Bare-Land Thermal Inertia, MYNN Ekman Backing, & Deep-Cloud PBL Cap\n";
+
+    echo::GridConfig gcfg;
+    gcfg.nx = 2; gcfg.ny = 2; gcfg.nz = 60;
+    gcfg.dx = 2000.0; gcfg.dy = 2000.0;
+    gcfg.z_top = 32000.0; gcfg.dz_stretch = 2.2;
+    echo::Grid g60(gcfg);
+
+    // 12.1 Bare-land Dec midday diurnal warming (40N 88W, doy=339, 12Z->24Z, snow-free loam soil)
+    {
+        CoupledDiurnalCol col;
+        const double tsoil_init[4] = {283.27, 283.27, 283.27, 283.27};
+        init_winter_sounding(col, g60, 282.45, 0.55, 6.0, 40.0, -88.0,
+                             0.0, 0.126, 0.203, 0.96, 0.331, 0.149, tsoil_init);
+        col.tskin_v = 283.27f;
+
+        const double dt = 60.0;
+        const double f_cor = 1.0e-4;
+        const double u_geo = 6.0;
+        echo::radiation::compute_radiation_column(col, col.nz, 339, 12.0 * 3600.0, true, true);
+        echo::surface::refresh_u10m_v10m_column(col);
+
+        double t2_14z = 0.0, t2_18z = 0.0, tsl0_14z = 0.0, tsl0_18z = 0.0;
+        double hfx_18z = 0.0, lhfx_18z = 0.0, lhfx_24z = 0.0;
+        for (int step = 1; step <= 12 * 60; ++step) {
+            const double sim_t = (step - 1) * dt;
+            if ((step - 1) % 5 == 0) {
+                echo::radiation::compute_radiation_column(col, col.nz, 339, 12.0 * 3600.0 + sim_t, true, true);
+            }
+            echo::surface::step_surface_column(col, dt, 0.0f);
+            echo::turbulence::step_pbl_scalars_and_tke_column(col, col.nz, dt, 2000.0f, true, true);
+
+            double spd0 = std::hypot(static_cast<double>(col.u[0]), static_cast<double>(col.v[0]));
+            double tmag = std::hypot(static_cast<double>(col.tx_v), static_cast<double>(col.ty_v));
+            double c_drag = (spd0 > 0.05) ? (tmag / spd0) : 0.0;
+            DiurnalMomCol ucol{col.rhob, col.km_v, col.dzs, col.dzw, col.u};
+            DiurnalMomCol vcol{col.rhob, col.km_v, col.dzs, col.dzw, col.v};
+            echo::turbulence::step_pbl_momentum_column(ucol, col.nz, dt, 0.0, c_drag);
+            echo::turbulence::step_pbl_momentum_column(vcol, col.nz, dt, 0.0, c_drag);
+
+            const double ang = f_cor * dt;
+            const double ca = std::cos(ang), sa = std::sin(ang);
+            for (int k = 0; k < col.nz; ++k) {
+                double du = static_cast<double>(col.u[k]) - u_geo;
+                double dv = static_cast<double>(col.v[k]);
+                col.u[k] = static_cast<echo::Real>(u_geo + ca * du + sa * dv);
+                col.v[k] = static_cast<echo::Real>(-sa * du + ca * dv);
+                col.thp_v[k] += static_cast<echo::Real>(static_cast<double>(col.rad_v[k]) * dt);
+            }
+            echo::surface::refresh_u10m_v10m_column(col);
+
+            if (step == 2 * 60) { t2_14z = col.t2_v; tsl0_14z = col.tsoil[0]; }
+            if (step == 6 * 60) {
+                t2_18z = col.t2_v; tsl0_18z = col.tsoil[0];
+                hfx_18z = col.hfx_v; lhfx_18z = col.lhfx_v;
+            }
+            if (step == 12 * 60) { lhfx_24z = col.lhfx_v; }
+        }
+        const double dt2_mid   = t2_18z - t2_14z;
+        const double dtsl0_mid = tsl0_18z - tsl0_14z;
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [12.1] Dec bare-land 14Z->18Z: dT2m=+" << dt2_mid
+                  << " K, dTsoil0=+" << dtsl0_mid << " K, 18Z HFX=" << hfx_18z
+                  << " / LHFX=" << lhfx_18z << " W/m^2, 24Z LHFX=" << lhfx_24z << " W/m^2\n";
+        check(dt2_mid >= 2.0 && dt2_mid <= 6.2 && dtsl0_mid >= 0.3 && dtsl0_mid <= 3.0 &&
+                  lhfx_18z > 25.0 && hfx_18z < 75.0 && lhfx_24z < 5.0,
+              "Track 2 (12.1): bare-land silt-loam thermal inertia + beta_day tames midday T2m overshoot & keeps night closure");
+    }
+
+    // 12.2 Marine weakly-unstable Ekman spiral (SST = T_air + 2 K, Ug = 12 m/s, 36h)
+    {
+        CoupledDiurnalCol col;
+        init_stretched_60_metrics(col, g60);
+        const double ug = 12.0;
+        const double th_sfc = 285.0;
+        const double rd_cp = echo::phys::Rd / echo::phys::cp;
+        double p = 101325.0;
+        for (int k = 0; k < col.nz; ++k) {
+            double z = static_cast<double>(col.zs[k]);
+            double th = (z < 1000.0) ? (th_sfc + 0.0005 * z) : (th_sfc + 0.5 + 0.004 * (z - 1000.0));
+            double pi = std::pow(p / echo::phys::p0, rd_cp);
+            double T = th * pi;
+            if (k > 0) {
+                p *= std::exp(-echo::phys::g * (z - static_cast<double>(col.zs[k - 1])) / (echo::phys::Rd * T));
+                pi = std::pow(p / echo::phys::p0, rd_cp);
+                T = th * pi;
+            }
+            col.thb[k] = static_cast<echo::Real>(th);
+            col.pib[k] = static_cast<echo::Real>(pi);
+            col.rhob[k] = static_cast<echo::Real>(p / (echo::phys::Rd * T));
+            col.u[k] = static_cast<echo::Real>(ug);
+            col.v[k] = 0.0f;
+            col.tke_v[k] = 0.5f;
+        }
+        col.lm_v = 0.0f;
+        col.ice_v = 0.0f;
+        col.sst_v = static_cast<echo::Real>(th_sfc + 2.0);
+        col.tskin_v = col.sst_v;
+
+        const double dt = 60.0;
+        const double f_cor = 1.0e-4;
+        const double ang = f_cor * dt;
+        const double ca = std::cos(ang), sa = std::sin(ang);
+        for (int step = 1; step <= 36 * 60; ++step) {
+            echo::surface::step_surface_column(col, dt, 0.0f);
+            // Hold ocean thermal profile fixed to isolate steady-state Ekman momentum balance
+            col.thp_v.assign(col.nz, 0.0f);
+            echo::turbulence::step_pbl_scalars_and_tke_column(col, col.nz, dt, 2000.0f, false, true);
+            col.thp_v.assign(col.nz, 0.0f);
+            double spd0 = std::hypot(static_cast<double>(col.u[0]), static_cast<double>(col.v[0]));
+            double tmag = std::hypot(static_cast<double>(col.tx_v), static_cast<double>(col.ty_v));
+            double c_drag = (spd0 > 0.05) ? (tmag / spd0) : 0.0;
+            DiurnalMomCol ucol{col.rhob, col.km_v, col.dzs, col.dzw, col.u};
+            DiurnalMomCol vcol{col.rhob, col.km_v, col.dzs, col.dzw, col.v};
+            echo::turbulence::step_pbl_momentum_column(ucol, col.nz, dt, 0.0, c_drag);
+            echo::turbulence::step_pbl_momentum_column(vcol, col.nz, dt, 0.0, c_drag);
+            for (int k = 0; k < col.nz; ++k) {
+                double du = static_cast<double>(col.u[k]) - ug;
+                double dv = static_cast<double>(col.v[k]);
+                col.u[k] = static_cast<echo::Real>(ug + ca * du + sa * dv);
+                col.v[k] = static_cast<echo::Real>(-sa * du + ca * dv);
+            }
+            echo::surface::refresh_u10m_v10m_column(col);
+        }
+        const double u10_spd = std::hypot(static_cast<double>(col.u10_v), static_cast<double>(col.v10_v));
+        const double backing_deg = std::atan2(static_cast<double>(col.v10_v), static_cast<double>(col.u10_v)) * (180.0 / 3.14159265358979323846);
+        const double km_mid = static_cast<double>(col.km_v[3]);
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [12.2] Marine unstable Ekman (+2K, Ug=12): U10=" << u10_spd
+                  << " m/s (U10/Ug=" << (u10_spd / ug) << "), backing=" << backing_deg
+                  << " deg, Km(k=3)=" << km_mid << " m^2/s\n";
+        check(backing_deg >= 10.5 && backing_deg <= 18.0 && u10_spd <= 8.95 && u10_spd >= 7.5 && km_mid <= 15.0,
+              "Track 2 (12.2): MYNN l_inf & pure-TKE Km restore marine Ekman backing (>=10.5 deg) & curb U10 excess");
+    }
+
+    // 12.3 Track 3 deep-convective cloud cap above h_pbl (Km <= 20 m^2/s, Kh <= 10 m^2/s)
+    {
+        StandalonePBLCol dcol;
+        const int dnz = 36;
+        dcol.nz = dnz;
+        dcol.zw.resize(dnz + 1);
+        dcol.zs.resize(dnz);
+        dcol.dzs.assign(dnz, 250.0f);
+        dcol.dzw.assign(dnz + 1, 250.0f);
+        for (int k = 0; k <= dnz; ++k) dcol.zw[k] = static_cast<echo::Real>(k * 250.0);
+        for (int k = 0; k < dnz; ++k) dcol.zs[k] = static_cast<echo::Real>((k + 0.5) * 250.0);
+        dcol.thb.resize(dnz);
+        dcol.pib.resize(dnz);
+        dcol.rhob.assign(dnz, 0.9f);
+        dcol.u.resize(dnz);
+        dcol.v.assign(dnz, 0.0f);
+        dcol.pip_v.assign(dnz, 0.0f);
+        dcol.thp_v.assign(dnz, 0.0f);
+        dcol.qv_v.assign(dnz, 0.010f);
+        dcol.qc_v.assign(dnz, 0.0f);
+        dcol.nc_v.assign(dnz, 0.0f);
+        dcol.tke_v.assign(dnz, 15.0f);  // Intense deep-convective updraft TKE
+        dcol.km_v.assign(dnz, 1.0f);
+        dcol.kh_v.assign(dnz, 1.0f);
+        for (int k = 0; k < dnz; ++k) {
+            double z = static_cast<double>(dcol.zs[k]);
+            // Well-mixed 1 km PBL with strong cap at 1 km so h_pbl stays ~1000 m,
+            // plus deep supercell cloud column from 1.5 km to 7.5 km with strong shear!
+            dcol.thb[k] = static_cast<echo::Real>((z < 1000.0) ? 300.0 : (304.0 + 0.004 * (z - 1000.0)));
+            dcol.pib[k] = static_cast<echo::Real>(std::max(0.55, 1.0 - 0.000035 * z));
+            dcol.u[k]   = static_cast<echo::Real>(5.0 + 0.004 * z);
+            if (z >= 1500.0 && z <= 7500.0) {
+                dcol.qc_v[k] = 1.5e-3f;
+                dcol.nc_v[k] = 2.0e8f;
+            }
+        }
+        dcol.hfx_v = 120.0f;
+        dcol.lhfx_v = 100.0f;
+        dcol.ustar_v = 0.4f;
+        dcol.lat_sfc_v = static_cast<echo::Real>(echo::phys::Lv);
+
+        echo::turbulence::step_pbl_scalars_and_tke_column(dcol, dnz, 60.0, echo::Real(2000.0), true, true);
+        double max_km_deep = 0.0, max_kh_deep = 0.0;
+        int n_deep = 0;
+        for (int k = 0; k < dnz; ++k) {
+            if (dcol.zs[k] > dcol.pblh_v && dcol.qc_v[k] > 1.0e-5f) {
+                max_km_deep = std::max(max_km_deep, static_cast<double>(dcol.km_v[k]));
+                max_kh_deep = std::max(max_kh_deep, static_cast<double>(dcol.kh_v[k]));
+                ++n_deep;
+            }
+        }
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [12.3] Deep convective cloud above h_pbl=" << dcol.pblh_v
+                  << " m (n=" << n_deep << " levels): max Km=" << max_km_deep
+                  << " m^2/s (<=20), max Kh=" << max_kh_deep << " m^2/s (<=10)\n";
+        check(n_deep >= 15 && max_km_deep <= 20.05 && max_kh_deep <= 10.05 && max_km_deep > 1.0,
+              "Track 3 (12.3): resolved deep convection above h_pbl caps Km <= 20 and Kh <= 10 m^2/s");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -2133,6 +2332,7 @@ int main(int argc, char* argv[]) {
         test_nocturnal_diurnal_column_physics();
         test_tier1_convective_and_nocturnal_fixes();
         test_p3_rime_density_and_porosity_sublimation();
+        test_track2_and_track3_pbl_sfc_fixes();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";

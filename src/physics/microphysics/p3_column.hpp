@@ -106,6 +106,23 @@ ECHO_INLINE Real p3_ice_ni_min(Real qi, Real qir, Real bir) {
     return qi / m_max;
 }
 
+// Stage-A bimodal ni-dilution guard (Milbrandt & Morrison 2016, JAS Part III):
+// active ONLY once genuine rimed graupel/hail mass occupies the single ice category
+// (qir > 0.1 g/kg, smooth ramp to 0.5 g/kg), so initial storm glaciation, winter snow,
+// and stratiform clouds (fr ~ 0 or qir <= 0.1 g/kg) stay 100% untouched while mature
+// hail cores are protected from 10^5..10^8 kg^-1 small-crystal ni collapse.
+ECHO_INLINE Real p3_bimodal_nuc_weight(Real qi, Real qir, Real& fr_out) {
+    constexpr Real q_tiny = Real(1.0e-12);
+    if (qi <= q_tiny) {
+        fr_out = Real(0.0);
+        return Real(1.0);
+    }
+    fr_out = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), qir / qi));
+    Real f_core = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (qir - Real(1.0e-4)) * Real(2500.0)));
+    Real om = Real(1.0) - fr_out * f_core;
+    return om * om;
+}
+
 // Raindrop mean diameter and analytical exponential-PSD mass/number-weighted fall speeds
 // (Morrison & Milbrandt 2015 / Atlas-Ulbrich integrated over N(D) = N0 * exp(-lambda * D))
 ECHO_INLINE void compute_rain_fallspeed(Real qr, Real nr, Real rho_air,
@@ -341,10 +358,20 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                 if (T < Real(233.15)) {
                     if (qc_k > q_tiny) {
                         Real dqf = qc_k;
+                        Real fr_hom = Real(0.0);
+                        Real nuc_w_hom = p3_bimodal_nuc_weight(qi_k, qir_k, fr_hom);
                         qc_k = Real(0.0);
                         nc_k = Real(0.0);
+                        if (fr_hom > Real(0.5) && nuc_w_hom < Real(0.99)) {
+                            Real dq_accr_i = (Real(1.0) - nuc_w_hom) * dqf;
+                            Real rho_r_cur = (bir_k > Real(1.0e-15) && qir_k > q_tiny)
+                                                 ? Kokkos::max(Real(100.0), Kokkos::min(Real(900.0), qir_k / bir_k))
+                                                 : Real(500.0);
+                            qir_k += dq_accr_i;
+                            bir_k += dq_accr_i / rho_r_cur;
+                        }
                         qi_k += dqf;
-                        ni_k += dqf / Real(4.2e-12);
+                        ni_k += nuc_w_hom * (dqf / Real(4.2e-12));
                         th_tot += (lf_r / (cp_r * pi_tot)) * dqf;
                         T = Kokkos::max(Real(150.0), Kokkos::min(Real(380.0), th_tot * pi_tot));
                     }
@@ -367,9 +394,11 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                     Real qs_i = qsat_from_es(es_i, p_tot);
                     Real super_i = qv_k - qs_i;
                     if ((qc_k > q_tiny || qv_k > Real(1.15) * qs_i) && super_i > Real(1.0e-6)) {
+                        Real fr_nuc = Real(0.0);
+                        Real nuc_w = p3_bimodal_nuc_weight(qi_k, qir_k, fr_nuc);
                         Real dT_nuc = Kokkos::max(Real(0.0), Kokkos::min(Real(45.0), t0_r - T));
                         Real n_cooper = Real(5.0) * p3_fast_exp(Real(0.304) * dT_nuc) / rho;
-                        n_cooper = Kokkos::min(Real(5.0e5), n_cooper);
+                        n_cooper = Kokkos::min(Real(5.0e5), n_cooper) * nuc_w;
                         if (ni_k < n_cooper) {
                             Real dn_nuc = n_cooper - ni_k;
                             Real dq_nuc = Kokkos::min(Real(0.5) * super_i, dn_nuc * Real(1.0e-12));
@@ -384,6 +413,8 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                     // Bigg (1953) / Morrison & Milbrandt (2015) immersion freezing of cloud droplets & raindrops
                     // B' = 100 m^-3 s^-1, a' = 0.66 K^-1 -> B' / rho_w = 0.1 kg^-1 s^-1
                     if (qc_k > q_tiny && T < Real(269.15)) {
+                        Real fr_b = Real(0.0);
+                        Real nuc_w_b = p3_bimodal_nuc_weight(qi_k, qir_k, fr_b);
                         Real exp_b = p3_fast_exp(Real(0.66) * Kokkos::max(Real(0.0), Kokkos::min(Real(36.0), t0_r - T))) - Real(1.0);
                         Real nc_safe = Kokkos::max(Real(1.0e5), nc_k);
                         Real v_drop_c = qc_k / (static_cast<Real>(phys::rho_w) * nc_safe);
@@ -392,8 +423,16 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                         Real dn_imm = nc_k * prob_frz;
                         qc_k -= dq_imm;
                         nc_k = Kokkos::max(Real(0.0), nc_k - dn_imm);
+                        if (fr_b > Real(0.5) && nuc_w_b < Real(0.99)) {
+                            Real dq_accr_i = (Real(1.0) - nuc_w_b) * dq_imm;
+                            Real rho_r_cur = (bir_k > Real(1.0e-15) && qir_k > q_tiny)
+                                                 ? Kokkos::max(Real(100.0), Kokkos::min(Real(900.0), qir_k / bir_k))
+                                                 : Real(500.0);
+                            qir_k += dq_accr_i;
+                            bir_k += dq_accr_i / rho_r_cur;
+                        }
                         qi_k += dq_imm;
-                        ni_k += dn_imm;
+                        ni_k += nuc_w_b * dn_imm;
                         th_tot += (lf_r / (cp_r * pi_tot)) * dq_imm;
                         T = Kokkos::max(Real(150.0), Kokkos::min(Real(380.0), th_tot * pi_tot));
                     }
@@ -508,12 +547,14 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                             th_tot += (lf_r / (cp_r * pi_tot)) * dq_rim;
                             T = Kokkos::max(Real(150.0), Kokkos::min(Real(380.0), th_tot * pi_tot));
 
-                            // Hallett-Mossop rime splintering
+                            // Hallett-Mossop rime splintering (Stage-A bimodal ni-dilution guard)
                             if (T >= Real(265.15) && T <= Real(269.15)) {
+                                Real fr_hm = Real(0.0);
+                                Real nuc_w_hm = p3_bimodal_nuc_weight(qi_k, qir_k, fr_hm);
                                 Real hm_fac = (T < Real(267.15))
                                                   ? (T - Real(265.15)) * Real(0.5)
                                                   : (Real(269.15) - T) * Real(0.5);
-                                ni_k += Real(3.5e8) * hm_fac * dq_rim;
+                                ni_k += nuc_w_hm * Real(3.5e8) * hm_fac * dq_rim;
                             }
                         }
 

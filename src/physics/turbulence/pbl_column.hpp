@@ -52,6 +52,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
     constexpr Real c_eps  = Real(0.14);
 
     constexpr bool has_nc_acc     = requires(PBLColumnAccessor& c) { c.nc(0); };
+    constexpr bool has_kh_acc     = requires(PBLColumnAccessor& c) { c.kh(0); };
     constexpr bool has_rad_tend   = requires(const PBLColumnAccessor& c) { c.rad_tend(0); };
     constexpr bool has_latent_sfc = requires(const PBLColumnAccessor& c) { c.latent_sfc(); };
 
@@ -236,9 +237,9 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
         Real e_old  = Kokkos::max(e_floor, col.tke(k));
         Real sqrt_e = Kokkos::sqrt(e_old);
 
-        // Blackadar + buoyancy + gray-zone scale-aware master mixing length
+        // Blackadar + buoyancy + gray-zone scale-aware master mixing length (MYNN l_T ~= 0.08 * h_pbl)
         Real l_sfc = kappa * z_agl;
-        Real l_inf = Kokkos::max(Real(40.0), Real(0.20) * h_pbl);
+        Real l_inf = Kokkos::min(Real(120.0), Kokkos::max(Real(15.0), Real(0.08) * h_pbl));
         Real l_mix = (l_sfc * l_inf) / (l_sfc + l_inf);
         Real l_gz  = Real(0.25) * dx_eff;
         l_mix = Kokkos::min(l_mix, l_gz);
@@ -261,8 +262,14 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
             fm_s = Real(1.0) / (Real(1.0) + Real(3.5) * ri_loc);
             fh_s = Real(1.0) / (Real(0.90) * (Real(1.0) + Real(8.0) * ri_loc));
         }
-        const Real kh_cap = (has_moist && qc_k > Real(1.0e-5)) ? Real(50.0) : Real(400.0);
-        Real km_k = Kokkos::min(Real(350.0), c_k * l_mix * sqrt_e * fm_s);
+        // In-cloud turbulent diffusivity caps: keep shallow PBL clouds well-mixed (Kh <= 50 m^2/s),
+        // while capping resolved deep convection above h_pbl (Km <= 20, Kh <= 10 m^2/s) to preserve
+        // 0-6 km storm shear and prevent non-conserved (theta, qv) updraft cooling / anvil pumping.
+        const bool in_cloud_k = (has_moist && qc_k > Real(1.0e-5));
+        const bool deep_cld_k = (in_cloud_k && z_agl > h_pbl);
+        const Real km_cap = deep_cld_k ? Real(20.0) : Real(350.0);
+        const Real kh_cap = deep_cld_k ? Real(10.0) : (in_cloud_k ? Real(50.0) : Real(400.0));
+        Real km_k = Kokkos::min(km_cap, c_k * l_mix * sqrt_e * fm_s);
         Real kh_k = Kokkos::min(kh_cap, c_k * l_mix * sqrt_e * fh_s);
 
         // TKE shear production minus buoyancy destruction (Ri_crit = 0.31, prod <= 0 for Ri >= 0.39).
@@ -304,21 +311,25 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
         // Guarded nocturnal SBL & free-troposphere floors: allow realistic nocturnal decoupling
         // when Ri > 0.25 without over-collapsing windy nocturnal layers or steep-terrain shear.
         Real km_min = (ri_loc > Real(0.25)) ? Real(0.05) : Real(0.15);
-        Real km_upd = Kokkos::max(km_min, Kokkos::min(Real(350.0), c_k * l_mix * Kokkos::sqrt(e_new) * fm_s));
+        Real km_upd = Kokkos::max(km_min, Kokkos::min(km_cap, c_k * l_mix * Kokkos::sqrt(e_new) * fm_s));
         Real kh_min = (ri_loc > Real(0.25)) ? Real(0.015) : Real(0.05);
         Real kh_upd = Kokkos::max(kh_min, Kokkos::min(kh_cap, c_k * l_mix * Kokkos::sqrt(e_new) * fh_s));
 
-        // Scale-aware Shin-Hong / YSU convective CBL K-profile inside z < h_PBL
-        if (wtv0 > Real(0.0) && z_agl < h_pbl && h_pbl > Real(100.0)) {
+        // Scale-aware convective CBL K-profile for scalars inside z < h_PBL using pure buoyant w*
+        // (never shear u*), keeping momentum Km purely prognostic MYNN TKE so weakly unstable marine
+        // and continental boundary layers retain realistic Ekman backing and 10 m wind speeds.
+        if (wtv0 > Real(0.0) && wstar > Real(0.05) && z_agl < h_pbl && h_pbl > Real(100.0)) {
             Real sigma  = z_agl / h_pbl;
             Real om_sig = Real(1.0) - sigma;
-            Real km_cbl = p_loc * kappa * ws_mix * z_agl * om_sig * om_sig;
-            Real kh_cbl = km_cbl / Real(0.75);
-            km_upd = Kokkos::max(km_upd, Kokkos::min(Real(350.0), km_cbl));
+            Real w_cbl  = Real(0.8434) * wstar;
+            Real kh_cbl = (p_loc * kappa * w_cbl * z_agl * om_sig * om_sig) / Real(0.75);
             kh_upd = Kokkos::max(kh_upd, Kokkos::min(kh_cap, kh_cbl));
         }
 
         col.km(k) = km_upd;
+        if constexpr (has_kh_acc) {
+            col.kh(k) = kh_upd;
+        }
         kh_col[k] = kh_upd;
         const Real fo_thresh = Real(5.0e-5) * dzs_cur * dzs_cur;
         const bool in_pbl_k  = (z_agl <= h_pbl);

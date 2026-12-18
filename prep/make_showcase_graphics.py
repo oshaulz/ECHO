@@ -444,9 +444,9 @@ def _single_panel_pil(
         ax.legend(handles=handles, loc="lower right", ncol=4, fontsize=7.6, frameon=True, facecolor="#FFFFFF", edgecolor="#CBD5E1", framealpha=0.92)
     elif alpha_ramp is not None:
         rgba = _to_rgba_with_alpha_ramp(np.nan_to_num(data, nan=vmin - 10.0), cmap, vmin, vmax, alpha_lo=alpha_ramp[0], alpha_hi=alpha_ramp[1], min_alpha=alpha_ramp[2])
-        ax.imshow(rgba, origin="lower", interpolation="bilinear", zorder=2)
+        ax.imshow(rgba, origin="lower", interpolation="nearest", zorder=2)
     else:
-        ax.imshow(np.ma.masked_invalid(data), origin="lower", cmap=cmap, vmin=vmin, vmax=vmax, interpolation="bilinear", zorder=2)
+        ax.imshow(np.ma.masked_invalid(data), origin="lower", cmap=cmap, vmin=vmin, vmax=vmax, interpolation="nearest", zorder=2)
 
     if contour2_data is not None and contour2_levels:
         cd2 = np.ma.masked_invalid(contour2_data)
@@ -513,9 +513,9 @@ def _two_panel_pil(
         ax = fig.add_axes([x_ax, 0.06, pw, 0.78], facecolor="#FFFFFF")
         if aramp is not None:
             rgba = _to_rgba_with_alpha_ramp(np.nan_to_num(data, nan=vmin - 10.0), cmap, vmin, vmax, alpha_lo=aramp[0], alpha_hi=aramp[1], min_alpha=aramp[2])
-            ax.imshow(rgba, origin="lower", interpolation="bilinear", zorder=2)
+            ax.imshow(rgba, origin="lower", interpolation="nearest", zorder=2)
         else:
-            ax.imshow(np.ma.masked_invalid(data), origin="lower", cmap=cmap, vmin=vmin, vmax=vmax, interpolation="bilinear", zorder=2)
+            ax.imshow(np.ma.masked_invalid(data), origin="lower", cmap=cmap, vmin=vmin, vmax=vmax, interpolation="nearest", zorder=2)
         for segs, col, lw, zo in layers:
             if segs:
                 ax.add_collection(LineCollection(segs, colors=col, linewidths=lw * 0.75, zorder=zo, antialiased=True))
@@ -571,9 +571,9 @@ def _four_panel_pil(
         aramp = spc.get("alpha_ramp")
         if aramp is not None:
             rgba = _to_rgba_with_alpha_ramp(np.nan_to_num(data, nan=vmin - 10.0), cmap, vmin, vmax, alpha_lo=aramp[0], alpha_hi=aramp[1], min_alpha=aramp[2])
-            ax.imshow(rgba, origin="lower", interpolation="bilinear", zorder=2)
+            ax.imshow(rgba, origin="lower", interpolation="nearest", zorder=2)
         else:
-            ax.imshow(np.ma.masked_invalid(data), origin="lower", cmap=cmap, vmin=vmin, vmax=vmax, interpolation="bilinear", zorder=2)
+            ax.imshow(np.ma.masked_invalid(data), origin="lower", cmap=cmap, vmin=vmin, vmax=vmax, interpolation="nearest", zorder=2)
 
         if spc.get("contour2") is not None and spc.get("contour2_levels"):
             cd2 = np.ma.masked_invalid(spc["contour2"])

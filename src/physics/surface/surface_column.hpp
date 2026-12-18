@@ -318,14 +318,16 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             Real(1.0e-5),
             z0_for_h * Kokkos::exp(-Real(0.4) * Real(0.1) * Kokkos::sqrt(Kokkos::max(Real(0.0), re_star))));
 
-        // Couple soil moisture availability to top-layer q_soil when positive,
-        // and apply Jarvis (1976) SW-gated canopy stomatal closure so nocturnal
-        // transpiration collapses to cuticular/bare-soil floor (<= 0.04) when SW_down == 0.
+        // Couple soil moisture availability to top-layer q_soil when positive (mild modulation
+        // without double-penalizing soil_avail, which already encodes landuse/soil moisture),
+        // and apply Jarvis (1976) SW-gated canopy stomatal closure so nocturnal transpiration
+        // collapses to cuticular/bare-soil floor (<= 0.04) when SW_down == 0.
         Real beta_day = col.soil_avail();
         if constexpr (has_qsoil0) {
             Real qs0 = col.q_soil0();
             if (qs0 > Real(0.0)) {
-                Real q_fac = Kokkos::max(Real(0.05), Kokkos::min(Real(1.3), (qs0 - Real(0.05)) / Real(0.23)));
+                Real q_fac = Kokkos::max(Real(0.70), Kokkos::min(Real(1.25),
+                                         Real(0.65) + Real(1.6) * (qs0 - Real(0.05))));
                 beta_day = Kokkos::max(Real(0.02), Kokkos::min(Real(1.0), beta_day * q_fac));
             }
         }
@@ -360,20 +362,24 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             }
         }
         const SolverReal q_norm = (q_moist - SolverReal(0.05)) / SolverReal(0.40);
-        const SolverReal k_soil = SolverReal(0.65) + SolverReal(0.55) * q_norm;       // 0.65 (dry) -> 1.20 (wet) W m^-1 K^-1
-        const SolverReal c_vol  = SolverReal(1.60e6) + SolverReal(0.55e6) * q_norm;   // 1.60e6 -> 2.15e6 J m^-3 K^-1
+        // Continental silt-loam soil thermal properties (Farouki 1981 / Peters-Lidard 1998):
+        // avoids dry-sand overheating on snow-free winter land while snowpack r_snow dominates under snow.
+        const SolverReal k_soil = SolverReal(1.30) + SolverReal(0.75) * q_norm;       // 1.30 (dry) -> 2.05 (wet) W m^-1 K^-1
+        const SolverReal c_vol  = SolverReal(2.20e6) + SolverReal(0.65e6) * q_norm;   // 2.20e6 -> 2.85e6 J m^-3 K^-1
         const SolverReal dt_s = static_cast<SolverReal>(dt);
         const SolverReal ts0  = static_cast<SolverReal>(ts_l);
         const SolverReal fs_s = static_cast<SolverReal>(f_snow);
 
         // Radiative active-layer skin heat capacity: ~22-35 kJ m^-2 K^-1 over snow (diurnal active snow layer,
-        // with <=273.15 K melt cap preventing midday superheating) and ~25 kJ m^-2 K^-1 over bare land/litter.
+        // with <=273.15 K melt cap preventing midday superheating) and ~110 kJ m^-2 K^-1 over bare/vegetated
+        // land (~4.5 cm loam + canopy/litter diurnal thermal inertia, eliminating midday T2m overshoot and
+        // premature sunset cooling without altering snow-covered surfaces).
         const SolverReal c_snow_eff = Kokkos::min(SolverReal(3.5e4),
                                                   SolverReal(2.2e4) + SolverReal(200.0) * static_cast<SolverReal>(swe));
-        const SolverReal c_skin  = (SolverReal(1.0) - fs_s) * SolverReal(2.5e4) + fs_s * c_snow_eff;
+        const SolverReal c_skin  = (SolverReal(1.0) - fs_s) * SolverReal(1.10e5) + fs_s * c_snow_eff;
         // Cap 1-layer snow conduction path to the diurnal damping depth (~6.5 cm at k_snow = 0.16 W m^-1 K^-1)
         // so deep snowpacks retain realistic interior snowpack admittance (~2.2 W m^-2 K^-1 instead of 0.39),
-        // plus stability-aware bare-land skin/litter resistance (IFS HTESSEL Lambda_sk ~ 10 W m^-2 K^-1 stable, ~15 unstable).
+        // plus stability-aware bare-land skin/litter resistance (g_skin ~ 23 W m^-2 K^-1 daytime, ~14.5 stable).
         const SolverReal d_snow  = static_cast<SolverReal>(swe) / SolverReal(200.0);
         const SolverReal r_soil0 = SolverReal(0.5) * dz_soil[0] / k_soil;
         const SolverReal pi_sfc_l = static_cast<SolverReal>(pi1_v) +
@@ -383,7 +389,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
         const SolverReal dth_sk = static_cast<SolverReal>(th1) - ts0 / pi_sfc_l;
         const SolverReal s_stab = Kokkos::max(SolverReal(0.0), Kokkos::min(SolverReal(1.0),
                                   (dth_sk + SolverReal(0.5)) / SolverReal(2.0)));
-        const SolverReal r_skin_bare = (SolverReal(1.0) - fs_s) * (SolverReal(0.015) + SolverReal(0.030) * s_stab);
+        const SolverReal r_skin_bare = (SolverReal(1.0) - fs_s) * (SolverReal(0.010) + SolverReal(0.025) * s_stab);
         const SolverReal r_snow  = Kokkos::min(SolverReal(0.5) * d_snow, SolverReal(0.055)) / SolverReal(0.16);
         const SolverReal g_skin  = SolverReal(1.0) / (r_soil0 + r_skin_bare + r_snow);
 
@@ -571,7 +577,8 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
         if constexpr (has_qsoil0) {
             const Real qs0 = col.q_soil0();
             if (qs0 > Real(0.0)) {
-                const Real q_fac = Kokkos::max(Real(0.05), Kokkos::min(Real(1.3), (qs0 - Real(0.05)) / Real(0.23)));
+                const Real q_fac = Kokkos::max(Real(0.70), Kokkos::min(Real(1.25),
+                                               Real(0.65) + Real(1.6) * (qs0 - Real(0.05))));
                 beta_day = Kokkos::max(Real(0.02), Kokkos::min(Real(1.0), beta_day * q_fac));
             }
         }
