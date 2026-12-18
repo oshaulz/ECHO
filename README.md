@@ -16,22 +16,41 @@ GPU-native, convection-allowing numerical weather prediction (NWP) model and ens
 
 ## Speed
 
-Measured on a **single 80 GB NVIDIA H100 (SM90)** with full physics (`dt = 60 s`, Zstd NetCDF-4 output):
+Measured on a **single 80 GB NVIDIA H100 (SM90)** with full physics (`dt = 60 s`, 4th-order `CS08-PPM` FFSL, Zstd/Deflate NetCDF-4):
 
-| Domain | Grid (Cells) | Compute Speed | Real-Time Factor | Wall Time |
+| Domain | Grid (Cells) | Speed | Real-Time Factor | Notes |
 | :--- | :--- | :---: | :---: | :--- |
-| **Southern Plains 2 km** (`n_ens = 1`) | `640 × 512 × 60` (19.7M) | **`93 ms/step`** (`6.2 s/fh`) | **`580×` RT** | **`37 s`** for 6 h |
-| **Continental North America 2 km** (`n_ens = 1`) | `3200 × 2560 × 60` (491.5M) | **`1.59 s/step`** (`309 MCUPS`) | **`37.7×` RT** | **`~1.9 h`** for 72 h *(v3 compute; updating with v4)* |
-
-GPU Surface OI runs in **`0.01 s`** (regional) / **`0.19 s`** (continental), and 15-min pre-forecast radar LH-IAU warm-start cycles run in **`1.4 s`**.
+| **Southern Plains 2 km** (`n_ens = 1`) | `640 × 512 × 60` (19.7M) | **`7.9 s/fh`** (`121 ms/step`) | **`456×` RT** | **`47 s`** for 6 h (`0.01 s` GPU Surface OI, `1.4 s` 15-min LH-IAU cycle) |
+| **Continental North America 2 km** (`n_ens = 1`) | `3200 × 2560 × 60` (491.5M) | **`1.53–1.63 s/step`** (`302–321 MCUPS`) | **`37–39×` RT** | `0.12 s` GPU Surface OI on 11,373 obs (`Step3_RHS` `134 ms`, `Step4_Helm` `375 ms`) |
 
 ## 72 h Continental 2 m Temperature (2 km North America)
 
 https://github.com/user-attachments/assets/344ff4c4-641f-4e52-ad2e-ce99500e866e
 
-## Benchmarks (ECHO 2 km vs. NOAA HRRR 3 km)
+## Benchmarks & Validation
 
-Continental North America 2 km (`3200 × 2560 × 60`, `dt = 60 s`, initialized `2026-12-15 12Z`) on a single 80 GB NVIDIA H100 *(updating with v4 H100 Continental + Southern Plains verification as soon as the live benchmark run finishes)*:
+![ECHO 2 km v4 Validation](assets/benchmarks/echo_v4_validation.png)
+
+### Southern Plains 2 km Outbreak (`2026-12-05 21Z → 03Z`, ECHO v4 vs. v3, GDPS 15 km & NOAA HRRR 3 km)
+
+Verified against **133 live METAR/ASOS stations (`+03 h / 00Z`)** and **Observed MRMS (`+01..+06 h`)** on `640 × 512 × 60`:
+
+| Surface Metric (`+03 h`, n = 129–133) | GDPS 15 km (LBC) | ECHO 2 km v3 | **ECHO 2 km v4** | Skill vs. GDPS |
+| :--- | :---: | :---: | :---: | :---: |
+| **2 m Temp RMSE / Bias (K) ↓** | 1.886 / `-0.08` | 1.772 / `-1.28` | **1.266** / **`-0.50`** | **`+32.9%`** |
+| **2 m Moisture RMSE / Bias (g/kg) ↓** | 1.006 / `-0.37` | 0.905 / `-0.22` | **0.891** / **`-0.05`** | **`+11.4%`** |
+| **10 m Meridional Wind `V10m` RMSE (m/s) ↓** | 2.778 | 2.001 | **1.925** | **`+30.7%`** |
+| **10 m Wind Speed RMSE (m/s) ↓** | 2.427 | 1.923 | **1.854** | **`+23.6%`** |
+| **10 m Wind Vector RMSE / Dir MAE ↓** | 3.423 / `33.0°` | 2.632 / `26.3°` | **2.613** / **`25.1°`** | **`+23.7%`** |
+
+| Radar & Storm Structure (vs. MRMS) | HRRR 3 km | ECHO 2 km v3 | **ECHO 2 km v4** |
+| :--- | :---: | :---: | :---: |
+| **`+03 h` MRMS FSS 20 km (`≥35 dBZ`) ↑** | 0.281 | 0.309 | **0.296** *(beats HRRR)* |
+| **`+06 h` MRMS FSS 20 / 40 km (`≥15 dBZ`) ↑** | 0.681 / 0.733 | 0.733 / 0.788 | **0.734 / 0.788** (`FBI = 0.94`) |
+| **Peak Updraft `max w` / `UH 2–5 km`** | — | `20.4 m/s` / `452 m²/s²` | **`25.7 m/s` (`+26%`) / `624 m²/s²` (`+38%`)** |
+| **Peak Hail / SW TX Core `dBZ p99`** | — / `49.1 dBZ` | `31.9 mm` / `49.9 dBZ` | **`35.2 mm` / `52.3 dBZ`** |
+
+### Continental North America 2 km (`3200 × 2560 × 60`, `2026-12-15 12Z`)
 
 | Metric | +3 h (ECHO / HRRR) | +6 h (ECHO / HRRR) | +12 h (ECHO / HRRR) | +18 h (ECHO / HRRR) | +24 h (ECHO / HRRR) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -40,9 +59,7 @@ Continental North America 2 km (`3200 × 2560 × 60`, `dt = 60 s`, initialized `
 | **MRMS FSS 20 km (≥15 dBZ) ↑** | **0.653** / 0.648 | 0.598 / **0.606** | **0.631** / 0.624 | 0.489 / **0.523** | 0.364 / **0.394** |
 | **2 m Temp RMSE (K) ↓** | **4.22** / 4.55 | 4.70 / **4.43** | 6.18 / **5.83** | 8.54 / **7.21** | 6.91 / **5.21** |
 
-![Verification Skill Dashboard](assets/benchmarks/skill_dashboard.png)
-
-![Composite Reflectivity +12h](assets/benchmarks/compare_mrms_hrrr_f012.png)
+*See [docs/ECHO_V4_AUDIT_AND_VALIDATION.md](docs/ECHO_V4_AUDIT_AND_VALIDATION.md) for the full physics, numerical stability, and H100 verification audit.*
 
 ## Quick Start
 
