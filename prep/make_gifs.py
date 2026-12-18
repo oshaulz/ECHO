@@ -6,7 +6,7 @@ Single-pane, pure-white (#FFFFFF) layout with slim left-hand colorbar, real Natu
 Lambert Conformal grid (zero cartopy dependency, zero cartoon fallback), minimal top header,
 smooth low-end alpha ramps, and native 15-minute (or hourly) cadence support:
   1. na_dbz.mp4       — Composite Reflectivity (0..75 dBZ, <6 transparent, 6..16 alpha ramp)
-  2. na_t2m.mp4       — 2 m Temperature (-35..+30 C) with thin dashed 0 C isotherm
+  2. na_t2m.mp4       — 2 m Temperature (-35..+30 C)
   3. na_wind_mslp.mp4 — 10 m Wind Speed (0..30 m/s, smooth low-wind ramp) + 4 hPa MSLP isobars
   4. na_precip.mp4    — Total Accumulated Precipitation (mm, <0.25 transparent, 0.25..1.5 ramp)
 """
@@ -356,7 +356,6 @@ def _render_frame_rgb(task: dict[str, Any], ctx: dict[str, Any] | None = None) -
             [-30, -20, -10, 0, 10, 20, 30],
         )
         ax.imshow(field, origin="lower", cmap="RdYlBu_r", vmin=-35.0, vmax=30.0, interpolation="bilinear", zorder=1)
-        ax.contour(field, levels=[0.0], colors="#1F2937", linewidths=0.85, linestyles="--", origin="lower", zorder=7)
     elif kind == "wind":
         mslp = task.get("mslp")
         ttl = "10 m Wind & MSLP" if mslp is not None else "10 m Wind Speed"
@@ -742,6 +741,8 @@ def generate_gifs(
     fps: float | None = None,
     crf: int = 20,
     workers: int = 0,
+    only: set[str] | None = None,
+    skip_diagnostics: bool = False,
 ) -> list[Path]:
     """Render minimal NWS-style forecast animations (.mp4 default, or legacy .gif) with 15-min cadence support."""
     if Dataset is None:
@@ -761,7 +762,8 @@ def generate_gifs(
     })
 
     with Dataset(str(forecast_nc), "r") as nc:
-        print_hotspot_diagnostics(nc)
+        if not skip_diagnostics:
+            print_hotspot_diagnostics(nc)
         times_s = np.asarray(nc.variables["time_s"][:], dtype=np.float64)
         nt = len(times_s)
         subhourly = has_subhourly_cadence(times_s)
@@ -890,22 +892,25 @@ def generate_gifs(
                 )
 
         try:
+            def _want(key: str) -> bool:
+                return only is None or key in only
+
             # 1. Composite Reflectivity (0..75 dBZ, <6 transparent, 6..16 alpha ramp on pure white)
-            if "dbz_comp_mean" in nc.variables:
+            if _want("dbz") and "dbz_comp_mean" in nc.variables:
                 def _task_dbz(ti: int) -> dict[str, Any]:
                     d = _pool2d(np.asarray(nc.variables["dbz_comp_mean"][ti], dtype=np.float32), stride, "max")
                     return {"kind": "dbz", "time_str": _time_str(ti), "field": d}
                 _stream_series("dbz", _task_dbz)
 
-            # 2. 2 m Temperature (-35..+30 C) + thin dashed 0 C isotherm
-            if "t2m_mean" in nc.variables:
+            # 2. 2 m Temperature (-35..+30 C)
+            if _want("t2m") and "t2m_mean" in nc.variables:
                 def _task_t2m(ti: int) -> dict[str, Any]:
                     t = _pool2d(np.asarray(nc.variables["t2m_mean"][ti], dtype=np.float32) - 273.15, stride, "mean")
                     return {"kind": "t2m", "time_str": _time_str(ti), "field": t}
                 _stream_series("t2m", _task_t2m)
 
             # 3. 10 m Wind Speed (0..30 m/s, smooth low-wind ramp) + thin 4 hPa MSLP isobars if present
-            if "wind10m_mean" in nc.variables:
+            if _want("wind_mslp") and "wind10m_mean" in nc.variables:
                 has_mslp = "mslp_mean" in nc.variables
                 def _task_wind(ti: int) -> dict[str, Any]:
                     w = _pool2d(np.asarray(nc.variables["wind10m_mean"][ti], dtype=np.float32), stride, "mean")
@@ -917,7 +922,7 @@ def generate_gifs(
                 _stream_series("wind_mslp", _task_wind)
 
             # 4. Total Accumulated Precipitation (0..75 mm, <0.25 transparent, 0.25..1.5 alpha ramp)
-            if "precip_total_mean" in nc.variables:
+            if _want("precip") and "precip_total_mean" in nc.variables:
                 def _task_precip(ti: int) -> dict[str, Any]:
                     p = _pool2d(np.asarray(nc.variables["precip_total_mean"][ti], dtype=np.float32), stride, "max")
                     return {"kind": "precip", "time_str": _time_str(ti), "field": p}
@@ -944,8 +949,11 @@ def main() -> int:
     ap.add_argument("--ne-cache", default=None, help="Cache directory for Natural Earth 50m GeoJSON vector layers")
     ap.add_argument("--no-png", action="store_true", help="Skip saving final-frame PNG previews")
     ap.add_argument("--workers", type=int, default=0, help="Parallel render worker processes (0=auto up to 8 for >=8 frames, 1=serial)")
+    ap.add_argument("--only", default=None, help="Comma-separated subset of fields to render (dbz,t2m,wind_mslp,precip)")
+    ap.add_argument("--skip-diagnostics", action="store_true", help="Skip printing per-step hotspot diagnostics before rendering")
     args = ap.parse_args()
     fmt = "gif" if args.gif else args.format
+    only_set = {s.strip() for s in args.only.split(",") if s.strip()} if args.only else None
     generate_gifs(
         args.forecast,
         args.out_dir,
@@ -959,6 +967,8 @@ def main() -> int:
         fps=args.fps,
         crf=args.crf,
         workers=args.workers,
+        only=only_set,
+        skip_diagnostics=args.skip_diagnostics,
     )
     return 0
 
