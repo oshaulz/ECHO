@@ -7,16 +7,31 @@ GPU-native, convection-allowing numerical weather prediction (NWP) model and ens
 ## Highlights
 
 - **Dual Dynamical Cores (`dycore = "gale" | "rk3_hevi"`):**
-  - **ECHO-GALE (default):** Semi-implicit non-hydrostatic finite-volume core (`dt = 60 s`, no acoustic substeps) with exact-adjoint 3D SLEVE Helmholtz, conservative FFSL transport, Davies LBCs, and spectral nudging.
+  - **ECHO-GALE (default):** Semi-implicit non-hydrostatic finite-volume core (`dt = 60 s`, no acoustic substeps) with exact-adjoint 3D SLEVE Helmholtz (BF16/FP32/FP64), Colella–Sekora 4th-order extremum-preserving PPM FFSL transport, `B6-Gated-BE` steep-terrain splitting, Davies LBCs, and spectral nudging.
   - **RK3-HEVI (baseline):** Fully compressible Wicker–Skamarock RK3 + WENO5-Z + HEVI with CUDA Graphs and optional BF16 storage.
-- **Column Physics:** 2-moment P3 microphysics, scale-aware 1.5-order TKE + EDMF PBL, Revised MOST surface layer with implicit snow/soil skin, Beljaars (2004) orographic form drag, and 2-stream correlated-$k$ SW/LW radiation.
-- **Data Assimilation & Ensembles:** GPU 3D/4D-LETKF + IAU, host-CPU surface OI, MRMS + GOES radar assimilation, and SPPT/SKEB stochastic physics.
-- **Real-Data Pipeline & I/O:** ECCC GDPS/GEPS/RDPS and NOAA RAP/RRFS drivers, ETOPO DEM + Natural Earth + EarthEnv land cover + GLSEA lake SST, CF-1.10 NetCDF-4 output, and live binary streaming.
+- **Column Physics:** 2-moment P3 microphysics (Macklin rime density, wet-growth `dT_s`, bimodal `ni` guard), MYNN-calibrated 1.5-order TKE + EDMF PBL with deep-cloud cap, Revised MOST surface layer with silt-loam/snow skin inertia, Beljaars (2004) orographic form drag, and 2-stream correlated-$k$ SW/LW radiation.
+- **Data Assimilation & Ensembles:** GPU mask-aware Surface OI, GPU 3D/4D-LETKF + IAU, MRMS + GOES storm init, coverage-masked 4D multi-radar gridded DA + Helmholtz balance, guarded pre-forecast radar LH-IAU, and SPPT/SKEB stochastic physics.
+- **Real-Data Pipeline & I/O:** ECCC GDPS/GEPS/RDPS and NOAA RAP/HRRR/RRFS drivers, ETOPO DEM + Natural Earth + EarthEnv land cover + GLSEA lake SST, Zstd CF-1.10 NetCDF-4 output, and live binary streaming.
 - **Portable:** OpenMP, CUDA, ROCm/HIP, SYCL, and optional GPU-aware MPI.
+
+## Speed
+
+Measured on a **single 80 GB NVIDIA H100 (SM90)** with full physics (`dt = 60 s`, Zstd NetCDF-4 output):
+
+| Domain | Grid (Cells) | Compute Speed | Real-Time Factor | Wall Time |
+| :--- | :--- | :---: | :---: | :--- |
+| **Southern Plains 2 km** (`n_ens = 1`) | `640 × 512 × 60` (19.7M) | **`93 ms/step`** (`6.2 s/fh`) | **`580×` RT** | **`37 s`** for 6 h |
+| **Continental North America 2 km** (`n_ens = 1`) | `3200 × 2560 × 60` (491.5M) | **`1.59 s/step`** (`309 MCUPS`) | **`37.7×` RT** | **`~1.9 h`** for 72 h *(v3 compute; updating with v4)* |
+
+GPU Surface OI runs in **`0.01 s`** (regional) / **`0.19 s`** (continental), and 15-min pre-forecast radar LH-IAU warm-start cycles run in **`1.4 s`**.
+
+## 72 h Continental 2 m Temperature (2 km North America)
+
+https://github.com/user-attachments/assets/344ff4c4-641f-4e52-ad2e-ce99500e866e
 
 ## Benchmarks (ECHO 2 km vs. NOAA HRRR 3 km)
 
-Continental North America 2 km run (`3200 × 2560 × 60`, `dt = 60 s`, initialized `2026-12-15 12Z`), verified over `+0..+24 h` on a single 80 GB NVIDIA H100 (`66.7 GiB` peak VRAM, `~3.0 s/step`, `72 h` in `4h 08m`).
+Continental North America 2 km (`3200 × 2560 × 60`, `dt = 60 s`, initialized `2026-12-15 12Z`) on a single 80 GB NVIDIA H100 *(updating with v4 H100 Continental + Southern Plains verification as soon as the live benchmark run finishes)*:
 
 | Metric | +3 h (ECHO / HRRR) | +6 h (ECHO / HRRR) | +12 h (ECHO / HRRR) | +18 h (ECHO / HRRR) | +24 h (ECHO / HRRR) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -25,22 +40,8 @@ Continental North America 2 km run (`3200 × 2560 × 60`, `dt = 60 s`, initializ
 | **MRMS FSS 20 km (≥15 dBZ) ↑** | **0.653** / 0.648 | 0.598 / **0.606** | **0.631** / 0.624 | 0.489 / **0.523** | 0.364 / **0.394** |
 | **2 m Temp RMSE (K) ↓** | **4.22** / 4.55 | 4.70 / **4.43** | 6.18 / **5.83** | 8.54 / **7.21** | 6.91 / **5.21** |
 
-> **Note:** ECHO currently exhibits a noticeable overnight `2 m` temperature warm bias over land (`+12..+24 h`), which is an active work in progress.
-
 ![Verification Skill Dashboard](assets/benchmarks/skill_dashboard.png)
 
-### ECHO 2 km vs. HRRR 3 km
-
-![10 m Wind Speed +12h](assets/benchmarks/compare_hrrr_wind10m_f012.png)
-![0-6 km Bulk Shear +12h](assets/benchmarks/compare_hrrr_shear06_f012.png)
-![2 m Temperature +6h](assets/benchmarks/compare_hrrr_t2m_f006.png)
-![2 m Dewpoint +12h](assets/benchmarks/compare_hrrr_dpt_f012.png)
-
-### HRRR Analysis / Observed MRMS vs. ECHO 2 km vs. HRRR 3 km
-
-![500 hPa Jet +9h](assets/benchmarks/compare_hrrr_500mb_f009.png)
-![500 hPa Jet +21h](assets/benchmarks/compare_hrrr_500mb_f021.png)
-![500 hPa Jet +24h](assets/benchmarks/compare_hrrr_500mb_f024.png)
 ![Composite Reflectivity +12h](assets/benchmarks/compare_mrms_hrrr_f012.png)
 
 ## Quick Start
