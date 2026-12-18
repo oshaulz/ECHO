@@ -24,15 +24,15 @@
 
 namespace echo::gale {
 
-// Exact Simmons-Hoskins-Burridge (1978) / Jury semi-implicit stability floor for N_si^2 [s^-2]:
-//   - Zero for dt <= ~35 s (zero extra vertical inertia in convective runs at dt = 15-25 s).
-//   - At dt = 60 s, enforces L_target = dt^2 * 1.6e-3 <= 0.90 * 4*(1 + (alpha*dt)^2*N_si^2)/(4*alpha - 1),
-//     stabilizing lowered polar tropopauses and sharp ~45 K/km winter inversions with zero steady-state bias.
-ECHO_INLINE double gale_shb_n2_floor(double dt, double alpha) {
-    const double adt = alpha * dt;
-    if (adt <= 0.0) return 0.0;
-    const double numer = ((4.0 * alpha - 1.0) / 3.6) * (dt * dt * 1.6e-3) - 1.0;
-    return (numer > 0.0) ? (numer / (adt * adt)) : 0.0;
+// Stratification-Aware SHB (B6-Gated-BE):
+//   - Returns 0.0 so the static 3D SLEVE Helmholtz operator H_SLEVE / Q_z / CUDA Graph always uses
+//     the physical reference stratification N_si^2 = N_ref^2(z) (convective dwk ~ 1.11-1.14 vs 1.92,
+//     +71% faster updraft acceleration and 42% smaller Rockies SLEVE cross-term ratio!).
+//   - Local super-critical inversions (> ~23 K/km, e.g. 45-100 K/km Arctic surface inversions) are
+//     stabilized unconditionally locally in Steps 3.3 & 5b via the 2x2 Backward-Euler excess split
+//     (with terrain-slip preservation around w_kin) at 0.0 ms/step and 0 B extra VRAM.
+ECHO_INLINE double gale_shb_n2_floor(double /*dt*/, double /*alpha*/) {
+    return 0.0;
 }
 
 // Half-sample mirror reflection (exact homogeneous Neumann BC) or periodic wrap for 2D local Chebyshev

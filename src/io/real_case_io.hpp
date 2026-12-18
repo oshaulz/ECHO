@@ -248,6 +248,63 @@ bool apply_gridded_radar_da(const std::string& path,
                             const gale::Gale3DHelmholtz* helm = nullptr,
                             GriddedDAStats* stats_out = nullptr);
 
+// Guarded Pre-Forecast Radar Latent Heating IAU (LH-IAU):
+// Pre-cycling ONLY (100% OFF during free forecast -> 0 B alloc, 0 kernels, 0.0 ms/step).
+// Gently drives aloft mesoscale divergent ascent inside active >=25 dBZ stratiform/convective
+// shields without eroding PBL/T2m/caps, overcooking active updrafts, or violating rho_dry / RH.
+struct LatentHeatingIAUConfig {
+    double duration_s    = 900.0;   // Pre-forecast ramp window [s] (hard-capped <= 3600 s)
+    double max_rate_k_s  = 0.0012;  // Peak diabatic heating rate [K/s] (<= 0.072 K/step @ dt=60s)
+    double min_dbz       = 25.0;    // Lower reflectivity gate [dBZ]
+    double full_dbz      = 45.0;    // Reflectivity where Q reaches max_rate_k_s [dBZ]
+    double z_agl_min_m   = 1200.0;  // Strict aloft-only floor [m AGL] (zero PBL/T2m/cap erosion)
+    double z_agl_ramp_m  = 2000.0;  // Full aloft heating height [m AGL]
+    double z_agl_top0_m  = 11000.0; // Start of upper-troposphere taper [m AGL]
+    double z_agl_top1_m  = 14000.0; // Zero upper-troposphere cutoff [m AGL]
+    double min_temp_k    = 210.0;   // Tropopause cold guard [K]
+    double w_up_start    = 2.0;     // Start of updraft self-shutdown [m/s]
+    double w_up_zero     = 4.0;     // Full updraft handoff to ECHO/P3 [m/s]
+    double w_dn_zero     = -2.0;    // Full cold-pool downdraft cutoff [m/s]
+    double w_dn_start    = -1.0;    // Start of downdraft taper [m/s]
+    double max_cum_dth_k = 1.2;     // Baroclinic-safe cumulative leg warming cap [K]
+    double cum_taper_k   = 0.4;     // Smooth taper width below max_cum_dth_k [K]
+    double max_rh_cap    = 0.96;    // Companion RH-preserving qv cap (<= 0.96 * qsat_new)
+    double tukey_frac    = 0.15;    // 15% cosine ramp-in / 15% cosine ramp-out
+};
+
+class RadarLatentHeatingIAU {
+public:
+    RadarLatentHeatingIAU() = default;
+
+    // Load 3D radar reflectivity (reflectivity / DBZH / dbz) onto ECHO interior (nz, ny, nx)
+    // using MSL height binning. Allocates 0 B unless init() is called.
+    bool init(const std::string& path,
+              const Grid& grid,
+              const LatentHeatingIAUConfig& cfg = LatentHeatingIAUConfig{});
+
+    // Apply one guarded LH-IAU step at [sim_time_s, sim_time_s + dt] right before dycore.step().
+    // Returns true if heating was active on this step (caller should invalidate dycore halos).
+    // Leaves Gale3DDycore::rho_dry_ and momentum/pressure fields untouched and never increases RH.
+    bool apply_step(double sim_time_s,
+                    double dt,
+                    const Grid& grid,
+                    const ReferenceState& ref,
+                    State& state);
+
+    bool is_active() const { return active_; }
+    double duration_s() const { return cfg_.duration_s; }
+    int num_echo_cells() const { return n_echo_cells_; }
+    const View3D<float>& dbz_view() const { return d_dbz_; }
+    const View4D<float>& cum_dth_view() const { return d_cum_dth_; }
+
+private:
+    bool active_ = false;
+    int n_echo_cells_ = 0;
+    LatentHeatingIAUConfig cfg_{};
+    View3D<float> d_dbz_;     // (nz, ny, nx) interior binned radar dBZ (-9999.0f = no coverage)
+    View4D<float> d_cum_dth_; // (n_ens, nz, ny, nx) cumulative leg theta_p warming [K]
+};
+
 // Runtime options for CF-1.10 ForecastWriter (compression, Lustre sync cadence, async queue depth)
 struct ForecastWriterOptions {
     MembersExportMode members_mode = MembersExportMode::All;
