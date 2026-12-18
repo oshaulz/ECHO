@@ -394,8 +394,11 @@ private:
 // Re-reference theta'_v to local SLEVE z(xi, eta, zeta) over sloped terrain and integrate
 // exact discrete vertical hydrostatic balance for pi_p matching Gale3DDycore's discrete
 // vertical momentum equilibrium (including virtual-temperature and condensate loading).
+// When anchor_surface == true (e.g. after assimilating Psfc obs), anchors at k=0 so
+// barotropic surface-pressure increments survive rebalancing intact.
 void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
-                                   State& state, bool include_condensate_loading = true);
+                                   State& state, bool include_condensate_loading = true,
+                                   bool anchor_surface = false);
 
 struct ContinuityProjectStats {
     double div_norm_before = 0.0;

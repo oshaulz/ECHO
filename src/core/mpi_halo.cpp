@@ -145,6 +145,7 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
     const int ny = ny_tot - 2 * ng;
     const int nx = nx_tot - 2 * ng;
     const int w  = std::max(1, std::min(ng, width));
+    const MPI_Datatype mpi_real = (sizeof(Real) == 8) ? MPI_DOUBLE : MPI_FLOAT;
 
     // Phase 1: West / East exchange (packs contiguous strips of width w along x)
     if (px_ > 1) {
@@ -165,12 +166,12 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
         int nreq = 0;
         if (gpu_aware_) {
             if (rank_w_ != MPI_PROC_NULL) {
-                MPI_Irecv(rw.data(), count_x, MPI_FLOAT, rank_w_, 101, cart_comm_, &reqs[nreq++]);
-                MPI_Isend(sw.data(), count_x, MPI_FLOAT, rank_w_, 102, cart_comm_, &reqs[nreq++]);
+                MPI_Irecv(rw.data(), count_x, mpi_real, rank_w_, 101, cart_comm_, &reqs[nreq++]);
+                MPI_Isend(sw.data(), count_x, mpi_real, rank_w_, 102, cart_comm_, &reqs[nreq++]);
             }
             if (rank_e_ != MPI_PROC_NULL) {
-                MPI_Irecv(re.data(), count_x, MPI_FLOAT, rank_e_, 102, cart_comm_, &reqs[nreq++]);
-                MPI_Isend(se.data(), count_x, MPI_FLOAT, rank_e_, 101, cart_comm_, &reqs[nreq++]);
+                MPI_Irecv(re.data(), count_x, mpi_real, rank_e_, 102, cart_comm_, &reqs[nreq++]);
+                MPI_Isend(se.data(), count_x, mpi_real, rank_e_, 101, cart_comm_, &reqs[nreq++]);
             }
             MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
         } else {
@@ -179,12 +180,12 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
             auto h_rw = Kokkos::create_mirror_view(rw);
             auto h_re = Kokkos::create_mirror_view(re);
             if (rank_w_ != MPI_PROC_NULL) {
-                MPI_Irecv(h_rw.data(), count_x, MPI_FLOAT, rank_w_, 101, cart_comm_, &reqs[nreq++]);
-                MPI_Isend(h_sw.data(), count_x, MPI_FLOAT, rank_w_, 102, cart_comm_, &reqs[nreq++]);
+                MPI_Irecv(h_rw.data(), count_x, mpi_real, rank_w_, 101, cart_comm_, &reqs[nreq++]);
+                MPI_Isend(h_sw.data(), count_x, mpi_real, rank_w_, 102, cart_comm_, &reqs[nreq++]);
             }
             if (rank_e_ != MPI_PROC_NULL) {
-                MPI_Irecv(h_re.data(), count_x, MPI_FLOAT, rank_e_, 102, cart_comm_, &reqs[nreq++]);
-                MPI_Isend(h_se.data(), count_x, MPI_FLOAT, rank_e_, 101, cart_comm_, &reqs[nreq++]);
+                MPI_Irecv(h_re.data(), count_x, mpi_real, rank_e_, 102, cart_comm_, &reqs[nreq++]);
+                MPI_Isend(h_se.data(), count_x, mpi_real, rank_e_, 101, cart_comm_, &reqs[nreq++]);
             }
             MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
             Kokkos::deep_copy(rw, h_rw);
@@ -222,12 +223,12 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
         int nreq = 0;
         if (gpu_aware_) {
             if (rank_s_ != MPI_PROC_NULL) {
-                MPI_Irecv(rs.data(), count_y, MPI_FLOAT, rank_s_, 201, cart_comm_, &reqs[nreq++]);
-                MPI_Isend(ss.data(), count_y, MPI_FLOAT, rank_s_, 202, cart_comm_, &reqs[nreq++]);
+                MPI_Irecv(rs.data(), count_y, mpi_real, rank_s_, 201, cart_comm_, &reqs[nreq++]);
+                MPI_Isend(ss.data(), count_y, mpi_real, rank_s_, 202, cart_comm_, &reqs[nreq++]);
             }
             if (rank_n_ != MPI_PROC_NULL) {
-                MPI_Irecv(rn.data(), count_y, MPI_FLOAT, rank_n_, 202, cart_comm_, &reqs[nreq++]);
-                MPI_Isend(sn.data(), count_y, MPI_FLOAT, rank_n_, 201, cart_comm_, &reqs[nreq++]);
+                MPI_Irecv(rn.data(), count_y, mpi_real, rank_n_, 202, cart_comm_, &reqs[nreq++]);
+                MPI_Isend(sn.data(), count_y, mpi_real, rank_n_, 201, cart_comm_, &reqs[nreq++]);
             }
             MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
         } else {
@@ -236,12 +237,12 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
             auto h_rs = Kokkos::create_mirror_view(rs);
             auto h_rn = Kokkos::create_mirror_view(rn);
             if (rank_s_ != MPI_PROC_NULL) {
-                MPI_Irecv(h_rs.data(), count_y, MPI_FLOAT, rank_s_, 201, cart_comm_, &reqs[nreq++]);
-                MPI_Isend(h_ss.data(), count_y, MPI_FLOAT, rank_s_, 202, cart_comm_, &reqs[nreq++]);
+                MPI_Irecv(h_rs.data(), count_y, mpi_real, rank_s_, 201, cart_comm_, &reqs[nreq++]);
+                MPI_Isend(h_ss.data(), count_y, mpi_real, rank_s_, 202, cart_comm_, &reqs[nreq++]);
             }
             if (rank_n_ != MPI_PROC_NULL) {
-                MPI_Irecv(h_rn.data(), count_y, MPI_FLOAT, rank_n_, 202, cart_comm_, &reqs[nreq++]);
-                MPI_Isend(h_sn.data(), count_y, MPI_FLOAT, rank_n_, 201, cart_comm_, &reqs[nreq++]);
+                MPI_Irecv(h_rn.data(), count_y, mpi_real, rank_n_, 202, cart_comm_, &reqs[nreq++]);
+                MPI_Isend(h_sn.data(), count_y, mpi_real, rank_n_, 201, cart_comm_, &reqs[nreq++]);
             }
             MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
             Kokkos::deep_copy(rs, h_rs);

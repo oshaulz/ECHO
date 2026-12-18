@@ -19,6 +19,7 @@ struct ObsNeeds {
     bool need_t2m   = false;
     bool need_q2m   = false;
     bool need_uv10m = false;
+    bool need_psfc  = false;
     bool need_3d    = false;
     bool need_th3d  = false;
     bool need_t3d   = false;
@@ -42,6 +43,7 @@ struct ObsNeeds {
                 case da::ObsType::V3D:      n.need_3d = true; n.need_uv3d = true; break;
                 case da::ObsType::W3D:      n.need_3d = true; n.need_w3d  = true; break;
                 case da::ObsType::RadarDBZ: n.need_3d = true; n.need_dbz  = true; break;
+                case da::ObsType::Psfc:     n.need_psfc = true; break;
             }
         }
         return n;
@@ -72,6 +74,9 @@ struct MemberObsCache {
     std::vector<double> q2m_ref; // (ny * nx) SLEVE reference qv_bar(0)
     std::vector<double> u10m;    // (ny * nx)
     std::vector<double> v10m;    // (ny * nx)
+    std::vector<double> psfc_pi1;  // (ny * nx) k=0 total Exner pressure
+    std::vector<double> psfc_thv1; // (ny * nx) k=0 virtual potential temperature
+    std::vector<double> psfc_z0;   // (ny * nx) k=0 MSL height z_s(0)
 
     inline size_t idx2(int j, int i) const {
         return static_cast<size_t>(j) * static_cast<size_t>(nx) + static_cast<size_t>(i);
@@ -155,6 +160,32 @@ struct MemberObsCache {
                 }
             }
         }
+        if (needs.need_psfc) {
+            auto s_thp0 = Kokkos::subview(state.theta_p, e, 0, Kokkos::ALL, Kokkos::ALL);
+            auto s_pip0 = Kokkos::subview(state.pi_p, e, 0, Kokkos::ALL, Kokkos::ALL);
+            auto s_qv0  = Kokkos::subview(state.qv, e, 0, Kokkos::ALL, Kokkos::ALL);
+            auto h_thp0 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_thp0);
+            auto h_pip0 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_pip0);
+            auto h_qv0  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_qv0);
+            auto h_thb  = ref.host_theta_bar();
+            auto h_pib  = ref.host_pi_bar();
+            auto h_zs   = grid.host_z_s();
+            psfc_pi1.resize(n2);
+            psfc_thv1.resize(n2);
+            psfc_z0.resize(n2);
+            for (int j = 0; j < ny; ++j) {
+                const int gj = ng + j;
+                for (int i = 0; i < nx; ++i) {
+                    const int gi = ng + i;
+                    const size_t id2 = idx2(j, i);
+                    const double th1 = static_cast<double>(h_thb(0, gj, gi) + h_thp0(gj, gi));
+                    const double qv1 = std::max(0.0, static_cast<double>(h_qv0(gj, gi)));
+                    psfc_thv1[id2] = std::max(150.0, th1 * (1.0 + phys::rv_rd_m1 * qv1));
+                    psfc_pi1[id2]  = std::max(0.05, static_cast<double>(h_pib(0, gj, gi) + h_pip0(gj, gi)));
+                    psfc_z0[id2]   = static_cast<double>(h_zs(0, gj, gi));
+                }
+            }
+        }
 
         // Fast path: surface-only observations require ZERO 3D GPU->host copies!
         if (!needs.need_3d) return;
@@ -181,12 +212,13 @@ struct MemberObsCache {
             }
         }
 
-        if (needs.need_th3d || needs.need_t3d) {
+        const bool build_t3d = needs.need_t3d || needs.need_dbz;
+        if (needs.need_th3d || build_t3d) {
             auto h_thb = ref.host_theta_bar();
             auto s_thp = Kokkos::subview(state.theta_p, e, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
             auto h_thp = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_thp);
             if (needs.need_th3d) th_tot.resize(n3);
-            if (needs.need_t3d) {
+            if (build_t3d) {
                 auto h_pib = ref.host_pi_bar();
                 auto s_pip = Kokkos::subview(state.pi_p, e, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
                 auto h_pip = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_pip);
@@ -289,9 +321,11 @@ struct MemberObsCache {
                     const int gj = ng + j;
                     for (int i = 0; i < nx; ++i) {
                         const int gi = ng + i;
-                        dbz[idx3(k, j, i)] = static_cast<double>(ensemble::compute_p3_reflectivity_dbz(
+                        const size_t id3 = idx3(k, j, i);
+                        dbz[id3] = static_cast<double>(ensemble::compute_p3_reflectivity_dbz(
                             h_rhob(k, gj, gi), h_qr(k, gj, gi), h_nr(k, gj, gi),
-                            h_qi(k, gj, gi), h_qir(k, gj, gi), h_bir(k, gj, gi), h_ni(k, gj, gi)));
+                            h_qi(k, gj, gi), h_qir(k, gj, gi), h_bir(k, gj, gi), h_ni(k, gj, gi),
+                            static_cast<Real>(T_tot[id3])));
                     }
                 }
             }
@@ -392,7 +426,7 @@ struct MemberObsCache {
             case da::ObsType::Theta3D:  return sample_3d(th_tot, x_src, y_src, z_m, true);
             case da::ObsType::T3D:      return sample_3d(T_tot, x_src, y_src, z_m, true);
             case da::ObsType::Qv3D:     return sample_3d(qv, x_src, y_src, z_m, true);
-            case da::ObsType::W3D:      return sample_3d(w_c, x_src, y_src, z_m, false);
+            case da::ObsType::W3D:      return sample_3d(w_c, x_src, y_src, z_m, true);
             case da::ObsType::RadarDBZ: return sample_3d(dbz, x_src, y_src, z_m, true);
             case da::ObsType::U3D: {
                 const double u0 = sample_3d(u_c, x_src, y_src, z_m, true);
@@ -403,6 +437,13 @@ struct MemberObsCache {
                 const double u0 = sample_3d(u_c, x_src, y_src, z_m, true);
                 const double v0 = sample_3d(v_c, x_src, y_src, z_m, true);
                 return sin_th * u0 + cos_th * v0;
+            }
+            case da::ObsType::Psfc: {
+                const double pi1  = sample_2d(psfc_pi1, x_src, y_src);
+                const double thv1 = std::max(150.0, sample_2d(psfc_thv1, x_src, y_src));
+                const double z0   = sample_2d(psfc_z0, x_src, y_src);
+                const double pi_s = std::max(0.05, pi1 + (phys::g / (phys::cp * thv1)) * (z0 - z_m));
+                return phys::p0 * std::pow(pi_s, phys::cp / phys::Rd);
             }
         }
         return 0.0;
@@ -1099,11 +1140,32 @@ ECHO_INLINE Real eval_cell_3d_m0(da::ObsType otype, int k, int jj, int ii,
     if (otype == da::ObsType::V3D)  return Real(0.5) * (v(0, k, jj, ii) + v(0, k, jj + 1, ii));
     if (otype == da::ObsType::W3D)  return Real(0.5) * (w(0, k, jj, ii) + w(0, k + 1, jj, ii));
     if (otype == da::ObsType::RadarDBZ) {
+        const Real pi_t = Kokkos::max(Real(0.05), pi_bar(k, jj, ii) + pip(0, k, jj, ii));
+        const Real T_k  = (th_bar(k, jj, ii) + thp(0, k, jj, ii)) * pi_t;
         return ensemble::compute_p3_reflectivity_dbz(
             rho_bar(k, jj, ii), qr(0, k, jj, ii), nr(0, k, jj, ii),
-            qi(0, k, jj, ii), qir(0, k, jj, ii), bir(0, k, jj, ii), ni(0, k, jj, ii));
+            qi(0, k, jj, ii), qir(0, k, jj, ii), bir(0, k, jj, ii), ni(0, k, jj, ii), T_k);
     }
     return Real(0.0);
+}
+
+ECHO_INLINE double eval_psfc_cell_m0(int jj, int ii, double z_stn,
+                                     const Grid::MetricView& z_s,
+                                     const ReferenceState::RefView& th_bar,
+                                     const ReferenceState::RefView& pi_bar,
+                                     const View4D<Real>& thp, const View4D<Real>& pip,
+                                     const View4D<Real>& qv) {
+    const double g_cp  = double(phys::g) / double(phys::cp);
+    const double cp_rd = double(phys::cp) / double(phys::Rd);
+    const double p0_d  = double(phys::p0);
+    const double rv_m1 = double(phys::rv_rd_m1);
+    const double th1   = static_cast<double>(th_bar(0, jj, ii) + thp(0, 0, jj, ii));
+    const double qv1   = Kokkos::max(0.0, static_cast<double>(qv(0, 0, jj, ii)));
+    const double thv1  = Kokkos::max(150.0, th1 * (1.0 + rv_m1 * qv1));
+    const double pi1   = Kokkos::max(0.05, static_cast<double>(pi_bar(0, jj, ii) + pip(0, 0, jj, ii)));
+    const double dz    = static_cast<double>(z_s(0, jj, ii)) - z_stn;
+    const double pi_s  = Kokkos::max(0.05, pi1 + (g_cp / thv1) * dz);
+    return p0_d * Kokkos::pow(pi_s, cp_rd);
 }
 
 ECHO_INLINE Real eval_obs_m0_dev(const da::Observation& obs, const GridConfig& gcfg,
@@ -1148,11 +1210,23 @@ ECHO_INLINE Real eval_obs_m0_dev(const da::Observation& obs, const GridConfig& g
         return (Real(1.0) - wy) * ((Real(1.0) - wx) * v10m(0, gj0, gi0) + wx * v10m(0, gj0, gi1)) +
                wy * ((Real(1.0) - wx) * v10m(0, gj1, gi0) + wx * v10m(0, gj1, gi1));
     }
+    if (otype == da::ObsType::Psfc) {
+        const double z_stn = static_cast<double>(obs.z_m);
+        const double p00 = eval_psfc_cell_m0(gj0, gi0, z_stn, z_s, th_bar, pi_bar, thp, pip, qv);
+        const double p10 = eval_psfc_cell_m0(gj0, gi1, z_stn, z_s, th_bar, pi_bar, thp, pip, qv);
+        const double p01 = eval_psfc_cell_m0(gj1, gi0, z_stn, z_s, th_bar, pi_bar, thp, pip, qv);
+        const double p11 = eval_psfc_cell_m0(gj1, gi1, z_stn, z_s, th_bar, pi_bar, thp, pip, qv);
+        const double wx_d = static_cast<double>(wx);
+        const double wy_d = static_cast<double>(wy);
+        return static_cast<Real>((1.0 - wy_d) * ((1.0 - wx_d) * p00 + wx_d * p10) +
+                                 wy_d * ((1.0 - wx_d) * p01 + wx_d * p11));
+    }
 
-    // Match letkf.cpp vertical coordinate: MSL for upper-air & MRMS 3D radar, AGL for W3D
+    // Match letkf.cpp vertical coordinate: MSL for all upper-air & 3D fused-radar obs (incl. W3D)
     const bool use_msl = (otype == da::ObsType::Theta3D || otype == da::ObsType::Qv3D ||
                           otype == da::ObsType::U3D || otype == da::ObsType::V3D ||
-                          otype == da::ObsType::T3D || otype == da::ObsType::RadarDBZ);
+                          otype == da::ObsType::W3D || otype == da::ObsType::T3D ||
+                          otype == da::ObsType::RadarDBZ);
     Real z_ref = use_msl ? Real(0.0) : z_w(0, gj0, gi0);
     int k0 = 0;
     Real wz = Real(0.0);
@@ -1919,7 +1993,8 @@ void HorizontalMorphField::apply_to_member(const Grid& grid, const ReferenceStat
 // 2. Hydrostatic Terrain-Reference Re-Balancing (SLEVE z(xi, eta, zeta))
 // =============================================================================
 void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
-                                   State& state, bool include_condensate_loading) {
+                                   State& state, bool include_condensate_loading,
+                                   bool anchor_surface) {
     const int ne = grid.cfg.n_ens;
     const int nz = grid.cfg.nz;
     const int ny = grid.cfg.ny;
@@ -1960,22 +2035,37 @@ void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
                                : 0.0;
             }
 
-            const double pitop_old = static_cast<double>(pip(e, nz - 1, j, i));
-
-            // Strictly top-down discrete hydrostatic integration from upper-lid anchor pitop_old
-            // (zeroes free-tropospheric pressure domes for PBL/surface thermal perturbations while
-            //  preserving synoptic upper-level geostrophic balance; exact discrete match to
-            //  Gale3DDycore's linearized vertical PGF: thv_bar_w * cp * dpi/dz = g*(thvp_w/thv_bar_w - qcond_w)).
-            pi_col[nz - 1] = pitop_old;
-            for (int k = nz - 2; k >= 0; --k) {
-                const double dzm    = static_cast<double>(z_s(k + 1, j, i) - z_s(k, j, i));
-                const double thvm   = 0.5 * (static_cast<double>(thv_bar(k, j, i)) +
-                                             static_cast<double>(thv_bar(k + 1, j, i)));
-                const double thvpw  = 0.5 * (thvp[k] + thvp[k + 1]);
-                const double qcw    = 0.5 * (qcond[k] + qcond[k + 1]);
-                const double th_ref = Kokkos::max(100.0, thvm);
-                const double dpi_dz = (double(phys::g) / (double(phys::cp) * th_ref)) * (thvpw / th_ref - qcw);
-                pi_col[k] = pi_col[k + 1] - dpi_dz * dzm;
+            // Exact discrete match to Gale3DDycore's linearized vertical PGF:
+            //   thv_bar_w * cp * dpi/dz = g * (thvp_w / thv_bar_w - qcond_w).
+            // When anchor_surface == true (Psfc observations assimilated), integrate bottom-up
+            // from pi0_old so barotropic surface-pressure increments survive rebalancing intact;
+            // otherwise integrate strictly top-down from pitop_old (zero free-tropospheric
+            // pressure domes for PBL thermal increments).
+            if (anchor_surface) {
+                pi_col[0] = static_cast<double>(pip(e, 0, j, i));
+                for (int k = 1; k < nz; ++k) {
+                    const double dzm    = static_cast<double>(z_s(k, j, i) - z_s(k - 1, j, i));
+                    const double thvm   = 0.5 * (static_cast<double>(thv_bar(k - 1, j, i)) +
+                                                 static_cast<double>(thv_bar(k, j, i)));
+                    const double thvpw  = 0.5 * (thvp[k - 1] + thvp[k]);
+                    const double qcw    = 0.5 * (qcond[k - 1] + qcond[k]);
+                    const double th_ref = Kokkos::max(100.0, thvm);
+                    const double dpi_dz = (double(phys::g) / (double(phys::cp) * th_ref)) * (thvpw / th_ref - qcw);
+                    pi_col[k] = pi_col[k - 1] + dpi_dz * dzm;
+                }
+            } else {
+                const double pitop_old = static_cast<double>(pip(e, nz - 1, j, i));
+                pi_col[nz - 1] = pitop_old;
+                for (int k = nz - 2; k >= 0; --k) {
+                    const double dzm    = static_cast<double>(z_s(k + 1, j, i) - z_s(k, j, i));
+                    const double thvm   = 0.5 * (static_cast<double>(thv_bar(k, j, i)) +
+                                                 static_cast<double>(thv_bar(k + 1, j, i)));
+                    const double thvpw  = 0.5 * (thvp[k] + thvp[k + 1]);
+                    const double qcw    = 0.5 * (qcond[k] + qcond[k + 1]);
+                    const double th_ref = Kokkos::max(100.0, thvm);
+                    const double dpi_dz = (double(phys::g) / (double(phys::cp) * th_ref)) * (thvpw / th_ref - qcw);
+                    pi_col[k] = pi_col[k + 1] - dpi_dz * dzm;
+                }
             }
             for (int k = 0; k < nz; ++k) {
                 pip(e, k, j, i) = static_cast<Real>(pi_col[k]);
@@ -2419,7 +2509,8 @@ MorphLETKFStats GaleMorphingLETKF::assimilate(const Grid& grid, const ReferenceS
 
     // 5. Hydrostatic terrain-reference re-balancing + GALE 3D Sturm-Liouville continuity projection
     if (cfg.enable_hydrostatic_rebalance) {
-        hydrostatic_terrain_rebalance(grid, ref, state, true);
+        hydrostatic_terrain_rebalance(grid, ref, state, true,
+                                      /*anchor_surface=*/(stats.letkf_stats.assimilated_psfc > 0));
     }
     if (cfg.enable_continuity_projection) {
         stats.proj_stats = sturm_liouville_continuity_project(grid, ref, helm, state, cfg.projection_dt_s);
@@ -2534,7 +2625,8 @@ MorphLETKFStats GaleMorphingLETKF::assimilate_4d(const Grid& grid, const Referen
 
     // 5. Hydrostatic terrain-reference re-balancing + Sturm-Liouville continuity projection
     if (cfg.enable_hydrostatic_rebalance) {
-        hydrostatic_terrain_rebalance(grid, ref, analysis_state, true);
+        hydrostatic_terrain_rebalance(grid, ref, analysis_state, true,
+                                      /*anchor_surface=*/(stats.letkf_stats.assimilated_psfc > 0));
     }
     if (cfg.enable_continuity_projection) {
         stats.proj_stats = sturm_liouville_continuity_project(grid, ref, helm, analysis_state, cfg.projection_dt_s);

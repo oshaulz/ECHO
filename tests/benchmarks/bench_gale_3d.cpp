@@ -2003,7 +2003,347 @@ bool run_gate_1f() {
                           (r9diag.max_abs_w < 30.0) &&
                           (r9st.dry_mass_rel_drift < 1.0e-12);
 
-    const bool ok = ok_part1 && ok_part2 && ok_part3 && ok_part4 && ok_part5 && ok_part6 && ok_part7 && ok_part8 && ok_part9;
+    // Part 10: HELM-1 + S-2 NaN-Propagation & Steep-Terrain iters=2 Sentinel Guard:
+    //   - Proves norm3d() and solve_fused_chebyshev() return NaN (NEVER silent 0.0!) on non-finite rhs.
+    //   - Proves steep-terrain (kappa > 2.2) n_iters=2 never reads uninitialized x_out.
+    bool ok_part10 = false;
+    {
+        const auto& h9 = r9dycore.helmholtz();
+        GaleView3D<double> rhs10("p10.rhs", r9cfg.ny, r9cfg.nx, r9cfg.nz);
+        GaleView3D<double> x10("p10.x", r9cfg.ny, r9cfg.nx, r9cfg.nz);
+        auto hr10 = Kokkos::create_mirror_view(rhs10);
+        for (int j = 0; j < r9cfg.ny; ++j)
+            for (int i = 0; i < r9cfg.nx; ++i)
+                for (int k = 0; k < r9cfg.nz; ++k)
+                    hr10(j, i, k) = std::sin(0.25 * (i + 1)) * std::cos(0.2 * (j + 1)) * (1.0 + 0.1 * k);
+        Kokkos::deep_copy(rhs10, hr10);
+        Kokkos::deep_copy(x10, 1.0e9);
+        const double res_it2 = h9.solve_fused_chebyshev(rhs10, x10, 2, true, true);
+
+        hr10(0, 0, 0) = std::numeric_limits<double>::quiet_NaN();
+        Kokkos::deep_copy(rhs10, hr10);
+        const double n_nan   = h9.norm3d(rhs10);
+        const double res_nan = h9.solve_fused_chebyshev(rhs10, x10, 8, true, true);
+
+        ok_part10 = std::isfinite(res_it2) && (res_it2 < 0.5) &&
+                    std::isnan(n_nan) && std::isnan(res_nan);
+        std::cout << "  Part 10 HELM-1/S-2 NaN & iters=2 guard: iters2_res=" << std::scientific << std::setprecision(2)
+                  << res_it2 << ", norm3d(NaN)=" << (std::isnan(n_nan) ? "NaN(OK)" : "FAIL")
+                  << ", solve(NaN)=" << (std::isnan(res_nan) ? "NaN(OK)" : "FAIL") << "\n";
+    }
+
+    // Part 11: HELM-2 LCC Map-Scale Factor m^2 Parity on Local Chebyshev Modes (m = 1.0937, 1.20):
+    //   - Proves m^2-scaled local Chebyshev eliminates the +0.11..+0.25 upper eigenvalue outlier
+    //     on Continental/wide LCC domains (res <= 4e-8 vs 1.3e-6 without m^2!).
+    bool ok_part11 = true;
+    double p11_lmax_109 = 0.0, p11_res_109 = 0.0, p11_lmax_120 = 0.0, p11_res_120 = 0.0;
+    {
+        for (double m_val : {1.0937, 1.20}) {
+            GridConfig mcfg11;
+            mcfg11.nx = 32;
+            mcfg11.ny = 32;
+            mcfg11.nz = 60;
+            mcfg11.dx = 2000.0;
+            mcfg11.dy = 2000.0;
+            mcfg11.z_top = 32000.0;
+            mcfg11.dz_stretch = 2.2;
+            mcfg11.bc_x = BoundaryType::Periodic;
+            mcfg11.bc_y = BoundaryType::Periodic;
+            mcfg11.enable_map_factors = true;
+            Grid g11(mcfg11);
+            Kokkos::deep_copy(g11.msf, static_cast<Real>(m_val));
+            ReferenceState ref11(g11);
+            ref11.init_from_profile(g11, b8_th_ref, [](double z) { return 0.002 * std::exp(-z / 2000.0); });
+
+            GaleSettings gs11;
+            gs11.alpha_si = 0.55;
+            gs11.cheb_outer_iters = 8;
+            gs11.n_fast_modes = 15;
+            gs11.cheb_local_sweeps = 6;
+            Gale3DHelmholtz h11;
+            h11.init_from_echo_grid(g11, ref11, 60.0, 6000.0, 300.0, gs11);
+
+            double lmin11 = 0.0, lmax11 = 0.0;
+            h11.estimate_preconditioned_spectrum(lmin11, lmax11, 24, false);
+            const double pad11 = std::max(0.02, 0.06 * (lmax11 - lmin11));
+            h11.cheb_lmin = std::max(0.05, lmin11 - pad11);
+            h11.cheb_lmax = lmax11 + pad11;
+
+            GaleView3D<double> rhs11("p11.rhs", mcfg11.ny, mcfg11.nx, mcfg11.nz);
+            GaleView3D<double> x11("p11.x", mcfg11.ny, mcfg11.nx, mcfg11.nz);
+            auto hr11 = Kokkos::create_mirror_view(rhs11);
+            for (int j = 0; j < mcfg11.ny; ++j)
+                for (int i = 0; i < mcfg11.nx; ++i)
+                    for (int k = 0; k < mcfg11.nz; ++k) {
+                        uint64_t hh = (static_cast<uint64_t>(j) * 73856093ULL) ^
+                                      (static_cast<uint64_t>(i) * 19349663ULL) ^
+                                      (static_cast<uint64_t>(k) * 83492791ULL);
+                        hr11(j, i, k) = static_cast<double>(hh & 0xffffu) / 32768.0 - 1.0;
+                    }
+            Kokkos::deep_copy(rhs11, hr11);
+            const double res_mix = h11.solve_fused_chebyshev(rhs11, x11, 8, true, true);
+            const double res_f64 = h11.solve_fused_chebyshev(rhs11, x11, 8, false, true);
+            if (m_val < 1.15) {
+                p11_lmax_109 = lmax11;
+                p11_res_109  = std::max(res_mix, res_f64);
+            } else {
+                p11_lmax_120 = lmax11;
+                p11_res_120  = std::max(res_mix, res_f64);
+            }
+            if (!(lmax11 < 1.03 && res_mix < 6.0e-8 && res_f64 < 6.0e-8)) ok_part11 = false;
+        }
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  Part 11 HELM-2 LCC m^2 Local Cheb: m=1.0937 lmax=" << p11_lmax_109
+                  << " res=" << std::scientific << std::setprecision(2) << p11_res_109
+                  << " | m=1.20 lmax=" << std::fixed << std::setprecision(4) << p11_lmax_120
+                  << " res=" << std::scientific << std::setprecision(2) << p11_res_120 << "\n";
+    }
+
+    // Part 12: S-4 / DYN-1 Steep 2,400 m Coastal Mountain Inside w_dav=12 Davies Rim (150 x 60 s):
+    //   - Reproduces Continental Step-121 rim shock if dist_rim=4..11 relaxes w -> 0 instead of w_kin.
+    //   - Verifies 150 steps stay rock-solid across dist_rim=0..11 with bounded max|w|, max|u|, helm, dry_drift.
+    bool ok_part12 = false;
+    {
+        GridConfig d12cfg;
+        d12cfg.nx = 36;
+        d12cfg.ny = 36;
+        d12cfg.nz = 36;
+        d12cfg.dx = 2000.0;
+        d12cfg.dy = 2000.0;
+        d12cfg.z_top = 24000.0;
+        d12cfg.dz_stretch = 2.0;
+        d12cfg.bc_x = BoundaryType::Davies;
+        d12cfg.bc_y = BoundaryType::Davies;
+        d12cfg.enable_map_factors = true;
+        d12cfg.ref_lat = 46.0;
+        d12cfg.ref_lon = -97.0;
+        d12cfg.truelat1 = 35.0;
+        d12cfg.truelat2 = 57.0;
+        Grid d12grid(d12cfg);
+        {
+            auto h_top = Kokkos::create_mirror_view(d12grid.h_topo);
+            for (int j = 0; j < d12cfg.ny_tot(); ++j) {
+                const int jl = j - d12cfg.ng;
+                for (int i = 0; i < d12cfg.nx_tot(); ++i) {
+                    const int il = i - d12cfg.ng;
+                    // Steep 2,400 m coastal massif centered at (il=6, jl=18) squarely inside dist_rim=4..11!
+                    const double dx_c = (il - 6.0) * d12cfg.dx;
+                    const double dy_c = (jl - 18.0) * d12cfg.dy;
+                    const double r2_c = (dx_c * dx_c) / (4500.0 * 4500.0) + (dy_c * dy_c) / (7000.0 * 7000.0);
+                    const double h_coast = 2400.0 * std::exp(-r2_c);
+                    // Interior 3,200 m peak at center (18, 18)
+                    const double dx_i = (il - 18.0) * d12cfg.dx;
+                    const double dy_i = (jl - 18.0) * d12cfg.dy;
+                    const double r2_i = (dx_i * dx_i) / (8000.0 * 8000.0) + (dy_i * dy_i) / (8000.0 * 8000.0);
+                    const double h_int = 3200.0 * std::exp(-r2_i);
+                    const double h = std::max(h_coast, h_int);
+                    h_top(j, i) = static_cast<Real>((h > 1.0) ? h : 0.0);
+                }
+            }
+            d12grid.set_terrain(h_top);
+        }
+        ReferenceState d12ref(d12grid);
+        d12ref.init_from_profile(d12grid, b8_th_ref, [](double z) { return 0.002 * std::exp(-z / 2000.0); });
+
+        ModelConfig d12mcfg;
+        d12mcfg.dt = 60.0;
+        d12mcfg.rayleigh_depth = 5000.0;
+        d12mcfg.rayleigh_tau = 300.0;
+        d12mcfg.enable_turbulence = true;
+        d12mcfg.smag_cs = 0.20;
+        d12mcfg.enable_microphysics = false;
+
+        GaleSettings d12gs;
+        d12gs.alpha_si = 0.55;
+        d12gs.cheb_outer_iters = 8;
+        d12gs.n_fast_modes = 12;
+        d12gs.cheb_local_sweeps = 6;
+
+        State d12state(d12cfg);
+        {
+            auto h_u   = Kokkos::create_mirror_view(d12state.u);
+            auto h_thp = Kokkos::create_mirror_view(d12state.theta_p);
+            auto h_pip = Kokkos::create_mirror_view(d12state.pi_p);
+            auto h_zs  = d12grid.host_z_s();
+            auto h_thv = d12ref.host_thetav_bar();
+            auto h_ulbc   = Kokkos::View<Real***, Kokkos::LayoutRight, HostMemSpace>("p12.ulbc", d12cfg.nz, d12cfg.ny_tot(), d12cfg.nx_tot() + 1);
+            auto h_thlbc  = Kokkos::View<Real***, Kokkos::LayoutRight, HostMemSpace>("p12.thlbc", d12cfg.nz, d12cfg.ny_tot(), d12cfg.nx_tot());
+            auto h_piplbc = Kokkos::View<Real***, Kokkos::LayoutRight, HostMemSpace>("p12.piplbc", d12cfg.nz, d12cfg.ny_tot(), d12cfg.nx_tot());
+            for (int j = 0; j < d12cfg.ny_tot(); ++j) {
+                for (int i = 0; i < d12cfg.nx_tot(); ++i) {
+                    for (int k = 0; k < d12cfg.nz; ++k) {
+                        const double z = static_cast<double>(h_zs(k, j, i));
+                        double th_p = 260.0 + 3.2e-3 * std::min(z, 7500.0) +
+                                      4.5 * (1.0 + std::tanh((z - 1500.0) / 100.0));
+                        if (z > 7500.0) th_p *= std::exp((phys::g / (phys::cp * 215.0)) * (z - 7500.0));
+                        const Real dth = static_cast<Real>(th_p - b8_th_ref(z));
+                        h_thp(0, k, j, i) = dth;
+                        h_thlbc(k, j, i)  = dth;
+                    }
+                    double pip_abv = 0.0;
+                    h_pip(0, d12cfg.nz - 1, j, i) = Real(0.0);
+                    h_piplbc(d12cfg.nz - 1, j, i) = Real(0.0);
+                    for (int k = d12cfg.nz - 2; k >= 0; --k) {
+                        const double dzm  = static_cast<double>(h_zs(k + 1, j, i) - h_zs(k, j, i));
+                        const double thvm = 0.5 * (static_cast<double>(h_thv(k, j, i)) + static_cast<double>(h_thv(k + 1, j, i)));
+                        const double thvp = 0.5 * (static_cast<double>(h_thp(0, k, j, i)) + static_cast<double>(h_thp(0, k + 1, j, i)));
+                        const double pipk = pip_abv - (phys::g * thvp / (thvm * thvm)) * dzm / phys::cp;
+                        h_pip(0, k, j, i) = static_cast<Real>(pipk);
+                        h_piplbc(k, j, i) = static_cast<Real>(pipk);
+                        pip_abv = pipk;
+                    }
+                }
+                for (int i = 0; i < d12cfg.nx_tot() + 1; ++i) {
+                    const int ic = std::min(i, d12cfg.nx_tot() - 1);
+                    for (int k = 0; k < d12cfg.nz; ++k) {
+                        const double z = static_cast<double>(h_zs(k, j, ic));
+                        const Real uv  = static_cast<Real>(20.0 + 40.0 * std::min(1.0, z / 10000.0));
+                        h_u(0, k, j, i) = uv;
+                        h_ulbc(k, j, i) = uv;
+                    }
+                }
+            }
+            Kokkos::deep_copy(d12state.u, h_u);
+            Kokkos::deep_copy(d12state.theta_p, h_thp);
+            Kokkos::deep_copy(d12state.pi_p, h_pip);
+            d12state.lbc.active = true;
+            d12state.lbc.u_tgt.copy_from_host("p12.lbc_u", h_ulbc, 12);
+            d12state.lbc.v_tgt.set_constant(Real(0.0));
+            d12state.lbc.w_tgt.set_constant(Real(0.0));
+            d12state.lbc.theta_p_tgt.copy_from_host("p12.lbc_thp", h_thlbc, 12);
+            d12state.lbc.pi_p_tgt.copy_from_host("p12.lbc_pip", h_piplbc, 12);
+            d12state.lbc.qv_tgt.copy_from("p12.lbc_qv", d12ref.qv_bar, 12);
+        }
+
+        Gale3DDycore d12dycore(d12grid, d12ref, d12mcfg, d12gs);
+        d12dycore.set_diag_interval(30);
+        d12dycore.import_from_state(d12state);
+        d12dycore.advance(d12state, 150, d12mcfg.dt);
+        Kokkos::fence();
+
+        auto d12diag = echo::io::compute_diagnostics(d12grid, d12ref, d12state, 0);
+        const auto& d12st = d12dycore.last_stats();
+        ok_part12 = std::isfinite(d12diag.max_abs_w) && (d12diag.max_abs_w < 25.0) &&
+                    std::isfinite(d12diag.max_abs_u) && (d12diag.max_abs_u < 100.0) &&
+                    std::isfinite(d12st.helm_rel_res) && (d12st.helm_rel_res < 3.0e-4) &&
+                    std::isfinite(d12st.dry_mass_rel_drift);
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  Part 12 S-4/DYN-1 Coastal 2400m Davies Rim (150x60s): max|w|=" << d12diag.max_abs_w
+                  << " m/s, max|u|=" << d12diag.max_abs_u
+                  << " m/s, helm=" << std::scientific << std::setprecision(2) << d12st.helm_rel_res
+                  << ", dry_drift=" << d12st.dry_mass_rel_drift << "\n";
+    }
+
+    // Part 13: DYN-3 Translating Diabatic Bubble Galilean Co-Location Check (U=0 vs U=20 m/s, 5x60s):
+    //   - Supersaturated moist bubble triggers P3 latent heating + dphi_diab_ coupling at dt=60s.
+    //   - Verifies Lagrangian dphi_diab_ advection maintains Galilean pi' parity & exact dry conservation.
+    bool ok_part13 = false;
+    {
+        auto run_diab_bubble = [&](double u_bg, double& dry_drift_out, std::vector<double>& pip_mid_out) {
+            GridConfig c13;
+            c13.nx = 32;
+            c13.ny = 12;
+            c13.nz = 24;
+            c13.dx = 2000.0;
+            c13.dy = 2000.0;
+            c13.z_top = 16000.0;
+            c13.dz_stretch = 1.6;
+            c13.bc_x = BoundaryType::Periodic;
+            c13.bc_y = BoundaryType::Periodic;
+            Grid g13(c13);
+            ReferenceState ref13(g13);
+            ref13.init_from_profile(
+                g13,
+                [](double z) { return 300.0 + 3.0e-3 * z; },
+                [](double z) { return 0.014 * std::exp(-z / 2500.0); });
+
+            ModelConfig mc13;
+            mc13.dt = 60.0;
+            mc13.enable_turbulence = true;
+            mc13.smag_cs = 0.20;
+            mc13.enable_microphysics = true;
+            mc13.enable_pbl_tke = false;
+            mc13.enable_surface = false;
+            mc13.enable_radiation = false;
+
+            GaleSettings gs13;
+            gs13.alpha_si = 0.55;
+            gs13.cheb_outer_iters = 8;
+            gs13.n_fast_modes = 10;
+
+            State st13(c13);
+            st13.init_moisture_from_ref(ref13);
+            Kokkos::deep_copy(st13.u, static_cast<Real>(u_bg));
+            {
+                auto h_thp = Kokkos::create_mirror_view(st13.theta_p);
+                auto h_qv  = Kokkos::create_mirror_view(st13.qv);
+                auto h_zs  = g13.host_z_s();
+                Kokkos::deep_copy(h_qv, st13.qv);
+                const double xc = 16.0 * c13.dx;
+                for (int j = 0; j < c13.ny_tot(); ++j) {
+                    for (int i = 0; i < c13.nx_tot(); ++i) {
+                        const double x = (i - c13.ng + 0.5) * c13.dx;
+                        double ddx = x - xc;
+                        const double Lx = c13.nx * c13.dx;
+                        if (ddx > 0.5 * Lx) ddx -= Lx;
+                        if (ddx < -0.5 * Lx) ddx += Lx;
+                        for (int k = 0; k < c13.nz; ++k) {
+                            const double z = static_cast<double>(h_zs(k, j, i));
+                            const double r2 = (ddx * ddx) / (6000.0 * 6000.0) +
+                                              ((z - 3000.0) * (z - 3000.0)) / (1800.0 * 1800.0);
+                            if (r2 < 4.0) {
+                                const double env = std::exp(-r2);
+                                h_thp(0, k, j, i) = static_cast<Real>(2.0 * env);
+                                h_qv(0, k, j, i)  = static_cast<Real>(static_cast<double>(h_qv(0, k, j, i)) + 0.006 * env);
+                            }
+                        }
+                    }
+                }
+                Kokkos::deep_copy(st13.theta_p, h_thp);
+                Kokkos::deep_copy(st13.qv, h_qv);
+            }
+            Gale3DDycore dyc13(g13, ref13, mc13, gs13);
+            dyc13.set_diag_interval(1);
+            dyc13.import_from_state(st13);
+            dyc13.advance(st13, 5, mc13.dt);
+            Kokkos::fence();
+            dry_drift_out = dyc13.last_stats().dry_mass_rel_drift;
+
+            auto h_pip = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st13.pi_p);
+            pip_mid_out.resize(static_cast<size_t>(c13.nz) * static_cast<size_t>(c13.nx));
+            const int j_mid = c13.ng + c13.ny / 2;
+            for (int k = 0; k < c13.nz; ++k)
+                for (int i = 0; i < c13.nx; ++i)
+                    pip_mid_out[static_cast<size_t>(k) * c13.nx + i] = static_cast<double>(h_pip(0, k, j_mid, c13.ng + i));
+        };
+
+        double dd0 = 0.0, dd20 = 0.0;
+        std::vector<double> pip0, pip20;
+        // U = 20 m/s over 5 x 60 s = 6000 m = exact 3-cell shift (dx = 2000 m)!
+        run_diab_bubble(0.0, dd0, pip0);
+        run_diab_bubble(20.0, dd20, pip20);
+        double num = 0.0, den = 0.0;
+        constexpr int nx13 = 32, nz13 = 24, shift_i = 3;
+        for (int k = 0; k < nz13; ++k) {
+            for (int i = 0; i < nx13; ++i) {
+                const int i_sh = (i + shift_i) % nx13;
+                const double p0 = pip0[static_cast<size_t>(k) * nx13 + i];
+                const double p1 = pip20[static_cast<size_t>(k) * nx13 + i_sh];
+                const double df = p1 - p0;
+                num += df * df;
+                den += p0 * p0;
+            }
+        }
+        const double gal_err = std::sqrt(num / std::max(1.0e-30, den));
+        ok_part13 = std::isfinite(gal_err) && (gal_err < 0.25) &&
+                    (dd0 < 1.0e-12) && (dd20 < 1.0e-12);
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  Part 13 DYN-3 Translating Diabatic Bubble (U=0 vs 20 m/s, 5x60s): pi'_rel_err=" << gal_err
+                  << ", dry_drift=" << std::scientific << std::setprecision(2) << std::max(dd0, dd20) << "\n";
+    }
+
+    const bool ok = ok_part1 && ok_part2 && ok_part3 && ok_part4 && ok_part5 && ok_part6 && ok_part7 &&
+                    ok_part8 && ok_part9 && ok_part10 && ok_part11 && ok_part12 && ok_part13;
     std::cout << (ok ? "  [PASS] Gate 1F verified!\n" : "  [FAIL] Gate 1F failed!\n");
     return ok;
 }

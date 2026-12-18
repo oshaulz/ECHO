@@ -139,6 +139,7 @@ void print_usage() {
               << "  --init <file>         Input echo_init.nc (GDPS/RDPS/RAP/RRFS + WCPS/GLERL + DEM)\n"
               << "  --lbc <file>          Time-varying echo_lbc.nc for Davies boundary sponge & spectral nudging\n"
               << "  --obs <file>          SWOB-ML / buoy / sonde observations CSV\n"
+              << "  --obs-4d <file>       Opt-in 4D-LETKF async obs CSV (recorded along leg, assimilated before restart-out)\n"
               << "  --mrms-goes <file>    Full-domain MRMS+GOES NetCDF-4 (Pass A storm init + aloft clear-air)\n"
               << "  --lh-iau-radar <file> Guarded pre-forecast radar latent-heating IAU NetCDF-4 (pre-cycling only)\n"
               << "  --lh-iau-minutes <M>  LH-IAU ramp duration [min] (default: min(duration, 15); hard cap <= 60)\n"
@@ -331,7 +332,8 @@ int run_config_check(int argc, char* argv[]) {
 
 int run_real_case_gale(const echo::RunConfig& rcfg,
                        const std::string& lh_iau_radar_path = "",
-                       double lh_iau_minutes = -1.0) {
+                       double lh_iau_minutes = -1.0,
+                       const std::string& obs_4d_path = "") {
     const std::string& init_path        = rcfg.io.init_path;
     const std::string& lbc_path         = rcfg.io.lbc_path;
     const std::string& obs_path         = rcfg.io.obs_path;
@@ -454,6 +456,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     }
 
     bool use_iau = false;
+    bool iau_anchor_surface = false;
     echo::da::IAUIncrement iau_inc;
     if (enable_letkf && n_ens >= 2 && !letkf_obs.empty()) {
         // Stash only the 6 IAU background fields directly into iau_inc (eliminates 5.83 GB bg_copy State!)
@@ -477,6 +480,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         mda_cfg.letkf_cfg.hydrostatic_rebalance = rcfg.letkf.hydrostatic_rebalance;
         mda_cfg.letkf_cfg.weight_stride_xy      = rcfg.letkf.weight_stride_xy;
         mda_cfg.letkf_cfg.weight_stride_z       = rcfg.letkf.weight_stride_z;
+        mda_cfg.letkf_cfg.adaptive_obs_loc      = true;
         bool has_w3d_obs = false;
         for (const auto& o : letkf_obs) {
             if (o.type == static_cast<int>(echo::da::ObsType::W3D)) { has_w3d_obs = true; break; }
@@ -501,6 +505,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                   << " m | min_detJ=" << std::setprecision(3) << mstats.min_jacobian_det << "\n";
 
         if (iau_steps > 0 && mstats.letkf_stats.assimilated_obs > 0) {
+            iau_anchor_surface = (mstats.letkf_stats.assimilated_psfc > 0);
             if (mcfg.enable_surface) {
                 couple_soil_to_da_increment(*grid, *ref, iau_inc.dtheta_p, *state);
             }
@@ -615,6 +620,20 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         }
     }
 
+    // 7e. Optional opt-in 4D-LETKF asynchronous observation trajectory (recorded along forecast leg)
+    echo::da::EnsembleObsTrajectory obs_4d_traj;
+    if (!obs_4d_path.empty() && enable_letkf && n_ens >= 2) {
+        std::vector<echo::da::Observation> obs_4d_host;
+        int holdout_4d = 0;
+        if (echo::io::load_obs_csv(obs_4d_path, *grid, obs_4d_host, &holdout_4d) && !obs_4d_host.empty()) {
+            obs_4d_traj = echo::da::EnsembleObsTrajectory(obs_4d_host, n_ens);
+            const int rec0 = echo::da::record_obs_slot(*grid, *ref, *state, 0.0, 0.5 * dt, obs_4d_traj);
+            std::cout << "  4D-LETKF  : Armed async trajectory from " << obs_4d_path
+                      << " (" << obs_4d_host.size() << " obs, " << holdout_4d
+                      << " holdout excluded, t=0 recorded=" << rec0 << ")\n";
+        }
+    }
+
     // 8. Open optional time-varying Davies LBC & spectral-nudging streamer
     echo::io::LBCStreamer lbc;
     if (!lbc_path.empty()) {
@@ -662,7 +681,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             echo::da::apply_iau_step(*grid, iau_inc, *state);
             dycore.invalidate_halos();
             if (step == iau_steps) {
-                echo::gale::hydrostatic_terrain_rebalance(*grid, *ref, *state, true);
+                echo::gale::hydrostatic_terrain_rebalance(*grid, *ref, *state, true, iau_anchor_surface);
                 echo::gale::sturm_liouville_continuity_project(
                     *grid, *ref, dycore.helmholtz(), *state, dt);
                 dycore.import_from_state(*state);
@@ -676,6 +695,10 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         }
 
         dycore.step(*state, dt);
+
+        if (obs_4d_traj.n_obs > 0) {
+            echo::da::record_obs_slot(*grid, *ref, *state, state->sim_time_s, 0.5 * dt, obs_4d_traj);
+        }
 
         if (step % swath_stride == 0 || step % out_stride == 0 || step == total_steps) {
             echo::ensemble::update_hazard_swaths(*grid, *ref, *state, ens_diag);
@@ -732,6 +755,36 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     double run_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_run0).count();
     writer.close();
 
+    if (obs_4d_traj.n_obs > 0 && obs_4d_traj.count_recorded() > 0) {
+        echo::da::LETKFConfig lcfg_4d;
+        lcfg_4d.horiz_loc_m           = rcfg.letkf.horiz_loc_m;
+        lcfg_4d.vert_loc_m            = rcfg.letkf.vert_loc_m;
+        lcfg_4d.mult_inflation        = rcfg.letkf.mult_inflation;
+        lcfg_4d.adaptive_inflation    = rcfg.letkf.adaptive_inflation;
+        lcfg_4d.rtps_alpha            = rcfg.letkf.rtps_alpha;
+        lcfg_4d.mask_aware_surface    = rcfg.letkf.mask_aware_surface;
+        lcfg_4d.hydrostatic_rebalance = false;
+        lcfg_4d.weight_stride_xy      = rcfg.letkf.weight_stride_xy;
+        lcfg_4d.weight_stride_z       = rcfg.letkf.weight_stride_z;
+        lcfg_4d.adaptive_obs_loc      = true;
+        lcfg_4d.assimilate_w          = false;
+        for (const auto& o : obs_4d_traj.obs_host) {
+            if (o.type == static_cast<int>(echo::da::ObsType::W3D)) { lcfg_4d.assimilate_w = true; break; }
+        }
+        auto st4d = echo::da::assimilate_4d_letkf(*grid, *ref, lcfg_4d, obs_4d_traj, *state);
+        if (st4d.assimilated_obs > 0) {
+            if (rcfg.letkf.hydrostatic_rebalance) {
+                echo::gale::hydrostatic_terrain_rebalance(*grid, *ref, *state, true,
+                                                          /*anchor_surface=*/(st4d.assimilated_psfc > 0));
+            }
+            echo::gale::sturm_liouville_continuity_project(*grid, *ref, dycore.helmholtz(), *state, dt);
+        }
+        std::cout << "  4D-LETKF  : Assimilated " << st4d.assimilated_obs << "/" << st4d.total_obs
+                  << " (" << st4d.rejected_qc << " QC rej) | RMSE " << std::setprecision(3)
+                  << st4d.prior_rmse << " -> " << st4d.posterior_rmse
+                  << " | rho=" << std::setprecision(2) << st4d.applied_inflation << "\n";
+    }
+
     if (!restart_out_path.empty()) {
         if (echo::io::save_restart_netcdf(restart_out_path, *grid, *state, ref.get())) {
             std::cout << "  Restart   : Saved warm-cycling checkpoint to " << restart_out_path << "\n";
@@ -762,6 +815,7 @@ int run_real_case(int argc, char* argv[]) {
     bool cli_stoch_val = true;
     std::string lh_iau_radar_path;
     double lh_iau_minutes = -1.0;
+    std::string obs_4d_path;
 
     // Pass 1: load optional --config <file.toml> first so CLI flags cleanly override it
     std::string config_path;
@@ -829,6 +883,7 @@ int run_real_case(int argc, char* argv[]) {
             else if (arg == "--init")         rcfg.io.init_path = next_val(arg);
             else if (arg == "--lbc")          rcfg.io.lbc_path = next_val(arg);
             else if (arg == "--obs")          rcfg.io.obs_path = next_val(arg);
+            else if (arg == "--obs-4d")       obs_4d_path = next_val(arg);
             else if (arg == "--mrms-goes")    rcfg.io.mrms_goes_path = next_val(arg);
             else if (arg == "--lh-iau-radar") lh_iau_radar_path = next_val(arg);
             else if (arg == "--lh-iau-minutes") lh_iau_minutes = std::max(0.0, std::min(60.0, std::stod(next_val(arg))));
@@ -915,7 +970,7 @@ int run_real_case(int argc, char* argv[]) {
     }
 
     if (rcfg.model.dycore == echo::DycoreType::GALE) {
-        return run_real_case_gale(rcfg, lh_iau_radar_path, lh_iau_minutes);
+        return run_real_case_gale(rcfg, lh_iau_radar_path, lh_iau_minutes, obs_4d_path);
     }
 
     const std::string& init_path = rcfg.io.init_path;
@@ -1048,6 +1103,7 @@ int run_real_case(int argc, char* argv[]) {
         lcfg.hydrostatic_rebalance = rcfg.letkf.hydrostatic_rebalance;
         lcfg.weight_stride_xy = rcfg.letkf.weight_stride_xy;
         lcfg.weight_stride_z = rcfg.letkf.weight_stride_z;
+        lcfg.adaptive_obs_loc = true;
         bool has_w3d_obs = false;
         for (const auto& o : letkf_obs) {
             if (o.type == static_cast<int>(echo::da::ObsType::W3D)) { has_w3d_obs = true; break; }
@@ -1122,6 +1178,20 @@ int run_real_case(int argc, char* argv[]) {
         }
     }
 
+    // 5d. Optional opt-in 4D-LETKF asynchronous observation trajectory (RK3-HEVI)
+    echo::da::EnsembleObsTrajectory obs_4d_traj;
+    if (!obs_4d_path.empty() && enable_letkf && n_ens >= 2) {
+        std::vector<echo::da::Observation> obs_4d_host;
+        int holdout_4d = 0;
+        if (echo::io::load_obs_csv(obs_4d_path, *grid, obs_4d_host, &holdout_4d) && !obs_4d_host.empty()) {
+            obs_4d_traj = echo::da::EnsembleObsTrajectory(obs_4d_host, n_ens);
+            const int rec0 = echo::da::record_obs_slot(*grid, *ref, *state, 0.0, 0.5 * dt, obs_4d_traj);
+            std::cout << "  4D-LETKF  : Armed async trajectory from " << obs_4d_path
+                      << " (" << obs_4d_host.size() << " obs, " << holdout_4d
+                      << " holdout excluded, t=0 recorded=" << rec0 << ", rk3_hevi)\n";
+        }
+    }
+
     // 6. Open optional time-varying Davies LBC streamer
     echo::io::LBCStreamer lbc;
     if (!lbc_path.empty()) {
@@ -1167,6 +1237,10 @@ int run_real_case(int argc, char* argv[]) {
         }
         dycore.step(*state, dt);
 
+        if (obs_4d_traj.n_obs > 0) {
+            echo::da::record_obs_slot(*grid, *ref, *state, state->sim_time_s, 0.5 * dt, obs_4d_traj);
+        }
+
         if (step % swath_stride == 0 || step % out_stride == 0 || step == total_steps) {
             echo::ensemble::update_hazard_swaths(*grid, *ref, *state, ens_diag);
         }
@@ -1186,6 +1260,29 @@ int run_real_case(int argc, char* argv[]) {
     Kokkos::fence();
     double run_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_run0).count();
     writer.close();
+
+    if (obs_4d_traj.n_obs > 0 && obs_4d_traj.count_recorded() > 0) {
+        echo::da::LETKFConfig lcfg_4d;
+        lcfg_4d.horiz_loc_m           = rcfg.letkf.horiz_loc_m;
+        lcfg_4d.vert_loc_m            = rcfg.letkf.vert_loc_m;
+        lcfg_4d.mult_inflation        = rcfg.letkf.mult_inflation;
+        lcfg_4d.adaptive_inflation    = rcfg.letkf.adaptive_inflation;
+        lcfg_4d.rtps_alpha            = rcfg.letkf.rtps_alpha;
+        lcfg_4d.mask_aware_surface    = rcfg.letkf.mask_aware_surface;
+        lcfg_4d.hydrostatic_rebalance = rcfg.letkf.hydrostatic_rebalance;
+        lcfg_4d.weight_stride_xy      = rcfg.letkf.weight_stride_xy;
+        lcfg_4d.weight_stride_z       = rcfg.letkf.weight_stride_z;
+        lcfg_4d.adaptive_obs_loc      = true;
+        lcfg_4d.assimilate_w          = false;
+        for (const auto& o : obs_4d_traj.obs_host) {
+            if (o.type == static_cast<int>(echo::da::ObsType::W3D)) { lcfg_4d.assimilate_w = true; break; }
+        }
+        auto st4d = echo::da::assimilate_4d_letkf(*grid, *ref, lcfg_4d, obs_4d_traj, *state);
+        std::cout << "  4D-LETKF  : Assimilated " << st4d.assimilated_obs << "/" << st4d.total_obs
+                  << " (" << st4d.rejected_qc << " QC rej) | RMSE " << std::setprecision(3)
+                  << st4d.prior_rmse << " -> " << st4d.posterior_rmse
+                  << " | rho=" << std::setprecision(2) << st4d.applied_inflation << "\n";
+    }
 
     if (!restart_out_path.empty()) {
         if (echo::io::save_restart_netcdf(restart_out_path, *grid, *state, ref.get())) {

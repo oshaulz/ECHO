@@ -123,6 +123,7 @@ void compute_convective_diagnostics_impl(const Grid& grid, const ReferenceState&
     auto z_s     = grid.z_s;
     auto z_w     = grid.z_w;
     auto dz_s    = grid.dz_s;
+    auto msf     = grid.msf;
 
     auto dbz_out   = out.dbz_comp;
     auto dbz1k_out = out.dbz_1km;
@@ -193,6 +194,7 @@ void compute_convective_diagnostics_impl(const Grid& grid, const ReferenceState&
 
             // PBL & downdraft gust tracking
             Real max_pbl_spd = Real(0.0);
+            Real max_low_spd = Real(0.0);
             Real max_low_dn  = Real(0.0);
             Real max_low_tke = Real(0.0);
             Real h_pbl = Kokkos::max(Real(300.0), pblh(e, j, i));
@@ -238,6 +240,7 @@ void compute_convective_diagnostics_impl(const Grid& grid, const ReferenceState&
                 // Gust contributors in PBL & low-level downdrafts
                 Real spd_k = Kokkos::sqrt(uk * uk + vk * vk);
                 if (zk <= h_pbl && spd_k > max_pbl_spd) max_pbl_spd = spd_k;
+                if (zk <= Real(1500.0) && spd_k > max_low_spd) max_low_spd = spd_k;
                 if (zk <= Real(2500.0) && -wk > max_low_dn) max_low_dn = -wk;
                 if (zk <= Real(500.0) && tke(e, k, j, i) > max_low_tke) max_low_tke = tke(e, k, j, i);
 
@@ -251,7 +254,7 @@ void compute_convective_diagnostics_impl(const Grid& grid, const ReferenceState&
                 if (zk < Real(2000.0) && (qr_k + qi_k > Real(1.0e-6))) has_low_precip = true;
 
                 Real dbz_k = compute_p3_reflectivity_dbz(rho_k, qr_k, nr(e, k, j, i),
-                                                         qi_k, qir_k, bir_k, ni_k);
+                                                         qi_k, qir_k, bir_k, ni_k, T_k);
                 if (dbz_k > max_dbz) max_dbz = dbz_k;
                 Real d1k = Kokkos::abs(zk - Real(1000.0));
                 if (d1k < best_1km_dist) {
@@ -259,13 +262,13 @@ void compute_convective_diagnostics_impl(const Grid& grid, const ReferenceState&
                     dbz_1km_val = dbz_k;
                 }
 
-                // 2. Two-layer Updraft Helicity (0-3 km & 2-5 km)
+                // 2. Two-layer Updraft Helicity (0-3 km & 2-5 km) with exact map-scale factor
                 if (has_y && wk > Real(0.0) && zk <= Real(5000.0)) {
                     Real dv_dx = Real(0.25) * ((v(e, k, j, i + 1) + v(e, k, j + 1, i + 1)) -
                                                (v(e, k, j, i - 1) + v(e, k, j + 1, i - 1))) * inv_dx;
                     Real du_dy = Real(0.25) * ((u(e, k, j + 1, i) + u(e, k, j + 1, i + 1)) -
                                                (u(e, k, j - 1, i) + u(e, k, j - 1, i + 1))) * inv_dy;
-                    Real uh_k = wk * (dv_dx - du_dy) * dzk;
+                    Real uh_k = wk * msf(j, i) * (dv_dx - du_dy) * dzk;
                     if (zk >= Real(2000.0)) uh25_sum += uh_k;
                     if (zk <= Real(3000.0)) uh03_sum += uh_k;
                 }
@@ -360,11 +363,14 @@ void compute_convective_diagnostics_impl(const Grid& grid, const ReferenceState&
             Real stp_val = (ml_cape / Real(1500.0)) * stp_lcl * (Kokkos::max(Real(0.0), srh1) / Real(150.0)) *
                            stp_shr * stp_cin;
 
-            // 6. Diagnostic 10m Surface Wind Gust Envelope (PBL downmixing + TKE + convective downdraft)
+            // 6. Diagnostic 10m Surface Wind Gust Envelope (PBL downmixing + TKE + cold-pool/downdraft mixdown)
             Real spd10 = Kokkos::sqrt(u10(e, j, i) * u10(e, j, i) + v10(e, j, i) * v10(e, j, i));
             Real gust_pbl = spd10 + Real(0.55) * Kokkos::max(Real(0.0), max_pbl_spd - spd10) +
                             Real(1.8) * Kokkos::sqrt(max_low_tke);
-            Real gust_conv = spd10 + Real(1.35) * max_low_dn;  // Microburst / derecho outflow surge
+            Real w_dn_mix = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (max_low_dn - Real(0.5)) * Real(0.25)));
+            Real gust_conv_jet = spd10 + Real(0.65) * w_dn_mix * Kokkos::max(Real(0.0), max_low_spd - spd10) +
+                                 Real(0.85) * max_low_dn;
+            Real gust_conv = Kokkos::max(spd10 + Real(1.35) * max_low_dn, gust_conv_jet);
             Real gust_val  = Kokkos::max(spd10, Kokkos::max(gust_pbl, gust_conv));
 
             // 7. Surface Hail Diameter via Rasmussen-Heymsfield quadratic melting law
@@ -585,6 +591,7 @@ void compute_swath_only_diagnostics(const Grid& grid, const ReferenceState& ref,
     auto z_s     = grid.z_s;
     auto z_w     = grid.z_w;
     auto dz_s    = grid.dz_s;
+    auto msf     = grid.msf;
 
     auto dbz_out   = out.dbz_comp;
     auto dbz1k_out = out.dbz_1km;
@@ -625,6 +632,7 @@ void compute_swath_only_diagnostics(const Grid& grid, const ReferenceState& ref,
             Real w_qir_flux_m15 = Real(0.0);
 
             Real max_pbl_spd = Real(0.0);
+            Real max_low_spd = Real(0.0);
             Real max_low_dn  = Real(0.0);
             Real max_low_tke = Real(0.0);
             const Real h_pbl = Kokkos::max(Real(300.0), pblh(e, j, i));
@@ -642,11 +650,12 @@ void compute_swath_only_diagnostics(const Grid& grid, const ReferenceState& ref,
                 if (zk <= Real(5500.0)) k_top5 = k;
                 if (zk < Real(5000.0) && T_k > t_max_col) t_max_col = T_k;
 
-                if (zk <= h_pbl) {
+                if (zk <= h_pbl || zk <= Real(1500.0)) {
                     const Real uk = Real(0.5) * (u(e, k, j, i) + u(e, k, j, i + 1));
                     const Real vk = has_y ? Real(0.5) * (v(e, k, j, i) + v(e, k, j + 1, i)) : Real(0.0);
                     const Real spd_k = Kokkos::sqrt(uk * uk + vk * vk);
-                    if (spd_k > max_pbl_spd) max_pbl_spd = spd_k;
+                    if (zk <= h_pbl && spd_k > max_pbl_spd) max_pbl_spd = spd_k;
+                    if (zk <= Real(1500.0) && spd_k > max_low_spd) max_low_spd = spd_k;
                 }
                 if (zk <= Real(2500.0) && -wk > max_low_dn) max_low_dn = -wk;
                 if (zk <= Real(500.0) && tke(e, k, j, i) > max_low_tke) max_low_tke = tke(e, k, j, i);
@@ -660,7 +669,7 @@ void compute_swath_only_diagnostics(const Grid& grid, const ReferenceState& ref,
                 if (zk < Real(2000.0) && (qr_k + qi_k > Real(1.0e-6))) has_low_precip = true;
 
                 const Real dbz_k = compute_p3_reflectivity_dbz(rho_k, qr_k, nr(e, k, j, i),
-                                                               qi_k, qir_k, bir_k, ni_k);
+                                                               qi_k, qir_k, bir_k, ni_k, T_k);
                 if (dbz_k > max_dbz) max_dbz = dbz_k;
                 const Real d1k = Kokkos::abs(zk - Real(1000.0));
                 if (d1k < best_1km_dist) {
@@ -673,7 +682,7 @@ void compute_swath_only_diagnostics(const Grid& grid, const ReferenceState& ref,
                                                      (v(e, k, j, i - 1) + v(e, k, j + 1, i - 1))) * inv_dx;
                     const Real du_dy = Real(0.25) * ((u(e, k, j + 1, i) + u(e, k, j + 1, i + 1)) -
                                                      (u(e, k, j - 1, i) + u(e, k, j - 1, i + 1))) * inv_dy;
-                    const Real uh_k = wk * (dv_dx - du_dy) * dzk;
+                    const Real uh_k = wk * msf(j, i) * (dv_dx - du_dy) * dzk;
                     if (zk >= Real(2000.0)) uh25_sum += uh_k;
                     if (zk <= Real(3000.0)) uh03_sum += uh_k;
                 }
@@ -711,7 +720,10 @@ void compute_swath_only_diagnostics(const Grid& grid, const ReferenceState& ref,
             const Real spd10 = Kokkos::sqrt(u10(e, j, i) * u10(e, j, i) + v10(e, j, i) * v10(e, j, i));
             const Real gust_pbl = spd10 + Real(0.55) * Kokkos::max(Real(0.0), max_pbl_spd - spd10) +
                                   Real(1.8) * Kokkos::sqrt(max_low_tke);
-            const Real gust_conv = spd10 + Real(1.35) * max_low_dn;
+            const Real w_dn_mix = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (max_low_dn - Real(0.5)) * Real(0.25)));
+            const Real gust_conv_jet = spd10 + Real(0.65) * w_dn_mix * Kokkos::max(Real(0.0), max_low_spd - spd10) +
+                                       Real(0.85) * max_low_dn;
+            const Real gust_conv = Kokkos::max(spd10 + Real(1.35) * max_low_dn, gust_conv_jet);
             const Real gust_val  = Kokkos::max(spd10, Kokkos::max(gust_pbl, gust_conv));
 
             const Real d2_sfc = max_hail_aloft_mm * max_hail_aloft_mm - Real(0.0035) * warm_melt_deg_m;

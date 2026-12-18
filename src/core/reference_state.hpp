@@ -17,9 +17,9 @@ struct RefProfileView {
 
     ECHO_INLINE Real eval_at_z(Real z) const {
         const Real f = z * inv_dz_tab;
-        if (f <= Real(0.0)) return tab(0);
+        if (!(f > Real(0.0))) return tab(0);
+        if (f >= static_cast<Real>(n_tab)) return tab(n_tab);
         const int idx = static_cast<int>(f);
-        if (idx >= n_tab) return tab(n_tab);
         const Real frac = f - static_cast<Real>(idx);
         const Real v0 = tab(idx);
         return v0 + frac * (tab(idx + 1) - v0);

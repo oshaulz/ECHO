@@ -86,6 +86,14 @@ def dewpoint_to_qv(td_c: float, p_pa: float = 101325.0) -> float:
     return max(0.0, 0.62199 * es / max(1000.0, p_pa - es))
 
 
+def altim_hpa_to_station_pa(altim_hpa: float, elev_m: float) -> float:
+    """Exact ICAO inverse altimeter reduction from QNH/altimeter [hPa] & elevation [m MSL] to station pressure [Pa]."""
+    a_c = max(800.0, min(1100.0, float(altim_hpa)))
+    z_c = max(-100.0, min(5000.0, float(elev_m)))
+    base = (a_c / 1013.25) ** 0.190284 - 2.25577e-5 * z_c
+    return 101325.0 * (max(0.1, base) ** 5.255303)
+
+
 def _parse_iso_utc(ts: str | None) -> datetime | None:
     if not ts:
         return None
@@ -229,7 +237,7 @@ def fetch_eccc_swob(
 
     # Select the single report closest to target_utc per unique station ID
     # (preferring 10-min averaged wind/hourly reports over 1-min reports when equidistant)
-    best_per_stn: dict[str, tuple[float, int, dict[str, Any], float, float]] = {}
+    best_per_stn: dict[str, tuple[float, int, float, dict[str, Any], float, float, float | None]] = {}
     for feat in data.get("features", []):
         props = feat.get("properties", {}) or {}
         coords = (feat.get("geometry") or {}).get("coordinates", [])
@@ -246,20 +254,45 @@ def fetch_eccc_swob(
             continue
 
         obs_dt = _parse_iso_utc(props.get("date_tm-value") or props.get("obs_date_tm"))
-        dt_err = abs((obs_dt - target_utc).total_seconds()) if (target_utc is not None and obs_dt is not None) else 0.0
+        dt_s = (obs_dt - target_utc).total_seconds() if (target_utc is not None and obs_dt is not None) else 0.0
+        dt_err = abs(dt_s)
         is_minute = 1 if "minute" in str(props.get("id", "")).lower() else 0
+        elev_m: float | None = None
+        if len(coords) >= 3 and coords[2] is not None:
+            try:
+                ev = float(coords[2])
+                if math.isfinite(ev) and -100.0 <= ev <= 5000.0:
+                    elev_m = ev
+            except (TypeError, ValueError):
+                pass
+        if elev_m is None:
+            for ek in ("elev", "elevation", "stn_elev"):
+                if props.get(ek) is not None:
+                    try:
+                        ev = float(props[ek])
+                        if math.isfinite(ev) and -100.0 <= ev <= 5000.0:
+                            elev_m = ev
+                            break
+                    except (TypeError, ValueError):
+                        pass
         prev = best_per_stn.get(sid)
         if prev is None or (dt_err, is_minute) < (prev[0], prev[1]):
-            best_per_stn[sid] = (dt_err, is_minute, props, lat, lon)
+            best_per_stn[sid] = (dt_err, is_minute, dt_s, props, lat, lon, elev_m)
 
     rows: list[dict[str, Any]] = []
-    for sid, (_dt_err, _is_min, props, lat, lon) in best_per_stn.items():
+    for sid, (_dt_err, _is_min, dt_s, props, lat, lon, elev_m) in best_per_stn.items():
         p_pa = 101325.0
-        p_val, p_uom, _ = _swob_val(props, ("stn_pres", "mslp"), min_qa=min_qa)
+        p_val, p_uom, p_key = _swob_val(props, ("stn_pres", "mslp"), min_qa=min_qa)
         if p_val is not None:
             p_cand = _pres_to_pa(p_val, p_uom)
-            if 80000.0 <= p_cand <= 108000.0:
+            if 60000.0 <= p_cand <= 108000.0:
                 p_pa = p_cand
+                if p_key == "stn_pres" and elev_m is not None:
+                    rows.append({
+                        "station_id": f"SWOB_{sid}", "lat": lat, "lon": lon, "z_m": elev_m,
+                        "type": "Psfc", "value": p_cand, "error_std": 80.0, "land_mask": 1.0,
+                        "time_s": dt_s,
+                    })
 
         t_c, _, _ = _swob_val(props, ("air_temp",), min_qa=min_qa)
         t_valid = False
@@ -270,6 +303,7 @@ def fetch_eccc_swob(
                 rows.append({
                     "station_id": f"SWOB_{sid}", "lat": lat, "lon": lon, "z_m": 2.0,
                     "type": "T2m", "value": t_k, "error_std": 0.75, "land_mask": 1.0,
+                    "time_s": dt_s,
                 })
 
         td_c, _, _ = _swob_val(props, ("dwpt_temp",), min_qa=min_qa)
@@ -284,6 +318,7 @@ def fetch_eccc_swob(
                     rows.append({
                         "station_id": f"SWOB_{sid}", "lat": lat, "lon": lon, "z_m": 2.0,
                         "type": "Q2m", "value": qv, "error_std": 0.0008, "land_mask": 1.0,
+                        "time_s": dt_s,
                     })
         if not got_q and t_valid:
             rh_val, _, _ = _swob_val(props, ("rel_hum",), min_qa=min_qa)
@@ -296,6 +331,7 @@ def fetch_eccc_swob(
                     rows.append({
                         "station_id": f"SWOB_{sid}", "lat": lat, "lon": lon, "z_m": 2.0,
                         "type": "Q2m", "value": qv, "error_std": 0.0009, "land_mask": 1.0,
+                        "time_s": dt_s,
                     })
 
         wspd_val, wspd_uom, spd_key = _swob_val(
@@ -333,10 +369,12 @@ def fetch_eccc_swob(
                     rows.append({
                         "station_id": f"SWOB_{sid}", "lat": lat, "lon": lon, "z_m": 10.0,
                         "type": "U10m", "value": u10, "error_std": 1.5, "land_mask": 1.0,
+                        "time_s": dt_s,
                     })
                     rows.append({
                         "station_id": f"SWOB_{sid}", "lat": lat, "lon": lon, "z_m": 10.0,
                         "type": "V10m", "value": v10, "error_std": 1.5, "land_mask": 1.0,
+                        "time_s": dt_s,
                     })
 
     rows, _n_buddy = qc_surface_obs_rows(rows)
@@ -465,7 +503,7 @@ def _fetch_iem_asos_fallback(
                     "icaoId": sid,
                     "lat": lat,
                     "lon": lon,
-                    "elev": _flt_m(rec.get("elevation")) or 0.0,
+                    "elev": _flt_m(rec.get("elevation")),
                     "altim": (alti_inhg * 33.86389) if alti_inhg is not None else None,
                     "temp": ((tf - 32.0) * 5.0 / 9.0) if tf is not None else None,
                     "dewp": ((df - 32.0) * 5.0 / 9.0) if df is not None else None,
@@ -614,14 +652,29 @@ def fetch_us_metar_obs(
         if ex_arr is not None and len(ex_arr) > 0:
             if np.any((np.abs(ex_arr[:, 0] - lat) < 0.02) & (np.abs(ex_arr[:, 1] - lon) < 0.02)):
                 continue
-        elev = float(item.get("elev") or 0.0)
-        p_pa = 101325.0 * (1.0 - 2.25577e-5 * max(0.0, min(5000.0, elev))) ** 5.25588
+        raw_elev = item.get("elev")
+        has_elev = False
+        elev = 0.0
+        if raw_elev is not None:
+            try:
+                ev = float(raw_elev)
+                if math.isfinite(ev) and -100.0 <= ev <= 5000.0:
+                    elev = ev
+                    has_elev = True
+            except (TypeError, ValueError):
+                pass
+        p_pa = altim_hpa_to_station_pa(1013.25, elev)
         altim = item.get("altim")
         if altim is not None:
             try:
                 a_v = float(altim)
                 if 870.0 <= a_v <= 1080.0:
-                    p_pa = a_v * 100.0 * (1.0 - 2.25577e-5 * max(0.0, min(5000.0, elev))) ** 5.25588
+                    p_pa = altim_hpa_to_station_pa(a_v, elev)
+                    if has_elev and 60000.0 <= p_pa <= 108000.0:
+                        rows.append({
+                            "station_id": f"METAR_{sid}", "lat": lat, "lon": lon, "z_m": elev,
+                            "type": "Psfc", "value": p_pa, "error_std": 80.0, "land_mask": 1.0, "time_s": dt_s,
+                        })
             except (TypeError, ValueError):
                 pass
 
@@ -709,6 +762,14 @@ def _ndbc_obs_rows(
             "station_id": f"BUOY_{sid}", "lat": lat, "lon": lon, "z_m": 2.0,
             "type": "T2m", "value": atmp + 273.15, "error_std": 0.6, "land_mask": 0.0, "time_s": time_s,
         })
+    if pres is not None and 850.0 <= pres <= 1080.0:
+        # Ocean buoys sit at 0 m MSL so PRES is true station pressure; Great Lakes buoys report MSLP
+        in_great_lakes = (41.0 <= lat <= 49.5 and -93.0 <= lon <= -75.5)
+        if not in_great_lakes:
+            out.append({
+                "station_id": f"BUOY_{sid}", "lat": lat, "lon": lon, "z_m": 0.0,
+                "type": "Psfc", "value": pres * 100.0, "error_std": 60.0, "land_mask": 0.0, "time_s": time_s,
+            })
     if dewp is not None and -50.0 <= dewp <= 40.0 and (t_valid is None or dewp <= t_valid + 0.5):
         td_use = min(dewp, t_valid) if t_valid is not None else dewp
         p_pa = (pres * 100.0) if (pres is not None and 850.0 <= pres <= 1080.0) else 101325.0

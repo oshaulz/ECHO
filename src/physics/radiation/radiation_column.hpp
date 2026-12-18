@@ -470,11 +470,12 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
     Real f_wat  = Kokkos::max(Real(0.0), Real(1.0) - f_land - f_ice);
     Real f_snow   = Kokkos::min(Real(1.0), col.snow_swe() / Real(25.0));
     Real alb_base = col.albedo_land();
-    // Live NWP drivers (e.g. GDPS Albedo_Sfc >= 0.24) already include canopy-masked snow albedo;
-    // avoid double-counting snow over forested regions, and only blend snow onto snow-free defaults (< 0.24).
-    Real alb_l   = (alb_base >= Real(0.24))
-                       ? alb_base
-                       : ((Real(1.0) - f_snow) * alb_base + f_snow * Real(0.60));
+    // Smooth canopy-safe snow albedo blending: eliminates the +158 W/m^2 step cliff at
+    // alb_base == 0.24 so fresh snow brightens bright Plains/Rockies terrain (alb_base 0.24-0.32)
+    // without double-counting already snow-covered forested GDPS albedos (>= 0.34).
+    Real w_bare   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.34) - alb_base) / Real(0.12)));
+    Real alb_snow = (Real(1.0) - f_snow) * alb_base + f_snow * Kokkos::max(alb_base, Real(0.55));
+    Real alb_l    = alb_base + w_bare * (alb_snow - alb_base);
     Real alb_sfc = f_land * alb_l + f_ice * Real(0.65) + f_wat * Real(0.07);
     // Established winter snowpack (> 5 mm SWE) acts as a near-blackbody IR emitter (emissivity ~0.985)
     Real f_snow_em = Kokkos::max(Real(0.0), (f_snow - Real(0.2)) / Real(0.8));
@@ -595,8 +596,10 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
             Real q_std = Kokkos::max(Real(1.0e-7), sigma_rel * qs);
             Real q1 = (qv_k - qs) / q_std;
             if (q1 > Real(-2.2)) {
-                // Smooth CB2002 tanh/atan CDF mapping Q1 in [-2.2, +1.5] -> cf_sub in [0, 0.85]
-                Real cf_raw = Real(0.5) + Real(0.36) * Kokkos::atan(Real(1.55) * q1);
+                // Exact C^0 CB2002 atan CDF vanishing continuously at q1 = -2.2 (atan(-3.41) ~= -1.2854911)
+                constexpr Real cf_at_edge = Real(0.5) + Real(0.36) * Real(-1.2854911);
+                constexpr Real inv_norm   = Real(1.0) / (Real(1.0) - cf_at_edge);
+                Real cf_raw = (Real(0.5) + Real(0.36) * Kokkos::atan(Real(1.55) * q1) - cf_at_edge) * inv_norm;
                 Real cf_sub = Kokkos::max(Real(0.0), Kokkos::min(Real(0.85), cf_raw));
                 if (cf_sub > cf) cf = cf_sub;
                 Real lwp_sub = sub_wt * Real(0.045) * cf_sub * cf_sub * qs * air_m;
@@ -607,7 +610,8 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
         }
 
         c_frac[k] = cf;
-        Real inv_cf = (cf > Real(0.05)) ? (Real(1.0) / cf) : Real(1.0);
+        // Exact C^0 in-cloud optical-depth scaling (eliminates 20x jump at cf == 0.05!)
+        Real inv_cf = Real(1.0) / Kokkos::max(Real(0.05), cf);
         sw_a[k] = Kokkos::min(Real(120.0), t_sw * inv_cf);   // tau_sw_in
         if (cf > Real(1.0e-4)) {
             Real tau_lw_k = Kokkos::min(Real(60.0), t_lw * inv_cf);

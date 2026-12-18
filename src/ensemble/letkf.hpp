@@ -19,7 +19,8 @@ enum class ObsType : int {
     V3D      = 7,  // Upper-air / fused-radar 3D v-wind [m s^-1]
     RadarDBZ = 8,  // 3D Radar reflectivity [dBZ] (via P3 forward operator)
     W3D      = 9,  // Fused multi-radar 3D vertical air velocity [m s^-1]
-    T3D      = 10  // AMDAR aircraft / radiosonde 3D air temperature [K]
+    T3D      = 10, // AMDAR aircraft / radiosonde 3D air temperature [K]
+    Psfc     = 11  // Station surface pressure [Pa] at station elevation z_m [m MSL]
 };
 
 // Single observation record (POD struct safe for Kokkos device views)
@@ -49,11 +50,23 @@ struct LETKFConfig {
     bool assimilate_w = true;            // Update interior vertical velocity w (fused multi-radar wind)
     int weight_stride_xy = 1;            // Coarse-grid weight interpolation stride in x/y (e.g. 4 -> 16x fewer eigensolves)
     int weight_stride_z  = 1;            // Coarse-grid weight interpolation stride in z (e.g. 2 -> 32x total speedup)
+    // Obs-type-adaptive localization (DWD ICON-D2 KENDA / HRRR GSI-EnKF):
+    // When enabled, overrides (horiz_loc_m, vert_loc_m) per obs class so noisy 2m surface obs
+    // stay confined to the PBL while synoptic Psfc/RAOB/AMDAR update broad fronts cleanly.
+    bool adaptive_obs_loc = false;
+    double radar_horiz_loc_m = 16000.0;  // RadarDBZ / W3D horizontal half-width [m]
+    double radar_vert_loc_m  = 2500.0;   // RadarDBZ / W3D vertical half-width [m]
+    double sfc_horiz_loc_m   = 80000.0;  // T2m / Q2m / U10m / V10m horizontal half-width [m]
+    double sfc_vert_loc_m    = 900.0;    // T2m / Q2m / U10m / V10m PBL-confined vertical half-width [m]
+    double ua_horiz_loc_m    = 200000.0; // Psfc / RAOB / AMDAR synoptic horizontal half-width [m]
+    double ua_vert_loc_m     = 3500.0;   // Psfc / RAOB / AMDAR vertical half-width [m]
+    double psfc_max_dz_m     = 300.0;    // Max |z_stn - h_topo| elevation QC for Psfc [m]
 };
 
 struct LETKFStats {
     int total_obs = 0;
     int assimilated_obs = 0;
+    int assimilated_psfc = 0;
     int rejected_qc = 0;
     double prior_rmse = 0.0;
     double posterior_rmse = 0.0;
@@ -113,8 +126,12 @@ struct IAUIncrement {
     explicit IAUIncrement(const GridConfig& cfg, int steps = 10);
 };
 
-// Enforce exact discrete vertical hydrostatic balance on pi_p while preserving column-mean pressure
-void hydrostatic_rebalance(const Grid& grid, const ReferenceState& ref, State& state);
+// Enforce exact discrete vertical hydrostatic balance on pi_p.
+// When anchor_surface == true (e.g. after assimilating Psfc obs), anchors at k=0 so
+// barotropic surface-pressure increments survive rebalancing intact; otherwise preserves
+// top-down model-top anchoring.
+void hydrostatic_rebalance(const Grid& grid, const ReferenceState& ref, State& state,
+                           bool anchor_surface = false);
 
 // Compute per-step IAU increment (analysis - background) / n_steps on device
 void compute_iau_increment(const State& bg, const State& analysis, IAUIncrement& inc);

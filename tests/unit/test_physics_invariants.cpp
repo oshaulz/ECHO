@@ -20,6 +20,7 @@
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -2313,6 +2314,501 @@ void test_track2_and_track3_pbl_sfc_fixes() {
     }
 }
 
+// ============================================================================
+// 13. Council Consensus: Conserved (theta_l, q_t) PBL + RAD-1 Continuity + SFC-1 Coupling
+// ============================================================================
+void test_council_pbl_rad_sfc_invariants() {
+    std::cout << "\n[Test 13] Council Consensus: Conserved (theta_l, q_t) PBL, RAD-1 Continuity, & SFC-1 Coupling\n";
+
+    // 13.1 DYCOMS-II RF01 well-mixed stratocumulus: exact total-water & theta_l conservation,
+    //      moist theta_vl h_pbl (~840 m, not premature cloud-base cutoff), & unchoked cloud-base Kh
+    {
+        const int nz = 40;
+        const double dz = 40.0;
+        StandalonePBLCol sc;
+        sc.nz = nz;
+        sc.zw.resize(nz + 1);
+        sc.zs.resize(nz);
+        sc.dzs.assign(nz, static_cast<echo::Real>(dz));
+        sc.dzw.assign(nz + 1, static_cast<echo::Real>(dz));
+        for (int k = 0; k <= nz; ++k) sc.zw[k] = static_cast<echo::Real>(k * dz);
+        for (int k = 0; k < nz; ++k) sc.zs[k] = static_cast<echo::Real>((k + 0.5) * dz);
+        sc.thb.resize(nz);
+        sc.pib.resize(nz);
+        sc.rhob.resize(nz);
+        sc.u.assign(nz, 7.0f);
+        sc.v.assign(nz, 0.0f);
+        sc.pip_v.assign(nz, 0.0f);
+        sc.thp_v.assign(nz, 0.0f);
+        sc.qv_v.resize(nz);
+        sc.qc_v.resize(nz);
+        sc.nc_v.assign(nz, 0.0f);
+        sc.tke_v.assign(nz, 0.5f);
+        sc.km_v.assign(nz, 1.0f);
+        sc.kh_v.assign(nz, 1.0f);
+        sc.hfx_v = 15.0f;
+        sc.lhfx_v = 115.0f;
+        sc.ustar_v = 0.28f;
+
+        const double rd_cp = echo::phys::Rd / echo::phys::cp;
+        double pi_cur = std::pow(101780.0 / echo::phys::p0, rd_cp);
+        double z_prev = 0.0;
+        for (int k = 0; k < nz; ++k) {
+            double z = static_cast<double>(sc.zs[k]);
+            double thl = (z < 840.0) ? 289.0 : (297.5 + 0.005 * (z - 840.0));
+            double qt  = (z < 840.0) ? 0.0090 : 0.0015;
+            pi_cur -= (echo::phys::g / (echo::phys::cp * thl)) * (z - z_prev);
+            double p_k = echo::phys::p0 * std::pow(pi_cur, 1.0 / rd_cp);
+            double T = thl * pi_cur;
+            double qs = static_cast<double>(echo::microphysics::qsat_from_es(
+                echo::microphysics::esat_liquid(static_cast<echo::Real>(T)), static_cast<echo::Real>(p_k)));
+            double qc = 0.0;
+            if (qt > qs) {
+                for (int it = 0; it < 4; ++it) {
+                    qs = static_cast<double>(echo::microphysics::qsat_from_es(
+                        echo::microphysics::esat_liquid(static_cast<echo::Real>(T)), static_cast<echo::Real>(p_k)));
+                    double dqs = qs * echo::phys::Lv / (echo::phys::Rv * T * T);
+                    T -= (T - thl * pi_cur - (echo::phys::Lv / echo::phys::cp) * (qt - qs)) /
+                         (1.0 + (echo::phys::Lv / echo::phys::cp) * dqs);
+                }
+                qs = static_cast<double>(echo::microphysics::qsat_from_es(
+                    echo::microphysics::esat_liquid(static_cast<echo::Real>(T)), static_cast<echo::Real>(p_k)));
+                qc = std::max(0.0, qt - qs);
+            }
+            double qv = qt - qc;
+            double th = thl + (echo::phys::Lv / (echo::phys::cp * pi_cur)) * qc;
+            sc.pib[k]  = static_cast<echo::Real>(pi_cur);
+            sc.thb[k]  = static_cast<echo::Real>(th);
+            sc.rhob[k] = static_cast<echo::Real>(p_k / (echo::phys::Rd * th * pi_cur));
+            sc.qv_v[k] = static_cast<echo::Real>(qv);
+            sc.qc_v[k] = static_cast<echo::Real>(qc);
+            sc.nc_v[k] = (qc > 1.0e-12) ? 5.5e7f : 0.0f;
+            z_prev = z;
+        }
+
+        // Pure conserved-variable mixing check (zero surface flux, uniform well-mixed Sc below 840 m):
+        StandalonePBLCol sc_zero = sc;
+        sc_zero.hfx_v = 0.0f;
+        sc_zero.lhfx_v = 0.0f;
+        double qt_int0 = 0.0, thl_int0 = 0.0;
+        for (int k = 0; k < nz; ++k) {
+            double m_k = static_cast<double>(sc_zero.rhob[k]) * static_cast<double>(sc_zero.dzs[k]);
+            double alpha = echo::phys::Lv / (echo::phys::cp * static_cast<double>(sc_zero.pib[k]));
+            double th_k = static_cast<double>(sc_zero.thb[k] + sc_zero.thp_v[k]);
+            qt_int0  += m_k * (static_cast<double>(sc_zero.qv_v[k]) + static_cast<double>(sc_zero.qc_v[k]));
+            thl_int0 += m_k * (th_k - alpha * static_cast<double>(sc_zero.qc_v[k]));
+        }
+        for (int s = 0; s < 10; ++s) {
+            for (int k = 0; k < nz; ++k) if (sc_zero.zs[k] < 840.0f) sc_zero.tke_v[k] = 0.6f;
+            echo::turbulence::step_pbl_scalars_and_tke_column(sc_zero, nz, 60.0, 2000.0f, true, true);
+        }
+        double qt_int1 = 0.0, thl_int1 = 0.0;
+        for (int k = 0; k < nz; ++k) {
+            double m_k = static_cast<double>(sc_zero.rhob[k]) * static_cast<double>(sc_zero.dzs[k]);
+            double alpha = echo::phys::Lv / (echo::phys::cp * static_cast<double>(sc_zero.pib[k]));
+            double th_k = static_cast<double>(sc_zero.thb[k] + sc_zero.thp_v[k]);
+            qt_int1  += m_k * (static_cast<double>(sc_zero.qv_v[k]) + static_cast<double>(sc_zero.qc_v[k]));
+            thl_int1 += m_k * (th_k - alpha * static_cast<double>(sc_zero.qc_v[k]));
+        }
+        double qt_err  = std::abs(qt_int1 - qt_int0) / std::max(1.0e-6, qt_int0);
+        double thl_err = std::abs(thl_int1 - thl_int0) / std::max(1.0e-6, thl_int0);
+        double kh_base_zero = static_cast<double>(sc_zero.kh_v[15]);  // Lowest cloudy cell z=620m
+
+        // Active DYCOMS-II RF01 check (HFX=15, LHFX=115): h_pbl reaches cloud-top inversion (>800 m) & Kh unchoked
+        for (int s = 0; s < 30; ++s) {
+            echo::turbulence::step_pbl_scalars_and_tke_column(sc, nz, 60.0, 2000.0f, true, true);
+        }
+        double hpbl_sc = static_cast<double>(sc.pblh_v);
+        double kh_base_act = static_cast<double>(sc.kh_v[14]);
+        std::cout << std::scientific << std::setprecision(2)
+                  << "  [13.1] DYCOMS-II conserved (th_l, q_t): qt_err=" << qt_err
+                  << ", thl_err=" << thl_err << std::fixed << std::setprecision(2)
+                  << ", zero-flux Kh(base)=" << kh_base_zero << " m^2/s, active h_pbl=" << hpbl_sc
+                  << " m, active Kh(base)=" << kh_base_act << " m^2/s\n";
+        check(qt_err < 1.0e-5 && thl_err < 1.0e-5 && kh_base_zero > 3.0 && hpbl_sc > 800.0 && kh_base_act > 12.0,
+              "PBL-1+X-4a (13.1): conserved (theta_l, q_t) mixing + one-sided cloud-base N^2 + moist h_pbl");
+
+        // 13.2 Gulf moist marine BL (HFX=-5, LHFX=+180 -> wtv0 > 0, wt0 < 0): virtual EDMF + exact water conservation
+        StandalonePBLCol gulf = sc;
+        for (int k = 0; k < nz; ++k) {
+            double z = static_cast<double>(gulf.zs[k]);
+            gulf.thb[k] = static_cast<echo::Real>((z < 900.0) ? (298.0 + 0.0005 * z) : (298.45 + 0.01 * (z - 900.0)));
+            gulf.thp_v[k] = 0.0f;
+            gulf.qv_v[k]  = 0.015f;
+            gulf.qc_v[k]  = 0.0f;
+            gulf.nc_v[k]  = 0.0f;
+            gulf.tke_v[k] = 0.2f;
+        }
+        gulf.hfx_v = -5.0f;
+        gulf.lhfx_v = 180.0f;
+        gulf.ustar_v = 0.28f;
+        double gw0 = 0.0;
+        for (int k = 0; k < nz; ++k) gw0 += gulf.rhob[k] * gulf.dzs[k] * gulf.qv_v[k];
+        for (int s = 0; s < 30; ++s) {
+            echo::turbulence::step_pbl_scalars_and_tke_column(gulf, nz, 60.0, 2000.0f, true, true);
+        }
+        double gw1 = 0.0;
+        for (int k = 0; k < nz; ++k) gw1 += gulf.rhob[k] * gulf.dzs[k] * gulf.qv_v[k];
+        double gexp = (180.0 / echo::phys::Lv) * 60.0 * 30.0;
+        double gerr = std::abs((gw1 - gw0) - gexp) / std::max(1.0e-6, gw0);
+        double dqv_mid = (static_cast<double>(gulf.qv_v[10]) - 0.015) * 1000.0;
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [13.2] Gulf moist marine BL (HFX=-5, LHFX=+180): dqv(420m)=+" << dqv_mid
+                  << " g/kg, h_pbl=" << std::setprecision(1) << gulf.pblh_v
+                  << " m, cons_err=" << std::scientific << std::setprecision(2) << gerr << "\n" << std::fixed;
+        check(dqv_mid > 0.04 && gulf.pblh_v > 600.0f && gerr < 1.0e-4,
+              "PBL-1 (13.2): virtual-buoyancy EDMF transports moisture upward when HFX<0, LHFX>0 (wtv0>0)");
+    }
+
+    // 13.3 RAD-1 continuity: inv_cf across cf=0.05, snow albedo across alb_base=0.24, & CB2002 q1=-2.2
+    {
+        echo::GridConfig rcfg;
+        rcfg.nx = 2; rcfg.ny = 2; rcfg.nz = 60;
+        rcfg.dx = 2000.0; rcfg.dy = 2000.0; rcfg.z_top = 32000.0; rcfg.dz_stretch = 2.2;
+        echo::Grid g60(rcfg);
+
+        auto eval_rad = [&](double qc_mid, double alb_base, double swe, double rh_mid) {
+            CoupledDiurnalCol rc;
+            const double tsoil[4] = {270.0, 270.0, 270.0, 270.0};
+            init_winter_sounding(rc, g60, 272.0, 0.30, 5.0, 40.0, -100.0, swe, 0.10, alb_base, 0.96, 0.30, 0.20, tsoil);
+            for (int k = 15; k <= 20; ++k) {
+                rc.qc_v[k] = static_cast<echo::Real>(qc_mid);
+                rc.nc_v[k] = (qc_mid > 0.0) ? 1.0e8f : 0.0f;
+                if (rh_mid > 0.0) {
+                    double tk = rc.T_at(k);
+                    double pk = echo::phys::p0 * std::pow(static_cast<double>(rc.pib[k]), echo::phys::cp / echo::phys::Rd);
+                    double qs = static_cast<double>(echo::radiation::qsat_liquid(static_cast<echo::Real>(tk),
+                                                                                  static_cast<echo::Real>(pk)));
+                    rc.qv_v[k] = static_cast<echo::Real>(rh_mid * qs);
+                    rc.tke_v[k] = 1.0f;
+                }
+            }
+            echo::radiation::compute_radiation_column(rc, rc.nz, 339, 18.5 * 3600.0, true, true);
+            return rc;
+        };
+
+        auto r_lo = eval_rad(1.99e-6, 0.20, 0.0, -1.0);
+        auto r_hi = eval_rad(2.01e-6, 0.20, 0.0, -1.0);
+        double dsw_cf = std::abs(static_cast<double>(r_hi.swd_v - r_lo.swd_v));
+
+        auto a_lo = eval_rad(0.0, 0.239, 50.0, -1.0);
+        auto a_hi = eval_rad(0.0, 0.241, 50.0, -1.0);
+        double dsw_alb = std::abs(static_cast<double>(a_hi.swn_v - a_lo.swn_v));
+        double eff_alb_plains = 1.0 - static_cast<double>(a_hi.swn_v) / std::max(1.0, static_cast<double>(a_hi.swd_v));
+
+        // Subgrid q1 across -2.2 with TKE=1.0 -> sigma_rel=0.04 -> RH = 1 - 2.2*0.04 = 0.912
+        auto q_lo = eval_rad(0.0, 0.20, 0.0, 0.911);
+        auto q_hi = eval_rad(0.0, 0.20, 0.0, 0.913);
+        double dsw_q1 = std::abs(static_cast<double>(q_hi.swd_v - q_lo.swd_v));
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [13.3] RAD-1 C^0 continuity: |dSW_dn(cf=0.05)|=" << dsw_cf
+                  << " W/m^2, |dSW_net(alb=0.24)|=" << dsw_alb
+                  << " W/m^2 (plains snow alb=" << eff_alb_plains
+                  << "), |dSW_dn(q1=-2.2)|=" << dsw_q1 << " W/m^2\n";
+        check(dsw_cf < 1.5 && dsw_alb < 4.0 && eff_alb_plains > 0.42 && dsw_q1 < 0.5,
+              "RAD-1 (13.3): C^0 continuity across inv_cf=0.05, snow alb_base=0.24, & CB2002 q1=-2.2");
+    }
+
+    // 13.4 SFC-1: COARE 3.5 high-wind Cd saturation, Arctic sea-ice cooling, refresh NaN safety,
+    //      & exact zonal-wind u/v drag symmetry in pbl_tke.cpp
+    {
+        // (a) High-wind marine drag cap (U1 = 50 m/s)
+        StandaloneSurfaceCol wcol;
+        wcol.lm_v = 0.0f;
+        wcol.sst_v = 300.0f;
+        wcol.tskin_v = 300.0f;
+        wcol.th1_v = 298.0f;
+        wcol.qv1_v = 0.015f;
+        wcol.u1_v = 50.0f;
+        wcol.us_v = 2.0f;
+        for (int it = 0; it < 15; ++it) echo::surface::step_surface_column(wcol, 60.0, 0.0f);
+        double cd_50 = static_cast<double>(std::abs(wcol.tx_v)) / (static_cast<double>(wcol.rho1_v) * 50.0 * 50.0);
+
+        // (b) Arctic winter sea-ice conductance (g_cond = 1.5 W/m^2/K -> T_ice cools below -24 C at T_air=-25 C)
+        StandaloneSurfaceCol icol;
+        icol.lm_v = 0.0f;
+        icol.ice_v = 1.0f;
+        icol.tice_v = 265.0f;
+        icol.tskin_v = 265.0f;
+        icol.th1_v = 248.0f;
+        icol.qv1_v = 3.0e-4f;
+        icol.rho1_v = 1.40f;
+        icol.u1_v = 4.0f;
+        icol.swn_v = 0.0f;
+        icol.lwd_v = 150.0f;
+        for (int s = 0; s < 48 * 60; ++s) echo::surface::step_surface_column(icol, 60.0, 0.0f);
+        double tice_eq_c = static_cast<double>(icol.tice_v) - 273.15;
+
+        // (c) refresh_u10m_v10m_column NaN safety guard
+        StandaloneSurfaceCol ncol = wcol;
+        ncol.u1_v = std::numeric_limits<echo::Real>::quiet_NaN();
+        ncol.sst_v = std::numeric_limits<echo::Real>::quiet_NaN();
+        echo::surface::refresh_u10m_v10m_column(ncol);
+        bool refresh_finite = std::isfinite(ncol.u10_v) && std::isfinite(ncol.v10_v) &&
+                              std::isfinite(ncol.t2_v) && std::isfinite(ncol.q2_v);
+
+        // (d) Exact zonal vs meridional surface-drag symmetry in step_pbl_tke (cd_cell precomputed before vdiff_u!)
+        echo::GridConfig pcfg;
+        pcfg.nx = 6; pcfg.ny = 6; pcfg.nz = 16; pcfg.dx = 2000.0; pcfg.dy = 2000.0; pcfg.z_top = 8000.0;
+        echo::Grid pg(pcfg);
+        echo::ReferenceState pr(pg);
+        pr.init_constant_N(pg, 290.0, 0.01);
+        echo::ModelConfig pmc;
+        pmc.enable_surface = true;
+        pmc.enable_pbl_tke = true;
+
+        echo::State s_zonal(pcfg), s_merid(pcfg);
+        Kokkos::deep_copy(s_zonal.u, echo::Real(20.0));
+        Kokkos::deep_copy(s_zonal.v, echo::Real(0.02));  // Tiny v (|v| < 0.05) used to trigger post-vdiff_u bias!
+        Kokkos::deep_copy(s_zonal.sfc.land_mask, echo::Real(1.0));
+        Kokkos::deep_copy(s_zonal.sfc.z0_land, echo::Real(1.5));
+        Kokkos::deep_copy(s_zonal.sfc.t_skin, echo::Real(290.0));
+        Kokkos::deep_copy(s_zonal.sfc.t_soil, echo::Real(290.0));
+        Kokkos::deep_copy(s_zonal.sfc.lw_down, echo::Real(320.0));
+
+        Kokkos::deep_copy(s_merid.u, echo::Real(0.02));
+        Kokkos::deep_copy(s_merid.v, echo::Real(20.0));
+        Kokkos::deep_copy(s_merid.sfc.land_mask, echo::Real(1.0));
+        Kokkos::deep_copy(s_merid.sfc.z0_land, echo::Real(1.5));
+        Kokkos::deep_copy(s_merid.sfc.t_skin, echo::Real(290.0));
+        Kokkos::deep_copy(s_merid.sfc.t_soil, echo::Real(290.0));
+        Kokkos::deep_copy(s_merid.sfc.lw_down, echo::Real(320.0));
+
+        echo::surface::step_surface(pg, pr, pmc, s_zonal, 60.0);
+        echo::turbulence::step_pbl_tke(pg, pr, pmc, s_zonal, 60.0);
+        echo::surface::step_surface(pg, pr, pmc, s_merid, 60.0);
+        echo::turbulence::step_pbl_tke(pg, pr, pmc, s_merid, 60.0);
+
+        auto hz_v = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_zonal.v);
+        auto hm_u = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_merid.u);
+        const int jc = pcfg.ng + 3, ic = pcfg.ng + 3;
+        double minor_zonal = static_cast<double>(hz_v(0, 0, jc, ic));
+        double minor_merid = static_cast<double>(hm_u(0, 0, jc, ic));
+        double drag_sym_err = std::abs(minor_zonal - minor_merid) / std::max(1.0e-6, std::abs(minor_merid));
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [13.4] SFC-1: Cd(50m/s)=" << (cd_50 * 1e3)
+                  << "e-3 (<=2.25), Arctic T_ice=" << std::setprecision(2) << tice_eq_c
+                  << " C (<-24 C), refresh_finite=" << refresh_finite
+                  << ", zonal/merid drag sym err=" << std::scientific << drag_sym_err << "\n" << std::fixed;
+        check(cd_50 * 1e3 <= 2.25 && cd_50 * 1e3 >= 1.80 && tice_eq_c < -24.0 && refresh_finite && drag_sym_err < 1.0e-4,
+              "SFC-1 (13.4): COARE 3.5 Cd cap, Arctic sea-ice conductance, refresh NaN guard, & exact u/v drag symmetry");
+    }
+
+    // 13.5 MP-1 / X-3: P3 exact First-Law wet-bulb melting (moist condensation-assisted & dry Tw<0 C
+    //      sublimation-only) total-water & moist-enthalpy conservation + light stratiform rain check
+    {
+        auto run_p3_melt_box = [&](double T_c, double rh_frac, double qi_init, double ni_init,
+                                   double qir_init, double rho_r_init, double qr_init, double nr_init) {
+            StandaloneP3Col col;
+            const int nz = 6;
+            col.nz = nz;
+            col.dzs.assign(nz, 400.0f);
+            col.thb.assign(nz, static_cast<echo::Real>(273.15 + T_c));
+            col.pib.assign(nz, 1.0f);
+            col.rhob.assign(nz, 1.15f);
+            col.thp_v.assign(nz, 0.0f);
+            col.pip_v.assign(nz, 0.0f);
+            col.w_v.assign(nz + 1, 0.0f);
+            double qs = static_cast<double>(echo::microphysics::qsat_from_es(
+                echo::microphysics::esat_liquid(static_cast<echo::Real>(273.15 + T_c)), echo::Real(100000.0)));
+            col.qv_v.assign(nz, static_cast<echo::Real>(rh_frac * qs));
+            col.qc_v.assign(nz, 0.0f);
+            col.nc_v.assign(nz, 0.0f);
+            col.qr_v.assign(nz, static_cast<echo::Real>(qr_init));
+            col.nr_v.assign(nz, static_cast<echo::Real>(nr_init));
+            col.qi_v.assign(nz, static_cast<echo::Real>(qi_init));
+            col.qir_v.assign(nz, static_cast<echo::Real>(qir_init));
+            col.bir_v.assign(nz, static_cast<echo::Real>((qir_init > 0.0) ? (qir_init / rho_r_init) : 0.0));
+            col.ni_v.assign(nz, static_cast<echo::Real>(ni_init));
+
+            // Disable sedimentation flux at k=0 by reading column totals including precip_rain/ice
+            double w0 = 0.0, e0 = 0.0;
+            for (int k = 0; k < nz; ++k) {
+                double m = static_cast<double>(col.rhob[k]) * static_cast<double>(col.dzs[k]);
+                double tk = static_cast<double>(col.thb[k] + col.thp_v[k]) * static_cast<double>(col.pib[k]);
+                w0 += m * (col.qv_v[k] + col.qc_v[k] + col.qr_v[k] + col.qi_v[k]);
+                e0 += m * (echo::phys::cp * tk + echo::phys::Lv * col.qv_v[k] - echo::phys::Lf * col.qi_v[k]);
+            }
+            // Note: run single-cell-uniform column over 10 s (zero rain/ice leaves top, bottom sediment tracked)
+            echo::microphysics::step_p3_column(col, nz, 10.0, true, false);
+            double w1 = col.pr_rain + col.pr_ice;
+            double e1 = -echo::phys::Lf * col.pr_ice;
+            for (int k = 0; k < nz; ++k) {
+                double m = static_cast<double>(col.rhob[k]) * static_cast<double>(col.dzs[k]);
+                double tk = static_cast<double>(col.thb[k] + col.thp_v[k]) * static_cast<double>(col.pib[k]);
+                w1 += m * (col.qv_v[k] + col.qc_v[k] + col.qr_v[k] + col.qi_v[k]);
+                e1 += m * (echo::phys::cp * tk + echo::phys::Lv * col.qv_v[k] - echo::phys::Lf * col.qi_v[k]);
+            }
+            struct Res { double w_err, e_err, dT_mid, qr_mid, qi_mid, dqv_mid; };
+            return Res{
+                std::abs(w1 - w0) / std::max(1.0e-6, w0),
+                std::abs(e1 - e0) / std::max(1.0, std::abs(e0)),
+                static_cast<double>(col.thp_v[3]),
+                static_cast<double>(col.qr_v[3]),
+                static_cast<double>(col.qi_v[3]),
+                static_cast<double>(col.qv_v[3]) - rh_frac * qs
+            };
+        };
+
+        // (a) Warm humid air (+8 C, RH=90%): condensation-assisted melting (qv drops, qr grows, exact conservation)
+        auto rm = run_p3_melt_box(8.0, 0.90, 1.5e-3, 1200.0, 1.2e-3, 550.0, 0.0, 0.0);
+        // (b) Dry above-freezing winter/Plains air (+2 C, RH=35% -> Tw < 0 C): sublimates cleanly, NO false meltwater!
+        auto rd = run_p3_melt_box(2.0, 0.35, 1.0e-3, 5000.0, 0.0, 100.0, 0.0, 0.0);
+        // (c) Light stratiform rain (+10 C, RH=80%, qr=0.2 g/kg): gentle evaporative cooling (no over-evap)
+        auto rs = run_p3_melt_box(10.0, 0.80, 0.0, 0.0, 0.0, 100.0, 2.0e-4, 2000.0);
+
+        std::cout << std::scientific << std::setprecision(2)
+                  << "  [13.5] P3 wet-bulb melt: humid(+8C) w_err=" << rm.w_err << ", e_err=" << rm.e_err
+                  << ", qr=" << std::fixed << std::setprecision(3) << (rm.qr_mid * 1e3) << " g/kg; "
+                  << "dry(+2C,RH35%) qr=" << (rd.qr_mid * 1e3) << " g/kg, dT=" << rd.dT_mid
+                  << " K; stratiform(0.2g/kg) dT=" << rs.dT_mid << " K\n";
+        check(rm.w_err < 1.0e-5 && rm.e_err < 1.0e-5 && rm.qr_mid > 1.0e-4 &&
+                  rd.w_err < 1.0e-5 && rd.e_err < 1.0e-5 && rd.qr_mid < 1.0e-6 && rd.dT_mid < -0.01 &&
+                  rs.dT_mid < 0.0 && rs.dT_mid > -0.25,
+              "MP-1+X-3 (13.5): wet-bulb melting conserves water/enthalpy, prevents Tw<0 C false melt, & preserves light stratiform rain");
+    }
+
+    // 13.6 MP-2: Cold-anvil temperature taper anchored at T_ref = -10 C (0.0 dB winter snow drift, -8..-13 dB cold anvil)
+    {
+        const echo::Real rho = 0.45f, qi = 4.0e-4f, qir = 0.0f, bir = 0.0f, ni = 2000.0f;
+        const double z_def  = static_cast<double>(echo::ensemble::compute_p3_reflectivity_dbz(rho, 0.0f, 0.0f, qi, qir, bir, ni));
+        const double z_m5   = static_cast<double>(echo::ensemble::compute_p3_reflectivity_dbz(rho, 0.0f, 0.0f, qi, qir, bir, ni, 268.15f));
+        const double z_m10  = static_cast<double>(echo::ensemble::compute_p3_reflectivity_dbz(rho, 0.0f, 0.0f, qi, qir, bir, ni, 263.15f));
+        const double z_m40  = static_cast<double>(echo::ensemble::compute_p3_reflectivity_dbz(rho, 0.0f, 0.0f, qi, qir, bir, ni, 233.15f));
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [13.6] Cold-anvil dBZ(T): default=" << z_def << ", -5C=" << z_m5
+                  << ", -10C=" << z_m10 << ", -40C=" << z_m40 << " dBZ (anvil delta=" << (z_m40 - z_m10) << " dB)\n";
+        check(std::abs(z_def - z_m5) < 1.0e-5 && std::abs(z_m10 - z_m5) < 1.0e-5 &&
+                  (z_m40 - z_m10) < -7.0 && (z_m40 - z_m10) > -14.0,
+              "MP-2 (13.6): T-dependent d_snow_cap gives exact 0.0 dB winter snow drift (T>=-10 C) & -7..-14 dB cold-anvil trim");
+    }
+
+    // 13.7 BUG-P1: SPPT cloud-droplet evaporation & ice sublimation exclusion (exact water conservation, qr == 0)
+    {
+        echo::GridConfig scfg;
+        scfg.nx = 8; scfg.ny = 8; scfg.nz = 12;
+        scfg.dx = 2000.0; scfg.dy = 2000.0; scfg.z_top = 12000.0;
+        scfg.n_ens = 4;
+        echo::Grid sg(scfg);
+        echo::ModelConfig smc;
+        smc.enable_sppt = true;
+        smc.enable_microphysics = true;
+        echo::ensemble::StochasticEngine stoch(scfg, 777ULL);
+        stoch.advance_patterns(scfg, 60.0, 3600.0);
+
+        echo::State st(scfg);
+        Kokkos::deep_copy(st.theta_p, echo::Real(-1.1));
+        Kokkos::deep_copy(st.qv,      echo::Real(0.0104));
+        Kokkos::deep_copy(st.qc,      echo::Real(0.0006));  // Evaporating cloud water (qr == 0!)
+        Kokkos::deep_copy(st.qr,      echo::Real(0.0));
+        Kokkos::deep_copy(st.qi,      echo::Real(0.0002));
+        echo::View4D<echo::Real> th_pre("sppt_ev_th_pre", scfg.n_ens, scfg.nz, scfg.ny_tot(), scfg.nx_tot());
+        echo::View4D<echo::Real> qv_pre("sppt_ev_qv_pre", scfg.n_ens, scfg.nz, scfg.ny_tot(), scfg.nx_tot());
+        Kokkos::deep_copy(th_pre, echo::Real(0.0));     // dth = -1.1 K < 0
+        Kokkos::deep_copy(qv_pre, echo::Real(0.0100));  // dqv = +4e-4 > 0
+        stoch.apply_sppt(sg, smc, st, th_pre, qv_pre);
+
+        auto h_qv  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qv);
+        auto h_thp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.theta_p);
+        double max_dqv_err = 0.0, max_dth_err = 0.0;
+        for (int e = 0; e < scfg.n_ens; ++e)
+            for (int k = 0; k < scfg.nz; ++k)
+                for (int j = scfg.ng; j < scfg.ng + scfg.ny; ++j)
+                    for (int i = scfg.ng; i < scfg.ng + scfg.nx; ++i) {
+                        max_dqv_err = std::max(max_dqv_err, std::abs(static_cast<double>(h_qv(e, k, j, i)) - 0.0104));
+                        max_dth_err = std::max(max_dth_err, std::abs(static_cast<double>(h_thp(e, k, j, i)) + 1.1));
+                    }
+        std::cout << std::scientific << std::setprecision(2)
+                  << "  [13.7] BUG-P1 SPPT cloud/ice evap (qr=0): max|dqv_err|=" << max_dqv_err
+                  << ", max|dth_err|=" << max_dth_err << "\n" << std::fixed;
+        check(max_dqv_err < 1.0e-7 && max_dth_err < 1.0e-6,
+              "BUG-P1 (13.7): SPPT excludes cloud/ice evaporation (qr=0) preserving exact water mass & RH");
+    }
+
+    // 13.8 BUG-P2: 2D Smagorinsky honors mcfg.smag_cs, mcfg.prandtl_t_horiz, & grid.msf
+    {
+        echo::GridConfig smcfg;
+        smcfg.nx = 8; smcfg.ny = 8; smcfg.nz = 6;
+        smcfg.dx = 2000.0; smcfg.dy = 2000.0; smcfg.z_top = 6000.0;
+        smcfg.n_ens = 1;
+        echo::Grid smg(smcfg);
+        echo::ReferenceState smr(smg);
+        smr.init_constant_N(smg, 300.0, 0.01);
+
+        auto eval_smag_2d = [&](double smag_cs, double pr_h, double msf_val) -> std::pair<double, double> {
+            Kokkos::deep_copy(smg.msf, static_cast<echo::Real>(msf_val));
+            echo::State st(smcfg);
+            echo::DycoreWorkspace ws(smcfg);
+            auto hu  = Kokkos::create_mirror_view(st.u);
+            auto hth = Kokkos::create_mirror_view(st.theta_p);
+            for (int k = 0; k < smcfg.nz; ++k) {
+                for (int j = 0; j < smcfg.ny_tot(); ++j) {
+                    for (int i = 0; i <= smcfg.nx_tot(); ++i) {
+                        hu(0, k, j, i) = static_cast<echo::Real>(10.0 * std::sin(2.0 * 3.14159265358979323846 * i / smcfg.nx));
+                    }
+                    for (int i = 0; i < smcfg.nx_tot(); ++i) {
+                        hth(0, k, j, i) = static_cast<echo::Real>(2.0 * std::cos(2.0 * 3.14159265358979323846 * i / smcfg.nx));
+                    }
+                }
+            }
+            Kokkos::deep_copy(st.u, hu);
+            Kokkos::deep_copy(st.theta_p, hth);
+            echo::ModelConfig mc;
+            mc.dt = 60.0;
+            mc.enable_pbl_tke = true;  // Forces 2D horizontal mode (!do_vert)
+            mc.smag_cs = smag_cs;
+            mc.prandtl_t = 1.0 / 3.0;
+            mc.prandtl_t_horiz = pr_h;
+            mc.k_min = 0.0;
+            echo::turbulence::add_smagorinsky_tendencies(smg, smr, mc, st, ws, true);
+            auto hkm  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.km);
+            auto hrth = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ws.rtheta);
+            const int kc = 2, jc = smcfg.ng + 3, ic = smcfg.ng + 4;
+            return {static_cast<double>(hkm(0, kc, jc, ic)), std::abs(static_cast<double>(hrth(0, kc, jc, ic)))};
+        };
+
+        auto [km_020_pr1, rth_020_pr1] = eval_smag_2d(0.20, 1.0, 1.0);
+        auto [km_025_pr1, rth_025_pr1] = eval_smag_2d(0.25, 1.0, 1.0);
+        auto [km_020_pr2, rth_020_pr2] = eval_smag_2d(0.20, 2.0, 1.0);
+        auto [km_msf12,   rth_msf12]   = eval_smag_2d(0.20, 1.0, 1.2);
+        const double cs_ratio  = km_025_pr1 / std::max(1.0e-12, km_020_pr1);    // Exact (0.25/0.20)^2 = 1.5625
+        const double pr_ratio  = rth_020_pr1 / std::max(1.0e-12, rth_020_pr2);  // Exact 2.0
+        const double msf_km_r  = km_msf12 / std::max(1.0e-12, km_020_pr1);      // Exact 1/1.2 = 0.8333
+        const double msf_rth_r = rth_msf12 / std::max(1.0e-12, rth_020_pr1);    // Exact 1.2 (m^2 * 1/m = m)
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [13.8] BUG-P2 Smagorinsky 2D: cs_ratio=" << cs_ratio << " (1.5625), pr_h_ratio=" << pr_ratio
+                  << " (2.0000), msf(1.2) km_ratio=" << msf_km_r << " (0.8333), rth_ratio=" << msf_rth_r << " (1.2000)\n";
+        check(std::abs(cs_ratio - 1.5625) < 1.0e-3 && std::abs(pr_ratio - 2.0) < 1.0e-3 &&
+                  std::abs(msf_km_r - (1.0 / 1.2)) < 1.0e-3 && std::abs(msf_rth_r - 1.2) < 1.0e-3,
+              "BUG-P2 (13.8): 2D Smagorinsky honors smag_cs, prandtl_t_horiz, and conformal map scale factor msf");
+    }
+
+    // 13.9 BUG-CORE-1: RefProfileView::eval_at_z handles NaN, -Inf, +Inf, and z >= 2^31 safely (no OOB!)
+    {
+        echo::GridConfig rcfg;
+        rcfg.nx = 2; rcfg.ny = 2; rcfg.nz = 8; rcfg.z_top = 8000.0;
+        echo::Grid rg(rcfg);
+        echo::ReferenceState rr(rg);
+        rr.init_constant_N(rg, 300.0, 0.01);
+        auto h_thb = rr.host_theta_bar();
+        const echo::Real v_nan  = h_thb.eval_at_z(std::numeric_limits<echo::Real>::quiet_NaN());
+        const echo::Real v_ninf = h_thb.eval_at_z(-std::numeric_limits<echo::Real>::infinity());
+        const echo::Real v_pinf = h_thb.eval_at_z(std::numeric_limits<echo::Real>::infinity());
+        const echo::Real v_huge = h_thb.eval_at_z(echo::Real(1.0e30));
+        const echo::Real v0     = h_thb.eval_at_z(echo::Real(0.0));
+        const echo::Real vtop   = h_thb.eval_at_z(echo::Real(1.0e5));
+        const bool ok = std::isfinite(v_nan) && std::isfinite(v_ninf) && std::isfinite(v_pinf) &&
+                        std::isfinite(v_huge) && (v_nan == v0) && (v_ninf == v0) &&
+                        (v_pinf == vtop) && (v_huge == vtop);
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [13.9] BUG-CORE-1 RefProfileView::eval_at_z: NaN->" << v_nan
+                  << " (v0=" << v0 << "), +Inf/1e30->" << v_pinf << "/" << v_huge << " (vtop=" << vtop << ")\n";
+        check(ok, "BUG-CORE-1 (13.9): RefProfileView::eval_at_z safely bounds NaN/-Inf/+Inf/1e30 without OOB");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -2333,6 +2829,7 @@ int main(int argc, char* argv[]) {
         test_tier1_convective_and_nocturnal_fixes();
         test_p3_rime_density_and_porosity_sublimation();
         test_track2_and_track3_pbl_sfc_fixes();
+        test_council_pbl_rad_sfc_invariants();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";

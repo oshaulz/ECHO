@@ -393,6 +393,12 @@ void StochasticEngine::apply_sppt(const Grid& grid, const ModelConfig& mcfg, Sta
                 return;
             }
 
+            // Exclude cloud-droplet evaporation & ice sublimation (qc/qi -> qv without qr):
+            // perturbing qv & thp without adjusting qc/qi would violate water conservation and force RH > 100%.
+            if (dqv > Real(0.0) && dth < Real(0.0) && qcond > Real(1.0e-6)) {
+                return;
+            }
+
             // Clear-air radiation / PBL entrainment above 500 m AGL
             thp(e, k, j, i) = th_old + (Real(1.0) + pert) * dth;
             Real qv_new = Kokkos::max(Real(0.0), qv_old + (Real(1.0) + pert) * dqv);

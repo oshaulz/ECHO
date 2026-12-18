@@ -249,6 +249,7 @@ void launch_compute_convective_2d(
     const auto z_s     = grid.z_s;
     const auto z_w     = grid.z_w;
     const auto dz_s    = grid.dz_s;
+    const auto msf     = grid.msf;
     const auto rho_bar = ref.rho_bar;
     const View4D<Real> u       = state.u;
     const View4D<Real> v       = state.v;
@@ -284,7 +285,8 @@ void launch_compute_convective_2d(
                                              static_cast<double>(u(ens_idx, k, gjp, gi + 1)));
                     const double us = 0.5 * (static_cast<double>(u(ens_idx, k, gjm, gi)) +
                                              static_cast<double>(u(ens_idx, k, gjm, gi + 1)));
-                    const double zeta = (ve - vw) * inv_2dx - (un - us) * inv_2dy;
+                    const double zeta = static_cast<double>(msf(gj, gi)) *
+                                        ((ve - vw) * inv_2dx - (un - us) * inv_2dy);
                     uh_sum += wc * zeta * static_cast<double>(dz_s(k, gj, gi));
                 }
 

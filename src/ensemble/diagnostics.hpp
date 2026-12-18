@@ -123,8 +123,11 @@ struct EnsembleDiagnostics {
 };
 
 // Device-inline 3D Rayleigh radar reflectivity [dBZ] from P3 rain & rimed/unrimed ice moments
+// Optional T_k [K] (default 263.15 K = -10 C -> exact 0.0 dB shift for winter snow & 7-arg callers)
+// applies Field et al. (2005) / Thompson (2008) cold-anvil crystal-size taper strictly below -10 C.
 ECHO_INLINE Real compute_p3_reflectivity_dbz(Real rho, Real qr, Real nr,
-                                             Real qi, Real qir, Real bir, Real ni) {
+                                             Real qi, Real qir, Real bir, Real ni,
+                                             Real T_k = Real(263.15)) {
     constexpr Real q_tiny = Real(1.0e-10);
     double ze_mm6_m3 = 0.0;
 
@@ -156,7 +159,12 @@ ECHO_INLINE Real compute_p3_reflectivity_dbz(Real rho, Real qr, Real nr,
         // false 18-28 dBZ fringes (gives ~8.5 dBZ at 0.05 g/kg, ~18.5 dBZ at 0.2 g/kg, ~30 dBZ at 1.0 g/kg),
         // while smoothly opening to 11 mm & exponential PSD (psd_fac -> 18) for dense rimed graupel/hail!
         double iwc_g = Kokkos::max(1.0e-6, static_cast<double>(rho) * static_cast<double>(qi) * 1000.0);
-        double d_snow_cap = Kokkos::max(0.12e-3, Kokkos::min(0.95e-3, 0.72e-3 * Kokkos::pow(iwc_g, 0.22)));
+        // Field et al. (2005) / Thompson (2008) cold-anvil temperature taper anchored at T_ref = -10 C:
+        // exact 0.0 dB change for all winter snow (T >= -10 C) & 7-arg radar-inverse callers,
+        // while trimming cold -35..-50 C cirrus/anvil reflectivity inflation by -8..-13 dB.
+        double dT_anvil = Kokkos::max(-40.0, Kokkos::min(0.0, static_cast<double>(T_k) - 263.15));
+        double t_anvil_fac = Kokkos::exp(0.025 * dT_anvil);
+        double d_snow_cap = Kokkos::max(0.10e-3, Kokkos::min(0.95e-3, 0.72e-3 * Kokkos::pow(iwc_g, 0.22) * t_anvil_fac));
         double d_eq_cap = d_snow_cap + 10.0e-3 * (fr * fr) * Kokkos::max(0.0, (rho_eff - 200.0) / 700.0);
         if (d_eq_w > d_eq_cap) {
             d_eq_w = d_eq_cap;

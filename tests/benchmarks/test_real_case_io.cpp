@@ -2584,6 +2584,534 @@ int main(int argc, char* argv[]) {
             std::remove(lh_nc.c_str());
         }
 
+        // 12. Council Track 5: S-3 Coastal f_land OI, DA-1 Psfc + Adaptive Loc + Open-BC u/v, DA-2 4D-LETKF
+        {
+            // 12A. S-3 Coastal f_land SurfaceOI skin-inversion parity (f_land = 0.25, 0.51, 1.0)
+            echo::GridConfig ccfg = cfg;
+            ccfg.nx = 8; ccfg.ny = 8; ccfg.nz = 16; ccfg.n_ens = 2;
+            ccfg.dx = 4000.0; ccfg.dy = 4000.0; ccfg.z_top = 12000.0;
+            echo::Grid cg(ccfg);
+            echo::ReferenceState cr(cg);
+            cr.init_constant_N(cg, 275.0, 0.01);
+            echo::State cs(ccfg);
+            auto h_lm_c  = Kokkos::create_mirror_view(cs.sfc.land_mask);
+            auto h_sst_c = Kokkos::create_mirror_view(cs.sfc.sst);
+            auto h_ts_c  = Kokkos::create_mirror_view(cs.sfc.t_skin);
+            auto h_tso_c = Kokkos::create_mirror_view(cs.sfc.t_soil);
+            auto h_t2_c  = Kokkos::create_mirror_view(cs.sfc.t2m);
+            const double sst0 = 285.0, tsl0 = 275.0;
+            const int ng_c = ccfg.ng;
+            for (int j = 0; j < ccfg.ny_tot(); ++j) {
+                for (int i = 0; i < ccfg.nx_tot(); ++i) {
+                    const int ii = i - ng_c;
+                    double fl = 1.0;
+                    if (ii == 2) fl = 0.25;
+                    else if (ii == 3) fl = 0.51;
+                    else if (ii == 4) fl = 1.00;
+                    h_lm_c(j, i) = static_cast<echo::Real>(fl);
+                    h_sst_c(j, i) = static_cast<echo::Real>(sst0);
+                    for (int e = 0; e < ccfg.n_ens; ++e) {
+                        h_t2_c(e, j, i) = static_cast<echo::Real>(tsl0);
+                        h_tso_c(e, 0, j, i) = static_cast<echo::Real>(tsl0);
+                        h_ts_c(e, j, i) = static_cast<echo::Real>(fl * tsl0 + (1.0 - fl) * sst0);
+                    }
+                }
+            }
+            Kokkos::deep_copy(cs.sfc.land_mask, h_lm_c);
+            Kokkos::deep_copy(cs.sfc.sst, h_sst_c);
+            Kokkos::deep_copy(cs.sfc.t_skin, h_ts_c);
+            Kokkos::deep_copy(cs.sfc.t_soil, h_tso_c);
+            Kokkos::deep_copy(cs.sfc.t2m, h_t2_c);
+
+            // Place a land T2m obs (+4 K) at i=4, j=4 (influences i=3 [fl=0.51] and i=4 [fl=1.0])
+            // and a water-side T2m obs (+4 K) at i=2, j=4 (influences i=2 [fl=0.25])
+            std::vector<echo::da::Observation> c_obs;
+            c_obs.push_back(echo::da::Observation{
+                static_cast<echo::Real>(4.5 * ccfg.dx), static_cast<echo::Real>(4.5 * ccfg.dy),
+                echo::Real(2.0), echo::Real(279.0), echo::Real(0.8), echo::Real(1.0),
+                static_cast<int>(echo::da::ObsType::T2m), echo::Real(0.0)});
+            c_obs.push_back(echo::da::Observation{
+                static_cast<echo::Real>(2.5 * ccfg.dx), static_cast<echo::Real>(4.5 * ccfg.dy),
+                echo::Real(2.0), echo::Real(279.0), echo::Real(0.8), echo::Real(0.0),
+                static_cast<int>(echo::da::ObsType::T2m), echo::Real(0.0)});
+            echo::io::apply_surface_obs_oi(cg, cr, c_obs, cs);
+
+            auto h_ts_after  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cs.sfc.t_skin);
+            auto h_tso_after = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cs.sfc.t_soil);
+            const int j4 = ng_c + 4;
+            const double fl_vals[3] = {0.25, 0.51, 1.00};
+            const int    i_cols[3]  = {ng_c + 2, ng_c + 3, ng_c + 4};
+            double max_coast_err = 0.0;
+            bool all_updated = true;
+            for (int c = 0; c < 3; ++c) {
+                const double fl = fl_vals[c];
+                const double ts_comp = static_cast<double>(h_ts_after(0, j4, i_cols[c]));
+                const double ts_l_rec = (ts_comp - (1.0 - fl) * sst0) / fl;
+                const double dt_skin_l = ts_l_rec - tsl0;
+                const double dt_soil_l = static_cast<double>(h_tso_after(0, 0, j4, i_cols[c])) - tsl0;
+                max_coast_err = std::max(max_coast_err, std::abs(dt_skin_l - dt_soil_l));
+                if (dt_soil_l <= 0.5) all_updated = false;
+            }
+            std::cout << std::fixed << std::setprecision(4)
+                      << "  [12A] S-3 Coastal f_land={0.25,0.51,1.0} OI: max|dT_skin_land - dT_soil0|="
+                      << max_coast_err << " K\n";
+            check(all_updated && max_coast_err < 1.0e-3,
+                  "Council Track 5 (12A): S-3 coastal f_land SurfaceOI eliminates 1/f_land skin overshoot");
+
+            // 12B. DA-1 Psfc + Terrain Elevation QC + Obs-Type-Adaptive Localization + Open-BC u/v Face Update
+            echo::GridConfig dcfg = cfg;
+            dcfg.nx = 12; dcfg.ny = 12; dcfg.nz = 20; dcfg.n_ens = 12;
+            dcfg.dx = 15000.0; dcfg.dy = 15000.0; dcfg.z_top = 14000.0;
+            dcfg.bc_x = echo::BoundaryType::Open;
+            dcfg.bc_y = echo::BoundaryType::Open;
+            echo::Grid dg(dcfg);
+            echo::ReferenceState dr(dg);
+            dr.init_constant_N(dg, 290.0, 0.01);
+            echo::State ds(dcfg);
+
+            auto h_thp_d = Kokkos::create_mirror_view(ds.theta_p);
+            auto h_pip_d = Kokkos::create_mirror_view(ds.pi_p);
+            auto h_u_d   = Kokkos::create_mirror_view(ds.u);
+            auto h_v_d   = Kokkos::create_mirror_view(ds.v);
+            auto h_t2_d  = Kokkos::create_mirror_view(ds.sfc.t2m);
+            auto h_zs_d  = dg.host_z_s();
+            auto h_zw_d  = dg.host_z_w();
+            auto h_thb_d = dr.host_theta_bar();
+            auto h_pib_d = dr.host_pi_bar();
+            const int ng_d = dcfg.ng;
+
+            // Create a coherent synoptic trough ensemble: member e has pressure/thermal/wind amplitude alpha_e
+            // Truth corresponds to alpha_true = +1.5 (background ensemble mean alpha = 0.0)
+            for (int e = 0; e < dcfg.n_ens; ++e) {
+                const double alpha_e = -1.1 + 2.2 * static_cast<double>(e) / static_cast<double>(dcfg.n_ens - 1);
+                for (int k = 0; k < dcfg.nz; ++k) {
+                    for (int j = 0; j < dcfg.ny_tot(); ++j) {
+                        for (int i = 0; i < dcfg.nx_tot(); ++i) {
+                            h_pip_d(e, k, j, i) = static_cast<echo::Real>(-0.0020 * alpha_e);
+                            h_thp_d(e, k, j, i) = static_cast<echo::Real>(+1.2 * alpha_e);
+                        }
+                    }
+                    for (int j = 0; j < dcfg.ny_tot(); ++j) {
+                        for (int i = 0; i < dcfg.nx_tot() + 1; ++i) {
+                            h_u_d(e, k, j, i) = static_cast<echo::Real>(10.0 + 2.0 * alpha_e);
+                        }
+                    }
+                    for (int j = 0; j < dcfg.ny_tot() + 1; ++j) {
+                        for (int i = 0; i < dcfg.nx_tot(); ++i) {
+                            h_v_d(e, k, j, i) = static_cast<echo::Real>(2.0 * alpha_e);
+                        }
+                    }
+                }
+                for (int j = 0; j < dcfg.ny_tot(); ++j) {
+                    for (int i = 0; i < dcfg.nx_tot(); ++i) {
+                        h_t2_d(e, j, i) = static_cast<echo::Real>(290.0 + 1.5 * alpha_e);
+                    }
+                }
+            }
+            Kokkos::deep_copy(ds.theta_p, h_thp_d);
+            Kokkos::deep_copy(ds.pi_p, h_pip_d);
+            Kokkos::deep_copy(ds.u, h_u_d);
+            Kokkos::deep_copy(ds.v, h_v_d);
+            Kokkos::deep_copy(ds.sfc.t2m, h_t2_d);
+
+            // Compute exact true station pressure at center (alpha_true = +1.5, z_stn = 50 m MSL)
+            const int jc_d = ng_d + dcfg.ny / 2, ic_d = ng_d + dcfg.nx / 2;
+            const double z_stn_ok = static_cast<double>(h_zw_d(0, jc_d, ic_d)) + 50.0;
+            const double pi1_true = static_cast<double>(h_pib_d(0, jc_d, ic_d)) - 0.0020 * 1.5;
+            const double th1_true = static_cast<double>(h_thb_d(0, jc_d, ic_d)) + 1.2 * 1.5;
+            const double dz_stn   = static_cast<double>(h_zs_d(0, jc_d, ic_d)) - z_stn_ok;
+            const double pi_s_tr  = pi1_true + (echo::phys::g / (echo::phys::cp * th1_true)) * dz_stn;
+            const double psfc_tr  = echo::phys::p0 * std::pow(pi_s_tr, echo::phys::cp / echo::phys::Rd);
+
+            // 1 valid Psfc obs (dz=50m <= 300m) + 1 bad-elevation Psfc obs (dz=500m > 300m -> MUST reject!)
+            std::vector<echo::da::Observation> psfc_obs;
+            psfc_obs.push_back(echo::da::Observation{
+                static_cast<echo::Real>((dcfg.nx / 2 + 0.5) * dcfg.dx),
+                static_cast<echo::Real>((dcfg.ny / 2 + 0.5) * dcfg.dy),
+                static_cast<echo::Real>(z_stn_ok), static_cast<echo::Real>(psfc_tr),
+                echo::Real(80.0), echo::Real(1.0), static_cast<int>(echo::da::ObsType::Psfc), echo::Real(0.0)});
+            psfc_obs.push_back(echo::da::Observation{
+                static_cast<echo::Real>((dcfg.nx / 2 + 0.5) * dcfg.dx),
+                static_cast<echo::Real>((dcfg.ny / 2 + 0.5) * dcfg.dy),
+                static_cast<echo::Real>(z_stn_ok + 450.0), static_cast<echo::Real>(psfc_tr),
+                echo::Real(80.0), echo::Real(1.0), static_cast<int>(echo::da::ObsType::Psfc), echo::Real(0.0)});
+
+            echo::da::LETKFConfig lcfg_p;
+            lcfg_p.adaptive_obs_loc = true;
+            lcfg_p.hydrostatic_rebalance = false;
+            lcfg_p.psfc_max_dz_m = 300.0;
+            auto st_p = echo::da::assimilate_letkf(dg, dr, lcfg_p, psfc_obs, ds);
+
+            auto h_thp_p = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ds.theta_p);
+            auto h_u_p   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ds.u);
+            double th_3km_mean = 0.0, u_east_int = 0.0, u_east_face = 0.0;
+            int k_3km = 0;
+            for (int k = 0; k < dcfg.nz; ++k) {
+                if (h_zs_d(k, jc_d, ic_d) >= 3000.0f) { k_3km = k; break; }
+            }
+            for (int e = 0; e < dcfg.n_ens; ++e) {
+                th_3km_mean += static_cast<double>(h_thp_p(e, k_3km, jc_d, ic_d));
+                u_east_int  += static_cast<double>(h_u_p(e, 0, jc_d, ng_d + dcfg.nx - 1));
+                u_east_face += static_cast<double>(h_u_p(e, 0, jc_d, ng_d + dcfg.nx));
+            }
+            th_3km_mean /= dcfg.n_ens;
+            u_east_int  /= dcfg.n_ens;
+            u_east_face /= dcfg.n_ens;
+            std::cout << std::fixed << std::setprecision(3)
+                      << "  [12B-1] DA-1 Psfc: assim=" << st_p.assimilated_obs << "/" << st_p.total_obs
+                      << " (rej=" << st_p.rejected_qc << "), RMSE " << st_p.prior_rmse << "->" << st_p.posterior_rmse
+                      << " Pa | 3km dth=" << th_3km_mean << " K | east_u(int/face)=" << u_east_int
+                      << "/" << u_east_face << " m/s\n";
+            check(st_p.assimilated_obs == 1 && st_p.rejected_qc == 1 &&
+                      st_p.posterior_rmse < 0.35 * st_p.prior_rmse &&
+                      th_3km_mean > 0.5 && std::abs(u_east_face - u_east_int) < 1.0e-3 &&
+                      u_east_face > 10.5,
+                  "Council Track 5 (12B-1): Psfc terrain QC, synoptic 3km coupling & Open-BC east face update exact");
+
+            // 12B-2. Adaptive localization: T2m obs must have exact 0.0 leak above 2*900m = 1800m AGL (500 hPa)
+            Kokkos::deep_copy(ds.theta_p, h_thp_d);
+            Kokkos::deep_copy(ds.pi_p, h_pip_d);
+            Kokkos::deep_copy(ds.sfc.t2m, h_t2_d);
+            std::vector<echo::da::Observation> t2_only;
+            t2_only.push_back(echo::da::Observation{
+                static_cast<echo::Real>((dcfg.nx / 2 + 0.5) * dcfg.dx),
+                static_cast<echo::Real>((dcfg.ny / 2 + 0.5) * dcfg.dy),
+                echo::Real(2.0), echo::Real(292.25), echo::Real(0.8), echo::Real(1.0),
+                static_cast<int>(echo::da::ObsType::T2m), echo::Real(0.0)});
+            auto st_t2 = echo::da::assimilate_letkf(dg, dr, lcfg_p, t2_only, ds);
+            auto h_thp_t2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ds.theta_p);
+            double max_500hpa_leak = 0.0;
+            double pbl_k0_mean = 0.0;
+            for (int e = 0; e < dcfg.n_ens; ++e) {
+                pbl_k0_mean += static_cast<double>(h_thp_t2(e, 0, jc_d, ic_d));
+                for (int k = 0; k < dcfg.nz; ++k) {
+                    if (h_zs_d(k, jc_d, ic_d) - h_zw_d(0, jc_d, ic_d) >= 2200.0f) {
+                        max_500hpa_leak = std::max(max_500hpa_leak,
+                            std::abs(static_cast<double>(h_thp_t2(e, k, jc_d, ic_d) - h_thp_d(e, k, jc_d, ic_d))));
+                    }
+                }
+            }
+            pbl_k0_mean /= dcfg.n_ens;
+            std::cout << std::scientific << std::setprecision(2)
+                      << "  [12B-2] DA-1 Adaptive Loc (T2m): pbl_k0_dth=" << std::fixed << std::setprecision(3)
+                      << pbl_k0_mean << " K, max_aloft_leak(>2.2km)=" << std::scientific << max_500hpa_leak << "\n"
+                      << std::fixed;
+            check(st_t2.assimilated_obs == 1 && pbl_k0_mean > 0.5 && max_500hpa_leak == 0.0,
+                  "Council Track 5 (12B-2): Adaptive localization confines T2m to PBL with exact 0.0 aloft leak");
+
+            // 12C. DA-2 Moving-Front 4D-LETKF Twin Experiment (U = 20 m/s, async slots t = 0, 300, 600, 900 s)
+            {
+                echo::GridConfig fcfg = cfg;
+                fcfg.nx = 24; fcfg.ny = 6; fcfg.nz = 8; fcfg.n_ens = 12;
+                fcfg.dx = 4000.0; fcfg.dy = 4000.0; fcfg.z_top = 8000.0;
+                echo::Grid fg(fcfg);
+                echo::ReferenceState fr(fg);
+                fr.init_constant_N(fg, 290.0, 0.01);
+                echo::State fs_4d(fcfg), fs_3d(fcfg);
+                const int ng_f = fcfg.ng;
+                const double u_front = 20.0;      // 20 m/s moving front (18 km over 900 s)
+                const double x_tr0   = 36000.0;   // Truth front x-position at t=0
+                auto front_t = [](double x, double xf) {
+                    return 288.0 + 4.0 * std::tanh((x - xf) / 10000.0);
+                };
+                // Ensemble members have phase offsets around x_bg0 = x_tr0 - 12000 m (12 km lagging background)
+                std::vector<double> mem_dx(fcfg.n_ens);
+                for (int e = 0; e < fcfg.n_ens; ++e) {
+                    mem_dx[e] = -12000.0 + (-10000.0 + 20000.0 * static_cast<double>(e) / (fcfg.n_ens - 1));
+                }
+                auto fill_front_state = [&](echo::State& st_f, double t_s) {
+                    auto h_t2  = Kokkos::create_mirror_view(st_f.sfc.t2m);
+                    auto h_thp = Kokkos::create_mirror_view(st_f.theta_p);
+                    for (int e = 0; e < fcfg.n_ens; ++e) {
+                        const double xf_e = x_tr0 + mem_dx[e] + u_front * t_s;
+                        for (int j = 0; j < fcfg.ny_tot(); ++j) {
+                            for (int i = 0; i < fcfg.nx_tot(); ++i) {
+                                const double xm = (static_cast<double>(i - ng_f) + 0.5) * fcfg.dx;
+                                const double tv = front_t(xm, xf_e);
+                                h_t2(e, j, i) = static_cast<echo::Real>(tv);
+                                for (int k = 0; k < fcfg.nz; ++k) {
+                                    h_thp(e, k, j, i) = static_cast<echo::Real>(tv - 290.0);
+                                }
+                            }
+                        }
+                    }
+                    Kokkos::deep_copy(st_f.sfc.t2m, h_t2);
+                    Kokkos::deep_copy(st_f.theta_p, h_thp);
+                };
+
+                // Asynchronous T2m obs at t = 0, 300, 600, 900 s across the moving front corridor
+                std::vector<echo::da::Observation> async_obs;
+                const double slot_t[4] = {0.0, 300.0, 600.0, 900.0};
+                for (int sl = 0; sl < 4; ++sl) {
+                    const double xf_tr = x_tr0 + u_front * slot_t[sl];
+                    for (int oi = 0; oi < 3; ++oi) {
+                        const double ox = xf_tr + (oi - 1) * 8000.0;
+                        async_obs.push_back(echo::da::Observation{
+                            static_cast<echo::Real>(ox),
+                            static_cast<echo::Real>(3.0 * fcfg.dy),
+                            echo::Real(2.0), static_cast<echo::Real>(front_t(ox, xf_tr)),
+                            echo::Real(0.4), echo::Real(1.0),
+                            static_cast<int>(echo::da::ObsType::T2m),
+                            static_cast<echo::Real>(slot_t[sl])});
+                    }
+                }
+
+                echo::da::EnsembleObsTrajectory traj(async_obs, fcfg.n_ens);
+                for (int sl = 0; sl < 4; ++sl) {
+                    fill_front_state(fs_4d, slot_t[sl]);
+                    echo::da::record_obs_slot(fg, fr, fs_4d, slot_t[sl], 30.0, traj);
+                }
+                // fs_4d and fs_3d both start at analysis time t = 900 s
+                fill_front_state(fs_3d, 900.0);
+
+                echo::da::LETKFConfig f_lcfg;
+                f_lcfg.horiz_loc_m = 40000.0;
+                f_lcfg.vert_loc_m = 4000.0;
+                f_lcfg.hydrostatic_rebalance = false;
+                auto st_4d = echo::da::assimilate_4d_letkf(fg, fr, f_lcfg, traj, fs_4d);
+                auto st_3d = echo::da::assimilate_letkf(fg, fr, f_lcfg, async_obs, fs_3d);
+
+                auto h_t2_4d = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, fs_4d.sfc.t2m);
+                auto h_t2_3d = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, fs_3d.sfc.t2m);
+                const double xf_tr_end = x_tr0 + u_front * 900.0;
+                double se_4d = 0.0, se_3d = 0.0;
+                int n_eval = 0;
+                const int jf = ng_f + 3;
+                for (int i = 4; i < fcfg.nx - 4; ++i) {
+                    const double xm = (i + 0.5) * fcfg.dx;
+                    const double tr_v = front_t(xm, xf_tr_end);
+                    double m4 = 0.0, m3 = 0.0;
+                    for (int e = 0; e < fcfg.n_ens; ++e) {
+                        m4 += static_cast<double>(h_t2_4d(e, jf, ng_f + i));
+                        m3 += static_cast<double>(h_t2_3d(e, jf, ng_f + i));
+                    }
+                    m4 /= fcfg.n_ens;
+                    m3 /= fcfg.n_ens;
+                    se_4d += (m4 - tr_v) * (m4 - tr_v);
+                    se_3d += (m3 - tr_v) * (m3 - tr_v);
+                    ++n_eval;
+                }
+                const double rmse_4d = std::sqrt(se_4d / n_eval);
+                const double rmse_3d = std::sqrt(se_3d / n_eval);
+                std::cout << std::fixed << std::setprecision(3)
+                          << "  [12C] DA-2 Moving-Front 4D-LETKF: rec=" << traj.count_recorded()
+                          << "/" << async_obs.size() << " | truth RMSE 3D=" << rmse_3d
+                          << " K -> 4D=" << rmse_4d << " K (" << (1.0 - rmse_4d / rmse_3d) * 100.0 << "% lower)\n";
+                check(traj.count_recorded() == static_cast<int>(async_obs.size()) &&
+                          st_4d.assimilated_obs > 0 && st_3d.assimilated_obs > 0 &&
+                          rmse_4d < 0.60 * rmse_3d,
+                      "Council Track 5 (12C): 4D-LETKF cuts moving-front truth RMSE >40% vs 3D-LETKF");
+            }
+
+            // 12D. Audit Pass 1 Regression Suite (BUG-DA-1, BUG-DA-2, BUG-IO-1, BUG-IO-2)
+            {
+                // 12D-1 (BUG-DA-1): Barotropic Psfc increment survives hydrostatic_rebalance=true
+                //        and gale::hydrostatic_terrain_rebalance(..., anchor_surface=true) on 20 km domain
+                echo::GridConfig bcfg = cfg;
+                bcfg.nx = 8; bcfg.ny = 8; bcfg.nz = 20; bcfg.n_ens = 8;
+                bcfg.dx = 4000.0; bcfg.dy = 4000.0; bcfg.z_top = 20000.0;
+                echo::Grid bg(bcfg);
+                echo::ReferenceState br(bg);
+                br.init_constant_N(bg, 290.0, 0.01);
+                echo::State bs(bcfg);
+                auto h_pip_b = Kokkos::create_mirror_view(bs.pi_p);
+                auto h_zs_b  = bg.host_z_s();
+                auto h_zw_b  = bg.host_z_w();
+                auto h_thb_b = br.host_theta_bar();
+                auto h_pib_b = br.host_pi_bar();
+                const int ng_b = bcfg.ng;
+                // Pure barotropic background error: mean pi_p = +0.0015 (truth = -0.0005, |pitop| >> 1e-8)
+                for (int e = 0; e < bcfg.n_ens; ++e) {
+                    const double pert = -0.0012 + 0.0024 * static_cast<double>(e) / (bcfg.n_ens - 1);
+                    for (int k = 0; k < bcfg.nz; ++k) {
+                        for (int j = 0; j < bcfg.ny_tot(); ++j) {
+                            for (int i = 0; i < bcfg.nx_tot(); ++i) {
+                                h_pip_b(e, k, j, i) = static_cast<echo::Real>(+0.0015 + pert);
+                            }
+                        }
+                    }
+                }
+                Kokkos::deep_copy(bs.pi_p, h_pip_b);
+                const int jcb = ng_b + bcfg.ny / 2, icb = ng_b + bcfg.nx / 2;
+                const double z_stn_b = static_cast<double>(h_zw_b(0, jcb, icb)) + 20.0;
+                const double pi1_trb = static_cast<double>(h_pib_b(0, jcb, icb)) - 0.0005;
+                const double th1_trb = static_cast<double>(h_thb_b(0, jcb, icb));
+                const double pi_s_b  = pi1_trb + (echo::phys::g / (echo::phys::cp * th1_trb)) *
+                                                 (static_cast<double>(h_zs_b(0, jcb, icb)) - z_stn_b);
+                const double psfc_b  = echo::phys::p0 * std::pow(pi_s_b, echo::phys::cp / echo::phys::Rd);
+
+                std::vector<echo::da::Observation> baro_obs;
+                baro_obs.push_back(echo::da::Observation{
+                    static_cast<echo::Real>((bcfg.nx / 2 + 0.5) * bcfg.dx),
+                    static_cast<echo::Real>((bcfg.ny / 2 + 0.5) * bcfg.dy),
+                    static_cast<echo::Real>(z_stn_b), static_cast<echo::Real>(psfc_b),
+                    echo::Real(80.0), echo::Real(1.0), static_cast<int>(echo::da::ObsType::Psfc), echo::Real(0.0)});
+
+                echo::da::LETKFConfig lcfg_b;
+                lcfg_b.adaptive_obs_loc      = true;
+                lcfg_b.hydrostatic_rebalance = true;  // Production default!
+                auto st_b = echo::da::assimilate_letkf(bg, br, lcfg_b, baro_obs, bs);
+                auto h_pip_post = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bs.pi_p);
+                double pi0_mean_post = 0.0;
+                for (int e = 0; e < bcfg.n_ens; ++e) pi0_mean_post += static_cast<double>(h_pip_post(e, 0, jcb, icb));
+                pi0_mean_post /= bcfg.n_ens;
+
+                // Also verify gale::hydrostatic_terrain_rebalance(..., anchor_surface=true) preserves pi0
+                echo::gale::hydrostatic_terrain_rebalance(bg, br, bs, true, true);
+                auto h_pip_gale = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bs.pi_p);
+                double pi0_mean_gale = 0.0;
+                for (int e = 0; e < bcfg.n_ens; ++e) pi0_mean_gale += static_cast<double>(h_pip_gale(e, 0, jcb, icb));
+                pi0_mean_gale /= bcfg.n_ens;
+
+                std::cout << std::fixed << std::setprecision(4)
+                          << "  [12D-1] BUG-DA-1 Barotropic Psfc (rebal=true, z_top=20km): psfc_cnt="
+                          << st_b.assimilated_psfc << " | RMSE " << std::setprecision(2)
+                          << st_b.prior_rmse << "->" << st_b.posterior_rmse
+                          << " Pa | pi0=" << std::setprecision(6) << pi0_mean_post
+                          << " (gale=" << pi0_mean_gale << ", truth=-0.000500)\n";
+                check(st_b.assimilated_psfc == 1 && st_b.posterior_rmse < 0.25 * st_b.prior_rmse &&
+                          std::abs(pi0_mean_post - (-0.0005)) < 3.0e-4 &&
+                          std::abs(pi0_mean_gale - pi0_mean_post) < 1.0e-6,
+                      "Audit Pass 1 (12D-1): Barotropic Psfc increment survives hydrostatic_rebalance=true & gale_da");
+
+                // 12D-2 (BUG-DA-2): Cold-anvil T_k ~ 223 K RadarDBZ parity across diagnostics, letkf, & gale_da
+                // 12D-3 (BUG-IO-1): W3D MSL coordinate parity over 1500 m terrain across letkf & gale_da
+                echo::GridConfig mcfg_t = cfg;
+                mcfg_t.nx = 8; mcfg_t.ny = 8; mcfg_t.nz = 16; mcfg_t.n_ens = 2;
+                mcfg_t.dx = 2000.0; mcfg_t.dy = 2000.0; mcfg_t.z_top = 15000.0;
+                echo::Grid mg(mcfg_t);
+                auto h_ht_m = Kokkos::create_mirror_view(mg.h_topo);
+                Kokkos::deep_copy(h_ht_m, echo::Real(1500.0));
+                mg.set_terrain(h_ht_m);
+                echo::ReferenceState mr(mg);
+                mr.init_constant_N(mg, 285.0, 0.01);
+                echo::State ms(mcfg_t);
+                auto h_qi_m   = Kokkos::create_mirror_view(ms.qi);
+                auto h_ni_m   = Kokkos::create_mirror_view(ms.ni);
+                auto h_w_m    = Kokkos::create_mirror_view(ms.w);
+                auto h_thp_m  = Kokkos::create_mirror_view(ms.theta_p);
+                auto h_zs_m   = mg.host_z_s();
+                auto h_thb_m  = mr.host_theta_bar();
+                auto h_pib_m  = mr.host_pi_bar();
+                auto h_rhob_m = mr.host_rho_bar();
+                const int ng_m = mcfg_t.ng;
+                const int jm = ng_m + 4, im = ng_m + 4;
+                // Find level closest to 12 km MSL and force T_k = 223.15 K (-50 C) cold anvil
+                int k_anv = mcfg_t.nz - 2;
+                for (int e = 0; e < mcfg_t.n_ens; ++e) {
+                    for (int k = 0; k < mcfg_t.nz; ++k) {
+                        const double pi_k = static_cast<double>(h_pib_m(k, jm, im));
+                        const double th_target = 223.15 / std::max(0.05, pi_k);
+                        for (int j = 0; j < mcfg_t.ny_tot(); ++j) {
+                            for (int i = 0; i < mcfg_t.nx_tot(); ++i) {
+                                h_thp_m(e, k, j, i) = static_cast<echo::Real>(th_target - static_cast<double>(h_thb_m(k, j, i)));
+                                h_qi_m(e, k, j, i)  = echo::Real(1.0e-3);
+                                h_ni_m(e, k, j, i)  = echo::Real(1.0e4);
+                            }
+                        }
+                    }
+                    for (int k = 0; k <= mcfg_t.nz; ++k) {
+                        for (int j = 0; j < mcfg_t.ny_tot(); ++j) {
+                            for (int i = 0; i < mcfg_t.nx_tot(); ++i) {
+                                h_w_m(e, k, j, i) = static_cast<echo::Real>(0.6 * k);
+                            }
+                        }
+                    }
+                }
+                Kokkos::deep_copy(ms.theta_p, h_thp_m);
+                Kokkos::deep_copy(ms.qi, h_qi_m);
+                Kokkos::deep_copy(ms.ni, h_ni_m);
+                Kokkos::deep_copy(ms.w, h_w_m);
+
+                const echo::Real ox_m = static_cast<echo::Real>(4.5 * mcfg_t.dx);
+                const echo::Real oy_m = static_cast<echo::Real>(4.5 * mcfg_t.dy);
+                const echo::Real z_anv_msl = h_zs_m(k_anv, jm, im);
+                const echo::Real z_w_msl   = echo::Real(4500.0);  // 4500 m MSL (= 3000 m AGL above 1500 m topo)
+                std::vector<echo::da::Observation> parity_obs;
+                parity_obs.push_back({ox_m, oy_m, z_anv_msl, echo::Real(0.0), echo::Real(2.0),
+                                      echo::Real(1.0), static_cast<int>(echo::da::ObsType::RadarDBZ), echo::Real(0.0)});
+                parity_obs.push_back({ox_m, oy_m, z_w_msl, echo::Real(0.0), echo::Real(1.0),
+                                      echo::Real(1.0), static_cast<int>(echo::da::ObsType::W3D), echo::Real(0.0)});
+                echo::da::EnsembleObsTrajectory p_traj(parity_obs, mcfg_t.n_ens);
+                echo::da::record_obs_slot(mg, mr, ms, 0.0, 1.0, p_traj);
+                auto h_pyb = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, p_traj.yb_vals);
+                const double dbz_letkf = static_cast<double>(h_pyb(0, 0));
+                const double w3d_letkf = static_cast<double>(h_pyb(1, 0));
+
+                // Reference diagnostics.hpp cold-anvil dBZ (T_k = 223.15 K) vs warm 7-arg default (263.15 K)
+                const double dbz_diag_cold = static_cast<double>(echo::ensemble::compute_p3_reflectivity_dbz(
+                    h_rhob_m(k_anv, jm, im), echo::Real(0.0), echo::Real(0.0),
+                    echo::Real(1.0e-3), echo::Real(0.0), echo::Real(0.0), echo::Real(1.0e4), echo::Real(223.15)));
+                const double dbz_diag_warm = static_cast<double>(echo::ensemble::compute_p3_reflectivity_dbz(
+                    h_rhob_m(k_anv, jm, im), echo::Real(0.0), echo::Real(0.0),
+                    echo::Real(1.0e-3), echo::Real(0.0), echo::Real(0.0), echo::Real(1.0e4)));
+
+                // Exact MSL linear interpolation of w_c at z_w_msl = 4500 m MSL
+                double w3d_msl_exact = 0.0;
+                for (int k = 0; k < mcfg_t.nz - 1; ++k) {
+                    const double z0 = static_cast<double>(h_zs_m(k, jm, im));
+                    const double z1 = static_cast<double>(h_zs_m(k + 1, jm, im));
+                    if (z_w_msl >= z0 && z_w_msl <= z1) {
+                        const double wt = (static_cast<double>(z_w_msl) - z0) / (z1 - z0);
+                        const double wc0 = 0.6 * (k + 0.5);
+                        const double wc1 = 0.6 * (k + 1.5);
+                        w3d_msl_exact = (1.0 - wt) * wc0 + wt * wc1;
+                        break;
+                    }
+                }
+
+                // Verify gale_da MemberObsCache agrees bit-for-bit with letkf for BOTH RadarDBZ(T_k) & W3D(MSL)
+                parity_obs[0].value = static_cast<echo::Real>(dbz_letkf);
+                parity_obs[1].value = static_cast<echo::Real>(w3d_letkf);
+                echo::gale::Gale3DHelmholtz helm_p;
+                echo::gale::MorphLETKFConfig mc_p;
+                mc_p.max_shift_m = 0.0;
+                mc_p.refine_iters = 0;
+                mc_p.enable_continuity_projection = false;
+                mc_p.enable_hydrostatic_rebalance = false;
+                auto mst_p = echo::gale::GaleMorphingLETKF::assimilate(mg, mr, helm_p, mc_p, parity_obs, ms);
+
+                std::cout << std::fixed << std::setprecision(3)
+                          << "  [12D-2] BUG-DA-2 Cold-Anvil dBZ(223K): letkf=" << dbz_letkf
+                          << " diag=" << dbz_diag_cold << " (7-arg=" << dbz_diag_warm
+                          << ", shift=" << (dbz_letkf - dbz_diag_warm) << " dB) | gale_da_rmse="
+                          << std::scientific << mst_p.prior_obs_rmse << std::fixed << "\n"
+                          << "  [12D-3] BUG-IO-1 W3D MSL (h_topo=1500m, z=4500m MSL): letkf=" << w3d_letkf
+                          << " exact=" << w3d_msl_exact << " m/s\n";
+                check(std::abs(dbz_letkf - dbz_diag_cold) < 1.0e-2 &&
+                          (dbz_diag_warm - dbz_letkf) > 8.0 &&
+                          mst_p.prior_obs_rmse < 1.0e-2,
+                      "Audit Pass 1 (12D-2): Cold-anvil RadarDBZ(T_k) matches diagnostics in letkf & gale_da");
+                check(std::abs(w3d_letkf - w3d_msl_exact) < 1.0e-3 && mst_p.prior_obs_rmse < 1.0e-2,
+                      "Audit Pass 1 (12D-3): W3D uses MSL over 1500 m terrain identically in letkf & gale_da");
+
+                // 12D-4 (BUG-IO-2): load_obs_csv preserves below-sea-level Psfc elevation (e.g. -69 m)
+                const std::string bsl_csv = "/tmp/echo_test_bsl_psfc.csv";
+                {
+                    std::ofstream ofs(bsl_csv);
+                    ofs << "station_id,lat,lon,z_m,type,value,error_std,land_mask,is_holdout,time_s\n";
+                    ofs << "US_KIPL," << cfg.ref_lat << "," << cfg.ref_lon << ",-69.0,Psfc,101850.0,80.0,1.0,0,0.0\n";
+                    ofs << "US_KIPL," << cfg.ref_lat << "," << cfg.ref_lon << ",-5.0,T2m,295.0,0.8,1.0,0,0.0\n";
+                }
+                std::vector<echo::da::Observation> bsl_obs;
+                int bsl_ho = 0;
+                const bool bsl_ok = echo::io::load_obs_csv(bsl_csv, *grid, bsl_obs, &bsl_ho);
+                std::remove(bsl_csv.c_str());
+                double z_psfc_loaded = 999.0, z_t2m_loaded = 999.0;
+                for (const auto& o : bsl_obs) {
+                    if (o.type == static_cast<int>(echo::da::ObsType::Psfc)) z_psfc_loaded = static_cast<double>(o.z_m);
+                    if (o.type == static_cast<int>(echo::da::ObsType::T2m))  z_t2m_loaded  = static_cast<double>(o.z_m);
+                }
+                std::cout << std::fixed << std::setprecision(2)
+                          << "  [12D-4] BUG-IO-2 Below-Sea-Level Psfc CSV: Psfc.z_m=" << z_psfc_loaded
+                          << " m (expect -69.00), T2m.z_m=" << z_t2m_loaded << " m (expect 0.00)\n";
+                check(bsl_ok && bsl_obs.size() == 2 &&
+                          std::abs(z_psfc_loaded - (-69.0)) < 1.0e-3 &&
+                          std::abs(z_t2m_loaded) < 1.0e-3,
+                      "Audit Pass 1 (12D-4): load_obs_csv preserves below-sea-level Psfc elevation (-69 m)");
+            }
+        }
+
         std::remove(init_nc.c_str());
         std::remove(lbc_nc.c_str());
         std::remove(obs_csv.c_str());

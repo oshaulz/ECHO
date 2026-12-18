@@ -811,10 +811,10 @@ ECHO_INLINE double cs08_ppm_qbar_f64(double qm2, double qm1, double q0, double q
         if (qR < 0.0) qR = 0.0;
         const double dq_p = qR - qL;
         const double q6_p = 6.0 * (q0 - 0.5 * (qL + qR));
-        if (q6_p < 0.0) {
-            const double xi_v = 0.5 * (1.0 + dq_p / q6_p);
-            if (xi_v > 0.0 && xi_v < 1.0) {
-                const double q_min = qL + 0.25 * (dq_p + q6_p) * (dq_p + q6_p) / q6_p;
+        if (q6_p < 0.0 && Kokkos::fabs(dq_p) < -q6_p) {
+            const double sum_dq = dq_p + q6_p;
+            if (4.0 * qL * (-q6_p) < sum_dq * sum_dq) {
+                const double q_min = qL + 0.25 * (sum_dq * sum_dq) / q6_p;
                 if (q_min < 0.0) {
                     const double s = q0 / (q0 - q_min);
                     qL = q0 + s * (qL - q0);
@@ -912,10 +912,10 @@ ECHO_INLINE float cs08_ppm_qbar_f32(float qm2, float qm1, float q0, float qp1, f
         if (qR < 0.0f) qR = 0.0f;
         const float dq_p = qR - qL;
         const float q6_p = 6.0f * (q0 - 0.5f * (qL + qR));
-        if (q6_p < 0.0f) {
-            const float xi_v = 0.5f * (1.0f + dq_p / q6_p);
-            if (xi_v > 0.0f && xi_v < 1.0f) {
-                const float q_min = qL + 0.25f * (dq_p + q6_p) * (dq_p + q6_p) / q6_p;
+        if (q6_p < 0.0f && Kokkos::fabs(dq_p) < -q6_p) {
+            const float sum_dq = dq_p + q6_p;
+            if (4.0f * qL * (-q6_p) < sum_dq * sum_dq) {
+                const float q_min = qL + 0.25f * (sum_dq * sum_dq) / q6_p;
                 if (q_min < 0.0f) {
                     const float s = q0 / (q0 - q_min);
                     qL = q0 + s * (qL - q0);
@@ -1362,7 +1362,10 @@ ECHO_INLINE bool compute_monotone_z_disp(int nz, double dt, const DzT* dz, const
     double y_tol_prev = 0.0;
     for (int k = 1; k < nz; ++k) {
         double dv_raw = static_cast<double>(om[k]) * dt;
-        if (!Kokkos::isfinite(dv_raw)) dv_raw = 0.0;
+        if (!Kokkos::isfinite(dv_raw)) {
+            dv_raw = 0.0;
+            monotone = false;
+        }
         const double dv_min = z_face[k] - H;
         const double dv_max = z_face[k];
         if (dv_raw < dv_min || dv_raw > dv_max) {
@@ -2122,8 +2125,9 @@ ECHO_INLINE void ffsl_face_flux_2s_signed_rho64_q1f32_q2f64(int face, double cfl
         const double mf   = Kokkos::max(0.0, mj + sgn * h1a * sm);
         const double dm   = acfl * mf;
         f_rho             = sgn * dm;
-        f_q1 = sgnf * static_cast<float>(dm) * ffsl_cs08_qbar_1d_f32(jf, n, per, get_q1, static_cast<float>(acfl), pos, false);
-        f_q2 = sgn * dm * ffsl_cs08_qbar_1d_f64(jf, n, per, get_q2, acfl, pos, false);
+        const double am   = (mj > 0.0) ? Kokkos::fmin(1.0, dm / mj) : acfl;
+        f_q1 = sgnf * static_cast<float>(dm) * ffsl_cs08_qbar_1d_f32(jf, n, per, get_q1, static_cast<float>(am), pos, false);
+        f_q2 = sgn * dm * ffsl_cs08_qbar_1d_f64(jf, n, per, get_q2, am, pos, false);
         return;
     }
     const bool   pos   = (cfl > 0.0);
@@ -2147,8 +2151,9 @@ ECHO_INLINE void ffsl_face_flux_2s_signed_rho64_q1f32_q2f64(int face, double cfl
         const double mf  = Kokkos::max(0.0, mj + sgn * h1a * sm);
         const double dm  = alpha * mf;
         fm += dm;
-        fq1 += static_cast<float>(dm) * ffsl_cs08_qbar_1d_f32(jf, n, per, get_q1, static_cast<float>(alpha), pos, false);
-        fq2 += dm * ffsl_cs08_qbar_1d_f64(jf, n, per, get_q2, alpha, pos, false);
+        const double am  = (mj > 0.0) ? Kokkos::fmin(1.0, dm / mj) : alpha;
+        fq1 += static_cast<float>(dm) * ffsl_cs08_qbar_1d_f32(jf, n, per, get_q1, static_cast<float>(am), pos, false);
+        fq2 += dm * ffsl_cs08_qbar_1d_f64(jf, n, per, get_q2, am, pos, false);
     }
     f_rho = sgn * fm;
     f_q1  = (pos ? 1.0f : -1.0f) * fq1;
@@ -2184,8 +2189,9 @@ ECHO_INLINE void ffsl_face_flux_2s_signed(int face, double cfl, int n, bool per,
             const double mf  = Kokkos::max(0.0, mj + 0.5 * (1.0 - alpha) * sm);
             const double dm  = alpha * mf;
             fm += dm;
-            fq1 += dm * ffsl_cs08_qbar_1d_f64(jf, n, per, get_q1, alpha, true, false);
-            fq2 += dm * ffsl_cs08_qbar_1d_f64(jf, n, per, get_q2, alpha, true, false);
+            const double am  = (mj > 0.0) ? Kokkos::fmin(1.0, dm / mj) : alpha;
+            fq1 += dm * ffsl_cs08_qbar_1d_f64(jf, n, per, get_q1, am, true, false);
+            fq2 += dm * ffsl_cs08_qbar_1d_f64(jf, n, per, get_q2, am, true, false);
         }
         f_rho = fm; f_q1 = fq1; f_q2 = fq2;
     } else {
@@ -2207,8 +2213,9 @@ ECHO_INLINE void ffsl_face_flux_2s_signed(int face, double cfl, int n, bool per,
             const double mf  = Kokkos::max(0.0, mj - 0.5 * (1.0 - alpha) * sm);
             const double dm  = alpha * mf;
             fm -= dm;
-            fq1 -= dm * ffsl_cs08_qbar_1d_f64(jf, n, per, get_q1, alpha, false, false);
-            fq2 -= dm * ffsl_cs08_qbar_1d_f64(jf, n, per, get_q2, alpha, false, false);
+            const double am  = (mj > 0.0) ? Kokkos::fmin(1.0, dm / mj) : alpha;
+            fq1 -= dm * ffsl_cs08_qbar_1d_f64(jf, n, per, get_q1, am, false, false);
+            fq2 -= dm * ffsl_cs08_qbar_1d_f64(jf, n, per, get_q2, am, false, false);
         }
         f_rho = fm; f_q1 = fq1; f_q2 = fq2;
     }
@@ -2648,9 +2655,10 @@ ECHO_INLINE void ffsl_z_face_2s_signed(int k_face, int nz, double dv,
         const double r_sl  = (j > 0 && j < nz - 1) ? mc_slope_3d(get_r(j - 1), r_c, get_r(j + 1)) : 0.0;
         const double rf    = Kokkos::max(0.0, r_c + 0.5 * (1.0 - alpha) * r_sl);
         const double dm    = alpha * dzj * rf;
+        const double am    = (r_c > 0.0) ? Kokkos::fmin(1.0, (alpha * rf) / r_c) : alpha;
         fr_out  = fm + dm;
-        fq1_out = fq1 + dm * ffsl_cs08_z_qbar_f64(j, nz, get_q1, alpha, true, false);
-        fq2_out = fq2 + dm * ffsl_cs08_z_qbar_f64(j, nz, get_q2, alpha, true, false);
+        fq1_out = fq1 + dm * ffsl_cs08_z_qbar_f64(j, nz, get_q1, am, true, false);
+        fq2_out = fq2 + dm * ffsl_cs08_z_qbar_f64(j, nz, get_q2, am, true, false);
     } else {
         double rem = -dv;
         int j = k_face;
@@ -2670,9 +2678,10 @@ ECHO_INLINE void ffsl_z_face_2s_signed(int k_face, int nz, double dv,
         const double r_sl  = (j > 0 && j < nz - 1) ? mc_slope_3d(get_r(j - 1), r_c, get_r(j + 1)) : 0.0;
         const double rf    = Kokkos::max(0.0, r_c - 0.5 * (1.0 - alpha) * r_sl);
         const double dm    = alpha * dzj * rf;
+        const double am    = (r_c > 0.0) ? Kokkos::fmin(1.0, (alpha * rf) / r_c) : alpha;
         fr_out  = fm - dm;
-        fq1_out = fq1 - dm * ffsl_cs08_z_qbar_f64(j, nz, get_q1, alpha, false, false);
-        fq2_out = fq2 - dm * ffsl_cs08_z_qbar_f64(j, nz, get_q2, alpha, false, false);
+        fq1_out = fq1 - dm * ffsl_cs08_z_qbar_f64(j, nz, get_q1, am, false, false);
+        fq2_out = fq2 - dm * ffsl_cs08_z_qbar_f64(j, nz, get_q2, am, false, false);
     }
 }
 
@@ -3201,13 +3210,13 @@ int ffsl_sweep_z_rho_to_rdry_and_check_eos_dev(int e, int ny_s, int nx_s, int nz
                         }
                         col_flags(j * nx_s + i) = col_bad;
                     },
-                    Kokkos::Max<int>(team_need));
+                    Kokkos::BOr<int>(team_need));
                 Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                    if (team_need) lneed = 1;
+                    if (team_need != 0) lneed = 1;
                 });
             }
         },
-        Kokkos::Max<int>(need_repair));
+        Kokkos::BOr<int>(need_repair));
 #else
     Kokkos::parallel_reduce(
         "gale3d.ffsl_z_rho_out_eos",
@@ -3244,7 +3253,7 @@ int ffsl_sweep_z_rho_to_rdry_and_check_eos_dev(int e, int ny_s, int nx_s, int nz
             }
             col_flags(j * nx_s + i) = col_bad;
         },
-        Kokkos::Max<int>(need_repair));
+        Kokkos::BOr<int>(need_repair));
 #endif
     return need_repair;
 }
@@ -3296,13 +3305,15 @@ void limit_uv_from_flags_dev(int ny, int nx, int nz,
             },
             n_xact);
         if (n_xact > 0) {
+            const int64_t n_xwork = static_cast<int64_t>(n_xact) * static_cast<int64_t>(nz);
+            const int64_t nz64    = static_cast<int64_t>(nz);
             const VelViewXAccessor u_acc{u_v, m_2d, nx, per_x, use_msf};
             Kokkos::parallel_for(
                 "gale3d.ffsl_limit_u_x_sparse",
-                Kokkos::RangePolicy<ExecSpace>(0, n_xact * nz),
-                KOKKOS_LAMBDA(int tid) {
-                    const int idx = tid / nz;
-                    const int k   = tid - idx * nz;
+                Kokkos::RangePolicy<ExecSpace, int64_t>(0, n_xwork),
+                KOKKOS_LAMBDA(int64_t tid) {
+                    const int idx = static_cast<int>(tid / nz64);
+                    const int k   = static_cast<int>(tid - static_cast<int64_t>(idx) * nz64);
                     const int c   = col_queue(idx);
                     const int j   = c / nx;
                     const int i   = c - j * nx;
@@ -3318,10 +3329,10 @@ void limit_uv_from_flags_dev(int ny, int nx, int nz,
                 });
             Kokkos::parallel_for(
                 "gale3d.ffsl_limit_u_x_wb_sparse",
-                Kokkos::RangePolicy<ExecSpace>(0, n_xact * nz),
-                KOKKOS_LAMBDA(int tid) {
-                    const int idx = tid / nz;
-                    const int k   = tid - idx * nz;
+                Kokkos::RangePolicy<ExecSpace, int64_t>(0, n_xwork),
+                KOKKOS_LAMBDA(int64_t tid) {
+                    const int idx = static_cast<int>(tid / nz64);
+                    const int k   = static_cast<int>(tid - static_cast<int64_t>(idx) * nz64);
                     const int c   = col_queue(idx);
                     const int j   = c / nx;
                     const int i   = c - j * nx;
@@ -3364,13 +3375,15 @@ void limit_uv_from_flags_dev(int ny, int nx, int nz,
             },
             n_yact);
         if (n_yact > 0) {
+            const int64_t n_ywork = static_cast<int64_t>(n_yact) * static_cast<int64_t>(nz);
+            const int64_t nz64    = static_cast<int64_t>(nz);
             const VelViewYAccessor v_acc{v_v, m_2d, ny, per_y, use_msf};
             Kokkos::parallel_for(
                 "gale3d.ffsl_limit_v_y_sparse",
-                Kokkos::RangePolicy<ExecSpace>(0, n_yact * nz),
-                KOKKOS_LAMBDA(int tid) {
-                    const int idx = tid / nz;
-                    const int k   = tid - idx * nz;
+                Kokkos::RangePolicy<ExecSpace, int64_t>(0, n_ywork),
+                KOKKOS_LAMBDA(int64_t tid) {
+                    const int idx = static_cast<int>(tid / nz64);
+                    const int k   = static_cast<int>(tid - static_cast<int64_t>(idx) * nz64);
                     const int c   = col_queue(idx);
                     const int j   = c / nx;
                     const int i   = c - j * nx;
@@ -3386,10 +3399,10 @@ void limit_uv_from_flags_dev(int ny, int nx, int nz,
                 });
             Kokkos::parallel_for(
                 "gale3d.ffsl_limit_v_y_wb_sparse",
-                Kokkos::RangePolicy<ExecSpace>(0, n_yact * nz),
-                KOKKOS_LAMBDA(int tid) {
-                    const int idx = tid / nz;
-                    const int k   = tid - idx * nz;
+                Kokkos::RangePolicy<ExecSpace, int64_t>(0, n_ywork),
+                KOKKOS_LAMBDA(int64_t tid) {
+                    const int idx = static_cast<int>(tid / nz64);
+                    const int k   = static_cast<int>(tid - static_cast<int64_t>(idx) * nz64);
                     const int c   = col_queue(idx);
                     const int j   = c / nx;
                     const int i   = c - j * nx;
@@ -4343,16 +4356,18 @@ void ffsl_2a_x_dev(int ny, int nx, int nz, double dt_inv_dx, bool per_x,
                     const double mf   = Kokkos::max(0.0, mj + sgn * h1a * sm);
                     const double dm   = acfl * mf;
                     fr_cur            = sgn * dm;
+                    const double am   = (mj > 0.0) ? Kokkos::fmin(1.0, dm / mj) : acfl;
+                    const double h1m  = 0.5 * (1.0 - am);
                     const float  q1m2 = pos ? wq10 : wq11, q1m1 = pos ? wq11 : wq12, q1j = pos ? wq12 : wq13, q1p1 = pos ? wq13 : wq14, q1p2 = pos ? wq14 : wq15;
                     const double q2m2 = pos ? wq20 : wq21, q2m1 = pos ? wq21 : wq22, q2j = pos ? wq22 : wq23, q2p1 = pos ? wq23 : wq24, q2p2 = pos ? wq24 : wq25;
                     float  qb1 = q1j;
                     double qb2 = q2j;
                     if (per_x || (jf >= 2 && jf <= nx - 3)) {
-                        qb1 = cs08_ppm_qbar_f32(q1m2, q1m1, q1j, q1p1, q1p2, static_cast<float>(acfl), pos, false);
-                        qb2 = cs08_ppm_qbar_f64(q2m2, q2m1, q2j, q2p1, q2p2, acfl, pos, false);
+                        qb1 = cs08_ppm_qbar_f32(q1m2, q1m1, q1j, q1p1, q1p2, static_cast<float>(am), pos, false);
+                        qb2 = cs08_ppm_qbar_f64(q2m2, q2m1, q2j, q2p1, q2p2, am, pos, false);
                     } else if (hsl) {
-                        qb1 = q1j + sgnf * static_cast<float>(h1a) * mc_slope_f32(q1m1, q1j, q1p1);
-                        qb2 = q2j + sgn * h1a * mc_slope_3d(q2m1, q2j, q2p1);
+                        qb1 = q1j + sgnf * static_cast<float>(h1m) * mc_slope_f32(q1m1, q1j, q1p1);
+                        qb2 = q2j + sgn * h1m * mc_slope_3d(q2m1, q2j, q2p1);
                     }
                     fq1_cur = sgnf * static_cast<float>(dm) * qb1;
                     fq2_cur = sgn * dm * qb2;
@@ -5177,13 +5192,13 @@ int ffsl_sweep_z2_rho_2s_eos_sram_dev(int e, int ny, int nx, int nz, int ng, dou
                         }
                         col_flags(j * nx + i) = col_bad;
                     },
-                    Kokkos::Max<int>(team_need));
+                    Kokkos::BOr<int>(team_need));
                 Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                    if (team_need) lneed = 1;
+                    if (team_need != 0) lneed = 1;
                 });
             }
         },
-        Kokkos::Max<int>(need_repair));
+        Kokkos::BOr<int>(need_repair));
 #else
     Kokkos::parallel_reduce(
         "gale3d.ffsl_s6_z2_rho2s_eos",
@@ -5239,7 +5254,7 @@ int ffsl_sweep_z2_rho_2s_eos_sram_dev(int e, int ny, int nx, int nz, int ng, dou
             }
             col_flags(j * nx + i) = col_bad;
         },
-        Kokkos::Max<int>(need_repair));
+        Kokkos::BOr<int>(need_repair));
 #endif
     return need_repair;
 }
@@ -5805,13 +5820,13 @@ int ffsl_sweep_z2_rho_1s_eos_sram_dev(int e, int ny, int nx, int nz, int ng, dou
                         }
                         col_flags(j * nx + i) = col_bad;
                     },
-                    Kokkos::Max<int>(team_need));
+                    Kokkos::BOr<int>(team_need));
                 Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                    if (team_need) lneed = 1;
+                    if (team_need != 0) lneed = 1;
                 });
             }
         },
-        Kokkos::Max<int>(need_repair));
+        Kokkos::BOr<int>(need_repair));
 #else
     Kokkos::parallel_reduce(
         "gale3d.ffsl_s6_z2_rho1s_eos",
@@ -5863,7 +5878,7 @@ int ffsl_sweep_z2_rho_1s_eos_sram_dev(int e, int ny, int nx, int nz, int ng, dou
             }
             col_flags(j * nx + i) = col_bad;
         },
-        Kokkos::Max<int>(need_repair));
+        Kokkos::BOr<int>(need_repair));
 #endif
     return need_repair;
 }
@@ -6720,6 +6735,7 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                  double dx, double dy, double dt,
                                  bool per_x, bool per_y, bool xy_first,
                                  bool use_qcond_skip, const View2D<uint64_t>& qcond_mask,
+                                 uint64_t qcond_phase_bit,
                                  DzGridAccessor dz,
                                  VelViewXAccessor u_mid,
                                  VelViewYAccessor v_mid,
@@ -6757,7 +6773,7 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                 const int rank = team.league_rank();
                 const int tx   = rank % nt_x;
                 const int ty   = rank / nt_x;
-                if (use_qcond_skip && qcond_mask(ty, tx) == 0ULL) {
+                if (use_qcond_skip && (qcond_mask(ty, tx) & qcond_phase_bit) == 0ULL) {
                     Kokkos::single(Kokkos::PerTeam(team), [&]() {
                         mask0(ty, tx) = 0ULL; mask1(ty, tx) = 0ULL;
                         mask2(ty, tx) = 0ULL; mask3(ty, tx) = 0ULL;
@@ -8031,11 +8047,12 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
     auto s_ni  = state.ni;
     auto s_tke = state.tke;
 
-    // Cache ideal-gas EOS target density ONLY on the N_act active columns!
-    Kokkos::parallel_for(
+    // Cache ideal-gas EOS target density ONLY on the N_act active columns and detect non-finite state!
+    int has_nonfinite = 0;
+    Kokkos::parallel_reduce(
         "gale3d.fill_rho_eos_sparse",
         Kokkos::RangePolicy<ExecSpace>(0, n_act),
-        KOKKOS_LAMBDA(int idx) {
+        KOKKOS_LAMBDA(int idx, int& lnf) {
             const int c  = col_queue(idx);
             const int j  = c / nx;
             const int i  = c - j * nx;
@@ -8045,9 +8062,20 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
                 const double pi_t = static_cast<double>(r_pib(k, gj, gi)) + static_cast<double>(s_pip(e, k, gj, gi));
                 const double qv_t = has_moist ? static_cast<double>(s_qv(e, k, gj, gi))
                                               : static_cast<double>(r_qvb(k, gj, gi));
-                rho_eos_buf(j, i, k) = compute_ideal_rho(th_t, pi_t, qv_t);
+                const double re_k = compute_ideal_rho(th_t, pi_t, qv_t);
+                rho_eos_buf(j, i, k) = re_k;
+                if (!Kokkos::isfinite(rdry(e, k, j, i)) || !Kokkos::isfinite(th_t) ||
+                    !Kokkos::isfinite(pi_t) || !Kokkos::isfinite(re_k)) {
+                    lnf = 1;
+                }
             }
-        });
+        },
+        Kokkos::BOr<int>(has_nonfinite));
+    if (has_nonfinite > 0 && n_act > (n_cols / 2)) {
+        std::cerr << "[GALE-ERR] Non-finite state detected across " << n_act << "/" << n_cols
+                  << " EOS-repair columns (>50% domain); aborting global 4-pass repair.\n";
+        return;
+    }
 
     for (int pass = 0; pass < max_passes; ++pass) {
         int any_flux = 0;
@@ -8080,8 +8108,9 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
                         const double re1  = rho_eos_buf(j, i, k + 1);
                         const double eta0 = rdry(e, k, j, i) / re0;
                         const double eta1 = rdry(e, k + 1, j, i) / re1;
-                        if (eta0 < eta_face_lo || eta0 > eta_face_hi ||
-                            eta1 < eta_face_lo || eta1 > eta_face_hi) {
+                        if (Kokkos::isfinite(eta0) && Kokkos::isfinite(eta1) &&
+                            (eta0 < eta_face_lo || eta0 > eta_face_hi ||
+                             eta1 < eta_face_lo || eta1 > eta_face_hi)) {
                             const double me0 = re0 * dz_c[k];
                             const double me1 = re1 * dz_c[k + 1];
                             double fk = kappa_z * ((me0 * me1) / (me0 + me1)) * (eta0 - eta1);
@@ -8140,7 +8169,7 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
                         rdry(e, k, j, i) = Kokkos::max(1.0e-12 * dz_c[k], m_new[k]) / dz_c[k];
                     }
                 },
-                Kokkos::Max<int>(any_fz));
+                Kokkos::BOr<int>(any_fz));
             any_flux |= any_fz;
         }
 
@@ -8173,8 +8202,9 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
                             const double re1  = rho_eos_buf(j, ip, k);
                             const double eta0 = r0 / re0;
                             const double eta1 = r1 / re1;
-                            if (eta0 < eta_face_lo || eta0 > eta_face_hi ||
-                                eta1 < eta_face_lo || eta1 > eta_face_hi) {
+                            if (Kokkos::isfinite(eta0) && Kokkos::isfinite(eta1) &&
+                                (eta0 < eta_face_lo || eta0 > eta_face_hi ||
+                                 eta1 < eta_face_lo || eta1 > eta_face_hi)) {
                                 const double v0  = im2_0 * dz.eval_col(h1_0, h2_0, k);
                                 const double v1  = im2_1 * dz.eval_col(h1_1, h2_1, k);
                                 const double me0 = re0 * v0;
@@ -8191,7 +8221,7 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
                         flux_buf(j, i, k) = fx;
                     }
                 },
-                Kokkos::Max<int>(any_fx));
+                Kokkos::BOr<int>(any_fx));
             if (any_fx != 0) {
                 any_flux = 1;
                 if (has_moist) {
@@ -8255,8 +8285,9 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
                             const double re1  = rho_eos_buf(jp, i, k);
                             const double eta0 = r0 / re0;
                             const double eta1 = r1 / re1;
-                            if (eta0 < eta_face_lo || eta0 > eta_face_hi ||
-                                eta1 < eta_face_lo || eta1 > eta_face_hi) {
+                            if (Kokkos::isfinite(eta0) && Kokkos::isfinite(eta1) &&
+                                (eta0 < eta_face_lo || eta0 > eta_face_hi ||
+                                 eta1 < eta_face_lo || eta1 > eta_face_hi)) {
                                 const double v0  = im2_0 * dz.eval_col(h1_0, h2_0, k);
                                 const double v1  = im2_1 * dz.eval_col(h1_1, h2_1, k);
                                 const double me0 = re0 * v0;
@@ -8273,7 +8304,7 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
                         flux_buf(j, i, k) = fy;
                     }
                 },
-                Kokkos::Max<int>(any_fy));
+                Kokkos::BOr<int>(any_fy));
             if (any_fy != 0) {
                 any_flux = 1;
                 if (has_moist) {
@@ -8866,6 +8897,7 @@ void Gale3DDycore::import_from_state(const State& state) {
         Kokkos::deep_copy(dphi_diab_, Real(0.0));
     }
     dphi_diab_pending_ = false;
+    qcond_mask_valid_  = false;
     reset_mass_baselines(state);
     invalidate_halos();
 }
@@ -9523,7 +9555,7 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
             col_flags_s1(j * nx + i) = col_ok ? static_cast<uint8_t>(0u) : static_cast<uint8_t>(1u);
             if (!col_ok) lviol = 1;
         },
-        Kokkos::Max<int>(om_violated));
+        Kokkos::BOr<int>(om_violated));
     prof.ms_step1_om += prof_lap_ms(prof_on, t_lap);
 
     // -------------------------------------------------------------------------
@@ -9583,10 +9615,14 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
         auto cor    = coriolis_;
         const bool has_moist = mcfg_.enable_microphysics;
         const bool has_cor   = grid_.cfg.enable_coriolis;
+        const bool has_diab  = mcfg_.enable_surface || mcfg_.enable_pbl_tke ||
+                               mcfg_.enable_radiation || mcfg_.enable_microphysics;
+        const bool use_dphi_diab_s2 = has_diab && dphi_diab_pending_ && (dphi_diab_.size() > 0);
+        auto dphi_diab_s2 = dphi_diab_;
         const double inv_a2dt = 1.0 / (alpha * alpha * dt);
 
         // 2A. Exact Robert (1981) / ENDGame 2-time-level SISL departure-point explicit beta-terms
-        //     (hoisted 5-pt h1/h2 + exact flat-column skip of zx/zy/fk!)
+        //     (hoisted 5-pt h1/h2 + exact flat-column skip of zx/zy/fk + Lagrangian dphi_diab co-location!)
         Kokkos::parallel_for(
             "gale3d.step2a_prep_sisl",
             make_gale_mixed_policy_2d(ny, nx),
@@ -9673,7 +9709,8 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
 
                     const double base_k = (fx_e - fx_w) * inv_dx + (fy_n - fy_s) * inv_dy;
                     if (nz <= 1) {
-                        const double phi0 = phys::cp * static_cast<double>(s_pip(e, 0, gj, gi));
+                        const double dd0  = use_dphi_diab_s2 ? static_cast<double>(dphi_diab_s2(e, 0, j, i)) : 0.0;
+                        const double phi0 = phys::cp * static_cast<double>(s_pip(e, 0, gj, gi)) + dd0;
                         phi_a(j, i, 0) = static_cast<Real>(phi0 - (inv_a2dt / static_cast<double>(wm(j, i, 0))) * base_k);
                         return;
                     }
@@ -9705,12 +9742,14 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                     if (k == 0) {
                         val_k -= fk;
                     } else {
-                        const double phi_pm = phys::cp * static_cast<double>(s_pip(e, k - 1, gj, gi));
+                        const double dd_pm  = use_dphi_diab_s2 ? static_cast<double>(dphi_diab_s2(e, k - 1, j, i)) : 0.0;
+                        const double phi_pm = phys::cp * static_cast<double>(s_pip(e, k - 1, gj, gi)) + dd_pm;
                         phi_a(j, i, k - 1) = static_cast<Real>(
                             phi_pm - (inv_a2dt / static_cast<double>(wm(j, i, k - 1))) * (val_prev - fk));
                         val_k += f_prev;
                         if (k == nz - 1) {
-                            const double phi_last = phys::cp * static_cast<double>(s_pip(e, k, gj, gi));
+                            const double dd_last  = use_dphi_diab_s2 ? static_cast<double>(dphi_diab_s2(e, k, j, i)) : 0.0;
+                            const double phi_last = phys::cp * static_cast<double>(s_pip(e, k, gj, gi)) + dd_last;
                             phi_a(j, i, k) = static_cast<Real>(
                                 phi_last - (inv_a2dt / static_cast<double>(wm(j, i, k))) * (val_k + fk));
                         }
@@ -10663,9 +10702,8 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
     // 3.4 Fused on-the-fly weak-form divergence + grad_z_adj + deferred diabatic thermal expansion
     //     -> direct Helmholtz RHS assignment!
     //     16x16 1-col/thread GPU SRAM transpose (2.18 KB SMEM, 0 [4]-arrays, 0 neighbor h1/h2 register spills!)
+    //     (DYN-3 / X-2: dphi_diab_ is now advected inside phi_a during Step 2A — 0 extra 3D read here!)
     const double inv_a2dt = 1.0 / (alpha * alpha * dt);
-    auto dphi_diab = dphi_diab_;
-    const bool use_dphi_diab = dphi_diab_pending_ && (dphi_diab_.size() > 0);
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
     {
         const int ntx16 = (nx + TILE_N - 1) / TILE_N;
@@ -10721,8 +10759,7 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
 
                     for (int k = 0; k < nz; ++k) {
                         if (ok_r) {
-                            const double dd = use_dphi_diab ? static_cast<double>(dphi_diab(e, k, jr, ir)) : 0.0;
-                            s_phi_in(lj_r, li_r) = dd - phys::cp * static_cast<double>(s_pip(e, k, ng + jr, ng + ir));
+                            s_phi_in(lj_r, li_r) = -phys::cp * static_cast<double>(s_pip(e, k, ng + jr, ng + ir));
                         }
                         team.team_barrier();
 
@@ -10864,8 +10901,7 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                                                      : ((rhot_dz_b / m_c) * (alpha_f * static_cast<float>(v_a(0, i, k))));
                             const float base_k = (fx_e - fx_w) * inv_dx_f + (fy_n - fy_s) * inv_dy_f;
                             if (nz <= 1) {
-                                const double dd0 = use_dphi_diab ? static_cast<double>(dphi_diab(e, 0, j, i)) : 0.0;
-                                rhs_v(j, i, 0) = static_cast<double>(wm(j, i, 0)) * (static_cast<double>(phi_a(j, i, 0)) + dd0 - phys::cp * static_cast<double>(s_pip(e, 0, gj, gi))) - inv_a2dt * static_cast<double>(base_k);
+                                rhs_v(j, i, 0) = static_cast<double>(wm(j, i, 0)) * (static_cast<double>(phi_a(j, i, 0)) - phys::cp * static_cast<double>(s_pip(e, 0, gj, gi))) - inv_a2dt * static_cast<double>(base_k);
                                 return;
                             }
                             float fk = 0.0f;
@@ -10898,12 +10934,10 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                             if (k == 0) {
                                 val_k -= fk;
                             } else {
-                                const double dpm = use_dphi_diab ? static_cast<double>(dphi_diab(e, k - 1, j, i)) : 0.0;
-                                rhs_v(j, i, k - 1) = static_cast<double>(wm(j, i, k - 1)) * (static_cast<double>(phi_a(j, i, k - 1)) + dpm - phys::cp * static_cast<double>(s_pip(e, k - 1, gj, gi))) - inv_a2dt * static_cast<double>(val_prev - fk);
+                                rhs_v(j, i, k - 1) = static_cast<double>(wm(j, i, k - 1)) * (static_cast<double>(phi_a(j, i, k - 1)) - phys::cp * static_cast<double>(s_pip(e, k - 1, gj, gi))) - inv_a2dt * static_cast<double>(val_prev - fk);
                                 val_k += f_prev;
                                 if (k == nz - 1) {
-                                    const double dl = use_dphi_diab ? static_cast<double>(dphi_diab(e, k, j, i)) : 0.0;
-                                    rhs_v(j, i, k) = static_cast<double>(wm(j, i, k)) * (static_cast<double>(phi_a(j, i, k)) + dl - phys::cp * static_cast<double>(s_pip(e, k, gj, gi))) - inv_a2dt * static_cast<double>(val_k + fk);
+                                    rhs_v(j, i, k) = static_cast<double>(wm(j, i, k)) * (static_cast<double>(phi_a(j, i, k)) - phys::cp * static_cast<double>(s_pip(e, k, gj, gi))) - inv_a2dt * static_cast<double>(val_k + fk);
                                 }
                             }
                             val_prev = val_k; f_prev = fk; fv_prev = fv_cur;
@@ -10990,9 +11024,8 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
 
                 const float base_k = (fx_e - fx_w) * inv_dx_f + (fy_n - fy_s) * inv_dy_f;
                 if (nz <= 1) {
-                    const double dphi_d0 = use_dphi_diab ? static_cast<double>(dphi_diab(e, 0, j, i)) : 0.0;
-                    const double phin0   = phys::cp * static_cast<double>(s_pip(e, 0, gj, gi));
-                    rhs_v(j, i, 0) = static_cast<double>(wm(j, i, 0)) * (static_cast<double>(phi_a(j, i, 0)) + dphi_d0 - phin0) -
+                    const double phin0 = phys::cp * static_cast<double>(s_pip(e, 0, gj, gi));
+                    rhs_v(j, i, 0) = static_cast<double>(wm(j, i, 0)) * (static_cast<double>(phi_a(j, i, 0)) - phin0) -
                                      inv_a2dt * static_cast<double>(base_k);
                     return;
                 }
@@ -11035,15 +11068,13 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                 if (k == 0) {
                     val_k -= fk;
                 } else {
-                    const double dphi_dpm = use_dphi_diab ? static_cast<double>(dphi_diab(e, k - 1, j, i)) : 0.0;
-                    const double phin_pm  = phys::cp * static_cast<double>(s_pip(e, k - 1, gj, gi));
-                    rhs_v(j, i, k - 1) = static_cast<double>(wm(j, i, k - 1)) * (static_cast<double>(phi_a(j, i, k - 1)) + dphi_dpm - phin_pm) -
+                    const double phin_pm = phys::cp * static_cast<double>(s_pip(e, k - 1, gj, gi));
+                    rhs_v(j, i, k - 1) = static_cast<double>(wm(j, i, k - 1)) * (static_cast<double>(phi_a(j, i, k - 1)) - phin_pm) -
                                          inv_a2dt * static_cast<double>(val_prev - fk);
                     val_k += f_prev;
                     if (k == nz - 1) {
-                        const double dphi_dl   = use_dphi_diab ? static_cast<double>(dphi_diab(e, k, j, i)) : 0.0;
                         const double phin_last = phys::cp * static_cast<double>(s_pip(e, k, gj, gi));
-                        rhs_v(j, i, k) = static_cast<double>(wm(j, i, k)) * (static_cast<double>(phi_a(j, i, k)) + dphi_dl - phin_last) -
+                        rhs_v(j, i, k) = static_cast<double>(wm(j, i, k)) * (static_cast<double>(phi_a(j, i, k)) - phin_last) -
                                          inv_a2dt * static_cast<double>(val_k + fk);
                     }
                 }
@@ -11069,8 +11100,14 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
         rel_res = helm_.solve_fused_chebyshev(rhs_v, dphi_, gcfg_.cheb_outer_iters, fp16_local_modes_, compute_res, phi_a, true);
     }
     if (compute_res || use_pcg_reference_) {
-        stats_.helm_rel_res     = rel_res;
-        stats_.max_helm_rel_res = std::max(stats_.max_helm_rel_res, rel_res);
+        stats_.helm_rel_res = rel_res;
+        if (std::isfinite(rel_res)) {
+            stats_.max_helm_rel_res = std::max(stats_.max_helm_rel_res, rel_res);
+        } else {
+            stats_.max_helm_rel_res = rel_res;
+            std::cerr << "[GALE-ERR] Non-finite Helmholtz residual at step=" << (step_counter_ + 1)
+                      << " ens=" << e << " (rel_res=" << rel_res << ")\n";
+        }
     }
     stats_.helm_iters = iters_used;
     prof.ms_step4_helm += prof_lap_ms(prof_on, t_lap);
@@ -11634,7 +11671,7 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                             col_flags_s5(j * nx + i) = col_ok ? static_cast<uint8_t>(0u) : static_cast<uint8_t>(1u);
                             if (!col_ok) lv = 1;
                         },
-                        Kokkos::Max<int>(team_viol));
+                        Kokkos::BOr<int>(team_viol));
                     Kokkos::single(Kokkos::PerTeam(team), [&]() {
                         if (team_viol != 0) Kokkos::atomic_store(&d_om_v(0), 1);
                     });
@@ -11894,7 +11931,7 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
 
             advect_hydro_quad_tiled_dev(
                 e, ny, nx, nz, ng, nt_y_, nt_x_, dx, dy, dt, per_x, per_y, xy_first,
-                use_qcond_mask, qcond_mask, dz_grid, u_mid_acc, v_mid_acc, w_b,
+                use_qcond_mask, qcond_mask, 1ULL, dz_grid, u_mid_acc, v_mid_acc, w_b,
                 rho_0f, rho_1f, rho_2f, phi_a,
                 thp_b, hb1, q_a, q_b,
                 state.qc, state.nc, state.qr, state.nr,
@@ -11903,7 +11940,7 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                 hydro_dil1_,  hydro_dil2_,  hydro_dil3_,  hydro_dil4_);
             advect_hydro_quad_tiled_dev(
                 e, ny, nx, nz, ng, nt_y_, nt_x_, dx, dy, dt, per_x, per_y, xy_first,
-                use_qcond_mask && mcfg_.enable_p3_ice, qcond_mask, dz_grid, u_mid_acc, v_mid_acc, w_b,
+                use_qcond_mask && mcfg_.enable_p3_ice, qcond_mask, 2ULL, dz_grid, u_mid_acc, v_mid_acc, w_b,
                 rho_0f, rho_1f, rho_2f, phi_a,
                 thp_b, hb1, q_a, q_b,
                 state.qi, state.ni, state.qir, state.bir,
@@ -12499,9 +12536,9 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                     const double f_wat  = Kokkos::max(0.0, 1.0 - f_land - f_ice);
                     const double f_snow = Kokkos::min(1.0, static_cast<double>(v_swe(0, gj, gi)) / 25.0);
                     const double alb_base = static_cast<double>(v_alb(gj, gi));
-                    const double alb_l = (alb_base >= 0.24)
-                                             ? alb_base
-                                             : ((1.0 - f_snow) * alb_base + f_snow * 0.60);
+                    const double w_bare   = Kokkos::max(0.0, Kokkos::min(1.0, (0.34 - alb_base) / 0.12));
+                    const double alb_snow = (1.0 - f_snow) * alb_base + f_snow * Kokkos::max(alb_base, 0.55);
+                    const double alb_l    = alb_base + w_bare * (alb_snow - alb_base);
                     const double alb_sfc = f_land * alb_l + f_ice * 0.65 + f_wat * 0.07;
                     const double f_snow_em = Kokkos::max(0.0, (f_snow - 0.2) / 0.8);
                     const double em_land_v = static_cast<double>(v_em(gj, gi));
@@ -12607,8 +12644,9 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt) {
             const float h1c = h1_2d(j_loc, i_loc);
             const float h2c = h2_2d(j_loc, i_loc);
 
-            bool col_wet  = false;
-            bool any_tiny = false;
+            bool col_wet      = false;
+            bool any_liq_tiny = false;
+            bool any_ice_tiny = false;
             for (int k = 0; k < nz; ++k) {
                 const Real qc_k = qc(e, k, gj, gi);
                 const Real qr_k = qr(e, k, gj, gi);
@@ -12617,8 +12655,12 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt) {
                     col_wet = true;
                     break;
                 }
-                if (qc_k > Real(0.0) || qr_k > Real(0.0) || qi_k > Real(0.0)) {
-                    any_tiny = true;
+                if (qc_k > Real(0.0) || qr_k > Real(0.0) || nc(e, k, gj, gi) > Real(0.0) || nr(e, k, gj, gi) > Real(0.0)) {
+                    any_liq_tiny = true;
+                }
+                if (enable_ice && (qi_k > Real(0.0) || ni(e, k, gj, gi) > Real(0.0) ||
+                                   qir(e, k, gj, gi) > Real(0.0) || bir(e, k, gj, gi) > Real(0.0))) {
+                    any_ice_tiny = true;
                 }
                 const Real qv_k = qv(e, k, gj, gi);
                 if (qv_k > Real(1.0e-6)) {
@@ -12638,35 +12680,10 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt) {
                     }
                 }
             }
-            col_flags(cidx) = col_wet ? static_cast<uint8_t>(1u)
-                                      : (any_tiny ? static_cast<uint8_t>(2u) : static_cast<uint8_t>(0u));
+            const uint8_t phase_bits = (any_liq_tiny ? static_cast<uint8_t>(2u) : static_cast<uint8_t>(0u)) |
+                                       (any_ice_tiny ? static_cast<uint8_t>(4u) : static_cast<uint8_t>(0u));
+            col_flags(cidx) = col_wet ? static_cast<uint8_t>(1u) : phase_bits;
         });
-
-    // Update 16x16 dry-tile qcond mask for next step's Step 2D / 3.3b / 6 (zero atomics, covers all wet & tiny-cond tiles!)
-    if (ne == 1) {
-        auto qcm = qcond_tile_mask_;
-        Kokkos::parallel_for(
-            "gale3d.p3_build_qcond_mask",
-            make_gale_policy_2d(nt_y_, nt_x_),
-            KOKKOS_LAMBDA(int ty, int tx) {
-                const int j0 = ty * TILE_N;
-                const int i0 = tx * TILE_N;
-                const int j1 = Kokkos::min(ny, j0 + TILE_N);
-                const int i1 = Kokkos::min(nx, i0 + TILE_N);
-                bool any_c = false;
-                for (int j = j0; j < j1 && !any_c; ++j) {
-                    const int64_t row = static_cast<int64_t>(j) * nx64;
-                    for (int i = i0; i < i1; ++i) {
-                        if (col_flags(row + i) != 0u) {
-                            any_c = true;
-                            break;
-                        }
-                    }
-                }
-                qcm(ty, tx) = any_c ? ~uint64_t(0) : uint64_t(0);
-            });
-        qcond_mask_valid_ = true;
-    }
 
     // P3-A: 32-column warp-coherent strip compaction (e, j, i/32):
     //   - 32x smaller scan than per-column compaction
@@ -12713,40 +12730,86 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt) {
     const int n_wet_cols   = static_cast<int>(packed_wet & 0xFFFFFFFFULL);
     stats_.wet_p3_col_frac  = static_cast<double>(n_wet_cols) / static_cast<double>(std::max<int64_t>(1, n_cols));
     stats_.wet_p3_cell_frac = stats_.wet_p3_col_frac;
-    if (n_wet_strips == 0) return;
 
     // Dense 1D warp-coherent launch over compacted 32-col strips (LaunchBounds<128,4> on CUDA/HIP)
-    const int64_t n_launch = static_cast<int64_t>(n_wet_strips) * 32;
+    if (n_wet_strips > 0) {
+        const int64_t n_launch = static_cast<int64_t>(n_wet_strips) * 32;
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    Kokkos::RangePolicy<ExecSpace, int64_t, Kokkos::LaunchBounds<128, 4>> p3_policy(0, n_launch);
+        Kokkos::RangePolicy<ExecSpace, int64_t, Kokkos::LaunchBounds<128, 4>> p3_policy(0, n_launch);
 #else
-    Kokkos::RangePolicy<ExecSpace, int64_t> p3_policy(0, n_launch);
+        Kokkos::RangePolicy<ExecSpace, int64_t> p3_policy(0, n_launch);
 #endif
-    Kokkos::parallel_for(
-        "gale3d.p3_compacted_launch", p3_policy,
-        KOKKOS_LAMBDA(int64_t t) {
-            const int strip = static_cast<int>(t >> 5);
-            const int lane  = static_cast<int>(t & 31);
-            const int64_t sidx = static_cast<int64_t>(strip_queue(strip));
-            const int sx    = static_cast<int>(sidx % n_strips_x64);
-            const int j_loc = static_cast<int>((sidx / n_strips_x64) % ny64);
-            const int e     = static_cast<int>(sidx / (n_strips_x64 * ny64));
-            const int i_loc = sx * 32 + lane;
-            if (i_loc >= nx) return;
-            const int64_t cidx = (static_cast<int64_t>(e) * ny64 + j_loc) * nx64 + i_loc;
-            if ((col_flags(cidx) & static_cast<uint8_t>(1u)) == 0u) return;
+        Kokkos::parallel_for(
+            "gale3d.p3_compacted_launch", p3_policy,
+            KOKKOS_LAMBDA(int64_t t) {
+                const int strip = static_cast<int>(t >> 5);
+                const int lane  = static_cast<int>(t & 31);
+                const int64_t sidx = static_cast<int64_t>(strip_queue(strip));
+                const int sx    = static_cast<int>(sidx % n_strips_x64);
+                const int j_loc = static_cast<int>((sidx / n_strips_x64) % ny64);
+                const int e     = static_cast<int>(sidx / (n_strips_x64 * ny64));
+                const int i_loc = sx * 32 + lane;
+                if (i_loc >= nx) return;
+                const int64_t cidx = (static_cast<int64_t>(e) * ny64 + j_loc) * nx64 + i_loc;
+                if ((col_flags(cidx) & static_cast<uint8_t>(1u)) == 0u) return;
 
-            const int gj = ng + j_loc;
-            const int gi = ng + i_loc;
-            Gale3DP3Column col{
-                e, j_loc, i_loc, gj, gi, accum_snow,
-                thp, pip, w,
-                qv, qc, nc, qr, nr, qi, qir, bir, ni,
-                pr_rain, pr_ice, snow_swe, land_mask,
-                th_bar, pi_bar, dz_s, rdry
-            };
-            echo::microphysics::step_p3_column(col, nz, dt, enable_ice, nc0, n_sub);
-        });
+                const int gj = ng + j_loc;
+                const int gi = ng + i_loc;
+                Gale3DP3Column col{
+                    e, j_loc, i_loc, gj, gi, accum_snow,
+                    thp, pip, w,
+                    qv, qc, nc, qr, nr, qi, qir, bir, ni,
+                    pr_rain, pr_ice, snow_swe, land_mask,
+                    th_bar, pi_bar, dz_s, rdry
+                };
+                echo::microphysics::step_p3_column(col, nz, dt, enable_ice, nc0, n_sub);
+
+                // DYN-4.2: Record exact post-P3 phase presence (bit1=liquid, bit2=ice) while column is hot in L1!
+                if (ne == 1) {
+                    uint8_t pb = 0u;
+                    for (int k = 0; k < nz; ++k) {
+                        if ((pb & 2u) == 0u &&
+                            (qc(e, k, gj, gi) > Real(0.0) || qr(e, k, gj, gi) > Real(0.0) ||
+                             nc(e, k, gj, gi) > Real(0.0) || nr(e, k, gj, gi) > Real(0.0))) {
+                            pb |= 2u;
+                        }
+                        if (enable_ice && (pb & 4u) == 0u &&
+                            (qi(e, k, gj, gi) > Real(0.0) || ni(e, k, gj, gi) > Real(0.0) ||
+                             qir(e, k, gj, gi) > Real(0.0) || bir(e, k, gj, gi) > Real(0.0))) {
+                            pb |= 4u;
+                        }
+                        if (pb == (enable_ice ? 6u : 2u)) break;
+                    }
+                    col_flags(cidx) = pb;
+                }
+            });
+    }
+
+    // DYN-4.2: Build 2-bit 16x16 liquid/ice qcond_tile_mask_ for next step's Step 2D / 3.3b / 6
+    // (bit0 = liquid active, bit1 = ice active; skips warm-rain tiles in ice quad & cirrus tiles in liquid quad!)
+    if (ne == 1) {
+        auto qcm = qcond_tile_mask_;
+        Kokkos::parallel_for(
+            "gale3d.p3_build_qcond_mask",
+            make_gale_policy_2d(nt_y_, nt_x_),
+            KOKKOS_LAMBDA(int ty, int tx) {
+                const int j0 = ty * TILE_N;
+                const int i0 = tx * TILE_N;
+                const int j1 = Kokkos::min(ny, j0 + TILE_N);
+                const int i1 = Kokkos::min(nx, i0 + TILE_N);
+                uint8_t acc = 0u;
+                for (int j = j0; j < j1 && acc != 6u; ++j) {
+                    const int64_t row = static_cast<int64_t>(j) * nx64;
+                    for (int i = i0; i < i1; ++i) {
+                        acc |= col_flags(row + i);
+                        if ((acc & 6u) == 6u) break;
+                    }
+                }
+                qcm(ty, tx) = (((acc & 2u) != 0u) ? 1ULL : 0ULL) |
+                              (((acc & 4u) != 0u) ? 2ULL : 0ULL);
+            });
+        qcond_mask_valid_ = true;
+    }
 }
 
 void Gale3DDycore::apply_diabatic_exner_coupling(State& state) {
@@ -12959,41 +13022,43 @@ void Gale3DDycore::apply_davies_lbc(State& state, double dt) {
                     const Real fv_n = (use_dy || on_x_rim) ? Real(1.0) : f_r;
                     v(e, k, gj + 1, gi) += fv_n * (v_tgt(k, gj + 1, gi) - v(e, k, gj + 1, gi));
                 }
-                // Outer 4-cell Davies rim (dist <= 3) steep-cliff w taper: smoothly damp non-kinematic
-                // vertical velocity toward kinematic LBC target w_kin = m*(u_tgt*gx_w + v_tgt*gy_w)
+                // Full Davies rim kinematic-slip w relaxation (DYN-1 / X-1):
+                // relax w toward w_tgt + w_kin = w_tgt + m*(u_tgt*gx_w + v_tgt*gy_w) across the ENTIRE
+                // sloped Davies buffer (dist_rim < w_dav), with outer 4-cell taper for steep boundary cliffs.
+                // Prevents relaxing sloped dist_rim = 4..w_dav-1 toward w = 0 (which injected 78 m/s omega shocks!).
                 int dist_rim = w_dav;
                 if (use_dx) dist_rim = Kokkos::min(dist_rim, Kokkos::min(i, nx - 1 - i));
                 if (use_dy) dist_rim = Kokkos::min(dist_rim, Kokkos::min(j, ny - 1 - j));
 
-                if (k == 0 && dist_rim <= 3) {
+                if (k == 0) {
                     const Real gxw0 = g_gxw(0, gj, gi);
                     const Real gyw0 = has_y ? g_gyw(0, gj, gi) : Real(0.0);
                     if (gxw0 != Real(0.0) || gyw0 != Real(0.0)) {
                         const Real mc = g_msf(gj, gi);
                         const Real u0 = Real(0.5) * (u_tgt(0, gj, gi) + u_tgt(0, gj, gi + 1));
                         const Real v0 = has_y ? Real(0.5) * (v_tgt(0, gj, gi) + v_tgt(0, gj + 1, gi)) : Real(0.0);
-                        const Real f_w0 = Kokkos::max(f_r, Real(1.0) - Real(0.22) * static_cast<Real>(dist_rim));
+                        const Real f_w0 = (dist_rim <= 3)
+                                              ? Kokkos::max(f_r, Real(1.0) - Real(0.22) * static_cast<Real>(dist_rim))
+                                              : f_r;
                         const Real w_kin0 = mc * (u0 * gxw0 + v0 * gyw0);
                         w(e, 0, gj, gi) += f_w0 * (w_kin0 - w(e, 0, gj, gi));
                     }
-                } else if (k > 0) {
-                    if (dist_rim <= 3) {
-                        const Real gxk = g_gxw(k, gj, gi);
-                        const Real gyk = has_y ? g_gyw(k, gj, gi) : Real(0.0);
-                        Real w_ref = w_tgt(k, gj, gi);
-                        if (gxk != Real(0.0) || gyk != Real(0.0)) {
-                            const Real mc = g_msf(gj, gi);
-                            const Real u_lo = Real(0.5) * (u_tgt(k - 1, gj, gi) + u_tgt(k - 1, gj, gi + 1));
-                            const Real u_hi = Real(0.5) * (u_tgt(k,     gj, gi) + u_tgt(k,     gj, gi + 1));
-                            const Real v_lo = has_y ? Real(0.5) * (v_tgt(k - 1, gj, gi) + v_tgt(k - 1, gj + 1, gi)) : Real(0.0);
-                            const Real v_hi = has_y ? Real(0.5) * (v_tgt(k,     gj, gi) + v_tgt(k,     gj + 1, gi)) : Real(0.0);
-                            w_ref += mc * (Real(0.5) * (u_lo + u_hi) * gxk + Real(0.5) * (v_lo + v_hi) * gyk);
-                        }
-                        const Real f_w = Kokkos::max(f_r, Real(1.0) - Real(0.22) * static_cast<Real>(dist_rim));
-                        w(e, k, gj, gi) += f_w * (w_ref - w(e, k, gj, gi));
-                    } else {
-                        w(e, k, gj, gi) += f_r * (w_tgt(k, gj, gi) - w(e, k, gj, gi));
+                } else {
+                    const Real gxk = g_gxw(k, gj, gi);
+                    const Real gyk = has_y ? g_gyw(k, gj, gi) : Real(0.0);
+                    Real w_ref = w_tgt(k, gj, gi);
+                    if (gxk != Real(0.0) || gyk != Real(0.0)) {
+                        const Real mc = g_msf(gj, gi);
+                        const Real u_lo = Real(0.5) * (u_tgt(k - 1, gj, gi) + u_tgt(k - 1, gj, gi + 1));
+                        const Real u_hi = Real(0.5) * (u_tgt(k,     gj, gi) + u_tgt(k,     gj, gi + 1));
+                        const Real v_lo = has_y ? Real(0.5) * (v_tgt(k - 1, gj, gi) + v_tgt(k - 1, gj + 1, gi)) : Real(0.0);
+                        const Real v_hi = has_y ? Real(0.5) * (v_tgt(k,     gj, gi) + v_tgt(k,     gj + 1, gi)) : Real(0.0);
+                        w_ref += mc * (Real(0.5) * (u_lo + u_hi) * gxk + Real(0.5) * (v_lo + v_hi) * gyk);
                     }
+                    const Real f_w = (dist_rim <= 3)
+                                         ? Kokkos::max(f_r, Real(1.0) - Real(0.22) * static_cast<Real>(dist_rim))
+                                         : f_r;
+                    w(e, k, gj, gi) += f_w * (w_ref - w(e, k, gj, gi));
                 }
             });
     }

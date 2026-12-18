@@ -166,12 +166,36 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
     if (otype == ObsType::Q2m)  return interp2d(q2m);
     if (otype == ObsType::U10m) return interp2d(u10m);
     if (otype == ObsType::V10m) return interp2d(v10m);
+    if (otype == ObsType::Psfc) {
+        // Hydrostatic station pressure at obs.z_m [m MSL], matching surface_column.hpp:81
+        const double z_stn = static_cast<double>(obs.z_m);
+        const double g_cp  = double(phys::g) / double(phys::cp);
+        const double cp_rd = double(phys::cp) / double(phys::Rd);
+        const double p0_d  = double(phys::p0);
+        const double rv_m1 = double(phys::rv_rd_m1);
+        auto psfc_at = [&](int jj, int ii) -> double {
+            const double th1  = static_cast<double>(th_bar(0, jj, ii) + thp(e, 0, jj, ii));
+            const double qv1  = Kokkos::max(0.0, static_cast<double>(qv(e, 0, jj, ii)));
+            const double thv1 = Kokkos::max(150.0, th1 * (1.0 + rv_m1 * qv1));
+            const double pi1  = Kokkos::max(0.05, static_cast<double>(pi_bar(0, jj, ii) + pip(e, 0, jj, ii)));
+            const double dz   = static_cast<double>(z_s(0, jj, ii)) - z_stn;
+            const double pi_s = Kokkos::max(0.05, pi1 + (g_cp / thv1) * dz);
+            return p0_d * Kokkos::pow(pi_s, cp_rd);
+        };
+        const double p00 = psfc_at(gj0, gi0), p10 = psfc_at(gj0, gi1);
+        const double p01 = psfc_at(gj1, gi0), p11 = psfc_at(gj1, gi1);
+        const double wx_d = static_cast<double>(wx);
+        const double wy_d = static_cast<double>(wy);
+        return static_cast<Real>((1.0 - wy_d) * ((1.0 - wx_d) * p00 + wx_d * p10) +
+                                 wy_d * ((1.0 - wx_d) * p01 + wx_d * p11));
+    }
 
-    // 3D observation: match upper-air RAOB/AMDAR and MRMS 3D radar obs against true MSL z_s(k)
-    // (consistent with apply_surface_obs_oi and prep/ingest_fused_radar.py), keeping W3D in AGL.
+    // 3D observation: match upper-air RAOB/AMDAR and fused 3D radar obs (U3D/V3D/W3D/RadarDBZ)
+    // against true MSL z_s(k) (consistent with apply_surface_obs_oi and prep/ingest_fused_radar.py).
     const bool use_msl = (otype == ObsType::Theta3D || otype == ObsType::Qv3D ||
                           otype == ObsType::U3D || otype == ObsType::V3D ||
-                          otype == ObsType::T3D || otype == ObsType::RadarDBZ);
+                          otype == ObsType::W3D || otype == ObsType::T3D ||
+                          otype == ObsType::RadarDBZ);
     Real z_ref = use_msl ? Real(0.0) : z_w(0, gj0, gi0);
     int k0 = 0;
     Real wz = Real(0.0);
@@ -202,9 +226,11 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
             if (otype == ObsType::V3D)     return Real(0.5) * (v(e, k, jj, ii) + v(e, k, jj + 1, ii));
             if (otype == ObsType::W3D)     return Real(0.5) * (w(e, k, jj, ii) + w(e, k + 1, jj, ii));
             if (otype == ObsType::RadarDBZ) {
+                const Real pi_t = Kokkos::max(Real(0.05), pi_bar(k, jj, ii) + pip(e, k, jj, ii));
+                const Real T_k  = (th_bar(k, jj, ii) + thp(e, k, jj, ii)) * pi_t;
                 return ensemble::compute_p3_reflectivity_dbz(
                     rho_bar(k, jj, ii), qr(e, k, jj, ii), nr(e, k, jj, ii),
-                    qi(e, k, jj, ii), qir(e, k, jj, ii), bir(e, k, jj, ii), ni(e, k, jj, ii));
+                    qi(e, k, jj, ii), qir(e, k, jj, ii), bir(e, k, jj, ii), ni(e, k, jj, ii), T_k);
             }
             return Real(0.0);
         };
@@ -215,6 +241,50 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
     };
 
     return (Real(1.0) - wz) * interp3d_val(k0) + wz * interp3d_val(k1);
+}
+
+// Bilinearly interpolated model terrain elevation [m MSL] at observation location (for Psfc QC)
+ECHO_INLINE double eval_obs_topo_m(const Observation& obs, const GridConfig& gcfg,
+                                   const Grid::MetricView& z_w) {
+    const double fi = static_cast<double>(obs.x_m) / gcfg.dx - 0.5;
+    const double fj = (gcfg.ny > 1) ? (static_cast<double>(obs.y_m) / gcfg.dy - 0.5) : 0.0;
+    const int i0 = Kokkos::max(0, Kokkos::min(gcfg.nx - 1, static_cast<int>(Kokkos::floor(fi))));
+    const int i1 = Kokkos::min(gcfg.nx - 1, i0 + 1);
+    const double wx = Kokkos::max(0.0, Kokkos::min(1.0, fi - static_cast<double>(i0)));
+    const int j0 = Kokkos::max(0, Kokkos::min(gcfg.ny - 1, static_cast<int>(Kokkos::floor(fj))));
+    const int j1 = Kokkos::min(gcfg.ny - 1, j0 + 1);
+    const double wy = (gcfg.ny > 1) ? Kokkos::max(0.0, Kokkos::min(1.0, fj - static_cast<double>(j0))) : 0.0;
+    const int gi0 = gcfg.ng + i0, gi1 = gcfg.ng + i1;
+    const int gj0 = gcfg.ng + j0, gj1 = gcfg.ng + j1;
+    const double z00 = static_cast<double>(z_w(0, gj0, gi0));
+    const double z10 = static_cast<double>(z_w(0, gj0, gi1));
+    const double z01 = static_cast<double>(z_w(0, gj1, gi0));
+    const double z11 = static_cast<double>(z_w(0, gj1, gi1));
+    return (1.0 - wy) * ((1.0 - wx) * z00 + wx * z10) + wy * ((1.0 - wx) * z01 + wx * z11);
+}
+
+struct ObsLocRadii {
+    SolverReal inv_rh;
+    SolverReal cutoff_h2;
+    SolverReal inv_rz;
+};
+
+ECHO_INLINE ObsLocRadii get_obs_loc_radii(ObsType obt, bool adaptive_obs_loc,
+                                          SolverReal base_inv_rh, SolverReal base_cut2, SolverReal base_inv_rz,
+                                          SolverReal rad_inv_rh, SolverReal rad_cut2, SolverReal rad_inv_rz,
+                                          SolverReal sfc_inv_rh, SolverReal sfc_cut2, SolverReal sfc_inv_rz,
+                                          SolverReal ua_inv_rh,  SolverReal ua_cut2,  SolverReal ua_inv_rz) {
+    if (!adaptive_obs_loc) {
+        return ObsLocRadii{base_inv_rh, base_cut2, base_inv_rz};
+    }
+    if (obt == ObsType::RadarDBZ || obt == ObsType::W3D) {
+        return ObsLocRadii{rad_inv_rh, rad_cut2, rad_inv_rz};
+    }
+    if (obt == ObsType::T2m || obt == ObsType::Q2m ||
+        obt == ObsType::U10m || obt == ObsType::V10m) {
+        return ObsLocRadii{sfc_inv_rh, sfc_cut2, sfc_inv_rz};
+    }
+    return ObsLocRadii{ua_inv_rh, ua_cut2, ua_inv_rz};
 }
 
 // Compute RMSE and mean spread in observation space
@@ -323,9 +393,24 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     const int ng = grid.cfg.ng;
     const GridConfig gcfg = grid.cfg;
 
-    // 1. Build 2D spatial hash CSR index (tile width = 2 * horiz_loc_m) and upload tile-ordered obs
-    const double cutoff_h = 2.0 * std::max(1.0, cfg.horiz_loc_m);
-    const double tile_size = std::max(std::max(grid.cfg.dx, grid.cfg.dy), cutoff_h);
+    // 1. Build 2D spatial hash CSR index (tile width = max active cutoff_h) and upload tile-ordered obs
+    double max_rh_active = std::max(1.0, cfg.horiz_loc_m);
+    if (cfg.adaptive_obs_loc) {
+        max_rh_active = 1.0;
+        for (int k_obs = 0; k_obs < n_obs; ++k_obs) {
+            const auto obt = static_cast<ObsType>(obs_host[active_orig_idx[k_obs]].type);
+            if (obt == ObsType::RadarDBZ || obt == ObsType::W3D) {
+                max_rh_active = std::max(max_rh_active, cfg.radar_horiz_loc_m);
+            } else if (obt == ObsType::T2m || obt == ObsType::Q2m ||
+                       obt == ObsType::U10m || obt == ObsType::V10m) {
+                max_rh_active = std::max(max_rh_active, cfg.sfc_horiz_loc_m);
+            } else {
+                max_rh_active = std::max(max_rh_active, cfg.ua_horiz_loc_m);
+            }
+        }
+    }
+    const double cutoff_h  = 2.0 * std::max(1.0, cfg.horiz_loc_m);
+    const double tile_size = std::max(std::max(grid.cfg.dx, grid.cfg.dy), 2.0 * max_rh_active);
     const double inv_tile  = 1.0 / tile_size;
     const double lx = (grid.domain_lx > 0.0) ? grid.domain_lx : (nx * grid.cfg.dx);
     const double ly = (grid.domain_ly > 0.0) ? grid.domain_ly : (ny * grid.cfg.dy);
@@ -395,6 +480,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     auto land_mask = state.sfc.land_mask;
 
     const double qc_sig = cfg.qc_sigma;
+    const double psfc_max_dz = std::max(1.0, cfg.psfc_max_dz_m);
     int n_passed = 0;
 
     if (use_4d) {
@@ -409,6 +495,14 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
             "letkf.forward_obs_4d", n_obs,
             KOKKOS_LAMBDA(int m, int& lpass) {
                 Observation ob = obs_dev(m);
+                if (static_cast<ObsType>(ob.type) == ObsType::Psfc) {
+                    const double h_m = eval_obs_topo_m(ob, gcfg, z_w);
+                    if (!Kokkos::isfinite(ob.value) || ob.value < Real(50000.0) || ob.value > Real(110000.0) ||
+                        Kokkos::abs(static_cast<double>(ob.z_m) - h_m) > psfc_max_dz) {
+                        qc_ok(m) = 0;
+                        return;
+                    }
+                }
                 int orig_m = perm_dev(m);
                 SolverReal vals[MAX_ENS];
                 SolverReal mean = SolverReal(0.0);
@@ -431,7 +525,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
 
                 SolverReal sig_o = Kokkos::max(SolverReal(1.0e-6), static_cast<SolverReal>(ob.error_std));
                 SolverReal sig_tot = Kokkos::sqrt(sig_o * sig_o + var_b);
-                if (Kokkos::abs(d) <= static_cast<SolverReal>(qc_sig) * sig_tot) {
+                if (Kokkos::isfinite(d) && Kokkos::abs(d) <= static_cast<SolverReal>(qc_sig) * sig_tot) {
                     qc_ok(m) = 1;
                     lpass += 1;
                 } else {
@@ -444,6 +538,14 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
             "letkf.forward_obs", n_obs,
             KOKKOS_LAMBDA(int m, int& lpass) {
                 Observation ob = obs_dev(m);
+                if (static_cast<ObsType>(ob.type) == ObsType::Psfc) {
+                    const double h_m = eval_obs_topo_m(ob, gcfg, z_w);
+                    if (!Kokkos::isfinite(ob.value) || ob.value < Real(50000.0) || ob.value > Real(110000.0) ||
+                        Kokkos::abs(static_cast<double>(ob.z_m) - h_m) > psfc_max_dz) {
+                        qc_ok(m) = 0;
+                        return;
+                    }
+                }
                 SolverReal vals[MAX_ENS];
                 SolverReal mean = SolverReal(0.0);
                 for (int e = 0; e < ne; ++e) {
@@ -468,7 +570,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                 // Gross-error QC check against total innovation variance (sigma_o^2 + sigma_b^2)
                 SolverReal sig_o = Kokkos::max(SolverReal(1.0e-6), static_cast<SolverReal>(ob.error_std));
                 SolverReal sig_tot = Kokkos::sqrt(sig_o * sig_o + var_b);
-                if (Kokkos::abs(d) <= static_cast<SolverReal>(qc_sig) * sig_tot) {
+                if (Kokkos::isfinite(d) && Kokkos::abs(d) <= static_cast<SolverReal>(qc_sig) * sig_tot) {
                     qc_ok(m) = 1;
                     lpass += 1;
                 } else {
@@ -487,9 +589,10 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     //       rho_desr = ( <d^2 / sigma_o^2> - 1 ) / <sigma_b^2 / sigma_o^2>
     double sum_d2 = 0.0, sum_sp = 0.0, sum_d2_norm = 0.0, sum_b2_norm = 0.0;
     int cnt_desr = 0;
+    int n_psfc_passed = 0;
     Kokkos::parallel_reduce(
         "letkf.desroziers_prior", n_obs,
-        KOKKOS_LAMBDA(int m, double& ld2, double& lsp, double& ld2n, double& lb2n, int& lc) {
+        KOKKOS_LAMBDA(int m, double& ld2, double& lsp, double& ld2n, double& lb2n, int& lc, int& lpsfc) {
             if (qc_ok(m) == 0) return;
             double d = static_cast<double>(innov(m));
             double vb = 0.0;
@@ -498,15 +601,18 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                 vb += p * p;
             }
             vb /= static_cast<double>(ne - 1);
-            double sig_o = Kokkos::max(1.0e-6, static_cast<double>(obs_dev(m).error_std));
+            const Observation ob_m = obs_dev(m);
+            double sig_o = Kokkos::max(1.0e-6, static_cast<double>(ob_m.error_std));
             double inv_r = 1.0 / (sig_o * sig_o);
             ld2  += d * d;
             lsp  += Kokkos::sqrt(vb);
             ld2n += d * d * inv_r;
             lb2n += vb * inv_r;
             lc   += 1;
+            if (static_cast<ObsType>(ob_m.type) == ObsType::Psfc) lpsfc += 1;
         },
-        sum_d2, sum_sp, sum_d2_norm, sum_b2_norm, cnt_desr);
+        sum_d2, sum_sp, sum_d2_norm, sum_b2_norm, cnt_desr, n_psfc_passed);
+    stats.assimilated_psfc = n_psfc_passed;
 
     if (cnt_desr > 0) {
         stats.prior_rmse        = std::sqrt(sum_d2 / static_cast<double>(cnt_desr));
@@ -534,6 +640,19 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     const SolverReal inv_rh     = SolverReal(1.0 / std::max(1.0, cfg.horiz_loc_m));
     const SolverReal cutoff_h2  = static_cast<SolverReal>(cutoff_h * cutoff_h);
     const SolverReal inv_rz     = SolverReal(1.0 / std::max(1.0, cfg.vert_loc_m));
+    const bool adaptive_loc     = cfg.adaptive_obs_loc;
+    const double rad_rh         = std::max(1.0, cfg.radar_horiz_loc_m);
+    const SolverReal rad_inv_rh = SolverReal(1.0 / rad_rh);
+    const SolverReal rad_cut2   = static_cast<SolverReal>(4.0 * rad_rh * rad_rh);
+    const SolverReal rad_inv_rz = SolverReal(1.0 / std::max(1.0, cfg.radar_vert_loc_m));
+    const double sfc_rh         = std::max(1.0, cfg.sfc_horiz_loc_m);
+    const SolverReal sfc_inv_rh = SolverReal(1.0 / sfc_rh);
+    const SolverReal sfc_cut2   = static_cast<SolverReal>(4.0 * sfc_rh * sfc_rh);
+    const SolverReal sfc_inv_rz = SolverReal(1.0 / std::max(1.0, cfg.sfc_vert_loc_m));
+    const double ua_rh          = std::max(1.0, cfg.ua_horiz_loc_m);
+    const SolverReal ua_inv_rh  = SolverReal(1.0 / ua_rh);
+    const SolverReal ua_cut2    = static_cast<SolverReal>(4.0 * ua_rh * ua_rh);
+    const SolverReal ua_inv_rz  = SolverReal(1.0 / std::max(1.0, cfg.ua_vert_loc_m));
     const SolverReal inv_tile_s = static_cast<SolverReal>(inv_tile);
     const SolverReal diag_reg   = static_cast<SolverReal>((ne - 1.0) / applied_rho);
     const SolverReal rtps_a     = static_cast<SolverReal>(std::max(0.0, std::min(1.0, cfg.rtps_alpha)));
@@ -541,6 +660,8 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     const bool has_y      = (ny > 1);
     const bool upd_hydro  = cfg.assimilate_hydrometeors;
     const bool upd_w      = cfg.assimilate_w;
+    const bool open_bc_x  = (gcfg.bc_x != BoundaryType::Periodic);
+    const bool open_bc_y  = (gcfg.bc_y != BoundaryType::Periodic);
 
     const int64_t n_pts = static_cast<int64_t>(nz) * ny * nx;
     const int64_t nx64 = nx;
@@ -553,7 +674,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     const int team_size = 1;
 #endif
     const size_t shmem_bytes = 2 * ScratchView2D::shmem_size(ne, ne) +
-                               5 * ScratchView1D::shmem_size(ne);
+                               5 * ScratchView1D::shmem_size(ne) + 512u;
     const int scratch_lvl = (shmem_bytes <= 44000) ? 0 : 1;
 
     const int sxy = std::max(1, cfg.weight_stride_xy);
@@ -622,23 +743,33 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                         for (int m = m_beg; m < m_end; ++m) {
                             if (qc_ok(m) == 0) continue;
                             Observation ob = obs_dev(m);
+                            const auto obt = static_cast<ObsType>(ob.type);
+                            const ObsLocRadii loc = get_obs_loc_radii(
+                                obt, adaptive_loc,
+                                inv_rh, cutoff_h2, inv_rz,
+                                rad_inv_rh, rad_cut2, rad_inv_rz,
+                                sfc_inv_rh, sfc_cut2, sfc_inv_rz,
+                                ua_inv_rh, ua_cut2, ua_inv_rz);
                             SolverReal dx_o = gx - static_cast<SolverReal>(ob.x_m);
                             SolverReal dy_o = has_y ? (gy - static_cast<SolverReal>(ob.y_m)) : SolverReal(0.0);
                             SolverReal dh2 = dx_o * dx_o + dy_o * dy_o;
-                            if (dh2 >= cutoff_h2) continue;
-                            const auto obt = static_cast<ObsType>(ob.type);
+                            if (dh2 >= loc.cutoff_h2) continue;
                             const bool is_ua_msl = (obt == ObsType::Theta3D || obt == ObsType::Qv3D ||
                                                     obt == ObsType::U3D || obt == ObsType::V3D ||
-                                                    obt == ObsType::T3D || obt == ObsType::RadarDBZ);
-                            SolverReal gz_cmp = is_ua_msl ? gz_msl : gz_agl;
-                            SolverReal rz = Kokkos::abs(gz_cmp - static_cast<SolverReal>(ob.z_m)) * inv_rz;
+                                                    obt == ObsType::W3D || obt == ObsType::T3D ||
+                                                    obt == ObsType::RadarDBZ);
+                            SolverReal dz_o = (obt == ObsType::Psfc)
+                                                  ? Kokkos::max(SolverReal(0.0), gz_agl)
+                                                  : Kokkos::abs((is_ua_msl ? gz_msl : gz_agl) -
+                                                                static_cast<SolverReal>(ob.z_m));
+                            SolverReal rz = dz_o * loc.inv_rz;
                             if (rz >= SolverReal(2.0)) continue;
 
-                            SolverReal w_loc = gaspari_cohn(Kokkos::sqrt(dh2) * inv_rh) * gaspari_cohn(rz);
+                            SolverReal w_loc = gaspari_cohn(Kokkos::sqrt(dh2) * loc.inv_rh) * gaspari_cohn(rz);
                             const SolverReal ob_z_agl = static_cast<SolverReal>(ob.z_m) - (gz_msl - gz_agl);
                             const bool mask_pbl_cross =
                                 (ob.type <= 3) ||
-                                (is_ua_msl && obt != ObsType::RadarDBZ &&
+                                (is_ua_msl && obt != ObsType::RadarDBZ && obt != ObsType::W3D &&
                                  gz_agl < SolverReal(800.0) && ob_z_agl < SolverReal(1000.0));
                             if (mask_aware && mask_pbl_cross) {
                                 if (Kokkos::abs(g_land - static_cast<SolverReal>(ob.land_mask)) > SolverReal(0.5)) {
@@ -708,7 +839,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
             });
 
         // Fine-grid weight interpolation & ensemble update (100% coalesced across i, zero eigensolves!)
-        const size_t f_shmem = ScratchView2D::shmem_size(ne, ne) + 3 * ScratchView1D::shmem_size(ne);
+        const size_t f_shmem = ScratchView2D::shmem_size(ne, ne) + 3 * ScratchView1D::shmem_size(ne) + 512u;
         const int f_lvl = (f_shmem <= 44000) ? 0 : 1;
         TeamPolicy64 f_policy(n_pts, team_size);
         f_policy.set_scratch_size(f_lvl, Kokkos::PerTeam(f_shmem));
@@ -813,12 +944,12 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                 });
                 team.team_barrier();
 
-                auto update_var = [&](const View4D<Real>& f, bool clamp_nonneg) {
+                auto update_var_at = [&](const View4D<Real>& f, int jj, int ii, bool clamp_nonneg) {
                     SolverReal mean_b = SolverReal(0.0);
                     Kokkos::parallel_reduce(
                         Kokkos::TeamThreadRange(team, ne),
                         [&](int e, SolverReal& lsum) {
-                            SolverReal ve = static_cast<SolverReal>(f(e, k, j, i));
+                            SolverReal ve = static_cast<SolverReal>(f(e, k, jj, ii));
                             tmp1(e) = ve;
                             lsum += ve;
                         },
@@ -856,16 +987,23 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                     Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ne), [&](int e) {
                         SolverReal val = mean_a + inf * tmp2(e);
                         if (clamp_nonneg && val < SolverReal(0.0)) val = SolverReal(0.0);
-                        f(e, k, j, i) = static_cast<Real>(val);
+                        f(e, k, jj, ii) = static_cast<Real>(val);
                     });
                     team.team_barrier();
+                };
+                auto update_var = [&](const View4D<Real>& f, bool clamp_nonneg) {
+                    update_var_at(f, j, i, clamp_nonneg);
                 };
 
                 update_var(thp, false);
                 update_var(pip, false);
                 update_var(qv, true);
                 update_var(u, false);
-                if (has_y) update_var(v, false);
+                if (open_bc_x && i_loc == nx - 1) update_var_at(u, j, i + 1, false);
+                if (has_y) {
+                    update_var(v, false);
+                    if (open_bc_y && j_loc == ny - 1) update_var_at(v, j + 1, i, false);
+                }
                 if (upd_w && k > 0) update_var(w, false);
                 if (upd_hydro) {
                     update_var(qr, true);
@@ -982,26 +1120,35 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                     for (int m = m_beg; m < m_end; ++m) {
                         if (qc_ok(m) == 0) continue;
                         Observation ob = obs_dev(m);
+                        const auto obt = static_cast<ObsType>(ob.type);
+                        const ObsLocRadii loc = get_obs_loc_radii(
+                            obt, adaptive_loc,
+                            inv_rh, cutoff_h2, inv_rz,
+                            rad_inv_rh, rad_cut2, rad_inv_rz,
+                            sfc_inv_rh, sfc_cut2, sfc_inv_rz,
+                            ua_inv_rh, ua_cut2, ua_inv_rz);
                         SolverReal dx_o = gx - static_cast<SolverReal>(ob.x_m);
                         SolverReal dy_o = has_y ? (gy - static_cast<SolverReal>(ob.y_m)) : SolverReal(0.0);
                         SolverReal dh2 = dx_o * dx_o + dy_o * dy_o;
-                        if (dh2 >= cutoff_h2) continue;
+                        if (dh2 >= loc.cutoff_h2) continue;
 
-                        const auto obt = static_cast<ObsType>(ob.type);
                         const bool is_ua_msl = (obt == ObsType::Theta3D || obt == ObsType::Qv3D ||
                                                 obt == ObsType::U3D || obt == ObsType::V3D ||
-                                                obt == ObsType::T3D || obt == ObsType::RadarDBZ);
-                        SolverReal gz_cmp = is_ua_msl ? gz_msl : gz_agl;
-                        SolverReal dz_o = Kokkos::abs(gz_cmp - static_cast<SolverReal>(ob.z_m));
-                        SolverReal rz = dz_o * inv_rz;
+                                                obt == ObsType::W3D || obt == ObsType::T3D ||
+                                                obt == ObsType::RadarDBZ);
+                        SolverReal dz_o = (obt == ObsType::Psfc)
+                                              ? Kokkos::max(SolverReal(0.0), gz_agl)
+                                              : Kokkos::abs((is_ua_msl ? gz_msl : gz_agl) -
+                                                            static_cast<SolverReal>(ob.z_m));
+                        SolverReal rz = dz_o * loc.inv_rz;
                         if (rz >= SolverReal(2.0)) continue;
 
-                        SolverReal rh = Kokkos::sqrt(dh2) * inv_rh;
+                        SolverReal rh = Kokkos::sqrt(dh2) * loc.inv_rh;
                         SolverReal w_loc = gaspari_cohn(rh) * gaspari_cohn(rz);
                         const SolverReal ob_z_agl = static_cast<SolverReal>(ob.z_m) - (gz_msl - gz_agl);
                         const bool mask_pbl_cross =
                             (ob.type <= 3) ||
-                            (is_ua_msl && obt != ObsType::RadarDBZ &&
+                            (is_ua_msl && obt != ObsType::RadarDBZ && obt != ObsType::W3D &&
                              gz_agl < SolverReal(800.0) && ob_z_agl < SolverReal(1000.0));
                         if (mask_aware && mask_pbl_cross) {
                             SolverReal diff_mask = Kokkos::abs(g_land - static_cast<SolverReal>(ob.land_mask));
@@ -1075,13 +1222,13 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
             });
             team.team_barrier();
 
-            // Helper lambda to update any 4D scalar view in-place at (k, j, i) with RTPS spread preservation
-            auto update_var = [&](const View4D<Real>& f, bool clamp_nonneg) {
+            // Helper lambda to update any 4D scalar view in-place at (k, jj, ii) with RTPS spread preservation
+            auto update_var_at = [&](const View4D<Real>& f, int jj, int ii, bool clamp_nonneg) {
                 SolverReal mean_b = SolverReal(0.0);
                 Kokkos::parallel_reduce(
                     Kokkos::TeamThreadRange(team, ne),
                     [&](int e, SolverReal& lsum) {
-                        SolverReal ve = static_cast<SolverReal>(f(e, k, j, i));
+                        SolverReal ve = static_cast<SolverReal>(f(e, k, jj, ii));
                         tmp1(e) = ve;
                         lsum += ve;
                     },
@@ -1122,16 +1269,23 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ne), [&](int e) {
                     SolverReal val = mean_a + inf * tmp2(e);
                     if (clamp_nonneg && val < SolverReal(0.0)) val = SolverReal(0.0);
-                    f(e, k, j, i) = static_cast<Real>(val);
+                    f(e, k, jj, ii) = static_cast<Real>(val);
                 });
                 team.team_barrier();
+            };
+            auto update_var = [&](const View4D<Real>& f, bool clamp_nonneg) {
+                update_var_at(f, j, i, clamp_nonneg);
             };
 
             update_var(thp, false);
             update_var(pip, false);
             update_var(qv, true);
             update_var(u, false);
-            if (has_y) update_var(v, false);
+            if (open_bc_x && i_loc == nx - 1) update_var_at(u, j, i + 1, false);
+            if (has_y) {
+                update_var(v, false);
+                if (open_bc_y && j_loc == ny - 1) update_var_at(v, j + 1, i, false);
+            }
             if (upd_w && k > 0) update_var(w, false);
             if (upd_hydro) {
                 update_var(qr, true);
@@ -1196,9 +1350,10 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
         });
     }  // end exact vs coarse-grid LETKF
 
-    // 4. Discrete Hydrostatic Rebalance on pi_p
+    // 4. Discrete Hydrostatic Rebalance on pi_p (anchor at k=0 when Psfc obs were assimilated
+    //    so barotropic surface-pressure increments survive rebalancing intact)
     if (cfg.hydrostatic_rebalance) {
-        hydrostatic_rebalance(grid, ref, state);
+        hydrostatic_rebalance(grid, ref, state, /*anchor_surface=*/(n_psfc_passed > 0));
     }
 
     bc::fill_dynamics_halos(state, grid.cfg);
@@ -1317,7 +1472,8 @@ LETKFStats assimilate_4d_letkf(const Grid& grid, const ReferenceState& ref,
                                  &traj.yb_vals, &traj.recorded, state);
 }
 
-void hydrostatic_rebalance(const Grid& grid, const ReferenceState& ref, State& state) {
+void hydrostatic_rebalance(const Grid& grid, const ReferenceState& ref, State& state,
+                           bool anchor_surface) {
     const int ne = grid.cfg.n_ens;
     const int nz = grid.cfg.nz;
     const int ny = grid.cfg.ny;
@@ -1357,11 +1513,14 @@ void hydrostatic_rebalance(const Grid& grid, const ReferenceState& ref, State& s
                 pi_hyd[k] = pi_hyd[k - 1] + dpi_dz * static_cast<SolverReal>(dz_w(k, j, i));
             }
 
-            // Prefer top-down anchoring to model-top pitop_old (zero free-tropospheric pressure
-            // domes for PBL thermal increments, matching gale_da.cpp); fall back to pi0_old only
-            // when a legacy init file populated surface p_sfc with pitop_old == 0.
+            // When Psfc observations were assimilated (anchor_surface == true), preserve the
+            // surface-pressure anchor pi0_old so barotropic Psfc increments survive rebalancing.
+            // Otherwise prefer top-down anchoring to pitop_old (zero free-tropospheric pressure
+            // domes for PBL thermal increments), falling back to pi0_old when pitop_old == 0.
             SolverReal shift = SolverReal(0.0);
-            if (Kokkos::abs(pitop_old) > SolverReal(1.0e-8)) {
+            if (anchor_surface) {
+                shift = pi0_old - pi_hyd[0];
+            } else if (Kokkos::abs(pitop_old) > SolverReal(1.0e-8)) {
                 shift = pitop_old - pi_hyd[nz - 1];
             } else if (Kokkos::abs(pi0_old) > SolverReal(1.0e-8)) {
                 shift = pi0_old - pi_hyd[0];

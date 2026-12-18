@@ -20,6 +20,7 @@
 #include <numeric>
 #include <sstream>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
@@ -72,6 +73,7 @@ bool parse_obs_type(const std::string& tok, int& out_type) {
     if (t == "radardbz" || t == "dbz" || t == "8") { out_type = static_cast<int>(da::ObsType::RadarDBZ); return true; }
     if (t == "w3d" || t == "9")      { out_type = static_cast<int>(da::ObsType::W3D); return true; }
     if (t == "t3d" || t == "temp3d" || t == "10") { out_type = static_cast<int>(da::ObsType::T3D); return true; }
+    if (t == "psfc" || t == "p_sfc" || t == "ps" || t == "11") { out_type = static_cast<int>(da::ObsType::Psfc); return true; }
     return false;
 }
 
@@ -1781,7 +1783,9 @@ bool load_obs_csv(const std::string& path,
             da::Observation ob;
             ob.x_m = static_cast<Real>(x_m);
             ob.y_m = static_cast<Real>(y_m);
-            ob.z_m = static_cast<Real>(std::max(0.0, z_m));
+            ob.z_m = static_cast<Real>(
+                (otype == static_cast<int>(da::ObsType::Psfc)) ? std::max(-500.0, z_m)
+                                                               : std::max(0.0, z_m));
             ob.value = static_cast<Real>(val);
             ob.error_std = static_cast<Real>(std::max(1.0e-5, err));
             ob.land_mask = static_cast<Real>(std::max(0.0, std::min(1.0, lmk)));
@@ -1795,22 +1799,31 @@ bool load_obs_csv(const std::string& path,
         }
     }
 
-    // Rotate paired Earth-relative (U10m, V10m) and (U3D, V3D) observations onto LCC grid axes
+    // Rotate paired Earth-relative (U10m, V10m) and (U3D, V3D) observations onto LCC grid axes in O(N)
     int unpaired_wind_skipped = 0;
     const int u10_t = static_cast<int>(da::ObsType::U10m);
     const int v10_t = static_cast<int>(da::ObsType::V10m);
     const int u3d_t = static_cast<int>(da::ObsType::U3D);
     const int v3d_t = static_cast<int>(da::ObsType::V3D);
     if (grid.cfg.enable_map_factors) {
+        std::unordered_map<std::string, std::vector<size_t>> v_index;
+        v_index.reserve(parsed.size() / 2 + 16);
+        for (size_t b = 0; b < parsed.size(); ++b) {
+            const int tb = parsed[b].ob.type;
+            if (tb == v10_t || tb == v3d_t) {
+                v_index[parsed[b].station].push_back(b);
+            }
+        }
         for (size_t a = 0; a < parsed.size(); ++a) {
             if (parsed[a].rotated) continue;
-            int ta = parsed[a].ob.type;
+            const int ta = parsed[a].ob.type;
             if (ta != u10_t && ta != u3d_t) continue;
-            int match_t = (ta == u10_t) ? v10_t : v3d_t;
-            for (size_t b = 0; b < parsed.size(); ++b) {
+            const int match_t = (ta == u10_t) ? v10_t : v3d_t;
+            auto it = v_index.find(parsed[a].station);
+            if (it == v_index.end()) continue;
+            for (size_t b : it->second) {
                 if (b == a || parsed[b].rotated || parsed[b].ob.type != match_t) continue;
-                if (parsed[b].station == parsed[a].station &&
-                    std::abs(parsed[b].ob.z_m - parsed[a].ob.z_m) < 1.0e-2f &&
+                if (std::abs(parsed[b].ob.z_m - parsed[a].ob.z_m) < 1.0e-2f &&
                     std::abs(parsed[b].ob.time_s - parsed[a].ob.time_s) < 1.0e-2f) {
                     Real ug = Real(0.0), vg = Real(0.0);
                     grid.proj.earth_to_grid_wind(parsed[a].ob.value, parsed[b].ob.value, parsed[a].lon, ug, vg);
@@ -2267,16 +2280,20 @@ void oi_sfc_apply_scalars_and_hydrostatic_gpu(const Grid& grid, const ReferenceS
             }
             const int gj = j + ng;
             const int gi = i + ng;
-            const bool is_land = (lm(gj, gi) > Real(0.5));
+            const Real f_land = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), lm(gj, gi)));
+            const bool has_land_tile = (f_land > Real(0.01));
             for (int e = 0; e < ne; ++e) {
                 if (dT != 0.0f) {
                     t2m(e, gj, gi) += static_cast<Real>(dT);
-                    if (is_land) {
-                        const Real t_cap = (snow(e, gj, gi) > Real(5.0)) ? Real(phys::T0) : Real(340.0);
+                    if (has_land_tile) {
+                        const Real t_soil_cap = (snow(e, gj, gi) > Real(5.0)) ? Real(phys::T0) : Real(340.0);
+                        const Real t_skin_cap = (f_land > Real(0.99)) ? t_soil_cap : Real(340.0);
+                        // Scale composite tskin by f_land so surface_column.hpp's 1/f_land inversion
+                        // recovers exact +0.8*dT on the land sub-tile without coastal amplification
                         tskin(e, gj, gi) = Kokkos::max(
-                            Real(200.0), Kokkos::min(t_cap, tskin(e, gj, gi) + static_cast<Real>(0.8f * dT)));
+                            Real(200.0), Kokkos::min(t_skin_cap, tskin(e, gj, gi) + f_land * static_cast<Real>(0.8f * dT)));
                         tsoil(e, 0, gj, gi) = Kokkos::max(
-                            Real(200.0), Kokkos::min(t_cap, tsoil(e, 0, gj, gi) + static_cast<Real>(0.8f * dT)));
+                            Real(200.0), Kokkos::min(t_soil_cap, tsoil(e, 0, gj, gi) + static_cast<Real>(0.8f * dT)));
                     }
                 }
                 if (dQ != 0.0f) {
@@ -2609,6 +2626,43 @@ void oi_ua_apply_uv_gpu(const Grid& grid, bool has_ua_u, bool has_ua_v,
     }
 }
 
+void oi_ua_compute_residual_gpu(int n_ua, const Grid& grid,
+                                int ntx, int nty, int tcx, int tcy,
+                                float r_cut2, float dz_cut,
+                                float inv_lh2, float inv_lz2,
+                                float z_sponge_cap, float weight_ua,
+                                const View1D<int>& d_off,
+                                const View1D<UaItemOI>& d_items,
+                                const View1D<UaItemOI>& d_res_out) {
+    const int nz = grid.cfg.nz;
+    const int ng = grid.cfg.ng;
+    const float dx_f = static_cast<float>(grid.cfg.dx);
+    const float dy_f = static_cast<float>(grid.cfg.dy);
+    auto z_s = grid.z_s;
+
+    Kokkos::parallel_for(
+        "oi.ua_residual",
+        Kokkos::RangePolicy<ExecSpace>(0, n_ua),
+        KOKKOS_LAMBDA(int m) {
+            UaItemOI it = d_items(m);
+            const int gj = it.j0 + ng;
+            const int gi = it.i0 + ng;
+            int best_k = 0;
+            float best_dz = 1.0e9f;
+            for (int k = 0; k < nz; ++k) {
+                const float dz = Kokkos::abs(static_cast<float>(z_s(k, gj, gi)) - it.z_msl);
+                if (dz < best_dz) { best_dz = dz; best_k = k; }
+            }
+            const float max_inc = (it.vidx == 0) ? 8.0f : ((it.vidx == 1) ? 0.003f : 10.0f);
+            const float inc1 = oi_gather_ua_cell(
+                it.vidx, best_k, it.j0, it.i0, ng, ntx, nty, tcx, tcy, dx_f, dy_f,
+                r_cut2, dz_cut, inv_lh2, inv_lz2, z_sponge_cap, weight_ua, max_inc,
+                z_s, d_off, d_items);
+            it.innov -= inc1;
+            d_res_out(m) = it;
+        });
+}
+
 template <typename ItemT>
 void build_oi_tile_csr(const std::vector<ItemT>& items,
                        int ntx, int nty, int tcx, int tcy,
@@ -2660,12 +2714,14 @@ int apply_surface_obs_oi(const Grid& grid,
     const double dx = grid.cfg.dx;
     const double dy = grid.cfg.dy;
 
-    constexpr double kWeight      = 0.65;
     constexpr double kLhSfcPass1  = 80000.0;   // H4 Pass 1: 80 km synoptic Barnes radius
     constexpr double kWgtSfcPass1 = 0.45;
     constexpr double kLhSfcPass2  = 20000.0;   // H4 Pass 2: 20 km mesoscale residual Barnes radius
     constexpr double kWgtSfcPass2 = 0.364;     // Single-station gain 1-(1-0.45)*(1-0.364)=0.6502
-    constexpr double kLhUa        = 120000.0;  // 120 km horizontal radius for AMDAR/RAOB
+    constexpr double kLhUaPass1   = 240000.0;  // 240 km synoptic Pass 1 bridging 300 km RAOB spacing
+    constexpr double kWgtUaPass1  = 0.45;
+    constexpr double kLhUaPass2   = 100000.0;  // 100 km mesoscale residual Pass 2 (combined gain 0.6502)
+    constexpr double kWgtUaPass2  = 0.364;
     constexpr double kDhScale     = 400.0;     // 400 m elevation-barrier penalty scale
     constexpr double kZuaScale    = 1500.0;    // 1500 m vertical correlation for AMDAR/RAOB
 
@@ -2779,31 +2835,70 @@ int apply_surface_obs_oi(const Grid& grid,
         oi_sfc_apply_uv_gpu(grid, ref, d_inc, state);
     }
 
-    // 3. GPU Spatial-Tiled Upper-Air / AMDAR Barnes/OI + Top-Down Hydrostatic Rebalance
+    // 3. GPU 2-Pass Spatial-Tiled Upper-Air / AMDAR Barnes/OI (240 km synoptic -> 100 km residual)
+    //    + Top-Down Hydrostatic Rebalance
     if (!ua_items.empty()) {
-        const float inv_lh2 = static_cast<float>(1.0 / (kLhUa * kLhUa));
         const float inv_lz2 = static_cast<float>(1.0 / (kZuaScale * kZuaScale));
-        const float r_cut   = static_cast<float>(2.5 * kLhUa);
         const float dz_cut  = 2.5f * static_cast<float>(kZuaScale);
-        const int tcx = std::max(1, static_cast<int>(std::ceil(r_cut / dx)));
-        const int tcy = std::max(1, static_cast<int>(std::ceil(r_cut / dy)));
-        const int ntx = (nx + tcx - 1) / tcx;
-        const int nty = (ny + tcy - 1) / tcy;
-        View1D<int> d_off;
-        View1D<UaItemOI> d_sorted;
-        build_oi_tile_csr(ua_items, ntx, nty, tcx, tcy, d_off, d_sorted);
+
+        // Pass 1: 240 km synoptic upper-air pass
+        const float inv_lh2_p1 = static_cast<float>(1.0 / (kLhUaPass1 * kLhUaPass1));
+        const float r_cut_p1   = static_cast<float>(2.5 * kLhUaPass1);
+        const int tcx1 = std::max(1, static_cast<int>(std::ceil(r_cut_p1 / dx)));
+        const int tcy1 = std::max(1, static_cast<int>(std::ceil(r_cut_p1 / dy)));
+        const int ntx1 = (nx + tcx1 - 1) / tcx1;
+        const int nty1 = (ny + tcy1 - 1) / tcy1;
+        View1D<int> d_off1;
+        View1D<UaItemOI> d_sorted1;
+        build_oi_tile_csr(ua_items, ntx1, nty1, tcx1, tcy1, d_off1, d_sorted1);
+
+        // Compute Pass-2 residuals from Pass-1 weights before mutating state
+        const int n_ua = static_cast<int>(ua_items.size());
+        View1D<UaItemOI> d_res("oi.ua_res", n_ua);
+        oi_ua_compute_residual_gpu(
+            n_ua, grid, ntx1, nty1, tcx1, tcy1, r_cut_p1 * r_cut_p1, dz_cut,
+            inv_lh2_p1, inv_lz2, z_sponge_cap, static_cast<float>(kWgtUaPass1),
+            d_off1, d_sorted1, d_res);
 
         if (has_ua_scalar) {
             oi_ua_apply_scalars_and_hydrostatic_gpu(
-                grid, ref, ntx, nty, tcx, tcy, r_cut * r_cut, dz_cut,
-                inv_lh2, inv_lz2, z_sponge_cap, static_cast<float>(kWeight),
-                d_off, d_sorted, state);
+                grid, ref, ntx1, nty1, tcx1, tcy1, r_cut_p1 * r_cut_p1, dz_cut,
+                inv_lh2_p1, inv_lz2, z_sponge_cap, static_cast<float>(kWgtUaPass1),
+                d_off1, d_sorted1, state);
         }
         if (has_ua_u || has_ua_v) {
             oi_ua_apply_uv_gpu(
-                grid, has_ua_u, has_ua_v, ntx, nty, tcx, tcy, r_cut * r_cut, dz_cut,
-                inv_lh2, inv_lz2, z_sponge_cap, static_cast<float>(kWeight),
-                d_off, d_sorted, state);
+                grid, has_ua_u, has_ua_v, ntx1, nty1, tcx1, tcy1, r_cut_p1 * r_cut_p1, dz_cut,
+                inv_lh2_p1, inv_lz2, z_sponge_cap, static_cast<float>(kWgtUaPass1),
+                d_off1, d_sorted1, state);
+        }
+
+        // Pass 2: 100 km mesoscale residual pass (combined single-station gain = 0.6502)
+        auto h_res = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, d_res);
+        std::vector<UaItemOI> ua_res_items(static_cast<size_t>(n_ua));
+        for (int m = 0; m < n_ua; ++m) ua_res_items[static_cast<size_t>(m)] = h_res(m);
+
+        const float inv_lh2_p2 = static_cast<float>(1.0 / (kLhUaPass2 * kLhUaPass2));
+        const float r_cut_p2   = static_cast<float>(2.5 * kLhUaPass2);
+        const int tcx2 = std::max(1, static_cast<int>(std::ceil(r_cut_p2 / dx)));
+        const int tcy2 = std::max(1, static_cast<int>(std::ceil(r_cut_p2 / dy)));
+        const int ntx2 = (nx + tcx2 - 1) / tcx2;
+        const int nty2 = (ny + tcy2 - 1) / tcy2;
+        View1D<int> d_off2;
+        View1D<UaItemOI> d_sorted2;
+        build_oi_tile_csr(ua_res_items, ntx2, nty2, tcx2, tcy2, d_off2, d_sorted2);
+
+        if (has_ua_scalar) {
+            oi_ua_apply_scalars_and_hydrostatic_gpu(
+                grid, ref, ntx2, nty2, tcx2, tcy2, r_cut_p2 * r_cut_p2, dz_cut,
+                inv_lh2_p2, inv_lz2, z_sponge_cap, static_cast<float>(kWgtUaPass2),
+                d_off2, d_sorted2, state);
+        }
+        if (has_ua_u || has_ua_v) {
+            oi_ua_apply_uv_gpu(
+                grid, has_ua_u, has_ua_v, ntx2, nty2, tcx2, tcy2, r_cut_p2 * r_cut_p2, dz_cut,
+                inv_lh2_p2, inv_lz2, z_sponge_cap, static_cast<float>(kWgtUaPass2),
+                d_off2, d_sorted2, state);
         }
     }
 
@@ -4651,18 +4746,20 @@ void lh_iau_apply_kernel_gpu(const Grid& grid,
             const double dth     = Kokkos::min(dth_raw, rem);
             if (dth <= 0.0) return;
 
-            const double dT = dth * pi_tot;
-            thp(e, k, jg, ig)     = static_cast<Real>(static_cast<double>(thp(e, k, jg, ig)) + dth);
+            const Real thp_new_r  = static_cast<Real>(static_cast<double>(thp(e, k, jg, ig)) + dth);
+            thp(e, k, jg, ig)     = thp_new_r;
             d_cum_dth(e, k, j, i) = static_cast<float>(cum + dth);
 
-            // Companion RH-preserving qv update (strictly non-increasing RH, <= max_rh_cap * qsat_new)
+            // Companion RH-preserving qv update evaluated at stored FP32 thp_new_r (zero 60-step FP32 RH creep)
+            const double T_new_stored =
+                (static_cast<double>(thb(k, jg, ig)) + static_cast<double>(thp_new_r)) * pi_tot;
             const double p_pa = double(phys::p0) *
                                 Kokkos::pow(pi_tot, double(phys::cp) / double(phys::Rd));
             const double qsat_old = calc_qsat_eff_dev(T_old, p_pa);
-            const double qsat_new = calc_qsat_eff_dev(T_old + dT, p_pa);
+            const double qsat_new = calc_qsat_eff_dev(T_new_stored, p_pa);
             const double qv_old   = Kokkos::max(0.0, static_cast<double>(qv(e, k, jg, ig)));
             if (qsat_old > 1.0e-9 && qsat_new > qsat_old && qv_old > 0.0) {
-                const double qv_cap = max_rh_cap_d * qsat_new;
+                const double qv_cap = max_rh_cap_d * qsat_new * (1.0 - 1.0e-6);
                 if (qv_old < qv_cap) {
                     const double qv_iso_rh = qv_old * (qsat_new / qsat_old);
                     const double qv_new    = Kokkos::min(qv_cap, qv_iso_rh);

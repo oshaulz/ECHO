@@ -341,7 +341,7 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
         const int64_t n_teams_u = static_cast<int64_t>(ne) * nz * ny * ntx_u;
         Kokkos::TeamPolicy<ExecSpace, Kokkos::IndexType<int64_t>> pol_u(n_teams_u, WENO_TEAM_SIZE);
         if constexpr (USE_SHMEM_WENO) {
-            size_t shm = WenoScratch1D::shmem_size(TILE_X + 6) + WenoScratch1D::shmem_size(TILE_X + 1);
+            size_t shm = WenoScratch1D::shmem_size(TILE_X + 6) + WenoScratch1D::shmem_size(TILE_X + 1) + 512u;
             pol_u.set_scratch_size(0, Kokkos::PerTeam(shm));
         }
 
@@ -357,7 +357,7 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
                 const int e  = static_cast<int>(r2 / nz);
 
                 const int i_beg = ng + tx * TILE_X;
-                const int len   = Kokkos::min(TILE_X, ng + static_cast<int>(n_iu) - i_beg);
+                const int len   = Kokkos::min(int(TILE_X), ng + static_cast<int>(n_iu) - i_beg);
 
                 auto eval_yz_cor = [&](int i, Real uc, Real adv_x) {
                     Real mf = Real(0.5) * (msf(j, i - 1) + msf(j, i));
@@ -445,7 +445,7 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
         const int n_teams_v = ne * nz * n_jv * ntx_v;
         WenoTeamPolicy pol_v(n_teams_v, WENO_TEAM_SIZE);
         if constexpr (USE_SHMEM_WENO) {
-            size_t shm = WenoScratch1D::shmem_size(TILE_X + 6) + WenoScratch1D::shmem_size(TILE_X + 1);
+            size_t shm = WenoScratch1D::shmem_size(TILE_X + 6) + WenoScratch1D::shmem_size(TILE_X + 1) + 512u;
             pol_v.set_scratch_size(0, Kokkos::PerTeam(shm));
         }
 
@@ -461,7 +461,7 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
                 const int e  = r2 / nz;
 
                 const int i_beg = ng + tx * TILE_X;
-                const int len   = Kokkos::min(TILE_X, ng + nx - i_beg);
+                const int len   = Kokkos::min(int(TILE_X), ng + nx - i_beg);
 
                 auto eval_yz_cor = [&](int i, Real vc, Real adv_x) {
                     Real mf = Real(0.5) * (msf(j - 1, i) + msf(j, i));
@@ -546,7 +546,7 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
         const int n_teams_w = ne * n_kw * ny * ntx_w;
         WenoTeamPolicy pol_w(n_teams_w, WENO_TEAM_SIZE);
         if constexpr (USE_SHMEM_WENO) {
-            size_t shm = WenoScratch1D::shmem_size(TILE_X + 6) + WenoScratch1D::shmem_size(TILE_X + 1);
+            size_t shm = WenoScratch1D::shmem_size(TILE_X + 6) + WenoScratch1D::shmem_size(TILE_X + 1) + 512u;
             pol_w.set_scratch_size(0, Kokkos::PerTeam(shm));
         }
 
@@ -562,7 +562,7 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
                 const int e  = r2 / n_kw;
 
                 const int i_beg = ng + tx * TILE_X;
-                const int len   = Kokkos::min(TILE_X, ng + nx - i_beg);
+                const int len   = Kokkos::min(int(TILE_X), ng + nx - i_beg);
 
                 auto eval_yz_buoy = [&](int i, Real wc, Real adv_x) {
                     Real mf = msf(j, i);
@@ -653,7 +653,7 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
         Kokkos::TeamPolicy<ExecSpace, Kokkos::IndexType<int64_t>> pol_s(n_teams_s, WENO_TEAM_SIZE);
         if constexpr (USE_SHMEM_WENO) {
             size_t shm = 3 * WenoScratch1D::shmem_size(TILE_X + 6) +
-                         3 * WenoScratch1D::shmem_size(TILE_X + 1);
+                         3 * WenoScratch1D::shmem_size(TILE_X + 1) + 512u;
             pol_s.set_scratch_size(0, Kokkos::PerTeam(shm));
         }
 
@@ -669,7 +669,7 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
                 const int e  = static_cast<int>(r2 / nz);
 
                 const int i_beg = ng + tx * TILE_X;
-                const int len   = Kokkos::min(TILE_X, ng + nx - i_beg);
+                const int len   = Kokkos::min(int(TILE_X), ng + nx - i_beg);
 
                 auto finish_yz = [&](int i, Real tc, Real pc, Real qc_v, Real tx_a, Real px_a, Real qx_a) {
                     Real mf = msf(j, i);

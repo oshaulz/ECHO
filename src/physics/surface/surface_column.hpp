@@ -224,11 +224,14 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
     Real sw_net_v = Kokkos::isfinite(raw_swn) ? raw_swn : Real(0.0);
     Real r_net_cached = sw_net_v + (Kokkos::isfinite(raw_lwn) ? raw_lwn : Real(0.0));
 
-    // 1. Open Water Tile (Great Lakes / Ocean SST with Charnock + COARE 3.5 scalar roughness cap)
+    // 1. Open Water Tile (Great Lakes / Ocean SST with Charnock + COARE 3.5 / Donelan drag & scalar caps)
     if (f_wat > Real(1.0e-4)) {
         Real us_prev = Kokkos::max(Real(0.05), col.ustar());
-        Real z0_w = Kokkos::max(Real(1.5e-4),
-                                Real(0.11) * nu_air / us_prev + Real(0.018) * us_prev * us_prev / g_r);
+        // Cap ocean momentum roughness at 2.85e-3 m (Donelan 2004 / COARE 3.5 / WRF isftcflx=1 / IFS):
+        // leaves U1 <= 20 m/s bit-identical while preventing 2x Cd runaway in hurricanes/bomb cyclones!
+        Real z0_w = Kokkos::min(Real(2.85e-3),
+                                Kokkos::max(Real(1.5e-4),
+                                            Real(0.11) * nu_air / us_prev + Real(0.018) * us_prev * us_prev / g_r));
         Real rr_w = Kokkos::max(Real(1.0e-3), z0_w * us_prev / nu_air);
         // COARE 3.5 scalar roughness z0h capped at 1.1e-4 m (prevents high-wind flux runaway)
         Real z0h_w = Kokkos::max(Real(1.0e-6),
@@ -262,7 +265,8 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             r_net_ice = sw_net_v + em_ice_v * (lw_dn_v - sigma_sb * ti2 * ti2);
         }
         Real c_ice = Real(2.0e5);
-        Real g_cond = Real(6.0) * (t0_r - ts_i);
+        // 1.5 m snow-covered Arctic/Hudson Bay winter sea-ice conductance (~1.5 W m^-2 K^-1, IFS / Noah)
+        Real g_cond = Real(1.5) * (t0_r - ts_i);
         Real ts_i_new = ts_i + dt_r * (r_net_ice - tf.hfx - tf.lhfx + g_cond) / c_ice;
         ts_i_new = Kokkos::max(Real(210.0), Kokkos::min(t0_r, ts_i_new));
         col.t_ice() = ts_i_new;
@@ -518,10 +522,13 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
     constexpr bool has_t2m_ref = requires(SurfaceColumnAccessor& c) { c.t2m() = Real(0.0); };
     constexpr bool has_q2m_ref = requires(SurfaceColumnAccessor& c) { c.q2m() = Real(0.0); };
 
-    const Real z1     = Real(0.5) * col.dz0();
-    const Real u1_v   = col.u1();
-    const Real v1_v   = col.v1();
-    const Real u1_spd = Kokkos::sqrt(u1_v * u1_v + v1_v * v1_v);
+    const Real dz0_safe = Kokkos::max(Real(5.0), col.dz0());
+    const Real z1       = Real(0.5) * dz0_safe;
+    const Real u1_v     = col.u1();
+    const Real v1_v     = col.v1();
+    const Real u1_s     = Kokkos::isfinite(u1_v) ? Kokkos::max(Real(-500.0), Kokkos::min(Real(500.0), u1_v)) : Real(0.0);
+    const Real v1_s     = Kokkos::isfinite(v1_v) ? Kokkos::max(Real(-500.0), Kokkos::min(Real(500.0), v1_v)) : Real(0.0);
+    const Real u1_spd   = Kokkos::sqrt(u1_s * u1_s + v1_s * v1_s);
 
     const Real pi1_v = Kokkos::max(Real(0.2), col.pi1());
     const Real p1    = p0_r * (pi1_v * pi1_v * pi1_v * Kokkos::sqrt(pi1_v));
@@ -542,12 +549,15 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
     Real ts_i_ref = static_cast<Real>(phys::T0);
 
     if (f_wat > Real(1.0e-4)) {
-        const Real z0_w = Kokkos::max(Real(1.5e-4),
-                                      Real(0.11) * nu_air / us_prev + Real(0.018) * us_prev * us_prev / g_r);
+        const Real z0_w = Kokkos::min(Real(2.85e-3),
+                                      Kokkos::max(Real(1.5e-4),
+                                                  Real(0.11) * nu_air / us_prev + Real(0.018) * us_prev * us_prev / g_r));
         const Real rr_w = Kokkos::max(Real(1.0e-3), z0_w * us_prev / nu_air);
         const Real z0h_w = Kokkos::max(Real(1.0e-6),
                                        Kokkos::min(Real(1.1e-4), Real(5.5e-5) * Kokkos::pow(rr_w, Real(-0.6))));
-        ts_w_ref = col.sst();
+        const Real raw_sst = col.sst();
+        ts_w_ref = Kokkos::isfinite(raw_sst) ? Kokkos::max(Real(265.0), Kokkos::min(Real(320.0), raw_sst))
+                                             : static_cast<Real>(phys::T0);
         const TileFlux tf = compute_most_tile(z1, u1_spd, th1, thv1, qv1, rho1, p1, pi1_v,
                                               ts_w_ref, z0_w, z0h_w, Real(1.0), false);
         tot_u10f += f_wat * tf.u10_fac;
@@ -556,7 +566,9 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
     }
 
     if (f_ice > Real(1.0e-4)) {
-        ts_i_ref = col.t_ice();
+        const Real raw_ti = col.t_ice();
+        ts_i_ref = Kokkos::isfinite(raw_ti) ? Kokkos::max(Real(200.0), Kokkos::min(static_cast<Real>(phys::T0), raw_ti))
+                                            : static_cast<Real>(phys::T0);
         const TileFlux tf = compute_most_tile(z1, u1_spd, th1, thv1, qv1, rho1, p1, pi1_v,
                                               ts_i_ref, Real(0.003), Real(0.001), Real(1.0), true);
         tot_u10f += f_ice * tf.u10_fac;
@@ -617,8 +629,8 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
         tot_q2   += f_land * tf.q2;
     }
 
-    col.u10m() = tot_u10f * u1_v;
-    col.v10m() = tot_u10f * v1_v;
+    col.u10m() = tot_u10f * u1_s;
+    col.v10m() = tot_u10f * v1_s;
     if constexpr (has_t2m_ref) col.t2m() = tot_t2;
     if constexpr (has_q2m_ref) col.q2m() = tot_q2;
 }

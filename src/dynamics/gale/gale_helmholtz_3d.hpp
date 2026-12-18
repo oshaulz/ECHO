@@ -17,7 +17,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <random>
 #include <vector>
@@ -1285,9 +1287,9 @@ using ConstView1DRandomF = Kokkos::View<const float*, MemSpace, Kokkos::MemoryTr
 // Fast 1D L1-resident table interpolation helper (2.05 KB/table -> 100% L1 cache hit!)
 ECHO_INLINE float helm_eval_tab(const ConstView1DRandomF& tab, float z, float inv_dz_tab, int n_tab) {
     const float f = z * inv_dz_tab;
-    if (f <= 0.0f) return tab(0);
+    if (!(f > 0.0f)) return tab(0);
+    if (f >= static_cast<float>(n_tab)) return tab(n_tab);
     const int idx = static_cast<int>(f);
-    if (idx >= n_tab) return tab(n_tab);
     const float frac = f - static_cast<float>(idx);
     const float v0   = tab(idx);
     return v0 + frac * (tab(idx + 1) - v0);
@@ -1390,7 +1392,7 @@ struct HelmWvView {
     int   nz = 0;
     View1D<Real>       zeta_s{}, b1_s{}, b2_s{};
     GaleView2D<float>  h1_2d{}, h2_2d{}, inv_m2_f{};
-    ConstView1DRandomF vp_tab{}, thv_tab{};
+    ConstView1DRandomF vp_tab{}, thv_tab{}, rw_tab{};
     float inv_dz_tab    = 0.0f;
     int   n_tab         = 0;
     float adt           = 0.0f;
@@ -1409,9 +1411,7 @@ struct HelmWvView {
         const float n2   = (n2_c > n2_floor) ? n2_c : n2_floor;
         float rw = 0.0f;
         if (ray_amp > 0.0f && zm > ray_z0) {
-            const float f = Kokkos::min(1.0f, (zm - ray_z0) * inv_ray_depth);
-            const float s = Kokkos::sin(0.5f * static_cast<float>(phys::pi_num) * f);
-            rw = ray_amp * s * s;
+            rw = helm_eval_tab(rw_tab, zm, inv_dz_tab, n_tab);
         }
         return 1.0f + adt * rw + adt2 * n2;
     }
@@ -1492,10 +1492,12 @@ public:
     int    m_tier2     = 15;   // Local-mode cutoff where 2 Cheb sweeps (HALO=2) reach <= 1e-4
     int    mg_vcycles  = 1;
     double qz_orth_err = 0.0;
-    bool   has_flat0_lut = false;
+    bool   has_flat0_lut   = false;
+    double m_max           = 1.0;
+    bool   has_nonunit_msf = false;
 
     // 3D SLEVE geometry & weak-form operator weights:
-    //   - z_s, wm, wxf, wyf, wv: 0 B/cell zero-VRAM analytic SLEVE functors (12.3 KB L1 tables + 0.22 B/cell coalesced 2D)
+    //   - z_s, wm, wxf, wyf, wv: 0 B/cell zero-VRAM analytic SLEVE functors (16.4 KB L1 tables + 0.22 B/cell coalesced 2D)
     //   - wv_g2 (BF16 preconditioner-only): 2 B/cell (0.90 GiB VRAM on 491.5M cells!)
     static constexpr int N_HELM_TAB = 1024;
     View2D<double>       inv_m2;       // (ny, nx) 1 / m(x, y)^2
@@ -1506,6 +1508,7 @@ public:
     View1D<float>        d_vp_tab;     // (1025) 1D L1 table: rho(z) * thetav(z)^2 (4.1 KB)
     View1D<float>        d_wm_tab;     // (1025) 1D L1 table: vp(z) / ((alpha*dt)^2 * cs2(z)) (4.1 KB)
     View1D<float>        d_thv_tab;    // (1025) 1D L1 table: thetav_bar(z) (4.1 KB)
+    View1D<float>        d_rw_tab;     // (1025) 1D L1 table: Rayleigh sponge rw(z) (4.1 KB, 0 sinf in eval_dw!)
     // Precomputed <1.5 KB 1D sea-level flat-column LUTs (h1==0, h2==0, im2==1, !need_gz):
     // skips helm_eval_tab, sinf Rayleigh, wv_g2 reads, and 60x rsqrtf on ~55% of domain!
     View1D<float>        d_wm_flat;       // (nz) flat sea-level wm(k) at im2=1
@@ -1549,9 +1552,10 @@ public:
         const void*     rhs_ptr   = nullptr;
         const void*     x_out_ptr = nullptr;
         const void*     x32_ptr   = nullptr;
-        int             iters     = 0;
-        double          cheb_lmin = 0.0;
-        double          cheb_lmax = 0.0;
+        int             iters      = 0;
+        int             mg_vcycles = 0;
+        double          cheb_lmin  = 0.0;
+        double          cheb_lmax  = 0.0;
         bool            need_gz   = false;
         bool            warmed_up = false;
         bool            captured  = false;
@@ -1575,17 +1579,17 @@ public:
     }
 
     void compute_local_cheb_tiers() {
-        const double dh_min = std::min(dx, dy);
+        const double dh_eff = std::min(dx, dy) / std::max(1.0, m_max);
         // Match BF16 local-mode storage precision (~4e-3) & m_split's 1e-3 contraction criterion:
         //   - Tier 6 (HALO=6, 6 sweeps): m in [m_split, m_tier3)   (typically m = 15..26 on 2 km)
         //   - Tier 3 (HALO=3, 3 sweeps): m in [m_tier3, m_tier2)   (bound <= 1e-3; typically m = 27..41)
         //   - Tier 2 (HALO=2, 2 sweeps): m in [m_tier2, nz)        (bound <= 4e-3; typically m = 42..59)
         int t3 = m_split;
-        while (t3 < nz && eig.cheb_local_bound(t3, dh_min, 3, 2) > 1.0e-3) {
+        while (t3 < nz && eig.cheb_local_bound(t3, dh_eff, 3, 2) > 1.0e-3) {
             ++t3;
         }
         int t2 = t3;
-        while (t2 < nz && eig.cheb_local_bound(t2, dh_min, 2, 2) > 4.0e-3) {
+        while (t2 < nz && eig.cheb_local_bound(t2, dh_eff, 2, 2) > 4.0e-3) {
             ++t2;
         }
         m_tier3 = t3;
@@ -1692,6 +1696,8 @@ public:
         std::vector<double> msf_in(static_cast<size_t>(ny) * static_cast<size_t>(nx), 1.0);
         int j_flat = 0, i_flat = 0;
         double h_min = 1.0e30;
+        m_max = 1.0;
+        has_nonunit_msf = false;
         for (int j = 0; j < ny; ++j) {
             const int gj = ng + j;
             for (int i = 0; i < nx; ++i) {
@@ -1702,8 +1708,10 @@ public:
                     j_flat = j;
                     i_flat = i;
                 }
-                const double m_val = use_msf ? static_cast<double>(h_msf(gj, gi)) : 1.0;
-                msf_in[static_cast<size_t>(j) * nx + i] = std::max(0.5, m_val);
+                const double m_val = std::max(0.5, use_msf ? static_cast<double>(h_msf(gj, gi)) : 1.0);
+                msf_in[static_cast<size_t>(j) * nx + i] = m_val;
+                if (m_val > m_max) m_max = m_val;
+                if (std::abs(m_val - 1.0) > 1.0e-6) has_nonunit_msf = true;
             }
         }
 
@@ -1787,9 +1795,9 @@ public:
 
         eig.build(nz_l, settings.alpha_si, dt, flat_dz, flat_vp, flat_cs2, flat_wv);
 
-        const double dh_min = std::min(dx, dy);
+        const double dh_eff = std::min(dx, dy) / std::max(1.0, m_max);
         int m_req = std::min(nz_l, std::max(1, settings.n_fast_modes));
-        while (m_req < nz_l && eig.cheb_local_bound(m_req, dh_min, settings.cheb_local_sweeps, 2) > 1.0e-3) {
+        while (m_req < nz_l && eig.cheb_local_bound(m_req, dh_eff, settings.cheb_local_sweeps, 2) > 1.0e-3) {
             ++m_req;
         }
         m_split = m_req;
@@ -1803,13 +1811,16 @@ public:
         col_needs_gz = GaleView2D<uint8_t>("gale3d.col_needs_gz", ny, nx);
         wv_g2        = GaleView3D<BFloat16>("gale3d.wv_g2", ny, nx, nv_z);
 
-        // Build compact 4.1 KB 1D L1 lookup tables (1025 entries each, 12.3 KB total)
-        // for varpi(z) = rho*thv^2, wm_coeff(z) = varpi / (adt^2 * cs^2), and thetav(z).
+        // Build compact 4.1 KB 1D L1 lookup tables (1025 entries each, 16.4 KB total)
+        // for varpi(z) = rho*thv^2, wm_coeff(z) = varpi / (adt^2 * cs^2), thetav(z), and Rayleigh rw(z).
         const int n_tab  = N_HELM_TAB;
         const int stride = ReferenceState::N_TAB / N_HELM_TAB;
+        const double inv_dz_t_d = static_cast<double>(ref.inv_dz_tab_) / static_cast<double>(stride);
+        const double dz_t_d     = (inv_dz_t_d > 0.0) ? (1.0 / inv_dz_t_d) : 0.0;
         d_vp_tab  = View1D<float>("gale3d.d_vp_tab", n_tab + 1);
         d_wm_tab  = View1D<float>("gale3d.d_wm_tab", n_tab + 1);
         d_thv_tab = View1D<float>("gale3d.d_thv_tab", n_tab + 1);
+        d_rw_tab  = View1D<float>("gale3d.d_rw_tab", n_tab + 1);
         {
             auto r_rho_t = ref.rho_tab_;
             auto r_thv_t = ref.thetav_tab_;
@@ -1817,6 +1828,7 @@ public:
             auto vp_t    = d_vp_tab;
             auto wm_t    = d_wm_tab;
             auto thv_t   = d_thv_tab;
+            auto rw_t    = d_rw_tab;
             Kokkos::parallel_for(
                 "gale3d.init_1d_helm_tabs",
                 Kokkos::RangePolicy<ExecSpace>(0, n_tab + 1),
@@ -1828,6 +1840,16 @@ public:
                     vp_t(t)  = static_cast<float>(vp);
                     wm_t(t)  = static_cast<float>(vp / (adt2 * cs2));
                     thv_t(t) = static_cast<float>(thv);
+                    double rw_val = 0.0;
+                    if (ray_amp > 0.0 && rayleigh_depth > 0.0) {
+                        const double z_t = static_cast<double>(t) * dz_t_d;
+                        if (z_t > ray_z0) {
+                            const double f = Kokkos::min(1.0, (z_t - ray_z0) / rayleigh_depth);
+                            const double s = Kokkos::sin(0.5 * double(phys::pi_num) * f);
+                            rw_val = ray_amp * s * s;
+                        }
+                    }
+                    rw_t(t) = static_cast<float>(rw_val);
                 });
         }
 
@@ -1871,7 +1893,7 @@ public:
         wyf = HelmWyfView{true, per_y, ny_l, grid.zeta_s, grid.b1_s, grid.b2_s, grid.dzeta_s, grid.db1_s, grid.db2_s,
                           h1_2d, h2_2d, d_vp_tab, inv_dz_t, n_tab, {}};
         wv  = HelmWvView{true, nz_l, grid.zeta_s, grid.b1_s, grid.b2_s, h1_2d, h2_2d, inv_m2_f,
-                         d_vp_tab, d_thv_tab, inv_dz_t, n_tab,
+                         d_vp_tab, d_thv_tab, d_rw_tab, inv_dz_t, n_tab,
                          static_cast<float>(adt), static_cast<float>(adt2), static_cast<float>(n2_floor),
                          static_cast<float>(ray_z0), inv_ray_dep, static_cast<float>(ray_amp), {}};
         auto v_zs = z_s;
@@ -2046,10 +2068,20 @@ public:
 
         eig.build(nz, settings.alpha_si, dt, flat_dz, flat_varpi, flat_cs2, flat_wv_face);
 
+        m_max = 1.0;
+        has_nonunit_msf = false;
+        if (!msf_in.empty()) {
+            for (double mv : msf_in) {
+                const double m_val = std::max(0.5, mv);
+                if (m_val > m_max) m_max = m_val;
+                if (std::abs(m_val - 1.0) > 1.0e-6) has_nonunit_msf = true;
+            }
+        }
+
         // Determine modal split m_split so all local modes satisfy <= 1e-3 Chebyshev contraction
-        const double dh_min = std::min(dx, dy);
+        const double dh_eff = std::min(dx, dy) / std::max(1.0, m_max);
         int m_req = std::min(nz, std::max(1, settings.n_fast_modes));
-        while (m_req < nz && eig.cheb_local_bound(m_req, dh_min, settings.cheb_local_sweeps, 2) > 1.0e-3) {
+        while (m_req < nz && eig.cheb_local_bound(m_req, dh_eff, settings.cheb_local_sweeps, 2) > 1.0e-3) {
             ++m_req;
         }
         m_split = m_req;
@@ -2058,6 +2090,7 @@ public:
 
         const int nv_z = std::max(1, nz - 1);
         inv_m2       = View2D<double>("gale3d.inv_m2", ny, nx);
+        inv_m2_f     = GaleView2D<float>("gale3d.inv_m2_f", ny, nx);
         col_needs_gz = GaleView2D<uint8_t>("gale3d.col_needs_gz", ny, nx);
         GaleView3D<float> fb_zs("gale3d.z_s", ny, nx, nz);
         GaleView3D<float> fb_wm("gale3d.wm", ny, nx, nz);
@@ -2066,14 +2099,15 @@ public:
         GaleView3D<float> fb_wxf("gale3d.wxf", ny, nx, nz);
         GaleView3D<float> fb_wyf("gale3d.wyf", ny, nx, nz);
 
-        auto h_im2 = Kokkos::create_mirror_view(inv_m2);
-        auto h_ngz = Kokkos::create_mirror_view(col_needs_gz);
-        auto h_zs  = Kokkos::create_mirror_view(fb_zs);
-        auto h_wm  = Kokkos::create_mirror_view(fb_wm);
-        auto h_wv  = Kokkos::create_mirror_view(fb_wv);
-        auto h_wg2 = Kokkos::create_mirror_view(wv_g2);
-        auto h_wxf = Kokkos::create_mirror_view(fb_wxf);
-        auto h_wyf = Kokkos::create_mirror_view(fb_wyf);
+        auto h_im2  = Kokkos::create_mirror_view(inv_m2);
+        auto h_im2f = Kokkos::create_mirror_view(inv_m2_f);
+        auto h_ngz  = Kokkos::create_mirror_view(col_needs_gz);
+        auto h_zs   = Kokkos::create_mirror_view(fb_zs);
+        auto h_wm   = Kokkos::create_mirror_view(fb_wm);
+        auto h_wv   = Kokkos::create_mirror_view(fb_wv);
+        auto h_wg2  = Kokkos::create_mirror_view(wv_g2);
+        auto h_wxf  = Kokkos::create_mirror_view(fb_wxf);
+        auto h_wyf  = Kokkos::create_mirror_view(fb_wyf);
 
         const double adt2 = (settings.alpha_si * dt) * (settings.alpha_si * dt);
 
@@ -2081,9 +2115,10 @@ public:
             const int jp = (j + 1) % ny;
             for (int i = 0; i < nx; ++i) {
                 const int ip = (i + 1) % nx;
-                const double m_val = msf_in.empty() ? 1.0 : msf_in[static_cast<size_t>(j) * nx + i];
+                const double m_val = msf_in.empty() ? 1.0 : std::max(0.5, msf_in[static_cast<size_t>(j) * nx + i]);
                 const double im2   = 1.0 / (m_val * m_val);
-                h_im2(j, i) = im2;
+                h_im2(j, i)  = im2;
+                h_im2f(j, i) = static_cast<float>(im2);
 
                 for (int k = 0; k < nz; ++k) {
                     const size_t idx   = (static_cast<size_t>(j) * nx + i) * nz + k;
@@ -2179,6 +2214,7 @@ public:
         }
 
         Kokkos::deep_copy(inv_m2, h_im2);
+        Kokkos::deep_copy(inv_m2_f, h_im2f);
         Kokkos::deep_copy(col_needs_gz, h_ngz);
         Kokkos::deep_copy(fb_zs, h_zs);
         Kokkos::deep_copy(fb_wm, h_wm);
@@ -2188,7 +2224,7 @@ public:
         Kokkos::deep_copy(fb_wyf, h_wyf);
         z_s = HelmZsView{false, {}, {}, {}, {}, {}, fb_zs};
         wm  = HelmWmView{false, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 0.0f, 0, fb_wm};
-        wv  = HelmWvView{false, nz, {}, {}, {}, {}, {}, {}, {}, {}, 0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, fb_wv};
+        wv  = HelmWvView{false, nz, {}, {}, {}, {}, {}, {}, {}, {}, {}, 0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, fb_wv};
         wxf = HelmWxfView{false, periodic_x, nx, {}, {}, {}, {}, {}, {}, {}, {}, {}, 0.0f, 0, fb_wxf};
         wyf = HelmWyfView{false, periodic_y, ny, {}, {}, {}, {}, {}, {}, {}, {}, {}, 0.0f, 0, fb_wyf};
 
@@ -2457,7 +2493,14 @@ public:
         const bool per_y   = periodic_y;
         const double inv_dx2 = 1.0 / (dx * dx);
         const double inv_dy2 = 1.0 / (dy * dy);
-        auto d_kap2 = eig.d_kappa2;
+        auto d_kap2  = eig.d_kappa2;
+        auto v_im2f  = inv_m2_f;
+        const bool use_m2    = has_nonunit_msf && (static_cast<int>(v_im2f.extent(0)) == ny_l) &&
+                               (static_cast<int>(v_im2f.extent(1)) == nx_l);
+        const double m2_max_d = m_max * m_max;
+        const bool has_mg_m2  = !mg2d.levels.empty();
+        auto m2_xf = has_mg_m2 ? mg2d.levels[0].m2_xf : GaleView2D<float>();
+        auto m2_yf = has_mg_m2 ? mg2d.levels[0].m2_yf : GaleView2D<float>();
 
         using OutValT    = typename LocOutView::non_const_value_type;
         using TeamPolicy = Kokkos::TeamPolicy<ExecSpace>;
@@ -2482,6 +2525,11 @@ public:
             "gale3d.fused_sram_cheb_loc",
             policy,
             KOKKOS_LAMBDA(const TeamMember& team) {
+                (void)v_im2f;
+                (void)m2_xf;
+                (void)m2_yf;
+                (void)m2_max_d;
+                (void)has_mg_m2;
                 const int t_idx   = team.league_rank();
                 const int ml_loc  = t_idx / n_tiles;
                 const int ml      = ml_start + ml_loc;
@@ -2496,11 +2544,27 @@ public:
 
                 const double kap2     = d_kap2(ms + ml);
                 const double inv_kap2 = 1.0 / kap2;
-                const double ax_d     = inv_kap2 * inv_dx2;
-                const double ay_d     = inv_kap2 * inv_dy2;
-                const double d_c      = 1.0 + 2.0 * (ax_d + ay_d);
-                const double c_c      = 2.0 * (ax_d + ay_d);
-                const double inv_dc   = 1.0 / d_c;
+                double ax_d = inv_kap2 * inv_dx2;
+                double ay_d = inv_kap2 * inv_dy2;
+                double d_c  = 1.0 + 2.0 * (ax_d + ay_d);
+                double c_c  = 2.0 * (ax_d + ay_d);
+                const bool exact_spd_m2 = (!PrescaledModal) && use_m2 && has_mg_m2;
+                if constexpr (PrescaledModal) {
+                    if (use_m2) {
+                        const int jm_t = (j0 + (TileN >> 1) < ny_l) ? (j0 + (TileN >> 1)) : (ny_l - 1);
+                        const int im_t = (i0 + (TileN >> 1) < nx_l) ? (i0 + (TileN >> 1)) : (nx_l - 1);
+                        const double im2_t   = static_cast<double>(v_im2f(jm_t, im_t));
+                        const double m2_tile = (im2_t > 1.0e-6) ? (1.0 / im2_t) : 1.0;
+                        ax_d *= m2_tile;
+                        ay_d *= m2_tile;
+                        d_c = 1.0 + 2.0 * (ax_d + ay_d);
+                        c_c = 2.0 * (ax_d + ay_d);
+                    }
+                } else if (exact_spd_m2) {
+                    d_c = 1.0 + 2.0 * m2_max_d * (ax_d + ay_d);
+                    c_c = 2.0 * m2_max_d * (ax_d + ay_d);
+                }
+                const double inv_dc = 1.0 / d_c;
 
                 const ScalarT ax        = static_cast<ScalarT>(ax_d);
                 const ScalarT ay        = static_cast<ScalarT>(ay_d);
@@ -2552,9 +2616,30 @@ public:
                         for (int rx = lane; rx < span; rx += 32) {
                             const int lx = lo + rx;
                             const ScalarT xc = x_s(cur, ly, lx);
-                            const ScalarT Mx = xc -
-                                               ax * (x_s(cur, ly, lx + 1) - ScalarT(2) * xc + x_s(cur, ly, lx - 1)) -
-                                               ay * (x_s(cur, ly + 1, lx) - ScalarT(2) * xc + x_s(cur, ly - 1, lx));
+                            ScalarT Mx = xc;
+                            if (!exact_spd_m2) {
+                                Mx = xc -
+                                     ax * (x_s(cur, ly, lx + 1) - ScalarT(2) * xc + x_s(cur, ly, lx - 1)) -
+                                     ay * (x_s(cur, ly + 1, lx) - ScalarT(2) * xc + x_s(cur, ly - 1, lx));
+                            } else {
+                                const int gi_raw = i0 + lx - HaloN;
+                                const int gj_raw = j0 + ly - HaloN;
+                                const bool in_x  = per_x || (gi_raw >= 0 && gi_raw < nx_l);
+                                const bool in_y  = per_y || (gj_raw >= 0 && gj_raw < ny_l);
+                                if (in_x && in_y) {
+                                    const int gi  = per_x ? mg2d_wrap_per(gi_raw, nx_l) : gi_raw;
+                                    const int gj  = per_y ? mg2d_wrap_per(gj_raw, ny_l) : gj_raw;
+                                    const int gim = (gi == 0) ? (nx_l - 1) : (gi - 1);
+                                    const int gjm = (gj == 0) ? (ny_l - 1) : (gj - 1);
+                                    const ScalarT m2e = (per_x || gi < nx_l - 1) ? static_cast<ScalarT>(m2_xf(gj, gi))  : ScalarT(0);
+                                    const ScalarT m2w = (per_x || gi > 0)        ? static_cast<ScalarT>(m2_xf(gj, gim)) : ScalarT(0);
+                                    const ScalarT m2n = (per_y || gj < ny_l - 1) ? static_cast<ScalarT>(m2_yf(gj, gi))  : ScalarT(0);
+                                    const ScalarT m2s = (per_y || gj > 0)        ? static_cast<ScalarT>(m2_yf(gjm, gi)) : ScalarT(0);
+                                    Mx = xc -
+                                         ax * (m2e * (x_s(cur, ly, lx + 1) - xc) - m2w * (xc - x_s(cur, ly, lx - 1))) -
+                                         ay * (m2n * (x_s(cur, ly + 1, lx) - xc) - m2s * (xc - x_s(cur, ly - 1, lx)));
+                                }
+                            }
                             x_s(nxt, ly, lx) = xc + wc_s * (static_cast<ScalarT>(b_s(ly, lx)) - Mx) +
                                                mom_s * (xc - x_s(prv, ly, lx));
                         }
@@ -2564,9 +2649,30 @@ public:
                         const int ly = lo + ry;
                         for (int lx = lo; lx < hi; ++lx) {
                             const ScalarT xc = x_s(cur, ly, lx);
-                            const ScalarT Mx = xc -
-                                               ax * (x_s(cur, ly, lx + 1) - ScalarT(2) * xc + x_s(cur, ly, lx - 1)) -
-                                               ay * (x_s(cur, ly + 1, lx) - ScalarT(2) * xc + x_s(cur, ly - 1, lx));
+                            ScalarT Mx = xc;
+                            if (!exact_spd_m2) {
+                                Mx = xc -
+                                     ax * (x_s(cur, ly, lx + 1) - ScalarT(2) * xc + x_s(cur, ly, lx - 1)) -
+                                     ay * (x_s(cur, ly + 1, lx) - ScalarT(2) * xc + x_s(cur, ly - 1, lx));
+                            } else {
+                                const int gi_raw = i0 + lx - HaloN;
+                                const int gj_raw = j0 + ly - HaloN;
+                                const bool in_x  = per_x || (gi_raw >= 0 && gi_raw < nx_l);
+                                const bool in_y  = per_y || (gj_raw >= 0 && gj_raw < ny_l);
+                                if (in_x && in_y) {
+                                    const int gi  = per_x ? mg2d_wrap_per(gi_raw, nx_l) : gi_raw;
+                                    const int gj  = per_y ? mg2d_wrap_per(gj_raw, ny_l) : gj_raw;
+                                    const int gim = (gi == 0) ? (nx_l - 1) : (gi - 1);
+                                    const int gjm = (gj == 0) ? (ny_l - 1) : (gj - 1);
+                                    const ScalarT m2e = (per_x || gi < nx_l - 1) ? static_cast<ScalarT>(m2_xf(gj, gi))  : ScalarT(0);
+                                    const ScalarT m2w = (per_x || gi > 0)        ? static_cast<ScalarT>(m2_xf(gj, gim)) : ScalarT(0);
+                                    const ScalarT m2n = (per_y || gj < ny_l - 1) ? static_cast<ScalarT>(m2_yf(gj, gi))  : ScalarT(0);
+                                    const ScalarT m2s = (per_y || gj > 0)        ? static_cast<ScalarT>(m2_yf(gjm, gi)) : ScalarT(0);
+                                    Mx = xc -
+                                         ax * (m2e * (x_s(cur, ly, lx + 1) - xc) - m2w * (xc - x_s(cur, ly, lx - 1))) -
+                                         ay * (m2n * (x_s(cur, ly + 1, lx) - xc) - m2s * (xc - x_s(cur, ly - 1, lx)));
+                                }
+                            }
                             x_s(nxt, ly, lx) = xc + wc_s * (static_cast<ScalarT>(b_s(ly, lx)) - Mx) +
                                                mom_s * (xc - x_s(prv, ly, lx));
                         }
@@ -4361,7 +4467,8 @@ public:
                 }
             },
             sum_sq);
-        return std::sqrt(std::max(0.0, sum_sq));
+        if (!std::isfinite(sum_sq)) return std::numeric_limits<double>::quiet_NaN();
+        return std::sqrt(sum_sq > 0.0 ? sum_sq : 0.0);
     }
 
     // Zero-VRAM BF16 aliasing of BOTH loc_rhs (start of s_tmp) and loc_u (END of s_tmp):
@@ -4525,7 +4632,9 @@ public:
     }
 
     double norm3d(const GaleView3D<double>& a) const {
-        return std::sqrt(std::max(0.0, dot3d(a, a)));
+        const double s = dot3d(a, a);
+        if (!std::isfinite(s)) return std::numeric_limits<double>::quiet_NaN();
+        return std::sqrt(s > 0.0 ? s : 0.0);
     }
 
     // Core zero-sync mixed-precision Chebyshev loop (captured into CUDA Graph when enabled):
@@ -4592,7 +4701,8 @@ public:
         //     sw = 0..iters-2 run 100% in FP32 (H_f32*x32), and final sw = iters-1 executes 1x EXACT FP64
         //     H_64*x_out defect residual while continuing exact Chebyshev momentum (w_c, mom) with ZERO restart!
         //   - On flat/smooth domains (kappa <= 2.2, e.g. Southern Plains), 2-stage {4,4} hits ~1e-9.
-        const bool steep_continuous = (iters <= 9) && ((cheb_lmax / std::max(1.0e-6, cheb_lmin)) > 2.2);
+        const bool steep_continuous = (iters >= 3 && iters <= 9) &&
+                                      ((cheb_lmax / std::max(1.0e-6, cheb_lmin)) > 2.2);
         if (steep_continuous) {
             launch_P_fwd_sram<true>(rhs, s_fast_rhs, loc_rhs, r_f32);
             if (n_loc > 0) {
@@ -4723,6 +4833,9 @@ public:
         double n0 = 1.0;
         if (compute_final_res) {
             n0 = norm3d(rhs);
+            if (!std::isfinite(n0)) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
             if (n0 == 0.0) {
                 Kokkos::deep_copy(x_out, 0.0);
                 if (keep_final_gz) Kokkos::deep_copy(s_gz, 0.0f);
@@ -4764,13 +4877,14 @@ public:
                 cudaStream_t stream = ExecSpace().cuda_stream();
                 if (stream != nullptr) {
                     const bool match = gc.captured &&
-                                       gc.rhs_ptr   == static_cast<const void*>(rhs.data()) &&
-                                       gc.x_out_ptr == static_cast<const void*>(x_out.data()) &&
-                                       gc.x32_ptr   == static_cast<const void*>(x32.data()) &&
-                                       gc.iters     == iters &&
-                                       gc.cheb_lmin == cheb_lmin &&
-                                       gc.cheb_lmax == cheb_lmax &&
-                                       gc.need_gz   == need_final_gz;
+                                       gc.rhs_ptr    == static_cast<const void*>(rhs.data()) &&
+                                       gc.x_out_ptr  == static_cast<const void*>(x_out.data()) &&
+                                       gc.x32_ptr    == static_cast<const void*>(x32.data()) &&
+                                       gc.iters      == iters &&
+                                       gc.mg_vcycles == mg_vcycles &&
+                                       gc.cheb_lmin  == cheb_lmin &&
+                                       gc.cheb_lmax  == cheb_lmax &&
+                                       gc.need_gz    == need_final_gz;
                     if (match) {
                         if (cudaGraphLaunch(gc.exec, stream) == cudaSuccess) {
                             if (!compute_final_res) return 0.0;
@@ -4799,14 +4913,15 @@ public:
                                 cudaError_t inst_err = cudaGraphInstantiate(&gc.exec, gc.graph, nullptr, nullptr, 0);
 #endif
                                 if (inst_err == cudaSuccess && gc.exec != nullptr) {
-                                    gc.rhs_ptr   = static_cast<const void*>(rhs.data());
-                                    gc.x_out_ptr = static_cast<const void*>(x_out.data());
-                                    gc.x32_ptr   = static_cast<const void*>(x32.data());
-                                    gc.iters     = iters;
-                                    gc.cheb_lmin = cheb_lmin;
-                                    gc.cheb_lmax = cheb_lmax;
-                                    gc.need_gz   = need_final_gz;
-                                    gc.captured  = true;
+                                    gc.rhs_ptr    = static_cast<const void*>(rhs.data());
+                                    gc.x_out_ptr  = static_cast<const void*>(x_out.data());
+                                    gc.x32_ptr    = static_cast<const void*>(x32.data());
+                                    gc.iters      = iters;
+                                    gc.mg_vcycles = mg_vcycles;
+                                    gc.cheb_lmin  = cheb_lmin;
+                                    gc.cheb_lmax  = cheb_lmax;
+                                    gc.need_gz    = need_final_gz;
+                                    gc.captured   = true;
                                     if (cudaGraphLaunch(gc.exec, stream) == cudaSuccess) {
                                         if (!compute_final_res) return 0.0;
                                         return compute_H_res_norm_fused(rhs, x_out, s_gz) / n0;
@@ -4887,6 +5002,10 @@ public:
                           int* iters_out = nullptr) const {
         const int ny_l = ny, nx_l = nx, nz_l = nz;
         const double n0 = norm3d(rhs);
+        if (!std::isfinite(n0)) {
+            if (iters_out) *iters_out = 0;
+            return std::numeric_limits<double>::quiet_NaN();
+        }
         Kokkos::deep_copy(x_out, 0.0);
         if (iters_out) *iters_out = 0;
         if (n0 == 0.0) return 0.0;
@@ -4951,8 +5070,8 @@ public:
                                           const GaleView3D<double>& ext_q_cur = GaleView3D<double>(),
                                           const GaleView3D<double>& ext_hq_cur = GaleView3D<double>()) const {
         const int ny_l = ny, nx_l = nx, nz_l = nz;
-        const int n_tot = ny_l * nx_l * nz_l;
-        const int m = std::min(n_tot, std::max(4, lanczos_steps));
+        const int64_t n_tot = static_cast<int64_t>(ny_l) * static_cast<int64_t>(nx_l) * static_cast<int64_t>(nz_l);
+        const int m = static_cast<int>(std::min<int64_t>(n_tot, static_cast<int64_t>(std::max(4, lanczos_steps))));
 
         auto q_prev = s_xkm1;  // FP32 q_{s-1} keeps init VRAM lean (< 4 GiB temporary even on 491.5M cells!)
         const bool has_ext_q = (static_cast<int>(ext_q_cur.extent(0)) == ny_l &&

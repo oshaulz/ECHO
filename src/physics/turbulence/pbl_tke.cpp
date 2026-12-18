@@ -231,52 +231,51 @@ void launch_pbl_scalars(const Grid& grid, const ReferenceState& ref,
         });
 }
 
-// Strictly non-negative cell-centered scalar surface drag conductance c_drag = rho * C_d * |U| >= 0
-// extracted from MOST (taux, tauy) and lowest-level (u, v) — zero extra VRAM, NVCC-safe (no nested lambda).
-ECHO_INLINE float cell_surface_cdrag_u(int e, int j, int ic, int nx_u, int ny_v, bool has_y,
-                                       const View3D<Real>& taux, const View3D<Real>& tauy,
-                                       const View4D<Real>& u, const View4D<Real>& v) {
-    const float tx   = static_cast<float>(taux(e, j, ic));
-    const float ty   = has_y ? static_cast<float>(tauy(e, j, ic)) : 0.0f;
-    const float tmag = Kokkos::sqrt(tx * tx + ty * ty);
-    if (tmag <= 1.0e-12f) return 0.0f;
-    const int icp = (ic + 1 < nx_u) ? (ic + 1) : (nx_u - 1);
-    const float uc = 0.5f * (static_cast<float>(u(e, 0, j, ic)) +
-                             static_cast<float>(u(e, 0, j, icp)));
-    const int jp = (j + 1 < ny_v) ? (j + 1) : (ny_v - 1);
-    const float vc = has_y ? 0.5f * (static_cast<float>(v(e, 0, j, ic)) +
-                                     static_cast<float>(v(e, 0, jp, ic)))
-                           : 0.0f;
-    const float spd_c = Kokkos::sqrt(uc * uc + vc * vc);
-    return (spd_c > 0.05f) ? (tmag / spd_c) : 0.0f;
-}
+// Precompute strictly non-negative cell-centered surface drag conductance c_drag = |tau| / |U_pre|
+// ONCE per column BEFORE vdiff_u modifies state.u (0 extra VRAM via idle state.p3_active_cols;
+// guarantees exact u/v drag symmetry even for purely zonal |v| ~ 0 flow and eliminates 1 GPU kernel!).
+void launch_pbl_precompute_cd_cell(const Grid& grid, State& state, bool has_y) {
+    const int ne = grid.cfg.n_ens;
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
 
-ECHO_INLINE float cell_surface_cdrag_v(int e, int jc, int i, int nx_u, int ny_v,
-                                       const View3D<Real>& taux, const View3D<Real>& tauy,
-                                       const View4D<Real>& u, const View4D<Real>& v) {
-    const float ty = static_cast<float>(tauy(e, jc, i));
-    const int jcp = (jc + 1 < ny_v) ? (jc + 1) : (ny_v - 1);
-    const float vc = 0.5f * (static_cast<float>(v(e, 0, jc, i)) +
-                             static_cast<float>(v(e, 0, jcp, i)));
-    // v is untouched prior to vdiff_v, so |tauy| / |vc| == rho * C_d * |U| exactly whenever |vc| > 0.05!
-    const float avc = Kokkos::abs(vc);
-    if (avc > 0.05f) {
-        const float aty = Kokkos::abs(ty);
-        if (aty > 1.0e-12f) return aty / avc;
-    }
-    const float tx   = static_cast<float>(taux(e, jc, i));
-    const float tmag = Kokkos::sqrt(tx * tx + ty * ty);
-    if (tmag <= 1.0e-12f) return 0.0f;
-    const int ip = (i + 1 < nx_u) ? (i + 1) : (nx_u - 1);
-    const float uc = 0.5f * (static_cast<float>(u(e, 0, jc, i)) +
-                             static_cast<float>(u(e, 0, jc, ip)));
-    const float spd_c = Kokkos::sqrt(uc * uc + vc * vc);
-    return (spd_c > 0.05f) ? (tmag / spd_c) : 0.0f;
+    auto u    = state.u;
+    auto v    = state.v;
+    auto taux = state.sfc.taux;
+    auto tauy = state.sfc.tauy;
+    const int nx_u = static_cast<int>(u.extent(3));
+    const int ny_v = has_y ? static_cast<int>(v.extent(2)) : 1;
+
+    UnmanagedView3DF cd_cell(
+        reinterpret_cast<float*>(state.p3_active_cols.data()), ne, ny, nx);
+
+    Kokkos::parallel_for(
+        "pbl.precompute_cd_cell",
+        make_pbl_policy_3d<128, 4>({0, ng, ng}, {ne, ng + ny, ng + nx}),
+        KOKKOS_LAMBDA(int e, int j, int i) {
+            const float tx   = static_cast<float>(taux(e, j, i));
+            const float ty   = has_y ? static_cast<float>(tauy(e, j, i)) : 0.0f;
+            const float tmag = Kokkos::sqrt(tx * tx + ty * ty);
+            float cd_val = 0.0f;
+            if (tmag > 1.0e-12f) {
+                const int ip = (i + 1 < nx_u) ? (i + 1) : (nx_u - 1);
+                const float uc = 0.5f * (static_cast<float>(u(e, 0, j, i)) +
+                                         static_cast<float>(u(e, 0, j, ip)));
+                const int jp = (j + 1 < ny_v) ? (j + 1) : (ny_v - 1);
+                const float vc = has_y ? 0.5f * (static_cast<float>(v(e, 0, j, i)) +
+                                                 static_cast<float>(v(e, 0, jp, i)))
+                                       : 0.0f;
+                const float spd_c = Kokkos::sqrt(uc * uc + vc * vc);
+                if (spd_c > 0.05f) cd_val = tmag / spd_c;
+            }
+            cd_cell(e, j - ng, i - ng) = cd_val;
+        });
 }
 
 template <int MAX_K>
 void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
-                        State& state, double dt, bool has_y, bool has_sfc,
+                        State& state, double dt, bool has_y, bool use_cd_buf,
                         bool use_ktop_buf) {
     const int ne = grid.cfg.n_ens;
     const int nz = grid.cfg.nz;
@@ -289,8 +288,6 @@ void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
     auto u       = state.u;
     auto v       = state.v;
     auto km      = state.km;
-    auto taux    = state.sfc.taux;
-    auto tauy    = state.sfc.tauy;
     auto rho_bar = ref.rho_bar;
     auto z_s     = grid.z_s;
     auto z_w     = grid.z_w;
@@ -299,39 +296,24 @@ void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
     auto h1      = grid.h_topo1;
     auto h2      = grid.h_topo2;
     auto sigma_h = grid.sigma_h;
-    const int nx_u = static_cast<int>(u.extent(3));
-    const int ny_v = has_y ? static_cast<int>(v.extent(2)) : 1;
 
-    // Race-free 2D c_drag_u precomputation aliased into idle state.p3_active_cols (0 extra VRAM!
-    // Capacity = 2*ne*ny*nx floats >= ne*ny*(nx+1) for all nx >= 1; eliminates concurrent read/write
-    // race on neighbor u(e,0,j,i+-1) under both OpenMP and CUDA!).
-    const bool use_cdrag_buf = has_sfc && (static_cast<int64_t>(state.p3_active_cols.extent(0)) * 2 >=
-                                           static_cast<int64_t>(ne) * ny * (nx + 1));
-    UnmanagedView3DF cdrag_u(
-        use_cdrag_buf ? reinterpret_cast<float*>(state.p3_active_cols.data()) : nullptr,
-        use_cdrag_buf ? ne : 0, use_cdrag_buf ? ny : 0, use_cdrag_buf ? (nx + 1) : 0);
+    UnmanagedView3DF cd_cell(
+        use_cd_buf ? reinterpret_cast<float*>(state.p3_active_cols.data()) : nullptr,
+        use_cd_buf ? ne : 0, use_cd_buf ? ny : 0, use_cd_buf ? nx : 0);
     UnmanagedView3DU8 k_top_buf(
         use_ktop_buf ? reinterpret_cast<uint8_t*>(state.p3_active_flags.data()) : nullptr,
         use_ktop_buf ? ne : 0, use_ktop_buf ? ny : 0, use_ktop_buf ? nx : 0);
-
-    if (use_cdrag_buf) {
-        Kokkos::parallel_for(
-            "pbl.precompute_cdrag_u",
-            make_pbl_policy_3d<128, 4>({0, ng, ng}, {ne, ng + ny, ng + nx + 1}),
-            KOKKOS_LAMBDA(int e, int j, int i) {
-                const float cd_l = cell_surface_cdrag_u(e, j, i - 1, nx_u, ny_v, has_y, taux, tauy, u, v);
-                const float cd_r = cell_surface_cdrag_u(e, j, i,     nx_u, ny_v, has_y, taux, tauy, u, v);
-                cdrag_u(e, j - ng, i - ng) = 0.5f * (cd_l + cd_r);
-            });
-    }
 
     Kokkos::parallel_for(
         "pbl.vdiff_u",
         make_pbl_policy_3d<128, 4>({0, ng, ng}, {ne, ng + ny, ng + nx + 1}),
         KOKKOS_LAMBDA(int e, int j, int i) {
-            const SolverReal c_drag_u = use_cdrag_buf
-                                            ? static_cast<SolverReal>(cdrag_u(e, j - ng, i - ng))
-                                            : SolverReal(0.0);
+            const int il = (i > ng) ? (i - ng - 1) : (per_x ? (nx - 1) : 0);
+            const int ir = (i < ng + nx) ? (i - ng) : (per_x ? 0 : (nx - 1));
+            const SolverReal c_drag_u =
+                use_cd_buf
+                    ? static_cast<SolverReal>(0.5f * (cd_cell(e, j - ng, il) + cd_cell(e, j - ng, ir)))
+                    : SolverReal(0.0);
             const Real h1_l = h1(j, i - 1), h2_l = h2(j, i - 1);
             const Real h1_r = h1(j, i),     h2_r = h2(j, i);
             const Real h1_m = Real(0.5) * (h1_l + h1_r);
@@ -344,8 +326,6 @@ void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
                                    : 0.0f;
             int k_top_u = nz - 1;
             if (use_ktop_buf) {
-                const int il = (i > ng) ? (i - ng - 1) : (per_x ? (nx - 1) : 0);
-                const int ir = (i < ng + nx) ? (i - ng) : (per_x ? 0 : (nx - 1));
                 k_top_u = Kokkos::max(static_cast<int>(k_top_buf(e, j - ng, il)),
                                       static_cast<int>(k_top_buf(e, j - ng, ir)));
                 if (sig_u > 1.0f) {
@@ -367,7 +347,7 @@ void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
 
 template <int MAX_K>
 void launch_pbl_vdiff_v(const Grid& grid, const ReferenceState& ref,
-                        State& state, double dt, bool has_sfc,
+                        State& state, double dt, bool use_cd_buf,
                         bool use_ktop_buf) {
     const int ne = grid.cfg.n_ens;
     const int nz = grid.cfg.nz;
@@ -380,8 +360,6 @@ void launch_pbl_vdiff_v(const Grid& grid, const ReferenceState& ref,
     auto u       = state.u;
     auto v       = state.v;
     auto km      = state.km;
-    auto taux    = state.sfc.taux;
-    auto tauy    = state.sfc.tauy;
     auto rho_bar = ref.rho_bar;
     auto z_s     = grid.z_s;
     auto z_w     = grid.z_w;
@@ -390,39 +368,24 @@ void launch_pbl_vdiff_v(const Grid& grid, const ReferenceState& ref,
     auto h1      = grid.h_topo1;
     auto h2      = grid.h_topo2;
     auto sigma_h = grid.sigma_h;
-    const int nx_u = static_cast<int>(u.extent(3));
-    const int ny_v = static_cast<int>(v.extent(2));
 
-    // Race-free 2D c_drag_v precomputation aliased into idle state.p3_active_cols (0 extra VRAM!
-    // Capacity = 2*ne*ny*nx floats > ne*(ny+1)*nx for all ny >= 2; eliminates concurrent read/write
-    // race on neighbor v(e,0,j+-1,i) under both OpenMP and CUDA!).
-    const bool use_cdrag_buf = has_sfc && (static_cast<int64_t>(state.p3_active_cols.extent(0)) * 2 >=
-                                           static_cast<int64_t>(ne) * (ny + 1) * nx);
-    UnmanagedView3DF cdrag_v(
-        use_cdrag_buf ? reinterpret_cast<float*>(state.p3_active_cols.data()) : nullptr,
-        use_cdrag_buf ? ne : 0, use_cdrag_buf ? (ny + 1) : 0, use_cdrag_buf ? nx : 0);
+    UnmanagedView3DF cd_cell(
+        use_cd_buf ? reinterpret_cast<float*>(state.p3_active_cols.data()) : nullptr,
+        use_cd_buf ? ne : 0, use_cd_buf ? ny : 0, use_cd_buf ? nx : 0);
     UnmanagedView3DU8 k_top_buf(
         use_ktop_buf ? reinterpret_cast<uint8_t*>(state.p3_active_flags.data()) : nullptr,
         use_ktop_buf ? ne : 0, use_ktop_buf ? ny : 0, use_ktop_buf ? nx : 0);
-
-    if (use_cdrag_buf) {
-        Kokkos::parallel_for(
-            "pbl.precompute_cdrag_v",
-            make_pbl_policy_3d<128, 4>({0, ng, ng}, {ne, ng + ny + 1, ng + nx}),
-            KOKKOS_LAMBDA(int e, int j, int i) {
-                const float cd_s = cell_surface_cdrag_v(e, j - 1, i, nx_u, ny_v, taux, tauy, u, v);
-                const float cd_n = cell_surface_cdrag_v(e, j,     i, nx_u, ny_v, taux, tauy, u, v);
-                cdrag_v(e, j - ng, i - ng) = 0.5f * (cd_s + cd_n);
-            });
-    }
 
     Kokkos::parallel_for(
         "pbl.vdiff_v",
         make_pbl_policy_3d<128, 4>({0, ng, ng}, {ne, ng + ny + 1, ng + nx}),
         KOKKOS_LAMBDA(int e, int j, int i) {
-            const SolverReal c_drag_v = use_cdrag_buf
-                                            ? static_cast<SolverReal>(cdrag_v(e, j - ng, i - ng))
-                                            : SolverReal(0.0);
+            const int js = (j > ng) ? (j - ng - 1) : (per_y ? (ny - 1) : 0);
+            const int jn = (j < ng + ny) ? (j - ng) : (per_y ? 0 : (ny - 1));
+            const SolverReal c_drag_v =
+                use_cd_buf
+                    ? static_cast<SolverReal>(0.5f * (cd_cell(e, js, i - ng) + cd_cell(e, jn, i - ng)))
+                    : SolverReal(0.0);
             const Real h1_s = h1(j - 1, i), h2_s = h2(j - 1, i);
             const Real h1_n = h1(j,     i), h2_n = h2(j,     i);
             const Real h1_m = Real(0.5) * (h1_s + h1_n);
@@ -435,8 +398,6 @@ void launch_pbl_vdiff_v(const Grid& grid, const ReferenceState& ref,
                                    : 0.0f;
             int k_top_v = nz - 1;
             if (use_ktop_buf) {
-                const int js = (j > ng) ? (j - ng - 1) : (per_y ? (ny - 1) : 0);
-                const int jn = (j < ng + ny) ? (j - ng) : (per_y ? 0 : (ny - 1));
                 k_top_v = Kokkos::max(static_cast<int>(k_top_buf(e, js, i - ng)),
                                       static_cast<int>(k_top_buf(e, jn, i - ng)));
                 if (sig_v > 1.0f) {
@@ -561,9 +522,13 @@ void step_pbl_tke(const Grid& grid, const ReferenceState& ref,
     else          launch_pbl_scalars<PBL_MAX_NZ>(grid, ref, state, dt, has_y, has_moist, has_sfc, apply_rad_tend, use_ktop_buf);
 
     bc::fill_scalar_halos_1(state.km, grid.cfg);
-    if (has_sfc) {
-        bc::fill_2d_ens_halos_1(state.sfc.taux, grid.cfg);
-        bc::fill_2d_ens_halos_1(state.sfc.tauy, grid.cfg);
+    const bool use_cd_buf =
+        has_sfc && (static_cast<int64_t>(state.p3_active_cols.extent(0)) * 2 >=
+                    static_cast<int64_t>(ne) * ny * nx);
+    if (use_cd_buf) {
+        // Compute exact cell-centered surface drag conductance once BEFORE vdiff_u modifies state.u
+        // (eliminates post-vdiff_u directional drag bias on v when |v| ~ 0 & saves 1 kernel launch!)
+        launch_pbl_precompute_cd_cell(grid, state, has_y);
     }
 
     // 2. Preserve contravariant vertical velocity omega = w - m*(u*gx_w + v*gy_w) across
@@ -571,13 +536,13 @@ void step_pbl_tke(const Grid& grid, const ReferenceState& ref,
     launch_pbl_w_slope_project(grid, state, has_y, -1.0f);
 
     // 3. Streaming implicit vertical momentum diffusion + high-pass Beljaars (2004) TOFD on staggered u columns
-    if (nz <= 64) launch_pbl_vdiff_u<64>(grid, ref, state, dt, has_y, has_sfc, use_ktop_buf);
-    else          launch_pbl_vdiff_u<PBL_MAX_NZ>(grid, ref, state, dt, has_y, has_sfc, use_ktop_buf);
+    if (nz <= 64) launch_pbl_vdiff_u<64>(grid, ref, state, dt, has_y, use_cd_buf, use_ktop_buf);
+    else          launch_pbl_vdiff_u<PBL_MAX_NZ>(grid, ref, state, dt, has_y, use_cd_buf, use_ktop_buf);
 
     // 4. Streaming implicit vertical momentum diffusion + high-pass Beljaars (2004) TOFD on staggered v columns
     if (has_y) {
-        if (nz <= 64) launch_pbl_vdiff_v<64>(grid, ref, state, dt, has_sfc, use_ktop_buf);
-        else          launch_pbl_vdiff_v<PBL_MAX_NZ>(grid, ref, state, dt, has_sfc, use_ktop_buf);
+        if (nz <= 64) launch_pbl_vdiff_v<64>(grid, ref, state, dt, use_cd_buf, use_ktop_buf);
+        else          launch_pbl_vdiff_v<PBL_MAX_NZ>(grid, ref, state, dt, use_cd_buf, use_ktop_buf);
     }
 
     // 5. Restore slope-consistent w(k) = omega_old(k) + m*(u_new*gx_w + v_new*gy_w) + kinematic w(0)
