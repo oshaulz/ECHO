@@ -1182,7 +1182,7 @@ def generate_showcase(
                 if ptype_f is not None:
                     pt_c = ptype_f[::stride, ::stride][:ny_c, :nx_c]
                     _q_single("continental", "ptype", "continental", d_cont, "na", pt_c, "2 km \u00b7 Precipitation Type Radar & 0\u00b0C", "dbz", 0.0, 4.0, "", [0, 4], ptype_dbz=dbz_c, contour_data=t2c_c_sm, contour_levels=[0.0])
-                _q_single("continental", "t2m", "continental", d_cont, "na", t2c_c, "2 km \u00b7 2 m Temperature & 0\u00b0C", "t2m", -35.0, 30.0, "\u00b0C", [-30, -20, -10, 0, 10, 20, 30], contour_data=t2c_c_sm, contour_levels=[0.0])
+                _q_single("continental", "t2m", "continental", d_cont, "na", t2c_c, "2 km \u00b7 2 m Temperature", "t2m", -35.0, 30.0, "\u00b0C", [-30, -20, -10, 0, 10, 20, 30])
                 if tdc_c is not None:
                     _q_single("continental", "td2m", "continental", d_cont, "na", tdc_c, "2 km \u00b7 2 m Dewpoint Temperature", "td2m", -35.0, 25.0, "\u00b0C", [-30, -20, -10, 0, 10, 20])
                 if rh_c is not None:
@@ -1299,7 +1299,7 @@ def generate_showcase(
                         "panels": (
                             {"title": "Reflectivity + 0\u00b0C", "data": r_dbz, "cmap": "dbz", "vmin": 0.0, "vmax": 75.0, "units": "dBZ", "ticks": [0, 20, 40, 60], "alpha_ramp": (6.0, 16.0, 0.0), "contour": r_t2c_sm, "contour_levels": [0.0]},
                             {"title": "10 m Wind & Vectors", "data": r_w10, "cmap": "wind", "vmin": 0.0, "vmax": 30.0, "units": "m/s", "ticks": [0, 10, 20, 30], "alpha_ramp": (2.0, 8.0, 0.12), "quiver_uv": r_uv10, "mslp": r_ms},
-                            {"title": "2 m Temp + 0\u00b0C & Terrain", "data": r_t2c, "cmap": "t2m", "vmin": -35.0, "vmax": 30.0, "units": "\u00b0C", "ticks": [-30, -15, 0, 15, 30], "contour": r_t2c_sm, "contour_levels": [0.0], "contour2": rht, "contour2_levels": topo_lvls},
+                            {"title": "2 m Temp & Terrain", "data": r_t2c, "cmap": "t2m", "vmin": -35.0, "vmax": 30.0, "units": "\u00b0C", "ticks": [-30, -15, 0, 15, 30], "contour2": rht, "contour2_levels": topo_lvls},
                             p4_reg,
                         ),
                     })
@@ -1311,7 +1311,7 @@ def generate_showcase(
                     _q_single(rkey, "wind10m", rkey, rdir, rkey, r_w10, f"2 km \u00b7 {rt} \u00b7 10 m Wind & Vectors", "wind", 0.0, 30.0, "m/s", [0, 5, 10, 15, 20, 25, 30], alpha_ramp=(2.0, 8.0, 0.12), quiver_uv=r_uv10, mslp_hpa=r_ms)
                     if r_g10 is not None:
                         _q_single(rkey, "gust10m", rkey, rdir, rkey, r_g10, f"2 km \u00b7 {rt} \u00b7 10 m Wind Gust", "wind", 0.0, 36.0, "m/s", [0, 6, 12, 18, 24, 30, 36], alpha_ramp=(4.0, 10.0, 0.10))
-                    _q_single(rkey, "t2m", rkey, rdir, rkey, r_t2c, f"2 km \u00b7 {rt} \u00b7 2 m Temp & Terrain", "t2m", -35.0, 30.0, "\u00b0C", [-30, -20, -10, 0, 10, 20, 30], contour_data=r_t2c_sm, contour_levels=[0.0], contour2_data=rht, contour2_levels=topo_lvls)
+                    _q_single(rkey, "t2m", rkey, rdir, rkey, r_t2c, f"2 km \u00b7 {rt} \u00b7 2 m Temp & Terrain", "t2m", -35.0, 30.0, "\u00b0C", [-30, -20, -10, 0, 10, 20, 30], contour2_data=rht, contour2_levels=topo_lvls)
                     if r_tdc is not None:
                         _q_single(rkey, "td2m", rkey, rdir, rkey, r_tdc, f"2 km \u00b7 {rt} \u00b7 2 m Dewpoint", "td2m", -35.0, 25.0, "\u00b0C", [-30, -20, -10, 0, 10, 20])
                     if r_rh is not None:
