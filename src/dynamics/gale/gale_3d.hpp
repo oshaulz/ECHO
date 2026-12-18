@@ -98,7 +98,7 @@ public:
     void init_metrics_and_workspace(double dt_init);
     void rebuild_for_dt(double dt_new);
     void step_member_dynamics(State& state, int e, double dt, bool compute_res = true);
-    void apply_smagorinsky_and_filter6(double dt);
+    void apply_smagorinsky_and_filter6(State& state, int e, double dt);
     void step_wet_compacted_p3(State& state, double dt);
     void step_qdeim_radiation(State& state, double dt);
     void sync_qdeim_to_device();
@@ -115,7 +115,7 @@ private:
     double cached_dt_          = -1.0;
     bool   use_pcg_reference_  = false;
     bool   fp16_local_modes_   = true;
-    double diff_6th_factor_    = 0.06;
+    double diff_6th_factor_    = 0.10;
     int    tucker_audit_interval_ = 10;
     int    diag_interval_      = 1;
     int    step_counter_       = 0;
@@ -171,6 +171,10 @@ private:
     // (allocated only when n_ens > 1; for n_ens == 1, thp_buf_ & phi_adv_ hold the pre-physics snapshots!)
     View4D<Real> thp_pre_;
     View4D<Real> qv_pre_;
+
+    // Deferred diabatic thermal expansion dphi_diab = cp*(Rd/cv)*(pi/thv)*dthv [m^2 s^-2 K^-1]
+    // projected cleanly inside Step 3.4 Helmholtz RHS (eliminates end-of-step isochoric acoustic shocks!)
+    View4D<Real> dphi_diab_;
 
     // Persistent-thread wet-column stream compaction queues for 2M P3 (0.08 B/cell; no 3D cell queues!)
     View1D<uint8_t> wet_col_flags_;

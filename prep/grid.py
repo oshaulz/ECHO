@@ -44,6 +44,12 @@ PRESETS: dict[str, GridPreset] = {
         dx=2000.0, dy=2000.0, z_top=20000.0, dz_stretch=2.2,
         ref_lat=44.5, ref_lon=-79.5, truelat1=42.0, truelat2=47.0,
     ),
+    "southern_plains_2km": GridPreset(
+        name="southern_plains_2km",
+        nx=640, ny=512, nz=60,
+        dx=2000.0, dy=2000.0, z_top=32000.0, dz_stretch=1.8,
+        ref_lat=35.5, ref_lon=-95.0, truelat1=30.0, truelat2=42.0,
+    ),
     "great_lakes_3km": GridPreset(
         name="great_lakes_3km",
         nx=480, ny=320, nz=50,
@@ -118,7 +124,7 @@ def build_sleve_z_s(
     h_topo: np.ndarray,
     z_top: float,
     s1: float = 12000.0,
-    s2: float = 4000.0,
+    s2: float = 3500.0,
 ) -> np.ndarray:
     """Exact Python mirror of Grid::rebuild_metrics() SLEVE 3D cell-center heights z_s(k, j, i)."""
     h_arr = np.asarray(h_topo, dtype=np.float64)

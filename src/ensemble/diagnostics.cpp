@@ -34,37 +34,55 @@ ECHO_INLINE void lift_parcel_cape_cin(int nz, Real th_p0, Real qv_p0, Real T_p0,
 
     Real th_par = th_p0;
     Real qv_par = qv_p0;
-    Real cape = Real(0.0);
-    Real cin  = Real(0.0);
-    Real cin_pending = Real(0.0);
-    bool reached_lfc = false;
+    Real best_cape = Real(0.0);
+    Real best_cin  = Real(0.0);
+    Real cur_cape  = Real(0.0);
+    Real cur_lfc_cin = Real(0.0);
+    Real neg_cum   = Real(0.0);
+    bool in_pos    = false;
 
     for (int k = 1; k < nz; ++k) {
         Real pi_k = pi_c[k];
-        Real T_par = th_par * pi_k;
-        Real es = microphysics::esat_liquid(T_par);
-        Real qs = microphysics::qsat_from_es(es, p_c[k]);
-        if (qv_par > qs) {
-            Real dqs_dT = qs * lv_r / (rv_r * T_par * T_par);
-            Real dq = (qv_par - qs) / (Real(1.0) + (lv_r / cp_r) * dqs_dT);
-            qv_par -= dq;
-            th_par += (lv_r / (cp_r * pi_k)) * dq;
+        // 2-iteration pseudoadiabatic saturation adjustment (accurate across thick upper levels)
+        for (int iter = 0; iter < 2; ++iter) {
+            Real T_par = th_par * pi_k;
+            Real es = microphysics::esat_liquid(T_par);
+            Real qs = microphysics::qsat_from_es(es, p_c[k]);
+            if (qv_par > qs) {
+                Real dqs_dT = qs * lv_r / (rv_r * T_par * T_par);
+                Real dq = (qv_par - qs) / (Real(1.0) + (lv_r / cp_r) * dqs_dT);
+                qv_par -= dq;
+                th_par += (lv_r / (cp_r * pi_k)) * dq;
+            }
         }
         Real thv_par = th_par * (Real(1.0) + static_cast<Real>(phys::rv_rd_m1) * qv_par);
         Real buoy = g_r * ((thv_par - thv_env[k]) / thv_env[k]) * dz_c[k];
         if (buoy > Real(0.0)) {
-            if (!reached_lfc) {
-                cin = cin_pending;
-                reached_lfc = true;
+            // Primary-LFC state machine: snapshot cumulative negative buoyancy at the base of
+            // each contiguous tropospheric positive-buoyancy layer, selecting the layer with
+            // maximum CAPE so shallow k=1 superadiabatic blips never erase an elevated cap.
+            if (!in_pos) {
+                if (z_agl[k] < Real(12000.0)) {
+                    cur_lfc_cin = neg_cum;
+                    cur_cape = Real(0.0);
+                    in_pos = true;
+                }
             }
-            cape += buoy;
-        } else if (!reached_lfc && z_agl[k] < Real(6000.0)) {
-            cin_pending += buoy;  // Negative energy below LFC
+            if (in_pos) {
+                cur_cape += buoy;
+                if (cur_cape > best_cape) {
+                    best_cape = cur_cape;
+                    best_cin  = cur_lfc_cin;
+                }
+            }
+        } else {
+            in_pos = false;
+            neg_cum += buoy;
         }
     }
 
-    cape_out = cape;
-    cin_out  = reached_lfc ? cin : Real(0.0);
+    cape_out = best_cape;
+    cin_out  = best_cin;
 }
 
 // Compute Bunkers (2000) right-mover storm motion, 0-6 km bulk shear, and 0-1 / 0-3 km SRH

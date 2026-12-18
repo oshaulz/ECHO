@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal CMRA-style animated MP4 (or legacy GIF) generator & hotspot diagnostics for ECHO forecasts.
+"""Minimal NWS-style animated MP4 (or legacy GIF) generator & hotspot diagnostics for ECHO forecasts.
 
 Single-pane, pure-white (#FFFFFF) layout with slim left-hand colorbar, real Natural Earth
 50m vector coastlines/lakes/states/provinces/country borders projected into ECHO's exact
@@ -36,6 +36,11 @@ from grid import LambertConformalProjection
 from plot_branding import draw_branded_header
 
 try:
+    import hdf5plugin as _hdf5plugin  # noqa: F401  # Registers HDF5 Zstd (32015) plugin if installed
+except ImportError:
+    _hdf5plugin = None
+
+try:
     from netCDF4 import Dataset
 except ImportError:
     Dataset = None
@@ -45,7 +50,7 @@ try:
 except ImportError:
     Image = None
 
-# Continuous CMRA/NWS-style radar palette (0..75 dBZ)
+# Continuous NWS-style radar palette (0..75 dBZ)
 _DBZ_CMAP = LinearSegmentedColormap.from_list(
     "echo_dbz",
     [
@@ -612,7 +617,7 @@ def generate_gifs(
     fps: float | None = None,
     crf: int = 20,
 ) -> list[Path]:
-    """Render minimal CMRA-style forecast animations (.mp4 default, or legacy .gif) with 15-min cadence support."""
+    """Render minimal NWS-style forecast animations (.mp4 default, or legacy .gif) with 15-min cadence support."""
     if Dataset is None:
         raise RuntimeError("netCDF4 package is required for make_gifs.py")
     if fmt not in ("mp4", "gif"):
@@ -800,7 +805,7 @@ def generate_gifs(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Minimal CMRA-style MP4/GIF generator & hotspot diagnostics for ECHO")
+    ap = argparse.ArgumentParser(description="Minimal NWS-style MP4/GIF generator & hotspot diagnostics for ECHO")
     ap.add_argument("--forecast", required=True, help="ECHO forecast NetCDF-4 file")
     ap.add_argument("--out-dir", default="./viz_na", help="Output directory for animations & PNGs")
     ap.add_argument("--stride", type=int, default=None, help="Downsample stride (default: auto 4 for continental, 2 for regional)")

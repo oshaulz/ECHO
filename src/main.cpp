@@ -14,6 +14,7 @@
 #include "io/snapshot_writer.hpp"
 #include "physics/surface/surface_layer.hpp"
 
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -57,10 +58,13 @@ void sync_surface_ic_diagnostics(const echo::Grid& grid,
                 for (int e = 0; e < ne; ++e) {
                     echo::Real pi0 = Kokkos::max(echo::Real(0.2), pib(0, j, i) + pip(e, 0, j, i));
                     echo::Real dt0 = echo::Real(0.5) * (thp(e, 0, j, i) - thp_mean) * pi0;
-                    echo::Real cap = (swe(e, j, i) > echo::Real(0.01)) ? echo::Real(273.15) : echo::Real(340.0);
+                    const bool has_snow = (swe(e, j, i) > echo::Real(1.0));
+                    echo::Real cap = has_snow ? echo::Real(273.15) : echo::Real(340.0);
                     echo::Real ts0 = Kokkos::max(echo::Real(200.0), Kokkos::min(cap, tsoil(e, 0, j, i) + dt0));
                     tsoil(e, 0, j, i) = ts0;
-                    tskin(e, j, i)    = ts0;
+                    tskin(e, j, i) = has_snow
+                                         ? ts0
+                                         : Kokkos::max(echo::Real(200.0), Kokkos::min(cap, tskin(e, j, i) + dt0));
                 }
             });
     }
@@ -99,12 +103,15 @@ void couple_soil_to_da_increment(const echo::Grid& grid,
             echo::Real pi0 = Kokkos::max(echo::Real(0.2), pib(0, j, i) + pip(e, 0, j, i));
             echo::Real dT0 = (thp(e, 0, j, i) - bg_thp(e, 0, j, i)) * pi0;
             dT0 = Kokkos::max(echo::Real(-8.0), Kokkos::min(echo::Real(8.0), dT0));
-            echo::Real cap = (swe(e, j, i) > echo::Real(0.01)) ? echo::Real(273.15) : echo::Real(340.0);
+            const bool has_snow = (swe(e, j, i) > echo::Real(1.0));
+            echo::Real cap = has_snow ? echo::Real(273.15) : echo::Real(340.0);
             echo::Real t0_new = Kokkos::max(echo::Real(200.0), Kokkos::min(cap, tsoil(e, 0, j, i) + echo::Real(0.75) * dT0));
             echo::Real t1_new = Kokkos::max(echo::Real(200.0), Kokkos::min(echo::Real(340.0), tsoil(e, 1, j, i) + echo::Real(0.35) * dT0));
             tsoil(e, 0, j, i) = t0_new;
             tsoil(e, 1, j, i) = t1_new;
-            tskin(e, j, i)    = t0_new;
+            tskin(e, j, i) = has_snow
+                                 ? t0_new
+                                 : Kokkos::max(echo::Real(200.0), Kokkos::min(cap, tskin(e, j, i) + echo::Real(0.75) * dT0));
         });
 }
 
@@ -132,21 +139,26 @@ void print_usage() {
               << "  --init <file>         Input echo_init.nc (GDPS/RDPS/RAP/RRFS + WCPS/GLERL + DEM)\n"
               << "  --lbc <file>          Time-varying echo_lbc.nc for Davies boundary sponge & spectral nudging\n"
               << "  --obs <file>          SWOB-ML / buoy / sonde observations CSV\n"
+              << "  --mrms-goes <file>    Full-domain MRMS+GOES NetCDF-4 (Pass A storm init + aloft clear-air)\n"
+              << "  --gridded-da <file>   Gridded DA: 4D multi-radar (u,v,dBZ,dual-pol) + Helmholtz balance (Pass B)\n"
               << "  --fused-radar <file>  Fused multi-radar CF-1.10 NetCDF-4 (u,v,w,dBZ,dual-pol)\n"
-              << "  --radar-nudge         Apply gentle dual-pol P3 & moisture spin-up nudging\n"
+              << "  --radar-nudge         Enable Gridded DA (3D winds + dual-pol P3 + updraft/Helmholtz balance)\n"
               << "  --restart-in <file>   Warm-start ensemble state from previous cycle restart\n"
-              << "  --restart-out <file>  Save ensemble restart state at end of run (6-min/1h cycling)\n"
+              << "  --restart-out <file>  Save ensemble restart state at end of run (15-min/1h cycling)\n"
               << "  --out <file>          Output CF-1.10 NetCDF-4 ensemble forecast (default: echo_forecast.nc)\n"
               << "  --n-ens <N>           Ensemble member count (default: 16; 1 = deterministic)\n"
               << "  --hours <H>           Forecast duration in hours (default: 6.0)\n"
               << "  --minutes <M>         Forecast duration in minutes (overrides --hours)\n"
               << "  --dt <sec>            Macro-timestep [s] (default: 60.0 GALE; 10.0 RK3-HEVI)\n"
               << "  --out-interval <sec>  Forecast output cadence [s] (default: 1800)\n"
-              << "  --iau-steps <N>       IAU ramp steps after DA analysis (default: 10)\n"
+              << "  --iau-steps <N>       IAU ramp steps after warm-cycle LETKF analysis (default: 10)\n"
               << "  --horiz-loc <m>       LETKF horizontal localization half-width [m] (default: 40000)\n"
               << "  --no-letkf            Skip LETKF / 4D-MM-LETKF assimilation even if obs are supplied\n"
               << "  --no-stochastic       Disable SPPT/SKEB stochastic perturbations\n"
-              << "  --no-members          Omit per-member 4D arrays from forecast output (smaller file)\n"
+              << "  --members-mode <mode> 4D member export mode: all (default) | radar | none\n"
+              << "  --no-members          Alias for --members-mode none (PMM & 40 km NMEP still written)\n"
+              << "  --compress <codec>    NetCDF-4 compression: deflate (default) | zstd | none\n"
+              << "  --io-sync-interval <N> Call nc_sync every N output frames (default: 4; 0 = close only)\n"
               << "  --seed <int>          PRNG seed for ensemble IC & SPPT/SKEB (default: 424242)\n";
 }
 
@@ -319,6 +331,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg) {
     const std::string& init_path        = rcfg.io.init_path;
     const std::string& lbc_path         = rcfg.io.lbc_path;
     const std::string& obs_path         = rcfg.io.obs_path;
+    const std::string& mrms_goes_path   = rcfg.io.mrms_goes_path;
     const std::string& fused_radar_path = rcfg.io.fused_radar_path;
     const std::string& restart_in_path  = rcfg.io.restart_in_path;
     const std::string& restart_out_path = rcfg.io.restart_out_path;
@@ -331,7 +344,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg) {
     const int      iau_steps          = rcfg.letkf.iau_steps;
     const bool     enable_letkf       = rcfg.letkf.enabled;
     const bool     enable_radar_nudge = rcfg.io.radar_nudge;
-    const bool     save_members       = rcfg.io.save_members;
+    const echo::MembersExportMode members_mode = rcfg.io.members_mode;
     const uint64_t seed               = rcfg.model.rng_seed;
 
     if (init_path.empty()) {
@@ -386,7 +399,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg) {
     // 4. Balanced zero-mean IC perturbations for cold-started ensembles
     if (n_ens > 1 && !warm_started) {
         echo::ensemble::StochasticEngine::add_ic_perturbations(
-            *grid, *state, echo::Real(0.8), echo::Real(1.2), echo::Real(0.0006), seed, 8);
+            *grid, *state, echo::Real(0.8), echo::Real(1.2), echo::Real(0.0005), seed, 8, ref.get());
         echo::gale::hydrostatic_terrain_rebalance(*grid, *ref, *state, true);
         sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/true);
         std::cout << "  Ensemble  : Generated " << n_ens << " hydrostatically balanced IC members\n";
@@ -394,17 +407,12 @@ int run_real_case_gale(const echo::RunConfig& rcfg) {
         sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
     }
 
-    // 5. Optional gentle fused-radar dual-pol P3 spin-up nudging
-    echo::io::FusedRadarConfig radar_cfg;
-    if (!fused_radar_path.empty() && enable_radar_nudge) {
-        if (echo::io::apply_fused_radar_nudging(fused_radar_path, *grid, *ref, radar_cfg, *state)) {
-            std::cout << "  RadarSpin : Applied dual-pol P3 hydrometeor & moisture nudging from "
-                      << fused_radar_path << "\n";
-        }
-    }
-
-    // 5b. Load surface/upper-air obs CSV; for deterministic (n_ens == 1) / --no-letkf runs,
-    // apply zero-VRAM host-CPU Barnes/OI assimilation BEFORE Gale3DDycore allocates GPU workspace!
+    // 5. Load surface/upper-air obs CSV.
+    //    - On cold starts (!warm_started) or deterministic runs (n_ens == 1 / --no-letkf):
+    //      apply spread-preserving ensemble-mean Barnes/OI (eliminates GDPS surface bias, couples
+    //      t_skin/t_soil/PBL, preserves 100% ensemble spread, and avoids redundant zero-spread cold LETKF).
+    //    - On warm-started ensembles (warm_started && enable_letkf && n_ens >= 2):
+    //      flow-dependent 4D-MM-LETKF runs BEFORE Gridded DA using genuine forecast error covariances.
     std::vector<echo::da::Observation> all_obs;
     int holdout_skipped = 0;
     if (!obs_path.empty()) {
@@ -413,26 +421,37 @@ int run_real_case_gale(const echo::RunConfig& rcfg) {
                       << " (" << holdout_skipped << " blind holdout stations excluded)\n";
         }
     }
-    if (!(enable_letkf && n_ens >= 2) && !all_obs.empty()) {
-        echo::io::apply_surface_obs_oi(*grid, *ref, all_obs, *state);
+    const bool run_warm_letkf = (warm_started && enable_letkf && n_ens >= 2);
+    if (!run_warm_letkf && !all_obs.empty()) {
+        if (echo::io::apply_surface_obs_oi(*grid, *ref, all_obs, *state) > 0) {
+            sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
+        }
     }
 
     // 6. Initialize ECHO-GALE 3D semi-implicit dynamical core (with SPPT/SKEB & 3D SLEVE Helmholtz)
     echo::gale::Gale3DDycore dycore(*grid, *ref, mcfg, gcfg);
     dycore.import_from_state(*state);
 
-    // 7. Load fused multi-radar superobs and run Horizontal-SO(2) 4D-MM-LETKF (when n_ens >= 2)
-    if (!fused_radar_path.empty()) {
-        size_t before = all_obs.size();
-        if (echo::io::load_fused_radar_obs(fused_radar_path, *grid, radar_cfg, all_obs)) {
-            std::cout << "  FusedRadar: Extracted " << (all_obs.size() - before)
+    // 7. Run Horizontal-SO(2) 4D-MM-LETKF BEFORE Pass A/B radar assimilation (warm cycles, or legacy
+    //    --fused-radar superob mode without --gridded-da/--radar-nudge).
+    //    Always skip RadarDBZ & 3D wind superobs when Gridded DA is active so MM-LETKF never
+    //    double-assimilates winds or warps radar-locked storms.
+    std::vector<echo::da::Observation> letkf_obs;
+    if (run_warm_letkf) {
+        letkf_obs = all_obs;
+    }
+    if (enable_letkf && n_ens >= 2 && !fused_radar_path.empty() && !enable_radar_nudge) {
+        echo::io::FusedRadarConfig radar_cfg;
+        size_t before = letkf_obs.size();
+        if (echo::io::load_fused_radar_obs(fused_radar_path, *grid, radar_cfg, letkf_obs)) {
+            std::cout << "  FusedRadar: Extracted " << (letkf_obs.size() - before)
                       << " support-weighted (u,v,w,dBZ) superobs from " << fused_radar_path << "\n";
         }
     }
 
     bool use_iau = false;
     echo::da::IAUIncrement iau_inc;
-    if (enable_letkf && n_ens >= 2 && !all_obs.empty()) {
+    if (enable_letkf && n_ens >= 2 && !letkf_obs.empty()) {
         // Stash only the 6 IAU background fields directly into iau_inc (eliminates 5.83 GB bg_copy State!)
         if (iau_steps > 0) {
             iau_inc = echo::da::IAUIncrement(grid->cfg, iau_steps);
@@ -455,7 +474,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg) {
         mda_cfg.letkf_cfg.weight_stride_xy      = rcfg.letkf.weight_stride_xy;
         mda_cfg.letkf_cfg.weight_stride_z       = rcfg.letkf.weight_stride_z;
         bool has_w3d_obs = false;
-        for (const auto& o : all_obs) {
+        for (const auto& o : letkf_obs) {
             if (o.type == static_cast<int>(echo::da::ObsType::W3D)) { has_w3d_obs = true; break; }
         }
         mda_cfg.letkf_cfg.assimilate_w          = has_w3d_obs;
@@ -465,7 +484,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg) {
 
         auto t_da0 = std::chrono::steady_clock::now();
         auto mstats = echo::gale::GaleMorphingLETKF::assimilate(
-            *grid, *ref, dycore.helmholtz(), mda_cfg, all_obs, *state);
+            *grid, *ref, dycore.helmholtz(), mda_cfg, letkf_obs, *state);
         Kokkos::fence();
         double da_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_da0).count();
 
@@ -539,8 +558,42 @@ int run_real_case_gale(const echo::RunConfig& rcfg) {
         } else if (iau_steps > 0) {
             iau_inc = echo::da::IAUIncrement();
         }
-        dycore.import_from_state(*state);
     }
+
+    // 7b. Pass A: Full-domain MRMS+GOES storm seeding & strictly gated aloft clear-air suppression
+    //     (runs AFTER MM-LETKF/IAU swap so t=0 storm state is never rewound or morphed!)
+    if (!mrms_goes_path.empty()) {
+        echo::io::FusedRadarConfig mrms_cfg;
+        mrms_cfg.nudge_weight        = 0.65;
+        mrms_cfg.clear_air_z_min_m   = 1500.0;
+        mrms_cfg.clear_air_qv_cap_rh = 0.85;
+        if (echo::io::apply_fused_radar_nudging(mrms_goes_path, *grid, *ref, mrms_cfg, *state)) {
+            std::cout << "  MRMS+GOES : Applied Pass-A full-domain P3 & aloft clear-air analysis from "
+                      << mrms_goes_path << "\n";
+        }
+    }
+
+    // 7c. Pass B: Regional 4D multi-radar Gridded DA (3D u/v + exact P3 inverse + updraft balance + SLEVE Helmholtz)
+    if (!fused_radar_path.empty() && enable_radar_nudge) {
+        echo::io::GriddedDAConfig gda_cfg;
+        gda_cfg.projection_dt_s = dt;
+        echo::io::GriddedDAStats gda_st;
+        if (echo::io::apply_gridded_radar_da(
+                fused_radar_path, *grid, *ref, gda_cfg, *state, &dycore.helmholtz(), &gda_st)) {
+            const bool assimilated_winds = (gda_st.n_uv_cells > 0 || gda_st.n_w_levels > 0);
+            dycore.invalidate_halos();
+            std::cout << "  GriddedDA : Assimilated 4D multi-radar analysis from " << fused_radar_path
+                      << " (uv=" << gda_st.n_uv_cells << " [sup2=" << gda_st.n_sup2_cells
+                      << ", sup1=" << gda_st.n_sup1_cells << "], w=" << gda_st.n_w_levels
+                      << ", wet=" << gda_st.n_wet_cells << ", updraft=" << gda_st.n_updraft_cells;
+            if (assimilated_winds) {
+                std::cout << ", helm_res=" << std::scientific << std::setprecision(2)
+                          << gda_st.max_helm_rel_res << std::fixed;
+            }
+            std::cout << ")\n";
+        }
+    }
+    dycore.import_from_state(*state);
 
     // 8. Open optional time-varying Davies LBC & spectral-nudging streamer
     echo::io::LBCStreamer lbc;
@@ -562,8 +615,15 @@ int run_real_case_gale(const echo::RunConfig& rcfg) {
     }
 
     echo::io::ForecastWriter writer;
-    bool has_writer = writer.create(out_path, meta, *grid, *state, save_members);
+    echo::io::ForecastWriterOptions fw_opts;
+    fw_opts.members_mode  = members_mode;
+    fw_opts.compress      = rcfg.io.compress;
+    fw_opts.sync_interval = rcfg.io.sync_interval;
+    bool has_writer = writer.create(out_path, meta, *grid, *state, fw_opts);
     if (has_writer) {
+        std::cout << "  ForecastIO: " << out_path << " (compress=" << echo::to_string(writer.active_compression())
+                  << ", sync_interval=" << fw_opts.sync_interval
+                  << ", members=" << echo::to_string(members_mode) << ")\n";
         writer.append_step(0.0, *grid, *ref, *state, ens_diag);
     }
 
@@ -744,6 +804,8 @@ int run_real_case(int argc, char* argv[]) {
             else if (arg == "--init")         rcfg.io.init_path = next_val(arg);
             else if (arg == "--lbc")          rcfg.io.lbc_path = next_val(arg);
             else if (arg == "--obs")          rcfg.io.obs_path = next_val(arg);
+            else if (arg == "--mrms-goes")    rcfg.io.mrms_goes_path = next_val(arg);
+            else if (arg == "--gridded-da")   { rcfg.io.fused_radar_path = next_val(arg); rcfg.io.radar_nudge = true; }
             else if (arg == "--fused-radar")  rcfg.io.fused_radar_path = next_val(arg);
             else if (arg == "--restart-in")   rcfg.io.restart_in_path = next_val(arg);
             else if (arg == "--restart-out")  rcfg.io.restart_out_path = next_val(arg);
@@ -758,7 +820,43 @@ int run_real_case(int argc, char* argv[]) {
             else if (arg == "--no-letkf")     rcfg.letkf.enabled = false;
             else if (arg == "--no-stochastic") { explicit_stoch_override = true; cli_stoch_val = false; }
             else if (arg == "--radar-nudge")  rcfg.io.radar_nudge = true;
-            else if (arg == "--no-members")   rcfg.io.save_members = false;
+            else if (arg == "--members-mode") {
+                std::string mv = next_val(arg);
+                if (missing_val) return 1;
+                for (char& c : mv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (mv == "none" || mv == "off") {
+                    rcfg.io.members_mode = echo::MembersExportMode::None;
+                    rcfg.io.save_members = false;
+                } else if (mv == "radar") {
+                    rcfg.io.members_mode = echo::MembersExportMode::Radar;
+                    rcfg.io.save_members = true;
+                } else if (mv == "all") {
+                    rcfg.io.members_mode = echo::MembersExportMode::All;
+                    rcfg.io.save_members = true;
+                } else {
+                    std::cerr << "[ECHO] Invalid --members-mode '" << mv << "' (expected: all | radar | none)\n";
+                    return 1;
+                }
+            }
+            else if (arg == "--no-members")   { rcfg.io.save_members = false; rcfg.io.members_mode = echo::MembersExportMode::None; }
+            else if (arg == "--compress") {
+                std::string cv = next_val(arg);
+                if (missing_val) return 1;
+                for (char& c : cv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (cv == "none" || cv == "off") {
+                    rcfg.io.compress = echo::ForecastCompression::None;
+                } else if (cv == "deflate" || cv == "zlib") {
+                    rcfg.io.compress = echo::ForecastCompression::Deflate;
+                } else if (cv == "zstd" || cv == "zstandard") {
+                    rcfg.io.compress = echo::ForecastCompression::Zstd;
+                } else {
+                    std::cerr << "[ECHO] Invalid --compress '" << cv << "' (expected: deflate | zstd | none)\n";
+                    return 1;
+                }
+            }
+            else if (arg == "--io-sync-interval") {
+                rcfg.io.sync_interval = std::max(0, std::stoi(next_val(arg)));
+            }
             else if (arg == "--seed")         rcfg.model.rng_seed = std::stoull(next_val(arg));
             else if (arg == "--help" || arg == "-h") {
                 print_usage();
@@ -796,6 +894,7 @@ int run_real_case(int argc, char* argv[]) {
     const std::string& init_path = rcfg.io.init_path;
     const std::string& lbc_path = rcfg.io.lbc_path;
     const std::string& obs_path = rcfg.io.obs_path;
+    const std::string& mrms_goes_path = rcfg.io.mrms_goes_path;
     const std::string& fused_radar_path = rcfg.io.fused_radar_path;
     const std::string& restart_in_path = rcfg.io.restart_in_path;
     const std::string& restart_out_path = rcfg.io.restart_out_path;
@@ -808,7 +907,7 @@ int run_real_case(int argc, char* argv[]) {
     const int iau_steps = rcfg.letkf.iau_steps;
     const bool enable_letkf = rcfg.letkf.enabled;
     const bool enable_radar_nudge = rcfg.io.radar_nudge;
-    const bool save_members = rcfg.io.save_members;
+    const echo::MembersExportMode members_mode = rcfg.io.members_mode;
     const uint64_t seed = rcfg.model.rng_seed;
 
     if (init_path.empty()) {
@@ -861,7 +960,7 @@ int run_real_case(int argc, char* argv[]) {
     // 3. Add balanced zero-mean initial-condition perturbations for cold-started ensembles
     if (n_ens > 1 && !warm_started) {
         echo::ensemble::StochasticEngine::add_ic_perturbations(
-            *grid, *state, echo::Real(0.8), echo::Real(1.2), echo::Real(0.0006), seed, 8);
+            *grid, *state, echo::Real(0.8), echo::Real(1.2), echo::Real(0.0005), seed, 8, ref.get());
         echo::da::hydrostatic_rebalance(*grid, *ref, *state);
         sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/true);
         std::cout << "  Ensemble  : Generated " << n_ens << " hydrostatically balanced IC members\n";
@@ -869,16 +968,8 @@ int run_real_case(int argc, char* argv[]) {
         sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
     }
 
-    // 4. Optional gentle fused-radar dual-pol P3 spin-up nudging
-    echo::io::FusedRadarConfig radar_cfg;
-    if (!fused_radar_path.empty() && enable_radar_nudge) {
-        if (echo::io::apply_fused_radar_nudging(fused_radar_path, *grid, *ref, radar_cfg, *state)) {
-            std::cout << "  RadarSpin : Applied dual-pol P3 hydrometeor & moisture nudging from "
-                      << fused_radar_path << "\n";
-        }
-    }
-
-    // 5. Load surface/upper-air obs + fused multi-radar obs and run GPU LETKF + IAU (or host OI if deterministic)
+    // 4. Load surface/upper-air obs CSV; cold starts & deterministic runs use spread-preserving Mean-OI;
+    //    warm-started ensembles run GPU LETKF + IAU BEFORE Pass A/B radar assimilation.
     std::vector<echo::da::Observation> all_obs;
     int holdout_skipped = 0;
     if (!obs_path.empty()) {
@@ -887,20 +978,29 @@ int run_real_case(int argc, char* argv[]) {
                       << " (" << holdout_skipped << " blind holdout stations excluded)\n";
         }
     }
-    if (!(enable_letkf && n_ens >= 2) && !all_obs.empty()) {
-        echo::io::apply_surface_obs_oi(*grid, *ref, all_obs, *state);
+    const bool run_warm_letkf = (warm_started && enable_letkf && n_ens >= 2);
+    if (!run_warm_letkf && !all_obs.empty()) {
+        if (echo::io::apply_surface_obs_oi(*grid, *ref, all_obs, *state) > 0) {
+            sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
+        }
     }
-    if (!fused_radar_path.empty()) {
-        size_t before = all_obs.size();
-        if (echo::io::load_fused_radar_obs(fused_radar_path, *grid, radar_cfg, all_obs)) {
-            std::cout << "  FusedRadar: Extracted " << (all_obs.size() - before)
+
+    std::vector<echo::da::Observation> letkf_obs;
+    if (run_warm_letkf) {
+        letkf_obs = all_obs;
+    }
+    if (enable_letkf && n_ens >= 2 && !fused_radar_path.empty() && !enable_radar_nudge) {
+        echo::io::FusedRadarConfig radar_cfg;
+        size_t before = letkf_obs.size();
+        if (echo::io::load_fused_radar_obs(fused_radar_path, *grid, radar_cfg, letkf_obs)) {
+            std::cout << "  FusedRadar: Extracted " << (letkf_obs.size() - before)
                       << " support-weighted (u,v,w,dBZ) superobs from " << fused_radar_path << "\n";
         }
     }
 
     bool use_iau = false;
     echo::da::IAUIncrement iau_inc;
-    if (enable_letkf && n_ens >= 2 && !all_obs.empty()) {
+    if (enable_letkf && n_ens >= 2 && !letkf_obs.empty()) {
         echo::State bg_copy(grid->cfg);
         if (iau_steps > 0) {
             Kokkos::deep_copy(bg_copy.u, state->u);
@@ -922,13 +1022,13 @@ int run_real_case(int argc, char* argv[]) {
         lcfg.weight_stride_xy = rcfg.letkf.weight_stride_xy;
         lcfg.weight_stride_z = rcfg.letkf.weight_stride_z;
         bool has_w3d_obs = false;
-        for (const auto& o : all_obs) {
+        for (const auto& o : letkf_obs) {
             if (o.type == static_cast<int>(echo::da::ObsType::W3D)) { has_w3d_obs = true; break; }
         }
         lcfg.assimilate_w = has_w3d_obs;
 
         auto t_da0 = std::chrono::steady_clock::now();
-        auto stats = echo::da::assimilate_letkf(*grid, *ref, lcfg, all_obs, *state);
+        auto stats = echo::da::assimilate_letkf(*grid, *ref, lcfg, letkf_obs, *state);
         Kokkos::fence();
         double da_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_da0).count();
 
@@ -952,6 +1052,33 @@ int run_real_case(int argc, char* argv[]) {
         }
     }
 
+    // 5a. Pass A: Full-domain MRMS+GOES storm seeding & strictly gated aloft clear-air suppression
+    if (!mrms_goes_path.empty()) {
+        echo::io::FusedRadarConfig mrms_cfg;
+        mrms_cfg.nudge_weight        = 0.65;
+        mrms_cfg.clear_air_z_min_m   = 1500.0;
+        mrms_cfg.clear_air_qv_cap_rh = 0.85;
+        if (echo::io::apply_fused_radar_nudging(mrms_goes_path, *grid, *ref, mrms_cfg, *state)) {
+            std::cout << "  MRMS+GOES : Applied Pass-A full-domain P3 & aloft clear-air analysis from "
+                      << mrms_goes_path << "\n";
+        }
+    }
+
+    // 5b. Pass B: Regional Gridded DA (4D multi-radar winds + exact P3 inverse + updraft balance; RK3-HEVI)
+    if (!fused_radar_path.empty() && enable_radar_nudge) {
+        echo::io::GriddedDAConfig gda_cfg;
+        gda_cfg.enable_helmholtz_project = false;
+        echo::io::GriddedDAStats gda_st;
+        if (echo::io::apply_gridded_radar_da(
+                fused_radar_path, *grid, *ref, gda_cfg, *state, nullptr, &gda_st)) {
+            std::cout << "  GriddedDA : Assimilated 4D multi-radar analysis from " << fused_radar_path
+                      << " (uv=" << gda_st.n_uv_cells << " [sup2=" << gda_st.n_sup2_cells
+                      << ", sup1=" << gda_st.n_sup1_cells << "], w=" << gda_st.n_w_levels
+                      << ", wet=" << gda_st.n_wet_cells << ", updraft=" << gda_st.n_updraft_cells
+                      << ", rk3_hevi)\n";
+        }
+    }
+
     // 6. Open optional time-varying Davies LBC streamer
     echo::io::LBCStreamer lbc;
     if (!lbc_path.empty()) {
@@ -965,8 +1092,15 @@ int run_real_case(int argc, char* argv[]) {
     echo::Dycore dycore(*grid, *ref, mcfg);
     echo::ensemble::EnsembleDiagnostics ens_diag(grid->cfg);
     echo::io::ForecastWriter writer;
-    bool has_writer = writer.create(out_path, meta, *grid, *state, save_members);
+    echo::io::ForecastWriterOptions fw_opts;
+    fw_opts.members_mode  = members_mode;
+    fw_opts.compress      = rcfg.io.compress;
+    fw_opts.sync_interval = rcfg.io.sync_interval;
+    bool has_writer = writer.create(out_path, meta, *grid, *state, fw_opts);
     if (has_writer) {
+        std::cout << "  ForecastIO: " << out_path << " (compress=" << echo::to_string(writer.active_compression())
+                  << ", sync_interval=" << fw_opts.sync_interval
+                  << ", members=" << echo::to_string(members_mode) << ")\n";
         writer.append_step(0.0, *grid, *ref, *state, ens_diag);
     }
 

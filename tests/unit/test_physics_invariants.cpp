@@ -2,7 +2,12 @@
 #include "core/map_projection.hpp"
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
+#include "dynamics/gale/gale_3d.hpp"
+#include "dynamics/gale/gale_da.hpp"
+#include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
+#include "ensemble/stochastic.hpp"
+#include "physics/microphysics/p3.hpp"
 #include "physics/microphysics/p3_column.hpp"
 #include "physics/radiation/radiation_column.hpp"
 #include "physics/surface/surface_column.hpp"
@@ -1470,6 +1475,444 @@ void test_nocturnal_diurnal_column_physics() {
           "24h snow diurnal cycle warms midday (T_skin<=273.15 K), cools 5.5..15 K overnight, zero ringing, consistent T2m");
 }
 
+// ============================================================================
+// 10. Tier-1 Convective Blowup & Nocturnal Physics Fix Proofs
+// ============================================================================
+void test_tier1_convective_and_nocturnal_fixes() {
+    std::cout << "\n[Test 10] Tier-1 Convective Blowup & Nocturnal Physics Fix Proofs\n";
+
+    // 10.1 Track 1: Mesoscale, solenoidal, decorrelated, saturation-capped IC perturbations,
+    //      exact C-grid curl SKEB, water-conserving SPPT, & top-down hydrostatic_terrain_rebalance
+    {
+        echo::GridConfig scfg;
+        scfg.nx = 48; scfg.ny = 48; scfg.nz = 16;
+        scfg.dx = 2000.0; scfg.dy = 2000.0; scfg.z_top = 14000.0;
+        scfg.bc_x = echo::BoundaryType::Davies;
+        scfg.bc_y = echo::BoundaryType::Davies;
+        scfg.n_ens = 4;
+        echo::Grid sg(scfg);
+        echo::ReferenceState sr(sg);
+        sr.init_constant_N(sg, 296.0, 0.01);
+        echo::State ss(scfg);
+        // Warm moist boundary layer (RH = 0.89) to verify 0.92 * qsat IC cap
+        auto h_qv0 = Kokkos::create_mirror_view(ss.qv);
+        auto h_thb = sr.host_theta_bar();
+        auto h_pib = sr.host_pi_bar();
+        auto h_zs  = sg.host_z_s();
+        for (int e = 0; e < scfg.n_ens; ++e) {
+            for (int k = 0; k < scfg.nz; ++k) {
+                for (int j = 0; j < scfg.ny_tot(); ++j) {
+                    for (int i = 0; i < scfg.nx_tot(); ++i) {
+                        double tk = static_cast<double>(h_thb(k, j, i) * h_pib(k, j, i));
+                        double pk = echo::phys::p0 * std::pow(static_cast<double>(h_pib(k, j, i)), echo::phys::cp / echo::phys::Rd);
+                        double qsl = static_cast<double>(echo::microphysics::qsat_from_es(
+                            echo::microphysics::esat_liquid(static_cast<echo::Real>(tk)), static_cast<echo::Real>(pk)));
+                        h_qv0(e, k, j, i) = static_cast<echo::Real>(0.89 * qsl);
+                    }
+                }
+            }
+        }
+        Kokkos::deep_copy(ss.qv, h_qv0);
+
+        echo::ensemble::StochasticEngine::add_ic_perturbations(
+            sg, ss, echo::Real(0.8), echo::Real(1.2), echo::Real(0.0005), 20261205ULL, 8, &sr);
+
+        auto h_u   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ss.u);
+        auto h_v   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ss.v);
+        auto h_thp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ss.theta_p);
+        auto h_qv  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ss.qv);
+
+        // (a) Exact discrete solenoidal divergence on interior cells
+        double max_ic_div = 0.0;
+        for (int e = 0; e < scfg.n_ens; ++e) {
+            for (int k = 0; k < scfg.nz; ++k) {
+                for (int j = 0; j < scfg.ny; ++j) {
+                    const int gj = scfg.ng + j;
+                    for (int i = 0; i < scfg.nx; ++i) {
+                        const int gi = scfg.ng + i;
+                        double div = (static_cast<double>(h_u(e, k, gj, gi + 1)) - static_cast<double>(h_u(e, k, gj, gi))) / scfg.dx +
+                                     (static_cast<double>(h_v(e, k, gj + 1, gi)) - static_cast<double>(h_v(e, k, gj, gi))) / scfg.dy;
+                        max_ic_div = std::max(max_ic_div, std::abs(div));
+                    }
+                }
+            }
+        }
+
+        // (b) Mesoscale correlation length (lag-1 = 2 km, lag-6 = 12 km) & decorrelation corr(theta', qv')
+        double sum_t2 = 0.0, sum_q2 = 0.0, sum_tq = 0.0;
+        double sum_lag1 = 0.0, sum_lag6 = 0.0, n_l1 = 0.0, n_l6 = 0.0;
+        double max_cap_excess = 0.0;
+        for (int e = 0; e < scfg.n_ens; ++e) {
+            for (int j = 0; j < scfg.ny; ++j) {
+                const int gj = scfg.ng + j;
+                for (int i = 0; i < scfg.nx; ++i) {
+                    const int gi = scfg.ng + i;
+                    double dt = static_cast<double>(h_thp(e, 0, gj, gi));
+                    double dq = static_cast<double>(h_qv(e, 0, gj, gi) - h_qv0(e, 0, gj, gi));
+                    sum_t2 += dt * dt;
+                    sum_q2 += dq * dq;
+                    sum_tq += dt * dq;
+                    if (i + 1 < scfg.nx) { sum_lag1 += dt * static_cast<double>(h_thp(e, 0, gj, gi + 1)); n_l1 += 1.0; }
+                    if (i + 6 < scfg.nx) { sum_lag6 += dt * static_cast<double>(h_thp(e, 0, gj, gi + 6)); n_l6 += 1.0; }
+
+                    double tk = static_cast<double>((h_thb(0, gj, gi) + h_thp(e, 0, gj, gi)) * h_pib(0, gj, gi));
+                    double pk = echo::phys::p0 * std::pow(static_cast<double>(h_pib(0, gj, gi)), echo::phys::cp / echo::phys::Rd);
+                    double qsl = static_cast<double>(echo::microphysics::qsat_from_es(
+                        echo::microphysics::esat_liquid(static_cast<echo::Real>(tk)), static_cast<echo::Real>(pk)));
+                    double qcap = std::max(static_cast<double>(h_qv0(e, 0, gj, gi)), 0.92 * qsl);
+                    max_cap_excess = std::max(max_cap_excess, static_cast<double>(h_qv(e, 0, gj, gi)) - qcap);
+                }
+            }
+        }
+        const double var_t = sum_t2 / (scfg.n_ens * scfg.ny * scfg.nx);
+        const double corr_tq = (sum_t2 > 0.0 && sum_q2 > 0.0) ? (sum_tq / std::sqrt(sum_t2 * sum_q2)) : 0.0;
+        const double ac_lag1 = (var_t > 0.0) ? ((sum_lag1 / n_l1) / var_t) : 0.0;
+        const double ac_lag6 = (var_t > 0.0) ? ((sum_lag6 / n_l6) / var_t) : 0.0;
+
+        std::cout << std::scientific << std::setprecision(2)
+                  << "  [10.1] IC max|div|=" << max_ic_div
+                  << std::fixed << std::setprecision(3)
+                  << " ac(2km)=" << ac_lag1 << " ac(12km)=" << ac_lag6
+                  << " corr(th',qv')=" << corr_tq
+                  << " max_qcap_excess=" << std::scientific << std::setprecision(2) << max_cap_excess << "\n" << std::fixed;
+        check(max_ic_div < 1.0e-6 && ac_lag1 > 0.92 && ac_lag6 > 0.55 &&
+                  std::abs(corr_tq) < 0.35 && max_cap_excess <= 1.0e-5,
+              "Track 1 (10.1): IC perturbations are exact solenoidal, mesoscale, decorrelated, & <=max(qv0,0.92*qsat) capped");
+
+        // (c) SKEB exact discrete curl (zero div) + <500 m taper; SPPT <500 m taper + zero condensation water creation
+        echo::ModelConfig stmcfg;
+        stmcfg.enable_sppt = true;
+        stmcfg.enable_skeb = true;
+        echo::ensemble::StochasticEngine stoch(scfg, 999ULL);
+        echo::State s_skeb(scfg);
+        stoch.advance_patterns(scfg, 60.0, 3600.0);
+        stoch.apply_skeb(sg, stmcfg, s_skeb, 60.0);
+        auto h_su = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_skeb.u);
+        auto h_sv = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_skeb.v);
+        double max_skeb_div = 0.0, max_skeb_pbl = 0.0, max_skeb_aloft = 0.0;
+        for (int e = 0; e < scfg.n_ens; ++e) {
+            for (int k = 0; k < scfg.nz; ++k) {
+                const double zk = static_cast<double>(h_zs(k, scfg.ng, scfg.ng));
+                for (int j = 0; j < scfg.ny; ++j) {
+                    const int gj = scfg.ng + j;
+                    for (int i = 0; i < scfg.nx; ++i) {
+                        const int gi = scfg.ng + i;
+                        double div = (static_cast<double>(h_su(e, k, gj, gi + 1)) - static_cast<double>(h_su(e, k, gj, gi))) / scfg.dx +
+                                     (static_cast<double>(h_sv(e, k, gj + 1, gi)) - static_cast<double>(h_sv(e, k, gj, gi))) / scfg.dy;
+                        max_skeb_div = std::max(max_skeb_div, std::abs(div));
+                        double mag = std::max(std::abs(static_cast<double>(h_su(e, k, gj, gi))),
+                                              std::abs(static_cast<double>(h_sv(e, k, gj, gi))));
+                        if (zk < 480.0) max_skeb_pbl = std::max(max_skeb_pbl, mag);
+                        if (zk > 2000.0 && zk < 8000.0) max_skeb_aloft = std::max(max_skeb_aloft, mag);
+                    }
+                }
+            }
+        }
+        // SPPT condensation guard: active condensation (dqv < 0, dth > 0, qc > 1e-6) must NOT be perturbed
+        echo::State s_sppt(scfg);
+        Kokkos::deep_copy(s_sppt.theta_p, echo::Real(1.5));
+        Kokkos::deep_copy(s_sppt.qv, echo::Real(0.010));
+        Kokkos::deep_copy(s_sppt.qc, echo::Real(0.0005));
+        echo::View4D<echo::Real> th_pre("t10_th_pre", scfg.n_ens, scfg.nz, scfg.ny_tot(), scfg.nx_tot());
+        echo::View4D<echo::Real> qv_pre("t10_qv_pre", scfg.n_ens, scfg.nz, scfg.ny_tot(), scfg.nx_tot());
+        Kokkos::deep_copy(th_pre, echo::Real(0.0));    // dth = +1.5 K > 0
+        Kokkos::deep_copy(qv_pre, echo::Real(0.011));  // dqv = -0.001 < 0 (active condensation!)
+        stoch.apply_sppt(sg, stmcfg, s_sppt, th_pre, qv_pre);
+        auto h_sp_qv = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_sppt.qv);
+        double max_sppt_cond_err = 0.0;
+        for (int e = 0; e < scfg.n_ens; ++e)
+            for (int k = 0; k < scfg.nz; ++k)
+                for (int j = scfg.ng; j < scfg.ng + scfg.ny; ++j)
+                    for (int i = scfg.ng; i < scfg.ng + scfg.nx; ++i)
+                        max_sppt_cond_err = std::max(max_sppt_cond_err, std::abs(static_cast<double>(h_sp_qv(e, k, j, i)) - 0.010));
+
+        check(max_skeb_div < 1.0e-6 && max_skeb_pbl == 0.0 && max_skeb_aloft > 1.0e-4 && max_sppt_cond_err < 1.0e-7,
+              "Track 1 (10.1): SKEB has exact zero divergence & <500m taper; SPPT preserves condensation water");
+
+        // (d) Top-down hydrostatic_terrain_rebalance (zero upper-level pressure dome on PBL warming)
+        echo::State s_hyd(scfg);
+        auto h_thh = Kokkos::create_mirror_view(s_hyd.theta_p);
+        for (int e = 0; e < scfg.n_ens; ++e)
+            for (int k = 0; k < 4; ++k)
+                for (int j = 0; j < scfg.ny_tot(); ++j)
+                    for (int i = 0; i < scfg.nx_tot(); ++i)
+                        h_thh(e, k, j, i) = echo::Real(2.0);
+        Kokkos::deep_copy(s_hyd.theta_p, h_thh);
+        echo::gale::hydrostatic_terrain_rebalance(sg, sr, s_hyd, true);
+        auto h_pih = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_hyd.pi_p);
+        double pi_top = static_cast<double>(h_pih(0, scfg.nz - 1, scfg.ng + 10, scfg.ng + 10));
+        double pi_sfc = static_cast<double>(h_pih(0, 0, scfg.ng + 10, scfg.ng + 10));
+        check(std::abs(pi_top) < 1.0e-7 && pi_sfc < -1.0e-5,
+              "Track 1 (10.1): top-down hydrostatic_terrain_rebalance gives 0 Pa top dome & hydrostatic low at sfc");
+    }
+
+    // 10.2 Track 2: GALE horizontal Smagorinsky Kh + monotonic Filter6 lateral mixing & conservation on qv
+    {
+        echo::GridConfig qcfg;
+        qcfg.nx = 16; qcfg.ny = 16; qcfg.nz = 10;
+        qcfg.dx = 2000.0; qcfg.dy = 2000.0; qcfg.z_top = 10000.0; qcfg.n_ens = 1;
+        qcfg.bc_x = echo::BoundaryType::Periodic;
+        qcfg.bc_y = echo::BoundaryType::Periodic;
+        echo::Grid qg(qcfg);
+        echo::ReferenceState qr(qg);
+        qr.init_constant_N(qg, 290.0, 0.01);
+        echo::State qs(qcfg);
+        auto h_qv = Kokkos::create_mirror_view(qs.qv);
+        const int ng = qcfg.ng;
+        for (int k = 0; k < qcfg.nz; ++k) {
+            for (int j = 0; j < qcfg.ny_tot(); ++j) {
+                for (int i = 0; i < qcfg.nx_tot(); ++i) {
+                    bool core = (j >= ng + 7 && j <= ng + 8 && i >= ng + 7 && i <= ng + 8 && k >= 2 && k <= 4);
+                    // Strictly subsaturated everywhere (0 aloft where T is cold so P3 creates zero cloud/ice)
+                    h_qv(0, k, j, i) = core ? echo::Real(0.0040) : ((k <= 4) ? echo::Real(0.0010) : echo::Real(0.0));
+                }
+            }
+        }
+        Kokkos::deep_copy(qs.qv, h_qv);
+        auto calc_water_mass = [&]() {
+            auto hq  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, qs.qv);
+            auto hqc = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, qs.qc);
+            auto hqr = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, qs.qr);
+            auto hqi = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, qs.qi);
+            auto hr = qr.host_rho_bar();
+            auto hj = qg.host_jac();
+            auto hd = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, qg.dzeta_s);
+            double m = 0.0;
+            for (int k = 0; k < qcfg.nz; ++k)
+                for (int j = ng; j < ng + qcfg.ny; ++j)
+                    for (int i = ng; i < ng + qcfg.nx; ++i)
+                        m += static_cast<double>(hr(k, j, i) * hj(k, j, i) * hd(k)) *
+                             static_cast<double>(hq(0, k, j, i) + hqc(0, k, j, i) + hqr(0, k, j, i) + hqi(0, k, j, i));
+            return m;
+        };
+        const double vmass0 = calc_water_mass();
+        echo::ModelConfig qmcfg;
+        qmcfg.dycore = echo::DycoreType::GALE;
+        qmcfg.dt = 60.0;
+        qmcfg.enable_turbulence = true;
+        qmcfg.enable_microphysics = true;  // Enables moist tracer advection/Smag/Filter6 while staying subsaturated
+        qmcfg.enable_surface = false;
+        qmcfg.enable_pbl_tke = false;
+        qmcfg.enable_radiation = false;
+        qmcfg.gale.n_fast_modes = 6;
+        echo::gale::Gale3DDycore qdyc(qg, qr, qmcfg, qmcfg.gale);
+        qdyc.import_from_state(qs);
+        for (int s = 0; s < 3; ++s) qdyc.step(qs, 60.0);
+        const double vmass1 = calc_water_mass();
+        auto h_qv1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, qs.qv);
+        double qv_core = static_cast<double>(h_qv1(0, 3, ng + 7, ng + 7));
+        double qv_nbr  = static_cast<double>(h_qv1(0, 3, ng + 7, ng + 6));
+        double vdrift  = std::abs(vmass1 - vmass0) / std::max(vmass0, 1.0e-12);
+        std::cout << std::fixed << std::setprecision(5)
+                  << "  [10.2] GALE qv mixing: core 0.00400 -> " << qv_core
+                  << ", neighbor 0.00100 -> " << qv_nbr
+                  << ", vapor_mass_drift=" << std::scientific << std::setprecision(2) << vdrift << "\n" << std::fixed;
+        check(qv_core < 0.0036 && qv_nbr > 0.0011 && vdrift < 1.0e-4,
+              "Track 2 (10.2): GALE lateral Smag+Filter6 entrains 2dx qv plumes & conserves vapor mass");
+    }
+
+    // 10.3 Track 3: Nocturnal stomatal closure, nocturnal Ri TKE decay, & moist N_m^2 / in-cloud Kh cap
+    {
+        // (a) Nocturnal stomatal closure: SW=0 vs SW=500 W/m^2 on warm snow-free vegetated land
+        echo::GridConfig scfg;
+        scfg.nx = 4; scfg.ny = 4; scfg.nz = 12; scfg.z_top = 8000.0; scfg.n_ens = 1;
+        echo::Grid sg(scfg);
+        echo::ReferenceState sr(sg);
+        sr.init_constant_N(sg, 295.0, 0.01);
+        auto run_sfc_lhfx = [&](double sw_down_val) -> double {
+            echo::State st(scfg);
+            Kokkos::deep_copy(st.u, echo::Real(5.0));
+            Kokkos::deep_copy(st.qv, echo::Real(0.011));  // ~65% RH at 295 K
+            Kokkos::deep_copy(st.sfc.land_mask, echo::Real(1.0));
+            Kokkos::deep_copy(st.sfc.snow_swe, echo::Real(0.0));
+            Kokkos::deep_copy(st.sfc.t_skin, echo::Real(295.0));
+            Kokkos::deep_copy(st.sfc.t_soil, echo::Real(295.0));
+            Kokkos::deep_copy(st.sfc.soil_avail, echo::Real(0.60));
+            Kokkos::deep_copy(st.sfc.q_soil, echo::Real(0.35));
+            Kokkos::deep_copy(st.sfc.sw_down, echo::Real(sw_down_val));
+            Kokkos::deep_copy(st.sfc.sw_net, echo::Real(0.80 * sw_down_val));
+            Kokkos::deep_copy(st.sfc.lw_down, echo::Real(360.0));
+            echo::ModelConfig mc;
+            mc.enable_surface = true;
+            echo::surface::step_surface(sg, sr, mc, st, 60.0);
+            auto h_lh = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.sfc.lhfx);
+            return static_cast<double>(h_lh(0, scfg.ng + 1, scfg.ng + 1));
+        };
+        const double lh_night = run_sfc_lhfx(0.0);
+        const double lh_day   = run_sfc_lhfx(500.0);
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [10.3] Nocturnal stomatal closure: LHFX(night, SW=0)=" << lh_night
+                  << " W/m^2 vs LHFX(day, SW=500)=" << lh_day << " W/m^2\n";
+        check(lh_day > 50.0 && lh_night >= 0.0 && lh_night < 25.0 && lh_night < 0.25 * lh_day,
+              "Track 3 (10.3): nocturnal stomatal closure suppresses night LHFX while preserving daytime fluxes");
+
+        // (b) Stable nocturnal PBL decoupling (Ri ~ 0.40 decays TKE) + moist N_m^2 trace-qc guard & Kh<=50 cap
+        echo::GridConfig pcfg;
+        pcfg.nx = 4; pcfg.ny = 4; pcfg.nz = 24; pcfg.z_top = 8000.0; pcfg.dz_stretch = 1.6; pcfg.n_ens = 1;
+        echo::Grid pg(pcfg);
+        echo::ReferenceState pr(pg);
+        pr.init_constant_N(pg, 290.0, 0.01);
+        echo::State ps(pcfg);
+        auto h_zs = pg.host_z_s();
+        auto h_u  = Kokkos::create_mirror_view(ps.u);
+        auto h_th = Kokkos::create_mirror_view(ps.theta_p);
+        for (int k = 0; k < pcfg.nz; ++k) {
+            double zk = static_cast<double>(h_zs(k, pcfg.ng + 1, pcfg.ng + 1));
+            // dtheta/dz ~ 0.015 K/m -> N^2 ~ 5e-4, du/dz ~ 0.035 s^-1 -> S^2 ~ 1.2e-3 -> Ri ~ 0.41
+            double th_k = 0.015 * zk;
+            double u_k  = 3.0 + 0.035 * std::min(zk, 600.0);
+            for (int j = 0; j < pcfg.ny_tot(); ++j) {
+                for (int i = 0; i < pcfg.nx_tot(); ++i) h_th(0, k, j, i) = static_cast<echo::Real>(th_k);
+                for (int i = 0; i <= pcfg.nx_tot(); ++i) h_u(0, k, j, i) = static_cast<echo::Real>(u_k);
+            }
+        }
+        Kokkos::deep_copy(ps.u, h_u);
+        Kokkos::deep_copy(ps.theta_p, h_th);
+        Kokkos::deep_copy(ps.tke, echo::Real(0.50));
+        Kokkos::deep_copy(ps.sfc.hfx, echo::Real(-30.0));
+        Kokkos::deep_copy(ps.sfc.lhfx, echo::Real(0.0));
+        Kokkos::deep_copy(ps.sfc.ustar, echo::Real(0.18));
+        echo::ModelConfig pmc;
+        pmc.enable_pbl_tke = true;
+        pmc.enable_surface = true;
+        for (int s = 0; s < 5; ++s) echo::turbulence::step_pbl_tke(pg, pr, pmc, ps, 60.0);
+        auto h_tke_a = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ps.tke);
+        double tke_mid = static_cast<double>(h_tke_a(0, 3, pcfg.ng + 1, pcfg.ng + 1));
+        check(tke_mid < 0.35, "Track 3 (10.3): nocturnal SBL TKE decays cleanly at Ri~0.41 (no runaway shear TKE)");
+
+        // Moist N_m^2 trace-qc guard & in-cloud Kh <= 50 m^2/s cap via StandalonePBLCol
+        StandalonePBLCol ccol;
+        const int cnz = 24;
+        ccol.nz = cnz;
+        ccol.zw.resize(cnz + 1);
+        ccol.zs.resize(cnz);
+        ccol.dzs.assign(cnz, 100.0f);
+        ccol.dzw.assign(cnz + 1, 100.0f);
+        for (int k = 0; k <= cnz; ++k) ccol.zw[k] = static_cast<echo::Real>(k * 100.0);
+        for (int k = 0; k < cnz; ++k) ccol.zs[k] = static_cast<echo::Real>((k + 0.5) * 100.0);
+        ccol.thb.assign(cnz, 295.0f);
+        ccol.pib.assign(cnz, 0.96f);
+        ccol.rhob.assign(cnz, 1.1f);
+        ccol.u.assign(cnz, 10.0f);
+        ccol.v.assign(cnz, 0.0f);
+        ccol.pip_v.assign(cnz, 0.0f);
+        ccol.thp_v.assign(cnz, 0.0f);
+        ccol.qv_v.assign(cnz, 0.012f);
+        ccol.qc_v.assign(cnz, 5.0e-4f);
+        ccol.nc_v.assign(cnz, 1.0e8f);
+        ccol.tke_v.assign(cnz, 3.0f);
+        ccol.km_v.assign(cnz, 1.0f);
+        ccol.kh_v.assign(cnz, 1.0f);
+        ccol.hfx_v = 250.0f;
+        ccol.lhfx_v = 100.0f;
+        ccol.ustar_v = 0.5f;
+        ccol.lat_sfc_v = static_cast<echo::Real>(echo::phys::Lv);
+        ccol.pblh_v = 1000.0f;
+        echo::turbulence::step_pbl_scalars_and_tke_column(ccol, cnz, 60.0, echo::Real(2000.0), true, true);
+        double max_kh_cld = 0.0;
+        for (int k = 1; k < cnz - 1; ++k)
+            max_kh_cld = std::max(max_kh_cld, static_cast<double>(ccol.kh_v[k]));
+        check(max_kh_cld <= 50.1,
+              "Track 3 (10.3): in-cloud PBL Kh capped <= 50 m^2/s (actual max=" + std::to_string(max_kh_cld) + ")");
+    }
+
+    // 10.4 Track 4: Rain size-sorting cold-pool evaporation & primary-LFC SBCIN (ignores shallow k=1 blip)
+    {
+        // (a) Sub-cloud rain evaporation & nr survival over 5 x 60 s steps
+        echo::GridConfig p3cfg;
+        p3cfg.nx = 4; p3cfg.ny = 4; p3cfg.nz = 16; p3cfg.z_top = 10000.0; p3cfg.n_ens = 1;
+        echo::Grid p3g(p3cfg);
+        echo::ReferenceState p3r(p3g);
+        p3r.init_constant_N(p3g, 296.0, 0.01);
+        echo::State p3s(p3cfg);
+        auto h_qv  = Kokkos::create_mirror_view(p3s.qv);
+        auto h_qr  = Kokkos::create_mirror_view(p3s.qr);
+        auto h_nr  = Kokkos::create_mirror_view(p3s.nr);
+        auto h_thb = p3r.host_theta_bar();
+        auto h_pib = p3r.host_pi_bar();
+        for (int k = 0; k < p3cfg.nz; ++k) {
+            for (int j = 0; j < p3cfg.ny_tot(); ++j) {
+                for (int i = 0; i < p3cfg.nx_tot(); ++i) {
+                    double tk = static_cast<double>(h_thb(k, j, i) * h_pib(k, j, i));
+                    double pk = echo::phys::p0 * std::pow(static_cast<double>(h_pib(k, j, i)), echo::phys::cp / echo::phys::Rd);
+                    double qsl = static_cast<double>(echo::microphysics::qsat_from_es(
+                        echo::microphysics::esat_liquid(static_cast<echo::Real>(tk)), static_cast<echo::Real>(pk)));
+                    h_qv(0, k, j, i) = static_cast<echo::Real>((k <= 4 ? 0.55 : 0.90) * qsl);
+                    if (k >= 5 && k <= 8) {
+                        h_qr(0, k, j, i) = echo::Real(0.0012);
+                        h_nr(0, k, j, i) = echo::Real(3600.0);
+                    }
+                }
+            }
+        }
+        Kokkos::deep_copy(p3s.qv, h_qv);
+        Kokkos::deep_copy(p3s.qr, h_qr);
+        Kokkos::deep_copy(p3s.nr, h_nr);
+        echo::ModelConfig p3mc;
+        p3mc.enable_microphysics = true;
+        p3mc.enable_p3_ice = true;
+        for (int s = 0; s < 5; ++s) echo::microphysics::step_p3(p3g, p3r, p3mc, p3s, 60.0);
+        auto h_thp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, p3s.theta_p);
+        auto h_qr1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, p3s.qr);
+        auto h_nr1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, p3s.nr);
+        const int jc = p3cfg.ng + 1, ic = p3cfg.ng + 1;
+        double min_subcloud_dT = 0.0, max_nr_subcloud = 0.0;
+        for (int k = 0; k <= 4; ++k) {
+            min_subcloud_dT = std::min(min_subcloud_dT, static_cast<double>(h_thp(0, k, jc, ic) * h_pib(k, jc, ic)));
+            if (h_qr1(0, k, jc, ic) > 1e-4f)
+                max_nr_subcloud = std::max(max_nr_subcloud, static_cast<double>(h_nr1(0, k, jc, ic)));
+        }
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [10.4] Rain size-sorting cold pool (5x60s): min_dT=" << min_subcloud_dT
+                  << " K, subcloud_nr=" << max_nr_subcloud << " kg^-1\n";
+        check(min_subcloud_dT < -0.35 && max_nr_subcloud > 400.0,
+              "Track 4 (10.4): bounded vt_n preserves rain nr & restores realistic sub-cloud cold-pool evaporation");
+
+        // (b) Primary-LFC SBCIN: shallow k=1 blip above surface MUST NOT erase an elevated capping inversion!
+        echo::GridConfig dcfg;
+        dcfg.nx = 4; dcfg.ny = 4; dcfg.nz = 24; dcfg.z_top = 16000.0; dcfg.n_ens = 1;
+        echo::Grid dg(dcfg);
+        echo::ReferenceState dr(dg);
+        dr.init_constant_N(dg, 300.0, 0.01);
+        echo::State ds(dcfg);
+        auto h_dth = Kokkos::create_mirror_view(ds.theta_p);
+        auto h_dqv = Kokkos::create_mirror_view(ds.qv);
+        auto h_dtb = dr.host_theta_bar();
+        auto h_dpb = dr.host_pi_bar();
+        auto h_dzs = dg.host_z_s();
+        for (int k = 0; k < dcfg.nz; ++k) {
+            double zk = static_cast<double>(h_dzs(k, dcfg.ng + 1, dcfg.ng + 1));
+            double dth_k = 0.0;
+            if (k == 1) dth_k = -0.6;                         // Shallow k=1 superadiabatic blip (buoy > 0!)
+            else if (zk >= 900.0 && zk <= 2600.0) dth_k = 7.0; // Strong elevated EML capping inversion!
+            else if (zk > 2600.0 && zk <= 10000.0) dth_k = -8.0; // Steep lapse rate -> deep CAPE aloft!
+            for (int j = 0; j < dcfg.ny_tot(); ++j) {
+                for (int i = 0; i < dcfg.nx_tot(); ++i) {
+                    h_dth(0, k, j, i) = static_cast<echo::Real>(dth_k);
+                    double tk = static_cast<double>((h_dtb(k, j, i) + dth_k) * h_dpb(k, j, i));
+                    double pk = echo::phys::p0 * std::pow(static_cast<double>(h_dpb(k, j, i)), echo::phys::cp / echo::phys::Rd);
+                    double qsl = static_cast<double>(echo::microphysics::qsat_from_es(
+                        echo::microphysics::esat_liquid(static_cast<echo::Real>(tk)), static_cast<echo::Real>(pk)));
+                    h_dqv(0, k, j, i) = static_cast<echo::Real>((k == 0 ? 0.85 : 0.40) * qsl);
+                }
+            }
+        }
+        Kokkos::deep_copy(ds.theta_p, h_dth);
+        Kokkos::deep_copy(ds.qv, h_dqv);
+        echo::ensemble::EnsembleDiagnostics ediag(dcfg);
+        echo::ensemble::compute_convective_diagnostics(dg, dr, ds, ediag);
+        auto h_cape = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ediag.cape);
+        auto h_cin  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ediag.sbcin);
+        double cape_v = static_cast<double>(h_cape(0, dcfg.ng + 1, dcfg.ng + 1));
+        double cin_v  = static_cast<double>(h_cin(0, dcfg.ng + 1, dcfg.ng + 1));
+        std::cout << std::fixed << std::setprecision(1)
+                  << "  [10.4] Primary-LFC CAPE/SBCIN (with k=1 blip + EML cap): CAPE=" << cape_v
+                  << " J/kg, SBCIN=" << cin_v << " J/kg\n";
+        check(cape_v > 200.0 && cin_v < -40.0,
+              "Track 4 (10.4): primary-LFC SBCIN captures elevated capping inversion despite shallow k=1 blip");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1487,6 +1930,7 @@ int main(int argc, char* argv[]) {
         test_diff6_and_synoptic_rebalance();
         test_mount_logan_k0_p3_and_surface_stress();
         test_nocturnal_diurnal_column_physics();
+        test_tier1_convective_and_nocturnal_fixes();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";

@@ -719,9 +719,10 @@ def fetch_eccc_surface_grib(
     def _pick_sfc(var_names: tuple[str, ...], lvl_pats: tuple[str, ...]) -> str | None:
         for vn in var_names:
             vtok = f"_{vn}_"
-            for fn in pool:
-                if vtok in fn and any(lp in fn for lp in lvl_pats):
-                    return fn
+            for lp in lvl_pats:
+                for fn in pool:
+                    if vtok in fn and lp in fn:
+                        return fn
         return None
 
     specs: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
@@ -1683,11 +1684,12 @@ def regrid_grib_to_echo(
             for l in range(nlev):
                 if not np.all(np.isfinite(out[l])):
                     finite_mask = np.isfinite(out[l])
-                    fill_v = default_val
                     if l > 0 and np.all(np.isfinite(out[l - 1])):
                         out[l] = np.where(finite_mask, out[l], out[l - 1] * (0.2 if var_name in ("q", "r") else 1.0))
                     else:
-                        out[l] = np.where(finite_mask, out[l], fill_v)
+                        nxt = next((k for k in range(l + 1, nlev) if np.all(np.isfinite(out[k]))), None)
+                        fill_arr = out[nxt] if nxt is not None else default_val
+                        out[l] = np.where(finite_mask, out[l], fill_arr)
         return np.where(np.isfinite(out), out, default_val)
 
     if is_rectilinear:
@@ -1956,7 +1958,7 @@ def build_synthetic_great_lakes_case(
     v = (v_base + dv_shear * np.minimum(1.0, z3 / 6000.0)).astype(np.float32)
 
     # Hydrostatically balanced synoptic Exner perturbation pi_p & surface pressure p_sfc
-    pi_bar = _compute_ref_pi_bar(z_s_3d, theta, qv, zeta_s, 100000.0)
+    pi_bar, _ = _compute_ref_pi_bar(z_s_3d, theta, qv, zeta_s, 100000.0)
     rv_m1 = (461.50 / 287.05) - 1.0
     thv = theta.astype(np.float64) * (1.0 + rv_m1 * qv.astype(np.float64))
     p_msl_syn = 100000.0 - 450.0 * (lat.astype(np.float64) - preset.ref_lat)
@@ -2104,7 +2106,7 @@ def build_synthetic_north_america_case(
         qv_s = np.maximum(1.0e-6, 0.012 * np.exp(-np.maximum(0.0, lat3 - 25.0) / 22.0) * np.exp(-z3 / 2800.0)).astype(np.float32)
 
         if pi_bar_ref is None:
-            pi_bar_ref = _compute_ref_pi_bar(z3, th_s, qv_s, zeta_s, 100000.0)
+            pi_bar_ref, _ = _compute_ref_pi_bar(z3, th_s, qv_s, zeta_s, 100000.0)
         thv = th_s.astype(np.float64) * (1.0 + rv_m1 * qv_s.astype(np.float64))
         p_msl = 100000.0 - 1200.0 * wave[0] - 300.0 * (lat.astype(np.float64) - preset.ref_lat)
         pi_msl = (np.clip(p_msl, 93000.0, 106000.0) / 100000.0) ** (287.05 / 1004.5)

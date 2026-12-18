@@ -33,6 +33,11 @@ from grid import LambertConformalProjection, build_sleve_z_s
 from fetch_drivers import rotate_grid_winds_to_earth
 
 try:
+    import hdf5plugin as _hdf5plugin  # noqa: F401  # Registers HDF5 Zstd (32015) plugin if installed
+except ImportError:
+    _hdf5plugin = None
+
+try:
     from netCDF4 import Dataset
 except ImportError:
     Dataset = None
@@ -58,6 +63,16 @@ VAR_MAP: dict[str, tuple[str, str, str]] = {
     "wind10m": ("wind10m_mean", "member_wind10m", "m/s"),
     "dbz": ("dbz_comp_mean", "member_dbz_comp", "dBZ"),
     "precip": ("precip_total_mean", "member_precip_total", "mm"),
+}
+
+SPREAD_VAR_MAP: dict[str, str] = {
+    "t2m": "t2m_spread",
+    "q2m": "q2m_spread",
+    "u10m": "u10m_spread",
+    "v10m": "v10m_spread",
+    "wind10m": "wind10m_spread",
+    "dbz": "dbz_comp_spread",
+    "precip": "precip_total_spread",
 }
 
 
@@ -823,11 +838,18 @@ def verify_forecast(
 
         vkey = var_type.strip().lower()
         mean_name, mem_name, units = VAR_MAP.get(vkey, ("t2m_mean", "member_t2m", ""))
+        spread_name = SPREAD_VAR_MAP.get(vkey, f"{vkey}_spread")
         mean_field = np.asarray(nc.variables[mean_name][idx], dtype=np.float64)
+        has_members = mem_name in nc.variables
         mem_field = (
             np.asarray(nc.variables[mem_name][idx], dtype=np.float64)
-            if mem_name in nc.variables
+            if has_members
             else mean_field[None, :, :]
+        )
+        spread_field = (
+            np.asarray(nc.variables[spread_name][idx], dtype=np.float64)
+            if (not has_members and spread_name in nc.variables)
+            else None
         )
         h_topo = np.asarray(nc.variables["h_topo"][:], dtype=np.float64) if "h_topo" in nc.variables else np.zeros((ny, nx))
         land_mask = np.asarray(nc.variables["land_mask"][:], dtype=np.float64) if "land_mask" in nc.variables else np.ones((ny, nx))
@@ -842,7 +864,14 @@ def verify_forecast(
     fe = np.stack([_sample_mask_aware(mem_field[e], fi, fj, land_mask, lm) for e in range(mem_field.shape[0])], axis=1)
 
     det = _score_deterministic(fm, ov)
-    spread = float(np.mean(np.std(fe, axis=1, ddof=1))) if fe.shape[1] > 1 else 0.0
+    if fe.shape[1] > 1:
+        spread = float(np.mean(np.std(fe, axis=1, ddof=1)))
+    elif spread_field is not None:
+        fs = _sample_mask_aware(spread_field, fi, fj, land_mask, lm)
+        valid_s = np.isfinite(fs) & (fs >= 0.0) & (fs < 1.0e5)
+        spread = float(np.mean(fs[valid_s])) if np.any(valid_s) else 0.0
+    else:
+        spread = 0.0
     crps = fair_ensemble_crps(fe, ov)
 
     out: dict[str, Any] = {
