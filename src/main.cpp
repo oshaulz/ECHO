@@ -703,7 +703,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
 
         auto t_da0 = std::chrono::steady_clock::now();
         auto mstats = echo::gale::GaleMorphingLETKF::assimilate(
-            *grid, *ref, dycore.helmholtz(), mda_cfg, letkf_obs, *state);
+            *grid, *ref, dycore.helmholtz(), mda_cfg, letkf_obs, *state,
+            &dycore.scratch_rhs(), &dycore.scratch_dphi());
         Kokkos::fence();
         double da_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_da0).count();
 
@@ -861,7 +862,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 if (!caldas_iau_pending) {
                     const double w_iau = echo::da::iau_hann_weight(step, iau_steps);
                     echo::io::couple_soil_to_da_increment(*grid, *ref, iau_inc.dtheta_p, *state, w_iau);
-                } else if (step == iau_steps) {
+                } else if (step == std::min(iau_steps, total_steps)) {
                     echo::io::apply_caldas_soil_moisture_feedback(*grid, *ref, caldas_dt2m, caldas_dq2m, *state);
                     caldas_dt2m = echo::View3D<echo::Real>{};
                     caldas_dq2m = echo::View3D<echo::Real>{};

@@ -258,6 +258,8 @@ bool apply_entry(RunConfig& cfg, const std::string& section_in,
         if (key == "enable_wet_p3_compaction") return parse_bool(val_raw, g.enable_wet_p3_compaction) || fail_val("bool");
         if (key == "enable_cuda_graphs")       return parse_bool(val_raw, g.enable_cuda_graphs) || fail_val("bool");
         if (key == "enable_hazards")           return parse_bool(val_raw, g.enable_hazards) || fail_val("bool");
+        if (key == "enable_ab2_traj")          return parse_bool(val_raw, g.enable_ab2_traj) || fail_val("bool");
+        if (key == "ab2_max_vram_gib")         return parse_double(val_raw, g.ab2_max_vram_gib) || fail_val("number");
     } else if (sec == "physics") {
         if (key == "enable_turbulence")   return parse_bool(val_raw, cfg.model.enable_turbulence) || fail_val("bool");
         if (key == "smag_cs")             return parse_double(val_raw, cfg.model.smag_cs) || fail_val("number");
@@ -271,6 +273,7 @@ bool apply_entry(RunConfig& cfg, const std::string& section_in,
         if (key == "start_utc_seconds")   return parse_double(val_raw, cfg.model.start_utc_seconds) || fail_val("number");
         if (key == "enable_microphysics") return parse_bool(val_raw, cfg.model.enable_microphysics) || fail_val("bool");
         if (key == "enable_p3_ice")       return parse_bool(val_raw, cfg.model.enable_p3_ice) || fail_val("bool");
+        if (key == "enable_p3_2cat_ice")  return parse_bool(val_raw, cfg.model.enable_p3_2cat_ice) || fail_val("bool");
         if (key == "p3_nc0")              return parse_double(val_raw, cfg.model.p3_nc0) || fail_val("number");
     } else if (sec == "pulse") {
         auto& p = cfg.model.pulse;
@@ -839,7 +842,9 @@ std::string serialize_config_toml(const RunConfig& cfg) {
        << "enable_qdeim = " << bstr(g.enable_qdeim) << "\n"
        << "enable_wet_p3_compaction = " << bstr(g.enable_wet_p3_compaction) << "\n"
        << "enable_cuda_graphs = " << bstr(g.enable_cuda_graphs) << "\n"
-       << "enable_hazards = " << bstr(g.enable_hazards) << "\n\n";
+       << "enable_hazards = " << bstr(g.enable_hazards) << "\n"
+       << "enable_ab2_traj = " << bstr(g.enable_ab2_traj) << "\n"
+       << "ab2_max_vram_gib = " << std::setprecision(2) << g.ab2_max_vram_gib << "\n\n";
 
     os << "[physics]\n"
        << "enable_turbulence = " << bstr(cfg.model.enable_turbulence) << "\n"
@@ -852,6 +857,7 @@ std::string serialize_config_toml(const RunConfig& cfg) {
        << "rad_dt = " << std::setprecision(1) << cfg.model.rad_dt << "\n"
        << "enable_microphysics = " << bstr(cfg.model.enable_microphysics) << "\n"
        << "enable_p3_ice = " << bstr(cfg.model.enable_p3_ice) << "\n"
+       << "enable_p3_2cat_ice = " << bstr(cfg.model.enable_p3_2cat_ice) << "\n"
        << "p3_nc0 = " << std::scientific << std::setprecision(3) << cfg.model.p3_nc0 << "\n\n"
        << std::fixed;
 

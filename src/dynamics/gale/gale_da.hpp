@@ -82,7 +82,8 @@ ECHO_INLINE double catmull_rom_1d(double fm1, double f0, double f1, double f2, d
 
 // Monotone clamped Catmull-Rom bicubic interpolation on a 4D device View slice (e, k, ng+j, ng+i)
 // Preserves sharp storm peaks while guaranteeing zero ringing / zero negative undershoots.
-ECHO_INLINE double sample_2d_clamped_cubic(const View4D<Real>& f, int e, int k, int ng,
+template <typename Scalar>
+ECHO_INLINE double sample_2d_clamped_cubic(const View4D<Scalar>& f, int e, int k, int ng,
                                            int nx, int ny, bool per_x, bool per_y,
                                            double fi, double fj) {
     const int i0 = static_cast<int>(Kokkos::floor(fi));
@@ -483,7 +484,9 @@ public:
                                       const Gale3DHelmholtz& helm,
                                       const MorphLETKFConfig& cfg,
                                       const std::vector<da::Observation>& obs,
-                                      State& state);
+                                      State& state,
+                                      const GaleView3D<double>* ext_rhs = nullptr,
+                                      const GaleView3D<double>* ext_dphi = nullptr);
 
     // Asynchronous multi-time 4D-MM-LETKF:
     //   Uses time_slot_states at slot_times_s to record morphed-space EnsembleObsTrajectory
@@ -495,7 +498,9 @@ public:
                                          const std::vector<da::Observation>& obs,
                                          const std::vector<State>& time_slot_states,
                                          const std::vector<double>& slot_times_s,
-                                         State& analysis_state);
+                                         State& analysis_state,
+                                         const GaleView3D<double>* ext_rhs = nullptr,
+                                         const GaleView3D<double>* ext_dphi = nullptr);
 };
 
 }  // namespace echo::gale

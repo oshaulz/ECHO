@@ -87,7 +87,8 @@ void compute_ens_max_2d(const View3D<Real>& f3, Real init_lo, int ne, int ng, in
                         View2D<Real>& out2) {
     Kokkos::parallel_for(
         "fw.ens_max",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({ng, ng}, {ng + ny, ng + nx}),
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {ng, ng}, {ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int j, int i) {
             Real mx = init_lo;
             for (int e = 0; e < ne; ++e) mx = Kokkos::max(mx, f3(e, j, i));
@@ -101,7 +102,8 @@ void pack_interior_2d_f32(const View2D<Real>& src, int ng, int ny, int nx,
                           float fill_val, FWStageDev2D& dst) {
     Kokkos::parallel_for(
         "fw.pack_2d_f32",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}),
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {0, 0}, {ny, nx}),
         KOKKOS_LAMBDA(int j, int i) {
             const float v = static_cast<float>(src(j + ng, i + ng));
             dst(j, i) = Kokkos::isfinite(v) ? v : fill_val;
@@ -112,7 +114,8 @@ void pack_interior_3d_slice_f32(const View3D<Real>& src, int e, int ng, int ny, 
                                 float fill_val, FWStageDev2D& dst) {
     Kokkos::parallel_for(
         "fw.pack_3d_f32",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}),
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {0, 0}, {ny, nx}),
         KOKKOS_LAMBDA(int j, int i) {
             const float v = static_cast<float>(src(e, j + ng, i + ng));
             dst(j, i) = Kokkos::isfinite(v) ? v : fill_val;
@@ -130,7 +133,8 @@ void rotate_lcc_winds_to_earth_2d_f32(const View2D<Real>& u_in,
                                       FWStageDev2D& v_out) {
     Kokkos::parallel_for(
         "fw.rotate_lcc_winds",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}),
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {0, 0}, {ny, nx}),
         KOKKOS_LAMBDA(int j, int i) {
             const Real ug = u_in(j + ng, i + ng);
             const Real vg = v_in(j + ng, i + ng);
@@ -2179,7 +2183,8 @@ void oi_sfc_barnes_gather_gpu(int ny, int nx, int ng,
                               const View3D<float>& d_inc) {
     Kokkos::parallel_for(
         add_to_existing ? "oi.sfc_pass2" : "oi.sfc_pass1",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}),
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {0, 0}, {ny, nx}),
         KOKKOS_LAMBDA(int j, int i) {
             const int gj = j + ng;
             const int gi = i + ng;
@@ -2274,7 +2279,8 @@ void oi_sfc_apply_scalars_and_hydrostatic_gpu(const Grid& grid, const ReferenceS
 
     Kokkos::parallel_for(
         "oi.sfc_apply_scalars",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}),
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {0, 0}, {ny, nx}),
         KOKKOS_LAMBDA(int j, int i) {
             const float dT = d_inc(0, j, i);
             const float dQ = d_inc(1, j, i);
@@ -2418,7 +2424,8 @@ void oi_sfc_apply_uv_gpu(const Grid& grid, const ReferenceState& ref,
 
     Kokkos::parallel_for(
         "oi.sfc_apply_u",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx + 1}),
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {0, 0}, {ny, nx + 1}),
         KOKKOS_LAMBDA(int j, int i) {
             const int il = Kokkos::max(0, i - 1);
             const int ir = Kokkos::min(nx - 1, i);
@@ -2442,7 +2449,8 @@ void oi_sfc_apply_uv_gpu(const Grid& grid, const ReferenceState& ref,
 
     Kokkos::parallel_for(
         "oi.sfc_apply_v",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny + 1, nx}),
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {0, 0}, {ny + 1, nx}),
         KOKKOS_LAMBDA(int j, int i) {
             const int jb = Kokkos::max(0, j - 1);
             const int jt = Kokkos::min(ny - 1, j);
@@ -2494,7 +2502,8 @@ void oi_ua_apply_scalars_and_hydrostatic_gpu(const Grid& grid, const ReferenceSt
 
     Kokkos::parallel_for(
         "oi.ua_apply_scalars",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}),
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {0, 0}, {ny, nx}),
         KOKKOS_LAMBDA(int j, int i) {
             const int gj = j + ng;
             const int gi = i + ng;
@@ -5091,6 +5100,8 @@ bool apply_fused_radar_nudging(const std::string& path,
     const double z_clear_top = (z_mrms_max > 500.0) ? (z_mrms_max + 2000.0) : 12000.0;
     const double z_clear_min = std::max(0.0, rcfg.clear_air_z_min_m);
     const double rh_clear_cap = std::max(0.5, std::min(1.0, rcfg.clear_air_qv_cap_rh));
+    const bool has_2cat = state.has_p3_2cat();
+    HostView4D<StorageReal> h_qi2, h_qir2, h_bir2, h_ni2;
     size_t n_mrms_cov_cols = 0;
     size_t n_clear_cols    = 0;
     for (int j = 0; j < ny; ++j) {
@@ -5107,6 +5118,12 @@ bool apply_fused_radar_nudging(const std::string& path,
                                         : 260.0f;
             if (!has_goes || col_goes_bt[cid] < bt_thresh || col_goes_bt[cid] >= 340.0f) continue;
             ++n_clear_cols;
+            if (has_2cat && n_clear_cols == 1) {
+                h_qi2  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qi2);
+                h_qir2 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qir2);
+                h_bir2 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.bir2);
+                h_ni2  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.ni2);
+            }
 
             const Real z_sfc = h_zw(0, gj, gi);
             for (int k = 0; k < nz; ++k) {
@@ -5123,6 +5140,12 @@ bool apply_fused_radar_nudging(const std::string& path,
                     h_qir(e, k, gj, gi) = Real(0.0);
                     h_bir(e, k, gj, gi) = Real(0.0);
                     h_ni(e, k, gj, gi)  = Real(0.0);
+                    if (has_2cat) {
+                        h_qi2(e, k, gj, gi)  = StorageReal(0.0f);
+                        h_qir2(e, k, gj, gi) = StorageReal(0.0f);
+                        h_bir2(e, k, gj, gi) = StorageReal(0.0f);
+                        h_ni2(e, k, gj, gi)  = StorageReal(0.0f);
+                    }
 
                     if (z_agl >= z_clear_min) {
                         double T_k = static_cast<double>(h_thbar(k, gj, gi) + h_thp(e, k, gj, gi)) * pi_a;
@@ -5153,6 +5176,12 @@ bool apply_fused_radar_nudging(const std::string& path,
     Kokkos::deep_copy(state.qir, h_qir);
     Kokkos::deep_copy(state.bir, h_bir);
     Kokkos::deep_copy(state.ni, h_ni);
+    if (has_2cat && n_clear_cols > 0) {
+        Kokkos::deep_copy(state.qi2, h_qi2);
+        Kokkos::deep_copy(state.qir2, h_qir2);
+        Kokkos::deep_copy(state.bir2, h_bir2);
+        Kokkos::deep_copy(state.ni2, h_ni2);
+    }
     bc::fill_moisture_halos(state, grid.cfg);
     return true;
 #else
@@ -6128,6 +6157,9 @@ bool apply_gridded_radar_da(const std::string& path,
             // Optional clear-air drying when explicit clear-air (-150 < dbz <= -50, NEVER -9999) + GOES IR confirm
             if (goes_ok) {
                 auto h_tskin = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.t_skin);
+                const bool has_2cat = state.has_p3_2cat();
+                HostView4D<StorageReal> h_qi2, h_qir2, h_bir2, h_ni2;
+                bool cleared_any = false;
                 const double z_clear_top = (z_rad_max > 500.0) ? (z_rad_max + 2000.0) : 12000.0;
                 const double z_clear_min = std::max(0.0, gcfg.clear_air_z_min_m);
                 const double rh_clear_cap = std::max(0.5, std::min(1.0, gcfg.clear_air_qv_cap_rh));
@@ -6141,6 +6173,13 @@ bool apply_gridded_radar_da(const std::string& path,
                         const float bt_thresh = (std::isfinite(ts_col) && ts_col > 180.0f && ts_col < 340.0f)
                                                     ? (ts_col - 10.0f) : 260.0f;
                         if (col_goes_bt[cid] < bt_thresh || col_goes_bt[cid] >= 340.0f) continue;
+                        if (!cleared_any && has_2cat) {
+                            h_qi2  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qi2);
+                            h_qir2 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qir2);
+                            h_bir2 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.bir2);
+                            h_ni2  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.ni2);
+                        }
+                        cleared_any = true;
                         any_moisture_changed = true;
                         const double h_topo = static_cast<double>(h_zw(0, gj, gi));
                         for (int k = 0; k < nz; ++k) {
@@ -6153,6 +6192,12 @@ bool apply_gridded_radar_da(const std::string& path,
                                 h_qr(e, k, gj, gi) = Real(0.0); h_nr(e, k, gj, gi) = Real(0.0);
                                 h_qi(e, k, gj, gi) = Real(0.0); h_qir(e, k, gj, gi) = Real(0.0);
                                 h_bir(e, k, gj, gi) = Real(0.0); h_ni(e, k, gj, gi) = Real(0.0);
+                                if (has_2cat) {
+                                    h_qi2(e, k, gj, gi)  = StorageReal(0.0f);
+                                    h_qir2(e, k, gj, gi) = StorageReal(0.0f);
+                                    h_bir2(e, k, gj, gi) = StorageReal(0.0f);
+                                    h_ni2(e, k, gj, gi)  = StorageReal(0.0f);
+                                }
                                 if (z_agl >= z_clear_min) {
                                     const double T_k = static_cast<double>(h_thbar(k, gj, gi) + h_thp(e, k, gj, gi)) * pi_a;
                                     const Real q_cap = static_cast<Real>(rh_clear_cap * calc_qsat_eff(T_k, p_pa));
@@ -6161,6 +6206,12 @@ bool apply_gridded_radar_da(const std::string& path,
                             }
                         }
                     }
+                }
+                if (cleared_any && has_2cat) {
+                    Kokkos::deep_copy(state.qi2, h_qi2);
+                    Kokkos::deep_copy(state.qir2, h_qir2);
+                    Kokkos::deep_copy(state.bir2, h_bir2);
+                    Kokkos::deep_copy(state.ni2, h_ni2);
                 }
             }
         }
@@ -7411,7 +7462,8 @@ bool ForecastWriter::append_step(double sim_time_s,
     auto p_fzra  = tmp_prob_;
     Kokkos::parallel_for(
         "fw.ptype_mode",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({ng, ng}, {ng + ny, ng + nx}),
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {ng, ng}, {ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int j, int i) {
             int cnt[5] = {0, 0, 0, 0, 0};
             for (int e = 0; e < ne; ++e) {

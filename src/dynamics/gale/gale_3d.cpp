@@ -9168,6 +9168,7 @@ void Gale3DDycore::sync_rho_dry_after_iau(State& state) {
             }
         });
     reset_ab2_history();
+    qcond_mask_valid_ = false;
     invalidate_halos();
 }
 
@@ -12306,6 +12307,11 @@ GaleCompressionStats Gale3DDycore::run_tucker_qdeim_audit(const State& state, in
     auto h_qc   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qc);
     auto h_qr   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qr);
     auto h_qi   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qi);
+    const bool has_2cat = state.has_p3_2cat();
+    View4D<StorageReal>::host_mirror_type h_qi2;
+    if (has_2cat) {
+        h_qi2 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qi2);
+    }
     auto h_thb  = ref_.host_theta_bar();
     auto h_pib  = ref_.host_pi_bar();
     auto h_hfx  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.hfx);
@@ -12399,7 +12405,10 @@ GaleCompressionStats Gale3DDycore::run_tucker_qdeim_audit(const State& state, in
                                 const double qc_k = static_cast<double>(h_qc(ens_idx, k, gj, gi));
                                 const double qr_k = static_cast<double>(h_qr(ens_idx, k, gj, gi));
                                 const double qi_k = static_cast<double>(h_qi(ens_idx, k, gj, gi));
-                                max_qcond = std::max(max_qcond, qc_k + qr_k + qi_k);
+                                const double qi2_k = has_2cat
+                                    ? static_cast<double>(static_cast<float>(h_qi2(ens_idx, k, gj, gi)))
+                                    : 0.0;
+                                max_qcond = std::max(max_qcond, qc_k + qr_k + qi_k + qi2_k);
                                 const Real pi_tot = std::max(Real(0.05), h_pib(k, gj, gi) + pip_k);
                                 const Real T_k = (h_thb(k, gj, gi) + thp_k) * pi_tot;
                                 const Real p_k = echo::microphysics::fast_p_from_pi(pi_tot, static_cast<Real>(phys::p0));
@@ -12833,7 +12842,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
 
             Kokkos::parallel_for(
                 "gale3d.rad_qdeim_project",
-                Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}),
+                Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>({0, 0}, {ny, nx}),
                 KOKKOS_LAMBDA(int j, int i) {
                     const int t_idx = (j / TILE_N) * nt_x + (i / TILE_N);
                     if (d_clr(t_idx) == 0u) return;

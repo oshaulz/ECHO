@@ -8,9 +8,12 @@
 #include "physics/turbulence/smagorinsky.hpp"
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 #include <utility>
 
 namespace echo {
+
+using Policy2DRight = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>;
 
 Dycore::Dycore(const Grid& grid, const ReferenceState& ref, const ModelConfig& mcfg)
     : grid_(grid), ref_(ref), mcfg_(mcfg), ws_(grid.cfg), stoch_(grid.cfg, mcfg.rng_seed) {
@@ -38,7 +41,7 @@ void Dycore::init_damping() {
 
     Kokkos::parallel_for(
         "dycore.init_rayleigh",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, 0, 0}, {nz + 1, ny_t, nx_t}),
+        make_policy_3d({0, 0, 0}, {nz + 1, ny_t, nx_t}),
         KOKKOS_LAMBDA(int k, int j, int i) {
             double z = v_zw(k, j, i);
             if (inv_tau > 0.0 && z > z_d) {
@@ -59,7 +62,7 @@ void Dycore::init_damping() {
 
     Kokkos::parallel_for(
         "dycore.init_davies",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny_t, nx_t}),
+        Policy2DRight({0, 0}, {ny_t, nx_t}),
         KOKKOS_LAMBDA(int j, int i) {
             Real wt = Real(0.0);
             if (w_dav > 0) {
@@ -93,7 +96,7 @@ void Dycore::init_damping() {
 
     Kokkos::parallel_for(
         "dycore.init_rthj_ratios",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, ng, ng}, {nz, ng + ny, ng + nx}),
+        make_policy_3d({0, ng, ng}, {nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int k, int j, int i) {
             Real c = rho_bar(k, j, i) * thv_bar(k, j, i) * jac(k, j, i);
             Real inv_c = Real(1.0) / c;
@@ -145,7 +148,7 @@ void Dycore::prefactor_hevi(double dtau) {
     // Pre-factor static Thomas LU decomposition ONCE across the 2D horizontal grid (shared by all ens!)
     Kokkos::parallel_for(
         "dycore.prefactor_hevi",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({ng, ng}, {ng + ny, ng + nx}),
+        Policy2DRight({ng, ng}, {ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int j, int i) {
             M_v(0, j, i) = static_cast<SolverReal>(rho_bar(0, j, i)) *
                            static_cast<SolverReal>(thv_bar(0, j, i));
@@ -225,8 +228,7 @@ void Dycore::compute_contravariant_omega(const State& state) {
 
     Kokkos::parallel_for(
         "dycore.omega",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>(
-            {0, 0, ng, ng}, {ne, nz + 1, ng + ny, ng + nx}),
+        make_policy_4d({0, 0, ng, ng}, {ne, nz + 1, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int e, int k, int j, int i) {
             if (k == 0 || k == nz) {
                 omega(e, k, j, i) = Real(0.0);
@@ -241,39 +243,234 @@ void Dycore::compute_contravariant_omega(const State& state) {
         });
 }
 
-// Helper for 1D vertical scalar advection using WENO5-Z in interior and MUSCL near boundaries
-ECHO_INLINE Real vertical_scalar_adv_tend(const View4D<Real>& q,
+// Device-safe free helpers for vertical scalar/momentum advection & slow-tendency Y/Z/buoyancy
+// (zero inner [&] closures inside KOKKOS_LAMBDA -> strict nvcc --expt-extended-lambda safe!)
+template <typename Scalar>
+ECHO_INLINE Real vertical_scalar_face_val(const View4D<Scalar>& q, int e, int kf, int j, int i,
+                                          int nz, Real vel, bool positive_definite) {
+    if (kf <= 0 || kf >= nz) return Real(0.0);
+    const int km2 = Kokkos::max(0, kf - 3);
+    const int km1 = Kokkos::max(0, kf - 2);
+    const int k0  = kf - 1;
+    const int kp1 = kf;
+    const int kp2 = Kokkos::min(nz - 1, kf + 1);
+    const int kp3 = Kokkos::min(nz - 1, kf + 2);
+    if (kf >= 3 && kf <= nz - 3) {
+        return positive_definite
+                   ? weno::weno5z_positive_face(vel,
+                                                static_cast<Real>(q(e, km2, j, i)),
+                                                static_cast<Real>(q(e, km1, j, i)),
+                                                static_cast<Real>(q(e, k0,  j, i)),
+                                                static_cast<Real>(q(e, kp1, j, i)),
+                                                static_cast<Real>(q(e, kp2, j, i)),
+                                                static_cast<Real>(q(e, kp3, j, i)))
+                   : weno::weno5z_face(vel,
+                                       static_cast<Real>(q(e, km2, j, i)),
+                                       static_cast<Real>(q(e, km1, j, i)),
+                                       static_cast<Real>(q(e, k0,  j, i)),
+                                       static_cast<Real>(q(e, kp1, j, i)),
+                                       static_cast<Real>(q(e, kp2, j, i)),
+                                       static_cast<Real>(q(e, kp3, j, i)));
+    }
+    return weno::muscl_face(vel,
+                            static_cast<Real>(q(e, km1, j, i)),
+                            static_cast<Real>(q(e, k0,  j, i)),
+                            static_cast<Real>(q(e, kp1, j, i)),
+                            static_cast<Real>(q(e, kp2, j, i)));
+}
+
+template <typename Scalar>
+ECHO_INLINE Real vertical_scalar_adv_tend(const View4D<Scalar>& q,
                                           const View4D<Real>& omega,
                                           const View1D<Real>& dzeta_s,
                                           int e, int k, int j, int i, int nz,
                                           bool positive_definite) {
-    auto face_val = [&](int kf, Real vel) -> Real {
-        if (kf <= 0 || kf >= nz) return Real(0.0);
-        int km2 = Kokkos::max(0, kf - 3);
-        int km1 = Kokkos::max(0, kf - 2);
-        int k0  = kf - 1;
-        int kp1 = kf;
-        int kp2 = Kokkos::min(nz - 1, kf + 1);
-        int kp3 = Kokkos::min(nz - 1, kf + 2);
-        if (kf >= 3 && kf <= nz - 3) {
-            return positive_definite
-                       ? weno::weno5z_positive_face(vel, q(e, km2, j, i), q(e, km1, j, i),
-                                                    q(e, k0, j, i), q(e, kp1, j, i),
-                                                    q(e, kp2, j, i), q(e, kp3, j, i))
-                       : weno::weno5z_face(vel, q(e, km2, j, i), q(e, km1, j, i),
-                                           q(e, k0, j, i), q(e, kp1, j, i),
-                                           q(e, kp2, j, i), q(e, kp3, j, i));
+    const Real om_b = omega(e, k, j, i);
+    const Real om_t = omega(e, k + 1, j, i);
+    const Real qb = vertical_scalar_face_val(q, e, k,     j, i, nz, om_b, positive_definite);
+    const Real qt = vertical_scalar_face_val(q, e, k + 1, j, i, nz, om_t, positive_definite);
+    const Real qc_val = static_cast<Real>(q(e, k, j, i));
+    return -((om_t * qt - om_b * qb) - qc_val * (om_t - om_b)) / dzeta_s(k);
+}
+
+ECHO_INLINE Real dycore_vel_zface(const View4D<Real>& vel_field, int e, int kf, int j, int i,
+                                  int nz, Real vel) {
+    if (kf <= 0 || kf >= nz) return Real(0.0);
+    if (kf >= 3 && kf <= nz - 3) {
+        return weno::weno5z_face(vel, vel_field(e, kf - 3, j, i), vel_field(e, kf - 2, j, i),
+                                 vel_field(e, kf - 1, j, i), vel_field(e, kf, j, i),
+                                 vel_field(e, kf + 1, j, i), vel_field(e, kf + 2, j, i));
+    }
+    return weno::muscl_face(vel, vel_field(e, Kokkos::max(0, kf - 2), j, i), vel_field(e, kf - 1, j, i),
+                            vel_field(e, kf, j, i), vel_field(e, Kokkos::min(nz - 1, kf + 1), j, i));
+}
+
+ECHO_INLINE void dycore_slow_u_yz_cor(const View4D<Real>& u, const View4D<Real>& v,
+                                      const View4D<Real>& omega, const View4D<StorageReal>& ru,
+                                      const View2D<Real>& msf, const View2D<Real>& cor,
+                                      const View1D<Real>& inv_dy_s, const View1D<Real>& dzeta_s,
+                                      int e, int k, int j, int i, int nz, bool has_y,
+                                      Real uc, Real adv_x) {
+    Real mf = Real(0.5) * (msf(j, i - 1) + msf(j, i));
+    Real adv_y = Real(0.0);
+    if (has_y) {
+        Real vn_vel = Real(0.5) * (v(e, k, j + 1, i - 1) + v(e, k, j + 1, i));
+        Real vs_vel = Real(0.5) * (v(e, k, j, i - 1) + v(e, k, j, i));
+        Real un = weno::weno5z_face(vn_vel, u(e, k, j - 2, i), u(e, k, j - 1, i), uc,
+                                    u(e, k, j + 1, i), u(e, k, j + 2, i), u(e, k, j + 3, i));
+        Real us = weno::weno5z_face(vs_vel, u(e, k, j - 3, i), u(e, k, j - 2, i),
+                                    u(e, k, j - 1, i), uc, u(e, k, j + 1, i), u(e, k, j + 2, i));
+        adv_y = -mf * ((vn_vel * un - vs_vel * us) - uc * (vn_vel - vs_vel)) * inv_dy_s(j);
+    }
+    Real om_t = Real(0.5) * (omega(e, k + 1, j, i - 1) + omega(e, k + 1, j, i));
+    Real om_b = Real(0.5) * (omega(e, k, j, i - 1) + omega(e, k, j, i));
+    Real ut = dycore_vel_zface(u, e, k + 1, j, i, nz, om_t);
+    Real ub = dycore_vel_zface(u, e, k,     j, i, nz, om_b);
+    Real adv_z = -((om_t * ut - om_b * ub) - uc * (om_t - om_b)) / dzeta_s(k);
+    Real f_cor = Real(0.5) * (cor(j, i - 1) + cor(j, i));
+    Real v_at_u = Real(0.25) * (v(e, k, j, i - 1) + v(e, k, j, i) +
+                                v(e, k, j + 1, i - 1) + v(e, k, j + 1, i));
+    ru(e, k, j, i) = StorageReal(adv_x + adv_y + adv_z + f_cor * v_at_u);
+}
+
+ECHO_INLINE void dycore_slow_v_yz_cor(const View4D<Real>& u, const View4D<Real>& v,
+                                      const View4D<Real>& omega, const View4D<StorageReal>& rv,
+                                      const View2D<Real>& msf, const View2D<Real>& cor,
+                                      const View1D<Real>& inv_dy_v, const View1D<Real>& dzeta_s,
+                                      int e, int k, int j, int i, int nz,
+                                      Real vc, Real adv_x) {
+    Real mf = Real(0.5) * (msf(j - 1, i) + msf(j, i));
+    Real vn_vel = Real(0.5) * (vc + v(e, k, j + 1, i));
+    Real vs_vel = Real(0.5) * (v(e, k, j - 1, i) + vc);
+    Real vn = weno::weno5z_face(vn_vel, v(e, k, j - 2, i), v(e, k, j - 1, i), vc,
+                                v(e, k, j + 1, i), v(e, k, j + 2, i), v(e, k, j + 3, i));
+    Real vs = weno::weno5z_face(vs_vel, v(e, k, j - 3, i), v(e, k, j - 2, i),
+                                v(e, k, j - 1, i), vc, v(e, k, j + 1, i), v(e, k, j + 2, i));
+    Real adv_y = -mf * ((vn_vel * vn - vs_vel * vs) - vc * (vn_vel - vs_vel)) * inv_dy_v(j);
+
+    Real om_t = Real(0.5) * (omega(e, k + 1, j - 1, i) + omega(e, k + 1, j, i));
+    Real om_b = Real(0.5) * (omega(e, k, j - 1, i) + omega(e, k, j, i));
+    Real vt = dycore_vel_zface(v, e, k + 1, j, i, nz, om_t);
+    Real vb = dycore_vel_zface(v, e, k,     j, i, nz, om_b);
+    Real adv_z = -((om_t * vt - om_b * vb) - vc * (om_t - om_b)) / dzeta_s(k);
+    Real f_cor = Real(0.5) * (cor(j - 1, i) + cor(j, i));
+    Real u_at_v = Real(0.25) * (u(e, k, j - 1, i) + u(e, k, j, i) +
+                                u(e, k, j - 1, i + 1) + u(e, k, j, i + 1));
+    rv(e, k, j, i) = StorageReal(adv_x + adv_y + adv_z - f_cor * u_at_v);
+}
+
+ECHO_INLINE Real dycore_eval_buoy(const ReferenceState::RefView& th_bar,
+                                  const ReferenceState::RefView& thv_bar,
+                                  const View4D<Real>& thp, const View4D<Real>& qv,
+                                  const View4D<Real>& qc, const View4D<Real>& qr,
+                                  const View4D<Real>& qi, const View4D<StorageReal>& qi2,
+                                  int e, int kk, int j, int i,
+                                  bool has_moist, bool has_ice, bool has_2cat) {
+    Real th_tot = th_bar(kk, j, i) + thp(e, kk, j, i);
+    Real qv_k = has_moist ? qv(e, kk, j, i) : Real(0.0);
+    Real thv = th_tot * (Real(1.0) + static_cast<Real>(phys::rv_rd_m1) * qv_k);
+    Real thv0 = thv_bar(kk, j, i);
+    Real q_load = Real(0.0);
+    if (has_moist) {
+        q_load = qc(e, kk, j, i) + qr(e, kk, j, i);
+        if (has_ice) q_load += qi(e, kk, j, i);
+        if (has_2cat) q_load += static_cast<Real>(qi2(e, kk, j, i));
+    }
+    return static_cast<Real>(phys::g) * ((thv - thv0) / thv0 - q_load);
+}
+
+ECHO_INLINE void dycore_slow_w_yz_buoy(const View4D<Real>& v, const View4D<Real>& w,
+                                       const View4D<Real>& omega, const View4D<StorageReal>& rw,
+                                       const ReferenceState::RefView& th_bar,
+                                       const ReferenceState::RefView& thv_bar,
+                                       const View4D<Real>& thp, const View4D<Real>& qv,
+                                       const View4D<Real>& qc, const View4D<Real>& qr,
+                                       const View4D<Real>& qi, const View4D<StorageReal>& qi2,
+                                       const View2D<Real>& msf, const View1D<Real>& inv_dy_s,
+                                       const View1D<Real>& dzeta_w,
+                                       int e, int k, int j, int i, int nz,
+                                       bool has_y, bool has_moist, bool has_ice, bool has_2cat,
+                                       Real wc, Real adv_x) {
+    Real mf = msf(j, i);
+    Real adv_y = Real(0.0);
+    if (has_y) {
+        Real vn_vel = Real(0.5) * (v(e, k - 1, j + 1, i) + v(e, k, j + 1, i));
+        Real vs_vel = Real(0.5) * (v(e, k - 1, j, i) + v(e, k, j, i));
+        Real wn = weno::weno5z_face(vn_vel, w(e, k, j - 2, i), w(e, k, j - 1, i), wc,
+                                    w(e, k, j + 1, i), w(e, k, j + 2, i), w(e, k, j + 3, i));
+        Real ws_f = weno::weno5z_face(vs_vel, w(e, k, j - 3, i), w(e, k, j - 2, i),
+                                      w(e, k, j - 1, i), wc, w(e, k, j + 1, i), w(e, k, j + 2, i));
+        adv_y = -mf * ((vn_vel * wn - vs_vel * ws_f) - wc * (vn_vel - vs_vel)) * inv_dy_s(j);
+    }
+    Real om_t = Real(0.5) * (omega(e, k, j, i) + omega(e, k + 1, j, i));
+    Real om_b = Real(0.5) * (omega(e, k - 1, j, i) + omega(e, k, j, i));
+    Real wt = weno::muscl_face(om_t, w(e, Kokkos::max(0, k - 1), j, i), wc,
+                               w(e, k + 1, j, i), w(e, Kokkos::min(nz, k + 2), j, i));
+    Real wb = weno::muscl_face(om_b, w(e, Kokkos::max(0, k - 2), j, i),
+                               w(e, k - 1, j, i), wc, w(e, k + 1, j, i));
+    Real adv_z = -((om_t * wt - om_b * wb) - wc * (om_t - om_b)) / dzeta_w(k);
+
+    Real buoy = Real(0.5) * (dycore_eval_buoy(th_bar, thv_bar, thp, qv, qc, qr, qi, qi2,
+                                              e, k - 1, j, i, has_moist, has_ice, has_2cat) +
+                             dycore_eval_buoy(th_bar, thv_bar, thp, qv, qc, qr, qi, qi2,
+                                              e, k,     j, i, has_moist, has_ice, has_2cat));
+    rw(e, k, j, i) = StorageReal(adv_x + adv_y + adv_z + buoy);
+}
+
+ECHO_INLINE void dycore_slow_scalars_yz(const View4D<Real>& v, const View4D<Real>& omega,
+                                        const View4D<Real>& thp, const View4D<Real>& pip,
+                                        const View4D<Real>& qv,
+                                        const View4D<StorageReal>& rth,
+                                        const View4D<StorageReal>& rpi,
+                                        const View4D<StorageReal>& rqv,
+                                        const View2D<Real>& msf, const View1D<Real>& inv_dy_s,
+                                        const View1D<Real>& dzeta_s,
+                                        int e, int k, int j, int i, int nz,
+                                        bool has_y, bool has_moist,
+                                        Real tc, Real pc, Real qc_v,
+                                        Real tx_a, Real px_a, Real qx_a) {
+    Real mf = msf(j, i);
+    Real vn = has_y ? v(e, k, j + 1, i) : Real(0.0);
+    Real vs = has_y ? v(e, k, j, i)     : Real(0.0);
+    Real dv_y = vn - vs;
+
+    Real ty = Real(0.0), py = Real(0.0), qy = Real(0.0);
+    if (has_y) {
+        Real tn = weno::weno5z_face(vn, thp(e, k, j - 2, i), thp(e, k, j - 1, i), tc,
+                                    thp(e, k, j + 1, i), thp(e, k, j + 2, i), thp(e, k, j + 3, i));
+        Real ts = weno::weno5z_face(vs, thp(e, k, j - 3, i), thp(e, k, j - 2, i),
+                                    thp(e, k, j - 1, i), tc, thp(e, k, j + 1, i), thp(e, k, j + 2, i));
+        ty = -mf * ((vn * tn - vs * ts) - tc * dv_y) * inv_dy_s(j);
+
+        Real pn = weno::upwind3_face(vn, pip(e, k, j - 1, i), pc, pip(e, k, j + 1, i), pip(e, k, j + 2, i));
+        Real ps = weno::upwind3_face(vs, pip(e, k, j - 2, i), pip(e, k, j - 1, i), pc, pip(e, k, j + 1, i));
+        py = -mf * ((vn * pn - vs * ps) - pc * dv_y) * inv_dy_s(j);
+
+        if (has_moist) {
+            Real qn = weno::weno5z_positive_face(vn, qv(e, k, j - 2, i), qv(e, k, j - 1, i),
+                                                 qc_v, qv(e, k, j + 1, i), qv(e, k, j + 2, i),
+                                                 qv(e, k, j + 3, i));
+            Real qs = weno::weno5z_positive_face(vs, qv(e, k, j - 3, i), qv(e, k, j - 2, i),
+                                                 qv(e, k, j - 1, i), qc_v, qv(e, k, j + 1, i),
+                                                 qv(e, k, j + 2, i));
+            qy = -mf * ((vn * qn - vs * qs) - qc_v * dv_y) * inv_dy_s(j);
         }
-        return weno::muscl_face(vel, q(e, km1, j, i), q(e, k0, j, i),
-                                q(e, kp1, j, i), q(e, kp2, j, i));
-    };
+    }
+
+    Real tz = vertical_scalar_adv_tend(thp, omega, dzeta_s, e, k, j, i, nz, false);
+    rth(e, k, j, i) = StorageReal(tx_a + ty + tz);
 
     Real om_b = omega(e, k, j, i);
     Real om_t = omega(e, k + 1, j, i);
-    Real qb = face_val(k, om_b);
-    Real qt = face_val(k + 1, om_t);
-    Real qc_val = q(e, k, j, i);
-    return -((om_t * qt - om_b * qb) - qc_val * (om_t - om_b)) / dzeta_s(k);
+    Real pb = (k > 0)      ? Real(0.5) * (pip(e, k - 1, j, i) + pc) : Real(0.0);
+    Real pt = (k < nz - 1) ? Real(0.5) * (pc + pip(e, k + 1, j, i)) : Real(0.0);
+    Real pz = -((om_t * pt - om_b * pb) - pc * (om_t - om_b)) / dzeta_s(k);
+    rpi(e, k, j, i) = StorageReal(px_a + py + pz);
+
+    if (has_moist) {
+        Real qz = vertical_scalar_adv_tend(qv, omega, dzeta_s, e, k, j, i, nz, true);
+        rqv(e, k, j, i) = StorageReal(qx_a + qy + qz);
+    }
 }
 
 void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
@@ -302,6 +499,7 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
     auto qc = state.qc;
     auto qr = state.qr;
     auto qi = state.qi;
+    auto qi2 = state.qi2;
 
     auto ru = ws_.ru;
     auto rv = ws_.rv;
@@ -319,6 +517,7 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
     auto cor = grid_.coriolis;
     const bool has_moist = mcfg_.enable_microphysics;
     const bool has_ice = mcfg_.enable_microphysics && mcfg_.enable_p3_ice;
+    const bool has_2cat = has_ice && mcfg_.enable_p3_2cat_ice && state.has_p3_2cat();
     const bool has_y = (ny > 1);
 
     using WenoTeamPolicy = Kokkos::TeamPolicy<ExecSpace>;
@@ -359,39 +558,6 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
                 const int i_beg = ng + tx * TILE_X;
                 const int len   = Kokkos::min(int(TILE_X), ng + static_cast<int>(n_iu) - i_beg);
 
-                auto eval_yz_cor = [&](int i, Real uc, Real adv_x) {
-                    Real mf = Real(0.5) * (msf(j, i - 1) + msf(j, i));
-                    Real adv_y = Real(0.0);
-                    if (has_y) {
-                        Real vn_vel = Real(0.5) * (v(e, k, j + 1, i - 1) + v(e, k, j + 1, i));
-                        Real vs_vel = Real(0.5) * (v(e, k, j, i - 1) + v(e, k, j, i));
-                        Real un = weno::weno5z_face(vn_vel, u(e, k, j - 2, i), u(e, k, j - 1, i), uc,
-                                                    u(e, k, j + 1, i), u(e, k, j + 2, i), u(e, k, j + 3, i));
-                        Real us = weno::weno5z_face(vs_vel, u(e, k, j - 3, i), u(e, k, j - 2, i),
-                                                    u(e, k, j - 1, i), uc, u(e, k, j + 1, i), u(e, k, j + 2, i));
-                        adv_y = -mf * ((vn_vel * un - vs_vel * us) - uc * (vn_vel - vs_vel)) * inv_dy_s(j);
-                    }
-                    Real om_t = Real(0.5) * (omega(e, k + 1, j, i - 1) + omega(e, k + 1, j, i));
-                    Real om_b = Real(0.5) * (omega(e, k, j, i - 1) + omega(e, k, j, i));
-                    auto u_zface = [&](int kf, Real vel) -> Real {
-                        if (kf <= 0 || kf >= nz) return Real(0.0);
-                        if (kf >= 3 && kf <= nz - 3) {
-                            return weno::weno5z_face(vel, u(e, kf - 3, j, i), u(e, kf - 2, j, i),
-                                                     u(e, kf - 1, j, i), u(e, kf, j, i),
-                                                     u(e, kf + 1, j, i), u(e, kf + 2, j, i));
-                        }
-                        return weno::muscl_face(vel, u(e, Kokkos::max(0, kf - 2), j, i), u(e, kf - 1, j, i),
-                                                u(e, kf, j, i), u(e, Kokkos::min(nz - 1, kf + 1), j, i));
-                    };
-                    Real ut = u_zface(k + 1, om_t);
-                    Real ub = u_zface(k, om_b);
-                    Real adv_z = -((om_t * ut - om_b * ub) - uc * (om_t - om_b)) / dzeta_s(k);
-                    Real f_cor = Real(0.5) * (cor(j, i - 1) + cor(j, i));
-                    Real v_at_u = Real(0.25) * (v(e, k, j, i - 1) + v(e, k, j, i) +
-                                                v(e, k, j + 1, i - 1) + v(e, k, j + 1, i));
-                    ru(e, k, j, i) = adv_x + adv_y + adv_z + f_cor * v_at_u;
-                };
-
                 if (USE_SHMEM_WENO) {
                     WenoScratch1D su(team.team_scratch(0), TILE_X + 6);
                     WenoScratch1D sf(team.team_scratch(0), TILE_X + 1);
@@ -413,7 +579,8 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
                         Real ur_vel = Real(0.5) * (uc + su(ti + 4));
                         Real ul_vel = Real(0.5) * (su(ti + 2) + uc);
                         Real adv_x = -mf * ((sf(ti + 1) - sf(ti)) - uc * (ur_vel - ul_vel)) * inv_dx_u(i);
-                        eval_yz_cor(i, uc, adv_x);
+                        dycore_slow_u_yz_cor(u, v, omega, ru, msf, cor, inv_dy_s, dzeta_s,
+                                             e, k, j, i, nz, has_y, uc, adv_x);
                     }
                 } else {
                     // Register sliding-window carry along contiguous i: computes each unique x-face ONCE!
@@ -430,7 +597,8 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
                             ur_vel, u(e, k, j, i - 2), u(e, k, j, i - 1), uc,
                             u(e, k, j, i + 1), u(e, k, j, i + 2), u(e, k, j, i + 3));
                         Real adv_x = -mf * ((fr - fl_prev) - uc * (ur_vel - ul_vel)) * inv_dx_u(i);
-                        eval_yz_cor(i, uc, adv_x);
+                        dycore_slow_u_yz_cor(u, v, omega, ru, msf, cor, inv_dy_s, dzeta_s,
+                                             e, k, j, i, nz, has_y, uc, adv_x);
                         ul_vel = ur_vel;
                         fl_prev = fr;
                     }
@@ -463,37 +631,6 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
                 const int i_beg = ng + tx * TILE_X;
                 const int len   = Kokkos::min(int(TILE_X), ng + nx - i_beg);
 
-                auto eval_yz_cor = [&](int i, Real vc, Real adv_x) {
-                    Real mf = Real(0.5) * (msf(j - 1, i) + msf(j, i));
-                    Real vn_vel = Real(0.5) * (vc + v(e, k, j + 1, i));
-                    Real vs_vel = Real(0.5) * (v(e, k, j - 1, i) + vc);
-                    Real vn = weno::weno5z_face(vn_vel, v(e, k, j - 2, i), v(e, k, j - 1, i), vc,
-                                                v(e, k, j + 1, i), v(e, k, j + 2, i), v(e, k, j + 3, i));
-                    Real vs = weno::weno5z_face(vs_vel, v(e, k, j - 3, i), v(e, k, j - 2, i),
-                                                v(e, k, j - 1, i), vc, v(e, k, j + 1, i), v(e, k, j + 2, i));
-                    Real adv_y = -mf * ((vn_vel * vn - vs_vel * vs) - vc * (vn_vel - vs_vel)) * inv_dy_v(j);
-
-                    Real om_t = Real(0.5) * (omega(e, k + 1, j - 1, i) + omega(e, k + 1, j, i));
-                    Real om_b = Real(0.5) * (omega(e, k, j - 1, i) + omega(e, k, j, i));
-                    auto v_zface = [&](int kf, Real vel) -> Real {
-                        if (kf <= 0 || kf >= nz) return Real(0.0);
-                        if (kf >= 3 && kf <= nz - 3) {
-                            return weno::weno5z_face(vel, v(e, kf - 3, j, i), v(e, kf - 2, j, i),
-                                                     v(e, kf - 1, j, i), v(e, kf, j, i),
-                                                     v(e, kf + 1, j, i), v(e, kf + 2, j, i));
-                        }
-                        return weno::muscl_face(vel, v(e, Kokkos::max(0, kf - 2), j, i), v(e, kf - 1, j, i),
-                                                v(e, kf, j, i), v(e, Kokkos::min(nz - 1, kf + 1), j, i));
-                    };
-                    Real vt = v_zface(k + 1, om_t);
-                    Real vb = v_zface(k, om_b);
-                    Real adv_z = -((om_t * vt - om_b * vb) - vc * (om_t - om_b)) / dzeta_s(k);
-                    Real f_cor = Real(0.5) * (cor(j - 1, i) + cor(j, i));
-                    Real u_at_v = Real(0.25) * (u(e, k, j - 1, i) + u(e, k, j, i) +
-                                                u(e, k, j - 1, i + 1) + u(e, k, j, i + 1));
-                    rv(e, k, j, i) = adv_x + adv_y + adv_z - f_cor * u_at_v;
-                };
-
                 if (USE_SHMEM_WENO) {
                     WenoScratch1D sv(team.team_scratch(0), TILE_X + 6);
                     WenoScratch1D sf(team.team_scratch(0), TILE_X + 1);
@@ -515,7 +652,8 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
                         Real ue_vel = Real(0.5) * (u(e, k, j - 1, i + 1) + u(e, k, j, i + 1));
                         Real uw_vel = Real(0.5) * (u(e, k, j - 1, i) + u(e, k, j, i));
                         Real adv_x = -mf * ((sf(ti + 1) - sf(ti)) - vc * (ue_vel - uw_vel)) * inv_dx_s(i);
-                        eval_yz_cor(i, vc, adv_x);
+                        dycore_slow_v_yz_cor(u, v, omega, rv, msf, cor, inv_dy_v, dzeta_s,
+                                             e, k, j, i, nz, vc, adv_x);
                     }
                 } else {
                     Real uw_vel = Real(0.5) * (u(e, k, j - 1, i_beg) + u(e, k, j, i_beg));
@@ -531,7 +669,8 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
                             ue_vel, v(e, k, j, i - 2), v(e, k, j, i - 1), vc,
                             v(e, k, j, i + 1), v(e, k, j, i + 2), v(e, k, j, i + 3));
                         Real adv_x = -mf * ((fe - fw_prev) - vc * (ue_vel - uw_vel)) * inv_dx_s(i);
-                        eval_yz_cor(i, vc, adv_x);
+                        dycore_slow_v_yz_cor(u, v, omega, rv, msf, cor, inv_dy_v, dzeta_s,
+                                             e, k, j, i, nz, vc, adv_x);
                         uw_vel = ue_vel;
                         fw_prev = fe;
                     }
@@ -564,42 +703,6 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
                 const int i_beg = ng + tx * TILE_X;
                 const int len   = Kokkos::min(int(TILE_X), ng + nx - i_beg);
 
-                auto eval_yz_buoy = [&](int i, Real wc, Real adv_x) {
-                    Real mf = msf(j, i);
-                    Real adv_y = Real(0.0);
-                    if (has_y) {
-                        Real vn_vel = Real(0.5) * (v(e, k - 1, j + 1, i) + v(e, k, j + 1, i));
-                        Real vs_vel = Real(0.5) * (v(e, k - 1, j, i) + v(e, k, j, i));
-                        Real wn = weno::weno5z_face(vn_vel, w(e, k, j - 2, i), w(e, k, j - 1, i), wc,
-                                                    w(e, k, j + 1, i), w(e, k, j + 2, i), w(e, k, j + 3, i));
-                        Real ws_f = weno::weno5z_face(vs_vel, w(e, k, j - 3, i), w(e, k, j - 2, i),
-                                                      w(e, k, j - 1, i), wc, w(e, k, j + 1, i), w(e, k, j + 2, i));
-                        adv_y = -mf * ((vn_vel * wn - vs_vel * ws_f) - wc * (vn_vel - vs_vel)) * inv_dy_s(j);
-                    }
-                    Real om_t = Real(0.5) * (omega(e, k, j, i) + omega(e, k + 1, j, i));
-                    Real om_b = Real(0.5) * (omega(e, k - 1, j, i) + omega(e, k, j, i));
-                    Real wt = weno::muscl_face(om_t, w(e, Kokkos::max(0, k - 1), j, i), wc,
-                                               w(e, k + 1, j, i), w(e, Kokkos::min(nz, k + 2), j, i));
-                    Real wb = weno::muscl_face(om_b, w(e, Kokkos::max(0, k - 2), j, i),
-                                               w(e, k - 1, j, i), wc, w(e, k + 1, j, i));
-                    Real adv_z = -((om_t * wt - om_b * wb) - wc * (om_t - om_b)) / dzeta_w(k);
-
-                    auto eval_buoy = [&](int kk) -> Real {
-                        Real th_tot = th_bar(kk, j, i) + thp(e, kk, j, i);
-                        Real qv_k = has_moist ? qv(e, kk, j, i) : Real(0.0);
-                        Real thv = th_tot * (Real(1.0) + static_cast<Real>(phys::rv_rd_m1) * qv_k);
-                        Real thv0 = thv_bar(kk, j, i);
-                        Real q_load = Real(0.0);
-                        if (has_moist) {
-                            q_load = qc(e, kk, j, i) + qr(e, kk, j, i);
-                            if (has_ice) q_load += qi(e, kk, j, i);
-                        }
-                        return static_cast<Real>(phys::g) * ((thv - thv0) / thv0 - q_load);
-                    };
-                    Real buoy = Real(0.5) * (eval_buoy(k - 1) + eval_buoy(k));
-                    rw(e, k, j, i) = adv_x + adv_y + adv_z + buoy;
-                };
-
                 if (USE_SHMEM_WENO) {
                     WenoScratch1D sw(team.team_scratch(0), TILE_X + 6);
                     WenoScratch1D sf(team.team_scratch(0), TILE_X + 1);
@@ -621,7 +724,9 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
                         Real ue_vel = Real(0.5) * (u(e, k - 1, j, i + 1) + u(e, k, j, i + 1));
                         Real uw_vel = Real(0.5) * (u(e, k - 1, j, i) + u(e, k, j, i));
                         Real adv_x = -mf * ((sf(ti + 1) - sf(ti)) - wc * (ue_vel - uw_vel)) * inv_dx_s(i);
-                        eval_yz_buoy(i, wc, adv_x);
+                        dycore_slow_w_yz_buoy(v, w, omega, rw, th_bar, thv_bar, thp, qv, qc, qr, qi, qi2,
+                                              msf, inv_dy_s, dzeta_w, e, k, j, i, nz,
+                                              has_y, has_moist, has_ice, has_2cat, wc, adv_x);
                     }
                 } else {
                     Real uw_vel = Real(0.5) * (u(e, k - 1, j, i_beg) + u(e, k, j, i_beg));
@@ -637,7 +742,9 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
                             ue_vel, w(e, k, j, i - 2), w(e, k, j, i - 1), wc,
                             w(e, k, j, i + 1), w(e, k, j, i + 2), w(e, k, j, i + 3));
                         Real adv_x = -mf * ((fe - fw_prev) - wc * (ue_vel - uw_vel)) * inv_dx_s(i);
-                        eval_yz_buoy(i, wc, adv_x);
+                        dycore_slow_w_yz_buoy(v, w, omega, rw, th_bar, thv_bar, thp, qv, qc, qr, qi, qi2,
+                                              msf, inv_dy_s, dzeta_w, e, k, j, i, nz,
+                                              has_y, has_moist, has_ice, has_2cat, wc, adv_x);
                         uw_vel = ue_vel;
                         fw_prev = fe;
                     }
@@ -670,51 +777,6 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
 
                 const int i_beg = ng + tx * TILE_X;
                 const int len   = Kokkos::min(int(TILE_X), ng + nx - i_beg);
-
-                auto finish_yz = [&](int i, Real tc, Real pc, Real qc_v, Real tx_a, Real px_a, Real qx_a) {
-                    Real mf = msf(j, i);
-                    Real vn = has_y ? v(e, k, j + 1, i) : Real(0.0);
-                    Real vs = has_y ? v(e, k, j, i)     : Real(0.0);
-                    Real dv_y = vn - vs;
-
-                    Real ty = Real(0.0), py = Real(0.0), qy = Real(0.0);
-                    if (has_y) {
-                        Real tn = weno::weno5z_face(vn, thp(e, k, j - 2, i), thp(e, k, j - 1, i), tc,
-                                                    thp(e, k, j + 1, i), thp(e, k, j + 2, i), thp(e, k, j + 3, i));
-                        Real ts = weno::weno5z_face(vs, thp(e, k, j - 3, i), thp(e, k, j - 2, i),
-                                                    thp(e, k, j - 1, i), tc, thp(e, k, j + 1, i), thp(e, k, j + 2, i));
-                        ty = -mf * ((vn * tn - vs * ts) - tc * dv_y) * inv_dy_s(j);
-
-                        Real pn = weno::upwind3_face(vn, pip(e, k, j - 1, i), pc, pip(e, k, j + 1, i), pip(e, k, j + 2, i));
-                        Real ps = weno::upwind3_face(vs, pip(e, k, j - 2, i), pip(e, k, j - 1, i), pc, pip(e, k, j + 1, i));
-                        py = -mf * ((vn * pn - vs * ps) - pc * dv_y) * inv_dy_s(j);
-
-                        if (has_moist) {
-                            Real qn = weno::weno5z_positive_face(vn, qv(e, k, j - 2, i), qv(e, k, j - 1, i),
-                                                                 qc_v, qv(e, k, j + 1, i), qv(e, k, j + 2, i),
-                                                                 qv(e, k, j + 3, i));
-                            Real qs = weno::weno5z_positive_face(vs, qv(e, k, j - 3, i), qv(e, k, j - 2, i),
-                                                                 qv(e, k, j - 1, i), qc_v, qv(e, k, j + 1, i),
-                                                                 qv(e, k, j + 2, i));
-                            qy = -mf * ((vn * qn - vs * qs) - qc_v * dv_y) * inv_dy_s(j);
-                        }
-                    }
-
-                    Real tz = vertical_scalar_adv_tend(thp, omega, dzeta_s, e, k, j, i, nz, false);
-                    rth(e, k, j, i) = tx_a + ty + tz;
-
-                    Real om_b = omega(e, k, j, i);
-                    Real om_t = omega(e, k + 1, j, i);
-                    Real pb = (k > 0)      ? Real(0.5) * (pip(e, k - 1, j, i) + pc) : Real(0.0);
-                    Real pt = (k < nz - 1) ? Real(0.5) * (pc + pip(e, k + 1, j, i)) : Real(0.0);
-                    Real pz = -((om_t * pt - om_b * pb) - pc * (om_t - om_b)) / dzeta_s(k);
-                    rpi(e, k, j, i) = px_a + py + pz;
-
-                    if (has_moist) {
-                        Real qz = vertical_scalar_adv_tend(qv, omega, dzeta_s, e, k, j, i, nz, true);
-                        rqv(e, k, j, i) = qx_a + qy + qz;
-                    }
-                };
 
                 if (USE_SHMEM_WENO) {
                     WenoScratch1D sth(team.team_scratch(0), TILE_X + 6);
@@ -754,7 +816,9 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
                         Real tx_a = -mf * ((fth(ti + 1) - fth(ti)) - tc * du_x) * idxs;
                         Real px_a = -mf * ((fpi(ti + 1) - fpi(ti)) - pc * du_x) * idxs;
                         Real qx_a = has_moist ? (-mf * ((fqv(ti + 1) - fqv(ti)) - qc_v * du_x) * idxs) : Real(0.0);
-                        finish_yz(i, tc, pc, qc_v, tx_a, px_a, qx_a);
+                        dycore_slow_scalars_yz(v, omega, thp, pip, qv, rth, rpi, rqv,
+                                               msf, inv_dy_s, dzeta_s, e, k, j, i, nz,
+                                               has_y, has_moist, tc, pc, qc_v, tx_a, px_a, qx_a);
                     }
                 } else {
                     Real uw = u(e, k, j, i_beg);
@@ -793,7 +857,9 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
                         Real tx_a = -mf * ((fte - ftw) - tc * du_x) * idxs;
                         Real px_a = -mf * ((fpe - fpw) - pc * du_x) * idxs;
                         Real qx_a = has_moist ? (-mf * ((fqe - fqw) - qc_v * du_x) * idxs) : Real(0.0);
-                        finish_yz(i, tc, pc, qc_v, tx_a, px_a, qx_a);
+                        dycore_slow_scalars_yz(v, omega, thp, pip, qv, rth, rpi, rqv,
+                                               msf, inv_dy_s, dzeta_s, e, k, j, i, nz,
+                                               has_y, has_moist, tc, pc, qc_v, tx_a, px_a, qx_a);
 
                         uw = ue;
                         ftw = fte;
@@ -887,8 +953,7 @@ void Dycore::acoustic_substeps(State& state, double dt_stage, int n_sub, int sta
         // Step A: Compute Skamarock-Klemp divergence-damped pressure pi_dag (1-cell halo only!)
         Kokkos::parallel_for(
             "dycore.div_damp",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>(
-                {0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
+            make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
             KOKKOS_LAMBDA(int e, int k, int j, int i) {
                 Real mf = msf(j, i);
                 Real du_dx = mf * (u(e, k, j, i + 1) - u(e, k, j, i)) * inv_dx_s(i);
@@ -905,8 +970,7 @@ void Dycore::acoustic_substeps(State& state, double dt_stage, int n_sub, int sta
         // Step B: Explicit forward horizontal momentum u^{tau+1} and v^{tau+1}
         Kokkos::parallel_for(
             "dycore.acoustic_u",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>(
-                {0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx + 1}),
+            make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx + 1}),
             KOKKOS_LAMBDA(int e, int k, int j, int i) {
                 Real mf = Real(0.5) * (msf(j, i - 1) + msf(j, i));
                 Real thv_u = Real(0.5) * (thv_bar(k, j, i - 1) + thv_bar(k, j, i));
@@ -934,8 +998,7 @@ void Dycore::acoustic_substeps(State& state, double dt_stage, int n_sub, int sta
         if (has_y) {
             Kokkos::parallel_for(
                 "dycore.acoustic_v",
-                Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>(
-                    {0, 0, ng, ng}, {ne, nz, ng + ny + 1, ng + nx}),
+                make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny + 1, ng + nx}),
                 KOKKOS_LAMBDA(int e, int k, int j, int i) {
                     Real mf = Real(0.5) * (msf(j - 1, i) + msf(j, i));
                     Real thv_v = Real(0.5) * (thv_bar(k, j - 1, i) + thv_bar(k, j, i));
@@ -969,8 +1032,7 @@ void Dycore::acoustic_substeps(State& state, double dt_stage, int n_sub, int sta
         constexpr int MAX_NZ = 128;
         Kokkos::parallel_for(
             "dycore.hevi_column",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>(
-                {0, ng, ng}, {ne, ng + ny, ng + nx}),
+            make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
             KOKKOS_LAMBDA(int e, int j, int i) {
                 SolverReal pi_rhs[MAX_NZ];
                 SolverReal d_prime[MAX_NZ];
@@ -1069,8 +1131,7 @@ void Dycore::advance_qv_stage(State& state, double dt_stage) {
 
     Kokkos::parallel_for(
         "dycore.advance_qv",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>(
-            {0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
+        make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int e, int k, int j, int i) {
             qv(e, k, j, i) = Kokkos::max(Real(0.0), qv_n(e, k, j, i) + dt_r * rqv(e, k, j, i));
         });
@@ -1078,9 +1139,10 @@ void Dycore::advance_qv_stage(State& state, double dt_stage) {
 
 namespace {
 
+template <typename Scalar>
 void advect_hydrometeor_field(const Grid& grid, DycoreWorkspace& ws,
                               const View4D<Real>& u, const View4D<Real>& v,
-                              View4D<Real>& q_field, Real dt_r, const char* label) {
+                              View4D<Scalar>& q_field, Real dt_r, const char* label) {
     const int ne = grid.cfg.n_ens;
     const int nz = grid.cfg.nz;
     const int ny = grid.cfg.ny;
@@ -1099,19 +1161,18 @@ void advect_hydrometeor_field(const Grid& grid, DycoreWorkspace& ws,
 
     Kokkos::parallel_for(
         label,
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>(
-            {0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
+        make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int e, int k, int j, int i) {
-            Real qc_v = src(e, k, j, i);
+            Real qc_v = static_cast<Real>(src(e, k, j, i));
             // Fast dry-stencil check: if center + immediate neighbors are all zero, skip WENO5-Z!
-            Real q_max = qc_v + src(e, k, j, i - 1) + src(e, k, j, i + 1) +
-                         src(e, k, j, i - 2) + src(e, k, j, i + 2);
+            Real q_max = qc_v + static_cast<Real>(src(e, k, j, i - 1)) + static_cast<Real>(src(e, k, j, i + 1)) +
+                         static_cast<Real>(src(e, k, j, i - 2)) + static_cast<Real>(src(e, k, j, i + 2));
             if (has_y) {
-                q_max += src(e, k, j - 1, i) + src(e, k, j + 1, i) +
-                         src(e, k, j - 2, i) + src(e, k, j + 2, i);
+                q_max += static_cast<Real>(src(e, k, j - 1, i)) + static_cast<Real>(src(e, k, j + 1, i)) +
+                         static_cast<Real>(src(e, k, j - 2, i)) + static_cast<Real>(src(e, k, j + 2, i));
             }
-            if (k > 0)      q_max += src(e, k - 1, j, i);
-            if (k < nz - 1) q_max += src(e, k + 1, j, i);
+            if (k > 0)      q_max += static_cast<Real>(src(e, k - 1, j, i));
+            if (k < nz - 1) q_max += static_cast<Real>(src(e, k + 1, j, i));
             if (q_max <= Real(1.0e-18)) {
                 dst(e, k, j, i) = Real(0.0);
                 return;
@@ -1120,23 +1181,39 @@ void advect_hydrometeor_field(const Grid& grid, DycoreWorkspace& ws,
             Real mf = msf(j, i);
             Real ue = u(e, k, j, i + 1);
             Real uw = u(e, k, j, i);
-            Real qe = weno::weno5z_positive_face(ue, src(e, k, j, i - 2), src(e, k, j, i - 1),
-                                                 qc_v, src(e, k, j, i + 1), src(e, k, j, i + 2),
-                                                 src(e, k, j, i + 3));
-            Real qw = weno::weno5z_positive_face(uw, src(e, k, j, i - 3), src(e, k, j, i - 2),
-                                                 src(e, k, j, i - 1), qc_v, src(e, k, j, i + 1),
-                                                 src(e, k, j, i + 2));
+            Real qe = weno::weno5z_positive_face(ue,
+                                                 static_cast<Real>(src(e, k, j, i - 2)),
+                                                 static_cast<Real>(src(e, k, j, i - 1)),
+                                                 qc_v,
+                                                 static_cast<Real>(src(e, k, j, i + 1)),
+                                                 static_cast<Real>(src(e, k, j, i + 2)),
+                                                 static_cast<Real>(src(e, k, j, i + 3)));
+            Real qw = weno::weno5z_positive_face(uw,
+                                                 static_cast<Real>(src(e, k, j, i - 3)),
+                                                 static_cast<Real>(src(e, k, j, i - 2)),
+                                                 static_cast<Real>(src(e, k, j, i - 1)),
+                                                 qc_v,
+                                                 static_cast<Real>(src(e, k, j, i + 1)),
+                                                 static_cast<Real>(src(e, k, j, i + 2)));
             Real tend = -mf * ((ue * qe - uw * qw) - qc_v * (ue - uw)) * inv_dx_s(i);
 
             if (has_y) {
                 Real vn = v(e, k, j + 1, i);
                 Real vs = v(e, k, j, i);
-                Real qn = weno::weno5z_positive_face(vn, src(e, k, j - 2, i), src(e, k, j - 1, i),
-                                                     qc_v, src(e, k, j + 1, i), src(e, k, j + 2, i),
-                                                     src(e, k, j + 3, i));
-                Real qs = weno::weno5z_positive_face(vs, src(e, k, j - 3, i), src(e, k, j - 2, i),
-                                                     src(e, k, j - 1, i), qc_v, src(e, k, j + 1, i),
-                                                     src(e, k, j + 2, i));
+                Real qn = weno::weno5z_positive_face(vn,
+                                                     static_cast<Real>(src(e, k, j - 2, i)),
+                                                     static_cast<Real>(src(e, k, j - 1, i)),
+                                                     qc_v,
+                                                     static_cast<Real>(src(e, k, j + 1, i)),
+                                                     static_cast<Real>(src(e, k, j + 2, i)),
+                                                     static_cast<Real>(src(e, k, j + 3, i)));
+                Real qs = weno::weno5z_positive_face(vs,
+                                                     static_cast<Real>(src(e, k, j - 3, i)),
+                                                     static_cast<Real>(src(e, k, j - 2, i)),
+                                                     static_cast<Real>(src(e, k, j - 1, i)),
+                                                     qc_v,
+                                                     static_cast<Real>(src(e, k, j + 1, i)),
+                                                     static_cast<Real>(src(e, k, j + 2, i)));
                 tend -= mf * ((vn * qn - vs * qs) - qc_v * (vn - vs)) * inv_dy_s(j);
             }
 
@@ -1144,8 +1221,17 @@ void advect_hydrometeor_field(const Grid& grid, DycoreWorkspace& ws,
             dst(e, k, j, i) = Kokkos::max(Real(0.0), qc_v + dt_r * tend);
         });
 
-    // O(1) pointer swap: zero deep_copy!
-    std::swap(q_field, ws.hydro_tmp);
+    // O(1) pointer swap for Real views; coalesced cast writeback for BF16 StorageReal views!
+    if constexpr (std::is_same_v<Scalar, Real>) {
+        std::swap(q_field, ws.hydro_tmp);
+    } else {
+        Kokkos::parallel_for(
+            "dycore.s3_hydro_bf16_wb",
+            make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
+            KOKKOS_LAMBDA(int e, int k, int j, int i) {
+                src(e, k, j, i) = Scalar(dst(e, k, j, i));
+            });
+    }
 }
 
 }  // namespace
@@ -1173,6 +1259,12 @@ void Dycore::advect_hydrometeors_stage3(State& state, double dt) {
         advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.qir, dt_r, "dycore.s3_qir");
         advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.bir, dt_r, "dycore.s3_bir");
         advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.ni,  dt_r, "dycore.s3_ni");
+        if (mcfg_.enable_p3_2cat_ice && state.has_p3_2cat()) {
+            advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.qi2,  dt_r, "dycore.s3_qi2");
+            advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.qir2, dt_r, "dycore.s3_qir2");
+            advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.bir2, dt_r, "dycore.s3_bir2");
+            advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.ni2,  dt_r, "dycore.s3_ni2");
+        }
     }
 }
 
@@ -1210,8 +1302,7 @@ void Dycore::apply_davies_sponge(State& state, double dt) {
 
     Kokkos::parallel_for(
         "dycore.davies_sponge_scalars",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>(
-            {0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
+        make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int e, int k, int j, int i) {
             Real wt = alpha * dav(j, i);
             if (wt > Real(0.0)) {
@@ -1231,8 +1322,7 @@ void Dycore::apply_davies_sponge(State& state, double dt) {
     if (has_lbc) {
         Kokkos::parallel_for(
             "dycore.davies_sponge_u",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>(
-                {0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx + 1}),
+            make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx + 1}),
             KOKKOS_LAMBDA(int e, int k, int j, int i) {
                 Real wt = alpha * Real(0.5) * (dav(j, i - 1) + dav(j, i));
                 if (wt > Real(0.0)) {
@@ -1242,8 +1332,7 @@ void Dycore::apply_davies_sponge(State& state, double dt) {
         if (has_y) {
             Kokkos::parallel_for(
                 "dycore.davies_sponge_v",
-                Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>(
-                    {0, 0, ng, ng}, {ne, nz, ng + ny + 1, ng + nx}),
+                make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny + 1, ng + nx}),
                 KOKKOS_LAMBDA(int e, int k, int j, int i) {
                     Real wt = alpha * Real(0.5) * (dav(j - 1, i) + dav(j, i));
                     if (wt > Real(0.0)) {

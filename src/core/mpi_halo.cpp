@@ -133,7 +133,8 @@ GridConfig DomainDecomp::init(const GridConfig& global_cfg, int px_req, int py_r
     return local_cfg_;
 }
 
-void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
+template <typename Scalar>
+void DomainDecomp::exchange_halos_4d_typed(View4D<Scalar>& field, int width) const {
 #if defined(ECHO_ENABLE_MPI) && (ECHO_ENABLE_MPI == 1)
     if (size_ <= 1 || cart_comm_ == MPI_COMM_NULL) return;
 
@@ -147,18 +148,18 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
     const int w  = std::max(1, std::min(ng, width));
     const MPI_Datatype mpi_real = (sizeof(Real) == 8) ? MPI_DOUBLE : MPI_FLOAT;
 
-    // Phase 1: West / East exchange (packs contiguous strips of width w along x)
+    // Phase 1: West / East exchange (packs contiguous strips of width w along x; lossless FP32 wire for BF16!)
     if (px_ > 1) {
         const int count_x = ne * nz * ny * w;
         auto sw = send_w_, se = send_e_, rw = recv_w_, re = recv_e_;
 
         Kokkos::parallel_for(
             "mpi.pack_x",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, ny, w}),
+            make_policy_4d({0, 0, 0, 0}, {ne, nz, ny, w}),
             KOKKOS_LAMBDA(int e, int k, int j, int g) {
                 int idx = ((e * nz + k) * ny + j) * w + g;
-                sw(idx) = field(e, k, ng + j, ng + g);
-                se(idx) = field(e, k, ng + j, ng + nx - w + g);
+                sw(idx) = static_cast<Real>(field(e, k, ng + j, ng + g));
+                se(idx) = static_cast<Real>(field(e, k, ng + j, ng + nx - w + g));
             });
         Kokkos::fence();
 
@@ -196,11 +197,11 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
         const bool has_e = (rank_e_ != MPI_PROC_NULL);
         Kokkos::parallel_for(
             "mpi.unpack_x",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, ny, w}),
+            make_policy_4d({0, 0, 0, 0}, {ne, nz, ny, w}),
             KOKKOS_LAMBDA(int e, int k, int j, int g) {
                 int idx = ((e * nz + k) * ny + j) * w + g;
-                if (has_w) field(e, k, ng + j, ng - w + g) = rw(idx);
-                if (has_e) field(e, k, ng + j, ng + nx + g) = re(idx);
+                if (has_w) field(e, k, ng + j, ng - w + g) = Scalar(rw(idx));
+                if (has_e) field(e, k, ng + j, ng + nx + g) = Scalar(re(idx));
             });
     }
 
@@ -211,11 +212,11 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
 
         Kokkos::parallel_for(
             "mpi.pack_y",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, w, nx_tot}),
+            make_policy_4d({0, 0, 0, 0}, {ne, nz, w, nx_tot}),
             KOKKOS_LAMBDA(int e, int k, int g, int i) {
                 int idx = ((e * nz + k) * w + g) * nx_tot + i;
-                ss(idx) = field(e, k, ng + g, i);
-                sn(idx) = field(e, k, ng + ny - w + g, i);
+                ss(idx) = static_cast<Real>(field(e, k, ng + g, i));
+                sn(idx) = static_cast<Real>(field(e, k, ng + ny - w + g, i));
             });
         Kokkos::fence();
 
@@ -253,11 +254,11 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
         const bool has_n = (rank_n_ != MPI_PROC_NULL);
         Kokkos::parallel_for(
             "mpi.unpack_y",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, w, nx_tot}),
+            make_policy_4d({0, 0, 0, 0}, {ne, nz, w, nx_tot}),
             KOKKOS_LAMBDA(int e, int k, int g, int i) {
                 int idx = ((e * nz + k) * w + g) * nx_tot + i;
-                if (has_s) field(e, k, ng - w + g, i) = rs(idx);
-                if (has_n) field(e, k, ng + ny + g, i) = rn(idx);
+                if (has_s) field(e, k, ng - w + g, i) = Scalar(rs(idx));
+                if (has_n) field(e, k, ng + ny + g, i) = Scalar(rn(idx));
             });
     }
 #else
@@ -265,6 +266,16 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
     (void)width;
 #endif
 }
+
+void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
+    exchange_halos_4d_typed(field, width);
+}
+
+#if defined(ECHO_USE_BF16_STORAGE) && (ECHO_USE_BF16_STORAGE == 1)
+void DomainDecomp::exchange_halos_4d(View4D<StorageReal>& field, int width) const {
+    exchange_halos_4d_typed(field, width);
+}
+#endif
 
 double DomainDecomp::allreduce_max(double local_val) const {
 #if defined(ECHO_ENABLE_MPI) && (ECHO_ENABLE_MPI == 1)

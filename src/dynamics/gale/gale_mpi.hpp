@@ -70,6 +70,12 @@ public:
             decomp_.exchange_halos_4d(state.qir, width);
             decomp_.exchange_halos_4d(state.bir, width);
             decomp_.exchange_halos_4d(state.ni, width);
+            if (state.has_p3_2cat()) {
+                decomp_.exchange_halos_4d(state.qi2, width);
+                decomp_.exchange_halos_4d(state.qir2, width);
+                decomp_.exchange_halos_4d(state.bir2, width);
+                decomp_.exchange_halos_4d(state.ni2, width);
+            }
         }
     }
 

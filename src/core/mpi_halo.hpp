@@ -30,6 +30,9 @@ public:
     // Non-blocking 2D halo exchange for any 4D (ne, nz, ny_tot, nx_tot) scalar field
     // width = 1 (acoustic/turbulence halos) or ng (WENO5 halos)
     void exchange_halos_4d(View4D<Real>& field, int width = 3) const;
+#if defined(ECHO_USE_BF16_STORAGE) && (ECHO_USE_BF16_STORAGE == 1)
+    void exchange_halos_4d(View4D<StorageReal>& field, int width = 3) const;
+#endif
 
     // Global reductions across all MPI ranks (no-op passthrough in single-rank / non-MPI builds)
     double allreduce_max(double local_val) const;
@@ -50,6 +53,8 @@ public:
     bool is_distributed() const { return size_ > 1; }
 
 private:
+    template <typename Scalar>
+    void exchange_halos_4d_typed(View4D<Scalar>& field, int width) const;
     void allocate_buffers(const GridConfig& local_cfg);
 
     int rank_ = 0;

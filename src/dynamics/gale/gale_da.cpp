@@ -325,16 +325,44 @@ struct MemberObsCache {
             auto h_bir  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_bir);
             auto h_ni   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_ni);
             dbz.resize(n3);
-            for (int k = 0; k < nz; ++k) {
-                for (int j = 0; j < ny; ++j) {
-                    const int gj = ng + j;
-                    for (int i = 0; i < nx; ++i) {
-                        const int gi = ng + i;
-                        const size_t id3 = idx3(k, j, i);
-                        dbz[id3] = static_cast<double>(ensemble::compute_p3_reflectivity_dbz(
-                            h_rhob(k, gj, gi), h_qr(k, gj, gi), h_nr(k, gj, gi),
-                            h_qi(k, gj, gi), h_qir(k, gj, gi), h_bir(k, gj, gi), h_ni(k, gj, gi),
-                            static_cast<Real>(T_tot[id3])));
+            if (state.has_p3_2cat()) {
+                auto s_qi2  = Kokkos::subview(state.qi2, e, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
+                auto s_qir2 = Kokkos::subview(state.qir2, e, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
+                auto s_bir2 = Kokkos::subview(state.bir2, e, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
+                auto s_ni2  = Kokkos::subview(state.ni2, e, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
+                auto h_qi2  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_qi2);
+                auto h_qir2 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_qir2);
+                auto h_bir2 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_bir2);
+                auto h_ni2  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_ni2);
+                for (int k = 0; k < nz; ++k) {
+                    for (int j = 0; j < ny; ++j) {
+                        const int gj = ng + j;
+                        for (int i = 0; i < nx; ++i) {
+                            const int gi = ng + i;
+                            const size_t id3 = idx3(k, j, i);
+                            dbz[id3] = static_cast<double>(ensemble::compute_p3_reflectivity_dbz(
+                                h_rhob(k, gj, gi), h_qr(k, gj, gi), h_nr(k, gj, gi),
+                                h_qi(k, gj, gi), h_qir(k, gj, gi), h_bir(k, gj, gi), h_ni(k, gj, gi),
+                                static_cast<Real>(static_cast<float>(h_qi2(k, gj, gi))),
+                                static_cast<Real>(static_cast<float>(h_qir2(k, gj, gi))),
+                                static_cast<Real>(static_cast<float>(h_bir2(k, gj, gi))),
+                                static_cast<Real>(static_cast<float>(h_ni2(k, gj, gi))),
+                                static_cast<Real>(T_tot[id3])));
+                        }
+                    }
+                }
+            } else {
+                for (int k = 0; k < nz; ++k) {
+                    for (int j = 0; j < ny; ++j) {
+                        const int gj = ng + j;
+                        for (int i = 0; i < nx; ++i) {
+                            const int gi = ng + i;
+                            const size_t id3 = idx3(k, j, i);
+                            dbz[id3] = static_cast<double>(ensemble::compute_p3_reflectivity_dbz(
+                                h_rhob(k, gj, gi), h_qr(k, gj, gi), h_nr(k, gj, gi),
+                                h_qi(k, gj, gi), h_qir(k, gj, gi), h_bir(k, gj, gi), h_ni(k, gj, gi),
+                                static_cast<Real>(T_tot[id3])));
+                        }
                     }
                 }
             }
@@ -629,6 +657,16 @@ void copy_morphed_member_fields(const State& src, int e_src, State& dst, int e_d
     cp4(src.bir, dst.bir);
     cp4(src.ni, dst.ni);
     cp4(src.tke, dst.tke);
+    if (src.has_p3_2cat() && dst.has_p3_2cat()) {
+        auto cp4s = [&](const View4D<StorageReal>& s, const View4D<StorageReal>& d) {
+            Kokkos::deep_copy(Kokkos::subview(d, e_dst, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL),
+                              Kokkos::subview(s, e_src, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL));
+        };
+        cp4s(src.qi2, dst.qi2);
+        cp4s(src.qir2, dst.qir2);
+        cp4s(src.bir2, dst.bir2);
+        cp4s(src.ni2, dst.ni2);
+    }
     cp3(src.sfc.t2m, dst.sfc.t2m);
     cp3(src.sfc.q2m, dst.sfc.q2m);
     cp3(src.sfc.u10m, dst.sfc.u10m);
@@ -678,9 +716,21 @@ ECHO_INLINE double sample_ref_t2m_2d(const ReferenceState::RefView& th_bar,
            wy * ((1.0 - wx) * v01 + wx * v11);
 }
 
+template <typename Scalar>
+ECHO_INLINE Scalar cast_morphed_scalar(double val) {
+    return static_cast<Scalar>(val);
+}
+#if defined(ECHO_USE_BF16_STORAGE) && ECHO_USE_BF16_STORAGE
+template <>
+ECHO_INLINE StorageReal cast_morphed_scalar<StorageReal>(double val) {
+    return StorageReal(static_cast<float>(val));
+}
+#endif
+
 // Single-field 3D GPU bicubic pullback using precomputed 2D cell-center inverse map (fi_c, fj_c)
-void pull_scalar_4d_from_map_2d(const View4D<Real>& src_f, int e_src,
-                                const View4D<Real>& dst_f, int e_dst,
+template <typename Scalar>
+void pull_scalar_4d_from_map_2d(const View4D<Scalar>& src_f, int e_src,
+                                const View4D<Scalar>& dst_f, int e_dst,
                                 const View2D<double>& fi_c, const View2D<double>& fj_c,
                                 int nx, int ny, int nz, int ng,
                                 bool per_x, bool per_y, bool nonneg) {
@@ -691,7 +741,7 @@ void pull_scalar_4d_from_map_2d(const View4D<Real>& src_f, int e_src,
             double val = sample_2d_clamped_cubic(
                 src_f, e_src, k, ng, nx, ny, per_x, per_y, fi_c(j, i), fj_c(j, i));
             if (nonneg && val < 0.0) val = 0.0;
-            dst_f(e_dst, k, ng + j, ng + i) = static_cast<Real>(val);
+            dst_f(e_dst, k, ng + j, ng + i) = cast_morphed_scalar<Scalar>(val);
         });
 }
 
@@ -766,6 +816,12 @@ void apply_morph_2d_gpu(const Grid& grid, const ReferenceState& ref,
     pull_scalar_4d_from_map_2d(src.qir,     e_src, dst.qir,     e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
     pull_scalar_4d_from_map_2d(src.bir,     e_src, dst.bir,     e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
     pull_scalar_4d_from_map_2d(src.ni,      e_src, dst.ni,      e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
+    if (src.has_p3_2cat() && dst.has_p3_2cat()) {
+        pull_scalar_4d_from_map_2d(src.qi2,  e_src, dst.qi2,  e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
+        pull_scalar_4d_from_map_2d(src.qir2, e_src, dst.qir2, e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
+        pull_scalar_4d_from_map_2d(src.bir2, e_src, dst.bir2, e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
+        pull_scalar_4d_from_map_2d(src.ni2,  e_src, dst.ni2,  e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
+    }
     pull_scalar_4d_from_map_2d(src.tke,     e_src, dst.tke,     e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
 
     auto s_u = src.u;
@@ -1008,6 +1064,31 @@ void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
             });
     }
 
+    if (src.has_p3_2cat() && dst.has_p3_2cat()) {
+        auto s_qi2  = src.qi2;  auto d_qi2  = dst.qi2;
+        auto s_qir2 = src.qir2; auto d_qir2 = dst.qir2;
+        auto s_bir2 = src.bir2; auto d_bir2 = dst.bir2;
+        auto s_ni2  = src.ni2;  auto d_ni2  = dst.ni2;
+        Kokkos::parallel_for(
+            "gale.morph3d_scalars_2cat",
+            make_policy_3d({0, 0, 0}, {nz, ny, nx}),
+            KOKKOS_LAMBDA(int k, int j, int i) {
+                const double y_c = (static_cast<double>(j) + 0.5) * dy;
+                const double x_c = (static_cast<double>(i) + 0.5) * dx;
+                double xs = 0.0, ys = 0.0;
+                invert_point(d_dx, d_dy, k, x_c, y_c, nx, ny, dx, dy, per_x, per_y, xs, ys);
+                const double fi = xs / dx - 0.5;
+                const double fj = (ny > 1) ? (ys / dy - 0.5) : 0.0;
+                const int gj = ng + j;
+                const int gi = ng + i;
+
+                d_qi2(e_dst, k, gj, gi)  = cast_morphed_scalar<StorageReal>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_qi2,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
+                d_qir2(e_dst, k, gj, gi) = cast_morphed_scalar<StorageReal>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_qir2, e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
+                d_bir2(e_dst, k, gj, gi) = cast_morphed_scalar<StorageReal>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_bir2, e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
+                d_ni2(e_dst, k, gj, gi)  = cast_morphed_scalar<StorageReal>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_ni2,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
+            });
+    }
+
     auto s_u = src.u;
     auto s_v = src.v;
     auto d_u = dst.u;
@@ -1146,7 +1227,10 @@ ECHO_INLINE Real eval_cell_3d_m0(da::ObsType otype, int k, int jj, int ii,
                                  const View4D<Real>& thp, const View4D<Real>& pip, const View4D<Real>& qv,
                                  const View4D<Real>& qr, const View4D<Real>& nr,
                                  const View4D<Real>& qi, const View4D<Real>& qir,
-                                 const View4D<Real>& bir, const View4D<Real>& ni) {
+                                 const View4D<Real>& bir, const View4D<Real>& ni,
+                                 bool has_2cat,
+                                 const View4D<StorageReal>& qi2, const View4D<StorageReal>& qir2,
+                                 const View4D<StorageReal>& bir2, const View4D<StorageReal>& ni2) {
     if (otype == da::ObsType::Theta3D) return th_bar(k, jj, ii) + thp(0, k, jj, ii);
     if (otype == da::ObsType::T3D) {
         Real pi_t = Kokkos::max(Real(0.05), pi_bar(k, jj, ii) + pip(0, k, jj, ii));
@@ -1163,6 +1247,16 @@ ECHO_INLINE Real eval_cell_3d_m0(da::ObsType otype, int k, int jj, int ii,
     if (otype == da::ObsType::RadarDBZ) {
         const Real pi_t = Kokkos::max(Real(0.05), pi_bar(k, jj, ii) + pip(0, k, jj, ii));
         const Real T_k  = (th_bar(k, jj, ii) + thp(0, k, jj, ii)) * pi_t;
+        if (has_2cat) {
+            return ensemble::compute_p3_reflectivity_dbz(
+                rho_bar(k, jj, ii), qr(0, k, jj, ii), nr(0, k, jj, ii),
+                qi(0, k, jj, ii), qir(0, k, jj, ii), bir(0, k, jj, ii), ni(0, k, jj, ii),
+                static_cast<Real>(static_cast<float>(qi2(0, k, jj, ii))),
+                static_cast<Real>(static_cast<float>(qir2(0, k, jj, ii))),
+                static_cast<Real>(static_cast<float>(bir2(0, k, jj, ii))),
+                static_cast<Real>(static_cast<float>(ni2(0, k, jj, ii))),
+                T_k);
+        }
         return ensemble::compute_p3_reflectivity_dbz(
             rho_bar(k, jj, ii), qr(0, k, jj, ii), nr(0, k, jj, ii),
             qi(0, k, jj, ii), qir(0, k, jj, ii), bir(0, k, jj, ii), ni(0, k, jj, ii), T_k);
@@ -1198,6 +1292,9 @@ ECHO_INLINE Real eval_obs_m0_dev(const da::Observation& obs, const GridConfig& g
                                  const View4D<Real>& qr, const View4D<Real>& nr,
                                  const View4D<Real>& qi, const View4D<Real>& qir,
                                  const View4D<Real>& bir, const View4D<Real>& ni,
+                                 bool has_2cat,
+                                 const View4D<StorageReal>& qi2, const View4D<StorageReal>& qir2,
+                                 const View4D<StorageReal>& bir2, const View4D<StorageReal>& ni2,
                                  const View3D<Real>& t2m, const View3D<Real>& q2m,
                                  const View3D<Real>& u10m, const View3D<Real>& v10m) {
     Real fi = obs.x_m / static_cast<Real>(gcfg.dx) - Real(0.5);
@@ -1267,17 +1364,17 @@ ECHO_INLINE Real eval_obs_m0_dev(const da::Observation& obs, const GridConfig& g
     }
     int k1 = Kokkos::min(gcfg.nz - 1, k0 + 1);
 
-    Real c00_0 = eval_cell_3d_m0(otype, k0, gj0, gi0, th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni);
-    Real c10_0 = eval_cell_3d_m0(otype, k0, gj0, gi1, th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni);
-    Real c01_0 = eval_cell_3d_m0(otype, k0, gj1, gi0, th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni);
-    Real c11_0 = eval_cell_3d_m0(otype, k0, gj1, gi1, th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni);
+    Real c00_0 = eval_cell_3d_m0(otype, k0, gj0, gi0, th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni, has_2cat, qi2, qir2, bir2, ni2);
+    Real c10_0 = eval_cell_3d_m0(otype, k0, gj0, gi1, th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni, has_2cat, qi2, qir2, bir2, ni2);
+    Real c01_0 = eval_cell_3d_m0(otype, k0, gj1, gi0, th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni, has_2cat, qi2, qir2, bir2, ni2);
+    Real c11_0 = eval_cell_3d_m0(otype, k0, gj1, gi1, th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni, has_2cat, qi2, qir2, bir2, ni2);
     Real val0  = (Real(1.0) - wy) * ((Real(1.0) - wx) * c00_0 + wx * c10_0) +
                  wy * ((Real(1.0) - wx) * c01_0 + wx * c11_0);
 
-    Real c00_1 = eval_cell_3d_m0(otype, k1, gj0, gi0, th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni);
-    Real c10_1 = eval_cell_3d_m0(otype, k1, gj0, gi1, th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni);
-    Real c01_1 = eval_cell_3d_m0(otype, k1, gj1, gi0, th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni);
-    Real c11_1 = eval_cell_3d_m0(otype, k1, gj1, gi1, th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni);
+    Real c00_1 = eval_cell_3d_m0(otype, k1, gj0, gi0, th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni, has_2cat, qi2, qir2, bir2, ni2);
+    Real c10_1 = eval_cell_3d_m0(otype, k1, gj0, gi1, th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni, has_2cat, qi2, qir2, bir2, ni2);
+    Real c01_1 = eval_cell_3d_m0(otype, k1, gj1, gi0, th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni, has_2cat, qi2, qir2, bir2, ni2);
+    Real c11_1 = eval_cell_3d_m0(otype, k1, gj1, gi1, th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni, has_2cat, qi2, qir2, bir2, ni2);
     Real val1  = (Real(1.0) - wy) * ((Real(1.0) - wx) * c00_1 + wx * c10_1) +
                  wy * ((Real(1.0) - wx) * c01_1 + wx * c11_1);
 
@@ -1317,6 +1414,11 @@ void record_single_member_obs_slot(const Grid& grid, const ReferenceState& ref,
     auto qir     = member_tmp.qir;
     auto bir     = member_tmp.bir;
     auto ni      = member_tmp.ni;
+    const bool has_2cat = member_tmp.has_p3_2cat();
+    auto qi2     = member_tmp.qi2;
+    auto qir2    = member_tmp.qir2;
+    auto bir2    = member_tmp.bir2;
+    auto ni2     = member_tmp.ni2;
     auto t2m     = member_tmp.sfc.t2m;
     auto q2m     = member_tmp.sfc.q2m;
     auto u10m    = member_tmp.sfc.u10m;
@@ -1330,7 +1432,8 @@ void record_single_member_obs_slot(const Grid& grid, const ReferenceState& ref,
             if (Kokkos::abs(ob.time_s - t_now) > t_tol) return;
             yb_vals(m, e_target) = eval_obs_m0_dev(
                 ob, gcfg, z_s, z_w, th_bar, pi_bar, rho_bar,
-                u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni, t2m, q2m, u10m, v10m);
+                u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni,
+                has_2cat, qi2, qir2, bir2, ni2, t2m, q2m, u10m, v10m);
             if (mark_recorded) recorded(m) = 1;
         });
 }
@@ -2088,6 +2191,8 @@ void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
     auto qc      = state.qc;
     auto qr      = state.qr;
     auto qi      = state.qi;
+    const bool has_2cat = include_condensate_loading && state.has_p3_2cat();
+    auto qi2     = state.qi2;
     auto th_bar  = ref.theta_bar;
     auto thv_bar = ref.thetav_bar;
     auto qv_bar  = ref.qv_bar;
@@ -2112,7 +2217,8 @@ void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
                 qcond[k] = include_condensate_loading
                                ? (Kokkos::max(0.0, static_cast<double>(qc(e, k, j, i))) +
                                   Kokkos::max(0.0, static_cast<double>(qr(e, k, j, i))) +
-                                  Kokkos::max(0.0, static_cast<double>(qi(e, k, j, i))))
+                                  Kokkos::max(0.0, static_cast<double>(qi(e, k, j, i))) +
+                                  (has_2cat ? Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi2(e, k, j, i)))) : 0.0))
                                : 0.0;
             }
 
@@ -2500,7 +2606,9 @@ MorphLETKFStats GaleMorphingLETKF::assimilate(const Grid& grid, const ReferenceS
                                               const Gale3DHelmholtz& helm,
                                               const MorphLETKFConfig& cfg,
                                               const std::vector<da::Observation>& obs,
-                                              State& state) {
+                                              State& state,
+                                              const GaleView3D<double>* ext_rhs,
+                                              const GaleView3D<double>* ext_dphi) {
     MorphLETKFStats stats{};
     const int ne = grid.cfg.n_ens;
     if (obs.empty() || ne < 2) return stats;
@@ -2558,6 +2666,9 @@ MorphLETKFStats GaleMorphingLETKF::assimilate(const Grid& grid, const ReferenceS
         GridConfig scfg = grid.cfg;
         scfg.n_ens = 1;
         State member_tmp(scfg);
+        if (state.has_p3_2cat()) {
+            member_tmp.enable_p3_2cat_storage();
+        }
 
         // 2. Morph ensemble in-place into observation-aligned frame with exact horizontal-SO(2) rotation
         for (int e = 0; e < ne; ++e) {
@@ -2580,7 +2691,8 @@ MorphLETKFStats GaleMorphingLETKF::assimilate(const Grid& grid, const ReferenceS
                                       /*anchor_surface=*/(stats.letkf_stats.assimilated_psfc > 0));
     }
     if (cfg.enable_continuity_projection) {
-        stats.proj_stats = sturm_liouville_continuity_project(grid, ref, helm, state, cfg.projection_dt_s);
+        stats.proj_stats = sturm_liouville_continuity_project(
+            grid, ref, helm, state, cfg.projection_dt_s, ext_rhs, ext_dphi);
     }
 
     compute_obs_rmse_and_spread(grid, ref, state, obs, cfg.letkf_cfg.qc_sigma,
@@ -2594,9 +2706,11 @@ MorphLETKFStats GaleMorphingLETKF::assimilate_4d(const Grid& grid, const Referen
                                                  const std::vector<da::Observation>& obs,
                                                  const std::vector<State>& time_slot_states,
                                                  const std::vector<double>& slot_times_s,
-                                                 State& analysis_state) {
+                                                 State& analysis_state,
+                                                 const GaleView3D<double>* ext_rhs,
+                                                 const GaleView3D<double>* ext_dphi) {
     if (time_slot_states.empty() || time_slot_states.size() != slot_times_s.size()) {
-        return assimilate(grid, ref, helm, cfg, obs, analysis_state);
+        return assimilate(grid, ref, helm, cfg, obs, analysis_state, ext_rhs, ext_dphi);
     }
 
     MorphLETKFStats stats{};
@@ -2656,6 +2770,13 @@ MorphLETKFStats GaleMorphingLETKF::assimilate_4d(const Grid& grid, const Referen
         GridConfig scfg = grid.cfg;
         scfg.n_ens = 1;
         State member_tmp(scfg);
+        bool need_2cat = analysis_state.has_p3_2cat();
+        for (const auto& ts : time_slot_states) {
+            need_2cat = need_2cat || ts.has_p3_2cat();
+        }
+        if (need_2cat) {
+            member_tmp.enable_p3_2cat_storage();
+        }
 
         // 2. Build asynchronous 4D-LETKF observation trajectory in morphed space (member-by-member on GPU)
         da::EnsembleObsTrajectory traj(obs, ne);
@@ -2696,7 +2817,8 @@ MorphLETKFStats GaleMorphingLETKF::assimilate_4d(const Grid& grid, const Referen
                                       /*anchor_surface=*/(stats.letkf_stats.assimilated_psfc > 0));
     }
     if (cfg.enable_continuity_projection) {
-        stats.proj_stats = sturm_liouville_continuity_project(grid, ref, helm, analysis_state, cfg.projection_dt_s);
+        stats.proj_stats = sturm_liouville_continuity_project(
+            grid, ref, helm, analysis_state, cfg.projection_dt_s, ext_rhs, ext_dphi);
     }
 
     compute_obs_rmse_and_spread(grid, ref, analysis_state, obs, cfg.letkf_cfg.qc_sigma,

@@ -163,11 +163,13 @@ void upsample_bspline_2d(const View3D<Real>& coarse, const View3D<Real>& fine,
         });
 }
 
+using Policy2DRight = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>;
+
 void center_and_scale_3d(View3D<Real>& f, int ne, int ny, int nx, int j_off, int i_off) {
     if (ne < 2) return;
     Kokkos::parallel_for(
         "stoch.ic_center",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({j_off, i_off}, {j_off + ny, i_off + nx}),
+        Policy2DRight({j_off, i_off}, {j_off + ny, i_off + nx}),
         KOKKOS_LAMBDA(int j, int i) {
             Real mean = Real(0.0);
             for (int e = 0; e < ne; ++e) mean += f(e, j, i);
@@ -188,7 +190,7 @@ void zero_ensemble_mean_3d(View3D<Real>& f, int ne, int ny, int nx, int j_off, i
     if (ne < 2) return;
     Kokkos::parallel_for(
         "stoch.zero_mean",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({j_off, i_off}, {j_off + ny, i_off + nx}),
+        Policy2DRight({j_off, i_off}, {j_off + ny, i_off + nx}),
         KOKKOS_LAMBDA(int j, int i) {
             Real mean = Real(0.0);
             for (int e = 0; e < ne; ++e) mean += f(e, j, i);
@@ -335,12 +337,14 @@ void StochasticEngine::apply_sppt(const Grid& grid, const ModelConfig& mcfg, Sta
     const int ng = grid.cfg.ng;
     const Real stddev = static_cast<Real>(mcfg.sppt_stddev);
     const bool has_moist = mcfg.enable_microphysics;
+    const bool has_2cat  = state.has_p3_2cat();
 
     auto thp = state.theta_p;
     auto qv  = state.qv;
     auto qc  = state.qc;
     auto qr  = state.qr;
     auto qi  = state.qi;
+    auto qi2 = state.qi2;
     auto pat = pat_;
     auto z_s = grid.z_s;
     auto z_w = grid.z_w;
@@ -371,7 +375,8 @@ void StochasticEngine::apply_sppt(const Grid& grid, const ModelConfig& mcfg, Sta
             const Real qv_cur = qv(e, k, j, i);
             const Real dqv    = qv_cur - qv_old;
             const Real qr_cur = qr(e, k, j, i);
-            const Real qcond  = qc(e, k, j, i) + qr_cur + qi(e, k, j, i);
+            const Real qi2_k  = has_2cat ? static_cast<Real>(qi2(e, k, j, i)) : Real(0.0);
+            const Real qcond  = qc(e, k, j, i) + qr_cur + qi(e, k, j, i) + qi2_k;
 
             // Exclude active condensation (saturation adjustment) to preserve exact water conservation
             // and prevent asymmetric positive heating bias / recursive double-condensation.

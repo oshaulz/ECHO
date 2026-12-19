@@ -394,25 +394,36 @@ def resolve_driver_cycle_offset(driver: str, cycle_utc: datetime) -> tuple[datet
 def resolve_driver_subhourly_bracket(
     driver: str, cycle_utc: datetime
 ) -> tuple[datetime, int, int, float] | None:
-    """Resolve sub-hourly GDPS/GEPS/RDPS/GFS rapid-refresh cycles (e.g. 20:30Z, 20:45Z) to bracketing leads.
+    """Resolve off-cadence/sub-hourly GDPS/GEPS/RDPS/GFS cycles (e.g. 19:00Z GDPS, 20:30Z) to bracketing leads.
 
     Returns `(parent_synoptic_utc, h_lo, h_hi, alpha)` where `alpha in (0, 1)` linearly blends
-    `h_lo` and `h_hi` from `parent_synoptic_utc`, or `None` when whole-hour handling applies.
+    `h_lo` and `h_hi` from `parent_synoptic_utc`, or `None` when exact driver-cadence handling applies.
     """
     if driver not in ("gdps", "geps", "rdps", "gfs"):
         return None
-    if cycle_utc.minute == 0 and cycle_utc.second == 0:
+    step_h = 1 if driver in ("rdps", "gfs") else 3
+    if cycle_utc.minute == 0 and cycle_utc.second == 0 and (cycle_utc.hour % step_h == 0):
         return None
     cadence_h = 6 if driver in ("rdps", "gfs") else 12
     parent_syn = cycle_utc.replace(
         hour=(cycle_utc.hour // cadence_h) * cadence_h, minute=0, second=0, microsecond=0
     )
     dt_h = (cycle_utc - parent_syn).total_seconds() / 3600.0
-    step_h = 1 if driver in ("rdps", "gfs") else 3
     h_lo = int(dt_h // float(step_h)) * step_h
     h_hi = h_lo + step_h
     alpha = (dt_h - float(h_lo)) / float(step_h)
     return parent_syn, h_lo, h_hi, alpha
+
+
+def compute_lbc_lead_hours(driver: str, hours: int, lbc_step: int) -> list[int]:
+    """Compute LBC lead hours covering [0, hours] with >= 2 bracketing slices whenever hours > 0."""
+    min_cadence = 3 if driver in ("gdps", "geps") else 1
+    step_h = max(min_cadence, int(lbc_step))
+    h_end = max(0, int(hours))
+    lead_hours = list(range(0, h_end + 1, step_h))
+    if lead_hours[-1] < h_end:
+        lead_hours.append(lead_hours[-1] + step_h)
+    return lead_hours
 
 
 def _interp_driver_slice(sl_lo: dict, sl_hi: dict, alpha: float) -> dict:
@@ -711,7 +722,7 @@ def main() -> int:
                     else sl
                 )
         else:
-            lead_hours = list(range(0, args.hours + 1, max(1, args.lbc_step)))
+            lead_hours = compute_lbc_lead_hours(args.driver, args.hours, args.lbc_step)
             times_s = [float(h * 3600) for h in lead_hours]
             for h in lead_hours:
                 drv_h = h + lead_offset_h

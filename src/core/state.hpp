@@ -159,7 +159,7 @@ struct State {
         auto v_qvb = ref.qv_bar;
         Kokkos::parallel_for(
             "state.init_qv",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {n_ens, nz, ny_tot, nx_tot}),
+            make_policy_4d({0, 0, 0, 0}, {n_ens, nz, ny_tot, nx_tot}),
             KOKKOS_LAMBDA(int e, int k, int j, int i) { v_qv(e, k, j, i) = v_qvb(k, j, i); });
     }
 

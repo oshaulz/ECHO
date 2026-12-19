@@ -150,6 +150,232 @@ ECHO_INLINE void jacobi_eigen_sym_team(const MemberType& team, int n,
     team.team_barrier();
 }
 
+ECHO_INLINE Real eval_obs_interp2d(int e, int gj0, int gj1, int gi0, int gi1,
+                                   Real wx, Real wy, const View3D<Real>& f) {
+    const Real v00 = f(e, gj0, gi0), v10 = f(e, gj0, gi1);
+    const Real v01 = f(e, gj1, gi0), v11 = f(e, gj1, gi1);
+    return (Real(1.0) - wy) * ((Real(1.0) - wx) * v00 + wx * v10) +
+           wy * ((Real(1.0) - wx) * v01 + wx * v11);
+}
+
+ECHO_INLINE double eval_obs_psfc_at(int e, int jj, int ii, double z_stn,
+                                    const ReferenceState::RefView& th_bar,
+                                    const ReferenceState::RefView& pi_bar,
+                                    const Grid::MetricView& z_s,
+                                    const View4D<Real>& thp,
+                                    const View4D<Real>& pip,
+                                    const View4D<Real>& qv) {
+    const double g_cp  = double(phys::g) / double(phys::cp);
+    const double cp_rd = double(phys::cp) / double(phys::Rd);
+    const double p0_d  = double(phys::p0);
+    const double rv_m1 = double(phys::rv_rd_m1);
+    const double th1  = static_cast<double>(th_bar(0, jj, ii) + thp(e, 0, jj, ii));
+    const double qv1  = Kokkos::max(0.0, static_cast<double>(qv(e, 0, jj, ii)));
+    const double thv1 = Kokkos::max(150.0, th1 * (1.0 + rv_m1 * qv1));
+    const double pi1  = Kokkos::max(0.05, static_cast<double>(pi_bar(0, jj, ii) + pip(e, 0, jj, ii)));
+    const double dz   = static_cast<double>(z_s(0, jj, ii)) - z_stn;
+    const double pi_s = Kokkos::max(0.05, pi1 + (g_cp / thv1) * dz);
+    return p0_d * Kokkos::pow(pi_s, cp_rd);
+}
+
+ECHO_INLINE Real eval_obs_cell_3d(ObsType otype, int e, int k, int jj, int ii,
+                                  const ReferenceState::RefView& th_bar,
+                                  const ReferenceState::RefView& pi_bar,
+                                  const ReferenceState::RefView& rho_bar,
+                                  const View4D<Real>& u,
+                                  const View4D<Real>& v,
+                                  const View4D<Real>& w,
+                                  const View4D<Real>& thp,
+                                  const View4D<Real>& pip,
+                                  const View4D<Real>& qv,
+                                  const View4D<Real>& qr,
+                                  const View4D<Real>& nr,
+                                  const View4D<Real>& qi,
+                                  const View4D<Real>& qir,
+                                  const View4D<Real>& bir,
+                                  const View4D<Real>& ni,
+                                  bool has_2cat,
+                                  const View4D<StorageReal>& qi2,
+                                  const View4D<StorageReal>& qir2,
+                                  const View4D<StorageReal>& bir2,
+                                  const View4D<StorageReal>& ni2) {
+    if (otype == ObsType::Theta3D) return th_bar(k, jj, ii) + thp(e, k, jj, ii);
+    if (otype == ObsType::T3D) {
+        const Real pi_t = Kokkos::max(Real(0.05), pi_bar(k, jj, ii) + pip(e, k, jj, ii));
+        return (th_bar(k, jj, ii) + thp(e, k, jj, ii)) * pi_t;
+    }
+    if (otype == ObsType::Qv3D) return qv(e, k, jj, ii);
+    if (otype == ObsType::U3D || otype == ObsType::RadarU3D)
+        return Real(0.5) * (u(e, k, jj, ii) + u(e, k, jj, ii + 1));
+    if (otype == ObsType::V3D || otype == ObsType::RadarV3D)
+        return Real(0.5) * (v(e, k, jj, ii) + v(e, k, jj + 1, ii));
+    if (otype == ObsType::W3D) return Real(0.5) * (w(e, k, jj, ii) + w(e, k + 1, jj, ii));
+    if (otype == ObsType::RadarDBZ) {
+        const Real pi_t = Kokkos::max(Real(0.05), pi_bar(k, jj, ii) + pip(e, k, jj, ii));
+        const Real T_k  = (th_bar(k, jj, ii) + thp(e, k, jj, ii)) * pi_t;
+        if (has_2cat) {
+            return ensemble::compute_p3_reflectivity_dbz(
+                rho_bar(k, jj, ii), qr(e, k, jj, ii), nr(e, k, jj, ii),
+                qi(e, k, jj, ii), qir(e, k, jj, ii), bir(e, k, jj, ii), ni(e, k, jj, ii),
+                static_cast<Real>(qi2(e, k, jj, ii)), static_cast<Real>(qir2(e, k, jj, ii)),
+                static_cast<Real>(bir2(e, k, jj, ii)), static_cast<Real>(ni2(e, k, jj, ii)), T_k);
+        }
+        return ensemble::compute_p3_reflectivity_dbz(
+            rho_bar(k, jj, ii), qr(e, k, jj, ii), nr(e, k, jj, ii),
+            qi(e, k, jj, ii), qir(e, k, jj, ii), bir(e, k, jj, ii), ni(e, k, jj, ii), T_k);
+    }
+    return Real(0.0);
+}
+
+ECHO_INLINE Real eval_obs_interp3d_level(ObsType otype, int e, int k,
+                                         int gj0, int gj1, int gi0, int gi1, Real wx, Real wy,
+                                         const ReferenceState::RefView& th_bar,
+                                         const ReferenceState::RefView& pi_bar,
+                                         const ReferenceState::RefView& rho_bar,
+                                         const View4D<Real>& u,
+                                         const View4D<Real>& v,
+                                         const View4D<Real>& w,
+                                         const View4D<Real>& thp,
+                                         const View4D<Real>& pip,
+                                         const View4D<Real>& qv,
+                                         const View4D<Real>& qr,
+                                         const View4D<Real>& nr,
+                                         const View4D<Real>& qi,
+                                         const View4D<Real>& qir,
+                                         const View4D<Real>& bir,
+                                         const View4D<Real>& ni,
+                                         bool has_2cat,
+                                         const View4D<StorageReal>& qi2,
+                                         const View4D<StorageReal>& qir2,
+                                         const View4D<StorageReal>& bir2,
+                                         const View4D<StorageReal>& ni2) {
+    const Real c00 = eval_obs_cell_3d(otype, e, k, gj0, gi0, th_bar, pi_bar, rho_bar,
+                                      u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni, has_2cat, qi2, qir2, bir2, ni2);
+    const Real c10 = eval_obs_cell_3d(otype, e, k, gj0, gi1, th_bar, pi_bar, rho_bar,
+                                      u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni, has_2cat, qi2, qir2, bir2, ni2);
+    const Real c01 = eval_obs_cell_3d(otype, e, k, gj1, gi0, th_bar, pi_bar, rho_bar,
+                                      u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni, has_2cat, qi2, qir2, bir2, ni2);
+    const Real c11 = eval_obs_cell_3d(otype, e, k, gj1, gi1, th_bar, pi_bar, rho_bar,
+                                      u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni, has_2cat, qi2, qir2, bir2, ni2);
+    return (Real(1.0) - wy) * ((Real(1.0) - wx) * c00 + wx * c10) +
+           wy * ((Real(1.0) - wx) * c01 + wx * c11);
+}
+
+// NVCC-safe hoisted team-parallel RTPS field updaters (handles both Real and StorageReal views)
+template <typename MemberT, typename ScalarT>
+ECHO_INLINE void letkf_update_var_at(const MemberT& team, int ne,
+                                     const ScratchView1D& w_bar,
+                                     const ScratchView2D& C,
+                                     const ScratchView1D& tmp1,
+                                     const ScratchView1D& tmp2,
+                                     SolverReal rtps_a,
+                                     const View4D<ScalarT>& f,
+                                     int k, int jj, int ii, bool clamp_nonneg) {
+    SolverReal mean_b = SolverReal(0.0);
+    Kokkos::parallel_reduce(
+        Kokkos::TeamThreadRange(team, ne),
+        [&](int e, SolverReal& lsum) {
+            SolverReal ve = static_cast<SolverReal>(static_cast<Real>(f(e, k, jj, ii)));
+            tmp1(e) = ve;
+            lsum += ve;
+        },
+        mean_b);
+    mean_b /= static_cast<SolverReal>(ne);
+
+    SolverReal var_b = SolverReal(0.0), dmean = SolverReal(0.0);
+    Kokkos::parallel_reduce(
+        Kokkos::TeamThreadRange(team, ne),
+        [&](int e, SolverReal& lvar, SolverReal& ldm) {
+            SolverReal p = tmp1(e) - mean_b;
+            tmp1(e) = p;
+            lvar += p * p;
+            ldm += p * w_bar(e);
+        },
+        var_b, dmean);
+    team.team_barrier();
+    SolverReal std_b  = Kokkos::sqrt(var_b / static_cast<SolverReal>(ne - 1));
+    SolverReal mean_a = mean_b + dmean;
+
+    SolverReal var_a = SolverReal(0.0);
+    Kokkos::parallel_reduce(
+        Kokkos::TeamThreadRange(team, ne),
+        [&](int b, SolverReal& lvar) {
+            SolverReal p = SolverReal(0.0);
+            for (int a = 0; a < ne; ++a) p += tmp1(a) * C(a, b);
+            tmp2(b) = p;
+            lvar += p * p;
+        },
+        var_a);
+    SolverReal std_a = Kokkos::sqrt(var_a / static_cast<SolverReal>(ne - 1));
+    SolverReal inf   = (std_a > SolverReal(1.0e-10))
+                           ? Kokkos::min(SolverReal(2.5),
+                                         ((SolverReal(1.0) - rtps_a) * std_a + rtps_a * std_b) / std_a)
+                           : SolverReal(1.0);
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ne), [&](int e) {
+        SolverReal val = mean_a + inf * tmp2(e);
+        if (clamp_nonneg && val < SolverReal(0.0)) val = SolverReal(0.0);
+        f(e, k, jj, ii) = ScalarT(static_cast<Real>(val));
+    });
+    team.team_barrier();
+}
+
+template <typename MemberT>
+ECHO_INLINE void letkf_update_sfc(const MemberT& team, int ne,
+                                  const ScratchView1D& w_bar,
+                                  const ScratchView2D& C,
+                                  const ScratchView1D& tmp1,
+                                  const ScratchView1D& tmp2,
+                                  SolverReal rtps_a,
+                                  const View3D<Real>& f,
+                                  int j, int i, bool clamp_nonneg) {
+    SolverReal mean_b = SolverReal(0.0);
+    Kokkos::parallel_reduce(
+        Kokkos::TeamThreadRange(team, ne),
+        [&](int e, SolverReal& lsum) {
+            SolverReal ve = static_cast<SolverReal>(f(e, j, i));
+            tmp1(e) = ve;
+            lsum += ve;
+        },
+        mean_b);
+    mean_b /= static_cast<SolverReal>(ne);
+
+    SolverReal var_b = SolverReal(0.0), dmean = SolverReal(0.0);
+    Kokkos::parallel_reduce(
+        Kokkos::TeamThreadRange(team, ne),
+        [&](int e, SolverReal& lvar, SolverReal& ldm) {
+            SolverReal p = tmp1(e) - mean_b;
+            tmp1(e) = p;
+            lvar += p * p;
+            ldm += p * w_bar(e);
+        },
+        var_b, dmean);
+    team.team_barrier();
+    SolverReal std_b  = Kokkos::sqrt(var_b / static_cast<SolverReal>(ne - 1));
+    SolverReal mean_a = mean_b + dmean;
+
+    SolverReal var_a = SolverReal(0.0);
+    Kokkos::parallel_reduce(
+        Kokkos::TeamThreadRange(team, ne),
+        [&](int b, SolverReal& lvar) {
+            SolverReal p = SolverReal(0.0);
+            for (int a = 0; a < ne; ++a) p += tmp1(a) * C(a, b);
+            tmp2(b) = p;
+            lvar += p * p;
+        },
+        var_a);
+    SolverReal std_a = Kokkos::sqrt(var_a / static_cast<SolverReal>(ne - 1));
+    SolverReal inf   = (std_a > SolverReal(1.0e-10))
+                           ? Kokkos::min(SolverReal(2.5),
+                                         ((SolverReal(1.0) - rtps_a) * std_a + rtps_a * std_b) / std_a)
+                           : SolverReal(1.0);
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ne), [&](int e) {
+        SolverReal val = mean_a + inf * tmp2(e);
+        if (clamp_nonneg && val < SolverReal(0.0)) val = SolverReal(0.0);
+        f(e, j, i) = static_cast<Real>(val);
+    });
+    team.team_barrier();
+}
+
 // Device-inline observation forward operator H(x_e) evaluated at continuous grid coords
 ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
                                    const GridConfig& gcfg,
@@ -194,36 +420,18 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
     int gi0 = gcfg.ng + i0, gi1 = gcfg.ng + i1;
     int gj0 = gcfg.ng + j0, gj1 = gcfg.ng + j1;
 
-    auto interp2d = [&](const View3D<Real>& f) -> Real {
-        Real v00 = f(e, gj0, gi0), v10 = f(e, gj0, gi1);
-        Real v01 = f(e, gj1, gi0), v11 = f(e, gj1, gi1);
-        return (Real(1.0) - wy) * ((Real(1.0) - wx) * v00 + wx * v10) +
-               wy * ((Real(1.0) - wx) * v01 + wx * v11);
-    };
-
     const auto otype = static_cast<ObsType>(obs.type);
-    if (otype == ObsType::T2m)  return interp2d(t2m);
-    if (otype == ObsType::Q2m)  return interp2d(q2m);
-    if (otype == ObsType::U10m) return interp2d(u10m);
-    if (otype == ObsType::V10m) return interp2d(v10m);
+    if (otype == ObsType::T2m)  return eval_obs_interp2d(e, gj0, gj1, gi0, gi1, wx, wy, t2m);
+    if (otype == ObsType::Q2m)  return eval_obs_interp2d(e, gj0, gj1, gi0, gi1, wx, wy, q2m);
+    if (otype == ObsType::U10m) return eval_obs_interp2d(e, gj0, gj1, gi0, gi1, wx, wy, u10m);
+    if (otype == ObsType::V10m) return eval_obs_interp2d(e, gj0, gj1, gi0, gi1, wx, wy, v10m);
     if (otype == ObsType::Psfc) {
         // Hydrostatic station pressure at obs.z_m [m MSL], matching surface_column.hpp:81
         const double z_stn = static_cast<double>(obs.z_m);
-        const double g_cp  = double(phys::g) / double(phys::cp);
-        const double cp_rd = double(phys::cp) / double(phys::Rd);
-        const double p0_d  = double(phys::p0);
-        const double rv_m1 = double(phys::rv_rd_m1);
-        auto psfc_at = [&](int jj, int ii) -> double {
-            const double th1  = static_cast<double>(th_bar(0, jj, ii) + thp(e, 0, jj, ii));
-            const double qv1  = Kokkos::max(0.0, static_cast<double>(qv(e, 0, jj, ii)));
-            const double thv1 = Kokkos::max(150.0, th1 * (1.0 + rv_m1 * qv1));
-            const double pi1  = Kokkos::max(0.05, static_cast<double>(pi_bar(0, jj, ii) + pip(e, 0, jj, ii)));
-            const double dz   = static_cast<double>(z_s(0, jj, ii)) - z_stn;
-            const double pi_s = Kokkos::max(0.05, pi1 + (g_cp / thv1) * dz);
-            return p0_d * Kokkos::pow(pi_s, cp_rd);
-        };
-        const double p00 = psfc_at(gj0, gi0), p10 = psfc_at(gj0, gi1);
-        const double p01 = psfc_at(gj1, gi0), p11 = psfc_at(gj1, gi1);
+        const double p00 = eval_obs_psfc_at(e, gj0, gi0, z_stn, th_bar, pi_bar, z_s, thp, pip, qv);
+        const double p10 = eval_obs_psfc_at(e, gj0, gi1, z_stn, th_bar, pi_bar, z_s, thp, pip, qv);
+        const double p01 = eval_obs_psfc_at(e, gj1, gi0, z_stn, th_bar, pi_bar, z_s, thp, pip, qv);
+        const double p11 = eval_obs_psfc_at(e, gj1, gi1, z_stn, th_bar, pi_bar, z_s, thp, pip, qv);
         const double wx_d = static_cast<double>(wx);
         const double wy_d = static_cast<double>(wy);
         return static_cast<Real>((1.0 - wy_d) * ((1.0 - wx_d) * p00 + wx_d * p10) +
@@ -255,42 +463,13 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
     }
     int k1 = Kokkos::min(gcfg.nz - 1, k0 + 1);
 
-    auto interp3d_val = [&](int k) -> Real {
-        auto cell_eval = [&](int jj, int ii) -> Real {
-            if (otype == ObsType::Theta3D) return th_bar(k, jj, ii) + thp(e, k, jj, ii);
-            if (otype == ObsType::T3D) {
-                Real pi_t = Kokkos::max(Real(0.05), pi_bar(k, jj, ii) + pip(e, k, jj, ii));
-                return (th_bar(k, jj, ii) + thp(e, k, jj, ii)) * pi_t;
-            }
-            if (otype == ObsType::Qv3D)    return qv(e, k, jj, ii);
-            if (otype == ObsType::U3D || otype == ObsType::RadarU3D)
-                return Real(0.5) * (u(e, k, jj, ii) + u(e, k, jj, ii + 1));
-            if (otype == ObsType::V3D || otype == ObsType::RadarV3D)
-                return Real(0.5) * (v(e, k, jj, ii) + v(e, k, jj + 1, ii));
-            if (otype == ObsType::W3D)     return Real(0.5) * (w(e, k, jj, ii) + w(e, k + 1, jj, ii));
-            if (otype == ObsType::RadarDBZ) {
-                const Real pi_t = Kokkos::max(Real(0.05), pi_bar(k, jj, ii) + pip(e, k, jj, ii));
-                const Real T_k  = (th_bar(k, jj, ii) + thp(e, k, jj, ii)) * pi_t;
-                if (has_2cat) {
-                    return ensemble::compute_p3_reflectivity_dbz(
-                        rho_bar(k, jj, ii), qr(e, k, jj, ii), nr(e, k, jj, ii),
-                        qi(e, k, jj, ii), qir(e, k, jj, ii), bir(e, k, jj, ii), ni(e, k, jj, ii),
-                        static_cast<Real>(qi2(e, k, jj, ii)), static_cast<Real>(qir2(e, k, jj, ii)),
-                        static_cast<Real>(bir2(e, k, jj, ii)), static_cast<Real>(ni2(e, k, jj, ii)), T_k);
-                }
-                return ensemble::compute_p3_reflectivity_dbz(
-                    rho_bar(k, jj, ii), qr(e, k, jj, ii), nr(e, k, jj, ii),
-                    qi(e, k, jj, ii), qir(e, k, jj, ii), bir(e, k, jj, ii), ni(e, k, jj, ii), T_k);
-            }
-            return Real(0.0);
-        };
-        Real c00 = cell_eval(gj0, gi0), c10 = cell_eval(gj0, gi1);
-        Real c01 = cell_eval(gj1, gi0), c11 = cell_eval(gj1, gi1);
-        return (Real(1.0) - wy) * ((Real(1.0) - wx) * c00 + wx * c10) +
-               wy * ((Real(1.0) - wx) * c01 + wx * c11);
-    };
-
-    return (Real(1.0) - wz) * interp3d_val(k0) + wz * interp3d_val(k1);
+    const Real v_k0 = eval_obs_interp3d_level(otype, e, k0, gj0, gj1, gi0, gi1, wx, wy,
+                                              th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv,
+                                              qr, nr, qi, qir, bir, ni, has_2cat, qi2, qir2, bir2, ni2);
+    const Real v_k1 = eval_obs_interp3d_level(otype, e, k1, gj0, gj1, gi0, gi1, wx, wy,
+                                              th_bar, pi_bar, rho_bar, u, v, w, thp, pip, qv,
+                                              qr, nr, qi, qir, bir, ni, has_2cat, qi2, qir2, bir2, ni2);
+    return (Real(1.0) - wz) * v_k0 + wz * v_k1;
 }
 
 // Bilinearly interpolated model terrain elevation [m MSL] at observation location (for Psfc QC)
@@ -1184,126 +1363,35 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                 });
                 team.team_barrier();
 
-                auto update_var_at = [&](const View4D<Real>& f, int jj, int ii, bool clamp_nonneg) {
-                    SolverReal mean_b = SolverReal(0.0);
-                    Kokkos::parallel_reduce(
-                        Kokkos::TeamThreadRange(team, ne),
-                        [&](int e, SolverReal& lsum) {
-                            SolverReal ve = static_cast<SolverReal>(f(e, k, jj, ii));
-                            tmp1(e) = ve;
-                            lsum += ve;
-                        },
-                        mean_b);
-                    mean_b /= static_cast<SolverReal>(ne);
-
-                    SolverReal var_b = SolverReal(0.0), dmean = SolverReal(0.0);
-                    Kokkos::parallel_reduce(
-                        Kokkos::TeamThreadRange(team, ne),
-                        [&](int e, SolverReal& lvar, SolverReal& ldm) {
-                            SolverReal p = tmp1(e) - mean_b;
-                            tmp1(e) = p;
-                            lvar += p * p;
-                            ldm += p * w_bar(e);
-                        },
-                        var_b, dmean);
-                    team.team_barrier();
-                    SolverReal std_b = Kokkos::sqrt(var_b / static_cast<SolverReal>(ne - 1));
-                    SolverReal mean_a = mean_b + dmean;
-
-                    SolverReal var_a = SolverReal(0.0);
-                    Kokkos::parallel_reduce(
-                        Kokkos::TeamThreadRange(team, ne),
-                        [&](int b, SolverReal& lvar) {
-                            SolverReal p = SolverReal(0.0);
-                            for (int a = 0; a < ne; ++a) p += tmp1(a) * C(a, b);
-                            tmp2(b) = p;
-                            lvar += p * p;
-                        },
-                        var_a);
-                    SolverReal std_a = Kokkos::sqrt(var_a / static_cast<SolverReal>(ne - 1));
-                    SolverReal inf = (std_a > SolverReal(1.0e-10))
-                                         ? Kokkos::min(SolverReal(2.5),
-                                                       ((SolverReal(1.0) - rtps_a) * std_a + rtps_a * std_b) / std_a)
-                                         : SolverReal(1.0);
-                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ne), [&](int e) {
-                        SolverReal val = mean_a + inf * tmp2(e);
-                        if (clamp_nonneg && val < SolverReal(0.0)) val = SolverReal(0.0);
-                        f(e, k, jj, ii) = static_cast<Real>(val);
-                    });
-                    team.team_barrier();
-                };
-                auto update_var = [&](const View4D<Real>& f, bool clamp_nonneg) {
-                    update_var_at(f, j, i, clamp_nonneg);
-                };
-
-                update_var(thp, false);
-                update_var(pip, false);
-                update_var(qv, true);
-                update_var(u, false);
-                if (open_bc_x && i_loc == nx - 1) update_var_at(u, j, i + 1, false);
-                if (has_y) {
-                    update_var(v, false);
-                    if (open_bc_y && j_loc == ny - 1) update_var_at(v, j + 1, i, false);
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, thp, k, j, i, false);
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, pip, k, j, i, false);
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qv,  k, j, i, true);
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, u,   k, j, i, false);
+                if (open_bc_x && i_loc == nx - 1) {
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, u, k, j, i + 1, false);
                 }
-                if (upd_w && k > 0) update_var(w, false);
+                if (has_y) {
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, v, k, j, i, false);
+                    if (open_bc_y && j_loc == ny - 1) {
+                        letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, v, k, j + 1, i, false);
+                    }
+                }
+                if (upd_w && k > 0) {
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, w, k, j, i, false);
+                }
                 if (upd_hydro) {
-                    update_var(qr, true);
-                    update_var(qi, true);
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qr, k, j, i, true);
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qi, k, j, i, true);
+                    if (has_2cat) {
+                        letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qi2, k, j, i, true);
+                    }
                 }
 
                 if (k == 0) {
-                    auto update_sfc = [&](const View3D<Real>& f, bool clamp_nonneg) {
-                        SolverReal mean_b = SolverReal(0.0);
-                        Kokkos::parallel_reduce(
-                            Kokkos::TeamThreadRange(team, ne),
-                            [&](int e, SolverReal& lsum) {
-                                SolverReal ve = static_cast<SolverReal>(f(e, j, i));
-                                tmp1(e) = ve;
-                                lsum += ve;
-                            },
-                            mean_b);
-                        mean_b /= static_cast<SolverReal>(ne);
-
-                        SolverReal var_b = SolverReal(0.0), dmean = SolverReal(0.0);
-                        Kokkos::parallel_reduce(
-                            Kokkos::TeamThreadRange(team, ne),
-                            [&](int e, SolverReal& lvar, SolverReal& ldm) {
-                                SolverReal p = tmp1(e) - mean_b;
-                                tmp1(e) = p;
-                                lvar += p * p;
-                                ldm += p * w_bar(e);
-                            },
-                            var_b, dmean);
-                        team.team_barrier();
-                        SolverReal std_b = Kokkos::sqrt(var_b / static_cast<SolverReal>(ne - 1));
-                        SolverReal mean_a = mean_b + dmean;
-
-                        SolverReal var_a = SolverReal(0.0);
-                        Kokkos::parallel_reduce(
-                            Kokkos::TeamThreadRange(team, ne),
-                            [&](int b, SolverReal& lvar) {
-                                SolverReal p = SolverReal(0.0);
-                                for (int a = 0; a < ne; ++a) p += tmp1(a) * C(a, b);
-                                tmp2(b) = p;
-                                lvar += p * p;
-                            },
-                            var_a);
-                        SolverReal std_a = Kokkos::sqrt(var_a / static_cast<SolverReal>(ne - 1));
-                        SolverReal inf = (std_a > SolverReal(1.0e-10))
-                                             ? Kokkos::min(SolverReal(2.5),
-                                                           ((SolverReal(1.0) - rtps_a) * std_a + rtps_a * std_b) / std_a)
-                                             : SolverReal(1.0);
-                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ne), [&](int e) {
-                            SolverReal val = mean_a + inf * tmp2(e);
-                            if (clamp_nonneg && val < SolverReal(0.0)) val = SolverReal(0.0);
-                            f(e, j, i) = static_cast<Real>(val);
-                        });
-                        team.team_barrier();
-                    };
-                    update_sfc(t2m, false);
-                    update_sfc(q2m, true);
-                    update_sfc(u10m, false);
-                    update_sfc(v10m, false);
+                    letkf_update_sfc(team, ne, w_bar, C, tmp1, tmp2, rtps_a, t2m,  j, i, false);
+                    letkf_update_sfc(team, ne, w_bar, C, tmp1, tmp2, rtps_a, q2m,  j, i, true);
+                    letkf_update_sfc(team, ne, w_bar, C, tmp1, tmp2, rtps_a, u10m, j, i, false);
+                    letkf_update_sfc(team, ne, w_bar, C, tmp1, tmp2, rtps_a, v10m, j, i, false);
                 }
             });
     } else {
@@ -1450,132 +1538,35 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
             });
             team.team_barrier();
 
-            // Helper lambda to update any 4D scalar view in-place at (k, jj, ii) with RTPS spread preservation
-            auto update_var_at = [&](const View4D<Real>& f, int jj, int ii, bool clamp_nonneg) {
-                SolverReal mean_b = SolverReal(0.0);
-                Kokkos::parallel_reduce(
-                    Kokkos::TeamThreadRange(team, ne),
-                    [&](int e, SolverReal& lsum) {
-                        SolverReal ve = static_cast<SolverReal>(f(e, k, jj, ii));
-                        tmp1(e) = ve;
-                        lsum += ve;
-                    },
-                    mean_b);
-                mean_b /= static_cast<SolverReal>(ne);
-
-                SolverReal var_b = SolverReal(0.0);
-                SolverReal dmean = SolverReal(0.0);
-                Kokkos::parallel_reduce(
-                    Kokkos::TeamThreadRange(team, ne),
-                    [&](int e, SolverReal& lvar, SolverReal& ldm) {
-                        SolverReal p = tmp1(e) - mean_b;
-                        tmp1(e) = p;
-                        lvar += p * p;
-                        ldm += p * w_bar(e);
-                    },
-                    var_b, dmean);
-                team.team_barrier();
-                SolverReal std_b = Kokkos::sqrt(var_b / static_cast<SolverReal>(ne - 1));
-                SolverReal mean_a = mean_b + dmean;
-
-                SolverReal var_a = SolverReal(0.0);
-                Kokkos::parallel_reduce(
-                    Kokkos::TeamThreadRange(team, ne),
-                    [&](int b, SolverReal& lvar) {
-                        SolverReal p = SolverReal(0.0);
-                        for (int a = 0; a < ne; ++a) p += tmp1(a) * C(a, b);
-                        tmp2(b) = p;
-                        lvar += p * p;
-                    },
-                    var_a);
-                SolverReal std_a = Kokkos::sqrt(var_a / static_cast<SolverReal>(ne - 1));
-
-                SolverReal inf = (std_a > SolverReal(1.0e-10))
-                                     ? Kokkos::min(SolverReal(2.5),
-                                                   ((SolverReal(1.0) - rtps_a) * std_a + rtps_a * std_b) / std_a)
-                                     : SolverReal(1.0);
-
-                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ne), [&](int e) {
-                    SolverReal val = mean_a + inf * tmp2(e);
-                    if (clamp_nonneg && val < SolverReal(0.0)) val = SolverReal(0.0);
-                    f(e, k, jj, ii) = static_cast<Real>(val);
-                });
-                team.team_barrier();
-            };
-            auto update_var = [&](const View4D<Real>& f, bool clamp_nonneg) {
-                update_var_at(f, j, i, clamp_nonneg);
-            };
-
-            update_var(thp, false);
-            update_var(pip, false);
-            update_var(qv, true);
-            update_var(u, false);
-            if (open_bc_x && i_loc == nx - 1) update_var_at(u, j, i + 1, false);
-            if (has_y) {
-                update_var(v, false);
-                if (open_bc_y && j_loc == ny - 1) update_var_at(v, j + 1, i, false);
+            letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, thp, k, j, i, false);
+            letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, pip, k, j, i, false);
+            letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qv,  k, j, i, true);
+            letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, u,   k, j, i, false);
+            if (open_bc_x && i_loc == nx - 1) {
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, u, k, j, i + 1, false);
             }
-            if (upd_w && k > 0) update_var(w, false);
+            if (has_y) {
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, v, k, j, i, false);
+                if (open_bc_y && j_loc == ny - 1) {
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, v, k, j + 1, i, false);
+                }
+            }
+            if (upd_w && k > 0) {
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, w, k, j, i, false);
+            }
             if (upd_hydro) {
-                update_var(qr, true);
-                update_var(qi, true);
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qr, k, j, i, true);
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qi, k, j, i, true);
+                if (has_2cat) {
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qi2, k, j, i, true);
+                }
             }
 
             if (k == 0) {
-                auto update_sfc = [&](const View3D<Real>& f, bool clamp_nonneg) {
-                    SolverReal mean_b = SolverReal(0.0);
-                    Kokkos::parallel_reduce(
-                        Kokkos::TeamThreadRange(team, ne),
-                        [&](int e, SolverReal& lsum) {
-                            SolverReal ve = static_cast<SolverReal>(f(e, j, i));
-                            tmp1(e) = ve;
-                            lsum += ve;
-                        },
-                        mean_b);
-                    mean_b /= static_cast<SolverReal>(ne);
-
-                    SolverReal var_b = SolverReal(0.0);
-                    SolverReal dmean = SolverReal(0.0);
-                    Kokkos::parallel_reduce(
-                        Kokkos::TeamThreadRange(team, ne),
-                        [&](int e, SolverReal& lvar, SolverReal& ldm) {
-                            SolverReal p = tmp1(e) - mean_b;
-                            tmp1(e) = p;
-                            lvar += p * p;
-                            ldm += p * w_bar(e);
-                        },
-                        var_b, dmean);
-                    team.team_barrier();
-                    SolverReal std_b = Kokkos::sqrt(var_b / static_cast<SolverReal>(ne - 1));
-                    SolverReal mean_a = mean_b + dmean;
-
-                    SolverReal var_a = SolverReal(0.0);
-                    Kokkos::parallel_reduce(
-                        Kokkos::TeamThreadRange(team, ne),
-                        [&](int b, SolverReal& lvar) {
-                            SolverReal p = SolverReal(0.0);
-                            for (int a = 0; a < ne; ++a) p += tmp1(a) * C(a, b);
-                            tmp2(b) = p;
-                            lvar += p * p;
-                        },
-                        var_a);
-                    SolverReal std_a = Kokkos::sqrt(var_a / static_cast<SolverReal>(ne - 1));
-                    SolverReal inf = (std_a > SolverReal(1.0e-10))
-                                         ? Kokkos::min(SolverReal(2.5),
-                                                       ((SolverReal(1.0) - rtps_a) * std_a + rtps_a * std_b) / std_a)
-                                         : SolverReal(1.0);
-
-                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ne), [&](int e) {
-                        SolverReal val = mean_a + inf * tmp2(e);
-                        if (clamp_nonneg && val < SolverReal(0.0)) val = SolverReal(0.0);
-                        f(e, j, i) = static_cast<Real>(val);
-                    });
-                    team.team_barrier();
-                };
-                update_sfc(t2m, false);
-                update_sfc(q2m, true);
-                update_sfc(u10m, false);
-                update_sfc(v10m, false);
+                letkf_update_sfc(team, ne, w_bar, C, tmp1, tmp2, rtps_a, t2m,  j, i, false);
+                letkf_update_sfc(team, ne, w_bar, C, tmp1, tmp2, rtps_a, q2m,  j, i, true);
+                letkf_update_sfc(team, ne, w_bar, C, tmp1, tmp2, rtps_a, u10m, j, i, false);
+                letkf_update_sfc(team, ne, w_bar, C, tmp1, tmp2, rtps_a, v10m, j, i, false);
             }
         });
     }  // end exact vs coarse-grid LETKF

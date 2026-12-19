@@ -356,7 +356,8 @@ def execute_rapid_cycle_plan(plan: dict[str, Any], *, dry_run: bool = False) -> 
         grib_link = cdir / "raw_grib"
         if not grib_link.exists():
             grib_link.symlink_to(raw_cache.resolve())
-        subprocess.run(st["prep_cmd"], check=True)
+        if not (cdir / "echo_init.nc").exists():
+            subprocess.run(st["prep_cmd"], check=True)
         # In 4D-LETKF leg mode, prepare next-stage obs first and shift time_s into (0, duration_s]
         if st.get("obs_4d_csv") and st.get("obs_4d_src_csv"):
             nxt_idx = st["index"] + 1

@@ -393,6 +393,63 @@ class TestObsAndCycling(unittest.TestCase):
                 self.assertIn("--det-3dvar", st["echo_cmd"])
                 self.assertNotIn("--obs-4d", st["echo_cmd"])
 
+    def test_pass1_audit_regressions_gdps_lbc_wofs_and_glm_nan(self) -> None:
+        # BUG-PY-1: Whole-hour non-3-hourly GDPS/GEPS cycles (19:00Z, 20:00Z) must bracket cleanly
+        br19 = echo_prep.resolve_driver_subhourly_bracket("gdps", datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc))
+        self.assertIsNotNone(br19)
+        assert br19 is not None
+        self.assertEqual(br19[:3], (datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc), 6, 9))
+        self.assertAlmostEqual(br19[3], 1.0 / 3.0, places=6)
+
+        br20 = echo_prep.resolve_driver_subhourly_bracket("gdps", datetime(2026, 12, 5, 20, 0, tzinfo=timezone.utc))
+        self.assertIsNotNone(br20)
+        assert br20 is not None
+        self.assertEqual(br20[:3], (datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc), 6, 9))
+        self.assertAlmostEqual(br20[3], 2.0 / 3.0, places=6)
+
+        # Exact 3-hourly GDPS and whole-hour RDPS/GFS still return None
+        self.assertIsNone(echo_prep.resolve_driver_subhourly_bracket("gdps", datetime(2026, 12, 5, 18, 0, tzinfo=timezone.utc)))
+        self.assertIsNone(echo_prep.resolve_driver_subhourly_bracket("gdps", datetime(2026, 12, 5, 21, 0, tzinfo=timezone.utc)))
+        self.assertIsNone(echo_prep.resolve_driver_subhourly_bracket("rdps", datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc)))
+
+        # BUG-PY-2: 1-hour legs with --lbc-step 3 must ALWAYS emit >= 2 bracketing LBC slices
+        self.assertEqual(echo_prep.compute_lbc_lead_hours("gdps", 1, 3), [0, 3])
+        self.assertEqual(echo_prep.compute_lbc_lead_hours("rdps", 1, 3), [0, 3])
+        self.assertEqual(echo_prep.compute_lbc_lead_hours("gdps", 1, 1), [0, 3])
+        self.assertEqual(echo_prep.compute_lbc_lead_hours("gdps", 6, 3), [0, 3, 6])
+        self.assertEqual(echo_prep.compute_lbc_lead_hours("gdps", 7, 3), [0, 3, 6, 9])
+
+        # BUG-PY-3: wofs_cycle.py must emit valid echo run flags (--members-mode all, --lbc)
+        import io
+        import contextlib
+        import wofs_cycle
+
+        with tempfile.TemporaryDirectory() as td:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                wofs_cycle.run_wofs_cycling(
+                    echo_bin="/bin/echo",
+                    init_nc="echo_init.nc",
+                    out_dir=td,
+                    n_cycles=1,
+                    lbc_nc="echo_lbc.nc",
+                    dry_run=True,
+                )
+            cmd_out = buf.getvalue()
+            self.assertIn("--members-mode all", cmd_out)
+            self.assertIn("--lbc echo_lbc.nc", cmd_out)
+            self.assertNotIn("--save-members", cmd_out)
+            self.assertNotIn("--lbc-dir", cmd_out)
+
+        # GLM polish: 2D NaN lcl_m / cloud_top_m must fall back cleanly without dropping lightning
+        z_lvls = np.array([1000.0, 5000.0, 9000.0], dtype=np.float32)
+        fed = np.array([[10.0, 0.0], [0.0, 10.0]], dtype=np.float32)
+        lcl_2d = np.array([[np.nan, 1600.0], [1600.0, 1600.0]], dtype=np.float32)
+        ctop_2d = np.array([[np.nan, 10000.0], [10000.0, np.nan]], dtype=np.float32)
+        _, z3d = fetch_obs.parse_glm_fed_grid(fed, z_lvls, lcl_m=lcl_2d, cloud_top_m=ctop_2d)
+        self.assertTrue(np.isfinite(z3d[1, 0, 0]) and float(z3d[1, 0, 0]) > 25.0)
+        self.assertTrue(np.isfinite(z3d[1, 1, 1]) and float(z3d[1, 1, 1]) > 25.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

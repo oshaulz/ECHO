@@ -1523,11 +1523,10 @@ def parse_glm_fed_grid(
         val = 28.0 + 10.0 * np.log10(np.maximum(0.1, fed[active]))
         z_2d[active] = np.clip(val, 28.0, 52.0).astype(np.float32)
 
-    z_base = np.maximum(np.broadcast_to(np.asarray(lcl_m, dtype=np.float32), (ny, nx)), 1500.0)
-    z_top = np.minimum(
-        12000.0,
-        np.maximum(z_base + 500.0, np.broadcast_to(np.asarray(cloud_top_m, dtype=np.float32), (ny, nx))),
-    )
+    lcl_arr = np.nan_to_num(np.asarray(lcl_m, dtype=np.float32), nan=1500.0, posinf=1500.0, neginf=1500.0)
+    ctop_arr = np.nan_to_num(np.asarray(cloud_top_m, dtype=np.float32), nan=11000.0, posinf=12000.0, neginf=1500.0)
+    z_base = np.maximum(np.broadcast_to(lcl_arr, (ny, nx)), 1500.0)
+    z_top = np.minimum(12000.0, np.maximum(z_base + 500.0, np.broadcast_to(ctop_arr, (ny, nx))))
     span = np.maximum(500.0, z_top - z_base)
 
     z_3d = np.full((nz, ny, nx), -9999.0, dtype=np.float32)

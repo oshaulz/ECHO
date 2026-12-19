@@ -10,6 +10,7 @@
 #include "dynamics/boundary.hpp"
 #include "ensemble/letkf.hpp"
 #include "physics/microphysics/p3.hpp"
+#include "physics/surface/surface_column.hpp"
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -68,15 +69,21 @@ ECHO_INLINE Real cloud_qsat_at(Real T_k, Real pi_k, Real p0_r, Real cp_rd) {
     return microphysics::qsat_from_es(es_k, p_k);
 }
 
-template <typename V4>
-ECHO_INLINE bool clear_cloud_cell(int e, int k, int gj, int gi, Real qcap, bool clear_rain,
+template <typename V4, typename V4S>
+ECHO_INLINE bool clear_cloud_cell(int e, int k, int gj, int gi, Real qcap, bool clear_rain, bool has_2cat,
                                   const V4& qv, const V4& qc, const V4& nc, const V4& qr, const V4& nr,
-                                  const V4& qi, const V4& qir, const V4& bir, const V4& ni) {
+                                  const V4& qi, const V4& qir, const V4& bir, const V4& ni,
+                                  const V4S& qi2, const V4S& qir2, const V4S& bir2, const V4S& ni2) {
     const bool hit = (qc(e, k, gj, gi) > Real(1.0e-7) || qi(e, k, gj, gi) > Real(1.0e-7) ||
+                      (has_2cat && static_cast<Real>(qi2(e, k, gj, gi)) > Real(1.0e-7)) ||
                       qv(e, k, gj, gi) > qcap);
     qc(e, k, gj, gi)  = Real(0.0); nc(e, k, gj, gi)  = Real(0.0);
     qi(e, k, gj, gi)  = Real(0.0); qir(e, k, gj, gi) = Real(0.0);
     bir(e, k, gj, gi) = Real(0.0); ni(e, k, gj, gi)  = Real(0.0);
+    if (has_2cat) {
+        qi2(e, k, gj, gi)  = StorageReal(0.0f); qir2(e, k, gj, gi) = StorageReal(0.0f);
+        bir2(e, k, gj, gi) = StorageReal(0.0f); ni2(e, k, gj, gi)  = StorageReal(0.0f);
+    }
     if (clear_rain) { qr(e, k, gj, gi) = Real(0.0); nr(e, k, gj, gi) = Real(0.0); }
     if (qv(e, k, gj, gi) > qcap) qv(e, k, gj, gi) = qcap;
     return hit;
@@ -110,14 +117,16 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
 
     const Real wilt_r = Kokkos::max(Real(0.02), Kokkos::min(Real(0.35), theta_wilt));
     const Real fc_r   = Kokkos::max(wilt_r + Real(0.05), Kokkos::min(Real(0.55), theta_fc));
-    const Real span_w = fc_r - wilt_r;
     const Real t0_r   = static_cast<Real>(phys::T0), p0_r = static_cast<Real>(phys::p0);
     const Real cp_rd  = static_cast<Real>(phys::cp / phys::Rd), lv_rv = static_cast<Real>(phys::Lv / phys::Rv);
+    const bool has_2cat = state.has_p3_2cat();
 
     auto lm = state.sfc.land_mask; auto swe_v = state.sfc.snow_swe; auto sw_dn = state.sfc.sw_down;
+    auto stype = state.sfc.soil_type;
     auto t2m_v = state.sfc.t2m;    auto q2m_v = state.sfc.q2m;      auto u10_v = state.sfc.u10m;
     auto v10_v = state.sfc.v10m;   auto tskin = state.sfc.t_skin;   auto tsoil = state.sfc.t_soil;
     auto qsoil = state.sfc.q_soil; auto pip = state.pi_p;           auto qc = state.qc; auto qi = state.qi;
+    auto qi2 = state.qi2;
     auto pibar = ref.pi_bar;       auto rhobar = ref.rho_bar;       auto dz_s = grid.dz_s;
 
     detail::SoilStatsAccum acc;
@@ -127,6 +136,15 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
             const int gj = ng + j, gi = ng + i;
             const Real f_land = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), lm(gj, gi)));
             if (f_land <= Real(0.01)) return;
+
+            const int st = stype(gj, gi);
+            Real wilt_loc = wilt_r, fc_loc = fc_r;
+            if (st >= 1 && st <= 12) {
+                const surface::UsdaSoilProps sp = surface::usda_soil_props(st);
+                wilt_loc = sp.theta_wilt;
+                fc_loc   = sp.theta_fc;
+            }
+            const Real span_loc = Kokkos::max(Real(0.05), fc_loc - wilt_loc);
 
             for (int e = 0; e < ne; ++e) {
                 const int ei = (ne_inc == 1) ? 0 : e;
@@ -157,7 +175,9 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
 
                 Real lwp = Real(0.0);
                 for (int k = 0; k < nz; ++k) {
-                    const Real qcond = Kokkos::max(Real(0.0), qc(e, k, gj, gi)) + Kokkos::max(Real(0.0), qi(e, k, gj, gi));
+                    const Real qcond = Kokkos::max(Real(0.0), qc(e, k, gj, gi)) +
+                                       Kokkos::max(Real(0.0), qi(e, k, gj, gi)) +
+                                       (has_2cat ? Kokkos::max(Real(0.0), static_cast<Real>(qi2(e, k, gj, gi))) : Real(0.0));
                     if (qcond > Real(1.0e-8)) lwp += rhobar(k, gj, gi) * dz_s(k, gj, gi) * qcond;
                 }
                 const Real g_cld = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), Real(1.0) - lwp / Real(0.10)));
@@ -175,12 +195,13 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
                 const Real qs2 = Kokkos::max(Real(1.0e-5), microphysics::qsat_from_es(microphysics::esat_liquid(t2), p0_r * Kokkos::pow(pi0, cp_rd)));
                 const Real rh2 = Kokkos::max(Real(0.0), Kokkos::min(Real(1.2), q2 / qs2));
                 const Real drh = Kokkos::max(Real(-0.25), Kokkos::min(Real(0.25), (dq2 / qs2) - rh2 * (lv_rv / (t2 * t2)) * dt2));
-                const Real dw0 = Kokkos::max(Real(-0.025), Kokkos::min(Real(0.025), g_soil * Real(0.25) * span_w * drh));
+                const Real dw0 = Kokkos::max(Real(-0.025), Kokkos::min(Real(0.025), g_soil * Real(0.25) * span_loc * drh));
                 if (Kokkos::abs(dw0) <= Real(1.0e-8)) continue;
 
-                qsoil(e, 0, gj, gi) = Kokkos::max(wilt_r, Kokkos::min(fc_r, qsoil(e, 0, gj, gi) + dw0));
-                qsoil(e, 1, gj, gi) = Kokkos::max(wilt_r, Kokkos::min(fc_r, qsoil(e, 1, gj, gi) + Real(0.70) * dw0));
-                qsoil(e, 2, gj, gi) = Kokkos::max(wilt_r, Kokkos::min(fc_r, qsoil(e, 2, gj, gi) + Real(0.35) * dw0));
+                const Real q0_o = qsoil(e, 0, gj, gi), q1_o = qsoil(e, 1, gj, gi), q2_o = qsoil(e, 2, gj, gi);
+                qsoil(e, 0, gj, gi) = Kokkos::max(Kokkos::min(q0_o, wilt_loc), Kokkos::min(Kokkos::max(q0_o, fc_loc), q0_o + dw0));
+                qsoil(e, 1, gj, gi) = Kokkos::max(Kokkos::min(q1_o, wilt_loc), Kokkos::min(Kokkos::max(q1_o, fc_loc), q1_o + Real(0.70) * dw0));
+                qsoil(e, 2, gj, gi) = Kokkos::max(Kokkos::min(q2_o, wilt_loc), Kokkos::min(Kokkos::max(q2_o, fc_loc), q2_o + Real(0.35) * dw0));
                 if (e == 0) { lacc.n_soil_cols += 1; lacc.sum_abs_dw += static_cast<double>(Kokkos::abs(dw0)); }
             }
         },
@@ -260,6 +281,7 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
 
     const Real inv_ne = Real(1.0) / static_cast<Real>(ne);
     const Real p0_r = static_cast<Real>(phys::p0), cp_rd = static_cast<Real>(phys::cp / phys::Rd);
+    const bool has_2cat = state.has_p3_2cat();
     auto z_s = grid.z_s; auto z_w = grid.z_w; auto x_s = grid.x_s; auto x_u = grid.x_u;
     auto y_s = grid.y_s; auto y_v = grid.y_v; auto htopo = grid.h_topo;
     auto thbar = ref.theta_bar; auto pibar = ref.pi_bar;
@@ -267,6 +289,7 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
     auto thp = state.theta_p; auto pip = state.pi_p;
     auto qv = state.qv; auto qc = state.qc; auto nc = state.nc; auto qr = state.qr; auto nr = state.nr;
     auto qi = state.qi; auto qir = state.qir; auto bir = state.bir; auto ni = state.ni;
+    auto qi2 = state.qi2; auto qir2 = state.qir2; auto bir2 = state.bir2; auto ni2 = state.ni2;
 
     detail::CloudStatsAccum acc;
     Kokkos::parallel_reduce(
@@ -357,7 +380,8 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                     for (int e = 0; e < ne; ++e) {
                         const Real pi_k = Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
                         const Real qcap = Real(0.85) * detail::cloud_qsat_at((thbar(k, gj, gi) + thp(e, k, gj, gi)) * pi_k, pi_k, p0_r, cp_rd);
-                        if (detail::clear_cloud_cell(e, k, gj, gi, qcap, true, qv, qc, nc, qr, nr, qi, qir, bir, ni))
+                        if (detail::clear_cloud_cell(e, k, gj, gi, qcap, true, has_2cat,
+                                                     qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2))
                             goes_cleared = true;
                     }
                 }
@@ -377,7 +401,8 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                     for (int e = 0; e < ne; ++e) {
                         const Real pi_k = Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
                         const Real qcap = rh_cap * detail::cloud_qsat_at((thbar(k, gj, gi) + thp(e, k, gj, gi)) * pi_k, pi_k, p0_r, cp_rd);
-                        if (detail::clear_cloud_cell(e, k, gj, gi, qcap, is_clr, qv, qc, nc, qr, nr, qi, qir, bir, ni))
+                        if (detail::clear_cloud_cell(e, k, gj, gi, qcap, is_clr, has_2cat,
+                                                     qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2))
                             metar_cleared = true;
                     }
                 }
@@ -403,7 +428,9 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                     const Real z_agl = Kokkos::max(Real(0.0), z_s(k, gj, gi) - z_sfc);
                     if (!(any_in_band ? (z_agl >= z_cb_obs && z_agl <= z_ct) : (k == k_near))) continue;
                     for (int e = 0; e < ne; ++e) {
-                        if (qc(e, k, gj, gi) + qi(e, k, gj, gi) >= Real(1.0e-5)) continue;
+                        const Real q_cld = qc(e, k, gj, gi) + qi(e, k, gj, gi) +
+                                           (has_2cat ? static_cast<Real>(qi2(e, k, gj, gi)) : Real(0.0));
+                        if (q_cld >= Real(1.0e-5)) continue;
                         const Real pi_k = Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
                         const Real T_k  = (thbar(k, gj, gi) + thp(e, k, gj, gi)) * pi_k;
                         const Real qs_k = detail::cloud_qsat_at(T_k, pi_k, p0_r, cp_rd);

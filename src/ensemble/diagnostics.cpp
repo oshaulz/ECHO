@@ -512,9 +512,10 @@ void compute_convective_diagnostics(const Grid& grid, const ReferenceState& ref,
         constexpr Real g_over_cp = static_cast<Real>(phys::g / phys::cp);
         const Real ln_p500 = Kokkos::log(p500_pa);
 
+        using Policy2DRight = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>;
         Kokkos::parallel_for(
             "diag.jet_500hpa",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({ng, ng}, {ng + ny, ng + nx}),
+            Policy2DRight({ng, ng}, {ng + ny, ng + nx}),
             KOKKOS_LAMBDA(int j, int i) {
                 Real u_sum = Real(0.0);
                 Real v_sum = Real(0.0);
@@ -869,7 +870,7 @@ void update_hazard_swaths(const Grid& grid, const ReferenceState& ref,
 
     Kokkos::parallel_for(
         "diag.update_swaths",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, ng, ng}, {ne, ng + ny, ng + nx}),
+        make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int e, int j, int i) {
             const int i_loc = i - ng;
             const int j_loc = j - ng;
@@ -921,9 +922,10 @@ void compute_ensemble_stats(const GridConfig& cfg, const View3D<Real>& field3d, 
     const int nx = cfg.nx;
     const int ng = cfg.ng;
 
+    using Policy2DRight = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>;
     Kokkos::parallel_for(
         "diag.ensemble_stats",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({ng, ng}, {ng + ny, ng + nx}),
+        Policy2DRight({ng, ng}, {ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int j, int i) {
             Real sum = Real(0.0);
             int hits = 0;

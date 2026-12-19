@@ -328,6 +328,7 @@ def run_wofs_cycling(
     stack_size: int = 10,
     fused_radar_pattern: Optional[str] = None,
     obs_csv_pattern: Optional[str] = None,
+    lbc_nc: Optional[str] = None,
     lbc_dir: Optional[str] = None,
     dry_run: bool = False,
 ) -> List[str]:
@@ -336,6 +337,7 @@ def run_wofs_cycling(
     root.mkdir(parents=True, exist_ok=True)
     forecast_ring: List[str] = []
     prev_restart: Optional[str] = None
+    lbc_path = lbc_nc or lbc_dir
 
     for c in range(n_cycles):
         c_dir = root / f"cycle_{c:03d}"
@@ -350,12 +352,12 @@ def run_wofs_cycling(
             "--out", out_fcst,
             "--hours", f"{forecast_minutes / 60.0:.4f}",
             "--restart-out", next_restart,
-            "--save-members",
+            "--members-mode", "all",
         ]
         if prev_restart:
             cmd.extend(["--restart-in", prev_restart])
-        if lbc_dir:
-            cmd.extend(["--lbc-dir", lbc_dir])
+        if lbc_path:
+            cmd.extend(["--lbc", lbc_path])
         if fused_radar_pattern:
             rf = fused_radar_pattern.format(cycle=c, minute=c * cycle_minutes)
             if os.path.exists(rf):
@@ -452,7 +454,7 @@ def main() -> int:
     parser.add_argument("--stack-size", type=int, default=10, help="Number of lagged cycles to stack")
     parser.add_argument("--fused-radar-pattern", default=None, help="Pattern e.g. radar_{minute:03d}m.nc")
     parser.add_argument("--obs-csv-pattern", default=None, help="Pattern e.g. obs_{minute:03d}m.csv")
-    parser.add_argument("--lbc-dir", default=None, help="Directory of hourly LBC NetCDF-4 files")
+    parser.add_argument("--lbc", "--lbc-dir", dest="lbc_nc", default=None, help="Path to LBC NetCDF-4 file (echo_lbc.nc)")
     parser.add_argument("--dry-run", action="store_true", help="Print cycling commands without executing")
     args = parser.parse_args()
 
@@ -479,7 +481,7 @@ def main() -> int:
             stack_size=args.stack_size,
             fused_radar_pattern=args.fused_radar_pattern,
             obs_csv_pattern=args.obs_csv_pattern,
-            lbc_dir=args.lbc_dir,
+            lbc_nc=args.lbc_nc,
             dry_run=args.dry_run,
         )
         return 0
