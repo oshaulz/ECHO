@@ -24,6 +24,10 @@
 #include <string>
 #include <vector>
 
+#ifdef KOKKOS_ENABLE_CUDA
+#include <cuda_runtime.h>
+#endif
+
 namespace {
 
 // Propagate cold-start 3D IC perturbations into top soil/skin temperature (zero-mean across members)
@@ -122,6 +126,30 @@ void stash_iau_bg(const echo::State& state, echo::da::IAUIncrement& iau_inc) {
     Kokkos::deep_copy(iau_inc.dtheta_p, state.theta_p);
     Kokkos::deep_copy(iau_inc.dpi_p, state.pi_p);
     Kokkos::deep_copy(iau_inc.dqv, state.qv);
+}
+
+bool can_fit_iau_buffer(const echo::GridConfig& gcfg, double extra_reserve_gib) {
+    const double cell_bytes = static_cast<double>(gcfg.n_ens) * static_cast<double>(gcfg.nz) *
+                              static_cast<double>(gcfg.ny_tot()) * static_cast<double>(gcfg.nx_tot()) *
+                              static_cast<double>(sizeof(echo::Real));
+    const double iau_bytes = 6.2 * cell_bytes;  // du, dv, dw, dtheta_p, dpi_p, dqv
+#ifdef KOKKOS_ENABLE_CUDA
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        const double reserve_b = extra_reserve_gib * (1024.0 * 1024.0 * 1024.0);
+        if (static_cast<double>(free_b) < iau_bytes + reserve_b) {
+            std::cout << "  [IAU-VRAM] Skipping IAU buffer (" << std::fixed << std::setprecision(2)
+                      << (iau_bytes / (1024.0 * 1024.0 * 1024.0)) << " GiB + " << extra_reserve_gib
+                      << " GiB DA headroom > " << (static_cast<double>(free_b) / (1024.0 * 1024.0 * 1024.0))
+                      << " GiB free VRAM); applying balanced DA increment directly.\n";
+            return false;
+        }
+    }
+#else
+    (void)iau_bytes;
+    (void)extra_reserve_gib;
+#endif
+    return true;
 }
 
 struct Tier1CLIOptions {
@@ -588,7 +616,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         echo::View3D<echo::Real> bg_t2m, bg_q2m;
         if (enable_caldas_soil_da && mcfg.enable_surface) snapshot_screen_tq(*state, bg_t2m, bg_q2m);
         if (use_3dvar) {
-            const bool arm_3dvar_iau = (iau_steps > 0 && !will_run_radar_letkf);
+            const bool arm_3dvar_iau = (iau_steps > 0 && !will_run_radar_letkf &&
+                                        can_fit_iau_buffer(grid->cfg, 5.5));
             echo::View3D<echo::Real> bg_thp0, bg_tskin, bg_tsoil0;
             if (mcfg.enable_surface) snapshot_soil0_skin(*state, bg_tskin, bg_tsoil0);
             if (arm_3dvar_iau) {
@@ -1281,7 +1310,8 @@ int run_real_case(int argc, char* argv[]) {
     if (!run_warm_letkf && !all_obs.empty()) {
         const bool use_3dvar = should_use_det_3dvar(all_obs, force_det_3dvar);
         if (use_3dvar) {
-            const bool arm_3dvar_iau = (iau_steps > 0 && !will_run_radar_letkf);
+            const bool arm_3dvar_iau = (iau_steps > 0 && !will_run_radar_letkf &&
+                                        can_fit_iau_buffer(grid->cfg, 5.5));
             echo::View3D<echo::Real> bg_thp0, bg_tskin, bg_tsoil0;
             if (mcfg.enable_surface) snapshot_soil0_skin(*state, bg_tskin, bg_tsoil0);
             if (arm_3dvar_iau) {
