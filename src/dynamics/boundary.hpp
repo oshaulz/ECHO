@@ -13,7 +13,8 @@ ECHO_INLINE int wrap_periodic_idx(int k, int n) {
 }
 
 // Fill horizontal ghost halos of width `width` (<= cfg.ng) for a cell-centered 4D scalar view
-inline void fill_scalar_halos_w(const View4D<Real>& f, const GridConfig& cfg, int width) {
+template <typename Scalar>
+inline void fill_scalar_halos_w(const View4D<Scalar>& f, const GridConfig& cfg, int width) {
     const int ne = f.extent_int(0);
     const int nk = f.extent_int(1);
     const int ny = cfg.ny;
@@ -63,11 +64,13 @@ inline void fill_scalar_halos_w(const View4D<Real>& f, const GridConfig& cfg, in
     (void)nx_t;
 }
 
-inline void fill_scalar_halos(const View4D<Real>& f, const GridConfig& cfg) {
+template <typename Scalar>
+inline void fill_scalar_halos(const View4D<Scalar>& f, const GridConfig& cfg) {
     fill_scalar_halos_w(f, cfg, cfg.ng);
 }
 
-inline void fill_scalar_halos_1(const View4D<Real>& f, const GridConfig& cfg) {
+template <typename Scalar>
+inline void fill_scalar_halos_1(const View4D<Scalar>& f, const GridConfig& cfg) {
     fill_scalar_halos_w(f, cfg, 1);
 }
 
@@ -236,6 +239,12 @@ inline void fill_moisture_halos(State& state, const GridConfig& cfg) {
     fill_scalar_halos(state.qir, cfg);
     fill_scalar_halos(state.bir, cfg);
     fill_scalar_halos(state.ni, cfg);
+    if (state.has_p3_2cat()) {
+        fill_scalar_halos(state.qi2, cfg);
+        fill_scalar_halos(state.qir2, cfg);
+        fill_scalar_halos(state.bir2, cfg);
+        fill_scalar_halos(state.ni2, cfg);
+    }
 }
 
 }  // namespace echo::bc

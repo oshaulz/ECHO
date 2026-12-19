@@ -170,6 +170,11 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
                                    const View4D<Real>& qir,
                                    const View4D<Real>& bir,
                                    const View4D<Real>& ni,
+                                   bool has_2cat,
+                                   const View4D<StorageReal>& qi2,
+                                   const View4D<StorageReal>& qir2,
+                                   const View4D<StorageReal>& bir2,
+                                   const View4D<StorageReal>& ni2,
                                    const View3D<Real>& t2m,
                                    const View3D<Real>& q2m,
                                    const View3D<Real>& u10m,
@@ -266,6 +271,13 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
             if (otype == ObsType::RadarDBZ) {
                 const Real pi_t = Kokkos::max(Real(0.05), pi_bar(k, jj, ii) + pip(e, k, jj, ii));
                 const Real T_k  = (th_bar(k, jj, ii) + thp(e, k, jj, ii)) * pi_t;
+                if (has_2cat) {
+                    return ensemble::compute_p3_reflectivity_dbz(
+                        rho_bar(k, jj, ii), qr(e, k, jj, ii), nr(e, k, jj, ii),
+                        qi(e, k, jj, ii), qir(e, k, jj, ii), bir(e, k, jj, ii), ni(e, k, jj, ii),
+                        static_cast<Real>(qi2(e, k, jj, ii)), static_cast<Real>(qir2(e, k, jj, ii)),
+                        static_cast<Real>(bir2(e, k, jj, ii)), static_cast<Real>(ni2(e, k, jj, ii)), T_k);
+                }
                 return ensemble::compute_p3_reflectivity_dbz(
                     rho_bar(k, jj, ii), qr(e, k, jj, ii), nr(e, k, jj, ii),
                     qi(e, k, jj, ii), qir(e, k, jj, ii), bir(e, k, jj, ii), ni(e, k, jj, ii), T_k);
@@ -467,6 +479,11 @@ void evaluate_obs_space_stats(const Grid& grid, const ReferenceState& ref,
     auto qir = state.qir;
     auto bir = state.bir;
     auto ni = state.ni;
+    const bool has_2cat = state.has_p3_2cat();
+    auto qi2 = state.qi2;
+    auto qir2 = state.qir2;
+    auto bir2 = state.bir2;
+    auto ni2 = state.ni2;
     auto t2m = state.sfc.t2m;
     auto q2m = state.sfc.q2m;
     auto u10m = state.sfc.u10m;
@@ -483,7 +500,8 @@ void evaluate_obs_space_stats(const Grid& grid, const ReferenceState& ref,
             for (int e = 0; e < ne; ++e) {
                 vals[e] = static_cast<double>(eval_obs_operator(
                     ob, e, gcfg, z_s, z_w, th_bar, pi_bar, rho_bar,
-                    u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni, t2m, q2m, u10m, v10m));
+                    u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni,
+                    has_2cat, qi2, qir2, bir2, ni2, t2m, q2m, u10m, v10m));
                 mean += vals[e];
             }
             mean /= static_cast<double>(ne);
@@ -652,6 +670,11 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     auto qir = state.qir;
     auto bir = state.bir;
     auto ni = state.ni;
+    const bool has_2cat = state.has_p3_2cat();
+    auto qi2 = state.qi2;
+    auto qir2 = state.qir2;
+    auto bir2 = state.bir2;
+    auto ni2 = state.ni2;
     auto t2m = state.sfc.t2m;
     auto q2m = state.sfc.q2m;
     auto u10m = state.sfc.u10m;
@@ -728,7 +751,8 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                 for (int e = 0; e < ne; ++e) {
                     vals[e] = static_cast<SolverReal>(eval_obs_operator(
                         ob, e, gcfg, z_s, z_w, th_bar, pi_bar, rho_bar,
-                        u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni, t2m, q2m, u10m, v10m));
+                        u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni,
+                        has_2cat, qi2, qir2, bir2, ni2, t2m, q2m, u10m, v10m));
                     mean += vals[e];
                 }
                 mean /= static_cast<SolverReal>(ne);
@@ -1775,6 +1799,11 @@ int record_obs_slot(const Grid& grid, const ReferenceState& ref,
     auto qir     = state.qir;
     auto bir     = state.bir;
     auto ni      = state.ni;
+    const bool has_2cat = state.has_p3_2cat();
+    auto qi2     = state.qi2;
+    auto qir2    = state.qir2;
+    auto bir2    = state.bir2;
+    auto ni2     = state.ni2;
     auto t2m     = state.sfc.t2m;
     auto q2m     = state.sfc.q2m;
     auto u10m    = state.sfc.u10m;
@@ -1791,7 +1820,8 @@ int record_obs_slot(const Grid& grid, const ReferenceState& ref,
             for (int e = 0; e < ne; ++e) {
                 yb_vals(m, e) = eval_obs_operator(
                     ob, e, gcfg, z_s, z_w, th_bar, pi_bar, rho_bar,
-                    u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni, t2m, q2m, u10m, v10m);
+                    u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni,
+                    has_2cat, qi2, qir2, bir2, ni2, t2m, q2m, u10m, v10m);
             }
             recorded(m) = 1;
             lcnt += 1;

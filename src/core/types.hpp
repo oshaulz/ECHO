@@ -434,6 +434,7 @@ struct ModelConfig {
 
     bool enable_microphysics = false;
     bool enable_p3_ice = true;       // Enable P3 mixed-phase ice/rime physics (false = warm-rain only)
+    bool enable_p3_2cat_ice = false; // Stage-B 2-category P3 ice (Cat 1 snow/anvil + Cat 2 graupel/hail; 0 B VRAM when OFF)
     double p3_nc0 = 1.0e8;           // Prescribed cloud droplet concentration [kg^-1] (continental ~1e8)
 
     // Optional ECHO-PULSE meshless sub-grid physics (disabled by default)

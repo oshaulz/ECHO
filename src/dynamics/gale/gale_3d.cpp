@@ -6075,8 +6075,9 @@ struct LineMassY_Right_f32 {
     ECHO_INLINE float operator()(int j) const { return rho(k, j, i) * dz.eval_f32(j, i, k); }
 };
 
+template <typename QView = View4D<Real>>
 struct LineValX_StateMasked_f32 {
-    View4D<Real>     q;
+    QView            q;
     View2D<uint64_t> mask_in;
     uint64_t         kbit;
     int              e, ng, j, ty, k;
@@ -6086,8 +6087,9 @@ struct LineValX_StateMasked_f32 {
     }
 };
 
+template <typename QView = View4D<Real>>
 struct LineValY_StateMasked_f32 {
-    View4D<Real>     q;
+    QView            q;
     View2D<uint64_t> mask_in;
     uint64_t         kbit;
     int              e, ng, i, tx, k;
@@ -6201,7 +6203,7 @@ void dilate_hydro_masks_4_1d_dev(int nt_y, int nt_x, int ny, int nx,
 }
 
 // FFSL-1 Pass 2 (xy_first=true): 16x16 active-tile 4-scalar X sweep (GaleLayout b0..b3 -> LayoutRight state)
-template <typename B0View, typename B1View, typename B2View, typename B3View>
+template <typename B0View, typename B1View, typename B2View, typename B3View, typename QView>
 void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                    int nt_y, int nt_x, double dx, double dt, bool per_x,
                                    DzGridAccessor dz, VelViewXAccessor u_vel,
@@ -6211,8 +6213,9 @@ void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                    const View2D<uint64_t>& out_m0, const View2D<uint64_t>& out_m1,
                                    const View2D<uint64_t>& out_m2, const View2D<uint64_t>& out_m3,
                                    const B0View& b0, const B1View& b1, const B2View& b2, const B3View& b3,
-                                   const View4D<Real>& s0, const View4D<Real>& s1,
-                                   const View4D<Real>& s2, const View4D<Real>& s3) {
+                                   const QView& s0, const QView& s1,
+                                   const QView& s2, const QView& s3) {
+    using QS = typename QView::non_const_value_type;
     const float dt_inv_dx = static_cast<float>(dt / dx);
     const int n_teams     = nz * nt_y * nt_x;
     const size_t shmem    = 5 * FfslScratchF2D::shmem_size(TILE_N, TILE_N + 1);
@@ -6309,10 +6312,10 @@ void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                 const int lj_w = tid >> 4;
                 if (lj_w < jcnt && li_w < icnt) {
                     const int gj = ng + j0 + lj_w, gi = ng + i0 + li_w;
-                    if (a0) s0(e, k, gj, gi) = static_cast<Real>(s_fq0(lj_w, li_w));
-                    if (a1) s1(e, k, gj, gi) = static_cast<Real>(s_fq1(lj_w, li_w));
-                    if (a2) s2(e, k, gj, gi) = static_cast<Real>(s_fq2(lj_w, li_w));
-                    if (a3) s3(e, k, gj, gi) = static_cast<Real>(s_fq3(lj_w, li_w));
+                    if (a0) s0(e, k, gj, gi) = QS(s_fq0(lj_w, li_w));
+                    if (a1) s1(e, k, gj, gi) = QS(s_fq1(lj_w, li_w));
+                    if (a2) s2(e, k, gj, gi) = QS(s_fq2(lj_w, li_w));
+                    if (a3) s3(e, k, gj, gi) = QS(s_fq3(lj_w, li_w));
                 }
             } else {
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, TILE_N * TILE_N), [&](int idx) {
@@ -6352,19 +6355,19 @@ void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                     const bool  use_inv = (m_new > m_floor);
                     if (a0) {
                         const float qc = ((in_m0(ty, tx) & kbit) != 0ULL) ? static_cast<float>(b0(j, i, k)) : 0.0f;
-                        s0(e, k, gj, gi) = static_cast<Real>(Kokkos::max(0.0f, use_inv ? ((m_old * qc - (s_fq0(lj, li + 1) - s_fq0(lj, li))) * inv_mn) : qc));
+                        s0(e, k, gj, gi) = QS(Kokkos::max(0.0f, use_inv ? ((m_old * qc - (s_fq0(lj, li + 1) - s_fq0(lj, li))) * inv_mn) : qc));
                     }
                     if (a1) {
                         const float qc = ((in_m1(ty, tx) & kbit) != 0ULL) ? static_cast<float>(b1(j, i, k)) : 0.0f;
-                        s1(e, k, gj, gi) = static_cast<Real>(Kokkos::max(0.0f, use_inv ? ((m_old * qc - (s_fq1(lj, li + 1) - s_fq1(lj, li))) * inv_mn) : qc));
+                        s1(e, k, gj, gi) = QS(Kokkos::max(0.0f, use_inv ? ((m_old * qc - (s_fq1(lj, li + 1) - s_fq1(lj, li))) * inv_mn) : qc));
                     }
                     if (a2) {
                         const float qc = ((in_m2(ty, tx) & kbit) != 0ULL) ? static_cast<float>(b2(j, i, k)) : 0.0f;
-                        s2(e, k, gj, gi) = static_cast<Real>(Kokkos::max(0.0f, use_inv ? ((m_old * qc - (s_fq2(lj, li + 1) - s_fq2(lj, li))) * inv_mn) : qc));
+                        s2(e, k, gj, gi) = QS(Kokkos::max(0.0f, use_inv ? ((m_old * qc - (s_fq2(lj, li + 1) - s_fq2(lj, li))) * inv_mn) : qc));
                     }
                     if (a3) {
                         const float qc = ((in_m3(ty, tx) & kbit) != 0ULL) ? static_cast<float>(b3(j, i, k)) : 0.0f;
-                        s3(e, k, gj, gi) = static_cast<Real>(Kokkos::max(0.0f, use_inv ? ((m_old * qc - (s_fq3(lj, li + 1) - s_fq3(lj, li))) * inv_mn) : qc));
+                        s3(e, k, gj, gi) = QS(Kokkos::max(0.0f, use_inv ? ((m_old * qc - (s_fq3(lj, li + 1) - s_fq3(lj, li))) * inv_mn) : qc));
                     }
                 });
             }
@@ -6372,7 +6375,7 @@ void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
 }
 
 // FFSL-1 Pass 3 (xy_first=false): 16x16 active-tile 4-scalar X sweep (LayoutRight state -> GaleLayout b0..b3)
-template <typename B0View, typename B1View, typename B2View, typename B3View>
+template <typename B0View, typename B1View, typename B2View, typename B3View, typename QView>
 void ffsl_sweep_x_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                    int nt_y, int nt_x, double dx, double dt, bool per_x,
                                    DzGridAccessor dz, VelViewXAccessor u_vel,
@@ -6381,8 +6384,8 @@ void ffsl_sweep_x_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                    const View2D<uint64_t>& in_m2,  const View2D<uint64_t>& in_m3,
                                    const View2D<uint64_t>& out_m0, const View2D<uint64_t>& out_m1,
                                    const View2D<uint64_t>& out_m2, const View2D<uint64_t>& out_m3,
-                                   const View4D<Real>& s0, const View4D<Real>& s1,
-                                   const View4D<Real>& s2, const View4D<Real>& s3,
+                                   const QView& s0, const QView& s1,
+                                   const QView& s2, const QView& s3,
                                    const B0View& b0, const B1View& b1, const B2View& b2, const B3View& b3) {
     using B0T = typename B0View::non_const_value_type;
     using B1T = typename B1View::non_const_value_type;
@@ -6426,10 +6429,10 @@ void ffsl_sweep_x_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
                 if (ok) {
                     const int j = j0 + lj, i = i0 + li;
                     const LineMassX_Right_f32<DzGridAccessor> get_m{rho_in, dz, j, k};
-                    const LineValX_StateMasked_f32 get_q0{s0, in_m0, kbit, e, ng, j, ty, k};
-                    const LineValX_StateMasked_f32 get_q1{s1, in_m1, kbit, e, ng, j, ty, k};
-                    const LineValX_StateMasked_f32 get_q2{s2, in_m2, kbit, e, ng, j, ty, k};
-                    const LineValX_StateMasked_f32 get_q3{s3, in_m3, kbit, e, ng, j, ty, k};
+                    const LineValX_StateMasked_f32<QView> get_q0{s0, in_m0, kbit, e, ng, j, ty, k};
+                    const LineValX_StateMasked_f32<QView> get_q1{s1, in_m1, kbit, e, ng, j, ty, k};
+                    const LineValX_StateMasked_f32<QView> get_q2{s2, in_m2, kbit, e, ng, j, ty, k};
+                    const LineValX_StateMasked_f32<QView> get_q3{s3, in_m3, kbit, e, ng, j, ty, k};
                     const float cfl = clamp_ffsl_cfl_f32(ffsl_vel_x_f32(u_vel, j, i, k, nx, ny, per_x, VelMode::Cell) * dt_inv_dx);
                     float fr = 0.0f, fq0 = 0.0f, fq1 = 0.0f, fq2 = 0.0f, fq3 = 0.0f;
                     ffsl_face_flux_4s_f32(i, cfl, nx, per_x, a0, a1, a2, a3,
@@ -6496,10 +6499,10 @@ void ffsl_sweep_x_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
                     if (lj >= jcnt || li >= icnt) return;
                     const int j = j0 + lj, i = i0 + li;
                     const LineMassX_Right_f32<DzGridAccessor> get_m{rho_in, dz, j, k};
-                    const LineValX_StateMasked_f32 get_q0{s0, in_m0, kbit, e, ng, j, ty, k};
-                    const LineValX_StateMasked_f32 get_q1{s1, in_m1, kbit, e, ng, j, ty, k};
-                    const LineValX_StateMasked_f32 get_q2{s2, in_m2, kbit, e, ng, j, ty, k};
-                    const LineValX_StateMasked_f32 get_q3{s3, in_m3, kbit, e, ng, j, ty, k};
+                    const LineValX_StateMasked_f32<QView> get_q0{s0, in_m0, kbit, e, ng, j, ty, k};
+                    const LineValX_StateMasked_f32<QView> get_q1{s1, in_m1, kbit, e, ng, j, ty, k};
+                    const LineValX_StateMasked_f32<QView> get_q2{s2, in_m2, kbit, e, ng, j, ty, k};
+                    const LineValX_StateMasked_f32<QView> get_q3{s3, in_m3, kbit, e, ng, j, ty, k};
                     const float cfl = clamp_ffsl_cfl_f32(ffsl_vel_x_f32(u_vel, j, i, k, nx, ny, per_x, VelMode::Cell) * dt_inv_dx);
                     float fr = 0.0f, fq0 = 0.0f, fq1 = 0.0f, fq2 = 0.0f, fq3 = 0.0f;
                     ffsl_face_flux_4s_f32(i, cfl, nx, per_x, a0, a1, a2, a3,
@@ -6548,7 +6551,7 @@ void ffsl_sweep_x_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
 }
 
 // FFSL-1 Pass 2 (xy_first=false): 16x16 active-tile 4-scalar Y sweep (GaleLayout b0..b3 -> LayoutRight state)
-template <typename B0View, typename B1View, typename B2View, typename B3View>
+template <typename B0View, typename B1View, typename B2View, typename B3View, typename QView>
 void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                    int nt_y, int nt_x, double dy, double dt, bool per_y,
                                    DzGridAccessor dz, VelViewYAccessor v_vel,
@@ -6558,8 +6561,9 @@ void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                    const View2D<uint64_t>& out_m0, const View2D<uint64_t>& out_m1,
                                    const View2D<uint64_t>& out_m2, const View2D<uint64_t>& out_m3,
                                    const B0View& b0, const B1View& b1, const B2View& b2, const B3View& b3,
-                                   const View4D<Real>& s0, const View4D<Real>& s1,
-                                   const View4D<Real>& s2, const View4D<Real>& s3) {
+                                   const QView& s0, const QView& s1,
+                                   const QView& s2, const QView& s3) {
+    using QS = typename QView::non_const_value_type;
     const float dt_inv_dy = static_cast<float>(dt / dy);
     const int n_teams     = nz * nt_y * nt_x;
     const size_t shmem    = 5 * FfslScratchF2D::shmem_size(TILE_N + 1, TILE_N + 1);
@@ -6656,10 +6660,10 @@ void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                 const int lj_w = tid >> 4;
                 if (lj_w < jcnt && li_w < icnt) {
                     const int gj = ng + j0 + lj_w, gi = ng + i0 + li_w;
-                    if (a0) s0(e, k, gj, gi) = static_cast<Real>(s_fq0(lj_w, li_w));
-                    if (a1) s1(e, k, gj, gi) = static_cast<Real>(s_fq1(lj_w, li_w));
-                    if (a2) s2(e, k, gj, gi) = static_cast<Real>(s_fq2(lj_w, li_w));
-                    if (a3) s3(e, k, gj, gi) = static_cast<Real>(s_fq3(lj_w, li_w));
+                    if (a0) s0(e, k, gj, gi) = QS(s_fq0(lj_w, li_w));
+                    if (a1) s1(e, k, gj, gi) = QS(s_fq1(lj_w, li_w));
+                    if (a2) s2(e, k, gj, gi) = QS(s_fq2(lj_w, li_w));
+                    if (a3) s3(e, k, gj, gi) = QS(s_fq3(lj_w, li_w));
                 }
             } else {
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, TILE_N * TILE_N), [&](int idx) {
@@ -6699,19 +6703,19 @@ void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                     const bool  use_inv = (m_new > m_floor);
                     if (a0) {
                         const float qc = ((in_m0(ty, tx) & kbit) != 0ULL) ? static_cast<float>(b0(j, i, k)) : 0.0f;
-                        s0(e, k, gj, gi) = static_cast<Real>(Kokkos::max(0.0f, use_inv ? ((m_old * qc - (s_fq0(lj + 1, li) - s_fq0(lj, li))) * inv_mn) : qc));
+                        s0(e, k, gj, gi) = QS(Kokkos::max(0.0f, use_inv ? ((m_old * qc - (s_fq0(lj + 1, li) - s_fq0(lj, li))) * inv_mn) : qc));
                     }
                     if (a1) {
                         const float qc = ((in_m1(ty, tx) & kbit) != 0ULL) ? static_cast<float>(b1(j, i, k)) : 0.0f;
-                        s1(e, k, gj, gi) = static_cast<Real>(Kokkos::max(0.0f, use_inv ? ((m_old * qc - (s_fq1(lj + 1, li) - s_fq1(lj, li))) * inv_mn) : qc));
+                        s1(e, k, gj, gi) = QS(Kokkos::max(0.0f, use_inv ? ((m_old * qc - (s_fq1(lj + 1, li) - s_fq1(lj, li))) * inv_mn) : qc));
                     }
                     if (a2) {
                         const float qc = ((in_m2(ty, tx) & kbit) != 0ULL) ? static_cast<float>(b2(j, i, k)) : 0.0f;
-                        s2(e, k, gj, gi) = static_cast<Real>(Kokkos::max(0.0f, use_inv ? ((m_old * qc - (s_fq2(lj + 1, li) - s_fq2(lj, li))) * inv_mn) : qc));
+                        s2(e, k, gj, gi) = QS(Kokkos::max(0.0f, use_inv ? ((m_old * qc - (s_fq2(lj + 1, li) - s_fq2(lj, li))) * inv_mn) : qc));
                     }
                     if (a3) {
                         const float qc = ((in_m3(ty, tx) & kbit) != 0ULL) ? static_cast<float>(b3(j, i, k)) : 0.0f;
-                        s3(e, k, gj, gi) = static_cast<Real>(Kokkos::max(0.0f, use_inv ? ((m_old * qc - (s_fq3(lj + 1, li) - s_fq3(lj, li))) * inv_mn) : qc));
+                        s3(e, k, gj, gi) = QS(Kokkos::max(0.0f, use_inv ? ((m_old * qc - (s_fq3(lj + 1, li) - s_fq3(lj, li))) * inv_mn) : qc));
                     }
                 });
             }
@@ -6719,7 +6723,7 @@ void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
 }
 
 // FFSL-1 Pass 3 (xy_first=true): 16x16 active-tile 4-scalar Y sweep (LayoutRight state -> GaleLayout b0..b3)
-template <typename B0View, typename B1View, typename B2View, typename B3View>
+template <typename B0View, typename B1View, typename B2View, typename B3View, typename QView>
 void ffsl_sweep_y_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                    int nt_y, int nt_x, double dy, double dt, bool per_y,
                                    DzGridAccessor dz, VelViewYAccessor v_vel,
@@ -6728,8 +6732,8 @@ void ffsl_sweep_y_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                    const View2D<uint64_t>& in_m2,  const View2D<uint64_t>& in_m3,
                                    const View2D<uint64_t>& out_m0, const View2D<uint64_t>& out_m1,
                                    const View2D<uint64_t>& out_m2, const View2D<uint64_t>& out_m3,
-                                   const View4D<Real>& s0, const View4D<Real>& s1,
-                                   const View4D<Real>& s2, const View4D<Real>& s3,
+                                   const QView& s0, const QView& s1,
+                                   const QView& s2, const QView& s3,
                                    const B0View& b0, const B1View& b1, const B2View& b2, const B3View& b3) {
     using B0T = typename B0View::non_const_value_type;
     using B1T = typename B1View::non_const_value_type;
@@ -6773,10 +6777,10 @@ void ffsl_sweep_y_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
                 if (ok) {
                     const int j = j0 + lj, i = i0 + li;
                     const LineMassY_Right_f32<DzGridAccessor> get_m{rho_in, dz, i, k};
-                    const LineValY_StateMasked_f32 get_q0{s0, in_m0, kbit, e, ng, i, tx, k};
-                    const LineValY_StateMasked_f32 get_q1{s1, in_m1, kbit, e, ng, i, tx, k};
-                    const LineValY_StateMasked_f32 get_q2{s2, in_m2, kbit, e, ng, i, tx, k};
-                    const LineValY_StateMasked_f32 get_q3{s3, in_m3, kbit, e, ng, i, tx, k};
+                    const LineValY_StateMasked_f32<QView> get_q0{s0, in_m0, kbit, e, ng, i, tx, k};
+                    const LineValY_StateMasked_f32<QView> get_q1{s1, in_m1, kbit, e, ng, i, tx, k};
+                    const LineValY_StateMasked_f32<QView> get_q2{s2, in_m2, kbit, e, ng, i, tx, k};
+                    const LineValY_StateMasked_f32<QView> get_q3{s3, in_m3, kbit, e, ng, i, tx, k};
                     const float cfl = clamp_ffsl_cfl_f32(ffsl_vel_y_f32(v_vel, j, i, k, nx, ny, per_y, VelMode::Cell) * dt_inv_dy);
                     float fr = 0.0f, fq0 = 0.0f, fq1 = 0.0f, fq2 = 0.0f, fq3 = 0.0f;
                     ffsl_face_flux_4s_f32(j, cfl, ny, per_y, a0, a1, a2, a3,
@@ -6843,10 +6847,10 @@ void ffsl_sweep_y_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
                     if (lj >= jcnt || li >= icnt) return;
                     const int j = j0 + lj, i = i0 + li;
                     const LineMassY_Right_f32<DzGridAccessor> get_m{rho_in, dz, i, k};
-                    const LineValY_StateMasked_f32 get_q0{s0, in_m0, kbit, e, ng, i, tx, k};
-                    const LineValY_StateMasked_f32 get_q1{s1, in_m1, kbit, e, ng, i, tx, k};
-                    const LineValY_StateMasked_f32 get_q2{s2, in_m2, kbit, e, ng, i, tx, k};
-                    const LineValY_StateMasked_f32 get_q3{s3, in_m3, kbit, e, ng, i, tx, k};
+                    const LineValY_StateMasked_f32<QView> get_q0{s0, in_m0, kbit, e, ng, i, tx, k};
+                    const LineValY_StateMasked_f32<QView> get_q1{s1, in_m1, kbit, e, ng, i, tx, k};
+                    const LineValY_StateMasked_f32<QView> get_q2{s2, in_m2, kbit, e, ng, i, tx, k};
+                    const LineValY_StateMasked_f32<QView> get_q3{s3, in_m3, kbit, e, ng, i, tx, k};
                     const float cfl = clamp_ffsl_cfl_f32(ffsl_vel_y_f32(v_vel, j, i, k, nx, ny, per_y, VelMode::Cell) * dt_inv_dy);
                     float fr = 0.0f, fq0 = 0.0f, fq1 = 0.0f, fq2 = 0.0f, fq3 = 0.0f;
                     ffsl_face_flux_4s_f32(j, cfl, ny, per_y, a0, a1, a2, a3,
@@ -6895,8 +6899,8 @@ void ffsl_sweep_y_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
 }
 
 // FFSL-1: 100% Device-Resident 4-Scalar Batched Active-Tile 3D Strang-Split FFSL for Hydrometeor Quads!
-// Advects (qc, nc, qr, nr) or (qi, ni, qir, bir) in 6 launches total with 0 extra VRAM & 0 host sync!
-template <typename B0View, typename B1View, typename B2View, typename B3View>
+// Advects (qc, nc, qr, nr), (qi, ni, qir, bir), or (qi2, ni2, qir2, bir2) in 6 launches with 0 extra VRAM & 0 host sync!
+template <typename B0View, typename B1View, typename B2View, typename B3View, typename QView>
 void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                  int nt_y, int nt_x,
                                  double dx, double dy, double dt,
@@ -6912,8 +6916,8 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                  const RightView3DUnmanaged<float>& rho_2f,
                                  const GaleView3D<Real>&            rho_3f,
                                  const B0View& b0, const B1View& b1, const B2View& b2, const B3View& b3,
-                                 const View4D<Real>& q0_state, const View4D<Real>& q1_state,
-                                 const View4D<Real>& q2_state, const View4D<Real>& q3_state,
+                                 const QView& q0_state, const QView& q1_state,
+                                 const QView& q2_state, const QView& q3_state,
                                  const View2D<uint64_t>& mask0, const View2D<uint64_t>& mask1,
                                  const View2D<uint64_t>& mask2, const View2D<uint64_t>& mask3,
                                  const View2D<uint64_t>& p2_0,  const View2D<uint64_t>& p2_1,
@@ -6924,6 +6928,7 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
     using B1T = typename B1View::non_const_value_type;
     using B2T = typename B2View::non_const_value_type;
     using B3T = typename B3View::non_const_value_type;
+    using QS  = typename QView::non_const_value_type;
     const float dt_halff = static_cast<float>(0.5 * dt);
     const int n_tiles    = nt_y * nt_x;
 
@@ -7110,10 +7115,10 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                         team.team_barrier();
                     }
                     if (ok_r) {
-                        if (!z0 && cm0 == 0ULL) { for (int k = 0; k < nz; ++k) q0_state(e, k, gj, gi) = Real(0); }
-                        if (!z1 && cm1 == 0ULL) { for (int k = 0; k < nz; ++k) q1_state(e, k, gj, gi) = Real(0); }
-                        if (!z2 && cm2 == 0ULL) { for (int k = 0; k < nz; ++k) q2_state(e, k, gj, gi) = Real(0); }
-                        if (!z3 && cm3 == 0ULL) { for (int k = 0; k < nz; ++k) q3_state(e, k, gj, gi) = Real(0); }
+                        if (!z0 && cm0 == 0ULL) { for (int k = 0; k < nz; ++k) q0_state(e, k, gj, gi) = QS(0.0f); }
+                        if (!z1 && cm1 == 0ULL) { for (int k = 0; k < nz; ++k) q1_state(e, k, gj, gi) = QS(0.0f); }
+                        if (!z2 && cm2 == 0ULL) { for (int k = 0; k < nz; ++k) q2_state(e, k, gj, gi) = QS(0.0f); }
+                        if (!z3 && cm3 == 0ULL) { for (int k = 0; k < nz; ++k) q3_state(e, k, gj, gi) = QS(0.0f); }
                     }
                     s_m0(tid) = cm0; s_m1(tid) = cm1; s_m2(tid) = cm2; s_m3(tid) = cm3;
                     team.team_barrier();
@@ -7186,10 +7191,10 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                             fr_prev = fr_cur;
                             fq0_prev = fq0_cur; fq1_prev = fq1_cur; fq2_prev = fq2_cur; fq3_prev = fq3_cur;
                         }
-                        if (!z0 && cm0 == 0ULL) { for (int k = 0; k < nz; ++k) q0_state(e, k, gj, gi) = Real(0); }
-                        if (!z1 && cm1 == 0ULL) { for (int k = 0; k < nz; ++k) q1_state(e, k, gj, gi) = Real(0); }
-                        if (!z2 && cm2 == 0ULL) { for (int k = 0; k < nz; ++k) q2_state(e, k, gj, gi) = Real(0); }
-                        if (!z3 && cm3 == 0ULL) { for (int k = 0; k < nz; ++k) q3_state(e, k, gj, gi) = Real(0); }
+                        if (!z0 && cm0 == 0ULL) { for (int k = 0; k < nz; ++k) q0_state(e, k, gj, gi) = QS(0.0f); }
+                        if (!z1 && cm1 == 0ULL) { for (int k = 0; k < nz; ++k) q1_state(e, k, gj, gi) = QS(0.0f); }
+                        if (!z2 && cm2 == 0ULL) { for (int k = 0; k < nz; ++k) q2_state(e, k, gj, gi) = QS(0.0f); }
+                        if (!z3 && cm3 == 0ULL) { for (int k = 0; k < nz; ++k) q3_state(e, k, gj, gi) = QS(0.0f); }
                         s_m0(idx) = cm0; s_m1(idx) = cm1; s_m2(idx) = cm2; s_m3(idx) = cm3;
                     });
                     team.team_barrier();
@@ -7309,10 +7314,10 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                         team.team_barrier();
                         if (ok_r) {
                             const int gj = ng + jr, gi = ng + ir;
-                            if (w0) q0_state(e, k, gj, gi) = static_cast<Real>(s_q0(lj_r, li_r));
-                            if (w1) q1_state(e, k, gj, gi) = static_cast<Real>(s_q1(lj_r, li_r));
-                            if (w2) q2_state(e, k, gj, gi) = static_cast<Real>(s_q2(lj_r, li_r));
-                            if (w3) q3_state(e, k, gj, gi) = static_cast<Real>(s_q3(lj_r, li_r));
+                            if (w0) q0_state(e, k, gj, gi) = QS(s_q0(lj_r, li_r));
+                            if (w1) q1_state(e, k, gj, gi) = QS(s_q1(lj_r, li_r));
+                            if (w2) q2_state(e, k, gj, gi) = QS(s_q2(lj_r, li_r));
+                            if (w3) q3_state(e, k, gj, gi) = QS(s_q3(lj_r, li_r));
                         }
                         team.team_barrier();
                     }
@@ -7345,10 +7350,10 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                             const float m_floor = 1.0e-12f * dzk;
                             const float inv_mn  = (m_new_k > m_floor) ? (1.0f / m_new_k) : 0.0f;
                             const bool  use_inv = (m_new_k > m_floor);
-                            if (w0) { const float qc = get_q0(k); q0_state(e, k, gj, gi) = static_cast<Real>(Kokkos::max(0.0f, use_inv ? ((m_old_k * qc - (fq0_cur - fq0_prev)) * inv_mn) : qc)); }
-                            if (w1) { const float qc = get_q1(k); q1_state(e, k, gj, gi) = static_cast<Real>(Kokkos::max(0.0f, use_inv ? ((m_old_k * qc - (fq1_cur - fq1_prev)) * inv_mn) : qc)); }
-                            if (w2) { const float qc = get_q2(k); q2_state(e, k, gj, gi) = static_cast<Real>(Kokkos::max(0.0f, use_inv ? ((m_old_k * qc - (fq2_cur - fq2_prev)) * inv_mn) : qc)); }
-                            if (w3) { const float qc = get_q3(k); q3_state(e, k, gj, gi) = static_cast<Real>(Kokkos::max(0.0f, use_inv ? ((m_old_k * qc - (fq3_cur - fq3_prev)) * inv_mn) : qc)); }
+                            if (w0) { const float qc = get_q0(k); q0_state(e, k, gj, gi) = QS(Kokkos::max(0.0f, use_inv ? ((m_old_k * qc - (fq0_cur - fq0_prev)) * inv_mn) : qc)); }
+                            if (w1) { const float qc = get_q1(k); q1_state(e, k, gj, gi) = QS(Kokkos::max(0.0f, use_inv ? ((m_old_k * qc - (fq1_cur - fq1_prev)) * inv_mn) : qc)); }
+                            if (w2) { const float qc = get_q2(k); q2_state(e, k, gj, gi) = QS(Kokkos::max(0.0f, use_inv ? ((m_old_k * qc - (fq2_cur - fq2_prev)) * inv_mn) : qc)); }
+                            if (w3) { const float qc = get_q3(k); q3_state(e, k, gj, gi) = QS(Kokkos::max(0.0f, use_inv ? ((m_old_k * qc - (fq3_cur - fq3_prev)) * inv_mn) : qc)); }
                             fr_prev = fr_cur;
                             fq0_prev = fq0_cur; fq1_prev = fq1_cur; fq2_prev = fq2_cur; fq3_prev = fq3_cur;
                         }
@@ -7950,7 +7955,22 @@ void advect_hydro_pair_tiled_dev(int e, int ny, int nx, int nz, int ng,
     }
 }
 
-// Free-function helpers for sparse 5-tracer EOS repair (zero nested KOKKOS_LAMBDA for CUDA nvcc safety!)
+// Free-function helpers for sparse 5-tracer EOS repair (zero nested KOKKOS_LAMBDA & zero inner lambdas!)
+template <typename QView>
+ECHO_INLINE float repair_h_tracer_cell(const QView& qv_v, int e, int k, int gj, int gi,
+                                       int gjp, int gip, int gjm, int gim,
+                                       double fp, double fm, double m_old, double m_new,
+                                       double m_flr, double q_fl) {
+    const double qc   = static_cast<double>(qv_v(e, k, gj, gi));
+    const double qp   = (fp < 0.0) ? static_cast<double>(qv_v(e, k, gjp, gip)) : qc;
+    const double qm   = (fm > 0.0) ? static_cast<double>(qv_v(e, k, gjm, gim)) : qc;
+    const double fq_p = (fp > 0.0) ? (fp * qc) : (fp * qp);
+    const double fq_m = (fm > 0.0) ? (fm * qm) : (fm * qc);
+    const double qn   = (m_new > m_flr) ? ((m_old * qc - (fq_p - fq_m)) / m_new) : qc;
+    return static_cast<float>(Kokkos::max(q_fl, qn));
+}
+
+template <typename QView>
 void repair_apply_x_5tracers_sparse_dev(int e, int ny, int nx, int nz, int ng, int n_act,
                                         bool per_x, bool use_msf,
                                         DzGridAccessor dz,
@@ -7964,11 +7984,12 @@ void repair_apply_x_5tracers_sparse_dev(int e, int ny, int nx, int nz, int ng, i
                                         const GaleView3D<float>& q_tmp4,
                                         const View1D<int>& col_queue,
                                         int n_tr,
-                                        const View4D<Real>& v0, double fl0,
-                                        const View4D<Real>& v1, double fl1,
-                                        const View4D<Real>& v2, double fl2,
-                                        const View4D<Real>& v3, double fl3,
-                                        const View4D<Real>& v4, double fl4) {
+                                        const QView& v0, double fl0,
+                                        const QView& v1, double fl1,
+                                        const QView& v2, double fl2,
+                                        const QView& v3, double fl3,
+                                        const QView& v4, double fl4) {
+    using QS = typename QView::non_const_value_type;
     (void)ny;
     Kokkos::parallel_for(
         "gale3d.rho_rep_x_5q_sparse",
@@ -7994,20 +8015,11 @@ void repair_apply_x_5tracers_sparse_dev(int e, int ny, int nx, int nz, int ng, i
                 const double m_old = im2 * dzk * rdry(e, k, j, i);
                 const double m_new = m_old - (fe - fw);
                 const double m_flr = 1.0e-12 * dzk;
-                auto upd = [&](const View4D<Real>& qv_v, double q_fl) -> float {
-                    const double qc   = static_cast<double>(qv_v(e, k, gj, gi));
-                    const double qe   = (fe < 0.0) ? static_cast<double>(qv_v(e, k, gj, gie)) : qc;
-                    const double qw   = (fw > 0.0) ? static_cast<double>(qv_v(e, k, gj, giw)) : qc;
-                    const double fq_e = (fe > 0.0) ? (fe * qc) : (fe * qe);
-                    const double fq_w = (fw > 0.0) ? (fw * qw) : (fw * qc);
-                    const double qn   = (m_new > m_flr) ? ((m_old * qc - (fq_e - fq_w)) / m_new) : qc;
-                    return static_cast<float>(Kokkos::max(q_fl, qn));
-                };
-                if (n_tr > 0) q_tmp0(j, i, k) = static_cast<Real>(upd(v0, fl0));
-                if (n_tr > 1) q_tmp1(j, i, k) = static_cast<Real>(upd(v1, fl1));
-                if (n_tr > 2) q_tmp2(j, i, k) = upd(v2, fl2);
-                if (n_tr > 3) q_tmp3(j, i, k) = upd(v3, fl3);
-                if (n_tr > 4) q_tmp4(j, i, k) = upd(v4, fl4);
+                if (n_tr > 0) q_tmp0(j, i, k) = static_cast<Real>(repair_h_tracer_cell(v0, e, k, gj, gi, gj, gie, gj, giw, fe, fw, m_old, m_new, m_flr, fl0));
+                if (n_tr > 1) q_tmp1(j, i, k) = static_cast<Real>(repair_h_tracer_cell(v1, e, k, gj, gi, gj, gie, gj, giw, fe, fw, m_old, m_new, m_flr, fl1));
+                if (n_tr > 2) q_tmp2(j, i, k) = repair_h_tracer_cell(v2, e, k, gj, gi, gj, gie, gj, giw, fe, fw, m_old, m_new, m_flr, fl2);
+                if (n_tr > 3) q_tmp3(j, i, k) = repair_h_tracer_cell(v3, e, k, gj, gi, gj, gie, gj, giw, fe, fw, m_old, m_new, m_flr, fl3);
+                if (n_tr > 4) q_tmp4(j, i, k) = repair_h_tracer_cell(v4, e, k, gj, gi, gj, gie, gj, giw, fe, fw, m_old, m_new, m_flr, fl4);
             }
         });
     Kokkos::parallel_for(
@@ -8023,15 +8035,16 @@ void repair_apply_x_5tracers_sparse_dev(int e, int ny, int nx, int nz, int ng, i
                 const double fw = (i > 0) ? flux_buf(j, i - 1, k)
                                           : (per_x ? flux_buf(j, nx - 1, k) : 0.0);
                 if (fe == 0.0 && fw == 0.0) continue;
-                if (n_tr > 0) v0(e, k, gj, gi) = q_tmp0(j, i, k);
-                if (n_tr > 1) v1(e, k, gj, gi) = q_tmp1(j, i, k);
-                if (n_tr > 2) v2(e, k, gj, gi) = static_cast<Real>(q_tmp2(j, i, k));
-                if (n_tr > 3) v3(e, k, gj, gi) = static_cast<Real>(q_tmp3(j, i, k));
-                if (n_tr > 4) v4(e, k, gj, gi) = static_cast<Real>(q_tmp4(j, i, k));
+                if (n_tr > 0) v0(e, k, gj, gi) = QS(static_cast<float>(q_tmp0(j, i, k)));
+                if (n_tr > 1) v1(e, k, gj, gi) = QS(static_cast<float>(q_tmp1(j, i, k)));
+                if (n_tr > 2) v2(e, k, gj, gi) = QS(q_tmp2(j, i, k));
+                if (n_tr > 3) v3(e, k, gj, gi) = QS(q_tmp3(j, i, k));
+                if (n_tr > 4) v4(e, k, gj, gi) = QS(q_tmp4(j, i, k));
             }
         });
 }
 
+template <typename QView>
 void repair_apply_y_5tracers_sparse_dev(int e, int ny, int nx, int nz, int ng, int n_act,
                                         bool per_y, bool use_msf,
                                         DzGridAccessor dz,
@@ -8045,11 +8058,12 @@ void repair_apply_y_5tracers_sparse_dev(int e, int ny, int nx, int nz, int ng, i
                                         const GaleView3D<float>& q_tmp4,
                                         const View1D<int>& col_queue,
                                         int n_tr,
-                                        const View4D<Real>& v0, double fl0,
-                                        const View4D<Real>& v1, double fl1,
-                                        const View4D<Real>& v2, double fl2,
-                                        const View4D<Real>& v3, double fl3,
-                                        const View4D<Real>& v4, double fl4) {
+                                        const QView& v0, double fl0,
+                                        const QView& v1, double fl1,
+                                        const QView& v2, double fl2,
+                                        const QView& v3, double fl3,
+                                        const QView& v4, double fl4) {
+    using QS = typename QView::non_const_value_type;
     Kokkos::parallel_for(
         "gale3d.rho_rep_y_5q_sparse",
         Kokkos::RangePolicy<ExecSpace>(0, n_act),
@@ -8074,20 +8088,11 @@ void repair_apply_y_5tracers_sparse_dev(int e, int ny, int nx, int nz, int ng, i
                 const double m_old = im2 * dzk * rdry(e, k, j, i);
                 const double m_new = m_old - (fn - fs);
                 const double m_flr = 1.0e-12 * dzk;
-                auto upd = [&](const View4D<Real>& qv_v, double q_fl) -> float {
-                    const double qc   = static_cast<double>(qv_v(e, k, gj, gi));
-                    const double qn_v = (fn < 0.0) ? static_cast<double>(qv_v(e, k, gjn, gi)) : qc;
-                    const double qs_v = (fs > 0.0) ? static_cast<double>(qv_v(e, k, gjs, gi)) : qc;
-                    const double fq_n = (fn > 0.0) ? (fn * qc) : (fn * qn_v);
-                    const double fq_s = (fs > 0.0) ? (fs * qs_v) : (fs * qc);
-                    const double qnew = (m_new > m_flr) ? ((m_old * qc - (fq_n - fq_s)) / m_new) : qc;
-                    return static_cast<float>(Kokkos::max(q_fl, qnew));
-                };
-                if (n_tr > 0) q_tmp0(j, i, k) = static_cast<Real>(upd(v0, fl0));
-                if (n_tr > 1) q_tmp1(j, i, k) = static_cast<Real>(upd(v1, fl1));
-                if (n_tr > 2) q_tmp2(j, i, k) = upd(v2, fl2);
-                if (n_tr > 3) q_tmp3(j, i, k) = upd(v3, fl3);
-                if (n_tr > 4) q_tmp4(j, i, k) = upd(v4, fl4);
+                if (n_tr > 0) q_tmp0(j, i, k) = static_cast<Real>(repair_h_tracer_cell(v0, e, k, gj, gi, gjn, gi, gjs, gi, fn, fs, m_old, m_new, m_flr, fl0));
+                if (n_tr > 1) q_tmp1(j, i, k) = static_cast<Real>(repair_h_tracer_cell(v1, e, k, gj, gi, gjn, gi, gjs, gi, fn, fs, m_old, m_new, m_flr, fl1));
+                if (n_tr > 2) q_tmp2(j, i, k) = repair_h_tracer_cell(v2, e, k, gj, gi, gjn, gi, gjs, gi, fn, fs, m_old, m_new, m_flr, fl2);
+                if (n_tr > 3) q_tmp3(j, i, k) = repair_h_tracer_cell(v3, e, k, gj, gi, gjn, gi, gjs, gi, fn, fs, m_old, m_new, m_flr, fl3);
+                if (n_tr > 4) q_tmp4(j, i, k) = repair_h_tracer_cell(v4, e, k, gj, gi, gjn, gi, gjs, gi, fn, fs, m_old, m_new, m_flr, fl4);
             }
         });
     Kokkos::parallel_for(
@@ -8103,13 +8108,33 @@ void repair_apply_y_5tracers_sparse_dev(int e, int ny, int nx, int nz, int ng, i
                 const double fs = (j > 0) ? flux_buf(j - 1, i, k)
                                           : (per_y ? flux_buf(ny - 1, i, k) : 0.0);
                 if (fn == 0.0 && fs == 0.0) continue;
-                if (n_tr > 0) v0(e, k, gj, gi) = q_tmp0(j, i, k);
-                if (n_tr > 1) v1(e, k, gj, gi) = q_tmp1(j, i, k);
-                if (n_tr > 2) v2(e, k, gj, gi) = static_cast<Real>(q_tmp2(j, i, k));
-                if (n_tr > 3) v3(e, k, gj, gi) = static_cast<Real>(q_tmp3(j, i, k));
-                if (n_tr > 4) v4(e, k, gj, gi) = static_cast<Real>(q_tmp4(j, i, k));
+                if (n_tr > 0) v0(e, k, gj, gi) = QS(static_cast<float>(q_tmp0(j, i, k)));
+                if (n_tr > 1) v1(e, k, gj, gi) = QS(static_cast<float>(q_tmp1(j, i, k)));
+                if (n_tr > 2) v2(e, k, gj, gi) = QS(q_tmp2(j, i, k));
+                if (n_tr > 3) v3(e, k, gj, gi) = QS(q_tmp3(j, i, k));
+                if (n_tr > 4) v4(e, k, gj, gi) = QS(q_tmp4(j, i, k));
             }
         });
+}
+
+template <typename QView>
+ECHO_INLINE void repair_z_tracer_col(const QView& qv_view, int e, int nz, int gj, int gi,
+                                     const double* dz_c, const double* m_old, const double* m_new,
+                                     const double* fz, double q_floor) {
+    using QS = typename QView::non_const_value_type;
+    double q_c     = static_cast<double>(qv_view(e, 0, gj, gi));
+    double fq_prev = 0.0;
+    for (int k = 0; k < nz; ++k) {
+        const double q_p1   = (k + 1 < nz) ? static_cast<double>(qv_view(e, k + 1, gj, gi)) : q_c;
+        const double fk     = (k < nz - 1) ? fz[k] : 0.0;
+        const double fq_cur = (fk > 0.0) ? (fk * q_c) : (fk * q_p1);
+        const double qn     = (m_new[k] > 1.0e-12 * dz_c[k])
+                                  ? ((m_old[k] * q_c - (fq_cur - fq_prev)) / m_new[k])
+                                  : q_c;
+        qv_view(e, k, gj, gi) = QS(static_cast<float>(Kokkos::max(q_floor, qn)));
+        fq_prev = fq_cur;
+        q_c     = q_p1;
+    }
 }
 
 // 100% Device-Resident Sparse Stream-Compacted Conservative Flux-Form EOS Density Repair:
@@ -8119,7 +8144,7 @@ void repair_apply_y_5tracers_sparse_dev(int e, int ny, int nx, int nz, int ng, i
 // and 5-tracer batched X/Y updates reusing idle FP32 scratch views (20 -> 4 launches per dir/pass!).
 void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
                                     bool per_x, bool per_y, bool use_msf,
-                                    bool has_moist, bool has_ice, bool has_tke,
+                                    bool has_moist, bool has_ice, bool has_2cat, bool has_tke,
                                     DzGridAccessor dz,
                                     const GaleView2D<float>& inv_m2_f,
                                     const ReferenceState::RefView& r_thb,
@@ -8212,6 +8237,10 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
     auto s_qir = state.qir;
     auto s_bir = state.bir;
     auto s_ni  = state.ni;
+    auto s_qi2  = state.qi2;
+    auto s_qir2 = state.qir2;
+    auto s_bir2 = state.bir2;
+    auto s_ni2  = state.ni2;
     auto s_tke = state.tke;
 
     // Cache ideal-gas EOS target density ONLY on the N_act active columns and detect non-finite state!
@@ -8300,37 +8329,27 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
                         f_prev = f_cur;
                     }
 
-                    auto update_z_tracer = [&](const View4D<Real>& qv_view, double q_floor) {
-                        double q_c     = static_cast<double>(qv_view(e, 0, gj, gi));
-                        double fq_prev = 0.0;
-                        for (int k = 0; k < nz; ++k) {
-                            const double q_p1   = (k + 1 < nz) ? static_cast<double>(qv_view(e, k + 1, gj, gi)) : q_c;
-                            const double fk     = (k < nz - 1) ? fz[k] : 0.0;
-                            const double fq_cur = (fk > 0.0) ? (fk * q_c) : (fk * q_p1);
-                            const double qn     = (m_new[k] > 1.0e-12 * dz_c[k])
-                                                      ? ((m_old[k] * q_c - (fq_cur - fq_prev)) / m_new[k])
-                                                      : q_c;
-                            qv_view(e, k, gj, gi) = static_cast<Real>(Kokkos::max(q_floor, qn));
-                            fq_prev = fq_cur;
-                            q_c     = q_p1;
-                        }
-                    };
-
                     if (has_moist) {
-                        update_z_tracer(s_qv, 0.0);
-                        update_z_tracer(s_qc, 0.0);
-                        update_z_tracer(s_nc, 0.0);
-                        update_z_tracer(s_qr, 0.0);
-                        update_z_tracer(s_nr, 0.0);
+                        repair_z_tracer_col(s_qv, e, nz, gj, gi, dz_c, m_old, m_new, fz, 0.0);
+                        repair_z_tracer_col(s_qc, e, nz, gj, gi, dz_c, m_old, m_new, fz, 0.0);
+                        repair_z_tracer_col(s_nc, e, nz, gj, gi, dz_c, m_old, m_new, fz, 0.0);
+                        repair_z_tracer_col(s_qr, e, nz, gj, gi, dz_c, m_old, m_new, fz, 0.0);
+                        repair_z_tracer_col(s_nr, e, nz, gj, gi, dz_c, m_old, m_new, fz, 0.0);
                         if (has_ice) {
-                            update_z_tracer(s_qi, 0.0);
-                            update_z_tracer(s_qir, 0.0);
-                            update_z_tracer(s_bir, 0.0);
-                            update_z_tracer(s_ni, 0.0);
+                            repair_z_tracer_col(s_qi,  e, nz, gj, gi, dz_c, m_old, m_new, fz, 0.0);
+                            repair_z_tracer_col(s_qir, e, nz, gj, gi, dz_c, m_old, m_new, fz, 0.0);
+                            repair_z_tracer_col(s_bir, e, nz, gj, gi, dz_c, m_old, m_new, fz, 0.0);
+                            repair_z_tracer_col(s_ni,  e, nz, gj, gi, dz_c, m_old, m_new, fz, 0.0);
+                            if (has_2cat) {
+                                repair_z_tracer_col(s_qi2,  e, nz, gj, gi, dz_c, m_old, m_new, fz, 0.0);
+                                repair_z_tracer_col(s_qir2, e, nz, gj, gi, dz_c, m_old, m_new, fz, 0.0);
+                                repair_z_tracer_col(s_bir2, e, nz, gj, gi, dz_c, m_old, m_new, fz, 0.0);
+                                repair_z_tracer_col(s_ni2,  e, nz, gj, gi, dz_c, m_old, m_new, fz, 0.0);
+                            }
                         }
                     }
                     if (has_tke) {
-                        update_z_tracer(s_tke, 0.01);
+                        repair_z_tracer_col(s_tke, e, nz, gj, gi, dz_c, m_old, m_new, fz, 0.01);
                     }
                     for (int k = 0; k < nz; ++k) {
                         rdry(e, k, j, i) = Kokkos::max(1.0e-12 * dz_c[k], m_new[k]) / dz_c[k];
@@ -8395,6 +8414,9 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
                     repair_apply_x_5tracers_sparse_dev(e, ny, nx, nz, ng, n_act, per_x, use_msf, dz, inv_m2_f, rdry, flux_buf, q_tmp0, q_tmp1, q_tmp2, q_tmp3, q_tmp4, col_queue, 5, s_qv, 0.0, s_qc, 0.0, s_nc, 0.0, s_qr, 0.0, s_nr, 0.0);
                     if (has_ice) {
                         repair_apply_x_5tracers_sparse_dev(e, ny, nx, nz, ng, n_act, per_x, use_msf, dz, inv_m2_f, rdry, flux_buf, q_tmp0, q_tmp1, q_tmp2, q_tmp3, q_tmp4, col_queue, has_tke ? 5 : 4, s_qi, 0.0, s_qir, 0.0, s_bir, 0.0, s_ni, 0.0, s_tke, 0.01);
+                        if (has_2cat) {
+                            repair_apply_x_5tracers_sparse_dev(e, ny, nx, nz, ng, n_act, per_x, use_msf, dz, inv_m2_f, rdry, flux_buf, q_tmp0, q_tmp1, q_tmp2, q_tmp3, q_tmp4, col_queue, 4, s_qi2, 0.0, s_qir2, 0.0, s_bir2, 0.0, s_ni2, 0.0, s_ni2, 0.0);
+                        }
                     } else if (has_tke) {
                         repair_apply_x_5tracers_sparse_dev(e, ny, nx, nz, ng, n_act, per_x, use_msf, dz, inv_m2_f, rdry, flux_buf, q_tmp0, q_tmp1, q_tmp2, q_tmp3, q_tmp4, col_queue, 1, s_tke, 0.01, s_tke, 0.01, s_tke, 0.01, s_tke, 0.01, s_tke, 0.01);
                     }
@@ -8478,6 +8500,9 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
                     repair_apply_y_5tracers_sparse_dev(e, ny, nx, nz, ng, n_act, per_y, use_msf, dz, inv_m2_f, rdry, flux_buf, q_tmp0, q_tmp1, q_tmp2, q_tmp3, q_tmp4, col_queue, 5, s_qv, 0.0, s_qc, 0.0, s_nc, 0.0, s_qr, 0.0, s_nr, 0.0);
                     if (has_ice) {
                         repair_apply_y_5tracers_sparse_dev(e, ny, nx, nz, ng, n_act, per_y, use_msf, dz, inv_m2_f, rdry, flux_buf, q_tmp0, q_tmp1, q_tmp2, q_tmp3, q_tmp4, col_queue, has_tke ? 5 : 4, s_qi, 0.0, s_qir, 0.0, s_bir, 0.0, s_ni, 0.0, s_tke, 0.01);
+                        if (has_2cat) {
+                            repair_apply_y_5tracers_sparse_dev(e, ny, nx, nz, ng, n_act, per_y, use_msf, dz, inv_m2_f, rdry, flux_buf, q_tmp0, q_tmp1, q_tmp2, q_tmp3, q_tmp4, col_queue, 4, s_qi2, 0.0, s_qir2, 0.0, s_bir2, 0.0, s_ni2, 0.0, s_ni2, 0.0);
+                        }
                     } else if (has_tke) {
                         repair_apply_y_5tracers_sparse_dev(e, ny, nx, nz, ng, n_act, per_y, use_msf, dz, inv_m2_f, rdry, flux_buf, q_tmp0, q_tmp1, q_tmp2, q_tmp3, q_tmp4, col_queue, 1, s_tke, 0.01, s_tke, 0.01, s_tke, 0.01, s_tke, 0.01, s_tke, 0.01);
                     }
@@ -8516,8 +8541,11 @@ struct Gale3DP3Column {
     bool accum_snow;
     View4D<Real> v_thp, v_pip, v_w;
     View4D<Real> v_qv, v_qc, v_nc, v_qr, v_nr, v_qi, v_qir, v_bir, v_ni;
+    View4D<StorageReal> v_qi2, v_qir2, v_bir2, v_ni2;
     View3D<Real> v_pr_rain, v_pr_ice, v_snow_swe;
+    View4D<Real> v_t_soil, v_q_soil;
     View2D<Real> v_land_mask;
+    View2D<int>  v_soil_type;
     ReferenceState::RefView v_th_bar, v_pi_bar;
     Grid::MetricView v_dz_s;
     View4D<double> v_rho_dry;
@@ -8536,13 +8564,37 @@ struct Gale3DP3Column {
     ECHO_INLINE Real& bir(int k) { return v_bir(e, k, j_g, i_g); }
     ECHO_INLINE Real& ni(int k)  { return v_ni(e, k, j_g, i_g); }
 
+    ECHO_INLINE Real get_qi2(int k)  const { return static_cast<Real>(v_qi2(e, k, j_g, i_g)); }
+    ECHO_INLINE Real get_qir2(int k) const { return static_cast<Real>(v_qir2(e, k, j_g, i_g)); }
+    ECHO_INLINE Real get_bir2(int k) const { return static_cast<Real>(v_bir2(e, k, j_g, i_g)); }
+    ECHO_INLINE Real get_ni2(int k)  const { return static_cast<Real>(v_ni2(e, k, j_g, i_g)); }
+    ECHO_INLINE void set_ice2(int k, Real qi2_v, Real qir2_v, Real bir2_v, Real ni2_v) {
+        v_qi2(e, k, j_g, i_g)  = StorageReal(qi2_v);
+        v_qir2(e, k, j_g, i_g) = StorageReal(qir2_v);
+        v_bir2(e, k, j_g, i_g) = StorageReal(bir2_v);
+        v_ni2(e, k, j_g, i_g)  = StorageReal(ni2_v);
+    }
+
     ECHO_INLINE Real th_bar(int k) const  { return v_th_bar(k, j_g, i_g); }
     ECHO_INLINE Real pi_bar(int k) const  { return v_pi_bar(k, j_g, i_g); }
     ECHO_INLINE Real rho_bar(int k) const { return Kokkos::max(Real(1.0e-5), static_cast<Real>(v_rho_dry(e, k, j_loc, i_loc))); }
     ECHO_INLINE Real dz_s(int k) const    { return v_dz_s(k, j_g, i_g); }
 
     ECHO_INLINE Real land_frac() const { return v_land_mask(j_g, i_g); }
-    ECHO_INLINE void add_precip_rain(Real dmm) { v_pr_rain(e, j_g, i_g) += dmm; }
+    ECHO_INLINE void add_precip_rain(Real dmm) {
+        v_pr_rain(e, j_g, i_g) += dmm;
+        if (accum_snow && dmm > Real(0.0)) {
+            const Real fl = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), v_land_mask(j_g, i_g)));
+            if (fl > Real(0.01) && v_snow_swe(e, j_g, i_g) < Real(12.5) &&
+                v_t_soil(e, 0, j_g, i_g) > static_cast<Real>(phys::T0) &&
+                v_q_soil(e, 0, j_g, i_g) > Real(0.0)) {
+                const auto sp = echo::surface::usda_soil_props(v_soil_type(j_g, i_g));
+                const Real q0 = v_q_soil(e, 0, j_g, i_g);
+                v_q_soil(e, 0, j_g, i_g) = Kokkos::max(Kokkos::min(q0, sp.theta_wilt),
+                                                       Kokkos::min(sp.theta_sat, q0 + dmm / Real(100.0)));
+            }
+        }
+    }
     ECHO_INLINE void add_precip_ice(Real dmm)  {
         v_pr_ice(e, j_g, i_g) += dmm;
         if (accum_snow && dmm > Real(0.0)) {
@@ -8556,7 +8608,9 @@ struct Gale3DP3Column {
 struct Gale3DRadColumnDev {
     int e, j_g, i_g;
     int samp_idx;  // -1 => direct write to State views; >= 0 => write to Q-DEIM sample buffers
+    bool has_2cat;
     View4D<Real> v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke;
+    View4D<StorageReal> v_qi2;
     ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
     Grid::MetricView v_dz_s;
     View2D<Real> v_lat, v_lon, v_land_mask, v_ice_frac, v_alb_land, v_em_land;
@@ -8593,6 +8647,7 @@ struct Gale3DRadColumnDev {
     ECHO_INLINE Real qir(int k) const { return v_qir(e, k, j_g, i_g); }
     ECHO_INLINE Real bir(int k) const { return v_bir(e, k, j_g, i_g); }
     ECHO_INLINE Real ni(int k) const  { return v_ni(e, k, j_g, i_g); }
+    ECHO_INLINE Real qi2(int k) const { return has_2cat ? static_cast<Real>(v_qi2(e, k, j_g, i_g)) : Real(0.0); }
     ECHO_INLINE Real tke(int k) const { return v_tke(e, k, j_g, i_g); }
 
     ECHO_INLINE void set_sfc_fluxes(Real sw_dn, Real sw_net, Real lw_dn, Real lw_net) {
@@ -9148,9 +9203,11 @@ void Gale3DDycore::compute_mass_stats(const State& state) {
     auto qc    = state.qc;
     auto qr    = state.qr;
     auto qi    = state.qi;
+    auto qi2   = state.qi2;
     auto pr    = state.precip_rain;
     auto pi    = state.precip_ice;
     const bool has_moist = mcfg_.enable_microphysics;
+    const bool has_2cat  = has_moist && mcfg_.enable_p3_ice && mcfg_.enable_p3_2cat_ice && state.has_p3_2cat();
 
     double dry_m = 0.0;
     double wat_m = 0.0;
@@ -9165,10 +9222,11 @@ void Gale3DDycore::compute_mass_stats(const State& state) {
             const double r   = rd(0, k, j, i);
             ldry += vol * r;
             if (has_moist) {
-                const double qt = static_cast<double>(qv(0, k, gj, gi)) +
-                                  static_cast<double>(qc(0, k, gj, gi)) +
-                                  static_cast<double>(qr(0, k, gj, gi)) +
-                                  static_cast<double>(qi(0, k, gj, gi));
+                double qt = static_cast<double>(qv(0, k, gj, gi)) +
+                            static_cast<double>(qc(0, k, gj, gi)) +
+                            static_cast<double>(qr(0, k, gj, gi)) +
+                            static_cast<double>(qi(0, k, gj, gi));
+                if (has_2cat) qt += static_cast<double>(qi2(0, k, gj, gi));
                 lwat += vol * r * qt;
             }
         },
@@ -9642,6 +9700,9 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
     auto s_qc  = state.qc;
     auto s_qr  = state.qr;
     auto s_qi  = state.qi;
+    const bool has_2cat = mcfg_.enable_microphysics && mcfg_.enable_p3_ice &&
+                          mcfg_.enable_p3_2cat_ice && state.has_p3_2cat();
+    auto s_qi2 = state.qi2;
 
     auto r_rhob = ref_.rho_bar;
     auto r_thb  = ref_.theta_bar;
@@ -10200,7 +10261,8 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                     double thvpn_lo = compute_thvp_hoisted(static_cast<double>(s_thp(e, 0, gj, gi)), z0_r,
                                                            r_thb, r_qvb, s_qv, e, 0, gj, gi, has_moist);
                     double qcond_lo = load_qcond
-                                          ? static_cast<double>(s_qc(e, 0, gj, gi) + s_qr(e, 0, gj, gi) + s_qi(e, 0, gj, gi))
+                                          ? (static_cast<double>(s_qc(e, 0, gj, gi) + s_qr(e, 0, gj, gi) + s_qi(e, 0, gj, gi)) +
+                                             (has_2cat ? static_cast<double>(s_qi2(e, 0, gj, gi)) : 0.0))
                                           : 0.0;
                     for (int k = 0; k < nwi; ++k) {
                         ra(j, i, k) = static_cast<float>(im2_c * 0.5 * (rdry(e, k, j, i) + rdry(e, k + 1, j, i)));
@@ -10215,7 +10277,8 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                                                                      r_thb, r_qvb, s_qv, e, k + 1, gj, gi, has_moist);
                         const double thvpn_m  = 0.5 * (thvpn_lo + thvpn_hi);
                         const double qcond_hi = load_qcond
-                                                    ? static_cast<double>(s_qc(e, k + 1, gj, gi) + s_qr(e, k + 1, gj, gi) + s_qi(e, k + 1, gj, gi))
+                                                    ? (static_cast<double>(s_qc(e, k + 1, gj, gi) + s_qr(e, k + 1, gj, gi) + s_qi(e, k + 1, gj, gi)) +
+                                                       (has_2cat ? static_cast<double>(s_qi2(e, k + 1, gj, gi)) : 0.0))
                                                     : 0.0;
                         const double qcond    = load_qcond ? (0.5 * (qcond_lo + qcond_hi)) : 0.0;
                         const double wn_k     = static_cast<double>(s_w(e, k + 1, gj, gi));
@@ -10485,7 +10548,8 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                             if (tile_qcond) {
                                 const float ql0 = static_cast<float>(s_qc(e, 0, gj, gi));
                                 s_ql_t(lj_r, li_r) = ql0;
-                                s_qc_t(lj_r, li_r) = ql0 + static_cast<float>(s_qr(e, 0, gj, gi) + s_qi(e, 0, gj, gi));
+                                s_qc_t(lj_r, li_r) = ql0 + static_cast<float>(s_qr(e, 0, gj, gi) + s_qi(e, 0, gj, gi)) +
+                                                     (has_2cat ? static_cast<float>(s_qi2(e, 0, gj, gi)) : 0.0f);
                             } else {
                                 s_ql_t(lj_r, li_r) = 0.0f;
                                 s_qc_t(lj_r, li_r) = 0.0f;
@@ -10539,7 +10603,8 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                                 if (tile_qcond) {
                                     const float ql_n = static_cast<float>(s_qc(e, k + 1, gj, gi));
                                     s_ql_t(lj_r, li_r) = ql_n;
-                                    s_qc_t(lj_r, li_r) = ql_n + static_cast<float>(s_qr(e, k + 1, gj, gi) + s_qi(e, k + 1, gj, gi));
+                                    s_qc_t(lj_r, li_r) = ql_n + static_cast<float>(s_qr(e, k + 1, gj, gi) + s_qi(e, k + 1, gj, gi)) +
+                                                         (has_2cat ? static_cast<float>(s_qi2(e, k + 1, gj, gi)) : 0.0f);
                                 }
                             }
                         }
@@ -10666,7 +10731,10 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                         const float qv0 = has_moist ? static_cast<float>(s_qv(e, 0, gj, gi)) : 0.0f;
                         float thvpd_lo  = compute_thvp_f32(thpd_lo, qv0, is_fl, flut, z0_r, r_thb, r_qvb, 0, has_moist);
                         float ql_lo     = tile_qcond ? static_cast<float>(s_qc(e, 0, gj, gi)) : 0.0f;
-                        float qcond_lo  = tile_qcond ? (ql_lo + static_cast<float>(s_qr(e, 0, gj, gi) + s_qi(e, 0, gj, gi))) : 0.0f;
+                        float qcond_lo  = tile_qcond
+                                              ? (ql_lo + static_cast<float>(s_qr(e, 0, gj, gi) + s_qi(e, 0, gj, gi)) +
+                                                 (has_2cat ? static_cast<float>(s_qi2(e, 0, gj, gi)) : 0.0f))
+                                              : 0.0f;
                         float om_dep_lo = 0.0f;
 
                         for (int k = 0; k < nz - 1; ++k) {
@@ -10688,7 +10756,10 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                             const float thvpd_hi = compute_thvp_f32(thpd_hi, qv_hi, is_fl, flut, z1_r, r_thb, r_qvb, k + 1, has_moist);
                             const float thvpd_m  = 0.5f * (thvpd_lo + thvpd_hi);
                             const float ql_hi    = tile_qcond ? static_cast<float>(s_qc(e, k + 1, gj, gi)) : 0.0f;
-                            const float qcond_hi = tile_qcond ? (ql_hi + static_cast<float>(s_qr(e, k + 1, gj, gi) + s_qi(e, k + 1, gj, gi))) : 0.0f;
+                            const float qcond_hi = tile_qcond
+                                                       ? (ql_hi + static_cast<float>(s_qr(e, k + 1, gj, gi) + s_qi(e, k + 1, gj, gi)) +
+                                                          (has_2cat ? static_cast<float>(s_qi2(e, k + 1, gj, gi)) : 0.0f))
+                                                       : 0.0f;
                             const float qcond    = tile_qcond ? (0.5f * (qcond_lo + qcond_hi)) : 0.0f;
                             const float qc_m     = tile_qcond ? (0.5f * (ql_lo + ql_hi)) : 0.0f;
 
@@ -10855,7 +10926,10 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                 const float qv0 = has_moist ? static_cast<float>(s_qv(e, 0, gj, gi)) : 0.0f;
                 float thvpd_lo  = compute_thvp_f32(thpd_lo, qv0, is_fl, flut, z0_r, r_thb, r_qvb, 0, has_moist);
                 float ql_lo     = load_qcond ? static_cast<float>(s_qc(e, 0, gj, gi)) : 0.0f;
-                float qcond_lo  = load_qcond ? (ql_lo + static_cast<float>(s_qr(e, 0, gj, gi) + s_qi(e, 0, gj, gi))) : 0.0f;
+                float qcond_lo  = load_qcond
+                                      ? (ql_lo + static_cast<float>(s_qr(e, 0, gj, gi) + s_qi(e, 0, gj, gi)) +
+                                         (has_2cat ? static_cast<float>(s_qi2(e, 0, gj, gi)) : 0.0f))
+                                      : 0.0f;
                 float om_dep_lo = 0.0f;
 
                 for (int k = 0; k < nz - 1; ++k) {
@@ -10879,7 +10953,8 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                     const float thvpd_m  = 0.5f * (thvpd_lo + thvpd_hi);
                     const float ql_hi    = load_qcond ? static_cast<float>(s_qc(e, k + 1, gj, gi)) : 0.0f;
                     const float qcond_hi = load_qcond
-                                               ? (ql_hi + static_cast<float>(s_qr(e, k + 1, gj, gi) + s_qi(e, k + 1, gj, gi)))
+                                               ? (ql_hi + static_cast<float>(s_qr(e, k + 1, gj, gi) + s_qi(e, k + 1, gj, gi)) +
+                                                  (has_2cat ? static_cast<float>(s_qi2(e, k + 1, gj, gi)) : 0.0f))
                                                : 0.0f;
                     const float qcond    = load_qcond ? (0.5f * (qcond_lo + qcond_hi)) : 0.0f;
                     const float qc_m     = load_qcond ? (0.5f * (ql_lo + ql_hi)) : 0.0f;
@@ -12187,13 +12262,24 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                 hydro_mask1_, hydro_mask2_, hydro_mask3_, hydro_mask4_,
                 hydro_p2_1_,  hydro_p2_2_,  hydro_p2_3_,  hydro_p2_4_,
                 hydro_dil1_,  hydro_dil2_,  hydro_dil3_,  hydro_dil4_);
+            if (has_2cat) {
+                advect_hydro_quad_tiled_dev(
+                    e, ny, nx, nz, ng, nt_y_, nt_x_, dx, dy, dt, per_x, per_y, xy_first,
+                    use_qcond_mask, qcond_mask, 4ULL, dz_grid, u_mid_acc, v_mid_acc, w_b,
+                    rho_0f, rho_1f, rho_2f, phi_a,
+                    thp_b, hb1, q_a, q_b,
+                    state.qi2, state.ni2, state.qir2, state.bir2,
+                    hydro_mask1_, hydro_mask2_, hydro_mask3_, hydro_mask4_,
+                    hydro_p2_1_,  hydro_p2_2_,  hydro_p2_3_,  hydro_p2_4_,
+                    hydro_dil1_,  hydro_dil2_,  hydro_dil3_,  hydro_dil4_);
+            }
         }
 
         // Sparse stream-compacted conservative flux-form EOS density repair (runs ONLY if need_repair != 0!)
         if (need_repair != 0) {
             repair_rho_dry_and_tracers_dev(
                 e, ny, nx, nz, ng, per_x, per_y, use_msf,
-                has_moist, mcfg_.enable_p3_ice, mcfg_.enable_pbl_tke,
+                has_moist, mcfg_.enable_p3_ice, has_2cat, mcfg_.enable_pbl_tke,
                 dz_grid, im2f, r_thb, ref_.pi_bar, r_qvb,
                 state, rdry, rhs_, dphi_,
                 thp_b, phi_a, helm_.s_xkm1, helm_.s_tmp, helm_.s_gz,
@@ -12620,6 +12706,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
         const double utc_now = mcfg_.start_utc_seconds + state.sim_time_s;
         const bool has_moist = mcfg_.enable_microphysics;
         const bool has_ice   = mcfg_.enable_microphysics && mcfg_.enable_p3_ice;
+        const bool has_2cat  = has_ice && mcfg_.enable_p3_2cat_ice && state.has_p3_2cat();
         const bool use_qdeim = gcfg_.enable_qdeim && (total_qdeim_samples_ > 0);
 
         auto v_thp  = state.theta_p;
@@ -12632,6 +12719,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
         auto v_bir  = state.bir;
         auto v_ni   = state.ni;
         auto v_tke  = state.tke;
+        auto v_qi2  = state.qi2;
         auto v_rad  = state.rad_dth_dt;
 
         auto v_thb  = ref_.theta_bar;
@@ -12677,8 +12765,8 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         if (d_clr(t_idx) != 0u) return;
                     }
                     Gale3DRadColumnDev col{
-                        e, ng + j, ng + i, -1,
-                        v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke,
+                        e, ng + j, ng + i, -1, has_2cat,
+                        v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2,
                         v_thb, v_pib, v_rhob, v_dzs,
                         v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_ts,
                         v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
@@ -12695,8 +12783,8 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         if (d_clr(t_idx) != 0u) return;
                     }
                     Gale3DRadColumnDev col{
-                        e, ng + j, ng + i, -1,
-                        v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke,
+                        e, ng + j, ng + i, -1, has_2cat,
+                        v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2,
                         v_thb, v_pib, v_rhob, v_dzs,
                         v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_ts,
                         v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
@@ -12716,8 +12804,8 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         const int gj = ng + d_sj(q);
                         const int gi = ng + d_si(q);
                         Gale3DRadColumnDev col{
-                            0, gj, gi, q,
-                            v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke,
+                            0, gj, gi, q, has_2cat,
+                            v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2,
                             v_thb, v_pib, v_rhob, v_dzs,
                             v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_ts,
                             v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
@@ -12732,8 +12820,8 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         const int gj = ng + d_sj(q);
                         const int gi = ng + d_si(q);
                         Gale3DRadColumnDev col{
-                            0, gj, gi, q,
-                            v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke,
+                            0, gj, gi, q, has_2cat,
+                            v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2,
                             v_thb, v_pib, v_rhob, v_dzs,
                             v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_ts,
                             v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
@@ -12830,7 +12918,11 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt) {
     const int nx = grid_.cfg.nx;
     const int ng = grid_.cfg.ng;
     const bool enable_ice = mcfg_.enable_p3_ice;
-    const bool accum_snow = mcfg_.enable_surface;
+    if (enable_ice && mcfg_.enable_p3_2cat_ice && !state.has_p3_2cat()) {
+        state.enable_p3_2cat_storage();
+    }
+    const bool enable_2cat = enable_ice && mcfg_.enable_p3_2cat_ice && state.has_p3_2cat();
+    const bool accum_snow  = mcfg_.enable_surface;
     const Real nc0 = static_cast<Real>(mcfg_.p3_nc0);
     // 2M P3 microphysics cadence (<= 30 s per conversion substep; Phase 2 sedimentation runs exact
     // per-column Courant n_sed = ceil(cfl_max) substepping inside step_p3_column!)
@@ -12848,10 +12940,17 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt) {
     auto qir = state.qir;
     auto bir = state.bir;
     auto ni  = state.ni;
+    auto qi2  = state.qi2;
+    auto qir2 = state.qir2;
+    auto bir2 = state.bir2;
+    auto ni2  = state.ni2;
     auto pr_rain   = state.precip_rain;
     auto pr_ice    = state.precip_ice;
     auto snow_swe  = state.sfc.snow_swe;
+    auto t_soil    = state.sfc.t_soil;
+    auto q_soil    = state.sfc.q_soil;
     auto land_mask = state.sfc.land_mask;
+    auto soil_type = state.sfc.soil_type;
     auto th_bar    = ref_.theta_bar;
     auto pi_bar    = ref_.pi_bar;
     auto dz_s      = grid_.dz_s;
@@ -12863,7 +12962,7 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt) {
     // -------------------------------------------------------------------------
     // P3-2: Coalesced Early-Break Wet-Column Marking & Stream Compaction
     //       (eliminates host-blocking parallel_reduce & full-column dry scans;
-    //        simultaneously updates 16x16 qcond_tile_mask_ for Step 2D/3.3!)
+    //        simultaneously updates 3-bit 16x16 qcond_tile_mask_ for Step 2D/3.3/6!)
     // -------------------------------------------------------------------------
     const int64_t n_cols = static_cast<int64_t>(ne) * ny * nx;
     const int64_t nx64   = nx;
@@ -12884,14 +12983,16 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt) {
             const float h1c = h1_2d(j_loc, i_loc);
             const float h2c = h2_2d(j_loc, i_loc);
 
-            bool col_wet      = false;
-            bool any_liq_tiny = false;
-            bool any_ice_tiny = false;
+            bool col_wet       = false;
+            bool any_liq_tiny  = false;
+            bool any_ice_tiny  = false;
+            bool any_ice2_tiny = false;
             for (int k = 0; k < nz; ++k) {
-                const Real qc_k = qc(e, k, gj, gi);
-                const Real qr_k = qr(e, k, gj, gi);
-                const Real qi_k = enable_ice ? qi(e, k, gj, gi) : Real(0.0);
-                if (qc_k > q_tiny || qr_k > q_tiny || qi_k > q_tiny) {
+                const Real qc_k  = qc(e, k, gj, gi);
+                const Real qr_k  = qr(e, k, gj, gi);
+                const Real qi_k  = enable_ice  ? qi(e, k, gj, gi) : Real(0.0);
+                const Real qi2_k = enable_2cat ? static_cast<Real>(qi2(e, k, gj, gi)) : Real(0.0);
+                if (qc_k > q_tiny || qr_k > q_tiny || qi_k > q_tiny || qi2_k > q_tiny) {
                     col_wet = true;
                     break;
                 }
@@ -12901,6 +13002,11 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt) {
                 if (enable_ice && (qi_k > Real(0.0) || ni(e, k, gj, gi) > Real(0.0) ||
                                    qir(e, k, gj, gi) > Real(0.0) || bir(e, k, gj, gi) > Real(0.0))) {
                     any_ice_tiny = true;
+                }
+                if (enable_2cat && (qi2_k > Real(0.0) || static_cast<Real>(ni2(e, k, gj, gi)) > Real(0.0) ||
+                                    static_cast<Real>(qir2(e, k, gj, gi)) > Real(0.0) ||
+                                    static_cast<Real>(bir2(e, k, gj, gi)) > Real(0.0))) {
+                    any_ice2_tiny = true;
                 }
                 const Real qv_k = qv(e, k, gj, gi);
                 if (qv_k > Real(1.0e-6)) {
@@ -12920,8 +13026,9 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt) {
                     }
                 }
             }
-            const uint8_t phase_bits = (any_liq_tiny ? static_cast<uint8_t>(2u) : static_cast<uint8_t>(0u)) |
-                                       (any_ice_tiny ? static_cast<uint8_t>(4u) : static_cast<uint8_t>(0u));
+            const uint8_t phase_bits = (any_liq_tiny  ? static_cast<uint8_t>(2u) : static_cast<uint8_t>(0u)) |
+                                       (any_ice_tiny  ? static_cast<uint8_t>(4u) : static_cast<uint8_t>(0u)) |
+                                       (any_ice2_tiny ? static_cast<uint8_t>(8u) : static_cast<uint8_t>(0u));
             col_flags(cidx) = col_wet ? static_cast<uint8_t>(1u) : phase_bits;
         });
 
@@ -12971,7 +13078,8 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt) {
     stats_.wet_p3_col_frac  = static_cast<double>(n_wet_cols) / static_cast<double>(std::max<int64_t>(1, n_cols));
     stats_.wet_p3_cell_frac = stats_.wet_p3_col_frac;
 
-    // Dense 1D warp-coherent launch over compacted 32-col strips (LaunchBounds<128,4> on CUDA/HIP)
+    // Dense 1D warp-coherent launch over compacted 32-col strips (LaunchBounds<128,4> on CUDA/HIP;
+    // host-dispatched 1-cat vs 2-cat -> 0 extra regs & 0-ULP bit-identity when OFF!)
     if (n_wet_strips > 0) {
         const int64_t n_launch = static_cast<int64_t>(n_wet_strips) * 32;
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
@@ -12979,56 +13087,112 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt) {
 #else
         Kokkos::RangePolicy<ExecSpace, int64_t> p3_policy(0, n_launch);
 #endif
-        Kokkos::parallel_for(
-            "gale3d.p3_compacted_launch", p3_policy,
-            KOKKOS_LAMBDA(int64_t t) {
-                const int strip = static_cast<int>(t >> 5);
-                const int lane  = static_cast<int>(t & 31);
-                const int64_t sidx = static_cast<int64_t>(strip_queue(strip));
-                const int sx    = static_cast<int>(sidx % n_strips_x64);
-                const int j_loc = static_cast<int>((sidx / n_strips_x64) % ny64);
-                const int e     = static_cast<int>(sidx / (n_strips_x64 * ny64));
-                const int i_loc = sx * 32 + lane;
-                if (i_loc >= nx) return;
-                const int64_t cidx = (static_cast<int64_t>(e) * ny64 + j_loc) * nx64 + i_loc;
-                if ((col_flags(cidx) & static_cast<uint8_t>(1u)) == 0u) return;
+        if (enable_2cat) {
+            Kokkos::parallel_for(
+                "gale3d.p3_compacted_launch_2cat", p3_policy,
+                KOKKOS_LAMBDA(int64_t t) {
+                    const int strip = static_cast<int>(t >> 5);
+                    const int lane  = static_cast<int>(t & 31);
+                    const int64_t sidx = static_cast<int64_t>(strip_queue(strip));
+                    const int sx    = static_cast<int>(sidx % n_strips_x64);
+                    const int j_loc = static_cast<int>((sidx / n_strips_x64) % ny64);
+                    const int e     = static_cast<int>(sidx / (n_strips_x64 * ny64));
+                    const int i_loc = sx * 32 + lane;
+                    if (i_loc >= nx) return;
+                    const int64_t cidx = (static_cast<int64_t>(e) * ny64 + j_loc) * nx64 + i_loc;
+                    if ((col_flags(cidx) & static_cast<uint8_t>(1u)) == 0u) return;
 
-                const int gj = ng + j_loc;
-                const int gi = ng + i_loc;
-                Gale3DP3Column col{
-                    e, j_loc, i_loc, gj, gi, accum_snow,
-                    thp, pip, w,
-                    qv, qc, nc, qr, nr, qi, qir, bir, ni,
-                    pr_rain, pr_ice, snow_swe, land_mask,
-                    th_bar, pi_bar, dz_s, rdry
-                };
-                echo::microphysics::step_p3_column(col, nz, dt, enable_ice, nc0, n_sub);
+                    const int gj = ng + j_loc;
+                    const int gi = ng + i_loc;
+                    Gale3DP3Column col{
+                        e, j_loc, i_loc, gj, gi, accum_snow,
+                        thp, pip, w,
+                        qv, qc, nc, qr, nr, qi, qir, bir, ni,
+                        qi2, qir2, bir2, ni2,
+                        pr_rain, pr_ice, snow_swe, t_soil, q_soil, land_mask, soil_type,
+                        th_bar, pi_bar, dz_s, rdry
+                    };
+                    echo::microphysics::step_p3_column<true>(col, nz, dt, enable_ice, nc0, n_sub);
 
-                // DYN-4.2: Record exact post-P3 phase presence (bit1=liquid, bit2=ice) while column is hot in L1!
-                if (ne == 1) {
-                    uint8_t pb = 0u;
-                    for (int k = 0; k < nz; ++k) {
-                        if ((pb & 2u) == 0u &&
-                            (qc(e, k, gj, gi) > Real(0.0) || qr(e, k, gj, gi) > Real(0.0) ||
-                             nc(e, k, gj, gi) > Real(0.0) || nr(e, k, gj, gi) > Real(0.0))) {
-                            pb |= 2u;
+                    if (ne == 1) {
+                        uint8_t pb = 0u;
+                        for (int k = 0; k < nz; ++k) {
+                            if ((pb & 2u) == 0u &&
+                                (qc(e, k, gj, gi) > Real(0.0) || qr(e, k, gj, gi) > Real(0.0) ||
+                                 nc(e, k, gj, gi) > Real(0.0) || nr(e, k, gj, gi) > Real(0.0))) {
+                                pb |= 2u;
+                            }
+                            if ((pb & 4u) == 0u &&
+                                (qi(e, k, gj, gi) > Real(0.0) || ni(e, k, gj, gi) > Real(0.0) ||
+                                 qir(e, k, gj, gi) > Real(0.0) || bir(e, k, gj, gi) > Real(0.0))) {
+                                pb |= 4u;
+                            }
+                            if ((pb & 8u) == 0u &&
+                                (static_cast<Real>(qi2(e, k, gj, gi)) > Real(0.0) ||
+                                 static_cast<Real>(ni2(e, k, gj, gi)) > Real(0.0) ||
+                                 static_cast<Real>(qir2(e, k, gj, gi)) > Real(0.0) ||
+                                 static_cast<Real>(bir2(e, k, gj, gi)) > Real(0.0))) {
+                                pb |= 8u;
+                            }
+                            if (pb == 14u) break;
                         }
-                        if (enable_ice && (pb & 4u) == 0u &&
-                            (qi(e, k, gj, gi) > Real(0.0) || ni(e, k, gj, gi) > Real(0.0) ||
-                             qir(e, k, gj, gi) > Real(0.0) || bir(e, k, gj, gi) > Real(0.0))) {
-                            pb |= 4u;
-                        }
-                        if (pb == (enable_ice ? 6u : 2u)) break;
+                        col_flags(cidx) = pb;
                     }
-                    col_flags(cidx) = pb;
-                }
-            });
+                });
+        } else {
+            Kokkos::parallel_for(
+                "gale3d.p3_compacted_launch", p3_policy,
+                KOKKOS_LAMBDA(int64_t t) {
+                    const int strip = static_cast<int>(t >> 5);
+                    const int lane  = static_cast<int>(t & 31);
+                    const int64_t sidx = static_cast<int64_t>(strip_queue(strip));
+                    const int sx    = static_cast<int>(sidx % n_strips_x64);
+                    const int j_loc = static_cast<int>((sidx / n_strips_x64) % ny64);
+                    const int e     = static_cast<int>(sidx / (n_strips_x64 * ny64));
+                    const int i_loc = sx * 32 + lane;
+                    if (i_loc >= nx) return;
+                    const int64_t cidx = (static_cast<int64_t>(e) * ny64 + j_loc) * nx64 + i_loc;
+                    if ((col_flags(cidx) & static_cast<uint8_t>(1u)) == 0u) return;
+
+                    const int gj = ng + j_loc;
+                    const int gi = ng + i_loc;
+                    Gale3DP3Column col{
+                        e, j_loc, i_loc, gj, gi, accum_snow,
+                        thp, pip, w,
+                        qv, qc, nc, qr, nr, qi, qir, bir, ni,
+                        qi2, qir2, bir2, ni2,
+                        pr_rain, pr_ice, snow_swe, t_soil, q_soil, land_mask, soil_type,
+                        th_bar, pi_bar, dz_s, rdry
+                    };
+                    echo::microphysics::step_p3_column<false>(col, nz, dt, enable_ice, nc0, n_sub);
+
+                    // DYN-4.2: Record exact post-P3 phase presence (bit1=liquid, bit2=ice1) while column is hot in L1!
+                    if (ne == 1) {
+                        uint8_t pb = 0u;
+                        for (int k = 0; k < nz; ++k) {
+                            if ((pb & 2u) == 0u &&
+                                (qc(e, k, gj, gi) > Real(0.0) || qr(e, k, gj, gi) > Real(0.0) ||
+                                 nc(e, k, gj, gi) > Real(0.0) || nr(e, k, gj, gi) > Real(0.0))) {
+                                pb |= 2u;
+                            }
+                            if (enable_ice && (pb & 4u) == 0u &&
+                                (qi(e, k, gj, gi) > Real(0.0) || ni(e, k, gj, gi) > Real(0.0) ||
+                                 qir(e, k, gj, gi) > Real(0.0) || bir(e, k, gj, gi) > Real(0.0))) {
+                                pb |= 4u;
+                            }
+                            if (pb == (enable_ice ? 6u : 2u)) break;
+                        }
+                        col_flags(cidx) = pb;
+                    }
+                });
+        }
     }
 
-    // DYN-4.2: Build 2-bit 16x16 liquid/ice qcond_tile_mask_ for next step's Step 2D / 3.3b / 6
-    // (bit0 = liquid active, bit1 = ice active; skips warm-rain tiles in ice quad & cirrus tiles in liquid quad!)
+    // DYN-4.2: Build 3-bit 16x16 liquid/ice1/ice2 qcond_tile_mask_ for next step's Step 2D / 3.3b / 6
+    // (bit0 = liquid active, bit1 = ice1 active, bit2 = ice2 active; skips clear & single-phase tiles!)
     if (ne == 1) {
         auto qcm = qcond_tile_mask_;
+        const uint8_t full_mask = enable_2cat ? static_cast<uint8_t>(14u) : static_cast<uint8_t>(6u);
         Kokkos::parallel_for(
             "gale3d.p3_build_qcond_mask",
             make_gale_policy_2d(nt_y_, nt_x_),
@@ -13038,15 +13202,16 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt) {
                 const int j1 = Kokkos::min(ny, j0 + TILE_N);
                 const int i1 = Kokkos::min(nx, i0 + TILE_N);
                 uint8_t acc = 0u;
-                for (int j = j0; j < j1 && acc != 6u; ++j) {
+                for (int j = j0; j < j1 && (acc & full_mask) != full_mask; ++j) {
                     const int64_t row = static_cast<int64_t>(j) * nx64;
                     for (int i = i0; i < i1; ++i) {
                         acc |= col_flags(row + i);
-                        if ((acc & 6u) == 6u) break;
+                        if ((acc & full_mask) == full_mask) break;
                     }
                 }
                 qcm(ty, tx) = (((acc & 2u) != 0u) ? 1ULL : 0ULL) |
-                              (((acc & 4u) != 0u) ? 2ULL : 0ULL);
+                              (((acc & 4u) != 0u) ? 2ULL : 0ULL) |
+                              (((acc & 8u) != 0u) ? 4ULL : 0ULL);
             });
         qcond_mask_valid_ = true;
     }
@@ -13143,6 +13308,7 @@ void Gale3DDycore::apply_davies_lbc(State& state, double dt) {
     const double dt_inv_tau = dt / mcfg_.davies_tau;
     const bool has_moist = mcfg_.enable_microphysics;
     const bool has_ice   = mcfg_.enable_p3_ice;
+    const bool has_2cat  = has_moist && has_ice && mcfg_.enable_p3_2cat_ice && state.has_p3_2cat();
 
     auto dav    = davies_wt_;
     auto u      = state.u;
@@ -13159,6 +13325,10 @@ void Gale3DDycore::apply_davies_lbc(State& state, double dt) {
     auto qir    = state.qir;
     auto bir    = state.bir;
     auto ni     = state.ni;
+    auto qi2    = state.qi2;
+    auto qir2   = state.qir2;
+    auto bir2   = state.bir2;
+    auto ni2    = state.ni2;
     auto rdry   = rho_dry_;
     auto dphi_d = dphi_diab_;
     const bool has_dphi_d = (dphi_diab_.size() > 0);
@@ -13236,6 +13406,12 @@ void Gale3DDycore::apply_davies_lbc(State& state, double dt) {
                         qir(e, k, gj, gi) *= keep_h;
                         bir(e, k, gj, gi) *= keep_h;
                         ni(e, k, gj, gi)  *= keep_h;
+                        if (has_2cat) {
+                            qi2(e, k, gj, gi)  = StorageReal(static_cast<Real>(qi2(e, k, gj, gi)) * keep_h);
+                            qir2(e, k, gj, gi) = StorageReal(static_cast<Real>(qir2(e, k, gj, gi)) * keep_h);
+                            bir2(e, k, gj, gi) = StorageReal(static_cast<Real>(bir2(e, k, gj, gi)) * keep_h);
+                            ni2(e, k, gj, gi)  = StorageReal(static_cast<Real>(ni2(e, k, gj, gi)) * keep_h);
+                        }
                     }
                 }
                 const double rho_t = compute_ideal_rho(
@@ -13729,6 +13905,9 @@ void Gale3DDycore::step_impl(State& state, double dt_override, bool force_diag) 
     const double dt = (dt_override > 0.0) ? dt_override : mcfg_.dt;
     rebuild_for_dt(dt);
 
+    if (mcfg_.enable_microphysics && mcfg_.enable_p3_ice && mcfg_.enable_p3_2cat_ice && !state.has_p3_2cat()) {
+        state.enable_p3_2cat_storage();
+    }
     if (!baselines_set_) {
         reset_mass_baselines(state);
     }

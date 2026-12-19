@@ -7,8 +7,10 @@ namespace {
 
 struct CGridRadColumn {
     int e, j, i;
+    bool has_2cat;
     Real h1_c, h2_c;
     View4D<Real> v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke;
+    View4D<StorageReal> v_qi2;
     View4D<StorageReal> v_rad;
     ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
     Grid::MetricView v_z_s, v_dz_s;
@@ -43,6 +45,7 @@ struct CGridRadColumn {
     ECHO_INLINE Real qir(int k) const { return v_qir(e, k, j, i); }
     ECHO_INLINE Real bir(int k) const { return v_bir(e, k, j, i); }
     ECHO_INLINE Real ni(int k) const  { return v_ni(e, k, j, i); }
+    ECHO_INLINE Real qi2(int k) const { return has_2cat ? static_cast<Real>(v_qi2(e, k, j, i)) : Real(0.0); }
     ECHO_INLINE Real tke(int k) const { return v_tke(e, k, j, i); }
 
     ECHO_INLINE void set_sfc_fluxes(Real sw_dn, Real sw_net, Real lw_dn, Real lw_net) {
@@ -73,6 +76,7 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
     const double utc_now = mcfg.start_utc_seconds + sim_time_s;
     const bool has_moist = mcfg.enable_microphysics;
     const bool has_ice = mcfg.enable_microphysics && mcfg.enable_p3_ice;
+    const bool has_2cat = has_ice && mcfg.enable_p3_2cat_ice && state.has_p3_2cat();
 
     auto thp = state.theta_p;
     auto pip = state.pi_p;
@@ -83,6 +87,7 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
     auto qir = state.qir;
     auto bir = state.bir;
     auto ni  = state.ni;
+    auto qi2 = state.qi2;
     auto tke = state.tke;
     auto rad = state.rad_dth_dt;
 
@@ -116,8 +121,8 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
             make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
             KOKKOS_LAMBDA(int e, int j, int i) {
                 CGridRadColumn col{
-                    e, j, i, h1(j, i), h2(j, i),
-                    thp, pip, qv, qc, nc, qi, qir, bir, ni, tke, rad,
+                    e, j, i, has_2cat, h1(j, i), h2(j, i),
+                    thp, pip, qv, qc, nc, qi, qir, bir, ni, tke, qi2, rad,
                     th_bar, pi_bar, rho_bar, z_s, dz_s,
                     lat, lon, land_mask, ice_frac, alb_land, em_land,
                     slope_x, slope_y, sky_view,
@@ -131,8 +136,8 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
             make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
             KOKKOS_LAMBDA(int e, int j, int i) {
                 CGridRadColumn col{
-                    e, j, i, h1(j, i), h2(j, i),
-                    thp, pip, qv, qc, nc, qi, qir, bir, ni, tke, rad,
+                    e, j, i, has_2cat, h1(j, i), h2(j, i),
+                    thp, pip, qv, qc, nc, qi, qir, bir, ni, tke, qi2, rad,
                     th_bar, pi_bar, rho_bar, z_s, dz_s,
                     lat, lon, land_mask, ice_frac, alb_land, em_land,
                     slope_x, slope_y, sky_view,

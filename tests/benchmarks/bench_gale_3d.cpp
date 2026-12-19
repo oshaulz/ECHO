@@ -2492,8 +2492,216 @@ bool run_gate_1f() {
                   << ", dry_drift=" << std::max(dd_a60, dd_a30) << "\n";
     }
 
+    // -------------------------------------------------------------------------
+    // Part 15: Phase C1b — 2-Category P3 Ice Full Gale3DDycore Wiring Gate
+    //   Verifies:
+    //   (a) enable_p3_2cat_ice=false -> 0 B VRAM (!has_p3_2cat()), bit2=0, 0-ULP bit-identity
+    //   (b) Bimodal 3D FFSL + P3 coexistence: upper-level Cat-1 unrimed cirrus (8-10 km) +
+    //       mid-level Cat-2 dense falling hail shaft (2-4.5 km) in dry sub-cloud air
+    //   (c) BUG C1-1: Cat-2 hail shaft in clear sub-cloud air never skipped, sediments + advects,
+    //       and activates 3-bit qcond_tile_mask_ bit2 (4u) on hail tile while clear tile stays 0
+    //   (d) Exact dry-mass conservation (< 1e-12) and finite fields
+    // -------------------------------------------------------------------------
+    bool ok_part15 = false;
+    {
+        GridConfig c15;
+        c15.nx = 32; c15.ny = 32; c15.nz = 24; c15.n_ens = 1; c15.ng = 3;
+        c15.dx = 2000.0; c15.dy = 2000.0; c15.z_top = 14000.0;
+        c15.bc_x = BoundaryType::Periodic;
+        c15.bc_y = BoundaryType::Periodic;
+        c15.enable_map_factors = false;
+
+        Grid g15(c15);
+        ReferenceState ref15(g15);
+        ref15.init_constant_N(g15, 295.0, 0.011);
+        auto h_zs15 = g15.host_z_s();
+
+        auto init_bimodal = [&](State& st, bool seed_cat2) {
+            st.zero();
+            auto h_u   = Kokkos::create_mirror_view(st.u);
+            auto h_qv  = Kokkos::create_mirror_view(st.qv);
+            auto h_qi  = Kokkos::create_mirror_view(st.qi);
+            auto h_ni  = Kokkos::create_mirror_view(st.ni);
+            Kokkos::deep_copy(h_u, Real(10.0));
+            Kokkos::deep_copy(h_qv, Real(0.0));  // Dry clear sub-cloud air (0% RH below 7.5 km)
+            Kokkos::deep_copy(h_qi, Real(0.0));
+            Kokkos::deep_copy(h_ni, Real(0.0));
+            auto h_thb15 = ref15.host_theta_bar();
+            auto h_pib15 = ref15.host_pi_bar();
+            for (int k = 0; k < c15.nz; ++k) {
+                const double zk = static_cast<double>(h_zs15(k, c15.ng, c15.ng));
+                if (zk >= 7500.0) {
+                    const Real pi_k = h_pib15(k, c15.ng, c15.ng);
+                    const Real T_k  = h_thb15(k, c15.ng, c15.ng) * pi_k;
+                    const Real p_k  = static_cast<Real>(phys::p0) * std::pow(pi_k, static_cast<Real>(phys::cp / phys::Rd));
+                    const Real qsi  = echo::microphysics::qsat_from_es(echo::microphysics::esat_ice(T_k), p_k);
+                    const Real qv_aloft = Real(0.85) * qsi;  // Subsaturated everywhere -> 0 new nucleation in clear tile!
+                    for (int j = 0; j < c15.ny_tot(); ++j)
+                        for (int i = 0; i < c15.nx_tot(); ++i)
+                            h_qv(0, k, j, i) = qv_aloft;
+                }
+                if (zk >= 8000.0 && zk <= 10500.0) {
+                    for (int j = 2; j <= 10; ++j) {
+                        for (int i = 2; i <= 10; ++i) {
+                            h_qi(0, k, c15.ng + j, c15.ng + i) = Real(3.0e-4);
+                            h_ni(0, k, c15.ng + j, c15.ng + i) = Real(5.0e5);
+                        }
+                    }
+                }
+            }
+            Kokkos::deep_copy(st.u, h_u);
+            Kokkos::deep_copy(st.qv, h_qv);
+            Kokkos::deep_copy(st.qi, h_qi);
+            Kokkos::deep_copy(st.ni, h_ni);
+
+            if (seed_cat2 && st.has_p3_2cat()) {
+                auto h_qi2  = Kokkos::create_mirror_view(st.qi2);
+                auto h_qir2 = Kokkos::create_mirror_view(st.qir2);
+                auto h_bir2 = Kokkos::create_mirror_view(st.bir2);
+                auto h_ni2  = Kokkos::create_mirror_view(st.ni2);
+                Kokkos::deep_copy(h_qi2,  StorageReal(0.0f));
+                Kokkos::deep_copy(h_qir2, StorageReal(0.0f));
+                Kokkos::deep_copy(h_bir2, StorageReal(0.0f));
+                Kokkos::deep_copy(h_ni2,  StorageReal(0.0f));
+                for (int k = 0; k < c15.nz; ++k) {
+                    const double zk = static_cast<double>(h_zs15(k, c15.ng, c15.ng));
+                    if (zk >= 2500.0 && zk <= 4800.0) {
+                        for (int j = 2; j <= 10; ++j) {
+                            for (int i = 2; i <= 10; ++i) {
+                                h_qi2(0, k, c15.ng + j, c15.ng + i)  = StorageReal(2.0e-3f);
+                                h_qir2(0, k, c15.ng + j, c15.ng + i) = StorageReal(2.0e-3f);
+                                h_bir2(0, k, c15.ng + j, c15.ng + i) = StorageReal(2.0e-3f / 850.0f);
+                                h_ni2(0, k, c15.ng + j, c15.ng + i)  = StorageReal(10.0f);
+                            }
+                        }
+                    }
+                }
+                Kokkos::deep_copy(st.qi2,  h_qi2);
+                Kokkos::deep_copy(st.qir2, h_qir2);
+                Kokkos::deep_copy(st.bir2, h_bir2);
+                Kokkos::deep_copy(st.ni2,  h_ni2);
+            }
+        };
+
+        auto make_mcfg15 = [&](bool use_2cat) {
+            ModelConfig mc;
+            mc.dt = 60.0;
+            mc.rayleigh_tau = 0.0;
+            mc.enable_turbulence = false;
+            mc.enable_pbl_tke = false;
+            mc.enable_surface = false;
+            mc.enable_radiation = true;
+            mc.enable_microphysics = true;
+            mc.enable_p3_ice = true;
+            mc.enable_p3_2cat_ice = use_2cat;
+            return mc;
+        };
+        GaleSettings gs15;
+        gs15.cheb_outer_iters = 8;
+        gs15.n_fast_modes = 4;
+
+        // 15a. OFF-mode 0 B VRAM & 0-ULP bit-identity check
+        ModelConfig mc15_off = make_mcfg15(false);
+        State st_off_a(c15, mc15_off), st_off_b(c15, mc15_off);
+        init_bimodal(st_off_a, false);
+        init_bimodal(st_off_b, false);
+        Gale3DDycore dyc_off_a(g15, ref15, mc15_off, gs15);
+        Gale3DDycore dyc_off_b(g15, ref15, mc15_off, gs15);
+        dyc_off_a.set_diag_interval(100);
+        dyc_off_b.set_diag_interval(100);
+        dyc_off_a.import_from_state(st_off_a);
+        dyc_off_b.import_from_state(st_off_b);
+        dyc_off_a.advance(st_off_a, 2, 60.0);
+        dyc_off_b.advance(st_off_b, 2, 60.0);
+        Kokkos::fence();
+
+        const bool off_zero_vram = (!st_off_a.has_p3_2cat()) && (st_off_a.qi2.size() == 0);
+        auto h_th_oa = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_off_a.theta_p);
+        auto h_th_ob = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_off_b.theta_p);
+        auto h_qi_oa = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_off_a.qi);
+        auto h_qi_ob = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_off_b.qi);
+        double off_diff15 = 0.0;
+        for (int k = 0; k < c15.nz; ++k) {
+            for (int j = 0; j < c15.ny; ++j) {
+                for (int i = 0; i < c15.nx; ++i) {
+                    const int gj = c15.ng + j, gi = c15.ng + i;
+                    off_diff15 = std::max(off_diff15, std::abs(double(h_th_oa(0, k, gj, gi)) - double(h_th_ob(0, k, gj, gi))));
+                    off_diff15 = std::max(off_diff15, std::abs(double(h_qi_oa(0, k, gj, gi)) - double(h_qi_ob(0, k, gj, gi))));
+                }
+            }
+        }
+        auto h_qcm_off = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, dyc_off_a.qcond_tile_mask());
+        bool off_bit2_zero = true;
+        for (int ty = 0; ty < h_qcm_off.extent_int(0); ++ty)
+            for (int tx = 0; tx < h_qcm_off.extent_int(1); ++tx)
+                if ((h_qcm_off(ty, tx) & 4ULL) != 0ULL) off_bit2_zero = false;
+
+        // 15b. ON-mode 2-Cat P3 bimodal advection + sedimentation + 3-bit mask check
+        ModelConfig mc15_on = make_mcfg15(true);
+        State st_on(c15, mc15_on);
+        init_bimodal(st_on, true);
+        auto calc_cm = [&](const auto& v) {
+            auto hv = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, v);
+            double wsum = 0.0, zx = 0.0, xx = 0.0, vmax = 0.0;
+            for (int k = 0; k < c15.nz; ++k) {
+                const double zk = static_cast<double>(h_zs15(k, c15.ng, c15.ng));
+                for (int j = 0; j < c15.ny; ++j) {
+                    for (int i = 0; i < c15.nx; ++i) {
+                        const double q = static_cast<double>(hv(0, k, c15.ng + j, c15.ng + i));
+                        if (q > 0.0) {
+                            wsum += q;
+                            zx   += q * zk;
+                            xx   += q * ((i + 0.5) * c15.dx);
+                            vmax  = std::max(vmax, q);
+                        }
+                    }
+                }
+            }
+            return std::tuple<double, double, double, double>{wsum, (wsum > 0.0 ? zx / wsum : 0.0), (wsum > 0.0 ? xx / wsum : 0.0), vmax};
+        };
+        const auto [w2_0, z2_0, x2_0, m2_0] = calc_cm(st_on.qi2);
+        (void)w2_0; (void)m2_0;
+
+        Gale3DDycore dyc_on(g15, ref15, mc15_on, gs15);
+        dyc_on.set_diag_interval(1);
+        dyc_on.import_from_state(st_on);
+        dyc_on.advance(st_on, 4, 60.0);
+        Kokkos::fence();
+
+        const auto [w1_f, z1_f, x1_f, m1_f] = calc_cm(st_on.qi);
+        const auto [w2_f, z2_f, x2_f, m2_f] = calc_cm(st_on.qi2);
+        (void)w1_f; (void)x1_f; (void)w2_f; (void)m2_f;
+        auto h_pr = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_on.precip_rain);
+        auto h_pi = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_on.precip_ice);
+        double max_sfc_p = 0.0;
+        for (int j = 0; j < c15.ny; ++j)
+            for (int i = 0; i < c15.nx; ++i)
+                max_sfc_p = std::max(max_sfc_p, double(h_pr(0, c15.ng + j, c15.ng + i)) + double(h_pi(0, c15.ng + j, c15.ng + i)));
+
+        auto h_qcm_on = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, dyc_on.qcond_tile_mask());
+        const bool tile00_bit2 = ((h_qcm_on(0, 0) & 4ULL) != 0ULL);
+        const bool tile11_clr  = ((h_qcm_on(1, 1) & 4ULL) == 0ULL);
+        const double dd15 = dyc_on.last_stats().dry_mass_rel_drift;
+        const bool hail_sed_ok = (max_sfc_p > 0.05) || (z2_f < z2_0 - 400.0);
+        const bool hail_adv_ok = (w2_f <= 0.0) || (x2_f > x2_0 + 1000.0);
+        const bool cirrus_ok   = (m1_f > 1.0e-4) && (z1_f > 7500.0);
+
+        ok_part15 = off_zero_vram && (off_diff15 == 0.0) && off_bit2_zero &&
+                    st_on.has_p3_2cat() && dyc_on.qcond_mask_valid() &&
+                    tile00_bit2 && tile11_clr &&
+                    hail_sed_ok && hail_adv_ok && cirrus_ok &&
+                    (dd15 < 1.0e-12);
+        std::cout << std::fixed << std::setprecision(1)
+                  << "  Part 15 Phase-C1b 2-Cat P3 Gale3D (240s): z_ci1=" << z1_f << "m, z_hail2=" << z2_0 << "->" << z2_f
+                  << "m, dx_hail2=" << (x2_f - x2_0) << "m, sfc_p=" << std::setprecision(3) << max_sfc_p
+                  << "mm, mask(00/11)=" << h_qcm_on(0, 0) << "/" << h_qcm_on(1, 1)
+                  << ", off_diff=" << std::scientific << std::setprecision(1) << off_diff15
+                  << ", dry_drift=" << dd15 << "\n";
+    }
+
     const bool ok = ok_part1 && ok_part2 && ok_part3 && ok_part4 && ok_part5 && ok_part6 && ok_part7 &&
-                    ok_part8 && ok_part9 && ok_part10 && ok_part11 && ok_part12 && ok_part13 && ok_part14;
+                    ok_part8 && ok_part9 && ok_part10 && ok_part11 && ok_part12 && ok_part13 && ok_part14 &&
+                    ok_part15;
     std::cout << (ok ? "  [PASS] Gate 1F verified!\n" : "  [FAIL] Gate 1F failed!\n");
     return ok;
 }

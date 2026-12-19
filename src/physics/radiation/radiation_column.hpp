@@ -461,6 +461,7 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
     constexpr Real cp_r = static_cast<Real>(phys::cp);
     constexpr Real p0_r = static_cast<Real>(phys::p0);
     constexpr bool has_tke_acc  = requires(const RadColumnAccessor& c) { c.tke(0); };
+    constexpr bool has_qi2_acc  = requires(const RadColumnAccessor& c) { c.qi2(0); };
     constexpr bool has_topo_rad = requires(const RadColumnAccessor& c) {
         c.slope_x(); c.slope_y(); c.sky_view();
     };
@@ -537,7 +538,8 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
         Real t_sw_ice = Real(0.0);
         Real t_lw_ice = Real(0.0);
 
-        Real qi_k = Real(0.0);
+        Real qi_k  = Real(0.0);
+        Real qi2_k = Real(0.0);
         if (has_ice) {
             qi_k = Kokkos::max(Real(0.0), col.qi(k));
             if (qi_k > Real(1.0e-10)) {
@@ -556,13 +558,23 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
                 t_sw_ice = Real(1.5) * iwp / (rho_eff * r_eff_i);
                 t_lw_ice = Real(1.0) * iwp / (rho_eff * r_eff_i);
             }
+            if constexpr (has_qi2_acc) {
+                qi2_k = Kokkos::max(Real(0.0), col.qi2(k));
+                if (qi2_k > Real(1.0e-10)) {
+                    // Dense rimed Cat-2 graupel/hail (rho_eff ~ 700 kg m^-3, r_eff ~ 150 um)
+                    constexpr Real inv_rho_re2 = Real(1.0) / (Real(700.0) * Real(1.5e-4));
+                    const Real iwp2 = qi2_k * air_m;
+                    t_sw_ice += Real(1.5) * iwp2 * inv_rho_re2;
+                    t_lw_ice += Real(1.0) * iwp2 * inv_rho_re2;
+                }
+            }
         }
 
         Real cf = Real(0.0);
         Real t_sw = t_sw_liq + t_sw_ice;
         Real t_lw = t_lw_liq + t_lw_ice;
         // Soft resolved cloud fraction (eliminates 0 -> 0.25 jump on trace 1e-6 cirrus!)
-        const Real q_cond = qc_k + qi_k;
+        const Real q_cond = qc_k + qi_k + qi2_k;
         const Real cf_res = (q_cond > Real(1.0e-7))
                                 ? Kokkos::min(Real(1.0), q_cond / Real(4.0e-5))
                                 : Real(0.0);

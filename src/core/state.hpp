@@ -36,6 +36,12 @@ struct State {
     View4D<Real> bir;      // P3 rime ice volume mixing ratio [m^3 kg^-1]
     View4D<Real> ni;       // P3 total ice number concentration [kg^-1]
 
+    // Optional Stage-B 2nd P3 ice category (dense graupel/hail); 0 B VRAM unless enable_p3_2cat_ice == true
+    View4D<StorageReal> qi2;   // Cat-2 total ice mass mixing ratio [kg kg^-1]
+    View4D<StorageReal> qir2;  // Cat-2 rime ice mass mixing ratio [kg kg^-1]
+    View4D<StorageReal> bir2;  // Cat-2 rime ice volume mixing ratio [m^3 kg^-1]
+    View4D<StorageReal> ni2;   // Cat-2 total ice number concentration [kg^-1]
+
     // Subgrid turbulence & diagnostic eddy viscosity (kh computed inline from km / local PBL column)
     View4D<Real> tke;      // Subgrid TKE [m^2 s^-2]
     View4D<Real> km;       // Eddy viscosity [m^2 s^-1]
@@ -97,6 +103,27 @@ struct State {
         zero();
     }
 
+    State(const GridConfig& cfg, const ModelConfig& mcfg) : State(cfg) {
+        if (mcfg.enable_microphysics && mcfg.enable_p3_2cat_ice) {
+            enable_p3_2cat_storage();
+        }
+    }
+
+    // Idempotent lazy allocation of Stage-B 2nd P3 ice category (0 B VRAM when never called)
+    void enable_p3_2cat_storage() {
+        if (qi2.size() > 0 || n_ens <= 0 || nz <= 0 || ny_tot <= 0 || nx_tot <= 0) return;
+        qi2  = View4D<StorageReal>("state.qi2", n_ens, nz, ny_tot, nx_tot);
+        qir2 = View4D<StorageReal>("state.qir2", n_ens, nz, ny_tot, nx_tot);
+        bir2 = View4D<StorageReal>("state.bir2", n_ens, nz, ny_tot, nx_tot);
+        ni2  = View4D<StorageReal>("state.ni2", n_ens, nz, ny_tot, nx_tot);
+        Kokkos::deep_copy(qi2, StorageReal(0.0f));
+        Kokkos::deep_copy(qir2, StorageReal(0.0f));
+        Kokkos::deep_copy(bir2, StorageReal(0.0f));
+        Kokkos::deep_copy(ni2, StorageReal(0.0f));
+    }
+
+    bool has_p3_2cat() const { return qi2.size() > 0; }
+
     void zero() {
         sim_time_s = 0.0;
         Kokkos::deep_copy(u, Real(0.0));
@@ -113,6 +140,12 @@ struct State {
         Kokkos::deep_copy(qir, Real(0.0));
         Kokkos::deep_copy(bir, Real(0.0));
         Kokkos::deep_copy(ni, Real(0.0));
+        if (has_p3_2cat()) {
+            Kokkos::deep_copy(qi2, StorageReal(0.0f));
+            Kokkos::deep_copy(qir2, StorageReal(0.0f));
+            Kokkos::deep_copy(bir2, StorageReal(0.0f));
+            Kokkos::deep_copy(ni2, StorageReal(0.0f));
+        }
         Kokkos::deep_copy(tke, Real(0.05));
         Kokkos::deep_copy(km, Real(0.0));
         Kokkos::deep_copy(rad_dth_dt, StorageReal(0.0f));
@@ -140,6 +173,9 @@ struct State {
         total += static_cast<double>(w.size()) * b_real;
         total += 13.0 * static_cast<double>(theta_p.size()) * b_real;
         total += static_cast<double>(rad_dth_dt.size()) * b_stor;
+        if (has_p3_2cat()) {
+            total += 4.0 * static_cast<double>(qi2.size()) * b_stor;
+        }
         total += 2.0 * static_cast<double>(precip_rain.size()) * b_real;
         return total / (1024.0 * 1024.0);
     }

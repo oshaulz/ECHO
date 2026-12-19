@@ -213,6 +213,7 @@ void print_usage() {
               << "  --dycore <name>       Dynamical core: gale (default) | rk3_hevi (reference baseline)\n"
               << "  --set <sec.key=val>   Inline config override, e.g. --set gale.enable_hazards=true (repeatable)\n"
               << "  --pulse / --no-pulse  Quick toggle for optional ECHO-PULSE sub-grid physics\n"
+              << "  --p3-2cat-ice         Enable Stage-B 2-category P3 ice (rimed graupel/hail + unrimed snow/cirrus)\n"
               << "  --init <file>         Input echo_init.nc (GDPS/RDPS/RAP/RRFS + WCPS/GLERL + DEM)\n"
               << "  --lbc <file>          Time-varying echo_lbc.nc for Davies boundary sponge & spectral nudging\n"
               << "  --obs <file>          SWOB-ML / buoy / sonde observations CSV\n"
@@ -279,7 +280,8 @@ void print_config_summary(const echo::RunConfig& rcfg, const std::vector<std::st
               << ", pbl=" << (rcfg.model.enable_pbl_tke ? "ON" : "OFF")
               << ", sfc=" << (rcfg.model.enable_surface ? "ON" : "OFF")
               << ", rad=" << (rcfg.model.enable_radiation ? "ON" : "OFF")
-              << ", p3=" << (rcfg.model.enable_microphysics ? "ON" : "OFF") << "\n";
+              << ", p3=" << (rcfg.model.enable_microphysics ? "ON" : "OFF")
+              << ", p3_2cat=" << (rcfg.model.enable_p3_2cat_ice ? "ON" : "OFF") << "\n";
 
     if (rcfg.model.pulse.enabled) {
         const auto& p = rcfg.model.pulse;
@@ -467,6 +469,9 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     std::unique_ptr<echo::State> state;
     if (!echo::io::load_init_netcdf(init_path, n_ens, meta, grid, ref, state)) {
         return 1;
+    }
+    if (rcfg.model.enable_microphysics && rcfg.model.enable_p3_ice && rcfg.model.enable_p3_2cat_ice) {
+        state->enable_p3_2cat_storage();
     }
 
     std::cout << "\n[ECHO-GALE Run] Loaded " << init_path << " (" << meta.source_model << ", valid "
@@ -1070,6 +1075,9 @@ int run_real_case(int argc, char* argv[]) {
                 rcfg.model.pulse.enabled = false;
                 rcfg.model.pulse.mode = echo::PulseMode::Off;
             }
+            else if (arg == "--p3-2cat-ice") {
+                rcfg.model.enable_p3_2cat_ice = true;
+            }
             else if (arg == "--init")         rcfg.io.init_path = next_val(arg);
             else if (arg == "--lbc")          rcfg.io.lbc_path = next_val(arg);
             else if (arg == "--obs")          rcfg.io.obs_path = next_val(arg);
@@ -1207,6 +1215,9 @@ int run_real_case(int argc, char* argv[]) {
     std::unique_ptr<echo::State> state;
     if (!echo::io::load_init_netcdf(init_path, n_ens, meta, grid, ref, state)) {
         return 1;
+    }
+    if (rcfg.model.enable_microphysics && rcfg.model.enable_p3_ice && rcfg.model.enable_p3_2cat_ice) {
+        state->enable_p3_2cat_storage();
     }
 
     std::cout << "\n[ECHO Run] Loaded " << init_path << " (" << meta.source_model << ", valid "

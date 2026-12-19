@@ -109,11 +109,13 @@ public:
     // Run 3-slab Tucker compression + RH>95% / flux-variance guard + Q-DEIM basis audit
     GaleCompressionStats run_tucker_qdeim_audit(const State& state, int ens_idx = 0);
 
-    const GaleStepStats&      last_stats()   const { return stats_; }
-    const Gale3DHelmholtz&    helmholtz()    const { return helm_; }
-    const View4D<double>&     rho_dry()      const { return rho_dry_; }
-    const GaleView3D<double>& scratch_rhs()  const { return rhs_; }
-    const GaleView3D<double>& scratch_dphi() const { return dphi_; }
+    const GaleStepStats&      last_stats()      const { return stats_; }
+    const Gale3DHelmholtz&    helmholtz()       const { return helm_; }
+    const View4D<double>&     rho_dry()         const { return rho_dry_; }
+    const GaleView3D<double>& scratch_rhs()     const { return rhs_; }
+    const GaleView3D<double>& scratch_dphi()    const { return dphi_; }
+    const View2D<uint64_t>&   qcond_tile_mask() const { return qcond_tile_mask_; }
+    bool                      qcond_mask_valid() const { return qcond_mask_valid_; }
 
     // Public for NVCC extended __host__ __device__ lambda compatibility
     void init_metrics_and_workspace(double dt_init);
@@ -181,7 +183,7 @@ private:
     View2D<uint64_t>    hydro_dil2_;     // (nt_y, nt_x) 3x3 dilated active k-bits for Pass 3/Z2 (scalar 2)
     View2D<uint64_t>    hydro_dil3_;     // (nt_y, nt_x) 3x3 dilated active k-bits for Pass 3/Z2 (scalar 3)
     View2D<uint64_t>    hydro_dil4_;     // (nt_y, nt_x) 3x3 dilated active k-bits for Pass 3/Z2 (scalar 4)
-    View2D<uint64_t>    qcond_tile_mask_;// (nt_y, nt_x) union active k-bits of (qc|qr|qi) for Step 2D/3.3/6
+    View2D<uint64_t>    qcond_tile_mask_;// (nt_y, nt_x) 3-bit phase mask (bit0=liq, bit1=ice1, bit2=ice2) for Step 2D/3.3/6
     bool                qcond_mask_valid_ = false;
 
     // Precomputed 1D flat-column (h1==h2==0) reference/Rayleigh LUTs (< 4 KB, L1-resident; 0 sin() on flat cols!)

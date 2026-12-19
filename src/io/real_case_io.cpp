@@ -6398,6 +6398,11 @@ void lh_iau_apply_kernel_gpu(const Grid& grid,
     auto qir  = state.qir;
     auto bir  = state.bir;
     auto ni   = state.ni;
+    const bool has_2cat = state.has_p3_2cat();
+    auto qi2  = state.qi2;
+    auto qir2 = state.qir2;
+    auto bir2 = state.bir2;
+    auto ni2  = state.ni2;
 
     Kokkos::parallel_for(
         "io.lh_iau_apply",
@@ -6439,10 +6444,18 @@ void lh_iau_apply_kernel_gpu(const Grid& grid,
             // and the model holds a false storm (>=25 dBZ), gently dry qv toward 0.85*qsat (0 PBL/rho_dry touch)
             if (dbz < clr_obs_max_f) {
                 if (do_clr && z_agl >= clr_z_min_d) {
-                    const double dbz_mod = static_cast<double>(ensemble::compute_p3_reflectivity_dbz(
-                        rhob(k, jg, ig), qr(e, k, jg, ig), nr(e, k, jg, ig),
-                        qi(e, k, jg, ig), qir(e, k, jg, ig), bir(e, k, jg, ig), ni(e, k, jg, ig),
-                        static_cast<Real>(T_old)));
+                    const double dbz_mod = static_cast<double>(
+                        has_2cat
+                            ? ensemble::compute_p3_reflectivity_dbz(
+                                  rhob(k, jg, ig), qr(e, k, jg, ig), nr(e, k, jg, ig),
+                                  qi(e, k, jg, ig), qir(e, k, jg, ig), bir(e, k, jg, ig), ni(e, k, jg, ig),
+                                  static_cast<Real>(qi2(e, k, jg, ig)), static_cast<Real>(qir2(e, k, jg, ig)),
+                                  static_cast<Real>(bir2(e, k, jg, ig)), static_cast<Real>(ni2(e, k, jg, ig)),
+                                  static_cast<Real>(T_old))
+                            : ensemble::compute_p3_reflectivity_dbz(
+                                  rhob(k, jg, ig), qr(e, k, jg, ig), nr(e, k, jg, ig),
+                                  qi(e, k, jg, ig), qir(e, k, jg, ig), bir(e, k, jg, ig), ni(e, k, jg, ig),
+                                  static_cast<Real>(T_old)));
                     if (dbz_mod >= clr_mod_min_d) {
                         const double p_pa = p0_d * Kokkos::pow(pi_tot, cp_rd_d);
                         const double qv_tgt = clr_tgt_rh_d * calc_qsat_eff_dev(T_old, p_pa);
@@ -6528,10 +6541,18 @@ void lh_iau_apply_kernel_gpu(const Grid& grid,
             if (dbz < min_dbz_f) return;
             if (z_agl < z_min_d || z_agl >= z_top1_d) return;
 
-            const double dbz_mod = static_cast<double>(ensemble::compute_p3_reflectivity_dbz(
-                rhob(k, jg, ig), qr(e, k, jg, ig), nr(e, k, jg, ig),
-                qi(e, k, jg, ig), qir(e, k, jg, ig), bir(e, k, jg, ig), ni(e, k, jg, ig),
-                static_cast<Real>(T_old)));
+            const double dbz_mod = static_cast<double>(
+                has_2cat
+                    ? ensemble::compute_p3_reflectivity_dbz(
+                          rhob(k, jg, ig), qr(e, k, jg, ig), nr(e, k, jg, ig),
+                          qi(e, k, jg, ig), qir(e, k, jg, ig), bir(e, k, jg, ig), ni(e, k, jg, ig),
+                          static_cast<Real>(qi2(e, k, jg, ig)), static_cast<Real>(qir2(e, k, jg, ig)),
+                          static_cast<Real>(bir2(e, k, jg, ig)), static_cast<Real>(ni2(e, k, jg, ig)),
+                          static_cast<Real>(T_old))
+                    : ensemble::compute_p3_reflectivity_dbz(
+                          rhob(k, jg, ig), qr(e, k, jg, ig), nr(e, k, jg, ig),
+                          qi(e, k, jg, ig), qir(e, k, jg, ig), bir(e, k, jg, ig), ni(e, k, jg, ig),
+                          static_cast<Real>(T_old)));
             const double f_innov = Kokkos::max(
                 0.0, Kokkos::min(1.0, (static_cast<double>(dbz) - Kokkos::max(min_dbz_d, dbz_mod)) / dbz_span_d));
             if (f_innov <= 0.0) return;
@@ -7660,6 +7681,8 @@ bool save_restart_netcdf(const std::string& path, const Grid& grid, const State&
 
     int vu = -1, vv = -1, vw = -1, vth = -1, vpi = -1, vqv = -1, vqc = -1, vnc = -1;
     int vqr = -1, vnr = -1, vqi = -1, vqir = -1, vbir = -1, vni = -1, vtke = -1, vpr = -1, vpic = -1;
+    int vqi2 = -1, vqir2 = -1, vbir2 = -1, vni2 = -1;
+    const bool save_2cat = state.has_p3_2cat();
     int vtsoil = -1, vqsoil = -1, vswe = -1, vtice = -1, vtskin = -1, vustar = -1;
     int vswd = -1, vswn = -1, vlwd = -1, vlwn = -1;
     int vt2m = -1, vq2m = -1, vu10m = -1, vv10m = -1, vpblh = -1;
@@ -7682,6 +7705,12 @@ bool save_restart_netcdf(const std::string& path, const Grid& grid, const State&
     chk(nc_def_var(ncid, "qir", NC_FLOAT, 4, ds, &vqir));
     chk(nc_def_var(ncid, "bir", NC_FLOAT, 4, ds, &vbir));
     chk(nc_def_var(ncid, "ni", NC_FLOAT, 4, ds, &vni));
+    if (save_2cat) {
+        chk(nc_def_var(ncid, "qi2", NC_FLOAT, 4, ds, &vqi2));
+        chk(nc_def_var(ncid, "qir2", NC_FLOAT, 4, ds, &vqir2));
+        chk(nc_def_var(ncid, "bir2", NC_FLOAT, 4, ds, &vbir2));
+        chk(nc_def_var(ncid, "ni2", NC_FLOAT, 4, ds, &vni2));
+    }
     chk(nc_def_var(ncid, "tke", NC_FLOAT, 4, ds, &vtke));
     chk(nc_def_var(ncid, "precip_rain", NC_FLOAT, 3, d3, &vpr));
     chk(nc_def_var(ncid, "precip_ice", NC_FLOAT, 3, d3, &vpic));
@@ -7717,9 +7746,38 @@ bool save_restart_netcdf(const std::string& path, const Grid& grid, const State&
     using RestartHostSpace = HostMemSpace;
 #endif
     using RestartSlice3H = Kokkos::View<Real***, Kokkos::LayoutRight, RestartHostSpace>;
+    using RestartStorSlice3H = Kokkos::View<StorageReal***, Kokkos::LayoutRight, RestartHostSpace>;
     RestartSlice3H h_slice4;
+    RestartStorSlice3H h_slice4_stor;
     RestartSlice3H h_slice3;
     std::vector<float> f32_buf;
+
+    auto put_v4_stor = [&](int vid, const View4D<StorageReal>& v) {
+        if (!ok) return;
+        const int d0 = v.extent_int(0);
+        const int d1 = v.extent_int(1);
+        const int d2 = v.extent_int(2);
+        const int d3 = v.extent_int(3);
+        const size_t slice_n = static_cast<size_t>(d1) * static_cast<size_t>(d2) * static_cast<size_t>(d3);
+        if (h_slice4_stor.extent_int(0) != d1 || h_slice4_stor.extent_int(1) != d2 ||
+            h_slice4_stor.extent_int(2) != d3) {
+            h_slice4_stor = RestartStorSlice3H(Kokkos::view_alloc(Kokkos::WithoutInitializing, "restart.h_slice4s"),
+                                               d1, d2, d3);
+        }
+        for (int e = 0; e < d0 && ok; ++e) {
+            auto d_sub = Kokkos::subview(v, e, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
+            Kokkos::deep_copy(h_slice4_stor, d_sub);
+            if (f32_buf.size() < slice_n) f32_buf.resize(slice_n);
+            size_t idx = 0;
+            for (int b = 0; b < d1; ++b)
+                for (int c = 0; c < d2; ++c)
+                    for (int d = 0; d < d3; ++d)
+                        f32_buf[idx++] = static_cast<float>(h_slice4_stor(b, c, d));
+            size_t start[4] = {static_cast<size_t>(e), 0, 0, 0};
+            size_t count[4] = {1, static_cast<size_t>(d1), static_cast<size_t>(d2), static_cast<size_t>(d3)};
+            chk(nc_put_vara_float(ncid, vid, start, count, f32_buf.data()));
+        }
+    };
 
     // Stream 4D views member-by-member (1/ne peak host RAM) with pinned DMA + direct float32 fast path
     auto put_v4 = [&](int vid, const View4D<Real>& v) {
@@ -7804,6 +7862,12 @@ bool save_restart_netcdf(const std::string& path, const Grid& grid, const State&
     put_v4(vqv, state.qv);   put_v4(vqc, state.qc);   put_v4(vnc, state.nc);   put_v4(vqr, state.qr);
     put_v4(vnr, state.nr);   put_v4(vqi, state.qi);   put_v4(vqir, state.qir);
     put_v4(vbir, state.bir); put_v4(vni, state.ni);   put_v4(vtke, state.tke);
+    if (save_2cat) {
+        put_v4_stor(vqi2, state.qi2);
+        put_v4_stor(vqir2, state.qir2);
+        put_v4_stor(vbir2, state.bir2);
+        put_v4_stor(vni2, state.ni2);
+    }
     put_v3(vpr, state.precip_rain); put_v3(vpic, state.precip_ice);
     put_v4(vtsoil, state.sfc.t_soil); put_v4(vqsoil, state.sfc.q_soil);
     put_v3(vswe, state.sfc.snow_swe); put_v3(vtice, state.sfc.t_ice);
@@ -7977,6 +8041,54 @@ bool load_restart_netcdf(const std::string& path, const Grid& grid, State& state
         // Optional 2-moment cloud droplet number & prognostic surface/soil/snow state (backward compatible)
         if (!get_v4("nc", state.nc)) {
             Kokkos::deep_copy(state.nc, Real(0.0));
+        }
+        if (state.has_p3_2cat()) {
+            using RestartStorSlice3H = Kokkos::View<StorageReal***, Kokkos::LayoutRight, RestartHostSpace>;
+            RestartStorSlice3H h_slice4_stor;
+            auto get_v4_stor = [&](const char* name, View4D<StorageReal>& v) -> bool {
+                int varid = -1;
+                if (nc_inq_varid(ncid, name, &varid) != NC_NOERR) return false;
+                int ndims = 0;
+                if (nc_inq_varndims(ncid, varid, &ndims) != NC_NOERR || ndims != 4) return false;
+                int dimids[4] = {-1, -1, -1, -1};
+                if (nc_inq_vardimid(ncid, varid, dimids) != NC_NOERR) return false;
+                const int d0 = v.extent_int(0);
+                const int d1 = v.extent_int(1);
+                const int d2 = v.extent_int(2);
+                const int d3 = v.extent_int(3);
+                const size_t exp_dims[4] = {
+                    static_cast<size_t>(d0), static_cast<size_t>(d1),
+                    static_cast<size_t>(d2), static_cast<size_t>(d3)
+                };
+                for (int ax = 0; ax < 4; ++ax) {
+                    size_t len = 0;
+                    if (nc_inq_dimlen(ncid, dimids[ax], &len) != NC_NOERR || len != exp_dims[ax]) return false;
+                }
+                const size_t slice_n = exp_dims[1] * exp_dims[2] * exp_dims[3];
+                if (h_slice4_stor.extent_int(0) != d1 || h_slice4_stor.extent_int(1) != d2 ||
+                    h_slice4_stor.extent_int(2) != d3) {
+                    h_slice4_stor = RestartStorSlice3H(Kokkos::view_alloc(Kokkos::WithoutInitializing, "restart.load_h4s"),
+                                                       d1, d2, d3);
+                }
+                if (f32_buf.size() < slice_n) f32_buf.resize(slice_n);
+                for (int e = 0; e < d0; ++e) {
+                    size_t start[4] = {static_cast<size_t>(e), 0, 0, 0};
+                    size_t count[4] = {1, exp_dims[1], exp_dims[2], exp_dims[3]};
+                    if (nc_get_vara_float(ncid, varid, start, count, f32_buf.data()) != NC_NOERR) return false;
+                    size_t idx = 0;
+                    for (int b = 0; b < d1; ++b)
+                        for (int c = 0; c < d2; ++c)
+                            for (int d = 0; d < d3; ++d)
+                                h_slice4_stor(b, c, d) = StorageReal(f32_buf[idx++]);
+                    auto d_sub = Kokkos::subview(v, e, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
+                    Kokkos::deep_copy(d_sub, h_slice4_stor);
+                }
+                return true;
+            };
+            if (!get_v4_stor("qi2", state.qi2))   Kokkos::deep_copy(state.qi2,  StorageReal(0.0f));
+            if (!get_v4_stor("qir2", state.qir2)) Kokkos::deep_copy(state.qir2, StorageReal(0.0f));
+            if (!get_v4_stor("bir2", state.bir2)) Kokkos::deep_copy(state.bir2, StorageReal(0.0f));
+            if (!get_v4_stor("ni2", state.ni2))   Kokkos::deep_copy(state.ni2,  StorageReal(0.0f));
         }
         (void)get_v4("t_soil", state.sfc.t_soil);
         (void)get_v4("q_soil", state.sfc.q_soil);

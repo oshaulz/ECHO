@@ -3256,6 +3256,353 @@ void test_phase_b2_ogwd_blocking_and_rotational_symmetry() {
     }
 }
 
+// ============================================================================
+// 17. Phase C1a: Stage-B 2-Category P3 Ice Core (HRDPS/GEM5-P3 Gold Standard)
+// ============================================================================
+void test_phase_c1_p3_2cat_ice_invariants() {
+    std::cout << "\n[Test 17] Phase C1a: Stage-B 2-Category P3 Ice Core & Rain Infiltration\n";
+
+    // Local 2-cat column accessor for unit proofs
+    struct ColP3TwoCat {
+        int nz;
+        std::vector<echo::Real> v_thp, v_pip, v_w, v_qv, v_qc, v_nc, v_qr, v_nr;
+        std::vector<echo::Real> v_qi, v_qir, v_bir, v_ni;
+        std::vector<echo::Real> v_qi2, v_qir2, v_bir2, v_ni2;
+        std::vector<echo::Real> v_thb, v_pib, v_rhob, v_dz;
+        echo::Real pr_rain = echo::Real(0.0), pr_ice = echo::Real(0.0);
+
+        explicit ColP3TwoCat(int n)
+            : nz(n), v_thp(n, 0), v_pip(n, 0), v_w(n + 1, 0),
+              v_qv(n, 0), v_qc(n, 0), v_nc(n, 0), v_qr(n, 0), v_nr(n, 0),
+              v_qi(n, 0), v_qir(n, 0), v_bir(n, 0), v_ni(n, 0),
+              v_qi2(n, 0), v_qir2(n, 0), v_bir2(n, 0), v_ni2(n, 0),
+              v_thb(n, 280), v_pib(n, 1), v_rhob(n, 1), v_dz(n, 400) {}
+
+        ECHO_INLINE echo::Real& thp(int k) { return v_thp[k]; }
+        ECHO_INLINE echo::Real  pip(int k) const { return v_pip[k]; }
+        ECHO_INLINE echo::Real  w_half(int k) const { return v_w[k]; }
+        ECHO_INLINE echo::Real& qv(int k)  { return v_qv[k]; }
+        ECHO_INLINE echo::Real& qc(int k)  { return v_qc[k]; }
+        ECHO_INLINE echo::Real& nc(int k)  { return v_nc[k]; }
+        ECHO_INLINE echo::Real& qr(int k)  { return v_qr[k]; }
+        ECHO_INLINE echo::Real& nr(int k)  { return v_nr[k]; }
+        ECHO_INLINE echo::Real& qi(int k)  { return v_qi[k]; }
+        ECHO_INLINE echo::Real& qir(int k) { return v_qir[k]; }
+        ECHO_INLINE echo::Real& bir(int k) { return v_bir[k]; }
+        ECHO_INLINE echo::Real& ni(int k)  { return v_ni[k]; }
+        ECHO_INLINE echo::Real get_qi2(int k)  const { return v_qi2[k]; }
+        ECHO_INLINE echo::Real get_qir2(int k) const { return v_qir2[k]; }
+        ECHO_INLINE echo::Real get_bir2(int k) const { return v_bir2[k]; }
+        ECHO_INLINE echo::Real get_ni2(int k)  const { return v_ni2[k]; }
+        ECHO_INLINE void set_ice2(int k, echo::Real a, echo::Real b, echo::Real c, echo::Real d) {
+            v_qi2[k] = a; v_qir2[k] = b; v_bir2[k] = c; v_ni2[k] = d;
+        }
+        ECHO_INLINE echo::Real th_bar(int k) const  { return v_thb[k]; }
+        ECHO_INLINE echo::Real pi_bar(int k) const  { return v_pib[k]; }
+        ECHO_INLINE echo::Real rho_bar(int k) const { return v_rhob[k]; }
+        ECHO_INLINE echo::Real dz_s(int k) const    { return v_dz[k]; }
+        ECHO_INLINE echo::Real land_frac() const { return echo::Real(1.0); }
+        ECHO_INLINE void add_precip_rain(echo::Real d) { pr_rain += d; }
+        ECHO_INLINE void add_precip_ice(echo::Real d)  { pr_ice  += d; }
+    };
+
+    // 17.1 OFF-mode 0 B VRAM, 0-ULP bit-identity, and p3.cpp surface rain infiltration
+    {
+        echo::GridConfig gcfg;
+        gcfg.nx = 4; gcfg.ny = 4; gcfg.nz = 12; gcfg.dx = 2000.0; gcfg.dy = 2000.0; gcfg.z_top = 6000.0;
+        echo::Grid g(gcfg);
+        echo::ReferenceState ref(g);
+        ref.init_constant_N(g, 288.0, 0.01);
+
+        echo::ModelConfig mc_off;
+        mc_off.enable_microphysics = true;
+        mc_off.enable_p3_ice       = true;
+        mc_off.enable_p3_2cat_ice  = false;
+        mc_off.enable_surface      = true;
+
+        echo::State s_base(gcfg);
+        echo::State s_off(gcfg, mc_off);
+        const bool zero_vram_off = (!s_off.has_p3_2cat() && s_off.qi2.size() == 0 &&
+                                    s_off.memory_mb() == s_base.memory_mb());
+
+        // Seed rain over two columns: (j=ng, i=ng) warm snow-free land vs (j=ng, i=ng+1) snowy land
+        const int ng = gcfg.ng;
+        auto h_qr  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_off.qr);
+        auto h_nr  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_off.nr);
+        auto h_qv  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_off.qv);
+        auto h_swe = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_off.sfc.snow_swe);
+        auto h_ts  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_off.sfc.t_soil);
+        auto h_qs  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_off.sfc.q_soil);
+        for (int k = 0; k < 4; ++k) {
+            h_qr(0, k, ng, ng)     = echo::Real(3.0e-3); h_nr(0, k, ng, ng)     = echo::Real(1.0e4);
+            h_qr(0, k, ng, ng + 1) = echo::Real(3.0e-3); h_nr(0, k, ng, ng + 1) = echo::Real(1.0e4);
+            h_qv(0, k, ng, ng)     = echo::Real(0.012);
+            h_qv(0, k, ng, ng + 1) = echo::Real(0.012);
+        }
+        h_swe(0, ng, ng)     = echo::Real(0.0);
+        h_swe(0, ng, ng + 1) = echo::Real(30.0);  // Snow-covered -> must NOT infiltrate rain
+        h_ts(0, 0, ng, ng)   = echo::Real(288.0);
+        h_qs(0, 0, ng, ng)   = echo::Real(0.25);
+        h_qs(0, 0, ng, ng + 1) = echo::Real(0.25);
+        Kokkos::deep_copy(s_off.qr, h_qr);
+        Kokkos::deep_copy(s_off.nr, h_nr);
+        Kokkos::deep_copy(s_off.qv, h_qv);
+        Kokkos::deep_copy(s_off.sfc.snow_swe, h_swe);
+        Kokkos::deep_copy(s_off.sfc.t_soil, h_ts);
+        Kokkos::deep_copy(s_off.sfc.q_soil, h_qs);
+
+        echo::microphysics::step_p3(g, ref, mc_off, s_off, 60.0);
+        auto h_qs1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_off.sfc.q_soil);
+        auto h_pr1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_off.precip_rain);
+        const bool rain_infil_ok = (h_pr1(0, ng, ng) > echo::Real(0.05) &&
+                                    h_qs1(0, 0, ng, ng) > echo::Real(0.25) &&
+                                    h_qs1(0, 0, ng, ng) <= echo::Real(0.485) &&
+                                    h_qs1(0, 0, ng, ng + 1) == echo::Real(0.25));
+
+        // Direct 0-ULP bit-identity between step_p3_column (default) and step_p3_column<false>
+        ColP3TwoCat c1(8), c2(8);
+        for (int k = 0; k < 8; ++k) {
+            c1.v_thb[k] = c2.v_thb[k] = echo::Real(265.0 + 2.0 * k);
+            c1.v_pib[k] = c2.v_pib[k] = echo::Real(0.95 - 0.04 * k);
+            c1.v_rhob[k] = c2.v_rhob[k] = echo::Real(1.0 - 0.07 * k);
+            c1.v_qv[k] = c2.v_qv[k] = echo::Real(0.003);
+            c1.v_qc[k] = c2.v_qc[k] = echo::Real(0.001);
+            c1.v_nc[k] = c2.v_nc[k] = echo::Real(1.0e8);
+            c1.v_qi[k] = c2.v_qi[k] = echo::Real(0.0015);
+            c1.v_qir[k] = c2.v_qir[k] = echo::Real(0.0010);
+            c1.v_bir[k] = c2.v_bir[k] = echo::Real(0.0010 / 450.0);
+            c1.v_ni[k] = c2.v_ni[k] = echo::Real(5.0e3);
+        }
+        echo::microphysics::step_p3_column(c1, 8, 60.0, true, echo::Real(1.0e8), 2);
+        echo::microphysics::step_p3_column<false>(c2, 8, 60.0, true, echo::Real(1.0e8), 2);
+        double off_diff = std::abs(static_cast<double>(c1.pr_ice - c2.pr_ice)) +
+                          std::abs(static_cast<double>(c1.pr_rain - c2.pr_rain));
+        for (int k = 0; k < 8; ++k) {
+            off_diff += std::abs(static_cast<double>(c1.v_qi[k] - c2.v_qi[k])) +
+                        std::abs(static_cast<double>(c1.v_ni[k] - c2.v_ni[k])) +
+                        std::abs(static_cast<double>(c1.v_thp[k] - c2.v_thp[k]));
+        }
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  [17.1] OFF VRAM=" << (s_off.qi2.size() * sizeof(echo::StorageReal))
+                  << " B, 0-ULP diff=" << off_diff
+                  << ", rain_infil q_soil0=" << std::fixed << std::setprecision(4)
+                  << h_qs1(0, 0, ng, ng) << " (snow=" << h_qs1(0, 0, ng, ng + 1) << ")\n";
+        check(zero_vram_off && !s_off.has_p3_2cat() && off_diff == 0.0 && rain_infil_ok,
+              "Phase C1a (17.1): OFF mode allocates 0 B VRAM, 0-ULP bit-identical, & rain infiltrates snow-free unfrozen q_soil(0)");
+    }
+
+    // 17.2 Bimodal coexistence (0.3 mm Cat-1 cirrus + 8 mm Cat-2 hail: distinct fall speeds, zero ni2 dilution, C1-TRAP-1)
+    {
+        constexpr int NZ = 16;
+        ColP3TwoCat col(NZ);
+        const double pi_c = echo::phys::pi_num;
+        for (int k = 0; k < NZ; ++k) {
+            col.v_dz[k]   = echo::Real(300.0);
+            col.v_pib[k]  = echo::Real(0.85);
+            col.v_thb[k]  = echo::Real(258.0 / 0.85);  // T = 258 K (-15 C)
+            col.v_rhob[k] = echo::Real(0.80);
+            const echo::Real p_tot = echo::microphysics::fast_p_from_pi(col.v_pib[k], static_cast<echo::Real>(echo::phys::p0));
+            col.v_qv[k]   = echo::microphysics::qsat_from_es(echo::microphysics::p3_esat_ice(echo::Real(258.0)), p_tot);
+        }
+        const int k0 = 12;
+        // Cat 1: 0.3 mm unrimed anvil cirrus (ni1 ~ 2.12e5 kg^-1)
+        const double qi1_0 = 3.0e-4;
+        const double ni1_0 = qi1_0 / ((pi_c / 6.0) * 100.0 * std::pow(3.0e-4, 3));
+        // Cat 2: 8.0 mm dense hail (rho_r = 850 kg/m^3, ni2 ~ 13.17 kg^-1)
+        const double qi2_0 = 3.0e-3;
+        const double ni2_0 = qi2_0 / ((pi_c / 6.0) * 850.0 * std::pow(8.0e-3, 3));
+        col.v_qi[k0]   = static_cast<echo::Real>(qi1_0);
+        col.v_ni[k0]   = static_cast<echo::Real>(ni1_0);
+        col.v_qi2[k0]  = static_cast<echo::Real>(qi2_0);
+        col.v_qir2[k0] = static_cast<echo::Real>(qi2_0);
+        col.v_bir2[k0] = static_cast<echo::Real>(qi2_0 / 850.0);
+        col.v_ni2[k0]  = static_cast<echo::Real>(ni2_0);
+
+        echo::microphysics::step_p3_column<true>(col, NZ, 60.0, true, echo::Real(1.0e8), 1);
+
+        double z_sum1 = 0.0, m_sum1 = 0.0, z_sum2 = 0.0, m_sum2 = 0.0;
+        double max_vt2 = 0.0, max_vt1 = 0.0, max_d2 = 0.0;
+        for (int k = 0; k < NZ; ++k) {
+            const double zk = (k + 0.5) * 300.0;
+            if (col.v_qi[k] > echo::Real(1.0e-9)) {
+                auto ip1 = echo::microphysics::compute_p3_ice_props(col.v_qi[k], col.v_qir[k], col.v_bir[k], col.v_ni[k], col.v_rhob[k]);
+                max_vt1 = std::max(max_vt1, static_cast<double>(ip1.vt_mass));
+                z_sum1 += zk * col.v_qi[k]; m_sum1 += col.v_qi[k];
+            }
+            if (col.v_qi2[k] > echo::Real(1.0e-9)) {
+                auto ip2 = echo::microphysics::compute_p3_ice_props(col.v_qi2[k], col.v_qir2[k], col.v_bir2[k], col.v_ni2[k], col.v_rhob[k]);
+                max_vt2 = std::max(max_vt2, static_cast<double>(ip2.vt_mass));
+                max_d2  = std::max(max_d2,  static_cast<double>(ip2.d_mean));
+                z_sum2 += zk * col.v_qi2[k]; m_sum2 += col.v_qi2[k];
+            }
+        }
+        const double zc1 = (m_sum1 > 0.0) ? (z_sum1 / m_sum1) : 0.0;
+        const double zc2 = (m_sum2 > 0.0) ? (z_sum2 / m_sum2) : 0.0;
+
+        // C1-TRAP-1 check: 1.6 mm rimed snow in Cat 1 (< 0.35 * 8 mm) must NOT promote into 8 mm Cat-2 hail core!
+        echo::Real t_qi1 = echo::Real(5.0e-4), t_qir1 = echo::Real(4.2e-4), t_bir1 = echo::Real(4.2e-4 / 450.0);
+        echo::Real t_ni1 = static_cast<echo::Real>(5.0e-4 / ((pi_c / 6.0) * 394.0 * std::pow(1.6e-3, 3)));
+        echo::Real t_qi2 = static_cast<echo::Real>(qi2_0), t_qir2 = static_cast<echo::Real>(qi2_0);
+        echo::Real t_bir2 = static_cast<echo::Real>(qi2_0 / 850.0), t_ni2 = static_cast<echo::Real>(ni2_0);
+        const echo::Real ni2_before_trap1 = t_ni2;
+        echo::microphysics::p3_ice_intercategory_transfers(
+            echo::Real(260.0), echo::Real(0.85), echo::Real(60.0),
+            t_qi1, t_qir1, t_bir1, t_ni1, t_qi2, t_qir2, t_bir2, t_ni2);
+        const bool trap1_ok = (t_ni2 == ni2_before_trap1);
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [17.2] Bimodal: vt1=" << max_vt1 << " m/s (zc1=" << zc1 << " m) vs vt2=" << max_vt2
+                  << " m/s, d2=" << (max_d2 * 1e3) << " mm (zc2=" << zc2 << " m), C1-TRAP-1 ni2_unchanged=" << trap1_ok << "\n";
+        check(max_vt2 > 10.0 && max_d2 >= 6.5e-3 && max_vt1 < 2.5 && zc2 < zc1 - 200.0 && trap1_ok,
+              "Phase C1a (17.2): Bimodal anvil cirrus + 8 mm hail coexist with distinct fall speeds, zero dilution & C1-TRAP-1");
+    }
+
+    // 17.3 Exact total water & First-Law moist enthalpy conservation (< 1e-6) across Cat-1 + Cat-2
+    {
+        // (a) Multi-level column water mass conservation across melting, riming, transfers & sedimentation
+        constexpr int NZ = 14;
+        ColP3TwoCat col(NZ);
+        double w_before = 0.0;
+        for (int k = 0; k < NZ; ++k) {
+            col.v_dz[k]   = echo::Real(350.0);
+            col.v_pib[k]  = echo::Real(0.98 - 0.025 * k);
+            const double tk = 282.0 - 2.6 * k;  // Spans +9 C (k=0) through -25 C (k=13)
+            col.v_thb[k]  = static_cast<echo::Real>(tk / col.v_pib[k]);
+            col.v_rhob[k] = static_cast<echo::Real>(1.15 * std::exp(-k * 350.0 / 8500.0));
+            col.v_qv[k]   = echo::Real(0.006 * std::exp(-k * 0.12));
+            if (k >= 3 && k <= 9) {
+                col.v_qc[k]   = echo::Real(1.2e-3); col.v_nc[k] = echo::Real(1.5e8);
+                col.v_qi[k]   = echo::Real(8.0e-4); col.v_qir[k] = echo::Real(2.0e-4);
+                col.v_bir[k]  = echo::Real(2.0e-4 / 350.0); col.v_ni[k] = echo::Real(1.2e4);
+                col.v_qi2[k]  = echo::Real(2.0e-3); col.v_qir2[k] = echo::Real(1.8e-3);
+                col.v_bir2[k] = echo::Real(1.8e-3 / 750.0); col.v_ni2[k] = echo::Real(150.0);
+            }
+            const double mk = static_cast<double>(col.v_rhob[k]) * static_cast<double>(col.v_dz[k]);
+            w_before += mk * (double(col.v_qv[k]) + double(col.v_qc[k]) + double(col.v_qr[k]) +
+                              double(col.v_qi[k]) + double(col.v_qi2[k]));
+        }
+        echo::microphysics::step_p3_column<true>(col, NZ, 60.0, true, echo::Real(1.0e8), 2);
+        double w_after = static_cast<double>(col.pr_rain) + static_cast<double>(col.pr_ice);
+        for (int k = 0; k < NZ; ++k) {
+            const double mk = static_cast<double>(col.v_rhob[k]) * static_cast<double>(col.v_dz[k]);
+            w_after += mk * (double(col.v_qv[k]) + double(col.v_qc[k]) + double(col.v_qr[k]) +
+                             double(col.v_qi[k]) + double(col.v_qi2[k]));
+        }
+        const double rel_water_err = std::abs(w_after - w_before) / std::max(1.0e-12, w_before);
+
+        // (b) Closed-cell First-Law moist enthalpy conservation across simultaneous Cat-1 + Cat-2 melting
+        echo::Real T = echo::Real(279.0), pi_tot = echo::Real(0.95);
+        echo::Real th_tot = T / pi_tot;
+        const echo::Real p_tot = echo::microphysics::fast_p_from_pi(pi_tot, static_cast<echo::Real>(echo::phys::p0));
+        echo::Real qv = echo::Real(0.004), qr = echo::Real(5.0e-4), nr = echo::Real(5.0e3);
+        echo::Real qi1 = echo::Real(1.2e-3), qir1 = echo::Real(3.0e-4), bir1 = echo::Real(3.0e-4 / 300.0), ni1 = echo::Real(1.0e4);
+        echo::Real qi2 = echo::Real(2.0e-3), qir2 = echo::Real(2.0e-3), bir2 = echo::Real(2.0e-3 / 800.0), ni2 = echo::Real(100.0);
+        const double qt0 = double(qv) + double(qr) + double(qi1) + double(qi2);
+        const double h0  = echo::phys::cp * double(T) + echo::phys::Lv * double(qv) - echo::phys::Lf * (double(qi1) + double(qi2));
+        echo::microphysics::p3_ice_melt_wetbulb<true>(T, th_tot, pi_tot, p_tot, echo::Real(1.1), echo::Real(60.0),
+                                                      qv, qr, nr, qi2, qir2, bir2, ni2);
+        echo::microphysics::p3_ice_melt_wetbulb<false>(T, th_tot, pi_tot, p_tot, echo::Real(1.1), echo::Real(60.0),
+                                                       qv, qr, nr, qi1, qir1, bir1, ni1);
+        const double qt1 = double(qv) + double(qr) + double(qi1) + double(qi2);
+        const double h1  = echo::phys::cp * double(T) + echo::phys::Lv * double(qv) - echo::phys::Lf * (double(qi1) + double(qi2));
+        const double rel_h_err = std::abs(h1 - h0) / std::abs(h0);
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  [17.3] Conservation: col_water_rel_err=" << rel_water_err
+                  << ", melt_dqt=" << std::abs(qt1 - qt0) << ", melt_rel_dh=" << rel_h_err << "\n";
+        check(rel_water_err < 1.0e-6 && std::abs(qt1 - qt0) < 1.0e-6 && rel_h_err < 1.0e-6,
+              "Phase C1a (17.3): 2-cat total water & First-Law moist enthalpy conserved (<1e-6)");
+    }
+
+    // 17.4 Hallett-Mossop C1-TRAP-2 invariant (qir2 <= qi2, bir2 bounds, splinters seed empty Cat 1)
+    {
+        echo::Real T = echo::Real(267.15), pi_tot = echo::Real(0.90);
+        echo::Real th_tot = T / pi_tot;
+        const echo::Real p_tot = echo::microphysics::fast_p_from_pi(pi_tot, static_cast<echo::Real>(echo::phys::p0));
+        echo::Real qv = echo::microphysics::qsat_from_es(echo::microphysics::p3_esat_ice(T), p_tot);
+        echo::Real qc = echo::Real(2.5e-3), nc = echo::Real(1.0e8), qr = echo::Real(0.0), nr = echo::Real(0.0);
+        echo::Real qi1 = echo::Real(0.0), ni1 = echo::Real(0.0);
+        echo::Real qi2 = echo::Real(2.0e-3), qir2 = echo::Real(2.0e-3);  // fr2 == 1.0 exact boundary!
+        echo::Real bir2 = echo::Real(2.0e-3 / 600.0), ni2 = echo::Real(300.0);
+        const double m0 = double(qv) + double(qc) + double(qr) + double(qi1) + double(qi2);
+
+        echo::microphysics::p3_ice_subzero_step<true, true>(
+            T, th_tot, pi_tot, p_tot, echo::Real(0.95), echo::Real(30.0),
+            qv, qc, nc, qr, nr, qi2, qir2, bir2, ni2, qi1, ni1);
+
+        const double m1 = double(qv) + double(qc) + double(qr) + double(qi1) + double(qi2);
+        const bool hm_ok = (qi1 > echo::Real(1.0e-12) && ni1 > echo::Real(100.0) &&
+                            qir2 <= qi2 + echo::Real(1.0e-12) &&
+                            bir2 >= qir2 / echo::Real(900.0) - echo::Real(1.0e-12) &&
+                            bir2 <= qir2 / echo::Real(50.0) + echo::Real(1.0e-12) &&
+                            std::abs(m1 - m0) < 1.0e-6);
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  [17.4] HM C1-TRAP-2: qi1=" << qi1 << ", ni1=" << ni1
+                  << ", qir2/qi2=" << std::fixed << std::setprecision(4) << (qir2 / qi2)
+                  << ", dmass=" << std::scientific << std::abs(m1 - m0) << "\n";
+        check(hm_ok,
+              "Phase C1a (17.4): Hallett-Mossop C1-TRAP-2 seeds Cat 1 cleanly while keeping qir2<=qi2, bir2 bounds & exact mass");
+    }
+
+    // 17.5 C1-TRAP-3: Pure Cat-2 falling hail shaft in dry sub-cloud air is NEVER skipped by step_p3!
+    {
+        echo::GridConfig gcfg;
+        gcfg.nx = 4; gcfg.ny = 4; gcfg.nz = 12; gcfg.dx = 2000.0; gcfg.dy = 2000.0; gcfg.z_top = 6000.0;
+        echo::Grid g(gcfg);
+        echo::ReferenceState ref(g);
+        ref.init_constant_N(g, 286.0, 0.01);
+
+        echo::ModelConfig mc_2c;
+        mc_2c.enable_microphysics = true;
+        mc_2c.enable_p3_ice       = true;
+        mc_2c.enable_p3_2cat_ice  = true;
+        mc_2c.enable_surface      = false;
+
+        echo::State st(gcfg, mc_2c);
+        check(st.has_p3_2cat() && st.qi2.size() == st.qi.size(),
+              "Phase C1a (17.5a): enable_p3_2cat_ice allocates all 4 Cat-2 fields cleanly");
+
+        const int ng = gcfg.ng;
+        Kokkos::deep_copy(st.qv, echo::Real(0.002));  // Strictly subsaturated dry sub-cloud air
+        auto h_qi2  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qi2);
+        auto h_qir2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qir2);
+        auto h_bir2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.bir2);
+        auto h_ni2  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.ni2);
+        // Seed ONLY Cat-2 hail at k=3 (z ~ 1.75 km, T > 273.15 K), qc = qr = qi1 = 0 everywhere!
+        h_qi2(0, 3, ng + 1, ng + 1)  = echo::StorageReal(3.0e-3f);
+        h_qir2(0, 3, ng + 1, ng + 1) = echo::StorageReal(3.0e-3f);
+        h_bir2(0, 3, ng + 1, ng + 1) = echo::StorageReal(3.0e-3f / 850.0f);
+        h_ni2(0, 3, ng + 1, ng + 1)  = echo::StorageReal(25.0f);
+        Kokkos::deep_copy(st.qi2, h_qi2);
+        Kokkos::deep_copy(st.qir2, h_qir2);
+        Kokkos::deep_copy(st.bir2, h_bir2);
+        Kokkos::deep_copy(st.ni2, h_ni2);
+
+        for (int s = 0; s < 3; ++s) {
+            echo::microphysics::step_p3(g, ref, mc_2c, st, 60.0);
+        }
+        auto h_qi2_f = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qi2);
+        auto h_qr_f  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qr);
+        auto h_pi_f  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.precip_ice);
+        auto h_pr_f  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.precip_rain);
+        const float qi2_k3 = static_cast<float>(h_qi2_f(0, 3, ng + 1, ng + 1));
+        const float qi2_lo = static_cast<float>(h_qi2_f(0, 0, ng + 1, ng + 1)) +
+                             static_cast<float>(h_qi2_f(0, 1, ng + 1, ng + 1)) +
+                             static_cast<float>(h_qi2_f(0, 2, ng + 1, ng + 1));
+        const float pr_tot = static_cast<float>(h_pi_f(0, ng + 1, ng + 1)) +
+                             static_cast<float>(h_pr_f(0, ng + 1, ng + 1));
+        const float qr_sum = static_cast<float>(h_qr_f(0, 0, ng + 1, ng + 1)) +
+                             static_cast<float>(h_qr_f(0, 1, ng + 1, ng + 1)) +
+                             static_cast<float>(h_qr_f(0, 2, ng + 1, ng + 1)) +
+                             static_cast<float>(h_qr_f(0, 3, ng + 1, ng + 1));
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  [17.5] Pure Cat-2 hail shaft in dry air: qi2(k=3)=" << qi2_k3
+                  << " (<3e-3), qi2(k<3)=" << qi2_lo << ", qr_melt=" << qr_sum
+                  << ", sfc_precip=" << pr_tot << " mm\n";
+        check(qi2_k3 < 2.5e-3f && (qi2_lo > 1.0e-5f || pr_tot > 0.01f) && pr_tot > 0.01f,
+              "Phase C1a (17.5b): C1-TRAP-3 pure Cat-2 hail shaft in dry sub-cloud air sediments & melts (never skipped)");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -3280,6 +3627,7 @@ int main(int argc, char* argv[]) {
         test_phase_b2_edmf_moist_shallow_cu();
         test_phase_b2_gvf_usda_soil_and_bucket();
         test_phase_b2_ogwd_blocking_and_rotational_symmetry();
+        test_phase_c1_p3_2cat_ice_invariants();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";
