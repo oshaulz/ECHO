@@ -1,5 +1,6 @@
-# Private notes & LaTeX manuscripts
+# Private notes, docs & LaTeX manuscripts
 notes/
+docs/
 *.tex
 *.aux
 *.bbl

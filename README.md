@@ -92,9 +92,7 @@ For CUDA workstations or Colab:
 bash scripts/build_and_bench_cuda.sh cuda-release
 ```
 
-## Documentation & Layout
-
-See [docs/ECHO_ARCHITECTURE_AND_VALIDATION.md](docs/ECHO_ARCHITECTURE_AND_VALIDATION.md) for the complete dynamical core, column physics, data assimilation, invariant test suite (`73/73`), and H100 verification reference.
+## Layout
 
 | Path | Description |
 | :--- | :--- |
@@ -106,7 +104,6 @@ See [docs/ECHO_ARCHITECTURE_AND_VALIDATION.md](docs/ECHO_ARCHITECTURE_AND_VALIDA
 | `configs/` | Domain `.toml` presets (`hrrr_hrdps_2km`, `great_lakes_2km`, `southern_plains_2km`, `north_america_6km`) |
 | `prep/` | Driver, observation, static geography, verification, and plotting scripts |
 | `tests/` | Unit tests, 73 physics invariants, idealized atmospheric benchmarks, and E2E DA gates |
-| `docs/` | Technical architecture, verification methodology, and audit reports |
 | `scripts/` | CUDA build/benchmark script and Colab notebook |
 
 ## License
