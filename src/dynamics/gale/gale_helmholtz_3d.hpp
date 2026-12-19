@@ -2530,6 +2530,8 @@ public:
                 (void)m2_yf;
                 (void)m2_max_d;
                 (void)has_mg_m2;
+                (void)ny_l;
+                (void)nx_l;
                 const int t_idx   = team.league_rank();
                 const int ml_loc  = t_idx / n_tiles;
                 const int ml      = ml_start + ml_loc;
