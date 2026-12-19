@@ -80,6 +80,17 @@ public:
         halos_valid_      = false;
         qcond_mask_valid_ = false;
     }
+    void reset_ab2_history() {
+        ab2_history_valid_   = false;
+        ab2_prev_dt_         = -1.0;
+        ab2_prev_state_ptr_  = nullptr;
+        ab2_prev_sim_time_s_ = -1.0e30;
+    }
+    bool   ab2_traj_active()   const { return ab2_enabled_; }
+    bool   ab2_history_valid() const { return ab2_history_valid_; }
+    size_t ab2_history_bytes() const {
+        return (u_prev_post_.size() + v_prev_post_.size()) * sizeof(Real);
+    }
 
     // Operational Davies lateral boundary relaxation, large-scale spectral nudging, & cycle-init blending
     void apply_davies_lbc(State& state, double dt);
@@ -107,7 +118,7 @@ public:
     // Public for NVCC extended __host__ __device__ lambda compatibility
     void init_metrics_and_workspace(double dt_init);
     void rebuild_for_dt(double dt_new);
-    void step_member_dynamics(State& state, int e, double dt, bool compute_res = true);
+    void step_member_dynamics(State& state, int e, double dt, bool compute_res = true, double ab2_gamma = 0.0);
     void apply_smagorinsky_and_filter6(State& state, int e, double dt);
     void step_wet_compacted_p3(State& state, double dt);
     void step_qdeim_radiation(State& state, double dt);
@@ -196,6 +207,16 @@ private:
     bool                halos_valid_          = false;
     const void*         last_halo_state_ptr_  = nullptr;
     double              last_halo_sim_time_s_ = -1.0e30;
+
+    // Clean post-physics FP32 previous-step horizontal wind history for 2nd-order AB2 trajectories
+    // (TRAP B1-1: FP32 View4D<Real>, auto-gated by gcfg_.enable_ab2_traj & gcfg_.ab2_max_vram_gib)
+    View4D<Real>        u_prev_post_;         // (ne, nz, ny, nx + 1)
+    View4D<Real>        v_prev_post_;         // (ne, nz, ny + 1, nx)
+    bool                ab2_enabled_          = false;
+    bool                ab2_history_valid_    = false;
+    double              ab2_prev_dt_          = -1.0;
+    const void*         ab2_prev_state_ptr_   = nullptr;
+    double              ab2_prev_sim_time_s_  = -1.0e30;
 
     // Conservative dry air density (n_ens, nz, ny, nx) in FP64 (i-stride-1 matching State) for < 1e-13 conservation
     View4D<double> rho_dry_;

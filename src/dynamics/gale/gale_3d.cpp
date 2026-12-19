@@ -3528,11 +3528,67 @@ void limit_uv_monotone_sparse_dev(int ny, int nx, int nz,
                             m_2d, u_v, v_v, tmp_a, tmp_b, col_flags, col_queue);
 }
 
-// Fused Step 2 coalesced (s_u, s_v) -> (u_a, v_a) staging + CFL violation check
+// Device-safe AB2 horizontal face extrapolation helpers:
+//   u_a = u^n + g_eff * (u^n - u^{n-1})
+// where g_eff = ab2_gamma * min(ab2_col_scale_L, ab2_col_scale_R) uses a VERTICALLY CONSTANT
+// 2D column stability factor ab2_col_scale(j, i) in [0, 1] (zero artificial vertical shear
+// d(g_eff)/dz === 0!) combining:
+//   1. Davies rim smooth taper: max(0, 1 - davies_wt(j, i))
+//   2. Steep-terrain slope taper (0 work on flat cells via fmask): 1 / (1 + (|grad h| / 0.05)^2)
+//   3. Extreme super-inversion Nyquist gravity-wave taper (C^1 Hermite rolloff to 0 over
+//      (N_loc*dt)^2 in [4.0, 8.0], i.e. dtheta/dz in [34, 68] K/km at dt=60 s; identically
+//      1.000 across the entire troposphere & standard stratosphere <= 34 K/km!).
+using Ab2ColScaleView = Kokkos::View<float**, Kokkos::LayoutRight, MemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+
+struct Ab2FaceParams {
+    int e, ny, nx, ng;
+    float gamma_f;
+    bool per_x, per_y, use_ab2;
+};
+
+ECHO_INLINE float eval_ab2_u_face(const View4D<Real>& s_u, const View4D<Real>& u_prev_post,
+                                  const Ab2ColScaleView& col_scale,
+                                  const Ab2FaceParams& p,
+                                  int k, int j, int i_f) {
+    const float u_cur = static_cast<float>(s_u(p.e, k, p.ng + j, p.ng + i_f));
+    if (!p.use_ab2 || (!p.per_x && (i_f == 0 || i_f == p.nx))) return u_cur;
+    const int il = (i_f == 0) ? (p.nx - 1) : (i_f - 1);
+    const int ir = (i_f == p.nx) ? 0 : i_f;
+    const float g_eff = p.gamma_f * Kokkos::fmin(col_scale(j, il), col_scale(j, ir));
+    if (g_eff <= 0.0f) return u_cur;
+    return (1.0f + g_eff) * u_cur - g_eff * static_cast<float>(u_prev_post(p.e, k, j, i_f));
+}
+
+ECHO_INLINE float eval_ab2_v_face(const View4D<Real>& s_v, const View4D<Real>& v_prev_post,
+                                  const Ab2ColScaleView& col_scale,
+                                  const Ab2FaceParams& p,
+                                  int k, int j_f, int i) {
+    const float v_cur = static_cast<float>(s_v(p.e, k, p.ng + j_f, p.ng + i));
+    if (!p.use_ab2 || (!p.per_y && (j_f == 0 || j_f == p.ny))) return v_cur;
+    const int js = (j_f == 0) ? (p.ny - 1) : (j_f - 1);
+    const int jn = (j_f == p.ny) ? 0 : j_f;
+    const float g_eff = p.gamma_f * Kokkos::fmin(col_scale(js, i), col_scale(jn, i));
+    if (g_eff <= 0.0f) return v_cur;
+    return (1.0f + g_eff) * v_cur - g_eff * static_cast<float>(v_prev_post(p.e, k, j_f, i));
+}
+
+// Fused Step 2 coalesced (s_u, s_v) -> (u_a, v_a) staging with optional 2nd-order AB2 horizontal
+// extrapolation (column-uniform Davies, steep-terrain, and super-inversion tapered) + post-AB2 CFL check
 // (32x33 SRAM transpose on GPU layout -> 100% coalesced reads & writes + eliminates check_cfl_view_sparse!)
 int stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
                                      double dx, double dy, double dt,
                                      bool per_x, bool per_y, bool use_msf,
+                                     double ab2_gamma, bool use_dav_rim, int dav_width,
+                                     const View2D<double>& davies_wt,
+                                     const View4D<Real>& u_prev_post,
+                                     const View4D<Real>& v_prev_post,
+                                     const View4D<Real>& s_thp,
+                                     const ReferenceState::RefView& r_thb,
+                                     const HelmZsView& z_s,
+                                     const GaleView2D<float>& h1_2d,
+                                     const GaleView2D<float>& h2_2d,
+                                     const GaleView2D<uint8_t>& fmask,
+                                     const Ab2ColScaleView& col_scale,
                                      const GaleView2D<float>& m_2d,
                                      const View4D<Real>& s_u, const View4D<Real>& s_v,
                                      const GaleView3D<Real>& u_a, const GaleView3D<Real>& v_a,
@@ -3540,6 +3596,67 @@ int stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
     const int n_cols = ny * nx;
     const double dt_inv_dx = dt / dx;
     const double dt_inv_dy = dt / dy;
+    const bool use_ab2 = (ab2_gamma > 0.0) && (u_prev_post.size() > 0) && (v_prev_post.size() > 0);
+    const bool dav_taper = use_ab2 && use_dav_rim && (dav_width > 0) && (davies_wt.size() > 0);
+    const Ab2FaceParams ab2_p{e, ny, nx, ng, static_cast<float>(ab2_gamma), per_x, per_y, use_ab2};
+
+    if (use_ab2) {
+        const float inv_dx_f = static_cast<float>(1.0 / dx);
+        const float inv_dy_f = static_cast<float>(1.0 / dy);
+        const float g_dt2_f  = static_cast<float>(phys::g * dt * dt);
+        Kokkos::parallel_for(
+            "gale3d.ab2_col_scale",
+            make_gale_mixed_policy_2d(ny, nx),
+            KOKKOS_LAMBDA(int j, int i) {
+                float sc = 1.0f;
+                if (dav_taper && (i < dav_width || i >= nx - dav_width ||
+                                  j < dav_width || j >= ny - dav_width)) {
+                    sc *= Kokkos::fmax(0.0f, 1.0f - static_cast<float>(davies_wt(j, i)));
+                }
+                if (sc <= 0.0f) {
+                    col_scale(j, i) = 0.0f;
+                    return;
+                }
+                if ((fmask(j, i) & FLAT_HAS_GXYW) != 0u) {
+                    const int im = (i == 0) ? (per_x ? (nx - 1) : 0) : (i - 1);
+                    const int ip = (i + 1 >= nx) ? (per_x ? 0 : (nx - 1)) : (i + 1);
+                    const int jm = (j == 0) ? (per_y ? (ny - 1) : 0) : (j - 1);
+                    const int jp = (j + 1 >= ny) ? (per_y ? 0 : (ny - 1)) : (j + 1);
+                    const float dx_fac = (ip == im) ? 0.0f : ((!per_x && (i == 0 || i == nx - 1)) ? inv_dx_f : (0.5f * inv_dx_f));
+                    const float dy_fac = (jp == jm) ? 0.0f : ((!per_y && (j == 0 || j == ny - 1)) ? inv_dy_f : (0.5f * inv_dy_f));
+                    const float sx = ((h1_2d(j, ip) + h2_2d(j, ip)) - (h1_2d(j, im) + h2_2d(j, im))) * dx_fac;
+                    const float sy = ((h1_2d(jp, i) + h2_2d(jp, i)) - (h1_2d(jm, i) + h2_2d(jm, i))) * dy_fac;
+                    const float s2 = sx * sx + sy * sy;
+                    sc /= (1.0f + s2 * 400.0f);  // (|grad h| / 0.05)^2
+                }
+                if (nz > 1) {
+                    const int gj = ng + j, gi = ng + i;
+                    const float h1 = h1_2d(j, i), h2 = h2_2d(j, i);
+                    float max_n2dt2 = 0.0f;
+                    Real z_prev = static_cast<Real>(z_s.eval_col(h1, h2, 0));
+                    float th_prev = static_cast<float>(r_thb.eval_at_z(z_prev) + s_thp(e, 0, gj, gi));
+                    for (int k = 1; k < nz; ++k) {
+                        const Real z_cur = static_cast<Real>(z_s.eval_col(h1, h2, k));
+                        const float th_cur = static_cast<float>(r_thb.eval_at_z(z_cur) + s_thp(e, k, gj, gi));
+                        const float dz = static_cast<float>(z_cur - z_prev);
+                        const float dth = th_cur - th_prev;
+                        if (dz > 1.0f && dth > 0.0f) {
+                            const float th_mid = Kokkos::fmax(150.0f, 0.5f * (th_prev + th_cur));
+                            const float n2dt2 = (g_dt2_f / th_mid) * (dth / dz);
+                            max_n2dt2 = Kokkos::fmax(max_n2dt2, n2dt2);
+                        }
+                        z_prev = z_cur;
+                        th_prev = th_cur;
+                    }
+                    if (max_n2dt2 > 4.0f) {
+                        const float t = Kokkos::fmin(1.0f, (max_n2dt2 - 4.0f) * 0.25f);
+                        sc *= (1.0f - t * t * (3.0f - 2.0f * t));
+                    }
+                }
+                col_scale(j, i) = sc;
+            });
+    }
+
     Kokkos::parallel_for(
         "gale3d.cfl_flags_zero_s2",
         Kokkos::RangePolicy<ExecSpace>(0, n_cols),
@@ -3550,7 +3667,7 @@ int stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
     const int ntx = (nx + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
     const int nty = (ny + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
     const int n_teams = nz * nty * ntx;
-    // 1. Stage s_u -> u_a (32x35 odd-padded SRAM tile: loads i0..i0+32 coalesced in i, checks X CFL, stores coalesced in j!)
+    // 1. Stage s_u -> u_a (32x35 odd-padded SRAM tile: loads i0..i0+32 coalesced in i, checks post-AB2 X CFL, stores coalesced in j!)
     int viol_x = 0;
     {
         const size_t shmem_u = FfslScratchF2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_TILE + 3);
@@ -3577,14 +3694,14 @@ int stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
                     const int lj = idx >> 5;
                     const int li = idx & 31;
                     if (lj < jcnt && li < icnt) {
-                        s_u_t(lj, li) = static_cast<float>(s_u(e, k, ng + j0 + lj, ng + i0 + li));
+                        s_u_t(lj, li) = eval_ab2_u_face(s_u, u_prev_post, col_scale, ab2_p, k, j0 + lj, i0 + li);
                         if (li == icnt - 1) {
-                            s_u_t(lj, icnt) = static_cast<float>(s_u(e, k, ng + j0 + lj, ng + i0 + icnt));
+                            s_u_t(lj, icnt) = eval_ab2_u_face(s_u, u_prev_post, col_scale, ab2_p, k, j0 + lj, i0 + icnt);
                         }
                     }
                 });
                 team.team_barrier();
-                // Check X CFL in SRAM (0 extra HBM3 reads)
+                // Check post-AB2 X CFL in SRAM (0 extra HBM3 reads)
                 Kokkos::parallel_reduce(
                     Kokkos::TeamThreadRange(team, T * T),
                     [&](int idx, int& lv) {
@@ -3602,7 +3719,7 @@ int stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
                         bool vx = !Kokkos::isfinite(uw) || !Kokkos::isfinite(ue) ||
                                   Kokkos::abs(uw) > 8.0 || Kokkos::abs(ue) > 8.0 || (ue - uw) > 0.90;
                         if (per_x && i == 0) {
-                            const double u_last = mw * static_cast<double>(s_u(e, k, ng + j, ng + nx)) * dt_inv_dx;
+                            const double u_last = mw * static_cast<double>(eval_ab2_u_face(s_u, u_prev_post, col_scale, ab2_p, k, j, nx)) * dt_inv_dx;
                             if (Kokkos::abs(u_last - uw) > 1.0e-5) vx = true;
                         }
                         if (vx) {
@@ -3628,7 +3745,7 @@ int stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
             },
             Kokkos::BOr<int>(viol_x));
     }
-    // 2. Stage s_v -> v_a (33x33 SRAM tile: loads j0..j0+jcnt coalesced in i, checks Y CFL, stores coalesced in j!)
+    // 2. Stage s_v -> v_a (33x33 SRAM tile: loads j0..j0+jcnt coalesced in i, checks post-AB2 Y CFL, stores coalesced in j!)
     int viol_y = 0;
     {
         const size_t shmem_v = FfslScratchF2D::shmem_size(FFSL_TRANS_TILE + 1, FFSL_TRANS_PAD);
@@ -3654,9 +3771,9 @@ int stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
                     const int lj = idx >> 5;
                     const int li = idx & 31;
                     if (lj < jcnt && li < icnt) {
-                        s_v_t(lj, li) = static_cast<float>(s_v(e, k, ng + j0 + lj, ng + i0 + li));
+                        s_v_t(lj, li) = eval_ab2_v_face(s_v, v_prev_post, col_scale, ab2_p, k, j0 + lj, i0 + li);
                         if (lj == jcnt - 1) {
-                            s_v_t(jcnt, li) = static_cast<float>(s_v(e, k, ng + j0 + jcnt, ng + i0 + li));
+                            s_v_t(jcnt, li) = eval_ab2_v_face(s_v, v_prev_post, col_scale, ab2_p, k, j0 + jcnt, i0 + li);
                         }
                     }
                 });
@@ -3678,7 +3795,7 @@ int stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
                         bool vy = !Kokkos::isfinite(vs) || !Kokkos::isfinite(vn) ||
                                   Kokkos::abs(vs) > 8.0 || Kokkos::abs(vn) > 8.0 || (vn - vs) > 0.90;
                         if (per_y && j == 0) {
-                            const double v_last = ms * static_cast<double>(s_v(e, k, ng + ny, ng + i)) * dt_inv_dy;
+                            const double v_last = ms * static_cast<double>(eval_ab2_v_face(s_v, v_prev_post, col_scale, ab2_p, k, ny, i)) * dt_inv_dy;
                             if (Kokkos::abs(v_last - vs) > 1.0e-5) vy = true;
                         }
                         if (vy) {
@@ -3709,11 +3826,10 @@ int stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
         "gale3d.stage_s2_uv_cfl",
         make_policy_3d({0, 0, 0}, {nz, ny, nx}),
         KOKKOS_LAMBDA(int k, int j, int i, int& lmask) {
-            const int gj = ng + j, gi = ng + i;
-            const Real u_w = s_u(e, k, gj, gi);
-            const Real u_e = s_u(e, k, gj, gi + 1);
-            const Real v_s = s_v(e, k, gj, gi);
-            const Real v_n = s_v(e, k, gj + 1, gi);
+            const Real u_w = static_cast<Real>(eval_ab2_u_face(s_u, u_prev_post, col_scale, ab2_p, k, j, i));
+            const Real u_e = static_cast<Real>(eval_ab2_u_face(s_u, u_prev_post, col_scale, ab2_p, k, j, i + 1));
+            const Real v_s = static_cast<Real>(eval_ab2_v_face(s_v, v_prev_post, col_scale, ab2_p, k, j, i));
+            const Real v_n = static_cast<Real>(eval_ab2_v_face(s_v, v_prev_post, col_scale, ab2_p, k, j + 1, i));
             u_a(j, i, k) = u_w;
             if (i == nx - 1) u_a(j, nx, k) = u_e;
             v_a(j, i, k) = v_s;
@@ -3736,11 +3852,11 @@ int stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
             bool vy = !Kokkos::isfinite(vs) || !Kokkos::isfinite(vn) ||
                       Kokkos::abs(vs) > 8.0 || Kokkos::abs(vn) > 8.0 || (vn - vs) > 0.90;
             if (per_x && i == 0) {
-                const double u_last = mw * static_cast<double>(s_u(e, k, gj, ng + nx)) * dt_inv_dx;
+                const double u_last = mw * static_cast<double>(eval_ab2_u_face(s_u, u_prev_post, col_scale, ab2_p, k, j, nx)) * dt_inv_dx;
                 if (Kokkos::abs(u_last - uw) > 1.0e-5) vx = true;
             }
             if (per_y && j == 0) {
-                const double v_last = ms * static_cast<double>(s_v(e, k, ng + ny, gi)) * dt_inv_dy;
+                const double v_last = ms * static_cast<double>(eval_ab2_v_face(s_v, v_prev_post, col_scale, ab2_p, k, ny, i)) * dt_inv_dy;
                 if (Kokkos::abs(v_last - vs) > 1.0e-5) vy = true;
             }
             if (vx) lmask |= 1;
@@ -8611,6 +8727,22 @@ void Gale3DDycore::init_metrics_and_workspace(double dt_init) {
     last_halo_sim_time_s_ = -1.0e30;
     qcond_mask_valid_     = false;
     dphi_diab_pending_    = false;
+    reset_ab2_history();
+
+    // Auto-gated FP32 post-physics wind history for 2nd-order AB2 trajectories (0 B when disabled or over cap)
+    {
+        const size_t ab2_req_bytes =
+            static_cast<size_t>(ne) * static_cast<size_t>(nz) *
+            (static_cast<size_t>(ny) * static_cast<size_t>(nx + 1) +
+             static_cast<size_t>(ny + 1) * static_cast<size_t>(nx)) * sizeof(Real);
+        const double ab2_req_gib = static_cast<double>(ab2_req_bytes) / (1024.0 * 1024.0 * 1024.0);
+        const bool cap_allows = (gcfg_.ab2_max_vram_gib < 0.0) || (ab2_req_gib <= gcfg_.ab2_max_vram_gib);
+        ab2_enabled_ = gcfg_.enable_ab2_traj && cap_allows && (ne > 0) && (nz > 0) && (ny > 0) && (nx > 0);
+        if (ab2_enabled_) {
+            u_prev_post_ = View4D<Real>("gale3d.u_prev_post", ne, nz, ny, nx + 1);
+            v_prev_post_ = View4D<Real>("gale3d.v_prev_post", ne, nz, ny + 1, nx);
+        }
+    }
 
     d_om_viol_ = View1D<int>("gale3d.d_om_viol", 1);
     h_om_viol_ = Kokkos::create_mirror_view(d_om_viol_);
@@ -8927,6 +9059,7 @@ void Gale3DDycore::import_from_state(const State& state) {
     }
     dphi_diab_pending_ = false;
     qcond_mask_valid_  = false;
+    reset_ab2_history();
     reset_mass_baselines(state);
     invalidate_halos();
 }
@@ -8979,6 +9112,7 @@ void Gale3DDycore::sync_rho_dry_after_iau(State& state) {
                 s_w(e, nz, gj, gi) = Real(0.0);
             }
         });
+    reset_ab2_history();
     invalidate_halos();
 }
 
@@ -9481,7 +9615,7 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
     }
 }
 
-void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool compute_res) {
+void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool compute_res, double ab2_gamma) {
     const int nx = grid_.cfg.nx;
     const int ny = grid_.cfg.ny;
     const int nz = grid_.cfg.nz;
@@ -9552,9 +9686,45 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
     }
 
     // -------------------------------------------------------------------------
-    // Step 1: Compute exact contravariant vertical velocity Omega^n directly
-    //         from State into w_buf_ with flat-column skip, hoisted dh1/dh2,
-    //         and fused vertical-monotonicity check (eliminates limit_om_z scan!)
+    // Step 1A: Stage horizontal advection velocities (s_u, s_v) -> (u_a, v_a)
+    //          with optional AB2 temporal extrapolation + post-AB2 CFL check,
+    //          save true post-physics (u^n, v^n) for next step (B1-TRAP-1),
+    //          and run sparse CFL clamp BEFORE Step 1B so Omega_a uses the
+    //          EXACT same horizontal velocity (u_a, v_a) as Step 2 (exact
+    //          terrain-following metric cancellation over steep mountains!).
+    // -------------------------------------------------------------------------
+    const bool use_dav_rim = (grid_.cfg.bc_x == BoundaryType::Davies) ||
+                             (grid_.cfg.bc_y == BoundaryType::Davies);
+    Ab2ColScaleView ab2_col_scale(reinterpret_cast<float*>(rhs_.data()), ny, nx);
+    const int s2_viol_mask = stage_step2_uv_and_check_cfl_dev(
+        e, ny, nx, nz, ng, grid_.cfg.dx, grid_.cfg.dy, dt, per_x, per_y, use_msf,
+        ab2_gamma, use_dav_rim, mcfg_.davies_width, davies_wt_,
+        u_prev_post_, v_prev_post_,
+        s_thp, r_thb, helm_.z_s, h1_2d, h2_2d, fmask, ab2_col_scale,
+        m2d, s_u, s_v, u_a, v_a, wet_col_flags_);
+    if (ab2_enabled_) {
+        auto up = u_prev_post_;
+        auto vp = v_prev_post_;
+        Kokkos::parallel_for(
+            "gale3d.save_ab2_prev_uv",
+            make_policy_3d({0, 0, 0}, {nz, ny, nx}),
+            KOKKOS_LAMBDA(int k, int j, int i) {
+                const int gj = ng + j, gi = ng + i;
+                up(e, k, j, i) = s_u(e, k, gj, gi);
+                if (i == nx - 1) up(e, k, j, nx) = s_u(e, k, gj, ng + nx);
+                vp(e, k, j, i) = s_v(e, k, gj, gi);
+                if (j == ny - 1) vp(e, k, ny, i) = s_v(e, k, ng + ny, gi);
+            });
+    }
+    if (s2_viol_mask != 0) {
+        limit_uv_from_flags_dev(ny, nx, nz, grid_.cfg.dx, grid_.cfg.dy, dt, per_x, per_y, use_msf,
+                                s2_viol_mask, m2d, u_a, v_a, rhs_, dphi_, wet_col_flags_, wet_col_queue_);
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 1B: Compute exact contravariant vertical velocity Omega_a directly
+    //          from (s_w, u_a, v_a) into w_buf_ with flat-column skip, hoisted
+    //          dh1/dh2, and fused vertical-monotonicity check!
     // -------------------------------------------------------------------------
     auto col_flags_s1 = wet_col_flags_;
     const double dt_half = 0.5 * dt;
@@ -9607,14 +9777,14 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                     const double gxk = static_cast<double>((dh1_x * b1_w(k) + dh2_x * b2_w(k)) * inv2dx_i);
                     const double gyk = static_cast<double>((dh1_y * b1_w(k) + dh2_y * b2_w(k)) * inv2dy_j);
                     if (gxk != 0.0 || gyk != 0.0) {
-                        const double u_lo = 0.5 * (static_cast<double>(s_u(e, k - 1, gj, gi)) +
-                                                   static_cast<double>(s_u(e, k - 1, gj, gi + 1)));
-                        const double u_hi = 0.5 * (static_cast<double>(s_u(e, k, gj, gi)) +
-                                                   static_cast<double>(s_u(e, k, gj, gi + 1)));
-                        const double v_lo = 0.5 * (static_cast<double>(s_v(e, k - 1, gj, gi)) +
-                                                   static_cast<double>(s_v(e, k - 1, gj + 1, gi)));
-                        const double v_hi = 0.5 * (static_cast<double>(s_v(e, k, gj, gi)) +
-                                                   static_cast<double>(s_v(e, k, gj + 1, gi)));
+                        const double u_lo = 0.5 * (static_cast<double>(u_a(j, i, k - 1)) +
+                                                   static_cast<double>(u_a(j, i + 1, k - 1)));
+                        const double u_hi = 0.5 * (static_cast<double>(u_a(j, i, k)) +
+                                                   static_cast<double>(u_a(j, i + 1, k)));
+                        const double v_lo = 0.5 * (static_cast<double>(v_a(j, i, k - 1)) +
+                                                   static_cast<double>(v_a(j + 1, i, k - 1)));
+                        const double v_hi = 0.5 * (static_cast<double>(v_a(j, i, k)) +
+                                                   static_cast<double>(v_a(j + 1, i, k)));
                         om_k -= mc * (0.5 * (u_lo + u_hi) * gxk + 0.5 * (v_lo + v_hi) * gyk);
                     }
                 }
@@ -9641,7 +9811,6 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
     // -------------------------------------------------------------------------
     // Step 2: 100% Device-Resident 3D Strang-Split Conservative FFSL Advection of
     //         (thp, phi, u, v, w) using alternating X<->Y order on odd steps.
-    //         - Fused 32x33 SRAM-transposed (u^n, v^n) staging + CFL check!
     //         - Fused Step 2A (rho + thp* + phi*) in FP64 (eliminates 3 rho sweeps!)
     //         - Shared FP32 grad_z(phi^n) on non-flat columns reused across 2B, 2C, 3.3!
     //         - Pure FP32 2B/2C/2D sweeps with fused Z2 writebacks & analytic dz_w!
@@ -9673,18 +9842,9 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
         const VelViewXAccessor   u_lim_acc{u_a, m2d, nx, per_x, use_msf};
         const VelViewYAccessor   v_lim_acc{v_a, m2d, ny, per_y, use_msf};
 
-        // Run sparse PAV projection on Omega^n ONLY if Step 1 detected a monotonicity violation!
+        // Run sparse PAV projection on Omega_a ONLY if Step 1B detected a monotonicity violation!
         if (om_violated != 0) {
             limit_om_z_pav_from_flags_dev(ny, nx, nz, 0.5 * dt, dz_grid, w_b, wet_col_flags_, wet_col_queue_);
-        }
-
-        // Fused 32x33 SRAM-transposed staging of (s_u, s_v) -> (u_a, v_a) + CFL check!
-        const int s2_viol_mask = stage_step2_uv_and_check_cfl_dev(
-            e, ny, nx, nz, ng, dx, dy, dt, per_x, per_y, use_msf,
-            m2d, s_u, s_v, u_a, v_a, wet_col_flags_);
-        if (s2_viol_mask != 0) {
-            limit_uv_from_flags_dev(ny, nx, nz, dx, dy, dt, per_x, per_y, use_msf, s2_viol_mask,
-                                    m2d, u_a, v_a, rhs_, dphi_, wet_col_flags_, wet_col_queue_);
         }
 
         auto h_zs   = helm_.z_s;
@@ -13550,6 +13710,7 @@ void Gale3DDycore::apply_large_scale_blend(State& state, const State& parent,
     // (preserving surface pressure while eliminating Step-1 Lamb waves) & resync conservative rho_dry_!
     hydrostatic_terrain_rebalance(grid_, ref_, state, has_moist, /*anchor_surface=*/true);
     sync_rho_dry_after_iau(state);
+    reset_ab2_history();
     bc::fill_dynamics_halos(state, grid_.cfg);
     if (has_moist) bc::fill_scalar_halos(state.qv, grid_.cfg);
 }
@@ -13616,8 +13777,17 @@ void Gale3DDycore::step_impl(State& state, double dt_override, bool force_diag) 
             report_first_nan_4d(phase, "qi", chk_step, 0, chk_nz, chk_ny, chk_nx, chk_ng, state.qi);
         }
     };
+    // B1-TRAP-2: Compute variable-step AB2 weight ONCE before ensemble loop
+    const bool ab2_ready = ab2_enabled_ && ab2_history_valid_ &&
+                           (ab2_prev_state_ptr_ == static_cast<const void*>(&state)) &&
+                           (std::abs(state.sim_time_s - ab2_prev_sim_time_s_) < 1.0e-6) &&
+                           (ab2_prev_dt_ > 0.0) &&
+                           (dt <= 2.0 * ab2_prev_dt_) && (dt >= 0.5 * ab2_prev_dt_);
+    const double ab2_beta = std::clamp(1.0 - gcfg_.alpha_si, 0.0, 0.5);
+    const double ab2_gamma = ab2_ready ? (ab2_beta * dt / ab2_prev_dt_) : 0.0;
+
     for (int e = 0; e < grid_.cfg.n_ens; ++e) {
-        step_member_dynamics(state, e, dt, need_diag);
+        step_member_dynamics(state, e, dt, need_diag, ab2_gamma);
     }
     dphi_diab_pending_ = false;
     chk_state_nan("Dynamics");
@@ -13747,6 +13917,12 @@ void Gale3DDycore::step_impl(State& state, double dt_override, bool force_diag) 
     halos_valid_          = true;
     last_halo_state_ptr_  = static_cast<const void*>(&state);
     last_halo_sim_time_s_ = state.sim_time_s;
+    if (ab2_enabled_) {
+        ab2_history_valid_   = true;
+        ab2_prev_dt_         = dt;
+        ab2_prev_state_ptr_  = static_cast<const void*>(&state);
+        ab2_prev_sim_time_s_ = state.sim_time_s;
+    }
     prof.ms_halo += prof_lap_ms(prof_on, t_lap);
 
     if (need_diag) {

@@ -386,6 +386,8 @@ struct GaleSettings {
     bool   enable_wet_p3_compaction = true;
     bool   enable_cuda_graphs       = true;
     bool   enable_hazards           = false;
+    bool   enable_ab2_traj          = true;  // 2nd-order AB2 horizontal trajectories (1.5*u^n - 0.5*u^{n-1}) using post-physics winds
+    double ab2_max_vram_gib         = 4.0;   // Auto-gate: disable AB2 history if FP32 (u+v) exceeds cap [GiB] (<0 unlimited, 0 disables)
 };
 
 // Selectable dynamical core backend

@@ -13,6 +13,25 @@ ECHO_INLINE Real pbl_qsat_liquid(Real T_k, Real p_pa) {
     return static_cast<Real>(phys::eps_v) * es / Kokkos::max(Real(100.0), p_pa - es);
 }
 
+// Read-only 2-step Newton liquid condensation diagnosis for single-plume EDMF-M parcel
+// (never mutates grid-scale qc; reuses pbl_qsat_liquid with zero microphysics header coupling).
+ECHO_INLINE Real pbl_plume_condense(Real thl, Real qt, Real pi_k, Real p_pa) {
+    constexpr Real lv_cp = static_cast<Real>(phys::Lv / phys::cp);
+    constexpr Real lv2_cprv = static_cast<Real>((phys::Lv * phys::Lv) / (phys::cp * phys::Rv));
+    const Real T_dry = Kokkos::max(Real(180.0), Kokkos::min(Real(350.0), thl * pi_k));
+    const Real qs0   = pbl_qsat_liquid(T_dry, p_pa);
+    if (qt <= qs0) return Real(0.0);
+    Real ql = Real(0.5) * (qt - qs0);
+    for (int it = 0; it < 2; ++it) {
+        const Real T_it = Kokkos::max(Real(180.0), Kokkos::min(Real(350.0), T_dry + lv_cp * ql));
+        const Real qs   = pbl_qsat_liquid(T_it, p_pa);
+        const Real f    = qt - ql - qs;
+        const Real df   = Real(1.0) + lv2_cprv * qs / (T_it * T_it);
+        ql = Kokkos::max(Real(0.0), Kokkos::min(qt, ql + f / df));
+    }
+    return ql;
+}
+
 // Exact Durran & Klemp (1982) moist Brunt-Vaisala frequency N_m^2 between two saturated levels
 // (namespace-scope helper: zero nested lambdas, 100% NVCC-safe).
 ECHO_INLINE Real pbl_moist_n2_segment(Real th_lo, Real pi_lo, Real qv_lo, Real qc_lo,
@@ -187,6 +206,10 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
     //         using a sliding 3-register vertical window (cuts u,v,thp,qv HBM3 reads 3x!) AND
     //         1-level-lagged TKE Thomas forward sweep + immediate back-sub BEFORE Pass 2
     //         (eliminates Pass 3 global HBM3 re-reads of km & tke with 0 extra stack; 100% bit-exact!).
+    const bool do_edmf    = (wtv0 > Real(0.0) && wstar > Real(0.1) && h_pbl > Real(150.0));
+    const bool do_edmf_cu = do_edmf && has_moist && (h_pbl > Real(200.0));
+    const Real z_cu_max   = do_edmf_cu ? Kokkos::min(Real(4000.0), Real(2.5) * h_pbl) : h_pbl;
+
     bool col_has_qc = false;
     int k_mix_hi = 0;
     int k_mom_hi = 0;
@@ -390,7 +413,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
             k_qc_hi = k;
             k_mix_hi = k;
         }
-        if (in_pbl_k || dt_r * kh_upd > fo_thresh) k_mix_hi = k;
+        if (in_pbl_k || (do_edmf_cu && z_agl <= z_cu_max) || dt_r * kh_upd > fo_thresh) k_mix_hi = k;
         if (in_pbl_k || dt_r * km_upd > fo_thresh) k_mom_hi = k;
         if (k == k_mom_hi || e_new > e_floor + Real(1.0e-5) || e_old > e_floor + Real(1.0e-5)) {
             k_tke_hi = k;
@@ -470,8 +493,11 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
     const Real inv_hpbl    = ((gamma_c > Real(0.0)) || (gamma_q > Real(0.0)))
                                  ? (Real(1.0) / h_pbl)
                                  : Real(0.0);
-    const bool do_edmf = (wtv0 > Real(0.0) && wstar > Real(0.1) && h_pbl > Real(150.0));
     const Real eps_ent = do_edmf ? (Real(0.8) / h_pbl) : Real(0.0);
+    const Real eps_cu  = do_edmf_cu ? Kokkos::max(Real(0.8) / h_pbl, Real(1.2e-3)) : Real(0.0);
+    constexpr Real p0_r = static_cast<Real>(phys::p0);
+    Real w2_up = do_edmf ? Kokkos::max(Real(0.25), Real(0.5) * wstar * wstar) : Real(0.0);
+    bool plume_active = do_edmf;
     // Use non-negative sensible/latent surface plume excesses & virtual buoyancy so moist-driven
     // marine boundary layers (HFX < 0, LHFX > 0 -> wtv0 > 0) sustain physical EDMF transport!
     Real th_up = (col_has_qc ? thl0 : th0) +
@@ -528,27 +554,59 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
             Real cg_th_t = Real(0.0);
             Real cg_qv_t = Real(0.0);
             Real z_f = col.z_w(k + 1) - z_sfc;
-            if (do_edmf && z_f > Real(0.0) && z_f < h_pbl) {
-                Real ent_f = Kokkos::min(Real(0.35), eps_ent * col.dz_s(k));
+            if (plume_active && z_f > Real(0.0) && z_f < z_cu_max) {
+                const bool in_subcloud = (z_f < h_pbl);
+                const Real ent_f = in_subcloud
+                                       ? Kokkos::min(Real(0.35), eps_ent * col.dz_s(k))
+                                       : Kokkos::min(Real(0.45), eps_cu * col.dz_s(k));
                 // Entrain clean environmental (th_k_env, qv_k_env), never rhs_th which already includes cg_th_prev!
                 th_up = (Real(1.0) - ent_f) * th_up + ent_f * th_k_env;
                 if (has_moist) qv_up = (Real(1.0) - ent_f) * qv_up + ent_f * qv_k_env;
-                Real th_next = col.th_bar(k + 1) + col.thp(k + 1);
-                Real qv_next_e = has_moist ? Kokkos::max(Real(0.0), col.qv(k + 1)) : Real(0.0);
-                if (col_has_qc) {
-                    Real qc_n0 = Kokkos::max(Real(0.0), col.qc(k + 1));
-                    if (qc_n0 > Real(1.0e-12)) {
-                        Real pi_n0 = Kokkos::max(Real(0.2), col.pi_bar(k + 1) + col.pip(k + 1));
-                        th_next   -= (lv_r / (cp_r * pi_n0)) * qc_n0;
-                        qv_next_e += qc_n0;
+
+                // Raw environmental (th, qv, qc) at k+1 for exact virtual buoyancy (never th_l!)
+                const Real th_next_raw  = col.th_bar(k + 1) + col.thp(k + 1);
+                const Real qv_next_raw  = has_moist ? Kokkos::max(Real(0.0), col.qv(k + 1)) : Real(0.0);
+                const Real qc_next_raw  = (has_moist && col_has_qc) ? Kokkos::max(Real(0.0), col.qc(k + 1)) : Real(0.0);
+                const Real thv_env_next = th_next_raw * (Real(1.0) + rv_m1 * qv_next_raw - qc_next_raw);
+
+                Real ql_up  = Real(0.0);
+                Real thv_up = th_up * (Real(1.0) + rv_m1 * qv_up);
+                if (do_edmf_cu) {
+                    const Real pi_n = Kokkos::max(Real(0.2), col.pi_bar(k + 1) + col.pip(k + 1));
+                    const Real p_n  = p0_r * (pi_n * pi_n * pi_n * Kokkos::sqrt(pi_n));
+                    ql_up = pbl_plume_condense(th_up, qv_up, pi_n, p_n);
+                    if (ql_up > Real(1.0e-7)) {
+                        const Real th_act_up = th_up + (lv_r / (cp_r * pi_n)) * ql_up;
+                        thv_up = th_act_up * (Real(1.0) + rv_m1 * (qv_up - ql_up) - ql_up);
                     }
                 }
-                Real thv_up_chk   = th_up   * (Real(1.0) + rv_m1 * qv_up);
-                Real thv_next_chk = th_next * (Real(1.0) + rv_m1 * qv_next_e);
-                if (thv_up_chk > thv_next_chk) {
-                    Real sig = z_f / h_pbl;
-                    Real w_u = Kokkos::min(Real(2.0), (p_nl * wstar) * Kokkos::cbrt(sig) * (Real(1.0) - sig));
-                    mf_cur = rho_t * Real(0.035) * w_u;
+
+                // Prognostic plume vertical kinetic energy w2_up (Soares 2004 / HRRR MYNN-EDMF)
+                const Real b_up = g_r * (thv_up - thv_env_next) / Kokkos::max(Real(140.0), thv_env_next);
+                w2_up = (w2_up + b_up * col.dz_s(k)) / (Real(1.0) + Real(2.0) * ent_f);
+
+                Real mf_dry = Real(0.0);
+                if (in_subcloud && thv_up > thv_env_next) {
+                    const Real sig = z_f / h_pbl;
+                    const Real w_u = Kokkos::min(Real(2.0), (p_nl * wstar) * Kokkos::cbrt(sig) * (Real(1.0) - sig));
+                    mf_dry = rho_t * Real(0.035) * w_u;
+                }
+
+                Real mf_cu = Real(0.0);
+                if (do_edmf_cu && (!in_subcloud || z_f >= Real(0.85) * h_pbl)) {
+                    if (ql_up <= Real(1.0e-7) || w2_up <= Real(0.0)) {
+                        if (!in_subcloud) plume_active = false;
+                    } else {
+                        const Real f_res = Kokkos::max(
+                            Real(0.0), Kokkos::min(Real(1.0), Real(1.0) - qc_next_raw / Real(2.0e-4)));
+                        const Real w_cu  = Kokkos::min(Real(2.0), Kokkos::sqrt(w2_up));
+                        mf_cu = rho_t * Real(0.025) * p_nl * f_res * w_cu;
+                    }
+                }
+
+                // Smooth cloud-base bridge (z_f >= 0.85*h_pbl when saturated); dry CBL strictly < h_pbl
+                mf_cur = in_subcloud ? Kokkos::max(mf_dry, mf_cu) : mf_cu;
+                if (mf_cur > Real(0.0)) {
                     cg_th_t += mf_cur * th_up;
                     if (has_moist) cg_qv_t += mf_cur * qv_up;
                 }
@@ -787,6 +845,143 @@ ECHO_INLINE void step_pbl_momentum_column(MomColumnAccessor& col, int nz, double
         Real v_out = v_next;
         if constexpr (has_tofd) v_out = col.apply_tofd(k, v_out);
         col.vel(k) = v_out;
+    }
+}
+
+// Scale-aware Lott & Miller (1997) / McFarlane (1987) Orographic Gravity-Wave Drag + Low-Level Blocking.
+// - Exits on line 1 when sig_h <= 10 m (0 FLOPs on ocean/plains/flat tests).
+// - Source level k_src requires U_||(k_src) > 0.5 m/s; critical level U_||(k) <= 0.5 sets tau[k] = 0
+//   so sub-critical layer k - 1 absorbs tau[k - 1] - 0 (exact sum_k Delta(tau) === tau_0, zero leak!).
+// - Backward-Euler vector split damps U_|| by (lam_blk + lam_gw) and U_perp by lam_blk only (0 sign flip).
+//
+// Required OGWDColumnAccessor methods:
+//   Real u_val(int k) const; Real v_val(int k) const; Real thv(int k) const;
+//   Real rho(int k) const;   Real z_agl(int k) const; Real dz_s(int k) const;
+//   void write_face(int k, Real val) const;
+template <int MAX_K = PBL_MAX_NZ, typename OGWDColumnAccessor>
+ECHO_INLINE void step_pbl_ogwd_column(const OGWDColumnAccessor& col, int nz, double dt,
+                                      Real dx_eff, Real sig_h, bool is_u_face) {
+    if (sig_h <= Real(10.0) || nz <= 1 || nz > MAX_K) return;
+
+    const Real dt_r     = static_cast<Real>(dt);
+    constexpr Real g_r  = static_cast<Real>(phys::g);
+    constexpr Real fr_c = Real(0.8);
+    const Real h_eff    = Kokkos::min(Real(300.0), sig_h);
+    const Real f_gz     = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), dx_eff / Real(4000.0)));
+    const Real k_eff    = Real(5.0e-5) * f_gz;
+    const Real h0_src   = Kokkos::max(Real(200.0), Real(2.0) * h_eff);
+
+    Real u_c[MAX_K];
+    Real v_c[MAX_K];
+    Real thv_c[MAX_K];
+    Real rho_c[MAX_K];
+    Real z_c[MAX_K];
+    Real dz_c[MAX_K];
+    Real n_c[MAX_K];
+    Real tau[MAX_K + 1];
+
+    Real w_sum = Real(0.0), u0_sum = Real(0.0), v0_sum = Real(0.0), rho0_sum = Real(0.0);
+    int k_src_hi = 0;
+    for (int k = 0; k < nz; ++k) {
+        u_c[k]   = col.u_val(k);
+        v_c[k]   = col.v_val(k);
+        thv_c[k] = Kokkos::max(Real(140.0), col.thv(k));
+        rho_c[k] = Kokkos::max(Real(1.0e-4), col.rho(k));
+        z_c[k]   = Kokkos::max(Real(0.0), col.z_agl(k));
+        dz_c[k]  = Kokkos::max(Real(1.0), col.dz_s(k));
+        tau[k]   = Real(0.0);
+        if (k == 0 || z_c[k] <= h0_src) {
+            const Real wk = rho_c[k] * dz_c[k];
+            w_sum    += wk;
+            u0_sum   += wk * u_c[k];
+            v0_sum   += wk * v_c[k];
+            rho0_sum += wk * rho_c[k];
+            k_src_hi = k;
+        }
+    }
+    tau[nz] = Real(0.0);
+
+    const Real inv_w = Real(1.0) / Kokkos::max(Real(1.0e-6), w_sum);
+    const Real u0    = u0_sum * inv_w;
+    const Real v0    = v0_sum * inv_w;
+    const Real s0    = Kokkos::sqrt(u0 * u0 + v0 * v0);
+    if (s0 < Real(0.5)) {
+        for (int k = 0; k < nz; ++k) col.write_face(k, is_u_face ? u_c[k] : v_c[k]);
+        return;
+    }
+    const Real rho0  = rho0_sum * inv_w;
+    const Real e0x   = u0 / s0;
+    const Real e0y   = v0 / s0;
+
+    Real n0_sum = Real(0.0);
+    for (int k = 0; k < nz; ++k) {
+        const int km = (k > 0) ? (k - 1) : 0;
+        const int kp = (k + 1 < nz) ? (k + 1) : (nz - 1);
+        const Real dz_span = Kokkos::max(Real(1.0), z_c[kp] - z_c[km]);
+        const Real n2 = Kokkos::max(Real(1.0e-6), (g_r / thv_c[k]) * (thv_c[kp] - thv_c[km]) / dz_span);
+        n_c[k] = Kokkos::sqrt(n2);
+        if (k <= k_src_hi) n0_sum += rho_c[k] * dz_c[k] * n_c[k];
+    }
+    const Real n0 = Kokkos::max(Real(1.0e-3), n0_sum * inv_w);
+
+    // Low-level blocking depth Z_blk (Lott & Miller 1997)
+    const Real fr    = s0 / Kokkos::max(Real(1.0e-3), n0 * h_eff);
+    const Real z_blk = Kokkos::max(Real(0.0), Real(2.0) * h_eff * (Real(1.0) - fr / fr_c));
+
+    // Upward gravity-wave stress & Lindzen/McFarlane saturation (strictly conserving tau_0!)
+    int k_src = -1;
+    for (int k = k_src_hi; k >= 0; --k) {
+        if (k < nz - 1 && (u_c[k] * e0x + v_c[k] * e0y) > Real(0.5)) {
+            k_src = k;
+            break;
+        }
+    }
+    if (k_src >= 0) {
+        const Real h_gw = Kokkos::min(h_eff, fr_c * s0 / n0);
+        const Real tau0 = Real(0.5) * rho0 * k_eff * n0 * s0 * h_gw * h_gw;
+        tau[k_src] = tau0;
+        for (int k = k_src; k < nz; ++k) {
+            const Real u_par = u_c[k] * e0x + v_c[k] * e0y;
+            if (u_par <= Real(0.5)) {
+                // Critical level (k > k_src guaranteed): zero interface k-1/2 below k so layer k-1 absorbs tau[k-1]
+                tau[k] = Real(0.0);
+                break;
+            }
+            const Real tau_sat = Real(0.5) * rho_c[k] * k_eff * (u_par * u_par * u_par) * (fr_c * fr_c) /
+                                 Kokkos::max(Real(1.0e-3), n_c[k]);
+            tau[k + 1] = Kokkos::min(tau[k], tau_sat);
+        }
+        // Linearly taper any residual top-of-domain wave stress to 0 across top 5 levels (monotonic)
+        if (tau[nz] > Real(0.0)) {
+            const int k_tap0 = Kokkos::max(k_src, nz - 5);
+            const Real inv_n = Real(1.0) / static_cast<Real>(Kokkos::max(1, nz - k_tap0));
+            for (int k = k_tap0; k < nz; ++k) {
+                const Real frac = static_cast<Real>(nz - 1 - k) * inv_n;
+                tau[k + 1] = Kokkos::min(tau[k], tau[k + 1] * frac);
+            }
+        }
+    }
+
+    // Unconditionally stable Backward-Euler vector split (zero sign reversal, U_perp untouched by GWD)
+    for (int k = 0; k < nz; ++k) {
+        const Real uk = u_c[k], vk = v_c[k];
+        const Real u_par = uk * e0x + vk * e0y;
+        const Real u_px  = uk - u_par * e0x;
+        const Real u_py  = vk - u_par * e0y;
+        Real lam_blk = Real(0.0);
+        if (z_c[k] < z_blk) {
+            const Real spd = Kokkos::sqrt(uk * uk + vk * vk);
+            lam_blk = k_eff * spd * Kokkos::sqrt((z_blk - z_c[k]) / (z_c[k] + h_eff));
+        }
+        const Real dtau   = Kokkos::max(Real(0.0), tau[k] - tau[k + 1]);
+        const Real lam_gw = (dtau > Real(0.0) && u_par > Real(0.5))
+                                ? (dtau / (rho_c[k] * dz_c[k] * u_par))
+                                : Real(0.0);
+        const Real u_par_new = u_par / (Real(1.0) + dt_r * (lam_blk + lam_gw));
+        const Real inv_blk   = Real(1.0) / (Real(1.0) + dt_r * lam_blk);
+        const Real u_new     = u_par_new * e0x + u_px * inv_blk;
+        const Real v_new     = u_par_new * e0y + u_py * inv_blk;
+        col.write_face(k, is_u_face ? u_new : v_new);
     }
 }
 

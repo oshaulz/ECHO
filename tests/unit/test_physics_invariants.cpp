@@ -2809,6 +2809,453 @@ void test_council_pbl_rad_sfc_invariants() {
     }
 }
 
+// ============================================================================
+// 14. Phase B2.1: Moist Shallow-Cu EDMF-M Conservation, Dry Confinement, & Cutoff
+// ============================================================================
+void test_phase_b2_edmf_moist_shallow_cu() {
+    std::cout << "\n[Test 14] Phase B2.1: Moist Shallow-Cu EDMF-M Conservation, Dry Confinement, & Cutoff\n";
+
+    constexpr int NZ = 32;
+    struct SimplePBLCol {
+        double z_sfc_v = 0.0;
+        double hfx_v = 15.0, lhfx_v = 150.0, ustar_v = 0.30;
+        echo::Real pblh_v = echo::Real(550.0);
+        echo::Real zs[NZ], zw[NZ + 1], dzs[NZ], dzw[NZ + 1];
+        echo::Real thb[NZ], pib[NZ], rhob[NZ], uc[NZ], vc[NZ], pip_v[NZ];
+        echo::Real thp_v[NZ], qv_v[NZ], qc_v[NZ], tke_v[NZ], km_v[NZ];
+        ECHO_INLINE echo::Real z_sfc() const { return static_cast<echo::Real>(z_sfc_v); }
+        ECHO_INLINE echo::Real z_s(int k) const { return zs[k]; }
+        ECHO_INLINE echo::Real z_w(int kh) const { return zw[kh]; }
+        ECHO_INLINE echo::Real dz_s(int k) const { return dzs[k]; }
+        ECHO_INLINE echo::Real dz_w(int kh) const { return dzw[kh]; }
+        ECHO_INLINE echo::Real th_bar(int k) const { return thb[k]; }
+        ECHO_INLINE echo::Real pi_bar(int k) const { return pib[k]; }
+        ECHO_INLINE echo::Real rho_bar(int k) const { return rhob[k]; }
+        ECHO_INLINE echo::Real u_col(int k) const { return uc[k]; }
+        ECHO_INLINE echo::Real v_col(int k) const { return vc[k]; }
+        ECHO_INLINE echo::Real pip(int k) const { return pip_v[k]; }
+        ECHO_INLINE echo::Real& thp(int k) { return thp_v[k]; }
+        ECHO_INLINE echo::Real& qv(int k) { return qv_v[k]; }
+        ECHO_INLINE echo::Real& qc(int k) { return qc_v[k]; }
+        ECHO_INLINE echo::Real& tke(int k) { return tke_v[k]; }
+        ECHO_INLINE echo::Real& km(int k) { return km_v[k]; }
+        ECHO_INLINE echo::Real hfx() const { return static_cast<echo::Real>(hfx_v); }
+        ECHO_INLINE echo::Real lhfx() const { return static_cast<echo::Real>(lhfx_v); }
+        ECHO_INLINE echo::Real ustar() const { return static_cast<echo::Real>(ustar_v); }
+        ECHO_INLINE echo::Real& pblh() { return pblh_v; }
+    };
+
+    auto init_bomex_col = [&](SimplePBLCol& c, double qv_pbl, double qc_cloud) {
+        const double dz = 100.0;
+        for (int k = 0; k <= NZ; ++k) {
+            c.zw[k]  = static_cast<echo::Real>(k * dz);
+            c.dzw[k] = static_cast<echo::Real>(dz);
+        }
+        double pi_cur = 1.0;
+        for (int k = 0; k < NZ; ++k) {
+            const double z = (k + 0.5) * dz;
+            c.zs[k]  = static_cast<echo::Real>(z);
+            c.dzs[k] = static_cast<echo::Real>(dz);
+            // Well-mixed sub-cloud layer (< 600 m), weakly stable trade-Cu layer (600..1600 m), trade inversion (> 1600 m)
+            double th = 298.7;
+            if (z > 600.0 && z <= 1600.0) th = 298.7 + 0.0038 * (z - 600.0);
+            else if (z > 1600.0)          th = 302.5 + 0.0150 * (z - 1600.0);
+            if (k > 0) pi_cur -= (echo::phys::g / (echo::phys::cp * th)) * dz;
+            const double p_k = echo::phys::p0 * std::pow(pi_cur, echo::phys::cp / echo::phys::Rd);
+            c.thb[k]   = static_cast<echo::Real>(th);
+            c.pib[k]   = static_cast<echo::Real>(pi_cur);
+            c.rhob[k]  = static_cast<echo::Real>(p_k / (echo::phys::Rd * th * pi_cur));
+            c.uc[k]    = echo::Real(-7.0);
+            c.vc[k]    = echo::Real(0.0);
+            c.pip_v[k] = echo::Real(0.0);
+            c.thp_v[k] = echo::Real(0.0);
+            double qvk = (z <= 600.0) ? qv_pbl : std::max(0.001, qv_pbl * std::exp(-(z - 600.0) / 900.0));
+            c.qv_v[k]  = static_cast<echo::Real>(qvk);
+            c.qc_v[k]  = (z > 650.0 && z < 1400.0) ? static_cast<echo::Real>(qc_cloud) : echo::Real(0.0);
+            c.tke_v[k] = echo::Real(0.35);
+            c.km_v[k]  = echo::Real(5.0);
+        }
+    };
+
+    auto col_integrals = [&](const SimplePBLCol& c, double& qt_int, double& thl_int) {
+        qt_int = 0.0; thl_int = 0.0;
+        for (int k = 0; k < NZ; ++k) {
+            const double w = static_cast<double>(c.rhob[k]) * static_cast<double>(c.dzs[k]);
+            const double qv = static_cast<double>(c.qv_v[k]);
+            const double qc = static_cast<double>(c.qc_v[k]);
+            const double th = static_cast<double>(c.thb[k] + c.thp_v[k]);
+            const double pi = static_cast<double>(c.pib[k]);
+            qt_int  += w * (qv + qc);
+            thl_int += w * (th - (echo::phys::Lv / (echo::phys::cp * pi)) * qc);
+        }
+    };
+
+    // 14.1 BOMEX moist shallow-Cu: exact (theta_l, q_t) conservation & active moisture pumping above h_pbl
+    SimplePBLCol col_moist, col_dry, col_res;
+    init_bomex_col(col_moist, 0.0175, 0.0);     // Near-saturated marine PBL (LCL ~ 550 m -> shallow Cu!)
+    init_bomex_col(col_dry,   0.0020, 0.0);     // Dry CBL (ql_up == 0 -> strictly confined < h_pbl!)
+    init_bomex_col(col_res,   0.0175, 3.0e-4);  // Resolved deep cloud (qc = 0.3 g/kg >= 2e-4 -> f_res == 0!)
+
+    double qt_m0, thl_m0, qt_r0, thl_r0;
+    col_integrals(col_moist, qt_m0, thl_m0);
+    col_integrals(col_res,   qt_r0, thl_r0);
+    const double qv_aloft_m0 = static_cast<double>(col_moist.qv_v[8]); // z = 850 m (> h_pbl)
+    const double qv_aloft_d0 = static_cast<double>(col_dry.qv_v[8]);
+    const double qv_aloft_r0 = static_cast<double>(col_res.qv_v[8]);
+
+    const double dt = 60.0;
+    const int nsteps = 10;
+    for (int s = 0; s < nsteps; ++s) {
+        echo::turbulence::step_pbl_scalars_and_tke_column<64>(col_moist, NZ, dt, echo::Real(4000.0), true, true);
+        echo::turbulence::step_pbl_scalars_and_tke_column<64>(col_dry,   NZ, dt, echo::Real(4000.0), true, true);
+        echo::turbulence::step_pbl_scalars_and_tke_column<64>(col_res,   NZ, dt, echo::Real(4000.0), true, true);
+    }
+
+    double qt_m1, thl_m1, qt_r1, thl_r1;
+    col_integrals(col_moist, qt_m1, thl_m1);
+    col_integrals(col_res,   qt_r1, thl_r1);
+    const double exp_dqt  = (col_moist.lhfx_v / echo::phys::Lv) * dt * nsteps;
+    const double exp_dthl = (col_moist.hfx_v / (echo::phys::cp * static_cast<double>(col_moist.pib[0]))) * dt * nsteps;
+    const double rel_qt_m  = std::abs((qt_m1 - qt_m0) - exp_dqt) / std::max(1.0, qt_m0);
+    const double rel_thl_m = std::abs((thl_m1 - thl_m0) - exp_dthl) / std::max(1.0, thl_m0);
+    const double rel_qt_r  = std::abs((qt_r1 - qt_r0) - exp_dqt) / std::max(1.0, qt_r0);
+    const double dqv_m_aloft = static_cast<double>(col_moist.qv_v[8]) - qv_aloft_m0;
+    const double dqv_d_aloft = static_cast<double>(col_dry.qv_v[8])   - qv_aloft_d0;
+    const double dqv_r_aloft = static_cast<double>(col_res.qv_v[8])   - qv_aloft_r0;
+
+    std::cout << std::scientific << std::setprecision(3)
+              << "  [14.1] BOMEX EDMF-M: rel_qt_err=" << rel_qt_m << ", rel_thl_err=" << rel_thl_m
+              << ", dqv(850m) moist=" << dqv_m_aloft << ", dry=" << dqv_d_aloft
+              << ", resolved_qc=" << dqv_r_aloft << "\n";
+    check(rel_qt_m < 1.0e-5 && rel_thl_m < 1.0e-5 && rel_qt_r < 1.0e-5,
+          "Phase B2.1 (14.1): EDMF-M conserves column total water & theta_l to <1e-5");
+    check(dqv_m_aloft > 2.0e-5 && dqv_m_aloft > 3.0 * std::max(1.0e-7, dqv_d_aloft),
+          "Phase B2.1 (14.2): Moist shallow-Cu transports qv above h_pbl while dry CBL stays confined");
+    check(dqv_r_aloft < dqv_m_aloft,
+          "Phase B2.1 (14.3): Resolved deep convection (qc>=2e-4) smoothly tapers EDMF-M mass flux");
+}
+
+// ============================================================================
+// 15. Phase B2.2: GVF + USDA 12-Class Soil LUT + Prognostic Moisture Bucket
+// ============================================================================
+void test_phase_b2_gvf_usda_soil_and_bucket() {
+    std::cout << "\n[Test 15] Phase B2.2: GVF + USDA 12-Class Soil LUT + Prognostic Moisture Bucket\n";
+
+    struct LegacySfcCol {
+        echo::Real sw_dn_v = echo::Real(600.0), sw_net_v = echo::Real(480.0), lw_dn_v = echo::Real(320.0), lw_net_v = echo::Real(-60.0);
+        echo::Real tsoil_v[4] = {echo::Real(288.0), echo::Real(287.0), echo::Real(286.0), echo::Real(285.0)};
+        echo::Real qsoil0_v = echo::Real(0.24), swe_v = echo::Real(0.0), tice_v = echo::Real(268.0), tskin_v = echo::Real(289.0);
+        echo::Real hfx_v = echo::Real(0.0), lhfx_v = echo::Real(0.0), ustar_v = echo::Real(0.25);
+        echo::Real taux_v = echo::Real(0.0), tauy_v = echo::Real(0.0);
+        echo::Real t2m_v = echo::Real(288.0), q2m_v = echo::Real(0.008), u10m_v = echo::Real(4.0), v10m_v = echo::Real(0.0);
+        echo::Real soil_avail_v = echo::Real(0.45);
+        ECHO_INLINE echo::Real dz0() const { return echo::Real(40.0); }
+        ECHO_INLINE echo::Real u1() const { return echo::Real(5.0); }
+        ECHO_INLINE echo::Real v1() const { return echo::Real(0.0); }
+        ECHO_INLINE echo::Real pi1() const { return echo::Real(1.0); }
+        ECHO_INLINE echo::Real rho1() const { return echo::Real(1.2); }
+        ECHO_INLINE echo::Real th1() const { return echo::Real(288.5); }
+        ECHO_INLINE echo::Real qv1() const { return echo::Real(0.0075); }
+        ECHO_INLINE echo::Real land_mask() const { return echo::Real(1.0); }
+        ECHO_INLINE echo::Real z0_land() const { return echo::Real(0.15); }
+        ECHO_INLINE echo::Real emiss_land() const { return echo::Real(0.96); }
+        ECHO_INLINE echo::Real soil_avail() const { return soil_avail_v; }
+        ECHO_INLINE echo::Real q_soil0() const { return qsoil0_v; }
+        ECHO_INLINE echo::Real sst() const { return echo::Real(285.0); }
+        ECHO_INLINE echo::Real ice_frac() const { return echo::Real(0.0); }
+        ECHO_INLINE echo::Real sw_down() const { return sw_dn_v; }
+        ECHO_INLINE echo::Real sw_net() const { return sw_net_v; }
+        ECHO_INLINE echo::Real lw_down() const { return lw_dn_v; }
+        ECHO_INLINE echo::Real& lw_net() { return lw_net_v; }
+        ECHO_INLINE echo::Real& t_soil(int l) { return tsoil_v[l]; }
+        ECHO_INLINE echo::Real& snow_swe() { return swe_v; }
+        ECHO_INLINE echo::Real& t_ice() { return tice_v; }
+        ECHO_INLINE echo::Real& t_skin() { return tskin_v; }
+        ECHO_INLINE echo::Real& hfx() { return hfx_v; }
+        ECHO_INLINE echo::Real& lhfx() { return lhfx_v; }
+        ECHO_INLINE echo::Real& ustar() { return ustar_v; }
+        ECHO_INLINE echo::Real& taux() { return taux_v; }
+        ECHO_INLINE echo::Real& tauy() { return tauy_v; }
+        ECHO_INLINE echo::Real& t2m() { return t2m_v; }
+        ECHO_INLINE echo::Real& q2m() { return q2m_v; }
+        ECHO_INLINE echo::Real& u10m() { return u10m_v; }
+        ECHO_INLINE echo::Real& v10m() { return v10m_v; }
+    };
+
+    struct UsdaGvfSfcCol : LegacySfcCol {
+        echo::Real gvf_v = echo::Real(-1.0);
+        int soil_type_v = 0;
+        echo::Real qsoil_v[4] = {echo::Real(0.24), echo::Real(0.24), echo::Real(0.24), echo::Real(0.24)};
+        ECHO_INLINE echo::Real gvf() const { return gvf_v; }
+        ECHO_INLINE int soil_type() const { return soil_type_v; }
+        ECHO_INLINE echo::Real q_soil0() const { return qsoil_v[0]; }
+    };
+
+    // 15.1 Exact 0-ULP sentinel bit-identity (gvf = -1, soil_type = 0 vs legacy accessor)
+    LegacySfcCol c_leg;
+    UsdaGvfSfcCol c_sent;
+    for (int s = 0; s < 10; ++s) {
+        echo::surface::step_surface_column(c_leg, 60.0);
+        echo::surface::step_surface_column(c_sent, 60.0);
+    }
+    const double diff_sent = std::abs(static_cast<double>(c_leg.tskin_v - c_sent.tskin_v)) +
+                             std::abs(static_cast<double>(c_leg.hfx_v   - c_sent.hfx_v)) +
+                             std::abs(static_cast<double>(c_leg.lhfx_v  - c_sent.lhfx_v)) +
+                             std::abs(static_cast<double>(c_leg.t2m_v   - c_sent.t2m_v));
+    std::cout << std::scientific << std::setprecision(3)
+              << "  [15.1] Sentinel (gvf=-1, soil_type=0) bit-identity diff=" << diff_sent << "\n";
+    check(diff_sent == 0.0, "Phase B2.2 (15.1): Sentinel gvf=-1 & soil_type=0 give exact 0-ULP bit-identity");
+
+    // 15.2 Arid Sand (soil_type=1, gvf=0.05) vs Lush Silt Loam (soil_type=4, gvf=0.85) diurnal amplitude + refresh parity
+    UsdaGvfSfcCol c_sand, c_loam;
+    c_sand.soil_type_v = 1; c_sand.gvf_v = echo::Real(0.05); c_sand.qsoil_v[0] = echo::Real(0.08);
+    c_loam.soil_type_v = 4; c_loam.gvf_v = echo::Real(0.85); c_loam.qsoil_v[0] = echo::Real(0.32);
+    for (int s = 0; s < 120; ++s) {
+        c_sand.sw_dn_v = echo::Real(700.0); c_sand.sw_net_v = echo::Real(560.0);
+        c_loam.sw_dn_v = echo::Real(700.0); c_loam.sw_net_v = echo::Real(560.0);
+        echo::surface::step_surface_column(c_sand, 60.0);
+        echo::surface::step_surface_column(c_loam, 60.0);
+    }
+    const double tday_sand = static_cast<double>(c_sand.tskin_v);
+    const double tday_loam = static_cast<double>(c_loam.tskin_v);
+    for (int s = 0; s < 120; ++s) {
+        c_sand.sw_dn_v = echo::Real(0.0); c_sand.sw_net_v = echo::Real(0.0); c_sand.lw_dn_v = echo::Real(270.0);
+        c_loam.sw_dn_v = echo::Real(0.0); c_loam.sw_net_v = echo::Real(0.0); c_loam.lw_dn_v = echo::Real(270.0);
+        echo::surface::step_surface_column(c_sand, 60.0);
+        echo::surface::step_surface_column(c_loam, 60.0);
+    }
+    const double amp_sand = tday_sand - static_cast<double>(c_sand.tskin_v);
+    const double amp_loam = tday_loam - static_cast<double>(c_loam.tskin_v);
+
+    // Refresh parity check under active gvf & soil_type (converge ustar at dt=0, then compare exact 0-ULP parity!)
+    UsdaGvfSfcCol c_par;
+    c_par.soil_type_v = 3; c_par.gvf_v = echo::Real(0.65); c_par.qsoil_v[0] = echo::Real(0.22);
+    echo::surface::step_surface_column(c_par, 0.0);
+    echo::surface::step_surface_column(c_par, 0.0);
+    const echo::Real t2_ref_before = c_par.t2m_v;
+    const echo::Real q2_ref_before = c_par.q2m_v;
+    echo::surface::refresh_u10m_v10m_column(c_par);
+    const double dt2_par = std::abs(static_cast<double>(c_par.t2m_v - t2_ref_before));
+    const double dq2_par = std::abs(static_cast<double>(c_par.q2m_v - q2_ref_before));
+
+    std::cout << std::fixed << std::setprecision(2)
+              << "  [15.2] Diurnal T_skin amp: Sand(gvf=0.05)=" << amp_sand << " K vs Loam(gvf=0.85)=" << amp_loam
+              << " K | refresh parity dT2=" << std::setprecision(6) << dt2_par << " K, dQ2=" << dq2_par << "\n";
+    check(amp_sand > amp_loam + 1.5 && dt2_par < 1.0e-4 && dq2_par < 1.0e-6,
+          "Phase B2.2 (15.2): Arid Sand has higher diurnal amplitude than lush Silt Loam & refresh matches FP32 parity");
+
+    // 15.3 Prognostic top-2-layer moisture bucket (infiltration, ET, [wilt, sat] bounds, snow/arid/dt=0 guards)
+    struct BucketSfcCol : UsdaGvfSfcCol {
+        ECHO_INLINE echo::Real& q_soil(int l) { return qsoil_v[l]; }
+    };
+    BucketSfcCol c_rain, c_et, c_snow, c_arid, c_dt0;
+    c_rain.soil_type_v = 4; c_rain.gvf_v = echo::Real(0.5); c_rain.qsoil_v[0] = echo::Real(0.25); c_rain.qsoil_v[1] = echo::Real(0.25);
+    c_et.soil_type_v   = 4; c_et.gvf_v   = echo::Real(0.5); c_et.qsoil_v[0]   = echo::Real(0.25); c_et.qsoil_v[1]   = echo::Real(0.25);
+    c_snow.soil_type_v = 4; c_snow.gvf_v = echo::Real(0.5); c_snow.qsoil_v[0] = echo::Real(0.25); c_snow.swe_v = echo::Real(30.0);
+    c_arid.soil_type_v = 0; c_arid.gvf_v = echo::Real(0.1); c_arid.qsoil_v[0] = echo::Real(0.06); c_arid.qsoil_v[1] = echo::Real(0.06);
+    c_dt0.soil_type_v  = 0; c_dt0.gvf_v  = echo::Real(0.5); c_dt0.qsoil_v[0]  = echo::Real(0.06); c_dt0.qsoil_v[1]  = echo::Real(0.06);
+    echo::surface::step_surface_column(c_rain, 60.0, echo::Real(0.0), echo::Real(25.0)); // +25 mm rain
+    for (int s = 0; s < 60; ++s) echo::surface::step_surface_column(c_et, 60.0);
+    echo::surface::step_surface_column(c_snow, 60.0, echo::Real(0.0), echo::Real(10.0));
+    echo::surface::step_surface_column(c_arid, 60.0); // Sub-wilting arid soil with rain=0 must NOT create water!
+    echo::surface::step_surface_column(c_dt0,  0.0);  // dt=0 diagnostic call must NOT mutate q_soil!
+    const auto sp4 = echo::surface::usda_soil_props(4);
+    std::cout << std::fixed << std::setprecision(4)
+              << "  [15.3] Bucket q_soil0: rain=" << c_rain.qsoil_v[0] << " (>0.25, <=" << sp4.theta_sat
+              << "), ET=" << c_et.qsoil_v[0] << " (<0.25, >=" << sp4.theta_wilt
+              << "), snow=" << c_snow.qsoil_v[0] << ", arid=" << c_arid.qsoil_v[0]
+              << ", dt0=" << c_dt0.qsoil_v[0] << "\n";
+    check(c_rain.qsoil_v[0] > echo::Real(0.25) && c_rain.qsoil_v[0] <= sp4.theta_sat &&
+              c_et.qsoil_v[0] < echo::Real(0.25) && c_et.qsoil_v[0] >= sp4.theta_wilt &&
+              c_et.qsoil_v[1] < echo::Real(0.25) && c_snow.qsoil_v[0] == echo::Real(0.25) &&
+              c_arid.qsoil_v[0] <= echo::Real(0.06) && c_arid.qsoil_v[1] <= echo::Real(0.06) &&
+              c_dt0.qsoil_v[0] == echo::Real(0.06) && c_dt0.qsoil_v[1] == echo::Real(0.06),
+          "Phase B2.2 (15.3): Top-2-layer moisture bucket infiltrates rain, depletes ET, respects [wilt,sat], snow, arid & dt=0");
+}
+
+// ============================================================================
+// 16. Phase B2.3: Lott-Miller OGWD + Low-Level Blocking & Mount Logan Cliff
+// ============================================================================
+void test_phase_b2_ogwd_blocking_and_rotational_symmetry() {
+    std::cout << "\n[Test 16] Phase B2.3: Lott-Miller OGWD + Low-Level Blocking & Rotational Symmetry\n";
+
+    // 16.1 Flat/ocean zero-drag & 0 B slab allocation (sigma_h <= 10 m)
+    {
+        echo::GridConfig gcfg;
+        gcfg.nx = 8; gcfg.ny = 8; gcfg.nz = 24; gcfg.dx = 4000.0; gcfg.dy = 4000.0; gcfg.z_top = 12000.0;
+        gcfg.bc_x = echo::BoundaryType::Periodic; gcfg.bc_y = echo::BoundaryType::Periodic;
+        echo::Grid g0(gcfg), g8(gcfg);
+        Kokkos::deep_copy(g0.sigma_h, echo::Real(0.0));
+        Kokkos::deep_copy(g8.sigma_h, echo::Real(8.0)); // Below 10 m OGWD gate
+        echo::ReferenceState r0(g0), r8(g8);
+        r0.init_constant_N(g0, 290.0, 0.012);
+        r8.init_constant_N(g8, 290.0, 0.012);
+        echo::State s0(gcfg), s8(gcfg);
+        Kokkos::deep_copy(s0.u, echo::Real(15.0)); Kokkos::deep_copy(s8.u, echo::Real(15.0));
+        echo::ModelConfig mc; mc.enable_pbl_tke = true; mc.enable_surface = false; mc.enable_microphysics = false;
+        echo::turbulence::step_pbl_tke(g0, r0, mc, s0, 60.0);
+        echo::turbulence::step_pbl_tke(g8, r8, mc, s8, 60.0);
+        check(s0.ogwd_u_slab.size() == 0 && s8.ogwd_u_slab.size() == 0,
+              "Phase B2.3 (16.1): sigma_h <= 10 m allocates 0 B ogwd_u_slab and launches 0 OGWD kernels");
+    }
+
+    // 16.2 Direct column invariants: low-Fr blocking (no sign flip at dt=60s) & critical-level conservation + U_perp untouched
+    {
+        constexpr int NZ = 30;
+        struct ColOGWD {
+            echo::Real u[NZ], v[NZ], thv_a[NZ], rho_a[NZ], z[NZ], dz[NZ];
+            mutable echo::Real u_out[NZ], v_out[NZ];
+            ECHO_INLINE echo::Real u_val(int k) const { return u[k]; }
+            ECHO_INLINE echo::Real v_val(int k) const { return v[k]; }
+            ECHO_INLINE echo::Real thv(int k) const { return thv_a[k]; }
+            ECHO_INLINE echo::Real rho(int k) const { return rho_a[k]; }
+            ECHO_INLINE echo::Real z_agl(int k) const { return z[k]; }
+            ECHO_INLINE echo::Real dz_s(int k) const { return dz[k]; }
+            ECHO_INLINE void write_face(int k, echo::Real val) const { u_out[k] = val; }
+        };
+        struct ColOGWDV : ColOGWD {
+            ECHO_INLINE void write_face(int k, echo::Real val) const { v_out[k] = val; }
+        };
+
+        // (a) Low-Froude blocking (U=1.8 m/s, N=0.015, sig=250 m -> Fr = 0.48 < 0.8 -> Z_blk = 200 m)
+        ColOGWD c_blk;
+        for (int k = 0; k < NZ; ++k) {
+            const double zk = (k + 0.5) * 100.0;
+            c_blk.z[k]     = static_cast<echo::Real>(zk);
+            c_blk.dz[k]    = echo::Real(100.0);
+            c_blk.thv_a[k] = static_cast<echo::Real>(285.0 * std::exp(0.015 * 0.015 * zk / echo::phys::g));
+            c_blk.rho_a[k] = static_cast<echo::Real>(1.2 * std::exp(-zk / 8500.0));
+            c_blk.u[k]     = echo::Real(1.8);
+            c_blk.v[k]     = echo::Real(0.0);
+            c_blk.u_out[k] = echo::Real(1.8);
+        }
+        echo::turbulence::step_pbl_ogwd_column<64>(c_blk, NZ, 60.0, echo::Real(4000.0), echo::Real(250.0), true);
+        const double u0_blk = static_cast<double>(c_blk.u_out[0]);
+        check(u0_blk > 0.0 && u0_blk < 1.795,
+              "Phase B2.3 (16.2a): Low-Fr mountain blocking decelerates low-level flow with zero sign flip at dt=60s");
+
+        // (b) Critical-level wave breaking (u drops to 0 at k=12, z=5 km) with orthogonal jet v=20 m/s aloft
+        ColOGWD c_crit_u;
+        ColOGWDV c_crit_v;
+        for (int k = 0; k < NZ; ++k) {
+            const double zk = (k + 0.5) * 400.0;
+            const double uk = (k < 12) ? (15.0 * (1.0 - 0.06 * k)) : -3.0;
+            const double vk = (k >= 6) ? 20.0 : 0.0;
+            c_crit_u.z[k] = c_crit_v.z[k] = static_cast<echo::Real>(zk);
+            c_crit_u.dz[k] = c_crit_v.dz[k] = echo::Real(400.0);
+            c_crit_u.thv_a[k] = c_crit_v.thv_a[k] = static_cast<echo::Real>(290.0 * std::exp(0.012 * 0.012 * zk / echo::phys::g));
+            c_crit_u.rho_a[k] = c_crit_v.rho_a[k] = static_cast<echo::Real>(1.2 * std::exp(-zk / 8500.0));
+            c_crit_u.u[k] = c_crit_v.u[k] = static_cast<echo::Real>(uk);
+            c_crit_u.v[k] = c_crit_v.v[k] = static_cast<echo::Real>(vk);
+            c_crit_u.u_out[k] = static_cast<echo::Real>(uk);
+            c_crit_v.v_out[k] = static_cast<echo::Real>(vk);
+        }
+        echo::turbulence::step_pbl_ogwd_column<64>(c_crit_u, NZ, 60.0, echo::Real(4000.0), echo::Real(250.0), true);
+        echo::turbulence::step_pbl_ogwd_column<64>(c_crit_v, NZ, 60.0, echo::Real(4000.0), echo::Real(250.0), false);
+        const double du_subcrit = static_cast<double>(c_crit_u.u[11] - c_crit_u.u_out[11]); // Layer k-1 absorbs critical-level tau!
+        const double du_above   = std::abs(static_cast<double>(c_crit_u.u[14] - c_crit_u.u_out[14]));
+        const double dv_ortho   = std::abs(static_cast<double>(c_crit_v.v[11] - c_crit_v.v_out[11]));
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [16.2] Blocking u0=1.8->" << u0_blk << " | Critical-level du(k-1)=" << du_subcrit
+                  << ", du_above=" << du_above << ", dv_ortho=" << dv_ortho << "\n";
+        check(du_subcrit > 1.0e-3 && static_cast<double>(c_crit_u.u_out[11]) > 0.0 &&
+                  du_above < 1.0e-6 && dv_ortho < 1.0e-6,
+              "Phase B2.3 (16.2b): Critical level deposits momentum cleanly into layer k-1 without touching U_perp or above");
+    }
+
+    // 16.3 Exact 90-deg rotational invariance of staggered J-slab OGWD (zero ogwd_u-before-ogwd_v bias!)
+    {
+        echo::GridConfig gcfg;
+        gcfg.nx = 8; gcfg.ny = 8; gcfg.nz = 24; gcfg.dx = 4000.0; gcfg.dy = 4000.0; gcfg.z_top = 12000.0;
+        gcfg.bc_x = echo::BoundaryType::Periodic; gcfg.bc_y = echo::BoundaryType::Periodic;
+        echo::Grid g(gcfg);
+        Kokkos::deep_copy(g.sigma_h, echo::Real(200.0));
+        echo::ReferenceState ref(g);
+        ref.init_constant_N(g, 290.0, 0.012);
+        echo::State sA(gcfg), sB(gcfg);
+        Kokkos::deep_copy(sA.u, echo::Real(18.0)); Kokkos::deep_copy(sA.v, echo::Real(12.0));
+        Kokkos::deep_copy(sB.u, echo::Real(-12.0)); Kokkos::deep_copy(sB.v, echo::Real(18.0));
+        echo::ModelConfig mc; mc.enable_pbl_tke = true; mc.enable_surface = false; mc.enable_microphysics = false;
+        echo::turbulence::step_pbl_tke(g, ref, mc, sA, 60.0);
+        echo::turbulence::step_pbl_tke(g, ref, mc, sB, 60.0);
+        auto huA = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, sA.u);
+        auto hvA = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, sA.v);
+        auto huB = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, sB.u);
+        auto hvB = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, sB.v);
+        double max_rot_err_all = 0.0, max_rot_err_aloft = 0.0;
+        const int jc = gcfg.ng + 4, ic = gcfg.ng + 4;
+        auto h_zs = g.host_z_s();
+        for (int k = 0; k < gcfg.nz; ++k) {
+            const double eu = std::abs(static_cast<double>(huA(0, k, jc, ic) - hvB(0, k, jc, ic)));
+            const double ev = std::abs(static_cast<double>(hvA(0, k, jc, ic) + huB(0, k, jc, ic)));
+            const double ek = std::max(eu, ev);
+            max_rot_err_all = std::max(max_rot_err_all, ek);
+            if (static_cast<double>(h_zs(k, jc, ic)) > 4600.0) {
+                max_rot_err_aloft = std::max(max_rot_err_aloft, ek); // Pure OGWD (above 4.5 km TOFD cutoff)
+            }
+        }
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  [16.3] 90-deg rotational invariance: pure_ogwd_aloft=" << max_rot_err_aloft
+                  << " m/s, full_col=" << max_rot_err_all << " m/s\n";
+        check(max_rot_err_aloft < 1.0e-5 && max_rot_err_all < 1.0e-4,
+              "Phase B2.3 (16.3): Staggered J-slab OGWD is 90-deg rotationally invariant (aloft <1e-5 m/s)");
+    }
+
+    // 16.4 30-deg Mount Logan cliff slope consistency with active OGWD (sigma_h = 200 m): Delta(omega) < 1e-4 m/s
+    {
+        echo::GridConfig gcfg;
+        gcfg.nx = 16; gcfg.ny = 1; gcfg.nz = 24; gcfg.dx = 2000.0; gcfg.dy = 2000.0; gcfg.z_top = 12000.0;
+        gcfg.bc_x = echo::BoundaryType::Open; gcfg.bc_y = echo::BoundaryType::Periodic;
+        echo::Grid g(gcfg);
+        auto h_ht = Kokkos::create_mirror_view(g.h_topo);
+        for (int j = 0; j < gcfg.ny_tot(); ++j) {
+            for (int i = 0; i < gcfg.nx_tot(); ++i) {
+                const int ii = std::max(0, std::min(gcfg.nx - 1, i - gcfg.ng));
+                h_ht(j, i) = static_cast<echo::Real>(std::min(4800.0, 1150.0 * ii));
+            }
+        }
+        g.set_terrain(h_ht);
+        Kokkos::deep_copy(g.sigma_h, echo::Real(200.0));
+        echo::ReferenceState ref(g);
+        ref.init_constant_N(g, 285.0, 0.012);
+        echo::State st(gcfg);
+        Kokkos::deep_copy(st.u, echo::Real(25.0));
+        auto hw0 = Kokkos::create_mirror_view(st.w);
+        auto hu0 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.u);
+        auto hgx = g.host_gx_w();
+        auto hmsf = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, g.msf);
+        const int ng = gcfg.ng, j0 = ng;
+        for (int i = ng; i < ng + gcfg.nx; ++i) {
+            const double u_lo0 = 0.5 * (static_cast<double>(hu0(0, 0, j0, i)) + static_cast<double>(hu0(0, 0, j0, i + 1)));
+            hw0(0, 0, j0, i) = static_cast<echo::Real>(static_cast<double>(hmsf(j0, i)) * u_lo0 * static_cast<double>(hgx(0, j0, i)));
+            for (int k = 1; k < gcfg.nz; ++k) {
+                const double u_m = 0.25 * (static_cast<double>(hu0(0, k - 1, j0, i)) + static_cast<double>(hu0(0, k - 1, j0, i + 1)) +
+                                           static_cast<double>(hu0(0, k,     j0, i)) + static_cast<double>(hu0(0, k,     j0, i + 1)));
+                hw0(0, k, j0, i) = static_cast<echo::Real>(static_cast<double>(hmsf(j0, i)) * u_m * static_cast<double>(hgx(k, j0, i)));
+            }
+        }
+        Kokkos::deep_copy(st.w, hw0);
+        echo::ModelConfig mc; mc.enable_pbl_tke = true; mc.enable_surface = false; mc.enable_microphysics = false;
+        echo::turbulence::step_pbl_tke(g, ref, mc, st, 60.0);
+        auto hu1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.u);
+        auto hw1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.w);
+        double max_domega = 0.0;
+        for (int i = ng + 2; i < ng + gcfg.nx - 2; ++i) {
+            for (int k = 1; k < gcfg.nz; ++k) {
+                const double u_m = 0.25 * (static_cast<double>(hu1(0, k - 1, j0, i)) + static_cast<double>(hu1(0, k - 1, j0, i + 1)) +
+                                           static_cast<double>(hu1(0, k,     j0, i)) + static_cast<double>(hu1(0, k,     j0, i + 1)));
+                const double omega = static_cast<double>(hw1(0, k, j0, i)) -
+                                     static_cast<double>(hmsf(j0, i)) * u_m * static_cast<double>(hgx(k, j0, i));
+                max_domega = std::max(max_domega, std::abs(omega));
+            }
+        }
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  [16.4] Steep ramp + OGWD (sig=200m): max|Delta(omega)|=" << max_domega << " m/s\n";
+        check(max_domega < 1.0e-4,
+              "Phase B2.3 (16.4): OGWD + blocking inside w_slope_project preserves Delta(omega) == 0 (<1e-4 m/s)");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -2830,6 +3277,9 @@ int main(int argc, char* argv[]) {
         test_p3_rime_density_and_porosity_sublimation();
         test_track2_and_track3_pbl_sfc_fixes();
         test_council_pbl_rad_sfc_invariants();
+        test_phase_b2_edmf_moist_shallow_cu();
+        test_phase_b2_gvf_usda_soil_and_bucket();
+        test_phase_b2_ogwd_blocking_and_rotational_symmetry();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";

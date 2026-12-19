@@ -10,7 +10,8 @@ struct CGridSurfaceColumn {
     View4D<Real> v_u, v_v, v_thp, v_pip, v_qv;
     ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
     Grid::MetricView v_dz_s;
-    View2D<Real> v_land_mask, v_z0_land, v_emiss_land, v_soil_avail, v_sst, v_ice_frac;
+    View2D<Real> v_land_mask, v_z0_land, v_emiss_land, v_soil_avail, v_gvf, v_sst, v_ice_frac;
+    View2D<int>  v_soil_type;
     View4D<Real> v_t_soil, v_q_soil;
     View3D<Real> v_snow_swe, v_t_ice, v_t_skin;
     View3D<Real> v_hfx, v_lhfx, v_ustar, v_taux, v_tauy, v_sw_down, v_sw_net, v_lw_down, v_lw_net, v_t2m, v_q2m, v_u10m, v_v10m;
@@ -27,7 +28,10 @@ struct CGridSurfaceColumn {
     ECHO_INLINE Real z0_land() const    { return v_z0_land(j, i); }
     ECHO_INLINE Real emiss_land() const { return v_emiss_land(j, i); }
     ECHO_INLINE Real soil_avail() const { return v_soil_avail(j, i); }
+    ECHO_INLINE Real gvf() const        { return v_gvf(j, i); }
+    ECHO_INLINE int  soil_type() const  { return v_soil_type(j, i); }
     ECHO_INLINE Real q_soil0() const    { return v_q_soil(e, 0, j, i); }
+    ECHO_INLINE Real& q_soil(int l)     { return v_q_soil(e, l, j, i); }
     ECHO_INLINE Real sst() const        { return v_sst(j, i); }
     ECHO_INLINE Real ice_frac() const   { return v_ice_frac(j, i); }
     ECHO_INLINE Real sw_down() const     { return v_sw_down(e, j, i); }
@@ -55,7 +59,8 @@ struct CGridSurfaceRefreshColumn {
     View4D<Real> v_u, v_v, v_thp, v_pip, v_qv, v_t_soil, v_q_soil;
     ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
     Grid::MetricView v_dz_s;
-    View2D<Real> v_land_mask, v_z0_land, v_soil_avail, v_sst, v_ice_frac;
+    View2D<Real> v_land_mask, v_z0_land, v_soil_avail, v_gvf, v_sst, v_ice_frac;
+    View2D<int>  v_soil_type;
     View3D<Real> v_snow_swe, v_t_ice, v_t_skin, v_sw_down, v_ustar, v_u10m, v_v10m, v_t2m, v_q2m;
 
     ECHO_INLINE Real dz0() const        { return v_dz_s(0, j, i); }
@@ -68,6 +73,8 @@ struct CGridSurfaceRefreshColumn {
     ECHO_INLINE Real land_mask() const  { return v_land_mask(j, i); }
     ECHO_INLINE Real z0_land() const    { return v_z0_land(j, i); }
     ECHO_INLINE Real soil_avail() const { return v_soil_avail(j, i); }
+    ECHO_INLINE Real gvf() const        { return v_gvf(j, i); }
+    ECHO_INLINE int  soil_type() const  { return v_soil_type(j, i); }
     ECHO_INLINE Real q_soil0() const    { return v_q_soil(e, 0, j, i); }
     ECHO_INLINE Real sst() const        { return v_sst(j, i); }
     ECHO_INLINE Real ice_frac() const   { return v_ice_frac(j, i); }
@@ -109,6 +116,8 @@ void step_surface(const Grid& grid, const ReferenceState& ref,
     auto z0_land    = state.sfc.z0_land;
     auto emiss_land = state.sfc.emiss_land;
     auto soil_avail = state.sfc.soil_avail;
+    auto gvf        = state.sfc.gvf;
+    auto soil_type  = state.sfc.soil_type;
     auto sst        = state.sfc.sst;
     auto ice_frac   = state.sfc.ice_frac;
 
@@ -140,7 +149,7 @@ void step_surface(const Grid& grid, const ReferenceState& ref,
                 e, j, i,
                 u, v, thp, pip, qv,
                 th_bar, pi_bar, rho_bar, dz_s,
-                land_mask, z0_land, emiss_land, soil_avail, sst, ice_frac,
+                land_mask, z0_land, emiss_land, soil_avail, gvf, sst, ice_frac, soil_type,
                 t_soil, q_soil, snow_swe, t_ice, t_skin,
                 hfx, lhfx, ustar, taux, tauy, sw_down, sw_net, lw_down, lw_net, t2m, q2m, u10m, v10m
             };
@@ -162,7 +171,8 @@ void refresh_surface_diagnostics(const Grid& grid, const ReferenceState& ref,
     auto th_bar = ref.theta_bar, pi_bar = ref.pi_bar, rho_bar = ref.rho_bar;
     auto dz_s = grid.dz_s;
     auto land_mask = state.sfc.land_mask, z0_land = state.sfc.z0_land;
-    auto soil_avail = state.sfc.soil_avail, sst = state.sfc.sst, ice_frac = state.sfc.ice_frac;
+    auto soil_avail = state.sfc.soil_avail, gvf = state.sfc.gvf, sst = state.sfc.sst, ice_frac = state.sfc.ice_frac;
+    auto soil_type  = state.sfc.soil_type;
     auto snow_swe = state.sfc.snow_swe, t_ice = state.sfc.t_ice, t_skin = state.sfc.t_skin;
     auto sw_down = state.sfc.sw_down;
     auto ustar = state.sfc.ustar, u10m = state.sfc.u10m, v10m = state.sfc.v10m;
@@ -176,7 +186,7 @@ void refresh_surface_diagnostics(const Grid& grid, const ReferenceState& ref,
                 e, j, i,
                 u, v, thp, pip, qv, t_soil, q_soil,
                 th_bar, pi_bar, rho_bar, dz_s,
-                land_mask, z0_land, soil_avail, sst, ice_frac,
+                land_mask, z0_land, soil_avail, gvf, sst, ice_frac, soil_type,
                 snow_swe, t_ice, t_skin, sw_down, ustar, u10m, v10m, t2m, q2m
             };
             refresh_u10m_v10m_column(col);

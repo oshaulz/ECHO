@@ -23,6 +23,8 @@ struct SurfaceState {
     View2D<Real> slope_x;        // Earth-relative terrain slope dh/dEast in [-0.8, 0.8]
     View2D<Real> slope_y;        // Earth-relative terrain slope dh/dNorth in [-0.8, 0.8]
     View2D<Real> sky_view;       // Horizon sky-view factor in [0.55, 1.0] (1.0 flat/ocean)
+    View2D<Real> gvf;            // Green vegetation fraction in [0, 1] (-1.0 sentinel = legacy default)
+    View2D<int>  soil_type;      // USDA 12-class soil texture 1..12 (0 sentinel = legacy silt loam)
 
     // Dynamic water/lake/ice fields from WCPS / GLERL / RIOPS (ny_tot, nx_tot)
     View2D<Real> sst;            // Lake / sea surface temperature [K]
@@ -67,6 +69,8 @@ struct SurfaceState {
         slope_x     = View2D<Real>("sfc.slope_x", ny_tot, nx_tot);
         slope_y     = View2D<Real>("sfc.slope_y", ny_tot, nx_tot);
         sky_view    = View2D<Real>("sfc.sky_view", ny_tot, nx_tot);
+        gvf         = View2D<Real>("sfc.gvf", ny_tot, nx_tot);
+        soil_type   = View2D<int>("sfc.soil_type", ny_tot, nx_tot);
 
         sst      = View2D<Real>("sfc.sst", ny_tot, nx_tot);
         ice_frac = View2D<Real>("sfc.ice_frac", ny_tot, nx_tot);
@@ -106,6 +110,8 @@ struct SurfaceState {
         Kokkos::deep_copy(slope_x, Real(0.0));
         Kokkos::deep_copy(slope_y, Real(0.0));
         Kokkos::deep_copy(sky_view, Real(1.0));
+        Kokkos::deep_copy(gvf, Real(-1.0));
+        Kokkos::deep_copy(soil_type, 0);
         Kokkos::deep_copy(sst, t_water_k);
         Kokkos::deep_copy(ice_frac, Real(0.0));
         Kokkos::deep_copy(t_soil, t_land_k);

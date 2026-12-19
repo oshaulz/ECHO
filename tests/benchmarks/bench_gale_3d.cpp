@@ -2342,8 +2342,158 @@ bool run_gate_1f() {
                   << ", dry_drift=" << std::scientific << std::setprecision(2) << std::max(dd0, dd20) << "\n";
     }
 
+    // Part 14: Phase B1 Clean Post-Physics 2nd-Order AB2 Horizontal Trajectories
+    //   - Translating balanced Lamb-Oseen cyclone (U_bg=20 m/s, V_max=20 m/s, R=14 km, alpha_si=0.50, T=480 s):
+    //     proves AB2 reduces dt=60s trajectory error vs Euler, lifts temporal convergence order, preserves
+    //     dry mass (<1e-12), auto-disables to 0 B when ab2_max_vram_gib=0.0 (bit-identical to OFF), and
+    //     resets history cleanly in import_from_state().
+    bool ok_part14 = false;
+    {
+        GridConfig c14;
+        c14.nx = 48; c14.ny = 48; c14.nz = 4; c14.ng = 3; c14.n_ens = 1;
+        c14.dx = 2000.0; c14.dy = 2000.0; c14.z_top = 4000.0;
+        c14.bc_x = BoundaryType::Periodic; c14.bc_y = BoundaryType::Periodic;
+        Grid g14(c14);
+        ReferenceState ref14(g14);
+        ref14.init_from_profile(g14, [](double) { return 300.0; }, [](double) { return 0.0; });
+
+        auto init_cyclone = [&](State& st) {
+            auto h_u   = Kokkos::create_mirror_view(st.u);
+            auto h_v   = Kokkos::create_mirror_view(st.v);
+            auto h_thp = Kokkos::create_mirror_view(st.theta_p);
+            auto h_pip = Kokkos::create_mirror_view(st.pi_p);
+            const double Lx = c14.nx * c14.dx, Ly = c14.ny * c14.dy;
+            const double xc = 0.5 * Lx, yc = 0.5 * Ly;
+            const double R  = 14000.0, Vmax = 20.0, Ubg = 20.0;
+            auto wrap = [](double d, double L) {
+                if (d > 0.5 * L) d -= L;
+                if (d < -0.5 * L) d += L;
+                return d;
+            };
+            for (int k = 0; k < c14.nz; ++k) {
+                for (int j = 0; j < c14.ny_tot(); ++j) {
+                    const double y = (j - c14.ng + 0.5) * c14.dy;
+                    const double dy_c = wrap(y - yc, Ly);
+                    for (int i = 0; i < c14.nx_tot(); ++i) {
+                        const double x = (i - c14.ng + 0.5) * c14.dx;
+                        const double dx_c = wrap(x - xc, Lx);
+                        const double r2 = (dx_c * dx_c + dy_c * dy_c) / (R * R);
+                        h_thp(0, k, j, i) = static_cast<Real>(4.0 * std::exp(-r2));
+                        const double phi  = -0.5 * Vmax * Vmax * std::exp(1.0 - r2);
+                        h_pip(0, k, j, i) = static_cast<Real>(phi / (phys::cp * 300.0));
+                    }
+                    for (int i = 0; i <= c14.nx_tot(); ++i) {
+                        const double x = (i - c14.ng) * c14.dx;
+                        const double dx_c = wrap(x - xc, Lx);
+                        const double r2 = (dx_c * dx_c + dy_c * dy_c) / (R * R);
+                        const double fac = (Vmax / R) * std::exp(0.5 * (1.0 - r2));
+                        h_u(0, k, j, i) = static_cast<Real>(Ubg - dy_c * fac);
+                    }
+                }
+                for (int j = 0; j <= c14.ny_tot(); ++j) {
+                    const double y = (j - c14.ng) * c14.dy;
+                    const double dy_c = wrap(y - yc, Ly);
+                    for (int i = 0; i < c14.nx_tot(); ++i) {
+                        const double x = (i - c14.ng + 0.5) * c14.dx;
+                        const double dx_c = wrap(x - xc, Lx);
+                        const double r2 = (dx_c * dx_c + dy_c * dy_c) / (R * R);
+                        const double fac = (Vmax / R) * std::exp(0.5 * (1.0 - r2));
+                        h_v(0, k, j, i) = static_cast<Real>(dx_c * fac);
+                    }
+                }
+            }
+            Kokkos::deep_copy(st.u, h_u);
+            Kokkos::deep_copy(st.v, h_v);
+            Kokkos::deep_copy(st.theta_p, h_thp);
+            Kokkos::deep_copy(st.pi_p, h_pip);
+        };
+
+        auto run_cyc = [&](double dt_run, bool ab2_on, double vram_cap,
+                           std::vector<double>& th_out, double& dry_drift,
+                           bool& active_out, size_t& bytes_out, bool& reset_ok_out) {
+            ModelConfig mc14;
+            mc14.dt = dt_run;
+            mc14.rayleigh_tau = 0.0;
+            mc14.enable_turbulence = false;
+            mc14.enable_microphysics = false;
+            GaleSettings gs14;
+            gs14.alpha_si = 0.50;
+            gs14.cheb_outer_iters = 8;
+            gs14.n_fast_modes = 4;
+            gs14.enable_ab2_traj = ab2_on;
+            gs14.ab2_max_vram_gib = vram_cap;
+
+            State st(c14);
+            init_cyclone(st);
+            Gale3DDycore dyc(g14, ref14, mc14, gs14);
+            dyc.set_diff_6th_factor(0.0);
+            dyc.set_diag_interval(1000);
+            dyc.import_from_state(st);
+            const int n_steps = static_cast<int>(std::llround(480.0 / dt_run));
+            dyc.advance(st, n_steps, dt_run);
+            Kokkos::fence();
+
+            active_out = dyc.ab2_traj_active();
+            bytes_out  = dyc.ab2_history_bytes();
+            const bool valid_after = dyc.ab2_history_valid();
+            dyc.import_from_state(st);
+            reset_ok_out = (active_out ? valid_after : !valid_after) && !dyc.ab2_history_valid();
+            dry_drift = dyc.last_stats().dry_mass_rel_drift;
+
+            auto h_th = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st.theta_p);
+            th_out.resize(static_cast<size_t>(c14.ny) * static_cast<size_t>(c14.nx));
+            for (int j = 0; j < c14.ny; ++j)
+                for (int i = 0; i < c14.nx; ++i)
+                    th_out[static_cast<size_t>(j) * c14.nx + i] = static_cast<double>(h_th(0, 1, c14.ng + j, c14.ng + i));
+        };
+
+        std::vector<double> th_ref, th_e60, th_e30, th_a60, th_a30, th_cap0;
+        double dd_ref = 0.0, dd_e60 = 0.0, dd_e30 = 0.0, dd_a60 = 0.0, dd_a30 = 0.0, dd_cap0 = 0.0;
+        bool act_ref = false, act_e60 = false, act_e30 = false, act_a60 = false, act_a30 = false, act_cap0 = false;
+        size_t b_ref = 0, b_e60 = 0, b_e30 = 0, b_a60 = 0, b_a30 = 0, b_cap0 = 0;
+        bool rok_ref = false, rok_e60 = false, rok_e30 = false, rok_a60 = false, rok_a30 = false, rok_cap0 = false;
+
+        run_cyc(10.0, true,  4.0, th_ref,  dd_ref,  act_ref,  b_ref,  rok_ref);
+        run_cyc(60.0, false, 4.0, th_e60,  dd_e60,  act_e60,  b_e60,  rok_e60);
+        run_cyc(30.0, false, 4.0, th_e30,  dd_e30,  act_e30,  b_e30,  rok_e30);
+        run_cyc(60.0, true,  4.0, th_a60,  dd_a60,  act_a60,  b_a60,  rok_a60);
+        run_cyc(30.0, true,  4.0, th_a30,  dd_a30,  act_a30,  b_a30,  rok_a30);
+        run_cyc(60.0, true,  0.0, th_cap0, dd_cap0, act_cap0, b_cap0, rok_cap0);
+
+        auto rel_l2 = [&](const std::vector<double>& a, const std::vector<double>& b) {
+            double num = 0.0, den = 0.0;
+            for (size_t q = 0; q < a.size(); ++q) {
+                const double d = a[q] - b[q];
+                num += d * d;
+                den += b[q] * b[q];
+            }
+            return std::sqrt(num / std::max(1.0e-30, den));
+        };
+        double max_off_diff = 0.0;
+        for (size_t q = 0; q < th_e60.size(); ++q) {
+            max_off_diff = std::max(max_off_diff, std::abs(th_e60[q] - th_cap0[q]));
+        }
+        const double err_e60 = rel_l2(th_e60, th_ref);
+        const double err_e30 = rel_l2(th_e30, th_ref);
+        const double err_a60 = rel_l2(th_a60, th_ref);
+        const double err_a30 = rel_l2(th_a30, th_ref);
+        const double ord_eul = std::log2(std::max(1.0e-12, err_e60) / std::max(1.0e-12, err_e30));
+        const double ord_ab2 = std::log2(std::max(1.0e-12, err_a60) / std::max(1.0e-12, err_a30));
+
+        ok_part14 = act_a60 && (b_a60 > 0u) && !act_e60 && (b_e60 == 0u) &&
+                    !act_cap0 && (b_cap0 == 0u) && (max_off_diff == 0.0) &&
+                    rok_a60 && rok_e60 && rok_cap0 &&
+                    (err_a60 < 0.70 * err_e60) && (ord_ab2 > ord_eul) &&
+                    (dd_a60 < 1.0e-12) && (dd_a30 < 1.0e-12);
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  Part 14 Phase-B1 AB2 Cyclone (480s): err60(Eul->AB2)=" << err_e60 << "->" << err_a60
+                  << ", ord(Eul->AB2)=" << std::setprecision(2) << ord_eul << "->" << ord_ab2
+                  << ", cap0_B=" << b_cap0 << ", off_diff=" << std::scientific << std::setprecision(1) << max_off_diff
+                  << ", dry_drift=" << std::max(dd_a60, dd_a30) << "\n";
+    }
+
     const bool ok = ok_part1 && ok_part2 && ok_part3 && ok_part4 && ok_part5 && ok_part6 && ok_part7 &&
-                    ok_part8 && ok_part9 && ok_part10 && ok_part11 && ok_part12 && ok_part13;
+                    ok_part8 && ok_part9 && ok_part10 && ok_part11 && ok_part12 && ok_part13 && ok_part14;
     std::cout << (ok ? "  [PASS] Gate 1F verified!\n" : "  [FAIL] Gate 1F failed!\n");
     return ok;
 }

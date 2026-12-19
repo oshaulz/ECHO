@@ -497,6 +497,196 @@ void launch_pbl_w_slope_project(const Grid& grid, State& state, bool has_y, floa
         });
 }
 
+using Policy2DRight = Kokkos::MDRangePolicy<
+    ExecSpace,
+    Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>;
+
+inline Policy2DRight make_pbl_policy_2d(const Kokkos::Array<int, 2>& lo, const Kokkos::Array<int, 2>& hi) {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
+    return Policy2DRight(lo, hi, {4, 32});
+#else
+    return Policy2DRight(lo, hi);
+#endif
+}
+
+struct CGridOGWDUColumn {
+    int e, j, i, j_loc;
+    bool has_y, has_moist;
+    Real z0_u, h1_m, h2_m;
+    View4D<Real> v_u, v_v, v_thp, v_qv;
+    View3D<Real> v_u_slab;
+    ReferenceState::RefView v_th_bar, v_rho_bar;
+    Grid::MetricView v_z_s, v_dz_s;
+
+    ECHO_INLINE Real u_val(int k) const { return v_u(e, k, j, i); }
+    ECHO_INLINE Real v_val(int k) const {
+        return has_y ? Real(0.25) * (v_v(e, k, j, i - 1) + v_v(e, k, j + 1, i - 1) +
+                                     v_v(e, k, j, i) + v_v(e, k, j + 1, i))
+                     : Real(0.0);
+    }
+    ECHO_INLINE Real thv(int k) const {
+        const Real th = Real(0.5) * ((v_th_bar(k, j, i - 1) + v_thp(e, k, j, i - 1)) +
+                                     (v_th_bar(k, j, i) + v_thp(e, k, j, i)));
+        if (!has_moist) return th;
+        const Real qv = Real(0.5) * (Kokkos::max(Real(0.0), v_qv(e, k, j, i - 1)) +
+                                     Kokkos::max(Real(0.0), v_qv(e, k, j, i)));
+        return th * (Real(1.0) + static_cast<Real>(phys::rv_rd_m1) * qv);
+    }
+    ECHO_INLINE Real rho(int k) const {
+        return Real(0.5) * (v_rho_bar(k, j, i - 1) + v_rho_bar(k, j, i));
+    }
+    ECHO_INLINE Real z_agl(int k) const {
+        return (v_z_s.c0(k) + h1_m * v_z_s.b1(k) + h2_m * v_z_s.b2(k)) - z0_u;
+    }
+    ECHO_INLINE Real dz_s(int k) const {
+        return v_dz_s.c0(k) + h1_m * v_dz_s.b1(k) + h2_m * v_dz_s.b2(k);
+    }
+    ECHO_INLINE void write_face(int k, Real val) const { v_u_slab(j_loc, k, i) = val; }
+};
+
+struct CGridOGWDVColumn {
+    int e, j, i, j0, j_prev_slot;
+    bool has_moist;
+    Real z0_v, h1_m, h2_m;
+    View4D<Real> v_u, v_v, v_thp, v_qv;
+    View3D<Real> v_u_slab;
+    ReferenceState::RefView v_th_bar, v_rho_bar;
+    Grid::MetricView v_z_s, v_dz_s;
+
+    ECHO_INLINE Real u_val(int k) const {
+        const Real us0 = (j == j0) ? v_u_slab(j_prev_slot, k, i)     : v_u(e, k, j - 1, i);
+        const Real us1 = (j == j0) ? v_u_slab(j_prev_slot, k, i + 1) : v_u(e, k, j - 1, i + 1);
+        return Real(0.25) * (us0 + us1 + v_u(e, k, j, i) + v_u(e, k, j, i + 1));
+    }
+    ECHO_INLINE Real v_val(int k) const { return v_v(e, k, j, i); }
+    ECHO_INLINE Real thv(int k) const {
+        const Real th = Real(0.5) * ((v_th_bar(k, j - 1, i) + v_thp(e, k, j - 1, i)) +
+                                     (v_th_bar(k, j, i) + v_thp(e, k, j, i)));
+        if (!has_moist) return th;
+        const Real qv = Real(0.5) * (Kokkos::max(Real(0.0), v_qv(e, k, j - 1, i)) +
+                                     Kokkos::max(Real(0.0), v_qv(e, k, j, i)));
+        return th * (Real(1.0) + static_cast<Real>(phys::rv_rd_m1) * qv);
+    }
+    ECHO_INLINE Real rho(int k) const {
+        return Real(0.5) * (v_rho_bar(k, j - 1, i) + v_rho_bar(k, j, i));
+    }
+    ECHO_INLINE Real z_agl(int k) const {
+        return (v_z_s.c0(k) + h1_m * v_z_s.b1(k) + h2_m * v_z_s.b2(k)) - z0_v;
+    }
+    ECHO_INLINE Real dz_s(int k) const {
+        return v_dz_s.c0(k) + h1_m * v_dz_s.b1(k) + h2_m * v_dz_s.b2(k);
+    }
+    ECHO_INLINE void write_face(int k, Real val) const { v_v(e, k, j, i) = val; }
+};
+
+// Rotationally symmetric J-slab Lott-Miller OGWD + low-level blocking (0 B & 0 kernels when max(sigma_h) <= 10 m).
+// Both ogwd_u and ogwd_v read 100% unmodified (u, v) via the lazy (<= 33 x nz x (nx_tot+1)) slab buffer.
+template <int MAX_K>
+void launch_pbl_ogwd(const Grid& grid, const ReferenceState& ref, State& state,
+                     double dt, bool has_y, bool has_moist) {
+    const int ne = grid.cfg.n_ens, nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
+    if (nz <= 1 || nz > MAX_K) return;
+    const int nx_tot = grid.cfg.nx_tot();
+    auto sigma_h = grid.sigma_h;
+
+    float max_sig = 0.0f;
+    Kokkos::parallel_reduce(
+        "pbl.ogwd_check_terrain",
+        make_pbl_policy_2d({ng - 1, ng - 1}, {ng + ny + 1, ng + nx + 1}),
+        KOKKOS_LAMBDA(int j, int i, float& lmax) {
+            const float s = static_cast<float>(sigma_h(j, i));
+            if (s > lmax) lmax = s;
+        },
+        Kokkos::Max<float>(max_sig));
+    if (max_sig <= 10.0f) return;
+
+    // Refresh 1-cell u/v/theta_p/qv halos before staggered OGWD without touching w (which currently holds omega)
+    bc::fill_u_halos_1(state.u, grid.cfg);
+    if (has_y) bc::fill_v_halos_1(state.v, grid.cfg);
+    bc::fill_scalar_halos_1(state.theta_p, grid.cfg);
+    if (has_moist) bc::fill_scalar_halos_1(state.qv, grid.cfg);
+
+    const int j_slab = (ny < 32) ? ny : 32;
+    if (static_cast<int>(state.ogwd_u_slab.extent(0)) < j_slab + 1 ||
+        static_cast<int>(state.ogwd_u_slab.extent(1)) != nz ||
+        static_cast<int>(state.ogwd_u_slab.extent(2)) != nx_tot + 1) {
+        state.ogwd_u_slab = View3D<Real>("state.ogwd_u_slab", j_slab + 1, nz, nx_tot + 1);
+    }
+
+    auto u = state.u, v = state.v, thp = state.theta_p, qv = state.qv;
+    auto u_slab = state.ogwd_u_slab;
+    auto th_bar = ref.theta_bar, rho_bar = ref.rho_bar;
+    auto z_s = grid.z_s, z_w = grid.z_w, dz_s = grid.dz_s;
+    auto h1 = grid.h_topo1, h2 = grid.h_topo2;
+    auto dx_s_v = grid.dx_s, dy_s_v = grid.dy_s;
+
+    for (int e = 0; e < ne; ++e) {
+        // Seed saved unmodified row ng - 1 into u_slab(j_slab, k, i)
+        Kokkos::parallel_for(
+            "pbl.ogwd_seed_prev",
+            make_pbl_policy_2d({0, ng}, {nz, ng + nx + 1}),
+            KOKKOS_LAMBDA(int k, int i) { u_slab(j_slab, k, i) = u(e, k, ng - 1, i); });
+
+        for (int j0 = ng; j0 < ng + ny; j0 += j_slab) {
+            const int j1 = ((j0 + j_slab) < (ng + ny)) ? (j0 + j_slab) : (ng + ny);
+            const int j_cnt = j1 - j0;
+            const bool is_last_slab = (j1 == ng + ny);
+
+            // 1. Compute u_new into u_slab(j_loc, k, i) reading 100% unmodified (u, v)
+            Kokkos::parallel_for(
+                "pbl.ogwd_u",
+                make_pbl_policy_2d({0, ng}, {j_cnt, ng + nx + 1}),
+                KOKKOS_LAMBDA(int j_loc, int i) {
+                    const int j = j0 + j_loc;
+                    const Real sig_u = Real(0.5) * (sigma_h(j, i - 1) + sigma_h(j, i));
+                    if (sig_u <= Real(10.0)) return;
+                    const Real h1_m = Real(0.5) * (h1(j, i - 1) + h1(j, i));
+                    const Real h2_m = Real(0.5) * (h2(j, i - 1) + h2(j, i));
+                    const Real z0_u = z_w.c0(0) + h1_m * z_w.b1(0) + h2_m * z_w.b2(0);
+                    const Real dx_e = has_y ? Kokkos::sqrt(Real(0.5) * (dx_s_v(i - 1) + dx_s_v(i)) * dy_s_v(j))
+                                            : Real(0.5) * (dx_s_v(i - 1) + dx_s_v(i));
+                    CGridOGWDUColumn col{e, j, i, j_loc, has_y, has_moist, z0_u, h1_m, h2_m,
+                                         u, v, thp, qv, u_slab, th_bar, rho_bar, z_s, dz_s};
+                    step_pbl_ogwd_column<MAX_K>(col, nz, dt, dx_e, sig_u, true);
+                });
+
+            // 2. Update v in-place reading 100% unmodified (u, u_prev, v)
+            if (has_y) {
+                const int j_v_end = is_last_slab ? (j1 + 1) : j1;
+                Kokkos::parallel_for(
+                    "pbl.ogwd_v",
+                    make_pbl_policy_2d({j0, ng}, {j_v_end, ng + nx}),
+                    KOKKOS_LAMBDA(int j, int i) {
+                        const Real sig_v = Real(0.5) * (sigma_h(j - 1, i) + sigma_h(j, i));
+                        if (sig_v <= Real(10.0)) return;
+                        const Real h1_m = Real(0.5) * (h1(j - 1, i) + h1(j, i));
+                        const Real h2_m = Real(0.5) * (h2(j - 1, i) + h2(j, i));
+                        const Real z0_v = z_w.c0(0) + h1_m * z_w.b1(0) + h2_m * z_w.b2(0);
+                        const Real dx_e = Kokkos::sqrt(dx_s_v(i) * Real(0.5) * (dy_s_v(j - 1) + dy_s_v(j)));
+                        CGridOGWDVColumn col{e, j, i, j0, j_slab, has_moist, z0_v, h1_m, h2_m,
+                                             u, v, thp, qv, u_slab, th_bar, rho_bar, z_s, dz_s};
+                        step_pbl_ogwd_column<MAX_K>(col, nz, dt, dx_e, sig_v, false);
+                    });
+            }
+
+            // 3. Save unmodified row j1 - 1 (same thread before overwrite -> 0 races!) and commit u_slab -> u
+            Kokkos::parallel_for(
+                "pbl.ogwd_commit_u",
+                make_pbl_policy_3d<128, 4>({0, 0, ng}, {nz, j_cnt, ng + nx + 1}),
+                KOKKOS_LAMBDA(int k, int j_loc, int i) {
+                    const int j = j0 + j_loc;
+                    if (!is_last_slab && j_loc == j_cnt - 1) {
+                        u_slab(j_slab, k, i) = u(e, k, j, i);
+                    }
+                    const Real sig_u = Real(0.5) * (sigma_h(j, i - 1) + sigma_h(j, i));
+                    if (sig_u > Real(10.0)) {
+                        u(e, k, j, i) = u_slab(j_loc, k, i);
+                    }
+                });
+        }
+    }
+}
+
 }  // namespace
 
 void step_pbl_tke(const Grid& grid, const ReferenceState& ref,
@@ -544,6 +734,11 @@ void step_pbl_tke(const Grid& grid, const ReferenceState& ref,
         if (nz <= 64) launch_pbl_vdiff_v<64>(grid, ref, state, dt, use_cd_buf, use_ktop_buf);
         else          launch_pbl_vdiff_v<PBL_MAX_NZ>(grid, ref, state, dt, use_cd_buf, use_ktop_buf);
     }
+
+    // 4.5 Scale-aware Lott-Miller (1997) OGWD + low-level blocking strictly inside the w_slope_project bracket
+    //     (0 B & 0 kernels on flat/ocean domains; exact 0-ULP u/v rotational symmetry & Delta(omega) == 0!)
+    if (nz <= 64) launch_pbl_ogwd<64>(grid, ref, state, dt, has_y, has_moist);
+    else          launch_pbl_ogwd<PBL_MAX_NZ>(grid, ref, state, dt, has_y, has_moist);
 
     // 5. Restore slope-consistent w(k) = omega_old(k) + m*(u_new*gx_w + v_new*gy_w) + kinematic w(0)
     launch_pbl_w_slope_project(grid, state, has_y, +1.0f);

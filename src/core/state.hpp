@@ -51,6 +51,9 @@ struct State {
     View1D<int> p3_active_flags;
     View1D<int64_t> p3_active_cols;
 
+    // Lazy J-slab buffer (<= 33 x nz x (nx_tot+1)) for rotationally symmetric OGWD (0 B on flat domains)
+    View3D<Real> ogwd_u_slab;
+
     // Surface, lake/ice, 4-layer soil/snow, and 2m/10m diagnostics
     SurfaceState sfc;
 
