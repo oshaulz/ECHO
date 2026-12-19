@@ -898,12 +898,9 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                     caldas_iau_pending = false;
                 }
             }
-            if (step == iau_steps) {
-                echo::gale::hydrostatic_terrain_rebalance(*grid, *ref, *state, true, iau_anchor_surface);
-                echo::gale::sturm_liouville_continuity_project(
-                    *grid, *ref, dycore.helmholtz(), *state, dt,
-                    &dycore.scratch_rhs(), &dycore.scratch_dphi());
-            }
+            // Note: iau_inc is already hydrostatically & Sturm-Liouville continuity balanced at t=0;
+            // avoid re-running full-domain rebalance/projection at step==iau_steps against live Davies LBCs.
+            (void)iau_anchor_surface;
             dycore.sync_rho_dry_after_iau(*state);
         }
         if (lbc.is_open()) {

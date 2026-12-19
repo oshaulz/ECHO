@@ -3143,6 +3143,9 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
     const double cp_d   = double(phys::cp);
     const double geo_w  = cfg.geo_balance_w;
     const double f_min  = std::max(1.0e-6, cfg.f_min_s);
+    const double z_top_m = std::max(1000.0, grid.cfg.z_top);
+    const double z_geo_lo = 0.55 * z_top_m;
+    const double z_geo_hi = 0.85 * z_top_m;
     const double inv_dx = (aux.dx > 0.0) ? (1.0 / aux.dx) : 0.0;
     const double inv_dy = (aux.dy > 0.0) ? (1.0 / aux.dy) : 0.0;
 
@@ -3181,7 +3184,15 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
                 a_qv(k, js, is) = rv_m1 * th_b;
                 const double z_agl = Kokkos::max(0.0, static_cast<double>(z_s(k, gj, gi)) - z0_w);
                 const double tau_pbl = 0.5 + 0.5 * Kokkos::min(1.0, z_agl / 800.0);
-                c_geo(k, js, is) = geo_w * tau_lat * tau_slope * tau_pbl * (cp_d * thvb / f_eff) * m_val;
+                // Smoothly taper geostrophic balance in the upper stratosphere / sponge (z > 0.55*z_top)
+                // so large stratospheric theta_bar (~850 K) never amplifies barotropic dpi into model-top jets.
+                double tau_top = 1.0;
+                if (z_agl > z_geo_lo) {
+                    const double ft = Kokkos::min(1.0, (z_agl - z_geo_lo) / Kokkos::max(1.0, z_geo_hi - z_geo_lo));
+                    const double ct = Kokkos::cos(0.5 * 3.14159265358979323846 * ft);
+                    tau_top = ct * ct;
+                }
+                c_geo(k, js, is) = geo_w * tau_lat * tau_slope * tau_pbl * tau_top * (cp_d * thvb / f_eff) * m_val;
                 if (k == 0) {
                     h_hyd(0, js, is) = 0.0;
                 } else {
@@ -3851,6 +3862,8 @@ void apply_staggered_vel_gpu(const Grid& grid, const ReferenceState& ref, const 
     const double dx_f = aux.dx, dy_f = aux.dy, dx_s = aux.dx_s, dy_s = aux.dy_s;
     const bool per = (Axis == 0) ? (grid.cfg.bc_x == BoundaryType::Periodic)
                                  : (grid.cfg.bc_y == BoundaryType::Periodic);
+    const bool open_x = (grid.cfg.bc_x != BoundaryType::Periodic) && (nx >= 40);
+    const bool open_y = (grid.cfg.bc_y != BoundaryType::Periodic) && (ny >= 40);
     const int n0 = (Axis == 0) ? ny : (ny + 1);
     const int n1 = (Axis == 0) ? (nx + 1) : nx;
     constexpr int syn_comp = (Axis == 0) ? 3 : 4;
@@ -3897,6 +3910,23 @@ void apply_staggered_vel_gpu(const Grid& grid, const ReferenceState& ref, const 
             const float inv_z2 = 1.0f / (z_pbl * z_pbl);
             const float z_cut  = 3.0f * z_pbl;
 
+            double w_lbc = 1.0;
+            if (open_x) {
+                const int d_x = Kokkos::min(il, (nx - 1) - ir);
+                if (d_x < 8) {
+                    const double s = Kokkos::sin(0.5 * 3.14159265358979323846 * (static_cast<double>(d_x) / 8.0));
+                    w_lbc = Kokkos::min(w_lbc, s * s);
+                }
+            }
+            if (open_y) {
+                const int d_y = Kokkos::min(jl, (ny - 1) - jr);
+                if (d_y < 8) {
+                    const double s = Kokkos::sin(0.5 * 3.14159265358979323846 * (static_cast<double>(d_y) / 8.0));
+                    w_lbc = Kokkos::min(w_lbc, s * s);
+                }
+            }
+            if (w_lbc <= 0.0) return;
+
             for (int k = 0; k < nz; ++k) {
                 double dv_f = has_syn ? 0.5 * (sample_syn_2d(d_f3, syn_comp, k, xm_l, ym_l, ny_s, nx_s, dx_s, dy_s) +
                                                sample_syn_2d(d_f3, syn_comp, k, xm_r, ym_r, ny_s, nx_s, dx_s, dy_s))
@@ -3909,7 +3939,7 @@ void apply_staggered_vel_gpu(const Grid& grid, const ReferenceState& ref, const 
                         dv_f += static_cast<double>(Kokkos::exp(-(z_agl * z_agl) * inv_z2) * sc) * dpbl_raw;
                     }
                 }
-                dv_f = Kokkos::max(-20.0, Kokkos::min(20.0, dv_f));
+                dv_f = Kokkos::max(-20.0, Kokkos::min(20.0, w_lbc * dv_f));
                 if (dv_f != 0.0) {
                     for (int e = 0; e < ne; ++e) vel(e, k, gj, gi) += static_cast<Real>(dv_f);
                 }
@@ -3928,6 +3958,8 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
     const double p0_d = double(phys::p0), cp_rd_d = double(phys::cp) / double(phys::Rd);
     const Real T0_r = Real(phys::T0);
     const bool update_sfc_diag = (has_sfc || has_syn);
+    const bool open_x = (grid.cfg.bc_x != BoundaryType::Periodic) && (nx >= 40);
+    const bool open_y = (grid.cfg.bc_y != BoundaryType::Periodic) && (ny >= 40);
 
     auto z_s = grid.z_s; auto z_w = grid.z_w;
     auto thbar = ref.theta_bar; auto pibar = ref.pi_bar;
@@ -3940,6 +3972,23 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
     Kokkos::parallel_for(
         "var3d.apply_scalars", make_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
+            double w_lbc = 1.0;
+            if (open_x) {
+                const int d_x = Kokkos::min(i, (nx - 1) - i);
+                if (d_x < 8) {
+                    const double s = Kokkos::sin(0.5 * 3.14159265358979323846 * (static_cast<double>(d_x) / 8.0));
+                    w_lbc = Kokkos::min(w_lbc, s * s);
+                }
+            }
+            if (open_y) {
+                const int d_y = Kokkos::min(j, (ny - 1) - j);
+                if (d_y < 8) {
+                    const double s = Kokkos::sin(0.5 * 3.14159265358979323846 * (static_cast<double>(d_y) / 8.0));
+                    w_lbc = Kokkos::min(w_lbc, s * s);
+                }
+            }
+            if (w_lbc <= 0.0) return;
+
             const int gj = ng + j, gi = ng + i;
             const double xm = (static_cast<double>(i) + 0.5) * dx_f;
             const double ym = (static_cast<double>(j) + 0.5) * dy_f;
@@ -3947,19 +3996,19 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
 
             double dth0_s = 0.0, dqv0_s = 0.0, du0_s = 0.0, dv0_s = 0.0, s_t = 0.0;
             if (has_syn) {
-                dth0_s = Kokkos::max(-12.0, Kokkos::min(12.0, sample_syn_2d(d_f3, 1, 0, xm, ym, ny_s, nx_s, dx_s, dy_s)));
-                dqv0_s = Kokkos::max(-0.006, Kokkos::min(0.006, sample_syn_2d(d_f3, 2, 0, xm, ym, ny_s, nx_s, dx_s, dy_s)));
-                du0_s  = Kokkos::max(-20.0, Kokkos::min(20.0, sample_syn_2d(d_f3, 3, 0, xm, ym, ny_s, nx_s, dx_s, dy_s)));
-                dv0_s  = Kokkos::max(-20.0, Kokkos::min(20.0, sample_syn_2d(d_f3, 4, 0, xm, ym, ny_s, nx_s, dx_s, dy_s)));
+                dth0_s = Kokkos::max(-12.0, Kokkos::min(12.0, w_lbc * sample_syn_2d(d_f3, 1, 0, xm, ym, ny_s, nx_s, dx_s, dy_s)));
+                dqv0_s = Kokkos::max(-0.006, Kokkos::min(0.006, w_lbc * sample_syn_2d(d_f3, 2, 0, xm, ym, ny_s, nx_s, dx_s, dy_s)));
+                du0_s  = Kokkos::max(-20.0, Kokkos::min(20.0, w_lbc * sample_syn_2d(d_f3, 3, 0, xm, ym, ny_s, nx_s, dx_s, dy_s)));
+                dv0_s  = Kokkos::max(-20.0, Kokkos::min(20.0, w_lbc * sample_syn_2d(d_f3, 4, 0, xm, ym, ny_s, nx_s, dx_s, dy_s)));
                 double pim0 = 0.0;
                 for (int e = 0; e < ne; ++e) pim0 += static_cast<double>(pip(e, 0, gj, gi));
                 const double pi0_m = Kokkos::max(0.05, static_cast<double>(pibar(0, gj, gi)) + pim0 * static_cast<double>(inv_ne_f));
                 s_t = pi0_m * dth0_s;
             }
-            const double t_t = has_sfc ? Kokkos::max(-8.0, Kokkos::min(8.0, d_sfc(0, j, i))) : 0.0;
-            const double t_q = has_sfc ? Kokkos::max(-0.004, Kokkos::min(0.004, d_sfc(1, j, i))) : 0.0;
-            const double t_u = has_sfc ? Kokkos::max(-12.0, Kokkos::min(12.0, d_sfc(2, j, i))) : 0.0;
-            const double t_v = has_sfc ? Kokkos::max(-12.0, Kokkos::min(12.0, d_sfc(3, j, i))) : 0.0;
+            const double t_t = has_sfc ? Kokkos::max(-8.0, Kokkos::min(8.0, w_lbc * d_sfc(0, j, i))) : 0.0;
+            const double t_q = has_sfc ? Kokkos::max(-0.004, Kokkos::min(0.004, w_lbc * d_sfc(1, j, i))) : 0.0;
+            const double t_u = has_sfc ? Kokkos::max(-12.0, Kokkos::min(12.0, w_lbc * d_sfc(2, j, i))) : 0.0;
+            const double t_v = has_sfc ? Kokkos::max(-12.0, Kokkos::min(12.0, w_lbc * d_sfc(3, j, i))) : 0.0;
 
             // Overlap-free PBL residual (0 for co-located agreement & distant tails -> zero double-count / cancellation!)
             const double dt_pbl = pbl_overlap_resid(t_t, s_t);
@@ -4000,9 +4049,9 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
                     const double pbl_w = (do_pbl_sc && z_agl <= z_cut)
                         ? static_cast<double>(Kokkos::exp(-(z_agl * z_agl) * inv_z2)) : 0.0;
                     const double pi_k = Kokkos::max(0.05, static_cast<double>(pibar(k, gj, gi) + pip(e, k, gj, gi)));
-                    const double dth_s = has_syn ? Kokkos::max(-12.0, Kokkos::min(12.0, sample_syn_2d(d_f3, 1, k, xm, ym, ny_s, nx_s, dx_s, dy_s))) : 0.0;
-                    const double dpi_s = has_syn ? sample_syn_2d(d_f3, 0, k, xm, ym, ny_s, nx_s, dx_s, dy_s) : 0.0;
-                    const double dqv_s = has_syn ? Kokkos::max(-0.006, Kokkos::min(0.006, sample_syn_2d(d_f3, 2, k, xm, ym, ny_s, nx_s, dx_s, dy_s))) : 0.0;
+                    const double dth_s = has_syn ? Kokkos::max(-12.0, Kokkos::min(12.0, w_lbc * sample_syn_2d(d_f3, 1, k, xm, ym, ny_s, nx_s, dx_s, dy_s))) : 0.0;
+                    const double dpi_s = has_syn ? Kokkos::max(-0.003, Kokkos::min(0.003, w_lbc * sample_syn_2d(d_f3, 0, k, xm, ym, ny_s, nx_s, dx_s, dy_s))) : 0.0;
+                    const double dqv_s = has_syn ? Kokkos::max(-0.006, Kokkos::min(0.006, w_lbc * sample_syn_2d(d_f3, 2, k, xm, ym, ny_s, nx_s, dx_s, dy_s))) : 0.0;
                     const double dth_k = dth_s + pbl_w * dt_pbl / pi_k;
                     const double dqv_k = dqv_s + pbl_w * dq_pbl;
 

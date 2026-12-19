@@ -232,10 +232,10 @@ struct Balanced3DVarConfig {
     double syn_vert_loc_m    = 3000.0;   // Synoptic vertical correlation scale L_z [m]
     double sfc_horiz_loc_m   = 60000.0;  // Surface (T2m/Q2m/U10m/V10m) horizontal correlation scale [m]
     double sfc_elev_bar_m    = 400.0;    // Surface topographic elevation-barrier scale [m]
-    double bg_sigma_ps_pi    = 1.0e-3;   // Background Exner surface-pressure std (~350 Pa)
+    double bg_sigma_ps_pi    = 5.0e-4;   // Background Exner surface-pressure std (~175 Pa)
     double bg_sigma_theta_k  = 2.5;      // Background synoptic theta std [K]
     double bg_sigma_qv       = 0.002;    // Background synoptic qv std [kg/kg]
-    double bg_sigma_uv_unb   = 2.5;      // Background unbalanced horizontal wind std [m/s]
+    double bg_sigma_uv_unb   = 4.0;      // Background unbalanced horizontal wind std [m/s]
     double bg_sigma_t2m_k    = 2.5;      // Background T2m std [K]
     double bg_sigma_q2m      = 0.002;    // Background Q2m std [kg/kg]
     double bg_sigma_uv10     = 3.0;      // Background U10m/V10m std [m/s]

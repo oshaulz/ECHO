@@ -20,11 +20,11 @@ ECHO_INLINE Real psi_m(Real zeta) {
         return Kokkos::min(Real(4.0), psi_k);
     } else {
         // Stable (Beljaars & Holtslag 1991: a=1, b=2/3, c=5, d=0.35; c/d = 100/7, bc/d = 200/21)
-        // Operational long-tail cap z <= 3.5 prevents complete turbulent shutdown & over-decoupled T2m
+        // Operational long-tail cap z <= 1.8 (ECMWF IFS / Sandu et al. 2013) prevents turbulent collapse & nocturnal cold runaway
         constexpr Real b_bh      = Real(2.0 / 3.0);
         constexpr Real c_over_d  = Real(5.0 / 0.35);
         constexpr Real bc_over_d = b_bh * c_over_d;
-        Real z  = Kokkos::min(Real(3.5), zeta);
+        Real z  = Kokkos::min(Real(1.8), zeta);
         Real ez = Kokkos::exp(Real(-0.35) * z);
         return -(z + b_bh * (z - c_over_d) * ez + bc_over_d);
     }
@@ -40,7 +40,7 @@ ECHO_INLINE Real psi_h(Real zeta) {
         constexpr Real b_bh      = Real(2.0 / 3.0);
         constexpr Real c_over_d  = Real(5.0 / 0.35);
         constexpr Real bc_over_d = b_bh * c_over_d;
-        Real z  = Kokkos::min(Real(3.5), zeta);
+        Real z  = Kokkos::min(Real(1.8), zeta);
         Real u  = Real(1.0) + b_bh * z;
         Real ez = Kokkos::exp(Real(-0.35) * z);
         return -(u * Kokkos::sqrt(u) + b_bh * (z - c_over_d) * ez + bc_over_d - Real(1.0));
@@ -142,7 +142,7 @@ ECHO_INLINE TileFlux compute_most_tile(Real z1, Real u1_spd, Real th1, Real thv1
     Real w_gust = (dthv < Real(0.0))
                       ? Kokkos::cbrt(Kokkos::max(Real(0.0), -g_r / thv1_s * dthv * Real(600.0) * Real(0.002)))
                       : Real(0.0);
-    Real wspd = Kokkos::sqrt(u1_spd * u1_spd + w_gust * w_gust + Real(0.25));
+    Real wspd = Kokkos::sqrt(u1_spd * u1_spd + w_gust * w_gust + Real(1.0));
 
     Real z0m_c = Kokkos::max(Real(1.0e-4), Kokkos::min(Real(0.25) * z1_safe, z0m));
     Real z0h_c = Kokkos::max(Real(1.0e-6), Kokkos::min(z0m_c, z0h));
@@ -157,7 +157,7 @@ ECHO_INLINE TileFlux compute_most_tile(Real z1, Real u1_spd, Real th1, Real thv1
     // Damped fixed-point iterations for stability parameter zeta = z1 / L
     Real zeta = (rib < Real(0.0))
                     ? Kokkos::max(Real(-5.0), rib * ln_zm)
-                    : Kokkos::min(Real(3.5), rib * ln_zm / Kokkos::max(Real(0.1), Real(1.0) - Real(4.5) * Kokkos::min(Real(0.20), rib)));
+                    : Kokkos::min(Real(1.8), rib * ln_zm / Kokkos::max(Real(0.1), Real(1.0) - Real(4.5) * Kokkos::min(Real(0.20), rib)));
 
     Real fm = ln_zm;
     Real fh = ln_zh;
@@ -168,7 +168,7 @@ ECHO_INLINE TileFlux compute_most_tile(Real z1, Real u1_spd, Real th1, Real thv1
         Real psih0 = psi_h(zeta * (z0h_c / z1_safe));
         fm = Kokkos::max(Real(1.5), ln_zm - psim1 + psim0);
         fh = Kokkos::max(Real(1.5), ln_zh - psih1 + psih0);
-        Real zeta_new = Kokkos::max(Real(-10.0), Kokkos::min(Real(3.5), rib * (fm * fm) / fh));
+        Real zeta_new = Kokkos::max(Real(-10.0), Kokkos::min(Real(1.8), rib * (fm * fm) / fh));
         zeta = (rib > Real(0.0)) ? (Real(0.35) * zeta + Real(0.65) * zeta_new) : zeta_new;
     }
     fm = Kokkos::max(Real(1.5), ln_zm - psi_m(zeta) + psi_m(zeta * (z0m_c / z1_safe)));
@@ -438,13 +438,13 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
         const SolverReal ts0  = static_cast<SolverReal>(ts_l);
         const SolverReal fs_s = static_cast<SolverReal>(f_snow);
 
-        const SolverReal c_snow_eff = Kokkos::min(SolverReal(3.5e4),
-                                                  SolverReal(2.2e4) + SolverReal(200.0) * static_cast<SolverReal>(swe));
+        const SolverReal c_snow_eff = Kokkos::min(SolverReal(6.5e4),
+                                                  SolverReal(4.5e4) + SolverReal(250.0) * static_cast<SolverReal>(swe));
         const SolverReal g_clamped  = (gvf_val >= Real(0.0))
                                           ? static_cast<SolverReal>(Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), gvf_val)))
                                           : SolverReal(-1.0);
         const SolverReal c_bare_eff = (g_clamped >= SolverReal(0.0))
-                                          ? (SolverReal(7.0e4) + SolverReal(7.5e4) * g_clamped)
+                                          ? (SolverReal(9.0e4) + SolverReal(5.5e4) * g_clamped)
                                           : SolverReal(1.10e5);
         const SolverReal c_skin  = (SolverReal(1.0) - fs_s) * c_bare_eff + fs_s * c_snow_eff;
         const SolverReal d_snow  = static_cast<SolverReal>(swe) / SolverReal(200.0);
@@ -458,10 +458,10 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
                                   (dth_sk + SolverReal(0.5)) / SolverReal(2.0)));
         const SolverReal r_skin_bare =
             (g_clamped >= SolverReal(0.0))
-                ? ((SolverReal(1.0) - fs_s) * ((SolverReal(0.008) + SolverReal(0.006) * g_clamped) +
-                                               (SolverReal(0.018) + SolverReal(0.016) * g_clamped) * s_stab))
-                : ((SolverReal(1.0) - fs_s) * (SolverReal(0.010) + SolverReal(0.025) * s_stab));
-        const SolverReal r_snow  = Kokkos::min(SolverReal(0.5) * d_snow, SolverReal(0.055)) / SolverReal(0.16);
+                ? ((SolverReal(1.0) - fs_s) * ((SolverReal(0.005) + SolverReal(0.005) * g_clamped) +
+                                               (SolverReal(0.008) + SolverReal(0.012) * g_clamped) * s_stab))
+                : ((SolverReal(1.0) - fs_s) * (SolverReal(0.006) + SolverReal(0.010) * s_stab));
+        const SolverReal r_snow  = Kokkos::min(SolverReal(0.5) * d_snow, SolverReal(0.045)) / SolverReal(0.28);
         const SolverReal g_skin  = SolverReal(1.0) / (r_soil0 + r_skin_bare + r_snow);
 
         const SolverReal d_lw = use_live_lw
@@ -481,7 +481,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
                                            -static_cast<SolverReal>(g_r) / thv1_fb * dthv_fb * SolverReal(600.0) * SolverReal(0.002)))
                 : SolverReal(0.0);
         const SolverReal wspd_fb = Kokkos::sqrt(static_cast<SolverReal>(u1_spd * u1_spd) +
-                                                w_gust_fb * w_gust_fb + SolverReal(0.25));
+                                                w_gust_fb * w_gust_fb + SolverReal(1.0));
         const SolverReal g_exch  = static_cast<SolverReal>(rho1 * tf.ch) * wspd_fb;
         const SolverReal d_h     = g_exch * static_cast<SolverReal>(phys::cp);
         const SolverReal lat_s = static_cast<SolverReal>((f_snow > Real(0.5)) ? phys::Ls : phys::Lv);
