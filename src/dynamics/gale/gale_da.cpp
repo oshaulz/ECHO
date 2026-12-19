@@ -1481,22 +1481,33 @@ void compute_continuity_weak_div(int e, int nx, int ny, int nz, int ng,
 
             for (int k = 0; k < nz; ++k) {
                 const double t0 = static_cast<double>(r_thvb(k, gj, gi));
+                // On open boundaries (!per_x / !per_y), evaluate the true exterior face velocity
+                // u(gi) / u(gi+1) / v(gj) / v(gj+1) instead of zeroing the boundary flux (which
+                // treated an open jet-stream boundary as a rigid wall and injected fake +/-U/dx!).
                 const double fx_e = has_e
                     ? (static_cast<double>(wxf(j, i, k)) / (0.5 * (t0 + static_cast<double>(r_thvb(k, gj, gi_p))) * m_e)) *
                           static_cast<double>(s_u(e, k, gj, gi + 1))
-                    : 0.0;
+                    : ((nx >= 2) ? (static_cast<double>(wxf(j, nx - 2, k)) / (t0 * m_c)) *
+                                       static_cast<double>(s_u(e, k, gj, gi + 1))
+                                 : 0.0);
                 const double fx_w = has_w
                     ? (static_cast<double>(wxf(j, im, k)) / (0.5 * (static_cast<double>(r_thvb(k, gj, gi_m)) + t0) * m_w)) *
                           static_cast<double>(s_u(e, k, gj, gi_m + 1))
-                    : 0.0;
+                    : ((nx >= 2) ? (static_cast<double>(wxf(j, 0, k)) / (t0 * m_c)) *
+                                       static_cast<double>(s_u(e, k, gj, gi))
+                                 : 0.0);
                 const double fy_n = has_n
                     ? (static_cast<double>(wyf(j, i, k)) / (0.5 * (t0 + static_cast<double>(r_thvb(k, gj_p, gi))) * m_n)) *
                           static_cast<double>(s_v(e, k, gj + 1, gi))
-                    : 0.0;
+                    : ((ny >= 2) ? (static_cast<double>(wyf(ny - 2, i, k)) / (t0 * m_c)) *
+                                       static_cast<double>(s_v(e, k, gj + 1, gi))
+                                 : 0.0);
                 const double fy_s = has_s
                     ? (static_cast<double>(wyf(jm, i, k)) / (0.5 * (static_cast<double>(r_thvb(k, gj_m, gi)) + t0) * m_s)) *
                           static_cast<double>(s_v(e, k, gj_m + 1, gi))
-                    : 0.0;
+                    : ((ny >= 2) ? (static_cast<double>(wyf(0, i, k)) / (t0 * m_c)) *
+                                       static_cast<double>(s_v(e, k, gj, gi))
+                                 : 0.0);
 
                 const double base_k = (fx_e - fx_w) * inv_dx + (fy_n - fy_s) * inv_dy;
                 if (nz <= 1) {

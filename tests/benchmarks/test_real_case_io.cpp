@@ -3940,6 +3940,36 @@ int main(int argc, char* argv[]) {
                 check(max_proj_diff < 1.0e-12,
                       "Tier-0 (13C-2): borrowed scratch continuity projection matches standalone < 1e-12");
 
+                // [13C-2b] Open-BC Uniform 60 m/s Jet Stream: sturm_liouville_continuity_project MUST have
+                // ZERO fake rigid-wall boundary divergence (u=60, v=30, w=0 stays exact!)
+                {
+                    echo::State ps_jet(pcfg);
+                    ps_jet.init_moisture_from_ref(pr);
+                    Kokkos::deep_copy(ps_jet.u, echo::Real(60.0));
+                    Kokkos::deep_copy(ps_jet.v, echo::Real(30.0));
+                    Kokkos::deep_copy(ps_jet.w, echo::Real(0.0));
+                    auto pst_jet = echo::gale::sturm_liouville_continuity_project(
+                        pg, pr, pdyc.helmholtz(), ps_jet, 60.0, &pdyc.scratch_rhs(), &pdyc.scratch_dphi());
+                    auto huj = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ps_jet.u);
+                    auto hvj = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ps_jet.v);
+                    auto hwj = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ps_jet.w);
+                    double max_duj = 0.0, max_dvj = 0.0, max_wj = 0.0;
+                    for (int k = 0; k < pcfg.nz; ++k) {
+                        for (int j = 0; j < pcfg.ny; ++j) {
+                            for (int i = 0; i < pcfg.nx; ++i) {
+                                max_duj = std::max(max_duj, std::abs(static_cast<double>(huj(0, k, pcfg.ng + j, pcfg.ng + i)) - 60.0));
+                                max_dvj = std::max(max_dvj, std::abs(static_cast<double>(hvj(0, k, pcfg.ng + j, pcfg.ng + i)) - 30.0));
+                                max_wj  = std::max(max_wj,  std::abs(static_cast<double>(hwj(0, k, pcfg.ng + j, pcfg.ng + i))));
+                            }
+                        }
+                    }
+                    std::cout << "  [13C-2b] Open-BC 60 m/s Jet Continuity Projection: div_bef=" << std::scientific
+                              << std::setprecision(2) << pst_jet.div_norm_before
+                              << ", max|du|=" << max_duj << ", max|dv|=" << max_dvj << ", max|w|=" << max_wj << std::fixed << "\n";
+                    check(max_duj < 1.0e-5 && max_dvj < 1.0e-5 && max_wj < 1.0e-5,
+                          "Tier-0 (13C-2b): Open-BC uniform 60 m/s jet has exact zero fake boundary divergence");
+                }
+
                 // [13C-3] Unified Bloom-Hann IAU + sync_rho_dry_after_iau: < 1e-6 EOS drift on EVERY step
                 echo::State is_st(pcfg);
                 is_st.init_moisture_from_ref(pr);
