@@ -4025,6 +4025,29 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
     apply_staggered_vel_gpu<1>(grid, ref, aux, dx, has_syn, has_sfc, state);
 }
 
+inline void apply_M_rpcg(int n_obs,
+                         const View1D<VarObsItem>& d_obs,
+                         const VarAux& aux,
+                         const Grid& grid,
+                         const View1D<double>& in_v,
+                         const View1D<double>& out_v,
+                         const View1D<double>& y_tmp,
+                         VarCtrl& w_tmp,
+                         VarPhys& dx_tmp) {
+    Kokkos::parallel_for("var3d.rinv_in", n_obs, KOKKOS_LAMBDA(int m) {
+        y_tmp(m) = d_obs(m).inv_sig * in_v(m);
+    });
+    apply_H_adj(n_obs, d_obs, aux, y_tmp, dx_tmp);
+    apply_K_bal_adj(aux, dx_tmp, w_tmp);
+    apply_B_half_adj_inplace(aux, grid, w_tmp);
+    apply_B_half_inplace(aux, grid, w_tmp);
+    apply_K_bal(aux, w_tmp, dx_tmp);
+    apply_H(n_obs, d_obs, aux, dx_tmp, y_tmp);
+    Kokkos::parallel_for("var3d.rinv_out", n_obs, KOKKOS_LAMBDA(int m) {
+        out_v(m) = d_obs(m).inv_sig * y_tmp(m);
+    });
+}
+
 }  // namespace det3dvar
 
 int apply_balanced_3dvar_deterministic(const Grid& grid,
@@ -4146,65 +4169,96 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             Kokkos::deep_copy(d_obs, h_obs);
         }
 
-        // Dual/PSAS 1D vectors (tiny: 6 * n_obs * 8 B)
-        View1D<double> lam("var3d.lam", n_obs), r("var3d.r", n_obs), p("var3d.p", n_obs);
-        View1D<double> Sp("var3d.Sp", n_obs), y_tmp("var3d.yt", n_obs);
+        // Gratton & Tshimanga (2009) RPCG (Restricted Preconditioned CG) in 1D obs space:
+        // Algebraically identical to Primal CG in the M = R^-1/2 H U U^T H^T R^-1/2 inner product,
+        // guaranteeing STRICTLY MONOTONIC primal cost reduction J(v_0) > J(v_1) > ... > J(v_k)
+        // at EVERY iteration (even on early stop with kappa(S) > 10^4), using < 1 MiB 1D vectors!
+        View1D<double> lam("var3d.lam", n_obs), b_vec("var3d.b", n_obs);
+        View1D<double> r("var3d.r", n_obs), rh("var3d.rh", n_obs);
+        View1D<double> p("var3d.p", n_obs), ph("var3d.ph", n_obs), z_vec("var3d.z", n_obs);
+        View1D<double> y_tmp("var3d.yt", n_obs);
         Kokkos::deep_copy(lam, 0.0);
 
-        double rr = 0.0;
-        Kokkos::parallel_reduce("var3d.psas_rhs", n_obs, KOKKOS_LAMBDA(int m, double& lrr) {
+        double bb = 0.0;
+        Kokkos::parallel_reduce("var3d.rpcg_rhs", n_obs, KOKKOS_LAMBDA(int m, double& lbb) {
             const det3dvar::VarObsItem ob = d_obs(m);
             const double b_m = ob.inv_sig * ob.innov;
-            r(m) = b_m; p(m) = b_m;
-            lrr += b_m * b_m;
-        }, rr);
-        cost_init = 0.5 * rr;
-        const double b_norm = std::sqrt(std::max(0.0, rr));
+            b_vec(m) = b_m; r(m) = b_m; p(m) = b_m;
+            lbb += b_m * b_m;
+        }, bb);
+        cost_init = 0.5 * bb;
+        const double b_norm = std::sqrt(std::max(0.0, bb));
         rel_res = (b_norm > 0.0) ? 1.0 : 0.0;
 
         det3dvar::VarCtrl w_tmp("var3d.w", nz, ny_s, nx_s, ny, nx);
         det3dvar::VarPhys dx_tmp("var3d.dx", nz, ny_s, nx_s, ny, nx);
 
-        double prev_dual = 0.0;
         if (b_norm > 1.0e-30) {
-            const int max_it = std::max(1, cfg.max_cg_iters);
-            for (int it = 0; it < max_it; ++it) {
-                // Sp = (I_M + R^-1/2 H U U^T H^T R^-1/2) p
-                Kokkos::parallel_for("var3d.rinv_p", n_obs, KOKKOS_LAMBDA(int m) {
-                    y_tmp(m) = d_obs(m).inv_sig * p(m);
-                });
-                det3dvar::apply_H_adj(n_obs, d_obs, aux, y_tmp, dx_tmp);
-                det3dvar::apply_K_bal_adj(aux, dx_tmp, w_tmp);
-                det3dvar::apply_B_half_adj_inplace(aux, grid, w_tmp);
-                det3dvar::apply_B_half_inplace(aux, grid, w_tmp);
-                det3dvar::apply_K_bal(aux, w_tmp, dx_tmp);
-                det3dvar::apply_H(n_obs, d_obs, aux, dx_tmp, y_tmp);
+            // rh_0 = M r_0, ph_0 = rh_0, rho_0 = <r_0, rh_0> = ||g_0||_primal^2
+            det3dvar::apply_M_rpcg(n_obs, d_obs, aux, grid, r, rh, y_tmp, w_tmp, dx_tmp);
+            Kokkos::deep_copy(ph, rh);
+            double rho = 0.0;
+            Kokkos::parallel_reduce("var3d.rpcg_rho0", n_obs, KOKKOS_LAMBDA(int m, double& lr) {
+                lr += r(m) * rh(m);
+            }, rho);
+            const double g0_norm = std::sqrt(std::max(0.0, rho));
+            double cur_primal = cost_init;
+            if (g0_norm > 1.0e-30) {
+                const int max_it = std::max(1, cfg.max_cg_iters);
+                for (int it = 0; it < max_it; ++it) {
+                    // delta = <ph, p + ph> = q^T (I + U^T H^T R^-1 H U) q > 0
+                    double delta = 0.0;
+                    Kokkos::parallel_reduce("var3d.rpcg_delta", n_obs, KOKKOS_LAMBDA(int m, double& ld) {
+                        ld += ph(m) * (p(m) + ph(m));
+                    }, delta);
+                    if (!std::isfinite(delta) || delta <= 1.0e-30) break;
 
-                double pSp = 0.0;
-                Kokkos::parallel_reduce("var3d.pSp", n_obs, KOKKOS_LAMBDA(int m, double& lp) {
-                    const double sp_m = p(m) + d_obs(m).inv_sig * y_tmp(m);
-                    Sp(m) = sp_m;
-                    lp += p(m) * sp_m;
-                }, pSp);
-                if (!std::isfinite(pSp) || pSp <= 1.0e-30) break;
-                const double alpha = rr / pSp;
-                const double cur_dual = prev_dual - 0.5 * alpha * rr;
-                if (cur_dual > prev_dual + 1.0e-10 * std::max(1.0, cost_init)) monotone = false;
-                prev_dual = cur_dual;
+                    const double alpha = rho / delta;
+                    if (!std::isfinite(alpha) || alpha <= 0.0) break;
 
-                double rr_new = 0.0;
-                Kokkos::parallel_reduce("var3d.cg_upd", n_obs, KOKKOS_LAMBDA(int m, double& lr) {
-                    lam(m) += alpha * p(m);
-                    const double rm = r(m) - alpha * Sp(m);
-                    r(m) = rm;
-                    lr += rm * rm;
-                }, rr_new);
-                iters = it + 1;
-                rel_res = std::sqrt(std::max(0.0, rr_new)) / b_norm;
-                if (rel_res <= cfg.cg_rel_tol) { rr = rr_new; break; }
-                const double beta = rr_new / std::max(1.0e-30, rr);
-                Kokkos::parallel_for("var3d.cg_p", n_obs, KOKKOS_LAMBDA(int m) { p(m) = r(m) + beta * p(m); });
-                rr = rr_new;
+                    // z = M ph (single M-matvec per iteration!)
+                    det3dvar::apply_M_rpcg(n_obs, d_obs, aux, grid, ph, z_vec, y_tmp, w_tmp, dx_tmp);
+
+                    const double next_primal = cur_primal - 0.5 * alpha * rho;
+                    if (next_primal > cur_primal + 1.0e-10 * std::max(1.0, cost_init)) monotone = false;
+                    cur_primal = next_primal;
+
+                    double rho_new = 0.0;
+                    Kokkos::parallel_reduce("var3d.rpcg_upd", n_obs, KOKKOS_LAMBDA(int m, double& lr) {
+                        lam(m) += alpha * p(m);
+                        const double rm  = r(m)  - alpha * (p(m)  + ph(m));
+                        const double rhm = rh(m) - alpha * (ph(m) + z_vec(m));
+                        r(m)  = rm;
+                        rh(m) = rhm;
+                        lr += rm * rhm;
+                    }, rho_new);
+                    iters = it + 1;
+
+                    // Periodic / non-positive-rho exact residual refresh (eliminates FP64 drift in r and rh)
+                    if (!std::isfinite(rho_new) || rho_new <= 0.0 || (iters % 20 == 0 && it + 1 < max_it)) {
+                        det3dvar::apply_M_rpcg(n_obs, d_obs, aux, grid, lam, z_vec, y_tmp, w_tmp, dx_tmp);
+                        Kokkos::parallel_for("var3d.rpcg_re_r", n_obs, KOKKOS_LAMBDA(int m) {
+                            r(m) = b_vec(m) - lam(m) - z_vec(m);
+                        });
+                        det3dvar::apply_M_rpcg(n_obs, d_obs, aux, grid, r, rh, y_tmp, w_tmp, dx_tmp);
+                        rho_new = 0.0;
+                        Kokkos::parallel_reduce("var3d.rpcg_re_rho", n_obs, KOKKOS_LAMBDA(int m, double& lr) {
+                            lr += r(m) * rh(m);
+                        }, rho_new);
+                    }
+                    if (!std::isfinite(rho_new) || rho_new <= 0.0) {
+                        rel_res = 0.0;
+                        break;
+                    }
+                    rel_res = std::sqrt(rho_new) / g0_norm;
+                    if (rel_res <= cfg.cg_rel_tol) { rho = rho_new; break; }
+                    const double beta = rho_new / std::max(1.0e-30, rho);
+                    Kokkos::parallel_for("var3d.rpcg_p", n_obs, KOKKOS_LAMBDA(int m) {
+                        p(m)  = r(m)  + beta * p(m);
+                        ph(m) = rh(m) + beta * ph(m);
+                    });
+                    rho = rho_new;
+                }
             }
         }
 
@@ -4264,7 +4318,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
     std::cout << "[3DVar-GPU] Assimilated " << n_obs << " obs (Psfc=" << n_psfc
               << ", UA=" << n_ua << ", Sfc=" << n_sfc << ", QC_rej=" << n_rej
               << ") in " << std::fixed << std::setprecision(2) << elapsed_s
-              << " s | PSAS-PCG iters=" << iters << " (rel_res=" << std::scientific << std::setprecision(2)
+              << " s | RPCG iters=" << iters << " (rel_res=" << std::scientific << std::setprecision(2)
               << rel_res << ") | J: " << std::fixed << std::setprecision(2)
               << cost_init << " -> " << cost_final << "\n";
     return n_obs;

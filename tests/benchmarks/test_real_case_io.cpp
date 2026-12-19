@@ -3562,6 +3562,58 @@ int main(int argc, char* argv[]) {
                       "Phase A (13A-4): Distant T2m obs preserves >95% of synoptic k=0 increment (zero tail wipeout)");
             }
 
+            // 13A-5: Gratton-Tshimanga RPCG strict primal monotonicity under dense co-located obs (kappa(S) > 10^4) & early stop!
+            {
+                echo::GridConfig rcfg = cfg;
+                rcfg.nx = 12; rcfg.ny = 12; rcfg.nz = 16; rcfg.n_ens = 1;
+                rcfg.dx = 10000.0; rcfg.dy = 10000.0; rcfg.z_top = 12000.0;
+                rcfg.enable_coriolis = true;
+                echo::Grid rg(rcfg);
+                echo::ReferenceState rr(rg);
+                rr.init_constant_N(rg, 290.0, 0.01);
+                echo::State rs(rcfg);
+                const int ng_r = rcfg.ng;
+                {
+                    auto h_lm = Kokkos::create_mirror_view(rs.sfc.land_mask);
+                    Kokkos::deep_copy(h_lm, echo::Real(1.0));
+                    Kokkos::deep_copy(rs.sfc.land_mask, h_lm);
+                }
+                auto h_zs_r = rg.host_z_s();
+                std::vector<echo::da::Observation> dense_obs;
+                const double ox_r = 6.5 * rcfg.dx;
+                const double oy_r = 6.5 * rcfg.dy;
+                // 30 tightly co-located VWP-like U3D/V3D + Theta3D obs stacked inside one correlation length
+                for (int k = 1; k < 11; ++k) {
+                    const echo::Real zk = h_zs_r(k, ng_r + 6, ng_r + 6);
+                    const double shear = 2.0 + 1.2 * k;
+                    dense_obs.push_back({static_cast<echo::Real>(ox_r), static_cast<echo::Real>(oy_r), zk,
+                                         static_cast<echo::Real>(shear), echo::Real(0.8), echo::Real(1.0),
+                                         static_cast<int>(echo::da::ObsType::U3D), echo::Real(0.0)});
+                    dense_obs.push_back({static_cast<echo::Real>(ox_r + 1500.0), static_cast<echo::Real>(oy_r - 1500.0), zk,
+                                         static_cast<echo::Real>(-0.7 * shear), echo::Real(0.8), echo::Real(1.0),
+                                         static_cast<int>(echo::da::ObsType::V3D), echo::Real(0.0)});
+                    dense_obs.push_back({static_cast<echo::Real>(ox_r - 1200.0), static_cast<echo::Real>(oy_r + 1200.0), zk,
+                                         static_cast<echo::Real>(rr.host_theta_bar()(k, ng_r + 6, ng_r + 6) + 1.5),
+                                         echo::Real(0.6), echo::Real(1.0),
+                                         static_cast<int>(echo::da::ObsType::Theta3D), echo::Real(0.0)});
+                }
+                echo::io::Balanced3DVarConfig vcfg_r;
+                vcfg_r.syn_horiz_loc_m = 100000.0;
+                vcfg_r.syn_vert_loc_m  = 4000.0;
+                vcfg_r.max_cg_iters    = 8;  // Deliberate early stop!
+                vcfg_r.cg_rel_tol      = 1.0e-12;
+                echo::io::Balanced3DVarStats rstats{};
+                echo::io::apply_balanced_3dvar_deterministic(rg, rr, dense_obs, rs, nullptr, vcfg_r, &rstats);
+                std::cout << std::fixed << std::setprecision(2)
+                          << "  [13A-5] RPCG Dense-Cluster Early-Stop Monotonicity: iters=" << rstats.cg_iters
+                          << ", J=" << rstats.cost_initial << " -> " << rstats.cost_final
+                          << " (monotone=" << (rstats.cost_monotone ? "true" : "false") << ")\n";
+                check(rstats.n_obs_used >= 25 && rstats.cost_monotone &&
+                          rstats.cost_final < 0.7 * rstats.cost_initial &&
+                          std::isfinite(rstats.cost_final),
+                      "Phase A (13A-5): RPCG guarantees strict primal J reduction even on ill-conditioned early stop");
+            }
+
             // 13B. Dual-Phase RadarLatentHeatingIAU: Guarded Sub-Cloud Evaporative Cold-Pool Nudging
             {
                 echo::GridConfig lcfg = cfg;
