@@ -228,18 +228,18 @@ int apply_surface_obs_oi(const Grid& grid,
 struct Balanced3DVarConfig {
     int    max_cg_iters      = 60;       // Max PCG iterations on strictly SPD Hessian (I + U^T H^T R^-1 H U)
     double cg_rel_tol        = 1.0e-5;   // Relative residual convergence tolerance ||r|| / ||b||
-    double syn_horiz_loc_m   = 100000.0; // Synoptic (Psfc / upper-air) horizontal correlation scale L_h [m]
+    double syn_horiz_loc_m   = 200000.0; // Synoptic (Psfc / upper-air) horizontal correlation scale L_h [m]
     double syn_vert_loc_m    = 3000.0;   // Synoptic vertical correlation scale L_z [m]
     double sfc_horiz_loc_m   = 60000.0;  // Surface (T2m/Q2m/U10m/V10m) horizontal correlation scale [m]
     double sfc_elev_bar_m    = 400.0;    // Surface topographic elevation-barrier scale [m]
-    double bg_sigma_ps_pi    = 5.0e-4;   // Background Exner surface-pressure std (~175 Pa)
-    double bg_sigma_theta_k  = 2.5;      // Background synoptic theta std [K]
+    double bg_sigma_ps_pi    = 4.0e-4;   // Background Exner surface-pressure std (~140 Pa)
+    double bg_sigma_theta_k  = 1.5;      // Background synoptic theta std [K]
     double bg_sigma_qv       = 0.002;    // Background synoptic qv std [kg/kg]
-    double bg_sigma_uv_unb   = 4.0;      // Background unbalanced horizontal wind std [m/s]
+    double bg_sigma_uv_unb   = 4.5;      // Background unbalanced horizontal wind std [m/s]
     double bg_sigma_t2m_k    = 2.5;      // Background T2m std [K]
     double bg_sigma_q2m      = 0.002;    // Background Q2m std [kg/kg]
     double bg_sigma_uv10     = 3.0;      // Background U10m/V10m std [m/s]
-    double geo_balance_w     = 0.85;     // Damped geostrophic / thermal-wind balance coupling weight
+    double geo_balance_w     = 0.25;     // Damped mesoscale-synoptic geostrophic / thermal-wind coupling weight
     double f_min_s           = 5.0e-5;   // Minimum |f_eff| Coriolis floor [s^-1]
     double psfc_max_dz_m     = 300.0;    // Max |z_stn - h_topo| elevation QC for Psfc [m]
     bool   project_helmholtz = true;     // Apply GALE SLEVE continuity projection when helm != nullptr

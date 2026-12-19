@@ -928,26 +928,54 @@ bool load_init_netcdf(const std::string& path,
                               : (is_land ? t_air2m : h_sst(j, i));
             Real tice_v = std::min(Real(273.15), t_air2m);
 
+            // Detect single-level soil temperature broadcast (e.g. GDPS shallow TSOIL replicated across all 4 depths)
+            // on cold-start ICs only (!has_w); warm-start restarts always preserve exact 4-layer soil profiles.
+            bool single_lvl_soil = false;
+            if (!has_w && is_land && has_tsoil && v_tsoil.size() == nsoil2) {
+                const size_t sid1 = (static_cast<size_t>(1) * ny + j0) * nx + i0;
+                const size_t sid2 = (static_cast<size_t>(2) * ny + j0) * nx + i0;
+                const size_t sid3 = (static_cast<size_t>(3) * ny + j0) * nx + i0;
+                single_lvl_soil = (std::abs(v_tsoil[sid1] - v_tsoil[sid2]) < 1.0e-3f &&
+                                   std::abs(v_tsoil[sid2] - v_tsoil[sid3]) < 1.0e-3f);
+            }
+            // Over snowpack, cap the snow-covered fraction of skin temperature at <= min(273.15 K, t_skin, t2m)
+            // WITHOUT overwriting land skin temperature with a colder lagged soil slab!
+            Real tsk_init = tsk_v;
+            Real f_sn_ic = Real(0.0);
+            Real t_snow_top_ic = tsk_v;
+            if (!has_w && is_land && snow_v > Real(1.0)) {
+                f_sn_ic = std::min(Real(1.0), snow_v / Real(25.0));
+                t_snow_top_ic = std::min(Real(273.15), std::min(tsk_v, t2_val));
+                tsk_init = (Real(1.0) - f_sn_ic) * tsk_v + f_sn_ic * t_snow_top_ic;
+            }
+
             for (int e = 0; e < ne; ++e) {
                 h_t2m(e, j, i)  = t2_val;
                 h_q2m(e, j, i)  = std::max(Real(0.0), q2_val);
                 h_u10m(e, j, i) = u10_v;
                 h_v10m(e, j, i) = v10_v;
                 h_snow(e, j, i) = snow_v;
-                h_tskin(e, j, i) = tsk_v;
+                h_tskin(e, j, i) = tsk_init;
                 h_tice(e, j, i)  = tice_v;
                 for (int s = 0; s < SurfaceState::N_SOIL; ++s) {
                     size_t sid = (static_cast<size_t>(s) * ny + j0) * nx + i0;
                     Real ts_val = (has_tsoil && v_tsoil.size() == nsoil2)
                                       ? static_cast<Real>(v_tsoil[sid])
-                                      : tsk_v;
-                    // Over snowpack, top thermal slab (s==0) represents the cold snow-air skin interface
-                    // (capped at 273.15 K), not insulated ~0 C sub-snow soil underneath!
-                    if (s == 0 && is_land && snow_v > Real(1.0)) {
-                        Real f_sn = std::min(Real(1.0), snow_v / Real(25.0));
-                        Real t_snow_top = std::min(Real(273.15), std::min(tsk_v, t2_val));
-                        ts_val = (Real(1.0) - f_sn) * ts_val + f_sn * t_snow_top;
-                        h_tskin(e, j, i) = ts_val;
+                                      : tsk_init;
+                    if (single_lvl_soil) {
+                        if (s == 0) {
+                            // Equilibrate lagged coarse topsoil with cold-start skin temperature
+                            ts_val = Real(0.45) * ts_val + Real(0.55) * tsk_init;
+                        } else if (ts_val < Real(274.65)) {
+                            // Physical zero-curtain & annual thermal-damping depth for winter single-level dumps:
+                            // sub-surface soil at 0.25-1.5 m is buffered against shallow overnight frost
+                            const Real w_deep = Real(0.35) + Real(0.20) * static_cast<Real>(s - 1);
+                            ts_val = (Real(1.0) - w_deep) * ts_val + w_deep * Real(274.65);
+                        }
+                    }
+                    // Over snowpack, only cool an anomalously warm (> t_snow_top) top thermal slab
+                    if (!has_w && s == 0 && is_land && f_sn_ic > Real(0.0) && ts_val > t_snow_top_ic) {
+                        ts_val = (Real(1.0) - f_sn_ic) * ts_val + f_sn_ic * t_snow_top_ic;
                     }
                     h_tsoil(e, s, j, i) = ts_val;
                     h_qsoil(e, s, j, i) = (has_qsoil && v_qsoil.size() == nsoil2)

@@ -581,29 +581,46 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
         cf = cf_res;
         // Chaboureau & Bechtold (2002) TKE-informed subgrid Gaussian cloud PDF, smoothly zeroing
         // out tau_sub once resolved P3 condensate exceeds 2e-5 kg/kg (zero double-counting!).
-        // Guard against spurious clear-sky nocturnal winter fog/stratus:
-        //  (1) Suppress dry subgrid fog creation in the lowest surface layer (k == 0) when qc+qi == 0.
-        //  (2) Use liquid saturation qs_l in the PBL/lower troposphere (pf >= 0.70); only allow
-        //      ice-saturation blend aloft (pf < 0.70 && T < 253.15 K) with cirrus-scale extinction,
-        //      preventing clear sub-freezing BL air (RH_liq 80-95%, below P3 Cooper threshold) from
-        //      spawning an optically thick nocturnal subgrid blanket.
+        // Guard against spurious clear-sky nocturnal winter surface fog while capturing elevated
+        // capping-inversion winter stratocumulus (pf < 0.965, z_agl > ~300 m):
+        //  (1) Keep strict liquid saturation & tight sigma_rel floor (0.015) in the lowest ~280 m
+        //      (pf >= 0.965) so cold high-RH clear surface air never spawns fake ice-fog blankets.
+        //  (2) Smoothly ramp mesoscale/inversion-top subgrid variance (0.015 -> 0.065) and
+        //      mixed-phase ice saturation aloft (pf < 0.965) so low-TKE winter stratus decks
+        //      at RH_liq = 84-96% (RH_ice >= 95%) radiate realistic downward LW!
         const Real sub_wt = Kokkos::max(Real(0.0), Real(1.0) - q_cond / Real(2.0e-5));
         if (has_moist && k > 0 && qv_k > Real(1.0e-6) && sub_wt > Real(0.01)) {
             Real qs_l = qsat_liquid(T_k, p_k);
             Real qs = qs_l;
             Real ext_sub = Real(150.0);
-            if (T_k < Real(253.15) && pf_k < Real(0.70)) {
+            const Real w_aloft = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.965) - pf_k) / Real(0.035)));
+            Real e_k = Real(0.01);
+            if constexpr (has_tke_acc) {
+                e_k = Kokkos::max(Real(1.0e-4), col.tke(k));
+            }
+            // Quiescent low-TKE stratiform regime weight (1 for TKE <= 0.05, smoothly 0 for TKE >= 0.25):
+            // activates mixed-phase glaciation & mesoscale variance in calm winter capping-inversion stratus
+            // without altering active convective/turbulent supercooled liquid clouds (TKE >= 0.25).
+            const Real w_strat = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.25) - e_k) / Real(0.20)));
+            const Real w_stratus = w_aloft * w_strat;
+            if ((T_k < Real(269.15) && w_stratus > Real(0.0)) || (T_k < Real(253.15) && pf_k < Real(0.70))) {
                 Real tc = T_k - Real(273.15);
                 Real es_i = Real(611.2) * rad_fast_exp(Real(21.875) * tc / Kokkos::max(Real(30.0), T_k - Real(7.66)));
                 Real qs_i = static_cast<Real>(phys::eps_v) * es_i / Kokkos::max(Real(100.0), p_k - es_i);
-                Real fi = Kokkos::min(Real(1.0), (Real(253.15) - T_k) * Real(0.05));
+                Real fi_bl = w_stratus * Kokkos::max(Real(0.0), Kokkos::min(Real(0.75), (Real(269.15) - T_k) / Real(15.0)));
+                Real fi_hi = (T_k < Real(253.15) && pf_k < Real(0.70))
+                                 ? Kokkos::min(Real(1.0), (Real(253.15) - T_k) * Real(0.05))
+                                 : Real(0.0);
+                Real fi = Kokkos::max(fi_bl, fi_hi);
+                Real w_cir = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.75) - pf_k) / Real(0.10)));
+                Real ext_ice = Real(60.0) - Real(35.0) * w_cir;
                 qs = (Real(1.0) - fi) * qs_l + fi * qs_i;
-                ext_sub = (Real(1.0) - fi) * Real(150.0) + fi * Real(25.0);
+                ext_sub = (Real(1.0) - fi) * Real(150.0) + fi * ext_ice;
             }
+            const Real sigma_floor = Real(0.015) + Real(0.045) * w_stratus;
             Real sigma_rel = Real(0.045) - Real(0.015) * pf_k;
             if constexpr (has_tke_acc) {
-                Real e_k = Kokkos::max(Real(1.0e-4), col.tke(k));
-                sigma_rel = Kokkos::max(Real(0.015), Kokkos::min(Real(0.08), Real(0.015) + Real(0.025) * Kokkos::sqrt(e_k)));
+                sigma_rel = Kokkos::max(sigma_floor, Kokkos::min(Real(0.08), Real(0.015) + Real(0.025) * Kokkos::sqrt(e_k)));
             }
             Real q_std = Kokkos::max(Real(1.0e-7), sigma_rel * qs);
             Real q1 = (qv_k - qs) / q_std;
@@ -614,7 +631,8 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
                 Real cf_raw = (Real(0.5) + Real(0.36) * Kokkos::atan(Real(1.55) * q1) - cf_at_edge) * inv_norm;
                 Real cf_sub = Kokkos::max(Real(0.0), Kokkos::min(Real(0.85), cf_raw));
                 if (cf_sub > cf) cf = cf_sub;
-                Real lwp_sub = sub_wt * Real(0.045) * cf_sub * cf_sub * qs * air_m;
+                const Real c_lwp = Real(0.045) + Real(0.055) * w_stratus;
+                Real lwp_sub = sub_wt * c_lwp * cf_sub * cf_sub * qs * air_m;
                 Real tau_sub = Kokkos::min(Real(8.0), ext_sub * lwp_sub);
                 t_sw += tau_sub;
                 t_lw += Real(0.75) * tau_sub;
