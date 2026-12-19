@@ -36,7 +36,8 @@ NDBC_LATEST_URL   = "https://www.ndbc.noaa.gov/data/latest_obs/latest_obs.txt"
 NDBC_REALTIME2_URL = "https://www.ndbc.noaa.gov/data/realtime2/{sid}.txt"
 MADIS_AMDAR_API   = "https://aviationweather.gov/api/data/pirep"
 ACARS_API_URL     = "https://madis-data.ncep.noaa.gov/madisPublic1/data/point/acarsProfiles/json"
-IEM_VAD_API       = "https://mesonet.agron.iastate.edu/api/1/nws/vad.json"
+NEXRAD_L3_S3_URL  = "https://unidata-nexrad-level3.s3.amazonaws.com"
+NWS_TGFTP_VWP_URL = "https://tgftp.nws.noaa.gov/SL.us008001/DF.of/DC.radar/DS.48vwp"
 GOES_AMV_API_URL  = "https://mesonet.agron.iastate.edu/api/1/goes/amv.json"
 GPS_IPW_API_URL   = "https://gpsmet.noaa.gov/cgi-bin/gnuplots/rti.cgi"
 UWYO_SONDE_URL    = "https://weather.uwyo.edu/cgi-bin/sounding"
@@ -51,10 +52,11 @@ except ImportError:
 class _UrllibResponse:
     """Minimal requests.Response-compatible wrapper for stdlib urllib fallback."""
 
-    def __init__(self, status_code: int, text: str, url: str = "") -> None:
+    def __init__(self, status_code: int, text: str, url: str = "", content: bytes = b"") -> None:
         self.status_code = status_code
         self.text = text
         self.url = url
+        self.content = content if content else text.encode("latin-1", errors="ignore")
 
     def json(self) -> Any:
         return json.loads(self.text)
@@ -82,11 +84,11 @@ def _http_get(
     ctx = ssl.create_default_context(cafile=certifi.where()) if certifi is not None else ssl.create_default_context()
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            return _UrllibResponse(int(resp.status), body, full_url)
+            raw = resp.read()
+            return _UrllibResponse(int(resp.status), raw.decode("utf-8", errors="replace"), full_url, raw)
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace") if exc.fp is not None else ""
-        return _UrllibResponse(int(exc.code), body, full_url)
+        raw = exc.read() if exc.fp is not None else b""
+        return _UrllibResponse(int(exc.code), raw.decode("utf-8", errors="replace"), full_url, raw)
 
 
 def dewpoint_to_qv(td_c: float, p_pa: float = 101325.0) -> float:
@@ -1773,6 +1775,75 @@ def _select_closest_vad_levels(
     return best_lvls
 
 
+def parse_nws_level3_vwp_bytes(
+    raw: bytes,
+    *,
+    fallback_utc: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Parse NWS NEXRAD Level-III VWP (product 48 / NVW) tabular ASCII VAD block into level dicts."""
+    if not raw:
+        return []
+    blob = raw
+    if b"VAD Algorithm Output" not in blob:
+        import zlib
+        zidx = blob.find(b"\x78\x9c")
+        if zidx >= 0:
+            try:
+                blob = zlib.decompress(blob[zidx:])
+            except Exception:
+                return []
+    txt = blob.decode("latin-1", errors="ignore")
+    pos = txt.find("VAD Algorithm Output")
+    if pos < 0:
+        return []
+    # Level-III alphanumeric block ends before ADAPTABLE PARAMETERS
+    end = txt.find("ADAPTABLE PARAMETERS", pos)
+    section = txt[pos:end] if end > pos else txt[pos:pos + 8192]
+
+    valid_iso: str | None = None
+    m_ts = re.search(r"VAD Algorithm Output\s+(\d{2})/(\d{2})/(\d{2})\s+(\d{2}):(\d{2})", section)
+    if m_ts:
+        mm, dd, yy, hh, mi = (int(m_ts.group(i)) for i in range(1, 6))
+        try:
+            valid_iso = datetime(2000 + yy, mm, dd, hh, mi, tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            valid_iso = None
+    if valid_iso is None and fallback_utc is not None:
+        valid_iso = fallback_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Match rows: ALT(100ft) U(m/s) V(m/s) W(cm/s|NA) DIR(deg) SPD(kts) RMS(kts) ...
+    row_re = re.compile(
+        r"\b(\d{3})\s+([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s+(?:NA|[+-]?\d+(?:\.\d+)?)\s+"
+        r"(\d{3})\s+(\d{2,3})\s+(\d+(?:\.\d+)?)"
+    )
+    levels: list[dict[str, Any]] = []
+    seen_alt: set[int] = set()
+    for m in row_re.finditer(section):
+        alt_100ft = int(m.group(1))
+        if alt_100ft <= 0 or alt_100ft > 600 or alt_100ft in seen_alt:
+            continue
+        seen_alt.add(alt_100ft)
+        levels.append({
+            "alt_ft": float(alt_100ft) * 100.0,
+            "wdir_deg": float(m.group(4)),
+            "wspd_kt": float(m.group(5)),
+            "rms_kt": float(m.group(6)),
+            "valid_utc": valid_iso,
+        })
+    return levels
+
+
+def _parse_s3_nvw_key_utc(key: str) -> datetime | None:
+    """Parse `{SITE}_NVW_YYYY_MM_DD_HH_MM_SS` S3 object key timestamp into UTC datetime."""
+    m = re.search(r"_NVW_(\d{4})_(\d{2})_(\d{2})_(\d{2})_(\d{2})_(\d{2})$", key.strip())
+    if not m:
+        return None
+    try:
+        return datetime(*(int(m.group(i)) for i in range(1, 7)), tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
 def fetch_nexrad_vad_obs(
     bbox: tuple[float, float, float, float],
     cycle_utc: datetime | None = None,
@@ -1782,7 +1853,12 @@ def fetch_nexrad_vad_obs(
     timeout: int = 10,
     max_sites: int = 60,
 ) -> list[dict[str, Any]]:
-    """Fetch 24/7 NEXRAD Level-III clear-air VAD wind profiles inside bbox (non-fatal offline)."""
+    """Fetch 24/7 NWS NEXRAD Level-III VWP (NVW / product 48) wind profiles inside bbox.
+
+    Uses public unsigned AWS S3 (`unidata-nexrad-level3`) for both historical and live cycles,
+    with real-time fallback to NWS TGFTP (`DS.48vwp`), parsing the built-in NWS WSR-88D RPG
+    `VAD Algorithm Output` tabular ASCII block. Non-fatal when offline.
+    """
     lat_min, lon_min, lat_max, lon_max = bbox
     target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else datetime.now(timezone.utc)
     sites = [s for s in _NEXRAD_VAD_STATIONS if (lat_min <= s[1] <= lat_max and lon_min <= s[2] <= lon_max)]
@@ -1794,34 +1870,65 @@ def fetch_nexrad_vad_obs(
 
     t0 = target_utc - timedelta(minutes=window_min)
     t1 = target_utc + timedelta(minutes=15)
+    hour_prefixes: list[str] = []
+    cur_h = t0.replace(minute=0, second=0, microsecond=0)
+    end_h = t1.replace(minute=0, second=0, microsecond=0)
+    while cur_h <= end_h:
+        hour_prefixes.append(cur_h.strftime("%Y_%m_%d_%H"))
+        cur_h += timedelta(hours=1)
+    is_near_realtime = abs((datetime.now(timezone.utc) - target_utc).total_seconds()) <= 5400.0
 
     def _fetch_site(item: tuple[str, float, float, float]) -> list[dict[str, Any]]:
         sid, slat, slon, _ = item
-        try:
-            r = _http_get(
-                IEM_VAD_API,
-                params={
-                    "radar": sid[1:] if len(sid) == 4 and sid.startswith("K") else sid,
-                    "sts": t0.strftime("%Y-%m-%dT%H:%MZ"),
-                    "ets": t1.strftime("%Y-%m-%dT%H:%MZ"),
-                },
-                timeout=timeout,
-            )
-            if r.status_code != 200 or not r.text.strip():
-                return []
-            payload = r.json()
-            data = payload.get("data") if isinstance(payload, dict) else payload
-            if not isinstance(data, list) or not data:
-                return []
-            best_lvls = _select_closest_vad_levels(data, target_utc)
-            if not best_lvls:
-                return []
-            return parse_nexrad_vad_profile(
-                sid, slat, slon, best_lvls,
-                cycle_utc=target_utc, max_rms_ms=max_rms_ms, max_age_s=float(window_min) * 60.0,
-            )
-        except Exception:
+        site3 = sid[1:] if len(sid) == 4 and sid.startswith("K") else sid
+        best_key: str | None = None
+        best_dt = float("inf")
+        best_ts: datetime | None = None
+        for hp in hour_prefixes:
+            try:
+                r = _http_get(
+                    f"{NEXRAD_L3_S3_URL}/",
+                    params={"list-type": "2", "prefix": f"{site3}_NVW_{hp}"},
+                    timeout=timeout,
+                )
+                if r.status_code != 200 or not r.text:
+                    continue
+                for k in re.findall(r"<Key>([^<]+)</Key>", r.text):
+                    kts = _parse_s3_nvw_key_utc(k)
+                    if kts is None or kts < t0 or kts > t1:
+                        continue
+                    dt_abs = abs((kts - target_utc).total_seconds())
+                    if dt_abs < best_dt:
+                        best_dt = dt_abs
+                        best_key = k
+                        best_ts = kts
+            except Exception:
+                continue
+
+        raw_bytes: bytes | None = None
+        if best_key is not None:
+            try:
+                r = _http_get(f"{NEXRAD_L3_S3_URL}/{best_key}", timeout=timeout)
+                if r.status_code == 200 and r.content:
+                    raw_bytes = r.content
+            except Exception:
+                raw_bytes = None
+        if raw_bytes is None and is_near_realtime:
+            try:
+                r = _http_get(f"{NWS_TGFTP_VWP_URL}/SI.{sid.lower()}/sn.last", timeout=timeout)
+                if r.status_code == 200 and r.content:
+                    raw_bytes = r.content
+            except Exception:
+                raw_bytes = None
+        if not raw_bytes:
             return []
+        lvls = parse_nws_level3_vwp_bytes(raw_bytes, fallback_utc=best_ts)
+        if not lvls:
+            return []
+        return parse_nexrad_vad_profile(
+            sid, slat, slon, lvls,
+            cycle_utc=target_utc, max_rms_ms=max_rms_ms, max_age_s=float(window_min) * 60.0,
+        )
 
     rows: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=min(8, len(sites))) as ex:
