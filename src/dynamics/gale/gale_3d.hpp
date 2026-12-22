@@ -227,6 +227,10 @@ private:
             bool            ab2_on       = false;
             bool            helm_warm    = false;
             bool            lbc_active   = false;
+            bool            lbc_u_const  = true;
+            bool            lbc_v_const  = true;
+            Real            lbc_u_val    = Real(0.0);
+            Real            lbc_v_val    = Real(0.0);
             const void*     p_u          = nullptr;
             const void*     p_v          = nullptr;
             const void*     p_w          = nullptr;

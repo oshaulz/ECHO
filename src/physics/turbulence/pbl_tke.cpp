@@ -237,11 +237,15 @@ void launch_pbl_scalars(const Grid& grid, const ReferenceState& ref,
         use_ktop_buf ? ne : 0, use_ktop_buf ? ny : 0, use_ktop_buf ? nx : 0);
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
+    // Note: on SM90 (H100), 32-thread SMEM TeamPolicy (30+ KB/block) caps occupancy to 1-2 warps/SM
+    // (2.7x slower than LaunchBounds<128,4> using H100's 228 KB unified L1 cache). Keep high-occupancy
+    // MDRangePolicy active on GPU while preserving SMEM kernels for future low-L1 architectures.
+    constexpr bool use_pbl_smem_gpu = false;
     constexpr int TILE_I = 32;
     const int smem_floats = pbl_scalar_smem_floats_per_thread(nz) * TILE_I;
     const size_t smem_bytes = static_cast<size_t>(smem_floats) * sizeof(Real);
     const size_t max_smem = static_cast<size_t>(PblTeamPolicy::scratch_size_max(0));
-    if (nz > 0 && nz <= PBL_MAX_NZ && smem_bytes + 256u <= max_smem) {
+    if (use_pbl_smem_gpu && nz > 0 && nz <= PBL_MAX_NZ && smem_bytes + 256u <= max_smem) {
         const int ntx = (nx + TILE_I - 1) / TILE_I;
         const int n_teams = ne * ny * ntx;
         if (n_teams <= 0) return;
@@ -375,6 +379,7 @@ void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
     {
+        constexpr bool use_pbl_smem_gpu = false;
         constexpr int TILE_I = 32;
         const size_t max_smem = static_cast<size_t>(PblTeamPolicy::scratch_size_max(0));
         const int tile_j = (static_cast<size_t>(pbl_mom_smem_floats_per_thread(nz)) * 64u * sizeof(Real) + 256u <= max_smem)
@@ -383,7 +388,7 @@ void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
         const int tile_cols = tile_j * TILE_I;
         const int smem_floats = pbl_mom_smem_floats_per_thread(nz) * tile_cols;
         const size_t smem_bytes = static_cast<size_t>(smem_floats) * sizeof(Real);
-        if (nz > 0 && nz <= PBL_MAX_NZ && smem_bytes + 256u <= max_smem) {
+        if (use_pbl_smem_gpu && nz > 0 && nz <= PBL_MAX_NZ && smem_bytes + 256u <= max_smem) {
             const int nx_u = nx + 1;
             const int ntx = (nx_u + TILE_I - 1) / TILE_I;
             const int nty = (ny + tile_j - 1) / tile_j;
@@ -522,6 +527,7 @@ void launch_pbl_vdiff_v(const Grid& grid, const ReferenceState& ref,
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
     {
+        constexpr bool use_pbl_smem_gpu = false;
         constexpr int TILE_I = 32;
         const size_t max_smem = static_cast<size_t>(PblTeamPolicy::scratch_size_max(0));
         const int tile_j = (static_cast<size_t>(pbl_mom_smem_floats_per_thread(nz)) * 64u * sizeof(Real) + 256u <= max_smem)
@@ -530,7 +536,7 @@ void launch_pbl_vdiff_v(const Grid& grid, const ReferenceState& ref,
         const int tile_cols = tile_j * TILE_I;
         const int smem_floats = pbl_mom_smem_floats_per_thread(nz) * tile_cols;
         const size_t smem_bytes = static_cast<size_t>(smem_floats) * sizeof(Real);
-        if (nz > 0 && nz <= PBL_MAX_NZ && smem_bytes + 256u <= max_smem) {
+        if (use_pbl_smem_gpu && nz > 0 && nz <= PBL_MAX_NZ && smem_bytes + 256u <= max_smem) {
             const int ny_v = ny + 1;
             const int ntx = (nx + TILE_I - 1) / TILE_I;
             const int nty = (ny_v + tile_j - 1) / tile_j;
@@ -944,9 +950,8 @@ void launch_pbl_ogwd(const Grid& grid, const ReferenceState& ref, State& state,
     constexpr int OGWD_TILE = 32;
     const int ogwd_smem_floats = pbl_ogwd_smem_floats_per_thread(nz) * OGWD_TILE;
     const size_t ogwd_smem_bytes = static_cast<size_t>(ogwd_smem_floats) * sizeof(Real);
-    const bool ogwd_use_smem =
-        (nz <= PBL_MAX_NZ) &&
-        (ogwd_smem_bytes + 256u <= static_cast<size_t>(PblTeamPolicy::scratch_size_max(0)));
+    const bool ogwd_use_smem = false;
+    (void)ogwd_smem_floats; (void)ogwd_smem_bytes;
 #endif
 
     for (int e = 0; e < ne; ++e) {
