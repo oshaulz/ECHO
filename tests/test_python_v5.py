@@ -354,31 +354,83 @@ class TestPythonV5Pipeline(unittest.TestCase):
         mask = calibrate_emos.select_rolling_window(stamps, t_target, window_days=45)
         self.assertEqual(mask.tolist(), [False, False, True, True, True, False, False])
 
+        # Non-inverse-crime train/test split with INDEPENDENT obs & forecast errors!
         rng = np.random.default_rng(7)
-        obs = rng.normal(290.0, 5.0, size=300)
-        mem = (obs + 1.8)[:, None] + rng.normal(0.0, 0.4, size=(300, 10))
-        t_em = calibrate_emos.GaussianEMOS().fit(mem, obs, window_days=45)
-        w_obs = np.maximum(0.0, rng.normal(8.0, 3.0, size=300))
-        w_mem = np.maximum(0.0, (w_obs * 1.25 + 1.0)[:, None] + rng.normal(0.0, 0.5, size=(300, 10)))
-        w_em = calibrate_emos.TruncatedNormalEMOS().fit(w_mem, w_obs, window_days=45)
-        q_obs = np.where(rng.random(300) < 0.4, rng.gamma(1.5, 4.0, size=300), 0.0)
-        q_mem = np.maximum(0.0, (q_obs * 1.5 + 0.5)[:, None] + rng.normal(0.0, 0.5, size=(300, 10)))
-        q_qm = calibrate_emos.QuantileMappingQPF().fit(q_mem, q_obs, window_days=45)
+        n_tr, n_te, m_ens = 600, 400, 12
 
-        # Exceedance probability & BSS check on calibrated wind
-        p_hi = w_em.exceedance_prob(w_mem, threshold=10.0)
-        self.assertTrue(np.all((p_hi >= 0.0) & (p_hi <= 1.0)))
-        bss = calibrate_emos.brier_skill_score(p_hi, w_obs, threshold=10.0)
-        self.assertGreater(bss, 0.35)
+        def _t2m_split(n: int) -> tuple[np.ndarray, np.ndarray]:
+            lat_sig = rng.normal(290.0, 5.0, size=n)
+            y = lat_sig + rng.normal(0.0, 1.5, size=n)
+            x = (lat_sig + 1.8 + rng.normal(0.0, 0.9, size=n))[:, None] + rng.normal(0.0, 0.4, size=(n, m_ens))
+            return x, y
+
+        def _wind_split(n: int) -> tuple[np.ndarray, np.ndarray]:
+            lat_sig = rng.gamma(3.0, 2.5, size=n)
+            y = np.maximum(0.0, lat_sig + rng.normal(0.0, 1.4, size=n))
+            x = np.maximum(0.0, (1.25 * lat_sig + 1.1 + rng.normal(0.0, 0.8, size=n))[:, None] + rng.normal(0.0, 0.45, size=(n, m_ens)))
+            return x, y
+
+        def _qpf_split(n: int, *, dry_biased: bool) -> tuple[np.ndarray, np.ndarray]:
+            z = rng.normal(0.0, 1.0, size=n)
+            o_sig = z + rng.normal(0.0, 0.5, size=n) - 0.35
+            y = np.where(o_sig > 0.0, (4.0 * np.maximum(0.0, o_sig)) ** 1.35, 0.0)
+            m_sig = (z + rng.normal(0.0, 0.45, size=n))[:, None] + rng.normal(0.0, 0.35, size=(n, m_ens))
+            if dry_biased:
+                x = np.where(m_sig > 0.70, 0.55 * (4.0 * np.maximum(0.0, m_sig - 0.70)) ** 1.35, 0.0)
+            else:
+                x = np.where(m_sig > -0.05, 1.65 * (4.0 * np.maximum(0.0, m_sig + 0.05)) ** 1.35 + 0.5, 0.0)
+            return x, y
+
+        t_tr_x, t_tr_y = _t2m_split(n_tr)
+        t_te_x, t_te_y = _t2m_split(n_te)
+        t_em = calibrate_emos.GaussianEMOS().fit(t_tr_x, t_tr_y, window_days=45)
+        t_raw = calibrate_emos.spread_skill_metrics(t_te_x, t_te_y)
+        t_cal = calibrate_emos.spread_skill_metrics(t_em.calibrate_members(t_te_x), t_te_y)
+        self.assertLess(t_cal["fair_crps"], 0.70 * t_raw["fair_crps"])
+        self.assertTrue(0.85 <= t_cal["spread_skill_ratio"] <= 1.15)
+
+        w_tr_x, w_tr_y = _wind_split(n_tr)
+        w_te_x, w_te_y = _wind_split(n_te)
+        w_em = calibrate_emos.TruncatedNormalEMOS().fit(w_tr_x, w_tr_y, window_days=45)
+        w_raw = calibrate_emos.spread_skill_metrics(w_te_x, w_te_y)
+        w_cal = calibrate_emos.spread_skill_metrics(w_em.calibrate_members(w_te_x), w_te_y)
+        self.assertLess(w_cal["fair_crps"], 0.70 * w_raw["fair_crps"])
+        self.assertTrue(0.80 <= w_cal["spread_skill_ratio"] <= 1.20)
+
+        # Out-of-sample exceedance probability & BSS check on held-out test set!
+        p_raw_hi = np.mean(w_te_x >= 10.0, axis=1)
+        p_cal_hi = w_em.exceedance_prob(w_te_x, threshold=10.0)
+        self.assertTrue(np.all((p_cal_hi >= 0.0) & (p_cal_hi <= 1.0)))
+        bss_raw = calibrate_emos.brier_skill_score(p_raw_hi, w_te_y, threshold=10.0)
+        bss_cal = calibrate_emos.brier_skill_score(p_cal_hi, w_te_y, threshold=10.0)
+        self.assertGreater(bss_cal, 0.35)
+        self.assertGreater(bss_cal, bss_raw + 0.10)
+
+        # Both wet-biased and dry-biased QPF out-of-sample verification (zero phantom rain on 0.0!)
+        q_tr_x, q_tr_y = _qpf_split(n_tr, dry_biased=False)
+        q_te_x, q_te_y = _qpf_split(n_te, dry_biased=False)
+        q_qm = calibrate_emos.QuantileMappingQPF().fit(q_tr_x, q_tr_y, window_days=45)
+        self.assertLess(calibrate_emos.fair_crps(q_qm.calibrate(q_te_x), q_te_y),
+                        0.75 * calibrate_emos.fair_crps(q_te_x, q_te_y))
+        self.assertEqual(float(q_qm.calibrate(np.array([0.0]))[0]), 0.0)
+
+        qd_tr_x, qd_tr_y = _qpf_split(n_tr, dry_biased=True)
+        qd_te_x, qd_te_y = _qpf_split(n_te, dry_biased=True)
+        qd_qm = calibrate_emos.QuantileMappingQPF().fit(qd_tr_x, qd_tr_y, window_days=45)
+        self.assertTrue(qd_qm.is_dry_biased)
+        self.assertEqual(float(qd_qm.calibrate(np.array([0.0]))[0]), 0.0)
+        self.assertLess(calibrate_emos.fair_crps(qd_qm.calibrate(qd_te_x), qd_te_y),
+                        calibrate_emos.fair_crps(qd_te_x, qd_te_y))
 
         with tempfile.TemporaryDirectory() as td:
             jp = calibrate_emos.save_calibration_params(
-                Path(td) / "emos.json", t2m_emos=t_em, wind10m_emos=w_em, qpf_qm=q_qm,
+                Path(td) / "emos.json", t2m_emos=t_em, wind10m_emos=w_em, qpf_qm=qd_qm,
             )
             loaded = calibrate_emos.load_calibration_params(jp)
             self.assertAlmostEqual(loaded["t2m_emos"].a, t_em.a, places=6)
             self.assertAlmostEqual(loaded["wind10m_emos"].b, w_em.b, places=6)
-            self.assertEqual(len(loaded["qpf_qm"].obs_quantiles), len(q_qm.obs_quantiles))
+            self.assertTrue(loaded["qpf_qm"].is_dry_biased)
+            self.assertEqual(float(loaded["qpf_qm"].calibrate(np.array([0.0]))[0]), 0.0)
 
     # ========================================================================
     # 6. SFE 2027: HRRR/UPP GRIB2 + .idx + R2/S3 Uploader + status.json

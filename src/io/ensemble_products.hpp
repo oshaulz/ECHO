@@ -432,6 +432,19 @@ inline void compute_precip_pmm(const float* members_ne_ny_nx,
                 const uint32_t cell = active_idx[a];
                 out_pmm[cell] = static_cast<float>(static_cast<double>(out_pmm[cell]) * scale);
             }
+        } else {
+            // Sparse-convection edge case (< ne/2 positive member-cells across the whole domain):
+            // all centered Ebert quantiles fall in bin 0; fall back to exact ensemble mean on
+            // active cells so total domain precipitation mass is strictly conserved.
+            for (size_t a = 0; a < n_active; ++a) {
+                const uint32_t cell = active_idx[a];
+                double sum_c = 0.0;
+                for (int e = 0; e < ne; ++e) {
+                    const float v = members_ne_ny_nx[static_cast<size_t>(e) * n_pts + cell];
+                    if (std::isfinite(v) && v > 0.0f) sum_c += static_cast<double>(v);
+                }
+                out_pmm[cell] = static_cast<float>(sum_c / static_cast<double>(ne));
+            }
         }
     }
 }

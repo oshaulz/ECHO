@@ -713,6 +713,25 @@ void test_w41_pmm_nmep_and_prob_metrics() {
           "Ebert PMM restores convective peak sharpness (>1.6x arithmetic mean, >=90% member peak)");
     check(dry_exact_zero, "Ebert PMM preserves exact 0.0 mm on completely dry grid cells");
 
+    // 5A-2. Sparse-convection edge case (< ne/2 positive member-cells across entire domain)
+    std::vector<float> sparse_mem(static_cast<size_t>(ne) * n2, 0.0f);
+    const size_t hot_cell = static_cast<size_t>(ny / 2) * static_cast<size_t>(nx) + static_cast<size_t>(nx / 2);
+    for (int e = 0; e < 3; ++e) {  // 3 < ne/2 (= 8) positive samples across whole domain!
+        sparse_mem[static_cast<size_t>(e) * n2 + hot_cell] = 12.0f;
+    }
+    std::vector<float> sparse_pmm(n2, -1.0f);
+    ens_prod::compute_precip_pmm(sparse_mem.data(), ne, ny, nx, sparse_pmm.data(), true);
+    const double sparse_expected = (3.0 * 12.0) / static_cast<double>(ne);
+    double sparse_sum = 0.0;
+    bool sparse_others_zero = true;
+    for (size_t idx = 0; idx < n2; ++idx) {
+        sparse_sum += static_cast<double>(sparse_pmm[idx]);
+        if (idx != hot_cell && sparse_pmm[idx] != 0.0f) sparse_others_zero = false;
+    }
+    const double sparse_rel_err = std::abs(sparse_sum - sparse_expected) / sparse_expected;
+    check(sparse_rel_err < 1.0e-6 && sparse_others_zero,
+          "Ebert PMM (conserve_mass=true) preserves exact mass on sparse isolated cell (<ne/2 hits)");
+
     // 5B. Full Wave 4.1 NMEP 7-hazard suite bounds [0, 1] & threshold monotonicity
     std::vector<float> uh_mem(static_cast<size_t>(ne) * n2, 0.0f);
     std::vector<float> hail_mem(static_cast<size_t>(ne) * n2, 0.0f);

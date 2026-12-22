@@ -426,10 +426,20 @@ class TruncatedNormalEMOS:
 # ============================================================================
 @dataclass
 class QuantileMappingQPF:
-    """Rolling 30-60 day empirical quantile mapper for precipitation [mm] with dry-day calibration."""
+    """Rolling 30-60 day empirical quantile mapper for precipitation [mm] with dry-day guard.
+
+    Preserves exact 0.0 -> 0.0 on strictly dry cells in ALL regimes (zero phantom rain!):
+      - Wet-biased forecast (P(fcst==0) <= P(obs==0)): unconditional quantile mapping trims
+        false drizzle cleanly to 0.0 while de-biasing wet intensities.
+      - Dry-biased forecast (P(fcst==0) > P(obs==0)): dry cells stay strictly 0.0 while positive
+        rain maps via conditional wet-day quantiles anchored at (0, 0).
+    """
 
     fcst_quantiles: list[float] | None = None
     obs_quantiles: list[float] | None = None
+    wet_fcst_quantiles: list[float] | None = None
+    wet_obs_quantiles: list[float] | None = None
+    is_dry_biased: bool = False
     dry_thresh_mm: float = 0.1
     tail_ratio: float = 1.0
     window_days: int = 45
@@ -449,32 +459,58 @@ class QuantileMappingQPF:
         self.window_days = int(window_days)
 
         probs = np.linspace(0.0, 1.0, max(11, int(n_quantiles)))
-        # Pool all member values against repeated obs to preserve member amplitude distribution!
         x_pool = x.ravel()
+        p_dry_fcst = float(np.mean(x_pool <= self.dry_thresh_mm))
+        p_dry_obs = float(np.mean(y <= self.dry_thresh_mm))
+        self.is_dry_biased = bool(p_dry_fcst > p_dry_obs + 1.0e-6)
+
         fq = np.quantile(x_pool, probs)
         oq = np.quantile(y, probs)
         oq = np.where(oq < self.dry_thresh_mm, 0.0, oq)
+        # Ensure dry plateau in fq never maps 0.0 to positive rain
+        oq = np.where(fq <= 0.0, 0.0, oq)
 
-        # Robust upper-tail multiplicative ratio for extreme values beyond historical training max
-        hi_f = float(np.quantile(x_pool, 0.95))
-        hi_o = float(np.quantile(y, 0.95))
+        # Conditional wet-day quantiles anchored at (0.0, 0.0) for dry-biased regime
+        x_wet = x_pool[x_pool > self.dry_thresh_mm]
+        y_wet = y[y > self.dry_thresh_mm]
+        if x_wet.size >= 5 and y_wet.size >= 5:
+            wet_probs = np.linspace(0.0, 1.0, max(11, int(n_quantiles)))
+            wfq = np.concatenate(([0.0], np.quantile(x_wet, wet_probs)))
+            woq = np.concatenate(([0.0], np.quantile(y_wet, wet_probs)))
+            hi_f = float(np.quantile(x_wet, 0.90))
+            hi_o = float(np.quantile(y_wet, 0.90))
+        else:
+            wfq = fq.copy()
+            woq = oq.copy()
+            hi_f = float(np.quantile(x_pool, 0.95))
+            hi_o = float(np.quantile(y, 0.95))
+
         self.tail_ratio = float(np.clip(hi_o / hi_f, 0.25, 3.0)) if hi_f > 0.5 else 1.0
         self.fcst_quantiles = [float(v) for v in fq]
         self.obs_quantiles = [float(v) for v in oq]
+        self.wet_fcst_quantiles = [float(v) for v in wfq]
+        self.wet_obs_quantiles = [float(v) for v in woq]
         return self
 
     def calibrate(self, values: np.ndarray) -> np.ndarray:
-        """Apply monotonic quantile mapping to 1D/2D/3D precipitation array [mm]."""
+        """Apply monotonic quantile mapping to 1D/2D/3D precipitation array [mm] (exact 0 -> 0)."""
         if not self.fcst_quantiles or not self.obs_quantiles:
             raise RuntimeError("QuantileMappingQPF must be fitted before calling calibrate()")
         arr = np.maximum(0.0, np.asarray(values, dtype=np.float64))
-        fq = np.asarray(self.fcst_quantiles, dtype=np.float64)
-        oq = np.asarray(self.obs_quantiles, dtype=np.float64)
+        if self.is_dry_biased and self.wet_fcst_quantiles and self.wet_obs_quantiles:
+            fq = np.asarray(self.wet_fcst_quantiles, dtype=np.float64)
+            oq = np.asarray(self.wet_obs_quantiles, dtype=np.float64)
+        else:
+            fq = np.asarray(self.fcst_quantiles, dtype=np.float64)
+            oq = np.asarray(self.obs_quantiles, dtype=np.float64)
+
         mapped = np.interp(arr, fq, oq)
         above = arr > fq[-1]
         if np.any(above):
             mapped = np.where(above, oq[-1] + (arr - fq[-1]) * self.tail_ratio, mapped)
-        return np.maximum(0.0, mapped)
+        # Strictly guarantee zero phantom rain on dry (0.0 mm) cells
+        mapped = np.where(arr <= 0.0, 0.0, np.maximum(0.0, mapped))
+        return mapped
 
 
 # ============================================================================
@@ -550,19 +586,37 @@ def run_self_test() -> int:
     w_cal_mem = w_emos.calibrate_members(wx_te)
     cal_w = spread_skill_metrics(w_cal_mem, wy_te)
 
-    # 3. Synthetic wet-biased QPF ensemble -> QuantileMappingQPF
-    def _gen_qpf(n: int) -> tuple[np.ndarray, np.ndarray]:
-        wet = rng.random(n) < 0.35
-        obs = np.where(wet, rng.gamma(1.4, 5.0, size=n), 0.0)
-        # Raw ensemble over-predicts rain by 1.65x + drizzle bias
-        raw_mem = np.maximum(0.0, (1.65 * obs + 0.6)[:, None] + rng.normal(0.0, 0.8, size=(n, m_ens)))
+    # 3. Realistic non-inverse-crime QPF ensembles (shared latent signal + INDEPENDENT obs & forecast errors
+    #    producing genuine false alarms & misses!) for BOTH wet-biased and dry-biased regimes:
+    def _gen_qpf(n: int, *, wet_biased: bool) -> tuple[np.ndarray, np.ndarray]:
+        z_lat = rng.normal(0.0, 1.0, size=n)
+        # Observed precipitation driven by latent moisture + independent obs realization noise
+        obs_sig = z_lat + rng.normal(0.0, 0.50, size=n) - 0.35
+        obs = np.where(obs_sig > 0.0, (4.0 * np.maximum(0.0, obs_sig)) ** 1.35, 0.0)
+        # Forecast ensemble has independent synoptic error + member spread + systematic wet or dry bias
+        fcst_err = rng.normal(0.0, 0.45, size=n)
+        mem_sig = (z_lat + fcst_err)[:, None] + rng.normal(0.0, 0.35, size=(n, m_ens))
+        if wet_biased:
+            # Wet-biased: lower trigger threshold (false alarms) + 1.65x intensity over-prediction + drizzle
+            raw_mem = np.where(mem_sig > -0.05, 1.65 * (4.0 * np.maximum(0.0, mem_sig + 0.05)) ** 1.35 + 0.5, 0.0)
+        else:
+            # Dry-biased: higher trigger threshold (misses, P(fcst==0) > P(obs==0)) + 0.55x intensity under-prediction
+            raw_mem = np.where(mem_sig > 0.70, 0.55 * (4.0 * np.maximum(0.0, mem_sig - 0.70)) ** 1.35, 0.0)
         return raw_mem, obs
 
-    qx_tr, qy_tr = _gen_qpf(n_train)
-    qx_te, qy_te = _gen_qpf(n_test)
-    qm = QuantileMappingQPF().fit(qx_tr, qy_tr, window_days=45)
-    raw_q_crps = fair_crps(qx_te, qy_te)
-    cal_q_crps = fair_crps(qm.calibrate(qx_te), qy_te)
+    qx_tr, qy_tr = _gen_qpf(n_train, wet_biased=True)
+    qx_te, qy_te = _gen_qpf(n_test, wet_biased=True)
+    qm_wet = QuantileMappingQPF().fit(qx_tr, qy_tr, window_days=45)
+    raw_q_wet = fair_crps(qx_te, qy_te)
+    cal_q_wet = fair_crps(qm_wet.calibrate(qx_te), qy_te)
+
+    dx_tr, dy_tr = _gen_qpf(n_train, wet_biased=False)
+    dx_te, dy_te = _gen_qpf(n_test, wet_biased=False)
+    qm_dry = QuantileMappingQPF().fit(dx_tr, dy_tr, window_days=45)
+    raw_q_dry = fair_crps(dx_te, dy_te)
+    cal_q_dry_arr = qm_dry.calibrate(dx_te)
+    cal_q_dry = fair_crps(cal_q_dry_arr, dy_te)
+    dry_zero_val = float(qm_dry.calibrate(np.array([0.0]))[0])
 
     print("====================================================================")
     print("  ECHO Wave 4.2 Offline Rolling EMOS / Quantile-Mapping Self-Test")
@@ -578,8 +632,12 @@ def run_self_test() -> int:
         f"min={float(np.min(w_cal_mem)):.3f} m/s"
     )
     print(
-        f"  QPF QuantMap  : Fair CRPS {raw_q_crps:.3f} -> {cal_q_crps:.3f} mm "
-        f"({100.0 * (1.0 - cal_q_crps / max(1e-9, raw_q_crps)):.1f}% reduction)"
+        f"  QPF QM (wet)  : Fair CRPS {raw_q_wet:.3f} -> {cal_q_wet:.3f} mm "
+        f"({100.0 * (1.0 - cal_q_wet / max(1e-9, raw_q_wet)):.1f}% reduction)"
+    )
+    print(
+        f"  QPF QM (dry)  : Fair CRPS {raw_q_dry:.3f} -> {cal_q_dry:.3f} mm "
+        f"({100.0 * (1.0 - cal_q_dry / max(1e-9, raw_q_dry)):.1f}% reduction) | cal(0.0)={dry_zero_val:.6f} mm"
     )
 
     ok = True
@@ -589,7 +647,9 @@ def run_self_test() -> int:
     ok &= cal_w["fair_crps"] < 0.65 * raw_w["fair_crps"]
     ok &= 0.80 <= cal_w["spread_skill_ratio"] <= 1.20
     ok &= float(np.min(w_cal_mem)) >= 0.0
-    ok &= cal_q_crps < 0.70 * raw_q_crps
+    ok &= cal_q_wet < 0.70 * raw_q_wet
+    ok &= cal_q_dry < raw_q_dry
+    ok &= (dry_zero_val == 0.0) and float(np.min(cal_q_dry_arr)) >= 0.0
     print("  [PASS] All EMOS & QPF quantile-mapping checks passed!" if ok else "  [FAIL] Calibration check failed!")
     return 0 if ok else 1
 
