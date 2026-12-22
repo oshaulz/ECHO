@@ -37,39 +37,111 @@ ECHO_INLINE double dct2_cosine_weight(int mx, int my, double inv_2lx, double inv
     return 0.5 * (1.0 + Kokkos::cos(phys::pi_num * t));
 }
 
-// Shared Pass 2 (X DCT-II projection with raised-cosine rolloff) + Pass 3 (X IDCT reconstruction)
-// into row_x(field, k, my, i) — shared by both apply_spectral_nudging & apply_large_scale_blend.
-inline void dct2_project_x_and_reconstruct(
-    int field, int k_start, int nz, int nx, int nmx, int nmy, int sx, int nsx,
+// Shared W2.4 global-aware Pass 2 (X DCT-II projection with raised-cosine rolloff) into
+// coeff(field, k, my, mx), optional single batched MPI_Allreduce across all nfields, and Pass 3
+// (X IDCT reconstruction) into row_x(field, k, my, i) + staggered row_u(k, my, i_face).
+inline void dct2_find_local_stride_range(int g_n, int start, int loc_n, int s,
+                                         int& out_beg, int& out_end) {
+    const int n_glob = (g_n + s - 1) / s;
+    out_beg = n_glob;
+    out_end = 0;
+    for (int idx = 0; idx < n_glob; ++idx) {
+        const int g = std::min(g_n - 1, idx * s + s / 2);
+        if (g >= start && g < start + loc_n) {
+            if (idx < out_beg) out_beg = idx;
+            out_end = idx + 1;
+        }
+    }
+    if (out_beg > out_end) out_beg = out_end = 0;
+}
+
+inline void dct2_project_x_global(
+    int field, int k_start, int nz, int gnx, int is0, int nmx, int nmy,
+    int sx, int is_beg, int nsx_loc, int nsy_loc,
     double inv_2lx, double inv_2ly, double k_lo, double k_hi,
     const View2D<double>& Cx, const View3D<double>& tmp_y,
-    const View3D<double>& coeff, const View4D<float>& row_x) {
+    const View4D<double>& coeff) {
     Kokkos::parallel_for(
         "gale3d.dct2_x",
         make_policy_3d({k_start, 0, 0}, {nz, nmy, nmx}),
         KOKKOS_LAMBDA(int k, int my, int mx) {
             const double h_k = dct2_cosine_weight(mx, my, inv_2lx, inv_2ly, k_lo, k_hi);
-            if (h_k <= 0.0) {
-                coeff(k, my, mx) = 0.0;
+            if (h_k <= 0.0 || nsx_loc <= 0 || nsy_loc <= 0) {
+                coeff(field, k, my, mx) = 0.0;
                 return;
             }
             double s = 0.0;
-            for (int is = 0; is < nsx; ++is) {
-                const int i = Kokkos::min(nx - 1, is * sx + sx / 2);
-                const double w_i = static_cast<double>(Kokkos::min(nx, (is + 1) * sx) - is * sx);
-                s += tmp_y(k, my, is) * (w_i * Cx(mx, i));
+            for (int is_l = 0; is_l < nsx_loc; ++is_l) {
+                const int is_g = is_beg + is_l;
+                const int i_g  = Kokkos::min(gnx - 1, is_g * sx + sx / 2);
+                const int i_l  = i_g - is0;
+                const double w_i = static_cast<double>(Kokkos::min(gnx, (is_g + 1) * sx) - is_g * sx);
+                s += tmp_y(k, my, is_l) * (w_i * Cx(mx, i_l));
             }
-            coeff(k, my, mx) = s * h_k;
+            coeff(field, k, my, mx) = s * h_k;
         });
+}
 
-    Kokkos::parallel_for(
-        "gale3d.idct2_x",
-        make_policy_3d({k_start, 0, 0}, {nz, nmy, nx}),
-        KOKKOS_LAMBDA(int k, int my, int i) {
-            double s = 0.0;
-            for (int mx = 0; mx < nmx; ++mx) s += coeff(k, my, mx) * Cx(mx, i);
-            row_x(field, k, my, i) = static_cast<float>(s);
-        });
+inline void dct2_allreduce_coeffs_mpi(
+    const GaleMpiHalo* mpi_halo, int nfields, int k_start, int nz, int nmy, int nmx,
+    const View4D<double>& coeff) {
+    if (mpi_halo == nullptr || !mpi_halo->is_distributed()) return;
+    const int nkz = nz - k_start;
+    if (nfields <= 0 || nkz <= 0 || nmy <= 0 || nmx <= 0) return;
+
+    auto h_coeff = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, coeff);
+    const size_t total = static_cast<size_t>(nfields) * static_cast<size_t>(nkz) *
+                         static_cast<size_t>(nmy) * static_cast<size_t>(nmx);
+    std::vector<double> packed(total, 0.0);
+    size_t pos = 0;
+    for (int f = 0; f < nfields; ++f) {
+        for (int k = k_start; k < nz; ++k) {
+            for (int my = 0; my < nmy; ++my) {
+                for (int mx = 0; mx < nmx; ++mx) {
+                    packed[pos++] = h_coeff(f, k, my, mx);
+                }
+            }
+        }
+    }
+    mpi_halo->allreduce_sum_array(packed.data(), packed.size());
+    pos = 0;
+    for (int f = 0; f < nfields; ++f) {
+        for (int k = k_start; k < nz; ++k) {
+            for (int my = 0; my < nmy; ++my) {
+                for (int mx = 0; mx < nmx; ++mx) {
+                    h_coeff(f, k, my, mx) = packed[pos++];
+                }
+            }
+        }
+    }
+    Kokkos::deep_copy(ExecSpace(), coeff, h_coeff);
+}
+
+inline void dct2_reconstruct_x_all(
+    int nfields, int k_start, int nz, int nx, int nmx, int nmy,
+    const View2D<double>& Cx, const View2D<double>& Cx_u,
+    const View4D<double>& coeff, const View4D<float>& row_x, const View3D<float>& row_u) {
+    for (int field = 0; field < nfields; ++field) {
+        if (field == 1) {
+            Kokkos::parallel_for(
+                "gale3d.idct2_xu",
+                make_policy_3d({k_start, 0, 0}, {nz, nmy, nx + 1}),
+                KOKKOS_LAMBDA(int k, int my, int i) {
+                    double s = 0.0;
+                    for (int mx = 0; mx < nmx; ++mx) s += coeff(1, k, my, mx) * Cx_u(mx, i);
+                    row_u(k, my, i) = static_cast<float>(s);
+                });
+        } else {
+            Kokkos::parallel_for(
+                "gale3d.idct2_x",
+                make_policy_3d({k_start, 0, 0}, {nz, nmy, nx}),
+                KOKKOS_LAMBDA(int k, int my, int i) {
+                    double s = 0.0;
+                    for (int mx = 0; mx < nmx; ++mx) s += coeff(field, k, my, mx) * Cx(mx, i);
+                    row_x(field, k, my, i) = static_cast<float>(s);
+                });
+        }
+    }
 }
 
 // Opt-in (ECHO_CHECK_NAN=1) per-phase NaN/Inf locator (0 overhead when unset).
@@ -10051,7 +10123,8 @@ struct Gale3DRadColumnDev {
 // =============================================================================
 Gale3DDycore::Gale3DDycore(const Grid& grid, const ReferenceState& ref,
                            const ModelConfig& mcfg, const GaleSettings& gcfg)
-    : grid_(grid), ref_(ref), mcfg_(mcfg), gcfg_(gcfg) {
+    : grid_(grid), ref_(ref), mcfg_(mcfg), gcfg_(gcfg),
+      spec_nudge_tau_s_(mcfg.spectral_nudge_tau) {
     init_metrics_and_workspace(mcfg_.dt);
 }
 
@@ -16096,7 +16169,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
         const int64_t n_per_phase = static_cast<int64_t>(ne) * static_cast<int64_t>(nph_y) * static_cast<int64_t>(nph_x);
         const int64_t n_total_rad = static_cast<int64_t>(4) * n_per_phase;
         constexpr int rad_ts = 0;  // Use full-occupancy L1 RangePolicy on SM90 (4.2x faster than 16-thr SMEM)
-        if (rad_ts > 0) {
+        if constexpr (rad_ts > 0) {
             const int n_teams = static_cast<int>((n_total_rad + rad_ts - 1) / rad_ts);
             const size_t rad_smem_bytes = echo::radiation::rad_smem_team_bytes(nz, rad_ts);
             auto rad_policy = echo::radiation::make_rad_smem_team_policy(n_teams, nz, rad_ts);
@@ -16356,7 +16429,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
         if (use_qdeim) {
             const int n_qsamp = total_qdeim_samples_;
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
-            if (rad_ts > 0) {
+            if constexpr (rad_ts > 0) {
                 const int n_qteams = (n_qsamp + rad_ts - 1) / rad_ts;
                 const size_t qrad_smem_bytes = echo::radiation::rad_smem_team_bytes(nz, rad_ts);
                 auto qrad_policy = echo::radiation::make_rad_smem_team_policy(n_qteams, nz, rad_ts);
@@ -17360,90 +17433,158 @@ void Gale3DDycore::ensure_dct2_tables(int req_nmx, int req_nmy, int req_nfields)
     const int nz = grid_.cfg.nz;
     if (nx <= 0 || ny <= 0 || nz <= 0 || req_nmx <= 0 || req_nmy <= 0 || req_nfields <= 0) return;
 
-    const int cap_mx = std::min(nx, std::max(dct_cap_mx_, req_nmx));
-    const int cap_my = std::min(ny, std::max(dct_cap_my_, req_nmy));
+    const bool mpi_dist = (mpi_halo_ != nullptr && mpi_halo_->is_distributed());
+    const int gnx = mpi_dist ? std::max(nx, mpi_halo_->global_nx())
+                             : ((dct_global_nx_ > 0) ? dct_global_nx_ : nx);
+    const int gny = mpi_dist ? std::max(ny, mpi_halo_->global_ny())
+                             : ((dct_global_ny_ > 0) ? dct_global_ny_ : ny);
+    const int is0 = mpi_dist ? mpi_halo_->i_start() : dct_i_start_;
+    const int js0 = mpi_dist ? mpi_halo_->j_start() : dct_j_start_;
+
+    const bool domain_changed = (gnx != dct_cached_gnx_) || (gny != dct_cached_gny_) ||
+                                (is0 != dct_cached_is0_) || (js0 != dct_cached_js0_);
+
+    const int cap_mx = std::min(gnx, std::max(domain_changed ? 0 : dct_cap_mx_, req_nmx));
+    const int cap_my = std::min(gny, std::max(domain_changed ? 0 : dct_cap_my_, req_nmy));
     const int cap_nf = std::max(dct_cap_fields_, req_nfields);
-    if (cap_mx == dct_cap_mx_ && cap_my == dct_cap_my_ && cap_nf == dct_cap_fields_ &&
-        d_nudge_cx_.size() > 0 && d_nudge_cy_.size() > 0) {
+    if (!domain_changed && cap_mx == dct_cap_mx_ && cap_my == dct_cap_my_ && cap_nf == dct_cap_fields_ &&
+        d_nudge_cx_.size() > 0 && d_nudge_cy_.size() > 0 &&
+        d_nudge_cx_u_.size() > 0 && d_nudge_cy_v_.size() > 0) {
         return;
     }
 
-    if (cap_mx != dct_cap_mx_ || d_nudge_cx_.size() == 0) {
-        d_nudge_cx_ = View2D<double>("gale3d.nudge_cx", cap_mx, nx);
-        auto h_cx = Kokkos::create_mirror_view(d_nudge_cx_);
+    const bool per_x = (grid_.cfg.bc_x == BoundaryType::Periodic);
+    const bool per_y = (grid_.cfg.bc_y == BoundaryType::Periodic);
+
+    if (domain_changed || cap_mx != dct_cap_mx_ || d_nudge_cx_.size() == 0 || d_nudge_cx_u_.size() == 0) {
+        d_nudge_cx_   = View2D<double>("gale3d.nudge_cx", cap_mx, nx);
+        d_nudge_cx_u_ = View2D<double>("gale3d.nudge_cx_u", cap_mx, nx + 1);
+        auto h_cx   = Kokkos::create_mirror_view(d_nudge_cx_);
+        auto h_cx_u = Kokkos::create_mirror_view(d_nudge_cx_u_);
         for (int mx = 0; mx < cap_mx; ++mx) {
-            const double norm = (mx == 0) ? std::sqrt(1.0 / nx) : std::sqrt(2.0 / nx);
+            const double norm = (mx == 0) ? std::sqrt(1.0 / gnx) : std::sqrt(2.0 / gnx);
+            auto cx_at = [&](int ig) {
+                const int ic = per_x ? ((ig % gnx + gnx) % gnx) : std::max(0, std::min(gnx - 1, ig));
+                return norm * std::cos(phys::pi_num * mx * (static_cast<double>(ic) + 0.5) / gnx);
+            };
             for (int i = 0; i < nx; ++i) {
-                h_cx(mx, i) = norm * std::cos(phys::pi_num * mx * (static_cast<double>(i) + 0.5) / nx);
+                h_cx(mx, i) = cx_at(is0 + i);
+            }
+            for (int i = 0; i <= nx; ++i) {
+                h_cx_u(mx, i) = 0.5 * (cx_at(is0 + i - 1) + cx_at(is0 + i));
             }
         }
-        Kokkos::deep_copy(d_nudge_cx_, h_cx);
+        Kokkos::deep_copy(ExecSpace(), d_nudge_cx_, h_cx);
+        Kokkos::deep_copy(ExecSpace(), d_nudge_cx_u_, h_cx_u);
     }
-    if (cap_my != dct_cap_my_ || d_nudge_cy_.size() == 0) {
-        d_nudge_cy_ = View2D<double>("gale3d.nudge_cy", cap_my, ny);
-        auto h_cy = Kokkos::create_mirror_view(d_nudge_cy_);
+    if (domain_changed || cap_my != dct_cap_my_ || d_nudge_cy_.size() == 0 || d_nudge_cy_v_.size() == 0) {
+        d_nudge_cy_   = View2D<double>("gale3d.nudge_cy", cap_my, ny);
+        d_nudge_cy_v_ = View2D<double>("gale3d.nudge_cy_v", cap_my, ny + 1);
+        auto h_cy   = Kokkos::create_mirror_view(d_nudge_cy_);
+        auto h_cy_v = Kokkos::create_mirror_view(d_nudge_cy_v_);
         for (int my = 0; my < cap_my; ++my) {
-            const double norm = (my == 0) ? std::sqrt(1.0 / ny) : std::sqrt(2.0 / ny);
+            const double norm = (my == 0) ? std::sqrt(1.0 / gny) : std::sqrt(2.0 / gny);
+            auto cy_at = [&](int jg) {
+                const int jc = per_y ? ((jg % gny + gny) % gny) : std::max(0, std::min(gny - 1, jg));
+                return norm * std::cos(phys::pi_num * my * (static_cast<double>(jc) + 0.5) / gny);
+            };
             for (int j = 0; j < ny; ++j) {
-                h_cy(my, j) = norm * std::cos(phys::pi_num * my * (static_cast<double>(j) + 0.5) / ny);
+                h_cy(my, j) = cy_at(js0 + j);
+            }
+            for (int j = 0; j <= ny; ++j) {
+                h_cy_v(my, j) = 0.5 * (cy_at(js0 + j - 1) + cy_at(js0 + j));
             }
         }
-        Kokkos::deep_copy(d_nudge_cy_, h_cy);
+        Kokkos::deep_copy(ExecSpace(), d_nudge_cy_, h_cy);
+        Kokkos::deep_copy(ExecSpace(), d_nudge_cy_v_, h_cy_v);
     }
     if (cap_my != dct_cap_my_ || d_nudge_tmp_y_.size() == 0) {
         d_nudge_tmp_y_ = View3D<double>("gale3d.nudge_tmp_y", nz, cap_my, nx);
     }
-    if (cap_mx != dct_cap_mx_ || cap_my != dct_cap_my_ || d_nudge_coeff_.size() == 0) {
-        d_nudge_coeff_ = View3D<double>("gale3d.nudge_coeff", nz, cap_my, cap_mx);
+    if (cap_mx != dct_cap_mx_ || cap_my != dct_cap_my_ || cap_nf != dct_cap_fields_ || d_nudge_coeff_.size() == 0) {
+        d_nudge_coeff_ = View4D<double>("gale3d.nudge_coeff", cap_nf, nz, cap_my, cap_mx);
     }
     if (cap_my != dct_cap_my_ || cap_nf != dct_cap_fields_ || d_nudge_row_x_.size() == 0) {
         d_nudge_row_x_ = View4D<float>("gale3d.nudge_row_x", cap_nf, nz, cap_my, nx);
     }
+    if (cap_my != dct_cap_my_ || d_nudge_row_u_.size() == 0) {
+        d_nudge_row_u_ = View3D<float>("gale3d.nudge_row_u", nz, cap_my, nx + 1);
+    }
     dct_cap_mx_     = cap_mx;
     dct_cap_my_     = cap_my;
     dct_cap_fields_ = cap_nf;
+    dct_cached_gnx_ = gnx;
+    dct_cached_gny_ = gny;
+    dct_cached_is0_ = is0;
+    dct_cached_js0_ = js0;
 }
 
 void Gale3DDycore::apply_spectral_nudging(State& state, double dt) {
+    const double tau_s = (spec_nudge_tau_s_ > 0.0) ? spec_nudge_tau_s_ : mcfg_.spectral_nudge_tau;
     if (!mcfg_.enable_spectral_nudging || !state.lbc.active ||
-        mcfg_.spectral_nudge_tau <= 0.0 || mcfg_.spectral_nudge_wavelength_m <= 0.0) {
+        tau_s <= 0.0 || mcfg_.spectral_nudge_wavelength_m <= 0.0) {
         return;
     }
 
-    const int ne  = grid_.cfg.n_ens;
-    const int nz  = grid_.cfg.nz;
-    const int ny  = grid_.cfg.ny;
-    const int nx  = grid_.cfg.nx;
-    const int ng  = grid_.cfg.ng;
-    const int nmx = nudge_nmx_;
-    const int nmy = nudge_nmy_;
-    if (nx <= 0 || ny <= 0 || nz <= 0 || nmx <= 0 || nmy <= 0) return;
+    const int ne = grid_.cfg.n_ens;
+    const int nz = grid_.cfg.nz;
+    const int ny = grid_.cfg.ny;
+    const int nx = grid_.cfg.nx;
+    const int ng = grid_.cfg.ng;
+    if (ne <= 0 || nx <= 0 || ny <= 0 || nz <= 0) return;
 
     const int k_start = nudge_k_start_;
     if (k_start >= nz) return;
 
-    const double inv_2lx = 1.0 / (2.0 * static_cast<double>(nx) * grid_.cfg.dx);
-    const double inv_2ly = 1.0 / (2.0 * static_cast<double>(ny) * grid_.cfg.dy);
+    const bool mpi_dist = (mpi_halo_ != nullptr && mpi_halo_->is_distributed());
+    const int gnx = mpi_dist ? std::max(nx, mpi_halo_->global_nx())
+                             : ((dct_global_nx_ > 0) ? dct_global_nx_ : nx);
+    const int gny = mpi_dist ? std::max(ny, mpi_halo_->global_ny())
+                             : ((dct_global_ny_ > 0) ? dct_global_ny_ : ny);
+    const int is0 = mpi_dist ? mpi_halo_->i_start() : dct_i_start_;
+    const int js0 = mpi_dist ? mpi_halo_->j_start() : dct_j_start_;
+
+    const double Lx_g = static_cast<double>(gnx) * grid_.cfg.dx;
+    const double Ly_g = static_cast<double>(gny) * grid_.cfg.dy;
+    const int kx_max  = std::min(12, std::min(gnx - 1, std::max(0, static_cast<int>(std::floor(2.0 * Lx_g / mcfg_.spectral_nudge_wavelength_m)))));
+    const int ky_max  = std::min(12, std::min(gny - 1, std::max(0, static_cast<int>(std::floor(2.0 * Ly_g / mcfg_.spectral_nudge_wavelength_m)))));
+    const int nmx = kx_max + 1;
+    const int nmy = ky_max + 1;
+    if (nmx <= 0 || nmy <= 0) return;
+    nudge_nmx_ = nmx;
+    nudge_nmy_ = nmy;
+    ensure_dct2_tables(nmx, nmy, 3);
+
+    const double inv_2lx = 1.0 / (2.0 * Lx_g);
+    const double inv_2ly = 1.0 / (2.0 * Ly_g);
     const double k_lo    = 1.0 / mcfg_.spectral_nudge_wavelength_m;
     const double k_hi    = 0.5 * k_lo; // Smooth raised-cosine rolloff over [L_c, 2*L_c] (zero Gibbs ringing!)
 
-    const double inv_tau = dt / mcfg_.spectral_nudge_tau;
+    const double inv_tau   = dt / tau_s;
     const float  inv_tau_f = static_cast<float>(inv_tau);
     const float  half_pi_f = 0.5f * static_cast<float>(phys::pi_num);
-    // Exact cell-width-weighted strided DCT-II projection for low synoptic modes (>= 2000 km):
-    // bit-identical (sx=sy=1) for nx,ny <= 256, and ~120x fewer HBM reads on 3200x2560x60 (<0.5 ms)!
-    const int sx  = std::max(1, nx / 256);
-    const int sy  = std::max(1, ny / 256);
-    const int nsx = (nx + sx - 1) / sx;
-    const int nsy = (ny + sy - 1) / sy;
+    const double inv_ne    = 1.0 / static_cast<double>(ne);
+
+    // W2.4: Global-aligned cell-width-weighted strided DCT-II projection for low synoptic modes:
+    // every global sample falls in exactly one rank -> bit-exact 1-GPU vs multi-GPU parity!
+    const int sx = std::max(1, gnx / 256);
+    const int sy = std::max(1, gny / 256);
+    int is_beg = 0, is_end = 0, js_beg = 0, js_end = 0;
+    dct2_find_local_stride_range(gnx, is0, nx, sx, is_beg, is_end);
+    dct2_find_local_stride_range(gny, js0, ny, sy, js_beg, js_end);
+    const int nsx_loc = std::max(0, is_end - is_beg);
+    const int nsy_loc = std::max(0, js_end - js_beg);
 
     auto g_zs    = grid_.z_s;
     auto g_htopo = grid_.h_topo;
     auto Cx      = d_nudge_cx_;
     auto Cy      = d_nudge_cy_;
+    auto Cx_u    = d_nudge_cx_u_;
+    auto Cy_v    = d_nudge_cy_v_;
     auto tmp_y   = d_nudge_tmp_y_;
     auto coeff   = d_nudge_coeff_;
     auto row_x   = d_nudge_row_x_;
+    auto row_u   = d_nudge_row_u_;
 
     auto v_u     = state.u;
     auto v_v     = state.v;
@@ -17452,49 +17593,88 @@ void Gale3DDycore::apply_spectral_nudging(State& state, double dt) {
     auto v_vtgt  = state.lbc.v_tgt;
     auto v_thtgt = state.lbc.theta_p_tgt;
 
-    for (int e = 0; e < ne; ++e) {
-        for (int field = 0; field < 3; ++field) {
-            // Pass 1: Project diff along Y onto nmy DCT-II modes (k >= k_start only!)
-            Kokkos::parallel_for(
-                "gale3d.nudge_dct_y",
-                make_policy_3d({k_start, 0, 0}, {nz, nmy, nsx}),
-                KOKKOS_LAMBDA(int k, int my, int is) {
-                    const int i  = Kokkos::min(nx - 1, is * sx + sx / 2);
-                    const int gi = ng + i;
-                    double acc = 0.0;
-                    for (int js = 0; js < nsy; ++js) {
-                        const int j   = Kokkos::min(ny - 1, js * sy + sy / 2);
-                        const int gj  = ng + j;
-                        const double w_j = static_cast<double>(Kokkos::min(ny, (js + 1) * sy) - js * sy);
-                        double d = 0.0;
-                        if (field == 0) {
-                            d = static_cast<double>(v_thtgt(k, gj, gi)) - static_cast<double>(v_thp(e, k, gj, gi));
-                        } else if (field == 1) {
-                            const double uc  = 0.5 * (static_cast<double>(v_u(e, k, gj, gi)) +
-                                                      static_cast<double>(v_u(e, k, gj, gi + 1)));
-                            const double utc = 0.5 * (static_cast<double>(v_utgt(k, gj, gi)) +
-                                                      static_cast<double>(v_utgt(k, gj, gi + 1)));
-                            d = utc - uc;
-                        } else {
-                            const double vc  = 0.5 * (static_cast<double>(v_v(e, k, gj, gi)) +
-                                                      static_cast<double>(v_v(e, k, gj + 1, gi)));
-                            const double vtc = 0.5 * (static_cast<double>(v_vtgt(k, gj, gi)) +
-                                                      static_cast<double>(v_vtgt(k, gj + 1, gi)));
-                            d = vtc - vc;
-                        }
-                        acc += (w_j * Cy(my, j)) * d;
-                    }
-                    tmp_y(k, my, is) = acc;
-                });
+    // W2.4 Ensemble-Safe Nudging:
+    //   - When n_ens > 1 and !spec_nudge_per_member_lbc_, project (LBC - ensemble_mean) ONCE and apply
+    //     the IDENTICAL large-scale increment to every member e = 0..ne-1 (100% spread preservation!).
+    //   - When n_ens == 1 or per-member LBC mode is enabled, nudge each member individually.
+    const bool mean_only = (ne > 1) && !spec_nudge_per_member_lbc_;
+    const int  n_passes  = mean_only ? 1 : ne;
 
-            // Pass 2 & 3: Project along X with smooth raised-cosine rolloff & reconstruct X rows
-            dct2_project_x_and_reconstruct(
-                field, k_start, nz, nx, nmx, nmy, sx, nsx,
-                inv_2lx, inv_2ly, k_lo, k_hi, Cx, tmp_y, coeff, row_x);
+    for (int pass = 0; pass < n_passes; ++pass) {
+        const int e_pass = pass;
+        for (int field = 0; field < 3; ++field) {
+            if (nsx_loc > 0 && nsy_loc > 0) {
+                Kokkos::parallel_for(
+                    "gale3d.nudge_dct_y",
+                    make_policy_3d({k_start, 0, 0}, {nz, nmy, nsx_loc}),
+                    KOKKOS_LAMBDA(int k, int my, int is_l) {
+                        const int is_g = is_beg + is_l;
+                        const int i_g  = Kokkos::min(gnx - 1, is_g * sx + sx / 2);
+                        const int i    = i_g - is0;
+                        const int gi   = ng + i;
+                        double acc = 0.0;
+                        for (int js_l = 0; js_l < nsy_loc; ++js_l) {
+                            const int js_g   = js_beg + js_l;
+                            const int j_g    = Kokkos::min(gny - 1, js_g * sy + sy / 2);
+                            const int j      = j_g - js0;
+                            const int gj     = ng + j;
+                            const double w_j = static_cast<double>(Kokkos::min(gny, (js_g + 1) * sy) - js_g * sy);
+                            double fc_val  = 0.0;
+                            double tgt_val = 0.0;
+                            if (field == 0) {
+                                tgt_val = static_cast<double>(v_thtgt(k, gj, gi));
+                                if (mean_only) {
+                                    for (int e = 0; e < ne; ++e) fc_val += static_cast<double>(v_thp(e, k, gj, gi));
+                                    fc_val *= inv_ne;
+                                } else {
+                                    fc_val = static_cast<double>(v_thp(e_pass, k, gj, gi));
+                                }
+                            } else if (field == 1) {
+                                tgt_val = 0.5 * (static_cast<double>(v_utgt(k, gj, gi)) +
+                                                 static_cast<double>(v_utgt(k, gj, gi + 1)));
+                                if (mean_only) {
+                                    for (int e = 0; e < ne; ++e) {
+                                        fc_val += 0.5 * (static_cast<double>(v_u(e, k, gj, gi)) +
+                                                         static_cast<double>(v_u(e, k, gj, gi + 1)));
+                                    }
+                                    fc_val *= inv_ne;
+                                } else {
+                                    fc_val = 0.5 * (static_cast<double>(v_u(e_pass, k, gj, gi)) +
+                                                    static_cast<double>(v_u(e_pass, k, gj, gi + 1)));
+                                }
+                            } else {
+                                tgt_val = 0.5 * (static_cast<double>(v_vtgt(k, gj, gi)) +
+                                                 static_cast<double>(v_vtgt(k, gj + 1, gi)));
+                                if (mean_only) {
+                                    for (int e = 0; e < ne; ++e) {
+                                        fc_val += 0.5 * (static_cast<double>(v_v(e, k, gj, gi)) +
+                                                         static_cast<double>(v_v(e, k, gj + 1, gi)));
+                                    }
+                                    fc_val *= inv_ne;
+                                } else {
+                                    fc_val = 0.5 * (static_cast<double>(v_v(e_pass, k, gj, gi)) +
+                                                    static_cast<double>(v_v(e_pass, k, gj + 1, gi)));
+                                }
+                            }
+                            acc += (w_j * Cy(my, j)) * (tgt_val - fc_val);
+                        }
+                        tmp_y(k, my, is_l) = acc;
+                    });
+            }
+
+            dct2_project_x_global(
+                field, k_start, nz, gnx, is0, nmx, nmy, sx, is_beg, nsx_loc, nsy_loc,
+                inv_2lx, inv_2ly, k_lo, k_hi, Cx, tmp_y, coeff);
         }
 
-        // AUX-P8c: Fused Pass 4 for (thp, u, v) starting at k_start (> 1400 m) with FP32 sinf!
-        // Shares g_zs, g_htopo, and Cy loads across all 3 fields -> 3x fewer launches & HBM3 reads!
+        // Single batched MPI_Allreduce across all 3 * (nz - k_start) * nmy * nmx global DCT-II coefficients!
+        dct2_allreduce_coeffs_mpi(mpi_halo_, 3, k_start, nz, nmy, nmx, coeff);
+
+        // Pass 3: Reconstruct X rows (cell-centered for thp/v, exact staggered global midpoint for u)
+        dct2_reconstruct_x_all(3, k_start, nz, nx, nmx, nmy, Cx, Cx_u, coeff, row_x, row_u);
+
+        // AUX-P8c + W2.4: Fused Pass 4 for (thp, u, v) starting at k_start (> 1400 m) with FP32 sinf!
+        // Shares g_zs, g_htopo, and Cy/Cy_v loads across all 3 fields & all ensemble members!
         Kokkos::parallel_for(
             "gale3d.nudge_apply_fused",
             make_policy_3d({k_start, 0, 0}, {nz, ny + 1, nx + 1}),
@@ -17514,7 +17694,12 @@ void Gale3DDycore::apply_spectral_nudging(State& state, double dt) {
                         for (int my = 0; my < nmy; ++my) {
                             d_th += static_cast<float>(Cy(my, j)) * row_x(0, k, my, i);
                         }
-                        v_thp(e, k, gj, gi) += static_cast<Real>(fac * d_th);
+                        const Real inc = static_cast<Real>(fac * d_th);
+                        if (mean_only) {
+                            for (int e = 0; e < ne; ++e) v_thp(e, k, gj, gi) += inc;
+                        } else {
+                            v_thp(e_pass, k, gj, gi) += inc;
+                        }
                     }
                 }
                 if (in_j) {
@@ -17528,13 +17713,15 @@ void Gale3DDycore::apply_spectral_nudging(State& state, double dt) {
                         const float s   = Kokkos::sin(half_pi_f * f);
                         const float fac = Kokkos::min(0.5f, inv_tau_f * (s * s));
                         float d_u = 0.0f;
-                        const int il = (i > 0) ? (i - 1) : 0;
-                        const int ir = (i < nx) ? i : (nx - 1);
                         for (int my = 0; my < nmy; ++my) {
-                            d_u += static_cast<float>(Cy(my, j)) *
-                                   0.5f * (row_x(1, k, my, il) + row_x(1, k, my, ir));
+                            d_u += static_cast<float>(Cy(my, j)) * row_u(k, my, i);
                         }
-                        v_u(e, k, gj, ng + i) += static_cast<Real>(fac * d_u);
+                        const Real inc = static_cast<Real>(fac * d_u);
+                        if (mean_only) {
+                            for (int e = 0; e < ne; ++e) v_u(e, k, gj, ng + i) += inc;
+                        } else {
+                            v_u(e_pass, k, gj, ng + i) += inc;
+                        }
                     }
                 }
                 if (in_i) {
@@ -17548,12 +17735,15 @@ void Gale3DDycore::apply_spectral_nudging(State& state, double dt) {
                         const float s   = Kokkos::sin(half_pi_f * f);
                         const float fac = Kokkos::min(0.5f, inv_tau_f * (s * s));
                         float d_v = 0.0f;
-                        const int js = (j > 0) ? (j - 1) : 0;
-                        const int jn = (j < ny) ? j : (ny - 1);
                         for (int my = 0; my < nmy; ++my) {
-                            d_v += 0.5f * static_cast<float>(Cy(my, js) + Cy(my, jn)) * row_x(2, k, my, i);
+                            d_v += static_cast<float>(Cy_v(my, j)) * row_x(2, k, my, i);
                         }
-                        v_v(e, k, ng + j, gi) += static_cast<Real>(fac * d_v);
+                        const Real inc = static_cast<Real>(fac * d_v);
+                        if (mean_only) {
+                            for (int e = 0; e < ne; ++e) v_v(e, k, ng + j, gi) += inc;
+                        } else {
+                            v_v(e_pass, k, ng + j, gi) += inc;
+                        }
                     }
                 }
             });
@@ -17578,8 +17768,16 @@ void Gale3DDycore::apply_large_scale_blend(State& state, const State& parent,
     const int k_start = std::max(0, nudge_k_start_ - 1);
     if (k_start >= nz) return;
 
-    const double Lx     = static_cast<double>(nx) * grid_.cfg.dx;
-    const double Ly     = static_cast<double>(ny) * grid_.cfg.dy;
+    const bool mpi_dist = (mpi_halo_ != nullptr && mpi_halo_->is_distributed());
+    const int gnx = mpi_dist ? std::max(nx, mpi_halo_->global_nx())
+                             : ((dct_global_nx_ > 0) ? dct_global_nx_ : nx);
+    const int gny = mpi_dist ? std::max(ny, mpi_halo_->global_ny())
+                             : ((dct_global_ny_ > 0) ? dct_global_ny_ : ny);
+    const int is0 = mpi_dist ? mpi_halo_->i_start() : dct_i_start_;
+    const int js0 = mpi_dist ? mpi_halo_->j_start() : dct_j_start_;
+
+    const double Lx     = static_cast<double>(gnx) * grid_.cfg.dx;
+    const double Ly     = static_cast<double>(gny) * grid_.cfg.dy;
     const double lam_lo = std::max(2.0 * std::max(grid_.cfg.dx, grid_.cfg.dy), lambda_lo_m);
     const double lam_hi = std::max(lam_lo * 1.0001, lambda_hi_m);
     const double k_lo   = 1.0 / lam_lo;
@@ -17587,17 +17785,20 @@ void Gale3DDycore::apply_large_scale_blend(State& state, const State& parent,
     const double inv_2lx = 1.0 / (2.0 * Lx);
     const double inv_2ly = 1.0 / (2.0 * Ly);
 
-    const int nmx = std::min(nx, std::min(64, std::max(0, static_cast<int>(std::floor(2.0 * Lx / lam_lo))) + 1));
-    const int nmy = std::min(ny, std::min(64, std::max(0, static_cast<int>(std::floor(2.0 * Ly / lam_lo))) + 1));
+    const int nmx = std::min(gnx, std::min(64, std::max(0, static_cast<int>(std::floor(2.0 * Lx / lam_lo))) + 1));
+    const int nmy = std::min(gny, std::min(64, std::max(0, static_cast<int>(std::floor(2.0 * Ly / lam_lo))) + 1));
     const bool has_moist = mcfg_.enable_microphysics;
     const int nfields = has_moist ? 4 : 3;
     ensure_dct2_tables(nmx, nmy, nfields);
 
-    // Strided DCT-II projection (>= 8 samples per highest mode half-wavelength -> zero aliasing, < 0.7 ms on H100)
-    const int sx  = std::max(1, std::min(nx / 256, nx / std::max(1, 8 * nmx)));
-    const int sy  = std::max(1, std::min(ny / 256, ny / std::max(1, 8 * nmy)));
-    const int nsx = (nx + sx - 1) / sx;
-    const int nsy = (ny + sy - 1) / sy;
+    // Global-aligned strided DCT-II projection (>= 8 samples per highest mode half-wavelength -> zero aliasing!)
+    const int sx = std::max(1, std::min(gnx / 256, gnx / std::max(1, 8 * nmx)));
+    const int sy = std::max(1, std::min(gny / 256, gny / std::max(1, 8 * nmy)));
+    int is_beg = 0, is_end = 0, js_beg = 0, js_end = 0;
+    dct2_find_local_stride_range(gnx, is0, nx, sx, is_beg, is_end);
+    dct2_find_local_stride_range(gny, js0, ny, sy, js_beg, js_end);
+    const int nsx_loc = std::max(0, is_end - is_beg);
+    const int nsy_loc = std::max(0, js_end - js_beg);
 
     const double inv_ne    = 1.0 / static_cast<double>(ne);
     const float  alpha_f   = static_cast<float>(alpha);
@@ -17613,9 +17814,12 @@ void Gale3DDycore::apply_large_scale_blend(State& state, const State& parent,
     auto r_pib   = ref_.pi_bar;
     auto Cx      = d_nudge_cx_;
     auto Cy      = d_nudge_cy_;
+    auto Cx_u    = d_nudge_cx_u_;
+    auto Cy_v    = d_nudge_cy_v_;
     auto tmp_y   = d_nudge_tmp_y_;
     auto coeff   = d_nudge_coeff_;
     auto row_x   = d_nudge_row_x_;
+    auto row_u   = d_nudge_row_u_;
 
     auto v_u     = state.u;
     auto v_v     = state.v;
@@ -17629,49 +17833,61 @@ void Gale3DDycore::apply_large_scale_blend(State& state, const State& parent,
 
     // Project mean-only large-scale difference (parent - mean(fcst)) for {theta_p, u, v, [qv]}
     for (int field = 0; field < nfields; ++field) {
-        Kokkos::parallel_for(
-            "gale3d.blend_dct_y",
-            make_policy_3d({k_start, 0, 0}, {nz, nmy, nsx}),
-            KOKKOS_LAMBDA(int k, int my, int is) {
-                const int i  = Kokkos::min(nx - 1, is * sx + sx / 2);
-                const int gi = ng + i;
-                double acc = 0.0;
-                for (int js = 0; js < nsy; ++js) {
-                    const int j   = Kokkos::min(ny - 1, js * sy + sy / 2);
-                    const int gj  = ng + j;
-                    const double w_j = static_cast<double>(Kokkos::min(ny, (js + 1) * sy) - js * sy);
-                    double fc_mean = 0.0;
-                    double par_val = 0.0;
-                    if (field == 0) {
-                        for (int e = 0; e < ne; ++e) fc_mean += static_cast<double>(v_thp(e, k, gj, gi));
-                        par_val = static_cast<double>(p_thp(0, k, gj, gi));
-                    } else if (field == 1) {
-                        for (int e = 0; e < ne; ++e) {
-                            fc_mean += 0.5 * (static_cast<double>(v_u(e, k, gj, gi)) +
-                                              static_cast<double>(v_u(e, k, gj, gi + 1)));
+        if (nsx_loc > 0 && nsy_loc > 0) {
+            Kokkos::parallel_for(
+                "gale3d.blend_dct_y",
+                make_policy_3d({k_start, 0, 0}, {nz, nmy, nsx_loc}),
+                KOKKOS_LAMBDA(int k, int my, int is_l) {
+                    const int is_g = is_beg + is_l;
+                    const int i_g  = Kokkos::min(gnx - 1, is_g * sx + sx / 2);
+                    const int i    = i_g - is0;
+                    const int gi   = ng + i;
+                    double acc = 0.0;
+                    for (int js_l = 0; js_l < nsy_loc; ++js_l) {
+                        const int js_g   = js_beg + js_l;
+                        const int j_g    = Kokkos::min(gny - 1, js_g * sy + sy / 2);
+                        const int j      = j_g - js0;
+                        const int gj     = ng + j;
+                        const double w_j = static_cast<double>(Kokkos::min(gny, (js_g + 1) * sy) - js_g * sy);
+                        double fc_mean = 0.0;
+                        double par_val = 0.0;
+                        if (field == 0) {
+                            for (int e = 0; e < ne; ++e) fc_mean += static_cast<double>(v_thp(e, k, gj, gi));
+                            par_val = static_cast<double>(p_thp(0, k, gj, gi));
+                        } else if (field == 1) {
+                            for (int e = 0; e < ne; ++e) {
+                                fc_mean += 0.5 * (static_cast<double>(v_u(e, k, gj, gi)) +
+                                                  static_cast<double>(v_u(e, k, gj, gi + 1)));
+                            }
+                            par_val = 0.5 * (static_cast<double>(p_u(0, k, gj, gi)) +
+                                             static_cast<double>(p_u(0, k, gj, gi + 1)));
+                        } else if (field == 2) {
+                            for (int e = 0; e < ne; ++e) {
+                                fc_mean += 0.5 * (static_cast<double>(v_v(e, k, gj, gi)) +
+                                                  static_cast<double>(v_v(e, k, gj + 1, gi)));
+                            }
+                            par_val = 0.5 * (static_cast<double>(p_v(0, k, gj, gi)) +
+                                             static_cast<double>(p_v(0, k, gj + 1, gi)));
+                        } else {
+                            for (int e = 0; e < ne; ++e) fc_mean += Kokkos::max(0.0, static_cast<double>(v_qv(e, k, gj, gi)));
+                            par_val = Kokkos::max(0.0, static_cast<double>(p_qv(0, k, gj, gi)));
                         }
-                        par_val = 0.5 * (static_cast<double>(p_u(0, k, gj, gi)) +
-                                         static_cast<double>(p_u(0, k, gj, gi + 1)));
-                    } else if (field == 2) {
-                        for (int e = 0; e < ne; ++e) {
-                            fc_mean += 0.5 * (static_cast<double>(v_v(e, k, gj, gi)) +
-                                              static_cast<double>(v_v(e, k, gj + 1, gi)));
-                        }
-                        par_val = 0.5 * (static_cast<double>(p_v(0, k, gj, gi)) +
-                                         static_cast<double>(p_v(0, k, gj + 1, gi)));
-                    } else {
-                        for (int e = 0; e < ne; ++e) fc_mean += Kokkos::max(0.0, static_cast<double>(v_qv(e, k, gj, gi)));
-                        par_val = Kokkos::max(0.0, static_cast<double>(p_qv(0, k, gj, gi)));
+                        acc += (w_j * Cy(my, j)) * (par_val - fc_mean * inv_ne);
                     }
-                    acc += (w_j * Cy(my, j)) * (par_val - fc_mean * inv_ne);
-                }
-                tmp_y(k, my, is) = acc;
-            });
+                    tmp_y(k, my, is_l) = acc;
+                });
+        }
 
-        dct2_project_x_and_reconstruct(
-            field, k_start, nz, nx, nmx, nmy, sx, nsx,
-            inv_2lx, inv_2ly, k_lo, k_hi, Cx, tmp_y, coeff, row_x);
+        dct2_project_x_global(
+            field, k_start, nz, gnx, is0, nmx, nmy, sx, is_beg, nsx_loc, nsy_loc,
+            inv_2lx, inv_2ly, k_lo, k_hi, Cx, tmp_y, coeff);
     }
+
+    // Single batched MPI_Allreduce across all nfields * (nz - k_start) * nmy * nmx global DCT-II coefficients
+    dct2_allreduce_coeffs_mpi(mpi_halo_, nfields, k_start, nz, nmy, nmx, coeff);
+
+    // Reconstruct X rows (cell-centered for thp/v/qv, exact global midpoint for staggered u)
+    dct2_reconstruct_x_all(nfields, k_start, nz, nx, nmx, nmy, Cx, Cx_u, coeff, row_x, row_u);
 
     // Apply identical mean-preserving large-scale increment to all ensemble members e = 0..ne-1
     // with vertical PBL protection W_z = 0 (z_agl <= 1.5 km) -> sin^2 -> 1.0 (z_agl >= 3.0 km)
@@ -17729,7 +17945,7 @@ void Gale3DDycore::apply_large_scale_blend(State& state, const State& parent,
                     const float fac = alpha_f * (s * s);
                     float d_u = 0.0f;
                     for (int my = 0; my < nmy; ++my) {
-                        d_u += static_cast<float>(Cy(my, j)) * 0.5f * (row_x(1, k, my, il) + row_x(1, k, my, ir));
+                        d_u += static_cast<float>(Cy(my, j)) * row_u(k, my, i);
                     }
                     const Real du_r = static_cast<Real>(fac * d_u);
                     for (int e = 0; e < ne; ++e) v_u(e, k, gj, ng + i) += du_r;
@@ -17748,7 +17964,7 @@ void Gale3DDycore::apply_large_scale_blend(State& state, const State& parent,
                     const float fac = alpha_f * (s * s);
                     float d_v = 0.0f;
                     for (int my = 0; my < nmy; ++my) {
-                        d_v += 0.5f * static_cast<float>(Cy(my, js) + Cy(my, jn)) * row_x(2, k, my, i);
+                        d_v += static_cast<float>(Cy_v(my, j)) * row_x(2, k, my, i);
                     }
                     const Real dv_r = static_cast<Real>(fac * d_v);
                     for (int e = 0; e < ne; ++e) v_v(e, k, ng + j, gi) += dv_r;

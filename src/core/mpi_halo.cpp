@@ -74,8 +74,9 @@ void DomainDecomp::allocate_buffers(const GridConfig& local_cfg) {
 }
 
 GridConfig DomainDecomp::init(const GridConfig& global_cfg, int px_req, int py_req, bool gpu_aware) {
-    gpu_aware_ = gpu_aware;
-    local_cfg_ = global_cfg;
+    gpu_aware_  = gpu_aware;
+    global_cfg_ = global_cfg;
+    local_cfg_  = global_cfg;
 
 #if defined(ECHO_ENABLE_MPI) && (ECHO_ENABLE_MPI == 1)
     int initialized = 0;
@@ -150,7 +151,15 @@ void DomainDecomp::exchange_halos_4d_typed(View4D<Scalar>& field, int width) con
 
     // Phase 1: West / East exchange (packs contiguous strips of width w along x; lossless FP32 wire for BF16!)
     if (px_ > 1) {
-        const int count_x = ne * nz * ny * w;
+        const size_t count_x_sz = static_cast<size_t>(ne) * static_cast<size_t>(nz) *
+                                  static_cast<size_t>(ny) * static_cast<size_t>(w);
+        const int count_x = static_cast<int>(count_x_sz);
+        if (send_w_.size() < count_x_sz) {
+            send_w_ = View1D<Real>("mpi.send_w", count_x_sz);
+            send_e_ = View1D<Real>("mpi.send_e", count_x_sz);
+            recv_w_ = View1D<Real>("mpi.recv_w", count_x_sz);
+            recv_e_ = View1D<Real>("mpi.recv_e", count_x_sz);
+        }
         auto sw = send_w_, se = send_e_, rw = recv_w_, re = recv_e_;
 
         Kokkos::parallel_for(
@@ -207,7 +216,15 @@ void DomainDecomp::exchange_halos_4d_typed(View4D<Scalar>& field, int width) con
 
     // Phase 2: South / North exchange (includes corners already populated by W/E exchange!)
     if (py_ > 1) {
-        const int count_y = ne * nz * w * nx_tot;
+        const size_t count_y_sz = static_cast<size_t>(ne) * static_cast<size_t>(nz) *
+                                  static_cast<size_t>(w) * static_cast<size_t>(nx_tot);
+        const int count_y = static_cast<int>(count_y_sz);
+        if (send_s_.size() < count_y_sz) {
+            send_s_ = View1D<Real>("mpi.send_s", count_y_sz);
+            send_n_ = View1D<Real>("mpi.send_n", count_y_sz);
+            recv_s_ = View1D<Real>("mpi.recv_s", count_y_sz);
+            recv_n_ = View1D<Real>("mpi.recv_n", count_y_sz);
+        }
         auto ss = send_s_, sn = send_n_, rs = recv_s_, rn = recv_n_;
 
         Kokkos::parallel_for(
@@ -297,6 +314,17 @@ double DomainDecomp::allreduce_sum(double local_val) const {
     }
 #endif
     return local_val;
+}
+
+void DomainDecomp::allreduce_sum_array(double* data, size_t count) const {
+#if defined(ECHO_ENABLE_MPI) && (ECHO_ENABLE_MPI == 1)
+    if (size_ > 1 && cart_comm_ != MPI_COMM_NULL && data != nullptr && count > 0) {
+        MPI_Allreduce(MPI_IN_PLACE, data, static_cast<int>(count), MPI_DOUBLE, MPI_SUM, cart_comm_);
+    }
+#else
+    (void)data;
+    (void)count;
+#endif
 }
 
 }  // namespace echo::mpi

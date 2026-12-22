@@ -67,7 +67,29 @@ public:
     void set_tucker_audit_interval(int steps) { tucker_audit_interval_ = std::max(1, steps); }
     void set_diag_interval(int steps) { diag_interval_ = std::max(1, steps); }
     void set_sfc_diag_interval(int steps) { sfc_diag_interval_ = std::max(1, steps); }
-    void set_mpi_halo(const GaleMpiHalo* mpi) { mpi_halo_ = mpi; }
+    void set_mpi_halo(const GaleMpiHalo* mpi) {
+        mpi_halo_   = mpi;
+        dct_cap_mx_ = 0;
+        dct_cap_my_ = 0;
+    }
+    // W2.4: Spectral nudging relaxation timescale [s] (supports 3600 s vs 10800-21600 s 4-day calibration),
+    // per-member LBC mode toggle (default false = ensemble-mean nudging preserving 100% member spread!),
+    // and optional explicit global DCT-II domain coordinates for multi-GPU / tile-sum verification.
+    void   set_spec_nudge_tau_s(double tau_s) {
+        spec_nudge_tau_s_         = tau_s;
+        mcfg_.spectral_nudge_tau  = tau_s;
+    }
+    double spec_nudge_tau_s() const { return spec_nudge_tau_s_; }
+    void   set_spec_nudge_per_member_lbc(bool per_member) { spec_nudge_per_member_lbc_ = per_member; }
+    bool   spec_nudge_per_member_lbc() const { return spec_nudge_per_member_lbc_; }
+    void   set_global_dct_domain(int global_nx, int global_ny, int i_start, int j_start) {
+        dct_global_nx_ = global_nx;
+        dct_global_ny_ = global_ny;
+        dct_i_start_   = i_start;
+        dct_j_start_   = j_start;
+        dct_cap_mx_    = 0;
+        dct_cap_my_    = 0;
+    }
 
     // Synchronize dry density and initial mass baselines from an ECHO State
     void import_from_state(const State& state);
@@ -117,6 +139,10 @@ public:
     const GaleView3D<double>& scratch_dphi()    const { return dphi_; }
     const View2D<uint64_t>&   qcond_tile_mask() const { return qcond_tile_mask_; }
     bool                      qcond_mask_valid() const { return qcond_mask_valid_; }
+    const View4D<double>&     last_dct_coeff()   const { return d_nudge_coeff_; }
+    int                       nudge_k_start()    const { return nudge_k_start_; }
+    int                       nudge_nmx()        const { return nudge_nmx_; }
+    int                       nudge_nmy()        const { return nudge_nmy_; }
 
     // Public for NVCC extended __host__ __device__ lambda compatibility
     void init_metrics_and_workspace(double dt_init);
@@ -334,7 +360,17 @@ private:
     int             total_qdeim_samples_ = 0;
     int             total_qdeim_tiles_   = 0;
 
-    // Device-resident spectral nudging DCT-II tables & cached center z-profile
+    // Device-resident spectral nudging DCT-II tables & cached center z-profile (W2.4 global MPI + ensemble-safe)
+    double              spec_nudge_tau_s_          = 3600.0;
+    bool                spec_nudge_per_member_lbc_ = false;
+    int                 dct_global_nx_             = 0;
+    int                 dct_global_ny_             = 0;
+    int                 dct_i_start_               = 0;
+    int                 dct_j_start_               = 0;
+    int                 dct_cached_gnx_            = 0;
+    int                 dct_cached_gny_            = 0;
+    int                 dct_cached_is0_            = 0;
+    int                 dct_cached_js0_            = 0;
     std::vector<double> z_center_host_;
     View1D<double>      d_z_center_;
     int                 nudge_k_start_ = 0;
@@ -345,9 +381,12 @@ private:
     int                 dct_cap_fields_ = 0;
     View2D<double>      d_nudge_cx_;
     View2D<double>      d_nudge_cy_;
+    View2D<double>      d_nudge_cx_u_;
+    View2D<double>      d_nudge_cy_v_;
     View3D<double>      d_nudge_tmp_y_;
-    View3D<double>      d_nudge_coeff_;
+    View4D<double>      d_nudge_coeff_;
     View4D<float>       d_nudge_row_x_;
+    View3D<float>       d_nudge_row_u_;
 
     // Optional ensemble stochastic physics (SPPT / SKEB) and MPI halo exchange
     std::unique_ptr<echo::ensemble::StochasticEngine> stoch_;

@@ -37,6 +37,7 @@ public:
     // Global reductions across all MPI ranks (no-op passthrough in single-rank / non-MPI builds)
     double allreduce_max(double local_val) const;
     double allreduce_sum(double local_val) const;
+    void   allreduce_sum_array(double* data, size_t count) const;
 
     int rank() const { return rank_; }
     int size() const { return size_; }
@@ -46,6 +47,9 @@ public:
     int coord_y() const { return cy_; }
     int i_start() const { return i_start_; }
     int j_start() const { return j_start_; }
+    int global_nx() const { return global_cfg_.nx; }
+    int global_ny() const { return global_cfg_.ny; }
+    const GridConfig& global_cfg() const { return global_cfg_; }
     bool is_west_edge() const { return is_west_edge_; }
     bool is_east_edge() const { return is_east_edge_; }
     bool is_south_edge() const { return is_south_edge_; }
@@ -65,6 +69,7 @@ private:
     bool is_west_edge_ = true, is_east_edge_ = true;
     bool is_south_edge_ = true, is_north_edge_ = true;
     bool gpu_aware_ = true;
+    GridConfig global_cfg_{};
     GridConfig local_cfg_{};
 
 #if defined(ECHO_ENABLE_MPI) && (ECHO_ENABLE_MPI == 1)
