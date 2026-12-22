@@ -440,6 +440,84 @@ ECHO_INLINE void delta_eddington_rt_iso(T tau_in, T omega0_in, T mu0_in,
     t_out = t_val;
 }
 
+// Warp-strided shared-memory (0 B local-memory spill, 0 bank conflicts when stride % 32 == 0)
+// or thread-local scratch buffer for Correlated-k Broadband Radiation (SW 4x2 + LW 5x2).
+// Layout: 9 arrays of length nz + 2 arrays (f_tot_net, tmp0) of length (nz + 1) = (11*nz + 2) floats/thread.
+ECHO_INLINE constexpr int rad_smem_floats_per_thread(int nz) {
+    return 11 * nz + 2;
+}
+
+inline size_t rad_smem_team_bytes(int nz, int team_size) {
+    return static_cast<size_t>(rad_smem_floats_per_thread(nz)) *
+           static_cast<size_t>(team_size) * sizeof(Real);
+}
+
+inline int rad_smem_recommended_team_size(int nz) {
+    if (nz <= 0 || nz > RAD_MAX_NZ) return 0;
+    const size_t max_smem = static_cast<size_t>(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
+    if (rad_smem_team_bytes(nz, 32) + 256u <= max_smem) return 32;
+    if (rad_smem_team_bytes(nz, 16) + 256u <= max_smem) return 16;
+    if (rad_smem_team_bytes(nz, 8)  + 256u <= max_smem) return 8;
+    return 0;
+}
+
+inline Kokkos::TeamPolicy<ExecSpace> make_rad_smem_team_policy(int n_teams, int nz, int team_size) {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
+    Kokkos::TeamPolicy<ExecSpace> policy(n_teams, team_size);
+#else
+    Kokkos::TeamPolicy<ExecSpace> policy(n_teams, Kokkos::AUTO);
+#endif
+    policy.set_scratch_size(0, Kokkos::PerTeam(rad_smem_team_bytes(nz, team_size) + 256u));
+    return policy;
+}
+
+template <int MAX_K>
+struct LocalRadScratch {
+    Real T_col_b[MAX_K];
+    Real sqrt_pf_b[MAX_K];
+    Real u_h2o_b[MAX_K];
+    Real u_air_b[MAX_K];
+    Real c_frac_b[MAX_K];
+    Real tr_cld_lw_b[MAX_K];
+    Real sw_a_b[MAX_K];
+    Real sw_b_b[MAX_K];
+    Real tmp1_b[MAX_K];
+    Real f_tot_net_b[MAX_K + 1];
+    Real tmp0_b[MAX_K + 1];
+
+    ECHO_INLINE Real& T_col(int k)     { return T_col_b[k]; }
+    ECHO_INLINE Real& sqrt_pf(int k)   { return sqrt_pf_b[k]; }
+    ECHO_INLINE Real& u_h2o(int k)     { return u_h2o_b[k]; }
+    ECHO_INLINE Real& u_air(int k)     { return u_air_b[k]; }
+    ECHO_INLINE Real& c_frac(int k)    { return c_frac_b[k]; }
+    ECHO_INLINE Real& tr_cld_lw(int k) { return tr_cld_lw_b[k]; }
+    ECHO_INLINE Real& sw_a(int k)      { return sw_a_b[k]; }
+    ECHO_INLINE Real& sw_b(int k)      { return sw_b_b[k]; }
+    ECHO_INLINE Real& tmp1(int k)      { return tmp1_b[k]; }
+    ECHO_INLINE Real& f_tot_net(int k) { return f_tot_net_b[k]; }
+    ECHO_INLINE Real& tmp0(int k)      { return tmp0_b[k]; }
+};
+
+struct SmemRadScratch {
+    Real* base;
+    int tid;
+    int stride;
+    int nz;
+
+    ECHO_INLINE Real& slot(int s, int k) { return base[(s * nz + k) * stride + tid]; }
+    ECHO_INLINE Real& T_col(int k)       { return slot(0, k); }
+    ECHO_INLINE Real& sqrt_pf(int k)     { return slot(1, k); }
+    ECHO_INLINE Real& u_h2o(int k)       { return slot(2, k); }
+    ECHO_INLINE Real& u_air(int k)       { return slot(3, k); }
+    ECHO_INLINE Real& c_frac(int k)      { return slot(4, k); }
+    ECHO_INLINE Real& tr_cld_lw(int k)   { return slot(5, k); }
+    ECHO_INLINE Real& sw_a(int k)        { return slot(6, k); }
+    ECHO_INLINE Real& sw_b(int k)        { return slot(7, k); }
+    ECHO_INLINE Real& tmp1(int k)        { return slot(8, k); }
+    ECHO_INLINE Real& f_tot_net(int k)   { return base[(9 * nz + k) * stride + tid]; }
+    ECHO_INLINE Real& tmp0(int k)        { return base[(10 * nz + 1 + k) * stride + tid]; }
+};
+
 // Shared column-local Correlated-k Broadband Radiation (SW 4x2 + LW 5x2) + Sundqvist Sub-Grid Cloud Overlap.
 // Called identically across ECHO's 4D RK3-HEVI engine and column-generic dynamical cores.
 //
@@ -453,11 +531,11 @@ ECHO_INLINE void delta_eddington_rt_iso(T tau_in, T omega0_in, T mu0_in,
 //   Real qi(int k) const; Real qir(int k) const; Real bir(int k) const; Real ni(int k) const;
 //   void set_sfc_fluxes(Real sw_dn, Real sw_net, Real lw_dn, Real lw_net);
 //   void set_rad_tend(int k, Real dth_dt);
-template <int MAX_K = RAD_MAX_NZ, typename RadColumnAccessor>
-ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
-                                          int doy, double utc_now,
-                                          bool has_moist, bool has_ice) {
-    if (nz <= 0 || nz > MAX_K) return;
+template <typename RadColumnAccessor, typename RadScratch>
+ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratch& scr, int nz,
+                                               int doy, double utc_now,
+                                               bool has_moist, bool has_ice) {
+    if (nz <= 0) return;
     constexpr Real cp_r = static_cast<Real>(phys::cp);
     constexpr Real p0_r = static_cast<Real>(phys::p0);
     constexpr bool has_tke_acc  = requires(const RadColumnAccessor& c) { c.tke(0); };
@@ -483,26 +561,15 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
     Real em_land_eff = col.emiss_land() + f_snow_em * Kokkos::max(Real(0.0), Real(0.985) - col.emiss_land());
     Real em_sfc  = f_land * em_land_eff + f_ice * Real(0.97) + f_wat * Real(0.985);
 
-    // Lean Hopper-friendly stack layout (11 arrays, hot clear-sky LW working set only 6 arrays = 1,540 B/thread at MAX_K=64):
+    // Lean Hopper-friendly scratch layout (11 arrays, 0 B stack spills when backed by SmemRadScratch):
     //   sqrt_pf  : sqrt(p_frac) (eliminates 960 sqrt/col across SW+LW)
     //   u_h2o    : qv * air_m during SW -> u_h2o * p_broad during LW
     //   u_air    : air_m      during SW -> air_m * p_broad during LW
     //   tr_cld_lw: precomputed exp(-min(25, 1.66 * tau_lw_in)) (eliminates 600 expf/col & tmp2!)
     //   sw_a     : tau_sw_in  during SW -> u_cont         during LW
     //   sw_b     : ice_f_col  during SW -> u_o3 * sqrt_pf during LW (read only on b==2!)
-    //   tmp0     : r_bot      during SW -> b_band         during LW (4x fewer Planck divisions!)
+    //   tmp0     : r_bot      during SW (dead during LW!)
     //   tmp1     : tl * inv_d during SW -> tr_clr         during LW (eliminates 360-720 SW divs!)
-    Real T_col[MAX_K];
-    Real sqrt_pf[MAX_K];
-    Real u_h2o[MAX_K];
-    Real u_air[MAX_K];
-    Real c_frac[MAX_K];
-    Real tr_cld_lw[MAX_K];
-    Real sw_a[MAX_K];
-    Real sw_b[MAX_K];
-    Real f_tot_net[MAX_K + 1];
-    Real tmp0[MAX_K + 1];
-    Real tmp1[MAX_K];
 
     for (int k = 0; k < nz; ++k) {
         Real pi_k  = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
@@ -514,10 +581,10 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
         Real air_m = rho_k * dz_k;
         Real qv_k  = has_moist ? Kokkos::max(Real(0.0), col.qv(k)) : Real(0.0);
 
-        T_col[k]   = T_k;
-        sqrt_pf[k] = Kokkos::sqrt(pf_k);
-        u_air[k]   = air_m;
-        u_h2o[k]   = qv_k * air_m;
+        scr.T_col(k)   = T_k;
+        scr.sqrt_pf(k) = Kokkos::sqrt(pf_k);
+        scr.u_air(k)   = air_m;
+        scr.u_h2o(k)   = qv_k * air_m;
 
         Real qc_k = has_moist ? Kokkos::max(Real(0.0), col.qc(k)) : Real(0.0);
         Real lwp  = qc_k * air_m;
@@ -639,24 +706,24 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
             }
         }
 
-        c_frac[k] = cf;
+        scr.c_frac(k) = cf;
         // Exact C^0 in-cloud optical-depth scaling (eliminates 20x jump at cf == 0.05!)
         Real inv_cf = Real(1.0) / Kokkos::max(Real(0.05), cf);
-        sw_a[k] = Kokkos::min(Real(120.0), t_sw * inv_cf);   // tau_sw_in
+        scr.sw_a(k) = Kokkos::min(Real(120.0), t_sw * inv_cf);   // tau_sw_in
         if (cf > Real(1.0e-4)) {
             Real tau_lw_k = Kokkos::min(Real(60.0), t_lw * inv_cf);
-            tr_cld_lw[k] = rad_fast_exp(-Kokkos::min(Real(25.0), Real(1.66) * tau_lw_k));
+            scr.tr_cld_lw(k) = rad_fast_exp(-Kokkos::min(Real(25.0), Real(1.66) * tau_lw_k));
         } else {
-            tr_cld_lw[k] = Real(1.0);
+            scr.tr_cld_lw(k) = Real(1.0);
         }
-        sw_b[k] = (t_sw > Real(1.0e-6)) ? (t_sw_ice / t_sw) : Real(0.0);  // ice_f_col
+        scr.sw_b(k) = (t_sw > Real(1.0e-6)) ? (t_sw_ice / t_sw) : Real(0.0);  // ice_f_col
     }
 
     // Maximum-random total column cloud fraction C_tot for SW overlap partitioning
     Real clear_tot = Real(1.0);
     Real c_above = Real(0.0);
     for (int k = nz - 1; k >= 0; --k) {
-        Real ck = c_frac[k];
+        Real ck = scr.c_frac(k);
         if (c_above < Real(1.0) - Real(1.0e-5)) {
             Real c_max = Kokkos::max(c_above, ck);
             clear_tot *= (Real(1.0) - c_max) / (Real(1.0) - c_above);
@@ -666,27 +733,27 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
     const Real c_tot = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), Real(1.0) - clear_tot));
 
     // 1. Shortwave (SW) 4-Band x 2-Term Correlated-k Conservative Delta-Eddington Adding Solver
-    for (int k = 0; k <= nz; ++k) f_tot_net[k] = Real(0.0);
+    for (int k = 0; k <= nz; ++k) scr.f_tot_net(k) = Real(0.0);
 
     Real s_e = Real(0.0), s_n = Real(0.0), mu0 = Real(0.0);
     solar_unit_vector_enu(col.lat_deg(), col.lon_deg(), doy, utc_now, s_e, s_n, mu0);
     Real sw_dn_sfc = Real(0.0);
 
     if (mu0 > Real(0.01)) {
-        const Real sw_frac[4]    = {Real(0.07), Real(0.41), Real(0.33), Real(0.19)};
-        const Real sw_gw[2]      = {Real(0.72), Real(0.28)};
-        const Real sw_kh2o[4][2] = {
+        constexpr Real sw_frac[4]    = {Real(0.07), Real(0.41), Real(0.33), Real(0.19)};
+        constexpr Real sw_gw[2]      = {Real(0.72), Real(0.28)};
+        constexpr Real sw_kh2o[4][2] = {
             {Real(0.0),    Real(0.0)},
             {Real(0.0002), Real(0.0012)},
             {Real(0.003),  Real(0.055)},
             {Real(0.035),  Real(0.55)}
         };
-        const Real sw_ko3[4]   = {Real(220.0), Real(6.0), Real(0.2), Real(0.0)};
-        const Real sw_kco2[4]  = {Real(0.0), Real(0.0), Real(2.0e-6), Real(3.5e-5)};
-        const Real sw_kray[4]  = {Real(4.2e-5), Real(1.0e-5), Real(1.6e-6), Real(2.5e-7)};
-        const Real sw_ssa_l[4] = {Real(0.9999), Real(0.9999), Real(0.994), Real(0.960)};
-        const Real sw_ssa_i[4] = {Real(0.9999), Real(0.9999), Real(0.985), Real(0.920)};
-        const Real g_cld       = Real(0.85);
+        constexpr Real sw_ko3[4]   = {Real(220.0), Real(6.0), Real(0.2), Real(0.0)};
+        constexpr Real sw_kco2[4]  = {Real(0.0), Real(0.0), Real(2.0e-6), Real(3.5e-5)};
+        constexpr Real sw_kray[4]  = {Real(4.2e-5), Real(1.0e-5), Real(1.6e-6), Real(2.5e-7)};
+        constexpr Real sw_ssa_l[4] = {Real(0.9999), Real(0.9999), Real(0.994), Real(0.960)};
+        constexpr Real sw_ssa_i[4] = {Real(0.9999), Real(0.9999), Real(0.985), Real(0.920)};
+        constexpr Real g_cld       = Real(0.85);
         const Real mu_eff      = Kokkos::max(Real(0.08), mu0);
         const Real mu_diff     = Real(0.6024);  // 1 / 1.66 diffuse upward stream cosine
         const bool do_clr_sub  = (c_tot < Real(1.0) - Real(1.0e-4));
@@ -707,28 +774,30 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
                     if (is_cld == 0 && !do_clr_sub) continue;
                     if (is_cld == 1 && !do_cld_sub) continue;
                     const Real weight = (is_cld == 0) ? (Real(1.0) - c_tot) : c_tot;
-                    tmp0[0] = alb_sfc;
+                    scr.tmp0(0) = alb_sfc;
                     for (int k = 0; k < nz; ++k) {
-                        const Real s_pf  = sqrt_pf[k];
+                        const Real s_pf  = scr.sqrt_pf(k);
                         const Real pf_k  = s_pf * s_pf;
-                        const Real air_m = u_air[k];
+                        const Real air_m = scr.u_air(k);
                         Real tau_gas = Real(0.0);
-                        if (sw_has_h2o) tau_gas += sw_kh2o[b][g] * u_h2o[k] * s_pf;
+                        if (sw_has_h2o) tau_gas += sw_kh2o[b][g] * scr.u_h2o(k) * s_pf;
                         if (sw_has_o3)  tau_gas += sw_ko3[b] * ozone_mmr_profile(pf_k) * air_m;
                         if (sw_has_co2) tau_gas += sw_kco2[b] * air_m * pf_k;
                         const Real tau_ray = sw_kray[b] * air_m;
                         const Real tau_c0  = tau_gas + tau_ray;
                         const Real w0_c0   = (tau_c0 > Real(1.0e-12)) ? (tau_ray / tau_c0) : Real(0.0);
                         Real rl = Real(0.0), tl = Real(1.0), rdl = Real(0.0), tdl = Real(1.0);
-                        const bool has_cld_k = (is_cld == 1 && c_frac[k] > Real(1.0e-4));
-                        const Real wk = has_cld_k ? Kokkos::min(Real(1.0), c_frac[k] * inv_ctot) : Real(0.0);
+                        const Real cf_k = scr.c_frac(k);
+                        const bool has_cld_k = (is_cld == 1 && cf_k > Real(1.0e-4));
+                        const Real wk = has_cld_k ? Kokkos::min(Real(1.0), cf_k * inv_ctot) : Real(0.0);
                         if (!has_cld_k || wk < Real(0.9999)) {
                             delta_eddington_rt_iso(tau_c0, w0_c0, mu_eff,  rl,  tl);
                             delta_eddington_rt_iso(tau_c0, w0_c0, mu_diff, rdl, tdl);
                         }
                         if (has_cld_k) {
-                            Real ssa = (Real(1.0) - sw_b[k]) * sw_ssa_l[b] + sw_b[k] * sw_ssa_i[b];
-                            Real tc  = sw_a[k];
+                            const Real ice_f_k = scr.sw_b(k);
+                            Real ssa = (Real(1.0) - ice_f_k) * sw_ssa_l[b] + ice_f_k * sw_ssa_i[b];
+                            Real tc  = scr.sw_a(k);
                             Real tau_tot = tau_c0 + tc;
                             Real sca_tot = tau_ray + ssa * tc;
                             Real w0_tot  = (tau_tot > Real(1.0e-12)) ? (sca_tot / tau_tot) : Real(0.0);
@@ -745,17 +814,18 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
                                 tdl = (Real(1.0) - wk) * tdl + wk * tcd;
                             }
                         }
-                        Real inv_d  = Real(1.0) / Kokkos::max(Real(1.0e-6), Real(1.0) - rdl * tmp0[k]);
-                        tmp1[k]     = tl * inv_d;
-                        tmp0[k + 1] = Kokkos::min(Real(1.0), rl + tl * tdl * tmp0[k] * inv_d);
+                        const Real r_bot_k = scr.tmp0(k);
+                        Real inv_d  = Real(1.0) / Kokkos::max(Real(1.0e-6), Real(1.0) - rdl * r_bot_k);
+                        scr.tmp1(k)     = tl * inv_d;
+                        scr.tmp0(k + 1) = Kokkos::min(Real(1.0), rl + tl * tdl * r_bot_k * inv_d);
                     }
                     Real f_dn_k = f_toa * weight;
-                    Real f_up_k = tmp0[nz] * f_dn_k;
-                    f_tot_net[nz] += (f_dn_k - f_up_k);
+                    Real f_up_k = scr.tmp0(nz) * f_dn_k;
+                    scr.f_tot_net(nz) += (f_dn_k - f_up_k);
                     for (int k = nz - 1; k >= 0; --k) {
-                        f_dn_k = tmp1[k] * f_dn_k;
-                        f_up_k = tmp0[k] * f_dn_k;
-                        f_tot_net[k] += (f_dn_k - f_up_k);
+                        f_dn_k = scr.tmp1(k) * f_dn_k;
+                        f_up_k = scr.tmp0(k) * f_dn_k;
+                        scr.f_tot_net(k) += (f_dn_k - f_up_k);
                     }
                     sw_dn_sfc += f_dn_k;
                 }
@@ -780,44 +850,44 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
     Real sw_net_val = sw_dn_sfc * (Real(1.0) - alb_sfc);
 
     // 2. Longwave (LW) 5-Band x 2-Term Correlated-k Two-Stream Solver with Max-Random Overlap
-    // Reuse dead SW arrays: sw_a -> u_cont, sw_b -> u_o3*sqrt(pf), tmp0 -> b_band, tmp1 -> tr_clr;
-    // fold p_broad in-place into u_h2o & u_air so hot clear-sky LW working set is only 6 arrays (1,540 B/thread)!
+    // Reuse dead SW arrays: sw_a -> u_cont, sw_b -> u_o3*sqrt(pf), tmp1 -> tr_clr;
+    // fold p_broad in-place into u_h2o & u_air so hot clear-sky LW working set is only 5 arrays!
     for (int k = 0; k < nz; ++k) {
-        Real s_pf  = sqrt_pf[k];
+        Real s_pf  = scr.sqrt_pf(k);
         Real pf_k  = s_pf * s_pf;
-        Real T_k   = T_col[k];
-        Real air_m = u_air[k];
-        Real h2o_m = u_h2o[k];
+        Real T_k   = scr.T_col(k);
+        Real air_m = scr.u_air(k);
+        Real h2o_m = scr.u_h2o(k);
         Real qv_k  = (air_m > Real(1.0e-12)) ? (h2o_m / air_m) : Real(0.0);
         Real p_broad = s_pf * Kokkos::sqrt(s_pf) * Kokkos::sqrt(Real(260.0) / T_k);
         Real e_h2o_atm = (qv_k / (static_cast<Real>(phys::eps_v) + qv_k)) * pf_k;
         Real t_cont = rad_fast_exp(Kokkos::max(Real(-3.0), Kokkos::min(Real(3.0),
                                    Real(1800.0) * (Real(1.0) / T_k - Real(1.0 / 296.0)))));
-        sw_a[k]  = h2o_m * e_h2o_atm * t_cont;                // u_cont
-        sw_b[k]  = ozone_mmr_profile(pf_k) * air_m * s_pf;    // u_o3 * sqrt(pf) (used only on b == 2)
-        u_h2o[k] = h2o_m * p_broad;                           // u_h2o * p_broad
-        u_air[k] = air_m * p_broad;                           // u_air * p_broad
+        scr.sw_a(k)  = h2o_m * e_h2o_atm * t_cont;                // u_cont
+        scr.sw_b(k)  = ozone_mmr_profile(pf_k) * air_m * s_pf;    // u_o3 * sqrt(pf) (used only on b == 2)
+        scr.u_h2o(k) = h2o_m * p_broad;                           // u_h2o * p_broad
+        scr.u_air(k) = air_m * p_broad;                           // u_air * p_broad
     }
 
     // Calibrated 5-band x 2-term correlated-k LW gas optics matching McClatchey (1972) LBLRTM/ICRCCM
     // clear-sky surface LW_down and TOA OLR within ~±0.3..3 W/m^2 across SAW, MLW, and MLS.
-    const Real lw_gw[2] = {Real(0.60), Real(0.40)};
-    const Real lw_kh2o[5][2] = {
+    constexpr Real lw_gw[2] = {Real(0.60), Real(0.40)};
+    constexpr Real lw_kh2o[5][2] = {
         {Real(0.235),  Real(6.00)},
         {Real(0.026),  Real(0.85)},
         {Real(0.0012), Real(0.014)},
         {Real(0.38),   Real(7.00)},
         {Real(0.02),   Real(0.30)}
     };
-    const Real lw_kco2[5][2] = {
+    constexpr Real lw_kco2[5][2] = {
         {Real(1.5e-6), Real(8.0e-6)},
         {Real(8.9e-5), Real(1.2e-3)},
         {Real(1.0e-6), Real(6.0e-6)},
         {Real(1.0e-6), Real(5.0e-6)},
         {Real(2.5e-5), Real(2.5e-4)}
     };
-    const Real lw_kcont[5] = {Real(0.25), Real(0.12), Real(0.76), Real(0.04), Real(0.0)};
-    const Real lw_ko3[5]   = {Real(0.0),  Real(0.0),  Real(132.0), Real(0.0), Real(0.0)};
+    constexpr Real lw_kcont[5] = {Real(0.25), Real(0.12), Real(0.76), Real(0.04), Real(0.0)};
+    constexpr Real lw_ko3[5]   = {Real(0.0),  Real(0.0),  Real(132.0), Real(0.0), Real(0.0)};
 
     Real lw_dn_tot = Real(0.0);
     Real lw_up_sfc_tot = Real(0.0);
@@ -844,29 +914,29 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
 
             if (col_is_clear) {
                 // Fast clear-sky path (c_frac == 0 everywhere): fused opt-depth + downward pass,
-                // inline 1-cycle constant-cache Planck LUT (cuts hot LW working set to 5 arrays = 1,284 B/thread!)
+                // inline 1-cycle constant-cache Planck LUT + warp-strided SMEM scratch on GPU
                 Real f_dn = Real(0.0);
                 for (int k = nz - 1; k >= 0; --k) {
-                    Real tau_g = kh2o * u_h2o[k] + kco2 * u_air[k];
-                    if (has_cont) tau_g += kcnt * sw_a[k];
-                    if (has_o3)   tau_g += ko3 * sw_b[k];
+                    Real tau_g = kh2o * scr.u_h2o(k) + kco2 * scr.u_air(k);
+                    if (has_cont) tau_g += kcnt * scr.sw_a(k);
+                    if (has_o3)   tau_g += ko3 * scr.sw_b(k);
                     Real tr_clr = rad_fast_exp(-Kokkos::min(Real(25.0), Real(1.66) * tau_g));
-                    tmp1[k] = tr_clr;
-                    Real b_k = wg * planck_band_emission(T_col[k], b);
+                    scr.tmp1(k) = tr_clr;
+                    Real b_k = wg * planck_band_emission(scr.T_col(k), b);
                     f_dn = tr_clr * f_dn + (Real(1.0) - tr_clr) * b_k;
-                    f_tot_net[k] += f_dn;
+                    scr.f_tot_net(k) += f_dn;
                 }
 
                 Real f_up = em_sfc * (wg * b_sfc_b) + (Real(1.0) - em_sfc) * f_dn;
                 lw_dn_tot     += f_dn;
                 lw_up_sfc_tot += f_up;
-                f_tot_net[0]  -= f_up;
+                scr.f_tot_net(0)  -= f_up;
 
                 for (int k = 0; k < nz; ++k) {
-                    Real tr_clr = tmp1[k];
-                    Real b_k = wg * planck_band_emission(T_col[k], b);
+                    Real tr_clr = scr.tmp1(k);
+                    Real b_k = wg * planck_band_emission(scr.T_col(k), b);
                     f_up = tr_clr * f_up + (Real(1.0) - tr_clr) * b_k;
-                    f_tot_net[k + 1] -= f_up;
+                    scr.f_tot_net(k + 1) -= f_up;
                 }
             } else {
                 // Cloudy column: fused opt-depth + downward pass with exact conservative max-random overlap
@@ -875,15 +945,15 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
                 Real f_dn_cld = Real(0.0);
                 Real c_prev   = Real(0.0);
                 for (int k = nz - 1; k >= 0; --k) {
-                    Real tau_g = kh2o * u_h2o[k] + kco2 * u_air[k];
-                    if (has_cont) tau_g += kcnt * sw_a[k];
-                    if (has_o3)   tau_g += ko3 * sw_b[k];
+                    Real tau_g = kh2o * scr.u_h2o(k) + kco2 * scr.u_air(k);
+                    if (has_cont) tau_g += kcnt * scr.sw_a(k);
+                    if (has_o3)   tau_g += ko3 * scr.sw_b(k);
                     Real tr_clr = rad_fast_exp(-Kokkos::min(Real(25.0), Real(1.66) * tau_g));
-                    tmp1[k] = tr_clr;
+                    scr.tmp1(k) = tr_clr;
 
-                    Real ck = c_frac[k];
+                    Real ck = scr.c_frac(k);
                     Real tr_cld = (ck > Real(1.0e-4))
-                                      ? Kokkos::max(exp_m25, tr_clr * tr_cld_lw[k])
+                                      ? Kokkos::max(exp_m25, tr_clr * scr.tr_cld_lw(k))
                                       : tr_clr;
 
                     Real p_cc = (c_prev > Real(1.0e-6)) ? (Kokkos::min(c_prev, ck) / c_prev) : Real(0.0);
@@ -893,15 +963,15 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
                     Real in_cld = p_cc * f_dn_cld + p_0c * f_dn_clr;
                     Real in_clr = (Real(1.0) - p_cc) * f_dn_cld + (Real(1.0) - p_0c) * f_dn_clr;
 
-                    Real b_k = wg * planck_band_emission(T_col[k], b);
+                    Real b_k = wg * planck_band_emission(scr.T_col(k), b);
                     f_dn_clr = tr_clr * in_clr + (Real(1.0) - tr_clr) * (Real(1.0) - ck) * b_k;
                     f_dn_cld = tr_cld * in_cld + (Real(1.0) - tr_cld) * ck * b_k;
-                    f_tot_net[k] += (f_dn_clr + f_dn_cld);
+                    scr.f_tot_net(k) += (f_dn_clr + f_dn_cld);
                     c_prev = ck;
                 }
 
                 // Surface emission + reflection partitioned into layer-0 clear/cloudy regions
-                Real c0 = c_frac[0];
+                Real c0 = scr.c_frac(0);
                 Real f_dn_0   = f_dn_clr + f_dn_cld;
                 Real f_up_clr = em_sfc * (Real(1.0) - c0) * (wg * b_sfc_b) + (Real(1.0) - em_sfc) * f_dn_clr;
                 Real f_up_cld = em_sfc * c0 * (wg * b_sfc_b) + (Real(1.0) - em_sfc) * f_dn_cld;
@@ -909,12 +979,12 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
 
                 lw_dn_tot     += f_dn_0;
                 lw_up_sfc_tot += f_up_0;
-                f_tot_net[0]  -= f_up_0;
+                scr.f_tot_net(0)  -= f_up_0;
 
                 // Upward pass with exact conservative maximum-random overlap exchange
                 c_prev = c0;
                 for (int k = 0; k < nz; ++k) {
-                    Real ck = c_frac[k];
+                    Real ck = scr.c_frac(k);
                     Real in_cld = f_up_cld;
                     Real in_clr = f_up_clr;
                     if (k > 0) {
@@ -926,14 +996,14 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
                         in_clr = (Real(1.0) - p_cc) * f_up_cld + (Real(1.0) - p_0c) * f_up_clr;
                     }
 
-                    Real tr_clr = tmp1[k];
+                    Real tr_clr = scr.tmp1(k);
                     Real tr_cld = (ck > Real(1.0e-4))
-                                      ? Kokkos::max(exp_m25, tr_clr * tr_cld_lw[k])
+                                      ? Kokkos::max(exp_m25, tr_clr * scr.tr_cld_lw(k))
                                       : tr_clr;
-                    Real b_k = wg * planck_band_emission(T_col[k], b);
+                    Real b_k = wg * planck_band_emission(scr.T_col(k), b);
                     f_up_clr = tr_clr * in_clr + (Real(1.0) - tr_clr) * (Real(1.0) - ck) * b_k;
                     f_up_cld = tr_cld * in_cld + (Real(1.0) - tr_cld) * ck * b_k;
-                    f_tot_net[k + 1] -= (f_up_clr + f_up_cld);
+                    scr.f_tot_net(k + 1) -= (f_up_clr + f_up_cld);
                     c_prev = ck;
                 }
             }
@@ -960,13 +1030,34 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
     for (int k = 0; k < nz; ++k) {
         Real pi_k   = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
         Real air_m  = col.rho_bar(k) * col.dz_s(k);
-        Real df_net = f_tot_net[k + 1] - f_tot_net[k];
+        Real df_net = scr.f_tot_net(k + 1) - scr.f_tot_net(k);
         Real dth_dt = df_net / Kokkos::max(Real(1.0e-3), air_m * cp_r * pi_k);
         Real dth_c  = Kokkos::isfinite(dth_dt)
                           ? Kokkos::max(Real(-4.2e-3), Kokkos::min(Real(4.2e-3), dth_dt))
                           : Real(0.0);
         col.set_rad_tend(k, dth_c);
     }
+}
+
+// Backward-compatible default entry point (thread-local stack scratch, ideal for CPU OpenMP & unit tests)
+template <int MAX_K = RAD_MAX_NZ, typename RadColumnAccessor>
+ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
+                                          int doy, double utc_now,
+                                          bool has_moist, bool has_ice) {
+    if (nz <= 0 || nz > MAX_K) return;
+    LocalRadScratch<MAX_K> scr;
+    compute_radiation_column_impl(col, scr, nz, doy, utc_now, has_moist, has_ice);
+}
+
+// TeamPolicy / GPU shared-memory entry point (RAD-1: 0 B thread-local spill, 0 bank conflicts when stride % 32 == 0;
+// caller provides stride * rad_smem_floats_per_thread(nz) floats of warp-strided shared memory).
+template <typename RadColumnAccessor>
+ECHO_INLINE void compute_radiation_column_smem(RadColumnAccessor& col, Real* smem_base, int tid, int stride,
+                                               int nz, int doy, double utc_now,
+                                               bool has_moist, bool has_ice) {
+    if (nz <= 0 || nz > RAD_MAX_NZ) return;
+    SmemRadScratch scr{smem_base, tid, stride, nz};
+    compute_radiation_column_impl(col, scr, nz, doy, utc_now, has_moist, has_ice);
 }
 
 }  // namespace echo::radiation

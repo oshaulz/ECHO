@@ -64,6 +64,85 @@ ECHO_INLINE Real pbl_moist_n2_segment(Real th_lo, Real pi_lo, Real qv_lo, Real q
     return g_r * ((num_m / den_m) * dln_the_dz - dqt_dz);
 }
 
+// Warp-strided shared-memory (0 B local-memory spill, 0 bank conflicts when stride % 32 == 0)
+// or thread-local scratch buffers for PBL scalar/TKE, momentum, and OGWD column solvers.
+ECHO_INLINE constexpr int pbl_scalar_smem_floats_per_thread(int nz) { return 4 * nz; }
+ECHO_INLINE constexpr int pbl_mom_smem_floats_per_thread(int nz)    { return 2 * nz; }
+ECHO_INLINE constexpr int pbl_ogwd_smem_floats_per_thread(int nz)   { return 5 * nz + 1; }
+
+template <int MAX_K>
+struct LocalPBLScalarScratch {
+    Real c_p_b[MAX_K];
+    Real d_th_b[MAX_K];
+    Real d_qv_b[MAX_K];
+    Real kh_col_b[MAX_K];
+
+    ECHO_INLINE Real& c_p(int k)    { return c_p_b[k]; }
+    ECHO_INLINE Real& d_th(int k)   { return d_th_b[k]; }
+    ECHO_INLINE Real& d_qv(int k)   { return d_qv_b[k]; }
+    ECHO_INLINE Real& kh_col(int k) { return kh_col_b[k]; }
+};
+
+struct SmemPBLScalarScratch {
+    Real* base;
+    int tid;
+    int stride;
+    int nz;
+
+    ECHO_INLINE Real& slot(int s, int k) { return base[(s * nz + k) * stride + tid]; }
+    ECHO_INLINE Real& c_p(int k)    { return slot(0, k); }
+    ECHO_INLINE Real& d_th(int k)   { return slot(1, k); }
+    ECHO_INLINE Real& d_qv(int k)   { return slot(2, k); }
+    ECHO_INLINE Real& kh_col(int k) { return slot(3, k); }
+};
+
+template <int MAX_K>
+struct LocalPBLMomScratch {
+    Real c_p_b[MAX_K];
+    Real d_p_b[MAX_K];
+
+    ECHO_INLINE Real& c_p(int k) { return c_p_b[k]; }
+    ECHO_INLINE Real& d_p(int k) { return d_p_b[k]; }
+};
+
+struct SmemPBLMomScratch {
+    Real* base;
+    int tid;
+    int stride;
+    int nz;
+
+    ECHO_INLINE Real& c_p(int k) { return base[k * stride + tid]; }
+    ECHO_INLINE Real& d_p(int k) { return base[(nz + k) * stride + tid]; }
+};
+
+template <int MAX_K>
+struct LocalPBLOGWDScratch {
+    Real u_b[MAX_K];
+    Real v_b[MAX_K];
+    Real rho_b[MAX_K];
+    Real n_b[MAX_K];
+    Real tau_b[MAX_K + 1];
+
+    ECHO_INLINE Real& u_c(int k)   { return u_b[k]; }
+    ECHO_INLINE Real& v_c(int k)   { return v_b[k]; }
+    ECHO_INLINE Real& rho_c(int k) { return rho_b[k]; }
+    ECHO_INLINE Real& n_c(int k)   { return n_b[k]; }
+    ECHO_INLINE Real& tau(int k)   { return tau_b[k]; }
+};
+
+struct SmemPBLOGWDScratch {
+    Real* base;
+    int tid;
+    int stride;
+    int nz;
+
+    ECHO_INLINE Real& u_c(int k)   { return base[k * stride + tid]; }
+    ECHO_INLINE Real& v_c(int k)   { return base[(nz + k) * stride + tid]; }
+    ECHO_INLINE Real& rho_c(int k) { return base[(2 * nz + k) * stride + tid]; }
+    ECHO_INLINE Real& n_c(int k)   { return base[(3 * nz + k) * stride + tid]; }
+    ECHO_INLINE Real& tau(int k)   { return base[(4 * nz + k) * stride + tid]; }
+};
+
 // Shared column-local scale-aware 1.5-order prognostic TKE PBL (MYNN-consistent constants)
 // + Shin-Hong / YSU convective CBL K-profile + nonlocal counter-gradient / EDMF mixing for
 // both theta and qv (plus moist N_m^2 in cloudy layers and optional nc mixing alongside qc).
@@ -81,12 +160,13 @@ ECHO_INLINE Real pbl_moist_n2_segment(Real th_lo, Real pi_lo, Real qv_lo, Real q
 //   Real& tke(int k); Real& km(int k);
 //   Real hfx() const; Real lhfx() const; Real ustar() const;
 //   Real& pblh();
-template <int MAX_K = PBL_MAX_NZ, typename PBLColumnAccessor>
-ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz, double dt,
-                                                 Real dx_eff, bool has_moist, bool has_sfc,
-                                                 bool apply_rad_tend = false,
-                                                 int* k_mom_top_out = nullptr) {
-    if (nz <= 0 || nz > MAX_K) return;
+template <typename PBLColumnAccessor, typename ScalarScratch>
+ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, ScalarScratch& scr,
+                                                      int nz, double dt,
+                                                      Real dx_eff, bool has_moist, bool has_sfc,
+                                                      bool apply_rad_tend,
+                                                      int* k_mom_top_out) {
+    if (nz <= 0) return;
     const Real dt_r       = static_cast<Real>(dt);
     constexpr Real cp_r   = static_cast<Real>(phys::cp);
     constexpr Real lv_r   = static_cast<Real>(phys::Lv);
@@ -104,11 +184,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
     constexpr bool has_rad_tend   = requires(const PBLColumnAccessor& c) { c.rad_tend(0); };
     constexpr bool has_latent_sfc = requires(const PBLColumnAccessor& c) { c.latent_sfc(); };
 
-    // Lean FP32 column scratch (4 x Real[MAX_K] = 1,024 B at MAX_K=64 vs 5,632 B previously!)
-    Real c_p[MAX_K];
-    Real d_th[MAX_K];
-    Real d_qv[MAX_K];
-    Real kh_col[MAX_K];
+    // Scratch backed by either LocalPBLScalarScratch (CPU) or warp-strided SmemPBLScalarScratch (GPU)
 
     Real z_sfc = col.z_sfc();
     Real rho0  = Kokkos::max(Real(1.0e-4), col.rho_bar(0));
@@ -405,7 +481,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
         if constexpr (has_kh_acc) {
             col.kh(k) = kh_upd;
         }
-        kh_col[k] = kh_upd;
+        scr.kh_col(k) = kh_upd;
         const Real fo_thresh = Real(5.0e-5) * dzs_cur * dzs_cur;
         const bool in_pbl_k  = (z_agl <= h_pbl);
         if (has_moist && qc_k > Real(1.0e-12)) {
@@ -430,12 +506,12 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
             Real b_e = Real(1.0) - a_e - c_e;
             if (r == 0) {
                 Real inv_b = Real(1.0) / Kokkos::max(Real(1.0e-6), b_e);
-                c_p[0]  = c_e * inv_b;
-                d_th[0] = e_val_prev * inv_b;
+                scr.c_p(0)  = c_e * inv_b;
+                scr.d_th(0) = e_val_prev * inv_b;
             } else {
-                Real inv_den = Real(1.0) / Kokkos::max(Real(1.0e-6), b_e - a_e * c_p[r - 1]);
-                c_p[r]  = c_e * inv_den;
-                d_th[r] = (e_val_prev - a_e * d_th[r - 1]) * inv_den;
+                Real inv_den = Real(1.0) / Kokkos::max(Real(1.0e-6), b_e - a_e * scr.c_p(r - 1));
+                scr.c_p(r)  = c_e * inv_den;
+                scr.d_th(r) = (e_val_prev - a_e * scr.d_th(r - 1)) * inv_den;
             }
             e_g_prev = g_t_e;
         }
@@ -467,17 +543,17 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
         Real b_e = Real(1.0) - a_e;
         if (r == 0) {
             Real inv_b = Real(1.0) / Kokkos::max(Real(1.0e-6), b_e);
-            c_p[0]  = Real(0.0);
-            d_th[0] = e_val_prev * inv_b;
+            scr.c_p(0)  = Real(0.0);
+            scr.d_th(0) = e_val_prev * inv_b;
         } else {
-            Real inv_den = Real(1.0) / Kokkos::max(Real(1.0e-6), b_e - a_e * c_p[r - 1]);
-            c_p[r]  = Real(0.0);
-            d_th[r] = (e_val_prev - a_e * d_th[r - 1]) * inv_den;
+            Real inv_den = Real(1.0) / Kokkos::max(Real(1.0e-6), b_e - a_e * scr.c_p(r - 1));
+            scr.c_p(r)  = Real(0.0);
+            scr.d_th(r) = (e_val_prev - a_e * scr.d_th(r - 1)) * inv_den;
         }
-        Real e_next = d_th[r];
+        Real e_next = scr.d_th(r);
         if (r <= k_top_tke) col.tke(r) = Kokkos::max(Real(1.0e-3), e_next);
         for (int k = r - 1; k >= 0; --k) {
-            e_next = d_th[k] - c_p[k] * e_next;
+            e_next = scr.d_th(k) - scr.c_p(k) * e_next;
             if (k <= k_top_tke) col.tke(k) = Kokkos::max(Real(1.0e-3), e_next);
         }
     }
@@ -513,7 +589,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
     Real cg_th_prev = Real(0.0);
     Real cg_qv_prev = Real(0.0);
     Real rho_k      = col.rho_bar(0);
-    Real kh_k       = kh_col[0];
+    Real kh_k       = scr.kh_col(0);
 
     for (int k = 0; k <= k_top_sc; ++k) {
         Real inv_cap = Real(1.0) / Kokkos::max(Real(1.0e-4), rho_k * col.dz_s(k));
@@ -545,7 +621,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
         Real mf_cur = Real(0.0);
         if (k < k_top_sc) {
             Real rho_next = col.rho_bar(k + 1);
-            Real kh_next  = kh_col[k + 1];
+            Real kh_next  = scr.kh_col(k + 1);
             Real rho_t    = Real(0.5) * (rho_k + rho_next);
             Real kh_t     = Real(0.5) * (kh_k + kh_next);
             Real g_t      = rho_t * kh_t / Kokkos::max(Real(1.0), col.dz_w(k + 1));
@@ -646,19 +722,19 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
         mf_prev = mf_cur;
         if (k == 0) {
             Real inv_b = Real(1.0) / Kokkos::max(Real(1.0e-6), b_k);
-            c_p[0]  = c_k_mat * inv_b;
-            d_th[0] = rhs_th * inv_b;
-            if (has_moist) d_qv[0] = rhs_qv * inv_b;
+            scr.c_p(0)  = c_k_mat * inv_b;
+            scr.d_th(0) = rhs_th * inv_b;
+            if (has_moist) scr.d_qv(0) = rhs_qv * inv_b;
         } else {
-            Real inv_den = Real(1.0) / Kokkos::max(Real(1.0e-6), b_k - a_k * c_p[k - 1]);
-            c_p[k]  = c_k_mat * inv_den;
-            d_th[k] = (rhs_th - a_k * d_th[k - 1]) * inv_den;
-            if (has_moist) d_qv[k] = (rhs_qv - a_k * d_qv[k - 1]) * inv_den;
+            Real inv_den = Real(1.0) / Kokkos::max(Real(1.0e-6), b_k - a_k * scr.c_p(k - 1));
+            scr.c_p(k)  = c_k_mat * inv_den;
+            scr.d_th(k) = (rhs_th - a_k * scr.d_th(k - 1)) * inv_den;
+            if (has_moist) scr.d_qv(k) = (rhs_qv - a_k * scr.d_qv(k - 1)) * inv_den;
         }
     }
 
-    Real th_next = d_th[k_top_sc];
-    Real qv_next = has_moist ? d_qv[k_top_sc] : Real(0.0);
+    Real th_next = scr.d_th(k_top_sc);
+    Real qv_next = has_moist ? scr.d_qv(k_top_sc) : Real(0.0);
     {
         Real th_out = th_next;
         if constexpr (has_rad_tend) {
@@ -669,15 +745,15 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
     if (has_moist) col.qv(k_top_sc) = Kokkos::max(Real(0.0), qv_next);
 
     for (int k = k_top_sc - 1; k >= 0; --k) {
-        Real cp_k = c_p[k];
-        th_next = d_th[k] - cp_k * th_next;
+        Real cp_k = scr.c_p(k);
+        th_next = scr.d_th(k) - cp_k * th_next;
         Real th_out = th_next;
         if constexpr (has_rad_tend) {
             if (apply_rad_tend) th_out += dt_r * col.rad_tend(k);
         }
         if (Kokkos::isfinite(th_out)) col.thp(k) = th_out - col.th_bar(k);
         if (has_moist) {
-            qv_next = d_qv[k] - cp_k * qv_next;
+            qv_next = scr.d_qv(k) - cp_k * qv_next;
             col.qv(k) = Kokkos::max(Real(0.0), qv_next);
         }
     }
@@ -697,14 +773,14 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
         const int k_top_qc = (nz > 1) ? Kokkos::min(nz - 1, Kokkos::max(k_top_sc, k_qc_hi + 1)) : 0;
         g_prev = Real(0.0);
         rho_k  = col.rho_bar(0);
-        kh_k   = kh_col[0];
+        kh_k   = scr.kh_col(0);
         for (int k = 0; k <= k_top_qc; ++k) {
             Real inv_cap = Real(1.0) / Kokkos::max(Real(1.0e-4), rho_k * col.dz_s(k));
             Real a_k = (k > 0) ? (-dt_r * g_prev * inv_cap) : Real(0.0);
             Real c_k_mat = Real(0.0);
             if (k < k_top_qc) {
                 Real rho_next = col.rho_bar(k + 1);
-                Real kh_next  = kh_col[k + 1];
+                Real kh_next  = scr.kh_col(k + 1);
                 Real g_t = Real(0.25) * (rho_k + rho_next) * (kh_k + kh_next) / Kokkos::max(Real(1.0), col.dz_w(k + 1));
                 c_k_mat = -dt_r * g_t * inv_cap;
                 g_prev  = g_t;
@@ -717,27 +793,27 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
             if constexpr (has_nc_acc) rhs_nc = col.nc(k);
             if (k == 0) {
                 Real inv_b = Real(1.0) / Kokkos::max(Real(1.0e-6), b_k);
-                c_p[0]  = c_k_mat * inv_b;
-                d_th[0] = rhs_qc * inv_b;
-                if constexpr (has_nc_acc) d_qv[0] = rhs_nc * inv_b;
+                scr.c_p(0)  = c_k_mat * inv_b;
+                scr.d_th(0) = rhs_qc * inv_b;
+                if constexpr (has_nc_acc) scr.d_qv(0) = rhs_nc * inv_b;
             } else {
-                Real inv_den = Real(1.0) / Kokkos::max(Real(1.0e-6), b_k - a_k * c_p[k - 1]);
-                c_p[k]  = c_k_mat * inv_den;
-                d_th[k] = (rhs_qc - a_k * d_th[k - 1]) * inv_den;
-                if constexpr (has_nc_acc) d_qv[k] = (rhs_nc - a_k * d_qv[k - 1]) * inv_den;
+                Real inv_den = Real(1.0) / Kokkos::max(Real(1.0e-6), b_k - a_k * scr.c_p(k - 1));
+                scr.c_p(k)  = c_k_mat * inv_den;
+                scr.d_th(k) = (rhs_qc - a_k * scr.d_th(k - 1)) * inv_den;
+                if constexpr (has_nc_acc) scr.d_qv(k) = (rhs_nc - a_k * scr.d_qv(k - 1)) * inv_den;
             }
         }
         // Back-substitute (qc, nc) and reconstruct exact (theta, qv, qc) from conserved (theta_l, q_t):
         //   qc_new = min(qc_diff, q_t_new), qv_new = q_t_new - qc_new, theta_new = theta_l_new + alpha_k*qc_new
         // Preserves exact total water & liquid-water potential temperature across PBL+P3!
-        Real qc_next = d_th[k_top_qc];
+        Real qc_next = scr.d_th(k_top_qc);
         Real nc_next = Real(0.0);
-        if constexpr (has_nc_acc) nc_next = d_qv[k_top_qc];
+        if constexpr (has_nc_acc) nc_next = scr.d_qv(k_top_qc);
         for (int k = k_top_qc; k >= 0; --k) {
             if (k < k_top_qc) {
-                Real cp_k = c_p[k];
-                qc_next = d_th[k] - cp_k * qc_next;
-                if constexpr (has_nc_acc) nc_next = d_qv[k] - cp_k * nc_next;
+                Real cp_k = scr.c_p(k);
+                qc_next = scr.d_th(k) - cp_k * qc_next;
+                if constexpr (has_nc_acc) nc_next = scr.d_qv(k) - cp_k * nc_next;
             }
             Real qc_diff = Kokkos::max(Real(0.0), qc_next);
             Real qt_k    = Kokkos::max(Real(0.0), col.qv(k));
@@ -763,6 +839,31 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
     }
 }
 
+// Backward-compatible default entry point (thread-local stack scratch, ideal for CPU OpenMP & unit tests)
+template <int MAX_K = PBL_MAX_NZ, typename PBLColumnAccessor>
+ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz, double dt,
+                                                 Real dx_eff, bool has_moist, bool has_sfc,
+                                                 bool apply_rad_tend = false,
+                                                 int* k_mom_top_out = nullptr) {
+    if (nz <= 0 || nz > MAX_K) return;
+    LocalPBLScalarScratch<MAX_K> scr;
+    step_pbl_scalars_and_tke_column_impl(col, scr, nz, dt, dx_eff, has_moist, has_sfc,
+                                         apply_rad_tend, k_mom_top_out);
+}
+
+// TeamPolicy / GPU shared-memory entry point (PBL-4: 0 B thread-local spill, 0 bank conflicts)
+template <typename PBLColumnAccessor>
+ECHO_INLINE void step_pbl_scalars_and_tke_column_smem(PBLColumnAccessor& col, Real* smem_base,
+                                                      int tid, int stride, int nz, double dt,
+                                                      Real dx_eff, bool has_moist, bool has_sfc,
+                                                      bool apply_rad_tend = false,
+                                                      int* k_mom_top_out = nullptr) {
+    if (nz <= 0 || nz > PBL_MAX_NZ) return;
+    SmemPBLScalarScratch scr{smem_base, tid, stride, nz};
+    step_pbl_scalars_and_tke_column_impl(col, scr, nz, dt, dx_eff, has_moist, has_sfc,
+                                         apply_rad_tend, k_mom_top_out);
+}
+
 // Shared column-local implicit vertical momentum diffusion (Thomas solve) for u or v,
 // with unconditionally stable implicit surface drag on the k=0 diagonal (zero lowest-level oscillation!).
 //   sfc_drag_coeff: optional explicit drag coefficient rho0 * Cd * |U0| [kg m^-2 s^-1].
@@ -772,19 +873,18 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
 //   SolverReal rho(int k) const; SolverReal km(int k) const;
 //   SolverReal dz_s(int k) const; SolverReal dz_w(int kh) const;
 //   Real& vel(int k);
-template <int MAX_K = PBL_MAX_NZ, typename MomColumnAccessor>
-ECHO_INLINE void step_pbl_momentum_column(MomColumnAccessor& col, int nz, double dt,
-                                          SolverReal sfc_tau,
-                                          SolverReal sfc_drag_coeff = SolverReal(0.0),
-                                          int k_top_hint = -1) {
-    if (nz <= 0 || nz > MAX_K) return;
+template <typename MomColumnAccessor, typename MomScratch>
+ECHO_INLINE void step_pbl_momentum_column_impl(MomColumnAccessor& col, MomScratch& scr,
+                                               int nz, double dt,
+                                               SolverReal sfc_tau,
+                                               SolverReal sfc_drag_coeff,
+                                               int k_top_hint) {
+    if (nz <= 0) return;
     const int k_min_top = (nz > 1) ? 1 : 0;
     const int k_top = (k_top_hint >= 0) ? Kokkos::min(nz - 1, Kokkos::max(k_min_top, k_top_hint)) : (nz - 1);
     const Real dt_r = static_cast<Real>(dt);
     const Real tau_r = static_cast<Real>(sfc_tau);
     const Real drag_r = static_cast<Real>(sfc_drag_coeff);
-    Real c_p[MAX_K];
-    Real d_p[MAX_K];
 
     Real rho_k  = static_cast<Real>(col.rho(0));
     Real km_k   = static_cast<Real>(col.km(0));
@@ -824,28 +924,49 @@ ECHO_INLINE void step_pbl_momentum_column(MomColumnAccessor& col, int nz, double
         Real b_k = Real(1.0) - a_k - c_k + drag_diag;
         if (k == 0) {
             Real inv_b = Real(1.0) / Kokkos::max(Real(1.0e-6), b_k);
-            c_p[0] = c_k * inv_b;
-            d_p[0] = rhs * inv_b;
+            scr.c_p(0) = c_k * inv_b;
+            scr.d_p(0) = rhs * inv_b;
         } else {
-            Real inv_den = Real(1.0) / Kokkos::max(Real(1.0e-6), b_k - a_k * c_p[k - 1]);
-            c_p[k] = c_k * inv_den;
-            d_p[k] = (rhs - a_k * d_p[k - 1]) * inv_den;
+            Real inv_den = Real(1.0) / Kokkos::max(Real(1.0e-6), b_k - a_k * scr.c_p(k - 1));
+            scr.c_p(k) = c_k * inv_den;
+            scr.d_p(k) = (rhs - a_k * scr.d_p(k - 1)) * inv_den;
         }
     }
 
     constexpr bool has_tofd = requires(const MomColumnAccessor& c, int k, Real v) { c.apply_tofd(k, v); };
-    Real v_next = d_p[k_top];
+    Real v_next = scr.d_p(k_top);
     {
         Real v_out = v_next;
         if constexpr (has_tofd) v_out = col.apply_tofd(k_top, v_out);
         col.vel(k_top) = v_out;
     }
     for (int k = k_top - 1; k >= 0; --k) {
-        v_next = d_p[k] - c_p[k] * v_next;
+        v_next = scr.d_p(k) - scr.c_p(k) * v_next;
         Real v_out = v_next;
         if constexpr (has_tofd) v_out = col.apply_tofd(k, v_out);
         col.vel(k) = v_out;
     }
+}
+
+template <int MAX_K = PBL_MAX_NZ, typename MomColumnAccessor>
+ECHO_INLINE void step_pbl_momentum_column(MomColumnAccessor& col, int nz, double dt,
+                                          SolverReal sfc_tau,
+                                          SolverReal sfc_drag_coeff = SolverReal(0.0),
+                                          int k_top_hint = -1) {
+    if (nz <= 0 || nz > MAX_K) return;
+    LocalPBLMomScratch<MAX_K> scr;
+    step_pbl_momentum_column_impl(col, scr, nz, dt, sfc_tau, sfc_drag_coeff, k_top_hint);
+}
+
+template <typename MomColumnAccessor>
+ECHO_INLINE void step_pbl_momentum_column_smem(MomColumnAccessor& col, Real* smem_base,
+                                               int tid, int stride, int nz, double dt,
+                                               SolverReal sfc_tau,
+                                               SolverReal sfc_drag_coeff = SolverReal(0.0),
+                                               int k_top_hint = -1) {
+    if (nz <= 0 || nz > PBL_MAX_NZ) return;
+    SmemPBLMomScratch scr{smem_base, tid, stride, nz};
+    step_pbl_momentum_column_impl(col, scr, nz, dt, sfc_tau, sfc_drag_coeff, k_top_hint);
 }
 
 // Scale-aware Lott & Miller (1997) / McFarlane (1987) Orographic Gravity-Wave Drag + Low-Level Blocking.
@@ -858,10 +979,11 @@ ECHO_INLINE void step_pbl_momentum_column(MomColumnAccessor& col, int nz, double
 //   Real u_val(int k) const; Real v_val(int k) const; Real thv(int k) const;
 //   Real rho(int k) const;   Real z_agl(int k) const; Real dz_s(int k) const;
 //   void write_face(int k, Real val) const;
-template <int MAX_K = PBL_MAX_NZ, typename OGWDColumnAccessor>
-ECHO_INLINE void step_pbl_ogwd_column(const OGWDColumnAccessor& col, int nz, double dt,
-                                      Real dx_eff, Real sig_h, bool is_u_face) {
-    if (sig_h <= Real(10.0) || nz <= 1 || nz > MAX_K) return;
+template <typename OGWDColumnAccessor, typename OGWDScratch>
+ECHO_INLINE void step_pbl_ogwd_column_impl(const OGWDColumnAccessor& col, OGWDScratch& scr,
+                                           int nz, double dt,
+                                           Real dx_eff, Real sig_h, bool is_u_face) {
+    if (sig_h <= Real(10.0) || nz <= 1) return;
 
     const Real dt_r     = static_cast<Real>(dt);
     constexpr Real g_r  = static_cast<Real>(phys::g);
@@ -871,42 +993,53 @@ ECHO_INLINE void step_pbl_ogwd_column(const OGWDColumnAccessor& col, int nz, dou
     const Real k_eff    = Real(5.0e-5) * f_gz;
     const Real h0_src   = Kokkos::max(Real(200.0), Real(2.0) * h_eff);
 
-    Real u_c[MAX_K];
-    Real v_c[MAX_K];
-    Real thv_c[MAX_K];
-    Real rho_c[MAX_K];
-    Real z_c[MAX_K];
-    Real dz_c[MAX_K];
-    Real n_c[MAX_K];
-    Real tau[MAX_K + 1];
+    // Sliding 3-register (thv, z) window computes N(k) in Pass 1 -> trims scratch from 8 to 5 arrays!
+    Real z_cur   = Kokkos::max(Real(0.0), col.z_agl(0));
+    Real thv_cur = Kokkos::max(Real(140.0), col.thv(0));
+    Real z_m     = z_cur;
+    Real thv_m   = thv_cur;
 
     Real w_sum = Real(0.0), u0_sum = Real(0.0), v0_sum = Real(0.0), rho0_sum = Real(0.0);
     int k_src_hi = 0;
     for (int k = 0; k < nz; ++k) {
-        u_c[k]   = col.u_val(k);
-        v_c[k]   = col.v_val(k);
-        thv_c[k] = Kokkos::max(Real(140.0), col.thv(k));
-        rho_c[k] = Kokkos::max(Real(1.0e-4), col.rho(k));
-        z_c[k]   = Kokkos::max(Real(0.0), col.z_agl(k));
-        dz_c[k]  = Kokkos::max(Real(1.0), col.dz_s(k));
-        tau[k]   = Real(0.0);
-        if (k == 0 || z_c[k] <= h0_src) {
-            const Real wk = rho_c[k] * dz_c[k];
-            w_sum    += wk;
-            u0_sum   += wk * u_c[k];
-            v0_sum   += wk * v_c[k];
-            rho0_sum += wk * rho_c[k];
-            k_src_hi = k;
+        Real z_p   = z_cur;
+        Real thv_p = thv_cur;
+        if (k + 1 < nz) {
+            z_p   = Kokkos::max(Real(0.0), col.z_agl(k + 1));
+            thv_p = Kokkos::max(Real(140.0), col.thv(k + 1));
         }
+        const Real uk   = col.u_val(k);
+        const Real vk   = col.v_val(k);
+        const Real rhok = Kokkos::max(Real(1.0e-4), col.rho(k));
+        const Real dzk  = Kokkos::max(Real(1.0), col.dz_s(k));
+        scr.u_c(k)   = uk;
+        scr.v_c(k)   = vk;
+        scr.rho_c(k) = rhok;
+        scr.tau(k)   = Real(0.0);
+
+        const Real dz_span = Kokkos::max(Real(1.0), z_p - z_m);
+        const Real n2      = Kokkos::max(Real(1.0e-6), (g_r / thv_cur) * (thv_p - thv_m) / dz_span);
+        scr.n_c(k)         = Kokkos::sqrt(n2);
+
+        if (k == 0 || z_cur <= h0_src) {
+            const Real wk = rhok * dzk;
+            w_sum    += wk;
+            u0_sum   += wk * uk;
+            v0_sum   += wk * vk;
+            rho0_sum += wk * rhok;
+            k_src_hi  = k;
+        }
+        z_m   = z_cur;   z_cur   = z_p;
+        thv_m = thv_cur; thv_cur = thv_p;
     }
-    tau[nz] = Real(0.0);
+    scr.tau(nz) = Real(0.0);
 
     const Real inv_w = Real(1.0) / Kokkos::max(Real(1.0e-6), w_sum);
     const Real u0    = u0_sum * inv_w;
     const Real v0    = v0_sum * inv_w;
     const Real s0    = Kokkos::sqrt(u0 * u0 + v0 * v0);
     if (s0 < Real(0.5)) {
-        for (int k = 0; k < nz; ++k) col.write_face(k, is_u_face ? u_c[k] : v_c[k]);
+        for (int k = 0; k < nz; ++k) col.write_face(k, is_u_face ? scr.u_c(k) : scr.v_c(k));
         return;
     }
     const Real rho0  = rho0_sum * inv_w;
@@ -914,13 +1047,9 @@ ECHO_INLINE void step_pbl_ogwd_column(const OGWDColumnAccessor& col, int nz, dou
     const Real e0y   = v0 / s0;
 
     Real n0_sum = Real(0.0);
-    for (int k = 0; k < nz; ++k) {
-        const int km = (k > 0) ? (k - 1) : 0;
-        const int kp = (k + 1 < nz) ? (k + 1) : (nz - 1);
-        const Real dz_span = Kokkos::max(Real(1.0), z_c[kp] - z_c[km]);
-        const Real n2 = Kokkos::max(Real(1.0e-6), (g_r / thv_c[k]) * (thv_c[kp] - thv_c[km]) / dz_span);
-        n_c[k] = Kokkos::sqrt(n2);
-        if (k <= k_src_hi) n0_sum += rho_c[k] * dz_c[k] * n_c[k];
+    for (int k = 0; k <= k_src_hi; ++k) {
+        const Real dzk = Kokkos::max(Real(1.0), col.dz_s(k));
+        n0_sum += scr.rho_c(k) * dzk * scr.n_c(k);
     }
     const Real n0 = Kokkos::max(Real(1.0e-3), n0_sum * inv_w);
 
@@ -931,7 +1060,7 @@ ECHO_INLINE void step_pbl_ogwd_column(const OGWDColumnAccessor& col, int nz, dou
     // Upward gravity-wave stress & Lindzen/McFarlane saturation (strictly conserving tau_0!)
     int k_src = -1;
     for (int k = k_src_hi; k >= 0; --k) {
-        if (k < nz - 1 && (u_c[k] * e0x + v_c[k] * e0y) > Real(0.5)) {
+        if (k < nz - 1 && (scr.u_c(k) * e0x + scr.v_c(k) * e0y) > Real(0.5)) {
             k_src = k;
             break;
         }
@@ -939,43 +1068,45 @@ ECHO_INLINE void step_pbl_ogwd_column(const OGWDColumnAccessor& col, int nz, dou
     if (k_src >= 0) {
         const Real h_gw = Kokkos::min(h_eff, fr_c * s0 / n0);
         const Real tau0 = Real(0.5) * rho0 * k_eff * n0 * s0 * h_gw * h_gw;
-        tau[k_src] = tau0;
+        scr.tau(k_src) = tau0;
         for (int k = k_src; k < nz; ++k) {
-            const Real u_par = u_c[k] * e0x + v_c[k] * e0y;
+            const Real u_par = scr.u_c(k) * e0x + scr.v_c(k) * e0y;
             if (u_par <= Real(0.5)) {
                 // Critical level (k > k_src guaranteed): zero interface k-1/2 below k so layer k-1 absorbs tau[k-1]
-                tau[k] = Real(0.0);
+                scr.tau(k) = Real(0.0);
                 break;
             }
-            const Real tau_sat = Real(0.5) * rho_c[k] * k_eff * (u_par * u_par * u_par) * (fr_c * fr_c) /
-                                 Kokkos::max(Real(1.0e-3), n_c[k]);
-            tau[k + 1] = Kokkos::min(tau[k], tau_sat);
+            const Real tau_sat = Real(0.5) * scr.rho_c(k) * k_eff * (u_par * u_par * u_par) * (fr_c * fr_c) /
+                                 Kokkos::max(Real(1.0e-3), scr.n_c(k));
+            scr.tau(k + 1) = Kokkos::min(scr.tau(k), tau_sat);
         }
         // Linearly taper any residual top-of-domain wave stress to 0 across top 5 levels (monotonic)
-        if (tau[nz] > Real(0.0)) {
+        if (scr.tau(nz) > Real(0.0)) {
             const int k_tap0 = Kokkos::max(k_src, nz - 5);
             const Real inv_n = Real(1.0) / static_cast<Real>(Kokkos::max(1, nz - k_tap0));
             for (int k = k_tap0; k < nz; ++k) {
                 const Real frac = static_cast<Real>(nz - 1 - k) * inv_n;
-                tau[k + 1] = Kokkos::min(tau[k], tau[k + 1] * frac);
+                scr.tau(k + 1) = Kokkos::min(scr.tau(k), scr.tau(k + 1) * frac);
             }
         }
     }
 
     // Unconditionally stable Backward-Euler vector split (zero sign reversal, U_perp untouched by GWD)
     for (int k = 0; k < nz; ++k) {
-        const Real uk = u_c[k], vk = v_c[k];
+        const Real uk = scr.u_c(k), vk = scr.v_c(k);
+        const Real zk = Kokkos::max(Real(0.0), col.z_agl(k));
+        const Real dzk = Kokkos::max(Real(1.0), col.dz_s(k));
         const Real u_par = uk * e0x + vk * e0y;
         const Real u_px  = uk - u_par * e0x;
         const Real u_py  = vk - u_par * e0y;
         Real lam_blk = Real(0.0);
-        if (z_c[k] < z_blk) {
+        if (zk < z_blk) {
             const Real spd = Kokkos::sqrt(uk * uk + vk * vk);
-            lam_blk = k_eff * spd * Kokkos::sqrt((z_blk - z_c[k]) / (z_c[k] + h_eff));
+            lam_blk = k_eff * spd * Kokkos::sqrt((z_blk - zk) / (zk + h_eff));
         }
-        const Real dtau   = Kokkos::max(Real(0.0), tau[k] - tau[k + 1]);
+        const Real dtau   = Kokkos::max(Real(0.0), scr.tau(k) - scr.tau(k + 1));
         const Real lam_gw = (dtau > Real(0.0) && u_par > Real(0.5))
-                                ? (dtau / (rho_c[k] * dz_c[k] * u_par))
+                                ? (dtau / (scr.rho_c(k) * dzk * u_par))
                                 : Real(0.0);
         const Real u_par_new = u_par / (Real(1.0) + dt_r * (lam_blk + lam_gw));
         const Real inv_blk   = Real(1.0) / (Real(1.0) + dt_r * lam_blk);
@@ -983,6 +1114,23 @@ ECHO_INLINE void step_pbl_ogwd_column(const OGWDColumnAccessor& col, int nz, dou
         const Real v_new     = u_par_new * e0y + u_py * inv_blk;
         col.write_face(k, is_u_face ? u_new : v_new);
     }
+}
+
+template <int MAX_K = PBL_MAX_NZ, typename OGWDColumnAccessor>
+ECHO_INLINE void step_pbl_ogwd_column(const OGWDColumnAccessor& col, int nz, double dt,
+                                      Real dx_eff, Real sig_h, bool is_u_face) {
+    if (sig_h <= Real(10.0) || nz <= 1 || nz > MAX_K) return;
+    LocalPBLOGWDScratch<MAX_K> scr;
+    step_pbl_ogwd_column_impl(col, scr, nz, dt, dx_eff, sig_h, is_u_face);
+}
+
+template <typename OGWDColumnAccessor>
+ECHO_INLINE void step_pbl_ogwd_column_smem(const OGWDColumnAccessor& col, Real* smem_base,
+                                           int tid, int stride, int nz, double dt,
+                                           Real dx_eff, Real sig_h, bool is_u_face) {
+    if (sig_h <= Real(10.0) || nz <= 1 || nz > PBL_MAX_NZ) return;
+    SmemPBLOGWDScratch scr{smem_base, tid, stride, nz};
+    step_pbl_ogwd_column_impl(col, scr, nz, dt, dx_eff, sig_h, is_u_face);
 }
 
 }  // namespace echo::turbulence

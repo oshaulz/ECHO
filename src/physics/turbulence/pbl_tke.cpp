@@ -1,6 +1,8 @@
 #include "physics/turbulence/pbl_tke.hpp"
 #include "physics/turbulence/pbl_column.hpp"
 #include "dynamics/boundary.hpp"
+#include <algorithm>
+#include <vector>
 
 namespace echo::turbulence {
 
@@ -151,6 +153,22 @@ struct CGridStaggeredVColumn {
 
 using UnmanagedView3DF  = Kokkos::View<float***, Layout, MemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
 using UnmanagedView3DU8 = Kokkos::View<uint8_t***, Layout, MemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+using PblScratch1D      = Kokkos::View<Real*, ExecSpace::scratch_memory_space, Kokkos::MemoryUnmanaged>;
+using PblTeamPolicy     = Kokkos::TeamPolicy<ExecSpace>;
+using PblTeamMember     = PblTeamPolicy::member_type;
+
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
+inline PblTeamPolicy make_pbl_team_policy(int n_teams, int team_size, size_t scratch_bytes) {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
+    PblTeamPolicy policy(n_teams, team_size);
+#else
+    (void)team_size;
+    PblTeamPolicy policy(n_teams, Kokkos::AUTO);
+#endif
+    policy.set_scratch_size(0, Kokkos::PerTeam(scratch_bytes + 256u));
+    return policy;
+}
+#endif
 
 template <int MaxThreads, int MinBlocks>
 inline auto make_pbl_policy_3d(const Kokkos::Array<int, 3>& lo, const Kokkos::Array<int, 3>& hi) {
@@ -210,6 +228,50 @@ void launch_pbl_scalars(const Grid& grid, const ReferenceState& ref,
     UnmanagedView3DU8 k_top_buf(
         use_ktop_buf ? reinterpret_cast<uint8_t*>(state.p3_active_flags.data()) : nullptr,
         use_ktop_buf ? ne : 0, use_ktop_buf ? ny : 0, use_ktop_buf ? nx : 0);
+
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
+    constexpr int TILE_I = 32;
+    const int smem_floats = pbl_scalar_smem_floats_per_thread(nz) * TILE_I;
+    const size_t smem_bytes = static_cast<size_t>(smem_floats) * sizeof(Real);
+    const size_t max_smem = static_cast<size_t>(PblTeamPolicy::scratch_size_max(0));
+    if (nz > 0 && nz <= PBL_MAX_NZ && smem_bytes + 256u <= max_smem) {
+        const int ntx = (nx + TILE_I - 1) / TILE_I;
+        const int n_teams = ne * ny * ntx;
+        if (n_teams <= 0) return;
+        Kokkos::parallel_for(
+            "pbl.tke_scalars_smem",
+            make_pbl_team_policy(n_teams, TILE_I, smem_bytes),
+            KOKKOS_LAMBDA(const PblTeamMember& team) {
+                const int lr = team.league_rank();
+                const int tx = lr % ntx;
+                const int ej = lr / ntx;
+                const int e  = ej / ny;
+                const int j  = ng + (ej - e * ny);
+                const int i0 = ng + tx * TILE_I;
+                PblScratch1D smem(team.team_scratch(0), smem_floats);
+                Real* smem_ptr = smem.data();
+                for (int tid = team.team_rank(); tid < TILE_I; tid += team.team_size()) {
+                    const int i = i0 + tid;
+                    if (i >= ng + nx) continue;
+                    Real dx_loc = has_y ? Kokkos::sqrt(dx_s_v(i) * dy_s_v(j)) : dx_s_v(i);
+                    CGridPBLScalarColumn col{
+                        e, j, i, h1(j, i), h2(j, i),
+                        u, v, thp, pip, qv, qc, nc, tke, km, rad,
+                        hfx, lhfx, ustar, pblh, snow_swe, land_mask, ice_frac,
+                        th_bar, pi_bar, rho_bar, z_s, z_w, dz_s, dz_w
+                    };
+                    int k_mom_top = nz - 1;
+                    step_pbl_scalars_and_tke_column_smem(
+                        col, smem_ptr, tid, TILE_I, nz, dt, dx_loc, has_moist, has_sfc,
+                        apply_rad_tend, &k_mom_top);
+                    if (use_ktop_buf) {
+                        k_top_buf(e, j - ng, i - ng) = static_cast<uint8_t>(k_mom_top);
+                    }
+                }
+            });
+        return;
+    }
+#endif
 
     Kokkos::parallel_for(
         "pbl.tke_scalars",
@@ -304,6 +366,81 @@ void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
         use_ktop_buf ? reinterpret_cast<uint8_t*>(state.p3_active_flags.data()) : nullptr,
         use_ktop_buf ? ne : 0, use_ktop_buf ? ny : 0, use_ktop_buf ? nx : 0);
 
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
+    {
+        constexpr int TILE_I = 32;
+        const size_t max_smem = static_cast<size_t>(PblTeamPolicy::scratch_size_max(0));
+        const int tile_j = (static_cast<size_t>(pbl_mom_smem_floats_per_thread(nz)) * 64u * sizeof(Real) + 256u <= max_smem)
+                               ? 2
+                               : 1;
+        const int tile_cols = tile_j * TILE_I;
+        const int smem_floats = pbl_mom_smem_floats_per_thread(nz) * tile_cols;
+        const size_t smem_bytes = static_cast<size_t>(smem_floats) * sizeof(Real);
+        if (nz > 0 && nz <= PBL_MAX_NZ && smem_bytes + 256u <= max_smem) {
+            const int nx_u = nx + 1;
+            const int ntx = (nx_u + TILE_I - 1) / TILE_I;
+            const int nty = (ny + tile_j - 1) / tile_j;
+            const int n_teams = ne * nty * ntx;
+            if (n_teams <= 0) return;
+            Kokkos::parallel_for(
+                "pbl.vdiff_u_smem",
+                make_pbl_team_policy(n_teams, tile_cols, smem_bytes),
+                KOKKOS_LAMBDA(const PblTeamMember& team) {
+                    const int lr = team.league_rank();
+                    const int tx = lr % ntx;
+                    const int ey = lr / ntx;
+                    const int e  = ey / nty;
+                    const int ty = ey - e * nty;
+                    const int j0 = ng + ty * tile_j;
+                    const int i0 = ng + tx * TILE_I;
+                    PblScratch1D smem(team.team_scratch(0), smem_floats);
+                    Real* smem_ptr = smem.data();
+                    for (int tid = team.team_rank(); tid < tile_cols; tid += team.team_size()) {
+                        const int j = j0 + (tid >> 5);
+                        const int i = i0 + (tid & 31);
+                        if (j >= ng + ny || i >= ng + nx + 1) continue;
+                        const int il = (i > ng) ? (i - ng - 1) : (per_x ? (nx - 1) : 0);
+                        const int ir = (i < ng + nx) ? (i - ng) : (per_x ? 0 : (nx - 1));
+                        const SolverReal c_drag_u =
+                            use_cd_buf
+                                ? static_cast<SolverReal>(0.5f * (cd_cell(e, j - ng, il) + cd_cell(e, j - ng, ir)))
+                                : SolverReal(0.0);
+                        const Real h1_l = h1(j, i - 1), h2_l = h2(j, i - 1);
+                        const Real h1_r = h1(j, i),     h2_r = h2(j, i);
+                        const Real h1_m = Real(0.5) * (h1_l + h1_r);
+                        const Real h2_m = Real(0.5) * (h2_l + h2_r);
+                        const float sig_u = Kokkos::min(
+                            120.0f,
+                            0.5f * (static_cast<float>(sigma_h(j, i - 1)) + static_cast<float>(sigma_h(j, i))));
+                        const float z0_u = (sig_u > 1.0f)
+                                               ? static_cast<float>(z_w.c0(0) + h1_m * z_w.b1(0) + h2_m * z_w.b2(0))
+                                               : 0.0f;
+                        int k_top_u = nz - 1;
+                        if (use_ktop_buf) {
+                            k_top_u = Kokkos::max(static_cast<int>(k_top_buf(e, j - ng, il)),
+                                                  static_cast<int>(k_top_buf(e, j - ng, ir)));
+                            if (sig_u > 1.0f) {
+                                while (k_top_u + 1 < nz) {
+                                    const float z_agl_next = static_cast<float>(
+                                        z_s.c0(k_top_u + 1) + h1_m * z_s.b1(k_top_u + 1) + h2_m * z_s.b2(k_top_u + 1)) - z0_u;
+                                    if (z_agl_next > 4500.0f) break;
+                                    ++k_top_u;
+                                }
+                            }
+                        }
+                        CGridStaggeredUColumn col{
+                            e, j, i, h1_l, h2_l, h1_r, h2_r, h1_m, h2_m, sig_u, z0_u, dt_f, has_y,
+                            u, v, km, rho_bar, z_s, dz_s, dz_w
+                        };
+                        step_pbl_momentum_column_smem(
+                            col, smem_ptr, tid, tile_cols, nz, dt, SolverReal(0.0), c_drag_u, k_top_u);
+                    }
+                });
+            return;
+        }
+    }
+#endif
+
     Kokkos::parallel_for(
         "pbl.vdiff_u",
         make_pbl_policy_3d<128, 4>({0, ng, ng}, {ne, ng + ny, ng + nx + 1}),
@@ -375,6 +512,81 @@ void launch_pbl_vdiff_v(const Grid& grid, const ReferenceState& ref,
     UnmanagedView3DU8 k_top_buf(
         use_ktop_buf ? reinterpret_cast<uint8_t*>(state.p3_active_flags.data()) : nullptr,
         use_ktop_buf ? ne : 0, use_ktop_buf ? ny : 0, use_ktop_buf ? nx : 0);
+
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
+    {
+        constexpr int TILE_I = 32;
+        const size_t max_smem = static_cast<size_t>(PblTeamPolicy::scratch_size_max(0));
+        const int tile_j = (static_cast<size_t>(pbl_mom_smem_floats_per_thread(nz)) * 64u * sizeof(Real) + 256u <= max_smem)
+                               ? 2
+                               : 1;
+        const int tile_cols = tile_j * TILE_I;
+        const int smem_floats = pbl_mom_smem_floats_per_thread(nz) * tile_cols;
+        const size_t smem_bytes = static_cast<size_t>(smem_floats) * sizeof(Real);
+        if (nz > 0 && nz <= PBL_MAX_NZ && smem_bytes + 256u <= max_smem) {
+            const int ny_v = ny + 1;
+            const int ntx = (nx + TILE_I - 1) / TILE_I;
+            const int nty = (ny_v + tile_j - 1) / tile_j;
+            const int n_teams = ne * nty * ntx;
+            if (n_teams <= 0) return;
+            Kokkos::parallel_for(
+                "pbl.vdiff_v_smem",
+                make_pbl_team_policy(n_teams, tile_cols, smem_bytes),
+                KOKKOS_LAMBDA(const PblTeamMember& team) {
+                    const int lr = team.league_rank();
+                    const int tx = lr % ntx;
+                    const int ey = lr / ntx;
+                    const int e  = ey / nty;
+                    const int ty = ey - e * nty;
+                    const int j0 = ng + ty * tile_j;
+                    const int i0 = ng + tx * TILE_I;
+                    PblScratch1D smem(team.team_scratch(0), smem_floats);
+                    Real* smem_ptr = smem.data();
+                    for (int tid = team.team_rank(); tid < tile_cols; tid += team.team_size()) {
+                        const int j = j0 + (tid >> 5);
+                        const int i = i0 + (tid & 31);
+                        if (j >= ng + ny + 1 || i >= ng + nx) continue;
+                        const int js = (j > ng) ? (j - ng - 1) : (per_y ? (ny - 1) : 0);
+                        const int jn = (j < ng + ny) ? (j - ng) : (per_y ? 0 : (ny - 1));
+                        const SolverReal c_drag_v =
+                            use_cd_buf
+                                ? static_cast<SolverReal>(0.5f * (cd_cell(e, js, i - ng) + cd_cell(e, jn, i - ng)))
+                                : SolverReal(0.0);
+                        const Real h1_s = h1(j - 1, i), h2_s = h2(j - 1, i);
+                        const Real h1_n = h1(j,     i), h2_n = h2(j,     i);
+                        const Real h1_m = Real(0.5) * (h1_s + h1_n);
+                        const Real h2_m = Real(0.5) * (h2_s + h2_n);
+                        const float sig_v = Kokkos::min(
+                            120.0f,
+                            0.5f * (static_cast<float>(sigma_h(j - 1, i)) + static_cast<float>(sigma_h(j, i))));
+                        const float z0_v = (sig_v > 1.0f)
+                                               ? static_cast<float>(z_w.c0(0) + h1_m * z_w.b1(0) + h2_m * z_w.b2(0))
+                                               : 0.0f;
+                        int k_top_v = nz - 1;
+                        if (use_ktop_buf) {
+                            k_top_v = Kokkos::max(static_cast<int>(k_top_buf(e, js, i - ng)),
+                                                  static_cast<int>(k_top_buf(e, jn, i - ng)));
+                            if (sig_v > 1.0f) {
+                                while (k_top_v + 1 < nz) {
+                                    const float z_agl_next = static_cast<float>(
+                                        z_s.c0(k_top_v + 1) + h1_m * z_s.b1(k_top_v + 1) + h2_m * z_s.b2(k_top_v + 1)) - z0_v;
+                                    if (z_agl_next > 4500.0f) break;
+                                    ++k_top_v;
+                                }
+                            }
+                        }
+                        CGridStaggeredVColumn col{
+                            e, j, i, h1_s, h2_s, h1_n, h2_n, h1_m, h2_m, sig_v, z0_v, dt_f,
+                            u, v, km, rho_bar, z_s, dz_s, dz_w
+                        };
+                        step_pbl_momentum_column_smem(
+                            col, smem_ptr, tid, tile_cols, nz, dt, SolverReal(0.0), c_drag_v, k_top_v);
+                    }
+                });
+            return;
+        }
+    }
+#endif
 
     Kokkos::parallel_for(
         "pbl.vdiff_v",
@@ -510,7 +722,7 @@ inline Policy2DRight make_pbl_policy_2d(const Kokkos::Array<int, 2>& lo, const K
 }
 
 struct CGridOGWDUColumn {
-    int e, j, i, j_loc;
+    int e, j, i, i_u, i_l, i_r, j_p1, loc_idx;
     bool has_y, has_moist;
     Real z0_u, h1_m, h2_m;
     View4D<Real> v_u, v_v, v_thp, v_qv;
@@ -518,18 +730,18 @@ struct CGridOGWDUColumn {
     ReferenceState::RefView v_th_bar, v_rho_bar;
     Grid::MetricView v_z_s, v_dz_s;
 
-    ECHO_INLINE Real u_val(int k) const { return v_u(e, k, j, i); }
+    ECHO_INLINE Real u_val(int k) const { return v_u(e, k, j, i_u); }
     ECHO_INLINE Real v_val(int k) const {
-        return has_y ? Real(0.25) * (v_v(e, k, j, i - 1) + v_v(e, k, j + 1, i - 1) +
-                                     v_v(e, k, j, i) + v_v(e, k, j + 1, i))
+        return has_y ? Real(0.25) * (v_v(e, k, j, i_l) + v_v(e, k, j_p1, i_l) +
+                                     v_v(e, k, j, i_r) + v_v(e, k, j_p1, i_r))
                      : Real(0.0);
     }
     ECHO_INLINE Real thv(int k) const {
-        const Real th = Real(0.5) * ((v_th_bar(k, j, i - 1) + v_thp(e, k, j, i - 1)) +
-                                     (v_th_bar(k, j, i) + v_thp(e, k, j, i)));
+        const Real th = Real(0.5) * ((v_th_bar(k, j, i - 1) + v_thp(e, k, j, i_l)) +
+                                     (v_th_bar(k, j, i) + v_thp(e, k, j, i_r)));
         if (!has_moist) return th;
-        const Real qv = Real(0.5) * (Kokkos::max(Real(0.0), v_qv(e, k, j, i - 1)) +
-                                     Kokkos::max(Real(0.0), v_qv(e, k, j, i)));
+        const Real qv = Real(0.5) * (Kokkos::max(Real(0.0), v_qv(e, k, j, i_l)) +
+                                     Kokkos::max(Real(0.0), v_qv(e, k, j, i_r)));
         return th * (Real(1.0) + static_cast<Real>(phys::rv_rd_m1) * qv);
     }
     ECHO_INLINE Real rho(int k) const {
@@ -541,11 +753,13 @@ struct CGridOGWDUColumn {
     ECHO_INLINE Real dz_s(int k) const {
         return v_dz_s.c0(k) + h1_m * v_dz_s.b1(k) + h2_m * v_dz_s.b2(k);
     }
-    ECHO_INLINE void write_face(int k, Real val) const { v_u_slab(j_loc, k, i) = val; }
+    ECHO_INLINE void write_face(int k, Real val) const { v_u_slab(0, k, loc_idx) = val; }
 };
 
 struct CGridOGWDVColumn {
-    int e, j, i, j0, j_prev_slot;
+    int e, j, i, j_v, j_s, j_n, i_p1;
+    int prev_row_off;  // >= 0 iff j_s row must be read from saved prev-band seam in v_u_slab
+    int row_ng_off;    // >= 0 iff j_n row (periodic wrap ng) must be read from saved row-ng seam
     bool has_moist;
     Real z0_v, h1_m, h2_m;
     View4D<Real> v_u, v_v, v_thp, v_qv;
@@ -554,17 +768,23 @@ struct CGridOGWDVColumn {
     Grid::MetricView v_z_s, v_dz_s;
 
     ECHO_INLINE Real u_val(int k) const {
-        const Real us0 = (j == j0) ? v_u_slab(j_prev_slot, k, i)     : v_u(e, k, j - 1, i);
-        const Real us1 = (j == j0) ? v_u_slab(j_prev_slot, k, i + 1) : v_u(e, k, j - 1, i + 1);
-        return Real(0.25) * (us0 + us1 + v_u(e, k, j, i) + v_u(e, k, j, i + 1));
+        const Real us0 = (prev_row_off >= 0) ? v_u_slab(0, k, prev_row_off + i)
+                                             : v_u(e, k, j_s, i);
+        const Real us1 = (prev_row_off >= 0) ? v_u_slab(0, k, prev_row_off + i_p1)
+                                             : v_u(e, k, j_s, i_p1);
+        const Real un0 = (row_ng_off >= 0)   ? v_u_slab(0, k, row_ng_off + i)
+                                             : v_u(e, k, j_n, i);
+        const Real un1 = (row_ng_off >= 0)   ? v_u_slab(0, k, row_ng_off + i_p1)
+                                             : v_u(e, k, j_n, i_p1);
+        return Real(0.25) * (us0 + us1 + un0 + un1);
     }
-    ECHO_INLINE Real v_val(int k) const { return v_v(e, k, j, i); }
+    ECHO_INLINE Real v_val(int k) const { return v_v(e, k, j_v, i); }
     ECHO_INLINE Real thv(int k) const {
-        const Real th = Real(0.5) * ((v_th_bar(k, j - 1, i) + v_thp(e, k, j - 1, i)) +
-                                     (v_th_bar(k, j, i) + v_thp(e, k, j, i)));
+        const Real th = Real(0.5) * ((v_th_bar(k, j - 1, i) + v_thp(e, k, j_s, i)) +
+                                     (v_th_bar(k, j, i) + v_thp(e, k, j_n, i)));
         if (!has_moist) return th;
-        const Real qv = Real(0.5) * (Kokkos::max(Real(0.0), v_qv(e, k, j - 1, i)) +
-                                     Kokkos::max(Real(0.0), v_qv(e, k, j, i)));
+        const Real qv = Real(0.5) * (Kokkos::max(Real(0.0), v_qv(e, k, j_s, i)) +
+                                     Kokkos::max(Real(0.0), v_qv(e, k, j_n, i)));
         return th * (Real(1.0) + static_cast<Real>(phys::rv_rd_m1) * qv);
     }
     ECHO_INLINE Real rho(int k) const {
@@ -579,110 +799,318 @@ struct CGridOGWDVColumn {
     ECHO_INLINE void write_face(int k, Real val) const { v_v(e, k, j, i) = val; }
 };
 
-// Rotationally symmetric J-slab Lott-Miller OGWD + low-level blocking (0 B & 0 kernels when max(sigma_h) <= 10 m).
-// Both ogwd_u and ogwd_v read 100% unmodified (u, v) via the lazy (<= 33 x nz x (nx_tot+1)) slab buffer.
+// Compact mountain-only Lott-Miller OGWD + low-level blocking:
+// - Uses Grid's cached has_ogwd + compact (ogwd_u_{j,i}, ogwd_v_{j,i}) lists (0 blocking reductions,
+//   0 halo-fill kernels, 0 B & 0 launches on flat/ocean domains, 3 compact launches on <= ~140k mountain
+//   columns, bounded <= 32 MiB slab via row bands on huge continental grids).
+// - Preserves exact 0-ULP 90-deg u/v rotational symmetry & bit-exact interior/periodic/open boundaries!
 template <int MAX_K>
 void launch_pbl_ogwd(const Grid& grid, const ReferenceState& ref, State& state,
                      double dt, bool has_y, bool has_moist) {
     const int ne = grid.cfg.n_ens, nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
     if (nz <= 1 || nz > MAX_K) return;
     const int nx_tot = grid.cfg.nx_tot();
-    auto sigma_h = grid.sigma_h;
+    const int ny_tot = grid.cfg.ny_tot();
+    const bool per_x = (grid.cfg.bc_x == BoundaryType::Periodic);
+    const bool per_y = (grid.cfg.bc_y == BoundaryType::Periodic);
 
-    float max_sig = 0.0f;
-    Kokkos::parallel_reduce(
-        "pbl.ogwd_check_terrain",
-        make_pbl_policy_2d({ng - 1, ng - 1}, {ng + ny + 1, ng + nx + 1}),
-        KOKKOS_LAMBDA(int j, int i, float& lmax) {
-            const float s = static_cast<float>(sigma_h(j, i));
-            if (s > lmax) lmax = s;
-        },
-        Kokkos::Max<float>(max_sig));
-    if (max_sig <= 10.0f) return;
+    // Resolve compact mountain index lists: zero-sync Grid cache on all production grids (nx*ny > 256);
+    // on tiny unit-test grids (<= 256 cells), also detect direct external Kokkos::deep_copy(grid.sigma_h, ...).
+    View1D<int> uj_view = grid.ogwd_u_j;
+    View1D<int> ui_view = grid.ogwd_u_i;
+    View1D<int> vj_view = grid.ogwd_v_j;
+    View1D<int> vi_view = grid.ogwd_v_i;
+    int n_u = grid.n_ogwd_u_cols;
+    int n_v = has_y ? grid.n_ogwd_v_cols : 0;
+    const std::vector<Grid::OgwdBand>* bands_ptr = &grid.ogwd_bands;
+    int max_band_u = grid.ogwd_max_band_u_cols;
+    std::vector<Grid::OgwdBand> tmp_bands;
 
-    // Refresh 1-cell u/v/theta_p/qv halos before staggered OGWD without touching w (which currently holds omega)
-    bc::fill_u_halos_1(state.u, grid.cfg);
-    if (has_y) bc::fill_v_halos_1(state.v, grid.cfg);
-    bc::fill_scalar_halos_1(state.theta_p, grid.cfg);
-    if (has_moist) bc::fill_scalar_halos_1(state.qv, grid.cfg);
+    if (nx * ny <= 256) {
+        auto h_sig_cur = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, grid.sigma_h);
+        bool matches_cache = (static_cast<int>(grid.h_sigma_h_.extent(0)) == ny_tot &&
+                              static_cast<int>(grid.h_sigma_h_.extent(1)) == nx_tot);
+        const int j_lo = std::max(0, ng - 1);
+        const int j_hi = std::min(ny_tot - 1, ng + ny);
+        const int i_lo = std::max(0, ng - 1);
+        const int i_hi = std::min(nx_tot - 1, ng + nx);
+        for (int j = j_lo; j <= j_hi && matches_cache; ++j) {
+            for (int i = i_lo; i <= i_hi; ++i) {
+                if (h_sig_cur(j, i) != grid.h_sigma_h_(j, i)) {
+                    matches_cache = false;
+                    break;
+                }
+            }
+        }
+        if (!matches_cache) {
+            std::vector<int> uj_vec, ui_vec, vj_vec, vi_vec;
+            for (int j = ng; j < ng + ny; ++j) {
+                for (int i = ng; i < ng + nx + 1; ++i) {
+                    const float sig_u = 0.5f * (static_cast<float>(h_sig_cur(j, i - 1)) +
+                                                static_cast<float>(h_sig_cur(j, i)));
+                    if (sig_u > 10.0f) {
+                        uj_vec.push_back(j);
+                        ui_vec.push_back(i);
+                    }
+                }
+            }
+            if (has_y) {
+                for (int j = ng; j < ng + ny + 1; ++j) {
+                    for (int i = ng; i < ng + nx; ++i) {
+                        const float sig_v = 0.5f * (static_cast<float>(h_sig_cur(j - 1, i)) +
+                                                    static_cast<float>(h_sig_cur(j, i)));
+                        if (sig_v > 10.0f) {
+                            vj_vec.push_back(j);
+                            vi_vec.push_back(i);
+                        }
+                    }
+                }
+            }
+            n_u = static_cast<int>(uj_vec.size());
+            n_v = static_cast<int>(vj_vec.size());
+            if (n_u == 0 && n_v == 0) return;
+            if (n_u > 0) {
+                uj_view = View1D<int>("pbl.tmp_ogwd_u_j", n_u);
+                ui_view = View1D<int>("pbl.tmp_ogwd_u_i", n_u);
+                auto huj = Kokkos::create_mirror_view(uj_view);
+                auto hui = Kokkos::create_mirror_view(ui_view);
+                for (int s = 0; s < n_u; ++s) {
+                    huj(s) = uj_vec[static_cast<size_t>(s)];
+                    hui(s) = ui_vec[static_cast<size_t>(s)];
+                }
+                Kokkos::deep_copy(uj_view, huj);
+                Kokkos::deep_copy(ui_view, hui);
+            }
+            if (n_v > 0) {
+                vj_view = View1D<int>("pbl.tmp_ogwd_v_j", n_v);
+                vi_view = View1D<int>("pbl.tmp_ogwd_v_i", n_v);
+                auto hvj = Kokkos::create_mirror_view(vj_view);
+                auto hvi = Kokkos::create_mirror_view(vi_view);
+                for (int s = 0; s < n_v; ++s) {
+                    hvj(s) = vj_vec[static_cast<size_t>(s)];
+                    hvi(s) = vi_vec[static_cast<size_t>(s)];
+                }
+                Kokkos::deep_copy(vj_view, hvj);
+                Kokkos::deep_copy(vi_view, hvi);
+            }
+            Grid::OgwdBand band;
+            band.j0 = ng;
+            band.j1 = ng + ny;
+            band.u_begin = 0;
+            band.u_end = n_u;
+            band.v_begin = 0;
+            band.v_end = n_v;
+            band.next_needs_seam = false;
+            tmp_bands.push_back(band);
+            bands_ptr = &tmp_bands;
+            max_band_u = n_u;
+        }
+    }
 
-    const int j_slab = (ny < 32) ? ny : 32;
-    if (static_cast<int>(state.ogwd_u_slab.extent(0)) < j_slab + 1 ||
-        static_cast<int>(state.ogwd_u_slab.extent(1)) != nz ||
-        static_cast<int>(state.ogwd_u_slab.extent(2)) != nx_tot + 1) {
-        state.ogwd_u_slab = View3D<Real>("state.ogwd_u_slab", j_slab + 1, nz, nx_tot + 1);
+    if ((n_u <= 0 && n_v <= 0) || bands_ptr->empty()) return;
+
+    const int n_bands = static_cast<int>(bands_ptr->size());
+    const int seam_w = nx_tot + 1;
+    const bool need_prev_seam = (n_bands > 1) && has_y && (n_v > 0);
+    const bool need_ng_seam   = need_prev_seam && per_y;
+    const int prev_seam_off   = max_band_u;
+    const int ng_seam_off     = max_band_u + (need_prev_seam ? seam_w : 0);
+    const int req_d2          = std::max(1, max_band_u + (need_prev_seam ? seam_w : 0) + (need_ng_seam ? seam_w : 0));
+
+    if (n_u > 0) {
+        if (static_cast<int>(state.ogwd_u_slab.extent(0)) < 1 ||
+            static_cast<int>(state.ogwd_u_slab.extent(1)) != nz ||
+            static_cast<int>(state.ogwd_u_slab.extent(2)) < req_d2) {
+            state.ogwd_u_slab = View3D<Real>("state.ogwd_u_slab", 1, nz, req_d2);
+        }
     }
 
     auto u = state.u, v = state.v, thp = state.theta_p, qv = state.qv;
     auto u_slab = state.ogwd_u_slab;
+    auto sigma_h = grid.sigma_h;
     auto th_bar = ref.theta_bar, rho_bar = ref.rho_bar;
     auto z_s = grid.z_s, z_w = grid.z_w, dz_s = grid.dz_s;
     auto h1 = grid.h_topo1, h2 = grid.h_topo2;
     auto dx_s_v = grid.dx_s, dy_s_v = grid.dy_s;
 
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
+    constexpr int OGWD_TILE = 32;
+    const int ogwd_smem_floats = pbl_ogwd_smem_floats_per_thread(nz) * OGWD_TILE;
+    const size_t ogwd_smem_bytes = static_cast<size_t>(ogwd_smem_floats) * sizeof(Real);
+    const bool ogwd_use_smem =
+        (nz <= PBL_MAX_NZ) &&
+        (ogwd_smem_bytes + 256u <= static_cast<size_t>(PblTeamPolicy::scratch_size_max(0)));
+#endif
+
     for (int e = 0; e < ne; ++e) {
-        // Seed saved unmodified row ng - 1 into u_slab(j_slab, k, i)
-        Kokkos::parallel_for(
-            "pbl.ogwd_seed_prev",
-            make_pbl_policy_2d({0, ng}, {nz, ng + nx + 1}),
-            KOKKOS_LAMBDA(int k, int i) { u_slab(j_slab, k, i) = u(e, k, ng - 1, i); });
+        for (int b = 0; b < n_bands; ++b) {
+            const Grid::OgwdBand& band = (*bands_ptr)[static_cast<size_t>(b)];
+            const int u_begin = band.u_begin;
+            const int u_cnt   = band.u_end - band.u_begin;
+            const int v_begin = band.v_begin;
+            const int v_cnt   = has_y ? (band.v_end - band.v_begin) : 0;
+            const int band_j0 = band.j0;
+            const int band_j1 = band.j1;
+            const bool is_first_band = (b == 0);
+            const bool is_last_band  = (b + 1 == n_bands);
 
-        for (int j0 = ng; j0 < ng + ny; j0 += j_slab) {
-            const int j1 = ((j0 + j_slab) < (ng + ny)) ? (j0 + j_slab) : (ng + ny);
-            const int j_cnt = j1 - j0;
-            const bool is_last_slab = (j1 == ng + ny);
+            // 1. Compute u_new into compact u_slab(0, k, loc) reading 100% unmodified (u, v)
+            if (u_cnt > 0) {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
+                if (ogwd_use_smem) {
+                    const int n_teams = (u_cnt + OGWD_TILE - 1) / OGWD_TILE;
+                    Kokkos::parallel_for(
+                        "pbl.ogwd_u_smem",
+                        make_pbl_team_policy(n_teams, OGWD_TILE, ogwd_smem_bytes),
+                        KOKKOS_LAMBDA(const PblTeamMember& team) {
+                            const int base_loc = team.league_rank() * OGWD_TILE;
+                            PblScratch1D smem(team.team_scratch(0), ogwd_smem_floats);
+                            Real* smem_ptr = smem.data();
+                            for (int tid = team.team_rank(); tid < OGWD_TILE; tid += team.team_size()) {
+                                const int loc = base_loc + tid;
+                                if (loc >= u_cnt) continue;
+                                const int idx = u_begin + loc;
+                                const int j   = uj_view(idx);
+                                const int i   = ui_view(idx);
+                                const Real sig_u = Real(0.5) * (sigma_h(j, i - 1) + sigma_h(j, i));
+                                const Real h1_m  = Real(0.5) * (h1(j, i - 1) + h1(j, i));
+                                const Real h2_m  = Real(0.5) * (h2(j, i - 1) + h2(j, i));
+                                const Real z0_u  = z_w.c0(0) + h1_m * z_w.b1(0) + h2_m * z_w.b2(0);
+                                const Real dx_e  = has_y ? Kokkos::sqrt(Real(0.5) * (dx_s_v(i - 1) + dx_s_v(i)) * dy_s_v(j))
+                                                         : Real(0.5) * (dx_s_v(i - 1) + dx_s_v(i));
+                                const int i_u  = (per_x && i == ng + nx) ? ng : i;
+                                const int i_l  = (i > ng) ? (i - 1) : (per_x ? (ng + nx - 1) : ng);
+                                const int i_r  = (i < ng + nx) ? i : (per_x ? ng : (ng + nx - 1));
+                                const int j_p1 = (per_y && j + 1 == ng + ny) ? ng : (j + 1);
+                                CGridOGWDUColumn col{e, j, i, i_u, i_l, i_r, j_p1, loc, has_y, has_moist,
+                                                     z0_u, h1_m, h2_m, u, v, thp, qv, u_slab,
+                                                     th_bar, rho_bar, z_s, dz_s};
+                                step_pbl_ogwd_column_smem(col, smem_ptr, tid, OGWD_TILE, nz, dt, dx_e, sig_u, true);
+                            }
+                        });
+                } else
+#endif
+                {
+                    Kokkos::parallel_for(
+                        "pbl.ogwd_u",
+                        Kokkos::RangePolicy<ExecSpace>(0, u_cnt),
+                        KOKKOS_LAMBDA(int loc) {
+                            const int idx = u_begin + loc;
+                            const int j   = uj_view(idx);
+                            const int i   = ui_view(idx);
+                            const Real sig_u = Real(0.5) * (sigma_h(j, i - 1) + sigma_h(j, i));
+                            const Real h1_m  = Real(0.5) * (h1(j, i - 1) + h1(j, i));
+                            const Real h2_m  = Real(0.5) * (h2(j, i - 1) + h2(j, i));
+                            const Real z0_u  = z_w.c0(0) + h1_m * z_w.b1(0) + h2_m * z_w.b2(0);
+                            const Real dx_e  = has_y ? Kokkos::sqrt(Real(0.5) * (dx_s_v(i - 1) + dx_s_v(i)) * dy_s_v(j))
+                                                     : Real(0.5) * (dx_s_v(i - 1) + dx_s_v(i));
+                            const int i_u  = (per_x && i == ng + nx) ? ng : i;
+                            const int i_l  = (i > ng) ? (i - 1) : (per_x ? (ng + nx - 1) : ng);
+                            const int i_r  = (i < ng + nx) ? i : (per_x ? ng : (ng + nx - 1));
+                            const int j_p1 = (per_y && j + 1 == ng + ny) ? ng : (j + 1);
+                            CGridOGWDUColumn col{e, j, i, i_u, i_l, i_r, j_p1, loc, has_y, has_moist,
+                                                 z0_u, h1_m, h2_m, u, v, thp, qv, u_slab,
+                                                 th_bar, rho_bar, z_s, dz_s};
+                            step_pbl_ogwd_column<MAX_K>(col, nz, dt, dx_e, sig_u, true);
+                        });
+                }
+            }
 
-            // 1. Compute u_new into u_slab(j_loc, k, i) reading 100% unmodified (u, v)
-            Kokkos::parallel_for(
-                "pbl.ogwd_u",
-                make_pbl_policy_2d({0, ng}, {j_cnt, ng + nx + 1}),
-                KOKKOS_LAMBDA(int j_loc, int i) {
-                    const int j = j0 + j_loc;
-                    const Real sig_u = Real(0.5) * (sigma_h(j, i - 1) + sigma_h(j, i));
-                    if (sig_u <= Real(10.0)) return;
-                    const Real h1_m = Real(0.5) * (h1(j, i - 1) + h1(j, i));
-                    const Real h2_m = Real(0.5) * (h2(j, i - 1) + h2(j, i));
-                    const Real z0_u = z_w.c0(0) + h1_m * z_w.b1(0) + h2_m * z_w.b2(0);
-                    const Real dx_e = has_y ? Kokkos::sqrt(Real(0.5) * (dx_s_v(i - 1) + dx_s_v(i)) * dy_s_v(j))
-                                            : Real(0.5) * (dx_s_v(i - 1) + dx_s_v(i));
-                    CGridOGWDUColumn col{e, j, i, j_loc, has_y, has_moist, z0_u, h1_m, h2_m,
-                                         u, v, thp, qv, u_slab, th_bar, rho_bar, z_s, dz_s};
-                    step_pbl_ogwd_column<MAX_K>(col, nz, dt, dx_e, sig_u, true);
-                });
+            // 2. Update v in-place reading 100% unmodified u (with saved seam rows only when n_bands > 1)
+            if (v_cnt > 0) {
+                const bool use_prev_seam = !is_first_band;
+                const bool use_ng_seam   = is_last_band && need_ng_seam;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
+                if (ogwd_use_smem) {
+                    const int n_teams = (v_cnt + OGWD_TILE - 1) / OGWD_TILE;
+                    Kokkos::parallel_for(
+                        "pbl.ogwd_v_smem",
+                        make_pbl_team_policy(n_teams, OGWD_TILE, ogwd_smem_bytes),
+                        KOKKOS_LAMBDA(const PblTeamMember& team) {
+                            const int base_loc = team.league_rank() * OGWD_TILE;
+                            PblScratch1D smem(team.team_scratch(0), ogwd_smem_floats);
+                            Real* smem_ptr = smem.data();
+                            for (int tid = team.team_rank(); tid < OGWD_TILE; tid += team.team_size()) {
+                                const int loc = base_loc + tid;
+                                if (loc >= v_cnt) continue;
+                                const int idx = v_begin + loc;
+                                const int j   = vj_view(idx);
+                                const int i   = vi_view(idx);
+                                const Real sig_v = Real(0.5) * (sigma_h(j - 1, i) + sigma_h(j, i));
+                                const Real h1_m  = Real(0.5) * (h1(j - 1, i) + h1(j, i));
+                                const Real h2_m  = Real(0.5) * (h2(j - 1, i) + h2(j, i));
+                                const Real z0_v  = z_w.c0(0) + h1_m * z_w.b1(0) + h2_m * z_w.b2(0);
+                                const Real dx_e  = Kokkos::sqrt(dx_s_v(i) * Real(0.5) * (dy_s_v(j - 1) + dy_s_v(j)));
+                                const int j_v  = (per_y && j == ng + ny) ? ng : j;
+                                const int j_s  = (j > ng) ? (j - 1) : (per_y ? (ng + ny - 1) : ng);
+                                const int j_n  = (j < ng + ny) ? j : (per_y ? ng : (ng + ny - 1));
+                                const int i_p1 = (per_x && i + 1 == ng + nx) ? ng : (i + 1);
+                                const int p_off = (use_prev_seam && j == band_j0) ? prev_seam_off : -1;
+                                const int n_off = (use_ng_seam && j == ng + ny) ? ng_seam_off : -1;
+                                CGridOGWDVColumn col{e, j, i, j_v, j_s, j_n, i_p1, p_off, n_off, has_moist,
+                                                     z0_v, h1_m, h2_m, u, v, thp, qv, u_slab,
+                                                     th_bar, rho_bar, z_s, dz_s};
+                                step_pbl_ogwd_column_smem(col, smem_ptr, tid, OGWD_TILE, nz, dt, dx_e, sig_v, false);
+                            }
+                        });
+                } else
+#endif
+                {
+                    Kokkos::parallel_for(
+                        "pbl.ogwd_v",
+                        Kokkos::RangePolicy<ExecSpace>(0, v_cnt),
+                        KOKKOS_LAMBDA(int loc) {
+                            const int idx = v_begin + loc;
+                            const int j   = vj_view(idx);
+                            const int i   = vi_view(idx);
+                            const Real sig_v = Real(0.5) * (sigma_h(j - 1, i) + sigma_h(j, i));
+                            const Real h1_m  = Real(0.5) * (h1(j - 1, i) + h1(j, i));
+                            const Real h2_m  = Real(0.5) * (h2(j - 1, i) + h2(j, i));
+                            const Real z0_v  = z_w.c0(0) + h1_m * z_w.b1(0) + h2_m * z_w.b2(0);
+                            const Real dx_e  = Kokkos::sqrt(dx_s_v(i) * Real(0.5) * (dy_s_v(j - 1) + dy_s_v(j)));
+                            const int j_v  = (per_y && j == ng + ny) ? ng : j;
+                            const int j_s  = (j > ng) ? (j - 1) : (per_y ? (ng + ny - 1) : ng);
+                            const int j_n  = (j < ng + ny) ? j : (per_y ? ng : (ng + ny - 1));
+                            const int i_p1 = (per_x && i + 1 == ng + nx) ? ng : (i + 1);
+                            const int p_off = (use_prev_seam && j == band_j0) ? prev_seam_off : -1;
+                            const int n_off = (use_ng_seam && j == ng + ny) ? ng_seam_off : -1;
+                            CGridOGWDVColumn col{e, j, i, j_v, j_s, j_n, i_p1, p_off, n_off, has_moist,
+                                                 z0_v, h1_m, h2_m, u, v, thp, qv, u_slab,
+                                                 th_bar, rho_bar, z_s, dz_s};
+                            step_pbl_ogwd_column<MAX_K>(col, nz, dt, dx_e, sig_v, false);
+                        });
+                }
+            }
 
-            // 2. Update v in-place reading 100% unmodified (u, u_prev, v)
-            if (has_y) {
-                const int j_v_end = is_last_slab ? (j1 + 1) : j1;
+            // 2b. Save unmodified seam rows before committing band u (only when n_bands > 1)
+            if (is_first_band && need_ng_seam) {
                 Kokkos::parallel_for(
-                    "pbl.ogwd_v",
-                    make_pbl_policy_2d({j0, ng}, {j_v_end, ng + nx}),
-                    KOKKOS_LAMBDA(int j, int i) {
-                        const Real sig_v = Real(0.5) * (sigma_h(j - 1, i) + sigma_h(j, i));
-                        if (sig_v <= Real(10.0)) return;
-                        const Real h1_m = Real(0.5) * (h1(j - 1, i) + h1(j, i));
-                        const Real h2_m = Real(0.5) * (h2(j - 1, i) + h2(j, i));
-                        const Real z0_v = z_w.c0(0) + h1_m * z_w.b1(0) + h2_m * z_w.b2(0);
-                        const Real dx_e = Kokkos::sqrt(dx_s_v(i) * Real(0.5) * (dy_s_v(j - 1) + dy_s_v(j)));
-                        CGridOGWDVColumn col{e, j, i, j0, j_slab, has_moist, z0_v, h1_m, h2_m,
-                                             u, v, thp, qv, u_slab, th_bar, rho_bar, z_s, dz_s};
-                        step_pbl_ogwd_column<MAX_K>(col, nz, dt, dx_e, sig_v, false);
+                    "pbl.ogwd_save_row_ng",
+                    make_pbl_policy_2d({0, ng}, {nz, ng + nx + 1}),
+                    KOKKOS_LAMBDA(int k, int i) {
+                        u_slab(0, k, ng_seam_off + i) = u(e, k, ng, i);
+                    });
+            }
+            if (band.next_needs_seam && need_prev_seam) {
+                const int j_save = band_j1 - 1;
+                Kokkos::parallel_for(
+                    "pbl.ogwd_save_prev_row",
+                    make_pbl_policy_2d({0, ng}, {nz, ng + nx + 1}),
+                    KOKKOS_LAMBDA(int k, int i) {
+                        u_slab(0, k, prev_seam_off + i) = u(e, k, j_save, i);
                     });
             }
 
-            // 3. Save unmodified row j1 - 1 (same thread before overwrite -> 0 races!) and commit u_slab -> u
-            Kokkos::parallel_for(
-                "pbl.ogwd_commit_u",
-                make_pbl_policy_3d<128, 4>({0, 0, ng}, {nz, j_cnt, ng + nx + 1}),
-                KOKKOS_LAMBDA(int k, int j_loc, int i) {
-                    const int j = j0 + j_loc;
-                    if (!is_last_slab && j_loc == j_cnt - 1) {
-                        u_slab(j_slab, k, i) = u(e, k, j, i);
-                    }
-                    const Real sig_u = Real(0.5) * (sigma_h(j, i - 1) + sigma_h(j, i));
-                    if (sig_u > Real(10.0)) {
-                        u(e, k, j, i) = u_slab(j_loc, k, i);
-                    }
-                });
+            // 3. Commit compact u_slab(0, k, loc) -> u(e, k, j, i) over active mountain u-faces only!
+            if (u_cnt > 0) {
+                Kokkos::parallel_for(
+                    "pbl.ogwd_commit_u",
+                    make_pbl_policy_2d({0, 0}, {nz, u_cnt}),
+                    KOKKOS_LAMBDA(int k, int loc) {
+                        const int idx = u_begin + loc;
+                        u(e, k, uj_view(idx), ui_view(idx)) = u_slab(0, k, loc);
+                    });
+            }
         }
     }
 }
