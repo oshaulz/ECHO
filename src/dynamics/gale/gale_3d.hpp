@@ -122,6 +122,8 @@ public:
     void init_metrics_and_workspace(double dt_init);
     void rebuild_for_dt(double dt_new);
     void step_member_dynamics(State& state, int e, double dt, bool compute_res = true, double ab2_gamma = 0.0);
+    void step_member_dynamics_body(State& state, int e, double dt, bool compute_res, double ab2_gamma, bool defer_eos_repair);
+    void reset_dyn_cuda_graphs();
     void apply_smagorinsky_and_filter6(State& state, int e, double dt);
     void step_wet_compacted_p3(State& state, double dt, bool update_diag = true);
     void step_qdeim_radiation(State& state, double dt);
@@ -202,9 +204,58 @@ private:
     View1D<float>       flat_dwk_;
     bool                flat_lut_valid_ = false;
 
-    // 1-word device flag replacing blocking parallel_reduce in Step 5b (backsub_w_thp)
-    View1D<int>                      d_om_viol_;
-    Kokkos::View<int*, HostMemSpace> h_om_viol_;
+    // 8-word device flag bank eliminating mid-step blocking host syncs in Steps 1..6 (FFSL-7):
+    //   [0]=s1a_uv_viol, [1]=s1b_om_cnt, [2]=s5b_om_cnt, [3]=s6_uv_viol,
+    //   [4]=s6_eos_viol, [5]=uv_lim_cnt_x, [6]=uv_lim_cnt_y, [7]=reserved
+    View1D<int>                      d_dyn_flags_;
+    Kokkos::View<int*, HostMemSpace> h_dyn_flags_;
+
+    // FFSL-7: Alternating 2-slot CUDA Graph cache for steady-state Steps 1..6 (xy_first = false / true)
+    struct DynCudaGraphCache {
+#if defined(KOKKOS_ENABLE_CUDA)
+        struct Slot {
+            cudaGraph_t     graph        = nullptr;
+            cudaGraphExec_t exec         = nullptr;
+            bool            warmed_up    = false;
+            bool            captured     = false;
+            int             e            = -1;
+            double          dt           = -1.0;
+            double          ab2_gamma    = -1.0;
+            bool            use_diab     = false;
+            bool            use_qcm      = false;
+            bool            has_2cat     = false;
+            bool            ab2_on       = false;
+            bool            helm_warm    = false;
+            const void*     p_u          = nullptr;
+            const void*     p_v          = nullptr;
+            const void*     p_w          = nullptr;
+            const void*     p_thp        = nullptr;
+            const void*     p_pip        = nullptr;
+            const void*     p_qv         = nullptr;
+            const void*     p_tke        = nullptr;
+            const void*     p_qc         = nullptr;
+            const void*     p_qi         = nullptr;
+            const void*     p_qi2        = nullptr;
+            const void*     p_rdry       = nullptr;
+            const void*     p_diab       = nullptr;
+            void reset() {
+                if (exec)  { cudaGraphExecDestroy(exec); exec = nullptr; }
+                if (graph) { cudaGraphDestroy(graph);    graph = nullptr; }
+                captured = false;
+            }
+            ~Slot() { reset(); }
+        };
+        Slot slots[2];
+        bool disabled = false;
+        void reset() {
+            slots[0].reset();
+            slots[1].reset();
+        }
+#else
+        void reset() {}
+#endif
+    };
+    std::shared_ptr<DynCudaGraphCache> dyn_graph_cache_ = std::make_shared<DynCudaGraphCache>();
 
     // Guarded single-halo-sync tracking (skips redundant top-of-step halo fill between consecutive steps)
     bool                halos_valid_          = false;

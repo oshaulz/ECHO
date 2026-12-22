@@ -1619,7 +1619,8 @@ public:
         reset_cuda_graph_cache();
     }
 
-    int last_iters_used() const { return last_iters_used_; }
+    int  last_iters_used() const { return last_iters_used_; }
+    bool helm_warm_ready() const { return warm_valid_; }
 
     void compute_local_cheb_tiers() {
         const double dh_eff = std::min(dx, dy) / std::max(1.0, m_max);
@@ -5444,7 +5445,12 @@ public:
             if (graph_enabled && allow_graph && cuda_graph_cache_ && !cuda_graph_cache_->disabled) {
                 auto& gc = *cuda_graph_cache_;
                 cudaStream_t stream = ExecSpace().cuda_stream();
-                if (stream != nullptr) {
+                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                const bool outer_capturing =
+                    (stream != nullptr) &&
+                    (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess) &&
+                    (cap_st != cudaStreamCaptureStatusNone);
+                if (stream != nullptr && !outer_capturing) {
                     const void* dprev_ptr = snapshot_warm ? static_cast<const void*>(dphi_prev_.data()) : nullptr;
                     const bool match = gc.captured &&
                                        gc.rhs_ptr       == static_cast<const void*>(rhs.data()) &&
