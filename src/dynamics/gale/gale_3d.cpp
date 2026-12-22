@@ -4798,59 +4798,51 @@ void advect_2a_thp_phi_fused_dev(int e, int ny, int nx, int nz,
     const double dt_inv_dy = dt / dy;
 
     // Pass 1: Z(dt/2) from (rdry, thp*, phi*) -> (rho_1, q1_a, q2_a)
-    // FFSL-2: Bank-free 4-slice 32x33 FP64 SRAM ring for rdry on GPU/GPU-layout so ALL 7 views are 100% coalesced!
+    // Perf #1 (FFSL-2): Bank-free 4-slice 16x17 FP64 SRAM ring (8.5 KB, 256 threads = 1 col/thread ->
+    // 4-8 blocks/SM on SM90, 4x fewer registers, 0 spills, full 128-B coalescing on FP64 rdry & GaleLayout)!
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
     {
         using FfslScratchD3D = Kokkos::View<double***, Kokkos::LayoutRight, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-        const int ntx = (nx + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
-        const int nty = (ny + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
-        const size_t shmem_2az1_req = FfslScratchD3D::shmem_size(4, FFSL_TRANS_TILE, FFSL_TRANS_PAD);
+        constexpr int T2A    = TILE_N;
+        constexpr int T2APAD = TILE_N + 1;
+        const int ntx = (nx + T2A - 1) / T2A;
+        const int nty = (ny + T2A - 1) / T2A;
+        const size_t shmem_2az1_req = FfslScratchD3D::shmem_size(4, T2A, T2APAD);
         const size_t shmem_2az1_max = static_cast<size_t>(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
         const bool use_sram_2az1 = (shmem_2az1_req + 768u <= shmem_2az1_max);
         Kokkos::parallel_for(
             "gale3d.ffsl_2a_z1_sram",
             make_gale_trans_team_policy(nty * ntx, use_sram_2az1 ? shmem_2az1_req : 0u),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
-                constexpr int T = FFSL_TRANS_TILE;
+                constexpr int T    = TILE_N;
+                constexpr int TPAD = TILE_N + 1;
                 const int tx = team.league_rank() % ntx;
                 const int ty = team.league_rank() / ntx;
                 const int j0 = ty * T;
                 const int i0 = tx * T;
 
-                if (use_sram_2az1 && team.team_size() == 256) {
-                    FfslScratchD3D s_r(team.team_scratch(0), 4, T, FFSL_TRANS_PAD);
-                    const int tid0    = team.team_rank();
-                    const int lj_g    = tid0 & 31;
-                    const int li_base = tid0 >> 5;
-                    const int li_r    = tid0 & 31;
-                    const int lj_base = tid0 >> 5;
+                if (use_sram_2az1 && team.team_size() == T * T) {
+                    FfslScratchD3D s_r(team.team_scratch(0), 4, T, TPAD);
+                    const int tid0 = team.team_rank();
+                    // Consumer (GaleLayout, stride-1 in j) vs Producer (LayoutRight rdry, stride-1 in i)
+                    const int lj_g = tid0 & 15;
+                    const int li_g = tid0 >> 4;
+                    const int li_r = tid0 & 15;
+                    const int lj_r = tid0 >> 4;
+                    const int jg   = j0 + lj_g, ig = i0 + li_g;
+                    const int jr   = j0 + lj_r, ir = i0 + li_r;
+                    const bool ok_g = (jg < ny && ig < nx);
+                    const bool ok_r = (jr < ny && ir < nx);
 
-                    float  h1_g[4], h2_g[4];
-                    double im2_g[4];
-                    double fr_prev[4]  = {0.0, 0.0, 0.0, 0.0};
-                    double fq1_prev[4] = {0.0, 0.0, 0.0, 0.0};
-                    double fq2_prev[4] = {0.0, 0.0, 0.0, 0.0};
-                    for (int r = 0; r < 4; ++r) {
-                        const int jg = j0 + lj_g;
-                        const int ig = i0 + li_base + r * 8;
-                        if (jg < ny && ig < nx) {
-                            h1_g[r]  = dz.h1_2d(jg, ig);
-                            h2_g[r]  = dz.h2_2d(jg, ig);
-                            im2_g[r] = use_msf ? static_cast<double>(inv_m2_f(jg, ig)) : 1.0;
-                        } else {
-                            h1_g[r] = h2_g[r] = 0.0f;
-                            im2_g[r] = 1.0;
-                        }
-                    }
+                    const float  h1c  = ok_g ? dz.h1_2d(jg, ig) : 0.0f;
+                    const float  h2c  = ok_g ? dz.h2_2d(jg, ig) : 0.0f;
+                    const double im2c = (ok_g && use_msf) ? static_cast<double>(inv_m2_f(jg, ig)) : 1.0;
+                    double fr_prev = 0.0, fq1_prev = 0.0, fq2_prev = 0.0;
 
                     const int k_pre = Kokkos::min(nz, 3);
-                    for (int kp = 0; kp < k_pre; ++kp) {
-                        for (int r = 0; r < 4; ++r) {
-                            const int lj_r = lj_base + r * 8;
-                            const int jr = j0 + lj_r, ir = i0 + li_r;
-                            if (jr < ny && ir < nx) {
-                                s_r(kp & 3, lj_r, li_r) = rdry(e, kp, jr, ir);
-                            }
+                    if (ok_r) {
+                        for (int kp = 0; kp < k_pre; ++kp) {
+                            s_r(kp & 3, lj_r, li_r) = rdry(e, kp, jr, ir);
                         }
                     }
                     team.team_barrier();
@@ -4858,49 +4850,40 @@ void advect_2a_thp_phi_fused_dev(int e, int ny, int nx, int nz,
                     for (int k = 0; k < nz; ++k) {
                         if (k >= 1 && k + 2 < nz) {
                             const int kn = k + 2;
-                            for (int r = 0; r < 4; ++r) {
-                                const int lj_r = lj_base + r * 8;
-                                const int jr = j0 + lj_r, ir = i0 + li_r;
-                                if (jr < ny && ir < nx) {
-                                    s_r(kn & 3, lj_r, li_r) = rdry(e, kn, jr, ir);
-                                }
+                            if (ok_r) {
+                                s_r(kn & 3, lj_r, li_r) = rdry(e, kn, jr, ir);
                             }
                             team.team_barrier();
                         }
-                        for (int r = 0; r < 4; ++r) {
-                            const int li_g = li_base + r * 8;
-                            const int jg = j0 + lj_g, ig = i0 + li_g;
-                            if (jg < ny && ig < nx) {
-                                const float h1c = h1_g[r], h2c = h2_g[r];
-                                auto get_dz = [&](int kk) { return dz.eval_col(h1c, h2c, kk); };
-                                auto get_r  = [&](int kk) {
-                                    return (kk >= k - 1 && kk <= k + 2) ? s_r(kk & 3, lj_g, li_g) : rdry(e, kk, jg, ig);
-                                };
-                                auto get_q1 = [&](int kk) { return static_cast<double>(thp_in(jg, ig, kk)); };
-                                auto get_q2 = [&](int kk) { return static_cast<double>(phi_in(jg, ig, kk)); };
+                        if (ok_g) {
+                            auto get_dz = [&](int kk) { return dz.eval_col(h1c, h2c, kk); };
+                            auto get_r  = [&](int kk) {
+                                return (kk >= k - 1 && kk <= k + 2) ? s_r(kk & 3, lj_g, li_g) : rdry(e, kk, jg, ig);
+                            };
+                            auto get_q1 = [&](int kk) { return static_cast<double>(thp_in(jg, ig, kk)); };
+                            auto get_q2 = [&](int kk) { return static_cast<double>(phi_in(jg, ig, kk)); };
 
-                                double fr_cur = 0.0, fq1_cur = 0.0, fq2_cur = 0.0;
-                                if (k < nz - 1) {
-                                    const double dv = static_cast<double>(om_n(jg, ig, k + 1)) * dt_half;
-                                    ffsl_z_face_2s_signed(k + 1, nz, dv, get_dz, get_r, get_q1, get_q2, fr_cur, fq1_cur, fq2_cur);
-                                }
-                                const double dzk     = get_dz(k);
-                                const double m_old_k = s_r(k & 3, lj_g, li_g) * dzk;
-                                const double m_new_k = m_old_k - (fr_cur - fr_prev[r]);
-                                const double m_floor = 1.0e-12 * dzk;
-                                rho_1(jg, ig, k) = static_cast<RhoOutT>(im2_g[r] * (Kokkos::max(m_floor, m_new_k) / dzk));
-                                const double q1c = get_q1(k);
-                                const double q2c = get_q2(k);
-                                q1_a(jg, ig, k) = static_cast<float>((m_new_k > m_floor) ? ((m_old_k * q1c - (fq1_cur - fq1_prev[r])) / m_new_k) : q1c);
-                                q2_a(jg, ig, k) = static_cast<float>((m_new_k > m_floor) ? ((m_old_k * q2c - (fq2_cur - fq2_prev[r])) / m_new_k) : q2c);
-                                fr_prev[r] = fr_cur; fq1_prev[r] = fq1_cur; fq2_prev[r] = fq2_cur;
+                            double fr_cur = 0.0, fq1_cur = 0.0, fq2_cur = 0.0;
+                            if (k < nz - 1) {
+                                const double dv = static_cast<double>(om_n(jg, ig, k + 1)) * dt_half;
+                                ffsl_z_face_2s_signed(k + 1, nz, dv, get_dz, get_r, get_q1, get_q2, fr_cur, fq1_cur, fq2_cur);
                             }
+                            const double dzk     = get_dz(k);
+                            const double m_old_k = s_r(k & 3, lj_g, li_g) * dzk;
+                            const double m_new_k = m_old_k - (fr_cur - fr_prev);
+                            const double m_floor = 1.0e-12 * dzk;
+                            rho_1(jg, ig, k) = static_cast<RhoOutT>(im2c * (Kokkos::max(m_floor, m_new_k) / dzk));
+                            const double q1c = get_q1(k);
+                            const double q2c = get_q2(k);
+                            q1_a(jg, ig, k) = static_cast<float>((m_new_k > m_floor) ? ((m_old_k * q1c - (fq1_cur - fq1_prev)) / m_new_k) : q1c);
+                            q2_a(jg, ig, k) = static_cast<float>((m_new_k > m_floor) ? ((m_old_k * q2c - (fq2_cur - fq2_prev)) / m_new_k) : q2c);
+                            fr_prev = fr_cur; fq1_prev = fq1_cur; fq2_prev = fq2_cur;
                         }
                         team.team_barrier();
                     }
                 } else {
                     Kokkos::parallel_for(Kokkos::TeamThreadRange(team, T * T), [&](int idx) {
-                        const int lj = idx / T, li = idx - lj * T;
+                        const int lj = idx >> 4, li = idx & 15;
                         const int j = j0 + lj, i = i0 + li;
                         if (j >= ny || i >= nx) return;
                         const float h1c = dz.h1_2d(j, i), h2c = dz.h2_2d(j, i);
@@ -12025,27 +12008,37 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
         const VelViewXSplitAccessor u_n_acc{u_n_int, u_n_east, m2d, nx, per_x, use_msf};
         const VelViewYSplitAccessor v_n_acc{v_n_int, v_n_north, m2d, ny, per_y, use_msf};
         const float dt_half_f = static_cast<float>(0.5 * dt);
+        const bool use_flat_lut_s2 = flat_lut_valid_;
+        auto f2_zs   = flat_z_s_;
+        auto f2_thvb = flat_thvb_;
+        auto f2_dzm  = flat_dzm_;
+        auto f2_thvm = flat_thvm_;
+        auto f2_rw   = flat_rw_;
 
-        // 2B. FFSL-4 + FFSL-2: Fused Step 2B setup + Z1 sweep for staggered u* -> (rb, qb)
-        //     Eliminates ~7.9 GB/step ra/qa HBM3 roundtrip + 32x33 bank-free 5+6 slice SRAM ring on GPU!
+        // 2B. Perf #1 (FFSL-4 + FFSL-2): Fused Step 2B setup + Z1 sweep for staggered u* -> (rb, qb)
+        //     16x17 bank-free 5+6 slice SRAM ring (11.7 KB, 256 threads = 1 col/thread -> 4-8 blocks/SM on SM90,
+        //     4x fewer registers, hoisted 2D invariants + flat-LUT fast path, full 64-128 B coalescing)!
         const int n_u = per_x ? nx : (nx - 1);
         if (n_u > 0) {
             if (nz <= MAX_NZ) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
                 {
                     using FfslScratchF3D = Kokkos::View<float***, Kokkos::LayoutRight, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-                    const int ntx = (n_u + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
-                    const int nty = (ny + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
+                    constexpr int T2M    = TILE_N;
+                    constexpr int T2MPAD = TILE_N + 1;
+                    const int ntx = (n_u + T2M - 1) / T2M;
+                    const int nty = (ny  + T2M - 1) / T2M;
                     const size_t shmem_2b_req =
-                        FfslScratchF3D::shmem_size(5, FFSL_TRANS_TILE, FFSL_TRANS_PAD) +
-                        FfslScratchF3D::shmem_size(6, FFSL_TRANS_TILE, FFSL_TRANS_PAD);
+                        FfslScratchF3D::shmem_size(5, T2M, T2MPAD) +
+                        FfslScratchF3D::shmem_size(6, T2M, T2MPAD);
                     const size_t shmem_2b_max = static_cast<size_t>(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
                     const bool use_sram_2b = (shmem_2b_req + 768u <= shmem_2b_max);
                     Kokkos::parallel_for(
                         "gale3d.ffsl_2b_setup_z1_sram",
                         make_gale_trans_team_policy(nty * ntx, use_sram_2b ? shmem_2b_req : 0u),
                         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
-                            constexpr int T = FFSL_TRANS_TILE;
+                            constexpr int T    = TILE_N;
+                            constexpr int TPAD = TILE_N + 1;
                             const int tx   = team.league_rank() % ntx;
                             const int ty   = team.league_rank() / ntx;
                             const int j0   = ty * T;
@@ -12053,34 +12046,30 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                             const int jcnt = Kokkos::min(int(T), ny - j0);
                             const int icnt = Kokkos::min(int(T), n_u - i0);
 
-                            auto eval_2b_r = [&](int j, int i, int kk) -> float {
-                                const int ip = (i + 1 == nx) ? 0 : (i + 1);
-                                const double im2_c = use_msf ? static_cast<double>(im2f(j, i)) : 1.0;
-                                const double im2_e = use_msf ? static_cast<double>(im2f(j, ip)) : 1.0;
+                            auto eval_2b_r_col = [&](int j, int i, int ip, double im2_c, double im2_e, int kk) -> float {
                                 return static_cast<float>(0.5 * (im2_c * rdry(e, kk, j, i) + im2_e * rdry(e, kk, j, ip)));
                             };
-                            auto eval_2b_q = [&](int j, int i, int kk) -> float {
-                                const int ip  = (i + 1 == nx) ? 0 : (i + 1);
-                                const int gj  = ng + j, gi = ng + i, gip = ng + ip;
-                                const double f_u = has_cor ? (0.5 * (cor(j, i) + cor(j, ip))) : 0.0;
-                                const double m_e = msf_face_x(m2d, use_msf, j, i, ip);
-                                const bool slope_e = (fmask(j, i) & FLAT_SLOPE_E) != 0u;
-                                const float h1c = h1_2d(j, i), h2c = h2_2d(j, i);
-                                const float h1e = slope_e ? h1_2d(j, ip) : h1c;
-                                const float h2e = slope_e ? h2_2d(j, ip) : h2c;
+                            auto eval_2b_q_col = [&](int j, int i, int ip, int gj, int gi, int gip,
+                                                     double f_u, double m_e, bool slope_e, bool flat0_e,
+                                                     float h1c, float h2c, float h1e, float h2e, int kk) -> float {
                                 const double phin_c = phys::cp * static_cast<double>(s_pip(e, kk, gj, gi));
                                 const double phin_e = phys::cp * static_cast<double>(s_pip(e, kk, gj, gip));
                                 double dphi_dx = (phin_e - phin_c) * inv_dx;
-                                const Real z_c_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, kk));
-                                double thv_f = static_cast<double>(r_thvb.eval_at_z(z_c_r));
-                                if (slope_e) {
-                                    const Real z_e_r = static_cast<Real>(h_zs.eval_col(h1e, h2e, kk));
-                                    const double zx_e = (static_cast<double>(z_e_r) - static_cast<double>(z_c_r)) * inv_dx;
-                                    if (zx_e != 0.0) {
-                                        dphi_dx -= zx_e * 0.5 * (static_cast<double>(rc_gz(j, i, kk)) +
-                                                                 static_cast<double>(rc_gz(j, ip, kk)));
+                                double thv_f;
+                                if (flat0_e) {
+                                    thv_f = static_cast<double>(f2_thvb(kk));
+                                } else {
+                                    const Real z_c_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, kk));
+                                    thv_f = static_cast<double>(r_thvb.eval_at_z(z_c_r));
+                                    if (slope_e) {
+                                        const Real z_e_r = static_cast<Real>(h_zs.eval_col(h1e, h2e, kk));
+                                        const double zx_e = (static_cast<double>(z_e_r) - static_cast<double>(z_c_r)) * inv_dx;
+                                        if (zx_e != 0.0) {
+                                            dphi_dx -= zx_e * 0.5 * (static_cast<double>(rc_gz(j, i, kk)) +
+                                                                     static_cast<double>(rc_gz(j, ip, kk)));
+                                        }
+                                        thv_f = 0.5 * (thv_f + static_cast<double>(r_thvb.eval_at_z(z_e_r)));
                                     }
-                                    thv_f = 0.5 * (thv_f + static_cast<double>(r_thvb.eval_at_z(z_e_r)));
                                 }
                                 double cor_u = 0.0;
                                 if (has_cor) {
@@ -12094,27 +12083,56 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                                           beta * dt * (cor_u - m_e * thv_f * dphi_dx));
                             };
 
-                            if (use_sram_2b && team.team_size() == 256) {
-                                FfslScratchF3D s_r(team.team_scratch(0), 5, T, FFSL_TRANS_PAD);
-                                FfslScratchF3D s_q(team.team_scratch(0), 6, T, FFSL_TRANS_PAD);
-                                const int tid0    = team.team_rank();
-                                const int lj_g    = tid0 & 31;
-                                const int li_base = tid0 >> 5;
-                                const int li_r    = tid0 & 31;
-                                const int lj_base = tid0 >> 5;
+                            if (use_sram_2b && team.team_size() == T * T) {
+                                FfslScratchF3D s_r(team.team_scratch(0), 5, T, TPAD);
+                                FfslScratchF3D s_q(team.team_scratch(0), 6, T, TPAD);
+                                const int tid0 = team.team_rank();
+                                const int lj_g = tid0 & 15;
+                                const int li_g = tid0 >> 4;
+                                const int li_r = tid0 & 15;
+                                const int lj_r = tid0 >> 4;
+                                const bool ok_g = (lj_g < jcnt && li_g < icnt);
+                                const bool ok_r = (lj_r < jcnt && li_r < icnt);
 
-                                float fr_prev[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                                float fq_prev[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                                // Producer 2D column invariants (hoisted ONCE per column!)
+                                const int jr   = j0 + lj_r, ir = i0 + li_r;
+                                const int ip_r = ok_r ? ((ir + 1 == nx) ? 0 : (ir + 1)) : 0;
+                                const int gj_r = ng + jr, gi_r = ng + ir, gip_r = ng + ip_r;
+                                const double im2_c_r = (ok_r && use_msf) ? static_cast<double>(im2f(jr, ir))   : 1.0;
+                                const double im2_e_r = (ok_r && use_msf) ? static_cast<double>(im2f(jr, ip_r)) : 1.0;
+                                const double f_u_r   = (ok_r && has_cor) ? (0.5 * (cor(jr, ir) + cor(jr, ip_r))) : 0.0;
+                                const double m_e_r   = ok_r ? msf_face_x(m2d, use_msf, jr, ir, ip_r) : 1.0;
+                                const bool slope_e_r = ok_r ? ((fmask(jr, ir) & FLAT_SLOPE_E) != 0u) : false;
+                                const float h1c_r    = ok_r ? h1_2d(jr, ir) : 0.0f;
+                                const float h2c_r    = ok_r ? h2_2d(jr, ir) : 0.0f;
+                                const float h1e_r    = (ok_r && slope_e_r) ? h1_2d(jr, ip_r) : h1c_r;
+                                const float h2e_r    = (ok_r && slope_e_r) ? h2_2d(jr, ip_r) : h2c_r;
+                                const bool flat0_e_r = use_flat_lut_s2 && !slope_e_r && (h1c_r == 0.0f) && (h2c_r == 0.0f);
+
+                                // Consumer 2D column invariants (hoisted ONCE per column — 0 h1/h2 loads in k loop!)
+                                const int jg   = j0 + lj_g, ig = i0 + li_g;
+                                const int ip_g = ok_g ? ((ig + 1 == nx) ? 0 : (ig + 1)) : 0;
+                                const int gj_g = ng + jg, gi_g = ng + ig, gip_g = ng + ip_g;
+                                const double im2_c_g = (ok_g && use_msf) ? static_cast<double>(im2f(jg, ig))   : 1.0;
+                                const double im2_e_g = (ok_g && use_msf) ? static_cast<double>(im2f(jg, ip_g)) : 1.0;
+                                const double f_u_g   = (ok_g && has_cor) ? (0.5 * (cor(jg, ig) + cor(jg, ip_g))) : 0.0;
+                                const double m_e_g   = ok_g ? msf_face_x(m2d, use_msf, jg, ig, ip_g) : 1.0;
+                                const bool slope_e_g = ok_g ? ((fmask(jg, ig) & FLAT_SLOPE_E) != 0u) : false;
+                                const float h1c_g    = ok_g ? h1_2d(jg, ig) : 0.0f;
+                                const float h2c_g    = ok_g ? h2_2d(jg, ig) : 0.0f;
+                                const float h1e_g    = (ok_g && slope_e_g) ? h1_2d(jg, ip_g) : h1c_g;
+                                const float h2e_g    = (ok_g && slope_e_g) ? h2_2d(jg, ip_g) : h2c_g;
+                                const bool flat0_e_g = use_flat_lut_s2 && !slope_e_g && (h1c_g == 0.0f) && (h2c_g == 0.0f);
+
+                                float fr_prev = 0.0f, fq_prev = 0.0f;
 
                                 const int k_pre = Kokkos::min(nz, 4);
-                                for (int kp = 0; kp < k_pre; ++kp) {
-                                    for (int r = 0; r < 4; ++r) {
-                                        const int lj_r = lj_base + r * 8;
-                                        if (lj_r < jcnt && li_r < icnt) {
-                                            const int jr = j0 + lj_r, ir = i0 + li_r;
-                                            s_r(kp % 5, lj_r, li_r) = eval_2b_r(jr, ir, kp);
-                                            s_q(kp % 6, lj_r, li_r) = eval_2b_q(jr, ir, kp);
-                                        }
+                                if (ok_r) {
+                                    for (int kp = 0; kp < k_pre; ++kp) {
+                                        s_r(kp % 5, lj_r, li_r) = eval_2b_r_col(jr, ir, ip_r, im2_c_r, im2_e_r, kp);
+                                        s_q(kp % 6, lj_r, li_r) = eval_2b_q_col(jr, ir, ip_r, gj_r, gi_r, gip_r,
+                                                                                f_u_r, m_e_r, slope_e_r, flat0_e_r,
+                                                                                h1c_r, h2c_r, h1e_r, h2e_r, kp);
                                     }
                                 }
                                 team.team_barrier();
@@ -12122,61 +12140,77 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                 for (int k = 0; k < nz; ++k) {
                                     if (k >= 1 && k + 3 < nz) {
                                         const int kn = k + 3;
-                                        const int sr = kn % 5;
-                                        const int sq = kn % 6;
-                                        for (int r = 0; r < 4; ++r) {
-                                            const int lj_r = lj_base + r * 8;
-                                            if (lj_r < jcnt && li_r < icnt) {
-                                                const int jr = j0 + lj_r, ir = i0 + li_r;
-                                                s_r(sr, lj_r, li_r) = eval_2b_r(jr, ir, kn);
-                                                s_q(sq, lj_r, li_r) = eval_2b_q(jr, ir, kn);
-                                            }
+                                        if (ok_r) {
+                                            s_r(kn % 5, lj_r, li_r) = eval_2b_r_col(jr, ir, ip_r, im2_c_r, im2_e_r, kn);
+                                            s_q(kn % 6, lj_r, li_r) = eval_2b_q_col(jr, ir, ip_r, gj_r, gi_r, gip_r,
+                                                                                    f_u_r, m_e_r, slope_e_r, flat0_e_r,
+                                                                                    h1c_r, h2c_r, h1e_r, h2e_r, kn);
                                         }
                                         team.team_barrier();
                                     }
-                                    for (int r = 0; r < 4; ++r) {
-                                        const int li_g = li_base + r * 8;
-                                        if (lj_g < jcnt && li_g < icnt) {
-                                            const int jg = j0 + lj_g, ig = i0 + li_g;
-                                            const int ip = (ig + 1 == nx) ? 0 : (ig + 1);
-                                            auto get_dz = [&](int kk) { return dz_stu_acc.eval_f32(jg, ig, kk); };
-                                            auto get_r  = [&](int kk) {
-                                                return (kk >= k - 1 && kk <= k + 3) ? s_r(kk % 5, lj_g, li_g) : eval_2b_r(jg, ig, kk);
-                                            };
-                                            auto get_q  = [&](int kk) {
-                                                return (kk >= k - 2 && kk <= k + 3) ? s_q(kk % 6, lj_g, li_g) : eval_2b_q(jg, ig, kk);
-                                            };
-                                            float fr_cur = 0.0f, fq_cur = 0.0f;
-                                            if (k < nz - 1) {
-                                                const float om_f = 0.5f * (static_cast<float>(w_b(jg, ig, k + 1)) +
-                                                                           static_cast<float>(w_b(jg, ip, k + 1)));
-                                                ffsl_z_face_1s_f32(k + 1, nz, om_f * dt_half_f, false, get_dz, get_r, get_q, fr_cur, fq_cur);
-                                            }
-                                            const float dzk     = get_dz(k);
-                                            const float m_old_k = s_r(k % 5, lj_g, li_g) * dzk;
-                                            const float m_new_k = m_old_k - (fr_cur - fr_prev[r]);
-                                            const float m_floor = 1.0e-12f * dzk;
-                                            rb(jg, ig, k) = Kokkos::max(m_floor, m_new_k) / dzk;
-                                            const float q_c = s_q(k % 6, lj_g, li_g);
-                                            qb(jg, ig, k) = (m_new_k > m_floor) ? ((m_old_k * q_c - (fq_cur - fq_prev[r])) / m_new_k) : q_c;
-                                            fr_prev[r] = fr_cur;
-                                            fq_prev[r] = fq_cur;
+                                    if (ok_g) {
+                                        auto get_dz = [&](int kk) {
+                                            return slope_e_g
+                                                ? (0.5f * (dz_grid.eval_col_f32(h1c_g, h2c_g, kk) + dz_grid.eval_col_f32(h1e_g, h2e_g, kk)))
+                                                : dz_grid.eval_col_f32(h1c_g, h2c_g, kk);
+                                        };
+                                        auto get_r = [&](int kk) {
+                                            return (kk >= k - 1 && kk <= k + 3)
+                                                ? s_r(kk % 5, lj_g, li_g)
+                                                : eval_2b_r_col(jg, ig, ip_g, im2_c_g, im2_e_g, kk);
+                                        };
+                                        auto get_q = [&](int kk) {
+                                            return (kk >= k - 2 && kk <= k + 3)
+                                                ? s_q(kk % 6, lj_g, li_g)
+                                                : eval_2b_q_col(jg, ig, ip_g, gj_g, gi_g, gip_g,
+                                                                f_u_g, m_e_g, slope_e_g, flat0_e_g,
+                                                                h1c_g, h2c_g, h1e_g, h2e_g, kk);
+                                        };
+                                        float fr_cur = 0.0f, fq_cur = 0.0f;
+                                        if (k < nz - 1) {
+                                            const float om_f = 0.5f * (static_cast<float>(w_b(jg, ig, k + 1)) +
+                                                                       static_cast<float>(w_b(jg, ip_g, k + 1)));
+                                            ffsl_z_face_1s_f32(k + 1, nz, om_f * dt_half_f, false, get_dz, get_r, get_q, fr_cur, fq_cur);
                                         }
+                                        const float dzk     = get_dz(k);
+                                        const float m_old_k = s_r(k % 5, lj_g, li_g) * dzk;
+                                        const float m_new_k = m_old_k - (fr_cur - fr_prev);
+                                        const float m_floor = 1.0e-12f * dzk;
+                                        rb(jg, ig, k) = Kokkos::max(m_floor, m_new_k) / dzk;
+                                        const float q_c = s_q(k % 6, lj_g, li_g);
+                                        qb(jg, ig, k) = (m_new_k > m_floor) ? ((m_old_k * q_c - (fq_cur - fq_prev)) / m_new_k) : q_c;
+                                        fr_prev = fr_cur;
+                                        fq_prev = fq_cur;
                                     }
                                     team.team_barrier();
                                 }
                             } else {
                                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, T * T), [&](int idx) {
-                                    const int lj = idx / T, li = idx - lj * T;
+                                    const int lj = idx >> 4, li = idx & 15;
                                     if (lj >= jcnt || li >= icnt) return;
                                     const int j  = j0 + lj, i = i0 + li;
                                     const int ip = (i + 1 == nx) ? 0 : (i + 1);
+                                    const int gj = ng + j, gi = ng + i, gip = ng + ip;
+                                    const double im2_c = use_msf ? static_cast<double>(im2f(j, i))  : 1.0;
+                                    const double im2_e = use_msf ? static_cast<double>(im2f(j, ip)) : 1.0;
+                                    const double f_u   = has_cor ? (0.5 * (cor(j, i) + cor(j, ip))) : 0.0;
+                                    const double m_e   = msf_face_x(m2d, use_msf, j, i, ip);
+                                    const bool slope_e = (fmask(j, i) & FLAT_SLOPE_E) != 0u;
+                                    const float h1c = h1_2d(j, i), h2c = h2_2d(j, i);
+                                    const float h1e = slope_e ? h1_2d(j, ip) : h1c;
+                                    const float h2e = slope_e ? h2_2d(j, ip) : h2c;
+                                    const bool flat0_e = use_flat_lut_s2 && !slope_e && (h1c == 0.0f) && (h2c == 0.0f);
                                     float r_col[MAX_NZ], q_col[MAX_NZ];
                                     for (int k = 0; k < nz; ++k) {
-                                        r_col[k] = eval_2b_r(j, i, k);
-                                        q_col[k] = eval_2b_q(j, i, k);
+                                        r_col[k] = eval_2b_r_col(j, i, ip, im2_c, im2_e, k);
+                                        q_col[k] = eval_2b_q_col(j, i, ip, gj, gi, gip, f_u, m_e, slope_e, flat0_e,
+                                                                 h1c, h2c, h1e, h2e, k);
                                     }
-                                    auto get_dz = [&](int k) { return dz_stu_acc.eval_f32(j, i, k); };
+                                    auto get_dz = [&](int k) {
+                                        return slope_e
+                                            ? (0.5f * (dz_grid.eval_col_f32(h1c, h2c, k) + dz_grid.eval_col_f32(h1e, h2e, k)))
+                                            : dz_grid.eval_col_f32(h1c, h2c, k);
+                                    };
                                     auto get_r  = [&](int k) { return r_col[k]; };
                                     auto get_q  = [&](int k) { return q_col[k]; };
                                     float fr_prev = 0.0f, fq_prev = 0.0f;
@@ -12215,22 +12249,28 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                         const float h1c = h1_2d(j, i), h2c = h2_2d(j, i);
                         const float h1e = slope_e ? h1_2d(j, ip) : h1c;
                         const float h2e = slope_e ? h2_2d(j, ip) : h2c;
+                        const bool flat0_e = use_flat_lut_s2 && !slope_e && (h1c == 0.0f) && (h2c == 0.0f);
                         float r_col[MAX_NZ], q_col[MAX_NZ];
                         for (int k = 0; k < nz; ++k) {
                             r_col[k] = static_cast<float>(0.5 * (im2_c * rdry(e, k, j, i) + im2_e * rdry(e, k, j, ip)));
                             const double phin_c = phys::cp * static_cast<double>(s_pip(e, k, gj, gi));
                             const double phin_e = phys::cp * static_cast<double>(s_pip(e, k, gj, gip));
                             double dphi_dx = (phin_e - phin_c) * inv_dx;
-                            const Real z_c_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, k));
-                            double thv_f = static_cast<double>(r_thvb.eval_at_z(z_c_r));
-                            if (slope_e) {
-                                const Real z_e_r = static_cast<Real>(h_zs.eval_col(h1e, h2e, k));
-                                const double zx_e = (static_cast<double>(z_e_r) - static_cast<double>(z_c_r)) * inv_dx;
-                                if (zx_e != 0.0) {
-                                    dphi_dx -= zx_e * 0.5 * (static_cast<double>(rc_gz(j, i, k)) +
-                                                             static_cast<double>(rc_gz(j, ip, k)));
+                            double thv_f;
+                            if (flat0_e) {
+                                thv_f = static_cast<double>(f2_thvb(k));
+                            } else {
+                                const Real z_c_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, k));
+                                thv_f = static_cast<double>(r_thvb.eval_at_z(z_c_r));
+                                if (slope_e) {
+                                    const Real z_e_r = static_cast<Real>(h_zs.eval_col(h1e, h2e, k));
+                                    const double zx_e = (static_cast<double>(z_e_r) - static_cast<double>(z_c_r)) * inv_dx;
+                                    if (zx_e != 0.0) {
+                                        dphi_dx -= zx_e * 0.5 * (static_cast<double>(rc_gz(j, i, k)) +
+                                                                 static_cast<double>(rc_gz(j, ip, k)));
+                                    }
+                                    thv_f = 0.5 * (thv_f + static_cast<double>(r_thvb.eval_at_z(z_e_r)));
                                 }
-                                thv_f = 0.5 * (thv_f + static_cast<double>(r_thvb.eval_at_z(z_e_r)));
                             }
                             double cor_u = 0.0;
                             if (has_cor) {
@@ -12243,7 +12283,11 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                             q_col[k] = static_cast<float>(static_cast<double>(s_u(e, k, gj, gi + 1)) +
                                                           beta * dt * (cor_u - m_e * thv_f * dphi_dx));
                         }
-                        auto get_dz = [&](int k) { return dz_stu_acc.eval_f32(j, i, k); };
+                        auto get_dz = [&](int k) {
+                            return slope_e
+                                ? (0.5f * (dz_grid.eval_col_f32(h1c, h2c, k) + dz_grid.eval_col_f32(h1e, h2e, k)))
+                                : dz_grid.eval_col_f32(h1c, h2c, k);
+                        };
                         auto get_r  = [&](int k) { return r_col[k]; };
                         auto get_q  = [&](int k) { return q_col[k]; };
                         float fr_prev = 0.0f, fq_prev = 0.0f;
@@ -12339,26 +12383,30 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
             report_first_nan_3d("Step2B_U", "u_adv", chk_step, e, chk_ne, ny, nx + 1, nz, u_a);
         }
 
-        // 2C. FFSL-4 + FFSL-2: Fused Step 2C setup + Z1 sweep for staggered v* -> (rb, qb)
-        //     Eliminates ~7.9 GB/step ra/qa HBM3 roundtrip + 32x33 bank-free 5+6 slice SRAM ring on GPU!
+        // 2C. Perf #1 (FFSL-4 + FFSL-2): Fused Step 2C setup + Z1 sweep for staggered v* -> (rb, qb)
+        //     16x17 bank-free 5+6 slice SRAM ring (11.7 KB, 256 threads = 1 col/thread -> 4-8 blocks/SM on SM90,
+        //     4x fewer registers, hoisted 2D invariants + flat-LUT fast path, full 64-128 B coalescing)!
         const int n_v = per_y ? ny : (ny - 1);
         if (n_v > 0) {
             if (nz <= MAX_NZ) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
                 {
                     using FfslScratchF3D = Kokkos::View<float***, Kokkos::LayoutRight, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-                    const int ntx = (nx + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
-                    const int nty = (n_v + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
+                    constexpr int T2M    = TILE_N;
+                    constexpr int T2MPAD = TILE_N + 1;
+                    const int ntx = (nx  + T2M - 1) / T2M;
+                    const int nty = (n_v + T2M - 1) / T2M;
                     const size_t shmem_2c_req =
-                        FfslScratchF3D::shmem_size(5, FFSL_TRANS_TILE, FFSL_TRANS_PAD) +
-                        FfslScratchF3D::shmem_size(6, FFSL_TRANS_TILE, FFSL_TRANS_PAD);
+                        FfslScratchF3D::shmem_size(5, T2M, T2MPAD) +
+                        FfslScratchF3D::shmem_size(6, T2M, T2MPAD);
                     const size_t shmem_2c_max = static_cast<size_t>(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
                     const bool use_sram_2c = (shmem_2c_req + 768u <= shmem_2c_max);
                     Kokkos::parallel_for(
                         "gale3d.ffsl_2c_setup_z1_sram",
                         make_gale_trans_team_policy(nty * ntx, use_sram_2c ? shmem_2c_req : 0u),
                         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
-                            constexpr int T = FFSL_TRANS_TILE;
+                            constexpr int T    = TILE_N;
+                            constexpr int TPAD = TILE_N + 1;
                             const int tx   = team.league_rank() % ntx;
                             const int ty   = team.league_rank() / ntx;
                             const int j0   = ty * T;
@@ -12366,34 +12414,30 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                             const int jcnt = Kokkos::min(int(T), n_v - j0);
                             const int icnt = Kokkos::min(int(T), nx - i0);
 
-                            auto eval_2c_r = [&](int j, int i, int kk) -> float {
-                                const int jp = (j + 1 == ny) ? 0 : (j + 1);
-                                const double im2_c = use_msf ? static_cast<double>(im2f(j, i)) : 1.0;
-                                const double im2_n = use_msf ? static_cast<double>(im2f(jp, i)) : 1.0;
+                            auto eval_2c_r_col = [&](int j, int jp, int i, double im2_c, double im2_n, int kk) -> float {
                                 return static_cast<float>(0.5 * (im2_c * rdry(e, kk, j, i) + im2_n * rdry(e, kk, jp, i)));
                             };
-                            auto eval_2c_q = [&](int j, int i, int kk) -> float {
-                                const int jp  = (j + 1 == ny) ? 0 : (j + 1);
-                                const int gj  = ng + j, gjp = ng + jp, gi = ng + i;
-                                const double f_v = has_cor ? (0.5 * (cor(j, i) + cor(jp, i))) : 0.0;
-                                const double m_n = msf_face_y(m2d, use_msf, j, jp, i);
-                                const bool slope_n = (fmask(j, i) & FLAT_SLOPE_N) != 0u;
-                                const float h1c = h1_2d(j, i), h2c = h2_2d(j, i);
-                                const float h1n = slope_n ? h1_2d(jp, i) : h1c;
-                                const float h2n = slope_n ? h2_2d(jp, i) : h2c;
+                            auto eval_2c_q_col = [&](int j, int jp, int i, int gj, int gjp, int gi,
+                                                     double f_v, double m_n, bool slope_n, bool flat0_n,
+                                                     float h1c, float h2c, float h1n, float h2n, int kk) -> float {
                                 const double phin_c = phys::cp * static_cast<double>(s_pip(e, kk, gj, gi));
                                 const double phin_n = phys::cp * static_cast<double>(s_pip(e, kk, gjp, gi));
                                 double dphi_dy = (phin_n - phin_c) * inv_dy;
-                                const Real z_c_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, kk));
-                                double thv_f = static_cast<double>(r_thvb.eval_at_z(z_c_r));
-                                if (slope_n) {
-                                    const Real z_n_r = static_cast<Real>(h_zs.eval_col(h1n, h2n, kk));
-                                    const double zy_n = (static_cast<double>(z_n_r) - static_cast<double>(z_c_r)) * inv_dy;
-                                    if (zy_n != 0.0) {
-                                        dphi_dy -= zy_n * 0.5 * (static_cast<double>(rc_gz(j, i, kk)) +
-                                                                 static_cast<double>(rc_gz(jp, i, kk)));
+                                double thv_f;
+                                if (flat0_n) {
+                                    thv_f = static_cast<double>(f2_thvb(kk));
+                                } else {
+                                    const Real z_c_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, kk));
+                                    thv_f = static_cast<double>(r_thvb.eval_at_z(z_c_r));
+                                    if (slope_n) {
+                                        const Real z_n_r = static_cast<Real>(h_zs.eval_col(h1n, h2n, kk));
+                                        const double zy_n = (static_cast<double>(z_n_r) - static_cast<double>(z_c_r)) * inv_dy;
+                                        if (zy_n != 0.0) {
+                                            dphi_dy -= zy_n * 0.5 * (static_cast<double>(rc_gz(j, i, kk)) +
+                                                                     static_cast<double>(rc_gz(jp, i, kk)));
+                                        }
+                                        thv_f = 0.5 * (thv_f + static_cast<double>(r_thvb.eval_at_z(z_n_r)));
                                     }
-                                    thv_f = 0.5 * (thv_f + static_cast<double>(r_thvb.eval_at_z(z_n_r)));
                                 }
                                 double cor_v = 0.0;
                                 if (has_cor) {
@@ -12407,27 +12451,56 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                                           beta * dt * (cor_v - m_n * thv_f * dphi_dy));
                             };
 
-                            if (use_sram_2c && team.team_size() == 256) {
-                                FfslScratchF3D s_r(team.team_scratch(0), 5, T, FFSL_TRANS_PAD);
-                                FfslScratchF3D s_q(team.team_scratch(0), 6, T, FFSL_TRANS_PAD);
-                                const int tid0    = team.team_rank();
-                                const int lj_g    = tid0 & 31;
-                                const int li_base = tid0 >> 5;
-                                const int li_r    = tid0 & 31;
-                                const int lj_base = tid0 >> 5;
+                            if (use_sram_2c && team.team_size() == T * T) {
+                                FfslScratchF3D s_r(team.team_scratch(0), 5, T, TPAD);
+                                FfslScratchF3D s_q(team.team_scratch(0), 6, T, TPAD);
+                                const int tid0 = team.team_rank();
+                                const int lj_g = tid0 & 15;
+                                const int li_g = tid0 >> 4;
+                                const int li_r = tid0 & 15;
+                                const int lj_r = tid0 >> 4;
+                                const bool ok_g = (lj_g < jcnt && li_g < icnt);
+                                const bool ok_r = (lj_r < jcnt && li_r < icnt);
 
-                                float fr_prev[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                                float fq_prev[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                                // Producer 2D column invariants (hoisted ONCE per column!)
+                                const int jr   = j0 + lj_r, ir = i0 + li_r;
+                                const int jp_r = ok_r ? ((jr + 1 == ny) ? 0 : (jr + 1)) : 0;
+                                const int gj_r = ng + jr, gjp_r = ng + jp_r, gi_r = ng + ir;
+                                const double im2_c_r = (ok_r && use_msf) ? static_cast<double>(im2f(jr, ir))   : 1.0;
+                                const double im2_n_r = (ok_r && use_msf) ? static_cast<double>(im2f(jp_r, ir)) : 1.0;
+                                const double f_v_r   = (ok_r && has_cor) ? (0.5 * (cor(jr, ir) + cor(jp_r, ir))) : 0.0;
+                                const double m_n_r   = ok_r ? msf_face_y(m2d, use_msf, jr, jp_r, ir) : 1.0;
+                                const bool slope_n_r = ok_r ? ((fmask(jr, ir) & FLAT_SLOPE_N) != 0u) : false;
+                                const float h1c_r    = ok_r ? h1_2d(jr, ir) : 0.0f;
+                                const float h2c_r    = ok_r ? h2_2d(jr, ir) : 0.0f;
+                                const float h1n_r    = (ok_r && slope_n_r) ? h1_2d(jp_r, ir) : h1c_r;
+                                const float h2n_r    = (ok_r && slope_n_r) ? h2_2d(jp_r, ir) : h2c_r;
+                                const bool flat0_n_r = use_flat_lut_s2 && !slope_n_r && (h1c_r == 0.0f) && (h2c_r == 0.0f);
+
+                                // Consumer 2D column invariants (hoisted ONCE per column!)
+                                const int jg   = j0 + lj_g, ig = i0 + li_g;
+                                const int jp_g = ok_g ? ((jg + 1 == ny) ? 0 : (jg + 1)) : 0;
+                                const int gj_g = ng + jg, gjp_g = ng + jp_g, gi_g = ng + ig;
+                                const double im2_c_g = (ok_g && use_msf) ? static_cast<double>(im2f(jg, ig))   : 1.0;
+                                const double im2_n_g = (ok_g && use_msf) ? static_cast<double>(im2f(jp_g, ig)) : 1.0;
+                                const double f_v_g   = (ok_g && has_cor) ? (0.5 * (cor(jg, ig) + cor(jp_g, ig))) : 0.0;
+                                const double m_n_g   = ok_g ? msf_face_y(m2d, use_msf, jg, jp_g, ig) : 1.0;
+                                const bool slope_n_g = ok_g ? ((fmask(jg, ig) & FLAT_SLOPE_N) != 0u) : false;
+                                const float h1c_g    = ok_g ? h1_2d(jg, ig) : 0.0f;
+                                const float h2c_g    = ok_g ? h2_2d(jg, ig) : 0.0f;
+                                const float h1n_g    = (ok_g && slope_n_g) ? h1_2d(jp_g, ig) : h1c_g;
+                                const float h2n_g    = (ok_g && slope_n_g) ? h2_2d(jp_g, ig) : h2c_g;
+                                const bool flat0_n_g = use_flat_lut_s2 && !slope_n_g && (h1c_g == 0.0f) && (h2c_g == 0.0f);
+
+                                float fr_prev = 0.0f, fq_prev = 0.0f;
 
                                 const int k_pre = Kokkos::min(nz, 4);
-                                for (int kp = 0; kp < k_pre; ++kp) {
-                                    for (int r = 0; r < 4; ++r) {
-                                        const int lj_r = lj_base + r * 8;
-                                        if (lj_r < jcnt && li_r < icnt) {
-                                            const int jr = j0 + lj_r, ir = i0 + li_r;
-                                            s_r(kp % 5, lj_r, li_r) = eval_2c_r(jr, ir, kp);
-                                            s_q(kp % 6, lj_r, li_r) = eval_2c_q(jr, ir, kp);
-                                        }
+                                if (ok_r) {
+                                    for (int kp = 0; kp < k_pre; ++kp) {
+                                        s_r(kp % 5, lj_r, li_r) = eval_2c_r_col(jr, jp_r, ir, im2_c_r, im2_n_r, kp);
+                                        s_q(kp % 6, lj_r, li_r) = eval_2c_q_col(jr, jp_r, ir, gj_r, gjp_r, gi_r,
+                                                                                f_v_r, m_n_r, slope_n_r, flat0_n_r,
+                                                                                h1c_r, h2c_r, h1n_r, h2n_r, kp);
                                     }
                                 }
                                 team.team_barrier();
@@ -12435,61 +12508,77 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                 for (int k = 0; k < nz; ++k) {
                                     if (k >= 1 && k + 3 < nz) {
                                         const int kn = k + 3;
-                                        const int sr = kn % 5;
-                                        const int sq = kn % 6;
-                                        for (int r = 0; r < 4; ++r) {
-                                            const int lj_r = lj_base + r * 8;
-                                            if (lj_r < jcnt && li_r < icnt) {
-                                                const int jr = j0 + lj_r, ir = i0 + li_r;
-                                                s_r(sr, lj_r, li_r) = eval_2c_r(jr, ir, kn);
-                                                s_q(sq, lj_r, li_r) = eval_2c_q(jr, ir, kn);
-                                            }
+                                        if (ok_r) {
+                                            s_r(kn % 5, lj_r, li_r) = eval_2c_r_col(jr, jp_r, ir, im2_c_r, im2_n_r, kn);
+                                            s_q(kn % 6, lj_r, li_r) = eval_2c_q_col(jr, jp_r, ir, gj_r, gjp_r, gi_r,
+                                                                                    f_v_r, m_n_r, slope_n_r, flat0_n_r,
+                                                                                    h1c_r, h2c_r, h1n_r, h2n_r, kn);
                                         }
                                         team.team_barrier();
                                     }
-                                    for (int r = 0; r < 4; ++r) {
-                                        const int li_g = li_base + r * 8;
-                                        if (lj_g < jcnt && li_g < icnt) {
-                                            const int jg = j0 + lj_g, ig = i0 + li_g;
-                                            const int jp = (jg + 1 == ny) ? 0 : (jg + 1);
-                                            auto get_dz = [&](int kk) { return dz_stv_acc.eval_f32(jg, ig, kk); };
-                                            auto get_r  = [&](int kk) {
-                                                return (kk >= k - 1 && kk <= k + 3) ? s_r(kk % 5, lj_g, li_g) : eval_2c_r(jg, ig, kk);
-                                            };
-                                            auto get_q  = [&](int kk) {
-                                                return (kk >= k - 2 && kk <= k + 3) ? s_q(kk % 6, lj_g, li_g) : eval_2c_q(jg, ig, kk);
-                                            };
-                                            float fr_cur = 0.0f, fq_cur = 0.0f;
-                                            if (k < nz - 1) {
-                                                const float om_f = 0.5f * (static_cast<float>(w_b(jg, ig, k + 1)) +
-                                                                           static_cast<float>(w_b(jp, ig, k + 1)));
-                                                ffsl_z_face_1s_f32(k + 1, nz, om_f * dt_half_f, false, get_dz, get_r, get_q, fr_cur, fq_cur);
-                                            }
-                                            const float dzk     = get_dz(k);
-                                            const float m_old_k = s_r(k % 5, lj_g, li_g) * dzk;
-                                            const float m_new_k = m_old_k - (fr_cur - fr_prev[r]);
-                                            const float m_floor = 1.0e-12f * dzk;
-                                            rb(jg, ig, k) = Kokkos::max(m_floor, m_new_k) / dzk;
-                                            const float q_c = s_q(k % 6, lj_g, li_g);
-                                            qb(jg, ig, k) = (m_new_k > m_floor) ? ((m_old_k * q_c - (fq_cur - fq_prev[r])) / m_new_k) : q_c;
-                                            fr_prev[r] = fr_cur;
-                                            fq_prev[r] = fq_cur;
+                                    if (ok_g) {
+                                        auto get_dz = [&](int kk) {
+                                            return slope_n_g
+                                                ? (0.5f * (dz_grid.eval_col_f32(h1c_g, h2c_g, kk) + dz_grid.eval_col_f32(h1n_g, h2n_g, kk)))
+                                                : dz_grid.eval_col_f32(h1c_g, h2c_g, kk);
+                                        };
+                                        auto get_r = [&](int kk) {
+                                            return (kk >= k - 1 && kk <= k + 3)
+                                                ? s_r(kk % 5, lj_g, li_g)
+                                                : eval_2c_r_col(jg, jp_g, ig, im2_c_g, im2_n_g, kk);
+                                        };
+                                        auto get_q = [&](int kk) {
+                                            return (kk >= k - 2 && kk <= k + 3)
+                                                ? s_q(kk % 6, lj_g, li_g)
+                                                : eval_2c_q_col(jg, jp_g, ig, gj_g, gjp_g, gi_g,
+                                                                f_v_g, m_n_g, slope_n_g, flat0_n_g,
+                                                                h1c_g, h2c_g, h1n_g, h2n_g, kk);
+                                        };
+                                        float fr_cur = 0.0f, fq_cur = 0.0f;
+                                        if (k < nz - 1) {
+                                            const float om_f = 0.5f * (static_cast<float>(w_b(jg, ig, k + 1)) +
+                                                                       static_cast<float>(w_b(jp_g, ig, k + 1)));
+                                            ffsl_z_face_1s_f32(k + 1, nz, om_f * dt_half_f, false, get_dz, get_r, get_q, fr_cur, fq_cur);
                                         }
+                                        const float dzk     = get_dz(k);
+                                        const float m_old_k = s_r(k % 5, lj_g, li_g) * dzk;
+                                        const float m_new_k = m_old_k - (fr_cur - fr_prev);
+                                        const float m_floor = 1.0e-12f * dzk;
+                                        rb(jg, ig, k) = Kokkos::max(m_floor, m_new_k) / dzk;
+                                        const float q_c = s_q(k % 6, lj_g, li_g);
+                                        qb(jg, ig, k) = (m_new_k > m_floor) ? ((m_old_k * q_c - (fq_cur - fq_prev)) / m_new_k) : q_c;
+                                        fr_prev = fr_cur;
+                                        fq_prev = fq_cur;
                                     }
                                     team.team_barrier();
                                 }
                             } else {
                                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, T * T), [&](int idx) {
-                                    const int lj = idx / T, li = idx - lj * T;
+                                    const int lj = idx >> 4, li = idx & 15;
                                     if (lj >= jcnt || li >= icnt) return;
                                     const int j  = j0 + lj, i = i0 + li;
                                     const int jp = (j + 1 == ny) ? 0 : (j + 1);
+                                    const int gj = ng + j, gjp = ng + jp, gi = ng + i;
+                                    const double im2_c = use_msf ? static_cast<double>(im2f(j, i))  : 1.0;
+                                    const double im2_n = use_msf ? static_cast<double>(im2f(jp, i)) : 1.0;
+                                    const double f_v   = has_cor ? (0.5 * (cor(j, i) + cor(jp, i))) : 0.0;
+                                    const double m_n   = msf_face_y(m2d, use_msf, j, jp, i);
+                                    const bool slope_n = (fmask(j, i) & FLAT_SLOPE_N) != 0u;
+                                    const float h1c = h1_2d(j, i), h2c = h2_2d(j, i);
+                                    const float h1n = slope_n ? h1_2d(jp, i) : h1c;
+                                    const float h2n = slope_n ? h2_2d(jp, i) : h2c;
+                                    const bool flat0_n = use_flat_lut_s2 && !slope_n && (h1c == 0.0f) && (h2c == 0.0f);
                                     float r_col[MAX_NZ], q_col[MAX_NZ];
                                     for (int k = 0; k < nz; ++k) {
-                                        r_col[k] = eval_2c_r(j, i, k);
-                                        q_col[k] = eval_2c_q(j, i, k);
+                                        r_col[k] = eval_2c_r_col(j, jp, i, im2_c, im2_n, k);
+                                        q_col[k] = eval_2c_q_col(j, jp, i, gj, gjp, gi, f_v, m_n, slope_n, flat0_n,
+                                                                 h1c, h2c, h1n, h2n, k);
                                     }
-                                    auto get_dz = [&](int k) { return dz_stv_acc.eval_f32(j, i, k); };
+                                    auto get_dz = [&](int k) {
+                                        return slope_n
+                                            ? (0.5f * (dz_grid.eval_col_f32(h1c, h2c, k) + dz_grid.eval_col_f32(h1n, h2n, k)))
+                                            : dz_grid.eval_col_f32(h1c, h2c, k);
+                                    };
                                     auto get_r  = [&](int k) { return r_col[k]; };
                                     auto get_q  = [&](int k) { return q_col[k]; };
                                     float fr_prev = 0.0f, fq_prev = 0.0f;
@@ -12528,22 +12617,28 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                         const float h1c = h1_2d(j, i), h2c = h2_2d(j, i);
                         const float h1n = slope_n ? h1_2d(jp, i) : h1c;
                         const float h2n = slope_n ? h2_2d(jp, i) : h2c;
+                        const bool flat0_n = use_flat_lut_s2 && !slope_n && (h1c == 0.0f) && (h2c == 0.0f);
                         float r_col[MAX_NZ], q_col[MAX_NZ];
                         for (int k = 0; k < nz; ++k) {
                             r_col[k] = static_cast<float>(0.5 * (im2_c * rdry(e, k, j, i) + im2_n * rdry(e, k, jp, i)));
                             const double phin_c = phys::cp * static_cast<double>(s_pip(e, k, gj, gi));
                             const double phin_n = phys::cp * static_cast<double>(s_pip(e, k, gjp, gi));
                             double dphi_dy = (phin_n - phin_c) * inv_dy;
-                            const Real z_c_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, k));
-                            double thv_f = static_cast<double>(r_thvb.eval_at_z(z_c_r));
-                            if (slope_n) {
-                                const Real z_n_r = static_cast<Real>(h_zs.eval_col(h1n, h2n, k));
-                                const double zy_n = (static_cast<double>(z_n_r) - static_cast<double>(z_c_r)) * inv_dy;
-                                if (zy_n != 0.0) {
-                                    dphi_dy -= zy_n * 0.5 * (static_cast<double>(rc_gz(j, i, k)) +
-                                                             static_cast<double>(rc_gz(jp, i, k)));
+                            double thv_f;
+                            if (flat0_n) {
+                                thv_f = static_cast<double>(f2_thvb(k));
+                            } else {
+                                const Real z_c_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, k));
+                                thv_f = static_cast<double>(r_thvb.eval_at_z(z_c_r));
+                                if (slope_n) {
+                                    const Real z_n_r = static_cast<Real>(h_zs.eval_col(h1n, h2n, k));
+                                    const double zy_n = (static_cast<double>(z_n_r) - static_cast<double>(z_c_r)) * inv_dy;
+                                    if (zy_n != 0.0) {
+                                        dphi_dy -= zy_n * 0.5 * (static_cast<double>(rc_gz(j, i, k)) +
+                                                                 static_cast<double>(rc_gz(jp, i, k)));
+                                    }
+                                    thv_f = 0.5 * (thv_f + static_cast<double>(r_thvb.eval_at_z(z_n_r)));
                                 }
-                                thv_f = 0.5 * (thv_f + static_cast<double>(r_thvb.eval_at_z(z_n_r)));
                             }
                             double cor_v = 0.0;
                             if (has_cor) {
@@ -12556,7 +12651,11 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                             q_col[k] = static_cast<float>(static_cast<double>(s_v(e, k, gj + 1, gi)) +
                                                           beta * dt * (cor_v - m_n * thv_f * dphi_dy));
                         }
-                        auto get_dz = [&](int k) { return dz_stv_acc.eval_f32(j, i, k); };
+                        auto get_dz = [&](int k) {
+                            return slope_n
+                                ? (0.5f * (dz_grid.eval_col_f32(h1c, h2c, k) + dz_grid.eval_col_f32(h1n, h2n, k)))
+                                : dz_grid.eval_col_f32(h1c, h2c, k);
+                        };
                         auto get_r  = [&](int k) { return r_col[k]; };
                         auto get_q  = [&](int k) { return q_col[k]; };
                         float fr_prev = 0.0f, fq_prev = 0.0f;
@@ -12652,26 +12751,30 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
             report_first_nan_3d("Step2C_V", "v_adv", chk_step, e, chk_ne, ny + 1, nx, nz, v_a);
         }
 
-        // 2D. FFSL-4 + FFSL-2: Fused Step 2D setup + Z1 sweep for interior w* -> (rb, qb)
-        //     Eliminates ~7.8 GB/step ra/qa HBM3 roundtrip + 32x33 bank-free 5+6 slice SRAM ring on GPU!
+        // 2D. Perf #1 (FFSL-4 + FFSL-2): Fused Step 2D setup + Z1 sweep for interior w* -> (rb, qb)
+        //     16x17 bank-free 5+6 slice SRAM ring (11.7 KB, 256 threads = 1 col/thread -> 4-8 blocks/SM on SM90,
+        //     4x fewer registers, hoisted 2D invariants + flat-LUT fast path eliminating sin() on flat cols)!
         if (nz > 1) {
             const int nwi = nz - 1;
             if (nwi <= MAX_NZ) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
                 {
                     using FfslScratchF3D = Kokkos::View<float***, Kokkos::LayoutRight, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-                    const int ntx = (nx + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
-                    const int nty = (ny + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
+                    constexpr int T2M    = TILE_N;
+                    constexpr int T2MPAD = TILE_N + 1;
+                    const int ntx = (nx + T2M - 1) / T2M;
+                    const int nty = (ny + T2M - 1) / T2M;
                     const size_t shmem_2d_req =
-                        FfslScratchF3D::shmem_size(5, FFSL_TRANS_TILE, FFSL_TRANS_PAD) +
-                        FfslScratchF3D::shmem_size(6, FFSL_TRANS_TILE, FFSL_TRANS_PAD);
+                        FfslScratchF3D::shmem_size(5, T2M, T2MPAD) +
+                        FfslScratchF3D::shmem_size(6, T2M, T2MPAD);
                     const size_t shmem_2d_max = static_cast<size_t>(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
                     const bool use_sram_2d = (shmem_2d_req + 768u <= shmem_2d_max);
                     Kokkos::parallel_for(
                         "gale3d.ffsl_2d_setup_z1_sram",
                         make_gale_trans_team_policy(nty * ntx, use_sram_2d ? shmem_2d_req : 0u),
                         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
-                            constexpr int T = FFSL_TRANS_TILE;
+                            constexpr int T    = TILE_N;
+                            constexpr int TPAD = TILE_N + 1;
                             const int tx   = team.league_rank() % ntx;
                             const int ty   = team.league_rank() / ntx;
                             const int j0   = ty * T;
@@ -12679,19 +12782,25 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                             const int jcnt = Kokkos::min(int(T), ny - j0);
                             const int icnt = Kokkos::min(int(T), nx - i0);
 
-                            auto eval_2d_r = [&](int j, int i, int kk) -> float {
-                                const double im2_c = use_msf ? static_cast<double>(im2f(j, i)) : 1.0;
+                            auto eval_2d_r_col = [&](int j, int i, double im2_c, int kk) -> float {
                                 return static_cast<float>(im2_c * 0.5 * (rdry(e, kk, j, i) + rdry(e, kk + 1, j, i)));
                             };
-                            auto eval_2d_q = [&](int j, int i, int kk) -> float {
-                                const int gj = ng + j, gi = ng + i;
-                                const float h1c = h1_2d(j, i), h2c = h2_2d(j, i);
-                                const bool load_qcond = has_moist && (!use_qcond_mask || qcond_mask(j / TILE_N, i / TILE_N) != 0ULL);
+                            auto eval_2d_q_col = [&](int gj, int gi, float h1c, float h2c,
+                                                     bool flat0, bool load_qcond, int kk) -> float {
                                 double dzm = 0.0, thvm = 0.0, rw = 0.0, dwk = 1.0;
-                                compute_ray_dw_hoisted(h_zs, r_thvb, h1c, h2c, kk, adt, n2_floor, ray_z0, ray_depth, ray_amp,
-                                                       dzm, thvm, rw, dwk);
-                                const Real z0_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, kk));
-                                const Real z1_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, kk + 1));
+                                Real z0_r, z1_r;
+                                if (flat0) {
+                                    dzm  = static_cast<double>(f2_dzm(kk));
+                                    thvm = static_cast<double>(f2_thvm(kk));
+                                    rw   = static_cast<double>(f2_rw(kk));
+                                    z0_r = static_cast<Real>(f2_zs(kk));
+                                    z1_r = static_cast<Real>(f2_zs(kk + 1));
+                                } else {
+                                    compute_ray_dw_hoisted(h_zs, r_thvb, h1c, h2c, kk, adt, n2_floor, ray_z0, ray_depth, ray_amp,
+                                                           dzm, thvm, rw, dwk);
+                                    z0_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, kk));
+                                    z1_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, kk + 1));
+                                }
                                 const double phin_lo = phys::cp * static_cast<double>(s_pip(e, kk, gj, gi));
                                 const double phin_hi = phys::cp * static_cast<double>(s_pip(e, kk + 1, gj, gi));
                                 const double dphi_dz = (phin_hi - phin_lo) / dzm;
@@ -12712,77 +12821,84 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                 return static_cast<float>(wn_k + beta * dt * (-thvm * dphi_dz + phys::g * (thvpn_m / thvm - qcond) - rw * wn_k));
                             };
 
-                            if (use_sram_2d && team.team_size() == 256) {
-                                FfslScratchF3D s_r(team.team_scratch(0), 5, T, FFSL_TRANS_PAD);
-                                FfslScratchF3D s_q(team.team_scratch(0), 6, T, FFSL_TRANS_PAD);
-                                const int tid0    = team.team_rank();
-                                const int lj_g    = tid0 & 31;
-                                const int li_base = tid0 >> 5;
-                                const int li_r    = tid0 & 31;
-                                const int lj_base = tid0 >> 5;
+                            if (use_sram_2d && team.team_size() == T * T) {
+                                FfslScratchF3D s_r(team.team_scratch(0), 5, T, TPAD);
+                                FfslScratchF3D s_q(team.team_scratch(0), 6, T, TPAD);
+                                const int tid0 = team.team_rank();
+                                const int lj_g = tid0 & 15;
+                                const int li_g = tid0 >> 4;
+                                const int li_r = tid0 & 15;
+                                const int lj_r = tid0 >> 4;
+                                const bool ok_g = (lj_g < jcnt && li_g < icnt);
+                                const bool ok_r = (lj_r < jcnt && li_r < icnt);
 
-                                // Producer carries level-k values across kn = 0..nwi-1 so each 4D level is read ONCE!
-                                double r_lo_p[4], phin_lo_p[4], thvpn_lo_p[4], qcond_lo_p[4];
-                                for (int r = 0; r < 4; ++r) {
-                                    const int lj_r = lj_base + r * 8;
-                                    if (lj_r < jcnt && li_r < icnt) {
-                                        const int jr = j0 + lj_r, ir = i0 + li_r;
-                                        const int gj = ng + jr, gi = ng + ir;
-                                        const float h1c = h1_2d(jr, ir), h2c = h2_2d(jr, ir);
-                                        const bool load_qcond = has_moist && (!use_qcond_mask || qcond_mask(jr / TILE_N, ir / TILE_N) != 0ULL);
-                                        const Real z0_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, 0));
-                                        r_lo_p[r]     = rdry(e, 0, jr, ir);
-                                        phin_lo_p[r]  = phys::cp * static_cast<double>(s_pip(e, 0, gj, gi));
-                                        thvpn_lo_p[r] = compute_thvp_hoisted(static_cast<double>(s_thp(e, 0, gj, gi)), z0_r,
-                                                                             r_thb, r_qvb, s_qv, e, 0, gj, gi, has_moist);
-                                        qcond_lo_p[r] = load_qcond
-                                                            ? (static_cast<double>(s_qc(e, 0, gj, gi) + s_qr(e, 0, gj, gi) + s_qi(e, 0, gj, gi)) +
-                                                               (has_2cat ? static_cast<double>(s_qi2(e, 0, gj, gi)) : 0.0))
-                                                            : 0.0;
-                                    } else {
-                                        r_lo_p[r] = phin_lo_p[r] = thvpn_lo_p[r] = qcond_lo_p[r] = 0.0;
-                                    }
+                                // Producer 2D column invariants (1 col/thread — hoisted ONCE!)
+                                const int jr   = j0 + lj_r, ir = i0 + li_r;
+                                const int gj_r = ng + jr, gi_r = ng + ir;
+                                const double im2_c_r   = (ok_r && use_msf) ? static_cast<double>(im2f(jr, ir)) : 1.0;
+                                const float h1c_r      = ok_r ? h1_2d(jr, ir) : 0.0f;
+                                const float h2c_r      = ok_r ? h2_2d(jr, ir) : 0.0f;
+                                const bool flat0_r     = use_flat_lut_s2 && (h1c_r == 0.0f) && (h2c_r == 0.0f);
+                                const bool load_qc_r   = ok_r && has_moist && (!use_qcond_mask || qcond_mask(jr / TILE_N, ir / TILE_N) != 0ULL);
+
+                                // Consumer 2D column invariants (1 col/thread — hoisted ONCE!)
+                                const int jg   = j0 + lj_g, ig = i0 + li_g;
+                                const int gj_g = ng + jg, gi_g = ng + ig;
+                                const double im2_c_g   = (ok_g && use_msf) ? static_cast<double>(im2f(jg, ig)) : 1.0;
+                                const float h1c_g      = ok_g ? h1_2d(jg, ig) : 0.0f;
+                                const float h2c_g      = ok_g ? h2_2d(jg, ig) : 0.0f;
+                                const bool flat0_g     = use_flat_lut_s2 && (h1c_g == 0.0f) && (h2c_g == 0.0f);
+                                const bool load_qc_g   = ok_g && has_moist && (!use_qcond_mask || qcond_mask(jg / TILE_N, ig / TILE_N) != 0ULL);
+
+                                // Producer carries level-k values across kn = 0..nwi-1 (scalar registers, 4x fewer regs!)
+                                double r_lo_p = 0.0, phin_lo_p = 0.0, thvpn_lo_p = 0.0, qcond_lo_p = 0.0;
+                                if (ok_r) {
+                                    const Real z0_r = flat0_r ? static_cast<Real>(f2_zs(0)) : static_cast<Real>(h_zs.eval_col(h1c_r, h2c_r, 0));
+                                    r_lo_p     = rdry(e, 0, jr, ir);
+                                    phin_lo_p  = phys::cp * static_cast<double>(s_pip(e, 0, gj_r, gi_r));
+                                    thvpn_lo_p = compute_thvp_hoisted(static_cast<double>(s_thp(e, 0, gj_r, gi_r)), z0_r,
+                                                                      r_thb, r_qvb, s_qv, e, 0, gj_r, gi_r, has_moist);
+                                    qcond_lo_p = load_qc_r
+                                                     ? (static_cast<double>(s_qc(e, 0, gj_r, gi_r) + s_qr(e, 0, gj_r, gi_r) + s_qi(e, 0, gj_r, gi_r)) +
+                                                        (has_2cat ? static_cast<double>(s_qi2(e, 0, gj_r, gi_r)) : 0.0))
+                                                     : 0.0;
                                 }
                                 auto produce_2d_level = [&](int kn) {
-                                    const int sr = kn % 5;
-                                    const int sq = kn % 6;
-                                    for (int r = 0; r < 4; ++r) {
-                                        const int lj_r = lj_base + r * 8;
-                                        if (lj_r < jcnt && li_r < icnt) {
-                                            const int jr = j0 + lj_r, ir = i0 + li_r;
-                                            const int gj = ng + jr, gi = ng + ir;
-                                            const double im2_c = use_msf ? static_cast<double>(im2f(jr, ir)) : 1.0;
-                                            const float h1c = h1_2d(jr, ir), h2c = h2_2d(jr, ir);
-                                            const bool load_qcond = has_moist && (!use_qcond_mask || qcond_mask(jr / TILE_N, ir / TILE_N) != 0ULL);
-                                            const double r_hi = rdry(e, kn + 1, jr, ir);
-                                            s_r(sr, lj_r, li_r) = static_cast<float>(im2_c * 0.5 * (r_lo_p[r] + r_hi));
-                                            double dzm = 0.0, thvm = 0.0, rw = 0.0, dwk = 1.0;
-                                            compute_ray_dw_hoisted(h_zs, r_thvb, h1c, h2c, kn, adt, n2_floor, ray_z0, ray_depth, ray_amp,
-                                                                   dzm, thvm, rw, dwk);
-                                            const Real z1_r       = static_cast<Real>(h_zs.eval_col(h1c, h2c, kn + 1));
-                                            const double phin_hi  = phys::cp * static_cast<double>(s_pip(e, kn + 1, gj, gi));
-                                            const double dphi_dz  = (phin_hi - phin_lo_p[r]) / dzm;
-                                            const double thvpn_hi = compute_thvp_hoisted(static_cast<double>(s_thp(e, kn + 1, gj, gi)), z1_r,
-                                                                                         r_thb, r_qvb, s_qv, e, kn + 1, gj, gi, has_moist);
-                                            const double thvpn_m  = 0.5 * (thvpn_lo_p[r] + thvpn_hi);
-                                            const double qcond_hi = load_qcond
-                                                                        ? (static_cast<double>(s_qc(e, kn + 1, gj, gi) + s_qr(e, kn + 1, gj, gi) + s_qi(e, kn + 1, gj, gi)) +
-                                                                           (has_2cat ? static_cast<double>(s_qi2(e, kn + 1, gj, gi)) : 0.0))
-                                                                        : 0.0;
-                                            const double qcond = load_qcond ? (0.5 * (qcond_lo_p[r] + qcond_hi)) : 0.0;
-                                            const double wn_k  = static_cast<double>(s_w(e, kn + 1, gj, gi));
-                                            s_q(sq, lj_r, li_r) = static_cast<float>(
-                                                wn_k + beta * dt * (-thvm * dphi_dz + phys::g * (thvpn_m / thvm - qcond) - rw * wn_k));
-                                            r_lo_p[r]     = r_hi;
-                                            phin_lo_p[r]  = phin_hi;
-                                            thvpn_lo_p[r] = thvpn_hi;
-                                            qcond_lo_p[r] = qcond_hi;
-                                        }
+                                    if (!ok_r) return;
+                                    const double r_hi = rdry(e, kn + 1, jr, ir);
+                                    s_r(kn % 5, lj_r, li_r) = static_cast<float>(im2_c_r * 0.5 * (r_lo_p + r_hi));
+                                    double dzm = 0.0, thvm = 0.0, rw = 0.0, dwk = 1.0;
+                                    Real z1_r;
+                                    if (flat0_r) {
+                                        dzm  = static_cast<double>(f2_dzm(kn));
+                                        thvm = static_cast<double>(f2_thvm(kn));
+                                        rw   = static_cast<double>(f2_rw(kn));
+                                        z1_r = static_cast<Real>(f2_zs(kn + 1));
+                                    } else {
+                                        compute_ray_dw_hoisted(h_zs, r_thvb, h1c_r, h2c_r, kn, adt, n2_floor, ray_z0, ray_depth, ray_amp,
+                                                               dzm, thvm, rw, dwk);
+                                        z1_r = static_cast<Real>(h_zs.eval_col(h1c_r, h2c_r, kn + 1));
                                     }
+                                    const double phin_hi  = phys::cp * static_cast<double>(s_pip(e, kn + 1, gj_r, gi_r));
+                                    const double dphi_dz  = (phin_hi - phin_lo_p) / dzm;
+                                    const double thvpn_hi = compute_thvp_hoisted(static_cast<double>(s_thp(e, kn + 1, gj_r, gi_r)), z1_r,
+                                                                                 r_thb, r_qvb, s_qv, e, kn + 1, gj_r, gi_r, has_moist);
+                                    const double thvpn_m  = 0.5 * (thvpn_lo_p + thvpn_hi);
+                                    const double qcond_hi = load_qc_r
+                                                                ? (static_cast<double>(s_qc(e, kn + 1, gj_r, gi_r) + s_qr(e, kn + 1, gj_r, gi_r) + s_qi(e, kn + 1, gj_r, gi_r)) +
+                                                                   (has_2cat ? static_cast<double>(s_qi2(e, kn + 1, gj_r, gi_r)) : 0.0))
+                                                                : 0.0;
+                                    const double qcond = load_qc_r ? (0.5 * (qcond_lo_p + qcond_hi)) : 0.0;
+                                    const double wn_k  = static_cast<double>(s_w(e, kn + 1, gj_r, gi_r));
+                                    s_q(kn % 6, lj_r, li_r) = static_cast<float>(
+                                        wn_k + beta * dt * (-thvm * dphi_dz + phys::g * (thvpn_m / thvm - qcond) - rw * wn_k));
+                                    r_lo_p     = r_hi;
+                                    phin_lo_p  = phin_hi;
+                                    thvpn_lo_p = thvpn_hi;
+                                    qcond_lo_p = qcond_hi;
                                 };
 
-                                float fr_prev[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                                float fq_prev[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                                float fr_prev = 0.0f, fq_prev = 0.0f;
 
                                 const int k_pre = Kokkos::min(nwi, 4);
                                 for (int kp = 0; kp < k_pre; ++kp) {
@@ -12795,46 +12911,48 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                         produce_2d_level(k + 3);
                                         team.team_barrier();
                                     }
-                                    for (int r = 0; r < 4; ++r) {
-                                        const int li_g = li_base + r * 8;
-                                        if (lj_g < jcnt && li_g < icnt) {
-                                            const int jg = j0 + lj_g, ig = i0 + li_g;
-                                            auto get_dz = [&](int kk) { return dz_stw_acc.eval_f32(jg, ig, kk); };
-                                            auto get_r  = [&](int kk) {
-                                                return (kk >= k - 1 && kk <= k + 3) ? s_r(kk % 5, lj_g, li_g) : eval_2d_r(jg, ig, kk);
-                                            };
-                                            auto get_q  = [&](int kk) {
-                                                return (kk >= k - 2 && kk <= k + 3) ? s_q(kk % 6, lj_g, li_g) : eval_2d_q(jg, ig, kk);
-                                            };
-                                            float fr_cur = 0.0f, fq_cur = 0.0f;
-                                            if (k < nwi - 1) {
-                                                const float om_f = 0.5f * (static_cast<float>(w_b(jg, ig, k + 1)) +
-                                                                           static_cast<float>(w_b(jg, ig, k + 2)));
-                                                ffsl_z_face_1s_f32(k + 1, nwi, om_f * dt_half_f, false, get_dz, get_r, get_q, fr_cur, fq_cur);
-                                            }
-                                            const float dzk     = get_dz(k);
-                                            const float m_old_k = s_r(k % 5, lj_g, li_g) * dzk;
-                                            const float m_new_k = m_old_k - (fr_cur - fr_prev[r]);
-                                            const float m_floor = 1.0e-12f * dzk;
-                                            rb(jg, ig, k) = Kokkos::max(m_floor, m_new_k) / dzk;
-                                            const float q_c = s_q(k % 6, lj_g, li_g);
-                                            qb(jg, ig, k) = (m_new_k > m_floor) ? ((m_old_k * q_c - (fq_cur - fq_prev[r])) / m_new_k) : q_c;
-                                            fr_prev[r] = fr_cur;
-                                            fq_prev[r] = fq_cur;
+                                    if (ok_g) {
+                                        auto get_dz = [&](int kk) { return dz_stw_acc.eval_col_f32(h1c_g, h2c_g, kk); };
+                                        auto get_r  = [&](int kk) {
+                                            return (kk >= k - 1 && kk <= k + 3)
+                                                ? s_r(kk % 5, lj_g, li_g)
+                                                : eval_2d_r_col(jg, ig, im2_c_g, kk);
+                                        };
+                                        auto get_q  = [&](int kk) {
+                                            return (kk >= k - 2 && kk <= k + 3)
+                                                ? s_q(kk % 6, lj_g, li_g)
+                                                : eval_2d_q_col(gj_g, gi_g, h1c_g, h2c_g, flat0_g, load_qc_g, kk);
+                                        };
+                                        float fr_cur = 0.0f, fq_cur = 0.0f;
+                                        if (k < nwi - 1) {
+                                            const float om_f = 0.5f * (static_cast<float>(w_b(jg, ig, k + 1)) +
+                                                                       static_cast<float>(w_b(jg, ig, k + 2)));
+                                            ffsl_z_face_1s_f32(k + 1, nwi, om_f * dt_half_f, false, get_dz, get_r, get_q, fr_cur, fq_cur);
                                         }
+                                        const float dzk     = get_dz(k);
+                                        const float m_old_k = s_r(k % 5, lj_g, li_g) * dzk;
+                                        const float m_new_k = m_old_k - (fr_cur - fr_prev);
+                                        const float m_floor = 1.0e-12f * dzk;
+                                        rb(jg, ig, k) = Kokkos::max(m_floor, m_new_k) / dzk;
+                                        const float q_c = s_q(k % 6, lj_g, li_g);
+                                        qb(jg, ig, k) = (m_new_k > m_floor) ? ((m_old_k * q_c - (fq_cur - fq_prev)) / m_new_k) : q_c;
+                                        fr_prev = fr_cur;
+                                        fq_prev = fq_cur;
                                     }
                                     team.team_barrier();
                                 }
                             } else {
                                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, T * T), [&](int idx) {
-                                    const int lj = idx / T, li = idx - lj * T;
+                                    const int lj = idx >> 4, li = idx & 15;
                                     if (lj >= jcnt || li >= icnt) return;
                                     const int j = j0 + lj, i = i0 + li;
                                     const int gj = ng + j, gi = ng + i;
                                     const double im2_c = use_msf ? static_cast<double>(im2f(j, i)) : 1.0;
                                     const float h1c = h1_2d(j, i), h2c = h2_2d(j, i);
+                                    const bool flat0 = use_flat_lut_s2 && (h1c == 0.0f) && (h2c == 0.0f);
                                     const bool load_qcond = has_moist && (!use_qcond_mask || qcond_mask(j / TILE_N, i / TILE_N) != 0ULL);
-                                    const Real z0_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, 0));
+                                    const Real z0_r = flat0 ? static_cast<Real>(f2_zs(0)) : static_cast<Real>(h_zs.eval_col(h1c, h2c, 0));
+                                    double r_lo     = rdry(e, 0, j, i);
                                     double phin_lo  = phys::cp * static_cast<double>(s_pip(e, 0, gj, gi));
                                     double thvpn_lo = compute_thvp_hoisted(static_cast<double>(s_thp(e, 0, gj, gi)), z0_r,
                                                                            r_thb, r_qvb, s_qv, e, 0, gj, gi, has_moist);
@@ -12844,11 +12962,20 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                                           : 0.0;
                                     float r_col[MAX_NZ], q_col[MAX_NZ];
                                     for (int k = 0; k < nwi; ++k) {
-                                        r_col[k] = static_cast<float>(im2_c * 0.5 * (rdry(e, k, j, i) + rdry(e, k + 1, j, i)));
+                                        const double r_hi = rdry(e, k + 1, j, i);
+                                        r_col[k] = static_cast<float>(im2_c * 0.5 * (r_lo + r_hi));
                                         double dzm = 0.0, thvm = 0.0, rw = 0.0, dwk = 1.0;
-                                        compute_ray_dw_hoisted(h_zs, r_thvb, h1c, h2c, k, adt, n2_floor, ray_z0, ray_depth, ray_amp,
-                                                               dzm, thvm, rw, dwk);
-                                        const Real z1_r       = static_cast<Real>(h_zs.eval_col(h1c, h2c, k + 1));
+                                        Real z1_r;
+                                        if (flat0) {
+                                            dzm  = static_cast<double>(f2_dzm(k));
+                                            thvm = static_cast<double>(f2_thvm(k));
+                                            rw   = static_cast<double>(f2_rw(k));
+                                            z1_r = static_cast<Real>(f2_zs(k + 1));
+                                        } else {
+                                            compute_ray_dw_hoisted(h_zs, r_thvb, h1c, h2c, k, adt, n2_floor, ray_z0, ray_depth, ray_amp,
+                                                                   dzm, thvm, rw, dwk);
+                                            z1_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, k + 1));
+                                        }
                                         const double phin_hi  = phys::cp * static_cast<double>(s_pip(e, k + 1, gj, gi));
                                         const double dphi_dz  = (phin_hi - phin_lo) / dzm;
                                         const double thvpn_hi = compute_thvp_hoisted(static_cast<double>(s_thp(e, k + 1, gj, gi)), z1_r,
@@ -12861,9 +12988,9 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                         const double qcond    = load_qcond ? (0.5 * (qcond_lo + qcond_hi)) : 0.0;
                                         const double wn_k     = static_cast<double>(s_w(e, k + 1, gj, gi));
                                         q_col[k] = static_cast<float>(wn_k + beta * dt * (-thvm * dphi_dz + phys::g * (thvpn_m / thvm - qcond) - rw * wn_k));
-                                        phin_lo = phin_hi; thvpn_lo = thvpn_hi; qcond_lo = qcond_hi;
+                                        r_lo = r_hi; phin_lo = phin_hi; thvpn_lo = thvpn_hi; qcond_lo = qcond_hi;
                                     }
-                                    auto get_dz = [&](int k) { return dz_stw_acc.eval_f32(j, i, k); };
+                                    auto get_dz = [&](int k) { return dz_stw_acc.eval_col_f32(h1c, h2c, k); };
                                     auto get_r  = [&](int k) { return r_col[k]; };
                                     auto get_q  = [&](int k) { return q_col[k]; };
                                     float fr_prev = 0.0f, fq_prev = 0.0f;
@@ -12895,8 +13022,10 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                         const int gj = ng + j, gi = ng + i;
                         const double im2_c = use_msf ? static_cast<double>(im2f(j, i)) : 1.0;
                         const float h1c = h1_2d(j, i), h2c = h2_2d(j, i);
+                        const bool flat0 = use_flat_lut_s2 && (h1c == 0.0f) && (h2c == 0.0f);
                         const bool load_qcond = has_moist && (!use_qcond_mask || qcond_mask(j / TILE_N, i / TILE_N) != 0ULL);
-                        const Real z0_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, 0));
+                        const Real z0_r = flat0 ? static_cast<Real>(f2_zs(0)) : static_cast<Real>(h_zs.eval_col(h1c, h2c, 0));
+                        double r_lo     = rdry(e, 0, j, i);
                         double phin_lo  = phys::cp * static_cast<double>(s_pip(e, 0, gj, gi));
                         double thvpn_lo = compute_thvp_hoisted(static_cast<double>(s_thp(e, 0, gj, gi)), z0_r,
                                                                r_thb, r_qvb, s_qv, e, 0, gj, gi, has_moist);
@@ -12906,11 +13035,20 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                               : 0.0;
                         float r_col[MAX_NZ], q_col[MAX_NZ];
                         for (int k = 0; k < nwi; ++k) {
-                            r_col[k] = static_cast<float>(im2_c * 0.5 * (rdry(e, k, j, i) + rdry(e, k + 1, j, i)));
+                            const double r_hi = rdry(e, k + 1, j, i);
+                            r_col[k] = static_cast<float>(im2_c * 0.5 * (r_lo + r_hi));
                             double dzm = 0.0, thvm = 0.0, rw = 0.0, dwk = 1.0;
-                            compute_ray_dw_hoisted(h_zs, r_thvb, h1c, h2c, k, adt, n2_floor, ray_z0, ray_depth, ray_amp,
-                                                   dzm, thvm, rw, dwk);
-                            const Real z1_r       = static_cast<Real>(h_zs.eval_col(h1c, h2c, k + 1));
+                            Real z1_r;
+                            if (flat0) {
+                                dzm  = static_cast<double>(f2_dzm(k));
+                                thvm = static_cast<double>(f2_thvm(k));
+                                rw   = static_cast<double>(f2_rw(k));
+                                z1_r = static_cast<Real>(f2_zs(k + 1));
+                            } else {
+                                compute_ray_dw_hoisted(h_zs, r_thvb, h1c, h2c, k, adt, n2_floor, ray_z0, ray_depth, ray_amp,
+                                                       dzm, thvm, rw, dwk);
+                                z1_r = static_cast<Real>(h_zs.eval_col(h1c, h2c, k + 1));
+                            }
                             const double phin_hi  = phys::cp * static_cast<double>(s_pip(e, k + 1, gj, gi));
                             const double dphi_dz  = (phin_hi - phin_lo) / dzm;
                             const double thvpn_hi = compute_thvp_hoisted(static_cast<double>(s_thp(e, k + 1, gj, gi)), z1_r,
@@ -12923,11 +13061,12 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                             const double qcond    = load_qcond ? (0.5 * (qcond_lo + qcond_hi)) : 0.0;
                             const double wn_k     = static_cast<double>(s_w(e, k + 1, gj, gi));
                             q_col[k] = static_cast<float>(wn_k + beta * dt * (-thvm * dphi_dz + phys::g * (thvpn_m / thvm - qcond) - rw * wn_k));
+                            r_lo     = r_hi;
                             phin_lo  = phin_hi;
                             thvpn_lo = thvpn_hi;
                             qcond_lo = qcond_hi;
                         }
-                        auto get_dz = [&](int k) { return dz_stw_acc.eval_f32(j, i, k); };
+                        auto get_dz = [&](int k) { return dz_stw_acc.eval_col_f32(h1c, h2c, k); };
                         auto get_r  = [&](int k) { return r_col[k]; };
                         auto get_q  = [&](int k) { return q_col[k]; };
                         float fr_prev = 0.0f, fq_prev = 0.0f;
