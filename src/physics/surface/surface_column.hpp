@@ -609,6 +609,8 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
     constexpr bool has_snow_subl_cb    = requires(SurfaceColumnAccessor& c) { c.add_snow_subl(Real(0.0)); };
     constexpr bool has_urban_runoff_cb = requires(SurfaceColumnAccessor& c) { c.add_urban_runoff(Real(0.0)); };
     constexpr bool has_flux_imp_cb     = requires(SurfaceColumnAccessor& c) { c.set_sfc_flux_imp(SolverReal(0.0)); };
+    constexpr bool has_spp_r_skin      = requires(const SurfaceColumnAccessor& c) { c.spp_r_skin(); };
+    constexpr bool has_spp_z0          = requires(const SurfaceColumnAccessor& c) { c.spp_z0(); };
 
     Real dz0_safe   = Kokkos::max(Real(5.0), col.dz0());
     Real dt_over_dz = dt_r / dz0_safe;
@@ -849,8 +851,13 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             if (f_snow > Real(0.25) && ts_l > t0_r) {
                 ts_l = t0_r;
             }
-            Real z0_snow = Kokkos::max(Real(0.005), Real(0.55) * col.z0_land());
-            Real z0_eff = (Real(1.0) - f_snow) * col.z0_land() + f_snow * z0_snow;
+            Real z0_land_eff = col.z0_land();
+            if constexpr (has_spp_z0) {
+                const Real m_z0 = col.spp_z0();
+                if (m_z0 != Real(1.0)) z0_land_eff = Kokkos::max(Real(1.0e-4), z0_land_eff * m_z0);
+            }
+            Real z0_snow = Kokkos::max(Real(0.005), Real(0.55) * z0_land_eff);
+            Real z0_eff = (Real(1.0) - f_snow) * z0_land_eff + f_snow * z0_snow;
             Real us_prev = Kokkos::max(Real(0.05), col.ustar());
             Real z0_for_h = Kokkos::min(Real(0.35), z0_eff);
             Real re_star = us_prev * z0_for_h / nu_air;
@@ -919,11 +926,15 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             const SolverReal dth_sk = static_cast<SolverReal>(th1) - ts0 / pi_sfc_l;
             const SolverReal s_stab = Kokkos::max(SolverReal(0.0), Kokkos::min(SolverReal(1.0),
                                       (dth_sk + SolverReal(0.5)) / SolverReal(2.0)));
-            const SolverReal r_skin_bare =
+            SolverReal r_skin_bare =
                 (g_clamped >= SolverReal(0.0))
                     ? ((SolverReal(1.0) - fs_s) * ((SolverReal(0.002) + SolverReal(0.003) * g_clamped) +
                                                    (SolverReal(0.003) + SolverReal(0.005) * g_clamped) * s_stab))
                     : ((SolverReal(1.0) - fs_s) * (SolverReal(0.003) + SolverReal(0.005) * s_stab));
+            if constexpr (has_spp_r_skin) {
+                const Real m_rs = col.spp_r_skin();
+                if (m_rs != Real(1.0)) r_skin_bare *= static_cast<SolverReal>(m_rs);
+            }
             const SolverReal r_snow  = Kokkos::min(SolverReal(0.5) * d_snow, SolverReal(0.035)) / SolverReal(0.30);
             const SolverReal g_skin  = SolverReal(1.0) / (r_soil0 + r_skin_bare + r_snow);
 
@@ -1162,8 +1173,13 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
 
             // Roughness & MOST exchange for ground (and urban) + canopy
             const Real us_prev = Kokkos::max(Real(0.05), col.ustar());
-            const Real z0_snow = Kokkos::max(Real(0.005), Real(0.55) * col.z0_land());
-            Real z0_gnd = (Real(1.0) - f_snow) * col.z0_land() + f_snow * z0_snow;
+            Real z0_land_eff = col.z0_land();
+            if constexpr (has_spp_z0) {
+                const Real m_z0 = col.spp_z0();
+                if (m_z0 != Real(1.0)) z0_land_eff = Kokkos::max(Real(1.0e-4), z0_land_eff * m_z0);
+            }
+            const Real z0_snow = Kokkos::max(Real(0.005), Real(0.55) * z0_land_eff);
+            Real z0_gnd = (Real(1.0) - f_snow) * z0_land_eff + f_snow * z0_snow;
             if (use_urban) {
                 z0_gnd = Kokkos::max(z0_gnd, (Real(1.0) - f_urb) * z0_gnd + f_urb * Real(0.40));
             }
@@ -1188,7 +1204,11 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             if (use_canopy) {
                 // Tall forest canopy uses full z1 (exact pi_2m parity) with bluff-body needle/branch z0h
                 z1_veg = z1;
-                const Real z0_veg = Kokkos::max(col.z0_land(), Real(0.05) + Real(0.85) * forest_val);
+                Real z0_veg = Kokkos::max(z0_land_eff, Real(0.05) + Real(0.85) * forest_val);
+                if constexpr (has_spp_z0) {
+                    const Real m_z0 = col.spp_z0();
+                    if (m_z0 != Real(1.0)) z0_veg = Kokkos::max(Real(1.0e-4), z0_veg * m_z0);
+                }
                 const Real z0_veg_h_in = Kokkos::min(Real(0.35), z0_veg);
                 const Real z0h_zil = z0_veg_h_in * Kokkos::exp(-Real(0.4) * Real(0.1) * Kokkos::sqrt(Kokkos::max(Real(0.0), us_prev * z0_veg_h_in / nu_air)));
                 const Real z0h_veg = Kokkos::max(Real(1.0e-5), Kokkos::max(z0h_zil, Real(0.25) * forest_val * z0_veg_h_in));
@@ -1401,10 +1421,14 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
                         ? ((SolverReal(1.0) - fs_s) * ((SolverReal(0.002) + SolverReal(0.003) * g_clamped) +
                                                        (SolverReal(0.003) + SolverReal(0.005) * g_clamped) * s_stab))
                         : ((SolverReal(1.0) - fs_s) * (SolverReal(0.003) + SolverReal(0.005) * s_stab));
-                const SolverReal r_skin_bare = use_urban
+                SolverReal r_skin_bare = use_urban
                                                    ? ((SolverReal(1.0) - static_cast<SolverReal>(f_urb)) * r_skin_nat +
                                                       static_cast<SolverReal>(f_urb) * SolverReal(0.0015))
                                                    : r_skin_nat;
+                if constexpr (has_spp_r_skin) {
+                    const Real m_rs = col.spp_r_skin();
+                    if (m_rs != Real(1.0)) r_skin_bare *= static_cast<SolverReal>(m_rs);
+                }
                 const SolverReal r_snow = Kokkos::min(SolverReal(0.5) * static_cast<SolverReal>(d_snow_m), SolverReal(0.035)) / SolverReal(0.30);
                 g_gnd_dn = SolverReal(1.0) / (r_soil0 + r_skin_bare + r_snow);
                 g_sn1_soil = g_gnd_dn;

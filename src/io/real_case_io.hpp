@@ -537,6 +537,7 @@ private:
 struct ForecastWriterOptions {
     MembersExportMode members_mode = MembersExportMode::All;
     ForecastCompression compress = ForecastCompression::Deflate;
+    OutputProfile out_profile = OutputProfile::Full;
     int sync_interval = 4;        // nc_sync every N frames (0 = sync only on close)
     size_t max_queue_depth = 2;   // Bounded FIFO depth for persistent async writer thread
 };
@@ -583,6 +584,7 @@ public:
                      ensemble::EnsembleDiagnostics& diag);
 
     ForecastCompression active_compression() const { return active_compress_; }
+    OutputProfile active_out_profile() const { return out_profile_; }
 
     void flush();
     void close();
@@ -611,6 +613,7 @@ private:
     int ncid_ = -1;
     MembersExportMode members_mode_ = MembersExportMode::All;
     ForecastCompression active_compress_ = ForecastCompression::Deflate;
+    OutputProfile out_profile_ = OutputProfile::Full;
     int sync_interval_ = 4;
     size_t max_queue_depth_ = 2;
     int time_step_ = 0;

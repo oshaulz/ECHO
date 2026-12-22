@@ -1,5 +1,6 @@
 #include "physics/surface/surface_layer.hpp"
 #include "physics/surface/surface_column.hpp"
+#include "ensemble/stochastic.hpp"
 
 namespace echo::surface {
 
@@ -7,6 +8,8 @@ namespace {
 
 struct CGridSurfaceColumn {
     int e, j, i;
+    bool use_spp;
+    ensemble::SPPFields spp;
     View4D<Real> v_u, v_v, v_thp, v_pip, v_qv;
     ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
     Grid::MetricView v_dz_s;
@@ -68,6 +71,8 @@ struct CGridSurfaceColumn {
     ECHO_INLINE Real& q2m()            { return v_q2m(e, j, i); }
     ECHO_INLINE Real& u10m()           { return v_u10m(e, j, i); }
     ECHO_INLINE Real& v10m()           { return v_v10m(e, j, i); }
+    ECHO_INLINE Real spp_r_skin() const { return use_spp ? spp.r_skin(e, j, i) : Real(1.0); }
+    ECHO_INLINE Real spp_z0() const     { return use_spp ? spp.z0(e, j, i)     : Real(1.0); }
 };
 
 struct CGridSurfaceRefreshColumn {
@@ -118,13 +123,16 @@ struct CGridSurfaceRefreshColumn {
 }  // namespace
 
 void step_surface(const Grid& grid, const ReferenceState& ref,
-                  const ModelConfig& mcfg, State& state, double dt) {
+                  const ModelConfig& mcfg, State& state, double dt,
+                  const ensemble::SPPFields* spp) {
     if (!mcfg.enable_surface) return;
 
     const int ne = grid.cfg.n_ens;
     const int ny = grid.cfg.ny;
     const int nx = grid.cfg.nx;
     const int ng = grid.cfg.ng;
+    const bool use_spp = (spp != nullptr && spp->allocated());
+    const ensemble::SPPFields spp_v = use_spp ? *spp : ensemble::SPPFields{};
 
     auto u = state.u;
     auto v = state.v;
@@ -185,7 +193,7 @@ void step_surface(const Grid& grid, const ReferenceState& ref,
         make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int e, int j, int i) {
             CGridSurfaceColumn col{
-                e, j, i,
+                e, j, i, use_spp, spp_v,
                 u, v, thp, pip, qv,
                 th_bar, pi_bar, rho_bar, dz_s,
                 land_mask, z0_land, albedo_land, emiss_land, soil_avail, gvf,

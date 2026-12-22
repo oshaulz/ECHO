@@ -283,6 +283,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
     constexpr bool has_sigma_s_acc = requires(PBLColumnAccessor& c) { c.sigma_s(0); };
     constexpr bool has_rad_tend   = requires(const PBLColumnAccessor& c) { c.rad_tend(0); };
     constexpr bool has_latent_sfc = requires(const PBLColumnAccessor& c) { c.latent_sfc(); };
+    constexpr bool has_spp_edmf   = requires(const PBLColumnAccessor& c) { c.spp_edmf_ent(); };
 
     // Scratch backed by either LocalPBLScalarScratch (CPU) or warp-strided SmemPBLScalarScratch (GPU)
 
@@ -685,8 +686,15 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
     const Real inv_hpbl    = ((gamma_c > Real(0.0)) || (gamma_q > Real(0.0)))
                                  ? (Real(1.0) / h_pbl)
                                  : Real(0.0);
-    const Real eps_ent = do_edmf ? (Real(0.8) / h_pbl) : Real(0.0);
-    const Real eps_cu  = do_edmf_cu ? Kokkos::max(Real(0.8) / h_pbl, Real(1.2e-3)) : Real(0.0);
+    Real eps_ent = do_edmf ? (Real(0.8) / h_pbl) : Real(0.0);
+    Real eps_cu  = do_edmf_cu ? Kokkos::max(Real(0.8) / h_pbl, Real(1.2e-3)) : Real(0.0);
+    if constexpr (has_spp_edmf) {
+        const Real m_ent = col.spp_edmf_ent();
+        if (m_ent != Real(1.0)) {
+            eps_ent *= m_ent;
+            eps_cu  *= m_ent;
+        }
+    }
     constexpr Real p0_r = static_cast<Real>(phys::p0);
     Real w2_up = do_edmf ? Kokkos::max(Real(0.25), Real(0.5) * wstar * wstar) : Real(0.0);
     bool plume_active = do_edmf;

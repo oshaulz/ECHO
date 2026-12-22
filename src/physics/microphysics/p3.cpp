@@ -1,6 +1,7 @@
 #include "physics/microphysics/p3.hpp"
 #include "physics/microphysics/p3_column.hpp"
 #include "physics/surface/surface_column.hpp"
+#include "ensemble/stochastic.hpp"
 
 #include <type_traits>
 
@@ -12,6 +13,8 @@ struct State4DP3Column {
     int e, j, i;
     bool accum_snow;
     bool has_smoke_dep;
+    bool use_spp;
+    ensemble::SPPFields spp;
     View4D<Real> v_thp, v_pip, v_w;
     View4D<Real> v_qv;
     View4D<StorageReal> v_qc, v_nc, v_qr, v_nr, v_qi, v_qir, v_bir, v_ni;
@@ -71,6 +74,8 @@ struct State4DP3Column {
     ECHO_INLINE Real dz_s(int k) const    { return v_dz_s(k, j, i); }
 
     ECHO_INLINE Real land_frac() const { return v_land_mask(j, i); }
+    ECHO_INLINE Real spp_p3_rime() const { return use_spp ? spp.p3_rime(e, j, i) : Real(1.0); }
+    ECHO_INLINE Real spp_p3_auto() const { return use_spp ? spp.p3_auto(e, j, i) : Real(1.0); }
     ECHO_INLINE void add_precip_rain(Real dmm) {
         v_pr_rain(e, j, i) += dmm;
         if (accum_snow && dmm > Real(0.0)) {
@@ -99,6 +104,7 @@ void dispatch_p3_columns(const char* label, int64_t n_active,
                          int nx, int ny, int nz, int ng,
                          double dt, bool enable_ice, Real nc0, bool smoke_ccn_fb,
                          bool accum_snow, bool has_smoke_dep,
+                         bool use_spp, const ensemble::SPPFields& spp_v,
                          View1D<int64_t> active_cols,
                          View4D<Real> thp, View4D<Real> pip, View4D<Real> w, View4D<Real> qv,
                          View4D<StorageReal> qc, View4D<StorageReal> nc,
@@ -127,7 +133,7 @@ void dispatch_p3_columns(const char* label, int64_t n_active,
             const int i       = ng + i_loc;
 
             State4DP3Column col{
-                e, j, i, accum_snow, has_smoke_dep,
+                e, j, i, accum_snow, has_smoke_dep, use_spp, spp_v,
                 thp, pip, w,
                 qv, qc, nc, qr, nr, qi, qir, bir, ni,
                 qi2, qir2, bir2, ni2,
@@ -145,12 +151,15 @@ void dispatch_p3_columns(const char* label, int64_t n_active,
 }  // namespace
 
 void step_p3(const Grid& grid, const ReferenceState& ref,
-             const ModelConfig& mcfg, State& state, double dt) {
+             const ModelConfig& mcfg, State& state, double dt,
+             const ensemble::SPPFields* spp) {
     const int ne = grid.cfg.n_ens;
     const int nz = grid.cfg.nz;
     const int ny = grid.cfg.ny;
     const int nx = grid.cfg.nx;
     const int ng = grid.cfg.ng;
+    const bool use_spp = (spp != nullptr && spp->allocated());
+    const ensemble::SPPFields spp_v = use_spp ? *spp : ensemble::SPPFields{};
 
     const bool enable_ice = mcfg.enable_p3_ice;
     if (enable_ice && mcfg.enable_p3_2cat_ice && !state.has_p3_2cat()) {
@@ -275,7 +284,7 @@ void step_p3(const Grid& grid, const ReferenceState& ref,
     auto run_dispatch = [&](auto tag_2c, auto tag_3m, auto tag_sm, const char* lbl) {
         dispatch_p3_columns<decltype(tag_2c)::value, decltype(tag_3m)::value, decltype(tag_sm)::value>(
             lbl, n_active, nx, ny, nz, ng, dt, enable_ice, nc0, smoke_ccn_fb,
-            accum_snow, has_smoke_dep, active_cols,
+            accum_snow, has_smoke_dep, use_spp, spp_v, active_cols,
             thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni,
             qi2, qir2, bir2, ni2, zi1, zi2, q_smoke,
             pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep,

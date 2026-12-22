@@ -161,6 +161,10 @@ struct Tier1CLIOptions {
     double      ls_blend_alpha        = 0.0;
     bool        enable_caldas_soil_da = false;
     bool        enable_cloud_analysis = false;
+    double      hybrid_envar_beta     = 0.0;
+    bool        enable_varbc          = true;
+    bool        enable_morphing_letkf = true;
+    bool        cmra_sup1_blend       = false;
 };
 
 bool has_cloud_obs(const std::vector<echo::da::Observation>& obs) {
@@ -242,6 +246,19 @@ void print_usage() {
               << "  --set <sec.key=val>   Inline config override, e.g. --set gale.enable_hazards=true (repeatable)\n"
               << "  --pulse / --no-pulse  Quick toggle for optional ECHO-PULSE sub-grid physics\n"
               << "  --p3-2cat-ice         Enable Stage-B 2-category P3 ice (rimed graupel/hail + unrimed snow/cirrus)\n"
+              << "  --p3-3mom-ice         Enable W3.3A 3-moment P3 ice reflectivity zi1/zi2 (dynamic shape mu_i)\n"
+              << "  --smoke-aod           Enable W3.3B wildfire smoke tracer q_smoke (alias: --smoke-tracer)\n"
+              << "  --smoke-rad           Enable W3.3B smoke SW/LW Delta-Eddington radiative feedback (implies --smoke-aod)\n"
+              << "  --smoke-ccn           Enable W3.3B smoke CCN droplet-activation feedback (implies --smoke-aod)\n"
+              << "  --surface-v5          Enable W3.1/W3.4 2-layer snow/canopy/FLake-lite/Urban surface physics\n"
+              << "  --enable-spp / --no-spp  Toggle W4.2 GPU Stochastically Perturbed Parameterizations (SPP)\n"
+              << "  --spec-nudge-tau <S>  Spectral nudging relaxation timescale [s] (default: 3600; enables nudging)\n"
+              << "  --spec-nudge-per-member  Nudge each ensemble member individually instead of ensemble-mean-only\n"
+              << "  --hybrid-envar <beta> Hybrid 3D/4D-EnVar ensemble covariance weight beta in [0, 1]\n"
+              << "  --varbc / --no-varbc  Toggle Online GOES ABI Variational Bias Correction (VarBC, default: ON)\n"
+              << "  --morphing-letkf / --no-morphing-letkf  Toggle Horizontal-SO(2) Morphing LETKF (default: ON)\n"
+              << "  --cmra-sup1-blend     Enable CMRA V3.1 guarded two-way prior blend on support_class==1 gaps\n"
+              << "  --out-profile <mode>  ForecastWriter output profile: full (default, ~56 vars) | core (~15 vars)\n"
               << "  --init <file>         Input echo_init.nc (GDPS/RDPS/RAP/RRFS + WCPS/GLERL + DEM)\n"
               << "  --lbc <file>          Time-varying echo_lbc.nc for Davies boundary sponge & spectral nudging\n"
               << "  --obs <file>          SWOB-ML / buoy / sonde observations CSV\n"
@@ -307,9 +324,16 @@ void print_config_summary(const echo::RunConfig& rcfg, const std::vector<std::st
     std::cout << "  Physics   : turb=" << (rcfg.model.enable_turbulence ? "ON" : "OFF")
               << ", pbl=" << (rcfg.model.enable_pbl_tke ? "ON" : "OFF")
               << ", sfc=" << (rcfg.model.enable_surface ? "ON" : "OFF")
+              << ", sfc_v5=" << (rcfg.model.enable_surface_v5 ? "ON" : "OFF")
               << ", rad=" << (rcfg.model.enable_radiation ? "ON" : "OFF")
               << ", p3=" << (rcfg.model.enable_microphysics ? "ON" : "OFF")
-              << ", p3_2cat=" << (rcfg.model.enable_p3_2cat_ice ? "ON" : "OFF") << "\n";
+              << ", p3_2cat=" << (rcfg.model.enable_p3_2cat_ice ? "ON" : "OFF")
+              << ", p3_3mom=" << (rcfg.model.enable_p3_3mom_ice ? "ON" : "OFF")
+              << ", smoke=" << (rcfg.model.enable_smoke_tracer ? "ON" : "OFF") << "\n"
+              << "  Ensemble  : sppt=" << (rcfg.model.enable_sppt ? "ON" : "OFF")
+              << ", skeb=" << (rcfg.model.enable_skeb ? "ON" : "OFF")
+              << ", spp=" << ((rcfg.model.enable_spp || rcfg.spp.enabled) ? "ON" : "OFF")
+              << ", out_profile=" << echo::to_string(rcfg.io.out_profile) << "\n";
 
     if (rcfg.model.pulse.enabled) {
         const auto& p = rcfg.model.pulse;
@@ -448,7 +472,8 @@ bool should_use_det_3dvar(const std::vector<echo::da::Observation>& obs, bool fo
         const auto tp = static_cast<echo::da::ObsType>(o.type);
         if (tp == echo::da::ObsType::Psfc || tp == echo::da::ObsType::U3D ||
             tp == echo::da::ObsType::V3D || tp == echo::da::ObsType::T3D ||
-            tp == echo::da::ObsType::Theta3D || tp == echo::da::ObsType::Qv3D) {
+            tp == echo::da::ObsType::Theta3D || tp == echo::da::ObsType::Qv3D ||
+            tp == echo::da::ObsType::IPW || echo::da::is_abi_obs(tp)) {
             return true;
         }
     }
@@ -500,6 +525,13 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     }
     if (rcfg.model.enable_microphysics && rcfg.model.enable_p3_ice && rcfg.model.enable_p3_2cat_ice) {
         state->enable_p3_2cat_storage();
+    }
+    if (rcfg.model.enable_microphysics && rcfg.model.enable_p3_ice && rcfg.model.enable_p3_3mom_ice) {
+        state->allocate_p3_3mom();
+    }
+    if (rcfg.model.enable_smoke_tracer) {
+        state->allocate_smoke();
+        state->allocate_smoke_dep();
     }
 
     std::cout << "\n[ECHO-GALE Run] Loaded " << init_path << " (" << meta.source_model << ", valid "
@@ -559,6 +591,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     mcfg.start_utc_seconds = meta.utc_hour * 3600.0;
     mcfg.enable_sppt = rcfg.model.enable_sppt && (n_ens > 1);
     mcfg.enable_skeb = rcfg.model.enable_skeb && (n_ens > 1);
+    mcfg.enable_spp  = (rcfg.model.enable_spp || rcfg.spp.enabled) && (n_ens > 1);
 
     // Clamp n_fast_modes cleanly if the loaded init file has fewer vertical levels than preset
     echo::GaleSettings gcfg = mcfg.gale;
@@ -589,8 +622,20 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                       << " (" << holdout_skipped << " blind holdout stations excluded)\n";
         }
     }
-    // 6. Initialize ECHO-GALE 3D semi-implicit dynamical core (with SPPT/SKEB & 3D SLEVE Helmholtz)
+    // 6. Initialize ECHO-GALE 3D semi-implicit dynamical core (with SPPT/SKEB/SPP & 3D SLEVE Helmholtz)
     echo::gale::Gale3DDycore dycore(*grid, *ref, mcfg, gcfg);
+    if (mcfg.enable_spp && n_ens > 1) {
+        echo::ensemble::SPPConfig spp_cfg{};
+        spp_cfg.enable_spp     = true;
+        spp_cfg.tau_s          = rcfg.spp.tau_s;
+        spp_cfg.sigma_r_skin   = rcfg.spp.sigma_r_skin;
+        spp_cfg.sigma_z0       = rcfg.spp.sigma_z0;
+        spp_cfg.sigma_edmf_ent = rcfg.spp.sigma_edmf_ent;
+        spp_cfg.sigma_p3_rime  = rcfg.spp.sigma_p3_rime;
+        spp_cfg.sigma_p3_auto  = rcfg.spp.sigma_p3_auto;
+        spp_cfg.log_cap        = rcfg.spp.log_cap;
+        dycore.configure_spp(spp_cfg);
+    }
 
     // 6a. Optional scale-selective 2D DCT-II parent large-scale blending BEFORE DA (warm cycles)
     if (warm_started && parent_ic && ls_blend_alpha > 0.0) {
@@ -626,10 +671,17 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             } else if (mcfg.enable_surface) {
                 bg_thp0 = snapshot_k0_thp(*state);
             }
+            echo::io::Balanced3DVarConfig vcfg{};
+            vcfg.hybrid_beta  = t1.hybrid_envar_beta;
+            vcfg.enable_varbc = t1.enable_varbc;
+            echo::io::VarBCState varbc_state{};
+            varbc_state.enabled = t1.enable_varbc;
+            const echo::State* ens_bg_ptr = (n_ens >= 2 && vcfg.hybrid_beta > 0.0) ? state.get() : nullptr;
             echo::io::Balanced3DVarStats vstats{};
             const int n_assimilated = echo::io::apply_balanced_3dvar_deterministic(
-                *grid, *ref, all_obs, *state, &dycore.helmholtz(), {}, &vstats,
-                &dycore.scratch_rhs(), &dycore.scratch_dphi());
+                *grid, *ref, all_obs, *state, &dycore.helmholtz(), vcfg, &vstats,
+                &dycore.scratch_rhs(), &dycore.scratch_dphi(),
+                ens_bg_ptr, nullptr, &varbc_state);
             if (n_assimilated > 0) {
                 if (mcfg.enable_surface) restore_soil0_skin(bg_tskin, bg_tsoil0, *state);
                 if (arm_3dvar_iau) {
@@ -729,6 +781,10 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         mda_cfg.enable_hydrostatic_rebalance    = rcfg.letkf.hydrostatic_rebalance;
         mda_cfg.enable_continuity_projection    = true;
         mda_cfg.projection_dt_s                 = dt;
+        if (!t1.enable_morphing_letkf) {
+            mda_cfg.max_shift_m  = 0.0;
+            mda_cfg.refine_iters = 0;
+        }
 
         auto t_da0 = std::chrono::steady_clock::now();
         auto mstats = echo::gale::GaleMorphingLETKF::assimilate(
@@ -786,7 +842,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     // 7c. Pass B: Regional 4D multi-radar Gridded DA (3D u/v + exact P3 inverse + updraft balance + SLEVE Helmholtz)
     if (!fused_radar_path.empty() && enable_radar_nudge) {
         echo::io::GriddedDAConfig gda_cfg;
-        gda_cfg.projection_dt_s = dt;
+        gda_cfg.projection_dt_s         = dt;
+        gda_cfg.enable_sup1_prior_blend = t1.cmra_sup1_blend;
         echo::io::GriddedDAStats gda_st;
         if (echo::io::apply_gridded_radar_da(
                 fused_radar_path, *grid, *ref, gda_cfg, *state, &dycore.helmholtz(), &gda_st,
@@ -865,10 +922,12 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     echo::io::ForecastWriterOptions fw_opts;
     fw_opts.members_mode  = members_mode;
     fw_opts.compress      = rcfg.io.compress;
+    fw_opts.out_profile   = rcfg.io.out_profile;
     fw_opts.sync_interval = rcfg.io.sync_interval;
     bool has_writer = writer.create(out_path, meta, *grid, *state, fw_opts);
     if (has_writer) {
-        std::cout << "  ForecastIO: " << out_path << " (compress=" << echo::to_string(writer.active_compression())
+        std::cout << "  ForecastIO: " << out_path << " (profile=" << echo::to_string(writer.active_out_profile())
+                  << ", compress=" << echo::to_string(writer.active_compression())
                   << ", sync_interval=" << fw_opts.sync_interval
                   << ", members=" << echo::to_string(members_mode) << ")\n";
         writer.append_step(0.0, *grid, *ref, *state, ens_diag);
@@ -1105,6 +1164,62 @@ int run_real_case(int argc, char* argv[]) {
             else if (arg == "--p3-2cat-ice") {
                 rcfg.model.enable_p3_2cat_ice = true;
             }
+            else if (arg == "--p3-3mom-ice") {
+                rcfg.model.enable_p3_3mom_ice = true;
+            }
+            else if (arg == "--smoke-aod" || arg == "--smoke-tracer") {
+                rcfg.model.enable_smoke_tracer = true;
+            }
+            else if (arg == "--smoke-rad") {
+                rcfg.model.enable_smoke_tracer = true;
+                rcfg.model.smoke_rad_feedback  = true;
+            }
+            else if (arg == "--smoke-ccn") {
+                rcfg.model.enable_smoke_tracer = true;
+                rcfg.model.smoke_ccn_feedback  = true;
+            }
+            else if (arg == "--surface-v5") {
+                rcfg.model.enable_surface_v5 = true;
+            }
+            else if (arg == "--enable-spp") {
+                rcfg.model.enable_spp = true;
+                rcfg.spp.enabled      = true;
+            }
+            else if (arg == "--no-spp") {
+                rcfg.model.enable_spp = false;
+                rcfg.spp.enabled      = false;
+            }
+            else if (arg == "--spec-nudge-tau") {
+                const double tau_s = std::max(0.0, std::stod(next_val(arg)));
+                rcfg.model.spectral_nudge_tau = tau_s;
+                rcfg.model.spec_nudge_tau_s   = static_cast<echo::Real>(tau_s);
+                rcfg.model.enable_spectral_nudging = (tau_s > 0.0);
+            }
+            else if (arg == "--spec-nudge-per-member") {
+                rcfg.model.spec_nudge_ens_mean_only = false;
+            }
+            else if (arg == "--hybrid-envar") {
+                t1_opts.hybrid_envar_beta = std::max(0.0, std::min(1.0, std::stod(next_val(arg))));
+                if (t1_opts.hybrid_envar_beta > 0.0) t1_opts.force_det_3dvar = true;
+            }
+            else if (arg == "--varbc")            t1_opts.enable_varbc = true;
+            else if (arg == "--no-varbc")         t1_opts.enable_varbc = false;
+            else if (arg == "--morphing-letkf")   t1_opts.enable_morphing_letkf = true;
+            else if (arg == "--no-morphing-letkf") t1_opts.enable_morphing_letkf = false;
+            else if (arg == "--cmra-sup1-blend")  t1_opts.cmra_sup1_blend = true;
+            else if (arg == "--out-profile") {
+                std::string pv = next_val(arg);
+                if (missing_val) return 1;
+                for (char& c : pv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (pv == "core") {
+                    rcfg.io.out_profile = echo::OutputProfile::Core;
+                } else if (pv == "full") {
+                    rcfg.io.out_profile = echo::OutputProfile::Full;
+                } else {
+                    std::cerr << "[ECHO] Invalid --out-profile '" << pv << "' (expected: full | core)\n";
+                    return 1;
+                }
+            }
             else if (arg == "--init")         rcfg.io.init_path = next_val(arg);
             else if (arg == "--lbc")          rcfg.io.lbc_path = next_val(arg);
             else if (arg == "--obs")          rcfg.io.obs_path = next_val(arg);
@@ -1187,6 +1302,8 @@ int run_real_case(int argc, char* argv[]) {
     if (explicit_stoch_override) {
         rcfg.model.enable_sppt = cli_stoch_val;
         rcfg.model.enable_skeb = cli_stoch_val;
+        rcfg.model.enable_spp  = cli_stoch_val;
+        rcfg.spp.enabled       = cli_stoch_val;
     }
 
     std::vector<std::string> warnings;
@@ -1246,6 +1363,13 @@ int run_real_case(int argc, char* argv[]) {
     if (rcfg.model.enable_microphysics && rcfg.model.enable_p3_ice && rcfg.model.enable_p3_2cat_ice) {
         state->enable_p3_2cat_storage();
     }
+    if (rcfg.model.enable_microphysics && rcfg.model.enable_p3_ice && rcfg.model.enable_p3_3mom_ice) {
+        state->allocate_p3_3mom();
+    }
+    if (rcfg.model.enable_smoke_tracer) {
+        state->allocate_smoke();
+        state->allocate_smoke_dep();
+    }
 
     std::cout << "\n[ECHO Run] Loaded " << init_path << " (" << meta.source_model << ", valid "
               << meta.valid_time_utc << ")\n";
@@ -1278,6 +1402,7 @@ int run_real_case(int argc, char* argv[]) {
     mcfg.start_utc_seconds = meta.utc_hour * 3600.0;
     mcfg.enable_sppt = rcfg.model.enable_sppt && (n_ens > 1);
     mcfg.enable_skeb = rcfg.model.enable_skeb && (n_ens > 1);
+    mcfg.enable_spp  = (rcfg.model.enable_spp || rcfg.spp.enabled) && (n_ens > 1);
 
     // 3. Add balanced zero-mean initial-condition perturbations for cold-started ensembles
     if (n_ens > 1 && !warm_started) {
@@ -1422,6 +1547,7 @@ int run_real_case(int argc, char* argv[]) {
     if (!fused_radar_path.empty() && enable_radar_nudge) {
         echo::io::GriddedDAConfig gda_cfg;
         gda_cfg.enable_helmholtz_project = false;
+        gda_cfg.enable_sup1_prior_blend  = t1_opts.cmra_sup1_blend;
         echo::io::GriddedDAStats gda_st;
         if (echo::io::apply_gridded_radar_da(
                 fused_radar_path, *grid, *ref, gda_cfg, *state, nullptr, &gda_st)) {
@@ -1481,15 +1607,29 @@ int run_real_case(int argc, char* argv[]) {
 
     // 7. Create CF-1.10 ensemble forecast writer & run forecast integration
     echo::Dycore dycore(*grid, *ref, mcfg);
+    if (mcfg.enable_spp && n_ens > 1) {
+        echo::ensemble::SPPConfig spp_cfg{};
+        spp_cfg.enable_spp     = true;
+        spp_cfg.tau_s          = rcfg.spp.tau_s;
+        spp_cfg.sigma_r_skin   = rcfg.spp.sigma_r_skin;
+        spp_cfg.sigma_z0       = rcfg.spp.sigma_z0;
+        spp_cfg.sigma_edmf_ent = rcfg.spp.sigma_edmf_ent;
+        spp_cfg.sigma_p3_rime  = rcfg.spp.sigma_p3_rime;
+        spp_cfg.sigma_p3_auto  = rcfg.spp.sigma_p3_auto;
+        spp_cfg.log_cap        = rcfg.spp.log_cap;
+        dycore.configure_spp(spp_cfg);
+    }
     echo::ensemble::EnsembleDiagnostics ens_diag(grid->cfg);
     echo::io::ForecastWriter writer;
     echo::io::ForecastWriterOptions fw_opts;
     fw_opts.members_mode  = members_mode;
     fw_opts.compress      = rcfg.io.compress;
+    fw_opts.out_profile   = rcfg.io.out_profile;
     fw_opts.sync_interval = rcfg.io.sync_interval;
     bool has_writer = writer.create(out_path, meta, *grid, *state, fw_opts);
     if (has_writer) {
-        std::cout << "  ForecastIO: " << out_path << " (compress=" << echo::to_string(writer.active_compression())
+        std::cout << "  ForecastIO: " << out_path << " (profile=" << echo::to_string(writer.active_out_profile())
+                  << ", compress=" << echo::to_string(writer.active_compression())
                   << ", sync_interval=" << fw_opts.sync_interval
                   << ", members=" << echo::to_string(members_mode) << ")\n";
         writer.append_step(0.0, *grid, *ref, *state, ens_diag);

@@ -1,6 +1,7 @@
 #include "physics/turbulence/pbl_tke.hpp"
 #include "physics/turbulence/pbl_column.hpp"
 #include "dynamics/boundary.hpp"
+#include "ensemble/stochastic.hpp"
 #include <algorithm>
 #include <vector>
 
@@ -10,6 +11,8 @@ namespace {
 
 struct CGridPBLScalarColumn {
     int e, j, i;
+    bool use_spp;
+    ensemble::SPPFields spp;
     Real h1_c, h2_c;
     View4D<Real> v_u, v_v, v_thp, v_pip, v_qv;
     View4D<StorageReal> v_qc, v_nc;
@@ -45,6 +48,7 @@ struct CGridPBLScalarColumn {
     ECHO_INLINE Real lhfx() const  { return v_lhfx(e, j, i); }
     ECHO_INLINE Real ustar() const { return v_ustar(e, j, i); }
     ECHO_INLINE Real& pblh()       { return v_pblh(e, j, i); }
+    ECHO_INLINE Real spp_edmf_ent() const { return use_spp ? spp.edmf_ent(e, j, i) : Real(1.0); }
     ECHO_INLINE Real latent_sfc() const {
         const Real f_land = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), v_land_mask(j, i)));
         const Real f_ice  = (Real(1.0) - f_land) * Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), v_ice_frac(j, i)));
@@ -194,12 +198,15 @@ template <int MAX_K>
 void launch_pbl_scalars(const Grid& grid, const ReferenceState& ref,
                         State& state, double dt, bool has_y,
                         bool has_moist, bool has_sfc, bool apply_rad_tend,
-                        bool use_ktop_buf) {
+                        bool use_ktop_buf,
+                        const ensemble::SPPFields* spp) {
     const int ne = grid.cfg.n_ens;
     const int nz = grid.cfg.nz;
     const int ny = grid.cfg.ny;
     const int nx = grid.cfg.nx;
     const int ng = grid.cfg.ng;
+    const bool use_spp = (spp != nullptr && spp->allocated());
+    const ensemble::SPPFields spp_v = use_spp ? *spp : ensemble::SPPFields{};
 
     auto u   = state.u;
     auto v   = state.v;
@@ -266,7 +273,7 @@ void launch_pbl_scalars(const Grid& grid, const ReferenceState& ref,
                     if (i >= ng + nx) continue;
                     Real dx_loc = has_y ? Kokkos::sqrt(dx_s_v(i) * dy_s_v(j)) : dx_s_v(i);
                     CGridPBLScalarColumn col{
-                        e, j, i, h1(j, i), h2(j, i),
+                        e, j, i, use_spp, spp_v, h1(j, i), h2(j, i),
                         u, v, thp, pip, qv, qc, nc, tke, km, rad,
                         hfx, lhfx, ustar, pblh, snow_swe, land_mask, ice_frac,
                         th_bar, pi_bar, rho_bar, z_s, z_w, dz_s, dz_w
@@ -290,7 +297,7 @@ void launch_pbl_scalars(const Grid& grid, const ReferenceState& ref,
         KOKKOS_LAMBDA(int e, int j, int i) {
             Real dx_loc = has_y ? Kokkos::sqrt(dx_s_v(i) * dy_s_v(j)) : dx_s_v(i);
             CGridPBLScalarColumn col{
-                e, j, i, h1(j, i), h2(j, i),
+                e, j, i, use_spp, spp_v, h1(j, i), h2(j, i),
                 u, v, thp, pip, qv, qc, nc, tke, km, rad,
                 hfx, lhfx, ustar, pblh, snow_swe, land_mask, ice_frac,
                 th_bar, pi_bar, rho_bar, z_s, z_w, dz_s, dz_w
@@ -1131,7 +1138,8 @@ void launch_pbl_ogwd(const Grid& grid, const ReferenceState& ref, State& state,
 
 void step_pbl_tke(const Grid& grid, const ReferenceState& ref,
                   const ModelConfig& mcfg, State& state, double dt,
-                  bool apply_rad_tend) {
+                  bool apply_rad_tend,
+                  const ensemble::SPPFields* spp) {
     if (!mcfg.enable_pbl_tke) return;
 
     const int ne = grid.cfg.n_ens;
@@ -1148,8 +1156,8 @@ void step_pbl_tke(const Grid& grid, const ReferenceState& ref,
 
     // 1. Column-resident TKE update, PBL depth diagnosis, active k_top tracking, and implicit mixing
     //    Dispatch MAX_K=64 when nz<=64 (cuts local stack 5.5x on 60-level runs -> higher Hopper SM occupancy!)
-    if (nz <= 64) launch_pbl_scalars<64>(grid, ref, state, dt, has_y, has_moist, has_sfc, apply_rad_tend, use_ktop_buf);
-    else          launch_pbl_scalars<PBL_MAX_NZ>(grid, ref, state, dt, has_y, has_moist, has_sfc, apply_rad_tend, use_ktop_buf);
+    if (nz <= 64) launch_pbl_scalars<64>(grid, ref, state, dt, has_y, has_moist, has_sfc, apply_rad_tend, use_ktop_buf, spp);
+    else          launch_pbl_scalars<PBL_MAX_NZ>(grid, ref, state, dt, has_y, has_moist, has_sfc, apply_rad_tend, use_ktop_buf, spp);
 
     bc::fill_scalar_halos_1(state.km, grid.cfg);
     const bool use_cd_buf =

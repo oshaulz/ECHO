@@ -5,6 +5,10 @@
 #include "core/state.hpp"
 #include "core/types.hpp"
 
+namespace echo::ensemble {
+struct SPPFields;
+}  // namespace echo::ensemble
+
 namespace echo::microphysics {
 
 // Saturation vapor pressure over liquid water [Pa] (Bolton 1980, accurate to <0.1% on [-40C, +40C])
@@ -35,7 +39,9 @@ ECHO_INLINE Real qsat_from_es(Real es, Real p) {
 //    Wegener-Bergeron-Findeisen deposition, Cober-List riming, Hallett-Mossop rime splintering,
 //    rain-ice collection, ice aggregation, melting, and unconditionally stable mass-conserving
 //    implicit top-down sedimentation.
+//  - Optional W4.2 SPP multipliers (spp_p3_rime, spp_p3_auto) apply with 0-ULP identity when spp == nullptr
 void step_p3(const Grid& grid, const ReferenceState& ref,
-             const ModelConfig& mcfg, State& state, double dt);
+             const ModelConfig& mcfg, State& state, double dt,
+             const ensemble::SPPFields* spp = nullptr);
 
 }  // namespace echo::microphysics

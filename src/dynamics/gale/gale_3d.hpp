@@ -78,10 +78,15 @@ public:
     void   set_spec_nudge_tau_s(double tau_s) {
         spec_nudge_tau_s_         = tau_s;
         mcfg_.spectral_nudge_tau  = tau_s;
+        mcfg_.spec_nudge_tau_s    = static_cast<Real>(tau_s);
     }
     double spec_nudge_tau_s() const { return spec_nudge_tau_s_; }
-    void   set_spec_nudge_per_member_lbc(bool per_member) { spec_nudge_per_member_lbc_ = per_member; }
+    void   set_spec_nudge_per_member_lbc(bool per_member) {
+        spec_nudge_per_member_lbc_     = per_member;
+        mcfg_.spec_nudge_ens_mean_only = !per_member;
+    }
     bool   spec_nudge_per_member_lbc() const { return spec_nudge_per_member_lbc_; }
+    void   configure_spp(const echo::ensemble::SPPConfig& spp_cfg);
     void   set_global_dct_domain(int global_nx, int global_ny, int i_start, int j_start) {
         dct_global_nx_ = global_nx;
         dct_global_ny_ = global_ny;
@@ -151,7 +156,8 @@ public:
     void step_member_dynamics_body(State& state, int e, double dt, bool compute_res, double ab2_gamma, bool defer_eos_repair);
     void reset_dyn_cuda_graphs();
     void apply_smagorinsky_and_filter6(State& state, int e, double dt);
-    void step_wet_compacted_p3(State& state, double dt, bool update_diag = true);
+    void step_wet_compacted_p3(State& state, double dt, bool update_diag = true,
+                               const echo::ensemble::SPPFields* spp = nullptr);
     void step_qdeim_radiation(State& state, double dt);
     void sync_qdeim_to_device();
     void ensure_dct2_tables(int req_nmx, int req_nmy, int req_nfields);
@@ -250,6 +256,9 @@ private:
             bool            use_diab     = false;
             bool            use_qcm      = false;
             bool            has_2cat     = false;
+            bool            has_3mom     = false;
+            bool            has_3mom_c2  = false;
+            bool            has_smoke    = false;
             bool            ab2_on       = false;
             bool            helm_warm    = false;
             bool            lbc_active   = false;
@@ -267,6 +276,9 @@ private:
             const void*     p_qc         = nullptr;
             const void*     p_qi         = nullptr;
             const void*     p_qi2        = nullptr;
+            const void*     p_zi1        = nullptr;
+            const void*     p_zi2        = nullptr;
+            const void*     p_qsmoke     = nullptr;
             const void*     p_rdry       = nullptr;
             const void*     p_diab       = nullptr;
             const void*     p_lbc_u      = nullptr;

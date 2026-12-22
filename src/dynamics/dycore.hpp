@@ -31,6 +31,10 @@ public:
 
     const ModelConfig& config() const { return mcfg_; }
     DycoreWorkspace& workspace() { return ws_; }
+    void configure_spp(const ensemble::SPPConfig& spp_cfg) {
+        mcfg_.enable_spp = spp_cfg.enable_spp;
+        stoch_.configure_spp(grid_.cfg, spp_cfg);
+    }
 
     // Public for NVCC extended __host__ __device__ lambda compatibility
     void init_damping();

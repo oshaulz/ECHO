@@ -240,7 +240,20 @@ bool apply_entry(RunConfig& cfg, const std::string& section_in,
         if (key == "davies_tau")                  return parse_double(val_raw, cfg.model.davies_tau) || fail_val("number");
         if (key == "enable_spectral_nudging")     return parse_bool(val_raw, cfg.model.enable_spectral_nudging) || fail_val("bool");
         if (key == "spectral_nudge_wavelength_m") return parse_double(val_raw, cfg.model.spectral_nudge_wavelength_m) || fail_val("number");
-        if (key == "spectral_nudge_tau")          return parse_double(val_raw, cfg.model.spectral_nudge_tau) || fail_val("number");
+        if (key == "spectral_nudge_tau" || key == "spec_nudge_tau_s") {
+            double v = 0.0;
+            if (!parse_double(val_raw, v)) return fail_val("number");
+            cfg.model.spectral_nudge_tau = v;
+            cfg.model.spec_nudge_tau_s   = static_cast<Real>(v);
+            return true;
+        }
+        if (key == "spec_nudge_ens_mean_only")    return parse_bool(val_raw, cfg.model.spec_nudge_ens_mean_only) || fail_val("bool");
+        if (key == "spec_nudge_per_member_lbc") {
+            bool pm = false;
+            if (!parse_bool(val_raw, pm)) return fail_val("bool");
+            cfg.model.spec_nudge_ens_mean_only = !pm;
+            return true;
+        }
     } else if (sec == "gale") {
         auto& g = cfg.model.gale;
         if (key == "alpha_si")                 return parse_double(val_raw, g.alpha_si) || fail_val("number");
@@ -267,6 +280,7 @@ bool apply_entry(RunConfig& cfg, const std::string& section_in,
         if (key == "k_min")               return parse_double(val_raw, cfg.model.k_min) || fail_val("number");
         if (key == "enable_pbl_tke")      return parse_bool(val_raw, cfg.model.enable_pbl_tke) || fail_val("bool");
         if (key == "enable_surface")      return parse_bool(val_raw, cfg.model.enable_surface) || fail_val("bool");
+        if (key == "enable_surface_v5")   return parse_bool(val_raw, cfg.model.enable_surface_v5) || fail_val("bool");
         if (key == "enable_radiation")    return parse_bool(val_raw, cfg.model.enable_radiation) || fail_val("bool");
         if (key == "rad_dt")              return parse_double(val_raw, cfg.model.rad_dt) || fail_val("number");
         if (key == "start_day_of_year")   return parse_int(val_raw, cfg.model.start_day_of_year) || fail_val("integer");
@@ -274,7 +288,11 @@ bool apply_entry(RunConfig& cfg, const std::string& section_in,
         if (key == "enable_microphysics") return parse_bool(val_raw, cfg.model.enable_microphysics) || fail_val("bool");
         if (key == "enable_p3_ice")       return parse_bool(val_raw, cfg.model.enable_p3_ice) || fail_val("bool");
         if (key == "enable_p3_2cat_ice")  return parse_bool(val_raw, cfg.model.enable_p3_2cat_ice) || fail_val("bool");
+        if (key == "enable_p3_3mom_ice")  return parse_bool(val_raw, cfg.model.enable_p3_3mom_ice) || fail_val("bool");
         if (key == "p3_nc0")              return parse_double(val_raw, cfg.model.p3_nc0) || fail_val("number");
+        if (key == "enable_smoke_tracer" || key == "enable_smoke_aod") return parse_bool(val_raw, cfg.model.enable_smoke_tracer) || fail_val("bool");
+        if (key == "smoke_rad_feedback" || key == "enable_smoke_rad")  return parse_bool(val_raw, cfg.model.smoke_rad_feedback) || fail_val("bool");
+        if (key == "smoke_ccn_feedback" || key == "enable_smoke_ccn")  return parse_bool(val_raw, cfg.model.smoke_ccn_feedback) || fail_val("bool");
     } else if (sec == "pulse") {
         auto& p = cfg.model.pulse;
         if (key == "enabled") {
@@ -322,7 +340,11 @@ bool apply_entry(RunConfig& cfg, const std::string& section_in,
         if (key == "sppt_tau")           return parse_double(val_raw, cfg.model.sppt_tau) || fail_val("number");
         if (key == "enable_skeb")        return parse_bool(val_raw, cfg.model.enable_skeb) || fail_val("bool");
         if (key == "skeb_amp")           return parse_double(val_raw, cfg.model.skeb_amp) || fail_val("number");
-        if (key == "enable_spp")         return parse_bool(val_raw, cfg.spp.enabled) || fail_val("bool");
+        if (key == "enable_spp") {
+            if (!parse_bool(val_raw, cfg.spp.enabled)) return fail_val("bool");
+            cfg.model.enable_spp = cfg.spp.enabled;
+            return true;
+        }
         if (key == "spp_tau")            return parse_double(val_raw, cfg.spp.tau_s) || fail_val("number");
         if (key == "spp_sigma_r_skin")   return parse_double(val_raw, cfg.spp.sigma_r_skin) || fail_val("number");
         if (key == "spp_sigma_z0")       return parse_double(val_raw, cfg.spp.sigma_z0) || fail_val("number");
@@ -570,6 +592,7 @@ bool make_preset_config(const std::string& preset_name, RunConfig& out, bool ena
         out.model.enable_p3_2cat_ice = false;
         out.model.enable_sppt = true;
         out.model.enable_skeb = true;
+        out.model.enable_spp = true;
         out.spp.enabled = true;
         out.io.duration_s = 6.0 * 3600.0;
         out.io.out_interval_s = 900.0;

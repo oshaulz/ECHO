@@ -1,0 +1,966 @@
+#include "core/config.hpp"
+#include "core/grid.hpp"
+#include "core/reference_state.hpp"
+#include "core/state.hpp"
+#include "core/types.hpp"
+#include "dynamics/boundary.hpp"
+#include "dynamics/gale/gale_3d.hpp"
+#include "ensemble/diagnostics.hpp"
+#include "ensemble/letkf.hpp"
+#include "ensemble/stochastic.hpp"
+#include "io/real_case_io.hpp"
+#include "physics/turbulence/pbl_tke.hpp"
+#include "physics/radiation/radiation_column.hpp"
+#include "physics/surface/surface_layer.hpp"
+
+#include <Kokkos_Core.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
+
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+#include <netcdf.h>
+#endif
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check_cond(bool ok, const std::string& label, const std::string& detail = "") {
+    if (ok) {
+        ++g_pass;
+        std::cout << "  [PASS] " << label;
+        if (!detail.empty()) std::cout << " (" << detail << ")";
+        std::cout << "\n";
+    } else {
+        ++g_fail;
+        std::cerr << "  [FAIL] " << label;
+        if (!detail.empty()) std::cerr << " (" << detail << ")";
+        std::cerr << "\n";
+    }
+}
+
+template <typename ViewT>
+bool view_all_finite(const ViewT& v) {
+    auto h = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, v);
+    const size_t n = h.size();
+    const auto* ptr = h.data();
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(static_cast<double>(ptr[i]))) return false;
+    }
+    return true;
+}
+
+template <typename ViewT>
+bool view_bit_identical(const ViewT& a, const ViewT& b) {
+    if (a.size() != b.size()) return false;
+    auto ha = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, a);
+    auto hb = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, b);
+    return std::memcmp(ha.data(), hb.data(), ha.size() * sizeof(typename ViewT::value_type)) == 0;
+}
+
+template <typename ViewT>
+double view_max_abs_diff(const ViewT& a, const ViewT& b) {
+    auto ha = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, a);
+    auto hb = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, b);
+    const size_t n = std::min(ha.size(), hb.size());
+    double m = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        m = std::max(m, std::abs(static_cast<double>(ha.data()[i]) - static_cast<double>(hb.data()[i])));
+    }
+    return m;
+}
+
+echo::GridConfig make_test_grid_cfg(int nx, int ny, int nz, int n_ens, bool davies = false) {
+    echo::GridConfig gcfg = echo::GridConfig::great_lakes_2km(n_ens);
+    gcfg.nx = nx;
+    gcfg.ny = ny;
+    gcfg.nz = nz;
+    gcfg.ng = 3;
+    gcfg.dx = 2000.0;
+    gcfg.dy = 2000.0;
+    gcfg.z_top = 14000.0;
+    gcfg.dz_stretch = 1.6;
+    gcfg.bc_x = davies ? echo::BoundaryType::Davies : echo::BoundaryType::Periodic;
+    gcfg.bc_y = davies ? echo::BoundaryType::Davies : echo::BoundaryType::Periodic;
+    gcfg.enable_coriolis = true;
+    gcfg.enable_map_factors = false;
+    gcfg.ref_lat = 43.8;
+    gcfg.ref_lon = -79.8;
+    return gcfg;
+}
+
+void init_moist_base_state(const echo::Grid& grid, echo::ReferenceState& ref) {
+    ref.init_from_profile(
+        grid,
+        [](double z) { return 288.0 + 0.0040 * z; },
+        [](double z) { return 0.010 * std::exp(-z / 2600.0); },
+        echo::phys::p0);
+}
+
+void init_basic_atmos(const echo::Grid& grid, const echo::ReferenceState& ref, echo::State& state,
+                      double u0 = 8.0, double v0 = 3.0) {
+    auto h_u   = Kokkos::create_mirror_view(state.u);
+    auto h_v   = Kokkos::create_mirror_view(state.v);
+    auto h_w   = Kokkos::create_mirror_view(state.w);
+    auto h_thp = Kokkos::create_mirror_view(state.theta_p);
+    auto h_pip = Kokkos::create_mirror_view(state.pi_p);
+    auto h_qv  = Kokkos::create_mirror_view(state.qv);
+    auto h_tke = Kokkos::create_mirror_view(state.tke);
+    auto h_qvb = ref.host_qv_bar();
+    auto h_thb = ref.host_theta_bar();
+    auto h_pib = ref.host_pi_bar();
+
+    const int ne = grid.cfg.n_ens;
+    const int nz = grid.cfg.nz;
+    const int nyt = grid.cfg.ny_tot();
+    const int nxt = grid.cfg.nx_tot();
+
+    for (int e = 0; e < ne; ++e) {
+        for (int k = 0; k < nz; ++k) {
+            for (int j = 0; j < nyt; ++j) {
+                for (int i = 0; i <= nxt; ++i) h_u(e, k, j, i) = static_cast<echo::Real>(u0);
+                for (int i = 0; i < nxt; ++i) {
+                    h_thp(e, k, j, i) = echo::Real(0.0);
+                    h_pip(e, k, j, i) = echo::Real(0.0);
+                    h_qv(e, k, j, i)  = h_qvb(k, j, i);
+                    h_tke(e, k, j, i) = echo::Real(0.25);
+                }
+            }
+            for (int j = 0; j <= nyt; ++j) {
+                for (int i = 0; i < nxt; ++i) h_v(e, k, j, i) = static_cast<echo::Real>(v0);
+            }
+        }
+        for (int k = 0; k <= nz; ++k) {
+            for (int j = 0; j < nyt; ++j) {
+                for (int i = 0; i < nxt; ++i) h_w(e, k, j, i) = echo::Real(0.0);
+            }
+        }
+    }
+    Kokkos::deep_copy(state.u, h_u);
+    Kokkos::deep_copy(state.v, h_v);
+    Kokkos::deep_copy(state.w, h_w);
+    Kokkos::deep_copy(state.theta_p, h_thp);
+    Kokkos::deep_copy(state.pi_p, h_pip);
+    Kokkos::deep_copy(state.qv, h_qv);
+    Kokkos::deep_copy(state.tke, h_tke);
+
+    auto h_tskin = Kokkos::create_mirror_view(state.sfc.t_skin);
+    auto h_tsoil = Kokkos::create_mirror_view(state.sfc.t_soil);
+    auto h_qsoil = Kokkos::create_mirror_view(state.sfc.q_soil);
+    auto h_t2m   = Kokkos::create_mirror_view(state.sfc.t2m);
+    auto h_q2m   = Kokkos::create_mirror_view(state.sfc.q2m);
+    auto h_u10m  = Kokkos::create_mirror_view(state.sfc.u10m);
+    auto h_v10m  = Kokkos::create_mirror_view(state.sfc.v10m);
+    auto h_sst   = Kokkos::create_mirror_view(state.sfc.sst);
+    for (int j = 0; j < nyt; ++j) {
+        for (int i = 0; i < nxt; ++i) {
+            const echo::Real t0 = h_thb(0, j, i) * h_pib(0, j, i);
+            h_sst(j, i) = echo::Real(286.0);
+            for (int e = 0; e < ne; ++e) {
+                h_tskin(e, j, i) = t0;
+                h_t2m(e, j, i)   = t0;
+                h_q2m(e, j, i)   = h_qvb(0, j, i);
+                h_u10m(e, j, i)  = static_cast<echo::Real>(u0);
+                h_v10m(e, j, i)  = static_cast<echo::Real>(v0);
+                for (int s = 0; s < echo::SurfaceState::N_SOIL; ++s) {
+                    h_tsoil(e, s, j, i) = t0;
+                    h_qsoil(e, s, j, i) = echo::Real(0.28);
+                }
+            }
+        }
+    }
+    Kokkos::deep_copy(state.sfc.sst, h_sst);
+    Kokkos::deep_copy(state.sfc.t_skin, h_tskin);
+    Kokkos::deep_copy(state.sfc.t_soil, h_tsoil);
+    Kokkos::deep_copy(state.sfc.q_soil, h_qsoil);
+    Kokkos::deep_copy(state.sfc.t2m, h_t2m);
+    Kokkos::deep_copy(state.sfc.q2m, h_q2m);
+    Kokkos::deep_copy(state.sfc.u10m, h_u10m);
+    Kokkos::deep_copy(state.sfc.v10m, h_v10m);
+}
+
+// ============================================================================
+// Part 1 & Part 4: Full v5 Physics + 3M P3 + Smoke + Surface v5 + Restart & IO-3
+// ============================================================================
+void test_part1_and_part4_full_v5_and_io() {
+    std::cout << "\n[Part 1] Integrated 3D GALE + Full v5 Physics (3M P3 + Smoke + W3.1/W3.2/W3.4)...\n";
+
+    const int nx = 16, ny = 16, nz = 24;
+    echo::GridConfig gcfg = make_test_grid_cfg(nx, ny, nz, 1, /*davies=*/false);
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    init_moist_base_state(grid, ref);
+
+    echo::ModelConfig mcfg;
+    mcfg.dycore               = echo::DycoreType::GALE;
+    mcfg.dt                   = 60.0;
+    mcfg.enable_turbulence    = true;
+    mcfg.enable_pbl_tke       = true;
+    mcfg.enable_surface       = true;
+    mcfg.enable_surface_v5    = true;
+    mcfg.enable_radiation     = true;
+    mcfg.rad_dt               = 60.0;
+    mcfg.start_day_of_year    = 180;
+    mcfg.start_utc_seconds    = 17.0 * 3600.0;  // Local solar noon near -79.8E
+    mcfg.enable_microphysics  = true;
+    mcfg.enable_p3_ice        = true;
+    mcfg.enable_p3_2cat_ice   = true;
+    mcfg.enable_p3_3mom_ice   = true;
+    mcfg.enable_smoke_tracer  = true;
+    mcfg.smoke_rad_feedback   = true;
+    mcfg.smoke_ccn_feedback   = true;
+
+    echo::State state(gcfg, mcfg);
+    state.allocate_smoke_dep();
+    init_basic_atmos(grid, ref, state, 6.0, 2.0);
+
+    check_cond(state.has_p3_2cat() && state.has_p3_3mom() && state.has_p3_3mom_cat2() &&
+               state.has_smoke() && state.has_smoke_dep(),
+               "State allocated 2-cat 3M P3 (zi1/zi2) + smoke + smoke_dep");
+
+    const int ng = gcfg.ng;
+    const int nyt = gcfg.ny_tot();
+    const int nxt = gcfg.nx_tot();
+
+    // Populate heterogeneous W3.1/W3.4 surface quadrants:
+    //   Q0 (j<8, i<8): Boreal forest + 2-layer snowpack (forest_frac=0.8, snow_swe=40, gvf=0.75)
+    //   Q1 (j<8, i>=8): Urban SLUCM-lite (urban_frac=0.75, gvf=0.25)
+    //   Q2 (j>=8, i<8): Inland lake FLake-lite (land_mask=0, lake_depth=25m)
+    //   Q3 (j>=8, i>=8): Vegetated rural land (gvf=0.65, soil_type=4)
+    {
+        auto h_lm   = Kokkos::create_mirror_view(state.sfc.land_mask);
+        auto h_gvf  = Kokkos::create_mirror_view(state.sfc.gvf);
+        auto h_st   = Kokkos::create_mirror_view(state.sfc.soil_type);
+        auto h_for  = Kokkos::create_mirror_view(state.sfc.forest_frac);
+        auto h_urb  = Kokkos::create_mirror_view(state.sfc.urban_frac);
+        auto h_lkd  = Kokkos::create_mirror_view(state.sfc.lake_depth);
+        auto h_swe  = Kokkos::create_mirror_view(state.sfc.snow_swe);
+        auto h_tskn = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_skin);
+        auto h_tso  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_soil);
+
+        for (int j = 0; j < nyt; ++j) {
+            const int jl = std::clamp(j - ng, 0, ny - 1);
+            for (int i = 0; i < nxt; ++i) {
+                const int il = std::clamp(i - ng, 0, nx - 1);
+                h_lm(j, i)  = echo::Real(1.0);
+                h_gvf(j, i) = echo::Real(0.65);
+                h_st(j, i)  = 4;
+                h_for(j, i) = echo::Real(0.0);
+                h_urb(j, i) = echo::Real(0.0);
+                h_lkd(j, i) = echo::Real(0.0);
+                h_swe(0, j, i) = echo::Real(0.0);
+                if (jl < ny / 2 && il < nx / 2) {
+                    h_for(j, i) = echo::Real(0.80);
+                    h_gvf(j, i) = echo::Real(0.75);
+                    h_swe(0, j, i) = echo::Real(40.0);
+                    h_tskn(0, j, i) = echo::Real(270.0);
+                    h_tso(0, 0, j, i) = echo::Real(271.5);
+                } else if (jl < ny / 2 && il >= nx / 2) {
+                    h_urb(j, i) = echo::Real(0.75);
+                    h_gvf(j, i) = echo::Real(0.25);
+                    h_st(j, i)  = 6;
+                } else if (jl >= ny / 2 && il < nx / 2) {
+                    h_lm(j, i)  = echo::Real(0.0);
+                    h_lkd(j, i) = echo::Real(25.0);
+                    h_gvf(j, i) = echo::Real(0.0);
+                    h_tskn(0, j, i) = echo::Real(286.0);
+                }
+            }
+        }
+        Kokkos::deep_copy(state.sfc.land_mask, h_lm);
+        Kokkos::deep_copy(state.sfc.gvf, h_gvf);
+        Kokkos::deep_copy(state.sfc.soil_type, h_st);
+        Kokkos::deep_copy(state.sfc.forest_frac, h_for);
+        Kokkos::deep_copy(state.sfc.urban_frac, h_urb);
+        Kokkos::deep_copy(state.sfc.lake_depth, h_lkd);
+        Kokkos::deep_copy(state.sfc.snow_swe, h_swe);
+        Kokkos::deep_copy(state.sfc.t_skin, h_tskn);
+        Kokkos::deep_copy(state.sfc.t_soil, h_tso);
+    }
+
+    // Seed mixed-phase P3 cloud/rain/ice (3M zi1/zi2) in left half + wildfire smoke plume across domain
+    {
+        auto h_qc   = Kokkos::create_mirror_view(state.qc);
+        auto h_nc   = Kokkos::create_mirror_view(state.nc);
+        auto h_qr   = Kokkos::create_mirror_view(state.qr);
+        auto h_nr   = Kokkos::create_mirror_view(state.nr);
+        auto h_qi   = Kokkos::create_mirror_view(state.qi);
+        auto h_qir  = Kokkos::create_mirror_view(state.qir);
+        auto h_bir  = Kokkos::create_mirror_view(state.bir);
+        auto h_ni   = Kokkos::create_mirror_view(state.ni);
+        auto h_qi2  = Kokkos::create_mirror_view(state.qi2);
+        auto h_qir2 = Kokkos::create_mirror_view(state.qir2);
+        auto h_bir2 = Kokkos::create_mirror_view(state.bir2);
+        auto h_ni2  = Kokkos::create_mirror_view(state.ni2);
+        auto h_zi1  = Kokkos::create_mirror_view(state.zi1);
+        auto h_zi2  = Kokkos::create_mirror_view(state.zi2);
+        auto h_smk  = Kokkos::create_mirror_view(state.q_smoke);
+        auto h_zs   = grid.host_z_s();
+
+        for (int k = 0; k < nz; ++k) {
+            for (int j = 0; j < ny; ++j) {
+                const int gj = ng + j;
+                for (int i = 0; i < nx; ++i) {
+                    const int gi = ng + i;
+                    const double z = static_cast<double>(h_zs(k, gj, gi));
+                    // Wildfire smoke plume in lower-mid troposphere [0 .. 4.5 km]
+                    if (z < 4500.0) {
+                        h_smk(0, k, gj, gi) = echo::StorageReal(2.0e-4f);
+                    }
+                    // Precipitating mixed-phase cloud on i in [2..9], j in [2..13]
+                    if (i >= 2 && i <= 9 && j >= 2 && j <= 13) {
+                        if (z > 1000.0 && z < 4500.0) {
+                            h_qc(0, k, gj, gi) = echo::StorageReal(6.0e-4f);
+                            h_nc(0, k, gj, gi) = echo::StorageReal(1.5e8f);
+                            h_qr(0, k, gj, gi) = echo::StorageReal(8.0e-4f);
+                            h_nr(0, k, gj, gi) = echo::StorageReal(2.0e4f);
+                        }
+                        if (z >= 4000.0 && z < 9500.0) {
+                            h_qi(0, k, gj, gi)   = echo::StorageReal(5.0e-4f);
+                            h_qir(0, k, gj, gi)  = echo::StorageReal(1.0e-4f);
+                            h_bir(0, k, gj, gi)  = echo::StorageReal(2.5e-7f);
+                            h_ni(0, k, gj, gi)   = echo::StorageReal(5.0e4f);
+                            h_zi1(0, k, gj, gi)  = echo::StorageReal(1.0e-12f);
+                            h_qi2(0, k, gj, gi)  = echo::StorageReal(3.0e-4f);
+                            h_qir2(0, k, gj, gi) = echo::StorageReal(2.5e-4f);
+                            h_bir2(0, k, gj, gi) = echo::StorageReal(4.0e-7f);
+                            h_ni2(0, k, gj, gi)  = echo::StorageReal(5.0e3f);
+                            h_zi2(0, k, gj, gi)  = echo::StorageReal(2.0e-12f);
+                        }
+                    }
+                }
+            }
+        }
+        Kokkos::deep_copy(state.qc, h_qc);
+        Kokkos::deep_copy(state.nc, h_nc);
+        Kokkos::deep_copy(state.qr, h_qr);
+        Kokkos::deep_copy(state.nr, h_nr);
+        Kokkos::deep_copy(state.qi, h_qi);
+        Kokkos::deep_copy(state.qir, h_qir);
+        Kokkos::deep_copy(state.bir, h_bir);
+        Kokkos::deep_copy(state.ni, h_ni);
+        Kokkos::deep_copy(state.qi2, h_qi2);
+        Kokkos::deep_copy(state.qir2, h_qir2);
+        Kokkos::deep_copy(state.bir2, h_bir2);
+        Kokkos::deep_copy(state.ni2, h_ni2);
+        Kokkos::deep_copy(state.zi1, h_zi1);
+        Kokkos::deep_copy(state.zi2, h_zi2);
+        Kokkos::deep_copy(state.q_smoke, h_smk);
+    }
+
+    // Clone initial state for clear-sky SW dimming reference (identical except smoke_rad_feedback=false)
+    echo::ModelConfig mcfg_nosmk = mcfg;
+    mcfg_nosmk.smoke_rad_feedback = false;
+    echo::State state_nosmk(gcfg, mcfg_nosmk);
+    Kokkos::deep_copy(state_nosmk.u, state.u);
+    Kokkos::deep_copy(state_nosmk.v, state.v);
+    Kokkos::deep_copy(state_nosmk.w, state.w);
+    Kokkos::deep_copy(state_nosmk.theta_p, state.theta_p);
+    Kokkos::deep_copy(state_nosmk.pi_p, state.pi_p);
+    Kokkos::deep_copy(state_nosmk.qv, state.qv);
+    Kokkos::deep_copy(state_nosmk.tke, state.tke);
+    Kokkos::deep_copy(state_nosmk.sfc.land_mask, state.sfc.land_mask);
+    Kokkos::deep_copy(state_nosmk.sfc.t_skin, state.sfc.t_skin);
+
+    echo::GaleSettings gcfg_dyn;
+    gcfg_dyn.n_fast_modes = std::min(nz, 12);
+    echo::gale::Gale3DDycore dycore(grid, ref, mcfg, gcfg_dyn);
+    dycore.set_diag_interval(1);
+    dycore.import_from_state(state);
+
+    // Measure initial SW radiative dimming under clear-sky column (j=12, i=13) with vs without smoke
+    echo::gale::Gale3DDycore dycore_nosmk(grid, ref, mcfg_nosmk, gcfg_dyn);
+    dycore_nosmk.import_from_state(state_nosmk);
+    dycore_nosmk.step_qdeim_radiation(state_nosmk, 0.0);
+    dycore.step_qdeim_radiation(state, 0.0);
+    {
+        auto h_sw_smk = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.sw_down);
+        auto h_sw_clr = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state_nosmk.sfc.sw_down);
+        const double sw_s = static_cast<double>(h_sw_smk(0, ng + 12, ng + 13));
+        const double sw_c = static_cast<double>(h_sw_clr(0, ng + 12, ng + 13));
+        check_cond(sw_c > 200.0 && sw_s < sw_c - 10.0,
+                   "W3.3B smoke Delta-Eddington SW dimming in GALE radiation",
+                   "SW_clean=" + std::to_string(sw_c) + " W/m2, SW_smoke=" + std::to_string(sw_s) + " W/m2");
+    }
+
+    // Part 1A: Closed-atmosphere 3D GALE + PBL + Radiation + 2-cat 3M P3 + Smoke (exact dry & water conservation!)
+    {
+        echo::ModelConfig mcfg_closed = mcfg;
+        mcfg_closed.enable_surface = false;
+        echo::State state_closed(gcfg, mcfg_closed);
+        state_closed.allocate_smoke_dep();
+        Kokkos::deep_copy(state_closed.u, state.u);
+        Kokkos::deep_copy(state_closed.v, state.v);
+        Kokkos::deep_copy(state_closed.w, state.w);
+        Kokkos::deep_copy(state_closed.theta_p, state.theta_p);
+        Kokkos::deep_copy(state_closed.pi_p, state.pi_p);
+        Kokkos::deep_copy(state_closed.qv, state.qv);
+        Kokkos::deep_copy(state_closed.qc, state.qc);
+        Kokkos::deep_copy(state_closed.nc, state.nc);
+        Kokkos::deep_copy(state_closed.qr, state.qr);
+        Kokkos::deep_copy(state_closed.nr, state.nr);
+        Kokkos::deep_copy(state_closed.qi, state.qi);
+        Kokkos::deep_copy(state_closed.qir, state.qir);
+        Kokkos::deep_copy(state_closed.bir, state.bir);
+        Kokkos::deep_copy(state_closed.ni, state.ni);
+        Kokkos::deep_copy(state_closed.qi2, state.qi2);
+        Kokkos::deep_copy(state_closed.qir2, state.qir2);
+        Kokkos::deep_copy(state_closed.bir2, state.bir2);
+        Kokkos::deep_copy(state_closed.ni2, state.ni2);
+        Kokkos::deep_copy(state_closed.zi1, state.zi1);
+        Kokkos::deep_copy(state_closed.zi2, state.zi2);
+        Kokkos::deep_copy(state_closed.q_smoke, state.q_smoke);
+        Kokkos::deep_copy(state_closed.tke, state.tke);
+        Kokkos::deep_copy(state_closed.sfc.land_mask, state.sfc.land_mask);
+        Kokkos::deep_copy(state_closed.sfc.t_skin, state.sfc.t_skin);
+
+        echo::gale::Gale3DDycore dyc_closed(grid, ref, mcfg_closed, gcfg_dyn);
+        dyc_closed.set_diag_interval(1);
+        dyc_closed.import_from_state(state_closed);
+        double max_h_c = 0.0;
+        for (int step = 0; step < 6; ++step) {
+            dyc_closed.step(state_closed, 60.0);
+            max_h_c = std::max(max_h_c, dyc_closed.last_stats().helm_rel_res);
+        }
+        const auto& st_c = dyc_closed.last_stats();
+        check_cond(st_c.dry_mass_rel_drift < 1.0e-13,
+                   "Exact FP64 dry-mass conservation < 1e-13 (closed 3M P3 + smoke)",
+                   "dry_drift=" + std::to_string(st_c.dry_mass_rel_drift));
+        check_cond(st_c.water_rel_drift < 1.0e-6,
+                   "Total water conservation < 1e-6 (closed 3M P3 + smoke)",
+                   "wat_drift=" + std::to_string(st_c.water_rel_drift));
+        check_cond(max_h_c <= 2.5e-4,
+                   "Closed-atmosphere Helmholtz residual <= 2.5e-4",
+                   "max_helm=" + std::to_string(max_h_c));
+    }
+
+    // Part 1B: Full 4-physics coupled integration (including W3.1/W3.4 surface snow/canopy/FLake/urban)
+    double max_helm = 0.0;
+    for (int step = 0; step < 6; ++step) {
+        dycore.step(state, 60.0);
+        max_helm = std::max(max_helm, dycore.last_stats().helm_rel_res);
+    }
+    const auto& st = dycore.last_stats();
+
+    const bool all_fin = view_all_finite(state.u) && view_all_finite(state.v) &&
+                         view_all_finite(state.w) && view_all_finite(state.theta_p) &&
+                         view_all_finite(state.pi_p) && view_all_finite(state.qv) &&
+                         view_all_finite(state.qc) && view_all_finite(state.qr) &&
+                         view_all_finite(state.qi) && view_all_finite(state.qi2) &&
+                         view_all_finite(state.zi1) && view_all_finite(state.zi2) &&
+                         view_all_finite(state.q_smoke) && view_all_finite(state.tke) &&
+                         view_all_finite(state.sfc.t_skin) && view_all_finite(state.sfc.t_snow0) &&
+                         view_all_finite(state.sfc.t_veg) && view_all_finite(state.sfc.lake_t_ml);
+    check_cond(all_fin, "Zero NaNs across all prognostic 3D/2D v5 fields");
+    check_cond(st.dry_mass_rel_drift < 1.0e-13,
+               "Exact FP64 dry-mass conservation < 1e-13 (full 4-physics + W3.1/W3.4)",
+               "dry_drift=" + std::to_string(st.dry_mass_rel_drift));
+    check_cond(max_helm <= 2.5e-4,
+               "Full 4-physics Helmholtz residual <= 2.5e-4",
+               "max_helm=" + std::to_string(max_helm));
+
+    // Check smoke positivity, wet scavenging & dry deposition
+    {
+        auto h_smk = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.q_smoke);
+        auto h_wd  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.smoke_wet_dep);
+        auto h_dd  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.smoke_dry_dep);
+        double min_smk = 1.0e30, max_smk = 0.0, max_wd = 0.0, max_dd = 0.0;
+        for (int k = 0; k < nz; ++k) {
+            for (int j = 0; j < ny; ++j) {
+                for (int i = 0; i < nx; ++i) {
+                    const double v = static_cast<double>(static_cast<float>(h_smk(0, k, ng + j, ng + i)));
+                    min_smk = std::min(min_smk, v);
+                    max_smk = std::max(max_smk, v);
+                }
+            }
+        }
+        for (int j = 0; j < ny; ++j) {
+            for (int i = 0; i < nx; ++i) {
+                max_wd = std::max(max_wd, static_cast<double>(h_wd(0, ng + j, ng + i)));
+                max_dd = std::max(max_dd, static_cast<double>(h_dd(0, ng + j, ng + i)));
+            }
+        }
+        check_cond(min_smk >= 0.0 && max_smk > 1.0e-6,
+                   "W3.3B q_smoke non-negative & transported",
+                   "min=" + std::to_string(min_smk) + ", max=" + std::to_string(max_smk));
+        check_cond(max_wd > 0.0 && max_dd > 0.0,
+                   "W3.3B smoke wet scavenging & dry deposition active",
+                   "max_wet=" + std::to_string(max_wd) + ", max_dry=" + std::to_string(max_dd));
+    }
+
+    // Check 3M P3 zi1/zi2 non-negative, bounded & active
+    {
+        auto h_zi1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.zi1);
+        auto h_zi2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.zi2);
+        double min_z1 = 1.0e30, max_z1 = 0.0, min_z2 = 1.0e30, max_z2 = 0.0;
+        for (int k = 0; k < nz; ++k) {
+            for (int j = 0; j < ny; ++j) {
+                for (int i = 0; i < nx; ++i) {
+                    const double z1 = static_cast<double>(static_cast<float>(h_zi1(0, k, ng + j, ng + i)));
+                    const double z2 = static_cast<double>(static_cast<float>(h_zi2(0, k, ng + j, ng + i)));
+                    min_z1 = std::min(min_z1, z1); max_z1 = std::max(max_z1, z1);
+                    min_z2 = std::min(min_z2, z2); max_z2 = std::max(max_z2, z2);
+                }
+            }
+        }
+        check_cond(min_z1 >= 0.0 && min_z2 >= 0.0 && max_z1 > 0.0 && max_z1 < 1.0 && max_z2 < 1.0,
+                   "W3.3A 3M P3 zi1/zi2 bounded & active",
+                   "max_zi1=" + std::to_string(max_z1) + ", max_zi2=" + std::to_string(max_z2));
+    }
+
+    // Check W3.1/W3.4 2-layer snow, 2-source canopy, FLake-lite, Urban states active
+    {
+        auto h_tsn0  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_snow0);
+        auto h_tveg  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_veg);
+        auto h_lktml = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.lake_t_ml);
+        auto h_tskn  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_skin);
+        const double tsn0 = static_cast<double>(h_tsn0(0, ng + 2, ng + 2));      // Q0 boreal snow
+        const double tveg = static_cast<double>(h_tveg(0, ng + 2, ng + 2));      // Q0 boreal canopy
+        const double tlk  = static_cast<double>(h_lktml(0, ng + 12, ng + 2));    // Q2 FLake-lite
+        const double turb = static_cast<double>(h_tskn(0, ng + 2, ng + 12));     // Q1 Urban
+        check_cond(tsn0 > 200.0 && tsn0 <= 273.16 && tveg > 200.0 && tlk > 270.0 && turb > 250.0,
+                   "W3.1/W3.4 snow/canopy/FLake-lite/urban prognostic fields active",
+                   "t_snow0=" + std::to_string(tsn0) + ", t_veg=" + std::to_string(tveg) +
+                   ", lake_t_ml=" + std::to_string(tlk) + ", t_urban=" + std::to_string(turb));
+    }
+
+    // Part 4: Restart NetCDF round-trip + init NetCDF W3.1/W3.4 round-trip + IO-3 Core vs Full
+    std::cout << "\n[Part 4] Restart Round-Trip (v5 tracers + W3.1/W3.4) & IO-3 Core vs Full...\n";
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+    const std::string rst_path  = "/tmp/echo_v5_int_restart.nc";
+    const std::string init_path = "/tmp/echo_v5_int_init.nc";
+    const std::string full_path = "/tmp/echo_v5_int_full.nc";
+    const std::string core_path = "/tmp/echo_v5_int_core.nc";
+
+    const bool saved_rst = echo::io::save_restart_netcdf(rst_path, grid, state, &ref);
+    echo::State state_reloaded(gcfg, mcfg);
+    state_reloaded.allocate_smoke_dep();
+    const bool loaded_rst = saved_rst && echo::io::load_restart_netcdf(rst_path, grid, state_reloaded, &ref);
+    const double diff_u    = view_max_abs_diff(state.u, state_reloaded.u);
+    const double diff_zi1  = view_max_abs_diff(state.zi1, state_reloaded.zi1);
+    const double diff_zi2  = view_max_abs_diff(state.zi2, state_reloaded.zi2);
+    const double diff_smk  = view_max_abs_diff(state.q_smoke, state_reloaded.q_smoke);
+    const double diff_wd   = view_max_abs_diff(state.smoke_wet_dep, state_reloaded.smoke_wet_dep);
+    const double diff_tsn0 = view_max_abs_diff(state.sfc.t_snow0, state_reloaded.sfc.t_snow0);
+    const double diff_tveg = view_max_abs_diff(state.sfc.t_veg, state_reloaded.sfc.t_veg);
+    const double diff_lkt  = view_max_abs_diff(state.sfc.lake_t_ml, state_reloaded.sfc.lake_t_ml);
+    check_cond(loaded_rst &&
+               std::abs(state.sim_time_s - state_reloaded.sim_time_s) < 1.0e-12 &&
+               diff_u < 1.0e-6 && diff_zi1 < 1.0e-6 && diff_zi2 < 1.0e-6 &&
+               diff_smk < 1.0e-6 && diff_wd < 1.0e-12 &&
+               diff_tsn0 < 1.0e-5 && diff_tveg < 1.0e-5 && diff_lkt < 1.0e-5,
+               "Exact restart round-trip (u, zi1, zi2, q_smoke, smoke_dep, t_snow0, t_veg, lake_t_ml)",
+               "max_diff_smk=" + std::to_string(diff_smk) + ", max_diff_tsn0=" + std::to_string(diff_tsn0));
+
+    // Static init NetCDF round-trip for W3.1/W3.4 fields
+    echo::io::CaseMetadata meta;
+    meta.grid_cfg = gcfg;
+    meta.day_of_year = 180.0;
+    meta.utc_hour = 17.0;
+    const bool wrote_init = echo::io::write_init_netcdf(init_path, meta, grid, ref, state, 0);
+    echo::io::CaseMetadata meta2;
+    std::unique_ptr<echo::Grid> grid2;
+    std::unique_ptr<echo::ReferenceState> ref2;
+    std::unique_ptr<echo::State> state2;
+    const bool loaded_init = wrote_init && echo::io::load_init_netcdf(init_path, 1, meta2, grid2, ref2, state2);
+    double diff_for = 1.0, diff_urb = 1.0, diff_lkd = 1.0;
+    if (loaded_init && state2) {
+        diff_for = view_max_abs_diff(state.sfc.forest_frac, state2->sfc.forest_frac);
+        diff_urb = view_max_abs_diff(state.sfc.urban_frac, state2->sfc.urban_frac);
+        diff_lkd = view_max_abs_diff(state.sfc.lake_depth, state2->sfc.lake_depth);
+    }
+    check_cond(loaded_init && diff_for < 1.0e-6 && diff_urb < 1.0e-6 && diff_lkd < 1.0e-5,
+               "Init NetCDF round-trip preserves W3.1/W3.4 forest_frac/urban_frac/lake_depth");
+
+    // IO-3 OutputProfile::Full vs OutputProfile::Core
+    echo::ensemble::EnsembleDiagnostics ens_diag(gcfg);
+    echo::io::ForecastWriter w_full, w_core;
+    echo::io::ForecastWriterOptions opt_full, opt_core;
+    opt_full.members_mode = echo::MembersExportMode::None;
+    opt_full.out_profile  = echo::OutputProfile::Full;
+    opt_core.members_mode = echo::MembersExportMode::None;
+    opt_core.out_profile  = echo::OutputProfile::Core;
+    bool ok_full = w_full.create(full_path, meta, grid, state, opt_full) &&
+                   w_full.append_step(0.0, grid, ref, state, ens_diag) &&
+                   w_full.append_step(360.0, grid, ref, state, ens_diag);
+    w_full.close();
+    bool ok_core = w_core.create(core_path, meta, grid, state, opt_core) &&
+                   w_core.append_step(0.0, grid, ref, state, ens_diag) &&
+                   w_core.append_step(360.0, grid, ref, state, ens_diag);
+    w_core.close();
+
+    int nvars_full = 0, nvars_core = 0;
+    if (ok_full && ok_core) {
+        int ncid = -1;
+        if (nc_open(full_path.c_str(), NC_NOWRITE, &ncid) == NC_NOERR) {
+            nc_inq_nvars(ncid, &nvars_full);
+            nc_close(ncid);
+        }
+        if (nc_open(core_path.c_str(), NC_NOWRITE, &ncid) == NC_NOERR) {
+            nc_inq_nvars(ncid, &nvars_core);
+            nc_close(ncid);
+        }
+    }
+    const auto sz_full = std::filesystem::exists(full_path) ? std::filesystem::file_size(full_path) : 0u;
+    const auto sz_core = std::filesystem::exists(core_path) ? std::filesystem::file_size(core_path) : 0u;
+    check_cond(ok_full && ok_core &&
+               w_full.active_out_profile() == echo::OutputProfile::Full &&
+               w_core.active_out_profile() == echo::OutputProfile::Core &&
+               nvars_core > 15 && nvars_core < nvars_full / 2 && sz_core < sz_full,
+               "IO-3 ForecastWriter Core vs Full profile",
+               "nvars_core=" + std::to_string(nvars_core) + "/" + std::to_string(nvars_full) +
+               ", bytes_core=" + std::to_string(sz_core) + "/" + std::to_string(sz_full));
+
+    std::remove(rst_path.c_str());
+    std::remove(init_path.c_str());
+    std::remove(full_path.c_str());
+    std::remove(core_path.c_str());
+#else
+    check_cond(true, "NetCDF disabled at build time; IO checks skipped");
+#endif
+}
+
+// ============================================================================
+// Part 2: W4.2 GPU SPP Ensemble Spread + W2.4 Ensemble-Safe Spectral Nudging
+// ============================================================================
+void test_part2_spp_and_spectral_nudging() {
+    std::cout << "\n[Part 2] Multi-Member GPU SPP Spread + W2.4 Ensemble-Safe Spectral Nudging...\n";
+
+    const int nx = 16, ny = 16, nz = 20, ne = 4;
+    echo::GridConfig gcfg = make_test_grid_cfg(nx, ny, nz, ne, /*davies=*/true);
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    init_moist_base_state(grid, ref);
+
+    echo::ModelConfig mcfg;
+    mcfg.dycore                     = echo::DycoreType::GALE;
+    mcfg.dt                         = 60.0;
+    mcfg.enable_turbulence          = true;
+    mcfg.enable_pbl_tke             = true;
+    mcfg.enable_surface             = true;
+    mcfg.enable_radiation           = true;
+    mcfg.rad_dt                     = 60.0;
+    mcfg.start_day_of_year          = 180;
+    mcfg.start_utc_seconds          = 17.0 * 3600.0;
+    mcfg.enable_microphysics        = true;
+    mcfg.enable_p3_ice              = true;
+    mcfg.enable_sppt                = false;
+    mcfg.enable_skeb                = false;
+    mcfg.enable_spp                 = true;
+    mcfg.enable_spectral_nudging    = true;
+    mcfg.spec_nudge_tau_s           = echo::Real(1800.0);
+    mcfg.spectral_nudge_tau         = 1800.0;
+    mcfg.spectral_nudge_wavelength_m = 20000.0;
+    mcfg.spec_nudge_ens_mean_only   = true;
+
+    echo::State state(gcfg, mcfg);
+    init_basic_atmos(grid, ref, state, 8.0, 2.0);
+
+    // Seed identical clouds across all 4 members so SPP auto/rime/EDMF/surface all fire from identical ICs!
+    const int ng = gcfg.ng;
+    {
+        auto h_qc = Kokkos::create_mirror_view(state.qc);
+        auto h_nc = Kokkos::create_mirror_view(state.nc);
+        auto h_qi = Kokkos::create_mirror_view(state.qi);
+        auto h_ni = Kokkos::create_mirror_view(state.ni);
+        for (int e = 0; e < ne; ++e) {
+            for (int k = 3; k < 10; ++k) {
+                for (int j = 0; j < ny; ++j) {
+                    for (int i = 0; i < nx; ++i) {
+                        h_qc(e, k, ng + j, ng + i) = echo::StorageReal(8.0e-4f);
+                        h_nc(e, k, ng + j, ng + i) = echo::StorageReal(1.2e8f);
+                        if (k >= 7) {
+                            h_qi(e, k, ng + j, ng + i) = echo::StorageReal(3.0e-4f);
+                            h_ni(e, k, ng + j, ng + i) = echo::StorageReal(3.0e4f);
+                        }
+                    }
+                }
+            }
+        }
+        Kokkos::deep_copy(state.qc, h_qc);
+        Kokkos::deep_copy(state.nc, h_nc);
+        Kokkos::deep_copy(state.qi, h_qi);
+        Kokkos::deep_copy(state.ni, h_ni);
+    }
+
+    // Set Davies LBC target shifted by +2 K theta_p and +3 m/s u so spectral nudging acts aloft
+    state.lbc.active = true;
+    auto set_lbc_const = [](echo::CompactLBCField& f, echo::Real val) {
+        f.use_const = true;
+        f.const_val = val;
+    };
+    set_lbc_const(state.lbc.u_tgt,       echo::Real(11.0));
+    set_lbc_const(state.lbc.v_tgt,       echo::Real(2.0));
+    set_lbc_const(state.lbc.w_tgt,       echo::Real(0.0));
+    set_lbc_const(state.lbc.theta_p_tgt, echo::Real(2.0));
+    set_lbc_const(state.lbc.pi_p_tgt,    echo::Real(0.0));
+    set_lbc_const(state.lbc.qv_tgt,      echo::Real(0.005));
+
+    echo::GaleSettings gcfg_dyn;
+    gcfg_dyn.n_fast_modes = std::min(nz, 12);
+    echo::gale::Gale3DDycore dycore(grid, ref, mcfg, gcfg_dyn);
+    echo::ensemble::SPPConfig spp_cfg{};
+    spp_cfg.enable_spp = true;
+    dycore.configure_spp(spp_cfg);
+    dycore.import_from_state(state);
+
+    check_cond(!dycore.spec_nudge_per_member_lbc() && std::abs(dycore.spec_nudge_tau_s() - 1800.0) < 1.0e-6,
+               "W2.4 spectral nudging config wired into Gale3DDycore (ens_mean_only, tau=1800s)");
+
+    double max_helm = 0.0;
+    for (int s = 0; s < 4; ++s) {
+        dycore.step(state, 60.0);
+        max_helm = std::max(max_helm, dycore.last_stats().helm_rel_res);
+    }
+
+    auto h_tskn = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_skin);
+    auto h_thp  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.theta_p);
+    auto h_qr   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.qr);
+    double max_tskn_spread = 0.0, max_thp_spread = 0.0, max_qr_spread = 0.0;
+    double mean_thp_aloft = 0.0;
+    int cnt_aloft = 0;
+    for (int j = 4; j < ny - 4; ++j) {
+        for (int i = 4; i < nx - 4; ++i) {
+            double mt = 0.0;
+            for (int e = 0; e < ne; ++e) mt += static_cast<double>(h_tskn(e, ng + j, ng + i));
+            mt /= ne;
+            double vt = 0.0;
+            for (int e = 0; e < ne; ++e) {
+                const double d = static_cast<double>(h_tskn(e, ng + j, ng + i)) - mt;
+                vt += d * d;
+            }
+            max_tskn_spread = std::max(max_tskn_spread, std::sqrt(vt / ne));
+
+            for (int k = 0; k < nz; ++k) {
+                double mth = 0.0, mqr = 0.0;
+                for (int e = 0; e < ne; ++e) {
+                    mth += static_cast<double>(h_thp(e, k, ng + j, ng + i));
+                    mqr += static_cast<double>(static_cast<float>(h_qr(e, k, ng + j, ng + i)));
+                }
+                mth /= ne; mqr /= ne;
+                if (k >= nz / 2) { mean_thp_aloft += mth; ++cnt_aloft; }
+                double vth = 0.0, vqr = 0.0;
+                for (int e = 0; e < ne; ++e) {
+                    const double d1 = static_cast<double>(h_thp(e, k, ng + j, ng + i)) - mth;
+                    const double d2 = static_cast<double>(static_cast<float>(h_qr(e, k, ng + j, ng + i))) - mqr;
+                    vth += d1 * d1; vqr += d2 * d2;
+                }
+                max_thp_spread = std::max(max_thp_spread, std::sqrt(vth / ne));
+                max_qr_spread  = std::max(max_qr_spread,  std::sqrt(vqr / ne));
+            }
+        }
+    }
+    mean_thp_aloft /= std::max(1, cnt_aloft);
+
+    check_cond(view_all_finite(state.theta_p) && view_all_finite(state.u) && max_helm <= 2.5e-4,
+               "SPP + W2.4 ensemble run finite & well-conditioned",
+               "max_helm=" + std::to_string(max_helm));
+    check_cond(max_tskn_spread > 1.0e-4 && max_thp_spread > 1.0e-4 && max_qr_spread > 1.0e-7,
+               "W4.2 GPU SPP generates ensemble spread > 0 from identical ICs",
+               "std_tskin=" + std::to_string(max_tskn_spread) +
+               ", std_thp=" + std::to_string(max_thp_spread) +
+               ", std_qr=" + std::to_string(max_qr_spread));
+    check_cond(mean_thp_aloft > 0.05,
+               "W2.4 spectral nudging relaxes aloft ensemble mean toward LBC target",
+               "mean_thp_aloft=" + std::to_string(mean_thp_aloft) + " K");
+}
+
+// ============================================================================
+// Part 3: W2.1/W2.2 Hybrid EnVar + GPS-IPW + GOES ABI + Online VarBC
+// ============================================================================
+void test_part3_hybrid_envar_ipw_abi_varbc() {
+    std::cout << "\n[Part 3] W2.1/W2.2 Hybrid EnVar + GPS-IPW + GOES ABI + Online VarBC...\n";
+
+    const int nx = 16, ny = 16, nz = 20, ne = 4;
+    echo::GridConfig gcfg = make_test_grid_cfg(nx, ny, nz, ne, /*davies=*/false);
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    init_moist_base_state(grid, ref);
+
+    echo::State state(gcfg);
+    init_basic_atmos(grid, ref, state, 10.0, 0.0);
+    echo::ensemble::StochasticEngine::add_ic_perturbations(
+        grid, state, echo::Real(0.8), echo::Real(1.2), echo::Real(0.0005), 12345ULL, 4, &ref);
+
+    // Build synthetic observations: T2m, Psfc, U3D, IPW, and biased GOES ABI WV62 + IR103
+    std::vector<echo::da::Observation> obs;
+    const double cx = 0.5 * nx * gcfg.dx;
+    const double cy = 0.5 * ny * gcfg.dy;
+    auto push_ob = [&](echo::da::ObsType tp, double ox, double oy, double oz, double val, double err, double aux = 0.0) {
+        echo::da::Observation o{};
+        o.x_m = static_cast<echo::Real>(ox);
+        o.y_m = static_cast<echo::Real>(oy);
+        o.z_m = static_cast<echo::Real>(oz);
+        o.value = static_cast<echo::Real>(val);
+        o.error_std = static_cast<echo::Real>(err);
+        o.type = static_cast<int>(tp);
+        o.aux_param = static_cast<echo::Real>(aux);
+        obs.push_back(o);
+    };
+    push_ob(echo::da::ObsType::T2m,  cx, cy, 2.0, 290.5, 1.0);
+    push_ob(echo::da::ObsType::Psfc, cx, cy, 0.0, 101100.0, 100.0);
+    push_ob(echo::da::ObsType::U3D,  cx, cy, 3000.0, 13.0, 1.5);
+    push_ob(echo::da::ObsType::IPW,  cx, cy, 0.0, 26.0, 2.0);
+    // Add 4 GOES ABI WV62 pixels + 4 IR103 pixels with a systematic +3.0 K warm bias
+    for (int dj = -1; dj <= 1; dj += 2) {
+        for (int di = -1; di <= 1; di += 2) {
+            const double ox = cx + di * 6000.0;
+            const double oy = cy + dj * 6000.0;
+            push_ob(echo::da::ObsType::ABI_WV62,  ox, oy, 0.0, 240.0, 2.5, 25.0);
+            push_ob(echo::da::ObsType::ABI_IR103, ox, oy, 0.0, 286.0, 2.5, 25.0);
+        }
+    }
+
+    echo::ModelConfig mcfg;
+    mcfg.dycore = echo::DycoreType::GALE;
+    echo::GaleSettings gcfg_dyn;
+    gcfg_dyn.n_fast_modes = std::min(nz, 12);
+    echo::gale::Gale3DDycore dycore(grid, ref, mcfg, gcfg_dyn);
+
+    echo::io::Balanced3DVarConfig vcfg;
+    vcfg.hybrid_beta  = 0.5;
+    vcfg.enable_varbc = true;
+    vcfg.max_cg_iters = 40;
+    echo::io::VarBCState varbc;
+    varbc.enabled = true;
+    echo::io::Balanced3DVarStats vst{};
+
+    const int n_used = echo::io::apply_balanced_3dvar_deterministic(
+        grid, ref, obs, state, &dycore.helmholtz(), vcfg, &vst,
+        &dycore.scratch_rhs(), &dycore.scratch_dphi(),
+        &state, nullptr, &varbc);
+
+    const bool varbc_updated = (std::abs(varbc.beta[0][0]) > 1.0e-4 || std::abs(varbc.beta[3][0]) > 1.0e-4);
+    check_cond(n_used > 0 && vst.n_ipw_used > 0 && vst.n_abi_used > 0 &&
+               vst.cost_monotone && vst.cost_final < vst.cost_initial &&
+               vst.hybrid_beta_eff > 0.4 && varbc_updated &&
+               view_all_finite(state.theta_p) && view_all_finite(state.qv),
+               "Hybrid EnVar + IPW + GOES ABI + Online VarBC converges monotonically",
+               "used=" + std::to_string(n_used) + ", ipw=" + std::to_string(vst.n_ipw_used) +
+               ", abi=" + std::to_string(vst.n_abi_used) +
+               ", J=" + std::to_string(vst.cost_initial) + "->" + std::to_string(vst.cost_final) +
+               ", beta_wv62=" + std::to_string(varbc.beta[0][0]));
+}
+
+// ============================================================================
+// Part 5: Exact 0-ULP Default-Off Bit-Identity & Zero Extra Allocations
+// ============================================================================
+void test_part5_zero_ulp_default_off() {
+    std::cout << "\n[Part 5] Exact 0-ULP Default-Off Bit-Identity & Zero Extra VRAM...\n";
+
+    const int nx = 12, ny = 12, nz = 20, ne = 2;
+    echo::GridConfig gcfg = make_test_grid_cfg(nx, ny, nz, ne, /*davies=*/false);
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    init_moist_base_state(grid, ref);
+
+    echo::ModelConfig mcfg;
+    mcfg.dycore               = echo::DycoreType::GALE;
+    mcfg.dt                   = 60.0;
+    mcfg.enable_turbulence    = true;
+    mcfg.enable_pbl_tke       = true;
+    mcfg.enable_surface       = true;
+    mcfg.enable_surface_v5    = false;
+    mcfg.enable_radiation     = true;
+    mcfg.rad_dt               = 60.0;
+    mcfg.start_day_of_year    = 180;
+    mcfg.start_utc_seconds    = 17.0 * 3600.0;
+    mcfg.enable_microphysics  = true;
+    mcfg.enable_p3_ice        = true;
+    mcfg.enable_p3_2cat_ice   = false;
+    mcfg.enable_p3_3mom_ice   = false;
+    mcfg.enable_smoke_tracer  = false;
+    mcfg.enable_sppt          = false;
+    mcfg.enable_skeb          = false;
+    mcfg.enable_spp           = false;
+
+    echo::State state_a(gcfg, mcfg);
+    echo::State state_b(gcfg, mcfg);
+    init_basic_atmos(grid, ref, state_a, 7.0, -3.0);
+    init_basic_atmos(grid, ref, state_b, 7.0, -3.0);
+
+    check_cond(!state_a.has_p3_3mom() && !state_a.has_p3_3mom_cat2() &&
+               !state_a.has_smoke() && !state_a.has_smoke_dep(),
+               "Zero optional v5 tracer VRAM allocated when toggles are OFF");
+
+    echo::GaleSettings gcfg_dyn;
+    gcfg_dyn.n_fast_modes = std::min(nz, 12);
+    echo::gale::Gale3DDycore dycore_a(grid, ref, mcfg, gcfg_dyn);
+    echo::gale::Gale3DDycore dycore_b(grid, ref, mcfg, gcfg_dyn);
+    echo::ensemble::SPPConfig spp_off{};
+    spp_off.enable_spp = false;
+    dycore_b.configure_spp(spp_off);
+
+    dycore_a.import_from_state(state_a);
+    dycore_b.import_from_state(state_b);
+
+    for (int s = 0; s < 4; ++s) {
+        dycore_a.step(state_a, 60.0);
+        dycore_b.step(state_b, 60.0);
+    }
+
+    const bool exact_dyn =
+        view_bit_identical(state_a.u, state_b.u) &&
+        view_bit_identical(state_a.v, state_b.v) &&
+        view_bit_identical(state_a.w, state_b.w) &&
+        view_bit_identical(state_a.theta_p, state_b.theta_p) &&
+        view_bit_identical(state_a.pi_p, state_b.pi_p) &&
+        view_bit_identical(state_a.qv, state_b.qv) &&
+        view_bit_identical(state_a.qc, state_b.qc) &&
+        view_bit_identical(state_a.qr, state_b.qr) &&
+        view_bit_identical(state_a.qi, state_b.qi) &&
+        view_bit_identical(state_a.tke, state_b.tke) &&
+        view_bit_identical(state_a.sfc.t_skin, state_b.sfc.t_skin) &&
+        view_bit_identical(state_a.sfc.t2m, state_b.sfc.t2m);
+
+    // Also verify direct physics calls with nullptr vs unallocated SPPFields are 0-ULP identical
+    echo::ensemble::SPPFields empty_spp{};
+    echo::surface::step_surface(grid, ref, mcfg, state_a, 60.0, nullptr);
+    echo::surface::step_surface(grid, ref, mcfg, state_b, 60.0, &empty_spp);
+    echo::turbulence::step_pbl_tke(grid, ref, mcfg, state_a, 60.0, false, nullptr);
+    echo::turbulence::step_pbl_tke(grid, ref, mcfg, state_b, 60.0, false, &empty_spp);
+    dycore_a.step_wet_compacted_p3(state_a, 60.0, false, nullptr);
+    dycore_b.step_wet_compacted_p3(state_b, 60.0, false, &empty_spp);
+
+    const bool exact_phys =
+        view_bit_identical(state_a.theta_p, state_b.theta_p) &&
+        view_bit_identical(state_a.qv, state_b.qv) &&
+        view_bit_identical(state_a.tke, state_b.tke) &&
+        view_bit_identical(state_a.sfc.t_skin, state_b.sfc.t_skin);
+
+    check_cond(exact_dyn && exact_phys &&
+               !state_a.has_p3_3mom() && !state_a.has_smoke(),
+               "Exact 0-ULP default-off bit-identity across GALE + surface + PBL + P3");
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    Kokkos::initialize(argc, argv);
+    {
+        std::cout << "====================================================================\n";
+        std::cout << "ECHO v5 End-to-End Integration Shift-Left Test Suite\n";
+        std::cout << "====================================================================\n";
+
+        test_part1_and_part4_full_v5_and_io();
+        test_part2_spp_and_spectral_nudging();
+        test_part3_hybrid_envar_ipw_abi_varbc();
+        test_part5_zero_ulp_default_off();
+
+        std::cout << "\n====================================================================\n";
+        std::cout << "Summary: " << g_pass << " passed, " << g_fail << " failed\n";
+        std::cout << "====================================================================\n";
+    }
+    Kokkos::finalize();
+    return (g_fail == 0) ? 0 : 1;
+}

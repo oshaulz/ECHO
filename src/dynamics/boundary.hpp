@@ -245,6 +245,15 @@ inline void fill_moisture_halos(State& state, const GridConfig& cfg) {
         fill_scalar_halos(state.bir2, cfg);
         fill_scalar_halos(state.ni2, cfg);
     }
+    if (state.has_p3_3mom()) {
+        fill_scalar_halos(state.zi1, cfg);
+        if (state.has_p3_3mom_cat2()) {
+            fill_scalar_halos(state.zi2, cfg);
+        }
+    }
+    if (state.has_smoke()) {
+        fill_scalar_halos(state.q_smoke, cfg);
+    }
 }
 
 }  // namespace echo::bc

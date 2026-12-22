@@ -577,8 +577,10 @@ bool load_init_netcdf(const std::string& path,
     bool has_z0 = false, has_alb = false, has_emiss = false, has_beta = false, has_snow = false;
     bool has_slx = false, has_sly = false, has_svf = false;
     bool has_w = false, has_pi = false, has_psfc = false, has_qc = false, has_qr = false, has_qi = false;
+    std::vector<float> v_gvf, v_soiltype, v_forest, v_urban, v_lakedep;
     bool has_tsoil = false, has_qsoil = false, has_tskin = false, has_t2m = false, has_q2m = false;
     bool has_u10m = false, has_v10m = false, has_thref = false, has_qvref = false;
+    bool has_gvf = false, has_soiltype = false, has_forest = false, has_urban = false, has_lakedep = false;
 
     int nz = 0, ny = 0, nx = 0, ng = 0, ne = 1;
     size_t n2 = 0, n3 = 0, nsoil2 = 0;
@@ -671,6 +673,11 @@ bool load_init_netcdf(const std::string& path,
         has_slx   = read_var_float_opt(ncid, "slope_x", v_slx);
         has_sly   = read_var_float_opt(ncid, "slope_y", v_sly);
         has_svf   = read_var_float_opt(ncid, "sky_view", v_svf);
+        has_gvf      = read_var_float_opt(ncid, "gvf", v_gvf);
+        has_soiltype = read_var_float_opt(ncid, "soil_type", v_soiltype);
+        has_forest   = read_var_float_opt(ncid, "forest_frac", v_forest);
+        has_urban    = read_var_float_opt(ncid, "urban_frac", v_urban);
+        has_lakedep  = read_var_float_opt(ncid, "lake_depth", v_lakedep);
         has_snow  = read_var_float_opt(ncid, "snow_swe", v_snow);
         has_w     = read_var_float_opt(ncid, "w", v_w);
         has_pi    = read_var_float_opt(ncid, "pi_p", v_pi);
@@ -880,9 +887,25 @@ bool load_init_netcdf(const std::string& path,
     copy_sfc2(v_alb,   has_alb,   state->sfc.albedo_land);
     copy_sfc2(v_emiss, has_emiss, state->sfc.emiss_land);
     copy_sfc2(v_beta,  has_beta,  state->sfc.soil_avail);
-    copy_sfc2(v_slx,   has_slx,   state->sfc.slope_x);
-    copy_sfc2(v_sly,   has_sly,   state->sfc.slope_y);
-    copy_sfc2(v_svf,   has_svf,   state->sfc.sky_view);
+    copy_sfc2(v_slx,     has_slx,     state->sfc.slope_x);
+    copy_sfc2(v_sly,     has_sly,     state->sfc.slope_y);
+    copy_sfc2(v_svf,     has_svf,     state->sfc.sky_view);
+    copy_sfc2(v_gvf,     has_gvf,     state->sfc.gvf);
+    copy_sfc2(v_forest,  has_forest,  state->sfc.forest_frac);
+    copy_sfc2(v_urban,   has_urban,   state->sfc.urban_frac);
+    copy_sfc2(v_lakedep, has_lakedep, state->sfc.lake_depth);
+    if (has_soiltype && v_soiltype.size() == n2) {
+        auto h_st = Kokkos::create_mirror_view(state->sfc.soil_type);
+        for (int j = 0; j < ny_tot; ++j) {
+            const int jj = std::max(0, std::min(ny - 1, j - ng));
+            for (int i = 0; i < nx_tot; ++i) {
+                const int ii = std::max(0, std::min(nx - 1, i - ng));
+                const int st = static_cast<int>(std::lround(v_soiltype[static_cast<size_t>(jj) * nx + ii]));
+                h_st(j, i) = std::max(0, std::min(12, st));
+            }
+        }
+        Kokkos::deep_copy(state->sfc.soil_type, h_st);
+    }
 
     auto h_land  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.land_mask);
     auto h_sst   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.sst);
@@ -1129,6 +1152,7 @@ bool write_init_netcdf(const std::string& path,
 
     int vu = -1, vv = -1, vw = -1, vth = -1, vqv = -1, vpi = -1;
     int vht = -1, vlm = -1, vsst = -1, vice = -1, vt2 = -1, vq2 = -1, vu10 = -1, vv10 = -1;
+    int vgvf = -1, vsoil = -1, vfor = -1, vurb = -1, vlkd = -1;
     chk(nc_def_var(ncid, "u", NC_FLOAT, 3, d3, &vu));
     chk(nc_def_var(ncid, "v", NC_FLOAT, 3, d3, &vv));
     chk(nc_def_var(ncid, "w", NC_FLOAT, 3, d3, &vw));
@@ -1139,6 +1163,11 @@ bool write_init_netcdf(const std::string& path,
     chk(nc_def_var(ncid, "land_mask", NC_FLOAT, 2, d2, &vlm));
     chk(nc_def_var(ncid, "sst", NC_FLOAT, 2, d2, &vsst));
     chk(nc_def_var(ncid, "ice_frac", NC_FLOAT, 2, d2, &vice));
+    chk(nc_def_var(ncid, "gvf", NC_FLOAT, 2, d2, &vgvf));
+    chk(nc_def_var(ncid, "soil_type", NC_FLOAT, 2, d2, &vsoil));
+    chk(nc_def_var(ncid, "forest_frac", NC_FLOAT, 2, d2, &vfor));
+    chk(nc_def_var(ncid, "urban_frac", NC_FLOAT, 2, d2, &vurb));
+    chk(nc_def_var(ncid, "lake_depth", NC_FLOAT, 2, d2, &vlkd));
     chk(nc_def_var(ncid, "t2m", NC_FLOAT, 2, d2, &vt2));
     chk(nc_def_var(ncid, "q2m", NC_FLOAT, 2, d2, &vq2));
     chk(nc_def_var(ncid, "u10m", NC_FLOAT, 2, d2, &vu10));
@@ -1170,6 +1199,11 @@ bool write_init_netcdf(const std::string& path,
     auto h_lm  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.land_mask);
     auto h_sst = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.sst);
     auto h_ice = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.ice_frac);
+    auto h_gvf = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.gvf);
+    auto h_st  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.soil_type);
+    auto h_for = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.forest_frac);
+    auto h_urb = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.urban_frac);
+    auto h_lkd = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.lake_depth);
     auto h_t2  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.t2m);
     auto h_q2  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.q2m);
     auto h_u10 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.u10m);
@@ -1216,9 +1250,14 @@ bool write_init_netcdf(const std::string& path,
     };
     put2(vht,  [&](int j, int i) { return h_ht(j, i); });
     put2(vlm,  [&](int j, int i) { return h_lm(j, i); });
-    put2(vsst, [&](int j, int i) { return h_sst(j, i); });
-    put2(vice, [&](int j, int i) { return h_ice(j, i); });
-    put2(vt2,  [&](int j, int i) { return h_t2(member, j, i); });
+    put2(vsst,  [&](int j, int i) { return h_sst(j, i); });
+    put2(vice,  [&](int j, int i) { return h_ice(j, i); });
+    put2(vgvf,  [&](int j, int i) { return h_gvf(j, i); });
+    put2(vsoil, [&](int j, int i) { return static_cast<float>(h_st(j, i)); });
+    put2(vfor,  [&](int j, int i) { return h_for(j, i); });
+    put2(vurb,  [&](int j, int i) { return h_urb(j, i); });
+    put2(vlkd,  [&](int j, int i) { return h_lkd(j, i); });
+    put2(vt2,   [&](int j, int i) { return h_t2(member, j, i); });
     put2(vq2,  [&](int j, int i) { return h_q2(member, j, i); });
     put2(vu10, [&](int j, int i) {
         Real ug = h_u10(member, j, i);
@@ -8948,15 +8987,34 @@ bool ForecastWriter::create(const std::string& path,
     cfg_ = grid.cfg;
     members_mode_ = opts.members_mode;
     active_compress_ = opts.compress;
+    out_profile_ = opts.out_profile;
     sync_interval_ = std::max(0, opts.sync_interval);
     max_queue_depth_ = std::max<size_t>(1, opts.max_queue_depth);
     time_step_ = 0;
     async_write_ok_ = true;
 
-    // Reset all optional variable IDs cleanly on re-create
-    v_q2m_spr_ = v_u10m_spr_ = v_v10m_spr_ = -1;
+    // Reset ALL variable IDs cleanly on re-create (essential when toggling OutputProfile::Core vs Full)
+    v_time_ = -1;
+    v_t2m_mean_ = v_t2m_spr_ = -1;
+    v_q2m_mean_ = v_q2m_spr_ = -1;
+    v_u10m_mean_ = v_u10m_spr_ = -1;
+    v_v10m_mean_ = v_v10m_spr_ = v_wspd10m_mean_ = -1;
+    v_u500_mean_ = v_v500_mean_ = -1;
+    v_pblh_mean_ = v_hfx_mean_ = v_lhfx_mean_ = -1;
+    v_dbz_mean_ = v_dbz_max_ = v_dbz_1km_mean_ = v_prob_dbz40_ = -1;
     v_dbz_pmm_ = v_dbz_med_ = v_precip_pmm_ = -1;
     v_nmep_dbz40_ = v_nmep_dbz35_ = v_nmep_uh75_ = v_nmep_p10_ = -1;
+    v_uh_mean_ = v_uh03_mean_ = v_prob_uh75_ = -1;
+    v_swath_uh25_max_ = v_swath_uh03_max_ = v_swath_wup_max_ = v_swath_wdn_max_ = -1;
+    v_cape_mean_ = v_mlcape_mean_ = v_sbcin_mean_ = v_lcl_mean_ = v_pwat_mean_ = -1;
+    v_srh01_mean_ = v_srh03_mean_ = v_shear06_mean_ = v_stp_mean_ = v_prob_stp1_ = -1;
+    v_gust_mean_ = v_swath_gust_max_ = v_prob_gust25_ = -1;
+    v_hail_max_ = v_swath_hail_max_ = v_hail_ke_max_ = v_prob_hail25_ = -1;
+    v_ltng_mean_ = v_swath_ltng_max_ = -1;
+    v_slr_mean_ = v_ptype_mode_ = v_prob_fzra_ = -1;
+    v_fzra_accum_mean_ = v_snow_cm_mean_ = -1;
+    v_precip_mean_ = v_precip_spr_ = v_prob_p10_ = -1;
+    v_snow_mean_ = -1;
     v_mem_t2m_ = v_mem_wspd10m_ = v_mem_dbz_ = v_mem_precip_ = -1;
 
     const int ne = cfg_.n_ens;
@@ -9050,28 +9108,26 @@ bool ForecastWriter::create(const std::string& path,
         put_text_att(ncid_, vid, "units", units);
     };
 
+    const bool full_prof = (out_profile_ == OutputProfile::Full);
+
+    // Core ~15 operational forecast fields (written in BOTH OutputProfile::Core and OutputProfile::Full)
     def3("t2m_mean", "K", v_t2m_mean_);
     def3("t2m_spread", "K", v_t2m_spr_);
     def3("q2m_mean", "kg kg-1", v_q2m_mean_);
-    def3("q2m_spread", "kg kg-1", v_q2m_spr_);
     def3("u10m_mean", "m s-1", v_u10m_mean_);
-    def3("u10m_spread", "m s-1", v_u10m_spr_);
     def3("v10m_mean", "m s-1", v_v10m_mean_);
-    def3("v10m_spread", "m s-1", v_v10m_spr_);
     def3("wind10m_mean", "m s-1", v_wspd10m_mean_);
     def3("u500_mean", "m s-1", v_u500_mean_);
     def3("v500_mean", "m s-1", v_v500_mean_);
     def3("pblh_mean", "m", v_pblh_mean_);
-    def3("hfx_mean", "W m-2", v_hfx_mean_);
-    def3("lhfx_mean", "W m-2", v_lhfx_mean_);
     def3("dbz_comp_mean", "dBZ", v_dbz_mean_);
     def3("dbz_comp_max", "dBZ", v_dbz_max_);
-    def3("dbz_1km_mean", "dBZ", v_dbz_1km_mean_);
-    def3("prob_dbz_40", "1", v_prob_dbz40_);
+    def3("uh_2_5_mean", "m2 s-2", v_uh_mean_);
+    def3("cape_mean", "J kg-1", v_cape_mean_);
+    def3("precip_total_mean", "mm", v_precip_mean_);
+    def3("snow_swe_mean", "mm", v_snow_mean_);
+
     if (ne >= 2) {
-        def3("dbz_comp_pmm", "dBZ", v_dbz_pmm_);
-        def3("dbz_comp_med", "dBZ", v_dbz_med_);
-        def3("precip_pmm", "mm", v_precip_pmm_);
         auto def_nmep = [&](const char* name, int& vid) {
             def3(name, "1", vid);
             const double r_km = 40.0;
@@ -9079,46 +9135,57 @@ bool ForecastWriter::create(const std::string& path,
             nc_put_att_double(ncid_, vid, "nmep_radius_km", NC_DOUBLE, 1, &r_km);
             nc_put_att_double(ncid_, vid, "nmep_sigma_km", NC_DOUBLE, 1, &s_km);
         };
+        def3("dbz_comp_pmm", "dBZ", v_dbz_pmm_);
+        def3("precip_pmm", "mm", v_precip_pmm_);
         def_nmep("nmep_dbz_40_40km", v_nmep_dbz40_);
-        def_nmep("nmep_dbz_35_40km", v_nmep_dbz35_);
         def_nmep("nmep_uh_75_40km", v_nmep_uh75_);
-        def_nmep("nmep_precip_10mm_40km", v_nmep_p10_);
+        if (full_prof) {
+            def3("dbz_comp_med", "dBZ", v_dbz_med_);
+            def_nmep("nmep_dbz_35_40km", v_nmep_dbz35_);
+            def_nmep("nmep_precip_10mm_40km", v_nmep_p10_);
+        }
     }
-    def3("uh_2_5_mean", "m2 s-2", v_uh_mean_);
-    def3("uh_0_3_mean", "m2 s-2", v_uh03_mean_);
-    def3("prob_uh_75", "1", v_prob_uh75_);
-    def3("swath_uh_2_5_max", "m2 s-2", v_swath_uh25_max_);
-    def3("swath_uh_0_3_max", "m2 s-2", v_swath_uh03_max_);
-    def3("swath_w_up_max", "m s-1", v_swath_wup_max_);
-    def3("swath_w_dn_max", "m s-1", v_swath_wdn_max_);
-    def3("cape_mean", "J kg-1", v_cape_mean_);
-    def3("mlcape_mean", "J kg-1", v_mlcape_mean_);
-    def3("sbcin_mean", "J kg-1", v_sbcin_mean_);
-    def3("lcl_m_mean", "m", v_lcl_mean_);
-    def3("pwat_mm_mean", "mm", v_pwat_mean_);
-    def3("srh_0_1_mean", "m2 s-2", v_srh01_mean_);
-    def3("srh_0_3_mean", "m2 s-2", v_srh03_mean_);
-    def3("shear_0_6_mean", "m s-1", v_shear06_mean_);
-    def3("stp_mean", "1", v_stp_mean_);
-    def3("prob_stp_1", "1", v_prob_stp1_);
-    def3("gust_10m_mean", "m s-1", v_gust_mean_);
-    def3("swath_gust_10m_max", "m s-1", v_swath_gust_max_);
-    def3("prob_gust_25ms", "1", v_prob_gust25_);
-    def3("hail_diam_mm_max", "mm", v_hail_max_);
-    def3("swath_hail_mm_max", "mm", v_swath_hail_max_);
-    def3("hail_ke_max", "J m-2", v_hail_ke_max_);
-    def3("prob_hail_25mm", "1", v_prob_hail25_);
-    def3("lightning_rate_mean", "flashes km-2 5min-1", v_ltng_mean_);
-    def3("swath_lightning_max", "flashes km-2 5min-1", v_swath_ltng_max_);
-    def3("slr_mean", "1", v_slr_mean_);
-    def3("ptype_mode", "code", v_ptype_mode_);
-    def3("prob_fzra", "1", v_prob_fzra_);
-    def3("fzra_accum_mm_mean", "mm", v_fzra_accum_mean_);
-    def3("snow_accum_cm_mean", "cm", v_snow_cm_mean_);
-    def3("precip_total_mean", "mm", v_precip_mean_);
-    def3("precip_total_spread", "mm", v_precip_spr_);
-    def3("prob_precip_10mm", "1", v_prob_p10_);
-    def3("snow_swe_mean", "mm", v_snow_mean_);
+
+    if (full_prof) {
+        def3("q2m_spread", "kg kg-1", v_q2m_spr_);
+        def3("u10m_spread", "m s-1", v_u10m_spr_);
+        def3("v10m_spread", "m s-1", v_v10m_spr_);
+        def3("hfx_mean", "W m-2", v_hfx_mean_);
+        def3("lhfx_mean", "W m-2", v_lhfx_mean_);
+        def3("dbz_1km_mean", "dBZ", v_dbz_1km_mean_);
+        def3("prob_dbz_40", "1", v_prob_dbz40_);
+        def3("uh_0_3_mean", "m2 s-2", v_uh03_mean_);
+        def3("prob_uh_75", "1", v_prob_uh75_);
+        def3("swath_uh_2_5_max", "m2 s-2", v_swath_uh25_max_);
+        def3("swath_uh_0_3_max", "m2 s-2", v_swath_uh03_max_);
+        def3("swath_w_up_max", "m s-1", v_swath_wup_max_);
+        def3("swath_w_dn_max", "m s-1", v_swath_wdn_max_);
+        def3("mlcape_mean", "J kg-1", v_mlcape_mean_);
+        def3("sbcin_mean", "J kg-1", v_sbcin_mean_);
+        def3("lcl_m_mean", "m", v_lcl_mean_);
+        def3("pwat_mm_mean", "mm", v_pwat_mean_);
+        def3("srh_0_1_mean", "m2 s-2", v_srh01_mean_);
+        def3("srh_0_3_mean", "m2 s-2", v_srh03_mean_);
+        def3("shear_0_6_mean", "m s-1", v_shear06_mean_);
+        def3("stp_mean", "1", v_stp_mean_);
+        def3("prob_stp_1", "1", v_prob_stp1_);
+        def3("gust_10m_mean", "m s-1", v_gust_mean_);
+        def3("swath_gust_10m_max", "m s-1", v_swath_gust_max_);
+        def3("prob_gust_25ms", "1", v_prob_gust25_);
+        def3("hail_diam_mm_max", "mm", v_hail_max_);
+        def3("swath_hail_mm_max", "mm", v_swath_hail_max_);
+        def3("hail_ke_max", "J m-2", v_hail_ke_max_);
+        def3("prob_hail_25mm", "1", v_prob_hail25_);
+        def3("lightning_rate_mean", "flashes km-2 5min-1", v_ltng_mean_);
+        def3("swath_lightning_max", "flashes km-2 5min-1", v_swath_ltng_max_);
+        def3("slr_mean", "1", v_slr_mean_);
+        def3("ptype_mode", "code", v_ptype_mode_);
+        def3("prob_fzra", "1", v_prob_fzra_);
+        def3("fzra_accum_mm_mean", "mm", v_fzra_accum_mean_);
+        def3("snow_accum_cm_mean", "cm", v_snow_cm_mean_);
+        def3("precip_total_spread", "mm", v_precip_spr_);
+        def3("prob_precip_10mm", "1", v_prob_p10_);
+    }
 
     if (members_mode_ != MembersExportMode::None) {
         auto def4 = [&](const char* name, const char* units, int& vid) {
@@ -9142,6 +9209,7 @@ bool ForecastWriter::create(const std::string& path,
     put_text_att(ncid_, NC_GLOBAL, "valid_time_init_utc", meta.valid_time_utc);
     put_text_att(ncid_, NC_GLOBAL, "source_model", meta.source_model);
     put_text_att(ncid_, NC_GLOBAL, "compression", to_string(active_compress_));
+    put_text_att(ncid_, NC_GLOBAL, "out_profile", to_string(out_profile_));
     nc_put_att_double(ncid_, NC_GLOBAL, "dx", NC_DOUBLE, 1, &cfg_.dx);
     nc_put_att_double(ncid_, NC_GLOBAL, "dy", NC_DOUBLE, 1, &cfg_.dy);
     nc_put_att_double(ncid_, NC_GLOBAL, "ref_lat", NC_DOUBLE, 1, &cfg_.ref_lat);
@@ -9354,6 +9422,7 @@ bool ForecastWriter::append_step(double sim_time_s,
     };
 
     auto stats_and_write = [&](const View3D<Real>& f3, Real thresh, int vm, int vs, int vp) {
+        if (vm < 0 && vs < 0 && vp < 0) return;
         ensemble::compute_ensemble_stats(cfg_, f3, thresh, tmp_mean_, tmp_spread_, tmp_prob_);
         stage2d(vm, tmp_mean_);
         stage2d(vs, tmp_spread_);
@@ -9435,6 +9504,7 @@ bool ForecastWriter::append_step(double sim_time_s,
 
     // Helper: write ensemble-max 2D envelope (paintball / severe swath maximum)
     auto max_and_write = [&](const View3D<Real>& f3, Real init_lo, int vid) {
+        if (vid < 0) return;
         compute_ens_max_2d(f3, init_lo, ne, ng, ny, nx, tmp_mean_);
         stage2d(vid, tmp_mean_);
     };
@@ -9450,28 +9520,30 @@ bool ForecastWriter::append_step(double sim_time_s,
     max_and_write(diag.swath_lightning, Real(0.0),   v_swath_ltng_max_);
 
     // Dominant Bourgouin P-Type mode & ensemble probability of Freezing Rain (code == 2)
-    auto pt_v = diag.ptype;
-    auto pt_mode = tmp_mean_;
-    auto p_fzra  = tmp_prob_;
-    Kokkos::parallel_for(
-        "fw.ptype_mode",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
-            {ng, ng}, {ng + ny, ng + nx}),
-        KOKKOS_LAMBDA(int j, int i) {
-            int cnt[5] = {0, 0, 0, 0, 0};
-            for (int e = 0; e < ne; ++e) {
-                int c = Kokkos::max(0, Kokkos::min(4, static_cast<int>(pt_v(e, j, i) + Real(0.5))));
-                cnt[c] += 1;
-            }
-            int best_c = 0, best_n = cnt[0];
-            for (int c = 1; c <= 4; ++c) {
-                if (cnt[c] > best_n) { best_n = cnt[c]; best_c = c; }
-            }
-            pt_mode(j, i) = static_cast<Real>(best_c);
-            p_fzra(j, i)  = static_cast<Real>(cnt[2]) / static_cast<Real>(ne);
-        });
-    stage2d(v_ptype_mode_, pt_mode);
-    stage2d(v_prob_fzra_, p_fzra);
+    if (v_ptype_mode_ >= 0 || v_prob_fzra_ >= 0) {
+        auto pt_v = diag.ptype;
+        auto pt_mode = tmp_mean_;
+        auto p_fzra  = tmp_prob_;
+        Kokkos::parallel_for(
+            "fw.ptype_mode",
+            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+                {ng, ng}, {ng + ny, ng + nx}),
+            KOKKOS_LAMBDA(int j, int i) {
+                int cnt[5] = {0, 0, 0, 0, 0};
+                for (int e = 0; e < ne; ++e) {
+                    int c = Kokkos::max(0, Kokkos::min(4, static_cast<int>(pt_v(e, j, i) + Real(0.5))));
+                    cnt[c] += 1;
+                }
+                int best_c = 0, best_n = cnt[0];
+                for (int c = 1; c <= 4; ++c) {
+                    if (cnt[c] > best_n) { best_n = cnt[c]; best_c = c; }
+                }
+                pt_mode(j, i) = static_cast<Real>(best_c);
+                p_fzra(j, i)  = static_cast<Real>(cnt[2]) / static_cast<Real>(ne);
+            });
+        stage2d(v_ptype_mode_, pt_mode);
+        stage2d(v_prob_fzra_, p_fzra);
+    }
 
     auto copy_3d_interior = [&](const View3D<Real>& f3, float nonfinite_val, std::vector<float>& dst_vec) {
         dst_vec.resize(static_cast<size_t>(ne) * n2);
@@ -9727,8 +9799,15 @@ bool save_restart_netcdf(const std::string& path, const Grid& grid, const State&
     int vu = -1, vv = -1, vw = -1, vth = -1, vpi = -1, vqv = -1, vqc = -1, vnc = -1;
     int vqr = -1, vnr = -1, vqi = -1, vqir = -1, vbir = -1, vni = -1, vtke = -1, vpr = -1, vpic = -1;
     int vqi2 = -1, vqir2 = -1, vbir2 = -1, vni2 = -1;
-    const bool save_2cat = state.has_p3_2cat();
+    int vzi1 = -1, vzi2 = -1, vqsmk = -1, vsmkw = -1, vsmkd = -1;
+    const bool save_2cat     = state.has_p3_2cat();
+    const bool save_3mom     = state.has_p3_3mom();
+    const bool save_3mom_c2  = state.has_p3_3mom_cat2();
+    const bool save_smoke    = state.has_smoke();
+    const bool save_smk_dep  = state.has_smoke_dep();
     int vtsoil = -1, vqsoil = -1, vswe = -1, vtice = -1, vtskin = -1, vustar = -1;
+    int vtsn0 = -1, vtsn1 = -1, vrsn = -1, vsnliq = -1, vsnage = -1, vtveg = -1;
+    int vlktml = -1, vlkhml = -1, vlktbot = -1, vlkhice = -1;
     int vswd = -1, vswn = -1, vlwd = -1, vlwn = -1;
     int vt2m = -1, vq2m = -1, vu10m = -1, vv10m = -1, vpblh = -1;
     int dref = -1, vref_th = -1, vref_pi = -1;
@@ -9756,12 +9835,35 @@ bool save_restart_netcdf(const std::string& path, const Grid& grid, const State&
         chk(nc_def_var(ncid, "bir2", NC_FLOAT, 4, ds, &vbir2));
         chk(nc_def_var(ncid, "ni2", NC_FLOAT, 4, ds, &vni2));
     }
+    if (save_3mom) {
+        chk(nc_def_var(ncid, "zi1", NC_FLOAT, 4, ds, &vzi1));
+    }
+    if (save_3mom_c2) {
+        chk(nc_def_var(ncid, "zi2", NC_FLOAT, 4, ds, &vzi2));
+    }
+    if (save_smoke) {
+        chk(nc_def_var(ncid, "q_smoke", NC_FLOAT, 4, ds, &vqsmk));
+    }
+    if (save_smk_dep) {
+        chk(nc_def_var(ncid, "smoke_wet_dep", NC_DOUBLE, 3, d3, &vsmkw));
+        chk(nc_def_var(ncid, "smoke_dry_dep", NC_DOUBLE, 3, d3, &vsmkd));
+    }
     chk(nc_def_var(ncid, "tke", NC_FLOAT, 4, ds, &vtke));
     chk(nc_def_var(ncid, "precip_rain", NC_FLOAT, 3, d3, &vpr));
     chk(nc_def_var(ncid, "precip_ice", NC_FLOAT, 3, d3, &vpic));
     chk(nc_def_var(ncid, "t_soil", NC_FLOAT, 4, d4soil, &vtsoil));
     chk(nc_def_var(ncid, "q_soil", NC_FLOAT, 4, d4soil, &vqsoil));
     chk(nc_def_var(ncid, "snow_swe", NC_FLOAT, 3, d3, &vswe));
+    chk(nc_def_var(ncid, "t_snow0", NC_FLOAT, 3, d3, &vtsn0));
+    chk(nc_def_var(ncid, "t_snow1", NC_FLOAT, 3, d3, &vtsn1));
+    chk(nc_def_var(ncid, "rho_snow", NC_FLOAT, 3, d3, &vrsn));
+    chk(nc_def_var(ncid, "snow_liq", NC_FLOAT, 3, d3, &vsnliq));
+    chk(nc_def_var(ncid, "snow_age_days", NC_FLOAT, 3, d3, &vsnage));
+    chk(nc_def_var(ncid, "t_veg", NC_FLOAT, 3, d3, &vtveg));
+    chk(nc_def_var(ncid, "lake_t_ml", NC_FLOAT, 3, d3, &vlktml));
+    chk(nc_def_var(ncid, "lake_h_ml", NC_FLOAT, 3, d3, &vlkhml));
+    chk(nc_def_var(ncid, "lake_t_bot", NC_FLOAT, 3, d3, &vlktbot));
+    chk(nc_def_var(ncid, "lake_h_ice", NC_FLOAT, 3, d3, &vlkhice));
     chk(nc_def_var(ncid, "t_ice", NC_FLOAT, 3, d3, &vtice));
     chk(nc_def_var(ncid, "t_skin", NC_FLOAT, 3, d3, &vtskin));
     chk(nc_def_var(ncid, "ustar", NC_FLOAT, 3, d3, &vustar));
@@ -9913,9 +10015,34 @@ bool save_restart_netcdf(const std::string& path, const Grid& grid, const State&
         put_v4_stor(vbir2, state.bir2);
         put_v4_stor(vni2, state.ni2);
     }
+    if (save_3mom)    put_v4_stor(vzi1, state.zi1);
+    if (save_3mom_c2) put_v4_stor(vzi2, state.zi2);
+    if (save_smoke)   put_v4_stor(vqsmk, state.q_smoke);
+    if (save_smk_dep && ok) {
+        auto put_v3_d = [&](int vid, const View3D<SolverReal>& v) {
+            if (!ok) return;
+            auto hm = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, v);
+            const int d0 = hm.extent_int(0), d1 = hm.extent_int(1), d2 = hm.extent_int(2);
+            std::vector<double> d_buf(static_cast<size_t>(d0) * d1 * d2);
+            size_t idx = 0;
+            for (int a = 0; a < d0; ++a)
+                for (int b = 0; b < d1; ++b)
+                    for (int c = 0; c < d2; ++c)
+                        d_buf[idx++] = static_cast<double>(hm(a, b, c));
+            chk(nc_put_var_double(ncid, vid, d_buf.data()));
+        };
+        put_v3_d(vsmkw, state.smoke_wet_dep);
+        put_v3_d(vsmkd, state.smoke_dry_dep);
+    }
     put_v3(vpr, state.precip_rain); put_v3(vpic, state.precip_ice);
     put_v4(vtsoil, state.sfc.t_soil); put_v4(vqsoil, state.sfc.q_soil);
-    put_v3(vswe, state.sfc.snow_swe); put_v3(vtice, state.sfc.t_ice);
+    put_v3(vswe, state.sfc.snow_swe);
+    put_v3(vtsn0, state.sfc.t_snow0); put_v3(vtsn1, state.sfc.t_snow1);
+    put_v3(vrsn, state.sfc.rho_snow); put_v3(vsnliq, state.sfc.snow_liq);
+    put_v3(vsnage, state.sfc.snow_age_days); put_v3(vtveg, state.sfc.t_veg);
+    put_v3(vlktml, state.sfc.lake_t_ml); put_v3(vlkhml, state.sfc.lake_h_ml);
+    put_v3(vlktbot, state.sfc.lake_t_bot); put_v3(vlkhice, state.sfc.lake_h_ice);
+    put_v3(vtice, state.sfc.t_ice);
     put_v3(vtskin, state.sfc.t_skin);
     put_v3(vustar, state.sfc.ustar);
     put_v3(vswd, state.sfc.sw_down); put_v3(vswn, state.sfc.sw_net);
@@ -10136,9 +10263,56 @@ bool load_restart_netcdf(const std::string& path, const Grid& grid, State& state
             if (!get_v4_stor("bir2", state.bir2)) Kokkos::deep_copy(state.bir2, StorageReal(0.0f));
             if (!get_v4_stor("ni2", state.ni2))   Kokkos::deep_copy(state.ni2,  StorageReal(0.0f));
         }
+        if (state.has_p3_3mom()) {
+            if (!get_v4_stor("zi1", state.zi1)) Kokkos::deep_copy(state.zi1, StorageReal(0.0f));
+        }
+        if (state.has_p3_3mom_cat2()) {
+            if (!get_v4_stor("zi2", state.zi2)) Kokkos::deep_copy(state.zi2, StorageReal(0.0f));
+        }
+        if (state.has_smoke()) {
+            if (!get_v4_stor("q_smoke", state.q_smoke)) Kokkos::deep_copy(state.q_smoke, StorageReal(0.0f));
+        }
+        if (state.has_smoke_dep()) {
+            auto get_v3_d = [&](const char* name, View3D<SolverReal>& v) -> bool {
+                int varid = -1;
+                if (nc_inq_varid(ncid, name, &varid) != NC_NOERR) return false;
+                int ndims = 0;
+                if (nc_inq_varndims(ncid, varid, &ndims) != NC_NOERR || ndims != 3) return false;
+                int dimids[3] = {-1, -1, -1};
+                if (nc_inq_vardimid(ncid, varid, dimids) != NC_NOERR) return false;
+                const int d0 = v.extent_int(0), d1 = v.extent_int(1), d2 = v.extent_int(2);
+                const size_t exp_d[3] = {static_cast<size_t>(d0), static_cast<size_t>(d1), static_cast<size_t>(d2)};
+                for (int ax = 0; ax < 3; ++ax) {
+                    size_t len = 0;
+                    if (nc_inq_dimlen(ncid, dimids[ax], &len) != NC_NOERR || len != exp_d[ax]) return false;
+                }
+                std::vector<double> d_buf(exp_d[0] * exp_d[1] * exp_d[2]);
+                if (nc_get_var_double(ncid, varid, d_buf.data()) != NC_NOERR) return false;
+                auto hm = Kokkos::create_mirror_view(v);
+                size_t idx = 0;
+                for (int a = 0; a < d0; ++a)
+                    for (int b = 0; b < d1; ++b)
+                        for (int c = 0; c < d2; ++c)
+                            hm(a, b, c) = static_cast<SolverReal>(d_buf[idx++]);
+                Kokkos::deep_copy(v, hm);
+                return true;
+            };
+            if (!get_v3_d("smoke_wet_dep", state.smoke_wet_dep)) Kokkos::deep_copy(state.smoke_wet_dep, SolverReal(0.0));
+            if (!get_v3_d("smoke_dry_dep", state.smoke_dry_dep)) Kokkos::deep_copy(state.smoke_dry_dep, SolverReal(0.0));
+        }
         (void)get_v4("t_soil", state.sfc.t_soil);
         (void)get_v4("q_soil", state.sfc.q_soil);
         (void)get_v3("snow_swe", state.sfc.snow_swe);
+        (void)get_v3("t_snow0", state.sfc.t_snow0);
+        (void)get_v3("t_snow1", state.sfc.t_snow1);
+        (void)get_v3("rho_snow", state.sfc.rho_snow);
+        (void)get_v3("snow_liq", state.sfc.snow_liq);
+        (void)get_v3("snow_age_days", state.sfc.snow_age_days);
+        (void)get_v3("t_veg", state.sfc.t_veg);
+        (void)get_v3("lake_t_ml", state.sfc.lake_t_ml);
+        (void)get_v3("lake_h_ml", state.sfc.lake_h_ml);
+        (void)get_v3("lake_t_bot", state.sfc.lake_t_bot);
+        (void)get_v3("lake_h_ice", state.sfc.lake_h_ice);
         (void)get_v3("t_ice", state.sfc.t_ice);
         (void)get_v3("t_skin", state.sfc.t_skin);
         (void)get_v3("ustar", state.sfc.ustar);

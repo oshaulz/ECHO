@@ -464,7 +464,8 @@ ECHO_INLINE void p3_ice_subzero_step_impl(Real& T, Real& th_tot, Real pi_tot, Re
                                           Real& qv_k, Real& qc_k, Real& nc_k, Real& qr_k, Real& nr_k,
                                           Real& qi_k, Real& qir_k, Real& bir_k, Real& ni_k,
                                           Real& qi1_hm, Real& ni1_hm,
-                                          Real& zi_k, Real& zi1_hm) {
+                                          Real& zi_k, Real& zi1_hm,
+                                          Real spp_rime_mult = Real(1.0)) {
     constexpr Real q_tiny = Real(1.0e-12);
     constexpr Real cp_r   = static_cast<Real>(phys::cp);
     constexpr Real lf_r   = static_cast<Real>(phys::Lf);
@@ -560,6 +561,7 @@ ECHO_INLINE void p3_ice_subzero_step_impl(Real& T, Real& th_tot, Real pi_tot, Re
     if (qc_k > q_tiny && qi_k > q_tiny) {
         Real area_i = static_cast<Real>(phys::pi_num * 0.25) * ip.d_mean * ip.d_mean;
         Real e_ci = Real(0.5);
+        if (spp_rime_mult != Real(1.0)) e_ci *= spp_rime_mult;
         Real rime_rate = e_ci * rho * ni_k * area_i * ip.vt_mass * qc_k;
         Real dq_rim = Kokkos::min(qc_k, rime_rate * dt_r);
 
@@ -1492,6 +1494,16 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
     if constexpr (!EnableSmoke) {
         (void)smoke_ccn_feedback;
     }
+    constexpr bool has_spp_p3 = requires(const ColumnAccessor& c) {
+        c.spp_p3_rime();
+        c.spp_p3_auto();
+    };
+    Real spp_rime_m = Real(1.0);
+    Real spp_auto_m = Real(1.0);
+    if constexpr (has_spp_p3) {
+        spp_rime_m = col.spp_p3_rime();
+        spp_auto_m = col.spp_p3_auto();
+    }
 
     // P3-C: Calm stratiform n_sub=1 fast path — keep full n_substeps (>=2) whenever convective
     // updrafts/downdrafts (|w| >= 1 m/s) or heavy condensate (max(qc,qr,qi,qi2) >= 0.5 g/kg) are
@@ -1655,6 +1667,7 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                 Real nc_cm3 = Kokkos::max(Real(10.0), Kokkos::min(Real(2000.0), nc_k * rho * Real(1.0e-6)));
                 Real auto_rate = Real(1350.0) * fast_pow_pos(qc_k, Real(2.47)) *
                                  fast_pow_pos(nc_cm3, Real(-1.79));
+                if (spp_auto_m != Real(1.0)) auto_rate *= spp_auto_m;
                 Real dq_auto = Kokkos::min(qc_k, auto_rate * dt_r);
 
                 Real dq_accr = Real(0.0);
@@ -1887,7 +1900,7 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                             p3_ice_subzero_step_impl<true, true, Enable3Mom>(
                                 T, th_tot, pi_tot, p_tot, rho, dt_r,
                                 qv_k, qc_k, nc_k, qr_k, nr_k,
-                                qi2_k, qir2_k, bir2_k, ni2_k, qi_k, ni_k, zi2_k, zi_k);
+                                qi2_k, qir2_k, bir2_k, ni2_k, qi_k, ni_k, zi2_k, zi_k, spp_rime_m);
                         } else {
                             p3_ice_melt_wetbulb_impl<true, Enable3Mom>(
                                 T, th_tot, pi_tot, p_tot, rho, dt_r,
@@ -1900,7 +1913,7 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                             p3_ice_subzero_step_impl<true, false, Enable3Mom>(
                                 T, th_tot, pi_tot, p_tot, rho, dt_r,
                                 qv_k, qc_k, nc_k, qr_k, nr_k,
-                                qi_k, qir_k, bir_k, ni_k, dummy_q, dummy_n, zi_k, dummy_z);
+                                qi_k, qir_k, bir_k, ni_k, dummy_q, dummy_n, zi_k, dummy_z, spp_rime_m);
                         } else {
                             p3_ice_melt_wetbulb_impl<false, Enable3Mom>(
                                 T, th_tot, pi_tot, p_tot, rho, dt_r,
@@ -1932,7 +1945,7 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                             p3_ice_subzero_step_impl<false, false, Enable3Mom>(
                                 T, th_tot, pi_tot, p_tot, rho, dt_r,
                                 qv_k, qc_k, nc_k, qr_k, nr_k,
-                                qi_k, qir_k, bir_k, ni_k, dummy_q, dummy_n, zi_k, dummy_z);
+                                qi_k, qir_k, bir_k, ni_k, dummy_q, dummy_n, zi_k, dummy_z, spp_rime_m);
                         } else {
                             p3_ice_melt_wetbulb_impl<false, Enable3Mom>(
                                 T, th_tot, pi_tot, p_tot, rho, dt_r,

@@ -1374,7 +1374,9 @@ void Dycore::step(State& state, double dt) {
     // 1. Update cached 2-stream SW/LW radiation fluxes at rad_dt cadence
     if (mcfg_.enable_radiation) {
         if (time_since_rad_ >= mcfg_.rad_dt - 1.0e-6) {
-            radiation::compute_radiation(grid_, ref_, mcfg_, state, state.sim_time_s);
+            const bool has_smoke_rad = mcfg_.enable_smoke_tracer && mcfg_.smoke_rad_feedback && state.has_smoke();
+            radiation::compute_radiation(grid_, ref_, mcfg_, state, state.sim_time_s,
+                                         has_smoke_rad ? &state.q_smoke : nullptr, has_smoke_rad);
             time_since_rad_ = 0.0;
         }
         time_since_rad_ += dt;
@@ -1388,11 +1390,16 @@ void Dycore::step(State& state, double dt) {
 
     // 3. Save pre-physics state for SPPT and/or diabatic Exner expansion coupling
     const bool use_sppt = mcfg_.enable_sppt && (grid_.cfg.n_ens > 1);
+    const bool use_skeb = mcfg_.enable_skeb && (grid_.cfg.n_ens > 1);
+    const bool use_spp  = stoch_.spp_enabled();
     const bool has_diabatic = mcfg_.enable_surface || mcfg_.enable_pbl_tke ||
                               mcfg_.enable_radiation || mcfg_.enable_microphysics;
-    if (use_sppt || (mcfg_.enable_skeb && grid_.cfg.n_ens > 1)) {
+    if (use_sppt || use_skeb) {
         stoch_.advance_patterns(grid_.cfg, dt, mcfg_.sppt_tau);
+    } else if (use_spp) {
+        stoch_.advance_spp(grid_.cfg, dt);
     }
+    const ensemble::SPPFields* spp_ptr = use_spp ? &stoch_.spp_fields() : nullptr;
     if (use_sppt || has_diabatic) {
         Kokkos::deep_copy(ws_.theta_n, state.theta_p);
         if (mcfg_.enable_microphysics) {
@@ -1402,16 +1409,16 @@ void Dycore::step(State& state, double dt) {
 
     // 4. Column Physics Suite: Surface MOST/Lakes/Soil -> 1.5-Order TKE PBL -> Radiation -> P3 Microphysics
     if (mcfg_.enable_surface) {
-        surface::step_surface(grid_, ref_, mcfg_, state, dt);
+        surface::step_surface(grid_, ref_, mcfg_, state, dt, spp_ptr);
     }
     if (mcfg_.enable_pbl_tke) {
-        turbulence::step_pbl_tke(grid_, ref_, mcfg_, state, dt);
+        turbulence::step_pbl_tke(grid_, ref_, mcfg_, state, dt, false, spp_ptr);
     }
     if (mcfg_.enable_radiation) {
         radiation::apply_radiation_tendency(grid_, mcfg_, state, dt);
     }
     if (mcfg_.enable_microphysics) {
-        microphysics::step_p3(grid_, ref_, mcfg_, state, dt);
+        microphysics::step_p3(grid_, ref_, mcfg_, state, dt, spp_ptr);
     }
 
     // 5. Stochastic Ensemble Physics (SPPT / SKEB)
