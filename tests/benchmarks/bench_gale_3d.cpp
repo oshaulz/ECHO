@@ -10,6 +10,7 @@
 #include "ensemble/diagnostics.hpp"
 #include "io/snapshot_writer.hpp"
 #include "physics/microphysics/p3.hpp"
+#include "physics/surface/surface_layer.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -2699,9 +2700,626 @@ bool run_gate_1f() {
                   << ", dry_drift=" << dd15 << "\n";
     }
 
+    // Part 16: W0.1 Full-Physics Continental Rockies + Coastal Davies + Convection Torture (dt=60s):
+    //   - 16a: Closed periodic 4,991 m unsmoothed Rockies + 60 m/s jet + 45 K/km inversion + deep convection
+    //          + 2-cat P3 + AB2 + moist EDMF-M + OGWD (sigma_h=250 m) + radiation + land/sliver/snow/water
+    //          surface (20 x 60 s) -> verifies 0 NaNs, dry_drift < 1e-13, flat helm <= 2.5e-4.
+    //   - 16b: Open Davies (w_dav=12) 4,991 m Rockies + 2,400 m coastal rim massif + spectral nudging
+    //          + full 4-physics + 2-cat P3 + AB2 + OGWD + coastal land slivers (130 x 60 s, past Step 121!)
+    //          -> verifies 0 NaNs/Infs in all 3D/surface fields and flat helm <= 2.5e-4.
+    bool ok_part16 = false;
+    {
+        auto all_finite_4d = [](const auto& v, int e, int nz_c, int ny_c, int nx_c, int ng_c) {
+            auto h = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, v);
+            for (int k = 0; k < nz_c; ++k)
+                for (int j = 0; j < ny_c; ++j)
+                    for (int i = 0; i < nx_c; ++i)
+                        if (!std::isfinite(static_cast<double>(h(e, k, ng_c + j, ng_c + i)))) return false;
+            return true;
+        };
+        auto all_finite_3d = [](const auto& v, int e, int ny_c, int nx_c, int ng_c) {
+            auto h = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, v);
+            for (int j = 0; j < ny_c; ++j)
+                for (int i = 0; i < nx_c; ++i)
+                    if (!std::isfinite(static_cast<double>(h(e, ng_c + j, ng_c + i)))) return false;
+            return true;
+        };
+        auto check_all_state_finite = [&](const State& st, const GridConfig& c) {
+            bool ok_f = all_finite_4d(st.u, 0, c.nz, c.ny, c.nx + 1, c.ng) &&
+                        all_finite_4d(st.v, 0, c.nz, c.ny + 1, c.nx, c.ng) &&
+                        all_finite_4d(st.w, 0, c.nz + 1, c.ny, c.nx, c.ng) &&
+                        all_finite_4d(st.theta_p, 0, c.nz, c.ny, c.nx, c.ng) &&
+                        all_finite_4d(st.pi_p, 0, c.nz, c.ny, c.nx, c.ng) &&
+                        all_finite_4d(st.qv, 0, c.nz, c.ny, c.nx, c.ng) &&
+                        all_finite_4d(st.qc, 0, c.nz, c.ny, c.nx, c.ng) &&
+                        all_finite_4d(st.nc, 0, c.nz, c.ny, c.nx, c.ng) &&
+                        all_finite_4d(st.qr, 0, c.nz, c.ny, c.nx, c.ng) &&
+                        all_finite_4d(st.nr, 0, c.nz, c.ny, c.nx, c.ng) &&
+                        all_finite_4d(st.qi, 0, c.nz, c.ny, c.nx, c.ng) &&
+                        all_finite_4d(st.qir, 0, c.nz, c.ny, c.nx, c.ng) &&
+                        all_finite_4d(st.bir, 0, c.nz, c.ny, c.nx, c.ng) &&
+                        all_finite_4d(st.ni, 0, c.nz, c.ny, c.nx, c.ng) &&
+                        all_finite_4d(st.tke, 0, c.nz, c.ny, c.nx, c.ng) &&
+                        all_finite_4d(st.km, 0, c.nz, c.ny, c.nx, c.ng) &&
+                        all_finite_3d(st.sfc.t_skin, 0, c.ny, c.nx, c.ng) &&
+                        all_finite_3d(st.sfc.hfx, 0, c.ny, c.nx, c.ng) &&
+                        all_finite_3d(st.sfc.lhfx, 0, c.ny, c.nx, c.ng) &&
+                        all_finite_4d(st.sfc.t_soil, 0, SurfaceState::N_SOIL, c.ny, c.nx, c.ng);
+            if (st.has_p3_2cat()) {
+                ok_f = ok_f &&
+                       all_finite_4d(st.qi2, 0, c.nz, c.ny, c.nx, c.ng) &&
+                       all_finite_4d(st.qir2, 0, c.nz, c.ny, c.nx, c.ng) &&
+                       all_finite_4d(st.bir2, 0, c.nz, c.ny, c.nx, c.ng) &&
+                       all_finite_4d(st.ni2, 0, c.nz, c.ny, c.nx, c.ng);
+            }
+            return ok_f;
+        };
+
+        auto populate_continental_surface = [](const GridConfig& c, State& st) {
+            auto h_lm   = Kokkos::create_mirror_view(st.sfc.land_mask);
+            auto h_swe  = Kokkos::create_mirror_view(st.sfc.snow_swe);
+            auto h_gvf  = Kokkos::create_mirror_view(st.sfc.gvf);
+            auto h_styp = Kokkos::create_mirror_view(st.sfc.soil_type);
+            auto h_sst  = Kokkos::create_mirror_view(st.sfc.sst);
+            auto h_icef = Kokkos::create_mirror_view(st.sfc.ice_frac);
+            auto h_ts   = Kokkos::create_mirror_view(st.sfc.t_skin);
+            auto h_tso  = Kokkos::create_mirror_view(st.sfc.t_soil);
+            Kokkos::deep_copy(h_lm, Real(1.0));
+            Kokkos::deep_copy(h_swe, Real(0.0));
+            Kokkos::deep_copy(h_gvf, Real(0.45));
+            Kokkos::deep_copy(h_styp, 4);
+            Kokkos::deep_copy(h_sst, Real(278.0));
+            Kokkos::deep_copy(h_icef, Real(0.0));
+            Kokkos::deep_copy(h_ts, Real(275.0));
+            Kokkos::deep_copy(h_tso, Real(275.0));
+            for (int j = 0; j < c.ny_tot(); ++j) {
+                const int jl = j - c.ng;
+                for (int i = 0; i < c.nx_tot(); ++i) {
+                    const int il = i - c.ng;
+                    if (il < 4) {
+                        // Open ocean & fractional ice along western edge
+                        h_lm(j, i)   = Real(0.0);
+                        h_icef(j, i) = (jl > c.ny / 2) ? Real(0.4) : Real(0.0);
+                        h_ts(0, j, i) = Real(278.0);
+                    } else if (il == 4) {
+                        // Coastal fractional land sliver with uninitialized t_soil = 0.0!
+                        h_lm(j, i)    = Real(0.005);
+                        h_ts(0, j, i) = Real(278.0);
+                        for (int l = 0; l < SurfaceState::N_SOIL; ++l) h_tso(0, l, j, i) = Real(0.0);
+                    } else if (il > c.nx / 2) {
+                        // Mountain snowpack + varied USDA soil texture
+                        h_swe(0, j, i) = Real(40.0);
+                        h_styp(j, i)   = 1 + ((il + jl) & 11) % 12;
+                        h_gvf(j, i)    = Real(0.20);
+                        h_ts(0, j, i)  = Real(266.0);
+                        for (int l = 0; l < SurfaceState::N_SOIL; ++l) h_tso(0, l, j, i) = Real(268.0);
+                    }
+                }
+            }
+            Kokkos::deep_copy(st.sfc.land_mask, h_lm);
+            Kokkos::deep_copy(st.sfc.snow_swe, h_swe);
+            Kokkos::deep_copy(st.sfc.gvf, h_gvf);
+            Kokkos::deep_copy(st.sfc.soil_type, h_styp);
+            Kokkos::deep_copy(st.sfc.sst, h_sst);
+            Kokkos::deep_copy(st.sfc.ice_frac, h_icef);
+            Kokkos::deep_copy(st.sfc.t_skin, h_ts);
+            Kokkos::deep_copy(st.sfc.t_soil, h_tso);
+        };
+
+        auto make_full_mcfg = [](bool use_nudge) {
+            ModelConfig mc;
+            mc.dt = 60.0;
+            mc.rayleigh_depth = 5000.0;
+            mc.rayleigh_tau = 300.0;
+            mc.davies_width = 12;
+            mc.davies_tau = 180.0;
+            mc.enable_spectral_nudging = use_nudge;
+            mc.spectral_nudge_wavelength_m = 40000.0;
+            mc.spectral_nudge_tau = 3600.0;
+            mc.enable_turbulence = true;
+            mc.smag_cs = 0.20;
+            mc.enable_pbl_tke = true;
+            mc.enable_surface = true;
+            mc.enable_radiation = true;
+            mc.rad_dt = 300.0;
+            mc.start_day_of_year = 172;
+            mc.start_utc_seconds = 61200.0;  // 17 UTC daytime solar heating
+            mc.enable_microphysics = true;
+            mc.enable_p3_ice = true;
+            mc.enable_p3_2cat_ice = true;
+            mc.gale.alpha_si = 0.55;
+            mc.gale.cheb_outer_iters = 8;
+            mc.gale.n_fast_modes = 15;
+            mc.gale.enable_ab2_traj = true;
+            return mc;
+        };
+
+        // 16a. Closed periodic 4,991 m unsmoothed Rockies + Full 4-Physics + 2-Cat P3 + OGWD + AB2 (20 x 60 s)
+        bool ok_16a = false;
+        double p16a_dd = 0.0, p16a_helm = 0.0, p16a_w = 0.0;
+        {
+            GridConfig c16a;
+            c16a.nx = 32;
+            c16a.ny = 32;
+            c16a.nz = 40;
+            c16a.dx = 2000.0;
+            c16a.dy = 2000.0;
+            c16a.z_top = 32000.0;
+            c16a.dz_stretch = 2.2;
+            c16a.sleve_s1 = 12000.0;
+            c16a.sleve_s2 = 3500.0;
+            c16a.bc_x = BoundaryType::Periodic;
+            c16a.bc_y = BoundaryType::Periodic;
+            c16a.enable_coriolis = true;
+            c16a.enable_map_factors = true;
+            c16a.ref_lat = 46.0;
+            c16a.ref_lon = -97.0;
+            c16a.truelat1 = 35.0;
+            c16a.truelat2 = 57.0;
+            Grid g16a(c16a);
+            {
+                auto h_top = Kokkos::create_mirror_view(g16a.h_topo);
+                auto h_sh  = Kokkos::create_mirror_view(g16a.sigma_h);
+                for (int j = 0; j < c16a.ny_tot(); ++j) {
+                    const double dy_m = (j - c16a.ng - 16.0) * c16a.dy;
+                    for (int i = 0; i < c16a.nx_tot(); ++i) {
+                        const double dx_m = (i - c16a.ng - 16.0) * c16a.dx;
+                        const double r2 = (dx_m * dx_m) / (14000.0 * 14000.0) + (dy_m * dy_m) / (18000.0 * 18000.0);
+                        double h_m = 4991.0 / (1.0 + r2);
+                        h_m = std::max(0.0, h_m + 250.0 * std::exp(-0.4 * r2) *
+                                                      std::cos(2.0 * phys::pi_num * dx_m / 10000.0) *
+                                                      std::cos(2.0 * phys::pi_num * dy_m / 14000.0));
+                        h_top(j, i) = static_cast<Real>(h_m);
+                        h_sh(j, i)  = static_cast<Real>(250.0 / (1.0 + 0.5 * r2));
+                    }
+                }
+                Kokkos::deep_copy(g16a.sigma_h, h_sh);
+                g16a.set_terrain(h_top);
+            }
+            ReferenceState ref16a(g16a);
+            ref16a.init_from_profile(g16a, b8_th_ref, [](double z) { return 0.011 * std::exp(-z / 2600.0); });
+
+            ModelConfig mc16a = make_full_mcfg(false);
+            State st16a(c16a, mc16a);
+            st16a.init_moisture_from_ref(ref16a);
+            populate_continental_surface(c16a, st16a);
+            {
+                auto h_u   = Kokkos::create_mirror_view(st16a.u);
+                auto h_thp = Kokkos::create_mirror_view(st16a.theta_p);
+                auto h_pip = Kokkos::create_mirror_view(st16a.pi_p);
+                auto h_qv  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st16a.qv);
+                auto h_qc  = Kokkos::create_mirror_view(st16a.qc);
+                auto h_nc  = Kokkos::create_mirror_view(st16a.nc);
+                auto h_qi2 = Kokkos::create_mirror_view(st16a.qi2);
+                auto h_qir2 = Kokkos::create_mirror_view(st16a.qir2);
+                auto h_bir2 = Kokkos::create_mirror_view(st16a.bir2);
+                auto h_ni2  = Kokkos::create_mirror_view(st16a.ni2);
+                auto h_zs  = g16a.host_z_s();
+                auto h_thv = ref16a.host_thetav_bar();
+                Kokkos::deep_copy(h_thp, Real(0.0));
+                Kokkos::deep_copy(h_pip, Real(0.0));
+                Kokkos::deep_copy(h_qc, Real(0.0));
+                Kokkos::deep_copy(h_nc, Real(0.0));
+                Kokkos::deep_copy(h_qi2, StorageReal(0.0f));
+                Kokkos::deep_copy(h_qir2, StorageReal(0.0f));
+                Kokkos::deep_copy(h_bir2, StorageReal(0.0f));
+                Kokkos::deep_copy(h_ni2, StorageReal(0.0f));
+                for (int j = 0; j < c16a.ny_tot(); ++j) {
+                    const int jl = j - c16a.ng;
+                    for (int i = 0; i < c16a.nx_tot(); ++i) {
+                        const int il = i - c16a.ng;
+                        const double z0 = static_cast<double>(h_zs(0, j, i));
+                        const double dx_c = (il - 10.0) * c16a.dx;
+                        const double dy_c = (jl - 16.0) * c16a.dy;
+                        const double r2_c = (dx_c * dx_c + dy_c * dy_c) / (6000.0 * 6000.0);
+                        for (int k = 0; k < c16a.nz; ++k) {
+                            const double z   = static_cast<double>(h_zs(k, j, i));
+                            const double agl = std::max(0.0, z - z0);
+                            // 45 K/km Arctic surface inversion + moist warm convective plume
+                            double thp_k = -18.0 * std::exp(-agl / 400.0);
+                            if (r2_c < 2.25 && z > 1200.0 && z < 7000.0) {
+                                const double w_plume = std::exp(-r2_c);
+                                thp_k += 3.5 * w_plume;
+                                h_qv(0, k, j, i) = static_cast<Real>(std::min(0.018, double(h_qv(0, k, j, i)) + 0.005 * w_plume));
+                                if (z > 2500.0 && z < 5000.0) {
+                                    h_qc(0, k, j, i) = static_cast<Real>(1.5e-3 * w_plume);
+                                    h_nc(0, k, j, i) = static_cast<Real>(1.0e8 * w_plume);
+                                    h_qi2(0, k, j, i)  = StorageReal(static_cast<float>(1.2e-3 * w_plume));
+                                    h_qir2(0, k, j, i) = StorageReal(static_cast<float>(1.0e-3 * w_plume));
+                                    h_bir2(0, k, j, i) = StorageReal(static_cast<float>(1.0e-3 * w_plume / 800.0));
+                                    h_ni2(0, k, j, i)  = StorageReal(static_cast<float>(20.0 * w_plume));
+                                }
+                            }
+                            h_thp(0, k, j, i) = static_cast<Real>(thp_k);
+                        }
+                        double pip_abv = 0.0;
+                        for (int k = c16a.nz - 2; k >= 0; --k) {
+                            const double dzm  = static_cast<double>(h_zs(k + 1, j, i) - h_zs(k, j, i));
+                            const double thvm = 0.5 * (static_cast<double>(h_thv(k, j, i)) + static_cast<double>(h_thv(k + 1, j, i)));
+                            const double thvp = 0.5 * (static_cast<double>(h_thp(0, k, j, i)) + static_cast<double>(h_thp(0, k + 1, j, i)));
+                            const double pipk = pip_abv - (phys::g * thvp / (thvm * thvm)) * dzm / phys::cp;
+                            h_pip(0, k, j, i) = static_cast<Real>(pipk);
+                            pip_abv = pipk;
+                        }
+                    }
+                    for (int i = 0; i < c16a.nx_tot() + 1; ++i) {
+                        const int ic = std::min(i, c16a.nx_tot() - 1);
+                        for (int k = 0; k < c16a.nz; ++k) {
+                            const double z = static_cast<double>(h_zs(k, j, ic));
+                            h_u(0, k, j, i) = static_cast<Real>(12.0 + 48.0 * std::min(1.0, z / 10000.0));
+                        }
+                    }
+                }
+                Kokkos::deep_copy(st16a.u, h_u);
+                Kokkos::deep_copy(st16a.theta_p, h_thp);
+                Kokkos::deep_copy(st16a.pi_p, h_pip);
+                Kokkos::deep_copy(st16a.qv, h_qv);
+                Kokkos::deep_copy(st16a.qc, h_qc);
+                Kokkos::deep_copy(st16a.nc, h_nc);
+                Kokkos::deep_copy(st16a.qi2, h_qi2);
+                Kokkos::deep_copy(st16a.qir2, h_qir2);
+                Kokkos::deep_copy(st16a.bir2, h_bir2);
+                Kokkos::deep_copy(st16a.ni2, h_ni2);
+            }
+            Gale3DDycore dyc16a(g16a, ref16a, mc16a, mc16a.gale);
+            dyc16a.set_diag_interval(5);
+            dyc16a.import_from_state(st16a);
+            dyc16a.advance(st16a, 20, mc16a.dt);
+            Kokkos::fence();
+
+            auto d16a = echo::io::compute_diagnostics(g16a, ref16a, st16a, 0);
+            const auto& s16a = dyc16a.last_stats();
+            p16a_dd   = s16a.dry_mass_rel_drift;
+            p16a_helm = s16a.helm_rel_res;
+            p16a_w    = d16a.max_abs_w;
+            ok_16a = check_all_state_finite(st16a, c16a) &&
+                     std::isfinite(p16a_dd) && (p16a_dd < 1.0e-13) &&
+                     std::isfinite(p16a_helm) && (p16a_helm <= 2.5e-4) &&
+                     std::isfinite(p16a_w) && (p16a_w < 35.0) &&
+                     std::isfinite(d16a.max_abs_u) && (d16a.max_abs_u < 120.0);
+        }
+
+        // 16b. Open Davies 130 x 60 s (+2.17 h, past Step 121!) Full-Physics Continental Rockies + Coastal Rim Torture
+        bool ok_16b = false;
+        double p16b_helm = 0.0, p16b_max_helm = 0.0, p16b_w = 0.0, p16b_u = 0.0;
+        {
+            GridConfig c16b;
+            c16b.nx = 36;
+            c16b.ny = 36;
+            c16b.nz = 36;
+            c16b.dx = 2000.0;
+            c16b.dy = 2000.0;
+            c16b.z_top = 32000.0;
+            c16b.dz_stretch = 2.2;
+            c16b.sleve_s1 = 12000.0;
+            c16b.sleve_s2 = 3500.0;
+            c16b.bc_x = BoundaryType::Davies;
+            c16b.bc_y = BoundaryType::Davies;
+            c16b.enable_coriolis = true;
+            c16b.enable_map_factors = true;
+            c16b.ref_lat = 46.0;
+            c16b.ref_lon = -97.0;
+            c16b.truelat1 = 35.0;
+            c16b.truelat2 = 57.0;
+            Grid g16b(c16b);
+            {
+                auto h_top = Kokkos::create_mirror_view(g16b.h_topo);
+                auto h_sh  = Kokkos::create_mirror_view(g16b.sigma_h);
+                for (int j = 0; j < c16b.ny_tot(); ++j) {
+                    const int jl = j - c16b.ng;
+                    for (int i = 0; i < c16b.nx_tot(); ++i) {
+                        const int il = i - c16b.ng;
+                        // 2,400 m coastal massif squarely inside dist_rim=4..11
+                        const double dx_c = (il - 6.0) * c16b.dx;
+                        const double dy_c = (jl - 18.0) * c16b.dy;
+                        const double r2_c = (dx_c * dx_c) / (6000.0 * 6000.0) + (dy_c * dy_c) / (8000.0 * 8000.0);
+                        const double h_coast = 2400.0 * std::exp(-r2_c);
+                        // Unsmoothed 4,991 m interior Rockies peak with small-scale ridges
+                        const double dx_i = (il - 21.0) * c16b.dx;
+                        const double dy_i = (jl - 18.0) * c16b.dy;
+                        const double r2_i = (dx_i * dx_i) / (14000.0 * 14000.0) + (dy_i * dy_i) / (18000.0 * 18000.0);
+                        double h_int = 4991.0 / (1.0 + r2_i);
+                        h_int = std::max(0.0, h_int + 250.0 * std::exp(-0.4 * r2_i) *
+                                                          std::cos(2.0 * phys::pi_num * dx_i / 10000.0) *
+                                                          std::cos(2.0 * phys::pi_num * dy_i / 14000.0));
+                        h_top(j, i) = static_cast<Real>(std::min(4991.0, std::max(h_coast, h_int)));
+                        h_sh(j, i)  = static_cast<Real>(std::min(250.0, 140.0 * std::exp(-0.5 * r2_c) + 250.0 / (1.0 + 0.5 * r2_i)));
+                    }
+                }
+                Kokkos::deep_copy(g16b.sigma_h, h_sh);
+                g16b.set_terrain(h_top);
+            }
+            ReferenceState ref16b(g16b);
+            ref16b.init_from_profile(g16b, b8_th_ref, [](double z) { return 0.011 * std::exp(-z / 2600.0); });
+
+            ModelConfig mc16b = make_full_mcfg(true);
+            State st16b(c16b, mc16b);
+            st16b.init_moisture_from_ref(ref16b);
+            populate_continental_surface(c16b, st16b);
+            {
+                auto h_u      = Kokkos::create_mirror_view(st16b.u);
+                auto h_thp    = Kokkos::create_mirror_view(st16b.theta_p);
+                auto h_pip    = Kokkos::create_mirror_view(st16b.pi_p);
+                auto h_qv     = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st16b.qv);
+                auto h_qc     = Kokkos::create_mirror_view(st16b.qc);
+                auto h_nc     = Kokkos::create_mirror_view(st16b.nc);
+                auto h_qi2    = Kokkos::create_mirror_view(st16b.qi2);
+                auto h_qir2   = Kokkos::create_mirror_view(st16b.qir2);
+                auto h_bir2   = Kokkos::create_mirror_view(st16b.bir2);
+                auto h_ni2    = Kokkos::create_mirror_view(st16b.ni2);
+                HostView3D<Real> h_ulbc("p16b.ulbc", c16b.nz, c16b.ny_tot(), c16b.nx_tot() + 1);
+                HostView3D<Real> h_thlbc("p16b.thlbc", c16b.nz, c16b.ny_tot(), c16b.nx_tot());
+                HostView3D<Real> h_piplbc("p16b.piplbc", c16b.nz, c16b.ny_tot(), c16b.nx_tot());
+                auto h_zs  = g16b.host_z_s();
+                auto h_thv = ref16b.host_thetav_bar();
+                Kokkos::deep_copy(h_qc, Real(0.0));
+                Kokkos::deep_copy(h_nc, Real(0.0));
+                Kokkos::deep_copy(h_qi2, StorageReal(0.0f));
+                Kokkos::deep_copy(h_qir2, StorageReal(0.0f));
+                Kokkos::deep_copy(h_bir2, StorageReal(0.0f));
+                Kokkos::deep_copy(h_ni2, StorageReal(0.0f));
+                for (int j = 0; j < c16b.ny_tot(); ++j) {
+                    const int jl = j - c16b.ng;
+                    for (int i = 0; i < c16b.nx_tot(); ++i) {
+                        const int il = i - c16b.ng;
+                        const double z0 = static_cast<double>(h_zs(0, j, i));
+                        const double dx_p = (il - 14.0) * c16b.dx;
+                        const double dy_p = (jl - 18.0) * c16b.dy;
+                        const double r2_p = (dx_p * dx_p + dy_p * dy_p) / (6000.0 * 6000.0);
+                        for (int k = 0; k < c16b.nz; ++k) {
+                            const double z   = static_cast<double>(h_zs(k, j, i));
+                            const double agl = std::max(0.0, z - z0);
+                            const Real thp_bg = static_cast<Real>(-18.0 * std::exp(-agl / 400.0));
+                            double thp_k = static_cast<double>(thp_bg);
+                            if (r2_p < 2.25 && z > 1200.0 && z < 7000.0) {
+                                const double wp = std::exp(-r2_p);
+                                thp_k += 3.0 * wp;
+                                h_qv(0, k, j, i) = static_cast<Real>(std::min(0.018, double(h_qv(0, k, j, i)) + 0.005 * wp));
+                                if (z > 2500.0 && z < 5000.0) {
+                                    h_qc(0, k, j, i)   = static_cast<Real>(1.5e-3 * wp);
+                                    h_nc(0, k, j, i)   = static_cast<Real>(1.0e8 * wp);
+                                    h_qi2(0, k, j, i)  = StorageReal(static_cast<float>(1.2e-3 * wp));
+                                    h_qir2(0, k, j, i) = StorageReal(static_cast<float>(1.0e-3 * wp));
+                                    h_bir2(0, k, j, i) = StorageReal(static_cast<float>(1.0e-3 * wp / 800.0));
+                                    h_ni2(0, k, j, i)  = StorageReal(static_cast<float>(20.0 * wp));
+                                }
+                            }
+                            h_thp(0, k, j, i) = static_cast<Real>(thp_k);
+                            h_thlbc(k, j, i)  = thp_bg;
+                        }
+                        double pip_abv = 0.0;
+                        h_pip(0, c16b.nz - 1, j, i) = Real(0.0);
+                        h_piplbc(c16b.nz - 1, j, i) = Real(0.0);
+                        for (int k = c16b.nz - 2; k >= 0; --k) {
+                            const double dzm  = static_cast<double>(h_zs(k + 1, j, i) - h_zs(k, j, i));
+                            const double thvm = 0.5 * (static_cast<double>(h_thv(k, j, i)) + static_cast<double>(h_thv(k + 1, j, i)));
+                            const double thvp = 0.5 * (static_cast<double>(h_thlbc(k, j, i)) + static_cast<double>(h_thlbc(k + 1, j, i)));
+                            const double pipk = pip_abv - (phys::g * thvp / (thvm * thvm)) * dzm / phys::cp;
+                            h_pip(0, k, j, i) = static_cast<Real>(pipk);
+                            h_piplbc(k, j, i) = static_cast<Real>(pipk);
+                            pip_abv = pipk;
+                        }
+                    }
+                    for (int i = 0; i < c16b.nx_tot() + 1; ++i) {
+                        const int ic = std::min(i, c16b.nx_tot() - 1);
+                        for (int k = 0; k < c16b.nz; ++k) {
+                            const double z = static_cast<double>(h_zs(k, j, ic));
+                            const Real uv  = static_cast<Real>(18.0 + 42.0 * std::min(1.0, z / 10000.0));
+                            h_u(0, k, j, i) = uv;
+                            h_ulbc(k, j, i) = uv;
+                        }
+                    }
+                }
+                Kokkos::deep_copy(st16b.u, h_u);
+                Kokkos::deep_copy(st16b.theta_p, h_thp);
+                Kokkos::deep_copy(st16b.pi_p, h_pip);
+                Kokkos::deep_copy(st16b.qv, h_qv);
+                Kokkos::deep_copy(st16b.qc, h_qc);
+                Kokkos::deep_copy(st16b.nc, h_nc);
+                Kokkos::deep_copy(st16b.qi2, h_qi2);
+                Kokkos::deep_copy(st16b.qir2, h_qir2);
+                Kokkos::deep_copy(st16b.bir2, h_bir2);
+                Kokkos::deep_copy(st16b.ni2, h_ni2);
+                st16b.lbc.active = true;
+                st16b.lbc.u_tgt.copy_from_host("p16b.lbc_u", h_ulbc, 12);
+                st16b.lbc.v_tgt.set_constant(Real(0.0));
+                st16b.lbc.w_tgt.set_constant(Real(0.0));
+                st16b.lbc.theta_p_tgt.copy_from_host("p16b.lbc_thp", h_thlbc, 12);
+                st16b.lbc.pi_p_tgt.copy_from_host("p16b.lbc_pip", h_piplbc, 12);
+                st16b.lbc.qv_tgt.copy_from("p16b.lbc_qv", ref16b.qv_bar, 12);
+            }
+            Gale3DDycore dyc16b(g16b, ref16b, mc16b, mc16b.gale);
+            dyc16b.set_diag_interval(26);
+            dyc16b.import_from_state(st16b);
+            dyc16b.advance(st16b, 130, mc16b.dt);
+            Kokkos::fence();
+
+            auto d16b = echo::io::compute_diagnostics(g16b, ref16b, st16b, 0);
+            const auto& s16b = dyc16b.last_stats();
+            p16b_helm     = s16b.helm_rel_res;
+            p16b_max_helm = s16b.max_helm_rel_res;
+            p16b_w        = d16b.max_abs_w;
+            p16b_u        = d16b.max_abs_u;
+            ok_16b = check_all_state_finite(st16b, c16b) &&
+                     std::isfinite(p16b_helm) && (p16b_helm <= 2.5e-4) &&
+                     std::isfinite(p16b_max_helm) && (p16b_max_helm <= 2.5e-4) &&
+                     std::isfinite(p16b_w) && (p16b_w < 35.0) &&
+                     std::isfinite(p16b_u) && (p16b_u < 120.0);
+        }
+
+        ok_part16 = ok_16a && ok_16b;
+        std::cout << std::scientific << std::setprecision(2)
+                  << "  Part 16 W0.1 Full-Phys Continental Torture: 16a(per 20x60s) helm=" << p16a_helm
+                  << " dd=" << p16a_dd << " w=" << std::fixed << std::setprecision(2) << p16a_w
+                  << " | 16b(dav 130x60s) helm=" << std::scientific << p16b_helm
+                  << " max_helm=" << p16b_max_helm
+                  << " w=" << std::fixed << std::setprecision(2) << p16b_w
+                  << " u=" << p16b_u << " (" << (ok_part16 ? "OK" : "FAIL") << ")\n";
+    }
+
+    // Part 17: W0.1 Root-Cause NaN Regression Unit Checks:
+    //   - 17a: Coastal land sliver (f_land=0.005, t_soil=0.0) in step_surface -> zero Inf/NaN in t_skin/t_soil/fluxes.
+    //   - 17b: High-magnitude non-negative tracer (nc=3e19 -> sum_dq^2 > FLT_MAX) in CS08-PPM FP32 -> finite & dd < 1e-13.
+    //   - 17c: Outermost Davies rim NaN scrub -> hard overwrite eliminates NaN*0=NaN and NaN+1*(tgt-NaN)=NaN.
+    bool ok_part17 = false;
+    {
+        bool ok_17a = false, ok_17b = false, ok_17c = false;
+
+        // 17a. Coastal land-sliver t_soil=0.0 NaN/Inf check
+        {
+            GridConfig c17;
+            c17.nx = 8; c17.ny = 8; c17.nz = 12;
+            c17.dx = 2000.0; c17.dy = 2000.0; c17.z_top = 12000.0;
+            Grid g17(c17);
+            ReferenceState r17(g17);
+            r17.init_from_profile(g17, [](double z) { return 285.0 + 3.0e-3 * z; },
+                                  [](double z) { return 0.008 * std::exp(-z / 2500.0); });
+            ModelConfig mc17;
+            mc17.dt = 60.0;
+            mc17.enable_surface = true;
+            mc17.enable_radiation = false;
+            State st17(c17);
+            st17.init_moisture_from_ref(r17);
+            Kokkos::deep_copy(st17.u, Real(8.0));
+            Kokkos::deep_copy(st17.sfc.land_mask, Real(0.005));
+            Kokkos::deep_copy(st17.sfc.sst, Real(278.0));
+            Kokkos::deep_copy(st17.sfc.t_skin, Real(278.0));
+            Kokkos::deep_copy(st17.sfc.t_soil, Real(0.0));  // uninitialized ocean-sliver soil!
+            echo::surface::step_surface(g17, r17, mc17, st17, 60.0);
+            Kokkos::fence();
+            auto h_ts  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st17.sfc.t_skin);
+            auto h_tso = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st17.sfc.t_soil);
+            auto h_hfx = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st17.sfc.hfx);
+            auto h_lh  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st17.sfc.lhfx);
+            ok_17a = true;
+            for (int j = 0; j < c17.ny; ++j) {
+                for (int i = 0; i < c17.nx; ++i) {
+                    const int gj = c17.ng + j, gi = c17.ng + i;
+                    const double ts = static_cast<double>(h_ts(0, gj, gi));
+                    if (!std::isfinite(ts) || ts < 180.0 || ts > 350.0) ok_17a = false;
+                    if (!std::isfinite(static_cast<double>(h_hfx(0, gj, gi))) ||
+                        !std::isfinite(static_cast<double>(h_lh(0, gj, gi)))) ok_17a = false;
+                    for (int l = 0; l < SurfaceState::N_SOIL; ++l) {
+                        const double tl = static_cast<double>(h_tso(0, l, gj, gi));
+                        if (!std::isfinite(tl) || tl < 180.0 || tl > 350.0) ok_17a = false;
+                    }
+                }
+            }
+        }
+
+        // 17b. CS08-PPM FP32 overflow check (nc = 3e19 kg^-1 -> sum_dq*sum_dq > FLT_MAX!)
+        {
+            GridConfig c17b;
+            c17b.nx = 16; c17b.ny = 16; c17b.nz = 16;
+            c17b.dx = 2000.0; c17b.dy = 2000.0; c17b.z_top = 12000.0;
+            Grid g17b(c17b);
+            ReferenceState r17b(g17b);
+            r17b.init_from_profile(g17b, [](double z) { return 300.0 + 3.0e-3 * z; },
+                                   [](double z) { return 0.004 * std::exp(-z / 2500.0); });
+            ModelConfig mc17b;
+            mc17b.dt = 60.0;
+            mc17b.enable_turbulence = false;
+            mc17b.enable_microphysics = true;
+            mc17b.enable_p3_ice = false;
+            GaleSettings gs17b;
+            gs17b.cheb_outer_iters = 6;
+            gs17b.n_fast_modes = 4;
+            State st17b(c17b);
+            st17b.init_moisture_from_ref(r17b);
+            Kokkos::deep_copy(st17b.u, Real(25.0));
+            {
+                auto h_nc = Kokkos::create_mirror_view(st17b.nc);
+                Kokkos::deep_copy(h_nc, Real(0.0));
+                for (int k = 4; k <= 8; ++k) {
+                    for (int j = 5; j <= 10; ++j) {
+                        h_nc(0, k, c17b.ng + j, c17b.ng + 6) = Real(1.0e18);
+                        h_nc(0, k, c17b.ng + j, c17b.ng + 7) = Real(3.0e19);
+                        h_nc(0, k, c17b.ng + j, c17b.ng + 8) = Real(2.0e18);
+                    }
+                }
+                Kokkos::deep_copy(st17b.nc, h_nc);
+            }
+            Gale3DDycore dyc17b(g17b, r17b, mc17b, gs17b);
+            dyc17b.set_diag_interval(1);
+            dyc17b.import_from_state(st17b);
+            dyc17b.advance(st17b, 2, 60.0);
+            Kokkos::fence();
+            auto h_nc = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st17b.nc);
+            ok_17b = (dyc17b.last_stats().dry_mass_rel_drift < 1.0e-13);
+            for (int k = 0; k < c17b.nz; ++k)
+                for (int j = 0; j < c17b.ny; ++j)
+                    for (int i = 0; i < c17b.nx; ++i)
+                        if (!std::isfinite(static_cast<double>(h_nc(0, k, c17b.ng + j, c17b.ng + i)))) ok_17b = false;
+        }
+
+        // 17c. Davies outermost-rim NaN scrub check (NaN*0 and NaN+1*(tgt-NaN) must NOT survive rim overwrite)
+        {
+            GridConfig c17c;
+            c17c.nx = 16; c17c.ny = 16; c17c.nz = 12;
+            c17c.dx = 2000.0; c17c.dy = 2000.0; c17c.z_top = 12000.0;
+            c17c.bc_x = BoundaryType::Davies;
+            c17c.bc_y = BoundaryType::Davies;
+            Grid g17c(c17c);
+            ReferenceState r17c(g17c);
+            r17c.init_from_profile(g17c, [](double z) { return 300.0 + 3.0e-3 * z; },
+                                   [](double z) { return 0.005 * std::exp(-z / 2500.0); });
+            ModelConfig mc17c;
+            mc17c.dt = 60.0;
+            mc17c.davies_width = 6;
+            mc17c.davies_tau = 180.0;
+            mc17c.enable_turbulence = false;
+            mc17c.enable_microphysics = true;
+            mc17c.enable_p3_ice = true;
+            mc17c.enable_p3_2cat_ice = true;
+            GaleSettings gs17c;
+            gs17c.cheb_outer_iters = 6;
+            gs17c.n_fast_modes = 4;
+            State st17c(c17c, mc17c);
+            st17c.init_moisture_from_ref(r17c);
+            st17c.lbc.active = true;
+            st17c.lbc.u_tgt.set_constant(Real(0.0));
+            st17c.lbc.v_tgt.set_constant(Real(0.0));
+            st17c.lbc.w_tgt.set_constant(Real(0.0));
+            st17c.lbc.theta_p_tgt.set_constant(Real(0.0));
+            st17c.lbc.pi_p_tgt.set_constant(Real(0.0));
+            st17c.lbc.qv_tgt.copy_from("p17c.lbc_qv", r17c.qv_bar, 6);
+
+            Gale3DDycore dyc17c(g17c, r17c, mc17c, gs17c);
+            dyc17c.import_from_state(st17c);
+            // Inject NaN strictly on the i=0 rim hydrometeors (step 0 has u=v=w=0 so dynamics won't spread them)
+            const Real qnan = std::numeric_limits<Real>::quiet_NaN();
+            auto h_qc  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st17c.qc);
+            auto h_qi  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st17c.qi);
+            auto h_qi2 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st17c.qi2);
+            h_qc(0, 4, c17c.ng + 8, c17c.ng)  = qnan;
+            h_qi(0, 4, c17c.ng + 8, c17c.ng)  = qnan;
+            h_qi2(0, 4, c17c.ng + 8, c17c.ng) = StorageReal(std::numeric_limits<float>::quiet_NaN());
+            Kokkos::deep_copy(st17c.qc, h_qc);
+            Kokkos::deep_copy(st17c.qi, h_qi);
+            Kokkos::deep_copy(st17c.qi2, h_qi2);
+
+            dyc17c.step(st17c, 60.0);
+            Kokkos::fence();
+            h_qc  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st17c.qc);
+            h_qi  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st17c.qi);
+            h_qi2 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st17c.qi2);
+            ok_17c = std::isfinite(static_cast<double>(h_qc(0, 4, c17c.ng + 8, c17c.ng))) &&
+                     (static_cast<double>(h_qc(0, 4, c17c.ng + 8, c17c.ng)) == 0.0) &&
+                     std::isfinite(static_cast<double>(h_qi(0, 4, c17c.ng + 8, c17c.ng))) &&
+                     (static_cast<double>(h_qi(0, 4, c17c.ng + 8, c17c.ng)) == 0.0) &&
+                     std::isfinite(static_cast<double>(h_qi2(0, 4, c17c.ng + 8, c17c.ng))) &&
+                     (static_cast<double>(h_qi2(0, 4, c17c.ng + 8, c17c.ng)) == 0.0);
+        }
+
+        ok_part17 = ok_17a && ok_17b && ok_17c;
+        std::cout << "  Part 17 W0.1 NaN Regression Units: sliver_sfc=" << (ok_17a ? "OK" : "FAIL")
+                  << ", ppm_f32_ovf=" << (ok_17b ? "OK" : "FAIL")
+                  << ", davies_rim_scrub=" << (ok_17c ? "OK" : "FAIL") << "\n";
+    }
+
     const bool ok = ok_part1 && ok_part2 && ok_part3 && ok_part4 && ok_part5 && ok_part6 && ok_part7 &&
                     ok_part8 && ok_part9 && ok_part10 && ok_part11 && ok_part12 && ok_part13 && ok_part14 &&
-                    ok_part15;
+                    ok_part15 && ok_part16 && ok_part17;
     std::cout << (ok ? "  [PASS] Gate 1F verified!\n" : "  [FAIL] Gate 1F failed!\n");
     return ok;
 }

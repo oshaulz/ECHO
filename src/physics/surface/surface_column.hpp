@@ -356,13 +356,18 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
         // t_skin = f_wat*ts_w + f_ice*ts_i + f_land*ts_l so coastal land skin temperature
         // persists cleanly across steps without SST contamination; fall back to t_soil(0) on slivers.
         Real ts_cur = col.t_skin();
-        Real ts_l = col.t_soil(0);
+        const Real t_air_safe = Kokkos::max(Real(180.0), Kokkos::min(Real(350.0), th1 * pi1_v));
+        const Real t_soil0_raw = col.t_soil(0);
+        Real ts_l = (Kokkos::isfinite(t_soil0_raw) && t_soil0_raw > Real(150.0) && t_soil0_raw < Real(360.0))
+                        ? t_soil0_raw
+                        : t_air_safe;
         if (f_land > Real(0.01) && Kokkos::isfinite(ts_cur)) {
             Real ts_l_rec = (f_land > Real(0.99))
                                 ? ts_cur
                                 : ((ts_cur - f_wat * ts_w_used - f_ice * ts_i_prev) / f_land);
             if (ts_l_rec > Real(180.0) && ts_l_rec < Real(350.0)) ts_l = ts_l_rec;
         }
+        ts_l = Kokkos::max(Real(180.0), Kokkos::min(Real(350.0), ts_l));
         // Physical snowpack skin cannot exceed 0 C (273.15 K): enforce melt-point cap BEFORE
         // computing MOST sensible/latent fluxes and T2m so warm-init snow never superheats the PBL!
         if (f_snow > Real(0.25) && ts_l > t0_r) {
@@ -512,7 +517,12 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             a[m] = -dt_s * g_up / cap;
             c[m] = -dt_s * g_dn / cap;
             b[m] = SolverReal(1.0) + dt_s * (g_up + g_dn) / cap;
-            d[m] = static_cast<SolverReal>(col.t_soil(l));
+            const Real t_soil_l = col.t_soil(l);
+            const Real t_soil_safe =
+                (Kokkos::isfinite(t_soil_l) && t_soil_l > Real(150.0) && t_soil_l < Real(360.0))
+                    ? t_soil_l
+                    : ts_l;
+            d[m] = static_cast<SolverReal>(t_soil_safe);
         }
 
         for (int m = 1; m < 5; ++m) {

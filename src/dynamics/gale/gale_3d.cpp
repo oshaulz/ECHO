@@ -83,14 +83,15 @@ inline bool check_nan_enabled() {
 
 template <typename View4DT>
 inline bool report_first_nan_4d(const char* phase, const char* fname, int step_idx,
-                                int e, int nz, int ny, int nx, int ng, const View4DT& f) {
+                                int e, int n_ens, int nz, int ny, int nx, int ng, const View4DT& f) {
+    if (f.size() == 0 || nz <= 0 || ny <= 0 || nx <= 0) return false;
     int64_t min_idx = std::numeric_limits<int64_t>::max();
     const int64_t ny64 = ny, nx64 = nx;
     Kokkos::parallel_reduce(
         "gale3d.check_nan_4d",
         make_policy_3d({0, 0, 0}, {nz, ny, nx}),
         KOKKOS_LAMBDA(int k, int j, int i, int64_t& lmin) {
-            const auto v = f(e, k, ng + j, ng + i);
+            const double v = static_cast<double>(f(e, k, ng + j, ng + i));
             if (!Kokkos::isfinite(v)) {
                 const int64_t lin = (static_cast<int64_t>(k) * ny64 + j) * nx64 + i;
                 if (lin < lmin) lmin = lin;
@@ -101,8 +102,13 @@ inline bool report_first_nan_4d(const char* phase, const char* fname, int step_i
         const int i = static_cast<int>(min_idx % nx64);
         const int j = static_cast<int>((min_idx / nx64) % ny64);
         const int k = static_cast<int>(min_idx / (nx64 * ny64));
-        std::printf("[ECHO_CHECK_NAN] step=%d phase=%s field=%s first(k=%d,j=%d,i=%d)\n",
-                    step_idx, phase, fname, k, j, i);
+        if (n_ens > 1) {
+            std::printf("[ECHO_CHECK_NAN] step=%d e=%d phase=%s field=%s first(k=%d,j=%d,i=%d)\n",
+                        step_idx, e, phase, fname, k, j, i);
+        } else {
+            std::printf("[ECHO_CHECK_NAN] step=%d phase=%s field=%s first(k=%d,j=%d,i=%d)\n",
+                        step_idx, phase, fname, k, j, i);
+        }
         std::fflush(stdout);
         return true;
     }
@@ -111,14 +117,15 @@ inline bool report_first_nan_4d(const char* phase, const char* fname, int step_i
 
 template <typename View3DT>
 inline bool report_first_nan_3d(const char* phase, const char* fname, int step_idx,
-                                int ny, int nx, int nz, const View3DT& f) {
+                                int e, int n_ens, int ny, int nx, int nz, const View3DT& f) {
+    if (f.size() == 0 || ny <= 0 || nx <= 0 || nz <= 0) return false;
     int64_t min_idx = std::numeric_limits<int64_t>::max();
     const int64_t ny64 = ny, nx64 = nx;
     Kokkos::parallel_reduce(
         "gale3d.check_nan_3d",
         make_gale_policy_3d(ny, nx, nz),
         KOKKOS_LAMBDA(int j, int i, int k, int64_t& lmin) {
-            const auto v = f(j, i, k);
+            const double v = static_cast<double>(f(j, i, k));
             if (!Kokkos::isfinite(v)) {
                 const int64_t lin = (static_cast<int64_t>(k) * ny64 + j) * nx64 + i;
                 if (lin < lmin) lmin = lin;
@@ -129,8 +136,46 @@ inline bool report_first_nan_3d(const char* phase, const char* fname, int step_i
         const int i = static_cast<int>(min_idx % nx64);
         const int j = static_cast<int>((min_idx / nx64) % ny64);
         const int k = static_cast<int>(min_idx / (nx64 * ny64));
-        std::printf("[ECHO_CHECK_NAN] step=%d phase=%s field=%s first(k=%d,j=%d,i=%d)\n",
-                    step_idx, phase, fname, k, j, i);
+        if (n_ens > 1) {
+            std::printf("[ECHO_CHECK_NAN] step=%d e=%d phase=%s field=%s first(k=%d,j=%d,i=%d)\n",
+                        step_idx, e, phase, fname, k, j, i);
+        } else {
+            std::printf("[ECHO_CHECK_NAN] step=%d phase=%s field=%s first(k=%d,j=%d,i=%d)\n",
+                        step_idx, phase, fname, k, j, i);
+        }
+        std::fflush(stdout);
+        return true;
+    }
+    return false;
+}
+
+template <typename View3DT>
+inline bool report_first_nan_2d(const char* phase, const char* fname, int step_idx,
+                                int e, int n_ens, int ny, int nx, int ng, const View3DT& f) {
+    if (f.size() == 0 || ny <= 0 || nx <= 0) return false;
+    int64_t min_idx = std::numeric_limits<int64_t>::max();
+    const int64_t nx64 = nx;
+    Kokkos::parallel_reduce(
+        "gale3d.check_nan_2d",
+        make_gale_mixed_policy_2d(ny, nx),
+        KOKKOS_LAMBDA(int j, int i, int64_t& lmin) {
+            const double v = static_cast<double>(f(e, ng + j, ng + i));
+            if (!Kokkos::isfinite(v)) {
+                const int64_t lin = static_cast<int64_t>(j) * nx64 + i;
+                if (lin < lmin) lmin = lin;
+            }
+        },
+        Kokkos::Min<int64_t>(min_idx));
+    if (min_idx < std::numeric_limits<int64_t>::max()) {
+        const int i = static_cast<int>(min_idx % nx64);
+        const int j = static_cast<int>(min_idx / nx64);
+        if (n_ens > 1) {
+            std::printf("[ECHO_CHECK_NAN] step=%d e=%d phase=%s field=%s first(k=0,j=%d,i=%d)\n",
+                        step_idx, e, phase, fname, j, i);
+        } else {
+            std::printf("[ECHO_CHECK_NAN] step=%d phase=%s field=%s first(k=0,j=%d,i=%d)\n",
+                        step_idx, phase, fname, j, i);
+        }
         std::fflush(stdout);
         return true;
     }
@@ -471,7 +516,11 @@ ECHO_INLINE float msf_face_y_f32(const GaleView2D<float>& m_2d, bool use_msf, in
 }
 
 // Ideal-gas air density matching ReferenceState::init_from_profile exactly
+// Never mask non-finite inputs via Kokkos::max(floor, NaN).
 ECHO_INLINE double compute_ideal_rho(double th_tot, double pi_tot, double qv_val) {
+    if (!Kokkos::isfinite(th_tot) || !Kokkos::isfinite(pi_tot) || !Kokkos::isfinite(qv_val)) {
+        return Kokkos::Experimental::quiet_NaN_v<double>;
+    }
     const double pi_c = Kokkos::max(0.05, pi_tot);
     const double qv_c = Kokkos::max(0.0, qv_val);
     const double thv  = Kokkos::max(100.0, th_tot * (1.0 + phys::rv_rd_m1 * qv_c));
@@ -482,6 +531,10 @@ ECHO_INLINE double compute_ideal_rho(double th_tot, double pi_tot, double qv_val
 // Uses pi_c^2.5 = pi_c*pi_c*sqrt(pi_c) (within 0.18% of pi_c^cv_Rd for pi_c in [0.05, 1.1])
 // to bypass Kokkos::pow() on 99.999% of cells, falling back to exact compute_ideal_rho near boundaries!
 ECHO_INLINE bool is_rho_eos_violated(double r_cur, double th_tot, double pi_tot, double qv_val) {
+    if (!Kokkos::isfinite(r_cur) || !Kokkos::isfinite(th_tot) ||
+        !Kokkos::isfinite(pi_tot) || !Kokkos::isfinite(qv_val)) {
+        return true;
+    }
     const double pi_c = Kokkos::max(0.05, pi_tot);
     const double qv_c = Kokkos::max(0.0, qv_val);
     const double thv  = Kokkos::max(100.0, th_tot * (1.0 + phys::rv_rd_m1 * qv_c));
@@ -863,9 +916,12 @@ ECHO_INLINE double cs08_ppm_qbar_f64(double qm2, double qm1, double q0, double q
         const double dq_p = qR - qL;
         const double q6_p = 6.0 * (q0 - 0.5 * (qL + qR));
         if (q6_p < 0.0 && Kokkos::fabs(dq_p) < -q6_p) {
+            const double neg_q6 = -q6_p;
             const double sum_dq = dq_p + q6_p;
-            if (4.0 * qL * (-q6_p) < sum_dq * sum_dq) {
-                const double q_min = qL + 0.25 * (sum_dq * sum_dq) / q6_p;
+            const double ratio  = sum_dq / neg_q6;
+            const double quad_t = sum_dq * ratio;
+            if (4.0 * qL < quad_t) {
+                const double q_min = qL - 0.25 * quad_t;
                 if (q_min < 0.0) {
                     const double s = q0 / (q0 - q_min);
                     qL = q0 + s * (qL - q0);
@@ -964,9 +1020,13 @@ ECHO_INLINE float cs08_ppm_qbar_f32(float qm2, float qm1, float q0, float qp1, f
         const float dq_p = qR - qL;
         const float q6_p = 6.0f * (q0 - 0.5f * (qL + qR));
         if (q6_p < 0.0f && Kokkos::fabs(dq_p) < -q6_p) {
+            // Divide before squaring so |sum_dq| > 1.84e19 (e.g., high nc/ni) never overflows FP32!
+            const float neg_q6 = -q6_p;
             const float sum_dq = dq_p + q6_p;
-            if (4.0f * qL * (-q6_p) < sum_dq * sum_dq) {
-                const float q_min = qL + 0.25f * (sum_dq * sum_dq) / q6_p;
+            const float ratio  = sum_dq / neg_q6;
+            const float quad_t = sum_dq * ratio;
+            if (4.0f * qL < quad_t) {
+                const float q_min = qL - 0.25f * quad_t;
                 if (q_min < 0.0f) {
                     const float s = q0 / (q0 - q_min);
                     qL = q0 + s * (qL - q0);
@@ -3556,7 +3616,9 @@ ECHO_INLINE float eval_ab2_u_face(const View4D<Real>& s_u, const View4D<Real>& u
     const int ir = (i_f == p.nx) ? 0 : i_f;
     const float g_eff = p.gamma_f * Kokkos::fmin(col_scale(j, il), col_scale(j, ir));
     if (g_eff <= 0.0f) return u_cur;
-    return (1.0f + g_eff) * u_cur - g_eff * static_cast<float>(u_prev_post(p.e, k, j, i_f));
+    const float u_prev = static_cast<float>(u_prev_post(p.e, k, j, i_f));
+    if (!Kokkos::isfinite(u_prev)) return u_cur;
+    return (1.0f + g_eff) * u_cur - g_eff * u_prev;
 }
 
 ECHO_INLINE float eval_ab2_v_face(const View4D<Real>& s_v, const View4D<Real>& v_prev_post,
@@ -3569,7 +3631,9 @@ ECHO_INLINE float eval_ab2_v_face(const View4D<Real>& s_v, const View4D<Real>& v
     const int jn = (j_f == p.ny) ? 0 : j_f;
     const float g_eff = p.gamma_f * Kokkos::fmin(col_scale(js, i), col_scale(jn, i));
     if (g_eff <= 0.0f) return v_cur;
-    return (1.0f + g_eff) * v_cur - g_eff * static_cast<float>(v_prev_post(p.e, k, j_f, i));
+    const float v_prev = static_cast<float>(v_prev_post(p.e, k, j_f, i));
+    if (!Kokkos::isfinite(v_prev)) return v_cur;
+    return (1.0f + g_eff) * v_cur - g_eff * v_prev;
 }
 
 // Fused Step 2 coalesced (s_u, s_v) -> (u_a, v_a) staging with optional 2nd-order AB2 horizontal
@@ -3635,9 +3699,11 @@ int stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
                     float max_n2dt2 = 0.0f;
                     Real z_prev = static_cast<Real>(z_s.eval_col(h1, h2, 0));
                     float th_prev = static_cast<float>(r_thb.eval_at_z(z_prev) + s_thp(e, 0, gj, gi));
+                    bool col_finite = Kokkos::isfinite(th_prev);
                     for (int k = 1; k < nz; ++k) {
                         const Real z_cur = static_cast<Real>(z_s.eval_col(h1, h2, k));
                         const float th_cur = static_cast<float>(r_thb.eval_at_z(z_cur) + s_thp(e, k, gj, gi));
+                        if (!Kokkos::isfinite(th_cur)) col_finite = false;
                         const float dz = static_cast<float>(z_cur - z_prev);
                         const float dth = th_cur - th_prev;
                         if (dz > 1.0f && dth > 0.0f) {
@@ -3648,7 +3714,9 @@ int stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
                         z_prev = z_cur;
                         th_prev = th_cur;
                     }
-                    if (max_n2dt2 > 4.0f) {
+                    if (!col_finite) {
+                        sc = 0.0f;
+                    } else if (max_n2dt2 > 4.0f) {
                         const float t = Kokkos::fmin(1.0f, (max_n2dt2 - 4.0f) * 0.25f);
                         sc *= (1.0f - t * t * (3.0f - 2.0f * t));
                     }
@@ -9782,6 +9850,13 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
         limit_uv_from_flags_dev(ny, nx, nz, grid_.cfg.dx, grid_.cfg.dy, dt, per_x, per_y, use_msf,
                                 s2_viol_mask, m2d, u_a, v_a, rhs_, dphi_, wet_col_flags_, wet_col_queue_);
     }
+    const bool chk_nan = check_nan_enabled();
+    const int chk_step = step_counter_ + 1;
+    const int chk_ne   = grid_.cfg.n_ens;
+    if (chk_nan) {
+        report_first_nan_3d("Step1A_StageUV", "u_adv", chk_step, e, chk_ne, ny, nx + 1, nz, u_a);
+        report_first_nan_3d("Step1A_StageUV", "v_adv", chk_step, e, chk_ne, ny + 1, nx, nz, v_a);
+    }
 
     // -------------------------------------------------------------------------
     // Step 1B: Compute exact contravariant vertical velocity Omega_a directly
@@ -9869,6 +9944,9 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
         },
         Kokkos::BOr<int>(om_violated));
     prof.ms_step1_om += prof_lap_ms(prof_on, t_lap);
+    if (chk_nan) {
+        report_first_nan_3d("Step1B_Omega", "omega_a", chk_step, e, chk_ne, ny, nx, nz + 1, w_b);
+    }
 
     // -------------------------------------------------------------------------
     // Step 2: 100% Device-Resident 3D Strang-Split Conservative FFSL Advection of
@@ -10066,6 +10144,10 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
         advect_2a_thp_phi_fused_dev(e, ny, nx, nz, dx, dy, dt, per_x, per_y, xy_first,
                                     use_msf, im2f, dz_grid, u_lim_acc, v_lim_acc, w_b, rdry, ra, rb, rc_gz,
                                     q1_a, q1_b, q2_a, q2_b, thp_b, phi_a, thp_b, phi_a);
+        if (chk_nan) {
+            report_first_nan_3d("Step2A_ThpPhi", "thp_adv", chk_step, e, chk_ne, ny, nx, nz, thp_b);
+            report_first_nan_3d("Step2A_ThpPhi", "phi_adv", chk_step, e, chk_ne, ny, nx, nz, phi_a);
+        }
 
         // FFSL-6: Compute shared FP32 grad_z(phi^n) ONCE into freed helm_.s_gz ONLY on non-flat columns!
         // Reused by Step 2B, Step 2C, AND Step 3.3 (eliminates 2B/2C inline grad_z + Step 3.2 kernel!).
@@ -10165,6 +10247,9 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                     u_a(j, i, k) = s_u(e, k, ng + j, ng + i);
                 });
         }
+        if (chk_nan) {
+            report_first_nan_3d("Step2B_U", "u_adv", chk_step, e, chk_ne, ny, nx + 1, nz, u_a);
+        }
 
         // 2C. Advect staggered v* = v^n + beta*dt*(-f*u^n - thv*grad_y(phi^n)) -> v_a(j+1, i, k)
         //     Pure FP32 sweeps + fused Z2 writeback & v^n save (eliminates save_vn_and_2c_wb!)
@@ -10242,6 +10327,9 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                     v_a(j, i, k) = s_v(e, k, ng + j, ng + i);
                 });
         }
+        if (chk_nan) {
+            report_first_nan_3d("Step2C_V", "v_adv", chk_step, e, chk_ne, ny + 1, nx, nz, v_a);
+        }
 
         // 2D. Advect interior w* = w^n + beta*dt*(-thv*grad_z(phi^n) + g*(thvp^n/thv - qcond) - rw*w^n)
         //     -> w_b(j, i, k+1) (B6-Gated-BE: n2_ex_si === 0; 100% physical static dw_ref!)
@@ -10307,6 +10395,9 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                                         dz_stw_acc, u_n_acc, ra, qa, rb, qb);
             }
             ffsl_sweep_z_1s_f32_wb_w_dev(ny, nx, nwi, 0.5 * dt, dz_stw_acc, w_b, rb, qb);
+            if (chk_nan) {
+                report_first_nan_3d("Step2D_W", "w_adv", chk_step, e, chk_ne, ny, nx, nz + 1, w_b);
+            }
         }
     }
     prof.ms_step2_ffsl += prof_lap_ms(prof_on, t_lap);
@@ -10314,6 +10405,15 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
     // 2E. Conservative 2D horizontal Smagorinsky (WRF km_opt=4, including qv) + 2-subpass monotonic Filter6
     apply_smagorinsky_and_filter6(state, e, dt);
     prof.ms_smag_f6 += prof_lap_ms(prof_on, t_lap);
+    if (chk_nan) {
+        report_first_nan_3d("Step2E_SmagF6", "thp_adv", chk_step, e, chk_ne, ny, nx, nz, thp_b);
+        report_first_nan_3d("Step2E_SmagF6", "u_adv", chk_step, e, chk_ne, ny, nx + 1, nz, u_a);
+        report_first_nan_3d("Step2E_SmagF6", "v_adv", chk_step, e, chk_ne, ny + 1, nx, nz, v_a);
+        report_first_nan_3d("Step2E_SmagF6", "w_adv", chk_step, e, chk_ne, ny, nx, nz + 1, w_b);
+        if (mcfg_.enable_microphysics) {
+            report_first_nan_4d("Step2E_SmagF6", "qv", chk_step, e, chk_ne, nz, ny, nx, ng, s_qv);
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Step 3: S35-P2 Bank-Free 32x33 SRAM Transpose + Fused 3.3a+3.3b + 1D Flat-Col LUT
@@ -11401,6 +11501,13 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
         });
 #endif
     prof.ms_step3_rhs += prof_lap_ms(prof_on, t_lap);
+    if (chk_nan) {
+        report_first_nan_3d("Step3_RHS", "u_prov", chk_step, e, chk_ne, ny, nx + 1, nz, u_a);
+        report_first_nan_3d("Step3_RHS", "v_prov", chk_step, e, chk_ne, ny + 1, nx, nz, v_a);
+        report_first_nan_3d("Step3_RHS", "w_prov", chk_step, e, chk_ne, ny, nx, nz + 1, w_b);
+        report_first_nan_3d("Step3_RHS", "thp_prov", chk_step, e, chk_ne, ny, nx, nz, thp_b);
+        report_first_nan_3d("Step3_RHS", "rhs", chk_step, e, chk_ne, ny, nx, nz, rhs_v);
+    }
 
     // -------------------------------------------------------------------------
     // Step 4: Solve H_SLEVE * dphi = rhs via Zero-Allreduce Fused Chebyshev
@@ -11427,9 +11534,10 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
     }
     stats_.helm_iters = iters_used;
     prof.ms_step4_helm += prof_lap_ms(prof_on, t_lap);
-    if (check_nan_enabled()) {
-        report_first_nan_3d("Step4_Helm", "rhs", step_counter_ + 1, ny, nx, nz, rhs_v);
-        report_first_nan_3d("Step4_Helm", "dphi", step_counter_ + 1, ny, nx, nz, dphi_);
+    if (chk_nan) {
+        report_first_nan_3d("Step4_Helm", "rhs", chk_step, e, chk_ne, ny, nx, nz, rhs_v);
+        report_first_nan_3d("Step4_Helm", "dphi", chk_step, e, chk_ne, ny, nx, nz, dphi_);
+        report_first_nan_3d("Step4_Helm", "gz_dphi", chk_step, e, chk_ne, ny, nx, nz, helm_.s_gz);
     }
 
     // -------------------------------------------------------------------------
@@ -12154,6 +12262,16 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
     Kokkos::deep_copy(h_om_viol_, d_om_viol_);
     const int step6_om_violated = h_om_viol_(0);
     prof.ms_step5_back += prof_lap_ms(prof_on, t_lap);
+    if (chk_nan) {
+        report_first_nan_4d("Step5_Backsub", "u", chk_step, e, chk_ne, nz, ny, nx + 1, ng, s_u);
+        report_first_nan_4d("Step5_Backsub", "v", chk_step, e, chk_ne, nz, ny + 1, nx, ng, s_v);
+        report_first_nan_4d("Step5_Backsub", "w", chk_step, e, chk_ne, nz + 1, ny, nx, ng, s_w);
+        report_first_nan_4d("Step5_Backsub", "thp", chk_step, e, chk_ne, nz, ny, nx, ng, s_thp);
+        report_first_nan_4d("Step5_Backsub", "pip", chk_step, e, chk_ne, nz, ny, nx, ng, s_pip);
+        report_first_nan_3d("Step5_Backsub", "u_mid", chk_step, e, chk_ne, ny, nx + 1, nz, u_a);
+        report_first_nan_3d("Step5_Backsub", "v_mid", chk_step, e, chk_ne, ny + 1, nx, nz, v_a);
+        report_first_nan_3d("Step5_Backsub", "om_mid", chk_step, e, chk_ne, ny, nx, nz + 1, w_b);
+    }
 
     // -------------------------------------------------------------------------
     // Step 6: 100% Device-Resident Conservative 3D Strang-Split FFSL Transport of
@@ -12236,6 +12354,15 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                 e, ny, nx, nz, ng, 0.5 * dt, use_msf, has_moist, im2f, dz_grid, h_zs,
                 w_b, rho_3d, rdry, r_thb, ref_.pi_bar, r_qvb, s_thp, s_pip, s_qv, wet_col_flags_);
         }
+        if (chk_nan) {
+            report_first_nan_4d("Step6_LimitUV_Rho", "rdry", chk_step, e, chk_ne, nz, ny, nx, 0, rdry);
+            if (has_moist) {
+                report_first_nan_4d("Step6_LimitUV_Rho", "qv", chk_step, e, chk_ne, nz, ny, nx, ng, state.qv);
+            }
+            if (mcfg_.enable_pbl_tke) {
+                report_first_nan_4d("Step6_LimitUV_Rho", "tke", chk_step, e, chk_ne, nz, ny, nx, ng, state.tke);
+            }
+        }
 
         // FFSL-1: Zero-VRAM 4-Scalar Batched 16x16xK Active-Tile Hydrometeor Transport!
         // rhs_ (rho_3d) is now 100% free -> transpose rho_2d -> FP32 LayoutRight rho_2f in rhs_,
@@ -12274,6 +12401,24 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                     hydro_p2_1_,  hydro_p2_2_,  hydro_p2_3_,  hydro_p2_4_,
                     hydro_dil1_,  hydro_dil2_,  hydro_dil3_,  hydro_dil4_);
             }
+            if (chk_nan) {
+                report_first_nan_4d("Step6_Hydros", "qc", chk_step, e, chk_ne, nz, ny, nx, ng, state.qc);
+                report_first_nan_4d("Step6_Hydros", "nc", chk_step, e, chk_ne, nz, ny, nx, ng, state.nc);
+                report_first_nan_4d("Step6_Hydros", "qr", chk_step, e, chk_ne, nz, ny, nx, ng, state.qr);
+                report_first_nan_4d("Step6_Hydros", "nr", chk_step, e, chk_ne, nz, ny, nx, ng, state.nr);
+                if (mcfg_.enable_p3_ice) {
+                    report_first_nan_4d("Step6_Hydros", "qi",  chk_step, e, chk_ne, nz, ny, nx, ng, state.qi);
+                    report_first_nan_4d("Step6_Hydros", "qir", chk_step, e, chk_ne, nz, ny, nx, ng, state.qir);
+                    report_first_nan_4d("Step6_Hydros", "bir", chk_step, e, chk_ne, nz, ny, nx, ng, state.bir);
+                    report_first_nan_4d("Step6_Hydros", "ni",  chk_step, e, chk_ne, nz, ny, nx, ng, state.ni);
+                    if (has_2cat) {
+                        report_first_nan_4d("Step6_Hydros", "qi2",  chk_step, e, chk_ne, nz, ny, nx, ng, state.qi2);
+                        report_first_nan_4d("Step6_Hydros", "qir2", chk_step, e, chk_ne, nz, ny, nx, ng, state.qir2);
+                        report_first_nan_4d("Step6_Hydros", "bir2", chk_step, e, chk_ne, nz, ny, nx, ng, state.bir2);
+                        report_first_nan_4d("Step6_Hydros", "ni2",  chk_step, e, chk_ne, nz, ny, nx, ng, state.ni2);
+                    }
+                }
+            }
         }
 
         // Sparse stream-compacted conservative flux-form EOS density repair (runs ONLY if need_repair != 0!)
@@ -12285,6 +12430,23 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                 state, rdry, rhs_, dphi_,
                 thp_b, phi_a, helm_.s_xkm1, helm_.s_tmp, helm_.s_gz,
                 wet_col_flags_, wet_col_queue_);
+            if (chk_nan) {
+                report_first_nan_4d("Step6_Repair", "rdry", chk_step, e, chk_ne, nz, ny, nx, 0, rdry);
+                if (has_moist) {
+                    report_first_nan_4d("Step6_Repair", "qv", chk_step, e, chk_ne, nz, ny, nx, ng, state.qv);
+                    report_first_nan_4d("Step6_Repair", "qc", chk_step, e, chk_ne, nz, ny, nx, ng, state.qc);
+                    report_first_nan_4d("Step6_Repair", "qr", chk_step, e, chk_ne, nz, ny, nx, ng, state.qr);
+                    if (mcfg_.enable_p3_ice) {
+                        report_first_nan_4d("Step6_Repair", "qi", chk_step, e, chk_ne, nz, ny, nx, ng, state.qi);
+                        if (has_2cat) {
+                            report_first_nan_4d("Step6_Repair", "qi2", chk_step, e, chk_ne, nz, ny, nx, ng, state.qi2);
+                        }
+                    }
+                }
+                if (mcfg_.enable_pbl_tke) {
+                    report_first_nan_4d("Step6_Repair", "tke", chk_step, e, chk_ne, nz, ny, nx, ng, state.tke);
+                }
+            }
         }
     }
     prof.ms_step6_ffsl += prof_lap_ms(prof_on, t_lap);
@@ -13397,29 +13559,50 @@ void Gale3DDycore::apply_davies_lbc(State& state, double dt) {
                 const Real thp_t = thp_tgt(k, gj, gi);
                 const Real pip_t = pip_tgt(k, gj, gi);
                 const Real qv_t  = has_moist ? qv_tgt(k, gj, gi) : r_qvb(k, gj, gi);
-                thp(e, k, gj, gi) += f_r * (thp_t - thp(e, k, gj, gi));
-                pip(e, k, gj, gi) += f_r * (pip_t - pip(e, k, gj, gi));
+                const bool hard_rim = (fac >= 1.0);
+                thp(e, k, gj, gi) = hard_rim ? thp_t : (thp(e, k, gj, gi) + f_r * (thp_t - thp(e, k, gj, gi)));
+                pip(e, k, gj, gi) = hard_rim ? pip_t : (pip(e, k, gj, gi) + f_r * (pip_t - pip(e, k, gj, gi)));
                 if (has_dphi_d) {
-                    dphi_d(e, k, j, i) *= (Real(1.0) - f_r);
+                    dphi_d(e, k, j, i) = hard_rim ? Real(0.0) : (dphi_d(e, k, j, i) * (Real(1.0) - f_r));
                 }
                 if (has_moist) {
-                    qv(e, k, gj, gi) += f_r * (qv_t - qv(e, k, gj, gi));
-                    // Gentle Davies-rim hydrometeor damping prevents open-boundary inflow trapping
-                    const Real keep_h = Real(1.0) - f_r;
-                    qc(e, k, gj, gi) *= keep_h;
-                    nc(e, k, gj, gi) *= keep_h;
-                    qr(e, k, gj, gi) *= keep_h;
-                    nr(e, k, gj, gi) *= keep_h;
-                    if (has_ice) {
-                        qi(e, k, gj, gi)  *= keep_h;
-                        qir(e, k, gj, gi) *= keep_h;
-                        bir(e, k, gj, gi) *= keep_h;
-                        ni(e, k, gj, gi)  *= keep_h;
-                        if (has_2cat) {
-                            qi2(e, k, gj, gi)  = StorageReal(static_cast<Real>(qi2(e, k, gj, gi)) * keep_h);
-                            qir2(e, k, gj, gi) = StorageReal(static_cast<Real>(qir2(e, k, gj, gi)) * keep_h);
-                            bir2(e, k, gj, gi) = StorageReal(static_cast<Real>(bir2(e, k, gj, gi)) * keep_h);
-                            ni2(e, k, gj, gi)  = StorageReal(static_cast<Real>(ni2(e, k, gj, gi)) * keep_h);
+                    qv(e, k, gj, gi) = hard_rim ? qv_t : (qv(e, k, gj, gi) + f_r * (qv_t - qv(e, k, gj, gi)));
+                    // Gentle Davies-rim hydrometeor damping prevents open-boundary inflow trapping;
+                    // direct zero overwrite on hard_rim avoids NaN * 0.0 == NaN.
+                    if (hard_rim) {
+                        qc(e, k, gj, gi) = Real(0.0);
+                        nc(e, k, gj, gi) = Real(0.0);
+                        qr(e, k, gj, gi) = Real(0.0);
+                        nr(e, k, gj, gi) = Real(0.0);
+                        if (has_ice) {
+                            qi(e, k, gj, gi)  = Real(0.0);
+                            qir(e, k, gj, gi) = Real(0.0);
+                            bir(e, k, gj, gi) = Real(0.0);
+                            ni(e, k, gj, gi)  = Real(0.0);
+                            if (has_2cat) {
+                                qi2(e, k, gj, gi)  = StorageReal(0.0f);
+                                qir2(e, k, gj, gi) = StorageReal(0.0f);
+                                bir2(e, k, gj, gi) = StorageReal(0.0f);
+                                ni2(e, k, gj, gi)  = StorageReal(0.0f);
+                            }
+                        }
+                    } else {
+                        const Real keep_h = Real(1.0) - f_r;
+                        qc(e, k, gj, gi) *= keep_h;
+                        nc(e, k, gj, gi) *= keep_h;
+                        qr(e, k, gj, gi) *= keep_h;
+                        nr(e, k, gj, gi) *= keep_h;
+                        if (has_ice) {
+                            qi(e, k, gj, gi)  *= keep_h;
+                            qir(e, k, gj, gi) *= keep_h;
+                            bir(e, k, gj, gi) *= keep_h;
+                            ni(e, k, gj, gi)  *= keep_h;
+                            if (has_2cat) {
+                                qi2(e, k, gj, gi)  = StorageReal(static_cast<Real>(qi2(e, k, gj, gi)) * keep_h);
+                                qir2(e, k, gj, gi) = StorageReal(static_cast<Real>(qir2(e, k, gj, gi)) * keep_h);
+                                bir2(e, k, gj, gi) = StorageReal(static_cast<Real>(bir2(e, k, gj, gi)) * keep_h);
+                                ni2(e, k, gj, gi)  = StorageReal(static_cast<Real>(ni2(e, k, gj, gi)) * keep_h);
+                            }
                         }
                     }
                 }
@@ -13427,25 +13610,29 @@ void Gale3DDycore::apply_davies_lbc(State& state, double dt) {
                     static_cast<double>(r_thb(k, gj, gi)) + static_cast<double>(thp_t),
                     static_cast<double>(r_pib(k, gj, gi)) + static_cast<double>(pip_t),
                     static_cast<double>(qv_t));
-                rdry(e, k, j, i) += fac * (rho_t - rdry(e, k, j, i));
+                rdry(e, k, j, i) = hard_rim ? rho_t : (rdry(e, k, j, i) + fac * (rho_t - rdry(e, k, j, i)));
 
                 // Symmetric face relaxation: outer faces (i=0, i=nx; j=0, j=ny) clamped to 1.0,
                 // while interior face i=nx-1 matches mirror face i=1 (and j=ny-1 matches j=1).
                 const Real fu_w = (use_dx && i == nx - 1 && !on_y_rim && nx > 1)
                                       ? static_cast<Real>(Kokkos::min(1.0, dt_inv_tau * dav(j, nx - 2)))
                                       : f_r;
-                u(e, k, gj, gi) += fu_w * (u_tgt(k, gj, gi) - u(e, k, gj, gi));
+                const Real u_tw = u_tgt(k, gj, gi);
+                u(e, k, gj, gi) = (fu_w >= Real(1.0)) ? u_tw : (u(e, k, gj, gi) + fu_w * (u_tw - u(e, k, gj, gi)));
                 if (i == nx - 1) {
                     const Real fu_e = (use_dx || on_y_rim) ? Real(1.0) : f_r;
-                    u(e, k, gj, gi + 1) += fu_e * (u_tgt(k, gj, gi + 1) - u(e, k, gj, gi + 1));
+                    const Real u_te = u_tgt(k, gj, gi + 1);
+                    u(e, k, gj, gi + 1) = (fu_e >= Real(1.0)) ? u_te : (u(e, k, gj, gi + 1) + fu_e * (u_te - u(e, k, gj, gi + 1)));
                 }
                 const Real fv_s = (use_dy && j == ny - 1 && !on_x_rim && ny > 1)
                                       ? static_cast<Real>(Kokkos::min(1.0, dt_inv_tau * dav(ny - 2, i)))
                                       : f_r;
-                v(e, k, gj, gi) += fv_s * (v_tgt(k, gj, gi) - v(e, k, gj, gi));
+                const Real v_ts = v_tgt(k, gj, gi);
+                v(e, k, gj, gi) = (fv_s >= Real(1.0)) ? v_ts : (v(e, k, gj, gi) + fv_s * (v_ts - v(e, k, gj, gi)));
                 if (j == ny - 1) {
                     const Real fv_n = (use_dy || on_x_rim) ? Real(1.0) : f_r;
-                    v(e, k, gj + 1, gi) += fv_n * (v_tgt(k, gj + 1, gi) - v(e, k, gj + 1, gi));
+                    const Real v_tn = v_tgt(k, gj + 1, gi);
+                    v(e, k, gj + 1, gi) = (fv_n >= Real(1.0)) ? v_tn : (v(e, k, gj + 1, gi) + fv_n * (v_tn - v(e, k, gj + 1, gi)));
                 }
                 // Full Davies rim kinematic-slip w relaxation (DYN-1 / X-1):
                 // relax w toward w_tgt + w_kin = w_tgt + m*(u_tgt*gx_w + v_tgt*gy_w) across the ENTIRE
@@ -13458,15 +13645,17 @@ void Gale3DDycore::apply_davies_lbc(State& state, double dt) {
                 if (k == 0) {
                     const Real gxw0 = g_gxw(0, gj, gi);
                     const Real gyw0 = has_y ? g_gyw(0, gj, gi) : Real(0.0);
+                    const Real f_w0 = (dist_rim <= 3)
+                                          ? Kokkos::max(f_r, Real(1.0) - Real(0.22) * static_cast<Real>(dist_rim))
+                                          : f_r;
                     if (gxw0 != Real(0.0) || gyw0 != Real(0.0)) {
                         const Real mc = g_msf(gj, gi);
                         const Real u0 = Real(0.5) * (u_tgt(0, gj, gi) + u_tgt(0, gj, gi + 1));
                         const Real v0 = has_y ? Real(0.5) * (v_tgt(0, gj, gi) + v_tgt(0, gj + 1, gi)) : Real(0.0);
-                        const Real f_w0 = (dist_rim <= 3)
-                                              ? Kokkos::max(f_r, Real(1.0) - Real(0.22) * static_cast<Real>(dist_rim))
-                                              : f_r;
                         const Real w_kin0 = mc * (u0 * gxw0 + v0 * gyw0);
-                        w(e, 0, gj, gi) += f_w0 * (w_kin0 - w(e, 0, gj, gi));
+                        w(e, 0, gj, gi) = (f_w0 >= Real(1.0)) ? w_kin0 : (w(e, 0, gj, gi) + f_w0 * (w_kin0 - w(e, 0, gj, gi)));
+                    } else if (f_w0 >= Real(1.0)) {
+                        w(e, 0, gj, gi) = Real(0.0);
                     }
                 } else {
                     const Real gxk = g_gxw(k, gj, gi);
@@ -13483,7 +13672,7 @@ void Gale3DDycore::apply_davies_lbc(State& state, double dt) {
                     const Real f_w = (dist_rim <= 3)
                                          ? Kokkos::max(f_r, Real(1.0) - Real(0.22) * static_cast<Real>(dist_rim))
                                          : f_r;
-                    w(e, k, gj, gi) += f_w * (w_ref - w(e, k, gj, gi));
+                    w(e, k, gj, gi) = (f_w >= Real(1.0)) ? w_ref : (w(e, k, gj, gi) + f_w * (w_ref - w(e, k, gj, gi)));
                 }
             });
     }
@@ -13950,19 +14139,41 @@ void Gale3DDycore::step_impl(State& state, double dt_override, bool force_diag) 
     // 1. Advance semi-implicit 3D non-hydrostatic dynamics + conservative FFSL per ensemble member
     const bool chk_nan = check_nan_enabled();
     const int chk_step = step_counter_ + 1;
+    const int chk_ne = grid_.cfg.n_ens;
     const int chk_nz = grid_.cfg.nz, chk_ny = grid_.cfg.ny, chk_nx = grid_.cfg.nx, chk_ng = grid_.cfg.ng;
+    const bool chk_2cat = mcfg_.enable_microphysics && mcfg_.enable_p3_ice &&
+                          mcfg_.enable_p3_2cat_ice && state.has_p3_2cat();
     auto chk_state_nan = [&](const char* phase) {
         if (!chk_nan) return;
-        report_first_nan_4d(phase, "u", chk_step, 0, chk_nz, chk_ny, chk_nx, chk_ng, state.u);
-        report_first_nan_4d(phase, "v", chk_step, 0, chk_nz, chk_ny, chk_nx, chk_ng, state.v);
-        report_first_nan_4d(phase, "w", chk_step, 0, chk_nz, chk_ny, chk_nx, chk_ng, state.w);
-        report_first_nan_4d(phase, "thp", chk_step, 0, chk_nz, chk_ny, chk_nx, chk_ng, state.theta_p);
-        report_first_nan_4d(phase, "pip", chk_step, 0, chk_nz, chk_ny, chk_nx, chk_ng, state.pi_p);
-        report_first_nan_4d(phase, "rdry", chk_step, 0, chk_nz, chk_ny, chk_nx, 0, rho_dry_);
-        if (mcfg_.enable_microphysics) {
-            report_first_nan_4d(phase, "qv", chk_step, 0, chk_nz, chk_ny, chk_nx, chk_ng, state.qv);
-            report_first_nan_4d(phase, "qr", chk_step, 0, chk_nz, chk_ny, chk_nx, chk_ng, state.qr);
-            report_first_nan_4d(phase, "qi", chk_step, 0, chk_nz, chk_ny, chk_nx, chk_ng, state.qi);
+        for (int e = 0; e < chk_ne; ++e) {
+            report_first_nan_4d(phase, "u", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx + 1, chk_ng, state.u);
+            report_first_nan_4d(phase, "v", chk_step, e, chk_ne, chk_nz, chk_ny + 1, chk_nx, chk_ng, state.v);
+            report_first_nan_4d(phase, "w", chk_step, e, chk_ne, chk_nz + 1, chk_ny, chk_nx, chk_ng, state.w);
+            report_first_nan_4d(phase, "thp", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.theta_p);
+            report_first_nan_4d(phase, "pip", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.pi_p);
+            report_first_nan_4d(phase, "rdry", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, 0, rho_dry_);
+            if (mcfg_.enable_pbl_tke) {
+                report_first_nan_4d(phase, "tke", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.tke);
+            }
+            if (mcfg_.enable_microphysics) {
+                report_first_nan_4d(phase, "qv", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.qv);
+                report_first_nan_4d(phase, "qc", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.qc);
+                report_first_nan_4d(phase, "nc", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.nc);
+                report_first_nan_4d(phase, "qr", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.qr);
+                report_first_nan_4d(phase, "nr", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.nr);
+                if (mcfg_.enable_p3_ice) {
+                    report_first_nan_4d(phase, "qi",  chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.qi);
+                    report_first_nan_4d(phase, "qir", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.qir);
+                    report_first_nan_4d(phase, "bir", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.bir);
+                    report_first_nan_4d(phase, "ni",  chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.ni);
+                    if (chk_2cat) {
+                        report_first_nan_4d(phase, "qi2",  chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.qi2);
+                        report_first_nan_4d(phase, "qir2", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.qir2);
+                        report_first_nan_4d(phase, "bir2", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.bir2);
+                        report_first_nan_4d(phase, "ni2",  chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.ni2);
+                    }
+                }
+            }
         }
     };
     // B1-TRAP-2: Compute variable-step AB2 weight ONCE before ensemble loop
@@ -14034,12 +14245,27 @@ void Gale3DDycore::step_impl(State& state, double dt_override, bool force_diag) 
     }
     if (mcfg_.enable_radiation) {
         step_qdeim_radiation(state, 0.0);
+        if (chk_nan) {
+            for (int e = 0; e < chk_ne; ++e) {
+                report_first_nan_4d("Radiation", "rad_dth_dt", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.rad_dth_dt);
+                report_first_nan_2d("Radiation", "sw_net", chk_step, e, chk_ne, chk_ny, chk_nx, chk_ng, state.sfc.sw_net);
+                report_first_nan_2d("Radiation", "lw_down", chk_step, e, chk_ne, chk_ny, chk_nx, chk_ng, state.sfc.lw_down);
+            }
+        }
     }
     prof.ms_rad += prof_lap_ms(prof_on, t_lap);
 
     //    (b) 100% full-2 km MOST surface fluxes & 4-layer soil / lake / snowpack
     if (mcfg_.enable_surface) {
         echo::surface::step_surface(grid_, ref_, mcfg_, state, dt);
+        if (chk_nan) {
+            for (int e = 0; e < chk_ne; ++e) {
+                report_first_nan_2d("Surface", "t_skin", chk_step, e, chk_ne, chk_ny, chk_nx, chk_ng, state.sfc.t_skin);
+                report_first_nan_2d("Surface", "hfx", chk_step, e, chk_ne, chk_ny, chk_nx, chk_ng, state.sfc.hfx);
+                report_first_nan_2d("Surface", "lhfx", chk_step, e, chk_ne, chk_ny, chk_nx, chk_ng, state.sfc.lhfx);
+                report_first_nan_4d("Surface", "t_soil", chk_step, e, chk_ne, SurfaceState::N_SOIL, chk_ny, chk_nx, chk_ng, state.sfc.t_soil);
+            }
+        }
     }
     prof.ms_surface += prof_lap_ms(prof_on, t_lap);
 
@@ -14051,14 +14277,48 @@ void Gale3DDycore::step_impl(State& state, double dt_override, bool force_diag) 
         echo::radiation::apply_radiation_tendency(grid_, mcfg_, state, dt);
         prof.ms_rad += prof_lap_ms(prof_on, t_lap);
     }
-    chk_state_nan("Surface_PBL");
+    if (chk_nan) {
+        for (int e = 0; e < chk_ne; ++e) {
+            report_first_nan_4d("PBL_TKE", "u", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx + 1, chk_ng, state.u);
+            report_first_nan_4d("PBL_TKE", "v", chk_step, e, chk_ne, chk_nz, chk_ny + 1, chk_nx, chk_ng, state.v);
+            report_first_nan_4d("PBL_TKE", "thp", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.theta_p);
+            if (mcfg_.enable_microphysics) {
+                report_first_nan_4d("PBL_TKE", "qv", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.qv);
+            }
+            if (mcfg_.enable_pbl_tke) {
+                report_first_nan_4d("PBL_TKE", "tke", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.tke);
+                report_first_nan_4d("PBL_TKE", "km", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.km);
+            }
+        }
+    }
 
     //    (e) Persistent-thread 32-col warp-coherent strip-compacted 2M P3 microphysics
     if (mcfg_.enable_microphysics) {
         step_wet_compacted_p3(state, dt);
+        if (chk_nan) {
+            for (int e = 0; e < chk_ne; ++e) {
+                report_first_nan_4d("P3", "thp", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.theta_p);
+                report_first_nan_4d("P3", "qv",  chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.qv);
+                report_first_nan_4d("P3", "qc",  chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.qc);
+                report_first_nan_4d("P3", "nc",  chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.nc);
+                report_first_nan_4d("P3", "qr",  chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.qr);
+                report_first_nan_4d("P3", "nr",  chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.nr);
+                if (mcfg_.enable_p3_ice) {
+                    report_first_nan_4d("P3", "qi",  chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.qi);
+                    report_first_nan_4d("P3", "qir", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.qir);
+                    report_first_nan_4d("P3", "bir", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.bir);
+                    report_first_nan_4d("P3", "ni",  chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.ni);
+                    if (chk_2cat) {
+                        report_first_nan_4d("P3", "qi2",  chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.qi2);
+                        report_first_nan_4d("P3", "qir2", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.qir2);
+                        report_first_nan_4d("P3", "bir2", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.bir2);
+                        report_first_nan_4d("P3", "ni2",  chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, chk_ng, state.ni2);
+                    }
+                }
+            }
+        }
     }
     prof.ms_p3 += prof_lap_ms(prof_on, t_lap);
-    chk_state_nan("Rad_P3");
 
     //    (f) Ensemble Stochastic Physics (SPPT tendency perturbations + SKEB kinetic energy backscatter)
     if (use_sppt) {
@@ -14067,13 +14327,20 @@ void Gale3DDycore::step_impl(State& state, double dt_override, bool force_diag) 
     if (use_skeb) {
         stoch_->apply_skeb(grid_, mcfg_, state, dt);
     }
+    if (chk_nan && (use_sppt || use_skeb)) {
+        chk_state_nan("Stochastic");
+    }
 
     //    (g) Diabatic Exner pressure expansion: d(pi') = (Rd/cv) * ((pi_bar + pi') / theta_v) * d(theta_v)
     if (has_diabatic) {
         apply_diabatic_exner_coupling(state);
     }
     prof.ms_diab_stoch += prof_lap_ms(prof_on, t_lap);
-    chk_state_nan("Diab_Exner");
+    if (chk_nan && has_diabatic && dphi_diab_.size() > 0) {
+        for (int e = 0; e < chk_ne; ++e) {
+            report_first_nan_4d("Diab_Exner", "dphi_diab", chk_step, e, chk_ne, chk_nz, chk_ny, chk_nx, 0, dphi_diab_);
+        }
+    }
 
     // 4. Operational Davies lateral boundary relaxation & optional large-scale spectral nudging
     apply_davies_lbc(state, dt);
@@ -14090,6 +14357,9 @@ void Gale3DDycore::step_impl(State& state, double dt_override, bool force_diag) 
     const int nudge_stride = std::max(1, std::min(10, static_cast<int>(std::llround(300.0 / std::max(1.0, dt)))));
     if (nudge_stride == 1 || (step_counter_ % nudge_stride == 0)) {
         apply_spectral_nudging(state, dt * static_cast<double>(nudge_stride));
+        if (chk_nan && mcfg_.enable_spectral_nudging) {
+            chk_state_nan("Spectral_Nudging");
+        }
     }
     prof.ms_nudge += prof_lap_ms(prof_on, t_lap);
 
