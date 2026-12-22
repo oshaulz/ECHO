@@ -3764,7 +3764,10 @@ void stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
     const int ntx = (nx + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
     const int nty = (ny + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
     const int n_teams = nz * nty * ntx;
-    // 1. Stage s_u -> u_a + fused race-free save_ab2_prev_u (32x35 odd-padded SRAM tile, zero host sync!)
+    // Fuse save_ab2_prev_uv into stage_s2_{u,v}_cfl_sram ONLY when !use_ab2 (zero read of u/v_prev_post -> race-free!).
+    // When use_ab2 is active, run save_ab2_prev_uv as a separate kernel after staging so neighbor tiles never race.
+    const bool fuse_save = do_save && !use_ab2;
+    // 1. Stage s_u -> u_a (+ fused save_ab2_prev_u when !use_ab2; 32x35 odd-padded SRAM tile, zero host sync!)
     {
         const size_t shmem_u = FfslScratchF2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_TILE + 3);
         Kokkos::parallel_for(
@@ -3820,7 +3823,7 @@ void stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
                             lv = 1;
                             col_flags(j * nx + i) = static_cast<uint8_t>(1u);
                         }
-                        if (do_save) {
+                        if (fuse_save) {
                             const int gj = ng + j, gi = ng + i;
                             u_prev_post(e, k, j, i) = StorageReal(s_u(e, k, gj, gi));
                             if (per_x && i == 0) {
@@ -3846,7 +3849,7 @@ void stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
                 });
             });
     }
-    // 2. Stage s_v -> v_a + fused race-free save_ab2_prev_v (33x33 SRAM tile, zero host sync!)
+    // 2. Stage s_v -> v_a (+ fused save_ab2_prev_v when !use_ab2; 33x33 SRAM tile, zero host sync!)
     {
         const size_t shmem_v = FfslScratchF2D::shmem_size(FFSL_TRANS_TILE + 1, FFSL_TRANS_PAD);
         Kokkos::parallel_for(
@@ -3902,7 +3905,7 @@ void stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
                             lv = 1;
                             col_flags(j * nx + i) = static_cast<uint8_t>(1u);
                         }
-                        if (do_save) {
+                        if (fuse_save) {
                             const int gj = ng + j, gi = ng + i;
                             v_prev_post(e, k, j, i) = StorageReal(s_v(e, k, gj, gi));
                             if (per_y && j == 0) {
@@ -3926,6 +3929,18 @@ void stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
                         }
                     }
                 });
+            });
+    }
+    if (do_save && use_ab2) {
+        Kokkos::parallel_for(
+            "gale3d.save_ab2_prev_uv",
+            make_policy_3d({0, 0, 0}, {nz, ny, nx}),
+            KOKKOS_LAMBDA(int k, int j, int i) {
+                const int gj = ng + j, gi = ng + i;
+                u_prev_post(e, k, j, i) = StorageReal(s_u(e, k, gj, gi));
+                if (i == nx - 1) u_prev_post(e, k, j, nx) = StorageReal(s_u(e, k, gj, ng + nx));
+                v_prev_post(e, k, j, i) = StorageReal(s_v(e, k, gj, gi));
+                if (j == ny - 1) v_prev_post(e, k, ny, i) = StorageReal(s_v(e, k, ng + ny, gi));
             });
     }
 #else
@@ -4789,14 +4804,12 @@ void advect_2a_thp_phi_fused_dev(int e, int ny, int nx, int nz,
         using FfslScratchD3D = Kokkos::View<double***, Kokkos::LayoutRight, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
         const int ntx = (nx + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
         const int nty = (ny + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
-        const size_t shmem_2az1 = FfslScratchD3D::shmem_size(4, FFSL_TRANS_TILE, FFSL_TRANS_PAD);
-#else
-        const size_t shmem_2az1 = 0u;
-#endif
+        const size_t shmem_2az1_req = FfslScratchD3D::shmem_size(4, FFSL_TRANS_TILE, FFSL_TRANS_PAD);
+        const size_t shmem_2az1_max = static_cast<size_t>(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
+        const bool use_sram_2az1 = (shmem_2az1_req + 768u <= shmem_2az1_max);
         Kokkos::parallel_for(
             "gale3d.ffsl_2a_z1_sram",
-            make_gale_trans_team_policy(nty * ntx, shmem_2az1),
+            make_gale_trans_team_policy(nty * ntx, use_sram_2az1 ? shmem_2az1_req : 0u),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                 constexpr int T = FFSL_TRANS_TILE;
                 const int tx = team.league_rank() % ntx;
@@ -4804,7 +4817,7 @@ void advect_2a_thp_phi_fused_dev(int e, int ny, int nx, int nz,
                 const int j0 = ty * T;
                 const int i0 = tx * T;
 
-                if (team.team_size() == 256) {
+                if (use_sram_2az1 && team.team_size() == 256) {
                     FfslScratchD3D s_r(team.team_scratch(0), 4, T, FFSL_TRANS_PAD);
                     const int tid0    = team.team_rank();
                     const int lj_g    = tid0 & 31;
@@ -10710,8 +10723,15 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
             (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess) &&
             (cap_st != cudaStreamCaptureStatusNone);
         if (stream != nullptr && !already_capturing) {
-            const int slot_idx = xy_first ? 1 : 0;
-            auto& sl = dyn_graph_cache_->slots[slot_idx];
+            const size_t slot_idx = static_cast<size_t>(e) * 2u + (xy_first ? 1u : 0u);
+            const size_t need_slots = static_cast<size_t>(std::max(grid_.cfg.n_ens, e + 1)) * 2u;
+            if (dyn_graph_cache_->slots.size() < need_slots) {
+                dyn_graph_cache_->slots.resize(need_slots);
+            }
+            if (!dyn_graph_cache_->slots[slot_idx]) {
+                dyn_graph_cache_->slots[slot_idx] = std::make_unique<DynCudaGraphCache::Slot>();
+            }
+            auto& sl = *dyn_graph_cache_->slots[slot_idx];
             const bool has_diab = mcfg_.enable_surface || mcfg_.enable_pbl_tke ||
                                   mcfg_.enable_radiation || mcfg_.enable_microphysics;
             const bool use_diab = has_diab && dphi_diab_pending_ && (dphi_diab_.size() > 0);
@@ -10719,6 +10739,7 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
             const bool has_2cat = mcfg_.enable_microphysics && mcfg_.enable_p3_ice &&
                                   mcfg_.enable_p3_2cat_ice && state.has_p3_2cat();
             const bool hwarm    = helm_.helm_warm_ready();
+            const bool lbc_act  = state.lbc.active;
             const void* p_u     = static_cast<const void*>(state.u.data());
             const void* p_v     = static_cast<const void*>(state.v.data());
             const void* p_w     = static_cast<const void*>(state.w.data());
@@ -10731,16 +10752,19 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
             const void* p_qi2   = static_cast<const void*>(state.qi2.data());
             const void* p_rdry  = static_cast<const void*>(rho_dry_.data());
             const void* p_diab  = static_cast<const void*>(dphi_diab_.data());
+            const void* p_lbc_u = static_cast<const void*>(state.lbc.u_tgt.data());
+            const void* p_lbc_v = static_cast<const void*>(state.lbc.v_tgt.data());
 
             const bool match = sl.captured &&
                                sl.e == e && sl.dt == dt && sl.ab2_gamma == ab2_gamma &&
                                sl.use_diab == use_diab && sl.use_qcm == use_qcm &&
                                sl.has_2cat == has_2cat && sl.ab2_on == ab2_enabled_ &&
-                               sl.helm_warm == hwarm &&
+                               sl.helm_warm == hwarm && sl.lbc_active == lbc_act &&
                                sl.p_u == p_u && sl.p_v == p_v && sl.p_w == p_w &&
                                sl.p_thp == p_thp && sl.p_pip == p_pip && sl.p_qv == p_qv &&
                                sl.p_tke == p_tke && sl.p_qc == p_qc && sl.p_qi == p_qi &&
-                               sl.p_qi2 == p_qi2 && sl.p_rdry == p_rdry && sl.p_diab == p_diab;
+                               sl.p_qi2 == p_qi2 && sl.p_rdry == p_rdry && sl.p_diab == p_diab &&
+                               sl.p_lbc_u == p_lbc_u && sl.p_lbc_v == p_lbc_v;
             bool launched = false;
             if (match) {
                 if (cudaGraphLaunch(sl.exec, stream) == cudaSuccess) {
@@ -10751,7 +10775,7 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                     dyn_graph_cache_->disabled = true;
                 }
             } else if (!sl.warmed_up) {
-                // Warm up Kokkos TeamPolicy attributes & scratch pools for this xy_first parity before capture
+                // Warm up Kokkos TeamPolicy attributes & scratch pools for this (e, xy_first) parity before capture
                 step_member_dynamics_body(state, e, dt, false, ab2_gamma, /*defer_eos_repair=*/false);
                 sl.warmed_up = true;
                 return;
@@ -10771,11 +10795,12 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
                             sl.e = e; sl.dt = dt; sl.ab2_gamma = ab2_gamma;
                             sl.use_diab = use_diab; sl.use_qcm = use_qcm;
                             sl.has_2cat = has_2cat; sl.ab2_on = ab2_enabled_;
-                            sl.helm_warm = hwarm;
+                            sl.helm_warm = hwarm; sl.lbc_active = lbc_act;
                             sl.p_u = p_u; sl.p_v = p_v; sl.p_w = p_w;
                             sl.p_thp = p_thp; sl.p_pip = p_pip; sl.p_qv = p_qv;
                             sl.p_tke = p_tke; sl.p_qc = p_qc; sl.p_qi = p_qi;
                             sl.p_qi2 = p_qi2; sl.p_rdry = p_rdry; sl.p_diab = p_diab;
+                            sl.p_lbc_u = p_lbc_u; sl.p_lbc_v = p_lbc_v;
                             sl.captured = true;
                             if (cudaGraphLaunch(sl.exec, stream) == cudaSuccess) {
                                 launched = true;
@@ -11251,18 +11276,16 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
         {
             const int ntx = (nx + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
             const int nty = (ny + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
-            const size_t shmem_2a =
+            const size_t shmem_2a_req =
                 3u * FfslScratchF2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_PAD) +
                 (use_dphi_diab_s2 ? FfslScratchF2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_PAD) : 0u) +
                 FfslScratchF2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_PAD + 2) +
                 FfslScratchF2D::shmem_size(FFSL_TRANS_TILE + 1, FFSL_TRANS_PAD);
-#else
-            const size_t shmem_2a = 0u;
-#endif
+            const size_t shmem_2a_max = static_cast<size_t>(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
+            const bool use_sram_2a = (shmem_2a_req + 768u <= shmem_2a_max);
             Kokkos::parallel_for(
                 "gale3d.step2a_prep_sisl_sram",
-                make_gale_trans_team_policy(nty * ntx, shmem_2a),
+                make_gale_trans_team_policy(nty * ntx, use_sram_2a ? shmem_2a_req : 0u),
                 KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                     constexpr int T = FFSL_TRANS_TILE;
                     const int tx   = team.league_rank() % ntx;
@@ -11272,7 +11295,7 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                     const int jcnt = Kokkos::min(int(T), ny - j0);
                     const int icnt = Kokkos::min(int(T), nx - i0);
 
-                    if (team.team_size() == 256) {
+                    if (use_sram_2a && team.team_size() == 256) {
                         FfslScratchF2D s_w_hi(team.team_scratch(0), T, FFSL_TRANS_PAD);
                         FfslScratchF2D s_thp_t(team.team_scratch(0), T, FFSL_TRANS_PAD);
                         FfslScratchF2D s_pip_t(team.team_scratch(0), T, FFSL_TRANS_PAD);
@@ -11863,16 +11886,14 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                     using FfslScratchF3D = Kokkos::View<float***, Kokkos::LayoutRight, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
                     const int ntx = (n_u + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
                     const int nty = (ny + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
-                    const size_t shmem_2b =
+                    const size_t shmem_2b_req =
                         FfslScratchF3D::shmem_size(5, FFSL_TRANS_TILE, FFSL_TRANS_PAD) +
                         FfslScratchF3D::shmem_size(6, FFSL_TRANS_TILE, FFSL_TRANS_PAD);
-#else
-                    const size_t shmem_2b = 0u;
-#endif
+                    const size_t shmem_2b_max = static_cast<size_t>(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
+                    const bool use_sram_2b = (shmem_2b_req + 768u <= shmem_2b_max);
                     Kokkos::parallel_for(
                         "gale3d.ffsl_2b_setup_z1_sram",
-                        make_gale_trans_team_policy(nty * ntx, shmem_2b),
+                        make_gale_trans_team_policy(nty * ntx, use_sram_2b ? shmem_2b_req : 0u),
                         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                             constexpr int T = FFSL_TRANS_TILE;
                             const int tx   = team.league_rank() % ntx;
@@ -11923,7 +11944,7 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                                           beta * dt * (cor_u - m_e * thv_f * dphi_dx));
                             };
 
-                            if (team.team_size() == 256) {
+                            if (use_sram_2b && team.team_size() == 256) {
                                 FfslScratchF3D s_r(team.team_scratch(0), 5, T, FFSL_TRANS_PAD);
                                 FfslScratchF3D s_q(team.team_scratch(0), 6, T, FFSL_TRANS_PAD);
                                 const int tid0    = team.team_rank();
@@ -12178,16 +12199,14 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                     using FfslScratchF3D = Kokkos::View<float***, Kokkos::LayoutRight, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
                     const int ntx = (nx + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
                     const int nty = (n_v + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
-                    const size_t shmem_2c =
+                    const size_t shmem_2c_req =
                         FfslScratchF3D::shmem_size(5, FFSL_TRANS_TILE, FFSL_TRANS_PAD) +
                         FfslScratchF3D::shmem_size(6, FFSL_TRANS_TILE, FFSL_TRANS_PAD);
-#else
-                    const size_t shmem_2c = 0u;
-#endif
+                    const size_t shmem_2c_max = static_cast<size_t>(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
+                    const bool use_sram_2c = (shmem_2c_req + 768u <= shmem_2c_max);
                     Kokkos::parallel_for(
                         "gale3d.ffsl_2c_setup_z1_sram",
-                        make_gale_trans_team_policy(nty * ntx, shmem_2c),
+                        make_gale_trans_team_policy(nty * ntx, use_sram_2c ? shmem_2c_req : 0u),
                         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                             constexpr int T = FFSL_TRANS_TILE;
                             const int tx   = team.league_rank() % ntx;
@@ -12238,7 +12257,7 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                                           beta * dt * (cor_v - m_n * thv_f * dphi_dy));
                             };
 
-                            if (team.team_size() == 256) {
+                            if (use_sram_2c && team.team_size() == 256) {
                                 FfslScratchF3D s_r(team.team_scratch(0), 5, T, FFSL_TRANS_PAD);
                                 FfslScratchF3D s_q(team.team_scratch(0), 6, T, FFSL_TRANS_PAD);
                                 const int tid0    = team.team_rank();
@@ -12493,16 +12512,14 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                     using FfslScratchF3D = Kokkos::View<float***, Kokkos::LayoutRight, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
                     const int ntx = (nx + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
                     const int nty = (ny + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
-                    const size_t shmem_2d =
+                    const size_t shmem_2d_req =
                         FfslScratchF3D::shmem_size(5, FFSL_TRANS_TILE, FFSL_TRANS_PAD) +
                         FfslScratchF3D::shmem_size(6, FFSL_TRANS_TILE, FFSL_TRANS_PAD);
-#else
-                    const size_t shmem_2d = 0u;
-#endif
+                    const size_t shmem_2d_max = static_cast<size_t>(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
+                    const bool use_sram_2d = (shmem_2d_req + 768u <= shmem_2d_max);
                     Kokkos::parallel_for(
                         "gale3d.ffsl_2d_setup_z1_sram",
-                        make_gale_trans_team_policy(nty * ntx, shmem_2d),
+                        make_gale_trans_team_policy(nty * ntx, use_sram_2d ? shmem_2d_req : 0u),
                         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                             constexpr int T = FFSL_TRANS_TILE;
                             const int tx   = team.league_rank() % ntx;
@@ -12545,7 +12562,7 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                 return static_cast<float>(wn_k + beta * dt * (-thvm * dphi_dz + phys::g * (thvpn_m / thvm - qcond) - rw * wn_k));
                             };
 
-                            if (team.team_size() == 256) {
+                            if (use_sram_2d && team.team_size() == 256) {
                                 FfslScratchF3D s_r(team.team_scratch(0), 5, T, FFSL_TRANS_PAD);
                                 FfslScratchF3D s_q(team.team_scratch(0), 6, T, FFSL_TRANS_PAD);
                                 const int tid0    = team.team_rank();
@@ -15552,13 +15569,13 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
         const int rad_ts = echo::radiation::rad_smem_recommended_team_size(nz);
         if (rad_ts > 0) {
             const int n_teams = static_cast<int>((n_total_rad + rad_ts - 1) / rad_ts);
+            const size_t rad_smem_bytes = echo::radiation::rad_smem_team_bytes(nz, rad_ts);
             auto rad_policy = echo::radiation::make_rad_smem_team_policy(n_teams, nz, rad_ts);
             Kokkos::parallel_for(
                 "gale3d.rad_full_cols_smem",
                 rad_policy,
                 KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
-                    Real* smem_ptr = static_cast<Real*>(team.team_scratch(0).get_shmem(
-                        echo::radiation::rad_smem_team_bytes(nz, rad_ts)));
+                    Real* smem_ptr = static_cast<Real*>(team.team_scratch(0).get_shmem(rad_smem_bytes));
                     const int tid = team.team_rank();
                     const int tsz = team.team_size();
                     const int64_t base = static_cast<int64_t>(team.league_rank()) * static_cast<int64_t>(rad_ts);
@@ -15778,13 +15795,13 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
             if (rad_ts > 0) {
                 const int n_qteams = (n_qsamp + rad_ts - 1) / rad_ts;
+                const size_t qrad_smem_bytes = echo::radiation::rad_smem_team_bytes(nz, rad_ts);
                 auto qrad_policy = echo::radiation::make_rad_smem_team_policy(n_qteams, nz, rad_ts);
                 Kokkos::parallel_for(
                     "gale3d.rad_qdeim_samples_smem",
                     qrad_policy,
                     KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
-                        Real* smem_ptr = static_cast<Real*>(team.team_scratch(0).get_shmem(
-                            echo::radiation::rad_smem_team_bytes(nz, rad_ts)));
+                        Real* smem_ptr = static_cast<Real*>(team.team_scratch(0).get_shmem(qrad_smem_bytes));
                         const int tid = team.team_rank();
                         const int tsz = team.team_size();
                         const int base = team.league_rank() * rad_ts;

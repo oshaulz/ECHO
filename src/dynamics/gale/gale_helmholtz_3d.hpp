@@ -294,7 +294,7 @@ struct Multigrid2DSolver {
             }
         } else {
             if (zero_init_first) {
-                Kokkos::deep_copy(u, ValT(0.0f));
+                Kokkos::deep_copy(ExecSpace(), u, ValT(0.0f));
             }
             // General conflict-free 3x3 coloring for odd periodic dimensions
             for (int sw = 0; sw < n_sweeps; ++sw) {

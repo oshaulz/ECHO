@@ -226,6 +226,7 @@ private:
             bool            has_2cat     = false;
             bool            ab2_on       = false;
             bool            helm_warm    = false;
+            bool            lbc_active   = false;
             const void*     p_u          = nullptr;
             const void*     p_v          = nullptr;
             const void*     p_w          = nullptr;
@@ -238,6 +239,8 @@ private:
             const void*     p_qi2        = nullptr;
             const void*     p_rdry       = nullptr;
             const void*     p_diab       = nullptr;
+            const void*     p_lbc_u      = nullptr;
+            const void*     p_lbc_v      = nullptr;
             void reset() {
                 if (exec)  { cudaGraphExecDestroy(exec); exec = nullptr; }
                 if (graph) { cudaGraphDestroy(graph);    graph = nullptr; }
@@ -245,11 +248,12 @@ private:
             }
             ~Slot() { reset(); }
         };
-        Slot slots[2];
+        std::vector<std::unique_ptr<Slot>> slots;
         bool disabled = false;
         void reset() {
-            slots[0].reset();
-            slots[1].reset();
+            for (auto& sp : slots) {
+                if (sp) sp->reset();
+            }
         }
 #else
         void reset() {}
