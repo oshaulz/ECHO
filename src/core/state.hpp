@@ -44,6 +44,19 @@ struct State {
     View4D<StorageReal> bir2;  // Cat-2 rime ice volume mixing ratio [m^3 kg^-1]
     View4D<StorageReal> ni2;   // Cat-2 total ice number concentration [kg^-1]
 
+    // Optional W3.3A 3-moment P3 6th-moment ice reflectivity mixing ratio (Milbrandt et al. 2021, JAS):
+    // Exact SI units [m^6 kg^-1]: Z_i = (1 / rho_air) * integral_0^inf D^6 N(D) dD (spans ~1e-29..1e-5 m^6 kg^-1,
+    // comfortably inside echo::BFloat16's 1e-38..3.4e38 exponent range). 0 B VRAM unless allocate_p3_3mom() called.
+    View4D<StorageReal> zi1;   // Cat-1 6th-moment ice reflectivity mixing ratio [m^6 kg^-1]
+    View4D<StorageReal> zi2;   // Cat-2 6th-moment ice reflectivity mixing ratio [m^6 kg^-1] (allocated only with 2-cat)
+
+    // Optional W3.3B 1-tracer wildfire smoke mass mixing ratio [kg kg^-1]; 0 B VRAM unless allocate_smoke() called
+    View4D<StorageReal> q_smoke;
+
+    // Optional lazy 2D cumulative smoke deposition diagnostics [kg m^-2]; 0 B VRAM unless allocate_smoke_dep() called
+    View3D<SolverReal> smoke_wet_dep;  // Cumulative wet-scavenged wildfire smoke [kg m^-2] (FP64-capable for 96 h exactness)
+    View3D<SolverReal> smoke_dry_dep;  // Cumulative dry-deposited wildfire smoke [kg m^-2]
+
     // Subgrid turbulence & diagnostic eddy viscosity (kh computed inline from km / local PBL column)
     View4D<Real> tke;             // Subgrid TKE [m^2 s^-2] (always FP32)
     View4D<StorageReal> km;       // Diagnostic eddy viscosity [m^2 s^-1] (BF16-capable)
@@ -109,22 +122,72 @@ struct State {
         if (mcfg.enable_microphysics && mcfg.enable_p3_2cat_ice) {
             enable_p3_2cat_storage();
         }
+        if (mcfg.enable_microphysics && mcfg.enable_p3_ice && mcfg.enable_p3_3mom_ice) {
+            allocate_p3_3mom();
+        }
+        if (mcfg.enable_smoke_tracer) {
+            allocate_smoke();
+        }
     }
 
     // Idempotent lazy allocation of Stage-B 2nd P3 ice category (0 B VRAM when never called)
     void enable_p3_2cat_storage() {
-        if (qi2.size() > 0 || n_ens <= 0 || nz <= 0 || ny_tot <= 0 || nx_tot <= 0) return;
-        qi2  = View4D<StorageReal>("state.qi2", n_ens, nz, ny_tot, nx_tot);
-        qir2 = View4D<StorageReal>("state.qir2", n_ens, nz, ny_tot, nx_tot);
-        bir2 = View4D<StorageReal>("state.bir2", n_ens, nz, ny_tot, nx_tot);
-        ni2  = View4D<StorageReal>("state.ni2", n_ens, nz, ny_tot, nx_tot);
-        Kokkos::deep_copy(qi2, StorageReal(0.0f));
-        Kokkos::deep_copy(qir2, StorageReal(0.0f));
-        Kokkos::deep_copy(bir2, StorageReal(0.0f));
-        Kokkos::deep_copy(ni2, StorageReal(0.0f));
+        if (n_ens <= 0 || nz <= 0 || ny_tot <= 0 || nx_tot <= 0) return;
+        if (qi2.size() == 0) {
+            qi2  = View4D<StorageReal>("state.qi2", n_ens, nz, ny_tot, nx_tot);
+            qir2 = View4D<StorageReal>("state.qir2", n_ens, nz, ny_tot, nx_tot);
+            bir2 = View4D<StorageReal>("state.bir2", n_ens, nz, ny_tot, nx_tot);
+            ni2  = View4D<StorageReal>("state.ni2", n_ens, nz, ny_tot, nx_tot);
+            Kokkos::deep_copy(qi2, StorageReal(0.0f));
+            Kokkos::deep_copy(qir2, StorageReal(0.0f));
+            Kokkos::deep_copy(bir2, StorageReal(0.0f));
+            Kokkos::deep_copy(ni2, StorageReal(0.0f));
+        }
+        if (has_p3_3mom() && zi2.size() == 0) {
+            zi2 = View4D<StorageReal>("state.zi2", n_ens, nz, ny_tot, nx_tot);
+            Kokkos::deep_copy(zi2, StorageReal(0.0f));
+        }
     }
 
     bool has_p3_2cat() const { return qi2.size() > 0; }
+
+    // Idempotent lazy allocation of W3.3A 3-moment P3 6th-moment ice reflectivity zi1 (and zi2 if 2-cat active).
+    // 0 B VRAM when never called; +1 StorageReal/cell (1-cat) or +2 StorageReal/cell (2-cat).
+    void allocate_p3_3mom() {
+        if (n_ens <= 0 || nz <= 0 || ny_tot <= 0 || nx_tot <= 0) return;
+        if (zi1.size() == 0) {
+            zi1 = View4D<StorageReal>("state.zi1", n_ens, nz, ny_tot, nx_tot);
+            Kokkos::deep_copy(zi1, StorageReal(0.0f));
+        }
+        if (has_p3_2cat() && zi2.size() == 0) {
+            zi2 = View4D<StorageReal>("state.zi2", n_ens, nz, ny_tot, nx_tot);
+            Kokkos::deep_copy(zi2, StorageReal(0.0f));
+        }
+    }
+
+    bool has_p3_3mom() const { return zi1.size() > 0; }
+    bool has_p3_3mom_cat2() const { return zi2.size() > 0; }
+
+    // Idempotent lazy allocation of W3.3B 1-tracer wildfire smoke mass mixing ratio q_smoke [kg kg^-1].
+    // 0 B VRAM when never called; +1 StorageReal/cell (+2 B/cell in BF16, +4 B/cell in FP32).
+    void allocate_smoke() {
+        if (q_smoke.size() > 0 || n_ens <= 0 || nz <= 0 || ny_tot <= 0 || nx_tot <= 0) return;
+        q_smoke = View4D<StorageReal>("state.q_smoke", n_ens, nz, ny_tot, nx_tot);
+        Kokkos::deep_copy(q_smoke, StorageReal(0.0f));
+    }
+
+    bool has_smoke() const { return q_smoke.size() > 0; }
+
+    // Optional lazy allocation of 2D cumulative smoke wet/dry deposition diagnostics [kg m^-2] (0 B when unused)
+    void allocate_smoke_dep() {
+        if (smoke_wet_dep.size() > 0 || n_ens <= 0 || ny_tot <= 0 || nx_tot <= 0) return;
+        smoke_wet_dep = View3D<SolverReal>("state.smoke_wet_dep", n_ens, ny_tot, nx_tot);
+        smoke_dry_dep = View3D<SolverReal>("state.smoke_dry_dep", n_ens, ny_tot, nx_tot);
+        Kokkos::deep_copy(smoke_wet_dep, SolverReal(0.0));
+        Kokkos::deep_copy(smoke_dry_dep, SolverReal(0.0));
+    }
+
+    bool has_smoke_dep() const { return smoke_wet_dep.size() > 0; }
 
     void zero() {
         sim_time_s = 0.0;
@@ -147,6 +210,17 @@ struct State {
             Kokkos::deep_copy(qir2, StorageReal(0.0f));
             Kokkos::deep_copy(bir2, StorageReal(0.0f));
             Kokkos::deep_copy(ni2, StorageReal(0.0f));
+        }
+        if (has_p3_3mom()) {
+            Kokkos::deep_copy(zi1, StorageReal(0.0f));
+            if (zi2.size() > 0) Kokkos::deep_copy(zi2, StorageReal(0.0f));
+        }
+        if (has_smoke()) {
+            Kokkos::deep_copy(q_smoke, StorageReal(0.0f));
+        }
+        if (has_smoke_dep()) {
+            Kokkos::deep_copy(smoke_wet_dep, SolverReal(0.0));
+            Kokkos::deep_copy(smoke_dry_dep, SolverReal(0.0));
         }
         Kokkos::deep_copy(tke, Real(0.05));
         Kokkos::deep_copy(km, StorageReal(0.0f));
@@ -180,8 +254,15 @@ struct State {
         if (has_p3_2cat()) {
             total += (qi2.size() + qir2.size() + bir2.size() + ni2.size()) * sizeof(StorageReal);
         }
-        // Surface precip accumulators, P3 worklist, and lazy OGWD slab
+        if (has_p3_3mom()) {
+            total += (zi1.size() + zi2.size()) * sizeof(StorageReal);
+        }
+        if (has_smoke()) {
+            total += q_smoke.size() * sizeof(StorageReal);
+        }
+        // Surface precip accumulators, optional smoke dep accumulators, P3 worklist, and lazy OGWD slab
         total += (precip_rain.size() + precip_ice.size() + ogwd_u_slab.size()) * sizeof(Real);
+        total += (smoke_wet_dep.size() + smoke_dry_dep.size()) * sizeof(SolverReal);
         total += p3_active_flags.size() * sizeof(int);
         total += p3_active_cols.size() * sizeof(int64_t);
         return total;

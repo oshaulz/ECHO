@@ -45,6 +45,95 @@ struct IceProps {
     Real vt_num;   // Number-weighted terminal fall speed [m s^-1]
 };
 
+// W3.3A: 3-Moment P3 ice bulk properties derived from (qi, qir, bir, ni, zi)
+// (Milbrandt et al. 2021, JAS): dynamic Gamma shape parameter mu_i in [0, 12]
+// and exact analytical moment-weighted fall speeds vt_z >= vt_mass >= vt_num.
+struct IceProps3M {
+    IceProps base; // fr, rho_r, rho_eff, d_mean, vt_mass, vt_num (dynamic mu_i!)
+    Real mu_i;     // Diagnosed Gamma PSD shape parameter in [0, 12]
+    Real vt_z;     // 6th-moment (reflectivity-weighted) terminal fall speed [m s^-1]
+    Real G_mu;     // Dimensionless moment ratio G(mu_i) = M6*M0/M3^2 in [G(12), 20]
+};
+
+// Exact Gamma PSD 6th-moment dispersion ratio G(mu) = (mu+6)(mu+5)(mu+4) / ((mu+3)(mu+2)(mu+1))
+// Strictly monotonically decreasing from G(0) = 20.0 (exponential) to G(12) = 4896/2730 (~1.7934).
+ECHO_INLINE Real p3_gamma_G(Real mu) {
+    Real m = Kokkos::max(Real(0.0), Kokkos::min(Real(12.0), mu));
+    return ((m + Real(6.0)) * (m + Real(5.0)) * (m + Real(4.0))) /
+           ((m + Real(3.0)) * (m + Real(2.0)) * (m + Real(1.0)));
+}
+
+// Device-inline exact inversion of G(mu_i) = G_obs for mu_i in [0, 12] via safeguarded
+// Newton-bisection on P(mu) = (mu+6)(mu+5)(mu+4) - G_obs*(mu+3)(mu+2)(mu+1) = 0
+// (zero transcendental calls, converges to <1e-6 in 5 iterations across all [0, 12]).
+ECHO_INLINE Real p3_invert_mu_from_G(Real G_obs) {
+    constexpr Real G_min = Real(4896.0 / 2730.0);  // G(12)
+    constexpr Real G_max = Real(20.0);             // G(0)
+    if (G_obs >= G_max) return Real(0.0);
+    if (G_obs <= G_min) return Real(12.0);
+
+    // Accurate quadratic initial guess from G(mu) ~ 1 + 9/(mu+1.5) + 27/(mu+1.5)^2
+    Real gm1 = Kokkos::max(Real(1.0e-4), G_obs - Real(1.0));
+    Real y0  = (Real(9.0) + Kokkos::sqrt(Real(81.0) + Real(108.0) * gm1)) / (Real(2.0) * gm1);
+    Real mu  = Kokkos::max(Real(0.0), Kokkos::min(Real(12.0), y0 - Real(1.5)));
+
+    Real lo = Real(0.0);
+    Real hi = Real(12.0);
+    for (int it = 0; it < 8; ++it) {
+        Real a  = (mu + Real(6.0)) * (mu + Real(5.0)) * (mu + Real(4.0));
+        Real b  = (mu + Real(3.0)) * (mu + Real(2.0)) * (mu + Real(1.0));
+        Real p  = a - G_obs * b;
+        if (Kokkos::abs(p) <= Real(1.0e-7) * a) break;
+        if (p > Real(0.0)) {
+            lo = mu;
+        } else {
+            hi = mu;
+        }
+        Real da = Real(3.0) * mu * mu + Real(30.0) * mu + Real(74.0);
+        Real db = Real(3.0) * mu * mu + Real(12.0) * mu + Real(11.0);
+        Real dp = da - G_obs * db;
+        Real mu_next = Real(0.5) * (lo + hi);
+        if (dp < Real(-1.0e-12)) {
+            Real cand = mu - p / dp;
+            if (cand > lo && cand < hi) mu_next = cand;
+        }
+        mu = mu_next;
+    }
+    return Kokkos::max(Real(0.0), Kokkos::min(Real(12.0), mu));
+}
+
+// Helper: exact n_i * D_m^6 = M_3^2 / M_0 [m^6 kg^-1] in FP64 to avoid FP32 underflow at trace qi
+ECHO_INLINE double p3_ice_n_d6(Real qi, Real ni, Real rho_eff) {
+    if (qi <= Real(1.0e-12)) return 0.0;
+    const double ni_s = Kokkos::max(1.0e-12, static_cast<double>(ni));
+    const double c_m  = (phys::pi_num / 6.0) * Kokkos::max(50.0, static_cast<double>(rho_eff));
+    double d_m = Kokkos::cbrt((static_cast<double>(qi) / ni_s) / c_m);
+    d_m = Kokkos::max(2.0e-5, Kokkos::min(0.03, d_m));
+    const double d_m3 = d_m * d_m * d_m;
+    return ni_s * d_m3 * d_m3;
+}
+
+// Helper: construct physical 6th-moment reflectivity Zi [m^6 kg^-1] from (qi, ni, rho_eff, mu_i)
+ECHO_INLINE Real p3_zi_from_moments(Real qi, Real ni, Real rho_eff, Real mu_i) {
+    if (qi <= Real(1.0e-12)) return Real(0.0);
+    return static_cast<Real>(static_cast<double>(p3_gamma_G(mu_i)) * p3_ice_n_d6(qi, ni, rho_eff));
+}
+
+// Helper: effective bulk ice density rho_eff [kg m^-3] from (qi, qir, bir)
+ECHO_INLINE Real p3_ice_rho_eff(Real qi, Real qir, Real bir, Real& fr_out, Real& rho_r_out) {
+    constexpr Real q_tiny = Real(1.0e-12);
+    if (qi <= q_tiny) {
+        fr_out = Real(0.0);
+        rho_r_out = Real(300.0);
+        return Real(100.0);
+    }
+    fr_out = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), qir / qi));
+    rho_r_out = (bir > Real(1.0e-15) && qir > q_tiny)
+                    ? Kokkos::max(Real(50.0), Kokkos::min(Real(900.0), qir / bir))
+                    : Real(300.0);
+    return Kokkos::max(Real(50.0), Kokkos::min(Real(917.0), (Real(1.0) - fr_out) * Real(100.0) + fr_out * rho_r_out));
+}
+
 ECHO_INLINE IceProps compute_p3_ice_props(Real qi, Real qir, Real bir, Real ni, Real rho_air) {
     IceProps p{};
     constexpr Real q_tiny = Real(1.0e-12);
@@ -91,6 +180,125 @@ ECHO_INLINE IceProps compute_p3_ice_props(Real qi, Real qir, Real bir, Real ni, 
     return p;
 }
 
+// W3.3A: 3-Moment P3 ice bulk properties with dynamic mu_i inverted from (qi, ni, zi) and
+// exact analytical Gamma moment-weighted fall speeds (Milbrandt et al. 2021, JAS):
+//   vt_n / vt_m = (mu+3)(mu+2)(mu+1) / ((mu+3+bv)(mu+2+bv)(mu+1+bv))  < 1
+//   vt_z / vt_m = (mu+6+bv)(mu+5+bv)(mu+4+bv) / ((mu+6)(mu+5)(mu+4))  > 1
+// Guarantees vt_z >= vt_mass >= vt_num > 0 and self-regulating gravitational size sorting
+// (vt_z * vt_n / vt_m^2 < 1 automatically narrows mu_i at falling leading edges!).
+ECHO_INLINE IceProps3M compute_p3_ice_props_3m(Real qi, Real qir, Real bir, Real ni, Real zi, Real rho_air) {
+    IceProps3M out{};
+    constexpr Real q_tiny = Real(1.0e-12);
+    if (qi <= q_tiny) return out;
+
+    Real fr = Real(0.0), rho_r = Real(300.0);
+    Real rho_eff = p3_ice_rho_eff(qi, qir, bir, fr, rho_r);
+
+    // Use unclipped ni_safe down to 1e-12 so tenuous leading-edge hail shafts keep exact M6*M0/M3^2
+    Real ni_safe = Kokkos::max(Real(1.0e-12), ni);
+    Real m_mean  = qi / ni_safe;
+    Real d_mean  = Kokkos::cbrt(Real(6.0) * m_mean / (static_cast<Real>(phys::pi_num) * rho_eff));
+    d_mean = Kokkos::max(Real(2.0e-5), Kokkos::min(Real(0.03), d_mean));
+
+    double n_d6 = p3_ice_n_d6(qi, ni, rho_eff);
+    Real mu_i = Real(2.0) * (Real(1.0) - fr);
+    if (zi > Real(0.0) && n_d6 > 0.0) {
+        double G_obs = static_cast<double>(zi) / n_d6;
+        mu_i = p3_invert_mu_from_G(static_cast<Real>(G_obs));
+    }
+    Real G_mu = p3_gamma_G(mu_i);
+
+    Real rho_fac = fast_pow_pos(Real(1.225) / Kokkos::max(Real(0.05), rho_air), Real(0.54));
+    Real vt_snow = Real(11.72) * fast_pow_pos(d_mean, Real(0.41)) * rho_fac;
+    Real cd_rime = Real(0.6) + Real(0.6) * (Real(1.0) - fr);
+    Real vt_rime = Kokkos::sqrt(Real(4.0 / 3.0) * static_cast<Real>(phys::g) * rho_eff * d_mean /
+                                (Kokkos::max(Real(0.05), rho_air) * cd_rime));
+    Real vt_m = (Real(1.0) - fr) * vt_snow + fr * vt_rime;
+    vt_m = Kokkos::max(Real(0.1), Kokkos::min(Real(25.0), vt_m));
+
+    // Exact power-law exponent b_v blended continuously from snow (0.41) to graupel/hail (0.50)
+    Real b_v = (Real(1.0) - fr) * Real(0.41) + fr * Real(0.50);
+    Real r_vn = ((mu_i + Real(3.0)) * (mu_i + Real(2.0)) * (mu_i + Real(1.0))) /
+                ((mu_i + Real(3.0) + b_v) * (mu_i + Real(2.0) + b_v) * (mu_i + Real(1.0) + b_v));
+    Real r_vz = ((mu_i + Real(6.0) + b_v) * (mu_i + Real(5.0) + b_v) * (mu_i + Real(4.0) + b_v)) /
+                ((mu_i + Real(6.0)) * (mu_i + Real(5.0)) * (mu_i + Real(4.0)));
+
+    Real vt_n = Kokkos::max(Real(0.05), Kokkos::min(vt_m, vt_m * r_vn));
+    Real vt_z = Kokkos::max(vt_m, Kokkos::min(Real(34.0), vt_m * r_vz));
+
+    out.base.fr      = fr;
+    out.base.rho_r   = rho_r;
+    out.base.rho_eff = rho_eff;
+    out.base.d_mean  = d_mean;
+    out.base.vt_mass = vt_m;
+    out.base.vt_num  = vt_n;
+    out.mu_i         = mu_i;
+    out.vt_z         = vt_z;
+    out.G_mu         = G_mu;
+    return out;
+}
+
+// W3.3A: 3-Moment Rayleigh radar reflectivity factor Ze_ice [mm^6 m^-3] using prognostic Zi [m^6 kg^-1]
+// and dynamic mu_i (Milbrandt et al. 2021). Matches diagnostics.hpp dielectric rime_boost.
+ECHO_INLINE double compute_p3_ice_ze_3mom_mm6_m3(Real rho, Real qi, Real qir, Real bir,
+                                                 Real ni, Real zi, Real T_k = Real(263.15)) {
+    constexpr Real q_tiny = Real(1.0e-10);
+    if (qi <= q_tiny) return 0.0;
+    IceProps3M ip3 = compute_p3_ice_props_3m(qi, qir, bir, ni, zi, rho);
+    const double fr = static_cast<double>(ip3.base.fr);
+    const double rho_eff = static_cast<double>(ip3.base.rho_eff);
+    const double n_d6 = p3_ice_n_d6(qi, ni, ip3.base.rho_eff);
+    const double zi_use = (zi > Real(0.0))
+                              ? Kokkos::max((4896.0 / 2730.0) * n_d6, Kokkos::min(20.0 * n_d6, static_cast<double>(zi)))
+                              : (static_cast<double>(ip3.G_mu) * n_d6);
+    const double dT_anvil = Kokkos::max(-40.0, Kokkos::min(0.0, static_cast<double>(T_k) - 263.15));
+    const double t_fac = (1.0 - fr) * Kokkos::exp(0.15 * dT_anvil) + fr;
+    const double rho_ratio = rho_eff / phys::rho_w;
+    const double rime_boost = 0.208 * (0.8 + 0.5 * (rho_eff / 900.0));
+    return rime_boost * t_fac * static_cast<double>(rho) * zi_use * (rho_ratio * rho_ratio) * 1.0e18;
+}
+
+// W3.3A: 3-Moment maximum hail diameter diagnosis d_hail_max [mm] using dynamic Gamma (mu_i, lam_i)
+// inverted from prognostic Zi (Milbrandt & Yau 2006 / Milbrandt et al. 2021):
+// Upper-tail diameter where cumulative hail concentration N(D >= d_max) = N_crit (1e-3 m^-3).
+ECHO_INLINE Real compute_p3_hail_diam_3mom_mm(Real rho, Real qi, Real qir, Real bir, Real ni, Real zi) {
+    if (qi <= Real(1.0e-7) || qir <= Real(1.0e-4)) return Real(0.0);
+    IceProps3M ip3 = compute_p3_ice_props_3m(qi, qir, bir, ni, zi, rho);
+    if (ip3.base.rho_r <= Real(400.0)) return Real(0.0);
+
+    const Real mu = ip3.mu_i;
+    const Real dm = Kokkos::max(Real(1.0e-4), ip3.base.d_mean);
+    const Real lam = Kokkos::cbrt((mu + Real(3.0)) * (mu + Real(2.0)) * (mu + Real(1.0))) / dm;
+
+    const Real n_vol = Kokkos::max(Real(2.0e-3), rho * Kokkos::max(Real(1.0e-6), ni));
+    const Real p_tail = Kokkos::max(Real(1.0e-7), Kokkos::min(Real(0.5), Real(1.0e-3) / n_vol));
+    // Abramowitz & Stegun (26.2.23) device-safe standard normal upper quantile z_p
+    const Real t_p = Kokkos::sqrt(Real(-2.0) * Kokkos::log(p_tail));
+    const Real z_p = t_p - (Real(2.515517) + Real(0.802853) * t_p + Real(0.010328) * t_p * t_p) /
+                           (Real(1.0) + Real(1.432788) * t_p + Real(0.189269) * t_p * t_p +
+                            Real(0.001308) * t_p * t_p * t_p);
+
+    // Wilson-Hilferty exact Gamma(mu+1) upper quantile x_p -> d_max = x_p / lam
+    const Real k_sh = mu + Real(1.0);
+    const Real wh   = Real(1.0) - Real(1.0) / (Real(9.0) * k_sh) + z_p / (Real(3.0) * Kokkos::sqrt(k_sh));
+    const Real x_p  = k_sh * wh * wh * wh;
+    const Real d_m  = x_p / Kokkos::max(Real(10.0), lam);
+    const Real d_mm = Real(1000.0) * d_m * Kokkos::sqrt(ip3.base.rho_r / Real(900.0));
+    return Kokkos::max(Real(0.0), Kokkos::min(Real(120.0), d_mm));
+}
+
+// W3.3B: Decoupled, concave hard-capped Twomey wildfire smoke CCN concentration [kg^-1]:
+//   n_ccn_eff = min(1.5e9, nc0 + alpha * q_smoke^beta),  alpha = 2.0e12, beta = 0.5
+// Strictly returns nc0 bit-identically when q_smoke <= 0; hard-capped at 1.5e9 kg^-1 to prevent
+// runaway droplet locking in dense wildfire plumes.
+ECHO_INLINE Real compute_smoke_ccn_eff(Real nc0, Real q_smoke) {
+    constexpr Real ccn_cap   = Real(1.5e9);
+    constexpr Real ccn_alpha = Real(2.0e12);
+    if (q_smoke <= Real(0.0)) return nc0;
+    const Real boost = ccn_alpha * Kokkos::sqrt(q_smoke);
+    return Kokkos::min(ccn_cap, nc0 + boost);
+}
+
 // Physical lower bound on ice number concentration ni [kg^-1] matching max mean diameter
 // (d_i <= 8 mm for Cat 1 snow/ice; d_i <= 25 mm for Cat 2 severe hail; prevents unbounded
 // gravitational size-sorting collapse of ni/qi at falling leading edges).
@@ -117,6 +325,30 @@ ECHO_INLINE void p3_ice_sanitize(Real& qi_k, Real& qir_k, Real& bir_k, Real& ni_
         qir_k = Kokkos::min(qi_k, Kokkos::max(Real(0.0), qir_k));
         bir_k = Kokkos::max(qir_k / Real(900.0), Kokkos::min(qir_k / Real(50.0), bir_k));
         ni_k  = Kokkos::max(ni_k, p3_ice_ni_min<IsCat2>(qi_k, qir_k, bir_k));
+    }
+}
+
+// W3.3A: 3-Moment ice sanitization enforcing Gamma PSD realizability mu_i in [0, 12]
+// (G(12) * M3^2/M0 <= Zi <= G(0) * M3^2/M0) and initializing Zi cleanly if cold-started at 0.
+template <bool IsCat2 = false>
+ECHO_INLINE void p3_ice_sanitize_3m(Real& qi_k, Real& qir_k, Real& bir_k, Real& ni_k, Real& zi_k) {
+    constexpr Real q_tiny = Real(1.0e-12);
+    p3_ice_sanitize<IsCat2>(qi_k, qir_k, bir_k, ni_k);
+    if (qi_k <= q_tiny) {
+        zi_k = Real(0.0);
+        return;
+    }
+    Real fr = Real(0.0), rho_r = Real(300.0);
+    Real rho_eff = p3_ice_rho_eff(qi_k, qir_k, bir_k, fr, rho_r);
+    const double n_d6 = p3_ice_n_d6(qi_k, ni_k, rho_eff);
+    constexpr double G_min_d = 4896.0 / 2730.0;
+    constexpr double G_max_d = 20.0;
+    if (zi_k <= Real(0.0)) {
+        Real mu_def = Real(2.0) * (Real(1.0) - fr);
+        zi_k = static_cast<Real>(static_cast<double>(p3_gamma_G(mu_def)) * n_d6);
+    } else {
+        double zi_d = Kokkos::max(G_min_d * n_d6, Kokkos::min(G_max_d * n_d6, static_cast<double>(zi_k)));
+        zi_k = static_cast<Real>(zi_d);
     }
 }
 
@@ -197,6 +429,17 @@ struct LocalP3SedBuf {
     ECHO_INLINE Real& s3(int k)   { return s3_b[k]; }
 };
 
+// Extended column-local buffer used ONLY when Enable3Mom || EnableSmoke (0 B overhead when both OFF!)
+struct LocalP3SedBufExt : LocalP3SedBuf {
+    Real s4_b[P3_SED_BUF];      // 6th-moment zi buffer for multi-substep 3M ice sedimentation
+    Real fr_flux_b[P3_SED_BUF]; // Time-averaged downward rain mass flux [kg m^-2 s^-1] for smoke washout
+    Real fi_flux_b[P3_SED_BUF]; // Time-averaged downward ice/snow mass flux [kg m^-2 s^-1] for smoke washout
+
+    ECHO_INLINE Real& s4(int k)      { return s4_b[k]; }
+    ECHO_INLINE Real& fr_flux(int k) { return fr_flux_b[k]; }
+    ECHO_INLINE Real& fi_flux(int k) { return fi_flux_b[k]; }
+};
+
 struct SmemP3SedBuf {
     Real* base;
     int tid;
@@ -215,11 +458,13 @@ struct SmemP3SedBuf {
 // vapor deposition/porosity-sublimation, Macklin+Schumann-Ludlam qc riming + Hallett-Mossop
 // (C1-TRAP-2: Cat-2 HM splinters split dq_hm directly from newly-rimed qc -> Cat 1),
 // qr collection, and (Cat 1 only) aggregation + (1-cat only) MP-2.2 cirrus sweep.
-template <bool Enable2Cat, bool IsCat2>
-ECHO_INLINE void p3_ice_subzero_step(Real& T, Real& th_tot, Real pi_tot, Real p_tot, Real rho, Real dt_r,
-                                     Real& qv_k, Real& qc_k, Real& nc_k, Real& qr_k, Real& nr_k,
-                                     Real& qi_k, Real& qir_k, Real& bir_k, Real& ni_k,
-                                     Real& qi1_hm, Real& ni1_hm) {
+// When Enable3Mom == true, prognostically evolves 6th-moment zi_k (and zi1_hm for Cat-2 HM splinters).
+template <bool Enable2Cat, bool IsCat2, bool Enable3Mom>
+ECHO_INLINE void p3_ice_subzero_step_impl(Real& T, Real& th_tot, Real pi_tot, Real p_tot, Real rho, Real dt_r,
+                                          Real& qv_k, Real& qc_k, Real& nc_k, Real& qr_k, Real& nr_k,
+                                          Real& qi_k, Real& qir_k, Real& bir_k, Real& ni_k,
+                                          Real& qi1_hm, Real& ni1_hm,
+                                          Real& zi_k, Real& zi1_hm) {
     constexpr Real q_tiny = Real(1.0e-12);
     constexpr Real cp_r   = static_cast<Real>(phys::cp);
     constexpr Real lf_r   = static_cast<Real>(phys::Lf);
@@ -231,9 +476,22 @@ ECHO_INLINE void p3_ice_subzero_step(Real& T, Real& th_tot, Real pi_tot, Real p_
     if constexpr (!(Enable2Cat && IsCat2)) {
         (void)qi1_hm;
         (void)ni1_hm;
+        (void)zi1_hm;
+    }
+    if constexpr (!Enable3Mom) {
+        (void)zi_k;
+        (void)zi1_hm;
     }
     if (qi_k <= q_tiny) return;
-    IceProps ip = compute_p3_ice_props(qi_k, qir_k, bir_k, ni_k, rho);
+    IceProps ip{};
+    Real mu_cur = Real(2.0);
+    if constexpr (Enable3Mom) {
+        IceProps3M ip3 = compute_p3_ice_props_3m(qi_k, qir_k, bir_k, ni_k, zi_k, rho);
+        ip = ip3.base;
+        mu_cur = ip3.mu_i;
+    } else {
+        ip = compute_p3_ice_props(qi_k, qir_k, bir_k, ni_k, rho);
+    }
 
     Real es_i = p3_esat_ice(T);
     Real qs_i = qsat_from_es(es_i, p_tot);
@@ -277,13 +535,24 @@ ECHO_INLINE void p3_ice_subzero_step(Real& T, Real& th_tot, Real pi_tot, Real p_
         dq_dep = -Kokkos::min(-dq_dep, max_sub);
     }
     qv_k -= dq_dep;
+    const Real qi_pre_dep = qi_k;
     if (dq_dep < Real(0.0) && qi_k > q_tiny) {
         Real frac_rem = Kokkos::max(Real(0.0), (qi_k + dq_dep) / qi_k);
         qir_k *= frac_rem;
         bir_k *= frac_rem;
         ni_k  *= frac_rem;
+        if constexpr (Enable3Mom) {
+            zi_k *= frac_rem;
+        }
     }
     qi_k = Kokkos::max(Real(0.0), qi_k + dq_dep);
+    if constexpr (Enable3Mom) {
+        if (dq_dep > Real(0.0) && qi_pre_dep > q_tiny) {
+            // Diffusional growth narrows PSD (alpha_dep = 2*(mu+3)/(mu+6) in [1.0, 1.67] < 2)
+            Real alpha_dep = Real(2.0) * (mu_cur + Real(3.0)) / (mu_cur + Real(6.0));
+            zi_k *= fast_pow_pos(qi_k / qi_pre_dep, alpha_dep);
+        }
+    }
     th_tot += (ls_r / (cp_r * pi_tot)) * dq_dep;
     T = Kokkos::max(Real(150.0), Kokkos::min(Real(380.0), th_tot * pi_tot));
 
@@ -311,6 +580,13 @@ ECHO_INLINE void p3_ice_subzero_step(Real& T, Real& th_tot, Real pi_tot, Real p_
         th_tot += (lf_r / (cp_r * pi_tot)) * dq_rim;
         T = Kokkos::max(Real(150.0), Kokkos::min(Real(380.0), th_tot * pi_tot));
 
+        Real qi_pre_rim = qi_k;
+        Real rho_pre_rim = ip.rho_eff;
+        if constexpr (Enable3Mom) {
+            Real fr_tmp = Real(0.0), rr_tmp = Real(300.0);
+            rho_pre_rim = p3_ice_rho_eff(qi_k, qir_k, bir_k, fr_tmp, rr_tmp);
+        }
+
         if constexpr (Enable2Cat && IsCat2) {
             // C1-TRAP-2 / GUARD C1-2: split Hallett-Mossop secondary-ice seed mass directly from
             // newly-rimed qc (dq_hm -> Cat 1; dq_rim - dq_hm -> Cat 2) so qir2 <= qi2, bir2 bounds,
@@ -335,6 +611,9 @@ ECHO_INLINE void p3_ice_subzero_step(Real& T, Real& th_tot, Real pi_tot, Real p_
             if (dq_hm > Real(0.0)) {
                 qi1_hm += dq_hm;
                 ni1_hm += dn_hm;
+                if constexpr (Enable3Mom) {
+                    zi1_hm += p3_zi_from_moments(dq_hm, dn_hm, Real(100.0), Real(4.0));
+                }
             }
         } else {
             qi_k  += dq_rim;
@@ -352,6 +631,22 @@ ECHO_INLINE void p3_ice_subzero_step(Real& T, Real& th_tot, Real pi_tot, Real p_
                 ni_k += nuc_w_hm * Real(3.5e8) * hm_fac * dq_rim;
             }
         }
+
+        if constexpr (Enable3Mom) {
+            if (qi_pre_rim > q_tiny && dq_rim > Real(0.0)) {
+                Real fr_post = Real(0.0), rr_post = Real(300.0);
+                Real rho_post = p3_ice_rho_eff(qi_k, qir_k, bir_k, fr_post, rr_post);
+                Real vol_ratio = Kokkos::max(Real(0.5),
+                                             (qi_k / rho_post) / Kokkos::max(Real(1.0e-18), qi_pre_rim / rho_pre_rim));
+                Real b_v = (Real(1.0) - fr_post) * Real(0.41) + fr_post * Real(0.50);
+                Real alpha_rim = Real(2.0) * ((mu_cur + Real(5.0) + b_v) * (mu_cur + Real(4.0) + b_v) * (mu_cur + Real(3.0) + b_v)) /
+                                 ((mu_cur + Real(6.0)) * (mu_cur + Real(5.0)) * (mu_cur + Real(4.0)));
+                zi_k *= fast_pow_pos(vol_ratio, alpha_rim);
+            }
+        } else {
+            (void)qi_pre_rim;
+            (void)rho_pre_rim;
+        }
     }
 
     // Rain-ice collection
@@ -364,11 +659,32 @@ ECHO_INLINE void p3_ice_subzero_step(Real& T, Real& th_tot, Real pi_tot, Real p_
         Real coll_rate = Real(0.8) * rho * ni_k * cross * dv_ri * qr_k;
         Real dq_ri = Kokkos::min(qr_k, coll_rate * dt_r);
         Real frac_r = dq_ri / Kokkos::max(q_tiny, qr_k);
+        Real qi_pre_ri = qi_k;
+        Real rho_pre_ri = ip.rho_eff;
+        if constexpr (Enable3Mom) {
+            Real fr_tmp = Real(0.0), rr_tmp = Real(300.0);
+            rho_pre_ri = p3_ice_rho_eff(qi_k, qir_k, bir_k, fr_tmp, rr_tmp);
+        }
         qr_k  -= dq_ri;
         nr_k  *= (Real(1.0) - frac_r);
         qi_k  += dq_ri;
         qir_k += dq_ri;
         bir_k += dq_ri / Real(900.0);
+        if constexpr (Enable3Mom) {
+            if (qi_pre_ri > q_tiny && dq_ri > Real(0.0)) {
+                Real fr_post = Real(0.0), rr_post = Real(300.0);
+                Real rho_post = p3_ice_rho_eff(qi_k, qir_k, bir_k, fr_post, rr_post);
+                Real vol_ratio = Kokkos::max(Real(0.5),
+                                             (qi_k / rho_post) / Kokkos::max(Real(1.0e-18), qi_pre_ri / rho_pre_ri));
+                Real b_v = (Real(1.0) - fr_post) * Real(0.41) + fr_post * Real(0.50);
+                Real alpha_rim = Real(2.0) * ((mu_cur + Real(5.0) + b_v) * (mu_cur + Real(4.0) + b_v) * (mu_cur + Real(3.0) + b_v)) /
+                                 ((mu_cur + Real(6.0)) * (mu_cur + Real(5.0)) * (mu_cur + Real(4.0)));
+                zi_k *= fast_pow_pos(vol_ratio, alpha_rim);
+            }
+        } else {
+            (void)qi_pre_ri;
+            (void)rho_pre_ri;
+        }
         th_tot += (lf_r / (cp_r * pi_tot)) * dq_ri;
         T = Kokkos::max(Real(150.0), Kokkos::min(Real(380.0), th_tot * pi_tot));
     }
@@ -378,11 +694,20 @@ ECHO_INLINE void p3_ice_subzero_step(Real& T, Real& th_tot, Real pi_tot, Real p_
         if (qi_k > q_tiny && qv_k >= Real(0.95) * qs_i && ip.fr < Real(0.99)) {
             Real ni_floor = Real(10.0) + (Real(1.0) - ip.fr) * Kokkos::min(Real(2.0e4), qi_k / Real(1.8e-7));
             if (ni_k > ni_floor) {
+                Real ni_pre_agg = ni_k;
                 Real e_agg = (Real(1.0) - ip.fr) *
                              Kokkos::min(Real(0.5), Real(0.1) * p3_fast_exp(Real(0.03) * (T - t0_r)));
                 Real agg_c = e_agg * rho * static_cast<Real>(phys::pi_num * 0.25) *
                              ip.d_mean * ip.d_mean * Real(0.2) * ip.vt_mass;
                 ni_k = Kokkos::max(ni_floor, ni_k / (Real(1.0) + agg_c * ni_k * dt_r));
+                if constexpr (Enable3Mom) {
+                    // Self-collection merges volumes -> Zi grows slightly faster than 1/ni (broadens toward mu -> 0)
+                    if (ni_k > Real(0.0) && ni_pre_agg > ni_k) {
+                        zi_k *= fast_pow_pos(ni_pre_agg / ni_k, Real(1.15));
+                    }
+                } else {
+                    (void)ni_pre_agg;
+                }
             }
         }
     }
@@ -391,6 +716,7 @@ ECHO_INLINE void p3_ice_subzero_step(Real& T, Real& th_tot, Real pi_tot, Real p_
     if constexpr (!Enable2Cat && !IsCat2) {
         if (qir_k > Real(2.0e-4) && ip.fr > Real(0.70) && ip.rho_r >= Real(400.0) &&
             ni_k > Real(3000.0)) {
+            Real ni_pre_sw = ni_k;
             Real n_g = Real(3000.0);
             Real d_g = Kokkos::cbrt(Real(6.0) * (qir_k / n_g) /
                                     (static_cast<Real>(phys::pi_num) * ip.rho_r));
@@ -401,16 +727,36 @@ ECHO_INLINE void p3_ice_subzero_step(Real& T, Real& th_tot, Real pi_tot, Real p_
             Real area_g = static_cast<Real>(phys::pi_num * 0.25) * d_g * d_g;
             Real sweep_rate = Real(0.50) * rho * n_g * area_g * dv_sweep;
             ni_k = n_g + (ni_k - n_g) / (Real(1.0) + sweep_rate * dt_r);
+            if constexpr (Enable3Mom) {
+                if (ni_k > Real(0.0) && ni_pre_sw > ni_k) {
+                    zi_k *= (ni_pre_sw / ni_k);
+                }
+            } else {
+                (void)ni_pre_sw;
+            }
         }
     }
 }
 
+// Backward-compatible 2M wrapper (exact original signature)
+template <bool Enable2Cat, bool IsCat2>
+ECHO_INLINE void p3_ice_subzero_step(Real& T, Real& th_tot, Real pi_tot, Real p_tot, Real rho, Real dt_r,
+                                     Real& qv_k, Real& qc_k, Real& nc_k, Real& qr_k, Real& nr_k,
+                                     Real& qi_k, Real& qir_k, Real& bir_k, Real& ni_k,
+                                     Real& qi1_hm, Real& ni1_hm) {
+    Real dummy_z1 = Real(0.0), dummy_z2 = Real(0.0);
+    p3_ice_subzero_step_impl<Enable2Cat, IsCat2, false>(
+        T, th_tot, pi_tot, p_tot, rho, dt_r,
+        qv_k, qc_k, nc_k, qr_k, nr_k,
+        qi_k, qir_k, bir_k, ni_k, qi1_hm, ni1_hm, dummy_z1, dummy_z2);
+}
+
 // Shared above-0 C (T >= T0) exact First-Law conservative wet-bulb melting & warm-rain
 // collection melting heat (conserves d(qv + qr + qi) == 0 and cp*dT + Lv*dqv - Lf*dqi == 0).
-template <bool IsCat2 = false>
-ECHO_INLINE void p3_ice_melt_wetbulb(Real& T, Real& th_tot, Real pi_tot, Real p_tot, Real rho, Real dt_r,
-                                     Real& qv_k, Real& qr_k, Real& nr_k,
-                                     Real& qi_k, Real& qir_k, Real& bir_k, Real& ni_k) {
+template <bool IsCat2 = false, bool Enable3Mom = false>
+ECHO_INLINE void p3_ice_melt_wetbulb_impl(Real& T, Real& th_tot, Real pi_tot, Real p_tot, Real rho, Real dt_r,
+                                          Real& qv_k, Real& qr_k, Real& nr_k,
+                                          Real& qi_k, Real& qir_k, Real& bir_k, Real& ni_k, Real& zi_k) {
     constexpr Real q_tiny = Real(1.0e-12);
     constexpr Real cp_r   = static_cast<Real>(phys::cp);
     constexpr Real lv_r   = static_cast<Real>(phys::Lv);
@@ -420,8 +766,16 @@ ECHO_INLINE void p3_ice_melt_wetbulb(Real& T, Real& th_tot, Real pi_tot, Real p_
     constexpr Real t0_r   = static_cast<Real>(phys::T0);
     constexpr Real p0_r   = static_cast<Real>(phys::p0);
 
+    if constexpr (!Enable3Mom) {
+        (void)zi_k;
+    }
     if (qi_k <= q_tiny) return;
-    IceProps ip = compute_p3_ice_props(qi_k, qir_k, bir_k, ni_k, rho);
+    IceProps ip{};
+    if constexpr (Enable3Mom) {
+        ip = compute_p3_ice_props_3m(qi_k, qir_k, bir_k, ni_k, zi_k, rho).base;
+    } else {
+        ip = compute_p3_ice_props(qi_k, qir_k, bir_k, ni_k, rho);
+    }
     ni_k = Kokkos::max(ni_k, p3_ice_ni_min<IsCat2>(qi_k, qir_k, bir_k));
 
     Real ka = Real(2.43e-2) * (T / t0_r);
@@ -516,6 +870,9 @@ ECHO_INLINE void p3_ice_melt_wetbulb(Real& T, Real& th_tot, Real pi_tot, Real p_
     qir_k = Kokkos::min(qi_k, qir_k * (Real(1.0) - frac_m));
     bir_k *= (Real(1.0) - frac_m);
     ni_k  = Kokkos::max(Real(0.0), ni_k - dn_melt);
+    if constexpr (Enable3Mom) {
+        zi_k *= (Real(1.0) - frac_m);
+    }
 
     qv_k = Kokkos::max(Real(0.0), qv_k + dq_qv_add);
     if (dq_rain_add > Real(0.0)) {
@@ -529,18 +886,43 @@ ECHO_INLINE void p3_ice_melt_wetbulb(Real& T, Real& th_tot, Real pi_tot, Real p_
     T = Kokkos::max(Real(150.0), Kokkos::min(Real(380.0), th_tot * pi_tot));
 }
 
+// Backward-compatible 2M wrapper (exact original signature)
+template <bool IsCat2 = false>
+ECHO_INLINE void p3_ice_melt_wetbulb(Real& T, Real& th_tot, Real pi_tot, Real p_tot, Real rho, Real dt_r,
+                                     Real& qv_k, Real& qr_k, Real& nr_k,
+                                     Real& qi_k, Real& qir_k, Real& bir_k, Real& ni_k) {
+    Real dummy_z = Real(0.0);
+    p3_ice_melt_wetbulb_impl<IsCat2, false>(T, th_tot, pi_tot, p_tot, rho, dt_r,
+                                            qv_k, qr_k, nr_k, qi_k, qir_k, bir_k, ni_k, dummy_z);
+}
+
 // Exact zero-heat, mass/rime/volume-conserving Stage-B inter-category transfers
 // (Milbrandt & Morrison 2016, JAS Part III, §2c-d) with C1-TRAP-1 anti-dilution & GUARD C1-3 dt invariance.
-ECHO_INLINE void p3_ice_intercategory_transfers(Real T, Real rho, Real dt_r,
-                                                Real& qi1, Real& qir1, Real& bir1, Real& ni1,
-                                                Real& qi2, Real& qir2, Real& bir2, Real& ni2) {
+template <bool Enable3Mom = false>
+ECHO_INLINE void p3_ice_intercategory_transfers_impl(Real T, Real rho, Real dt_r,
+                                                     Real& qi1, Real& qir1, Real& bir1, Real& ni1,
+                                                     Real& qi2, Real& qir2, Real& bir2, Real& ni2,
+                                                     Real& zi1, Real& zi2) {
     constexpr Real q_tiny = Real(1.0e-12);
     constexpr Real t0_r   = static_cast<Real>(phys::T0);
+    if constexpr (!Enable3Mom) {
+        (void)zi1;
+        (void)zi2;
+    }
 
     // 1. Cat-2 collection of Cat-1 (T < T0, vt2 > vt1): hail sweeps crystals without diluting ni2
     if (T < t0_r && qi1 > q_tiny && qi2 > q_tiny) {
-        IceProps ip1 = compute_p3_ice_props(qi1, qir1, bir1, ni1, rho);
-        IceProps ip2 = compute_p3_ice_props(qi2, qir2, bir2, ni2, rho);
+        IceProps ip1{}, ip2{};
+        Real mu2 = Real(0.0);
+        if constexpr (Enable3Mom) {
+            ip1 = compute_p3_ice_props_3m(qi1, qir1, bir1, ni1, zi1, rho).base;
+            IceProps3M ip32 = compute_p3_ice_props_3m(qi2, qir2, bir2, ni2, zi2, rho);
+            ip2 = ip32.base;
+            mu2 = ip32.mu_i;
+        } else {
+            ip1 = compute_p3_ice_props(qi1, qir1, bir1, ni1, rho);
+            ip2 = compute_p3_ice_props(qi2, qir2, bir2, ni2, rho);
+        }
         if (ip2.vt_mass > ip1.vt_mass) {
             Real e_12 = Kokkos::min(Real(0.5), Real(0.1) * p3_fast_exp(Real(0.03) * (T - t0_r)));
             Real dv_12 = ip2.vt_mass - ip1.vt_mass;
@@ -552,6 +934,8 @@ ECHO_INLINE void p3_ice_intercategory_transfers(Real T, Real rho, Real dt_r,
             Real dqr_12 = qir1 * frac_12;
             Real dbr_12 = bir1 * frac_12;
             Real dn_12  = ni1 * frac_12;
+            Real qi2_pre = qi2;
+            Real rho2_pre = ip2.rho_eff;
             qi1  -= dq_12;
             qir1 -= dqr_12;
             bir1 -= dbr_12;
@@ -559,6 +943,23 @@ ECHO_INLINE void p3_ice_intercategory_transfers(Real T, Real rho, Real dt_r,
             qi2  += dq_12;
             qir2 += dqr_12;
             bir2 += dbr_12;
+            if constexpr (Enable3Mom) {
+                zi1 *= (Real(1.0) - frac_12);
+                if (qi2_pre > q_tiny && dq_12 > Real(0.0)) {
+                    Real fr2_p = Real(0.0), rr2_p = Real(300.0);
+                    Real rho2_post = p3_ice_rho_eff(qi2, qir2, bir2, fr2_p, rr2_p);
+                    Real vol_ratio = Kokkos::max(Real(0.5),
+                                                 (qi2 / rho2_post) / Kokkos::max(Real(1.0e-18), qi2_pre / rho2_pre));
+                    Real b_v = (Real(1.0) - fr2_p) * Real(0.41) + fr2_p * Real(0.50);
+                    Real alpha_c = Real(2.0) * ((mu2 + Real(5.0) + b_v) * (mu2 + Real(4.0) + b_v) * (mu2 + Real(3.0) + b_v)) /
+                                   ((mu2 + Real(6.0)) * (mu2 + Real(5.0)) * (mu2 + Real(4.0)));
+                    zi2 *= fast_pow_pos(vol_ratio, alpha_c);
+                }
+            } else {
+                (void)qi2_pre;
+                (void)rho2_pre;
+                (void)mu2;
+            }
         }
     }
 
@@ -581,6 +982,11 @@ ECHO_INLINE void p3_ice_intercategory_transfers(Real T, Real rho, Real dt_r,
                 Real dn_t  = ni1 * f_tr;
                 qi1  -= dq_t;  qir1 -= dqr_t;  bir1 -= dbr_t;  ni1 -= dn_t;
                 qi2  += dq_t;  qir2 += dqr_t;  bir2 += dbr_t;  ni2 += dn_t;
+                if constexpr (Enable3Mom) {
+                    Real dz_t = zi1 * f_tr;
+                    zi1 -= dz_t;
+                    zi2 += dz_t;
+                }
             }
         }
     }
@@ -597,28 +1003,63 @@ ECHO_INLINE void p3_ice_intercategory_transfers(Real T, Real rho, Real dt_r,
             Real dn_r  = ni2 * f_ret;
             qi2  -= dq_r;  qir2 -= dqr_r;  bir2 -= dbr_r;  ni2 -= dn_r;
             qi1  += dq_r;  qir1 += dqr_r;  bir1 += dbr_r;  ni1 += dn_r;
+            if constexpr (Enable3Mom) {
+                Real dz_r = zi2 * f_ret;
+                zi2 -= dz_r;
+                zi1 += dz_r;
+            }
         }
     }
 }
 
+// Backward-compatible 2M wrapper (exact original signature)
+ECHO_INLINE void p3_ice_intercategory_transfers(Real T, Real rho, Real dt_r,
+                                                Real& qi1, Real& qir1, Real& bir1, Real& ni1,
+                                                Real& qi2, Real& qir2, Real& bir2, Real& ni2) {
+    Real dummy_z1 = Real(0.0), dummy_z2 = Real(0.0);
+    p3_ice_intercategory_transfers_impl<false>(T, rho, dt_r,
+                                               qi1, qir1, bir1, ni1,
+                                               qi2, qir2, bir2, ni2,
+                                               dummy_z1, dummy_z2);
+}
+
 // Shared single-cell implicit sedimentation update for Cat 1 (IsCat2=false) or Cat 2 (IsCat2=true).
-template <bool IsCat2>
-ECHO_INLINE void p3_sediment_ice_cell(Real qi_k, Real qir_k, Real bir_k, Real ni_k,
+// When Enable3Mom == true, evolves prognostic 6th-moment Zi with exact analytical fallspeed v_tz
+// and dynamic Gamma shape parameter mu_i (replacing fixed vt_n = 0.85*vt_m).
+template <bool IsCat2, bool Enable3Mom = false>
+ECHO_INLINE void p3_sediment_ice_cell(Real qi_k, Real qir_k, Real bir_k, Real ni_k, Real zi_k,
                                       Real rho_f, SolverReal mass_k, SolverReal dt_sed_i,
                                       SolverReal& flux_qi, SolverReal& flux_qir,
-                                      SolverReal& flux_bir, SolverReal& flux_ni,
-                                      Real& qi_out, Real& qir_out, Real& bir_out, Real& ni_out) {
+                                      SolverReal& flux_bir, SolverReal& flux_ni, SolverReal& flux_zi,
+                                      Real& qi_out, Real& qir_out, Real& bir_out, Real& ni_out, Real& zi_out) {
     const SolverReal rho_k   = static_cast<SolverReal>(rho_f);
     const SolverReal qi_est  = static_cast<SolverReal>(qi_k)  + dt_sed_i * flux_qi  / mass_k;
     const SolverReal qir_est = static_cast<SolverReal>(qir_k) + dt_sed_i * flux_qir / mass_k;
     const SolverReal bir_est = static_cast<SolverReal>(bir_k) + dt_sed_i * flux_bir / mass_k;
     const SolverReal ni_est  = static_cast<SolverReal>(ni_k)  + dt_sed_i * flux_ni  / mass_k;
-    IceProps ip = compute_p3_ice_props(static_cast<Real>(qi_est), static_cast<Real>(qir_est),
-                                       static_cast<Real>(bir_est), static_cast<Real>(ni_est),
-                                       rho_f);
 
-    const SolverReal vti_m = static_cast<SolverReal>(ip.vt_mass);
-    const SolverReal vti_n = static_cast<SolverReal>(ip.vt_num);
+    SolverReal vti_m = SolverReal(0.0);
+    SolverReal vti_n = SolverReal(0.0);
+    SolverReal vti_z = SolverReal(0.0);
+    if constexpr (Enable3Mom) {
+        const SolverReal zi_est = static_cast<SolverReal>(zi_k) + dt_sed_i * flux_zi / mass_k;
+        IceProps3M ip3 = compute_p3_ice_props_3m(static_cast<Real>(qi_est), static_cast<Real>(qir_est),
+                                                 static_cast<Real>(bir_est), static_cast<Real>(ni_est),
+                                                 static_cast<Real>(zi_est), rho_f);
+        vti_m = static_cast<SolverReal>(ip3.base.vt_mass);
+        vti_n = static_cast<SolverReal>(ip3.base.vt_num);
+        vti_z = static_cast<SolverReal>(ip3.vt_z);
+    } else {
+        (void)zi_k;
+        (void)flux_zi;
+        (void)zi_out;
+        IceProps ip = compute_p3_ice_props(static_cast<Real>(qi_est), static_cast<Real>(qir_est),
+                                           static_cast<Real>(bir_est), static_cast<Real>(ni_est),
+                                           rho_f);
+        vti_m = static_cast<SolverReal>(ip.vt_mass);
+        vti_n = static_cast<SolverReal>(ip.vt_num);
+    }
+
     const SolverReal denom_im = mass_k + dt_sed_i * rho_k * vti_m;
     const SolverReal denom_in = mass_k + dt_sed_i * rho_k * vti_n;
 
@@ -632,14 +1073,28 @@ ECHO_INLINE void p3_sediment_ice_cell(Real qi_k, Real qir_k, Real bir_k, Real ni
     flux_bir = rho_k * vti_m * bir_new;
     flux_ni  = rho_k * vti_n * ni_new;
 
+    SolverReal zi_new = SolverReal(0.0);
+    if constexpr (Enable3Mom) {
+        const SolverReal denom_iz = mass_k + dt_sed_i * rho_k * vti_z;
+        zi_new  = (mass_k * static_cast<SolverReal>(zi_k) + dt_sed_i * flux_zi) / denom_iz;
+        flux_zi = rho_k * vti_z * zi_new;
+    } else {
+        (void)vti_z;
+    }
+
     if (qi_new > SolverReal(1.0e-12)) {
         qir_new = (qir_new > qi_new) ? qi_new : qir_new;
-        const Real qi_r  = static_cast<Real>(qi_new);
-        const Real qir_r = static_cast<Real>(qir_new);
-        const Real bir_r = Kokkos::max(qir_r / Real(900.0),
-                                       Kokkos::min(qir_r / Real(50.0), static_cast<Real>(bir_new)));
-        const Real ni_r  = Kokkos::max(static_cast<Real>(ni_new),
-                                       p3_ice_ni_min<IsCat2>(qi_r, qir_r, bir_r));
+        Real qi_r  = static_cast<Real>(qi_new);
+        Real qir_r = static_cast<Real>(qir_new);
+        Real bir_r = Kokkos::max(qir_r / Real(900.0),
+                                 Kokkos::min(qir_r / Real(50.0), static_cast<Real>(bir_new)));
+        Real ni_r  = Kokkos::max(static_cast<Real>(ni_new),
+                                 p3_ice_ni_min<IsCat2>(qi_r, qir_r, bir_r));
+        if constexpr (Enable3Mom) {
+            Real zi_r = static_cast<Real>(zi_new);
+            p3_ice_sanitize_3m<IsCat2>(qi_r, qir_r, bir_r, ni_r, zi_r);
+            zi_out = zi_r;
+        }
         qi_out  = qi_r;
         qir_out = qir_r;
         bir_out = bir_r;
@@ -649,11 +1104,15 @@ ECHO_INLINE void p3_sediment_ice_cell(Real qi_k, Real qir_k, Real bir_k, Real ni
         qir_out = Real(0.0);
         bir_out = Real(0.0);
         ni_out  = Real(0.0);
+        if constexpr (Enable3Mom) {
+            zi_out = Real(0.0);
+        }
     }
 }
 
 // Shared column-local implicit ice sedimentation sweep (reuses buf.s0..s3 sequentially for Cat 1 then Cat 2).
-template <bool IsCat2, typename ColumnAccessor, typename SedBufAccessor>
+template <bool IsCat2, bool Enable3Mom = false, bool EnableSmoke = false,
+          typename ColumnAccessor, typename SedBufAccessor>
 ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf,
                                         int k_top_ice, int& k_metric_loaded,
                                         Real dt_r, SolverReal dt_s) {
@@ -670,22 +1129,32 @@ ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf
             buf.rho(k)  = rho_k;
             buf.mass(k) = rho_k * dz_k;
         }
-        Real qi_k = Real(0.0), qir_k = Real(0.0), bir_k = Real(0.0), ni_k = Real(0.0);
+        Real qi_k = Real(0.0), qir_k = Real(0.0), bir_k = Real(0.0), ni_k = Real(0.0), zi_k = Real(0.0);
         if constexpr (IsCat2) {
             qi_k = col.get_qi2(k);
-            if (qi_k > q_tiny) { qir_k = col.get_qir2(k); bir_k = col.get_bir2(k); ni_k = col.get_ni2(k); }
+            if (qi_k > q_tiny) {
+                qir_k = col.get_qir2(k); bir_k = col.get_bir2(k); ni_k = col.get_ni2(k);
+                if constexpr (Enable3Mom) zi_k = col.get_zi2(k);
+            }
         } else {
             qi_k = static_cast<Real>(col.qi(k));
             if (qi_k > q_tiny) {
                 qir_k = static_cast<Real>(col.qir(k));
                 bir_k = static_cast<Real>(col.bir(k));
                 ni_k  = static_cast<Real>(col.ni(k));
+                if constexpr (Enable3Mom) zi_k = col.get_zi1(k);
             }
         }
         if (qi_k > q_tiny) {
             const Real dz_cfl = (k > 0) ? Kokkos::min(dz_k, dz_prev) : dz_k;
-            IceProps ip = compute_p3_ice_props(qi_k, qir_k, bir_k, ni_k, rho_k);
-            cfl_i = Kokkos::max(cfl_i, ip.vt_mass * dt_r / dz_cfl);
+            if constexpr (Enable3Mom) {
+                IceProps3M ip3 = compute_p3_ice_props_3m(qi_k, qir_k, bir_k, ni_k, zi_k, rho_k);
+                cfl_i = Kokkos::max(cfl_i, ip3.vt_z * dt_r / dz_cfl);
+            } else {
+                (void)zi_k;
+                IceProps ip = compute_p3_ice_props(qi_k, qir_k, bir_k, ni_k, rho_k);
+                cfl_i = Kokkos::max(cfl_i, ip.vt_mass * dt_r / dz_cfl);
+            }
         }
         dz_prev = dz_k;
     }
@@ -693,38 +1162,47 @@ ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf
 
     const int n_sed_i = Kokkos::max(1, Kokkos::min(16, static_cast<int>(Kokkos::ceil(cfl_i))));
     const SolverReal dt_sed_i = dt_s / static_cast<SolverReal>(n_sed_i);
+    const Real inv_nsed_i = Real(1.0) / static_cast<Real>(n_sed_i);
 
     if (n_sed_i == 1) {
         SolverReal flux_qi = SolverReal(0.0), flux_qir = SolverReal(0.0),
-                   flux_bir = SolverReal(0.0), flux_ni = SolverReal(0.0);
+                   flux_bir = SolverReal(0.0), flux_ni = SolverReal(0.0), flux_zi = SolverReal(0.0);
         for (int k = k_top_ice; k >= 0; --k) {
-            Real qi_k = Real(0.0), qir_k = Real(0.0), bir_k = Real(0.0), ni_k = Real(0.0);
+            Real qi_k = Real(0.0), qir_k = Real(0.0), bir_k = Real(0.0), ni_k = Real(0.0), zi_k = Real(0.0);
             if constexpr (IsCat2) {
                 qi_k = col.get_qi2(k);
                 if (qi_k <= q_tiny && flux_qi <= SolverReal(0.0)) continue;
                 qir_k = col.get_qir2(k); bir_k = col.get_bir2(k); ni_k = col.get_ni2(k);
+                if constexpr (Enable3Mom) zi_k = col.get_zi2(k);
             } else {
                 qi_k = static_cast<Real>(col.qi(k));
                 if (qi_k <= q_tiny && flux_qi <= SolverReal(0.0)) continue;
                 qir_k = static_cast<Real>(col.qir(k));
                 bir_k = static_cast<Real>(col.bir(k));
                 ni_k  = static_cast<Real>(col.ni(k));
+                if constexpr (Enable3Mom) zi_k = col.get_zi1(k);
             }
             const Real rho_f = (k < P3_SED_BUF) ? buf.rho(k) : Kokkos::max(Real(1.0e-5), col.rho_bar(k));
             const SolverReal mass_k = (k < P3_SED_BUF)
                                           ? static_cast<SolverReal>(buf.mass(k))
                                           : (static_cast<SolverReal>(rho_f) *
                                              static_cast<SolverReal>(Kokkos::max(Real(1.0), col.dz_s(k))));
-            Real qi_o = Real(0.0), qir_o = Real(0.0), bir_o = Real(0.0), ni_o = Real(0.0);
+            Real qi_o = Real(0.0), qir_o = Real(0.0), bir_o = Real(0.0), ni_o = Real(0.0), zi_o = Real(0.0);
             const SolverReal flux_qi_in = flux_qi;
-            p3_sediment_ice_cell<IsCat2>(qi_k, qir_k, bir_k, ni_k, rho_f, mass_k, dt_sed_i,
-                                         flux_qi, flux_qir, flux_bir, flux_ni, qi_o, qir_o, bir_o, ni_o);
+            p3_sediment_ice_cell<IsCat2, Enable3Mom>(
+                qi_k, qir_k, bir_k, ni_k, zi_k, rho_f, mass_k, dt_sed_i,
+                flux_qi, flux_qir, flux_bir, flux_ni, flux_zi, qi_o, qir_o, bir_o, ni_o, zi_o);
+            if constexpr (EnableSmoke) {
+                if (k < P3_SED_BUF) buf.fi_flux(k) += static_cast<Real>(flux_qi);
+            }
             Real qi_st = qi_o;
             if constexpr (IsCat2) {
                 col.set_ice2(k, qi_o, qir_o, bir_o, ni_o);
+                if constexpr (Enable3Mom) col.set_zi2(k, zi_o);
                 qi_st = col.get_qi2(k);
             } else {
                 col.qi(k) = qi_o; col.qir(k) = qir_o; col.bir(k) = bir_o; col.ni(k) = ni_o;
+                if constexpr (Enable3Mom) col.set_zi1(k, zi_o);
                 qi_st = static_cast<Real>(col.qi(k));
             }
             if (qi_st != qi_o) {
@@ -734,7 +1212,13 @@ ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf
                 } else {
                     flux_qi = SolverReal(0.0);
                     const Real dq_rem = static_cast<Real>((f_exact * dt_sed_i) / mass_k);
-                    if (col.qv(k) + dq_rem >= Real(0.0)) col.qv(k) += dq_rem;
+                    if (col.qv(k) + dq_rem >= Real(0.0)) {
+                        col.qv(k) += dq_rem;
+                        if constexpr (Enable3Mom) {
+                            const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
+                            col.thp(k) -= (static_cast<Real>(phys::Ls) / (static_cast<Real>(phys::cp) * pi_k)) * dq_rem;
+                        }
+                    }
                 }
             }
         }
@@ -744,22 +1228,31 @@ ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf
             if constexpr (IsCat2) {
                 buf.s0(k) = col.get_qi2(k); buf.s1(k) = col.get_qir2(k);
                 buf.s2(k) = col.get_bir2(k); buf.s3(k) = col.get_ni2(k);
+                if constexpr (Enable3Mom) buf.s4(k) = col.get_zi2(k);
             } else {
                 buf.s0(k) = static_cast<Real>(col.qi(k)); buf.s1(k) = static_cast<Real>(col.qir(k));
                 buf.s2(k) = static_cast<Real>(col.bir(k)); buf.s3(k) = static_cast<Real>(col.ni(k));
+                if constexpr (Enable3Mom) buf.s4(k) = col.get_zi1(k);
             }
         }
         for (int sed = 0; sed < n_sed_i; ++sed) {
             SolverReal flux_qi = SolverReal(0.0), flux_qir = SolverReal(0.0),
-                       flux_bir = SolverReal(0.0), flux_ni = SolverReal(0.0);
+                       flux_bir = SolverReal(0.0), flux_ni = SolverReal(0.0), flux_zi = SolverReal(0.0);
             for (int k = k_top_ice; k >= 0; --k) {
                 const Real qi_k = buf.s0(k);
                 if (qi_k <= q_tiny && flux_qi <= SolverReal(0.0)) continue;
-                Real qi_o = Real(0.0), qir_o = Real(0.0), bir_o = Real(0.0), ni_o = Real(0.0);
-                p3_sediment_ice_cell<IsCat2>(qi_k, buf.s1(k), buf.s2(k), buf.s3(k),
-                                             buf.rho(k), static_cast<SolverReal>(buf.mass(k)), dt_sed_i,
-                                             flux_qi, flux_qir, flux_bir, flux_ni, qi_o, qir_o, bir_o, ni_o);
+                Real zi_k = Real(0.0);
+                if constexpr (Enable3Mom) zi_k = buf.s4(k);
+                Real qi_o = Real(0.0), qir_o = Real(0.0), bir_o = Real(0.0), ni_o = Real(0.0), zi_o = Real(0.0);
+                p3_sediment_ice_cell<IsCat2, Enable3Mom>(
+                    qi_k, buf.s1(k), buf.s2(k), buf.s3(k), zi_k,
+                    buf.rho(k), static_cast<SolverReal>(buf.mass(k)), dt_sed_i,
+                    flux_qi, flux_qir, flux_bir, flux_ni, flux_zi, qi_o, qir_o, bir_o, ni_o, zi_o);
+                if constexpr (EnableSmoke) {
+                    buf.fi_flux(k) += static_cast<Real>(flux_qi) * inv_nsed_i;
+                }
                 buf.s0(k) = qi_o; buf.s1(k) = qir_o; buf.s2(k) = bir_o; buf.s3(k) = ni_o;
+                if constexpr (Enable3Mom) buf.s4(k) = zi_o;
             }
             precip_ice_acc += dt_sed_i * flux_qi;
         }
@@ -767,16 +1260,22 @@ ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf
             Real qi_st = buf.s0(k);
             if constexpr (IsCat2) {
                 col.set_ice2(k, buf.s0(k), buf.s1(k), buf.s2(k), buf.s3(k));
+                if constexpr (Enable3Mom) col.set_zi2(k, buf.s4(k));
                 qi_st = col.get_qi2(k);
             } else {
                 col.qi(k) = buf.s0(k); col.qir(k) = buf.s1(k);
                 col.bir(k) = buf.s2(k); col.ni(k) = buf.s3(k);
+                if constexpr (Enable3Mom) col.set_zi1(k, buf.s4(k));
                 qi_st = static_cast<Real>(col.qi(k));
             }
             const Real dq_i = buf.s0(k) - qi_st;
             if (dq_i != Real(0.0)) {
                 if (col.qv(k) + dq_i >= Real(0.0)) {
                     col.qv(k) += dq_i;
+                    if constexpr (Enable3Mom) {
+                        const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
+                        col.thp(k) -= (static_cast<Real>(phys::Ls) / (static_cast<Real>(phys::cp) * pi_k)) * dq_i;
+                    }
                 } else {
                     const SolverReal dm_i = static_cast<SolverReal>(buf.mass(k)) * static_cast<SolverReal>(dq_i);
                     if (precip_ice_acc + dm_i >= SolverReal(0.0)) precip_ice_acc += dm_i;
@@ -786,33 +1285,41 @@ ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf
     } else {
         for (int sed = 0; sed < n_sed_i; ++sed) {
             SolverReal flux_qi = SolverReal(0.0), flux_qir = SolverReal(0.0),
-                       flux_bir = SolverReal(0.0), flux_ni = SolverReal(0.0);
+                       flux_bir = SolverReal(0.0), flux_ni = SolverReal(0.0), flux_zi = SolverReal(0.0);
             for (int k = k_top_ice; k >= 0; --k) {
-                Real qi_k = Real(0.0), qir_k = Real(0.0), bir_k = Real(0.0), ni_k = Real(0.0);
+                Real qi_k = Real(0.0), qir_k = Real(0.0), bir_k = Real(0.0), ni_k = Real(0.0), zi_k = Real(0.0);
                 if constexpr (IsCat2) {
                     qi_k = col.get_qi2(k);
                     if (qi_k <= q_tiny && flux_qi <= SolverReal(0.0)) continue;
                     qir_k = col.get_qir2(k); bir_k = col.get_bir2(k); ni_k = col.get_ni2(k);
+                    if constexpr (Enable3Mom) zi_k = col.get_zi2(k);
                 } else {
                     qi_k = static_cast<Real>(col.qi(k));
                     if (qi_k <= q_tiny && flux_qi <= SolverReal(0.0)) continue;
                     qir_k = static_cast<Real>(col.qir(k));
                     bir_k = static_cast<Real>(col.bir(k));
                     ni_k  = static_cast<Real>(col.ni(k));
+                    if constexpr (Enable3Mom) zi_k = col.get_zi1(k);
                 }
                 const Real rho_f = Kokkos::max(Real(1.0e-5), col.rho_bar(k));
                 const SolverReal mass_k = static_cast<SolverReal>(rho_f) *
                                           static_cast<SolverReal>(Kokkos::max(Real(1.0), col.dz_s(k)));
-                Real qi_o = Real(0.0), qir_o = Real(0.0), bir_o = Real(0.0), ni_o = Real(0.0);
+                Real qi_o = Real(0.0), qir_o = Real(0.0), bir_o = Real(0.0), ni_o = Real(0.0), zi_o = Real(0.0);
                 const SolverReal flux_qi_in = flux_qi;
-                p3_sediment_ice_cell<IsCat2>(qi_k, qir_k, bir_k, ni_k, rho_f, mass_k, dt_sed_i,
-                                             flux_qi, flux_qir, flux_bir, flux_ni, qi_o, qir_o, bir_o, ni_o);
+                p3_sediment_ice_cell<IsCat2, Enable3Mom>(
+                    qi_k, qir_k, bir_k, ni_k, zi_k, rho_f, mass_k, dt_sed_i,
+                    flux_qi, flux_qir, flux_bir, flux_ni, flux_zi, qi_o, qir_o, bir_o, ni_o, zi_o);
+                if constexpr (EnableSmoke) {
+                    if (k < P3_SED_BUF) buf.fi_flux(k) += static_cast<Real>(flux_qi) * inv_nsed_i;
+                }
                 Real qi_st = qi_o;
                 if constexpr (IsCat2) {
                     col.set_ice2(k, qi_o, qir_o, bir_o, ni_o);
+                    if constexpr (Enable3Mom) col.set_zi2(k, zi_o);
                     qi_st = col.get_qi2(k);
                 } else {
                     col.qi(k) = qi_o; col.qir(k) = qir_o; col.bir(k) = bir_o; col.ni(k) = ni_o;
+                    if constexpr (Enable3Mom) col.set_zi1(k, zi_o);
                     qi_st = static_cast<Real>(col.qi(k));
                 }
                 if (qi_st != qi_o) {
@@ -822,14 +1329,129 @@ ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf
                     } else {
                         flux_qi = SolverReal(0.0);
                         const Real dq_rem = static_cast<Real>((f_exact * dt_sed_i) / mass_k);
-                        if (col.qv(k) + dq_rem >= Real(0.0)) col.qv(k) += dq_rem;
+                        if (col.qv(k) + dq_rem >= Real(0.0)) {
+                            col.qv(k) += dq_rem;
+                            if constexpr (Enable3Mom) {
+                                const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
+                                col.thp(k) -= (static_cast<Real>(phys::Ls) / (static_cast<Real>(phys::cp) * pi_k)) * dq_rem;
+                            }
+                        }
                     }
                 }
             }
             precip_ice_acc += dt_sed_i * flux_qi;
         }
     }
+    if constexpr (!EnableSmoke) {
+        (void)inv_nsed_i;
+    }
     col.add_precip_ice(static_cast<Real>(precip_ice_acc));
+}
+
+// W3.3B: Physical wildfire smoke wet scavenging (in-cloud nucleation + below-cloud rain/snow
+// collection washout proportional to precipitation rate) and surface dry deposition.
+// Preserves strict non-negativity (q_smoke >= 0) and exact column smoke mass balance
+// (air_new + wet_dep + dry_dep == air_old) in both FP32 and BFloat16 storage.
+template <bool Enable2Cat, typename ColumnAccessor, typename SedBufAccessor>
+ECHO_INLINE void p3_smoke_scav_and_dry_dep(ColumnAccessor& col, SedBufAccessor& buf,
+                                           int nz, Real dt_r, Real f_land,
+                                           bool enable_ice, bool has_precip_flux) {
+    constexpr Real q_tiny       = Real(1.0e-12);
+    constexpr Real q_smoke_tiny = Real(1.0e-20);
+    // Surface dry deposition velocity v_d [m s^-1]: 3.0 mm/s over vegetated land, 1.0 mm/s over water
+    const Real v_dry = f_land * Real(0.003) + (Real(1.0) - f_land) * Real(0.001);
+
+    SolverReal wet_dep_acc = SolverReal(0.0);
+    SolverReal dry_dep_acc = SolverReal(0.0);
+
+    const int k_max = has_precip_flux ? (nz - 1) : 0;
+    for (int k = 0; k <= k_max; ++k) {
+        const Real qs_old = Kokkos::max(Real(0.0), col.get_q_smoke(k));
+        if (qs_old <= q_smoke_tiny) continue;
+
+        Real lam_wet = Real(0.0);
+        if (has_precip_flux) {
+            Real f_r = Real(0.0);
+            Real f_i = Real(0.0);
+            if (k < P3_SED_BUF) {
+                f_r = Kokkos::max(Real(0.0), buf.fr_flux(k));
+                f_i = Kokkos::max(Real(0.0), buf.fi_flux(k));
+            } else {
+                const Real rho_k = Kokkos::max(Real(1.0e-5), col.rho_bar(k));
+                const Real qr_k  = static_cast<Real>(col.qr(k));
+                if (qr_k > q_tiny) {
+                    Real d_r = Real(0.0), vtr_m = Real(0.0), vtr_n = Real(0.0);
+                    compute_rain_fallspeed(qr_k, static_cast<Real>(col.nr(k)), rho_k, d_r, vtr_m, vtr_n);
+                    f_r = rho_k * qr_k * vtr_m;
+                }
+                if (enable_ice) {
+                    const Real qi_k = static_cast<Real>(col.qi(k));
+                    if (qi_k > q_tiny) {
+                        IceProps ip = compute_p3_ice_props(qi_k, static_cast<Real>(col.qir(k)),
+                                                           static_cast<Real>(col.bir(k)),
+                                                           static_cast<Real>(col.ni(k)), rho_k);
+                        f_i += rho_k * qi_k * ip.vt_mass;
+                    }
+                    if constexpr (Enable2Cat) {
+                        const Real qi2_k = col.get_qi2(k);
+                        if (qi2_k > q_tiny) {
+                            IceProps ip2 = compute_p3_ice_props(qi2_k, col.get_qir2(k),
+                                                                col.get_bir2(k), col.get_ni2(k), rho_k);
+                            f_i += rho_k * qi2_k * ip2.vt_mass;
+                        }
+                    }
+                }
+            }
+
+            // Convert mass flux [kg m^-2 s^-1] to precipitation rate [mm h^-1]
+            const Real r_mmh = Real(3600.0) * f_r;
+            const Real s_mmh = Real(3600.0) * f_i;
+            const Real p_mmh = r_mmh + s_mmh;
+
+            if (p_mmh > Real(1.0e-6)) {
+                // Below-cloud rain & snow collection washout (Slinn 1984 / WRF-Chem)
+                Real lam_bc = Real(0.0);
+                if (r_mmh > Real(1.0e-6)) lam_bc += Real(1.0e-4) * fast_pow_pos(r_mmh, Real(0.79));
+                if (s_mmh > Real(1.0e-6)) lam_bc += Real(4.0e-5) * fast_pow_pos(s_mmh, Real(0.79));
+                lam_bc = Kokkos::min(Real(2.0e-3), lam_bc);
+
+                // In-cloud nucleation scavenging when cloud condensate coexists with active precip
+                Real q_cld = static_cast<Real>(col.qc(k));
+                if (enable_ice) {
+                    q_cld += static_cast<Real>(col.qi(k));
+                    if constexpr (Enable2Cat) q_cld += col.get_qi2(k);
+                }
+                Real lam_inc = Real(0.0);
+                if (q_cld > Real(1.0e-5)) {
+                    lam_inc = Kokkos::min(Real(5.0e-3), Real(5.0e-4) * fast_pow_pos(p_mmh, Real(0.75)));
+                }
+                lam_wet = lam_inc + lam_bc;
+            }
+        }
+
+        const Real dz_k    = Kokkos::max(Real(1.0), col.dz_s(k));
+        const Real lam_dry = (k == 0) ? (v_dry / dz_k) : Real(0.0);
+        const Real lam_tot = lam_wet + lam_dry;
+        if (lam_tot <= Real(0.0)) continue;
+
+        const Real qs_new = qs_old * p3_fast_exp(-lam_tot * dt_r);
+        col.set_q_smoke(k, qs_new);
+        const Real qs_stored  = Kokkos::max(Real(0.0), col.get_q_smoke(k));
+        const Real dqs_actual = Kokkos::max(Real(0.0), qs_old - qs_stored);
+        if (dqs_actual > Real(0.0)) {
+            const SolverReal rho_k  = static_cast<SolverReal>(Kokkos::max(Real(1.0e-5), col.rho_bar(k)));
+            const SolverReal mass_k = rho_k * static_cast<SolverReal>(dz_k);
+            const SolverReal dm_tot = mass_k * static_cast<SolverReal>(dqs_actual);
+            const SolverReal w_wet  = static_cast<SolverReal>(lam_wet) / static_cast<SolverReal>(lam_tot);
+            const SolverReal dm_wet = dm_tot * w_wet;
+            const SolverReal dm_dry = dm_tot - dm_wet;
+            wet_dep_acc += dm_wet;
+            dry_dep_acc += dm_dry;
+        }
+    }
+
+    if (wet_dep_acc > SolverReal(0.0)) col.add_smoke_wet_dep(wet_dep_acc);
+    if (dry_dep_acc > SolverReal(0.0)) col.add_smoke_dry_dep(dry_dep_acc);
 }
 
 // Shared column-local P3 microphysics kernel (Morrison & Milbrandt 2015 + 2M Twomey cloud):
@@ -847,10 +1469,18 @@ ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf
 //   Real get_qi2(int k) const;  Real get_qir2(int k) const;
 //   Real get_bir2(int k) const; Real get_ni2(int k) const;
 //   void set_ice2(int k, Real qi2_v, Real qir2_v, Real bir2_v, Real ni2_v);
-template <bool Enable2Cat = false, typename ColumnAccessor, typename SedBufAccessor>
+// Optional W3.3A 3-moment ColumnAccessor methods (required ONLY when Enable3Mom == true):
+//   Real get_zi1(int k) const;  void set_zi1(int k, Real zi1_v);
+//   Real get_zi2(int k) const;  void set_zi2(int k, Real zi2_v);  // only if Enable2Cat && Enable3Mom
+// Optional W3.3B wildfire smoke ColumnAccessor methods (required ONLY when EnableSmoke == true):
+//   Real get_q_smoke(int k) const;  void set_q_smoke(int k, Real qs_v);
+//   void add_smoke_wet_dep(SolverReal dkg_m2);  void add_smoke_dry_dep(SolverReal dkg_m2);
+template <bool Enable2Cat = false, bool Enable3Mom = false, bool EnableSmoke = false,
+          typename ColumnAccessor, typename SedBufAccessor>
 ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                                      int nz, double dt, bool enable_ice,
-                                     Real nc0, int n_substeps = 1) {
+                                     Real nc0, int n_substeps = 1,
+                                     bool smoke_ccn_feedback = false) {
     constexpr Real q_tiny = Real(1.0e-12);
     constexpr Real cp_r   = static_cast<Real>(phys::cp);
     constexpr Real lv_r   = static_cast<Real>(phys::Lv);
@@ -859,6 +1489,9 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
     constexpr Real rv_r   = static_cast<Real>(phys::Rv);
     constexpr Real t0_r   = static_cast<Real>(phys::T0);
     constexpr Real p0_r   = static_cast<Real>(phys::p0);
+    if constexpr (!EnableSmoke) {
+        (void)smoke_ccn_feedback;
+    }
 
     // P3-C: Calm stratiform n_sub=1 fast path — keep full n_substeps (>=2) whenever convective
     // updrafts/downdrafts (|w| >= 1 m/s) or heavy condensate (max(qc,qr,qi,qi2) >= 0.5 g/kg) are
@@ -948,13 +1581,22 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
             Real qir_k = enable_ice ? Kokkos::min(qi_k, Kokkos::max(Real(0.0), static_cast<Real>(col.qir(k)))) : Real(0.0);
             Real bir_k = enable_ice ? Kokkos::max(Real(0.0), static_cast<Real>(col.bir(k))) : Real(0.0);
             Real ni_k  = enable_ice ? Kokkos::max(Real(0.0), static_cast<Real>(col.ni(k))) : Real(0.0);
-            Real qir2_k = Real(0.0), bir2_k = Real(0.0), ni2_k = Real(0.0);
+            Real zi_k  = Real(0.0);
+            if constexpr (Enable3Mom) {
+                if (enable_ice) zi_k = Kokkos::max(Real(0.0), col.get_zi1(k));
+            }
+            Real qir2_k = Real(0.0), bir2_k = Real(0.0), ni2_k = Real(0.0), zi2_k = Real(0.0);
             if constexpr (Enable2Cat) {
                 if (enable_ice) {
                     qir2_k = Kokkos::min(qi2_k, Kokkos::max(Real(0.0), col.get_qir2(k)));
                     bir2_k = Kokkos::max(Real(0.0), col.get_bir2(k));
                     ni2_k  = Kokkos::max(Real(0.0), col.get_ni2(k));
+                    if constexpr (Enable3Mom) zi2_k = Kokkos::max(Real(0.0), col.get_zi2(k));
                 }
+            }
+            if constexpr (!Enable3Mom) {
+                (void)zi_k;
+                (void)zi2_k;
             }
 
             // Twomey (1959) updraft CCN activation (0.25 m/s subgrid turbulent activation floor +
@@ -962,7 +1604,18 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
             // continental stays ~215-260 cm^-3, and strong convective updrafts never over-suppress warm rain)
             Real w_up = Kokkos::max(Real(0.25), Real(0.5) * (col.w_half(k) + col.w_half(k + 1)));
             Real s_max_pct = Kokkos::min(Real(0.45), Real(0.36) * fast_pow_pos(w_up, Real(0.35)));
-            Real n_act_twomey = c_ccn * Kokkos::sqrt(s_max_pct);
+            Real c_ccn_eff = c_ccn;
+            if constexpr (EnableSmoke) {
+                if (smoke_ccn_feedback) {
+                    const Real q_smk = Kokkos::max(Real(0.0), col.get_q_smoke(k));
+                    if (q_smk > Real(0.0)) {
+                        const Real nc_eff   = compute_smoke_ccn_eff(nc0, q_smk);
+                        const Real ccn_sc_k = fast_pow_pos(Kokkos::max(Real(0.05), nc_eff / Real(1.0e8)), Real(0.25));
+                        c_ccn_eff = ccn_sc_k * (f_land * Real(4.0e8) + (Real(1.0) - f_land) * Real(1.0e8));
+                    }
+                }
+            }
+            Real n_act_twomey = c_ccn_eff * Kokkos::sqrt(s_max_pct);
 
             if (qc_k > q_tiny && nc_k < Real(1.0)) {
                 nc_k = n_act_twomey;
@@ -970,12 +1623,30 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
             if (qr_k > q_tiny && nr_k < Real(1.0)) {
                 nr_k = qr_k / (static_cast<Real>(phys::pi_num / 6.0) * Real(1000.0) * Real(1.0e-9));
             }
-            if (enable_ice && qi_k > q_tiny && ni_k < Real(1.0)) {
-                ni_k = Kokkos::max(Real(100.0), qi_k / Real(1.0e-8));
+            if constexpr (Enable3Mom) {
+                if (enable_ice && qi_k > q_tiny && ni_k <= Real(0.0)) {
+                    ni_k = Kokkos::max(Real(100.0), qi_k / Real(1.0e-8));
+                }
+                if (enable_ice && qi_k > q_tiny && zi_k <= Real(0.0)) {
+                    p3_ice_sanitize_3m<false>(qi_k, qir_k, bir_k, ni_k, zi_k);
+                }
+            } else {
+                if (enable_ice && qi_k > q_tiny && ni_k < Real(1.0)) {
+                    ni_k = Kokkos::max(Real(100.0), qi_k / Real(1.0e-8));
+                }
             }
             if constexpr (Enable2Cat) {
-                if (enable_ice && qi2_k > q_tiny && ni2_k < Real(1.0)) {
-                    ni2_k = Kokkos::max(Real(10.0), p3_ice_ni_min<true>(qi2_k, qir2_k, bir2_k));
+                if constexpr (Enable3Mom) {
+                    if (enable_ice && qi2_k > q_tiny && ni2_k <= Real(0.0)) {
+                        ni2_k = Kokkos::max(Real(10.0), p3_ice_ni_min<true>(qi2_k, qir2_k, bir2_k));
+                    }
+                    if (enable_ice && qi2_k > q_tiny && zi2_k <= Real(0.0)) {
+                        p3_ice_sanitize_3m<true>(qi2_k, qir2_k, bir2_k, ni2_k, zi2_k);
+                    }
+                } else {
+                    if (enable_ice && qi2_k > q_tiny && ni2_k < Real(1.0)) {
+                        ni2_k = Kokkos::max(Real(10.0), p3_ice_ni_min<true>(qi2_k, qir2_k, bir2_k));
+                    }
                 }
             }
 
@@ -1027,21 +1698,41 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                         qc_k = Real(0.0);
                         nc_k = Real(0.0);
                         if constexpr (Enable2Cat) {
+                            Real dn_f = dqf / Real(4.2e-12);
                             qi_k += dqf;
-                            ni_k += dqf / Real(4.2e-12);
+                            ni_k += dn_f;
+                            if constexpr (Enable3Mom) {
+                                zi_k += p3_zi_from_moments(dqf, dn_f, Real(100.0), Real(4.0));
+                            }
                         } else {
                             Real fr_hom = Real(0.0);
                             Real nuc_w_hom = p3_bimodal_nuc_weight(qi_k, qir_k, fr_hom);
+                            Real qi_pre_h = qi_k;
+                            Real dq_accr_i = Real(0.0);
                             if (fr_hom > Real(0.5) && nuc_w_hom < Real(0.99)) {
-                                Real dq_accr_i = (Real(1.0) - nuc_w_hom) * dqf;
+                                dq_accr_i = (Real(1.0) - nuc_w_hom) * dqf;
                                 Real rho_r_cur = (bir_k > Real(1.0e-15) && qir_k > q_tiny)
                                                      ? Kokkos::max(Real(100.0), Kokkos::min(Real(900.0), qir_k / bir_k))
                                                      : Real(500.0);
                                 qir_k += dq_accr_i;
                                 bir_k += dq_accr_i / rho_r_cur;
                             }
+                            Real dn_f = nuc_w_hom * (dqf / Real(4.2e-12));
                             qi_k += dqf;
-                            ni_k += nuc_w_hom * (dqf / Real(4.2e-12));
+                            ni_k += dn_f;
+                            if constexpr (Enable3Mom) {
+                                if (qi_pre_h > q_tiny && dq_accr_i > Real(0.0)) {
+                                    Real ratio_h = (qi_pre_h + dq_accr_i) / qi_pre_h;
+                                    zi_k *= ratio_h * ratio_h;
+                                }
+                                Real dq_new_h = dqf - dq_accr_i;
+                                if (dq_new_h > q_tiny && dn_f > Real(0.0)) {
+                                    zi_k += p3_zi_from_moments(dq_new_h, dn_f, Real(100.0), Real(4.0));
+                                }
+                            } else {
+                                (void)qi_pre_h;
+                                (void)dq_accr_i;
+                            }
                         }
                         th_tot += (lf_r / (cp_r * pi_tot)) * dqf;
                         T = Kokkos::max(Real(150.0), Kokkos::min(Real(380.0), th_tot * pi_tot));
@@ -1053,11 +1744,17 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                             qir2_k += dqf;
                             bir2_k += dqf / Real(900.0);
                             ni2_k  += nr_k;
+                            if constexpr (Enable3Mom) {
+                                zi2_k += p3_zi_from_moments(dqf, Kokkos::max(Real(1.0), nr_k), Real(900.0), Real(1.0));
+                            }
                         } else {
                             qi_k  += dqf;
                             qir_k += dqf;
                             bir_k += dqf / Real(900.0);
                             ni_k  += nr_k;
+                            if constexpr (Enable3Mom) {
+                                zi_k += p3_zi_from_moments(dqf, Kokkos::max(Real(1.0), nr_k), Real(900.0), Real(1.0));
+                            }
                         }
                         qr_k = Real(0.0);
                         nr_k = Real(0.0);
@@ -1083,9 +1780,15 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                         if (ni_k < n_cooper) {
                             Real dn_nuc = n_cooper - ni_k;
                             Real dq_nuc = Kokkos::min(Real(0.5) * super_i, dn_nuc * Real(1.0e-12));
+                            Real dn_add = dq_nuc / Real(1.0e-12);
                             qv_k -= dq_nuc;
                             qi_k += dq_nuc;
-                            ni_k += dq_nuc / Real(1.0e-12);
+                            ni_k += dn_add;
+                            if constexpr (Enable3Mom) {
+                                if (dq_nuc > q_tiny) {
+                                    zi_k += p3_zi_from_moments(dq_nuc, dn_add, Real(100.0), Real(4.0));
+                                }
+                            }
                             th_tot += (ls_r / (cp_r * pi_tot)) * dq_nuc;
                             T = Kokkos::max(Real(150.0), Kokkos::min(Real(380.0), th_tot * pi_tot));
                         }
@@ -1104,11 +1807,18 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                         if constexpr (Enable2Cat) {
                             qi_k += dq_imm;
                             ni_k += dn_imm;
+                            if constexpr (Enable3Mom) {
+                                if (dq_imm > q_tiny && dn_imm > Real(0.0)) {
+                                    zi_k += p3_zi_from_moments(dq_imm, dn_imm, Real(100.0), Real(4.0));
+                                }
+                            }
                         } else {
                             Real fr_b = Real(0.0);
                             Real nuc_w_b = p3_bimodal_nuc_weight(qi_k, qir_k, fr_b);
+                            Real qi_pre_b = qi_k;
+                            Real dq_accr_i = Real(0.0);
                             if (fr_b > Real(0.5) && nuc_w_b < Real(0.99)) {
-                                Real dq_accr_i = (Real(1.0) - nuc_w_b) * dq_imm;
+                                dq_accr_i = (Real(1.0) - nuc_w_b) * dq_imm;
                                 Real rho_r_cur = (bir_k > Real(1.0e-15) && qir_k > q_tiny)
                                                      ? Kokkos::max(Real(100.0), Kokkos::min(Real(900.0), qir_k / bir_k))
                                                      : Real(500.0);
@@ -1117,6 +1827,20 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                             }
                             qi_k += dq_imm;
                             ni_k += nuc_w_b * dn_imm;
+                            if constexpr (Enable3Mom) {
+                                if (qi_pre_b > q_tiny && dq_accr_i > Real(0.0)) {
+                                    Real ratio_b = (qi_pre_b + dq_accr_i) / qi_pre_b;
+                                    zi_k *= ratio_b * ratio_b;
+                                }
+                                Real dq_new_b = dq_imm - dq_accr_i;
+                                Real dn_new_b = nuc_w_b * dn_imm;
+                                if (dq_new_b > q_tiny && dn_new_b > Real(0.0)) {
+                                    zi_k += p3_zi_from_moments(dq_new_b, dn_new_b, Real(100.0), Real(4.0));
+                                }
+                            } else {
+                                (void)qi_pre_b;
+                                (void)dq_accr_i;
+                            }
                         }
                         th_tot += (lf_r / (cp_r * pi_tot)) * dq_imm;
                         T = Kokkos::max(Real(150.0), Kokkos::min(Real(380.0), th_tot * pi_tot));
@@ -1135,11 +1859,21 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                             qir2_k += dq_rfrz;
                             bir2_k += dq_rfrz / Real(900.0);
                             ni2_k  += dn_rfrz;
+                            if constexpr (Enable3Mom) {
+                                if (dq_rfrz > q_tiny && dn_rfrz > Real(0.0)) {
+                                    zi2_k += p3_zi_from_moments(dq_rfrz, dn_rfrz, Real(900.0), Real(1.0));
+                                }
+                            }
                         } else {
                             qi_k  += dq_rfrz;
                             qir_k += dq_rfrz;
                             bir_k += dq_rfrz / Real(900.0);
                             ni_k  += dn_rfrz;
+                            if constexpr (Enable3Mom) {
+                                if (dq_rfrz > q_tiny && dn_rfrz > Real(0.0)) {
+                                    zi_k += p3_zi_from_moments(dq_rfrz, dn_rfrz, Real(900.0), Real(1.0));
+                                }
+                            }
                         }
                         th_tot += (lf_r / (cp_r * pi_tot)) * dq_rfrz;
                         T = Kokkos::max(Real(150.0), Kokkos::min(Real(380.0), th_tot * pi_tot));
@@ -1150,45 +1884,66 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                 if constexpr (Enable2Cat) {
                     if (qi2_k > q_tiny) {
                         if (T < t0_r) {
-                            p3_ice_subzero_step<true, true>(T, th_tot, pi_tot, p_tot, rho, dt_r,
-                                                            qv_k, qc_k, nc_k, qr_k, nr_k,
-                                                            qi2_k, qir2_k, bir2_k, ni2_k, qi_k, ni_k);
+                            p3_ice_subzero_step_impl<true, true, Enable3Mom>(
+                                T, th_tot, pi_tot, p_tot, rho, dt_r,
+                                qv_k, qc_k, nc_k, qr_k, nr_k,
+                                qi2_k, qir2_k, bir2_k, ni2_k, qi_k, ni_k, zi2_k, zi_k);
                         } else {
-                            p3_ice_melt_wetbulb<true>(T, th_tot, pi_tot, p_tot, rho, dt_r,
-                                                      qv_k, qr_k, nr_k, qi2_k, qir2_k, bir2_k, ni2_k);
+                            p3_ice_melt_wetbulb_impl<true, Enable3Mom>(
+                                T, th_tot, pi_tot, p_tot, rho, dt_r,
+                                qv_k, qr_k, nr_k, qi2_k, qir2_k, bir2_k, ni2_k, zi2_k);
                         }
                     }
                     if (qi_k > q_tiny) {
                         if (T < t0_r) {
-                            Real dummy_q = Real(0.0), dummy_n = Real(0.0);
-                            p3_ice_subzero_step<true, false>(T, th_tot, pi_tot, p_tot, rho, dt_r,
-                                                             qv_k, qc_k, nc_k, qr_k, nr_k,
-                                                             qi_k, qir_k, bir_k, ni_k, dummy_q, dummy_n);
+                            Real dummy_q = Real(0.0), dummy_n = Real(0.0), dummy_z = Real(0.0);
+                            p3_ice_subzero_step_impl<true, false, Enable3Mom>(
+                                T, th_tot, pi_tot, p_tot, rho, dt_r,
+                                qv_k, qc_k, nc_k, qr_k, nr_k,
+                                qi_k, qir_k, bir_k, ni_k, dummy_q, dummy_n, zi_k, dummy_z);
                         } else {
-                            p3_ice_melt_wetbulb<false>(T, th_tot, pi_tot, p_tot, rho, dt_r,
-                                                       qv_k, qr_k, nr_k, qi_k, qir_k, bir_k, ni_k);
+                            p3_ice_melt_wetbulb_impl<false, Enable3Mom>(
+                                T, th_tot, pi_tot, p_tot, rho, dt_r,
+                                qv_k, qr_k, nr_k, qi_k, qir_k, bir_k, ni_k, zi_k);
                         }
                     }
-                    p3_ice_sanitize<false>(qi_k, qir_k, bir_k, ni_k);
-                    p3_ice_sanitize<true>(qi2_k, qir2_k, bir2_k, ni2_k);
-                    p3_ice_intercategory_transfers(T, rho, dt_r,
-                                                   qi_k, qir_k, bir_k, ni_k,
-                                                   qi2_k, qir2_k, bir2_k, ni2_k);
-                    p3_ice_sanitize<false>(qi_k, qir_k, bir_k, ni_k);
-                    p3_ice_sanitize<true>(qi2_k, qir2_k, bir2_k, ni2_k);
+                    if constexpr (Enable3Mom) {
+                        p3_ice_sanitize_3m<false>(qi_k, qir_k, bir_k, ni_k, zi_k);
+                        p3_ice_sanitize_3m<true>(qi2_k, qir2_k, bir2_k, ni2_k, zi2_k);
+                    } else {
+                        p3_ice_sanitize<false>(qi_k, qir_k, bir_k, ni_k);
+                        p3_ice_sanitize<true>(qi2_k, qir2_k, bir2_k, ni2_k);
+                    }
+                    p3_ice_intercategory_transfers_impl<Enable3Mom>(
+                        T, rho, dt_r,
+                        qi_k, qir_k, bir_k, ni_k,
+                        qi2_k, qir2_k, bir2_k, ni2_k, zi_k, zi2_k);
+                    if constexpr (Enable3Mom) {
+                        p3_ice_sanitize_3m<false>(qi_k, qir_k, bir_k, ni_k, zi_k);
+                        p3_ice_sanitize_3m<true>(qi2_k, qir2_k, bir2_k, ni2_k, zi2_k);
+                    } else {
+                        p3_ice_sanitize<false>(qi_k, qir_k, bir_k, ni_k);
+                        p3_ice_sanitize<true>(qi2_k, qir2_k, bir2_k, ni2_k);
+                    }
                 } else {
                     if (qi_k > q_tiny) {
                         if (T < t0_r) {
-                            Real dummy_q = Real(0.0), dummy_n = Real(0.0);
-                            p3_ice_subzero_step<false, false>(T, th_tot, pi_tot, p_tot, rho, dt_r,
-                                                              qv_k, qc_k, nc_k, qr_k, nr_k,
-                                                              qi_k, qir_k, bir_k, ni_k, dummy_q, dummy_n);
+                            Real dummy_q = Real(0.0), dummy_n = Real(0.0), dummy_z = Real(0.0);
+                            p3_ice_subzero_step_impl<false, false, Enable3Mom>(
+                                T, th_tot, pi_tot, p_tot, rho, dt_r,
+                                qv_k, qc_k, nc_k, qr_k, nr_k,
+                                qi_k, qir_k, bir_k, ni_k, dummy_q, dummy_n, zi_k, dummy_z);
                         } else {
-                            p3_ice_melt_wetbulb<false>(T, th_tot, pi_tot, p_tot, rho, dt_r,
-                                                       qv_k, qr_k, nr_k, qi_k, qir_k, bir_k, ni_k);
+                            p3_ice_melt_wetbulb_impl<false, Enable3Mom>(
+                                T, th_tot, pi_tot, p_tot, rho, dt_r,
+                                qv_k, qr_k, nr_k, qi_k, qir_k, bir_k, ni_k, zi_k);
                         }
                     }
-                    p3_ice_sanitize<false>(qi_k, qir_k, bir_k, ni_k);
+                    if constexpr (Enable3Mom) {
+                        p3_ice_sanitize_3m<false>(qi_k, qir_k, bir_k, ni_k, zi_k);
+                    } else {
+                        p3_ice_sanitize<false>(qi_k, qir_k, bir_k, ni_k);
+                    }
                 }
             }
 
@@ -1283,23 +2038,39 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
             col.nc(k)  = (qc_k > q_tiny) ? Kokkos::max(Real(0.0), nc_k) : Real(0.0);
             col.qr(k)  = qr_w;
             col.nr(k)  = (qr_k > q_tiny) ? Kokkos::max(Real(0.0), nr_k) : Real(0.0);
-            Real dq_bf = (qc_w - static_cast<Real>(col.qc(k))) +
-                         (qr_w - static_cast<Real>(col.qr(k)));
+            Real dq_liq_bf = (qc_w - static_cast<Real>(col.qc(k))) +
+                             (qr_w - static_cast<Real>(col.qr(k)));
+            Real dq_ice_bf = Real(0.0);
             if (qr_k > q_tiny) k_top_rain = k;
             if (enable_ice) {
                 col.qi(k)  = qi_k;
                 col.qir(k) = qir_k;
                 col.bir(k) = bir_k;
                 col.ni(k)  = (qi_k > q_tiny) ? ni_k : Real(0.0);
-                dq_bf += (qi_k - static_cast<Real>(col.qi(k)));
+                if constexpr (Enable3Mom) {
+                    col.set_zi1(k, (qi_k > q_tiny) ? zi_k : Real(0.0));
+                }
+                dq_ice_bf += (qi_k - static_cast<Real>(col.qi(k)));
                 if (qi_k > q_tiny) k_top_ice = k;
                 if constexpr (Enable2Cat) {
                     col.set_ice2(k, qi2_k, qir2_k, bir2_k, (qi2_k > q_tiny) ? ni2_k : Real(0.0));
-                    dq_bf += (qi2_k - col.get_qi2(k));
+                    if constexpr (Enable3Mom) {
+                        col.set_zi2(k, (qi2_k > q_tiny) ? zi2_k : Real(0.0));
+                    }
+                    dq_ice_bf += (qi2_k - col.get_qi2(k));
                     if (qi2_k > q_tiny) k_top_ice2 = k;
                 }
             }
-            col.qv(k) = (dq_bf != Real(0.0) && qv_w + dq_bf >= Real(0.0)) ? (qv_w + dq_bf) : qv_w;
+            const Real dq_bf = dq_liq_bf + dq_ice_bf;
+            if (dq_bf != Real(0.0) && qv_w + dq_bf >= Real(0.0)) {
+                col.qv(k) = qv_w + dq_bf;
+                if constexpr (Enable3Mom) {
+                    // Exact First-Law moist enthalpy closure for BFloat16 storage quantization
+                    col.thp(k) -= (lv_r * dq_liq_bf + ls_r * dq_ice_bf) / (cp_r * pi_tot);
+                }
+            } else {
+                col.qv(k) = qv_w;
+            }
         }
 
         // Exact clear-sky early exit: if no level was active and nothing can sediment,
@@ -1307,7 +2078,13 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
         const bool col_has_rain = (k_top_rain >= 0);
         const bool col_has_ice  = (k_top_ice >= 0);
         const bool col_has_ice2 = (k_top_ice2 >= 0);
-        if (!col_any_active && !col_has_rain && !col_has_ice && !col_has_ice2) break;
+        if (!col_any_active && !col_has_rain && !col_has_ice && !col_has_ice2) {
+            if constexpr (EnableSmoke) {
+                const Real dt_rem = dt_r * static_cast<Real>(nsub - sub);
+                p3_smoke_scav_and_dry_dep<Enable2Cat>(col, buf, nz, dt_rem, f_land, enable_ice, false);
+            }
+            break;
+        }
 
         // Narrow subsequent substep scans to the highest active/sedimenting level
         // (sedimentation only moves condensate downward, so dry levels above stay inactive).
@@ -1318,7 +2095,20 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
         // Phase 2: Exactly Mass-Conserving Top-Down Implicit Sedimentation with
         //          Decoupled Split (n_sed_rain, n_sed_ice, n_sed_ice2) Courant Substepping &
         //          Sequential Column-Local Buffer Reuse (0 B extra SMEM for Cat 2!)
-        if (!col_has_rain && !col_has_ice && !col_has_ice2) continue;
+        if (!col_has_rain && !col_has_ice && !col_has_ice2) {
+            if constexpr (EnableSmoke) {
+                p3_smoke_scav_and_dry_dep<Enable2Cat>(col, buf, nz, dt_r, f_land, enable_ice, false);
+            }
+            continue;
+        }
+
+        if constexpr (EnableSmoke) {
+            const int k_clr = (nz < P3_SED_BUF) ? nz : P3_SED_BUF;
+            for (int k = 0; k < k_clr; ++k) {
+                buf.fr_flux(k) = Real(0.0);
+                buf.fi_flux(k) = Real(0.0);
+            }
+        }
 
         // 2A. Rain Sedimentation [0 .. k_top_rain]
         if (col_has_rain) {
@@ -1345,6 +2135,7 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
 
             const int n_sed_r = Kokkos::max(1, Kokkos::min(16, static_cast<int>(Kokkos::ceil(cfl_r))));
             const SolverReal dt_sed_r = dt_s / static_cast<SolverReal>(n_sed_r);
+            const Real inv_nsed_r = Real(1.0) / static_cast<Real>(n_sed_r);
 
             if (n_sed_r == 1) {
                 // Zero-copy single-pass sweep (eliminates all local/SMEM buffer traffic when CFL <= 1)
@@ -1368,6 +2159,9 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                     const SolverReal denom_qr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_m);
                     const SolverReal qr_new   = (mass_k * static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr) / denom_qr;
                     flux_qr = rho_k * static_cast<SolverReal>(vtr_m) * qr_new;
+                    if constexpr (EnableSmoke) {
+                        if (k < P3_SED_BUF) buf.fr_flux(k) += static_cast<Real>(flux_qr);
+                    }
                     const SolverReal denom_nr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_n);
                     const SolverReal nr_new   = (mass_k * static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr) / denom_nr;
                     flux_nr = rho_k * static_cast<SolverReal>(vtr_n) * nr_new;
@@ -1382,7 +2176,13 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                         } else {
                             flux_qr = SolverReal(0.0);
                             const Real dq_rem = static_cast<Real>((f_exact * dt_sed_r) / mass_k);
-                            if (col.qv(k) + dq_rem >= Real(0.0)) col.qv(k) += dq_rem;
+                            if (col.qv(k) + dq_rem >= Real(0.0)) {
+                                col.qv(k) += dq_rem;
+                                if constexpr (Enable3Mom) {
+                                    const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
+                                    col.thp(k) -= (lv_r / (cp_r * pi_k)) * dq_rem;
+                                }
+                            }
                         }
                     }
                 }
@@ -1411,6 +2211,9 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                         const SolverReal denom_qr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_m);
                         const SolverReal qr_new   = (mass_k * static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr) / denom_qr;
                         flux_qr = rho_k * static_cast<SolverReal>(vtr_m) * qr_new;
+                        if constexpr (EnableSmoke) {
+                            buf.fr_flux(k) += static_cast<Real>(flux_qr) * inv_nsed_r;
+                        }
 
                         const SolverReal denom_nr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_n);
                         const SolverReal nr_new   = (mass_k * static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr) / denom_nr;
@@ -1428,6 +2231,10 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                     if (dq_r != Real(0.0)) {
                         if (col.qv(k) + dq_r >= Real(0.0)) {
                             col.qv(k) += dq_r;
+                            if constexpr (Enable3Mom) {
+                                const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
+                                col.thp(k) -= (lv_r / (cp_r * pi_k)) * dq_r;
+                            }
                         } else {
                             const SolverReal dm_r = static_cast<SolverReal>(buf.mass(k)) * static_cast<SolverReal>(dq_r);
                             if (precip_rain_acc + dm_r >= SolverReal(0.0)) precip_rain_acc += dm_r;
@@ -1454,6 +2261,9 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                         const SolverReal denom_qr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_m);
                         const SolverReal qr_new   = (mass_k * static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr) / denom_qr;
                         flux_qr = rho_k * static_cast<SolverReal>(vtr_m) * qr_new;
+                        if constexpr (EnableSmoke) {
+                            if (k < P3_SED_BUF) buf.fr_flux(k) += static_cast<Real>(flux_qr) * inv_nsed_r;
+                        }
                         const SolverReal denom_nr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_n);
                         const SolverReal nr_new   = (mass_k * static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr) / denom_nr;
                         flux_nr = rho_k * static_cast<SolverReal>(vtr_n) * nr_new;
@@ -1468,36 +2278,60 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                             } else {
                                 flux_qr = SolverReal(0.0);
                                 const Real dq_rem = static_cast<Real>((f_exact * dt_sed_r) / mass_k);
-                                if (col.qv(k) + dq_rem >= Real(0.0)) col.qv(k) += dq_rem;
+                                if (col.qv(k) + dq_rem >= Real(0.0)) {
+                                    col.qv(k) += dq_rem;
+                                    if constexpr (Enable3Mom) {
+                                        const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
+                                        col.thp(k) -= (lv_r / (cp_r * pi_k)) * dq_rem;
+                                    }
+                                }
                             }
                         }
                     }
                     precip_rain_acc += dt_sed_r * flux_qr;
                 }
             }
+            if constexpr (!EnableSmoke) {
+                (void)inv_nsed_r;
+            }
             col.add_precip_rain(static_cast<Real>(precip_rain_acc));
         }
 
         // 2B. Cat-1 Ice Sedimentation [0 .. k_top_ice]
         if (col_has_ice) {
-            p3_sediment_ice_column<false>(col, buf, k_top_ice, k_metric_loaded, dt_r, dt_s);
+            p3_sediment_ice_column<false, Enable3Mom, EnableSmoke>(
+                col, buf, k_top_ice, k_metric_loaded, dt_r, dt_s);
         }
 
         // 2C. Cat-2 Graupel/Hail Sedimentation [0 .. k_top_ice2] (reuses buf.s0..s3 -> 0 B extra SMEM!)
         if constexpr (Enable2Cat) {
             if (col_has_ice2) {
-                p3_sediment_ice_column<true>(col, buf, k_top_ice2, k_metric_loaded, dt_r, dt_s);
+                p3_sediment_ice_column<true, Enable3Mom, EnableSmoke>(
+                    col, buf, k_top_ice2, k_metric_loaded, dt_r, dt_s);
             }
+        }
+
+        // 2D. W3.3B Wildfire Smoke Wet Scavenging & Surface Dry Deposition
+        if constexpr (EnableSmoke) {
+            p3_smoke_scav_and_dry_dep<Enable2Cat>(col, buf, nz, dt_r, f_land, enable_ice, true);
         }
     }
 }
 
 // Backward-compatible default entry point (thread-local buffer + zero-copy n_sed == 1 fast path)
-template <bool Enable2Cat = false, typename ColumnAccessor>
+template <bool Enable2Cat = false, bool Enable3Mom = false, bool EnableSmoke = false, typename ColumnAccessor>
 ECHO_INLINE void step_p3_column(ColumnAccessor& col, int nz, double dt,
-                                bool enable_ice, Real nc0, int n_substeps = 1) {
-    LocalP3SedBuf buf;
-    step_p3_column_impl<Enable2Cat>(col, buf, nz, dt, enable_ice, nc0, n_substeps);
+                                bool enable_ice, Real nc0, int n_substeps = 1,
+                                bool smoke_ccn_feedback = false) {
+    if constexpr (Enable3Mom || EnableSmoke) {
+        LocalP3SedBufExt buf;
+        step_p3_column_impl<Enable2Cat, Enable3Mom, EnableSmoke>(
+            col, buf, nz, dt, enable_ice, nc0, n_substeps, smoke_ccn_feedback);
+    } else {
+        LocalP3SedBuf buf;
+        step_p3_column_impl<Enable2Cat, false, false>(
+            col, buf, nz, dt, enable_ice, nc0, n_substeps, false);
+    }
 }
 
 // TeamPolicy / GPU shared-memory entry point (0 B thread-local spill; caller provides
@@ -1507,7 +2341,7 @@ ECHO_INLINE void step_p3_column_smem(ColumnAccessor& col, Real* smem_base, int t
                                      int nz, double dt, bool enable_ice,
                                      Real nc0, int n_substeps = 1) {
     SmemP3SedBuf buf{smem_base, tid, stride};
-    step_p3_column_impl<Enable2Cat>(col, buf, nz, dt, enable_ice, nc0, n_substeps);
+    step_p3_column_impl<Enable2Cat, false, false>(col, buf, nz, dt, enable_ice, nc0, n_substeps, false);
 }
 
 }  // namespace echo::microphysics
