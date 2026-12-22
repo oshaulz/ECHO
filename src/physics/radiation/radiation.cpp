@@ -8,11 +8,13 @@ namespace {
 struct CGridRadColumn {
     int e, j, i;
     bool has_2cat;
+    bool has_smoke;
     Real h1_c, h2_c;
     View4D<Real> v_thp, v_pip, v_qv;
     View4D<StorageReal> v_qc, v_nc, v_qi, v_qir, v_bir, v_ni;
     View4D<Real> v_tke;
     View4D<StorageReal> v_qi2;
+    View4D<StorageReal> v_q_smoke;
     View4D<StorageReal> v_rad;
     ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
     Grid::MetricView v_z_s, v_dz_s;
@@ -48,6 +50,7 @@ struct CGridRadColumn {
     ECHO_INLINE Real bir(int k) const { return static_cast<Real>(v_bir(e, k, j, i)); }
     ECHO_INLINE Real ni(int k) const  { return static_cast<Real>(v_ni(e, k, j, i)); }
     ECHO_INLINE Real qi2(int k) const { return has_2cat ? static_cast<Real>(v_qi2(e, k, j, i)) : Real(0.0); }
+    ECHO_INLINE Real q_smoke(int k) const { return has_smoke ? static_cast<Real>(v_q_smoke(e, k, j, i)) : Real(0.0); }
     ECHO_INLINE Real tke(int k) const { return v_tke(e, k, j, i); }
 
     ECHO_INLINE void set_sfc_fluxes(Real sw_dn, Real sw_net, Real lw_dn, Real lw_net) {
@@ -65,7 +68,9 @@ struct CGridRadColumn {
 }  // namespace
 
 void compute_radiation(const Grid& grid, const ReferenceState& ref,
-                       const ModelConfig& mcfg, State& state, double sim_time_s) {
+                       const ModelConfig& mcfg, State& state, double sim_time_s,
+                       const View4D<StorageReal>* q_smoke_ptr,
+                       bool enable_smoke_rad) {
     if (!mcfg.enable_radiation) return;
 
     const int ne = grid.cfg.n_ens;
@@ -79,6 +84,8 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
     const bool has_moist = mcfg.enable_microphysics;
     const bool has_ice = mcfg.enable_microphysics && mcfg.enable_p3_ice;
     const bool has_2cat = has_ice && mcfg.enable_p3_2cat_ice && state.has_p3_2cat();
+    const bool has_smoke = enable_smoke_rad && (q_smoke_ptr != nullptr) && (q_smoke_ptr->size() > 0);
+    View4D<StorageReal> q_smoke_v = has_smoke ? *q_smoke_ptr : View4D<StorageReal>{};
 
     auto thp = state.theta_p;
     auto pip = state.pi_p;
@@ -123,14 +130,14 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
             make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
             KOKKOS_LAMBDA(int e, int j, int i) {
                 CGridRadColumn col{
-                    e, j, i, has_2cat, h1(j, i), h2(j, i),
-                    thp, pip, qv, qc, nc, qi, qir, bir, ni, tke, qi2, rad,
+                    e, j, i, has_2cat, has_smoke, h1(j, i), h2(j, i),
+                    thp, pip, qv, qc, nc, qi, qir, bir, ni, tke, qi2, q_smoke_v, rad,
                     th_bar, pi_bar, rho_bar, z_s, dz_s,
                     lat, lon, land_mask, ice_frac, alb_land, em_land,
                     slope_x, slope_y, sky_view,
                     snow_swe, t_skin, sw_down, sw_net_sfc, lw_down, lw_net_sfc
                 };
-                compute_radiation_column<64>(col, nz, doy, utc_now, has_moist, has_ice);
+                compute_radiation_column<64>(col, nz, doy, utc_now, has_moist, has_ice, has_smoke);
             });
     } else {
         Kokkos::parallel_for(
@@ -138,14 +145,14 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
             make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
             KOKKOS_LAMBDA(int e, int j, int i) {
                 CGridRadColumn col{
-                    e, j, i, has_2cat, h1(j, i), h2(j, i),
-                    thp, pip, qv, qc, nc, qi, qir, bir, ni, tke, qi2, rad,
+                    e, j, i, has_2cat, has_smoke, h1(j, i), h2(j, i),
+                    thp, pip, qv, qc, nc, qi, qir, bir, ni, tke, qi2, q_smoke_v, rad,
                     th_bar, pi_bar, rho_bar, z_s, dz_s,
                     lat, lon, land_mask, ice_frac, alb_land, em_land,
                     slope_x, slope_y, sky_view,
                     snow_swe, t_skin, sw_down, sw_net_sfc, lw_down, lw_net_sfc
                 };
-                compute_radiation_column<RAD_MAX_NZ>(col, nz, doy, utc_now, has_moist, has_ice);
+                compute_radiation_column<RAD_MAX_NZ>(col, nz, doy, utc_now, has_moist, has_ice, has_smoke);
             });
     }
 }

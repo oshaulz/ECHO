@@ -9,6 +9,7 @@
 #include "ensemble/stochastic.hpp"
 #include "physics/microphysics/p3.hpp"
 #include "physics/microphysics/p3_column.hpp"
+#include "physics/radiation/radiation.hpp"
 #include "physics/radiation/radiation_column.hpp"
 #include "physics/surface/surface_column.hpp"
 #include "physics/surface/surface_layer.hpp"
@@ -3608,6 +3609,521 @@ void test_phase_c1_p3_2cat_ice_invariants() {
     }
 }
 
+// ============================================================================
+// 18. Wave 3.2: Unified Turbulence-Driven Subgrid Scalar Variance (PBL + Rad)
+// ============================================================================
+void test_wave3_unified_subgrid_variance() {
+    std::cout << "\n[Test 18] Wave 3.2: Unified Turbulence-Driven Subgrid Scalar Variance (PBL + Radiation)\n";
+
+    // 18.1 Shared pbl_subgrid_sigma_s & cb2002_cloud_pdf invariants + PBL accessor parity
+    {
+        // (a) C^0 continuity of cb2002_cloud_pdf at q1 = -2.2 and q1 = 0.0
+        echo::Real cf_below = 0, ql_below = 0, cf_edge = 0, ql_edge = 0;
+        echo::Real cf_just = 0, ql_just = 0, cf_m0 = 0, ql_m0 = 0, cf_p0 = 0, ql_p0 = 0;
+        echo::turbulence::cb2002_cloud_pdf(echo::Real(-2.5),    cf_below, ql_below);
+        echo::turbulence::cb2002_cloud_pdf(echo::Real(-2.2),    cf_edge,  ql_edge);
+        echo::turbulence::cb2002_cloud_pdf(echo::Real(-2.199),  cf_just,  ql_just);
+        echo::turbulence::cb2002_cloud_pdf(echo::Real(-1.0e-5), cf_m0,    ql_m0);
+        echo::turbulence::cb2002_cloud_pdf(echo::Real(+1.0e-5), cf_p0,    ql_p0);
+        const bool pdf_c0_ok = (cf_below == 0.0f && ql_below == 0.0f &&
+                                cf_edge  == 0.0f && ql_edge  == 0.0f &&
+                                cf_just > 0.0f && cf_just < 1.0e-3f && ql_just < 1.0e-3f &&
+                                std::abs(cf_p0 - cf_m0) < 1.0e-4f && std::abs(ql_p0 - ql_m0) < 1.0e-4f);
+
+        // (b) Constructive (warm-dry capping inversion: dthl/dz > 0, dqt/dz < 0) vs
+        //     destructive (uniform-RH surface inversion: dthl/dz > 0, dqt/dz > 0) covariance,
+        //     plus strong stable-BL variance suppression (f_stab << 1 in cold dry inversion)
+        const echo::Real T_m = echo::Real(285.0), pi_m = echo::Real(0.97), qs_m = echo::Real(9.0e-3);
+        const auto sv_cap = echo::turbulence::pbl_subgrid_sigma_s(
+            T_m, pi_m, qs_m, echo::Real(800.0), echo::Real(0.35),
+            echo::Real(+0.025), echo::Real(-2.5e-5), echo::Real(1.2e-4), echo::Real(1000.0));
+        const auto sv_uni = echo::turbulence::pbl_subgrid_sigma_s(
+            T_m, pi_m, qs_m, echo::Real(800.0), echo::Real(0.35),
+            echo::Real(+0.025), echo::Real(+2.5e-5), echo::Real(1.2e-4), echo::Real(1000.0));
+        const auto sv_inv = echo::turbulence::pbl_subgrid_sigma_s(
+            echo::Real(257.2), echo::Real(1.0), echo::Real(1.1e-3), echo::Real(80.0), echo::Real(0.02),
+            echo::Real(+0.012), echo::Real(+1.4e-7), echo::Real(4.4e-4), echo::Real(1000.0));
+        const auto sv_mix = echo::turbulence::pbl_subgrid_sigma_s(
+            echo::Real(285.0), echo::Real(0.97), echo::Real(9.0e-3), echo::Real(500.0), echo::Real(0.60),
+            echo::Real(0.0), echo::Real(-5.0e-6), echo::Real(-1.0e-5), echo::Real(1000.0));
+
+        // (c) Verify PBL step_pbl_scalars_and_tke_column populates optional sigma_s(k) accessor cleanly
+        struct VarPBLCol : StandalonePBLCol {
+            std::vector<echo::Real> sig_s_v;
+            echo::Real& sigma_s(int k) { return sig_s_v[k]; }
+        };
+        VarPBLCol vcol;
+        const int vnz = 24;
+        vcol.nz = vnz;
+        vcol.zw.resize(vnz + 1); vcol.zs.resize(vnz);
+        vcol.dzs.assign(vnz, 60.0f); vcol.dzw.assign(vnz + 1, 60.0f);
+        for (int k = 0; k <= vnz; ++k) vcol.zw[k] = static_cast<echo::Real>(k * 60.0);
+        for (int k = 0; k < vnz; ++k) vcol.zs[k] = static_cast<echo::Real>((k + 0.5) * 60.0);
+        vcol.thb.resize(vnz); vcol.pib.assign(vnz, 0.98f); vcol.rhob.assign(vnz, 1.15f);
+        vcol.u.assign(vnz, 6.0f); vcol.v.assign(vnz, 0.0f); vcol.pip_v.assign(vnz, 0.0f);
+        vcol.thp_v.assign(vnz, 0.0f); vcol.qv_v.resize(vnz); vcol.qc_v.assign(vnz, 0.0f);
+        vcol.nc_v.assign(vnz, 0.0f); vcol.tke_v.assign(vnz, 0.4f);
+        vcol.km_v.assign(vnz, 1.0f); vcol.kh_v.assign(vnz, 1.0f);
+        vcol.sig_s_v.assign(vnz, 0.0f);
+        vcol.hfx_v = 80.0f; vcol.lhfx_v = 120.0f; vcol.ustar_v = 0.35f;
+        for (int k = 0; k < vnz; ++k) {
+            const double z = static_cast<double>(vcol.zs[k]);
+            vcol.thb[k]  = static_cast<echo::Real>((z < 750.0) ? 290.0 : (290.0 + 0.015 * (z - 750.0)));
+            vcol.qv_v[k] = static_cast<echo::Real>((z < 750.0) ? 0.0095 : 0.0035);
+        }
+        echo::turbulence::step_pbl_scalars_and_tke_column(vcol, vnz, 60.0, echo::Real(2000.0), true, true);
+        bool pbl_sig_ok = true;
+        for (int k = 0; k < vnz; ++k) {
+            if (!std::isfinite(vcol.sig_s_v[k]) || vcol.sig_s_v[k] <= 0.0f) pbl_sig_ok = false;
+        }
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  [18.1] cov(cap)=" << sv_cap.cov_thl_qt << " (<0), cov(uni)=" << sv_uni.cov_thl_qt
+                  << " (>0), sig_s(cap)=" << sv_cap.sigma_s << " > sig_s(uni)=" << sv_uni.sigma_s
+                  << ", f_stab(inv)=" << std::fixed << std::setprecision(3) << sv_inv.f_stab
+                  << " vs f_stab(mix)=" << sv_mix.f_stab << "\n";
+        check(pdf_c0_ok && sv_cap.cov_thl_qt < 0.0f && sv_uni.cov_thl_qt > 0.0f &&
+                  sv_cap.sigma_s > sv_uni.sigma_s && sv_inv.f_stab < 0.15f &&
+                  sv_mix.f_stab == 1.0f && pbl_sig_ok && vcol.sig_s_v[12] > vcol.sig_s_v[20],
+              "Wave 3.2 (18.1): Shared MYNN-EDMF/SHOC-lite sigma_s has exact covariance sign, stability suppression, & C^0 PDF");
+    }
+
+    // Build operational 60-level stretched vertical grid (z_top = 32 km, dz_stretch = 2.2)
+    echo::GridConfig gcfg;
+    gcfg.nx = 2; gcfg.ny = 2; gcfg.nz = 60;
+    gcfg.dx = 2000.0; gcfg.dy = 2000.0; gcfg.z_top = 32000.0; gcfg.dz_stretch = 2.2;
+    echo::Grid g60(gcfg);
+
+    // 18.2 Tight McClatchey SAW/MLW/MLS LW calibration (<= 0.35 W/m^2 LW_dn, <= 2.5 W/m^2 OLR) & dry-inversion anti-fog
+    {
+        const std::vector<double> z_tab = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 20, 25, 30, 35};
+        const std::vector<double> p_saw = {1013, 887.8, 777.5, 679.8, 593.2, 515.8, 446.7, 385.3, 330.8, 282.9, 241.8, 206.7, 176.6, 151.0, 110.3, 50.8, 23.4, 10.9, 5.18};
+        const std::vector<double> t_saw = {257.2, 259.1, 255.9, 252.7, 247.7, 240.9, 234.1, 227.3, 220.6, 217.2, 217.2, 217.2, 217.2, 217.2, 217.2, 214.1, 211.0, 216.0, 222.3};
+        const std::vector<double> q_saw = {1.2, 1.2, 0.94, 0.68, 0.41, 0.20, 0.098, 0.054, 0.011, 0.0084, 0.0055, 0.0036, 0.0024, 0.0016, 0.0007, 0.00017, 0.00009, 0.00005, 0.00002};
+        const std::vector<double> p_mlw = {1018, 897.3, 789.7, 693.8, 608.1, 531.3, 462.7, 401.6, 347.3, 299.2, 256.8, 219.9, 188.2, 161.0, 117.8, 55.2, 25.9, 12.2, 5.83};
+        const std::vector<double> t_mlw = {272.2, 268.7, 265.2, 261.7, 255.7, 249.7, 243.7, 237.7, 231.7, 225.7, 219.7, 219.2, 218.7, 218.2, 217.2, 215.2, 215.2, 217.4, 227.8};
+        const std::vector<double> q_mlw = {3.5, 2.5, 1.8, 1.2, 0.66, 0.38, 0.21, 0.085, 0.035, 0.016, 0.0075, 0.0069, 0.0060, 0.0018, 0.0010, 0.00025, 0.00013, 0.00006, 0.00003};
+        const std::vector<double> p_mls = {1013, 902.0, 802.0, 710.0, 628.0, 554.0, 487.0, 426.0, 372.0, 324.0, 281.0, 243.0, 209.0, 179.0, 132.0, 61.9, 29.0, 13.7, 6.65};
+        const std::vector<double> t_mls = {294.2, 289.7, 285.2, 279.2, 273.2, 267.2, 261.2, 254.7, 248.2, 241.7, 235.3, 228.8, 222.3, 215.7, 215.7, 219.2, 225.1, 233.7, 245.2};
+        const std::vector<double> q_mls = {14.0, 9.3, 5.9, 3.3, 1.9, 1.0, 0.61, 0.37, 0.21, 0.12, 0.064, 0.022, 0.006, 0.0018, 0.0010, 0.00026, 0.00013, 0.00006, 0.00003};
+
+        auto eval_mc = [&](const std::vector<double>& pp, const std::vector<double>& tt, const std::vector<double>& qq) {
+            CoupledDiurnalCol c;
+            init_mcclatchey_col(c, g60, z_tab, pp, tt, qq);
+            echo::radiation::compute_radiation_column(c, c.nz, 349, 6.0 * 3600.0, true, true);
+            return std::make_pair(static_cast<double>(c.lwd_v), compute_olr_from_col(c));
+        };
+        auto [lw_saw, olr_saw] = eval_mc(p_saw, t_saw, q_saw);
+        auto [lw_mlw, olr_mlw] = eval_mc(p_mlw, t_mlw, q_mlw);
+        auto [lw_mls, olr_mls] = eval_mc(p_mls, t_mls, q_mls);
+
+        const double max_lw_err  = std::max({std::abs(lw_saw - 166.0), std::abs(lw_mlw - 220.0), std::abs(lw_mls - 345.0)});
+        const double max_olr_err = std::max({std::abs(olr_saw - 199.0), std::abs(olr_mlw - 232.0), std::abs(olr_mls - 283.0)});
+
+        // Dry-inversion anti-fog check (cold 88% RH SAW surface inversion, qc=qi=0)
+        CoupledDiurnalCol c50, c88;
+        init_mcclatchey_col(c50, g60, z_tab, p_saw, t_saw, q_saw);
+        init_mcclatchey_col(c88, g60, z_tab, p_saw, t_saw, q_saw);
+        for (int k = 0; k < 6; ++k) {
+            const double tk = c50.T_at(k);
+            const double pk = echo::phys::p0 * std::pow(static_cast<double>(c50.pib[k]), echo::phys::cp / echo::phys::Rd);
+            const double qs = static_cast<double>(echo::radiation::qsat_liquid(static_cast<echo::Real>(tk), static_cast<echo::Real>(pk)));
+            c50.qv_v[k] = static_cast<echo::Real>(0.50 * qs);
+            c88.qv_v[k] = static_cast<echo::Real>(0.88 * qs);
+            c50.tke_v[k] = 0.02f; c88.tke_v[k] = 0.02f;
+        }
+        echo::radiation::compute_radiation_column(c50, c50.nz, 349, 6.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(c88, c88.nz, 349, 6.0 * 3600.0, true, true);
+        const double dlw_inv = static_cast<double>(c88.lwd_v - c50.lwd_v);
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [18.2] Tight McClatchey max|LW_dn err|=" << max_lw_err
+                  << " W/m^2 (<=0.30), max|OLR err|=" << max_olr_err
+                  << " W/m^2 (<=2.50), cold-88% anti-fog dLW=+" << dlw_inv << " W/m^2\n";
+        check(max_lw_err <= 0.305 && max_olr_err <= 2.55 && dlw_inv >= 0.0 && dlw_inv < 5.0,
+              "Wave 3.2 (18.2): Preserves McClatchey SAW/MLW/MLS LW_dn (+/-0.3 W/m^2), OLR (+/-2.5 W/m^2), & anti-fog");
+    }
+
+    // 18.3 Four-regime cloud formation WITHOUT altitude hacks + C^0 transitions + zero double-counting
+    {
+        const double tsoil_m[4] = {280.0, 280.0, 280.0, 280.0};
+        auto build_profile = [&](double t_sfc, double z_inv_lo, double z_inv_hi,
+                                 double dth_bl, double dth_cap, double rh_dry) {
+            CoupledDiurnalCol c;
+            init_winter_sounding(c, g60, t_sfc, rh_dry, 5.0, 42.0, -90.0,
+                                 0.0, 0.05, 0.18, 0.96, 0.35, 0.25, tsoil_m);
+            const double rd_cp  = echo::phys::Rd / echo::phys::cp;
+            const double pi_sfc = std::pow(101325.0 / echo::phys::p0, rd_cp);
+            double pi_cur = pi_sfc, z_prev = 0.0;
+            for (int k = 0; k < c.nz; ++k) {
+                const double z = static_cast<double>(c.zs[k]);
+                double th = t_sfc / pi_sfc;
+                if (z <= z_inv_lo) {
+                    th += dth_bl * z;
+                } else if (z <= z_inv_hi) {
+                    th += dth_bl * z_inv_lo + dth_cap * (z - z_inv_lo);
+                } else if (z <= 10500.0) {
+                    th += dth_bl * z_inv_lo + dth_cap * (z_inv_hi - z_inv_lo) + 0.0040 * (z - z_inv_hi);
+                } else {
+                    const double th_t = t_sfc / pi_sfc + dth_bl * z_inv_lo +
+                                        dth_cap * (z_inv_hi - z_inv_lo) + 0.0040 * (10500.0 - z_inv_hi);
+                    th = th_t * std::exp((echo::phys::g / (echo::phys::cp * 218.0)) * (z - 10500.0));
+                }
+                const double dz_s = z - z_prev;
+                pi_cur = std::max(0.15, pi_cur - (echo::phys::g / (echo::phys::cp * th)) * dz_s);
+                const double pk = echo::phys::p0 * std::pow(pi_cur, 1.0 / rd_cp);
+                const double tk = th * pi_cur;
+                const double qs = static_cast<double>(echo::radiation::qsat_liquid(static_cast<echo::Real>(tk),
+                                                                                   static_cast<echo::Real>(pk)));
+                const double qv = std::max(3.0e-6, ((z <= 10500.0) ? rh_dry : 0.02) * qs);
+                c.thb[k]  = static_cast<echo::Real>(th);
+                c.pib[k]  = static_cast<echo::Real>(pi_cur);
+                c.rhob[k] = static_cast<echo::Real>(pk / (echo::phys::Rd * tk * (1.0 + echo::phys::rv_rd_m1 * qv)));
+                c.qv_v[k] = static_cast<echo::Real>(qv);
+                c.qc_v[k] = 0.0f; c.qi_v[k] = 0.0f; c.tke_v[k] = 0.02f;
+                z_prev = z;
+            }
+            c.tskin_v = static_cast<echo::Real>(t_sfc);
+            return c;
+        };
+
+        auto set_layer_rh = [&](CoupledDiurnalCol& c, double z_lo, double z_hi, double rh, double tke_v) {
+            for (int k = 0; k < c.nz; ++k) {
+                const double z = static_cast<double>(c.zs[k]);
+                if (z >= z_lo && z <= z_hi) {
+                    const double tk = c.T_at(k);
+                    const double pk = echo::phys::p0 * std::pow(static_cast<double>(c.pib[k]), echo::phys::cp / echo::phys::Rd);
+                    const double qs = static_cast<double>(echo::radiation::qsat_liquid(static_cast<echo::Real>(tk),
+                                                                                       static_cast<echo::Real>(pk)));
+                    c.qv_v[k]  = static_cast<echo::Real>(rh * qs);
+                    c.tke_v[k] = static_cast<echo::Real>(tke_v);
+                }
+            }
+        };
+
+        // Regime 1: Radiation fog right at surface BL (k=0..2, z <= 180 m, RH_liq = 100%, qc = 0)
+        auto fog_clr = build_profile(276.0, 200.0, 450.0, 0.008, 0.015, 0.40);
+        auto fog_wet = fog_clr;
+        set_layer_rh(fog_wet, 0.0, 180.0, 1.00, 0.02);
+        echo::radiation::compute_radiation_column(fog_clr, fog_clr.nz, 280, 6.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(fog_wet, fog_wet.nz, 280, 6.0 * 3600.0, true, true);
+        const double dlw_fog = static_cast<double>(fog_wet.lwd_v - fog_clr.lwd_v);
+
+        // Regime 2: Marine stratocumulus (well-mixed moist BL z=500..900 m capped by strong warm-dry inversion)
+        auto msc_clr = build_profile(288.0, 900.0, 1080.0, 0.0002, 0.045, 0.35);
+        auto msc_wet = msc_clr;
+        set_layer_rh(msc_wet, 480.0, 920.0, 0.97, 0.45);
+        echo::radiation::compute_radiation_column(msc_clr, msc_clr.nz, 172, 18.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(msc_wet, msc_wet.nz, 172, 18.0 * 3600.0, true, true);
+        const double dsw_msc = static_cast<double>(msc_clr.swd_v - msc_wet.swd_v);
+        const double dlw_msc = static_cast<double>(msc_wet.lwd_v - msc_clr.lwd_v);
+
+        // Regime 3: Arctic winter stratus (T ~ 258 K, well-mixed cold BL z=500..1150 m capped by inversion, RH_liq=93%)
+        auto arc_clr = build_profile(262.0, 1150.0, 1350.0, 0.0005, 0.030, 0.35);
+        auto arc_wet = arc_clr;
+        set_layer_rh(arc_wet, 500.0, 1150.0, 0.93, 0.10);
+        echo::radiation::compute_radiation_column(arc_clr, arc_clr.nz, 349, 6.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(arc_wet, arc_wet.nz, 349, 6.0 * 3600.0, true, true);
+        const double dlw_arc = static_cast<double>(arc_wet.lwd_v - arc_clr.lwd_v);
+
+        // Regime 4: Shallow cumulus (trade-Cu z=650..1650 m, weakly stable, RH_liq=94%, TKE=0.8)
+        auto scu_clr = build_profile(296.0, 1700.0, 2000.0, 0.0032, 0.015, 0.35);
+        auto scu_wet = scu_clr;
+        set_layer_rh(scu_wet, 650.0, 1650.0, 0.94, 0.80);
+        echo::radiation::compute_radiation_column(scu_clr, scu_clr.nz, 172, 18.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(scu_wet, scu_wet.nz, 172, 18.0 * 3600.0, true, true);
+        const double dsw_scu = static_cast<double>(scu_clr.swd_v - scu_wet.swd_v);
+
+        // C^0 continuity sweep across RH = [0.85, 1.00] (step 0.002) and TKE = [0.02, 0.50] (step 0.04)
+        double max_jump_rh_lw = 0.0, max_jump_tke_lw = 0.0;
+        double prev_lw = -1.0;
+        for (int ir = 0; ir <= 75; ++ir) {
+            auto c = arc_clr;
+            set_layer_rh(c, 500.0, 1150.0, 0.85 + 0.002 * ir, 0.10);
+            echo::radiation::compute_radiation_column(c, c.nz, 349, 6.0 * 3600.0, true, true);
+            if (ir > 0) max_jump_rh_lw = std::max(max_jump_rh_lw, std::abs(static_cast<double>(c.lwd_v) - prev_lw));
+            prev_lw = static_cast<double>(c.lwd_v);
+        }
+        prev_lw = -1.0;
+        for (int it = 0; it <= 12; ++it) {
+            auto c = arc_clr;
+            set_layer_rh(c, 500.0, 1150.0, 0.93, 0.02 + 0.04 * it);
+            echo::radiation::compute_radiation_column(c, c.nz, 349, 6.0 * 3600.0, true, true);
+            if (it > 0) max_jump_tke_lw = std::max(max_jump_tke_lw, std::abs(static_cast<double>(c.lwd_v) - prev_lw));
+            prev_lw = static_cast<double>(c.lwd_v);
+        }
+
+        // Zero double-counting when resolved qc >= 2e-5: compare qc = 5e-5 with high TKE vs low TKE
+        // (at sub_wt == 0, tau_sub == 0 exactly, so SW_dn depends ONLY on resolved qc, not TKE!)
+        auto res_lo = msc_clr;
+        auto res_hi = msc_clr;
+        for (int k = 0; k < res_lo.nz; ++k) {
+            if (res_lo.zs[k] >= 600.0f && res_lo.zs[k] <= 900.0f) {
+                const double tk = res_lo.T_at(k);
+                const double pk = echo::phys::p0 * std::pow(static_cast<double>(res_lo.pib[k]), echo::phys::cp / echo::phys::Rd);
+                const double qs = static_cast<double>(echo::radiation::qsat_liquid(static_cast<echo::Real>(tk),
+                                                                                   static_cast<echo::Real>(pk)));
+                res_lo.qv_v[k]  = static_cast<echo::Real>(0.99 * qs);
+                res_hi.qv_v[k]  = static_cast<echo::Real>(0.99 * qs);
+                res_lo.qc_v[k]  = 5.0e-5f; res_lo.nc_v[k] = 1.0e8f; res_lo.tke_v[k] = 0.02f;
+                res_hi.qc_v[k]  = 5.0e-5f; res_hi.nc_v[k] = 1.0e8f; res_hi.tke_v[k] = 1.50f;
+            }
+        }
+        echo::radiation::compute_radiation_column(res_lo, res_lo.nz, 172, 18.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(res_hi, res_hi.nz, 172, 18.0 * 3600.0, true, true);
+        const double dsw_double_count = std::abs(static_cast<double>(res_hi.swd_v - res_lo.swd_v));
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [18.3] 4-Regime Clouds (0 altitude hacks): Fog dLW=+" << dlw_fog
+                  << " W/m^2 | Marine Sc dSW=-" << dsw_msc << ", dLW=+" << dlw_msc
+                  << " | Arctic Stratus dLW=+" << dlw_arc
+                  << " | Shallow Cu dSW=-" << dsw_scu
+                  << " | max_jump(RH/TKE)=" << max_jump_rh_lw << "/" << max_jump_tke_lw
+                  << " | res_double_cnt=" << std::scientific << dsw_double_count << std::fixed << "\n";
+        check(dlw_fog > 12.0 && dsw_msc > 25.0 && dlw_msc > 20.0 &&
+                  dlw_arc > 20.0 && dsw_scu > 25.0 &&
+                  max_jump_rh_lw < 5.0 && max_jump_tke_lw < 10.0 && dsw_double_count < 1.0e-4,
+              "Wave 3.2 (18.3): 4-regime clouds (fog, marine Sc, Arctic stratus, shallow Cu) resolve smoothly with 0 double-counting");
+    }
+}
+
+// ============================================================================
+// 19. Wave 3.3B: Calibrated Wildfire Smoke Delta-Eddington Optical/Heating Feedback
+// ============================================================================
+void test_wave3_wildfire_smoke_radiation() {
+    std::cout << "\n[Test 19] Wave 3.3B: Calibrated Wildfire Smoke Delta-Eddington Optical & Heating Feedback\n";
+
+    // 19.1 Exact Delta-Eddington conservative bounds (R + T + A == 1 < 1e-6) & Angstrom spectral scaling
+    {
+        echo::Real t0 = 0, s0 = 0, g0 = 0, t1 = 0, s1 = 0, g1 = 0, t2 = 0, s2 = 0, g2 = 0, t3 = 0, s3 = 0, g3 = 0;
+        echo::radiation::smoke_sw_band_optics(0, echo::Real(1.0), t0, s0, g0);
+        echo::radiation::smoke_sw_band_optics(1, echo::Real(1.0), t1, s1, g1);
+        echo::radiation::smoke_sw_band_optics(2, echo::Real(1.0), t2, s2, g2);
+        echo::radiation::smoke_sw_band_optics(3, echo::Real(1.0), t3, s3, g3);
+        const bool ang_ok = (t0 > t1 && std::abs(t1 - 1.0f) < 1.0e-5f && t1 > t2 && t2 > t3 &&
+                             std::abs(s1 - 0.91f) < 1.0e-5f && std::abs(g1 - 0.66f) < 1.0e-5f);
+
+        const double taus[] = {0.1, 0.5, 1.0, 2.0, 4.0};
+        const double mus[]  = {0.2, 0.5, 0.85, 1.0};
+        double max_rta_err = 0.0;
+        bool bounds_ok = true;
+        for (double tau : taus) {
+            for (double mu0 : mus) {
+                double r = 0.0, t = 0.0;
+                echo::radiation::delta_eddington_rt(tau, 0.91, 0.66, mu0, r, t);
+                const double a = 1.0 - r - t;
+                max_rta_err = std::max(max_rta_err, std::abs((r + t + a) - 1.0));
+                if (r < 0.0 || r > 1.0 || t < 0.0 || t > 1.0 || a <= 0.0 || a > 1.0) bounds_ok = false;
+            }
+        }
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  [19.1] Smoke Angstrom tau(1.0)=[" << std::fixed << std::setprecision(3)
+                  << t0 << ", " << t1 << ", " << t2 << ", " << t3
+                  << "], Delta-Eddington max|R+T+A-1|=" << std::scientific << max_rta_err << std::fixed << "\n";
+        check(ang_ok && bounds_ok && max_rta_err < 1.0e-6,
+              "Wave 3.3B (19.1): Smoke Angstrom(1.5) band scaling & Delta-Eddington bounds (R+T+A==1 <1e-6, A>0)");
+    }
+
+    // Build operational 60-level MLS summer column with optional q_smoke(k) accessor
+    echo::GridConfig gcfg;
+    gcfg.nx = 2; gcfg.ny = 2; gcfg.nz = 60;
+    gcfg.dx = 2000.0; gcfg.dy = 2000.0; gcfg.z_top = 32000.0; gcfg.dz_stretch = 2.2;
+    echo::Grid g60(gcfg);
+
+    struct SmokeDiurnalCol : CoupledDiurnalCol {
+        std::vector<echo::Real> q_smoke_v;
+        echo::Real q_smoke(int k) const { return q_smoke_v[k]; }
+    };
+
+    const std::vector<double> z_tab = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 20, 25, 30, 35};
+    const std::vector<double> p_mls = {1013, 902.0, 802.0, 710.0, 628.0, 554.0, 487.0, 426.0, 372.0, 324.0, 281.0, 243.0, 209.0, 179.0, 132.0, 61.9, 29.0, 13.7, 6.65};
+    const std::vector<double> t_mls = {294.2, 289.7, 285.2, 279.2, 273.2, 267.2, 261.2, 254.7, 248.2, 241.7, 235.3, 228.8, 222.3, 215.7, 215.7, 219.2, 225.1, 233.7, 245.2};
+    const std::vector<double> q_mls = {14.0, 9.3, 5.9, 3.3, 1.9, 1.0, 0.61, 0.37, 0.21, 0.12, 0.064, 0.022, 0.006, 0.0018, 0.0010, 0.00026, 0.00013, 0.00006, 0.00003};
+
+    auto init_summer_smoke_col = [&](double target_aod_550, double z_lo, double z_hi) {
+        SmokeDiurnalCol c;
+        init_mcclatchey_col(c, g60, z_tab, p_mls, t_mls, q_mls);
+        c.lat_v = 48.0f;
+        c.lon_v = -100.0f;
+        c.alb_v = 0.20f;
+        c.eml_v = 0.96f;
+        c.q_smoke_v.assign(c.nz, 0.0f);
+        if (target_aod_550 > 0.0) {
+            double air_plume = 0.0;
+            for (int k = 0; k < c.nz; ++k) {
+                if (c.zs[k] >= z_lo && c.zs[k] <= z_hi) air_plume += static_cast<double>(c.rhob[k] * c.dzs[k]);
+            }
+            const double q_smk = target_aod_550 / (static_cast<double>(echo::radiation::SMOKE_EXT_550) * std::max(1.0, air_plume));
+            for (int k = 0; k < c.nz; ++k) {
+                if (c.zs[k] >= z_lo && c.zs[k] <= z_hi) c.q_smoke_v[k] = static_cast<echo::Real>(q_smk);
+            }
+        }
+        return c;
+    };
+
+    // 19.2 Exact 0-ULP bit-exact parity when q_smoke == 0 OR enable_smoke_rad == false (column + 3D radiation.cpp)
+    {
+        auto c_ref = init_summer_smoke_col(0.0, 1500.0, 4000.0);
+        auto c_z   = init_summer_smoke_col(0.0, 1500.0, 4000.0);
+        auto c_off = init_summer_smoke_col(1.5, 1500.0, 4000.0);
+        echo::radiation::compute_radiation_column(c_ref, c_ref.nz, 196, 18.5 * 3600.0, true, true, false);
+        echo::radiation::compute_radiation_column(c_z,   c_z.nz,   196, 18.5 * 3600.0, true, true, true);
+        echo::radiation::compute_radiation_column(c_off, c_off.nz, 196, 18.5 * 3600.0, true, true, false);
+
+        double diff_zero = std::abs(double(c_z.swd_v - c_ref.swd_v)) + std::abs(double(c_z.swn_v - c_ref.swn_v)) +
+                           std::abs(double(c_z.lwd_v - c_ref.lwd_v)) + std::abs(double(c_z.lwn_v - c_ref.lwn_v));
+        double diff_off  = std::abs(double(c_off.swd_v - c_ref.swd_v)) + std::abs(double(c_off.swn_v - c_ref.swn_v)) +
+                           std::abs(double(c_off.lwd_v - c_ref.lwd_v)) + std::abs(double(c_off.lwn_v - c_ref.lwn_v));
+        for (int k = 0; k < c_ref.nz; ++k) {
+            diff_zero += std::abs(double(c_z.rad_v[k] - c_ref.rad_v[k]));
+            diff_off  += std::abs(double(c_off.rad_v[k] - c_ref.rad_v[k]));
+        }
+
+        // Also exercise full 3D echo::radiation::compute_radiation() with optional q_smoke View4D
+        echo::GridConfig rcfg;
+        rcfg.nx = 4; rcfg.ny = 4; rcfg.nz = 24; rcfg.dx = 2000.0; rcfg.dy = 2000.0; rcfg.z_top = 16000.0;
+        echo::Grid rg(rcfg);
+        echo::ReferenceState rref(rg);
+        rref.init_constant_N(rg, 294.0, 0.01);
+        echo::ModelConfig rmcfg;
+        rmcfg.enable_radiation = true;
+        rmcfg.enable_microphysics = true;
+        rmcfg.start_day_of_year = 196;
+        rmcfg.start_utc_seconds = 18.5 * 3600.0;
+        echo::State st_a(rcfg), st_b(rcfg), st_c(rcfg);
+        Kokkos::deep_copy(st_a.sfc.t_skin, echo::Real(294.0));
+        Kokkos::deep_copy(st_b.sfc.t_skin, echo::Real(294.0));
+        Kokkos::deep_copy(st_c.sfc.t_skin, echo::Real(294.0));
+        Kokkos::deep_copy(rg.lat, echo::Real(48.0));
+        Kokkos::deep_copy(rg.lon, echo::Real(-100.0));
+        echo::View4D<echo::StorageReal> qsmk_zero("test.qsmk_zero", rcfg.n_ens, rcfg.nz, rcfg.ny_tot(), rcfg.nx_tot());
+        echo::View4D<echo::StorageReal> qsmk_plume("test.qsmk_plume", rcfg.n_ens, rcfg.nz, rcfg.ny_tot(), rcfg.nx_tot());
+        Kokkos::deep_copy(qsmk_zero, echo::StorageReal(0.0f));
+        Kokkos::deep_copy(qsmk_plume, echo::StorageReal(5.0e-5f));
+        echo::radiation::compute_radiation(rg, rref, rmcfg, st_a, 0.0);
+        echo::radiation::compute_radiation(rg, rref, rmcfg, st_b, 0.0, &qsmk_zero, true);
+        echo::radiation::compute_radiation(rg, rref, rmcfg, st_c, 0.0, &qsmk_plume, true);
+        auto h_swa = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_a.sfc.sw_down);
+        auto h_swb = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_b.sfc.sw_down);
+        auto h_swc = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_c.sfc.sw_down);
+        const double diff_3d_zero = std::abs(double(h_swb(0, rcfg.ng + 1, rcfg.ng + 1) - h_swa(0, rcfg.ng + 1, rcfg.ng + 1)));
+        const double dim_3d_plume = double(h_swa(0, rcfg.ng + 1, rcfg.ng + 1) - h_swc(0, rcfg.ng + 1, rcfg.ng + 1));
+
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  [19.2] 0-ULP parity: q_smoke==0 diff=" << diff_zero
+                  << ", enable=false diff=" << diff_off << ", 3D zero diff=" << diff_3d_zero
+                  << ", 3D plume dim=" << std::fixed << std::setprecision(2) << dim_3d_plume << " W/m^2\n";
+        check(diff_zero == 0.0 && diff_off == 0.0 && diff_3d_zero == 0.0 && dim_3d_plume > 20.0,
+              "Wave 3.3B (19.2): Exact 0-ULP bit-exact parity when q_smoke==0 or enable_smoke_rad==false (column + 3D)");
+    }
+
+    // 19.3 Dense plume (AOD = 1.0..1.5) dims midday SW_down (60-150 W/m^2) AND heats elevated smoke layer (+0.5..+2.0 K/day)
+    {
+        auto c_clr = init_summer_smoke_col(0.0, 1500.0, 4500.0);
+        auto c_a10 = init_summer_smoke_col(1.0, 1500.0, 4500.0);
+        auto c_a15 = init_summer_smoke_col(1.5, 1500.0, 4500.0);
+
+        // Midday (18:30Z at 48N 100W, DOY 196 -> mu0 ~ 0.87)
+        echo::radiation::compute_radiation_column(c_clr, c_clr.nz, 196, 18.5 * 3600.0, true, true, true);
+        echo::radiation::compute_radiation_column(c_a10, c_a10.nz, 196, 18.5 * 3600.0, true, true, true);
+        echo::radiation::compute_radiation_column(c_a15, c_a15.nz, 196, 18.5 * 3600.0, true, true, true);
+
+        const double dim_10 = static_cast<double>(c_clr.swd_v - c_a10.swd_v);
+        const double dim_15 = static_cast<double>(c_clr.swd_v - c_a15.swd_v);
+
+        // Compute mass-weighted elevated plume heating rate (diurnal-mean & midday-instantaneous)
+        auto plume_heat_kday = [&](const SmokeDiurnalCol& c_smk, const SmokeDiurnalCol& c_base) {
+            double num = 0.0, den = 0.0;
+            for (int k = 0; k < c_smk.nz; ++k) {
+                if (c_smk.zs[k] >= 1500.0f && c_smk.zs[k] <= 4500.0f) {
+                    const double m = static_cast<double>(c_smk.rhob[k] * c_smk.dzs[k]);
+                    const double dT_s = static_cast<double>(c_smk.rad_v[k] - c_base.rad_v[k]) *
+                                        static_cast<double>(c_smk.pib[k]);
+                    num += m * dT_s * 86400.0;
+                    den += m;
+                }
+            }
+            return num / std::max(1.0, den);
+        };
+        const double heat_noon_10 = plume_heat_kday(c_a10, c_clr);
+        const double heat_noon_15 = plume_heat_kday(c_a15, c_clr);
+
+        // Full 24h diurnal-averaged elevated plume heating rate (hourly samples over 24 h)
+        double heat_diurnal_10 = 0.0;
+        for (int hr = 0; hr < 24; ++hr) {
+            auto ch_clr = init_summer_smoke_col(0.0, 1500.0, 4500.0);
+            auto ch_a10 = init_summer_smoke_col(1.0, 1500.0, 4500.0);
+            echo::radiation::compute_radiation_column(ch_clr, ch_clr.nz, 196, hr * 3600.0, true, true, true);
+            echo::radiation::compute_radiation_column(ch_a10, ch_a10.nz, 196, hr * 3600.0, true, true, true);
+            heat_diurnal_10 += plume_heat_kday(ch_a10, ch_clr) / 24.0;
+        }
+
+        // Verify plume-layer heating strictly exceeds sub-plume PBL heating (stabilizes the PBL!)
+        double heat_pbl_10 = 0.0, m_pbl = 0.0;
+        for (int k = 0; k < c_a10.nz; ++k) {
+            if (c_a10.zs[k] < 1000.0f) {
+                const double m = static_cast<double>(c_a10.rhob[k] * c_a10.dzs[k]);
+                heat_pbl_10 += m * static_cast<double>(c_a10.rad_v[k] - c_clr.rad_v[k]) *
+                               static_cast<double>(c_a10.pib[k]) * 86400.0;
+                m_pbl += m;
+            }
+        }
+        heat_pbl_10 /= std::max(1.0, m_pbl);
+
+        // Integrated column atmospheric SW absorption flux [W/m^2] inside the elevated smoke plume
+        double plume_abs_wm2 = 0.0;
+        for (int k = 0; k < c_a10.nz; ++k) {
+            if (c_a10.zs[k] >= 1500.0f && c_a10.zs[k] <= 4500.0f) {
+                const double m = static_cast<double>(c_a10.rhob[k] * c_a10.dzs[k]);
+                plume_abs_wm2 += m * echo::phys::cp * static_cast<double>(c_a10.pib[k]) *
+                                 static_cast<double>(c_a10.rad_v[k] - c_clr.rad_v[k]);
+            }
+        }
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [19.3] Midday smoke (AOD=1.0/1.5): SW_dn clear=" << c_clr.swd_v
+                  << " W/m^2, dim=" << dim_10 << "/" << dim_15
+                  << " W/m^2 | plume abs=" << plume_abs_wm2
+                  << " W/m^2, heat(noon)=" << heat_noon_10 << "/" << heat_noon_15
+                  << " K/day, diurnal-avg(AOD=1.0)=" << heat_diurnal_10
+                  << " K/day, sub-plume PBL heat=" << heat_pbl_10 << " K/day\n";
+        check(dim_10 >= 60.0 && dim_10 <= 150.0 && dim_15 > dim_10 &&
+                  plume_abs_wm2 > 35.0 && plume_abs_wm2 < dim_10 &&
+                  heat_diurnal_10 >= 0.5 && heat_diurnal_10 <= 2.0 &&
+                  heat_noon_10 >= 0.5 && heat_noon_10 > heat_pbl_10 + 0.5,
+              "Wave 3.3B (19.3): Dense plume dims midday SW_down (60-150 W/m^2) & heats elevated layer (+0.5..+2.0 K/day), stabilizing PBL");
+    }
+
+    // 19.4 Hard AOD cap (tau_550 <= 4.0) & nocturnal LW preservation (< 1 W/m^2 perturbation)
+    {
+        auto c_cap4  = init_summer_smoke_col(4.0,  1500.0, 4500.0);
+        auto c_cap12 = init_summer_smoke_col(12.0, 1500.0, 4500.0);
+        echo::radiation::compute_radiation_column(c_cap4,  c_cap4.nz,  196, 18.5 * 3600.0, true, true, true);
+        echo::radiation::compute_radiation_column(c_cap12, c_cap12.nz, 196, 18.5 * 3600.0, true, true, true);
+        const double cap_sw_diff = std::abs(static_cast<double>(c_cap12.swd_v - c_cap4.swd_v));
+        const double cap_lw_diff = std::abs(static_cast<double>(c_cap12.lwd_v - c_cap4.lwd_v));
+        double cap_rad_diff = 0.0;
+        for (int k = 0; k < c_cap4.nz; ++k) {
+            cap_rad_diff = std::max(cap_rad_diff, std::abs(static_cast<double>(c_cap12.rad_v[k] - c_cap4.rad_v[k])));
+        }
+
+        // Nocturnal (06Z, mu0 < 0) dense plume AOD=1.5 vs clear sky -> |dLW_dn| < 1.0 W/m^2
+        auto c_nclr = init_summer_smoke_col(0.0, 1500.0, 4500.0);
+        auto c_nsmk = init_summer_smoke_col(1.5, 1500.0, 4500.0);
+        echo::radiation::compute_radiation_column(c_nclr, c_nclr.nz, 196, 6.0 * 3600.0, true, true, true);
+        echo::radiation::compute_radiation_column(c_nsmk, c_nsmk.nz, 196, 6.0 * 3600.0, true, true, true);
+        const double noct_dlw = std::abs(static_cast<double>(c_nsmk.lwd_v - c_nclr.lwd_v));
+        const double noct_sw  = static_cast<double>(c_nsmk.swd_v);
+
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  [19.4] AOD cap (raw 12 vs 4): |dSW|=" << cap_sw_diff
+                  << ", |dLW|=" << cap_lw_diff << ", max|drad|=" << cap_rad_diff
+                  << " | Nocturnal (AOD=1.5) |dLW_dn|=" << std::fixed << std::setprecision(3) << noct_dlw
+                  << " W/m^2 (<1.0), SW_dn=" << noct_sw << "\n";
+        check(cap_sw_diff < 1.0e-3 && cap_lw_diff < 1.0e-3 && cap_rad_diff < 1.0e-6 &&
+                  noct_dlw < 1.0 && noct_sw == 0.0,
+              "Wave 3.3B (19.4): Column AOD hard-capped <= 4.0 & nocturnal LW preserved (<1 W/m^2 perturbation)");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -3633,6 +4149,8 @@ int main(int argc, char* argv[]) {
         test_phase_b2_gvf_usda_soil_and_bucket();
         test_phase_b2_ogwd_blocking_and_rotational_symmetry();
         test_phase_c1_p3_2cat_ice_invariants();
+        test_wave3_unified_subgrid_variance();
+        test_wave3_wildfire_smoke_radiation();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";

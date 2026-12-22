@@ -1,12 +1,48 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "physics/turbulence/pbl_column.hpp"
 
 namespace echo::radiation {
 
 constexpr int RAD_MAX_NZ = 128;
 constexpr Real SIGMA_SB = Real(5.670374419e-8);  // Stefan-Boltzmann constant [W m^-2 K^-4]
 constexpr Real SOLAR_S0 = Real(1361.0);          // Total solar irradiance [W m^-2]
+
+// Wave 3.3B calibrated biomass-burning wildfire smoke radiative parameters (Reid et al. 2005 / HRRR-Smoke):
+//   - Mass extinction efficiency at 550 nm: 5.0 m^2/g = 5000 m^2/kg
+//   - Single-scattering albedo (SW): omega_0 = 0.91 (produces both surface dimming & elevated plume heating)
+//   - Asymmetry parameter (SW): g = 0.66
+//   - Angstrom exponent alpha = 1.5 across ECHO's 4 SW bands (350, 550, 1000, 1800 nm)
+//   - Column 550 nm AOD hard cap: tau_550 <= 4.0
+//   - Tiny fine-mode LW absorption optical depth (Rayleigh small-particle IR limit ~0.0045 * tau_550; < 1 W/m^2 nocturnal LW)
+constexpr Real SMOKE_EXT_550    = Real(5000.0);  // [m^2 kg^-1] (= 5.0 m^2 g^-1)
+constexpr Real SMOKE_SSA_SW     = Real(0.91);
+constexpr Real SMOKE_G_SW       = Real(0.66);
+constexpr Real SMOKE_ANGSTROM   = Real(1.5);
+constexpr Real SMOKE_AOD_CAP    = Real(4.0);
+constexpr Real SMOKE_LW_EXT_FAC = Real(0.0045);  // Fine-mode 10 um LW absorption / 550 nm SW extinction (~0.027 * tau_SW_NIR2)
+
+// Band-resolved wildfire smoke SW optical properties for ECHO's 4 SW bands [UV, Vis, NIR1, NIR2]
+// using Angstrom scaling (550 nm / lambda_b)^1.5 with lambda = {350, 550, 1000, 1800} nm.
+ECHO_INLINE void smoke_sw_band_optics(int band, Real dtau_550,
+                                      Real& tau_b, Real& ssa_b, Real& g_b) {
+    // Exact (550 / lambda_b)^1.5 precomputed constants:
+    //   b=0 (350 nm):  1.97014, b=1 (550 nm): 1.00000,
+    //   b=2 (1000 nm): 0.40789, b=3 (1800 nm): 0.16890
+    const Real ang_scale = (band == 0) ? Real(1.97014)
+                         : (band == 1) ? Real(1.00000)
+                         : (band == 2) ? Real(0.40789)
+                                       : Real(0.16890);
+    tau_b = Kokkos::max(Real(0.0), dtau_550 * ang_scale);
+    ssa_b = SMOKE_SSA_SW;
+    g_b   = SMOKE_G_SW;
+}
+
+// Fine-mode wildfire smoke longwave absorption optical depth (tiny Rayleigh IR limit: 0.0045 * tau_550)
+ECHO_INLINE Real smoke_lw_tau(Real dtau_550) {
+    return Kokkos::max(Real(0.0), SMOKE_LW_EXT_FAC * dtau_550);
+}
 
 ECHO_INLINE Real cosine_solar_zenith(Real lat_deg, Real lon_deg, int day_of_year, double utc_sec) {
     constexpr double deg2rad = phys::pi_num / 180.0;
@@ -534,15 +570,43 @@ struct SmemRadScratch {
 template <typename RadColumnAccessor, typename RadScratch>
 ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratch& scr, int nz,
                                                int doy, double utc_now,
-                                               bool has_moist, bool has_ice) {
+                                               bool has_moist, bool has_ice,
+                                               bool enable_smoke_rad = false) {
     if (nz <= 0) return;
-    constexpr Real cp_r = static_cast<Real>(phys::cp);
-    constexpr Real p0_r = static_cast<Real>(phys::p0);
-    constexpr bool has_tke_acc  = requires(const RadColumnAccessor& c) { c.tke(0); };
-    constexpr bool has_qi2_acc  = requires(const RadColumnAccessor& c) { c.qi2(0); };
-    constexpr bool has_topo_rad = requires(const RadColumnAccessor& c) {
+    constexpr Real cp_r  = static_cast<Real>(phys::cp);
+    constexpr Real lv_r  = static_cast<Real>(phys::Lv);
+    constexpr Real g_r   = static_cast<Real>(phys::g);
+    constexpr Real rv_m1 = static_cast<Real>(phys::rv_rd_m1);
+    constexpr Real p0_r  = static_cast<Real>(phys::p0);
+    constexpr bool has_tke_acc   = requires(const RadColumnAccessor& c) { c.tke(0); };
+    constexpr bool has_qi2_acc   = requires(const RadColumnAccessor& c) { c.qi2(0); };
+    constexpr bool has_smoke_acc = requires(const RadColumnAccessor& c) { c.q_smoke(0); };
+    constexpr bool has_topo_rad  = requires(const RadColumnAccessor& c) {
         c.slope_x(); c.slope_y(); c.sky_view();
     };
+    (void)enable_smoke_rad;
+
+    // Optional W3.3B wildfire smoke column AOD pre-pass with exact proportional cap (AOD_550 <= 4.0).
+    // Fast-skips completely with 0-ULP bit-exact parity when enable_smoke_rad == false or q_smoke == 0!
+    Real smoke_cap_scale = Real(1.0);
+    bool col_has_smoke   = false;
+    if constexpr (has_smoke_acc) {
+        if (enable_smoke_rad) {
+            Real aod_550_raw = Real(0.0);
+            for (int k = 0; k < nz; ++k) {
+                const Real qs_k = Kokkos::max(Real(0.0), static_cast<Real>(col.q_smoke(k)));
+                if (qs_k > Real(1.0e-12)) {
+                    aod_550_raw += SMOKE_EXT_550 * qs_k * (col.rho_bar(k) * col.dz_s(k));
+                }
+            }
+            if (aod_550_raw > Real(1.0e-9)) {
+                col_has_smoke = true;
+                if (aod_550_raw > SMOKE_AOD_CAP) {
+                    smoke_cap_scale = SMOKE_AOD_CAP / aod_550_raw;
+                }
+            }
+        }
+    }
 
     Real f_land = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), col.land_mask()));
     Real f_ice  = (Real(1.0) - f_land) * Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), col.ice_frac()));
@@ -571,22 +635,51 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
     //   tmp0     : r_bot      during SW (dead during LW!)
     //   tmp1     : tl * inv_d during SW -> tr_clr         during LW (eliminates 360-720 SW divs!)
 
+    // Sliding 3-register vertical window (z_agl, theta_l, q_t, theta_v) for W3.2 unified
+    // turbulence-driven subgrid variance sigma_s (0 extra SMEM arrays, 100% register-resident!).
+    Real z_accum = Real(0.0);
+    Real z_c     = Real(0.5) * col.dz_s(0);
+    Real pi_c    = Kokkos::max(Real(0.05), col.pi_bar(0) + col.pip(0));
+    Real th_c    = col.th_bar(0) + col.thp(0);
+    Real qv_c    = has_moist ? Kokkos::max(Real(0.0), col.qv(0)) : Real(0.0);
+    Real qc_c    = has_moist ? Kokkos::max(Real(0.0), col.qc(0)) : Real(0.0);
+    Real thl_c   = (has_moist && qc_c > Real(1.0e-12)) ? (th_c - (lv_r / (cp_r * pi_c)) * qc_c) : th_c;
+    Real qt_c    = qv_c + qc_c;
+    Real thv_c   = th_c * (Real(1.0) + rv_m1 * qv_c - qc_c);
+    Real z_m = z_c, thl_m = thl_c, qt_m = qt_c, thv_m = thv_c;
+
     for (int k = 0; k < nz; ++k) {
-        Real pi_k  = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
+        Real pi_k  = pi_c;
         Real pf_k  = pi_k * pi_k * pi_k * Kokkos::sqrt(pi_k);
         Real p_k   = p0_r * pf_k;
-        Real T_k   = Kokkos::max(Real(170.0), Kokkos::min(Real(350.0), (col.th_bar(k) + col.thp(k)) * pi_k));
+        Real T_k   = Kokkos::max(Real(170.0), Kokkos::min(Real(350.0), th_c * pi_k));
         Real rho_k = col.rho_bar(k);
         Real dz_k  = col.dz_s(k);
         Real air_m = rho_k * dz_k;
-        Real qv_k  = has_moist ? Kokkos::max(Real(0.0), col.qv(k)) : Real(0.0);
+        Real qv_k  = qv_c;
+        Real qc_k  = qc_c;
+        z_accum += dz_k;
+
+        // Preload k + 1 into sliding window for exact centered vertical gradients
+        Real z_p = z_c, pi_p = pi_c, th_p = th_c, qv_p = qv_c, qc_p = qc_c;
+        Real thl_p = thl_c, qt_p = qt_c, thv_p = thv_c;
+        if (k + 1 < nz) {
+            const Real dz_n = col.dz_s(k + 1);
+            z_p   = z_accum + Real(0.5) * dz_n;
+            pi_p  = Kokkos::max(Real(0.05), col.pi_bar(k + 1) + col.pip(k + 1));
+            th_p  = col.th_bar(k + 1) + col.thp(k + 1);
+            qv_p  = has_moist ? Kokkos::max(Real(0.0), col.qv(k + 1)) : Real(0.0);
+            qc_p  = has_moist ? Kokkos::max(Real(0.0), col.qc(k + 1)) : Real(0.0);
+            thl_p = (has_moist && qc_p > Real(1.0e-12)) ? (th_p - (lv_r / (cp_r * pi_p)) * qc_p) : th_p;
+            qt_p  = qv_p + qc_p;
+            thv_p = th_p * (Real(1.0) + rv_m1 * qv_p - qc_p);
+        }
 
         scr.T_col(k)   = T_k;
         scr.sqrt_pf(k) = Kokkos::sqrt(pf_k);
         scr.u_air(k)   = air_m;
         scr.u_h2o(k)   = qv_k * air_m;
 
-        Real qc_k = has_moist ? Kokkos::max(Real(0.0), col.qc(k)) : Real(0.0);
         Real lwp  = qc_k * air_m;
         Real t_sw_liq = Real(0.0);
         Real t_lw_liq = Real(0.0);
@@ -646,61 +739,70 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                                 ? Kokkos::min(Real(1.0), q_cond / Real(4.0e-5))
                                 : Real(0.0);
         cf = cf_res;
-        // Chaboureau & Bechtold (2002) TKE-informed subgrid Gaussian cloud PDF, smoothly zeroing
-        // out tau_sub once resolved P3 condensate exceeds 2e-5 kg/kg (zero double-counting!).
-        // Guard against spurious clear-sky nocturnal winter surface fog while capturing elevated
-        // capping-inversion winter stratocumulus (pf < 0.965, z_agl > ~300 m):
-        //  (1) Keep strict liquid saturation & tight sigma_rel floor (0.015) in the lowest ~280 m
-        //      (pf >= 0.965) so cold high-RH clear surface air never spawns fake ice-fog blankets.
-        //  (2) Smoothly ramp mesoscale/inversion-top subgrid variance (0.015 -> 0.065) and
-        //      mixed-phase ice saturation aloft (pf < 0.965) so low-TKE winter stratus decks
-        //      at RH_liq = 84-96% (RH_ice >= 95%) radiate realistic downward LW!
+        // Wave 3.2: Universal turbulence-driven subgrid scalar variance closure (MYNN-EDMF v4 / SHOC-lite)
+        // shared identically with pbl_column.hpp, feeding exact saturation-deficit variance sigma_s into the
+        // C^0-continuous Chaboureau-Bechtold (2002) cloud PDF with zero double-counting when q_cond > 2e-5.
+        // Zero altitude/pressure/TKE cliff hacks: strong surface inversions suppress variance and fake
+        // ice-fog naturally via Ozmidov/Froude stability damping f_stab and constructive/destructive
+        // covariance <theta_l' q_t'>, while physically resolving radiation fog (including k=0), marine
+        // stratocumulus, Arctic winter stratus, and shallow cumulus across all 4 seasons!
         const Real sub_wt = Kokkos::max(Real(0.0), Real(1.0) - q_cond / Real(2.0e-5));
-        if (has_moist && k > 0 && qv_k > Real(1.0e-6) && sub_wt > Real(0.01)) {
-            Real qs_l = qsat_liquid(T_k, p_k);
-            Real qs = qs_l;
-            Real ext_sub = Real(150.0);
-            const Real w_aloft = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.965) - pf_k) / Real(0.035)));
+        if (has_moist && qv_k > Real(1.0e-6) && sub_wt > Real(0.01)) {
+            const Real dz_span = Kokkos::max(Real(1.0), z_p - z_m);
+            const Real inv_dz  = Real(1.0) / dz_span;
+            const Real dthl_dz = (thl_p - thl_m) * inv_dz;
+            const Real dqt_dz  = (qt_p - qt_m) * inv_dz;
+            const Real n2_loc  = (g_r / Kokkos::max(Real(140.0), thv_c)) * (thv_p - thv_m) * inv_dz;
+
             Real e_k = Real(0.01);
             if constexpr (has_tke_acc) {
                 e_k = Kokkos::max(Real(1.0e-4), col.tke(k));
             }
-            // Quiescent low-TKE stratiform regime weight (1 for TKE <= 0.05, smoothly 0 for TKE >= 0.25):
-            // activates mixed-phase glaciation & mesoscale variance in calm winter capping-inversion stratus
-            // without altering active convective/turbulent supercooled liquid clouds (TKE >= 0.25).
-            const Real w_strat = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.25) - e_k) / Real(0.20)));
-            const Real w_stratus = w_aloft * w_strat;
-            if ((T_k < Real(269.15) && w_stratus > Real(0.0)) || (T_k < Real(253.15) && pf_k < Real(0.70))) {
-                Real tc = T_k - Real(273.15);
-                Real es_i = Real(611.2) * rad_fast_exp(Real(21.875) * tc / Kokkos::max(Real(30.0), T_k - Real(7.66)));
-                Real qs_i = static_cast<Real>(phys::eps_v) * es_i / Kokkos::max(Real(100.0), p_k - es_i);
-                Real fi_bl = w_stratus * Kokkos::max(Real(0.0), Kokkos::min(Real(0.75), (Real(269.15) - T_k) / Real(15.0)));
-                Real fi_hi = (T_k < Real(253.15) && pf_k < Real(0.70))
-                                 ? Kokkos::min(Real(1.0), (Real(253.15) - T_k) * Real(0.05))
-                                 : Real(0.0);
-                Real fi = Kokkos::max(fi_bl, fi_hi);
-                Real w_cir = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.75) - pf_k) / Real(0.10)));
-                Real ext_ice = Real(60.0) - Real(35.0) * w_cir;
-                qs = (Real(1.0) - fi) * qs_l + fi * qs_i;
-                ext_sub = (Real(1.0) - fi) * Real(150.0) + fi * ext_ice;
+
+            // Compute stability-weighted mixed-phase saturation mixing ratio (zero pf < 0.965 or e < 0.25 hacks):
+            //   - In active/well-mixed cold BL layers (f_stab high, T < 269.15 K): WBF mixed-phase glaciation
+            //   - In strong calm surface inversions (f_stab << 1): stays liquid-saturated (suppresses fake ice-fog!)
+            //   - In cold upper troposphere (T < 248.15 K): homogeneous/deposition ice nucleation
+            const Real qs_l = qsat_liquid(T_k, p_k);
+            const auto sv_l = echo::turbulence::pbl_subgrid_sigma_s(
+                T_k, pi_k, qs_l, z_c, e_k, dthl_dz, dqt_dz, n2_loc);
+
+            Real qs      = qs_l;
+            Real ext_sub = Real(150.0);
+            Real sigma_s = sv_l.sigma_s;
+            Real a_l_eff = sv_l.a_l;
+            if (T_k < Real(269.15)) {
+                const Real tc   = T_k - Real(273.15);
+                const Real es_i = Real(611.2) * rad_fast_exp(Real(21.875) * tc / Kokkos::max(Real(30.0), T_k - Real(7.66)));
+                const Real qs_i = static_cast<Real>(phys::eps_v) * es_i / Kokkos::max(Real(100.0), p_k - es_i);
+                // Smooth Korolev (2007) turbulent WBF glaciation factor: strong turbulence (e >> 0.12)
+                // sustains supercooled liquid droplets; quiescent well-mixed cold BL layers glaciate smoothly.
+                const Real f_wbf = Real(1.0) / (Real(1.0) + e_k / Real(0.12));
+                const Real fi_bl = sv_l.f_stab * f_wbf *
+                                   Kokkos::max(Real(0.0), Kokkos::min(Real(0.75), (Real(269.15) - T_k) / Real(15.0)));
+                const Real fi_cold = (T_k < Real(248.15))
+                                         ? Kokkos::min(Real(1.0), (Real(248.15) - T_k) * Real(0.05))
+                                         : Real(0.0);
+                const Real fi = Kokkos::max(fi_bl, fi_cold);
+                if (fi > Real(1.0e-4)) {
+                    const Real w_cir   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(253.15) - T_k) / Real(20.0)));
+                    const Real ext_ice = Real(60.0) - Real(35.0) * w_cir;
+                    qs      = (Real(1.0) - fi) * qs_l + fi * qs_i;
+                    ext_sub = (Real(1.0) - fi) * Real(150.0) + fi * ext_ice;
+                    const auto sv_m = echo::turbulence::pbl_subgrid_sigma_s(
+                        T_k, pi_k, qs, z_c, e_k, dthl_dz, dqt_dz, n2_loc);
+                    sigma_s = sv_m.sigma_s;
+                    a_l_eff = sv_m.a_l;
+                }
             }
-            const Real sigma_floor = Real(0.015) + Real(0.045) * w_stratus;
-            Real sigma_rel = Real(0.045) - Real(0.015) * pf_k;
-            if constexpr (has_tke_acc) {
-                sigma_rel = Kokkos::max(sigma_floor, Kokkos::min(Real(0.08), Real(0.015) + Real(0.025) * Kokkos::sqrt(e_k)));
-            }
-            Real q_std = Kokkos::max(Real(1.0e-7), sigma_rel * qs);
-            Real q1 = (qv_k - qs) / q_std;
-            if (q1 > Real(-2.2)) {
-                // Exact C^0 CB2002 atan CDF vanishing continuously at q1 = -2.2 (atan(-3.41) ~= -1.2854911)
-                constexpr Real cf_at_edge = Real(0.5) + Real(0.36) * Real(-1.2854911);
-                constexpr Real inv_norm   = Real(1.0) / (Real(1.0) - cf_at_edge);
-                Real cf_raw = (Real(0.5) + Real(0.36) * Kokkos::atan(Real(1.55) * q1) - cf_at_edge) * inv_norm;
-                Real cf_sub = Kokkos::max(Real(0.0), Kokkos::min(Real(0.85), cf_raw));
+
+            const Real q1 = a_l_eff * (qt_c - qs) / Kokkos::max(Real(1.0e-7), sigma_s);
+            Real cf_sub = Real(0.0), ql_norm = Real(0.0);
+            echo::turbulence::cb2002_cloud_pdf(q1, cf_sub, ql_norm);
+            if (cf_sub > Real(0.0)) {
                 if (cf_sub > cf) cf = cf_sub;
-                const Real c_lwp = Real(0.045) + Real(0.055) * w_stratus;
-                Real lwp_sub = sub_wt * c_lwp * cf_sub * cf_sub * qs * air_m;
-                Real tau_sub = Kokkos::min(Real(8.0), ext_sub * lwp_sub);
+                const Real lwp_sub = sub_wt * ql_norm * sigma_s * air_m;
+                const Real tau_sub = Kokkos::min(Real(8.0), ext_sub * lwp_sub);
                 t_sw += tau_sub;
                 t_lw += Real(0.75) * tau_sub;
             }
@@ -717,6 +819,11 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
             scr.tr_cld_lw(k) = Real(1.0);
         }
         scr.sw_b(k) = (t_sw > Real(1.0e-6)) ? (t_sw_ice / t_sw) : Real(0.0);  // ice_f_col
+
+        // Advance sliding 3-register window
+        z_m = z_c; thl_m = thl_c; qt_m = qt_c; thv_m = thv_c;
+        z_c = z_p; pi_c = pi_p; th_c = th_p; qv_c = qv_p; qc_c = qc_p;
+        thl_c = thl_p; qt_c = qt_p; thv_c = thv_p;
     }
 
     // Maximum-random total column cloud fraction C_tot for SW overlap partitioning
@@ -786,22 +893,43 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                         const Real tau_ray = sw_kray[b] * air_m;
                         const Real tau_c0  = tau_gas + tau_ray;
                         const Real w0_c0   = (tau_c0 > Real(1.0e-12)) ? (tau_ray / tau_c0) : Real(0.0);
+                        Real tau_smk = Real(0.0), ssa_smk = Real(0.0), g_smk = Real(0.0);
+                        if constexpr (has_smoke_acc) {
+                            if (col_has_smoke) {
+                                const Real qs_k = Kokkos::max(Real(0.0), static_cast<Real>(col.q_smoke(k)));
+                                if (qs_k > Real(1.0e-12)) {
+                                    const Real dtau_550 = smoke_cap_scale * SMOKE_EXT_550 * qs_k * air_m;
+                                    smoke_sw_band_optics(b, dtau_550, tau_smk, ssa_smk, g_smk);
+                                }
+                            }
+                        }
                         Real rl = Real(0.0), tl = Real(1.0), rdl = Real(0.0), tdl = Real(1.0);
                         const Real cf_k = scr.c_frac(k);
                         const bool has_cld_k = (is_cld == 1 && cf_k > Real(1.0e-4));
                         const Real wk = has_cld_k ? Kokkos::min(Real(1.0), cf_k * inv_ctot) : Real(0.0);
                         if (!has_cld_k || wk < Real(0.9999)) {
-                            delta_eddington_rt_iso(tau_c0, w0_c0, mu_eff,  rl,  tl);
-                            delta_eddington_rt_iso(tau_c0, w0_c0, mu_diff, rdl, tdl);
+                            if (tau_smk > Real(1.0e-12)) {
+                                const Real tau_clr = tau_c0 + tau_smk;
+                                const Real sca_clr = tau_ray + ssa_smk * tau_smk;
+                                const Real w0_clr  = (tau_clr > Real(1.0e-12)) ? (sca_clr / tau_clr) : Real(0.0);
+                                const Real g_clr   = (sca_clr > Real(1.0e-12)) ? ((ssa_smk * tau_smk * g_smk) / sca_clr) : Real(0.0);
+                                delta_eddington_rt(tau_clr, w0_clr, g_clr, mu_eff,  rl,  tl);
+                                delta_eddington_rt(tau_clr, w0_clr, g_clr, mu_diff, rdl, tdl);
+                            } else {
+                                delta_eddington_rt_iso(tau_c0, w0_c0, mu_eff,  rl,  tl);
+                                delta_eddington_rt_iso(tau_c0, w0_c0, mu_diff, rdl, tdl);
+                            }
                         }
                         if (has_cld_k) {
                             const Real ice_f_k = scr.sw_b(k);
                             Real ssa = (Real(1.0) - ice_f_k) * sw_ssa_l[b] + ice_f_k * sw_ssa_i[b];
                             Real tc  = scr.sw_a(k);
-                            Real tau_tot = tau_c0 + tc;
-                            Real sca_tot = tau_ray + ssa * tc;
+                            Real tau_tot = tau_c0 + tau_smk + tc;
+                            Real sca_tot = tau_ray + ssa_smk * tau_smk + ssa * tc;
                             Real w0_tot  = (tau_tot > Real(1.0e-12)) ? (sca_tot / tau_tot) : Real(0.0);
-                            Real g_tot   = (sca_tot > Real(1.0e-12)) ? ((ssa * tc * g_cld) / sca_tot) : Real(0.0);
+                            Real g_tot   = (sca_tot > Real(1.0e-12))
+                                               ? ((ssa_smk * tau_smk * g_smk + ssa * tc * g_cld) / sca_tot)
+                                               : Real(0.0);
                             Real rc, tc_tr, rcd, tcd;
                             delta_eddington_rt(tau_tot, w0_tot, g_tot, mu_eff,  rc,  tc_tr);
                             delta_eddington_rt(tau_tot, w0_tot, g_tot, mu_diff, rcd, tcd);
@@ -920,6 +1048,15 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                     Real tau_g = kh2o * scr.u_h2o(k) + kco2 * scr.u_air(k);
                     if (has_cont) tau_g += kcnt * scr.sw_a(k);
                     if (has_o3)   tau_g += ko3 * scr.sw_b(k);
+                    if constexpr (has_smoke_acc) {
+                        if (col_has_smoke) {
+                            const Real qs_k = Kokkos::max(Real(0.0), static_cast<Real>(col.q_smoke(k)));
+                            if (qs_k > Real(1.0e-12)) {
+                                const Real dtau_550 = smoke_cap_scale * SMOKE_EXT_550 * qs_k * (col.rho_bar(k) * col.dz_s(k));
+                                tau_g += smoke_lw_tau(dtau_550);
+                            }
+                        }
+                    }
                     Real tr_clr = rad_fast_exp(-Kokkos::min(Real(25.0), Real(1.66) * tau_g));
                     scr.tmp1(k) = tr_clr;
                     Real b_k = wg * planck_band_emission(scr.T_col(k), b);
@@ -948,6 +1085,15 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                     Real tau_g = kh2o * scr.u_h2o(k) + kco2 * scr.u_air(k);
                     if (has_cont) tau_g += kcnt * scr.sw_a(k);
                     if (has_o3)   tau_g += ko3 * scr.sw_b(k);
+                    if constexpr (has_smoke_acc) {
+                        if (col_has_smoke) {
+                            const Real qs_k = Kokkos::max(Real(0.0), static_cast<Real>(col.q_smoke(k)));
+                            if (qs_k > Real(1.0e-12)) {
+                                const Real dtau_550 = smoke_cap_scale * SMOKE_EXT_550 * qs_k * (col.rho_bar(k) * col.dz_s(k));
+                                tau_g += smoke_lw_tau(dtau_550);
+                            }
+                        }
+                    }
                     Real tr_clr = rad_fast_exp(-Kokkos::min(Real(25.0), Real(1.66) * tau_g));
                     scr.tmp1(k) = tr_clr;
 
@@ -1043,10 +1189,11 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
 template <int MAX_K = RAD_MAX_NZ, typename RadColumnAccessor>
 ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
                                           int doy, double utc_now,
-                                          bool has_moist, bool has_ice) {
+                                          bool has_moist, bool has_ice,
+                                          bool enable_smoke_rad = false) {
     if (nz <= 0 || nz > MAX_K) return;
     LocalRadScratch<MAX_K> scr;
-    compute_radiation_column_impl(col, scr, nz, doy, utc_now, has_moist, has_ice);
+    compute_radiation_column_impl(col, scr, nz, doy, utc_now, has_moist, has_ice, enable_smoke_rad);
 }
 
 // TeamPolicy / GPU shared-memory entry point (RAD-1: 0 B thread-local spill, 0 bank conflicts when stride % 32 == 0;
@@ -1054,10 +1201,11 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
 template <typename RadColumnAccessor>
 ECHO_INLINE void compute_radiation_column_smem(RadColumnAccessor& col, Real* smem_base, int tid, int stride,
                                                int nz, int doy, double utc_now,
-                                               bool has_moist, bool has_ice) {
+                                               bool has_moist, bool has_ice,
+                                               bool enable_smoke_rad = false) {
     if (nz <= 0 || nz > RAD_MAX_NZ) return;
     SmemRadScratch scr{smem_base, tid, stride, nz};
-    compute_radiation_column_impl(col, scr, nz, doy, utc_now, has_moist, has_ice);
+    compute_radiation_column_impl(col, scr, nz, doy, utc_now, has_moist, has_ice, enable_smoke_rad);
 }
 
 }  // namespace echo::radiation

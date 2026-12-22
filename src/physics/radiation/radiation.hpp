@@ -15,7 +15,9 @@ namespace echo::radiation {
 //    gas optics, and P3 cloud liquid + predicted-size/density ice optical depths
 //  - Updates state.rad_dth_dt [K s^-1] and surface fluxes (sw_down, sw_net, lw_down, lw_net)
 void compute_radiation(const Grid& grid, const ReferenceState& ref,
-                       const ModelConfig& mcfg, State& state, double sim_time_s);
+                       const ModelConfig& mcfg, State& state, double sim_time_s,
+                       const View4D<StorageReal>* q_smoke = nullptr,
+                       bool enable_smoke_rad = false);
 
 // Apply cached radiative heating tendency rad_dth_dt to state.theta_p over timestep dt
 void apply_radiation_tendency(const Grid& grid, const ModelConfig& mcfg,

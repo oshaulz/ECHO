@@ -13,6 +13,105 @@ ECHO_INLINE Real pbl_qsat_liquid(Real T_k, Real p_pa) {
     return static_cast<Real>(phys::eps_v) * es / Kokkos::max(Real(100.0), p_pa - es);
 }
 
+// Unified Wave 3.2 (MYNN-EDMF v4 / SHOC-lite) turbulence-driven subgrid scalar variance diagnostics.
+// Shared identically between PBL EDMF-M and Correlated-k Radiation so both use the exact same
+// saturation-deficit standard deviation sigma_s and C^0-continuous Chaboureau-Bechtold (2002) PDF.
+struct SubgridVarianceDiag {
+    Real l_mix;       // Buoyancy-limited Blackadar mixing length [m]
+    Real f_stab;      // Stable-BL buoyancy variance suppression factor in (0, 1]
+    Real a_l;         // Sommeria-Deardorff latent-heat factor 1 / (1 + (Lv/cp)*dqs/dT)
+    Real thl_var;     // Equilibrium <theta_l'^2> [K^2]
+    Real qt_var;      // Equilibrium <q_t'^2> [(kg/kg)^2]
+    Real cov_thl_qt;  // Equilibrium <theta_l' q_t'> [K kg/kg]
+    Real sigma_s;     // Total saturation-deficit standard deviation sigma_s [kg/kg]
+};
+
+// Compute local MYNN-EDMF v4 / SHOC-lite saturation-deficit variance sigma_s [kg/kg] from:
+//   - mixing length l_mix (Blackadar + Deardorff buoyancy scale 0.76*sqrt(e)/N),
+//   - local vertical gradients d(theta_l)/dz [K/m] and d(q_t)/dz [(kg/kg)/m],
+//   - buoyancy-driven TKE/eddy-diffusivity equilibrium (thl_var, qt_var, cov_thl_qt),
+//   - Ozmidov/Froude stable-BL variance suppression f_stab (suppresses fake fog in dry
+//     cold surface inversions naturally without altitude or TKE cutoff hacks).
+ECHO_INLINE SubgridVarianceDiag pbl_subgrid_sigma_s(Real T_k, Real pi_k, Real qs_k,
+                                                    Real z_agl, Real e_k,
+                                                    Real dthl_dz, Real dqt_dz,
+                                                    Real n2_loc,
+                                                    Real h_pbl_ref = Real(1000.0)) {
+    const Real cp_r   = static_cast<Real>(phys::cp);
+    const Real lv_r   = static_cast<Real>(phys::Lv);
+    const Real rv_r   = static_cast<Real>(phys::Rv);
+    const Real T_s    = Kokkos::max(Real(170.0), Kokkos::min(Real(350.0), T_k));
+    const Real qs_s   = Kokkos::max(Real(1.0e-7), qs_k);
+    const Real e_s    = Kokkos::max(Real(1.0e-4), e_k);
+    const Real sqrt_e = Kokkos::sqrt(e_s);
+    const Real n2_pos = Kokkos::max(Real(0.0), n2_loc);
+
+    // Sommeria & Deardorff (1977) thermodynamic linearization around (theta_l, q_t)
+    const Real dqs_dT  = (lv_r * qs_s) / (rv_r * T_s * T_s);
+    const Real alpha_l = pi_k * dqs_dT;
+    const Real a_l     = Real(1.0) / (Real(1.0) + (lv_r / cp_r) * dqs_dT);
+
+    // Master Blackadar + Deardorff buoyancy mixing length (MYNN-consistent)
+    const Real l_sfc = Real(0.4) * Kokkos::max(Real(5.0), z_agl);
+    const Real l_inf = Kokkos::min(Real(120.0), Kokkos::max(Real(25.0), Real(0.08) * h_pbl_ref));
+    Real l_mix = (l_sfc * l_inf) / (l_sfc + l_inf);
+    if (n2_pos > Real(1.0e-6)) {
+        const Real l_buoy = Real(0.76) * sqrt_e / Kokkos::sqrt(n2_pos);
+        l_mix = Kokkos::min(l_mix, Kokkos::max(Real(1.5), l_buoy));
+    }
+
+    // Smooth C^inf stable-BL variance suppression via turbulent Froude/Ozmidov ratio
+    // (1.0 in neutral/convective mixed layers; << 1 in strong calm surface inversions)
+    const Real beta_inv = (n2_pos * l_inf * l_inf) / (e_s + Real(0.02));
+    const Real f_stab   = Real(1.0) / (Real(1.0) + Real(0.25) * beta_inv);
+
+    // MYNN Level-2.5 / SHOC-lite production-dissipation equilibrium variances & covariance
+    // (c_var = c_k * f_h * c_tau ~= 1.5; r_{th,q} = 0.85 preserves Cauchy-Schwarz strict positivity
+    // while giving constructive amplification at warm-dry capping inversions and destructive
+    // cancellation in uniform-RH inversions)
+    const Real c_var_l2   = Real(1.5) * f_stab * l_mix * l_mix;
+    const Real thl_var    = c_var_l2 * dthl_dz * dthl_dz;
+    const Real qt_var     = c_var_l2 * dqt_dz * dqt_dz;
+    const Real cov_thl_qt = Real(0.85) * c_var_l2 * dthl_dz * dqt_dz;
+
+    const Real var_s_grad = a_l * a_l * Kokkos::max(
+        Real(0.0), qt_var - Real(2.0) * alpha_l * cov_thl_qt + alpha_l * alpha_l * thl_var);
+
+    // Residual isotropic TKE/mesoscale subgrid variance (non-double-counted with var_s_grad,
+    // smoothly damped by f_stab in strong surface inversions)
+    const Real sigma_rel_turb = Real(0.008) +
+                                f_stab * Kokkos::min(Real(0.045), Real(0.006) + Real(0.018) * sqrt_e);
+    const Real sig_turb = a_l * sigma_rel_turb * qs_s;
+    const Real sigma_raw = Kokkos::sqrt(var_s_grad + sig_turb * sig_turb);
+
+    const Real sig_min = Kokkos::max(Real(1.0e-7), Real(0.008) * a_l * qs_s);
+    const Real sig_max = Kokkos::max(sig_min, Real(0.08) * a_l * qs_s);
+    const Real sigma_s = Kokkos::max(sig_min, Kokkos::min(sig_max, sigma_raw));
+
+    return SubgridVarianceDiag{l_mix, f_stab, a_l, thl_var, qt_var, cov_thl_qt, sigma_s};
+}
+
+// Exact C^0-continuous Chaboureau & Bechtold (2002) subgrid cloud PDF vanishing at q1 = -2.2.
+// Given normalized saturation deficit q1 = a_L * (q_t - q_s) / sigma_s, outputs:
+//   cf_out      : subgrid cloud fraction in [0, 0.85]
+//   ql_norm_out : dimensionless subgrid condensate q_l / sigma_s (C^0 at q1=-2.2 and q1=0)
+ECHO_INLINE void cb2002_cloud_pdf(Real q1, Real& cf_out, Real& ql_norm_out) {
+    if (q1 <= Real(-2.2)) {
+        cf_out      = Real(0.0);
+        ql_norm_out = Real(0.0);
+        return;
+    }
+    // atan(-3.41) ~= -1.2854911 -> exact C^0 zero at q1 = -2.2
+    const Real cf_at_edge = Real(0.5) + Real(0.36) * Real(-1.2854911);
+    const Real inv_norm   = Real(1.0) / (Real(1.0) - cf_at_edge);
+    const Real cf_raw     = (Real(0.5) + Real(0.36) * Kokkos::atan(Real(1.55) * q1) - cf_at_edge) * inv_norm;
+    cf_out = Kokkos::max(Real(0.0), Kokkos::min(Real(0.85), cf_raw));
+    // Exact C^1-smooth condensate onset (d(ql/sigma_s)/dq1 -> 0 as cf -> 0 at q1 = -2.2)
+    // and C^0-continuous transition into linear supersaturated regime (q1 > 0)
+    const Real ql_tail = Kokkos::max(Real(0.0), q1) + Real(0.55) * cf_out;
+    ql_norm_out = cf_out * ql_tail;
+}
+
 // Read-only 2-step Newton liquid condensation diagnosis for single-plume EDMF-M parcel
 // (never mutates grid-scale qc; reuses pbl_qsat_liquid with zero microphysics header coupling).
 ECHO_INLINE Real pbl_plume_condense(Real thl, Real qt, Real pi_k, Real p_pa) {
@@ -181,6 +280,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
 
     constexpr bool has_nc_acc     = requires(PBLColumnAccessor& c) { c.nc(0); };
     constexpr bool has_kh_acc     = requires(PBLColumnAccessor& c) { c.kh(0); };
+    constexpr bool has_sigma_s_acc = requires(PBLColumnAccessor& c) { c.sigma_s(0); };
     constexpr bool has_rad_tend   = requires(const PBLColumnAccessor& c) { c.rad_tend(0); };
     constexpr bool has_latent_sfc = requires(const PBLColumnAccessor& c) { c.latent_sfc(); };
 
@@ -480,6 +580,22 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         col.km(k) = km_upd;
         if constexpr (has_kh_acc) {
             col.kh(k) = kh_upd;
+        }
+        if constexpr (has_sigma_s_acc) {
+            const Real pi_k  = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
+            const Real pi_b  = Kokkos::max(Real(0.05), col.pi_bar(km_i) + col.pip(km_i));
+            const Real pi_t  = Kokkos::max(Real(0.05), col.pi_bar(kp_i) + col.pip(kp_i));
+            const Real T_k   = Kokkos::max(Real(170.0), Kokkos::min(Real(350.0), th_c * pi_k));
+            const Real p_k   = static_cast<Real>(phys::p0) * (pi_k * pi_k * pi_k * Kokkos::sqrt(pi_k));
+            const Real qs_k  = pbl_qsat_liquid(T_k, p_k);
+            const Real thl_b = (has_moist && qc_b > Real(1.0e-12)) ? (th_m - (lv_r / (cp_r * pi_b)) * qc_b) : th_m;
+            const Real thl_t = (has_moist && qc_t > Real(1.0e-12)) ? (th_p - (lv_r / (cp_r * pi_t)) * qc_t) : th_p;
+            const Real qt_b  = qv_m + qc_b;
+            const Real qt_t  = qv_p + qc_t;
+            const auto sv = pbl_subgrid_sigma_s(
+                T_k, pi_k, qs_k, z_agl, e_new,
+                (thl_t - thl_b) * inv_dz2, (qt_t - qt_b) * inv_dz2, n2, h_pbl);
+            col.sigma_s(k) = sv.sigma_s;
         }
         scr.kh_col(k) = kh_upd;
         const Real fo_thresh = Real(5.0e-5) * dzs_cur * dzs_cur;
