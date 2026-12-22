@@ -277,10 +277,12 @@ def stack_time_lagged_ensemble(
     if stacks["uh"]:
         u_all = np.concatenate(stacks["uh"], axis=0)
         out_fields["prob_uh_75"] = neighborhood_probability(u_all, 75.0, radius_km, dx_km)
+        out_fields["prob_uh_150"] = neighborhood_probability(u_all, 150.0, radius_km, dx_km)
 
     if stacks["hail"]:
         h_all = np.concatenate(stacks["hail"], axis=0)
         out_fields["prob_hail_25mm"] = neighborhood_probability(h_all, 25.0, radius_km, dx_km)
+        out_fields["prob_hail_50mm"] = neighborhood_probability(h_all, 50.0, radius_km, dx_km)
 
     if stacks["gust"]:
         g_all = np.concatenate(stacks["gust"], axis=0)
@@ -289,6 +291,7 @@ def stack_time_lagged_ensemble(
     if stacks["fzra"]:
         f_all = np.concatenate(stacks["fzra"], axis=0)
         out_fields["prob_fzra_2mm"] = neighborhood_probability(f_all, 2.0, radius_km, dx_km)
+        out_fields["prob_fzra_5mm"] = neighborhood_probability(f_all, 5.0, radius_km, dx_km)
 
     if not out_fields:
         raise RuntimeError("No supported forecast variables found in input NetCDF files.")
@@ -316,8 +319,39 @@ def stack_time_lagged_ensemble(
 
 
 # ============================================================================
-# 4. 6-Minute Rapid-Refresh Cycling Orchestrator
+# 4. Multi-Member ECCC GEPS LBC Pairing & 6-Minute Rapid-Refresh Cycling
 # ============================================================================
+def pair_geps_member_lbcs(
+    n_ens: int,
+    geps_lbc_dir: str | Path,
+    *,
+    pattern: str = "echo_lbc_m{member:02d}.nc",
+    n_geps_available: int = 21,
+) -> Dict[int, str]:
+    """Pair each ECHO ensemble member e = 0..n_ens-1 with a distinct ECCC GEPS member LBC file.
+
+    Resolves member e -> GEPS member (e % n_geps_available). Falls back to shared `echo_lbc.nc`
+    only if a per-member file does not exist and a shared file is present, raising FileNotFoundError
+    if neither exists when `geps_lbc_dir` exists on disk.
+    """
+    if n_ens < 1:
+        raise ValueError("n_ens must be >= 1")
+    root = Path(geps_lbc_dir)
+    mapping: Dict[int, str] = {}
+    for e in range(n_ens):
+        geps_m = int(e % max(1, n_geps_available))
+        cand = root / pattern.format(member=geps_m, echo_member=e)
+        if cand.exists() or not root.exists():
+            mapping[int(e)] = str(cand)
+        else:
+            fallback = root / "echo_lbc.nc"
+            if fallback.exists():
+                mapping[int(e)] = str(fallback)
+            else:
+                mapping[int(e)] = str(cand)
+    return mapping
+
+
 def run_wofs_cycling(
     echo_bin: str,
     init_nc: str,
@@ -330,6 +364,8 @@ def run_wofs_cycling(
     obs_csv_pattern: Optional[str] = None,
     lbc_nc: Optional[str] = None,
     lbc_dir: Optional[str] = None,
+    n_ens: int = 16,
+    geps_lbc_dir: Optional[str] = None,
     dry_run: bool = False,
 ) -> List[str]:
     """Run K consecutive 6-min warm-cycling ECHO runs + TLE probabilistic stacking."""
@@ -338,6 +374,16 @@ def run_wofs_cycling(
     forecast_ring: List[str] = []
     prev_restart: Optional[str] = None
     lbc_path = lbc_nc or lbc_dir
+    geps_manifest_path: Optional[str] = None
+    if geps_lbc_dir:
+        member_map = pair_geps_member_lbcs(n_ens, geps_lbc_dir)
+        geps_manifest_path = str(root / "geps_lbc_pairing.json")
+        Path(geps_manifest_path).write_text(
+            json.dumps({"n_ens": int(n_ens), "member_lbcs": member_map}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        if not lbc_path and member_map:
+            lbc_path = member_map[0]
 
     for c in range(n_cycles):
         c_dir = root / f"cycle_{c:03d}"

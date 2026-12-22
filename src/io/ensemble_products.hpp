@@ -315,11 +315,14 @@ inline void compute_dbz_pmm_and_median(const float* members_ne_ny_nx,
 // Compute exact Ebert (2001) Probability-Matched Mean (PMM) for non-negative precipitation [mm]
 // in O(ne * ny * nx) time. Uses 0.05 mm bins over [0, 100] mm with exact per-bin averages and
 // an exact sorted tail buffer for extreme cells > 100 mm. Forces 0.0f where max_member <= 0.0f.
+// When conserve_mass == true, applies exact positive-domain mass rescaling so
+// sum(out_pmm) == sum(ensemble_mean) to FP32/FP64 precision while preserving exact zeros & sharp peaks.
 inline void compute_precip_pmm(const float* members_ne_ny_nx,
                                int ne,
                                int ny,
                                int nx,
-                               float* out_pmm) {
+                               float* out_pmm,
+                               bool conserve_mass = false) {
     if (!members_ne_ny_nx || !out_pmm || ne <= 0 || ny <= 0 || nx <= 0) return;
 
     static constexpr float P_MAX_HIST = 100.0f;
@@ -346,6 +349,7 @@ inline void compute_precip_pmm(const float* members_ne_ny_nx,
     std::fill(out_pmm, out_pmm + n_pts, 0.0f);
 
     const float inv_ne = 1.0f / static_cast<float>(ne);
+    double total_ens_mass = 0.0;
 
     for (size_t idx = 0; idx < n_pts; ++idx) {
         float sum_v = 0.0f;
@@ -369,6 +373,7 @@ inline void compute_precip_pmm(const float* members_ne_ny_nx,
                 tail_vals.push_back(v);
             }
         }
+        total_ens_mass += static_cast<double>(sum_v) / static_cast<double>(ne);
 
         if (max_v > 0.0f) {
             active_keys.push_back(detail::nonneg_float_to_key(sum_v * inv_ne));
@@ -413,6 +418,20 @@ inline void compute_precip_pmm(const float* members_ne_ny_nx,
                                                         static_cast<double>(hist_cnt[bin]))
                                    : static_cast<float>(bin) / INV_BIN_W);
             out_pmm[active_idx[a]] = std::max(0.0f, val);
+        }
+    }
+
+    if (conserve_mass && total_ens_mass > 0.0) {
+        double total_pmm_mass = 0.0;
+        for (size_t a = 0; a < n_active; ++a) {
+            total_pmm_mass += static_cast<double>(out_pmm[active_idx[a]]);
+        }
+        if (total_pmm_mass > 0.0) {
+            const double scale = total_ens_mass / total_pmm_mass;
+            for (size_t a = 0; a < n_active; ++a) {
+                const uint32_t cell = active_idx[a];
+                out_pmm[cell] = static_cast<float>(static_cast<double>(out_pmm[cell]) * scale);
+            }
         }
     }
 }
@@ -578,6 +597,263 @@ inline void compute_nmep_40km(const float* members_ne_ny_nx,
             out_nmep[idx] = std::clamp(raw_nep[idx], 0.0f, 1.0f);
         }
     }
+}
+
+// Standard Wave 4.1 severe & winter hazard NMEP exceedance thresholds
+struct W41HazardThresholds {
+    static constexpr float kUH75     = 75.0f;   // 2-5 km Updraft Helicity >= 75 m^2 s^-2
+    static constexpr float kUH150    = 150.0f;  // 2-5 km Updraft Helicity >= 150 m^2 s^-2
+    static constexpr float kHail25mm = 25.0f;   // Surface hail diameter >= 25 mm (severe)
+    static constexpr float kHail50mm = 50.0f;   // Surface hail diameter >= 50 mm (sig severe)
+    static constexpr float kGust25ms = 25.0f;   // 10 m wind gust >= 25 m s^-1 (~58 mph)
+    static constexpr float kFzra5mm  = 5.0f;    // Freezing-rain ice accretion >= 5 mm
+    static constexpr float kSnow15cm = 15.0f;   // P3 snowfall accumulation >= 15 cm (~6 in)
+};
+
+// Container for Wave 4.1 full neighborhood hazard probability outputs (all bounded in [0, 1])
+struct NMEPHazardSuite {
+    std::vector<float> prob_uh_75;
+    std::vector<float> prob_uh_150;
+    std::vector<float> prob_hail_25mm;
+    std::vector<float> prob_hail_50mm;
+    std::vector<float> prob_gust_25ms;
+    std::vector<float> prob_fzra_5mm;
+    std::vector<float> prob_snow_15cm;
+};
+
+// Compute all 7 Wave 4.1 NMEP hazard probability fields for whichever member arrays are non-null
+inline NMEPHazardSuite compute_w41_hazard_nmep_suite(const float* uh_members,
+                                                     const float* hail_mm_members,
+                                                     const float* gust_ms_members,
+                                                     const float* fzra_mm_members,
+                                                     const float* snow_cm_members,
+                                                     int ne,
+                                                     int ny,
+                                                     int nx,
+                                                     float dx_m,
+                                                     float dy_m,
+                                                     float radius_km = 40.0f,
+                                                     float sigma_km = 40.0f) {
+    NMEPHazardSuite suite;
+    if (ne <= 0 || ny <= 0 || nx <= 0) return suite;
+    const size_t n_pts = static_cast<size_t>(ny) * static_cast<size_t>(nx);
+    if (uh_members) {
+        suite.prob_uh_75.resize(n_pts, 0.0f);
+        suite.prob_uh_150.resize(n_pts, 0.0f);
+        compute_nmep_40km(uh_members, ne, ny, nx, W41HazardThresholds::kUH75, dx_m, dy_m,
+                          suite.prob_uh_75.data(), radius_km, sigma_km);
+        compute_nmep_40km(uh_members, ne, ny, nx, W41HazardThresholds::kUH150, dx_m, dy_m,
+                          suite.prob_uh_150.data(), radius_km, sigma_km);
+    }
+    if (hail_mm_members) {
+        suite.prob_hail_25mm.resize(n_pts, 0.0f);
+        suite.prob_hail_50mm.resize(n_pts, 0.0f);
+        compute_nmep_40km(hail_mm_members, ne, ny, nx, W41HazardThresholds::kHail25mm, dx_m, dy_m,
+                          suite.prob_hail_25mm.data(), radius_km, sigma_km);
+        compute_nmep_40km(hail_mm_members, ne, ny, nx, W41HazardThresholds::kHail50mm, dx_m, dy_m,
+                          suite.prob_hail_50mm.data(), radius_km, sigma_km);
+    }
+    if (gust_ms_members) {
+        suite.prob_gust_25ms.resize(n_pts, 0.0f);
+        compute_nmep_40km(gust_ms_members, ne, ny, nx, W41HazardThresholds::kGust25ms, dx_m, dy_m,
+                          suite.prob_gust_25ms.data(), radius_km, sigma_km);
+    }
+    if (fzra_mm_members) {
+        suite.prob_fzra_5mm.resize(n_pts, 0.0f);
+        compute_nmep_40km(fzra_mm_members, ne, ny, nx, W41HazardThresholds::kFzra5mm, dx_m, dy_m,
+                          suite.prob_fzra_5mm.data(), radius_km, sigma_km);
+    }
+    if (snow_cm_members) {
+        suite.prob_snow_15cm.resize(n_pts, 0.0f);
+        compute_nmep_40km(snow_cm_members, ne, ny, nx, W41HazardThresholds::kSnow15cm, dx_m, dy_m,
+                          suite.prob_snow_15cm.data(), radius_km, sigma_km);
+    }
+    return suite;
+}
+
+// Probabilistic ensemble verification scorecard (Ferro 2014 Fair CRPS, Fortin 2014 Spread-Skill)
+struct ProbabilisticScorecard {
+    size_t n_valid            = 0;
+    double fair_crps          = 0.0;  // Unbiased finite-ensemble Fair CRPS
+    double rmse               = 0.0;  // Ensemble-mean RMSE vs truth
+    double bias               = 0.0;  // Mean(ens_mean - truth)
+    double spread_raw         = 0.0;  // RMS unbiased sample spread sqrt(mean(s^2))
+    double spread_corrected   = 0.0;  // Fortin (2014) finite-M corrected spread sqrt((M+1)/M) * spread_raw
+    double spread_skill_ratio = 0.0;  // spread_corrected / rmse (ideal == 1.0)
+};
+
+// Compute exact Fair CRPS (Ferro 2014 / Leutbecher 2019) in O(N * M log M):
+//   fCRPS(x_1..M, y) = (1/M) sum_m |x_m - y| - 1/(M(M-1)) sum_{i=0}^{M-1} (2i - M + 1) x_(i)
+// Layout: members_ne_n[size_t(e) * n_pts + idx]
+inline double compute_fair_crps(const float* members_ne_n,
+                                int ne,
+                                size_t n_pts,
+                                const float* obs_n) {
+    if (!members_ne_n || !obs_n || ne <= 0 || n_pts == 0) return 0.0;
+
+    std::vector<double> col(static_cast<size_t>(ne));
+    double crps_sum = 0.0;
+    size_t n_valid = 0;
+    const double inv_m = 1.0 / static_cast<double>(ne);
+    const double inv_pair = (ne > 1) ? (1.0 / (static_cast<double>(ne) * static_cast<double>(ne - 1))) : 0.0;
+
+    for (size_t idx = 0; idx < n_pts; ++idx) {
+        const double y = static_cast<double>(obs_n[idx]);
+        if (!std::isfinite(y)) continue;
+        bool ok = true;
+        double term1 = 0.0;
+        for (int e = 0; e < ne; ++e) {
+            const double x = static_cast<double>(members_ne_n[static_cast<size_t>(e) * n_pts + idx]);
+            if (!std::isfinite(x)) {
+                ok = false;
+                break;
+            }
+            col[static_cast<size_t>(e)] = x;
+            term1 += std::abs(x - y);
+        }
+        if (!ok) continue;
+        term1 *= inv_m;
+
+        double term2 = 0.0;
+        if (ne > 1) {
+            std::sort(col.begin(), col.end());
+            double weighted_sum = 0.0;
+            for (int i = 0; i < ne; ++i) {
+                weighted_sum += static_cast<double>(2 * i - ne + 1) * col[static_cast<size_t>(i)];
+            }
+            term2 = weighted_sum * inv_pair;
+        }
+        crps_sum += (term1 - term2);
+        ++n_valid;
+    }
+    return (n_valid > 0) ? (crps_sum / static_cast<double>(n_valid)) : 0.0;
+}
+
+// Compute full probabilistic scorecard (Fair CRPS, RMSE, bias, raw & Fortin-corrected Spread-Skill)
+inline ProbabilisticScorecard compute_probabilistic_scorecard(const float* members_ne_n,
+                                                              int ne,
+                                                              size_t n_pts,
+                                                              const float* obs_n) {
+    ProbabilisticScorecard sc;
+    if (!members_ne_n || !obs_n || ne <= 0 || n_pts == 0) return sc;
+
+    std::vector<double> col(static_cast<size_t>(ne));
+    const double inv_m = 1.0 / static_cast<double>(ne);
+    const double inv_pair = (ne > 1) ? (1.0 / (static_cast<double>(ne) * static_cast<double>(ne - 1))) : 0.0;
+
+    double crps_sum = 0.0;
+    double sq_err_sum = 0.0;
+    double bias_sum = 0.0;
+    double var_sum = 0.0;
+
+    for (size_t idx = 0; idx < n_pts; ++idx) {
+        const double y = static_cast<double>(obs_n[idx]);
+        if (!std::isfinite(y)) continue;
+        bool ok = true;
+        double mean_x = 0.0;
+        double abs_err = 0.0;
+        for (int e = 0; e < ne; ++e) {
+            const double x = static_cast<double>(members_ne_n[static_cast<size_t>(e) * n_pts + idx]);
+            if (!std::isfinite(x)) {
+                ok = false;
+                break;
+            }
+            col[static_cast<size_t>(e)] = x;
+            mean_x += x;
+            abs_err += std::abs(x - y);
+        }
+        if (!ok) continue;
+        mean_x *= inv_m;
+
+        double var_x = 0.0;
+        double spread_term = 0.0;
+        if (ne > 1) {
+            for (int e = 0; e < ne; ++e) {
+                const double d = col[static_cast<size_t>(e)] - mean_x;
+                var_x += d * d;
+            }
+            var_x /= static_cast<double>(ne - 1);
+
+            std::sort(col.begin(), col.end());
+            double wsum = 0.0;
+            for (int i = 0; i < ne; ++i) {
+                wsum += static_cast<double>(2 * i - ne + 1) * col[static_cast<size_t>(i)];
+            }
+            spread_term = wsum * inv_pair;
+        }
+
+        const double err = mean_x - y;
+        bias_sum += err;
+        sq_err_sum += err * err;
+        var_sum += var_x;
+        crps_sum += (abs_err * inv_m - spread_term);
+        ++sc.n_valid;
+    }
+
+    if (sc.n_valid > 0) {
+        const double inv_n = 1.0 / static_cast<double>(sc.n_valid);
+        sc.fair_crps = crps_sum * inv_n;
+        sc.rmse = std::sqrt(sq_err_sum * inv_n);
+        sc.bias = bias_sum * inv_n;
+        sc.spread_raw = std::sqrt(var_sum * inv_n);
+        const double fortin_fac = (ne > 1) ? std::sqrt(static_cast<double>(ne + 1) / static_cast<double>(ne)) : 1.0;
+        sc.spread_corrected = sc.spread_raw * fortin_fac;
+        sc.spread_skill_ratio = (sc.rmse > 1.0e-12) ? (sc.spread_corrected / sc.rmse) : 0.0;
+    }
+    return sc;
+}
+
+// Brier Score (BS), reference climatology BS_ref, and Brier Skill Score (BSS = 1 - BS / BS_ref)
+struct BrierScoreResult {
+    size_t n_valid      = 0;
+    double base_rate    = 0.0;
+    double brier_score  = 0.0;
+    double brier_ref    = 0.0;
+    double bss          = 0.0;
+};
+
+// Compute Brier Score & Brier Skill Score for forecast probability p in [0, 1] vs event (obs >= threshold).
+// If climo_rate in [0, 1] is provided, uses it as the reference climatology; otherwise uses sample base rate.
+inline BrierScoreResult compute_brier_skill_score(const float* prob_n,
+                                                  const float* obs_n,
+                                                  size_t n_pts,
+                                                  float threshold,
+                                                  double climo_rate = -1.0) {
+    BrierScoreResult res;
+    if (!prob_n || !obs_n || n_pts == 0) return res;
+
+    double bs_sum = 0.0;
+    double obs_hits = 0.0;
+    for (size_t idx = 0; idx < n_pts; ++idx) {
+        const double p = static_cast<double>(prob_n[idx]);
+        const double y = static_cast<double>(obs_n[idx]);
+        if (!std::isfinite(p) || !std::isfinite(y)) continue;
+        const double pc = std::clamp(p, 0.0, 1.0);
+        const double o = (y >= static_cast<double>(threshold)) ? 1.0 : 0.0;
+        const double d = pc - o;
+        bs_sum += d * d;
+        obs_hits += o;
+        ++res.n_valid;
+    }
+    if (res.n_valid == 0) return res;
+
+    const double inv_n = 1.0 / static_cast<double>(res.n_valid);
+    res.brier_score = bs_sum * inv_n;
+    res.base_rate = obs_hits * inv_n;
+
+    if (climo_rate >= 0.0 && climo_rate <= 1.0) {
+        const double c = climo_rate;
+        res.brier_ref = res.base_rate * (1.0 - c) * (1.0 - c) + (1.0 - res.base_rate) * c * c;
+    } else {
+        res.brier_ref = res.base_rate * (1.0 - res.base_rate);
+    }
+
+    if (res.brier_ref > 1.0e-12) {
+        res.bss = 1.0 - (res.brier_score / res.brier_ref);
+    } else {
+        res.bss = (res.brier_score <= 1.0e-12) ? 1.0 : -1.0;
+    }
+    return res;
 }
 
 }  // namespace echo::ens_prod

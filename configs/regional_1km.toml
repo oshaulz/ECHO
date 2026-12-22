@@ -1,0 +1,85 @@
+# Wave 4.3 Regional 1.0 km Explicit Storm-Scale Configuration (ECHO-GALE)
+# Domain: 640 x 512 x 60 uniform 1.0 km LCC (640 x 512 km, z_top = 32 km, dt = 30 s)
+# Designed for explicit supercell mesovortices, shallow cumulus, and sharp lake-shore/urban microclimates.
+# Usage:
+#   ./build/apple-openmp/echo config-check --config configs/regional_1km.toml
+#   ./build/apple-openmp/echo run --config configs/regional_1km.toml --init ./echo_case/echo_init.nc --lbc ./echo_case/echo_lbc.nc
+
+[run]
+preset = "regional_1km"
+n_ens = 1
+hours = 6.0
+out_interval_s = 900.0
+rng_seed = 424242
+
+[grid]
+nx = 640
+ny = 512
+nz = 60
+dx = 1000.0
+dy = 1000.0
+z_top = 32000.0
+dz_stretch = 1.8
+bc_x = "davies"
+bc_y = "davies"
+enable_coriolis = true
+enable_map_factors = true
+ref_lat = 35.5
+ref_lon = -95.0
+truelat1 = 30.0
+truelat2 = 42.0
+
+[dynamics]
+dycore = "gale"
+dt = 30.0
+n_acoustic = 1
+rayleigh_depth = 6000.0
+rayleigh_tau = 300.0
+davies_width = 12
+davies_tau = 150.0
+
+[gale]
+alpha_si = 0.55
+n_fast_modes = 15
+cheb_local_sweeps = 6
+cheb_outer_iters = 8
+tucker_eps = 1.0e-2
+rh_guard_thresh = 0.95
+enable_duhamel = true
+enable_qdeim = true
+enable_wet_p3_compaction = true
+enable_cuda_graphs = true
+enable_hazards = false
+
+[physics]
+enable_turbulence = true
+enable_pbl_tke = true
+enable_surface = true
+enable_radiation = true
+rad_dt = 300.0
+enable_microphysics = true
+enable_p3_ice = true
+enable_p3_2cat_ice = false
+
+[ensemble]
+enable_sppt = false
+enable_skeb = false
+enable_spp = false
+
+[pulse]
+enabled = false
+mode = "off"
+
+[letkf]
+enabled = true
+iau_steps = 10
+horiz_loc_m = 25000.0
+mask_aware_surface = true
+hydrostatic_rebalance = true
+
+[io]
+out = "echo_regional_1km_forecast.nc"
+members_mode = "none"
+compress = "deflate"
+out_profile = "full"
+sync_interval = 4

@@ -317,11 +317,19 @@ bool apply_entry(RunConfig& cfg, const std::string& section_in,
         if (key == "dx_param_m")                 return parse_double(val_raw, p.dx_param_m) || fail_val("number");
         if (key == "stochastic_spawn")           return parse_bool(val_raw, p.stochastic_spawn) || fail_val("bool");
     } else if (sec == "ensemble") {
-        if (key == "enable_sppt") return parse_bool(val_raw, cfg.model.enable_sppt) || fail_val("bool");
-        if (key == "sppt_stddev") return parse_double(val_raw, cfg.model.sppt_stddev) || fail_val("number");
-        if (key == "sppt_tau")    return parse_double(val_raw, cfg.model.sppt_tau) || fail_val("number");
-        if (key == "enable_skeb") return parse_bool(val_raw, cfg.model.enable_skeb) || fail_val("bool");
-        if (key == "skeb_amp")    return parse_double(val_raw, cfg.model.skeb_amp) || fail_val("number");
+        if (key == "enable_sppt")        return parse_bool(val_raw, cfg.model.enable_sppt) || fail_val("bool");
+        if (key == "sppt_stddev")        return parse_double(val_raw, cfg.model.sppt_stddev) || fail_val("number");
+        if (key == "sppt_tau")           return parse_double(val_raw, cfg.model.sppt_tau) || fail_val("number");
+        if (key == "enable_skeb")        return parse_bool(val_raw, cfg.model.enable_skeb) || fail_val("bool");
+        if (key == "skeb_amp")           return parse_double(val_raw, cfg.model.skeb_amp) || fail_val("number");
+        if (key == "enable_spp")         return parse_bool(val_raw, cfg.spp.enabled) || fail_val("bool");
+        if (key == "spp_tau")            return parse_double(val_raw, cfg.spp.tau_s) || fail_val("number");
+        if (key == "spp_sigma_r_skin")   return parse_double(val_raw, cfg.spp.sigma_r_skin) || fail_val("number");
+        if (key == "spp_sigma_z0")       return parse_double(val_raw, cfg.spp.sigma_z0) || fail_val("number");
+        if (key == "spp_sigma_edmf_ent") return parse_double(val_raw, cfg.spp.sigma_edmf_ent) || fail_val("number");
+        if (key == "spp_sigma_p3_rime")  return parse_double(val_raw, cfg.spp.sigma_p3_rime) || fail_val("number");
+        if (key == "spp_sigma_p3_auto")  return parse_double(val_raw, cfg.spp.sigma_p3_auto) || fail_val("number");
+        if (key == "spp_log_cap")        return parse_double(val_raw, cfg.spp.log_cap) || fail_val("number");
         if (key == "rng_seed" || key == "seed") return parse_u64(val_raw, cfg.model.rng_seed) || fail_val("unsigned integer");
     } else if (sec == "letkf") {
         if (key == "enabled")               return parse_bool(val_raw, cfg.letkf.enabled) || fail_val("bool");
@@ -387,6 +395,18 @@ bool apply_entry(RunConfig& cfg, const std::string& section_in,
             }
             return fail_val("compress (deflate | zstd | none)");
         }
+        if (key == "out_profile") {
+            std::string pv = to_lower(unquote(val_raw));
+            if (pv == "full") {
+                cfg.io.out_profile = OutputProfile::Full;
+                return true;
+            }
+            if (pv == "core") {
+                cfg.io.out_profile = OutputProfile::Core;
+                return true;
+            }
+            return fail_val("out_profile (full | core)");
+        }
         if (key == "sync_interval") {
             int si = 4;
             if (!parse_int(val_raw, si) || si < 0) return fail_val("non-negative integer sync_interval");
@@ -445,6 +465,14 @@ const char* to_string(ForecastCompression comp) {
     return "deflate";
 }
 
+const char* to_string(OutputProfile prof) {
+    switch (prof) {
+        case OutputProfile::Full: return "full";
+        case OutputProfile::Core: return "core";
+    }
+    return "full";
+}
+
 bool make_preset_config(const std::string& preset_name, RunConfig& out, bool enable_pulse) {
     const std::string name = to_lower(trim(preset_name));
     out = RunConfig{};
@@ -501,6 +529,52 @@ bool make_preset_config(const std::string& preset_name, RunConfig& out, bool ena
         out.model.enable_skeb = false;
         out.io.duration_s = 24.0 * 3600.0;
         out.io.out_interval_s = 3600.0;
+    } else if (name == "regional_1km") {
+        out.grid = GridConfig::great_lakes_2km(1);
+        out.grid.nx = 640;
+        out.grid.ny = 512;
+        out.grid.nz = 60;
+        out.grid.dx = 1000.0;
+        out.grid.dy = 1000.0;
+        out.grid.z_top = 32000.0;
+        out.grid.dz_stretch = 1.8;
+        out.grid.ref_lat = 35.5;
+        out.grid.ref_lon = -95.0;
+        out.grid.truelat1 = 30.0;
+        out.grid.truelat2 = 42.0;
+        out.model.dycore = DycoreType::GALE;
+        out.model.dt = 30.0;
+        out.model.n_acoustic = 1;
+        out.model.enable_sppt = false;
+        out.model.enable_skeb = false;
+        out.io.duration_s = 6.0 * 3600.0;
+        out.io.out_interval_s = 900.0;
+        out.io.out_profile = OutputProfile::Full;
+    } else if (name == "southern_ontario_2km_mig") {
+        out.grid = GridConfig::great_lakes_2km(10);
+        out.grid.nx = 480;
+        out.grid.ny = 360;
+        out.grid.nz = 60;
+        out.grid.dx = 2000.0;
+        out.grid.dy = 2000.0;
+        out.grid.z_top = 20000.0;
+        out.grid.dz_stretch = 2.2;
+        out.grid.ref_lat = 43.8;
+        out.grid.ref_lon = -79.8;
+        out.grid.truelat1 = 41.5;
+        out.grid.truelat2 = 46.0;
+        out.model.dycore = DycoreType::GALE;
+        out.model.dt = 60.0;
+        out.model.n_acoustic = 1;
+        out.model.gale.ab2_max_vram_gib = 1.0;
+        out.model.enable_p3_2cat_ice = false;
+        out.model.enable_sppt = true;
+        out.model.enable_skeb = true;
+        out.spp.enabled = true;
+        out.io.duration_s = 6.0 * 3600.0;
+        out.io.out_interval_s = 900.0;
+        out.io.members_mode = MembersExportMode::Radar;
+        out.io.out_profile = OutputProfile::Core;
     } else if (name == "custom") {
         out.grid = GridConfig{};
         out.model.dycore = DycoreType::GALE;
@@ -765,9 +839,22 @@ bool validate_config(const RunConfig& cfg, std::vector<std::string>& warnings, s
         }
     }
 
-    if (cfg.grid.n_ens == 1 && (cfg.model.enable_sppt || cfg.model.enable_skeb)) {
+    if (cfg.spp.enabled) {
+        if (cfg.spp.tau_s <= 0.0 || cfg.spp.log_cap <= 0.0) {
+            err = "ensemble.spp_tau and ensemble.spp_log_cap must be > 0 when enable_spp is true";
+            return false;
+        }
+        if (cfg.spp.sigma_r_skin < 0.0 || cfg.spp.sigma_z0 < 0.0 ||
+            cfg.spp.sigma_edmf_ent < 0.0 || cfg.spp.sigma_p3_rime < 0.0 ||
+            cfg.spp.sigma_p3_auto < 0.0) {
+            err = "ensemble.spp_sigma_* must be >= 0";
+            return false;
+        }
+    }
+
+    if (cfg.grid.n_ens == 1 && (cfg.model.enable_sppt || cfg.model.enable_skeb || cfg.spp.enabled)) {
         warnings.push_back(
-            "ensemble.enable_sppt/skeb enabled with n_ens=1 (stochastic physics is ignored for deterministic runs).");
+            "ensemble.enable_sppt/skeb/spp enabled with n_ens=1 (stochastic physics is ignored for deterministic runs).");
     }
 
     return true;
@@ -894,7 +981,15 @@ std::string serialize_config_toml(const RunConfig& cfg) {
        << "sppt_stddev = " << std::setprecision(3) << cfg.model.sppt_stddev << "\n"
        << "sppt_tau = " << std::setprecision(1) << cfg.model.sppt_tau << "\n"
        << "enable_skeb = " << bstr(cfg.model.enable_skeb) << "\n"
-       << "skeb_amp = " << std::setprecision(5) << cfg.model.skeb_amp << "\n\n";
+       << "skeb_amp = " << std::setprecision(5) << cfg.model.skeb_amp << "\n"
+       << "enable_spp = " << bstr(cfg.spp.enabled) << "\n"
+       << "spp_tau = " << std::setprecision(1) << cfg.spp.tau_s << "\n"
+       << "spp_sigma_r_skin = " << std::setprecision(3) << cfg.spp.sigma_r_skin << "\n"
+       << "spp_sigma_z0 = " << std::setprecision(3) << cfg.spp.sigma_z0 << "\n"
+       << "spp_sigma_edmf_ent = " << std::setprecision(3) << cfg.spp.sigma_edmf_ent << "\n"
+       << "spp_sigma_p3_rime = " << std::setprecision(3) << cfg.spp.sigma_p3_rime << "\n"
+       << "spp_sigma_p3_auto = " << std::setprecision(3) << cfg.spp.sigma_p3_auto << "\n"
+       << "spp_log_cap = " << std::setprecision(6) << cfg.spp.log_cap << "\n\n";
 
     os << "[letkf]\n"
        << "enabled = " << bstr(cfg.letkf.enabled) << "\n"
@@ -922,6 +1017,7 @@ std::string serialize_config_toml(const RunConfig& cfg) {
        << "save_members = " << bstr(cfg.io.save_members) << "\n"
        << "members_mode = \"" << to_string(cfg.io.members_mode) << "\"\n"
        << "compress = \"" << to_string(cfg.io.compress) << "\"\n"
+       << "out_profile = \"" << to_string(cfg.io.out_profile) << "\"\n"
        << "sync_interval = " << cfg.io.sync_interval << "\n";
 
     return os.str();

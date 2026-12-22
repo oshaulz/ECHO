@@ -47,11 +47,11 @@ VAR_ALIASES: dict[str, tuple[str, ...]] = {
     "zdr": ("zdr", "ZDR"),
     "rhohv": ("rhohv", "RHOHV", "cc"),
     "kdp": ("kdp", "KDP"),
-    "support_class": ("support_class", "radar_support", "n_radars"),
+    "support_class": ("support_class", "radar_support", "n_radars", "cmra_support_class", "support"),
 }
 
 OPTIONAL_2D_ALIASES: dict[str, tuple[tuple[str, ...], str, str]] = {
-    "zdr_col_depth": (("zdr_col_depth", "ZDR_COL_DEPTH"), "m", "max"),
+    "zdr_col_depth": (("zdr_col_depth", "ZDR_COL_DEPTH", "zdr_column_depth", "ZDR_COLUMN_DEPTH"), "m", "max"),
     "echo_top_msl": (("echo_top_msl", "ETOP18_MSL"), "m", "max"),
     "echo_top_agl": (("echo_top_agl", "ETOP18"), "m", "max"),
     "convective_gust": (("convective_gust", "CONV_GUST", "gust_envelope", "GUST_ENV"), "m s-1", "max"),
@@ -370,12 +370,134 @@ def normalize_fused_radar(src_path: str | Path, dst_path: str | Path) -> dict[st
                 arr = pool_hr_valid_stat(arr, ny, nx, mode=pool_mode, y_hr=y_hr, x_hr=x_hr, y_dst=y_dst, x_dst=x_dst)
             else:
                 continue
+            if std_name == "zdr_col_depth":
+                # Physical ZDR column depth bounds [0, 8000] m above melting level (preserve -9999 fill)
+                valid_zdr = np.isfinite(arr) & (arr > -9000.0)
+                arr = np.where(valid_zdr, np.clip(arr, 0.0, 8000.0), FILL_VALUE).astype(np.float32)
             dv = dst.createVariable(std_name, "f4", ("y", "x"), fill_value=FILL_VALUE, zlib=True, complevel=2)
             dv.units = units
             dv[:] = arr
             summary[std_name] = list(arr.shape)
 
     return summary
+
+
+def blend_cmra_with_echo_prior(
+    cmra_u: np.ndarray,
+    cmra_v: np.ndarray,
+    support_class: np.ndarray,
+    echo_u_prior: np.ndarray,
+    echo_v_prior: np.ndarray,
+    *,
+    single_radar_prior_weight: float = 0.35,
+) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
+    """Guarded two-way W2.3 prior handoff between ECHO 6-15 min forecast prior and CMRA V3.1.
+
+    Strict W2.3 invariance contract:
+      - support_class >= 2 (multi-Doppler core): 100% observation-dominated (0.0 prior weight, bit-exact!)
+      - support_class == 1 (single-radar gap):   blends ECHO wind prior U_bg with weight w in [0, 1]
+      - support_class == 0 (no radar support):   preserved as FILL_VALUE (-9999.0)
+    """
+    u_in = np.asarray(cmra_u, dtype=np.float32)
+    v_in = np.asarray(cmra_v, dtype=np.float32)
+    sup = np.rint(np.asarray(support_class, dtype=np.float32)).astype(np.int32)
+    eu = np.asarray(echo_u_prior, dtype=np.float32)
+    ev = np.asarray(echo_v_prior, dtype=np.float32)
+    if not (u_in.shape == v_in.shape == sup.shape == eu.shape == ev.shape):
+        raise ValueError(f"Shape mismatch in blend_cmra_with_echo_prior: cmra={u_in.shape}, sup={sup.shape}, echo={eu.shape}")
+
+    w = float(np.clip(single_radar_prior_weight, 0.0, 1.0))
+    u_out = u_in.copy()
+    v_out = v_in.copy()
+
+    valid_prior = np.isfinite(eu) & np.isfinite(ev) & (eu > -900.0) & (ev > -900.0)
+    valid_cmra = np.isfinite(u_in) & np.isfinite(v_in) & (u_in > -900.0) & (v_in > -900.0)
+    is_sup1 = (sup == 1) & valid_prior
+    is_sup1_blend = is_sup1 & valid_cmra
+    is_sup1_fill = is_sup1 & (~valid_cmra)
+
+    u_out = np.where(is_sup1_blend, (1.0 - w) * u_in + w * eu, np.where(is_sup1_fill, eu, u_out)).astype(np.float32)
+    v_out = np.where(is_sup1_blend, (1.0 - w) * v_in + w * ev, np.where(is_sup1_fill, ev, v_out)).astype(np.float32)
+
+    # Strictly preserve support_class == 0 as FILL_VALUE and support_class >= 2 bit-exact untouched!
+    is_sup0 = (sup <= 0)
+    u_out = np.where(is_sup0, np.float32(FILL_VALUE), np.where(sup >= 2, u_in, u_out)).astype(np.float32)
+    v_out = np.where(is_sup0, np.float32(FILL_VALUE), np.where(sup >= 2, v_in, v_out)).astype(np.float32)
+
+    stats = {
+        "n_sup2_untouched": int(np.sum(sup >= 2)),
+        "n_sup1_blended": int(np.sum(is_sup1_blend)),
+        "n_sup1_filled": int(np.sum(is_sup1_fill)),
+        "n_sup0_masked": int(np.sum(is_sup0)),
+    }
+    return u_out, v_out, stats
+
+
+def export_echo_wind_prior_for_cmra(
+    echo_src_nc: str | Path,
+    dst_prior_nc: str | Path,
+    *,
+    time_index: int = -1,
+    valid_time_utc: str | None = None,
+    dataset_cls: Any = None,
+) -> dict[str, Any]:
+    """Export an ECHO 6-15 min forecast/restart wind prior (u_bg, v_bg) NetCDF-4 for CMRA V3.1 handoff."""
+    ds_cls = dataset_cls if dataset_cls is not None else Dataset
+    if ds_cls is None:
+        raise RuntimeError("netCDF4 package is required for export_echo_wind_prior_for_cmra")
+
+    with ds_cls(str(echo_src_nc), "r") as src:
+        u_var = _find_var(src, ("u", "u_mean", "u10m_mean", "u_3d"))
+        v_var = _find_var(src, ("v", "v_mean", "v10m_mean", "v_3d"))
+        if u_var is None or v_var is None:
+            raise ValueError(f"Missing wind prior variables (u/v) in {echo_src_nc}")
+        u_arr = _read_masked_float32(u_var)
+        v_arr = _read_masked_float32(v_var)
+        if u_arr.ndim == 4:
+            u_arr = u_arr[time_index]
+            v_arr = v_arr[time_index]
+        elif u_arr.ndim == 3 and "time" in getattr(u_var, "dimensions", ()):
+            u_arr = u_arr[time_index][None, :, :]
+            v_arr = v_arr[time_index][None, :, :]
+        elif u_arr.ndim == 2:
+            u_arr = u_arr[None, :, :]
+            v_arr = v_arr[None, :, :]
+
+        lat_var = _find_var(src, ("lat", "latitude"))
+        lon_var = _find_var(src, ("lon", "longitude"))
+        z_var = _find_var(src, ("z", "z_s", "altitude"))
+        lat_arr = np.asarray(lat_var[:], dtype=np.float32) if lat_var is not None else None
+        lon_arr = np.asarray(lon_var[:], dtype=np.float32) if lon_var is not None else None
+        z_arr = np.asarray(z_var[:], dtype=np.float32) if z_var is not None else np.arange(u_arr.shape[0], dtype=np.float32) * 500.0
+        vt = valid_time_utc or str(getattr(src, "valid_time_utc", ""))
+
+    nz, ny, nx = u_arr.shape
+    dst_path = Path(dst_prior_nc)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    with ds_cls(str(dst_path), "w") as dst:
+        dst.Conventions = "CF-1.10"
+        dst.title = "ECHO Wind Prior U_bg for CMRA V3.1 Single-Radar Support Class Handoff"
+        dst.prior_guard_policy = "support_class==1_only;sup>=2_obs_dominated"
+        if vt:
+            dst.valid_time_utc = vt
+        dst.createDimension("z", nz)
+        dst.createDimension("y", ny)
+        dst.createDimension("x", nx)
+        vz = dst.createVariable("z", "f4", ("z",))
+        vz[:] = z_arr[:nz]
+        if lat_arr is not None and lon_arr is not None:
+            if lat_arr.ndim == 2:
+                dst.createVariable("lat", "f4", ("y", "x"))[:] = lat_arr
+                dst.createVariable("lon", "f4", ("y", "x"))[:] = lon_arr
+            else:
+                dst.createVariable("lat", "f4", ("y",))[:] = lat_arr
+                dst.createVariable("lon", "f4", ("x",))[:] = lon_arr
+        vu = dst.createVariable("u_bg", "f4", ("z", "y", "x"))
+        vv = dst.createVariable("v_bg", "f4", ("z", "y", "x"))
+        vu[:] = u_arr.astype(np.float32)
+        vv[:] = v_arr.astype(np.float32)
+
+    return {"path": str(dst_path), "shape": [int(nz), int(ny), int(nx)], "valid_time_utc": vt}
 
 
 def _s3_list_keys(bucket_url: str, prefix: str, timeout: int = 12) -> list[str]:

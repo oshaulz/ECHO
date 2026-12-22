@@ -39,7 +39,13 @@ ACARS_API_URL     = "https://madis-data.ncep.noaa.gov/madisPublic1/data/point/ac
 NEXRAD_L3_S3_URL  = "https://unidata-nexrad-level3.s3.amazonaws.com"
 NWS_TGFTP_VWP_URL = "https://tgftp.nws.noaa.gov/SL.us008001/DF.of/DC.radar/DS.48vwp"
 GOES_AMV_API_URL  = "https://mesonet.agron.iastate.edu/api/1/goes/amv.json"
+GOES_ABI_RAD_API_URL = "https://mesonet.agron.iastate.edu/api/1/goes/abi_radiance.json"
 GPS_IPW_API_URL   = "https://gpsmet.noaa.gov/cgi-bin/gnuplots/rti.cgi"
+OK_MESONET_URL    = "https://data.mesonet.org/data/public/mesonet/current/current.csv.txt"
+NY_MESONET_URL    = "https://api.nysmesonet.org/data/realtime/latest.json"
+WTX_MESONET_URL   = "https://www.mesonet.ttu.edu/data/current/current.json"
+SYNOPTIC_API_URL  = "https://api.synopticdata.com/v2/stations/latest"
+IEM_RWIS_API_URL  = "https://mesonet.agron.iastate.edu/api/1/rwis.json"
 UWYO_SONDE_URL    = "https://weather.uwyo.edu/cgi-bin/sounding"
 _HTTP_HEADERS     = {"User-Agent": "ECHO-NWP/1.0 (+https://github.com/echo-nwp)"}
 
@@ -2359,6 +2365,453 @@ def fetch_gps_ipw_obs(
         return []
 
 
+# ============================================================================
+# Wave 2.2: High-Density Mesonets (OK/NY/WTX/Synoptic/RWIS) + Exposure QC
+#           & GOES-16/18 ABI WV/IR Radiances CSV Output
+# ============================================================================
+_MESONET_PREFIX: dict[str, str] = {
+    "okmesonet": "OKM",
+    "nymesonet": "NYM",
+    "wtxmesonet": "WTX",
+    "synoptic": "SYN",
+    "rwis": "RWIS",
+    "mesonet": "MESO",
+}
+
+_MESONET_BAD_EXPOSURE = frozenset({
+    "poor", "sheltered", "obstructed", "bad", "suspect", "failed", "road_only", "pavement_only",
+})
+
+_GOES_ABI_CHANNEL_TYPES: dict[str, tuple[str, float]] = {
+    "C08": ("BT_WV62", 1.6),   # 6.2 um upper-tropospheric water vapor [K]
+    "C09": ("BT_WV69", 1.6),   # 6.9 um mid-tropospheric water vapor [K]
+    "C10": ("BT_WV73", 1.8),   # 7.3 um lower-tropospheric water vapor [K]
+    "C13": ("BT_IR103", 2.0),  # 10.3 um clean LWIR window [K]
+}
+
+
+def _mesonet_temp_c(rec: dict[str, Any]) -> float | None:
+    for key in ("temp_c", "tair_c", "air_temp_c", "t2m_c"):
+        if rec.get(key) is not None:
+            try:
+                return float(rec[key])
+            except (TypeError, ValueError):
+                pass
+    for key in ("temp_k", "t2m_k"):
+        if rec.get(key) is not None:
+            try:
+                return float(rec[key]) - 273.15
+            except (TypeError, ValueError):
+                pass
+    for key in ("temp_f", "tmpf"):
+        if rec.get(key) is not None:
+            try:
+                return (float(rec[key]) - 32.0) * (5.0 / 9.0)
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _mesonet_dewp_c(rec: dict[str, Any], temp_c: float | None) -> float | None:
+    for key in ("dewp_c", "td_c", "dewpoint_c"):
+        if rec.get(key) is not None:
+            try:
+                return float(rec[key])
+            except (TypeError, ValueError):
+                pass
+    for key in ("dewp_f", "dwpf"):
+        if rec.get(key) is not None:
+            try:
+                return (float(rec[key]) - 32.0) * (5.0 / 9.0)
+            except (TypeError, ValueError):
+                pass
+    if temp_c is not None and rec.get("rh_pct") is not None:
+        try:
+            rh = max(1.0, min(100.0, float(rec["rh_pct"])))
+            gamma = math.log(rh / 100.0) + (17.625 * temp_c) / (243.04 + temp_c)
+            return (243.04 * gamma) / max(1.0e-6, 17.625 - gamma)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def parse_mesonet_records(
+    records: list[dict[str, Any]],
+    bbox: tuple[float, float, float, float],
+    *,
+    network: str = "mesonet",
+    cycle_utc: datetime | None = None,
+    max_age_s: float = 1800.0,
+    thin_km: float = 12.0,
+    exposure_qc: bool = True,
+    buddy_check_k: float = 5.0,
+) -> list[dict[str, Any]]:
+    """Parse high-density Mesonet / Synoptic / RWIS records with exposure QC & buddy-check thinning."""
+    lat_min, lon_min, lat_max, lon_max = bbox
+    net_key = network.strip().lower()
+    prefix = _MESONET_PREFIX.get(net_key, "MESO")
+    is_rwis = (net_key == "rwis")
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else None
+
+    candidates: list[dict[str, Any]] = []
+    for idx, rec in enumerate(records):
+        try:
+            lat = float(rec["lat"])
+            lon = float(rec["lon"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (lat_min <= lat <= lat_max and lon_min <= lon <= lon_max):
+            continue
+
+        # Station-exposure & QA QC
+        exposure_raw = str(rec.get("exposure") or rec.get("exposure_class") or "open").strip().lower()
+        qc_flag = str(rec.get("qc_flag") or rec.get("qa_flag") or "OK").strip().upper()
+        sheltered = bool(rec.get("sheltered", False))
+        road_only = bool(rec.get("road_sensor_only", False))
+        if exposure_qc:
+            if road_only or exposure_raw in _MESONET_BAD_EXPOSURE:
+                continue
+            if qc_flag in ("BAD", "FAIL", "FAILED", "REJECT", "SUSPECT", "3", "4", "9"):
+                continue
+
+        time_s = float(rec.get("time_s", 0.0))
+        ts_raw = rec.get("valid_utc") or rec.get("obs_time") or rec.get("timestamp")
+        if target_utc is not None and ts_raw is not None:
+            odt = _parse_iso_utc(str(ts_raw))
+            if odt is not None:
+                time_s = (odt - target_utc).total_seconds()
+        if abs(time_s) > max_age_s:
+            continue
+
+        temp_c = _mesonet_temp_c(rec)
+        if temp_c is not None and not (-55.0 <= temp_c <= 55.0):
+            temp_c = None
+        dewp_c = _mesonet_dewp_c(rec, temp_c)
+        if dewp_c is not None:
+            if not (-65.0 <= dewp_c <= 35.0):
+                dewp_c = None
+            elif temp_c is not None and dewp_c > temp_c + 1.0:
+                dewp_c = None
+
+        wspd: float | None = None
+        wdir: float | None = None
+        try:
+            if rec.get("wspd_ms") is not None:
+                wspd = float(rec["wspd_ms"])
+            elif rec.get("wspd_kt") is not None:
+                wspd = float(rec["wspd_kt"]) * 0.514444
+            elif rec.get("wspd_mph") is not None:
+                wspd = float(rec["wspd_mph"]) * 0.44704
+            if rec.get("wdir_deg") is not None:
+                wdir = float(rec["wdir_deg"])
+        except (TypeError, ValueError):
+            wspd, wdir = None, None
+        if wspd is not None and not (0.0 <= wspd <= 65.0):
+            wspd = None
+        if wdir is not None and not (0.0 <= wdir <= 360.0):
+            wdir = None
+        if exposure_qc and sheltered:
+            # Sheltered sites keep thermodynamic obs with modest inflation but drop biased winds
+            wspd, wdir = None, None
+
+        p_pa: float | None = None
+        elev_m = float(rec.get("elev_m", 0.0) or 0.0)
+        try:
+            if rec.get("pres_pa") is not None:
+                p_pa = float(rec["pres_pa"])
+            elif rec.get("pres_hpa") is not None:
+                p_pa = float(rec["pres_hpa"]) * 100.0
+            elif rec.get("altim_hpa") is not None:
+                p_pa = altim_hpa_to_station_pa(float(rec["altim_hpa"]), elev_m)
+        except (TypeError, ValueError):
+            p_pa = None
+        if p_pa is not None and not (60000.0 <= p_pa <= 108000.0):
+            p_pa = None
+
+        if temp_c is None and wspd is None and p_pa is None:
+            continue
+
+        raw_sid = str(rec.get("station_id") or rec.get("stid") or f"{idx:04d}").strip()
+        sid = raw_sid if raw_sid.upper().startswith(prefix + "_") else f"{prefix}_{raw_sid}"
+        # Quality priority for thinning: standard research mesonets > synoptic > RWIS, open > sheltered
+        qual = 3.0 if net_key in ("okmesonet", "nymesonet", "wtxmesonet") else (1.5 if is_rwis else 2.2)
+        if sheltered or exposure_raw in ("urban", "suburban", "roadside"):
+            qual -= 0.7
+        if temp_c is not None and dewp_c is not None and wspd is not None:
+            qual += 0.5
+        candidates.append({
+            "sid": sid, "lat": lat, "lon": lon, "elev_m": elev_m, "time_s": time_s,
+            "temp_c": temp_c, "dewp_c": dewp_c, "wspd": wspd, "wdir": wdir, "p_pa": p_pa,
+            "qual": qual, "is_rwis": is_rwis, "sheltered": sheltered,
+            "exposure": exposure_raw,
+        })
+
+    if not candidates:
+        return []
+
+    # Buddy-check spatial QC on T2m: reject gross isolated outliers > buddy_check_k from >= 3 neighbors
+    if exposure_qc and buddy_check_k > 0.0 and len(candidates) >= 4:
+        search_deg = max(0.15, (3.0 * max(5.0, thin_km)) / 111.0)
+        keep: list[dict[str, Any]] = []
+        for idx_c, c in enumerate(candidates):
+            if c["temp_c"] is None:
+                keep.append(c)
+                continue
+            nbr_t: list[float] = []
+            for idx_o, o in enumerate(candidates):
+                if idx_o == idx_c or o["temp_c"] is None:
+                    continue
+                if abs(o["lat"] - c["lat"]) <= search_deg and abs(o["lon"] - c["lon"]) <= search_deg * 1.4:
+                    nbr_t.append(float(o["temp_c"]))
+            if len(nbr_t) >= 3:
+                med_t = float(np.median(nbr_t))
+                if abs(float(c["temp_c"]) - med_t) > buddy_check_k:
+                    continue
+            keep.append(c)
+        candidates = keep
+
+    # Spatial bin thinning (~thin_km) keeping highest-quality station per cell
+    if thin_km > 0.0:
+        dlat = max(0.02, thin_km / 111.0)
+        best_by_bin: dict[tuple[int, int], dict[str, Any]] = {}
+        for c in candidates:
+            cos_lat = max(0.25, math.cos(math.radians(c["lat"])))
+            dlon = dlat / cos_lat
+            bkey = (int(math.floor(c["lat"] / dlat)), int(math.floor(c["lon"] / dlon)))
+            prev = best_by_bin.get(bkey)
+            if prev is None or (c["qual"], -abs(c["time_s"])) > (prev["qual"], -abs(prev["time_s"])):
+                best_by_bin[bkey] = c
+        candidates = list(best_by_bin.values())
+
+    rows: list[dict[str, Any]] = []
+    for c in candidates:
+        err_t = 1.2 if (c["is_rwis"] or c["sheltered"]) else 0.85
+        err_uv = 2.2 if c["is_rwis"] else 1.4
+        p_ref = float(c["p_pa"]) if c["p_pa"] is not None else altim_hpa_to_station_pa(1013.25, c["elev_m"])
+        if c["temp_c"] is not None:
+            rows.append({
+                "station_id": c["sid"], "lat": c["lat"], "lon": c["lon"], "z_m": 2.0,
+                "type": "T2m", "value": float(c["temp_c"]) + 273.15, "error_std": err_t,
+                "land_mask": 1.0, "time_s": c["time_s"], "source": prefix,
+            })
+        if c["dewp_c"] is not None:
+            qv = dewpoint_to_qv(float(c["dewp_c"]), p_ref)
+            rows.append({
+                "station_id": c["sid"], "lat": c["lat"], "lon": c["lon"], "z_m": 2.0,
+                "type": "Q2m", "value": qv, "error_std": 0.0008 if not c["is_rwis"] else 0.0011,
+                "land_mask": 1.0, "time_s": c["time_s"], "source": prefix,
+            })
+        if c["wspd"] is not None and c["wdir"] is not None:
+            rad = math.radians(float(c["wdir"]))
+            rows.append({
+                "station_id": c["sid"], "lat": c["lat"], "lon": c["lon"], "z_m": 10.0,
+                "type": "U10m", "value": -float(c["wspd"]) * math.sin(rad), "error_std": err_uv,
+                "land_mask": 1.0, "time_s": c["time_s"], "source": prefix,
+            })
+            rows.append({
+                "station_id": c["sid"], "lat": c["lat"], "lon": c["lon"], "z_m": 10.0,
+                "type": "V10m", "value": -float(c["wspd"]) * math.cos(rad), "error_std": err_uv,
+                "land_mask": 1.0, "time_s": c["time_s"], "source": prefix,
+            })
+        if c["p_pa"] is not None:
+            rows.append({
+                "station_id": c["sid"], "lat": c["lat"], "lon": c["lon"], "z_m": c["elev_m"],
+                "type": "Psfc", "value": float(c["p_pa"]), "error_std": 100.0,
+                "land_mask": 1.0, "time_s": c["time_s"], "source": prefix,
+            })
+    return rows
+
+
+def fetch_mesonet_obs(
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime | None = None,
+    *,
+    networks: tuple[str, ...] = ("okmesonet", "nymesonet", "wtxmesonet", "synoptic", "rwis"),
+    synoptic_token: str | None = None,
+    thin_km: float = 12.0,
+    window_min: int = 30,
+    timeout: int = 15,
+) -> list[dict[str, Any]]:
+    """Fetch high-density Mesonet (OK/NY/WTX/Synoptic/RWIS) observations inside bbox (non-fatal offline)."""
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else datetime.now(timezone.utc)
+    lat_min, lon_min, lat_max, lon_max = bbox
+    all_rows: list[dict[str, Any]] = []
+    max_age_s = float(window_min) * 60.0
+
+    for net in networks:
+        nkey = net.strip().lower()
+        try:
+            recs: list[dict[str, Any]] = []
+            if nkey == "okmesonet":
+                r = _http_get(OK_MESONET_URL, timeout=timeout)
+                if r.status_code == 200 and r.text.strip():
+                    for row in csv.DictReader(io.StringIO(r.text)):
+                        if row.get("LAT") and row.get("LON"):
+                            recs.append({
+                                "station_id": row.get("STID", ""),
+                                "lat": row.get("LAT"), "lon": row.get("LON"),
+                                "elev_m": row.get("ELEV", 0.0),
+                                "temp_c": row.get("TAIR"), "dewp_c": row.get("TDEW"),
+                                "wspd_ms": row.get("WSPD"), "wdir_deg": row.get("WDIR"),
+                                "pres_hpa": row.get("PRES"),
+                            })
+            elif nkey == "nymesonet":
+                r = _http_get(NY_MESONET_URL, timeout=timeout)
+                if r.status_code == 200 and r.text.strip():
+                    payload = r.json()
+                    recs = payload.get("data", payload) if isinstance(payload, dict) else payload
+            elif nkey == "wtxmesonet":
+                r = _http_get(WTX_MESONET_URL, timeout=timeout)
+                if r.status_code == 200 and r.text.strip():
+                    payload = r.json()
+                    recs = payload.get("data", payload) if isinstance(payload, dict) else payload
+            elif nkey == "synoptic" and synoptic_token:
+                r = _http_get(
+                    SYNOPTIC_API_URL,
+                    params={
+                        "token": synoptic_token,
+                        "bbox": f"{lon_min:.2f},{lat_min:.2f},{lon_max:.2f},{lat_max:.2f}",
+                        "within": str(window_min),
+                        "vars": "air_temp,dew_point_temperature,wind_speed,wind_direction,pressure",
+                    },
+                    timeout=timeout,
+                )
+                if r.status_code == 200 and r.text.strip():
+                    payload = r.json()
+                    for st in payload.get("STATION", []):
+                        obs = st.get("OBSERVATIONS", {})
+                        recs.append({
+                            "station_id": st.get("STID", ""),
+                            "lat": st.get("LATITUDE"), "lon": st.get("LONGITUDE"),
+                            "elev_m": float(st.get("ELEVATION", 0.0) or 0.0) * 0.3048,
+                            "temp_c": (obs.get("air_temp_value_1") or {}).get("value"),
+                            "dewp_c": (obs.get("dew_point_temperature_value_1d") or {}).get("value"),
+                            "wspd_ms": (obs.get("wind_speed_value_1") or {}).get("value"),
+                            "wdir_deg": (obs.get("wind_direction_value_1") or {}).get("value"),
+                            "pres_pa": (obs.get("pressure_value_1") or {}).get("value"),
+                        })
+            elif nkey == "rwis":
+                r = _http_get(
+                    IEM_RWIS_API_URL,
+                    params={"bbox": f"{lat_min:.2f},{lon_min:.2f},{lat_max:.2f},{lon_max:.2f}"},
+                    timeout=timeout,
+                )
+                if r.status_code == 200 and r.text.strip():
+                    payload = r.json()
+                    recs = payload.get("data", payload) if isinstance(payload, dict) else payload
+
+            if isinstance(recs, list) and recs:
+                all_rows.extend(
+                    parse_mesonet_records(
+                        recs, bbox, network=nkey, cycle_utc=target_utc,
+                        max_age_s=max_age_s, thin_km=thin_km, exposure_qc=True,
+                    )
+                )
+        except Exception:
+            continue
+    return all_rows
+
+
+def parse_goes_abi_radiance_records(
+    records: list[dict[str, Any]],
+    bbox: tuple[float, float, float, float],
+    *,
+    cycle_utc: datetime | None = None,
+    channels: tuple[str, ...] = ("C08", "C09", "C10", "C13"),
+    thin_deg: float = 0.40,
+    max_age_s: float = 1800.0,
+    max_zenith_deg: float = 65.0,
+) -> list[dict[str, Any]]:
+    """Parse GOES-16/18 ABI WV (6.2/6.9/7.3 um) & IR (10.3 um) brightness temps into echo_obs.csv rows."""
+    lat_min, lon_min, lat_max, lon_max = bbox
+    allowed = {ch.strip().upper() for ch in channels}
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else None
+    best_by_bin: dict[tuple[str, int, int], tuple[float, dict[str, Any]]] = {}
+
+    for idx, rec in enumerate(records):
+        ch = str(rec.get("channel") or rec.get("band") or "").strip().upper()
+        if ch not in allowed or ch not in _GOES_ABI_CHANNEL_TYPES:
+            continue
+        try:
+            lat = float(rec["lat"])
+            lon = float(rec["lon"])
+            bt_k = float(rec["bt_k"])
+            zen = float(rec.get("sat_zenith_deg", 35.0))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (lat_min <= lat <= lat_max and lon_min <= lon <= lon_max):
+            continue
+        if not (170.0 <= bt_k <= 340.0) or zen > max_zenith_deg or zen < 0.0:
+            continue
+
+        time_s = float(rec.get("time_s", 0.0))
+        ts_raw = rec.get("valid_utc") or rec.get("obs_time")
+        if target_utc is not None and ts_raw is not None:
+            odt = _parse_iso_utc(str(ts_raw))
+            if odt is not None:
+                time_s = (odt - target_utc).total_seconds()
+        if abs(time_s) > max_age_s:
+            continue
+
+        bkey = (
+            ch,
+            int(math.floor(lat / max(0.05, thin_deg))),
+            int(math.floor(lon / max(0.05, thin_deg))),
+        )
+        score = -abs(time_s) - 0.5 * zen
+        prev = best_by_bin.get(bkey)
+        if prev is None or score > prev[0]:
+            obs_type, base_err = _GOES_ABI_CHANNEL_TYPES[ch]
+            cloud_frac = float(rec.get("cloud_frac", 0.0) or 0.0)
+            err_k = base_err + (0.8 if cloud_frac > 0.25 else 0.0)
+            sat = str(rec.get("satellite") or "G16").upper().replace(" ", "")
+            best_by_bin[bkey] = (score, {
+                "station_id": f"ABI_{sat}_{ch}_{idx:05d}",
+                "lat": lat, "lon": lon, "z_m": 0.0,
+                "type": obs_type, "value": bt_k, "error_std": err_k,
+                "land_mask": float(rec.get("land_mask", 1.0)), "time_s": time_s,
+                "source": "GOES_ABI",
+            })
+
+    return [item for _, item in best_by_bin.values()]
+
+
+def fetch_goes_abi_radiance_obs(
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime | None = None,
+    *,
+    channels: tuple[str, ...] = ("C08", "C09", "C10", "C13"),
+    thin_deg: float = 0.40,
+    window_min: int = 30,
+    timeout: int = 15,
+) -> list[dict[str, Any]]:
+    """Fetch thinned GOES-16/18 ABI WV/IR radiance brightness temps inside bbox (non-fatal offline)."""
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else datetime.now(timezone.utc)
+    lat_min, lon_min, lat_max, lon_max = bbox
+    try:
+        r = _http_get(
+            GOES_ABI_RAD_API_URL,
+            params={
+                "bbox": f"{lat_min:.2f},{lon_min:.2f},{lat_max:.2f},{lon_max:.2f}",
+                "valid": target_utc.strftime("%Y-%m-%dT%H:%MZ"),
+                "channels": ",".join(channels),
+            },
+            timeout=timeout,
+        )
+        if r.status_code != 200 or not r.text.strip():
+            return []
+        payload = r.json()
+        recs = payload.get("data") if isinstance(payload, dict) else payload
+        if not isinstance(recs, list):
+            return []
+        return parse_goes_abi_radiance_records(
+            recs, bbox, cycle_utc=target_utc, channels=channels,
+            thin_deg=thin_deg, max_age_s=float(window_min) * 60.0,
+        )
+    except Exception:
+        return []
+
+
 def write_obs_csv(
     path: str | Path,
     rows: list[dict[str, Any]],
@@ -2406,6 +2859,10 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42, help="Holdout split PRNG seed")
     ap.add_argument("--no-upper-air", action="store_true", help="Skip upper-air (AMDAR/ACARS/VAD/AMV/RAOB) obs")
     ap.add_argument("--fetch-cloud-obs", action="store_true", help="Emit METAR Ceil / ClrSky rows for cloud analysis")
+    ap.add_argument("--fetch-mesonets", action="store_true", help="Fetch high-density Mesonet (OK/NY/WTX/Synoptic/RWIS) obs")
+    ap.add_argument("--fetch-gps-ipw", action="store_true", help="Fetch NOAA/SuomiNet GPS-IPW column water vapor obs")
+    ap.add_argument("--fetch-goes-abi", action="store_true", help="Fetch GOES-16/18 ABI WV/IR radiance rows (BT_WV62..IR103)")
+    ap.add_argument("--synoptic-token", default=None, help="Optional Synoptic/MesoWest API token")
     ap.add_argument("--gridded-da-mask", default=None, help="Optional normalized fused_radar.nc to exclude overlapping VAD obs")
     args = ap.parse_args()
 
@@ -2433,6 +2890,27 @@ def main() -> int:
             print(f"[fetch_obs] {name}: {len(got)} obs", flush=True)
         except Exception as exc:
             print(f"[fetch_obs] Warning: {name} skipped ({exc})", flush=True)
+    if args.fetch_mesonets:
+        try:
+            got = fetch_mesonet_obs(bbox, cycle_utc=cyc, synoptic_token=args.synoptic_token)
+            rows.extend(got)
+            print(f"[fetch_obs] Mesonets: {len(got)} obs", flush=True)
+        except Exception as exc:
+            print(f"[fetch_obs] Warning: Mesonets skipped ({exc})", flush=True)
+    if args.fetch_gps_ipw:
+        try:
+            got = fetch_gps_ipw_obs(bbox, cycle_utc=cyc)
+            rows.extend(got)
+            print(f"[fetch_obs] GPS-IPW: {len(got)} obs", flush=True)
+        except Exception as exc:
+            print(f"[fetch_obs] Warning: GPS-IPW skipped ({exc})", flush=True)
+    if args.fetch_goes_abi:
+        try:
+            got = fetch_goes_abi_radiance_obs(bbox, cycle_utc=cyc)
+            rows.extend(got)
+            print(f"[fetch_obs] GOES-ABI: {len(got)} obs", flush=True)
+        except Exception as exc:
+            print(f"[fetch_obs] Warning: GOES-ABI skipped ({exc})", flush=True)
     if not args.no_upper_air:
         for name, fn in (
             ("AMDAR", lambda: fetch_amdar_obs(bbox, cycle_utc=cyc)),

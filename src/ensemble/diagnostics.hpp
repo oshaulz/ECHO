@@ -217,4 +217,31 @@ void update_hazard_swaths(const Grid& grid, const ReferenceState& ref,
 void compute_ensemble_stats(const GridConfig& cfg, const View3D<Real>& field3d, Real threshold,
                             View2D<Real>& mean2d, View2D<Real>& spread2d, View2D<Real>& prob2d);
 
+// Probabilistic ensemble verification metrics on interior domain [ng, ng+ny) x [ng, ng+nx)
+struct EnsembleProbabilisticMetrics {
+    size_t n_valid            = 0;
+    double fair_crps          = 0.0;  // Unbiased finite-ensemble Fair CRPS (Ferro 2014)
+    double rmse               = 0.0;  // Ensemble-mean RMSE
+    double bias               = 0.0;  // Ensemble-mean bias
+    double spread_raw         = 0.0;  // Unbiased sample RMS spread
+    double spread_corrected   = 0.0;  // Fortin (2014) finite-M corrected RMS spread
+    double spread_skill_ratio = 0.0;  // spread_corrected / rmse (ideal == 1.0)
+};
+
+// Compute Fair CRPS and Spread-Skill metrics comparing a 3D ensemble field (n_ens, ny_tot, nx_tot)
+// against a 2D verifying truth field (ny_tot, nx_tot) over the interior domain.
+EnsembleProbabilisticMetrics compute_ensemble_prob_metrics(const GridConfig& cfg,
+                                                           const View3D<Real>& field3d,
+                                                           const View2D<Real>& truth2d);
+
+// Compute Brier Score & Brier Skill Score (BSS = 1 - BS / BS_ref) for 2D forecast probability
+// view (ny_tot, nx_tot) vs 2D truth view (ny_tot, nx_tot) at exceedance threshold.
+double compute_brier_skill_score(const GridConfig& cfg,
+                                 const View2D<Real>& prob2d,
+                                 const View2D<Real>& truth2d,
+                                 Real threshold,
+                                 double* out_bs = nullptr,
+                                 double* out_bs_ref = nullptr,
+                                 double climo_rate = -1.0);
+
 }  // namespace echo::ensemble

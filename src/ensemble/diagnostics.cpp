@@ -1,6 +1,8 @@
 #include "ensemble/diagnostics.hpp"
+#include "io/ensemble_products.hpp"
 #include "physics/microphysics/p3.hpp"
 #include <cmath>
+#include <vector>
 
 namespace echo::ensemble {
 
@@ -947,6 +949,78 @@ void compute_ensemble_stats(const GridConfig& cfg, const View3D<Real>& field3d, 
             spread2d(j, i) = Kokkos::sqrt(var);
             prob2d(j, i)   = static_cast<Real>(hits) / static_cast<Real>(ne);
         });
+}
+
+EnsembleProbabilisticMetrics compute_ensemble_prob_metrics(const GridConfig& cfg,
+                                                           const View3D<Real>& field3d,
+                                                           const View2D<Real>& truth2d) {
+    const int ne = cfg.n_ens;
+    const int ny = cfg.ny;
+    const int nx = cfg.nx;
+    const int ng = cfg.ng;
+    EnsembleProbabilisticMetrics out;
+    if (ne <= 0 || ny <= 0 || nx <= 0) return out;
+
+    auto h_f = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, field3d);
+    auto h_t = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, truth2d);
+
+    const size_t n_pts = static_cast<size_t>(ny) * static_cast<size_t>(nx);
+    std::vector<float> mem(static_cast<size_t>(ne) * n_pts);
+    std::vector<float> obs(n_pts);
+
+    for (int j = 0; j < ny; ++j) {
+        for (int i = 0; i < nx; ++i) {
+            const size_t idx = static_cast<size_t>(j) * static_cast<size_t>(nx) + static_cast<size_t>(i);
+            obs[idx] = static_cast<float>(h_t(ng + j, ng + i));
+            for (int e = 0; e < ne; ++e) {
+                mem[static_cast<size_t>(e) * n_pts + idx] = static_cast<float>(h_f(e, ng + j, ng + i));
+            }
+        }
+    }
+
+    const auto sc = ens_prod::compute_probabilistic_scorecard(mem.data(), ne, n_pts, obs.data());
+    out.n_valid            = sc.n_valid;
+    out.fair_crps          = sc.fair_crps;
+    out.rmse               = sc.rmse;
+    out.bias               = sc.bias;
+    out.spread_raw         = sc.spread_raw;
+    out.spread_corrected   = sc.spread_corrected;
+    out.spread_skill_ratio = sc.spread_skill_ratio;
+    return out;
+}
+
+double compute_brier_skill_score(const GridConfig& cfg,
+                                 const View2D<Real>& prob2d,
+                                 const View2D<Real>& truth2d,
+                                 Real threshold,
+                                 double* out_bs,
+                                 double* out_bs_ref,
+                                 double climo_rate) {
+    const int ny = cfg.ny;
+    const int nx = cfg.nx;
+    const int ng = cfg.ng;
+    if (ny <= 0 || nx <= 0) return 0.0;
+
+    auto h_p = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, prob2d);
+    auto h_t = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, truth2d);
+
+    const size_t n_pts = static_cast<size_t>(ny) * static_cast<size_t>(nx);
+    std::vector<float> prob(n_pts);
+    std::vector<float> obs(n_pts);
+
+    for (int j = 0; j < ny; ++j) {
+        for (int i = 0; i < nx; ++i) {
+            const size_t idx = static_cast<size_t>(j) * static_cast<size_t>(nx) + static_cast<size_t>(i);
+            prob[idx] = static_cast<float>(h_p(ng + j, ng + i));
+            obs[idx]  = static_cast<float>(h_t(ng + j, ng + i));
+        }
+    }
+
+    const auto res = ens_prod::compute_brier_skill_score(
+        prob.data(), obs.data(), n_pts, static_cast<float>(threshold), climo_rate);
+    if (out_bs) *out_bs = res.brier_score;
+    if (out_bs_ref) *out_bs_ref = res.brier_ref;
+    return res.bss;
 }
 
 }  // namespace echo::ensemble

@@ -163,6 +163,62 @@ void upsample_bspline_2d(const View3D<Real>& coarse, const View3D<Real>& fine,
         });
 }
 
+// C^2-continuous cubic B-spline upsampling with fused bounded log-normal transform for SPP:
+//   fine(e, j_off + j, i_off + i) = exp(clamp(sigma * xi, -log_cap, +log_cap))
+// Preserves exact unit median (since xi is zero-mean symmetric) and strict [exp(-cap), exp(+cap)] bounds.
+void upsample_bspline_lognormal_2d(const View3D<Real>& coarse, const View3D<Real>& fine,
+                                   int ne, int ny, int nx,
+                                   int ny_c, int nx_c, int sy, int sx,
+                                   int j_off, int i_off,
+                                   bool per_x, bool per_y,
+                                   Real sigma, Real log_cap) {
+    const bool has_y = (ny_c > 1 && ny > 1);
+    const Real inv_sx = Real(1.0) / static_cast<Real>(std::max(1, sx));
+    const Real inv_sy = Real(1.0) / static_cast<Real>(std::max(1, sy));
+    const Real scale_px = static_cast<Real>(nx_c) / static_cast<Real>(std::max(1, nx));
+    const Real scale_py = static_cast<Real>(ny_c) / static_cast<Real>(std::max(1, ny));
+    const Real cap_pos = Kokkos::max(Real(0.0), log_cap);
+    const Real sig_eff = Kokkos::max(Real(0.0), sigma);
+
+    Kokkos::parallel_for(
+        "stoch.upsample_spp_lognormal",
+        make_policy_3d({0, 0, 0}, {ne, ny, nx}),
+        KOKKOS_LAMBDA(int e, int j, int i) {
+            const Real u = per_x ? (static_cast<Real>(i) * scale_px) : (static_cast<Real>(i) * inv_sx);
+            const int ix0 = static_cast<int>(Kokkos::floor(u));
+            const Real tx = u - static_cast<Real>(ix0);
+            Real wx[4];
+            bspline3_weights(tx, wx);
+            int ix[4];
+            for (int a = 0; a < 4; ++a) ix[a] = map_coarse_idx(ix0 - 1 + a, nx_c, per_x);
+
+            Real xi = Real(0.0);
+            if (has_y) {
+                const Real v = per_y ? (static_cast<Real>(j) * scale_py) : (static_cast<Real>(j) * inv_sy);
+                const int iy0 = static_cast<int>(Kokkos::floor(v));
+                const Real ty = v - static_cast<Real>(iy0);
+                Real wy[4];
+                bspline3_weights(ty, wy);
+                int iy[4];
+                for (int b = 0; b < 4; ++b) iy[b] = map_coarse_idx(iy0 - 1 + b, ny_c, per_y);
+
+                for (int b = 0; b < 4; ++b) {
+                    Real row = Real(0.0);
+                    for (int a = 0; a < 4; ++a) {
+                        row += wx[a] * coarse(e, iy[b], ix[a]);
+                    }
+                    xi += wy[b] * row;
+                }
+            } else {
+                for (int a = 0; a < 4; ++a) {
+                    xi += wx[a] * coarse(e, 0, ix[a]);
+                }
+            }
+            const Real log_m = Kokkos::max(-cap_pos, Kokkos::min(cap_pos, sig_eff * xi));
+            fine(e, j_off + j, i_off + i) = Kokkos::exp(log_m);
+        });
+}
+
 using Policy2DRight = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>;
 
 void center_and_scale_3d(View3D<Real>& f, int ne, int ny, int nx, int j_off, int i_off) {
@@ -281,6 +337,119 @@ StochasticEngine::StochasticEngine(const GridConfig& cfg, uint64_t seed)
     Kokkos::deep_copy(work_c_, Real(0.0));
 }
 
+StochasticEngine::StochasticEngine(const GridConfig& cfg, uint64_t seed, const SPPConfig& spp_cfg)
+    : StochasticEngine(cfg, seed) {
+    configure_spp(cfg, spp_cfg);
+}
+
+void StochasticEngine::configure_spp(const GridConfig& cfg, const SPPConfig& spp_cfg) {
+    spp_cfg_ = spp_cfg;
+    spp_step_counter_ = 0;
+    if (!spp_cfg_.enable_spp) {
+        spp_ = SPPFields{};
+        for (int p = 0; p < kNumSPPFields; ++p) {
+            spp_c_[p] = View3D<Real>();
+        }
+        return;
+    }
+
+    const int ne = cfg.n_ens;
+    const int ny_t = cfg.ny_tot();
+    const int nx_t = cfg.nx_tot();
+
+    if (!spp_.allocated() ||
+        static_cast<int>(spp_.spp_r_skin.extent(0)) != ne ||
+        static_cast<int>(spp_.spp_r_skin.extent(1)) != ny_t ||
+        static_cast<int>(spp_.spp_r_skin.extent(2)) != nx_t) {
+        spp_.spp_r_skin   = View3D<Real>("stoch.spp_r_skin", ne, ny_t, nx_t);
+        spp_.spp_z0       = View3D<Real>("stoch.spp_z0", ne, ny_t, nx_t);
+        spp_.spp_edmf_ent = View3D<Real>("stoch.spp_edmf_ent", ne, ny_t, nx_t);
+        spp_.spp_p3_rime  = View3D<Real>("stoch.spp_p3_rime", ne, ny_t, nx_t);
+        spp_.spp_p3_auto  = View3D<Real>("stoch.spp_p3_auto", ne, ny_t, nx_t);
+        static const char* kCoarseLabels[kNumSPPFields] = {
+            "stoch.spp_c_r_skin", "stoch.spp_c_z0", "stoch.spp_c_edmf_ent",
+            "stoch.spp_c_p3_rime", "stoch.spp_c_p3_auto"
+        };
+        for (int p = 0; p < kNumSPPFields; ++p) {
+            spp_c_[p] = View3D<Real>(kCoarseLabels[p], ne, ny_c_, nx_c_);
+        }
+    }
+
+    // Neutral unit multiplier everywhere (including halo cells) until first advance_spp()
+    Kokkos::deep_copy(spp_.spp_r_skin, Real(1.0));
+    Kokkos::deep_copy(spp_.spp_z0, Real(1.0));
+    Kokkos::deep_copy(spp_.spp_edmf_ent, Real(1.0));
+    Kokkos::deep_copy(spp_.spp_p3_rime, Real(1.0));
+    Kokkos::deep_copy(spp_.spp_p3_auto, Real(1.0));
+    for (int p = 0; p < kNumSPPFields; ++p) {
+        Kokkos::deep_copy(spp_c_[p], Real(0.0));
+    }
+}
+
+size_t StochasticEngine::spp_device_bytes() const {
+    if (!spp_.allocated()) return 0;
+    size_t total = spp_.device_bytes();
+    for (int p = 0; p < kNumSPPFields; ++p) {
+        total += spp_c_[p].size() * sizeof(Real);
+    }
+    return total;
+}
+
+void StochasticEngine::advance_spp(const GridConfig& cfg, double dt) {
+    if (!spp_cfg_.enable_spp || !spp_.allocated()) return;
+
+    const int ne = cfg.n_ens;
+    const int ny = cfg.ny;
+    const int nx = cfg.nx;
+    const int ng = cfg.ng;
+    const int ny_c = ny_c_;
+    const int nx_c = nx_c_;
+    const bool per_x = (cfg.bc_x == BoundaryType::Periodic);
+    const bool per_y = (cfg.bc_y == BoundaryType::Periodic);
+    const bool has_y = (ny_c > 1 && ny > 1);
+
+    const bool first_draw = (spp_step_counter_ == 0);
+    ++spp_step_counter_;
+
+    // Stationary unit-variance initialization on step 1 (phi=0), exact AR(1) exp(-dt/tau) thereafter
+    const double phi_d = first_draw ? 0.0 : std::exp(-std::max(0.0, dt) / std::max(1.0, spp_cfg_.tau_s));
+    const Real phi = static_cast<Real>(phi_d);
+    const Real ens_corr = (ne >= 2)
+                              ? static_cast<Real>(std::sqrt(static_cast<double>(ne) / static_cast<double>(ne - 1)))
+                              : Real(1.0);
+    const Real bsp_norm = has_y ? Real(4.172) : Real(2.042);
+    const Real innov_scale = static_cast<Real>(std::sqrt(std::max(0.0, 1.0 - phi_d * phi_d))) *
+                             bsp_norm * ens_corr;
+
+    const uint64_t s0 = seed_;
+    const uint64_t sc = spp_step_counter_;
+    const Real log_cap = static_cast<Real>(std::max(0.0, spp_cfg_.log_cap));
+
+    const Real sigmas[kNumSPPFields] = {
+        static_cast<Real>(spp_cfg_.sigma_r_skin),
+        static_cast<Real>(spp_cfg_.sigma_z0),
+        static_cast<Real>(spp_cfg_.sigma_edmf_ent),
+        static_cast<Real>(spp_cfg_.sigma_p3_rime),
+        static_cast<Real>(spp_cfg_.sigma_p3_auto),
+    };
+    View3D<Real> fine_targets[kNumSPPFields] = {
+        spp_.spp_r_skin,
+        spp_.spp_z0,
+        spp_.spp_edmf_ent,
+        spp_.spp_p3_rime,
+        spp_.spp_p3_auto,
+    };
+
+    for (int p = 0; p < kNumSPPFields; ++p) {
+        const uint64_t stream_tag = 101ULL + static_cast<uint64_t>(p);
+        update_coarse_ar1_field(spp_c_[p], tmp_c_, work_c_, ne, ny_c, nx_c, per_x, per_y,
+                                s0, sc, stream_tag, phi, innov_scale);
+        upsample_bspline_lognormal_2d(spp_c_[p], fine_targets[p], ne, ny, nx, ny_c, nx_c,
+                                      stride_y_, stride_x_, ng, ng, per_x, per_y,
+                                      sigmas[p], log_cap);
+    }
+}
+
 void StochasticEngine::advance_patterns(const GridConfig& cfg, double dt, double tau_s) {
     // Update slow mesoscale AR(1) stochastic patterns every ~60 s
     constexpr double update_cadence_s = 60.0;
@@ -324,6 +493,11 @@ void StochasticEngine::advance_patterns(const GridConfig& cfg, double dt, double
                             s0, sc, 2ULL, phi, innov_scale);
     upsample_bspline_2d(psi_c_, psi_, ne, ny, nx, ny_c, nx_c, stride_y_, stride_x_,
                         ny + 1, nx + 1, 0, 0, per_x, per_y, Real(0.0), true);
+
+    // 3. Advance SPP multipliers at the same mesoscale cadence when enabled (0 overhead when off)
+    if (spp_cfg_.enable_spp && spp_.allocated()) {
+        advance_spp(cfg, dt_eff);
+    }
 }
 
 void StochasticEngine::apply_sppt(const Grid& grid, const ModelConfig& mcfg, State& state,

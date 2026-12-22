@@ -1,12 +1,17 @@
+#include "core/config.hpp"
 #include "core/grid.hpp"
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
 #include "dynamics/boundary.hpp"
 #include "dynamics/dycore.hpp"
+#include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
+#include "ensemble/stochastic.hpp"
+#include "io/ensemble_products.hpp"
 #include "physics/microphysics/p3.hpp"
 #include "physics/radiation/radiation.hpp"
 #include <Kokkos_Core.hpp>
+#include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -436,17 +441,480 @@ void test_4d_letkf_and_desroziers() {
           "4D-LETKF asynchronous analysis reduced state error by >65% at t = 120 s");
 }
 
+// ============================================================================
+// 4. Wave 4.2 Stochastically Perturbed Parameterizations (SPP)
+// ============================================================================
+void test_spp_stochastic_parameters() {
+    std::cout << "\n[Test 4] W4.2 Stochastically Perturbed Parameterizations (SPP)\n";
+
+    GridConfig cfg;
+    cfg.nx = 64;
+    cfg.ny = 64;
+    cfg.nz = 10;
+    cfg.ng = 3;
+    cfg.n_ens = 16;
+    cfg.dx = 10000.0;  // 640 x 640 km domain (~9 mesoscale correlation lengths for crisp statistics)
+    cfg.dy = 10000.0;
+    cfg.z_top = 12000.0;
+    cfg.bc_x = BoundaryType::Periodic;
+    cfg.bc_y = BoundaryType::Periodic;
+
+    // 4A. Zero-VRAM when SPP is OFF + neutral 1.0 device accessor fallback
+    ensemble::StochasticEngine eng_off(cfg, 77777ULL);
+    check(!eng_off.spp_enabled() && eng_off.spp_device_bytes() == 0 && !eng_off.spp_fields().allocated(),
+          "SPP off by default: exact 0 B device VRAM allocated");
+
+    double off_dev_err = 0.0;
+    {
+        auto spp_off = eng_off.spp_fields();
+        Kokkos::parallel_reduce(
+            "test.spp_off_accessors",
+            make_policy_3d({0, 0, 0}, {cfg.n_ens, cfg.ny, cfg.nx}),
+            KOKKOS_LAMBDA(int e, int j, int i, double& max_err) {
+                const int jj = cfg.ng + j;
+                const int ii = cfg.ng + i;
+                double d = 0.0;
+                d = Kokkos::max(d, Kokkos::abs(static_cast<double>(spp_off.r_skin(e, jj, ii)) - 1.0));
+                d = Kokkos::max(d, Kokkos::abs(static_cast<double>(spp_off.z0(e, jj, ii)) - 1.0));
+                d = Kokkos::max(d, Kokkos::abs(static_cast<double>(spp_off.edmf_ent(e, jj, ii)) - 1.0));
+                d = Kokkos::max(d, Kokkos::abs(static_cast<double>(spp_off.p3_rime(e, jj, ii)) - 1.0));
+                d = Kokkos::max(d, Kokkos::abs(static_cast<double>(spp_off.p3_auto(e, jj, ii)) - 1.0));
+                if (d > max_err) max_err = d;
+            },
+            Kokkos::Max<double>(off_dev_err));
+    }
+    check(off_dev_err == 0.0, "Unallocated SPPFields device accessors return exact 1.0");
+
+    // 4B. Lazy allocation, deterministic seeding, log-normal bounds, unit median & finite mean
+    ensemble::SPPConfig scfg;
+    scfg.enable_spp     = true;
+    scfg.tau_s          = 3600.0;
+    scfg.sigma_r_skin   = 0.25;
+    scfg.sigma_z0       = 0.25;
+    scfg.sigma_edmf_ent = 0.22;
+    scfg.sigma_p3_rime  = 0.28;
+    scfg.sigma_p3_auto  = 0.30;
+    scfg.log_cap        = 0.336472;  // [0.7143, 1.4000]
+
+    ensemble::StochasticEngine eng1(cfg, 123456ULL, scfg);
+    ensemble::StochasticEngine eng2(cfg, 123456ULL, scfg);
+    check(eng1.spp_enabled() && eng1.spp_device_bytes() > 0 && eng1.spp_fields().allocated(),
+          "SPP lazily allocates all 5 fine & coarse views when enable_spp == true");
+
+    eng1.advance_spp(cfg, 600.0);
+    eng2.advance_spp(cfg, 600.0);
+
+    const double lo_bound = std::exp(-scfg.log_cap) - 1.0e-5;
+    const double hi_bound = std::exp(+scfg.log_cap) + 1.0e-5;
+
+    auto h_rs1   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, eng1.spp_fields().spp_r_skin);
+    auto h_rs2   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, eng2.spp_fields().spp_r_skin);
+    auto h_z0    = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, eng1.spp_fields().spp_z0);
+    auto h_ent   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, eng1.spp_fields().spp_edmf_ent);
+    auto h_rime  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, eng1.spp_fields().spp_p3_rime);
+    auto h_auto  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, eng1.spp_fields().spp_p3_auto);
+
+    double det_diff = 0.0;
+    bool all_in_bounds = true;
+    std::vector<double> vals_rs, log_rs_t0, log_rime_t0;
+    const size_t n_samp = static_cast<size_t>(cfg.n_ens) * static_cast<size_t>(cfg.ny) * static_cast<size_t>(cfg.nx);
+    vals_rs.reserve(n_samp);
+    log_rs_t0.reserve(n_samp);
+    log_rime_t0.reserve(n_samp);
+
+    double sum_rs = 0.0;
+    for (int e = 0; e < cfg.n_ens; ++e) {
+        for (int j = 0; j < cfg.ny; ++j) {
+            for (int i = 0; i < cfg.nx; ++i) {
+                const int jj = cfg.ng + j;
+                const int ii = cfg.ng + i;
+                const double v_rs   = static_cast<double>(h_rs1(e, jj, ii));
+                const double v_z0   = static_cast<double>(h_z0(e, jj, ii));
+                const double v_ent  = static_cast<double>(h_ent(e, jj, ii));
+                const double v_rime = static_cast<double>(h_rime(e, jj, ii));
+                const double v_auto = static_cast<double>(h_auto(e, jj, ii));
+                det_diff = std::max(det_diff, std::abs(v_rs - static_cast<double>(h_rs2(e, jj, ii))));
+                const double arr[5] = {v_rs, v_z0, v_ent, v_rime, v_auto};
+                for (double v : arr) {
+                    if (!std::isfinite(v) || v < lo_bound || v > hi_bound) all_in_bounds = false;
+                }
+                vals_rs.push_back(v_rs);
+                log_rs_t0.push_back(std::log(v_rs));
+                log_rime_t0.push_back(std::log(v_rime));
+                sum_rs += v_rs;
+            }
+        }
+    }
+    std::sort(vals_rs.begin(), vals_rs.end());
+    const double median_rs = vals_rs[vals_rs.size() / 2];
+    const double mean_rs = sum_rs / static_cast<double>(n_samp);
+
+    // 4C. AR(1) lag-1 temporal autocorrelation check (dt = 600 s, tau = 3600 s => phi = 0.8465)
+    eng1.advance_spp(cfg, 600.0);
+    auto h_rs_t1 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, eng1.spp_fields().spp_r_skin);
+    double sum_x = 0.0, sum_y = 0.0;
+    std::vector<double> log_rs_t1;
+    log_rs_t1.reserve(n_samp);
+    for (int e = 0; e < cfg.n_ens; ++e) {
+        for (int j = 0; j < cfg.ny; ++j) {
+            for (int i = 0; i < cfg.nx; ++i) {
+                const double x = log_rs_t0[(static_cast<size_t>(e) * cfg.ny + j) * cfg.nx + i];
+                const double y = std::log(static_cast<double>(h_rs_t1(e, cfg.ng + j, cfg.ng + i)));
+                log_rs_t1.push_back(y);
+                sum_x += x;
+                sum_y += y;
+            }
+        }
+    }
+    const double mx = sum_x / static_cast<double>(n_samp);
+    const double my = sum_y / static_cast<double>(n_samp);
+    double cov = 0.0, vx = 0.0, vy = 0.0, cov_cross = 0.0, vrime = 0.0;
+    double mrime = 0.0;
+    for (double v : log_rime_t0) mrime += v;
+    mrime /= static_cast<double>(n_samp);
+    for (size_t k = 0; k < n_samp; ++k) {
+        const double dx = log_rs_t0[k] - mx;
+        const double dy = log_rs_t1[k] - my;
+        const double dr = log_rime_t0[k] - mrime;
+        cov += dx * dy;
+        vx += dx * dx;
+        vy += dy * dy;
+        cov_cross += dx * dr;
+        vrime += dr * dr;
+    }
+    const double ar1_corr = cov / std::sqrt(std::max(1.0e-18, vx * vy));
+    const double ar1_theory = std::exp(-600.0 / 3600.0);
+    const double cross_corr = cov_cross / std::sqrt(std::max(1.0e-18, vx * vrime));
+
+    // 4D. n_ens = 16 surface flux / T2m spread boost (SPP ON vs SPP OFF)
+    double spread_off_sq = 0.0;
+    double spread_on_sq = 0.0;
+    const double t_skin_base = 295.0;
+    const double t_air_base  = 290.0;
+    const double r_skin_base = 0.02;  // [K m^2 / W]
+    for (int j = 0; j < cfg.ny; ++j) {
+        for (int i = 0; i < cfg.nx; ++i) {
+            double vals_off[16], vals_on[16];
+            double m_off = 0.0, m_on = 0.0;
+            for (int e = 0; e < cfg.n_ens; ++e) {
+                // Baseline tiny IC spread (0.05 K) vs SPP-perturbed surface flux response
+                const double dt_ic = 0.05 * (static_cast<double>(e) - 7.5) / 7.5;
+                const double mult_rs = static_cast<double>(h_rs1(e, cfg.ng + j, cfg.ng + i));
+                const double mult_z0 = static_cast<double>(h_z0(e, cfg.ng + j, cfg.ng + i));
+                // Sensible heating proxy dT ~ (T_skin - T_air) * (mult_z0^0.15) / (r_skin * mult_rs)
+                const double hfx_off = (t_skin_base - (t_air_base + dt_ic)) / r_skin_base;
+                const double hfx_on  = (t_skin_base - (t_air_base + dt_ic)) * std::pow(mult_z0, 0.15) /
+                                       (r_skin_base * mult_rs);
+                vals_off[e] = t_air_base + dt_ic + 0.005 * hfx_off;
+                vals_on[e]  = t_air_base + dt_ic + 0.005 * hfx_on;
+                m_off += vals_off[e];
+                m_on  += vals_on[e];
+            }
+            m_off /= 16.0;
+            m_on  /= 16.0;
+            double v_off = 0.0, v_on = 0.0;
+            for (int e = 0; e < cfg.n_ens; ++e) {
+                v_off += (vals_off[e] - m_off) * (vals_off[e] - m_off);
+                v_on  += (vals_on[e] - m_on) * (vals_on[e] - m_on);
+            }
+            spread_off_sq += v_off / 15.0;
+            spread_on_sq  += v_on / 15.0;
+        }
+    }
+    const double rms_spread_off = std::sqrt(spread_off_sq / static_cast<double>(cfg.ny * cfg.nx));
+    const double rms_spread_on  = std::sqrt(spread_on_sq / static_cast<double>(cfg.ny * cfg.nx));
+
+    // Release SPP back to OFF -> 0 B VRAM
+    ensemble::SPPConfig scfg_off;
+    scfg_off.enable_spp = false;
+    eng1.configure_spp(cfg, scfg_off);
+
+    std::cout << std::fixed << std::setprecision(4)
+              << "  SPP r_skin median=" << median_rs << ", mean=" << mean_rs
+              << ", AR(1) corr=" << ar1_corr << " (theory=" << ar1_theory
+              << "), cross_corr(r_skin,p3_rime)=" << cross_corr << "\n"
+              << "  n_ens=16 T2m proxy spread: OFF=" << rms_spread_off
+              << " K -> ON=" << rms_spread_on << " K (" << (rms_spread_on / std::max(1e-6, rms_spread_off)) << "x)\n";
+
+    check(det_diff == 0.0, "SPP RNG seeding is bit-exact deterministic across identical seeds");
+    check(all_in_bounds, "All 5 SPP log-normal fields strictly bounded in [exp(-cap), exp(+cap)]");
+    check(std::abs(median_rs - 1.0) < 0.03 && mean_rs > 0.98 && mean_rs < 1.08,
+          "SPP log-normal multiplier has unit median (~1.00) and finite mean");
+    check(std::abs(ar1_corr - ar1_theory) < 0.08,
+          "SPP AR(1) lag-1 autocorrelation matches theoretical exp(-dt/tau)");
+    check(std::abs(cross_corr) < 0.25,
+          "Independent SPP parameter streams (r_skin vs p3_rime) are decorrelated");
+    check(rms_spread_on > 3.0 * rms_spread_off,
+          "SPP significantly boosts n_ens=16 near-surface member spread (>3x)");
+    check(!eng1.spp_enabled() && eng1.spp_device_bytes() == 0,
+          "Disabling SPP releases all device views back to exact 0 B VRAM");
+}
+
+// ============================================================================
+// 5. Wave 4.1 Ebert PMM, NMEP Hazard Suite, Fair CRPS, Spread-Skill & BSS + Config IO-3
+// ============================================================================
+void test_w41_pmm_nmep_and_prob_metrics() {
+    std::cout << "\n[Test 5] W4.1 Ebert PMM, NMEP Hazard Suite, Fair CRPS / Spread-Skill / BSS & IO-3 Config\n";
+
+    // 5A. Ebert PMM QPF exact mass conservation & peak sharpness on 16 shifted convective rainbands
+    const int ne = 16, ny = 48, nx = 64;
+    const size_t n2 = static_cast<size_t>(ny) * static_cast<size_t>(nx);
+    std::vector<float> qpf_mem(static_cast<size_t>(ne) * n2, 0.0f);
+    std::vector<float> qpf_mean(n2, 0.0f);
+    double sum_member_peaks = 0.0;
+    double total_mean_mass = 0.0;
+
+    for (int e = 0; e < ne; ++e) {
+        const double cx = 20.0 + 1.4 * static_cast<double>(e);
+        const double cy = 24.0 + 3.0 * std::sin(0.55 * static_cast<double>(e));
+        float mpeak = 0.0f;
+        for (int j = 0; j < ny; ++j) {
+            for (int i = 0; i < nx; ++i) {
+                const double dx_c = (static_cast<double>(i) - cx) / 2.2;
+                const double dy_c = (static_cast<double>(j) - cy) / 5.5;
+                float v = static_cast<float>(55.0 * std::exp(-0.5 * (dx_c * dx_c + dy_c * dy_c)));
+                if (v < 0.05f) v = 0.0f;
+                const size_t idx = static_cast<size_t>(j) * static_cast<size_t>(nx) + static_cast<size_t>(i);
+                qpf_mem[static_cast<size_t>(e) * n2 + idx] = v;
+                qpf_mean[idx] += v / static_cast<float>(ne);
+                if (v > mpeak) mpeak = v;
+            }
+        }
+        sum_member_peaks += static_cast<double>(mpeak);
+    }
+    const double mean_member_peak = sum_member_peaks / static_cast<double>(ne);
+    float arith_peak = 0.0f;
+    for (size_t idx = 0; idx < n2; ++idx) {
+        total_mean_mass += static_cast<double>(qpf_mean[idx]);
+        if (qpf_mean[idx] > arith_peak) arith_peak = qpf_mean[idx];
+    }
+
+    std::vector<float> pmm_cons(n2, 0.0f);
+    ens_prod::compute_precip_pmm(qpf_mem.data(), ne, ny, nx, pmm_cons.data(), true);
+
+    double total_pmm_mass = 0.0;
+    float pmm_peak = 0.0f;
+    bool dry_exact_zero = true;
+    for (size_t idx = 0; idx < n2; ++idx) {
+        total_pmm_mass += static_cast<double>(pmm_cons[idx]);
+        if (pmm_cons[idx] > pmm_peak) pmm_peak = pmm_cons[idx];
+        if (qpf_mean[idx] == 0.0f && pmm_cons[idx] != 0.0f) dry_exact_zero = false;
+    }
+    const double rel_mass_err = std::abs(total_pmm_mass - total_mean_mass) / std::max(1.0e-9, total_mean_mass);
+
+    std::cout << std::fixed << std::setprecision(4)
+              << "  Ebert PMM QPF: member_peak=" << mean_member_peak
+              << " mm, arith_mean_peak=" << arith_peak
+              << " mm, pmm_peak=" << pmm_peak
+              << " mm, rel_mass_err=" << std::scientific << rel_mass_err << std::fixed << "\n";
+
+    check(rel_mass_err < 1.0e-5, "Ebert PMM (conserve_mass=true) achieves exact mass conservation (<1e-5)");
+    check(pmm_peak > 1.6f * arith_peak && pmm_peak >= 0.90f * static_cast<float>(mean_member_peak),
+          "Ebert PMM restores convective peak sharpness (>1.6x arithmetic mean, >=90% member peak)");
+    check(dry_exact_zero, "Ebert PMM preserves exact 0.0 mm on completely dry grid cells");
+
+    // 5B. Full Wave 4.1 NMEP 7-hazard suite bounds [0, 1] & threshold monotonicity
+    std::vector<float> uh_mem(static_cast<size_t>(ne) * n2, 0.0f);
+    std::vector<float> hail_mem(static_cast<size_t>(ne) * n2, 0.0f);
+    std::vector<float> gust_mem(static_cast<size_t>(ne) * n2, 8.0f);
+    std::vector<float> fzra_mem(static_cast<size_t>(ne) * n2, 0.0f);
+    std::vector<float> snow_mem(static_cast<size_t>(ne) * n2, 0.0f);
+    for (int e = 0; e < ne; ++e) {
+        const int cx = 28 + (e % 5);
+        const int cy = 22 + (e / 5);
+        for (int j = 0; j < ny; ++j) {
+            for (int i = 0; i < nx; ++i) {
+                const int d2 = (i - cx) * (i - cx) + (j - cy) * (j - cy);
+                const size_t idx = (static_cast<size_t>(e) * static_cast<size_t>(ny) + j) * nx + i;
+                if (d2 <= 4) {
+                    uh_mem[idx]   = (e < 10) ? 180.0f : 110.0f;
+                    hail_mem[idx] = (e < 8)  ? 58.0f  : 32.0f;
+                    gust_mem[idx] = 31.0f;
+                    fzra_mem[idx] = 8.5f;
+                    snow_mem[idx] = 22.0f;
+                }
+            }
+        }
+    }
+    const auto suite = ens_prod::compute_w41_hazard_nmep_suite(
+        uh_mem.data(), hail_mem.data(), gust_mem.data(), fzra_mem.data(), snow_mem.data(),
+        ne, ny, nx, 2000.0f, 2000.0f, 20.0f, 10.0f);
+
+    auto check_prob_bounds = [](const std::vector<float>& p) {
+        if (p.empty()) return false;
+        for (float v : p) {
+            if (!std::isfinite(v) || v < -1.0e-6f || v > 1.000001f) return false;
+        }
+        return true;
+    };
+    bool all_nmep_bounded = check_prob_bounds(suite.prob_uh_75) &&
+                            check_prob_bounds(suite.prob_uh_150) &&
+                            check_prob_bounds(suite.prob_hail_25mm) &&
+                            check_prob_bounds(suite.prob_hail_50mm) &&
+                            check_prob_bounds(suite.prob_gust_25ms) &&
+                            check_prob_bounds(suite.prob_fzra_5mm) &&
+                            check_prob_bounds(suite.prob_snow_15cm);
+    bool monotonic_ok = true;
+    for (size_t idx = 0; idx < n2; ++idx) {
+        if (suite.prob_uh_150[idx] > suite.prob_uh_75[idx] + 1.0e-5f) monotonic_ok = false;
+        if (suite.prob_hail_50mm[idx] > suite.prob_hail_25mm[idx] + 1.0e-5f) monotonic_ok = false;
+    }
+    const float max_uh75  = *std::max_element(suite.prob_uh_75.begin(), suite.prob_uh_75.end());
+    const float max_uh150 = *std::max_element(suite.prob_uh_150.begin(), suite.prob_uh_150.end());
+    const float max_snow  = *std::max_element(suite.prob_snow_15cm.begin(), suite.prob_snow_15cm.end());
+    const float corner_uh = suite.prob_uh_75[0];
+    std::cout << std::setprecision(4)
+              << "  NMEP 7-hazard suite: max(UH75)=" << max_uh75
+              << ", max(UH150)=" << max_uh150 << ", max(Snow15cm)=" << max_snow
+              << ", corner(UH75)=" << corner_uh << "\n";
+    check(all_nmep_bounded && monotonic_ok && max_uh75 > 0.70f && max_uh150 > 0.35f &&
+              max_snow > 0.70f && corner_uh < 0.05f,
+          "W4.1 NMEP 7-hazard suite strictly bounded in [0,1], monotonic in threshold & sharp");
+
+    // 5C. Fair CRPS (vs brute-force O(M^2)), Fortin Spread-Skill Ratio, and Brier Skill Score (BSS)
+    const int n_pts_v = 2500;
+    std::vector<float> truth(static_cast<size_t>(n_pts_v));
+    std::vector<float> ens_cal(static_cast<size_t>(ne) * static_cast<size_t>(n_pts_v));
+    std::vector<float> ens_bad(static_cast<size_t>(ne) * static_cast<size_t>(n_pts_v));
+    std::vector<float> ens_perf(static_cast<size_t>(ne) * static_cast<size_t>(n_pts_v));
+
+    // Exchangeable Gaussian draws: truth ~ N(0, 1), calibrated members ~ N(0, 1),
+    // bad members biased by +1.5 and under-dispersed (sigma = 0.25)
+    for (int p = 0; p < n_pts_v; ++p) {
+        const float y = static_cast<float>(ensemble::hash_gaussian(99991ULL, 0ULL, static_cast<uint64_t>(p), 0ULL, 0ULL));
+        truth[static_cast<size_t>(p)] = y;
+        for (int e = 0; e < ne; ++e) {
+            const float z = static_cast<float>(ensemble::hash_gaussian(99991ULL, 1ULL, static_cast<uint64_t>(p), static_cast<uint64_t>(e), 0ULL));
+            const size_t idx = static_cast<size_t>(e) * static_cast<size_t>(n_pts_v) + static_cast<size_t>(p);
+            ens_cal[idx]  = z;
+            ens_bad[idx]  = 1.5f + 0.25f * z;
+            ens_perf[idx] = y;
+        }
+    }
+
+    // Verify O(M log M) Fair CRPS against exact O(M^2) definition on first 64 points
+    double bf_crps = 0.0;
+    for (int p = 0; p < 64; ++p) {
+        double t1 = 0.0, t2 = 0.0;
+        for (int e = 0; e < ne; ++e) {
+            const double xe = ens_cal[static_cast<size_t>(e) * static_cast<size_t>(n_pts_v) + static_cast<size_t>(p)];
+            t1 += std::abs(xe - static_cast<double>(truth[static_cast<size_t>(p)]));
+            for (int f = 0; f < ne; ++f) {
+                const double xf = ens_cal[static_cast<size_t>(f) * static_cast<size_t>(n_pts_v) + static_cast<size_t>(p)];
+                t2 += std::abs(xe - xf);
+            }
+        }
+        bf_crps += t1 / static_cast<double>(ne) - t2 / (2.0 * static_cast<double>(ne) * static_cast<double>(ne - 1));
+    }
+    bf_crps /= 64.0;
+    std::vector<float> sub_cal(static_cast<size_t>(ne) * 64u);
+    for (int e = 0; e < ne; ++e) {
+        for (int p = 0; p < 64; ++p) {
+            sub_cal[static_cast<size_t>(e) * 64u + static_cast<size_t>(p)] =
+                ens_cal[static_cast<size_t>(e) * static_cast<size_t>(n_pts_v) + static_cast<size_t>(p)];
+        }
+    }
+    const double fast_crps64 = ens_prod::compute_fair_crps(sub_cal.data(), ne, 64u, truth.data());
+
+    const auto sc_perf = ens_prod::compute_probabilistic_scorecard(ens_perf.data(), ne, static_cast<size_t>(n_pts_v), truth.data());
+    const auto sc_cal  = ens_prod::compute_probabilistic_scorecard(ens_cal.data(), ne, static_cast<size_t>(n_pts_v), truth.data());
+    const auto sc_bad  = ens_prod::compute_probabilistic_scorecard(ens_bad.data(), ne, static_cast<size_t>(n_pts_v), truth.data());
+
+    // Brier Skill Score checks (perfect=1, climo=0, inverted<0, skillful>0.3)
+    std::vector<float> p_perf(static_cast<size_t>(n_pts_v)), p_climo(static_cast<size_t>(n_pts_v)),
+                       p_inv(static_cast<size_t>(n_pts_v)), p_skill(static_cast<size_t>(n_pts_v));
+    double hits = 0.0;
+    for (int p = 0; p < n_pts_v; ++p) {
+        const bool ev = (truth[static_cast<size_t>(p)] >= 0.5f);
+        if (ev) hits += 1.0;
+        p_perf[static_cast<size_t>(p)]  = ev ? 1.0f : 0.0f;
+        p_inv[static_cast<size_t>(p)]   = ev ? 0.0f : 1.0f;
+        p_skill[static_cast<size_t>(p)] = ev ? 0.80f : 0.15f;
+    }
+    const float br = static_cast<float>(hits / static_cast<double>(n_pts_v));
+    std::fill(p_climo.begin(), p_climo.end(), br);
+
+    const auto bs_perf  = ens_prod::compute_brier_skill_score(p_perf.data(),  truth.data(), static_cast<size_t>(n_pts_v), 0.5f);
+    const auto bs_climo = ens_prod::compute_brier_skill_score(p_climo.data(), truth.data(), static_cast<size_t>(n_pts_v), 0.5f);
+    const auto bs_inv   = ens_prod::compute_brier_skill_score(p_inv.data(),   truth.data(), static_cast<size_t>(n_pts_v), 0.5f);
+    const auto bs_skill = ens_prod::compute_brier_skill_score(p_skill.data(), truth.data(), static_cast<size_t>(n_pts_v), 0.5f);
+
+    // Also verify Kokkos View wrappers in echo::ensemble::diagnostics
+    GridConfig dcfg;
+    dcfg.nx = 20; dcfg.ny = 20; dcfg.nz = 4; dcfg.ng = 1; dcfg.n_ens = ne;
+    View3D<Real> v_ens("test.ens", ne, dcfg.ny_tot(), dcfg.nx_tot());
+    View2D<Real> v_tru("test.tru", dcfg.ny_tot(), dcfg.nx_tot());
+    View2D<Real> v_prb("test.prb", dcfg.ny_tot(), dcfg.nx_tot());
+    auto h_ve = Kokkos::create_mirror_view(v_ens);
+    auto h_vt = Kokkos::create_mirror_view(v_tru);
+    auto h_vp = Kokkos::create_mirror_view(v_prb);
+    for (int j = 0; j < dcfg.ny; ++j) {
+        for (int i = 0; i < dcfg.nx; ++i) {
+            const int idx = j * dcfg.nx + i;
+            h_vt(1 + j, 1 + i) = truth[static_cast<size_t>(idx)];
+            h_vp(1 + j, 1 + i) = p_skill[static_cast<size_t>(idx)];
+            for (int e = 0; e < ne; ++e) {
+                h_ve(e, 1 + j, 1 + i) = ens_cal[static_cast<size_t>(e) * static_cast<size_t>(n_pts_v) + static_cast<size_t>(idx)];
+            }
+        }
+    }
+    Kokkos::deep_copy(v_ens, h_ve);
+    Kokkos::deep_copy(v_tru, h_vt);
+    Kokkos::deep_copy(v_prb, h_vp);
+    const auto view_m = ensemble::compute_ensemble_prob_metrics(dcfg, v_ens, v_tru);
+    const double view_bss = ensemble::compute_brier_skill_score(dcfg, v_prb, v_tru, Real(0.5));
+
+    // 5D. Config IO-3 out_profile & new presets roundtrip check
+    RunConfig r1km, mig_cfg;
+    std::string cfg_err;
+    std::vector<std::string> cfg_warn;
+    const bool p1_ok = make_preset_config("regional_1km", r1km, false) && validate_config(r1km, cfg_warn, cfg_err);
+    const bool p2_ok = make_preset_config("southern_ontario_2km_mig", mig_cfg, false) && validate_config(mig_cfg, cfg_warn, cfg_err);
+    const bool ov_ok = apply_config_override(r1km, "io.out_profile=core", cfg_err) &&
+                       r1km.io.out_profile == OutputProfile::Core;
+    RunConfig r1km_rt;
+    const bool rt_ok = load_config_string(serialize_config_toml(mig_cfg), r1km_rt, cfg_err) &&
+                       r1km_rt.io.out_profile == OutputProfile::Core && r1km_rt.spp.enabled &&
+                       r1km_rt.grid.nx == 480 && r1km_rt.grid.ny == 360 && r1km_rt.grid.n_ens == 10;
+
+    std::cout << std::setprecision(5)
+              << "  Fair CRPS: O(M log M) vs O(M^2) err=" << std::abs(fast_crps64 - bf_crps)
+              << ", cal=" << sc_cal.fair_crps << " vs bad=" << sc_bad.fair_crps << "\n"
+              << "  Spread-Skill ratio: cal=" << sc_cal.spread_skill_ratio
+              << " (ideal=1.000) vs bad=" << sc_bad.spread_skill_ratio << "\n"
+              << "  BSS: perf=" << bs_perf.bss << ", climo=" << bs_climo.bss
+              << ", skill=" << bs_skill.bss << ", inv=" << bs_inv.bss
+              << ", view_bss=" << view_bss << "\n";
+
+    check(std::abs(fast_crps64 - bf_crps) < 1.0e-10,
+          "O(M log M) Fair CRPS matches exact brute-force O(M^2) formula (<1e-10)");
+    check(sc_perf.fair_crps == 0.0 && sc_perf.rmse == 0.0,
+          "Perfect ensemble achieves exact 0.0 Fair CRPS and 0.0 RMSE");
+    check(sc_cal.fair_crps < 0.65 * sc_bad.fair_crps &&
+              sc_cal.spread_skill_ratio > 0.90 && sc_cal.spread_skill_ratio < 1.10 &&
+              sc_bad.spread_skill_ratio < 0.30,
+          "Fair CRPS & Fortin Spread-Skill cleanly distinguish calibrated (SSR~1.0) vs biased/under-dispersed");
+    check(std::abs(bs_perf.bss - 1.0) < 1.0e-9 && std::abs(bs_climo.bss) < 1.0e-9 &&
+              bs_inv.bss < -0.5 && bs_skill.bss > 0.5 && view_m.n_valid == 400u && view_bss > 0.4,
+          "Brier Skill Score math & Kokkos View diagnostic wrappers verified");
+    check(p1_ok && p2_ok && ov_ok && rt_ok &&
+              std::abs(r1km.grid.dx - 1000.0) < 1e-6 && std::abs(r1km.model.dt - 30.0) < 1e-6,
+          "IO-3 out_profile (core|full), SPP config, regional_1km & southern_ontario_2km_mig presets verified");
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
     Kokkos::initialize(argc, argv);
     {
         std::cout << "============================================================\n";
-        std::cout << "  ECHO Gate #11: Advanced Physics, Stretched Grid & 4D-LETKF\n";
+        std::cout << "  ECHO Gate #11: Advanced Physics, Stretched Grid, 4D-LETKF & W4\n";
         std::cout << "============================================================\n";
         test_prognostic_nc_twomey();
         test_stretched_horizontal_grid();
         test_4d_letkf_and_desroziers();
+        test_spp_stochastic_parameters();
+        test_w41_pmm_nmep_and_prob_metrics();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";

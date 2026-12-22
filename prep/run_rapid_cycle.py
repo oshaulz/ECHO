@@ -16,8 +16,10 @@ import csv
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import time
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -106,6 +108,10 @@ def build_rapid_cycle_plan(
     compact_lbc: bool = False,
     det_3dvar: bool = True,
     use_obs_4d: bool = False,
+    warm_restart_in: str | Path | None = None,
+    allow_obs_fallback: bool = True,
+    health_json: str | Path | None = None,
+    cmra_prior_handoff_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Construct the complete hourly self-cycling + 4 x 15 min hand-holding + free-forecast DAG."""
     if domain not in PRESETS:
@@ -136,7 +142,7 @@ def build_rapid_cycle_plan(
     prep_script = str(Path(__file__).resolve().parent / "echo_prep.py")
 
     stages: list[dict[str, Any]] = []
-    prev_restart: str | None = None
+    prev_restart: str | None = str(warm_restart_in) if warm_restart_in is not None else None
     prev_assimilated_end_via_4d = False
     enable_4d_legs = bool(use_obs_4d and n_ens >= 2)
 
@@ -309,6 +315,215 @@ def build_rapid_cycle_plan(
             "driver_reason": sel_reason,
             "work_dir": str(root),
             "raw_grib_cache": str(root / "raw_grib_cache"),
+            "warm_start_chain": warm_restart_in is not None,
+            "allow_obs_fallback": bool(allow_obs_fallback),
+            "health_json": str(health_json) if health_json is not None else str(root / "cycle_health.json"),
+            "cmra_prior_handoff_dir": str(cmra_prior_handoff_dir) if cmra_prior_handoff_dir is not None else None,
+        },
+        "stages": stages,
+    }
+
+
+OBS_CSV_HEADER = ["station_id", "lat", "lon", "z_m", "type", "value", "error_std", "land_mask", "holdout", "time_s"]
+
+
+def _count_csv_rows(path: Path) -> int:
+    if not path.exists() or path.stat().st_size == 0:
+        return 0
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return max(0, sum(1 for _ in f) - 1)
+    except OSError:
+        return 0
+
+
+def resolve_obs_with_fallback(
+    obs_csv: str | Path,
+    *,
+    prior_obs_csv: str | Path | None = None,
+    max_fallback_shift_s: float = -3600.0,
+) -> dict[str, Any]:
+    """Ensure a valid echo_obs.csv always exists for 24/7 unattended cycling (graceful obs fallback).
+
+    1. If obs_csv exists with >= 1 observation row -> status='live'.
+    2. Else if prior_obs_csv exists with >= 1 row -> copies prior obs with shifted time_s -> status='prior_fallback'.
+    3. Else writes a valid header-only echo_obs.csv so ECHO cycles cleanly on LBCs+radar -> status='empty_fallback'.
+    """
+    dst = Path(obs_csv)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    n_live = _count_csv_rows(dst)
+    if n_live > 0:
+        return {"status": "live", "obs_count": n_live, "fallback_used": False, "path": str(dst)}
+
+    if prior_obs_csv is not None:
+        src = Path(prior_obs_csv)
+        if _count_csv_rows(src) > 0:
+            copied = 0
+            with open(src, "r", newline="", encoding="utf-8") as fin, \
+                 open(dst, "w", newline="", encoding="utf-8") as fout:
+                reader = csv.DictReader(fin)
+                fieldnames = list(reader.fieldnames or OBS_CSV_HEADER)
+                writer = csv.DictWriter(fout, fieldnames=fieldnames)
+                writer.writeheader()
+                for row in reader:
+                    try:
+                        t_prev = float(row.get("time_s", "0.0"))
+                    except (TypeError, ValueError):
+                        t_prev = 0.0
+                    row["time_s"] = f"{t_prev + float(max_fallback_shift_s):.2f}"
+                    writer.writerow(row)
+                    copied += 1
+            if copied > 0:
+                return {"status": "prior_fallback", "obs_count": copied, "fallback_used": True, "path": str(dst)}
+
+    with open(dst, "w", newline="", encoding="utf-8") as fout:
+        writer = csv.writer(fout)
+        writer.writerow(OBS_CSV_HEADER)
+    return {"status": "empty_fallback", "obs_count": 0, "fallback_used": True, "path": str(dst)}
+
+
+def write_cycle_health_json(
+    health_path: str | Path,
+    *,
+    cycle_utc: str,
+    domain: str,
+    stages_completed: list[dict[str, Any]],
+    total_stages: int,
+    fallbacks: list[str],
+    status: str = "ok",
+    last_restart_out: str | None = None,
+    wall_time_s: float = 0.0,
+) -> Path:
+    """Write structured 24/7 operational cycle health JSON for monitoring & alerting."""
+    hp = Path(health_path)
+    hp.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": "echo.cycle_health.v1",
+        "updated_utc": _iso_utc(datetime.now(timezone.utc)),
+        "cycle_utc": cycle_utc,
+        "domain": domain,
+        "status": status,
+        "stages_completed": len(stages_completed),
+        "total_stages": int(total_stages),
+        "fallbacks_triggered": list(fallbacks),
+        "last_restart_out": last_restart_out,
+        "wall_time_s": round(float(wall_time_s), 3),
+        "stages": stages_completed,
+    }
+    tmp = hp.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(hp)
+    return hp
+
+
+def build_continuous_cycle_plan(
+    *,
+    start_cycle: datetime,
+    n_cycles: int = 24,
+    cycle_interval_min: int = 60,
+    domain: str = "southern_plains_2km",
+    config_file: str = "configs/southern_plains_2km.toml",
+    echo_bin: str = "build/cuda-release/echo",
+    work_dir: str | Path = "./runs/continuous_24x7",
+    driver: str = "gdps",
+    n_ens: int = 1,
+    warm_restart_in: str | Path | None = None,
+    gridded_da_dir: str | Path | None = None,
+    cmra_prior_handoff_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build a continuous 24/7 warm self-cycling DAG chaining restarts across n_cycles legs."""
+    if n_cycles < 1:
+        raise ValueError("n_cycles must be >= 1")
+    if cycle_interval_min < 5:
+        raise ValueError("cycle_interval_min must be >= 5")
+    t_cur = start_cycle.astimezone(timezone.utc)
+    root = Path(work_dir)
+    restarts_root = root / "restarts"
+    cases_root = root / "cases"
+    py_exe = sys.executable or "python3"
+    prep_script = str(Path(__file__).resolve().parent / "echo_prep.py")
+    prior_dir = Path(cmra_prior_handoff_dir) if cmra_prior_handoff_dir else None
+
+    stages: list[dict[str, Any]] = []
+    prev_restart: str | None = str(warm_restart_in) if warm_restart_in is not None else None
+    for idx in range(n_cycles):
+        nxt = t_cur + timedelta(minutes=cycle_interval_min)
+        tag = _tag_utc(t_cur)
+        cdir = cases_root / f"case_{tag}"
+        out_nc = str(restarts_root / f"cycle_{idx:03d}_{tag}.nc")
+        restart_out = str(restarts_root / f"restart_{_tag_utc(nxt)}.nc")
+        raw_gda = _resolve_stage_gridded_da(t_cur, False, None, gridded_da_dir)
+        prep_cmd = [
+            py_exe, prep_script,
+            "--domain", domain, "--driver", driver,
+            "--cycle", _iso_utc(t_cur),
+            "--hours", str(max(1, (cycle_interval_min + 59) // 60)),
+            "--fetch-obs", "--fetch-radar",
+            "--out-dir", str(cdir),
+        ]
+        if raw_gda is not None:
+            prep_cmd.extend(["--gridded-da", raw_gda])
+        echo_cmd = [
+            str(echo_bin), "run",
+            "--config", str(config_file),
+            "--init", str(cdir / "echo_init.nc"),
+            "--lbc", str(cdir / "echo_lbc.nc"),
+            "--obs", str(cdir / "echo_obs.csv"),
+            "--mrms-goes", str(cdir / "mrms_goes.nc"),
+            "--n-ens", str(n_ens),
+            "--minutes", str(cycle_interval_min),
+            "--out", out_nc,
+            "--restart-out", restart_out,
+        ]
+        if prev_restart is not None:
+            echo_cmd.extend(["--restart-in", prev_restart])
+        if n_ens == 1:
+            echo_cmd.append("--det-3dvar")
+        if raw_gda is not None:
+            echo_cmd.extend(["--gridded-da", str(cdir / "fused_radar.nc")])
+        prior_out = str(prior_dir / f"echo_prior_{_tag_utc(nxt)}.nc") if prior_dir else None
+
+        stages.append({
+            "index": idx,
+            "phase": "continuous_warm" if prev_restart is not None else "continuous_cold",
+            "name": f"cycle_{idx:03d}",
+            "valid_utc": _iso_utc(t_cur),
+            "end_utc": _iso_utc(nxt),
+            "duration_min": int(cycle_interval_min),
+            "cold_start": prev_restart is None,
+            "is_free_forecast": False,
+            "lh_iau_enabled": False,
+            "case_dir": str(cdir),
+            "obs_t0_csv": str(cdir / "echo_obs.csv"),
+            "obs_4d_csv": None,
+            "obs_4d_src_csv": None,
+            "restart_in": prev_restart,
+            "restart_out": restart_out,
+            "cmra_prior_out": prior_out,
+            "out_nc": out_nc,
+            "prep_cmd": prep_cmd,
+            "echo_cmd": echo_cmd,
+        })
+        prev_restart = restart_out
+        t_cur = nxt
+
+    return {
+        "meta": {
+            "mode": "continuous_24x7",
+            "domain": domain,
+            "config_file": config_file,
+            "target_cycle_utc": _iso_utc(start_cycle.astimezone(timezone.utc)),
+            "spinup_start_utc": _iso_utc(start_cycle.astimezone(timezone.utc)),
+            "handhold_start_utc": _iso_utc(start_cycle.astimezone(timezone.utc)),
+            "forecast_hours": 0,
+            "n_ens": int(n_ens),
+            "driver": driver,
+            "driver_reason": f"continuous 24/7 warm cycling ({n_cycles} x {cycle_interval_min} min)",
+            "work_dir": str(root),
+            "raw_grib_cache": str(root / "raw_grib_cache"),
+            "allow_obs_fallback": True,
+            "health_json": str(root / "cycle_health.json"),
+            "cmra_prior_handoff_dir": str(prior_dir) if prior_dir else None,
         },
         "stages": stages,
     }
@@ -327,9 +542,17 @@ def execute_rapid_cycle_plan(plan: dict[str, Any], *, dry_run: bool = False) -> 
     print("======================================================================")
 
     raw_cache = Path(meta["raw_grib_cache"])
+    health_json_path = Path(meta.get("health_json") or (Path(meta["work_dir"]) / "cycle_health.json"))
+    allow_obs_fb = bool(meta.get("allow_obs_fallback", True))
     if not dry_run:
         raw_cache.mkdir(parents=True, exist_ok=True)
         (Path(meta["work_dir"]) / "restarts").mkdir(parents=True, exist_ok=True)
+
+    t_wall0 = time.monotonic()
+    completed_stages: list[dict[str, Any]] = []
+    fallbacks: list[str] = []
+    prev_obs_csv: Path | None = None
+    last_restart: str | None = None
 
     for st in plan["stages"]:
         flags = []
@@ -358,6 +581,14 @@ def execute_rapid_cycle_plan(plan: dict[str, Any], *, dry_run: bool = False) -> 
             grib_link.symlink_to(raw_cache.resolve())
         if not (cdir / "echo_init.nc").exists():
             subprocess.run(st["prep_cmd"], check=True)
+        # Graceful obs-feed fallback so 24/7 cycling never crashes on transient obs outages
+        obs_info = {"status": "skipped", "obs_count": 0, "fallback_used": False}
+        if st.get("obs_t0_csv") and allow_obs_fb:
+            obs_info = resolve_obs_with_fallback(st["obs_t0_csv"], prior_obs_csv=prev_obs_csv)
+            if obs_info["fallback_used"]:
+                fallbacks.append(f"{st['name']}:{obs_info['status']}")
+            elif obs_info["obs_count"] > 0:
+                prev_obs_csv = Path(st["obs_t0_csv"])
         # In 4D-LETKF leg mode, prepare next-stage obs first and shift time_s into (0, duration_s]
         if st.get("obs_4d_csv") and st.get("obs_4d_src_csv"):
             nxt_idx = st["index"] + 1
@@ -373,6 +604,26 @@ def execute_rapid_cycle_plan(plan: dict[str, Any], *, dry_run: bool = False) -> 
             if Path(st["obs_4d_src_csv"]).exists():
                 shift_obs_csv_for_4d_leg(st["obs_4d_src_csv"], st["obs_4d_csv"], float(st["duration_min"]) * 60.0)
         subprocess.run(st["echo_cmd"], check=True)
+        last_restart = st.get("restart_out") or last_restart
+        completed_stages.append({
+            "index": st["index"],
+            "name": st["name"],
+            "valid_utc": st["valid_utc"],
+            "obs_status": obs_info["status"],
+            "obs_count": obs_info["obs_count"],
+            "restart_out": st.get("restart_out"),
+        })
+        write_cycle_health_json(
+            health_json_path,
+            cycle_utc=meta["target_cycle_utc"],
+            domain=meta["domain"],
+            stages_completed=completed_stages,
+            total_stages=len(plan["stages"]),
+            fallbacks=fallbacks,
+            status="degraded" if fallbacks else "ok",
+            last_restart_out=last_restart,
+            wall_time_s=time.monotonic() - t_wall0,
+        )
     return 0
 
 
