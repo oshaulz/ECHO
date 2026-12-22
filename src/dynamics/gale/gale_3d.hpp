@@ -86,10 +86,11 @@ public:
         ab2_prev_state_ptr_  = nullptr;
         ab2_prev_sim_time_s_ = -1.0e30;
     }
+    void reset_helm_warm_start() { helm_.reset_warm_start(); }
     bool   ab2_traj_active()   const { return ab2_enabled_; }
     bool   ab2_history_valid() const { return ab2_history_valid_; }
     size_t ab2_history_bytes() const {
-        return (u_prev_post_.size() + v_prev_post_.size()) * sizeof(Real);
+        return (u_prev_post_.size() + v_prev_post_.size()) * sizeof(StorageReal);
     }
 
     // Operational Davies lateral boundary relaxation, large-scale spectral nudging, & cycle-init blending
@@ -122,7 +123,7 @@ public:
     void rebuild_for_dt(double dt_new);
     void step_member_dynamics(State& state, int e, double dt, bool compute_res = true, double ab2_gamma = 0.0);
     void apply_smagorinsky_and_filter6(State& state, int e, double dt);
-    void step_wet_compacted_p3(State& state, double dt);
+    void step_wet_compacted_p3(State& state, double dt, bool update_diag = true);
     void step_qdeim_radiation(State& state, double dt);
     void sync_qdeim_to_device();
     void ensure_dct2_tables(int req_nmx, int req_nmy, int req_nfields);
@@ -210,10 +211,10 @@ private:
     const void*         last_halo_state_ptr_  = nullptr;
     double              last_halo_sim_time_s_ = -1.0e30;
 
-    // Clean post-physics FP32 previous-step horizontal wind history for 2nd-order AB2 trajectories
-    // (TRAP B1-1: FP32 View4D<Real>, auto-gated by gcfg_.enable_ab2_traj & gcfg_.ab2_max_vram_gib)
-    View4D<Real>        u_prev_post_;         // (ne, nz, ny, nx + 1)
-    View4D<Real>        v_prev_post_;         // (ne, nz, ny + 1, nx)
+    // Clean post-physics StorageReal (BF16 when ECHO_USE_BF16_STORAGE=ON, FP32 when OFF) previous-step
+    // horizontal wind history for 2nd-order AB2 trajectories (-1.83 GiB NA VRAM; compute stays FP32!)
+    View4D<StorageReal> u_prev_post_;         // (ne, nz, ny, nx + 1)
+    View4D<StorageReal> v_prev_post_;         // (ne, nz, ny + 1, nx)
     bool                ab2_enabled_          = false;
     bool                ab2_history_valid_    = false;
     double              ab2_prev_dt_          = -1.0;
@@ -244,11 +245,16 @@ private:
     View4D<Real> dphi_diab_;
     bool         dphi_diab_pending_ = false;
 
-    // Persistent-thread wet-column & 32-col warp-coherent strip compaction queues for 2M P3
-    View1D<uint8_t> wet_col_flags_;
-    View1D<int>     wet_col_queue_;
-    View1D<uint8_t> wet_strip_flags_;
-    View1D<int>     wet_strip_queue_;
+    // Persistent-thread wet-column & 32-col warp-coherent strip compaction queues for 2M P3 (P3-C zero-sync)
+    View1D<uint8_t>                  wet_col_flags_;
+    View1D<int>                      wet_col_queue_;
+    View1D<uint8_t>                  wet_strip_flags_;
+    View1D<int>                      wet_strip_queue_;
+    View1D<int>                      d_p3_counts_;     // [0] = n_wet_strips, [1] = n_wet_cols (device-side atomic)
+    Kokkos::View<int*, HostMemSpace> h_p3_counts_;
+
+    // GPU-native 2x2 smooth-clear-sky radiation gate mask (RAD-2: ne * (ny/2) * (nx/2))
+    View1D<uint8_t>                  rad_quad_smooth_;
 
     // Per-tile (nt_y * nt_x) cached Q-DEIM operators & clear-sky flags for radiation
     int nt_x_ = 0;
