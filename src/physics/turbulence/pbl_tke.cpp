@@ -11,7 +11,10 @@ namespace {
 struct CGridPBLScalarColumn {
     int e, j, i;
     Real h1_c, h2_c;
-    View4D<Real> v_u, v_v, v_thp, v_pip, v_qv, v_qc, v_nc, v_tke, v_km;
+    View4D<Real> v_u, v_v, v_thp, v_pip, v_qv;
+    View4D<StorageReal> v_qc, v_nc;
+    View4D<Real> v_tke;
+    View4D<StorageReal> v_km;
     View4D<StorageReal> v_rad;
     View3D<Real> v_hfx, v_lhfx, v_ustar, v_pblh, v_snow_swe;
     View2D<Real> v_land_mask, v_ice_frac;
@@ -33,10 +36,10 @@ struct CGridPBLScalarColumn {
 
     ECHO_INLINE Real& thp(int k) { return v_thp(e, k, j, i); }
     ECHO_INLINE Real& qv(int k)  { return v_qv(e, k, j, i); }
-    ECHO_INLINE Real& qc(int k)  { return v_qc(e, k, j, i); }
-    ECHO_INLINE Real& nc(int k)  { return v_nc(e, k, j, i); }
+    ECHO_INLINE StorageReal& qc(int k)  { return v_qc(e, k, j, i); }
+    ECHO_INLINE StorageReal& nc(int k)  { return v_nc(e, k, j, i); }
     ECHO_INLINE Real& tke(int k) { return v_tke(e, k, j, i); }
-    ECHO_INLINE Real& km(int k)  { return v_km(e, k, j, i); }
+    ECHO_INLINE StorageReal& km(int k)  { return v_km(e, k, j, i); }
 
     ECHO_INLINE Real hfx() const   { return v_hfx(e, j, i); }
     ECHO_INLINE Real lhfx() const  { return v_lhfx(e, j, i); }
@@ -71,7 +74,8 @@ struct CGridStaggeredUColumn {
     Real h1_l, h2_l, h1_r, h2_r, h1_m, h2_m;
     float sig_u, z0_u, dt_f;
     bool has_y;
-    View4D<Real> v_u, v_v, v_km;
+    View4D<Real> v_u, v_v;
+    View4D<StorageReal> v_km;
     ReferenceState::RefView v_rho_bar;
     Grid::MetricView v_z_s, v_dz_s, v_dz_w;
 
@@ -81,7 +85,8 @@ struct CGridStaggeredUColumn {
                             v_rho_bar.eval_at_z(c0 + h1_r * b1 + h2_r * b2));
     }
     ECHO_INLINE Real km(int k) const {
-        return Real(0.5) * (v_km(e, k, j, i - 1) + v_km(e, k, j, i));
+        return Real(0.5) * (static_cast<Real>(v_km(e, k, j, i - 1)) +
+                            static_cast<Real>(v_km(e, k, j, i)));
     }
     ECHO_INLINE Real dz_s(int k) const {
         return v_dz_s.c0(k) + h1_m * v_dz_s.b1(k) + h2_m * v_dz_s.b2(k);
@@ -115,7 +120,8 @@ struct CGridStaggeredVColumn {
     int e, j, i;
     Real h1_s, h2_s, h1_n, h2_n, h1_m, h2_m;
     float sig_v, z0_v, dt_f;
-    View4D<Real> v_u, v_v, v_km;
+    View4D<Real> v_u, v_v;
+    View4D<StorageReal> v_km;
     ReferenceState::RefView v_rho_bar;
     Grid::MetricView v_z_s, v_dz_s, v_dz_w;
 
@@ -125,7 +131,8 @@ struct CGridStaggeredVColumn {
                             v_rho_bar.eval_at_z(c0 + h1_n * b1 + h2_n * b2));
     }
     ECHO_INLINE Real km(int k) const {
-        return Real(0.5) * (v_km(e, k, j - 1, i) + v_km(e, k, j, i));
+        return Real(0.5) * (static_cast<Real>(v_km(e, k, j - 1, i)) +
+                            static_cast<Real>(v_km(e, k, j, i)));
     }
     ECHO_INLINE Real dz_s(int k) const {
         return v_dz_s.c0(k) + h1_m * v_dz_s.b1(k) + h2_m * v_dz_s.b2(k);

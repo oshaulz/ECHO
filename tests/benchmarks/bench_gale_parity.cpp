@@ -178,7 +178,8 @@ bool load_snapshots(const std::string& path, std::vector<CaseSnapshot>& snaps) {
     return true;
 }
 
-std::vector<float> pack_interior_4d(const View4D<Real>& view, int nz_out, int ny_out, int nx_out, int ng) {
+template <typename ScalarT>
+std::vector<float> pack_interior_4d(const View4D<ScalarT>& view, int nz_out, int ny_out, int nx_out, int ng) {
     auto h = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, view);
     std::vector<float> out(static_cast<size_t>(nz_out) * ny_out * nx_out);
     size_t p = 0;

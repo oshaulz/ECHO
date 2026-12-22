@@ -961,12 +961,14 @@ ConfigMemoryEstimate estimate_config_memory_mb(const RunConfig& cfg) {
     const double c_int1 = cols_1 * nz;
     const double c_tot1 = cols_t * nz;
 
-    // 1. State (16 FP32 4D fields + 1 StorageReal rad_dth_dt + SurfaceState + P3 active queues)
+    // 1. State (7 FP32 4D fields: u,v,w,theta_p,pi_p,qv,tke + 10 StorageReal 4D fields:
+    //    8 primary P3 hydrometeors + km + rad_dth_dt + optional 4 Cat-2 ice + SurfaceState + P3 active queues)
+    const double n_stor_4d = 10.0 + ((cfg.model.enable_microphysics && cfg.model.enable_p3_2cat_ice) ? 4.0 : 0.0);
     const double state_4d_b =
-        ne * (nz * ny_t * (nx_t + 1.0) + nz * (ny_t + 1.0) * nx_t + (nz + 1.0) * cols_t + 13.0 * c_tot1) * b_real +
-        ne * c_tot1 * b_stor;
+        ne * (nz * ny_t * (nx_t + 1.0) + nz * (ny_t + 1.0) * nx_t + (nz + 1.0) * cols_t + 4.0 * c_tot1) * b_real +
+        ne * n_stor_4d * c_tot1 * b_stor;
     const double sfc_b = (7.0 + ne * 27.0) * cols_t * b_real;
-    const double p3_q_b = 2.0 * ne * cols_1 * static_cast<double>(sizeof(int));
+    const double p3_q_b = ne * cols_1 * static_cast<double>(sizeof(int) + sizeof(int64_t));
     const double state_b = state_4d_b + sfc_b + p3_q_b;
 
     // 2. Grid (7 2D arrays; 0 3D arrays via on-the-fly SLEVE functors) + ReferenceState (6x4097 1D tables)

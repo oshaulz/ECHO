@@ -9,7 +9,9 @@ struct CGridRadColumn {
     int e, j, i;
     bool has_2cat;
     Real h1_c, h2_c;
-    View4D<Real> v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke;
+    View4D<Real> v_thp, v_pip, v_qv;
+    View4D<StorageReal> v_qc, v_nc, v_qi, v_qir, v_bir, v_ni;
+    View4D<Real> v_tke;
     View4D<StorageReal> v_qi2;
     View4D<StorageReal> v_rad;
     ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
@@ -39,12 +41,12 @@ struct CGridRadColumn {
     ECHO_INLINE Real thp(int k) const { return v_thp(e, k, j, i); }
     ECHO_INLINE Real pip(int k) const { return v_pip(e, k, j, i); }
     ECHO_INLINE Real qv(int k) const  { return v_qv(e, k, j, i); }
-    ECHO_INLINE Real qc(int k) const  { return v_qc(e, k, j, i); }
-    ECHO_INLINE Real nc(int k) const  { return v_nc(e, k, j, i); }
-    ECHO_INLINE Real qi(int k) const  { return v_qi(e, k, j, i); }
-    ECHO_INLINE Real qir(int k) const { return v_qir(e, k, j, i); }
-    ECHO_INLINE Real bir(int k) const { return v_bir(e, k, j, i); }
-    ECHO_INLINE Real ni(int k) const  { return v_ni(e, k, j, i); }
+    ECHO_INLINE Real qc(int k) const  { return static_cast<Real>(v_qc(e, k, j, i)); }
+    ECHO_INLINE Real nc(int k) const  { return static_cast<Real>(v_nc(e, k, j, i)); }
+    ECHO_INLINE Real qi(int k) const  { return static_cast<Real>(v_qi(e, k, j, i)); }
+    ECHO_INLINE Real qir(int k) const { return static_cast<Real>(v_qir(e, k, j, i)); }
+    ECHO_INLINE Real bir(int k) const { return static_cast<Real>(v_bir(e, k, j, i)); }
+    ECHO_INLINE Real ni(int k) const  { return static_cast<Real>(v_ni(e, k, j, i)); }
     ECHO_INLINE Real qi2(int k) const { return has_2cat ? static_cast<Real>(v_qi2(e, k, j, i)) : Real(0.0); }
     ECHO_INLINE Real tke(int k) const { return v_tke(e, k, j, i); }
 

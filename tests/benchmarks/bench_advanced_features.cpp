@@ -150,8 +150,8 @@ void test_prognostic_nc_twomey() {
         h_qc_eq(0, k, j0, i_lnd) = Real(0.0018);
     }
     Kokkos::deep_copy(state.qc, h_qc_eq);
-    Kokkos::deep_copy(state.qr, Real(0.0));
-    Kokkos::deep_copy(state.nr, Real(0.0));
+    Kokkos::deep_copy(state.qr, StorageReal(0.0f));
+    Kokkos::deep_copy(state.nr, StorageReal(0.0f));
 
     for (int s = 0; s < 5; ++s) {
         microphysics::step_p3(grid, ref, mcfg, state, 10.0);

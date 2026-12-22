@@ -300,7 +300,7 @@ int main(int argc, char* argv[]) {
               "Fused radar extracted support-weighted W3D (2+ & 1-dir) and RadarDBZ superobs");
 
         // Seed spurious cloud water everywhere to verify MRMS (-99 dBZ) + GOES (>260 K) clear-air drying
-        Kokkos::deep_copy(state->qc, echo::Real(0.001f));
+        Kokkos::deep_copy(state->qc, echo::StorageReal(0.001f));
         check(echo::io::apply_fused_radar_nudging(radar_nc, *grid, *ref, rcfg, *state),
               "apply_fused_radar_nudging mapped dual-pol into P3 moments");
         auto d_nudge = echo::io::compute_diagnostics(*grid, *ref, *state, 0);
@@ -545,7 +545,7 @@ int main(int argc, char* argv[]) {
             echo::ReferenceState gr(gg);
             gr.init_constant_N(gg, 275.0, 0.01);
             echo::State gs(gcfg_g);
-            Kokkos::deep_copy(gs.qc, echo::Real(0.001));
+            Kokkos::deep_copy(gs.qc, echo::StorageReal(0.001f));
             auto h_ts = Kokkos::create_mirror_view(gs.sfc.t_skin);
             auto h_qv = Kokkos::create_mirror_view(gs.qv);
             auto h_thb = gr.host_theta_bar();
@@ -2147,7 +2147,7 @@ int main(int argc, char* argv[]) {
             clr.init_constant_N(clg, 285.0, 0.01);
             echo::State cls(cl_cfg);
             Kokkos::deep_copy(cls.sfc.t_skin, echo::Real(285.0));
-            Kokkos::deep_copy(cls.qc, echo::Real(0.001));
+            Kokkos::deep_copy(cls.qc, echo::StorageReal(0.001f));
             auto h_qv  = Kokkos::create_mirror_view(cls.qv);
             auto h_thb = clr.host_theta_bar();
             auto h_pib = clr.host_pi_bar();
@@ -4239,8 +4239,8 @@ int main(int argc, char* argv[]) {
                 // [13D-3] CaLDAS dRH2 -> q_soil & multi-layer T_soil feedback
                 echo::State cs2(qcfg);
                 cs2.init_moisture_from_ref(qr_ref);
-                Kokkos::deep_copy(cs2.qc, echo::Real(0.0));
-                Kokkos::deep_copy(cs2.qi, echo::Real(0.0));
+                Kokkos::deep_copy(cs2.qc, echo::StorageReal(0.0f));
+                Kokkos::deep_copy(cs2.qi, echo::StorageReal(0.0f));
                 Kokkos::deep_copy(cs2.sfc.land_mask, echo::Real(1.0));
                 Kokkos::deep_copy(cs2.sfc.snow_swe, echo::Real(0.0));
                 Kokkos::deep_copy(cs2.sfc.sw_down, echo::Real(500.0));
@@ -4310,8 +4310,8 @@ int main(int argc, char* argv[]) {
                 cls.init_moisture_from_ref(clr);
                 auto h_pb_cl = clr.host_pi_bar();
                 auto h_tb_cl = clr.host_theta_bar();
-                Kokkos::deep_copy(cls.qc, echo::Real(0.0));
-                Kokkos::deep_copy(cls.qi, echo::Real(0.0));
+                Kokkos::deep_copy(cls.qc, echo::StorageReal(0.0f));
+                Kokkos::deep_copy(cls.qi, echo::StorageReal(0.0f));
                 Kokkos::deep_copy(cls.sfc.t_skin, echo::Real(285.0));
                 Kokkos::deep_copy(cls.sfc.pblh, echo::Real(1400.0));
                 // Col (j=2, i=2): false low cloud (k=0) UNDER cold cirrus (k=7), BT=T(k=7) + METAR ClrSky

@@ -120,10 +120,10 @@ int main(int argc, char* argv[]) {
         // Inject rotating supercell updraft + dense P3 hail core + microburst downdraft at ic=10, then move to ic=12
         auto inject_storm = [&](int i_center) {
             Kokkos::deep_copy(state.w, 0.0f);
-            Kokkos::deep_copy(state.qi, 0.0f);
-            Kokkos::deep_copy(state.qir, 0.0f);
-            Kokkos::deep_copy(state.bir, 0.0f);
-            Kokkos::deep_copy(state.ni, 0.0f);
+            Kokkos::deep_copy(state.qi, echo::StorageReal(0.0f));
+            Kokkos::deep_copy(state.qir, echo::StorageReal(0.0f));
+            Kokkos::deep_copy(state.bir, echo::StorageReal(0.0f));
+            Kokkos::deep_copy(state.ni, echo::StorageReal(0.0f));
             auto hu = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.u);
             auto hv = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.v);
             auto hw = Kokkos::create_mirror_view(state.w);
@@ -132,10 +132,10 @@ int main(int argc, char* argv[]) {
             auto hb = Kokkos::create_mirror_view(state.bir);
             auto hn = Kokkos::create_mirror_view(state.ni);
             Kokkos::deep_copy(hw, 0.0f);
-            Kokkos::deep_copy(hq, 0.0f);
-            Kokkos::deep_copy(hr, 0.0f);
-            Kokkos::deep_copy(hb, 0.0f);
-            Kokkos::deep_copy(hn, 0.0f);
+            Kokkos::deep_copy(hq, echo::StorageReal(0.0f));
+            Kokkos::deep_copy(hr, echo::StorageReal(0.0f));
+            Kokkos::deep_copy(hb, echo::StorageReal(0.0f));
+            Kokkos::deep_copy(hn, echo::StorageReal(0.0f));
 
             int gic = cfg.ng + i_center;
             for (int k = 1; k < cfg.nz - 2; ++k) {

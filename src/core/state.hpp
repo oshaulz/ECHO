@@ -26,15 +26,17 @@ struct State {
     View4D<Real> pi_p;     // (n_ens, nz, ny_tot, nx_tot) Exner pressure perturbation
 
     // P3 Microphysics prognostic fields (Morrison & Milbrandt 2015 single ice category + 2M cloud & rain)
-    View4D<Real> qv;       // Water vapor mixing ratio [kg kg^-1]
-    View4D<Real> qc;       // Cloud liquid water mixing ratio [kg kg^-1]
-    View4D<Real> nc;       // Cloud droplet number concentration [kg^-1] (Twomey 2-moment cloud)
-    View4D<Real> qr;       // Rain mass mixing ratio [kg kg^-1]
-    View4D<Real> nr;       // Rain number concentration [kg^-1]
-    View4D<Real> qi;       // P3 total ice mass mixing ratio [kg kg^-1]
-    View4D<Real> qir;      // P3 rime ice mass mixing ratio [kg kg^-1]
-    View4D<Real> bir;      // P3 rime ice volume mixing ratio [m^3 kg^-1]
-    View4D<Real> ni;       // P3 total ice number concentration [kg^-1]
+    // Water vapor stays FP32; the 8 P3 hydrometeors use StorageReal (2-byte BFloat16 when ECHO_USE_BF16_STORAGE=1,
+    // preserving full FP32 1e-38..3.4e38 exponent range while halving VRAM & HBM bandwidth; compute remains FP32/FP64).
+    View4D<Real> qv;              // Water vapor mixing ratio [kg kg^-1] (always FP32)
+    View4D<StorageReal> qc;       // Cloud liquid water mixing ratio [kg kg^-1]
+    View4D<StorageReal> nc;       // Cloud droplet number concentration [kg^-1] (Twomey 2-moment cloud)
+    View4D<StorageReal> qr;       // Rain mass mixing ratio [kg kg^-1]
+    View4D<StorageReal> nr;       // Rain number concentration [kg^-1]
+    View4D<StorageReal> qi;       // P3 total ice mass mixing ratio [kg kg^-1]
+    View4D<StorageReal> qir;      // P3 rime ice mass mixing ratio [kg kg^-1]
+    View4D<StorageReal> bir;      // P3 rime ice volume mixing ratio [m^3 kg^-1]
+    View4D<StorageReal> ni;       // P3 total ice number concentration [kg^-1]
 
     // Optional Stage-B 2nd P3 ice category (dense graupel/hail); 0 B VRAM unless enable_p3_2cat_ice == true
     View4D<StorageReal> qi2;   // Cat-2 total ice mass mixing ratio [kg kg^-1]
@@ -43,8 +45,8 @@ struct State {
     View4D<StorageReal> ni2;   // Cat-2 total ice number concentration [kg^-1]
 
     // Subgrid turbulence & diagnostic eddy viscosity (kh computed inline from km / local PBL column)
-    View4D<Real> tke;      // Subgrid TKE [m^2 s^-2]
-    View4D<Real> km;       // Eddy viscosity [m^2 s^-1]
+    View4D<Real> tke;             // Subgrid TKE [m^2 s^-2] (always FP32)
+    View4D<StorageReal> km;       // Diagnostic eddy viscosity [m^2 s^-1] (BF16-capable)
 
     // Cached 3D radiative heating rate d(theta)/dt [K s^-1] (updated every rad_dt; BF16-capable)
     View4D<StorageReal> rad_dth_dt;
@@ -80,17 +82,17 @@ struct State {
         pi_p    = View4D<Real>("state.pi_p", n_ens, nz, ny_tot, nx_tot);
 
         qv  = View4D<Real>("state.qv", n_ens, nz, ny_tot, nx_tot);
-        qc  = View4D<Real>("state.qc", n_ens, nz, ny_tot, nx_tot);
-        nc  = View4D<Real>("state.nc", n_ens, nz, ny_tot, nx_tot);
-        qr  = View4D<Real>("state.qr", n_ens, nz, ny_tot, nx_tot);
-        nr  = View4D<Real>("state.nr", n_ens, nz, ny_tot, nx_tot);
-        qi  = View4D<Real>("state.qi", n_ens, nz, ny_tot, nx_tot);
-        qir = View4D<Real>("state.qir", n_ens, nz, ny_tot, nx_tot);
-        bir = View4D<Real>("state.bir", n_ens, nz, ny_tot, nx_tot);
-        ni  = View4D<Real>("state.ni", n_ens, nz, ny_tot, nx_tot);
+        qc  = View4D<StorageReal>("state.qc", n_ens, nz, ny_tot, nx_tot);
+        nc  = View4D<StorageReal>("state.nc", n_ens, nz, ny_tot, nx_tot);
+        qr  = View4D<StorageReal>("state.qr", n_ens, nz, ny_tot, nx_tot);
+        nr  = View4D<StorageReal>("state.nr", n_ens, nz, ny_tot, nx_tot);
+        qi  = View4D<StorageReal>("state.qi", n_ens, nz, ny_tot, nx_tot);
+        qir = View4D<StorageReal>("state.qir", n_ens, nz, ny_tot, nx_tot);
+        bir = View4D<StorageReal>("state.bir", n_ens, nz, ny_tot, nx_tot);
+        ni  = View4D<StorageReal>("state.ni", n_ens, nz, ny_tot, nx_tot);
 
         tke = View4D<Real>("state.tke", n_ens, nz, ny_tot, nx_tot);
-        km  = View4D<Real>("state.km", n_ens, nz, ny_tot, nx_tot);
+        km  = View4D<StorageReal>("state.km", n_ens, nz, ny_tot, nx_tot);
         rad_dth_dt = View4D<StorageReal>("state.rad_dth_dt", n_ens, nz, ny_tot, nx_tot);
 
         precip_rain = View3D<Real>("state.precip_rain", n_ens, ny_tot, nx_tot);
@@ -132,14 +134,14 @@ struct State {
         Kokkos::deep_copy(theta_p, Real(0.0));
         Kokkos::deep_copy(pi_p, Real(0.0));
         Kokkos::deep_copy(qv, Real(0.0));
-        Kokkos::deep_copy(qc, Real(0.0));
-        Kokkos::deep_copy(nc, Real(0.0));
-        Kokkos::deep_copy(qr, Real(0.0));
-        Kokkos::deep_copy(nr, Real(0.0));
-        Kokkos::deep_copy(qi, Real(0.0));
-        Kokkos::deep_copy(qir, Real(0.0));
-        Kokkos::deep_copy(bir, Real(0.0));
-        Kokkos::deep_copy(ni, Real(0.0));
+        Kokkos::deep_copy(qc, StorageReal(0.0f));
+        Kokkos::deep_copy(nc, StorageReal(0.0f));
+        Kokkos::deep_copy(qr, StorageReal(0.0f));
+        Kokkos::deep_copy(nr, StorageReal(0.0f));
+        Kokkos::deep_copy(qi, StorageReal(0.0f));
+        Kokkos::deep_copy(qir, StorageReal(0.0f));
+        Kokkos::deep_copy(bir, StorageReal(0.0f));
+        Kokkos::deep_copy(ni, StorageReal(0.0f));
         if (has_p3_2cat()) {
             Kokkos::deep_copy(qi2, StorageReal(0.0f));
             Kokkos::deep_copy(qir2, StorageReal(0.0f));
@@ -147,7 +149,7 @@ struct State {
             Kokkos::deep_copy(ni2, StorageReal(0.0f));
         }
         Kokkos::deep_copy(tke, Real(0.05));
-        Kokkos::deep_copy(km, Real(0.0));
+        Kokkos::deep_copy(km, StorageReal(0.0f));
         Kokkos::deep_copy(rad_dth_dt, StorageReal(0.0f));
         Kokkos::deep_copy(precip_rain, Real(0.0));
         Kokkos::deep_copy(precip_ice, Real(0.0));
@@ -163,21 +165,31 @@ struct State {
             KOKKOS_LAMBDA(int e, int k, int j, int i) { v_qv(e, k, j, i) = v_qvb(k, j, i); });
     }
 
-    // Approximate device memory footprint in megabytes
-    double memory_mb() const {
-        const double b_real = static_cast<double>(sizeof(Real));
-        const double b_stor = static_cast<double>(sizeof(StorageReal));
-        double total = 0.0;
-        total += static_cast<double>(u.size()) * b_real;
-        total += static_cast<double>(v.size()) * b_real;
-        total += static_cast<double>(w.size()) * b_real;
-        total += 13.0 * static_cast<double>(theta_p.size()) * b_real;
-        total += static_cast<double>(rad_dth_dt.size()) * b_stor;
+    // Exact device memory footprint of State prognostic/diagnostic 4D/3D/queue views in bytes
+    size_t memory_bytes() const {
+        size_t total = 0;
+        // FP32 velocities & core thermodynamic/TKE prognostic views
+        total += u.size() * sizeof(Real);
+        total += v.size() * sizeof(Real);
+        total += w.size() * sizeof(Real);
+        total += (theta_p.size() + pi_p.size() + qv.size() + tke.size()) * sizeof(Real);
+        // BF16-capable StorageReal views: 8 primary P3 hydrometeors + km + rad_dth_dt + optional 4 Cat-2 ice
+        total += (qc.size() + nc.size() + qr.size() + nr.size() +
+                  qi.size() + qir.size() + bir.size() + ni.size() +
+                  km.size() + rad_dth_dt.size()) * sizeof(StorageReal);
         if (has_p3_2cat()) {
-            total += 4.0 * static_cast<double>(qi2.size()) * b_stor;
+            total += (qi2.size() + qir2.size() + bir2.size() + ni2.size()) * sizeof(StorageReal);
         }
-        total += 2.0 * static_cast<double>(precip_rain.size()) * b_real;
-        return total / (1024.0 * 1024.0);
+        // Surface precip accumulators, P3 worklist, and lazy OGWD slab
+        total += (precip_rain.size() + precip_ice.size() + ogwd_u_slab.size()) * sizeof(Real);
+        total += p3_active_flags.size() * sizeof(int);
+        total += p3_active_cols.size() * sizeof(int64_t);
+        return total;
+    }
+
+    // Device memory footprint in MiB
+    double memory_mb() const {
+        return static_cast<double>(memory_bytes()) / (1024.0 * 1024.0);
     }
 };
 

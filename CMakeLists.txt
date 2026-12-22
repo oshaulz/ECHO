@@ -12,7 +12,7 @@ set(ECHO_BACKEND "OPENMP" CACHE STRING "Execution backend: OPENMP, THREADS, SERI
 set_property(CACHE ECHO_BACKEND PROPERTY STRINGS OPENMP THREADS SERIAL CUDA HIP SYCL SYCL_METAL)
 
 option(ECHO_USE_FP64_SOLVER "Use FP64 in 1D hydrostatic reference & vertical tridiagonal solver (disable on Metal GPUs without FP64)" ON)
-option(ECHO_USE_BF16_STORAGE "Store slow tendencies and auxiliary diagnostics in 2-byte BF16 (compute remains FP32/FP64)" OFF)
+option(ECHO_USE_BF16_STORAGE "Store P3 hydrometeors, eddy viscosity, radiative heating, and slow tendencies in 2-byte BFloat16 (compute remains FP32/FP64)" OFF)
 option(ECHO_USE_CUDA_GRAPH "Capture RK3 dynamics macro-steps into native CUDA Graphs on CUDA backend" ON)
 option(ECHO_ENABLE_MPI "Enable 2D GPU-aware MPI domain decomposition for multi-GPU scaling" OFF)
 option(ECHO_BUILD_TESTS "Build ECHO unit tests and idealized atmospheric benchmarks" ON)

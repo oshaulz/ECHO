@@ -71,20 +71,21 @@ ECHO_INLINE Real cloud_qsat_at(Real T_k, Real pi_k, Real p0_r, Real cp_rd) {
 
 template <typename V4, typename V4S>
 ECHO_INLINE bool clear_cloud_cell(int e, int k, int gj, int gi, Real qcap, bool clear_rain, bool has_2cat,
-                                  const V4& qv, const V4& qc, const V4& nc, const V4& qr, const V4& nr,
-                                  const V4& qi, const V4& qir, const V4& bir, const V4& ni,
+                                  const V4& qv, const V4S& qc, const V4S& nc, const V4S& qr, const V4S& nr,
+                                  const V4S& qi, const V4S& qir, const V4S& bir, const V4S& ni,
                                   const V4S& qi2, const V4S& qir2, const V4S& bir2, const V4S& ni2) {
-    const bool hit = (qc(e, k, gj, gi) > Real(1.0e-7) || qi(e, k, gj, gi) > Real(1.0e-7) ||
+    const bool hit = (static_cast<Real>(qc(e, k, gj, gi)) > Real(1.0e-7) ||
+                      static_cast<Real>(qi(e, k, gj, gi)) > Real(1.0e-7) ||
                       (has_2cat && static_cast<Real>(qi2(e, k, gj, gi)) > Real(1.0e-7)) ||
                       qv(e, k, gj, gi) > qcap);
-    qc(e, k, gj, gi)  = Real(0.0); nc(e, k, gj, gi)  = Real(0.0);
-    qi(e, k, gj, gi)  = Real(0.0); qir(e, k, gj, gi) = Real(0.0);
-    bir(e, k, gj, gi) = Real(0.0); ni(e, k, gj, gi)  = Real(0.0);
+    qc(e, k, gj, gi)  = StorageReal(0.0f); nc(e, k, gj, gi)  = StorageReal(0.0f);
+    qi(e, k, gj, gi)  = StorageReal(0.0f); qir(e, k, gj, gi) = StorageReal(0.0f);
+    bir(e, k, gj, gi) = StorageReal(0.0f); ni(e, k, gj, gi)  = StorageReal(0.0f);
     if (has_2cat) {
         qi2(e, k, gj, gi)  = StorageReal(0.0f); qir2(e, k, gj, gi) = StorageReal(0.0f);
         bir2(e, k, gj, gi) = StorageReal(0.0f); ni2(e, k, gj, gi)  = StorageReal(0.0f);
     }
-    if (clear_rain) { qr(e, k, gj, gi) = Real(0.0); nr(e, k, gj, gi) = Real(0.0); }
+    if (clear_rain) { qr(e, k, gj, gi) = StorageReal(0.0f); nr(e, k, gj, gi) = StorageReal(0.0f); }
     if (qv(e, k, gj, gi) > qcap) qv(e, k, gj, gi) = qcap;
     return hit;
 }
@@ -175,8 +176,8 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
 
                 Real lwp = Real(0.0);
                 for (int k = 0; k < nz; ++k) {
-                    const Real qcond = Kokkos::max(Real(0.0), qc(e, k, gj, gi)) +
-                                       Kokkos::max(Real(0.0), qi(e, k, gj, gi)) +
+                    const Real qcond = Kokkos::max(Real(0.0), static_cast<Real>(qc(e, k, gj, gi))) +
+                                       Kokkos::max(Real(0.0), static_cast<Real>(qi(e, k, gj, gi))) +
                                        (has_2cat ? Kokkos::max(Real(0.0), static_cast<Real>(qi2(e, k, gj, gi))) : Real(0.0));
                     if (qcond > Real(1.0e-8)) lwp += rhobar(k, gj, gi) * dz_s(k, gj, gi) * qcond;
                 }
@@ -428,7 +429,7 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                     const Real z_agl = Kokkos::max(Real(0.0), z_s(k, gj, gi) - z_sfc);
                     if (!(any_in_band ? (z_agl >= z_cb_obs && z_agl <= z_ct) : (k == k_near))) continue;
                     for (int e = 0; e < ne; ++e) {
-                        const Real q_cld = qc(e, k, gj, gi) + qi(e, k, gj, gi) +
+                        const Real q_cld = static_cast<Real>(qc(e, k, gj, gi)) + static_cast<Real>(qi(e, k, gj, gi)) +
                                            (has_2cat ? static_cast<Real>(qi2(e, k, gj, gi)) : Real(0.0));
                         if (q_cld >= Real(1.0e-5)) continue;
                         const Real pi_k = Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
@@ -436,11 +437,11 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                         const Real qs_k = detail::cloud_qsat_at(T_k, pi_k, p0_r, cp_rd);
                         if (qv(e, k, gj, gi) < qs_k) qv(e, k, gj, gi) = qs_k; // Exact 1.00 * qsat (TRAP-DA-3)
                         if (T_k >= Real(263.15)) {
-                            qc(e, k, gj, gi) = Kokkos::max(qc(e, k, gj, gi), Real(1.5e-4));
-                            nc(e, k, gj, gi) = Kokkos::max(nc(e, k, gj, gi), Real(1.5e8));
+                            qc(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(qc(e, k, gj, gi)), Real(1.5e-4)));
+                            nc(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(nc(e, k, gj, gi)), Real(1.5e8)));
                         } else {
-                            qi(e, k, gj, gi) = Kokkos::max(qi(e, k, gj, gi), Real(1.0e-4));
-                            ni(e, k, gj, gi) = Kokkos::max(ni(e, k, gj, gi), Real(1.0e4));
+                            qi(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(qi(e, k, gj, gi)), Real(1.0e-4)));
+                            ni(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(ni(e, k, gj, gi)), Real(1.0e4)));
                         }
                         built = true;
                     }

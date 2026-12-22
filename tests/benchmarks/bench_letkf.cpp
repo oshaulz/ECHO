@@ -65,7 +65,7 @@ int main(int argc, char* argv[]) {
         double lw_noon_clear = h_lw_clr(0, rcfg.ng, rcfg.ng);
 
         // Add thick P3 cloud deck -> should reduce SW down & increase LW down!
-        Kokkos::deep_copy(rstate.qc, 0.0006f);
+        Kokkos::deep_copy(rstate.qc, echo::StorageReal(0.0006f));
         echo::radiation::compute_radiation(rgrid, rref, rmcfg, rstate, 0.0);
         auto h_sw_cld = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, rstate.sfc.sw_down);
         auto h_lw_cld = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, rstate.sfc.lw_down);

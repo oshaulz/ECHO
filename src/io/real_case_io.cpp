@@ -797,9 +797,9 @@ bool load_init_netcdf(const std::string& path,
                     h_thp(e, k, j, i) = thp_v;
                     h_pip(e, k, j, i) = pi_v;
                     h_qv(e, k, j, i)  = qv_v;
-                    h_qc(e, k, j, i)  = qc_v;
-                    h_qr(e, k, j, i)  = qr_v;
-                    h_qi(e, k, j, i)  = qi_v;
+                    h_qc(e, k, j, i)  = StorageReal(qc_v);
+                    h_qr(e, k, j, i)  = StorageReal(qr_v);
+                    h_qi(e, k, j, i)  = StorageReal(qi_v);
                 }
             }
             // Staggered u-faces (nx_tot + 1)
@@ -5187,28 +5187,28 @@ bool apply_fused_radar_nudging(const std::string& path,
                     radar_p3::invert_ze_to_p3_ice(ze_eff, rho_a, f_rime, qi_full, ni_full, rho_rime);
                     double qi_tgt = (1.0 - f_rain) * qi_full;
 
-                    double qr_v  = static_cast<double>(h_qr(e, k, gj, gi));
-                    double nr_v  = static_cast<double>(h_nr(e, k, gj, gi));
-                    double qi_v  = static_cast<double>(h_qi(e, k, gj, gi));
-                    double qir_v = static_cast<double>(h_qir(e, k, gj, gi));
-                    double bir_v = static_cast<double>(h_bir(e, k, gj, gi));
-                    double ni_v  = static_cast<double>(h_ni(e, k, gj, gi));
-                    double qc_v  = static_cast<double>(h_qc(e, k, gj, gi));
-                    double nc_v  = static_cast<double>(h_nc(e, k, gj, gi));
+                    double qr_v  = static_cast<double>(static_cast<float>(h_qr(e, k, gj, gi)));
+                    double nr_v  = static_cast<double>(static_cast<float>(h_nr(e, k, gj, gi)));
+                    double qi_v  = static_cast<double>(static_cast<float>(h_qi(e, k, gj, gi)));
+                    double qir_v = static_cast<double>(static_cast<float>(h_qir(e, k, gj, gi)));
+                    double bir_v = static_cast<double>(static_cast<float>(h_bir(e, k, gj, gi)));
+                    double ni_v  = static_cast<double>(static_cast<float>(h_ni(e, k, gj, gi)));
+                    double qc_v  = static_cast<double>(static_cast<float>(h_qc(e, k, gj, gi)));
+                    double nc_v  = static_cast<double>(static_cast<float>(h_nc(e, k, gj, gi)));
 
                     radar_p3::nudge_p3_rain(qr_v, nr_v, qr_tgt, w_nudge_d, rho_a);
                     radar_p3::nudge_p3_ice(qi_v, qir_v, bir_v, ni_v, qi_tgt, f_rime, rho_rime, w_nudge_d, rho_a);
                     radar_p3::seed_updraft_qc(qc_v, nc_v, qr_tgt, qi_tgt, static_cast<double>(zdbz),
                                               T_k, z_agl, 0.0, w_nudge_d);
 
-                    h_qr(e, k, gj, gi)  = static_cast<Real>(qr_v);
-                    h_nr(e, k, gj, gi)  = static_cast<Real>(nr_v);
-                    h_qi(e, k, gj, gi)  = static_cast<Real>(qi_v);
-                    h_qir(e, k, gj, gi) = static_cast<Real>(qir_v);
-                    h_bir(e, k, gj, gi) = static_cast<Real>(bir_v);
-                    h_ni(e, k, gj, gi)  = static_cast<Real>(ni_v);
-                    h_qc(e, k, gj, gi)  = static_cast<Real>(qc_v);
-                    h_nc(e, k, gj, gi)  = static_cast<Real>(nc_v);
+                    h_qr(e, k, gj, gi)  = StorageReal(static_cast<Real>(qr_v));
+                    h_nr(e, k, gj, gi)  = StorageReal(static_cast<Real>(nr_v));
+                    h_qi(e, k, gj, gi)  = StorageReal(static_cast<Real>(qi_v));
+                    h_qir(e, k, gj, gi) = StorageReal(static_cast<Real>(qir_v));
+                    h_bir(e, k, gj, gi) = StorageReal(static_cast<Real>(bir_v));
+                    h_ni(e, k, gj, gi)  = StorageReal(static_cast<Real>(ni_v));
+                    h_qc(e, k, gj, gi)  = StorageReal(static_cast<Real>(qc_v));
+                    h_nc(e, k, gj, gi)  = StorageReal(static_cast<Real>(nc_v));
                 }
 
                 // Aloft-only spread-preserving core moisture nudging (z_agl >= 600 m, dBZ >= 25 -> 0.96*qsat_eff)
@@ -5263,14 +5263,14 @@ bool apply_fused_radar_nudging(const std::string& path,
                 double pi_a = std::max(0.2, static_cast<double>(h_pibar(k, gj, gi)));
                 double p_pa = phys::p0 * std::pow(pi_a, phys::cp / phys::Rd);
                 for (int e = 0; e < ne; ++e) {
-                    h_qc(e, k, gj, gi)  = Real(0.0);
-                    h_nc(e, k, gj, gi)  = Real(0.0);
-                    h_qr(e, k, gj, gi)  = Real(0.0);
-                    h_nr(e, k, gj, gi)  = Real(0.0);
-                    h_qi(e, k, gj, gi)  = Real(0.0);
-                    h_qir(e, k, gj, gi) = Real(0.0);
-                    h_bir(e, k, gj, gi) = Real(0.0);
-                    h_ni(e, k, gj, gi)  = Real(0.0);
+                    h_qc(e, k, gj, gi)  = StorageReal(0.0f);
+                    h_nc(e, k, gj, gi)  = StorageReal(0.0f);
+                    h_qr(e, k, gj, gi)  = StorageReal(0.0f);
+                    h_nr(e, k, gj, gi)  = StorageReal(0.0f);
+                    h_qi(e, k, gj, gi)  = StorageReal(0.0f);
+                    h_qir(e, k, gj, gi) = StorageReal(0.0f);
+                    h_bir(e, k, gj, gi) = StorageReal(0.0f);
+                    h_ni(e, k, gj, gi)  = StorageReal(0.0f);
                     if (has_2cat) {
                         h_qi2(e, k, gj, gi)  = StorageReal(0.0f);
                         h_qir2(e, k, gj, gi) = StorageReal(0.0f);
@@ -6249,28 +6249,28 @@ bool apply_gridded_radar_da(const std::string& path,
                             radar_p3::invert_ze_to_p3_ice(ze_eff, rho_a, f_rime, qi_full, ni_full, rho_rime);
                             const double qi_tgt = (1.0 - f_rain) * qi_full;
 
-                            double qr_v  = static_cast<double>(h_qr(e, k, gj, gi));
-                            double nr_v  = static_cast<double>(h_nr(e, k, gj, gi));
-                            double qi_v  = static_cast<double>(h_qi(e, k, gj, gi));
-                            double qir_v = static_cast<double>(h_qir(e, k, gj, gi));
-                            double bir_v = static_cast<double>(h_bir(e, k, gj, gi));
-                            double ni_v  = static_cast<double>(h_ni(e, k, gj, gi));
-                            double qc_v  = static_cast<double>(h_qc(e, k, gj, gi));
-                            double nc_v  = static_cast<double>(h_nc(e, k, gj, gi));
+                            double qr_v  = static_cast<double>(static_cast<float>(h_qr(e, k, gj, gi)));
+                            double nr_v  = static_cast<double>(static_cast<float>(h_nr(e, k, gj, gi)));
+                            double qi_v  = static_cast<double>(static_cast<float>(h_qi(e, k, gj, gi)));
+                            double qir_v = static_cast<double>(static_cast<float>(h_qir(e, k, gj, gi)));
+                            double bir_v = static_cast<double>(static_cast<float>(h_bir(e, k, gj, gi)));
+                            double ni_v  = static_cast<double>(static_cast<float>(h_ni(e, k, gj, gi)));
+                            double qc_v  = static_cast<double>(static_cast<float>(h_qc(e, k, gj, gi)));
+                            double nc_v  = static_cast<double>(static_cast<float>(h_nc(e, k, gj, gi)));
 
                             radar_p3::nudge_p3_rain(qr_v, nr_v, qr_tgt, w_p3, rho_a);
                             radar_p3::nudge_p3_ice(qi_v, qir_v, bir_v, ni_v, qi_tgt, f_rime, rho_rime, w_p3, rho_a);
                             radar_p3::seed_updraft_qc(qc_v, nc_v, qr_tgt, qi_tgt, static_cast<double>(zdbz),
                                                       T_k, z_agl, wa_cell, w_p3);
 
-                            h_qr(e, k, gj, gi)  = static_cast<Real>(qr_v);
-                            h_nr(e, k, gj, gi)  = static_cast<Real>(nr_v);
-                            h_qi(e, k, gj, gi)  = static_cast<Real>(qi_v);
-                            h_qir(e, k, gj, gi) = static_cast<Real>(qir_v);
-                            h_bir(e, k, gj, gi) = static_cast<Real>(bir_v);
-                            h_ni(e, k, gj, gi)  = static_cast<Real>(ni_v);
-                            h_qc(e, k, gj, gi)  = static_cast<Real>(qc_v);
-                            h_nc(e, k, gj, gi)  = static_cast<Real>(nc_v);
+                            h_qr(e, k, gj, gi)  = StorageReal(static_cast<Real>(qr_v));
+                            h_nr(e, k, gj, gi)  = StorageReal(static_cast<Real>(nr_v));
+                            h_qi(e, k, gj, gi)  = StorageReal(static_cast<Real>(qi_v));
+                            h_qir(e, k, gj, gi) = StorageReal(static_cast<Real>(qir_v));
+                            h_bir(e, k, gj, gi) = StorageReal(static_cast<Real>(bir_v));
+                            h_ni(e, k, gj, gi)  = StorageReal(static_cast<Real>(ni_v));
+                            h_qc(e, k, gj, gi)  = StorageReal(static_cast<Real>(qc_v));
+                            h_nc(e, k, gj, gi)  = StorageReal(static_cast<Real>(nc_v));
                         }
 
                         // Aloft-only spread-preserving mean-increment moistening (z_agl >= 600 m, dBZ >= 25 -> 0.96*qsat)
@@ -6319,10 +6319,10 @@ bool apply_gridded_radar_da(const std::string& path,
                             const double pi_a = std::max(0.2, static_cast<double>(h_pibar(k, gj, gi)));
                             const double p_pa = phys::p0 * std::pow(pi_a, phys::cp / phys::Rd);
                             for (int e = 0; e < ne; ++e) {
-                                h_qc(e, k, gj, gi) = Real(0.0); h_nc(e, k, gj, gi) = Real(0.0);
-                                h_qr(e, k, gj, gi) = Real(0.0); h_nr(e, k, gj, gi) = Real(0.0);
-                                h_qi(e, k, gj, gi) = Real(0.0); h_qir(e, k, gj, gi) = Real(0.0);
-                                h_bir(e, k, gj, gi) = Real(0.0); h_ni(e, k, gj, gi) = Real(0.0);
+                                h_qc(e, k, gj, gi) = StorageReal(0.0f); h_nc(e, k, gj, gi) = StorageReal(0.0f);
+                                h_qr(e, k, gj, gi) = StorageReal(0.0f); h_nr(e, k, gj, gi) = StorageReal(0.0f);
+                                h_qi(e, k, gj, gi) = StorageReal(0.0f); h_qir(e, k, gj, gi) = StorageReal(0.0f);
+                                h_bir(e, k, gj, gi) = StorageReal(0.0f); h_ni(e, k, gj, gi) = StorageReal(0.0f);
                                 if (has_2cat) {
                                     h_qi2(e, k, gj, gi)  = StorageReal(0.0f);
                                     h_qir2(e, k, gj, gi) = StorageReal(0.0f);
@@ -6629,14 +6629,18 @@ void lh_iau_apply_kernel_gpu(const Grid& grid,
                     const double dbz_mod = static_cast<double>(
                         has_2cat
                             ? ensemble::compute_p3_reflectivity_dbz(
-                                  rhob(k, jg, ig), qr(e, k, jg, ig), nr(e, k, jg, ig),
-                                  qi(e, k, jg, ig), qir(e, k, jg, ig), bir(e, k, jg, ig), ni(e, k, jg, ig),
+                                  rhob(k, jg, ig),
+                                  static_cast<Real>(qr(e, k, jg, ig)), static_cast<Real>(nr(e, k, jg, ig)),
+                                  static_cast<Real>(qi(e, k, jg, ig)), static_cast<Real>(qir(e, k, jg, ig)),
+                                  static_cast<Real>(bir(e, k, jg, ig)), static_cast<Real>(ni(e, k, jg, ig)),
                                   static_cast<Real>(qi2(e, k, jg, ig)), static_cast<Real>(qir2(e, k, jg, ig)),
                                   static_cast<Real>(bir2(e, k, jg, ig)), static_cast<Real>(ni2(e, k, jg, ig)),
                                   static_cast<Real>(T_old))
                             : ensemble::compute_p3_reflectivity_dbz(
-                                  rhob(k, jg, ig), qr(e, k, jg, ig), nr(e, k, jg, ig),
-                                  qi(e, k, jg, ig), qir(e, k, jg, ig), bir(e, k, jg, ig), ni(e, k, jg, ig),
+                                  rhob(k, jg, ig),
+                                  static_cast<Real>(qr(e, k, jg, ig)), static_cast<Real>(nr(e, k, jg, ig)),
+                                  static_cast<Real>(qi(e, k, jg, ig)), static_cast<Real>(qir(e, k, jg, ig)),
+                                  static_cast<Real>(bir(e, k, jg, ig)), static_cast<Real>(ni(e, k, jg, ig)),
                                   static_cast<Real>(T_old)));
                     if (dbz_mod >= clr_mod_min_d) {
                         const double p_pa = p0_d * Kokkos::pow(pi_tot, cp_rd_d);
@@ -8042,9 +8046,9 @@ bool save_restart_netcdf(const std::string& path, const Grid& grid, const State&
 
     put_v4(vu, state.u);     put_v4(vv, state.v);     put_v4(vw, state.w);
     put_v4(vth, state.theta_p); put_v4(vpi, state.pi_p);
-    put_v4(vqv, state.qv);   put_v4(vqc, state.qc);   put_v4(vnc, state.nc);   put_v4(vqr, state.qr);
-    put_v4(vnr, state.nr);   put_v4(vqi, state.qi);   put_v4(vqir, state.qir);
-    put_v4(vbir, state.bir); put_v4(vni, state.ni);   put_v4(vtke, state.tke);
+    put_v4(vqv, state.qv);   put_v4_stor(vqc, state.qc);   put_v4_stor(vnc, state.nc);   put_v4_stor(vqr, state.qr);
+    put_v4_stor(vnr, state.nr);   put_v4_stor(vqi, state.qi);   put_v4_stor(vqir, state.qir);
+    put_v4_stor(vbir, state.bir); put_v4_stor(vni, state.ni);   put_v4(vtke, state.tke);
     if (save_2cat) {
         put_v4_stor(vqi2, state.qi2);
         put_v4_stor(vqir2, state.qir2);
@@ -8215,59 +8219,60 @@ bool load_restart_netcdf(const std::string& path, const Grid& grid, State& state
             return true;
         };
 
+        using RestartStorSlice3H = Kokkos::View<StorageReal***, Kokkos::LayoutRight, RestartHostSpace>;
+        RestartStorSlice3H h_slice4_stor;
+        auto get_v4_stor = [&](const char* name, View4D<StorageReal>& v) -> bool {
+            int varid = -1;
+            if (nc_inq_varid(ncid, name, &varid) != NC_NOERR) return false;
+            int ndims = 0;
+            if (nc_inq_varndims(ncid, varid, &ndims) != NC_NOERR || ndims != 4) return false;
+            int dimids[4] = {-1, -1, -1, -1};
+            if (nc_inq_vardimid(ncid, varid, dimids) != NC_NOERR) return false;
+            const int d0 = v.extent_int(0);
+            const int d1 = v.extent_int(1);
+            const int d2 = v.extent_int(2);
+            const int d3 = v.extent_int(3);
+            const size_t exp_dims[4] = {
+                static_cast<size_t>(d0), static_cast<size_t>(d1),
+                static_cast<size_t>(d2), static_cast<size_t>(d3)
+            };
+            for (int ax = 0; ax < 4; ++ax) {
+                size_t len = 0;
+                if (nc_inq_dimlen(ncid, dimids[ax], &len) != NC_NOERR || len != exp_dims[ax]) return false;
+            }
+            const size_t slice_n = exp_dims[1] * exp_dims[2] * exp_dims[3];
+            if (h_slice4_stor.extent_int(0) != d1 || h_slice4_stor.extent_int(1) != d2 ||
+                h_slice4_stor.extent_int(2) != d3) {
+                h_slice4_stor = RestartStorSlice3H(Kokkos::view_alloc(Kokkos::WithoutInitializing, "restart.load_h4s"),
+                                                   d1, d2, d3);
+            }
+            if (f32_buf.size() < slice_n) f32_buf.resize(slice_n);
+            for (int e = 0; e < d0; ++e) {
+                size_t start[4] = {static_cast<size_t>(e), 0, 0, 0};
+                size_t count[4] = {1, exp_dims[1], exp_dims[2], exp_dims[3]};
+                if (nc_get_vara_float(ncid, varid, start, count, f32_buf.data()) != NC_NOERR) return false;
+                size_t idx = 0;
+                for (int b = 0; b < d1; ++b)
+                    for (int c = 0; c < d2; ++c)
+                        for (int d = 0; d < d3; ++d)
+                            h_slice4_stor(b, c, d) = StorageReal(f32_buf[idx++]);
+                auto d_sub = Kokkos::subview(v, e, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
+                Kokkos::deep_copy(d_sub, h_slice4_stor);
+            }
+            return true;
+        };
+
         ok = get_v4("u", state.u) && get_v4("v", state.v) && get_v4("w", state.w) &&
              get_v4("theta_p", state.theta_p) && get_v4("pi_p", state.pi_p) &&
-             get_v4("qv", state.qv) && get_v4("qc", state.qc) && get_v4("qr", state.qr) &&
-             get_v4("nr", state.nr) && get_v4("qi", state.qi) && get_v4("qir", state.qir) &&
-             get_v4("bir", state.bir) && get_v4("ni", state.ni) && get_v4("tke", state.tke) &&
+             get_v4("qv", state.qv) && get_v4_stor("qc", state.qc) && get_v4_stor("qr", state.qr) &&
+             get_v4_stor("nr", state.nr) && get_v4_stor("qi", state.qi) && get_v4_stor("qir", state.qir) &&
+             get_v4_stor("bir", state.bir) && get_v4_stor("ni", state.ni) && get_v4("tke", state.tke) &&
              get_v3("precip_rain", state.precip_rain) && get_v3("precip_ice", state.precip_ice);
         // Optional 2-moment cloud droplet number & prognostic surface/soil/snow state (backward compatible)
-        if (!get_v4("nc", state.nc)) {
-            Kokkos::deep_copy(state.nc, Real(0.0));
+        if (!get_v4_stor("nc", state.nc)) {
+            Kokkos::deep_copy(state.nc, StorageReal(0.0f));
         }
         if (state.has_p3_2cat()) {
-            using RestartStorSlice3H = Kokkos::View<StorageReal***, Kokkos::LayoutRight, RestartHostSpace>;
-            RestartStorSlice3H h_slice4_stor;
-            auto get_v4_stor = [&](const char* name, View4D<StorageReal>& v) -> bool {
-                int varid = -1;
-                if (nc_inq_varid(ncid, name, &varid) != NC_NOERR) return false;
-                int ndims = 0;
-                if (nc_inq_varndims(ncid, varid, &ndims) != NC_NOERR || ndims != 4) return false;
-                int dimids[4] = {-1, -1, -1, -1};
-                if (nc_inq_vardimid(ncid, varid, dimids) != NC_NOERR) return false;
-                const int d0 = v.extent_int(0);
-                const int d1 = v.extent_int(1);
-                const int d2 = v.extent_int(2);
-                const int d3 = v.extent_int(3);
-                const size_t exp_dims[4] = {
-                    static_cast<size_t>(d0), static_cast<size_t>(d1),
-                    static_cast<size_t>(d2), static_cast<size_t>(d3)
-                };
-                for (int ax = 0; ax < 4; ++ax) {
-                    size_t len = 0;
-                    if (nc_inq_dimlen(ncid, dimids[ax], &len) != NC_NOERR || len != exp_dims[ax]) return false;
-                }
-                const size_t slice_n = exp_dims[1] * exp_dims[2] * exp_dims[3];
-                if (h_slice4_stor.extent_int(0) != d1 || h_slice4_stor.extent_int(1) != d2 ||
-                    h_slice4_stor.extent_int(2) != d3) {
-                    h_slice4_stor = RestartStorSlice3H(Kokkos::view_alloc(Kokkos::WithoutInitializing, "restart.load_h4s"),
-                                                       d1, d2, d3);
-                }
-                if (f32_buf.size() < slice_n) f32_buf.resize(slice_n);
-                for (int e = 0; e < d0; ++e) {
-                    size_t start[4] = {static_cast<size_t>(e), 0, 0, 0};
-                    size_t count[4] = {1, exp_dims[1], exp_dims[2], exp_dims[3]};
-                    if (nc_get_vara_float(ncid, varid, start, count, f32_buf.data()) != NC_NOERR) return false;
-                    size_t idx = 0;
-                    for (int b = 0; b < d1; ++b)
-                        for (int c = 0; c < d2; ++c)
-                            for (int d = 0; d < d3; ++d)
-                                h_slice4_stor(b, c, d) = StorageReal(f32_buf[idx++]);
-                    auto d_sub = Kokkos::subview(v, e, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
-                    Kokkos::deep_copy(d_sub, h_slice4_stor);
-                }
-                return true;
-            };
             if (!get_v4_stor("qi2", state.qi2))   Kokkos::deep_copy(state.qi2,  StorageReal(0.0f));
             if (!get_v4_stor("qir2", state.qir2)) Kokkos::deep_copy(state.qir2, StorageReal(0.0f));
             if (!get_v4_stor("bir2", state.bir2)) Kokkos::deep_copy(state.bir2, StorageReal(0.0f));

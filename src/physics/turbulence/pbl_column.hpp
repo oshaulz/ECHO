@@ -191,7 +191,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
     Real pi0   = Kokkos::max(Real(0.2), col.pi_bar(0) + col.pip(0));
     Real th0   = col.th_bar(0) + col.thp(0);
     Real qv0   = has_moist ? Kokkos::max(Real(0.0), col.qv(0)) : Real(0.0);
-    Real qc0   = has_moist ? Kokkos::max(Real(0.0), col.qc(0)) : Real(0.0);
+    Real qc0   = has_moist ? Kokkos::max(Real(0.0), static_cast<Real>(col.qc(0))) : Real(0.0);
     Real qt0   = qv0 + qc0;
     Real thl0  = (has_moist && qc0 > Real(1.0e-12)) ? (th0 - (lv_r / (cp_r * pi0)) * qc0) : th0;
     Real thv0  = th0 * (Real(1.0) + rv_m1 * qv0);
@@ -237,7 +237,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         if (z_agl > Real(5000.0)) break;
         Real th_k  = col.th_bar(k) + col.thp(k);
         Real qv_k  = has_moist ? Kokkos::max(Real(0.0), col.qv(k)) : Real(0.0);
-        Real qc_kh = has_moist ? Kokkos::max(Real(0.0), col.qc(k)) : Real(0.0);
+        Real qc_kh = has_moist ? Kokkos::max(Real(0.0), static_cast<Real>(col.qc(k))) : Real(0.0);
         Real thv_k = th_k * (Real(1.0) + rv_m1 * qv_k);
         if (has_moist && qc_kh > Real(1.0e-7) && qc_kh <= Real(1.2e-3) && z_agl <= Real(2500.0)) {
             Real pi_kh  = Kokkos::max(Real(0.2), col.pi_bar(k) + col.pip(k));
@@ -346,9 +346,9 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         Real thv_c_s = Kokkos::max(Real(140.0), thv_c);
         Real n2 = (g_r / thv_c_s) * (thv_p - thv_m) * inv_dz2;
 
-        Real qc_k = has_moist ? Kokkos::max(Real(0.0), col.qc(k)) : Real(0.0);
+        Real qc_k = has_moist ? Kokkos::max(Real(0.0), static_cast<Real>(col.qc(k))) : Real(0.0);
         Real qc_b = has_moist ? ((k > 0) ? qc_prev : qc_k) : Real(0.0);
-        Real qc_t = has_moist ? Kokkos::max(Real(0.0), col.qc(kp_i)) : Real(0.0);
+        Real qc_t = has_moist ? Kokkos::max(Real(0.0), static_cast<Real>(col.qc(kp_i))) : Real(0.0);
         const bool cld_b = has_moist && (qc_b > Real(1.0e-5));
         const bool cld_k = has_moist && (qc_k > Real(1.0e-5));
         const bool cld_t = has_moist && (qc_t > Real(1.0e-5));
@@ -599,7 +599,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         Real th_k_env = col.th_bar(k) + col.thp(k);
         Real qv_k_env = has_moist ? Kokkos::max(Real(0.0), col.qv(k)) : Real(0.0);
         if (col_has_qc) {
-            Real qc_k0 = Kokkos::max(Real(0.0), col.qc(k));
+            Real qc_k0 = Kokkos::max(Real(0.0), static_cast<Real>(col.qc(k)));
             if (qc_k0 > Real(1.0e-12)) {
                 Real pi_k0 = Kokkos::max(Real(0.2), col.pi_bar(k) + col.pip(k));
                 th_k_env -= (lv_r / (cp_r * pi_k0)) * qc_k0;
@@ -642,7 +642,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
                 // Raw environmental (th, qv, qc) at k+1 for exact virtual buoyancy (never th_l!)
                 const Real th_next_raw  = col.th_bar(k + 1) + col.thp(k + 1);
                 const Real qv_next_raw  = has_moist ? Kokkos::max(Real(0.0), col.qv(k + 1)) : Real(0.0);
-                const Real qc_next_raw  = (has_moist && col_has_qc) ? Kokkos::max(Real(0.0), col.qc(k + 1)) : Real(0.0);
+                const Real qc_next_raw  = (has_moist && col_has_qc) ? Kokkos::max(Real(0.0), static_cast<Real>(col.qc(k + 1))) : Real(0.0);
                 const Real thv_env_next = th_next_raw * (Real(1.0) + rv_m1 * qv_next_raw - qc_next_raw);
 
                 Real ql_up  = Real(0.0);
@@ -705,7 +705,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
             if (has_moist && cg_qv_t > Real(0.0)) {
                 // Conservative positivity safeguard: cap total upward nonlocal qv flux at 50% cell moisture
                 Real q_avail = Kokkos::max(Real(0.0), rhs_qv);
-                Real max_cg  = Real(0.5) * q_avail / (dt_r * inv_cap);
+                Real max_cg  = Real(0.5) * q_avail / Kokkos::max(Real(1.0e-12), dt_r * inv_cap);
                 if (cg_qv_t > max_cg) cg_qv_t = max_cg;
                 rhs_qv -= dt_r * cg_qv_t * inv_cap;
             }
@@ -788,9 +788,9 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
                 kh_k    = kh_next;
             }
             Real b_k = Real(1.0) - a_k - c_k_mat;
-            Real rhs_qc = col.qc(k);
+            Real rhs_qc = static_cast<Real>(col.qc(k));
             Real rhs_nc = Real(0.0);
-            if constexpr (has_nc_acc) rhs_nc = col.nc(k);
+            if constexpr (has_nc_acc) rhs_nc = static_cast<Real>(col.nc(k));
             if (k == 0) {
                 Real inv_b = Real(1.0) / Kokkos::max(Real(1.0e-6), b_k);
                 scr.c_p(0)  = c_k_mat * inv_b;
@@ -818,14 +818,15 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
             Real qc_diff = Kokkos::max(Real(0.0), qc_next);
             Real qt_k    = Kokkos::max(Real(0.0), col.qv(k));
             Real qc_new  = Kokkos::min(qc_diff, qt_k);
-            Real qv_new  = qt_k - qc_new;
-            if (qc_new > Real(1.0e-12)) {
+            col.qc(k)    = qc_new;
+            const Real qc_st = static_cast<Real>(col.qc(k));
+            const Real qv_new = Kokkos::max(Real(0.0), qt_k - qc_st);
+            if (qc_st > Real(1.0e-12)) {
                 Real pi_k   = Kokkos::max(Real(0.2), col.pi_bar(k) + col.pip(k));
-                Real th_out = col.thp(k) + (lv_r / (cp_r * pi_k)) * qc_new;
+                Real th_out = col.thp(k) + (lv_r / (cp_r * pi_k)) * qc_st;
                 if (Kokkos::isfinite(th_out)) col.thp(k) = th_out;
             }
             col.qv(k) = qv_new;
-            col.qc(k) = qc_new;
             if constexpr (has_nc_acc) {
                 Real nc_out = Kokkos::max(Real(0.0), nc_next);
                 if (qc_new <= Real(1.0e-12)) {
@@ -914,7 +915,7 @@ ECHO_INLINE void step_pbl_momentum_column_impl(MomColumnAccessor& col, MomScratc
         if (k < k_top) {
             Real rho_next = static_cast<Real>(col.rho(k + 1));
             Real km_next  = static_cast<Real>(col.km(k + 1));
-            Real g_t = Real(0.25) * (rho_k + rho_next) * (km_k + km_next) / static_cast<Real>(col.dz_w(k + 1));
+            Real g_t = Real(0.25) * (rho_k + rho_next) * (km_k + km_next) / Kokkos::max(Real(1.0), static_cast<Real>(col.dz_w(k + 1)));
             c_k    = -dt_r * g_t * inv_cap;
             g_prev = g_t;
             rho_k  = rho_next;

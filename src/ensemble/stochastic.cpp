@@ -374,9 +374,10 @@ void StochasticEngine::apply_sppt(const Grid& grid, const ModelConfig& mcfg, Sta
             const Real qv_old = qv_before(e, k, j, i);
             const Real qv_cur = qv(e, k, j, i);
             const Real dqv    = qv_cur - qv_old;
-            const Real qr_cur = qr(e, k, j, i);
+            const Real qr_cur = static_cast<Real>(qr(e, k, j, i));
             const Real qi2_k  = has_2cat ? static_cast<Real>(qi2(e, k, j, i)) : Real(0.0);
-            const Real qcond  = qc(e, k, j, i) + qr_cur + qi(e, k, j, i) + qi2_k;
+            const Real qcond  = static_cast<Real>(qc(e, k, j, i)) + qr_cur +
+                                static_cast<Real>(qi(e, k, j, i)) + qi2_k;
 
             // Exclude active condensation (saturation adjustment) to preserve exact water conservation
             // and prevent asymmetric positive heating bias / recursive double-condensation.
@@ -393,7 +394,7 @@ void StochasticEngine::apply_sppt(const Grid& grid, const ModelConfig& mcfg, Sta
                 delta_qv = Kokkos::max(delta_qv, -qv_cur);
                 const Real frac = (dqv > Real(1.0e-12)) ? (delta_qv / dqv) : Real(0.0);
                 qv(e, k, j, i)  = Kokkos::max(Real(0.0), qv_cur + delta_qv);
-                qr(e, k, j, i)  = Kokkos::max(Real(0.0), qr_cur - delta_qv);
+                qr(e, k, j, i)  = StorageReal(Kokkos::max(Real(0.0), qr_cur - delta_qv));
                 thp(e, k, j, i) = th_old + (Real(1.0) + frac) * dth;
                 return;
             }

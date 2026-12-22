@@ -165,8 +165,8 @@ void test_p3_microphysics_conservation_and_riming() {
     auto h_bir = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.bir);
     float max_qir = 0.0f, max_bir = 0.0f;
     for (int k = 0; k < cfg.nz; ++k) {
-        max_qir = std::max(max_qir, h_qir(0, k, cfg.ng, cfg.ng));
-        max_bir = std::max(max_bir, h_bir(0, k, cfg.ng, cfg.ng));
+        max_qir = std::max(max_qir, static_cast<float>(h_qir(0, k, cfg.ng, cfg.ng)));
+        max_bir = std::max(max_bir, static_cast<float>(h_bir(0, k, cfg.ng, cfg.ng)));
     }
 
     std::cout << "  P3 water mass rel_err=" << rel_err
@@ -187,6 +187,32 @@ void test_bf16_and_sleve_analytic() {
         if (rel > 0.01f) ok_bf = false;
     }
     check(ok_bf, "BFloat16 2-byte storage preserves P3 dynamic range (1e-35..1e6) within <1%");
+
+    // 1B. Verify State::memory_bytes() / memory_mb() accurately accounts for StorageReal hydrometeors & km
+    {
+        echo::GridConfig scfg;
+        scfg.nx = 8; scfg.ny = 6; scfg.nz = 10; scfg.ng = 3; scfg.n_ens = 1;
+        echo::State st_mem(scfg);
+        const size_t c_tot = static_cast<size_t>(scfg.n_ens) * scfg.nz * scfg.ny_tot() * scfg.nx_tot();
+        const size_t expected_base =
+            (st_mem.u.size() + st_mem.v.size() + st_mem.w.size() + 4 * c_tot +
+             st_mem.precip_rain.size() + st_mem.precip_ice.size()) * sizeof(echo::Real) +
+            10 * c_tot * sizeof(echo::StorageReal) +
+            st_mem.p3_active_flags.size() * sizeof(int) +
+            st_mem.p3_active_cols.size() * sizeof(int64_t);
+        const bool base_ok = (st_mem.memory_bytes() == expected_base) &&
+                             (std::abs(st_mem.memory_mb() - static_cast<double>(expected_base) / (1024.0 * 1024.0)) < 1e-12);
+        st_mem.enable_p3_2cat_storage();
+        const size_t expected_2cat = expected_base + 4 * c_tot * sizeof(echo::StorageReal);
+        const bool cat2_ok = (st_mem.memory_bytes() == expected_2cat);
+#if defined(ECHO_USE_BF16_STORAGE) && (ECHO_USE_BF16_STORAGE == 1)
+        const bool stor_sz_ok = (sizeof(echo::StorageReal) == 2);
+#else
+        const bool stor_sz_ok = (sizeof(echo::StorageReal) == 4);
+#endif
+        check(base_ok && cat2_ok && stor_sz_ok,
+              "State::memory_bytes() exact for FP32 core + 10/14 StorageReal (hydros+km+rad) views");
+    }
 
     // 2. Verify on-the-fly analytic Grid::eval_sleve_z matches stored 3D grid.z_w to <1e-4 m
     echo::GridConfig cfg;

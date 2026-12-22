@@ -1014,10 +1014,10 @@ bool run_gate_1f() {
         Kokkos::deep_copy(h_v, 0.0f);
         Kokkos::deep_copy(h_w, 0.0f);
         Kokkos::deep_copy(h_qv, 0.001f);
-        Kokkos::deep_copy(h_qi, 0.0f);
-        Kokkos::deep_copy(h_ni, 0.0f);
-        Kokkos::deep_copy(h_qr, 0.0f);
-        Kokkos::deep_copy(h_nr, 0.0f);
+        Kokkos::deep_copy(h_qi, StorageReal(0.0f));
+        Kokkos::deep_copy(h_ni, StorageReal(0.0f));
+        Kokkos::deep_copy(h_qr, StorageReal(0.0f));
+        Kokkos::deep_copy(h_nr, StorageReal(0.0f));
 
         for (int j = gcfg.ng; j < gcfg.ng + gcfg.ny; ++j) {
             for (int i = gcfg.ng; i < gcfg.ng + gcfg.nx; ++i) {
@@ -2525,8 +2525,8 @@ bool run_gate_1f() {
             auto h_ni  = Kokkos::create_mirror_view(st.ni);
             Kokkos::deep_copy(h_u, Real(10.0));
             Kokkos::deep_copy(h_qv, Real(0.0));  // Dry clear sub-cloud air (0% RH below 7.5 km)
-            Kokkos::deep_copy(h_qi, Real(0.0));
-            Kokkos::deep_copy(h_ni, Real(0.0));
+            Kokkos::deep_copy(h_qi, StorageReal(0.0f));
+            Kokkos::deep_copy(h_ni, StorageReal(0.0f));
             auto h_thb15 = ref15.host_theta_bar();
             auto h_pib15 = ref15.host_pi_bar();
             for (int k = 0; k < c15.nz; ++k) {
@@ -2898,8 +2898,8 @@ bool run_gate_1f() {
                 auto h_thv = ref16a.host_thetav_bar();
                 Kokkos::deep_copy(h_thp, Real(0.0));
                 Kokkos::deep_copy(h_pip, Real(0.0));
-                Kokkos::deep_copy(h_qc, Real(0.0));
-                Kokkos::deep_copy(h_nc, Real(0.0));
+                Kokkos::deep_copy(h_qc, StorageReal(0.0f));
+                Kokkos::deep_copy(h_nc, StorageReal(0.0f));
                 Kokkos::deep_copy(h_qi2, StorageReal(0.0f));
                 Kokkos::deep_copy(h_qir2, StorageReal(0.0f));
                 Kokkos::deep_copy(h_bir2, StorageReal(0.0f));
@@ -2922,8 +2922,8 @@ bool run_gate_1f() {
                                 thp_k += 3.5 * w_plume;
                                 h_qv(0, k, j, i) = static_cast<Real>(std::min(0.018, double(h_qv(0, k, j, i)) + 0.005 * w_plume));
                                 if (z > 2500.0 && z < 5000.0) {
-                                    h_qc(0, k, j, i) = static_cast<Real>(1.5e-3 * w_plume);
-                                    h_nc(0, k, j, i) = static_cast<Real>(1.0e8 * w_plume);
+                                    h_qc(0, k, j, i) = StorageReal(static_cast<float>(1.5e-3 * w_plume));
+                                    h_nc(0, k, j, i) = StorageReal(static_cast<float>(1.0e8 * w_plume));
                                     h_qi2(0, k, j, i)  = StorageReal(static_cast<float>(1.2e-3 * w_plume));
                                     h_qir2(0, k, j, i) = StorageReal(static_cast<float>(1.0e-3 * w_plume));
                                     h_bir2(0, k, j, i) = StorageReal(static_cast<float>(1.0e-3 * w_plume / 800.0));
@@ -3052,8 +3052,8 @@ bool run_gate_1f() {
                 HostView3D<Real> h_piplbc("p16b.piplbc", c16b.nz, c16b.ny_tot(), c16b.nx_tot());
                 auto h_zs  = g16b.host_z_s();
                 auto h_thv = ref16b.host_thetav_bar();
-                Kokkos::deep_copy(h_qc, Real(0.0));
-                Kokkos::deep_copy(h_nc, Real(0.0));
+                Kokkos::deep_copy(h_qc, StorageReal(0.0f));
+                Kokkos::deep_copy(h_nc, StorageReal(0.0f));
                 Kokkos::deep_copy(h_qi2, StorageReal(0.0f));
                 Kokkos::deep_copy(h_qir2, StorageReal(0.0f));
                 Kokkos::deep_copy(h_bir2, StorageReal(0.0f));
@@ -3076,8 +3076,8 @@ bool run_gate_1f() {
                                 thp_k += 3.0 * wp;
                                 h_qv(0, k, j, i) = static_cast<Real>(std::min(0.018, double(h_qv(0, k, j, i)) + 0.005 * wp));
                                 if (z > 2500.0 && z < 5000.0) {
-                                    h_qc(0, k, j, i)   = static_cast<Real>(1.5e-3 * wp);
-                                    h_nc(0, k, j, i)   = static_cast<Real>(1.0e8 * wp);
+                                    h_qc(0, k, j, i)   = StorageReal(static_cast<float>(1.5e-3 * wp));
+                                    h_nc(0, k, j, i)   = StorageReal(static_cast<float>(1.0e8 * wp));
                                     h_qi2(0, k, j, i)  = StorageReal(static_cast<float>(1.2e-3 * wp));
                                     h_qir2(0, k, j, i) = StorageReal(static_cast<float>(1.0e-3 * wp));
                                     h_bir2(0, k, j, i) = StorageReal(static_cast<float>(1.0e-3 * wp / 800.0));
@@ -3229,12 +3229,12 @@ bool run_gate_1f() {
             Kokkos::deep_copy(st17b.u, Real(25.0));
             {
                 auto h_nc = Kokkos::create_mirror_view(st17b.nc);
-                Kokkos::deep_copy(h_nc, Real(0.0));
+                Kokkos::deep_copy(h_nc, StorageReal(0.0f));
                 for (int k = 4; k <= 8; ++k) {
                     for (int j = 5; j <= 10; ++j) {
-                        h_nc(0, k, c17b.ng + j, c17b.ng + 6) = Real(1.0e18);
-                        h_nc(0, k, c17b.ng + j, c17b.ng + 7) = Real(3.0e19);
-                        h_nc(0, k, c17b.ng + j, c17b.ng + 8) = Real(2.0e18);
+                        h_nc(0, k, c17b.ng + j, c17b.ng + 6) = StorageReal(1.0e18f);
+                        h_nc(0, k, c17b.ng + j, c17b.ng + 7) = StorageReal(3.0e19f);
+                        h_nc(0, k, c17b.ng + j, c17b.ng + 8) = StorageReal(2.0e18f);
                     }
                 }
                 Kokkos::deep_copy(st17b.nc, h_nc);
@@ -3287,13 +3287,13 @@ bool run_gate_1f() {
             Gale3DDycore dyc17c(g17c, r17c, mc17c, gs17c);
             dyc17c.import_from_state(st17c);
             // Inject NaN strictly on the i=0 rim hydrometeors (step 0 has u=v=w=0 so dynamics won't spread them)
-            const Real qnan = std::numeric_limits<Real>::quiet_NaN();
+            const StorageReal qnan_s = StorageReal(std::numeric_limits<float>::quiet_NaN());
             auto h_qc  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st17c.qc);
             auto h_qi  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st17c.qi);
             auto h_qi2 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st17c.qi2);
-            h_qc(0, 4, c17c.ng + 8, c17c.ng)  = qnan;
-            h_qi(0, 4, c17c.ng + 8, c17c.ng)  = qnan;
-            h_qi2(0, 4, c17c.ng + 8, c17c.ng) = StorageReal(std::numeric_limits<float>::quiet_NaN());
+            h_qc(0, 4, c17c.ng + 8, c17c.ng)  = qnan_s;
+            h_qi(0, 4, c17c.ng + 8, c17c.ng)  = qnan_s;
+            h_qi2(0, 4, c17c.ng + 8, c17c.ng) = qnan_s;
             Kokkos::deep_copy(st17c.qc, h_qc);
             Kokkos::deep_copy(st17c.qi, h_qi);
             Kokkos::deep_copy(st17c.qi2, h_qi2);

@@ -1603,9 +1603,9 @@ int main(int argc, char* argv[]) {
 #else
                   << "OFF (Pure FP32)\n";
 #endif
-        std::cout << "BF16 Aux Storage: "
+        std::cout << "BF16 Storage    : "
 #if defined(ECHO_USE_BF16_STORAGE) && (ECHO_USE_BF16_STORAGE == 1)
-                  << "ON (2 B/cell tendencies)\n";
+                  << "ON (2 B/cell P3 hydrometeors, km, rad_dth_dt & tendencies)\n";
 #else
                   << "OFF (FP32)\n";
 #endif

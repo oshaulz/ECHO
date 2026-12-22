@@ -118,9 +118,9 @@ ECHO_INLINE void accum_cell_dev(
     const View4D<Real>& theta_p,
     const View4D<Real>& pi_p,
     const View4D<Real>& qv,
-    const View4D<Real>& qc,
-    const View4D<Real>& qr,
-    const View4D<Real>& qi,
+    const View4D<StorageReal>& qc,
+    const View4D<StorageReal>& qr,
+    const View4D<StorageReal>& qi,
     bool has_2cat,
     const View4D<StorageReal>& qi2,
     DevSampledState& out) {
@@ -139,9 +139,9 @@ ECHO_INLINE void accum_cell_dev(
     const double p_val  = phys::p0 * Kokkos::pow(pi_tot, phys::cp / phys::Rd);
     const double tv_val = t_val * (1.0 + phys::rv_rd_m1 * qv_val);
     const double rho_val = p_val / (phys::Rd * Kokkos::fmax(100.0, tv_val));
-    const double qc_val = Kokkos::fmax(0.0, static_cast<double>(qc(e, k, gj, gi)));
-    const double qr_val = Kokkos::fmax(0.0, static_cast<double>(qr(e, k, gj, gi)));
-    const double qi_val = Kokkos::fmax(0.0, static_cast<double>(qi(e, k, gj, gi))) +
+    const double qc_val = Kokkos::fmax(0.0, static_cast<double>(static_cast<float>(qc(e, k, gj, gi))));
+    const double qr_val = Kokkos::fmax(0.0, static_cast<double>(static_cast<float>(qr(e, k, gj, gi))));
+    const double qi_val = Kokkos::fmax(0.0, static_cast<double>(static_cast<float>(qi(e, k, gj, gi)))) +
                           (has_2cat ? Kokkos::fmax(0.0, static_cast<double>(static_cast<float>(qi2(e, k, gj, gi)))) : 0.0);
 
     out.u   += wgt * uc;
@@ -170,9 +170,9 @@ ECHO_INLINE DevSampledState sample_env_dev(
     const View4D<Real>& theta_p,
     const View4D<Real>& pi_p,
     const View4D<Real>& qv,
-    const View4D<Real>& qc,
-    const View4D<Real>& qr,
-    const View4D<Real>& qi,
+    const View4D<StorageReal>& qc,
+    const View4D<StorageReal>& qr,
+    const View4D<StorageReal>& qi,
     bool has_2cat,
     const View4D<StorageReal>& qi2) {
     const double xw = wrap_or_clamp_dev(x_m, lx, per_x);
@@ -433,8 +433,8 @@ void launch_find_seed_candidates(
     const View4D<Real> w         = state.w;
     const View4D<Real> theta_p   = state.theta_p;
     const View4D<Real> pi_p      = state.pi_p;
-    const View4D<Real> qc        = state.qc;
-    const View4D<Real> qr        = state.qr;
+    const View4D<StorageReal> qc = state.qc;
+    const View4D<StorageReal> qr = state.qr;
 
     Kokkos::deep_copy(d_count, 0);
     Kokkos::parallel_for(
@@ -448,8 +448,8 @@ void launch_find_seed_candidates(
                                         static_cast<double>(w(ens_idx, k + 1, gj, gi)));
             if (w_val <= seed_w_min_ms) return;
 
-            const double qc_val = Kokkos::fmax(0.0, static_cast<double>(qc(ens_idx, k, gj, gi)));
-            const double qr_val = Kokkos::fmax(0.0, static_cast<double>(qr(ens_idx, k, gj, gi)));
+            const double qc_val = Kokkos::fmax(0.0, static_cast<double>(static_cast<float>(qc(ens_idx, k, gj, gi))));
+            const double qr_val = Kokkos::fmax(0.0, static_cast<double>(static_cast<float>(qr(ens_idx, k, gj, gi))));
             if (qc_val + qr_val <= seed_ql_min_kgkg) return;
 
             const double th_tot = static_cast<double>(theta_bar(k, gj, gi)) +
@@ -504,9 +504,9 @@ void launch_step_hail_rk2(
     const View4D<Real> theta_p   = state.theta_p;
     const View4D<Real> pi_p      = state.pi_p;
     const View4D<Real> qv        = state.qv;
-    const View4D<Real> qc        = state.qc;
-    const View4D<Real> qr        = state.qr;
-    const View4D<Real> qi        = state.qi;
+    const View4D<StorageReal> qc = state.qc;
+    const View4D<StorageReal> qr = state.qr;
+    const View4D<StorageReal> qi = state.qi;
     const bool has_2cat          = state.has_p3_2cat();
     const View4D<StorageReal> qi2 = state.qi2;
 

@@ -362,8 +362,8 @@ ECHO_INLINE void dycore_slow_v_yz_cor(const View4D<Real>& u, const View4D<Real>&
 ECHO_INLINE Real dycore_eval_buoy(const ReferenceState::RefView& th_bar,
                                   const ReferenceState::RefView& thv_bar,
                                   const View4D<Real>& thp, const View4D<Real>& qv,
-                                  const View4D<Real>& qc, const View4D<Real>& qr,
-                                  const View4D<Real>& qi, const View4D<StorageReal>& qi2,
+                                  const View4D<StorageReal>& qc, const View4D<StorageReal>& qr,
+                                  const View4D<StorageReal>& qi, const View4D<StorageReal>& qi2,
                                   int e, int kk, int j, int i,
                                   bool has_moist, bool has_ice, bool has_2cat) {
     Real th_tot = th_bar(kk, j, i) + thp(e, kk, j, i);
@@ -372,8 +372,8 @@ ECHO_INLINE Real dycore_eval_buoy(const ReferenceState::RefView& th_bar,
     Real thv0 = thv_bar(kk, j, i);
     Real q_load = Real(0.0);
     if (has_moist) {
-        q_load = qc(e, kk, j, i) + qr(e, kk, j, i);
-        if (has_ice) q_load += qi(e, kk, j, i);
+        q_load = static_cast<Real>(qc(e, kk, j, i)) + static_cast<Real>(qr(e, kk, j, i));
+        if (has_ice) q_load += static_cast<Real>(qi(e, kk, j, i));
         if (has_2cat) q_load += static_cast<Real>(qi2(e, kk, j, i));
     }
     return static_cast<Real>(phys::g) * ((thv - thv0) / thv0 - q_load);
@@ -384,8 +384,8 @@ ECHO_INLINE void dycore_slow_w_yz_buoy(const View4D<Real>& v, const View4D<Real>
                                        const ReferenceState::RefView& th_bar,
                                        const ReferenceState::RefView& thv_bar,
                                        const View4D<Real>& thp, const View4D<Real>& qv,
-                                       const View4D<Real>& qc, const View4D<Real>& qr,
-                                       const View4D<Real>& qi, const View4D<StorageReal>& qi2,
+                                       const View4D<StorageReal>& qc, const View4D<StorageReal>& qr,
+                                       const View4D<StorageReal>& qi, const View4D<StorageReal>& qi2,
                                        const View2D<Real>& msf, const View1D<Real>& inv_dy_s,
                                        const View1D<Real>& dzeta_w,
                                        int e, int k, int j, int i, int nz,

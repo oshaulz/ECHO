@@ -341,8 +341,13 @@ struct MemberObsCache {
                             const int gi = ng + i;
                             const size_t id3 = idx3(k, j, i);
                             dbz[id3] = static_cast<double>(ensemble::compute_p3_reflectivity_dbz(
-                                h_rhob(k, gj, gi), h_qr(k, gj, gi), h_nr(k, gj, gi),
-                                h_qi(k, gj, gi), h_qir(k, gj, gi), h_bir(k, gj, gi), h_ni(k, gj, gi),
+                                h_rhob(k, gj, gi),
+                                static_cast<Real>(static_cast<float>(h_qr(k, gj, gi))),
+                                static_cast<Real>(static_cast<float>(h_nr(k, gj, gi))),
+                                static_cast<Real>(static_cast<float>(h_qi(k, gj, gi))),
+                                static_cast<Real>(static_cast<float>(h_qir(k, gj, gi))),
+                                static_cast<Real>(static_cast<float>(h_bir(k, gj, gi))),
+                                static_cast<Real>(static_cast<float>(h_ni(k, gj, gi))),
                                 static_cast<Real>(static_cast<float>(h_qi2(k, gj, gi))),
                                 static_cast<Real>(static_cast<float>(h_qir2(k, gj, gi))),
                                 static_cast<Real>(static_cast<float>(h_bir2(k, gj, gi))),
@@ -359,8 +364,13 @@ struct MemberObsCache {
                             const int gi = ng + i;
                             const size_t id3 = idx3(k, j, i);
                             dbz[id3] = static_cast<double>(ensemble::compute_p3_reflectivity_dbz(
-                                h_rhob(k, gj, gi), h_qr(k, gj, gi), h_nr(k, gj, gi),
-                                h_qi(k, gj, gi), h_qir(k, gj, gi), h_bir(k, gj, gi), h_ni(k, gj, gi),
+                                h_rhob(k, gj, gi),
+                                static_cast<Real>(static_cast<float>(h_qr(k, gj, gi))),
+                                static_cast<Real>(static_cast<float>(h_nr(k, gj, gi))),
+                                static_cast<Real>(static_cast<float>(h_qi(k, gj, gi))),
+                                static_cast<Real>(static_cast<float>(h_qir(k, gj, gi))),
+                                static_cast<Real>(static_cast<float>(h_bir(k, gj, gi))),
+                                static_cast<Real>(static_cast<float>(h_ni(k, gj, gi))),
                                 static_cast<Real>(T_tot[id3])));
                         }
                     }
@@ -642,26 +652,26 @@ void copy_morphed_member_fields(const State& src, int e_src, State& dst, int e_d
         Kokkos::deep_copy(Kokkos::subview(d, e_dst, Kokkos::ALL, Kokkos::ALL),
                           Kokkos::subview(s, e_src, Kokkos::ALL, Kokkos::ALL));
     };
+    auto cp4s = [&](const View4D<StorageReal>& s, const View4D<StorageReal>& d) {
+        Kokkos::deep_copy(Kokkos::subview(d, e_dst, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL),
+                          Kokkos::subview(s, e_src, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL));
+    };
     cp4(src.u, dst.u);
     cp4(src.v, dst.v);
     cp4(src.w, dst.w);
     cp4(src.theta_p, dst.theta_p);
     cp4(src.pi_p, dst.pi_p);
     cp4(src.qv, dst.qv);
-    cp4(src.qc, dst.qc);
-    cp4(src.nc, dst.nc);
-    cp4(src.qr, dst.qr);
-    cp4(src.nr, dst.nr);
-    cp4(src.qi, dst.qi);
-    cp4(src.qir, dst.qir);
-    cp4(src.bir, dst.bir);
-    cp4(src.ni, dst.ni);
+    cp4s(src.qc, dst.qc);
+    cp4s(src.nc, dst.nc);
+    cp4s(src.qr, dst.qr);
+    cp4s(src.nr, dst.nr);
+    cp4s(src.qi, dst.qi);
+    cp4s(src.qir, dst.qir);
+    cp4s(src.bir, dst.bir);
+    cp4s(src.ni, dst.ni);
     cp4(src.tke, dst.tke);
     if (src.has_p3_2cat() && dst.has_p3_2cat()) {
-        auto cp4s = [&](const View4D<StorageReal>& s, const View4D<StorageReal>& d) {
-            Kokkos::deep_copy(Kokkos::subview(d, e_dst, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL),
-                              Kokkos::subview(s, e_src, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL));
-        };
         cp4s(src.qi2, dst.qi2);
         cp4s(src.qir2, dst.qir2);
         cp4s(src.bir2, dst.bir2);
@@ -1028,8 +1038,8 @@ void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
                             sample_ref_2d(r_qvb, k, ng, nx, ny, per_x, per_y, fi, fj);
                 }
                 d_qv(e_dst, k, gj, gi)  = static_cast<Real>(Kokkos::max(0.0, qv_v));
-                d_qc(e_dst, k, gj, gi)  = static_cast<Real>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_qc,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
-                d_nc(e_dst, k, gj, gi)  = static_cast<Real>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_nc,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
+                d_qc(e_dst, k, gj, gi)  = cast_morphed_scalar<StorageReal>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_qc,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
+                d_nc(e_dst, k, gj, gi)  = cast_morphed_scalar<StorageReal>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_nc,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
                 d_tke(e_dst, k, gj, gi) = static_cast<Real>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_tke, e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
             });
     }
@@ -1055,12 +1065,12 @@ void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
                 const int gj = ng + j;
                 const int gi = ng + i;
 
-                d_qr(e_dst, k, gj, gi)  = static_cast<Real>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_qr,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
-                d_nr(e_dst, k, gj, gi)  = static_cast<Real>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_nr,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
-                d_qi(e_dst, k, gj, gi)  = static_cast<Real>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_qi,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
-                d_qir(e_dst, k, gj, gi) = static_cast<Real>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_qir, e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
-                d_bir(e_dst, k, gj, gi) = static_cast<Real>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_bir, e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
-                d_ni(e_dst, k, gj, gi)  = static_cast<Real>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_ni,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
+                d_qr(e_dst, k, gj, gi)  = cast_morphed_scalar<StorageReal>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_qr,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
+                d_nr(e_dst, k, gj, gi)  = cast_morphed_scalar<StorageReal>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_nr,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
+                d_qi(e_dst, k, gj, gi)  = cast_morphed_scalar<StorageReal>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_qi,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
+                d_qir(e_dst, k, gj, gi) = cast_morphed_scalar<StorageReal>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_qir, e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
+                d_bir(e_dst, k, gj, gi) = cast_morphed_scalar<StorageReal>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_bir, e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
+                d_ni(e_dst, k, gj, gi)  = cast_morphed_scalar<StorageReal>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_ni,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
             });
     }
 
@@ -1225,9 +1235,9 @@ ECHO_INLINE Real eval_cell_3d_m0(da::ObsType otype, int k, int jj, int ii,
                                  const ReferenceState::RefView& rho_bar,
                                  const View4D<Real>& u, const View4D<Real>& v, const View4D<Real>& w,
                                  const View4D<Real>& thp, const View4D<Real>& pip, const View4D<Real>& qv,
-                                 const View4D<Real>& qr, const View4D<Real>& nr,
-                                 const View4D<Real>& qi, const View4D<Real>& qir,
-                                 const View4D<Real>& bir, const View4D<Real>& ni,
+                                 const View4D<StorageReal>& qr, const View4D<StorageReal>& nr,
+                                 const View4D<StorageReal>& qi, const View4D<StorageReal>& qir,
+                                 const View4D<StorageReal>& bir, const View4D<StorageReal>& ni,
                                  bool has_2cat,
                                  const View4D<StorageReal>& qi2, const View4D<StorageReal>& qir2,
                                  const View4D<StorageReal>& bir2, const View4D<StorageReal>& ni2) {
@@ -1249,8 +1259,13 @@ ECHO_INLINE Real eval_cell_3d_m0(da::ObsType otype, int k, int jj, int ii,
         const Real T_k  = (th_bar(k, jj, ii) + thp(0, k, jj, ii)) * pi_t;
         if (has_2cat) {
             return ensemble::compute_p3_reflectivity_dbz(
-                rho_bar(k, jj, ii), qr(0, k, jj, ii), nr(0, k, jj, ii),
-                qi(0, k, jj, ii), qir(0, k, jj, ii), bir(0, k, jj, ii), ni(0, k, jj, ii),
+                rho_bar(k, jj, ii),
+                static_cast<Real>(static_cast<float>(qr(0, k, jj, ii))),
+                static_cast<Real>(static_cast<float>(nr(0, k, jj, ii))),
+                static_cast<Real>(static_cast<float>(qi(0, k, jj, ii))),
+                static_cast<Real>(static_cast<float>(qir(0, k, jj, ii))),
+                static_cast<Real>(static_cast<float>(bir(0, k, jj, ii))),
+                static_cast<Real>(static_cast<float>(ni(0, k, jj, ii))),
                 static_cast<Real>(static_cast<float>(qi2(0, k, jj, ii))),
                 static_cast<Real>(static_cast<float>(qir2(0, k, jj, ii))),
                 static_cast<Real>(static_cast<float>(bir2(0, k, jj, ii))),
@@ -1258,8 +1273,13 @@ ECHO_INLINE Real eval_cell_3d_m0(da::ObsType otype, int k, int jj, int ii,
                 T_k);
         }
         return ensemble::compute_p3_reflectivity_dbz(
-            rho_bar(k, jj, ii), qr(0, k, jj, ii), nr(0, k, jj, ii),
-            qi(0, k, jj, ii), qir(0, k, jj, ii), bir(0, k, jj, ii), ni(0, k, jj, ii), T_k);
+            rho_bar(k, jj, ii),
+            static_cast<Real>(static_cast<float>(qr(0, k, jj, ii))),
+            static_cast<Real>(static_cast<float>(nr(0, k, jj, ii))),
+            static_cast<Real>(static_cast<float>(qi(0, k, jj, ii))),
+            static_cast<Real>(static_cast<float>(qir(0, k, jj, ii))),
+            static_cast<Real>(static_cast<float>(bir(0, k, jj, ii))),
+            static_cast<Real>(static_cast<float>(ni(0, k, jj, ii))), T_k);
     }
     return Real(0.0);
 }
@@ -1289,9 +1309,9 @@ ECHO_INLINE Real eval_obs_m0_dev(const da::Observation& obs, const GridConfig& g
                                  const ReferenceState::RefView& rho_bar,
                                  const View4D<Real>& u, const View4D<Real>& v, const View4D<Real>& w,
                                  const View4D<Real>& thp, const View4D<Real>& pip, const View4D<Real>& qv,
-                                 const View4D<Real>& qr, const View4D<Real>& nr,
-                                 const View4D<Real>& qi, const View4D<Real>& qir,
-                                 const View4D<Real>& bir, const View4D<Real>& ni,
+                                 const View4D<StorageReal>& qr, const View4D<StorageReal>& nr,
+                                 const View4D<StorageReal>& qi, const View4D<StorageReal>& qir,
+                                 const View4D<StorageReal>& bir, const View4D<StorageReal>& ni,
                                  bool has_2cat,
                                  const View4D<StorageReal>& qi2, const View4D<StorageReal>& qir2,
                                  const View4D<StorageReal>& bir2, const View4D<StorageReal>& ni2,
@@ -2226,9 +2246,9 @@ void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
                 thvp[k] = static_cast<double>(thp(e, k, j, i)) * mfac +
                           thb * phys::rv_rd_m1 * (qv_k - qvb);
                 qcond[k] = include_condensate_loading
-                               ? (Kokkos::max(0.0, static_cast<double>(qc(e, k, j, i))) +
-                                  Kokkos::max(0.0, static_cast<double>(qr(e, k, j, i))) +
-                                  Kokkos::max(0.0, static_cast<double>(qi(e, k, j, i))) +
+                               ? (Kokkos::max(0.0, static_cast<double>(static_cast<float>(qc(e, k, j, i)))) +
+                                  Kokkos::max(0.0, static_cast<double>(static_cast<float>(qr(e, k, j, i)))) +
+                                  Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi(e, k, j, i)))) +
                                   (has_2cat ? Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi2(e, k, j, i)))) : 0.0))
                                : 0.0;
             }

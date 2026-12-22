@@ -34,7 +34,7 @@
     {
       "name": "cuda-release",
       "displayName": "NVIDIA GPU (Kokkos CUDA)",
-      "description": "Production NVIDIA CUDA build (FP32 prognostic, FP64 HEVI, CUDA Graphs)",
+      "description": "Production NVIDIA CUDA build (FP32 prognostic/hydrometeors, FP64 HEVI, CUDA Graphs; enable ECHO_USE_BF16_STORAGE=ON or use cuda-lean for 2-byte BF16 hydrometeor storage)",
       "binaryDir": "${sourceDir}/build/cuda-release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
@@ -48,7 +48,7 @@
     {
       "name": "cuda-lean",
       "displayName": "NVIDIA GPU Lean Continental / MIG (Kokkos CUDA + BF16)",
-      "description": "Ultra-lean VRAM NVIDIA CUDA build (BF16 tendency/aux storage, FP32 HEVI, CUDA Graphs) for 1g.10gb MIG & single-GPU continental domains",
+      "description": "Ultra-lean VRAM NVIDIA CUDA build (2-byte BFloat16 P3 hydrometeor/km/rad/tendency storage, FP32 dynamics/qv, FP64 rho_dry, CUDA Graphs) for 1g.10gb MIG & single-GPU continental domains",
       "binaryDir": "${sourceDir}/build/cuda-lean",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
@@ -62,7 +62,7 @@
     {
       "name": "cuda-mpi",
       "displayName": "Multi-GPU NVIDIA Cluster (Kokkos CUDA + GPU-Aware MPI + BF16)",
-      "description": "Multi-GPU production build (e.g. 8x H100 node) with 2D GPU-aware MPI halo exchange",
+      "description": "Multi-GPU production build (e.g. 8x H100 node) with 2D GPU-aware MPI halo exchange and 2-byte BFloat16 P3 hydrometeor/aux storage",
       "binaryDir": "${sourceDir}/build/cuda-mpi",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",

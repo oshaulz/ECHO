@@ -4,9 +4,9 @@
 namespace echo::turbulence {
 
 namespace {
-ECHO_INLINE Real eval_kh_inline(const View4D<Real>& km, int e, int k, int j, int i,
+ECHO_INLINE Real eval_kh_inline(const View4D<StorageReal>& km, int e, int k, int j, int i,
                                 Real kh_scale, Real k_cap, bool const_visc) {
-    Real kv = km(e, k, j, i) * kh_scale;
+    Real kv = static_cast<Real>(km(e, k, j, i)) * kh_scale;
     return const_visc ? kv : Kokkos::min(kv, k_cap);
 }
 }  // namespace
@@ -48,7 +48,7 @@ void add_smagorinsky_tendencies(const Grid& grid, const ReferenceState& ref,
     const Real dt_safe = Kokkos::max(Real(0.1), static_cast<Real>(mcfg.dt));
     if (recompute_eddy_visc) {
         if (const_visc) {
-            Kokkos::deep_copy(km, k_min);
+            Kokkos::deep_copy(km, StorageReal(k_min));
         } else {
             const Real cs2_2d = cs2;  // Honor configured mcfg.smag_cs (parity with gale_3d.cpp)
             Kokkos::parallel_for(
@@ -134,7 +134,7 @@ void add_smagorinsky_tendencies(const Grid& grid, const ReferenceState& ref,
                         km_val = Kokkos::min(km_val, k_cap);
                     }
 
-                    km(e, k, j, i) = km_val;
+                    km(e, k, j, i) = StorageReal(km_val);
                 });
 
             bc::fill_scalar_halos_1(km, grid.cfg);

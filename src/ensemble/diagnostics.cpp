@@ -282,11 +282,11 @@ void compute_convective_diagnostics_impl(const Grid& grid, const ReferenceState&
                 if (zk <= Real(500.0) && tke(e, k, j, i) > max_low_tke) max_low_tke = tke(e, k, j, i);
 
                 // 1. Composite & 1 km AGL P3 Reflectivity
-                Real qr_k = Kokkos::max(Real(0.0), qr(e, k, j, i));
-                Real qi_k = Kokkos::max(Real(0.0), qi(e, k, j, i));
-                Real qir_k = Kokkos::min(qi_k, Kokkos::max(Real(0.0), qir(e, k, j, i)));
-                Real bir_k = Kokkos::max(Real(0.0), bir(e, k, j, i));
-                Real ni_k  = Kokkos::max(Real(0.0), ni(e, k, j, i));
+                Real qr_k = Kokkos::max(Real(0.0), static_cast<Real>(qr(e, k, j, i)));
+                Real qi_k = Kokkos::max(Real(0.0), static_cast<Real>(qi(e, k, j, i)));
+                Real qir_k = Kokkos::min(qi_k, Kokkos::max(Real(0.0), static_cast<Real>(qir(e, k, j, i))));
+                Real bir_k = Kokkos::max(Real(0.0), static_cast<Real>(bir(e, k, j, i)));
+                Real ni_k  = Kokkos::max(Real(0.0), static_cast<Real>(ni(e, k, j, i)));
                 Real qi2_k = Real(0.0), qir2_k = Real(0.0), bir2_k = Real(0.0), ni2_k = Real(0.0);
                 if (has_2cat) {
                     qi2_k  = Kokkos::max(Real(0.0), static_cast<Real>(qi2(e, k, j, i)));
@@ -298,10 +298,10 @@ void compute_convective_diagnostics_impl(const Grid& grid, const ReferenceState&
                 if (zk < Real(2000.0) && (qr_k + qi_k + qi2_k > Real(1.0e-6))) has_low_precip = true;
 
                 Real dbz_k = has_2cat
-                                 ? compute_p3_reflectivity_dbz(rho_k, qr_k, nr(e, k, j, i),
+                                 ? compute_p3_reflectivity_dbz(rho_k, qr_k, static_cast<Real>(nr(e, k, j, i)),
                                                                qi_k, qir_k, bir_k, ni_k,
                                                                qi2_k, qir2_k, bir2_k, ni2_k, T_k)
-                                 : compute_p3_reflectivity_dbz(rho_k, qr_k, nr(e, k, j, i),
+                                 : compute_p3_reflectivity_dbz(rho_k, qr_k, static_cast<Real>(nr(e, k, j, i)),
                                                                qi_k, qir_k, bir_k, ni_k, T_k);
                 if (dbz_k > max_dbz) max_dbz = dbz_k;
                 Real d1k = Kokkos::abs(zk - Real(1000.0));
@@ -692,11 +692,11 @@ void compute_swath_only_diagnostics(const Grid& grid, const ReferenceState& ref,
                 if (zk <= Real(2500.0) && -wk > max_low_dn) max_low_dn = -wk;
                 if (zk <= Real(500.0) && tke(e, k, j, i) > max_low_tke) max_low_tke = tke(e, k, j, i);
 
-                const Real qr_k  = Kokkos::max(Real(0.0), qr(e, k, j, i));
-                const Real qi_k  = Kokkos::max(Real(0.0), qi(e, k, j, i));
-                const Real qir_k = Kokkos::min(qi_k, Kokkos::max(Real(0.0), qir(e, k, j, i)));
-                const Real bir_k = Kokkos::max(Real(0.0), bir(e, k, j, i));
-                const Real ni_k  = Kokkos::max(Real(0.0), ni(e, k, j, i));
+                const Real qr_k  = Kokkos::max(Real(0.0), static_cast<Real>(qr(e, k, j, i)));
+                const Real qi_k  = Kokkos::max(Real(0.0), static_cast<Real>(qi(e, k, j, i)));
+                const Real qir_k = Kokkos::min(qi_k, Kokkos::max(Real(0.0), static_cast<Real>(qir(e, k, j, i))));
+                const Real bir_k = Kokkos::max(Real(0.0), static_cast<Real>(bir(e, k, j, i)));
+                const Real ni_k  = Kokkos::max(Real(0.0), static_cast<Real>(ni(e, k, j, i)));
                 Real qi2_k = Real(0.0), qir2_k = Real(0.0), bir2_k = Real(0.0), ni2_k = Real(0.0);
                 if (has_2cat) {
                     qi2_k  = Kokkos::max(Real(0.0), static_cast<Real>(qi2(e, k, j, i)));
@@ -708,10 +708,10 @@ void compute_swath_only_diagnostics(const Grid& grid, const ReferenceState& ref,
                 if (zk < Real(2000.0) && (qr_k + qi_k + qi2_k > Real(1.0e-6))) has_low_precip = true;
 
                 const Real dbz_k = has_2cat
-                                       ? compute_p3_reflectivity_dbz(rho_k, qr_k, nr(e, k, j, i),
+                                       ? compute_p3_reflectivity_dbz(rho_k, qr_k, static_cast<Real>(nr(e, k, j, i)),
                                                                      qi_k, qir_k, bir_k, ni_k,
                                                                      qi2_k, qir2_k, bir2_k, ni2_k, T_k)
-                                       : compute_p3_reflectivity_dbz(rho_k, qr_k, nr(e, k, j, i),
+                                       : compute_p3_reflectivity_dbz(rho_k, qr_k, static_cast<Real>(nr(e, k, j, i)),
                                                                      qi_k, qir_k, bir_k, ni_k, T_k);
                 if (dbz_k > max_dbz) max_dbz = dbz_k;
                 const Real d1k = Kokkos::abs(zk - Real(1000.0));

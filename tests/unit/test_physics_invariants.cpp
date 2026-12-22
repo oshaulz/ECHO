@@ -1613,7 +1613,7 @@ void test_tier1_convective_and_nocturnal_fixes() {
         echo::State s_sppt(scfg);
         Kokkos::deep_copy(s_sppt.theta_p, echo::Real(1.5));
         Kokkos::deep_copy(s_sppt.qv, echo::Real(0.010));
-        Kokkos::deep_copy(s_sppt.qc, echo::Real(0.0005));
+        Kokkos::deep_copy(s_sppt.qc, echo::StorageReal(0.0005f));
         echo::View4D<echo::Real> th_pre("t10_th_pre", scfg.n_ens, scfg.nz, scfg.ny_tot(), scfg.nx_tot());
         echo::View4D<echo::Real> qv_pre("t10_qv_pre", scfg.n_ens, scfg.nz, scfg.ny_tot(), scfg.nx_tot());
         Kokkos::deep_copy(th_pre, echo::Real(0.0));    // dth = +1.5 K > 0
@@ -1946,13 +1946,13 @@ void test_p3_rime_density_and_porosity_sublimation() {
     mcfg.enable_microphysics = true;
     mcfg.enable_p3_ice = true;
 
-    auto col_mass_int = [&](const echo::View4D<echo::Real>& qv_dev) -> double {
+    auto col_mass_int = [&](const auto& qv_dev) -> double {
         auto h_q = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, qv_dev);
         double sum = 0.0;
         for (int k = 0; k < gcfg.nz; ++k) {
             sum += static_cast<double>(h_rho(k, jc, ic)) *
                    static_cast<double>(h_dz(k, jc, ic)) *
-                   static_cast<double>(h_q(0, k, jc, ic));
+                   static_cast<double>(static_cast<float>(h_q(0, k, jc, ic)));
         }
         return sum;
     };
@@ -2701,9 +2701,9 @@ void test_council_pbl_rad_sfc_invariants() {
         echo::State st(scfg);
         Kokkos::deep_copy(st.theta_p, echo::Real(-1.1));
         Kokkos::deep_copy(st.qv,      echo::Real(0.0104));
-        Kokkos::deep_copy(st.qc,      echo::Real(0.0006));  // Evaporating cloud water (qr == 0!)
-        Kokkos::deep_copy(st.qr,      echo::Real(0.0));
-        Kokkos::deep_copy(st.qi,      echo::Real(0.0002));
+        Kokkos::deep_copy(st.qc,      echo::StorageReal(0.0006f));  // Evaporating cloud water (qr == 0!)
+        Kokkos::deep_copy(st.qr,      echo::StorageReal(0.0f));
+        Kokkos::deep_copy(st.qi,      echo::StorageReal(0.0002f));
         echo::View4D<echo::Real> th_pre("sppt_ev_th_pre", scfg.n_ens, scfg.nz, scfg.ny_tot(), scfg.nx_tot());
         echo::View4D<echo::Real> qv_pre("sppt_ev_qv_pre", scfg.n_ens, scfg.nz, scfg.ny_tot(), scfg.nx_tot());
         Kokkos::deep_copy(th_pre, echo::Real(0.0));     // dth = -1.1 K < 0
@@ -2780,8 +2780,13 @@ void test_council_pbl_rad_sfc_invariants() {
         std::cout << std::fixed << std::setprecision(4)
                   << "  [13.8] BUG-P2 Smagorinsky 2D: cs_ratio=" << cs_ratio << " (1.5625), pr_h_ratio=" << pr_ratio
                   << " (2.0000), msf(1.2) km_ratio=" << msf_km_r << " (0.8333), rth_ratio=" << msf_rth_r << " (1.2000)\n";
-        check(std::abs(cs_ratio - 1.5625) < 1.0e-3 && std::abs(pr_ratio - 2.0) < 1.0e-3 &&
-                  std::abs(msf_km_r - (1.0 / 1.2)) < 1.0e-3 && std::abs(msf_rth_r - 1.2) < 1.0e-3,
+#if defined(ECHO_USE_BF16_STORAGE) && (ECHO_USE_BF16_STORAGE == 1)
+        const double km_ratio_tol = 1.0e-2;  // Ratio of two 7-bit BF16 StorageReal km values (2 * 2^-8 ~ 7.8e-3)
+#else
+        const double km_ratio_tol = 1.0e-3;
+#endif
+        check(std::abs(cs_ratio - 1.5625) < km_ratio_tol && std::abs(pr_ratio - 2.0) < 1.0e-3 &&
+                  std::abs(msf_km_r - (1.0 / 1.2)) < km_ratio_tol && std::abs(msf_rth_r - 1.2) < 1.0e-3,
               "BUG-P2 (13.8): 2D Smagorinsky honors smag_cs, prandtl_t_horiz, and conformal map scale factor msf");
     }
 

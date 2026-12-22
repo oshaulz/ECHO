@@ -72,7 +72,7 @@ Diagnostics compute_diagnostics(const Grid& grid, const ReferenceState& ref,
         "diag.max_qc",
         make_policy_3d({0, ng, ng}, {nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int k, int j, int i, double& lmax) {
-            double v = static_cast<double>(qc(member, k, j, i));
+            double v = static_cast<double>(static_cast<float>(qc(member, k, j, i)));
             if (v > lmax) lmax = v;
         },
         Kokkos::Max<double>(diag.max_qc));
@@ -81,7 +81,7 @@ Diagnostics compute_diagnostics(const Grid& grid, const ReferenceState& ref,
         "diag.max_qr",
         make_policy_3d({0, ng, ng}, {nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int k, int j, int i, double& lmax) {
-            double v = static_cast<double>(qr(member, k, j, i));
+            double v = static_cast<double>(static_cast<float>(qr(member, k, j, i)));
             if (v > lmax) lmax = v;
         },
         Kokkos::Max<double>(diag.max_qr));
@@ -90,7 +90,7 @@ Diagnostics compute_diagnostics(const Grid& grid, const ReferenceState& ref,
         "diag.max_qi",
         make_policy_3d({0, ng, ng}, {nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int k, int j, int i, double& lmax) {
-            double v = static_cast<double>(qi(member, k, j, i));
+            double v = static_cast<double>(static_cast<float>(qi(member, k, j, i)));
             if (v > lmax) lmax = v;
         },
         Kokkos::Max<double>(diag.max_qi));
@@ -100,9 +100,9 @@ Diagnostics compute_diagnostics(const Grid& grid, const ReferenceState& ref,
         make_policy_3d({0, ng, ng}, {nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int k, int j, int i, double& lsum) {
             double qt = static_cast<double>(qv(member, k, j, i)) +
-                        static_cast<double>(qc(member, k, j, i)) +
-                        static_cast<double>(qr(member, k, j, i)) +
-                        static_cast<double>(qi(member, k, j, i));
+                        static_cast<double>(static_cast<float>(qc(member, k, j, i))) +
+                        static_cast<double>(static_cast<float>(qr(member, k, j, i))) +
+                        static_cast<double>(static_cast<float>(qi(member, k, j, i)));
             lsum += qt * static_cast<double>(rho_bar(k, j, i)) *
                     static_cast<double>(dz_s(k, j, i)) * dA;
         },
@@ -168,9 +168,9 @@ bool write_netcdf_snapshot(const std::string& path, const Grid& grid,
             for (int j = 0; j < ny; ++j) {
                 for (int i = 0; i < nx; ++i) {
                     size_t idx = (static_cast<size_t>(k) * ny + j) * nx + i;
-                    buf3[idx] = avg_w ? 0.5f * (hv(member, k, j + ng, i + ng) +
-                                                hv(member, k + 1, j + ng, i + ng))
-                                      : hv(member, k, j + ng, i + ng);
+                    buf3[idx] = avg_w ? 0.5f * (static_cast<float>(hv(member, k, j + ng, i + ng)) +
+                                                static_cast<float>(hv(member, k + 1, j + ng, i + ng)))
+                                      : static_cast<float>(hv(member, k, j + ng, i + ng));
                 }
             }
         }

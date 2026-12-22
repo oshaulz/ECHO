@@ -10,7 +10,8 @@ struct State4DP3Column {
     int e, j, i;
     bool accum_snow;
     View4D<Real> v_thp, v_pip, v_w;
-    View4D<Real> v_qv, v_qc, v_nc, v_qr, v_nr, v_qi, v_qir, v_bir, v_ni;
+    View4D<Real> v_qv;
+    View4D<StorageReal> v_qc, v_nc, v_qr, v_nr, v_qi, v_qir, v_bir, v_ni;
     View4D<StorageReal> v_qi2, v_qir2, v_bir2, v_ni2;
     View3D<Real> v_pr_rain, v_pr_ice, v_snow_swe;
     View4D<Real> v_t_soil, v_q_soil;
@@ -24,14 +25,14 @@ struct State4DP3Column {
     ECHO_INLINE Real  w_half(int k) const { return v_w(e, k, j, i); }
 
     ECHO_INLINE Real& qv(int k)  { return v_qv(e, k, j, i); }
-    ECHO_INLINE Real& qc(int k)  { return v_qc(e, k, j, i); }
-    ECHO_INLINE Real& nc(int k)  { return v_nc(e, k, j, i); }
-    ECHO_INLINE Real& qr(int k)  { return v_qr(e, k, j, i); }
-    ECHO_INLINE Real& nr(int k)  { return v_nr(e, k, j, i); }
-    ECHO_INLINE Real& qi(int k)  { return v_qi(e, k, j, i); }
-    ECHO_INLINE Real& qir(int k) { return v_qir(e, k, j, i); }
-    ECHO_INLINE Real& bir(int k) { return v_bir(e, k, j, i); }
-    ECHO_INLINE Real& ni(int k)  { return v_ni(e, k, j, i); }
+    ECHO_INLINE StorageReal& qc(int k)  { return v_qc(e, k, j, i); }
+    ECHO_INLINE StorageReal& nc(int k)  { return v_nc(e, k, j, i); }
+    ECHO_INLINE StorageReal& qr(int k)  { return v_qr(e, k, j, i); }
+    ECHO_INLINE StorageReal& nr(int k)  { return v_nr(e, k, j, i); }
+    ECHO_INLINE StorageReal& qi(int k)  { return v_qi(e, k, j, i); }
+    ECHO_INLINE StorageReal& qir(int k) { return v_qir(e, k, j, i); }
+    ECHO_INLINE StorageReal& bir(int k) { return v_bir(e, k, j, i); }
+    ECHO_INLINE StorageReal& ni(int k)  { return v_ni(e, k, j, i); }
 
     ECHO_INLINE Real get_qi2(int k)  const { return static_cast<Real>(v_qi2(e, k, j, i)); }
     ECHO_INLINE Real get_qir2(int k) const { return static_cast<Real>(v_qir2(e, k, j, i)); }
@@ -140,9 +141,9 @@ void step_p3(const Grid& grid, const ReferenceState& ref,
 
             int active = 0;
             for (int k = 0; k < nz; ++k) {
-                Real qc_k  = qc(e, k, j, i);
-                Real qr_k  = qr(e, k, j, i);
-                Real qi_k  = enable_ice ? qi(e, k, j, i) : Real(0.0);
+                Real qc_k  = static_cast<Real>(qc(e, k, j, i));
+                Real qr_k  = static_cast<Real>(qr(e, k, j, i));
+                Real qi_k  = enable_ice ? static_cast<Real>(qi(e, k, j, i)) : Real(0.0);
                 Real qi2_k = enable_2cat ? static_cast<Real>(qi2(e, k, j, i)) : Real(0.0);
                 if (qc_k > q_tiny || qr_k > q_tiny || qi_k > q_tiny || qi2_k > q_tiny) {
                     active = 1;
