@@ -10372,12 +10372,18 @@ void Gale3DDycore::rebuild_for_dt(double dt_new) {
 
     // Pre-estimate fixed static spectral bounds [lmin, lmax] once via Lanczos,
     // borrowing idle rhs_ and dphi_ (and fp16_local_modes_=true for lean init VRAM!)
+    // Perf #3: 22 Lanczos steps + steep-terrain relative padding prevents inflating Rockies kappa
+    // while keeping the exact 0.02 safety margin on flat/smooth grids!
     double lmin = gcfg_.cheb_lmin;
     double lmax = gcfg_.cheb_lmax;
-    helm_.estimate_preconditioned_spectrum(lmin, lmax, 18, fp16_local_modes_, rhs_, dphi_);
-    const double pad = std::max(0.02, 0.06 * (lmax - lmin));
-    helm_.cheb_lmin = std::max(0.05, lmin - pad);
-    helm_.cheb_lmax = lmax + pad;
+    helm_.estimate_preconditioned_spectrum(lmin, lmax, 22, fp16_local_modes_, rhs_, dphi_);
+    const double spread = std::max(0.0, lmax - lmin);
+    const double pad_lo = (spread > 0.25) ? std::max(0.010, std::min(0.025 * lmin, 0.035 * spread))
+                                          : std::max(0.02, 0.06 * spread);
+    const double pad_hi = (spread > 0.25) ? std::max(0.010, std::min(0.025 * lmax, 0.035 * spread))
+                                          : std::max(0.02, 0.06 * spread);
+    helm_.cheb_lmin = std::max(0.05, lmin - pad_lo);
+    helm_.cheb_lmax = lmax + pad_hi;
 
     // S35-P2: Precompute 1D flat-column (h1==h2==0) reference & Rayleigh LUTs (< 4 KB, L1-resident; 0 sin() on flat cols!)
     const int nz = grid_.cfg.nz;
@@ -12245,8 +12251,6 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
         const bool use_flat_lut_s2 = flat_lut_valid_;
         auto f2_zs   = flat_z_s_;
         auto f2_thvb = flat_thvb_;
-        auto f2_dzm  = flat_dzm_;
-        auto f2_thvm = flat_thvm_;
         auto f2_rw   = flat_rw_;
 
         // 2B. Perf #1 (FFSL-4 + FFSL-2): Fused Step 2B setup + Z1 sweep for staggered u* -> (rb, qb)
@@ -13024,11 +13028,11 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                 double dzm = 0.0, thvm = 0.0, rw = 0.0, dwk = 1.0;
                                 Real z0_r, z1_r;
                                 if (flat0) {
-                                    dzm  = static_cast<double>(f2_dzm(kk));
-                                    thvm = static_cast<double>(f2_thvm(kk));
-                                    rw   = static_cast<double>(f2_rw(kk));
                                     z0_r = static_cast<Real>(f2_zs(kk));
                                     z1_r = static_cast<Real>(f2_zs(kk + 1));
+                                    dzm  = static_cast<double>(z1_r) - static_cast<double>(z0_r);
+                                    thvm = 0.5 * (static_cast<double>(f2_thvb(kk)) + static_cast<double>(f2_thvb(kk + 1)));
+                                    rw   = static_cast<double>(f2_rw(kk));
                                 } else {
                                     compute_ray_dw_hoisted(h_zs, r_thvb, h1c, h2c, kk, adt, n2_floor, ray_z0, ray_depth, ray_amp,
                                                            dzm, thvm, rw, dwk);
@@ -13104,10 +13108,10 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                     double dzm = 0.0, thvm = 0.0, rw = 0.0, dwk = 1.0;
                                     Real z1_r;
                                     if (flat0_r) {
-                                        dzm  = static_cast<double>(f2_dzm(kn));
-                                        thvm = static_cast<double>(f2_thvm(kn));
-                                        rw   = static_cast<double>(f2_rw(kn));
                                         z1_r = static_cast<Real>(f2_zs(kn + 1));
+                                        dzm  = static_cast<double>(z1_r) - static_cast<double>(f2_zs(kn));
+                                        thvm = 0.5 * (static_cast<double>(f2_thvb(kn)) + static_cast<double>(f2_thvb(kn + 1)));
+                                        rw   = static_cast<double>(f2_rw(kn));
                                     } else {
                                         compute_ray_dw_hoisted(h_zs, r_thvb, h1c_r, h2c_r, kn, adt, n2_floor, ray_z0, ray_depth, ray_amp,
                                                                dzm, thvm, rw, dwk);
@@ -13201,10 +13205,10 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                         double dzm = 0.0, thvm = 0.0, rw = 0.0, dwk = 1.0;
                                         Real z1_r;
                                         if (flat0) {
-                                            dzm  = static_cast<double>(f2_dzm(k));
-                                            thvm = static_cast<double>(f2_thvm(k));
-                                            rw   = static_cast<double>(f2_rw(k));
                                             z1_r = static_cast<Real>(f2_zs(k + 1));
+                                            dzm  = static_cast<double>(z1_r) - static_cast<double>(f2_zs(k));
+                                            thvm = 0.5 * (static_cast<double>(f2_thvb(k)) + static_cast<double>(f2_thvb(k + 1)));
+                                            rw   = static_cast<double>(f2_rw(k));
                                         } else {
                                             compute_ray_dw_hoisted(h_zs, r_thvb, h1c, h2c, k, adt, n2_floor, ray_z0, ray_depth, ray_amp,
                                                                    dzm, thvm, rw, dwk);
@@ -13274,10 +13278,10 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                             double dzm = 0.0, thvm = 0.0, rw = 0.0, dwk = 1.0;
                             Real z1_r;
                             if (flat0) {
-                                dzm  = static_cast<double>(f2_dzm(k));
-                                thvm = static_cast<double>(f2_thvm(k));
-                                rw   = static_cast<double>(f2_rw(k));
                                 z1_r = static_cast<Real>(f2_zs(k + 1));
+                                dzm  = static_cast<double>(z1_r) - static_cast<double>(f2_zs(k));
+                                thvm = 0.5 * (static_cast<double>(f2_thvb(k)) + static_cast<double>(f2_thvb(k + 1)));
+                                rw   = static_cast<double>(f2_rw(k));
                             } else {
                                 compute_ray_dw_hoisted(h_zs, r_thvb, h1c, h2c, k, adt, n2_floor, ray_z0, ray_depth, ray_amp,
                                                        dzm, thvm, rw, dwk);

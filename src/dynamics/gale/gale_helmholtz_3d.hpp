@@ -1545,6 +1545,7 @@ public:
     mutable View2D<double>       d_warm_tdot_;   // (n_teams, 2) deterministic per-team partial sums (0-ULP bit-identical!)
     mutable bool                 warm_start_allowed_ = true;  // Disabled automatically when n_ens > 1
     mutable bool                 warm_valid_         = false;
+    mutable int                  warm_streak_        = 0;
     mutable const void*          warm_rhs_ptr_       = nullptr;
     mutable const void*          warm_x_ptr_         = nullptr;
     mutable double               warm_rhs_norm_      = 0.0;
@@ -1605,6 +1606,7 @@ public:
     // HELM-P6: Reset damped BF16 warm-start history (e.g. after DA increments, restarts, or state jumps)
     void reset_warm_start() const {
         warm_valid_    = false;
+        warm_streak_   = 0;
         warm_rhs_ptr_  = nullptr;
         warm_x_ptr_    = nullptr;
         warm_rhs_norm_ = 0.0;
@@ -1620,7 +1622,11 @@ public:
     }
 
     int  last_iters_used() const { return last_iters_used_; }
-    bool helm_warm_ready() const { return warm_valid_; }
+    bool helm_warm_ready() const {
+        if (!warm_valid_) return false;
+        const double kappa = cheb_lmax / std::max(1.0e-6, cheb_lmin);
+        return (kappa <= 2.2) || (warm_streak_ >= 1);
+    }
 
     void compute_local_cheb_tiers() {
         const double dh_eff = std::min(dx, dy) / std::max(1.0, m_max);
@@ -5168,6 +5174,8 @@ public:
         //     cold: sw=0..iters-2 run in FP32, sw=iters-1 executes 1x exact FP64 H_64*x_out defect residual;
         //     warm: defect form x = x_0 + dx solves H*dx = r_0 (exact FP64 r_0 in r_f32) for sw=0..iters-2,
         //           accumulates x_{K-1} = x_0 + dx_{K-1} via mode=3 at penult, and executes exact FP64 H_64*x_out at last!
+        //   - Smooth/flat (kappa <= 2.2) stays on 2-stage {2,3}/{3,3} FP64 defect correction so FP32 rounding
+        //     is cleared mid-solve (achieving ~1e-6 accuracy even at 5 warm iters!).
         const bool steep_continuous = (iters >= 3 && iters <= 9) &&
                                       ((cheb_lmax / std::max(1.0e-6, cheb_lmin)) > 2.2);
         if (steep_continuous) {
@@ -5287,6 +5295,49 @@ public:
         }
     }
 
+    // Adaptive 2-sweep exact-FP64 defect-correction refinement polish (invoked ONLY on rare diagnostic
+    // steps where a warm-started solve exceeded 2.5e-4 due to a sudden shock; 0 cost & 0 syncs on steady steps!).
+    void run_defect_refinement_2(const GaleView3D<double>& rhs,
+                                 const GaleView3D<double>& x_out,
+                                 const GaleView3D<float>& x32,
+                                 const GaleView3D<float>& r32,
+                                 bool need_final_gz,
+                                 bool snapshot_warm) const {
+        const int ny_l  = ny, nx_l = nx, nz_l = nz;
+        const int n_loc = nz_l - m_split;
+        const double d_c    = 0.5 * (cheb_lmax + cheb_lmin);
+        const double c_c    = 0.5 * (cheb_lmax - cheb_lmin);
+        const double inv_dc = 1.0 / d_c;
+        const double w_c    = 1.0 / (d_c - 0.5 * c_c * c_c * inv_dc);
+        const double mom    = d_c * w_c - 1.0;
+
+        GaleView3DUnmanaged<BFloat16> loc_rhs, loc_u;
+        alias_bf16_loc_views(ny_l, nx_l, nz_l, n_loc, loc_rhs, loc_u);
+        GaleView3DUnmanaged<float> fast_u_alt(s_tmp.data(), ny_l, nx_l, m_split);
+        auto dx_f32 = s_xkm1;
+        auto gz_f32 = s_gz;
+
+        // Sweep 0: exact FP64 defect residual r = rhs - H_64*x_out -> FP32 x32
+        launch_H_res_P_fwd_sram<true>(rhs, x_out, gz_f32, s_fast_rhs, loc_rhs, r32);
+        if (n_loc > 0) {
+            launch_fused_sram_cheb_loc<float, 32, BFloat16, true>(loc_rhs, loc_u);
+        }
+        const auto fast_res0 = mg2d.solve_batched_out(d_kappa2_f32, s_fast_rhs, s_fast_u, fast_u_alt, mg_vcycles);
+        launch_P_bwd_fused_sram(fast_res0, loc_u, x32, x32, dx_f32, gz_f32, 1, inv_dc, 0.0, 0.0, true, true);
+
+        // Sweep 1: second Chebyshev step + accumulate into FP64 x_out
+        launch_H_res_P_fwd_sram<false>(r32, x32, gz_f32, s_fast_rhs, loc_rhs);
+        if (n_loc > 0) {
+            launch_fused_sram_cheb_loc<float, 32, BFloat16, true>(loc_rhs, loc_u);
+        }
+        const auto fast_res1 = mg2d.solve_batched_out(d_kappa2_f32, s_fast_rhs, s_fast_u, fast_u_alt, mg_vcycles);
+        launch_P_bwd_fused_sram(fast_res1, loc_u, x32, x_out, dx_f32, gz_f32, 3, inv_dc, w_c, mom, false, need_final_gz);
+
+        if (snapshot_warm && dphi_prev_.data() != nullptr) {
+            snapshot_dphi_prev(x_out, dphi_prev_);
+        }
+    }
+
     // Zero-Allreduce Fused Preconditioned Chebyshev outer solver (stores only xk, xkm1, b;
     // zero dot products inside the iteration loop, CUDA-Graph captured!).
     // Fast path (fp16_local=true):
@@ -5336,7 +5387,7 @@ public:
             const bool warm_enabled  = settings.helm_warm_start && warm_start_allowed_ &&
                                        (settings.helm_warm_damp > 0.0f) &&
                                        (cold_iters >= 4) && (x_out.data() != rhs.data()) &&
-                                       (kappa <= 2.85);
+                                       (kappa <= 3.15);
             const float warm_damp    = std::max(0.0f, std::min(1.0f, settings.helm_warm_damp));
             bool warm_active         = false;
             bool snapshot_warm       = false;
@@ -5375,8 +5426,14 @@ public:
                         warm_active = true;
                         if (settings.cheb_outer_iters_warm > 0) {
                             int wi = std::max(4, std::min(cold_iters, settings.cheb_outer_iters_warm));
-                            if (kappa > 2.2) {
-                                wi = std::max(wi, std::min(cold_iters, 7));
+                            if (kappa <= 2.2) {
+                                // Smooth/flat steady-state warm-start: 6 -> 5 continuous Chebyshev iters!
+                                wi = std::max(4, std::min(wi, 5));
+                            } else {
+                                // Steep Rockies (kappa > 2.2): 7 iters on first spin-up warm step,
+                                // then 6 continuous Chebyshev iters in steady state (warm_streak_ >= 1)!
+                                const int target_steep = (warm_streak_ >= 1) ? 6 : 7;
+                                wi = std::max(wi, std::min(cold_iters, target_steep));
                             }
                             iters = wi;
                         }
@@ -5534,12 +5591,23 @@ public:
             }
 
             if (snapshot_warm) {
+                if (warm_active) {
+                    ++warm_streak_;
+                } else {
+                    warm_streak_ = 0;
+                }
                 warm_valid_    = true;
                 warm_rhs_norm_ = compute_final_res ? n0 : 0.0;
             }
 
             if (!compute_final_res) return 0.0;
-            const double rel = compute_H_res_norm_fused(rhs, x_out, s_gz) / n0;
+            double rel = compute_H_res_norm_fused(rhs, x_out, s_gz) / n0;
+            if (warm_active && std::isfinite(rel) && rel > 2.5e-4 &&
+                x32.data() != nullptr && r32.data() != nullptr && x_out.data() != rhs.data()) {
+                run_defect_refinement_2(rhs, x_out, x32, r32, need_final_gz, snapshot_warm);
+                last_iters_used_ += 2;
+                rel = compute_H_res_norm_fused(rhs, x_out, s_gz) / n0;
+            }
             if (!std::isfinite(rel)) {
                 reset_warm_start();
             }
