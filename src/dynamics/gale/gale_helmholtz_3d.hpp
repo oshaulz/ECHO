@@ -94,10 +94,10 @@ struct Multigrid2DLevel {
     GaleView2D<float> m2_xf;
     GaleView2D<float> m2_yf;
 
-    // Pre-allocated device-resident batched workspaces (ny, nx, n_fast) for coarse levels (lev >= 1)
-    mutable GaleView3D<float> rhs_lvl;
-    mutable GaleView3D<float> u_lvl;
-    mutable GaleView3D<float> u_out_lvl;  // Non-aliasing output for SRAM-fused prolong+post (lev >= 1 only when >8192)
+    // Pre-allocated device-resident batched workspaces (ny, nx, n_fast) for coarse levels (lev >= 1, BF16 HELM-P5)
+    mutable GaleView3D<BFloat16> rhs_lvl;
+    mutable GaleView3D<BFloat16> u_lvl;
+    mutable GaleView3D<BFloat16> u_out_lvl;  // Non-aliasing output for SRAM-fused prolong+post (lev >= 1 only when >8192)
 };
 
 struct Multigrid2DSolver {
@@ -209,10 +209,10 @@ struct Multigrid2DSolver {
             Kokkos::deep_copy(dl.m2_yf, hm_y);
 
             if (lev > 0) {
-                dl.rhs_lvl = GaleView3D<float>("gale3d.mg_rhs", hl.ny, hl.nx, n_fast);
-                dl.u_lvl   = GaleView3D<float>("gale3d.mg_u", hl.ny, hl.nx, n_fast);
+                dl.rhs_lvl = GaleView3D<BFloat16>("gale3d.mg_rhs", hl.ny, hl.nx, n_fast);
+                dl.u_lvl   = GaleView3D<BFloat16>("gale3d.mg_u", hl.ny, hl.nx, n_fast);
                 if (hl.ny * hl.nx > 8192 && lev + 1 < h_levels.size()) {
-                    dl.u_out_lvl = GaleView3D<float>("gale3d.mg_u_out", hl.ny, hl.nx, n_fast);
+                    dl.u_out_lvl = GaleView3D<BFloat16>("gale3d.mg_u_out", hl.ny, hl.nx, n_fast);
                 }
             }
         }
@@ -222,8 +222,9 @@ struct Multigrid2DSolver {
     // (reverse_order = false => R->B; reverse_order = true => B->R for strict SPD symmetry!)
     // When zero_init_first = true (and !reverse_order), Sweep 0 Red initializes u directly from rhs/diag
     // without touching u neighbors (eliminates Kokkos::deep_copy(u, 0.0f) completely!).
+    template <typename ValT>
     void smooth_rbgs_batched(int lev, const View1D<float>& d_kappa2,
-                             const GaleView3DUnmanaged<float>& rhs, const GaleView3DUnmanaged<float>& u,
+                             const GaleView3DUnmanaged<ValT>& rhs, const GaleView3DUnmanaged<ValT>& u,
                              int n_sweeps, bool reverse_order,
                              bool zero_init_first = false) const {
         const auto& L = levels[static_cast<size_t>(lev)];
@@ -261,7 +262,7 @@ struct Multigrid2DSolver {
                                 const float wn = (per_y || j < ny - 1) ? (m2_yf(j, i)  * inv_dy2) : 0.0f;
                                 const float ws = (per_y || j > 0)      ? (m2_yf(jm, i) * inv_dy2) : 0.0f;
 
-                                u(j, i, m) = rhs(j, i, m) / (d_kappa2(m) + we + ww + wn + ws);
+                                u(j, i, m) = static_cast<ValT>(static_cast<float>(rhs(j, i, m)) / (d_kappa2(m) + we + ww + wn + ws));
                             });
                     } else {
                         Kokkos::parallel_for(
@@ -280,20 +281,20 @@ struct Multigrid2DSolver {
                                 const float wn = (per_y || j < ny - 1) ? (m2_yf(j, i)  * inv_dy2) : 0.0f;
                                 const float ws = (per_y || j > 0)      ? (m2_yf(jm, i) * inv_dy2) : 0.0f;
 
-                                float sum = rhs(j, i, m);
-                                if (we > 0.0f) sum += we * u(j, ip, m);
-                                if (ww > 0.0f) sum += ww * u(j, im, m);
-                                if (wn > 0.0f) sum += wn * u(jp, i, m);
-                                if (ws > 0.0f) sum += ws * u(jm, i, m);
+                                float sum = static_cast<float>(rhs(j, i, m));
+                                if (we > 0.0f) sum += we * static_cast<float>(u(j, ip, m));
+                                if (ww > 0.0f) sum += ww * static_cast<float>(u(j, im, m));
+                                if (wn > 0.0f) sum += wn * static_cast<float>(u(jp, i, m));
+                                if (ws > 0.0f) sum += ws * static_cast<float>(u(jm, i, m));
 
-                                u(j, i, m) = sum / (d_kappa2(m) + we + ww + wn + ws);
+                                u(j, i, m) = static_cast<ValT>(sum / (d_kappa2(m) + we + ww + wn + ws));
                             });
                     }
                 }
             }
         } else {
             if (zero_init_first) {
-                Kokkos::deep_copy(u, 0.0f);
+                Kokkos::deep_copy(u, ValT(0.0f));
             }
             // General conflict-free 3x3 coloring for odd periodic dimensions
             for (int sw = 0; sw < n_sweeps; ++sw) {
@@ -316,13 +317,13 @@ struct Multigrid2DSolver {
                             const float wn = (per_y || j < ny - 1) ? (m2_yf(j, i)  * inv_dy2) : 0.0f;
                             const float ws = (per_y || j > 0)      ? (m2_yf(jm, i) * inv_dy2) : 0.0f;
 
-                            float sum = rhs(j, i, m);
-                            if (we > 0.0f) sum += we * u(j, ip, m);
-                            if (ww > 0.0f) sum += ww * u(j, im, m);
-                            if (wn > 0.0f) sum += wn * u(jp, i, m);
-                            if (ws > 0.0f) sum += ws * u(jm, i, m);
+                            float sum = static_cast<float>(rhs(j, i, m));
+                            if (we > 0.0f) sum += we * static_cast<float>(u(j, ip, m));
+                            if (ww > 0.0f) sum += ww * static_cast<float>(u(j, im, m));
+                            if (wn > 0.0f) sum += wn * static_cast<float>(u(jp, i, m));
+                            if (ws > 0.0f) sum += ws * static_cast<float>(u(jm, i, m));
 
-                            u(j, i, m) = sum / (d_kappa2(m) + we + ww + wn + ws);
+                            u(j, i, m) = static_cast<ValT>(sum / (d_kappa2(m) + we + ww + wn + ws));
                         });
                 }
             }
@@ -333,9 +334,10 @@ struct Multigrid2DSolver {
     // r_c = (1/4) * P^T * r_f (100% gather-only, zero atomics, zero res_lvl VRAM!).
     // Because coarsening only runs when fnx and fny are even, R->B pre-smoothing leaves
     // EVERY Black cell ((jf + if_) & 1 == 1) with EXACT ZERO residual -> exact 2x skip!
+    template <typename FineT, typename CoarseT>
     void restrict_residual_batched(int lev_fine, const View1D<float>& d_kappa2,
-                                   const GaleView3DUnmanaged<float>& rhs_f, const GaleView3DUnmanaged<float>& u_f,
-                                   const GaleView3DUnmanaged<float>& rhs_c) const {
+                                   const GaleView3DUnmanaged<FineT>& rhs_f, const GaleView3DUnmanaged<FineT>& u_f,
+                                   const GaleView3DUnmanaged<CoarseT>& rhs_c) const {
         const auto& F = levels[static_cast<size_t>(lev_fine)];
         const auto& C = levels[static_cast<size_t>(lev_fine + 1)];
         const int nf = n_fast;
@@ -401,27 +403,28 @@ struct Multigrid2DSolver {
                         const int im = (if_ == 0) ? (fnx - 1) : (if_ - 1);
                         const int ip = (if_ == fnx - 1) ? 0 : (if_ + 1);
 
-                        const float uc = u_f(jf, if_, m);
+                        const float uc = static_cast<float>(u_f(jf, if_, m));
                         const float we = (per_x || if_ < fnx - 1) ? (m2_xf(jf, if_) * inv_dx2) : 0.0f;
                         const float ww = (per_x || if_ > 0)       ? (m2_xf(jf, im)  * inv_dx2) : 0.0f;
                         const float wn = (per_y || jf < fny - 1)  ? (m2_yf(jf, if_) * inv_dy2) : 0.0f;
                         const float ws = (per_y || jf > 0)        ? (m2_yf(jm, if_) * inv_dy2) : 0.0f;
 
                         float au = (k2 + we + ww + wn + ws) * uc;
-                        if (we > 0.0f) au -= we * u_f(jf, ip, m);
-                        if (ww > 0.0f) au -= ww * u_f(jf, im, m);
-                        if (wn > 0.0f) au -= wn * u_f(jp, if_, m);
-                        if (ws > 0.0f) au -= ws * u_f(jm, if_, m);
+                        if (we > 0.0f) au -= we * static_cast<float>(u_f(jf, ip, m));
+                        if (ww > 0.0f) au -= ww * static_cast<float>(u_f(jf, im, m));
+                        if (wn > 0.0f) au -= wn * static_cast<float>(u_f(jp, if_, m));
+                        if (ws > 0.0f) au -= ws * static_cast<float>(u_f(jm, if_, m));
 
-                        acc += (wy * wx) * (rhs_f(jf, if_, m) - au);
+                        acc += (wy * wx) * (static_cast<float>(rhs_f(jf, if_, m)) - au);
                     }
                 }
-                rhs_c(jc, ic, m) = 0.25f * acc;
+                rhs_c(jc, ic, m) = static_cast<CoarseT>(0.25f * acc);
             });
     }
 
     // Batched device cell-centered bilinear prolongation u_f += P * u_c (100% gather-only!)
-    void prolong_add_batched(int lev_fine, const GaleView3DUnmanaged<float>& u_c, const GaleView3DUnmanaged<float>& u_f) const {
+    template <typename FineT, typename CoarseT>
+    void prolong_add_batched(int lev_fine, const GaleView3DUnmanaged<CoarseT>& u_c, const GaleView3DUnmanaged<FineT>& u_f) const {
         const auto& F = levels[static_cast<size_t>(lev_fine)];
         const auto& C = levels[static_cast<size_t>(lev_fine + 1)];
         const int nf = n_fast;
@@ -444,18 +447,18 @@ struct Multigrid2DSolver {
                 const int in = mg2d_idx_c(ic + (di == 0 ? -1 : 1), cnx, per_x);
 
                 const float val =
-                    (9.0f / 16.0f) * u_c(jc, ic, m) +
-                    (3.0f / 16.0f) * u_c(jc, in, m) +
-                    (3.0f / 16.0f) * u_c(jn, ic, m) +
-                    (1.0f / 16.0f) * u_c(jn, in, m);
-                u_f(jf, if_, m) += val;
+                    (9.0f / 16.0f) * static_cast<float>(u_c(jc, ic, m)) +
+                    (3.0f / 16.0f) * static_cast<float>(u_c(jc, in, m)) +
+                    (3.0f / 16.0f) * static_cast<float>(u_c(jn, ic, m)) +
+                    (1.0f / 16.0f) * static_cast<float>(u_c(jn, in, m));
+                u_f(jf, if_, m) = static_cast<FineT>(static_cast<float>(u_f(jf, if_, m)) + val);
             });
     }
 
     // Team-level device helpers for single-kernel fused V-cycles on small/coarse levels (ny*nx <= 2048)
-    template <typename TeamMember>
+    template <typename TeamMember, typename ValT>
     ECHO_INLINE static void team_zero_2d(const TeamMember& team, int m, int nx, int ny,
-                                         const GaleView3DUnmanaged<float>& u) {
+                                         const GaleView3DUnmanaged<ValT>& u) {
         const int n_xy = ny * nx;
         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_xy), [&](int p) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
@@ -465,17 +468,17 @@ struct Multigrid2DSolver {
             const int j = p / nx;
             const int i = p % nx;
 #endif
-            u(j, i, m) = 0.0f;
+            u(j, i, m) = ValT(0.0f);
         });
         team.team_barrier();
     }
 
-    template <typename TeamMember>
+    template <typename TeamMember, typename ValT>
     ECHO_INLINE static void team_rbgs_2d(const TeamMember& team, int m, int nx, int ny,
                                          float inv_dx2, float inv_dy2,
                                          bool per_x, bool per_y, float k2,
                                          const GaleView2D<float>& m2_xf, const GaleView2D<float>& m2_yf,
-                                         const GaleView3DUnmanaged<float>& rhs, const GaleView3DUnmanaged<float>& u,
+                                         const GaleView3DUnmanaged<ValT>& rhs, const GaleView3DUnmanaged<ValT>& u,
                                          int n_sweeps, bool reverse_order,
                                          bool zero_init_first = false) {
         const bool odd_per_x = per_x && ((nx & 1) != 0);
@@ -502,16 +505,16 @@ struct Multigrid2DSolver {
                         const float wn = (per_y || j < ny - 1) ? (m2_yf(j, i)  * inv_dy2) : 0.0f;
                         const float ws = (per_y || j > 0)      ? (m2_yf(jm, i) * inv_dy2) : 0.0f;
 
-                        float sum = rhs(j, i, m);
+                        float sum = static_cast<float>(rhs(j, i, m));
                         if (!skip_u) {
                             const int ip = (i == nx - 1) ? 0 : (i + 1);
                             const int jp = (j == ny - 1) ? 0 : (j + 1);
-                            if (we > 0.0f) sum += we * u(j, ip, m);
-                            if (ww > 0.0f) sum += ww * u(j, im, m);
-                            if (wn > 0.0f) sum += wn * u(jp, i, m);
-                            if (ws > 0.0f) sum += ws * u(jm, i, m);
+                            if (we > 0.0f) sum += we * static_cast<float>(u(j, ip, m));
+                            if (ww > 0.0f) sum += ww * static_cast<float>(u(j, im, m));
+                            if (wn > 0.0f) sum += wn * static_cast<float>(u(jp, i, m));
+                            if (ws > 0.0f) sum += ws * static_cast<float>(u(jm, i, m));
                         }
-                        u(j, i, m) = sum / (k2 + we + ww + wn + ws);
+                        u(j, i, m) = static_cast<ValT>(sum / (k2 + we + ww + wn + ws));
                     });
                     team.team_barrier();
                 }
@@ -541,13 +544,13 @@ struct Multigrid2DSolver {
                         const float wn = (per_y || j < ny - 1) ? (m2_yf(j, i)  * inv_dy2) : 0.0f;
                         const float ws = (per_y || j > 0)      ? (m2_yf(jm, i) * inv_dy2) : 0.0f;
 
-                        float sum = rhs(j, i, m);
-                        if (we > 0.0f) sum += we * u(j, ip, m);
-                        if (ww > 0.0f) sum += ww * u(j, im, m);
-                        if (wn > 0.0f) sum += wn * u(jp, i, m);
-                        if (ws > 0.0f) sum += ws * u(jm, i, m);
+                        float sum = static_cast<float>(rhs(j, i, m));
+                        if (we > 0.0f) sum += we * static_cast<float>(u(j, ip, m));
+                        if (ww > 0.0f) sum += ww * static_cast<float>(u(j, im, m));
+                        if (wn > 0.0f) sum += wn * static_cast<float>(u(jp, i, m));
+                        if (ws > 0.0f) sum += ws * static_cast<float>(u(jm, i, m));
 
-                        u(j, i, m) = sum / (k2 + we + ww + wn + ws);
+                        u(j, i, m) = static_cast<ValT>(sum / (k2 + we + ww + wn + ws));
                     });
                     team.team_barrier();
                 }
@@ -555,14 +558,14 @@ struct Multigrid2DSolver {
         }
     }
 
-    template <typename TeamMember>
+    template <typename TeamMember, typename FineT, typename CoarseT>
     ECHO_INLINE static void team_restrict_res_2d(const TeamMember& team, int m,
                                                  int fnx, int fny, int cnx, int cny,
                                                  float inv_dx2, float inv_dy2,
                                                  bool per_x, bool per_y, float k2,
                                                  const GaleView2D<float>& m2_xf, const GaleView2D<float>& m2_yf,
-                                                 const GaleView3DUnmanaged<float>& rhs_f, const GaleView3DUnmanaged<float>& u_f,
-                                                 const GaleView3DUnmanaged<float>& rhs_c) {
+                                                 const GaleView3DUnmanaged<FineT>& rhs_f, const GaleView3DUnmanaged<FineT>& u_f,
+                                                 const GaleView3DUnmanaged<CoarseT>& rhs_c) {
         const int nc_xy = cny * cnx;
         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nc_xy), [&](int p) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
@@ -614,31 +617,31 @@ struct Multigrid2DSolver {
                     const int im = (if_ == 0) ? (fnx - 1) : (if_ - 1);
                     const int ip = (if_ == fnx - 1) ? 0 : (if_ + 1);
 
-                    const float uc = u_f(jf, if_, m);
+                    const float uc = static_cast<float>(u_f(jf, if_, m));
                     const float we = (per_x || if_ < fnx - 1) ? (m2_xf(jf, if_) * inv_dx2) : 0.0f;
                     const float ww = (per_x || if_ > 0)       ? (m2_xf(jf, im)  * inv_dx2) : 0.0f;
                     const float wn = (per_y || jf < fny - 1)  ? (m2_yf(jf, if_) * inv_dy2) : 0.0f;
                     const float ws = (per_y || jf > 0)        ? (m2_yf(jm, if_) * inv_dy2) : 0.0f;
 
                     float au = (k2 + we + ww + wn + ws) * uc;
-                    if (we > 0.0f) au -= we * u_f(jf, ip, m);
-                    if (ww > 0.0f) au -= ww * u_f(jf, im, m);
-                    if (wn > 0.0f) au -= wn * u_f(jp, if_, m);
-                    if (ws > 0.0f) au -= ws * u_f(jm, if_, m);
+                    if (we > 0.0f) au -= we * static_cast<float>(u_f(jf, ip, m));
+                    if (ww > 0.0f) au -= ww * static_cast<float>(u_f(jf, im, m));
+                    if (wn > 0.0f) au -= wn * static_cast<float>(u_f(jp, if_, m));
+                    if (ws > 0.0f) au -= ws * static_cast<float>(u_f(jm, if_, m));
 
-                    acc += (wy * wx) * (rhs_f(jf, if_, m) - au);
+                    acc += (wy * wx) * (static_cast<float>(rhs_f(jf, if_, m)) - au);
                 }
             }
-            rhs_c(jc, ic, m) = 0.25f * acc;
+            rhs_c(jc, ic, m) = static_cast<CoarseT>(0.25f * acc);
         });
         team.team_barrier();
     }
 
-    template <typename TeamMember>
+    template <typename TeamMember, typename FineT, typename CoarseT>
     ECHO_INLINE static void team_prolong_add_2d(const TeamMember& team, int m,
                                                 int fnx, int fny, int cnx, int cny,
                                                 bool per_x, bool per_y,
-                                                const GaleView3DUnmanaged<float>& u_c, const GaleView3DUnmanaged<float>& u_f) {
+                                                const GaleView3DUnmanaged<CoarseT>& u_c, const GaleView3DUnmanaged<FineT>& u_f) {
         const int nf_xy = fny * fnx;
         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nf_xy), [&](int p) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
@@ -655,18 +658,20 @@ struct Multigrid2DSolver {
             const int jn  = mg2d_idx_c(jc + (dj == 0 ? -1 : 1), cny, per_y);
             const int in  = mg2d_idx_c(ic + (di == 0 ? -1 : 1), cnx, per_x);
 
-            u_f(jf, if_, m) += (9.0f / 16.0f) * u_c(jc, ic, m) +
-                               (3.0f / 16.0f) * u_c(jc, in, m) +
-                               (3.0f / 16.0f) * u_c(jn, ic, m) +
-                               (1.0f / 16.0f) * u_c(jn, in, m);
+            const float pval = (9.0f / 16.0f) * static_cast<float>(u_c(jc, ic, m)) +
+                               (3.0f / 16.0f) * static_cast<float>(u_c(jc, in, m)) +
+                               (3.0f / 16.0f) * static_cast<float>(u_c(jn, ic, m)) +
+                               (1.0f / 16.0f) * static_cast<float>(u_c(jn, in, m));
+            u_f(jf, if_, m) = static_cast<FineT>(static_cast<float>(u_f(jf, if_, m)) + pval);
         });
         team.team_barrier();
     }
 
     // Fused single-kernel TeamPolicy V-cycle for small/coarse sub-hierarchies (ny*nx <= 2048, <= 4 levels).
     // Executes all levels and all n_vcycles in ONE kernel launch (1 GPU block / 1 CPU thread per mode!).
+    template <typename TopT>
     void solve_subhierarchy_fused(int lev_start, const View1D<float>& d_kappa2,
-                                  const GaleView3DUnmanaged<float>& rhs_top, const GaleView3DUnmanaged<float>& u_top,
+                                  const GaleView3DUnmanaged<TopT>& rhs_top, const GaleView3DUnmanaged<TopT>& u_top,
                                   int n_vcycles, bool zero_top) const {
         const int n_lev = static_cast<int>(levels.size());
         const int n_sub = n_lev - lev_start;  // in [1, 4]
@@ -694,13 +699,13 @@ struct Multigrid2DSolver {
         auto m2x2 = L2.m2_xf, m2y2 = L2.m2_yf;
         auto m2x3 = L3.m2_xf, m2y3 = L3.m2_yf;
 
-        GaleView3DUnmanaged<float> r0 = rhs_top, u0 = u_top;
-        GaleView3DUnmanaged<float> r1 = (n_sub > 1) ? GaleView3DUnmanaged<float>(L1.rhs_lvl) : rhs_top;
-        GaleView3DUnmanaged<float> u1 = (n_sub > 1) ? GaleView3DUnmanaged<float>(L1.u_lvl)   : u_top;
-        GaleView3DUnmanaged<float> r2 = (n_sub > 2) ? GaleView3DUnmanaged<float>(L2.rhs_lvl) : rhs_top;
-        GaleView3DUnmanaged<float> u2 = (n_sub > 2) ? GaleView3DUnmanaged<float>(L2.u_lvl)   : u_top;
-        GaleView3DUnmanaged<float> r3 = (n_sub > 3) ? GaleView3DUnmanaged<float>(L3.rhs_lvl) : rhs_top;
-        GaleView3DUnmanaged<float> u3 = (n_sub > 3) ? GaleView3DUnmanaged<float>(L3.u_lvl)   : u_top;
+        GaleView3DUnmanaged<TopT>     r0 = rhs_top, u0 = u_top;
+        GaleView3DUnmanaged<BFloat16> r1 = (n_sub > 1) ? GaleView3DUnmanaged<BFloat16>(L1.rhs_lvl) : GaleView3DUnmanaged<BFloat16>();
+        GaleView3DUnmanaged<BFloat16> u1 = (n_sub > 1) ? GaleView3DUnmanaged<BFloat16>(L1.u_lvl)   : GaleView3DUnmanaged<BFloat16>();
+        GaleView3DUnmanaged<BFloat16> r2 = (n_sub > 2) ? GaleView3DUnmanaged<BFloat16>(L2.rhs_lvl) : GaleView3DUnmanaged<BFloat16>();
+        GaleView3DUnmanaged<BFloat16> u2 = (n_sub > 2) ? GaleView3DUnmanaged<BFloat16>(L2.u_lvl)   : GaleView3DUnmanaged<BFloat16>();
+        GaleView3DUnmanaged<BFloat16> r3 = (n_sub > 3) ? GaleView3DUnmanaged<BFloat16>(L3.rhs_lvl) : GaleView3DUnmanaged<BFloat16>();
+        GaleView3DUnmanaged<BFloat16> u3 = (n_sub > 3) ? GaleView3DUnmanaged<BFloat16>(L3.u_lvl)   : GaleView3DUnmanaged<BFloat16>();
 
         using TeamPolicy = Kokkos::TeamPolicy<ExecSpace>;
         using TeamMember = typename TeamPolicy::member_type;
@@ -791,11 +796,11 @@ struct Multigrid2DSolver {
     // Templated SRAM-fused Pre-Smooth (zero-init R->B [NSmooth=1] or R->B->R->B [NSmooth=2]) +
     // Exact Red-Cell Residual + Full-Weighting Restriction over mode slice [m_start, m_start + m_count).
     // Supports rectangular TileY x TileX (e.g. 64x32 for V(1,1) lev 0 -> 1.30x halo amp, <= 43.5 KB SMEM).
-    template <int TileY, int TileX, int NSmooth>
+    template <int TileY, int TileX, int NSmooth, typename FineT, typename CoarseT>
     void fused_pre_rbgs_restrict_batched(int lev_fine, const View1D<float>& d_kappa2,
-                                         const GaleView3DUnmanaged<float>& rhs_f,
-                                         const GaleView3DUnmanaged<float>& u_f,
-                                         const GaleView3DUnmanaged<float>& rhs_c,
+                                         const GaleView3DUnmanaged<FineT>& rhs_f,
+                                         const GaleView3DUnmanaged<FineT>& u_f,
+                                         const GaleView3DUnmanaged<CoarseT>& rhs_c,
                                          int m_start, int m_count) const {
         if (m_count <= 0) return;
         const auto& F = levels[static_cast<size_t>(lev_fine)];
@@ -870,7 +875,7 @@ struct Multigrid2DSolver {
                     if (in_x && in_y) {
                         const int gi = per_x ? mg2d_wrap_per(gi_raw, fnx) : gi_raw;
                         const int gj = per_y ? mg2d_wrap_per(gj_raw, fny) : gj_raw;
-                        rhs_s(lx, ly) = rhs_f(gj, gi, m);
+                        rhs_s(lx, ly) = static_cast<float>(rhs_f(gj, gi, m));
                     } else {
                         rhs_s(lx, ly) = 0.0f;
                     }
@@ -945,7 +950,7 @@ struct Multigrid2DSolver {
                     const int gj = j0 + ly;
                     const int gi = i0 + lx;
                     if (gj < fny && gi < fnx) {
-                        u_f(gj, gi, m) = u_s(lx + H, ly + H);
+                        u_f(gj, gi, m) = static_cast<FineT>(u_s(lx + H, ly + H));
                     }
                 });
 
@@ -1024,19 +1029,19 @@ struct Multigrid2DSolver {
                             acc += (wy * wx) * rhs_s(lx, ly);
                         }
                     }
-                    rhs_c(jc, ic, m) = 0.25f * acc;
+                    rhs_c(jc, ic, m) = static_cast<CoarseT>(0.25f * acc);
                 });
             });
     }
 
     // Templated SRAM-fused Bilinear Prolongation + Post-Smooth (B->R [NSmooth=1] or B->R->B->R [NSmooth=2])
     // Writes strictly to non-aliasing u_f_out with exact SPD symmetry matching fused_pre_rbgs_restrict_batched!
-    template <int TileY, int TileX, int NSmooth>
+    template <int TileY, int TileX, int NSmooth, typename FineT, typename CoarseT>
     void fused_prolong_post_rbgs_batched(int lev_fine, const View1D<float>& d_kappa2,
-                                         const GaleView3DUnmanaged<float>& u_c,
-                                         const GaleView3DUnmanaged<float>& rhs_f,
-                                         const GaleView3DUnmanaged<float>& u_f_in,
-                                         const GaleView3DUnmanaged<float>& u_f_out,
+                                         const GaleView3DUnmanaged<CoarseT>& u_c,
+                                         const GaleView3DUnmanaged<FineT>& rhs_f,
+                                         const GaleView3DUnmanaged<FineT>& u_f_in,
+                                         const GaleView3DUnmanaged<FineT>& u_f_out,
                                          int m_start, int m_count) const {
         if (m_count <= 0) return;
         const auto& F = levels[static_cast<size_t>(lev_fine)];
@@ -1111,7 +1116,7 @@ struct Multigrid2DSolver {
                     if (in_x && in_y) {
                         const int gi = per_x ? mg2d_wrap_per(gi_raw, fnx) : gi_raw;
                         const int gj = per_y ? mg2d_wrap_per(gj_raw, fny) : gj_raw;
-                        rhs_s(lx, ly) = rhs_f(gj, gi, m);
+                        rhs_s(lx, ly) = static_cast<float>(rhs_f(gj, gi, m));
                         const int jc  = gj >> 1;
                         const int dj  = gj & 1;
                         const int ic  = gi >> 1;
@@ -1119,11 +1124,11 @@ struct Multigrid2DSolver {
                         const int jn  = mg2d_idx_c(jc + (dj == 0 ? -1 : 1), cny, per_y);
                         const int in  = mg2d_idx_c(ic + (di == 0 ? -1 : 1), cnx, per_x);
                         const float pval =
-                            (9.0f / 16.0f) * u_c(jc, ic, m) +
-                            (3.0f / 16.0f) * u_c(jc, in, m) +
-                            (3.0f / 16.0f) * u_c(jn, ic, m) +
-                            (1.0f / 16.0f) * u_c(jn, in, m);
-                        u_s(lx, ly) = u_f_in(gj, gi, m) + pval;
+                            (9.0f / 16.0f) * static_cast<float>(u_c(jc, ic, m)) +
+                            (3.0f / 16.0f) * static_cast<float>(u_c(jc, in, m)) +
+                            (3.0f / 16.0f) * static_cast<float>(u_c(jn, ic, m)) +
+                            (1.0f / 16.0f) * static_cast<float>(u_c(jn, in, m));
+                        u_s(lx, ly) = static_cast<float>(u_f_in(gj, gi, m)) + pval;
                     } else {
                         rhs_s(lx, ly) = 0.0f;
                         u_s(lx, ly)   = 0.0f;
@@ -1183,27 +1188,31 @@ struct Multigrid2DSolver {
                     const int gj = j0 + ly;
                     const int gi = i0 + lx;
                     if (gj < fny && gi < fnx) {
-                        u_f_out(gj, gi, m) = u_s(lx + H, ly + H);
+                        u_f_out(gj, gi, m) = static_cast<FineT>(u_s(lx + H, ly + H));
                     }
                 });
             });
     }
 
     // Returns the view holding the exact V-cycle output (u_out_opt when SRAM-fused, u_in otherwise).
-    GaleView3DUnmanaged<float> vcycle_batched(int lev, const View1D<float>& d_kappa2,
-                                              const GaleView3DUnmanaged<float>& rhs,
-                                              const GaleView3DUnmanaged<float>& u_in,
-                                              const GaleView3DUnmanaged<float>& u_out_opt,
-                                              bool zero_init = false) const {
+    template <typename LevelT>
+    GaleView3DUnmanaged<LevelT> vcycle_batched(int lev, const View1D<float>& d_kappa2,
+                                               const GaleView3DUnmanaged<LevelT>& rhs,
+                                               const GaleView3DUnmanaged<LevelT>& u_in,
+                                               const GaleView3DUnmanaged<LevelT>& u_out_opt,
+                                               bool zero_init = false) const {
         const int n_lev = static_cast<int>(levels.size());
         const auto& L = levels[static_cast<size_t>(lev)];
         const int fuse_thresh = (lev > 0) ? 8192 : 2048;
         if (lev == n_lev - 1 || (L.ny * L.nx <= fuse_thresh && (n_lev - lev) <= 4)) {
-            solve_subhierarchy_fused(lev, d_kappa2, rhs, u_in, 1, zero_init);
+            solve_subhierarchy_fused<LevelT>(lev, d_kappa2, rhs, u_in, 1, zero_init);
             return u_in;
         }
 
         const auto& C = levels[static_cast<size_t>(lev + 1)];
+        const GaleView3DUnmanaged<BFloat16> c_rhs(C.rhs_lvl);
+        const GaleView3DUnmanaged<BFloat16> c_u(C.u_lvl);
+        const GaleView3DUnmanaged<BFloat16> c_u_out(C.u_out_lvl);
 
         // Strictly SPD, race-free SRAM-fused hybrid V(2,2) [m < 4] + V(1,1) [m >= 4] fast path
         // with rectangular 64x32 level-0 tiles for V(1,1) (cuts halo amp 1.72x -> 1.30x & halves RBGS!)
@@ -1214,42 +1223,42 @@ struct Multigrid2DSolver {
             const int m_v1 = n_fast - m_v2;
             const bool use_rect64 = (lev == 0) && (L.ny >= 64);
 
-            fused_pre_rbgs_restrict_batched<32, 32, 2>(lev, d_kappa2, rhs, u_in, C.rhs_lvl, 0, m_v2);
+            fused_pre_rbgs_restrict_batched<32, 32, 2, LevelT, BFloat16>(lev, d_kappa2, rhs, u_in, c_rhs, 0, m_v2);
             if (m_v1 > 0) {
                 if (use_rect64) {
-                    fused_pre_rbgs_restrict_batched<64, 32, 1>(lev, d_kappa2, rhs, u_in, C.rhs_lvl, m_v2, m_v1);
+                    fused_pre_rbgs_restrict_batched<64, 32, 1, LevelT, BFloat16>(lev, d_kappa2, rhs, u_in, c_rhs, m_v2, m_v1);
                 } else {
-                    fused_pre_rbgs_restrict_batched<32, 32, 1>(lev, d_kappa2, rhs, u_in, C.rhs_lvl, m_v2, m_v1);
+                    fused_pre_rbgs_restrict_batched<32, 32, 1, LevelT, BFloat16>(lev, d_kappa2, rhs, u_in, c_rhs, m_v2, m_v1);
                 }
             }
 
-            const auto u_c_res = vcycle_batched(lev + 1, d_kappa2, C.rhs_lvl, C.u_lvl, C.u_out_lvl, true);
+            const auto u_c_res = vcycle_batched<BFloat16>(lev + 1, d_kappa2, c_rhs, c_u, c_u_out, true);
 
-            fused_prolong_post_rbgs_batched<32, 32, 2>(lev, d_kappa2, u_c_res, rhs, u_in, u_out_opt, 0, m_v2);
+            fused_prolong_post_rbgs_batched<32, 32, 2, LevelT, BFloat16>(lev, d_kappa2, u_c_res, rhs, u_in, u_out_opt, 0, m_v2);
             if (m_v1 > 0) {
                 if (use_rect64) {
-                    fused_prolong_post_rbgs_batched<64, 32, 1>(lev, d_kappa2, u_c_res, rhs, u_in, u_out_opt, m_v2, m_v1);
+                    fused_prolong_post_rbgs_batched<64, 32, 1, LevelT, BFloat16>(lev, d_kappa2, u_c_res, rhs, u_in, u_out_opt, m_v2, m_v1);
                 } else {
-                    fused_prolong_post_rbgs_batched<32, 32, 1>(lev, d_kappa2, u_c_res, rhs, u_in, u_out_opt, m_v2, m_v1);
+                    fused_prolong_post_rbgs_batched<32, 32, 1, LevelT, BFloat16>(lev, d_kappa2, u_c_res, rhs, u_in, u_out_opt, m_v2, m_v1);
                 }
             }
             return u_out_opt;
         }
 
         // Pre-smooth: RBGS (Red -> Black); zero_init fused into first Red sweep!
-        smooth_rbgs_batched(lev, d_kappa2, rhs, u_in, n_smooth, false, zero_init);
+        smooth_rbgs_batched<LevelT>(lev, d_kappa2, rhs, u_in, n_smooth, false, zero_init);
 
         // Fused residual & exact-transpose full-weighting restriction (exact Black-cell skip!)
-        restrict_residual_batched(lev, d_kappa2, rhs, u_in, C.rhs_lvl);
+        restrict_residual_batched<LevelT, BFloat16>(lev, d_kappa2, rhs, u_in, c_rhs);
 
         // Coarse solve
-        const auto u_c_res = vcycle_batched(lev + 1, d_kappa2, C.rhs_lvl, C.u_lvl, C.u_out_lvl, true);
+        const auto u_c_res = vcycle_batched<BFloat16>(lev + 1, d_kappa2, c_rhs, c_u, c_u_out, true);
 
         // Prolongate & correct
-        prolong_add_batched(lev, u_c_res, u_in);
+        prolong_add_batched<LevelT, BFloat16>(lev, u_c_res, u_in);
 
         // Post-smooth: RBGS (Black -> Red) for strict SPD symmetry!
-        smooth_rbgs_batched(lev, d_kappa2, rhs, u_in, n_smooth, true, false);
+        smooth_rbgs_batched<LevelT>(lev, d_kappa2, rhs, u_in, n_smooth, true, false);
         return u_in;
     }
 
@@ -1263,12 +1272,12 @@ struct Multigrid2DSolver {
         const int n_lev = static_cast<int>(levels.size());
         const auto& L0 = levels[0];
         if (L0.ny * L0.nx <= 2048 && n_lev <= 4) {
-            solve_subhierarchy_fused(0, d_kappa2, rhs, u_work, n_vcycles, true);
+            solve_subhierarchy_fused<float>(0, d_kappa2, rhs, u_work, n_vcycles, true);
             return u_work;
         }
-        GaleView3DUnmanaged<float> cur = vcycle_batched(0, d_kappa2, rhs, u_work, u_out_lev0, true);
+        GaleView3DUnmanaged<float> cur = vcycle_batched<float>(0, d_kappa2, rhs, u_work, u_out_lev0, true);
         for (int v = 1; v < n_vcycles; ++v) {
-            cur = vcycle_batched(0, d_kappa2, rhs, cur, GaleView3DUnmanaged<float>(), false);
+            cur = vcycle_batched<float>(0, d_kappa2, rhs, cur, GaleView3DUnmanaged<float>(), false);
         }
         return cur;
     }
@@ -1528,8 +1537,18 @@ public:
     mutable GaleView3D<float>  s_gz;       // (ny, nx, nz) FP32 grad_z(x_k) (reused by Step 5!)
     mutable GaleView3D<float>  s_xkm1;     // (ny, nx, nz) FP32 zero-cancellation Chebyshev increment dx = x_k - x_{k-1}
     mutable GaleView3D<float>  s_tmp;      // (ny, nx, nz) FP32 local-mode RHS / FFSL scratch
-    mutable GaleView3D<float>  s_r32;      // (ny, nx, nz) FP32 stage RHS / defect residual for mixed-precision Chebyshev
-    mutable GaleView3D<float>  s_x32_fb;   // (ny, nx, nz) lazy FP32 iterate fallback only when ext_loc_u is empty
+    mutable GaleView3D<float>    s_r32;          // (ny, nx, nz) lazy FP32 stage RHS / defect residual (skipped if ext_r32 provided)
+    mutable GaleView3D<float>    ext_r32_bound_; // Optional external FP32 alias for s_r32 (e.g. dead dphi_diab_, -1.83 GiB!)
+    mutable GaleView3D<float>    s_x32_fb;       // (ny, nx, nz) lazy FP32 iterate fallback only when ext_loc_u is empty
+    mutable GaleView3D<BFloat16> dphi_prev_;     // (ny, nx, nz) HELM-P6 BF16 previous-step dphi snapshot (+0.92 GiB)
+    mutable View1D<double>       d_warm_dot_;    // (2) device-resident (dot(b, Hx0), dot(Hx0, Hx0)) for zero-sync optimal alpha*
+    mutable View2D<double>       d_warm_tdot_;   // (n_teams, 2) deterministic per-team partial sums (0-ULP bit-identical!)
+    mutable bool                 warm_start_allowed_ = true;  // Disabled automatically when n_ens > 1
+    mutable bool                 warm_valid_         = false;
+    mutable const void*          warm_rhs_ptr_       = nullptr;
+    mutable const void*          warm_x_ptr_         = nullptr;
+    mutable double               warm_rhs_norm_      = 0.0;
+    mutable int                  last_iters_used_    = 0;
     mutable GaleView3D<float>  s_fast_rhs; // (ny, nx, m_split) GaleLayout FP32 for Multigrid2DSolver
     mutable GaleView3D<float>  s_fast_u;   // (ny, nx, m_split) GaleLayout FP32 for Multigrid2DSolver
     View1D<float>              d_kappa2_f32; // (nz) FP32 modal eigenvalues for MG2D & local Chebyshev
@@ -1547,19 +1566,24 @@ public:
 #if defined(KOKKOS_ENABLE_CUDA)
     // Cached CUDA Graph for zero-sync solve_fused_chebyshev loop (RAII-safe across copies)
     struct HelmCudaGraphCache {
-        cudaGraph_t     graph     = nullptr;
-        cudaGraphExec_t exec      = nullptr;
-        const void*     rhs_ptr   = nullptr;
-        const void*     x_out_ptr = nullptr;
-        const void*     x32_ptr   = nullptr;
-        int             iters      = 0;
-        int             mg_vcycles = 0;
-        double          cheb_lmin  = 0.0;
-        double          cheb_lmax  = 0.0;
-        bool            need_gz   = false;
-        bool            warmed_up = false;
-        bool            captured  = false;
-        bool            disabled  = false;
+        cudaGraph_t     graph         = nullptr;
+        cudaGraphExec_t exec          = nullptr;
+        const void*     rhs_ptr       = nullptr;
+        const void*     x_out_ptr     = nullptr;
+        const void*     x32_ptr       = nullptr;
+        const void*     r32_ptr       = nullptr;
+        const void*     dphi_prev_ptr = nullptr;
+        int             iters         = 0;
+        int             mg_vcycles    = 0;
+        double          cheb_lmin     = 0.0;
+        double          cheb_lmax     = 0.0;
+        float           warm_damp     = 0.0f;
+        bool            need_gz       = false;
+        bool            warm_active   = false;
+        bool            snapshot_warm = false;
+        bool            warmed_up     = false;
+        bool            captured      = false;
+        bool            disabled      = false;
 
         void reset() {
             if (exec)  { cudaGraphExecDestroy(exec); exec = nullptr; }
@@ -1577,6 +1601,25 @@ public:
         if (cuda_graph_cache_) cuda_graph_cache_->reset();
 #endif
     }
+
+    // HELM-P6: Reset damped BF16 warm-start history (e.g. after DA increments, restarts, or state jumps)
+    void reset_warm_start() const {
+        warm_valid_    = false;
+        warm_rhs_ptr_  = nullptr;
+        warm_x_ptr_    = nullptr;
+        warm_rhs_norm_ = 0.0;
+    }
+
+    // Bind an external (ny, nx, nz) FP32 scratch view to alias s_r32 (e.g. dead dphi_diab_ in Step 4, -1.83 GiB!)
+    void bind_ext_r32(const GaleView3D<float>& ext_r32) const {
+        ext_r32_bound_ = ext_r32;
+        if (ext_r32.data() != nullptr) {
+            s_r32 = GaleView3D<float>();
+        }
+        reset_cuda_graph_cache();
+    }
+
+    int last_iters_used() const { return last_iters_used_; }
 
     void compute_local_cheb_tiers() {
         const double dh_eff = std::min(dx, dy) / std::max(1.0, m_max);
@@ -2028,12 +2071,18 @@ public:
         }
         has_flat0_lut = true;
 
-        // Allocate lean FP32 solver scratch (16 B/cell + FP32 GaleLayout MG2D!)
-        s_gz       = GaleView3D<float>("gale3d.s_gz", ny_l, nx_l, nz_l);
-        s_xkm1     = GaleView3D<float>("gale3d.s_xkm1", ny_l, nx_l, nz_l);
-        s_tmp      = GaleView3D<float>("gale3d.s_tmp", ny_l, nx_l, nz_l);
-        s_r32      = GaleView3D<float>("gale3d.s_r32", ny_l, nx_l, nz_l);
-        s_x32_fb   = GaleView3D<float>();
+        // Allocate lean FP32 solver scratch (12 B/cell + lazy s_r32 + BF16 coarse MG2D!)
+        s_gz           = GaleView3D<float>("gale3d.s_gz", ny_l, nx_l, nz_l);
+        s_xkm1         = GaleView3D<float>("gale3d.s_xkm1", ny_l, nx_l, nz_l);
+        s_tmp          = GaleView3D<float>("gale3d.s_tmp", ny_l, nx_l, nz_l);
+        s_r32          = GaleView3D<float>();
+        ext_r32_bound_ = GaleView3D<float>();
+        s_x32_fb       = GaleView3D<float>();
+        dphi_prev_     = GaleView3D<BFloat16>();
+        d_warm_dot_    = View1D<double>("gale3d.d_warm_dot", 2);
+        d_warm_tdot_   = View2D<double>();
+        warm_start_allowed_ = (grid.cfg.n_ens <= 1);
+        reset_warm_start();
         s_fast_rhs = GaleView3D<float>("gale3d.s_fast_rhs", ny_l, nx_l, m_split);
         s_fast_u   = GaleView3D<float>("gale3d.s_fast_u", ny_l, nx_l, m_split);
         init_f32_eig_tables();
@@ -2235,11 +2284,17 @@ public:
         d_wv_flat       = View1D<float>("gale3d.d_wv_flat", 1);
         d_LS_inv_d_flat = View1D<float>("gale3d.d_LS_inv_d_flat", 1);
         d_LS_sk_flat    = View1D<float>("gale3d.d_LS_sk_flat", 1);
-        s_gz       = GaleView3D<float>("gale3d.s_gz", ny, nx, nz);
-        s_xkm1     = GaleView3D<float>("gale3d.s_xkm1", ny, nx, nz);
-        s_tmp      = GaleView3D<float>("gale3d.s_tmp", ny, nx, nz);
-        s_r32      = GaleView3D<float>("gale3d.s_r32", ny, nx, nz);
-        s_x32_fb   = GaleView3D<float>();
+        s_gz           = GaleView3D<float>("gale3d.s_gz", ny, nx, nz);
+        s_xkm1         = GaleView3D<float>("gale3d.s_xkm1", ny, nx, nz);
+        s_tmp          = GaleView3D<float>("gale3d.s_tmp", ny, nx, nz);
+        s_r32          = GaleView3D<float>();
+        ext_r32_bound_ = GaleView3D<float>();
+        s_x32_fb       = GaleView3D<float>();
+        dphi_prev_     = GaleView3D<BFloat16>();
+        d_warm_dot_    = View1D<double>("gale3d.d_warm_dot", 2);
+        d_warm_tdot_   = View2D<double>();
+        warm_start_allowed_ = true;
+        reset_warm_start();
         s_fast_rhs = GaleView3D<float>("gale3d.s_fast_rhs", ny, nx, m_split);
         s_fast_u   = GaleView3D<float>("gale3d.s_fast_u", ny, nx, m_split);
         init_f32_eig_tables();
@@ -2847,8 +2902,8 @@ public:
     // SRAM-resident forward congruence + orthonormal Q_z^T projection:
     //   y = L_S^{-1} v  ->  (fast_rhs, loc_rhs) = Q_z^T y  (eliminates L_F!)
     // Optional SaveRhsF32=true snapshots static_cast<float>(v) into rhs_f32_out in the same pass!
-    template <bool SaveRhsF32 = false, typename LocOutView, typename RhsF32View = GaleView3D<float>>
-    void launch_P_fwd_sram(const GaleView3D<double>& v,
+    template <bool SaveRhsF32 = false, typename VView, typename LocOutView, typename RhsF32View = GaleView3D<float>>
+    void launch_P_fwd_sram(const VView& v,
                            const GaleView3D<float>& fast_rhs,
                            const LocOutView& loc_rhs,
                            const RhsF32View& rhs_f32_out = RhsF32View()) const {
@@ -4639,18 +4694,413 @@ public:
         return std::sqrt(s > 0.0 ? s : 0.0);
     }
 
+    // HELM-P6: Fused warm-start initializer x_out = damp * dphi_prev_ + flat-skip grad_z(x_out)
+    void init_warm_start_x0(const GaleView3D<BFloat16>& prev_bf16,
+                            double damp,
+                            const GaleView3D<double>& x_out,
+                            const GaleView3D<float>& gz_out) const {
+        const int ny_l = ny, nx_l = nx, nz_l = nz;
+        if (nz_l <= 0) return;
+        auto v_zs  = z_s;
+        auto v_ngz = col_needs_gz;
+        Kokkos::parallel_for(
+            "gale3d.warm_init_x0",
+            make_gale_policy_2d(ny_l, nx_l),
+            KOKKOS_LAMBDA(int j, int i) {
+                const bool do_gz = (v_ngz(j, i) != 0u);
+                if (nz_l == 1) {
+                    x_out(j, i, 0) = damp * static_cast<double>(static_cast<float>(prev_bf16(j, i, 0)));
+                    if (do_gz) gz_out(j, i, 0) = 0.0f;
+                    return;
+                }
+                if (!do_gz) {
+                    for (int k = 0; k < nz_l; ++k) {
+                        x_out(j, i, k) = damp * static_cast<double>(static_cast<float>(prev_bf16(j, i, k)));
+                    }
+                    return;
+                }
+                const bool ana   = v_zs.use_analytic;
+                const float h1_c = ana ? v_zs.h1_2d(j, i) : 0.0f;
+                const float h2_c = ana ? v_zs.h2_2d(j, i) : 0.0f;
+                double x_prev = damp * static_cast<double>(static_cast<float>(prev_bf16(j, i, 0)));
+                double z_prev = static_cast<double>(ana ? v_zs.eval_col(h1_c, h2_c, 0) : v_zs.fallback(j, i, 0));
+                double x_cur  = damp * static_cast<double>(static_cast<float>(prev_bf16(j, i, 1)));
+                double z_cur  = static_cast<double>(ana ? v_zs.eval_col(h1_c, h2_c, 1) : v_zs.fallback(j, i, 1));
+                x_out(j, i, 0)  = x_prev;
+                x_out(j, i, 1)  = x_cur;
+                gz_out(j, i, 0) = static_cast<float>((x_cur - x_prev) / (z_cur - z_prev));
+                for (int k = 2; k < nz_l; ++k) {
+                    const double x_next = damp * static_cast<double>(static_cast<float>(prev_bf16(j, i, k)));
+                    const double z_next = static_cast<double>(ana ? v_zs.eval_col(h1_c, h2_c, k) : v_zs.fallback(j, i, k));
+                    x_out(j, i, k)      = x_next;
+                    gz_out(j, i, k - 1) = static_cast<float>((x_next - x_prev) / (z_next - z_prev));
+                    x_prev = x_cur;
+                    z_prev = z_cur;
+                    x_cur  = x_next;
+                    z_cur  = z_next;
+                }
+                gz_out(j, i, nz_l - 1) = static_cast<float>((x_cur - x_prev) / (z_cur - z_prev));
+            });
+    }
+
+    // HELM-P6: Compute exact FP64 w = H_SLEVE * u into w_f32 AND accumulate (dot(rhs, w), dot(w, w))
+    // into 2-double device view d_dot using a 0-ULP deterministic 2-stage reduction (ZERO atomics,
+    // ZERO host sync, 100% CUDA-Graph capturable!).
+    static constexpr int WARM_DOT_JT =
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
+        32;
+#else
+        8;
+#endif
+    static constexpr int WARM_DOT_IT = 4;
+
+    void compute_warm_Hx_dot(const GaleView3D<double>& rhs,
+                             const GaleView3D<double>& u,
+                             const GaleView3D<float>& gz,
+                             const GaleView3D<float>& w_f32,
+                             const View2D<double>& d_tdot,
+                             const View1D<double>& d_dot) const {
+        const int ny_l = ny, nx_l = nx, nz_l = nz;
+        if (nz_l <= 0) return;
+        const bool per_x = periodic_x;
+        const bool per_y = periodic_y;
+        const double inv_dx = 1.0 / dx;
+        const double inv_dy = 1.0 / dy;
+
+        auto v_zs  = z_s;
+        auto v_wm  = wm;
+        auto v_wv  = wv;
+        auto v_wxf = wxf;
+        auto v_wyf = wyf;
+        const bool flat0_ok       = has_flat0_lut;
+        ConstView1DRandomF wm_fl  = d_wm_flat;
+        ConstView1DRandomF wxf_fl = d_wxf_flat;
+        ConstView1DRandomF wv_fl  = d_wv_flat;
+
+        constexpr int JT        = WARM_DOT_JT;
+        constexpr int IT_BLK    = WARM_DOT_IT;
+        constexpr int TEAM_COLS = JT * IT_BLK;
+        const int nt_j    = (ny_l + JT - 1) / JT;
+        const int nt_i    = (nx_l + IT_BLK - 1) / IT_BLK;
+        const int n_teams = nt_j * nt_i;
+
+        using TeamPolicy   = Kokkos::TeamPolicy<ExecSpace>;
+        using TeamMember   = typename TeamPolicy::member_type;
+        using ScratchSpace = typename ExecSpace::scratch_memory_space;
+        using ScratchCol2D = Kokkos::View<double[2][TEAM_COLS], Kokkos::LayoutRight, ScratchSpace, Kokkos::MemoryUnmanaged>;
+        const size_t shmem_bytes = ScratchCol2D::shmem_size() + 64u;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
+        TeamPolicy policy(n_teams, TEAM_COLS);
+#else
+        TeamPolicy policy(n_teams, Kokkos::AUTO);
+#endif
+        policy.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
+
+        Kokkos::parallel_for(
+            "gale3d.warm_Hx_dot",
+            policy,
+            KOKKOS_LAMBDA(const TeamMember& team) {
+                ScratchCol2D s_col(team.team_scratch(0));
+                const int t_idx = team.league_rank();
+                const int tj    = t_idx % nt_j;
+                const int ti    = t_idx / nt_j;
+                const int j0    = tj * JT;
+                const int i0    = ti * IT_BLK;
+
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, TEAM_COLS), [&](int tid) {
+                    const int j = j0 + (tid % JT);
+                    const int i = i0 + (tid / JT);
+                    if (j >= ny_l || i >= nx_l) {
+                        s_col(0, tid) = 0.0;
+                        s_col(1, tid) = 0.0;
+                        return;
+                    }
+
+                    const int im = (i == 0) ? (nx_l - 1) : (i - 1);
+                    const int ip = (i + 1 == nx_l) ? 0 : (i + 1);
+                    const int jm = (j == 0) ? (ny_l - 1) : (j - 1);
+                    const int jp = (j + 1 == ny_l) ? 0 : (j + 1);
+                    const bool has_e = per_x || (i < nx_l - 1);
+                    const bool has_w = per_x || (i > 0);
+                    const bool has_n = per_y || (j < ny_l - 1);
+                    const bool has_s = per_y || (j > 0);
+
+                    const bool ana   = v_zs.use_analytic;
+                    const float h1_c = ana ? v_zs.h1_2d(j, i)    : 0.0f;
+                    const float h2_c = ana ? v_zs.h2_2d(j, i)    : 0.0f;
+                    const float h1_e = (ana && has_e) ? v_zs.h1_2d(j, ip) : h1_c;
+                    const float h2_e = (ana && has_e) ? v_zs.h2_2d(j, ip) : h2_c;
+                    const float h1_w = (ana && has_w) ? v_zs.h1_2d(j, im) : h1_c;
+                    const float h2_w = (ana && has_w) ? v_zs.h2_2d(j, im) : h2_c;
+                    const float h1_n = (ana && has_n) ? v_zs.h1_2d(jp, i) : h1_c;
+                    const float h2_n = (ana && has_n) ? v_zs.h2_2d(jp, i) : h2_c;
+                    const float h1_s = (ana && has_s) ? v_zs.h1_2d(jm, i) : h1_c;
+                    const float h2_s = (ana && has_s) ? v_zs.h2_2d(jm, i) : h2_c;
+                    const float im2_c = ana ? v_wm.inv_m2_f(j, i) : 1.0f;
+                    const bool flat_e = ana && (h1_e == h1_c) && (h2_e == h2_c);
+                    const bool flat_w = ana && (h1_w == h1_c) && (h2_w == h2_c);
+                    const bool flat_n = ana && (h1_n == h1_c) && (h2_n == h2_c);
+                    const bool flat_s = ana && (h1_s == h1_c) && (h2_s == h2_c);
+                    const bool any_slope = (!ana) || (!flat_e && has_e) || (!flat_w && has_w) ||
+                                           (!flat_n && has_n) || (!flat_s && has_s);
+                    const bool is_flat0  = flat0_ok && ana && !any_slope && (h1_c == 0.0f) && (h2_c == 0.0f);
+
+                    double col_bw = 0.0;
+                    double col_ww = 0.0;
+
+                    if (is_flat0) {
+                        const double inv_dx2_d = inv_dx * inv_dx;
+                        const double inv_dy2_d = inv_dy * inv_dy;
+                        double val_prev = 0.0;
+                        double u_prev   = 0.0;
+                        for (int k = 0; k < nz_l; ++k) {
+                            const double u_c   = u(j, i, k);
+                            const double wm_d  = static_cast<double>(im2_c * wm_fl(k));
+                            const double wxf_d = static_cast<double>(wxf_fl(k));
+                            double lap_h = 0.0;
+                            if (has_e) lap_h += (u_c - u(j, ip, k)) * inv_dx2_d;
+                            if (has_w) lap_h += (u_c - u(j, im, k)) * inv_dx2_d;
+                            if (has_n) lap_h += (u_c - u(jp, i, k)) * inv_dy2_d;
+                            if (has_s) lap_h += (u_c - u(jm, i, k)) * inv_dy2_d;
+                            const double base_k = wm_d * u_c + wxf_d * lap_h;
+
+                            if (nz_l <= 1) {
+                                w_f32(j, i, 0) = static_cast<float>(base_k);
+                                col_bw += rhs(j, i, 0) * base_k;
+                                col_ww += base_k * base_k;
+                            } else if (k == 0) {
+                                val_prev = base_k;
+                            } else {
+                                const int k_ch    = k - 1;
+                                const double fv_lo = static_cast<double>(im2_c * wv_fl(k_ch)) * (u_c - u_prev);
+                                const double w_lo  = val_prev - fv_lo;
+                                w_f32(j, i, k_ch)  = static_cast<float>(w_lo);
+                                col_bw += rhs(j, i, k_ch) * w_lo;
+                                col_ww += w_lo * w_lo;
+
+                                const double val_k = base_k + fv_lo;
+                                if (k == nz_l - 1) {
+                                    w_f32(j, i, k) = static_cast<float>(val_k);
+                                    col_bw += rhs(j, i, k) * val_k;
+                                    col_ww += val_k * val_k;
+                                }
+                                val_prev = val_k;
+                            }
+                            u_prev = u_c;
+                        }
+                    } else {
+                        double val_prev = 0.0;
+                        double f_prev   = 0.0;
+                        double fv_prev  = 0.0;
+                        double z_prev   = 0.0;
+                        double z_cur    = static_cast<double>(ana ? v_zs.eval_col(h1_c, h2_c, 0) : v_zs.fallback(j, i, 0));
+                        double z_next   = (nz_l > 1)
+                                              ? static_cast<double>(ana ? v_zs.eval_col(h1_c, h2_c, 1) : v_zs.fallback(j, i, 1))
+                                              : z_cur;
+                        double u_cur    = u(j, i, 0);
+                        double u_next   = (nz_l > 1) ? u(j, i, 1) : 0.0;
+
+                        for (int k = 0; k < nz_l; ++k) {
+                            const double u_c  = u_cur;
+                            const double gz_c = any_slope ? static_cast<double>(gz(j, i, k)) : 0.0;
+
+                            double fx_e = 0.0, fx_w = 0.0, fy_n = 0.0, fy_s = 0.0;
+                            double zx_e = 0.0, zx_w = 0.0, zy_n = 0.0, zy_s = 0.0;
+
+                            if (has_e) {
+                                double du_dx = (u(j, ip, k) - u_c) * inv_dx;
+                                if (!flat_e) {
+                                    zx_e = (static_cast<double>(v_zs(j, ip, k)) - z_cur) * inv_dx;
+                                    du_dx -= zx_e * 0.5 * (gz_c + static_cast<double>(gz(j, ip, k)));
+                                }
+                                fx_e = static_cast<double>(v_wxf(j, i, k)) * du_dx;
+                            }
+                            if (has_w) {
+                                double du_dx = (u_c - u(j, im, k)) * inv_dx;
+                                if (!flat_w) {
+                                    zx_w = (z_cur - static_cast<double>(v_zs(j, im, k))) * inv_dx;
+                                    du_dx -= zx_w * 0.5 * (static_cast<double>(gz(j, im, k)) + gz_c);
+                                }
+                                fx_w = static_cast<double>(v_wxf(j, im, k)) * du_dx;
+                            }
+                            if (has_n) {
+                                double du_dy = (u(jp, i, k) - u_c) * inv_dy;
+                                if (!flat_n) {
+                                    zy_n = (static_cast<double>(v_zs(jp, i, k)) - z_cur) * inv_dy;
+                                    du_dy -= zy_n * 0.5 * (gz_c + static_cast<double>(gz(jp, i, k)));
+                                }
+                                fy_n = static_cast<double>(v_wyf(j, i, k)) * du_dy;
+                            }
+                            if (has_s) {
+                                double du_dy = (u_c - u(jm, i, k)) * inv_dy;
+                                if (!flat_s) {
+                                    zy_s = (z_cur - static_cast<double>(v_zs(jm, i, k))) * inv_dy;
+                                    du_dy -= zy_s * 0.5 * (static_cast<double>(gz(jm, i, k)) + gz_c);
+                                }
+                                fy_s = static_cast<double>(v_wyf(jm, i, k)) * du_dy;
+                            }
+
+                            const double base_k = static_cast<double>(v_wm(j, i, k)) * u_c +
+                                                  (fx_w - fx_e) * inv_dx +
+                                                  (fy_s - fy_n) * inv_dy;
+
+                            if (nz_l <= 1) {
+                                w_f32(j, i, 0) = static_cast<float>(base_k);
+                                col_bw += rhs(j, i, 0) * base_k;
+                                col_ww += base_k * base_k;
+                                break;
+                            }
+
+                            double fk = 0.0;
+                            if (any_slope) {
+                                const double inv_dzc = (k == 0)
+                                                           ? (1.0 / (z_next - z_cur))
+                                                           : ((k == nz_l - 1) ? (1.0 / (z_cur - z_prev))
+                                                                              : (1.0 / (z_next - z_prev)));
+                                const double zf_k = -0.5 * (zx_e * fx_e + zx_w * fx_w + zy_n * fy_n + zy_s * fy_s);
+                                fk = zf_k * inv_dzc;
+                            }
+                            const double fv_cur = (k < nz_l - 1)
+                                                      ? (static_cast<double>(v_wv(j, i, k)) * (u_next - u_c))
+                                                      : 0.0;
+
+                            double val_k = base_k + fv_prev - fv_cur;
+                            if (k == 0) {
+                                val_k -= fk;
+                            } else {
+                                const double w_prev = val_prev - fk;
+                                w_f32(j, i, k - 1)  = static_cast<float>(w_prev);
+                                col_bw += rhs(j, i, k - 1) * w_prev;
+                                col_ww += w_prev * w_prev;
+                                val_k += f_prev;
+                                if (k == nz_l - 1) {
+                                    const double w_last = val_k + fk;
+                                    w_f32(j, i, k)      = static_cast<float>(w_last);
+                                    col_bw += rhs(j, i, k) * w_last;
+                                    col_ww += w_last * w_last;
+                                }
+                            }
+
+                            val_prev = val_k;
+                            f_prev   = fk;
+                            fv_prev  = fv_cur;
+
+                            z_prev = z_cur;
+                            z_cur  = z_next;
+                            if (k + 2 < nz_l) z_next = static_cast<double>(v_zs(j, i, k + 2));
+                            u_cur = u_next;
+                            if (k + 2 < nz_l) u_next = u(j, i, k + 2);
+                        }
+                    }
+
+                    s_col(0, tid) = col_bw;
+                    s_col(1, tid) = col_ww;
+                });
+                team.team_barrier();
+
+                if (team.team_rank() == 0) {
+                    double sbw = 0.0;
+                    double sww = 0.0;
+                    for (int tid = 0; tid < TEAM_COLS; ++tid) {
+                        sbw += s_col(0, tid);
+                        sww += s_col(1, tid);
+                    }
+                    d_tdot(t_idx, 0) = sbw;
+                    d_tdot(t_idx, 1) = sww;
+                }
+            });
+
+        // Stage 2: Single-team 0-ULP deterministic reduction of d_tdot(0..n_teams-1) -> d_dot(0..1)
+        constexpr int RED_THREADS = 256;
+        using ScratchRed = Kokkos::View<double[2][RED_THREADS], Kokkos::LayoutRight, ScratchSpace, Kokkos::MemoryUnmanaged>;
+        const size_t red_shmem = ScratchRed::shmem_size() + 64u;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
+        TeamPolicy red_policy(1, RED_THREADS);
+#else
+        TeamPolicy red_policy(1, 1);
+#endif
+        red_policy.set_scratch_size(0, Kokkos::PerTeam(red_shmem));
+        Kokkos::parallel_for(
+            "gale3d.warm_dot_reduce",
+            red_policy,
+            KOKKOS_LAMBDA(const TeamMember& team) {
+                ScratchRed s_red(team.team_scratch(0));
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, RED_THREADS), [&](int r) {
+                    double lbw = 0.0;
+                    double lww = 0.0;
+                    for (int t = r; t < n_teams; t += RED_THREADS) {
+                        lbw += d_tdot(t, 0);
+                        lww += d_tdot(t, 1);
+                    }
+                    s_red(0, r) = lbw;
+                    s_red(1, r) = lww;
+                });
+                team.team_barrier();
+                if (team.team_rank() == 0) {
+                    double tbw = 0.0;
+                    double tww = 0.0;
+                    for (int r = 0; r < RED_THREADS; ++r) {
+                        tbw += s_red(0, r);
+                        tww += s_red(1, r);
+                    }
+                    d_dot(0) = tbw;
+                    d_dot(1) = tww;
+                }
+            });
+    }
+
+    // HELM-P6: Apply optimal damped projection alpha* = clamp(dot(b,w)/dot(w,w), -damp_max, +damp_max)
+    // in-place on device (ZERO host sync, guaranteed ||b - alpha* w||_2 <= ||b||_2 ALWAYS!).
+    void apply_warm_alpha(const GaleView3D<double>& rhs,
+                          const GaleView3D<double>& x_out,
+                          const GaleView3D<float>& w_and_r_f32,
+                          const View1D<double>& d_dot,
+                          double damp_max) const {
+        const int ny_l = ny, nx_l = nx, nz_l = nz;
+        Kokkos::parallel_for(
+            "gale3d.warm_apply_alpha",
+            make_gale_policy_3d(ny_l, nx_l, nz_l),
+            KOKKOS_LAMBDA(int j, int i, int k) {
+                const double bw = d_dot(0);
+                const double ww = d_dot(1);
+                double alpha = (ww > 1.0e-30 && Kokkos::isfinite(bw) && Kokkos::isfinite(ww)) ? (bw / ww) : 0.0;
+                if (alpha >  damp_max) alpha =  damp_max;
+                if (alpha < -damp_max) alpha = -damp_max;
+                if (!Kokkos::isfinite(alpha)) alpha = 0.0;
+                x_out(j, i, k) *= alpha;
+                w_and_r_f32(j, i, k) = static_cast<float>(rhs(j, i, k) - alpha * static_cast<double>(w_and_r_f32(j, i, k)));
+            });
+    }
+
+    // HELM-P6: Snapshot converged dphi into compact BF16 dphi_prev_ (NaN/Inf-guarded!)
+    void snapshot_dphi_prev(const GaleView3D<double>& x_src,
+                            const GaleView3D<BFloat16>& prev_dst) const {
+        const int ny_l = ny, nx_l = nx, nz_l = nz;
+        Kokkos::parallel_for(
+            "gale3d.warm_snapshot_dphi",
+            make_gale_policy_3d(ny_l, nx_l, nz_l),
+            KOKKOS_LAMBDA(int j, int i, int k) {
+                const float xf = static_cast<float>(x_src(j, i, k));
+                prev_dst(j, i, k) = Kokkos::isfinite(xf) ? BFloat16(xf) : BFloat16(0.0f);
+            });
+    }
+
     // Core zero-sync mixed-precision Chebyshev loop (captured into CUDA Graph when enabled):
     //   - For iters >= 4 and non-aliasing (rhs != x_out): 2-stage (or multi-stage for iters >= 10)
     //     Wilkinson/Higham FP32 inner Chebyshev + exact FP64 defect correction!
-    //     e.g., iters=8 -> Stage 1 (4 FP32 sweeps) -> 1x exact FP64 r1 = b - H_64*x1 -> Stage 2 (4 FP32 sweeps)
-    //     -> exact FP64 x = x1 + dx2 & exact FP64-diff grad_z(x)!
-    //     Cuts FP64 H*x passes 7 -> 1 (-86% FP64 FLOPs, -105 GB/step HBM3, <= 6e-5 rounding floor!).
+    //     e.g., cold iters=8 -> Stage 1 (4 FP32 sweeps) -> 1x exact FP64 r1 = b - H_64*x1 -> Stage 2 (4 FP32 sweeps)
+    //     warm iters=6 (HELM-P6) -> x0 = damp*dphi_prev_ -> exact FP64 r0 = b - H_64*x0 -> Stage 1 (3 FP32 sweeps)
+    //     -> exact FP64 r1 = b - H_64*x1 -> Stage 2 (3 FP32 sweeps) -> exact FP64 x = x1 + dx2 & grad_z(x)!
     //   - For iters < 4 or aliasing (rhs == x_out): standard exact FP64 outer Chebyshev loop.
     void run_fused_chebyshev_body(const GaleView3D<double>& rhs,
                                   const GaleView3D<double>& x_out,
                                   const GaleView3D<float>& x32,
+                                  const GaleView3D<float>& r32,
                                   int iters,
-                                  bool need_final_gz) const {
+                                  bool need_final_gz,
+                                  bool warm_active = false,
+                                  double warm_damp = 0.8,
+                                  bool snapshot_warm = false) const {
         const int ny_l  = ny, nx_l = nx, nz_l = nz;
         const int n_loc = nz_l - m_split;
         const double d_c    = 0.5 * (cheb_lmax + cheb_lmin);
@@ -4662,7 +5112,7 @@ public:
         GaleView3DUnmanaged<float> fast_u_alt(s_tmp.data(), ny_l, nx_l, m_split);
         auto dx_f32 = s_xkm1;
         auto gz_f32 = s_gz;
-        auto r_f32  = s_r32;
+        auto r_f32  = r32;
 
         const bool use_mixed_defect = (iters >= 4) && (x_out.data() != rhs.data()) &&
                                       (x32.data() != nullptr) && (r_f32.data() != nullptr);
@@ -4694,19 +5144,37 @@ public:
                 const bool   need_gz = (sw + 1 < iters) || need_final_gz;
                 launch_P_bwd_fused_sram(fast_res, loc_u, xk, xk, dx_f32, gz_f32, 2, inv_dc, w_c, mom, need_dx, need_gz);
             }
+            if (snapshot_warm && dphi_prev_.data() != nullptr) {
+                snapshot_dphi_prev(x_out, dphi_prev_);
+            }
             return;
+        }
+
+        const bool do_warm = warm_active && (dphi_prev_.data() != nullptr) &&
+                             (d_warm_dot_.extent(0) >= 2) && (d_warm_tdot_.data() != nullptr);
+        if (do_warm) {
+            // Device-optimal damped BF16 warm-start (ZERO host sync, 0-ULP deterministic, 100% CUDA Graph safe):
+            //   x_0 = alpha* * BF16(dphi_prev_), r_0 = b - alpha* * H_64(BF16(dphi_prev_))
+            //   where alpha* = clamp(dot(b, w) / dot(w, w), -warm_damp, +warm_damp) guarantees ||r_0||_2 <= ||b||_2!
+            init_warm_start_x0(dphi_prev_, 1.0, x_out, gz_f32);
+            compute_warm_Hx_dot(rhs, x_out, gz_f32, r_f32, d_warm_tdot_, d_warm_dot_);
+            apply_warm_alpha(rhs, x_out, r_f32, d_warm_dot_, warm_damp);
         }
 
         // Steep-terrain continuous-Chebyshev mixed-precision fast path (kappa > 2.2, e.g. 5,000 m Rockies):
         //   - Preserves the FULL continuous degree-K Chebyshev polynomial T_K (avoiding the ~2x T_{K/2}^2
-        //     restart penalty on high-kappa Rockies) at the EXACT SAME HBM3/FLOP cost as 2-stage {4,4}:
-        //     sw = 0..iters-2 run 100% in FP32 (H_f32*x32), and final sw = iters-1 executes 1x EXACT FP64
-        //     H_64*x_out defect residual while continuing exact Chebyshev momentum (w_c, mom) with ZERO restart!
-        //   - On flat/smooth domains (kappa <= 2.2, e.g. Southern Plains), 2-stage {4,4} hits ~1e-9.
+        //     restart penalty on high-kappa Rockies):
+        //     cold: sw=0..iters-2 run in FP32, sw=iters-1 executes 1x exact FP64 H_64*x_out defect residual;
+        //     warm: defect form x = x_0 + dx solves H*dx = r_0 (exact FP64 r_0 in r_f32) for sw=0..iters-2,
+        //           accumulates x_{K-1} = x_0 + dx_{K-1} via mode=3 at penult, and executes exact FP64 H_64*x_out at last!
         const bool steep_continuous = (iters >= 3 && iters <= 9) &&
                                       ((cheb_lmax / std::max(1.0e-6, cheb_lmin)) > 2.2);
         if (steep_continuous) {
-            launch_P_fwd_sram<true>(rhs, s_fast_rhs, loc_rhs, r_f32);
+            if (do_warm) {
+                launch_P_fwd_sram<false>(r_f32, s_fast_rhs, loc_rhs);
+            } else {
+                launch_P_fwd_sram<true>(rhs, s_fast_rhs, loc_rhs, r_f32);
+            }
             if (n_loc > 0) {
                 launch_fused_sram_cheb_loc<float, 32, BFloat16, true>(loc_rhs, loc_u);
             }
@@ -4735,12 +5203,15 @@ public:
                 const auto fast_res = mg2d.solve_batched_out(d_kappa2_f32, s_fast_rhs, s_fast_u, fast_u_alt, mg_vcycles);
 
                 if (is_penult) {
-                    launch_P_bwd_fused_sram(fast_res, loc_u, x32, x_out, dx_f32, gz_f32, 2, inv_dc, w_c, mom, true, true);
+                    launch_P_bwd_fused_sram(fast_res, loc_u, x32, x_out, dx_f32, gz_f32, do_warm ? 3 : 2, inv_dc, w_c, mom, true, true);
                 } else if (is_last) {
                     launch_P_bwd_fused_sram(fast_res, loc_u, x_out, x_out, dx_f32, gz_f32, 2, inv_dc, w_c, mom, false, need_final_gz);
                 } else {
                     launch_P_bwd_fused_sram(fast_res, loc_u, x32, x32, dx_f32, gz_f32, 2, inv_dc, w_c, mom, true, true);
                 }
+            }
+            if (snapshot_warm && dphi_prev_.data() != nullptr) {
+                snapshot_dphi_prev(x_out, dphi_prev_);
             }
             return;
         }
@@ -4757,12 +5228,18 @@ public:
 
             const bool is_first_stage = (st == 0);
             const bool is_last_stage  = (st + 1 == n_stages);
+            const bool from_zero      = is_first_stage && !do_warm;
 
             // Sweep 0 of stage st:
-            //   - Stage 0: P_fwd(rhs) + snapshot FP32 s_r32 = float(rhs)
-            //   - Stage st >= 1: EXACT FP64 defect residual r = rhs - H_64*x_out + snapshot s_r32 + P_fwd(r)
+            //   - Cold Stage 0: P_fwd(rhs) + snapshot FP32 r_f32 = float(rhs)
+            //   - Warm Stage 0: r_f32 ALREADY holds exact FP64 r_0 = b - alpha* H_64(x_prev) -> P_fwd(r_f32)
+            //   - Stage st >= 1: EXACT FP64 defect residual r = rhs - H_64*x_out + snapshot r_f32 + P_fwd(r)
             if (is_first_stage) {
-                launch_P_fwd_sram<true>(rhs, s_fast_rhs, loc_rhs, r_f32);
+                if (do_warm) {
+                    launch_P_fwd_sram<false>(r_f32, s_fast_rhs, loc_rhs);
+                } else {
+                    launch_P_fwd_sram<true>(rhs, s_fast_rhs, loc_rhs, r_f32);
+                }
             } else {
                 launch_H_res_P_fwd_sram<true>(rhs, x_out, gz_f32, s_fast_rhs, loc_rhs, r_f32);
             }
@@ -4773,11 +5250,7 @@ public:
 
             if (ns == 1) {
                 const bool need_gz = (!is_last_stage) || need_final_gz;
-                if (is_first_stage) {
-                    launch_P_bwd_fused_sram(fast_res0, loc_u, x_out, x_out, dx_f32, gz_f32, 1, inv_dc, 0.0, 0.0, false, need_gz);
-                } else {
-                    launch_P_bwd_fused_sram(fast_res0, loc_u, x_out, x_out, dx_f32, gz_f32, 4, inv_dc, 0.0, 0.0, false, need_gz);
-                }
+                launch_P_bwd_fused_sram(fast_res0, loc_u, x_out, x_out, dx_f32, gz_f32, from_zero ? 1 : 4, inv_dc, 0.0, 0.0, false, need_gz);
                 continue;
             }
 
@@ -4804,13 +5277,12 @@ public:
                     launch_P_bwd_fused_sram(fast_res, loc_u, x32, x32, dx_f32, gz_f32, 2, inv_dc, w_c, mom, true, true);
                 } else {
                     const bool need_gz = (!is_last_stage) || need_final_gz;
-                    if (is_first_stage) {
-                        launch_P_bwd_fused_sram(fast_res, loc_u, x32, x_out, dx_f32, gz_f32, 2, inv_dc, w_c, mom, false, need_gz);
-                    } else {
-                        launch_P_bwd_fused_sram(fast_res, loc_u, x32, x_out, dx_f32, gz_f32, 3, inv_dc, w_c, mom, false, need_gz);
-                    }
+                    launch_P_bwd_fused_sram(fast_res, loc_u, x32, x_out, dx_f32, gz_f32, from_zero ? 2 : 3, inv_dc, w_c, mom, false, need_gz);
                 }
             }
+        }
+        if (snapshot_warm && dphi_prev_.data() != nullptr) {
+            snapshot_dphi_prev(x_out, dphi_prev_);
         }
     }
 
@@ -4819,8 +5291,10 @@ public:
     // Fast path (fp16_local=true):
     //   - 2-stage Mixed-Precision FP32 inner Chebyshev + 1x exact FP64 defect correction (HELM-P1)
     //   - Flat-column 1D LUT + 32x4 low-barrier H_res_P_fwd + 128-col Phase-3 P_bwd + BF16 wmma (HELM-P3)
-    //   - Tiered local-mode Chebyshev HALO=6/3/2 (HELM-P4) + Hybrid V(2,2)/V(1,1) 64x32 MG2D (HELM-P5)
+    //   - Tiered local-mode Chebyshev HALO=6/3/2 (HELM-P4) + Hybrid V(2,2)/V(1,1) BF16-coarse MG2D (HELM-P5)
+    //   - Damped BF16 warm-start x_0 = alpha * dphi_prev_ (HELM-P6, 8 -> 6 outer iters on steady steps!)
     //   - Cached CUDA Graph execution eliminating ~112-120 host launches/step (HELM-P7b)
+    //   - Optional ext_r32 alias hook (e.g. dead dphi_diab_, -1.83 GiB VRAM!)
     // Returns final true relative residual ||b - H x||_2 / ||b||_2 (optional when compute_final_res=true).
     double solve_fused_chebyshev(const GaleView3D<double>& rhs,
                                  const GaleView3D<double>& x_out,
@@ -4828,19 +5302,23 @@ public:
                                  bool fp16_local = true,
                                  bool compute_final_res = true,
                                  const GaleView3D<float>& ext_loc_u = GaleView3D<float>(),
-                                 bool keep_final_gz = false) const {
+                                 bool keep_final_gz = false,
+                                 const GaleView3D<float>& ext_r32 = GaleView3D<float>()) const {
         const int ny_l = ny, nx_l = nx, nz_l = nz;
-        const int iters = (n_iters > 0) ? n_iters : settings.cheb_outer_iters;
+        const int cold_iters = (n_iters > 0) ? n_iters : settings.cheb_outer_iters;
 
         double n0 = 1.0;
         if (compute_final_res) {
             n0 = norm3d(rhs);
             if (!std::isfinite(n0)) {
+                reset_warm_start();
                 return std::numeric_limits<double>::quiet_NaN();
             }
             if (n0 == 0.0) {
                 Kokkos::deep_copy(x_out, 0.0);
                 if (keep_final_gz) Kokkos::deep_copy(s_gz, 0.0f);
+                reset_warm_start();
+                last_iters_used_ = 0;
                 return 0.0;
             }
         }
@@ -4853,6 +5331,63 @@ public:
 
         if (fp16_local) {
             const bool need_final_gz = compute_final_res || keep_final_gz;
+            const double kappa       = cheb_lmax / std::max(1.0e-6, cheb_lmin);
+            const bool warm_enabled  = settings.helm_warm_start && warm_start_allowed_ &&
+                                       (settings.helm_warm_damp > 0.0f) &&
+                                       (cold_iters >= 4) && (x_out.data() != rhs.data()) &&
+                                       (kappa <= 2.85);
+            const float warm_damp    = std::max(0.0f, std::min(1.0f, settings.helm_warm_damp));
+            bool warm_active         = false;
+            bool snapshot_warm       = false;
+            int  iters               = cold_iters;
+
+            if (warm_enabled) {
+                const void* cur_rhs_ptr  = static_cast<const void*>(rhs.data());
+                const void* cur_x_ptr    = static_cast<const void*>(x_out.data());
+                const bool  same_bufs    = (warm_rhs_ptr_ == cur_rhs_ptr) && (warm_x_ptr_ == cur_x_ptr);
+                const bool  foreign_bufs = (warm_rhs_ptr_ != nullptr || warm_x_ptr_ != nullptr) && !same_bufs;
+
+                if (foreign_bufs) {
+                    reset_warm_start();
+                } else {
+                    const int n_warm_teams = ((ny_l + WARM_DOT_JT - 1) / WARM_DOT_JT) *
+                                             ((nx_l + WARM_DOT_IT - 1) / WARM_DOT_IT);
+                    if (static_cast<int>(dphi_prev_.extent(0)) != ny_l ||
+                        static_cast<int>(dphi_prev_.extent(1)) != nx_l ||
+                        static_cast<int>(dphi_prev_.extent(2)) != nz_l ||
+                        static_cast<int>(d_warm_tdot_.extent(0)) != n_warm_teams) {
+                        dphi_prev_   = GaleView3D<BFloat16>("gale3d.dphi_prev", ny_l, nx_l, nz_l);
+                        d_warm_tdot_ = View2D<double>("gale3d.d_warm_tdot", n_warm_teams, 2);
+                        reset_warm_start();
+                        reset_cuda_graph_cache();
+                    }
+
+                    bool jump_too_large = false;
+                    if (warm_valid_ && compute_final_res && warm_rhs_norm_ > 0.0) {
+                        const double ratio = n0 / warm_rhs_norm_;
+                        if (ratio < 0.25 || ratio > 4.0) {
+                            jump_too_large = true;
+                        }
+                    }
+
+                    if (warm_valid_ && same_bufs && !jump_too_large) {
+                        warm_active = true;
+                        if (settings.cheb_outer_iters_warm > 0) {
+                            int wi = std::max(4, std::min(cold_iters, settings.cheb_outer_iters_warm));
+                            if (kappa > 2.2) {
+                                wi = std::max(wi, std::min(cold_iters, 7));
+                            }
+                            iters = wi;
+                        }
+                    }
+                    snapshot_warm = true;
+                    warm_rhs_ptr_ = cur_rhs_ptr;
+                    warm_x_ptr_   = cur_x_ptr;
+                }
+            } else if (warm_valid_) {
+                reset_warm_start();
+            }
+
             GaleView3D<float> x32;
             const bool has_ext = (static_cast<int>(ext_loc_u.extent(0)) == ny_l) &&
                                  (static_cast<int>(ext_loc_u.extent(1)) == nx_l) &&
@@ -4869,44 +5404,84 @@ public:
                 x32 = s_x32_fb;
             }
 
+            GaleView3D<float> r32;
+            const bool has_ext_r32 = (static_cast<int>(ext_r32.extent(0)) == ny_l) &&
+                                     (static_cast<int>(ext_r32.extent(1)) == nx_l) &&
+                                     (static_cast<int>(ext_r32.extent(2)) == nz_l) &&
+                                     (ext_r32.data() != nullptr) &&
+                                     (ext_r32.data() != x32.data());
+            const bool has_bound_r32 = (!has_ext_r32) &&
+                                       (static_cast<int>(ext_r32_bound_.extent(0)) == ny_l) &&
+                                       (static_cast<int>(ext_r32_bound_.extent(1)) == nx_l) &&
+                                       (static_cast<int>(ext_r32_bound_.extent(2)) == nz_l) &&
+                                       (ext_r32_bound_.data() != nullptr) &&
+                                       (ext_r32_bound_.data() != x32.data());
+            if (has_ext_r32) {
+                r32 = ext_r32;
+            } else if (has_bound_r32) {
+                r32 = ext_r32_bound_;
+            } else if (iters >= 4 && x_out.data() != rhs.data()) {
+                if (static_cast<int>(s_r32.extent(0)) != ny_l ||
+                    static_cast<int>(s_r32.extent(1)) != nx_l ||
+                    static_cast<int>(s_r32.extent(2)) != nz_l) {
+                    s_r32 = GaleView3D<float>("gale3d.s_r32", ny_l, nx_l, nz_l);
+                    reset_cuda_graph_cache();
+                }
+                r32 = s_r32;
+            }
+
+            last_iters_used_ = iters;
+            bool launched_graph = false;
+
 #if defined(KOKKOS_ENABLE_CUDA)
             static const bool graph_enabled = []() {
                 const char* env = std::getenv("ECHO_HELM_NO_GRAPH");
                 return !(env && env[0] == '1');
             }();
-            if (graph_enabled && cuda_graph_cache_ && !cuda_graph_cache_->disabled) {
+            // Capture steady-state path only (warm graph when warm_enabled, cold graph otherwise)
+            // so rare one-off cold/post-DA steps never evict the cached warm CUDA Graph!
+            const bool allow_graph = (!warm_enabled) || warm_active;
+            if (graph_enabled && allow_graph && cuda_graph_cache_ && !cuda_graph_cache_->disabled) {
                 auto& gc = *cuda_graph_cache_;
                 cudaStream_t stream = ExecSpace().cuda_stream();
                 if (stream != nullptr) {
+                    const void* dprev_ptr = snapshot_warm ? static_cast<const void*>(dphi_prev_.data()) : nullptr;
                     const bool match = gc.captured &&
-                                       gc.rhs_ptr    == static_cast<const void*>(rhs.data()) &&
-                                       gc.x_out_ptr  == static_cast<const void*>(x_out.data()) &&
-                                       gc.x32_ptr    == static_cast<const void*>(x32.data()) &&
-                                       gc.iters      == iters &&
-                                       gc.mg_vcycles == mg_vcycles &&
-                                       gc.cheb_lmin  == cheb_lmin &&
-                                       gc.cheb_lmax  == cheb_lmax &&
-                                       gc.need_gz    == need_final_gz;
+                                       gc.rhs_ptr       == static_cast<const void*>(rhs.data()) &&
+                                       gc.x_out_ptr     == static_cast<const void*>(x_out.data()) &&
+                                       gc.x32_ptr       == static_cast<const void*>(x32.data()) &&
+                                       gc.r32_ptr       == static_cast<const void*>(r32.data()) &&
+                                       gc.dphi_prev_ptr == dprev_ptr &&
+                                       gc.iters         == iters &&
+                                       gc.mg_vcycles    == mg_vcycles &&
+                                       gc.cheb_lmin     == cheb_lmin &&
+                                       gc.cheb_lmax     == cheb_lmax &&
+                                       gc.need_gz       == need_final_gz &&
+                                       gc.warm_active   == warm_active &&
+                                       gc.warm_damp     == warm_damp &&
+                                       gc.snapshot_warm == snapshot_warm;
                     if (match) {
                         if (cudaGraphLaunch(gc.exec, stream) == cudaSuccess) {
-                            if (!compute_final_res) return 0.0;
-                            return compute_H_res_norm_fused(rhs, x_out, s_gz) / n0;
+                            launched_graph = true;
+                        } else {
+                            cudaGetLastError();
+                            gc.reset();
+                            gc.disabled = true;
                         }
-                        cudaGetLastError();
-                        gc.reset();
-                        gc.disabled = true;
-                    } else if (!gc.warmed_up) {
-                        // First solve warms up Kokkos TeamPolicy cudaFuncSetAttribute & scratch pools
+                    } else if (!gc.warmed_up || gc.warm_active != warm_active) {
+                        // Warm up Kokkos TeamPolicy cudaFuncSetAttribute & scratch pools for this mode
                         // before stream capture (illegal to call cudaFuncSetAttribute inside capture!)
-                        run_fused_chebyshev_body(rhs, x_out, x32, iters, need_final_gz);
-                        gc.warmed_up = true;
-                        if (!compute_final_res) return 0.0;
-                        return compute_H_res_norm_fused(rhs, x_out, s_gz) / n0;
+                        run_fused_chebyshev_body(rhs, x_out, x32, r32, iters, need_final_gz,
+                                                 warm_active, static_cast<double>(warm_damp), snapshot_warm);
+                        gc.warm_active = warm_active;
+                        gc.warmed_up   = true;
+                        launched_graph = true;
                     } else {
                         gc.reset();
                         Kokkos::fence();
                         if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                            run_fused_chebyshev_body(rhs, x_out, x32, iters, need_final_gz);
+                            run_fused_chebyshev_body(rhs, x_out, x32, r32, iters, need_final_gz,
+                                                     warm_active, static_cast<double>(warm_damp), snapshot_warm);
                             cudaError_t end_err = cudaStreamEndCapture(stream, &gc.graph);
                             if (end_err == cudaSuccess && gc.graph != nullptr) {
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
@@ -4915,24 +5490,30 @@ public:
                                 cudaError_t inst_err = cudaGraphInstantiate(&gc.exec, gc.graph, nullptr, nullptr, 0);
 #endif
                                 if (inst_err == cudaSuccess && gc.exec != nullptr) {
-                                    gc.rhs_ptr    = static_cast<const void*>(rhs.data());
-                                    gc.x_out_ptr  = static_cast<const void*>(x_out.data());
-                                    gc.x32_ptr    = static_cast<const void*>(x32.data());
-                                    gc.iters      = iters;
-                                    gc.mg_vcycles = mg_vcycles;
-                                    gc.cheb_lmin  = cheb_lmin;
-                                    gc.cheb_lmax  = cheb_lmax;
-                                    gc.need_gz    = need_final_gz;
-                                    gc.captured   = true;
+                                    gc.rhs_ptr       = static_cast<const void*>(rhs.data());
+                                    gc.x_out_ptr     = static_cast<const void*>(x_out.data());
+                                    gc.x32_ptr       = static_cast<const void*>(x32.data());
+                                    gc.r32_ptr       = static_cast<const void*>(r32.data());
+                                    gc.dphi_prev_ptr = dprev_ptr;
+                                    gc.iters         = iters;
+                                    gc.mg_vcycles    = mg_vcycles;
+                                    gc.cheb_lmin     = cheb_lmin;
+                                    gc.cheb_lmax     = cheb_lmax;
+                                    gc.need_gz       = need_final_gz;
+                                    gc.warm_active   = warm_active;
+                                    gc.warm_damp     = warm_damp;
+                                    gc.snapshot_warm = snapshot_warm;
+                                    gc.captured      = true;
                                     if (cudaGraphLaunch(gc.exec, stream) == cudaSuccess) {
-                                        if (!compute_final_res) return 0.0;
-                                        return compute_H_res_norm_fused(rhs, x_out, s_gz) / n0;
+                                        launched_graph = true;
                                     }
                                 }
                             }
-                            cudaGetLastError();
-                            gc.reset();
-                            gc.disabled = true;
+                            if (!launched_graph) {
+                                cudaGetLastError();
+                                gc.reset();
+                                gc.disabled = true;
+                            }
                         } else {
                             cudaGetLastError();
                             gc.disabled = true;
@@ -4941,13 +5522,27 @@ public:
                 }
             }
 #endif
-            run_fused_chebyshev_body(rhs, x_out, x32, iters, need_final_gz);
+            if (!launched_graph) {
+                run_fused_chebyshev_body(rhs, x_out, x32, r32, iters, need_final_gz,
+                                         warm_active, static_cast<double>(warm_damp), snapshot_warm);
+            }
+
+            if (snapshot_warm) {
+                warm_valid_    = true;
+                warm_rhs_norm_ = compute_final_res ? n0 : 0.0;
+            }
 
             if (!compute_final_res) return 0.0;
-            return compute_H_res_norm_fused(rhs, x_out, s_gz) / n0;
+            const double rel = compute_H_res_norm_fused(rhs, x_out, s_gz) / n0;
+            if (!std::isfinite(rel)) {
+                reset_warm_start();
+            }
+            return rel;
         }
 
         // Exact FP64 local-mode Chebyshev path (fp16_local == false, diagnostic/test path)
+        const int iters = cold_iters;
+        last_iters_used_ = iters;
         GaleView3D<double> xkm1("gale3d.cheb_xkm1_d", ny_l, nx_l, nz_l);
         GaleView3D<double> tmp("gale3d.cheb_tmp_d", ny_l, nx_l, nz_l);
         apply_P_inv(rhs, tmp, false);

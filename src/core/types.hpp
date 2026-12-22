@@ -388,6 +388,9 @@ struct GaleSettings {
     bool   enable_hazards           = false;
     bool   enable_ab2_traj          = true;  // 2nd-order AB2 horizontal trajectories (1.5*u^n - 0.5*u^{n-1}) using post-physics winds
     double ab2_max_vram_gib         = 4.0;   // Auto-gate: disable AB2 history if FP32 (u+v) exceeds cap [GiB] (<0 unlimited, 0 disables)
+    bool   helm_warm_start          = true;  // HELM-P6: damped BF16 dphi_prev warm-start across consecutive steps
+    float  helm_warm_damp           = 0.8f;  // HELM-P6: damping factor alpha in x_0 = alpha * dphi_prev
+    int    cheb_outer_iters_warm    = 6;     // HELM-P6: warm-started outer Chebyshev iterations (cold uses cheb_outer_iters)
 };
 
 // Selectable dynamical core backend
