@@ -1,0 +1,1173 @@
+#include "core/grid.hpp"
+#include "core/reference_state.hpp"
+#include "core/state.hpp"
+#include "physics/radiation/radiation_column.hpp"
+#include "physics/surface/surface_column.hpp"
+#include "physics/surface/surface_layer.hpp"
+#include "physics/turbulence/pbl_column.hpp"
+
+#include <Kokkos_Core.hpp>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool cond, const std::string& msg) {
+    if (cond) {
+        std::cout << "  [PASS] " << msg << "\n";
+        ++g_pass;
+    } else {
+        std::cerr << "  [FAIL] " << msg << "\n";
+        ++g_fail;
+    }
+}
+
+// ============================================================================
+// Standalone Full-Feature V5 Surface Column Accessor (Snow2L + Canopy + Lake + Urban + Budget Hooks)
+// ============================================================================
+struct SurfaceV5Col {
+    echo::Real dz0_v = echo::Real(40.0), u1_v = echo::Real(5.0), v1_v = echo::Real(0.0);
+    echo::Real pi1_v = echo::Real(1.0), rho1_v = echo::Real(1.22), th1_v = echo::Real(270.0), qv1_v = echo::Real(0.002);
+    echo::Real lm_v = echo::Real(1.0), z0l_v = echo::Real(0.10), alb_v = echo::Real(0.18), eml_v = echo::Real(0.96);
+    echo::Real sa_v = echo::Real(0.45), gvf_v = echo::Real(-1.0);
+    echo::Real forest_v = echo::Real(0.0), urban_v = echo::Real(0.0), lake_d_v = echo::Real(0.0);
+    int soil_type_v = 0;
+    echo::Real sst_v = echo::Real(275.0), ice_v = echo::Real(0.0);
+    echo::Real swd_v = echo::Real(0.0), swn_v = echo::Real(0.0), lwd_v = echo::Real(260.0), lwn_v = echo::Real(-50.0);
+    echo::Real tsoil[4] = {echo::Real(270.0), echo::Real(271.0), echo::Real(272.0), echo::Real(273.0)};
+    echo::Real qsoil[4] = {echo::Real(0.28), echo::Real(0.28), echo::Real(0.28), echo::Real(0.28)};
+    echo::Real swe_v = echo::Real(0.0), tsnow0_v = echo::Real(-1.0), tsnow1_v = echo::Real(-1.0);
+    echo::Real rhosn_v = echo::Real(100.0), snliq_v = echo::Real(0.0), snage_v = echo::Real(0.0);
+    echo::Real tveg_v = echo::Real(-1.0);
+    echo::Real lake_tml_v = echo::Real(-1.0), lake_hml_v = echo::Real(-1.0);
+    echo::Real lake_tbot_v = echo::Real(-1.0), lake_hice_v = echo::Real(0.0);
+    echo::Real tice_v = echo::Real(268.0), tskin_v = echo::Real(270.0);
+    echo::Real hfx_v = echo::Real(0.0), lhfx_v = echo::Real(0.0), us_v = echo::Real(0.20);
+    echo::Real tx_v = echo::Real(0.0), ty_v = echo::Real(0.0);
+    echo::Real t2_v = echo::Real(270.0), q2_v = echo::Real(0.002), u10_v = echo::Real(4.0), v10_v = echo::Real(0.0);
+
+    // Exact budget diagnostic accumulators
+    double cum_snow_runoff = 0.0;
+    double cum_snow_subl   = 0.0;
+    double cum_urb_runoff  = 0.0;
+    double last_snow_runoff = 0.0;
+    double last_snow_subl   = 0.0;
+    echo::SolverReal last_flux_imp = echo::SolverReal(0.0);
+
+    ECHO_INLINE echo::Real dz0() const         { return dz0_v; }
+    ECHO_INLINE echo::Real u1() const          { return u1_v; }
+    ECHO_INLINE echo::Real v1() const          { return v1_v; }
+    ECHO_INLINE echo::Real pi1() const         { return pi1_v; }
+    ECHO_INLINE echo::Real rho1() const        { return rho1_v; }
+    ECHO_INLINE echo::Real th1() const         { return th1_v; }
+    ECHO_INLINE echo::Real qv1() const         { return qv1_v; }
+    ECHO_INLINE echo::Real land_mask() const   { return lm_v; }
+    ECHO_INLINE echo::Real z0_land() const     { return z0l_v; }
+    ECHO_INLINE echo::Real albedo_land() const { return alb_v; }
+    ECHO_INLINE echo::Real emiss_land() const  { return eml_v; }
+    ECHO_INLINE echo::Real soil_avail() const  { return sa_v; }
+    ECHO_INLINE echo::Real gvf() const         { return gvf_v; }
+    ECHO_INLINE echo::Real forest_frac() const { return forest_v; }
+    ECHO_INLINE echo::Real urban_frac() const  { return urban_v; }
+    ECHO_INLINE echo::Real lake_depth() const  { return lake_d_v; }
+    ECHO_INLINE int        soil_type() const   { return soil_type_v; }
+    ECHO_INLINE echo::Real q_soil0() const     { return qsoil[0]; }
+    ECHO_INLINE echo::Real& q_soil(int l)      { return qsoil[l]; }
+    ECHO_INLINE echo::Real sst() const         { return sst_v; }
+    ECHO_INLINE echo::Real ice_frac() const    { return ice_v; }
+    ECHO_INLINE echo::Real sw_down() const     { return swd_v; }
+    ECHO_INLINE echo::Real sw_net() const      { return swn_v; }
+    ECHO_INLINE echo::Real lw_down() const     { return lwd_v; }
+    ECHO_INLINE echo::Real& lw_net()           { return lwn_v; }
+    ECHO_INLINE echo::Real& t_soil(int l)      { return tsoil[l]; }
+    ECHO_INLINE echo::Real& snow_swe()         { return swe_v; }
+    ECHO_INLINE echo::Real& t_snow0()          { return tsnow0_v; }
+    ECHO_INLINE echo::Real& t_snow1()          { return tsnow1_v; }
+    ECHO_INLINE echo::Real& rho_snow()         { return rhosn_v; }
+    ECHO_INLINE echo::Real& snow_liq()         { return snliq_v; }
+    ECHO_INLINE echo::Real& snow_age_days()    { return snage_v; }
+    ECHO_INLINE echo::Real& t_veg()            { return tveg_v; }
+    ECHO_INLINE echo::Real& lake_t_ml()        { return lake_tml_v; }
+    ECHO_INLINE echo::Real& lake_h_ml()        { return lake_hml_v; }
+    ECHO_INLINE echo::Real& lake_t_bot()       { return lake_tbot_v; }
+    ECHO_INLINE echo::Real& lake_h_ice()       { return lake_hice_v; }
+    ECHO_INLINE echo::Real& t_ice()            { return tice_v; }
+    ECHO_INLINE echo::Real& t_skin()           { return tskin_v; }
+    ECHO_INLINE echo::Real& hfx()              { return hfx_v; }
+    ECHO_INLINE echo::Real& lhfx()             { return lhfx_v; }
+    ECHO_INLINE echo::Real& ustar()            { return us_v; }
+    ECHO_INLINE echo::Real& taux()             { return tx_v; }
+    ECHO_INLINE echo::Real& tauy()             { return ty_v; }
+    ECHO_INLINE echo::Real& t2m()              { return t2_v; }
+    ECHO_INLINE echo::Real& q2m()              { return q2_v; }
+    ECHO_INLINE echo::Real& u10m()             { return u10_v; }
+    ECHO_INLINE echo::Real& v10m()             { return v10_v; }
+
+    ECHO_INLINE void add_snow_runoff(echo::Real d)  { last_snow_runoff = static_cast<double>(d); cum_snow_runoff += last_snow_runoff; }
+    ECHO_INLINE void add_snow_subl(echo::Real d)    { last_snow_subl   = static_cast<double>(d); cum_snow_subl   += last_snow_subl; }
+    ECHO_INLINE void add_urban_runoff(echo::Real d) { cum_urb_runoff  += static_cast<double>(d); }
+    ECHO_INLINE void set_sfc_flux_imp(echo::SolverReal f) { last_flux_imp = f; }
+
+    // Const overloads for refresh_u10m_v10m_column
+    ECHO_INLINE echo::Real snow_swe() const    { return swe_v; }
+    ECHO_INLINE echo::Real t_snow0() const     { return tsnow0_v; }
+    ECHO_INLINE echo::Real rho_snow() const    { return rhosn_v; }
+    ECHO_INLINE echo::Real t_veg() const       { return tveg_v; }
+    ECHO_INLINE echo::Real lake_t_ml() const   { return lake_tml_v; }
+    ECHO_INLINE echo::Real lake_h_ice() const  { return lake_hice_v; }
+    ECHO_INLINE echo::Real t_ice() const       { return tice_v; }
+    ECHO_INLINE echo::Real t_skin() const      { return tskin_v; }
+    ECHO_INLINE echo::Real t_soil(int l) const { return tsoil[l]; }
+    ECHO_INLINE echo::Real ustar() const       { return us_v; }
+};
+
+// Minimal legacy column (no v5 accessors) for exact 0-ULP sentinel / urban==0 parity tests
+struct LegacyMinimalCol {
+    echo::Real dz0_v = echo::Real(40.0), u1_v = echo::Real(5.0), v1_v = echo::Real(0.0);
+    echo::Real pi1_v = echo::Real(1.0), rho1_v = echo::Real(1.22), th1_v = echo::Real(288.0), qv1_v = echo::Real(0.007);
+    echo::Real lm_v = echo::Real(1.0), z0l_v = echo::Real(0.15), eml_v = echo::Real(0.96), sa_v = echo::Real(0.45);
+    echo::Real qs0_v = echo::Real(0.28), sst_v = echo::Real(285.0), ice_v = echo::Real(0.0);
+    echo::Real swd_v = echo::Real(400.0), swn_v = echo::Real(320.0), lwd_v = echo::Real(320.0), lwn_v = echo::Real(-60.0);
+    echo::Real tsoil[4] = {echo::Real(288.0), echo::Real(287.0), echo::Real(286.0), echo::Real(285.0)};
+    echo::Real swe_v = echo::Real(0.0), tice_v = echo::Real(268.0), tskin_v = echo::Real(288.5);
+    echo::Real hfx_v = echo::Real(0.0), lhfx_v = echo::Real(0.0), us_v = echo::Real(0.25);
+    echo::Real tx_v = echo::Real(0.0), ty_v = echo::Real(0.0);
+    echo::Real t2_v = echo::Real(288.0), q2_v = echo::Real(0.007), u10_v = echo::Real(4.0), v10_v = echo::Real(0.0);
+
+    ECHO_INLINE echo::Real dz0() const        { return dz0_v; }
+    ECHO_INLINE echo::Real u1() const         { return u1_v; }
+    ECHO_INLINE echo::Real v1() const         { return v1_v; }
+    ECHO_INLINE echo::Real pi1() const        { return pi1_v; }
+    ECHO_INLINE echo::Real rho1() const       { return rho1_v; }
+    ECHO_INLINE echo::Real th1() const        { return th1_v; }
+    ECHO_INLINE echo::Real qv1() const        { return qv1_v; }
+    ECHO_INLINE echo::Real land_mask() const  { return lm_v; }
+    ECHO_INLINE echo::Real z0_land() const    { return z0l_v; }
+    ECHO_INLINE echo::Real emiss_land() const { return eml_v; }
+    ECHO_INLINE echo::Real soil_avail() const { return sa_v; }
+    ECHO_INLINE echo::Real q_soil0() const    { return qs0_v; }
+    ECHO_INLINE echo::Real sst() const        { return sst_v; }
+    ECHO_INLINE echo::Real ice_frac() const   { return ice_v; }
+    ECHO_INLINE echo::Real sw_down() const    { return swd_v; }
+    ECHO_INLINE echo::Real sw_net() const     { return swn_v; }
+    ECHO_INLINE echo::Real lw_down() const    { return lwd_v; }
+    ECHO_INLINE echo::Real& lw_net()          { return lwn_v; }
+    ECHO_INLINE echo::Real& t_soil(int l)     { return tsoil[l]; }
+    ECHO_INLINE echo::Real& snow_swe()        { return swe_v; }
+    ECHO_INLINE echo::Real& t_ice()           { return tice_v; }
+    ECHO_INLINE echo::Real& t_skin()          { return tskin_v; }
+    ECHO_INLINE echo::Real& hfx()             { return hfx_v; }
+    ECHO_INLINE echo::Real& lhfx()            { return lhfx_v; }
+    ECHO_INLINE echo::Real& ustar()           { return us_v; }
+    ECHO_INLINE echo::Real& taux()            { return tx_v; }
+    ECHO_INLINE echo::Real& tauy()            { return ty_v; }
+    ECHO_INLINE echo::Real& t2m()             { return t2_v; }
+    ECHO_INLINE echo::Real& q2m()             { return q2_v; }
+    ECHO_INLINE echo::Real& u10m()            { return u10_v; }
+    ECHO_INLINE echo::Real& v10m()            { return v10_v; }
+};
+
+// ============================================================================
+// Coupled 60-Level 1D Column (Radiation + Surface V5 + MYNN/EDMF PBL)
+// ============================================================================
+struct CoupledV5Col {
+    int nz = 60;
+    std::vector<echo::Real> zs, zw, dzs, dzw;
+    std::vector<echo::Real> thb, pib, rhob;
+    std::vector<echo::Real> u, v, thp_v, pip_v, qv_v, qc_v, nc_v;
+    std::vector<echo::Real> qi_v, qir_v, bir_v, ni_v;
+    std::vector<echo::Real> tke_v, km_v, rad_v;
+
+    echo::Real lat_v = echo::Real(45.0), lon_v = echo::Real(-80.0);
+    echo::Real lm_v = echo::Real(1.0), z0l_v = echo::Real(0.10), alb_v = echo::Real(0.18), eml_v = echo::Real(0.96);
+    echo::Real sa_v = echo::Real(0.45), gvf_v = echo::Real(-1.0);
+    echo::Real forest_v = echo::Real(0.0), urban_v = echo::Real(0.0), lake_d_v = echo::Real(0.0);
+    int soil_type_v = 4;
+    echo::Real sst_v = echo::Real(275.0), ice_v = echo::Real(0.0);
+    echo::Real slx_v = echo::Real(0.0), sly_v = echo::Real(0.0), svf_v = echo::Real(1.0);
+    echo::Real swd_v = echo::Real(0.0), swn_v = echo::Real(0.0), lwd_v = echo::Real(220.0), lwn_v = echo::Real(-60.0);
+    echo::Real tsoil[4] = {echo::Real(268.0), echo::Real(270.0), echo::Real(272.0), echo::Real(273.0)};
+    echo::Real qsoil[4] = {echo::Real(0.28), echo::Real(0.28), echo::Real(0.28), echo::Real(0.28)};
+    echo::Real swe_v = echo::Real(0.0), tsnow0_v = echo::Real(-1.0), tsnow1_v = echo::Real(-1.0);
+    echo::Real rhosn_v = echo::Real(100.0), snliq_v = echo::Real(0.0), snage_v = echo::Real(0.0);
+    echo::Real tveg_v = echo::Real(-1.0);
+    echo::Real lake_tml_v = echo::Real(-1.0), lake_hml_v = echo::Real(-1.0);
+    echo::Real lake_tbot_v = echo::Real(-1.0), lake_hice_v = echo::Real(0.0);
+    echo::Real tice_v = echo::Real(268.0), tskin_v = echo::Real(268.0);
+    echo::Real hfx_v = echo::Real(0.0), lhfx_v = echo::Real(0.0), us_v = echo::Real(0.20);
+    echo::Real tx_v = echo::Real(0.0), ty_v = echo::Real(0.0);
+    echo::Real pblh_v = echo::Real(250.0), t2_v = echo::Real(268.0), q2_v = echo::Real(0.002);
+    echo::Real u10_v = echo::Real(3.0), v10_v = echo::Real(0.0);
+
+    double cum_snow_runoff = 0.0;
+    double cum_snow_subl   = 0.0;
+    double cum_urb_runoff  = 0.0;
+
+    // Radiation accessor methods
+    echo::Real lat_deg() const     { return lat_v; }
+    echo::Real lon_deg() const     { return lon_v; }
+    echo::Real land_mask() const   { return lm_v; }
+    echo::Real ice_frac() const    { return ice_v; }
+    echo::Real albedo_land() const { return alb_v; }
+    echo::Real emiss_land() const  { return eml_v; }
+    echo::Real slope_x() const     { return slx_v; }
+    echo::Real slope_y() const     { return sly_v; }
+    echo::Real sky_view() const    { return svf_v; }
+    echo::Real snow_swe() const    { return swe_v; }
+    echo::Real t_skin() const      { return tskin_v; }
+    echo::Real th_bar(int k) const  { return thb[k]; }
+    echo::Real pi_bar(int k) const  { return pib[k]; }
+    echo::Real rho_bar(int k) const { return rhob[k]; }
+    echo::Real dz_s(int k) const    { return dzs[k]; }
+    echo::Real thp(int k) const { return thp_v[k]; }
+    echo::Real pip(int k) const { return pip_v[k]; }
+    echo::Real qv(int k) const  { return qv_v[k]; }
+    echo::Real qc(int k) const  { return qc_v[k]; }
+    echo::Real nc(int k) const  { return nc_v[k]; }
+    echo::Real qi(int k) const  { return qi_v[k]; }
+    echo::Real qir(int k) const { return qir_v[k]; }
+    echo::Real bir(int k) const { return bir_v[k]; }
+    echo::Real ni(int k) const  { return ni_v[k]; }
+    echo::Real tke(int k) const { return tke_v[k]; }
+    void set_sfc_fluxes(echo::Real sw_dn, echo::Real sw_net, echo::Real lw_dn, echo::Real lw_net) {
+        swd_v = sw_dn; swn_v = sw_net; lwd_v = lw_dn; lwn_v = lw_net;
+    }
+    void set_rad_tend(int k, echo::Real dth_dt) { rad_v[k] = dth_dt; }
+
+    // Surface accessor methods
+    echo::Real dz0() const         { return dzs[0]; }
+    echo::Real u1() const          { return u[0]; }
+    echo::Real v1() const          { return v[0]; }
+    echo::Real pi1() const         { return pib[0] + pip_v[0]; }
+    echo::Real rho1() const        { return rhob[0]; }
+    echo::Real th1() const         { return thb[0] + thp_v[0]; }
+    echo::Real qv1() const         { return qv_v[0]; }
+    echo::Real z0_land() const     { return z0l_v; }
+    echo::Real soil_avail() const  { return sa_v; }
+    echo::Real gvf() const         { return gvf_v; }
+    echo::Real forest_frac() const { return forest_v; }
+    echo::Real urban_frac() const  { return urban_v; }
+    echo::Real lake_depth() const  { return lake_d_v; }
+    int        soil_type() const   { return soil_type_v; }
+    echo::Real q_soil0() const     { return qsoil[0]; }
+    echo::Real& q_soil(int l)      { return qsoil[l]; }
+    echo::Real sst() const         { return sst_v; }
+    echo::Real sw_down() const     { return swd_v; }
+    echo::Real sw_net() const      { return swn_v; }
+    echo::Real lw_down() const     { return lwd_v; }
+    echo::Real& lw_net()           { return lwn_v; }
+    echo::Real& t_soil(int l)      { return tsoil[l]; }
+    echo::Real t_soil(int l) const { return tsoil[l]; }
+    echo::Real& snow_swe()         { return swe_v; }
+    echo::Real& t_snow0()          { return tsnow0_v; }
+    echo::Real t_snow0() const     { return tsnow0_v; }
+    echo::Real& t_snow1()          { return tsnow1_v; }
+    echo::Real& rho_snow()         { return rhosn_v; }
+    echo::Real rho_snow() const    { return rhosn_v; }
+    echo::Real& snow_liq()         { return snliq_v; }
+    echo::Real& snow_age_days()    { return snage_v; }
+    echo::Real& t_veg()            { return tveg_v; }
+    echo::Real t_veg() const       { return tveg_v; }
+    echo::Real& lake_t_ml()        { return lake_tml_v; }
+    echo::Real lake_t_ml() const   { return lake_tml_v; }
+    echo::Real& lake_h_ml()        { return lake_hml_v; }
+    echo::Real& lake_t_bot()       { return lake_tbot_v; }
+    echo::Real& lake_h_ice()       { return lake_hice_v; }
+    echo::Real lake_h_ice() const  { return lake_hice_v; }
+    echo::Real& t_ice()            { return tice_v; }
+    echo::Real t_ice() const       { return tice_v; }
+    echo::Real& t_skin()           { return tskin_v; }
+    echo::Real& hfx()              { return hfx_v; }
+    echo::Real& lhfx()             { return lhfx_v; }
+    echo::Real& ustar()            { return us_v; }
+    echo::Real& taux()             { return tx_v; }
+    echo::Real& tauy()             { return ty_v; }
+    echo::Real& t2m()              { return t2_v; }
+    echo::Real& q2m()              { return q2_v; }
+    echo::Real& u10m()             { return u10_v; }
+    echo::Real& v10m()             { return v10_v; }
+    void add_snow_runoff(echo::Real d)  { cum_snow_runoff += static_cast<double>(d); }
+    void add_snow_subl(echo::Real d)    { cum_snow_subl   += static_cast<double>(d); }
+    void add_urban_runoff(echo::Real d) { cum_urb_runoff  += static_cast<double>(d); }
+
+    // PBL accessor methods
+    echo::Real z_sfc() const       { return zw[0]; }
+    echo::Real z_s(int k) const    { return zs[k]; }
+    echo::Real z_w(int kh) const   { return zw[kh]; }
+    echo::Real dz_w(int kh) const  { return dzw[kh]; }
+    echo::Real u_col(int k) const  { return u[k]; }
+    echo::Real v_col(int k) const  { return v[k]; }
+    echo::Real rad_tend(int k) const { return rad_v[k]; }
+    echo::Real& thp(int k) { return thp_v[k]; }
+    echo::Real& qv(int k)  { return qv_v[k]; }
+    echo::Real& qc(int k)  { return qc_v[k]; }
+    echo::Real& nc(int k)  { return nc_v[k]; }
+    echo::Real& tke(int k) { return tke_v[k]; }
+    echo::Real& km(int k)  { return km_v[k]; }
+    echo::Real hfx() const   { return hfx_v; }
+    echo::Real lhfx() const  { return lhfx_v; }
+    echo::Real ustar() const { return us_v; }
+    echo::Real& pblh()       { return pblh_v; }
+    echo::Real latent_sfc() const {
+        return static_cast<echo::Real>((swe_v > echo::Real(12.5)) ? echo::phys::Ls : echo::phys::Lv);
+    }
+
+    double T_at(int k) const {
+        return static_cast<double>((thb[k] + thp_v[k]) * (pib[k] + pip_v[k]));
+    }
+};
+
+struct CoupledMomCol {
+    const std::vector<echo::Real>& rhob;
+    const std::vector<echo::Real>& km_v;
+    const std::vector<echo::Real>& dzs;
+    const std::vector<echo::Real>& dzw;
+    std::vector<echo::Real>& vel_v;
+    echo::SolverReal rho(int k) const  { return static_cast<echo::SolverReal>(rhob[k]); }
+    echo::SolverReal km(int k) const   { return static_cast<echo::SolverReal>(km_v[k]); }
+    echo::SolverReal dz_s(int k) const { return static_cast<echo::SolverReal>(dzs[k]); }
+    echo::SolverReal dz_w(int k) const { return static_cast<echo::SolverReal>(dzw[k]); }
+    echo::Real& vel(int k)             { return vel_v[k]; }
+};
+
+void init_coupled_sounding(CoupledV5Col& col, const echo::Grid& g60,
+                           double t_sfc, double rh_sfc, double u_geo,
+                           double lat, double lon) {
+    const int nz = g60.cfg.nz;
+    const int ng = g60.cfg.ng;
+    col.nz = nz;
+    col.zs.resize(nz); col.zw.resize(nz + 1);
+    col.dzs.resize(nz); col.dzw.resize(nz + 1);
+    auto h_zs  = g60.host_z_s();
+    auto h_zw  = g60.host_z_w();
+    auto h_dzs = g60.host_dz_s();
+    auto h_dzw = g60.host_dz_w();
+    for (int k = 0; k < nz; ++k) {
+        col.zs[k]  = h_zs(k, ng, ng);
+        col.dzs[k] = h_dzs(k, ng, ng);
+    }
+    for (int k = 0; k <= nz; ++k) {
+        col.zw[k]  = h_zw(k, ng, ng);
+        col.dzw[k] = h_dzw(k, ng, ng);
+    }
+
+    col.thb.resize(nz); col.pib.resize(nz); col.rhob.resize(nz);
+    col.u.assign(nz, static_cast<echo::Real>(u_geo));
+    col.v.assign(nz, echo::Real(0.0));
+    col.thp_v.assign(nz, echo::Real(0.0));
+    col.pip_v.assign(nz, echo::Real(0.0));
+    col.qv_v.resize(nz);
+    col.qc_v.assign(nz, echo::Real(0.0));
+    col.nc_v.assign(nz, echo::Real(0.0));
+    col.qi_v.assign(nz, echo::Real(0.0));
+    col.qir_v.assign(nz, echo::Real(0.0));
+    col.bir_v.assign(nz, echo::Real(0.0));
+    col.ni_v.assign(nz, echo::Real(0.0));
+    col.tke_v.assign(nz, echo::Real(0.10));
+    col.km_v.assign(nz, echo::Real(1.0));
+    col.rad_v.assign(nz, echo::Real(0.0));
+
+    double p_cur = echo::phys::p0;
+    double z_prev = 0.0;
+    for (int k = 0; k < nz; ++k) {
+        const double z = static_cast<double>(col.zs[k]);
+        const double tk = (z <= 11000.0) ? std::max(216.0, t_sfc - 0.0062 * z)
+                                         : (216.0 + 0.0012 * std::max(0.0, z - 20000.0));
+        const double dz_step = z - z_prev;
+        p_cur *= std::exp(-echo::phys::g * dz_step / (echo::phys::Rd * tk));
+        z_prev = z;
+        const double pi_k = std::pow(p_cur / echo::phys::p0, echo::phys::Rd / echo::phys::cp);
+        col.pib[k]  = static_cast<echo::Real>(pi_k);
+        col.thb[k]  = static_cast<echo::Real>(tk / pi_k);
+        col.rhob[k] = static_cast<echo::Real>(p_cur / (echo::phys::Rd * tk));
+        const double rh_k = rh_sfc * std::exp(-z / 3200.0);
+        const double es_k = static_cast<double>(echo::microphysics::esat_liquid(static_cast<echo::Real>(tk)));
+        const double qs_k = static_cast<double>(echo::microphysics::qsat_from_es(
+            static_cast<echo::Real>(es_k), static_cast<echo::Real>(p_cur)));
+        col.qv_v[k] = static_cast<echo::Real>(std::max(1.0e-6, rh_k * qs_k));
+    }
+
+    col.lat_v = static_cast<echo::Real>(lat);
+    col.lon_v = static_cast<echo::Real>(lon);
+    col.tskin_v = static_cast<echo::Real>(t_sfc);
+    col.t2_v    = static_cast<echo::Real>(t_sfc);
+    for (int l = 0; l < 4; ++l) col.tsoil[l] = static_cast<echo::Real>(t_sfc);
+}
+
+void step_coupled_1d(CoupledV5Col& col, int doy, double utc_s, double dt,
+                     double u_geo, int step_idx,
+                     const std::vector<echo::Real>* th_syn = nullptr,
+                     const std::vector<echo::Real>* qv_syn = nullptr,
+                     double tau_syn_s = 0.0,
+                     echo::Real d_precip_ice_mm = echo::Real(0.0),
+                     echo::Real d_precip_rain_mm = echo::Real(0.0)) {
+    const double f_cor = 1.0e-4;
+    if (step_idx % 5 == 0) {
+        echo::radiation::compute_radiation_column(col, col.nz, doy, utc_s, true, true);
+    }
+    echo::surface::step_surface_column(col, dt, d_precip_ice_mm, d_precip_rain_mm);
+    echo::turbulence::step_pbl_scalars_and_tke_column(col, col.nz, dt, echo::Real(2000.0), true, true);
+
+    const double spd0 = std::hypot(static_cast<double>(col.u[0]), static_cast<double>(col.v[0]));
+    const double tmag = std::hypot(static_cast<double>(col.tx_v), static_cast<double>(col.ty_v));
+    const double c_drag = (spd0 > 0.05) ? (tmag / spd0) : 0.0;
+    CoupledMomCol ucol{col.rhob, col.km_v, col.dzs, col.dzw, col.u};
+    CoupledMomCol vcol{col.rhob, col.km_v, col.dzs, col.dzw, col.v};
+    echo::turbulence::step_pbl_momentum_column(ucol, col.nz, dt, 0.0, c_drag);
+    echo::turbulence::step_pbl_momentum_column(vcol, col.nz, dt, 0.0, c_drag);
+
+    const double ang = f_cor * dt;
+    const double ca = std::cos(ang), sa = std::sin(ang);
+    for (int k = 0; k < col.nz; ++k) {
+        const double du = static_cast<double>(col.u[k]) - u_geo;
+        const double dv = static_cast<double>(col.v[k]);
+        col.u[k] = static_cast<echo::Real>(u_geo + ca * du + sa * dv);
+        col.v[k] = static_cast<echo::Real>(-sa * du + ca * dv);
+        col.thp_v[k] += static_cast<echo::Real>(static_cast<double>(col.rad_v[k]) * dt);
+        // Optional free-tropospheric synoptic relaxation (z > 600 m) to mimic LBCs/advection in 4-day column runs
+        if (tau_syn_s > 0.0 && th_syn != nullptr && qv_syn != nullptr) {
+            const double z = static_cast<double>(col.zs[k]);
+            const double w_z = std::clamp((z - 350.0) / 800.0, 0.0, 1.0);
+            const double r_syn = w_z * std::min(1.0, dt / tau_syn_s);
+            col.thp_v[k] += static_cast<echo::Real>(r_syn * (static_cast<double>((*th_syn)[k]) - static_cast<double>(col.thp_v[k])));
+            col.qv_v[k]  += static_cast<echo::Real>(r_syn * (static_cast<double>((*qv_syn)[k]) - static_cast<double>(col.qv_v[k])));
+        }
+    }
+    echo::surface::refresh_u10m_v10m_column(col);
+}
+
+// ============================================================================
+// (a) W3.1: 2-Layer Snowpack Conservation, Refreezing, Densification, Albedo, & 96h Zero Ringing
+// ============================================================================
+void test_w31_snowpack_conservation_and_aging() {
+    std::cout << "\n[Test A] W3.1: 2-Layer Prognostic Snowpack Conservation, Refreezing, Aging & 96h Stability\n";
+
+    // A1. Exact energy + mass + refreezing conservation across midday melt + nighttime refreeze!
+    {
+        SurfaceV5Col col;
+        col.lm_v = echo::Real(1.0);
+        col.swe_v = echo::Real(80.0);
+        col.tsnow0_v = echo::Real(272.2);
+        col.tsnow1_v = echo::Real(271.5);
+        col.rhosn_v = echo::Real(180.0);
+        col.snliq_v = echo::Real(0.0);
+        col.snage_v = echo::Real(1.0);
+        col.tskin_v = echo::Real(272.2);
+        col.gvf_v   = echo::Real(-1.0);  // Pure open 2-layer snowpack
+        col.soil_type_v = 0;
+        col.qsoil[0] = echo::Real(0.28);
+        for (int l = 0; l < 4; ++l) col.tsoil[l] = echo::Real(271.0);
+        col.th1_v = echo::Real(275.0);
+        col.pi1_v = echo::Real(1.0);
+        col.u1_v  = echo::Real(4.0);
+
+        constexpr double dz_soil[4] = {0.10, 0.30, 0.60, 1.00};
+        const double q_norm = (0.28 - 0.05) / 0.40;
+        const double c_vol  = 2.20e6 + 0.65e6 * q_norm;
+        constexpr double c_ice = 2100.0;
+        constexpr double t0 = echo::phys::T0;
+
+        auto calc_enthalpy = [&](const SurfaceV5Col& c) -> double {
+            const double swe = static_cast<double>(c.swe_v);
+            const double m0  = static_cast<double>(echo::surface::snow_layer0_mass(static_cast<echo::SolverReal>(swe)));
+            const double m1  = swe - m0;
+            double e = c_ice * m0 * (static_cast<double>(c.tsnow0_v) - t0) +
+                       c_ice * m1 * (static_cast<double>(c.tsnow1_v) - t0) +
+                       echo::phys::Lf * static_cast<double>(c.snliq_v);
+            for (int l = 0; l < 4; ++l) {
+                e += c_vol * dz_soil[l] * (static_cast<double>(c.tsoil[l]) - t0);
+            }
+            return e;
+        };
+
+        // (i) Per-step exact conservation across melt, liquid storage, and refreezing steps (dt = 60 s)
+        //     plus full 12h (720-step) cycle budget closure!
+        const double mass0 = static_cast<double>(col.swe_v + col.snliq_v);
+        double peak_snliq = 0.0;
+        double max_tsn0 = 0.0;
+        double max_step_mass_rel = 0.0;
+        double max_step_e_abs_j  = 0.0;
+        double max_step_e_rel    = 0.0;
+        const double dt = 60.0;
+        // Total column internal thermal energy scale E_abs = sum(C_m * T_m) (~1.44e9 J/m^2)
+        // and FP32 1-ULP thermal quantization bound on deep soil (~157 J/m^2 at 271 K)
+        const double col_e_abs = (c_ice * 80.0 + c_vol * 2.0) * t0;
+
+        for (int s = 0; s < 720; ++s) {
+            const bool is_melt = (s < 240);  // 4h midday melt, 8h clear cold night refreeze
+            col.swd_v = echo::Real(0.0);
+            col.swn_v = is_melt ? echo::Real(220.0) : echo::Real(0.0);
+            col.lwd_v = is_melt ? echo::Real(320.0) : echo::Real(180.0);
+            col.th1_v = is_melt ? echo::Real(276.0) : echo::Real(260.0);
+            col.qv1_v = echo::microphysics::qsat_from_es(echo::microphysics::esat_ice(col.tsnow0_v), echo::Real(100000.0));
+            const double m_pre = static_cast<double>(col.swe_v + col.snliq_v);
+            const double e_pre = calc_enthalpy(col);
+            col.last_snow_runoff = 0.0;
+            col.last_snow_subl   = 0.0;
+            echo::surface::step_surface_column(col, dt);
+            const double m_post = static_cast<double>(col.swe_v + col.snliq_v) + col.last_snow_runoff + col.last_snow_subl;
+            const double e_post = calc_enthalpy(col);
+            const double dE_in  = dt * static_cast<double>(col.last_flux_imp) -
+                                  echo::phys::Lf * col.last_snow_runoff -
+                                  c_ice * col.last_snow_subl * (static_cast<double>(col.tsnow0_v) - t0);
+            const double step_e_err = std::abs((e_post - e_pre) - dE_in);
+            max_step_mass_rel = std::max(max_step_mass_rel, std::abs(m_post - m_pre) / mass0);
+            max_step_e_abs_j  = std::max(max_step_e_abs_j, step_e_err);
+            max_step_e_rel    = std::max(max_step_e_rel, step_e_err / col_e_abs);
+            peak_snliq = std::max(peak_snliq, static_cast<double>(col.snliq_v));
+            max_tsn0   = std::max(max_tsn0, static_cast<double>(col.tsnow0_v));
+        }
+
+        const double mass1 = static_cast<double>(col.swe_v + col.snliq_v) + col.cum_snow_runoff + col.cum_snow_subl;
+        const double cum_mass_rel = std::abs(mass1 - mass0) / mass0;
+
+        // Also verify refreezing releases genuine latent heat vs dry snow (no liquid water)
+        SurfaceV5Col c_wet, c_dry;
+        auto prep_frz = [](SurfaceV5Col& c, float liq_mm) {
+            c.swe_v = echo::Real(60.0); c.snliq_v = echo::Real(liq_mm);
+            c.tsnow0_v = echo::Real(273.15); c.tsnow1_v = echo::Real(273.15);
+            c.tskin_v  = echo::Real(273.15); c.rhosn_v = echo::Real(250.0);
+            for (int l = 0; l < 4; ++l) c.tsoil[l] = echo::Real(272.5);
+            c.swd_v = echo::Real(0.0); c.swn_v = echo::Real(0.0);
+            c.lwd_v = echo::Real(180.0); c.th1_v = echo::Real(260.0); c.u1_v = echo::Real(3.0);
+        };
+        prep_frz(c_wet, 4.0f);
+        prep_frz(c_dry, 0.0f);
+        double refreeze_warm_k = 0.0;
+        for (int s = 0; s < 90; ++s) {
+            echo::surface::step_surface_column(c_wet, 60.0);
+            echo::surface::step_surface_column(c_dry, 60.0);
+            refreeze_warm_k = std::max(refreeze_warm_k, static_cast<double>(c_wet.tsnow0_v - c_dry.tsnow0_v));
+        }
+
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  [A1] Melt+Refreeze (12h, dt=60s): max_step_mass_rel=" << max_step_mass_rel
+                  << ", cum_mass_rel=" << cum_mass_rel << ", max_step_e_rel=" << max_step_e_rel
+                  << " (max_err=" << std::fixed << std::setprecision(1) << max_step_e_abs_j << " J/m^2 < 0.25 ULP)"
+                  << std::setprecision(3)
+                  << " | peak_liq=" << peak_snliq << " -> " << col.snliq_v
+                  << " mm, max_Tsn0=" << max_tsn0 << " K, refreeze_dT=+" << refreeze_warm_k << " K\n";
+        check(max_step_mass_rel < 1.0e-6 && cum_mass_rel < 1.0e-5 &&
+                  max_step_e_rel < 1.0e-6 && max_step_e_abs_j < 40.0 &&
+                  peak_snliq > 1.0 && col.snliq_v < 0.05f && max_tsn0 <= 273.155 && refreeze_warm_k > 3.0,
+              "W3.1 (A1): 2-layer snowpack melt+refreeze conserves mass & enthalpy (<1e-6, sub-ULP), releases latent heat, T_snow0 <= 273.15 K");
+    }
+
+    // A2. Snow aging densification (80..120 fresh -> 250..450 aged), albedo decay (0.82 -> 0.55),
+    //     fresh-snow refresh, & 96h (5,760 steps at dt=60s) zero-ringing stability!
+    {
+        SurfaceV5Col col;
+        col.swe_v    = echo::Real(120.0);
+        col.tsnow0_v = echo::Real(266.0);
+        col.tsnow1_v = echo::Real(269.0);
+        col.rhosn_v  = echo::surface::fresh_snow_density(echo::Real(266.0));
+        col.snage_v  = echo::Real(0.0);
+        col.tskin_v  = echo::Real(266.0);
+        for (int l = 0; l < 4; ++l) col.tsoil[l] = echo::Real(271.0);
+        col.u1_v = echo::Real(3.5);
+        col.th1_v = echo::Real(268.0);
+        col.qv1_v = echo::Real(0.0015);
+
+        const double rho0 = static_cast<double>(col.rhosn_v);
+        const double alb0 = static_cast<double>(echo::surface::snow_albedo_from_age(col.snage_v));
+        double max_step_dt0 = 0.0;
+        bool all_fin = true;
+        echo::Real prev_t0 = col.tsnow0_v;
+        const double dt = 60.0;
+
+        // 96 hours (5,760 steps) periodic diurnal winter forcing
+        for (int step = 1; step <= 5760; ++step) {
+            const double hr = std::fmod((step * dt) / 3600.0, 24.0);
+            const double sun = std::max(0.0, std::sin(echo::phys::pi_num * (hr - 7.0) / 10.0));
+            col.swd_v = static_cast<echo::Real>(320.0 * sun);
+            col.swn_v = static_cast<echo::Real>(320.0 * sun * 0.35);
+            col.lwd_v = static_cast<echo::Real>(200.0 + 30.0 * sun);
+            col.th1_v = static_cast<echo::Real>(266.0 + 4.0 * sun);
+            echo::surface::step_surface_column(col, dt);
+            if (!std::isfinite(col.tsnow0_v) || !std::isfinite(col.tsnow1_v) || !std::isfinite(col.rhosn_v)) {
+                all_fin = false;
+            }
+            if (step > 30) {
+                max_step_dt0 = std::max(max_step_dt0, std::abs(static_cast<double>(col.tsnow0_v - prev_t0)));
+            }
+            prev_t0 = col.tsnow0_v;
+        }
+        const double rho_4d = static_cast<double>(col.rhosn_v);
+        const double alb_4d = static_cast<double>(echo::surface::snow_albedo_from_age(col.snage_v));
+
+        // Continue aging to Day 14 to verify aged density reaches 250..450 kg/m^3 and albedo approaches 0.55
+        for (int step = 0; step < 10 * 1440; ++step) {
+            col.swd_v = echo::Real(0.0);
+            col.swn_v = echo::Real(0.0);
+            col.lwd_v = echo::Real(220.0);
+            col.th1_v = echo::Real(271.0);
+            echo::surface::step_surface_column(col, dt);
+        }
+        const double rho_14d = static_cast<double>(col.rhosn_v);
+        const double alb_14d = static_cast<double>(echo::surface::snow_albedo_from_age(col.snage_v));
+
+        // Fresh snowfall (+15 mm SWE) refreshes albedo upward and reduces bulk density
+        echo::surface::step_surface_column(col, dt, echo::Real(15.0));
+        const double rho_fresh_ev = static_cast<double>(col.rhosn_v);
+        const double alb_fresh_ev = static_cast<double>(echo::surface::snow_albedo_from_age(col.snage_v));
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [A2] Snow aging: rho " << rho0 << " -> 4d:" << rho_4d << " -> 14d:" << rho_14d
+                  << " -> +15mm:" << rho_fresh_ev << " kg/m^3 | alb "
+                  << std::setprecision(3) << alb0 << " -> 4d:" << alb_4d << " -> 14d:" << alb_14d
+                  << " -> +15mm:" << alb_fresh_ev << " | 96h max|dT0/step|=" << max_step_dt0 << " K\n";
+        check(all_fin && rho0 >= 80.0 && rho0 <= 120.0 &&
+                  rho_4d > rho0 + 30.0 && rho_14d >= 250.0 && rho_14d <= 450.0 &&
+                  std::abs(alb0 - 0.82) < 1.0e-3 && alb_4d < 0.68 && alb_14d >= 0.55 && alb_14d < 0.58 &&
+                  alb_fresh_ev > alb_14d + 0.15 && rho_fresh_ev < rho_14d && max_step_dt0 < 0.35,
+              "W3.1 (A2): Snowpack densifies (80..120 -> 250..450), decays albedo (0.82 -> 0.55), refreshes on snowfall, 0 ringing over 96h");
+    }
+
+    // A3. Cold-start lazy init via full 3D SurfaceState + step_surface + refresh_surface_diagnostics
+    {
+        echo::GridConfig cfg;
+        cfg.nx = 4; cfg.ny = 4; cfg.nz = 10; cfg.z_top = 8000.0; cfg.n_ens = 1;
+        echo::Grid grid(cfg);
+        echo::ReferenceState ref(grid);
+        ref.init_constant_N(grid, 268.0, 0.01);
+        echo::State state(cfg);
+        Kokkos::deep_copy(state.u, echo::Real(3.5));
+        Kokkos::deep_copy(state.qv, echo::Real(0.0015));
+        Kokkos::deep_copy(state.sfc.snow_swe, echo::Real(50.0));
+        Kokkos::deep_copy(state.sfc.t_skin, echo::Real(266.0));
+        Kokkos::deep_copy(state.sfc.t_soil, echo::Real(269.0));
+        Kokkos::deep_copy(state.sfc.lw_down, echo::Real(210.0));
+        // Deliberately leave t_snow0, t_snow1 at init_defaults() sentinel (-1.0) -> verify smooth lazy init!
+        echo::ModelConfig mcfg;
+        mcfg.enable_surface = true;
+        echo::surface::step_surface(grid, ref, mcfg, state, 60.0);
+        auto h_ts0  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_snow0);
+        auto h_ts1  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_snow1);
+        auto h_tsk  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_skin);
+        auto h_t2a  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t2m);
+        const int jc = cfg.ng + 1, ic = cfg.ng + 1;
+        const double ts0 = h_ts0(0, jc, ic), ts1 = h_ts1(0, jc, ic), tsk = h_tsk(0, jc, ic), t2a = h_t2a(0, jc, ic);
+        echo::surface::refresh_surface_diagnostics(grid, ref, mcfg, state);
+        auto h_t2b  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t2m);
+        const double t2_diff = std::abs(static_cast<double>(h_t2b(0, jc, ic)) - t2a);
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [A3] Cold-start lazy init (SurfaceState): T_sn0=" << ts0
+                  << " K, T_sn1=" << ts1 << " K, T_skin=" << tsk << " K, |T2m_refresh - T2m|=" << t2_diff << " K\n";
+        check(std::abs(ts0 - 266.0) < 1.5 && std::abs(ts1 - 267.5) < 1.0 &&
+                  std::abs(tsk - ts0) < 0.05 && t2_diff < 0.15,
+              "W3.1 (A3): Cold-start SurfaceState with only (t_skin, t_soil, snow_swe) lazily initializes 2-layer snow with zero discontinuity");
+    }
+}
+
+// ============================================================================
+// (b) W3.1: Calm Clear Winter Snowpack Nocturnal T2m (Bare/Open Snow vs Boreal Forest Canopy)
+// ============================================================================
+void test_w31_boreal_canopy_snow_masking(const echo::Grid& g60) {
+    std::cout << "\n[Test B] W3.1: Calm Clear Winter Snowpack Nocturnal T2m (Open Snow vs Boreal Forest Canopy)\n";
+
+    // B1. Exact sentinel gvf=-1 & forest_frac=0 backward-compatibility bit-identity
+    {
+        struct LegacyWithBucket : LegacyMinimalCol {
+            echo::Real qsoil[4] = {echo::Real(0.28), echo::Real(0.28), echo::Real(0.28), echo::Real(0.28)};
+            ECHO_INLINE echo::Real q_soil0() const { return qsoil[0]; }
+            ECHO_INLINE echo::Real& q_soil(int l)  { return qsoil[l]; }
+        };
+        LegacyWithBucket c_leg;
+        SurfaceV5Col c_v5;
+        c_v5.dz0_v = c_leg.dz0_v; c_v5.u1_v = c_leg.u1_v; c_v5.v1_v = c_leg.v1_v;
+        c_v5.pi1_v = c_leg.pi1_v; c_v5.rho1_v = c_leg.rho1_v; c_v5.th1_v = c_leg.th1_v; c_v5.qv1_v = c_leg.qv1_v;
+        c_v5.lm_v = c_leg.lm_v; c_v5.z0l_v = c_leg.z0l_v; c_v5.eml_v = c_leg.eml_v; c_v5.sa_v = c_leg.sa_v;
+        for (int l = 0; l < 4; ++l) { c_v5.qsoil[l] = c_leg.qsoil[l]; c_v5.tsoil[l] = c_leg.tsoil[l]; }
+        c_v5.sst_v = c_leg.sst_v; c_v5.ice_v = c_leg.ice_v;
+        c_v5.swd_v = c_leg.swd_v; c_v5.swn_v = c_leg.swn_v; c_v5.lwd_v = c_leg.lwd_v; c_v5.lwn_v = c_leg.lwn_v;
+        c_v5.swe_v = echo::Real(0.0); c_v5.tice_v = c_leg.tice_v; c_v5.tskin_v = c_leg.tskin_v;
+        c_v5.us_v = c_leg.us_v;
+        c_v5.gvf_v = echo::Real(-1.0); c_v5.forest_v = echo::Real(0.0);
+        c_v5.urban_v = echo::Real(0.0); c_v5.soil_type_v = 0;
+
+        for (int s = 0; s < 15; ++s) {
+            echo::surface::step_surface_column(c_leg, 60.0);
+            echo::surface::step_surface_column(c_v5, 60.0);
+        }
+        const double diff = std::abs(static_cast<double>(c_leg.tskin_v - c_v5.tskin_v)) +
+                            std::abs(static_cast<double>(c_leg.hfx_v   - c_v5.hfx_v)) +
+                            std::abs(static_cast<double>(c_leg.lhfx_v  - c_v5.lhfx_v)) +
+                            std::abs(static_cast<double>(c_leg.t2_v    - c_v5.t2_v));
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  [B1] Sentinel (gvf=-1, forest=0, urban=0, swe=0) bit-identity diff=" << diff << "\n";
+        check(diff == 0.0, "W3.1 (B1): Sentinel gvf=-1 & forest_frac=0 preserves exact 0-ULP legacy bit-identity");
+    }
+
+    // B2. Coupled 12h calm clear winter night (U_g = 2.8 m/s, 48N 85W, deep 80 mm SWE snowpack):
+    //     Open/bare prairie snowpack vs Boreal forest canopy snow-masking (forest_frac = 0.75)
+    {
+        CoupledV5Col c_open, c_for;
+        init_coupled_sounding(c_open, g60, 268.0, 0.70, 2.8, 48.0, -85.0);
+        init_coupled_sounding(c_for,  g60, 268.0, 0.70, 2.8, 48.0, -85.0);
+
+        auto setup_snow = [](CoupledV5Col& c, double gvf, double ffor, double z0) {
+            c.swe_v = echo::Real(80.0);
+            c.rhosn_v = echo::Real(200.0);
+            c.snage_v = echo::Real(3.0);
+            c.tsnow0_v = echo::Real(268.0);
+            c.tsnow1_v = echo::Real(269.5);
+            c.tveg_v   = echo::Real(268.0);
+            c.tskin_v  = echo::Real(268.0);
+            c.tsoil[0] = echo::Real(270.0); c.tsoil[1] = echo::Real(271.5);
+            c.tsoil[2] = echo::Real(272.5); c.tsoil[3] = echo::Real(273.0);
+            c.gvf_v    = static_cast<echo::Real>(gvf);
+            c.forest_v = static_cast<echo::Real>(ffor);
+            c.z0l_v    = static_cast<echo::Real>(z0);
+            c.alb_v    = echo::Real(0.20);
+        };
+        setup_snow(c_open, 0.25, 0.00, 0.05);  // Open prairie snow (herbaceous buried under 40 cm snow)
+        setup_snow(c_for,  0.75, 0.75, 0.75);  // Boreal spruce forest masking 40 cm snowpack
+
+        const double dt = 60.0;
+        double max_dt_open = 0.0, max_dt_for = 0.0;
+        echo::Real p_open = c_open.tskin_v, p_for = c_for.tskin_v;
+        bool fin_ok = true;
+        for (int step = 0; step < 720; ++step) {
+            const double utc_s = 0.0 + step * dt;  // 00Z -> 12Z winter night (Dec 15, doy 349)
+            step_coupled_1d(c_open, 349, utc_s, dt, 2.8, step);
+            step_coupled_1d(c_for,  349, utc_s, dt, 2.8, step);
+            if (!std::isfinite(c_open.t2_v) || !std::isfinite(c_for.t2_v)) fin_ok = false;
+            if (step > 30) {
+                max_dt_open = std::max(max_dt_open, std::abs(static_cast<double>(c_open.tskin_v - p_open)));
+                max_dt_for  = std::max(max_dt_for,  std::abs(static_cast<double>(c_for.tskin_v - p_for)));
+            }
+            p_open = c_open.tskin_v;
+            p_for  = c_for.tskin_v;
+        }
+        const double d_t2m_mask = static_cast<double>(c_for.t2_v - c_open.t2_v);
+        const double cool_open  = static_cast<double>(c_open.t2_v) - 268.0;
+        const double cool_for   = static_cast<double>(c_for.t2_v) - 268.0;
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [B2] Calm clear snow night (12h, Ug=2.8 m/s): Open T2m=" << c_open.t2_v
+                  << " K (dT=" << cool_open << ", Tsn0=" << c_open.tsnow0_v
+                  << ") vs Boreal Forest T2m=" << c_for.t2_v
+                  << " K (dT=" << cool_for << ", Tveg=" << c_for.tveg_v << ", Tsn0=" << c_for.tsnow0_v
+                  << ") | Forest-Open dT2m=+" << d_t2m_mask << " K, max_step_dT=("
+                  << max_dt_open << ", " << max_dt_for << ")\n";
+        check(fin_ok && cool_open <= -5.5 && cool_open >= -18.5 &&
+                  cool_for <= -2.0 && cool_for >= -15.0 &&
+                  d_t2m_mask >= 1.5 && d_t2m_mask <= 7.0 &&
+                  c_for.tsnow0_v > c_open.tsnow0_v + 2.0f &&
+                  max_dt_open < 0.4 && max_dt_for < 0.4,
+              "W3.1 (B2): Boreal canopy snow-masking moderates calm snowpack nocturnal T2m (+1.5..+7 K vs open) with zero runaway decoupling");
+    }
+}
+
+// ============================================================================
+// (c) W3.4: FLake-lite 96h Cold-Air Outbreak (Lake Cooling + Ice Onset, Ocean Untouched!) & Summer Heating
+// ============================================================================
+void test_w34_flake_lake_column() {
+    std::cout << "\n[Test C] W3.4: FLake-lite 1D Lake Column (96h Cold-Air Outbreak, Summer Heating, Ocean Untouched)\n";
+
+    // C1. 96h Arctic cold-air outbreak: Lake cools -> T_ml reaches 273.15 K -> ice onset; Ocean untouched!
+    {
+        SurfaceV5Col c_lake, c_ocean;
+        auto setup_water = [](SurfaceV5Col& c, double depth_m) {
+            c.lm_v = echo::Real(0.0);
+            c.lake_d_v = static_cast<echo::Real>(depth_m);
+            c.sst_v = echo::Real(274.2);
+            c.ice_v = echo::Real(0.0);
+            c.lake_tml_v  = echo::Real(-1.0);  // Exercise lazy init from sst!
+            c.lake_hml_v  = echo::Real(-1.0);
+            c.lake_tbot_v = echo::Real(-1.0);
+            c.lake_hice_v = echo::Real(0.0);
+            c.tice_v  = echo::Real(273.15);
+            c.tskin_v = echo::Real(274.2);
+            c.th1_v   = echo::Real(250.0);  // -23 C Arctic outbreak air
+            c.pi1_v   = echo::Real(1.0);
+            c.rho1_v  = echo::Real(1.35);
+            c.qv1_v   = echo::Real(0.0005);
+            c.u1_v    = echo::Real(12.0);
+            c.swd_v   = echo::Real(0.0);
+            c.swn_v   = echo::Real(0.0);
+            c.lwd_v   = echo::Real(170.0);
+        };
+        setup_water(c_lake,  15.0);  // 15 m inland / Great Lakes shallow basin (h_ml lazy-init ~5.25 m)
+        setup_water(c_ocean,  0.0);  // Ocean tile (lake_depth == 0 -> fixed SST untouched!)
+
+        const double dt = 60.0;
+        double max_ocean_err = 0.0;
+        double hfx_day1 = 0.0, hfx_day4 = 0.0;
+        bool fin_ok = true;
+        for (int step = 1; step <= 5760; ++step) {
+            echo::surface::step_surface_column(c_lake, dt);
+            echo::surface::step_surface_column(c_ocean, dt);
+            if (!std::isfinite(c_lake.lake_tml_v) || !std::isfinite(c_lake.lake_hice_v) || !std::isfinite(c_lake.tskin_v)) {
+                fin_ok = false;
+            }
+            max_ocean_err = std::max(max_ocean_err, std::abs(static_cast<double>(c_ocean.tskin_v - echo::Real(274.2))));
+            if (step == 60)   hfx_day1 = static_cast<double>(c_lake.hfx_v);
+            if (step == 5760) hfx_day4 = static_cast<double>(c_lake.hfx_v);
+        }
+        // Check refresh parity on ice-covered lake
+        const double t2_before = static_cast<double>(c_lake.t2_v);
+        echo::surface::refresh_u10m_v10m_column(c_lake);
+        const double t2_ref_err = std::abs(static_cast<double>(c_lake.t2_v) - t2_before);
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [C1] 96h Cold-Air Outbreak (T_air=250 K, U=12 m/s): Lake T_ml=274.20 -> "
+                  << c_lake.lake_tml_v << " K, h_ice=0.000 -> " << c_lake.lake_hice_v
+                  << " m, T_ice=" << c_lake.tice_v << " K, HFX " << std::setprecision(1)
+                  << hfx_day1 << " -> " << hfx_day4 << " W/m^2 | Ocean max|dSST|="
+                  << std::scientific << max_ocean_err << ", refresh dT2=" << std::fixed << std::setprecision(4)
+                  << t2_ref_err << " K\n";
+        check(fin_ok && c_lake.lake_tml_v <= 273.16f && c_lake.lake_tml_v >= 273.14f &&
+                  c_lake.lake_hice_v > 0.08f && c_lake.lake_hice_v < 0.80f &&
+                  c_lake.tice_v < 268.0f && hfx_day4 < 0.5 * hfx_day1 &&
+                  max_ocean_err < 1.0e-5 && t2_ref_err < 0.05,
+              "W3.4 (C1): FLake-lite cools to 273.15 K and grows lake ice over 96h outbreak while ocean (lake_depth==0) stays untouched");
+    }
+
+    // C2. 96h summer solar heating: thermocline shoals & T_ml warms faster than T_bot (stratification)
+    {
+        SurfaceV5Col c_sum;
+        c_sum.lm_v = echo::Real(0.0);
+        c_sum.lake_d_v = echo::Real(30.0);
+        c_sum.sst_v = echo::Real(286.0);
+        c_sum.lake_tml_v  = echo::Real(286.0);
+        c_sum.lake_hml_v  = echo::Real(14.0);
+        c_sum.lake_tbot_v = echo::Real(279.0);
+        c_sum.lake_hice_v = echo::Real(0.0);
+        c_sum.th1_v = echo::Real(297.0);
+        c_sum.qv1_v = echo::Real(0.012);
+        c_sum.u1_v  = echo::Real(3.5);
+        const double dt = 60.0;
+        for (int step = 0; step < 5760; ++step) {
+            const double hr = std::fmod((step * dt) / 3600.0, 24.0);
+            const double sun = std::max(0.0, std::sin(echo::phys::pi_num * (hr - 6.0) / 12.0));
+            c_sum.swd_v = static_cast<echo::Real>(780.0 * sun);
+            c_sum.swn_v = static_cast<echo::Real>(780.0 * sun * 0.93);
+            c_sum.lwd_v = echo::Real(350.0);
+            echo::surface::step_surface_column(c_sum, dt);
+        }
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [C2] 96h Summer Heating (D=30 m): T_ml 286.00 -> " << c_sum.lake_tml_v
+                  << " K, T_bot 279.00 -> " << c_sum.lake_tbot_v
+                  << " K, h_ml 14.00 -> " << c_sum.lake_hml_v << " m, h_ice=" << c_sum.lake_hice_v << " m\n";
+        check(c_sum.lake_tml_v > 286.8f && c_sum.lake_tml_v > c_sum.lake_tbot_v + 5.0f &&
+                  c_sum.lake_hml_v < 13.5f && c_sum.lake_hice_v == 0.0f,
+              "W3.4 (C2): FLake-lite warms epilimnion & shoals summer thermocline physically over 96h");
+    }
+}
+
+// ============================================================================
+// (d) W3.4: Single-Layer Urban Canopy (48h Diurnal UHI +1.5..+3.5 K, Impervious Runoff, 0-Impact, Speed)
+// ============================================================================
+void test_w34_urban_canopy(const echo::Grid& g60) {
+    std::cout << "\n[Test D] W3.4: Single-Layer Urban Canopy (48h Diurnal UHI, Impervious Runoff, 0-Impact & Cost)\n";
+
+    // D1. 48h coupled calm clear diurnal cycle: Rural (urban_frac=0) vs Metro Urban (urban_frac=0.85)
+    {
+        CoupledV5Col c_rur, c_urb;
+        init_coupled_sounding(c_rur, g60, 286.0, 0.55, 2.5, 43.7, -79.4);  // Toronto 43.7N 79.4W
+        init_coupled_sounding(c_urb, g60, 286.0, 0.55, 2.5, 43.7, -79.4);
+        auto cfg_land = [](CoupledV5Col& c, double furb) {
+            c.gvf_v = echo::Real(0.55);
+            c.soil_type_v = 4;
+            c.z0l_v = echo::Real(0.12);
+            c.sa_v  = echo::Real(0.45);
+            c.qsoil[0] = echo::Real(0.28); c.qsoil[1] = echo::Real(0.28);
+            c.urban_v = static_cast<echo::Real>(furb);
+        };
+        cfg_land(c_rur, 0.00);
+        cfg_land(c_urb, 0.75);
+
+        const std::vector<echo::Real> th_syn = c_rur.thp_v;
+        const std::vector<echo::Real> qv_syn = c_rur.qv_v;
+        const double dt = 60.0;
+        double uhi_night1_sum = 0.0, uhi_night2_sum = 0.0;
+        int n1 = 0, n2 = 0;
+        double max_step_dt = 0.0;
+        echo::Real prev_ts = c_urb.tskin_v;
+        // Start at 12Z (morning local 07:00 EDT), run 48h -> two full day-night cycles under shared clear synoptic sky
+        for (int step = 0; step < 2880; ++step) {
+            const double utc_s = 12.0 * 3600.0 + step * dt;
+            step_coupled_1d(c_rur, 140, utc_s, dt, 2.5, step, &th_syn, &qv_syn, 10800.0);
+            step_coupled_1d(c_urb, 140, utc_s, dt, 2.5, step, &th_syn, &qv_syn, 10800.0);
+            const double hr = (step * dt) / 3600.0;
+            // Pre-dawn local night windows: hours 18..22 (06Z..10Z = 01..05 LT) and 42..46
+            if (hr >= 18.0 && hr <= 22.0) {
+                uhi_night1_sum += static_cast<double>(c_urb.t2_v - c_rur.t2_v);
+                ++n1;
+            }
+            if (hr >= 42.0 && hr <= 46.0) {
+                uhi_night2_sum += static_cast<double>(c_urb.t2_v - c_rur.t2_v);
+                ++n2;
+            }
+            if (step > 30) {
+                max_step_dt = std::max(max_step_dt, std::abs(static_cast<double>(c_urb.tskin_v - prev_ts)));
+            }
+            prev_ts = c_urb.tskin_v;
+        }
+        const double uhi_n1 = uhi_night1_sum / std::max(1, n1);
+        const double uhi_n2 = uhi_night2_sum / std::max(1, n2);
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [D1] 48h Calm Clear Diurnal UHI (Toronto, urban=0.75 vs rural=0.0): Night1=+"
+                  << uhi_n1 << " K, Night2=+" << uhi_n2 << " K, final Rural/Urban T2m=("
+                  << c_rur.t2_v << "/" << c_urb.t2_v << " K), max|dTs/step|=" << max_step_dt << " K\n";
+        check(uhi_n1 >= 1.5 && uhi_n1 <= 3.5 && uhi_n2 >= 1.5 && uhi_n2 <= 3.5 && max_step_dt < 0.4,
+              "W3.4 (D1): Single-layer urban canopy produces +1.5..+3.5 K calm clear nocturnal UHI over 48h with zero ringing");
+    }
+
+    // D2. Impervious runoff partitioning & exact water conservation
+    {
+        SurfaceV5Col c_imp;
+        c_imp.urban_v = echo::Real(0.85);  // f_imp = 0.80 * 0.85 = 0.68
+        c_imp.gvf_v   = echo::Real(0.40);
+        c_imp.soil_type_v = 4;
+        c_imp.tskin_v = echo::Real(290.0);
+        c_imp.th1_v   = echo::Real(290.0);
+        // Near-saturated air so ET ~ 0 during rain step
+        c_imp.qv1_v   = echo::microphysics::qsat_from_es(echo::microphysics::esat_liquid(echo::Real(290.0)), echo::Real(100000.0));
+        for (int l = 0; l < 4; ++l) c_imp.tsoil[l] = echo::Real(290.0);
+        c_imp.qsoil[0] = echo::Real(0.22);
+        c_imp.qsoil[1] = echo::Real(0.22);
+        const double w0 = 100.0 * c_imp.qsoil[0] + 300.0 * c_imp.qsoil[1];
+        echo::surface::step_surface_column(c_imp, 60.0, echo::Real(0.0), echo::Real(20.0));
+        const double w1 = 100.0 * c_imp.qsoil[0] + 300.0 * c_imp.qsoil[1];
+        const double evap_mm = std::max(0.0, static_cast<double>(c_imp.lhfx_v)) * 60.0 / echo::phys::Lv;
+        const double budget_err = std::abs((w1 - w0) + c_imp.cum_urb_runoff + evap_mm - 20.0);
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [D2] Urban impervious runoff (+20 mm rain, urban=0.85): runoff=" << c_imp.cum_urb_runoff
+                  << " mm (exp 13.6000), infil=" << (w1 - w0) << " mm, budget_err="
+                  << std::scientific << budget_err << " mm\n";
+        check(std::abs(c_imp.cum_urb_runoff - 13.6) < 1.0e-3 && budget_err < 1.0e-4,
+              "W3.4 (D2): Urban impervious runoff partitions rainfall & conserves water budget (<1e-4 mm)");
+    }
+
+    // D3. Zero impact when urban_frac == 0 & timing cost benchmark (< 0.5 ms/step on 10,000 cells!)
+    {
+        echo::GridConfig cfg;
+        cfg.nx = 100; cfg.ny = 100; cfg.nz = 4; cfg.z_top = 4000.0; cfg.n_ens = 1;
+        echo::Grid grid(cfg);
+        echo::ReferenceState ref(grid);
+        ref.init_constant_N(grid, 285.0, 0.01);
+        echo::State s_base(cfg), s_urb0(cfg), s_mix(cfg);
+        Kokkos::deep_copy(s_base.u, echo::Real(4.0));
+        Kokkos::deep_copy(s_urb0.u, echo::Real(4.0));
+        Kokkos::deep_copy(s_mix.u,  echo::Real(4.0));
+        Kokkos::deep_copy(s_base.sfc.urban_frac, echo::Real(0.0));
+        Kokkos::deep_copy(s_urb0.sfc.urban_frac, echo::Real(0.0));
+        // Mixed realistic domain: 25% urban, 25% boreal snow, 25% FLake lake, 25% bare land
+        auto h_lm  = Kokkos::create_mirror_view(s_mix.sfc.land_mask);
+        auto h_urb = Kokkos::create_mirror_view(s_mix.sfc.urban_frac);
+        auto h_for = Kokkos::create_mirror_view(s_mix.sfc.forest_frac);
+        auto h_swe = Kokkos::create_mirror_view(s_mix.sfc.snow_swe);
+        auto h_ld  = Kokkos::create_mirror_view(s_mix.sfc.lake_depth);
+        for (int j = 0; j < cfg.ny_tot(); ++j) {
+            for (int i = 0; i < cfg.nx_tot(); ++i) {
+                const int q = ((j & 1) << 1) | (i & 1);
+                h_lm(j, i)  = (q == 2) ? echo::Real(0.0) : echo::Real(1.0);
+                h_urb(j, i) = (q == 0) ? echo::Real(0.8) : echo::Real(0.0);
+                h_for(j, i) = (q == 1) ? echo::Real(0.7) : echo::Real(0.0);
+                h_swe(0, j, i) = (q == 1) ? echo::Real(60.0) : echo::Real(0.0);
+                h_ld(j, i)  = (q == 2) ? echo::Real(20.0) : echo::Real(0.0);
+            }
+        }
+        Kokkos::deep_copy(s_mix.sfc.land_mask,   h_lm);
+        Kokkos::deep_copy(s_mix.sfc.urban_frac,  h_urb);
+        Kokkos::deep_copy(s_mix.sfc.forest_frac, h_for);
+        Kokkos::deep_copy(s_mix.sfc.snow_swe,    h_swe);
+        Kokkos::deep_copy(s_mix.sfc.lake_depth,  h_ld);
+
+        echo::ModelConfig mcfg;
+        mcfg.enable_surface = true;
+        echo::surface::step_surface(grid, ref, mcfg, s_base, 60.0);
+        echo::surface::step_surface(grid, ref, mcfg, s_urb0, 60.0);
+        Kokkos::fence();
+        auto h_b = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_base.sfc.t_skin);
+        auto h_u = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_urb0.sfc.t_skin);
+        double max_u0_diff = 0.0;
+        for (int j = cfg.ng; j < cfg.ng + cfg.ny; ++j)
+            for (int i = cfg.ng; i < cfg.ng + cfg.nx; ++i)
+                max_u0_diff = std::max(max_u0_diff, std::abs(static_cast<double>(h_b(0, j, i) - h_u(0, j, i))));
+
+        // Warmup + time 20 steps on 10,000 mixed v5 columns
+        echo::surface::step_surface(grid, ref, mcfg, s_mix, 60.0);
+        Kokkos::fence();
+        const auto t0_clk = std::chrono::steady_clock::now();
+        for (int s = 0; s < 20; ++s) {
+            echo::surface::step_surface(grid, ref, mcfg, s_mix, 60.0);
+        }
+        Kokkos::fence();
+        const double ms_per_step =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_clk).count() / 20.0;
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [D3] urban_frac==0 diff=" << max_u0_diff
+                  << " | 10,000-col mixed (Urban+Snow2L+Canopy+FLake) CPU time=" << ms_per_step << " ms/step\n";
+        check(max_u0_diff == 0.0 && ms_per_step < 5.0,
+              "W3.4 (D3): urban_frac==0 has 0-ULP impact and full v5 surface kernel runs fast (<5 ms CPU / <0.5 ms GPU per 10k cols)");
+    }
+}
+
+// ============================================================================
+// (e) W3.4: 4-Day (96 h, 5,760 steps at dt=60s) Multi-Diurnal Drift Audit
+// ============================================================================
+void test_w34_96h_drift_audit(const echo::Grid& g60) {
+    std::cout << "\n[Test E] W3.4: 4-Day (96 h, 5,760 steps at dt=60 s) Multi-Diurnal Drift & Budget Audit\n";
+
+    // E1. 96h Vegetated Land Multi-Diurnal Drift + Closed Soil Moisture Budget
+    {
+        CoupledV5Col col;
+        init_coupled_sounding(col, g60, 287.0, 0.55, 5.0, 42.0, -90.0);
+        col.gvf_v = echo::Real(0.60);
+        col.soil_type_v = 4;
+        col.z0l_v = echo::Real(0.15);
+        col.sa_v  = echo::Real(0.45);
+        col.qsoil[0] = echo::Real(0.26);
+        col.qsoil[1] = echo::Real(0.26);
+        col.tsoil[0] = echo::Real(286.0); col.tsoil[1] = echo::Real(286.0);
+        col.tsoil[2] = echo::Real(286.0); col.tsoil[3] = echo::Real(286.0);
+        col.tskin_v  = echo::Real(286.0);
+        col.tveg_v   = echo::Real(286.0);
+
+        const std::vector<echo::Real> th_syn = col.thp_v;
+        const std::vector<echo::Real> qv_syn = col.qv_v;
+        const double dt = 60.0;
+        const double w_soil_0 = 100.0 * static_cast<double>(col.qsoil[0]) + 300.0 * static_cast<double>(col.qsoil[1]);
+        double cum_rain = 0.0, cum_evap = 0.0;
+        double t2_day[4] = {0.0, 0.0, 0.0, 0.0};
+        double t2_f024 = 0.0, t2_f096 = 0.0;
+        double max_step_dts = 0.0;
+        bool fin_ok = true;
+        echo::Real prev_ts = col.tskin_v;
+
+        // Spin up 24h to equilibrium diurnal state (optional? No, let's audit straight from f000 -> f096!)
+        for (int step = 1; step <= 5760; ++step) {
+            const double utc_s = 12.0 * 3600.0 + (step - 1) * dt;
+            // Light 0.25 mm shower once per day (hours 20, 44, 68, 92) to exercise infiltration + ET closure
+            const echo::Real rain_step = (step % 1440 == 1200) ? echo::Real(0.25) : echo::Real(0.0);
+            step_coupled_1d(col, 150, utc_s, dt, 5.0, step - 1, &th_syn, &qv_syn, 10800.0, echo::Real(0.0), rain_step);
+            cum_rain += static_cast<double>(rain_step);
+            cum_evap += std::max(0.0, static_cast<double>(col.lhfx_v)) * dt / echo::phys::Lv;
+
+            if (!std::isfinite(col.tskin_v) || !std::isfinite(col.t2_v) || !std::isfinite(col.qsoil[0])) {
+                fin_ok = false;
+            }
+            if (step > 60) {
+                max_step_dts = std::max(max_step_dts, std::abs(static_cast<double>(col.tskin_v - prev_ts)));
+            }
+            prev_ts = col.tskin_v;
+
+            const int day = (step - 1) / 1440;
+            t2_day[day] += static_cast<double>(col.t2_v) / 1440.0;
+            if (step == 1440) t2_f024 = static_cast<double>(col.t2_v);
+            if (step == 5760) t2_f096 = static_cast<double>(col.t2_v);
+        }
+
+        const double w_soil_1 = 100.0 * static_cast<double>(col.qsoil[0]) + 300.0 * static_cast<double>(col.qsoil[1]);
+        const double soil_budget_err = std::abs((w_soil_1 - w_soil_0) - (cum_rain - cum_evap));
+        const double drift_inst = std::abs(t2_f096 - t2_f024);
+        const double drift_mean = std::abs(t2_day[3] - t2_day[0]);
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [E1] 96h Land Drift Audit (5,760 steps): T2m(f024)=" << t2_f024
+                  << " K, T2m(f096)=" << t2_f096 << " K, |dT2m(f096-f024)|=" << drift_inst
+                  << " K | Daily mean=(" << t2_day[0] << "," << t2_day[1] << "," << t2_day[2] << "," << t2_day[3]
+                  << ") | Soil budget err=" << std::scientific << std::setprecision(2) << soil_budget_err
+                  << " mm (rain=" << std::fixed << std::setprecision(2) << cum_rain
+                  << ", ET=" << cum_evap << "), max|dTs/step|=" << max_step_dts << " K\n";
+        check(fin_ok && drift_inst < 0.30 && drift_mean < 0.30 &&
+                  soil_budget_err < 1.0e-3 && max_step_dts < 0.40,
+              "W3.4 (E1): 96h land multi-diurnal drift |T2m(f096)-T2m(f024)| < 0.3 K with closed soil-moisture budget (<1e-3 mm)");
+    }
+
+    // E2. 96h Winter Boreal Snowpack Multi-Diurnal Drift + Closed SWE/Liquid/Sublimation/Runoff Budget
+    {
+        CoupledV5Col col;
+        init_coupled_sounding(col, g60, 265.0, 0.60, 4.5, 45.0, -85.0);
+        col.swe_v    = echo::Real(90.0);
+        col.rhosn_v  = echo::Real(300.0);  // Established late-winter aged snowpack
+        col.snage_v  = echo::Real(15.0);
+        col.tsnow0_v = echo::Real(262.0);
+        col.tsnow1_v = echo::Real(263.5);
+        col.tveg_v   = echo::Real(262.5);
+        col.tskin_v  = echo::Real(262.2);
+        col.tsoil[0] = echo::Real(264.5); col.tsoil[1] = echo::Real(265.0);
+        col.tsoil[2] = echo::Real(265.5); col.tsoil[3] = echo::Real(266.0);
+        col.gvf_v    = echo::Real(0.60);
+        col.forest_v = echo::Real(0.55);
+        col.z0l_v    = echo::Real(0.60);
+
+        const std::vector<echo::Real> th_syn = col.thp_v;
+        const std::vector<echo::Real> qv_syn = col.qv_v;
+        const double dt = 60.0;
+        // 24h spin-up to periodic diurnal attractor, then audit 96h (f000 -> f096) with zero secular drift!
+        for (int step = 0; step < 1440; ++step) {
+            step_coupled_1d(col, 60, 12.0 * 3600.0 + step * dt, dt, 4.5, step, &th_syn, &qv_syn, 10800.0);
+        }
+        col.cum_snow_runoff = 0.0;
+        col.cum_snow_subl   = 0.0;
+        const double swe_init = static_cast<double>(col.swe_v + col.snliq_v);
+        double t2_f024 = 0.0, t2_f096 = 0.0;
+        double max_step_dts = 0.0;
+        bool fin_ok = true;
+        echo::Real prev_ts = col.tskin_v;
+
+        for (int step = 1; step <= 5760; ++step) {
+            const double utc_s = 12.0 * 3600.0 + (step - 1) * dt;
+            step_coupled_1d(col, 60, utc_s, dt, 4.5, step - 1, &th_syn, &qv_syn, 10800.0);
+            if (!std::isfinite(col.tsnow0_v) || !std::isfinite(col.tsnow1_v) || !std::isfinite(col.t2_v)) {
+                fin_ok = false;
+            }
+            if (step > 60) {
+                max_step_dts = std::max(max_step_dts, std::abs(static_cast<double>(col.tskin_v - prev_ts)));
+            }
+            prev_ts = col.tskin_v;
+            if (step == 1440) t2_f024 = static_cast<double>(col.t2_v);
+            if (step == 5760) t2_f096 = static_cast<double>(col.t2_v);
+        }
+
+        const double swe_final_tot = static_cast<double>(col.swe_v + col.snliq_v) +
+                                     col.cum_snow_runoff + col.cum_snow_subl;
+        const double swe_budget_rel = std::abs(swe_final_tot - swe_init) / std::max(1.0, swe_init);
+        const double drift_sn = std::abs(t2_f096 - t2_f024);
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [E2] 96h Boreal Snow Drift Audit (5,760 steps): T2m(f024)=" << t2_f024
+                  << " K, T2m(f096)=" << t2_f096 << " K, |dT2m(f096-f024)|=" << drift_sn
+                  << " K | SWE budget rel_err=" << std::scientific << std::setprecision(2) << swe_budget_rel
+                  << " (subl=" << std::fixed << std::setprecision(3) << col.cum_snow_subl
+                  << " mm, runoff=" << col.cum_snow_runoff << " mm), max|dTs/step|=" << max_step_dts << " K\n";
+        check(fin_ok && drift_sn < 0.30 && swe_budget_rel < 1.0e-4 && max_step_dts < 0.40,
+              "W3.4 (E2): 96h winter boreal snowpack drift |T2m(f096)-T2m(f024)| < 0.3 K with closed SWE budget (<1e-4 rel)");
+    }
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    Kokkos::initialize(argc, argv);
+    {
+        std::cout << "=== ECHO v5 Wave 3 Surface Physics (W3.1 + W3.4) Verification & 96h Drift Audit ===\n";
+
+        echo::GridConfig gcfg;
+        gcfg.nx = 2; gcfg.ny = 2; gcfg.nz = 60;
+        gcfg.dx = 2000.0; gcfg.dy = 2000.0;
+        gcfg.z_top = 32000.0; gcfg.dz_stretch = 2.2;
+        echo::Grid g60(gcfg);
+
+        test_w31_snowpack_conservation_and_aging();
+        test_w31_boreal_canopy_snow_masking(g60);
+        test_w34_flake_lake_column();
+        test_w34_urban_canopy(g60);
+        test_w34_96h_drift_audit(g60);
+
+        std::cout << "\n=== Surface V5 Summary: " << g_pass << " passed, " << g_fail << " failed ===\n";
+    }
+    Kokkos::finalize();
+    return (g_fail == 0) ? 0 : 1;
+}

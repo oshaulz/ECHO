@@ -6,7 +6,8 @@
 namespace echo {
 
 // Static geography, dynamic Great Lakes / ocean SST & ice cover, prognostic 4-layer soil +
-// 1-layer snowpack, surface fluxes, and 2m/10m MOST diagnostics (SWOB observation variables).
+// 2-layer prognostic snowpack + 2-source vegetation canopy + FLake-lite 1D lake column +
+// single-layer urban canopy, surface fluxes, and 2m/10m MOST diagnostics (SWOB variables).
 struct SurfaceState {
     static constexpr int N_SOIL = 4;
 
@@ -25,15 +26,28 @@ struct SurfaceState {
     View2D<Real> sky_view;       // Horizon sky-view factor in [0.55, 1.0] (1.0 flat/ocean)
     View2D<Real> gvf;            // Green vegetation fraction in [0, 1] (-1.0 sentinel = legacy default)
     View2D<int>  soil_type;      // USDA 12-class soil texture 1..12 (0 sentinel = legacy silt loam)
+    View2D<Real> forest_frac;    // Boreal/tall-canopy forest fraction in [0, 1] (0 = open, drives snow-masking)
+    View2D<Real> urban_frac;     // Urban built-up fraction in [0, 1] (0 = non-urban; activates SLUCM-lite)
+    View2D<Real> lake_depth;     // Inland/Great Lakes depth [m] (>0 activates FLake-lite; 0 = fixed-SST ocean)
 
     // Dynamic water/lake/ice fields from WCPS / GLERL / RIOPS (ny_tot, nx_tot)
     View2D<Real> sst;            // Lake / sea surface temperature [K]
     View2D<Real> ice_frac;       // Fractional lake / sea ice cover in [0, 1]
 
-    // Prognostic land/ice/snow states per ensemble member
+    // Prognostic land/ice/snow/canopy/lake states per ensemble member
     View4D<Real> t_soil;         // (n_ens, 4, ny_tot, nx_tot) soil layer temperatures [K]
     View4D<Real> q_soil;         // (n_ens, 4, ny_tot, nx_tot) volumetric soil moisture [m^3/m^3]
-    View3D<Real> snow_swe;       // (n_ens, ny_tot, nx_tot) snow water equivalent [mm]
+    View3D<Real> snow_swe;       // (n_ens, ny_tot, nx_tot) solid snow water equivalent [mm]
+    View3D<Real> t_snow0;        // (n_ens, ny_tot, nx_tot) thin top snow crust temperature [K] (-1 = lazy init)
+    View3D<Real> t_snow1;        // (n_ens, ny_tot, nx_tot) bulk snowpack layer temperature [K] (-1 = lazy init)
+    View3D<Real> rho_snow;       // (n_ens, ny_tot, nx_tot) bulk snow density [kg m^-3] (80..450)
+    View3D<Real> snow_liq;       // (n_ens, ny_tot, nx_tot) snowpack liquid water content [mm]
+    View3D<Real> snow_age_days;  // (n_ens, ny_tot, nx_tot) snowpack age [days] (drives albedo 0.82 -> 0.55)
+    View3D<Real> t_veg;          // (n_ens, ny_tot, nx_tot) 2-source vegetation canopy temperature [K] (-1 = lazy init)
+    View3D<Real> lake_t_ml;      // (n_ens, ny_tot, nx_tot) FLake-lite mixed-layer temperature [K] (-1 = lazy init)
+    View3D<Real> lake_h_ml;      // (n_ens, ny_tot, nx_tot) FLake-lite mixed-layer depth [m] (-1 = lazy init)
+    View3D<Real> lake_t_bot;     // (n_ens, ny_tot, nx_tot) FLake-lite bottom temperature [K] (-1 = lazy init)
+    View3D<Real> lake_h_ice;     // (n_ens, ny_tot, nx_tot) FLake-lite lake ice thickness [m]
     View3D<Real> t_ice;          // (n_ens, ny_tot, nx_tot) lake/sea ice skin temperature [K]
     View3D<Real> t_skin;         // (n_ens, ny_tot, nx_tot) tiled effective skin temperature [K]
 
@@ -71,15 +85,28 @@ struct SurfaceState {
         sky_view    = View2D<Real>("sfc.sky_view", ny_tot, nx_tot);
         gvf         = View2D<Real>("sfc.gvf", ny_tot, nx_tot);
         soil_type   = View2D<int>("sfc.soil_type", ny_tot, nx_tot);
+        forest_frac = View2D<Real>("sfc.forest_frac", ny_tot, nx_tot);
+        urban_frac  = View2D<Real>("sfc.urban_frac", ny_tot, nx_tot);
+        lake_depth  = View2D<Real>("sfc.lake_depth", ny_tot, nx_tot);
 
         sst      = View2D<Real>("sfc.sst", ny_tot, nx_tot);
         ice_frac = View2D<Real>("sfc.ice_frac", ny_tot, nx_tot);
 
-        t_soil   = View4D<Real>("sfc.t_soil", n_ens, N_SOIL, ny_tot, nx_tot);
-        q_soil   = View4D<Real>("sfc.q_soil", n_ens, N_SOIL, ny_tot, nx_tot);
-        snow_swe = View3D<Real>("sfc.snow_swe", n_ens, ny_tot, nx_tot);
-        t_ice    = View3D<Real>("sfc.t_ice", n_ens, ny_tot, nx_tot);
-        t_skin   = View3D<Real>("sfc.t_skin", n_ens, ny_tot, nx_tot);
+        t_soil        = View4D<Real>("sfc.t_soil", n_ens, N_SOIL, ny_tot, nx_tot);
+        q_soil        = View4D<Real>("sfc.q_soil", n_ens, N_SOIL, ny_tot, nx_tot);
+        snow_swe      = View3D<Real>("sfc.snow_swe", n_ens, ny_tot, nx_tot);
+        t_snow0       = View3D<Real>("sfc.t_snow0", n_ens, ny_tot, nx_tot);
+        t_snow1       = View3D<Real>("sfc.t_snow1", n_ens, ny_tot, nx_tot);
+        rho_snow      = View3D<Real>("sfc.rho_snow", n_ens, ny_tot, nx_tot);
+        snow_liq      = View3D<Real>("sfc.snow_liq", n_ens, ny_tot, nx_tot);
+        snow_age_days = View3D<Real>("sfc.snow_age_days", n_ens, ny_tot, nx_tot);
+        t_veg         = View3D<Real>("sfc.t_veg", n_ens, ny_tot, nx_tot);
+        lake_t_ml     = View3D<Real>("sfc.lake_t_ml", n_ens, ny_tot, nx_tot);
+        lake_h_ml     = View3D<Real>("sfc.lake_h_ml", n_ens, ny_tot, nx_tot);
+        lake_t_bot    = View3D<Real>("sfc.lake_t_bot", n_ens, ny_tot, nx_tot);
+        lake_h_ice    = View3D<Real>("sfc.lake_h_ice", n_ens, ny_tot, nx_tot);
+        t_ice         = View3D<Real>("sfc.t_ice", n_ens, ny_tot, nx_tot);
+        t_skin        = View3D<Real>("sfc.t_skin", n_ens, ny_tot, nx_tot);
 
         hfx   = View3D<Real>("sfc.hfx", n_ens, ny_tot, nx_tot);
         lhfx  = View3D<Real>("sfc.lhfx", n_ens, ny_tot, nx_tot);
@@ -112,11 +139,24 @@ struct SurfaceState {
         Kokkos::deep_copy(sky_view, Real(1.0));
         Kokkos::deep_copy(gvf, Real(-1.0));
         Kokkos::deep_copy(soil_type, 0);
+        Kokkos::deep_copy(forest_frac, Real(0.0));
+        Kokkos::deep_copy(urban_frac, Real(0.0));
+        Kokkos::deep_copy(lake_depth, Real(0.0));
         Kokkos::deep_copy(sst, t_water_k);
         Kokkos::deep_copy(ice_frac, Real(0.0));
         Kokkos::deep_copy(t_soil, t_land_k);
         Kokkos::deep_copy(q_soil, Real(0.28));
         Kokkos::deep_copy(snow_swe, Real(0.0));
+        Kokkos::deep_copy(t_snow0, Real(-1.0));
+        Kokkos::deep_copy(t_snow1, Real(-1.0));
+        Kokkos::deep_copy(rho_snow, Real(100.0));
+        Kokkos::deep_copy(snow_liq, Real(0.0));
+        Kokkos::deep_copy(snow_age_days, Real(0.0));
+        Kokkos::deep_copy(t_veg, Real(-1.0));
+        Kokkos::deep_copy(lake_t_ml, Real(-1.0));
+        Kokkos::deep_copy(lake_h_ml, Real(-1.0));
+        Kokkos::deep_copy(lake_t_bot, Real(-1.0));
+        Kokkos::deep_copy(lake_h_ice, Real(0.0));
         Kokkos::deep_copy(t_ice, Real(268.0));
         Kokkos::deep_copy(t_skin, t_land_k);
         Kokkos::deep_copy(hfx, Real(0.0));
