@@ -1,6 +1,7 @@
 #include "ensemble/letkf.hpp"
 #include "dynamics/boundary.hpp"
 #include "ensemble/diagnostics.hpp"
+#include "io/abi_radiance_op.hpp"
 #include <algorithm>
 #include <cmath>
 
@@ -176,6 +177,65 @@ ECHO_INLINE double eval_obs_psfc_at(int e, int jj, int ii, double z_stn,
     const double dz   = static_cast<double>(z_s(0, jj, ii)) - z_stn;
     const double pi_s = Kokkos::max(0.05, pi1 + (g_cp / thv1) * dz);
     return p0_d * Kokkos::pow(pi_s, cp_rd);
+}
+
+// Exact vertical column-integrated water vapor H_IPW(x) = sum_k rho_k * qv_k * dz_k [mm == kg m^-2]
+ECHO_INLINE double eval_obs_ipw_at(int e, int jj, int ii, int nz,
+                                   const ReferenceState::RefView& rho_bar,
+                                   const Grid::MetricView& dz_s,
+                                   const View4D<Real>& qv) {
+    double ipw = 0.0;
+    for (int k = 0; k < nz; ++k) {
+        const double qvk = Kokkos::max(0.0, static_cast<double>(qv(e, k, jj, ii)));
+        ipw += static_cast<double>(rho_bar(k, jj, ii)) * qvk * static_cast<double>(dz_s(k, jj, ii));
+    }
+    return ipw;
+}
+
+// All-sky GOES-16/18 ABI brightness temperature H_BT(x) [K] via ECHO native correlated-k RT
+ECHO_INLINE double eval_obs_abi_at(int ch, int e, int jj, int ii, int nz, double zen_deg,
+                                   const ReferenceState::RefView& th_bar,
+                                   const ReferenceState::RefView& pi_bar,
+                                   const ReferenceState::RefView& rho_bar,
+                                   const Grid::MetricView& dz_s,
+                                   const View4D<Real>& thp,
+                                   const View4D<Real>& pip,
+                                   const View4D<Real>& qv,
+                                   const View4D<StorageReal>& qc,
+                                   const View4D<StorageReal>& qi,
+                                   bool has_2cat,
+                                   const View4D<StorageReal>& qi2,
+                                   const View3D<Real>& t_skin,
+                                   const View2D<Real>& land_mask,
+                                   const View3D<Real>& snow_swe,
+                                   const View2D<Real>& emiss_land) {
+    const int max_abi = abi::kMaxLevels;
+    const int n_eff = (nz < max_abi) ? nz : max_abi;
+    double T_col[abi::kMaxLevels];
+    double qv_col[abi::kMaxLevels];
+    double qc_col[abi::kMaxLevels];
+    double qi_col[abi::kMaxLevels];
+    double pf_col[abi::kMaxLevels];
+    double air_m[abi::kMaxLevels];
+    const double cp_rd = double(phys::cp) / double(phys::Rd);
+    for (int k = 0; k < n_eff; ++k) {
+        const double pi_k = Kokkos::max(0.05, static_cast<double>(pi_bar(k, jj, ii) + pip(e, k, jj, ii)));
+        T_col[k]  = static_cast<double>(th_bar(k, jj, ii) + thp(e, k, jj, ii)) * pi_k;
+        qv_col[k] = Kokkos::max(0.0, static_cast<double>(qv(e, k, jj, ii)));
+        qc_col[k] = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qc(e, k, jj, ii))));
+        double qik = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi(e, k, jj, ii))));
+        if (has_2cat) qik += Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi2(e, k, jj, ii))));
+        qi_col[k] = qik;
+        pf_col[k] = Kokkos::pow(pi_k, cp_rd);
+        air_m[k]  = static_cast<double>(rho_bar(k, jj, ii)) * static_cast<double>(dz_s(k, jj, ii));
+    }
+    const double fl = Kokkos::max(0.0, Kokkos::min(1.0, static_cast<double>(land_mask(jj, ii))));
+    const double fs = Kokkos::min(1.0, Kokkos::max(0.0, static_cast<double>(snow_swe(e, jj, ii))) / 25.0);
+    const double em_l = static_cast<double>(emiss_land(jj, ii)) +
+                        Kokkos::max(0.0, (fs - 0.2) / 0.8) * Kokkos::max(0.0, 0.985 - static_cast<double>(emiss_land(jj, ii)));
+    const double em_sfc = fl * em_l + (1.0 - fl) * 0.985;
+    const double ts = static_cast<double>(t_skin(e, jj, ii));
+    return abi::eval_column_bt(ch, n_eff, T_col, qv_col, qc_col, qi_col, pf_col, air_m, ts, em_sfc, zen_deg);
 }
 
 ECHO_INLINE Real eval_obs_cell_3d(ObsType otype, int e, int k, int jj, int ii,
@@ -385,6 +445,7 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
                                    const GridConfig& gcfg,
                                    const Grid::MetricView& z_s,
                                    const Grid::MetricView& z_w,
+                                   const Grid::MetricView& dz_s,
                                    const ReferenceState::RefView& th_bar,
                                    const ReferenceState::RefView& pi_bar,
                                    const ReferenceState::RefView& rho_bar,
@@ -394,6 +455,7 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
                                    const View4D<Real>& thp,
                                    const View4D<Real>& pip,
                                    const View4D<Real>& qv,
+                                   const View4D<StorageReal>& qc,
                                    const View4D<StorageReal>& qr,
                                    const View4D<StorageReal>& nr,
                                    const View4D<StorageReal>& qi,
@@ -408,7 +470,11 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
                                    const View3D<Real>& t2m,
                                    const View3D<Real>& q2m,
                                    const View3D<Real>& u10m,
-                                   const View3D<Real>& v10m) {
+                                   const View3D<Real>& v10m,
+                                   const View3D<Real>& t_skin,
+                                   const View2D<Real>& land_mask,
+                                   const View3D<Real>& snow_swe,
+                                   const View2D<Real>& emiss_land) {
     // Continuous interior cell index
     Real fi = obs.x_m / static_cast<Real>(gcfg.dx) - Real(0.5);
     Real fj = (gcfg.ny > 1) ? (obs.y_m / static_cast<Real>(gcfg.dy) - Real(0.5)) : Real(0.0);
@@ -440,6 +506,32 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
         const double wy_d = static_cast<double>(wy);
         return static_cast<Real>((1.0 - wy_d) * ((1.0 - wx_d) * p00 + wx_d * p10) +
                                  wy_d * ((1.0 - wx_d) * p01 + wx_d * p11));
+    }
+    if (otype == ObsType::IPW) {
+        const double w00 = eval_obs_ipw_at(e, gj0, gi0, gcfg.nz, rho_bar, dz_s, qv);
+        const double w10 = eval_obs_ipw_at(e, gj0, gi1, gcfg.nz, rho_bar, dz_s, qv);
+        const double w01 = eval_obs_ipw_at(e, gj1, gi0, gcfg.nz, rho_bar, dz_s, qv);
+        const double w11 = eval_obs_ipw_at(e, gj1, gi1, gcfg.nz, rho_bar, dz_s, qv);
+        const double wx_d = static_cast<double>(wx);
+        const double wy_d = static_cast<double>(wy);
+        return static_cast<Real>((1.0 - wy_d) * ((1.0 - wx_d) * w00 + wx_d * w10) +
+                                 wy_d * ((1.0 - wx_d) * w01 + wx_d * w11));
+    }
+    if (is_abi_obs(otype)) {
+        const int ch = abi_channel_index(otype);
+        const double zen = static_cast<double>(obs.aux_param);
+        const double b00 = eval_obs_abi_at(ch, e, gj0, gi0, gcfg.nz, zen, th_bar, pi_bar, rho_bar, dz_s,
+                                           thp, pip, qv, qc, qi, has_2cat, qi2, t_skin, land_mask, snow_swe, emiss_land);
+        const double b10 = eval_obs_abi_at(ch, e, gj0, gi1, gcfg.nz, zen, th_bar, pi_bar, rho_bar, dz_s,
+                                           thp, pip, qv, qc, qi, has_2cat, qi2, t_skin, land_mask, snow_swe, emiss_land);
+        const double b01 = eval_obs_abi_at(ch, e, gj1, gi0, gcfg.nz, zen, th_bar, pi_bar, rho_bar, dz_s,
+                                           thp, pip, qv, qc, qi, has_2cat, qi2, t_skin, land_mask, snow_swe, emiss_land);
+        const double b11 = eval_obs_abi_at(ch, e, gj1, gi1, gcfg.nz, zen, th_bar, pi_bar, rho_bar, dz_s,
+                                           thp, pip, qv, qc, qi, has_2cat, qi2, t_skin, land_mask, snow_swe, emiss_land);
+        const double wx_d = static_cast<double>(wx);
+        const double wy_d = static_cast<double>(wy);
+        return static_cast<Real>((1.0 - wy_d) * ((1.0 - wx_d) * b00 + wx_d * b10) +
+                                 wy_d * ((1.0 - wx_d) * b01 + wx_d * b11));
     }
 
     // 3D observation: match upper-air RAOB/AMDAR and fused 3D radar obs (U3D/V3D/W3D/RadarDBZ/RadarU3D/RadarV3D)
@@ -580,10 +672,25 @@ ECHO_INLINE SolverReal eval_obs_loc_weight(
                             obt == ObsType::W3D || obt == ObsType::T3D ||
                             obt == ObsType::RadarDBZ ||
                             obt == ObsType::RadarU3D || obt == ObsType::RadarV3D);
-    const SolverReal dz_o = (obt == ObsType::Psfc)
-                                ? Kokkos::max(SolverReal(0.0), gz_agl)
-                                : Kokkos::abs((is_ua_msl ? gz_msl : gz_agl) -
-                                              static_cast<SolverReal>(ob.z_m));
+    SolverReal dz_o = SolverReal(0.0);
+    if (obt == ObsType::Psfc) {
+        dz_o = Kokkos::max(SolverReal(0.0), gz_agl);
+    } else if (obt == ObsType::IPW) {
+        // Column-integrated water vapor peaks in lower-to-mid troposphere (0..6 km AGL)
+        dz_o = Kokkos::max(SolverReal(0.0), gz_agl - SolverReal(2500.0)) * SolverReal(0.5);
+    } else if (obt == ObsType::ABI_WV62) {
+        dz_o = Kokkos::abs(gz_msl - SolverReal(8000.0)) * SolverReal(0.75);
+    } else if (obt == ObsType::ABI_WV69) {
+        dz_o = Kokkos::abs(gz_msl - SolverReal(5500.0)) * SolverReal(0.75);
+    } else if (obt == ObsType::ABI_WV73) {
+        dz_o = Kokkos::abs(gz_msl - SolverReal(3500.0)) * SolverReal(0.75);
+    } else if (obt == ObsType::ABI_IR103) {
+        // All-sky clean IR window senses surface + cloud top across full troposphere
+        dz_o = Kokkos::max(SolverReal(0.0), gz_agl - SolverReal(6000.0)) * SolverReal(0.5);
+    } else {
+        dz_o = Kokkos::abs((is_ua_msl ? gz_msl : gz_agl) -
+                           static_cast<SolverReal>(ob.z_m));
+    }
     const SolverReal rz = dz_o * loc.inv_rz;
     if (rz >= SolverReal(2.0)) return SolverReal(0.0);
 
@@ -647,6 +754,7 @@ void evaluate_obs_space_stats(const Grid& grid, const ReferenceState& ref,
 
     auto z_s = grid.z_s;
     auto z_w = grid.z_w;
+    auto dz_s = grid.dz_s;
     auto th_bar = ref.theta_bar;
     auto pi_bar = ref.pi_bar;
     auto rho_bar = ref.rho_bar;
@@ -656,6 +764,7 @@ void evaluate_obs_space_stats(const Grid& grid, const ReferenceState& ref,
     auto thp = state.theta_p;
     auto pip = state.pi_p;
     auto qv = state.qv;
+    auto qc = state.qc;
     auto qr = state.qr;
     auto nr = state.nr;
     auto qi = state.qi;
@@ -671,6 +780,10 @@ void evaluate_obs_space_stats(const Grid& grid, const ReferenceState& ref,
     auto q2m = state.sfc.q2m;
     auto u10m = state.sfc.u10m;
     auto v10m = state.sfc.v10m;
+    auto t_skin = state.sfc.t_skin;
+    auto land_mask = state.sfc.land_mask;
+    auto snow_swe = state.sfc.snow_swe;
+    auto emiss_land = state.sfc.emiss_land;
 
     DesrAccum acc{};
     Kokkos::parallel_reduce(
@@ -682,9 +795,10 @@ void evaluate_obs_space_stats(const Grid& grid, const ReferenceState& ref,
             double vals[MAX_ENS];
             for (int e = 0; e < ne; ++e) {
                 vals[e] = static_cast<double>(eval_obs_operator(
-                    ob, e, gcfg, z_s, z_w, th_bar, pi_bar, rho_bar,
-                    u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni,
-                    has_2cat, qi2, qir2, bir2, ni2, t2m, q2m, u10m, v10m));
+                    ob, e, gcfg, z_s, z_w, dz_s, th_bar, pi_bar, rho_bar,
+                    u, v, w, thp, pip, qv, qc, qr, nr, qi, qir, bir, ni,
+                    has_2cat, qi2, qir2, bir2, ni2, t2m, q2m, u10m, v10m,
+                    t_skin, land_mask, snow_swe, emiss_land));
                 mean += vals[e];
             }
             mean /= static_cast<double>(ne);
@@ -838,6 +952,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
 
     auto z_s = grid.z_s;
     auto z_w = grid.z_w;
+    auto dz_s = grid.dz_s;
     auto th_bar = ref.theta_bar;
     auto pi_bar = ref.pi_bar;
     auto rho_bar = ref.rho_bar;
@@ -847,6 +962,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     auto thp = state.theta_p;
     auto pip = state.pi_p;
     auto qv = state.qv;
+    auto qc = state.qc;
     auto qr = state.qr;
     auto nr = state.nr;
     auto qi = state.qi;
@@ -862,7 +978,10 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     auto q2m = state.sfc.q2m;
     auto u10m = state.sfc.u10m;
     auto v10m = state.sfc.v10m;
+    auto t_skin = state.sfc.t_skin;
     auto land_mask = state.sfc.land_mask;
+    auto snow_swe = state.sfc.snow_swe;
+    auto emiss_land = state.sfc.emiss_land;
 
     const double qc_sig = cfg.qc_sigma;
     const double psfc_max_dz = std::max(1.0, cfg.psfc_max_dz_m);
@@ -933,9 +1052,10 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                 SolverReal mean = SolverReal(0.0);
                 for (int e = 0; e < ne; ++e) {
                     vals[e] = static_cast<SolverReal>(eval_obs_operator(
-                        ob, e, gcfg, z_s, z_w, th_bar, pi_bar, rho_bar,
-                        u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni,
-                        has_2cat, qi2, qir2, bir2, ni2, t2m, q2m, u10m, v10m));
+                        ob, e, gcfg, z_s, z_w, dz_s, th_bar, pi_bar, rho_bar,
+                        u, v, w, thp, pip, qv, qc, qr, nr, qi, qir, bir, ni,
+                        has_2cat, qi2, qir2, bir2, ni2, t2m, q2m, u10m, v10m,
+                        t_skin, land_mask, snow_swe, emiss_land));
                     mean += vals[e];
                 }
                 mean /= static_cast<SolverReal>(ne);
@@ -1779,6 +1899,7 @@ int record_obs_slot(const Grid& grid, const ReferenceState& ref,
 
     auto z_s     = grid.z_s;
     auto z_w     = grid.z_w;
+    auto dz_s    = grid.dz_s;
     auto th_bar  = ref.theta_bar;
     auto pi_bar  = ref.pi_bar;
     auto rho_bar = ref.rho_bar;
@@ -1788,6 +1909,7 @@ int record_obs_slot(const Grid& grid, const ReferenceState& ref,
     auto thp     = state.theta_p;
     auto pip     = state.pi_p;
     auto qv      = state.qv;
+    auto qc      = state.qc;
     auto qr      = state.qr;
     auto nr      = state.nr;
     auto qi      = state.qi;
@@ -1803,6 +1925,10 @@ int record_obs_slot(const Grid& grid, const ReferenceState& ref,
     auto q2m     = state.sfc.q2m;
     auto u10m    = state.sfc.u10m;
     auto v10m    = state.sfc.v10m;
+    auto t_skin  = state.sfc.t_skin;
+    auto land_mask  = state.sfc.land_mask;
+    auto snow_swe   = state.sfc.snow_swe;
+    auto emiss_land = state.sfc.emiss_land;
 
     int newly_recorded = 0;
     Kokkos::parallel_reduce(
@@ -1814,9 +1940,10 @@ int record_obs_slot(const Grid& grid, const ReferenceState& ref,
             if (Kokkos::abs(ob.time_s - t_now) > t_tol) return;
             for (int e = 0; e < ne; ++e) {
                 yb_vals(m, e) = eval_obs_operator(
-                    ob, e, gcfg, z_s, z_w, th_bar, pi_bar, rho_bar,
-                    u, v, w, thp, pip, qv, qr, nr, qi, qir, bir, ni,
-                    has_2cat, qi2, qir2, bir2, ni2, t2m, q2m, u10m, v10m);
+                    ob, e, gcfg, z_s, z_w, dz_s, th_bar, pi_bar, rho_bar,
+                    u, v, w, thp, pip, qv, qc, qr, nr, qi, qir, bir, ni,
+                    has_2cat, qi2, qir2, bir2, ni2, t2m, q2m, u10m, v10m,
+                    t_skin, land_mask, snow_swe, emiss_land);
             }
             recorded(m) = 1;
             lcnt += 1;
@@ -1839,7 +1966,7 @@ LETKFStats assimilate_4d_letkf(const Grid& grid, const ReferenceState& ref,
 
 void hydrostatic_rebalance(const Grid& grid, const ReferenceState& ref, State& state,
                            bool anchor_surface) {
-    const int ne = grid.cfg.n_ens;
+    const int ne = std::min(grid.cfg.n_ens, state.n_ens);
     const int nz = grid.cfg.nz;
     const int ny = grid.cfg.ny;
     const int nx = grid.cfg.nx;

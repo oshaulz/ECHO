@@ -95,23 +95,34 @@ struct GriddedDAConfig {
     bool   enable_helmholtz_project = true;
     double projection_dt_s          = 60.0; // Projection timescale [s] for Sturm-Liouville solve
     bool   enable_hydrostatic_rebal = true; // Incremental hydrostatic pi_p balance on modified columns
+
+    // CMRA V3.1 guarded two-way prior blend strictly on support_class == 1 single-radar gaps
+    // (keeps multi-radar support_class >= 2 strictly observation-dominated; opt-in via enable_sup1_prior_blend)
+    bool   enable_sup1_prior_blend  = false; // Blend CMRA sup==1 gap winds with ECHO prior
+    double sup1_prior_blend_alpha   = 0.50;  // Fraction of ECHO prior retained on sup==1 in [0, 1]
+    double sup1_max_prior_diff_ms   = 15.0;  // Guardrail innovation threshold [m/s] on sup==1 gaps
 };
 
 // Diagnostics returned by apply_gridded_radar_da
 struct GriddedDAStats {
-    size_t n_uv_cells         = 0;   // ECHO interior scalar cells with non-zero (u, v) support weight
-    size_t n_w_levels         = 0;   // ECHO interior w half-levels with non-zero w support weight
-    size_t n_sup2_cells       = 0;   // ECHO cells with multi-radar support (support_class >= 2)
-    size_t n_sup1_cells       = 0;   // ECHO cells with single-direction support (support_class == 1)
-    size_t n_updraft_cells    = 0;   // ECHO cells receiving updraft-core saturation/buoyancy balance
-    size_t n_wet_cells        = 0;   // ECHO cells receiving dual-pol P3 hydrometeor nudging
-    double max_duv_applied    = 0.0; // Max |du| or |dv| applied [m/s] (before Helmholtz projection)
-    double max_dw_applied     = 0.0; // Max |dw| applied [m/s] (before Helmholtz projection)
-    double max_dtheta_applied = 0.0; // Max updraft theta_p increment [K]
-    double div_norm_before    = 0.0; // Weak continuity divergence norm before Helmholtz projection
-    double div_norm_after     = 0.0; // Weak continuity divergence norm after Helmholtz projection
-    double max_helm_rel_res   = 0.0; // Max relative residual from Sturm-Liouville Helmholtz solve
-    double max_slip_err       = 0.0; // Max terrain-slip residual |w_0 - m u_h . grad h|
+    size_t n_uv_cells              = 0;   // ECHO interior scalar cells with non-zero (u, v) support weight
+    size_t n_w_levels              = 0;   // ECHO interior w half-levels with non-zero w support weight
+    size_t n_sup2_cells            = 0;   // ECHO cells with multi-radar support (support_class >= 2)
+    size_t n_sup1_cells            = 0;   // ECHO cells with single-direction support (support_class == 1)
+    size_t n_sup1_prior_blended    = 0;   // sup==1 cells modulated by guarded two-way prior blend
+    size_t n_sup1_guarded          = 0;   // sup==1 cells damped by |u_cmra - u_echo| > sup1_max_prior_diff_ms
+    size_t n_updraft_cells         = 0;   // ECHO cells receiving updraft-core saturation/buoyancy balance
+    size_t n_zdr_col_updraft_cells = 0;   // Updraft cells corroborated by dual-pol zdr_col_depth
+    size_t n_wet_cells             = 0;   // ECHO cells receiving dual-pol P3 hydrometeor nudging
+    double max_duv_applied         = 0.0; // Max |du| or |dv| applied [m/s] (before Helmholtz projection)
+    double max_duv_sup2            = 0.0; // Max |du| or |dv| on multi-radar support_class >= 2 [m/s]
+    double max_duv_sup1            = 0.0; // Max |du| or |dv| on single-radar support_class == 1 [m/s]
+    double max_dw_applied          = 0.0; // Max |dw| applied [m/s] (before Helmholtz projection)
+    double max_dtheta_applied      = 0.0; // Max updraft theta_p increment [K]
+    double div_norm_before         = 0.0; // Weak continuity divergence norm before Helmholtz projection
+    double div_norm_after          = 0.0; // Weak continuity divergence norm after Helmholtz projection
+    double max_helm_rel_res        = 0.0; // Max relative residual from Sturm-Liouville Helmholtz solve
+    double max_slip_err            = 0.0; // Max terrain-slip residual |w_0 - m u_h . grad h|
 };
 
 // Load echo_init.nc -> builds Grid (with SLEVE terrain), ReferenceState, and initial State
@@ -224,10 +235,68 @@ int apply_surface_obs_oi(const Grid& grid,
                          const std::vector<da::Observation>& obs,
                          State& state);
 
-// Configuration & diagnostics for Deterministic Balanced GPU 3D-Var (PCG control-variable solver)
+// Preprocessing & QC configuration for GOES AMVs (QI >= 80 + height-assignment shear inflation)
+// and high-density Mesonets (station-exposure QC + 10-15 km buddy-check thinning + coastal isolation).
+struct ObsPreprocessConfig {
+    bool   enable_amv_qc           = true;
+    double amv_min_qi              = 80.0;     // Strict GOES AMV Quality Indicator floor [0..100]
+    double amv_thin_dist_m         = 70000.0;  // Horizontal thinning bin [m] (60-100 km; 0 = off)
+    double amv_thin_dz_m           = 1500.0;   // Vertical thinning bin [m]
+    double amv_height_err_m        = 500.0;    // Default AMV height-assignment std [m] (overridden by aux_param > 0)
+    double amv_shear_inflate_scale = 1.0;      // Inflate sigma_o^2 += (scale * |du/dz| * sigma_z)^2
+
+    bool   enable_mesonet_qc       = true;
+    double mesonet_min_exposure    = 60.0;     // Minimum station exposure score [0..100]
+    double mesonet_thin_dist_m     = 12500.0;  // 10-15 km buddy-check thinning cluster radius [m] (0 = off)
+    bool   mesonet_strict_coast    = true;     // Strict coastal land/water mask match (0 cross-coast leak)
+};
+
+struct ObsPreprocessStats {
+    int    n_amv_in           = 0;
+    int    n_amv_qi_rej       = 0;
+    int    n_amv_thinned      = 0;
+    int    n_amv_kept         = 0;
+    double amv_mean_sigma_in  = 0.0;
+    double amv_mean_sigma_out = 0.0;
+
+    int    n_meso_in          = 0;
+    int    n_meso_exp_rej     = 0;
+    int    n_meso_coast_rej   = 0;
+    int    n_meso_buddy_rej   = 0;
+    int    n_meso_thinned     = 0;
+    int    n_meso_kept        = 0;
+};
+
+// Apply GOES AMV QI/shear-inflation/thinning and Mesonet exposure/coastal/buddy-thinning QC.
+// Standard (non-AMV, non-Mesonet) observations are passed through unchanged.
+std::vector<da::Observation> preprocess_and_qc_obs(const Grid& grid,
+                                                   const ReferenceState& ref,
+                                                   const State& state,
+                                                   const std::vector<da::Observation>& raw_obs,
+                                                   const ObsPreprocessConfig& pcfg = ObsPreprocessConfig{},
+                                                   ObsPreprocessStats* stats_out = nullptr);
+
+// Persistent per-channel Online Variational Bias Correction (VarBC) state for GOES-16/18 ABI
+// channels (WV 6.2 / 6.9 / 7.3 um + IR 10.3 um). Jointly updated inside RPCG control vector.
+struct VarBCState {
+    static constexpr int kNumChannels   = 4; // 0=WV62, 1=WV69, 2=WV73, 3=IR103
+    static constexpr int kNumPredictors = 4; // 0=const, 1=PW, 2=airmass_T, 3=sec(zen)-1
+
+    double beta[kNumChannels][kNumPredictors] = {};
+    double bg_std[kNumChannels][kNumPredictors] = {
+        {3.5, 0.5, 0.5, 0.5},
+        {3.5, 0.5, 0.5, 0.5},
+        {3.5, 0.5, 0.5, 0.5},
+        {3.5, 0.5, 0.5, 0.5}
+    };
+    bool enabled = true;
+};
+
+// Configuration & diagnostics for Deterministic Balanced GPU 3D-Var & Hybrid 3D/4D-EnVar
+// (Gratton-Tshimanga monotone RPCG solver with optional Online VarBC).
 struct Balanced3DVarConfig {
-    int    max_cg_iters      = 60;       // Max PCG iterations on strictly SPD Hessian (I + U^T H^T R^-1 H U)
-    double cg_rel_tol        = 1.0e-5;   // Relative residual convergence tolerance ||r|| / ||b||
+    int    max_cg_iters      = 60;       // Max RPCG iterations on strictly SPD Hessian (I + M)
+    double cg_rel_tol        = 1.0e-5;   // Relative residual convergence tolerance ||g|| / ||g_0||
     double syn_horiz_loc_m   = 200000.0; // Synoptic (Psfc / upper-air) horizontal correlation scale L_h [m]
     double syn_vert_loc_m    = 3000.0;   // Synoptic vertical correlation scale L_z [m]
     double sfc_horiz_loc_m   = 60000.0;  // Surface (T2m/Q2m/U10m/V10m) horizontal correlation scale [m]
@@ -243,25 +312,47 @@ struct Balanced3DVarConfig {
     double f_min_s           = 5.0e-5;   // Minimum |f_eff| Coriolis floor [s^-1]
     double psfc_max_dz_m     = 300.0;    // Max |z_stn - h_topo| elevation QC for Psfc [m]
     bool   project_helmholtz = true;     // Apply GALE SLEVE continuity projection when helm != nullptr
+
+    // Hybrid 3DEnVar / 4DEnVar ensemble covariance blending:
+    //   B_hyb = (1 - hybrid_beta) * U_s U_s^T + hybrid_beta * U_e U_e^T
+    double hybrid_beta       = 0.0;      // Ensemble covariance weight in [0, 1] (0.0 = pure static 3D-Var)
+    double ens_horiz_loc_m   = 120000.0; // Ensemble 3D horizontal localization scale L_h [m]
+    double ens_vert_loc_m    = 3500.0;   // Ensemble 3D vertical localization scale L_z [m]
+    double ens_sfc_loc_m     = 50000.0;  // Mask-aware 2D surface ensemble localization scale [m]
+    double ens_infl_factor   = 1.0;      // Optional ensemble perturbation inflation factor
+
+    // GOES ABI radiance spatial-correlation R-inflation & Online VarBC
+    double abi_corr_radius_m = 40000.0;  // Spatial error-correlation radius for same-channel ABI pixels [m]
+    double abi_r_inflate_max = 4.0;      // Cap on spatial-correlation R variance inflation factor
+    bool   enable_varbc      = true;     // Jointly augment RPCG control vector with VarBC bias predictors
+
+    // Automatic AMV / Mesonet QC preprocessing before variational solve
+    bool   enable_amv_meso_qc = true;
+    ObsPreprocessConfig obs_qc_cfg{};
 };
 
 struct Balanced3DVarStats {
-    int    n_obs_used     = 0;
-    int    n_obs_rejected = 0;
-    int    n_psfc_used    = 0;
-    int    n_ua_used      = 0;
-    int    n_sfc_used     = 0;
-    int    cg_iters       = 0;
-    double cost_initial   = 0.0;   // J(0) = 0.5 * d^T R^-1 d
-    double cost_final     = 0.0;   // J(v_a) = 0.5 * ||v_a||^2 + 0.5 * (H U v_a - d)^T R^-1 (H U v_a - d)
-    double cg_rel_res     = 0.0;
-    bool   cost_monotone  = true;
+    int    n_obs_used          = 0;
+    int    n_obs_rejected      = 0;
+    int    n_psfc_used         = 0;
+    int    n_ua_used           = 0;
+    int    n_sfc_used          = 0;
+    int    n_ipw_used          = 0;
+    int    n_abi_used          = 0;
+    int    cg_iters            = 0;
+    double cost_initial        = 0.0;   // J(0) = 0.5 * d^T R^-1 d
+    double cost_final          = 0.0;   // J(v_a) = 0.5 * ||v_a||^2 + 0.5 * (H U v_a - d)^T R^-1 (H U v_a - d)
+    double cg_rel_res          = 0.0;
+    bool   cost_monotone       = true;
+    double hybrid_beta_eff     = 0.0;   // Effective ensemble weight used (0 if no ensemble available)
+    bool   used_4d_traj        = false; // True when 4DEnVar EnsembleObsTrajectory was active
+    double varbc_bias_const[4] = {0.0, 0.0, 0.0, 0.0}; // Posterior constant bias [K] per ABI channel
 };
 
-// Deterministic Balanced GPU 3D-Var (PCG control-variable solver, spread-preserving for n_ens >= 1):
-// Jointly assimilates Psfc, T2m, Q2m, U10m, V10m, U3D, V3D, T3D, Theta3D, Qv3D using an exact
-// self-adjoint implicit graph-Laplacian smoother B^{1/2} (mask-aware surface, synoptic 3D) and
-// exact linear hydrostatic + damped geostrophic/thermal-wind balance operator K_bal.
+// Deterministic Balanced GPU 3D-Var / Hybrid 3DEnVar / 4DEnVar (Gratton-Tshimanga monotone RPCG):
+// Jointly assimilates Psfc, T2m, Q2m, U10m, V10m, U3D, V3D, T3D, Theta3D, Qv3D, GPS-IPW, and
+// All-Sky GOES ABI (WV 6.2/6.9/7.3 um + IR 10.3 um) with optional Online VarBC and hybrid
+// flow-dependent ensemble covariance B_hyb = (1-beta) U_s U_s^T + beta U_e U_e^T.
 int apply_balanced_3dvar_deterministic(const Grid& grid,
                                        const ReferenceState& ref,
                                        const std::vector<da::Observation>& obs,
@@ -270,7 +361,10 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                                        const Balanced3DVarConfig& cfg = Balanced3DVarConfig{},
                                        Balanced3DVarStats* stats_out = nullptr,
                                        const gale::GaleView3D<double>* ext_rhs = nullptr,
-                                       const gale::GaleView3D<double>* ext_dphi = nullptr);
+                                       const gale::GaleView3D<double>* ext_dphi = nullptr,
+                                       const State* ens_bg = nullptr,
+                                       const da::EnsembleObsTrajectory* traj_4d = nullptr,
+                                       VarBCState* varbc_state = nullptr);
 
 // Algebraic adjoint verification for B^{1/2} and full U = K_bal B^{1/2}:
 // Returns max relative adjoint error across B^{1/2} and K_bal * B^{1/2} (< 1e-12 in FP64).
@@ -278,6 +372,26 @@ double verify_balanced_3dvar_adjoint(const Grid& grid,
                                      const ReferenceState& ref,
                                      const State& state,
                                      const Balanced3DVarConfig& cfg = Balanced3DVarConfig{});
+
+// Comprehensive Wave 2 discrete adjoint & TLM verification diagnostics:
+// Checks static U_s, ensemble U_e, hybrid U_hyb, coastal mask isolation (0.0 leak in U_e),
+// exact H_IPW adjoint, exact H_BT adjoint, and finite-difference TLM accuracy for H_BT.
+struct HybridAdjointCheckResult {
+    double err_B_half      = 0.0;
+    double err_U_static    = 0.0;
+    double err_U_ens       = 0.0;
+    double err_U_hyb       = 0.0;
+    double err_H_ipw       = 0.0;
+    double err_H_bt        = 0.0;
+    double err_H_bt_fd_tlm = 0.0;
+    double coast_leak_U_e  = 0.0;
+};
+
+HybridAdjointCheckResult verify_hybrid_envar_and_obs_adjoints(
+    const Grid& grid,
+    const ReferenceState& ref,
+    const State& state,
+    const Balanced3DVarConfig& cfg = Balanced3DVarConfig{});
 
 // Coastal-safe land soil (layers 0 & 1) and composite skin coupling to lowest-level atmospheric DA
 // increment: applies `weight` (1.0 for direct DA; iau_hann_weight(step, N) for Bloom-Hann IAU) of

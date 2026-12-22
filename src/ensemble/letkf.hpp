@@ -23,20 +23,46 @@ enum class ObsType : int {
     Psfc     = 11, // Station surface pressure [Pa] at station elevation z_m [m MSL]
     RadarU3D = 12, // Storm-scale fused multi-radar 3D u-wind [m s^-1] (radar localization)
     RadarV3D = 13, // Storm-scale fused multi-radar 3D v-wind [m s^-1] (radar localization)
-    Ceil     = 14, // METAR/SWOB ceilometer cloud-base height [m AGL] (cloud analysis only)
-    ClrSky   = 15  // METAR/SWOB confirmed clear-sky below ceiling [m AGL] (cloud analysis only)
+    Ceil      = 14, // METAR/SWOB ceilometer cloud-base height [m AGL] (cloud analysis only)
+    ClrSky    = 15, // METAR/SWOB confirmed clear-sky below ceiling [m AGL] (cloud analysis only)
+    IPW       = 16, // GNSS / GPS-IPW column-integrated precipitable water [mm == kg m^-2]
+    ABI_WV62  = 17, // GOES-16/18 ABI Band 8 (6.19 um upper-trop WV) brightness temp [K]
+    ABI_WV69  = 18, // GOES-16/18 ABI Band 9 (6.95 um mid-trop WV) brightness temp [K]
+    ABI_WV73  = 19, // GOES-16/18 ABI Band 10 (7.34 um lower-mid WV) brightness temp [K]
+    ABI_IR103 = 20  // GOES-16/18 ABI Band 13 (10.35 um clean IR window) brightness temp [K]
 };
+
+enum class ObsSourceClass : int {
+    Standard = 0,  // SWOB-ML, METAR, Buoy, RAOB, AMDAR, Fused Radar
+    GoesAMV  = 1,  // GOES-16/18 Atmospheric Motion Vectors (QI + height-assignment error inflation)
+    Mesonet  = 2,  // High-density Mesonets (exposure QC + 10-15 km buddy thinning + coastal isolation)
+    GpsIPW   = 3,  // GNSS / SuomiNet GPS-IPW column precipitable water
+    GoesABI  = 4   // GOES-16/18 ABI all-sky infrared / water-vapor radiances
+};
+
+ECHO_INLINE bool is_abi_obs(ObsType t) {
+    const int iv = static_cast<int>(t);
+    return iv >= static_cast<int>(ObsType::ABI_WV62) && iv <= static_cast<int>(ObsType::ABI_IR103);
+}
+
+ECHO_INLINE int abi_channel_index(ObsType t) {
+    if (!is_abi_obs(t)) return -1;
+    return static_cast<int>(t) - static_cast<int>(ObsType::ABI_WV62);
+}
 
 // Single observation record (POD struct safe for Kokkos device views)
 struct Observation {
     Real x_m = Real(0.0);         // Grid-relative x coordinate [m] from west interior edge
     Real y_m = Real(0.0);         // Grid-relative y coordinate [m] from south interior edge
-    Real z_m = Real(2.0);         // Height above ground [m]
+    Real z_m = Real(2.0);         // Height above ground [m] (or MSL for upper-air/Psfc)
     Real value = Real(0.0);       // Observed physical value
     Real error_std = Real(1.0);   // Observation error standard deviation sigma_o
     Real land_mask = Real(1.0);   // Station surface type: 1.0 = land (SWOB), 0.0 = water (buoy)
     int type = 0;                 // static_cast<int>(ObsType)
-    Real time_s = Real(0.0);      // Observation timestamp [s] for 4D-LETKF asynchronous DA
+    Real time_s = Real(0.0);      // Observation timestamp [s] for 4D-LETKF / 4DEnVar asynchronous DA
+    Real quality = Real(100.0);   // Quality indicator: AMV QI [0..100], Mesonet exposure score [0..100]
+    Real aux_param = Real(0.0);   // Obs-specific aux: ABI satellite zenith [deg], AMV sigma_z [m]
+    int  source_class = 0;        // static_cast<int>(ObsSourceClass)
 };
 
 struct LETKFConfig {

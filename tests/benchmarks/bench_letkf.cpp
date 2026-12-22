@@ -2,6 +2,9 @@
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
 #include "dynamics/dycore.hpp"
+#include "dynamics/boundary.hpp"
+#include "dynamics/gale/gale_da.hpp"
+#include "dynamics/gale/gale_helmholtz_3d.hpp"
 #include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
 #include "ensemble/stochastic.hpp"
@@ -9,6 +12,7 @@
 #include "physics/radiation/radiation.hpp"
 #include "physics/surface/surface_layer.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -284,6 +288,365 @@ int main(int argc, char* argv[]) {
                       << "(rad=" << rad_ok << " qc=" << qc_ok << " rmse=" << rmse_ok
                       << " spread=" << spread_ok << " mask=" << mask_ok << " shock=" << shock_ok << ")\n";
             ret = 1;
+        }
+
+        // =====================================================================
+        // Part 3 (W2.3): Displaced Narrow Squall-Line / LES Snowband A/B Benchmark
+        //   Horizontal-SO(2) Morphing LETKF vs Standard Eulerian LETKF
+        // =====================================================================
+        {
+            echo::GridConfig mgrid_cfg;
+            mgrid_cfg.nx = 40;
+            mgrid_cfg.ny = 32;
+            mgrid_cfg.nz = 12;
+            mgrid_cfg.n_ens = 12;
+            mgrid_cfg.dx = 2000.0;
+            mgrid_cfg.dy = 2000.0;
+            mgrid_cfg.z_top = 12000.0;
+            mgrid_cfg.bc_x = echo::BoundaryType::Periodic;
+            mgrid_cfg.bc_y = echo::BoundaryType::Periodic;
+
+            echo::Grid mgrid(mgrid_cfg);
+            echo::ReferenceState mref(mgrid);
+            mref.init_constant_N(mgrid, 290.0, 0.01);
+
+            echo::gale::Gale3DHelmholtz mhelm;
+            echo::gale::GaleSettings hset;
+            hset.cheb_outer_iters = 10;
+            mhelm.init_from_echo_grid(mgrid, mref, 180.0, 0.0, 0.0, hset);
+
+            const int nx = mgrid_cfg.nx, ny = mgrid_cfg.ny, nz = mgrid_cfg.nz, ng = mgrid_cfg.ng;
+            const int ne = mgrid_cfg.n_ens;
+            const double dx = mgrid_cfg.dx, dy = mgrid_cfg.dy;
+            const double lx = nx * dx, ly = ny * dy;
+            auto h_zs  = mgrid.host_z_s();
+            auto h_rb  = mref.host_rho_bar();
+            auto h_tb  = mref.host_theta_bar();
+            auto h_pb  = mref.host_pi_bar();
+            auto h_dz  = mgrid.host_dz_s();
+
+            // Helper to populate a bowed narrow squall-line / LES snowband into a single member
+            auto seed_band = [&](echo::State& st, int e, double x_center_m, double amp_scale, double bow_amp_m) {
+                auto h_qr  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qr);
+                auto h_nr  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.nr);
+                auto h_qv  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qv);
+                auto h_thp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.theta_p);
+                auto h_u   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.u);
+                auto h_v   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.v);
+                auto h_t2  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.sfc.t2m);
+
+                const double half_w = 3400.0;  // Narrow ~6.8 km band (classic squall line / LES snowband)
+                for (int k = 0; k < nz; ++k) {
+                    for (int j = 0; j < ny; ++j) {
+                        const int gj = ng + j;
+                        const double ym = (j + 0.5) * dy;
+                        const double x_bow = x_center_m + bow_amp_m * std::sin(2.0 * echo::phys::pi_num * ym / ly);
+                        for (int i = 0; i < nx; ++i) {
+                            const int gi = ng + i;
+                            const double xm = (i + 0.5) * dx;
+                            const double zm = static_cast<double>(h_zs(k, gj, gi));
+                            double dx_b = xm - x_bow;
+                            if (dx_b > 0.5 * lx) dx_b -= lx;
+                            if (dx_b < -0.5 * lx) dx_b += lx;
+                            const double env_h = std::exp(-0.5 * (dx_b / half_w) * (dx_b / half_w));
+                            const double env_z = std::exp(-0.5 * ((zm - 2800.0) / 2200.0) * ((zm - 2800.0) / 2200.0));
+                            const double env   = env_h * env_z;
+                            const double qr_v  = amp_scale * 2.8e-3 * env;
+                            h_qr(e, k, gj, gi)  = echo::StorageReal(static_cast<echo::Real>(qr_v));
+                            // Realistic Marshall-Palmer raindrop number concentration (~2e5 /kg -> ~48-52 dBZ core)
+                            h_nr(e, k, gj, gi)  = echo::StorageReal(static_cast<echo::Real>((qr_v > 1.0e-7) ? (1.8e5 * std::sqrt(qr_v / 2.8e-3)) : 0.0));
+                            h_qv(e, k, gj, gi)  = static_cast<echo::Real>(0.004 * std::exp(-zm / 3500.0) + amp_scale * 0.0045 * env);
+                            // Leading warm inflow + trailing cold pool behind band
+                            const double cp_env = std::exp(-0.5 * ((dx_b + 3000.0) / 4500.0) * ((dx_b + 3000.0) / 4500.0)) *
+                                                  std::exp(-zm / 1800.0);
+                            h_thp(e, k, gj, gi) = static_cast<echo::Real>(-2.5 * amp_scale * cp_env);
+                            // Low-level convergence jet across band
+                            const double u_conv = -6.0 * amp_scale * std::tanh(dx_b / 4500.0) * std::exp(-zm / 4000.0);
+                            h_u(e, k, gj, gi)   = static_cast<echo::Real>(6.0 + u_conv);
+                            h_v(e, k, gj, gi)   = static_cast<echo::Real>(4.0 + 3.0 * amp_scale * env_h * std::exp(-zm / 4500.0));
+                            if (k == 0) {
+                                h_t2(e, gj, gi) = static_cast<echo::Real>(289.0 - 3.2 * amp_scale * cp_env);
+                            }
+                        }
+                        h_u(e, k, gj, ng + nx) = h_u(e, k, gj, ng);
+                    }
+                    for (int i = 0; i < nx; ++i) {
+                        h_v(e, k, ng + ny, ng + i) = h_v(e, k, ng, ng + i);
+                    }
+                }
+                Kokkos::deep_copy(st.qr, h_qr);
+                Kokkos::deep_copy(st.nr, h_nr);
+                Kokkos::deep_copy(st.qv, h_qv);
+                Kokkos::deep_copy(st.theta_p, h_thp);
+                Kokkos::deep_copy(st.u, h_u);
+                Kokkos::deep_copy(st.v, h_v);
+                Kokkos::deep_copy(st.sfc.t2m, h_t2);
+            };
+
+            // Truth state (1-member) with bowed band at x_true = 44 km (non-uniform bow = 3.2 km!)
+            echo::GridConfig tcfg = mgrid_cfg;
+            tcfg.n_ens = 1;
+            echo::Grid tgrid(tcfg);
+            echo::ReferenceState tref(tgrid);
+            tref.init_constant_N(tgrid, 290.0, 0.01);
+            echo::State truth_st(tcfg);
+            truth_st.init_moisture_from_ref(tref);
+            truth_st.sfc.init_defaults(290.0f, 290.0f);
+            Kokkos::deep_copy(truth_st.sfc.land_mask, echo::Real(1.0));
+            const double x_true_m = 44000.0;
+            seed_band(truth_st, 0, x_true_m, 1.0, 3200.0);
+            echo::gale::hydrostatic_terrain_rebalance(tgrid, tref, truth_st);
+
+            // Compute truth 2D column-max dBZ and k=2 dBZ/u/v/T2m for scoring & synthetic obs
+            auto compute_colmax_dbz_mean = [&](const echo::State& st, std::vector<double>& dbz_2d) {
+                dbz_2d.assign(static_cast<size_t>(ny * nx), 0.0);
+                const int ne_s = st.n_ens;
+                auto h_qr  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qr);
+                auto h_nr  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.nr);
+                auto h_qi  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qi);
+                auto h_qir = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qir);
+                auto h_bir = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.bir);
+                auto h_ni  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.ni);
+                auto h_thp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.theta_p);
+                auto h_pip = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.pi_p);
+                for (int j = 0; j < ny; ++j) {
+                    const int gj = ng + j;
+                    for (int i = 0; i < nx; ++i) {
+                        const int gi = ng + i;
+                        double sum_e = 0.0;
+                        for (int e = 0; e < ne_s; ++e) {
+                            double mx = 0.0;
+                            for (int k = 0; k < nz; ++k) {
+                                const double pi_k = std::max(0.05, static_cast<double>(h_pb(k, gj, gi) + h_pip(e, k, gj, gi)));
+                                const double T_k  = static_cast<double>(h_tb(k, gj, gi) + h_thp(e, k, gj, gi)) * pi_k;
+                                const double d = static_cast<double>(echo::ensemble::compute_p3_reflectivity_dbz(
+                                    h_rb(k, gj, gi),
+                                    static_cast<echo::Real>(static_cast<float>(h_qr(e, k, gj, gi))),
+                                    static_cast<echo::Real>(static_cast<float>(h_nr(e, k, gj, gi))),
+                                    static_cast<echo::Real>(static_cast<float>(h_qi(e, k, gj, gi))),
+                                    static_cast<echo::Real>(static_cast<float>(h_qir(e, k, gj, gi))),
+                                    static_cast<echo::Real>(static_cast<float>(h_bir(e, k, gj, gi))),
+                                    static_cast<echo::Real>(static_cast<float>(h_ni(e, k, gj, gi))),
+                                    static_cast<echo::Real>(T_k)));
+                                mx = std::max(mx, d);
+                            }
+                            sum_e += mx;
+                        }
+                        dbz_2d[static_cast<size_t>(j * nx + i)] = sum_e / static_cast<double>(ne_s);
+                    }
+                }
+            };
+
+            std::vector<double> truth_dbz2d;
+            compute_colmax_dbz_mean(truth_st, truth_dbz2d);
+
+            // Build 12-member prior ensemble systematically displaced ~+11 km east (double-penalty zero-overlap!)
+            // with member position spread (+7..+15 km), bow mismatch, and amplitude spread (+/-20%)
+            echo::State ens_prior(mgrid_cfg);
+            ens_prior.init_moisture_from_ref(mref);
+            ens_prior.sfc.init_defaults(290.0f, 290.0f);
+            Kokkos::deep_copy(ens_prior.sfc.land_mask, echo::Real(1.0));
+            for (int e = 0; e < ne; ++e) {
+                const double frac = (static_cast<double>(e) - 0.5 * (ne - 1)) / static_cast<double>(ne - 1);
+                const double x_e  = x_true_m + 11000.0 + 7500.0 * frac;
+                const double amp_e = 1.0 + 0.30 * std::sin(1.9 * (e + 1));
+                const double bow_e = 2400.0 + 1200.0 * std::cos(1.3 * (e + 1));
+                seed_band(ens_prior, e, x_e, amp_e, bow_e);
+            }
+            echo::gale::hydrostatic_terrain_rebalance(mgrid, mref, ens_prior);
+            echo::bc::fill_dynamics_halos(ens_prior, mgrid_cfg);
+            echo::bc::fill_moisture_halos(ens_prior, mgrid_cfg);
+
+            // Clone prior for fair A/B comparison: Standard LETKF vs Morphing LETKF
+            echo::State st_std(mgrid_cfg), st_morph(mgrid_cfg);
+            auto clone_state = [](const echo::State& s, echo::State& d) {
+                Kokkos::deep_copy(d.u, s.u); Kokkos::deep_copy(d.v, s.v); Kokkos::deep_copy(d.w, s.w);
+                Kokkos::deep_copy(d.theta_p, s.theta_p); Kokkos::deep_copy(d.pi_p, s.pi_p);
+                Kokkos::deep_copy(d.qv, s.qv); Kokkos::deep_copy(d.qc, s.qc); Kokkos::deep_copy(d.nc, s.nc);
+                Kokkos::deep_copy(d.qr, s.qr); Kokkos::deep_copy(d.nr, s.nr);
+                Kokkos::deep_copy(d.qi, s.qi); Kokkos::deep_copy(d.qir, s.qir);
+                Kokkos::deep_copy(d.bir, s.bir); Kokkos::deep_copy(d.ni, s.ni);
+                Kokkos::deep_copy(d.tke, s.tke);
+                Kokkos::deep_copy(d.sfc.land_mask, s.sfc.land_mask);
+                Kokkos::deep_copy(d.sfc.t2m, s.sfc.t2m); Kokkos::deep_copy(d.sfc.q2m, s.sfc.q2m);
+                Kokkos::deep_copy(d.sfc.u10m, s.sfc.u10m); Kokkos::deep_copy(d.sfc.v10m, s.sfc.v10m);
+                Kokkos::deep_copy(d.sfc.t_skin, s.sfc.t_skin); Kokkos::deep_copy(d.sfc.t_soil, s.sfc.t_soil);
+            };
+            clone_state(ens_prior, st_std);
+            clone_state(ens_prior, st_morph);
+
+            // Generate synthetic RadarDBZ + T2m observations from truth with deterministic noise
+            std::vector<echo::da::Observation> sq_obs;
+            {
+                auto h_qr_t  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, truth_st.qr);
+                auto h_nr_t  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, truth_st.nr);
+                auto h_thp_t = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, truth_st.theta_p);
+                auto h_pip_t = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, truth_st.pi_p);
+                auto h_t2_t  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, truth_st.sfc.t2m);
+                const int k_obs = 2;
+                int obs_id = 0;
+                for (int j = 2; j < ny; j += 4) {
+                    for (int i = 2; i < nx; i += 2) {
+                        const int gj = ng + j, gi = ng + i;
+                        const double pi_k = std::max(0.05, static_cast<double>(h_pb(k_obs, gj, gi) + h_pip_t(0, k_obs, gj, gi)));
+                        const double T_k  = static_cast<double>(h_tb(k_obs, gj, gi) + h_thp_t(0, k_obs, gj, gi)) * pi_k;
+                        const double dbz_t = static_cast<double>(echo::ensemble::compute_p3_reflectivity_dbz(
+                            h_rb(k_obs, gj, gi),
+                            static_cast<echo::Real>(static_cast<float>(h_qr_t(0, k_obs, gj, gi))),
+                            static_cast<echo::Real>(static_cast<float>(h_nr_t(0, k_obs, gj, gi))),
+                            echo::Real(0.0), echo::Real(0.0), echo::Real(0.0), echo::Real(0.0),
+                            static_cast<echo::Real>(T_k)));
+                        const double noise_d = 1.2 * std::sin(1.7 * (++obs_id));
+                        echo::da::Observation od;
+                        od.x_m = static_cast<echo::Real>((i + 0.5) * dx);
+                        od.y_m = static_cast<echo::Real>((j + 0.5) * dy);
+                        od.z_m = static_cast<echo::Real>(h_zs(k_obs, gj, gi));
+                        od.value = static_cast<echo::Real>(std::max(0.0, dbz_t + noise_d));
+                        od.error_std = echo::Real(3.0);
+                        od.land_mask = echo::Real(1.0);
+                        od.type = static_cast<int>(echo::da::ObsType::RadarDBZ);
+                        sq_obs.push_back(od);
+
+                        if (i % 4 == 2) {
+                            echo::da::Observation ot = od;
+                            ot.z_m = echo::Real(2.0);
+                            ot.value = static_cast<echo::Real>(static_cast<double>(h_t2_t(0, gj, gi)) + 0.25 * std::cos(2.3 * obs_id));
+                            ot.error_std = echo::Real(0.8);
+                            ot.type = static_cast<int>(echo::da::ObsType::T2m);
+                            sq_obs.push_back(ot);
+                        }
+                    }
+                }
+            }
+
+            // Compute dry mass proxy before assimilation (integral of rho_bar * (1 + pi_p/...) or exact dry air mass)
+            auto compute_dry_mass_proxy = [&](const echo::State& st) {
+                auto h_pip = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.pi_p);
+                auto h_thp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.theta_p);
+                double mass = 0.0;
+                const double cp_rd_m1 = double(echo::phys::cp) / double(echo::phys::Rd) - 1.0;
+                for (int e = 0; e < st.n_ens; ++e) {
+                    for (int k = 0; k < nz; ++k) {
+                        for (int j = 0; j < ny; ++j) {
+                            const int gj = ng + j;
+                            for (int i = 0; i < nx; ++i) {
+                                const int gi = ng + i;
+                                const double pi_k = std::max(0.05, static_cast<double>(h_pb(k, gj, gi) + h_pip(e, k, gj, gi)));
+                                const double th_k = std::max(150.0, static_cast<double>(h_tb(k, gj, gi) + h_thp(e, k, gj, gi)));
+                                const double rho_d = (double(echo::phys::p0) / (double(echo::phys::Rd) * th_k)) * std::pow(pi_k, cp_rd_m1);
+                                mass += rho_d * static_cast<double>(h_dz(k, gj, gi)) * dx * dy;
+                            }
+                        }
+                    }
+                }
+                return mass / static_cast<double>(st.n_ens);
+            };
+            const double dry_mass_before = compute_dry_mass_proxy(ens_prior);
+
+            echo::gale::MorphLETKFConfig mcfg_da;
+            mcfg_da.letkf_cfg.horiz_loc_m = 16000.0;
+            mcfg_da.letkf_cfg.vert_loc_m  = 3500.0;
+            mcfg_da.letkf_cfg.mult_inflation = 1.05;
+            mcfg_da.letkf_cfg.adaptive_inflation = false;
+            mcfg_da.letkf_cfg.rtps_alpha = 0.65;
+            mcfg_da.letkf_cfg.qc_sigma = 8.0;
+            mcfg_da.letkf_cfg.assimilate_hydrometeors = true;
+            mcfg_da.max_shift_m = 18000.0;
+            mcfg_da.coarse_step_m = 2000.0;
+            mcfg_da.control_nx = 4;
+            mcfg_da.control_ny = 4;
+            mcfg_da.refine_iters = 10;
+            mcfg_da.pos_kalman_gain = 0.96;
+            mcfg_da.pos_spread_retain = 0.25;
+            mcfg_da.projection_dt_s = 180.0;
+
+            // (A) Standard LETKF
+            echo::da::assimilate_letkf(mgrid, mref, mcfg_da.letkf_cfg, sq_obs, st_std);
+            // (B) Horizontal-SO(2) Morphing LETKF + SLEVE Continuity Projection
+            auto mstats = echo::gale::GaleMorphingLETKF::assimilate(mgrid, mref, mhelm, mcfg_da, sq_obs, st_morph);
+
+            // Compute quantitative scoring metrics: Position error [km], 2D dBZ RMSE, FSS (>=25 dBZ, r=2 cells), NaN check, dry mass drift
+            auto score_band = [&](const echo::State& st, double& pos_err_km, double& dbz_rmse, double& fss25, bool& all_finite) {
+                std::vector<double> pred_dbz;
+                compute_colmax_dbz_mean(st, pred_dbz);
+                all_finite = true;
+                double sum_sq = 0.0;
+                double x_c_num = 0.0, x_c_den = 0.0, t_c_num = 0.0, t_c_den = 0.0;
+                for (int j = 0; j < ny; ++j) {
+                    for (int i = 0; i < nx; ++i) {
+                        const size_t id = static_cast<size_t>(j * nx + i);
+                        const double p = pred_dbz[id], t = truth_dbz2d[id];
+                        if (!std::isfinite(p)) all_finite = false;
+                        sum_sq += (p - t) * (p - t);
+                        const double xm = (i + 0.5) * dx;
+                        if (p >= 20.0) { x_c_num += xm * p; x_c_den += p; }
+                        if (t >= 20.0) { t_c_num += xm * t; t_c_den += t; }
+                    }
+                }
+                dbz_rmse = std::sqrt(sum_sq / static_cast<double>(ny * nx));
+                const double xp_c = (x_c_den > 0.0) ? (x_c_num / x_c_den) : 0.0;
+                const double xt_c = (t_c_den > 0.0) ? (t_c_num / t_c_den) : x_true_m;
+                pos_err_km = std::abs(xp_c - xt_c) / 1000.0;
+
+                // Fractions Skill Score (Roberts & Lean 2008) at >= 25 dBZ with 6 km neighborhood (r=1 cell -> 3x3)
+                const int rad = 1;
+                double num = 0.0, den = 0.0;
+                for (int j = 0; j < ny; ++j) {
+                    for (int i = 0; i < nx; ++i) {
+                        int cp = 0, ct = 0, cnt = 0;
+                        for (int dj = -rad; dj <= rad; ++dj) {
+                            const int jj = (j + dj + ny) % ny;
+                            for (int di = -rad; di <= rad; ++di) {
+                                const int ii = (i + di + nx) % nx;
+                                const size_t id = static_cast<size_t>(jj * nx + ii);
+                                if (pred_dbz[id] >= 25.0) ++cp;
+                                if (truth_dbz2d[id] >= 25.0) ++ct;
+                                ++cnt;
+                            }
+                        }
+                        const double fp = static_cast<double>(cp) / static_cast<double>(cnt);
+                        const double ft = static_cast<double>(ct) / static_cast<double>(cnt);
+                        num += (fp - ft) * (fp - ft);
+                        den += fp * fp + ft * ft;
+                    }
+                }
+                fss25 = (den > 1.0e-12) ? (1.0 - num / den) : 0.0;
+            };
+
+            double pos_pri = 0.0, rmse_pri = 0.0, fss_pri = 0.0; bool fin_pri = true;
+            double pos_std = 0.0, rmse_std = 0.0, fss_std = 0.0; bool fin_std = true;
+            double pos_mrp = 0.0, rmse_mrp = 0.0, fss_mrp = 0.0; bool fin_mrp = true;
+            score_band(ens_prior, pos_pri, rmse_pri, fss_pri, fin_pri);
+            score_band(st_std,    pos_std, rmse_std, fss_std, fin_std);
+            score_band(st_morph,  pos_mrp, rmse_mrp, fss_mrp, fin_mrp);
+            const double dry_mass_after = compute_dry_mass_proxy(st_morph);
+            const double dry_mass_rel_drift = std::abs(dry_mass_after - dry_mass_before) / std::max(1.0, dry_mass_before);
+
+            std::cout << "\n=== W2.3 Benchmark: Displaced Narrow Squall-Line / LES Snowband (Morphing vs Standard LETKF) ===\n";
+            std::cout << std::fixed << std::setprecision(3)
+                      << "  Prior        : pos_err=" << pos_pri << " km, dBZ_RMSE=" << rmse_pri << ", FSS25=" << fss_pri << "\n"
+                      << "  Std LETKF    : pos_err=" << pos_std << " km, dBZ_RMSE=" << rmse_std << ", FSS25=" << fss_std << "\n"
+                      << "  Morph LETKF  : pos_err=" << pos_mrp << " km, dBZ_RMSE=" << rmse_mrp << ", FSS25=" << fss_mrp << "\n"
+                      << "  Morph Invar  : min_det=" << mstats.min_jacobian_det
+                      << ", so2_err=" << std::scientific << std::setprecision(2) << mstats.max_so2_ortho_err
+                      << ", dry_mass_drift=" << dry_mass_rel_drift
+                      << ", div_ratio=" << (mstats.proj_stats.div_norm_after / std::max(1.0e-30, mstats.proj_stats.div_norm_before))
+                      << ", slip_err=" << mstats.proj_stats.max_slip_err << std::fixed << "\n";
+
+            bool morph_ok = fin_mrp &&
+                            (pos_mrp < 0.45 * pos_std && pos_mrp < 2.5) &&
+                            (rmse_mrp < 0.70 * rmse_std) &&
+                            (fss_mrp > fss_std + 0.15 && fss_mrp > 0.75) &&
+                            (mstats.min_jacobian_det > 0.25) &&
+                            (mstats.max_so2_ortho_err < 1.0e-12) &&
+                            (dry_mass_rel_drift < 5.0e-3) &&
+                            (mstats.proj_stats.max_slip_err < 1.0e-10);
+            if (morph_ok) {
+                std::cout << "[PASS] W2.3 Horizontal-SO(2) Morphing LETKF beats Standard LETKF on position, RMSE, & FSS with exact invariants!\n";
+            } else {
+                std::cerr << "[FAIL] W2.3 Morphing LETKF benchmark missed a gate!\n";
+                ret = 1;
+            }
         }
     }
     Kokkos::finalize();

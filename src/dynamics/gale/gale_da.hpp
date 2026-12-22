@@ -408,6 +408,31 @@ struct ContinuityProjectStats {
     double max_slip_err     = 0.0;
 };
 
+// Guarded CMRA V3.1 two-way prior blend strictly on support_class == 1 single-radar gaps:
+//   - Multi-radar support_class >= 2: returns u_cmra UNMODIFIED (100% observation-dominated!).
+//   - Single-radar support_class == 1: smoothly damps gross aliasing/gap spikes exceeding
+//     max_prior_diff_ms and blends (1 - alpha) * u_cmra + alpha * u_echo_prior.
+ECHO_INLINE double cmra_sup1_guarded_prior_blend(double u_cmra,
+                                                 double u_echo_prior,
+                                                 int support_class,
+                                                 double blend_alpha,
+                                                 double max_prior_diff_ms,
+                                                 bool* guarded_out = nullptr) {
+    if (guarded_out != nullptr) *guarded_out = false;
+    if (support_class >= 2) return u_cmra;
+    if (support_class <= 0) return u_echo_prior;
+    const double alpha = Kokkos::max(0.0, Kokkos::min(1.0, blend_alpha));
+    const double diff  = u_cmra - u_echo_prior;
+    const double adiff = Kokkos::abs(diff);
+    const double cap   = Kokkos::max(1.0, max_prior_diff_ms);
+    double guard_w = 1.0;
+    if (adiff > cap) {
+        guard_w = cap / adiff;
+        if (guarded_out != nullptr) *guarded_out = true;
+    }
+    return u_echo_prior + (1.0 - alpha) * guard_w * diff;
+}
+
 // Perform a single GALE 3D Sturm-Liouville Fused-Chebyshev continuity & terrain-slip
 // (w_0 = u_h . grad h, w_top = 0) rebalance projection across all ensemble members.
 // Optional ext_rhs / ext_dphi pointers allow callers (e.g. Gale3DDycore) to lend idle
