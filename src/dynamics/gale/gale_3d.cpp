@@ -115,6 +115,7 @@ inline void dct2_allreduce_coeffs_mpi(
         }
     }
     Kokkos::deep_copy(ExecSpace(), coeff, h_coeff);
+    ExecSpace().fence();
 }
 
 inline void dct2_reconstruct_x_all(
@@ -17476,6 +17477,7 @@ void Gale3DDycore::ensure_dct2_tables(int req_nmx, int req_nmy, int req_nfields)
         }
         Kokkos::deep_copy(ExecSpace(), d_nudge_cx_, h_cx);
         Kokkos::deep_copy(ExecSpace(), d_nudge_cx_u_, h_cx_u);
+        ExecSpace().fence();
     }
     if (domain_changed || cap_my != dct_cap_my_ || d_nudge_cy_.size() == 0 || d_nudge_cy_v_.size() == 0) {
         d_nudge_cy_   = View2D<double>("gale3d.nudge_cy", cap_my, ny);
@@ -17497,6 +17499,7 @@ void Gale3DDycore::ensure_dct2_tables(int req_nmx, int req_nmy, int req_nfields)
         }
         Kokkos::deep_copy(ExecSpace(), d_nudge_cy_, h_cy);
         Kokkos::deep_copy(ExecSpace(), d_nudge_cy_v_, h_cy_v);
+        ExecSpace().fence();
     }
     if (cap_my != dct_cap_my_ || d_nudge_tmp_y_.size() == 0) {
         d_nudge_tmp_y_ = View3D<double>("gale3d.nudge_tmp_y", nz, cap_my, nx);

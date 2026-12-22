@@ -43,24 +43,37 @@ public:
         decomp_.exchange_halos_4d(state.km, width);
 
         // Staggered u (ne, nz, ny_tot, nx_tot + 1) and v (ne, nz, ny_tot + 1, nx_tot):
-        // exchange interior-aligned subviews matching (ne, nz, ny_tot, nx_tot)
+        // exchange interior-aligned subviews matching (ne, nz, ny_tot, nx_tot) using cached staging views
+        // (0 per-step cudaMalloc/cudaFree + guaranteed lifetime through ExecSpace().fence()).
         {
             auto u_sub = Kokkos::subview(
                 state.u, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL,
                 Kokkos::pair<int, int>(0, state.nx_tot));
-            View4D<Real> u_tmp("gale_mpi.u_tmp", state.n_ens, state.nz, state.ny_tot, state.nx_tot);
-            Kokkos::deep_copy(ExecSpace(), u_tmp, u_sub);
-            decomp_.exchange_halos_4d(u_tmp, width);
-            Kokkos::deep_copy(ExecSpace(), u_sub, u_tmp);
+            if (static_cast<int>(u_tmp_.extent(0)) != state.n_ens ||
+                static_cast<int>(u_tmp_.extent(1)) != state.nz ||
+                static_cast<int>(u_tmp_.extent(2)) != state.ny_tot ||
+                static_cast<int>(u_tmp_.extent(3)) != state.nx_tot) {
+                u_tmp_ = View4D<Real>("gale_mpi.u_tmp", state.n_ens, state.nz, state.ny_tot, state.nx_tot);
+            }
+            Kokkos::deep_copy(ExecSpace(), u_tmp_, u_sub);
+            decomp_.exchange_halos_4d(u_tmp_, width);
+            Kokkos::deep_copy(ExecSpace(), u_sub, u_tmp_);
+            ExecSpace().fence();
         }
         {
             auto v_sub = Kokkos::subview(
                 state.v, Kokkos::ALL, Kokkos::ALL,
                 Kokkos::pair<int, int>(0, state.ny_tot), Kokkos::ALL);
-            View4D<Real> v_tmp("gale_mpi.v_tmp", state.n_ens, state.nz, state.ny_tot, state.nx_tot);
-            Kokkos::deep_copy(ExecSpace(), v_tmp, v_sub);
-            decomp_.exchange_halos_4d(v_tmp, width);
-            Kokkos::deep_copy(ExecSpace(), v_sub, v_tmp);
+            if (static_cast<int>(v_tmp_.extent(0)) != state.n_ens ||
+                static_cast<int>(v_tmp_.extent(1)) != state.nz ||
+                static_cast<int>(v_tmp_.extent(2)) != state.ny_tot ||
+                static_cast<int>(v_tmp_.extent(3)) != state.nx_tot) {
+                v_tmp_ = View4D<Real>("gale_mpi.v_tmp", state.n_ens, state.nz, state.ny_tot, state.nx_tot);
+            }
+            Kokkos::deep_copy(ExecSpace(), v_tmp_, v_sub);
+            decomp_.exchange_halos_4d(v_tmp_, width);
+            Kokkos::deep_copy(ExecSpace(), v_sub, v_tmp_);
+            ExecSpace().fence();
         }
 
         if (include_microphysics) {
@@ -204,6 +217,8 @@ private:
     int  tile_nx_      = 0;
     int  tile_ny_      = 0;
     bool tile_aligned_ = false;
+    mutable View4D<Real> u_tmp_;
+    mutable View4D<Real> v_tmp_;
 };
 
 }  // namespace echo::gale
