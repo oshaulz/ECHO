@@ -193,6 +193,37 @@ ECHO_INLINE double eval_obs_ipw_at(int e, int jj, int ii, int nz,
 }
 
 // All-sky GOES-16/18 ABI brightness temperature H_BT(x) [K] via ECHO native correlated-k RT
+struct LetkfAbiFetcher {
+    int e;
+    int jj;
+    int ii;
+    double cp_rd;
+    ReferenceState::RefView th_bar;
+    ReferenceState::RefView pi_bar;
+    ReferenceState::RefView rho_bar;
+    Grid::MetricView dz_s;
+    View4D<Real> thp;
+    View4D<Real> pip;
+    View4D<Real> qv;
+    View4D<StorageReal> qc;
+    View4D<StorageReal> qi;
+    bool has_2cat;
+    View4D<StorageReal> qi2;
+
+    ECHO_INLINE void operator()(int k, double& Tk, double& qvk, double& qck,
+                                double& qik, double& pfk, double& amk) const {
+        const double pi_k = Kokkos::max(0.05, static_cast<double>(pi_bar(k, jj, ii) + pip(e, k, jj, ii)));
+        Tk  = static_cast<double>(th_bar(k, jj, ii) + thp(e, k, jj, ii)) * pi_k;
+        qvk = Kokkos::max(0.0, static_cast<double>(qv(e, k, jj, ii)));
+        qck = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qc(e, k, jj, ii))));
+        double qi_tot = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi(e, k, jj, ii))));
+        if (has_2cat) qi_tot += Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi2(e, k, jj, ii))));
+        qik = qi_tot;
+        pfk = Kokkos::pow(pi_k, cp_rd);
+        amk = static_cast<double>(rho_bar(k, jj, ii)) * static_cast<double>(dz_s(k, jj, ii));
+    }
+};
+
 ECHO_INLINE double eval_obs_abi_at(int ch, int e, int jj, int ii, int nz, double zen_deg,
                                    const ReferenceState::RefView& th_bar,
                                    const ReferenceState::RefView& pi_bar,
@@ -209,33 +240,16 @@ ECHO_INLINE double eval_obs_abi_at(int ch, int e, int jj, int ii, int nz, double
                                    const View2D<Real>& land_mask,
                                    const View3D<Real>& snow_swe,
                                    const View2D<Real>& emiss_land) {
-    const int max_abi = abi::kMaxLevels;
-    const int n_eff = (nz < max_abi) ? nz : max_abi;
-    double T_col[abi::kMaxLevels];
-    double qv_col[abi::kMaxLevels];
-    double qc_col[abi::kMaxLevels];
-    double qi_col[abi::kMaxLevels];
-    double pf_col[abi::kMaxLevels];
-    double air_m[abi::kMaxLevels];
     const double cp_rd = double(phys::cp) / double(phys::Rd);
-    for (int k = 0; k < n_eff; ++k) {
-        const double pi_k = Kokkos::max(0.05, static_cast<double>(pi_bar(k, jj, ii) + pip(e, k, jj, ii)));
-        T_col[k]  = static_cast<double>(th_bar(k, jj, ii) + thp(e, k, jj, ii)) * pi_k;
-        qv_col[k] = Kokkos::max(0.0, static_cast<double>(qv(e, k, jj, ii)));
-        qc_col[k] = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qc(e, k, jj, ii))));
-        double qik = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi(e, k, jj, ii))));
-        if (has_2cat) qik += Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi2(e, k, jj, ii))));
-        qi_col[k] = qik;
-        pf_col[k] = Kokkos::pow(pi_k, cp_rd);
-        air_m[k]  = static_cast<double>(rho_bar(k, jj, ii)) * static_cast<double>(dz_s(k, jj, ii));
-    }
+    const LetkfAbiFetcher fetch{e, jj, ii, cp_rd, th_bar, pi_bar, rho_bar, dz_s,
+                                thp, pip, qv, qc, qi, has_2cat, qi2};
     const double fl = Kokkos::max(0.0, Kokkos::min(1.0, static_cast<double>(land_mask(jj, ii))));
     const double fs = Kokkos::min(1.0, Kokkos::max(0.0, static_cast<double>(snow_swe(e, jj, ii))) / 25.0);
     const double em_l = static_cast<double>(emiss_land(jj, ii)) +
                         Kokkos::max(0.0, (fs - 0.2) / 0.8) * Kokkos::max(0.0, 0.985 - static_cast<double>(emiss_land(jj, ii)));
     const double em_sfc = fl * em_l + (1.0 - fl) * 0.985;
     const double ts = static_cast<double>(t_skin(e, jj, ii));
-    return abi::eval_column_bt(ch, n_eff, T_col, qv_col, qc_col, qi_col, pf_col, air_m, ts, em_sfc, zen_deg);
+    return abi::eval_column_bt_stream(ch, nz, fetch, ts, em_sfc, zen_deg);
 }
 
 ECHO_INLINE Real eval_obs_cell_3d(ObsType otype, int e, int k, int jj, int ii,

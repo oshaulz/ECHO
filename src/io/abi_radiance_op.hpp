@@ -17,6 +17,11 @@ namespace echo::abi {
 //   1: Band 9  (WV 6.95 um, nu = 1438.85 cm^-1) - mid-tropospheric water vapor
 //   2: Band 10 (WV 7.34 um, nu = 1362.40 cm^-1) - lower-mid tropospheric water vapor
 //   3: Band 13 (IR 10.35 um, nu = 966.18 cm^-1) - clean IR window / cloud top / T_skin
+//
+// CUDA/SM90 Stack Hygiene:
+//   `eval_column_bt_stream` and `eval_column_bt_and_jacobian_stream` use ZERO
+//   per-level stack arrays (`0 B` local-memory spill!), streaming layers via
+//   lightweight `ECHO_INLINE` functors and caller-supplied scratch views.
 // =============================================================================
 
 constexpr int kNumChannels = 4;
@@ -117,7 +122,256 @@ ECHO_INLINE double zenith_deg_to_secant(double zenith_deg) {
     return 1.0 / Kokkos::max(0.342, Kokkos::cos(rad));
 }
 
-// Column Jacobian outputs (dBT / d(T_k, qv_k, qc_k, qi_k, T_skin))
+// Register-only single-layer optics (forward only, 0 array storage)
+ECHO_INLINE void eval_layer_optics(const ChannelSpec& sp, int g, double sec_th,
+                                   double T_raw, double qv_raw, double qc_raw, double qi_raw,
+                                   double pf_raw, double am_raw,
+                                   double& B_out, double& tr_out) {
+    const double eps_v = double(phys::eps_v);
+    const double Tk    = Kokkos::max(160.0, Kokkos::min(350.0, T_raw));
+    const double qvk   = Kokkos::max(0.0, qv_raw);
+    const double qck   = Kokkos::max(0.0, qc_raw);
+    const double qik   = Kokkos::max(0.0, qi_raw);
+    const double pfk   = Kokkos::max(1.0e-5, pf_raw);
+    const double am    = Kokkos::max(0.0, am_raw);
+
+    double dB_unused = 0.0;
+    B_out = planck_radiance(sp.nu_cm1, Tk, dB_unused);
+
+    const double spf     = Kokkos::sqrt(pfk);
+    const double p_broad = spf * Kokkos::sqrt(spf) * Kokkos::sqrt(260.0 / Tk);
+    const double u_h2o   = qvk * am;
+    const double e_v     = (qvk / (eps_v + qvk)) * pfk;
+    const double xc      = Kokkos::max(-3.0, Kokkos::min(3.0, 1800.0 * (1.0 / Tk - 1.0 / 296.0)));
+    const double u_cont  = u_h2o * e_v * Kokkos::exp(xc);
+    const double tau_cld = (sp.k_liq * qck + sp.k_ice * qik) * am;
+
+    const double tau_raw = sec_th * (sp.k_h2o[g] * u_h2o * p_broad +
+                                     sp.k_cont * u_cont +
+                                     sp.k_air[g] * am * p_broad +
+                                     tau_cld);
+    const double tau = Kokkos::min(40.0, Kokkos::max(0.0, tau_raw));
+    tr_out = Kokkos::exp(-tau);
+}
+
+// Register-only single-layer optics + exact analytical scalar derivatives (0 array storage)
+struct LayerOpticsDeriv {
+    double B;
+    double dB_dT;
+    double tr;
+    double dtau_dT;
+    double dtau_dqv;
+    double dtau_dqc;
+    double dtau_dqi;
+};
+
+ECHO_INLINE void eval_layer_optics_deriv(const ChannelSpec& sp, int g, double sec_th,
+                                         double T_raw, double qv_raw, double qc_raw, double qi_raw,
+                                         double pf_raw, double am_raw,
+                                         LayerOpticsDeriv& out) {
+    const double eps_v  = double(phys::eps_v);
+    const double Tk     = Kokkos::max(160.0, Kokkos::min(350.0, T_raw));
+    const double dTe_dT = (T_raw > 160.0 && T_raw < 350.0) ? 1.0 : 0.0;
+    const double qvk    = Kokkos::max(0.0, qv_raw);
+    const double qck    = Kokkos::max(0.0, qc_raw);
+    const double qik    = Kokkos::max(0.0, qi_raw);
+    const double dqv_a  = (qv_raw > 0.0) ? 1.0 : 0.0;
+    const double dqc_a  = (qc_raw > 0.0) ? 1.0 : 0.0;
+    const double dqi_a  = (qi_raw > 0.0) ? 1.0 : 0.0;
+    const double pfk    = Kokkos::max(1.0e-5, pf_raw);
+    const double am     = Kokkos::max(0.0, am_raw);
+
+    double dB = 0.0;
+    out.B     = planck_radiance(sp.nu_cm1, Tk, dB);
+    out.dB_dT = dB * dTe_dT;
+
+    const double spf    = Kokkos::sqrt(pfk);
+    const double pb     = spf * Kokkos::sqrt(spf) * Kokkos::sqrt(260.0 / Tk);
+    const double dpb_dT = -0.5 * pb / Tk;
+    const double u_h2o  = qvk * am;
+
+    const double den_e  = eps_v + qvk;
+    const double e_v    = (qvk / den_e) * pfk;
+    const double dev_dq = (eps_v / (den_e * den_e)) * pfk;
+    const double xc_raw = 1800.0 * (1.0 / Tk - 1.0 / 296.0);
+    const double xc     = Kokkos::max(-3.0, Kokkos::min(3.0, xc_raw));
+    const double tc     = Kokkos::exp(xc);
+    const double dtc_dT = (xc_raw > -3.0 && xc_raw < 3.0) ? (-1800.0 / (Tk * Tk) * tc) : 0.0;
+
+    const double u_cont  = u_h2o * e_v * tc;
+    const double duc_dT  = u_h2o * e_v * dtc_dT;
+    const double duc_dqv = am * tc * (e_v + qvk * dev_dq);
+    const double tau_cld = (sp.k_liq * qck + sp.k_ice * qik) * am;
+
+    const double kh = sp.k_h2o[g];
+    const double ka = sp.k_air[g];
+    const double kc = sp.k_cont;
+
+    const double tau_raw = sec_th * (kh * u_h2o * pb + kc * u_cont + ka * am * pb + tau_cld);
+    const double tau     = Kokkos::min(40.0, Kokkos::max(0.0, tau_raw));
+    const double tau_act = (tau_raw > 0.0 && tau_raw < 40.0) ? sec_th : 0.0;
+
+    out.tr       = Kokkos::exp(-tau);
+    out.dtau_dT  = (((kh * u_h2o + ka * am) * dpb_dT + kc * duc_dT) * tau_act) * dTe_dT;
+    out.dtau_dqv = ((kh * am * pb + kc * duc_dqv) * tau_act) * dqv_a;
+    out.dtau_dqc = (sp.k_liq * am * tau_act) * dqc_a;
+    out.dtau_dqi = (sp.k_ice * am * tau_act) * dqi_a;
+}
+
+// Zero-array streaming forward all-sky BT H_BT(x) [K] (0 B per-level stack arrays!)
+template <typename Fetcher>
+ECHO_INLINE double eval_column_bt_stream(int ch,
+                                         int nz,
+                                         const Fetcher& fetch,
+                                         double T_skin,
+                                         double em_sfc,
+                                         double zenith_deg) {
+    if (nz <= 0) return 250.0;
+    const ChannelSpec sp = get_channel_spec(ch);
+    const double sec_th  = zenith_deg_to_secant(zenith_deg);
+    const double em      = Kokkos::max(0.5, Kokkos::min(1.0, em_sfc));
+    const double ts      = Kokkos::max(170.0, Kokkos::min(360.0, T_skin));
+    double dBs_unused    = 0.0;
+    const double B_sfc   = planck_radiance(sp.nu_cm1, ts, dBs_unused);
+
+    double rad_toa = 0.0;
+    for (int g = 0; g < 2; ++g) {
+        double rad_dn = 0.0;
+        for (int k = nz - 1; k >= 0; --k) {
+            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, pfk = 0.0, amk = 0.0;
+            fetch(k, Tk, qvk, qck, qik, pfk, amk);
+            double Bk = 0.0, trk = 0.0;
+            eval_layer_optics(sp, g, sec_th, Tk, qvk, qck, qik, pfk, amk, Bk, trk);
+            rad_dn = trk * rad_dn + (1.0 - trk) * Bk;
+        }
+        double rad_up = em * B_sfc + (1.0 - em) * rad_dn;
+        for (int k = 0; k < nz; ++k) {
+            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, pfk = 0.0, amk = 0.0;
+            fetch(k, Tk, qvk, qck, qik, pfk, amk);
+            double Bk = 0.0, trk = 0.0;
+            eval_layer_optics(sp, g, sec_th, Tk, qvk, qck, qik, pfk, amk, Bk, trk);
+            rad_up = trk * rad_up + (1.0 - trk) * Bk;
+        }
+        rad_toa += sp.gw[g] * rad_up;
+    }
+
+    double dTB_unused = 0.0;
+    return inv_planck_bt(sp.nu_cm1, rad_toa, dTB_unused);
+}
+
+// Zero-array streaming forward BT + exact reverse-mode AD Jacobian (0 B per-level stack arrays!)
+// Processes g = 0, 1 sequentially using caller-provided 1D dn/up radiance scratch (`buf`)
+// and accumulates exact (dT, dqv, dqc, dqi) into `jac_out` (must be zero-initialized by caller).
+template <typename Fetcher, typename BufAcc, typename JacWriter>
+ECHO_INLINE double eval_column_bt_and_jacobian_stream(int ch,
+                                                      int nz,
+                                                      const Fetcher& fetch,
+                                                      double T_skin,
+                                                      double em_sfc,
+                                                      double zenith_deg,
+                                                      const BufAcc& buf,
+                                                      const JacWriter& jac_out,
+                                                      double& dT_skin_out) {
+    dT_skin_out = 0.0;
+    if (nz <= 0) return 250.0;
+    const ChannelSpec sp = get_channel_spec(ch);
+    const double sec_th  = zenith_deg_to_secant(zenith_deg);
+    const double em      = Kokkos::max(0.5, Kokkos::min(1.0, em_sfc));
+    const double ts      = Kokkos::max(170.0, Kokkos::min(360.0, T_skin));
+    const double dts_ds  = (T_skin > 170.0 && T_skin < 360.0) ? 1.0 : 0.0;
+    double dBs_dTs       = 0.0;
+    const double B_sfc   = planck_radiance(sp.nu_cm1, ts, dBs_dTs);
+
+    // Pass 1: exact TOA radiance & inverse-Planck derivative (0 scratch needed)
+    double rad_toa = 0.0;
+    for (int g = 0; g < 2; ++g) {
+        double rad_dn = 0.0;
+        for (int k = nz - 1; k >= 0; --k) {
+            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, pfk = 0.0, amk = 0.0;
+            fetch(k, Tk, qvk, qck, qik, pfk, amk);
+            double Bk = 0.0, trk = 0.0;
+            eval_layer_optics(sp, g, sec_th, Tk, qvk, qck, qik, pfk, amk, Bk, trk);
+            rad_dn = trk * rad_dn + (1.0 - trk) * Bk;
+        }
+        double rad_up = em * B_sfc + (1.0 - em) * rad_dn;
+        for (int k = 0; k < nz; ++k) {
+            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, pfk = 0.0, amk = 0.0;
+            fetch(k, Tk, qvk, qck, qik, pfk, amk);
+            double Bk = 0.0, trk = 0.0;
+            eval_layer_optics(sp, g, sec_th, Tk, qvk, qck, qik, pfk, amk, Bk, trk);
+            rad_up = trk * rad_up + (1.0 - trk) * Bk;
+        }
+        rad_toa += sp.gw[g] * rad_up;
+    }
+
+    double dTB_dI = 0.0;
+    const double bt = inv_planck_bt(sp.nu_cm1, rad_toa, dTB_dI);
+
+    // Pass 2: exact reverse-mode AD one g-point at a time (only 1D dn & up radiance buffers!)
+    for (int g = 0; g < 2; ++g) {
+        double rad_dn = 0.0;
+        for (int k = nz - 1; k >= 0; --k) {
+            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, pfk = 0.0, amk = 0.0;
+            fetch(k, Tk, qvk, qck, qik, pfk, amk);
+            double Bk = 0.0, trk = 0.0;
+            eval_layer_optics(sp, g, sec_th, Tk, qvk, qck, qik, pfk, amk, Bk, trk);
+            buf.set_dn(k, rad_dn);
+            rad_dn = trk * rad_dn + (1.0 - trk) * Bk;
+        }
+        double rad_up = em * B_sfc + (1.0 - em) * rad_dn;
+        for (int k = 0; k < nz; ++k) {
+            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, pfk = 0.0, amk = 0.0;
+            fetch(k, Tk, qvk, qck, qik, pfk, amk);
+            double Bk = 0.0, trk = 0.0;
+            eval_layer_optics(sp, g, sec_th, Tk, qvk, qck, qik, pfk, amk, Bk, trk);
+            buf.set_up(k, rad_up);
+            rad_up = trk * rad_up + (1.0 - trk) * Bk;
+        }
+
+        // Reverse bottom-up pass (nz-1 down to 0)
+        double adj_up = sp.gw[g] * dTB_dI;
+        for (int k = nz - 1; k >= 0; --k) {
+            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, pfk = 0.0, amk = 0.0;
+            fetch(k, Tk, qvk, qck, qik, pfk, amk);
+            LayerOpticsDeriv ld{};
+            eval_layer_optics_deriv(sp, g, sec_th, Tk, qvk, qck, qik, pfk, amk, ld);
+            const double adj_B   = (1.0 - ld.tr) * adj_up;
+            const double adj_tr  = (buf.get_up(k) - ld.B) * adj_up;
+            const double adj_tau = -ld.tr * adj_tr;
+            jac_out.add(k,
+                        ld.dB_dT * adj_B + ld.dtau_dT * adj_tau,
+                        ld.dtau_dqv * adj_tau,
+                        ld.dtau_dqc * adj_tau,
+                        ld.dtau_dqi * adj_tau);
+            adj_up = ld.tr * adj_up;
+        }
+
+        // Reverse surface emission + reflection
+        dT_skin_out += em * dBs_dTs * dts_ds * adj_up;
+        double adj_dn = (1.0 - em) * adj_up;
+
+        // Reverse top-down pass (0 up to nz-1)
+        for (int k = 0; k < nz; ++k) {
+            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, pfk = 0.0, amk = 0.0;
+            fetch(k, Tk, qvk, qck, qik, pfk, amk);
+            LayerOpticsDeriv ld{};
+            eval_layer_optics_deriv(sp, g, sec_th, Tk, qvk, qck, qik, pfk, amk, ld);
+            const double adj_B   = (1.0 - ld.tr) * adj_dn;
+            const double adj_tr  = (buf.get_dn(k) - ld.B) * adj_dn;
+            const double adj_tau = -ld.tr * adj_tr;
+            jac_out.add(k,
+                        ld.dB_dT * adj_B + ld.dtau_dT * adj_tau,
+                        ld.dtau_dqv * adj_tau,
+                        ld.dtau_dqc * adj_tau,
+                        ld.dtau_dqi * adj_tau);
+            adj_dn = ld.tr * adj_dn;
+        }
+    }
+
+    return bt;
+}
+
+// Column Jacobian outputs (dBT / d(T_k, qv_k, qc_k, qi_k, T_skin)) for standalone/host calls
 struct ColumnJacobian {
     double dT[kMaxLevels];
     double dqv[kMaxLevels];
@@ -126,7 +380,45 @@ struct ColumnJacobian {
     double dT_skin;
 };
 
-// Forward all-sky brightness temperature H_BT(x) [K] for a single column (0..nz-1)
+struct PtrColumnFetcher {
+    const double* T_col;
+    const double* qv_col;
+    const double* qc_col;
+    const double* qi_col;
+    const double* pf_col;
+    const double* air_m_col;
+
+    ECHO_INLINE void operator()(int k, double& Tk, double& qvk, double& qck,
+                                double& qik, double& pfk, double& amk) const {
+        Tk  = T_col[k];
+        qvk = qv_col[k];
+        qck = qc_col[k];
+        qik = qi_col[k];
+        pfk = pf_col[k];
+        amk = air_m_col[k];
+    }
+};
+
+struct PtrRadBuf {
+    double* dn;
+    double* up;
+    ECHO_INLINE void   set_dn(int k, double v) const { dn[k] = v; }
+    ECHO_INLINE void   set_up(int k, double v) const { up[k] = v; }
+    ECHO_INLINE double get_dn(int k) const { return dn[k]; }
+    ECHO_INLINE double get_up(int k) const { return up[k]; }
+};
+
+struct ColumnJacobianWriter {
+    ColumnJacobian* jac;
+    ECHO_INLINE void add(int k, double dT, double dqv, double dqc, double dqi) const {
+        jac->dT[k]  += dT;
+        jac->dqv[k] += dqv;
+        jac->dqc[k] += dqc;
+        jac->dqi[k] += dqi;
+    }
+};
+
+// Forward all-sky brightness temperature H_BT(x) [K] for a pointer-backed column (0..nz-1)
 ECHO_INLINE double eval_column_bt(int ch,
                                   int nz,
                                   const double* T_col,
@@ -139,75 +431,8 @@ ECHO_INLINE double eval_column_bt(int ch,
                                   double em_sfc,
                                   double zenith_deg) {
     if (nz <= 0 || nz > kMaxLevels) return 250.0;
-    const ChannelSpec sp = get_channel_spec(ch);
-    const double sec_th  = zenith_deg_to_secant(zenith_deg);
-    const double eps_v   = double(phys::eps_v);
-    const double em      = Kokkos::max(0.5, Kokkos::min(1.0, em_sfc));
-
-    double B_lay[kMaxLevels];
-    double p_broad[kMaxLevels];
-    double u_h2o[kMaxLevels];
-    double u_cont[kMaxLevels];
-    double tau_cld[kMaxLevels];
-
-    for (int k = 0; k < nz; ++k) {
-        const double Tk   = Kokkos::max(160.0, Kokkos::min(350.0, T_col[k]));
-        const double qvk  = Kokkos::max(0.0, qv_col[k]);
-        const double qck  = Kokkos::max(0.0, qc_col[k]);
-        const double qik  = Kokkos::max(0.0, qi_col[k]);
-        const double pfk  = Kokkos::max(1.0e-5, pf_col[k]);
-        const double am   = Kokkos::max(0.0, air_m_col[k]);
-
-        double dB_unused = 0.0;
-        B_lay[k] = planck_radiance(sp.nu_cm1, Tk, dB_unused);
-
-        const double spf = Kokkos::sqrt(pfk);
-        p_broad[k] = spf * Kokkos::sqrt(spf) * Kokkos::sqrt(260.0 / Tk);
-        u_h2o[k]   = qvk * am;
-
-        const double e_v = (qvk / (eps_v + qvk)) * pfk;
-        const double xc  = Kokkos::max(-3.0, Kokkos::min(3.0, 1800.0 * (1.0 / Tk - 1.0 / 296.0)));
-        u_cont[k]        = u_h2o[k] * e_v * Kokkos::exp(xc);
-        tau_cld[k]       = (sp.k_liq * qck + sp.k_ice * qik) * am;
-    }
-
-    const double ts = Kokkos::max(170.0, Kokkos::min(360.0, T_skin));
-    double dBs_unused = 0.0;
-    const double B_sfc = planck_radiance(sp.nu_cm1, ts, dBs_unused);
-
-    double rad_toa = 0.0;
-    double tr_lay[kMaxLevels];
-
-    for (int g = 0; g < 2; ++g) {
-        const double kh = sp.k_h2o[g];
-        const double ka = sp.k_air[g];
-        const double kc = sp.k_cont;
-
-        // Top-down pass for reflected downwelling radiance at surface
-        double rad_dn = 0.0;
-        for (int k = nz - 1; k >= 0; --k) {
-            const double am = Kokkos::max(0.0, air_m_col[k]);
-            const double tau_raw = sec_th * (kh * u_h2o[k] * p_broad[k] +
-                                             kc * u_cont[k] +
-                                             ka * am * p_broad[k] +
-                                             tau_cld[k]);
-            const double tau = Kokkos::min(40.0, Kokkos::max(0.0, tau_raw));
-            const double tr  = Kokkos::exp(-tau);
-            tr_lay[k] = tr;
-            rad_dn = tr * rad_dn + (1.0 - tr) * B_lay[k];
-        }
-
-        // Surface emission + reflection, followed by bottom-up TOA pass
-        double rad_up = em * B_sfc + (1.0 - em) * rad_dn;
-        for (int k = 0; k < nz; ++k) {
-            const double tr = tr_lay[k];
-            rad_up = tr * rad_up + (1.0 - tr) * B_lay[k];
-        }
-        rad_toa += sp.gw[g] * rad_up;
-    }
-
-    double dTB_unused = 0.0;
-    return inv_planck_bt(sp.nu_cm1, rad_toa, dTB_unused);
+    const PtrColumnFetcher fetch{T_col, qv_col, qc_col, qi_col, pf_col, air_m_col};
+    return eval_column_bt_stream(ch, nz, fetch, T_skin, em_sfc, zenith_deg);
 }
 
 // Forward all-sky brightness temperature H_BT(x) [K] AND exact analytical Jacobian
@@ -232,155 +457,13 @@ ECHO_INLINE double eval_column_bt_and_jacobian(int ch,
         jac.dqc[k] = 0.0;
         jac.dqi[k] = 0.0;
     }
-
-    const ChannelSpec sp = get_channel_spec(ch);
-    const double sec_th  = zenith_deg_to_secant(zenith_deg);
-    const double eps_v   = double(phys::eps_v);
-    const double em      = Kokkos::max(0.5, Kokkos::min(1.0, em_sfc));
-
-    double T_eff[kMaxLevels], dTe_dT[kMaxLevels];
-    double dqv_act[kMaxLevels], dqc_act[kMaxLevels], dqi_act[kMaxLevels];
-    double B_lay[kMaxLevels], dB_dT[kMaxLevels];
-    double p_broad[kMaxLevels], dpb_dT[kMaxLevels];
-    double u_h2o[kMaxLevels];
-    double u_cont[kMaxLevels], duc_dT[kMaxLevels], duc_dqv[kMaxLevels];
-    double tau_cld[kMaxLevels];
-
-    for (int k = 0; k < nz; ++k) {
-        const double T_raw = T_col[k];
-        const double Tk    = Kokkos::max(160.0, Kokkos::min(350.0, T_raw));
-        T_eff[k]  = Tk;
-        dTe_dT[k] = (T_raw > 160.0 && T_raw < 350.0) ? 1.0 : 0.0;
-
-        const double qv_raw = qv_col[k];
-        const double qc_raw = qc_col[k];
-        const double qi_raw = qi_col[k];
-        const double qvk    = Kokkos::max(0.0, qv_raw);
-        const double qck    = Kokkos::max(0.0, qc_raw);
-        const double qik    = Kokkos::max(0.0, qi_raw);
-        dqv_act[k] = (qv_raw > 0.0) ? 1.0 : 0.0;
-        dqc_act[k] = (qc_raw > 0.0) ? 1.0 : 0.0;
-        dqi_act[k] = (qi_raw > 0.0) ? 1.0 : 0.0;
-
-        const double pfk = Kokkos::max(1.0e-5, pf_col[k]);
-        const double am  = Kokkos::max(0.0, air_m_col[k]);
-
-        B_lay[k] = planck_radiance(sp.nu_cm1, Tk, dB_dT[k]);
-
-        const double spf = Kokkos::sqrt(pfk);
-        const double pb  = spf * Kokkos::sqrt(spf) * Kokkos::sqrt(260.0 / Tk);
-        p_broad[k] = pb;
-        dpb_dT[k]  = -0.5 * pb / Tk;
-        u_h2o[k]   = qvk * am;
-
-        const double den_e  = eps_v + qvk;
-        const double e_v    = (qvk / den_e) * pfk;
-        const double dev_dq = (eps_v / (den_e * den_e)) * pfk;
-        const double xc_raw = 1800.0 * (1.0 / Tk - 1.0 / 296.0);
-        const double xc     = Kokkos::max(-3.0, Kokkos::min(3.0, xc_raw));
-        const double tc     = Kokkos::exp(xc);
-        const double dtc_dT = (xc_raw > -3.0 && xc_raw < 3.0) ? (-1800.0 / (Tk * Tk) * tc) : 0.0;
-
-        u_cont[k]  = u_h2o[k] * e_v * tc;
-        duc_dT[k]  = u_h2o[k] * e_v * dtc_dT;
-        duc_dqv[k] = am * tc * (e_v + qvk * dev_dq);
-        tau_cld[k] = (sp.k_liq * qck + sp.k_ice * qik) * am;
-    }
-
-    const double ts     = Kokkos::max(170.0, Kokkos::min(360.0, T_skin));
-    const double dts_ds = (T_skin > 170.0 && T_skin < 360.0) ? 1.0 : 0.0;
-    double dBs_dTs = 0.0;
-    const double B_sfc = planck_radiance(sp.nu_cm1, ts, dBs_dTs);
-
-    double tr_g[2][kMaxLevels];
-    double tau_act[2][kMaxLevels];
-    double rad_dn_in[2][kMaxLevels];   // rad_dn entering top of layer k
-    double rad_up_in[2][kMaxLevels];   // rad_up entering bottom of layer k
-
-    double rad_toa = 0.0;
-    for (int g = 0; g < 2; ++g) {
-        const double kh = sp.k_h2o[g];
-        const double ka = sp.k_air[g];
-        const double kc = sp.k_cont;
-
-        double rad_dn = 0.0;
-        for (int k = nz - 1; k >= 0; --k) {
-            const double am = Kokkos::max(0.0, air_m_col[k]);
-            const double tau_raw = sec_th * (kh * u_h2o[k] * p_broad[k] +
-                                             kc * u_cont[k] +
-                                             ka * am * p_broad[k] +
-                                             tau_cld[k]);
-            const double tau = Kokkos::min(40.0, Kokkos::max(0.0, tau_raw));
-            const double tr  = Kokkos::exp(-tau);
-            tr_g[g][k]      = tr;
-            tau_act[g][k]   = (tau_raw > 0.0 && tau_raw < 40.0) ? 1.0 : 0.0;
-            rad_dn_in[g][k] = rad_dn;
-            rad_dn          = tr * rad_dn + (1.0 - tr) * B_lay[k];
-        }
-
-        double rad_up = em * B_sfc + (1.0 - em) * rad_dn;
-        for (int k = 0; k < nz; ++k) {
-            rad_up_in[g][k] = rad_up;
-            const double tr = tr_g[g][k];
-            rad_up = tr * rad_up + (1.0 - tr) * B_lay[k];
-        }
-        rad_toa += sp.gw[g] * rad_up;
-    }
-
-    double dTB_dI = 0.0;
-    const double bt = inv_planck_bt(sp.nu_cm1, rad_toa, dTB_dI);
-
-    // Exact reverse-mode adjoint sweep
-    for (int g = 0; g < 2; ++g) {
-        const double kh = sp.k_h2o[g];
-        const double ka = sp.k_air[g];
-        const double kc = sp.k_cont;
-
-        double adj_B[kMaxLevels];
-        double adj_tr[kMaxLevels];
-        for (int k = 0; k < nz; ++k) {
-            adj_B[k]  = 0.0;
-            adj_tr[k] = 0.0;
-        }
-
-        // Reverse bottom-up pass (nz-1 down to 0)
-        double adj_up = sp.gw[g] * dTB_dI;
-        for (int k = nz - 1; k >= 0; --k) {
-            const double tr = tr_g[g][k];
-            adj_B[k]  += (1.0 - tr) * adj_up;
-            adj_tr[k] += (rad_up_in[g][k] - B_lay[k]) * adj_up;
-            adj_up     = tr * adj_up;
-        }
-
-        // Reverse surface emission + reflection
-        jac.dT_skin += em * dBs_dTs * dts_ds * adj_up;
-        double adj_dn = (1.0 - em) * adj_up;
-
-        // Reverse top-down pass (0 up to nz-1)
-        for (int k = 0; k < nz; ++k) {
-            const double tr = tr_g[g][k];
-            adj_B[k]  += (1.0 - tr) * adj_dn;
-            adj_tr[k] += (rad_dn_in[g][k] - B_lay[k]) * adj_dn;
-            adj_dn     = tr * adj_dn;
-        }
-
-        // Propagate adj_B and adj_tr back to layer state (T, qv, qc, qi)
-        for (int k = 0; k < nz; ++k) {
-            const double am = Kokkos::max(0.0, air_m_col[k]);
-            const double adj_tau = -tr_g[g][k] * adj_tr[k] * tau_act[g][k];
-            const double st_adj  = sec_th * adj_tau;
-
-            const double dtau_dT  = (kh * u_h2o[k] + ka * am) * dpb_dT[k] + kc * duc_dT[k];
-            const double dtau_dqv = kh * am * p_broad[k] + kc * duc_dqv[k];
-
-            jac.dT[k]  += (dB_dT[k] * adj_B[k] + dtau_dT * st_adj) * dTe_dT[k];
-            jac.dqv[k] += (dtau_dqv * st_adj) * dqv_act[k];
-            jac.dqc[k] += (sp.k_liq * am * st_adj) * dqc_act[k];
-            jac.dqi[k] += (sp.k_ice * am * st_adj) * dqi_act[k];
-        }
-    }
-
-    return bt;
+    double buf_dn[kMaxLevels];
+    double buf_up[kMaxLevels];
+    const PtrColumnFetcher fetch{T_col, qv_col, qc_col, qi_col, pf_col, air_m_col};
+    const PtrRadBuf buf{buf_dn, buf_up};
+    const ColumnJacobianWriter writer{&jac};
+    return eval_column_bt_and_jacobian_stream(
+        ch, nz, fetch, T_skin, em_sfc, zenith_deg, buf, writer, jac.dT_skin);
 }
 
 // Tangent-linear perturbation dBT = H_BT_TLM(dT, dqv, dqc, dqi, dT_skin)

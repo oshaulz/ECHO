@@ -3499,7 +3499,7 @@ ECHO_INLINE double pbl_overlap_resid(double t, double s) {
 void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& state,
                    const Balanced3DVarConfig& cfg, VarAux& aux) {
     const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
-    const int ne = std::max(1, grid.cfg.n_ens);
+    const int ne = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
     const int stride = (static_cast<int64_t>(ny) * static_cast<int64_t>(nx) > 1000000LL) ? 4 : 1;
     const int ny_s = (ny + stride - 1) / stride;
     const int nx_s = (nx + stride - 1) / stride;
@@ -4630,43 +4630,45 @@ double dot_ens_ctrl(const VarEnsCtrl& a, const VarEnsCtrl& b) {
     return s1 + s2;
 }
 
-// Device-safe small 16-element VarBC reduction struct for joint Online VarBC inside RPCG
+// Host-side 16-element VarBC vector (NOT passed to Kokkos::parallel_reduce -> 0 B SMEM!)
 struct VarBCVec16 {
-    double v[16];
-    ECHO_INLINE VarBCVec16() {
-        for (int i = 0; i < 16; ++i) v[i] = 0.0;
-    }
-    KOKKOS_DEFAULTED_FUNCTION VarBCVec16(const VarBCVec16&) = default;
-    KOKKOS_DEFAULTED_FUNCTION VarBCVec16& operator=(const VarBCVec16&) = default;
-    ECHO_INLINE void operator+=(const VarBCVec16& o) {
-        for (int i = 0; i < 16; ++i) v[i] += o.v[i];
-    }
+    double v[16] = {};
 };
 
 struct VarBCOp {
     bool active = false;
     double bg_std[16] = {};
+    View1D<double> d_pt_y; // (16) atomic_add adjoint accumulator on ExecSpace
+    View1D<double> d_db;   // (16) forward bias-increment buffer on ExecSpace
 };
 
-// Apply P * B_beta * P^T * y_r and accumulate directly into y_acc (strictly SPD, exact!)
+// Apply P * B_beta * P^T * y_r and accumulate directly into y_acc (strictly SPD, 0 B SMEM!)
 void add_varbc_term(int n_obs, const View1D<VarObsItem>& d_obs, const VarBCOp& vbc,
                     const View1D<double>& y_r, const View1D<double>& y_acc,
                     VarBCVec16* v_beta_out = nullptr, VarBCVec16* dbeta_out = nullptr) {
     if (!vbc.active) return;
-    VarBCVec16 pt_y{};
-    Kokkos::parallel_reduce("var3d.varbc_adj", n_obs, KOKKOS_LAMBDA(int m, VarBCVec16& lacc) {
+    auto d_pt_y = vbc.d_pt_y;
+    auto d_db   = vbc.d_db;
+    Kokkos::parallel_for("var3d.varbc_zero", 16, KOKKOS_LAMBDA(int i) { d_pt_y(i) = 0.0; });
+    Kokkos::parallel_for("var3d.varbc_adj", n_obs, KOKKOS_LAMBDA(int m) {
         const VarObsItem ob = d_obs(m);
         if (ob.abi_ch < 0 || ob.abi_ch >= 4) return;
         const double ym = y_r(m);
         const int base = ob.abi_ch * 4;
-        for (int p = 0; p < 4; ++p) lacc.v[base + p] += ob.abi_pred[p] * ym;
-    }, pt_y);
+        for (int p = 0; p < 4; ++p) {
+            Kokkos::atomic_add(&d_pt_y(base + p), ob.abi_pred[p] * ym);
+        }
+    });
 
+    auto h_pt_y = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, d_pt_y);
+    auto h_db   = Kokkos::create_mirror_view(d_db);
     VarBCVec16 vb{}, db{};
     for (int i = 0; i < 16; ++i) {
-        vb.v[i] = vbc.bg_std[i] * pt_y.v[i];
+        vb.v[i] = vbc.bg_std[i] * h_pt_y(i);
         db.v[i] = vbc.bg_std[i] * vb.v[i];
+        h_db(i) = db.v[i];
     }
+    Kokkos::deep_copy(d_db, h_db);
     if (v_beta_out != nullptr) *v_beta_out = vb;
     if (dbeta_out != nullptr)  *dbeta_out  = db;
 
@@ -4675,7 +4677,7 @@ void add_varbc_term(int n_obs, const View1D<VarObsItem>& d_obs, const VarBCOp& v
         if (ob.abi_ch < 0 || ob.abi_ch >= 4) return;
         const int base = ob.abi_ch * 4;
         double delta_b = 0.0;
-        for (int p = 0; p < 4; ++p) delta_b += ob.abi_pred[p] * db.v[base + p];
+        for (int p = 0; p < 4; ++p) delta_b += ob.abi_pred[p] * d_db(base + p);
         y_acc(m) += delta_b;
     });
 }
@@ -4713,7 +4715,7 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
                         const View1D<da::Observation>& d_in, int n_in,
                         const View1D<VarObsItem>& d_out, const View1D<int>& d_status) {
     const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
-    const int ne = std::max(1, grid.cfg.n_ens);
+    const int ne = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
     const double inv_ne = 1.0 / static_cast<double>(ne);
     const double dx = grid.cfg.dx, dy = grid.cfg.dy;
     const double lx = nx * dx, ly = ny * dy;
@@ -4916,8 +4918,47 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
     });
 }
 
+// Zero-stack-array GPU helpers for eval_abi_obs_gpu (100% unit-stride coalesced in `a` on GPU!)
+struct VarAbiColFetcher {
+    int a;
+    View3D<double> col; // (n_abi_cand, nz, 8): 0=T, 1=qv, 2=qc, 3=qi, 4=pf, 5=am, 6=th, 7=pi
+    ECHO_INLINE void operator()(int k, double& Tk, double& qvk, double& qck,
+                                double& qik, double& pfk, double& amk) const {
+        Tk  = col(a, k, 0);
+        qvk = col(a, k, 1);
+        qck = col(a, k, 2);
+        qik = col(a, k, 3);
+        pfk = col(a, k, 4);
+        amk = col(a, k, 5);
+    }
+};
+
+struct VarAbiRadBuf {
+    int a;
+    View2D<double> dn;
+    View2D<double> up;
+    ECHO_INLINE void   set_dn(int k, double v) const { dn(a, k) = v; }
+    ECHO_INLINE void   set_up(int k, double v) const { up(a, k) = v; }
+    ECHO_INLINE double get_dn(int k) const { return dn(a, k); }
+    ECHO_INLINE double get_up(int k) const { return up(a, k); }
+};
+
+struct VarAbiJacWriter {
+    int a;
+    View3D<double> col;
+    View2D<double> jpi;
+    View2D<double> jth;
+    View2D<double> jqv;
+    ECHO_INLINE void add(int k, double dT, double dqv, double /*dqc*/, double /*dqi*/) const {
+        jpi(a, k) += dT * col(a, k, 6);
+        jth(a, k) += dT * col(a, k, 7);
+        jqv(a, k) += dqv;
+    }
+};
+
 // Dedicated GPU kernel for All-Sky GOES-16/18 ABI Radiances: computes exact background BT,
-// analytical column Jacobians (dBT/d(pi, th, qv, T_skin)), and per-channel VarBC predictors.
+// analytical column Jacobians (dBT/d(pi, th, qv, T_skin)), and per-channel VarBC predictors
+// with ZERO per-level stack arrays (~256 B/thread frame, 0 CUDA local-memory spill!).
 void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& state,
                       const View1D<da::Observation>& d_in,
                       const View1D<int>& d_abi_orig_idx,
@@ -4929,10 +4970,15 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
                       const View2D<double>& d_jqv) {
     if (n_abi_cand <= 0) return;
     const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
-    const int ne = std::max(1, grid.cfg.n_ens);
+    const int ne = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
     const double inv_ne = 1.0 / static_cast<double>(ne);
     const double dx = grid.cfg.dx, dy = grid.cfg.dy;
     const double cp_rd = double(phys::cp) / double(phys::Rd);
+
+    // Compact temporary device scratch freed immediately on return (0 B stack arrays; dim0=a coalesced!)
+    View3D<double> d_col("var3d.abicol", n_abi_cand, nz, 8);
+    View2D<double> d_dn("var3d.abidn", n_abi_cand, nz);
+    View2D<double> d_up("var3d.abiup", n_abi_cand, nz);
 
     auto dz_s   = grid.dz_s;
     auto thbar  = ref.theta_bar; auto pibar = ref.pi_bar; auto rhobar = ref.rho_bar;
@@ -4948,8 +4994,6 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
         const da::Observation o = d_in(m);
         VarObsItem it = d_out(m);
         const int ch = it.abi_ch;
-        const int max_abi = abi::kMaxLevels;
-        const int n_eff = (nz < max_abi) ? nz : max_abi;
         const double ox = static_cast<double>(o.x_m), oy = static_cast<double>(o.y_m);
         const double fif = ox / dx - 0.5;
         const double fjf = (ny > 1) ? (oy / dy - 0.5) : 0.0;
@@ -4962,12 +5006,10 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
         const int jjf[2] = {ng + jf0, ng + jf1}, iif[2] = {ng + if0, ng + if1};
         const double whf[4] = {(1.0 - wyf) * (1.0 - wxf), (1.0 - wyf) * wxf, wyf * (1.0 - wxf), wyf * wxf};
 
-        double T_col[abi::kMaxLevels], qv_col[abi::kMaxLevels], qc_col[abi::kMaxLevels], qi_col[abi::kMaxLevels];
-        double pf_col[abi::kMaxLevels], air_m[abi::kMaxLevels], pi_col[abi::kMaxLevels], th_col[abi::kMaxLevels];
         double pw_col = 0.0;
         double t_mid_sum = 0.0, t_mid_w = 0.0;
 
-        for (int k = 0; k < n_eff; ++k) {
+        for (int k = 0; k < nz; ++k) {
             double th_m = 0.0, pi_m = 0.0, qv_m = 0.0, qc_m = 0.0, qi_m = 0.0, am_m = 0.0;
             for (int c = 0; c < 4; ++c) {
                 const int gj = jjf[c >> 1], gi = iif[c & 1];
@@ -4989,17 +5031,22 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
                 qi_m += w * (e_qi * inv_ne);
                 am_m += w * (static_cast<double>(rhobar(k, gj, gi)) * static_cast<double>(dz_s(k, gj, gi)));
             }
-            th_col[k] = th_m;
-            pi_col[k] = pi_m;
-            T_col[k]  = th_m * pi_m;
-            qv_col[k] = qv_m;
-            qc_col[k] = qc_m;
-            qi_col[k] = qi_m;
-            pf_col[k] = Kokkos::pow(pi_m, cp_rd);
-            air_m[k]  = am_m;
-            pw_col   += qv_m * am_m;
-            if (pf_col[k] >= 0.30 && pf_col[k] <= 0.70) {
-                t_mid_sum += T_col[k] * am_m;
+            const double T_k  = th_m * pi_m;
+            const double pf_k = Kokkos::pow(pi_m, cp_rd);
+            d_col(a, k, 0) = T_k;
+            d_col(a, k, 1) = qv_m;
+            d_col(a, k, 2) = qc_m;
+            d_col(a, k, 3) = qi_m;
+            d_col(a, k, 4) = pf_k;
+            d_col(a, k, 5) = am_m;
+            d_col(a, k, 6) = th_m;
+            d_col(a, k, 7) = pi_m;
+            d_jpi(a, k) = 0.0;
+            d_jth(a, k) = 0.0;
+            d_jqv(a, k) = 0.0;
+            pw_col += qv_m * am_m;
+            if (pf_k >= 0.30 && pf_k <= 0.70) {
+                t_mid_sum += T_k * am_m;
                 t_mid_w   += am_m;
             }
         }
@@ -5018,27 +5065,20 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
         const double em_sfc = fl * em_l + (1.0 - fl) * 0.985;
         const double zen_deg = static_cast<double>(o.aux_param);
 
-        abi::ColumnJacobian jac;
-        const double bt_bg = abi::eval_column_bt_and_jacobian(
-            ch, n_eff, T_col, qv_col, qc_col, qi_col, pf_col, air_m, ts_m, em_sfc, zen_deg, jac);
+        const VarAbiColFetcher fetch{a, d_col};
+        const VarAbiRadBuf buf{a, d_dn, d_up};
+        const VarAbiJacWriter writer{a, d_col, d_jpi, d_jth, d_jqv};
+        double dT_skin_k = 0.0;
+        const double bt_bg = abi::eval_column_bt_and_jacobian_stream(
+            ch, nz, fetch, ts_m, em_sfc, zen_deg, buf, writer, dT_skin_k);
 
         const double d = static_cast<double>(o.value) - bt_bg;
         if (!Kokkos::isfinite(d) || Kokkos::abs(d) > 65.0) {
             d_status(m) = -1;
             return;
         }
-        for (int k = 0; k < n_eff; ++k) {
-            d_jpi(a, k) = jac.dT[k] * th_col[k];
-            d_jth(a, k) = jac.dT[k] * pi_col[k];
-            d_jqv(a, k) = jac.dqv[k];
-        }
-        for (int k = n_eff; k < nz; ++k) {
-            d_jpi(a, k) = 0.0;
-            d_jth(a, k) = 0.0;
-            d_jqv(a, k) = 0.0;
-        }
         const double t_mid = (t_mid_w > 1.0e-6) ? (t_mid_sum / t_mid_w) : 255.0;
-        it.c_tskin     = jac.dT_skin * (0.8 * fl);
+        it.c_tskin     = dT_skin_k * (0.8 * fl);
         it.abi_idx     = a;
         it.abi_pred[0] = 1.0;
         it.abi_pred[1] = (pw_col - 20.0) / 20.0;
@@ -5642,6 +5682,8 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         det3dvar::VarBCOp vbc_op{};
         if (do_varbc && n_abi > 0) {
             vbc_op.active = true;
+            vbc_op.d_pt_y = View1D<double>("var3d.vbc_pty", 16);
+            vbc_op.d_db   = View1D<double>("var3d.vbc_db", 16);
             for (int c = 0; c < VarBCState::kNumChannels; ++c) {
                 for (int p = 0; p < VarBCState::kNumPredictors; ++p) {
                     vbc_op.bg_std[c * 4 + p] = std::max(0.0, vbc_ref.bg_std[c][p]);

@@ -240,6 +240,12 @@ struct MemberObsCache {
             auto h_qv  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_qv);
             auto h_qc  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_qc);
             auto h_qi  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_qi);
+            const bool has_2cat = state.has_p3_2cat();
+            HostView3D<StorageReal> h_qi2;
+            if (has_2cat) {
+                auto s_qi2 = Kokkos::subview(state.qi2, e, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
+                h_qi2 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_qi2);
+            }
             auto h_ts  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_ts);
             auto h_sn  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, s_sn);
             auto h_lm  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.land_mask);
@@ -262,7 +268,9 @@ struct MemberObsCache {
                         T_c[k]  = static_cast<double>(h_thb(k, gj, gi) + h_thp(k, gj, gi)) * pk;
                         qv_c[k] = std::max(0.0, static_cast<double>(h_qv(k, gj, gi)));
                         qc_c[k] = std::max(0.0, static_cast<double>(static_cast<float>(h_qc(k, gj, gi))));
-                        qi_c[k] = std::max(0.0, static_cast<double>(static_cast<float>(h_qi(k, gj, gi))));
+                        double qik = std::max(0.0, static_cast<double>(static_cast<float>(h_qi(k, gj, gi))));
+                        if (has_2cat) qik += std::max(0.0, static_cast<double>(static_cast<float>(h_qi2(k, gj, gi))));
+                        qi_c[k] = qik;
                         pf_c[k] = std::pow(pk, cp_rd);
                         am_c[k] = static_cast<double>(h_rb(k, gj, gi)) * static_cast<double>(h_dz(k, gj, gi));
                     }
@@ -1419,6 +1427,36 @@ ECHO_INLINE double eval_ipw_cell_m0(int jj, int ii, int nz,
     return pw;
 }
 
+struct GaleAbiFetcherM0 {
+    int jj;
+    int ii;
+    double cp_rd;
+    ReferenceState::RefView th_bar;
+    ReferenceState::RefView pi_bar;
+    ReferenceState::RefView rho_bar;
+    Grid::MetricView dz_s;
+    View4D<Real> thp;
+    View4D<Real> pip;
+    View4D<Real> qv;
+    View4D<StorageReal> qc;
+    View4D<StorageReal> qi;
+    bool has_2cat;
+    View4D<StorageReal> qi2;
+
+    ECHO_INLINE void operator()(int k, double& Tk, double& qvk, double& qck,
+                                double& qik, double& pfk, double& amk) const {
+        const double pk = Kokkos::max(0.05, static_cast<double>(pi_bar(k, jj, ii) + pip(0, k, jj, ii)));
+        Tk  = static_cast<double>(th_bar(k, jj, ii) + thp(0, k, jj, ii)) * pk;
+        qvk = Kokkos::max(0.0, static_cast<double>(qv(0, k, jj, ii)));
+        qck = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qc(0, k, jj, ii))));
+        double qi_tot = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi(0, k, jj, ii))));
+        if (has_2cat) qi_tot += Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi2(0, k, jj, ii))));
+        qik = qi_tot;
+        pfk = Kokkos::pow(pk, cp_rd);
+        amk = static_cast<double>(rho_bar(k, jj, ii)) * static_cast<double>(dz_s(k, jj, ii));
+    }
+};
+
 ECHO_INLINE double eval_abi_cell_m0(int ch, int jj, int ii, int nz, double zen_deg,
                                     const ReferenceState::RefView& th_bar,
                                     const ReferenceState::RefView& pi_bar,
@@ -1430,29 +1468,16 @@ ECHO_INLINE double eval_abi_cell_m0(int ch, int jj, int ii, int nz, double zen_d
                                     const View4D<StorageReal>& qi2,
                                     const View3D<Real>& t_skin, const View2D<Real>& land_mask,
                                     const View3D<Real>& snow_swe, const View2D<Real>& emiss_land) {
-    const int max_abi = abi::kMaxLevels;
-    const int n_eff = (nz < max_abi) ? nz : max_abi;
-    double T_c[abi::kMaxLevels], qv_c[abi::kMaxLevels], qc_c[abi::kMaxLevels];
-    double qi_c[abi::kMaxLevels], pf_c[abi::kMaxLevels], am_c[abi::kMaxLevels];
     const double cp_rd = double(phys::cp) / double(phys::Rd);
-    for (int k = 0; k < n_eff; ++k) {
-        const double pk = Kokkos::max(0.05, static_cast<double>(pi_bar(k, jj, ii) + pip(0, k, jj, ii)));
-        T_c[k]  = static_cast<double>(th_bar(k, jj, ii) + thp(0, k, jj, ii)) * pk;
-        qv_c[k] = Kokkos::max(0.0, static_cast<double>(qv(0, k, jj, ii)));
-        qc_c[k] = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qc(0, k, jj, ii))));
-        double qik = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi(0, k, jj, ii))));
-        if (has_2cat) qik += Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi2(0, k, jj, ii))));
-        qi_c[k] = qik;
-        pf_c[k] = Kokkos::pow(pk, cp_rd);
-        am_c[k] = static_cast<double>(rho_bar(k, jj, ii)) * static_cast<double>(dz_s(k, jj, ii));
-    }
+    const GaleAbiFetcherM0 fetch{jj, ii, cp_rd, th_bar, pi_bar, rho_bar, dz_s,
+                                 thp, pip, qv, qc, qi, has_2cat, qi2};
     const double fl = Kokkos::max(0.0, Kokkos::min(1.0, static_cast<double>(land_mask(jj, ii))));
     const double fs = Kokkos::min(1.0, Kokkos::max(0.0, static_cast<double>(snow_swe(0, jj, ii))) / 25.0);
     const double eml = static_cast<double>(emiss_land(jj, ii)) +
                        Kokkos::max(0.0, (fs - 0.2) / 0.8) * Kokkos::max(0.0, 0.985 - static_cast<double>(emiss_land(jj, ii)));
     const double em_sfc = fl * eml + (1.0 - fl) * 0.985;
-    return abi::eval_column_bt(ch, n_eff, T_c, qv_c, qc_c, qi_c, pf_c, am_c,
-                               static_cast<double>(t_skin(0, jj, ii)), em_sfc, zen_deg);
+    return abi::eval_column_bt_stream(ch, nz, fetch,
+                                      static_cast<double>(t_skin(0, jj, ii)), em_sfc, zen_deg);
 }
 
 ECHO_INLINE Real eval_obs_m0_dev(const da::Observation& obs, const GridConfig& gcfg,
