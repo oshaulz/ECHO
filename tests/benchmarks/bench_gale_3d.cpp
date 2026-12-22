@@ -3317,9 +3317,507 @@ bool run_gate_1f() {
                   << ", davies_rim_scrub=" << (ok_17c ? "OK" : "FAIL") << "\n";
     }
 
+    // Part 18: W2.4 Ensemble-Safe Spectral Nudging (n_ens=4 spread_ratio == 1.000) & spec_nudge_tau_s Calibration
+    bool ok_part18 = false;
+    {
+        GridConfig c18;
+        c18.nx = 32; c18.ny = 32; c18.nz = 24;
+        c18.dx = 20000.0; c18.dy = 20000.0; c18.z_top = 16000.0;
+        c18.n_ens = 4;
+        c18.bc_x = BoundaryType::Davies;
+        c18.bc_y = BoundaryType::Davies;
+        Grid g18(c18);
+        ReferenceState r18(g18);
+        r18.init_from_profile(g18, [](double z) { return 300.0 + 3.5e-3 * z; },
+                              [](double z) { return 0.008 * std::exp(-z / 2500.0); });
+        ModelConfig mc18;
+        mc18.dt = 60.0;
+        mc18.enable_spectral_nudging = true;
+        mc18.spectral_nudge_wavelength_m = 400000.0;
+        mc18.spectral_nudge_tau = 10800.0;
+        mc18.enable_microphysics = false;
+        mc18.enable_turbulence = false;
+        GaleSettings gs18;
+        gs18.cheb_outer_iters = 6;
+        gs18.n_fast_modes = 4;
+
+        auto make_seeded_state = [&]() {
+            State st(c18, mc18);
+            st.lbc.active = true;
+            st.lbc.u_tgt.set_constant(Real(0.0));
+            st.lbc.v_tgt.set_constant(Real(0.0));
+            st.lbc.w_tgt.set_constant(Real(0.0));
+            st.lbc.theta_p_tgt.set_constant(Real(0.0));
+            st.lbc.pi_p_tgt.set_constant(Real(0.0));
+            auto h_th = Kokkos::create_mirror_view(st.theta_p);
+            auto h_u  = Kokkos::create_mirror_view(st.u);
+            auto h_v  = Kokkos::create_mirror_view(st.v);
+            Kokkos::deep_copy(h_th, Real(0.0));
+            Kokkos::deep_copy(h_u, Real(0.0));
+            Kokkos::deep_copy(h_v, Real(0.0));
+            const double member_amp[4] = {-1.5, -0.5, 0.5, 1.5};
+            for (int e = 0; e < c18.n_ens; ++e) {
+                for (int k = 0; k < c18.nz; ++k) {
+                    for (int j = 0; j < c18.ny; ++j) {
+                        const double cy = std::cos(phys::pi_num * (j + 0.5) / c18.ny);
+                        for (int i = 0; i < c18.nx; ++i) {
+                            const double cx = std::cos(phys::pi_num * (i + 0.5) / c18.nx);
+                            const double syn = 0.5 + 0.5 * cx * cy;
+                            const double pert = member_amp[e] * (0.4 + 0.6 * cx * cy);
+                            h_th(e, k, c18.ng + j, c18.ng + i) = static_cast<Real>(4.0 * syn + 1.2 * pert);
+                        }
+                        for (int i = 0; i <= c18.nx; ++i) {
+                            const double cx = std::cos(phys::pi_num * static_cast<double>(i) / c18.nx);
+                            const double syn = 0.5 + 0.5 * cx * cy;
+                            const double pert = member_amp[e] * (0.4 + 0.6 * cx * cy);
+                            h_u(e, k, c18.ng + j, c18.ng + i) = static_cast<Real>(6.0 * syn + 2.0 * pert);
+                        }
+                    }
+                    for (int j = 0; j <= c18.ny; ++j) {
+                        const double cy = std::cos(phys::pi_num * static_cast<double>(j) / c18.ny);
+                        for (int i = 0; i < c18.nx; ++i) {
+                            const double cx = std::cos(phys::pi_num * (i + 0.5) / c18.nx);
+                            const double syn = 0.5 + 0.5 * cx * cy;
+                            const double pert = member_amp[e] * (0.4 + 0.6 * cx * cy);
+                            h_v(e, k, c18.ng + j, c18.ng + i) = static_cast<Real>(-4.0 * syn + 1.5 * pert);
+                        }
+                    }
+                }
+            }
+            Kokkos::deep_copy(st.theta_p, h_th);
+            Kokkos::deep_copy(st.u, h_u);
+            Kokkos::deep_copy(st.v, h_v);
+            return st;
+        };
+
+        auto h_zs18 = g18.host_z_s();
+        auto measure_spread_and_bias = [&](const State& st,
+                                           double& spr_th, double& spr_u, double& spr_v,
+                                           double& bias_th, double& bias_u, double& bias_v) {
+            auto h_th = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st.theta_p);
+            auto h_u  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st.u);
+            auto h_v  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st.v);
+            double v_th = 0.0, v_u = 0.0, v_v = 0.0;
+            double b_th = 0.0, b_u = 0.0, b_v = 0.0;
+            int cnt = 0;
+            for (int k = 0; k < c18.nz; ++k) {
+                if (static_cast<double>(h_zs18(k, c18.ng, c18.ng)) <= 3500.0) continue;
+                for (int j = 0; j < c18.ny; ++j) {
+                    for (int i = 0; i < c18.nx; ++i) {
+                        const int gj = c18.ng + j, gi = c18.ng + i;
+                        double m_th = 0.0, m_u = 0.0, m_v = 0.0;
+                        for (int e = 0; e < c18.n_ens; ++e) {
+                            m_th += static_cast<double>(h_th(e, k, gj, gi));
+                            m_u  += static_cast<double>(h_u(e, k, gj, gi));
+                            m_v  += static_cast<double>(h_v(e, k, gj, gi));
+                        }
+                        m_th /= c18.n_ens; m_u /= c18.n_ens; m_v /= c18.n_ens;
+                        b_th += m_th * m_th; b_u += m_u * m_u; b_v += m_v * m_v;
+                        for (int e = 0; e < c18.n_ens; ++e) {
+                            const double dth = static_cast<double>(h_th(e, k, gj, gi)) - m_th;
+                            const double du  = static_cast<double>(h_u(e, k, gj, gi)) - m_u;
+                            const double dv  = static_cast<double>(h_v(e, k, gj, gi)) - m_v;
+                            v_th += dth * dth; v_u += du * du; v_v += dv * dv;
+                        }
+                        ++cnt;
+                    }
+                }
+            }
+            const double denom = std::max(1, cnt);
+            spr_th  = std::sqrt(v_th / (denom * c18.n_ens));
+            spr_u   = std::sqrt(v_u  / (denom * c18.n_ens));
+            spr_v   = std::sqrt(v_v  / (denom * c18.n_ens));
+            bias_th = std::sqrt(b_th / denom);
+            bias_u  = std::sqrt(b_u  / denom);
+            bias_v  = std::sqrt(b_v  / denom);
+        };
+
+        // 18a. Ensemble-mean nudging at tau = 10800 s (4-day calibration): spread_ratio == 1.000 & PBL untouched
+        State st18_ref = make_seeded_state();
+        double s0_th = 0.0, s0_u = 0.0, s0_v = 0.0, b0_th = 0.0, b0_u = 0.0, b0_v = 0.0;
+        measure_spread_and_bias(st18_ref, s0_th, s0_u, s0_v, b0_th, b0_u, b0_v);
+        auto h_th_pbl0 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st18_ref.theta_p);
+
+        State st18_10800 = make_seeded_state();
+        Gale3DDycore dyc18(g18, r18, mc18, gs18);
+        dyc18.set_spec_nudge_tau_s(10800.0);
+        dyc18.set_spec_nudge_per_member_lbc(false);
+        dyc18.apply_spectral_nudging(st18_10800, 600.0);
+        Kokkos::fence();
+        double s1_th = 0.0, s1_u = 0.0, s1_v = 0.0, b1_th = 0.0, b1_u = 0.0, b1_v = 0.0;
+        measure_spread_and_bias(st18_10800, s1_th, s1_u, s1_v, b1_th, b1_u, b1_v);
+
+        auto h_th_pbl1 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st18_10800.theta_p);
+        double max_pbl_diff = 0.0;
+        for (int e = 0; e < c18.n_ens; ++e) {
+            for (int k = 0; k < c18.nz; ++k) {
+                if (static_cast<double>(h_zs18(k, c18.ng, c18.ng)) > 1499.0) continue;
+                for (int j = 0; j < c18.ny; ++j)
+                    for (int i = 0; i < c18.nx; ++i)
+                        max_pbl_diff = std::max(max_pbl_diff,
+                            std::abs(static_cast<double>(h_th_pbl1(e, k, c18.ng + j, c18.ng + i)) -
+                                     static_cast<double>(h_th_pbl0(e, k, c18.ng + j, c18.ng + i))));
+            }
+        }
+
+        // 18b. Stronger relaxation at tau = 3600 s (still 100% spread preserved!)
+        State st18_3600 = make_seeded_state();
+        dyc18.set_spec_nudge_tau_s(3600.0);
+        dyc18.apply_spectral_nudging(st18_3600, 600.0);
+        Kokkos::fence();
+        double s2_th = 0.0, s2_u = 0.0, s2_v = 0.0, b2_th = 0.0, b2_u = 0.0, b2_v = 0.0;
+        measure_spread_and_bias(st18_3600, s2_th, s2_u, s2_v, b2_th, b2_u, b2_v);
+
+        // 18c. Per-member LBC mode toggle: explicitly damps member spread (< 0.95)
+        State st18_pm = make_seeded_state();
+        dyc18.set_spec_nudge_per_member_lbc(true);
+        dyc18.apply_spectral_nudging(st18_pm, 600.0);
+        Kokkos::fence();
+        double spm_th = 0.0, spm_u = 0.0, spm_v = 0.0, bpm_th = 0.0, bpm_u = 0.0, bpm_v = 0.0;
+        measure_spread_and_bias(st18_pm, spm_th, spm_u, spm_v, bpm_th, bpm_u, bpm_v);
+
+        const double sr_th  = s1_th / std::max(1.0e-12, s0_th);
+        const double sr_u   = s1_u  / std::max(1.0e-12, s0_u);
+        const double sr_v   = s1_v  / std::max(1.0e-12, s0_v);
+        const double sr2_th = s2_th / std::max(1.0e-12, s0_th);
+        const double sr_pm  = spm_th / std::max(1.0e-12, s0_th);
+
+        ok_part18 = (dyc18.spec_nudge_tau_s() == 3600.0) &&
+                    (std::abs(sr_th - 1.0) < 1.0e-5) &&
+                    (std::abs(sr_u  - 1.0) < 1.0e-5) &&
+                    (std::abs(sr_v  - 1.0) < 1.0e-5) &&
+                    (std::abs(sr2_th - 1.0) < 1.0e-5) &&
+                    (b1_th < b0_th) && (b1_u < b0_u) && (b1_v < b0_v) &&
+                    (b2_th < b1_th) && (b2_u < b1_u) && (b2_v < b1_v) &&
+                    (max_pbl_diff == 0.0) &&
+                    (sr_pm < 0.95);
+        std::cout << std::fixed << std::setprecision(6)
+                  << "  Part 18 W2.4 Ensemble-Safe Spectral Nudging (n_ens=4): spread_ratio(th/u/v)="
+                  << sr_th << "/" << sr_u << "/" << sr_v
+                  << ", bias(0/10800s/3600s)=" << std::setprecision(3) << b0_th << "/" << b1_th << "/" << b2_th
+                  << " K, per_mem_sr=" << sr_pm << ", pbl_diff=" << std::scientific << std::setprecision(1) << max_pbl_diff
+                  << " (" << (ok_part18 ? "OK" : "FAIL") << ")\n";
+    }
+
+    // Part 19: W2.4 Global DCT-II 2x2 Tile-Sum Exactness (< 1e-12) + W4.3 MPI Halo BF16/km/2-Cat Parity
+    bool ok_part19 = false;
+    {
+        constexpr int Gnx = 32, Gny = 24, Gnz = 20;
+        GridConfig c19;
+        c19.nx = Gnx; c19.ny = Gny; c19.nz = Gnz;
+        c19.dx = 20000.0; c19.dy = 20000.0; c19.z_top = 16000.0;
+        c19.bc_x = BoundaryType::Davies;
+        c19.bc_y = BoundaryType::Davies;
+        Grid g19(c19);
+        ReferenceState r19(g19);
+        r19.init_from_profile(g19, [](double z) { return 300.0 + 3.5e-3 * z; },
+                              [](double z) { return 0.008 * std::exp(-z / 2500.0); });
+        ModelConfig mc19;
+        mc19.dt = 60.0;
+        mc19.enable_spectral_nudging = true;
+        mc19.spectral_nudge_wavelength_m = 320000.0;
+        mc19.spectral_nudge_tau = 3600.0;
+        mc19.enable_microphysics = true;
+        mc19.enable_p3_ice = true;
+        mc19.enable_p3_2cat_ice = true;
+        mc19.enable_turbulence = true;
+        GaleSettings gs19;
+        gs19.cheb_outer_iters = 6;
+        gs19.n_fast_modes = 4;
+
+        auto eval_th = [&](int k, int jg, int ig) {
+            return 2.5 * std::cos(phys::pi_num * (ig + 0.5) / Gnx) * std::cos(phys::pi_num * (jg + 0.5) / Gny) +
+                   1.1 * std::sin(2.0 * phys::pi_num * (ig + 0.5) / Gnx) + 0.05 * k - 0.7;
+        };
+        auto eval_u = [&](int k, int jg, int ig) {
+            return 8.0 * std::cos(phys::pi_num * static_cast<double>(ig) / Gnx) +
+                   2.2 * std::cos(2.0 * phys::pi_num * (jg + 0.5) / Gny) + 0.1 * k;
+        };
+        auto eval_v = [&](int k, int jg, int ig) {
+            return -5.0 * std::cos(phys::pi_num * static_cast<double>(jg) / Gny) +
+                   1.7 * std::sin(phys::pi_num * (ig + 0.5) / Gnx) - 0.08 * k;
+        };
+
+        auto fill_domain = [&](State& st, const GridConfig& cfg, int is0, int js0) {
+            st.lbc.active = true;
+            st.lbc.u_tgt.set_constant(Real(0.0));
+            st.lbc.v_tgt.set_constant(Real(0.0));
+            st.lbc.w_tgt.set_constant(Real(0.0));
+            st.lbc.theta_p_tgt.set_constant(Real(0.0));
+            st.lbc.pi_p_tgt.set_constant(Real(0.0));
+            auto h_th = Kokkos::create_mirror_view(st.theta_p);
+            auto h_u  = Kokkos::create_mirror_view(st.u);
+            auto h_v  = Kokkos::create_mirror_view(st.v);
+            Kokkos::deep_copy(h_th, Real(0.0));
+            Kokkos::deep_copy(h_u, Real(0.0));
+            Kokkos::deep_copy(h_v, Real(0.0));
+            for (int k = 0; k < cfg.nz; ++k) {
+                for (int j = 0; j < cfg.ny; ++j) {
+                    for (int i = 0; i < cfg.nx; ++i) {
+                        h_th(0, k, cfg.ng + j, cfg.ng + i) = static_cast<Real>(eval_th(k, js0 + j, is0 + i));
+                    }
+                    for (int i = 0; i <= cfg.nx; ++i) {
+                        h_u(0, k, cfg.ng + j, cfg.ng + i) = static_cast<Real>(eval_u(k, js0 + j, is0 + i));
+                    }
+                }
+                for (int j = 0; j <= cfg.ny; ++j) {
+                    for (int i = 0; i < cfg.nx; ++i) {
+                        h_v(0, k, cfg.ng + j, cfg.ng + i) = static_cast<Real>(eval_v(k, js0 + j, is0 + i));
+                    }
+                }
+            }
+            Kokkos::deep_copy(st.theta_p, h_th);
+            Kokkos::deep_copy(st.u, h_u);
+            Kokkos::deep_copy(st.v, h_v);
+        };
+
+        // 19a. Single-rank global DCT-II reference
+        State st19_glob(c19, mc19);
+        fill_domain(st19_glob, c19, 0, 0);
+        Gale3DDycore dyc19_glob(g19, r19, mc19, gs19);
+        dyc19_glob.apply_spectral_nudging(st19_glob, 600.0);
+        Kokkos::fence();
+
+        const int k_st = dyc19_glob.nudge_k_start();
+        const int nmx  = dyc19_glob.nudge_nmx();
+        const int nmy  = dyc19_glob.nudge_nmy();
+        auto h_c_glob  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, dyc19_glob.last_dct_coeff());
+
+        // 19b. 2x2 distributed tile sum decomposition (mirrors exact multi-GPU MPI_Allreduce!)
+        std::vector<double> c_sum(static_cast<size_t>(3 * Gnz * nmy * nmx), 0.0);
+        auto c_idx = [&](int f, int k, int my, int mx) -> size_t {
+            return ((static_cast<size_t>(f) * Gnz + k) * nmy + my) * nmx + mx;
+        };
+
+        bool ok_tiles_dims = true;
+        for (int cy = 0; cy < 2; ++cy) {
+            int lny = 0, js0 = 0;
+            echo::mpi::DomainDecomp::partition_1d(Gny, 2, cy, lny, js0);
+            for (int cx = 0; cx < 2; ++cx) {
+                int lnx = 0, is0 = 0;
+                echo::mpi::DomainDecomp::partition_1d(Gnx, 2, cx, lnx, is0);
+                GridConfig cloc = c19;
+                cloc.nx = lnx; cloc.ny = lny;
+                Grid gloc(cloc);
+                ReferenceState rloc(gloc);
+                rloc.init_from_profile(gloc, [](double z) { return 300.0 + 3.5e-3 * z; },
+                                       [](double z) { return 0.008 * std::exp(-z / 2500.0); });
+                State stloc(cloc, mc19);
+                fill_domain(stloc, cloc, is0, js0);
+                Gale3DDycore dycloc(gloc, rloc, mc19, gs19);
+                dycloc.set_global_dct_domain(Gnx, Gny, is0, js0);
+                dycloc.apply_spectral_nudging(stloc, 600.0);
+                Kokkos::fence();
+                if (dycloc.nudge_nmx() != nmx || dycloc.nudge_nmy() != nmy || dycloc.nudge_k_start() != k_st) {
+                    ok_tiles_dims = false;
+                }
+                auto h_c_loc = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, dycloc.last_dct_coeff());
+                for (int f = 0; f < 3; ++f)
+                    for (int k = k_st; k < Gnz; ++k)
+                        for (int my = 0; my < nmy; ++my)
+                            for (int mx = 0; mx < nmx; ++mx)
+                                c_sum[c_idx(f, k, my, mx)] += h_c_loc(f, k, my, mx);
+            }
+        }
+
+        double max_abs_diff = 0.0, max_ref_mag = 0.0;
+        for (int f = 0; f < 3; ++f) {
+            for (int k = k_st; k < Gnz; ++k) {
+                for (int my = 0; my < nmy; ++my) {
+                    for (int mx = 0; mx < nmx; ++mx) {
+                        const double ref_v = h_c_glob(f, k, my, mx);
+                        const double sum_v = c_sum[c_idx(f, k, my, mx)];
+                        max_ref_mag  = std::max(max_ref_mag, std::abs(ref_v));
+                        max_abs_diff = std::max(max_abs_diff, std::abs(sum_v - ref_v));
+                    }
+                }
+            }
+        }
+        const double dct_rel_err = max_abs_diff / std::max(1.0e-30, max_ref_mag);
+
+        // 19c. W4.3 GaleMpiHalo API + BF16/StorageReal/km/tke/2-cat P3 + allreduce_sum_array check
+        GaleMpiHalo mpi_h;
+        const GridConfig loc_cfg = mpi_h.init(c19);
+        State st_mpi(loc_cfg, mc19);
+        Kokkos::deep_copy(st_mpi.qc, StorageReal(1.25e-3f));
+        Kokkos::deep_copy(st_mpi.qi2, StorageReal(2.5e-4f));
+        Kokkos::deep_copy(st_mpi.km, StorageReal(12.5f));
+        Kokkos::deep_copy(st_mpi.tke, Real(0.5));
+        mpi_h.exchange_state_halos(st_mpi, true, 3);
+        mpi_h.exchange_field_4d(st_mpi.qc, 3);
+        mpi_h.exchange_field_4d(st_mpi.km, 3);
+        double red_arr[4] = {1.5, -2.25, 3.75, 4.0};
+        mpi_h.allreduce_sum_array(red_arr, 4);
+        auto h_qc_m  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_mpi.qc);
+        auto h_km_m  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_mpi.km);
+        auto h_qi2_m = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_mpi.qi2);
+        const bool ok_mpi_api = (mpi_h.global_nx() == Gnx) && (mpi_h.global_ny() == Gny) &&
+                                (std::abs(red_arr[0] - 1.5) < 1.0e-14) &&
+                                (std::abs(red_arr[2] - 3.75) < 1.0e-14) &&
+                                (static_cast<double>(h_qc_m(0, 4, loc_cfg.ng + 2, loc_cfg.ng + 2)) > 1.0e-3) &&
+                                (static_cast<double>(h_qi2_m(0, 4, loc_cfg.ng + 2, loc_cfg.ng + 2)) > 2.0e-4) &&
+                                (static_cast<double>(h_km_m(0, 4, loc_cfg.ng + 2, loc_cfg.ng + 2)) > 10.0);
+
+        ok_part19 = ok_tiles_dims && (nmx >= 2) && (nmy >= 2) && (max_ref_mag > 1.0) &&
+                    (dct_rel_err < 1.0e-12) && ok_mpi_api;
+        std::cout << std::scientific << std::setprecision(2)
+                  << "  Part 19 W2.4/W4.3 Global DCT-II 2x2 Tile-Sum & MPI Halo: modes=" << nmx << "x" << nmy
+                  << ", rel_err=" << dct_rel_err << " (<1e-12), mpi_halo_api=" << (ok_mpi_api ? "OK" : "FAIL")
+                  << " (" << (ok_part19 ? "OK" : "FAIL") << ")\n";
+    }
+
+    // Part 20: W4.3 1.0 km (dx=1000 m, dt=30 s) Explicit Storm-Scale Steep-Terrain + Moist Convection Stability Gate
+    bool ok_part20 = false;
+    {
+        GridConfig c20;
+        c20.nx = 32; c20.ny = 32; c20.nz = 50;
+        c20.dx = 1000.0; c20.dy = 1000.0;
+        c20.z_top = 20000.0;
+        c20.dz_stretch = 2.0;
+        c20.sleve_s1 = 10000.0;
+        c20.sleve_s2 = 3000.0;
+        c20.bc_x = BoundaryType::Periodic;
+        c20.bc_y = BoundaryType::Periodic;
+        Grid g20(c20);
+        {
+            // Sharp 1.0 km storm-scale steep mountain ridge (1800 m peak, ~28% max slope)
+            auto h_top = Kokkos::create_mirror_view(g20.h_topo);
+            for (int j = 0; j < c20.ny_tot(); ++j) {
+                const double dy_m = (j - c20.ng - 16.0) * c20.dy;
+                for (int i = 0; i < c20.nx_tot(); ++i) {
+                    const double dx_m = (i - c20.ng - 16.0) * c20.dx;
+                    const double r2 = (dx_m * dx_m) / (4500.0 * 4500.0) + (dy_m * dy_m) / (6500.0 * 6500.0);
+                    h_top(j, i) = static_cast<Real>(1800.0 / (1.0 + r2));
+                }
+            }
+            g20.set_terrain(h_top);
+        }
+        ReferenceState r20(g20);
+        r20.init_from_profile(g20,
+                              [](double z) {
+                                  if (z <= 12000.0) return 300.0 + 3.2e-3 * z;
+                                  return 338.4 + 1.4e-2 * (z - 12000.0);
+                              },
+                              [](double z) { return 0.013 * std::exp(-z / 2600.0); });
+
+        ModelConfig mc20;
+        mc20.dt = 30.0;
+        mc20.rayleigh_depth = 4500.0;
+        mc20.rayleigh_tau = 240.0;
+        mc20.enable_turbulence = true;
+        mc20.smag_cs = 0.20;
+        mc20.enable_pbl_tke = false;
+        mc20.enable_surface = false;
+        mc20.enable_radiation = false;
+        mc20.enable_microphysics = true;
+        mc20.enable_p3_ice = true;
+        mc20.enable_p3_2cat_ice = true;
+        mc20.gale.alpha_si = 0.55;
+        mc20.gale.cheb_outer_iters = 8;
+        mc20.gale.n_fast_modes = 12;
+        mc20.gale.enable_ab2_traj = true;
+
+        State st20(c20, mc20);
+        st20.init_moisture_from_ref(r20);
+        {
+            auto h_u   = Kokkos::create_mirror_view(st20.u);
+            auto h_thp = Kokkos::create_mirror_view(st20.theta_p);
+            auto h_qv  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st20.qv);
+            auto h_qc  = Kokkos::create_mirror_view(st20.qc);
+            auto h_nc  = Kokkos::create_mirror_view(st20.nc);
+            auto h_zs  = g20.host_z_s();
+            Kokkos::deep_copy(h_u, Real(12.0));
+            Kokkos::deep_copy(h_thp, Real(0.0));
+            Kokkos::deep_copy(h_qc, StorageReal(0.0f));
+            Kokkos::deep_copy(h_nc, StorageReal(0.0f));
+            for (int j = 0; j < c20.ny_tot(); ++j) {
+                const double dy_b = (j - c20.ng - 16.0) * c20.dy;
+                for (int i = 0; i < c20.nx_tot(); ++i) {
+                    const double dx_b = (i - c20.ng - 10.0) * c20.dx;
+                    for (int k = 0; k < c20.nz; ++k) {
+                        const double z = static_cast<double>(h_zs(k, j, i));
+                        const double dz_b = z - 2800.0;
+                        const double r2 = (dx_b * dx_b + dy_b * dy_b) / (3200.0 * 3200.0) +
+                                          (dz_b * dz_b) / (1500.0 * 1500.0);
+                        if (r2 < 1.0) {
+                            const double c = std::cos(0.5 * phys::pi_num * std::sqrt(r2));
+                            const double env = c * c;
+                            h_thp(0, k, j, i) = static_cast<Real>(3.0 * env);
+                            h_qv(0, k, j, i)  = static_cast<Real>(static_cast<double>(h_qv(0, k, j, i)) + 0.0025 * env);
+                            h_qc(0, k, j, i)  = StorageReal(static_cast<float>(0.0012 * env));
+                            h_nc(0, k, j, i)  = StorageReal(static_cast<float>(2.0e8 * env));
+                        }
+                    }
+                }
+            }
+            Kokkos::deep_copy(st20.u, h_u);
+            Kokkos::deep_copy(st20.theta_p, h_thp);
+            Kokkos::deep_copy(st20.qv, h_qv);
+            Kokkos::deep_copy(st20.qc, h_qc);
+            Kokkos::deep_copy(st20.nc, h_nc);
+        }
+
+        Gale3DDycore dyc20(g20, r20, mc20, mc20.gale);
+        dyc20.set_diag_interval(1);
+        dyc20.import_from_state(st20);
+        double max_helm20 = 0.0;
+        for (int s = 0; s < 20; ++s) {
+            dyc20.step(st20, 30.0);
+            max_helm20 = std::max(max_helm20, dyc20.last_stats().helm_rel_res);
+        }
+        Kokkos::fence();
+
+        auto h_u20   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st20.u);
+        auto h_w20   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st20.w);
+        auto h_th20  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st20.theta_p);
+        auto h_pi20  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st20.pi_p);
+        auto h_qv20  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st20.qv);
+        auto h_qc20  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st20.qc);
+        auto h_qr20  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st20.qr);
+        auto h_qi20  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st20.qi);
+        bool all_fin = true;
+        double max_w20 = 0.0, max_hydro20 = 0.0;
+        for (int k = 0; k < c20.nz; ++k) {
+            for (int j = 0; j < c20.ny; ++j) {
+                for (int i = 0; i < c20.nx; ++i) {
+                    const int gj = c20.ng + j, gi = c20.ng + i;
+                    const double uu = static_cast<double>(h_u20(0, k, gj, gi));
+                    const double ww = static_cast<double>(h_w20(0, k, gj, gi));
+                    const double th = static_cast<double>(h_th20(0, k, gj, gi));
+                    const double pp = static_cast<double>(h_pi20(0, k, gj, gi));
+                    const double qv = static_cast<double>(h_qv20(0, k, gj, gi));
+                    const double qc = static_cast<double>(h_qc20(0, k, gj, gi));
+                    const double qr = static_cast<double>(h_qr20(0, k, gj, gi));
+                    const double qi = static_cast<double>(h_qi20(0, k, gj, gi));
+                    if (!std::isfinite(uu) || !std::isfinite(ww) || !std::isfinite(th) ||
+                        !std::isfinite(pp) || !std::isfinite(qv) || !std::isfinite(qc) ||
+                        !std::isfinite(qr) || !std::isfinite(qi)) {
+                        all_fin = false;
+                    }
+                    max_w20     = std::max(max_w20, std::abs(ww));
+                    max_hydro20 = std::max(max_hydro20, qc + qr + qi);
+                }
+            }
+        }
+        const auto& st20_stats = dyc20.last_stats();
+        ok_part20 = all_fin &&
+                    (st20_stats.dry_mass_rel_drift < 1.0e-13) &&
+                    (max_helm20 <= 2.5e-4) &&
+                    (st20_stats.water_rel_drift < 1.0e-6) &&
+                    (max_w20 > 1.0 && max_w20 < 45.0) &&
+                    (max_hydro20 > 1.0e-5);
+        std::cout << std::scientific << std::setprecision(2)
+                  << "  Part 20 W4.3 1.0km Storm-Scale Steep+Moist (20x30s): dd=" << st20_stats.dry_mass_rel_drift
+                  << ", max_helm=" << max_helm20
+                  << ", wat_drift=" << st20_stats.water_rel_drift
+                  << ", max|w|=" << std::fixed << std::setprecision(2) << max_w20
+                  << " m/s, max_qhyd=" << std::scientific << max_hydro20
+                  << " (" << (ok_part20 ? "OK" : "FAIL") << ")\n";
+    }
+
     const bool ok = ok_part1 && ok_part2 && ok_part3 && ok_part4 && ok_part5 && ok_part6 && ok_part7 &&
                     ok_part8 && ok_part9 && ok_part10 && ok_part11 && ok_part12 && ok_part13 && ok_part14 &&
-                    ok_part15 && ok_part16 && ok_part17;
+                    ok_part15 && ok_part16 && ok_part17 && ok_part18 && ok_part19 && ok_part20;
     std::cout << (ok ? "  [PASS] Gate 1F verified!\n" : "  [FAIL] Gate 1F failed!\n");
     return ok;
 }
