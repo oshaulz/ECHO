@@ -45,13 +45,16 @@ from fetch_drivers import (
 )
 from fetch_obs import (
     fetch_acars_soundings,
+    fetch_all_obs,
     fetch_amdar_obs,
     fetch_eccc_swob,
     fetch_goes_abi_radiance_obs,
     fetch_goes_amv_obs,
     fetch_gps_ipw_obs,
+    fetch_gpsro_obs,
     fetch_madis_obs,
     fetch_mesonet_obs,
+    fetch_microwave_obs,
     fetch_ndbc_buoys,
     fetch_nexrad_vad_obs,
     fetch_raob_sondes,
@@ -59,6 +62,7 @@ from fetch_obs import (
     mask_vad_inside_gridded_radar,
     write_obs_csv,
 )
+from fetch_surface_analysis import apply_highres_surface_analysis
 from grid import PRESETS, LambertConformalProjection, build_grid_coords, build_sleve_z_s
 from ingest_fused_radar import fetch_mrms_goes_fused_radar, normalize_fused_radar
 from static_geo import (
@@ -408,7 +412,8 @@ def write_echo_init(path: Path, preset, fields: dict, *, dataset_cls=None) -> No
             "z0_land", "albedo_land", "emiss_land", "soil_avail",
             "slope_x", "slope_y", "sky_view",
             "gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type",
-            "snow_swe", "t_skin", "t2m", "q2m", "u10m", "v10m",
+            "snow_swe", "snow_depth", "snow_cover", "t_snow0", "t_snow1",
+            "t_lake_ml", "h_ice", "t_skin", "t2m", "q2m", "u10m", "v10m",
         ):
             if v2 in fields:
                 var = nc.createVariable(v2, "f4", ("y", "x"))
@@ -534,6 +539,36 @@ def collect_wave2_obs(
                 print(f"[echo-prep] Fetched {len(abi)} GOES ABI WV/IR radiance observations")
         except Exception as exc:
             print(f"[echo-prep] Warning: GOES ABI radiance fetch failed ({exc})")
+    return rows
+
+
+def collect_wave5_sat_obs(
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime,
+    *,
+    fetch_gpsro: bool = True,
+    fetch_microwave: bool = True,
+    gpsro_files: list[str | Path] | None = None,
+    microwave_files: list[str | Path] | None = None,
+) -> list[dict]:
+    """Collect Wave 5.1 public satellite sounder observations (COSMIC-2/NESDIS GPS-RO + JPSS ATMS / GPM GMI)."""
+    rows: list[dict] = []
+    if fetch_gpsro:
+        try:
+            ro = fetch_gpsro_obs(bbox, cycle_utc=cycle_utc, local_files=gpsro_files)
+            rows.extend(ro)
+            if ro:
+                print(f"[echo-prep] Fetched {len(ro)} COSMIC-2/NESDIS GPS-RO bending-angle observations")
+        except Exception as exc:
+            print(f"[echo-prep] Warning: GPS-RO fetch failed ({exc})")
+    if fetch_microwave:
+        try:
+            mw = fetch_microwave_obs(bbox, cycle_utc=cycle_utc, local_files=microwave_files)
+            rows.extend(mw)
+            if mw:
+                print(f"[echo-prep] Fetched {len(mw)} polar-orbiter microwave ATMS/GMI observations")
+        except Exception as exc:
+            print(f"[echo-prep] Warning: Microwave ATMS/GMI fetch failed ({exc})")
     return rows
 
 
@@ -715,12 +750,21 @@ def main() -> int:
     p.add_argument("--no-madis", action="store_true", help="Disable default NOAA public MADIS NetCDF ingestion")
     p.add_argument("--no-vad", action="store_true", help="Skip NEXRAD Level-III VAD wind profiles")
     p.add_argument("--no-amv", action="store_true", help="Skip GOES-16/18 Atmospheric Motion Vectors (AMV)")
+    p.add_argument("--no-gpsro", action="store_true", help="Skip UCAR COSMIC-2 / NOAA NESDIS GPS-RO bending-angle profiles")
+    p.add_argument("--no-microwave", action="store_true", help="Skip NOAA JPSS ATMS / GPM GMI microwave brightness temperatures")
     p.add_argument("--fetch-cloud-obs", action="store_true", help="Emit METAR Ceil / ClrSky rows for HRRR cloud analysis")
     p.add_argument("--fetch-gps-ipw", action="store_true", help="Fetch GPS-IPW column precipitable water obs into echo_obs.csv")
     p.add_argument("--fetch-mesonets", action="store_true", help="Fetch high-density Mesonet (OK/NY/WTX/Synoptic/RWIS) obs into echo_obs.csv")
     p.add_argument("--synoptic-token", default=None, help="Optional Synoptic/MesoWest API token for --fetch-mesonets")
     p.add_argument("--fetch-goes-abi", action="store_true", help="Fetch GOES-16/18/19 ABI WV/IR radiance obs (C08/C09/C10/C13) into echo_obs.csv")
     p.add_argument("--stamp-static-v5", default=None, help="Standalone helper: stamp v5 static geo (gvf, forest_frac, urban_frac, lake_depth, soil_type) into an existing echo_init.nc and exit")
+    p.add_argument("--surface-analysis", dest="surface_analysis", action="store_true", default=True, help="Enable direct W5.3 high-res IMS/SNODAS snow, SMAP soil, and GLSEA/OSTIA lake SST/ice analysis (default ON for real cases)")
+    p.add_argument("--no-surface-analysis", dest="surface_analysis", action="store_false", help="Disable W5.3 high-res IMS/SNODAS/SMAP/GLSEA/OSTIA surface analysis")
+    p.add_argument("--ims-file", default=None, help="Optional local IMS 1 km snow cover file (.nc/.asc/.tif/.npz) for deterministic offline runs")
+    p.add_argument("--snodas-file", default=None, help="Optional local NOHRSC SNODAS 1 km SWE/depth file (.tar/.bil/.nc/.npz) for deterministic offline runs")
+    p.add_argument("--smap-file", default=None, help="Optional local NASA SMAP L4 soil moisture file (.h5/.nc/.npz) for deterministic offline runs")
+    p.add_argument("--glsea-file", default=None, help="Optional local NOAA GLSEA Great Lakes SST/ice file (.nc/.npz) for deterministic offline runs")
+    p.add_argument("--ostia-file", default=None, help="Optional local OSTIA global SST/sea-ice file (.nc/.npz) for deterministic offline runs")
     p.add_argument("--holdout-frac", type=float, default=0.20, help="Fraction of obs stations held out blindly")
     p.add_argument("--fetch-radar", action="store_true", help="Fetch live NOAA MRMS 3D reflectivity + GOES ABI C13 IR -> mrms_goes.nc")
     p.add_argument("--fused-radar", "--gridded-da", dest="fused_radar", default=None, help="Optional raw multi-radar 4D analysis NetCDF-4 to normalize for Gridded DA")
@@ -783,6 +827,14 @@ def main() -> int:
                     geo=fields, cycle_utc=cycle_utc, cache_dir=args.static_geo_dir,
                 )
             )
+            if any(getattr(args, k, None) is not None for k in ("ims_file", "snodas_file", "smap_file", "glsea_file", "ostia_file")):
+                apply_highres_surface_analysis(
+                    fields, coords["lat"], coords["lon"], cycle_utc,
+                    ims_file=args.ims_file, snodas_file=args.snodas_file,
+                    smap_file=args.smap_file, glsea_file=args.glsea_file,
+                    ostia_file=args.ostia_file, allow_remote=False,
+                )
+                fields.pop("_smap_valid_mask", None)
             write_echo_init(out_dir / "echo_init.nc", preset, fields)
             if args.compact_lbc:
                 write_echo_compact_lbc(
@@ -802,6 +854,14 @@ def main() -> int:
                     geo=fields, cycle_utc=cycle_utc, cache_dir=args.static_geo_dir,
                 )
             )
+            if any(getattr(args, k, None) is not None for k in ("ims_file", "snodas_file", "smap_file", "glsea_file", "ostia_file")):
+                apply_highres_surface_analysis(
+                    fields, coords["lat"], coords["lon"], cycle_utc,
+                    ims_file=args.ims_file, snodas_file=args.snodas_file,
+                    smap_file=args.smap_file, glsea_file=args.glsea_file,
+                    ostia_file=args.ostia_file, allow_remote=False,
+                )
+                fields.pop("_smap_valid_mask", None)
             write_echo_init(out_dir / "echo_init.nc", preset, fields)
             times_s = [float(h * 3600) for h in range(0, args.hours + 1, max(1, args.lbc_step))]
             slices = []
@@ -1152,6 +1212,39 @@ def main() -> int:
                 soil_avail=fields.get("soil_avail"),
                 t2m=fields.get("t2m"),
             )
+        has_local_sfc = any(
+            getattr(args, k, None) is not None
+            for k in ("ims_file", "snodas_file", "smap_file", "glsea_file", "ostia_file")
+        )
+        if args.surface_analysis or has_local_sfc:
+            try:
+                sfc_sum = apply_highres_surface_analysis(
+                    fields,
+                    coords["lat"],
+                    coords["lon"],
+                    cycle_utc,
+                    raw_dir=raw_dir,
+                    ims_file=args.ims_file,
+                    snodas_file=args.snodas_file,
+                    smap_file=args.smap_file,
+                    glsea_file=args.glsea_file,
+                    ostia_file=args.ostia_file,
+                    allow_remote=bool(args.surface_analysis),
+                )
+                fields.pop("_smap_valid_mask", None)
+                snow_s = sfc_sum.get("snow", {})
+                soil_s = sfc_sum.get("soil", {})
+                wat_s = sfc_sum.get("water", {})
+                print(
+                    f"[echo-prep] W5.3 Surface Analysis: "
+                    f"snow(snodas={snow_s.get('snodas_cells', 0)}, ims_clr={snow_s.get('ims_cleared_cells', 0)}, "
+                    f"ims_add={snow_s.get('ims_added_cells', 0)}) | "
+                    f"soil(smap={soil_s.get('smap_cells', 0)}) | "
+                    f"water(glsea={wat_s.get('glsea_cells', 0)}, ostia={wat_s.get('ostia_cells', 0)})",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[echo-prep] Warning: W5.3 surface analysis skipped ({exc})", flush=True)
         write_echo_init(out_dir / "echo_init.nc", preset, fields)
         del fields, s0
         if args.compact_lbc:
@@ -1274,6 +1367,15 @@ def main() -> int:
                 synoptic_token=args.synoptic_token,
             )
         )
+        if args.fetch_obs or args.fetch_upper_air:
+            rows.extend(
+                collect_wave5_sat_obs(
+                    bbox,
+                    cycle_utc,
+                    fetch_gpsro=not args.no_gpsro,
+                    fetch_microwave=not args.no_microwave,
+                )
+            )
 
         if rows and gridded_da_nc is not None and gridded_da_nc.exists():
             rows, n_vad_excl = mask_vad_inside_gridded_radar(rows, gridded_da_nc)

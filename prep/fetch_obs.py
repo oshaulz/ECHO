@@ -4084,14 +4084,1110 @@ def fetch_madis_obs(
     return all_rows
 
 
+# =============================================================================
+# Wave 5.1 — Public Satellite Sounder Fetchers:
+#   1. UCAR COSMIC-2 / NOAA NESDIS GPS-RO Bending-Angle Profiles (`obs_type = GPSRO`)
+#   2. Polar-Orbiter Microwave Sounders: NOAA JPSS ATMS / GPM GMI (`obs_type = MW_TB`)
+# =============================================================================
+GPSRO_S3_BUCKET = "noaa-nesdis-ro-pds"
+UCAR_COSMIC2_BASE = "https://data.cosmic.ucar.edu/gnss-ro/cosmic2"
+NOAA_JPSS_S3_BUCKET = "noaa-jpss"
+
+_GPSRO_KEY_TS_RE = re.compile(r"\.(\d{4})\.(\d{3})\.(\d{2})\.(\d{2})\.")
+_JPSS_KEY_TS_RE = re.compile(r"_d(\d{8})_t(\d{6})")
+
+# Canonical ECHO Microwave Sounder channels (matching src/io/satellite_ops.hpp MicrowaveSounderOp):
+#   channel_id (stored in CSV col 3 `z_m`) -> metadata & native ATMS / GMI 1-based channel mapping
+MW_CHANNEL_TABLE: dict[int, dict[str, Any]] = {
+    0: {"freq_ghz": 23.8,  "atms_ch": 1,  "gmi_ch": 3,    "sigma_tb": 2.0, "desc": "23.8 GHz WV/TPW"},
+    1: {"freq_ghz": 31.4,  "atms_ch": 2,  "gmi_ch": 5,    "sigma_tb": 2.5, "desc": "31.4 GHz window/CLW"},
+    2: {"freq_ghz": 52.8,  "atms_ch": 5,  "gmi_ch": None, "sigma_tb": 1.2, "desc": "52.8 GHz lower-trop O2 T"},
+    3: {"freq_ghz": 53.6,  "atms_ch": 6,  "gmi_ch": None, "sigma_tb": 0.8, "desc": "53.6 GHz mid-trop O2 T"},
+    4: {"freq_ghz": 89.0,  "atms_ch": 16, "gmi_ch": 8,    "sigma_tb": 3.0, "desc": "89.0 GHz ice/precip scattering"},
+    5: {"freq_ghz": 183.3, "atms_ch": 20, "gmi_ch": 12,   "sigma_tb": 2.5, "desc": "183.3+-3 GHz upper-trop WV/ice"},
+}
+_ATMS_CH_TO_ECHO: dict[int, int] = {
+    int(v["atms_ch"]): cid for cid, v in MW_CHANNEL_TABLE.items() if v["atms_ch"] is not None
+}
+_GMI_CH_TO_ECHO: dict[int, int] = {
+    int(v["gmi_ch"]): cid for cid, v in MW_CHANNEL_TABLE.items() if v["gmi_ch"] is not None
+}
+_JPSS_SAT_PREFIXES: dict[str, str] = {
+    "NOAA20": "NOAA20/SOUNDINGS/NOAA20_ATMS_SDR",
+    "NOAA21": "NOAA21/SOUNDINGS/NOAA21_ATMS_SDR",
+    "SNPP":   "SNPP/SOUNDINGS/SNPP_ATMS_SDR",
+}
+
+
+def compute_gpsro_sigma(impact_height_m: float, bending_angle_rad: float) -> float:
+    """Compute GPS-RO bending-angle observation error std [rad] (multipath-inflated below 10 km)."""
+    z = max(0.0, float(impact_height_m))
+    alpha = abs(float(bending_angle_rad))
+    trop_frac = max(0.0, (10000.0 - z) / 10000.0)
+    rel_err = 0.01 + 0.09 * (trop_frac ** 2)
+    return max(1.0e-5, rel_err * alpha)
+
+
+def build_gpsro_s3_prefixes(cycle_utc: datetime) -> list[str]:
+    """Return candidate public NOAA NESDIS Open Data S3 prefixes for COSMIC-2 atmPrf/wetPf2."""
+    cyc = cycle_utc.astimezone(timezone.utc)
+    yr = cyc.year
+    doy = cyc.timetuple().tm_yday
+    return [
+        f"COSMIC2/nrt/{yr}/{doy:03d}/atmPrf/",
+        f"COSMIC2/nrt/{yr}/{doy:03d}/wetPf2/",
+        f"COSMIC2/provisional/{yr}/{doy:03d}/atmPrf/",
+        f"COSMIC2/provisional/{yr}/{doy:03d}/wetPf2/",
+    ]
+
+
+def build_ucar_cosmic2_url(cycle_utc: datetime, product: str = "atmPrf") -> str:
+    """Build UCAR CDAAC public COSMIC-2 Level-2 profile directory URL."""
+    cyc = cycle_utc.astimezone(timezone.utc)
+    return f"{UCAR_COSMIC2_BASE}/nrt/level2/{cyc.year}/{cyc.timetuple().tm_yday:03d}/{product}/"
+
+
+def _parse_gpsro_key_utc(key: str) -> datetime | None:
+    m = _GPSRO_KEY_TS_RE.search(key)
+    if not m:
+        return None
+    yr, doy, hh, mm = (int(g) for g in m.groups())
+    try:
+        return datetime.strptime(f"{yr}{doy:03d}{hh:02d}{mm:02d}", "%Y%j%H%M").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def parse_gpsro_profile(
+    profile: dict[str, Any],
+    bbox: tuple[float, float, float, float],
+    *,
+    cycle_utc: datetime | None = None,
+    max_age_s: float = 10800.0,
+    min_height_m: float = 500.0,
+    max_height_m: float = 45000.0,
+    thin_dz_m: float = 600.0,
+    min_quality: float = 50.0,
+) -> list[dict[str, Any]]:
+    """Parse one GPS-RO occultation profile dict into thinned ECHO 12-col CSV rows (`type = GPSRO`).
+
+    CSV schema mapping for `obs_type = GPSRO`:
+      - `station_id` (col 0): `GPSRO_<occ_id>` (groups full occultation profile for holdout)
+      - `lat`        (col 1): tangent-point latitude [deg]
+      - `lon`        (col 2): tangent-point longitude [deg]
+      - `z_m`        (col 3): `impact_height_m` [m] (impact parameter minus Earth curvature radius)
+      - `type`       (col 4): `"GPSRO"`
+      - `value`      (col 5): `bending_angle_rad` [rad]
+      - `error_std`  (col 6): `sigma_ro` [rad]
+      - `land_mask`  (col 7): `0.0` or `1.0` (default `1.0`)
+      - `time_s`     (col 9): offset from `cycle_utc` [s]
+      - `quality`    (col 10): profile quality `[0..100]`
+      - `aux_param`  (col 11): occultation azimuth / zenith angle [deg]
+    """
+    lat_min, lon_min, lat_max, lon_max = bbox
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else None
+
+    bad_flag = profile.get("bad", 0)
+    try:
+        if bad_flag is not None and int(float(bad_flag)) != 0:
+            return []
+    except (TypeError, ValueError):
+        pass
+
+    time_s = float(profile.get("time_s", 0.0))
+    ts_raw = profile.get("valid_utc") or profile.get("obs_time")
+    if target_utc is not None and ts_raw is not None:
+        odt = _parse_iso_utc(str(ts_raw))
+        if odt is not None:
+            time_s = (odt - target_utc).total_seconds()
+    if abs(time_s) > max_age_s:
+        return []
+
+    # Resolve impact height [m] (supports impact_height_m, impact_param_m - r_curv_m, or msl_alt)
+    h_raw = profile.get("impact_height_m")
+    if h_raw is None:
+        h_raw = profile.get("Impact_height")
+    if h_raw is None and profile.get("Impact_parm") is not None and profile.get("r_curv_m") is not None:
+        ip = np.asarray(profile["Impact_parm"], dtype=np.float64)
+        rc = float(profile["r_curv_m"])
+        # Handle km vs m consistently
+        if np.any(np.isfinite(ip)) and float(np.nanmax(ip)) < 20000.0:
+            ip = ip * 1000.0
+        if rc < 20000.0:
+            rc = rc * 1000.0
+        h_raw = ip - rc
+    if h_raw is None:
+        h_raw = profile.get("MSL_alt")
+    if h_raw is None:
+        return []
+
+    a_raw = profile.get("bending_angle_rad")
+    if a_raw is None:
+        a_raw = profile.get("Bend_ang")
+    if a_raw is None:
+        a_raw = profile.get("bending_angle")
+    if a_raw is None:
+        return []
+
+    h_arr = np.asarray(h_raw, dtype=np.float64).ravel()
+    a_arr = np.asarray(a_raw, dtype=np.float64).ravel()
+    n = min(h_arr.size, a_arr.size)
+    if n == 0:
+        return []
+    h_arr = h_arr[:n]
+    a_arr = a_arr[:n]
+
+    # Auto-convert km -> m when profile heights are given in km (typical in UCAR atmPrf/wetPf2)
+    fin_h = h_arr[np.isfinite(h_arr) & (h_arr > -10.0) & (h_arr < 2.0e5)]
+    if fin_h.size > 0 and float(np.nanmax(fin_h)) <= 120.0:
+        h_arr = h_arr * 1000.0
+
+    lat_raw = profile.get("lat", profile.get("Lat", profile.get("MSL_lat")))
+    lon_raw = profile.get("lon", profile.get("Lon", profile.get("MSL_lon")))
+    if lat_raw is None or lon_raw is None:
+        return []
+    lat_arr = np.broadcast_to(np.asarray(lat_raw, dtype=np.float64).ravel(), (n,)) if np.asarray(lat_raw).size == 1 else np.asarray(lat_raw, dtype=np.float64).ravel()[:n]
+    lon_arr = np.broadcast_to(np.asarray(lon_raw, dtype=np.float64).ravel(), (n,)) if np.asarray(lon_raw).size == 1 else np.asarray(lon_raw, dtype=np.float64).ravel()[:n]
+    lon_arr = ((lon_arr + 180.0) % 360.0) - 180.0
+
+    sig_raw = profile.get("sigma_ro")
+    sig_arr = (
+        np.broadcast_to(np.asarray(sig_raw, dtype=np.float64).ravel(), (n,))
+        if (sig_raw is not None and np.asarray(sig_raw).size == 1)
+        else (np.asarray(sig_raw, dtype=np.float64).ravel()[:n] if sig_raw is not None else None)
+    )
+
+    qual_raw = profile.get("quality", profile.get("L2_qual", 100.0))
+    qual_arr = (
+        np.broadcast_to(np.asarray(qual_raw, dtype=np.float64).ravel(), (n,))
+        if np.asarray(qual_raw).size == 1
+        else np.asarray(qual_raw, dtype=np.float64).ravel()[:n]
+    )
+
+    aux_raw = profile.get("azimuth_deg", profile.get("Azim", profile.get("zenith_deg", 0.0)))
+    aux_arr = (
+        np.broadcast_to(np.asarray(aux_raw, dtype=np.float64).ravel(), (n,))
+        if np.asarray(aux_raw).size == 1
+        else np.asarray(aux_raw, dtype=np.float64).ravel()[:n]
+    )
+    lmask = float(profile.get("land_mask", 1.0))
+
+    occ_id = str(profile.get("occ_id") or profile.get("station_id") or "C2_0000").strip()
+    sid = occ_id if occ_id.startswith("GPSRO_") else f"GPSRO_{occ_id}"
+
+    # Sort ascending by impact height and thin vertically by thin_dz_m
+    order = np.argsort(h_arr)
+    rows: list[dict[str, Any]] = []
+    last_h = -1.0e9
+    for idx in order:
+        h_m = float(h_arr[idx])
+        alpha = float(a_arr[idx])
+        la = float(lat_arr[idx])
+        lo = float(lon_arr[idx])
+        qv = float(qual_arr[idx]) if idx < qual_arr.size else 100.0
+        az = float(aux_arr[idx]) if idx < aux_arr.size else 0.0
+        if not (math.isfinite(h_m) and math.isfinite(alpha) and math.isfinite(la) and math.isfinite(lo)):
+            continue
+        if not (lat_min <= la <= lat_max and lon_min <= lo <= lon_max):
+            continue
+        if not (min_height_m <= h_m <= max_height_m):
+            continue
+        if not (1.0e-6 <= alpha <= 0.10):
+            continue
+        if not math.isfinite(qv) or qv < min_quality:
+            continue
+        if h_m - last_h < max(0.0, float(thin_dz_m)):
+            continue
+        if sig_arr is not None and idx < sig_arr.size and math.isfinite(float(sig_arr[idx])) and float(sig_arr[idx]) > 0.0:
+            s_ro = float(sig_arr[idx])
+        else:
+            s_ro = compute_gpsro_sigma(h_m, alpha)
+        az_use = (az % 360.0) if math.isfinite(az) else 0.0
+        rows.append({
+            "station_id": sid,
+            "lat": la,
+            "lon": lo,
+            "z_m": h_m,
+            "type": "GPSRO",
+            "value": alpha,
+            "error_std": s_ro,
+            "land_mask": lmask,
+            "time_s": time_s,
+            "quality": min(100.0, max(0.0, qv)),
+            "aux_param": az_use,
+            "source": "GPSRO",
+        })
+        last_h = h_m
+    return rows
+
+
+def parse_gpsro_netcdf_dataset(
+    ds: Any,
+    bbox: tuple[float, float, float, float],
+    *,
+    cycle_utc: datetime | None = None,
+    occ_id: str | None = None,
+    max_age_s: float = 10800.0,
+    thin_dz_m: float = 600.0,
+    min_quality: float = 50.0,
+) -> list[dict[str, Any]]:
+    """Parse an opened UCAR COSMIC-2 / NOAA NESDIS `atmPrf` or `wetPf2` NetCDF dataset."""
+    vs = ds.variables
+
+    def _get_var(*names: str) -> np.ndarray | None:
+        for nm in names:
+            if nm in vs:
+                raw = vs[nm][:]
+                arr = np.asarray(raw.filled(np.nan) if np.ma.isMaskedArray(raw) else raw, dtype=np.float64)
+                return np.where(np.abs(arr) > 1.0e15, np.nan, arr)
+        return None
+
+    def _get_attr(*names: str, default: Any = None) -> Any:
+        for nm in names:
+            v = getattr(ds, nm, None)
+            if v is not None:
+                return v
+        return default
+
+    prof: dict[str, Any] = {
+        "occ_id": occ_id or str(_get_attr("occ_id", "fileStamp", "conId", default="C2")),
+        "bad": _get_attr("bad", default=0),
+        "lat": _get_var("Lat", "lat", "MSL_lat") if _get_var("Lat", "lat", "MSL_lat") is not None else _get_attr("lat", "Lat"),
+        "lon": _get_var("Lon", "lon", "MSL_lon") if _get_var("Lon", "lon", "MSL_lon") is not None else _get_attr("lon", "Lon"),
+        "impact_height_m": _get_var("Impact_height", "impact_height_m", "impact_height"),
+        "Impact_parm": _get_var("Impact_parm", "impact_parm", "impact_param_m"),
+        "r_curv_m": _get_attr("rfict", "R_curv", "r_curv_m", default=6371000.0),
+        "MSL_alt": _get_var("MSL_alt", "z_m", "alt"),
+        "bending_angle_rad": _get_var("Bend_ang", "bending_angle_rad", "bending_angle", "Bend_ang_opt"),
+        "sigma_ro": _get_var("Bend_ang_err", "sigma_ro"),
+        "quality": _get_var("L2_qual", "quality") if _get_var("L2_qual", "quality") is not None else _get_attr("quality", default=100.0),
+        "azimuth_deg": _get_var("Azim", "azimuth_deg") if _get_var("Azim", "azimuth_deg") is not None else _get_attr("azim", "azimuth_deg", default=0.0),
+    }
+
+    yr = _get_attr("year")
+    mo = _get_attr("month")
+    dy = _get_attr("day")
+    hr = _get_attr("hour")
+    mn = _get_attr("minute", default=0)
+    sc = _get_attr("second", default=0)
+    if yr is not None and mo is not None and dy is not None and hr is not None:
+        try:
+            odt = datetime(int(yr), int(mo), int(dy), int(hr), int(mn), int(float(sc)), tzinfo=timezone.utc)
+            prof["valid_utc"] = odt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            pass
+    elif _get_attr("valid_utc") is not None:
+        prof["valid_utc"] = str(_get_attr("valid_utc"))
+
+    return parse_gpsro_profile(
+        prof, bbox, cycle_utc=cycle_utc, max_age_s=max_age_s,
+        thin_dz_m=thin_dz_m, min_quality=min_quality,
+    )
+
+
+def fetch_gpsro_obs(
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime | None = None,
+    *,
+    window_min: int = 180,
+    thin_dz_m: float = 600.0,
+    min_quality: float = 50.0,
+    local_files: list[str | Path] | None = None,
+    cache_dir: str | Path | None = None,
+    timeout: int = 15,
+    dataset_cls: Any = None,
+    max_files: int = 40,
+) -> list[dict[str, Any]]:
+    """Fetch public UCAR COSMIC-2 / NOAA NESDIS GPS-RO bending-angle profiles (`obs_type = GPSRO`).
+
+    Supports deterministic offline ingestion via `local_files` (NetCDF `.nc`, `.npz`, or `.json`)
+    and live/archive public NOAA Open Data AWS S3 (`noaa-nesdis-ro-pds`) with graceful zero-crash
+    fallback returning `[]` when offline or date missing.
+    """
+    import tempfile
+
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else datetime.now(timezone.utc)
+    max_age_s = float(window_min) * 60.0
+    ds_opener = dataset_cls if dataset_cls is not None else _NC4Dataset
+
+    def _parse_local(fpath: Path) -> list[dict[str, Any]]:
+        suf = fpath.suffix.lower()
+        if suf == ".json":
+            payload = json.loads(fpath.read_text(encoding="utf-8"))
+            profs = payload if isinstance(payload, list) else payload.get("profiles", [payload])
+            out_j: list[dict[str, Any]] = []
+            for idx, pr in enumerate(profs):
+                if isinstance(pr, dict):
+                    pr = dict(pr)
+                    pr.setdefault("occ_id", f"{fpath.stem}_{idx:03d}")
+                    out_j.extend(parse_gpsro_profile(
+                        pr, bbox, cycle_utc=target_utc, max_age_s=max_age_s,
+                        thin_dz_m=thin_dz_m, min_quality=min_quality,
+                    ))
+            return out_j
+        if suf == ".npz":
+            with np.load(str(fpath), allow_pickle=False) as z:
+                pr = {k: z[k] for k in z.files}
+                pr.setdefault("occ_id", fpath.stem)
+                return parse_gpsro_profile(
+                    pr, bbox, cycle_utc=target_utc, max_age_s=max_age_s,
+                    thin_dz_m=thin_dz_m, min_quality=min_quality,
+                )
+        if ds_opener is not None:
+            with ds_opener(str(fpath), "r") as ds:
+                return parse_gpsro_netcdf_dataset(
+                    ds, bbox, cycle_utc=target_utc, occ_id=fpath.stem,
+                    max_age_s=max_age_s, thin_dz_m=thin_dz_m, min_quality=min_quality,
+                )
+        try:
+            from scipy.io import netcdf_file
+            with netcdf_file(str(fpath), "r", mmap=False) as ds:
+                return parse_gpsro_netcdf_dataset(
+                    ds, bbox, cycle_utc=target_utc, occ_id=fpath.stem,
+                    max_age_s=max_age_s, thin_dz_m=thin_dz_m, min_quality=min_quality,
+                )
+        except Exception:
+            return []
+
+    rows: list[dict[str, Any]] = []
+    if local_files:
+        for lf in local_files:
+            try:
+                rows.extend(_parse_local(Path(lf)))
+            except Exception:
+                continue
+        return rows
+
+    if ds_opener is None:
+        try:
+            from scipy.io import netcdf_file as _  # noqa: F401
+        except Exception:
+            return []
+
+    # Query public NOAA NESDIS Open Data S3 bucket (`noaa-nesdis-ro-pds`)
+    matched_keys: list[tuple[float, str]] = []
+    try:
+        for prefix in build_gpsro_s3_prefixes(target_utc):
+            for key in list_goes_s3_keys(GPSRO_S3_BUCKET, prefix, timeout=timeout):
+                if not (key.endswith("_nc") or key.endswith(".nc")):
+                    continue
+                kdt = _parse_gpsro_key_utc(key)
+                dt_s = abs((kdt - target_utc).total_seconds()) if kdt is not None else 0.0
+                if dt_s <= max_age_s:
+                    matched_keys.append((dt_s, key))
+            if matched_keys:
+                break
+    except Exception:
+        return []
+
+    matched_keys.sort(key=lambda item: item[0])
+    for _, key in matched_keys[:max(1, int(max_files))]:
+        url = f"https://{GPSRO_S3_BUCKET}.s3.amazonaws.com/{key.lstrip('/')}"
+        tmp_path: Path | None = None
+        try:
+            if cache_dir is not None:
+                cdir = Path(cache_dir)
+                cdir.mkdir(parents=True, exist_ok=True)
+                nc_path = cdir / Path(key).name
+            else:
+                tf = tempfile.NamedTemporaryFile(suffix=".nc", delete=False)
+                tf.close()
+                nc_path = Path(tf.name)
+                tmp_path = nc_path
+            if not (nc_path.exists() and nc_path.stat().st_size > 256):
+                resp = _http_get(url, timeout=timeout)
+                if resp.status_code != 200 or not getattr(resp, "content", b""):
+                    continue
+                nc_path.write_bytes(resp.content)
+            rows.extend(_parse_local(nc_path))
+        except Exception:
+            continue
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+    return rows
+
+
+def build_jpss_atms_s3_prefix(satellite: str, cycle_utc: datetime) -> str:
+    """Build NOAA AWS S3 (`noaa-jpss`) prefix for JPSS ATMS SDR granules."""
+    sat_key = satellite.strip().upper()
+    base = _JPSS_SAT_PREFIXES.get(sat_key, f"{sat_key}/SOUNDINGS/{sat_key}_ATMS_SDR")
+    cyc = cycle_utc.astimezone(timezone.utc)
+    return f"{base}/{cyc.year}/{cyc.month:02d}/{cyc.day:02d}/"
+
+
+def _parse_jpss_key_utc(key: str) -> datetime | None:
+    m = _JPSS_KEY_TS_RE.search(key)
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _resolve_mw_channel_id(rec: dict[str, Any], sensor: str) -> int | None:
+    """Resolve canonical ECHO microwave channel_id (0..5) from echo id, ATMS ch, or GMI ch."""
+    if rec.get("channel_id") is not None:
+        try:
+            cid = int(rec["channel_id"])
+            return cid if cid in MW_CHANNEL_TABLE else None
+        except (TypeError, ValueError):
+            return None
+    if rec.get("atms_ch") is not None:
+        try:
+            return _ATMS_CH_TO_ECHO.get(int(rec["atms_ch"]))
+        except (TypeError, ValueError):
+            return None
+    if rec.get("gmi_ch") is not None:
+        try:
+            return _GMI_CH_TO_ECHO.get(int(rec["gmi_ch"]))
+        except (TypeError, ValueError):
+            return None
+    if rec.get("channel") is not None:
+        try:
+            raw_c = int(rec["channel"])
+            if sensor == "ATMS" and raw_c in _ATMS_CH_TO_ECHO:
+                return _ATMS_CH_TO_ECHO[raw_c]
+            if sensor == "GMI" and raw_c in _GMI_CH_TO_ECHO:
+                return _GMI_CH_TO_ECHO[raw_c]
+            return raw_c if raw_c in MW_CHANNEL_TABLE else None
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def parse_microwave_records(
+    records: list[dict[str, Any]],
+    bbox: tuple[float, float, float, float],
+    *,
+    cycle_utc: datetime | None = None,
+    thin_km: float = 50.0,
+    max_zenith_deg: float | None = None,
+    edge_skip: int = 6,
+    n_scan_pos: int = 96,
+    max_age_s: float = 10800.0,
+    min_quality: float = 50.0,
+    channels: tuple[int, ...] = (0, 1, 2, 3, 4, 5),
+) -> list[dict[str, Any]]:
+    """Apply scan-edge QC + 40-60 km spatial thinning and emit ECHO 12-col `MW_TB` rows.
+
+    CSV schema mapping for `obs_type = MW_TB`:
+      - `station_id` (col 0): `<SENSOR>_<SAT>_<FOV>` (groups channels at one footprint)
+      - `lat`        (col 1): footprint latitude [deg]
+      - `lon`        (col 2): footprint longitude [deg]
+      - `z_m`        (col 3): canonical `channel_id` (0..5 matching `MicrowaveSounderOp`)
+      - `type`       (col 4): `"MW_TB"`
+      - `value`      (col 5): `Tb_K` brightness temperature [K]
+      - `error_std`  (col 6): `sigma_tb` [K]
+      - `land_mask`  (col 7): `0.0` (ocean) / `1.0` (land)
+      - `time_s`     (col 9): offset from `cycle_utc` [s]
+      - `quality`    (col 10): QC score `[0..100]`
+      - `aux_param`  (col 11): `scan_zenith_deg` [deg]
+    """
+    lat_min, lon_min, lat_max, lon_max = bbox
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else None
+    allowed_ch = set(int(c) for c in channels)
+    thin_km_use = max(5.0, float(thin_km))
+    dlat_bin = thin_km_use / 111.32
+
+    best_by_bin: dict[tuple[int, int, int], tuple[float, dict[str, Any]]] = {}
+
+    for idx, rec in enumerate(records):
+        sensor = str(rec.get("sensor") or "ATMS").strip().upper()
+        cid = _resolve_mw_channel_id(rec, sensor)
+        if cid is None or cid not in allowed_ch:
+            continue
+
+        # Quality flag check
+        qc_flag = rec.get("qc_flag", 0)
+        try:
+            if qc_flag is not None and int(float(qc_flag)) != 0:
+                continue
+        except (TypeError, ValueError):
+            continue
+
+        try:
+            lat = float(rec["lat"])
+            lon = ((float(rec["lon"]) + 180.0) % 360.0) - 180.0
+            tb_k = float(rec.get("tb_k", rec.get("Tb_K", rec.get("value"))))
+            zen = float(rec.get("scan_zenith_deg", rec.get("sat_zenith_deg", 25.0)))
+            qual = float(rec.get("quality", 100.0))
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        if not (math.isfinite(lat) and math.isfinite(lon) and math.isfinite(tb_k) and math.isfinite(zen) and math.isfinite(qual)):
+            continue
+        if not (lat_min <= lat <= lat_max and lon_min <= lon <= lon_max):
+            continue
+        if not (100.0 <= tb_k <= 340.0):
+            continue
+        if qual < min_quality:
+            continue
+
+        # Scan-edge QC: reject extreme scan-edge beams and excessive viewing zenith
+        zen_lim = float(max_zenith_deg) if max_zenith_deg is not None else (56.0 if sensor == "GMI" else 50.0)
+        if zen < 0.0 or zen > zen_lim:
+            continue
+        beam_pos = rec.get("beam_pos", rec.get("scan_pos"))
+        if beam_pos is not None:
+            try:
+                bp = int(beam_pos)
+                npos = int(rec.get("n_scan_pos", 221 if sensor == "GMI" else n_scan_pos))
+                eskip = int(rec.get("edge_skip", edge_skip))
+                if bp < eskip or bp >= (npos - eskip):
+                    continue
+            except (TypeError, ValueError):
+                pass
+
+        time_s = float(rec.get("time_s", 0.0))
+        ts_raw = rec.get("valid_utc") or rec.get("obs_time")
+        if target_utc is not None and ts_raw is not None:
+            odt = _parse_iso_utc(str(ts_raw))
+            if odt is not None:
+                time_s = (odt - target_utc).total_seconds()
+        if abs(time_s) > max_age_s:
+            continue
+
+        iy = int(math.floor(lat / dlat_bin))
+        lat_band_center = (iy + 0.5) * dlat_bin
+        cos_lat = max(0.25, math.cos(math.radians(lat_band_center)))
+        dlon_bin = dlat_bin / cos_lat
+        ix = int(math.floor(lon / dlon_bin))
+        bkey = (cid, iy, ix)
+
+        # Prefer closest-in-time, lowest-zenith (near-nadir), highest-quality footprint per bin
+        score = -0.02 * abs(time_s) - zen + 0.5 * qual
+        prev = best_by_bin.get(bkey)
+        if prev is not None and score <= prev[0]:
+            continue
+
+        if rec.get("sigma_tb") is not None:
+            sigma_tb = max(0.2, float(rec["sigma_tb"]))
+        else:
+            base_err = float(MW_CHANNEL_TABLE[cid]["sigma_tb"])
+            limb_fac = 1.0 + 0.15 * (1.0 / max(0.35, math.cos(math.radians(zen))) - 1.0)
+            sigma_tb = round(base_err * limb_fac, 4)
+
+        sat = str(rec.get("satellite") or ("GPM" if sensor == "GMI" else "N20")).upper().replace(" ", "")
+        fov_id = str(rec.get("fov_id") or f"{iy:+d}_{ix:+d}")
+        lmask = float(rec.get("land_mask", 1.0))
+        best_by_bin[bkey] = (
+            score,
+            {
+                "station_id": f"{sensor}_{sat}_{fov_id}",
+                "lat": lat,
+                "lon": lon,
+                "z_m": float(cid),
+                "type": "MW_TB",
+                "value": tb_k,
+                "error_std": sigma_tb,
+                "land_mask": lmask,
+                "time_s": time_s,
+                "quality": min(100.0, max(0.0, qual)),
+                "aux_param": zen,
+                "source": f"MW_{sensor}",
+            },
+        )
+
+    return [item for _, item in best_by_bin.values()]
+
+
+def parse_atms_sdr_dataset(
+    ds: Any,
+    bbox: tuple[float, float, float, float],
+    *,
+    satellite: str = "N20",
+    cycle_utc: datetime | None = None,
+    scan_utc: datetime | None = None,
+    thin_km: float = 50.0,
+    max_zenith_deg: float = 50.0,
+    edge_skip: int = 6,
+) -> list[dict[str, Any]]:
+    """Parse an opened NOAA JPSS ATMS SDR HDF5/NetCDF dataset into thinned `MW_TB` rows."""
+    vs = ds.variables if hasattr(ds, "variables") else ds
+
+    def _get_arr(*names: str) -> np.ndarray | None:
+        for nm in names:
+            if nm in vs:
+                raw = vs[nm][:]
+                return np.asarray(raw.filled(np.nan) if np.ma.isMaskedArray(raw) else raw, dtype=np.float64)
+        return None
+
+    lat = _get_arr("Latitude", "lat", "All_Data/ATMS-SDR-GEO_All/Latitude")
+    lon = _get_arr("Longitude", "lon", "All_Data/ATMS-SDR-GEO_All/Longitude")
+    bt = _get_arr("BrightnessTemperature", "tb_k", "All_Data/ATMS-SDR_All/BrightnessTemperature")
+    zen = _get_arr("SatelliteZenithAngle", "scan_zenith_deg", "All_Data/ATMS-SDR-GEO_All/SatelliteZenithAngle")
+    if lat is None or lon is None or bt is None:
+        return []
+    if lat.ndim != 2 or bt.ndim != 3:
+        return []
+
+    n_scan, n_beam = lat.shape
+    if zen is None:
+        # Cross-track ATMS scan angles span approximately -52.7 deg to +52.7 deg across 96 beams
+        beam_angles = np.abs(np.linspace(-52.7, 52.7, n_beam, dtype=np.float64))
+        zen = np.broadcast_to(beam_angles[None, :], (n_scan, n_beam))
+
+    lmask_arr = _get_arr("LandSeaMask", "land_mask")
+    qf_arr = _get_arr("QF1_ATMSSDRGEO", "qc_flag")
+
+    lat_min, lon_min, lat_max, lon_max = bbox
+    lon_n = ((lon + 180.0) % 360.0) - 180.0
+    in_box = (
+        np.isfinite(lat) & np.isfinite(lon_n) & np.isfinite(zen)
+        & (lat >= lat_min) & (lat <= lat_max)
+        & (lon_n >= lon_min) & (lon_n <= lon_max)
+        & (zen >= 0.0) & (zen <= max_zenith_deg)
+    )
+    js, is_ = np.nonzero(in_box)
+    if js.size == 0:
+        return []
+
+    time_s = 0.0
+    if cycle_utc is not None and scan_utc is not None:
+        time_s = (scan_utc.astimezone(timezone.utc) - cycle_utc.astimezone(timezone.utc)).total_seconds()
+
+    n_ch_avail = bt.shape[2]
+    recs: list[dict[str, Any]] = []
+    for j, i in zip(js.tolist(), is_.tolist()):
+        if i < edge_skip or i >= (n_beam - edge_skip):
+            continue
+        if qf_arr is not None and math.isfinite(float(qf_arr[j, i])) and int(qf_arr[j, i]) != 0:
+            continue
+        la, lo, zv = float(lat[j, i]), float(lon_n[j, i]), float(zen[j, i])
+        lm = float(lmask_arr[j, i]) if (lmask_arr is not None and math.isfinite(float(lmask_arr[j, i]))) else 1.0
+        for atms_ch, echo_cid in _ATMS_CH_TO_ECHO.items():
+            ch_idx = atms_ch - 1
+            if ch_idx >= n_ch_avail:
+                continue
+            tbv = float(bt[j, i, ch_idx])
+            if not (math.isfinite(tbv) and 100.0 <= tbv <= 340.0):
+                continue
+            recs.append({
+                "sensor": "ATMS",
+                "satellite": satellite,
+                "fov_id": f"{j:04d}_{i:02d}",
+                "lat": la,
+                "lon": lo,
+                "channel_id": echo_cid,
+                "tb_k": tbv,
+                "scan_zenith_deg": zv,
+                "beam_pos": i,
+                "n_scan_pos": n_beam,
+                "edge_skip": edge_skip,
+                "land_mask": lm,
+                "time_s": time_s,
+                "quality": 100.0,
+            })
+
+    return parse_microwave_records(
+        recs, bbox, cycle_utc=cycle_utc, thin_km=thin_km,
+        max_zenith_deg=max_zenith_deg, edge_skip=edge_skip, n_scan_pos=n_beam,
+    )
+
+
+def parse_gmi_l1c_dataset(
+    ds: Any,
+    bbox: tuple[float, float, float, float],
+    *,
+    satellite: str = "GPM",
+    cycle_utc: datetime | None = None,
+    scan_utc: datetime | None = None,
+    thin_km: float = 50.0,
+    max_zenith_deg: float = 56.0,
+    edge_skip: int = 4,
+) -> list[dict[str, Any]]:
+    """Parse an opened GPM GMI L1C HDF5/NetCDF dataset into thinned `MW_TB` rows."""
+    vs = ds.variables if hasattr(ds, "variables") else ds
+
+    def _get_arr(*names: str) -> np.ndarray | None:
+        for nm in names:
+            if nm in vs:
+                raw = vs[nm][:]
+                return np.asarray(raw.filled(np.nan) if np.ma.isMaskedArray(raw) else raw, dtype=np.float64)
+        return None
+
+    lat = _get_arr("S1/Latitude", "Latitude", "lat")
+    lon = _get_arr("S1/Longitude", "Longitude", "lon")
+    tc = _get_arr("S1/Tc", "Tc", "BrightnessTemperature", "tb_k")
+    zen = _get_arr("S1/incidenceAngle", "incidenceAngle", "scan_zenith_deg")
+    if lat is None or lon is None or tc is None:
+        return []
+    if lat.ndim != 2 or tc.ndim != 3:
+        return []
+
+    n_scan, n_beam = lat.shape
+    if zen is None:
+        zen = np.full((n_scan, n_beam), 52.8, dtype=np.float64)
+    lmask_arr = _get_arr("S1/landMask", "land_mask")
+
+    lat_min, lon_min, lat_max, lon_max = bbox
+    lon_n = ((lon + 180.0) % 360.0) - 180.0
+    in_box = (
+        np.isfinite(lat) & np.isfinite(lon_n) & np.isfinite(zen)
+        & (lat >= lat_min) & (lat <= lat_max)
+        & (lon_n >= lon_min) & (lon_n <= lon_max)
+        & (zen >= 0.0) & (zen <= max_zenith_deg)
+    )
+    js, is_ = np.nonzero(in_box)
+    if js.size == 0:
+        return []
+
+    time_s = 0.0
+    if cycle_utc is not None and scan_utc is not None:
+        time_s = (scan_utc.astimezone(timezone.utc) - cycle_utc.astimezone(timezone.utc)).total_seconds()
+
+    n_ch_avail = tc.shape[2]
+    recs: list[dict[str, Any]] = []
+    for j, i in zip(js.tolist(), is_.tolist()):
+        if i < edge_skip or i >= (n_beam - edge_skip):
+            continue
+        la, lo, zv = float(lat[j, i]), float(lon_n[j, i]), float(zen[j, i])
+        lm = float(lmask_arr[j, i]) if (lmask_arr is not None and math.isfinite(float(lmask_arr[j, i]))) else 1.0
+        for gmi_ch, echo_cid in _GMI_CH_TO_ECHO.items():
+            ch_idx = gmi_ch - 1
+            if ch_idx >= n_ch_avail:
+                continue
+            tbv = float(tc[j, i, ch_idx])
+            if not (math.isfinite(tbv) and 100.0 <= tbv <= 340.0):
+                continue
+            recs.append({
+                "sensor": "GMI",
+                "satellite": satellite,
+                "fov_id": f"{j:04d}_{i:03d}",
+                "lat": la,
+                "lon": lo,
+                "channel_id": echo_cid,
+                "tb_k": tbv,
+                "scan_zenith_deg": zv,
+                "beam_pos": i,
+                "n_scan_pos": n_beam,
+                "edge_skip": edge_skip,
+                "land_mask": lm,
+                "time_s": time_s,
+                "quality": 100.0,
+            })
+
+    return parse_microwave_records(
+        recs, bbox, cycle_utc=cycle_utc, thin_km=thin_km,
+        max_zenith_deg=max_zenith_deg, edge_skip=edge_skip, n_scan_pos=n_beam,
+    )
+
+
+def fetch_microwave_obs(
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime | None = None,
+    *,
+    sensors: tuple[str, ...] = ("ATMS", "GMI"),
+    satellites: tuple[str, ...] = ("NOAA20", "NOAA21", "SNPP"),
+    thin_km: float = 50.0,
+    window_min: int = 180,
+    max_zenith_deg: float | None = None,
+    edge_skip: int = 6,
+    local_files: list[str | Path] | None = None,
+    cache_dir: str | Path | None = None,
+    timeout: int = 20,
+    dataset_cls: Any = None,
+    max_files: int = 12,
+) -> list[dict[str, Any]]:
+    """Fetch polar-orbiter microwave brightness temps (NOAA JPSS ATMS / GPM GMI -> `MW_TB`).
+
+    Supports deterministic offline ingestion via `local_files` (NetCDF/HDF5/NPZ/JSON) and
+    live/archive public NOAA AWS S3 (`noaa-jpss`) ATMS SDR granules with spatial thinning
+    (default 50 km) and scan-edge QC. Graceful zero-crash fallback returns `[]` when offline.
+    """
+    import tempfile
+
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else datetime.now(timezone.utc)
+    max_age_s = float(window_min) * 60.0
+    ds_opener = dataset_cls if dataset_cls is not None else _NC4Dataset
+
+    def _parse_local(fpath: Path, sat_hint: str = "N20", scan_dt: datetime | None = None) -> list[dict[str, Any]]:
+        suf = fpath.suffix.lower()
+        is_gmi = "gmi" in fpath.name.lower() or "gpm" in fpath.name.lower()
+        if suf == ".json":
+            payload = json.loads(fpath.read_text(encoding="utf-8"))
+            recs = payload if isinstance(payload, list) else payload.get("records", payload.get("data", []))
+            if not isinstance(recs, list):
+                return []
+            return parse_microwave_records(
+                recs, bbox, cycle_utc=target_utc, thin_km=thin_km,
+                max_zenith_deg=max_zenith_deg, edge_skip=edge_skip, max_age_s=max_age_s,
+            )
+        if suf == ".npz":
+            with np.load(str(fpath), allow_pickle=False) as z:
+                arrs = {k: z[k] for k in z.files}
+            if is_gmi:
+                return parse_gmi_l1c_dataset(
+                    arrs, bbox, satellite="GPM", cycle_utc=target_utc, scan_utc=scan_dt,
+                    thin_km=thin_km, max_zenith_deg=max_zenith_deg or 56.0, edge_skip=edge_skip,
+                )
+            return parse_atms_sdr_dataset(
+                arrs, bbox, satellite=sat_hint, cycle_utc=target_utc, scan_utc=scan_dt,
+                thin_km=thin_km, max_zenith_deg=max_zenith_deg or 50.0, edge_skip=edge_skip,
+            )
+        if ds_opener is not None:
+            with ds_opener(str(fpath), "r") as ds:
+                if is_gmi:
+                    return parse_gmi_l1c_dataset(
+                        ds, bbox, satellite="GPM", cycle_utc=target_utc, scan_utc=scan_dt,
+                        thin_km=thin_km, max_zenith_deg=max_zenith_deg or 56.0, edge_skip=edge_skip,
+                    )
+                return parse_atms_sdr_dataset(
+                    ds, bbox, satellite=sat_hint, cycle_utc=target_utc, scan_utc=scan_dt,
+                    thin_km=thin_km, max_zenith_deg=max_zenith_deg or 50.0, edge_skip=edge_skip,
+                )
+        try:
+            import h5py
+            with h5py.File(str(fpath), "r") as hf:
+                if is_gmi:
+                    return parse_gmi_l1c_dataset(
+                        hf, bbox, satellite="GPM", cycle_utc=target_utc, scan_utc=scan_dt,
+                        thin_km=thin_km, max_zenith_deg=max_zenith_deg or 56.0, edge_skip=edge_skip,
+                    )
+                return parse_atms_sdr_dataset(
+                    hf, bbox, satellite=sat_hint, cycle_utc=target_utc, scan_utc=scan_dt,
+                    thin_km=thin_km, max_zenith_deg=max_zenith_deg or 50.0, edge_skip=edge_skip,
+                )
+        except Exception:
+            return []
+
+    rows: list[dict[str, Any]] = []
+    if local_files:
+        for lf in local_files:
+            try:
+                rows.extend(_parse_local(Path(lf)))
+            except Exception:
+                continue
+        return rows
+
+    sensor_set = {s.strip().upper() for s in sensors}
+    if "ATMS" not in sensor_set:
+        return []
+
+    # Check if either netCDF4 or h5py is available before downloading granules
+    has_reader = ds_opener is not None
+    if not has_reader:
+        try:
+            import h5py as _  # noqa: F401
+            has_reader = True
+        except Exception:
+            has_reader = False
+    if not has_reader:
+        return []
+
+    # Query public NOAA AWS S3 `noaa-jpss` ATMS SDR granules
+    day_anchors = {
+        (target_utc - timedelta(minutes=window_min)).replace(hour=0, minute=0, second=0, microsecond=0),
+        target_utc.replace(hour=0, minute=0, second=0, microsecond=0),
+        (target_utc + timedelta(minutes=window_min)).replace(hour=0, minute=0, second=0, microsecond=0),
+    }
+    matched: list[tuple[float, str, str, datetime | None]] = []
+    for sat in satellites:
+        sat_tag = sat.strip().upper()
+        for day_dt in sorted(day_anchors):
+            prefix = build_jpss_atms_s3_prefix(sat_tag, day_dt)
+            try:
+                keys = list_goes_s3_keys(NOAA_JPSS_S3_BUCKET, prefix, timeout=timeout)
+            except Exception:
+                continue
+            for key in keys:
+                if not (key.endswith(".h5") or key.endswith(".nc")):
+                    continue
+                kdt = _parse_jpss_key_utc(key)
+                if kdt is None:
+                    continue
+                diff = abs((kdt - target_utc).total_seconds())
+                if diff <= max_age_s:
+                    matched.append((diff, sat_tag, key, kdt))
+
+    matched.sort(key=lambda item: item[0])
+    for _, sat_tag, key, kdt in matched[:max(1, int(max_files))]:
+        url = f"https://{NOAA_JPSS_S3_BUCKET}.s3.amazonaws.com/{key.lstrip('/')}"
+        tmp_path: Path | None = None
+        try:
+            if cache_dir is not None:
+                cdir = Path(cache_dir)
+                cdir.mkdir(parents=True, exist_ok=True)
+                fpath = cdir / Path(key).name
+            else:
+                tf = tempfile.NamedTemporaryFile(suffix=Path(key).suffix or ".h5", delete=False)
+                tf.close()
+                fpath = Path(tf.name)
+                tmp_path = fpath
+            if not (fpath.exists() and fpath.stat().st_size > 256):
+                resp = _http_get(url, timeout=timeout)
+                if resp.status_code != 200 or not getattr(resp, "content", b""):
+                    continue
+                fpath.write_bytes(resp.content)
+            rows.extend(_parse_local(fpath, sat_hint=sat_tag, scan_dt=kdt))
+        except Exception:
+            continue
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+    return rows
+
+
+def fetch_all_obs(
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime,
+    *,
+    include_surface: bool = True,
+    include_upper_air: bool = True,
+    include_madis: bool = True,
+    include_vad: bool = True,
+    include_amv: bool = True,
+    include_cloud_obs: bool = False,
+    include_gps_ipw: bool = False,
+    include_mesonets: bool = False,
+    include_goes_abi: bool = False,
+    include_gpsro: bool = True,
+    include_microwave: bool = True,
+    synoptic_token: str | None = None,
+    gridded_da_mask: str | Path | None = None,
+    gpsro_files: list[str | Path] | None = None,
+    microwave_files: list[str | Path] | None = None,
+) -> list[dict[str, Any]]:
+    """Unified ECHO observation aggregator (surface + upper-air + Wave 2 + Wave 5.1 GPS-RO/MW).
+
+    Gracefully catches per-feed network/archive failures so offline or partial-feed cycles
+    never crash the preparation pipeline.
+    """
+    cyc = cycle_utc.astimezone(timezone.utc) if cycle_utc.tzinfo is not None else cycle_utc.replace(tzinfo=timezone.utc)
+    rows: list[dict[str, Any]] = []
+    swob_coords: list[tuple[float, float]] = []
+    madis_got_sfc = False
+    madis_got_ua = False
+
+    if include_surface:
+        try:
+            swob = fetch_eccc_swob(bbox, cycle_utc=cyc)
+            rows.extend(swob)
+            swob_coords = list({(float(r["lat"]), float(r["lon"])) for r in swob})
+            print(f"[fetch_obs] SWOB-ML: {len(swob)} obs", flush=True)
+        except Exception as exc:
+            print(f"[fetch_obs] Warning: SWOB-ML skipped ({exc})", flush=True)
+
+        if include_madis:
+            try:
+                mds = ("metar", "hfmetar", "maritime", "mesonet") if not include_upper_air else (
+                    "metar", "hfmetar", "maritime", "mesonet", "acars", "raob"
+                )
+                madis_rows = fetch_madis_obs(bbox, cyc, datasets=mds, include_cloud_obs=include_cloud_obs)
+                if madis_rows:
+                    swob_bins = {
+                        (int(round(lat / 0.02)), int(round(lon / 0.02))) for lat, lon in swob_coords
+                    }
+                    kept_m = [
+                        r for r in madis_rows
+                        if not (
+                            r["type"] in ("T2m", "Q2m", "U10m", "V10m", "Psfc")
+                            and (int(round(r["lat"] / 0.02)), int(round(r["lon"] / 0.02))) in swob_bins
+                        )
+                    ]
+                    rows.extend(kept_m)
+                    madis_got_sfc = any(r["station_id"].startswith("METAR_") for r in kept_m)
+                    madis_got_ua = any(r["station_id"].startswith(("ACARS_", "RAOB_")) for r in kept_m)
+                    print(f"[fetch_obs] NOAA MADIS total kept: {len(kept_m)} obs", flush=True)
+            except Exception as exc:
+                print(f"[fetch_obs] Warning: MADIS skipped ({exc})", flush=True)
+
+        if not madis_got_sfc:
+            for name, fn in (
+                ("US-METAR", lambda: fetch_us_metar_obs(bbox, cycle_utc=cyc, existing_coords=swob_coords, include_cloud_obs=include_cloud_obs)),
+                ("NDBC", lambda: fetch_ndbc_buoys(bbox, cycle_utc=cyc)),
+            ):
+                try:
+                    got = fn()
+                    rows.extend(got)
+                    print(f"[fetch_obs] {name}: {len(got)} obs", flush=True)
+                except Exception as exc:
+                    print(f"[fetch_obs] Warning: {name} skipped ({exc})", flush=True)
+
+    if include_mesonets and not madis_got_sfc:
+        try:
+            got = fetch_mesonet_obs(bbox, cycle_utc=cyc, synoptic_token=synoptic_token)
+            rows.extend(got)
+            print(f"[fetch_obs] Mesonets: {len(got)} obs", flush=True)
+        except Exception as exc:
+            print(f"[fetch_obs] Warning: Mesonets skipped ({exc})", flush=True)
+
+    if include_gps_ipw:
+        try:
+            got = fetch_gps_ipw_obs(bbox, cycle_utc=cyc)
+            rows.extend(got)
+            print(f"[fetch_obs] GPS-IPW: {len(got)} obs", flush=True)
+        except Exception as exc:
+            print(f"[fetch_obs] Warning: GPS-IPW skipped ({exc})", flush=True)
+
+    if include_goes_abi:
+        try:
+            got = fetch_goes_abi_radiance_obs(bbox, cycle_utc=cyc)
+            rows.extend(got)
+            print(f"[fetch_obs] GOES-ABI: {len(got)} obs", flush=True)
+        except Exception as exc:
+            print(f"[fetch_obs] Warning: GOES-ABI skipped ({exc})", flush=True)
+
+    if include_upper_air:
+        ua_feeds: list[tuple[str, Any]] = []
+        if not madis_got_ua:
+            ua_feeds.extend([
+                ("AMDAR", lambda: fetch_amdar_obs(bbox, cycle_utc=cyc)),
+                ("ACARS", lambda: fetch_acars_soundings(bbox, cycle_utc=cyc)),
+                ("RAOB", lambda: fetch_raob_sondes(bbox, cycle_utc=cyc)),
+            ])
+        if include_vad:
+            ua_feeds.append(("NEXRAD-VAD", lambda: fetch_nexrad_vad_obs(bbox, cycle_utc=cyc)))
+        if include_amv:
+            ua_feeds.append(("GOES-AMV", lambda: fetch_goes_amv_obs(bbox, cycle_utc=cyc)))
+        for name, fn in ua_feeds:
+            try:
+                got = fn()
+                rows.extend(got)
+                print(f"[fetch_obs] {name}: {len(got)} obs", flush=True)
+            except Exception as exc:
+                print(f"[fetch_obs] Warning: {name} skipped ({exc})", flush=True)
+
+    if include_gpsro:
+        try:
+            got = fetch_gpsro_obs(bbox, cycle_utc=cyc, local_files=gpsro_files)
+            rows.extend(got)
+            if got:
+                print(f"[fetch_obs] GPS-RO: {len(got)} obs", flush=True)
+        except Exception as exc:
+            print(f"[fetch_obs] Warning: GPS-RO skipped ({exc})", flush=True)
+
+    if include_microwave:
+        try:
+            got = fetch_microwave_obs(bbox, cycle_utc=cyc, local_files=microwave_files)
+            rows.extend(got)
+            if got:
+                print(f"[fetch_obs] Microwave ATMS/GMI: {len(got)} obs", flush=True)
+        except Exception as exc:
+            print(f"[fetch_obs] Warning: Microwave ATMS/GMI skipped ({exc})", flush=True)
+
+    if gridded_da_mask:
+        rows, n_vad_masked = mask_vad_inside_gridded_radar(rows, gridded_da_mask)
+        if n_vad_masked > 0:
+            print(f"[fetch_obs] Excluded {n_vad_masked} VAD obs overlapping 4D multi-radar coverage", flush=True)
+
+    return rows
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Fetch QA-filtered live SWOB-ML, NDBC, AMDAR, and RAOB obs into echo_obs.csv")
+    ap = argparse.ArgumentParser(description="Fetch QA-filtered live SWOB-ML, NDBC, AMDAR, RAOB, GPS-RO, and ATMS/GMI obs into echo_obs.csv")
     ap.add_argument("--cycle", required=True, help="UTC cycle timestamp, e.g. 2026-12-15T12:00:00Z")
     ap.add_argument("--bbox", default="18.0,-145.0,68.0,-48.0", help="lat_min,lon_min,lat_max,lon_max")
     ap.add_argument("--out", required=True, help="Output echo_obs.csv path")
     ap.add_argument("--holdout-frac", type=float, default=0.20, help="Station-level blind holdout fraction (default 0.20)")
     ap.add_argument("--seed", type=int, default=42, help="Holdout split PRNG seed")
     ap.add_argument("--no-upper-air", action="store_true", help="Skip upper-air (AMDAR/ACARS/VAD/AMV/RAOB) obs")
+    ap.add_argument("--no-gpsro", action="store_true", help="Skip UCAR COSMIC-2 / NOAA NESDIS GPS-RO profiles")
+    ap.add_argument("--no-microwave", action="store_true", help="Skip NOAA JPSS ATMS / GPM GMI microwave brightness temperatures")
     ap.add_argument("--fetch-cloud-obs", action="store_true", help="Emit METAR Ceil / ClrSky rows for cloud analysis")
     ap.add_argument("--fetch-mesonets", action="store_true", help="Fetch high-density Mesonet (OK/NY/WTX/Synoptic/RWIS) obs")
     ap.add_argument("--fetch-gps-ipw", action="store_true", help="Fetch NOAA/SuomiNet GPS-IPW column water vapor obs")
@@ -4106,97 +5202,21 @@ def main() -> int:
     if len(bbox) != 4:
         raise ValueError("--bbox must be lat_min,lon_min,lat_max,lon_max")
 
-    rows: list[dict[str, Any]] = []
-    swob_coords: list[tuple[float, float]] = []
-    try:
-        swob = fetch_eccc_swob(bbox, cycle_utc=cyc)
-        rows.extend(swob)
-        swob_coords = list({(float(r["lat"]), float(r["lon"])) for r in swob})
-        print(f"[fetch_obs] SWOB-ML: {len(swob)} obs", flush=True)
-    except Exception as exc:
-        print(f"[fetch_obs] Warning: SWOB-ML skipped ({exc})", flush=True)
-
-    madis_got_sfc = False
-    madis_got_ua = False
-    if not args.no_madis:
-        try:
-            mds = ("metar", "hfmetar", "maritime", "mesonet") if args.no_upper_air else (
-                "metar", "hfmetar", "maritime", "mesonet", "acars", "raob"
-            )
-            madis_rows = fetch_madis_obs(bbox, cyc, datasets=mds, include_cloud_obs=args.fetch_cloud_obs)
-            if madis_rows:
-                swob_bins = {
-                    (int(round(lat / 0.02)), int(round(lon / 0.02))) for lat, lon in swob_coords
-                }
-                kept_m = [
-                    r for r in madis_rows
-                    if not (
-                        r["type"] in ("T2m", "Q2m", "U10m", "V10m", "Psfc")
-                        and (int(round(r["lat"] / 0.02)), int(round(r["lon"] / 0.02))) in swob_bins
-                    )
-                ]
-                rows.extend(kept_m)
-                madis_got_sfc = any(r["station_id"].startswith("METAR_") for r in kept_m)
-                madis_got_ua = any(r["station_id"].startswith(("ACARS_", "RAOB_")) for r in kept_m)
-                print(f"[fetch_obs] NOAA MADIS total kept: {len(kept_m)} obs", flush=True)
-        except Exception as exc:
-            print(f"[fetch_obs] Warning: MADIS skipped ({exc})", flush=True)
-
-    if not madis_got_sfc:
-        for name, fn in (
-            ("US-METAR", lambda: fetch_us_metar_obs(bbox, cycle_utc=cyc, existing_coords=swob_coords, include_cloud_obs=args.fetch_cloud_obs)),
-            ("NDBC", lambda: fetch_ndbc_buoys(bbox, cycle_utc=cyc)),
-        ):
-            try:
-                got = fn()
-                rows.extend(got)
-                print(f"[fetch_obs] {name}: {len(got)} obs", flush=True)
-            except Exception as exc:
-                print(f"[fetch_obs] Warning: {name} skipped ({exc})", flush=True)
-    if args.fetch_mesonets and not madis_got_sfc:
-        try:
-            got = fetch_mesonet_obs(bbox, cycle_utc=cyc, synoptic_token=args.synoptic_token)
-            rows.extend(got)
-            print(f"[fetch_obs] Mesonets: {len(got)} obs", flush=True)
-        except Exception as exc:
-            print(f"[fetch_obs] Warning: Mesonets skipped ({exc})", flush=True)
-    if args.fetch_gps_ipw:
-        try:
-            got = fetch_gps_ipw_obs(bbox, cycle_utc=cyc)
-            rows.extend(got)
-            print(f"[fetch_obs] GPS-IPW: {len(got)} obs", flush=True)
-        except Exception as exc:
-            print(f"[fetch_obs] Warning: GPS-IPW skipped ({exc})", flush=True)
-    if args.fetch_goes_abi:
-        try:
-            got = fetch_goes_abi_radiance_obs(bbox, cycle_utc=cyc)
-            rows.extend(got)
-            print(f"[fetch_obs] GOES-ABI: {len(got)} obs", flush=True)
-        except Exception as exc:
-            print(f"[fetch_obs] Warning: GOES-ABI skipped ({exc})", flush=True)
-    if not args.no_upper_air:
-        ua_feeds = [
-            ("NEXRAD-VAD", lambda: fetch_nexrad_vad_obs(bbox, cycle_utc=cyc)),
-            ("GOES-AMV", lambda: fetch_goes_amv_obs(bbox, cycle_utc=cyc)),
-        ]
-        if not madis_got_ua:
-            ua_feeds = [
-                ("AMDAR", lambda: fetch_amdar_obs(bbox, cycle_utc=cyc)),
-                ("ACARS", lambda: fetch_acars_soundings(bbox, cycle_utc=cyc)),
-                ("RAOB", lambda: fetch_raob_sondes(bbox, cycle_utc=cyc)),
-            ] + ua_feeds
-        for name, fn in ua_feeds:
-            try:
-                got = fn()
-                rows.extend(got)
-                print(f"[fetch_obs] {name}: {len(got)} obs", flush=True)
-            except Exception as exc:
-                print(f"[fetch_obs] Warning: {name} skipped ({exc})", flush=True)
-
-    if args.gridded_da_mask:
-        rows, n_vad_masked = mask_vad_inside_gridded_radar(rows, args.gridded_da_mask)
-        if n_vad_masked > 0:
-            print(f"[fetch_obs] Excluded {n_vad_masked} VAD obs overlapping 4D multi-radar coverage", flush=True)
+    rows = fetch_all_obs(
+        bbox,
+        cyc,
+        include_surface=True,
+        include_upper_air=not args.no_upper_air,
+        include_madis=not args.no_madis,
+        include_cloud_obs=args.fetch_cloud_obs,
+        include_gps_ipw=args.fetch_gps_ipw,
+        include_mesonets=args.fetch_mesonets,
+        include_goes_abi=args.fetch_goes_abi,
+        include_gpsro=not args.no_gpsro,
+        include_microwave=not args.no_microwave,
+        synoptic_token=args.synoptic_token,
+        gridded_da_mask=args.gridded_da_mask,
+    )
 
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
