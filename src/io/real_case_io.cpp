@@ -5380,6 +5380,18 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
     });
 }
 
+// NVCC-safe device helper to sample synoptic increment dx_cur.f3 at a fine-grid bilinear corner
+ECHO_INLINE double sample_dx_corner_dev(const View4D<double>& df3, int comp, int ck, int stride_syn,
+                                        const int jjs[2], const int iis[2],
+                                        const int jjf_int[2], const int iif_int[2], int c,
+                                        double dx, double dy, int ny_s, int nx_s,
+                                        double dx_s, double dy_s) {
+    if (stride_syn == 1) return df3(comp, ck, jjs[c >> 1], iis[c & 1]);
+    const double xm_c = (static_cast<double>(iif_int[c & 1]) + 0.5) * dx;
+    const double ym_c = (static_cast<double>(jjf_int[c >> 1]) + 0.5) * dy;
+    return sample_syn_2d(df3, comp, ck, xm_c, ym_c, ny_s, nx_s, dx_s, dy_s);
+}
+
 // W5.5: Re-evaluate nonlinear forward operators H(x_b + dx_cur) & re-linearize tangent-linear
 // coefficients around the updated trajectory x_k = x_b + dx_cur without mutating `state` (0 B x_b snapshot!).
 void re_eval_accepted_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& state,
@@ -5439,13 +5451,6 @@ void re_eval_accepted_obs_gpu(const Grid& grid, const ReferenceState& ref, const
         const double whf[4] = {(1.0 - wyf) * (1.0 - wxf), (1.0 - wyf) * wxf, wyf * (1.0 - wxf), wyf * wxf};
         const int jjs[2] = {it.j0, it.j1}, iis[2] = {it.i0, it.i1};
 
-        auto sample_dx_corner = [&](int comp, int ck, int c) -> double {
-            if (stride_syn == 1) return df3(comp, ck, jjs[c >> 1], iis[c & 1]);
-            const double xm_c = (static_cast<double>(iif_int[c & 1]) + 0.5) * dx;
-            const double ym_c = (static_cast<double>(jjf_int[c >> 1]) + 0.5) * dy;
-            return sample_syn_2d(df3, comp, ck, xm_c, ym_c, ny_s, nx_s, dx_s, dy_s);
-        };
-
         if (tp == da::ObsType::Psfc) {
             const double z_stn = static_cast<double>(o.z_m);
             double p_cur = 0.0;
@@ -5457,11 +5462,14 @@ void re_eval_accepted_obs_gpu(const Grid& grid, const ReferenceState& ref, const
                     pipm += static_cast<double>(pip(e, 0, gj, gi));
                     qvm  += Kokkos::max(0.0, static_cast<double>(qv(e, 0, gj, gi)));
                 }
-                const double th1 = Kokkos::max(150.0, static_cast<double>(thbar(0, gj, gi)) + thpm * inv_ne + sample_dx_corner(1, 0, c));
-                const double qv1 = Kokkos::max(0.0, qvm * inv_ne + sample_dx_corner(2, 0, c));
+                const double dth0 = sample_dx_corner_dev(df3, 1, 0, stride_syn, jjs, iis, jjf_int, iif_int, c, dx, dy, ny_s, nx_s, dx_s, dy_s);
+                const double dqv0 = sample_dx_corner_dev(df3, 2, 0, stride_syn, jjs, iis, jjf_int, iif_int, c, dx, dy, ny_s, nx_s, dx_s, dy_s);
+                const double dpi0 = sample_dx_corner_dev(df3, 0, 0, stride_syn, jjs, iis, jjf_int, iif_int, c, dx, dy, ny_s, nx_s, dx_s, dy_s);
+                const double th1  = Kokkos::max(150.0, static_cast<double>(thbar(0, gj, gi)) + thpm * inv_ne + dth0);
+                const double qv1  = Kokkos::max(0.0, qvm * inv_ne + dqv0);
                 const double thv1 = Kokkos::max(150.0, th1 * (1.0 + rv_m1 * qv1));
-                const double pi1 = Kokkos::max(0.05, static_cast<double>(pibar(0, gj, gi)) + pipm * inv_ne + sample_dx_corner(0, 0, c));
-                const double dz  = static_cast<double>(z_s(0, gj, gi)) - z_stn;
+                const double pi1  = Kokkos::max(0.05, static_cast<double>(pibar(0, gj, gi)) + pipm * inv_ne + dpi0);
+                const double dz   = static_cast<double>(z_s(0, gj, gi)) - z_stn;
                 const double pi_s = Kokkos::max(0.05, pi1 + (g_cp / thv1) * dz);
                 const double p_c  = p0_d * Kokkos::pow(pi_s, cp_rd);
                 p_cur += whf[c] * p_c;
@@ -5481,7 +5489,7 @@ void re_eval_accepted_obs_gpu(const Grid& grid, const ReferenceState& ref, const
                         qvm += Kokkos::max(0.0, static_cast<double>(qv(e, k, gj, gi)));
                     }
                     const double qv_o = qvm * inv_ne;
-                    const double dqv  = sample_dx_corner(2, k, c);
+                    const double dqv  = sample_dx_corner_dev(df3, 2, k, stride_syn, jjs, iis, jjf_int, iif_int, c, dx, dy, ny_s, nx_s, dx_s, dy_s);
                     const double qv_n = Kokkos::max(0.0, qv_o + dqv);
                     col_pw += static_cast<double>(rhobar(k, gj, gi)) * qv_n * static_cast<double>(dz_s(k, gj, gi));
                 }
@@ -5499,15 +5507,18 @@ void re_eval_accepted_obs_gpu(const Grid& grid, const ReferenceState& ref, const
                     double val_c = 0.0;
                     if (tp == da::ObsType::Theta3D) {
                         for (int e = 0; e < ne; ++e) val_c += static_cast<double>(thp(e, ck, gj, gi));
-                        val_c = static_cast<double>(thbar(ck, gj, gi)) + val_c * inv_ne + sample_dx_corner(1, ck, c);
+                        val_c = static_cast<double>(thbar(ck, gj, gi)) + val_c * inv_ne +
+                                sample_dx_corner_dev(df3, 1, ck, stride_syn, jjs, iis, jjf_int, iif_int, c, dx, dy, ny_s, nx_s, dx_s, dy_s);
                     } else if (tp == da::ObsType::T3D) {
                         double thm = 0.0, pim = 0.0;
                         for (int e = 0; e < ne; ++e) {
                             thm += static_cast<double>(thp(e, ck, gj, gi));
                             pim += static_cast<double>(pip(e, ck, gj, gi));
                         }
-                        const double th_c = Kokkos::max(150.0, static_cast<double>(thbar(ck, gj, gi)) + thm * inv_ne + sample_dx_corner(1, ck, c));
-                        const double pi_c = Kokkos::max(0.05, static_cast<double>(pibar(ck, gj, gi)) + pim * inv_ne + sample_dx_corner(0, ck, c));
+                        const double dth_c = sample_dx_corner_dev(df3, 1, ck, stride_syn, jjs, iis, jjf_int, iif_int, c, dx, dy, ny_s, nx_s, dx_s, dy_s);
+                        const double dpi_c = sample_dx_corner_dev(df3, 0, ck, stride_syn, jjs, iis, jjf_int, iif_int, c, dx, dy, ny_s, nx_s, dx_s, dy_s);
+                        const double th_c  = Kokkos::max(150.0, static_cast<double>(thbar(ck, gj, gi)) + thm * inv_ne + dth_c);
+                        const double pi_c  = Kokkos::max(0.05, static_cast<double>(pibar(ck, gj, gi)) + pim * inv_ne + dpi_c);
                         it.t3d_pi[kz * 4 + c] = pi_c;
                         it.t3d_th[kz * 4 + c] = th_c;
                         val_c = th_c * pi_c;
@@ -5517,14 +5528,16 @@ void re_eval_accepted_obs_gpu(const Grid& grid, const ReferenceState& ref, const
                             qvm += Kokkos::max(0.0, static_cast<double>(qv(e, ck, gj, gi)));
                         }
                         const double qv_o = qvm * inv_ne;
-                        const double dqv  = sample_dx_corner(2, ck, c);
+                        const double dqv  = sample_dx_corner_dev(df3, 2, ck, stride_syn, jjs, iis, jjf_int, iif_int, c, dx, dy, ny_s, nx_s, dx_s, dy_s);
                         val_c = Kokkos::max(0.0, qv_o + dqv);
                     } else if (tp == da::ObsType::U3D) {
                         for (int e = 0; e < ne; ++e) val_c += 0.5 * static_cast<double>(u(e, ck, gj, gi) + u(e, ck, gj, gi + 1));
-                        val_c = val_c * inv_ne + sample_dx_corner(3, ck, c);
+                        val_c = val_c * inv_ne +
+                                sample_dx_corner_dev(df3, 3, ck, stride_syn, jjs, iis, jjf_int, iif_int, c, dx, dy, ny_s, nx_s, dx_s, dy_s);
                     } else {
                         for (int e = 0; e < ne; ++e) val_c += 0.5 * static_cast<double>(v(e, ck, gj, gi) + v(e, ck, gj + 1, gi));
-                        val_c = val_c * inv_ne + sample_dx_corner(4, ck, c);
+                        val_c = val_c * inv_ne +
+                                sample_dx_corner_dev(df3, 4, ck, stride_syn, jjs, iis, jjf_int, iif_int, c, dx, dy, ny_s, nx_s, dx_s, dy_s);
                     }
                     cur += wzk[kz] * whf[c] * val_c;
                 }
