@@ -1432,6 +1432,147 @@ void test_v52_snow_soil_canopy_flake_fixes() {
     }
 }
 
+// ============================================================================
+// (h) v5.3 Daytime Cold/Dry Bias Diurnal-Cycle Regression (Dec 5 & Jun 21 Solstices)
+// ============================================================================
+void test_v53_daytime_diurnal_solstices(const echo::Grid& g60) {
+    std::cout << "\n[Test H] v5.3 Daytime Diurnal Cycle: 2nd-Order inv_imp, Land/Forest/Snow/Water (Dec 5 & Jun 21)\n";
+
+    // H1. Second-order C^inf inv_imp: recovers physical rough-land fluxes while guaranteeing hurricane stability
+    {
+        const auto tf_raw = echo::surface::compute_most_tile(
+            echo::Real(21.3), echo::Real(8.0), echo::Real(280.0), echo::Real(280.6), echo::Real(0.004),
+            echo::Real(1.22), echo::Real(101000.0), echo::Real(0.998),
+            echo::Real(288.0), echo::Real(0.45), echo::Real(0.045), echo::Real(0.4), false, echo::Real(0.0));
+        const auto tf_imp = echo::surface::compute_most_tile(
+            echo::Real(21.3), echo::Real(8.0), echo::Real(280.0), echo::Real(280.6), echo::Real(0.004),
+            echo::Real(1.22), echo::Real(101000.0), echo::Real(0.998),
+            echo::Real(288.0), echo::Real(0.45), echo::Real(0.045), echo::Real(0.4), false,
+            echo::Real(60.0 / 42.67));
+        const double ratio_rough = static_cast<double>(tf_imp.ch) / std::max(1.0e-9, static_cast<double>(tf_raw.ch));
+
+        // Hurricane extreme (120 m/s on thin dz0=15 m, dt=60 s -> alpha >> 1): effective CFL strictly < 1
+        const auto tf_hur_raw = echo::surface::compute_most_tile(
+            echo::Real(7.5), echo::Real(120.0), echo::Real(290.0), echo::Real(292.0), echo::Real(0.012),
+            echo::Real(1.15), echo::Real(95000.0), echo::Real(0.985),
+            echo::Real(300.0), echo::Real(0.45), echo::Real(0.045), echo::Real(0.8), false, echo::Real(0.0));
+        const auto tf_hur_imp = echo::surface::compute_most_tile(
+            echo::Real(7.5), echo::Real(120.0), echo::Real(290.0), echo::Real(292.0), echo::Real(0.012),
+            echo::Real(1.15), echo::Real(95000.0), echo::Real(0.985),
+            echo::Real(300.0), echo::Real(0.45), echo::Real(0.045), echo::Real(0.8), false,
+            echo::Real(60.0 / 15.0));
+        const double cfl_hur_eff = static_cast<double>(tf_hur_imp.ch) * 120.0 * (60.0 / 15.0);
+        const double cfl_hur_raw = static_cast<double>(tf_hur_raw.ch) * 120.0 * (60.0 / 15.0);
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [H1] 2nd-order inv_imp: rough-forest ch_eff/ch=" << ratio_rough
+                  << " (>0.94 vs old ~0.83) | hurricane raw_CFL=" << std::setprecision(2) << cfl_hur_raw
+                  << " -> eff_CFL=" << std::setprecision(4) << cfl_hur_eff << " (<1.0)\n";
+        check(ratio_rough > 0.94 && ratio_rough <= 1.0 &&
+                  std::isfinite(static_cast<double>(tf_hur_imp.hfx)) && cfl_hur_eff < 1.0,
+              "v5.3 (H1): Second-order inv_imp recovers rough-land MOST flux while guaranteeing hurricane CFL < 1");
+    }
+
+    // H2. Full 24h (00Z->24Z) Dec 5 (DOY 339) Coupled Diurnal Cycle: Land, Forest, Snow, Water
+    {
+        auto run_24h = [&](double lat, double lon, int doy, double t_sfc, double rh_sfc, double u_geo,
+                           double land_mask, double gvf, double forest, double swe, double z0l,
+                           double alb, double sst_val) {
+            CoupledV5Col col;
+            init_coupled_sounding(col, g60, t_sfc, rh_sfc, u_geo, lat, lon);
+            col.lm_v = static_cast<echo::Real>(land_mask);
+            col.gvf_v = static_cast<echo::Real>(gvf);
+            col.forest_v = static_cast<echo::Real>(forest);
+            col.soil_type_v = 4;
+            col.z0l_v = static_cast<echo::Real>(z0l);
+            col.alb_v = static_cast<echo::Real>(alb);
+            col.sa_v = echo::Real(0.40);
+            col.qsoil[0] = echo::Real(0.28);
+            col.qsoil[1] = echo::Real(0.28);
+            col.sst_v = static_cast<echo::Real>(sst_val);
+            col.swe_v = static_cast<echo::Real>(swe);
+            if (swe > 0.0) {
+                col.tsnow0_v = static_cast<echo::Real>(t_sfc - 2.0);
+                col.tsnow1_v = static_cast<echo::Real>(t_sfc - 1.0);
+                col.rhosn_v  = echo::Real(240.0);
+                col.snage_v  = echo::Real(3.5);
+                col.tskin_v  = col.tsnow0_v;
+                for (int l = 0; l < 4; ++l) col.tsoil[l] = static_cast<echo::Real>(t_sfc);
+            } else if (land_mask < 0.5) {
+                col.tskin_v = static_cast<echo::Real>(sst_val);
+            } else {
+                for (int l = 0; l < 4; ++l) col.tsoil[l] = static_cast<echo::Real>(t_sfc + 1.0);
+            }
+
+            struct Snap {
+                double sw_dn = 0, rnet = 0, hfx = 0, lhfx = 0, gsoil = 0, t2m = 0, q2m = 0;
+            };
+            Snap s12, s15, s18, s21;
+            double max_dts = 0.0;
+            echo::Real prev_ts = col.tskin_v;
+            const double dt = 60.0;
+            for (int step = 0; step <= 24 * 60; ++step) {
+                step_coupled_1d(col, doy, step * dt, dt, u_geo, step);
+                if (step > 30) {
+                    max_dts = std::max(max_dts, std::abs(static_cast<double>(col.tskin_v - prev_ts)));
+                }
+                prev_ts = col.tskin_v;
+                auto capture = [&]() -> Snap {
+                    const double rn = static_cast<double>(col.swn_v + col.lwn_v);
+                    const double h  = static_cast<double>(col.hfx_v);
+                    const double le = static_cast<double>(col.lhfx_v);
+                    return Snap{static_cast<double>(col.swd_v), rn, h, le, rn - h - le,
+                                static_cast<double>(col.t2_v), static_cast<double>(col.q2_v) * 1000.0};
+                };
+                if (step == 12 * 60) s12 = capture();
+                if (step == 15 * 60) s15 = capture();
+                if (step == 18 * 60) s18 = capture();
+                if (step == 21 * 60) s21 = capture();
+            }
+            struct Res { Snap s12, s15, s18, s21; double max_dts; };
+            return Res{s12, s15, s18, s21, max_dts};
+        };
+
+        const auto land_dec = run_24h(37.0, -95.0, 339, 275.0, 0.55, 5.0, 1.0, 0.45, 0.10, 0.0, 0.10, 0.18, 275.0);
+        const auto for_dec  = run_24h(36.5, -83.0, 339, 275.0, 0.55, 5.0, 1.0, 0.70, 0.60, 0.0, 0.40, 0.14, 275.0);
+        const auto snow_dec = run_24h(45.0, -93.0, 339, 260.0, 0.60, 4.0, 1.0, 0.15, 0.00, 50.0, 0.05, 0.20, 260.0);
+        const auto wat_dec  = run_24h(28.0, -90.0, 339, 289.0, 0.72, 7.0, 0.0, 0.00, 0.00, 0.0, 0.01, 0.06, 293.0);
+        const auto land_jun = run_24h(38.0, -95.0, 172, 290.0, 0.60, 5.0, 1.0, 0.65, 0.10, 0.0, 0.12, 0.17, 290.0);
+
+        const double g_frac_land = land_dec.s18.gsoil / std::max(1.0, land_dec.s18.rnet);
+        const double g_frac_for  = for_dec.s18.gsoil  / std::max(1.0, for_dec.s18.rnet);
+        const double g_frac_jun  = land_jun.s18.gsoil / std::max(1.0, land_jun.s18.rnet);
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [H2] Dec 5 Land  18Z: SW=" << land_dec.s18.sw_dn << ", G/Rn=" << g_frac_land
+                  << ", HFX=" << land_dec.s18.hfx << ", LHFX=" << land_dec.s18.lhfx
+                  << ", T2m=" << land_dec.s18.t2m << " K, Q2m=" << land_dec.s18.q2m << " g/kg\n"
+                  << "  [H2] Dec 5 Forest 18Z: SW=" << for_dec.s18.sw_dn << ", G/Rn=" << g_frac_for
+                  << ", HFX=" << for_dec.s18.hfx << ", LHFX=" << for_dec.s18.lhfx
+                  << ", T2m=" << for_dec.s18.t2m << " K, Q2m=" << for_dec.s18.q2m << " g/kg\n"
+                  << "  [H2] Dec 5 Snow   18Z: SW(15/18Z)=(" << snow_dec.s15.sw_dn << "/" << snow_dec.s18.sw_dn
+                  << "), T2m(12/18Z)=(" << snow_dec.s12.t2m << "/" << snow_dec.s18.t2m << ") K\n"
+                  << "  [H2] Dec 5 Water: T2m(12/18/21Z)=(" << wat_dec.s12.t2m << "/" << wat_dec.s18.t2m
+                  << "/" << wat_dec.s21.t2m << ") K, Q2m(18Z)=" << wat_dec.s18.q2m << " g/kg\n";
+        check(land_dec.s18.sw_dn > 565.0 && g_frac_land > 0.12 && g_frac_land < 0.34 &&
+                  land_dec.s18.hfx > 120.0 && land_dec.s18.lhfx > 85.0 && land_dec.s18.t2m > 274.5 &&
+                  g_frac_for > 0.08 && g_frac_for < 0.25 && for_dec.s18.hfx > 140.0 && for_dec.s18.lhfx > 125.0 &&
+                  snow_dec.s15.sw_dn > 170.0 && snow_dec.s18.sw_dn > 435.0 && snow_dec.s18.t2m > snow_dec.s12.t2m + 8.0 &&
+                  wat_dec.s18.t2m > wat_dec.s12.t2m && wat_dec.s21.t2m >= wat_dec.s18.t2m &&
+                  land_dec.max_dts < 0.25 && for_dec.max_dts < 0.25 && snow_dec.max_dts < 0.25,
+              "v5.3 (H2): Dec 5 24h diurnal cycle restores daytime land/forest/snow/water heating & fluxes with zero ringing");
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [H3] Jun 21 Land  18Z: SW=" << land_jun.s18.sw_dn << " W/m^2 (aphelion), G/Rn="
+                  << g_frac_jun << ", T2m=" << land_jun.s18.t2m << " K, Q2m=" << land_jun.s18.q2m
+                  << " g/kg, max|dTs|=" << land_jun.max_dts << " K\n";
+        check(land_jun.s18.sw_dn > 1000.0 && land_jun.s18.sw_dn < 1060.0 &&
+                  g_frac_jun > 0.05 && g_frac_jun < 0.20 &&
+                  land_jun.s18.t2m > 291.5 && land_jun.s18.t2m < 296.5 &&
+                  land_jun.s18.q2m > 7.5 && land_jun.max_dts < 0.25,
+              "v5.3 (H3): Jun 21 summer solstice aphelion preserves realistic daytime T2m/Q2m without overheating");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1452,6 +1593,7 @@ int main(int argc, char* argv[]) {
         test_w34_96h_drift_audit(g60);
         test_v5_stable_bl_decoupled_drag();
         test_v52_snow_soil_canopy_flake_fixes();
+        test_v53_daytime_diurnal_solstices(g60);
 
         std::cout << "\n=== Surface V5 Summary: " << g_pass << " passed, " << g_fail << " failed ===\n";
     }

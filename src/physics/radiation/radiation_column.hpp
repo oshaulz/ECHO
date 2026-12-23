@@ -44,16 +44,44 @@ ECHO_INLINE Real smoke_lw_tau(Real dtau_550) {
     return Kokkos::max(Real(0.0), SMOKE_LW_EXT_FAC * dtau_550);
 }
 
+// Exact Spencer (1971) / WMO astronomical solar ephemeris:
+//   - decl_rad : solar declination [rad] (< 0.02 deg error year-round)
+//   - eot_hr   : equation of time [hours] (+9.4 min on Dec 5 -> eliminates 15Z morning lag)
+//   - ecc_fac  : Earth-Sun inverse-square distance factor (r0/r)^2 (+3.0% Dec perihelion, -3.3% Jun aphelion)
+ECHO_INLINE void solar_ephemeris(int day_of_year, double utc_sec,
+                                 double& decl_rad, double& eot_hr, double& ecc_fac) {
+    const double d_frac = static_cast<double>(day_of_year - 1) + utc_sec / 86400.0;
+    const double g      = (2.0 * phys::pi_num / 365.0) * d_frac;
+    const double cg     = Kokkos::cos(g);
+    const double sg     = Kokkos::sin(g);
+    const double c2g    = 2.0 * cg * cg - 1.0;
+    const double s2g    = 2.0 * sg * cg;
+    const double c3g    = cg * c2g - sg * s2g;
+    const double s3g    = sg * c2g + cg * s2g;
+    ecc_fac  = 1.000110 + 0.034221 * cg + 0.001280 * sg + 0.000719 * c2g + 0.000077 * s2g;
+    decl_rad = 0.006918 - 0.399912 * cg + 0.070257 * sg
+             - 0.006758 * c2g + 0.000907 * s2g
+             - 0.002697 * c3g + 0.001480 * s3g;
+    eot_hr   = (229.18 / 60.0) * (0.000075 + 0.001868 * cg - 0.032077 * sg
+                                - 0.014615 * c2g - 0.040849 * s2g);
+}
+
+ECHO_INLINE Real earth_sun_eccentricity(int day_of_year, double utc_sec) {
+    double decl = 0.0, eot = 0.0, ecc = 1.0;
+    solar_ephemeris(day_of_year, utc_sec, decl, eot, ecc);
+    return static_cast<Real>(ecc);
+}
+
 ECHO_INLINE Real cosine_solar_zenith(Real lat_deg, Real lon_deg, int day_of_year, double utc_sec) {
     constexpr double deg2rad = phys::pi_num / 180.0;
-    double d = static_cast<double>(day_of_year) + utc_sec / 86400.0;
-    double decl = 23.44 * deg2rad * Kokkos::sin(2.0 * phys::pi_num * (d - 81.0) / 365.0);
-    double utc_hr = Kokkos::fmod(utc_sec / 3600.0, 24.0);
-    double lst_hr = utc_hr + static_cast<double>(lon_deg) / 15.0;
-    double hour_ang = (lst_hr - 12.0) * (phys::pi_num / 12.0);
-    double phi = static_cast<double>(lat_deg) * deg2rad;
-    double mu0 = Kokkos::sin(phi) * Kokkos::sin(decl) +
-                 Kokkos::cos(phi) * Kokkos::cos(decl) * Kokkos::cos(hour_ang);
+    double decl = 0.0, eot_hr = 0.0, ecc = 1.0;
+    solar_ephemeris(day_of_year, utc_sec, decl, eot_hr, ecc);
+    double utc_hr   = Kokkos::fmod(utc_sec / 3600.0, 24.0);
+    double tst_hr   = utc_hr + static_cast<double>(lon_deg) / 15.0 + eot_hr;
+    double hour_ang = (tst_hr - 12.0) * (phys::pi_num / 12.0);
+    double phi      = static_cast<double>(lat_deg) * deg2rad;
+    double mu0      = Kokkos::sin(phi) * Kokkos::sin(decl) +
+                      Kokkos::cos(phi) * Kokkos::cos(decl) * Kokkos::cos(hour_ang);
     return static_cast<Real>(mu0);
 }
 
@@ -61,11 +89,11 @@ ECHO_INLINE Real cosine_solar_zenith(Real lat_deg, Real lon_deg, int day_of_year
 ECHO_INLINE void solar_unit_vector_enu(Real lat_deg, Real lon_deg, int day_of_year, double utc_sec,
                                        Real& s_e, Real& s_n, Real& mu0) {
     constexpr double deg2rad = phys::pi_num / 180.0;
-    const double d        = static_cast<double>(day_of_year) + utc_sec / 86400.0;
-    const double decl     = 23.44 * deg2rad * Kokkos::sin(2.0 * phys::pi_num * (d - 81.0) / 365.0);
+    double decl = 0.0, eot_hr = 0.0, ecc = 1.0;
+    solar_ephemeris(day_of_year, utc_sec, decl, eot_hr, ecc);
     const double utc_hr   = Kokkos::fmod(utc_sec / 3600.0, 24.0);
-    const double lst_hr   = utc_hr + static_cast<double>(lon_deg) / 15.0;
-    const double hour_ang = (lst_hr - 12.0) * (phys::pi_num / 12.0);
+    const double tst_hr   = utc_hr + static_cast<double>(lon_deg) / 15.0 + eot_hr;
+    const double hour_ang = (tst_hr - 12.0) * (phys::pi_num / 12.0);
     const double phi      = static_cast<double>(lat_deg) * deg2rad;
     const double s_phi = Kokkos::sin(phi), c_phi = Kokkos::cos(phi);
     const double s_dec = Kokkos::sin(decl), c_dec = Kokkos::cos(decl);
@@ -899,11 +927,13 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
         const bool do_cld_sub  = (c_tot > Real(1.0e-4));
         const Real inv_ctot    = do_cld_sub ? (Real(1.0) / c_tot) : Real(0.0);
 
+        const Real s0_eff      = SOLAR_S0 * earth_sun_eccentricity(doy, utc_now);
+
         for (int b = 0; b < 4; ++b) {
             const int n_g = (b != 1) ? 2 : 1;
             for (int g = 0; g < n_g; ++g) {
                 Real w_bg = sw_frac[b] * sw_gw[b][g];
-                Real f_toa = SOLAR_S0 * mu0 * w_bg;
+                Real f_toa = s0_eff * mu0 * w_bg;
 
                 // Evaluate clear and cloudy subcolumns sequentially reusing (tmp0=r_bot, tmp1=t_eff)
                 const bool sw_has_o3  = (b < 3);
