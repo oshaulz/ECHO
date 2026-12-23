@@ -2570,6 +2570,7 @@ ContinuityProjectStats sturm_liouville_continuity_project(
     auto r_thvb = ref.thetav_bar;
     auto r_rhob = ref.rho_bar;
     auto g_zs   = grid.z_s;
+    auto g_zw   = grid.z_w;
     auto g_gxw  = grid.gx_w;
     auto g_gyw  = grid.gy_w;
     auto s_u    = state.u;
@@ -2644,8 +2645,20 @@ ContinuityProjectStats sturm_liouville_continuity_project(
                 const double m_e = (use_msf && act_x) ? (0.5 * (mc + 1.0 / Kokkos::sqrt(static_cast<double>(im2f(j, ip))))) : mc;
                 const double m_n = (use_msf && act_y) ? (0.5 * (mc + 1.0 / Kokkos::sqrt(static_cast<double>(im2f(jp, i))))) : mc;
 
+                const double z_sfc_c = static_cast<double>(g_zw(0, gj, gi));
                 for (int k = 0; k < nz; ++k) {
                     const double z_c   = static_cast<double>(zs(j, i, k));
+                    // Smooth PBL recoil taper on horizontal dphi wind update in k=0..2 below 400 m AGL:
+                    // zero recoil at k=0 (<400 m), linear ramp across k=1..2 below 400 m, full 1.0 aloft.
+                    double pbl_taper = 1.0;
+                    if (k <= 2) {
+                        const double z_agl_k = Kokkos::max(0.0, z_c - z_sfc_c);
+                        if (k == 0 && z_agl_k < 400.0) {
+                            pbl_taper = 0.0;
+                        } else if (z_agl_k < 400.0) {
+                            pbl_taper = Kokkos::max(0.0, Kokkos::min(1.0, z_agl_k / 400.0));
+                        }
+                    }
                     const double thv_c = static_cast<double>(r_thvb(k, gj, gi));
                     if (act_x) {
                         const double zx_e = (static_cast<double>(zs(j, ip, k)) - z_c) * inv_dx;
@@ -2653,7 +2666,7 @@ ContinuityProjectStats sturm_liouville_continuity_project(
                                                 zx_e * 0.5 * (static_cast<double>(gz(j, i, k)) + static_cast<double>(gz(j, ip, k)));
                         const double thv_f = 0.5 * (thv_c + static_cast<double>(r_thvb(k, gj, gi_p)));
                         s_u(e, k, gj, gi + 1) = static_cast<Real>(
-                            static_cast<double>(s_u(e, k, gj, gi + 1)) - adt * m_e * thv_f * ddphi_dx);
+                            static_cast<double>(s_u(e, k, gj, gi + 1)) - pbl_taper * adt * m_e * thv_f * ddphi_dx);
                     }
                     if (act_y) {
                         const double zy_n = (static_cast<double>(zs(jp, i, k)) - z_c) * inv_dy;
@@ -2661,7 +2674,7 @@ ContinuityProjectStats sturm_liouville_continuity_project(
                                                 zy_n * 0.5 * (static_cast<double>(gz(j, i, k)) + static_cast<double>(gz(jp, i, k)));
                         const double thv_f = 0.5 * (thv_c + static_cast<double>(r_thvb(k, gj_p, gi)));
                         s_v(e, k, gj + 1, gi) = static_cast<Real>(
-                            static_cast<double>(s_v(e, k, gj + 1, gi)) - adt * m_n * thv_f * ddphi_dy);
+                            static_cast<double>(s_v(e, k, gj + 1, gi)) - pbl_taper * adt * m_n * thv_f * ddphi_dy);
                     }
                 }
             });

@@ -44,7 +44,7 @@ struct CaseMetadata {
 struct FusedRadarConfig {
     int horiz_stride = 8;            // Thinning stride in radar grid x/y (~16 km superobs)
     int vert_stride = 2;             // Thinning stride in radar vertical z
-    double min_dbz = 18.0;           // Minimum reflectivity [dBZ] to assimilate (excludes clutter)
+    double min_dbz = 12.0;           // Minimum reflectivity [dBZ] to assimilate (excludes clutter)
     double sigma_uv_2plus = 3.0;     // Wind error [m/s] where support_class >= 2
     double sigma_uv_1dir  = 4.5;     // Wind error [m/s] where support_class == 1
     double sigma_w_2plus  = 2.0;     // Vertical velocity error [m/s] where support_class >= 2
@@ -69,8 +69,8 @@ struct GriddedDAConfig {
     double w_uv_1dir              = 0.08;   // Horizontal wind weight where support_class == 1
     double w_w_2plus              = 0.0;    // Vertical velocity weight where support_class >= 2 (0 = Helmholtz-native w)
     double w_w_1dir               = 0.0;    // Vertical velocity weight where support_class == 1 (0 = off by default)
-    double min_dbz                = 18.0;   // Minimum reflectivity [dBZ] for dual-pol P3 nudging
-    double p3_nudge_weight        = 0.65;   // Dual-pol P3 hydrometeor/moisture blending weight
+    double min_dbz                = 12.0;   // Minimum reflectivity [dBZ] for dual-pol P3 nudging
+    double p3_nudge_weight        = 0.78;   // Dual-pol P3 hydrometeor/moisture blending weight
     double clear_air_z_min_m      = 1500.0; // Min AGL height [m] for confirmed clear-air qv cap (zero PBL touch)
     double clear_air_qv_cap_rh    = 0.85;   // Max mixed-phase RH in confirmed clear-air columns aloft
 
@@ -292,13 +292,19 @@ struct VarBCState {
     bool enabled = true;
 };
 
+// Save / load persistent Online VarBC bias state as a clean JSON sidecar so GOES ABI
+// bias predictors persist and learn across warm cycles instead of resetting to 0.
+bool save_varbc_state(const std::string& path, const VarBCState& varbc);
+bool load_varbc_state(const std::string& path, VarBCState& varbc);
+
 // Configuration & diagnostics for Deterministic Balanced GPU 3D-Var & Hybrid 3D/4D-EnVar
 // (Gratton-Tshimanga monotone RPCG solver with optional Online VarBC).
 struct Balanced3DVarConfig {
     int    max_cg_iters      = 60;       // Max RPCG iterations on strictly SPD Hessian (I + M)
     double cg_rel_tol        = 1.0e-5;   // Relative residual convergence tolerance ||g|| / ||g_0||
     double syn_horiz_loc_m   = 200000.0; // Synoptic (Psfc / upper-air) horizontal correlation scale L_h [m]
-    double syn_vert_loc_m    = 3000.0;   // Synoptic vertical correlation scale L_z [m]
+    double syn_vert_loc_m    = 3000.0;   // Synoptic vertical correlation scale L_z [m] (theta/qv)
+    double syn_vert_loc_wind_m = 1500.0; // Synoptic vertical correlation scale L_z [m] for wind (u/v)
     double sfc_horiz_loc_m   = 60000.0;  // Surface (T2m/Q2m/U10m/V10m) horizontal correlation scale [m]
     double sfc_elev_bar_m    = 400.0;    // Surface topographic elevation-barrier scale [m]
     double bg_sigma_ps_pi    = 4.0e-4;   // Background Exner surface-pressure std (~140 Pa)
@@ -307,7 +313,7 @@ struct Balanced3DVarConfig {
     double bg_sigma_uv_unb   = 4.5;      // Background unbalanced horizontal wind std [m/s]
     double bg_sigma_t2m_k    = 2.5;      // Background T2m std [K]
     double bg_sigma_q2m      = 0.002;    // Background Q2m std [kg/kg]
-    double bg_sigma_uv10     = 3.0;      // Background U10m/V10m std [m/s]
+    double bg_sigma_uv10     = 1.8;      // Background U10m/V10m std [m/s]
     double geo_balance_w     = 0.25;     // Damped mesoscale-synoptic geostrophic / thermal-wind coupling weight
     double f_min_s           = 5.0e-5;   // Minimum |f_eff| Coriolis floor [s^-1]
     double psfc_max_dz_m     = 300.0;    // Max |z_stn - h_topo| elevation QC for Psfc [m]
@@ -412,11 +418,13 @@ void couple_soil_from_bg_thp0(const Grid& grid,
                               double weight = 1.0);
 
 // Load 2D GOES-IR brightness temperature [K] and 2D radar-echo protection mask (1 where column-max
-// radar dBZ >= 10 dBZ) onto ECHO interior (ny, nx) for Lean HRRR Cloud Analysis (0 B 3D VRAM).
+// radar dBZ >= 10 dBZ, with 1D lat/lon gap-fill, 2-cell dilation, and optional fused_radar_path union)
+// onto ECHO interior (ny, nx) for Lean HRRR Cloud Analysis (0 B 3D VRAM).
 bool load_goes_ir_and_echo_mask(const std::string& path,
                                 const Grid& grid,
                                 View2D<float>& goes_ir_bt_out,
-                                View2D<uint8_t>& radar_echo_mask_out);
+                                View2D<uint8_t>& radar_echo_mask_out,
+                                const std::string& fused_radar_path = "");
 
 // Extract LETKF observations (RadarU3D, RadarV3D, W3D, RadarDBZ) from a fused multi-radar CF-1.10 NetCDF-4 file
 // (multi-radar 4D analyses, PyDDA, SAMURAI, FRACTL, etc.) using support_class-aware error scaling.
@@ -471,7 +479,8 @@ struct LatentHeatingIAUConfig {
     double max_rh_cap    = 0.96;    // Companion RH-preserving qv cap (<= 0.96 * qsat_new)
     double tukey_frac    = 0.15;    // 15% cosine ramp-in / 15% cosine ramp-out
     // Phase 2: Guarded Sub-Cloud Evaporative Cold-Pool Nudging (pre-cycling --lh-iau-radar ONLY)
-    bool   enable_cold_pool_cooling = true;
+    // Disabled by default when Pass A/B already seeds qr so P3 rain evaporation is never double-counted.
+    bool   enable_cold_pool_cooling = false;
     double cool_min_dbz             = 35.0;   // Heavy rain reflectivity gate [dBZ]
     double cool_full_dbz            = 50.0;   // Reflectivity for peak evap cooling rate [dBZ]
     double cool_max_rate_k_s        = 0.0025; // Peak sub-cloud cooling rate [K/s]
@@ -483,8 +492,8 @@ struct LatentHeatingIAUConfig {
     double cool_rh_cap              = 0.92;   // Wet-bulb moistening RH ceiling (<= 0.92)
     double cool_w_up_start          = 1.0;    // Start of updraft protection taper [m/s]
     double cool_w_up_zero           = 2.0;    // Exact 0 cooling in updrafts (w >= 2.0 m/s)
-    double cool_max_cum_dth_k       = 2.5;    // Cumulative leg cooling cap |Delta theta| <= 2.5 K
-    double cool_cum_taper_k         = 0.5;    // Smooth taper width approaching cool_max_cum_dth_k [K]
+    double cool_max_cum_dth_k       = 0.8;    // Cumulative leg cooling cap |Delta theta| <= 0.8 K
+    double cool_cum_taper_k         = 0.25;   // Smooth taper width approaching cool_max_cum_dth_k [K]
     // ICON-D2 clear-air false-storm suppression (strictly aloft >=1500 m, zero PBL cold-pool creation)
     bool   enable_clear_air_suppress = true;  // Gently dry false aloft storms where radar confirms <5 dBZ
     double clear_air_obs_max_dbz     = 5.0;   // Confirmed radar clear-air ceiling [dBZ] (> -900)

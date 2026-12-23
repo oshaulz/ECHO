@@ -70,14 +70,14 @@ ECHO_INLINE Real cloud_qsat_at(Real T_k, Real pi_k, Real p0_r, Real cp_rd) {
 }
 
 template <typename V4, typename V4S>
-ECHO_INLINE bool clear_cloud_cell(int e, int k, int gj, int gi, Real qcap, bool clear_rain, bool has_2cat,
+ECHO_INLINE bool clear_cloud_cell(int e, int k, int gj, int gi, Real qcap, bool cap_qv, bool clear_rain, bool has_2cat,
                                   const V4& qv, const V4S& qc, const V4S& nc, const V4S& qr, const V4S& nr,
                                   const V4S& qi, const V4S& qir, const V4S& bir, const V4S& ni,
                                   const V4S& qi2, const V4S& qir2, const V4S& bir2, const V4S& ni2) {
     const bool hit = (static_cast<Real>(qc(e, k, gj, gi)) > Real(1.0e-7) ||
                       static_cast<Real>(qi(e, k, gj, gi)) > Real(1.0e-7) ||
                       (has_2cat && static_cast<Real>(qi2(e, k, gj, gi)) > Real(1.0e-7)) ||
-                      qv(e, k, gj, gi) > qcap);
+                      (cap_qv && qv(e, k, gj, gi) > qcap));
     qc(e, k, gj, gi)  = StorageReal(0.0f); nc(e, k, gj, gi)  = StorageReal(0.0f);
     qi(e, k, gj, gi)  = StorageReal(0.0f); qir(e, k, gj, gi) = StorageReal(0.0f);
     bir(e, k, gj, gi) = StorageReal(0.0f); ni(e, k, gj, gi)  = StorageReal(0.0f);
@@ -86,7 +86,7 @@ ECHO_INLINE bool clear_cloud_cell(int e, int k, int gj, int gi, Real qcap, bool 
         bir2(e, k, gj, gi) = StorageReal(0.0f); ni2(e, k, gj, gi)  = StorageReal(0.0f);
     }
     if (clear_rain) { qr(e, k, gj, gi) = StorageReal(0.0f); nr(e, k, gj, gi) = StorageReal(0.0f); }
-    if (qv(e, k, gj, gi) > qcap) qv(e, k, gj, gi) = qcap;
+    if (cap_qv && qv(e, k, gj, gi) > qcap) qv(e, k, gj, gi) = qcap;
     return hit;
 }
 
@@ -300,14 +300,19 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
             const int gj = ng + j, gi = ng + i;
             const Real z_sfc = z_w(0, gj, gi);
 
-            // 0. METAR Ceil/ClrSky horizontal analysis (R = 45 km, 400 m terrain barrier)
+            // 0. METAR Ceil/ClrSky horizontal analysis
+            //    Rule B2 clearing uses R = 45 km (400 m terrain barrier);
+            //    Rule B3 shallow-stratus building is strictly capped to r_cut <= 40 km (R = 20 km).
             float w_tot = 0.0f, w_clr = 0.0f, w_ovc = 0.0f, w_cb_sum = 0.0f;
+            float w_tot_b3 = 0.0f, w_ovc_b3 = 0.0f, w_cb_b3 = 0.0f;
             if (n_ceil > 0) {
                 const float x_g = static_cast<float>(x_s(gi) - x_u(ng));
                 const float y_g = static_cast<float>(y_s(gj) - y_v(ng));
                 const float h_g = static_cast<float>(htopo(gj, gi));
                 constexpr float r_cut = 112500.0f, r_cut2 = r_cut * r_cut;
+                constexpr float r_cut_b3 = 40000.0f, r_cut_b3_2 = r_cut_b3 * r_cut_b3;
                 constexpr float inv_2r2 = 1.0f / (2.0f * 45000.0f * 45000.0f);
+                constexpr float inv_2r2_b3 = 1.0f / (2.0f * 20000.0f * 20000.0f);
                 constexpr float inv_2dh2 = 1.0f / (2.0f * 400.0f * 400.0f);
                 for (int m = 0; m < n_ceil; ++m) {
                     const detail::CeilObsDev ob = d_ceil(m);
@@ -315,10 +320,19 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                     const float dym = y_g - ob.y_m; if (Kokkos::abs(dym) > r_cut) continue;
                     const float r2 = dxm * dxm + dym * dym; if (r2 > r_cut2) continue;
                     const float dh = h_g - ob.h_topo_m;
-                    const float wm = Kokkos::exp(-(r2 * inv_2r2 + dh * dh * inv_2dh2));
+                    const float dh_pen = dh * dh * inv_2dh2;
+                    const float wm = Kokkos::exp(-(r2 * inv_2r2 + dh_pen));
                     w_tot += wm;
                     if (ob.is_clear != 0) w_clr += wm;
                     else if (ob.ceil_m >= 0.0f) { w_ovc += wm; w_cb_sum += wm * ob.ceil_m; }
+                    if (r2 <= r_cut_b3_2) {
+                        const float wb3 = Kokkos::exp(-(r2 * inv_2r2_b3 + dh_pen));
+                        w_tot_b3 += wb3;
+                        if (ob.is_clear == 0 && ob.ceil_m >= 0.0f) {
+                            w_ovc_b3 += wb3;
+                            w_cb_b3  += wb3 * ob.ceil_m;
+                        }
+                    }
                 }
             }
             const bool has_metar = (w_tot > 0.15f);
@@ -327,7 +341,14 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
             const Real z_cb_obs  = (has_metar && w_ovc > 0.05f) ? static_cast<Real>(w_cb_sum / w_ovc) : Real(-1.0);
             const bool metar_ovc = has_metar && (ovc_wt > 0.60f) && (z_cb_obs >= Real(30.0)) && (z_cb_obs <= Real(3600.0));
 
+            const bool has_metar_b3 = (w_tot_b3 > 0.15f);
+            const float ovc_wt_b3   = has_metar_b3 ? (w_ovc_b3 / w_tot_b3) : 0.0f;
+            const Real z_cb_b3      = (has_metar_b3 && w_ovc_b3 > 0.05f) ? static_cast<Real>(w_cb_b3 / w_ovc_b3) : Real(-1.0);
+            const bool metar_ovc_b3 = has_metar_b3 && (ovc_wt_b3 > 0.60f) && (z_cb_b3 >= Real(30.0)) && (z_cb_b3 <= Real(1200.0));
+
             // 1. All-NA GOES-IR clearing (ensemble-mean T_skin, inversion-safe, thin-cirrus guarded)
+            //    qv drying floor strictly >= 1500 m AGL at 0.90*qsat (only clear qc/qi below 1500 m);
+            //    !full_clear above-top clearing disabled for warm broken cumulus (bt > 265 K).
             const float bt_f = has_goes ? goes_ir_bt(j, i) : -9999.0f;
             const bool goes_valid = has_goes && Kokkos::isfinite(bt_f) && (bt_f > 150.0f) && (bt_f < 340.0f);
             const Real bt = static_cast<Real>(bt_f);
@@ -375,13 +396,14 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                         tk_mean += (thbar(k, gj, gi) + thp(e, k, gj, gi)) * Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
                     tk_mean *= inv_ne;
                     const bool clear_k = (full_clear && z_agl >= z_fc_min) ||
-                                         (!full_clear && z_top_ir_tol >= Real(0.0) &&
+                                         (!full_clear && bt <= Real(265.0) && z_top_ir_tol >= Real(0.0) &&
                                           z_agl > z_top_ir_tol + Real(1000.0) && tk_mean < bt - Real(6.0));
                     if (!clear_k) continue;
+                    const bool cap_qv_k = (z_agl >= Real(1500.0));
                     for (int e = 0; e < ne; ++e) {
                         const Real pi_k = Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
-                        const Real qcap = Real(0.85) * detail::cloud_qsat_at((thbar(k, gj, gi) + thp(e, k, gj, gi)) * pi_k, pi_k, p0_r, cp_rd);
-                        if (detail::clear_cloud_cell(e, k, gj, gi, qcap, true, has_2cat,
+                        const Real qcap = Real(0.90) * detail::cloud_qsat_at((thbar(k, gj, gi) + thp(e, k, gj, gi)) * pi_k, pi_k, p0_r, cp_rd);
+                        if (detail::clear_cloud_cell(e, k, gj, gi, qcap, cap_qv_k, true, has_2cat,
                                                      qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2))
                             goes_cleared = true;
                     }
@@ -391,18 +413,20 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
             if (!has_metar) return;
 
             // 2a. Rule B2: Clear false low clouds below min(3658 m, z_ceil) EVEN under high cirrus
+            //     Strictly preserve PBL qv below 1500 m AGL (only clear qc/qi below 1500 m; cap qv >= 1500 m at 0.90 RH)
             bool metar_cleared = false;
             if (clr_wt > 0.60f || (ovc_wt > 0.60f && z_cb_obs > Real(100.0))) {
                 const bool is_clr = (clr_wt > 0.60f);
                 const Real z_cap  = is_clr ? Real(3658.0) : Kokkos::min(Real(3658.0), Real(0.80) * z_cb_obs);
-                const Real rh_cap = is_clr ? Real(0.88) : Real(0.92);
+                const Real rh_cap = is_clr ? Real(0.90) : Real(0.92);
                 for (int k = 0; k < nz; ++k) {
                     const Real z_agl = Kokkos::max(Real(0.0), z_s(k, gj, gi) - z_sfc);
                     if (z_agl >= z_cap) break;
+                    const bool cap_qv_k = (z_agl >= Real(1500.0));
                     for (int e = 0; e < ne; ++e) {
                         const Real pi_k = Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
                         const Real qcap = rh_cap * detail::cloud_qsat_at((thbar(k, gj, gi) + thp(e, k, gj, gi)) * pi_k, pi_k, p0_r, cp_rd);
-                        if (detail::clear_cloud_cell(e, k, gj, gi, qcap, is_clr, has_2cat,
+                        if (detail::clear_cloud_cell(e, k, gj, gi, qcap, cap_qv_k, is_clr, has_2cat,
                                                      qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2))
                             metar_cleared = true;
                     }
@@ -410,43 +434,111 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
             }
             if (metar_cleared) lacc.n_metar_cleared += 1;
 
-            // 2b. Rule B3: Non-precipitating stratus building at exact 1.00 * qsat (TRAP-DA-3)
-            if (metar_ovc) {
-                Real z_ct = z_cb_obs + Kokkos::max(Real(250.0), Kokkos::min(Real(600.0), pbl_mean - z_cb_obs));
-                if (goes_valid && z_top_ir_blk >= z_cb_obs + Real(100.0) && z_top_ir_blk <= z_cb_obs + Real(2500.0))
-                    z_ct = Kokkos::max(z_cb_obs + Real(250.0), Kokkos::min(z_cb_obs + Real(1500.0), z_top_ir_blk));
-
-                const Real z_mid = Real(0.5) * (z_cb_obs + z_ct);
-                int k_near = -1; Real d_near = Real(1.0e9); bool any_in_band = false;
-                for (int k = 0; k < nz; ++k) {
-                    const Real z_agl = Kokkos::max(Real(0.0), z_s(k, gj, gi) - z_sfc);
-                    if (z_agl >= z_cb_obs && z_agl <= z_ct) any_in_band = true;
-                    const Real dm = Kokkos::abs(z_agl - z_mid);
-                    if (dm < d_near) { d_near = dm; k_near = k; }
-                }
-                bool built = false;
-                for (int k = 0; k < nz; ++k) {
-                    const Real z_agl = Kokkos::max(Real(0.0), z_s(k, gj, gi) - z_sfc);
-                    if (!(any_in_band ? (z_agl >= z_cb_obs && z_agl <= z_ct) : (k == k_near))) continue;
+            // 2b. Rule B3: Capped shallow non-precipitating stratus building
+            //     Strictly limited to z_cb_obs <= 1200 m, thickness <= 400 m, r_cut <= 40 km, RH = 0.95,
+            //     and DISABLED on convectively unstable / well-mixed warm-sector columns
+            //     (CAPE > 200 J/kg or theta(1.5 km) - theta(sfc) < 3 K).
+            if (metar_ovc_b3) {
+                Real dth_1500 = Real(10.0);
+                Real cape_est = Real(0.0);
+                {
+                    Real th_0 = Real(0.0), pi_0 = Real(0.0), qv_0 = Real(0.0);
                     for (int e = 0; e < ne; ++e) {
-                        const Real q_cld = static_cast<Real>(qc(e, k, gj, gi)) + static_cast<Real>(qi(e, k, gj, gi)) +
-                                           (has_2cat ? static_cast<Real>(qi2(e, k, gj, gi)) : Real(0.0));
-                        if (q_cld >= Real(1.0e-5)) continue;
-                        const Real pi_k = Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
-                        const Real T_k  = (thbar(k, gj, gi) + thp(e, k, gj, gi)) * pi_k;
-                        const Real qs_k = detail::cloud_qsat_at(T_k, pi_k, p0_r, cp_rd);
-                        if (qv(e, k, gj, gi) < qs_k) qv(e, k, gj, gi) = qs_k; // Exact 1.00 * qsat (TRAP-DA-3)
-                        if (T_k >= Real(263.15)) {
-                            qc(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(qc(e, k, gj, gi)), Real(1.5e-4)));
-                            nc(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(nc(e, k, gj, gi)), Real(1.5e8)));
-                        } else {
-                            qi(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(qi(e, k, gj, gi)), Real(1.0e-4)));
-                            ni(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(ni(e, k, gj, gi)), Real(1.0e4)));
+                        th_0 += thbar(0, gj, gi) + thp(e, 0, gj, gi);
+                        pi_0 += Kokkos::max(Real(0.2), pibar(0, gj, gi) + pip(e, 0, gj, gi));
+                        qv_0 += Kokkos::max(Real(0.0), qv(e, 0, gj, gi));
+                    }
+                    th_0 *= inv_ne; pi_0 *= inv_ne; qv_0 *= inv_ne;
+                    Real T_p = th_0 * pi_0;
+                    Real q_p = qv_0;
+                    Real z_prev = Kokkos::max(Real(0.0), z_s(0, gj, gi) - z_sfc);
+                    const Real z_target_1500 = z_prev + Real(1500.0);
+                    Real th_prev = th_0;
+                    bool found_1500 = false;
+                    const Real g_cp_r = static_cast<Real>(phys::g / phys::cp);
+                    const Real lv_cp_r = static_cast<Real>(phys::Lv / phys::cp);
+                    const Real lv2_cprv_r = static_cast<Real>((phys::Lv * phys::Lv) / (phys::cp * phys::Rv));
+                    const Real g_r = static_cast<Real>(phys::g);
+                    const Real rv_m1_r = static_cast<Real>(phys::rv_rd_m1);
+                    for (int k = 1; k < nz; ++k) {
+                        const Real z_k = Kokkos::max(Real(0.0), z_s(k, gj, gi) - z_sfc);
+                        if (z_k > Real(14000.0)) break;
+                        const Real dz_k = Kokkos::max(Real(1.0), z_k - z_prev);
+                        Real th_k = Real(0.0), pi_k = Real(0.0), qv_k = Real(0.0);
+                        for (int e = 0; e < ne; ++e) {
+                            th_k += thbar(k, gj, gi) + thp(e, k, gj, gi);
+                            pi_k += Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
+                            qv_k += Kokkos::max(Real(0.0), qv(e, k, gj, gi));
                         }
-                        built = true;
+                        th_k *= inv_ne; pi_k *= inv_ne; qv_k *= inv_ne;
+                        if (!found_1500 && z_k >= z_target_1500) {
+                            const Real frac = (z_k > z_prev + Real(1.0e-3))
+                                                  ? Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (z_target_1500 - z_prev) / (z_k - z_prev)))
+                                                  : Real(1.0);
+                            dth_1500 = (th_prev + frac * (th_k - th_prev)) - th_0;
+                            found_1500 = true;
+                        }
+                        T_p -= g_cp_r * dz_k;
+                        const Real p_k = p0_r * Kokkos::pow(pi_k, cp_rd);
+                        for (int it = 0; it < 2; ++it) {
+                            const Real qs_p = microphysics::qsat_from_es(
+                                microphysics::esat_liquid(Kokkos::max(Real(180.0), T_p)), p_k);
+                            if (q_p > qs_p) {
+                                const Real dq_c = (q_p - qs_p) /
+                                                  (Real(1.0) + lv2_cprv_r * qs_p / Kokkos::max(Real(32400.0), T_p * T_p));
+                                T_p += lv_cp_r * dq_c;
+                                q_p = Kokkos::max(Real(0.0), q_p - dq_c);
+                            }
+                        }
+                        const Real T_env = th_k * pi_k;
+                        const Real Tv_p   = T_p * (Real(1.0) + rv_m1_r * q_p);
+                        const Real Tv_env = T_env * (Real(1.0) + rv_m1_r * qv_k);
+                        if (Tv_p > Tv_env) {
+                            cape_est += g_r * ((Tv_p - Tv_env) / Kokkos::max(Real(150.0), Tv_env)) * dz_k;
+                        }
+                        z_prev = z_k;
+                        th_prev = th_k;
                     }
                 }
-                if (built) lacc.n_stratus_built += 1;
+                const bool conv_unstable = (cape_est > Real(200.0)) || (dth_1500 < Real(3.0));
+                if (!conv_unstable) {
+                    Real z_ct = z_cb_b3 + Kokkos::max(Real(150.0), Kokkos::min(Real(400.0), pbl_mean - z_cb_b3));
+                    if (goes_valid && z_top_ir_blk >= z_cb_b3 + Real(100.0) && z_top_ir_blk <= z_cb_b3 + Real(400.0))
+                        z_ct = Kokkos::max(z_cb_b3 + Real(150.0), Kokkos::min(z_cb_b3 + Real(400.0), z_top_ir_blk));
+
+                    const Real z_mid = Real(0.5) * (z_cb_b3 + z_ct);
+                    int k_near = -1; Real d_near = Real(1.0e9); bool any_in_band = false;
+                    for (int k = 0; k < nz; ++k) {
+                        const Real z_agl = Kokkos::max(Real(0.0), z_s(k, gj, gi) - z_sfc);
+                        if (z_agl >= z_cb_b3 && z_agl <= z_ct) any_in_band = true;
+                        const Real dm = Kokkos::abs(z_agl - z_mid);
+                        if (dm < d_near) { d_near = dm; k_near = k; }
+                    }
+                    bool built = false;
+                    for (int k = 0; k < nz; ++k) {
+                        const Real z_agl = Kokkos::max(Real(0.0), z_s(k, gj, gi) - z_sfc);
+                        if (!(any_in_band ? (z_agl >= z_cb_b3 && z_agl <= z_ct) : (k == k_near))) continue;
+                        for (int e = 0; e < ne; ++e) {
+                            const Real q_cld = static_cast<Real>(qc(e, k, gj, gi)) + static_cast<Real>(qi(e, k, gj, gi)) +
+                                               (has_2cat ? static_cast<Real>(qi2(e, k, gj, gi)) : Real(0.0));
+                            if (q_cld >= Real(1.0e-5)) continue;
+                            const Real pi_k = Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
+                            const Real T_k  = (thbar(k, gj, gi) + thp(e, k, gj, gi)) * pi_k;
+                            const Real qs_k = detail::cloud_qsat_at(T_k, pi_k, p0_r, cp_rd);
+                            const Real q_tgt = Real(0.95) * qs_k;
+                            if (qv(e, k, gj, gi) < q_tgt) qv(e, k, gj, gi) = q_tgt;
+                            if (T_k >= Real(263.15)) {
+                                qc(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(qc(e, k, gj, gi)), Real(1.5e-4)));
+                                nc(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(nc(e, k, gj, gi)), Real(1.5e8)));
+                            } else {
+                                qi(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(qi(e, k, gj, gi)), Real(1.0e-4)));
+                                ni(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(ni(e, k, gj, gi)), Real(1.0e4)));
+                            }
+                            built = true;
+                        }
+                    }
+                    if (built) lacc.n_stratus_built += 1;
+                }
             }
         },
         acc);
