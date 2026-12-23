@@ -1021,6 +1021,59 @@ class TestPythonV5Pipeline(unittest.TestCase):
         iem_nets = {n[0] for n in fetch_obs._IEM_ASOS_NETWORKS}
         self.assertTrue({"PE_ASOS", "YT_ASOS", "NT_ASOS", "NU_ASOS", "MX_ASOS"}.issubset(iem_nets))
 
+        # Verify NOAA MADIS URL builder + NetCDF parser (DD QC, CWOP exclusion, 15km thinning, 3D ACARS)
+        self.assertIn(
+            "/archive/2026/12/05/LDAD/mesonet/netCDF/20261205_0000.gz",
+            fetch_obs.build_madis_netcdf_url("mesonet", cyc, archive=True),
+        )
+        self.assertIn(
+            "/point/acars/netcdf/20261205_0000.gz",
+            fetch_obs.build_madis_netcdf_url("acars", cyc, archive=False),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            m_nc = Path(td) / "madis_meso.nc"
+            with _FakeNCDataset(str(m_nc), "w") as ds:
+                ds.createDimension("recNum", 3)
+                ds.createVariable("latitude", "f4", ("recNum",))[:] = np.array([35.2, 35.21, 36.0], dtype=np.float32)
+                ds.createVariable("longitude", "f4", ("recNum",))[:] = np.array([-97.4, -97.41, -96.5], dtype=np.float32)
+                ds.createVariable("elevation", "f4", ("recNum",))[:] = np.array([360.0, 360.0, 250.0], dtype=np.float32)
+                ds.createVariable("observationTime", "f8", ("recNum",))[:] = np.array([cyc.timestamp() - 60, cyc.timestamp() - 30, cyc.timestamp() - 120])
+                ds.createVariable("temperature", "f4", ("recNum",))[:] = np.array([280.0, 281.0, 279.0], dtype=np.float32)
+                ds.createVariable("temperatureDD", "S1", ("recNum",))[:] = np.array([b"V", b"V", b"Q"])  # 3rd QC-rejected!
+                ds.createVariable("dewpoint", "f4", ("recNum",))[:] = np.array([276.0, 276.5, 275.0], dtype=np.float32)
+                ds.createVariable("dewpointDD", "S1", ("recNum",))[:] = np.array([b"V", b"V", b"Q"])
+                ds.createVariable("stationPressure", "f4", ("recNum",))[:] = np.array([97200.0, 97210.0, 98500.0], dtype=np.float32)
+                ds.createVariable("stationPressureDD", "S1", ("recNum",))[:] = np.array([b"V", b"V", b"V"])
+                ds.createVariable("stationId", "U8", ("recNum",))[:] = np.array(["NRMN", "CWOP1", "BAD1"])
+                ds.createVariable("dataProvider", "U12", ("recNum",))[:] = np.array(["MesoWest", "APRSWXNET", "MesoWest"])
+            with _FakeNCDataset(str(m_nc), "r") as ds:
+                meso_rows = fetch_obs.parse_madis_netcdf_dataset(ds, "mesonet", (33.0, -100.0, 38.0, -94.0), cyc)
+            # CWOP1 excluded by exclude_cwop=True; BAD1 T/Td rejected by DD='Q' (only Psfc DD='V' survives)
+            t2m_sids = {r["station_id"] for r in meso_rows if r["type"] == "T2m"}
+            self.assertEqual(t2m_sids, {"MESO_NRMN"})
+
+            a_nc = Path(td) / "madis_acars.nc"
+            with _FakeNCDataset(str(a_nc), "w") as ds:
+                ds.createDimension("recNum", 2)
+                ds.createVariable("latitude", "f4", ("recNum",))[:] = np.array([35.5, 35.51], dtype=np.float32)
+                ds.createVariable("longitude", "f4", ("recNum",))[:] = np.array([-97.0, -97.01], dtype=np.float32)
+                ds.createVariable("altitude", "f4", ("recNum",))[:] = np.array([5000.0, 5050.0], dtype=np.float32)
+                ds.createVariable("altitudeDD", "S1", ("recNum",))[:] = np.array([b"S", b"S"])
+                ds.createVariable("timeObs", "f8", ("recNum",))[:] = np.array([cyc.timestamp() - 300, cyc.timestamp() - 30])
+                ds.createVariable("temperature", "f4", ("recNum",))[:] = np.array([255.0, 256.0], dtype=np.float32)
+                ds.createVariable("temperatureDD", "S1", ("recNum",))[:] = np.array([b"S", b"S"])
+                ds.createVariable("windDir", "f4", ("recNum",))[:] = np.array([270.0, 270.0], dtype=np.float32)
+                ds.createVariable("windDirDD", "S1", ("recNum",))[:] = np.array([b"S", b"S"])
+                ds.createVariable("windSpeed", "f4", ("recNum",))[:] = np.array([30.0, 32.0], dtype=np.float32)
+                ds.createVariable("windSpeedDD", "S1", ("recNum",))[:] = np.array([b"S", b"S"])
+                ds.createVariable("waterVaporMR", "f4", ("recNum",))[:] = np.array([0.002, 0.0025], dtype=np.float32)
+            with _FakeNCDataset(str(a_nc), "r") as ds:
+                acars_rows = fetch_obs.parse_madis_netcdf_dataset(ds, "acars", (33.0, -100.0, 38.0, -94.0), cyc)
+            # 3D-thinned to single closest-time aircraft point with T3D, Qv3D, U3D, V3D
+            self.assertEqual({r["type"] for r in acars_rows}, {"T3D", "Qv3D", "U3D", "V3D"})
+            t3d = [r for r in acars_rows if r["type"] == "T3D"][0]
+            self.assertAlmostEqual(t3d["value"], 256.0, places=1)
+
     def test_v52_lake_depth_ocean_zero_z0_oro_halved_and_urban_stamp(self) -> None:
         # (e) Boundary-connected ocean (including deep >12-cell ocean interior!) MUST be strictly 0.0 m;
         # enclosed inland lakes MUST stay > 2.0 m!
