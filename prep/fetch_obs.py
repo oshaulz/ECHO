@@ -3614,6 +3614,8 @@ def parse_madis_netcdf_dataset(
     acars_thin_dz_m: float = 600.0,
     exclude_cwop: bool = True,
     include_cloud_obs: bool = False,
+    mesonet_include_wind: bool = False,
+    mesonet_include_q2m: bool = False,
 ) -> list[dict[str, Any]]:
     """Parse an opened NOAA MADIS NetCDF dataset into ECHO 12-col observation dicts."""
     ds_key = dataset.strip().lower()
@@ -3817,10 +3819,10 @@ def parse_madis_netcdf_dataset(
     is_meso = (ds_key == "mesonet")
     lmask = 0.0 if is_marine else 1.0
     prefix = "BUOY_" if is_marine else ("MESO_" if is_meso else "METAR_")
-    t_err = 0.6 if is_marine else (1.1 if is_meso else 0.75)
-    q_err = 0.0007 if is_marine else (0.0010 if is_meso else 0.0008)
-    w_err = 1.2 if is_marine else (2.0 if is_meso else 1.5)
-    p_err = 60.0 if is_marine else (85.0 if is_meso else 75.0)
+    t_err = 0.6 if is_marine else (1.4 if is_meso else 0.75)
+    q_err = 0.0007 if is_marine else (0.0012 if is_meso else 0.0008)
+    w_err = 1.2 if is_marine else (2.5 if is_meso else 1.5)
+    p_err = 60.0 if is_marine else (100.0 if is_meso else 75.0)
 
     # Deduplicate: per station ID for metar/hfmetar/maritime, and per mesonet_thin_deg bin for mesonet
     best_by_key: dict[Any, tuple[float, list[dict[str, Any]]]] = {}
@@ -3886,7 +3888,7 @@ def parse_madis_netcdf_dataset(
                     "time_s": dts, "quality": 100.0, "aux_param": 0.0,
                 })
 
-        if dewp is not None and d_dd[pos] in _MADIS_GOOD_DD:
+        if dewp is not None and d_dd[pos] in _MADIS_GOOD_DD and (not is_meso or mesonet_include_q2m):
             tdk = float(dewp[i])
             if math.isfinite(tdk) and 200.0 <= tdk <= 315.0 and (t_k_val is None or tdk <= t_k_val + 0.5):
                 td_use = min(tdk, t_k_val) if t_k_val is not None else tdk
@@ -3899,7 +3901,7 @@ def parse_madis_netcdf_dataset(
                         "time_s": dts, "quality": 100.0 if d_dd[pos] == "V" else 90.0, "aux_param": 0.0,
                     })
 
-        if wdir is not None and wspd is not None and wd_dd[pos] in _MADIS_GOOD_DD and ws_dd[pos] in _MADIS_GOOD_DD:
+        if wdir is not None and wspd is not None and wd_dd[pos] in _MADIS_GOOD_DD and ws_dd[pos] in _MADIS_GOOD_DD and (not is_meso or mesonet_include_wind):
             wd_v, ws_v = float(wdir[i]), float(wspd[i])
             if math.isfinite(ws_v) and 0.0 <= ws_v <= 60.0:
                 if ws_v < 0.05:
