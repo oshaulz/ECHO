@@ -149,9 +149,9 @@ struct SurfaceState {
         Kokkos::deep_copy(snow_swe, Real(0.0));
         Kokkos::deep_copy(t_snow0, Real(-1.0));
         Kokkos::deep_copy(t_snow1, Real(-1.0));
-        Kokkos::deep_copy(rho_snow, Real(100.0));
+        Kokkos::deep_copy(rho_snow, Real(240.0));
         Kokkos::deep_copy(snow_liq, Real(0.0));
-        Kokkos::deep_copy(snow_age_days, Real(0.0));
+        Kokkos::deep_copy(snow_age_days, Real(3.5));
         Kokkos::deep_copy(t_veg, Real(-1.0));
         Kokkos::deep_copy(lake_t_ml, Real(-1.0));
         Kokkos::deep_copy(lake_h_ml, Real(-1.0));
