@@ -335,6 +335,16 @@ struct Balanced3DVarConfig {
     // Automatic AMV / Mesonet QC preprocessing before variational solve
     bool   enable_amv_meso_qc = true;
     ObsPreprocessConfig obs_qc_cfg{};
+
+    // W5.4: Terrain- & coastline-aware 3D-Var background correlations (U_s & U_s^T)
+    double var_topo_scale_m   = 300.0;   // Elevation-difference damping scale dz_scale [m] (<= 0 disables)
+    bool   var_coast_block    = true;    // Strict land/water mask blocking (land_mask >= 0.5 vs < 0.5)
+
+    // W5.5: Multiple nonlinear outer loops & ECMWF-style smooth Huber-norm Variational QC (VarQC)
+    int    var_outer_loops    = 2;       // Nonlinear outer loops for re-linearization & IRLS (1 = single pass)
+    bool   varqc_huber        = true;    // Smooth Huber-norm Variational QC via IRLS weights
+    double varqc_huber_c      = 2.5;     // Huber transition cutoff c [sigma]
+    double varqc_gross_sigma  = 9.0;     // Hard gross-error rejection guard [sigma_tot]
 };
 
 struct Balanced3DVarStats {
@@ -346,13 +356,16 @@ struct Balanced3DVarStats {
     int    n_ipw_used          = 0;
     int    n_abi_used          = 0;
     int    cg_iters            = 0;
-    double cost_initial        = 0.0;   // J(0) = 0.5 * d^T R^-1 d
-    double cost_final          = 0.0;   // J(v_a) = 0.5 * ||v_a||^2 + 0.5 * (H U v_a - d)^T R^-1 (H U v_a - d)
+    double cost_initial        = 0.0;   // J(0) = prior variational cost (Huber-norm when varqc_huber=true)
+    double cost_final          = 0.0;   // J(v_a) = posterior variational cost anchored to x_b
     double cg_rel_res          = 0.0;
     bool   cost_monotone       = true;
     double hybrid_beta_eff     = 0.0;   // Effective ensemble weight used (0 if no ensemble available)
     bool   used_4d_traj        = false; // True when 4DEnVar EnsembleObsTrajectory was active
     double varbc_bias_const[4] = {0.0, 0.0, 0.0, 0.0}; // Posterior constant bias [K] per ABI channel
+    int    outer_loops_run      = 0;    // Number of nonlinear outer loops executed
+    int    n_huber_downweighted = 0;    // Observations smoothly down-weighted by Huber VarQC (w_i < 1.0)
+    double cost_after_outer1    = 0.0;  // Variational cost J after outer loop 1
 };
 
 // Deterministic Balanced GPU 3D-Var / Hybrid 3DEnVar / 4DEnVar (Gratton-Tshimanga monotone RPCG):
