@@ -1,0 +1,873 @@
+#include "core/types.hpp"
+#include "io/abi_radiance_op.hpp"
+#include "io/satellite_ops.hpp"
+
+#include <Kokkos_Core.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check_cond(bool ok, const std::string& label, const std::string& detail = "") {
+    if (ok) {
+        ++g_pass;
+        std::cout << "  [PASS] " << label;
+        if (!detail.empty()) std::cout << " (" << detail << ")";
+        std::cout << "\n";
+    } else {
+        ++g_fail;
+        std::cerr << "  [FAIL] " << label;
+        if (!detail.empty()) std::cerr << " (" << detail << ")";
+        std::cerr << "\n";
+    }
+}
+
+std::string sci_str(double v) {
+    std::ostringstream oss;
+    oss << std::scientific << std::setprecision(3) << v;
+    return oss.str();
+}
+
+std::string fix_str(double v, int prec = 2) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(prec) << v;
+    return oss.str();
+}
+
+// Build a realistic 60-level hydrostatic mid-latitude atmospheric column (0..32 km)
+// matching ECHO's stretched vertical grid.
+struct TestColumn {
+    int nz = 60;
+    std::vector<double> z_m;
+    std::vector<double> dz_m;
+    std::vector<double> P_pa;
+    std::vector<double> pf;
+    std::vector<double> T;
+    std::vector<double> qv;
+    std::vector<double> qc;
+    std::vector<double> qi;
+    std::vector<double> qr;
+    std::vector<double> air_m;
+    double T_skin = 290.0;
+};
+
+TestColumn make_midlat_column(int nz = 60, bool cloudy = false, bool deep_ice = false, bool moist = true) {
+    TestColumn c;
+    c.nz = nz;
+    c.z_m.resize(nz);
+    c.dz_m.resize(nz);
+    c.P_pa.resize(nz);
+    c.pf.resize(nz);
+    c.T.resize(nz);
+    c.qv.resize(nz);
+    c.qc.assign(nz, 0.0);
+    c.qi.assign(nz, 0.0);
+    c.qr.assign(nz, 0.0);
+    c.air_m.resize(nz);
+
+    const double z_top = 32000.0;
+    const double stretch = 2.0;
+    std::vector<double> zw(nz + 1, 0.0);
+    for (int k = 0; k <= nz; ++k) {
+        const double eta = static_cast<double>(k) / static_cast<double>(nz);
+        // Smooth quadratic stretching (finer near surface, ~150 m -> ~900 m aloft)
+        const double s = (eta + (stretch - 1.0) * eta * eta) / stretch;
+        zw[k] = z_top * s;
+    }
+
+    // Integrate hydrostatic pressure from surface P0 = 101325 Pa
+    double P_curr = 101325.0;
+    const double g = echo::phys::g;
+    const double Rd = echo::phys::Rd;
+    const double rv_m1 = echo::phys::rv_rd_m1;
+
+    for (int k = 0; k < nz; ++k) {
+        c.z_m[k] = 0.5 * (zw[k] + zw[k + 1]);
+        c.dz_m[k] = zw[k + 1] - zw[k];
+        const double z = c.z_m[k];
+
+        // US Standard-like temperature profile with tropopause at 11 km and stratopause inversion above 20 km
+        double Tk = 288.15;
+        if (z < 11000.0) {
+            Tk = 288.15 - 0.0065 * z;
+        } else if (z < 20000.0) {
+            Tk = 216.65;
+        } else {
+            Tk = 216.65 + 0.0010 * (z - 20000.0);
+        }
+        c.T[k] = Tk;
+
+        // Water vapor mixing ratio (standard mid-latitude TPW ~ 16 kg/m^2 when moist, ~1e-5 when dry)
+        const double qv_sfc = moist ? 0.0055 : 1.0e-5;
+        c.qv[k] = qv_sfc * std::exp(-z / 2800.0) + 5.0e-6;
+
+        const double Tv = Tk * (1.0 + rv_m1 * c.qv[k]);
+        const double H = Rd * Tv / g;
+        const double P_mid = P_curr * std::exp(-0.5 * c.dz_m[k] / H);
+        const double P_top = P_curr * std::exp(-c.dz_m[k] / H);
+        c.P_pa[k] = P_mid;
+        c.pf[k] = P_mid / echo::phys::p0;
+        const double rho = P_mid / (Rd * Tv);
+        c.air_m[k] = rho * c.dz_m[k];
+        P_curr = P_top;
+
+        if (cloudy) {
+            // Low-to-mid liquid cloud deck (1.5..4.5 km) + rain shaft below 3.5 km
+            if (z >= 1500.0 && z <= 4500.0) {
+                const double w = std::sin(echo::phys::pi_num * (z - 1500.0) / 3000.0);
+                c.qc[k] = 2.2e-4 * w;
+            }
+            if (z >= 400.0 && z <= 3500.0) {
+                const double w = std::sin(echo::phys::pi_num * (z - 400.0) / 3100.0);
+                c.qr[k] = 1.5e-4 * w;
+            }
+        }
+        if (deep_ice) {
+            // Deep convective ice/snow/graupel layer (5.5..11.0 km)
+            if (z >= 5500.0 && z <= 11000.0) {
+                const double w = std::sin(echo::phys::pi_num * (z - 5500.0) / 5500.0);
+                c.qi[k] = 4.5e-4 * w;
+            }
+        }
+    }
+    return c;
+}
+
+// =============================================================================
+// Test 1: GPS-RO Bending Angle & Refractivity Operator
+// =============================================================================
+void test_gps_ro() {
+    std::cout << "\n=== [1] GPS-RO Bending Angle & Refractivity Operator ===\n";
+    using RO = echo::sat::GPSROOperator;
+
+    const TestColumn col_moist = make_midlat_column(60, false, false, true);
+    const TestColumn col_dry   = make_midlat_column(60, false, false, false);
+    const int nz = col_moist.nz;
+
+    // 1A. Physical realism: surface refractivity, surface bending angle ~0.015-0.025 rad, exponential decay
+    const double N_sfc_moist = RO::eval_refractivity(col_moist.T[0], col_moist.qv[0], col_moist.P_pa[0]);
+    const double N_sfc_dry   = RO::eval_refractivity(col_dry.T[0], col_dry.qv[0], col_dry.P_pa[0]);
+    check_cond(N_sfc_moist > 300.0 && N_sfc_moist < 360.0 && N_sfc_moist > N_sfc_dry + 20.0,
+               "GPS-RO Smith-Weintraub refractivity realism",
+               "N_moist=" + fix_str(N_sfc_moist, 1) + ", N_dry=" + fix_str(N_sfc_dry, 1));
+
+    const double a_sfc_moist = RO::eval_impact_param(N_sfc_moist, col_moist.z_m[0]) + 15.0;
+    const double a_sfc_dry   = RO::eval_impact_param(N_sfc_dry, col_dry.z_m[0]) + 15.0;
+    const double alpha_sfc_m = RO::eval_bending_angle(nz, col_moist.T.data(), col_moist.qv.data(),
+                                                      col_moist.P_pa.data(), col_moist.z_m.data(), a_sfc_moist);
+    const double alpha_sfc_d = RO::eval_bending_angle(nz, col_dry.T.data(), col_dry.qv.data(),
+                                                      col_dry.P_pa.data(), col_dry.z_m.data(), a_sfc_dry);
+    check_cond(alpha_sfc_m >= 0.015 && alpha_sfc_m <= 0.025 &&
+               alpha_sfc_d >= 0.015 && alpha_sfc_d <= 0.025 &&
+               alpha_sfc_m > alpha_sfc_d,
+               "GPS-RO near-surface bending angle in [0.015, 0.025] rad & moist > dry",
+               "alpha_moist=" + fix_str(alpha_sfc_m, 5) + " rad, alpha_dry=" + fix_str(alpha_sfc_d, 5) + " rad");
+
+    // Monotonic exponential decay with height (0.5, 3, 6, 10, 15, 20 km)
+    const double heights_m[6] = {500.0, 3000.0, 6000.0, 10000.0, 15000.0, 20000.0};
+    double alphas[6] = {};
+    bool mono_dec = true;
+    for (int m = 0; m < 6; ++m) {
+        const double a_tgt = echo::phys::R_earth + heights_m[m] + 2200.0 * std::exp(-heights_m[m] / 7500.0);
+        alphas[m] = RO::eval_bending_angle(nz, col_moist.T.data(), col_moist.qv.data(),
+                                           col_moist.P_pa.data(), col_moist.z_m.data(), a_tgt);
+        if (m > 0 && !(alphas[m] > 0.0 && alphas[m] < alphas[m - 1])) mono_dec = false;
+    }
+    check_cond(mono_dec && alphas[0] > 0.015 && alphas[5] < 0.002 && alphas[5] > 0.0004,
+               "GPS-RO bending angle decays exponentially with height",
+               "0.5km=" + fix_str(alphas[0], 5) + ", 10km=" + fix_str(alphas[3], 5) +
+               ", 20km=" + fix_str(alphas[5], 5) + " rad");
+
+    // 1B. Observation error model sigma_ro(z)
+    const double f0 = RO::obs_error_frac(0.0);
+    const double f5 = RO::obs_error_frac(5000.0);
+    const double f12 = RO::obs_error_frac(12000.0);
+    const double s0 = RO::sigma_ro(500.0, alphas[0]);
+    const double s15 = RO::sigma_ro(15000.0, alphas[4]);
+    check_cond(std::abs(f0 - 0.20) < 1e-12 && std::abs(f5 - 0.03) < 1e-12 && std::abs(f12 - 0.01) < 1e-12 &&
+               s0 > 10.0 * s15 && s15 >= 3.0e-6,
+               "GPS-RO sigma_ro(z) multipath inflation below 5 km & 1% upper-trop/strat",
+               "frac(0,5,12km)=(" + fix_str(f0, 2) + "," + fix_str(f5, 2) + "," + fix_str(f12, 2) + ")");
+
+    // 1C. Exact FD-TLM (< 1e-8) and Exact Discrete Adjoint (< 1e-12) across 4 altitudes
+    std::vector<double> dT(nz), dqv(nz), dP(nz);
+    for (int k = 0; k < nz; ++k) {
+        dT[k]  = 0.75 * std::sin(0.37 * (k + 1));
+        dqv[k] = 2.0e-4 * std::exp(-col_moist.z_m[k] / 3000.0) * std::cos(0.51 * (k + 1));
+        dP[k]  = 45.0 * (col_moist.P_pa[k] / 101325.0) * std::sin(0.29 * (k + 1) + 0.4);
+    }
+
+    double max_fd_err = 0.0;
+    double max_adj_err = 0.0;
+    const double test_h[4] = {1500.0, 5500.0, 11000.0, 18000.0};
+    const double eps = 5.0e-5;
+    for (int m = 0; m < 4; ++m) {
+        // Choose a target impact parameter cleanly between model levels
+        const double a_tgt = echo::phys::R_earth + test_h[m] + 173.4;
+        double d_alpha_tlm = 0.0;
+        const double a0 = RO::eval_bending_angle_tlm(
+            nz, col_moist.T.data(), col_moist.qv.data(), col_moist.P_pa.data(), col_moist.z_m.data(),
+            dT.data(), dqv.data(), dP.data(), a_tgt, d_alpha_tlm);
+
+        std::vector<double> Tp(nz), Tm(nz), qvp(nz), qvm(nz), Pp(nz), Pm(nz);
+        for (int k = 0; k < nz; ++k) {
+            Tp[k]  = col_moist.T[k]    + eps * dT[k];  Tm[k]  = col_moist.T[k]    - eps * dT[k];
+            qvp[k] = col_moist.qv[k]   + eps * dqv[k]; qvm[k] = col_moist.qv[k]   - eps * dqv[k];
+            Pp[k]  = col_moist.P_pa[k] + eps * dP[k];  Pm[k]  = col_moist.P_pa[k] - eps * dP[k];
+        }
+        const double ap = RO::eval_bending_angle(nz, Tp.data(), qvp.data(), Pp.data(), col_moist.z_m.data(), a_tgt);
+        const double am = RO::eval_bending_angle(nz, Tm.data(), qvm.data(), Pm.data(), col_moist.z_m.data(), a_tgt);
+        const double fd = (ap - am) / (2.0 * eps);
+        const double fd_err = std::abs(fd - d_alpha_tlm) / std::max(1.0e-15, std::abs(d_alpha_tlm));
+        max_fd_err = std::max(max_fd_err, fd_err);
+
+        // Exact discrete adjoint inner product check
+        std::vector<double> aT(nz, 0.0), aqv(nz, 0.0), aP(nz, 0.0);
+        const double y_adj = 1.73 - 0.31 * m;
+        const double a0_adj = RO::eval_bending_angle_adj(
+            nz, col_moist.T.data(), col_moist.qv.data(), col_moist.P_pa.data(), col_moist.z_m.data(),
+            a_tgt, y_adj, aT.data(), aqv.data(), aP.data());
+        const double lhs = d_alpha_tlm * y_adj;
+        double rhs = 0.0;
+        for (int k = 0; k < nz; ++k) {
+            rhs += aT[k] * dT[k] + aqv[k] * dqv[k] + aP[k] * dP[k];
+        }
+        const double adj_err = std::abs(lhs - rhs) / std::max(1.0e-15, std::abs(lhs));
+        max_adj_err = std::max(max_adj_err, adj_err);
+        if (std::abs(a0 - a0_adj) > 1e-15) max_adj_err = 1.0;
+    }
+
+    check_cond(max_fd_err < 1.0e-8,
+               "GPS-RO exact FD-TLM check (< 1e-8)",
+               "max_rel_err=" + sci_str(max_fd_err));
+    check_cond(max_adj_err < 1.0e-12,
+               "GPS-RO exact discrete adjoint dot-product (< 1e-12)",
+               "max_rel_err=" + sci_str(max_adj_err));
+
+    // 1D. Kokkos GPU-native parallel_for streaming kernel check (0 B stack arrays)
+    const int n_obs = 4;
+    echo::View1D<double> d_T("ro.T", nz), d_qv("ro.qv", nz), d_P("ro.P", nz), d_z("ro.z", nz);
+    echo::View1D<double> d_atgt("ro.atgt", n_obs), d_alpha_dev("ro.alpha", n_obs);
+    echo::View2D<double> d_aT("ro.aT", n_obs, nz), d_aqv("ro.aqv", n_obs, nz), d_aP("ro.aP", n_obs, nz);
+    {
+        auto hT = Kokkos::create_mirror_view(d_T);
+        auto hq = Kokkos::create_mirror_view(d_qv);
+        auto hP = Kokkos::create_mirror_view(d_P);
+        auto hz = Kokkos::create_mirror_view(d_z);
+        for (int k = 0; k < nz; ++k) {
+            hT(k) = col_moist.T[k]; hq(k) = col_moist.qv[k];
+            hP(k) = col_moist.P_pa[k]; hz(k) = col_moist.z_m[k];
+        }
+        auto ha = Kokkos::create_mirror_view(d_atgt);
+        for (int m = 0; m < n_obs; ++m) ha(m) = echo::phys::R_earth + test_h[m] + 173.4;
+        Kokkos::deep_copy(d_T, hT); Kokkos::deep_copy(d_qv, hq);
+        Kokkos::deep_copy(d_P, hP); Kokkos::deep_copy(d_z, hz);
+        Kokkos::deep_copy(d_atgt, ha);
+    }
+    Kokkos::deep_copy(d_aT, 0.0); Kokkos::deep_copy(d_aqv, 0.0); Kokkos::deep_copy(d_aP, 0.0);
+
+    Kokkos::parallel_for("test_gps_ro_stream", Kokkos::RangePolicy<echo::ExecSpace>(0, n_obs),
+        KOKKOS_LAMBDA(const int m) {
+            struct DevFetch {
+                echo::View1D<double> T, qv, P, z;
+                ECHO_INLINE void operator()(int k, double& Tk, double& qvk, double& Pk, double& zk) const {
+                    Tk = T(k); qvk = qv(k); Pk = P(k); zk = z(k);
+                }
+            };
+            struct DevAdj {
+                int row;
+                echo::View2D<double> aT, aqv, aP;
+                ECHO_INLINE void add(int k, double t, double q, double p) const {
+                    aT(row, k) += t; aqv(row, k) += q; aP(row, k) += p;
+                }
+            };
+            const DevFetch fetch{d_T, d_qv, d_P, d_z};
+            const DevAdj writer{m, d_aT, d_aqv, d_aP};
+            const double a_f = RO::eval_bending_angle_stream(nz, fetch, d_atgt(m));
+            const double a_a = RO::eval_bending_angle_adj_stream(nz, fetch, d_atgt(m), 1.0, writer);
+            d_alpha_dev(m) = 0.5 * (a_f + a_a);
+        });
+    Kokkos::fence();
+    auto h_al = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_alpha_dev);
+    auto h_aT = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_aT);
+    auto h_aq = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_aqv);
+    auto h_aP = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_aP);
+    double max_dev_err = 0.0;
+    for (int m = 0; m < n_obs; ++m) {
+        const double a_tgt = echo::phys::R_earth + test_h[m] + 173.4;
+        double d_tlm = 0.0;
+        const double a_host = RO::eval_bending_angle_tlm(
+            nz, col_moist.T.data(), col_moist.qv.data(), col_moist.P_pa.data(), col_moist.z_m.data(),
+            dT.data(), dqv.data(), dP.data(), a_tgt, d_tlm);
+        double rhs = 0.0;
+        for (int k = 0; k < nz; ++k) rhs += h_aT(m, k) * dT[k] + h_aq(m, k) * dqv[k] + h_aP(m, k) * dP[k];
+        max_dev_err = std::max(max_dev_err, std::abs(h_al(m) - a_host));
+        max_dev_err = std::max(max_dev_err, std::abs(rhs - d_tlm) / std::max(1.0e-15, std::abs(d_tlm)));
+    }
+    check_cond(max_dev_err < 1.0e-12,
+               "GPS-RO Kokkos streaming GPU kernel parity & exact adjoint",
+               "max_err=" + sci_str(max_dev_err));
+
+    // 1E. Super-refraction duct (dx/dr <= 0) & exact-node (a_target == x_k) safety check
+    TestColumn col_duct = col_moist;
+    col_duct.qv[3] = 0.032;  // Sharp boundary-layer moisture duct
+    col_duct.qv[4] = 0.001;
+    col_duct.T[4] += 10.0;
+    const double N_node = RO::eval_refractivity(col_duct.T[4], col_duct.qv[4], col_duct.P_pa[4]);
+    const double a_exact_node = RO::eval_impact_param(N_node, col_duct.z_m[4]);
+    std::vector<double> aT_d(nz, 0.0), aqv_d(nz, 0.0), aP_d(nz, 0.0);
+    const double alpha_duct = RO::eval_bending_angle_adj(
+        nz, col_duct.T.data(), col_duct.qv.data(), col_duct.P_pa.data(), col_duct.z_m.data(),
+        a_exact_node, 1.0, aT_d.data(), aqv_d.data(), aP_d.data());
+    bool duct_finite = std::isfinite(alpha_duct) && alpha_duct > 0.0;
+    for (int k = 0; k < nz; ++k) {
+        if (!std::isfinite(aT_d[k]) || !std::isfinite(aqv_d[k]) || !std::isfinite(aP_d[k])) {
+            duct_finite = false;
+        }
+    }
+    check_cond(duct_finite,
+               "GPS-RO super-refraction duct & exact-node (a==x_k) NaN/Inf safety",
+               "alpha_duct=" + fix_str(alpha_duct, 5) + " rad");
+}
+
+// =============================================================================
+// Test 2: Polar-Orbiter All-Sky Microwave Sounder Operator (ATMS/MHS/GMI)
+// =============================================================================
+void test_microwave_sounder() {
+    std::cout << "\n=== [2] Polar-Orbiter All-Sky Microwave Sounder Operator ===\n";
+    using MW = echo::sat::MicrowaveSounderOp;
+
+    const TestColumn col_clr   = make_midlat_column(60, false, false, true);
+    const TestColumn col_liq   = make_midlat_column(60, true,  false, true);
+    const TestColumn col_conv  = make_midlat_column(60, true,  true,  true);
+    const int nz = col_clr.nz;
+
+    // 2A. Ocean vs Land emissivity & brightness temperature realism
+    const double zen = 32.0;
+    const double w10_calm = 4.0;
+    const double w10_gale = 22.0;
+
+    const double em_oc_31_calm = MW::eval_surface_emissivity(1, 290.0, zen, w10_calm, 0.0);
+    const double em_oc_31_gale = MW::eval_surface_emissivity(1, 290.0, zen, w10_gale, 0.0);
+    const double em_ld_31      = MW::eval_surface_emissivity(1, 290.0, zen, w10_calm, 1.0);
+    check_cond(em_oc_31_calm > 0.35 && em_oc_31_calm < 0.65 &&
+               em_oc_31_gale > em_oc_31_calm + 0.03 &&
+               em_ld_31 > 0.90 && em_ld_31 < 0.98,
+               "MW surface emissivity: ocean Fresnel/FASTEM-lite wind boost vs warm land",
+               "oc(4m/s)=" + fix_str(em_oc_31_calm, 3) + ", oc(22m/s)=" + fix_str(em_oc_31_gale, 3) +
+               ", land=" + fix_str(em_ld_31, 3));
+
+    double tb_oc_clr[MW::kNumChannels], tb_ld_clr[MW::kNumChannels];
+    double tb_oc_liq[MW::kNumChannels], tb_oc_conv[MW::kNumChannels], tb_ld_conv[MW::kNumChannels];
+    for (int ch = 0; ch < MW::kNumChannels; ++ch) {
+        tb_oc_clr[ch]  = MW::eval_column_tb(ch, nz, col_clr.T.data(), col_clr.qv.data(),
+                                            col_clr.qc.data(), col_clr.qi.data(),
+                                            col_clr.pf.data(), col_clr.air_m.data(),
+                                            col_clr.T_skin, zen, w10_calm, 0.0);
+        tb_ld_clr[ch]  = MW::eval_column_tb(ch, nz, col_clr.T.data(), col_clr.qv.data(),
+                                            col_clr.qc.data(), col_clr.qi.data(),
+                                            col_clr.pf.data(), col_clr.air_m.data(),
+                                            col_clr.T_skin, zen, w10_calm, 1.0);
+        tb_oc_liq[ch]  = MW::eval_column_tb(ch, nz, col_liq.T.data(), col_liq.qv.data(),
+                                            col_liq.qc.data(), col_liq.qi.data(),
+                                            col_liq.pf.data(), col_liq.air_m.data(),
+                                            col_liq.T_skin, zen, w10_calm, 0.0);
+        tb_oc_conv[ch] = MW::eval_column_tb(ch, nz, col_conv.T.data(), col_conv.qv.data(),
+                                            col_conv.qc.data(), col_conv.qi.data(),
+                                            col_conv.pf.data(), col_conv.air_m.data(),
+                                            col_conv.T_skin, zen, w10_calm, 0.0);
+        tb_ld_conv[ch] = MW::eval_column_tb(ch, nz, col_conv.T.data(), col_conv.qv.data(),
+                                            col_conv.qc.data(), col_conv.qi.data(),
+                                            col_conv.pf.data(), col_conv.air_m.data(),
+                                            col_conv.T_skin, zen, w10_calm, 1.0);
+    }
+
+    // Window ocean vs land contrast (>50 K at 23.8 & 31.4 GHz), opaque sounding channels surface-insensitive (<5 K)
+    check_cond(tb_oc_clr[1] > 140.0 && tb_oc_clr[1] < 200.0 &&
+               tb_ld_clr[1] > 260.0 && tb_ld_clr[1] < 290.0 &&
+               (tb_ld_clr[0] - tb_oc_clr[0]) > 50.0 &&
+               (tb_ld_clr[1] - tb_oc_clr[1]) > 70.0 &&
+               std::abs(tb_ld_clr[3] - tb_oc_clr[3]) < 5.0 &&
+               std::abs(tb_ld_clr[5] - tb_oc_clr[5]) < 2.0,
+               "MW ocean vs land Tb contrast (window cold ocean vs opaque 53.6/183 GHz)",
+               "31GHz oc/ld=" + fix_str(tb_oc_clr[1], 1) + "/" + fix_str(tb_ld_clr[1], 1) +
+               " K, 53.6GHz=" + fix_str(tb_oc_clr[3], 1) + "/" + fix_str(tb_ld_clr[3], 1) +
+               " K, 183GHz=" + fix_str(tb_oc_clr[5], 1) + "/" + fix_str(tb_ld_clr[5], 1) + " K");
+
+    // Clear vs Cloudy sensitivity: CLW warms over ocean at 31.4 GHz; ice scatters & cools 89 & 183 GHz
+    const double d_clw_31   = tb_oc_liq[1] - tb_oc_clr[1];
+    const double d_ice_89   = tb_ld_conv[4] - tb_ld_clr[4];
+    const double d_ice_183  = tb_ld_conv[5] - tb_ld_clr[5];
+    check_cond(d_clw_31 > 8.0 && d_ice_89 < -15.0 && d_ice_183 < -20.0,
+               "MW all-sky sensitivity: CLW warms 31.4 GHz ocean; ice scattering cools 89/183 GHz",
+               "dTb_CLW(31)=" + fix_str(d_clw_31, 1) + " K, dTb_ice(89)=" + fix_str(d_ice_89, 1) +
+               " K, dTb_ice(183)=" + fix_str(d_ice_183, 1) + " K");
+
+    // Geer-Bauer (2011) symmetric observation error check
+    const double gb_clr = MW::geer_bauer_obs_error(4, tb_ld_clr[4], tb_ld_clr[4], tb_ld_clr[4]);
+    const double gb_sym1 = MW::geer_bauer_obs_error(4, tb_ld_conv[4], tb_ld_clr[4], tb_ld_clr[4]);
+    const double gb_sym2 = MW::geer_bauer_obs_error(4, tb_ld_clr[4], tb_ld_conv[4], tb_ld_clr[4]);
+    const double gb_full = MW::geer_bauer_obs_error(4, tb_ld_conv[4], tb_ld_conv[4], tb_ld_clr[4]);
+    check_cond(std::abs(gb_clr - 2.0) < 1e-12 &&
+               std::abs(gb_sym1 - gb_sym2) < 1e-12 &&
+               gb_full > gb_sym1 && gb_sym1 > gb_clr,
+               "MW Geer-Bauer (2011) symmetric all-sky observation error model",
+               "sig(clr/half/full)=" + fix_str(gb_clr, 2) + "/" + fix_str(gb_sym1, 2) + "/" + fix_str(gb_full, 2) + " K");
+
+    // 2B. Exact FD-TLM (< 1e-7) & Exact Discrete Adjoint (< 1e-12) across ALL 6 channels (ocean + land, cloudy)
+    std::vector<double> dT(nz), dqv(nz), dqc(nz), dqi(nz);
+    for (int k = 0; k < nz; ++k) {
+        dT[k]  = 0.85 * std::sin(0.31 * (k + 1));
+        dqv[k] = 1.5e-4 * std::exp(-col_conv.z_m[k] / 3500.0) * std::cos(0.47 * (k + 1));
+        dqc[k] = (col_conv.qc[k] > 0.0) ? (2.0e-5 * std::sin(0.63 * (k + 1))) : 0.0;
+        dqi[k] = (col_conv.qi[k] > 0.0) ? (3.0e-5 * std::cos(0.79 * (k + 1))) : 0.0;
+    }
+    const double dTs = 0.90;
+    const double eps = 1.0e-4;
+
+    double max_fd_err = 0.0;
+    double max_adj_err = 0.0;
+    for (double lmask : {0.0, 1.0}) {
+        for (int ch = 0; ch < MW::kNumChannels; ++ch) {
+            MW::ColumnJacobian jac{};
+            const double tb0 = MW::eval_column_tb_and_jacobian(
+                ch, nz, col_conv.T.data(), col_conv.qv.data(), col_conv.qc.data(), col_conv.qi.data(),
+                col_conv.pf.data(), col_conv.air_m.data(), col_conv.T_skin, zen, 10.5, lmask, jac);
+            const double tlm = MW::eval_column_tlm(nz, jac, dT.data(), dqv.data(), dqc.data(), dqi.data(), dTs);
+
+            std::vector<double> Tp(nz), Tm(nz), qvp(nz), qvm(nz), qcp(nz), qcm(nz), qip(nz), qim(nz);
+            for (int k = 0; k < nz; ++k) {
+                Tp[k]  = col_conv.T[k]  + eps * dT[k];  Tm[k]  = col_conv.T[k]  - eps * dT[k];
+                qvp[k] = col_conv.qv[k] + eps * dqv[k]; qvm[k] = col_conv.qv[k] - eps * dqv[k];
+                qcp[k] = col_conv.qc[k] + eps * dqc[k]; qcm[k] = col_conv.qc[k] - eps * dqc[k];
+                qip[k] = col_conv.qi[k] + eps * dqi[k]; qim[k] = col_conv.qi[k] - eps * dqi[k];
+            }
+            const double tbp = MW::eval_column_tb(
+                ch, nz, Tp.data(), qvp.data(), qcp.data(), qip.data(),
+                col_conv.pf.data(), col_conv.air_m.data(), col_conv.T_skin + eps * dTs, zen, 10.5, lmask);
+            const double tbm = MW::eval_column_tb(
+                ch, nz, Tm.data(), qvm.data(), qcm.data(), qim.data(),
+                col_conv.pf.data(), col_conv.air_m.data(), col_conv.T_skin - eps * dTs, zen, 10.5, lmask);
+            const double fd = (tbp - tbm) / (2.0 * eps);
+            const double fd_err = std::abs(fd - tlm) / std::max(1.0e-12, std::abs(tlm));
+            max_fd_err = std::max(max_fd_err, fd_err);
+
+            // Exact discrete adjoint inner product
+            std::vector<double> aT(nz, 0.0), aqv(nz, 0.0), aqc(nz, 0.0), aqi(nz, 0.0);
+            double aTs = 0.0;
+            const double y_adj = 1.41 - 0.19 * ch + 0.25 * lmask;
+            MW::eval_column_adj(nz, jac, y_adj, aT.data(), aqv.data(), aqc.data(), aqi.data(), aTs);
+            const double lhs = tlm * y_adj;
+            double rhs = aTs * dTs;
+            for (int k = 0; k < nz; ++k) {
+                rhs += aT[k] * dT[k] + aqv[k] * dqv[k] + aqc[k] * dqc[k] + aqi[k] * dqi[k];
+            }
+            const double adj_err = std::abs(lhs - rhs) / std::max(1.0e-12, std::abs(lhs));
+            max_adj_err = std::max(max_adj_err, adj_err);
+
+            // Forward parity check between stream and jacobian_stream
+            const double tb_fwd = MW::eval_column_tb(
+                ch, nz, col_conv.T.data(), col_conv.qv.data(), col_conv.qc.data(), col_conv.qi.data(),
+                col_conv.pf.data(), col_conv.air_m.data(), col_conv.T_skin, zen, 10.5, lmask);
+            if (std::abs(tb0 - tb_fwd) > 1e-13) max_adj_err = 1.0;
+        }
+    }
+
+    check_cond(max_fd_err < 1.0e-7,
+               "MW all-6-channel exact FD-TLM check (< 1e-7, ocean+land cloudy)",
+               "max_rel_err=" + sci_str(max_fd_err));
+    check_cond(max_adj_err < 1.0e-12,
+               "MW all-6-channel exact discrete adjoint dot-product (< 1e-12)",
+               "max_rel_err=" + sci_str(max_adj_err));
+
+    // 2C. Kokkos GPU-native streaming kernel test (0 stack arrays; 2D scratch views)
+    const int nch = MW::kNumChannels;
+    echo::View1D<double> d_T("mw.T", nz), d_qv("mw.qv", nz), d_qc("mw.qc", nz),
+                         d_qi("mw.qi", nz), d_pf("mw.pf", nz), d_am("mw.am", nz);
+    echo::View2D<double> d_dn("mw.dn", nch, nz), d_up("mw.up", nch, nz);
+    echo::View2D<double> d_jT("mw.jT", nch, nz), d_jqv("mw.jqv", nch, nz),
+                         d_jqc("mw.jqc", nch, nz), d_jqi("mw.jqi", nch, nz);
+    echo::View1D<double> d_jTs("mw.jTs", nch), d_tb("mw.tb", nch);
+    {
+        auto hT = Kokkos::create_mirror_view(d_T); auto hqv = Kokkos::create_mirror_view(d_qv);
+        auto hqc = Kokkos::create_mirror_view(d_qc); auto hqi = Kokkos::create_mirror_view(d_qi);
+        auto hpf = Kokkos::create_mirror_view(d_pf); auto ham = Kokkos::create_mirror_view(d_am);
+        for (int k = 0; k < nz; ++k) {
+            hT(k) = col_conv.T[k]; hqv(k) = col_conv.qv[k]; hqc(k) = col_conv.qc[k];
+            hqi(k) = col_conv.qi[k]; hpf(k) = col_conv.pf[k]; ham(k) = col_conv.air_m[k];
+        }
+        Kokkos::deep_copy(d_T, hT); Kokkos::deep_copy(d_qv, hqv); Kokkos::deep_copy(d_qc, hqc);
+        Kokkos::deep_copy(d_qi, hqi); Kokkos::deep_copy(d_pf, hpf); Kokkos::deep_copy(d_am, ham);
+    }
+    Kokkos::deep_copy(d_jT, 0.0); Kokkos::deep_copy(d_jqv, 0.0);
+    Kokkos::deep_copy(d_jqc, 0.0); Kokkos::deep_copy(d_jqi, 0.0);
+    const double tskin_val = col_conv.T_skin;
+
+    Kokkos::parallel_for("test_mw_stream", Kokkos::RangePolicy<echo::ExecSpace>(0, nch),
+        KOKKOS_LAMBDA(const int ch) {
+            struct DevFetch {
+                echo::View1D<double> T, qv, qc, qi, pf, am;
+                ECHO_INLINE void operator()(int k, double& Tk, double& qvk, double& qck,
+                                            double& qik, double& pfk, double& amk) const {
+                    Tk = T(k); qvk = qv(k); qck = qc(k); qik = qi(k); pfk = pf(k); amk = am(k);
+                }
+            };
+            struct DevBuf {
+                int row;
+                echo::View2D<double> dn, up;
+                ECHO_INLINE void set_dn(int k, double v) const { dn(row, k) = v; }
+                ECHO_INLINE void set_up(int k, double v) const { up(row, k) = v; }
+                ECHO_INLINE double get_dn(int k) const { return dn(row, k); }
+                ECHO_INLINE double get_up(int k) const { return up(row, k); }
+            };
+            struct DevJac {
+                int row;
+                echo::View2D<double> jT, jqv, jqc, jqi;
+                ECHO_INLINE void add(int k, double t, double qv, double qc, double qi) const {
+                    jT(row, k) += t; jqv(row, k) += qv; jqc(row, k) += qc; jqi(row, k) += qi;
+                }
+            };
+            double dts_loc = 0.0;
+            d_tb(ch) = MW::eval_column_tb_and_jacobian_stream(
+                ch, nz, DevFetch{d_T, d_qv, d_qc, d_qi, d_pf, d_am},
+                tskin_val, zen, 10.5, 0.0,
+                DevBuf{ch, d_dn, d_up}, DevJac{ch, d_jT, d_jqv, d_jqc, d_jqi}, dts_loc);
+            d_jTs(ch) = dts_loc;
+        });
+    Kokkos::fence();
+
+    auto h_tb  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_tb);
+    auto h_jT  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_jT);
+    auto h_jqv = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_jqv);
+    auto h_jqc = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_jqc);
+    auto h_jqi = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_jqi);
+    auto h_jTs = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_jTs);
+
+    double max_dev_err = 0.0;
+    for (int ch = 0; ch < nch; ++ch) {
+        MW::ColumnJacobian jac{};
+        const double tb_h = MW::eval_column_tb_and_jacobian(
+            ch, nz, col_conv.T.data(), col_conv.qv.data(), col_conv.qc.data(), col_conv.qi.data(),
+            col_conv.pf.data(), col_conv.air_m.data(), col_conv.T_skin, zen, 10.5, 0.0, jac);
+        max_dev_err = std::max(max_dev_err, std::abs(h_tb(ch) - tb_h));
+        max_dev_err = std::max(max_dev_err, std::abs(h_jTs(ch) - jac.dT_skin));
+        for (int k = 0; k < nz; ++k) {
+            max_dev_err = std::max(max_dev_err, std::abs(h_jT(ch, k) - jac.dT[k]));
+            max_dev_err = std::max(max_dev_err, std::abs(h_jqv(ch, k) - jac.dqv[k]));
+            max_dev_err = std::max(max_dev_err, std::abs(h_jqc(ch, k) - jac.dqc[k]));
+            max_dev_err = std::max(max_dev_err, std::abs(h_jqi(ch, k) - jac.dqi[k]));
+        }
+    }
+    check_cond(max_dev_err < 1.0e-12,
+               "MW Kokkos streaming GPU kernel parity & exact Jacobian",
+               "max_err=" + sci_str(max_dev_err));
+}
+
+// =============================================================================
+// Test 3: All-Sky Cloudy GOES ABI Upgrade (4-field + 5-field with qr & scattering)
+// =============================================================================
+void test_allsky_abi() {
+    std::cout << "\n=== [3] All-Sky Cloudy GOES ABI Upgrade ===\n";
+
+    const TestColumn col_clr  = make_midlat_column(60, false, false, true);
+    const TestColumn col_part = make_midlat_column(60, false, false, true);
+    TestColumn col_thin = col_part;
+    for (int k = 10; k <= 16; ++k) col_thin.qc[k] = 1.5e-5;  // Thin partial cloud
+    const TestColumn col_cld  = make_midlat_column(60, true,  true,  true);
+    const int nz = col_clr.nz;
+    const double em_sfc = 0.98;
+    const double zen = 28.0;
+
+    // 3A. Physical realism: clear-sky band ordering + smooth partial/full cloudy cooling + rain sensitivity
+    double bt_clr[4], bt_thin[4], bt_cld[4], bt_cld_norain[4];
+    for (int ch = 0; ch < echo::abi::kNumChannels; ++ch) {
+        bt_clr[ch] = echo::abi::eval_column_bt_allsky(
+            ch, nz, col_clr.T.data(), col_clr.qv.data(), col_clr.qc.data(), col_clr.qi.data(),
+            col_clr.qr.data(), col_clr.pf.data(), col_clr.air_m.data(), col_clr.T_skin, em_sfc, zen);
+        bt_thin[ch] = echo::abi::eval_column_bt_allsky(
+            ch, nz, col_thin.T.data(), col_thin.qv.data(), col_thin.qc.data(), col_thin.qi.data(),
+            col_thin.qr.data(), col_thin.pf.data(), col_thin.air_m.data(), col_thin.T_skin, em_sfc, zen);
+        bt_cld[ch] = echo::abi::eval_column_bt_allsky(
+            ch, nz, col_cld.T.data(), col_cld.qv.data(), col_cld.qc.data(), col_cld.qi.data(),
+            col_cld.qr.data(), col_cld.pf.data(), col_cld.air_m.data(), col_cld.T_skin, em_sfc, zen);
+        bt_cld_norain[ch] = echo::abi::eval_column_bt(
+            ch, nz, col_cld.T.data(), col_cld.qv.data(), col_cld.qc.data(), col_cld.qi.data(),
+            col_cld.pf.data(), col_cld.air_m.data(), col_cld.T_skin, em_sfc, zen);
+    }
+
+    check_cond(bt_clr[0] < bt_clr[1] && bt_clr[1] < bt_clr[2] && bt_clr[2] < bt_clr[3] &&
+               bt_clr[3] > 280.0 && bt_clr[3] < 292.0,
+               "ABI clear-sky channel ordering (B8 < B9 < B10 < B13 ~287 K)",
+               "B8=" + fix_str(bt_clr[0], 1) + ", B9=" + fix_str(bt_clr[1], 1) +
+               ", B10=" + fix_str(bt_clr[2], 1) + ", B13=" + fix_str(bt_clr[3], 1) + " K");
+
+    check_cond(bt_thin[3] < bt_clr[3] - 1.0 && bt_cld[3] < bt_thin[3] - 25.0 &&
+               bt_cld[0] < bt_clr[0] - 5.0,
+               "ABI smooth partial-to-full cloud cooling across WV & IR10.3 window",
+               "B13 clr/thin/deep=" + fix_str(bt_clr[3], 1) + "/" + fix_str(bt_thin[3], 1) +
+               "/" + fix_str(bt_cld[3], 1) + " K");
+
+    // Verify rain hydrometeor (qr) sensitivity when clouds above are absent (warm rain shower)
+    TestColumn col_rain = col_clr;
+    for (int k = 4; k <= 12; ++k) col_rain.qr[k] = 4.0e-4;
+    const double bt_rain_13 = echo::abi::eval_column_bt_allsky(
+        3, nz, col_rain.T.data(), col_rain.qv.data(), col_rain.qc.data(), col_rain.qi.data(),
+        col_rain.qr.data(), col_rain.pf.data(), col_rain.air_m.data(), col_rain.T_skin, em_sfc, zen);
+    check_cond(bt_rain_13 < bt_clr[3] - 2.0,
+               "ABI all-sky rain hydrometeor (qr) extinction sensitivity",
+               "B13 clr=" + fix_str(bt_clr[3], 2) + " K, rain=" + fix_str(bt_rain_13, 2) + " K");
+    (void)bt_cld_norain;
+
+    // Verify cloud-top ice scattering depresses thick cirrus BT below cloud-top blackbody T
+    TestColumn col_cirrus = col_clr;
+    double min_ice_T = 300.0;
+    for (int k = 0; k < nz; ++k) {
+        if (col_cirrus.z_m[k] >= 8000.0 && col_cirrus.z_m[k] <= 10500.0) {
+            col_cirrus.qi[k] = 1.5e-3;
+            min_ice_T = std::min(min_ice_T, col_cirrus.T[k]);
+        }
+    }
+    const double bt_cirrus_13 = echo::abi::eval_column_bt_allsky(
+        3, nz, col_cirrus.T.data(), col_cirrus.qv.data(), col_cirrus.qc.data(), col_cirrus.qi.data(),
+        col_cirrus.qr.data(), col_cirrus.pf.data(), col_cirrus.air_m.data(), col_cirrus.T_skin, em_sfc, zen);
+    check_cond(bt_cirrus_13 < min_ice_T - 1.5 && bt_cirrus_13 > min_ice_T - 12.0,
+               "ABI cloud-top ice scattering emissivity depression below cloud-top T",
+               "T_top=" + fix_str(min_ice_T, 1) + " K, BT13=" + fix_str(bt_cirrus_13, 1) + " K");
+
+    // 3B. Exact FD-TLM (< 1e-8) & Exact Discrete Adjoint (< 1e-12) for BOTH 4-field & 5-field all-sky APIs
+    // Use moderate mixed-phase cloud + rain so all 5 hydrometeor/state derivatives are active
+    TestColumn col_mix = col_clr;
+    for (int k = 0; k < nz; ++k) {
+        const double z = col_mix.z_m[k];
+        if (z >= 1500.0 && z <= 4000.0) col_mix.qc[k] = 6.0e-5;
+        if (z >= 500.0 && z <= 3500.0)  col_mix.qr[k] = 1.2e-4;
+        if (z >= 6000.0 && z <= 9500.0) col_mix.qi[k] = 7.0e-5;
+    }
+
+    std::vector<double> dT(nz), dqv(nz), dqc(nz), dqi(nz), dqr(nz);
+    for (int k = 0; k < nz; ++k) {
+        dT[k]  = 0.70 * std::sin(0.41 * (k + 1));
+        dqv[k] = 1.2e-4 * std::exp(-col_mix.z_m[k] / 3500.0) * std::cos(0.53 * (k + 1));
+        dqc[k] = (col_mix.qc[k] > 0.0) ? (8.0e-6 * std::sin(0.67 * (k + 1))) : 0.0;
+        dqi[k] = (col_mix.qi[k] > 0.0) ? (9.0e-6 * std::cos(0.73 * (k + 1))) : 0.0;
+        dqr[k] = (col_mix.qr[k] > 0.0) ? (1.5e-5 * std::sin(0.83 * (k + 1))) : 0.0;
+    }
+    const double dTs = 0.80;
+    const double eps = 1.0e-4;
+
+    double max_fd_err_4 = 0.0, max_adj_err_4 = 0.0;
+    double max_fd_err_5 = 0.0, max_adj_err_5 = 0.0;
+
+    for (int ch = 0; ch < echo::abi::kNumChannels; ++ch) {
+        // 4-field backward-compatible API
+        echo::abi::ColumnJacobian jac4{};
+        echo::abi::eval_column_bt_and_jacobian(
+            ch, nz, col_mix.T.data(), col_mix.qv.data(), col_mix.qc.data(), col_mix.qi.data(),
+            col_mix.pf.data(), col_mix.air_m.data(), col_mix.T_skin, em_sfc, zen, jac4);
+        const double tlm4 = echo::abi::eval_column_tlm(
+            nz, jac4, dT.data(), dqv.data(), dqc.data(), dqi.data(), dTs);
+
+        std::vector<double> Tp(nz), Tm(nz), qvp(nz), qvm(nz), qcp(nz), qcm(nz), qip(nz), qim(nz), qrp(nz), qrm(nz);
+        for (int k = 0; k < nz; ++k) {
+            Tp[k]  = col_mix.T[k]  + eps * dT[k];  Tm[k]  = col_mix.T[k]  - eps * dT[k];
+            qvp[k] = col_mix.qv[k] + eps * dqv[k]; qvm[k] = col_mix.qv[k] - eps * dqv[k];
+            qcp[k] = col_mix.qc[k] + eps * dqc[k]; qcm[k] = col_mix.qc[k] - eps * dqc[k];
+            qip[k] = col_mix.qi[k] + eps * dqi[k]; qim[k] = col_mix.qi[k] - eps * dqi[k];
+            qrp[k] = col_mix.qr[k] + eps * dqr[k]; qrm[k] = col_mix.qr[k] - eps * dqr[k];
+        }
+        const double btp4 = echo::abi::eval_column_bt(
+            ch, nz, Tp.data(), qvp.data(), qcp.data(), qip.data(),
+            col_mix.pf.data(), col_mix.air_m.data(), col_mix.T_skin + eps * dTs, em_sfc, zen);
+        const double btm4 = echo::abi::eval_column_bt(
+            ch, nz, Tm.data(), qvm.data(), qcm.data(), qim.data(),
+            col_mix.pf.data(), col_mix.air_m.data(), col_mix.T_skin - eps * dTs, em_sfc, zen);
+        const double fd4 = (btp4 - btm4) / (2.0 * eps);
+        max_fd_err_4 = std::max(max_fd_err_4, std::abs(fd4 - tlm4) / std::max(1.0e-12, std::abs(tlm4)));
+
+        std::vector<double> aT(nz, 0.0), aqv(nz, 0.0), aqc(nz, 0.0), aqi(nz, 0.0);
+        double aTs = 0.0;
+        const double y_a = 1.29 - 0.17 * ch;
+        echo::abi::eval_column_adj(nz, jac4, y_a, aT.data(), aqv.data(), aqc.data(), aqi.data(), aTs);
+        const double lhs4 = tlm4 * y_a;
+        double rhs4 = aTs * dTs;
+        for (int k = 0; k < nz; ++k) {
+            rhs4 += aT[k] * dT[k] + aqv[k] * dqv[k] + aqc[k] * dqc[k] + aqi[k] * dqi[k];
+        }
+        max_adj_err_4 = std::max(max_adj_err_4, std::abs(lhs4 - rhs4) / std::max(1.0e-12, std::abs(lhs4)));
+
+        // 5-field all-sky API (including qr!)
+        echo::abi::AllSkyColumnJacobian jac5{};
+        echo::abi::eval_column_bt_and_jacobian_allsky(
+            ch, nz, col_mix.T.data(), col_mix.qv.data(), col_mix.qc.data(), col_mix.qi.data(),
+            col_mix.qr.data(), col_mix.pf.data(), col_mix.air_m.data(), col_mix.T_skin, em_sfc, zen, jac5);
+        const double tlm5 = echo::abi::eval_column_tlm_allsky(
+            nz, jac5, dT.data(), dqv.data(), dqc.data(), dqi.data(), dqr.data(), dTs);
+
+        const double btp5 = echo::abi::eval_column_bt_allsky(
+            ch, nz, Tp.data(), qvp.data(), qcp.data(), qip.data(), qrp.data(),
+            col_mix.pf.data(), col_mix.air_m.data(), col_mix.T_skin + eps * dTs, em_sfc, zen);
+        const double btm5 = echo::abi::eval_column_bt_allsky(
+            ch, nz, Tm.data(), qvm.data(), qcm.data(), qim.data(), qrm.data(),
+            col_mix.pf.data(), col_mix.air_m.data(), col_mix.T_skin - eps * dTs, em_sfc, zen);
+        const double fd5 = (btp5 - btm5) / (2.0 * eps);
+        max_fd_err_5 = std::max(max_fd_err_5, std::abs(fd5 - tlm5) / std::max(1.0e-12, std::abs(tlm5)));
+
+        std::fill(aT.begin(), aT.end(), 0.0);
+        std::fill(aqv.begin(), aqv.end(), 0.0);
+        std::fill(aqc.begin(), aqc.end(), 0.0);
+        std::fill(aqi.begin(), aqi.end(), 0.0);
+        std::vector<double> aqr(nz, 0.0);
+        aTs = 0.0;
+        echo::abi::eval_column_adj_allsky(
+            nz, jac5, y_a, aT.data(), aqv.data(), aqc.data(), aqi.data(), aqr.data(), aTs);
+        const double lhs5 = tlm5 * y_a;
+        double rhs5 = aTs * dTs;
+        for (int k = 0; k < nz; ++k) {
+            rhs5 += aT[k] * dT[k] + aqv[k] * dqv[k] + aqc[k] * dqc[k] +
+                    aqi[k] * dqi[k] + aqr[k] * dqr[k];
+        }
+        max_adj_err_5 = std::max(max_adj_err_5, std::abs(lhs5 - rhs5) / std::max(1.0e-12, std::abs(lhs5)));
+    }
+
+    check_cond(max_fd_err_4 < 1.0e-8 && max_fd_err_5 < 1.0e-8,
+               "ABI all-4-channel exact FD-TLM check (< 1e-8, 4-field & 5-field all-sky)",
+               "err4=" + sci_str(max_fd_err_4) + ", err5=" + sci_str(max_fd_err_5));
+    check_cond(max_adj_err_4 < 1.0e-12 && max_adj_err_5 < 1.0e-12,
+               "ABI all-4-channel exact discrete adjoint dot-product (< 1e-12)",
+               "err4=" + sci_str(max_adj_err_4) + ", err5=" + sci_str(max_adj_err_5));
+
+    // Geer-Bauer ABI obs error helper check
+    const double gb_abi_clr = echo::abi::geer_bauer_abi_obs_error(0.8, 285.0, 285.0, 285.0);
+    const double gb_abi_cld = echo::abi::geer_bauer_abi_obs_error(0.8, 235.0, 255.0, 285.0);
+    check_cond(std::abs(gb_abi_clr - 0.8) < 1e-12 && gb_abi_cld > 30.0,
+               "ABI Geer-Bauer symmetric obs error helper",
+               "clr=" + fix_str(gb_abi_clr, 2) + " K, cld=" + fix_str(gb_abi_cld, 2) + " K");
+
+    // 3C. Kokkos GPU-native 5-field all-sky streaming kernel + StorageReal (BF16-safe) cast test
+    const int nch = echo::abi::kNumChannels;
+    echo::View1D<double> d_T("abi.T", nz), d_qv("abi.qv", nz), d_pf("abi.pf", nz), d_am("abi.am", nz);
+    echo::View1D<echo::StorageReal> d_qc("abi.qc", nz), d_qi("abi.qi", nz), d_qr("abi.qr", nz);
+    echo::View2D<double> d_dn("abi.dn", nch, nz), d_up("abi.up", nch, nz);
+    echo::View2D<double> d_jT("abi.jT", nch, nz), d_jqv("abi.jqv", nch, nz),
+                         d_jqc("abi.jqc", nch, nz), d_jqi("abi.jqi", nch, nz), d_jqr("abi.jqr", nch, nz);
+    echo::View1D<double> d_jTs("abi.jTs", nch), d_bt("abi.bt", nch);
+    std::vector<double> qc_sr(nz), qi_sr(nz), qr_sr(nz);
+    {
+        auto hT = Kokkos::create_mirror_view(d_T); auto hqv = Kokkos::create_mirror_view(d_qv);
+        auto hqc = Kokkos::create_mirror_view(d_qc); auto hqi = Kokkos::create_mirror_view(d_qi);
+        auto hqr = Kokkos::create_mirror_view(d_qr);
+        auto hpf = Kokkos::create_mirror_view(d_pf); auto ham = Kokkos::create_mirror_view(d_am);
+        for (int k = 0; k < nz; ++k) {
+            hT(k) = col_mix.T[k]; hqv(k) = col_mix.qv[k];
+            hqc(k) = static_cast<echo::StorageReal>(col_mix.qc[k]);
+            hqi(k) = static_cast<echo::StorageReal>(col_mix.qi[k]);
+            hqr(k) = static_cast<echo::StorageReal>(col_mix.qr[k]);
+            qc_sr[k] = static_cast<double>(static_cast<float>(hqc(k)));
+            qi_sr[k] = static_cast<double>(static_cast<float>(hqi(k)));
+            qr_sr[k] = static_cast<double>(static_cast<float>(hqr(k)));
+            hpf(k) = col_mix.pf[k]; ham(k) = col_mix.air_m[k];
+        }
+        Kokkos::deep_copy(d_T, hT); Kokkos::deep_copy(d_qv, hqv);
+        Kokkos::deep_copy(d_qc, hqc); Kokkos::deep_copy(d_qi, hqi); Kokkos::deep_copy(d_qr, hqr);
+        Kokkos::deep_copy(d_pf, hpf); Kokkos::deep_copy(d_am, ham);
+    }
+    Kokkos::deep_copy(d_jT, 0.0); Kokkos::deep_copy(d_jqv, 0.0);
+    Kokkos::deep_copy(d_jqc, 0.0); Kokkos::deep_copy(d_jqi, 0.0); Kokkos::deep_copy(d_jqr, 0.0);
+    const double ts_val = col_mix.T_skin;
+
+    Kokkos::parallel_for("test_abi_allsky_stream", Kokkos::RangePolicy<echo::ExecSpace>(0, nch),
+        KOKKOS_LAMBDA(const int ch) {
+            struct DevFetch {
+                echo::View1D<double> T, qv, pf, am;
+                echo::View1D<echo::StorageReal> qc, qi, qr;
+                ECHO_INLINE void operator()(int k, double& Tk, double& qvk, double& qck,
+                                            double& qik, double& qrk, double& pfk, double& amk) const {
+                    Tk  = T(k);
+                    qvk = qv(k);
+                    qck = static_cast<double>(static_cast<float>(qc(k)));
+                    qik = static_cast<double>(static_cast<float>(qi(k)));
+                    qrk = static_cast<double>(static_cast<float>(qr(k)));
+                    pfk = pf(k);
+                    amk = am(k);
+                }
+            };
+            struct DevBuf {
+                int row;
+                echo::View2D<double> dn, up;
+                ECHO_INLINE void set_dn(int k, double v) const { dn(row, k) = v; }
+                ECHO_INLINE void set_up(int k, double v) const { up(row, k) = v; }
+                ECHO_INLINE double get_dn(int k) const { return dn(row, k); }
+                ECHO_INLINE double get_up(int k) const { return up(row, k); }
+            };
+            struct DevJac {
+                int row;
+                echo::View2D<double> jT, jqv, jqc, jqi, jqr;
+                ECHO_INLINE void add(int k, double t, double qv, double qc, double qi, double qr) const {
+                    jT(row, k) += t; jqv(row, k) += qv;
+                    jqc(row, k) += qc; jqi(row, k) += qi; jqr(row, k) += qr;
+                }
+            };
+            double dts_loc = 0.0;
+            d_bt(ch) = echo::abi::eval_column_bt_and_jacobian_allsky_stream(
+                ch, nz, DevFetch{d_T, d_qv, d_pf, d_am, d_qc, d_qi, d_qr},
+                ts_val, em_sfc, zen,
+                DevBuf{ch, d_dn, d_up}, DevJac{ch, d_jT, d_jqv, d_jqc, d_jqi, d_jqr}, dts_loc);
+            d_jTs(ch) = dts_loc;
+        });
+    Kokkos::fence();
+
+    auto h_bt  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_bt);
+    auto h_jT  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_jT);
+    auto h_jqv = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_jqv);
+    auto h_jqc = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_jqc);
+    auto h_jqi = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_jqi);
+    auto h_jqr = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_jqr);
+    auto h_jTs = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_jTs);
+
+    double max_dev_err = 0.0;
+    for (int ch = 0; ch < nch; ++ch) {
+        echo::abi::AllSkyColumnJacobian jac_ref{};
+        const double bt_h = echo::abi::eval_column_bt_and_jacobian_allsky(
+            ch, nz, col_mix.T.data(), col_mix.qv.data(), qc_sr.data(), qi_sr.data(), qr_sr.data(),
+            col_mix.pf.data(), col_mix.air_m.data(), col_mix.T_skin, em_sfc, zen, jac_ref);
+        max_dev_err = std::max(max_dev_err, std::abs(h_bt(ch) - bt_h));
+        max_dev_err = std::max(max_dev_err, std::abs(h_jTs(ch) - jac_ref.dT_skin));
+        for (int k = 0; k < nz; ++k) {
+            max_dev_err = std::max(max_dev_err, std::abs(h_jT(ch, k) - jac_ref.dT[k]));
+            max_dev_err = std::max(max_dev_err, std::abs(h_jqv(ch, k) - jac_ref.dqv[k]));
+            max_dev_err = std::max(max_dev_err, std::abs(h_jqc(ch, k) - jac_ref.dqc[k]));
+            max_dev_err = std::max(max_dev_err, std::abs(h_jqi(ch, k) - jac_ref.dqi[k]));
+            max_dev_err = std::max(max_dev_err, std::abs(h_jqr(ch, k) - jac_ref.dqr[k]));
+        }
+    }
+    check_cond(max_dev_err < 1.0e-12,
+               "ABI Kokkos streaming GPU kernel parity & BF16-safe StorageReal adjoint",
+               "max_err=" + sci_str(max_dev_err));
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Kokkos::initialize(argc, argv);
+    {
+        std::cout << "ECHO Wave 5.1 GPU-Native Satellite Sounder Operators Unit Tests\n";
+        test_gps_ro();
+        test_microwave_sounder();
+        test_allsky_abi();
+
+        std::cout << "\n========================================\n"
+                  << "Summary: " << g_pass << " passed, " << g_fail << " failed\n"
+                  << "========================================\n";
+    }
+    Kokkos::finalize();
+    return (g_fail == 0) ? 0 : 1;
+}
