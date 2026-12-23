@@ -1086,6 +1086,265 @@ void test_part6_wet_hail_dielectric_and_varbc() {
     }
 }
 
+// ============================================================================
+// Part 7: v5.2 Cross-Track Seams (Register-Fused P3 out_phase_bits <-> Gale3D
+//         col_flags/qcond_tile_mask_ Bit Mapping & reset_hazard_swaths)
+// ============================================================================
+void test_part7_v52_cross_track_seams() {
+    std::cout << "\n[Part 7] v5.2 Cross-Track Seams (P3 out_phase_bits -> Gale3D & reset_hazard_swaths)...\n";
+
+    // 7A. Direct unit check of step_p3_column out_phase_bits -> Gale3D col_flags bit mapping
+    //     p3_column: 1u=liq/rain, 2u=ice1, 4u=ice2, 8u=smoke
+    //     gale_3d:   ((p3_pb & 7u) << 1) -> 2u=liq/rain, 4u=ice1, 8u=ice2 (bit 1u & smoke cleared)
+    {
+        static constexpr int kMiniNz = 16;
+        struct MiniCol {
+            echo::Real thp_a[kMiniNz]{}, pip_a[kMiniNz]{}, w_a[kMiniNz]{};
+            echo::Real qv_a[kMiniNz]{}, qc_a[kMiniNz]{}, nc_a[kMiniNz]{}, qr_a[kMiniNz]{}, nr_a[kMiniNz]{};
+            echo::Real qi_a[kMiniNz]{}, qir_a[kMiniNz]{}, bir_a[kMiniNz]{}, ni_a[kMiniNz]{};
+            echo::Real qi2_a[kMiniNz]{}, qir2_a[kMiniNz]{}, bir2_a[kMiniNz]{}, ni2_a[kMiniNz]{};
+            echo::Real zi1_a[kMiniNz]{}, zi2_a[kMiniNz]{}, qs_a[kMiniNz]{};
+            echo::Real thb_a[kMiniNz]{}, pib_a[kMiniNz]{}, rho_a[kMiniNz]{}, dz_a[kMiniNz]{};
+            echo::Real pr_r = echo::Real(0.0), pr_i = echo::Real(0.0);
+            echo::SolverReal swd = echo::SolverReal(0.0), sdd = echo::SolverReal(0.0);
+
+            void init_iso(double T_k) {
+                for (int k = 0; k < kMiniNz; ++k) {
+                    thp_a[k] = echo::Real(0.0); pip_a[k] = echo::Real(0.0); w_a[k] = echo::Real(0.0);
+                    qv_a[k]  = echo::Real(1.0e-5);
+                    qc_a[k] = nc_a[k] = qr_a[k] = nr_a[k] = echo::Real(0.0);
+                    qi_a[k] = qir_a[k] = bir_a[k] = ni_a[k] = echo::Real(0.0);
+                    qi2_a[k] = qir2_a[k] = bir2_a[k] = ni2_a[k] = echo::Real(0.0);
+                    zi1_a[k] = zi2_a[k] = qs_a[k] = echo::Real(0.0);
+                    const double z = (k + 0.5) * 400.0;
+                    const double p = 100000.0 * std::exp(-z / 8000.0);
+                    const double pi = std::pow(p / echo::phys::p0, echo::phys::Rd / echo::phys::cp);
+                    pib_a[k] = static_cast<echo::Real>(pi);
+                    thb_a[k] = static_cast<echo::Real>(T_k / pi);
+                    rho_a[k] = static_cast<echo::Real>(p / (echo::phys::Rd * T_k));
+                    dz_a[k]  = echo::Real(400.0);
+                }
+                pr_r = pr_i = echo::Real(0.0);
+                swd = sdd = echo::SolverReal(0.0);
+            }
+
+            echo::Real& thp(int k) { return thp_a[k]; }
+            echo::Real  pip(int k) const { return pip_a[k]; }
+            echo::Real  w_half(int k) const { return w_a[k]; }
+            echo::Real& qv(int k) { return qv_a[k]; }
+            echo::Real& qc(int k) { return qc_a[k]; }
+            echo::Real& nc(int k) { return nc_a[k]; }
+            echo::Real& qr(int k) { return qr_a[k]; }
+            echo::Real& nr(int k) { return nr_a[k]; }
+            echo::Real& qi(int k) { return qi_a[k]; }
+            echo::Real& qir(int k) { return qir_a[k]; }
+            echo::Real& bir(int k) { return bir_a[k]; }
+            echo::Real& ni(int k) { return ni_a[k]; }
+            echo::Real  th_bar(int k) const { return thb_a[k]; }
+            echo::Real  pi_bar(int k) const { return pib_a[k]; }
+            echo::Real  rho_bar(int k) const { return rho_a[k]; }
+            echo::Real  dz_s(int k) const { return dz_a[k]; }
+            echo::Real  land_frac() const { return echo::Real(1.0); }
+            void add_precip_rain(echo::Real d) { pr_r += d; }
+            void add_precip_ice(echo::Real d) { pr_i += d; }
+            echo::Real get_qi2(int k) const { return qi2_a[k]; }
+            echo::Real get_qir2(int k) const { return qir2_a[k]; }
+            echo::Real get_bir2(int k) const { return bir2_a[k]; }
+            echo::Real get_ni2(int k) const { return ni2_a[k]; }
+            void set_ice2(int k, echo::Real a, echo::Real b, echo::Real c, echo::Real d) {
+                qi2_a[k] = a; qir2_a[k] = b; bir2_a[k] = c; ni2_a[k] = d;
+            }
+            echo::Real get_zi1(int k) const { return zi1_a[k]; }
+            void set_zi1(int k, echo::Real v) { zi1_a[k] = v; }
+            echo::Real get_zi2(int k) const { return zi2_a[k]; }
+            void set_zi2(int k, echo::Real v) { zi2_a[k] = v; }
+            echo::Real get_q_smoke(int k) const { return qs_a[k]; }
+            void set_q_smoke(int k, echo::Real v) { qs_a[k] = v; }
+            void add_smoke_wet_dep(echo::SolverReal d) { swd += d; }
+            void add_smoke_dry_dep(echo::SolverReal d) { sdd += d; }
+        };
+
+        auto map_to_gale = [](uint8_t p3_pb) -> uint8_t {
+            return static_cast<uint8_t>((p3_pb & static_cast<uint8_t>(7u)) << 1);
+        };
+
+        // Case 1: Warm rain only (T=285K) -> p3_pb == 1u, gale col_flags == 2u
+        MiniCol c_liq;
+        c_liq.init_iso(285.0);
+        c_liq.qv_a[6] = echo::Real(0.012);
+        c_liq.qc_a[6] = echo::Real(8.0e-4);
+        c_liq.nc_a[6] = echo::Real(1.5e8);
+        uint8_t pb_liq = 0u;
+        echo::microphysics::step_p3_column<true, true, true>(c_liq, kMiniNz, 10.0, true, echo::Real(1.0e8), 1, false, &pb_liq);
+
+        // Case 2: Cold Cat-1 cirrus only (T=248K) -> p3_pb == 2u, gale col_flags == 4u
+        MiniCol c_i1;
+        c_i1.init_iso(248.0);
+        c_i1.qv_a[10]  = echo::Real(5.0e-4);
+        c_i1.qi_a[10]  = echo::Real(4.0e-4);
+        c_i1.ni_a[10]  = echo::Real(4.0e4);
+        c_i1.zi1_a[10] = echo::Real(1.0e-12);
+        uint8_t pb_i1 = 0u;
+        echo::microphysics::step_p3_column<true, true, true>(c_i1, kMiniNz, 10.0, true, echo::Real(1.0e8), 1, false, &pb_i1);
+
+        // Case 3: Cold Cat-2 hail only (T=255K) -> p3_pb == 4u, gale col_flags == 8u
+        MiniCol c_i2;
+        c_i2.init_iso(255.0);
+        c_i2.qv_a[8]   = echo::Real(6.0e-4);
+        c_i2.qi2_a[8]  = echo::Real(6.0e-4);
+        c_i2.qir2_a[8] = echo::Real(5.0e-4);
+        c_i2.bir2_a[8] = echo::Real(7.0e-7);
+        c_i2.ni2_a[8]  = echo::Real(2.0e3);
+        c_i2.zi2_a[8]  = echo::Real(2.0e-10);
+        uint8_t pb_i2 = 0u;
+        echo::microphysics::step_p3_column<true, true, true>(c_i2, kMiniNz, 10.0, true, echo::Real(1.0e8), 1, false, &pb_i2);
+
+        // Case 4: Smoke-only in dry air -> p3_pb == 8u, gale col_flags == 0u (smoke must NOT set hydro bits)
+        MiniCol c_smk;
+        c_smk.init_iso(280.0);
+        c_smk.qs_a[4] = echo::Real(5.0e-5);
+        uint8_t pb_smk = 0u;
+        echo::microphysics::step_p3_column<true, true, true>(c_smk, kMiniNz, 10.0, true, echo::Real(1.0e8), 1, false, &pb_smk);
+
+        check_cond(pb_liq == 1u && map_to_gale(pb_liq) == 2u &&
+                   pb_i1 == 2u  && map_to_gale(pb_i1) == 4u &&
+                   pb_i2 == 4u  && map_to_gale(pb_i2) == 8u &&
+                   pb_smk == 8u && map_to_gale(pb_smk) == 0u,
+                   "step_p3_column out_phase_bits (1u/2u/4u/8u) maps cleanly to Gale3D col_flags (2u/4u/8u/0u)",
+                   "pb=[liq=" + std::to_string(pb_liq) + ",i1=" + std::to_string(pb_i1) +
+                   ",i2=" + std::to_string(pb_i2) + ",smk=" + std::to_string(pb_smk) + "]");
+    }
+
+    // 7B. End-to-end Gale3DDycore register-fused phase bits -> qcond_tile_mask_ verification
+    {
+        const int nx = 32, ny = 32, nz = 20;
+        echo::GridConfig gcfg = make_test_grid_cfg(nx, ny, nz, 1, /*davies=*/false);
+        echo::Grid grid(gcfg);
+        echo::ReferenceState ref(grid);
+        init_moist_base_state(grid, ref);
+
+        echo::ModelConfig mcfg;
+        mcfg.dycore              = echo::DycoreType::GALE;
+        mcfg.dt                  = 60.0;
+        mcfg.enable_microphysics = true;
+        mcfg.enable_p3_ice       = true;
+        mcfg.enable_p3_2cat_ice  = true;
+        mcfg.enable_p3_3mom_ice  = true;
+        mcfg.enable_smoke_tracer = true;
+        mcfg.enable_surface      = false;
+        mcfg.enable_radiation    = false;
+        mcfg.enable_turbulence   = false;
+
+        echo::State state(gcfg, mcfg);
+        init_basic_atmos(grid, ref, state, 0.0, 0.0);
+        // Subsaturated clear background (dry even at 14 km tropopause T~215 K) so only seeded tiles activate
+        Kokkos::deep_copy(state.qv, echo::Real(1.0e-8));
+        const int ng = gcfg.ng;
+        {
+            auto h_qv   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.qv);
+            auto h_qc   = Kokkos::create_mirror_view(state.qc);
+            auto h_nc   = Kokkos::create_mirror_view(state.nc);
+            auto h_qi   = Kokkos::create_mirror_view(state.qi);
+            auto h_ni   = Kokkos::create_mirror_view(state.ni);
+            auto h_zi1  = Kokkos::create_mirror_view(state.zi1);
+            auto h_qi2  = Kokkos::create_mirror_view(state.qi2);
+            auto h_qir2 = Kokkos::create_mirror_view(state.qir2);
+            auto h_bir2 = Kokkos::create_mirror_view(state.bir2);
+            auto h_ni2  = Kokkos::create_mirror_view(state.ni2);
+            auto h_zi2  = Kokkos::create_mirror_view(state.zi2);
+            auto h_smk  = Kokkos::create_mirror_view(state.q_smoke);
+            auto h_zs   = grid.host_z_s();
+            for (int k = 0; k < nz; ++k) {
+                const double z = static_cast<double>(h_zs(k, ng, ng));
+                // Tile (0,0): liquid-only cloud low (warm T > 273 K, saturated qv)
+                if (z > 600.0 && z < 2200.0) {
+                    h_qv(0, k, ng + 6, ng + 6) = echo::Real(0.010);
+                    h_qc(0, k, ng + 6, ng + 6) = echo::StorageReal(6.0e-4f);
+                    h_nc(0, k, ng + 6, ng + 6) = echo::StorageReal(1.2e8f);
+                }
+                // Tile (0,1): Cat-1 + Cat-2 ice aloft (cold T < 250 K, no liquid)
+                if (z > 7000.0 && z < 10000.0) {
+                    h_qv(0, k, ng + 6, ng + 22)   = echo::Real(3.0e-4);
+                    h_qi(0, k, ng + 6, ng + 22)   = echo::StorageReal(4.0e-4f);
+                    h_ni(0, k, ng + 6, ng + 22)   = echo::StorageReal(4.0e4f);
+                    h_zi1(0, k, ng + 6, ng + 22)  = echo::StorageReal(1.0e-12f);
+                    h_qi2(0, k, ng + 6, ng + 22)  = echo::StorageReal(5.0e-4f);
+                    h_qir2(0, k, ng + 6, ng + 22) = echo::StorageReal(4.0e-4f);
+                    h_bir2(0, k, ng + 6, ng + 22) = echo::StorageReal(6.0e-7f);
+                    h_ni2(0, k, ng + 6, ng + 22)  = echo::StorageReal(2.0e3f);
+                    h_zi2(0, k, ng + 6, ng + 22)  = echo::StorageReal(2.0e-10f);
+                }
+                // Tile (1,1): smoke-only clear air
+                if (z > 1500.0 && z < 4000.0) {
+                    h_smk(0, k, ng + 22, ng + 22) = echo::StorageReal(5.0e-5f);
+                }
+            }
+            Kokkos::deep_copy(state.qv, h_qv);
+            Kokkos::deep_copy(state.qc, h_qc);   Kokkos::deep_copy(state.nc, h_nc);
+            Kokkos::deep_copy(state.qi, h_qi);   Kokkos::deep_copy(state.ni, h_ni);
+            Kokkos::deep_copy(state.zi1, h_zi1);
+            Kokkos::deep_copy(state.qi2, h_qi2); Kokkos::deep_copy(state.qir2, h_qir2);
+            Kokkos::deep_copy(state.bir2, h_bir2); Kokkos::deep_copy(state.ni2, h_ni2);
+            Kokkos::deep_copy(state.zi2, h_zi2);
+            Kokkos::deep_copy(state.q_smoke, h_smk);
+        }
+        echo::GaleSettings gs{};
+        gs.n_fast_modes = std::min(nz, 12);
+        echo::gale::Gale3DDycore dyc(grid, ref, mcfg, gs);
+        dyc.import_from_state(state);
+        dyc.step_wet_compacted_p3(state, 30.0, false, nullptr);
+        Kokkos::fence();
+        auto h_qcm = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dyc.qcond_tile_mask());
+        check_cond(dyc.qcond_mask_valid() &&
+                   h_qcm(0, 0) == 1ULL &&
+                   h_qcm(0, 1) == 6ULL &&
+                   h_qcm(1, 0) == 0ULL &&
+                   h_qcm(1, 1) == 0ULL,
+                   "Gale3D register-fused out_phase_bits populates exact qcond_tile_mask_ (liq=1, ice1+2=6, dry/smk=0)",
+                   "qcm=[(0,0)=" + std::to_string(h_qcm(0, 0)) + ",(0,1)=" + std::to_string(h_qcm(0, 1)) +
+                   ",(1,0)=" + std::to_string(h_qcm(1, 0)) + ",(1,1)=" + std::to_string(h_qcm(1, 1)) + "]");
+    }
+
+    // 7C. reset_hazard_swaths zeroes all swept-max swaths cleanly while preserving winter totals
+    {
+        echo::GridConfig gcfg = make_test_grid_cfg(8, 8, 12, 2, /*davies=*/false);
+        echo::ensemble::EnsembleDiagnostics diag(gcfg);
+        Kokkos::deep_copy(diag.swath_uh_2_5,    echo::Real(185.0));
+        Kokkos::deep_copy(diag.swath_uh_0_3,    echo::Real(72.0));
+        Kokkos::deep_copy(diag.swath_w_up,      echo::Real(32.5));
+        Kokkos::deep_copy(diag.swath_w_dn,      echo::Real(18.0));
+        Kokkos::deep_copy(diag.swath_gust_10m,  echo::Real(29.0));
+        Kokkos::deep_copy(diag.swath_dbz,       echo::Real(63.0));
+        Kokkos::deep_copy(diag.swath_hail_mm,   echo::Real(42.0));
+        Kokkos::deep_copy(diag.swath_lightning, echo::Real(4.5));
+        Kokkos::deep_copy(diag.fzra_accum_mm,   echo::Real(2.5));
+        Kokkos::deep_copy(diag.snow_accum_cm,   echo::Real(8.0));
+
+        echo::ensemble::reset_hazard_swaths(diag);
+
+        auto view_all_eq = [](const echo::View3D<echo::Real>& v, echo::Real expected) -> bool {
+            auto h = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, v);
+            for (size_t i = 0; i < h.size(); ++i) {
+                if (std::abs(static_cast<double>(h.data()[i] - expected)) > 1.0e-6) return false;
+            }
+            return true;
+        };
+        const bool ok_reset =
+            view_all_eq(diag.swath_uh_2_5,    echo::Real(0.0)) &&
+            view_all_eq(diag.swath_uh_0_3,    echo::Real(0.0)) &&
+            view_all_eq(diag.swath_w_up,      echo::Real(0.0)) &&
+            view_all_eq(diag.swath_w_dn,      echo::Real(0.0)) &&
+            view_all_eq(diag.swath_gust_10m,  echo::Real(0.0)) &&
+            view_all_eq(diag.swath_dbz,       echo::Real(-30.0)) &&
+            view_all_eq(diag.swath_hail_mm,   echo::Real(0.0)) &&
+            view_all_eq(diag.swath_lightning, echo::Real(0.0)) &&
+            view_all_eq(diag.fzra_accum_mm,   echo::Real(2.5)) &&
+            view_all_eq(diag.snow_accum_cm,   echo::Real(8.0));
+        check_cond(ok_reset,
+                   "reset_hazard_swaths cleanly zeroes swept-max swaths (-30 dBZ floor) & preserves winter totals");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1100,6 +1359,7 @@ int main(int argc, char* argv[]) {
         test_part3_hybrid_envar_ipw_abi_varbc();
         test_part5_zero_ulp_default_off();
         test_part6_wet_hail_dielectric_and_varbc();
+        test_part7_v52_cross_track_seams();
 
         std::cout << "\n====================================================================\n";
         std::cout << "Summary: " << g_pass << " passed, " << g_fail << " failed\n";

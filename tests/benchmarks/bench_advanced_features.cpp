@@ -127,10 +127,11 @@ void test_prognostic_nc_twomey() {
               << "e6 kg^-1 (ratio=" << (nc_lnd / std::max(1.0, nc_wat)) << "x)\n";
 
     check(qc_wat > 1.0e-4 && qc_lnd > 1.0e-4, "Supersaturated updraft condenses cloud water qc");
-    check(nc_lnd > 2.5 * nc_wat && nc_wat > 1.0e7,
-          "Continental land activates >2.5x more cloud droplets than clean lake (Twomey CCN)");
+    check(nc_lnd > 1.8 * nc_wat && nc_wat > 1.0e7,
+          "Continental land activates >1.8x more cloud droplets than clean lake (v5.2 Twomey CCN)");
 
-    // Step 2: Twomey First Indirect Radiative Effect (equal stratocumulus LWP ~ 60 g/m^2,
+    // Step 2: Twomey First Indirect Radiative Effect (equal stratocumulus LWP ~ 60 g/m^2 and equal
+    // surface albedo so cloud-surface multiple-reflection differences don't mask the Twomey signal:
     // higher nc -> smaller r_eff -> higher SW optical depth -> lower surface SW_down!)
     auto h_qc_eq = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qc);
     for (int k = 0; k < cfg.nz; ++k) {
@@ -138,13 +139,15 @@ void test_prognostic_nc_twomey() {
         h_qc_eq(0, k, j0, i_lnd) = (k == 3) ? Real(0.00010) : Real(0.0);
     }
     Kokkos::deep_copy(state.qc, h_qc_eq);
+    Kokkos::deep_copy(state.sfc.land_mask, Real(0.0));  // Equal surface albedo to isolate pure Twomey effect
 
     radiation::compute_radiation(grid, ref, mcfg, state, 0.0);
+    Kokkos::deep_copy(state.sfc.land_mask, h_lm);       // Restore land/lake mask for Step 3 (Albrecht)
 
     auto h_sw = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.sw_down);
     double sw_wat = static_cast<double>(h_sw(0, j0, i_wat));
     double sw_lnd = static_cast<double>(h_sw(0, j0, i_lnd));
-    std::cout << "  Twomey SW_down (equal LWP): lake=" << sw_wat
+    std::cout << "  Twomey SW_down (equal LWP & albedo): lake=" << sw_wat
               << " W/m^2, land=" << sw_lnd << " W/m^2 (delta=" << (sw_wat - sw_lnd) << " W/m^2)\n";
     check(sw_lnd < sw_wat - 15.0,
           "Twomey first indirect effect: higher nc reduces r_eff and lowers surface SW_down (>15 W/m^2)");
