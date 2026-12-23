@@ -6424,6 +6424,539 @@ int main(int argc, char* argv[]) {
                               std::abs(v_keep.beta[0][0] - v_load.beta[0][0]) < 1.0e-15,
                           "Tier-2.2 (15F): Persistent VarBCState save/load round-trips exact FP64 (<1e-14) & preserves state on missing file");
                 }
+
+                // =============================================================
+                // [16] v5.2 DA / Cloudy-ABI / Radar Gap-Fill & Vert-Interp /
+                //      CaLDAS Daytime Fallback / Col-11 CSV / FGAT Boost Suite
+                // =============================================================
+                // [16A] Cloudy ABI_IR103 & ABI_WV on cloud-free IC: near-zero T2m cooling & PWAT excess,
+                //       exact discrete adjoint < 1e-12, and t_veg updated alongside t_skin
+                {
+                    echo::GridConfig acfg;
+                    acfg.nx = 12; acfg.ny = 12; acfg.nz = 16; acfg.n_ens = 1;
+                    acfg.dx = 8000.0; acfg.dy = 8000.0; acfg.z_top = 15000.0;
+                    acfg.bc_x = echo::BoundaryType::Open; acfg.bc_y = echo::BoundaryType::Open;
+                    echo::Grid agrid(acfg);
+                    echo::ReferenceState aref(agrid);
+                    aref.init_constant_N(agrid, 290.0, 0.01);
+
+                    echo::State ast(acfg);
+                    ast.init_moisture_from_ref(aref);
+                    ast.sfc.init_defaults(285.0f, 285.0f);
+                    Kokkos::deep_copy(ast.sfc.land_mask, echo::Real(1.0));
+                    Kokkos::deep_copy(ast.sfc.emiss_land, echo::Real(0.98));
+                    Kokkos::deep_copy(ast.sfc.t_skin, echo::Real(285.0));
+                    Kokkos::deep_copy(ast.sfc.t_veg, echo::Real(285.0));
+                    Kokkos::deep_copy(ast.sfc.t2m, echo::Real(285.0));
+                    Kokkos::deep_copy(ast.qc, echo::StorageReal(0.0f));
+                    Kokkos::deep_copy(ast.qi, echo::StorageReal(0.0f));
+
+                    auto compute_mean_t2m_pwat = [&](const echo::State& st, double& t2m_m, double& pwat_m) {
+                        auto ht2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.sfc.t2m);
+                        auto hqv = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qv);
+                        auto hrb = aref.host_rho_bar();
+                        auto hdz = agrid.host_dz_s();
+                        double st2 = 0.0, spw = 0.0;
+                        const int ng_a = acfg.ng;
+                        for (int j = 0; j < acfg.ny; ++j) {
+                            for (int i = 0; i < acfg.nx; ++i) {
+                                st2 += static_cast<double>(ht2(0, ng_a + j, ng_a + i));
+                                double pw = 0.0;
+                                for (int k = 0; k < acfg.nz; ++k) {
+                                    pw += static_cast<double>(hrb(k, ng_a + j, ng_a + i)) *
+                                          static_cast<double>(hqv(0, k, ng_a + j, ng_a + i)) *
+                                          static_cast<double>(hdz(k, ng_a + j, ng_a + i));
+                                }
+                                spw += pw;
+                            }
+                        }
+                        t2m_m  = st2 / (acfg.ny * acfg.nx);
+                        pwat_m = spw / (acfg.ny * acfg.nx);
+                    };
+
+                    double t2m_bg = 0.0, pwat_bg = 0.0;
+                    compute_mean_t2m_pwat(ast, t2m_bg, pwat_bg);
+
+                    // Inject cloudy ABI_IR103 (both deep-cloud 240 K and mid-cloud 278 K < T_skin - 6 K)
+                    // plus deep-cloud ABI_WV69 (210 K) over a cloud-free cold-start IC
+                    std::vector<echo::da::Observation> cld_obs;
+                    for (int j = 2; j < acfg.ny - 2; j += 2) {
+                        for (int i = 2; i < acfg.nx - 2; i += 2) {
+                            echo::da::Observation o_deep;
+                            o_deep.x_m = static_cast<echo::Real>((i + 0.5) * acfg.dx);
+                            o_deep.y_m = static_cast<echo::Real>((j + 0.5) * acfg.dy);
+                            o_deep.value = echo::Real(240.0);
+                            o_deep.error_std = echo::Real(1.0);
+                            o_deep.land_mask = echo::Real(1.0);
+                            o_deep.type = static_cast<int>(echo::da::ObsType::ABI_IR103);
+                            o_deep.aux_param = echo::Real(35.0);
+                            o_deep.source_class = static_cast<int>(echo::da::ObsSourceClass::GoesABI);
+                            cld_obs.push_back(o_deep);
+
+                            echo::da::Observation o_mid = o_deep;
+                            o_mid.value = echo::Real(277.8);  // -7.2 K below T_skin=285 K
+                            cld_obs.push_back(o_mid);
+
+                            echo::da::Observation o_wv = o_deep;
+                            o_wv.type = static_cast<int>(echo::da::ObsType::ABI_WV69);
+                            o_wv.value = echo::Real(210.0);
+                            cld_obs.push_back(o_wv);
+                        }
+                    }
+
+                    echo::io::Balanced3DVarConfig vcfg16;
+                    vcfg16.enable_varbc = false;  // Stress-test without VarBC absorbing the cold cloud deck
+                    echo::io::Balanced3DVarStats vst16{};
+                    (void)echo::io::apply_balanced_3dvar_deterministic(agrid, aref, cld_obs, ast, nullptr, vcfg16, &vst16);
+
+                    double t2m_an = 0.0, pwat_an = 0.0;
+                    compute_mean_t2m_pwat(ast, t2m_an, pwat_an);
+                    const double dt2m_cld  = std::abs(t2m_an - t2m_bg);
+                    const double dpwat_cld = std::abs(pwat_an - pwat_bg);
+
+                    // Verify discrete adjoint remains exact < 1e-12
+                    const auto adj16 = echo::io::verify_hybrid_envar_and_obs_adjoints(agrid, aref, ast, vcfg16);
+
+                    // Also verify t_veg updates alongside t_skin when a warm T2m obs is assimilated
+                    echo::da::Observation o_t2;
+                    o_t2.x_m = static_cast<echo::Real>(6.5 * acfg.dx);
+                    o_t2.y_m = static_cast<echo::Real>(6.5 * acfg.dy);
+                    o_t2.value = echo::Real(290.0);
+                    o_t2.error_std = echo::Real(0.5);
+                    o_t2.land_mask = echo::Real(1.0);
+                    o_t2.type = static_cast<int>(echo::da::ObsType::T2m);
+                    auto h_tveg_pre = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ast.sfc.t_veg);
+                    const double tveg_pre = static_cast<double>(h_tveg_pre(0, acfg.ng + 6, acfg.ng + 6));
+                    (void)echo::io::apply_balanced_3dvar_deterministic(agrid, aref, {o_t2}, ast, nullptr, vcfg16);
+                    auto h_tveg_post = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ast.sfc.t_veg);
+                    const double dtveg = static_cast<double>(h_tveg_post(0, acfg.ng + 6, acfg.ng + 6)) - tveg_pre;
+
+                    std::cout << "  [16A] Cloudy-ABI Guard: |dT2m|=" << std::fixed << std::setprecision(4) << dt2m_cld
+                              << " K (<0.15), |dPWAT|=" << dpwat_cld << " mm (<0.15), err_H_bt="
+                              << std::scientific << std::setprecision(2) << adj16.err_H_bt
+                              << ", dt_veg(warm T2m)=" << std::fixed << std::setprecision(3) << dtveg << " K\n";
+                    check(dt2m_cld < 0.15 && dpwat_cld < 0.15 && adj16.err_H_bt < 1.0e-12 && dtveg > 0.5,
+                          "v5.2 (16A): Cloudy ABI guard prevents T2m cooling & PWAT inflation, keeps H_BT adjoint < 1e-12, & updates t_veg");
+                }
+
+                // [16B] apply_fused_radar_nudging & LH-IAU: 0 Swiss-cheese holes, continuous vertical interpolation,
+                //       < 2.5 dBZ cold-start melting-layer deficit, & gentle weak-echo LH-IAU taper
+                {
+                    echo::GridConfig rcfg16 = cfg;
+                    rcfg16.nx = 12; rcfg16.ny = 12; rcfg16.nz = 16; rcfg16.n_ens = 1;
+                    rcfg16.dx = 2000.0; rcfg16.dy = 2000.0; rcfg16.z_top = 8000.0;
+                    rcfg16.dz_stretch = 1.0;
+                    echo::Grid rg16(rcfg16);
+                    echo::ReferenceState rr16(rg16);
+                    rr16.init_constant_N(rg16, 286.0, 0.01);
+                    echo::State rs16(rcfg16);
+                    rs16.init_moisture_from_ref(rr16);
+                    Kokkos::deep_copy(rs16.sfc.t_skin, echo::Real(286.0));
+                    const int ng16 = rcfg16.ng;
+                    auto h_lat16 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, rg16.lat);
+                    auto h_lon16 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, rg16.lon);
+                    auto h_zs16  = rg16.host_z_s();
+                    auto h_tb16  = rr16.host_theta_bar();
+                    auto h_pb16  = rr16.host_pi_bar();
+                    auto h_rb16  = rr16.host_rho_bar();
+
+                    // Build a COARSER 1D ascending lat/lon MRMS grid (spacing ~1.4x ECHO 2 km dx so
+                    // scatter-only leaves Swiss-cheese unhit rows/cols!) with only 3 sparse vertical levels
+                    // spanning 1000 m, 3000 m, 5000 m MSL (leaving many interior ECHO k levels unhit without vert interp!)
+                    double lat_min = 1e9, lat_max = -1e9, lon_min = 1e9, lon_max = -1e9;
+                    for (int j = 0; j < rcfg16.ny; ++j)
+                        for (int i = 0; i < rcfg16.nx; ++i) {
+                            lat_min = std::min(lat_min, static_cast<double>(h_lat16(ng16 + j, ng16 + i)));
+                            lat_max = std::max(lat_max, static_cast<double>(h_lat16(ng16 + j, ng16 + i)));
+                            lon_min = std::min(lon_min, static_cast<double>(h_lon16(ng16 + j, ng16 + i)));
+                            lon_max = std::max(lon_max, static_cast<double>(h_lon16(ng16 + j, ng16 + i)));
+                        }
+                    const int ny_r = 9, nx_r = 9, nz_r = 3;
+                    std::vector<float> zv_r = {1000.0f, 3000.0f, 5000.0f};
+                    std::vector<float> lat_r(ny_r), lon_r(nx_r);
+                    for (int j = 0; j < ny_r; ++j)
+                        lat_r[j] = static_cast<float>(lat_min - 0.01 + (lat_max - lat_min + 0.02) * j / (ny_r - 1));
+                    for (int i = 0; i < nx_r; ++i)
+                        lon_r[i] = static_cast<float>(lon_min - 0.01 + (lon_max - lon_min + 0.02) * i / (nx_r - 1));
+
+                    // Storm covers left/center (i < 7): uniform 38 dBZ; rightmost cols (i >= 7): confirmed clear air -99 dBZ
+                    std::vector<float> dbz_r(static_cast<size_t>(nz_r) * ny_r * nx_r, -99.0f);
+                    for (int k = 0; k < nz_r; ++k)
+                        for (int j = 0; j < ny_r; ++j)
+                            for (int i = 0; i < 7; ++i)
+                                dbz_r[(static_cast<size_t>(k) * ny_r + j) * nx_r + i] = 38.0f;
+
+                    const std::string rad16_nc = "/tmp/echo_t16b_mrms.nc";
+                    {
+                        int ncid = -1, dz, dy, dx, vz, vla, vlo, vdbz;
+                        nc_create(rad16_nc.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid);
+                        nc_def_dim(ncid, "z", nz_r, &dz);
+                        nc_def_dim(ncid, "y", ny_r, &dy);
+                        nc_def_dim(ncid, "x", nx_r, &dx);
+                        int d3[3] = {dz, dy, dx};
+                        nc_def_var(ncid, "z", NC_FLOAT, 1, &dz, &vz);
+                        nc_def_var(ncid, "lat", NC_FLOAT, 1, &dy, &vla);
+                        nc_def_var(ncid, "lon", NC_FLOAT, 1, &dx, &vlo);
+                        nc_def_var(ncid, "reflectivity", NC_FLOAT, 3, d3, &vdbz);
+                        nc_enddef(ncid);
+                        nc_put_var_float(ncid, vz, zv_r.data());
+                        nc_put_var_float(ncid, vla, lat_r.data());
+                        nc_put_var_float(ncid, vlo, lon_r.data());
+                        nc_put_var_float(ncid, vdbz, dbz_r.data());
+                        nc_close(ncid);
+                    }
+
+                    // Set temperature profile so interior levels between 1000..5000 m include melting layer (~272.2..274.5 K)
+                    {
+                        auto h_thp = Kokkos::create_mirror_view(rs16.theta_p);
+                        for (int k = 0; k < rcfg16.nz; ++k) {
+                            for (int j = 0; j < rcfg16.ny_tot(); ++j) {
+                                for (int i = 0; i < rcfg16.nx_tot(); ++i) {
+                                    const double z = static_cast<double>(h_zs16(k, j, i));
+                                    const double T_tgt = 285.0 - 0.0045 * z;  // 273.15 K at ~2633 m
+                                    const double th_tgt = T_tgt / std::max(0.2, static_cast<double>(h_pb16(k, j, i)));
+                                    h_thp(0, k, j, i) = static_cast<echo::Real>(th_tgt - static_cast<double>(h_tb16(k, j, i)));
+                                }
+                            }
+                        }
+                        Kokkos::deep_copy(rs16.theta_p, h_thp);
+                    }
+
+                    echo::io::FusedRadarConfig fr16;
+                    fr16.nudge_weight = 0.65;  // Should auto-boost to 0.85 on cold-start qr+qi < 1e-6!
+                    check(echo::io::apply_fused_radar_nudging(rad16_nc, rg16, rr16, fr16, rs16),
+                          "v5.2 (16B-1): apply_fused_radar_nudging succeeded on coarse 1D MRMS grid");
+
+                    auto h_qr16  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, rs16.qr);
+                    auto h_nr16  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, rs16.nr);
+                    auto h_qi16  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, rs16.qi);
+                    auto h_qir16 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, rs16.qir);
+                    auto h_bir16 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, rs16.bir);
+                    auto h_ni16  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, rs16.ni);
+                    auto h_thp16 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, rs16.theta_p);
+
+                    int n_swiss_holes = 0, n_vert_checked = 0, n_vert_wet = 0, n_melt_cells = 0;
+                    double mean_melt_deficit = 0.0;
+                    for (int j = 2; j < rcfg16.ny - 2; ++j) {
+                        for (int i = 1; i < 6; ++i) {  // Strictly inside 38 dBZ storm box
+                            for (int k = 0; k < rcfg16.nz; ++k) {
+                                const double z = static_cast<double>(h_zs16(k, ng16 + j, ng16 + i));
+                                if (z < 1200.0 || z > 4800.0) continue;
+                                const double T_k = static_cast<double>(h_tb16(k, ng16 + j, ng16 + i) + h_thp16(0, k, ng16 + j, ng16 + i)) *
+                                                   static_cast<double>(h_pb16(k, ng16 + j, ng16 + i));
+                                const double dbz_m = static_cast<double>(echo::ensemble::compute_p3_reflectivity_dbz(
+                                    h_rb16(k, ng16 + j, ng16 + i),
+                                    static_cast<echo::Real>(h_qr16(0, k, ng16 + j, ng16 + i)),
+                                    static_cast<echo::Real>(h_nr16(0, k, ng16 + j, ng16 + i)),
+                                    static_cast<echo::Real>(h_qi16(0, k, ng16 + j, ng16 + i)),
+                                    static_cast<echo::Real>(h_qir16(0, k, ng16 + j, ng16 + i)),
+                                    static_cast<echo::Real>(h_bir16(0, k, ng16 + j, ng16 + i)),
+                                    static_cast<echo::Real>(h_ni16(0, k, ng16 + j, ng16 + i)),
+                                    static_cast<echo::Real>(T_k)));
+                                ++n_vert_checked;
+                                if (dbz_m > 0.0) ++n_vert_wet;
+                                else ++n_swiss_holes;
+                                if (T_k >= 271.5 && T_k <= 274.8) {
+                                    mean_melt_deficit += (38.0 - dbz_m);
+                                    ++n_melt_cells;
+                                }
+                            }
+                        }
+                    }
+                    mean_melt_deficit = (n_melt_cells > 0) ? (mean_melt_deficit / n_melt_cells) : 99.0;
+
+                    // Verify LH-IAU binner ALSO fills all horizontal & interior vertical levels without holes
+                    echo::io::RadarLatentHeatingIAU lh16;
+                    echo::io::LatentHeatingIAUConfig lhc16;
+                    lhc16.duration_s = 900.0;
+                    check(lh16.init(rad16_nc, rg16, lhc16) && lh16.is_active(),
+                          "v5.2 (16B-2): LH-IAU bin_radar_dbz_to_echo_grid succeeded on coarse sparse MRMS");
+                    auto h_lh_dbz = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, lh16.dbz_view());
+                    int n_lh_holes = 0, n_lh_clr = 0;
+                    for (int j = 2; j < rcfg16.ny - 2; ++j) {
+                        for (int k = 0; k < rcfg16.nz; ++k) {
+                            const double z = static_cast<double>(h_zs16(k, ng16 + j, ng16 + 3));
+                            if (z < 1200.0 || z > 4800.0) continue;
+                            for (int i = 1; i < 6; ++i) {
+                                if (h_lh_dbz(k, j, i) < 35.0f) ++n_lh_holes;
+                            }
+                            if (h_lh_dbz(k, j, rcfg16.nx - 1) <= -50.0f && h_lh_dbz(k, j, rcfg16.nx - 1) > -150.0f) {
+                                ++n_lh_clr;
+                            }
+                        }
+                    }
+                    std::remove(rad16_nc.c_str());
+
+                    std::cout << "  [16B] Radar Gap-Fill & Vert-Interp: swiss_holes=" << n_swiss_holes
+                              << ", vert_wet=" << n_vert_wet << "/" << n_vert_checked
+                              << ", melt_deficit=" << std::fixed << std::setprecision(2) << mean_melt_deficit
+                              << " dBZ (<2.5), lh_holes=" << n_lh_holes << ", lh_clr=" << n_lh_clr << "\n";
+                    check(n_swiss_holes == 0 && n_vert_wet == n_vert_checked && n_vert_checked > 100 &&
+                              mean_melt_deficit < 2.5 && n_lh_holes == 0 && n_lh_clr > 0,
+                          "v5.2 (16B-3): 0 Swiss-cheese holes, continuous vertical seeding in Pass-A & LH-IAU, <2.5 dBZ melting-layer deficit");
+                }
+
+                // [16C] CaLDAS daytime analytical sw_dn fallback (18Z ON, 00Z winter night OFF) + t_veg sync
+                //       + cold-start t_skin & frozen q_soil floor (leaving warm arid desert untouched)
+                {
+                    echo::GridConfig ccfg16;
+                    ccfg16.nx = 8; ccfg16.ny = 8; ccfg16.nz = 12; ccfg16.n_ens = 1;
+                    ccfg16.dx = 4000.0; ccfg16.dy = 4000.0; ccfg16.z_top = 12000.0;
+                    ccfg16.ref_lat = 40.0; ccfg16.ref_lon = -90.0;
+                    ccfg16.truelat1 = 35.0; ccfg16.truelat2 = 45.0;
+                    echo::Grid cg16(ccfg16);
+                    echo::ReferenceState cr16(cg16);
+                    cr16.init_constant_N(cg16, 285.0, 0.01);
+                    echo::State cs_day(ccfg16), cs_night(ccfg16);
+                    cs_day.init_moisture_from_ref(cr16);
+                    cs_night.init_moisture_from_ref(cr16);
+                    cs_day.sfc.init_defaults(282.0f, 282.0f);
+                    cs_night.sfc.init_defaults(282.0f, 282.0f);
+                    for (echo::State* sp : {&cs_day, &cs_night}) {
+                        Kokkos::deep_copy(sp->sfc.land_mask, echo::Real(1.0));
+                        Kokkos::deep_copy(sp->sfc.snow_swe, echo::Real(0.0));
+                        Kokkos::deep_copy(sp->sfc.sw_down, echo::Real(0.0));  // t=0 before radiation!
+                        Kokkos::deep_copy(sp->sfc.t_soil, echo::Real(282.0));
+                        Kokkos::deep_copy(sp->sfc.q_soil, echo::Real(0.22));
+                        Kokkos::deep_copy(sp->sfc.t_skin, echo::Real(282.0));
+                        Kokkos::deep_copy(sp->sfc.t_veg, echo::Real(282.0));
+                        Kokkos::deep_copy(sp->sfc.t2m, echo::Real(282.0));
+                        Kokkos::deep_copy(sp->sfc.q2m, echo::Real(0.005));
+                        Kokkos::deep_copy(sp->qc, echo::StorageReal(0.0f));
+                        Kokkos::deep_copy(sp->qi, echo::StorageReal(0.0f));
+                    }
+                    echo::View3D<echo::Real> dt16("t16c.dt", 1, ccfg16.ny, ccfg16.nx);
+                    echo::View3D<echo::Real> dq16("t16c.dq", 1, ccfg16.ny, ccfg16.nx);
+                    Kokkos::deep_copy(dt16, echo::Real(2.0));
+                    Kokkos::deep_copy(dq16, echo::Real(-0.0005));
+
+                    // Dec 5 (doy=339): 18Z (12:00 LST at -90E) MUST trigger analytical sw_dn fallback; 00Z (18:00 LST) MUST stay gated off!
+                    auto st_day = echo::io::apply_caldas_soil_moisture_feedback(
+                        cg16, cr16, dt16, dq16, cs_day, echo::View3D<echo::Real>{},
+                        echo::Real(0.10), echo::Real(0.36), 339, 18.0);
+                    auto st_night = echo::io::apply_caldas_soil_moisture_feedback(
+                        cg16, cr16, dt16, dq16, cs_night, echo::View3D<echo::Real>{},
+                        echo::Real(0.10), echo::Real(0.36), 339, 0.0);
+                    auto h_tveg_day = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cs_day.sfc.t_veg);
+                    const double tveg_after = static_cast<double>(h_tveg_day(0, ccfg16.ng + 4, ccfg16.ng + 4));
+
+                    // Cold-start load_init_netcdf (!has_w): t_skin blend & frozen q_soil floor vs warm & cold desert preservation
+                    const std::string cold_nc = "/tmp/echo_t16c_cold_init.nc";
+                    {
+                        int ncid = -1, dz, dy, dx, dsoil;
+                        int vu, vv, vth, vqv, vht, vlm, vsst, vbeta, vstype, vt2, vq2, vts, vsn, vtsoil, vqsoil;
+                        nc_create(cold_nc.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid);
+                        nc_def_dim(ncid, "z", ccfg16.nz, &dz);
+                        nc_def_dim(ncid, "y", ccfg16.ny, &dy);
+                        nc_def_dim(ncid, "x", ccfg16.nx, &dx);
+                        nc_def_dim(ncid, "soil_layers", 4, &dsoil);
+                        int d3[3] = {dz, dy, dx}, d2[2] = {dy, dx}, ds3[3] = {dsoil, dy, dx};
+                        nc_def_var(ncid, "u", NC_FLOAT, 3, d3, &vu);
+                        nc_def_var(ncid, "v", NC_FLOAT, 3, d3, &vv);
+                        nc_def_var(ncid, "theta", NC_FLOAT, 3, d3, &vth);
+                        nc_def_var(ncid, "qv", NC_FLOAT, 3, d3, &vqv);
+                        nc_def_var(ncid, "h_topo", NC_FLOAT, 2, d2, &vht);
+                        nc_def_var(ncid, "land_mask", NC_FLOAT, 2, d2, &vlm);
+                        nc_def_var(ncid, "sst", NC_FLOAT, 2, d2, &vsst);
+                        nc_def_var(ncid, "soil_avail", NC_FLOAT, 2, d2, &vbeta);
+                        nc_def_var(ncid, "soil_type", NC_FLOAT, 2, d2, &vstype);
+                        nc_def_var(ncid, "t2m", NC_FLOAT, 2, d2, &vt2);
+                        nc_def_var(ncid, "q2m", NC_FLOAT, 2, d2, &vq2);
+                        nc_def_var(ncid, "t_skin", NC_FLOAT, 2, d2, &vts);
+                        nc_def_var(ncid, "snow_swe", NC_FLOAT, 2, d2, &vsn);
+                        nc_def_var(ncid, "t_soil", NC_FLOAT, 3, ds3, &vtsoil);
+                        nc_def_var(ncid, "q_soil", NC_FLOAT, 3, ds3, &vqsoil);
+                        nc_put_att_double(ncid, NC_GLOBAL, "dx", NC_DOUBLE, 1, &ccfg16.dx);
+                        nc_put_att_double(ncid, NC_GLOBAL, "dy", NC_DOUBLE, 1, &ccfg16.dy);
+                        nc_put_att_double(ncid, NC_GLOBAL, "z_top", NC_DOUBLE, 1, &ccfg16.z_top);
+                        nc_put_att_double(ncid, NC_GLOBAL, "ref_lat", NC_DOUBLE, 1, &ccfg16.ref_lat);
+                        nc_put_att_double(ncid, NC_GLOBAL, "ref_lon", NC_DOUBLE, 1, &ccfg16.ref_lon);
+                        nc_enddef(ncid);
+                        const size_t n2 = static_cast<size_t>(ccfg16.ny) * ccfg16.nx;
+                        const size_t n3 = static_cast<size_t>(ccfg16.nz) * n2;
+                        std::vector<float> z3(n3, 0.0f), th3(n3, 285.0f), qv3(n3, 0.004f);
+                        std::vector<float> z2(n2, 0.0f), lm2(n2, 1.0f), sst2(n2, 280.0f);
+                        std::vector<float> beta2(n2, 0.50f), stype2(n2, 4.0f);  // Silt Loam moist default
+                        std::vector<float> t2(n2, 280.0f), q2(n2, 0.004f), ts(n2, 276.0f), sn(n2, 0.0f);
+                        std::vector<float> tsoil(4 * n2, 272.0f), qsoil(4 * n2, 0.02f);
+                        // Cell (2, 2): cold moist land (t_soil=272 K, q_soil=0.02, t_skin=276 < t2m-1.5=278.5)
+                        // Cell (2, 5): warm arid desert (t_soil=295 K, snow=0, q_soil=0.04, t_skin=295)
+                        // Cell (2, 6): cold arid Sand desert (t_soil=270 K, snow=0, soil_type=1, soil_avail=0.10, q_soil=0.04)
+                        t2[2 * ccfg16.nx + 5] = 294.0f;
+                        ts[2 * ccfg16.nx + 5] = 295.0f;
+                        beta2[2 * ccfg16.nx + 5] = 0.10f;
+                        stype2[2 * ccfg16.nx + 5] = 1.0f;
+                        beta2[2 * ccfg16.nx + 6] = 0.10f;
+                        stype2[2 * ccfg16.nx + 6] = 1.0f;
+                        for (int s = 0; s < 4; ++s) {
+                            tsoil[(s * ccfg16.ny + 2) * ccfg16.nx + 5] = 295.0f;
+                            qsoil[(s * ccfg16.ny + 2) * ccfg16.nx + 5] = 0.04f;
+                            tsoil[(s * ccfg16.ny + 2) * ccfg16.nx + 6] = 270.0f;
+                            qsoil[(s * ccfg16.ny + 2) * ccfg16.nx + 6] = 0.04f;
+                        }
+                        nc_put_var_float(ncid, vu, z3.data());
+                        nc_put_var_float(ncid, vv, z3.data());
+                        nc_put_var_float(ncid, vth, th3.data());
+                        nc_put_var_float(ncid, vqv, qv3.data());
+                        nc_put_var_float(ncid, vht, z2.data());
+                        nc_put_var_float(ncid, vlm, lm2.data());
+                        nc_put_var_float(ncid, vsst, sst2.data());
+                        nc_put_var_float(ncid, vbeta, beta2.data());
+                        nc_put_var_float(ncid, vstype, stype2.data());
+                        nc_put_var_float(ncid, vt2, t2.data());
+                        nc_put_var_float(ncid, vq2, q2.data());
+                        nc_put_var_float(ncid, vts, ts.data());
+                        nc_put_var_float(ncid, vsn, sn.data());
+                        nc_put_var_float(ncid, vtsoil, tsoil.data());
+                        nc_put_var_float(ncid, vqsoil, qsoil.data());
+                        nc_close(ncid);
+                    }
+                    echo::io::CaseMetadata cmeta;
+                    std::unique_ptr<echo::Grid> lg_c;
+                    std::unique_ptr<echo::ReferenceState> lr_c;
+                    std::unique_ptr<echo::State> ls_c;
+                    check(echo::io::load_init_netcdf(cold_nc, 1, cmeta, lg_c, lr_c, ls_c),
+                          "v5.2 (16C-1): Cold-start load_init_netcdf succeeded");
+                    std::remove(cold_nc.c_str());
+                    auto h_ts_c = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ls_c->sfc.t_skin);
+                    auto h_qs_c = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ls_c->sfc.q_soil);
+                    const int ngc = lg_c->cfg.ng;
+                    const double ts_blended     = static_cast<double>(h_ts_c(0, ngc + 2, ngc + 2));
+                    const double qs_cold        = static_cast<double>(h_qs_c(0, 0, ngc + 2, ngc + 2));
+                    const double qs_desert      = static_cast<double>(h_qs_c(0, 0, ngc + 2, ngc + 5));
+                    const double qs_cold_desert = static_cast<double>(h_qs_c(0, 0, ngc + 2, ngc + 6));
+
+                    std::cout << "  [16C] CaLDAS & Cold-IC: 18Z_cols=" << st_day.n_soil_cols
+                              << " (mean|dw|=" << std::scientific << std::setprecision(2) << st_day.mean_abs_dw
+                              << "), 00Z_cols=" << st_night.n_soil_cols
+                              << ", t_veg_after=" << std::fixed << std::setprecision(2) << tveg_after
+                              << " | t_skin_blend=" << ts_blended << " K, q_cold=" << qs_cold
+                              << ", q_desert=" << qs_desert << ", q_cold_desert=" << qs_cold_desert << "\n";
+                    check(st_day.n_soil_cols == ccfg16.ny * ccfg16.nx && st_day.mean_abs_dw > 1.0e-4 &&
+                              st_night.n_soil_cols == 0 && tveg_after > 283.0 &&
+                              std::abs(ts_blended - 278.0) < 0.05 &&
+                              qs_cold >= 0.15 && std::abs(qs_desert - 0.04) < 1.0e-4 &&
+                              std::abs(qs_cold_desert - 0.04) < 1.0e-4,
+                          "v5.2 (16C-2): CaLDAS daytime 18Z fallback ON & 00Z night OFF, t_veg updated, cold-start t_skin blended & frozen q_soil floored (warm & cold deserts untouched)");
+                }
+
+                // [16D] load_obs_csv parses col 10 (quality) & col 11 (sat_zenith_deg) with 10-col backward compat
+                {
+                    const std::string csv16 = "/tmp/echo_t16d_obs.csv";
+                    {
+                        std::ofstream ofs(csv16);
+                        ofs << "station,lat,lon,z_m,type,value,error_std,land_mask,holdout,time_s,quality,aux_param\n";
+                        ofs << "ABI_P1," << cfg.ref_lat << "," << cfg.ref_lon << ",0.0,ABI_IR103,275.5,1.2,1.0,0,600.0,92.5,47.25\n";
+                        ofs << "METAR10," << cfg.ref_lat << "," << cfg.ref_lon << ",10.0,T2m,281.0,1.0,1.0,0,300.0\n";
+                    }
+                    std::vector<echo::da::Observation> obs16;
+                    int ho16 = 0;
+                    check(echo::io::load_obs_csv(csv16, *grid, obs16, &ho16) && obs16.size() == 2u,
+                          "v5.2 (16D-1): load_obs_csv parsed mixed 12-col & 10-col rows");
+                    std::remove(csv16.c_str());
+                    const double q_abi   = static_cast<double>(obs16[0].quality);
+                    const double zen_abi = static_cast<double>(obs16[0].aux_param);
+                    const double t_metar = static_cast<double>(obs16[1].time_s);
+                    const double zen_def = static_cast<double>(obs16[1].aux_param);
+                    std::cout << "  [16D] load_obs_csv Col 10/11: quality=" << q_abi
+                              << ", sat_zenith_deg=" << zen_abi << " | 10-col time_s=" << t_metar
+                              << ", default_aux=" << zen_def << "\n";
+                    check(std::abs(q_abi - 92.5) < 1.0e-3 && std::abs(zen_abi - 47.25) < 1.0e-3 &&
+                              std::abs(t_metar - 300.0) < 1.0e-3 && std::abs(zen_def) < 1.0e-6,
+                          "v5.2 (16D-2): load_obs_csv accurately reads col 10 quality & col 11 sat_zenith_deg with 10-col compatibility");
+                }
+
+                // [16E] Deterministic FGAT innovation recording at exact arrival time_s + Boost Manifest JSON & clock handoff
+                {
+                    echo::GridConfig fcfg16;
+                    fcfg16.nx = 10; fcfg16.ny = 10; fcfg16.nz = 12; fcfg16.n_ens = 1;
+                    fcfg16.dx = 8000.0; fcfg16.dy = 8000.0; fcfg16.z_top = 12000.0;
+                    echo::Grid fg16(fcfg16);
+                    echo::ReferenceState fr16(fg16);
+                    fr16.init_constant_N(fg16, 285.0, 0.01);
+                    echo::State fs16(fcfg16);
+                    fs16.init_moisture_from_ref(fr16);
+                    Kokkos::deep_copy(fs16.sfc.land_mask, echo::Real(1.0));
+
+                    // Two T2m obs at different arrival times: t=0 s (obs=281.5 K) & t=120 s (obs=285.5 K)
+                    // Background evolves linearly: t=0 -> 280.0 K, t=60 -> 282.0 K, t=120 -> 284.0 K.
+                    // Exact FGAT innovations: d(t=0) = +1.5 K, d(t=120) = +1.5 K (both POSITIVE -> must WARM T2m!).
+                    // (Non-FGAT evaluated at t=120 would see d(t=0) = 281.5 - 284.0 = -2.5 K -> wrong sign!)
+                    echo::da::Observation o_early{};
+                    o_early.x_m = static_cast<echo::Real>(5.5 * fcfg16.dx);
+                    o_early.y_m = static_cast<echo::Real>(5.5 * fcfg16.dy);
+                    o_early.value = echo::Real(281.5);
+                    o_early.error_std = echo::Real(0.5);
+                    o_early.land_mask = echo::Real(1.0);
+                    o_early.type = static_cast<int>(echo::da::ObsType::T2m);
+                    o_early.time_s = echo::Real(0.0);
+
+                    echo::da::Observation o_late = o_early;
+                    o_late.x_m = static_cast<echo::Real>(4.5 * fcfg16.dx);
+                    o_late.value = echo::Real(285.5);
+                    o_late.time_s = echo::Real(120.0);
+
+                    std::vector<echo::da::Observation> fgat_obs = {o_early, o_late};
+                    echo::da::EnsembleObsTrajectory fgat_traj(fgat_obs, 1);
+
+                    // Step t=0, 60, 120 s with half-width 30 s
+                    Kokkos::deep_copy(fs16.sfc.t2m, echo::Real(280.0));
+                    const int r0 = echo::da::record_obs_slot(fg16, fr16, fs16, 0.0, 30.0, fgat_traj);
+                    Kokkos::deep_copy(fs16.sfc.t2m, echo::Real(282.0));
+                    const int r1 = echo::da::record_obs_slot(fg16, fr16, fs16, 60.0, 30.0, fgat_traj);
+                    Kokkos::deep_copy(fs16.sfc.t2m, echo::Real(284.0));
+                    const int r2 = echo::da::record_obs_slot(fg16, fr16, fs16, 120.0, 30.0, fgat_traj);
+
+                    auto h_yb = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, fgat_traj.yb_vals);
+                    const double yb0 = static_cast<double>(h_yb(0, 0));
+                    const double yb1 = static_cast<double>(h_yb(1, 0));
+
+                    echo::io::Balanced3DVarConfig vcfg_fg{};
+                    echo::io::Balanced3DVarStats vst_fg{};
+                    const int n_fg = echo::io::apply_balanced_3dvar_deterministic(
+                        fg16, fr16, fgat_obs, fs16, nullptr, vcfg_fg, &vst_fg,
+                        nullptr, nullptr, nullptr, &fgat_traj, nullptr);
+                    auto h_t2_fg = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, fs16.sfc.t2m);
+                    const double dt2_fg = static_cast<double>(h_t2_fg(0, fcfg16.ng + 5, fcfg16.ng + 5)) - 284.0;
+
+                    // Verify --boost-manifest JSON parser & midnight clock handoff
+                    const std::string man16 = "/tmp/echo_t16e_boost_manifest.json";
+                    {
+                        std::ofstream ofs(man16);
+                        ofs << "{\n"
+                            << "  \"legs\": [\n"
+                            << "    {\"duration_min\": 60, \"obs_csv\": \"obs_22z.csv\", \"mrms_goes\": \"mrms_22z.nc\", \"use_fgat\": true},\n"
+                            << "    {\"duration_min\": 15, \"obs_csv\": \"obs_00z.csv\", \"mrms_goes\": \"mrms_00z.nc\", "
+                            << "\"lh_iau_radar\": \"mrms_2345z.nc\", \"lh_iau_radar_end\": \"mrms_00z.nc\", "
+                            << "\"lh_iau_minutes\": 15, \"use_fgat\": false}\n"
+                            << "  ]\n"
+                            << "}\n";
+                    }
+                    std::vector<echo::io::BoostLegConfig> legs16;
+                    const bool ok_man = echo::io::load_boost_manifest(man16, legs16);
+                    std::remove(man16.c_str());
+
+                    echo::io::CaseMetadata m_clk;
+                    m_clk.day_of_year = 338.0;
+                    m_clk.utc_hour = 21.0;
+                    m_clk.valid_time_utc = "2026-12-04T21:00:00Z";
+                    echo::io::advance_case_metadata_time(m_clk, 10800.0);  // +3h across midnight -> 2026-12-05T00:00:00Z
+
+                    std::cout << "  [16E] FGAT & Boost Manifest: rec=(" << r0 << "," << r1 << "," << r2
+                              << "), yb=(" << yb0 << "," << yb1 << "), n_fg=" << n_fg
+                              << ", dT2m_fgat=+" << std::fixed << std::setprecision(3) << dt2_fg
+                              << " K, legs=" << legs16.size() << ", clk=" << m_clk.valid_time_utc << "\n";
+                    check(r0 == 1 && r1 == 0 && r2 == 1 &&
+                              std::abs(yb0 - 280.0) < 1.0e-4 && std::abs(yb1 - 284.0) < 1.0e-4 &&
+                              n_fg == 2 && vst_fg.used_4d_traj && vst_fg.cost_monotone && dt2_fg > 0.5 &&
+                              ok_man && legs16.size() == 2u &&
+                              std::abs(legs16[0].duration_min - 60.0) < 1e-6 && legs16[0].use_fgat &&
+                              legs16[1].lh_iau_radar == "mrms_2345z.nc" &&
+                              legs16[1].lh_iau_radar_end == "mrms_00z.nc" && !legs16[1].use_fgat &&
+                              m_clk.valid_time_utc == "2026-12-05T00:00:00Z" &&
+                              std::abs(m_clk.utc_hour) < 1e-6 && std::abs(m_clk.day_of_year - 339.0) < 1e-6,
+                          "v5.2 (16E): FGAT records exact arrival-time yb & solves positive innovation; boost manifest & clock handoff exact");
+                }
             }
         }
 

@@ -101,7 +101,8 @@ template <typename IncView3D>
 inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
     const Grid& grid, const ReferenceState& ref,
     const IncView3D& d_t2m_in, const IncView3D& d_q2m_in, State& state,
-    const View3D<Real>& precip_1h_mm, Real theta_wilt, Real theta_fc) {
+    const View3D<Real>& precip_1h_mm, Real theta_wilt, Real theta_fc,
+    int day_of_year = -1, double utc_hour = -1.0) {
 
     CaldasSoilStats out;
     const int ne = grid.cfg.n_ens, nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
@@ -121,14 +122,17 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
     const Real t0_r   = static_cast<Real>(phys::T0), p0_r = static_cast<Real>(phys::p0);
     const Real cp_rd  = static_cast<Real>(phys::cp / phys::Rd), lv_rv = static_cast<Real>(phys::Lv / phys::Rv);
     const bool has_2cat = state.has_p3_2cat();
+    const bool has_solar_fallback = (day_of_year >= 1 && utc_hour >= 0.0);
 
     auto lm = state.sfc.land_mask; auto swe_v = state.sfc.snow_swe; auto sw_dn = state.sfc.sw_down;
     auto stype = state.sfc.soil_type;
     auto t2m_v = state.sfc.t2m;    auto q2m_v = state.sfc.q2m;      auto u10_v = state.sfc.u10m;
     auto v10_v = state.sfc.v10m;   auto tskin = state.sfc.t_skin;   auto tsoil = state.sfc.t_soil;
+    auto tveg  = state.sfc.t_veg;
     auto qsoil = state.sfc.q_soil; auto pip = state.pi_p;           auto qc = state.qc; auto qi = state.qi;
     auto qi2 = state.qi2;
     auto pibar = ref.pi_bar;       auto rhobar = ref.rho_bar;       auto dz_s = grid.dz_s;
+    auto lat_v = grid.lat;         auto lon_v  = grid.lon;
 
     detail::SoilStatsAccum acc;
     Kokkos::parallel_reduce(
@@ -165,12 +169,36 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
                     tsoil(e, 2, gj, gi) = Kokkos::max(Real(200.0), Kokkos::min(Real(340.0), tsoil(e, 2, gj, gi) + Real(0.15) * dt2));
                     const Real d_ts_l = (swe > Real(5.0)) ? (t0_new - t0_old) : (Real(0.80) * (t0_new - t0_old) / Real(0.75));
                     tskin(e, gj, gi)  = Kokkos::max(Real(200.0), Kokkos::min(t_skin_cap, tskin(e, gj, gi) + f_land * d_ts_l));
+                    if (tveg(e, gj, gi) > Real(150.0)) {
+                        tveg(e, gj, gi) = Kokkos::max(Real(200.0), Kokkos::min(t_soil_cap, tveg(e, gj, gi) + d_ts_l));
+                    }
                 }
 
                 // Daytime / clear / snow-free / unfrozen / dry physical gate G_soil in [0, 1]
                 if (swe >= Real(1.0) || t0_old <= Real(274.15)) continue;
                 if (has_p1h && precip_1h_mm(e, gj, gi) >= Real(0.2)) continue;
-                const Real swd = sw_dn(e, gj, gi);
+                Real swd = sw_dn(e, gj, gi);
+                if ((!Kokkos::isfinite(swd) || swd <= Real(1.0e-6)) && has_solar_fallback) {
+                    // Analytical clear-sky SW_dn fallback at cold-start t=0 before radiation has run
+                    // (uses identical solar astronomy as radiation_column.hpp:cosine_solar_zenith).
+                    constexpr double deg2rad = phys::pi_num / 180.0;
+                    const double utc_sec  = utc_hour * 3600.0;
+                    const double d_yr     = static_cast<double>(day_of_year) + utc_sec / 86400.0;
+                    const double decl     = 23.44 * deg2rad * Kokkos::sin(2.0 * phys::pi_num * (d_yr - 81.0) / 365.0);
+                    double utc_hr_mod     = Kokkos::fmod(utc_hour, 24.0);
+                    if (utc_hr_mod < 0.0) utc_hr_mod += 24.0;
+                    const double lst_hr   = utc_hr_mod + static_cast<double>(lon_v(gj, gi)) / 15.0;
+                    const double hour_ang = (lst_hr - 12.0) * (phys::pi_num / 12.0);
+                    const double phi      = static_cast<double>(lat_v(gj, gi)) * deg2rad;
+                    const double mu0      = Kokkos::sin(phi) * Kokkos::sin(decl) +
+                                            Kokkos::cos(phi) * Kokkos::cos(decl) * Kokkos::cos(hour_ang);
+                    if (mu0 > 0.0) {
+                        const double trans = Kokkos::min(0.82, 0.78 * Kokkos::exp(-0.14 / Kokkos::max(0.10, mu0)));
+                        swd = static_cast<Real>(1361.0 * mu0 * trans);
+                    } else {
+                        swd = Real(0.0);
+                    }
+                }
                 if (!Kokkos::isfinite(swd) || swd <= Real(100.0)) continue;
                 const Real g_sw = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (swd - Real(100.0)) / Real(300.0)));
 
@@ -216,20 +244,24 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
 inline CaldasSoilStats apply_caldas_soil_moisture_feedback(
     const Grid& grid, const ReferenceState& ref,
     const View3D<Real>& d_t2m_in, const View3D<Real>& d_q2m_in, State& state,
-    const View3D<Real>& precip_1h_mm = View3D<Real>{}, Real theta_wilt = Real(0.10), Real theta_fc = Real(0.36)) {
-    return apply_caldas_soil_moisture_feedback_impl(grid, ref, d_t2m_in, d_q2m_in, state, precip_1h_mm, theta_wilt, theta_fc);
+    const View3D<Real>& precip_1h_mm = View3D<Real>{}, Real theta_wilt = Real(0.10), Real theta_fc = Real(0.36),
+    int day_of_year = -1, double utc_hour = -1.0) {
+    return apply_caldas_soil_moisture_feedback_impl(
+        grid, ref, d_t2m_in, d_q2m_in, state, precip_1h_mm, theta_wilt, theta_fc, day_of_year, utc_hour);
 }
 
 inline CaldasSoilStats apply_caldas_soil_moisture_feedback(
     const Grid& grid, const ReferenceState& ref,
     const View2D<Real>& d_t2m_2d, const View2D<Real>& d_q2m_2d, State& state,
-    const View3D<Real>& precip_1h_mm = View3D<Real>{}, Real theta_wilt = Real(0.10), Real theta_fc = Real(0.36)) {
+    const View3D<Real>& precip_1h_mm = View3D<Real>{}, Real theta_wilt = Real(0.10), Real theta_fc = Real(0.36),
+    int day_of_year = -1, double utc_hour = -1.0) {
     using Unmanaged3D = Kokkos::View<Real***, Layout, MemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     const int ny = static_cast<int>(d_t2m_2d.extent(0)), nx = static_cast<int>(d_t2m_2d.extent(1));
     const bool has_q = (static_cast<int>(d_q2m_2d.extent(0)) == ny && static_cast<int>(d_q2m_2d.extent(1)) == nx);
     Unmanaged3D dt3(d_t2m_2d.data(), 1, ny, nx);
     Unmanaged3D dq3(has_q ? d_q2m_2d.data() : nullptr, has_q ? 1 : 0, has_q ? ny : 0, has_q ? nx : 0);
-    return apply_caldas_soil_moisture_feedback_impl(grid, ref, dt3, dq3, state, precip_1h_mm, theta_wilt, theta_fc);
+    return apply_caldas_soil_moisture_feedback_impl(
+        grid, ref, dt3, dq3, state, precip_1h_mm, theta_wilt, theta_fc, day_of_year, utc_hour);
 }
 
 // 2. Lean HRRR Cloud Analysis — All-NA GOES-IR + METAR Ceilometer Clearing & Stratus Building

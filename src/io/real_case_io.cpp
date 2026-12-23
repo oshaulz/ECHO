@@ -4,6 +4,7 @@
 #include "io/radar_p3_inverse.hpp"
 #include "dynamics/boundary.hpp"
 #include "dynamics/gale/gale_da.hpp"
+#include "physics/surface/surface_column.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -909,6 +910,8 @@ bool load_init_netcdf(const std::string& path,
 
     auto h_land  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.land_mask);
     auto h_sst   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.sst);
+    auto h_stype = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.soil_type);
+    auto h_beta  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.soil_avail);
     auto h_tsoil = Kokkos::create_mirror_view(state->sfc.t_soil);
     auto h_qsoil = Kokkos::create_mirror_view(state->sfc.q_soil);
     auto h_snow  = Kokkos::create_mirror_view(state->sfc.snow_swe);
@@ -965,6 +968,11 @@ bool load_init_netcdf(const std::string& path,
             Real tsk_v  = (has_tskin && v_tskin.size() == n2)
                               ? static_cast<Real>(v_tskin[id2])
                               : (is_land ? t_air2m : h_sst(j, i));
+            // Cold-start land t_skin consistency: if raw driver t_skin is anomalously colder than t2m
+            // (< t2m - 1.5 K), blend halfway toward t2m before snow/soil equilibration & sync_surface_ic_diagnostics.
+            if (!has_w && is_land && tsk_v < t2_val - Real(1.5)) {
+                tsk_v = Real(0.5) * (tsk_v + t2_val);
+            }
             Real tice_v = std::min(Real(273.15), t_air2m);
 
             // Detect single-level soil temperature broadcast (e.g. GDPS shallow TSOIL replicated across all 4 depths)
@@ -996,6 +1004,19 @@ bool load_init_netcdf(const std::string& path,
                 h_snow(e, j, i) = snow_v;
                 h_tskin(e, j, i) = tsk_init;
                 h_tice(e, j, i)  = tice_v;
+                Real ts0_ref = tsk_init;
+                const int st_loc = h_stype(j, i);
+                Real wilt_loc = Real(0.10), fc_loc = Real(0.36);
+                if (st_loc >= 1 && st_loc <= 12) {
+                    const surface::UsdaSoilProps sp = surface::usda_soil_props(st_loc);
+                    wilt_loc = sp.theta_wilt;
+                    fc_loc   = sp.theta_fc;
+                }
+                const Real f_moist_aridity = has_beta
+                    ? std::max(Real(0.0), std::min(Real(1.0), (h_beta(j, i) - Real(0.12)) / Real(0.28)))
+                    : Real(1.0);
+                const Real f_moist_eff = (snow_v > Real(0.0)) ? Real(1.0) : f_moist_aridity;
+                const Real q_cold_floor = wilt_loc + Real(0.35) * f_moist_eff * (fc_loc - wilt_loc);
                 for (int s = 0; s < SurfaceState::N_SOIL; ++s) {
                     size_t sid = (static_cast<size_t>(s) * ny + j0) * nx + i0;
                     Real ts_val = (has_tsoil && v_tsoil.size() == nsoil2)
@@ -1016,10 +1037,20 @@ bool load_init_netcdf(const std::string& path,
                     if (!has_w && s == 0 && is_land && f_sn_ic > Real(0.0) && ts_val > t_snow_top_ic) {
                         ts_val = (Real(1.0) - f_sn_ic) * ts_val + f_sn_ic * t_snow_top_ic;
                     }
+                    if (s == 0) ts0_ref = ts_val;
                     h_tsoil(e, s, j, i) = ts_val;
-                    h_qsoil(e, s, j, i) = (has_qsoil && v_qsoil.size() == nsoil2)
-                                              ? static_cast<Real>(v_qsoil[sid])
-                                              : Real(0.28);
+                    Real qs_val = (has_qsoil && v_qsoil.size() == nsoil2)
+                                      ? static_cast<Real>(v_qsoil[sid])
+                                      : Real(0.28);
+                    // Cold-start frozen/moist soil guard: when GDPS delivers liquid-only frozen soil
+                    // crushed below wilting point (< 0.08) over cold or snow-covered land, floor to
+                    // field-relevant moisture while leaving warm AND cold arid deserts untouched.
+                    if (!has_w && is_land && has_qsoil && v_qsoil.size() == nsoil2 &&
+                        f_moist_eff > Real(0.0) && qs_val < Real(0.08) &&
+                        (ts_val < Real(276.0) || ts0_ref < Real(276.0) || snow_v > Real(0.0))) {
+                        qs_val = std::max(qs_val, q_cold_floor);
+                    }
+                    h_qsoil(e, s, j, i) = qs_val;
                 }
             }
         }
@@ -1882,13 +1913,22 @@ bool load_obs_csv(const std::string& path,
             ob.land_mask = static_cast<Real>(std::max(0.0, std::min(1.0, lmk)));
             ob.type = otype;
             if (cols.size() >= 10 && !cols[9].empty()) {
-                ob.time_s = static_cast<Real>(std::stod(cols[9]));
+                try {
+                    const double tv = std::stod(cols[9]);
+                    if (std::isfinite(tv)) ob.time_s = static_cast<Real>(tv);
+                } catch (...) {}
             }
             if (cols.size() >= 11 && !cols[10].empty()) {
-                ob.quality = static_cast<Real>(std::stod(cols[10]));
+                try {
+                    const double qv = std::stod(cols[10]);
+                    if (std::isfinite(qv)) ob.quality = static_cast<Real>(qv);
+                } catch (...) {}
             }
             if (cols.size() >= 12 && !cols[11].empty()) {
-                ob.aux_param = static_cast<Real>(std::stod(cols[11]));
+                try {
+                    const double av = std::stod(cols[11]);
+                    if (std::isfinite(av)) ob.aux_param = static_cast<Real>(av);
+                } catch (...) {}
             }
             const auto obt_enum = static_cast<da::ObsType>(otype);
             if (obt_enum == da::ObsType::IPW) {
@@ -4983,6 +5023,20 @@ struct VarAbiColFetcher {
     }
 };
 
+struct VarAbiClrFetcher {
+    int a;
+    View3D<double> col;
+    ECHO_INLINE void operator()(int k, double& Tk, double& qvk, double& qck,
+                                double& qik, double& pfk, double& amk) const {
+        Tk  = col(a, k, 0);
+        qvk = col(a, k, 1);
+        qck = 0.0;
+        qik = 0.0;
+        pfk = col(a, k, 4);
+        amk = col(a, k, 5);
+    }
+};
+
 struct VarAbiRadBuf {
     int a;
     View2D<double> dn;
@@ -5057,6 +5111,7 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
         const double whf[4] = {(1.0 - wyf) * (1.0 - wxf), (1.0 - wyf) * wxf, wyf * (1.0 - wxf), wyf * wxf};
 
         double pw_col = 0.0;
+        double lwp_iwp = 0.0;
         double t_mid_sum = 0.0, t_mid_w = 0.0;
 
         for (int k = 0; k < nz; ++k) {
@@ -5094,7 +5149,8 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
             d_jpi(a, k) = 0.0;
             d_jth(a, k) = 0.0;
             d_jqv(a, k) = 0.0;
-            pw_col += qv_m * am_m;
+            pw_col  += qv_m * am_m;
+            lwp_iwp += (qc_m + qi_m) * am_m;
             if (pf_k >= 0.30 && pf_k <= 0.70) {
                 t_mid_sum += T_k * am_m;
                 t_mid_w   += am_m;
@@ -5121,14 +5177,39 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
         double dT_skin_k = 0.0;
         const double bt_bg = abi::eval_column_bt_and_jacobian_stream(
             ch, nz, fetch, ts_m, em_sfc, zen_deg, buf, writer, dT_skin_k);
+        const double bt_clr = (lwp_iwp < 1.0e-6)
+                                  ? bt_bg
+                                  : abi::eval_column_bt_stream(
+                                        ch, nz, VarAbiClrFetcher{a, d_col}, ts_m, em_sfc, zen_deg);
 
-        const double d = static_cast<double>(o.value) - bt_bg;
+        const double bt_obs = static_cast<double>(o.value);
+        const double d = bt_obs - bt_bg;
         if (!Kokkos::isfinite(d) || Kokkos::abs(d) > 65.0) {
             d_status(m) = -1;
             return;
         }
+        // Reject deep-cloud ABI_IR103 / ABI_WV pixels over a cloud-free model column (lwp+iwp < 1e-4 kg/m^2)
+        // so missing cold-start clouds never inject -2.5..-7.2 K land cooling or +2.8..+5.6 mm PWAT inflation.
+        if (lwp_iwp < 1.0e-4 && d < -8.0) {
+            d_status(m) = -1;
+            return;
+        }
+        // Zero c_tskin on cloudy innovations (d < -6 K) or IR103 cloud-vs-clear mismatch (bt_obs < T_skin - 6 K
+        // while column lwp+iwp < 1e-4) so cloudy ABI_IR103 never drives land T2m/t_skin/t_soil cooling.
+        const bool cld_mismatch_sfc = (ch == 3 && lwp_iwp < 1.0e-4 && bt_obs < ts_m - 6.0);
+        const bool zero_tskin_sens  = (d < -6.0) || cld_mismatch_sfc;
+        // Geer & Bauer (2011) symmetric cloud-error inflation: sigma_o = hypot(sig0, 0.5*(C_obs + C_bg))
+        // where C_obs = max(0, bt_clr - bt_obs), C_bg = max(0, bt_clr - bt_bg) (0 for clear-sky warm departures).
+        const double sig0   = Kokkos::max(1.0e-5, static_cast<double>(o.error_std));
+        const double c_obs  = Kokkos::max(0.0, bt_clr - bt_obs);
+        const double c_bg   = Kokkos::max(0.0, bt_clr - bt_bg);
+        const double c_sym  = 0.5 * (c_obs + c_bg);
+        const double sig_ef = Kokkos::sqrt(sig0 * sig0 + c_sym * c_sym);
+        it.inv_sig     = 1.0 / sig_ef;
+        it.inv_r       = 1.0 / (sig_ef * sig_ef);
+
         const double t_mid = (t_mid_w > 1.0e-6) ? (t_mid_sum / t_mid_w) : 255.0;
-        it.c_tskin     = dT_skin_k * (0.8 * fl);
+        it.c_tskin     = zero_tskin_sens ? 0.0 : (dT_skin_k * (0.8 * fl));
         it.abi_idx     = a;
         it.abi_pred[0] = 1.0;
         it.abi_pred[1] = (pw_col - 20.0) / 20.0;
@@ -5264,7 +5345,7 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
     auto thbar = ref.theta_bar; auto pibar = ref.pi_bar;
     auto lm = state.sfc.land_mask; auto snow = state.sfc.snow_swe;
     auto t2m = state.sfc.t2m; auto q2m = state.sfc.q2m; auto u10m = state.sfc.u10m; auto v10m = state.sfc.v10m;
-    auto tskin = state.sfc.t_skin; auto tsoil = state.sfc.t_soil;
+    auto tskin = state.sfc.t_skin; auto tsoil = state.sfc.t_soil; auto tveg = state.sfc.t_veg;
     auto thp = state.theta_p; auto pip = state.pi_p; auto qv = state.qv;
     auto d_f3 = dx.f3; auto d_sfc = dx.sfc;
 
@@ -5335,6 +5416,10 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
                                 Real(200.0), Kokkos::min(t_skin_cap, tskin(e, gj, gi) + f_land * static_cast<Real>(0.8 * dt2)));
                             tsoil(e, 0, gj, gi) = Kokkos::max(
                                 Real(200.0), Kokkos::min(t_soil_cap, tsoil(e, 0, gj, gi) + static_cast<Real>(0.8 * dt2)));
+                            if (tveg(e, gj, gi) > Real(150.0)) {
+                                tveg(e, gj, gi) = Kokkos::max(
+                                    Real(200.0), Kokkos::min(t_soil_cap, tveg(e, gj, gi) + static_cast<Real>(0.8 * dt2)));
+                            }
                         }
                     }
                     if (dq2 != 0.0) q2m(e, gj, gi) = Kokkos::max(Real(0.0), q2m(e, gj, gi) + static_cast<Real>(dq2));
@@ -5464,8 +5549,9 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
     std::vector<da::Observation> preprocessed_obs;
     const State& ens_src = (ens_bg != nullptr) ? *ens_bg : state;
     const int ne_cov = ens_src.n_ens;
-    const bool use_4d = (traj_4d != nullptr && traj_4d->n_obs > 0 && traj_4d->n_ens == ne_cov && ne_cov >= 2);
-    if (use_4d) {
+    const bool has_fgat_traj = (traj_4d != nullptr && traj_4d->n_obs > 0 && traj_4d->n_ens == ne_cov && ne_cov >= 1);
+    const bool use_4d = (has_fgat_traj && ne_cov >= 2);
+    if (has_fgat_traj) {
         src_obs_ptr = &traj_4d->obs_host;
     } else if (cfg.enable_amv_meso_qc && !obs.empty()) {
         preprocessed_obs = preprocess_and_qc_obs(grid, ref, state, obs, cfg.obs_qc_cfg, nullptr);
@@ -5492,10 +5578,10 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
     View2D<double> abi_jpi_cand, abi_jth_cand, abi_jqv_cand;
     int n_psfc = 0, n_ua = 0, n_sfc = 0, n_ipw = 0, n_abi = 0, n_rej = 0;
 
-    // Host mirrors of 4D trajectory when active
+    // Host mirrors of 4D / FGAT observation trajectory when active (supports BOTH n_ens == 1 FGAT & n_ens >= 2 4DEnVar)
     std::vector<int> h_rec_4d;
     std::vector<double> h_yb_mean_4d, h_yb_std_4d;
-    if (use_4d) {
+    if (has_fgat_traj) {
         auto m_rec = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, traj_4d->recorded);
         auto m_yb  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, traj_4d->yb_vals);
         const int n4 = traj_4d->n_obs;
@@ -5510,12 +5596,14 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             for (int e = 0; e < ne_cov; ++e) mu += static_cast<double>(m_yb(m, e));
             mu *= inv_ne;
             double vv = 0.0;
-            for (int e = 0; e < ne_cov; ++e) {
-                const double dv = static_cast<double>(m_yb(m, e)) - mu;
-                vv += dv * dv;
+            if (ne_cov >= 2) {
+                for (int e = 0; e < ne_cov; ++e) {
+                    const double dv = static_cast<double>(m_yb(m, e)) - mu;
+                    vv += dv * dv;
+                }
             }
             h_yb_mean_4d[static_cast<size_t>(m)] = mu;
-            h_yb_std_4d[static_cast<size_t>(m)]  = std::sqrt(vv / static_cast<double>(ne_cov - 1));
+            h_yb_std_4d[static_cast<size_t>(m)]  = (ne_cov >= 2) ? std::sqrt(vv / static_cast<double>(ne_cov - 1)) : 0.0;
         }
     }
 
@@ -5561,7 +5649,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         cand_idx.reserve(static_cast<size_t>(n_in));
 
         for (int m = 0; m < n_in; ++m) {
-            if (use_4d && (m >= static_cast<int>(h_rec_4d.size()) || h_rec_4d[static_cast<size_t>(m)] == 0)) {
+            if (has_fgat_traj && (m >= static_cast<int>(h_rec_4d.size()) || h_rec_4d[static_cast<size_t>(m)] == 0)) {
                 continue;
             }
             if (h_st(m) == -1) {
@@ -5579,9 +5667,18 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                     }
                     h_out(m).innov -= bias_bg;
                 }
-                if (use_4d) {
+                if (has_fgat_traj) {
                     const double bg4 = h_yb_mean_4d[static_cast<size_t>(m)] + bias_bg;
                     h_out(m).innov = static_cast<double>(ob.value) - bg4;
+                    const double max_d_fgat = (tp == da::ObsType::Psfc) ? 4000.0
+                                            : (tp == da::ObsType::Q2m || tp == da::ObsType::Qv3D) ? 0.015
+                                            : (tp == da::ObsType::T2m || tp == da::ObsType::T3D || tp == da::ObsType::Theta3D) ? 25.0
+                                            : (tp == da::ObsType::IPW) ? 40.0
+                                            : da::is_abi_obs(tp) ? 65.0 : 60.0;
+                    if (!std::isfinite(h_out(m).innov) || std::abs(h_out(m).innov) > max_d_fgat) {
+                        ++n_rej;
+                        continue;
+                    }
                 }
 
                 double sb = cfg.bg_sigma_theta_k;
@@ -6025,7 +6122,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         stats_out->cg_rel_res      = rel_res;
         stats_out->cost_monotone   = monotone;
         stats_out->hybrid_beta_eff = beta_eff;
-        stats_out->used_4d_traj    = (beta_eff > 1.0e-12 && use_4d);
+        stats_out->used_4d_traj    = has_fgat_traj;
         for (int c = 0; c < VarBCState::kNumChannels; ++c) {
             stats_out->varbc_bias_const[c] = vbc_ref.beta[c][0];
         }
@@ -6554,6 +6651,7 @@ void couple_soil_to_da_increment(const Grid& grid,
     auto swe   = state.sfc.snow_swe;
     auto tsoil = state.sfc.t_soil;
     auto tskin = state.sfc.t_skin;
+    auto tveg  = state.sfc.t_veg;
 
     Kokkos::parallel_for(
         "io.couple_soil_da",
@@ -6574,6 +6672,9 @@ void couple_soil_to_da_increment(const Grid& grid,
             tsoil(e, 0, j, i) = t0_new;
             tsoil(e, 1, j, i) = t1_new;
             tskin(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(skin_cap, tskin(e, j, i) + f_land * (t0_new - t0_old)));
+            if (tveg(e, j, i) > Real(150.0)) {
+                tveg(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(soil_cap, tveg(e, j, i) + (t0_new - t0_old)));
+            }
         });
 }
 
@@ -6596,6 +6697,7 @@ void couple_soil_from_bg_thp0(const Grid& grid,
     auto swe   = state.sfc.snow_swe;
     auto tsoil = state.sfc.t_soil;
     auto tskin = state.sfc.t_skin;
+    auto tveg  = state.sfc.t_veg;
 
     Kokkos::parallel_for(
         "io.couple_soil_da_bg0",
@@ -6616,6 +6718,9 @@ void couple_soil_from_bg_thp0(const Grid& grid,
             tsoil(e, 0, j, i) = t0_new;
             tsoil(e, 1, j, i) = t1_new;
             tskin(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(skin_cap, tskin(e, j, i) + f_land * (t0_new - t0_old)));
+            if (tveg(e, j, i) > Real(150.0)) {
+                tveg(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(soil_cap, tveg(e, j, i) + (t0_new - t0_old)));
+            }
         });
 }
 
@@ -7347,7 +7452,8 @@ bool apply_fused_radar_nudging(const std::string& path,
                 }
                 const Real z_sfc = h_zw(0, ej + ng, ei + ng);
                 for (int kr = 0; kr < nzr_eff; ++kr) {
-                    float zdbz = dbz_rad[(static_cast<size_t>(kr) * ny_r + jr) * nx_r + ir];
+                    const size_t rid = (static_cast<size_t>(kr) * ny_r + jr) * nx_r + ir;
+                    float zdbz = dbz_rad[rid];
                     if (!std::isfinite(zdbz) || zdbz <= -900.0f || zdbz >= 900.0f) continue;
                     col_mrms_cov[cid] = 1;
                     if (zdbz > -50.0f) {
@@ -7363,6 +7469,75 @@ bool apply_fused_radar_nudging(const std::string& path,
                     if (best_dz <= 1200.0 && zdbz > -150.0f) {
                         const size_t eid = (static_cast<size_t>(best_k) * ny + ej) * nx + ei;
                         if (zdbz > e_dbz_raw[eid]) e_dbz_raw[eid] = zdbz;
+                        if (zdbz >= static_cast<float>(rcfg.min_dbz) && zdbz > e_dbz[eid]) {
+                            e_dbz[eid] = zdbz;
+                            if (has_zdr && is_valid_radar_val(zdr_rad[rid]))     e_zdr[eid] = zdr_rad[rid];
+                            if (has_kdp && is_valid_radar_val(kdp_rad[rid]))     e_kdp[eid] = kdp_rad[rid];
+                            if (has_rhohv && is_valid_radar_val(rhohv_rad[rid])) e_rho[eid] = rhohv_rad[rid];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Vertically interpolate sparse MRMS levels (e.g. 10 heights) onto ALL interior ECHO k levels
+    // between bracketing valid MRMS levels (linear in dBZ vs height z_s; preserves clear-air -99 outside echo).
+    {
+        const float min_dbz_f = static_cast<float>(rcfg.min_dbz);
+        std::vector<int> hit_k;
+        hit_k.reserve(static_cast<size_t>(nz));
+        for (int ej = 0; ej < ny; ++ej) {
+            const int gj = ej + ng;
+            for (int ei = 0; ei < nx; ++ei) {
+                const size_t cid = static_cast<size_t>(ej) * nx + ei;
+                if (col_mrms_cov[cid] == 0) continue;
+                const int gi = ei + ng;
+                hit_k.clear();
+                for (int ke = 0; ke < nz; ++ke) {
+                    const size_t eid = (static_cast<size_t>(ke) * ny + ej) * nx + ei;
+                    if (e_dbz_raw[eid] > -150.0f && e_dbz_raw[eid] < 900.0f) {
+                        hit_k.push_back(ke);
+                    }
+                }
+                if (hit_k.size() < 2u) continue;
+                for (size_t idx = 0; idx + 1u < hit_k.size(); ++idx) {
+                    const int ka = hit_k[idx];
+                    const int kb = hit_k[idx + 1u];
+                    if (kb <= ka + 1) continue;
+                    const double za = static_cast<double>(h_zs(ka, gj, gi));
+                    const double zb = static_cast<double>(h_zs(kb, gj, gi));
+                    const double dz_ab = zb - za;
+                    if (dz_ab <= 1.0 || dz_ab > 3500.0) continue;
+                    const size_t eida = (static_cast<size_t>(ka) * ny + ej) * nx + ei;
+                    const size_t eidb = (static_cast<size_t>(kb) * ny + ej) * nx + ei;
+                    const float va = e_dbz_raw[eida];
+                    const float vb = e_dbz_raw[eidb];
+                    const bool echo_a = (va > -50.0f);
+                    const bool echo_b = (vb > -50.0f);
+                    for (int km = ka + 1; km < kb; ++km) {
+                        const size_t eidm = (static_cast<size_t>(km) * ny + ej) * nx + ei;
+                        if (echo_a && echo_b) {
+                            const double zm = static_cast<double>(h_zs(km, gj, gi));
+                            const float frac = static_cast<float>(std::max(0.0, std::min(1.0, (zm - za) / dz_ab)));
+                            const float vm = (1.0f - frac) * va + frac * vb;
+                            e_dbz_raw[eidm] = vm;
+                            if (vm >= min_dbz_f) {
+                                e_dbz[eidm] = vm;
+                                if (has_zdr && va >= min_dbz_f && vb >= min_dbz_f) {
+                                    e_zdr[eidm] = (1.0f - frac) * e_zdr[eida] + frac * e_zdr[eidb];
+                                }
+                                if (has_kdp && va >= min_dbz_f && vb >= min_dbz_f) {
+                                    e_kdp[eidm] = (1.0f - frac) * e_kdp[eida] + frac * e_kdp[eidb];
+                                }
+                                if (has_rhohv && va >= min_dbz_f && vb >= min_dbz_f) {
+                                    e_rho[eidm] = (1.0f - frac) * e_rho[eida] + frac * e_rho[eidb];
+                                }
+                            }
+                        } else {
+                            // Preserve confirmed clear-air (-99 dBZ) outside echo without creating false hydrometeors
+                            e_dbz_raw[eidm] = -99.0f;
+                        }
                     }
                 }
             }
@@ -7452,6 +7627,11 @@ bool apply_fused_radar_nudging(const std::string& path,
                                       static_cast<Real>(T_k)));
 
                         // Smooth rain-vs-ice partition across melting layer [271.15, 275.15 K]
+                        // with Ze-conserving power split (f^(4/7)) and softened bright-band attenuation (0.35 max)
+                        const double q_bg_tot = qr_v + qi_v + qi2_v;
+                        const double w_nudge_eff =
+                            (q_bg_tot < 1.0e-6 && w_nudge_d >= 0.5) ? std::max(w_nudge_d, 0.88) : w_nudge_d;
+
                         double f_rain = std::max(0.0, std::min(1.0, (T_k - 271.15) / 4.0));
                         const bool confirmed_heavy_rain =
                             (has_zdr && has_kdp && e_kdp[eid] > 0.5f && e_zdr[eid] > 0.8f && T_k > 268.0);
@@ -7459,7 +7639,7 @@ bool apply_fused_radar_nudging(const std::string& path,
                             f_rain = std::max(f_rain, 0.85);
                         }
                         double bb_prox = 1.0 - std::min(1.0, std::abs(T_k - 273.15) / 2.0);
-                        double ze_eff = confirmed_heavy_rain ? ze : (ze * (1.0 - 0.65 * bb_prox));
+                        double ze_eff = confirmed_heavy_rain ? ze : (ze * (1.0 - 0.35 * bb_prox));
 
                         double qr_mp = 0.0, nr_mp = 0.0;
                         radar_p3::invert_ze_to_p3_rain(ze_eff, rho_a, qr_mp, nr_mp);
@@ -7468,7 +7648,9 @@ bool apply_fused_radar_nudging(const std::string& path,
                                                      1.4e-3 * std::pow(static_cast<double>(e_kdp[eid]), 0.85) / rho_a);
                             qr_mp = 0.5 * (qr_mp + qr_kdp);
                         }
-                        double qr_tgt = f_rain * qr_mp;
+                        const double f_rain_ze = (f_rain > 0.0) ? std::pow(f_rain, 4.0 / 7.0) : 0.0;
+                        const double f_ice_ze  = (f_rain < 1.0) ? std::pow(1.0 - f_rain, 4.0 / 7.0) : 0.0;
+                        double qr_tgt = f_rain_ze * qr_mp;
 
                         double f_rime = std::max(0.0, std::min(0.95, (static_cast<double>(zdbz) - 25.0) / 30.0));
                         double rho_rime = 300.0 + 500.0 * f_rime;
@@ -7482,16 +7664,36 @@ bool apply_fused_radar_nudging(const std::string& path,
                         double qi_full = 0.0, ni_full = 0.0;
                         radar_p3::invert_ze_to_p3_ice(ze_eff, rho_a, f_rime, qi_full, ni_full,
                                                       rho_rime, T_k, qc_v + qr_v);
-                        double qi_tgt = (1.0 - f_rain) * qi_full;
+                        // Account for Field/Thompson d_eq_cap diameter cap in compute_p3_ice_ze_mm6_m3
+                        // so melting-layer & moderate-dBZ snow/graupel seeding matches forward Ze cleanly
+                        if (qi_full > radar_p3::kQTiny && f_rain < 1.0) {
+                            for (int ic = 0; ic < 2; ++ic) {
+                                const double ni_chk  = radar_p3::diagnose_p3_ni(qi_full, rho_a, f_rime);
+                                const double qir_chk = f_rime * qi_full;
+                                const double bir_chk = qir_chk / std::max(50.0, rho_rime);
+                                const double ze_chk  = ensemble::compute_p3_ice_ze_mm6_m3(
+                                    static_cast<Real>(rho_a), static_cast<Real>(qi_full),
+                                    static_cast<Real>(qir_chk), static_cast<Real>(bir_chk),
+                                    static_cast<Real>(ni_chk), static_cast<Real>(T_k),
+                                    static_cast<Real>(qc_v + qr_v));
+                                if (ze_chk > 1.0e-3 && ze_chk < 0.96 * ze_eff) {
+                                    const double scale_q = std::min(2.2, std::pow(ze_eff / ze_chk, 0.65));
+                                    qi_full = std::min(radar_p3::kQMaxHydrometeor, qi_full * scale_q);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        double qi_tgt = f_ice_ze * qi_full;
 
-                        radar_p3::nudge_p3_rain(qr_v, nr_v, qr_tgt, w_nudge_d, rho_a);
+                        radar_p3::nudge_p3_rain(qr_v, nr_v, qr_tgt, w_nudge_eff, rho_a);
                         if (has_2cat) {
                             radar_p3::nudge_p3_ice_2cat(qi_v, qir_v, bir_v, ni_v, zi1_v,
                                                         qi2_v, qir2_v, bir2_v, ni2_v, zi2_v,
-                                                        qi_tgt, f_rime, rho_rime, w_nudge_d, rho_a, has_3mom);
+                                                        qi_tgt, f_rime, rho_rime, w_nudge_eff, rho_a, has_3mom);
                         } else {
                             const double qi_pre = qi_v;
-                            radar_p3::nudge_p3_ice(qi_v, qir_v, bir_v, ni_v, qi_tgt, f_rime, rho_rime, w_nudge_d, rho_a);
+                            radar_p3::nudge_p3_ice(qi_v, qir_v, bir_v, ni_v, qi_tgt, f_rime, rho_rime, w_nudge_eff, rho_a);
                             if (has_3mom && qi_v > qi_pre) {
                                 zi1_v = radar_p3::diagnose_p3_zi(qi_v, qir_v, bir_v, ni_v, f_rime);
                             }
@@ -7515,7 +7717,7 @@ bool apply_fused_radar_nudging(const std::string& path,
                         }
 
                         radar_p3::seed_updraft_qc(qc_v, nc_v, qr_tgt, qi_tgt, static_cast<double>(zdbz),
-                                                  T_k, z_agl, 0.0, w_nudge_d);
+                                                  T_k, z_agl, 0.0, w_nudge_eff);
 
                         h_qr(e, k, gj, gi)  = StorageReal(static_cast<Real>(qr_v));
                         h_nr(e, k, gj, gi)  = StorageReal(static_cast<Real>(nr_v));
@@ -8688,7 +8890,7 @@ bool apply_gridded_radar_da(const std::string& path,
                                     (has_zdr && has_kdp && e_kdp[eid] > 0.5f && e_zdr[eid] > 0.8f && T_k > 268.0);
                                 if (confirmed_heavy_rain) f_rain = std::max(f_rain, 0.85);
                                 const double bb_prox = 1.0 - std::min(1.0, std::abs(T_k - 273.15) / 2.0);
-                                const double ze_eff = confirmed_heavy_rain ? ze : (ze * (1.0 - 0.65 * bb_prox));
+                                const double ze_eff = confirmed_heavy_rain ? ze : (ze * (1.0 - 0.35 * bb_prox));
 
                                 double qr_mp = 0.0, nr_mp = 0.0;
                                 radar_p3::invert_ze_to_p3_rain(ze_eff, rho_a, qr_mp, nr_mp);
@@ -8697,7 +8899,9 @@ bool apply_gridded_radar_da(const std::string& path,
                                                              1.4e-3 * std::pow(static_cast<double>(e_kdp[eid]), 0.85) / rho_a);
                                     qr_mp = 0.5 * (qr_mp + qr_kdp);
                                 }
-                                const double qr_tgt = f_rain * qr_mp;
+                                const double f_rain_ze = (f_rain > 0.0) ? std::pow(f_rain, 4.0 / 7.0) : 0.0;
+                                const double f_ice_ze  = (f_rain < 1.0) ? std::pow(1.0 - f_rain, 4.0 / 7.0) : 0.0;
+                                const double qr_tgt = f_rain_ze * qr_mp;
 
                                 double f_rime = std::max(0.0, std::min(0.95, (static_cast<double>(zdbz) - 25.0) / 30.0));
                                 double rho_rime = 300.0 + 500.0 * f_rime;
@@ -8711,7 +8915,25 @@ bool apply_gridded_radar_da(const std::string& path,
                                 double qi_full = 0.0, ni_full = 0.0;
                                 radar_p3::invert_ze_to_p3_ice(ze_eff, rho_a, f_rime, qi_full, ni_full,
                                                               rho_rime, T_k, qc_v + qr_v);
-                                const double qi_tgt = (1.0 - f_rain) * qi_full;
+                                if (qi_full > radar_p3::kQTiny && f_rain < 1.0) {
+                                    for (int ic = 0; ic < 2; ++ic) {
+                                        const double ni_chk  = radar_p3::diagnose_p3_ni(qi_full, rho_a, f_rime);
+                                        const double qir_chk = f_rime * qi_full;
+                                        const double bir_chk = qir_chk / std::max(50.0, rho_rime);
+                                        const double ze_chk  = ensemble::compute_p3_ice_ze_mm6_m3(
+                                            static_cast<Real>(rho_a), static_cast<Real>(qi_full),
+                                            static_cast<Real>(qir_chk), static_cast<Real>(bir_chk),
+                                            static_cast<Real>(ni_chk), static_cast<Real>(T_k),
+                                            static_cast<Real>(qc_v + qr_v));
+                                        if (ze_chk > 1.0e-3 && ze_chk < 0.96 * ze_eff) {
+                                            const double scale_q = std::min(2.2, std::pow(ze_eff / ze_chk, 0.65));
+                                            qi_full = std::min(radar_p3::kQMaxHydrometeor, qi_full * scale_q);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                                const double qi_tgt = f_ice_ze * qi_full;
 
                                 radar_p3::nudge_p3_rain(qr_v, nr_v, qr_tgt, w_p3, rho_a);
                                 if (has_2cat) {
@@ -9302,8 +9524,13 @@ void lh_iau_apply_kernel_gpu(const Grid& grid,
             if (dbz < min_dbz_f) return;
             if (z_agl < z_min_d || z_agl >= z_top1_d) return;
 
-            const double f_dbz = Kokkos::max(
+            // High-CAPE guard: smoothstep(25, 38 dBZ) with weaker base rate below 35 dBZ so weak
+            // initiating 25..34 dBZ cells in high-CAPE air don't detonate into spurious blowups.
+            const double f_dbz_lin = Kokkos::max(
                 0.0, Kokkos::min(1.0, (static_cast<double>(dbz) - min_dbz_d) / dbz_span_d));
+            const double t_wk  = Kokkos::max(0.0, Kokkos::min(1.0, (static_cast<double>(dbz) - 25.0) / 13.0));
+            const double s_wk  = t_wk * t_wk * (3.0 - 2.0 * t_wk);
+            const double f_dbz = f_dbz_lin * (0.25 + 0.75 * s_wk);
             if (f_dbz <= 0.0) return;
 
             // Relaxed Houze convective/stratiform blend (25..38 dBZ) so initiating northern cells
@@ -9419,6 +9646,7 @@ bool bin_radar_dbz_to_echo_grid(const std::string& path,
     const bool is_2d_ll = (lat_vec.size() == static_cast<size_t>(ny_r) * static_cast<size_t>(nx_r) &&
                            lon_vec.size() == static_cast<size_t>(ny_r) * static_cast<size_t>(nx_r));
 
+    std::vector<uint8_t> col_hit(static_cast<size_t>(ny) * static_cast<size_t>(nx), 0);
     for (int j = 0; j < ny_r; ++j) {
         for (int i = 0; i < nx_r; ++i) {
             double lat = 0.0, lon = 0.0;
@@ -9440,6 +9668,7 @@ bool bin_radar_dbz_to_echo_grid(const std::string& path,
             for (int kr = 0; kr < nzr_eff; ++kr) {
                 const float zdbz = dbz_rad[(static_cast<size_t>(kr) * ny_r + j) * nx_r + i];
                 if (!std::isfinite(zdbz) || zdbz <= -900.0f || zdbz >= 900.0f) continue;
+                col_hit[static_cast<size_t>(ej) * nx + ei] = 1;
                 if (static_cast<double>(z_vec[kr]) < z_sfc + 10.0) continue;
 
                 int best_k = 0;
@@ -9451,6 +9680,98 @@ bool bin_radar_dbz_to_echo_grid(const std::string& path,
                 }
                 const size_t eid = (static_cast<size_t>(best_k) * ny + ej) * nx + ei;
                 if (zdbz > e_dbz[eid]) e_dbz[eid] = zdbz;
+            }
+        }
+    }
+
+    // Horizontal gap-fill for 1D ascending rectilinear MRMS grids (eliminates Swiss-cheese holes in LH-IAU)
+    if (is_1d_ll && ny_r >= 2 && nx_r >= 2 &&
+        lat_vec.front() < lat_vec.back() && lon_vec.front() < lon_vec.back()) {
+        auto h_lat = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, grid.lat);
+        auto h_lon = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, grid.lon);
+        const float dlat_max = std::abs(lat_vec[1] - lat_vec[0]) * 1.5f;
+        const float dlon_max = std::abs(lon_vec[1] - lon_vec[0]) * 1.5f;
+        for (int ej = 0; ej < ny; ++ej) {
+            for (int ei = 0; ei < nx; ++ei) {
+                const size_t cid = static_cast<size_t>(ej) * nx + ei;
+                if (col_hit[cid] != 0) continue;
+                const float la = static_cast<float>(h_lat(ej + ng, ei + ng));
+                const float lo = static_cast<float>(h_lon(ej + ng, ei + ng));
+                if (la < lat_vec.front() - dlat_max || la > lat_vec.back() + dlat_max ||
+                    lo < lon_vec.front() - dlon_max || lo > lon_vec.back() + dlon_max) {
+                    continue;
+                }
+                auto it_y = std::lower_bound(lat_vec.begin(), lat_vec.end(), la);
+                int jr = static_cast<int>(it_y - lat_vec.begin());
+                if (jr >= ny_r) jr = ny_r - 1;
+                else if (jr > 0 && std::abs(lat_vec[jr - 1] - la) < std::abs(lat_vec[jr] - la)) --jr;
+
+                auto it_x = std::lower_bound(lon_vec.begin(), lon_vec.end(), lo);
+                int ir = static_cast<int>(it_x - lon_vec.begin());
+                if (ir >= nx_r) ir = nx_r - 1;
+                else if (ir > 0 && std::abs(lon_vec[ir - 1] - lo) < std::abs(lon_vec[ir] - lo)) --ir;
+
+                const double z_sfc = static_cast<double>(h_zw(0, ej + ng, ei + ng));
+                for (int kr = 0; kr < nzr_eff; ++kr) {
+                    const float zdbz = dbz_rad[(static_cast<size_t>(kr) * ny_r + jr) * nx_r + ir];
+                    if (!std::isfinite(zdbz) || zdbz <= -900.0f || zdbz >= 900.0f) continue;
+                    col_hit[cid] = 1;
+                    if (static_cast<double>(z_vec[kr]) < z_sfc + 10.0) continue;
+                    int best_k = 0;
+                    double best_dz = 1.0e9;
+                    for (int ke = 0; ke < nz; ++ke) {
+                        const double dz = std::abs(static_cast<double>(h_zs(ke, ej + ng, ei + ng)) -
+                                                   static_cast<double>(z_vec[kr]));
+                        if (dz < best_dz) { best_dz = dz; best_k = ke; }
+                    }
+                    const size_t eid = (static_cast<size_t>(best_k) * ny + ej) * nx + ei;
+                    if (zdbz > e_dbz[eid]) e_dbz[eid] = zdbz;
+                }
+            }
+        }
+    }
+
+    // Vertically interpolate sparse MRMS levels onto ALL interior ECHO k levels (linear in dBZ;
+    // preserves clear-air -99 outside echo so LH-IAU heats full storm columns, not thin pancake layers)
+    {
+        std::vector<int> hit_k;
+        hit_k.reserve(static_cast<size_t>(nz));
+        for (int ej = 0; ej < ny; ++ej) {
+            const int gj = ej + ng;
+            for (int ei = 0; ei < nx; ++ei) {
+                if (col_hit[static_cast<size_t>(ej) * nx + ei] == 0) continue;
+                const int gi = ei + ng;
+                hit_k.clear();
+                for (int ke = 0; ke < nz; ++ke) {
+                    const size_t eid = (static_cast<size_t>(ke) * ny + ej) * nx + ei;
+                    if (e_dbz[eid] > -900.0f && e_dbz[eid] < 900.0f) {
+                        hit_k.push_back(ke);
+                    }
+                }
+                if (hit_k.size() < 2u) continue;
+                for (size_t idx = 0; idx + 1u < hit_k.size(); ++idx) {
+                    const int ka = hit_k[idx];
+                    const int kb = hit_k[idx + 1u];
+                    if (kb <= ka + 1) continue;
+                    const double za = static_cast<double>(h_zs(ka, gj, gi));
+                    const double zb = static_cast<double>(h_zs(kb, gj, gi));
+                    const double dz_ab = zb - za;
+                    if (dz_ab <= 1.0 || dz_ab > 3500.0) continue;
+                    const float va = e_dbz[(static_cast<size_t>(ka) * ny + ej) * nx + ei];
+                    const float vb = e_dbz[(static_cast<size_t>(kb) * ny + ej) * nx + ei];
+                    const bool echo_a = (va > -50.0f);
+                    const bool echo_b = (vb > -50.0f);
+                    for (int km = ka + 1; km < kb; ++km) {
+                        const size_t eidm = (static_cast<size_t>(km) * ny + ej) * nx + ei;
+                        if (echo_a && echo_b) {
+                            const double zm = static_cast<double>(h_zs(km, gj, gi));
+                            const float frac = static_cast<float>(std::max(0.0, std::min(1.0, (zm - za) / dz_ab)));
+                            e_dbz[eidm] = (1.0f - frac) * va + frac * vb;
+                        } else {
+                            e_dbz[eidm] = -99.0f;
+                        }
+                    }
+                }
             }
         }
     }
@@ -11073,6 +11394,215 @@ bool load_restart_netcdf(const std::string& path, const Grid& grid, State& state
     (void)path; (void)grid; (void)state; (void)ref; (void)loaded_sfc_diag;
     return false;
 #endif
+}
+
+bool load_boost_manifest(const std::string& path, std::vector<BoostLegConfig>& legs_out) {
+    legs_out.clear();
+    if (path.empty()) return false;
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) {
+        std::cerr << "[ECHO IO] Failed to open boost manifest: " << path << "\n";
+        return false;
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string text = ss.str();
+    if (text.empty()) return false;
+
+    auto skip_ws = [&](size_t& p) {
+        while (p < text.size() && std::isspace(static_cast<unsigned char>(text[p]))) ++p;
+    };
+    auto parse_json_string = [&](size_t& p, std::string& out) -> bool {
+        skip_ws(p);
+        if (p >= text.size() || text[p] != '"') return false;
+        ++p;
+        out.clear();
+        while (p < text.size()) {
+            char c = text[p++];
+            if (c == '"') return true;
+            if (c == '\\' && p < text.size()) {
+                char e = text[p++];
+                if (e == 'n') out.push_back('\n');
+                else if (e == 't') out.push_back('\t');
+                else if (e == 'r') out.push_back('\r');
+                else out.push_back(e);
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    };
+    auto skip_json_value = [&](size_t& p) -> void {
+        skip_ws(p);
+        if (p >= text.size()) return;
+        if (text[p] == '"') {
+            std::string dummy;
+            (void)parse_json_string(p, dummy);
+        } else if (text[p] == '{') {
+            int depth = 0;
+            bool in_str = false;
+            while (p < text.size()) {
+                char c = text[p++];
+                if (c == '"' && (p < 2 || text[p - 2] != '\\')) in_str = !in_str;
+                else if (!in_str) {
+                    if (c == '{') ++depth;
+                    else if (c == '}' && --depth == 0) break;
+                }
+            }
+        } else if (text[p] == '[') {
+            int depth = 0;
+            bool in_str = false;
+            while (p < text.size()) {
+                char c = text[p++];
+                if (c == '"' && (p < 2 || text[p - 2] != '\\')) in_str = !in_str;
+                else if (!in_str) {
+                    if (c == '[') ++depth;
+                    else if (c == ']' && --depth == 0) break;
+                }
+            }
+        } else {
+            while (p < text.size() && text[p] != ',' && text[p] != '}' && text[p] != ']' &&
+                   !std::isspace(static_cast<unsigned char>(text[p]))) {
+                ++p;
+            }
+        }
+    };
+
+    const size_t legs_key = text.find("\"legs\"");
+    if (legs_key == std::string::npos) {
+        std::cerr << "[ECHO IO] Boost manifest missing \"legs\" array: " << path << "\n";
+        return false;
+    }
+    size_t p = legs_key + 6;
+    skip_ws(p);
+    if (p >= text.size() || text[p] != ':') return false;
+    ++p;
+    skip_ws(p);
+    if (p >= text.size() || text[p] != '[') return false;
+    ++p;
+
+    while (p < text.size()) {
+        skip_ws(p);
+        if (p >= text.size() || text[p] == ']') break;
+        if (text[p] == ',') { ++p; continue; }
+        if (text[p] != '{') return false;
+        ++p;
+
+        BoostLegConfig leg;
+        while (p < text.size()) {
+            skip_ws(p);
+            if (p >= text.size() || text[p] == '}') {
+                if (p < text.size()) ++p;
+                break;
+            }
+            if (text[p] == ',') { ++p; continue; }
+
+            std::string key;
+            if (!parse_json_string(p, key)) return false;
+            skip_ws(p);
+            if (p >= text.size() || text[p] != ':') return false;
+            ++p;
+            skip_ws(p);
+
+            auto parse_opt_str = [&](std::string& dst) -> bool {
+                if (p < text.size() && text.compare(p, 4, "null") == 0) {
+                    p += 4;
+                    dst.clear();
+                    return true;
+                }
+                return parse_json_string(p, dst);
+            };
+            auto parse_number = [&](double& dst) -> bool {
+                if (p < text.size() && text.compare(p, 4, "null") == 0) {
+                    p += 4;
+                    return true;
+                }
+                char* endp = nullptr;
+                const double val = std::strtod(text.c_str() + p, &endp);
+                if (endp == text.c_str() + p || !std::isfinite(val)) return false;
+                p = static_cast<size_t>(endp - text.c_str());
+                dst = val;
+                return true;
+            };
+
+            if (key == "duration_min") {
+                if (!parse_number(leg.duration_min)) return false;
+            } else if (key == "lh_iau_minutes") {
+                if (!parse_number(leg.lh_iau_minutes)) return false;
+            } else if (key == "obs_csv") {
+                if (!parse_opt_str(leg.obs_csv)) return false;
+            } else if (key == "mrms_goes") {
+                if (!parse_opt_str(leg.mrms_goes)) return false;
+            } else if (key == "fused_radar") {
+                if (!parse_opt_str(leg.fused_radar)) return false;
+            } else if (key == "lh_iau_radar") {
+                if (!parse_opt_str(leg.lh_iau_radar)) return false;
+            } else if (key == "lh_iau_radar_end") {
+                if (!parse_opt_str(leg.lh_iau_radar_end)) return false;
+            } else if (key == "use_fgat") {
+                if (text.compare(p, 4, "true") == 0) {
+                    leg.use_fgat = true;
+                    p += 4;
+                } else if (text.compare(p, 5, "false") == 0) {
+                    leg.use_fgat = false;
+                    p += 5;
+                } else {
+                    return false;
+                }
+            } else {
+                skip_json_value(p);
+            }
+        }
+        if (leg.duration_min < 0.0) leg.duration_min = 0.0;
+        legs_out.push_back(std::move(leg));
+    }
+
+    return !legs_out.empty();
+}
+
+void advance_case_metadata_time(CaseMetadata& meta, double delta_s) {
+    if (!std::isfinite(delta_s) || std::abs(delta_s) < 1.0e-9) return;
+    double total_hr = meta.utc_hour + delta_s / 3600.0;
+    const double day_shift = std::floor(total_hr / 24.0);
+    meta.utc_hour = total_hr - 24.0 * day_shift;
+    meta.day_of_year += day_shift;
+    while (meta.day_of_year > 365.0) meta.day_of_year -= 365.0;
+    while (meta.day_of_year < 1.0) meta.day_of_year += 365.0;
+
+    // Best-effort update of ISO-8601 valid_time_utc (YYYY-MM-DDTHH:MM:SSZ)
+    int yr = 0, mo = 0, dy = 0, hh = 0, mm = 0, ss = 0;
+    if (std::sscanf(meta.valid_time_utc.c_str(), "%d-%d-%dT%d:%d:%d",
+                    &yr, &mo, &dy, &hh, &mm, &ss) == 6) {
+        auto is_leap = [](int y) { return (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)); };
+        auto dim = [&](int y, int m) -> int {
+            static constexpr int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+            if (m < 1 || m > 12) return 30;
+            return (m == 2 && is_leap(y)) ? 29 : kDays[m - 1];
+        };
+        int64_t sec_day = static_cast<int64_t>(hh) * 3600 + static_cast<int64_t>(mm) * 60 + ss +
+                          static_cast<int64_t>(std::llround(delta_s));
+        while (sec_day >= 86400) {
+            sec_day -= 86400;
+            ++dy;
+            if (dy > dim(yr, mo)) {
+                dy = 1;
+                if (++mo > 12) { mo = 1; ++yr; }
+            }
+        }
+        while (sec_day < 0) {
+            sec_day += 86400;
+            if (--dy < 1) {
+                if (--mo < 1) { mo = 12; --yr; }
+                dy = dim(yr, mo);
+            }
+        }
+        hh = static_cast<int>(sec_day / 3600);
+        mm = static_cast<int>((sec_day % 3600) / 60);
+        ss = static_cast<int>(sec_day % 60);
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ", yr, mo, dy, hh, mm, ss);
+        meta.valid_time_utc = buf;
+    }
 }
 
 }  // namespace echo::io
