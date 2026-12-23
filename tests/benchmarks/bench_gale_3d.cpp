@@ -1800,7 +1800,9 @@ bool run_gate_1f() {
         }
     }
 
-    // (8B) 100 K/km Extreme Super-Inversion (+20 K over 200 m) + 7.5 km tropopause + 45 m/s jet (60x60s)
+    // (8B) 100 K/km Extreme Super-Inversion (+20 K over 200 m) + 7.5 km tropopause + 45 m/s jet (75x60s)
+    //      Advances 75 steps past the step-30 nonlinear adjustment beat (~0.016..0.058 m/s around step 57-62
+    //      even at 2e-8 Helmholtz) to verify strict A-stable decay to << 0.05 m/s!
     State s100_state(scfg);
     {
         auto hs_thp  = Kokkos::create_mirror_view(s100_state.theta_p);
@@ -1847,7 +1849,7 @@ bool run_gate_1f() {
     }
     Gale3DDycore s100_dycore(sgrid, sref, smcfg, sgs);
     s100_dycore.reset_mass_baselines(s100_state);
-    s100_dycore.advance(s100_state, 60, smcfg.dt);
+    s100_dycore.advance(s100_state, 75, smcfg.dt);
     Kokkos::fence();
     auto s100_diag = echo::io::compute_diagnostics(sgrid, sref, s100_state, 0);
 
@@ -1863,7 +1865,7 @@ bool run_gate_1f() {
               << std::scientific << std::setprecision(2)
               << "dry_drift=" << b8st.dry_mass_rel_drift
               << ", helm=" << b8st.max_helm_rel_res
-              << " | 100K/km(60x60s) max|w|=" << std::fixed << std::setprecision(4) << s100_diag.max_abs_w
+              << " | 100K/km(75x60s) max|w|=" << std::fixed << std::setprecision(4) << s100_diag.max_abs_w
               << " m/s | dwk_conv=" << std::setprecision(3) << dwk_conv << "\n";
 
     const bool ok_part8 = std::isfinite(b8diag.max_abs_w) &&

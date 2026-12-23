@@ -28,7 +28,7 @@ Measured on a **single 80 GB NVIDIA H100 (SM90)** with full physics (`dt = 60 s`
 | **Southern Plains 2 km** (`n_ens = 1`) | `640 × 512 × 60` (19.7M) | **`7.4 s/fh`** (`111–124 ms/step`) | **`486×` RT** | **`45 s`** for 6 h (`4.8 s` GPU RPCG 3D-Var on 2,074 obs) |
 | **Great Lakes 2 km** (`n_ens = 1`) | `720 × 480 × 60` (20.7M) | **`9.1 s/fh`** (`145 ms/step`) | **`396×` RT** | **`55 s`** for 6 h (`4.8 s` GPU RPCG 3D-Var + CaLDAS + Cloud DA) |
 | **Continental NA 2 km — v4 Baseline** | `3200 × 2560 × 60` (491.5M) | **`2.56 s/step`** (`192 MCUPS`) | **`23.4×` RT** | `48 min` / 18 h with full GPU RPCG 3D-Var on 11,403 obs |
-| **Continental NA 2 km — v5 Wave 1 (`7ed4644`)** | `3200 × 2560 × 60` (491.5M) | **`1.74 s/step`** FP32 / **`1.88 s/step`** BF16 | **`34.6×` RT** | `70.75 GiB` FP32 / **`59.72 GiB`** BF16 (`-11.03 GiB` VRAM); 180-step 0-NaN verified (`31016963`); further Step 2 `16×17` SRAM + 256-thr BF16 + 5/6-iter Helm landed in `880e289` |
+| **Continental NA 2 km — v5 (`bb58cde`)** | `3200 × 2560 × 60` (491.5M) | **`1.70 s/step`** FP32 / **`1.82 s/step`** BF16 | **`35.3×` RT** | **`281.9 MCUPS`** (`1.50×` v4), `71.16 GiB` FP32 / **`60.13 GiB`** BF16 (`-11.03 GiB` VRAM), Rockies `helm = 1.2e-4` (2× tighter), 180-step 0-NaN (`31016963`), 100% live H100 GPU gates PASS (`31058123`, `31060602`) |
 
 ## 72 h Continental 2 m Temperature (2 km North America)
 
