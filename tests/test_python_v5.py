@@ -24,6 +24,7 @@ import echo_prep
 import export_grib2
 import fetch_drivers
 import fetch_obs
+import fetch_surface_analysis
 import grid as echo_grid
 import ingest_fused_radar
 import run_rapid_cycle
@@ -1233,6 +1234,515 @@ class TestPythonV5Pipeline(unittest.TestCase):
                 self.assertLessEqual(lg["lh_iau_minutes"], 15)
                 self.assertLessEqual(lg["end_utc"], "2026-12-05T00:00:00Z")
             self.assertEqual(legs[-1]["end_utc"], "2026-12-05T00:00:00Z")
+
+    # ========================================================================
+    # 7. Wave 5.3 — Direct High-Res Surface Analysis (IMS/SNODAS, SMAP, GLSEA/OSTIA)
+    #    & Wave 5.1 — Public Satellite Sounder Fetchers (GPS-RO, ATMS/GMI)
+    # ========================================================================
+    def test_w53_ims_snodas_snow_edge_sharpening_and_thermal_cap(self) -> None:
+        import gzip
+        import tarfile
+
+        # 2 km-like 8x12 grid spanning lat [42.0, 44.0], lon [-86.0, -82.0]
+        ny, nx = 8, 12
+        lat_1d = np.linspace(42.0, 44.0, ny, dtype=np.float32)
+        lon_1d = np.linspace(-86.0, -82.0, nx, dtype=np.float32)
+        lon_2d, lat_2d = np.meshgrid(lon_1d, lat_1d)
+        land_mask = np.ones((ny, nx), dtype=np.float32)
+        land_mask[:, 10:] = 0.0  # Eastern 2 columns are water (Lake Huron)
+
+        # Coarse 15 km GDPS prior smeared snow across the southern half (lat < 43.0)
+        # AND missed snow along a narrow northern band, with overly warm t_skin = 278 K
+        fields: dict[str, np.ndarray] = {
+            "land_mask": land_mask.copy(),
+            "snow_swe": np.where(land_mask >= 0.5, 18.0, 0.0).astype(np.float32),
+            "t_skin": np.where(land_mask >= 0.5, 278.5, 276.0).astype(np.float32),
+            "t2m": np.where(land_mask >= 0.5, 276.5, 274.5).astype(np.float32),
+            "t_soil": np.full((4, ny, nx), 275.0, dtype=np.float32),
+        }
+        water_tskin_before = fields["t_skin"][land_mask < 0.5].copy()
+
+        # Build high-res IMS 1 km ESRI ASCII (.asc.gz):
+        #   south (lat < 43.0) = code 2 (snow-free land -> clears smeared GDPS snow!)
+        #   north (lat >= 43.0) = code 4 (snow-covered land)
+        ims_ny, ims_nx = 21, 41
+        ims_cs = 0.1
+        ims_rows = []
+        for r in range(ims_ny):
+            lat_r = 42.0 + (ims_ny - 1 - r) * ims_cs
+            code = "4" if lat_r >= 43.0 else "2"
+            ims_rows.append(" ".join([code] * ims_nx))
+        ims_ascii = (
+            f"ncols {ims_nx}\nnrows {ims_ny}\nxllcenter -86.0\nyllcenter 42.0\n"
+            f"cellsize {ims_cs}\nnodata_value 0\n" + "\n".join(ims_rows) + "\n"
+        )
+
+        # Build official-format SNODAS .tar containing big-endian >i2 product 1034 (SWE mm)
+        # & product 1036 (Snow Depth mm -> /1000 m) + .Hdr
+        sn_ny, sn_nx = 21, 41
+        sn_lat = np.linspace(44.0, 42.0, sn_ny)  # north -> south
+        swe_mm = np.zeros((sn_ny, sn_nx), dtype=">i2")
+        dep_mm = np.zeros((sn_ny, sn_nx), dtype=">i2")
+        for r, lv in enumerate(sn_lat):
+            if lv >= 43.0:
+                swe_mm[r, :] = 60     # 60 kg/m^2 SWE
+                dep_mm[r, :] = 240    # 0.24 m deep snowpack
+            else:
+                swe_mm[r, :] = 0
+                dep_mm[r, :] = 0
+        hdr_txt = (
+            f"Number of columns: {sn_nx}\nNumber of rows: {sn_ny}\n"
+            "Minimum x-axis coordinate: -86.0\nMaximum x-axis coordinate: -82.0\n"
+            "Minimum y-axis coordinate: 42.0\nMaximum y-axis coordinate: 44.0\n"
+            "No data value: -9999\n"
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            ims_path = Path(td) / "ims_test_1km.asc.gz"
+            ims_path.write_bytes(gzip.compress(ims_ascii.encode("ascii")))
+
+            snodas_tar = Path(td) / "SNODAS_20261205.tar"
+            with tarfile.open(str(snodas_tar), "w") as tf:
+                for name, raw in (
+                    ("us_ssmv11034tS__T0001TTNATS2026120505HP001.Hdr", hdr_txt.encode("ascii")),
+                    ("us_ssmv11034tS__T0001TTNATS2026120505HP001.dat.gz", gzip.compress(swe_mm.tobytes())),
+                    ("us_ssmv11036tS__T0001TTNATS2026120505HP001.dat.gz", gzip.compress(dep_mm.tobytes())),
+                ):
+                    ti = tarfile.TarInfo(name=name)
+                    ti.size = len(raw)
+                    import io as _io
+                    tf.addfile(ti, _io.BytesIO(raw))
+
+            ims_data = fetch_surface_analysis.load_ims_file(ims_path)
+            snodas_data = fetch_surface_analysis.load_snodas_file(snodas_tar)
+            info = fetch_surface_analysis.stamp_ims_snodas_snow(
+                fields, lat_2d, lon_2d, land_mask, ims_data=ims_data, snodas_data=snodas_data,
+            )
+
+        self.assertGreater(info["snodas_cells"], 0)
+        south_land = (land_mask >= 0.5) & (lat_2d < 42.85)
+        north_land = (land_mask >= 0.5) & (lat_2d >= 43.15)
+        water = land_mask < 0.5
+
+        # Snow-edge sharpening: smeared southern GDPS snow cleanly eliminated to 0!
+        self.assertTrue(np.all(fields["snow_swe"][south_land] == 0.0))
+        self.assertTrue(np.all(fields["snow_depth"][south_land] == 0.0))
+        self.assertTrue(np.all(fields["snow_cover"][south_land] == 0.0))
+        self.assertTrue(np.all(fields["t_skin"][south_land] > 277.0))  # Warm snow-free land preserved
+
+        # Northern deep snowpack: SNODAS 60 kg/m^2 & 0.24 m stamped + t_snow0/t_snow1/t_skin <= 273.15 K
+        self.assertTrue(np.allclose(fields["snow_swe"][north_land], 60.0, atol=1.0))
+        self.assertTrue(np.allclose(fields["snow_depth"][north_land], 0.24, atol=0.01))
+        self.assertTrue(np.all(fields["snow_cover"][north_land] >= 0.99))
+        self.assertTrue(np.all(fields["t_snow0"][north_land] <= 273.1501))
+        self.assertTrue(np.all(fields["t_snow1"][north_land] <= 273.1501))
+        self.assertTrue(np.all(fields["t_skin"][north_land] <= 273.1501))
+        self.assertTrue(np.all(fields["t_snow0"][north_land] >= 200.0))
+
+        # Water pixels strictly snow-free and water t_skin untouched
+        self.assertTrue(np.all(fields["snow_swe"][water] == 0.0))
+        self.assertTrue(np.all(fields["snow_depth"][water] == 0.0))
+        self.assertTrue(np.all(fields["snow_cover"][water] == 0.0))
+        np.testing.assert_array_equal(fields["t_skin"][water], water_tskin_before)
+
+        # Also verify IMS polar-stereographic (x_ps, y_ps) projection path stamps cleanly
+        x_ps, y_ps = fetch_surface_analysis.latlon_to_ims_polar_stereo(lat_2d, lon_2d)
+        xs_1d = np.linspace(float(np.min(x_ps)) - 5000.0, float(np.max(x_ps)) + 5000.0, 16)
+        ys_1d = np.linspace(float(np.min(y_ps)) - 5000.0, float(np.max(y_ps)) + 5000.0, 16)
+        ims_ps = {"x_ps": xs_1d, "y_ps": ys_1d, "ims_code": np.full((16, 16), 4.0, dtype=np.float32)}
+        f_ps = {"land_mask": land_mask.copy(), "snow_swe": np.zeros((ny, nx), dtype=np.float32), "t_skin": np.full((ny, nx), 277.0, dtype=np.float32)}
+        fetch_surface_analysis.stamp_ims_snodas_snow(f_ps, lat_2d, lon_2d, land_mask, ims_data=ims_ps)
+        self.assertTrue(np.all(f_ps["snow_cover"][land_mask >= 0.5] == 1.0))
+        self.assertTrue(np.all(f_ps["snow_swe"][land_mask >= 0.5] >= 10.0))
+        self.assertTrue(np.all(f_ps["t_snow0"][land_mask >= 0.5] <= 273.1501))
+
+    def test_w53_smap_soil_moisture_porosity_and_desert_preservation(self) -> None:
+        ny, nx = 4, 5
+        lat_1d = np.linspace(35.0, 38.0, ny, dtype=np.float32)
+        lon_1d = np.linspace(-116.0, -108.0, nx, dtype=np.float32)
+        lon_2d, lat_2d = np.meshgrid(lon_1d, lat_1d)
+
+        # Columns:
+        #   0: Moist Silt Loam cropland (soil_type=4, theta_sat=0.485) -> valid SMAP sfc=0.28, rz=0.34
+        #   1: Oversaturated Sand (soil_type=1, theta_sat=0.395, soil_avail=0.40) -> SMAP 0.62 clipped <= 0.395!
+        #   2: Cold arid Sand desert (soil_type=1, soil_avail=0.10, t_soil=268 K, SMAP missing NaN) -> dry prior 0.04 preserved!
+        #   3: Cold arid desert with dry SMAP retrieval (0.045) -> stays 0.045 (no wet floor!)
+        #   4: Water pixel (land_mask=0) -> untouched bit-for-bit!
+        land_mask = np.ones((ny, nx), dtype=np.float32)
+        land_mask[:, 4] = 0.0
+        soil_type = np.tile(np.array([4.0, 1.0, 1.0, 2.0, 0.0], dtype=np.float32), (ny, 1))
+        soil_avail = np.tile(np.array([0.50, 0.40, 0.10, 0.10, 1.0], dtype=np.float32), (ny, 1))
+        q_prior = np.full((4, ny, nx), 0.15, dtype=np.float32)
+        q_prior[:, :, 2] = 0.040  # Cold arid desert dry prior
+        q_prior[:, :, 3] = 0.050
+        q_prior[:, :, 4] = 0.333  # Water sentinel
+        fields: dict[str, np.ndarray] = {
+            "land_mask": land_mask,
+            "soil_type": soil_type,
+            "soil_avail": soil_avail,
+            "snow_swe": np.zeros((ny, nx), dtype=np.float32),
+            "t_soil": np.full((4, ny, nx), 268.0, dtype=np.float32),
+            "q_soil": q_prior.copy(),
+        }
+
+        sm_sfc = np.tile(np.array([0.28, 0.62, np.nan, 0.045, 0.45], dtype=np.float32), (ny, 1))
+        sm_rz = np.tile(np.array([0.34, 0.65, np.nan, 0.055, 0.45], dtype=np.float32), (ny, 1))
+        with tempfile.TemporaryDirectory() as td:
+            smap_p = Path(td) / "smap_l4_test.npz"
+            np.savez(str(smap_p), lat=lat_1d, lon=lon_1d, sm_surface=sm_sfc, sm_rootzone=sm_rz)
+            smap_data = fetch_surface_analysis.load_smap_file(smap_p)
+
+        info = fetch_surface_analysis.stamp_smap_soil_moisture(
+            fields, lat_2d, lon_2d, land_mask, smap_data=smap_data,
+        )
+        self.assertGreater(info["smap_cells"], 0)
+        q_out = fields["q_soil"]
+
+        # Col 0: Silt loam 4-layer vertical profile matches surface + root-zone weighting
+        self.assertAlmostEqual(float(q_out[0, 1, 0]), 0.28, places=4)
+        self.assertAlmostEqual(float(q_out[1, 1, 0]), 0.35 * 0.28 + 0.65 * 0.34, places=4)
+        self.assertAlmostEqual(float(q_out[2, 1, 0]), 0.34, places=4)
+        self.assertAlmostEqual(float(q_out[3, 1, 0]), 0.75 * 0.34 + 0.25 * 0.15, places=4)
+
+        # Col 1: Oversaturated Sand (theta_sat=0.395) strictly clipped to porosity (<= 0.395)
+        self.assertTrue(np.all(q_out[:, :, 1] <= 0.3951))
+        self.assertTrue(np.all(q_out[:, :, 1] >= 0.02))
+
+        # Col 2 & 3: Cold arid desert protection — stays dry (< 0.06), NEVER overwritten with spurious wet floor!
+        self.assertTrue(np.allclose(q_out[:, :, 2], 0.040, atol=1e-5))
+        self.assertTrue(np.all(q_out[:, :, 3] <= 0.060))
+        self.assertAlmostEqual(float(q_out[0, 1, 3]), 0.045, places=4)
+
+        # Col 4: Water pixels untouched bit-for-bit!
+        np.testing.assert_array_equal(q_out[:, :, 4], q_prior[:, :, 4])
+
+    def test_w53_glsea_ostia_water_mask_isolation_and_offline_fallback(self) -> None:
+        ny, nx = 6, 8
+        lat_1d = np.linspace(42.5, 45.0, ny, dtype=np.float32)
+        lon_1d = np.linspace(-87.0, -81.0, nx, dtype=np.float32)
+        lon_2d, lat_2d = np.meshgrid(lon_1d, lat_1d)
+
+        land_mask = np.ones((ny, nx), dtype=np.float32)
+        land_mask[2:4, 2:5] = 0.0   # Inland Great Lake (Michigan/Huron)
+        land_mask[2:4, 6:8] = 0.0   # Ocean/eastern water
+        lake_depth = np.zeros((ny, nx), dtype=np.float32)
+        lake_depth[2:4, 2:5] = 85.0
+
+        land = land_mask >= 0.5
+        fields: dict[str, np.ndarray] = {
+            "land_mask": land_mask.copy(),
+            "lake_depth": lake_depth.copy(),
+            "sst": np.where(land, 265.0, 275.0).astype(np.float32),
+            "t_skin": np.where(land, 266.25, 275.0).astype(np.float32),
+            "t_lake_ml": np.where(land, 0.0, 275.0).astype(np.float32),
+            "ice_frac": np.zeros((ny, nx), dtype=np.float32),
+            "h_ice": np.zeros((ny, nx), dtype=np.float32),
+            "t2m": np.full((ny, nx), 268.0, dtype=np.float32),
+        }
+        # Snapshot EVERY land pixel before stamping
+        land_before = {k: fields[k][land].copy() for k in ("sst", "t_skin", "t_lake_ml", "ice_frac", "h_ice")}
+
+        # OSTIA covers full domain (281 K, ice=0.0); GLSEA overrides Great Lakes (276.5 K, ice=0.40)
+        ostia_sst = np.full((ny, nx), 281.0, dtype=np.float32)
+        ostia_ice = np.full((ny, nx), 0.0, dtype=np.float32)
+        glsea_lat = np.linspace(42.5, 45.0, ny, dtype=np.float32)
+        glsea_lon = np.linspace(-87.0, -83.5, 5, dtype=np.float32)
+        glsea_sst_c = np.full((ny, 5), 3.35, dtype=np.float32)  # 3.35 C -> 276.5 K
+        glsea_ice_pct = np.full((ny, 5), 40.0, dtype=np.float32)  # 40% -> 0.40
+
+        with tempfile.TemporaryDirectory() as td:
+            ostia_p = Path(td) / "ostia_test.npz"
+            glsea_p = Path(td) / "glsea_test.npz"
+            np.savez(str(ostia_p), lat=lat_1d, lon=lon_1d, analysed_sst=ostia_sst, sea_ice_fraction=ostia_ice)
+            np.savez(str(glsea_p), lat=glsea_lat, lon=glsea_lon, sst=glsea_sst_c, ice_frac=glsea_ice_pct)
+
+            cyc = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+            summary = fetch_surface_analysis.apply_highres_surface_analysis(
+                fields, lat_2d, lon_2d, cyc,
+                glsea_file=glsea_p, ostia_file=ostia_p, allow_remote=False,
+            )
+            self.assertGreater(summary["water"]["glsea_cells"], 0)
+            self.assertGreater(summary["water"]["ostia_cells"], 0)
+
+            # Strict land-mask isolation: ZERO land pixel modified bit-for-bit!
+            for k, arr_before in land_before.items():
+                np.testing.assert_array_equal(fields[k][land], arr_before)
+
+            # Great Lake water cells stamped with GLSEA 276.5 K, ice_frac=0.40, h_ice > 0, t_lake_ml=276.5 K
+            gl_mask = (land_mask < 0.5) & (lake_depth > 0.0) & (lon_2d <= -83.6)
+            self.assertTrue(np.any(gl_mask))
+            self.assertTrue(np.allclose(fields["sst"][gl_mask], 276.5, atol=0.1))
+            self.assertTrue(np.allclose(fields["t_lake_ml"][gl_mask], 276.5, atol=0.1))
+            self.assertTrue(np.allclose(fields["ice_frac"][gl_mask], 0.40, atol=0.02))
+            self.assertTrue(np.all(fields["h_ice"][gl_mask] > 0.05))
+            # Ice-weighted water t_skin cooler than open-water SST when ice_frac=0.40
+            self.assertTrue(np.all(fields["t_skin"][gl_mask] < 276.0))
+
+            # Eastern ocean water cells stamped with OSTIA 281.0 K, ice_frac=0.0, h_ice=0.0
+            oc_mask = (land_mask < 0.5) & (lon_2d > -83.0)
+            self.assertTrue(np.allclose(fields["sst"][oc_mask], 281.0, atol=0.1))
+            self.assertTrue(np.allclose(fields["t_skin"][oc_mask], 281.0, atol=0.1))
+            self.assertTrue(np.all(fields["h_ice"][oc_mask] == 0.0))
+
+            # Graceful offline fallback: remote download failures NEVER crash & preserve prior
+            fields_off = {"land_mask": land_mask.copy(), "sst": np.full((ny, nx), 277.0, dtype=np.float32)}
+            with mock.patch.object(fetch_surface_analysis, "_download_bytes", return_value=None):
+                off_sum = fetch_surface_analysis.apply_highres_surface_analysis(
+                    fields_off, lat_2d, lon_2d, cyc, raw_dir=td, allow_remote=True,
+                )
+            self.assertEqual(off_sum["water"]["water_stamped_cells"], 0)
+            self.assertTrue(np.all(fields_off["sst"] == 277.0))
+
+            # Verify echo_prep.write_echo_init writes all W5.3 surface fields cleanly
+            preset = echo_grid.GridPreset(
+                name="tiny_w53", nx=nx, ny=ny, nz=4,
+                dx=2000.0, dy=2000.0, z_top=18000.0, dz_stretch=1.5,
+                ref_lat=43.75, ref_lon=-84.0, truelat1=41.0, truelat2=46.0,
+            )
+            fields.update({
+                "u": np.zeros((4, ny, nx), dtype=np.float32),
+                "v": np.zeros((4, ny, nx), dtype=np.float32),
+                "theta": np.full((4, ny, nx), 290.0, dtype=np.float32),
+                "qv": np.full((4, ny, nx), 0.004, dtype=np.float32),
+                "h_topo": np.where(land, 180.0, 0.0).astype(np.float32),
+                "snow_swe": np.zeros((ny, nx), dtype=np.float32),
+                "snow_depth": np.zeros((ny, nx), dtype=np.float32),
+                "snow_cover": np.zeros((ny, nx), dtype=np.float32),
+                "t_snow0": np.zeros((ny, nx), dtype=np.float32),
+                "t_snow1": np.zeros((ny, nx), dtype=np.float32),
+                "day_of_year": 339.0, "utc_hour": 12.0,
+                "valid_time_utc": "2026-12-05T12:00:00Z", "source_model": "TEST_W53",
+            })
+            nc_out = Path(td) / "echo_init_w53.nc"
+            echo_prep.write_echo_init(nc_out, preset, fields, dataset_cls=_FakeNCDataset)
+            with _FakeNCDataset(str(nc_out), "r") as ds:
+                for req_v in ("snow_depth", "snow_cover", "t_snow0", "t_snow1", "t_lake_ml", "h_ice", "ice_frac", "t_skin"):
+                    self.assertIn(req_v, ds.variables)
+
+    def test_w51_gpsro_parser_qc_and_12col_csv_serialization(self) -> None:
+        cyc = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+        bbox = (25.0, -125.0, 55.0, -65.0)
+
+        # Synthetic COSMIC-2 atmPrf NetCDF-like profile (heights in km -> auto-converted to m)
+        class _FakeRODS:
+            bad = 0
+            year, month, day, hour, minute, second = 2026, 12, 5, 12, 15, 0
+            rfict = 6371.0  # km
+            def __init__(self, bad_flag: int = 0) -> None:
+                self.bad = bad_flag
+                # 15 levels from 1.0 km to 29.0 km (spacing 2 km, plus a dense duplicate at 1.2 km)
+                h_km = np.array([1.0, 1.2, 3.0, 5.0, 8.0, 12.0, 18.0, 25.0, 32.0], dtype=np.float64)
+                alpha = 0.022 * np.exp(-h_km / 7.2)
+                self.variables = {
+                    "Lat": np.full_like(h_km, 41.5),
+                    "Lon": np.full_like(h_km, 272.0),  # 272 E -> -88 W normalized!
+                    "Impact_parm": 6371.0 + h_km,
+                    "Bend_ang": alpha,
+                    "Azim": np.full_like(h_km, 137.5),
+                    "L2_qual": np.full_like(h_km, 95.0),
+                }
+
+        rows = fetch_obs.parse_gpsro_netcdf_dataset(
+            _FakeRODS(bad_flag=0), bbox, cycle_utc=cyc, occ_id="C2E1_0042", thin_dz_m=600.0,
+        )
+        # 1.2 km level thinned against 1.0 km (dz=200m < 600m) -> 8 levels kept!
+        self.assertEqual(len(rows), 8)
+        self.assertTrue(all(r["type"] == "GPSRO" for r in rows))
+        self.assertTrue(all(r["station_id"] == "GPSRO_C2E1_0042" for r in rows))
+        self.assertAlmostEqual(rows[0]["lon"], -88.0, places=4)
+        self.assertAlmostEqual(rows[0]["z_m"], 1000.0, places=1)
+        self.assertAlmostEqual(rows[0]["time_s"], 900.0, places=1)
+        self.assertAlmostEqual(rows[0]["quality"], 95.0, places=1)
+        self.assertAlmostEqual(rows[0]["aux_param"], 137.5, places=1)
+        # Multipath inflation: relative error at 1 km > relative error at 18 km!
+        rel_low = rows[0]["error_std"] / rows[0]["value"]
+        rel_hi = rows[5]["error_std"] / rows[5]["value"]
+        self.assertGreater(rel_low, 3.0 * rel_hi)
+
+        # Bad occultation (bad=1) completely rejected
+        bad_rows = fetch_obs.parse_gpsro_netcdf_dataset(_FakeRODS(bad_flag=1), bbox, cycle_utc=cyc)
+        self.assertEqual(len(bad_rows), 0)
+
+        # Verify 12-column CSV serialization + local JSON offline loader + zero-crash remote fallback
+        with tempfile.TemporaryDirectory() as td:
+            csv_p = Path(td) / "gpsro_obs.csv"
+            n_a, n_h = fetch_obs.write_obs_csv(csv_p, rows, holdout_frac=0.0)
+            self.assertEqual((n_a, n_h), (8, 0))
+            with open(csv_p, "r", newline="") as f:
+                parsed = list(csv.reader(f))
+            self.assertEqual(len(parsed[0]), 12)
+            self.assertEqual(len(parsed), 9)
+            r0 = parsed[1]
+            self.assertEqual(r0[4], "GPSRO")
+            self.assertAlmostEqual(float(r0[3]), 1000.0, places=1)
+            self.assertAlmostEqual(float(r0[5]), rows[0]["value"], places=5)
+            self.assertAlmostEqual(float(r0[10]), 95.0, places=1)
+            self.assertAlmostEqual(float(r0[11]), 137.5, places=1)
+
+            # Local JSON ingestion via fetch_gpsro_obs
+            jpath = Path(td) / "cosmic2.json"
+            jpath.write_text(json.dumps([{
+                "occ_id": "C2E2_0007", "lat": 39.0, "lon": -95.0,
+                "impact_height_m": [2000.0, 6000.0, 14000.0],
+                "bending_angle_rad": [0.017, 0.009, 0.003],
+                "azimuth_deg": 210.0, "valid_utc": "2026-12-05T11:50:00Z",
+            }]), encoding="utf-8")
+            got_local = fetch_obs.fetch_gpsro_obs(bbox, cycle_utc=cyc, local_files=[jpath])
+            self.assertEqual(len(got_local), 3)
+            self.assertEqual(got_local[0]["type"], "GPSRO")
+
+            # Graceful offline fallback when remote S3 listing fails
+            with mock.patch.object(fetch_obs, "list_goes_s3_keys", side_effect=OSError("offline")):
+                self.assertEqual(fetch_obs.fetch_gpsro_obs(bbox, cycle_utc=cyc), [])
+
+    def test_w51_microwave_atms_gmi_thinning_scan_edge_qc_and_12col_csv(self) -> None:
+        cyc = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+        bbox = (25.0, -125.0, 55.0, -65.0)
+
+        # (a) Dense cluster of 25 ATMS footprints inside a 20x20 km patch -> thins to 1 per channel!
+        #     Plus scan-edge beams (beam_pos=2, 93), high-zenith (55 deg), bad Tb (420 K), bad QC
+        recs: list[dict[str, object]] = []
+        for idx in range(25):
+            la = 40.05 + (idx // 5) * 0.04
+            lo = -89.80 + (idx % 5) * 0.04
+            zen = 12.0 + 0.8 * idx  # idx=0 is most nadir (12 deg) -> should win thinning!
+            for atms_ch, tb in ((1, 210.0), (5, 252.0), (6, 238.0), (16, 225.0), (20, 244.0)):
+                recs.append({
+                    "sensor": "ATMS", "satellite": "N20", "fov_id": f"F{idx:02d}",
+                    "lat": la, "lon": lo, "atms_ch": atms_ch, "tb_k": tb,
+                    "scan_zenith_deg": zen, "beam_pos": 48, "n_scan_pos": 96,
+                    "land_mask": 1.0, "valid_utc": "2026-12-05T12:00:00Z", "quality": 98.0,
+                })
+        # Add rejected edge / bad records at a separate location (42.0, -85.0)
+        recs.extend([
+            # Scan-edge beam_pos=2 (< edge_skip=6) -> REJECTED
+            {"sensor": "ATMS", "satellite": "N20", "lat": 42.0, "lon": -85.0, "channel_id": 3, "tb_k": 240.0, "scan_zenith_deg": 45.0, "beam_pos": 2, "n_scan_pos": 96},
+            # Scan-edge beam_pos=93 (>= 90) -> REJECTED
+            {"sensor": "ATMS", "satellite": "N20", "lat": 42.0, "lon": -85.0, "channel_id": 3, "tb_k": 240.0, "scan_zenith_deg": 45.0, "beam_pos": 93, "n_scan_pos": 96},
+            # Excessive scan zenith 54 deg (> 50 deg ATMS limit) -> REJECTED
+            {"sensor": "ATMS", "satellite": "N20", "lat": 42.0, "lon": -85.0, "channel_id": 3, "tb_k": 240.0, "scan_zenith_deg": 54.0, "beam_pos": 48, "n_scan_pos": 96},
+            # Unphysical Tb 410 K -> REJECTED
+            {"sensor": "ATMS", "satellite": "N20", "lat": 42.0, "lon": -85.0, "channel_id": 3, "tb_k": 410.0, "scan_zenith_deg": 20.0, "beam_pos": 48, "n_scan_pos": 96},
+            # Bad qc_flag=1 -> REJECTED
+            {"sensor": "ATMS", "satellite": "N20", "lat": 42.0, "lon": -85.0, "channel_id": 3, "tb_k": 240.0, "scan_zenith_deg": 20.0, "beam_pos": 48, "qc_flag": 1},
+            # Valid GPM GMI conical scan (52.8 deg <= 56 deg GMI limit) at 36.0, -75.0 (ocean) -> KEPT!
+            {"sensor": "GMI", "satellite": "GPM", "fov_id": "G01", "lat": 36.0, "lon": -75.0, "gmi_ch": 8, "tb_k": 218.5, "scan_zenith_deg": 52.8, "beam_pos": 110, "n_scan_pos": 221, "land_mask": 0.0, "quality": 96.0},
+        ])
+
+        mw_rows = fetch_obs.parse_microwave_records(recs, bbox, cycle_utc=cyc, thin_km=50.0)
+        # 5 ATMS channels (thinned from 25*5=125 down to 5!) + 1 GMI ocean ch 4 = 6 rows!
+        self.assertEqual(len(mw_rows), 6)
+        self.assertTrue(all(r["type"] == "MW_TB" for r in mw_rows))
+        atms_rows = [r for r in mw_rows if r["station_id"].startswith("ATMS_")]
+        gmi_rows = [r for r in mw_rows if r["station_id"].startswith("GMI_")]
+        self.assertEqual(len(atms_rows), 5)
+        self.assertEqual(len(gmi_rows), 1)
+        # Most-nadir ATMS footprint (zenith=12.0 deg) won the 50 km thinning bin!
+        self.assertTrue(all(abs(r["aux_param"] - 12.0) < 1e-6 for r in atms_rows))
+        self.assertEqual(sorted(int(r["z_m"]) for r in atms_rows), [0, 2, 3, 4, 5])
+        self.assertEqual(int(gmi_rows[0]["z_m"]), 4)
+        self.assertAlmostEqual(gmi_rows[0]["aux_param"], 52.8, places=2)
+        self.assertAlmostEqual(gmi_rows[0]["land_mask"], 0.0, places=2)
+
+        # (b) Verify ATMS SDR & GMI L1C swath array parsers + 12-col CSV serialization
+        atms_swath = {
+            "Latitude": np.full((2, 96), 44.0, dtype=np.float32),
+            "Longitude": np.broadcast_to(np.linspace(-95.0, -75.0, 96, dtype=np.float32)[None, :], (2, 96)).copy(),
+            "BrightnessTemperature": np.full((2, 96, 22), 245.0, dtype=np.float32),
+            "SatelliteZenithAngle": np.broadcast_to(np.abs(np.linspace(-52.7, 52.7, 96, dtype=np.float32))[None, :], (2, 96)).copy(),
+        }
+        swath_rows = fetch_obs.parse_atms_sdr_dataset(atms_swath, bbox, satellite="N21", cycle_utc=cyc, thin_km=50.0)
+        self.assertGreater(len(swath_rows), 0)
+        self.assertTrue(all(r["type"] == "MW_TB" and r["aux_param"] <= 50.0 for r in swath_rows))
+        gmi_swath = {
+            "S1/Latitude": np.full((2, 24), 38.0, dtype=np.float32),
+            "S1/Longitude": np.broadcast_to(np.linspace(-92.0, -80.0, 24, dtype=np.float32)[None, :], (2, 24)).copy(),
+            "S1/Tc": np.full((2, 24, 13), 232.0, dtype=np.float32),
+            "S1/incidenceAngle": np.full((2, 24), 52.8, dtype=np.float32),
+        }
+        gmi_swath_rows = fetch_obs.parse_gmi_l1c_dataset(gmi_swath, bbox, satellite="GPM", cycle_utc=cyc, thin_km=50.0)
+        self.assertGreater(len(gmi_swath_rows), 0)
+        self.assertEqual(sorted({int(r["z_m"]) for r in gmi_swath_rows}), [0, 1, 4, 5])
+
+        with tempfile.TemporaryDirectory() as td:
+            csv_p = Path(td) / "mw_obs.csv"
+            n_a, n_h = fetch_obs.write_obs_csv(csv_p, mw_rows, holdout_frac=0.0)
+            self.assertEqual((n_a, n_h), (6, 0))
+            with open(csv_p, "r", newline="") as f:
+                parsed = list(csv.reader(f))
+            self.assertEqual(len(parsed[0]), 12)
+            self.assertEqual(len(parsed), 7)
+            for row in parsed[1:]:
+                self.assertEqual(row[4], "MW_TB")
+                self.assertIn(int(float(row[3])), {0, 1, 2, 3, 4, 5})
+                self.assertTrue(100.0 <= float(row[5]) <= 340.0)
+                self.assertGreater(float(row[6]), 0.0)
+                self.assertTrue(0.0 <= float(row[11]) <= 56.0)
+
+            # Local JSON ingestion via fetch_microwave_obs + graceful offline fallback
+            jpath = Path(td) / "atms.json"
+            jpath.write_text(json.dumps(recs[:5]), encoding="utf-8")
+            got_mw = fetch_obs.fetch_microwave_obs(bbox, cycle_utc=cyc, local_files=[jpath])
+            self.assertEqual(len(got_mw), 5)
+            with mock.patch.object(fetch_obs, "list_goes_s3_keys", side_effect=OSError("offline")):
+                self.assertEqual(fetch_obs.fetch_microwave_obs(bbox, cycle_utc=cyc), [])
+
+    def test_w51_w53_fetch_all_obs_and_echo_prep_cli_wiring(self) -> None:
+        cyc = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+        bbox = (30.0, -100.0, 50.0, -75.0)
+        fake_ro = [{
+            "station_id": "GPSRO_TEST", "lat": 40.0, "lon": -85.0, "z_m": 8000.0,
+            "type": "GPSRO", "value": 0.008, "error_std": 0.0001, "land_mask": 1.0,
+            "time_s": 0.0, "quality": 100.0, "aux_param": 90.0,
+        }]
+        fake_mw = [{
+            "station_id": "ATMS_N20_0", "lat": 41.0, "lon": -84.0, "z_m": 3.0,
+            "type": "MW_TB", "value": 241.0, "error_std": 0.85, "land_mask": 1.0,
+            "time_s": 0.0, "quality": 100.0, "aux_param": 18.0,
+        }]
+
+        # Verify fetch_all_obs wires GPS-RO & Microwave and honors opt-out booleans cleanly
+        with mock.patch.object(fetch_obs, "fetch_gpsro_obs", return_value=fake_ro) as m_ro, \
+             mock.patch.object(fetch_obs, "fetch_microwave_obs", return_value=fake_mw) as m_mw:
+            got_both = fetch_obs.fetch_all_obs(
+                bbox, cyc, include_surface=False, include_upper_air=False,
+                include_gpsro=True, include_microwave=True,
+            )
+            self.assertEqual(sorted(r["type"] for r in got_both), ["GPSRO", "MW_TB"])
+            m_ro.assert_called_once()
+            m_mw.assert_called_once()
+
+            got_none = fetch_obs.fetch_all_obs(
+                bbox, cyc, include_surface=False, include_upper_air=False,
+                include_gpsro=False, include_microwave=False,
+            )
+            self.assertEqual(got_none, [])
+
+        # Verify echo_prep.collect_wave5_sat_obs wiring & zero-crash exception resilience
+        with mock.patch.object(echo_prep, "fetch_gpsro_obs", side_effect=RuntimeError("offline")), \
+             mock.patch.object(echo_prep, "fetch_microwave_obs", return_value=fake_mw):
+            sat_rows = echo_prep.collect_wave5_sat_obs(bbox, cyc, fetch_gpsro=True, fetch_microwave=True)
+            self.assertEqual([r["type"] for r in sat_rows], ["MW_TB"])
+
+        # Verify all new CLI flags exist in echo_prep.py and fetch_obs.py --help
+        import subprocess
+        for script, expected_flags in (
+            (
+                PREP_DIR / "echo_prep.py",
+                ("--surface-analysis", "--no-surface-analysis", "--ims-file", "--snodas-file",
+                 "--smap-file", "--glsea-file", "--no-gpsro", "--no-microwave"),
+            ),
+            (
+                PREP_DIR / "fetch_obs.py",
+                ("--no-gpsro", "--no-microwave"),
+            ),
+        ):
+            proc = subprocess.run(
+                [sys.executable, str(script), "--help"],
+                capture_output=True, text=True, check=True,
+            )
+            for flag in expected_flags:
+                self.assertIn(flag, proc.stdout, f"Missing CLI flag {flag} in {script.name}")
 
 
 if __name__ == "__main__":
