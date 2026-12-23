@@ -120,6 +120,17 @@ void test_vram_budget() {
     check_cond(73.76 + b10_bf16.total_gib() < 80.0,
                "73.76 GiB 2 km NA + 10 km 24-mem BF16 Dual-Res fits inside 80 GB H100",
                "peak=" + fmt_fix(73.76 + b10_bf16.total_gib(), 2) + " / 80.00 GiB");
+
+    // Verify member-streamed CoarseEnsembleStepper::step() VRAM on 640x512x60 BF16 < 4.0 GiB
+    const double step10_gib = static_cast<double>(
+        echo::da::CoarseEnsembleStepper::compute_stepper_step_vram_bytes(640, 512, 60, 24, true)) /
+        (1024.0 * 1024.0 * 1024.0);
+    const double step12_gib = static_cast<double>(
+        echo::da::CoarseEnsembleStepper::compute_stepper_step_vram_bytes(534, 427, 60, 24, true)) /
+        (1024.0 * 1024.0 * 1024.0);
+    check_cond(step10_gib < 4.0 && step12_gib < 3.0,
+               "CoarseEnsembleStepper::step() member-streamed BF16 VRAM < 4.0 GiB on 640x512x60",
+               "10km=" + fmt_fix(step10_gib) + " GiB, 12km=" + fmt_fix(step12_gib) + " GiB");
 }
 
 // ============================================================================
@@ -245,6 +256,73 @@ void test_prolongation_restriction_adjoints() {
             check_cond(max_land_leak == 0.0, gc.name + " coastal mask exact 0.0 water->land leak in P",
                        "leak=" + fmt_sci(max_land_leak));
         }
+    }
+
+    // Dedicated sub-coarse isolated fine island / narrow inland lake coastal-isolation + adjoint check:
+    //   Coarse grid is 100% land on left half (ic < 4) & 100% water on right half (ic >= 4),
+    //   with a 2x2 fine-only inland lake inside pure coarse land AND a 2x2 fine-only island inside pure coarse water!
+    {
+        const int nx_f = 40, ny_f = 30, nx_c = 8, ny_c = 6, nz = 3;
+        echo::da::DualResConfig cfg;
+        cfg.nx_f = nx_f; cfg.ny_f = ny_f; cfg.nz = nz;
+        cfg.nx_c = nx_c; cfg.ny_c = ny_c;
+        cfg.dx_f = 2000.0; cfg.dy_f = 2000.0;
+        cfg.enable_coastal_mask = true;
+
+        echo::View2D<echo::Real> lmf("iso.lmf", ny_f, nx_f);
+        echo::View2D<echo::Real> lmc("iso.lmc", ny_c, nx_c);
+        auto h_lmf = Kokkos::create_mirror_view(lmf);
+        auto h_lmc = Kokkos::create_mirror_view(lmc);
+        for (int jc = 0; jc < ny_c; ++jc)
+            for (int ic = 0; ic < nx_c; ++ic)
+                h_lmc(jc, ic) = (ic < nx_c / 2) ? echo::Real(1.0) : echo::Real(0.0);
+        for (int jf = 0; jf < ny_f; ++jf) {
+            for (int if_ = 0; if_ < nx_f; ++if_) {
+                h_lmf(jf, if_) = (if_ < nx_f / 2) ? echo::Real(1.0) : echo::Real(0.0);
+            }
+        }
+        // Carve 2x2 fine inland lake deep inside coarse land (all 4 coarse corners are land=1)
+        for (int jf = 14; jf <= 15; ++jf)
+            for (int if_ = 7; if_ <= 8; ++if_)
+                h_lmf(jf, if_) = echo::Real(0.0);
+        // Raise 2x2 fine island deep inside coarse water (all 4 coarse corners are water=0)
+        for (int jf = 14; jf <= 15; ++jf)
+            for (int if_ = 31; if_ <= 32; ++if_)
+                h_lmf(jf, if_) = echo::Real(1.0);
+        Kokkos::deep_copy(lmf, h_lmf);
+        Kokkos::deep_copy(lmc, h_lmc);
+
+        auto z_lvl = make_z_levels(nz);
+        echo::da::DualResEnVarOp iso_op;
+        iso_op.initialize(cfg, z_lvl, lmf, echo::View2D<echo::Real>{}, lmc, echo::View2D<echo::Real>{});
+
+        // Put non-zero signal on all coarse cells; verify exact 0.0 leak onto isolated lake & isolated island!
+        echo::View2D<double> x2c("iso.x2c", ny_c, nx_c), y2f("iso.y2f", ny_f, nx_f);
+        Kokkos::deep_copy(x2c, 25.0);
+        iso_op.prolongate_2d(x2c, y2f);
+        auto h_y2f = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, y2f);
+        double max_iso_leak = 0.0;
+        for (int jf = 14; jf <= 15; ++jf) {
+            for (int if_ = 7; if_ <= 8; ++if_)   max_iso_leak = std::max(max_iso_leak, std::abs(h_y2f(jf, if_)));
+            for (int if_ = 31; if_ <= 32; ++if_) max_iso_leak = std::max(max_iso_leak, std::abs(h_y2f(jf, if_)));
+        }
+        check_cond(max_iso_leak == 0.0,
+                   "Isolated fine lake & fine island surrounded by opposite coarse mask have exact 0.0 leak",
+                   "leak=" + fmt_sci(max_iso_leak));
+
+        // Exact 3D & 2D discrete adjoint with isolated lake/island mask
+        echo::View3D<double> x3c("iso.x3c", nz, ny_c, nx_c), y3f("iso.y3f", nz, ny_f, nx_f);
+        echo::View3D<double> P3x("iso.P3x", nz, ny_f, nx_f), P3Ty("iso.P3Ty", nz, ny_c, nx_c);
+        fill_random_view(x3c, 9201ULL);
+        fill_random_view(y3f, 9202ULL);
+        iso_op.prolongate_3d(x3c, P3x);
+        iso_op.restrict_adj_3d(y3f, P3Ty);
+        const double lhs_iso = view_dot(P3x, y3f);
+        const double rhs_iso = view_dot(x3c, P3Ty);
+        const double err_iso = std::abs(lhs_iso - rhs_iso) / std::max(1.0, std::max(std::abs(lhs_iso), std::abs(rhs_iso)));
+        check_cond(err_iso < 1.0e-12,
+                   "Isolated fine lake/island coastal mask preserves exact 3D adjoint <P x_c, y_f> = <x_c, P^T y_f>",
+                   "rel_err=" + fmt_sci(err_iso));
     }
 }
 
@@ -425,42 +503,59 @@ void test_perturbation_builder_and_stepper() {
     scfg.pos_shift_std_m = 14000.0;
     stepper.init_from_coarse_background(op1, bg_c, scfg);
 
-    op1.build_perturbations(stepper.members());
-    op2.build_perturbations(stepper.members());
+    // Zero-copy bind lean StorageReal perturbations into op1 (infl=1.0) and op2 (infl=1.5)
+    stepper.bind_to_operator(op1);
+    stepper.bind_to_operator(op2);
 
-    // Verify near-zero mean of stored perturbations (exact in FP32, ~BF16 ULP tolerance when BF16=ON)
+    // Verify zero-mean centering of stored perturbations and exact 1.5x inflation via U_e_dual!
     auto h_xp1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, op1.xp_3d());
-    auto h_xp2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, op2.xp_3d());
-    double max_mean_abs = 0.0, var1 = 0.0, var2 = 0.0;
+    double max_mean_abs = 0.0;
     for (int k = 0; k < nz; ++k) {
         for (int j = 0; j < ny_c; ++j) {
             for (int i = 0; i < nx_c; ++i) {
                 double s_m = 0.0;
                 for (int m = 0; m < n_ens; ++m) {
-                    const double v1 = static_cast<double>(static_cast<float>(h_xp1(m * 4 + 0, k, j, i)));
-                    const double v2 = static_cast<double>(static_cast<float>(h_xp2(m * 4 + 0, k, j, i)));
-                    s_m  += v1;
-                    var1 += v1 * v1;
-                    var2 += v2 * v2;
+                    s_m += static_cast<double>(static_cast<float>(h_xp1(m * 4 + 0, k, j, i)));
                 }
                 max_mean_abs = std::max(max_mean_abs, std::abs(s_m / static_cast<double>(n_ens)));
             }
         }
     }
-    const double mean_tol = (sizeof(echo::StorageReal) == 2) ? 2.0e-2 : 1.0e-5;
-    const double infl_ratio = std::sqrt(var2 / std::max(1.0e-30, var1));
-    const double infl_tol = (sizeof(echo::StorageReal) == 2) ? 2.0e-2 : 1.0e-4;
-    check_cond(max_mean_abs < mean_tol,
-               "Zero-mean centering of coarse perturbations",
-               "max|mean(x')|=" + fmt_sci(max_mean_abs));
-    check_cond(std::abs(infl_ratio - 1.5) < infl_tol,
-               "Multiplicative inflation scales spread by exact 1.5x",
-               "measured_ratio=" + fmt_fix(infl_ratio, 4));
+    echo::da::DualResFieldSet g_probe("test4.gp", nz, ny_f, nx_f);
+    echo::da::DualResFieldSet dx1("test4.dx1", nz, ny_f, nx_f);
+    echo::da::DualResFieldSet dx2("test4.dx2", nz, ny_f, nx_f);
+    fill_random_view(g_probe.f3d, 4401ULL);
+    fill_random_view(g_probe.psfc, 4402ULL);
+    double vn1 = 0.0, vn2 = 0.0;
+    op1.apply_B_ens_dual(g_probe, dx1, 1.0, false, &vn1);
+    op2.apply_B_ens_dual(g_probe, dx2, 1.0, false, &vn2);
 
-    // Advance stepper by 1800 s and confirm finite, non-degenerate evolved frontal spread
+    const double mean_tol = (sizeof(echo::StorageReal) == 2) ? 2.0e-2 : 1.0e-5;
+    const double infl_ratio = std::sqrt(vn2 / std::max(1.0e-30, vn1));
+    check_cond(max_mean_abs < mean_tol,
+               "Zero-mean centering of lean StorageReal coarse perturbations",
+               "max|mean(x')|=" + fmt_sci(max_mean_abs));
+    check_cond(std::abs(infl_ratio - 1.5) < 1.0e-12,
+               "Zero-copy bound multiplicative inflation scales operator by exact 1.5x",
+               "measured_ratio=" + fmt_fix(infl_ratio, 6));
+
+    // Verify exact adjoint on zero-copy bound operator!
+    echo::da::DualResEnsCtrl v_b("test4.vb", n_ens, nz, ny_c, nx_c);
+    echo::da::DualResEnsCtrl v_ba("test4.vba", n_ens, nz, ny_c, nx_c);
+    fill_random_view(v_b.v, 4403ULL);
+    op2.apply_U_e_dual(v_b, dx2);
+    op2.apply_U_e_dual_adj(g_probe, v_ba);
+    const double lhs_b = echo::da::dot_field_set(dx2, g_probe);
+    const double rhs_b = echo::da::dot_ens_ctrl(v_b, v_ba);
+    const double err_b = std::abs(lhs_b - rhs_b) / std::max(1.0, std::max(std::abs(lhs_b), std::abs(rhs_b)));
+    check_cond(err_b < 1.0e-12,
+               "Zero-copy bound CoarseEnsembleStepper -> DualResEnVarOp exact adjoint < 1e-12",
+               "rel_err=" + fmt_sci(err_b));
+
+    // Advance stepper by 1800 s via member-streamed single-slab advection and confirm finite active spread
     stepper.step(900.0);
     stepper.step(900.0);
-    op1.build_perturbations(stepper.members());
+    stepper.bind_to_operator(op1);
     auto h_xp_adv = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, op1.xp_3d());
     double var_adv = 0.0;
     bool all_fin = true;
@@ -470,7 +565,7 @@ void test_perturbation_builder_and_stepper() {
         var_adv += val * val;
     }
     check_cond(all_fin && var_adv > 0.0,
-               "CoarseEnsembleStepper semi-Lagrangian advance stays finite with active spread",
+               "CoarseEnsembleStepper member-streamed semi-Lagrangian advance stays finite with active spread",
                "sum(x'^2)=" + fmt_fix(var_adv, 2));
 }
 
