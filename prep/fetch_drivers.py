@@ -1225,13 +1225,13 @@ def condition_cold_soil_moisture(
     if not np.any(land & (f_freeze > np.float32(0.0))):
         return q_out
 
-    # Aridity moderation so cold high-elevation arid basins are never over-moistened
+    # Aridity moderation so cold high-elevation arid basins/deserts are never over-moistened
     if soil_avail is not None:
         sa = np.asarray(soil_avail, dtype=np.float32)
-        f_moist = np.clip((sa - np.float32(0.12)) / np.float32(0.28), np.float32(0.15), np.float32(1.0))
+        f_moist = np.clip((sa - np.float32(0.12)) / np.float32(0.28), np.float32(0.0), np.float32(1.0))
     elif soil_type is not None:
         st_int = np.rint(np.asarray(soil_type, dtype=np.float32)).astype(np.int32)
-        f_moist = np.where((st_int >= 1) & (st_int <= 2), np.float32(0.15), np.float32(1.0))
+        f_moist = np.where((st_int >= 1) & (st_int <= 2), np.float32(0.05), np.float32(1.0))
     else:
         f_moist = np.ones(q2.shape, dtype=np.float32)
 
@@ -1260,6 +1260,7 @@ def regrid_surface_grib_to_echo(
     preserve_land_mask: bool = False,
     soil_type: np.ndarray | None = None,
     soil_avail: np.ndarray | None = None,
+    apply_cold_soil_floor: bool = True,
 ) -> dict[str, np.ndarray]:
     """Regrid ECCC GDPS/RDPS surface GRIB2 fields (snow_swe, t_skin, sst, ice_frac, t_soil,
     q_soil, t2m, q2m, u10m, v10m) onto ECHO's 2D (ny, nx) grid with coastline-preserving SST/ice.
@@ -1434,15 +1435,16 @@ def regrid_surface_grib_to_echo(
     if "q_soil" in out:
         if q_soil_ice_arr is not None:
             out["q_soil"] = np.clip(out["q_soil"] + q_soil_ice_arr[None, :, :], 0.02, 0.60).astype(np.float32)
-        out["q_soil"] = condition_cold_soil_moisture(
-            out["q_soil"],
-            dst_land_mask,
-            t_soil=out.get("t_soil"),
-            snow_swe=out.get("snow_swe"),
-            soil_type=soil_type,
-            soil_avail=soil_avail,
-            t2m=out.get("t2m"),
-        )
+        if apply_cold_soil_floor:
+            out["q_soil"] = condition_cold_soil_moisture(
+                out["q_soil"],
+                out.get("land_mask", dst_land_mask),
+                t_soil=out.get("t_soil"),
+                snow_swe=out.get("snow_swe"),
+                soil_type=soil_type,
+                soil_avail=soil_avail,
+                t2m=out.get("t2m"),
+            )
 
     # Derive q2m from 2m dewpoint or RH if specific humidity wasn't present
     p_pa = np.full((ny, nx), 101325.0, dtype=np.float64) if p_sfc is None else np.clip(p_sfc.astype(np.float64), 30000.0, 110000.0)
