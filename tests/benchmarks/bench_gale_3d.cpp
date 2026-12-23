@@ -2689,15 +2689,97 @@ bool run_gate_1f() {
         const bool hail_adv_ok = (w2_f <= 0.0) || (x2_f > x2_0 + 1000.0);
         const bool cirrus_ok   = (m1_f > 1.0e-4) && (z1_f > 7500.0);
 
+        // 15c. 3M P3 (zi1, zi2) qcond_mask tile-skip check (has_smoke=false -> skips clear tile (1,1)
+        //      via ice bits 6ULL while advecting active (zi1, zi2) identically!)
+        ModelConfig mc15_3m = make_mcfg15(true);
+        mc15_3m.enable_p3_3mom_ice = true;
+        State st_3m(c15, mc15_3m);
+        init_bimodal(st_3m, true);
+        {
+            auto h_zi1 = Kokkos::create_mirror_view(st_3m.zi1);
+            auto h_zi2 = Kokkos::create_mirror_view(st_3m.zi2);
+            Kokkos::deep_copy(h_zi1, StorageReal(0.0f));
+            Kokkos::deep_copy(h_zi2, StorageReal(0.0f));
+            for (int k = 0; k < c15.nz; ++k) {
+                const double zk = static_cast<double>(h_zs15(k, c15.ng, c15.ng));
+                if (zk >= 8000.0 && zk <= 10500.0) {
+                    for (int j = 2; j <= 10; ++j)
+                        for (int i = 2; i <= 10; ++i)
+                            h_zi1(0, k, c15.ng + j, c15.ng + i) = StorageReal(1.0e-12f);
+                }
+                if (zk >= 2500.0 && zk <= 4800.0) {
+                    for (int j = 2; j <= 10; ++j)
+                        for (int i = 2; i <= 10; ++i)
+                            h_zi2(0, k, c15.ng + j, c15.ng + i) = StorageReal(1.0e-9f);
+                }
+            }
+            Kokkos::deep_copy(st_3m.zi1, h_zi1);
+            Kokkos::deep_copy(st_3m.zi2, h_zi2);
+        }
+        const auto [wz1_0, zz1_0, xz1_0, mz1_0] = calc_cm(st_3m.zi1);
+        const auto [wz2_0, zz2_0, xz2_0, mz2_0] = calc_cm(st_3m.zi2);
+        (void)wz1_0; (void)zz1_0; (void)mz1_0; (void)wz2_0; (void)zz2_0; (void)mz2_0;
+        Gale3DDycore dyc_3m(g15, ref15, mc15_3m, gs15);
+        dyc_3m.set_diag_interval(1);
+        dyc_3m.import_from_state(st_3m);
+        dyc_3m.advance(st_3m, 4, 60.0);
+        Kokkos::fence();
+        const auto [wz1_f, zz1_f, xz1_f, mz1_f] = calc_cm(st_3m.zi1);
+        const auto [wz2_f, zz2_f, xz2_f, mz2_f] = calc_cm(st_3m.zi2);
+        (void)zz1_f; (void)zz2_f; (void)mz1_f; (void)mz2_f;
+        auto h_qcm_3m = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, dyc_3m.qcond_tile_mask());
+        const bool ok_15c_3m = dyc_3m.qcond_mask_valid() &&
+                               ((h_qcm_3m(0, 0) & 6ULL) == 6ULL) &&
+                               ((h_qcm_3m(1, 1) & 6ULL) == 0ULL) &&
+                               (wz1_f > 0.0) && (xz1_f > xz1_0 + 1000.0) &&
+                               ((wz2_f <= 0.0) || (xz2_f > xz2_0 + 1000.0));
+
+        // 15d. 3M P3 + Smoke in clear-air tile (1,1) (where qcond_mask(1,1) == 0ULL!):
+        //      verifies has_smoke=true disables qcond_mask skip so clear-air smoke is NEVER skipped!
+        ModelConfig mc15_smk = mc15_3m;
+        mc15_smk.enable_smoke_tracer = true;
+        State st_smk(c15, mc15_smk);
+        init_bimodal(st_smk, true);
+        {
+            auto h_smk = Kokkos::create_mirror_view(st_smk.q_smoke);
+            Kokkos::deep_copy(h_smk, StorageReal(0.0f));
+            for (int k = 0; k < c15.nz; ++k) {
+                const double zk = static_cast<double>(h_zs15(k, c15.ng, c15.ng));
+                if (zk >= 2000.0 && zk <= 5000.0) {
+                    for (int j = 20; j <= 24; ++j)
+                        for (int i = 18; i <= 22; ++i)
+                            h_smk(0, k, c15.ng + j, c15.ng + i) = StorageReal(1.0e-5f);
+                }
+            }
+            Kokkos::deep_copy(st_smk.q_smoke, h_smk);
+        }
+        const auto [wsm_0, zsm_0, xsm_0, msm_0] = calc_cm(st_smk.q_smoke);
+        (void)zsm_0; (void)msm_0;
+        Gale3DDycore dyc_smk(g15, ref15, mc15_smk, gs15);
+        dyc_smk.set_diag_interval(1);
+        dyc_smk.import_from_state(st_smk);
+        dyc_smk.advance(st_smk, 4, 60.0);
+        Kokkos::fence();
+        const auto [wsm_f, zsm_f, xsm_f, msm_f] = calc_cm(st_smk.q_smoke);
+        (void)zsm_f; (void)msm_f;
+        auto h_qcm_smk = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, dyc_smk.qcond_tile_mask());
+        const bool ok_15d_smk = dyc_smk.qcond_mask_valid() &&
+                                (h_qcm_smk(1, 1) == 0ULL) &&
+                                (wsm_f > 0.5 * wsm_0) &&
+                                (xsm_f > xsm_0 + 1000.0);
+
         ok_part15 = off_zero_vram && (off_diff15 == 0.0) && off_bit2_zero &&
                     st_on.has_p3_2cat() && dyc_on.qcond_mask_valid() &&
                     tile00_bit2 && tile11_clr &&
                     hail_sed_ok && hail_adv_ok && cirrus_ok &&
+                    ok_15c_3m && ok_15d_smk &&
                     (dd15 < 1.0e-12);
         std::cout << std::fixed << std::setprecision(1)
                   << "  Part 15 Phase-C1b 2-Cat P3 Gale3D (240s): z_ci1=" << z1_f << "m, z_hail2=" << z2_0 << "->" << z2_f
                   << "m, dx_hail2=" << (x2_f - x2_0) << "m, sfc_p=" << std::setprecision(3) << max_sfc_p
                   << "mm, mask(00/11)=" << h_qcm_on(0, 0) << "/" << h_qcm_on(1, 1)
+                  << ", 3m_dx=" << std::setprecision(0) << (xz1_f - xz1_0)
+                  << "m, smk_clr_dx=" << (xsm_f - xsm_0) << "m"
                   << ", off_diff=" << std::scientific << std::setprecision(1) << off_diff15
                   << ", dry_drift=" << dd15 << "\n";
     }

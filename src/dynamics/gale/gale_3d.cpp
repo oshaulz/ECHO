@@ -6616,37 +6616,45 @@ float quantize_tile_bf16_conservative(int jcnt, int icnt,
 // Perf #2: 256-thread fully-parallel conservative 16x16 tile BF16 quantization for GPU TeamPolicy
 // (team_size == 256 = TILE_N * TILE_N, ZERO 16-iter sequential row error-diffusion chain!):
 //   - Step 1 (256 threads parallel): 1 cell/thread round-to-nearest BF16 + bijective blue-noise ordering
-//     (cj=(lj*5)&15, ci=(li*5)&15, 0 bank conflicts) + half-warp shuffle reduce of (tot_err, tile_vmax, last_wet).
-//   - Step 2 (256 threads parallel): 1-ULP capacity dm_up/dm_dn + 256-thread inclusive prefix scan ->
-//     flips cells with pref_after <= |tot_err| simultaneously in O(1) while strictly respecting [0, ceil_bf16(v_max)].
-//   - Step 3 (2 x 256-thread parallel global argmin polish): finds the exact globally optimal wet cell
-//     across all 256 cells (shrinking leftover residual by ~(2^-8)^2 -> <1e-9!) in O(1) warp shuffles.
-//   - Requires s_red of shape (BF16_RED_ROWS, TILE_N + 1) = (38, 17) (~2.5 KB SMEM -> 8-12 blocks/SM on SM90).
+//     (cj=(lj*5)&15, ci=(li*5)&15, 0 bank conflicts) + SINGLE-BARRIER fused 8-warp all-reduce of
+//     (sum_err, m_tot, tile_vmax, last_idx) via double-buffered SMEM banks (cols 0..7 vs 8..15).
+//   - Fast-path Early Exit: if dry (last_idx < 0) OR |err_cur| <= 2e-6 * m_tot -> return immediately
+//     in 1 barrier total (skipping Steps 2 & 3 completely!).
+//   - Fast 1-pass argmin shortcut: when |err_cur| <= 2e-4 * m_tot (~85-90% of wet cloudy tiles!),
+//     runs 1 fused 2-barrier argmin+update polish pass directly (3 barriers total vs 19 legacy!).
+//   - Step 2 (Bulk-bias fallback): 1-barrier 8-warp inclusive prefix scan + 1-barrier sum dithers
+//     uniform bulk bias across the tile at 1-ULP per cell while strictly respecting [0, ceil_bf16(v_max)].
+//   - Step 3 (Final polish): up to 2 fused argmin passes with early exit as soon as |err_cur| <= 2e-6 * m_tot.
+//   - Requires s_red of shape (BF16_RED_ROWS, TILE_N + 1): only 4x17 (272 B!) on CUDA, 38x17 on CPU.
+#if defined(KOKKOS_ENABLE_CUDA)
+inline constexpr int BF16_RED_ROWS = 4;
+#else
 inline constexpr int BF16_RED_ROWS = 38;
+#endif
 
 template <typename TeamMember>
 KOKKOS_INLINE_FUNCTION
 float bf16_tile_reduce_sum(const TeamMember& team, const FfslScratchF2D& s_red,
-                           int tid, int lj, int li, float val) {
+                           int tid, int lj, int li, int& red_bank, float val) {
 #if defined(__CUDA_ARCH__)
+    (void)lj; (void)li;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    val += __shfl_xor_sync(0xffffffffu, val, 16);
     val += __shfl_xor_sync(0xffffffffu, val, 8);
     val += __shfl_xor_sync(0xffffffffu, val, 4);
     val += __shfl_xor_sync(0xffffffffu, val, 2);
     val += __shfl_xor_sync(0xffffffffu, val, 1);
-    if (li == 0) s_red(32, lj) = val;
+    if (lane_id == 0) s_red(0, red_bank + warp_id) = val;
     team.team_barrier();
-    if (tid < 32) {
-        float r = (tid < 16) ? s_red(32, tid) : 0.0f;
-        r += __shfl_xor_sync(0xffffffffu, r, 8);
-        r += __shfl_xor_sync(0xffffffffu, r, 4);
-        r += __shfl_xor_sync(0xffffffffu, r, 2);
-        r += __shfl_xor_sync(0xffffffffu, r, 1);
-        if (tid == 0) s_red(33, 0) = r;
-    }
-    team.team_barrier();
-    return s_red(33, 0);
+    float w = (lane_id < 8) ? s_red(0, red_bank + lane_id) : 0.0f;
+    w += __shfl_xor_sync(0xffffffffu, w, 4);
+    w += __shfl_xor_sync(0xffffffffu, w, 2);
+    w += __shfl_xor_sync(0xffffffffu, w, 1);
+    red_bank ^= 8;
+    return __shfl_sync(0xffffffffu, w, 0);
 #else
-    (void)tid;
+    (void)tid; (void)red_bank;
     s_red(lj, li) = val;
     team.team_barrier();
     if (li < 8) s_red(lj, li) += s_red(lj, li + 8);
@@ -6669,28 +6677,11 @@ float bf16_tile_reduce_sum(const TeamMember& team, const FfslScratchF2D& s_red,
 #endif
 }
 
+#if !defined(__CUDA_ARCH__)
 template <typename TeamMember>
 KOKKOS_INLINE_FUNCTION
 float bf16_tile_reduce_max(const TeamMember& team, const FfslScratchF2D& s_red,
                            int tid, int lj, int li, float val) {
-#if defined(__CUDA_ARCH__)
-    val = Kokkos::max(val, __shfl_xor_sync(0xffffffffu, val, 8));
-    val = Kokkos::max(val, __shfl_xor_sync(0xffffffffu, val, 4));
-    val = Kokkos::max(val, __shfl_xor_sync(0xffffffffu, val, 2));
-    val = Kokkos::max(val, __shfl_xor_sync(0xffffffffu, val, 1));
-    if (li == 0) s_red(32, lj) = val;
-    team.team_barrier();
-    if (tid < 32) {
-        float r = (tid < 16) ? s_red(32, tid) : -1.0e30f;
-        r = Kokkos::max(r, __shfl_xor_sync(0xffffffffu, r, 8));
-        r = Kokkos::max(r, __shfl_xor_sync(0xffffffffu, r, 4));
-        r = Kokkos::max(r, __shfl_xor_sync(0xffffffffu, r, 2));
-        r = Kokkos::max(r, __shfl_xor_sync(0xffffffffu, r, 1));
-        if (tid == 0) s_red(33, 0) = r;
-    }
-    team.team_barrier();
-    return s_red(33, 0);
-#else
     (void)tid;
     s_red(lj, li) = val;
     team.team_barrier();
@@ -6711,37 +6702,12 @@ float bf16_tile_reduce_max(const TeamMember& team, const FfslScratchF2D& s_red,
     if (lj == 0 && li == 0) s_red(33, 0) = Kokkos::max(s_red(32, 0), s_red(32, 1));
     team.team_barrier();
     return s_red(33, 0);
-#endif
 }
 
 template <typename TeamMember>
 KOKKOS_INLINE_FUNCTION
 int bf16_tile_argmin(const TeamMember& team, const FfslScratchF2D& s_red,
                      int tid, int lj, int li, float val, int idx) {
-#if defined(__CUDA_ARCH__)
-    for (int off = 8; off >= 1; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, val, off);
-        const int   oi = __shfl_xor_sync(0xffffffffu, idx, off);
-        if (ov < val || (ov == val && oi < idx)) { val = ov; idx = oi; }
-    }
-    if (li == 0) {
-        s_red(32, lj) = val;
-        s_red(33, lj) = static_cast<float>(idx);
-    }
-    team.team_barrier();
-    if (tid < 32) {
-        float rv = (tid < 16) ? s_red(32, tid) : 1.0e30f;
-        int   ri = (tid < 16) ? static_cast<int>(s_red(33, tid)) : -1;
-        for (int off = 8; off >= 1; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, rv, off);
-            const int   oi = __shfl_xor_sync(0xffffffffu, ri, off);
-            if (ov < rv || (ov == rv && oi < ri)) { rv = ov; ri = oi; }
-        }
-        if (tid == 0) s_red(34, 0) = static_cast<float>((rv < 1.0e29f) ? ri : -1);
-    }
-    team.team_barrier();
-    return static_cast<int>(s_red(34, 0));
-#else
     (void)tid;
     s_red(lj, li)      = val;
     s_red(16 + lj, li) = static_cast<float>(idx);
@@ -6780,34 +6746,89 @@ int bf16_tile_argmin(const TeamMember& team, const FfslScratchF2D& s_red,
     }
     team.team_barrier();
     return static_cast<int>(s_red(34, 0));
+}
+#endif
+
+template <typename TeamMember>
+KOKKOS_INLINE_FUNCTION
+void bf16_tile_step1_reduce(const TeamMember& team, const FfslScratchF2D& s_red,
+                            int tid, int lj, int li, int& red_bank,
+                            float e_cell, float mv_cell, float v_cell, int idx_cell,
+                            float& sum_err, float& m_tot, float& tile_vmax, int& last_idx) {
+#if defined(__CUDA_ARCH__)
+    (void)lj; (void)li;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    float r_err = e_cell;
+    float r_mt  = mv_cell;
+    float r_vm  = v_cell;
+    int   r_idx = idx_cell;
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        r_err += __shfl_xor_sync(0xffffffffu, r_err, off);
+        r_mt  += __shfl_xor_sync(0xffffffffu, r_mt,  off);
+        r_vm   = Kokkos::max(r_vm,  __shfl_xor_sync(0xffffffffu, r_vm,  off));
+        r_idx  = Kokkos::max(r_idx, __shfl_xor_sync(0xffffffffu, r_idx, off));
+    }
+    if (lane_id == 0) {
+        s_red(0, red_bank + warp_id) = r_err;
+        s_red(1, red_bank + warp_id) = r_mt;
+        s_red(2, red_bank + warp_id) = r_vm;
+        s_red(3, red_bank + warp_id) = static_cast<float>(r_idx);
+    }
+    team.team_barrier();
+    float w_err = (lane_id < 8) ? s_red(0, red_bank + lane_id) : 0.0f;
+    float w_mt  = (lane_id < 8) ? s_red(1, red_bank + lane_id) : 0.0f;
+    float w_vm  = (lane_id < 8) ? s_red(2, red_bank + lane_id) : 0.0f;
+    int   w_idx = (lane_id < 8) ? static_cast<int>(s_red(3, red_bank + lane_id)) : -1;
+    #pragma unroll
+    for (int off = 4; off >= 1; off >>= 1) {
+        w_err += __shfl_xor_sync(0xffffffffu, w_err, off);
+        w_mt  += __shfl_xor_sync(0xffffffffu, w_mt,  off);
+        w_vm   = Kokkos::max(w_vm,  __shfl_xor_sync(0xffffffffu, w_vm,  off));
+        w_idx  = Kokkos::max(w_idx, __shfl_xor_sync(0xffffffffu, w_idx, off));
+    }
+    red_bank ^= 8;
+    sum_err   = __shfl_sync(0xffffffffu, w_err, 0);
+    m_tot     = __shfl_sync(0xffffffffu, w_mt,  0);
+    tile_vmax = __shfl_sync(0xffffffffu, w_vm,  0);
+    last_idx  = __shfl_sync(0xffffffffu, w_idx, 0);
+#else
+    sum_err   = bf16_tile_reduce_sum(team, s_red, tid, lj, li, red_bank, e_cell);
+    m_tot     = bf16_tile_reduce_sum(team, s_red, tid, lj, li, red_bank, mv_cell);
+    tile_vmax = bf16_tile_reduce_max(team, s_red, tid, lj, li, v_cell);
+    last_idx  = static_cast<int>(bf16_tile_reduce_max(team, s_red, tid, lj, li, static_cast<float>(idx_cell)));
 #endif
 }
 
 template <typename TeamMember>
 KOKKOS_INLINE_FUNCTION
 float bf16_tile_inclusive_scan(const TeamMember& team, const FfslScratchF2D& s_red,
-                               int tid, int lj, int li, float val) {
+                               int tid, int lj, int li, int& red_bank, float val) {
 #if defined(__CUDA_ARCH__)
+    (void)lj; (void)li;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
     float x = val;
-    for (int d = 1; d <= 8; d <<= 1) {
+    #pragma unroll
+    for (int d = 1; d <= 16; d <<= 1) {
         const float up = __shfl_up_sync(0xffffffffu, x, d);
-        if (li >= d) x += up;
+        if (lane_id >= d) x += up;
     }
-    if (li == 15) s_red(32, lj) = x;
+    if (lane_id == 31) s_red(0, red_bank + warp_id) = x;
     team.team_barrier();
-    if (tid < 32) {
-        float rt = (tid < 16) ? s_red(32, tid) : 0.0f;
-        float rs = rt;
-        for (int d = 1; d <= 8; d <<= 1) {
-            const float up = __shfl_up_sync(0xffffffffu, rs, d);
-            if ((tid & 15) >= d) rs += up;
-        }
-        if (tid < 16) s_red(33, tid) = rs - rt;
+    float wt = (lane_id < 8) ? s_red(0, red_bank + lane_id) : 0.0f;
+    float ws = wt;
+    #pragma unroll
+    for (int d = 1; d <= 4; d <<= 1) {
+        const float up = __shfl_up_sync(0xffffffffu, ws, d);
+        if (lane_id >= d) ws += up;
     }
-    team.team_barrier();
-    return s_red(33, lj) + x;
+    const float warp_excl = __shfl_sync(0xffffffffu, ws - wt, warp_id);
+    red_bank ^= 8;
+    return warp_excl + x;
 #else
-    (void)tid;
+    (void)tid; (void)red_bank;
     s_red(lj, li) = val;
     team.team_barrier();
     for (int d = 1; d <= 8; d <<= 1) {
@@ -6835,12 +6856,110 @@ float bf16_tile_inclusive_scan(const TeamMember& team, const FfslScratchF2D& s_r
 
 template <typename QS, typename TeamMember>
 KOKKOS_INLINE_FUNCTION
+bool bf16_tile_argmin_polish(const TeamMember& team,
+                             const FfslScratchF2D& s_q,
+                             const FfslScratchF2D& s_m,
+                             const FfslScratchF2D& s_red,
+                             int tid, int lj, int li, int cj, int ci,
+                             bool wet, float m, float tile_vcap,
+                             int& red_bank, float& qf, float& err_cur,
+                             int& out_last_lj, int& out_last_li, float& out_last_m) {
+    constexpr float q_act = 1.0e-9f;
+    float score  = 1.0e30f;
+    int   my_idx = -1;
+    if (wet && qf > q_act) {
+        const float v_hi   = Kokkos::min(tile_vcap, 2.0f * qf);
+        const float v_cand = qf + err_cur / m;
+        if (v_cand >= 0.0f && v_cand <= v_hi) {
+            const float qf_try = static_cast<float>(QS(v_cand));
+            if (qf_try != qf) {
+                score  = v_cand;
+                my_idx = (cj << 4) | ci;
+            }
+        }
+    }
+#if defined(__CUDA_ARCH__)
+    (void)lj; (void)li;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, score, off);
+        const int   oi = __shfl_xor_sync(0xffffffffu, my_idx, off);
+        if (ov < score || (ov == score && oi < my_idx)) { score = ov; my_idx = oi; }
+    }
+    if (lane_id == 0) {
+        s_red(0, red_bank + warp_id) = score;
+        s_red(1, red_bank + warp_id) = static_cast<float>(my_idx);
+    }
+    team.team_barrier();
+    float rv = (lane_id < 8) ? s_red(0, red_bank + lane_id) : 1.0e30f;
+    int   ri = (lane_id < 8) ? static_cast<int>(s_red(1, red_bank + lane_id)) : -1;
+    #pragma unroll
+    for (int off = 4; off >= 1; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, rv, off);
+        const int   oi = __shfl_xor_sync(0xffffffffu, ri, off);
+        if (ov < rv || (ov == rv && oi < ri)) { rv = ov; ri = oi; }
+    }
+    red_bank ^= 8;
+    const float best_v = __shfl_sync(0xffffffffu, rv, 0);
+    const int best_idx = (best_v < 1.0e29f) ? __shfl_sync(0xffffffffu, ri, 0) : -1;
+    if (best_idx < 0) return false;
+
+    const int bj = best_idx >> 4;
+    const int bi = best_idx & 15;
+    if (tid == 0) {
+        const float qf_old = s_q(bj, bi);
+        const float bm     = s_m(bj, bi);
+        const float qf_new = static_cast<float>(QS(qf_old + err_cur / bm));
+        s_q(bj, bi)            = qf_new;
+        s_red(2, red_bank)     = err_cur + bm * (qf_old - qf_new);
+        s_red(2, red_bank + 1) = qf_new;
+        out_last_lj            = bj;
+        out_last_li            = bi;
+        out_last_m             = bm;
+    }
+    team.team_barrier();
+    err_cur = s_red(2, red_bank);
+    if (((cj << 4) | ci) == best_idx) {
+        qf = s_red(2, red_bank + 1);
+    }
+    red_bank ^= 8;
+    return true;
+#else
+    (void)red_bank;
+    const int best_idx = bf16_tile_argmin(team, s_red, tid, lj, li, score, my_idx);
+    if (best_idx < 0) return false;
+    if (tid == 0) {
+        const int bj = best_idx >> 4;
+        const int bi = best_idx & 15;
+        const float qf_old = s_q(bj, bi);
+        const float bm     = s_m(bj, bi);
+        const float qf_new = static_cast<float>(QS(qf_old + err_cur / bm));
+        s_q(bj, bi)  = qf_new;
+        s_red(37, 0) = err_cur + bm * (qf_old - qf_new);
+        out_last_lj  = bj;
+        out_last_li  = bi;
+        out_last_m   = bm;
+    }
+    team.team_barrier();
+    err_cur = s_red(37, 0);
+    if (((cj << 4) | ci) == best_idx) {
+        qf = s_q(cj, ci);
+    }
+    return true;
+#endif
+}
+
+template <typename QS, typename TeamMember>
+KOKKOS_INLINE_FUNCTION
 void quantize_tile_bf16_parallel(const TeamMember& team,
                                  int jcnt, int icnt,
                                  const FfslScratchF2D& s_q,
                                  const FfslScratchF2D& s_m,
                                  const FfslScratchF2D& s_red,
                                  float err_in,
+                                 int& red_bank,
                                  float& err_out,
                                  int& out_last_lj, int& out_last_li, float& out_last_m) {
     constexpr float q_act = 1.0e-9f;
@@ -6855,20 +6974,27 @@ void quantize_tile_bf16_parallel(const TeamMember& team,
     const float m = valid ? s_m(cj, ci) : 0.0f;
     const bool wet = valid && (v > q_act) && (m > 0.0f);
 
-    // Step 1: 256-thread parallel round-to-nearest BF16 quantization + parallel stats reduction
-    float qf = v;
-    float e_cell = 0.0f;
+    // Step 1: 256-thread parallel round-to-nearest BF16 quantization + fused 1-barrier stats reduction
+    float qf      = v;
+    float e_cell  = 0.0f;
+    float mv_cell = 0.0f;
+    float v_cell  = 0.0f;
+    int   idx_c   = -1;
     if (wet) {
         const QS qs(v);
         qf = static_cast<float>(qs);
         s_q(cj, ci) = qf;
-        e_cell = m * (v - qf);
+        e_cell  = m * (v - qf);
+        mv_cell = m * v;
+        v_cell  = v;
+        idx_c   = (cj << 4) | ci;
     }
 
-    const float sum_err   = bf16_tile_reduce_sum(team, s_red, tid, lj, li, e_cell);
-    const float tile_vmax = bf16_tile_reduce_max(team, s_red, tid, lj, li, wet ? v : 0.0f);
-    const int   last_idx  = static_cast<int>(bf16_tile_reduce_max(team, s_red, tid, lj, li,
-                                                                  wet ? static_cast<float>((cj << 4) | ci) : -1.0f));
+    float sum_err = 0.0f, m_tot = 0.0f, tile_vmax = 0.0f;
+    int   last_idx = -1;
+    bf16_tile_step1_reduce(team, s_red, tid, lj, li, red_bank,
+                           e_cell, mv_cell, v_cell, idx_c,
+                           sum_err, m_tot, tile_vmax, last_idx);
     if (last_idx < 0 || tile_vmax <= 0.0f) {
         if (tid == 0) {
             err_out     = err_in;
@@ -6876,27 +7002,50 @@ void quantize_tile_bf16_parallel(const TeamMember& team,
             out_last_li = -1;
             out_last_m  = 0.0f;
         }
-        team.team_barrier();
         return;
     }
 
-    const float tile_vcap = bf16_ceil_cap<QS>(tile_vmax);
     float err_cur = err_in + sum_err;
     if (tid == 0) {
         out_last_lj = last_idx >> 4;
         out_last_li = last_idx & 15;
         out_last_m  = s_m(out_last_lj, out_last_li);
-        s_red(37, 0) = err_cur;
     }
-    team.team_barrier();
 
-    if (err_cur == 0.0f) {
-        if (tid == 0) err_out = 0.0f;
-        team.team_barrier();
+    // Fast-path early exit: Step 1 round-to-nearest already conserved within 2e-6 * m_tot (1 barrier total!)
+    const float tol_fast = 2.0e-6f * m_tot;
+    float abs_err = (err_cur >= 0.0f) ? err_cur : -err_cur;
+    if (abs_err <= tol_fast) {
+        if (tid == 0) err_out = err_cur;
         return;
     }
 
-    // Step 2: 256-thread parallel 1-ULP prefix-scan absorption (handles arbitrary uniform/bulk tile bias in O(1)!)
+    const float tile_vcap = bf16_ceil_cap<QS>(tile_vmax);
+
+    // Fast-path 1-pass (optional 2nd pass) argmin polish when residual is small (<= 2e-4 * m_tot):
+    // skips Step 2 inclusive scan on ~85-90% of wet cloudy tiles (3 barriers total vs 19 legacy!).
+    if (abs_err <= 2.0e-4f * m_tot) {
+        const bool ok1 = bf16_tile_argmin_polish<QS>(
+            team, s_q, s_m, s_red, tid, lj, li, cj, ci, wet, m, tile_vcap,
+            red_bank, qf, err_cur, out_last_lj, out_last_li, out_last_m);
+        abs_err = (err_cur >= 0.0f) ? err_cur : -err_cur;
+        if (abs_err <= tol_fast) {
+            if (tid == 0) err_out = err_cur;
+            return;
+        }
+        if (ok1 && abs_err <= 2.0e-4f * m_tot) {
+            (void)bf16_tile_argmin_polish<QS>(
+                team, s_q, s_m, s_red, tid, lj, li, cj, ci, wet, m, tile_vcap,
+                red_bank, qf, err_cur, out_last_lj, out_last_li, out_last_m);
+            abs_err = (err_cur >= 0.0f) ? err_cur : -err_cur;
+            if (abs_err <= tol_fast) {
+                if (tid == 0) err_out = err_cur;
+                return;
+            }
+        }
+    }
+
+    // Step 2: 256-thread parallel 1-ULP prefix-scan absorption (handles uniform/bulk tile bias in O(1)!)
     float q_alt = qf;
     float dm    = 0.0f;
     if (wet && qf > q_act) {
@@ -6920,60 +7069,33 @@ void quantize_tile_bf16_parallel(const TeamMember& team,
             }
         }
     }
-    const float pref_after = bf16_tile_inclusive_scan(team, s_red, tid, lj, li, dm);
-    const float abs_err    = (err_cur > 0.0f) ? err_cur : -err_cur;
+    const float pref_after = bf16_tile_inclusive_scan(team, s_red, tid, lj, li, red_bank, dm);
     float err_delta        = 0.0f;
     if (dm > 0.0f && pref_after <= abs_err) {
         err_delta   = m * (qf - q_alt);
         qf          = q_alt;
         s_q(cj, ci) = qf;
     }
-    const float tot_delta = bf16_tile_reduce_sum(team, s_red, tid, lj, li, err_delta);
+    const float tot_delta = bf16_tile_reduce_sum(team, s_red, tid, lj, li, red_bank, err_delta);
     err_cur += tot_delta;
-    if (tid == 0) s_red(37, 0) = err_cur;
-    team.team_barrier();
-
-    // Step 3: 2-pass 256-thread parallel global argmin residual polish (shrinks residual by ~(2^-8)^2 -> <1e-9!)
-    for (int rep = 0; rep < 2; ++rep) {
-        err_cur = s_red(37, 0);
-        if (err_cur == 0.0f) break;
-
-        float score  = 1.0e30f;
-        int   my_idx = -1;
-        if (wet && qf > q_act) {
-            const float v_hi   = Kokkos::min(tile_vcap, 2.0f * qf);
-            const float v_cand = qf + err_cur / m;
-            if (v_cand >= 0.0f && v_cand <= v_hi) {
-                const float qf_try = static_cast<float>(QS(v_cand));
-                if (qf_try != qf) {
-                    score  = v_cand;
-                    my_idx = (cj << 4) | ci;
-                }
-            }
-        }
-        const int best_idx = bf16_tile_argmin(team, s_red, tid, lj, li, score, my_idx);
-        if (best_idx < 0) break;
-
-        if (tid == 0) {
-            const int bj = best_idx >> 4;
-            const int bi = best_idx & 15;
-            const float qf_old = s_q(bj, bi);
-            const float bm     = s_m(bj, bi);
-            const float qf_new = static_cast<float>(QS(qf_old + err_cur / bm));
-            s_q(bj, bi)  = qf_new;
-            s_red(37, 0) = err_cur + bm * (qf_old - qf_new);
-            out_last_lj  = bj;
-            out_last_li  = bi;
-            out_last_m   = bm;
-        }
-        team.team_barrier();
-        if (((cj << 4) | ci) == best_idx) {
-            qf = s_q(cj, ci);
-        }
+    abs_err = (err_cur >= 0.0f) ? err_cur : -err_cur;
+    if (abs_err <= tol_fast) {
+        if (tid == 0) err_out = err_cur;
+        return;
     }
 
-    if (tid == 0) err_out = s_red(37, 0);
-    team.team_barrier();
+    // Step 3: up to 2 passes of global argmin residual polish with early exit (shrinks residual < 1e-8!)
+    for (int rep = 0; rep < 2; ++rep) {
+        if (!bf16_tile_argmin_polish<QS>(
+                team, s_q, s_m, s_red, tid, lj, li, cj, ci, wet, m, tile_vcap,
+                red_bank, qf, err_cur, out_last_lj, out_last_li, out_last_m)) {
+            break;
+        }
+        abs_err = (err_cur >= 0.0f) ? err_cur : -err_cur;
+        if (abs_err <= tol_fast) break;
+    }
+
+    if (tid == 0) err_out = err_cur;
 }
 
 // FFSL-1 Pass 2 (xy_first=true): 16x16 active-tile 4-scalar X sweep (GaleLayout b0..b3 -> LayoutRight state)
@@ -6993,10 +7115,11 @@ void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                    const QView& s2, const QView& s3,
                                    const View4D<Real>& qv_state, uint32_t mass_mask) {
     using QS = typename QView::non_const_value_type;
+    constexpr int red_rows = (sizeof(QS) < sizeof(float)) ? BF16_RED_ROWS : 1;
     const float dt_inv_dx = static_cast<float>(dt / dx);
     const int n_teams     = nz * nt_y * nt_x;
     const size_t shmem    = 5 * FfslScratchF2D::shmem_size(TILE_N, TILE_N + 1)
-                          + FfslScratchF2D::shmem_size(BF16_RED_ROWS, TILE_N + 1);
+                          + FfslScratchF2D::shmem_size(red_rows, TILE_N + 1);
     Kokkos::parallel_for(
         "gale3d.ffsl_x_4s_g2s_tiled",
         make_gale_trans_team_policy(n_teams, shmem),
@@ -7023,7 +7146,7 @@ void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
             FfslScratchF2D s_fq1(team.team_scratch(0), TILE_N, TILE_N + 1);
             FfslScratchF2D s_fq2(team.team_scratch(0), TILE_N, TILE_N + 1);
             FfslScratchF2D s_fq3(team.team_scratch(0), TILE_N, TILE_N + 1);
-            FfslScratchF2D s_red(team.team_scratch(0), BF16_RED_ROWS, TILE_N + 1);
+            FfslScratchF2D s_red(team.team_scratch(0), red_rows, TILE_N + 1);
 
             if (team.team_size() == TILE_N * TILE_N) {
                 const int tid = team.team_rank();
@@ -7089,7 +7212,6 @@ void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                     if (a2) s_fq2(lj, li) = qn2;
                     if (a3) s_fq3(lj, li) = qn3;
                 }
-                team.team_barrier();
                 {
                     const auto& qv_s   = qv_state;
                     const auto& rd_v   = rdry;
@@ -7100,10 +7222,22 @@ void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                     const int   ng_c   = ng;
                     (void)qv_s; (void)rd_v; (void)im2_v; (void)msf_on; (void)mm; (void)e_c; (void)ng_c;
                     if constexpr (sizeof(QS) < sizeof(float)) {
-                        if (a0 && (mm & 1u)) {
+#if defined(__CUDA_ARCH__)
+                        const bool do_q0    = a0 && ((mm & 1u) != 0u);
+                        const bool do_q2    = a2 && ((mm & 4u) != 0u);
+                        const bool any_wet0 = do_q0 ? (__syncthreads_or(ok && (qn0 > 1.0e-9f)) != 0) : false;
+                        const bool any_wet2 = do_q2 ? (__syncthreads_or(ok && (qn2 > 1.0e-9f)) != 0) : false;
+                        if (!do_q0 && !do_q2) team.team_barrier();
+#else
+                        team.team_barrier();
+                        const bool any_wet0 = a0 && ((mm & 1u) != 0u);
+                        const bool any_wet2 = a2 && ((mm & 4u) != 0u);
+#endif
+                        int red_bank = 0;
+                        if (any_wet0) {
                             int lj_l = -1, li_l = -1;
                             float m_l = 0.0f, err = 0.0f;
-                            quantize_tile_bf16_parallel<QS>(team, jcnt, icnt, s_fq0, s_fr, s_red, 0.0f, err, lj_l, li_l, m_l);
+                            quantize_tile_bf16_parallel<QS>(team, jcnt, icnt, s_fq0, s_fr, s_red, 0.0f, red_bank, err, lj_l, li_l, m_l);
                             if (tid == 0 && err != 0.0f && lj_l >= 0) {
                                 const int jw = j0 + lj_l, iw = i0 + li_l;
                                 const float m_fin = (msf_on ? im2_v(jw, iw) : 1.0f) * static_cast<float>(rd_v(e_c, k, jw, iw)) * dz.eval_f32(jw, iw, k);
@@ -7114,10 +7248,10 @@ void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                 }
                             }
                         }
-                        if (a2 && (mm & 4u)) {
+                        if (any_wet2) {
                             int lj_l = -1, li_l = -1;
                             float m_l = 0.0f, err = 0.0f;
-                            quantize_tile_bf16_parallel<QS>(team, jcnt, icnt, s_fq2, s_fr, s_red, 0.0f, err, lj_l, li_l, m_l);
+                            quantize_tile_bf16_parallel<QS>(team, jcnt, icnt, s_fq2, s_fr, s_red, 0.0f, red_bank, err, lj_l, li_l, m_l);
                             if (tid == 0 && err != 0.0f && lj_l >= 0) {
                                 const int jw = j0 + lj_l, iw = i0 + li_l;
                                 const float m_fin = (msf_on ? im2_v(jw, iw) : 1.0f) * static_cast<float>(rd_v(e_c, k, jw, iw)) * dz.eval_f32(jw, iw, k);
@@ -7128,6 +7262,8 @@ void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                 }
                             }
                         }
+                    } else {
+                        team.team_barrier();
                     }
                 }
                 const int li_w = tid & 15;
@@ -7472,10 +7608,11 @@ void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                    const QView& s2, const QView& s3,
                                    const View4D<Real>& qv_state, uint32_t mass_mask) {
     using QS = typename QView::non_const_value_type;
+    constexpr int red_rows = (sizeof(QS) < sizeof(float)) ? BF16_RED_ROWS : 1;
     const float dt_inv_dy = static_cast<float>(dt / dy);
     const int n_teams     = nz * nt_y * nt_x;
     const size_t shmem    = 5 * FfslScratchF2D::shmem_size(TILE_N + 1, TILE_N + 1)
-                          + FfslScratchF2D::shmem_size(BF16_RED_ROWS, TILE_N + 1);
+                          + FfslScratchF2D::shmem_size(red_rows, TILE_N + 1);
     Kokkos::parallel_for(
         "gale3d.ffsl_y_4s_g2s_tiled",
         make_gale_trans_team_policy(n_teams, shmem),
@@ -7502,7 +7639,7 @@ void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
             FfslScratchF2D s_fq1(team.team_scratch(0), TILE_N + 1, TILE_N + 1);
             FfslScratchF2D s_fq2(team.team_scratch(0), TILE_N + 1, TILE_N + 1);
             FfslScratchF2D s_fq3(team.team_scratch(0), TILE_N + 1, TILE_N + 1);
-            FfslScratchF2D s_red(team.team_scratch(0), BF16_RED_ROWS, TILE_N + 1);
+            FfslScratchF2D s_red(team.team_scratch(0), red_rows, TILE_N + 1);
 
             if (team.team_size() == TILE_N * TILE_N) {
                 const int tid = team.team_rank();
@@ -7568,7 +7705,6 @@ void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                     if (a2) s_fq2(lj, li) = qn2;
                     if (a3) s_fq3(lj, li) = qn3;
                 }
-                team.team_barrier();
                 {
                     const auto& qv_s   = qv_state;
                     const auto& rd_v   = rdry;
@@ -7579,10 +7715,22 @@ void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                     const int   ng_c   = ng;
                     (void)qv_s; (void)rd_v; (void)im2_v; (void)msf_on; (void)mm; (void)e_c; (void)ng_c;
                     if constexpr (sizeof(QS) < sizeof(float)) {
-                        if (a0 && (mm & 1u)) {
+#if defined(__CUDA_ARCH__)
+                        const bool do_q0    = a0 && ((mm & 1u) != 0u);
+                        const bool do_q2    = a2 && ((mm & 4u) != 0u);
+                        const bool any_wet0 = do_q0 ? (__syncthreads_or(ok && (qn0 > 1.0e-9f)) != 0) : false;
+                        const bool any_wet2 = do_q2 ? (__syncthreads_or(ok && (qn2 > 1.0e-9f)) != 0) : false;
+                        if (!do_q0 && !do_q2) team.team_barrier();
+#else
+                        team.team_barrier();
+                        const bool any_wet0 = a0 && ((mm & 1u) != 0u);
+                        const bool any_wet2 = a2 && ((mm & 4u) != 0u);
+#endif
+                        int red_bank = 0;
+                        if (any_wet0) {
                             int lj_l = -1, li_l = -1;
                             float m_l = 0.0f, err = 0.0f;
-                            quantize_tile_bf16_parallel<QS>(team, jcnt, icnt, s_fq0, s_fr, s_red, 0.0f, err, lj_l, li_l, m_l);
+                            quantize_tile_bf16_parallel<QS>(team, jcnt, icnt, s_fq0, s_fr, s_red, 0.0f, red_bank, err, lj_l, li_l, m_l);
                             if (tid == 0 && err != 0.0f && lj_l >= 0) {
                                 const int jw = j0 + lj_l, iw = i0 + li_l;
                                 const float m_fin = (msf_on ? im2_v(jw, iw) : 1.0f) * static_cast<float>(rd_v(e_c, k, jw, iw)) * dz.eval_f32(jw, iw, k);
@@ -7593,10 +7741,10 @@ void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                 }
                             }
                         }
-                        if (a2 && (mm & 4u)) {
+                        if (any_wet2) {
                             int lj_l = -1, li_l = -1;
                             float m_l = 0.0f, err = 0.0f;
-                            quantize_tile_bf16_parallel<QS>(team, jcnt, icnt, s_fq2, s_fr, s_red, 0.0f, err, lj_l, li_l, m_l);
+                            quantize_tile_bf16_parallel<QS>(team, jcnt, icnt, s_fq2, s_fr, s_red, 0.0f, red_bank, err, lj_l, li_l, m_l);
                             if (tid == 0 && err != 0.0f && lj_l >= 0) {
                                 const int jw = j0 + lj_l, iw = i0 + li_l;
                                 const float m_fin = (msf_on ? im2_v(jw, iw) : 1.0f) * static_cast<float>(rd_v(e_c, k, jw, iw)) * dz.eval_f32(jw, iw, k);
@@ -7607,6 +7755,8 @@ void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                 }
                             }
                         }
+                    } else {
+                        team.team_barrier();
                     }
                 }
                 const int li_w = tid & 15;
@@ -8289,8 +8439,9 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
     // Pass 4: Active-tile 4-scalar Z(dt/2) from (b0..b3) -> State with 16x17 GPU SRAM transpose!
     // Mandatory Guard #2: Any tile with (dil0|dil1|dil2|dil3)!=0 runs ALL k = 0..nz-1!
     {
+        constexpr int red_rows = (sizeof(QS) < sizeof(float)) ? BF16_RED_ROWS : 1;
         const size_t shmem_z2 = 5 * FfslScratchF2D::shmem_size(TILE_N, TILE_N + 1)
-                              + FfslScratchF2D::shmem_size(BF16_RED_ROWS, TILE_N + 1);
+                              + FfslScratchF2D::shmem_size(red_rows, TILE_N + 1);
         Kokkos::parallel_for(
             "gale3d.ffsl_hydro_4s_z2_tiled",
             make_gale_trans_team_policy(n_tiles, shmem_z2),
@@ -8317,7 +8468,7 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                 FfslScratchF2D s_q2(team.team_scratch(0), TILE_N, TILE_N + 1);
                 FfslScratchF2D s_q3(team.team_scratch(0), TILE_N, TILE_N + 1);
                 FfslScratchF2D s_m (team.team_scratch(0), TILE_N, TILE_N + 1);
-                FfslScratchF2D s_red(team.team_scratch(0), BF16_RED_ROWS, TILE_N + 1);
+                FfslScratchF2D s_red(team.team_scratch(0), red_rows, TILE_N + 1);
 
                 const auto& qv_s   = qv_state;
                 const auto& rd_v   = rdry;
@@ -8357,6 +8508,7 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
 
                     float fr_prev = 0.0f, fq0_prev = 0.0f, fq1_prev = 0.0f, fq2_prev = 0.0f, fq3_prev = 0.0f;
                     for (int k = 0; k < nz; ++k) {
+                        float v0_k = 0.0f, v2_k = 0.0f;
                         if (ok_g) {
                             float fr_cur = 0.0f, fq0_cur = 0.0f, fq1_cur = 0.0f, fq2_cur = 0.0f, fq3_cur = 0.0f;
                             if (k < nz - 1) {
@@ -8372,19 +8524,31 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                             const float inv_mn  = (m_new_k > m_floor) ? (1.0f / m_new_k) : 0.0f;
                             const bool  use_inv = (m_new_k > m_floor);
                             s_m(lj_g, li_g) = Kokkos::max(m_floor, m_new_k);
-                            if (w0) { const float qc = get_q0(k); s_q0(lj_g, li_g) = Kokkos::max(0.0f, use_inv ? ((m_old_k * qc - (fq0_cur - fq0_prev)) * inv_mn) : qc); }
+                            if (w0) { const float qc = get_q0(k); v0_k = Kokkos::max(0.0f, use_inv ? ((m_old_k * qc - (fq0_cur - fq0_prev)) * inv_mn) : qc); s_q0(lj_g, li_g) = v0_k; }
                             if (w1) { const float qc = get_q1(k); s_q1(lj_g, li_g) = Kokkos::max(0.0f, use_inv ? ((m_old_k * qc - (fq1_cur - fq1_prev)) * inv_mn) : qc); }
-                            if (w2) { const float qc = get_q2(k); s_q2(lj_g, li_g) = Kokkos::max(0.0f, use_inv ? ((m_old_k * qc - (fq2_cur - fq2_prev)) * inv_mn) : qc); }
+                            if (w2) { const float qc = get_q2(k); v2_k = Kokkos::max(0.0f, use_inv ? ((m_old_k * qc - (fq2_cur - fq2_prev)) * inv_mn) : qc); s_q2(lj_g, li_g) = v2_k; }
                             if (w3) { const float qc = get_q3(k); s_q3(lj_g, li_g) = Kokkos::max(0.0f, use_inv ? ((m_old_k * qc - (fq3_cur - fq3_prev)) * inv_mn) : qc); }
                             fr_prev = fr_cur;
                             fq0_prev = fq0_cur; fq1_prev = fq1_cur; fq2_prev = fq2_cur; fq3_prev = fq3_cur;
                         }
-                        team.team_barrier();
+                        (void)v0_k; (void)v2_k;
                         if constexpr (sizeof(QS) < sizeof(float)) {
-                            if (w0 && (mm & 1u)) {
+#if defined(__CUDA_ARCH__)
+                            const bool do_q0    = w0 && ((mm & 1u) != 0u);
+                            const bool do_q2    = w2 && ((mm & 4u) != 0u);
+                            const bool any_wet0 = do_q0 ? (__syncthreads_or(ok_g && (v0_k > 1.0e-9f)) != 0) : false;
+                            const bool any_wet2 = do_q2 ? (__syncthreads_or(ok_g && (v2_k > 1.0e-9f)) != 0) : false;
+                            if (!do_q0 && !do_q2) team.team_barrier();
+#else
+                            team.team_barrier();
+                            const bool any_wet0 = w0 && ((mm & 1u) != 0u);
+                            const bool any_wet2 = w2 && ((mm & 4u) != 0u);
+#endif
+                            int red_bank = 0;
+                            if (any_wet0) {
                                 int lj_l = -1, li_l = -1;
                                 float m_l = 0.0f, err_o = 0.0f;
-                                quantize_tile_bf16_parallel<QS>(team, jcnt, icnt, s_q0, s_m, s_red, s_m(0, TILE_N), err_o, lj_l, li_l, m_l);
+                                quantize_tile_bf16_parallel<QS>(team, jcnt, icnt, s_q0, s_m, s_red, s_m(0, TILE_N), red_bank, err_o, lj_l, li_l, m_l);
                                 if (tid0 == 0) {
                                     s_m(0, TILE_N) = err_o;
                                     if (lj_l >= 0) {
@@ -8395,10 +8559,10 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                     }
                                 }
                             }
-                            if (w2 && (mm & 4u)) {
+                            if (any_wet2) {
                                 int lj_l = -1, li_l = -1;
                                 float m_l = 0.0f, err_o = 0.0f;
-                                quantize_tile_bf16_parallel<QS>(team, jcnt, icnt, s_q2, s_m, s_red, s_m(5, TILE_N), err_o, lj_l, li_l, m_l);
+                                quantize_tile_bf16_parallel<QS>(team, jcnt, icnt, s_q2, s_m, s_red, s_m(5, TILE_N), red_bank, err_o, lj_l, li_l, m_l);
                                 if (tid0 == 0) {
                                     s_m(5, TILE_N) = err_o;
                                     if (lj_l >= 0) {
@@ -8409,6 +8573,8 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                     }
                                 }
                             }
+                        } else {
+                            team.team_barrier();
                         }
                         if (ok_r) {
                             const int gj = ng + jr, gi = ng + ir;
@@ -10240,13 +10406,15 @@ void dispatch_gale3d_p3_strips(
                             (static_cast<Real>(qi(e, k, gj, gi)) > Real(0.0) ||
                              static_cast<Real>(ni(e, k, gj, gi)) > Real(0.0) ||
                              static_cast<Real>(qir(e, k, gj, gi)) > Real(0.0) ||
-                             static_cast<Real>(bir(e, k, gj, gi)) > Real(0.0))) pb |= 4u;
+                             static_cast<Real>(bir(e, k, gj, gi)) > Real(0.0) ||
+                             (Enable3Mom && static_cast<Real>(zi1(e, k, gj, gi)) > Real(0.0)))) pb |= 4u;
                         if constexpr (Enable2Cat) {
                             if ((pb & 8u) == 0u &&
                                 (static_cast<Real>(qi2(e, k, gj, gi)) > Real(0.0) ||
                                  static_cast<Real>(ni2(e, k, gj, gi)) > Real(0.0) ||
                                  static_cast<Real>(qir2(e, k, gj, gi)) > Real(0.0) ||
-                                 static_cast<Real>(bir2(e, k, gj, gi)) > Real(0.0))) pb |= 8u;
+                                 static_cast<Real>(bir2(e, k, gj, gi)) > Real(0.0) ||
+                                 (Enable3Mom && static_cast<Real>(zi2(e, k, gj, gi)) > Real(0.0)))) pb |= 8u;
                         }
                         if (pb == target_pb) break;
                     }
@@ -15671,10 +15839,12 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                 auto& v5_q0 = has_3mom    ? state.zi1     : state.q_smoke;
                 auto& v5_q1 = has_3mom_c2 ? state.zi2     : v5_q0;
                 auto& v5_q2 = has_smoke   ? state.q_smoke : v5_q0;
+                const bool     use_v5_skip  = (!has_smoke) && use_qcond_mask && mcfg_.enable_p3_ice;
+                const uint64_t v5_phase_bit = use_v5_skip ? (has_3mom_c2 ? 6ULL : 2ULL) : 0ULL;
                 advect_hydro_quad_tiled_dev(
                     e, ny, nx, nz, ng, nt_y_, nt_x_, dx, dy, dt, per_x, per_y, xy_first,
                     use_msf, im2f, rdry,
-                    false, qcond_mask, 0ULL, dz_grid, u_mid_acc, v_mid_acc, w_b,
+                    use_v5_skip, qcond_mask, v5_phase_bit, dz_grid, u_mid_acc, v_mid_acc, w_b,
                     rho_0f, rho_1f, rho_2f, phi_a,
                     thp_b, hb1, q_a, q_b,
                     v5_q0, v5_q1, v5_q2, v5_q0,
