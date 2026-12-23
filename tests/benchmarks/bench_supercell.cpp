@@ -130,6 +130,7 @@ SupercellMetrics run_supercell(const echo::Grid& grid, const echo::ReferenceStat
                 }
             }
             if (enable_3mom && state.has_p3_3mom()) {
+                auto h_qc  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.qc);
                 auto h_qr  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.qr);
                 auto h_nr  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.nr);
                 auto h_qi  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.qi);
@@ -144,6 +145,8 @@ SupercellMetrics run_supercell(const echo::Grid& grid, const echo::ReferenceStat
                         for (int i = cfg.ng; i < cfg.ng + cfg.nx; ++i) {
                             const echo::Real qik  = static_cast<echo::Real>(h_qi(0, k, j, i));
                             if (qik <= echo::Real(1.0e-5)) continue;
+                            const echo::Real qck  = std::max(echo::Real(0.0), static_cast<echo::Real>(h_qc(0, k, j, i)));
+                            const echo::Real qrk  = std::max(echo::Real(0.0), static_cast<echo::Real>(h_qr(0, k, j, i)));
                             const echo::Real qirk = static_cast<echo::Real>(h_qir(0, k, j, i));
                             const echo::Real birk = static_cast<echo::Real>(h_bir(0, k, j, i));
                             const echo::Real nik  = static_cast<echo::Real>(h_ni(0, k, j, i));
@@ -153,10 +156,9 @@ SupercellMetrics run_supercell(const echo::Grid& grid, const echo::ReferenceStat
                             const echo::Real Tk   = (h_thb(k, j, i) + h_tp(0, k, j, i)) * pik;
                             const double ze_tot =
                                 echo::ensemble::compute_p3_rain_ze_mm6_m3(
-                                    rhok, static_cast<echo::Real>(h_qr(0, k, j, i)),
-                                    static_cast<echo::Real>(h_nr(0, k, j, i))) +
+                                    rhok, qrk, static_cast<echo::Real>(h_nr(0, k, j, i))) +
                                 echo::microphysics::compute_p3_ice_ze_3mom_mm6_m3(
-                                    rhok, qik, qirk, birk, nik, zik, Tk);
+                                    rhok, qik, qirk, birk, nik, zik, Tk, qck + qrk);
                             if (ze_tot > 1.0e-3) {
                                 out.peak_dbz_3m = std::max(out.peak_dbz_3m, 10.0 * std::log10(ze_tot));
                             }
@@ -244,10 +246,10 @@ int main(int argc, char* argv[]) {
                   << "  [2M] Peak hail diam (2M)  : " << m2.peak_hail_2m_mm << " mm\n"
                   << "  [2M] Surface precip mass  : " << m2.precip_mass << " kg\n"
                   << "  [3M] Peak 3D updraft |w|  : " << m3.peak_w << " m/s\n"
-                  << "  [3M] Peak composite dBZ   : " << m3.peak_dbz_3m << " dBZ (2M diag: " << m3.peak_dbz << " dBZ)\n"
+                  << "  [3M] Peak composite dBZ   : " << m3.peak_dbz_3m << " dBZ (GPU diag: " << m3.peak_dbz << " dBZ)\n"
                   << "  [3M] Peak |UH 2-5 km|     : " << m3.peak_uh << " m^2/s^2\n"
                   << "  [3M] Peak P3 ice/graupel  : " << m3.peak_qi * 1000.0 << " g/kg\n"
-                  << "  [3M] Peak hail diam (3M)  : " << m3.peak_hail_3m_mm << " mm (2M diag: " << m3.peak_hail_2m_mm << " mm)\n"
+                  << "  [3M] Peak hail diam (3M)  : " << m3.peak_hail_3m_mm << " mm (GPU sfc diag: " << m3.peak_hail_2m_mm << " mm)\n"
                   << "  [3M] Dynamic mu_i range   : [" << m3.min_mu_hail << ", " << m3.max_mu_hail << "]\n"
                   << "  [3M] Surface precip mass  : " << m3.precip_mass << " kg\n";
 

@@ -122,9 +122,32 @@ struct EnsembleDiagnostics {
     }
 };
 
+// Blahak (2007) / Thompson (2008) smooth wet-growth & melting-layer ice dielectric factor:
+// blends dry-ice dielectric (0.208*(0.8 + 0.5*(rho_eff/900))) smoothly toward liquid-coat (0.96)
+// via f_wet in [0, 1] when melting (T_k > 271.15 K) or wet-growth riming
+// (fr > 0.70, rho_r > 600, T_k > 263.15 K, q_liq = qc+qr > 0.5 g/kg).
+// Exact 0.0 dB shift (f_wet == 0) for default T_k = 263.15 K, q_liq = 0.0 and dry snow.
+ECHO_INLINE double compute_p3_ice_rime_boost(double fr, double rho_r, double rho_eff,
+                                             double T_k = 263.15, double q_liq = 0.0) {
+    const double rime_boost_dry = 0.208 * (0.8 + 0.5 * (rho_eff / 900.0));
+    const double tm     = Kokkos::max(0.0, Kokkos::min(1.0, (T_k - 271.15) / 4.0));
+    const double s_melt = tm * tm * (3.0 - 2.0 * tm);
+    const double f_melt = (0.5 + 0.5 * fr) * s_melt;
+
+    const double w_fr  = Kokkos::max(0.0, Kokkos::min(1.0, (fr - 0.70) / 0.25));
+    const double w_rho = Kokkos::max(0.0, Kokkos::min(1.0, (rho_r - 600.0) / 250.0));
+    const double w_T   = Kokkos::max(0.0, Kokkos::min(1.0, (T_k - 263.15) / 8.0));
+    const double w_q   = Kokkos::max(0.0, Kokkos::min(1.0, (q_liq - 5.0e-4) / 2.0e-3));
+    const double f_wg  = w_fr * w_rho * w_T * w_q;
+
+    const double f_wet = Kokkos::max(f_melt, f_wg);
+    constexpr double k_wet = 0.96;
+    return (1.0 - f_wet) * rime_boost_dry + f_wet * k_wet;
+}
+
 // Device-inline linear Rayleigh reflectivity factor Ze [mm^6 m^-3] for one P3 ice category
 ECHO_INLINE double compute_p3_ice_ze_mm6_m3(Real rho, Real qi, Real qir, Real bir, Real ni,
-                                            Real T_k = Real(263.15)) {
+                                            Real T_k = Real(263.15), Real q_liq = Real(0.0)) {
     constexpr Real q_tiny = Real(1.0e-10);
     if (qi <= q_tiny) return 0.0;
     double ni_eff = Kokkos::max(1.0, static_cast<double>(ni));
@@ -152,7 +175,8 @@ ECHO_INLINE double compute_p3_ice_ze_mm6_m3(Real rho, Real qi, Real qir, Real bi
         ni_eff = static_cast<double>(qi) / ((phys::pi_num / 6.0) * phys::rho_w * (d_eq_w * d_eq_w * d_eq_w));
     }
     double n_vol = static_cast<double>(rho) * ni_eff;
-    double rime_boost = 0.208 * (0.8 + 0.5 * (rho_eff / 900.0));
+    double rime_boost = compute_p3_ice_rime_boost(
+        fr, rho_r, rho_eff, static_cast<double>(T_k), static_cast<double>(q_liq));
     double psd_fac = 6.0 + 12.0 * fr;  // Gamma mu~1.5 snow aggregates (6) -> exponential graupel/hail (18)
     double d_i2 = d_eq_w * d_eq_w;
     return psd_fac * rime_boost * n_vol * (d_i2 * d_i2 * d_i2) * 1.0e18;
@@ -177,12 +201,12 @@ ECHO_INLINE double compute_p3_rain_ze_mm6_m3(Real rho, Real qr, Real nr) {
 
 // Device-inline 3D Rayleigh radar reflectivity [dBZ] from P3 rain & rimed/unrimed ice moments
 // Optional T_k [K] (default 263.15 K = -10 C -> exact 0.0 dB shift for winter snow & 7-arg callers)
-// applies Field et al. (2005) / Thompson (2008) cold-anvil crystal-size taper strictly below -10 C.
+// and q_liq = qc + qr [kg/kg] (default 0.0) apply cold-anvil taper & Blahak/Thompson wet-hail dielectric.
 ECHO_INLINE Real compute_p3_reflectivity_dbz(Real rho, Real qr, Real nr,
                                              Real qi, Real qir, Real bir, Real ni,
-                                             Real T_k = Real(263.15)) {
+                                             Real T_k = Real(263.15), Real q_liq = Real(0.0)) {
     const double ze_mm6_m3 = compute_p3_rain_ze_mm6_m3(rho, qr, nr) +
-                             compute_p3_ice_ze_mm6_m3(rho, qi, qir, bir, ni, T_k);
+                             compute_p3_ice_ze_mm6_m3(rho, qi, qir, bir, ni, T_k, q_liq);
     if (ze_mm6_m3 <= 1.0e-3) return Real(-30.0);
     return static_cast<Real>(10.0 * Kokkos::log10(ze_mm6_m3));
 }
@@ -191,10 +215,10 @@ ECHO_INLINE Real compute_p3_reflectivity_dbz(Real rho, Real qr, Real nr,
 ECHO_INLINE Real compute_p3_reflectivity_dbz(Real rho, Real qr, Real nr,
                                              Real qi, Real qir, Real bir, Real ni,
                                              Real qi2, Real qir2, Real bir2, Real ni2,
-                                             Real T_k = Real(263.15)) {
+                                             Real T_k = Real(263.15), Real q_liq = Real(0.0)) {
     const double ze_mm6_m3 = compute_p3_rain_ze_mm6_m3(rho, qr, nr) +
-                             compute_p3_ice_ze_mm6_m3(rho, qi, qir, bir, ni, T_k) +
-                             compute_p3_ice_ze_mm6_m3(rho, qi2, qir2, bir2, ni2, T_k);
+                             compute_p3_ice_ze_mm6_m3(rho, qi, qir, bir, ni, T_k, q_liq) +
+                             compute_p3_ice_ze_mm6_m3(rho, qi2, qir2, bir2, ni2, T_k, q_liq);
     if (ze_mm6_m3 <= 1.0e-3) return Real(-30.0);
     return static_cast<Real>(10.0 * Kokkos::log10(ze_mm6_m3));
 }

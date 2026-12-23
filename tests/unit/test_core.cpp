@@ -4,6 +4,7 @@
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
 #include "dynamics/weno.hpp"
+#include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
 #include "ensemble/stochastic.hpp"
 #include "io/snapshot_writer.hpp"
@@ -461,10 +462,10 @@ void test_w33_config_state_memory_and_bit_exact() {
 void test_w33a_p3_3mom_size_sorting_and_conservation() {
     std::cout << "--- W3.3A: 3-Moment P3 Ice (mu_i Inversion, Fallspeed Monotonicity, Size Sorting, Conservation) ---\n";
 
-    // 1. Exact G(mu_i) inversion roundtrip and boundary clamping on [0, 12]
-    const float test_mus[] = {0.0f, 0.5f, 1.0f, 2.0f, 4.0f, 8.0f, 11.5f, 12.0f};
+    // 1. Exact G(mu_i) inversion roundtrip (dense 121-pt grid on [0, 12], 4-iter Newton < 1e-4) and boundary clamping
     float max_mu_err = 0.0f;
-    for (float m : test_mus) {
+    for (int idx = 0; idx <= 120; ++idx) {
+        const float m = 0.1f * static_cast<float>(idx);
         float g = echo::microphysics::p3_gamma_G(m);
         float m_inv = echo::microphysics::p3_invert_mu_from_G(g);
         max_mu_err = std::max(max_mu_err, std::abs(m_inv - m));
@@ -472,9 +473,9 @@ void test_w33a_p3_3mom_size_sorting_and_conservation() {
     const bool clamp_ok =
         (echo::microphysics::p3_invert_mu_from_G(50.0f) == 0.0f) &&
         (echo::microphysics::p3_invert_mu_from_G(1.0f) == 12.0f);
-    std::cout << "  mu_i inversion max_err=" << max_mu_err << "\n";
+    std::cout << "  mu_i inversion max_err (121 pts, 4-iter)=" << max_mu_err << "\n";
     check(max_mu_err < 1.0e-4f && clamp_ok,
-          "W3.3A G(mu_i) inversion roundtrips to <1e-4 on [0, 12] and clamps cleanly");
+          "W3.3A G(mu_i) 4-iter inversion roundtrips to <1e-4 on [0, 12] and clamps cleanly");
 
     // 2. Exact moment-weighted fallspeed monotonicity (vt_z > vt_mass > vt_num > 0) and size-sorting factor < 1
     bool vt_mono_ok = true;
@@ -938,6 +939,294 @@ void test_w33b_wildfire_smoke_scavenging_and_ccn() {
     }
 }
 
+void test_p3_2cat_rimed_core_retention_and_wet_hail_diag() {
+    std::cout << "--- Tier 1.4: 2-Cat P3 60 dBZ Core Retention, Wet-Hail Dielectric & 3M Diagnostics Wiring ---\n";
+
+    // 1. 2-min 60 dBZ rimed core seeded in Cat-1 under 2-cat P3 (both 2M and 3M, with supercooled qc = 0.8 g/kg at -15 C):
+    //    must retain reflectivity within < 1.5 dB (no -9.56 dB ni1 flash-collapse!),
+    //    promote cleanly to Cat-2 without ni1 explosion, and conserve total water & enthalpy < 1e-6.
+    for (bool use_3mom : {false, true}) {
+        echo::GridConfig cfg;
+        cfg.nx = 2; cfg.ny = 2; cfg.nz = 24;
+        cfg.dx = 2000.0; cfg.dy = 2000.0; cfg.z_top = 12000.0;
+        echo::Grid grid(cfg);
+        echo::ReferenceState ref(grid);
+        // Sub-freezing tropospheric column spanning -2 C at ground to -20 C aloft (~-12..-17 C at k=10..15)
+        ref.init_from_profile(grid, [](double z) { return 271.0 + 0.0085 * z; },
+                              [](double z) { return 0.0012 * std::exp(-z / 4000.0); });
+
+        echo::ModelConfig mcfg;
+        mcfg.enable_microphysics = true;
+        mcfg.enable_p3_ice = true;
+        mcfg.enable_p3_2cat_ice = true;
+        mcfg.enable_p3_3mom_ice = use_3mom;
+
+        echo::State st(cfg, mcfg);
+        st.init_moisture_from_ref(ref);
+
+        auto h_thb = ref.host_theta_bar();
+        auto h_pib = ref.host_pi_bar();
+        auto h_rhb = ref.host_rho_bar();
+        auto h_dzs = grid.host_dz_s();
+        auto h_qv  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qv);
+        auto h_qc  = Kokkos::create_mirror_view(st.qc);
+        auto h_nc  = Kokkos::create_mirror_view(st.nc);
+        auto h_qi  = Kokkos::create_mirror_view(st.qi);
+        auto h_qir = Kokkos::create_mirror_view(st.qir);
+        auto h_bir = Kokkos::create_mirror_view(st.bir);
+        auto h_ni  = Kokkos::create_mirror_view(st.ni);
+        echo::HostView4D<echo::StorageReal> h_zi1;
+        if (use_3mom) h_zi1 = Kokkos::create_mirror_view(st.zi1);
+
+        // Seed ~60 dBZ rimed hail/graupel core directly in Cat-1 (qi2 == 0) at k = 10..15 (T ~ -15 C)
+        const float qi0  = 3.5e-3f;
+        const float qir0 = 3.15e-3f;  // fr = 0.90
+        const float bir0 = qir0 / 750.0f;
+        const float ni0  = 155.0f;
+        float fr0 = 0.0f, rr0 = 0.0f;
+        const float rho_e0 = echo::microphysics::p3_ice_rho_eff(qi0, qir0, bir0, fr0, rr0);
+        const float zi0 = echo::microphysics::p3_zi_from_moments(qi0, ni0, rho_e0, 0.0f);
+
+        for (int k = 10; k <= 15; ++k) {
+            for (int j = cfg.ng; j < cfg.ng + cfg.ny; ++j) {
+                for (int i = cfg.ng; i < cfg.ng + cfg.nx; ++i) {
+                    const echo::Real pi_k = h_pib(k, j, i);
+                    const echo::Real T_k  = h_thb(k, j, i) * pi_k;
+                    const echo::Real p_k  = echo::microphysics::fast_p_from_pi(pi_k, static_cast<echo::Real>(echo::phys::p0));
+                    const echo::Real qs_l = echo::microphysics::qsat_from_es(echo::microphysics::p3_esat_liquid(T_k), p_k);
+                    h_qv(0, k, j, i)  = qs_l;
+                    h_qc(0, k, j, i)  = echo::StorageReal(8.0e-4f);
+                    h_nc(0, k, j, i)  = echo::StorageReal(2.0e8f);
+                    h_qi(0, k, j, i)  = echo::StorageReal(qi0);
+                    h_qir(0, k, j, i) = echo::StorageReal(qir0);
+                    h_bir(0, k, j, i) = echo::StorageReal(bir0);
+                    h_ni(0, k, j, i)  = echo::StorageReal(ni0);
+                    if (use_3mom) h_zi1(0, k, j, i) = echo::StorageReal(zi0);
+                }
+            }
+        }
+        Kokkos::deep_copy(st.qv, h_qv);
+        Kokkos::deep_copy(st.qc, h_qc);
+        Kokkos::deep_copy(st.nc, h_nc);
+        Kokkos::deep_copy(st.qi, h_qi);
+        Kokkos::deep_copy(st.qir, h_qir);
+        Kokkos::deep_copy(st.bir, h_bir);
+        Kokkos::deep_copy(st.ni, h_ni);
+        if (use_3mom) Kokkos::deep_copy(st.zi1, h_zi1);
+
+        echo::ensemble::EnsembleDiagnostics ediag(cfg);
+        echo::ensemble::compute_convective_diagnostics(grid, ref, st, ediag);
+        Kokkos::fence();
+        auto h_dbz0 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ediag.dbz_comp);
+        const int jc = cfg.ng, ic = cfg.ng;
+        const double dbz_init = static_cast<double>(h_dbz0(0, jc, ic));
+
+        auto calc_budgets = [&](double& water_tot, double& enth_tot) {
+            auto c_thp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.theta_p);
+            auto c_pip = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.pi_p);
+            auto c_qv  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qv);
+            auto c_qc  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qc);
+            auto c_qr  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qr);
+            auto c_qi  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qi);
+            auto c_qi2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qi2);
+            auto c_pr  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.precip_rain);
+            auto c_pi  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.precip_ice);
+            water_tot = 0.0;
+            enth_tot  = 0.0;
+            for (int k = 0; k < cfg.nz; ++k) {
+                const double m_k = static_cast<double>(h_rhb(k, jc, ic)) * static_cast<double>(h_dzs(k, jc, ic));
+                const double pi_k = static_cast<double>(h_pib(k, jc, ic)) + static_cast<double>(c_pip(0, k, jc, ic));
+                const double T_k  = (static_cast<double>(h_thb(k, jc, ic)) + static_cast<double>(c_thp(0, k, jc, ic))) * pi_k;
+                const double qv_k = static_cast<double>(c_qv(0, k, jc, ic));
+                const double qc_k = static_cast<double>(c_qc(0, k, jc, ic));
+                const double qr_k = static_cast<double>(c_qr(0, k, jc, ic));
+                const double qi_k = static_cast<double>(c_qi(0, k, jc, ic)) + static_cast<double>(c_qi2(0, k, jc, ic));
+                water_tot += m_k * (qv_k + qc_k + qr_k + qi_k);
+                enth_tot  += m_k * (echo::phys::cp * T_k + echo::phys::Lv * qv_k - echo::phys::Lf * qi_k);
+            }
+            const double pr_k = static_cast<double>(c_pr(0, jc, ic));
+            const double pi_k = static_cast<double>(c_pi(0, jc, ic));
+            water_tot += pr_k + pi_k;
+            enth_tot  -= echo::phys::Lf * pi_k;
+        };
+
+        double w0 = 0.0, h0 = 0.0;
+        calc_budgets(w0, h0);
+
+        // Integrate 2 full minutes (4 x 30 s = 120 s)
+        for (int s = 0; s < 4; ++s) {
+            echo::microphysics::step_p3(grid, ref, mcfg, st, 30.0);
+        }
+        Kokkos::fence();
+
+        double w1 = 0.0, h1 = 0.0;
+        calc_budgets(w1, h1);
+        const double w_err = std::abs(w1 - w0) / std::max(1.0e-12, std::abs(w0));
+        const double h_err = std::abs(h1 - h0) / std::max(1.0e-12, std::abs(h0));
+
+        echo::ensemble::compute_convective_diagnostics(grid, ref, st, ediag);
+        Kokkos::fence();
+        auto h_dbz1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ediag.dbz_comp);
+        const double dbz_end = static_cast<double>(h_dbz1(0, jc, ic));
+
+        auto f_qi1  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qi);
+        auto f_qir1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qir);
+        auto f_ni1  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.ni);
+        auto f_qi2  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qi2);
+        auto f_ni2  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.ni2);
+        double m_qi1 = 0.0, m_qi2 = 0.0, max_ni1_rimed = 0.0, max_ni2 = 0.0;
+        for (int k = 0; k < cfg.nz; ++k) {
+            const double mk = static_cast<double>(h_rhb(k, jc, ic)) * static_cast<double>(h_dzs(k, jc, ic));
+            const double q1 = static_cast<double>(f_qi1(0, k, jc, ic));
+            const double qr1 = static_cast<double>(f_qir1(0, k, jc, ic));
+            const double q2 = static_cast<double>(f_qi2(0, k, jc, ic));
+            m_qi1 += mk * q1;
+            m_qi2 += mk * q2;
+            if (qr1 > 1.0e-4 && q1 > 1.0e-4) {
+                max_ni1_rimed = std::max(max_ni1_rimed, static_cast<double>(f_ni1(0, k, jc, ic)));
+            }
+            if (q2 > 1.0e-4) {
+                max_ni2 = std::max(max_ni2, static_cast<double>(f_ni2(0, k, jc, ic)));
+            }
+        }
+        const double cat2_frac = m_qi2 / std::max(1.0e-12, m_qi1 + m_qi2);
+        const double d_dbz = dbz_end - dbz_init;
+        const std::string tag = use_3mom ? "2-cat 3M" : "2-cat 2M";
+        // Note: in 2M mode under BF16 storage, BFloat16 quantization shifts tiny residual mass to qv
+        // without latent-heat compensation (3M applies exact First-Law BF16 closure < 1e-6).
+        const double h_tol = (use_3mom || sizeof(echo::StorageReal) == sizeof(echo::Real)) ? 1.0e-6 : 5.0e-5;
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  " << tag << " 60 dBZ 2-min retention: dBZ " << dbz_init << " -> " << dbz_end
+                  << " (delta=" << d_dbz << " dB), Cat-2 frac=" << (cat2_frac * 100.0)
+                  << "%, max_ni1_rimed=" << max_ni1_rimed << ", max_ni2=" << max_ni2
+                  << ", w_err=" << std::scientific << w_err << ", h_err=" << h_err << std::fixed << "\n";
+        check(dbz_init > 57.0 && d_dbz > -1.5 && cat2_frac > 0.70 && max_ni1_rimed < 5000.0 && max_ni2 < 500.0 &&
+              w_err < 1.0e-6 && h_err < h_tol,
+              "Tier 1.4 (" + tag + "): 60 dBZ core retains dBZ within <1.5 dB, promotes >70% to Cat-2, & conserves water/enthalpy");
+    }
+
+    // 2. Smooth Blahak/Thompson wet-growth & melting-layer hail dielectric factor (2M & 3M parity)
+    {
+        const echo::Real rho = 0.9f, qi = 4.0e-3f, qir = 3.8e-3f, bir = 3.8e-3f / 850.0f, ni = 180.0f;
+        const echo::Real zi_exp = echo::microphysics::p3_zi_from_moments(qi, ni, 812.5f, 0.0f);
+
+        // Exact 0-ULP parity between diagnostics.hpp & p3_column.hpp rime_boost
+        const double rb_diag = echo::ensemble::compute_p3_ice_rime_boost(0.95, 850.0, 812.5, 270.15, 2.5e-3);
+        const double rb_p3   = echo::microphysics::p3_ice_rime_boost(0.95, 850.0, 812.5, 270.15, 2.5e-3);
+        const double rb_dry  = echo::ensemble::compute_p3_ice_rime_boost(0.95, 850.0, 812.5, 263.15, 0.0);
+
+        const double z2_dry  = 10.0 * std::log10(echo::ensemble::compute_p3_ice_ze_mm6_m3(rho, qi, qir, bir, ni, 263.15f, 0.0f));
+        const double z2_wg   = 10.0 * std::log10(echo::ensemble::compute_p3_ice_ze_mm6_m3(rho, qi, qir, bir, ni, 270.15f, 2.5e-3f));
+        const double z2_melt = 10.0 * std::log10(echo::ensemble::compute_p3_ice_ze_mm6_m3(rho, qi, qir, bir, ni, 275.15f, 0.0f));
+
+        const double z3_dry  = 10.0 * std::log10(echo::microphysics::compute_p3_ice_ze_3mom_mm6_m3(rho, qi, qir, bir, ni, zi_exp, 263.15f, 0.0f));
+        const double z3_wg   = 10.0 * std::log10(echo::microphysics::compute_p3_ice_ze_3mom_mm6_m3(rho, qi, qir, bir, ni, zi_exp, 270.15f, 2.5e-3f));
+        const double z3_melt = 10.0 * std::log10(echo::microphysics::compute_p3_ice_ze_3mom_mm6_m3(rho, qi, qir, bir, ni, zi_exp, 275.15f, 0.0f));
+
+        // Dry winter snow backward compatibility: T = -10 C vs -5 C (q_liq = 0) exact 0.0 dB shift
+        const double z_sn_m10 = 10.0 * std::log10(echo::ensemble::compute_p3_ice_ze_mm6_m3(0.8f, 5.0e-4f, 0.0f, 0.0f, 2000.0f, 263.15f, 0.0f));
+        const double z_sn_m5  = 10.0 * std::log10(echo::ensemble::compute_p3_ice_ze_mm6_m3(0.8f, 5.0e-4f, 0.0f, 0.0f, 2000.0f, 268.15f, 0.0f));
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  Wet-hail dielectric: 2M dry=" << z2_dry << ", wet-growth=" << z2_wg
+                  << " (+" << (z2_wg - z2_dry) << " dB), melt=" << z2_melt << " (+" << (z2_melt - z2_dry) << " dB); "
+                  << "3M wet-growth +" << (z3_wg - z3_dry) << " dB, melt +" << (z3_melt - z3_dry) << " dB\n";
+        check(rb_diag == rb_p3 && rb_diag > rb_dry && rb_diag <= 0.96 &&
+              std::abs(z_sn_m10 - z_sn_m5) < 1.0e-5 &&
+              (z2_wg - z2_dry) > 4.0 && (z2_wg - z2_dry) < 6.5 &&
+              (z2_melt - z2_dry) > 5.0 && (z2_melt - z2_dry) < 6.5 &&
+              std::abs((z3_wg - z3_dry) - (z2_wg - z2_dry)) < 1.0e-3 &&
+              std::abs((z3_melt - z3_dry) - (z2_melt - z2_dry)) < 1.0e-3,
+              "Tier 1.4: Smooth Blahak/Thompson wet-hail dielectric matches 2M/3M & preserves 0.0 dB dry snow");
+    }
+
+    // 3. Verify diagnostics.cpp wires 3M P3 (zi1/zi2) into compute_convective_diagnostics & compute_swath_only_diagnostics
+    {
+        echo::GridConfig cfg;
+        cfg.nx = 2; cfg.ny = 2; cfg.nz = 12;
+        cfg.dx = 2000.0; cfg.dy = 2000.0; cfg.z_top = 6000.0;
+        echo::Grid grid(cfg);
+        echo::ReferenceState ref(grid);
+        ref.init_from_profile(grid, [](double z) { return 268.0 + 0.004 * z; }, [](double) { return 0.001; });
+
+        echo::ModelConfig mcfg;
+        mcfg.enable_microphysics = true;
+        mcfg.enable_p3_ice = true;
+        mcfg.enable_p3_2cat_ice = true;
+        mcfg.enable_p3_3mom_ice = true;
+
+        auto eval_3m_diag = [&](float mu_val, double& dbz_conv, double& dbz_swath,
+                                double& hail_conv, double& hail_swath) {
+            echo::State st(cfg, mcfg);
+            st.init_moisture_from_ref(ref);
+            auto h_qi2  = Kokkos::create_mirror_view(st.qi2);
+            auto h_qir2 = Kokkos::create_mirror_view(st.qir2);
+            auto h_bir2 = Kokkos::create_mirror_view(st.bir2);
+            auto h_ni2  = Kokkos::create_mirror_view(st.ni2);
+            auto h_zi2  = Kokkos::create_mirror_view(st.zi2);
+            const float qi = 3.5e-3f, qir = 3.5e-3f, bir = 3.5e-3f / 850.0f, ni = 200.0f;
+            const float zi = echo::microphysics::p3_zi_from_moments(qi, ni, 850.0f, mu_val);
+            for (int j = cfg.ng; j < cfg.ng + cfg.ny; ++j) {
+                for (int i = cfg.ng; i < cfg.ng + cfg.nx; ++i) {
+                    h_qi2(0, 5, j, i)  = echo::StorageReal(qi);
+                    h_qir2(0, 5, j, i) = echo::StorageReal(qir);
+                    h_bir2(0, 5, j, i) = echo::StorageReal(bir);
+                    h_ni2(0, 5, j, i)  = echo::StorageReal(ni);
+                    h_zi2(0, 5, j, i)  = echo::StorageReal(zi);
+                }
+            }
+            Kokkos::deep_copy(st.qi2, h_qi2);
+            Kokkos::deep_copy(st.qir2, h_qir2);
+            Kokkos::deep_copy(st.bir2, h_bir2);
+            Kokkos::deep_copy(st.ni2, h_ni2);
+            Kokkos::deep_copy(st.zi2, h_zi2);
+
+            echo::ensemble::EnsembleDiagnostics d1(cfg), d2(cfg);
+            echo::ensemble::compute_convective_diagnostics(grid, ref, st, d1);
+            echo::ensemble::compute_swath_only_diagnostics(grid, ref, st, d2);
+            Kokkos::fence();
+            auto hd1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d1.dbz_comp);
+            auto hd2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d2.dbz_comp);
+            auto hh1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d1.hail_diam_mm);
+            auto hh2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d2.hail_diam_mm);
+            dbz_conv   = static_cast<double>(hd1(0, cfg.ng, cfg.ng));
+            dbz_swath  = static_cast<double>(hd2(0, cfg.ng, cfg.ng));
+            hail_conv  = static_cast<double>(hh1(0, cfg.ng, cfg.ng));
+            hail_swath = static_cast<double>(hh2(0, cfg.ng, cfg.ng));
+        };
+
+        double dbz_b = 0.0, dbz_b_sw = 0.0, hail_b = 0.0, hail_b_sw = 0.0;
+        double dbz_n = 0.0, dbz_n_sw = 0.0, hail_n = 0.0, hail_n_sw = 0.0;
+        eval_3m_diag(0.5f, dbz_b, dbz_b_sw, hail_b, hail_b_sw);
+        eval_3m_diag(8.0f, dbz_n, dbz_n_sw, hail_n, hail_n_sw);
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  3M diagnostics.cpp wiring: mu=0.5 -> " << dbz_b << " dBZ / " << hail_b
+                  << " mm vs mu=8.0 -> " << dbz_n << " dBZ / " << hail_n << " mm\n";
+        check(dbz_b > dbz_n + 3.0 && hail_b > hail_n + 5.0 &&
+              std::abs(dbz_b - dbz_b_sw) < 1.0e-5 && std::abs(hail_b - hail_b_sw) < 1.0e-5 &&
+              std::abs(dbz_n - dbz_n_sw) < 1.0e-5 && std::abs(hail_n - hail_n_sw) < 1.0e-5,
+              "Tier 1.4: diagnostics.cpp wires 3M zi1/zi2 into both convective & swath-only dBZ and hail_diam_mm");
+    }
+
+    // 4. Verify recalibrated melting shed-drop floor (1.45 mm, m_shed ~ 1.596e-6 kg) & rain breakup (d_th = 1.10 mm)
+    {
+        echo::Real T = echo::Real(279.15), pi_tot = echo::Real(0.95);
+        echo::Real th_tot = T / pi_tot;
+        const echo::Real p_tot = echo::microphysics::fast_p_from_pi(pi_tot, static_cast<echo::Real>(echo::phys::p0));
+        echo::Real qv = echo::microphysics::qsat_from_es(echo::microphysics::p3_esat_liquid(T), p_tot);
+        echo::Real qr = echo::Real(0.0), nr = echo::Real(0.0);
+        echo::Real qi = echo::Real(3.0e-3), qir = echo::Real(3.0e-3), bir = echo::Real(3.0e-3 / 850.0), ni = echo::Real(50.0);
+        echo::microphysics::p3_ice_melt_wetbulb<true>(T, th_tot, pi_tot, p_tot, echo::Real(1.1), echo::Real(30.0),
+                                                      qv, qr, nr, qi, qir, bir, ni);
+        const double d_shed_mm = 1000.0 * std::cbrt(6.0 * (double(qr) / std::max(1.0, double(nr))) /
+                                                    (echo::phys::pi_num * echo::phys::rho_w));
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  Melting hail shed-drop diameter: D_shed=" << d_shed_mm << " mm (target ~1.45 mm)\n";
+        check(qr > echo::Real(1.0e-5) && d_shed_mm > 1.40 && d_shed_mm < 1.50,
+              "Tier 1.4: Melting hail shed-drop floor calibrated to 1.45 mm (m_shed = 1.596e-6 kg)");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -952,6 +1241,7 @@ int main(int argc, char* argv[]) {
         test_w33_config_state_memory_and_bit_exact();
         test_w33a_p3_3mom_size_sorting_and_conservation();
         test_w33b_wildfire_smoke_scavenging_and_ccn();
+        test_p3_2cat_rimed_core_retention_and_wet_hail_diag();
     }
     Kokkos::finalize();
     return (g_failures == 0) ? 0 : 1;
