@@ -308,125 +308,6 @@ void recenter_ensemble_to_mean(const EnsembleMeanSnapshot& target,
     }
 }
 
-bool parse_json_number_array_16(const std::string& text, const std::string& key, double out[4][4]) {
-    const std::string needle = "\"" + key + "\"";
-    const size_t pos = text.find(needle);
-    if (pos == std::string::npos) return false;
-    const size_t colon = text.find(':', pos + needle.size());
-    if (colon == std::string::npos) return false;
-    size_t i = text.find('[', colon);
-    if (i == std::string::npos) return false;
-
-    std::vector<double> vals;
-    vals.reserve(16);
-    int depth = 0;
-    while (i < text.size()) {
-        const char ch = text[i];
-        if (ch == '[') {
-            ++depth;
-            ++i;
-            continue;
-        }
-        if (ch == ']') {
-            --depth;
-            ++i;
-            if (depth <= 0) break;
-            continue;
-        }
-        if (ch == '-' || ch == '+' || ch == '.' || std::isdigit(static_cast<unsigned char>(ch))) {
-            size_t j = i;
-            while (j < text.size()) {
-                const char c = text[j];
-                if (std::isdigit(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '+' ||
-                    c == 'e' || c == 'E') {
-                    ++j;
-                } else {
-                    break;
-                }
-            }
-            try {
-                const double v = std::stod(text.substr(i, j - i));
-                if (!std::isfinite(v)) return false;
-                vals.push_back(v);
-            } catch (...) {
-                return false;
-            }
-            i = j;
-            continue;
-        }
-        ++i;
-    }
-    if (vals.size() != 16) return false;
-    for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
-        for (int p = 0; p < echo::io::VarBCState::kNumPredictors; ++p) {
-            out[c][p] = vals[static_cast<size_t>(c * echo::io::VarBCState::kNumPredictors + p)];
-        }
-    }
-    return true;
-}
-
-bool load_varbc_state_json(const std::string& path, echo::io::VarBCState& st) {
-    if (path.empty()) return false;
-    std::ifstream ifs(path);
-    if (!ifs.is_open()) return false;
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    const std::string text = oss.str();
-
-    double parsed_beta[4][4] = {};
-    if (!parse_json_number_array_16(text, "beta", parsed_beta)) return false;
-    for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
-        for (int p = 0; p < echo::io::VarBCState::kNumPredictors; ++p) {
-            st.beta[c][p] = std::max(-25.0, std::min(25.0, parsed_beta[c][p]));
-        }
-    }
-    double parsed_std[4][4] = {};
-    if (parse_json_number_array_16(text, "bg_std", parsed_std)) {
-        for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
-            for (int p = 0; p < echo::io::VarBCState::kNumPredictors; ++p) {
-                st.bg_std[c][p] = std::max(1.0e-3, std::min(25.0, parsed_std[c][p]));
-            }
-        }
-    }
-    return true;
-}
-
-bool save_varbc_state_json(const std::string& path, const echo::io::VarBCState& st) {
-    if (path.empty()) return false;
-    const std::string tmp_path = path + ".tmp";
-    std::ofstream ofs(tmp_path);
-    if (!ofs.is_open()) return false;
-    ofs << std::setprecision(10);
-    ofs << "{\n"
-        << "  \"schema\": \"echo.varbc.v1\",\n"
-        << "  \"enabled\": " << (st.enabled ? "true" : "false") << ",\n"
-        << "  \"channels\": [\"ABI_WV62\", \"ABI_WV69\", \"ABI_WV73\", \"ABI_IR103\"],\n"
-        << "  \"beta\": [\n";
-    for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
-        ofs << "    [";
-        for (int p = 0; p < echo::io::VarBCState::kNumPredictors; ++p) {
-            const double v = std::isfinite(st.beta[c][p]) ? st.beta[c][p] : 0.0;
-            ofs << v << (p + 1 < echo::io::VarBCState::kNumPredictors ? ", " : "");
-        }
-        ofs << "]" << (c + 1 < echo::io::VarBCState::kNumChannels ? ",\n" : "\n");
-    }
-    ofs << "  ],\n"
-        << "  \"bg_std\": [\n";
-    for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
-        ofs << "    [";
-        for (int p = 0; p < echo::io::VarBCState::kNumPredictors; ++p) {
-            const double v = std::isfinite(st.bg_std[c][p]) ? st.bg_std[c][p] : 0.5;
-            ofs << v << (p + 1 < echo::io::VarBCState::kNumPredictors ? ", " : "");
-        }
-        ofs << "]" << (c + 1 < echo::io::VarBCState::kNumChannels ? ",\n" : "\n");
-    }
-    ofs << "  ]\n"
-        << "}\n";
-    ofs.close();
-    if (!ofs) return false;
-    return std::rename(tmp_path.c_str(), path.c_str()) == 0;
-}
-
 bool has_cloud_obs(const std::vector<echo::da::Observation>& obs) {
     for (const auto& o : obs) {
         const auto tp = static_cast<echo::da::ObsType>(o.type);
@@ -467,14 +348,15 @@ void compute_screen_inc(const echo::Grid& grid,
 bool run_cloud_analysis_if_enabled(const echo::Grid& grid,
                                    const echo::ReferenceState& ref,
                                    const std::string& mrms_goes_path,
+                                   const std::string& fused_radar_path,
                                    const std::vector<echo::da::Observation>& obs,
                                    bool force_cloud,
                                    echo::State& state) {
     if (!force_cloud && mrms_goes_path.empty() && !has_cloud_obs(obs)) return false;
     echo::View2D<float> goes_bt;
     echo::View2D<uint8_t> echo_mask;
-    if (!mrms_goes_path.empty()) {
-        echo::io::load_goes_ir_and_echo_mask(mrms_goes_path, grid, goes_bt, echo_mask);
+    if (!mrms_goes_path.empty() || !fused_radar_path.empty()) {
+        echo::io::load_goes_ir_and_echo_mask(mrms_goes_path, grid, goes_bt, echo_mask, fused_radar_path);
     }
     auto cst = echo::io::apply_hrrr_cloud_analysis(grid, ref, state, goes_bt, echo_mask, obs);
     if (cst.n_goes_cleared_cols > 0 || cst.n_metar_cleared_cols > 0 || cst.n_stratus_built_cols > 0) {
@@ -933,7 +815,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     echo::io::VarBCState varbc_state{};
     varbc_state.enabled = t1.enable_varbc;
     bool varbc_updated = false;
-    if (t1.enable_varbc && !eff_varbc_in.empty() && load_varbc_state_json(eff_varbc_in, varbc_state)) {
+    if (t1.enable_varbc && !eff_varbc_in.empty() && echo::io::load_varbc_state(eff_varbc_in, varbc_state)) {
+        varbc_state.enabled = t1.enable_varbc;
         std::cout << "  VarBC     : Loaded persistent ABI bias state from " << eff_varbc_in
                   << " (c0=[" << std::fixed << std::setprecision(2)
                   << varbc_state.beta[0][0] << ", " << varbc_state.beta[1][0] << ", "
@@ -1244,7 +1127,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         }
     }
     // 7c2. Lean HRRR Cloud Analysis (auto-enabled with --mrms-goes, Ceil/ClrSky obs, or --cloud-analysis)
-    if (run_cloud_analysis_if_enabled(*grid, *ref, mrms_goes_path, all_obs, enable_cloud_analysis, *state)) {
+    if (run_cloud_analysis_if_enabled(*grid, *ref, mrms_goes_path, fused_radar_path, all_obs, enable_cloud_analysis, *state)) {
         radar_or_cloud_modified = true;
     }
     // Refresh screen-level surface diagnostics AFTER Pass A/B & CloudDA and BEFORE writing f000!
@@ -1508,7 +1391,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
 
     if (!eff_varbc_out.empty() && t1.enable_varbc &&
         (varbc_updated || !t1.varbc_file_path.empty() || !t1.varbc_out_path.empty())) {
-        if (save_varbc_state_json(eff_varbc_out, varbc_state)) {
+        if (echo::io::save_varbc_state(eff_varbc_out, varbc_state)) {
             std::cout << "  VarBC     : Saved ABI bias state -> " << eff_varbc_out << "\n";
         } else {
             std::cerr << "[ECHO] Warning: Failed to save VarBC state to " << eff_varbc_out << "\n";
@@ -1893,8 +1776,8 @@ int run_real_case(int argc, char* argv[]) {
     echo::io::VarBCState varbc_state{};
     varbc_state.enabled = t1_opts.enable_varbc;
     bool varbc_updated = false;
-    if (t1_opts.enable_varbc && !eff_varbc_in.empty()) {
-        (void)load_varbc_state_json(eff_varbc_in, varbc_state);
+    if (t1_opts.enable_varbc && !eff_varbc_in.empty() && echo::io::load_varbc_state(eff_varbc_in, varbc_state)) {
+        varbc_state.enabled = t1_opts.enable_varbc;
     }
     if (!run_warm_letkf && !all_obs.empty()) {
         const bool use_3dvar = should_use_det_3dvar(all_obs, force_det_3dvar);
@@ -2038,7 +1921,7 @@ int run_real_case(int argc, char* argv[]) {
     }
 
     // 5b2. Lean HRRR Cloud Analysis (RK3-HEVI)
-    if (run_cloud_analysis_if_enabled(*grid, *ref, mrms_goes_path, all_obs, enable_cloud_analysis, *state)) {
+    if (run_cloud_analysis_if_enabled(*grid, *ref, mrms_goes_path, fused_radar_path, all_obs, enable_cloud_analysis, *state)) {
         radar_or_cloud_modified = true;
     }
     if (radar_or_cloud_modified && mcfg.enable_surface) {
@@ -2046,7 +1929,7 @@ int run_real_case(int argc, char* argv[]) {
     }
     if (!eff_varbc_out.empty() && t1_opts.enable_varbc &&
         (varbc_updated || !t1_opts.varbc_file_path.empty() || !t1_opts.varbc_out_path.empty())) {
-        (void)save_varbc_state_json(eff_varbc_out, varbc_state);
+        (void)echo::io::save_varbc_state(eff_varbc_out, varbc_state);
     }
 
     // 5c. Optional Guarded Pre-Forecast Radar Latent Heating IAU (pre-cycling only; 0 B / 0 ms when omitted)

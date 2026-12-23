@@ -440,8 +440,9 @@ ECHO_INLINE Real p3_cat1_nuc_weight(Real qi, Real qir, Real& fr_out) {
         if (fr_out <= Real(0.6) || qir <= Real(1.0e-4)) return Real(1.0);
         Real f_fr = Kokkos::min(Real(1.0), (fr_out - Real(0.6)) * Real(10.0));
         return Real(1.0) - f_fr * (Real(1.0) - w);
+    } else {
+        return w;
     }
-    return w;
 }
 
 // Raindrop mean diameter and analytical exponential-PSD mass/number-weighted fall speeds

@@ -8,7 +8,9 @@
 #include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
 #include "ensemble/stochastic.hpp"
+#include "io/radar_p3_inverse.hpp"
 #include "io/real_case_io.hpp"
+#include "physics/microphysics/p3_column.hpp"
 #include "physics/turbulence/pbl_tke.hpp"
 #include "physics/radiation/radiation_column.hpp"
 #include "physics/surface/surface_layer.hpp"
@@ -943,6 +945,147 @@ void test_part5_zero_ulp_default_off() {
                "Exact 0-ULP default-off bit-identity across GALE + surface + PBL + P3");
 }
 
+// ============================================================================
+// Part 6: Cross-Module Wet-Hail Dielectric Round-Trip (2-Cat 2M & 2-Cat 3M)
+//         & Atomic VarBC JSON Persistence Seam
+// ============================================================================
+void test_part6_wet_hail_dielectric_and_varbc() {
+    std::cout << "\n[Part 6] Cross-Module Wet-Hail Dielectric Round-Trip (2M & 3M) & VarBC Seam...\n";
+
+    constexpr double rho = 1.0;
+
+    // 6A. Exact 3-way dielectric parity across radar_p3_inverse, diagnostics, and p3_column
+    struct DielectricCase {
+        const char* name;
+        double fr, rho_r, T_k, q_liq;
+    };
+    const DielectricCase dcases[] = {
+        {"dry_snow",          0.00, 300.0, 263.15, 0.0},
+        {"dry_snow_with_liq", 0.00, 300.0, 266.00, 3.0e-3},
+        {"dry_graupel",       0.85, 750.0, 263.15, 0.0},
+        {"melting_wet_hail",  0.90, 800.0, 275.00, 2.0e-3},
+        {"wet_growth_hail",   0.95, 800.0, 266.00, 3.0e-3},
+    };
+    double max_rb_diff = 0.0;
+    for (const auto& c : dcases) {
+        const double rho_eff = (1.0 - c.fr) * 100.0 + c.fr * c.rho_r;
+        const double rb_inv  = echo::radar_p3::compute_ice_rime_boost(c.fr, c.rho_r, c.T_k, c.q_liq);
+        const double rb_diag = echo::ensemble::compute_p3_ice_rime_boost(c.fr, c.rho_r, rho_eff, c.T_k, c.q_liq);
+        const double rb_p3   = echo::microphysics::p3_ice_rime_boost(c.fr, c.rho_r, rho_eff, c.T_k, c.q_liq);
+        max_rb_diff = std::max(max_rb_diff, std::abs(rb_inv - rb_diag));
+        max_rb_diff = std::max(max_rb_diff, std::abs(rb_inv - rb_p3));
+    }
+    check_cond(max_rb_diff < 1.0e-14,
+               "Exact 3-way wet-hail dielectric parity (radar_p3 == diagnostics == p3_column)",
+               "max_diff=" + std::to_string(max_rb_diff));
+
+    // Helper: invert target dBZ -> 2-cat 2M/3M P3 state -> forward 2M & 3M reflectivity
+    auto eval_round_trip = [&](double dbz_in, double fr, double rho_r, double T_k, double q_liq,
+                               double& dbz_2m_out, double& dbz_3m_out) {
+        double qi_t = 0.0, ni_t = 0.0;
+        echo::radar_p3::invert_dbz_to_p3_ice(dbz_in, rho, fr, qi_t, ni_t, rho_r, T_k, q_liq);
+        double qi1 = 0.0, qir1 = 0.0, bir1 = 0.0, ni1 = 0.0, zi1 = 0.0;
+        double qi2 = 0.0, qir2 = 0.0, bir2 = 0.0, ni2 = 0.0, zi2 = 0.0;
+        echo::radar_p3::nudge_p3_ice_2cat(qi1, qir1, bir1, ni1, zi1,
+                                          qi2, qir2, bir2, ni2, zi2,
+                                          qi_t, fr, rho_r, 1.0, rho, /*has_3mom=*/true);
+        dbz_2m_out = static_cast<double>(echo::ensemble::compute_p3_reflectivity_dbz(
+            static_cast<echo::Real>(rho), echo::Real(0.0), echo::Real(0.0),
+            static_cast<echo::Real>(qi1), static_cast<echo::Real>(qir1),
+            static_cast<echo::Real>(bir1), static_cast<echo::Real>(ni1),
+            static_cast<echo::Real>(qi2), static_cast<echo::Real>(qir2),
+            static_cast<echo::Real>(bir2), static_cast<echo::Real>(ni2),
+            static_cast<echo::Real>(T_k), static_cast<echo::Real>(q_liq)));
+        const double ze_3m =
+            echo::microphysics::compute_p3_ice_ze_3mom_mm6_m3(
+                static_cast<echo::Real>(rho), static_cast<echo::Real>(qi1), static_cast<echo::Real>(qir1),
+                static_cast<echo::Real>(bir1), static_cast<echo::Real>(ni1), static_cast<echo::Real>(zi1),
+                static_cast<echo::Real>(T_k), static_cast<echo::Real>(q_liq)) +
+            echo::microphysics::compute_p3_ice_ze_3mom_mm6_m3(
+                static_cast<echo::Real>(rho), static_cast<echo::Real>(qi2), static_cast<echo::Real>(qir2),
+                static_cast<echo::Real>(bir2), static_cast<echo::Real>(ni2), static_cast<echo::Real>(zi2),
+                static_cast<echo::Real>(T_k), static_cast<echo::Real>(q_liq));
+        dbz_3m_out = (ze_3m > 1.0e-3) ? (10.0 * std::log10(ze_3m)) : -30.0;
+    };
+
+    // 6B. Dry snow (Cat-1, fr=0.0, T=263.15 K, q_liq=0.0):
+    // 3M round-trip <= 0.5 dBZ, and both 2M & 3M dry snow are 0.00 dB immune to wet-growth boost!
+    {
+        double dbz_2m_dry = 0.0, dbz_3m_dry = 0.0;
+        double dbz_2m_liq = 0.0, dbz_3m_liq = 0.0;
+        eval_round_trip(25.0, 0.0, 300.0, 263.15, 0.0,    dbz_2m_dry, dbz_3m_dry);
+        eval_round_trip(25.0, 0.0, 300.0, 266.00, 3.0e-3, dbz_2m_liq, dbz_3m_liq);
+        // Also check dry rimed ice (Cat-2, fr=0.85, T=263.15 K, q_liq=0.0) in both 2M & 3M
+        double dbz_2m_gr = 0.0, dbz_3m_gr = 0.0;
+        eval_round_trip(45.0, 0.85, 750.0, 263.15, 0.0, dbz_2m_gr, dbz_3m_gr);
+        const double err_3m_snow = std::abs(dbz_3m_dry - 25.0);
+        const double err_2m_gr   = std::abs(dbz_2m_gr - 45.0);
+        const double err_3m_gr   = std::abs(dbz_3m_gr - 45.0);
+        check_cond(err_3m_snow <= 0.5 &&
+                   std::abs(dbz_2m_dry - dbz_2m_liq) < 1.0e-5 &&
+                   std::abs(dbz_3m_dry - dbz_3m_liq) < 1.0e-5 &&
+                   err_2m_gr <= 0.5 && err_3m_gr <= 0.5,
+                   "Dry snow (3M + 0-dB wet-growth immunity) & dry rimed ice (2M & 3M) <= 0.5 dBZ",
+                   "snow3M_err=" + std::to_string(err_3m_snow) +
+                   ", gr2M_err=" + std::to_string(err_2m_gr) +
+                   ", gr3M_err=" + std::to_string(err_3m_gr));
+    }
+
+    // 6C. Melting wet hail (T=275 K, q_liq=2 g/kg): both 2-cat 2M and 2-cat 3M <= 0.5 dBZ
+    {
+        double dbz_2m = 0.0, dbz_3m = 0.0;
+        eval_round_trip(58.0, 0.90, 800.0, 275.0, 2.0e-3, dbz_2m, dbz_3m);
+        const double err_2m = std::abs(dbz_2m - 58.0);
+        const double err_3m = std::abs(dbz_3m - 58.0);
+        check_cond(err_2m <= 0.5 && err_3m <= 0.5,
+                   "Melting wet hail (T=275K, q_liq=2g/kg) round-trip <= 0.5 dBZ in 2-cat 2M & 3M",
+                   "2M=" + std::to_string(dbz_2m) + " (err=" + std::to_string(err_2m) +
+                   "), 3M=" + std::to_string(dbz_3m) + " (err=" + std::to_string(err_3m) + ")");
+    }
+
+    // 6D. Wet-growth hail (T=266 K, q_liq=3 g/kg): both 2-cat 2M and 2-cat 3M <= 0.5 dBZ
+    {
+        double dbz_2m = 0.0, dbz_3m = 0.0;
+        eval_round_trip(60.0, 0.95, 800.0, 266.0, 3.0e-3, dbz_2m, dbz_3m);
+        const double err_2m = std::abs(dbz_2m - 60.0);
+        const double err_3m = std::abs(dbz_3m - 60.0);
+        check_cond(err_2m <= 0.5 && err_3m <= 0.5,
+                   "Wet-growth hail (T=266K, q_liq=3g/kg) round-trip <= 0.5 dBZ in 2-cat 2M & 3M",
+                   "2M=" + std::to_string(dbz_2m) + " (err=" + std::to_string(err_2m) +
+                   "), 3M=" + std::to_string(dbz_3m) + " (err=" + std::to_string(err_3m) + ")");
+    }
+
+    // 6E. Unified atomic VarBC JSON persistence (save_varbc_state / load_varbc_state)
+    {
+        echo::io::VarBCState st_in{};
+        st_in.enabled = true;
+        for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
+            for (int p = 0; p < echo::io::VarBCState::kNumPredictors; ++p) {
+                st_in.beta[c][p]   = -0.87654321098765 + 0.41 * c - 0.13 * p;
+                st_in.bg_std[c][p] = 0.35 + 0.25 * c + 0.05 * p;
+            }
+        }
+        const std::string vpath = "/tmp/echo_v5_int_varbc.json";
+        const std::string tpath = vpath + ".tmp";
+        const bool ok_s = echo::io::save_varbc_state(vpath, st_in);
+        const bool tmp_gone = !std::filesystem::exists(tpath);
+        echo::io::VarBCState st_out{};
+        st_out.enabled = false;
+        const bool ok_l = echo::io::load_varbc_state(vpath, st_out);
+        std::remove(vpath.c_str());
+        double max_err = 0.0;
+        for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
+            for (int p = 0; p < echo::io::VarBCState::kNumPredictors; ++p) {
+                max_err = std::max(max_err, std::abs(st_out.beta[c][p] - st_in.beta[c][p]));
+                max_err = std::max(max_err, std::abs(st_out.bg_std[c][p] - st_in.bg_std[c][p]));
+            }
+        }
+        check_cond(ok_s && ok_l && tmp_gone && st_out.enabled && max_err < 1.0e-14,
+                   "Atomic VarBC JSON persistence (%.17g FP64 round-trip & clean tmp rename)",
+                   "max_err=" + std::to_string(max_err));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -956,6 +1099,7 @@ int main(int argc, char* argv[]) {
         test_part2_spp_and_spectral_nudging();
         test_part3_hybrid_envar_ipw_abi_varbc();
         test_part5_zero_ulp_default_off();
+        test_part6_wet_hail_dielectric_and_varbc();
 
         std::cout << "\n====================================================================\n";
         std::cout << "Summary: " << g_pass << " passed, " << g_fail << " failed\n";

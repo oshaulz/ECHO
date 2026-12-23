@@ -6409,7 +6409,8 @@ HybridAdjointCheckResult verify_hybrid_envar_and_obs_adjoints(const Grid& grid,
 
 bool save_varbc_state(const std::string& path, const VarBCState& varbc) {
     if (path.empty()) return false;
-    std::ofstream ofs(path, std::ios::out | std::ios::trunc);
+    const std::string tmp_path = path + ".tmp";
+    std::ofstream ofs(tmp_path, std::ios::out | std::ios::trunc);
     if (!ofs.is_open()) return false;
 
     ofs << std::setprecision(17);
@@ -6441,7 +6442,17 @@ bool save_varbc_state(const std::string& path, const VarBCState& varbc) {
     ofs << "  ]\n";
     ofs << "}\n";
     ofs.flush();
-    return ofs.good();
+    const bool ok_write = ofs.good();
+    ofs.close();
+    if (!ok_write || !ofs) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    return true;
 }
 
 bool load_varbc_state(const std::string& path, VarBCState& varbc) {
@@ -6620,7 +6631,7 @@ bool load_goes_ir_and_echo_mask(const std::string& path,
     {
         std::lock_guard<std::recursive_mutex> lk(netcdf_io_mutex());
         int ncid = -1;
-        if (nc_open(path.c_str(), NC_NOWRITE, &ncid) == NC_NOERR) {
+        if (!path.empty() && nc_open(path.c_str(), NC_NOWRITE, &ncid) == NC_NOERR) {
             has_lat = read_var_float_opt(ncid, "lat", lat_vec) ||
                       read_var_float_opt(ncid, "latitude", lat_vec);
             has_lon = read_var_float_opt(ncid, "lon", lon_vec) ||
