@@ -1204,7 +1204,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             if (use_canopy) {
                 // Tall forest canopy uses full z1 (exact pi_2m parity) with bluff-body needle/branch z0h
                 z1_veg = z1;
-                Real z0_veg = Kokkos::max(z0_land_eff, Real(0.05) + Real(0.85) * forest_val);
+                Real z0_veg = Kokkos::max(col.z0_land(), Real(0.05) + Real(0.85) * forest_val);
                 if constexpr (has_spp_z0) {
                     const Real m_z0 = col.spp_z0();
                     if (m_z0 != Real(1.0)) z0_veg = Kokkos::max(Real(1.0e-4), z0_veg * m_z0);

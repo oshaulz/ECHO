@@ -15578,7 +15578,7 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                 dz_grid, u_mid_acc, v_mid_acc, w_b,
                 rdry, rho_0f, rho_1d, rho_1f, rho_2d, rho_3d, q_a, q_b, state.tke);
             ffsl_sweep_z2_rho_1s_eos_sram_dev(
-                e, ny, nx, nz, ng, 0.5 * dt, use_msf, false, false, 0.01,
+                e, ny, nx, nz, ng, 0.5 * dt, use_msf, false, has_smoke, 0.01,
                 im2f, fmask, flut, dz_grid, h_zs, w_b, rho_3d, phi_a, q_a,
                 rdry, state.tke, r_thb, ref_.pi_bar, r_qvb, s_thp, s_pip, wet_col_flags_, d_dyn_flags_);
         } else {
