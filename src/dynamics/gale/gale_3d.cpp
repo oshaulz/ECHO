@@ -11035,58 +11035,15 @@ void dispatch_gale3d_p3_strips(
                     t_soil, q_soil, land_mask, soil_type,
                     th_bar, pi_bar, dz_s, rdry
                 };
+                uint8_t p3_pb = 0u;
                 echo::microphysics::step_p3_column<Enable2Cat, Enable3Mom, EnableSmoke>(
-                    col, nz, dt, enable_ice, nc0, n_sub, smoke_ccn_fb);
+                    col, nz, dt, enable_ice, nc0, n_sub, smoke_ccn_fb,
+                    (ne == 1) ? &p3_pb : nullptr);
                 if (ne == 1) {
-                    // S6-4 + P3-2: Scan ONLY active primary mass views (<= 4 views vs 14 legacy!) at 1e-10
-                    // and conservatively fold any sub-1e-10 mass dust into FP32 qv (zeroing paired child moments).
-                    constexpr Real q_dust = Real(1.0e-10);
-                    uint8_t pb = 0u;
-                    for (int k = 0; k < nz; ++k) {
-                        const Real qc_k = static_cast<Real>(qc(e, k, gj, gi));
-                        const Real qr_k = static_cast<Real>(qr(e, k, gj, gi));
-                        if (qc_k > q_dust) {
-                            pb |= 2u;
-                        } else if (qc_k > Real(0.0)) {
-                            qv(e, k, gj, gi) = qv(e, k, gj, gi) + qc_k;
-                            qc(e, k, gj, gi) = StorageReal(0.0f);
-                            nc(e, k, gj, gi) = StorageReal(0.0f);
-                        }
-                        if (qr_k > q_dust) {
-                            pb |= 2u;
-                        } else if (qr_k > Real(0.0)) {
-                            qv(e, k, gj, gi) = qv(e, k, gj, gi) + qr_k;
-                            qr(e, k, gj, gi) = StorageReal(0.0f);
-                            nr(e, k, gj, gi) = StorageReal(0.0f);
-                        }
-                        if (enable_ice) {
-                            const Real qi_k = static_cast<Real>(qi(e, k, gj, gi));
-                            if (qi_k > q_dust) {
-                                pb |= 4u;
-                            } else if (qi_k > Real(0.0)) {
-                                qv(e, k, gj, gi)  = qv(e, k, gj, gi) + qi_k;
-                                qi(e, k, gj, gi)  = StorageReal(0.0f);
-                                ni(e, k, gj, gi)  = StorageReal(0.0f);
-                                qir(e, k, gj, gi) = StorageReal(0.0f);
-                                bir(e, k, gj, gi) = StorageReal(0.0f);
-                                if constexpr (Enable3Mom) zi1(e, k, gj, gi) = StorageReal(0.0f);
-                            }
-                            if constexpr (Enable2Cat) {
-                                const Real qi2_k = static_cast<Real>(qi2(e, k, gj, gi));
-                                if (qi2_k > q_dust) {
-                                    pb |= 8u;
-                                } else if (qi2_k > Real(0.0)) {
-                                    qv(e, k, gj, gi)   = qv(e, k, gj, gi) + qi2_k;
-                                    qi2(e, k, gj, gi)  = StorageReal(0.0f);
-                                    ni2(e, k, gj, gi)  = StorageReal(0.0f);
-                                    qir2(e, k, gj, gi) = StorageReal(0.0f);
-                                    bir2(e, k, gj, gi) = StorageReal(0.0f);
-                                    if constexpr (Enable3Mom) zi2(e, k, gj, gi) = StorageReal(0.0f);
-                                }
-                            }
-                        }
-                    }
-                    col_flags(cidx) = pb;
+                    // P3-2 register-fused phase bits (eliminates post-P3 global memory view scan):
+                    //   step_p3_column out_phase_bits: 1u=liq/rain, 2u=ice1, 4u=ice2, 8u=smoke
+                    //   Gale3D col_flags / qcond_mask: 2u=liq/rain, 4u=ice1, 8u=ice2 (bit 1u & smoke cleared)
+                    col_flags(cidx) = static_cast<uint8_t>((p3_pb & static_cast<uint8_t>(7u)) << 1);
                 }
             }
         });
@@ -17897,25 +17854,12 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
                                     t_soil, q_soil, land_mask, soil_type,
                                     th_bar, pi_bar, dz_s, rdry
                                 };
+                                uint8_t p3_pb = 0u;
                                 echo::microphysics::step_p3_column_smem<true>(
-                                    col, smem_ptr, tid, tsz, nz, dt, enable_ice, nc0, n_sub);
+                                    col, smem_ptr, tid, tsz, nz, dt, enable_ice, nc0, n_sub,
+                                    (ne == 1) ? &p3_pb : nullptr);
                                 if (ne == 1) {
-                                    uint8_t pb = 0u;
-                                    for (int k = 0; k < nz; ++k) {
-                                        const Real qc_k  = static_cast<Real>(qc(e, k, gj, gi));
-                                        const Real qr_k  = static_cast<Real>(qr(e, k, gj, gi));
-                                        const Real qi_k  = static_cast<Real>(qi(e, k, gj, gi));
-                                        const Real qi2_k = static_cast<Real>(qi2(e, k, gj, gi));
-                                        if (qc_k > q_tiny) pb |= 2u;
-                                        else if (qc_k > Real(0.0)) { qv(e, k, gj, gi) = qv(e, k, gj, gi) + qc_k; qc(e, k, gj, gi) = StorageReal(0.0f); nc(e, k, gj, gi) = StorageReal(0.0f); }
-                                        if (qr_k > q_tiny) pb |= 2u;
-                                        else if (qr_k > Real(0.0)) { qv(e, k, gj, gi) = qv(e, k, gj, gi) + qr_k; qr(e, k, gj, gi) = StorageReal(0.0f); nr(e, k, gj, gi) = StorageReal(0.0f); }
-                                        if (qi_k > q_tiny) pb |= 4u;
-                                        else if (qi_k > Real(0.0)) { qv(e, k, gj, gi) = qv(e, k, gj, gi) + qi_k; qi(e, k, gj, gi) = StorageReal(0.0f); ni(e, k, gj, gi) = StorageReal(0.0f); qir(e, k, gj, gi) = StorageReal(0.0f); bir(e, k, gj, gi) = StorageReal(0.0f); }
-                                        if (qi2_k > q_tiny) pb |= 8u;
-                                        else if (qi2_k > Real(0.0)) { qv(e, k, gj, gi) = qv(e, k, gj, gi) + qi2_k; qi2(e, k, gj, gi) = StorageReal(0.0f); ni2(e, k, gj, gi) = StorageReal(0.0f); qir2(e, k, gj, gi) = StorageReal(0.0f); bir2(e, k, gj, gi) = StorageReal(0.0f); }
-                                    }
-                                    col_flags(cidx) = pb;
+                                    col_flags(cidx) = static_cast<uint8_t>((p3_pb & static_cast<uint8_t>(7u)) << 1);
                                 }
                             }
                         }
@@ -17951,24 +17895,12 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
                                     t_soil, q_soil, land_mask, soil_type,
                                     th_bar, pi_bar, dz_s, rdry
                                 };
+                                uint8_t p3_pb = 0u;
                                 echo::microphysics::step_p3_column_smem<false>(
-                                    col, smem_ptr, tid, tsz, nz, dt, enable_ice, nc0, n_sub);
+                                    col, smem_ptr, tid, tsz, nz, dt, enable_ice, nc0, n_sub,
+                                    (ne == 1) ? &p3_pb : nullptr);
                                 if (ne == 1) {
-                                    uint8_t pb = 0u;
-                                    for (int k = 0; k < nz; ++k) {
-                                        const Real qc_k = static_cast<Real>(qc(e, k, gj, gi));
-                                        const Real qr_k = static_cast<Real>(qr(e, k, gj, gi));
-                                        if (qc_k > q_tiny) pb |= 2u;
-                                        else if (qc_k > Real(0.0)) { qv(e, k, gj, gi) = qv(e, k, gj, gi) + qc_k; qc(e, k, gj, gi) = StorageReal(0.0f); nc(e, k, gj, gi) = StorageReal(0.0f); }
-                                        if (qr_k > q_tiny) pb |= 2u;
-                                        else if (qr_k > Real(0.0)) { qv(e, k, gj, gi) = qv(e, k, gj, gi) + qr_k; qr(e, k, gj, gi) = StorageReal(0.0f); nr(e, k, gj, gi) = StorageReal(0.0f); }
-                                        if (enable_ice) {
-                                            const Real qi_k = static_cast<Real>(qi(e, k, gj, gi));
-                                            if (qi_k > q_tiny) pb |= 4u;
-                                            else if (qi_k > Real(0.0)) { qv(e, k, gj, gi) = qv(e, k, gj, gi) + qi_k; qi(e, k, gj, gi) = StorageReal(0.0f); ni(e, k, gj, gi) = StorageReal(0.0f); qir(e, k, gj, gi) = StorageReal(0.0f); bir(e, k, gj, gi) = StorageReal(0.0f); }
-                                        }
-                                    }
-                                    col_flags(cidx) = pb;
+                                    col_flags(cidx) = static_cast<uint8_t>((p3_pb & static_cast<uint8_t>(7u)) << 1);
                                 }
                             }
                         }

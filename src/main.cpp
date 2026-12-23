@@ -1081,7 +1081,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         }
 
         // Seamless Boost -> Free-Forecast handoff: zero forecast QPF accum, reset sim_time_s = 0,
-        // keep LBC & solar clock offset aligned with init start time, and advance ForecastWriter metadata!
+        // keep LBC & solar clock offset aligned with init start time, advance ForecastWriter metadata,
+        // and reset EnsembleDiagnostics hazard swaths at forecast t0 (step 9 below, zero extra Boost VRAM).
         boost_offset_s = state->sim_time_s;
         Kokkos::deep_copy(state->precip_rain, echo::Real(0.0));
         Kokkos::deep_copy(state->precip_ice, echo::Real(0.0));
@@ -1468,6 +1469,11 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
 
     // 9. Initialize sparse 500 m active-storm hazard canvas, P3 hail tracker, and CF-1.10 ForecastWriter
     echo::ensemble::EnsembleDiagnostics ens_diag(grid->cfg);
+    if (boost_offset_s > 0.0) {
+        // Explicit Boost Period -> Free Forecast handoff (sim_time_s = 0): clear swept-max hazard swaths
+        // so boost-window spin-up transients never lock free-forecast swath_w_up_max / swath_hail_mm_max.
+        echo::ensemble::reset_hazard_swaths(ens_diag);
+    }
     echo::gale::GaleHailTracker hail_tracker;
     echo::gale::SparseHazardCanvas500m hazard_canvas;
     if (gcfg.enable_hazards) {
