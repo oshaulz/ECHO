@@ -4124,6 +4124,250 @@ void test_wave3_wildfire_smoke_radiation() {
     }
 }
 
+// ============================================================================
+// 20. Decoupled Stable-BL psi_m vs psi_h, Drag Consistency, Nocturnal LLJ Backing, & fm_s / mf_cu
+// ============================================================================
+void test_stable_bl_decoupled_llj_invariants() {
+    std::cout << "\n[Test 20] Decoupled Stable-BL psi_m vs psi_h, Drag Consistency, Nocturnal LLJ Backing, & fm_s\n";
+
+    // 20.1 Decoupled stable-BL caps (zeta_h <= 1.5 vs zeta_m in [2.5, 3.0]) & 0.50 wind-speed floor
+    {
+        const double pm0  = static_cast<double>(echo::surface::psi_m(echo::Real(0.0)));
+        const double ph0  = static_cast<double>(echo::surface::psi_h(echo::Real(0.0)));
+        const double pm15 = static_cast<double>(echo::surface::psi_m(echo::Real(1.5)));
+        const double ph15 = static_cast<double>(echo::surface::psi_h(echo::Real(1.5)));
+        const double pm28 = static_cast<double>(echo::surface::psi_m(echo::Real(2.8)));
+        const double ph28 = static_cast<double>(echo::surface::psi_h(echo::Real(2.8)));
+        const double pm40 = static_cast<double>(echo::surface::psi_m(echo::Real(4.0)));
+        const double ph40 = static_cast<double>(echo::surface::psi_h(echo::Real(4.0)));
+
+        // Strong nocturnal inversion tile: z1=25 m, u1=2.5 m/s, th1=285 K, t_sfc=280 K (dthv ~ +5 K)
+        const auto tf_inv = echo::surface::compute_most_tile(
+            echo::Real(25.0), echo::Real(2.5), echo::Real(285.0), echo::Real(286.0),
+            echo::Real(0.006), echo::Real(1.2), echo::Real(100000.0), echo::Real(1.0),
+            echo::Real(280.0), echo::Real(0.10), echo::Real(0.01), echo::Real(0.04), false);
+
+        // Calm stable tile (u1 = 0): verify 0.50 m^2/s^2 (~0.707 m/s) gustiness floor (not 1.2 m/s!)
+        const auto tf_calm = echo::surface::compute_most_tile(
+            echo::Real(25.0), echo::Real(0.0), echo::Real(285.0), echo::Real(286.0),
+            echo::Real(0.006), echo::Real(1.2), echo::Real(100000.0), echo::Real(1.0),
+            echo::Real(282.0), echo::Real(0.10), echo::Real(0.01), echo::Real(0.04), false);
+        const double wspd_calm_eff = static_cast<double>(tf_calm.cd_wspd) /
+                                     std::max(1.0e-12, static_cast<double>(tf_calm.cd));
+        const double wspd_calm_exp = std::sqrt(0.50);
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [20.1] Decoupled caps: psi_m(1.5/2.8/4.0)=(" << pm15 << "/" << pm28 << "/" << pm40
+                  << "), psi_h(1.5/2.8/4.0)=(" << ph15 << "/" << ph28 << "/" << ph40
+                  << ") | inv Cd=" << (tf_inv.cd * 1e3) << "e-3 < Ch=" << (tf_inv.ch * 1e3)
+                  << "e-3, u10_fac=" << tf_inv.u10_fac << ", calm_wspd=" << wspd_calm_eff << " m/s\n";
+        check(std::abs(pm0) < 1.0e-6 && std::abs(ph0) < 1.0e-6 &&
+                  std::abs(ph40 - ph15) < 1.0e-6 && ph15 > -6.5 &&
+                  pm28 < pm15 - 2.5 && std::abs(pm40 - pm28) < 1.0e-6 &&
+                  tf_inv.cd < tf_inv.ch && tf_inv.cd < echo::Real(1.0e-3) &&
+                  tf_inv.ch > echo::Real(0.65e-3) && tf_inv.u10_fac < echo::Real(0.64) &&
+                  std::abs(wspd_calm_eff - wspd_calm_exp) < 1.0e-3,
+              "SBL (20.1): Decoupled psi_m (<=2.8) vs short-tail psi_h (<=1.3) & 0.50 m^2/s^2 wind floor");
+    }
+
+    // 20.2 Momentum drag taux/tauy vs ustar consistency (surface + stable PBL k=0 shear)
+    {
+        StandaloneSurfaceCol scol;
+        scol.lm_v = echo::Real(1.0);
+        scol.pi1_v = echo::Real(1.0);
+        scol.rho1_v = echo::Real(1.20);
+        scol.z0l_v = echo::Real(0.10);
+        scol.th1_v = echo::Real(286.0);
+        scol.qv1_v = echo::Real(0.006);
+        scol.tskin_v = echo::Real(282.0);
+        for (int l = 0; l < 4; ++l) scol.tsoil[l] = echo::Real(282.0);
+        scol.swn_v = echo::Real(0.0);
+        scol.lwd_v = echo::Real(260.0);
+        scol.u1_v = echo::Real(2.0);
+        scol.v1_v = echo::Real(1.5);  // |U1| = 2.5 m/s
+
+        echo::surface::step_surface_column(scol, 60.0, echo::Real(0.0));
+        const double spd0 = std::hypot(2.0, 1.5);
+        const double wspd_exp = std::sqrt(spd0 * spd0 + 0.50);
+        const double tmag = std::hypot(static_cast<double>(scol.tx_v), static_cast<double>(scol.ty_v));
+        const double tau_over_rho = tmag / static_cast<double>(scol.rho1_v);
+        const double us2_scaled = static_cast<double>(scol.us_v) * static_cast<double>(scol.us_v) * (spd0 / wspd_exp);
+        const double drag_cons_err = std::abs(tau_over_rho - us2_scaled) / std::max(1.0e-9, us2_scaled);
+        const double dir_err = std::abs((static_cast<double>(scol.tx_v) / 2.0) -
+                                        (static_cast<double>(scol.ty_v) / 1.5));
+
+        // Calm (u1 = v1 = 0) stable BL: exact zero stress & zero phantom k=0 PBL shear TKE
+        StandaloneSurfaceCol c_calm = scol;
+        c_calm.u1_v = echo::Real(0.0);
+        c_calm.v1_v = echo::Real(0.0);
+        echo::surface::step_surface_column(c_calm, 60.0, echo::Real(0.0));
+
+        StandalonePBLCol pcol;
+        const int pnz = 16;
+        pcol.nz = pnz;
+        pcol.zw.resize(pnz + 1); pcol.zs.resize(pnz);
+        pcol.dzs.assign(pnz, echo::Real(50.0));
+        pcol.dzw.assign(pnz + 1, echo::Real(50.0));
+        for (int k = 0; k <= pnz; ++k) pcol.zw[k] = static_cast<echo::Real>(k * 50.0);
+        for (int k = 0; k < pnz; ++k)  pcol.zs[k] = static_cast<echo::Real>((k + 0.5) * 50.0);
+        pcol.thb.resize(pnz); pcol.pib.assign(pnz, echo::Real(1.0)); pcol.rhob.assign(pnz, echo::Real(1.2));
+        for (int k = 0; k < pnz; ++k) pcol.thb[k] = static_cast<echo::Real>(282.0 + 0.015 * pcol.zs[k]);
+        pcol.u.assign(pnz, echo::Real(0.0));
+        pcol.v.assign(pnz, echo::Real(0.0));
+        pcol.pip_v.assign(pnz, echo::Real(0.0));
+        pcol.thp_v.assign(pnz, echo::Real(0.0));
+        pcol.qv_v.assign(pnz, echo::Real(0.005));
+        pcol.qc_v.assign(pnz, echo::Real(0.0));
+        pcol.nc_v.assign(pnz, echo::Real(0.0));
+        pcol.tke_v.assign(pnz, echo::Real(0.05));
+        pcol.km_v.assign(pnz, echo::Real(0.5));
+        pcol.kh_v.assign(pnz, echo::Real(0.5));
+        pcol.hfx_v = echo::Real(-12.0);
+        pcol.lhfx_v = echo::Real(0.0);
+        pcol.ustar_v = c_calm.us_v;  // Non-zero floor from calm ustar, but U1 == 0!
+        for (int s = 0; s < 5; ++s) {
+            echo::turbulence::step_pbl_scalars_and_tke_column(pcol, pnz, 60.0, echo::Real(2000.0), true, true);
+        }
+
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  [20.2] Stable drag consistency: |tau/rho - u*^2*(|U|/wspd)|/ref=" << drag_cons_err
+                  << ", dir_err=" << dir_err << ", calm tau=(" << c_calm.tx_v << "," << c_calm.ty_v
+                  << "), calm SBL TKE(0) 0.05 -> " << std::fixed << std::setprecision(4) << pcol.tke_v[0] << "\n";
+        check(scol.hfx_v < echo::Real(0.0) &&
+                  scol.tx_v < echo::Real(0.0) && scol.ty_v < echo::Real(0.0) &&
+                  drag_cons_err < 1.0e-5 && dir_err < 1.0e-6 &&
+                  c_calm.tx_v == echo::Real(0.0) && c_calm.ty_v == echo::Real(0.0) &&
+                  pcol.tke_v[0] < echo::Real(0.025),
+              "SBL (20.2): Consistent taux/tauy vs ustar drag conductance & zero calm-SBL phantom shear TKE");
+    }
+
+    // 20.3 Coupled 6h Southern Plains nocturnal southerly LLJ: Ekman backing, V10m restraint, & T2m skill
+    {
+        echo::GridConfig gcfg;
+        gcfg.nx = 2; gcfg.ny = 2; gcfg.nz = 60;
+        gcfg.dx = 2000.0; gcfg.dy = 2000.0;
+        gcfg.z_top = 32000.0; gcfg.dz_stretch = 2.2;
+        echo::Grid g60(gcfg);
+
+        CoupledDiurnalCol col;
+        const double tsoil_sp[4] = {286.0, 286.5, 287.0, 287.5};
+        init_winter_sounding(col, g60, 286.0, 0.65, 0.0, 35.5, -97.5,
+                             0.0, 0.10, 0.20, 0.96, 0.35, 0.25, tsoil_sp);
+        // Southerly geostrophic flow + nocturnal LLJ (u_g = 0, v_g = +12 m/s -> blows from South to North)
+        const double u_geo = 0.0;
+        const double v_geo = 12.0;
+        for (int k = 0; k < col.nz; ++k) {
+            col.u[k] = static_cast<echo::Real>(u_geo);
+            col.v[k] = static_cast<echo::Real>(v_geo);
+        }
+        col.tskin_v = echo::Real(286.0);
+
+        const double dt = 60.0;
+        const double f_cor = 2.0 * 7.2921159e-5 * std::sin(35.5 * echo::phys::pi_num / 180.0);
+        const double ang = f_cor * dt;
+        const double ca = std::cos(ang), sa = std::sin(ang);
+
+        echo::radiation::compute_radiation_column(col, col.nz, 339, 0.0, true, true);
+        echo::surface::refresh_u10m_v10m_column(col);
+        const double t2m_0 = static_cast<double>(col.t2_v);
+        double max_step_dts = 0.0;
+        bool all_fin = true;
+        double prev_ts = static_cast<double>(col.tskin_v);
+
+        for (int step = 1; step <= 6 * 60; ++step) {
+            const double sim_t = (step - 1) * dt;
+            if ((step - 1) % 5 == 0) {
+                echo::radiation::compute_radiation_column(col, col.nz, 339, sim_t, true, true);
+            }
+            echo::surface::step_surface_column(col, dt, echo::Real(0.0));
+            echo::turbulence::step_pbl_scalars_and_tke_column(col, col.nz, dt, echo::Real(2000.0), true, true);
+
+            const double spd0 = std::hypot(static_cast<double>(col.u[0]), static_cast<double>(col.v[0]));
+            const double tmag = std::hypot(static_cast<double>(col.tx_v), static_cast<double>(col.ty_v));
+            const double c_drag = (spd0 > 0.05) ? (tmag / spd0) : 0.0;
+            DiurnalMomCol ucol{col.rhob, col.km_v, col.dzs, col.dzw, col.u};
+            DiurnalMomCol vcol{col.rhob, col.km_v, col.dzs, col.dzw, col.v};
+            echo::turbulence::step_pbl_momentum_column(ucol, col.nz, dt, 0.0, c_drag);
+            echo::turbulence::step_pbl_momentum_column(vcol, col.nz, dt, 0.0, c_drag);
+
+            for (int k = 0; k < col.nz; ++k) {
+                const double du = static_cast<double>(col.u[k]) - u_geo;
+                const double dv = static_cast<double>(col.v[k]) - v_geo;
+                col.u[k] = static_cast<echo::Real>(u_geo + ca * du + sa * dv);
+                col.v[k] = static_cast<echo::Real>(v_geo - sa * du + ca * dv);
+                col.thp_v[k] += static_cast<echo::Real>(static_cast<double>(col.rad_v[k]) * dt);
+            }
+            echo::surface::refresh_u10m_v10m_column(col);
+
+            if (!std::isfinite(col.u10_v) || !std::isfinite(col.v10_v) || !std::isfinite(col.t2_v)) {
+                all_fin = false;
+            }
+            if (step > 10) {
+                max_step_dts = std::max(max_step_dts, std::abs(static_cast<double>(col.tskin_v) - prev_ts));
+            }
+            prev_ts = static_cast<double>(col.tskin_v);
+        }
+
+        const double u10 = static_cast<double>(col.u10_v);
+        const double v10 = static_cast<double>(col.v10_v);
+        const double spd10 = std::hypot(u10, v10);
+        // Counter-clockwise backing from southerly (0, +12) -> southeasterly (u10 < 0, v10 > 0)
+        const double backing_deg = std::atan2(-u10, v10) * (180.0 / echo::phys::pi_num);
+        const double dt2m = static_cast<double>(col.t2_v) - t2m_0;
+        const double km0 = static_cast<double>(col.km_v[0]);
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [20.3] 6h Southern Plains LLJ (Vg=12 m/s): U10=" << u10 << ", V10=" << v10
+                  << " m/s (|V10|/Vg=" << (spd10 / v_geo) << "), backing=" << backing_deg
+                  << " deg, dT2m=" << dt2m << " K, Km0=" << km0 << " m^2/s, max|dTs|=" << max_step_dts << " K\n";
+        check(all_fin && backing_deg >= 12.0 && backing_deg <= 45.0 &&
+                  u10 < -0.5 && v10 > 1.5 && v10 < 5.8 && (spd10 / v_geo) < 0.50 &&
+                  dt2m <= -2.0 && dt2m >= -10.5 && km0 < 2.5 && max_step_dts < 0.4,
+              "SBL (20.3): Coupled 6h nocturnal southerly LLJ restores Ekman backing (>=12 deg), curbs V10m, & preserves T2m");
+    }
+
+    // 20.4 Tightened stable momentum tail fm_s = 1/(1 + 5.5*Ri) & stable Pr_t in [0.95, 1.35]
+    {
+        StandalonePBLCol scol;
+        const int snz = 16;
+        scol.nz = snz;
+        scol.zw.resize(snz + 1); scol.zs.resize(snz);
+        scol.dzs.assign(snz, echo::Real(50.0));
+        scol.dzw.assign(snz + 1, echo::Real(50.0));
+        for (int k = 0; k <= snz; ++k) scol.zw[k] = static_cast<echo::Real>(k * 50.0);
+        for (int k = 0; k < snz; ++k)  scol.zs[k] = static_cast<echo::Real>((k + 0.5) * 50.0);
+        scol.thb.resize(snz); scol.pib.assign(snz, echo::Real(1.0)); scol.rhob.assign(snz, echo::Real(1.2));
+        scol.u.resize(snz); scol.v.assign(snz, echo::Real(0.0));
+        // Set Ri = N^2 / S^2 ~= 0.25 at k=4 (z=225 m): dth/dz = 0.009 K/m -> N^2 ~= 3.06e-4, du/dz = 0.035 -> S^2 = 1.225e-3
+        for (int k = 0; k < snz; ++k) {
+            const double zk = static_cast<double>(scol.zs[k]);
+            scol.thb[k] = static_cast<echo::Real>(288.0 + 0.009 * zk);
+            scol.u[k]   = static_cast<echo::Real>(2.0 + 0.035 * zk);
+        }
+        scol.pip_v.assign(snz, echo::Real(0.0));
+        scol.thp_v.assign(snz, echo::Real(0.0));
+        scol.qv_v.assign(snz, echo::Real(0.004));
+        scol.qc_v.assign(snz, echo::Real(0.0));
+        scol.nc_v.assign(snz, echo::Real(0.0));
+        scol.tke_v.assign(snz, echo::Real(0.40));
+        scol.km_v.assign(snz, echo::Real(1.0));
+        scol.kh_v.assign(snz, echo::Real(1.0));
+        scol.hfx_v = echo::Real(-10.0);
+        scol.lhfx_v = echo::Real(0.0);
+        scol.ustar_v = echo::Real(0.18);
+
+        echo::turbulence::step_pbl_scalars_and_tke_column(scol, snz, 30.0, echo::Real(2000.0), true, true);
+        const double km_mid = static_cast<double>(scol.km_v[4]);
+        const double kh_mid = static_cast<double>(scol.kh_v[4]);
+        const double pr_t   = km_mid / std::max(1.0e-6, kh_mid);
+        // Exact analytical ratio fm_s/fh_s = 0.90*(1 + 8.0*Ri)/(1 + 5.5*Ri) at Ri=0.25 is 1.137 (vs 1.440 with old 3.5*Ri!)
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [20.4] Stable shear layer (Ri~0.25): Km=" << km_mid
+                  << ", Kh=" << kh_mid << " m^2/s, Pr_t=Km/Kh=" << pr_t << " (MYNN/IFS ~1.14 vs old 1.44)\n";
+        check(km_mid > 0.2 && kh_mid > 0.2 && pr_t >= 1.00 && pr_t <= 1.25,
+              "SBL (20.4): Tightened fm_s=1/(1+5.5*Ri) restores MYNN/IFS stable turbulent Prandtl number (~1.14)");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -4151,6 +4395,7 @@ int main(int argc, char* argv[]) {
         test_phase_c1_p3_2cat_ice_invariants();
         test_wave3_unified_subgrid_variance();
         test_wave3_wildfire_smoke_radiation();
+        test_stable_bl_decoupled_llj_invariants();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";

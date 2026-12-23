@@ -5,10 +5,18 @@
 
 namespace echo::surface {
 
+// Decoupled stable-BL Monin-Obukhov stability caps and minimum wind-speed floor:
+// - Momentum cap (zeta_m <= 2.8): restores nocturnal LLJ decoupling & Ekman backing
+// - Heat/moisture cap (zeta_h <= 1.3): operational short-tail cap preserving nocturnal T2m skill
+// - Wind-speed floor (0.50 m^2/s^2 -> ~0.71 m/s): avoids inflating calm stable winds
+ECHO_INLINE constexpr Real stable_zeta_m_cap() { return Real(2.8); }
+ECHO_INLINE constexpr Real stable_zeta_h_cap() { return Real(1.3); }
+ECHO_INLINE constexpr Real min_wspd_sq()       { return Real(0.50); }
+
 // Integrated Monin-Obukhov stability functions psi_m(zeta) and psi_h(zeta):
 // - Unstable (zeta < 0): Businger-Dyer / Paulson blended to free-convection limit
 // - Stable   (zeta >= 0): Beljaars & Holtslag (1991, JAM 30, 327-336; ECMWF IFS / WRF MYNN),
-//   preserving monotonic nocturnal decoupling in strong inversions (unlike log-asymptotic functions)
+//   with decoupled momentum (zeta_m <= 2.8) vs heat/moisture (zeta_h <= 1.3) caps
 ECHO_INLINE Real psi_m(Real zeta) {
     if (zeta < Real(0.0)) {
         // Unstable (Businger-Dyer / Paulson blended to free-convection limit)
@@ -20,11 +28,11 @@ ECHO_INLINE Real psi_m(Real zeta) {
         return Kokkos::min(Real(4.0), psi_k);
     } else {
         // Stable (Beljaars & Holtslag 1991: a=1, b=2/3, c=5, d=0.35; c/d = 100/7, bc/d = 200/21)
-        // Operational long-tail cap z <= 1.3 (ECMWF IFS / Sandu et al. 2013) prevents calm-wind turbulent collapse & cold runaway
+        // Restored momentum stability cap z <= 2.8 decouples nocturnal LLJ without turbulent shutdown
         constexpr Real b_bh      = Real(2.0 / 3.0);
         constexpr Real c_over_d  = Real(5.0 / 0.35);
         constexpr Real bc_over_d = b_bh * c_over_d;
-        Real z  = Kokkos::min(Real(1.3), zeta);
+        Real z  = Kokkos::min(stable_zeta_m_cap(), zeta);
         Real ez = Kokkos::exp(Real(-0.35) * z);
         return -(z + b_bh * (z - c_over_d) * ez + bc_over_d);
     }
@@ -37,10 +45,11 @@ ECHO_INLINE Real psi_h(Real zeta) {
         return Kokkos::min(Real(4.5), Real(2.0) * Kokkos::log(Real(0.5) * (Real(1.0) + y)));
     } else {
         // Stable (Beljaars & Holtslag 1991: -(1 + 2/3*z)^1.5 - b*(z - c/d)*exp(-d*z) - bc/d + 1)
+        // Operational short-tail heat/moisture cap z <= 1.3 preserves nocturnal T2m skill & prevents cold runaway
         constexpr Real b_bh      = Real(2.0 / 3.0);
         constexpr Real c_over_d  = Real(5.0 / 0.35);
         constexpr Real bc_over_d = b_bh * c_over_d;
-        Real z  = Kokkos::min(Real(1.3), zeta);
+        Real z  = Kokkos::min(stable_zeta_h_cap(), zeta);
         Real u  = Real(1.0) + b_bh * z;
         Real ez = Kokkos::exp(Real(-0.35) * z);
         return -(u * Kokkos::sqrt(u) + b_bh * (z - c_over_d) * ez + bc_over_d - Real(1.0));
@@ -161,6 +170,7 @@ struct TileFlux {
     Real t2;       // Tile 2m temperature [K]
     Real q2;       // Tile 2m mixing ratio [kg kg^-1]
     Real u10_fac;  // Ratio U_10m / U_1
+    Real cd_wspd;  // Momentum exchange velocity Cd * wspd [m s^-1]
 };
 
 // Solve MOST surface exchange for a single homogeneous surface tile (water, ice, or land).
@@ -192,7 +202,7 @@ ECHO_INLINE TileFlux compute_most_tile(Real z1, Real u1_spd, Real th1, Real thv1
     Real w_gust = (dthv < Real(0.0))
                       ? Kokkos::cbrt(Kokkos::max(Real(0.0), -g_r / thv1_s * dthv * Real(600.0) * Real(0.002)))
                       : Real(0.0);
-    Real wspd = Kokkos::sqrt(u1_spd * u1_spd + w_gust * w_gust + Real(1.44));
+    Real wspd = Kokkos::sqrt(u1_spd * u1_spd + w_gust * w_gust + min_wspd_sq());
 
     Real z0m_c = Kokkos::max(Real(1.0e-4), Kokkos::min(Real(0.25) * z1_safe, z0m));
     Real z0h_c = Kokkos::max(Real(1.0e-6), Kokkos::min(z0m_c, z0h));
@@ -205,27 +215,33 @@ ECHO_INLINE TileFlux compute_most_tile(Real z1, Real u1_spd, Real th1, Real thv1
     Real ln_zh = Kokkos::log(z1_safe / z0h_c);
 
     // Damped fixed-point iterations for stability parameter zeta = z1 / L
+    // Momentum uses restored cap (<= 2.8) while heat/moisture retains short-tail cap (<= 1.3).
+    constexpr Real zeta_m_cap = stable_zeta_m_cap();
+    constexpr Real zeta_h_cap = stable_zeta_h_cap();
     Real zeta = (rib < Real(0.0))
                     ? Kokkos::max(Real(-5.0), rib * ln_zm)
-                    : Kokkos::min(Real(1.3), rib * ln_zm / Kokkos::max(Real(0.1), Real(1.0) - Real(4.5) * Kokkos::min(Real(0.20), rib)));
+                    : Kokkos::min(zeta_m_cap, rib * ln_zm / Kokkos::max(Real(0.1), Real(1.0) - Real(4.5) * Kokkos::min(Real(0.20), rib)));
 
     Real fm = ln_zm;
     Real fh = ln_zh;
     for (int it = 0; it < 6; ++it) {
+        Real zeta_h = Kokkos::min(zeta_h_cap, zeta);
         Real psim1 = psi_m(zeta);
-        Real psih1 = psi_h(zeta);
+        Real psih1 = psi_h(zeta_h);
         Real psim0 = psi_m(zeta * (z0m_c / z1_safe));
-        Real psih0 = psi_h(zeta * (z0h_c / z1_safe));
+        Real psih0 = psi_h(zeta_h * (z0h_c / z1_safe));
         fm = Kokkos::max(Real(1.5), ln_zm - psim1 + psim0);
         fh = Kokkos::max(Real(1.5), ln_zh - psih1 + psih0);
-        Real zeta_new = Kokkos::max(Real(-10.0), Kokkos::min(Real(1.3), rib * (fm * fm) / fh));
+        Real zeta_new = Kokkos::max(Real(-10.0), Kokkos::min(zeta_m_cap, rib * (fm * fm) / fh));
         zeta = (rib > Real(0.0)) ? (Real(0.35) * zeta + Real(0.65) * zeta_new) : zeta_new;
     }
+    Real zeta_h = Kokkos::min(zeta_h_cap, zeta);
     fm = Kokkos::max(Real(1.5), ln_zm - psi_m(zeta) + psi_m(zeta * (z0m_c / z1_safe)));
-    fh = Kokkos::max(Real(1.5), ln_zh - psi_h(zeta) + psi_h(zeta * (z0h_c / z1_safe)));
+    fh = Kokkos::max(Real(1.5), ln_zh - psi_h(zeta_h) + psi_h(zeta_h * (z0h_c / z1_safe)));
 
     Real cd = (kappa * kappa) / (fm * fm);
     Real ch = (kappa * kappa) / (fm * fh);
+    Real cd_wspd = cd * wspd;
     Real ustar = Kokkos::max(Real(0.02), Kokkos::sqrt(cd) * wspd);
 
     Real inv_imp = Real(1.0) / (Real(1.0) + Kokkos::max(Real(0.0), ch * wspd * dt_over_dz));
@@ -236,7 +252,7 @@ ECHO_INLINE TileFlux compute_most_tile(Real z1, Real u1_spd, Real th1, Real thv1
 
     // Diagnose 2m T/q and 10m wind factor via MOST log-stability profile
     Real z2_eff = Kokkos::max(z0h_c * Real(2.0), Real(2.0));
-    Real f2 = Kokkos::max(Real(0.5), Kokkos::log(z2_eff / z0h_c) - psi_h(zeta * (z2_eff / z1_safe)) + psi_h(zeta * (z0h_c / z1_safe)));
+    Real f2 = Kokkos::max(Real(0.5), Kokkos::log(z2_eff / z0h_c) - psi_h(zeta_h * (z2_eff / z1_safe)) + psi_h(zeta_h * (z0h_c / z1_safe)));
     Real frac_2m = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), f2 / fh));
     Real th2 = th_sfc + frac_2m * (th1_s - th_sfc);
     Real q2  = q_sfc + frac_2m * (qv1 - q_sfc);
@@ -248,7 +264,7 @@ ECHO_INLINE TileFlux compute_most_tile(Real z1, Real u1_spd, Real th1, Real thv1
     Real f10 = Kokkos::max(Real(0.5), Kokkos::log(z10_eff / z0m_c) - psi_m(zeta * (z10_eff / z1_safe)) + psi_m(zeta * (z0m_c / z1_safe)));
     Real u10_fac = Kokkos::max(Real(0.2), Kokkos::min(Real(1.2), f10 / fm));
 
-    return TileFlux{hfx, lhfx, ustar, cd, ch_eff, t2, Kokkos::max(Real(0.0), q2), u10_fac};
+    return TileFlux{hfx, lhfx, ustar, cd, ch_eff, t2, Kokkos::max(Real(0.0), q2), u10_fac, cd_wspd};
 }
 
 // Linearized turbulent (H + LE) surface feedback derivative [W m^-2 K^-1] (nvcc-clean helper).
@@ -273,7 +289,7 @@ ECHO_INLINE SolverReal compute_turb_feedback_deriv(
                                        -static_cast<SolverReal>(g_r) / thv1_fb * dthv_fb * SolverReal(600.0) * SolverReal(0.002)))
             : SolverReal(0.0);
     const SolverReal wspd_fb = Kokkos::sqrt(static_cast<SolverReal>(u1_spd * u1_spd) +
-                                            w_gust_fb * w_gust_fb + SolverReal(1.44));
+                                            w_gust_fb * w_gust_fb + static_cast<SolverReal>(min_wspd_sq()));
     const SolverReal g_exch = static_cast<SolverReal>(rho1 * ch_v) * wspd_fb;
     const SolverReal d_h = g_exch * static_cast<SolverReal>(phys::cp);
     const SolverReal lat_s = static_cast<SolverReal>(is_ice_s ? phys::Ls : phys::Lv);
@@ -354,7 +370,7 @@ ECHO_INLINE LakeStepResult flake_step_column(
     const Real f_wat_l = Real(1.0) - f_ice_l;
 
     // 1. Open-lake water sub-tile MOST exchange
-    TileFlux tf_w{Real(0.0), Real(0.0), Real(0.05), Real(0.0), Real(0.0), static_cast<Real>(t_ml), qv1, Real(1.0)};
+    TileFlux tf_w{Real(0.0), Real(0.0), Real(0.05), Real(0.0), Real(0.0), static_cast<Real>(t_ml), qv1, Real(1.0), Real(0.0)};
     SolverReal q_sfc_w = SolverReal(0.0);
     SolverReal g_fb_w  = SolverReal(0.0);
     if (f_wat_l > Real(1.0e-4)) {
@@ -376,7 +392,7 @@ ECHO_INLINE LakeStepResult flake_step_column(
             g_fb_w += SolverReal(4.0) * static_cast<SolverReal>(em_wat_v) * static_cast<SolverReal>(sigma_sb) * t_ml * t_ml * t_ml;
         }
         q_sfc_w = r_net_w - static_cast<SolverReal>(tf_w.hfx) - static_cast<SolverReal>(tf_w.lhfx);
-        const SolverReal wspd_w = Kokkos::sqrt(static_cast<SolverReal>(u1_spd * u1_spd) + SolverReal(1.44));
+        const SolverReal wspd_w = Kokkos::sqrt(static_cast<SolverReal>(u1_spd * u1_spd) + static_cast<SolverReal>(min_wspd_sq()));
         const SolverReal g_ex_w = static_cast<SolverReal>(rho1 * tf_w.ch) * wspd_w;
         const Real qs_w = microphysics::qsat_from_es(microphysics::esat_liquid(ts_w), p1);
         const SolverReal lv_s = static_cast<SolverReal>(phys::Lv);
@@ -389,7 +405,7 @@ ECHO_INLINE LakeStepResult flake_step_column(
                     ? t_ice_skin
                     : Kokkos::min(t0_r, Kokkos::max(Real(210.0), th1 * pi1_v));
     Real ts_i_new = ts_i;
-    TileFlux tf_i{Real(0.0), Real(0.0), Real(0.05), Real(0.0), Real(0.0), ts_i, qv1, Real(1.0)};
+    TileFlux tf_i{Real(0.0), Real(0.0), Real(0.05), Real(0.0), Real(0.0), ts_i, qv1, Real(1.0), Real(0.0)};
     SolverReal q_w_ice = SolverReal(0.0);
     SolverReal h_ice_next = h_ice;
     if (f_ice_l > Real(1.0e-4)) {
@@ -407,7 +423,7 @@ ECHO_INLINE LakeStepResult flake_step_column(
                           static_cast<SolverReal>(em_ice_v) * (static_cast<SolverReal>(lw_dn_v) - static_cast<SolverReal>(sigma_sb) * ti2 * ti2);
                 g_fb_i += SolverReal(4.0) * static_cast<SolverReal>(em_ice_v) * static_cast<SolverReal>(sigma_sb) * tsi_s * tsi_s * tsi_s;
             }
-            const SolverReal wspd_i = Kokkos::sqrt(static_cast<SolverReal>(u1_spd * u1_spd) + SolverReal(1.44));
+            const SolverReal wspd_i = Kokkos::sqrt(static_cast<SolverReal>(u1_spd * u1_spd) + static_cast<SolverReal>(min_wspd_sq()));
             const SolverReal g_ex_i = static_cast<SolverReal>(rho1 * tf_i.ch) * wspd_i;
             const Real qs_i = microphysics::qsat_from_es(microphysics::esat_ice(ts_i), p1);
             const SolverReal ls_s = static_cast<SolverReal>(phys::Ls);
@@ -542,6 +558,7 @@ ECHO_INLINE LakeStepResult flake_step_column(
     tf_out.t2      = f_wat_l * tf_w.t2      + f_ice_l * tf_i.t2;
     tf_out.q2      = f_wat_l * tf_w.q2      + f_ice_l * tf_i.q2;
     tf_out.u10_fac = f_wat_l * tf_w.u10_fac + f_ice_l * tf_i.u10_fac;
+    tf_out.cd_wspd = f_wat_l * tf_w.cd_wspd + f_ice_l * tf_i.cd_wspd;
     const Real ts_eff = f_wat_l * lake_t_ml + f_ice_l * ts_i_new;
     const Real em_eff = f_wat_l * em_wat_v  + f_ice_l * em_ice_v;
     return LakeStepResult{tf_out, ts_eff, em_eff};
@@ -656,7 +673,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
 
     Real tot_hfx = Real(0.0);
     Real tot_lhfx = Real(0.0);
-    Real tot_cd = Real(0.0);
+    Real tot_cd_wspd = Real(0.0);
     Real tot_ustar = Real(0.0);
     Real tot_t2 = Real(0.0);
     Real tot_q2 = Real(0.0);
@@ -687,7 +704,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
                 lw_dn_v, use_live_lw, r_net_cached, dt_r, dt_over_dz);
             tot_hfx        += f_nonland * lres.tf.hfx;
             tot_lhfx       += f_nonland * lres.tf.lhfx;
-            tot_cd         += f_nonland * lres.tf.cd;
+            tot_cd_wspd    += f_nonland * lres.tf.cd_wspd;
             tot_ustar      += f_nonland * lres.tf.ustar;
             tot_t2         += f_nonland * lres.tf.t2;
             tot_q2         += f_nonland * lres.tf.q2;
@@ -716,7 +733,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
                                         ts_w, z0_w, z0h_w, Real(1.0), false, dt_over_dz);
         tot_hfx        += f_wat * tf.hfx;
         tot_lhfx       += f_wat * tf.lhfx;
-        tot_cd         += f_wat * tf.cd;
+        tot_cd_wspd    += f_wat * tf.cd_wspd;
         tot_ustar      += f_wat * tf.ustar;
         tot_t2         += f_wat * tf.t2;
         tot_q2         += f_wat * tf.q2;
@@ -747,7 +764,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
 
         tot_hfx        += f_ice * tf.hfx;
         tot_lhfx       += f_ice * tf.lhfx;
-        tot_cd         += f_ice * tf.cd;
+        tot_cd_wspd    += f_ice * tf.cd_wspd;
         tot_ustar      += f_ice * tf.ustar;
         tot_t2         += f_ice * tf.t2;
         tot_q2         += f_ice * tf.q2;
@@ -955,7 +972,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
                                                -static_cast<SolverReal>(g_r) / thv1_fb * dthv_fb * SolverReal(600.0) * SolverReal(0.002)))
                     : SolverReal(0.0);
             const SolverReal wspd_fb = Kokkos::sqrt(static_cast<SolverReal>(u1_spd * u1_spd) +
-                                                    w_gust_fb * w_gust_fb + SolverReal(1.44));
+                                                    w_gust_fb * w_gust_fb + static_cast<SolverReal>(min_wspd_sq()));
             const SolverReal g_exch  = static_cast<SolverReal>(rho1 * tf.ch) * wspd_fb;
             const SolverReal d_h     = g_exch * static_cast<SolverReal>(phys::cp);
             const SolverReal lat_s = static_cast<SolverReal>((f_snow > Real(0.5)) ? phys::Ls : phys::Lv);
@@ -1057,10 +1074,10 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
                 }
             }
 
-            tot_hfx   += f_land * tf.hfx;
-            tot_lhfx  += f_land * tf.lhfx;
-            tot_cd    += f_land * tf.cd;
-            tot_ustar += f_land * tf.ustar;
+            tot_hfx     += f_land * tf.hfx;
+            tot_lhfx    += f_land * tf.lhfx;
+            tot_cd_wspd += f_land * tf.cd_wspd;
+            tot_ustar   += f_land * tf.ustar;
             tot_t2    += f_land * tf.t2;
             tot_q2    += f_land * tf.q2;
             tot_u10f  += f_land * tf.u10_fac;
@@ -1334,9 +1351,9 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             }
 
             // Build unified tridiagonal system of size N in {5, 6, 7}
-            const int idx_veg   = use_canopy ? 0 : -1;
+            const int idx_veg   = 0;
             const int idx_gnd   = use_canopy ? 1 : 0;
-            const int idx_sn1   = use_snow_2layer ? (idx_gnd + 1) : -1;
+            const int idx_sn1   = idx_gnd + 1;
             const int idx_soil0 = use_snow_2layer ? (idx_gnd + 2) : (idx_gnd + 1);
             const int n_sys     = idx_soil0 + 4;
 
@@ -1651,10 +1668,10 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             }
 
             // Composite land fluxes & T^4-weighted radiative skin temperature
-            const Real hfx_land  = use_canopy ? (f_can * tf_veg.hfx     + (Real(1.0) - f_can) * tf_gnd.hfx)     : tf_gnd.hfx;
-            const Real lhfx_land = use_canopy ? (f_can * tf_veg.lhfx    + (Real(1.0) - f_can) * tf_gnd.lhfx)    : tf_gnd.lhfx;
-            const Real cd_land   = use_canopy ? (f_can * tf_veg.cd      + (Real(1.0) - f_can) * tf_gnd.cd)      : tf_gnd.cd;
-            const Real us_land   = use_canopy ? (f_can * tf_veg.ustar   + (Real(1.0) - f_can) * tf_gnd.ustar)   : tf_gnd.ustar;
+            const Real hfx_land     = use_canopy ? (f_can * tf_veg.hfx     + (Real(1.0) - f_can) * tf_gnd.hfx)     : tf_gnd.hfx;
+            const Real lhfx_land    = use_canopy ? (f_can * tf_veg.lhfx    + (Real(1.0) - f_can) * tf_gnd.lhfx)    : tf_gnd.lhfx;
+            const Real cd_wspd_land = use_canopy ? (f_can * tf_veg.cd_wspd + (Real(1.0) - f_can) * tf_gnd.cd_wspd) : tf_gnd.cd_wspd;
+            const Real us_land      = use_canopy ? (f_can * tf_veg.ustar   + (Real(1.0) - f_can) * tf_gnd.ustar)   : tf_gnd.ustar;
             const Real t2_land   = use_canopy ? (f_can * tf_veg.t2      + (Real(1.0) - f_can) * tf_gnd.t2)      : tf_gnd.t2;
             const Real q2_land   = use_canopy ? (f_can * tf_veg.q2      + (Real(1.0) - f_can) * tf_gnd.q2)      : tf_gnd.q2;
             const Real u10_land  = use_canopy ? (f_can * tf_veg.u10_fac + (Real(1.0) - f_can) * tf_gnd.u10_fac) : tf_gnd.u10_fac;
@@ -1704,22 +1721,22 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
                 }
             }
 
-            tot_hfx   += f_land * hfx_land;
-            tot_lhfx  += f_land * lhfx_land;
-            tot_cd    += f_land * cd_land;
-            tot_ustar += f_land * us_land;
-            tot_t2    += f_land * t2_land;
-            tot_q2    += f_land * q2_land;
-            tot_u10f  += f_land * u10_land;
-            tot_tskin += f_land * ts_l_new;
+            tot_hfx     += f_land * hfx_land;
+            tot_lhfx    += f_land * lhfx_land;
+            tot_cd_wspd += f_land * cd_wspd_land;
+            tot_ustar   += f_land * us_land;
+            tot_t2      += f_land * t2_land;
+            tot_q2      += f_land * q2_land;
+            tot_u10f    += f_land * u10_land;
+            tot_tskin   += f_land * ts_l_new;
         }
     }
 
     col.hfx()    = tot_hfx;
     col.lhfx()   = tot_lhfx;
     col.ustar()  = tot_ustar;
-    col.taux()   = -rho1 * tot_cd * u1_spd * u1_s;
-    col.tauy()   = -rho1 * tot_cd * u1_spd * v1_s;
+    col.taux()   = -rho1 * tot_cd_wspd * u1_s;
+    col.tauy()   = -rho1 * tot_cd_wspd * v1_s;
     col.t_skin() = tot_tskin;
     if constexpr (has_lw_ref) {
         if (use_live_lw) {

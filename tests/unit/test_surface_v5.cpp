@@ -1150,6 +1150,89 @@ void test_w34_96h_drift_audit(const echo::Grid& g60) {
     }
 }
 
+// ============================================================================
+// (f) Stable-BL Decoupled psi_m/psi_h & Multi-Tile Momentum-Drag Consistency
+// ============================================================================
+void test_v5_stable_bl_decoupled_drag() {
+    std::cout << "\n[Test F] Stable-BL Decoupled psi_m vs psi_h & Multi-Tile taux/tauy vs ustar Consistency\n";
+
+    const double pm15 = static_cast<double>(echo::surface::psi_m(echo::Real(1.5)));
+    const double pm28 = static_cast<double>(echo::surface::psi_m(echo::Real(2.8)));
+    const double ph15 = static_cast<double>(echo::surface::psi_h(echo::Real(1.5)));
+    const double ph28 = static_cast<double>(echo::surface::psi_h(echo::Real(2.8)));
+
+    // Verify exact |tau|/rho == ustar^2 * (|U1| / sqrt(|U1|^2 + 0.50)) on homogeneous stable tiles
+    // (legacy bare land, 2-layer snowpack, urban, and FLake-lite lake) + directional symmetry on canopy!
+    auto check_homog_tile = [](SurfaceV5Col c) -> std::pair<double, double> {
+        c.u1_v = echo::Real(1.8);
+        c.v1_v = echo::Real(2.4);  // |U1| = 3.0 m/s
+        c.th1_v = echo::Real(284.0);
+        c.qv1_v = echo::Real(0.004);
+        c.swd_v = echo::Real(0.0);
+        c.swn_v = echo::Real(0.0);
+        c.lwd_v = echo::Real(230.0);
+        echo::surface::step_surface_column(c, 60.0);
+        const double spd0 = 3.0;
+        const double wspd = std::sqrt(spd0 * spd0 + 0.50);
+        const double tmag = std::hypot(static_cast<double>(c.tx_v), static_cast<double>(c.ty_v));
+        const double tau_rho = tmag / static_cast<double>(c.rho1_v);
+        const double exp_tau = static_cast<double>(c.us_v) * static_cast<double>(c.us_v) * (spd0 / wspd);
+        const double rel_err = std::abs(tau_rho - exp_tau) / std::max(1.0e-9, exp_tau);
+        const double dir_err = std::abs((static_cast<double>(c.tx_v) / 1.8) - (static_cast<double>(c.ty_v) / 2.4));
+        return {rel_err, dir_err};
+    };
+
+    SurfaceV5Col c_bare, c_snow, c_urb, c_lake, c_can;
+    c_bare.tskin_v = echo::Real(279.0);
+    for (int l = 0; l < 4; ++l) c_bare.tsoil[l] = echo::Real(279.0);
+
+    c_snow = c_bare;
+    c_snow.swe_v = echo::Real(60.0); c_snow.tsnow0_v = echo::Real(270.0); c_snow.tsnow1_v = echo::Real(271.0);
+    c_snow.tskin_v = echo::Real(270.0);
+
+    c_urb = c_bare;
+    c_urb.urban_v = echo::Real(0.80);
+
+    c_lake.lm_v = echo::Real(0.0); c_lake.lake_d_v = echo::Real(20.0);
+    c_lake.sst_v = echo::Real(278.0); c_lake.lake_tml_v = echo::Real(278.0);
+    c_lake.lake_hml_v = echo::Real(8.0); c_lake.lake_tbot_v = echo::Real(277.0);
+    c_lake.lake_hice_v = echo::Real(0.0);
+
+    c_can = c_bare;
+    c_can.gvf_v = echo::Real(0.65); c_can.forest_v = echo::Real(0.65);
+    c_can.tveg_v = echo::Real(279.5);
+    c_can.u1_v = echo::Real(1.8); c_can.v1_v = echo::Real(2.4);
+    c_can.th1_v = echo::Real(284.0); c_can.qv1_v = echo::Real(0.004);
+    c_can.swd_v = echo::Real(0.0); c_can.swn_v = echo::Real(0.0); c_can.lwd_v = echo::Real(230.0);
+    echo::surface::step_surface_column(c_can, 60.0);
+    const double can_dir_err = std::abs((static_cast<double>(c_can.tx_v) / 1.8) -
+                                        (static_cast<double>(c_can.ty_v) / 2.4));
+    const double can_tau_rho = std::hypot(static_cast<double>(c_can.tx_v), static_cast<double>(c_can.ty_v)) /
+                               static_cast<double>(c_can.rho1_v);
+    const double can_us2_s   = static_cast<double>(c_can.us_v) * static_cast<double>(c_can.us_v) *
+                               (3.0 / std::sqrt(9.50));
+
+    const auto [e_bare, d_bare] = check_homog_tile(c_bare);
+    const auto [e_snow, d_snow] = check_homog_tile(c_snow);
+    const auto [e_urb,  d_urb]  = check_homog_tile(c_urb);
+    const auto [e_lake, d_lake] = check_homog_tile(c_lake);
+    const double max_homog_err  = std::max({e_bare, e_snow, e_urb, e_lake});
+    const double max_dir_err    = std::max({d_bare, d_snow, d_urb, d_lake, can_dir_err});
+
+    std::cout << std::scientific << std::setprecision(3)
+              << "  [F1] Decoupled psi_m(1.5->2.8)=" << std::fixed << std::setprecision(2) << pm15 << "->" << pm28
+              << ", psi_h(1.5->2.8)=" << ph15 << "->" << ph28
+              << " | homog max_drag_err=" << std::scientific << max_homog_err
+              << ", max_dir_err=" << max_dir_err
+              << ", canopy tau/rho=" << std::fixed << std::setprecision(5) << can_tau_rho
+              << " (>= us^2*|U|/wspd=" << can_us2_s << " by Jensen)\n";
+    check(pm28 < pm15 - 2.5 && std::abs(ph28 - ph15) < 1.0e-6 &&
+              max_homog_err < 1.0e-5 && max_dir_err < 1.0e-6 &&
+              c_can.tx_v < echo::Real(0.0) && c_can.ty_v < echo::Real(0.0) &&
+              can_tau_rho >= can_us2_s * 0.999 && can_tau_rho <= can_us2_s * 1.15,
+          "W3.4 (F1): Decoupled stable psi_m vs psi_h & exact taux/tauy vs ustar drag consistency across all v5 tiles");
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1168,6 +1251,7 @@ int main(int argc, char* argv[]) {
         test_w34_flake_lake_column();
         test_w34_urban_canopy(g60);
         test_w34_96h_drift_audit(g60);
+        test_v5_stable_bl_decoupled_drag();
 
         std::cout << "\n=== Surface V5 Summary: " << g_pass << " passed, " << g_fail << " failed ===\n";
     }

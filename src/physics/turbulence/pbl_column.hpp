@@ -438,9 +438,18 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         Real du_dz = (u_p - u_m) * inv_dz2;
         Real dv_dz = (v_p - v_m) * inv_dz2;
         Real shear2 = du_dz * du_dz + dv_dz * dv_dz;
-        // Surface-layer law-of-the-wall shear scale at lowest model level
+        // Surface-layer law-of-the-wall shear scale at lowest model level:
+        // In stable BLs (wtv0 < 0), align k=0 shear velocity with actual surface stress
+        // |tau|/rho = Cd * wspd * |U1| = ustar^2 * (|U1|/wspd) so downward LLJ momentum
+        // mixing never exceeds surface friction (restores Ekman backing & cuts V10m bias).
         if (k == 0 && has_sfc) {
-            Real s_sfc = us / (kappa * z_agl);
+            Real us_sfc = us;
+            if (wtv0 < Real(0.0)) {
+                const Real spd0   = Kokkos::sqrt(u_c * u_c + v_c * v_c);
+                const Real wspd_s = Kokkos::sqrt(spd0 * spd0 + Real(0.50));
+                us_sfc = us * Kokkos::sqrt(spd0 / wspd_s);
+            }
+            Real s_sfc = us_sfc / (kappa * z_agl);
             shear2 = Kokkos::max(shear2, s_sfc * s_sfc);
         }
 
@@ -501,8 +510,8 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         }
 
         // Operational long-tail MYNN/Louis stable damping for Ri > 0 (neutral/CBL n2 <= 0 untouched):
-        //   - Linear long-tail fm_s = 1/(1 + 3.5*Ri), fh_s = 1/(0.90*(1 + 8.0*Ri)) keeps windy
-        //     nocturnal SBLs (Ug ~ 10 m/s) actively mixed without GABLS1 over-collapse.
+        //   - Standard MYNN/IFS stable momentum decay fm_s = 1/(1 + 5.5*Ri), fh_s = 1/(0.90*(1 + 8.0*Ri))
+        //     curbs nocturnal LLJ over-mixing while keeping windy SBLs actively mixed without collapse.
         //   - Smooth critical-Ri buoyancy efficiency kh_buoy = km_k * (1 + 4*Ri) for n2 > 0
         //     matches exact neutral limit (1.0*km_k at Ri=0), crosses prod/eps = 1 at Ri_crit = 0.31
         //     (down from 0.45), and gives net buoyancy destruction (prod <= 0) for all Ri >= 0.39
@@ -511,7 +520,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         Real fm_s   = Real(1.0);
         Real fh_s   = Real(1.0) / Real(0.70);
         if (n2 >= Real(0.0)) {
-            fm_s = Real(1.0) / (Real(1.0) + Real(3.5) * ri_loc);
+            fm_s = Real(1.0) / (Real(1.0) + Real(5.5) * ri_loc);
             fh_s = Real(1.0) / (Real(0.90) * (Real(1.0) + Real(8.0) * ri_loc));
         }
         // In-cloud turbulent diffusivity caps: keep shallow PBL clouds well-mixed (Kh <= 50 m^2/s),
@@ -800,7 +809,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
                         const Real f_res = Kokkos::max(
                             Real(0.0), Kokkos::min(Real(1.0), Real(1.0) - qc_next_raw / Real(2.0e-4)));
                         const Real w_cu  = Kokkos::min(Real(2.0), Kokkos::sqrt(w2_up));
-                        mf_cu = rho_t * Real(0.025) * p_nl * f_res * w_cu;
+                        mf_cu = rho_t * Real(0.018) * p_nl * f_res * w_cu;
                     }
                 }
 
