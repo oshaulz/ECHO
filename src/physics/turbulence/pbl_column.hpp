@@ -579,11 +579,24 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         // Scale-aware convective CBL K-profile for scalars inside z < h_PBL using pure buoyant w*
         // (never shear u*), keeping momentum Km purely prognostic MYNN TKE so weakly unstable marine
         // and continental boundary layers retain realistic Ekman backing and 10 m wind speeds.
+        // Locally damped by convective Richardson number Ri_cbl = N_+^2 / (S^2 + (w*/l_cbl)^2)
+        // with MYNN master length l_cbl = max(20, 0.08*h_pbl) and quadratic critical-Ri roll-off
+        // at Ri_c = 0.25: preserves active mixing inside weakly-stratified mixed layers while
+        // sharply suppressing kh_cbl inside capping inversions so dry free-tropospheric air is not
+        // spuriously entrained down into marine & continental boundary layers!
         if (wtv0 > Real(0.0) && wstar > Real(0.05) && z_agl < h_pbl && h_pbl > Real(100.0)) {
             Real sigma  = z_agl / h_pbl;
             Real om_sig = Real(1.0) - sigma;
             Real w_cbl  = Real(0.8434) * wstar;
-            Real kh_cbl = (p_loc * kappa * w_cbl * z_agl * om_sig * om_sig) / Real(0.75);
+            Real f_stab_cbl = Real(1.0);
+            if (n2 > Real(0.0)) {
+                const Real inv_l_cbl = Real(1.0) / Kokkos::max(Real(20.0), Real(0.08) * h_pbl);
+                const Real s2_cbl    = shear2 + (wstar * inv_l_cbl) * (wstar * inv_l_cbl);
+                const Real ri_cbl    = n2 / Kokkos::max(Real(1.0e-5), s2_cbl);
+                const Real ri_ratio  = ri_cbl * Real(4.0);  // Ri_cbl / 0.25
+                f_stab_cbl = Real(1.0) / (Real(1.0) + ri_ratio * ri_ratio);
+            }
+            Real kh_cbl = f_stab_cbl * (p_loc * kappa * w_cbl * z_agl * om_sig * om_sig) / Real(0.75);
             kh_upd = Kokkos::max(kh_upd, Kokkos::min(kh_cap, kh_cbl));
         }
 
@@ -756,7 +769,13 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
             Real rho_next = col.rho_bar(k + 1);
             Real kh_next  = scr.kh_col(k + 1);
             Real rho_t    = Real(0.5) * (rho_k + rho_next);
-            Real kh_t     = Real(0.5) * (kh_k + kh_next);
+            // Patankar (1980) harmonic interface diffusivity for unstable BLs (wtv0 > 0) prevents
+            // sharp capping inversions (high Kh below, laminar Kh above) from being breached by
+            // arithmetic averaging while remaining ~identical inside smooth mixed layers and keeping
+            // nocturnal stable BLs (wtv0 <= 0) 0-ULP bit-identical!
+            Real kh_t     = (wtv0 > Real(0.0))
+                                ? ((Real(2.0) * kh_k * kh_next) / Kokkos::max(Real(1.0e-6), kh_k + kh_next))
+                                : (Real(0.5) * (kh_k + kh_next));
             Real g_t      = rho_t * kh_t / Kokkos::max(Real(1.0), col.dz_w(k + 1));
 
             // Implicit upwind EDMF compensating subsidence on super-diagonal + conserved buoyant plume flux

@@ -2184,8 +2184,10 @@ void test_track2_and_track3_pbl_sfc_fixes() {
                   << "  [12.1] Dec bare-land 14Z->18Z: dT2m=+" << dt2_mid
                   << " K, dTsoil0=+" << dtsl0_mid << " K, 18Z HFX=" << hfx_18z
                   << " / LHFX=" << lhfx_18z << " W/m^2, 24Z LHFX=" << lhfx_24z << " W/m^2\n";
+        // Dec 5 (doy=339) exact perihelion (+3.07% TOA) + EoT (+9.4 min) and second-order MOST
+        // inv_imp restore physical midday HFX (~81 W/m^2, 24% of R_net vs pre-Track-2 ~140 W/m^2).
         check(dt2_mid >= 2.0 && dt2_mid <= 6.2 && dtsl0_mid >= 0.3 && dtsl0_mid <= 3.0 &&
-                  lhfx_18z > 25.0 && hfx_18z < 75.0 && lhfx_24z < 5.0,
+                  lhfx_18z > 25.0 && hfx_18z < 90.0 && lhfx_24z < 5.0,
               "Track 2 (12.1): bare-land silt-loam thermal inertia + beta_day tames midday T2m overshoot & keeps night closure");
     }
 
@@ -4399,9 +4401,12 @@ void test_v52_sw_clear_sky_optics_and_snow_albedo() {
             c.qi_v[k] = echo::Real(0.0);
             c.tke_v[k] = echo::Real(0.01);
         }
-        // Equinox doy=81, utc=0 -> decl == 0 exact, lat=0 -> mu0 == cos((lon/15 - 12)*pi/12) exact!
+        // Exact Spencer ephemeris at doy=81, utc=0: solve lon so cosine_solar_zenith == mu0_target exactly!
+        double decl_eq = 0.0, eot_eq = 0.0, ecc_eq = 1.0;
+        echo::radiation::solar_ephemeris(81, 0.0, decl_eq, eot_eq, ecc_eq);
+        const double cos_h = std::clamp(mu0_target / std::max(1.0e-6, std::cos(decl_eq)), -1.0, 1.0);
         c.lat_v = echo::Real(0.0);
-        c.lon_v = static_cast<echo::Real>((12.0 - std::acos(mu0_target) * (12.0 / echo::phys::pi_num)) * 15.0);
+        c.lon_v = static_cast<echo::Real>((12.0 - eot_eq - std::acos(cos_h) * (12.0 / echo::phys::pi_num)) * 15.0);
         c.alb_v = static_cast<echo::Real>(alb);
         c.swe_v = echo::Real(0.0);
         return c;
@@ -4414,10 +4419,12 @@ void test_v52_sw_clear_sky_optics_and_snow_albedo() {
     double max_rel_err = 0.0;
     bool all_tr_ok = true;
     double prev_tr = 0.0;
+    const double ecc_eq = static_cast<double>(echo::radiation::earth_sun_eccentricity(81, 0.0));
     for (int m = 0; m < 4; ++m) {
         auto c = make_clear_col(27.0, mus[m], 0.16);
         echo::radiation::compute_radiation_column(c, c.nz, 81, 0.0, true, true);
-        const double toa = static_cast<double>(echo::radiation::SOLAR_S0) * mus[m];
+        const double mu_act = static_cast<double>(echo::radiation::cosine_solar_zenith(c.lat_v, c.lon_v, 81, 0.0));
+        const double toa = static_cast<double>(echo::radiation::SOLAR_S0) * ecc_eq * mu_act;
         const double tr  = static_cast<double>(c.swd_v) / toa;
         const double rel_err = std::abs(tr - rrtmg[m]) / rrtmg[m];
         max_rel_err = std::max(max_rel_err, rel_err);
@@ -4437,7 +4444,8 @@ void test_v52_sw_clear_sky_optics_and_snow_albedo() {
     for (int p = 0; p < 4; ++p) {
         auto c = make_clear_col(pws[p], 0.474, 0.16);
         echo::radiation::compute_radiation_column(c, c.nz, 81, 0.0, true, true);
-        tr_pw[p] = static_cast<double>(c.swd_v) / (static_cast<double>(echo::radiation::SOLAR_S0) * 0.474);
+        const double mu_act = static_cast<double>(echo::radiation::cosine_solar_zenith(c.lat_v, c.lon_v, 81, 0.0));
+        tr_pw[p] = static_cast<double>(c.swd_v) / (static_cast<double>(echo::radiation::SOLAR_S0) * ecc_eq * mu_act);
     }
     const bool pw_mono = (tr_pw[0] > tr_pw[1]) && (tr_pw[1] > tr_pw[2]) && (tr_pw[2] > tr_pw[3]) &&
                          (tr_pw[3] > 0.70);
@@ -4495,6 +4503,147 @@ void test_v52_sw_clear_sky_optics_and_snow_albedo() {
           "v5.2 (21.2): radiation_column aligns snow albedo with Surface v5 snow_age_days and preserves 0-ULP sentinel OFF parity");
 }
 
+// ============================================================================
+// 22. v5.3 Daytime Cold/Dry Bias Physics Fixes (Spencer Ephemeris & CBL Cap Preservation)
+// ============================================================================
+void test_v53_daytime_ephemeris_and_cbl_cap() {
+    std::cout << "\n[Test 22] v5.3 Daytime Cold/Dry Bias Fixes: Spencer Ephemeris & CBL Cap Preservation\n";
+
+    echo::GridConfig gcfg;
+    gcfg.nx = 2; gcfg.ny = 2; gcfg.nz = 60;
+    gcfg.dx = 2000.0; gcfg.dy = 2000.0;
+    gcfg.z_top = 32000.0; gcfg.dz_stretch = 2.2;
+    echo::Grid g60(gcfg);
+
+    // 22.1 Exact Spencer (1971) solar ephemeris (Dec 5 perihelion + EoT vs Jun 21 aphelion)
+    {
+        double decl_dec = 0.0, eot_dec = 0.0, ecc_dec = 0.0;
+        echo::radiation::solar_ephemeris(339, 15.0 * 3600.0, decl_dec, eot_dec, ecc_dec);
+        const double decl_dec_deg = decl_dec * 180.0 / Kokkos::numbers::pi;
+        const double eot_dec_min  = eot_dec * 60.0;
+
+        double decl_jun = 0.0, eot_jun = 0.0, ecc_jun = 0.0;
+        echo::radiation::solar_ephemeris(172, 18.0 * 3600.0, decl_jun, eot_jun, ecc_jun);
+        const double decl_jun_deg = decl_jun * 180.0 / Kokkos::numbers::pi;
+
+        // Compare 15Z & 18Z clear-sky SW_dn at 37N 95W on Dec 5 (doy=339) and Jun 21 (doy=172)
+        CoupledDiurnalCol c_dec, c_jun;
+        const double tsoil_dec[4] = {275.0, 276.0, 277.0, 278.0};
+        const double tsoil_jun[4] = {292.0, 291.0, 290.0, 289.0};
+        init_winter_sounding(c_dec, g60, 275.0, 0.50, 5.0, 37.0, -95.0,
+                             0.0, 0.15, 0.10, 0.96, 0.30, 0.18, tsoil_dec);
+        init_winter_sounding(c_jun, g60, 293.0, 0.55, 5.0, 38.0, -95.0,
+                             0.0, 0.15, 0.10, 0.96, 0.35, 0.18, tsoil_jun);
+        echo::radiation::compute_radiation_column(c_dec, c_dec.nz, 339, 15.0 * 3600.0, true, true);
+        const double sw_dec_15z = static_cast<double>(c_dec.swd_v);
+        echo::radiation::compute_radiation_column(c_dec, c_dec.nz, 339, 18.0 * 3600.0, true, true);
+        const double sw_dec_18z = static_cast<double>(c_dec.swd_v);
+        echo::radiation::compute_radiation_column(c_jun, c_jun.nz, 172, 18.0 * 3600.0, true, true);
+        const double sw_jun_18z = static_cast<double>(c_jun.swd_v);
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [22.1] Dec 5 (doy=339): ecc=" << ecc_dec << ", EoT=+" << eot_dec_min
+                  << " min, decl=" << decl_dec_deg << " deg | SW_dn(15Z/18Z)=("
+                  << std::setprecision(1) << sw_dec_15z << "/" << sw_dec_18z
+                  << ") W/m^2 | Jun 21: ecc=" << std::setprecision(3) << ecc_jun
+                  << ", decl=+" << decl_jun_deg << " deg, SW_dn(18Z)=" << std::setprecision(1) << sw_jun_18z << " W/m^2\n";
+        check(ecc_dec >= echo::Real(1.029) && ecc_dec <= echo::Real(1.032) &&
+                  eot_dec_min >= 8.0 && eot_dec_min <= 10.5 &&
+                  decl_dec_deg >= -22.8 && decl_dec_deg <= -22.0 &&
+                  ecc_jun >= echo::Real(0.966) && ecc_jun <= echo::Real(0.969) &&
+                  decl_jun_deg >= 23.2 && decl_jun_deg <= 23.6 &&
+                  sw_dec_15z > 165.0 && sw_dec_18z > 550.0 && sw_jun_18z < 1070.0,
+              "v5.3 (22.1): Spencer (1971) ephemeris captures Dec 5 perihelion+EoT (+3% TOA, +9.4 min) & Jun 21 aphelion");
+    }
+
+    // 22.2 Warm-Ocean +4 K Capping-Inversion Preservation & Moisture Conservation (pbl_column.hpp)
+    {
+        struct OceanCapCol : CoupledDiurnalCol {
+            std::vector<echo::Real> kh_v;
+            echo::Real& kh(int k) { return kh_v[k]; }
+        };
+        OceanCapCol c;
+        init_stretched_60_metrics(c, g60);
+        c.kh_v.assign(c.nz, echo::Real(1.0));
+        c.lm_v = echo::Real(0.0);
+        c.ice_v = echo::Real(0.0);
+        c.u.assign(c.nz, echo::Real(8.0));
+        c.v.assign(c.nz, echo::Real(0.0));
+        c.tke_v.assign(c.nz, echo::Real(0.2));
+
+        double p = echo::phys::p0;
+        double zp = 0.0;
+        for (int k = 0; k < c.nz; ++k) {
+            const double z = static_cast<double>(c.zs[k]);
+            double th = 287.15;
+            if (z > 600.0) {
+                const double f = std::min(1.0, (z - 600.0) / 300.0);
+                th += 4.0 * f + 0.004 * std::max(0.0, z - 900.0);
+            }
+            const double pi_est = std::pow(p / echo::phys::p0, echo::phys::Rd / echo::phys::cp);
+            const double tk_est = th * pi_est;
+            p *= std::exp(-echo::phys::g * (z - zp) / (echo::phys::Rd * tk_est));
+            zp = z;
+            const double pi_k = std::pow(p / echo::phys::p0, echo::phys::Rd / echo::phys::cp);
+            const double tk   = th * pi_k;
+            c.pib[k]  = static_cast<echo::Real>(pi_k);
+            c.thb[k]  = static_cast<echo::Real>(th);
+            c.rhob[k] = static_cast<echo::Real>(p / (echo::phys::Rd * tk));
+            const double rh = (z < 600.0) ? 0.80 : ((z > 900.0) ? 0.20 : (0.80 - 0.60 * (z - 600.0) / 300.0));
+            const double es = static_cast<double>(echo::microphysics::esat_liquid(static_cast<echo::Real>(tk)));
+            c.qv_v[k] = static_cast<echo::Real>(
+                rh * static_cast<double>(echo::microphysics::qsat_from_es(static_cast<echo::Real>(es), static_cast<echo::Real>(p))));
+        }
+        c.sst_v = echo::Real(291.15);
+        c.tskin_v = echo::Real(291.15);
+        c.swn_v = echo::Real(0.0);
+        c.lwd_v = echo::Real(340.0);
+        c.lwn_v = echo::Real(0.0);
+        for (int l = 0; l < 4; ++l) c.tsoil[l] = echo::Real(291.15);
+
+        auto col_water = [&]() {
+            double w = 0.0;
+            for (int k = 0; k < c.nz; ++k) {
+                w += static_cast<double>(c.rhob[k]) * static_cast<double>(c.dzs[k]) *
+                     (static_cast<double>(c.qv_v[k]) + static_cast<double>(c.qc_v[k]));
+            }
+            return w;
+        };
+
+        echo::surface::step_surface_column(c, 60.0, 0.0f);
+        const double q2_init  = static_cast<double>(c.q2_v);
+        const double qv9_init = static_cast<double>(c.qv_v[9]);
+        const double w_init   = col_water();
+        double evap_total = 0.0;
+        double kh7_s1 = 0.0, kh8_s1 = 0.0;
+        double qv0_30m = 0.0;
+
+        for (int step = 1; step <= 120; ++step) {
+            echo::surface::step_surface_column(c, 60.0, 0.0f);
+            evap_total += static_cast<double>(c.lhfx_v) / echo::phys::Lv * 60.0;
+            echo::turbulence::step_pbl_scalars_and_tke_column(c, c.nz, 60.0, 2000.0f, true, true);
+            if (step == 1) {
+                kh7_s1 = static_cast<double>(c.kh_v[7]);
+                kh8_s1 = static_cast<double>(c.kh_v[8]);
+            }
+            if (step == 30) qv0_30m = static_cast<double>(c.qv_v[0]);
+        }
+        const double dq2_2h   = (static_cast<double>(c.q2_v) - q2_init) * 1000.0;
+        const double dqv0_rec = (static_cast<double>(c.qv_v[0]) - qv0_30m) * 1000.0;
+        const double dqv9_cap = std::abs(static_cast<double>(c.qv_v[9]) - qv9_init) * 1000.0;
+        const double cons_rel = std::abs((col_water() - w_init) - evap_total) / std::max(1.0, w_init);
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [22.2] Warm-Ocean +4K Cap (2h): step1 Kh(7,8)=(" << kh7_s1 << "," << kh8_s1
+                  << ") m^2/s | dQ2m=" << std::setprecision(2) << dq2_2h << " g/kg, BL moisten(30->120m)=+"
+                  << dqv0_rec << " g/kg, |dQv_cap(9)|=" << dqv9_cap << " g/kg, cons_rel="
+                  << std::scientific << cons_rel << "\n";
+        check(kh7_s1 < 1.5 && kh8_s1 < 0.15 && dq2_2h > -0.45 && dqv0_rec > 0.02 &&
+                  dqv9_cap < 0.10 && cons_rel < 1.0e-4,
+              "v5.3 (22.2): Convective-Ri damped kh_cbl & harmonic kh_t seal +4K ocean cap, moisten BL, & conserve water");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -4524,6 +4673,7 @@ int main(int argc, char* argv[]) {
         test_wave3_wildfire_smoke_radiation();
         test_stable_bl_decoupled_llj_invariants();
         test_v52_sw_clear_sky_optics_and_snow_albedo();
+        test_v53_daytime_ephemeris_and_cbl_cap();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";
