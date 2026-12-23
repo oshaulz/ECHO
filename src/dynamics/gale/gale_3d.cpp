@@ -10338,9 +10338,12 @@ ECHO_INLINE void repair_z_tracer_col(const QView& qv_view, int e, int nz, int gj
                 }
             },
             Kokkos::MinLoc<float, int64_t>(best));
-        if (best.loc < 0) break;
+        const int64_t n_tot_cells = static_cast<int64_t>(n_act) * static_cast<int64_t>(nz);
+        // Kokkos::MinLoc initializes identity loc = INT64_MAX (not -1!) when no cell qualifies!
+        if (best.loc < 0 || best.loc >= n_tot_cells || !std::isfinite(best.val) || best.val >= 1.0e29f) break;
         const int bidx = static_cast<int>(best.loc / nz);
         const int bk   = static_cast<int>(best.loc - static_cast<int64_t>(bidx) * nz);
+        if (bidx < 0 || bidx >= n_act || bk < 0 || bk >= nz) break;
         const float bval = best.val;
         double dm_applied = 0.0;
         Kokkos::parallel_reduce(
