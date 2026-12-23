@@ -900,6 +900,7 @@ def main() -> int:
                     sfc_obs = regrid_surface_grib_to_echo(
                         sfc_grib, coords["lat"], coords["lon"], geo["land_mask"],
                         p_sfc=p_est, preserve_land_mask=using_highres_mask,
+                        apply_cold_soil_floor=False,
                     )
                     if "h_topo" in sfc_obs:
                         h_topo_driver = sfc_obs["h_topo"]

@@ -1070,16 +1070,18 @@ class TestPythonV5Pipeline(unittest.TestCase):
 
     def test_v52_gdps_cold_soil_qsoil_floor_and_boost_manifest_cli(self) -> None:
         # (g) GDPS cold-soil q_soil conditioning: cold/snowy liquid-only 0.023 lifted above wilting point,
-        # while warm arid desert 0.04 remains bit-exact unchanged!
-        q_raw = np.full((4, 2, 4), 0.023, dtype=np.float32)
+        # while BOTH warm arid deserts AND cold winter arid Sand deserts (270 K, soil_type=1, soil_avail=0.10)
+        # stay dry (< 0.06, never overwritten to Silt Loam 0.191)!
+        q_raw = np.full((4, 2, 5), 0.023, dtype=np.float32)
         q_raw[:, :, 1] = 0.040  # Warm arid desert
         q_raw[:, :, 2] = 0.300  # Already moist cold soil
         q_raw[:, :, 3] = 0.020  # Water pixel (untouched)
-        land_mask = np.array([[1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0]], dtype=np.float32)
-        t_soil = np.array([[270.0, 295.0, 271.0, 278.0], [275.0, 292.0, 272.0, 278.0]], dtype=np.float32)
-        snow_swe = np.array([[15.0, 0.0, 10.0, 0.0], [8.0, 0.0, 0.0, 0.0]], dtype=np.float32)
-        soil_type = np.array([[4.0, 2.0, 6.0, 0.0], [4.0, 2.0, 6.0, 0.0]], dtype=np.float32)
-        soil_avail = np.array([[0.45, 0.10, 0.55, 1.0], [0.45, 0.10, 0.55, 1.0]], dtype=np.float32)
+        q_raw[:, :, 4] = 0.040  # Cold winter arid Sand desert (Great Basin / Mojave night @ 270 K)
+        land_mask = np.array([[1.0, 1.0, 1.0, 0.0, 1.0], [1.0, 1.0, 1.0, 0.0, 1.0]], dtype=np.float32)
+        t_soil = np.array([[270.0, 295.0, 271.0, 278.0, 270.0], [275.0, 292.0, 272.0, 278.0, 270.0]], dtype=np.float32)
+        snow_swe = np.array([[15.0, 0.0, 10.0, 0.0, 0.0], [8.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+        soil_type = np.array([[4.0, 2.0, 6.0, 0.0, 1.0], [4.0, 2.0, 6.0, 0.0, 1.0]], dtype=np.float32)
+        soil_avail = np.array([[0.45, 0.10, 0.55, 1.0, 0.10], [0.45, 0.10, 0.55, 1.0, 0.10]], dtype=np.float32)
 
         q_out = fetch_drivers.condition_cold_soil_moisture(
             q_raw, land_mask, t_soil=t_soil, snow_swe=snow_swe, soil_type=soil_type, soil_avail=soil_avail,
@@ -1095,6 +1097,14 @@ class TestPythonV5Pipeline(unittest.TestCase):
         self.assertAlmostEqual(float(q_out[0, 0, 2]), 0.300, places=6)
         # Col 3: water untouched!
         self.assertAlmostEqual(float(q_out[0, 0, 3]), 0.020, places=6)
+        # Col 4: cold (270 K) arid Sand desert (soil_type=1, soil_avail=0.10) stays < 0.06 (never 0.191!)
+        self.assertLess(float(q_out[0, 0, 4]), 0.06)
+        self.assertAlmostEqual(float(q_out[0, 0, 4]), 0.040, places=6)
+        # Verify echo_prep defers cold-soil floor in regrid_surface_grib_to_echo until real soil_type/soil_avail exist
+        import inspect
+        sig = inspect.signature(fetch_drivers.regrid_surface_grib_to_echo)
+        self.assertIn("apply_cold_soil_floor", sig.parameters)
+        self.assertTrue(sig.parameters["apply_cold_soil_floor"].default)
 
         # (h) --boost-manifest CLI generates exact JSON schema for ECHO in-process causal Boost Period
         import subprocess
