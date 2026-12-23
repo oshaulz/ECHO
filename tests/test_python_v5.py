@@ -656,6 +656,32 @@ class TestPythonV5Pipeline(unittest.TestCase):
 
         self.assertEqual(fetch_obs.select_goes_s3_buckets(bbox_sp), ("noaa-goes19", "noaa-goes16", "noaa-goes18"))
         self.assertEqual(fetch_obs.select_goes_s3_buckets(bbox_west), ("noaa-goes18", "noaa-goes19", "noaa-goes16"))
+        bbox_na = (20.0, -140.0, 68.0, -50.0)
+        # Full Disk is now default for all domains (with graceful CONUS fallback)
+        self.assertEqual(fetch_obs.select_goes_s3_products("ABI-L2-CMIP", bbox_sp), ("ABI-L2-CMIPF", "ABI-L2-CMIPC"))
+        self.assertEqual(fetch_obs.select_goes_s3_products("ABI-L2-CMIP", bbox_na), ("ABI-L2-CMIPF", "ABI-L2-CMIPC"))
+        self.assertEqual(fetch_obs.select_goes_s3_products("ABI-L2-DMW", bbox_na), ("ABI-L2-DMWF", "ABI-L2-DMWC"))
+        # Continental NA fuses BOTH GOES-East and GOES-West; regional single-hemisphere uses single group
+        self.assertEqual(
+            fetch_obs.select_goes_s3_bucket_groups(bbox_na),
+            (fetch_obs.GOES_S3_EAST_GROUP, fetch_obs.GOES_S3_WEST_GROUP),
+        )
+        self.assertEqual(
+            fetch_obs.select_goes_s3_bucket_groups(bbox_sp),
+            (fetch_obs.GOES_S3_BUCKETS_EAST,),
+        )
+        # Overlap thinning must pick lower-zenith GOES-West over limb GOES-East despite small scan offset
+        fused = fetch_obs.parse_goes_abi_radiance_records(
+            [
+                {"channel": "C13", "satellite": "G19", "lat": 49.2, "lon": -123.1, "bt_k": 265.0, "sat_zenith_deg": 63.5, "time_s": 0.0},
+                {"channel": "C13", "satellite": "G18", "lat": 49.2, "lon": -123.1, "bt_k": 266.2, "sat_zenith_deg": 48.0, "time_s": 240.0},
+            ],
+            bbox_na,
+            cycle_utc=cyc,
+        )
+        self.assertEqual(len(fused), 1)
+        self.assertTrue(fused[0]["station_id"].startswith("ABI_G18_C13_"))
+        self.assertAlmostEqual(fused[0]["aux_param"], 48.0, places=2)
         cmi_pref = fetch_obs.build_goes_s3_prefix("ABI-L2-CMIPC", cyc)
         dmw_pref = fetch_obs.build_goes_s3_prefix("ABI-L2-DMWC", cyc)
         self.assertEqual(cmi_pref, "ABI-L2-CMIPC/2026/339/21/OR_ABI-L2-CMIPC-")
@@ -980,6 +1006,20 @@ class TestPythonV5Pipeline(unittest.TestCase):
         self.assertAlmostEqual(swob_psfc["SWOB_6158731"]["value"], 99450.0, places=1)
         self.assertAlmostEqual(swob_psfc["SWOB_7025251"]["z_m"], 36.0, places=1)
         self.assertTrue(101000.0 <= swob_psfc["SWOB_7025251"]["value"] <= 101700.0)
+
+        # Verify SWOB GeoMet pagination follows `next` links across pages + IEM covers PE/YT/NT/NU/MX
+        p1 = mock.Mock(status_code=200, text="ok")
+        p1.json.return_value = {
+            "features": [swob_payload["features"][0]],
+            "links": [{"rel": "next", "href": "https://api.weather.gc.ca/collections/swob-realtime/items?offset=5000"}],
+        }
+        p2 = mock.Mock(status_code=200, text="ok")
+        p2.json.return_value = {"features": [swob_payload["features"][1]], "links": []}
+        with mock.patch.object(fetch_obs, "_http_get", side_effect=[p1, p2]):
+            paged = fetch_obs.fetch_eccc_swob((41.0, -85.0, 48.0, -70.0), cycle_utc=cyc)
+        self.assertEqual({r["station_id"] for r in paged if r["type"] == "T2m"}, {"SWOB_6158731", "SWOB_7025251"})
+        iem_nets = {n[0] for n in fetch_obs._IEM_ASOS_NETWORKS}
+        self.assertTrue({"PE_ASOS", "YT_ASOS", "NT_ASOS", "NU_ASOS", "MX_ASOS"}.issubset(iem_nets))
 
     def test_v52_lake_depth_ocean_zero_z0_oro_halved_and_urban_stamp(self) -> None:
         # (e) Boundary-connected ocean (including deep >12-cell ocean interior!) MUST be strictly 0.0 m;

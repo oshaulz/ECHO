@@ -42,6 +42,8 @@ GOES_AMV_API_URL  = "https://mesonet.agron.iastate.edu/api/1/goes/amv.json"
 GOES_ABI_RAD_API_URL = "https://mesonet.agron.iastate.edu/api/1/goes/abi_radiance.json"
 GOES_S3_BUCKETS_EAST = ("noaa-goes19", "noaa-goes16", "noaa-goes18")
 GOES_S3_BUCKETS_WEST = ("noaa-goes18", "noaa-goes19", "noaa-goes16")
+GOES_S3_EAST_GROUP   = ("noaa-goes19", "noaa-goes16")
+GOES_S3_WEST_GROUP   = ("noaa-goes18", "noaa-goes17")
 _GOES_KEY_TS_RE = re.compile(r"_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})")
 GPS_IPW_API_URL   = "https://gpsmet.noaa.gov/cgi-bin/gnuplots/rti.cgi"
 OK_MESONET_URL    = "https://data.mesonet.org/data/public/mesonet/current/current.csv.txt"
@@ -244,15 +246,18 @@ def qc_surface_obs_rows(
 
 def fetch_eccc_swob(
     bbox: tuple[float, float, float, float],
-    limit: int = 3000,
+    limit: int = 5000,
     cycle_utc: datetime | None = None,
-    window_min: int = 35,
+    window_min: int = 25,
     min_qa: int = 100,
+    max_pages: int = 6,
 ) -> list[dict[str, Any]]:
     """Fetch QA-filtered, cycle-matched ECCC SWOB-ML stations inside (lat_min, lon_min, lat_max, lon_max).
 
+    Uses MSC's official GeoMet OGC Features API with full `next`-link pagination so all ~1,300+
+    Canadian SWOB-ML stations are captured (not truncated at page 1 by 1-minute report spam).
     Enforces:
-      - Cycle time window [cycle_utc - window_min, cycle_utc + 15 min] (closest report per station)
+      - Cycle time window [cycle_utc - window_min, cycle_utc + 5 min] (closest report per station)
       - Strict MSC per-variable QA flag check (<var>-qa >= min_qa, default 100 = MSC pass)
       - Unit-aware conversion (<var>-uom: km/h, m/s, kt; hPa, kPa, Pa)
       - Physical & thermodynamic consistency (Td <= T + 0.5 C, 1 <= RH <= 102%, 0 <= spd <= 60 m/s)
@@ -268,17 +273,39 @@ def fetch_eccc_swob(
     target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else None
     if target_utc is not None:
         t0 = (target_utc - timedelta(minutes=window_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        t1 = (target_utc + timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t1 = (target_utc + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
         params["datetime"] = f"{t0}/{t1}"
 
-    resp = _http_get(GEOMET_SWOB_URL, params=params, timeout=30)
-    resp.raise_for_status()
-    data = resp.json()
+    features: list[dict[str, Any]] = []
+    next_url: str | None = GEOMET_SWOB_URL
+    req_params: dict[str, Any] | None = params
+    seen_urls: set[str] = set()
+    for _page in range(max(1, int(max_pages))):
+        if not next_url or next_url in seen_urls:
+            break
+        seen_urls.add(next_url)
+        resp = _http_get(next_url, params=req_params, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        page_feats = data.get("features", []) if isinstance(data, dict) else []
+        if not page_feats:
+            break
+        features.extend(page_feats)
+        links = data.get("links", []) if isinstance(data, dict) else []
+        nxt = [
+            str(lk.get("href"))
+            for lk in links
+            if isinstance(lk, dict) and lk.get("rel") == "next" and lk.get("href")
+        ]
+        if not nxt:
+            break
+        next_url = nxt[0]
+        req_params = None
 
     # Select the single report closest to target_utc per unique station ID
     # (preferring 10-min averaged wind/hourly reports over 1-min reports when equidistant)
     best_per_stn: dict[str, tuple[float, int, float, dict[str, Any], float, float, float | None]] = {}
-    for feat in data.get("features", []):
+    for feat in features:
         props = feat.get("properties", {}) or {}
         coords = (feat.get("geometry") or {}).get("coordinates", [])
         if len(coords) < 2:
@@ -478,7 +505,9 @@ _IEM_ASOS_NETWORKS: tuple[tuple[str, float, float, float, float], ...] = (
     ("BC_ASOS", 48.3, -139.1, 60.0, -114.0), ("AB_ASOS", 49.0, -120.0, 60.0, -110.0),
     ("SK_ASOS", 49.0, -110.0, 60.0, -101.4), ("MB_ASOS", 49.0, -102.0, 60.0, -89.0),
     ("NB_ASOS", 44.6, -69.1, 48.1, -63.8), ("NS_ASOS", 43.4, -66.4, 47.1, -59.7),
-    ("NL_ASOS", 46.6, -67.8, 60.4, -52.6),
+    ("PE_ASOS", 45.9, -64.5, 47.1, -61.9), ("NL_ASOS", 46.6, -67.8, 60.4, -52.6),
+    ("YT_ASOS", 60.0, -141.0, 69.7, -123.8), ("NT_ASOS", 60.0, -136.5, 78.8, -102.0),
+    ("NU_ASOS", 51.7, -120.7, 83.1, -61.0), ("MX_ASOS", 14.5, -118.4, 32.8, -86.7),
 )
 
 
@@ -629,9 +658,9 @@ def fetch_us_metar_obs(
         for j in range(n_lat) for i in range(n_lon)
     ]
 
-    def _fetch_tile(tb: tuple[float, float, float, float], allow_split: bool = True) -> list[dict[str, Any]]:
+    def _fetch_tile(tb: tuple[float, float, float, float], split_depth: int = 2) -> list[dict[str, Any]]:
         last_exc: Exception | None = None
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 r = _http_get(
                     AWC_METAR_API,
@@ -645,6 +674,9 @@ def fetch_us_metar_obs(
                 )
                 if r.status_code == 204 or (r.status_code == 200 and not r.text.strip()):
                     return []
+                if r.status_code == 429 and attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
                 if r.status_code != 200:
                     print(
                         f"[fetch_obs] Warning: AWC METAR tile ({tb[0]:.1f},{tb[1]:.1f},{tb[2]:.1f},{tb[3]:.1f}) "
@@ -654,8 +686,8 @@ def fetch_us_metar_obs(
                     return []
                 data = r.json()
                 items = data if isinstance(data, list) else []
-                # If a dense tile hit AWC's 400-record per-request cap, subdivide into 4 quadrants once
-                if allow_split and len(items) >= 395 and (tb[2] - tb[0] > 3.0) and (tb[3] - tb[1] > 3.0):
+                # If a dense tile hit AWC's 400-record per-request cap, subdivide recursively (up to depth 2)
+                if split_depth > 0 and len(items) >= 395 and (tb[2] - tb[0] > 2.0) and (tb[3] - tb[1] > 2.0):
                     mlat = 0.5 * (tb[0] + tb[2])
                     mlon = 0.5 * (tb[1] + tb[3])
                     sub = [
@@ -664,12 +696,13 @@ def fetch_us_metar_obs(
                     ]
                     merged: list[dict[str, Any]] = []
                     for stb in sub:
-                        merged.extend(_fetch_tile(stb, allow_split=False))
+                        merged.extend(_fetch_tile(stb, split_depth=split_depth - 1))
                     return merged if merged else items
                 return items
             except Exception as exc:
                 last_exc = exc
-                if attempt == 0:
+                if attempt < 2:
+                    time.sleep(0.3 * (attempt + 1))
                     continue
         print(
             f"[fetch_obs] Warning: AWC METAR tile ({tb[0]:.1f},{tb[1]:.1f},{tb[2]:.1f},{tb[3]:.1f}) "
@@ -679,7 +712,7 @@ def fetch_us_metar_obs(
         return []
 
     raw_items: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=min(8, len(tiles))) as ex:
+    with ThreadPoolExecutor(max_workers=min(4, len(tiles))) as ex:
         for batch in ex.map(_fetch_tile, tiles):
             raw_items.extend(batch)
 
@@ -2358,8 +2391,33 @@ def select_goes_s3_buckets(bbox: tuple[float, float, float, float]) -> tuple[str
     return GOES_S3_BUCKETS_WEST if lon_center < -105.0 else GOES_S3_BUCKETS_EAST
 
 
+def select_goes_s3_bucket_groups(bbox: tuple[float, float, float, float]) -> tuple[tuple[str, ...], ...]:
+    """Return GOES-R S3 bucket group(s) to fuse for a domain bbox.
+
+    Continental/broad domains spanning the GOES-East (-75.2 W) / GOES-West (-137.2 W) seam
+    fuse BOTH satellites so BC, Yukon/Alaska, and the upstream Pacific Ocean get low-zenith
+    coverage alongside Eastern/Central North America.
+    """
+    lon_min, lon_max = float(bbox[1]), float(bbox[3])
+    if lon_min < -105.0 and lon_max > -115.0:
+        return (GOES_S3_EAST_GROUP, GOES_S3_WEST_GROUP)
+    return (select_goes_s3_buckets(bbox),)
+
+
+def select_goes_s3_products(base_product: str, bbox: tuple[float, float, float, float] | None = None) -> tuple[str, ...]:
+    """Choose priority-ordered GOES-R scan sector products, defaulting to Full Disk (`*F`).
+
+    Full Disk (`ABI-L2-CMIPF` / `ABI-L2-DMWF`) covers all of Canada up to the ~58-60 N
+    geostationary limb cutoff plus the upstream Pacific/Atlantic, with graceful fallback to
+    CONUS (`*C`) if Full Disk is unavailable.
+    """
+    _ = bbox
+    base = base_product.strip().rstrip("CF")
+    return (base + "F", base + "C")
+
+
 def build_goes_s3_prefix(product: str, cycle_utc: datetime) -> str:
-    """Build NOAA GOES-R AWS S3 key prefix for ABI-L2-CMIPC or ABI-L2-DMWC."""
+    """Build NOAA GOES-R AWS S3 key prefix for ABI-L2-CMIPC/F or ABI-L2-DMWC/F."""
     cyc = cycle_utc.astimezone(timezone.utc)
     prod = product.strip().strip("/")
     return f"{prod}/{cyc.strftime('%Y')}/{cyc.timetuple().tm_yday:03d}/{cyc.strftime('%H')}/OR_{prod}-"
@@ -2412,6 +2470,7 @@ def find_closest_goes_s3_object(
     channel_tag: str | None = None,
     window_min: int = 30,
     timeout: int = 12,
+    buckets: tuple[str, ...] | None = None,
 ) -> tuple[str, str, str, datetime] | None:
     """Find the closest GOES-R AWS S3 NetCDF-4 object within window_min of cycle_utc.
 
@@ -2427,7 +2486,8 @@ def find_closest_goes_s3_object(
 
     ch_pat = f"{channel_tag.strip().upper()}_" if channel_tag else None
     best: tuple[float, str, str, str, datetime] | None = None
-    for bucket in select_goes_s3_buckets(bbox):
+    bucket_list = buckets if buckets is not None else select_goes_s3_buckets(bbox)
+    for bucket in bucket_list:
         for anchor in hour_anchors:
             prefix = build_goes_s3_prefix(product, anchor)
             for key in list_goes_s3_keys(bucket, prefix, timeout=timeout):
@@ -2615,41 +2675,49 @@ def fetch_goes_amv_obs(
     lat_min, lon_min, lat_max, lon_max = bbox
     ds_opener = dataset_cls if dataset_cls is not None else _NC4Dataset
 
-    # Primary: Public NOAA AWS S3 ABI-L2-DMWC (noaa-goes19/16/18)
+    # Primary: Public NOAA AWS S3 Full Disk ABI-L2-DMWF (fallback DMWC), fusing GOES-East + GOES-West
     if use_s3 and ds_opener is not None:
         import tempfile
         s3_recs: list[dict[str, Any]] = []
-        for ch in channels:
-            found = find_closest_goes_s3_object(
-                "ABI-L2-DMWC", bbox, target_utc, channel_tag=ch, window_min=window_min, timeout=timeout,
-            )
-            if found is None:
-                continue
-            bucket, key, url, scan_dt = found
-            sat_tag = "G" + bucket.split("goes")[-1] if "goes" in bucket else "G16"
-            tmp_path: Path | None = None
-            try:
-                if cache_dir is not None:
-                    cdir = Path(cache_dir)
-                    cdir.mkdir(parents=True, exist_ok=True)
-                    nc_path = cdir / Path(key).name
-                else:
-                    tf = tempfile.NamedTemporaryFile(suffix=".nc", delete=False)
-                    tf.close()
-                    nc_path = Path(tf.name)
-                    tmp_path = nc_path
-                if not (nc_path.exists() and nc_path.stat().st_size > 256):
-                    resp = _http_get(url, timeout=timeout)
-                    if resp.status_code != 200 or not getattr(resp, "content", b""):
-                        continue
-                    nc_path.write_bytes(resp.content)
-                with ds_opener(str(nc_path), "r") as ds:
-                    s3_recs.extend(parse_goes_dmw_dataset(ds, bbox, satellite=sat_tag, scan_utc=scan_dt))
-            except Exception:
-                continue
-            finally:
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
+        dmw_products = select_goes_s3_products("ABI-L2-DMW", bbox)
+        bucket_groups = select_goes_s3_bucket_groups(bbox)
+        for bgroup in bucket_groups:
+            for ch in channels:
+                found = None
+                for prod in dmw_products:
+                    found = find_closest_goes_s3_object(
+                        prod, bbox, target_utc, channel_tag=ch, window_min=window_min,
+                        timeout=timeout, buckets=bgroup,
+                    )
+                    if found is not None:
+                        break
+                if found is None:
+                    continue
+                bucket, key, url, scan_dt = found
+                sat_tag = "G" + bucket.split("goes")[-1] if "goes" in bucket else "G16"
+                tmp_path: Path | None = None
+                try:
+                    if cache_dir is not None:
+                        cdir = Path(cache_dir)
+                        cdir.mkdir(parents=True, exist_ok=True)
+                        nc_path = cdir / Path(key).name
+                    else:
+                        tf = tempfile.NamedTemporaryFile(suffix=".nc", delete=False)
+                        tf.close()
+                        nc_path = Path(tf.name)
+                        tmp_path = nc_path
+                    if not (nc_path.exists() and nc_path.stat().st_size > 256):
+                        resp = _http_get(url, timeout=timeout)
+                        if resp.status_code != 200 or not getattr(resp, "content", b""):
+                            continue
+                        nc_path.write_bytes(resp.content)
+                    with ds_opener(str(nc_path), "r") as ds:
+                        s3_recs.extend(parse_goes_dmw_dataset(ds, bbox, satellite=sat_tag, scan_utc=scan_dt))
+                except Exception:
+                    continue
+                finally:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
         if s3_recs:
             return parse_goes_amv_records(
                 s3_recs, bbox, cycle_utc=target_utc, min_qi=min_qi, thin_deg=thin_deg,
@@ -3258,7 +3326,8 @@ def parse_goes_abi_radiance_records(
             int(math.floor(lat / max(0.05, thin_deg))),
             int(math.floor(lon / max(0.05, thin_deg))),
         )
-        score = -abs(time_s) - 0.5 * zen
+        # Prioritize lower viewing zenith in GOES-East/West overlap (1 deg zenith ~= 50 s scan offset)
+        score = -0.02 * abs(time_s) - zen
         prev = best_by_bin.get(bkey)
         if prev is None or score > prev[0]:
             obs_type, base_err = _GOES_ABI_CHANNEL_TYPES[ch]
@@ -3295,48 +3364,56 @@ def fetch_goes_abi_radiance_obs(
     lat_min, lon_min, lat_max, lon_max = bbox
     ds_opener = dataset_cls if dataset_cls is not None else _NC4Dataset
 
-    # Primary: Public NOAA AWS S3 ABI-L2-CMIPC (noaa-goes19/16/18)
+    # Primary: Public NOAA AWS S3 Full Disk ABI-L2-CMIPF (fallback CMIPC), fusing GOES-East + GOES-West
     if use_s3 and ds_opener is not None:
         import tempfile
         s3_recs: list[dict[str, Any]] = []
-        for ch in channels:
-            ch_up = ch.strip().upper()
-            if ch_up not in _GOES_ABI_CHANNEL_TYPES:
-                continue
-            found = find_closest_goes_s3_object(
-                "ABI-L2-CMIPC", bbox, target_utc, channel_tag=ch_up, window_min=window_min, timeout=timeout,
-            )
-            if found is None:
-                continue
-            bucket, key, url, scan_dt = found
-            sat_tag = "G" + bucket.split("goes")[-1] if "goes" in bucket else "G16"
-            tmp_path: Path | None = None
-            try:
-                if cache_dir is not None:
-                    cdir = Path(cache_dir)
-                    cdir.mkdir(parents=True, exist_ok=True)
-                    nc_path = cdir / Path(key).name
-                else:
-                    tf = tempfile.NamedTemporaryFile(suffix=".nc", delete=False)
-                    tf.close()
-                    nc_path = Path(tf.name)
-                    tmp_path = nc_path
-                if not (nc_path.exists() and nc_path.stat().st_size > 256):
-                    resp = _http_get(url, timeout=timeout)
-                    if resp.status_code != 200 or not getattr(resp, "content", b""):
-                        continue
-                    nc_path.write_bytes(resp.content)
-                with ds_opener(str(nc_path), "r") as ds:
-                    s3_recs.extend(
-                        parse_goes_abi_cmi_dataset(
-                            ds, bbox, ch_up, satellite=sat_tag, scan_utc=scan_dt, stride=pixel_stride,
-                        )
+        cmi_products = select_goes_s3_products("ABI-L2-CMIP", bbox)
+        bucket_groups = select_goes_s3_bucket_groups(bbox)
+        for bgroup in bucket_groups:
+            for ch in channels:
+                ch_up = ch.strip().upper()
+                if ch_up not in _GOES_ABI_CHANNEL_TYPES:
+                    continue
+                found = None
+                for prod in cmi_products:
+                    found = find_closest_goes_s3_object(
+                        prod, bbox, target_utc, channel_tag=ch_up, window_min=window_min,
+                        timeout=timeout, buckets=bgroup,
                     )
-            except Exception:
-                continue
-            finally:
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
+                    if found is not None:
+                        break
+                if found is None:
+                    continue
+                bucket, key, url, scan_dt = found
+                sat_tag = "G" + bucket.split("goes")[-1] if "goes" in bucket else "G16"
+                tmp_path: Path | None = None
+                try:
+                    if cache_dir is not None:
+                        cdir = Path(cache_dir)
+                        cdir.mkdir(parents=True, exist_ok=True)
+                        nc_path = cdir / Path(key).name
+                    else:
+                        tf = tempfile.NamedTemporaryFile(suffix=".nc", delete=False)
+                        tf.close()
+                        nc_path = Path(tf.name)
+                        tmp_path = nc_path
+                    if not (nc_path.exists() and nc_path.stat().st_size > 256):
+                        resp = _http_get(url, timeout=timeout)
+                        if resp.status_code != 200 or not getattr(resp, "content", b""):
+                            continue
+                        nc_path.write_bytes(resp.content)
+                    with ds_opener(str(nc_path), "r") as ds:
+                        s3_recs.extend(
+                            parse_goes_abi_cmi_dataset(
+                                ds, bbox, ch_up, satellite=sat_tag, scan_utc=scan_dt, stride=pixel_stride,
+                            )
+                        )
+                except Exception:
+                    continue
+                finally:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
         if s3_recs:
             return parse_goes_abi_radiance_records(
                 s3_recs, bbox, cycle_utc=target_utc, channels=channels,
