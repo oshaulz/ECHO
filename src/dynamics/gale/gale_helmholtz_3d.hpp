@@ -2913,7 +2913,8 @@ public:
     void launch_P_fwd_sram(const VView& v,
                            const GaleView3D<float>& fast_rhs,
                            const LocOutView& loc_rhs,
-                           const RhsF32View& rhs_f32_out = RhsF32View()) const {
+                           const RhsF32View& rhs_f32_out = RhsF32View(),
+                           bool use_bf16_wmma = true) const {
         const int ny_l  = ny, nx_l = nx, nz_l = nz;
         if (nz_l <= 0) return;
         const int ms    = m_split;
@@ -2928,7 +2929,7 @@ public:
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
         using LocOutT = typename LocOutView::non_const_value_type;
-        if (nz_l <= 64) {
+        if (nz_l <= 64 && use_bf16_wmma) {
             constexpr int JT        = 32;
             constexpr int IT_BLK    = 4;
             constexpr int TEAM_COLS = JT * IT_BLK;  // 128 (4 warps, 100% busy in Phase 1!)
@@ -3057,6 +3058,8 @@ public:
                 });
             return;
         }
+#else
+        (void)use_bf16_wmma;
 #endif
 
         // Portable OpenMP / nz > 64 fallback using exact orthonormal Q_z^T + flat-col 1D LUT
@@ -3971,7 +3974,8 @@ public:
                                  const DxView& dx_buf,
                                  const GzView& gz_out,
                                  int mode, double inv_dc, double w_c, double mom,
-                                 bool write_dx, bool write_gz) const {
+                                 bool write_dx, bool write_gz,
+                                 bool use_bf16_wmma = true) const {
         const int ny_l  = ny, nx_l = nx, nz_l = nz;
         if (nz_l <= 0) return;
         const int ms    = m_split;
@@ -3994,7 +3998,7 @@ public:
         const XOutT mom_t    = static_cast<XOutT>(mom);
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
-        if (nz_l <= 64) {
+        if (nz_l <= 64 && use_bf16_wmma) {
             constexpr int JT        = 32;
             constexpr int IT_BLK    = 4;
             constexpr int TEAM_COLS = JT * IT_BLK;  // 128 (4 warps -> 100% busy in Phase 3!)
@@ -4189,6 +4193,8 @@ public:
                 });
             return;
         }
+#else
+        (void)use_bf16_wmma;
 #endif
 
         // Portable OpenMP / nz > 64 fallback using exact orthonormal Q_z + flat-col 1D LUT
@@ -4562,7 +4568,7 @@ public:
     // On-the-fly |G|^2-augmented SPD Cholesky-congruence preconditioner: out = P_SLEVE^{-1} * v
     // Safe even when v and out alias the same View!
     void apply_P_inv(const GaleView3D<double>& v, const GaleView3D<double>& out,
-                     bool fp16_local = true) const {
+                     bool fp16_local = true, bool use_bf16_wmma = true) const {
         const int ny_l  = ny, nx_l = nx, nz_l = nz;
         const int ms    = m_split;
         const int n_loc = nz_l - ms;
@@ -4576,12 +4582,12 @@ public:
             // dead loc_rhs frees s_tmp[0 .. N*m_split) as race-free MG2D level-0 output (0 B VRAM)!
             GaleView3DUnmanaged<BFloat16> loc_rhs_bf16, loc_u_bf16;
             alias_bf16_loc_views(ny_l, nx_l, nz_l, n_loc, loc_rhs_bf16, loc_u_bf16);
-            launch_P_fwd_sram(v, fast_rhs, loc_rhs_bf16);
+            launch_P_fwd_sram(v, fast_rhs, loc_rhs_bf16, GaleView3D<float>(), use_bf16_wmma);
             if (n_loc > 0) {
                 launch_fused_sram_cheb_loc<float, 32, BFloat16, true>(loc_rhs_bf16, loc_u_bf16);
             }
             const auto fast_res = mg2d.solve_batched_out(d_kappa2_f32, fast_rhs, fast_u, fast_u_alt, mg_vcycles);
-            launch_P_bwd_fused_sram(fast_res, loc_u_bf16, out, out, s_xkm1, s_gz, 0, 0.0, 0.0, 0.0, false, false);
+            launch_P_bwd_fused_sram(fast_res, loc_u_bf16, out, out, s_xkm1, s_gz, 0, 0.0, 0.0, 0.0, false, false, use_bf16_wmma);
             return;
         }
 
@@ -5427,8 +5433,9 @@ public:
                         if (settings.cheb_outer_iters_warm > 0) {
                             int wi = std::max(4, std::min(cold_iters, settings.cheb_outer_iters_warm));
                             if (kappa <= 2.2) {
-                                // Smooth/flat steady-state warm-start: 6 -> 5 continuous Chebyshev iters!
-                                wi = std::max(4, std::min(wi, 5));
+                                // Smooth/flat (kappa <= 2.2) keeps 2-stage {3,3} (wi=6) FP64 defect correction so
+                                // SM90 BF16 Tensor Core local modes maintain ~2e-6 accuracy even on 100 K/km inversions!
+                                wi = std::min(cold_iters, std::max(6, wi));
                             } else {
                                 // Steep Rockies (kappa > 2.2): 7 iters on first spin-up warm step,
                                 // then 6 continuous Chebyshev iters in steady state (warm_streak_ >= 1)!
@@ -5787,7 +5794,9 @@ public:
         double beta_prev = 0.0;
 
         for (int s = 0; s < m; ++s) {
-            apply_P_inv(hq_cur, w_vec, fp16_local);
+            // Use exact FP32 Q_z/Q_z^T (use_bf16_wmma=false) in one-time init Lanczos to avoid
+            // SM80+ BF16 WMMA non-symmetry ghost-eigenvalue drift with 0 B extra VRAM and 0 solver cost.
+            apply_P_inv(hq_cur, w_vec, fp16_local, /*use_bf16_wmma=*/false);
             const double a_s = dot3d(w_vec, hq_cur);
             alpha_l.push_back(a_s);
 
