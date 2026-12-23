@@ -121,8 +121,15 @@ class TestPythonV5Pipeline(unittest.TestCase):
             self.assertEqual(len(rdr), 7)
             self.assertEqual(
                 list(rdr[0].keys()),
-                ["station_id", "lat", "lon", "z_m", "type", "value", "error_std", "land_mask", "holdout", "time_s"],
+                [
+                    "station_id", "lat", "lon", "z_m", "type", "value", "error_std",
+                    "land_mask", "holdout", "time_s", "quality", "aux_param",
+                ],
             )
+            abi_c13 = [r for r in rdr if r["type"] == "ABI_IR103"][0]
+            self.assertAlmostEqual(float(abi_c13["aux_param"]), 42.0, places=2)
+            amv_u = [r for r in rdr if r["type"] == "U3D"][0]
+            self.assertAlmostEqual(float(amv_u["quality"]), 88.0, places=2)
 
     # ========================================================================
     # 2. Wave 4.1 GEPS Multi-Member LBC Pairing + WoFS NMEP + W3.3B Smoke
@@ -523,10 +530,11 @@ class TestPythonV5Pipeline(unittest.TestCase):
         coords = echo_grid.build_grid_coords(preset)
         ny, nx, nz = preset.ny, preset.nx, preset.nz
         land_mask = np.ones((ny, nx), dtype=np.float32)
-        land_mask[0:3, 0:4] = 0.0  # Water corner
+        land_mask[0:3, 0:4] = 0.0  # Boundary-connected ocean corner -> lake_depth MUST be 0.0 m
+        land_mask[6:9, 7:10] = 0.0  # Enclosed inland lake -> lake_depth MUST be >= 2.0 m
         h_topo = np.where(land_mask > 0.5, 350.0, 0.0).astype(np.float32)
         urban_mask = np.zeros((ny, nx), dtype=np.float32)
-        urban_mask[5:7, 5:8] = 1.0
+        urban_mask[5:7, 3:6] = 1.0
         albedo = np.where(land_mask > 0.5, 0.16, 0.08).astype(np.float32)
         soil_avail = np.where(land_mask > 0.5, 0.45, 1.0).astype(np.float32)
 
@@ -543,13 +551,18 @@ class TestPythonV5Pipeline(unittest.TestCase):
 
             water = land_mask < 0.5
             land = ~water
+            ocean_corner = np.zeros((ny, nx), dtype=bool)
+            ocean_corner[0:3, 0:4] = True
+            inland_lake = np.zeros((ny, nx), dtype=bool)
+            inland_lake[6:9, 7:10] = True
             self.assertTrue(np.all(v5["gvf"][water] == 0.0))
             self.assertTrue(np.all((v5["gvf"][land] >= 0.0) & (v5["gvf"][land] <= 1.0)))
             self.assertTrue(np.all(v5["forest_frac"][water] == 0.0))
             self.assertTrue(np.all(v5["urban_frac"][water] == 0.0))
             self.assertTrue(np.all(v5["forest_frac"][land] + v5["urban_frac"][land] <= 1.0001))
             self.assertTrue(np.all(v5["lake_depth"][land] == 0.0))
-            self.assertTrue(np.all(v5["lake_depth"][water] >= 2.0))
+            self.assertTrue(np.all(v5["lake_depth"][ocean_corner] == 0.0))
+            self.assertTrue(np.all(v5["lake_depth"][inland_lake] >= 2.0))
             self.assertTrue(np.all(v5["soil_type"][water] == 0.0))
             self.assertTrue(np.all((v5["soil_type"][land] >= 1.0) & (v5["soil_type"][land] <= 12.0)))
 
@@ -829,6 +842,294 @@ class TestPythonV5Pipeline(unittest.TestCase):
         # Must match C++ parse_obs_type() tokens in src/io/real_case_io.cpp!
         self.assertEqual({r["type"] for r in abi_rows}, {"ABI_WV62", "ABI_WV69", "ABI_WV73", "ABI_IR103"})
         self.assertEqual({r["type"] for r in ipw_rows}, {"PWAT"})
+
+    # ========================================================================
+    # 12. v5.2 Council Fixes: Historical Mesonet Gate, OKM F->C, IEM "valid",
+    #     12-col CSV, METAR/SWOB Psfc, Ocean lake_depth=0, Urban Stamp,
+    #     GDPS Cold Soil Moisture Floor, and --boost-manifest Schema
+    # ========================================================================
+    def test_v52_historical_mesonet_gate_okm_f_to_c_and_iem_valid_ts(self) -> None:
+        bbox = (33.0, -101.0, 38.0, -94.0)
+        # (a) Historical hindcast (> 2 h from now) MUST skip all live-only mesonet feeds with 0 HTTP calls!
+        hist_cyc = datetime(2025, 12, 5, 0, 0, tzinfo=timezone.utc)
+        with mock.patch.object(fetch_obs, "_http_get", side_effect=AssertionError("live endpoint must not be called")) as m_get:
+            rows_hist = fetch_obs.fetch_mesonet_obs(bbox, cycle_utc=hist_cyc)
+        self.assertEqual(rows_hist, [])
+        m_get.assert_not_called()
+
+        # (b1) OKM current.csv.txt: 34 F -> +1.11 C (274.26 K, NEVER +34 C = 307.15 K!), missing -999 dropped
+        now_cyc = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+        okm_ts = now_cyc - timedelta(minutes=5)
+        okm_csv = (
+            "STID,LAT,LON,ELEV,YEAR,MONTH,DAY,HOUR,MINUTE,TAIR,TDEW,WSPD,WDIR,PRES\n"
+            f"NRMN,35.24,-97.48,357,{okm_ts.year},{okm_ts.month},{okm_ts.day},{okm_ts.hour},{okm_ts.minute},34.0,28.0,5.0,180.0,1012.0\n"
+            f"STALE,35.50,-97.20,350,2020,1,1,0,0,34.0,28.0,5.0,180.0,1012.0\n"
+            f"MISS,35.70,-97.00,340,{okm_ts.year},{okm_ts.month},{okm_ts.day},{okm_ts.hour},{okm_ts.minute},-999,-999,-999,-999,-999\n"
+        )
+        okm_recs = fetch_obs.parse_okm_current_csv(okm_csv)
+        self.assertEqual(len(okm_recs), 3)
+        self.assertAlmostEqual(okm_recs[0]["temp_c"], (34.0 - 32.0) * 5.0 / 9.0, places=4)
+        self.assertAlmostEqual(okm_recs[0]["dewp_c"], (28.0 - 32.0) * 5.0 / 9.0, places=4)
+        self.assertIsNone(okm_recs[2]["temp_c"])
+
+        okm_rows = fetch_obs.parse_mesonet_records(okm_recs, bbox, network="okmesonet", cycle_utc=now_cyc, max_age_s=1800.0)
+        okm_sids = {r["station_id"] for r in okm_rows}
+        self.assertIn("OKM_NRMN", okm_sids)
+        self.assertNotIn("OKM_STALE", okm_sids)  # Stale OKM timestamp MUST be rejected!
+        t2m_nrmn = [r for r in okm_rows if r["station_id"] == "OKM_NRMN" and r["type"] == "T2m"][0]
+        self.assertAlmostEqual(t2m_nrmn["value"], 273.15 + (34.0 - 32.0) * 5.0 / 9.0, places=3)
+        self.assertLess(t2m_nrmn["value"], 276.0)  # Must NEVER be 307.15 K (+34 C)!
+        self.assertAlmostEqual(t2m_nrmn["time_s"], -300.0, places=1)
+
+        # Verify live fetch_mesonet_obs passes through OKM F->C properly when within 2h of now
+        okm_resp = mock.Mock(status_code=200, text=okm_csv)
+        with mock.patch.object(fetch_obs, "_http_get", return_value=okm_resp):
+            live_okm = fetch_obs.fetch_mesonet_obs(bbox, cycle_utc=now_cyc, networks=("okmesonet",))
+        live_t = [r for r in live_okm if r["type"] == "T2m"]
+        self.assertEqual(len(live_t), 1)
+        self.assertAlmostEqual(live_t[0]["value"], 274.2611, places=2)
+
+        # (b2) IEM RWIS "valid" timestamp parsed accurately & stale / malformed rows rejected
+        cyc = datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)
+        rwis_recs = [
+            {"station": "OK01", "lat": 35.30, "lon": -97.50, "tmpf": 41.0, "dwpf": 32.0, "sknt": 10.0, "drct": 180.0, "valid": "2026-12-04T23:50:00Z"},
+            {"station": "OK02", "lat": 35.80, "lon": -97.10, "tmpf": 20.0, "valid": "2026-12-23T17:15:00Z"},  # 18 days stale -> REJECT!
+            {"station": "OK03", "lat": 36.10, "lon": -96.80, "tmpf": 41.0, "valid": "not-a-timestamp"},      # Malformed -> REJECT!
+        ]
+        rwis_rows = fetch_obs.parse_mesonet_records(rwis_recs, bbox, network="rwis", cycle_utc=cyc, max_age_s=1800.0)
+        rwis_sids = {r["station_id"] for r in rwis_rows}
+        self.assertEqual(rwis_sids, {"RWIS_OK01"})
+        rwis_t = [r for r in rwis_rows if r["type"] == "T2m"][0]
+        self.assertAlmostEqual(rwis_t["time_s"], -600.0, places=1)
+        self.assertAlmostEqual(rwis_t["value"], 278.15, places=2)
+
+    def test_v52_obs_csv_12col_quality_aux_and_metar_swob_psfc(self) -> None:
+        cyc = datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)
+        bbox = (30.0, -105.0, 50.0, -70.0)
+
+        # (c) write_obs_csv preserves 12-column schema (quality col 10, aux_param col 11) matching C++ load_obs_csv
+        abi_rows = fetch_obs.parse_goes_abi_radiance_records(
+            [{"satellite": "G19", "channel": "C13", "lat": 35.5, "lon": -97.5, "bt_k": 284.2, "sat_zenith_deg": 47.35, "valid_utc": "2026-12-04T23:55:00Z"}],
+            bbox, cycle_utc=cyc,
+        )
+        amv_rows = fetch_obs.parse_goes_amv_records(
+            [{"satellite": "G19", "lat": 36.0, "lon": -96.0, "p_hpa": 300.0, "wdir_deg": 270.0, "wspd_ms": 34.0, "qi": 91.5, "sigma_z_m": 450.0, "valid_utc": "2026-12-04T23:50:00Z"}],
+            bbox, cycle_utc=cyc, min_qi=80.0,
+        )
+        plain_row = [{"station_id": "METAR_KOKC", "lat": 35.39, "lon": -97.60, "z_m": 395.0, "type": "Psfc", "value": 97120.0, "error_std": 80.0, "land_mask": 1.0, "time_s": -120.0}]
+        with tempfile.TemporaryDirectory() as td:
+            csv_p = Path(td) / "obs_12col.csv"
+            fetch_obs.write_obs_csv(csv_p, abi_rows + amv_rows + plain_row, holdout_frac=0.0)
+            with open(csv_p, "r", encoding="utf-8") as f:
+                raw_lines = [ln.strip().split(",") for ln in f if ln.strip()]
+            self.assertEqual(len(raw_lines[0]), 12)
+            self.assertEqual(raw_lines[0][10], "quality")
+            self.assertEqual(raw_lines[0][11], "aux_param")
+            by_type = {ln[4]: ln for ln in raw_lines[1:]}
+            self.assertAlmostEqual(float(by_type["ABI_IR103"][10]), 100.0, places=2)
+            self.assertAlmostEqual(float(by_type["ABI_IR103"][11]), 47.35, places=2)
+            self.assertAlmostEqual(float(by_type["U3D"][10]), 91.5, places=2)
+            self.assertAlmostEqual(float(by_type["U3D"][11]), 450.0, places=1)
+            self.assertAlmostEqual(float(by_type["Psfc"][10]), 100.0, places=2)
+            self.assertAlmostEqual(float(by_type["Psfc"][11]), 0.0, places=2)
+
+        # (d) METAR (both altim hPa/inHg and slp fallback) and ECCC SWOB (stn_pres + mslp fallback) emit Psfc with z_m = elev_m
+        metar_payload = [
+            {"icaoId": "KOKC", "lat": 35.39, "lon": -97.60, "elev": 395.0, "altim": 1018.5, "temp": 4.0, "dewp": -1.0, "wspd": 10, "wdir": 180, "obsTime": cyc.timestamp() - 120},
+            {"icaoId": "KDEN", "lat": 39.86, "lon": -104.67, "elevation": 1655.0, "altim": 30.12, "temp": -2.0, "dewp": -6.0, "wspd": 8, "wdir": 350, "obsTime": cyc.timestamp() - 60},
+            {"icaoId": "KORD", "lat": 41.98, "lon": -87.90, "elev_m": 205.0, "slp": 1020.0, "temp": 1.0, "dewp": -3.0, "wspd": 12, "wdir": 270, "obsTime": cyc.timestamp() - 180},
+        ]
+        metar_resp = mock.Mock(status_code=200, text="ok")
+        metar_resp.json.return_value = metar_payload
+        with mock.patch.object(fetch_obs, "_http_get", return_value=metar_resp):
+            metar_rows = fetch_obs.fetch_us_metar_obs((34.0, -105.0, 43.0, -86.0), cycle_utc=cyc)
+        metar_psfc = {r["station_id"]: r for r in metar_rows if r["type"] == "Psfc"}
+        self.assertEqual(set(metar_psfc.keys()), {"METAR_KOKC", "METAR_KDEN", "METAR_KORD"})
+        self.assertAlmostEqual(metar_psfc["METAR_KOKC"]["z_m"], 395.0, places=1)
+        self.assertTrue(95000.0 <= metar_psfc["METAR_KOKC"]["value"] <= 99000.0)
+        self.assertAlmostEqual(metar_psfc["METAR_KDEN"]["z_m"], 1655.0, places=1)
+        self.assertTrue(81000.0 <= metar_psfc["METAR_KDEN"]["value"] <= 86000.0)
+        self.assertAlmostEqual(metar_psfc["METAR_KORD"]["z_m"], 205.0, places=1)
+        self.assertTrue(98000.0 <= metar_psfc["METAR_KORD"]["value"] <= 101000.0)
+
+        swob_payload = {"features": [
+            {
+                "geometry": {"coordinates": [-79.63, 43.68]},
+                "properties": {
+                    "msc_id-value": "6158731", "date_tm-value": "2026-12-04T23:55:00Z",
+                    "stn_elev-value": 173.4, "air_temp": -1.5, "air_temp-qa": 100,
+                    "stn_pres": 99.45, "stn_pres-uom": "kPa", "stn_pres-qa": 100,
+                },
+            },
+            {
+                "geometry": {"coordinates": [-73.74, 45.47, 36.0]},
+                "properties": {
+                    "msc_id-value": "7025251", "date_tm-value": "2026-12-04T23:55:00Z",
+                    "air_temp": -3.0, "air_temp-qa": 100,
+                    "mslp": 1018.0, "mslp-uom": "hPa", "mslp-qa": 100,
+                },
+            },
+        ]}
+        swob_resp = mock.Mock(status_code=200, text="ok")
+        swob_resp.json.return_value = swob_payload
+        with mock.patch.object(fetch_obs, "_http_get", return_value=swob_resp):
+            swob_rows = fetch_obs.fetch_eccc_swob((41.0, -85.0, 48.0, -70.0), cycle_utc=cyc)
+        swob_psfc = {r["station_id"]: r for r in swob_rows if r["type"] == "Psfc"}
+        self.assertEqual(set(swob_psfc.keys()), {"SWOB_6158731", "SWOB_7025251"})
+        self.assertAlmostEqual(swob_psfc["SWOB_6158731"]["z_m"], 173.4, places=1)
+        self.assertAlmostEqual(swob_psfc["SWOB_6158731"]["value"], 99450.0, places=1)
+        self.assertAlmostEqual(swob_psfc["SWOB_7025251"]["z_m"], 36.0, places=1)
+        self.assertTrue(101000.0 <= swob_psfc["SWOB_7025251"]["value"] <= 101700.0)
+
+    def test_v52_lake_depth_ocean_zero_z0_oro_halved_and_urban_stamp(self) -> None:
+        # (e) Boundary-connected ocean (including deep >12-cell ocean interior!) MUST be strictly 0.0 m;
+        # enclosed inland lakes MUST stay > 2.0 m!
+        ny, nx = 32, 40
+        lat = np.broadcast_to(np.linspace(38.0, 49.0, ny, dtype=np.float32)[:, None], (ny, nx)).copy()
+        lon = np.broadcast_to(np.linspace(-92.0, -68.0, nx, dtype=np.float32)[None, :], (ny, nx)).copy()
+        land_mask = np.ones((ny, nx), dtype=np.float32)
+        land_mask[:, 24:] = 0.0        # Large Atlantic ocean touching east/north/south borders (>15 cells wide)
+        land_mask[20:28, 3:14] = 0.0   # Enclosed Lake Superior interior
+        land_mask[8:13, 8:15] = 0.0    # Enclosed inland lake
+        h_topo = np.where(land_mask > 0.5, 250.0, 0.0).astype(np.float32)
+
+        ld = static_geo.estimate_lake_depth_2d(lat, lon, land_mask, h_topo=h_topo)
+        self.assertTrue(np.all(ld[:, 24:] == 0.0))           # Ocean = EXACT 0.0 m (no deep_ocean=120!)
+        self.assertTrue(np.all(ld[land_mask >= 0.5] == 0.0)) # Land = EXACT 0.0 m
+        self.assertTrue(np.all(ld[20:28, 3:14] > 2.0))       # Enclosed Lake Superior > 2 m
+        self.assertTrue(np.all(ld[8:13, 8:15] > 2.0))        # Enclosed inland lake > 2 m
+        self.assertGreater(float(np.max(ld[20:28, 3:14])), 50.0)
+
+        # Halved subgrid orographic roughness excess: +0.002 * sigma_h (NOT +0.004 * sigma_h)
+        sigma_0 = np.zeros((ny, nx), dtype=np.float32)
+        sigma_hi = np.full((ny, nx), 200.0, dtype=np.float32)
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(static_geo, "_load_or_build_na_landcover", return_value=None):
+                p0 = static_geo.classify_na_biome_surface_params(lat, lon, land_mask, h_topo, sigma_h=sigma_0, cache_dir=td)
+                p1 = static_geo.classify_na_biome_surface_params(lat, lon, land_mask, h_topo, sigma_h=sigma_hi, cache_dir=td)
+        land = land_mask >= 0.5
+        dz0 = float(np.median(p1["z0_land"][land] - p0["z0_land"][land]))
+        self.assertAlmostEqual(dz0, 0.002 * 200.0, places=3)  # +0.40 m, NOT +0.80 m!
+
+        # (f) stamp_v5_static_geo populates urban_frac > 0 via rasterize_ne_urban_mask AND via EarthEnv class 9 LUT
+        preset = echo_grid.GridPreset(
+            name="tiny_urban_test", nx=12, ny=10, nz=4,
+            dx=2000.0, dy=2000.0, z_top=18000.0, dz_stretch=1.5,
+            ref_lat=43.65, ref_lon=-79.38, truelat1=41.0, truelat2=46.0,
+        )
+        lm = np.ones((preset.ny, preset.nx), dtype=np.float32)
+        lm[0:2, :] = 0.0  # Water edge
+        ht = np.where(lm > 0.5, 120.0, 0.0).astype(np.float32)
+        base_fields = {
+            "u": np.zeros((preset.nz, preset.ny, preset.nx), dtype=np.float32),
+            "v": np.zeros((preset.nz, preset.ny, preset.nx), dtype=np.float32),
+            "theta": np.full((preset.nz, preset.ny, preset.nx), 290.0, dtype=np.float32),
+            "qv": np.full((preset.nz, preset.ny, preset.nx), 0.005, dtype=np.float32),
+            "h_topo": ht, "land_mask": lm,
+            "day_of_year": 339.0, "utc_hour": 0.0,
+            "valid_time_utc": "2026-12-05T00:00:00Z", "source_model": "TEST",
+        }
+        fake_urb = np.zeros((preset.ny, preset.nx), dtype=np.float32)
+        fake_urb[4:7, 4:8] = 1.0
+        with tempfile.TemporaryDirectory() as td:
+            nc_p = Path(td) / "init_urb.nc"
+            echo_prep.write_echo_init(nc_p, preset, base_fields, dataset_cls=_FakeNCDataset)
+            with mock.patch.object(echo_prep, "rasterize_ne_urban_mask", return_value=fake_urb), \
+                 mock.patch.object(static_geo, "_load_or_build_na_landcover", return_value=None):
+                info = echo_prep.stamp_v5_static_geo(nc_p, cache_dir=td, dataset_cls=_FakeNCDataset)
+            self.assertGreater(info["urban_max"], 0.8)
+            with _FakeNCDataset(str(nc_p), "r") as ds:
+                uf = ds.variables["urban_frac"][:]
+                ff = ds.variables["forest_frac"][:]
+                self.assertTrue(np.all(uf[lm < 0.5] == 0.0))
+                self.assertTrue(np.all(uf[lm >= 0.5] + ff[lm >= 0.5] <= 1.0001))
+
+            # EarthEnv dom_class_u8 == 9 urban fallback when NE urban mask is empty
+            fake_lc = {
+                "mode": "seasonal_u8",
+                "lat": np.linspace(42.0, 45.0, 8, dtype=np.float32),
+                "lon": np.linspace(-81.0, -78.0, 8, dtype=np.float32),
+                "z0_sum_u8": np.full((8, 8), 180, dtype=np.uint8),
+                "z0_win_u8": np.full((8, 8), 160, dtype=np.uint8),
+                "soil_sum_u8": np.full((8, 8), 110, dtype=np.uint8),
+                "soil_win_u8": np.full((8, 8), 80, dtype=np.uint8),
+                "emiss_sum_u8": np.full((8, 8), 150, dtype=np.uint8),
+                "emiss_win_u8": np.full((8, 8), 140, dtype=np.uint8),
+                "alb_sum_u8": np.full((8, 8), 40, dtype=np.uint8),
+                "alb_win_u8": np.full((8, 8), 45, dtype=np.uint8),
+                "veg_sum_u8": np.full((8, 8), 120, dtype=np.uint8),
+                "veg_win_u8": np.full((8, 8), 50, dtype=np.uint8),
+                "dom_class_u8": np.full((8, 8), 9, dtype=np.uint8),  # EarthEnv Class 9 = Urban
+            }
+            nc_p2 = Path(td) / "init_urb_earthenv.nc"
+            echo_prep.write_echo_init(nc_p2, preset, base_fields, dataset_cls=_FakeNCDataset)
+            with mock.patch.object(echo_prep, "rasterize_ne_urban_mask", return_value=np.zeros_like(lm)), \
+                 mock.patch.object(static_geo, "_load_or_build_na_landcover", return_value=fake_lc):
+                info2 = echo_prep.stamp_v5_static_geo(nc_p2, cache_dir=td, dataset_cls=_FakeNCDataset)
+            self.assertGreater(info2["urban_max"], 0.8)
+
+    def test_v52_gdps_cold_soil_qsoil_floor_and_boost_manifest_cli(self) -> None:
+        # (g) GDPS cold-soil q_soil conditioning: cold/snowy liquid-only 0.023 lifted above wilting point,
+        # while warm arid desert 0.04 remains bit-exact unchanged!
+        q_raw = np.full((4, 2, 4), 0.023, dtype=np.float32)
+        q_raw[:, :, 1] = 0.040  # Warm arid desert
+        q_raw[:, :, 2] = 0.300  # Already moist cold soil
+        q_raw[:, :, 3] = 0.020  # Water pixel (untouched)
+        land_mask = np.array([[1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0]], dtype=np.float32)
+        t_soil = np.array([[270.0, 295.0, 271.0, 278.0], [275.0, 292.0, 272.0, 278.0]], dtype=np.float32)
+        snow_swe = np.array([[15.0, 0.0, 10.0, 0.0], [8.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+        soil_type = np.array([[4.0, 2.0, 6.0, 0.0], [4.0, 2.0, 6.0, 0.0]], dtype=np.float32)
+        soil_avail = np.array([[0.45, 0.10, 0.55, 1.0], [0.45, 0.10, 0.55, 1.0]], dtype=np.float32)
+
+        q_out = fetch_drivers.condition_cold_soil_moisture(
+            q_raw, land_mask, t_soil=t_soil, snow_swe=snow_swe, soil_type=soil_type, soil_avail=soil_avail,
+        )
+        # Col 0: cold/snowy silt loam (theta_wilt=0.10, theta_fc=0.36) lifted well above wilting point & <= theta_sat
+        self.assertGreater(float(q_out[0, 0, 0]), 0.18)
+        self.assertLessEqual(float(q_out[0, 0, 0]), 0.485)
+        self.assertGreater(float(q_out[0, 1, 0]), 0.18)
+        # Col 1: warm arid desert untouched!
+        self.assertAlmostEqual(float(q_out[0, 0, 1]), 0.040, places=6)
+        self.assertAlmostEqual(float(q_out[0, 1, 1]), 0.040, places=6)
+        # Col 2: already-moist cold soil untouched!
+        self.assertAlmostEqual(float(q_out[0, 0, 2]), 0.300, places=6)
+        # Col 3: water untouched!
+        self.assertAlmostEqual(float(q_out[0, 0, 3]), 0.020, places=6)
+
+        # (h) --boost-manifest CLI generates exact JSON schema for ECHO in-process causal Boost Period
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            bm_path = Path(td) / "boost_manifest.json"
+            proc = subprocess.run(
+                [
+                    sys.executable, str(PREP_DIR / "run_rapid_cycle.py"),
+                    "--domain", "hrrr_hrdps_2km",
+                    "--target-cycle", "2026-12-05T00:00:00Z",
+                    "--boost-manifest", str(bm_path),
+                    "--boost-hours", "3",
+                    "--boost-interval-min", "30",
+                    "--handhold-minutes", "60",
+                    "--handhold-step-min", "15",
+                    "--work-dir", str(Path(td) / "boost_run"),
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("Wrote causal boost manifest", proc.stdout)
+            bm = json.loads(bm_path.read_text(encoding="utf-8"))
+            self.assertEqual(bm["boost_start_utc"], "2026-12-04T21:00:00Z")
+            self.assertEqual(bm["target_cycle_utc"], "2026-12-05T00:00:00Z")
+            legs = bm["legs"]
+            # 2h @ 30-min (4 legs) + 1h @ 15-min (4 legs) = 8 legs summing to 180 min
+            self.assertEqual(len(legs), 8)
+            self.assertEqual([lg["duration_min"] for lg in legs], [30, 30, 30, 30, 15, 15, 15, 15])
+            self.assertEqual(sum(lg["duration_min"] for lg in legs), 180)
+            for lg in legs:
+                for key in ("duration_min", "obs_csv", "mrms_goes", "fused_radar", "lh_iau_radar", "lh_iau_radar_end", "lh_iau_minutes", "use_fgat"):
+                    self.assertIn(key, lg)
+                self.assertTrue(lg["use_fgat"])
+                self.assertLessEqual(lg["lh_iau_minutes"], 15)
+                self.assertLessEqual(lg["end_utc"], "2026-12-05T00:00:00Z")
+            self.assertEqual(legs[-1]["end_utc"], "2026-12-05T00:00:00Z")
 
 
 if __name__ == "__main__":

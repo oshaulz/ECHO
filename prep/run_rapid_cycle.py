@@ -370,7 +370,109 @@ def build_rapid_cycle_plan(
     }
 
 
-OBS_CSV_HEADER = ["station_id", "lat", "lon", "z_m", "type", "value", "error_std", "land_mask", "holdout", "time_s"]
+OBS_CSV_HEADER = [
+    "station_id", "lat", "lon", "z_m", "type", "value", "error_std",
+    "land_mask", "holdout", "time_s", "quality", "aux_param",
+]
+
+
+def build_boost_manifest(
+    *,
+    target_cycle: datetime,
+    work_dir: str | Path = "./runs/rapid_cycle",
+    boost_hours: float = 3.0,
+    boost_interval_min: int = 30,
+    final_hour_interval_min: int = 15,
+    final_hour_minutes: int = 60,
+    domain: str = "southern_plains_2km",
+    driver: str = "gdps",
+    use_fgat: bool = True,
+    lh_iau_radar_end: bool = True,
+    gridded_da: str | Path | None = None,
+    gridded_da_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Generate JSON manifest for ECHO's in-process causal Pre-Forecast Boost Period (t0-boost_hours -> t0).
+
+    Matches src/main.cpp --boost-manifest schema:
+      {"legs": [{"duration_min": 30, "obs_csv": "...", "mrms_goes": "...", "fused_radar": "...",
+                 "lh_iau_radar": "...", "lh_iau_radar_end": "...", "lh_iau_minutes": 15, "use_fgat": true}]}
+    Supports coarser early legs (default 30 min) transitioning to higher-frequency final-hour
+    storm-scale legs (default 15 min) with FGAT obs_csv (time_s in [0, duration_min*60]) and MRMS+GOES.
+    """
+    total_min = int(round(float(boost_hours) * 60.0))
+    if total_min <= 0:
+        raise ValueError("boost_hours must be > 0")
+    early_step = int(boost_interval_min)
+    final_step = int(final_hour_interval_min)
+    if early_step < 5 or final_step < 5:
+        raise ValueError("boost_interval_min and final_hour_interval_min must be >= 5")
+
+    t0 = target_cycle.astimezone(timezone.utc)
+    t_start = t0 - timedelta(minutes=total_min)
+    eff_final_min = min(total_min, max(0, int(final_hour_minutes)))
+    if early_step <= final_step:
+        eff_final_min = 0
+    t_final_start = t0 - timedelta(minutes=eff_final_min)
+
+    root = Path(work_dir)
+    cases_root = root / "cases"
+    legs: list[dict[str, Any]] = []
+
+    def _append_leg(cur_dt: datetime, step_min: int, phase: str) -> None:
+        nxt_dt = cur_dt + timedelta(minutes=step_min)
+        cur_tag = _tag_utc(cur_dt)
+        nxt_tag = _tag_utc(nxt_dt)
+        cur_case = cases_root / f"case_{cur_tag}"
+        nxt_case = cases_root / f"case_{nxt_tag}"
+        is_final_t0 = (nxt_dt >= t0)
+        raw_gda = _resolve_stage_gridded_da(nxt_dt, is_final_t0, gridded_da, gridded_da_dir)
+        fused_nc = str(nxt_case / "fused_radar.nc") if raw_gda is not None else ""
+        obs_csv = (
+            str(cur_case / f"echo_obs_fgat_to_{nxt_tag}.csv")
+            if use_fgat
+            else str(nxt_case / "echo_obs.csv")
+        )
+        legs.append({
+            "index": len(legs),
+            "phase": phase,
+            "start_utc": _iso_utc(cur_dt),
+            "end_utc": _iso_utc(nxt_dt),
+            "duration_min": int(step_min),
+            "obs_csv": obs_csv,
+            "obs_src_csv": str(nxt_case / "echo_obs.csv"),
+            "mrms_goes": str(nxt_case / "mrms_goes.nc"),
+            "fused_radar": fused_nc,
+            "lh_iau_radar": str(cur_case / "mrms_goes.nc"),
+            "lh_iau_radar_end": str(nxt_case / "mrms_goes.nc") if lh_iau_radar_end else "",
+            "lh_iau_minutes": int(min(step_min, 15)),
+            "use_fgat": bool(use_fgat),
+        })
+
+    cur = t_start
+    while cur < t_final_start:
+        rem = int(round((t_final_start - cur).total_seconds() / 60.0))
+        step = min(early_step, rem)
+        _append_leg(cur, step, "early_boost")
+        cur += timedelta(minutes=step)
+
+    while cur < t0:
+        rem = int(round((t0 - cur).total_seconds() / 60.0))
+        step = min(final_step, rem)
+        _append_leg(cur, step, "final_hour_boost")
+        cur += timedelta(minutes=step)
+
+    return {
+        "schema_version": "echo.boost_manifest.v1",
+        "domain": domain,
+        "driver": driver.strip().lower(),
+        "target_cycle_utc": _iso_utc(t0),
+        "boost_start_utc": _iso_utc(t_start),
+        "boost_hours": float(boost_hours),
+        "boost_interval_min": early_step,
+        "final_hour_interval_min": final_step,
+        "init_case_dir": str(cases_root / f"case_{_tag_utc(t_start)}"),
+        "legs": legs,
+    }
 
 
 def _count_csv_rows(path: Path) -> int:
@@ -710,10 +812,38 @@ def main() -> int:
     ap.add_argument("--fetch-goes-abi", action="store_true", help="Pass --fetch-goes-abi to echo_prep.py")
     ap.add_argument("--work-dir", default="./runs/rapid_cycle")
     ap.add_argument("--plan-json", default=None, help="Optional path to write the generated cycle DAG JSON")
+    ap.add_argument("--boost-manifest", default=None, help="Write in-process causal Pre-Forecast Boost Period JSON manifest to this path")
+    ap.add_argument("--boost-hours", type=float, default=3.0, help="Pre-forecast boost window duration [h] (default: 3.0)")
+    ap.add_argument("--boost-interval-min", type=int, default=30, help="Early boost leg interval [min] before final hour (default: 30; final hour uses --handhold-step-min)")
     ap.add_argument("--dry-run", action="store_true", help="Build & print full cycle DAG without executing binaries")
     args = ap.parse_args()
 
     t0 = datetime.fromisoformat(args.target_cycle.replace("Z", "+00:00")).astimezone(timezone.utc)
+    if args.boost_manifest:
+        manifest = build_boost_manifest(
+            target_cycle=t0,
+            work_dir=args.work_dir,
+            boost_hours=args.boost_hours,
+            boost_interval_min=args.boost_interval_min,
+            final_hour_interval_min=args.handhold_step_min,
+            final_hour_minutes=args.handhold_minutes,
+            domain=args.domain,
+            driver=args.driver,
+            use_fgat=True,
+            lh_iau_radar_end=True,
+            gridded_da=args.gridded_da,
+            gridded_da_dir=args.gridded_da_dir,
+        )
+        bm_p = Path(args.boost_manifest)
+        bm_p.parent.mkdir(parents=True, exist_ok=True)
+        bm_p.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"[run_rapid_cycle] Wrote causal boost manifest -> {bm_p} "
+            f"({len(manifest['legs'])} legs, {manifest['boost_start_utc']} -> {manifest['target_cycle_utc']})",
+            flush=True,
+        )
+        if not args.plan_json:
+            return 0
     plan = build_rapid_cycle_plan(
         target_cycle=t0,
         domain=args.domain,

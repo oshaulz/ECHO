@@ -29,6 +29,7 @@ from fetch_drivers import (
     build_synthetic_great_lakes_case,
     build_synthetic_north_america_case,
     check_eccc_cycle_ready,
+    condition_cold_soil_moisture,
     download_file,
     estimate_compact_lbc_gb,
     extract_compact_lbc_slice,
@@ -63,6 +64,7 @@ from static_geo import (
     build_highres_static_geography,
     classify_na_biome_surface_params,
     estimate_lake_depth_2d,
+    rasterize_ne_urban_mask,
     seasonal_greenness,
 )
 
@@ -260,6 +262,9 @@ def derive_v5_static_geo_fields(
     *,
     cycle_utc: datetime | None = None,
     cache_dir: str | Path | None = None,
+    proj: LambertConformalProjection | None = None,
+    dx: float | None = None,
+    dy: float | None = None,
 ) -> dict[str, np.ndarray]:
     """Ensure all 5 ECHO v5 surface static geography fields are present and physically bounded.
 
@@ -267,13 +272,29 @@ def derive_v5_static_geo_fields(
       - gvf         : green vegetation fraction in [0, 1] (0 on water)
       - forest_frac : forest canopy fraction in [0, 1] (0 on water, forest_frac + urban_frac <= 1)
       - urban_frac  : urban impervious fraction in [0, 1] (0 on water)
-      - lake_depth  : FLake-lite water column depth [m] (0 on land, [2, 250] on water)
+      - lake_depth  : FLake-lite water column depth [m] (0 on land & ocean, [2, 250] on enclosed inland lakes)
       - soil_type   : USDA 12-class soil texture ID (0 on water, 1..12 on land)
     """
-    src = geo or {}
+    src = dict(geo) if geo else {}
     lm = np.asarray(land_mask, dtype=np.float32)
     water = lm < 0.5
     ht = np.asarray(h_topo, dtype=np.float32)
+
+    if (
+        "urban_frac" not in src
+        and "urban_mask" not in src
+        and proj is not None
+        and dx is not None
+        and dy is not None
+    ):
+        cdir = Path(cache_dir) if cache_dir is not None else (Path(__file__).resolve().parent / ".static_geo")
+        try:
+            ny, nx = lm.shape
+            urb_mask = rasterize_ne_urban_mask(proj, nx, ny, float(dx), float(dy), cdir)
+            if np.any(urb_mask > 0.0):
+                src["urban_mask"] = urb_mask
+        except Exception:
+            pass
 
     if not all(k in src for k in ("forest_frac", "urban_frac", "lake_depth")):
         bio = classify_na_biome_surface_params(
@@ -442,6 +463,13 @@ def stamp_v5_static_geo(
         for opt_k in ("albedo_land", "soil_avail", "z0_land", "snow_swe"):
             if opt_k in nc.variables:
                 existing_geo[opt_k] = np.asarray(nc.variables[opt_k][:], dtype=np.float32)
+        cdir = Path(cache_dir) if cache_dir is not None else (Path(__file__).resolve().parent / ".static_geo")
+        try:
+            urb_mask = rasterize_ne_urban_mask(proj, nx, ny, dx, dy, cdir)
+            if np.any(urb_mask > 0.0):
+                existing_geo["urban_mask"] = urb_mask
+        except Exception:
+            pass
 
         v5_fields = derive_v5_static_geo_fields(
             lat_2d.astype(np.float32),
@@ -451,6 +479,9 @@ def stamp_v5_static_geo(
             geo=existing_geo,
             cycle_utc=cycle_utc,
             cache_dir=cache_dir,
+            proj=proj,
+            dx=dx,
+            dy=dy,
         )
         for name, arr in v5_fields.items():
             var = nc.variables[name] if name in nc.variables else nc.createVariable(name, "f4", ("y", "x"))
@@ -1100,12 +1131,24 @@ def main() -> int:
                 sst_use,
                 (1.0 - f_sn) * t_skin_init + f_sn * t_sn_top,
             ).astype(np.float32)
+        proj_init = LambertConformalProjection(preset.ref_lat, preset.ref_lon, preset.truelat1, preset.truelat2)
         fields.update(
             derive_v5_static_geo_fields(
                 coords["lat"], coords["lon"], fields["land_mask"], fields["h_topo"],
                 geo=fields, cycle_utc=cycle_utc, cache_dir=args.static_geo_dir,
+                proj=proj_init, dx=preset.dx, dy=preset.dy,
             )
         )
+        if "q_soil" in fields:
+            fields["q_soil"] = condition_cold_soil_moisture(
+                fields["q_soil"],
+                fields["land_mask"],
+                t_soil=fields.get("t_soil"),
+                snow_swe=fields.get("snow_swe"),
+                soil_type=fields.get("soil_type"),
+                soil_avail=fields.get("soil_avail"),
+                t2m=fields.get("t2m"),
+            )
         write_echo_init(out_dir / "echo_init.nc", preset, fields)
         del fields, s0
         if args.compact_lbc:

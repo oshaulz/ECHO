@@ -114,12 +114,32 @@ def altim_hpa_to_station_pa(altim_hpa: float, elev_m: float) -> float:
     return 101325.0 * (max(0.1, base) ** 5.255303)
 
 
+def mslp_pa_to_station_pa(mslp_pa: float, elev_m: float, temp_k: float | None = None) -> float:
+    """Reduce sea-level pressure [Pa] to station pressure [Pa] at elevation elev_m [m MSL]."""
+    z_c = max(-200.0, min(5000.0, float(elev_m)))
+    if temp_k is not None and math.isfinite(float(temp_k)) and 200.0 <= float(temp_k) <= 335.0:
+        t_mean = max(210.0, min(330.0, float(temp_k) + 0.00325 * z_c))
+        return float(mslp_pa) * math.exp(-9.80665 * z_c / (287.05 * t_mean))
+    return altim_hpa_to_station_pa(float(mslp_pa) * 0.01, z_c)
+
+
 def _parse_iso_utc(ts: str | None) -> datetime | None:
     if not ts:
         return None
+    s = str(ts).strip()
+    if not s:
+        return None
     try:
-        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).astimezone(timezone.utc)
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
     except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y%m%d%H%M"):
+            try:
+                return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
         return None
 
 
@@ -286,7 +306,10 @@ def fetch_eccc_swob(
             except (TypeError, ValueError):
                 pass
         if elev_m is None:
-            for ek in ("elev", "elevation", "stn_elev"):
+            for ek in (
+                "elev", "elevation", "stn_elev", "stn_elev-value",
+                "elev-value", "elevation-value", "baro_elev", "baro_elev-value",
+            ):
                 if props.get(ek) is not None:
                     try:
                         ev = float(props[ek])
@@ -301,30 +324,52 @@ def fetch_eccc_swob(
 
     rows: list[dict[str, Any]] = []
     for sid, (_dt_err, _is_min, dt_s, props, lat, lon, elev_m) in best_per_stn.items():
-        p_pa = 101325.0
-        p_val, p_uom, p_key = _swob_val(props, ("stn_pres", "mslp"), min_qa=min_qa)
-        if p_val is not None:
-            p_cand = _pres_to_pa(p_val, p_uom)
-            if 60000.0 <= p_cand <= 108000.0:
-                p_pa = p_cand
-                if p_key == "stn_pres" and elev_m is not None:
-                    rows.append({
-                        "station_id": f"SWOB_{sid}", "lat": lat, "lon": lon, "z_m": elev_m,
-                        "type": "Psfc", "value": p_cand, "error_std": 80.0, "land_mask": 1.0,
-                        "time_s": dt_s,
-                    })
-
         t_c, _, _ = _swob_val(props, ("air_temp",), min_qa=min_qa)
         t_valid = False
+        t_k_val: float | None = None
         if t_c is not None:
             t_k = t_c + 273.15
             if 210.0 <= t_k <= 330.0:
                 t_valid = True
-                rows.append({
-                    "station_id": f"SWOB_{sid}", "lat": lat, "lon": lon, "z_m": 2.0,
-                    "type": "T2m", "value": t_k, "error_std": 0.75, "land_mask": 1.0,
-                    "time_s": dt_s,
-                })
+                t_k_val = t_k
+
+        p_pa = altim_hpa_to_station_pa(1013.25, elev_m) if elev_m is not None else 101325.0
+        p_val, p_uom, p_key = _swob_val(props, ("stn_pres", "altim_setng", "mslp", "pres_sl"), min_qa=min_qa)
+        if p_val is not None:
+            p_cand = _pres_to_pa(p_val, p_uom)
+            if 60000.0 <= p_cand <= 108000.0:
+                p_stn: float | None = None
+                p_err = 80.0
+                if p_key == "stn_pres":
+                    p_stn = p_cand
+                    p_pa = p_cand
+                elif p_key == "altim_setng":
+                    if elev_m is not None:
+                        p_stn = altim_hpa_to_station_pa(p_cand * 0.01, elev_m)
+                        p_pa = p_stn
+                    else:
+                        p_pa = p_cand
+                else:
+                    # mslp / pres_sl -> station pressure via hypsometric reduction when elevation is known
+                    if elev_m is not None:
+                        p_stn = mslp_pa_to_station_pa(p_cand, elev_m, temp_k=t_k_val)
+                        p_pa = p_stn
+                        p_err = 100.0
+                    else:
+                        p_pa = p_cand
+                if p_stn is not None and elev_m is not None and 60000.0 <= p_stn <= 108000.0:
+                    rows.append({
+                        "station_id": f"SWOB_{sid}", "lat": lat, "lon": lon, "z_m": elev_m,
+                        "type": "Psfc", "value": p_stn, "error_std": p_err, "land_mask": 1.0,
+                        "time_s": dt_s,
+                    })
+
+        if t_valid and t_k_val is not None:
+            rows.append({
+                "station_id": f"SWOB_{sid}", "lat": lat, "lon": lon, "z_m": 2.0,
+                "type": "T2m", "value": t_k_val, "error_std": 0.75, "land_mask": 1.0,
+                "time_s": dt_s,
+            })
 
         td_c, _, _ = _swob_val(props, ("dwpt_temp",), min_qa=min_qa)
         got_q = False
@@ -472,7 +517,7 @@ def _fetch_iem_asos_fallback(
     def _fetch_net(net: str) -> list[dict[str, Any]]:
         params = {
             "network": net,
-            "data": "tmpf,dwpf,drct,sknt,alti,skyc1,skyc2,skyc3,skyl1,skyl2,skyl3",
+            "data": "tmpf,dwpf,drct,sknt,alti,mslp,skyc1,skyc2,skyc3,skyl1,skyl2,skyl3",
             "year1": str(t0.year), "month1": str(t0.month), "day1": str(t0.day), "hour1": str(t0.hour),
             "year2": str(t1_q.year), "month2": str(t1_q.month), "day2": str(t1_q.day), "hour2": str(t1_q.hour),
             "tz": "Etc/UTC",
@@ -530,8 +575,9 @@ def _fetch_iem_asos_fallback(
                     "icaoId": sid,
                     "lat": lat,
                     "lon": lon,
-                    "elev": _flt_m(rec.get("elevation")),
+                    "elev": _flt_m(rec.get("elevation") or rec.get("elev")),
                     "altim": (alti_inhg * 33.86389) if alti_inhg is not None else None,
+                    "slp": _flt_m(rec.get("mslp")),
                     "temp": ((tf - 32.0) * 5.0 / 9.0) if tf is not None else None,
                     "dewp": ((df - 32.0) * 5.0 / 9.0) if df is not None else None,
                     "wspd": wspd_kt,
@@ -683,7 +729,11 @@ def fetch_us_metar_obs(
                 continue
         sky_info = parse_metar_sky_cover(item)
         row_start = len(rows)
-        raw_elev = item.get("elev")
+        raw_elev = None
+        for ek in ("elev", "elevation", "elev_m"):
+            if item.get(ek) is not None:
+                raw_elev = item.get(ek)
+                break
         has_elev = False
         elev = 0.0
         if raw_elev is not None:
@@ -694,11 +744,37 @@ def fetch_us_metar_obs(
                     has_elev = True
             except (TypeError, ValueError):
                 pass
+        elif item.get("elev_ft") is not None:
+            try:
+                ev = float(item["elev_ft"]) * 0.3048
+                if math.isfinite(ev) and -100.0 <= ev <= 5000.0:
+                    elev = ev
+                    has_elev = True
+            except (TypeError, ValueError):
+                pass
+
+        tc = item.get("temp")
+        tdc = item.get("dewp")
+        t_val: float | None = None
+        t_k_val: float | None = None
+        if tc is not None:
+            try:
+                t_c = float(tc)
+                t_k = t_c + 273.15
+                if 205.0 <= t_k <= 330.0:
+                    t_val = t_c
+                    t_k_val = t_k
+            except (TypeError, ValueError):
+                pass
+
         p_pa = altim_hpa_to_station_pa(1013.25, elev)
-        altim = item.get("altim")
+        emitted_psfc = False
+        altim = item.get("altim") if item.get("altim") is not None else item.get("altimeter")
         if altim is not None:
             try:
                 a_v = float(altim)
+                if 25.0 <= a_v <= 33.5:
+                    a_v *= 33.86389  # inHg -> hPa
                 if 870.0 <= a_v <= 1080.0:
                     p_pa = altim_hpa_to_station_pa(a_v, elev)
                     if has_elev and 60000.0 <= p_pa <= 108000.0:
@@ -706,24 +782,29 @@ def fetch_us_metar_obs(
                             "station_id": f"METAR_{sid}", "lat": lat, "lon": lon, "z_m": elev,
                             "type": "Psfc", "value": p_pa, "error_std": 80.0, "land_mask": 1.0, "time_s": dt_s,
                         })
+                        emitted_psfc = True
             except (TypeError, ValueError):
                 pass
+        if not emitted_psfc:
+            slp = item.get("slp") if item.get("slp") is not None else item.get("mslp")
+            if slp is not None:
+                try:
+                    s_v = float(slp)
+                    if 870.0 <= s_v <= 1080.0:
+                        p_pa = mslp_pa_to_station_pa(s_v * 100.0, elev, temp_k=t_k_val)
+                        if has_elev and 60000.0 <= p_pa <= 108000.0:
+                            rows.append({
+                                "station_id": f"METAR_{sid}", "lat": lat, "lon": lon, "z_m": elev,
+                                "type": "Psfc", "value": p_pa, "error_std": 100.0, "land_mask": 1.0, "time_s": dt_s,
+                            })
+                except (TypeError, ValueError):
+                    pass
 
-        tc = item.get("temp")
-        tdc = item.get("dewp")
-        t_val: float | None = None
-        if tc is not None:
-            try:
-                t_c = float(tc)
-                t_k = t_c + 273.15
-                if 205.0 <= t_k <= 330.0:
-                    t_val = t_c
-                    rows.append({
-                        "station_id": f"METAR_{sid}", "lat": lat, "lon": lon, "z_m": 2.0,
-                        "type": "T2m", "value": t_k, "error_std": 0.9, "land_mask": 1.0, "time_s": dt_s,
-                    })
-            except (TypeError, ValueError):
-                pass
+        if t_k_val is not None:
+            rows.append({
+                "station_id": f"METAR_{sid}", "lat": lat, "lon": lon, "z_m": 2.0,
+                "type": "T2m", "value": t_k_val, "error_std": 0.9, "land_mask": 1.0, "time_s": dt_s,
+            })
         if tdc is not None:
             try:
                 td_c = float(tdc)
@@ -2240,9 +2321,16 @@ def parse_goes_amv_records(
         prev = best_by_bin.get(bkey)
         if prev is None or qi > prev[0]:
             sat = str(rec.get("satellite") or "G16").upper().replace(" ", "")
+            sig_z = 0.0
+            if rec.get("sigma_z_m") is not None:
+                try:
+                    sig_z = max(0.0, float(rec["sigma_z_m"]))
+                except (TypeError, ValueError):
+                    sig_z = 0.0
             best_by_bin[bkey] = (qi, {
                 "sid": f"AMV_{sat}_{idx:05d}",
-                "lat": lat, "lon": lon, "z_m": z_m, "wdir": wdir, "spd": spd, "time_s": time_s,
+                "lat": lat, "lon": lon, "z_m": z_m, "wdir": wdir, "spd": spd,
+                "time_s": time_s, "qi": qi, "sigma_z_m": sig_z,
             })
 
     rows: list[dict[str, Any]] = []
@@ -2252,12 +2340,14 @@ def parse_goes_amv_records(
         rows.append({
             "station_id": item["sid"], "lat": item["lat"], "lon": item["lon"], "z_m": item["z_m"],
             "type": "U3D", "value": -item["spd"] * math.sin(rad), "error_std": err_uv,
-            "land_mask": 1.0, "time_s": item["time_s"], "source": "AMV",
+            "land_mask": 1.0, "time_s": item["time_s"], "quality": item["qi"],
+            "aux_param": item["sigma_z_m"], "source": "AMV",
         })
         rows.append({
             "station_id": item["sid"], "lat": item["lat"], "lon": item["lon"], "z_m": item["z_m"],
             "type": "V3D", "value": -item["spd"] * math.cos(rad), "error_std": err_uv,
-            "land_mask": 1.0, "time_s": item["time_s"], "source": "AMV",
+            "land_mask": 1.0, "time_s": item["time_s"], "quality": item["qi"],
+            "aux_param": item["sigma_z_m"], "source": "AMV",
         })
     return rows
 
@@ -2731,6 +2821,88 @@ def _mesonet_dewp_c(rec: dict[str, Any], temp_c: float | None) -> float | None:
     return None
 
 
+def _extract_mesonet_timestamp_raw(rec: dict[str, Any]) -> str | None:
+    """Extract an ISO/UTC timestamp string from Mesonet/IEM RWIS/OKM records when present."""
+    for key in ("valid_utc", "valid", "obs_time", "timestamp", "date_time", "utc_valid", "VALID", "VALID_UTC"):
+        val = rec.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    # Support OK Mesonet split UTC date/time columns (YEAR/MONTH/DAY/HOUR/MINUTE or YR/MO/DA/HR/MI)
+    for yk, mk, dk, hk, mik in (
+        ("YEAR", "MONTH", "DAY", "HOUR", "MINUTE"),
+        ("YR", "MO", "DA", "HR", "MI"),
+        ("year", "month", "day", "hour", "minute"),
+    ):
+        if all(rec.get(k) is not None and str(rec.get(k)).strip() != "" for k in (yk, mk, dk, hk, mik)):
+            try:
+                yr, mo, da = int(float(rec[yk])), int(float(rec[mk])), int(float(rec[dk]))
+                hr, mi = int(float(rec[hk])), int(float(rec[mik]))
+                if yr < 100:
+                    yr += 2000
+                return f"{yr:04d}-{mo:02d}-{da:02d}T{hr:02d}:{mi:02d}:00Z"
+            except (TypeError, ValueError):
+                return None
+    # Fallback full datetime in TIME column (skip bare HH:MM without date)
+    t_val = rec.get("TIME")
+    if t_val is not None:
+        ts = str(t_val).strip()
+        if len(ts) >= 12 and ("-" in ts or "T" in ts or "/" in ts):
+            return ts
+    return None
+
+
+def parse_okm_current_csv(csv_text: str) -> list[dict[str, Any]]:
+    """Parse Oklahoma Mesonet current.csv.txt with strict F->C conversion & timestamp preservation.
+
+    OK Mesonet current.csv.txt reports TAIR and TDEW in degrees Fahrenheit (with negative
+    missing sentinels such as -996/-998/-999). Converts valid TAIR/TDEW via (val - 32) * 5 / 9
+    and guards temperatures to [-60, +55] C.
+    """
+    def _clean_flt(raw: Any) -> float | None:
+        if raw is None:
+            return None
+        s = str(raw).strip()
+        if not s or s.upper() in ("M", "NA", "NAN", "NULL"):
+            return None
+        try:
+            v = float(s)
+            if not math.isfinite(v) or v <= -900.0:
+                return None
+            return v
+        except ValueError:
+            return None
+
+    def _f_to_c(raw: Any) -> float | None:
+        vf = _clean_flt(raw)
+        if vf is None:
+            return None
+        vc = (vf - 32.0) * (5.0 / 9.0)
+        return vc if -60.0 <= vc <= 55.0 else None
+
+    recs: list[dict[str, Any]] = []
+    for row in csv.DictReader(io.StringIO(csv_text)):
+        lat = _clean_flt(row.get("LAT"))
+        lon = _clean_flt(row.get("LON"))
+        if lat is None or lon is None:
+            continue
+        rec: dict[str, Any] = {
+            "station_id": (row.get("STID") or "").strip(),
+            "lat": lat,
+            "lon": lon,
+            "elev_m": _clean_flt(row.get("ELEV")) or 0.0,
+            "temp_c": _f_to_c(row.get("TAIR")),
+            "dewp_c": _f_to_c(row.get("TDEW")),
+            "wspd_ms": _clean_flt(row.get("WSPD")),
+            "wdir_deg": _clean_flt(row.get("WDIR")),
+            "pres_hpa": _clean_flt(row.get("PRES")),
+        }
+        ts_raw = _extract_mesonet_timestamp_raw(row)
+        if ts_raw is not None:
+            rec["valid_utc"] = ts_raw
+        recs.append(rec)
+    return recs
+
+
 def parse_mesonet_records(
     records: list[dict[str, Any]],
     bbox: tuple[float, float, float, float],
@@ -2771,16 +2943,17 @@ def parse_mesonet_records(
                 continue
 
         time_s = float(rec.get("time_s", 0.0))
-        ts_raw = rec.get("valid_utc") or rec.get("obs_time") or rec.get("timestamp")
+        ts_raw = _extract_mesonet_timestamp_raw(rec)
         if target_utc is not None and ts_raw is not None:
-            odt = _parse_iso_utc(str(ts_raw))
-            if odt is not None:
-                time_s = (odt - target_utc).total_seconds()
+            odt = _parse_iso_utc(ts_raw)
+            if odt is None:
+                continue  # Reject unparseable timestamps rather than silently using time_s = 0.0
+            time_s = (odt - target_utc).total_seconds()
         if abs(time_s) > max_age_s:
             continue
 
         temp_c = _mesonet_temp_c(rec)
-        if temp_c is not None and not (-55.0 <= temp_c <= 55.0):
+        if temp_c is not None and not (-60.0 <= temp_c <= 55.0):
             temp_c = None
         dewp_c = _mesonet_dewp_c(rec, temp_c)
         if dewp_c is not None:
@@ -2796,10 +2969,14 @@ def parse_mesonet_records(
                 wspd = float(rec["wspd_ms"])
             elif rec.get("wspd_kt") is not None:
                 wspd = float(rec["wspd_kt"]) * 0.514444
+            elif rec.get("sknt") is not None:
+                wspd = float(rec["sknt"]) * 0.514444
             elif rec.get("wspd_mph") is not None:
                 wspd = float(rec["wspd_mph"]) * 0.44704
             if rec.get("wdir_deg") is not None:
                 wdir = float(rec["wdir_deg"])
+            elif rec.get("drct") is not None:
+                wdir = float(rec["drct"])
         except (TypeError, ValueError):
             wspd, wdir = None, None
         if wspd is not None and not (0.0 <= wspd <= 65.0):
@@ -2827,7 +3004,7 @@ def parse_mesonet_records(
         if temp_c is None and wspd is None and p_pa is None:
             continue
 
-        raw_sid = str(rec.get("station_id") or rec.get("stid") or f"{idx:04d}").strip()
+        raw_sid = str(rec.get("station_id") or rec.get("stid") or rec.get("station") or rec.get("nwsli") or f"{idx:04d}").strip()
         sid = raw_sid if raw_sid.upper().startswith(prefix + "_") else f"{prefix}_{raw_sid}"
         # Quality priority for thinning: standard research mesonets > synoptic > RWIS, open > sheltered
         qual = 3.0 if net_key in ("okmesonet", "nymesonet", "wtxmesonet") else (1.5 if is_rwis else 2.2)
@@ -2835,10 +3012,20 @@ def parse_mesonet_records(
             qual -= 0.7
         if temp_c is not None and dewp_c is not None and wspd is not None:
             qual += 0.5
+        # C++ mesonet exposure score [0..100] (Observation::quality, mesonet_min_exposure default = 60.0)
+        if rec.get("quality") is not None:
+            try:
+                exp_score = max(0.0, min(100.0, float(rec["quality"])))
+            except (TypeError, ValueError):
+                exp_score = 95.0 if net_key in ("okmesonet", "nymesonet", "wtxmesonet") else (70.0 if is_rwis else 85.0)
+        else:
+            exp_score = 95.0 if net_key in ("okmesonet", "nymesonet", "wtxmesonet") else (70.0 if is_rwis else 85.0)
+            if sheltered or exposure_raw in ("urban", "suburban", "roadside"):
+                exp_score = max(60.0, exp_score - 20.0)
         candidates.append({
             "sid": sid, "lat": lat, "lon": lon, "elev_m": elev_m, "time_s": time_s,
             "temp_c": temp_c, "dewp_c": dewp_c, "wspd": wspd, "wdir": wdir, "p_pa": p_pa,
-            "qual": qual, "is_rwis": is_rwis, "sheltered": sheltered,
+            "qual": qual, "exp_score": exp_score, "is_rwis": is_rwis, "sheltered": sheltered,
             "exposure": exposure_raw,
         })
 
@@ -2888,32 +3075,37 @@ def parse_mesonet_records(
             rows.append({
                 "station_id": c["sid"], "lat": c["lat"], "lon": c["lon"], "z_m": 2.0,
                 "type": "T2m", "value": float(c["temp_c"]) + 273.15, "error_std": err_t,
-                "land_mask": 1.0, "time_s": c["time_s"], "source": prefix,
+                "land_mask": 1.0, "time_s": c["time_s"], "quality": c["exp_score"], "aux_param": 0.0,
+                "source": prefix,
             })
         if c["dewp_c"] is not None:
             qv = dewpoint_to_qv(float(c["dewp_c"]), p_ref)
             rows.append({
                 "station_id": c["sid"], "lat": c["lat"], "lon": c["lon"], "z_m": 2.0,
                 "type": "Q2m", "value": qv, "error_std": 0.0008 if not c["is_rwis"] else 0.0011,
-                "land_mask": 1.0, "time_s": c["time_s"], "source": prefix,
+                "land_mask": 1.0, "time_s": c["time_s"], "quality": c["exp_score"], "aux_param": 0.0,
+                "source": prefix,
             })
         if c["wspd"] is not None and c["wdir"] is not None:
             rad = math.radians(float(c["wdir"]))
             rows.append({
                 "station_id": c["sid"], "lat": c["lat"], "lon": c["lon"], "z_m": 10.0,
                 "type": "U10m", "value": -float(c["wspd"]) * math.sin(rad), "error_std": err_uv,
-                "land_mask": 1.0, "time_s": c["time_s"], "source": prefix,
+                "land_mask": 1.0, "time_s": c["time_s"], "quality": c["exp_score"], "aux_param": 0.0,
+                "source": prefix,
             })
             rows.append({
                 "station_id": c["sid"], "lat": c["lat"], "lon": c["lon"], "z_m": 10.0,
                 "type": "V10m", "value": -float(c["wspd"]) * math.cos(rad), "error_std": err_uv,
-                "land_mask": 1.0, "time_s": c["time_s"], "source": prefix,
+                "land_mask": 1.0, "time_s": c["time_s"], "quality": c["exp_score"], "aux_param": 0.0,
+                "source": prefix,
             })
         if c["p_pa"] is not None:
             rows.append({
                 "station_id": c["sid"], "lat": c["lat"], "lon": c["lon"], "z_m": c["elev_m"],
                 "type": "Psfc", "value": float(c["p_pa"]), "error_std": 100.0,
-                "land_mask": 1.0, "time_s": c["time_s"], "source": prefix,
+                "land_mask": 1.0, "time_s": c["time_s"], "quality": c["exp_score"], "aux_param": 0.0,
+                "source": prefix,
             })
     return rows
 
@@ -2928,8 +3120,23 @@ def fetch_mesonet_obs(
     window_min: int = 30,
     timeout: int = 15,
 ) -> list[dict[str, Any]]:
-    """Fetch high-density Mesonet (OK/NY/WTX/Synoptic/RWIS) observations inside bbox (non-fatal offline)."""
-    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else datetime.now(timezone.utc)
+    """Fetch high-density Mesonet (OK/NY/WTX/Synoptic/RWIS) observations inside bbox (non-fatal offline).
+
+    All configured mesonet endpoints (OKM current.csv.txt, NY/WTX latest, Synoptic latest, IEM RWIS)
+    are live-only feeds; historical or non-realtime cycles (|target_utc - now| > 2 h) are skipped
+    cleanly so hindcasts can never ingest future live weather.
+    """
+    now_utc = datetime.now(timezone.utc)
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else now_utc
+    dt_live_s = abs((target_utc - now_utc).total_seconds())
+    if cycle_utc is not None and dt_live_s > 7200.0:
+        print(
+            f"[fetch_obs] Skipping live-only mesonet feeds ({', '.join(networks)}) for historical/non-realtime "
+            f"cycle {target_utc.strftime('%Y-%m-%dT%H:%M:%SZ')} (|dt|={dt_live_s / 3600.0:.1f}h > 2.0h)",
+            flush=True,
+        )
+        return []
+
     lat_min, lon_min, lat_max, lon_max = bbox
     all_rows: list[dict[str, Any]] = []
     max_age_s = float(window_min) * 60.0
@@ -2941,16 +3148,7 @@ def fetch_mesonet_obs(
             if nkey == "okmesonet":
                 r = _http_get(OK_MESONET_URL, timeout=timeout)
                 if r.status_code == 200 and r.text.strip():
-                    for row in csv.DictReader(io.StringIO(r.text)):
-                        if row.get("LAT") and row.get("LON"):
-                            recs.append({
-                                "station_id": row.get("STID", ""),
-                                "lat": row.get("LAT"), "lon": row.get("LON"),
-                                "elev_m": row.get("ELEV", 0.0),
-                                "temp_c": row.get("TAIR"), "dewp_c": row.get("TDEW"),
-                                "wspd_ms": row.get("WSPD"), "wdir_deg": row.get("WDIR"),
-                                "pres_hpa": row.get("PRES"),
-                            })
+                    recs = parse_okm_current_csv(r.text)
             elif nkey == "nymesonet":
                 r = _http_get(NY_MESONET_URL, timeout=timeout)
                 if r.status_code == 200 and r.text.strip():
@@ -2976,6 +3174,11 @@ def fetch_mesonet_obs(
                     payload = r.json()
                     for st in payload.get("STATION", []):
                         obs = st.get("OBSERVATIONS", {})
+                        syn_dt = (
+                            (obs.get("air_temp_value_1") or {}).get("date_time")
+                            or (obs.get("wind_speed_value_1") or {}).get("date_time")
+                            or obs.get("date_time")
+                        )
                         recs.append({
                             "station_id": st.get("STID", ""),
                             "lat": st.get("LATITUDE"), "lon": st.get("LONGITUDE"),
@@ -2985,6 +3188,7 @@ def fetch_mesonet_obs(
                             "wspd_ms": (obs.get("wind_speed_value_1") or {}).get("value"),
                             "wdir_deg": (obs.get("wind_direction_value_1") or {}).get("value"),
                             "pres_pa": (obs.get("pressure_value_1") or {}).get("value"),
+                            "valid_utc": syn_dt,
                         })
             elif nkey == "rwis":
                 r = _http_get(
@@ -3066,6 +3270,7 @@ def parse_goes_abi_radiance_records(
                 "lat": lat, "lon": lon, "z_m": 0.0,
                 "type": obs_type, "value": bt_k, "error_std": err_k,
                 "land_mask": float(rec.get("land_mask", 1.0)), "time_s": time_s,
+                "quality": 100.0, "aux_param": zen, "sat_zenith_deg": zen,
                 "source": "GOES_ABI",
             })
 
@@ -3169,7 +3374,12 @@ def write_obs_csv(
     holdout_frac: float = 0.20,
     seed: int = 42,
 ) -> tuple[int, int]:
-    """Write ECHO echo_obs.csv with deterministic station-level blind holdout split & 4D time_s."""
+    """Write 12-column ECHO echo_obs.csv matching src/io/real_case_io.cpp::load_obs_csv.
+
+    Columns: station_id,lat,lon,z_m,type,value,error_std,land_mask,holdout,time_s,quality,aux_param
+      - quality   (col 10): AMV QI [0..100] / mesonet exposure score [0..100] (default 100.0)
+      - aux_param (col 11): GOES ABI satellite zenith angle [deg] / AMV sigma_z [m] (default 0.0)
+    """
     rng = np.random.default_rng(seed)
     stations = sorted({r["station_id"] for r in rows})
     n_hold = int(round(len(stations) * max(0.0, min(0.5, holdout_frac))))
@@ -3179,13 +3389,20 @@ def write_obs_csv(
     n_hold_rows = 0
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["station_id", "lat", "lon", "z_m", "type", "value", "error_std", "land_mask", "holdout", "time_s"])
+        w.writerow([
+            "station_id", "lat", "lon", "z_m", "type", "value", "error_std",
+            "land_mask", "holdout", "time_s", "quality", "aux_param",
+        ])
         for r in rows:
             is_hold = 1 if r["station_id"] in holdout_set else 0
             if is_hold:
                 n_hold_rows += 1
             else:
                 n_assim += 1
+            qual_raw = r.get("quality", r.get("qi", 100.0))
+            aux_raw = r.get("aux_param", r.get("sat_zenith_deg", 0.0))
+            qual_v = float(qual_raw) if qual_raw is not None else 100.0
+            aux_v = float(aux_raw) if aux_raw is not None else 0.0
             w.writerow([
                 r["station_id"],
                 f"{r['lat']:.5f}",
@@ -3197,6 +3414,8 @@ def write_obs_csv(
                 f"{r['land_mask']:.2f}",
                 is_hold,
                 f"{float(r.get('time_s', 0.0)):.2f}",
+                f"{qual_v:.5g}",
+                f"{aux_v:.5g}",
             ])
     return n_assim, n_hold_rows
 

@@ -14,6 +14,7 @@ Provides:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -34,6 +35,11 @@ try:
 except ImportError:
     Image = None
     ImageDraw = None
+
+try:
+    from scipy.ndimage import label as _ndimage_label
+except ImportError:
+    _ndimage_label = None
 
 ETOPO_NA_URLS = (
     # Fast ~1.8 km (1-arcmin) North America subsets (~30-60 MB, seconds vs 475 MB global)
@@ -840,18 +846,79 @@ def _sample_reg_2d(lat_1d: np.ndarray, lon_1d: np.ndarray, vals: np.ndarray, dst
     ).astype(np.float32)
 
 
+def _boundary_connected_water_mask(water: np.ndarray) -> np.ndarray:
+    """Identify all 4-connected water components touching the domain boundary (ocean water).
+
+    Uses scipy.ndimage.label when installed (C-speed on 3200x2560 grids), with an exact
+    pure-Python 4-connected BFS fallback when scipy is absent.
+    """
+    w = np.asarray(water, dtype=bool)
+    ny, nx = w.shape
+    if ny == 0 or nx == 0 or not np.any(w):
+        return np.zeros_like(w, dtype=bool)
+
+    if _ndimage_label is not None:
+        labels, n_comp = _ndimage_label(w)
+        if n_comp == 0:
+            return np.zeros_like(w, dtype=bool)
+        is_border = np.zeros(int(n_comp) + 1, dtype=bool)
+        is_border[labels[0, :]] = True
+        is_border[labels[-1, :]] = True
+        is_border[labels[:, 0]] = True
+        is_border[labels[:, -1]] = True
+        is_border[0] = False
+        return is_border[labels]
+
+    # Exact 4-connected BFS fallback from all water cells on the outer border
+    ocean = np.zeros((ny, nx), dtype=bool)
+    w_list = w.tolist()
+    visited = ocean.tolist()
+    q: deque[tuple[int, int]] = deque()
+    for i in range(nx):
+        if w_list[0][i] and not visited[0][i]:
+            visited[0][i] = True
+            q.append((0, i))
+        if ny > 1 and w_list[ny - 1][i] and not visited[ny - 1][i]:
+            visited[ny - 1][i] = True
+            q.append((ny - 1, i))
+    for j in range(1, ny - 1):
+        if w_list[j][0] and not visited[j][0]:
+            visited[j][0] = True
+            q.append((j, 0))
+        if nx > 1 and w_list[j][nx - 1] and not visited[j][nx - 1]:
+            visited[j][nx - 1] = True
+            q.append((j, nx - 1))
+    while q:
+        cj, ci = q.popleft()
+        if cj > 0 and w_list[cj - 1][ci] and not visited[cj - 1][ci]:
+            visited[cj - 1][ci] = True
+            q.append((cj - 1, ci))
+        if cj + 1 < ny and w_list[cj + 1][ci] and not visited[cj + 1][ci]:
+            visited[cj + 1][ci] = True
+            q.append((cj + 1, ci))
+        if ci > 0 and w_list[cj][ci - 1] and not visited[cj][ci - 1]:
+            visited[cj][ci - 1] = True
+            q.append((cj, ci - 1))
+        if ci + 1 < nx and w_list[cj][ci + 1] and not visited[cj][ci + 1]:
+            visited[cj][ci + 1] = True
+            q.append((cj, ci + 1))
+    return np.asarray(visited, dtype=bool)
+
+
 def estimate_lake_depth_2d(
     lat: np.ndarray,
     lon: np.ndarray,
     land_mask: np.ndarray,
     h_topo: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Estimate physical 2D lake/water column depth [m] for W3.4 FLake-lite thermal column.
+    """Estimate physical 2D inland lake column depth [m] for W3.4 FLake-lite thermal column.
 
-    Returns 0.0 m strictly on land cells (land_mask >= 0.5) and realistic positive depth [2..250 m]
-    on water cells using known North American Great Lakes / boreal lake basin depths combined with
-    a smooth distance-from-shore bathymetry profile (shallow nearshore shelf -> deep basin interior).
+    Returns strictly 0.0 m on ALL land cells (land_mask >= 0.5) AND ALL ocean water components
+    connected to the domain boundary (keeping fixed-SST ocean strictly untouched by FLake-lite),
+    and realistic positive depth [2..250 m] on enclosed inland/Great Lakes water bodies using
+    known North American lake basin depths combined with a smooth distance-from-shore profile.
     """
+    _ = h_topo  # Kept for signature compatibility; ocean is identified topologically via boundary connectivity
     lat_f = np.asarray(lat, dtype=np.float32)
     lon_f = np.asarray(lon, dtype=np.float32)
     water = np.asarray(land_mask, dtype=np.float32) < 0.5
@@ -859,13 +926,19 @@ def estimate_lake_depth_2d(
     if not np.any(water):
         return depth
 
-    # Iterative shoreline distance approximation (pure NumPy, ~12 grid cells inward)
+    # Zero lake_depth on ALL boundary-connected ocean water so FLake-lite runs ONLY on enclosed lakes
+    ocean = _boundary_connected_water_mask(water)
+    inland_lake = water & (~ocean)
+    if not np.any(inland_lake):
+        return depth
+
+    # Iterative shoreline distance approximation on enclosed lakes (pure NumPy, ~12 grid cells inward)
     dist_cells = np.zeros_like(lat_f, dtype=np.float32)
-    interior = water.copy()
+    interior = inland_lake.copy()
     for step in range(1, 13):
         if not np.any(interior):
             break
-        p = np.pad(interior, ((1, 1), (1, 1)), mode="constant", constant_values=True)
+        p = np.pad(interior, ((1, 1), (1, 1)), mode="constant", constant_values=False)
         eroded = interior & p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:]
         ring = interior & (~eroded)
         dist_cells[ring] = float(step)
@@ -876,35 +949,29 @@ def estimate_lake_depth_2d(
     # Known North American major inland lake characteristic max depths [m]
     basin_max = np.full_like(lat_f, 18.0, dtype=np.float32)
     # Lake Superior (~147 m mean, 406 m max -> capped 250 m for FLake-lite mixed layer)
-    sup = water & (lat_f >= 46.3) & (lat_f <= 49.1) & (lon_f >= -92.3) & (lon_f <= -84.3)
+    sup = inland_lake & (lat_f >= 46.3) & (lat_f <= 49.1) & (lon_f >= -92.3) & (lon_f <= -84.3)
     basin_max = np.where(sup, np.float32(180.0), basin_max)
     # Lake Michigan (~85 m mean)
-    mic = water & (lat_f >= 41.5) & (lat_f <= 46.2) & (lon_f >= -88.2) & (lon_f <= -84.7)
+    mic = inland_lake & (lat_f >= 41.5) & (lat_f <= 46.2) & (lon_f >= -88.2) & (lon_f <= -84.7)
     basin_max = np.where(mic, np.float32(110.0), basin_max)
     # Lake Huron & Georgian Bay (~59 m mean)
-    hur = water & (lat_f >= 43.0) & (lat_f <= 46.4) & (lon_f >= -84.7) & (lon_f <= -79.7)
+    hur = inland_lake & (lat_f >= 43.0) & (lat_f <= 46.4) & (lon_f >= -84.7) & (lon_f <= -79.7)
     basin_max = np.where(hur, np.float32(80.0), basin_max)
     # Lake Erie (~19 m mean, shallow!)
-    eri = water & (lat_f >= 41.3) & (lat_f <= 43.0) & (lon_f >= -83.6) & (lon_f <= -78.8)
+    eri = inland_lake & (lat_f >= 41.3) & (lat_f <= 43.0) & (lon_f >= -83.6) & (lon_f <= -78.8)
     basin_max = np.where(eri, np.float32(24.0), basin_max)
     # Lake Ontario (~86 m mean)
-    ont = water & (lat_f >= 43.1) & (lat_f <= 44.3) & (lon_f >= -79.9) & (lon_f <= -76.0)
+    ont = inland_lake & (lat_f >= 43.1) & (lat_f <= 44.3) & (lon_f >= -79.9) & (lon_f <= -76.0)
     basin_max = np.where(ont, np.float32(115.0), basin_max)
     # Lake Winnipeg (~12 m mean)
-    wpg = water & (lat_f >= 50.3) & (lat_f <= 54.0) & (lon_f >= -99.5) & (lon_f <= -96.2)
+    wpg = inland_lake & (lat_f >= 50.3) & (lat_f <= 54.0) & (lon_f >= -99.5) & (lon_f <= -96.2)
     basin_max = np.where(wpg, np.float32(14.0), basin_max)
     # Great Slave & Great Bear Lakes (~70 m)
-    boreal = water & (lat_f >= 60.5) & (lat_f <= 67.2) & (lon_f >= -125.5) & (lon_f <= -108.5)
+    boreal = inland_lake & (lat_f >= 60.5) & (lat_f <= 67.2) & (lon_f >= -125.5) & (lon_f <= -108.5)
     basin_max = np.where(boreal, np.float32(85.0), basin_max)
 
-    if h_topo is not None:
-        # Coastal / open ocean bathymetry when elevation is strictly sea-level (0 m) far from inland lakes
-        h_arr = np.asarray(h_topo, dtype=np.float32)
-        deep_ocean = water & (h_arr <= 1.0) & (dist_cells >= 10.0) & (~(sup | mic | hur | eri | ont | wpg | boreal))
-        basin_max = np.where(deep_ocean, np.float32(120.0), basin_max)
-
     raw_depth = np.clip(basin_max * (0.20 + 0.80 * shore_frac), 2.0, 250.0).astype(np.float32)
-    depth = np.where(water, raw_depth, np.float32(0.0)).astype(np.float32)
+    depth = np.where(inland_lake, raw_depth, np.float32(0.0)).astype(np.float32)
     return depth
 
 
@@ -932,6 +999,7 @@ def classify_na_biome_surface_params(
     cdir = Path(cache_dir) if cache_dir is not None else (Path(__file__).resolve().parent / ".static_geo")
     lc = _load_or_build_na_landcover(cdir)
     veg_frac = None
+    earthenv_urban = None
 
     if lc is not None:
         if lc.get("mode") == "seasonal_u8":
@@ -957,6 +1025,10 @@ def classify_na_biome_surface_params(
             vg_s = _sample_reg_2d(la_lc, lo_lc, lc["veg_sum_u8"], lat, lon) / np.float32(250.0)
             vg_w = _sample_reg_2d(la_lc, lo_lc, lc["veg_win_u8"], lat, lon) / np.float32(250.0)
             veg_frac = np.clip((np.float32(1.0) - g) * vg_w + g * vg_s, 0.0, 1.0).astype(np.float32)
+            if "dom_class_u8" in lc and lc["dom_class_u8"] is not None:
+                urb_cls9 = (np.asarray(lc["dom_class_u8"]) == 9).astype(np.float32)
+                if np.any(urb_cls9 > 0.0):
+                    earthenv_urban = np.clip(_sample_reg_2d(la_lc, lo_lc, urb_cls9, lat, lon), 0.0, 1.0).astype(np.float32)
             doy_i = cycle_utc.timetuple().tm_yday if cycle_utc is not None else 172
             print(f"[static_geo] Applied seasonal EarthEnv 1 km phenology (DOY={doy_i}, g_mean={float(np.mean(g[~water])):.2f})", flush=True)
         else:
@@ -1006,11 +1078,17 @@ def classify_na_biome_surface_params(
         emiss  = np.where(is_urb, 0.950, emiss)
         albedo = np.where(is_urb, 0.16, albedo)
 
-    z0_oro = z0_veg if sigma_h is None else np.clip(z0_veg + 0.004 * sigma_h, 0.005, 2.5)
+    # Halved subgrid orographic roughness excess (+0.002*sigma_h vs +0.004*sigma_h)
+    # to stop triple-counting drag alongside Beljaars TOFD + Lott-Miller OGWD.
+    z0_oro = z0_veg if sigma_h is None else np.clip(z0_veg + 0.002 * sigma_h, 0.005, 2.5)
 
     # Wave 3.1 / 3.4 2D static fields: urban_frac [0,1], forest_frac [0,1], lake_depth [m]
+    urb_raw: np.ndarray | None = None
     if urban_mask is not None:
         urb_raw = np.clip(np.asarray(urban_mask, dtype=np.float32), 0.0, 1.0)
+    if earthenv_urban is not None:
+        urb_raw = earthenv_urban if urb_raw is None else np.maximum(urb_raw, earthenv_urban)
+    if urb_raw is not None:
         urban_frac = np.where(water, np.float32(0.0), _smooth_121(urb_raw, passes=1)).astype(np.float32)
         urban_frac = np.clip(urban_frac, 0.0, 1.0).astype(np.float32)
     else:

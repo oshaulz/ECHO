@@ -850,6 +850,7 @@ def fetch_eccc_surface_grib(
         ("SNOD",   ("SnowDepth", "SNOD"), sfc_lvls),
         ("TSOIL",  ("SoilTemp", "TSOIL"), soil_lvls),
         ("QSOIL",  ("SoilVolumetricWaterContent", "SOILW", "SoilMoisture", "VolumetricSoilMoisture", "SOILVIC"), soil_lvls),
+        ("ISOIL",  ("SoilVolumetricIceContent", "SOILI", "ISOIL", "FrozenSoilMoisture"), soil_lvls),
         ("T2M",    ("AirTemp", "TMP", "Temp"), agl2_lvls),
         ("Q2M",    ("SpecificHumidity", "SPFH"), agl2_lvls),
         ("DPT2M",  ("DewPoint", "DewPointTemp", "DPT"), agl2_lvls),
@@ -1143,6 +1144,113 @@ def fetch_gfs_surface_grib(
         return None
 
 
+# Cosby (1984) / Noah-MP USDA 12-class soil hydraulic parameters (theta_wilt, theta_fc, theta_sat),
+# matching src/physics/surface/surface_column.hpp::usda_soil_props.
+_USDA_SOIL_HYDRAULICS: dict[int, tuple[float, float, float]] = {
+    1:  (0.04, 0.16, 0.395),  # Sand
+    2:  (0.06, 0.20, 0.410),  # Loamy sand
+    3:  (0.08, 0.25, 0.435),  # Sandy loam
+    4:  (0.10, 0.36, 0.485),  # Silt loam (default)
+    5:  (0.09, 0.35, 0.480),  # Silt
+    6:  (0.10, 0.32, 0.451),  # Loam
+    7:  (0.14, 0.31, 0.420),  # Sandy clay loam
+    8:  (0.16, 0.38, 0.477),  # Silty clay loam
+    9:  (0.15, 0.36, 0.476),  # Clay loam
+    10: (0.18, 0.35, 0.426),  # Sandy clay
+    11: (0.20, 0.40, 0.492),  # Silty clay
+    12: (0.21, 0.41, 0.482),  # Clay
+}
+
+
+def condition_cold_soil_moisture(
+    q_soil: np.ndarray,
+    land_mask: np.ndarray,
+    *,
+    t_soil: np.ndarray | None = None,
+    snow_swe: np.ndarray | None = None,
+    soil_type: np.ndarray | None = None,
+    soil_avail: np.ndarray | None = None,
+    t2m: np.ndarray | None = None,
+) -> np.ndarray:
+    """Prevent GDPS liquid-only frozen soil moisture (0.02..0.09) from crushing cold-start q_soil.
+
+    In winter, ECCC GDPS SOILW reports unfrozen liquid water only (omitting frozen soil ice),
+    which drops >50% of continental land below USDA wilting point (theta_wilt) and collapses
+    both bare-soil evaporation and thermal conductivity k_soil. Over cold/snow-covered land
+    (t_soil < 277.15 K or snow_swe > 0.5 mm), smoothly floors q_soil to a soil-texture-consistent
+    physical moisture level [theta_wilt + 0.35 * f_moist * (theta_fc - theta_wilt), theta_sat]
+    while leaving warm arid desert soils (t_soil >= 277.15 K, snow_swe == 0) completely untouched.
+    """
+    q_arr = np.asarray(q_soil, dtype=np.float32)
+    is_3d = (q_arr.ndim == 3)
+    q_out = q_arr.copy()
+    q2 = q_out[0] if is_3d else q_out
+
+    lm = np.asarray(land_mask, dtype=np.float32)
+    land = lm >= 0.5
+    if not np.any(land):
+        return q_out
+
+    # Per-cell USDA (theta_wilt, theta_fc, theta_sat)
+    theta_wilt = np.full(q2.shape, 0.10, dtype=np.float32)
+    theta_fc = np.full(q2.shape, 0.36, dtype=np.float32)
+    theta_sat = np.full(q2.shape, 0.485, dtype=np.float32)
+    if soil_type is not None:
+        st_int = np.rint(np.asarray(soil_type, dtype=np.float32)).astype(np.int32)
+        for cid, (tw, tfc, tsat) in _USDA_SOIL_HYDRAULICS.items():
+            m = (st_int == cid)
+            if np.any(m):
+                theta_wilt[m] = np.float32(tw)
+                theta_fc[m] = np.float32(tfc)
+                theta_sat[m] = np.float32(tsat)
+
+    # Cold/frozen soil weighting f_freeze in [0, 1] (0 on warm snow-free land -> deserts untouched!)
+    f_cold = np.zeros(q2.shape, dtype=np.float32)
+    t_ref = None
+    if t_soil is not None:
+        ts_arr = np.asarray(t_soil, dtype=np.float32)
+        t_ref = ts_arr[0] if ts_arr.ndim == 3 else ts_arr
+    elif t2m is not None:
+        t_ref = np.asarray(t2m, dtype=np.float32)
+    if t_ref is not None:
+        # Smooth ramp from 0 at +4 C (277.15 K) to 1 at <= 0 C (273.15 K)
+        f_cold = np.clip((np.float32(277.15) - t_ref) / np.float32(4.0), np.float32(0.0), np.float32(1.0))
+
+    f_snow = np.zeros(q2.shape, dtype=np.float32)
+    if snow_swe is not None:
+        swe_arr = np.asarray(snow_swe, dtype=np.float32)
+        f_snow = np.clip((swe_arr - np.float32(0.5)) / np.float32(4.5), np.float32(0.0), np.float32(1.0))
+
+    f_freeze = np.maximum(f_cold, f_snow)
+    if not np.any(land & (f_freeze > np.float32(0.0))):
+        return q_out
+
+    # Aridity moderation so cold high-elevation arid basins are never over-moistened
+    if soil_avail is not None:
+        sa = np.asarray(soil_avail, dtype=np.float32)
+        f_moist = np.clip((sa - np.float32(0.12)) / np.float32(0.28), np.float32(0.15), np.float32(1.0))
+    elif soil_type is not None:
+        st_int = np.rint(np.asarray(soil_type, dtype=np.float32)).astype(np.int32)
+        f_moist = np.where((st_int >= 1) & (st_int <= 2), np.float32(0.15), np.float32(1.0))
+    else:
+        f_moist = np.ones(q2.shape, dtype=np.float32)
+
+    q_floor = np.minimum(theta_sat, theta_wilt + np.float32(0.35) * f_moist * (theta_fc - theta_wilt))
+
+    def _apply_layer(layer: np.ndarray) -> np.ndarray:
+        lifted = np.maximum(layer, q_floor)
+        blended = (np.float32(1.0) - f_freeze) * layer + f_freeze * lifted
+        bounded = np.clip(blended, np.float32(0.02), theta_sat)
+        return np.where(land, bounded, layer).astype(np.float32)
+
+    if is_3d:
+        for k in range(q_out.shape[0]):
+            q_out[k] = _apply_layer(q_out[k])
+    else:
+        q_out = _apply_layer(q_out)
+    return q_out
+
+
 def regrid_surface_grib_to_echo(
     grib_path: str | Path,
     dst_lat: np.ndarray,
@@ -1150,6 +1258,8 @@ def regrid_surface_grib_to_echo(
     dst_land_mask: np.ndarray,
     p_sfc: np.ndarray | None = None,
     preserve_land_mask: bool = False,
+    soil_type: np.ndarray | None = None,
+    soil_avail: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     """Regrid ECCC GDPS/RDPS surface GRIB2 fields (snow_swe, t_skin, sst, ice_frac, t_soil,
     q_soil, t2m, q2m, u10m, v10m) onto ECHO's 2D (ny, nx) grid with coastline-preserving SST/ice.
@@ -1225,6 +1335,7 @@ def regrid_surface_grib_to_echo(
     raw_ice_da = None
     raw_u10_da = None
     raw_v10_da = None
+    q_soil_ice_arr = None
     dpt2_arr = None
     rh2_arr = None
     ws10_arr = None
@@ -1279,6 +1390,10 @@ def regrid_surface_grib_to_echo(
                         arr = arr + 273.15
                     t0 = np.clip(arr, 200.0, 340.0).astype(np.float32)
                     out["t_soil"] = np.broadcast_to(t0[None, :, :], (4, ny, nx)).copy()
+            elif sname in ("soili", "isoil") or ("depthbelowland" in lvl_type and "ice" in gname and "soil" in gname):
+                arr = _regrid_2d(da)
+                if arr is not None:
+                    q_soil_ice_arr = np.clip(arr / 100.0 if float(np.nanmax(arr)) > 1.5 else arr, 0.0, 0.60).astype(np.float32)
             elif sname in ("swvl1", "soilw", "vsw", "sm") or ("depthbelowland" in lvl_type and ("soil" in vn or "water" in gname or "moist" in gname)):
                 arr = _regrid_2d(da)
                 if arr is not None:
@@ -1314,6 +1429,20 @@ def regrid_surface_grib_to_echo(
                     if "s**-2" in units or "s-2" in units or float(np.nanmax(arr)) > 9500.0:
                         arr = arr / 9.80665
                     out["h_topo"] = np.where(water, 0.0, np.clip(arr, 0.0, 6500.0)).astype(np.float32)
+
+    # Combine liquid + frozen soil water if ISOIL was present, then guard against GDPS liquid-only frozen soil collapse
+    if "q_soil" in out:
+        if q_soil_ice_arr is not None:
+            out["q_soil"] = np.clip(out["q_soil"] + q_soil_ice_arr[None, :, :], 0.02, 0.60).astype(np.float32)
+        out["q_soil"] = condition_cold_soil_moisture(
+            out["q_soil"],
+            dst_land_mask,
+            t_soil=out.get("t_soil"),
+            snow_swe=out.get("snow_swe"),
+            soil_type=soil_type,
+            soil_avail=soil_avail,
+            t2m=out.get("t2m"),
+        )
 
     # Derive q2m from 2m dewpoint or RH if specific humidity wasn't present
     p_pa = np.full((ny, nx), 101325.0, dtype=np.float64) if p_sfc is None else np.clip(p_sfc.astype(np.float64), 30000.0, 110000.0)
