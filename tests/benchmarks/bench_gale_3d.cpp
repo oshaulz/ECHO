@@ -2768,11 +2768,104 @@ bool run_gate_1f() {
                                 (wsm_f > 0.5 * wsm_0) &&
                                 (xsm_f > xsm_0 + 1000.0);
 
+        // 15e. S6-4 / S6-2 / S6-3 Regression: sub-1e-10 BF16 dust in clear tile (1,1) must NOT
+        //      saturate qcond_tile_mask_ while exact water mass conservation (wat_drift < 1e-7)
+        //      holds across both odd (xy_first=true) and even (xy_first=false) steps!
+        State st_dust(c15, mc15_3m);
+        init_bimodal(st_dust, true);
+        {
+            auto h_v    = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_dust.v);
+            auto h_qv   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_dust.qv);
+            auto h_qc   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_dust.qc);
+            auto h_nc   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_dust.nc);
+            auto h_qr   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_dust.qr);
+            auto h_nr   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_dust.nr);
+            auto h_qi   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_dust.qi);
+            auto h_ni   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_dust.ni);
+            auto h_qir  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_dust.qir);
+            auto h_bir  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_dust.bir);
+            auto h_qi2  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_dust.qi2);
+            auto h_ni2  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_dust.ni2);
+            auto h_qir2 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_dust.qir2);
+            auto h_bir2 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_dust.bir2);
+            auto h_zi1  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_dust.zi1);
+            auto h_zi2  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st_dust.zi2);
+            // Mild meridional flow + subsaturated low-level qv so odd (X->Y) & even (Y->X) steps both exercise 2D advection
+            Kokkos::deep_copy(h_v, Real(5.0));
+            for (int k = 0; k < c15.nz; ++k) {
+                const double zk = static_cast<double>(h_zs15(k, c15.ng, c15.ng));
+                if (zk < 7500.0) {
+                    for (int j = 0; j < c15.ny_tot(); ++j)
+                        for (int i = 0; i < c15.nx_tot(); ++i)
+                            h_qv(0, k, j, i) = std::max(h_qv(0, k, j, i), Real(1.0e-4));
+                }
+                for (int j = 16; j < c15.ny; ++j) {
+                    for (int i = 16; i < c15.nx; ++i) {
+                        const int gj = c15.ng + j, gi = c15.ng + i;
+                        h_qc(0, k, gj, gi)   = StorageReal(5.0e-11f);
+                        h_nc(0, k, gj, gi)   = StorageReal(1.0e3f);
+                        h_qr(0, k, gj, gi)   = StorageReal(3.0e-11f);
+                        h_nr(0, k, gj, gi)   = StorageReal(1.0e1f);
+                        h_qi(0, k, gj, gi)   = StorageReal(4.0e-11f);
+                        h_ni(0, k, gj, gi)   = StorageReal(1.0e2f);
+                        h_qir(0, k, gj, gi)  = StorageReal(2.0e-11f);
+                        h_bir(0, k, gj, gi)  = StorageReal(5.0e-14f);
+                        h_qi2(0, k, gj, gi)  = StorageReal(2.0e-11f);
+                        h_ni2(0, k, gj, gi)  = StorageReal(1.0e1f);
+                        h_qir2(0, k, gj, gi) = StorageReal(1.0e-11f);
+                        h_bir2(0, k, gj, gi) = StorageReal(2.0e-14f);
+                        h_zi1(0, k, gj, gi)  = StorageReal(1.0e-18f);
+                        h_zi2(0, k, gj, gi)  = StorageReal(1.0e-18f);
+                    }
+                }
+            }
+            Kokkos::deep_copy(st_dust.v, h_v);
+            Kokkos::deep_copy(st_dust.qv, h_qv);
+            Kokkos::deep_copy(st_dust.qc, h_qc);
+            Kokkos::deep_copy(st_dust.nc, h_nc);
+            Kokkos::deep_copy(st_dust.qr, h_qr);
+            Kokkos::deep_copy(st_dust.nr, h_nr);
+            Kokkos::deep_copy(st_dust.qi, h_qi);
+            Kokkos::deep_copy(st_dust.ni, h_ni);
+            Kokkos::deep_copy(st_dust.qir, h_qir);
+            Kokkos::deep_copy(st_dust.bir, h_bir);
+            Kokkos::deep_copy(st_dust.qi2, h_qi2);
+            Kokkos::deep_copy(st_dust.ni2, h_ni2);
+            Kokkos::deep_copy(st_dust.qir2, h_qir2);
+            Kokkos::deep_copy(st_dust.bir2, h_bir2);
+            Kokkos::deep_copy(st_dust.zi1, h_zi1);
+            Kokkos::deep_copy(st_dust.zi2, h_zi2);
+        }
+        Gale3DDycore dyc_dust(g15, ref15, mc15_3m, gs15);
+        dyc_dust.set_diag_interval(1);
+        dyc_dust.import_from_state(st_dust);
+        dyc_dust.reset_mass_baselines(st_dust);
+        dyc_dust.advance(st_dust, 1, 60.0);  // Step 0 (xy_first=true)
+        Kokkos::fence();
+        const double wat_d1 = dyc_dust.last_stats().water_rel_drift;
+        auto h_qcm_d1 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, dyc_dust.qcond_tile_mask());
+        dyc_dust.advance(st_dust, 1, 60.0);  // Step 1 (xy_first=false)
+        Kokkos::fence();
+        const double wat_d2 = dyc_dust.last_stats().water_rel_drift;
+        auto h_qcm_d2 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, dyc_dust.qcond_tile_mask());
+        dyc_dust.advance(st_dust, 2, 60.0);  // Steps 2 & 3 (both parities)
+        Kokkos::fence();
+        const double wat_d4 = dyc_dust.last_stats().water_rel_drift;
+        const double dry_d4 = dyc_dust.last_stats().dry_mass_rel_drift;
+        auto h_qcm_d4 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, dyc_dust.qcond_tile_mask());
+        const bool ok_15e_dust = dyc_dust.qcond_mask_valid() &&
+                                 (h_qcm_d1(1, 1) == 0ULL) &&
+                                 (h_qcm_d2(1, 1) == 0ULL) &&
+                                 (h_qcm_d4(1, 1) == 0ULL) &&
+                                 ((h_qcm_d4(0, 0) & 6ULL) == 6ULL) &&
+                                 (wat_d1 < 1.0e-7) && (wat_d2 < 1.0e-7) && (wat_d4 < 1.0e-7) &&
+                                 (dry_d4 < 1.0e-12);
+
         ok_part15 = off_zero_vram && (off_diff15 == 0.0) && off_bit2_zero &&
                     st_on.has_p3_2cat() && dyc_on.qcond_mask_valid() &&
                     tile00_bit2 && tile11_clr &&
                     hail_sed_ok && hail_adv_ok && cirrus_ok &&
-                    ok_15c_3m && ok_15d_smk &&
+                    ok_15c_3m && ok_15d_smk && ok_15e_dust &&
                     (dd15 < 1.0e-12);
         std::cout << std::fixed << std::setprecision(1)
                   << "  Part 15 Phase-C1b 2-Cat P3 Gale3D (240s): z_ci1=" << z1_f << "m, z_hail2=" << z2_0 << "->" << z2_f
@@ -2780,7 +2873,9 @@ bool run_gate_1f() {
                   << "mm, mask(00/11)=" << h_qcm_on(0, 0) << "/" << h_qcm_on(1, 1)
                   << ", 3m_dx=" << std::setprecision(0) << (xz1_f - xz1_0)
                   << "m, smk_clr_dx=" << (xsm_f - xsm_0) << "m"
-                  << ", off_diff=" << std::scientific << std::setprecision(1) << off_diff15
+                  << ", dust15e(m11=" << h_qcm_d4(1, 1) << ",wd=" << std::scientific << std::setprecision(1)
+                  << std::max({wat_d1, wat_d2, wat_d4}) << ")"
+                  << ", off_diff=" << off_diff15
                   << ", dry_drift=" << dd15 << "\n";
     }
 

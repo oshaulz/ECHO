@@ -22,7 +22,7 @@ davies_width = 10
 davies_tau = 180.0
 enable_spectral_nudging = true
 spectral_nudge_wavelength_m = 2_000_000.0
-spectral_nudge_tau = 3600.0
+spectral_nudge_tau = 10800.0
 
 [gale]
 alpha_si = 0.55
@@ -46,7 +46,7 @@ enable_turbulence = true
 enable_pbl_tke = true
 enable_surface = true
 enable_radiation = true
-rad_dt = 300.0
+rad_dt = 600.0
 enable_microphysics = true
 enable_p3_ice = true
 
