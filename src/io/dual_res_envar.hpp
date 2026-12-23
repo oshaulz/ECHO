@@ -1,0 +1,1975 @@
+#pragma once
+
+// ============================================================================
+// Wave 5.2 — Dual-Resolution Flow-Dependent Hybrid B_ens on a Single 80 GB H100
+//
+// Header-only pure C++20 / Kokkos GPU operator:
+//   - Stores & localizes ensemble perturbations on a coarse nested grid
+//     (stride S = 5 or 6, e.g. 10-12 km = 640x512x60 or 534x427x60, M = 24
+//     members in StorageReal/BF16 -> < 3.7 GiB total VRAM for 5 control vars
+//     T/theta, qv, u, v (3D) + Psfc (2D), leaving full headroom alongside a
+//     ~73 GiB 2 km Continental NA deterministic state on a single 80 GB H100!).
+//   - Exact zero-atomic gather-by-coarse-cell bilinear prolongation P and its
+//     EXACT discrete adjoint restriction P^T (<P x_c, y_f> == <x_c, P^T y_f>
+//     to < 1e-12), with optional coastline & topographic elevation-barrier awareness.
+//   - Coarse-grid Schur Gaspari-Cohn-matched recursive filter L_c^{1/2} and
+//     exact adjoint L_c^{1/2 T} (zero per-thread stack spill; precomputed
+//     symmetric Thomas factors; 25x-36x fewer cells than 2 km).
+//   - Full Dual-Res control transform:
+//       U_e_dual(v_ens) = P( sum_{m=0}^{M-1} x'_m o (L_c^{1/2} v_m) )
+//     where x'_m = infl * (x_m - mean(x)) / sqrt(M - 1), plus exact adjoint
+//     U_e_dual^T(g_f) and ultra-low-VRAM member-streamed B_ens_dual = U_e_dual U_e_dual^T
+//     that plugs directly into ECHO's Gratton-Tshimanga RPCG solver with ZERO
+//     changes to the RPCG math!
+//   - CoarseEnsembleStepper & GEPS NetCDF loader helper for in-process coarse
+//     flow-dependent perturbation generation/advection or external GEPS ingest.
+// ============================================================================
+
+#include "core/grid.hpp"
+#include "core/reference_state.hpp"
+#include "core/state.hpp"
+#include "core/types.hpp"
+
+#include <Kokkos_Core.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+#include <netcdf.h>
+#endif
+
+namespace echo::da {
+
+// 3D control variable slot indices for DualResFieldSet / DualResEnVarOp
+// (5th control variable is 2D surface pressure Psfc / surface Exner pi_sfc).
+enum DualResVar3D : int {
+    kVarT      = 0,  // Temperature T [K] or potential temperature theta_p [K]
+    kVarQv     = 1,  // Water vapor mixing ratio qv [kg kg^-1]
+    kVarU      = 2,  // Zonal wind u [m s^-1]
+    kVarV      = 3,  // Meridional wind v [m s^-1]
+    kNumVars3D = 4
+};
+
+namespace detail {
+
+using DualResPolicy2D = Kokkos::MDRangePolicy<
+    ExecSpace,
+    Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>;
+
+inline DualResPolicy2D make_dualres_policy_2d(int n0, int n1) {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
+    const int t0 = (n0 < 4) ? ((n0 > 0) ? n0 : 1) : 4;
+    const int t1 = (n1 < 32) ? ((n1 > 0) ? n1 : 1) : 32;
+    return DualResPolicy2D({0, 0}, {n0, n1}, {t0, t1});
+#else
+    return DualResPolicy2D({0, 0}, {n0, n1});
+#endif
+}
+
+inline Policy3DRight make_dualres_policy_3d(int n0, int n1, int n2) {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
+    const int t1 = (n1 < 4) ? ((n1 > 0) ? n1 : 1) : 4;
+    const int t2 = (n2 < 32) ? ((n2 > 0) ? n2 : 1) : 32;
+    return Policy3DRight({0, 0, 0}, {n0, n1, n2}, {1, t1, t2});
+#else
+    return Policy3DRight({0, 0, 0}, {n0, n1, n2});
+#endif
+}
+
+// Deterministic SplitMix64 hash -> uniform (0, 1) & Box-Muller N(0, 1) on device
+ECHO_INLINE uint64_t splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+ECHO_INLINE double hash_randn(uint64_t seed, int m, int k, int j, int i, int salt) {
+    const uint64_t h0 = splitmix64(
+        seed ^ (static_cast<uint64_t>(m + 1) * 0x9e3779b97f4a7c15ULL) ^
+        (static_cast<uint64_t>(k + 17) * 0xbf58476d1ce4e5b9ULL) ^
+        (static_cast<uint64_t>(j + 31) * 0x94d049bb133111ebULL) ^
+        (static_cast<uint64_t>(i + 53) * 0x2545f4914f6cdd1dULL) ^
+        (static_cast<uint64_t>(salt + 97) * 0x517cc1b727220a95ULL));
+    const uint64_t h1 = splitmix64(h0 ^ 0xd1b54a32d192ed03ULL);
+    const double u1 = Kokkos::max(1.0e-12, static_cast<double>((h0 >> 11) + 1ULL) * (1.0 / 9007199254740993.0));
+    const double u2 = static_cast<double>(h1 >> 11) * (1.0 / 9007199254740992.0);
+    return Kokkos::sqrt(-2.0 * Kokkos::log(u1)) * Kokkos::cos(2.0 * phys::pi_num * u2);
+}
+
+// 1D fine-to-coarse bilinear index & weight mapping (monotone in idx_f!)
+ECHO_INLINE void fine_to_coarse_1d(int idx_f, int n_f, int n_c,
+                                   int& c0, int& c1, double& w) {
+    if (n_c <= 1 || n_f <= 0) {
+        c0 = 0;
+        c1 = 0;
+        w  = 0.0;
+        return;
+    }
+    double pos = (static_cast<double>(idx_f) + 0.5) *
+                 (static_cast<double>(n_c) / static_cast<double>(n_f)) - 0.5;
+    pos = Kokkos::max(0.0, Kokkos::min(static_cast<double>(n_c - 1), pos));
+    int i0 = static_cast<int>(Kokkos::floor(pos));
+    if (i0 >= n_c - 1) i0 = n_c - 2;
+    if (i0 < 0) i0 = 0;
+    c0 = i0;
+    c1 = i0 + 1;
+    w  = Kokkos::max(0.0, Kokkos::min(1.0, pos - static_cast<double>(i0)));
+}
+
+struct ProlongStencil {
+    int jc[4];
+    int ic[4];
+    double w[4];
+};
+
+// Device-inline 2D bilinear sampler for 4D View(comp_or_m, k, j, i)
+template <typename View4DT>
+ECHO_INLINE double sample_bilin_4d(const View4DT& f, int idx0, int k,
+                                   int j0, int j1, int i0, int i1,
+                                   double wy, double wx) {
+    const double v00 = static_cast<double>(f(idx0, k, j0, i0));
+    const double v01 = static_cast<double>(f(idx0, k, j0, i1));
+    const double v10 = static_cast<double>(f(idx0, k, j1, i0));
+    const double v11 = static_cast<double>(f(idx0, k, j1, i1));
+    return (1.0 - wy) * ((1.0 - wx) * v00 + wx * v01) +
+           wy * ((1.0 - wx) * v10 + wx * v11);
+}
+
+// Shared device-inline prolongation stencil used by BOTH P and exact adjoint P^T!
+template <typename MaskView, typename TopoView>
+ECHO_INLINE ProlongStencil eval_prolong_stencil(
+    int jf, int if_, int ny_f, int nx_f, int ny_c, int nx_c,
+    bool use_coast, bool use_terrain, double inv_dh2,
+    const MaskView& lm_f, const MaskView& lm_c,
+    const TopoView& ht_f, const TopoView& ht_c) {
+
+    int j0 = 0, j1 = 0, i0 = 0, i1 = 0;
+    double wy = 0.0, wx = 0.0;
+    fine_to_coarse_1d(jf, ny_f, ny_c, j0, j1, wy);
+    fine_to_coarse_1d(if_, nx_f, nx_c, i0, i1, wx);
+
+    ProlongStencil st;
+    st.jc[0] = j0; st.ic[0] = i0; st.w[0] = (1.0 - wy) * (1.0 - wx);
+    st.jc[1] = j0; st.ic[1] = i1; st.w[1] = (1.0 - wy) * wx;
+    st.jc[2] = j1; st.ic[2] = i0; st.w[2] = wy * (1.0 - wx);
+    st.jc[3] = j1; st.ic[3] = i1; st.w[3] = wy * wx;
+
+    if (use_coast || use_terrain) {
+        const bool lf  = use_coast ? (static_cast<double>(lm_f(jf, if_)) > 0.5) : false;
+        const double hf = use_terrain ? static_cast<double>(ht_f(jf, if_)) : 0.0;
+        double wm[4] = {0.0, 0.0, 0.0, 0.0};
+        double wsum  = 0.0;
+        for (int c = 0; c < 4; ++c) {
+            double mod = 1.0;
+            if (use_coast) {
+                const bool lc = (static_cast<double>(lm_c(st.jc[c], st.ic[c])) > 0.5);
+                if (lc != lf) mod = 0.0;
+            }
+            if (use_terrain && mod > 0.0) {
+                const double dh = hf - static_cast<double>(ht_c(st.jc[c], st.ic[c]));
+                mod *= Kokkos::exp(-dh * dh * inv_dh2);
+            }
+            wm[c] = st.w[c] * mod;
+            wsum += wm[c];
+        }
+        if (wsum > 1.0e-12) {
+            const double inv_sum = 1.0 / wsum;
+            for (int c = 0; c < 4; ++c) st.w[c] = wm[c] * inv_sum;
+        } else if (use_coast) {
+            // Strict coastal isolation: when all 4 coarse corners have the opposite
+            // land/water mask (e.g., fine 2 km island or narrow inland lake), emit
+            // exact 0.0 weights so coarse increments NEVER leak across the coastline!
+            for (int c = 0; c < 4; ++c) st.w[c] = 0.0;
+        }
+    }
+    return st;
+}
+
+// Exact 1D discrete impulse variance normalization for P symmetric Thomas passes
+inline double compute_1d_filter_norm(const std::vector<double>& w_edge, int n_passes) {
+    const int n = static_cast<int>(w_edge.size()) + 1;
+    if (n <= 1 || n_passes <= 0) return 1.0;
+    std::vector<double> vec(static_cast<size_t>(n), 0.0);
+    std::vector<double> cp(static_cast<size_t>(n), 0.0);
+    const int mid = n / 2;
+    vec[static_cast<size_t>(mid)] = 1.0;
+    for (int p = 0; p < 2 * n_passes; ++p) {
+        const double w0 = w_edge[0];
+        const double a0 = 1.0 + w0;
+        cp[0] = -w0 / a0;
+        vec[0] /= a0;
+        for (int i = 1; i < n; ++i) {
+            const double wl = w_edge[static_cast<size_t>(i - 1)];
+            const double wr = (i < n - 1) ? w_edge[static_cast<size_t>(i)] : 0.0;
+            const double inv_d = 1.0 / (1.0 + wl + wr + wl * cp[static_cast<size_t>(i - 1)]);
+            cp[static_cast<size_t>(i)] = -wr * inv_d;
+            vec[static_cast<size_t>(i)] = (vec[static_cast<size_t>(i)] + wl * vec[static_cast<size_t>(i - 1)]) * inv_d;
+        }
+        for (int i = n - 2; i >= 0; --i) {
+            vec[static_cast<size_t>(i)] -= cp[static_cast<size_t>(i)] * vec[static_cast<size_t>(i + 1)];
+        }
+    }
+    return 1.0 / std::sqrt(std::max(1.0e-12, vec[static_cast<size_t>(mid)]));
+}
+
+// Precompute 1D Thomas factors for a symmetric tridiagonal graph Laplacian (I + L_w)
+inline void precompute_thomas_1d(const std::vector<double>& w_edge,
+                                 View1D<double>& d_w,
+                                 View1D<double>& d_cp,
+                                 View1D<double>& d_id) {
+    const int n = static_cast<int>(w_edge.size()) + 1;
+    d_w  = View1D<double>("dualres.tw1d", std::max(1, n - 1));
+    d_cp = View1D<double>("dualres.cp1d", std::max(1, n));
+    d_id = View1D<double>("dualres.id1d", std::max(1, n));
+    auto hw  = Kokkos::create_mirror_view(d_w);
+    auto hcp = Kokkos::create_mirror_view(d_cp);
+    auto hid = Kokkos::create_mirror_view(d_id);
+    if (n <= 1) {
+        hw(0) = 0.0; hcp(0) = 0.0; hid(0) = 1.0;
+    } else {
+        for (int i = 0; i < n - 1; ++i) hw(i) = w_edge[static_cast<size_t>(i)];
+        const double w0 = w_edge[0];
+        hid(0) = 1.0 / (1.0 + w0);
+        hcp(0) = -w0 * hid(0);
+        for (int i = 1; i < n; ++i) {
+            const double wl = w_edge[static_cast<size_t>(i - 1)];
+            const double wr = (i < n - 1) ? w_edge[static_cast<size_t>(i)] : 0.0;
+            hid(i) = 1.0 / (1.0 + wl + wr + wl * hcp(i - 1));
+            hcp(i) = -wr * hid(i);
+        }
+    }
+    Kokkos::deep_copy(d_w, hw);
+    Kokkos::deep_copy(d_cp, hcp);
+    Kokkos::deep_copy(d_id, hid);
+}
+
+}  // namespace detail
+
+// ============================================================================
+// Gaspari-Cohn (1999) 5th-order piecewise rational localization helper
+//   Compact support on [0, 2*c]; matches Gaussian exp(-r^2 / (2 L^2)) at small r
+//   when L = sqrt(0.3) * c  <=>  c = L / sqrt(0.3) ~= 1.82574 * L.
+// ============================================================================
+ECHO_INLINE double gaspari_cohn_5th(double dist, double half_width_c) {
+    if (half_width_c <= 0.0) return (dist == 0.0) ? 1.0 : 0.0;
+    const double z = Kokkos::abs(dist) / half_width_c;
+    if (z >= 2.0) return 0.0;
+    const double z2 = z * z;
+    const double z3 = z2 * z;
+    const double z4 = z2 * z2;
+    const double z5 = z4 * z;
+    if (z <= 1.0) {
+        return 1.0 - (5.0 / 3.0) * z2 + (5.0 / 8.0) * z3 + 0.5 * z4 - 0.25 * z5;
+    }
+    return 4.0 - 5.0 * z + (5.0 / 3.0) * z2 + (5.0 / 8.0) * z3 - 0.5 * z4 +
+           (1.0 / 12.0) * z5 - (2.0 / 3.0) / z;
+}
+
+ECHO_INLINE double gc_cutoff_to_length_scale(double cutoff_2c) {
+    // cutoff_2c = 2 * c; equivalent Gaussian length scale L = sqrt(0.3) * c
+    return 0.5 * cutoff_2c * 0.5477225575051661;
+}
+
+ECHO_INLINE double length_scale_to_gc_cutoff(double length_scale_L) {
+    return 2.0 * length_scale_L / 0.5477225575051661;
+}
+
+// ============================================================================
+// Exact VRAM Budget Calculator for Dual-Resolution Coarse Ensemble
+//   Accounts byte-for-byte for:
+//     1) 4 x 3D coarse perturbations (T/theta, qv, u, v) in BF16 (2 B) or FP32 (4 B)
+//     2) 1 x 2D coarse Psfc perturbation in BF16 (2 B) or FP32 (4 B)
+//     3) 1-member streaming FP64 localization scratch slab alpha_1m (nz, ny_c, nx_c)
+//     4) Precomputed coarse Thomas tables, 2D coastal/terrain weights & prolongation ranges
+// ============================================================================
+struct DualResVramBudget {
+    uint64_t pert_3d_bytes     = 0;
+    uint64_t pert_psfc_bytes   = 0;
+    uint64_t loc_scratch_bytes = 0;
+    uint64_t aux_tables_bytes  = 0;
+    uint64_t total_bytes       = 0;
+
+    double pert_gib() const {
+        return static_cast<double>(pert_3d_bytes + pert_psfc_bytes) / (1024.0 * 1024.0 * 1024.0);
+    }
+    double total_gib() const {
+        return static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0);
+    }
+};
+
+inline DualResVramBudget compute_vram_budget_breakdown(
+    int nx_c, int ny_c, int nz, int n_ens, bool bf16) {
+
+    DualResVramBudget b{};
+    if (nx_c <= 0 || ny_c <= 0 || nz <= 0 || n_ens <= 0) return b;
+
+    const uint64_t elem_bytes = bf16 ? 2ULL : 4ULL;
+    const uint64_t n2 = static_cast<uint64_t>(ny_c) * static_cast<uint64_t>(nx_c);
+    const uint64_t n3 = n2 * static_cast<uint64_t>(nz);
+    const uint64_t m  = static_cast<uint64_t>(n_ens);
+
+    // 4 x 3D fields (T/theta, qv, u, v) + 1 x 2D field (Psfc)
+    b.pert_3d_bytes   = static_cast<uint64_t>(kNumVars3D) * m * n3 * elem_bytes;
+    b.pert_psfc_bytes = m * n2 * elem_bytes;
+
+    // Single-member streaming FP64 localization slab alpha_1m(nz, ny_c, nx_c)
+    b.loc_scratch_bytes = n3 * sizeof(double);
+
+    // Precomputed 2D horizontal Thomas factors (cx, cy, cp_x, id_x, cp_y, id_y) +
+    // 1D vertical Thomas factors (wz, cp_z, id_z) + 2D coarse mask/topo + range tables
+    const uint64_t thomas_2d  = 6ULL * n2 * sizeof(double);
+    const uint64_t thomas_1dz = 3ULL * static_cast<uint64_t>(nz) * sizeof(double);
+    const uint64_t mask_topo  = 2ULL * n2 * sizeof(Real);
+    const uint64_t rng_tables = 2ULL * (static_cast<uint64_t>(nx_c) + static_cast<uint64_t>(ny_c)) * sizeof(int);
+    b.aux_tables_bytes = thomas_2d + thomas_1dz + mask_topo + rng_tables;
+
+    b.total_bytes = b.pert_3d_bytes + b.pert_psfc_bytes + b.loc_scratch_bytes + b.aux_tables_bytes;
+    return b;
+}
+
+inline uint64_t compute_vram_budget_bytes(
+    int nx_c, int ny_c, int nz, int n_ens, bool bf16) {
+    return compute_vram_budget_breakdown(nx_c, ny_c, nz, n_ens, bf16).total_bytes;
+}
+
+// ============================================================================
+// Configuration & Container Structs
+// ============================================================================
+struct DualResConfig {
+    int nx_f = 0;                 // Fine interior x-cells
+    int ny_f = 0;                 // Fine interior y-cells
+    int nz   = 0;                 // Vertical levels (shared coarse & fine)
+    int nx_c = 0;                 // Coarse x-cells (if <= 0, ceil(nx_f / stride_x))
+    int ny_c = 0;                 // Coarse y-cells (if <= 0, ceil(ny_f / stride_y))
+    int stride_x = 5;             // Default 5x coarsening (2 km -> 10 km)
+    int stride_y = 5;
+
+    double dx_f = 2000.0;         // Fine horizontal spacing x [m]
+    double dy_f = 2000.0;         // Fine horizontal spacing y [m]
+
+    // Gaspari-Cohn-matched Schur localization scales on the coarse grid
+    double horiz_loc_m   = 120000.0; // Gaussian-equivalent horizontal scale L_h [m]
+    double vert_loc_m    = 3000.0;   // Vertical localization scale L_z [m]
+    int    filter_passes = 2;        // Symmetric Thomas passes in L_c^{1/2} (L_c has 2*passes)
+    double infl_factor   = 1.0;      // Multiplicative ensemble perturbation inflation
+
+    // Optional terrain & coastline awareness for P/P^T and horizontal L_c^{1/2}
+    bool   enable_coastal_mask    = false;
+    bool   enable_terrain_weights = false;
+    double elev_barrier_m         = 500.0;
+};
+
+// Packed 5-variable physical increment / gradient field set:
+//   f3d:  (4, nz, ny, nx) -> [0=T/theta, 1=qv, 2=u, 3=v]
+//   psfc: (ny, nx)        -> surface pressure Psfc [Pa] or surface Exner pi_sfc
+struct DualResFieldSet {
+    View4D<double> f3d;
+    View2D<double> psfc;
+
+    DualResFieldSet() = default;
+    DualResFieldSet(const char* tag, int nz, int ny, int nx)
+        : f3d(std::string(tag) + ".f3d", kNumVars3D, nz, ny, nx),
+          psfc(std::string(tag) + ".psfc", ny, nx) {
+        zero();
+    }
+
+    void zero() {
+        if (f3d.size() > 0) Kokkos::deep_copy(f3d, 0.0);
+        if (psfc.size() > 0) Kokkos::deep_copy(psfc, 0.0);
+    }
+
+    int nz() const { return f3d.extent_int(1); }
+    int ny() const { return f3d.extent_int(2); }
+    int nx() const { return f3d.extent_int(3); }
+};
+
+inline double dot_field_set(const DualResFieldSet& a, const DualResFieldSet& b) {
+    const int nz = a.nz(), ny = a.ny(), nx = a.nx();
+    auto af = a.f3d; auto bf = b.f3d;
+    auto ap = a.psfc; auto bp = b.psfc;
+    double s3 = 0.0, s2 = 0.0;
+    Kokkos::parallel_reduce(
+        "dualres.dot_f3d",
+        make_policy_4d({0, 0, 0, 0}, {kNumVars3D, nz, ny, nx}),
+        KOKKOS_LAMBDA(int c, int k, int j, int i, double& acc) {
+            acc += af(c, k, j, i) * bf(c, k, j, i);
+        },
+        s3);
+    Kokkos::parallel_reduce(
+        "dualres.dot_psfc",
+        detail::make_dualres_policy_2d(ny, nx),
+        KOKKOS_LAMBDA(int j, int i, double& acc) {
+            acc += ap(j, i) * bp(j, i);
+        },
+        s2);
+    return s3 + s2;
+}
+
+// Coarse-grid ensemble control vector v_ens(n_ens, nz, ny_c, nx_c)
+struct DualResEnsCtrl {
+    View4D<double> v;
+
+    DualResEnsCtrl() = default;
+    DualResEnsCtrl(const char* tag, int n_ens, int nz, int ny_c, int nx_c)
+        : v(std::string(tag) + ".v", n_ens, nz, ny_c, nx_c) {
+        zero();
+    }
+
+    void zero() {
+        if (v.size() > 0) Kokkos::deep_copy(v, 0.0);
+    }
+
+    int n_ens() const { return v.extent_int(0); }
+    int nz()    const { return v.extent_int(1); }
+    int ny_c()  const { return v.extent_int(2); }
+    int nx_c()  const { return v.extent_int(3); }
+};
+
+inline double dot_ens_ctrl(const DualResEnsCtrl& a, const DualResEnsCtrl& b) {
+    auto av = a.v; auto bv = b.v;
+    double s = 0.0;
+    Kokkos::parallel_reduce(
+        "dualres.dot_ctrl",
+        make_policy_4d({0, 0, 0, 0}, {a.n_ens(), a.nz(), a.ny_c(), a.nx_c()}),
+        KOKKOS_LAMBDA(int m, int k, int j, int i, double& acc) {
+            acc += av(m, k, j, i) * bv(m, k, j, i);
+        },
+        s);
+    return s;
+}
+
+// Raw coarse-grid ensemble member container (input to build_perturbations or stepper)
+struct CoarseEnsembleMembers {
+    View4D<Real> T;     // (n_ens, nz, ny_c, nx_c)
+    View4D<Real> qv;    // (n_ens, nz, ny_c, nx_c)
+    View4D<Real> u;     // (n_ens, nz, ny_c, nx_c)
+    View4D<Real> v;     // (n_ens, nz, ny_c, nx_c)
+    View3D<Real> psfc;  // (n_ens, ny_c, nx_c)
+
+    CoarseEnsembleMembers() = default;
+    CoarseEnsembleMembers(const char* tag, int n_ens, int nz, int ny_c, int nx_c)
+        : T(std::string(tag) + ".T", n_ens, nz, ny_c, nx_c),
+          qv(std::string(tag) + ".qv", n_ens, nz, ny_c, nx_c),
+          u(std::string(tag) + ".u", n_ens, nz, ny_c, nx_c),
+          v(std::string(tag) + ".v", n_ens, nz, ny_c, nx_c),
+          psfc(std::string(tag) + ".psfc", n_ens, ny_c, nx_c) {}
+
+    int n_ens() const { return T.extent_int(0); }
+    int nz()    const { return T.extent_int(1); }
+    int ny_c()  const { return T.extent_int(2); }
+    int nx_c()  const { return T.extent_int(3); }
+};
+
+// ============================================================================
+// DualResEnVarOp: GPU-Native Dual-Resolution Hybrid Ensemble Covariance Operator
+// ============================================================================
+class DualResEnVarOp {
+public:
+    DualResEnVarOp() = default;
+
+    // Initialize geometry, prolongation/restriction support tables, and coarse L_c^{1/2}
+    // z_levels_m: (nz) physical level heights [m] (monotonic increasing).
+    // Optional land_mask_f / h_topo_f (ny_f, nx_f) and land_mask_c / h_topo_c (ny_c, nx_c).
+    void initialize(const DualResConfig& cfg,
+                    const View1D<double>& z_levels_m,
+                    const View2D<Real>& land_mask_f = View2D<Real>{},
+                    const View2D<Real>& h_topo_f    = View2D<Real>{},
+                    const View2D<Real>& land_mask_c = View2D<Real>{},
+                    const View2D<Real>& h_topo_c    = View2D<Real>{}) {
+        cfg_ = cfg;
+        nx_f_ = std::max(1, cfg.nx_f);
+        ny_f_ = std::max(1, cfg.ny_f);
+        nz_   = std::max(1, cfg.nz);
+        const int sx = std::max(1, cfg.stride_x);
+        const int sy = std::max(1, cfg.stride_y);
+        nx_c_ = (cfg.nx_c > 0) ? cfg.nx_c : std::max(1, (nx_f_ + sx - 1) / sx);
+        ny_c_ = (cfg.ny_c > 0) ? cfg.ny_c : std::max(1, (ny_f_ + sy - 1) / sy);
+        dx_c_ = (static_cast<double>(nx_f_) * cfg.dx_f) / static_cast<double>(nx_c_);
+        dy_c_ = (static_cast<double>(ny_f_) * cfg.dy_f) / static_cast<double>(ny_c_);
+        n_passes_ = std::max(1, cfg.filter_passes);
+        inv_dh2_  = 1.0 / std::max(1.0, cfg.elev_barrier_m * cfg.elev_barrier_m);
+
+        // 1. Precompute exact 1D fine-index support intervals for atomic-free P^T gather
+        fine_i_beg_ = View1D<int>("dualres.fi_beg", nx_c_);
+        fine_i_end_ = View1D<int>("dualres.fi_end", nx_c_);
+        fine_j_beg_ = View1D<int>("dualres.fj_beg", ny_c_);
+        fine_j_end_ = View1D<int>("dualres.fj_end", ny_c_);
+        build_support_ranges_1d_(nx_f_, nx_c_, fine_i_beg_, fine_i_end_);
+        build_support_ranges_1d_(ny_f_, ny_c_, fine_j_beg_, fine_j_end_);
+
+        // 2. Optional coastal mask & terrain height views (fine & coarse)
+        const bool has_lm_f = (land_mask_f.size() > 0 &&
+                               land_mask_f.extent_int(0) == ny_f_ &&
+                               land_mask_f.extent_int(1) == nx_f_);
+        const bool has_ht_f = (h_topo_f.size() > 0 &&
+                               h_topo_f.extent_int(0) == ny_f_ &&
+                               h_topo_f.extent_int(1) == nx_f_);
+        use_coast_   = cfg.enable_coastal_mask && has_lm_f;
+        use_terrain_ = cfg.enable_terrain_weights && has_ht_f;
+
+        if (use_coast_) {
+            land_mask_f_ = land_mask_f;
+            if (land_mask_c.size() > 0 &&
+                land_mask_c.extent_int(0) == ny_c_ &&
+                land_mask_c.extent_int(1) == nx_c_) {
+                land_mask_c_ = land_mask_c;
+            } else {
+                land_mask_c_ = View2D<Real>("dualres.lm_c", ny_c_, nx_c_);
+                coarsen_2d_avg_(land_mask_f_, land_mask_c_, /*threshold_mask=*/true);
+            }
+        } else {
+            land_mask_f_ = View2D<Real>("dualres.lm_f_dummy", 1, 1);
+            land_mask_c_ = View2D<Real>("dualres.lm_c_dummy", 1, 1);
+        }
+
+        if (use_terrain_) {
+            h_topo_f_ = h_topo_f;
+            if (h_topo_c.size() > 0 &&
+                h_topo_c.extent_int(0) == ny_c_ &&
+                h_topo_c.extent_int(1) == nx_c_) {
+                h_topo_c_ = h_topo_c;
+            } else {
+                h_topo_c_ = View2D<Real>("dualres.ht_c", ny_c_, nx_c_);
+                coarsen_2d_avg_(h_topo_f_, h_topo_c_, /*threshold_mask=*/false);
+            }
+        } else {
+            h_topo_f_ = View2D<Real>("dualres.ht_f_dummy", 1, 1);
+            h_topo_c_ = View2D<Real>("dualres.ht_c_dummy", 1, 1);
+        }
+
+        // 3. Precompute coarse-grid Gaspari-Cohn-matched recursive filter L_c^{1/2}
+        build_coarse_localization_(z_levels_m);
+
+        // 4. Allocate single-member streaming FP64 localization scratch slab
+        alpha_1m_ = View3D<double>("dualres.alpha_1m", nz_, ny_c_, nx_c_);
+        initialized_ = true;
+    }
+
+    // Build centered, inflated coarse ensemble perturbations stored in StorageReal (BF16/FP32)
+    //   x'_m = infl_factor * (x_m - mean(x)) / sqrt(M - 1)
+    void build_perturbations(const CoarseEnsembleMembers& members) {
+        const int ne = members.n_ens();
+        n_ens_ = ne;
+        if (ne < 2 || !initialized_) return;
+
+        xp_3d_   = View4D<StorageReal>("dualres.xp_3d", ne * kNumVars3D, nz_, ny_c_, nx_c_);
+        xp_psfc_ = View3D<StorageReal>("dualres.xp_psfc", ne, ny_c_, nx_c_);
+        pert_scale_ = 1.0;
+
+        const double inv_ne = 1.0 / static_cast<double>(ne);
+        const double norm_p = std::max(0.0, cfg_.infl_factor) /
+                              std::sqrt(static_cast<double>(ne - 1));
+        const int nz = nz_, nyc = ny_c_, nxc = nx_c_;
+
+        auto mT  = members.T;
+        auto mQv = members.qv;
+        auto mU  = members.u;
+        auto mV  = members.v;
+        auto mPs = members.psfc;
+        auto xp3 = xp_3d_;
+        auto xpp = xp_psfc_;
+
+        Kokkos::parallel_for(
+            "dualres.build_xp_3d",
+            detail::make_dualres_policy_3d(nz, nyc, nxc),
+            KOKKOS_LAMBDA(int k, int jc, int ic) {
+                double sT = 0.0, sQ = 0.0, sU = 0.0, sV = 0.0;
+                for (int m = 0; m < ne; ++m) {
+                    sT += static_cast<double>(mT(m, k, jc, ic));
+                    sQ += static_cast<double>(mQv(m, k, jc, ic));
+                    sU += static_cast<double>(mU(m, k, jc, ic));
+                    sV += static_cast<double>(mV(m, k, jc, ic));
+                }
+                const double muT = sT * inv_ne;
+                const double muQ = sQ * inv_ne;
+                const double muU = sU * inv_ne;
+                const double muV = sV * inv_ne;
+                for (int m = 0; m < ne; ++m) {
+                    const int b = m * kNumVars3D;
+                    xp3(b + kVarT,  k, jc, ic) = StorageReal(static_cast<float>((static_cast<double>(mT(m, k, jc, ic))  - muT) * norm_p));
+                    xp3(b + kVarQv, k, jc, ic) = StorageReal(static_cast<float>((static_cast<double>(mQv(m, k, jc, ic)) - muQ) * norm_p));
+                    xp3(b + kVarU,  k, jc, ic) = StorageReal(static_cast<float>((static_cast<double>(mU(m, k, jc, ic))  - muU) * norm_p));
+                    xp3(b + kVarV,  k, jc, ic) = StorageReal(static_cast<float>((static_cast<double>(mV(m, k, jc, ic))  - muV) * norm_p));
+                }
+            });
+
+        Kokkos::parallel_for(
+            "dualres.build_xp_psfc",
+            detail::make_dualres_policy_2d(nyc, nxc),
+            KOKKOS_LAMBDA(int jc, int ic) {
+                double sP = 0.0;
+                for (int m = 0; m < ne; ++m) {
+                    sP += static_cast<double>(mPs(m, jc, ic));
+                }
+                const double muP = sP * inv_ne;
+                for (int m = 0; m < ne; ++m) {
+                    xpp(m, jc, ic) = StorageReal(static_cast<float>((static_cast<double>(mPs(m, jc, ic)) - muP) * norm_p));
+                }
+            });
+    }
+
+    // Zero-copy bind to pre-centered StorageReal perturbations (e.g., from CoarseEnsembleStepper)
+    // Avoids allocating a duplicate 3.53 GiB BF16 buffer on 80 GB H100!
+    // If apply_norm_and_infl is true, applies infl_factor / sqrt(n_ens - 1) on the fly in FP64.
+    void bind_coarse_perturbations(const View4D<StorageReal>& pert_3d,
+                                   const View3D<StorageReal>& pert_psfc,
+                                   int n_ens,
+                                   bool apply_norm_and_infl = true) {
+        if (!initialized_ || n_ens < 2) return;
+        if (pert_3d.extent_int(0) != n_ens * kNumVars3D ||
+            pert_3d.extent_int(1) != nz_ ||
+            pert_3d.extent_int(2) != ny_c_ ||
+            pert_3d.extent_int(3) != nx_c_ ||
+            pert_psfc.extent_int(0) != n_ens ||
+            pert_psfc.extent_int(1) != ny_c_ ||
+            pert_psfc.extent_int(2) != nx_c_) {
+            return;
+        }
+        n_ens_      = n_ens;
+        xp_3d_      = pert_3d;
+        xp_psfc_    = pert_psfc;
+        pert_scale_ = apply_norm_and_infl
+            ? (std::max(0.0, cfg_.infl_factor) / std::sqrt(static_cast<double>(n_ens - 1)))
+            : 1.0;
+    }
+
+    // Adapter: build coarse perturbations directly by area-averaging a fine-grid echo::State
+    //   use_temperature_k: true -> T = (theta_bar + theta_p) * (pi_bar + pi_p); false -> theta_p
+    //   use_psfc_pa:       true -> Psfc = p0 * (pi_bar(0) + pi_p(0))^(cp/Rd);   false -> pi_p(0)
+    void build_perturbations_from_fine_state(const Grid& fine_grid,
+                                             const ReferenceState& fine_ref,
+                                             const State& fine_ens_state,
+                                             bool use_temperature_k = true,
+                                             bool use_psfc_pa = true) {
+        const int ne = fine_ens_state.n_ens;
+        if (ne < 2 || !initialized_) return;
+
+        CoarseEnsembleMembers coarse("dualres.fine2coarse", ne, nz_, ny_c_, nx_c_);
+        const int ng   = fine_grid.cfg.ng;
+        const int nyf  = ny_f_, nxf = nx_f_, nyc = ny_c_, nxc = nx_c_, nz = nz_;
+        const double cp_rd = double(phys::cp) / double(phys::Rd);
+        const double p0_d  = double(phys::p0);
+
+        auto thb = fine_ref.theta_bar;
+        auto pib = fine_ref.pi_bar;
+        auto thp = fine_ens_state.theta_p;
+        auto pip = fine_ens_state.pi_p;
+        auto qv  = fine_ens_state.qv;
+        auto u   = fine_ens_state.u;
+        auto v   = fine_ens_state.v;
+
+        auto cT  = coarse.T;
+        auto cQv = coarse.qv;
+        auto cU  = coarse.u;
+        auto cV  = coarse.v;
+        auto cPs = coarse.psfc;
+
+        Kokkos::parallel_for(
+            "dualres.restrict_fine_state_3d",
+            make_policy_4d({0, 0, 0, 0}, {ne, nz, nyc, nxc}),
+            KOKKOS_LAMBDA(int m, int k, int jc, int ic) {
+                const int jf0 = (jc * nyf) / nyc;
+                const int jf1 = Kokkos::max(jf0 + 1, ((jc + 1) * nyf) / nyc);
+                const int if0 = (ic * nxf) / nxc;
+                const int if1 = Kokkos::max(if0 + 1, ((ic + 1) * nxf) / nxc);
+                double sT = 0.0, sQ = 0.0, sU = 0.0, sV = 0.0;
+                int cnt = 0;
+                for (int jf = jf0; jf < jf1 && jf < nyf; ++jf) {
+                    const int gj = ng + jf;
+                    for (int if_ = if0; if_ < if1 && if_ < nxf; ++if_) {
+                        const int gi = ng + if_;
+                        const double th_tot = static_cast<double>(thb(k, gj, gi) + thp(m, k, gj, gi));
+                        const double pi_tot = Kokkos::max(0.05, static_cast<double>(pib(k, gj, gi) + pip(m, k, gj, gi)));
+                        sT += use_temperature_k ? (th_tot * pi_tot) : static_cast<double>(thp(m, k, gj, gi));
+                        sQ += static_cast<double>(qv(m, k, gj, gi));
+                        sU += 0.5 * static_cast<double>(u(m, k, gj, gi) + u(m, k, gj, gi + 1));
+                        sV += 0.5 * static_cast<double>(v(m, k, gj, gi) + v(m, k, gj + 1, gi));
+                        ++cnt;
+                    }
+                }
+                const double inv_cnt = 1.0 / static_cast<double>(Kokkos::max(1, cnt));
+                cT(m, k, jc, ic)  = static_cast<Real>(sT * inv_cnt);
+                cQv(m, k, jc, ic) = static_cast<Real>(sQ * inv_cnt);
+                cU(m, k, jc, ic)  = static_cast<Real>(sU * inv_cnt);
+                cV(m, k, jc, ic)  = static_cast<Real>(sV * inv_cnt);
+            });
+
+        Kokkos::parallel_for(
+            "dualres.restrict_fine_state_psfc",
+            detail::make_dualres_policy_3d(ne, nyc, nxc),
+            KOKKOS_LAMBDA(int m, int jc, int ic) {
+                const int jf0 = (jc * nyf) / nyc;
+                const int jf1 = Kokkos::max(jf0 + 1, ((jc + 1) * nyf) / nyc);
+                const int if0 = (ic * nxf) / nxc;
+                const int if1 = Kokkos::max(if0 + 1, ((ic + 1) * nxf) / nxc);
+                double sP = 0.0;
+                int cnt = 0;
+                for (int jf = jf0; jf < jf1 && jf < nyf; ++jf) {
+                    const int gj = ng + jf;
+                    for (int if_ = if0; if_ < if1 && if_ < nxf; ++if_) {
+                        const int gi = ng + if_;
+                        const double pi0 = Kokkos::max(0.05, static_cast<double>(pib(0, gj, gi) + pip(m, 0, gj, gi)));
+                        sP += use_psfc_pa ? (p0_d * Kokkos::pow(pi0, cp_rd))
+                                          : static_cast<double>(pip(m, 0, gj, gi));
+                        ++cnt;
+                    }
+                }
+                cPs(m, jc, ic) = static_cast<Real>(sP / static_cast<double>(Kokkos::max(1, cnt)));
+            });
+
+        build_perturbations(coarse);
+    }
+
+    // ------------------------------------------------------------------------
+    // Prolongation P: coarse -> fine (3D & 2D)
+    // ------------------------------------------------------------------------
+    void prolongate_3d(const View3D<double>& x_c, const View3D<double>& x_f) const {
+        const int nz = nz_, nyf = ny_f_, nxf = nx_f_, nyc = ny_c_, nxc = nx_c_;
+        const bool uc = use_coast_, ut = use_terrain_;
+        const double idh2 = inv_dh2_;
+        auto lmf = land_mask_f_; auto lmc = land_mask_c_;
+        auto htf = h_topo_f_;    auto htc = h_topo_c_;
+
+        Kokkos::parallel_for(
+            "dualres.prolong_3d",
+            detail::make_dualres_policy_3d(nz, nyf, nxf),
+            KOKKOS_LAMBDA(int k, int jf, int if_) {
+                const detail::ProlongStencil st = detail::eval_prolong_stencil(
+                    jf, if_, nyf, nxf, nyc, nxc, uc, ut, idh2, lmf, lmc, htf, htc);
+                double val = 0.0;
+                for (int c = 0; c < 4; ++c) {
+                    val += st.w[c] * x_c(k, st.jc[c], st.ic[c]);
+                }
+                x_f(k, jf, if_) = val;
+            });
+    }
+
+    void prolongate_2d(const View2D<double>& x_c, const View2D<double>& x_f) const {
+        const int nyf = ny_f_, nxf = nx_f_, nyc = ny_c_, nxc = nx_c_;
+        const bool uc = use_coast_, ut = use_terrain_;
+        const double idh2 = inv_dh2_;
+        auto lmf = land_mask_f_; auto lmc = land_mask_c_;
+        auto htf = h_topo_f_;    auto htc = h_topo_c_;
+
+        Kokkos::parallel_for(
+            "dualres.prolong_2d",
+            detail::make_dualres_policy_2d(nyf, nxf),
+            KOKKOS_LAMBDA(int jf, int if_) {
+                const detail::ProlongStencil st = detail::eval_prolong_stencil(
+                    jf, if_, nyf, nxf, nyc, nxc, uc, ut, idh2, lmf, lmc, htf, htc);
+                double val = 0.0;
+                for (int c = 0; c < 4; ++c) {
+                    val += st.w[c] * x_c(st.jc[c], st.ic[c]);
+                }
+                x_f(jf, if_) = val;
+            });
+    }
+
+    // ------------------------------------------------------------------------
+    // EXACT Discrete Adjoint Restriction P^T: fine -> coarse (zero-atomic gather!)
+    //   Guarantees <P x_c, y_f> == <x_c, P^T y_f> to < 1e-12 (bitwise deterministic!)
+    // ------------------------------------------------------------------------
+    void restrict_adj_3d(const View3D<double>& y_f, const View3D<double>& y_c) const {
+        const int nz = nz_, nyf = ny_f_, nxf = nx_f_, nyc = ny_c_, nxc = nx_c_;
+        const bool uc = use_coast_, ut = use_terrain_;
+        const double idh2 = inv_dh2_;
+        auto lmf = land_mask_f_; auto lmc = land_mask_c_;
+        auto htf = h_topo_f_;    auto htc = h_topo_c_;
+        auto jbeg = fine_j_beg_; auto jend = fine_j_end_;
+        auto ibeg = fine_i_beg_; auto iend = fine_i_end_;
+
+        Kokkos::parallel_for(
+            "dualres.restrict_adj_3d",
+            detail::make_dualres_policy_3d(nz, nyc, nxc),
+            KOKKOS_LAMBDA(int k, int jc, int ic) {
+                const int jf0 = jbeg(jc), jf1 = jend(jc);
+                const int if0 = ibeg(ic), if1 = iend(ic);
+                double acc = 0.0;
+                for (int jf = jf0; jf < jf1; ++jf) {
+                    for (int if_ = if0; if_ < if1; ++if_) {
+                        const detail::ProlongStencil st = detail::eval_prolong_stencil(
+                            jf, if_, nyf, nxf, nyc, nxc, uc, ut, idh2, lmf, lmc, htf, htc);
+                        double w_hit = 0.0;
+                        for (int c = 0; c < 4; ++c) {
+                            if (st.jc[c] == jc && st.ic[c] == ic) w_hit += st.w[c];
+                        }
+                        if (w_hit != 0.0) acc += w_hit * y_f(k, jf, if_);
+                    }
+                }
+                y_c(k, jc, ic) = acc;
+            });
+    }
+
+    void restrict_adj_2d(const View2D<double>& y_f, const View2D<double>& y_c) const {
+        const int nyf = ny_f_, nxf = nx_f_, nyc = ny_c_, nxc = nx_c_;
+        const bool uc = use_coast_, ut = use_terrain_;
+        const double idh2 = inv_dh2_;
+        auto lmf = land_mask_f_; auto lmc = land_mask_c_;
+        auto htf = h_topo_f_;    auto htc = h_topo_c_;
+        auto jbeg = fine_j_beg_; auto jend = fine_j_end_;
+        auto ibeg = fine_i_beg_; auto iend = fine_i_end_;
+
+        Kokkos::parallel_for(
+            "dualres.restrict_adj_2d",
+            detail::make_dualres_policy_2d(nyc, nxc),
+            KOKKOS_LAMBDA(int jc, int ic) {
+                const int jf0 = jbeg(jc), jf1 = jend(jc);
+                const int if0 = ibeg(ic), if1 = iend(ic);
+                double acc = 0.0;
+                for (int jf = jf0; jf < jf1; ++jf) {
+                    for (int if_ = if0; if_ < if1; ++if_) {
+                        const detail::ProlongStencil st = detail::eval_prolong_stencil(
+                            jf, if_, nyf, nxf, nyc, nxc, uc, ut, idh2, lmf, lmc, htf, htc);
+                        double w_hit = 0.0;
+                        for (int c = 0; c < 4; ++c) {
+                            if (st.jc[c] == jc && st.ic[c] == ic) w_hit += st.w[c];
+                        }
+                        if (w_hit != 0.0) acc += w_hit * y_f(jf, if_);
+                    }
+                }
+                y_c(jc, ic) = acc;
+            });
+    }
+
+    void prolongate_fields(const DualResFieldSet& x_c, DualResFieldSet& x_f,
+                           double scale = 1.0, bool accumulate = false) const {
+        const int nz = nz_, nyf = ny_f_, nxf = nx_f_, nyc = ny_c_, nxc = nx_c_;
+        const bool uc = use_coast_, ut = use_terrain_;
+        const double idh2 = inv_dh2_;
+        auto lmf = land_mask_f_; auto lmc = land_mask_c_;
+        auto htf = h_topo_f_;    auto htc = h_topo_c_;
+        auto xc3 = x_c.f3d;      auto xf3 = x_f.f3d;
+        auto xcp = x_c.psfc;     auto xfp = x_f.psfc;
+
+        Kokkos::parallel_for(
+            "dualres.prolong_fields_3d",
+            detail::make_dualres_policy_3d(nz, nyf, nxf),
+            KOKKOS_LAMBDA(int k, int jf, int if_) {
+                const detail::ProlongStencil st = detail::eval_prolong_stencil(
+                    jf, if_, nyf, nxf, nyc, nxc, uc, ut, idh2, lmf, lmc, htf, htc);
+                double v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+                for (int c = 0; c < 4; ++c) {
+                    const double w = st.w[c];
+                    const int cj = st.jc[c], ci = st.ic[c];
+                    v0 += w * xc3(0, k, cj, ci);
+                    v1 += w * xc3(1, k, cj, ci);
+                    v2 += w * xc3(2, k, cj, ci);
+                    v3 += w * xc3(3, k, cj, ci);
+                }
+                if (accumulate) {
+                    xf3(0, k, jf, if_) += scale * v0;
+                    xf3(1, k, jf, if_) += scale * v1;
+                    xf3(2, k, jf, if_) += scale * v2;
+                    xf3(3, k, jf, if_) += scale * v3;
+                } else {
+                    xf3(0, k, jf, if_) = scale * v0;
+                    xf3(1, k, jf, if_) = scale * v1;
+                    xf3(2, k, jf, if_) = scale * v2;
+                    xf3(3, k, jf, if_) = scale * v3;
+                }
+            });
+
+        Kokkos::parallel_for(
+            "dualres.prolong_fields_psfc",
+            detail::make_dualres_policy_2d(nyf, nxf),
+            KOKKOS_LAMBDA(int jf, int if_) {
+                const detail::ProlongStencil st = detail::eval_prolong_stencil(
+                    jf, if_, nyf, nxf, nyc, nxc, uc, ut, idh2, lmf, lmc, htf, htc);
+                double vp = 0.0;
+                for (int c = 0; c < 4; ++c) vp += st.w[c] * xcp(st.jc[c], st.ic[c]);
+                if (accumulate) xfp(jf, if_) += scale * vp;
+                else            xfp(jf, if_)  = scale * vp;
+            });
+    }
+
+    void restrict_adj_fields(const DualResFieldSet& y_f, DualResFieldSet& y_c) const {
+        const int nz = nz_, nyf = ny_f_, nxf = nx_f_, nyc = ny_c_, nxc = nx_c_;
+        const bool uc = use_coast_, ut = use_terrain_;
+        const double idh2 = inv_dh2_;
+        auto lmf = land_mask_f_; auto lmc = land_mask_c_;
+        auto htf = h_topo_f_;    auto htc = h_topo_c_;
+        auto jbeg = fine_j_beg_; auto jend = fine_j_end_;
+        auto ibeg = fine_i_beg_; auto iend = fine_i_end_;
+        auto yf3 = y_f.f3d;      auto yc3 = y_c.f3d;
+        auto yfp = y_f.psfc;     auto ycp = y_c.psfc;
+
+        Kokkos::parallel_for(
+            "dualres.restrict_fields_3d",
+            detail::make_dualres_policy_3d(nz, nyc, nxc),
+            KOKKOS_LAMBDA(int k, int jc, int ic) {
+                const int jf0 = jbeg(jc), jf1 = jend(jc);
+                const int if0 = ibeg(ic), if1 = iend(ic);
+                double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+                for (int jf = jf0; jf < jf1; ++jf) {
+                    for (int if_ = if0; if_ < if1; ++if_) {
+                        const detail::ProlongStencil st = detail::eval_prolong_stencil(
+                            jf, if_, nyf, nxf, nyc, nxc, uc, ut, idh2, lmf, lmc, htf, htc);
+                        double w_hit = 0.0;
+                        for (int c = 0; c < 4; ++c) {
+                            if (st.jc[c] == jc && st.ic[c] == ic) w_hit += st.w[c];
+                        }
+                        if (w_hit != 0.0) {
+                            a0 += w_hit * yf3(0, k, jf, if_);
+                            a1 += w_hit * yf3(1, k, jf, if_);
+                            a2 += w_hit * yf3(2, k, jf, if_);
+                            a3 += w_hit * yf3(3, k, jf, if_);
+                        }
+                    }
+                }
+                yc3(0, k, jc, ic) = a0;
+                yc3(1, k, jc, ic) = a1;
+                yc3(2, k, jc, ic) = a2;
+                yc3(3, k, jc, ic) = a3;
+            });
+
+        Kokkos::parallel_for(
+            "dualres.restrict_fields_psfc",
+            detail::make_dualres_policy_2d(nyc, nxc),
+            KOKKOS_LAMBDA(int jc, int ic) {
+                const int jf0 = jbeg(jc), jf1 = jend(jc);
+                const int if0 = ibeg(ic), if1 = iend(ic);
+                double ap = 0.0;
+                for (int jf = jf0; jf < jf1; ++jf) {
+                    for (int if_ = if0; if_ < if1; ++if_) {
+                        const detail::ProlongStencil st = detail::eval_prolong_stencil(
+                            jf, if_, nyf, nxf, nyc, nxc, uc, ut, idh2, lmf, lmc, htf, htc);
+                        double w_hit = 0.0;
+                        for (int c = 0; c < 4; ++c) {
+                            if (st.jc[c] == jc && st.ic[c] == ic) w_hit += st.w[c];
+                        }
+                        if (w_hit != 0.0) ap += w_hit * yfp(jf, if_);
+                    }
+                }
+                ycp(jc, ic) = ap;
+            });
+    }
+
+    // ------------------------------------------------------------------------
+    // Coarse-Grid Schur Localization L_c^{1/2} & Exact Adjoint L_c^{1/2 T}
+    //   Forward: scale -> Smooth_X -> Smooth_Y -> Smooth_Z
+    //   Adjoint: Smooth_Z -> Smooth_Y -> Smooth_X -> scale
+    //   Zero per-thread stack arrays; precomputed symmetric Thomas factors!
+    // ------------------------------------------------------------------------
+    void apply_L_half_1m_inplace(const View3D<double>& a) const {
+        scale_1m_inplace_(a);
+        smooth_1m_x_inplace_(a);
+        smooth_1m_y_inplace_(a);
+        smooth_1m_z_inplace_(a);
+    }
+
+    void apply_L_half_adj_1m_inplace(const View3D<double>& a) const {
+        smooth_1m_z_inplace_(a);
+        smooth_1m_y_inplace_(a);
+        smooth_1m_x_inplace_(a);
+        scale_1m_inplace_(a);
+    }
+
+    void apply_L_half_inplace(DualResEnsCtrl& v_ens) const {
+        const int ne = v_ens.n_ens();
+        for (int m = 0; m < ne; ++m) {
+            auto am = Kokkos::subview(v_ens.v, m, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
+            apply_L_half_1m_inplace(am);
+        }
+    }
+
+    void apply_L_half_adj_inplace(DualResEnsCtrl& v_ens) const {
+        const int ne = v_ens.n_ens();
+        for (int m = 0; m < ne; ++m) {
+            auto am = Kokkos::subview(v_ens.v, m, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
+            apply_L_half_adj_1m_inplace(am);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Full Dual-Res Control Transform U_e_dual(v_ens) -> dx_f
+    //   U_e_dual(v_ens) = P( sum_{m=0}^{M-1} x'_m o (L_c^{1/2} v_m) )
+    //   Streams members through alpha_1m_ -> zero mutation of v_ens, zero extra
+    //   coarse 3D work buffers!
+    // ------------------------------------------------------------------------
+    void apply_U_e_dual(const DualResEnsCtrl& v_ens, DualResFieldSet& dx_f,
+                        double scale = 1.0, bool accumulate = false) const {
+        if (!accumulate) dx_f.zero();
+        if (!initialized_ || n_ens_ < 2) return;
+
+        for (int m = 0; m < n_ens_; ++m) {
+            auto vm = Kokkos::subview(v_ens.v, m, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
+            Kokkos::deep_copy(alpha_1m_, vm);
+            apply_L_half_1m_inplace(alpha_1m_);
+            prolong_accumulate_member_(m, alpha_1m_, dx_f, scale);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // EXACT Discrete Adjoint U_e_dual^T(g_f) -> v_ens_out
+    //   (U_e_dual^T g_f)_m = L_c^{1/2 T}( x'_m \cdot (P^T g_f) )
+    //   Zero extra coarse 3D buffers; exact to < 1e-12 in both BF16=OFF & BF16=ON!
+    // ------------------------------------------------------------------------
+    void apply_U_e_dual_adj(const DualResFieldSet& g_f, DualResEnsCtrl& v_ens_out) const {
+        v_ens_out.zero();
+        if (!initialized_ || n_ens_ < 2) return;
+
+        for (int m = 0; m < n_ens_; ++m) {
+            restrict_contract_member_(m, g_f, alpha_1m_);
+            apply_L_half_adj_1m_inplace(alpha_1m_);
+            auto vm = Kokkos::subview(v_ens_out.v, m, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
+            Kokkos::deep_copy(vm, alpha_1m_);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Ultra-Low-VRAM Member-Streamed Covariance Apply:
+    //   dx_f (+)= scale * U_e_dual( U_e_dual^T( g_f ) )
+    //   If v_norm2_out != nullptr, outputs exact || U_e_dual^T( g_f ) ||_2^2!
+    //   Plugs directly into ECHO's Gratton-Tshimanga RPCG solver using ONLY
+    //   the single-member alpha_1m_ slab (~146 MiB on 640x512x60 -> < 3.7 GiB total)!
+    // ------------------------------------------------------------------------
+    void apply_B_ens_dual(const DualResFieldSet& g_f, DualResFieldSet& dx_f,
+                          double scale = 1.0, bool accumulate = false,
+                          double* v_norm2_out = nullptr) const {
+        if (!accumulate) dx_f.zero();
+        if (v_norm2_out != nullptr) *v_norm2_out = 0.0;
+        if (!initialized_ || n_ens_ < 2) return;
+
+        double total_v_norm2 = 0.0;
+        const int nz = nz_, nyc = ny_c_, nxc = nx_c_;
+        auto a1 = alpha_1m_;
+
+        for (int m = 0; m < n_ens_; ++m) {
+            // 1. alpha_1m = x'_m \cdot (P^T g_f)
+            restrict_contract_member_(m, g_f, a1);
+            // 2. v_m = L_c^{1/2 T} alpha_1m
+            apply_L_half_adj_1m_inplace(a1);
+            // 3. Optional exact primal control norm ||v_m||^2 for RPCG cost J(v_a)
+            if (v_norm2_out != nullptr) {
+                double vm2 = 0.0;
+                Kokkos::parallel_reduce(
+                    "dualres.v_norm2_1m",
+                    detail::make_dualres_policy_3d(nz, nyc, nxc),
+                    KOKKOS_LAMBDA(int k, int jc, int ic, double& acc) {
+                        const double val = a1(k, jc, ic);
+                        acc += val * val;
+                    },
+                    vm2);
+                total_v_norm2 += vm2;
+            }
+            // 4. beta_m = L_c^{1/2} v_m
+            apply_L_half_1m_inplace(a1);
+            // 5. dx_f += scale * P( x'_m o beta_m )
+            prolong_accumulate_member_(m, a1, dx_f, scale);
+        }
+
+        if (v_norm2_out != nullptr) *v_norm2_out = total_v_norm2;
+    }
+
+    // Direct ECHO real_case_io.cpp VarPhys::f3 (5, nz, ny_f, nx_f) Adapter:
+    //   Maps VarPhys::f3 slots [0=pi(k=0->psfc), 1=theta/T, 2=qv, 3=u, 4=v] directly
+    //   into apply_B_ens_dual with ZERO intermediate fine-grid copy!
+    void apply_B_ens_dual_packed5(const View4D<double>& g_f5,
+                                  const View4D<double>& dx_f5,
+                                  double scale = 1.0,
+                                  bool accumulate = false,
+                                  double* v_norm2_out = nullptr) const {
+        if (!accumulate) Kokkos::deep_copy(dx_f5, 0.0);
+        if (v_norm2_out != nullptr) *v_norm2_out = 0.0;
+        if (!initialized_ || n_ens_ < 2) return;
+
+        double total_v_norm2 = 0.0;
+        const int nz = nz_, nyf = ny_f_, nxf = nx_f_, nyc = ny_c_, nxc = nx_c_;
+        const bool uc = use_coast_, ut = use_terrain_;
+        const double idh2 = inv_dh2_;
+        const double psc  = pert_scale_;
+        auto lmf  = land_mask_f_; auto lmc  = land_mask_c_;
+        auto htf  = h_topo_f_;    auto htc  = h_topo_c_;
+        auto jbeg = fine_j_beg_;  auto jend = fine_j_end_;
+        auto ibeg = fine_i_beg_;  auto iend = fine_i_end_;
+        auto xp3  = xp_3d_;       auto xpp  = xp_psfc_;
+        auto a1   = alpha_1m_;
+
+        for (int m = 0; m < n_ens_; ++m) {
+            const int b = m * kNumVars3D;
+            Kokkos::parallel_for(
+                "dualres.restrict_contract_p5",
+                detail::make_dualres_policy_3d(nz, nyc, nxc),
+                KOKKOS_LAMBDA(int k, int jc, int ic) {
+                    const int jf0 = jbeg(jc), jf1 = jend(jc);
+                    const int if0 = ibeg(ic), if1 = iend(ic);
+                    double g1 = 0.0, g2 = 0.0, g3 = 0.0, g4 = 0.0, gp = 0.0;
+                    for (int jf = jf0; jf < jf1; ++jf) {
+                        for (int if_ = if0; if_ < if1; ++if_) {
+                            const detail::ProlongStencil st = detail::eval_prolong_stencil(
+                                jf, if_, nyf, nxf, nyc, nxc, uc, ut, idh2, lmf, lmc, htf, htc);
+                            double w_hit = 0.0;
+                            for (int c = 0; c < 4; ++c) {
+                                if (st.jc[c] == jc && st.ic[c] == ic) w_hit += st.w[c];
+                            }
+                            if (w_hit != 0.0) {
+                                g1 += w_hit * g_f5(1, k, jf, if_);
+                                g2 += w_hit * g_f5(2, k, jf, if_);
+                                g3 += w_hit * g_f5(3, k, jf, if_);
+                                g4 += w_hit * g_f5(4, k, jf, if_);
+                                if (k == 0) gp += w_hit * g_f5(0, 0, jf, if_);
+                            }
+                        }
+                    }
+                    double val = static_cast<double>(static_cast<float>(xp3(b + 0, k, jc, ic))) * g1 +
+                                 static_cast<double>(static_cast<float>(xp3(b + 1, k, jc, ic))) * g2 +
+                                 static_cast<double>(static_cast<float>(xp3(b + 2, k, jc, ic))) * g3 +
+                                 static_cast<double>(static_cast<float>(xp3(b + 3, k, jc, ic))) * g4;
+                    if (k == 0) {
+                        val += static_cast<double>(static_cast<float>(xpp(m, jc, ic))) * gp;
+                    }
+                    a1(k, jc, ic) = psc * val;
+                });
+
+            apply_L_half_adj_1m_inplace(a1);
+
+            if (v_norm2_out != nullptr) {
+                double vm2 = 0.0;
+                Kokkos::parallel_reduce(
+                    "dualres.v_norm2_p5",
+                    detail::make_dualres_policy_3d(nz, nyc, nxc),
+                    KOKKOS_LAMBDA(int k, int jc, int ic, double& acc) {
+                        const double val = a1(k, jc, ic);
+                        acc += val * val;
+                    },
+                    vm2);
+                total_v_norm2 += vm2;
+            }
+
+            apply_L_half_1m_inplace(a1);
+
+            Kokkos::parallel_for(
+                "dualres.prolong_acc_p5",
+                detail::make_dualres_policy_3d(nz, nyf, nxf),
+                KOKKOS_LAMBDA(int k, int jf, int if_) {
+                    const detail::ProlongStencil st = detail::eval_prolong_stencil(
+                        jf, if_, nyf, nxf, nyc, nxc, uc, ut, idh2, lmf, lmc, htf, htc);
+                    double s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0, sp = 0.0;
+                    for (int c = 0; c < 4; ++c) {
+                        const int cj = st.jc[c], ci = st.ic[c];
+                        const double wa = st.w[c] * a1(k, cj, ci);
+                        s1 += wa * static_cast<double>(static_cast<float>(xp3(b + 0, k, cj, ci)));
+                        s2 += wa * static_cast<double>(static_cast<float>(xp3(b + 1, k, cj, ci)));
+                        s3 += wa * static_cast<double>(static_cast<float>(xp3(b + 2, k, cj, ci)));
+                        s4 += wa * static_cast<double>(static_cast<float>(xp3(b + 3, k, cj, ci)));
+                        if (k == 0) {
+                            sp += wa * static_cast<double>(static_cast<float>(xpp(m, cj, ci)));
+                        }
+                    }
+                    dx_f5(1, k, jf, if_) += (scale * psc) * s1;
+                    dx_f5(2, k, jf, if_) += (scale * psc) * s2;
+                    dx_f5(3, k, jf, if_) += (scale * psc) * s3;
+                    dx_f5(4, k, jf, if_) += (scale * psc) * s4;
+                    if (k == 0) dx_f5(0, 0, jf, if_) += (scale * psc) * sp;
+                });
+        }
+
+        if (v_norm2_out != nullptr) *v_norm2_out = total_v_norm2;
+    }
+
+    // Accessors
+    bool is_initialized() const { return initialized_; }
+    bool has_ensemble()   const { return initialized_ && n_ens_ >= 2 && xp_3d_.size() > 0; }
+    int nx_f()  const { return nx_f_; }
+    int ny_f()  const { return ny_f_; }
+    int nz()    const { return nz_; }
+    int nx_c()  const { return nx_c_; }
+    int ny_c()  const { return ny_c_; }
+    int n_ens() const { return n_ens_; }
+    double dx_c() const { return dx_c_; }
+    double dy_c() const { return dy_c_; }
+    double loc_scale() const { return scale_loc_; }
+    const DualResConfig& config() const { return cfg_; }
+    const View4D<StorageReal>& xp_3d()   const { return xp_3d_; }
+    const View3D<StorageReal>& xp_psfc() const { return xp_psfc_; }
+
+    uint64_t allocated_vram_bytes() const {
+        return compute_vram_budget_bytes(nx_c_, ny_c_, nz_, n_ens_, sizeof(StorageReal) == 2);
+    }
+
+private:
+    static void build_support_ranges_1d_(int n_f, int n_c,
+                                         View1D<int>& d_beg, View1D<int>& d_end) {
+        auto h_beg = Kokkos::create_mirror_view(d_beg);
+        auto h_end = Kokkos::create_mirror_view(d_end);
+        for (int ic = 0; ic < n_c; ++ic) {
+            h_beg(ic) = n_f;
+            h_end(ic) = 0;
+        }
+        for (int if_ = 0; if_ < n_f; ++if_) {
+            int c0 = 0, c1 = 0;
+            double w = 0.0;
+            detail::fine_to_coarse_1d(if_, n_f, n_c, c0, c1, w);
+            h_beg(c0) = std::min(h_beg(c0), if_);
+            h_end(c0) = std::max(h_end(c0), if_ + 1);
+            h_beg(c1) = std::min(h_beg(c1), if_);
+            h_end(c1) = std::max(h_end(c1), if_ + 1);
+        }
+        for (int ic = 0; ic < n_c; ++ic) {
+            if (h_beg(ic) > h_end(ic)) {
+                h_beg(ic) = 0;
+                h_end(ic) = 0;
+            }
+        }
+        Kokkos::deep_copy(d_beg, h_beg);
+        Kokkos::deep_copy(d_end, h_end);
+    }
+
+    void coarsen_2d_avg_(const View2D<Real>& fine_v, View2D<Real>& coarse_v,
+                         bool threshold_mask) const {
+        const int nyf = ny_f_, nxf = nx_f_, nyc = ny_c_, nxc = nx_c_;
+        Kokkos::parallel_for(
+            "dualres.coarsen_2d",
+            detail::make_dualres_policy_2d(nyc, nxc),
+            KOKKOS_LAMBDA(int jc, int ic) {
+                const int jf0 = (jc * nyf) / nyc;
+                const int jf1 = Kokkos::max(jf0 + 1, ((jc + 1) * nyf) / nyc);
+                const int if0 = (ic * nxf) / nxc;
+                const int if1 = Kokkos::max(if0 + 1, ((ic + 1) * nxf) / nxc);
+                double sum = 0.0;
+                int cnt = 0;
+                for (int jf = jf0; jf < jf1 && jf < nyf; ++jf) {
+                    for (int if_ = if0; if_ < if1 && if_ < nxf; ++if_) {
+                        sum += static_cast<double>(fine_v(jf, if_));
+                        ++cnt;
+                    }
+                }
+                const double avg = sum / static_cast<double>(Kokkos::max(1, cnt));
+                coarse_v(jc, ic) = threshold_mask ? ((avg >= 0.5) ? Real(1.0) : Real(0.0))
+                                                  : static_cast<Real>(avg);
+            });
+    }
+
+    void build_coarse_localization_(const View1D<double>& z_levels_m) {
+        const double denom_p = 4.0 * static_cast<double>(n_passes_);
+        const double lh = std::max(0.0, cfg_.horiz_loc_m);
+        const double lz = std::max(0.0, cfg_.vert_loc_m);
+        beta_x_ = (nx_c_ > 1 && lh > 0.0) ? ((lh * lh) / (denom_p * dx_c_ * dx_c_)) : 0.0;
+        beta_y_ = (ny_c_ > 1 && lh > 0.0) ? ((lh * lh) / (denom_p * dy_c_ * dy_c_)) : 0.0;
+        const double lz2 = (nz_ > 1 && lz > 0.0) ? ((lz * lz) / denom_p) : 0.0;
+
+        // Horizontal 2D symmetric edge conductances & precomputed Thomas factors
+        cx_   = View2D<double>("dualres.cx",   ny_c_, std::max(1, nx_c_ - 1));
+        cy_   = View2D<double>("dualres.cy",   std::max(1, ny_c_ - 1), nx_c_);
+        cp_x_ = View2D<double>("dualres.cp_x", ny_c_, nx_c_);
+        id_x_ = View2D<double>("dualres.id_x", ny_c_, nx_c_);
+        cp_y_ = View2D<double>("dualres.cp_y", ny_c_, nx_c_);
+        id_y_ = View2D<double>("dualres.id_y", ny_c_, nx_c_);
+
+        const int nyc = ny_c_, nxc = nx_c_;
+        const double bx = beta_x_, by = beta_y_, idh2 = inv_dh2_;
+        const bool uc = use_coast_, ut = use_terrain_;
+        auto lmc = land_mask_c_;
+        auto htc = h_topo_c_;
+        auto cx  = cx_;
+        auto cy  = cy_;
+
+        Kokkos::parallel_for(
+            "dualres.loc_edges",
+            detail::make_dualres_policy_2d(nyc, nxc),
+            KOKKOS_LAMBDA(int j, int i) {
+                const bool l0 = uc ? (static_cast<double>(lmc(j, i)) > 0.5) : false;
+                const double h0 = ut ? static_cast<double>(htc(j, i)) : 0.0;
+                if (i < nxc - 1) {
+                    double m = 1.0;
+                    if (uc && ((static_cast<double>(lmc(j, i + 1)) > 0.5) != l0)) m = 0.0;
+                    if (ut && m > 0.0) {
+                        const double dh = static_cast<double>(htc(j, i + 1)) - h0;
+                        m *= Kokkos::exp(-dh * dh * idh2);
+                    }
+                    cx(j, i) = bx * m;
+                }
+                if (j < nyc - 1) {
+                    double m = 1.0;
+                    if (uc && ((static_cast<double>(lmc(j + 1, i)) > 0.5) != l0)) m = 0.0;
+                    if (ut && m > 0.0) {
+                        const double dh = static_cast<double>(htc(j + 1, i)) - h0;
+                        m *= Kokkos::exp(-dh * dh * idh2);
+                    }
+                    cy(j, i) = by * m;
+                }
+            });
+
+        // Precompute 2D Thomas factors along X (parallel over j) and Y (parallel over i)
+        auto cpx = cp_x_; auto idx = id_x_;
+        Kokkos::parallel_for("dualres.thomas_x_pre", nyc, KOKKOS_LAMBDA(int j) {
+            if (nxc <= 1) {
+                idx(j, 0) = 1.0;
+                cpx(j, 0) = 0.0;
+                return;
+            }
+            const double w0 = cx(j, 0);
+            idx(j, 0) = 1.0 / (1.0 + w0);
+            cpx(j, 0) = -w0 * idx(j, 0);
+            for (int i = 1; i < nxc; ++i) {
+                const double wl = cx(j, i - 1);
+                const double wr = (i < nxc - 1) ? cx(j, i) : 0.0;
+                idx(j, i) = 1.0 / (1.0 + wl + wr + wl * cpx(j, i - 1));
+                cpx(j, i) = -wr * idx(j, i);
+            }
+        });
+
+        auto cpy = cp_y_; auto idy = id_y_;
+        Kokkos::parallel_for("dualres.thomas_y_pre", nxc, KOKKOS_LAMBDA(int i) {
+            if (nyc <= 1) {
+                idy(0, i) = 1.0;
+                cpy(0, i) = 0.0;
+                return;
+            }
+            const double w0 = cy(0, i);
+            idy(0, i) = 1.0 / (1.0 + w0);
+            cpy(0, i) = -w0 * idy(0, i);
+            for (int j = 1; j < nyc; ++j) {
+                const double wl = cy(j - 1, i);
+                const double wr = (j < nyc - 1) ? cy(j, i) : 0.0;
+                idy(j, i) = 1.0 / (1.0 + wl + wr + wl * cpy(j - 1, i));
+                cpy(j, i) = -wr * idy(j, i);
+            }
+        });
+
+        // Vertical 1D symmetric Thomas factors from z_levels_m
+        std::vector<double> wz_vec(static_cast<size_t>(std::max(0, nz_ - 1)), 0.0);
+        if (nz_ > 1 && lz2 > 0.0) {
+            auto h_z = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, z_levels_m);
+            for (int k = 0; k < nz_ - 1; ++k) {
+                const double dz_k = std::max(10.0, std::abs(h_z(k + 1) - h_z(k)));
+                wz_vec[static_cast<size_t>(k)] = lz2 / (dz_k * dz_k);
+            }
+        }
+        detail::precompute_thomas_1d(wz_vec, wz_, cp_z_, id_z_);
+
+        // Exact discrete variance normalization factor so diag(L_c) == 1 in interior
+        const double gx = (nx_c_ > 1 && beta_x_ > 0.0)
+            ? detail::compute_1d_filter_norm(std::vector<double>(static_cast<size_t>(nx_c_ - 1), beta_x_), n_passes_)
+            : 1.0;
+        const double gy = (ny_c_ > 1 && beta_y_ > 0.0)
+            ? detail::compute_1d_filter_norm(std::vector<double>(static_cast<size_t>(ny_c_ - 1), beta_y_), n_passes_)
+            : 1.0;
+        const double gz = (nz_ > 1 && lz2 > 0.0)
+            ? detail::compute_1d_filter_norm(wz_vec, n_passes_)
+            : 1.0;
+        scale_loc_ = gx * gy * gz;
+    }
+
+    void scale_1m_inplace_(const View3D<double>& a) const {
+        const double s = scale_loc_;
+        Kokkos::parallel_for(
+            "dualres.scale_1m",
+            detail::make_dualres_policy_3d(nz_, ny_c_, nx_c_),
+            KOKKOS_LAMBDA(int k, int j, int i) { a(k, j, i) *= s; });
+    }
+
+    void smooth_1m_x_inplace_(const View3D<double>& a) const {
+        if (nx_c_ <= 1 || beta_x_ <= 0.0) return;
+        const int nz = nz_, nyc = ny_c_, nxc = nx_c_;
+        auto cx = cx_; auto cpx = cp_x_; auto idx = id_x_;
+        for (int p = 0; p < n_passes_; ++p) {
+            Kokkos::parallel_for(
+                "dualres.smooth_x_1m",
+                detail::make_dualres_policy_2d(nz, nyc),
+                KOKKOS_LAMBDA(int k, int j) {
+                    a(k, j, 0) *= idx(j, 0);
+                    for (int i = 1; i < nxc; ++i) {
+                        a(k, j, i) = (a(k, j, i) + cx(j, i - 1) * a(k, j, i - 1)) * idx(j, i);
+                    }
+                    for (int i = nxc - 2; i >= 0; --i) {
+                        a(k, j, i) -= cpx(j, i) * a(k, j, i + 1);
+                    }
+                });
+        }
+    }
+
+    void smooth_1m_y_inplace_(const View3D<double>& a) const {
+        if (ny_c_ <= 1 || beta_y_ <= 0.0) return;
+        const int nz = nz_, nyc = ny_c_, nxc = nx_c_;
+        auto cy = cy_; auto cpy = cp_y_; auto idy = id_y_;
+        for (int p = 0; p < n_passes_; ++p) {
+            Kokkos::parallel_for(
+                "dualres.smooth_y_1m",
+                detail::make_dualres_policy_2d(nz, nxc),
+                KOKKOS_LAMBDA(int k, int i) {
+                    a(k, 0, i) *= idy(0, i);
+                    for (int j = 1; j < nyc; ++j) {
+                        a(k, j, i) = (a(k, j, i) + cy(j - 1, i) * a(k, j - 1, i)) * idy(j, i);
+                    }
+                    for (int j = nyc - 2; j >= 0; --j) {
+                        a(k, j, i) -= cpy(j, i) * a(k, j + 1, i);
+                    }
+                });
+        }
+    }
+
+    void smooth_1m_z_inplace_(const View3D<double>& a) const {
+        if (nz_ <= 1 || cfg_.vert_loc_m <= 0.0) return;
+        const int nz = nz_, nyc = ny_c_, nxc = nx_c_;
+        auto wz = wz_; auto cpz = cp_z_; auto idz = id_z_;
+        for (int p = 0; p < n_passes_; ++p) {
+            Kokkos::parallel_for(
+                "dualres.smooth_z_1m",
+                detail::make_dualres_policy_2d(nyc, nxc),
+                KOKKOS_LAMBDA(int j, int i) {
+                    a(0, j, i) *= idz(0);
+                    for (int k = 1; k < nz; ++k) {
+                        a(k, j, i) = (a(k, j, i) + wz(k - 1) * a(k - 1, j, i)) * idz(k);
+                    }
+                    for (int k = nz - 2; k >= 0; --k) {
+                        a(k, j, i) -= cpz(k) * a(k + 1, j, i);
+                    }
+                });
+        }
+    }
+
+    // Fused P^T(g_f) contracted with member m's perturbations -> alpha_out(nz, ny_c, nx_c)
+    void restrict_contract_member_(int m, const DualResFieldSet& g_f,
+                                   const View3D<double>& alpha_out) const {
+        const int nz = nz_, nyf = ny_f_, nxf = nx_f_, nyc = ny_c_, nxc = nx_c_;
+        const int b  = m * kNumVars3D;
+        const bool uc = use_coast_, ut = use_terrain_;
+        const double idh2 = inv_dh2_;
+        const double psc  = pert_scale_;
+        auto lmf  = land_mask_f_; auto lmc  = land_mask_c_;
+        auto htf  = h_topo_f_;    auto htc  = h_topo_c_;
+        auto jbeg = fine_j_beg_;  auto jend = fine_j_end_;
+        auto ibeg = fine_i_beg_;  auto iend = fine_i_end_;
+        auto gf3  = g_f.f3d;      auto gfp  = g_f.psfc;
+        auto xp3  = xp_3d_;       auto xpp  = xp_psfc_;
+
+        Kokkos::parallel_for(
+            "dualres.restrict_contract_1m",
+            detail::make_dualres_policy_3d(nz, nyc, nxc),
+            KOKKOS_LAMBDA(int k, int jc, int ic) {
+                const int jf0 = jbeg(jc), jf1 = jend(jc);
+                const int if0 = ibeg(ic), if1 = iend(ic);
+                double g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0, gp = 0.0;
+                for (int jf = jf0; jf < jf1; ++jf) {
+                    for (int if_ = if0; if_ < if1; ++if_) {
+                        const detail::ProlongStencil st = detail::eval_prolong_stencil(
+                            jf, if_, nyf, nxf, nyc, nxc, uc, ut, idh2, lmf, lmc, htf, htc);
+                        double w_hit = 0.0;
+                        for (int c = 0; c < 4; ++c) {
+                            if (st.jc[c] == jc && st.ic[c] == ic) w_hit += st.w[c];
+                        }
+                        if (w_hit != 0.0) {
+                            g0 += w_hit * gf3(0, k, jf, if_);
+                            g1 += w_hit * gf3(1, k, jf, if_);
+                            g2 += w_hit * gf3(2, k, jf, if_);
+                            g3 += w_hit * gf3(3, k, jf, if_);
+                            if (k == 0) gp += w_hit * gfp(jf, if_);
+                        }
+                    }
+                }
+                double val = static_cast<double>(static_cast<float>(xp3(b + 0, k, jc, ic))) * g0 +
+                             static_cast<double>(static_cast<float>(xp3(b + 1, k, jc, ic))) * g1 +
+                             static_cast<double>(static_cast<float>(xp3(b + 2, k, jc, ic))) * g2 +
+                             static_cast<double>(static_cast<float>(xp3(b + 3, k, jc, ic))) * g3;
+                if (k == 0) {
+                    val += static_cast<double>(static_cast<float>(xpp(m, jc, ic))) * gp;
+                }
+                alpha_out(k, jc, ic) = psc * val;
+            });
+    }
+
+    // Fused dx_f += scale * P( x'_m o alpha_in )
+    void prolong_accumulate_member_(int m, const View3D<double>& alpha_in,
+                                    DualResFieldSet& dx_f, double scale) const {
+        const int nz = nz_, nyf = ny_f_, nxf = nx_f_, nyc = ny_c_, nxc = nx_c_;
+        const int b  = m * kNumVars3D;
+        const bool uc = use_coast_, ut = use_terrain_;
+        const double idh2 = inv_dh2_;
+        const double eff_scale = scale * pert_scale_;
+        auto lmf = land_mask_f_; auto lmc = land_mask_c_;
+        auto htf = h_topo_f_;    auto htc = h_topo_c_;
+        auto xf3 = dx_f.f3d;     auto xfp = dx_f.psfc;
+        auto xp3 = xp_3d_;       auto xpp = xp_psfc_;
+
+        Kokkos::parallel_for(
+            "dualres.prolong_acc_3d_1m",
+            detail::make_dualres_policy_3d(nz, nyf, nxf),
+            KOKKOS_LAMBDA(int k, int jf, int if_) {
+                const detail::ProlongStencil st = detail::eval_prolong_stencil(
+                    jf, if_, nyf, nxf, nyc, nxc, uc, ut, idh2, lmf, lmc, htf, htc);
+                double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                for (int c = 0; c < 4; ++c) {
+                    const int cj = st.jc[c], ci = st.ic[c];
+                    const double wa = st.w[c] * alpha_in(k, cj, ci);
+                    s0 += wa * static_cast<double>(static_cast<float>(xp3(b + 0, k, cj, ci)));
+                    s1 += wa * static_cast<double>(static_cast<float>(xp3(b + 1, k, cj, ci)));
+                    s2 += wa * static_cast<double>(static_cast<float>(xp3(b + 2, k, cj, ci)));
+                    s3 += wa * static_cast<double>(static_cast<float>(xp3(b + 3, k, cj, ci)));
+                }
+                xf3(0, k, jf, if_) += eff_scale * s0;
+                xf3(1, k, jf, if_) += eff_scale * s1;
+                xf3(2, k, jf, if_) += eff_scale * s2;
+                xf3(3, k, jf, if_) += eff_scale * s3;
+            });
+
+        Kokkos::parallel_for(
+            "dualres.prolong_acc_psfc_1m",
+            detail::make_dualres_policy_2d(nyf, nxf),
+            KOKKOS_LAMBDA(int jf, int if_) {
+                const detail::ProlongStencil st = detail::eval_prolong_stencil(
+                    jf, if_, nyf, nxf, nyc, nxc, uc, ut, idh2, lmf, lmc, htf, htc);
+                double sp = 0.0;
+                for (int c = 0; c < 4; ++c) {
+                    const int cj = st.jc[c], ci = st.ic[c];
+                    sp += st.w[c] * alpha_in(0, cj, ci) *
+                          static_cast<double>(static_cast<float>(xpp(m, cj, ci)));
+                }
+                xfp(jf, if_) += eff_scale * sp;
+            });
+    }
+
+    DualResConfig cfg_{};
+    bool initialized_ = false;
+    bool use_coast_   = false;
+    bool use_terrain_ = false;
+    int nx_f_ = 0, ny_f_ = 0, nz_ = 0;
+    int nx_c_ = 0, ny_c_ = 0;
+    int n_ens_ = 0;
+    int n_passes_ = 2;
+    double dx_c_ = 10000.0, dy_c_ = 10000.0;
+    double beta_x_ = 0.0, beta_y_ = 0.0;
+    double inv_dh2_ = 1.0;
+    double scale_loc_ = 1.0;
+    double pert_scale_ = 1.0;
+
+    // 1D contiguous fine-support ranges for zero-atomic P^T gather
+    View1D<int> fine_i_beg_, fine_i_end_, fine_j_beg_, fine_j_end_;
+
+    // Optional fine & coarse land_mask / h_topo
+    View2D<Real> land_mask_f_, land_mask_c_;
+    View2D<Real> h_topo_f_, h_topo_c_;
+
+    // Precomputed symmetric Thomas factors for L_c^{1/2}
+    View2D<double> cx_, cy_, cp_x_, id_x_, cp_y_, id_y_;
+    View1D<double> wz_, cp_z_, id_z_;
+
+    // Coarse ensemble perturbations in StorageReal (BF16 when ECHO_USE_BF16_STORAGE=1)
+    View4D<StorageReal> xp_3d_;    // (n_ens * 4, nz, ny_c, nx_c)
+    View3D<StorageReal> xp_psfc_;  // (n_ens, ny_c, nx_c)
+
+    // Single-member streaming FP64 localization scratch slab
+    View3D<double> alpha_1m_;      // (nz, ny_c, nx_c)
+};
+
+// ============================================================================
+// CoarseEnsembleStepper & GEPS NetCDF Ingest Helper
+//   Allows a 2 km deterministic run to EITHER:
+//     (a) ingest external coarse GEPS/ensemble NetCDF members, OR
+//     (b) initialize & advance lightweight, flow-dependent, front-/jet-aligned
+//         coarse-grid ensemble perturbations in-process (phase-displacement +
+//         semi-Lagrangian advection on the coarse grid -> 25x-36x fewer cells!).
+// ============================================================================
+struct CoarseStepperConfig {
+    int n_ens = 24;
+    double pos_shift_std_m  = 14000.0;  // Smooth horizontal phase-displacement std [m] (captures front/jet timing error!)
+    double amp_T_std_k      = 0.35;     // Additive synoptic temperature spread [K]
+    double amp_qv_std       = 3.0e-4;   // Additive synoptic moisture spread [kg kg^-1]
+    double amp_uv_std_ms    = 0.8;      // Additive synoptic wind spread [m s^-1]
+    double amp_psfc_std_pa  = 35.0;     // Additive synoptic Psfc spread [Pa]
+    double relax_tau_s      = 21600.0;  // Gentle 6 h relaxation damping timescale [s]
+    uint64_t rng_seed       = 20261223ULL;
+};
+
+class CoarseEnsembleStepper {
+public:
+    CoarseEnsembleStepper() = default;
+
+    // Exact peak VRAM budget [bytes] for CoarseEnsembleStepper (member-streamed step()):
+    //   Stores zero-mean perturbations in StorageReal (BF16/FP32) + coarse background wind (bg_u, bg_v)
+    //   + 1-variable 1-member FP32 advection scratch (75 MiB @ 640x512x60; 0 full-ensemble double-buffering!)
+    static uint64_t compute_stepper_step_vram_bytes(
+        int nx_c, int ny_c, int nz, int n_ens, bool bf16) {
+        if (nx_c <= 0 || ny_c <= 0 || nz <= 0 || n_ens <= 0) return 0ULL;
+        const uint64_t elem_b = bf16 ? 2ULL : 4ULL;
+        const uint64_t n2 = static_cast<uint64_t>(ny_c) * static_cast<uint64_t>(nx_c);
+        const uint64_t n3 = n2 * static_cast<uint64_t>(nz);
+        const uint64_t m  = static_cast<uint64_t>(n_ens);
+        const uint64_t pert_bytes  = (static_cast<uint64_t>(kNumVars3D) * m * n3 + m * n2) * elem_b;
+        const uint64_t bg_uv_bytes = 2ULL * n3 * sizeof(Real);
+        const uint64_t scratch_1v  = (n3 + n2) * sizeof(Real);
+        return pert_bytes + bg_uv_bytes + scratch_1v;
+    }
+
+    // Initialize lean zero-mean StorageReal perturbations from a coarse background field set by
+    // applying smooth flow-dependent horizontal phase displacements (dx_m, dy_m) plus small
+    // additive synoptic spread -> automatically front-/jet-aligned & cross-variable coupled
+    // across all 5 fields (T, qv, u, v, Psfc) while staying strictly < 4.0 GiB on 640x512x60 BF16!
+    void init_from_coarse_background(const DualResEnVarOp& op,
+                                     const DualResFieldSet& bg_coarse,
+                                     const CoarseStepperConfig& scfg = CoarseStepperConfig{}) {
+        scfg_  = scfg;
+        nx_c_  = op.nx_c();
+        ny_c_  = op.ny_c();
+        nz_    = op.nz();
+        n_ens_ = std::max(2, scfg.n_ens);
+        dx_c_  = op.dx_c();
+        dy_c_  = op.dy_c();
+
+        const int ne = n_ens_, nz = nz_, nyc = ny_c_, nxc = nx_c_;
+        pert_3d_   = View4D<StorageReal>("dualres.step_p3d", ne * kNumVars3D, nz, nyc, nxc);
+        pert_psfc_ = View3D<StorageReal>("dualres.step_pps", ne, nyc, nxc);
+        bg_u_      = View3D<Real>("dualres.step_bgu", nz, nyc, nxc);
+        bg_v_      = View3D<Real>("dualres.step_bgv", nz, nyc, nxc);
+
+        auto bf3 = bg_coarse.f3d;
+        auto bps = bg_coarse.psfc;
+        auto bgu = bg_u_;
+        auto bgv = bg_v_;
+        Kokkos::parallel_for(
+            "dualres.step_copy_bg_uv",
+            detail::make_dualres_policy_3d(nz, nyc, nxc),
+            KOKKOS_LAMBDA(int k, int j, int i) {
+                bgu(k, j, i) = static_cast<Real>(bf3(kVarU, k, j, i));
+                bgv(k, j, i) = static_cast<Real>(bf3(kVarV, k, j, i));
+            });
+
+        // Lean 1-member scratch: 1x FP64 localization buffer + 2x FP32 displacement slabs (~293 MiB @ 640x512x60)
+        View3D<double> loc_buf("dualres.step_loc", nz, nyc, nxc);
+        View3D<Real> dx_fld("dualres.step_dx", nz, nyc, nxc);
+        View3D<Real> dy_fld("dualres.step_dy", nz, nyc, nxc);
+
+        const uint64_t seed = scfg.rng_seed;
+        const double inv_dxc = 1.0 / std::max(1.0, dx_c_);
+        const double inv_dyc = 1.0 / std::max(1.0, dy_c_);
+        const double pos_std = scfg.pos_shift_std_m;
+        const double sT = scfg.amp_T_std_k;
+        const double sQ = scfg.amp_qv_std;
+        const double sU = scfg.amp_uv_std_ms;
+        const double sP = scfg.amp_psfc_std_pa;
+
+        auto p3d = pert_3d_;
+        auto pps = pert_psfc_;
+
+        for (int m = 0; m < ne; ++m) {
+            const int b = m * kNumVars3D;
+            const double gx_m = detail::hash_randn(seed, m, 0, 0, 0, 11) * pos_std;
+            const double gy_m = detail::hash_randn(seed, m, 0, 0, 0, 23) * pos_std;
+
+            // Smooth dx field -> dx_fld (FP32)
+            Kokkos::parallel_for(
+                "dualres.step_rng_dx",
+                detail::make_dualres_policy_3d(nz, nyc, nxc),
+                KOKKOS_LAMBDA(int k, int j, int i) {
+                    loc_buf(k, j, i) = detail::hash_randn(seed, m, k, j, i, 101);
+                });
+            op.apply_L_half_1m_inplace(loc_buf);
+            Kokkos::parallel_for(
+                "dualres.step_save_dx",
+                detail::make_dualres_policy_3d(nz, nyc, nxc),
+                KOKKOS_LAMBDA(int k, int j, int i) { dx_fld(k, j, i) = static_cast<Real>(loc_buf(k, j, i)); });
+
+            // Smooth dy field -> dy_fld (FP32)
+            Kokkos::parallel_for(
+                "dualres.step_rng_dy",
+                detail::make_dualres_policy_3d(nz, nyc, nxc),
+                KOKKOS_LAMBDA(int k, int j, int i) {
+                    loc_buf(k, j, i) = detail::hash_randn(seed, m, k, j, i, 202);
+                });
+            op.apply_L_half_1m_inplace(loc_buf);
+            Kokkos::parallel_for(
+                "dualres.step_save_dy",
+                detail::make_dualres_policy_3d(nz, nyc, nxc),
+                KOKKOS_LAMBDA(int k, int j, int i) { dy_fld(k, j, i) = static_cast<Real>(loc_buf(k, j, i)); });
+
+            // Smooth additive synoptic field kept in loc_buf (FP64)
+            Kokkos::parallel_for(
+                "dualres.step_rng_add",
+                detail::make_dualres_policy_3d(nz, nyc, nxc),
+                KOKKOS_LAMBDA(int k, int j, int i) {
+                    loc_buf(k, j, i) = detail::hash_randn(seed, m, k, j, i, 303);
+                });
+            op.apply_L_half_1m_inplace(loc_buf);
+
+            // Warp background & store centered perturbation (x_warped - x_bg) directly in StorageReal
+            Kokkos::parallel_for(
+                "dualres.step_warp_3d",
+                detail::make_dualres_policy_3d(nz, nyc, nxc),
+                KOKKOS_LAMBDA(int k, int j, int i) {
+                    const double dx_v = static_cast<double>(dx_fld(k, j, i));
+                    const double dy_v = static_cast<double>(dy_fld(k, j, i));
+                    const double shift_x = (0.75 * gx_m + 0.35 * pos_std * dx_v) * inv_dxc;
+                    const double shift_y = (0.75 * gy_m + 0.35 * pos_std * dy_v) * inv_dyc;
+                    const double xs = Kokkos::max(0.0, Kokkos::min(static_cast<double>(nxc - 1), static_cast<double>(i) + shift_x));
+                    const double ys = Kokkos::max(0.0, Kokkos::min(static_cast<double>(nyc - 1), static_cast<double>(j) + shift_y));
+                    const int i0 = Kokkos::min(nxc - 1, static_cast<int>(Kokkos::floor(xs)));
+                    const int j0 = Kokkos::min(nyc - 1, static_cast<int>(Kokkos::floor(ys)));
+                    const int i1 = Kokkos::min(nxc - 1, i0 + 1);
+                    const int j1 = Kokkos::min(nyc - 1, j0 + 1);
+                    const double wx = xs - static_cast<double>(i0);
+                    const double wy = ys - static_cast<double>(j0);
+                    const double a = loc_buf(k, j, i);
+
+                    const double dT = (detail::sample_bilin_4d(bf3, kVarT,  k, j0, j1, i0, i1, wy, wx) - bf3(kVarT,  k, j, i)) + sT * a;
+                    const double dQ = (detail::sample_bilin_4d(bf3, kVarQv, k, j0, j1, i0, i1, wy, wx) - bf3(kVarQv, k, j, i)) + sQ * a;
+                    const double dU = (detail::sample_bilin_4d(bf3, kVarU,  k, j0, j1, i0, i1, wy, wx) - bf3(kVarU,  k, j, i)) + sU * dx_v;
+                    const double dV = (detail::sample_bilin_4d(bf3, kVarV,  k, j0, j1, i0, i1, wy, wx) - bf3(kVarV,  k, j, i)) + sU * dy_v;
+
+                    p3d(b + kVarT,  k, j, i) = StorageReal(static_cast<float>(dT));
+                    p3d(b + kVarQv, k, j, i) = StorageReal(static_cast<float>(dQ));
+                    p3d(b + kVarU,  k, j, i) = StorageReal(static_cast<float>(dU));
+                    p3d(b + kVarV,  k, j, i) = StorageReal(static_cast<float>(dV));
+                });
+
+            Kokkos::parallel_for(
+                "dualres.step_warp_psfc",
+                detail::make_dualres_policy_2d(nyc, nxc),
+                KOKKOS_LAMBDA(int j, int i) {
+                    const double dx_v = static_cast<double>(dx_fld(0, j, i));
+                    const double dy_v = static_cast<double>(dy_fld(0, j, i));
+                    const double shift_x = (0.75 * gx_m + 0.35 * pos_std * dx_v) * inv_dxc;
+                    const double shift_y = (0.75 * gy_m + 0.35 * pos_std * dy_v) * inv_dyc;
+                    const double xs = Kokkos::max(0.0, Kokkos::min(static_cast<double>(nxc - 1), static_cast<double>(i) + shift_x));
+                    const double ys = Kokkos::max(0.0, Kokkos::min(static_cast<double>(nyc - 1), static_cast<double>(j) + shift_y));
+                    const int i0 = Kokkos::min(nxc - 1, static_cast<int>(Kokkos::floor(xs)));
+                    const int j0 = Kokkos::min(nyc - 1, static_cast<int>(Kokkos::floor(ys)));
+                    const int i1 = Kokkos::min(nxc - 1, i0 + 1);
+                    const int j1 = Kokkos::min(nyc - 1, j0 + 1);
+                    const double wx = xs - static_cast<double>(i0);
+                    const double wy = ys - static_cast<double>(j0);
+                    const double vp = (1.0 - wy) * ((1.0 - wx) * bps(j0, i0) + wx * bps(j0, i1)) +
+                                      wy * ((1.0 - wx) * bps(j1, i0) + wx * bps(j1, i1));
+                    pps(m, j, i) = StorageReal(static_cast<float>((vp - bps(j, i)) + sP * loc_buf(0, j, i)));
+                });
+        }
+
+        recenter_inplace_();
+    }
+
+    // Advance coarse ensemble perturbations by dt_s via unconditionally stable
+    // member-streamed semi-Lagrangian advection on the coarse grid!
+    // Uses ONLY a single 1-variable 1-member FP32 scratch slab (~75 MiB @ 640x512x60;
+    // ZERO full-ensemble double-buffering -> H100-safe < 3.8 GiB peak!).
+    void step(double dt_s) {
+        if (n_ens_ < 2 || dt_s <= 0.0 || pert_3d_.size() == 0) return;
+        const int ne = n_ens_, nz = nz_, nyc = ny_c_, nxc = nx_c_;
+        const double inv_dxc = 1.0 / std::max(1.0, dx_c_);
+        const double inv_dyc = 1.0 / std::max(1.0, dy_c_);
+        const double damp = (scfg_.relax_tau_s > 0.0) ? std::exp(-dt_s / scfg_.relax_tau_s) : 1.0;
+
+        View3D<Real> tmp3("dualres.step_tmp3", nz, nyc, nxc);
+        View2D<Real> tmp2("dualres.step_tmp2", nyc, nxc);
+        auto bgu = bg_u_;
+        auto bgv = bg_v_;
+        auto p3d = pert_3d_;
+        auto pps = pert_psfc_;
+
+        for (int m = 0; m < ne; ++m) {
+            for (int c = 0; c < kNumVars3D; ++c) {
+                const int slot = m * kNumVars3D + c;
+                Kokkos::parallel_for(
+                    "dualres.step_adv_1m_1v",
+                    detail::make_dualres_policy_3d(nz, nyc, nxc),
+                    KOKKOS_LAMBDA(int k, int j, int i) {
+                        const double xd = Kokkos::max(0.0, Kokkos::min(static_cast<double>(nxc - 1),
+                            static_cast<double>(i) - static_cast<double>(bgu(k, j, i)) * dt_s * inv_dxc));
+                        const double yd = Kokkos::max(0.0, Kokkos::min(static_cast<double>(nyc - 1),
+                            static_cast<double>(j) - static_cast<double>(bgv(k, j, i)) * dt_s * inv_dyc));
+                        const int i0 = Kokkos::min(nxc - 1, static_cast<int>(Kokkos::floor(xd)));
+                        const int j0 = Kokkos::min(nyc - 1, static_cast<int>(Kokkos::floor(yd)));
+                        const int i1 = Kokkos::min(nxc - 1, i0 + 1);
+                        const int j1 = Kokkos::min(nyc - 1, j0 + 1);
+                        const double wx = xd - static_cast<double>(i0);
+                        const double wy = yd - static_cast<double>(j0);
+                        const double v00 = static_cast<double>(static_cast<float>(p3d(slot, k, j0, i0)));
+                        const double v01 = static_cast<double>(static_cast<float>(p3d(slot, k, j0, i1)));
+                        const double v10 = static_cast<double>(static_cast<float>(p3d(slot, k, j1, i0)));
+                        const double v11 = static_cast<double>(static_cast<float>(p3d(slot, k, j1, i1)));
+                        const double val = (1.0 - wy) * ((1.0 - wx) * v00 + wx * v01) +
+                                           wy * ((1.0 - wx) * v10 + wx * v11);
+                        tmp3(k, j, i) = static_cast<Real>(damp * val);
+                    });
+                Kokkos::parallel_for(
+                    "dualres.step_store_1m_1v",
+                    detail::make_dualres_policy_3d(nz, nyc, nxc),
+                    KOKKOS_LAMBDA(int k, int j, int i) {
+                        p3d(slot, k, j, i) = StorageReal(tmp3(k, j, i));
+                    });
+            }
+
+            Kokkos::parallel_for(
+                "dualres.step_adv_1m_psfc",
+                detail::make_dualres_policy_2d(nyc, nxc),
+                KOKKOS_LAMBDA(int j, int i) {
+                    const double xd = Kokkos::max(0.0, Kokkos::min(static_cast<double>(nxc - 1),
+                        static_cast<double>(i) - static_cast<double>(bgu(0, j, i)) * dt_s * inv_dxc));
+                    const double yd = Kokkos::max(0.0, Kokkos::min(static_cast<double>(nyc - 1),
+                        static_cast<double>(j) - static_cast<double>(bgv(0, j, i)) * dt_s * inv_dyc));
+                    const int i0 = Kokkos::min(nxc - 1, static_cast<int>(Kokkos::floor(xd)));
+                    const int j0 = Kokkos::min(nyc - 1, static_cast<int>(Kokkos::floor(yd)));
+                    const int i1 = Kokkos::min(nxc - 1, i0 + 1);
+                    const int j1 = Kokkos::min(nyc - 1, j0 + 1);
+                    const double wx = xd - static_cast<double>(i0);
+                    const double wy = yd - static_cast<double>(j0);
+                    const double v00 = static_cast<double>(static_cast<float>(pps(m, j0, i0)));
+                    const double v01 = static_cast<double>(static_cast<float>(pps(m, j0, i1)));
+                    const double v10 = static_cast<double>(static_cast<float>(pps(m, j1, i0)));
+                    const double v11 = static_cast<double>(static_cast<float>(pps(m, j1, i1)));
+                    const double val = (1.0 - wy) * ((1.0 - wx) * v00 + wx * v01) +
+                                       wy * ((1.0 - wx) * v10 + wx * v11);
+                    tmp2(j, i) = static_cast<Real>(damp * val);
+                });
+            Kokkos::parallel_for(
+                "dualres.step_store_1m_psfc",
+                detail::make_dualres_policy_2d(nyc, nxc),
+                KOKKOS_LAMBDA(int j, int i) {
+                    pps(m, j, i) = StorageReal(tmp2(j, i));
+                });
+        }
+
+        recenter_inplace_();
+    }
+
+    // Bind stepper's lean StorageReal perturbations directly into DualResEnVarOp (0 B duplicate copy!)
+    void bind_to_operator(DualResEnVarOp& op) const {
+        op.bind_coarse_perturbations(pert_3d_, pert_psfc_, n_ens_, /*apply_norm_and_infl=*/true);
+    }
+
+    // Ingest external coarse GEPS / ensemble NetCDF file with dimensions:
+    //   T(ens, z, y, x), qv(ens, z, y, x), u(ens, z, y, x), v(ens, z, y, x), psfc(ens, y, x)
+    // Returns false cleanly if file missing, shape mismatch, or NetCDF disabled.
+    static bool load_geps_ensemble_netcdf(const std::string& path,
+                                          int expected_n_ens,
+                                          int expected_nz,
+                                          int expected_ny_c,
+                                          int expected_nx_c,
+                                          CoarseEnsembleMembers& out) {
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+        int ncid = -1;
+        if (nc_open(path.c_str(), NC_NOWRITE, &ncid) != NC_NOERR) return false;
+        auto close_guard = [&]() { if (ncid >= 0) { nc_close(ncid); ncid = -1; } };
+
+        int vT = -1, vQ = -1, vU = -1, vV = -1, vP = -1;
+        if (nc_inq_varid(ncid, "T", &vT) != NC_NOERR &&
+            nc_inq_varid(ncid, "theta", &vT) != NC_NOERR) { close_guard(); return false; }
+        if (nc_inq_varid(ncid, "qv", &vQ) != NC_NOERR ||
+            nc_inq_varid(ncid, "u",  &vU) != NC_NOERR ||
+            nc_inq_varid(ncid, "v",  &vV) != NC_NOERR) { close_guard(); return false; }
+        if (nc_inq_varid(ncid, "psfc", &vP) != NC_NOERR &&
+            nc_inq_varid(ncid, "Psfc", &vP) != NC_NOERR) { close_guard(); return false; }
+
+        int ndims = 0;
+        int dimids[4] = {-1, -1, -1, -1};
+        if (nc_inq_varndims(ncid, vT, &ndims) != NC_NOERR || ndims != 4 ||
+            nc_inq_vardimid(ncid, vT, dimids) != NC_NOERR) { close_guard(); return false; }
+        size_t dims[4] = {0, 0, 0, 0};
+        for (int d = 0; d < 4; ++d) {
+            if (nc_inq_dimlen(ncid, dimids[d], &dims[d]) != NC_NOERR) { close_guard(); return false; }
+        }
+        const int ne = static_cast<int>(dims[0]);
+        const int nz = static_cast<int>(dims[1]);
+        const int ny = static_cast<int>(dims[2]);
+        const int nx = static_cast<int>(dims[3]);
+        if ((expected_n_ens > 0 && ne != expected_n_ens) ||
+            (expected_nz > 0 && nz != expected_nz) ||
+            (expected_ny_c > 0 && ny != expected_ny_c) ||
+            (expected_nx_c > 0 && nx != expected_nx_c)) {
+            close_guard();
+            return false;
+        }
+
+        out = CoarseEnsembleMembers("dualres.geps", ne, nz, ny, nx);
+        const size_t n4 = static_cast<size_t>(ne) * static_cast<size_t>(nz) *
+                          static_cast<size_t>(ny) * static_cast<size_t>(nx);
+        const size_t n3 = static_cast<size_t>(ne) * static_cast<size_t>(ny) * static_cast<size_t>(nx);
+        std::vector<float> buf4(n4, 0.0f);
+        std::vector<float> buf3(n3, 0.0f);
+
+        auto load_4d = [&](int vid, View4D<Real>& dst) -> bool {
+            if (nc_get_var_float(ncid, vid, buf4.data()) != NC_NOERR) return false;
+            auto h = Kokkos::create_mirror_view(dst);
+            size_t idx = 0;
+            for (int m = 0; m < ne; ++m)
+                for (int k = 0; k < nz; ++k)
+                    for (int j = 0; j < ny; ++j)
+                        for (int i = 0; i < nx; ++i)
+                            h(m, k, j, i) = static_cast<Real>(buf4[idx++]);
+            Kokkos::deep_copy(dst, h);
+            return true;
+        };
+
+        if (!load_4d(vT, out.T) || !load_4d(vQ, out.qv) ||
+            !load_4d(vU, out.u) || !load_4d(vV, out.v)) {
+            close_guard();
+            return false;
+        }
+        if (nc_get_var_float(ncid, vP, buf3.data()) != NC_NOERR) { close_guard(); return false; }
+        {
+            auto h = Kokkos::create_mirror_view(out.psfc);
+            size_t idx = 0;
+            for (int m = 0; m < ne; ++m)
+                for (int j = 0; j < ny; ++j)
+                    for (int i = 0; i < nx; ++i)
+                        h(m, j, i) = static_cast<Real>(buf3[idx++]);
+            Kokkos::deep_copy(out.psfc, h);
+        }
+
+        close_guard();
+        return true;
+#else
+        (void)path; (void)expected_n_ens; (void)expected_nz;
+        (void)expected_ny_c; (void)expected_nx_c; (void)out;
+        return false;
+#endif
+    }
+
+    int n_ens() const { return n_ens_; }
+    const View4D<StorageReal>& pert_3d()   const { return pert_3d_; }
+    const View3D<StorageReal>& pert_psfc() const { return pert_psfc_; }
+
+private:
+    void recenter_inplace_() {
+        const int ne = n_ens_, nz = nz_, nyc = ny_c_, nxc = nx_c_;
+        const double inv_ne = 1.0 / static_cast<double>(ne);
+        auto p3d = pert_3d_;
+        auto pps = pert_psfc_;
+
+        Kokkos::parallel_for(
+            "dualres.step_recenter_3d",
+            detail::make_dualres_policy_3d(nz, nyc, nxc),
+            KOKKOS_LAMBDA(int k, int j, int i) {
+                double m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0;
+                for (int m = 0; m < ne; ++m) {
+                    const int b = m * kNumVars3D;
+                    m0 += static_cast<double>(static_cast<float>(p3d(b + 0, k, j, i)));
+                    m1 += static_cast<double>(static_cast<float>(p3d(b + 1, k, j, i)));
+                    m2 += static_cast<double>(static_cast<float>(p3d(b + 2, k, j, i)));
+                    m3 += static_cast<double>(static_cast<float>(p3d(b + 3, k, j, i)));
+                }
+                m0 *= inv_ne; m1 *= inv_ne; m2 *= inv_ne; m3 *= inv_ne;
+                for (int m = 0; m < ne; ++m) {
+                    const int b = m * kNumVars3D;
+                    p3d(b + 0, k, j, i) = StorageReal(static_cast<float>(static_cast<double>(static_cast<float>(p3d(b + 0, k, j, i))) - m0));
+                    p3d(b + 1, k, j, i) = StorageReal(static_cast<float>(static_cast<double>(static_cast<float>(p3d(b + 1, k, j, i))) - m1));
+                    p3d(b + 2, k, j, i) = StorageReal(static_cast<float>(static_cast<double>(static_cast<float>(p3d(b + 2, k, j, i))) - m2));
+                    p3d(b + 3, k, j, i) = StorageReal(static_cast<float>(static_cast<double>(static_cast<float>(p3d(b + 3, k, j, i))) - m3));
+                }
+            });
+
+        Kokkos::parallel_for(
+            "dualres.step_recenter_psfc",
+            detail::make_dualres_policy_2d(nyc, nxc),
+            KOKKOS_LAMBDA(int j, int i) {
+                double mp = 0.0;
+                for (int m = 0; m < ne; ++m) mp += static_cast<double>(static_cast<float>(pps(m, j, i)));
+                mp *= inv_ne;
+                for (int m = 0; m < ne; ++m) {
+                    pps(m, j, i) = StorageReal(static_cast<float>(static_cast<double>(static_cast<float>(pps(m, j, i))) - mp));
+                }
+            });
+    }
+
+    CoarseStepperConfig scfg_{};
+    int nx_c_ = 0, ny_c_ = 0, nz_ = 0, n_ens_ = 0;
+    double dx_c_ = 10000.0, dy_c_ = 10000.0;
+    View4D<StorageReal> pert_3d_;    // (n_ens * 4, nz, ny_c, nx_c) zero-mean BF16/FP32 perturbations
+    View3D<StorageReal> pert_psfc_;  // (n_ens, ny_c, nx_c)
+    View3D<Real> bg_u_, bg_v_;       // (nz, ny_c, nx_c)
+};
+
+}  // namespace echo::da
