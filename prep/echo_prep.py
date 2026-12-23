@@ -306,7 +306,11 @@ def derive_v5_static_geo_fields(
         lake_depth = np.asarray(bio["lake_depth"], dtype=np.float32)
     else:
         lake_depth = estimate_lake_depth_2d(lat, lon, lm, h_topo=ht)
-    lake_depth = np.where(water, np.clip(lake_depth, 2.0, 250.0), np.float32(0.0)).astype(np.float32)
+    lake_depth = np.where(
+        water & (lake_depth > np.float32(0.0)),
+        np.clip(lake_depth, 2.0, 250.0),
+        np.float32(0.0),
+    ).astype(np.float32)
 
     if "gvf" in src:
         gvf = np.clip(np.asarray(src["gvf"], dtype=np.float32), 0.0, 1.0)

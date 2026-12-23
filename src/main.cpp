@@ -292,16 +292,17 @@ EnsembleMeanSnapshot snapshot_ensemble_mean(const echo::State& state, bool inclu
 void recenter_ensemble_to_mean(const EnsembleMeanSnapshot& target,
                                echo::State& state,
                                bool include_w,
-                               bool include_sfc) {
+                               bool include_sfc,
+                               bool include_q = true) {
     recenter_4d_to_mean(target.u, state.u, false);
     recenter_4d_to_mean(target.v, state.v, false);
     if (include_w) recenter_4d_to_mean(target.w, state.w, false);
     recenter_4d_to_mean(target.theta_p, state.theta_p, false);
     recenter_4d_to_mean(target.pi_p, state.pi_p, false);
-    recenter_4d_to_mean(target.qv, state.qv, true);
+    if (include_q) recenter_4d_to_mean(target.qv, state.qv, true);
     if (include_sfc && target.has_sfc) {
         recenter_3d_to_mean(target.t2m, state.sfc.t2m, false);
-        recenter_3d_to_mean(target.q2m, state.sfc.q2m, true);
+        if (include_q) recenter_3d_to_mean(target.q2m, state.sfc.q2m, true);
         recenter_3d_to_mean(target.u10m, state.sfc.u10m, false);
         recenter_3d_to_mean(target.v10m, state.sfc.v10m, false);
     }
@@ -1068,7 +1069,23 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         int hybrid_obs_used  = 0;
         EnsembleMeanSnapshot envar_mean;
         if (run_hybrid_envar_warm) {
-            EnsembleMeanSnapshot prior_mean = snapshot_ensemble_mean(*state, mcfg.enable_surface);
+            const bool need_prior_restore = !letkf_obs.empty();
+            EnsembleMeanSnapshot prior_mean;
+            echo::View4D<echo::Real> prior_qv;
+            echo::View3D<echo::Real> prior_q2m;
+            if (need_prior_restore) {
+                prior_mean = snapshot_ensemble_mean(*state, mcfg.enable_surface);
+                // Snapshot exact member-wise qv & q2m before 3D/EnVar because apply_3dvar_increments_gpu
+                // nonlinearly clamps qv in [0, 0.94*qsat] & q2m >= 0; mean-shifting cannot undo clipping.
+                prior_qv = echo::View4D<echo::Real>(
+                    "main.prior_qv", state->n_ens, state->nz, state->ny_tot, state->nx_tot);
+                Kokkos::deep_copy(prior_qv, state->qv);
+                if (mcfg.enable_surface) {
+                    prior_q2m = echo::View3D<echo::Real>(
+                        "main.prior_q2m", state->n_ens, state->ny_tot, state->nx_tot);
+                    Kokkos::deep_copy(prior_q2m, state->sfc.q2m);
+                }
+            }
             echo::io::Balanced3DVarConfig vcfg{};
             vcfg.hybrid_beta  = t1.hybrid_envar_beta;
             vcfg.enable_varbc = t1.enable_varbc;
@@ -1083,11 +1100,14 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 if (vstats.n_abi_used > 0 && t1.enable_varbc) varbc_updated = true;
                 envar_mean = snapshot_ensemble_mean(*state, mcfg.enable_surface);
                 if (mcfg.enable_surface) restore_soil0_skin(bg_tskin, bg_tsoil0, *state);
-                if (!letkf_obs.empty()) {
-                    // Restore exact prior mean so Morphing LETKF computes unbiased perturbations & shifts
-                    recenter_ensemble_to_mean(prior_mean, *state, true, mcfg.enable_surface);
+                if (need_prior_restore) {
+                    // Restore exact unclipped member moisture + linear prior means before Morphing LETKF
+                    Kokkos::deep_copy(state->qv, prior_qv);
+                    if (mcfg.enable_surface) Kokkos::deep_copy(state->sfc.q2m, prior_q2m);
+                    recenter_ensemble_to_mean(prior_mean, *state, true, mcfg.enable_surface, /*include_q=*/false);
                 }
             }
+            // prior_mean, prior_qv, prior_q2m destruct immediately at block exit before LETKF allocates!
         }
 
         int letkf_assimilated = 0;
@@ -1411,6 +1431,15 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         EnsembleMeanSnapshot envar4d_mean;
         if (t1.hybrid_envar_beta > 0.0) {
             EnsembleMeanSnapshot prior4d_mean = snapshot_ensemble_mean(*state, mcfg.enable_surface);
+            echo::View4D<echo::Real> prior4d_qv(
+                "main.prior4d_qv", state->n_ens, state->nz, state->ny_tot, state->nx_tot);
+            Kokkos::deep_copy(prior4d_qv, state->qv);
+            echo::View3D<echo::Real> prior4d_q2m;
+            if (mcfg.enable_surface) {
+                prior4d_q2m = echo::View3D<echo::Real>(
+                    "main.prior4d_q2m", state->n_ens, state->ny_tot, state->nx_tot);
+                Kokkos::deep_copy(prior4d_q2m, state->sfc.q2m);
+            }
             echo::io::Balanced3DVarConfig vcfg_4d{};
             vcfg_4d.hybrid_beta  = t1.hybrid_envar_beta;
             vcfg_4d.enable_varbc = t1.enable_varbc;
@@ -1425,8 +1454,11 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 if (vstats_4d.n_abi_used > 0 && t1.enable_varbc) varbc_updated = true;
                 envar4d_mean = snapshot_ensemble_mean(*state, mcfg.enable_surface);
                 if (mcfg.enable_surface) restore_soil0_skin(bg_tskin_4d, bg_tsoil0_4d, *state);
-                recenter_ensemble_to_mean(prior4d_mean, *state, true, mcfg.enable_surface);
+                Kokkos::deep_copy(state->qv, prior4d_qv);
+                if (mcfg.enable_surface) Kokkos::deep_copy(state->sfc.q2m, prior4d_q2m);
+                recenter_ensemble_to_mean(prior4d_mean, *state, true, mcfg.enable_surface, /*include_q=*/false);
             }
+            // prior4d_mean, prior4d_qv, prior4d_q2m destruct before assimilate_4d_letkf allocates!
         }
 
         echo::da::LETKFConfig lcfg_4d;

@@ -553,6 +553,18 @@ class TestPythonV5Pipeline(unittest.TestCase):
             self.assertTrue(np.all(v5["soil_type"][water] == 0.0))
             self.assertTrue(np.all((v5["soil_type"][land] >= 1.0) & (v5["soil_type"][land] <= 12.0)))
 
+            # Fixed-SST ocean contract: caller-supplied lake_depth == 0.0 on water MUST stay 0.0 (FLake-lite OFF)
+            mixed_ld = np.zeros((ny, nx), dtype=np.float32)
+            mixed_ld[0, 0] = 0.0    # Fixed-SST ocean cell -> must remain 0.0!
+            mixed_ld[1, 1] = 18.0   # Inland lake cell -> preserved in [2, 250] m
+            v5_ocean = echo_prep.derive_v5_static_geo_fields(
+                coords["lat"], coords["lon"], land_mask, h_topo,
+                geo={"forest_frac": v5["forest_frac"], "urban_frac": v5["urban_frac"], "lake_depth": mixed_ld},
+                cycle_utc=cyc, cache_dir=td,
+            )
+            self.assertEqual(float(v5_ocean["lake_depth"][0, 0]), 0.0)
+            self.assertAlmostEqual(float(v5_ocean["lake_depth"][1, 1]), 18.0, places=3)
+
             # Verify write_echo_init writes all 5 v5 static geo fields into NetCDF
             init_nc = Path(td) / "echo_init.nc"
             fields = {
