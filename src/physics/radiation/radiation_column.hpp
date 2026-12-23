@@ -584,6 +584,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
     constexpr bool has_topo_rad  = requires(const RadColumnAccessor& c) {
         c.slope_x(); c.slope_y(); c.sky_view();
     };
+    constexpr bool has_snow_age  = requires(const RadColumnAccessor& c) { c.snow_age_days(); };
     (void)enable_smoke_rad;
 
     // Optional W3.3B wildfire smoke column AOD pre-pass with exact proportional cap (AOD_550 <= 4.0).
@@ -613,11 +614,20 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
     Real f_wat  = Kokkos::max(Real(0.0), Real(1.0) - f_land - f_ice);
     Real f_snow   = Kokkos::min(Real(1.0), col.snow_swe() / Real(25.0));
     Real alb_base = col.albedo_land();
+    Real alb_sn_target = Real(0.55);
+    if constexpr (has_snow_age) {
+        const Real raw_age = col.snow_age_days();
+        if (Kokkos::isfinite(raw_age) && raw_age >= Real(0.0)) {
+            // Align with Surface v5 prognostic snowpack albedo (0.82 fresh -> 0.55 aged, tau = 4 d)
+            // while preserving exact 0-ULP default-off parity when snow_age_days < 0 (sentinel).
+            alb_sn_target = Real(0.55) + Real(0.27) * rad_fast_exp(-raw_age / Real(4.0));
+        }
+    }
     // Smooth canopy-safe snow albedo blending: eliminates the +158 W/m^2 step cliff at
     // alb_base == 0.24 so fresh snow brightens bright Plains/Rockies terrain (alb_base 0.24-0.32)
     // without double-counting already snow-covered forested GDPS albedos (>= 0.34).
     Real w_bare   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.34) - alb_base) / Real(0.12)));
-    Real alb_snow = (Real(1.0) - f_snow) * alb_base + f_snow * Kokkos::max(alb_base, Real(0.55));
+    Real alb_snow = (Real(1.0) - f_snow) * alb_base + f_snow * Kokkos::max(alb_base, alb_sn_target);
     Real alb_l    = alb_base + w_bare * (alb_snow - alb_base);
     Real alb_sfc = f_land * alb_l + f_ice * Real(0.65) + f_wat * Real(0.07);
     // Established winter snowpack (> 5 mm SWE) acts as a near-blackbody IR emitter (emissivity ~0.985)
@@ -847,17 +857,39 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
     Real sw_dn_sfc = Real(0.0);
 
     if (mu0 > Real(0.01)) {
+        // Calibrated 4-band x 2-term correlated-k SW clear-sky gas optics matching ICRCCM / RRTMG
+        // clear-sky surface SW_dn transmittance (~0.62-0.65 at mu0=0.20, ~0.69-0.71 at mu0=0.35,
+        // ~0.73-0.76 at mu0=0.474, ~0.77-0.80 at mu0=0.80 for PWAT=27 mm, O3=316 DU, alb=0.16):
+        //   Band 0 (UV,   7%, 0.20-0.40 um): g=0 UV-A (68%, weak O3) vs g=1 UV-B/C (32%, strong O3)
+        //   Band 1 (Vis, 41%, 0.40-0.70 um): 1-term Chappuis O3 + weak H2O + Rayleigh
+        //   Band 2 (NIR1, 33%, 0.70-1.30 um): g=0 window (76%) vs g=1 H2O absorption band (24%)
+        //   Band 3 (NIR2, 19%, 1.30-4.00 um): g=0 1.6/2.2 um windows (54%) vs g=1 opaque H2O/CO2 bands (46%)
         constexpr Real sw_frac[4]    = {Real(0.07), Real(0.41), Real(0.33), Real(0.19)};
-        constexpr Real sw_gw[2]      = {Real(0.72), Real(0.28)};
-        constexpr Real sw_kh2o[4][2] = {
-            {Real(0.0),    Real(0.0)},
-            {Real(0.0002), Real(0.0012)},
-            {Real(0.003),  Real(0.055)},
-            {Real(0.035),  Real(0.55)}
+        constexpr Real sw_gw[4][2]   = {
+            {Real(0.68), Real(0.32)},
+            {Real(1.00), Real(0.00)},
+            {Real(0.76), Real(0.24)},
+            {Real(0.54), Real(0.46)}
         };
-        constexpr Real sw_ko3[4]   = {Real(220.0), Real(6.0), Real(0.2), Real(0.0)};
-        constexpr Real sw_kco2[4]  = {Real(0.0), Real(0.0), Real(2.0e-6), Real(3.5e-5)};
-        constexpr Real sw_kray[4]  = {Real(4.2e-5), Real(1.0e-5), Real(1.6e-6), Real(2.5e-7)};
+        constexpr Real sw_kh2o[4][2] = {
+            {Real(0.0),     Real(0.0)},
+            {Real(0.00015), Real(0.0)},
+            {Real(0.00035), Real(0.032)},
+            {Real(0.0018),  Real(0.45)}
+        };
+        constexpr Real sw_ko3[4][2]  = {
+            {Real(1.2),  Real(420.0)},
+            {Real(2.0),  Real(0.0)},
+            {Real(0.1),  Real(0.1)},
+            {Real(0.0),  Real(0.0)}
+        };
+        constexpr Real sw_kco2[4][2] = {
+            {Real(0.0),    Real(0.0)},
+            {Real(0.0),    Real(0.0)},
+            {Real(1.0e-6), Real(1.0e-6)},
+            {Real(3.0e-6), Real(4.5e-5)}
+        };
+        constexpr Real sw_kray[4]  = {Real(3.6e-5), Real(9.2e-6), Real(1.5e-6), Real(2.5e-7)};
         constexpr Real sw_ssa_l[4] = {Real(0.9999), Real(0.9999), Real(0.994), Real(0.960)};
         constexpr Real sw_ssa_i[4] = {Real(0.9999), Real(0.9999), Real(0.985), Real(0.920)};
         constexpr Real g_cld       = Real(0.85);
@@ -868,9 +900,9 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
         const Real inv_ctot    = do_cld_sub ? (Real(1.0) / c_tot) : Real(0.0);
 
         for (int b = 0; b < 4; ++b) {
-            const int n_g = (b >= 2) ? 2 : 1;
+            const int n_g = (b != 1) ? 2 : 1;
             for (int g = 0; g < n_g; ++g) {
-                Real w_bg = sw_frac[b] * ((n_g == 2) ? sw_gw[g] : Real(1.0));
+                Real w_bg = sw_frac[b] * sw_gw[b][g];
                 Real f_toa = SOLAR_S0 * mu0 * w_bg;
 
                 // Evaluate clear and cloudy subcolumns sequentially reusing (tmp0=r_bot, tmp1=t_eff)
@@ -888,8 +920,8 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                         const Real air_m = scr.u_air(k);
                         Real tau_gas = Real(0.0);
                         if (sw_has_h2o) tau_gas += sw_kh2o[b][g] * scr.u_h2o(k) * s_pf;
-                        if (sw_has_o3)  tau_gas += sw_ko3[b] * ozone_mmr_profile(pf_k) * air_m;
-                        if (sw_has_co2) tau_gas += sw_kco2[b] * air_m * pf_k;
+                        if (sw_has_o3)  tau_gas += sw_ko3[b][g] * ozone_mmr_profile(pf_k) * air_m;
+                        if (sw_has_co2) tau_gas += sw_kco2[b][g] * air_m * pf_k;
                         const Real tau_ray = sw_kray[b] * air_m;
                         const Real tau_c0  = tau_gas + tau_ray;
                         const Real w0_c0   = (tau_c0 > Real(1.0e-12)) ? (tau_ray / tau_c0) : Real(0.0);

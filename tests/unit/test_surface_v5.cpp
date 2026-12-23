@@ -274,6 +274,7 @@ struct CoupledV5Col {
     echo::Real rho_snow() const    { return rhosn_v; }
     echo::Real& snow_liq()         { return snliq_v; }
     echo::Real& snow_age_days()    { return snage_v; }
+    echo::Real snow_age_days() const { return snage_v; }
     echo::Real& t_veg()            { return tveg_v; }
     echo::Real t_veg() const       { return tveg_v; }
     echo::Real& lake_t_ml()        { return lake_tml_v; }
@@ -1233,6 +1234,204 @@ void test_v5_stable_bl_decoupled_drag() {
           "W3.4 (F1): Decoupled stable psi_m vs psi_h & exact taux/tauy vs ustar drag consistency across all v5 tiles");
 }
 
+// ============================================================================
+// (g) v5.2 Fixes: Snow Cold-Start/Partial-Cover, Soil k_soil/Canopy/Arid ET, & FLake-lite Init
+// ============================================================================
+void test_v52_snow_soil_canopy_flake_fixes() {
+    std::cout << "\n[Test G] v5.2 Surface Fixes: Partial Snow No-Cliff, Aged Cold-Start, Soil/Canopy/Arid ET, & FLake Init\n";
+
+    // G1. Aged cold-start snowpack lazy init (rho=240, age=3.5 -> k_sn~0.165, alb~0.66), fresh snowfall preserved,
+    //     & partial snow sweep swe = 0, 2, 5, 10 mm has ZERO cold cliff (|dT| < 1.0 K) and no 273.15 K bare-soil clamp!
+    {
+        // Cold start with pre-existing snow (t_snow0=-1, even if caller left rho=100, age=0)
+        SurfaceV5Col c_cold;
+        c_cold.swe_v = echo::Real(50.0);
+        c_cold.tsnow0_v = echo::Real(-1.0);
+        c_cold.tsnow1_v = echo::Real(-1.0);
+        c_cold.rhosn_v = echo::Real(100.0);
+        c_cold.snage_v = echo::Real(0.0);
+        c_cold.tskin_v = echo::Real(268.0);
+        for (int l = 0; l < 4; ++l) c_cold.tsoil[l] = echo::Real(270.0);
+        c_cold.th1_v = echo::Real(268.0);
+        c_cold.lwd_v = echo::Real(215.0);
+        echo::surface::step_surface_column(c_cold, 60.0);
+        const double k_sn_cold = static_cast<double>(echo::surface::snow_thermal_conductivity(
+            static_cast<echo::SolverReal>(c_cold.rhosn_v)));
+        const double alb_cold  = static_cast<double>(echo::surface::snow_albedo_from_age(c_cold.snage_v));
+
+        // Fresh snowfall onto bare ground (swe_before == 0 -> must keep fresh 80..120 kg/m^3, age ~ 0!)
+        SurfaceV5Col c_fresh;
+        c_fresh.swe_v = echo::Real(0.0);
+        c_fresh.tsnow0_v = echo::Real(-1.0);
+        c_fresh.tsnow1_v = echo::Real(-1.0);
+        c_fresh.tskin_v = echo::Real(268.0);
+        for (int l = 0; l < 4; ++l) c_fresh.tsoil[l] = echo::Real(270.0);
+        c_fresh.th1_v = echo::Real(268.0);
+        c_fresh.lwd_v = echo::Real(220.0);
+        echo::surface::step_surface_column(c_fresh, 60.0, echo::Real(15.0));
+
+        // Partial snow sweep swe = 0, 2, 5, 10 mm over 6h clear winter night
+        auto run_partial_night = [](double swe_mm) {
+            SurfaceV5Col c;
+            c.swe_v = static_cast<echo::Real>(swe_mm);
+            c.tsnow0_v = echo::Real(-1.0);
+            c.tsnow1_v = echo::Real(-1.0);
+            c.gvf_v = echo::Real(0.35);
+            c.soil_type_v = 4;
+            c.qsoil[0] = echo::Real(0.06);  // Winter low liquid-only q_soil (tests k_soil decoupling too!)
+            c.tskin_v = echo::Real(271.5);
+            for (int l = 0; l < 4; ++l) c.tsoil[l] = echo::Real(272.0);
+            c.th1_v = echo::Real(271.0);
+            c.qv1_v = echo::Real(0.0025);
+            c.u1_v  = echo::Real(3.5);
+            c.swd_v = echo::Real(0.0);
+            c.swn_v = echo::Real(0.0);
+            c.lwd_v = echo::Real(215.0);
+            for (int s = 0; s < 360; ++s) echo::surface::step_surface_column(c, 60.0);
+            return static_cast<double>(c.t2_v);
+        };
+        const double t2_sw0  = run_partial_night(0.0);
+        const double t2_sw2  = run_partial_night(2.0);
+        const double t2_sw5  = run_partial_night(5.0);
+        const double t2_sw10 = run_partial_night(10.0);
+        const double max_cliff = std::max({std::abs(t2_sw2 - t2_sw0),
+                                           std::abs(t2_sw5 - t2_sw0),
+                                           std::abs(t2_sw10 - t2_sw0)});
+
+        // Mild sunny afternoon partial snow (swe = 5 mm -> f_snow = 0.20, 80% bare soil) must NOT clamp to 273.15 K
+        SurfaceV5Col c_mild;
+        c_mild.swe_v = echo::Real(5.0);
+        c_mild.tsnow0_v = echo::Real(-1.0);
+        c_mild.tsnow1_v = echo::Real(-1.0);
+        c_mild.gvf_v = echo::Real(0.30);
+        c_mild.soil_type_v = 4;
+        c_mild.tskin_v = echo::Real(275.0);
+        for (int l = 0; l < 4; ++l) c_mild.tsoil[l] = echo::Real(275.0);
+        c_mild.th1_v = echo::Real(278.0);
+        c_mild.qv1_v = echo::Real(0.0035);
+        c_mild.u1_v  = echo::Real(4.0);
+        c_mild.swd_v = echo::Real(480.0);
+        c_mild.swn_v = echo::Real(340.0);
+        c_mild.lwd_v = echo::Real(280.0);
+        for (int s = 0; s < 120; ++s) echo::surface::step_surface_column(c_mild, 60.0);
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [G1] Cold-start aged snow: rho=" << c_cold.rhosn_v << " kg/m^3, age=" << c_cold.snage_v
+                  << " d, k_sn=" << k_sn_cold << " W/m/K, alb=" << alb_cold
+                  << " | fresh snow: rho=" << c_fresh.rhosn_v << ", age=" << c_fresh.snage_v
+                  << " | 6h night T2m(0/2/5/10mm)=(" << std::setprecision(2) << t2_sw0 << "/"
+                  << t2_sw2 << "/" << t2_sw5 << "/" << t2_sw10 << " K, max|dT|=" << max_cliff
+                  << " K) | mild sun 5mm T_skin=" << c_mild.tskin_v << " K\n";
+        check(c_cold.rhosn_v >= 235.0f && c_cold.rhosn_v <= 245.0f &&
+                  c_cold.snage_v >= 3.4f && c_cold.snage_v <= 3.6f &&
+                  k_sn_cold >= 0.15 && k_sn_cold <= 0.18 && alb_cold >= 0.64 && alb_cold <= 0.69 &&
+                  c_fresh.rhosn_v >= 80.0f && c_fresh.rhosn_v <= 120.0f && c_fresh.snage_v < 0.05f &&
+                  max_cliff < 1.0 && c_mild.tskin_v > 274.5f,
+              "v5.2 (G1): Aged cold-start snowpack init, fresh-snow preservation, & zero partial-cover cold cliff (<1.0 K)");
+    }
+
+    // G2. Frozen/cold-soil k_soil decoupling, bare/canopy morning warming, & arid soil beta_veg_can bound
+    {
+        const auto sp_silt = echo::surface::usda_soil_props(4);
+        const double k_cold_dry = static_cast<double>(echo::surface::usda_soil_thermal_k(
+            echo::SolverReal(0.03), echo::Real(270.0), sp_silt));
+        const double k_warm_dry = static_cast<double>(echo::surface::usda_soil_thermal_k(
+            echo::SolverReal(0.03), echo::Real(290.0), sp_silt));
+        const double k_moist    = static_cast<double>(echo::surface::usda_soil_thermal_k(
+            echo::SolverReal(0.30), echo::Real(288.0), sp_silt));
+        const double f_sm_arid  = static_cast<double>(echo::surface::canopy_stomatal_moisture_factor(
+            echo::Real(0.04), true, sp_silt.theta_wilt, sp_silt.theta_fc));
+        const double f_sm_moist = static_cast<double>(echo::surface::canopy_stomatal_moisture_factor(
+            echo::Real(0.28), true, sp_silt.theta_wilt, sp_silt.theta_fc));
+
+        // 3h morning solar ramp over vegetated moist soil vs arid desert soil
+        auto run_morning = [](double q0, double t0) {
+            SurfaceV5Col c;
+            c.gvf_v = echo::Real(0.45);
+            c.soil_type_v = 4;
+            c.qsoil[0] = static_cast<echo::Real>(q0);
+            c.qsoil[1] = static_cast<echo::Real>(q0);
+            c.tskin_v = static_cast<echo::Real>(t0);
+            c.tveg_v  = static_cast<echo::Real>(t0);
+            for (int l = 0; l < 4; ++l) c.tsoil[l] = static_cast<echo::Real>(t0);
+            c.th1_v = static_cast<echo::Real>(t0);
+            c.qv1_v = echo::Real(0.004);
+            c.u1_v  = echo::Real(4.0);
+            c.lwd_v = echo::Real(280.0);
+            for (int s = 0; s < 180; ++s) {
+                const double frac = (s + 1) / 180.0;
+                c.swd_v = static_cast<echo::Real>(550.0 * frac);
+                c.swn_v = static_cast<echo::Real>(440.0 * frac);
+                echo::surface::step_surface_column(c, 60.0);
+            }
+            return c;
+        };
+        const auto c_moist = run_morning(0.28, 282.0);
+        const auto c_arid  = run_morning(0.04, 294.0);
+        const double dt_warm_moist = static_cast<double>(c_moist.tskin_v) - 282.0;
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [G2] k_soil(silt,q=0.03): cold(270K)=" << k_cold_dry << ", warm(290K)=" << k_warm_dry
+                  << ", moist=" << k_moist << " W/m/K | f_sm(arid/moist)=(" << f_sm_arid << "/" << f_sm_moist
+                  << ") | 3h morning moist: dTskin=+" << std::setprecision(2) << dt_warm_moist
+                  << " K, HFX=" << c_moist.hfx_v << ", LHFX=" << c_moist.lhfx_v
+                  << " W/m^2 | arid: HFX=" << c_arid.hfx_v << ", LHFX=" << c_arid.lhfx_v << " W/m^2\n";
+        check(k_cold_dry >= 1.10 && k_warm_dry >= 0.80 && k_moist >= 1.25 &&
+                  f_sm_arid <= 0.10 && f_sm_moist >= 0.99 &&
+                  dt_warm_moist >= 2.5 && c_moist.hfx_v > 40.0f && c_moist.lhfx_v > 60.0f &&
+                  c_arid.hfx_v > 80.0f && c_arid.hfx_v > 3.0f * c_arid.lhfx_v &&
+                  c_arid.lhfx_v < 0.30f * c_moist.lhfx_v && c_arid.lhfx_v < 45.0f && c_arid.lhfx_v >= 0.0f,
+              "v5.2 (G2): Cold/dry k_soil decoupled from liquid-only q_soil, responsive morning warming, & arid canopy ET bounded");
+    }
+
+    // G3. FLake-lite h_ice init (0.10 * ice_frac, zero 1.5x inflation), nearshore h_ml >= min(D, 4.0 m), & ocean untouched
+    {
+        SurfaceV5Col c_near, c_shal, c_ocn;
+        auto init_w = [](SurfaceV5Col& c, double depth_m, double sst_k, double ice_f) {
+            c.lm_v = echo::Real(0.0);
+            c.lake_d_v = static_cast<echo::Real>(depth_m);
+            c.sst_v = static_cast<echo::Real>(sst_k);
+            c.ice_v = static_cast<echo::Real>(ice_f);
+            c.lake_tml_v  = echo::Real(-1.0);
+            c.lake_hml_v  = echo::Real(-1.0);
+            c.lake_tbot_v = echo::Real(-1.0);
+            c.lake_hice_v = echo::Real(0.0);
+            c.tskin_v = static_cast<echo::Real>(sst_k);
+            c.th1_v = echo::Real(270.0);
+            c.qv1_v = echo::Real(0.002);
+            c.u1_v  = echo::Real(5.0);
+            c.lwd_v = echo::Real(230.0);
+        };
+        init_w(c_near, 6.0, 274.5, 0.40);
+        init_w(c_shal, 2.5, 275.0, 0.00);
+        init_w(c_ocn,  0.0, 276.0, 0.25);
+
+        // dt=0 lazy init check -> exact 1:1 h_ice = 0.10 * ice_frac (zero 1.5x inflation) & h_ml >= min(D, 4.0)
+        echo::surface::step_surface_column(c_near, 0.0);
+        echo::surface::step_surface_column(c_shal, 0.0);
+        echo::surface::step_surface_column(c_ocn,  0.0);
+        const double hice_init = static_cast<double>(c_near.lake_hice_v);
+        const double hml_near0 = static_cast<double>(c_near.lake_hml_v);
+        const double hml_shal0 = static_cast<double>(c_shal.lake_hml_v);
+
+        // Step 12h overnight cold air on nearshore 6 m lake and ocean (lake_depth == 0)
+        for (int s = 0; s < 720; ++s) {
+            echo::surface::step_surface_column(c_near, 60.0);
+            echo::surface::step_surface_column(c_ocn,  60.0);
+        }
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [G3] FLake init: h_ice(ice_f=0.40)=" << hice_init << " m (exp 0.0400), h_ml(D=6m)="
+                  << hml_near0 << " -> 12h:" << c_near.lake_hml_v << " m (>=4.0), h_ml(D=2.5m)="
+                  << hml_shal0 << " m | ocean lake_t_ml=" << c_ocn.lake_tml_v
+                  << " (untouched=-1), ocean sst=" << c_ocn.sst_v << " K\n";
+        check(std::abs(hice_init - 0.04) < 1.0e-5 &&
+                  hml_near0 >= 3.999 && c_near.lake_hml_v >= 3.999f &&
+                  std::abs(hml_shal0 - 2.5) < 1.0e-4 &&
+                  c_ocn.lake_tml_v == echo::Real(-1.0) && c_ocn.sst_v == echo::Real(276.0),
+              "v5.2 (G3): FLake-lite h_ice=0.10*ice_frac (no 1.5x inflation), nearshore h_ml>=min(D,4m), ocean untouched");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1252,6 +1451,7 @@ int main(int argc, char* argv[]) {
         test_w34_urban_canopy(g60);
         test_w34_96h_drift_audit(g60);
         test_v5_stable_bl_decoupled_drag();
+        test_v52_snow_soil_canopy_flake_fixes();
 
         std::cout << "\n=== Surface V5 Summary: " << g_pass << " passed, " << g_fail << " failed ===\n";
     }
