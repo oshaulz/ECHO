@@ -2,27 +2,33 @@
   <img src="assets/echo-logo.svg" alt="ECHO — Explicit Convection & Hydrodynamics Optimizer" width="480">
 </p>
 
-GPU-native, convection-allowing numerical weather prediction (NWP) model and data assimilation system written from scratch in C++20 on [Kokkos](https://github.com/kokkos/kokkos) — zero external physics, linear-algebra, or ML dependencies.
+GPU-native, convection-allowing numerical weather prediction (NWP) model and data assimilation system written from scratch in C++20 on [Kokkos](https://github.com/kokkos/kokkos) — zero external physics, linear-algebra, or ML dependencies in the prognostic core.
 
 ## Highlights
 
 - **Dual Dynamical Cores (`dycore = "gale" | "rk3_hevi"`):**
-  - **ECHO-GALE (default):** Semi-implicit non-hydrostatic finite-volume core (`dt = 60 s`, no acoustic substeps) with AB2 semi-implicit gravity-wave phase accuracy, exact-adjoint 3D SLEVE Helmholtz (BF16/FP32/FP64), Colella–Sekora 4th-order extremum-preserving PPM FFSL transport, `B6-Gated-BE` steep-terrain splitting, Davies LBCs, and spectral nudging.
-  - **RK3-HEVI (baseline):** Fully compressible Wicker–Skamarock RK3 + WENO5-Z + HEVI with CUDA Graphs and optional BF16 storage.
-- **Column Physics:** 1- or 2-category 2-moment P3 microphysics (Macklin rime density, wet-growth `dT_s`, bimodal `ni` guard), MYNN-calibrated 1.5-order TKE + EDMF-M mass-flux PBL with deep-cloud cap, Beljaars (2004) TOFD + subgrid orographic gravity-wave drag (OGWD), Revised MOST surface layer with ECMWF IFS long-tail stability & 4-layer implicit soil/snow coupling, and 2-stream correlated-$k$ SW/LW radiation with aloft low-TKE winter stratocumulus and surface anti-fog protection.
-- **Data Assimilation & Ensembles:** GPU Gratton–Tshimanga RPCG balanced 3D-Var (Daley/WRFDA mesoscale-synoptic covariance partitioning, Buddy/Huber QC, exact coastal land/water mask isolation, open-BC continuity projection, and IAU), CaLDAS screen-level soil DA, HRRR-style cloud analysis, innovation-gated dual-phase LH-IAU, coverage-masked 4D multi-radar gridded DA, 2D DCT-II large-scale warm-cycle blending, GPU 3D/4D-LETKF, and SPPT/SKEB stochastic physics.
-- **Real-Data Pipeline & I/O:** Single-parent ECCC GDPS/GEPS/RDPS (or NOAA RAP/HRRR) drivers, live SWOB-ML / US-METAR / NDBC buoy / radiosonde / AMDAR / NWS Level-III VWP (MSL) & MRMS/GOES ingest, ETOPO DEM + Natural Earth + EarthEnv land cover + GLSEA/OSTIA lake & ocean SST, Zstd CF-1.10 NetCDF-4 output, and live binary streaming.
-- **Portable:** OpenMP, CUDA, ROCm/HIP, SYCL, and optional GPU-aware MPI.
+  - **ECHO-GALE (default):** Semi-implicit non-hydrostatic finite-volume core (`dt = 60 s` at `2 km`, `dt = 30 s` at `1 km`, zero acoustic substeps) with AB2 semi-implicit gravity-wave phase accuracy, exact-adjoint 3D SLEVE Helmholtz (mixed-precision `BF16/FP32` Chebyshev + exact `FP64` defect correction, 22-step Lanczos bounds, 5/6-iter warm-start, `ext_r32` zero-copy aliasing), Colella–Sekora 4th-order extremum-preserving PPM FFSL (`CS08-PPM`) with `16×17` SRAM rings & 256-thread parallel mass-conserving `BFloat16` quantization, `B6-Gated-BE` steep-terrain splitting, CUDA Graph capture, Davies LBCs, and ensemble-safe / global-MPI 2D DCT-II spectral nudging.
+  - **RK3-HEVI (baseline):** Fully compressible Wicker–Skamarock RK3 + WENO5-Z + HEVI with CUDA Graphs and optional `BFloat16` storage.
+- **Column Physics (Shared Single-Source Device Headers):**
+  - **Microphysics:** 1- or 2-category 2-moment and optional **3-moment P3 ice (`--p3-3mom-ice`)** with prognostic 6th-moment reflectivity (`zi1`/`zi2`) & dynamic shape $\mu_i \in [0, 12]$, Macklin rime density, wet-growth `dT_s`, bimodal `ni` nucleation guard, and opt-in **wildfire smoke (`--smoke-aod`, `--smoke-rad`, `--smoke-ccn`)** with wet scavenging, dry deposition, and bounded Twomey CCN activation (`<= 1.5e9 kg^-1`).
+  - **PBL & Radiation:** MYNN-calibrated 1.5-order prognostic TKE + EDMF-M mass-flux PBL with deep-cloud `Km` cap, compact mountain-only Beljaars (2004) TOFD + OGWD, **unified MYNN-EDMF/SHOC-lite subgrid scalar variance (`pbl_subgrid_sigma_s`)** feeding the $C^0$ Chaboureau–Bechtold cloud PDF (fog, marine stratocumulus, Arctic stratus, shallow cumulus with zero altitude/TKE cliff hacks), and 2-stream correlated-$k$ SW/LW radiation (McClatchey `SAW/MLW/MLS` `max|LW_dn err| = 0.30 W/m²`) with calibrated wildfire smoke Delta-Eddington dimming & elevated-plume absorption.
+  - **Surface (`--surface-v5`):** Revised MOST with ECMWF IFS long-tail stability, COARE 3.5 marine roughness, 4-layer implicit soil, **2-layer prognostic snowpack** (`T_snow0/1`, density, liquid refreezing, snow-age albedo) coupled in an unconditionally stable `5×5–7×7` tridiagonal solve, **2-source vegetation/boreal canopy**, **FLake-lite 1D interactive lake model** (`T_ml`, `h_ml`, `T_bot`, `h_ice`), and **single-layer urban canopy** (`< 0.3 K` 96 h drift).
+- **Data Assimilation & Ensembles:**
+  - **Variational & Hybrid DA:** Monotone GPU Gratton–Tshimanga RPCG **Balanced 3D-Var** (`--det-3dvar`) and **Hybrid 3D/4D-EnVar (`--hybrid-envar <beta>`)** with Daley/WRFDA covariance partitioning, exact adjoints (`< 1e-12`), coastal mask isolation (`0.0` leakage), open-BC continuity projection, Buddy/Huber QC, and VRAM-guarded Bloom–Hann IAU.
+  - **Observations & Satellite Radiances:** Live SWOB-ML, US-METAR/ASOS, NDBC buoys, radiosondes, AMDAR, NWS Level-III VWP (MSL), **GPS/GNSS-IPW**, **GOES AMVs**, **high-density Mesonets/RWIS**, and **All-Sky GOES-16/18 ABI radiances (6.2/6.9/7.3/10.3 µm)** with native GPU streaming RT/AD and **Online VarBC (`--varbc`)**.
+  - **Storm-Scale & Ensemble Cycling:** CaLDAS screen-level soil DA, HRRR-style cloud analysis, innovation-gated Dual-Phase LH-IAU, **CMRA V3.1 4D multi-radar gridded DA** (optional `--cmra-sup1-blend`), 2D DCT-II large-scale blending, GPU 3D/4D-LETKF & **Horizontal-$SO(2)$ Morphing LETKF (`--morphing-letkf`)**, SPPT/SKEB + **GPU SPP (`--enable-spp`)**, Ebert PMM QPF, 40 km NMEP swaths, Fair CRPS / Fortin Spread-Skill / BSS diagnostics, and optional strictly offline EMOS/quantile-mapping post-processing.
+- **Real-Data Pipeline, I/O & Portability:** Single-parent ECCC GDPS/GEPS/RDPS (including multi-member GEPS LBCs and ECCC FireWork / GOES AOD+VIIRS FRP smoke) or NOAA RAP/HRRR drivers, cached multi-threaded KD-tree interpolation, ETOPO DEM + Natural Earth + EarthEnv 1 km land cover + lake depth + GLSEA/OSTIA SST, async Zstd/Deflate CF-1.10 NetCDF-4 with `--out-profile full|core` (`59` vs `21` vars), HRRR/UPP-compatible GRIB2 + `.idx` R2/S3 export, and portable OpenMP, CUDA, ROCm/HIP, SYCL, and GPU-aware MPI (`cuda-mpi`) backends.
 
 ## Speed
 
-Measured on a **single 80 GB NVIDIA H100 (SM90)** with full physics (`dt = 60 s`, 4th-order `CS08-PPM` FFSL, 2-Cat P3, Zstd NetCDF-4):
+Measured on a **single 80 GB NVIDIA H100 (SM90)** with full physics (`dt = 60 s`, 4th-order `CS08-PPM` FFSL, Zstd NetCDF-4):
 
 | Domain | Grid (Cells) | Speed | Real-Time Factor | Notes |
 | :--- | :--- | :---: | :---: | :--- |
 | **Southern Plains 2 km** (`n_ens = 1`) | `640 × 512 × 60` (19.7M) | **`7.4 s/fh`** (`111–124 ms/step`) | **`486×` RT** | **`45 s`** for 6 h (`4.8 s` GPU RPCG 3D-Var on 2,074 obs) |
 | **Great Lakes 2 km** (`n_ens = 1`) | `720 × 480 × 60` (20.7M) | **`9.1 s/fh`** (`145 ms/step`) | **`396×` RT** | **`55 s`** for 6 h (`4.8 s` GPU RPCG 3D-Var + CaLDAS + Cloud DA) |
-| **Continental North America 2 km** (`n_ens = 1`) | `3200 × 2560 × 60` (491.5M) | **`2.56 s/step`** (`192 MCUPS`) | **`23.4×` RT** | **`48 min`** for 18 h with full GPU RPCG 3D-Var on 11,403 obs |
+| **Continental NA 2 km — v4 Baseline** | `3200 × 2560 × 60` (491.5M) | **`2.56 s/step`** (`192 MCUPS`) | **`23.4×` RT** | `48 min` / 18 h with full GPU RPCG 3D-Var on 11,403 obs |
+| **Continental NA 2 km — v5 Wave 1 (`7ed4644`)** | `3200 × 2560 × 60` (491.5M) | **`1.74 s/step`** FP32 / **`1.88 s/step`** BF16 | **`34.6×` RT** | `70.75 GiB` FP32 / **`59.72 GiB`** BF16 (`-11.03 GiB` VRAM); 180-step 0-NaN verified (`31016963`); further Step 2 `16×17` SRAM + 256-thr BF16 + 5/6-iter Helm landed in `880e289` |
 
 ## 72 h Continental 2 m Temperature (2 km North America)
 
@@ -67,43 +73,85 @@ Verified against **131–135 live METAR/ASOS stations (`+03 h / 00Z`)** and **Ob
 
 ## Quick Start
 
+### Build & Test
+
+CMake presets in `CMakePresets.json`: `apple-openmp`, `cuda-release`, `cuda-lean` (BF16 hydrometeor/aux storage for `1g.10gb` MIG & single-GPU continental), `cuda-mpi` (GPU-aware MPI + BF16), `rocm-release`, `apple-metal-sycl`, `serial-debug`.
+
 ```bash
-# Build & test (presets: apple-openmp, cuda-release, cuda-lean, cuda-mpi, rocm-release, serial-debug)
+# Build & run full 20-target CTest suite (FP32 storage)
 cmake --preset apple-openmp
 cmake --build --preset apple-openmp -j
 ctest --preset apple-openmp --output-on-failure
 
-# Run smoke test or inspect a domain config
+# Optional OpenMP BF16 shift-left build (mirrors cuda-lean storage precision)
+cmake -B build/apple-openmp-bf16 -DCMAKE_BUILD_TYPE=Release -DECHO_BACKEND=OPENMP -DECHO_USE_BF16_STORAGE=ON
+cmake --build build/apple-openmp-bf16 -j
+ctest --test-dir build/apple-openmp-bf16 --output-on-failure
+
+# Offline Python pipeline unit tests (28/28 tests, zero network required)
+python3 -m unittest discover -s tests -p "test_*.py" -v
+
+# Smoke test & domain config validation
 ./build/apple-openmp/echo smoke
 ./build/apple-openmp/echo config-check --config configs/hrrr_hrdps_2km.toml
+./build/apple-openmp/echo config-check --config configs/regional_1km.toml
+./build/apple-openmp/echo config-check --config configs/southern_ontario_2km_mig.toml
 ```
 
-### Real-Case Prep & Forecast
+### Automated Verification Suite (`880e289`)
+
+All suites pass with zero compiler warnings under both `ECHO_USE_BF16_STORAGE=OFF` and `ON` (including strict `-DECHO_FORCE_GPU_LAYOUT=1 -Wall -Wextra -Wpedantic -Werror`):
+
+- **CTest:** **20/20 PASS** (`unit_core`, `unit_config`, `unit_physics_invariants`, `unit_surface_v5`, `unit_v5_integration`, plus 15 dynamics, DA, hazard, parity, and E2E benchmarks).
+- **`test_physics_invariants`:** **80/80 PASS** (exact conservation, McClatchey `SAW/MLW/MLS` LW calibration, W3.2 unified subgrid variance across 4 cloud regimes, W3.3B smoke Delta-Eddington optics, EDMF-M, OGWD, COARE 3.5, P3 microphysics).
+- **`test_surface_v5`:** **12/12 PASS** (2-layer snowpack melt/refreeze conservation, 2-source boreal canopy, FLake-lite 1D lake + ice, urban canopy UHI, `< 0.3 K` 96 h drift).
+- **`test_v5_integration`:** **22/22 PASS** (3M P3 + wildfire smoke + W3.1/W3.2/W3.4 + SPP + W2.4 spectral nudging + Hybrid EnVar/IPW/ABI+VarBC + exact restart round-trip + IO-3 `core`/`full` + 0-ULP default-off bit-identity & 0 extra VRAM).
+- **`bench_gale_3d` (`ECHO_CHECK_NAN=1`):** **20/20 Parts ALL PASS** (incl. 5 km Rockies `kappa = 2.91`, 130-step open-rim Continental torture test past Step 121, W2.4 ensemble-safe & global-MPI DCT-II nudging, W4.3 `1.0 km` `dt = 30 s` steep+moist gate).
+- **Python Offline Suite:** **28/28 PASS** (`test_python_v5.py`, `test_gridded_da_ingest.py`, `test_obs_and_cycling.py`, `test_verify_suite.py`).
+
+### Real-Case Prep, v5 CLI & Forecast
 
 ```bash
 pip install -r prep/requirements.txt
 python3 prep/echo_prep.py --domain hrrr_hrdps_mini --synthetic --hours 6 --out-dir /tmp/echo_case
-./build/apple-openmp/echo run --init /tmp/echo_case/echo_init.nc --lbc /tmp/echo_case/echo_lbc.nc --hours 6
+
+# Deterministic or ensemble run with ECHO v5 physics, DA & I/O options
+./build/apple-openmp/echo run \
+  --init /tmp/echo_case/echo_init.nc \
+  --lbc /tmp/echo_case/echo_lbc.nc \
+  --hours 6 --surface-v5 --p3-3mom-ice \
+  --smoke-aod --smoke-rad --smoke-ccn \
+  --spec-nudge-tau 10800 --out-profile core
 ```
+
+Key ECHO v5 `echo run` CLI flags (all optional toggles default to zero-cost / 0-ULP bit-exact off):
+
+| Category | Flags |
+| :--- | :--- |
+| **Microphysics & Smoke** | `--p3-2cat-ice`, `--p3-3mom-ice`, `--smoke-aod` (alias `--smoke-tracer`), `--smoke-rad`, `--smoke-ccn` |
+| **Surface & Ensembles** | `--surface-v5`, `--enable-spp` / `--no-spp`, `--spec-nudge-tau <S>`, `--spec-nudge-per-member` |
+| **Data Assimilation** | `--det-3dvar`, `--hybrid-envar <beta>`, `--varbc` / `--no-varbc`, `--morphing-letkf` / `--no-morphing-letkf`, `--cmra-sup1-blend`, `--caldas-soil-da`, `--cloud-analysis`, `--lh-iau-radar`, `--gridded-da` |
+| **I/O & Compression** | `--out-profile full\|core`, `--members-mode all\|radar\|none`, `--compress deflate\|zstd\|none`, `--io-sync-interval <N>` |
 
 For CUDA workstations or Colab:
 
 ```bash
-bash scripts/build_and_bench_cuda.sh cuda-release
+bash scripts/build_and_bench_cuda.sh cuda-release   # FP32 storage
+bash scripts/build_and_bench_cuda.sh cuda-lean      # BF16 storage (MIG / lean continental)
 ```
 
 ## Layout
 
 | Path | Description |
 | :--- | :--- |
-| `src/core/` | Grid, LCC projection, SLEVE metrics, hydrostatic reference, state, config, MPI halos |
-| `src/dynamics/` | ECHO-GALE (`gale/`) and RK3-HEVI (`dycore.*`, `weno.hpp`) dynamical cores |
-| `src/physics/` | Shared column microphysics (1/2-cat P3), EDMF-M PBL + OGWD, surface layer, and radiation |
-| `src/ensemble/` | GPU LETKF, stochastic physics (SPPT/SKEB), and forecast diagnostics |
-| `src/io/` | CF-1.10 NetCDF-4 I/O, GPU RPCG 3D-Var, CaLDAS/Cloud DA, LH-IAU, LBC streaming, warm restarts |
-| `configs/` | Domain `.toml` presets (`hrrr_hrdps_2km`, `great_lakes_2km`, `southern_plains_2km`, `north_america_6km`) |
-| `prep/` | Driver, observation, static geography, verification, and plotting scripts |
-| `tests/` | Unit tests, 73 physics invariants, idealized atmospheric benchmarks, and E2E DA gates |
+| `src/core/` | Grid, LCC projection, SLEVE metrics, hydrostatic reference, state (`StorageReal` BF16/FP32), surface state, TOML config, MPI halos |
+| `src/dynamics/` | ECHO-GALE (`gale/`: 3D FFSL, Helmholtz, Morphing LETKF/Gridded DA, hazards, MPI) and RK3-HEVI (`dycore.*`, `weno.hpp`) |
+| `src/physics/` | Shared column P3 microphysics (1/2-cat, 2/3-moment, smoke scavenging/CCN), EDMF-M + SHOC-lite PBL + compact OGWD, v5 surface/snow/canopy/FLake/urban, and correlated-$k$ SW/LW + smoke radiation |
+| `src/ensemble/` | GPU 3D/4D-LETKF, stochastic physics (SPPT/SKEB/SPP), and forecast/swath diagnostics |
+| `src/io/` | CF-1.10 NetCDF-4 (`full`/`core` profiles), GPU RPCG 3D-Var & Hybrid 3D/4D-EnVar, streaming GOES ABI RT/AD + VarBC (`abi_radiance_op.hpp`), CaLDAS/Cloud DA, LH-IAU, Ebert PMM / NMEP / CRPS (`ensemble_products.hpp`), LBC streaming, warm restarts |
+| `configs/` | 7 domain `.toml` presets (`hrrr_hrdps_2km`, `great_lakes_2km`, `southern_plains_2km`, `regional_1km`, `southern_ontario_2km_mig`, `north_america_6km`, `north_america_pulse`) |
+| `prep/` | Drivers & GEPS/FireWork smoke (`fetch_drivers.py`), obs/IPW/AMV/Mesonets/ABI (`fetch_obs.py`), static geo/urban/forest/lake depth (`static_geo.py`), CMRA radar ingest, cycling, offline EMOS (`calibrate_emos.py`), GRIB2+`.idx` R2/S3 export (`export_grib2.py`), verification, and plotting |
+| `tests/` | 20 CTest targets (5 unit suites incl. 80 physics invariants, 12 surface v5, 22 v5 E2E integration; 15 dynamics/DA/parity benchmarks incl. 20-part `bench_gale_3d`) + 28 offline Python tests |
 | `scripts/` | CUDA build/benchmark script and Colab notebook |
 
 ## License
