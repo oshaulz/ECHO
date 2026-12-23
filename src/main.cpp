@@ -18,9 +18,12 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -163,9 +166,265 @@ struct Tier1CLIOptions {
     bool        enable_cloud_analysis = false;
     double      hybrid_envar_beta     = 0.0;
     bool        enable_varbc          = true;
+    std::string varbc_file_path;
+    std::string varbc_in_path;
+    std::string varbc_out_path;
     bool        enable_morphing_letkf = true;
     bool        cmra_sup1_blend       = false;
 };
+
+struct EnsembleMeanSnapshot {
+    echo::View3D<echo::Real> u, v, w, theta_p, pi_p, qv;
+    echo::View2D<echo::Real> t2m, q2m, u10m, v10m;
+    bool has_sfc = false;
+};
+
+void compute_mean_4d_to_3d(const echo::View4D<echo::Real>& src, const echo::View3D<echo::Real>& dst) {
+    const int ne = src.extent_int(0);
+    const int n0 = src.extent_int(1);
+    const int n1 = src.extent_int(2);
+    const int n2 = src.extent_int(3);
+    const double inv_ne = 1.0 / static_cast<double>(ne > 0 ? ne : 1);
+    Kokkos::parallel_for(
+        "main.ens_mean_4d",
+        echo::make_policy_3d({0, 0, 0}, {n0, n1, n2}),
+        KOKKOS_LAMBDA(int k, int j, int i) {
+            double acc = 0.0;
+            for (int e = 0; e < ne; ++e) acc += static_cast<double>(src(e, k, j, i));
+            dst(k, j, i) = static_cast<echo::Real>(acc * inv_ne);
+        });
+}
+
+void compute_mean_3d_to_2d(const echo::View3D<echo::Real>& src, const echo::View2D<echo::Real>& dst) {
+    const int ne = src.extent_int(0);
+    const int n0 = src.extent_int(1);
+    const int n1 = src.extent_int(2);
+    const double inv_ne = 1.0 / static_cast<double>(ne > 0 ? ne : 1);
+    Kokkos::parallel_for(
+        "main.ens_mean_3d",
+        Kokkos::MDRangePolicy<echo::ExecSpace,
+                              Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {0, 0}, {n0, n1}),
+        KOKKOS_LAMBDA(int j, int i) {
+            double acc = 0.0;
+            for (int e = 0; e < ne; ++e) acc += static_cast<double>(src(e, j, i));
+            dst(j, i) = static_cast<echo::Real>(acc * inv_ne);
+        });
+}
+
+void recenter_4d_to_mean(const echo::View3D<echo::Real>& target,
+                         const echo::View4D<echo::Real>& field,
+                         bool clamp_nonneg) {
+    const int ne = field.extent_int(0);
+    const int n0 = field.extent_int(1);
+    const int n1 = field.extent_int(2);
+    const int n2 = field.extent_int(3);
+    const double inv_ne = 1.0 / static_cast<double>(ne > 0 ? ne : 1);
+    Kokkos::parallel_for(
+        "main.recenter_4d",
+        echo::make_policy_3d({0, 0, 0}, {n0, n1, n2}),
+        KOKKOS_LAMBDA(int k, int j, int i) {
+            double cur = 0.0;
+            for (int e = 0; e < ne; ++e) cur += static_cast<double>(field(e, k, j, i));
+            cur *= inv_ne;
+            const double shift = static_cast<double>(target(k, j, i)) - cur;
+            for (int e = 0; e < ne; ++e) {
+                double nv = static_cast<double>(field(e, k, j, i)) + shift;
+                if (clamp_nonneg) nv = Kokkos::max(0.0, nv);
+                field(e, k, j, i) = static_cast<echo::Real>(nv);
+            }
+        });
+}
+
+void recenter_3d_to_mean(const echo::View2D<echo::Real>& target,
+                         const echo::View3D<echo::Real>& field,
+                         bool clamp_nonneg) {
+    const int ne = field.extent_int(0);
+    const int n0 = field.extent_int(1);
+    const int n1 = field.extent_int(2);
+    const double inv_ne = 1.0 / static_cast<double>(ne > 0 ? ne : 1);
+    Kokkos::parallel_for(
+        "main.recenter_3d",
+        Kokkos::MDRangePolicy<echo::ExecSpace,
+                              Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {0, 0}, {n0, n1}),
+        KOKKOS_LAMBDA(int j, int i) {
+            double cur = 0.0;
+            for (int e = 0; e < ne; ++e) cur += static_cast<double>(field(e, j, i));
+            cur *= inv_ne;
+            const double shift = static_cast<double>(target(j, i)) - cur;
+            for (int e = 0; e < ne; ++e) {
+                double nv = static_cast<double>(field(e, j, i)) + shift;
+                if (clamp_nonneg) nv = Kokkos::max(0.0, nv);
+                field(e, j, i) = static_cast<echo::Real>(nv);
+            }
+        });
+}
+
+EnsembleMeanSnapshot snapshot_ensemble_mean(const echo::State& state, bool include_sfc) {
+    EnsembleMeanSnapshot snap;
+    snap.u       = echo::View3D<echo::Real>("main.em_u", state.nz, state.ny_tot, state.nx_tot + 1);
+    snap.v       = echo::View3D<echo::Real>("main.em_v", state.nz, state.ny_tot + 1, state.nx_tot);
+    snap.w       = echo::View3D<echo::Real>("main.em_w", state.nz + 1, state.ny_tot, state.nx_tot);
+    snap.theta_p = echo::View3D<echo::Real>("main.em_thp", state.nz, state.ny_tot, state.nx_tot);
+    snap.pi_p    = echo::View3D<echo::Real>("main.em_pip", state.nz, state.ny_tot, state.nx_tot);
+    snap.qv      = echo::View3D<echo::Real>("main.em_qv", state.nz, state.ny_tot, state.nx_tot);
+    compute_mean_4d_to_3d(state.u, snap.u);
+    compute_mean_4d_to_3d(state.v, snap.v);
+    compute_mean_4d_to_3d(state.w, snap.w);
+    compute_mean_4d_to_3d(state.theta_p, snap.theta_p);
+    compute_mean_4d_to_3d(state.pi_p, snap.pi_p);
+    compute_mean_4d_to_3d(state.qv, snap.qv);
+    snap.has_sfc = include_sfc;
+    if (include_sfc) {
+        snap.t2m  = echo::View2D<echo::Real>("main.em_t2m", state.ny_tot, state.nx_tot);
+        snap.q2m  = echo::View2D<echo::Real>("main.em_q2m", state.ny_tot, state.nx_tot);
+        snap.u10m = echo::View2D<echo::Real>("main.em_u10m", state.ny_tot, state.nx_tot);
+        snap.v10m = echo::View2D<echo::Real>("main.em_v10m", state.ny_tot, state.nx_tot);
+        compute_mean_3d_to_2d(state.sfc.t2m, snap.t2m);
+        compute_mean_3d_to_2d(state.sfc.q2m, snap.q2m);
+        compute_mean_3d_to_2d(state.sfc.u10m, snap.u10m);
+        compute_mean_3d_to_2d(state.sfc.v10m, snap.v10m);
+    }
+    return snap;
+}
+
+void recenter_ensemble_to_mean(const EnsembleMeanSnapshot& target,
+                               echo::State& state,
+                               bool include_w,
+                               bool include_sfc) {
+    recenter_4d_to_mean(target.u, state.u, false);
+    recenter_4d_to_mean(target.v, state.v, false);
+    if (include_w) recenter_4d_to_mean(target.w, state.w, false);
+    recenter_4d_to_mean(target.theta_p, state.theta_p, false);
+    recenter_4d_to_mean(target.pi_p, state.pi_p, false);
+    recenter_4d_to_mean(target.qv, state.qv, true);
+    if (include_sfc && target.has_sfc) {
+        recenter_3d_to_mean(target.t2m, state.sfc.t2m, false);
+        recenter_3d_to_mean(target.q2m, state.sfc.q2m, true);
+        recenter_3d_to_mean(target.u10m, state.sfc.u10m, false);
+        recenter_3d_to_mean(target.v10m, state.sfc.v10m, false);
+    }
+}
+
+bool parse_json_number_array_16(const std::string& text, const std::string& key, double out[4][4]) {
+    const std::string needle = "\"" + key + "\"";
+    const size_t pos = text.find(needle);
+    if (pos == std::string::npos) return false;
+    const size_t colon = text.find(':', pos + needle.size());
+    if (colon == std::string::npos) return false;
+    size_t i = text.find('[', colon);
+    if (i == std::string::npos) return false;
+
+    std::vector<double> vals;
+    vals.reserve(16);
+    int depth = 0;
+    while (i < text.size()) {
+        const char ch = text[i];
+        if (ch == '[') {
+            ++depth;
+            ++i;
+            continue;
+        }
+        if (ch == ']') {
+            --depth;
+            ++i;
+            if (depth <= 0) break;
+            continue;
+        }
+        if (ch == '-' || ch == '+' || ch == '.' || std::isdigit(static_cast<unsigned char>(ch))) {
+            size_t j = i;
+            while (j < text.size()) {
+                const char c = text[j];
+                if (std::isdigit(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '+' ||
+                    c == 'e' || c == 'E') {
+                    ++j;
+                } else {
+                    break;
+                }
+            }
+            try {
+                const double v = std::stod(text.substr(i, j - i));
+                if (!std::isfinite(v)) return false;
+                vals.push_back(v);
+            } catch (...) {
+                return false;
+            }
+            i = j;
+            continue;
+        }
+        ++i;
+    }
+    if (vals.size() != 16) return false;
+    for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
+        for (int p = 0; p < echo::io::VarBCState::kNumPredictors; ++p) {
+            out[c][p] = vals[static_cast<size_t>(c * echo::io::VarBCState::kNumPredictors + p)];
+        }
+    }
+    return true;
+}
+
+bool load_varbc_state_json(const std::string& path, echo::io::VarBCState& st) {
+    if (path.empty()) return false;
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) return false;
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    const std::string text = oss.str();
+
+    double parsed_beta[4][4] = {};
+    if (!parse_json_number_array_16(text, "beta", parsed_beta)) return false;
+    for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
+        for (int p = 0; p < echo::io::VarBCState::kNumPredictors; ++p) {
+            st.beta[c][p] = std::max(-25.0, std::min(25.0, parsed_beta[c][p]));
+        }
+    }
+    double parsed_std[4][4] = {};
+    if (parse_json_number_array_16(text, "bg_std", parsed_std)) {
+        for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
+            for (int p = 0; p < echo::io::VarBCState::kNumPredictors; ++p) {
+                st.bg_std[c][p] = std::max(1.0e-3, std::min(25.0, parsed_std[c][p]));
+            }
+        }
+    }
+    return true;
+}
+
+bool save_varbc_state_json(const std::string& path, const echo::io::VarBCState& st) {
+    if (path.empty()) return false;
+    const std::string tmp_path = path + ".tmp";
+    std::ofstream ofs(tmp_path);
+    if (!ofs.is_open()) return false;
+    ofs << std::setprecision(10);
+    ofs << "{\n"
+        << "  \"schema\": \"echo.varbc.v1\",\n"
+        << "  \"enabled\": " << (st.enabled ? "true" : "false") << ",\n"
+        << "  \"channels\": [\"ABI_WV62\", \"ABI_WV69\", \"ABI_WV73\", \"ABI_IR103\"],\n"
+        << "  \"beta\": [\n";
+    for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
+        ofs << "    [";
+        for (int p = 0; p < echo::io::VarBCState::kNumPredictors; ++p) {
+            const double v = std::isfinite(st.beta[c][p]) ? st.beta[c][p] : 0.0;
+            ofs << v << (p + 1 < echo::io::VarBCState::kNumPredictors ? ", " : "");
+        }
+        ofs << "]" << (c + 1 < echo::io::VarBCState::kNumChannels ? ",\n" : "\n");
+    }
+    ofs << "  ],\n"
+        << "  \"bg_std\": [\n";
+    for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
+        ofs << "    [";
+        for (int p = 0; p < echo::io::VarBCState::kNumPredictors; ++p) {
+            const double v = std::isfinite(st.bg_std[c][p]) ? st.bg_std[c][p] : 0.5;
+            ofs << v << (p + 1 < echo::io::VarBCState::kNumPredictors ? ", " : "");
+        }
+        ofs << "]" << (c + 1 < echo::io::VarBCState::kNumChannels ? ",\n" : "\n");
+    }
+    ofs << "  ]\n"
+        << "}\n";
+    ofs.close();
+    if (!ofs) return false;
+    return std::rename(tmp_path.c_str(), path.c_str()) == 0;
+}
 
 bool has_cloud_obs(const std::vector<echo::da::Observation>& obs) {
     for (const auto& o : obs) {
@@ -204,13 +463,13 @@ void compute_screen_inc(const echo::Grid& grid,
         });
 }
 
-void run_cloud_analysis_if_enabled(const echo::Grid& grid,
+bool run_cloud_analysis_if_enabled(const echo::Grid& grid,
                                    const echo::ReferenceState& ref,
                                    const std::string& mrms_goes_path,
                                    const std::vector<echo::da::Observation>& obs,
                                    bool force_cloud,
                                    echo::State& state) {
-    if (!force_cloud && mrms_goes_path.empty() && !has_cloud_obs(obs)) return;
+    if (!force_cloud && mrms_goes_path.empty() && !has_cloud_obs(obs)) return false;
     echo::View2D<float> goes_bt;
     echo::View2D<uint8_t> echo_mask;
     if (!mrms_goes_path.empty()) {
@@ -221,7 +480,9 @@ void run_cloud_analysis_if_enabled(const echo::Grid& grid,
         std::cout << "  CloudDA   : Lean HRRR cloud analysis (GOES_clr=" << cst.n_goes_cleared_cols
                   << ", METAR_clr=" << cst.n_metar_cleared_cols
                   << ", stratus_built=" << cst.n_stratus_built_cols << ")\n";
+        return true;
     }
+    return false;
 }
 
 void print_usage() {
@@ -256,6 +517,9 @@ void print_usage() {
               << "  --spec-nudge-per-member  Nudge each ensemble member individually instead of ensemble-mean-only\n"
               << "  --hybrid-envar <beta> Hybrid 3D/4D-EnVar ensemble covariance weight beta in [0, 1]\n"
               << "  --varbc / --no-varbc  Toggle Online GOES ABI Variational Bias Correction (VarBC, default: ON)\n"
+              << "  --varbc-file <path>   Load & persist VarBC JSON coefficients across cycles (read + write)\n"
+              << "  --varbc-in <path>     Load initial VarBC JSON coefficients (defaults to <restart-in>.varbc.json)\n"
+              << "  --varbc-out <path>    Save updated VarBC JSON coefficients (defaults to <restart-out>.varbc.json)\n"
               << "  --morphing-letkf / --no-morphing-letkf  Toggle Horizontal-SO(2) Morphing LETKF (default: ON)\n"
               << "  --cmra-sup1-blend     Enable CMRA V3.1 guarded two-way prior blend on support_class==1 gaps\n"
               << "  --out-profile <mode>  ForecastWriter output profile: full (default, ~56 vars) | core (~15 vars)\n"
@@ -654,15 +918,43 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     echo::View3D<echo::Real> caldas_dt2m, caldas_dq2m;
     echo::da::IAUIncrement iau_inc;
 
+    // Persistent Online GOES ABI VarBC state (explicit --varbc-in/--varbc-out/--varbc-file or restart sidecar)
+    const std::string eff_varbc_in = !t1.varbc_in_path.empty()
+                                         ? t1.varbc_in_path
+                                         : (!t1.varbc_file_path.empty()
+                                                ? t1.varbc_file_path
+                                                : (!restart_in_path.empty() ? (restart_in_path + ".varbc.json") : ""));
+    const std::string eff_varbc_out = !t1.varbc_out_path.empty()
+                                          ? t1.varbc_out_path
+                                          : (!t1.varbc_file_path.empty()
+                                                 ? t1.varbc_file_path
+                                                 : (!restart_out_path.empty() ? (restart_out_path + ".varbc.json") : ""));
+    echo::io::VarBCState varbc_state{};
+    varbc_state.enabled = t1.enable_varbc;
+    bool varbc_updated = false;
+    if (t1.enable_varbc && !eff_varbc_in.empty() && load_varbc_state_json(eff_varbc_in, varbc_state)) {
+        std::cout << "  VarBC     : Loaded persistent ABI bias state from " << eff_varbc_in
+                  << " (c0=[" << std::fixed << std::setprecision(2)
+                  << varbc_state.beta[0][0] << ", " << varbc_state.beta[1][0] << ", "
+                  << varbc_state.beta[2][0] << ", " << varbc_state.beta[3][0] << "] K)\n";
+    }
+
+    const bool has_radar_da = (!mrms_goes_path.empty() || (!fused_radar_path.empty() && enable_radar_nudge));
     const bool run_warm_letkf = (warm_started && enable_letkf && n_ens >= 2);
+    const bool run_hybrid_envar_warm = (run_warm_letkf && t1.hybrid_envar_beta > 0.0 && !all_obs.empty());
     const bool will_run_radar_letkf = (enable_letkf && n_ens >= 2 && !fused_radar_path.empty() && !enable_radar_nudge);
+
     if (!run_warm_letkf && !all_obs.empty()) {
         const bool use_3dvar = should_use_det_3dvar(all_obs, force_det_3dvar);
         echo::View3D<echo::Real> bg_t2m, bg_q2m;
         if (enable_caldas_soil_da && mcfg.enable_surface) snapshot_screen_tq(*state, bg_t2m, bg_q2m);
         if (use_3dvar) {
-            const bool arm_3dvar_iau = (iau_steps > 0 && !will_run_radar_letkf &&
+            // Never rewind 3D-Var back to stale bg underneath Pass-A/Pass-B radar DA (avoids bg+dx_radar+dx_3dvar!).
+            const bool arm_3dvar_iau = (iau_steps > 0 && !will_run_radar_letkf && !has_radar_da &&
                                         can_fit_iau_buffer(grid->cfg, 5.5));
+            if (iau_steps > 0 && has_radar_da) {
+                std::cout << "  DA-Order  : Radar DA active; applying balanced 3D-Var/EnVar directly before Pass A/B (no IAU rewind)\n";
+            }
             echo::View3D<echo::Real> bg_thp0, bg_tskin, bg_tsoil0;
             if (mcfg.enable_surface) snapshot_soil0_skin(*state, bg_tskin, bg_tsoil0);
             if (arm_3dvar_iau) {
@@ -674,8 +966,6 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             echo::io::Balanced3DVarConfig vcfg{};
             vcfg.hybrid_beta  = t1.hybrid_envar_beta;
             vcfg.enable_varbc = t1.enable_varbc;
-            echo::io::VarBCState varbc_state{};
-            varbc_state.enabled = t1.enable_varbc;
             const echo::State* ens_bg_ptr = (n_ens >= 2 && vcfg.hybrid_beta > 0.0) ? state.get() : nullptr;
             echo::io::Balanced3DVarStats vstats{};
             const int n_assimilated = echo::io::apply_balanced_3dvar_deterministic(
@@ -683,6 +973,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 &dycore.scratch_rhs(), &dycore.scratch_dphi(),
                 ens_bg_ptr, nullptr, &varbc_state);
             if (n_assimilated > 0) {
+                if (vstats.n_abi_used > 0 && t1.enable_varbc) varbc_updated = true;
                 if (mcfg.enable_surface) restore_soil0_skin(bg_tskin, bg_tsoil0, *state);
                 if (arm_3dvar_iau) {
                     if (enable_caldas_soil_da && mcfg.enable_surface) {
@@ -728,8 +1019,9 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     }
     dycore.import_from_state(*state);
 
-    // 7. Run Horizontal-SO(2) 4D-MM-LETKF BEFORE Pass A/B radar assimilation (warm cycles, or legacy
-    //    --fused-radar superob mode without --gridded-da/--radar-nudge).
+    // 7. Run Horizontal-SO(2) 4D-MM-LETKF (and optional Recentered Hybrid EnVar mean update)
+    //    BEFORE Pass A/B radar assimilation (warm cycles, or legacy --fused-radar superob mode
+    //    without --gridded-da/--radar-nudge).
     //    Always skip RadarDBZ & 3D wind superobs when Gridded DA is active so MM-LETKF never
     //    double-assimilates winds or warps radar-locked storms.
     std::vector<echo::da::Observation> letkf_obs;
@@ -751,67 +1043,134 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         }
     }
 
-    if (enable_letkf && n_ens >= 2 && !letkf_obs.empty()) {
-        // Stash only the 6 IAU background fields directly into iau_inc (eliminates 5.83 GB bg_copy State!)
-        echo::View3D<echo::Real> bg_thp0, bg_t2m, bg_q2m;
+    if ((enable_letkf && n_ens >= 2 && !letkf_obs.empty()) || run_hybrid_envar_warm) {
+        // Never rewind LETKF/Hybrid-EnVar back to stale bg underneath Pass-A/Pass-B radar DA.
+        const bool arm_letkf_iau = (iau_steps > 0 && !has_radar_da && can_fit_iau_buffer(grid->cfg, 6.0));
+        if (iau_steps > 0 && has_radar_da) {
+            std::cout << "  DA-Order  : Radar DA active; applying ensemble DA directly before Pass A/B (no IAU rewind)\n";
+        }
+        echo::View3D<echo::Real> bg_thp0, bg_t2m, bg_q2m, bg_tskin, bg_tsoil0;
         if (enable_caldas_soil_da && mcfg.enable_surface) snapshot_screen_tq(*state, bg_t2m, bg_q2m);
-        if (iau_steps > 0) {
+        if (mcfg.enable_surface) snapshot_soil0_skin(*state, bg_tskin, bg_tsoil0);
+        if (arm_letkf_iau) {
             iau_inc = echo::da::IAUIncrement(grid->cfg, iau_steps);
             stash_iau_bg(*state, iau_inc);
         } else if (mcfg.enable_surface) {
             bg_thp0 = snapshot_k0_thp(*state);
         }
 
-        echo::gale::MorphLETKFConfig mda_cfg;
-        mda_cfg.letkf_cfg.horiz_loc_m           = rcfg.letkf.horiz_loc_m;
-        mda_cfg.letkf_cfg.vert_loc_m            = rcfg.letkf.vert_loc_m;
-        mda_cfg.letkf_cfg.mult_inflation        = rcfg.letkf.mult_inflation;
-        mda_cfg.letkf_cfg.adaptive_inflation    = rcfg.letkf.adaptive_inflation;
-        mda_cfg.letkf_cfg.rtps_alpha            = rcfg.letkf.rtps_alpha;
-        mda_cfg.letkf_cfg.mask_aware_surface    = rcfg.letkf.mask_aware_surface;
-        mda_cfg.letkf_cfg.hydrostatic_rebalance = rcfg.letkf.hydrostatic_rebalance;
-        mda_cfg.letkf_cfg.weight_stride_xy      = rcfg.letkf.weight_stride_xy;
-        mda_cfg.letkf_cfg.weight_stride_z       = rcfg.letkf.weight_stride_z;
-        mda_cfg.letkf_cfg.adaptive_obs_loc      = true;
-        bool has_w3d_obs = false;
-        for (const auto& o : letkf_obs) {
-            if (o.type == static_cast<int>(echo::da::ObsType::W3D)) { has_w3d_obs = true; break; }
+        // 7a. Recentered Hybrid EnVar mean update on warm ensemble (beta > 0):
+        //     Computes optimal balanced mean via B_hyb = (1-beta) B_s + beta P_ens (with K_bal,
+        //     GPS-IPW, All-Sky GOES ABI + Online VarBC), stashes the 1-member analysis mean,
+        //     then restores exact prior mean before Morphing LETKF so zero obs are double-counted!
+        bool has_hybrid_mean = false;
+        int hybrid_psfc_used = 0;
+        int hybrid_obs_used  = 0;
+        EnsembleMeanSnapshot envar_mean;
+        if (run_hybrid_envar_warm) {
+            EnsembleMeanSnapshot prior_mean = snapshot_ensemble_mean(*state, mcfg.enable_surface);
+            echo::io::Balanced3DVarConfig vcfg{};
+            vcfg.hybrid_beta  = t1.hybrid_envar_beta;
+            vcfg.enable_varbc = t1.enable_varbc;
+            echo::io::Balanced3DVarStats vstats{};
+            hybrid_obs_used = echo::io::apply_balanced_3dvar_deterministic(
+                *grid, *ref, all_obs, *state, &dycore.helmholtz(), vcfg, &vstats,
+                &dycore.scratch_rhs(), &dycore.scratch_dphi(),
+                state.get(), nullptr, &varbc_state);
+            if (hybrid_obs_used > 0) {
+                has_hybrid_mean = true;
+                hybrid_psfc_used = vstats.n_psfc_used;
+                if (vstats.n_abi_used > 0 && t1.enable_varbc) varbc_updated = true;
+                envar_mean = snapshot_ensemble_mean(*state, mcfg.enable_surface);
+                if (mcfg.enable_surface) restore_soil0_skin(bg_tskin, bg_tsoil0, *state);
+                if (!letkf_obs.empty()) {
+                    // Restore exact prior mean so Morphing LETKF computes unbiased perturbations & shifts
+                    recenter_ensemble_to_mean(prior_mean, *state, true, mcfg.enable_surface);
+                }
+            }
         }
-        mda_cfg.letkf_cfg.assimilate_w          = has_w3d_obs;
-        mda_cfg.enable_hydrostatic_rebalance    = rcfg.letkf.hydrostatic_rebalance;
-        mda_cfg.enable_continuity_projection    = true;
-        mda_cfg.projection_dt_s                 = dt;
-        if (!t1.enable_morphing_letkf) {
-            mda_cfg.max_shift_m  = 0.0;
-            mda_cfg.refine_iters = 0;
+
+        int letkf_assimilated = 0;
+        int letkf_psfc_used   = 0;
+        double morph_shift_m  = 0.0;
+        if (enable_letkf && n_ens >= 2 && !letkf_obs.empty()) {
+            echo::gale::MorphLETKFConfig mda_cfg;
+            mda_cfg.letkf_cfg.horiz_loc_m           = rcfg.letkf.horiz_loc_m;
+            mda_cfg.letkf_cfg.vert_loc_m            = rcfg.letkf.vert_loc_m;
+            mda_cfg.letkf_cfg.mult_inflation        = rcfg.letkf.mult_inflation;
+            mda_cfg.letkf_cfg.adaptive_inflation    = rcfg.letkf.adaptive_inflation;
+            mda_cfg.letkf_cfg.rtps_alpha            = rcfg.letkf.rtps_alpha;
+            mda_cfg.letkf_cfg.mask_aware_surface    = rcfg.letkf.mask_aware_surface;
+            mda_cfg.letkf_cfg.hydrostatic_rebalance = rcfg.letkf.hydrostatic_rebalance;
+            mda_cfg.letkf_cfg.weight_stride_xy      = rcfg.letkf.weight_stride_xy;
+            mda_cfg.letkf_cfg.weight_stride_z       = rcfg.letkf.weight_stride_z;
+            mda_cfg.letkf_cfg.adaptive_obs_loc      = true;
+            bool has_w3d_obs = false;
+            for (const auto& o : letkf_obs) {
+                if (o.type == static_cast<int>(echo::da::ObsType::W3D)) { has_w3d_obs = true; break; }
+            }
+            mda_cfg.letkf_cfg.assimilate_w          = has_w3d_obs;
+            mda_cfg.enable_hydrostatic_rebalance    = rcfg.letkf.hydrostatic_rebalance;
+            mda_cfg.enable_continuity_projection    = true;
+            mda_cfg.projection_dt_s                 = dt;
+            if (!t1.enable_morphing_letkf) {
+                mda_cfg.max_shift_m  = 0.0;
+                mda_cfg.refine_iters = 0;
+            }
+
+            auto t_da0 = std::chrono::steady_clock::now();
+            auto mstats = echo::gale::GaleMorphingLETKF::assimilate(
+                *grid, *ref, dycore.helmholtz(), mda_cfg, letkf_obs, *state,
+                &dycore.scratch_rhs(), &dycore.scratch_dphi());
+            Kokkos::fence();
+            double da_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_da0).count();
+
+            letkf_assimilated = mstats.letkf_stats.assimilated_obs;
+            letkf_psfc_used   = mstats.letkf_stats.assimilated_psfc;
+            morph_shift_m     = mstats.mean_shift_mag_m;
+
+            std::cout << "  MM-LETKF  : " << mstats.letkf_stats.assimilated_obs << "/"
+                      << mstats.letkf_stats.total_obs << " assimilated ("
+                      << mstats.letkf_stats.rejected_qc << " QC rejected) in "
+                      << std::setprecision(2) << da_s << " s | RMSE " << std::setprecision(3)
+                      << mstats.prior_obs_rmse << " -> " << mstats.posterior_obs_rmse
+                      << " | shift=" << std::setprecision(0) << mstats.mean_shift_mag_m
+                      << " m | min_detJ=" << std::setprecision(3) << mstats.min_jacobian_det << "\n";
+
+            // Recenter Morphing LETKF posterior perturbations onto the balanced Hybrid EnVar mean!
+            if (has_hybrid_mean) {
+                recenter_ensemble_to_mean(envar_mean, *state, /*include_w=*/(morph_shift_m <= 100.0), mcfg.enable_surface);
+                envar_mean = EnsembleMeanSnapshot{};
+                if (rcfg.letkf.hydrostatic_rebalance) {
+                    echo::gale::hydrostatic_terrain_rebalance(
+                        *grid, *ref, *state, true, /*anchor_surface=*/(hybrid_psfc_used > 0 || letkf_psfc_used > 0));
+                }
+                echo::gale::sturm_liouville_continuity_project(
+                    *grid, *ref, dycore.helmholtz(), *state, dt,
+                    &dycore.scratch_rhs(), &dycore.scratch_dphi());
+                echo::bc::fill_dynamics_halos(*state, grid->cfg);
+                echo::bc::fill_moisture_halos(*state, grid->cfg);
+                std::cout << "  HybridDA  : Recentered " << n_ens
+                          << " Morphing-LETKF perturbations onto Hybrid EnVar mean (beta="
+                          << std::fixed << std::setprecision(2) << t1.hybrid_envar_beta << ")\n";
+            }
         }
 
-        auto t_da0 = std::chrono::steady_clock::now();
-        auto mstats = echo::gale::GaleMorphingLETKF::assimilate(
-            *grid, *ref, dycore.helmholtz(), mda_cfg, letkf_obs, *state,
-            &dycore.scratch_rhs(), &dycore.scratch_dphi());
-        Kokkos::fence();
-        double da_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_da0).count();
-
-        std::cout << "  MM-LETKF  : " << mstats.letkf_stats.assimilated_obs << "/"
-                  << mstats.letkf_stats.total_obs << " assimilated ("
-                  << mstats.letkf_stats.rejected_qc << " QC rejected) in "
-                  << std::setprecision(2) << da_s << " s | RMSE " << std::setprecision(3)
-                  << mstats.prior_obs_rmse << " -> " << mstats.posterior_obs_rmse
-                  << " | shift=" << std::setprecision(0) << mstats.mean_shift_mag_m
-                  << " m | min_detJ=" << std::setprecision(3) << mstats.min_jacobian_det << "\n";
-
-        if (iau_steps > 0 && mstats.letkf_stats.assimilated_obs > 0) {
+        const bool any_ens_da = (letkf_assimilated > 0 || hybrid_obs_used > 0);
+        if (arm_letkf_iau && any_ens_da) {
+            if (mcfg.enable_surface) restore_soil0_skin(bg_tskin, bg_tsoil0, *state);
             if (enable_caldas_soil_da && mcfg.enable_surface) {
                 compute_screen_inc(*grid, bg_t2m, bg_q2m, *state, caldas_dt2m, caldas_dq2m);
                 caldas_iau_pending = true;
             }
-            iau_anchor_surface = (mstats.letkf_stats.assimilated_psfc > 0);
+            iau_anchor_surface = (letkf_psfc_used > 0 || hybrid_psfc_used > 0);
             echo::da::init_iau_from_analysis(*grid, *state, iau_inc);
             use_iau = true;
-        } else if (iau_steps > 0) {
+            if (mcfg.enable_surface) sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
+        } else if (arm_letkf_iau) {
             iau_inc = echo::da::IAUIncrement();
-        } else if (mstats.letkf_stats.assimilated_obs > 0 && mcfg.enable_surface) {
+        } else if (any_ens_da && mcfg.enable_surface) {
+            restore_soil0_skin(bg_tskin, bg_tsoil0, *state);
             if (enable_caldas_soil_da) {
                 compute_screen_inc(*grid, bg_t2m, bg_q2m, *state, caldas_dt2m, caldas_dq2m);
                 auto cst = echo::io::apply_caldas_soil_moisture_feedback(
@@ -827,13 +1186,15 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     }
 
     // 7b. Pass A: Full-domain MRMS+GOES storm seeding & strictly gated aloft clear-air suppression
-    //     (runs AFTER MM-LETKF/IAU swap so t=0 storm state is never rewound or morphed!)
+    //     (runs AFTER balanced 3D-Var/EnVar/MM-LETKF with zero IAU rewind underneath!)
+    bool radar_or_cloud_modified = false;
     if (!mrms_goes_path.empty()) {
         echo::io::FusedRadarConfig mrms_cfg;
         mrms_cfg.nudge_weight        = 0.65;
         mrms_cfg.clear_air_z_min_m   = 1500.0;
         mrms_cfg.clear_air_qv_cap_rh = 0.85;
         if (echo::io::apply_fused_radar_nudging(mrms_goes_path, *grid, *ref, mrms_cfg, *state)) {
+            radar_or_cloud_modified = true;
             std::cout << "  MRMS+GOES : Applied Pass-A full-domain P3 & aloft clear-air analysis from "
                       << mrms_goes_path << "\n";
         }
@@ -848,6 +1209,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         if (echo::io::apply_gridded_radar_da(
                 fused_radar_path, *grid, *ref, gda_cfg, *state, &dycore.helmholtz(), &gda_st,
                 &dycore.scratch_rhs(), &dycore.scratch_dphi())) {
+            radar_or_cloud_modified = true;
             const bool assimilated_winds = (gda_st.n_uv_cells > 0 || gda_st.n_w_levels > 0);
             dycore.invalidate_halos();
             std::cout << "  GriddedDA : Assimilated 4D multi-radar analysis from " << fused_radar_path
@@ -862,7 +1224,13 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         }
     }
     // 7c2. Lean HRRR Cloud Analysis (auto-enabled with --mrms-goes, Ceil/ClrSky obs, or --cloud-analysis)
-    run_cloud_analysis_if_enabled(*grid, *ref, mrms_goes_path, all_obs, enable_cloud_analysis, *state);
+    if (run_cloud_analysis_if_enabled(*grid, *ref, mrms_goes_path, all_obs, enable_cloud_analysis, *state)) {
+        radar_or_cloud_modified = true;
+    }
+    // Refresh screen-level surface diagnostics AFTER Pass A/B & CloudDA and BEFORE writing f000!
+    if (radar_or_cloud_modified && mcfg.enable_surface) {
+        sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
+    }
     dycore.import_from_state(*state);
 
     // 7d. Optional Guarded Pre-Forecast Radar Latent Heating IAU (pre-cycling only; 0 B / 0 ms when omitted)
@@ -1031,6 +1399,36 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     writer.close();
 
     if (obs_4d_traj.n_obs > 0 && obs_4d_traj.count_recorded() > 0) {
+        echo::View3D<echo::Real> bg_thp0_4d, bg_tskin_4d, bg_tsoil0_4d;
+        if (mcfg.enable_surface) {
+            bg_thp0_4d = snapshot_k0_thp(*state);
+            snapshot_soil0_skin(*state, bg_tskin_4d, bg_tsoil0_4d);
+        }
+
+        // Optional 4D-EnVar mean update when --hybrid-envar <beta> > 0 (recentered onto 4D-LETKF perturbations!)
+        bool has_4denvar_mean = false;
+        int psfc_4denvar = 0;
+        EnsembleMeanSnapshot envar4d_mean;
+        if (t1.hybrid_envar_beta > 0.0) {
+            EnsembleMeanSnapshot prior4d_mean = snapshot_ensemble_mean(*state, mcfg.enable_surface);
+            echo::io::Balanced3DVarConfig vcfg_4d{};
+            vcfg_4d.hybrid_beta  = t1.hybrid_envar_beta;
+            vcfg_4d.enable_varbc = t1.enable_varbc;
+            echo::io::Balanced3DVarStats vstats_4d{};
+            const int n_4de = echo::io::apply_balanced_3dvar_deterministic(
+                *grid, *ref, obs_4d_traj.obs_host, *state, &dycore.helmholtz(), vcfg_4d, &vstats_4d,
+                &dycore.scratch_rhs(), &dycore.scratch_dphi(),
+                state.get(), &obs_4d_traj, &varbc_state);
+            if (n_4de > 0) {
+                has_4denvar_mean = true;
+                psfc_4denvar = vstats_4d.n_psfc_used;
+                if (vstats_4d.n_abi_used > 0 && t1.enable_varbc) varbc_updated = true;
+                envar4d_mean = snapshot_ensemble_mean(*state, mcfg.enable_surface);
+                if (mcfg.enable_surface) restore_soil0_skin(bg_tskin_4d, bg_tsoil0_4d, *state);
+                recenter_ensemble_to_mean(prior4d_mean, *state, true, mcfg.enable_surface);
+            }
+        }
+
         echo::da::LETKFConfig lcfg_4d;
         lcfg_4d.horiz_loc_m           = rcfg.letkf.horiz_loc_m;
         lcfg_4d.vert_loc_m            = rcfg.letkf.vert_loc_m;
@@ -1046,26 +1444,43 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         for (const auto& o : obs_4d_traj.obs_host) {
             if (o.type == static_cast<int>(echo::da::ObsType::W3D)) { lcfg_4d.assimilate_w = true; break; }
         }
-        echo::View3D<echo::Real> bg_thp0_4d;
-        if (mcfg.enable_surface) bg_thp0_4d = snapshot_k0_thp(*state);
         auto st4d = echo::da::assimilate_4d_letkf(*grid, *ref, lcfg_4d, obs_4d_traj, *state);
-        if (st4d.assimilated_obs > 0) {
+        if (has_4denvar_mean) {
+            recenter_ensemble_to_mean(envar4d_mean, *state, true, mcfg.enable_surface);
+            envar4d_mean = EnsembleMeanSnapshot{};
+            echo::bc::fill_dynamics_halos(*state, grid->cfg);
+            echo::bc::fill_moisture_halos(*state, grid->cfg);
+        }
+        if (st4d.assimilated_obs > 0 || has_4denvar_mean) {
             if (mcfg.enable_surface) {
+                restore_soil0_skin(bg_tskin_4d, bg_tsoil0_4d, *state);
                 echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0_4d, *state, 1.0);
+                sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
             }
             if (rcfg.letkf.hydrostatic_rebalance) {
-                echo::gale::hydrostatic_terrain_rebalance(*grid, *ref, *state, true,
-                                                          /*anchor_surface=*/(st4d.assimilated_psfc > 0));
+                echo::gale::hydrostatic_terrain_rebalance(
+                    *grid, *ref, *state, true,
+                    /*anchor_surface=*/(st4d.assimilated_psfc > 0 || psfc_4denvar > 0));
             }
             echo::gale::sturm_liouville_continuity_project(
                 *grid, *ref, dycore.helmholtz(), *state, dt,
                 &dycore.scratch_rhs(), &dycore.scratch_dphi());
             dycore.sync_rho_dry_after_iau(*state);
         }
-        std::cout << "  4D-LETKF  : Assimilated " << st4d.assimilated_obs << "/" << st4d.total_obs
+        std::cout << (has_4denvar_mean ? "  4D-Hybrid : " : "  4D-LETKF  : ")
+                  << "Assimilated " << st4d.assimilated_obs << "/" << st4d.total_obs
                   << " (" << st4d.rejected_qc << " QC rej) | RMSE " << std::setprecision(3)
                   << st4d.prior_rmse << " -> " << st4d.posterior_rmse
                   << " | rho=" << std::setprecision(2) << st4d.applied_inflation << "\n";
+    }
+
+    if (!eff_varbc_out.empty() && t1.enable_varbc &&
+        (varbc_updated || !t1.varbc_file_path.empty() || !t1.varbc_out_path.empty())) {
+        if (save_varbc_state_json(eff_varbc_out, varbc_state)) {
+            std::cout << "  VarBC     : Saved ABI bias state -> " << eff_varbc_out << "\n";
+        } else {
+            std::cerr << "[ECHO] Warning: Failed to save VarBC state to " << eff_varbc_out << "\n";
+        }
     }
 
     if (!restart_out_path.empty()) {
@@ -1204,6 +1619,9 @@ int run_real_case(int argc, char* argv[]) {
             }
             else if (arg == "--varbc")            t1_opts.enable_varbc = true;
             else if (arg == "--no-varbc")         t1_opts.enable_varbc = false;
+            else if (arg == "--varbc-file")       t1_opts.varbc_file_path = next_val(arg);
+            else if (arg == "--varbc-in")         t1_opts.varbc_in_path = next_val(arg);
+            else if (arg == "--varbc-out")        t1_opts.varbc_out_path = next_val(arg);
             else if (arg == "--morphing-letkf")   t1_opts.enable_morphing_letkf = true;
             else if (arg == "--no-morphing-letkf") t1_opts.enable_morphing_letkf = false;
             else if (arg == "--cmra-sup1-blend")  t1_opts.cmra_sup1_blend = true;
@@ -1427,12 +1845,29 @@ int run_real_case(int argc, char* argv[]) {
     }
     bool use_iau = false;
     echo::da::IAUIncrement iau_inc;
+    const bool has_radar_da = (!mrms_goes_path.empty() || (!fused_radar_path.empty() && enable_radar_nudge));
     const bool run_warm_letkf = (warm_started && enable_letkf && n_ens >= 2);
     const bool will_run_radar_letkf = (enable_letkf && n_ens >= 2 && !fused_radar_path.empty() && !enable_radar_nudge);
+    const std::string eff_varbc_in = !t1_opts.varbc_in_path.empty()
+                                         ? t1_opts.varbc_in_path
+                                         : (!t1_opts.varbc_file_path.empty()
+                                                ? t1_opts.varbc_file_path
+                                                : (!restart_in_path.empty() ? (restart_in_path + ".varbc.json") : ""));
+    const std::string eff_varbc_out = !t1_opts.varbc_out_path.empty()
+                                          ? t1_opts.varbc_out_path
+                                          : (!t1_opts.varbc_file_path.empty()
+                                                 ? t1_opts.varbc_file_path
+                                                 : (!restart_out_path.empty() ? (restart_out_path + ".varbc.json") : ""));
+    echo::io::VarBCState varbc_state{};
+    varbc_state.enabled = t1_opts.enable_varbc;
+    bool varbc_updated = false;
+    if (t1_opts.enable_varbc && !eff_varbc_in.empty()) {
+        (void)load_varbc_state_json(eff_varbc_in, varbc_state);
+    }
     if (!run_warm_letkf && !all_obs.empty()) {
         const bool use_3dvar = should_use_det_3dvar(all_obs, force_det_3dvar);
         if (use_3dvar) {
-            const bool arm_3dvar_iau = (iau_steps > 0 && !will_run_radar_letkf &&
+            const bool arm_3dvar_iau = (iau_steps > 0 && !will_run_radar_letkf && !has_radar_da &&
                                         can_fit_iau_buffer(grid->cfg, 5.5));
             echo::View3D<echo::Real> bg_thp0, bg_tskin, bg_tsoil0;
             if (mcfg.enable_surface) snapshot_soil0_skin(*state, bg_tskin, bg_tsoil0);
@@ -1442,9 +1877,16 @@ int run_real_case(int argc, char* argv[]) {
             } else if (mcfg.enable_surface) {
                 bg_thp0 = snapshot_k0_thp(*state);
             }
+            echo::io::Balanced3DVarConfig vcfg{};
+            vcfg.hybrid_beta  = t1_opts.hybrid_envar_beta;
+            vcfg.enable_varbc = t1_opts.enable_varbc;
+            const echo::State* ens_bg_ptr = (n_ens >= 2 && vcfg.hybrid_beta > 0.0) ? state.get() : nullptr;
+            echo::io::Balanced3DVarStats vstats{};
             const int n_assimilated = echo::io::apply_balanced_3dvar_deterministic(
-                *grid, *ref, all_obs, *state, nullptr);
+                *grid, *ref, all_obs, *state, nullptr, vcfg, &vstats, nullptr, nullptr,
+                ens_bg_ptr, nullptr, &varbc_state);
             if (n_assimilated > 0) {
+                if (vstats.n_abi_used > 0 && t1_opts.enable_varbc) varbc_updated = true;
                 if (mcfg.enable_surface) restore_soil0_skin(bg_tskin, bg_tsoil0, *state);
                 if (arm_3dvar_iau) {
                     echo::da::init_iau_from_analysis(*grid, *state, iau_inc);
@@ -1484,8 +1926,9 @@ int run_real_case(int argc, char* argv[]) {
     }
 
     if (enable_letkf && n_ens >= 2 && !letkf_obs.empty()) {
+        const bool arm_letkf_iau = (iau_steps > 0 && !has_radar_da && can_fit_iau_buffer(grid->cfg, 5.5));
         echo::View3D<echo::Real> bg_thp0;
-        if (iau_steps > 0) {
+        if (arm_letkf_iau) {
             iau_inc = echo::da::IAUIncrement(grid->cfg, iau_steps);
             stash_iau_bg(*state, iau_inc);
         } else if (mcfg.enable_surface) {
@@ -1520,10 +1963,10 @@ int run_real_case(int argc, char* argv[]) {
                   << stats.prior_rmse << " -> " << stats.posterior_rmse
                   << " | Spread " << stats.mean_prior_spread << " -> " << stats.mean_posterior_spread << "\n";
 
-        if (iau_steps > 0 && stats.assimilated_obs > 0) {
+        if (arm_letkf_iau && stats.assimilated_obs > 0) {
             echo::da::init_iau_from_analysis(*grid, *state, iau_inc);
             use_iau = true;
-        } else if (iau_steps > 0) {
+        } else if (arm_letkf_iau) {
             iau_inc = echo::da::IAUIncrement();
         } else if (stats.assimilated_obs > 0 && mcfg.enable_surface) {
             echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0, *state, 1.0);
@@ -1532,12 +1975,14 @@ int run_real_case(int argc, char* argv[]) {
     }
 
     // 5a. Pass A: Full-domain MRMS+GOES storm seeding & strictly gated aloft clear-air suppression
+    bool radar_or_cloud_modified = false;
     if (!mrms_goes_path.empty()) {
         echo::io::FusedRadarConfig mrms_cfg;
         mrms_cfg.nudge_weight        = 0.65;
         mrms_cfg.clear_air_z_min_m   = 1500.0;
         mrms_cfg.clear_air_qv_cap_rh = 0.85;
         if (echo::io::apply_fused_radar_nudging(mrms_goes_path, *grid, *ref, mrms_cfg, *state)) {
+            radar_or_cloud_modified = true;
             std::cout << "  MRMS+GOES : Applied Pass-A full-domain P3 & aloft clear-air analysis from "
                       << mrms_goes_path << "\n";
         }
@@ -1551,6 +1996,7 @@ int run_real_case(int argc, char* argv[]) {
         echo::io::GriddedDAStats gda_st;
         if (echo::io::apply_gridded_radar_da(
                 fused_radar_path, *grid, *ref, gda_cfg, *state, nullptr, &gda_st)) {
+            radar_or_cloud_modified = true;
             std::cout << "  GriddedDA : Assimilated 4D multi-radar analysis from " << fused_radar_path
                       << " (uv=" << gda_st.n_uv_cells << " [sup2=" << gda_st.n_sup2_cells
                       << ", sup1=" << gda_st.n_sup1_cells << "], w=" << gda_st.n_w_levels
@@ -1560,7 +2006,16 @@ int run_real_case(int argc, char* argv[]) {
     }
 
     // 5b2. Lean HRRR Cloud Analysis (RK3-HEVI)
-    run_cloud_analysis_if_enabled(*grid, *ref, mrms_goes_path, all_obs, enable_cloud_analysis, *state);
+    if (run_cloud_analysis_if_enabled(*grid, *ref, mrms_goes_path, all_obs, enable_cloud_analysis, *state)) {
+        radar_or_cloud_modified = true;
+    }
+    if (radar_or_cloud_modified && mcfg.enable_surface) {
+        sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
+    }
+    if (!eff_varbc_out.empty() && t1_opts.enable_varbc &&
+        (varbc_updated || !t1_opts.varbc_file_path.empty() || !t1_opts.varbc_out_path.empty())) {
+        (void)save_varbc_state_json(eff_varbc_out, varbc_state);
+    }
 
     // 5c. Optional Guarded Pre-Forecast Radar Latent Heating IAU (pre-cycling only; 0 B / 0 ms when omitted)
     echo::io::RadarLatentHeatingIAU lh_iau;

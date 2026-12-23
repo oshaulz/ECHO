@@ -112,6 +112,18 @@ def build_rapid_cycle_plan(
     allow_obs_fallback: bool = True,
     health_json: str | Path | None = None,
     cmra_prior_handoff_dir: str | Path | None = None,
+    ls_blend_alpha: float | None = None,
+    caldas_soil_da: bool = False,
+    lh_iau_radar_end: bool = False,
+    surface_v5: bool = False,
+    cmra_sup1_blend: bool = False,
+    enable_spp: bool = False,
+    hybrid_envar: float | None = None,
+    varbc_file: str | Path | None = None,
+    spec_nudge_tau: float | None = None,
+    fetch_gps_ipw: bool = False,
+    fetch_mesonets: bool = False,
+    fetch_goes_abi: bool = False,
 ) -> dict[str, Any]:
     """Construct the complete hourly self-cycling + 4 x 15 min hand-holding + free-forecast DAG."""
     if domain not in PRESETS:
@@ -145,6 +157,13 @@ def build_rapid_cycle_plan(
     prev_restart: str | None = str(warm_restart_in) if warm_restart_in is not None else None
     prev_assimilated_end_via_4d = False
     enable_4d_legs = bool(use_obs_4d and n_ens >= 2)
+    resolved_varbc_file: str | None = None
+    if varbc_file is not None:
+        vf_str = str(varbc_file).strip()
+        if vf_str.lower() == "auto":
+            resolved_varbc_file = str(restarts_root / "varbc_state.json")
+        elif vf_str:
+            resolved_varbc_file = vf_str
 
     def _add_stage(
         phase: str,
@@ -179,6 +198,12 @@ def build_rapid_cycle_plan(
             prep_cmd.append("--highres-geo")
         if compact_lbc:
             prep_cmd.append("--compact-lbc")
+        if fetch_gps_ipw:
+            prep_cmd.append("--fetch-gps-ipw")
+        if fetch_mesonets:
+            prep_cmd.append("--fetch-mesonets")
+        if fetch_goes_abi:
+            prep_cmd.append("--fetch-goes-abi")
         if raw_gda is not None:
             prep_cmd.extend(["--gridded-da", raw_gda])
 
@@ -217,13 +242,33 @@ def build_rapid_cycle_plan(
             echo_cmd.extend(["--restart-out", restart_out])
         if n_ens == 1 and det_3dvar:
             echo_cmd.append("--det-3dvar")
+        if prev_restart is not None and ls_blend_alpha is not None and float(ls_blend_alpha) > 0.0:
+            echo_cmd.extend(["--ls-blend-alpha", f"{float(ls_blend_alpha):g}"])
+        if caldas_soil_da:
+            echo_cmd.append("--caldas-soil-da")
+        if surface_v5:
+            echo_cmd.append("--surface-v5")
+        if enable_spp and n_ens >= 2:
+            echo_cmd.append("--enable-spp")
+        if hybrid_envar is not None and float(hybrid_envar) > 0.0:
+            echo_cmd.extend(["--hybrid-envar", f"{float(hybrid_envar):g}"])
+        if resolved_varbc_file is not None:
+            echo_cmd.extend(["--varbc-file", resolved_varbc_file])
+        if spec_nudge_tau is not None and float(spec_nudge_tau) > 0.0:
+            echo_cmd.extend(["--spec-nudge-tau", f"{float(spec_nudge_tau):g}"])
+        lh_iau_end_nc: str | None = None
         if use_lh_iau and not is_free_forecast:
             echo_cmd.extend([
                 "--lh-iau-radar", str(case_dir / "mrms_goes.nc"),
                 "--lh-iau-minutes", str(min(60, duration_min)),
             ])
+            if lh_iau_radar_end:
+                lh_iau_end_nc = str(next_case_dir / "mrms_goes.nc")
+                echo_cmd.extend(["--lh-iau-radar-end", lh_iau_end_nc])
         if raw_gda is not None:
             echo_cmd.extend(["--gridded-da", str(case_dir / "fused_radar.nc")])
+            if cmra_sup1_blend:
+                echo_cmd.append("--cmra-sup1-blend")
 
         stages.append({
             "index": len(stages),
@@ -235,6 +280,7 @@ def build_rapid_cycle_plan(
             "cold_start": prev_restart is None,
             "is_free_forecast": is_free_forecast,
             "lh_iau_enabled": bool(use_lh_iau and not is_free_forecast),
+            "lh_iau_radar_end_nc": lh_iau_end_nc,
             "case_dir": str(case_dir),
             "obs_t0_csv": str(case_dir / "echo_obs.csv") if use_t0_obs else None,
             "obs_4d_csv": obs_4d_file,
@@ -589,8 +635,9 @@ def execute_rapid_cycle_plan(plan: dict[str, Any], *, dry_run: bool = False) -> 
                 fallbacks.append(f"{st['name']}:{obs_info['status']}")
             elif obs_info["obs_count"] > 0:
                 prev_obs_csv = Path(st["obs_t0_csv"])
-        # In 4D-LETKF leg mode, prepare next-stage obs first and shift time_s into (0, duration_s]
-        if st.get("obs_4d_csv") and st.get("obs_4d_src_csv"):
+        # In 4D-LETKF leg mode or moving-storm --lh-iau-radar-end mode, prepare next-stage case first
+        needs_next_case = bool(st.get("obs_4d_csv") and st.get("obs_4d_src_csv")) or bool(st.get("lh_iau_radar_end_nc"))
+        if needs_next_case:
             nxt_idx = st["index"] + 1
             if nxt_idx < len(plan["stages"]):
                 nxt_st = plan["stages"][nxt_idx]
@@ -599,9 +646,11 @@ def execute_rapid_cycle_plan(plan: dict[str, Any], *, dry_run: bool = False) -> 
                 ngrib = ncdir / "raw_grib"
                 if not ngrib.exists():
                     ngrib.symlink_to(raw_cache.resolve())
-                if not Path(st["obs_4d_src_csv"]).exists():
+                missing_obs4d = bool(st.get("obs_4d_src_csv")) and not Path(st["obs_4d_src_csv"]).exists()
+                missing_radar_end = bool(st.get("lh_iau_radar_end_nc")) and not Path(st["lh_iau_radar_end_nc"]).exists()
+                if missing_obs4d or missing_radar_end:
                     subprocess.run(nxt_st["prep_cmd"], check=True)
-            if Path(st["obs_4d_src_csv"]).exists():
+            if st.get("obs_4d_csv") and st.get("obs_4d_src_csv") and Path(st["obs_4d_src_csv"]).exists():
                 shift_obs_csv_for_4d_leg(st["obs_4d_src_csv"], st["obs_4d_csv"], float(st["duration_min"]) * 60.0)
         subprocess.run(st["echo_cmd"], check=True)
         last_restart = st.get("restart_out") or last_restart
@@ -647,6 +696,18 @@ def main() -> int:
     ap.add_argument("--compact-lbc", action="store_true", help="Pass --compact-lbc to echo_prep.py")
     ap.add_argument("--no-highres-geo", action="store_true", help="Disable --highres-geo in echo_prep.py")
     ap.add_argument("--use-obs-4d", action="store_true", help="Use non-overlapping async --obs-4d across warm ensemble legs")
+    ap.add_argument("--ls-blend-alpha", type=float, default=None, help="Scale-selective 2D DCT-II parent large-scale blend alpha in [0, 1] on warm legs")
+    ap.add_argument("--caldas-soil-da", action="store_true", help="Pass --caldas-soil-da to echo run")
+    ap.add_argument("--lh-iau-radar-end", action="store_true", help="Pass next-stage mrms_goes.nc as --lh-iau-radar-end on hand-holding legs")
+    ap.add_argument("--surface-v5", action="store_true", help="Pass --surface-v5 to echo run")
+    ap.add_argument("--cmra-sup1-blend", action="store_true", help="Pass --cmra-sup1-blend to echo run on Gridded DA stages")
+    ap.add_argument("--enable-spp", action="store_true", help="Pass --enable-spp to echo run when n_ens >= 2")
+    ap.add_argument("--hybrid-envar", type=float, default=None, help="Hybrid 3D/4D-EnVar ensemble covariance weight beta in [0, 1]")
+    ap.add_argument("--varbc-file", default=None, help="Persistent GOES ABI VarBC JSON file path (or 'auto' for work_dir/restarts/varbc_state.json)")
+    ap.add_argument("--spec-nudge-tau", type=float, default=None, help="Spectral nudging relaxation timescale [s]")
+    ap.add_argument("--fetch-gps-ipw", action="store_true", help="Pass --fetch-gps-ipw to echo_prep.py")
+    ap.add_argument("--fetch-mesonets", action="store_true", help="Pass --fetch-mesonets to echo_prep.py")
+    ap.add_argument("--fetch-goes-abi", action="store_true", help="Pass --fetch-goes-abi to echo_prep.py")
     ap.add_argument("--work-dir", default="./runs/rapid_cycle")
     ap.add_argument("--plan-json", default=None, help="Optional path to write the generated cycle DAG JSON")
     ap.add_argument("--dry-run", action="store_true", help="Build & print full cycle DAG without executing binaries")
@@ -673,6 +734,18 @@ def main() -> int:
         highres_geo=not args.no_highres_geo,
         compact_lbc=args.compact_lbc,
         use_obs_4d=args.use_obs_4d,
+        ls_blend_alpha=args.ls_blend_alpha,
+        caldas_soil_da=args.caldas_soil_da,
+        lh_iau_radar_end=args.lh_iau_radar_end,
+        surface_v5=args.surface_v5,
+        cmra_sup1_blend=args.cmra_sup1_blend,
+        enable_spp=args.enable_spp,
+        hybrid_envar=args.hybrid_envar,
+        varbc_file=args.varbc_file,
+        spec_nudge_tau=args.spec_nudge_tau,
+        fetch_gps_ipw=args.fetch_gps_ipw,
+        fetch_mesonets=args.fetch_mesonets,
+        fetch_goes_abi=args.fetch_goes_abi,
     )
     if args.plan_json:
         pj = Path(args.plan_json)

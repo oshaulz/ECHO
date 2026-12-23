@@ -20,9 +20,11 @@ sys.path.insert(0, str(PREP_DIR))
 sys.path.insert(0, str(TESTS_DIR))
 
 import calibrate_emos
+import echo_prep
 import export_grib2
 import fetch_drivers
 import fetch_obs
+import grid as echo_grid
 import ingest_fused_radar
 import run_rapid_cycle
 import static_geo
@@ -89,8 +91,8 @@ class TestPythonV5Pipeline(unittest.TestCase):
             {"satellite": "G16", "channel": "C13", "lat": 37.5, "lon": -98.5, "bt_k": 120.0, "sat_zenith_deg": 40.0, "valid_utc": "2026-05-18T20:56:00Z"},
         ]
         abi_rows = fetch_obs.parse_goes_abi_radiance_records(abi_recs, bbox, cycle_utc=cyc)
-        self.assertEqual({r["type"] for r in abi_rows}, {"BT_WV62", "BT_WV69", "BT_WV73", "BT_IR103"})
-        c13 = [r for r in abi_rows if r["type"] == "BT_IR103"][0]
+        self.assertEqual({r["type"] for r in abi_rows}, {"ABI_WV62", "ABI_WV69", "ABI_WV73", "ABI_IR103"})
+        c13 = [r for r in abi_rows if r["type"] == "ABI_IR103"][0]
         self.assertGreater(c13["error_std"], 2.5)  # All-sky cloud error inflation
 
         # Mock HTTP for fetch_gps_ipw_obs & fetch_goes_amv_obs (QI >= 80) and write echo_obs.csv
@@ -506,6 +508,315 @@ class TestPythonV5Pipeline(unittest.TestCase):
 
             dry_res = export_grib2.upload_to_r2_s3(files_to_up, bucket="echo-sfe2027", dry_run=True)
             self.assertTrue(all(d["dry_run"] for d in dry_res))
+
+    # ========================================================================
+    # 7. Tier 2.1: write_echo_init v5 static geo + stamp_v5_static_geo helper
+    # ========================================================================
+    def test_echo_prep_write_echo_init_v5_static_geo_and_stamp_helper(self) -> None:
+        cyc = datetime(2026, 12, 5, 21, 0, tzinfo=timezone.utc)
+        preset = echo_grid.GridPreset(
+            name="tiny_v5_test",
+            nx=12, ny=10, nz=6,
+            dx=2000.0, dy=2000.0, z_top=18000.0, dz_stretch=1.5,
+            ref_lat=35.5, ref_lon=-97.0, truelat1=30.0, truelat2=42.0,
+        )
+        coords = echo_grid.build_grid_coords(preset)
+        ny, nx, nz = preset.ny, preset.nx, preset.nz
+        land_mask = np.ones((ny, nx), dtype=np.float32)
+        land_mask[0:3, 0:4] = 0.0  # Water corner
+        h_topo = np.where(land_mask > 0.5, 350.0, 0.0).astype(np.float32)
+        urban_mask = np.zeros((ny, nx), dtype=np.float32)
+        urban_mask[5:7, 5:8] = 1.0
+        albedo = np.where(land_mask > 0.5, 0.16, 0.08).astype(np.float32)
+        soil_avail = np.where(land_mask > 0.5, 0.45, 1.0).astype(np.float32)
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(static_geo, "_load_or_build_na_landcover", return_value=None):
+                v5 = echo_prep.derive_v5_static_geo_fields(
+                    coords["lat"], coords["lon"], land_mask, h_topo,
+                    geo={"urban_mask": urban_mask, "albedo_land": albedo, "soil_avail": soil_avail},
+                    cycle_utc=cyc, cache_dir=td,
+                )
+            for k in ("gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type"):
+                self.assertIn(k, v5)
+                self.assertEqual(v5[k].shape, (ny, nx))
+
+            water = land_mask < 0.5
+            land = ~water
+            self.assertTrue(np.all(v5["gvf"][water] == 0.0))
+            self.assertTrue(np.all((v5["gvf"][land] >= 0.0) & (v5["gvf"][land] <= 1.0)))
+            self.assertTrue(np.all(v5["forest_frac"][water] == 0.0))
+            self.assertTrue(np.all(v5["urban_frac"][water] == 0.0))
+            self.assertTrue(np.all(v5["forest_frac"][land] + v5["urban_frac"][land] <= 1.0001))
+            self.assertTrue(np.all(v5["lake_depth"][land] == 0.0))
+            self.assertTrue(np.all(v5["lake_depth"][water] >= 2.0))
+            self.assertTrue(np.all(v5["soil_type"][water] == 0.0))
+            self.assertTrue(np.all((v5["soil_type"][land] >= 1.0) & (v5["soil_type"][land] <= 12.0)))
+
+            # Verify write_echo_init writes all 5 v5 static geo fields into NetCDF
+            init_nc = Path(td) / "echo_init.nc"
+            fields = {
+                "u": np.zeros((nz, ny, nx), dtype=np.float32),
+                "v": np.zeros((nz, ny, nx), dtype=np.float32),
+                "theta": np.full((nz, ny, nx), 300.0, dtype=np.float32),
+                "qv": np.full((nz, ny, nx), 0.008, dtype=np.float32),
+                "h_topo": h_topo,
+                "land_mask": land_mask,
+                "albedo_land": albedo,
+                "soil_avail": soil_avail,
+                "day_of_year": 339.0,
+                "utc_hour": 21.0,
+                "valid_time_utc": "2026-12-05T21:00:00Z",
+                "source_model": "TEST_GDPS",
+                **v5,
+            }
+            echo_prep.write_echo_init(init_nc, preset, fields, dataset_cls=_FakeNCDataset)
+            with _FakeNCDataset(str(init_nc), "r") as ds:
+                for k in ("gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type"):
+                    self.assertIn(k, ds.variables)
+                    self.assertEqual(ds.variables[k][:].shape, (ny, nx))
+
+            # Verify stamp_v5_static_geo stamps all 5 v5 fields onto a legacy init file lacking them
+            legacy_nc = Path(td) / "legacy_echo_init.nc"
+            legacy_fields = {k: v for k, v in fields.items() if k not in ("gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type")}
+            echo_prep.write_echo_init(legacy_nc, preset, legacy_fields, dataset_cls=_FakeNCDataset)
+            with _FakeNCDataset(str(legacy_nc), "r") as ds:
+                self.assertNotIn("gvf", ds.variables)
+            with mock.patch.object(static_geo, "_load_or_build_na_landcover", return_value=None):
+                stamp_info = echo_prep.stamp_v5_static_geo(legacy_nc, cache_dir=td, dataset_cls=_FakeNCDataset)
+            self.assertEqual(stamp_info["variables"], ["forest_frac", "gvf", "lake_depth", "soil_type", "urban_frac"])
+            with _FakeNCDataset(str(legacy_nc), "r") as ds:
+                for k in ("gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type"):
+                    self.assertIn(k, ds.variables)
+                    self.assertEqual(ds.variables[k][:].shape, (ny, nx))
+
+    # ========================================================================
+    # 8. Tier 2.2: echo_prep Wave-2 obs wiring (rows.extend(ipw) + mesonet + ABI)
+    # ========================================================================
+    def test_echo_prep_wave2_obs_wiring_ipw_mesonets_and_abi(self) -> None:
+        cyc = datetime(2026, 12, 5, 21, 0, tzinfo=timezone.utc)
+        bbox = (32.0, -101.0, 38.0, -93.0)
+        fake_ipw = [{"station_id": "GPS_LMNO", "lat": 36.6, "lon": -97.5, "z_m": 310.0, "type": "PWAT", "value": 24.5, "error_std": 1.5, "land_mask": 1.0, "time_s": 0.0}]
+        fake_meso = [{"station_id": "OKM_NRMN", "lat": 35.24, "lon": -97.48, "z_m": 2.0, "type": "T2m", "value": 288.0, "error_std": 0.85, "land_mask": 1.0, "time_s": -120.0}]
+        fake_abi = [{"station_id": "ABI_G19_C08_00001", "lat": 35.5, "lon": -96.5, "z_m": 0.0, "type": "ABI_WV62", "value": 235.2, "error_std": 1.6, "land_mask": 1.0, "time_s": -60.0}]
+
+        with mock.patch.object(echo_prep, "fetch_gps_ipw_obs", return_value=fake_ipw) as m_ipw, \
+             mock.patch.object(echo_prep, "fetch_mesonet_obs", return_value=fake_meso) as m_meso, \
+             mock.patch.object(echo_prep, "fetch_goes_abi_radiance_obs", return_value=fake_abi) as m_abi:
+            rows = echo_prep.collect_wave2_obs(
+                bbox, cyc, fetch_gps_ipw=True, fetch_mesonets=True, fetch_goes_abi=True,
+            )
+        m_ipw.assert_called_once()
+        m_meso.assert_called_once()
+        m_abi.assert_called_once()
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({r["type"] for r in rows}, {"PWAT", "T2m", "ABI_WV62"})
+
+        # Fault tolerance: an exception in one source must not drop GPS-IPW or ABI rows
+        with mock.patch.object(echo_prep, "fetch_gps_ipw_obs", return_value=fake_ipw), \
+             mock.patch.object(echo_prep, "fetch_mesonet_obs", side_effect=RuntimeError("network down")), \
+             mock.patch.object(echo_prep, "fetch_goes_abi_radiance_obs", return_value=fake_abi):
+            rows_partial = echo_prep.collect_wave2_obs(
+                bbox, cyc, fetch_gps_ipw=True, fetch_mesonets=True, fetch_goes_abi=True,
+            )
+        self.assertEqual({r["type"] for r in rows_partial}, {"PWAT", "ABI_WV62"})
+
+    # ========================================================================
+    # 9. Tier 2.2: AWS S3 GOES-16/18/19 ABI-L2-CMIPC & ABI-L2-DMWC fetchers
+    # ========================================================================
+    def test_goes_s3_url_builders_listing_and_abi_cmi_dmw_decode(self) -> None:
+        cyc = datetime(2026, 12, 5, 21, 0, tzinfo=timezone.utc)
+        bbox_sp = (31.0, -102.0, 40.0, -88.0)
+        bbox_west = (32.0, -124.0, 48.0, -110.0)
+
+        self.assertEqual(fetch_obs.select_goes_s3_buckets(bbox_sp), ("noaa-goes19", "noaa-goes16", "noaa-goes18"))
+        self.assertEqual(fetch_obs.select_goes_s3_buckets(bbox_west), ("noaa-goes18", "noaa-goes19", "noaa-goes16"))
+        cmi_pref = fetch_obs.build_goes_s3_prefix("ABI-L2-CMIPC", cyc)
+        dmw_pref = fetch_obs.build_goes_s3_prefix("ABI-L2-DMWC", cyc)
+        self.assertEqual(cmi_pref, "ABI-L2-CMIPC/2026/339/21/OR_ABI-L2-CMIPC-")
+        self.assertEqual(dmw_pref, "ABI-L2-DMWC/2026/339/21/OR_ABI-L2-DMWC-")
+        url = fetch_obs.build_goes_s3_object_url("noaa-goes19", cmi_pref + "M6C08_G19_s20263392101170_e20263392103540_c20263392104000.nc")
+        self.assertTrue(url.startswith("https://noaa-goes19.s3.amazonaws.com/ABI-L2-CMIPC/2026/339/21/"))
+
+        # Verify PUG GRS80 (x, y) -> (lat, lon, sat_zenith_deg): exact 0 deg zenith at nadir!
+        lat0, lon0, zen0 = fetch_obs._goes_abi_xy_to_latlon_zenith(
+            np.array([0.0]), np.array([0.0]),
+            {"longitude_of_projection_origin": -75.0},
+        )
+        self.assertAlmostEqual(float(lat0[0, 0]), 0.0, places=4)
+        self.assertAlmostEqual(float(lon0[0, 0]), -75.0, places=4)
+        self.assertAlmostEqual(float(zen0[0, 0]), 0.0, places=3)
+
+        # Mock S3 ListObjectsV2 XML + NetCDF download for ABI-L2-CMIPC (C08) & ABI-L2-DMWC (C08)
+        with tempfile.TemporaryDirectory() as td:
+            cmi_key = cmi_pref + "M6C08_G19_s20263392101170_e20263392103540_c20263392104000.nc"
+            dmw_key = dmw_pref + "M6C08_G19_s20263392101170_e20263392103540_c20263392104000.nc"
+            cache_d = Path(td) / "goes_cache"
+            cache_d.mkdir()
+            cmi_nc = cache_d / Path(cmi_key).name
+            dmw_nc = cache_d / Path(dmw_key).name
+            # Pre-populate in-memory _FakeNCDataset + >256-byte sentinel files so fetch reads them directly
+            cmi_nc.write_bytes(b"NC" * 200)
+            dmw_nc.write_bytes(b"NC" * 200)
+
+            with _FakeNCDataset(str(cmi_nc), "w") as ds:
+                ds.createDimension("y", 3)
+                ds.createDimension("x", 3)
+                # Scan angles pointing near Southern Plains (~35N, ~-95W from GOES-East -75W)
+                ds.createVariable("x", "f8", ("x",))[:] = np.array([-0.045, -0.040, -0.035])
+                ds.createVariable("y", "f8", ("y",))[:] = np.array([0.092, 0.097, 0.102])
+                ds.createVariable("CMI", "f4", ("y", "x"))[:] = np.full((3, 3), 236.5, dtype=np.float32)
+                pv = ds.createVariable("goes_imager_projection", "i4", ())
+                pv.longitude_of_projection_origin = -75.0
+                pv.semi_major_axis = 6378137.0
+                pv.semi_minor_axis = 6356752.31414
+                pv.perspective_point_height = 35786023.0
+                pv.ncattrs = lambda: ("longitude_of_projection_origin", "semi_major_axis", "semi_minor_axis", "perspective_point_height")
+
+            with _FakeNCDataset(str(dmw_nc), "w") as ds:
+                ds.createDimension("nmeasures", 2)
+                ds.createVariable("lat", "f4", ("nmeasures",))[:] = np.array([35.5, 36.2], dtype=np.float32)
+                ds.createVariable("lon", "f4", ("nmeasures",))[:] = np.array([-96.5, -94.0], dtype=np.float32)
+                ds.createVariable("pressure", "f4", ("nmeasures",))[:] = np.array([300.0, 500.0], dtype=np.float32)
+                ds.createVariable("wind_speed", "f4", ("nmeasures",))[:] = np.array([35.0, 22.0], dtype=np.float32)
+                ds.createVariable("wind_direction", "f4", ("nmeasures",))[:] = np.array([270.0, 180.0], dtype=np.float32)
+                ds.createVariable("DQF", "f4", ("nmeasures",))[:] = np.array([0.0, 1.0], dtype=np.float32)  # 2nd rejected
+
+            xml_cmi = mock.Mock(status_code=200, text=f"<ListBucketResult><Contents><Key>{cmi_key}</Key></Contents></ListBucketResult>")
+            xml_dmw = mock.Mock(status_code=200, text=f"<ListBucketResult><Contents><Key>{dmw_key}</Key></Contents></ListBucketResult>")
+
+            with mock.patch.object(fetch_obs, "_http_get", return_value=xml_cmi):
+                abi_s3_rows = fetch_obs.fetch_goes_abi_radiance_obs(
+                    bbox_sp, cycle_utc=cyc, channels=("C08",), pixel_stride=1,
+                    cache_dir=cache_d, dataset_cls=_FakeNCDataset,
+                )
+            self.assertGreaterEqual(len(abi_s3_rows), 1)
+            self.assertEqual(abi_s3_rows[0]["type"], "ABI_WV62")
+            self.assertAlmostEqual(abi_s3_rows[0]["value"], 236.5, places=1)
+
+            with mock.patch.object(fetch_obs, "_http_get", return_value=xml_dmw):
+                amv_s3_rows = fetch_obs.fetch_goes_amv_obs(
+                    bbox_sp, cycle_utc=cyc, channels=("C08",),
+                    cache_dir=cache_d, dataset_cls=_FakeNCDataset,
+                )
+            self.assertEqual(len(amv_s3_rows), 2)  # 1 good vector (DQF=0) -> U3D + V3D
+            u_s3 = [r for r in amv_s3_rows if r["type"] == "U3D"][0]
+            self.assertAlmostEqual(u_s3["value"], 35.0, places=2)
+
+            # Graceful fallback to JSON when S3 returns 0 keys
+            empty_xml = mock.Mock(status_code=200, text="<ListBucketResult></ListBucketResult>")
+            json_fb = mock.Mock(status_code=200, text="ok")
+            json_fb.json.return_value = {"data": [
+                {"satellite": "G16", "lat": 35.5, "lon": -96.5, "p_hpa": 300.0, "wdir_deg": 270.0, "wspd_ms": 30.0, "qi": 90.0, "valid_utc": "2026-12-05T20:55:00Z"},
+            ]}
+            def _s3_empty_then_json(url: str, params: dict | None = None, **kw) -> mock.Mock:
+                return empty_xml if "s3.amazonaws.com" in url else json_fb
+
+            with mock.patch.object(fetch_obs, "_http_get", side_effect=_s3_empty_then_json):
+                amv_fb = fetch_obs.fetch_goes_amv_obs(
+                    bbox_sp, cycle_utc=cyc, channels=("C08",), dataset_cls=_FakeNCDataset,
+                )
+            self.assertEqual(len(amv_fb), 2)
+
+    # ========================================================================
+    # 10. Tier 2.3: run_rapid_cycle.py v5 CLI flags assembly
+    # ========================================================================
+    def test_rapid_cycle_v5_cli_flags_assembly(self) -> None:
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            plan_json = Path(td) / "plan_v5.json"
+            proc = subprocess.run(
+                [
+                    sys.executable, str(PREP_DIR / "run_rapid_cycle.py"),
+                    "--domain", "southern_plains_2km",
+                    "--target-cycle", "2026-12-05T21:00:00Z",
+                    "--spinup-hours", "2",
+                    "--handhold-minutes", "30",
+                    "--handhold-step-min", "15",
+                    "--forecast-hours", "6",
+                    "--n-ens", "10",
+                    "--driver", "gdps",
+                    "--gridded-da", str(Path(td) / "raw_4d.nc"),
+                    "--ls-blend-alpha", "0.25",
+                    "--caldas-soil-da",
+                    "--lh-iau-radar-end",
+                    "--surface-v5",
+                    "--cmra-sup1-blend",
+                    "--enable-spp",
+                    "--hybrid-envar", "0.75",
+                    "--varbc-file", "auto",
+                    "--spec-nudge-tau", "3600",
+                    "--fetch-gps-ipw",
+                    "--fetch-mesonets",
+                    "--fetch-goes-abi",
+                    "--work-dir", str(Path(td) / "v5_run"),
+                    "--plan-json", str(plan_json),
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("DRY-RUN", proc.stdout)
+            plan = json.loads(plan_json.read_text(encoding="utf-8"))
+            stages = plan["stages"]
+            # 2h spinup with 30m handhold -> 90m (60m + 30m) hourly + 2x15m handhold + 1 free forecast = 5 stages
+            self.assertEqual(len(stages), 5)
+
+            cold = stages[0]
+            self.assertTrue(cold["cold_start"])
+            self.assertNotIn("--ls-blend-alpha", cold["echo_cmd"])  # Cold start has no restart_in!
+            for flag in ("--caldas-soil-da", "--surface-v5", "--enable-spp", "--hybrid-envar", "--varbc-file", "--spec-nudge-tau"):
+                self.assertIn(flag, cold["echo_cmd"])
+            for pflag in ("--fetch-gps-ipw", "--fetch-mesonets", "--fetch-goes-abi"):
+                self.assertIn(pflag, cold["prep_cmd"])
+
+            # Warm hourly & handhold stages must carry --ls-blend-alpha 0.25
+            for st in stages[1:]:
+                idx_ls = st["echo_cmd"].index("--ls-blend-alpha")
+                self.assertEqual(st["echo_cmd"][idx_ls + 1], "0.25")
+                idx_hyb = st["echo_cmd"].index("--hybrid-envar")
+                self.assertEqual(st["echo_cmd"][idx_hyb + 1], "0.75")
+                idx_sn = st["echo_cmd"].index("--spec-nudge-tau")
+                self.assertEqual(st["echo_cmd"][idx_sn + 1], "3600")
+                idx_vbc = st["echo_cmd"].index("--varbc-file")
+                self.assertTrue(st["echo_cmd"][idx_vbc + 1].endswith("varbc_state.json"))
+
+            # Handhold legs MUST carry --lh-iau-radar-end pointing to next stage's mrms_goes.nc
+            for hh in stages[2:4]:
+                self.assertTrue(hh["lh_iau_enabled"])
+                self.assertIn("--lh-iau-radar-end", hh["echo_cmd"])
+                self.assertIsNotNone(hh["lh_iau_radar_end_nc"])
+                self.assertTrue(hh["lh_iau_radar_end_nc"].endswith("mrms_goes.nc"))
+
+            # Final free forecast: NO --lh-iau-radar-end, YES --gridded-da & --cmra-sup1-blend
+            fcst = stages[-1]
+            self.assertNotIn("--lh-iau-radar-end", fcst["echo_cmd"])
+            self.assertIn("--gridded-da", fcst["echo_cmd"])
+            self.assertIn("--cmra-sup1-blend", fcst["echo_cmd"])
+
+    # ========================================================================
+    # 11. Tier 2.2: ABI/IPW CSV type parity with C++ load_obs_csv
+    # ========================================================================
+    def test_abi_and_ipw_csv_type_parity_with_cpp_parser(self) -> None:
+        cyc = datetime(2026, 12, 5, 21, 0, tzinfo=timezone.utc)
+        bbox = (30.0, -104.0, 42.0, -88.0)
+        abi_rows = fetch_obs.parse_goes_abi_radiance_records(
+            [
+                {"channel": "C08", "lat": 35.0, "lon": -97.0, "bt_k": 235.0, "sat_zenith_deg": 35.0},
+                {"channel": "C09", "lat": 35.0, "lon": -97.0, "bt_k": 245.0, "sat_zenith_deg": 35.0},
+                {"channel": "C10", "lat": 35.0, "lon": -97.0, "bt_k": 255.0, "sat_zenith_deg": 35.0},
+                {"channel": "C13", "lat": 35.0, "lon": -97.0, "bt_k": 285.0, "sat_zenith_deg": 35.0},
+            ],
+            bbox, cycle_utc=cyc,
+        )
+        ipw_rows = fetch_obs.parse_gps_ipw_records(
+            [{"station_id": "LMNO", "lat": 36.6, "lon": -97.5, "ipw_mm": 31.0}],
+            bbox, cycle_utc=cyc,
+        )
+        # Must match C++ parse_obs_type() tokens in src/io/real_case_io.cpp!
+        self.assertEqual({r["type"] for r in abi_rows}, {"ABI_WV62", "ABI_WV69", "ABI_WV73", "ABI_IR103"})
+        self.assertEqual({r["type"] for r in ipw_rows}, {"PWAT"})
 
 
 if __name__ == "__main__":

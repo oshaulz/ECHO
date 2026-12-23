@@ -40,6 +40,9 @@ NEXRAD_L3_S3_URL  = "https://unidata-nexrad-level3.s3.amazonaws.com"
 NWS_TGFTP_VWP_URL = "https://tgftp.nws.noaa.gov/SL.us008001/DF.of/DC.radar/DS.48vwp"
 GOES_AMV_API_URL  = "https://mesonet.agron.iastate.edu/api/1/goes/amv.json"
 GOES_ABI_RAD_API_URL = "https://mesonet.agron.iastate.edu/api/1/goes/abi_radiance.json"
+GOES_S3_BUCKETS_EAST = ("noaa-goes19", "noaa-goes16", "noaa-goes18")
+GOES_S3_BUCKETS_WEST = ("noaa-goes18", "noaa-goes19", "noaa-goes16")
+_GOES_KEY_TS_RE = re.compile(r"_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})")
 GPS_IPW_API_URL   = "https://gpsmet.noaa.gov/cgi-bin/gnuplots/rti.cgi"
 OK_MESONET_URL    = "https://data.mesonet.org/data/public/mesonet/current/current.csv.txt"
 NY_MESONET_URL    = "https://api.nysmesonet.org/data/realtime/latest.json"
@@ -2259,6 +2262,251 @@ def parse_goes_amv_records(
     return rows
 
 
+def select_goes_s3_buckets(bbox: tuple[float, float, float, float]) -> tuple[str, ...]:
+    """Choose priority-ordered NOAA GOES-R AWS S3 public buckets for a domain bbox."""
+    lon_center = 0.5 * (float(bbox[1]) + float(bbox[3]))
+    return GOES_S3_BUCKETS_WEST if lon_center < -105.0 else GOES_S3_BUCKETS_EAST
+
+
+def build_goes_s3_prefix(product: str, cycle_utc: datetime) -> str:
+    """Build NOAA GOES-R AWS S3 key prefix for ABI-L2-CMIPC or ABI-L2-DMWC."""
+    cyc = cycle_utc.astimezone(timezone.utc)
+    prod = product.strip().strip("/")
+    return f"{prod}/{cyc.strftime('%Y')}/{cyc.timetuple().tm_yday:03d}/{cyc.strftime('%H')}/OR_{prod}-"
+
+
+def build_goes_s3_object_url(bucket: str, key: str) -> str:
+    """Build public HTTPS URL for a NOAA GOES-R object in AWS S3."""
+    return f"https://{bucket.strip()}.s3.amazonaws.com/{key.lstrip('/')}"
+
+
+def _parse_goes_key_scan_utc(key: str) -> datetime | None:
+    m = _GOES_KEY_TS_RE.search(key)
+    if not m:
+        return None
+    yr, doy, hh, mm, ss = (int(g) for g in m.groups())
+    try:
+        return datetime.strptime(f"{yr}{doy:03d}{hh:02d}{mm:02d}{ss:02d}", "%Y%j%H%M%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def list_goes_s3_keys(bucket: str, prefix: str, *, timeout: int = 12) -> list[str]:
+    """List matching keys in a public NOAA GOES-R AWS S3 bucket (handles ListObjectsV2 pagination)."""
+    bucket_url = f"https://{bucket.strip()}.s3.amazonaws.com"
+    keys: list[str] = []
+    token: str | None = None
+    try:
+        for _ in range(10):
+            params: dict[str, Any] = {"list-type": "2", "prefix": prefix}
+            if token:
+                params["continuation-token"] = token
+            r = _http_get(bucket_url, params=params, timeout=timeout)
+            if r.status_code != 200 or not r.text:
+                break
+            keys.extend(re.findall(r"<Key>([^<]+)</Key>", r.text))
+            m = re.search(r"<NextContinuationToken>([^<]+)</NextContinuationToken>", r.text)
+            if not m:
+                break
+            token = m.group(1)
+        return keys
+    except Exception:
+        return keys
+
+
+def find_closest_goes_s3_object(
+    product: str,
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime,
+    *,
+    channel_tag: str | None = None,
+    window_min: int = 30,
+    timeout: int = 12,
+) -> tuple[str, str, str, datetime] | None:
+    """Find the closest GOES-R AWS S3 NetCDF-4 object within window_min of cycle_utc.
+
+    Returns `(bucket, key, url, scan_utc)` or `None` if unavailable.
+    """
+    target_utc = cycle_utc.astimezone(timezone.utc)
+    max_dt_s = float(window_min) * 60.0
+    hour_anchors: list[datetime] = []
+    for dt_h in (target_utc - timedelta(minutes=window_min), target_utc, target_utc + timedelta(minutes=window_min)):
+        anchor = dt_h.replace(minute=0, second=0, microsecond=0)
+        if anchor not in hour_anchors:
+            hour_anchors.append(anchor)
+
+    ch_pat = f"{channel_tag.strip().upper()}_" if channel_tag else None
+    best: tuple[float, str, str, str, datetime] | None = None
+    for bucket in select_goes_s3_buckets(bbox):
+        for anchor in hour_anchors:
+            prefix = build_goes_s3_prefix(product, anchor)
+            for key in list_goes_s3_keys(bucket, prefix, timeout=timeout):
+                if not key.endswith(".nc"):
+                    continue
+                if ch_pat is not None and ch_pat not in key:
+                    continue
+                scan_dt = _parse_goes_key_scan_utc(key)
+                if scan_dt is None:
+                    continue
+                diff = abs((scan_dt - target_utc).total_seconds())
+                if diff <= max_dt_s and (best is None or diff < best[0]):
+                    best = (diff, bucket, key, build_goes_s3_object_url(bucket, key), scan_dt)
+        if best is not None:
+            break
+    if best is None:
+        return None
+    return best[1], best[2], best[3], best[4]
+
+
+def _goes_abi_xy_to_latlon_zenith(
+    x_rad: np.ndarray,
+    y_rad: np.ndarray,
+    proj_attrs: dict[str, Any],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Convert GOES-R ABI fixed-grid scan angles (x, y) [rad] -> (lat, lon, sat_zenith_deg) via NOAA PUG GRS80."""
+    r_eq = float(proj_attrs.get("semi_major_axis", 6378137.0))
+    r_pol = float(proj_attrs.get("semi_minor_axis", 6356752.31414))
+    h_sat = float(proj_attrs.get("perspective_point_height", 35786023.0)) + r_eq
+    lon0 = np.deg2rad(float(proj_attrs.get("longitude_of_projection_origin", -75.0)))
+
+    x2, y2 = np.meshgrid(x_rad.astype(np.float64), y_rad.astype(np.float64))
+    sin_x, cos_x = np.sin(x2), np.cos(x2)
+    sin_y, cos_y = np.sin(y2), np.cos(y2)
+    r_ratio = (r_eq / r_pol) ** 2
+    a = sin_x ** 2 + (cos_x ** 2) * (cos_y ** 2 + r_ratio * (sin_y ** 2))
+    b = -2.0 * h_sat * cos_x * cos_y
+    c = h_sat ** 2 - r_eq ** 2
+    disc = b ** 2 - 4.0 * a * c
+    valid = disc >= 0.0
+    rs = np.where(valid, (-b - np.sqrt(np.maximum(0.0, disc))) / (2.0 * a), np.nan)
+    sx = rs * cos_x * cos_y
+    sy = -rs * sin_x
+    sz = rs * cos_x * sin_y
+
+    lat = np.rad2deg(np.arctan(r_ratio * sz / np.sqrt(np.maximum(1.0e-12, (h_sat - sx) ** 2 + sy ** 2))))
+    lon = np.rad2deg(lon0 - np.arctan2(sy, h_sat - sx))
+
+    # Satellite zenith angle: angle between ellipsoid outward normal at P=(h_sat-sx, -sy, sz)
+    # and line-of-sight vector V = S - P = (sx, sy, -sz).
+    px, py, pz = h_sat - sx, -sy, sz
+    nx_e, ny_e, nz_e = px / (r_eq * r_eq), py / (r_eq * r_eq), pz / (r_pol * r_pol)
+    n_norm = np.sqrt(np.maximum(1.0e-30, nx_e * nx_e + ny_e * ny_e + nz_e * nz_e))
+    v_norm = np.sqrt(np.maximum(1.0e-30, sx * sx + sy * sy + sz * sz))
+    cos_z = np.clip((nx_e * sx + ny_e * sy - nz_e * sz) / (n_norm * v_norm), -1.0, 1.0)
+    zen_deg = np.rad2deg(np.arccos(cos_z))
+    return (
+        np.where(valid, lat, np.nan),
+        np.where(valid, lon, np.nan),
+        np.where(valid, zen_deg, np.nan),
+    )
+
+
+def parse_goes_dmw_dataset(
+    ds: Any,
+    bbox: tuple[float, float, float, float],
+    *,
+    satellite: str = "G16",
+    scan_utc: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Extract GOES AMV record dicts from an opened GOES-R ABI-L2-DMWC NetCDF-4 dataset."""
+    vs = ds.variables
+    for req in ("lat", "lon", "pressure", "wind_speed", "wind_direction"):
+        if req not in vs:
+            return []
+
+    def _arr(name: str) -> np.ndarray:
+        raw = vs[name][:]
+        return np.asarray(raw.filled(np.nan) if np.ma.isMaskedArray(raw) else raw, dtype=np.float64).ravel()
+
+    lats = _arr("lat")
+    lons = _arr("lon")
+    pres = _arr("pressure")
+    wspd = _arr("wind_speed")
+    wdir = _arr("wind_direction")
+    dqf = _arr("DQF") if "DQF" in vs else np.zeros_like(lats)
+    qi_arr = _arr("QI") if "QI" in vs else None
+
+    lat_min, lon_min, lat_max, lon_max = bbox
+    valid_iso = scan_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if scan_utc is not None else None
+    n = min(lats.size, lons.size, pres.size, wspd.size, wdir.size)
+    recs: list[dict[str, Any]] = []
+    for i in range(n):
+        la, lo, pr, sp, wd = float(lats[i]), float(lons[i]), float(pres[i]), float(wspd[i]), float(wdir[i])
+        if not (math.isfinite(la) and math.isfinite(lo) and math.isfinite(pr) and math.isfinite(sp) and math.isfinite(wd)):
+            continue
+        if not (lat_min <= la <= lat_max and lon_min <= lo <= lon_max):
+            continue
+        if pr > 2000.0:
+            pr *= 0.01  # Pa -> hPa guard
+        dq = float(dqf[i]) if i < dqf.size and math.isfinite(float(dqf[i])) else 0.0
+        if dq > 0.5:
+            continue
+        qi = float(qi_arr[i]) if (qi_arr is not None and i < qi_arr.size and math.isfinite(float(qi_arr[i]))) else 92.0
+        if 0.0 < qi <= 1.0:
+            qi *= 100.0
+        recs.append({
+            "satellite": satellite,
+            "lat": la,
+            "lon": lo,
+            "p_hpa": pr,
+            "wspd_ms": sp,
+            "wdir_deg": wd,
+            "qi": qi,
+            "valid_utc": valid_iso,
+        })
+    return recs
+
+
+def parse_goes_abi_cmi_dataset(
+    ds: Any,
+    bbox: tuple[float, float, float, float],
+    channel: str,
+    *,
+    satellite: str = "G16",
+    scan_utc: datetime | None = None,
+    stride: int = 8,
+) -> list[dict[str, Any]]:
+    """Extract subsampled GOES ABI brightness-temperature dicts from an ABI-L2-CMIPC NetCDF-4 dataset."""
+    vs = ds.variables
+    if "CMI" not in vs or "x" not in vs or "y" not in vs:
+        return []
+    st = max(1, int(stride))
+    x_rad = np.asarray(vs["x"][::st], dtype=np.float64)
+    y_rad = np.asarray(vs["y"][::st], dtype=np.float64)
+    cmi_raw = vs["CMI"][::st, ::st]
+    cmi = np.asarray(cmi_raw.filled(np.nan) if np.ma.isMaskedArray(cmi_raw) else cmi_raw, dtype=np.float64)
+    proj_attrs: dict[str, Any] = {}
+    if "goes_imager_projection" in vs:
+        pv = vs["goes_imager_projection"]
+        ncattrs = pv.ncattrs() if hasattr(pv, "ncattrs") else ()
+        proj_attrs = {a: getattr(pv, a) for a in ncattrs}
+    glat, glon, gzen = _goes_abi_xy_to_latlon_zenith(x_rad, y_rad, proj_attrs)
+
+    lat_min, lon_min, lat_max, lon_max = bbox
+    mask = (
+        np.isfinite(glat) & np.isfinite(glon) & np.isfinite(cmi) & np.isfinite(gzen)
+        & (cmi >= 170.0) & (cmi <= 340.0)
+        & (glat >= lat_min) & (glat <= lat_max)
+        & (glon >= lon_min) & (glon <= lon_max)
+    )
+    if not np.any(mask):
+        return []
+    valid_iso = scan_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if scan_utc is not None else None
+    jj, ii = np.where(mask)
+    recs: list[dict[str, Any]] = []
+    for j, i in zip(jj.tolist(), ii.tolist()):
+        recs.append({
+            "satellite": satellite,
+            "channel": channel.strip().upper(),
+            "lat": float(glat[j, i]),
+            "lon": float(glon[j, i]),
+            "bt_k": float(cmi[j, i]),
+            "sat_zenith_deg": float(gzen[j, i]),
+            "valid_utc": valid_iso,
+        })
+    return recs
+
+
 def fetch_goes_amv_obs(
     bbox: tuple[float, float, float, float],
     cycle_utc: datetime | None = None,
@@ -2267,10 +2515,58 @@ def fetch_goes_amv_obs(
     thin_deg: float = 0.75,
     window_min: int = 45,
     timeout: int = 15,
+    use_s3: bool = True,
+    channels: tuple[str, ...] = ("C08", "C14"),
+    cache_dir: str | Path | None = None,
+    dataset_cls: Any = None,
 ) -> list[dict[str, Any]]:
-    """Fetch GOES-16/18 Atmospheric Motion Vectors (AMV) inside bbox (non-fatal offline)."""
+    """Fetch GOES-16/18/19 AMVs via NOAA AWS S3 (ABI-L2-DMWC), with graceful JSON fallback."""
     target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else datetime.now(timezone.utc)
     lat_min, lon_min, lat_max, lon_max = bbox
+    ds_opener = dataset_cls if dataset_cls is not None else _NC4Dataset
+
+    # Primary: Public NOAA AWS S3 ABI-L2-DMWC (noaa-goes19/16/18)
+    if use_s3 and ds_opener is not None:
+        import tempfile
+        s3_recs: list[dict[str, Any]] = []
+        for ch in channels:
+            found = find_closest_goes_s3_object(
+                "ABI-L2-DMWC", bbox, target_utc, channel_tag=ch, window_min=window_min, timeout=timeout,
+            )
+            if found is None:
+                continue
+            bucket, key, url, scan_dt = found
+            sat_tag = "G" + bucket.split("goes")[-1] if "goes" in bucket else "G16"
+            tmp_path: Path | None = None
+            try:
+                if cache_dir is not None:
+                    cdir = Path(cache_dir)
+                    cdir.mkdir(parents=True, exist_ok=True)
+                    nc_path = cdir / Path(key).name
+                else:
+                    tf = tempfile.NamedTemporaryFile(suffix=".nc", delete=False)
+                    tf.close()
+                    nc_path = Path(tf.name)
+                    tmp_path = nc_path
+                if not (nc_path.exists() and nc_path.stat().st_size > 256):
+                    resp = _http_get(url, timeout=timeout)
+                    if resp.status_code != 200 or not getattr(resp, "content", b""):
+                        continue
+                    nc_path.write_bytes(resp.content)
+                with ds_opener(str(nc_path), "r") as ds:
+                    s3_recs.extend(parse_goes_dmw_dataset(ds, bbox, satellite=sat_tag, scan_utc=scan_dt))
+            except Exception:
+                continue
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+        if s3_recs:
+            return parse_goes_amv_records(
+                s3_recs, bbox, cycle_utc=target_utc, min_qi=min_qi, thin_deg=thin_deg,
+                max_age_s=float(window_min) * 60.0,
+            )
+
+    # Fallback: Legacy JSON API endpoint
     try:
         r = _http_get(
             GOES_AMV_API_URL,
@@ -2383,10 +2679,10 @@ _MESONET_BAD_EXPOSURE = frozenset({
 })
 
 _GOES_ABI_CHANNEL_TYPES: dict[str, tuple[str, float]] = {
-    "C08": ("BT_WV62", 1.6),   # 6.2 um upper-tropospheric water vapor [K]
-    "C09": ("BT_WV69", 1.6),   # 6.9 um mid-tropospheric water vapor [K]
-    "C10": ("BT_WV73", 1.8),   # 7.3 um lower-tropospheric water vapor [K]
-    "C13": ("BT_IR103", 2.0),  # 10.3 um clean LWIR window [K]
+    "C08": ("ABI_WV62", 1.6),   # 6.2 um upper-tropospheric water vapor [K]
+    "C09": ("ABI_WV69", 1.6),   # 6.9 um mid-tropospheric water vapor [K]
+    "C10": ("ABI_WV73", 1.8),   # 7.3 um lower-tropospheric water vapor [K]
+    "C13": ("ABI_IR103", 2.0),  # 10.3 um clean LWIR window [K]
 }
 
 
@@ -2784,10 +3080,65 @@ def fetch_goes_abi_radiance_obs(
     thin_deg: float = 0.40,
     window_min: int = 30,
     timeout: int = 15,
+    use_s3: bool = True,
+    pixel_stride: int = 8,
+    cache_dir: str | Path | None = None,
+    dataset_cls: Any = None,
 ) -> list[dict[str, Any]]:
-    """Fetch thinned GOES-16/18 ABI WV/IR radiance brightness temps inside bbox (non-fatal offline)."""
+    """Fetch thinned GOES-16/18/19 ABI WV/IR radiances via NOAA AWS S3 (ABI-L2-CMIPC), with JSON fallback."""
     target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else datetime.now(timezone.utc)
     lat_min, lon_min, lat_max, lon_max = bbox
+    ds_opener = dataset_cls if dataset_cls is not None else _NC4Dataset
+
+    # Primary: Public NOAA AWS S3 ABI-L2-CMIPC (noaa-goes19/16/18)
+    if use_s3 and ds_opener is not None:
+        import tempfile
+        s3_recs: list[dict[str, Any]] = []
+        for ch in channels:
+            ch_up = ch.strip().upper()
+            if ch_up not in _GOES_ABI_CHANNEL_TYPES:
+                continue
+            found = find_closest_goes_s3_object(
+                "ABI-L2-CMIPC", bbox, target_utc, channel_tag=ch_up, window_min=window_min, timeout=timeout,
+            )
+            if found is None:
+                continue
+            bucket, key, url, scan_dt = found
+            sat_tag = "G" + bucket.split("goes")[-1] if "goes" in bucket else "G16"
+            tmp_path: Path | None = None
+            try:
+                if cache_dir is not None:
+                    cdir = Path(cache_dir)
+                    cdir.mkdir(parents=True, exist_ok=True)
+                    nc_path = cdir / Path(key).name
+                else:
+                    tf = tempfile.NamedTemporaryFile(suffix=".nc", delete=False)
+                    tf.close()
+                    nc_path = Path(tf.name)
+                    tmp_path = nc_path
+                if not (nc_path.exists() and nc_path.stat().st_size > 256):
+                    resp = _http_get(url, timeout=timeout)
+                    if resp.status_code != 200 or not getattr(resp, "content", b""):
+                        continue
+                    nc_path.write_bytes(resp.content)
+                with ds_opener(str(nc_path), "r") as ds:
+                    s3_recs.extend(
+                        parse_goes_abi_cmi_dataset(
+                            ds, bbox, ch_up, satellite=sat_tag, scan_utc=scan_dt, stride=pixel_stride,
+                        )
+                    )
+            except Exception:
+                continue
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+        if s3_recs:
+            return parse_goes_abi_radiance_records(
+                s3_recs, bbox, cycle_utc=target_utc, channels=channels,
+                thin_deg=thin_deg, max_age_s=float(window_min) * 60.0,
+            )
+
+    # Fallback: Legacy JSON API endpoint
     try:
         r = _http_get(
             GOES_ABI_RAD_API_URL,
@@ -2861,7 +3212,7 @@ def main() -> int:
     ap.add_argument("--fetch-cloud-obs", action="store_true", help="Emit METAR Ceil / ClrSky rows for cloud analysis")
     ap.add_argument("--fetch-mesonets", action="store_true", help="Fetch high-density Mesonet (OK/NY/WTX/Synoptic/RWIS) obs")
     ap.add_argument("--fetch-gps-ipw", action="store_true", help="Fetch NOAA/SuomiNet GPS-IPW column water vapor obs")
-    ap.add_argument("--fetch-goes-abi", action="store_true", help="Fetch GOES-16/18 ABI WV/IR radiance rows (BT_WV62..IR103)")
+    ap.add_argument("--fetch-goes-abi", action="store_true", help="Fetch GOES-16/18/19 ABI WV/IR radiance rows (ABI_WV62..IR103)")
     ap.add_argument("--synoptic-token", default=None, help="Optional Synoptic/MesoWest API token")
     ap.add_argument("--gridded-da-mask", default=None, help="Optional normalized fused_radar.nc to exclude overlapping VAD obs")
     args = ap.parse_args()
