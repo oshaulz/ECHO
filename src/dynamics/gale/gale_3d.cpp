@@ -7155,7 +7155,27 @@ void quantize_tile_bf16_parallel(const TeamMember& team,
     if (tid == 0) err_out = err_cur;
 }
 
+#if defined(KOKKOS_ENABLE_CUDA)
+// S6-3: Thin host/device-safe wrappers around CUDA PTX warp/block intrinsics so nvcc host & device
+// passes see 100% identical ASTs inside KOKKOS_LAMBDA (only helper bodies branch on __CUDA_ARCH__).
+ECHO_INLINE bool echo_cuda_block_or(int pred) {
 #if defined(__CUDA_ARCH__)
+    return __syncthreads_or(pred) != 0;
+#else
+    (void)pred;
+    return false;
+#endif
+}
+
+ECHO_INLINE int echo_cuda_shfl_i32(int v, int src) {
+#if defined(__CUDA_ARCH__)
+    return __shfl_sync(0xffffffffu, v, src);
+#else
+    (void)src;
+    return v;
+#endif
+}
+
 // S6-3: Zero-barrier, zero-SMEM, 32-lane warp-shuffle conservative BF16 quantizer for CUDA!
 //   - Replaces 12-19 __syncthreads() tile reductions + SMEM s_red in Pass 2 (g2s) and Pass 4 (z2)
 //     with ~30 cycles of in-register __shfl_xor_sync / __shfl_up_sync arithmetic.
@@ -7167,6 +7187,7 @@ KOKKOS_INLINE_FUNCTION
 void quantize_warp_bf16_conservative(int tid, bool ok, float v, float m, float err_in,
                                      float& qf_out, float& err_out,
                                      int& last_lane, float& last_m) {
+#if defined(__CUDA_ARCH__)
     constexpr unsigned FULL_MASK = 0xffffffffu;
     constexpr float q_act = 1.0e-10f;
     const int lane = tid & 31;
@@ -7290,6 +7311,13 @@ void quantize_warp_bf16_conservative(int tid, bool ok, float v, float m, float e
 
     qf_out  = qf;
     err_out = err_cur;
+#else
+    (void)tid; (void)m;
+    qf_out    = ok ? static_cast<float>(QS(v)) : 0.0f;
+    err_out   = err_in;
+    last_lane = -1;
+    last_m    = 0.0f;
+#endif
 }
 #endif
 
@@ -7345,11 +7373,11 @@ void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
             FfslScratchF2D s_fq1(team.team_scratch(0), TILE_N, TILE_N + 1);
             FfslScratchF2D s_fq2(team.team_scratch(0), TILE_N, TILE_N + 1);
             FfslScratchF2D s_fq3(team.team_scratch(0), TILE_N, TILE_N + 1);
-#if defined(__HIP_DEVICE_COMPILE__) || defined(__SYCL_DEVICE_ONLY__)
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
             FfslScratchF2D s_red(team.team_scratch(0), red_rows, TILE_N + 1);
 #endif
 
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__) || defined(__SYCL_DEVICE_ONLY__)
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
             {
                 const int tid = team.team_rank();
                 const int lj  = tid & 15;
@@ -7411,8 +7439,8 @@ void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                 const uint32_t mm  = mass_mask;
                 const int   e_c    = e;
                 const int   ng_c   = ng;
-                (void)qv_s; (void)rd_v; (void)im2_v; (void)msf_on; (void)mm; (void)e_c; (void)ng_c; (void)dzk_c;
-#if defined(__CUDA_ARCH__)
+                (void)qv_s; (void)rd_v; (void)im2_v; (void)msf_on; (void)mm; (void)e_c; (void)ng_c; (void)dzk_c; (void)m_cell_c;
+#if defined(KOKKOS_ENABLE_CUDA)
                 if constexpr (sizeof(QS) < sizeof(float)) {
                     const int lane = tid & 31;
                     if (a0 && ((mm & 1u) != 0u)) {
@@ -7693,7 +7721,7 @@ void ffsl_sweep_x_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
             FfslScratchF2D s_fq2(team.team_scratch(0), TILE_N, TILE_N + 1);
             FfslScratchF2D s_fq3(team.team_scratch(0), TILE_N, TILE_N + 1);
 
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__) || defined(__SYCL_DEVICE_ONLY__)
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
             {
                 const int tid = team.team_rank();
                 const int li  = tid & 15;
@@ -7877,11 +7905,11 @@ void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
             FfslScratchF2D s_fq1(team.team_scratch(0), TILE_N + 1, TILE_N + 1);
             FfslScratchF2D s_fq2(team.team_scratch(0), TILE_N + 1, TILE_N + 1);
             FfslScratchF2D s_fq3(team.team_scratch(0), TILE_N + 1, TILE_N + 1);
-#if defined(__HIP_DEVICE_COMPILE__) || defined(__SYCL_DEVICE_ONLY__)
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
             FfslScratchF2D s_red(team.team_scratch(0), red_rows, TILE_N + 1);
 #endif
 
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__) || defined(__SYCL_DEVICE_ONLY__)
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
             {
                 const int tid = team.team_rank();
                 const int lj  = tid & 15;
@@ -7944,8 +7972,8 @@ void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                 const uint32_t mm  = mass_mask;
                 const int   e_c    = e;
                 const int   ng_c   = ng;
-                (void)qv_s; (void)rd_v; (void)im2_v; (void)msf_on; (void)mm; (void)e_c; (void)ng_c; (void)dzk_c;
-#if defined(__CUDA_ARCH__)
+                (void)qv_s; (void)rd_v; (void)im2_v; (void)msf_on; (void)mm; (void)e_c; (void)ng_c; (void)dzk_c; (void)m_cell_c;
+#if defined(KOKKOS_ENABLE_CUDA)
                 if constexpr (sizeof(QS) < sizeof(float)) {
                     const int lane = tid & 31;
                     if (a0 && ((mm & 1u) != 0u)) {
@@ -8226,7 +8254,7 @@ void ffsl_sweep_y_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
             FfslScratchF2D s_fq2(team.team_scratch(0), TILE_N + 1, TILE_N + 1);
             FfslScratchF2D s_fq3(team.team_scratch(0), TILE_N + 1, TILE_N + 1);
 
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__) || defined(__SYCL_DEVICE_ONLY__)
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
             {
                 const int tid = team.team_rank();
                 const int li  = tid & 15;
@@ -8519,7 +8547,7 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                 const bool th2 = (tile_has & 4) != 0;
                 const bool th3 = (tile_has & 8) != 0;
 
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__) || defined(__SYCL_DEVICE_ONLY__)
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
                 {
                     const int tid  = team.team_rank();
                     const int li_r = tid & 15;
@@ -8882,13 +8910,13 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                 const int   ng_c   = ng;
                 (void)qv_s; (void)rd_v; (void)im2_v; (void)msf_on; (void)mm; (void)e_c; (void)ng_c;
 
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__) || defined(__SYCL_DEVICE_ONLY__)
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
                 {
                     FfslScratchF2D s_q0(team.team_scratch(0), TILE_N, TILE_N + 1);
                     FfslScratchF2D s_q1(team.team_scratch(0), TILE_N, TILE_N + 1);
                     FfslScratchF2D s_q2(team.team_scratch(0), TILE_N, TILE_N + 1);
                     FfslScratchF2D s_q3(team.team_scratch(0), TILE_N, TILE_N + 1);
-#if defined(__HIP_DEVICE_COMPILE__) || defined(__SYCL_DEVICE_ONLY__)
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
                     FfslScratchF2D s_m (team.team_scratch(0), TILE_N, TILE_N + 1);
                     FfslScratchF2D s_red(team.team_scratch(0), red_rows, TILE_N + 1);
 #endif
@@ -8910,7 +8938,7 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                     auto get_q2 = [&](int kk) { return ((d2 & tile_k_bit(kk)) != 0ULL) ? static_cast<float>(b2(jg, ig, kk)) : 0.0f; };
                     auto get_q3 = [&](int kk) { return ((d3 & tile_k_bit(kk)) != 0ULL) ? static_cast<float>(b3(jg, ig, kk)) : 0.0f; };
 
-#if defined(__CUDA_ARCH__)
+#if defined(KOKKOS_ENABLE_CUDA)
                     float warp_err0 = 0.0f, warp_err2 = 0.0f;
                     int   last_k0 = -1, last_jg0 = 0, last_ig0 = 0;
                     float last_m0 = 0.0f;
@@ -8938,8 +8966,8 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                                fr_prev, fq0_prev, fq1_prev, fq2_prev, fq3_prev);
                         }
                         const int my_dn = (ok_g && (fq0_prev != 0.0f || fq1_prev != 0.0f || fq2_prev != 0.0f || fq3_prev != 0.0f)) ? 1 : 0;
-#if defined(__CUDA_ARCH__)
-                        const bool any_dn = (__syncthreads_or(my_dn) != 0);
+#if defined(KOKKOS_ENABLE_CUDA)
+                        const bool any_dn = echo_cuda_block_or(my_dn);
 #else
                         int any_dn_i = 0;
                         Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, TILE_N * TILE_N),
@@ -9003,7 +9031,7 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                             fr_prev = fr_cur;
                             fq0_prev = fq0_cur; fq1_prev = fq1_cur; fq2_prev = fq2_cur; fq3_prev = fq3_cur;
                         }
-#if defined(__CUDA_ARCH__)
+#if defined(KOKKOS_ENABLE_CUDA)
                         if constexpr (sizeof(QS) < sizeof(float)) {
                             if (w0 && m0_is_mass) {
                                 int ll0 = -1;
@@ -9011,8 +9039,8 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                 quantize_warp_bf16_conservative<QS>(tid0, ok_g, v0_k, m_cell_k, warp_err0, v0_k, warp_err0, ll0, lm0);
                                 if (ll0 >= 0) {
                                     last_k0  = k;
-                                    last_jg0 = __shfl_sync(0xffffffffu, jg, ll0);
-                                    last_ig0 = __shfl_sync(0xffffffffu, ig, ll0);
+                                    last_jg0 = echo_cuda_shfl_i32(jg, ll0);
+                                    last_ig0 = echo_cuda_shfl_i32(ig, ll0);
                                     last_m0  = lm0;
                                 }
                             }
@@ -9022,8 +9050,8 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                 quantize_warp_bf16_conservative<QS>(tid0, ok_g, v2_k, m_cell_k, warp_err2, v2_k, warp_err2, ll2, lm2);
                                 if (ll2 >= 0) {
                                     last_k2  = k;
-                                    last_jg2 = __shfl_sync(0xffffffffu, jg, ll2);
-                                    last_ig2 = __shfl_sync(0xffffffffu, ig, ll2);
+                                    last_jg2 = echo_cuda_shfl_i32(jg, ll2);
+                                    last_ig2 = echo_cuda_shfl_i32(ig, ll2);
                                     last_m2  = lm2;
                                 }
                             }
@@ -9085,8 +9113,8 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                         }
                         if (k >= k_hi_init && k < nz - 1) {
                             const int my_up = (ok_g && (fq0_cur != 0.0f || fq1_cur != 0.0f || fq2_cur != 0.0f || fq3_cur != 0.0f)) ? 1 : 0;
-#if defined(__CUDA_ARCH__)
-                            if (__syncthreads_or(my_up) == 0) break;
+#if defined(KOKKOS_ENABLE_CUDA)
+                            if (!echo_cuda_block_or(my_up)) break;
 #else
                             team.team_barrier();
                             int any_up_i = 0;
@@ -9099,7 +9127,7 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                         }
                     }
                     if constexpr (sizeof(QS) < sizeof(float)) {
-#if defined(__CUDA_ARCH__)
+#if defined(KOKKOS_ENABLE_CUDA)
                         if ((tid0 & 31) == 0) {
                             if (w0 && m0_is_mass && warp_err0 != 0.0f && last_k0 >= 0 && last_m0 > 1.0e-12f) {
                                 const float qv_old = static_cast<float>(qv_s(e_c, last_k0, ng_c + last_jg0, ng_c + last_ig0));
