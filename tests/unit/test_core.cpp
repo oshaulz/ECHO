@@ -1227,6 +1227,462 @@ void test_p3_2cat_rimed_core_retention_and_wet_hail_diag() {
     }
 }
 
+void test_v52_p3_skill_p31_stack_and_swath_reset() {
+    std::cout << "--- v5.2 P3 Skill (3M Riming, Cat-2 Promotion, Twomey CCN), P3-1 Noinline Sed, Phase Bits & Swath Reset ---\n";
+
+    // Standalone full-featured 2-Cat + 3M + Smoke column accessor for direct step_p3_column unit tests
+    struct TestP3Col {
+        int nz = 0;
+        echo::Real lf = echo::Real(1.0);
+        echo::Real pr_rain = echo::Real(0.0);
+        echo::Real pr_ice  = echo::Real(0.0);
+        echo::SolverReal smoke_wet = echo::SolverReal(0.0);
+        echo::SolverReal smoke_dry = echo::SolverReal(0.0);
+        std::vector<echo::Real> v_thp, v_pip, v_w, v_qv;
+        std::vector<echo::StorageReal> v_qc, v_nc, v_qr, v_nr, v_qi, v_qir, v_bir, v_ni;
+        std::vector<echo::StorageReal> v_qi2, v_qir2, v_bir2, v_ni2, v_zi1, v_zi2, v_q_smoke;
+        std::vector<echo::Real> v_thb, v_pib, v_rhob, v_dz;
+
+        explicit TestP3Col(int n, echo::Real dz_val = echo::Real(300.0))
+            : nz(n),
+              v_thp(n, echo::Real(0.0)), v_pip(n, echo::Real(0.0)), v_w(n + 1, echo::Real(0.0)),
+              v_qv(n, echo::Real(0.0)),
+              v_qc(n, echo::StorageReal(0.0f)), v_nc(n, echo::StorageReal(0.0f)),
+              v_qr(n, echo::StorageReal(0.0f)), v_nr(n, echo::StorageReal(0.0f)),
+              v_qi(n, echo::StorageReal(0.0f)), v_qir(n, echo::StorageReal(0.0f)),
+              v_bir(n, echo::StorageReal(0.0f)), v_ni(n, echo::StorageReal(0.0f)),
+              v_qi2(n, echo::StorageReal(0.0f)), v_qir2(n, echo::StorageReal(0.0f)),
+              v_bir2(n, echo::StorageReal(0.0f)), v_ni2(n, echo::StorageReal(0.0f)),
+              v_zi1(n, echo::StorageReal(0.0f)), v_zi2(n, echo::StorageReal(0.0f)),
+              v_q_smoke(n, echo::StorageReal(0.0f)),
+              v_thb(n, echo::Real(290.0)), v_pib(n, echo::Real(0.95)),
+              v_rhob(n, echo::Real(1.0)), v_dz(n, dz_val) {}
+
+        echo::Real& thp(int k) { return v_thp[k]; }
+        echo::Real  pip(int k) const { return v_pip[k]; }
+        echo::Real  w_half(int k) const { return v_w[k]; }
+        echo::Real& qv(int k)  { return v_qv[k]; }
+        echo::StorageReal& qc(int k)  { return v_qc[k]; }
+        echo::StorageReal& nc(int k)  { return v_nc[k]; }
+        echo::StorageReal& qr(int k)  { return v_qr[k]; }
+        echo::StorageReal& nr(int k)  { return v_nr[k]; }
+        echo::StorageReal& qi(int k)  { return v_qi[k]; }
+        echo::StorageReal& qir(int k) { return v_qir[k]; }
+        echo::StorageReal& bir(int k) { return v_bir[k]; }
+        echo::StorageReal& ni(int k)  { return v_ni[k]; }
+        echo::Real get_qi2(int k)  const { return static_cast<echo::Real>(v_qi2[k]); }
+        echo::Real get_qir2(int k) const { return static_cast<echo::Real>(v_qir2[k]); }
+        echo::Real get_bir2(int k) const { return static_cast<echo::Real>(v_bir2[k]); }
+        echo::Real get_ni2(int k)  const { return static_cast<echo::Real>(v_ni2[k]); }
+        void set_ice2(int k, echo::Real q2, echo::Real qr2, echo::Real b2, echo::Real n2) {
+            v_qi2[k]  = echo::StorageReal(q2);
+            v_qir2[k] = echo::StorageReal(qr2);
+            v_bir2[k] = echo::StorageReal(b2);
+            v_ni2[k]  = echo::StorageReal(n2);
+        }
+        echo::Real get_zi1(int k) const { return static_cast<echo::Real>(v_zi1[k]); }
+        void set_zi1(int k, echo::Real z1) { v_zi1[k] = echo::StorageReal(z1); }
+        echo::Real get_zi2(int k) const { return static_cast<echo::Real>(v_zi2[k]); }
+        void set_zi2(int k, echo::Real z2) { v_zi2[k] = echo::StorageReal(z2); }
+        echo::Real get_q_smoke(int k) const { return static_cast<echo::Real>(v_q_smoke[k]); }
+        void set_q_smoke(int k, echo::Real qs) { v_q_smoke[k] = echo::StorageReal(qs); }
+        void add_smoke_wet_dep(echo::SolverReal d) { smoke_wet += d; }
+        void add_smoke_dry_dep(echo::SolverReal d) { smoke_dry += d; }
+        echo::Real th_bar(int k) const  { return v_thb[k]; }
+        echo::Real pi_bar(int k) const  { return v_pib[k]; }
+        echo::Real rho_bar(int k) const { return v_rhob[k]; }
+        echo::Real dz_s(int k) const    { return v_dz[k]; }
+        echo::Real land_frac() const    { return lf; }
+        void add_precip_rain(echo::Real d) { pr_rain += d; }
+        void add_precip_ice(echo::Real d)  { pr_ice += d; }
+    };
+
+    // (a) 3M P3 heavy riming does NOT collapse mu_i -> 12 (stays < 6.0), yielding realistic
+    //     3M hail diameter (>= 18 mm) and strong 3M Ze (no -10.5 dB monodisperse depression!).
+    {
+        echo::Real T = echo::Real(258.15), pi_tot = echo::Real(0.86);
+        echo::Real th_tot = T / pi_tot;
+        const echo::Real p_tot = echo::microphysics::fast_p_from_pi(pi_tot, static_cast<echo::Real>(echo::phys::p0));
+        const echo::Real rho = echo::Real(0.82);
+        echo::Real qv = echo::microphysics::qsat_from_es(echo::microphysics::p3_esat_liquid(T), p_tot);
+        echo::Real qr = echo::Real(0.0), nr = echo::Real(0.0);
+        // Embryo graupel (d ~ 2.0 mm, fr = 0.75, mu_0 = 1.0) subjected to sustained heavy riming + rain accretion
+        echo::Real qi = echo::Real(3.0e-4), qir = echo::Real(2.25e-4), bir = echo::Real(2.25e-4 / 550.0), ni = echo::Real(140.0);
+        echo::Real fr0 = echo::Real(0.0), rr0 = echo::Real(0.0);
+        const echo::Real rho_e0 = echo::microphysics::p3_ice_rho_eff(qi, qir, bir, fr0, rr0);
+        echo::Real zi = echo::microphysics::p3_zi_from_moments(qi, ni, rho_e0, echo::Real(1.0));
+        echo::Real dummy_q = echo::Real(0.0), dummy_n = echo::Real(0.0), dummy_z = echo::Real(0.0);
+
+        for (int s = 0; s < 16; ++s) {
+            echo::Real qc = echo::Real(3.0e-3), nc = echo::Real(1.5e8);
+            qr = echo::Real(1.0e-3);
+            nr = echo::Real(2.0e3);
+            echo::microphysics::p3_ice_subzero_step_impl<true, true, true>(
+                T, th_tot, pi_tot, p_tot, rho, echo::Real(20.0),
+                qv, qc, nc, qr, nr, qi, qir, bir, ni, dummy_q, dummy_n, zi, dummy_z);
+            echo::microphysics::p3_ice_sanitize_3m<true>(qi, qir, bir, ni, zi);
+            // Keep T in supercooled riming zone for controlled growth test
+            T = echo::Real(258.15);
+            th_tot = T / pi_tot;
+            qv = echo::microphysics::qsat_from_es(echo::microphysics::p3_esat_liquid(T), p_tot);
+        }
+        const auto ip3 = echo::microphysics::compute_p3_ice_props_3m(qi, qir, bir, ni, zi, rho);
+        const double d_hail_3m = static_cast<double>(
+            echo::microphysics::compute_p3_hail_diam_3mom_mm(rho, qi, qir, bir, ni, zi));
+        const double dbz_3m = 10.0 * std::log10(std::max(
+            1.0e-3, echo::microphysics::compute_p3_ice_ze_3mom_mm6_m3(rho, qi, qir, bir, ni, zi, T, echo::Real(2.5e-3))));
+        const echo::Real zi_mono = echo::microphysics::p3_zi_from_moments(qi, ni, ip3.base.rho_eff, echo::Real(12.0));
+        const double dbz_mono = 10.0 * std::log10(std::max(
+            1.0e-3, echo::microphysics::compute_p3_ice_ze_3mom_mm6_m3(rho, qi, qir, bir, ni, zi_mono, T, echo::Real(2.5e-3))));
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  3M riming growth: qi=" << (qi * 1e3f) << " g/kg, mu_i=" << ip3.mu_i
+                  << " (<6.0), d_hail_3m=" << d_hail_3m << " mm, dBZ=" << dbz_3m
+                  << " vs mu=12 collapsed=" << dbz_mono << " dBZ (+" << (dbz_3m - dbz_mono) << " dB)\n";
+        check(qi > echo::Real(2.0e-3) && ip3.mu_i < echo::Real(6.0) &&
+              d_hail_3m >= 18.0 && dbz_3m > dbz_mono + 5.0,
+              "v5.2 (a1): 3M P3 heavy riming avoids mu_i->12 collapse (<6.0), restores >=18 mm hail & +5 dB Ze");
+
+        // Cat-1 -> Cat-2 promotion thresholds (d_mean >= 1.2 mm, fr >= 0.70, rho_r >= 400):
+        // Small 0.8 mm moderately-rimed crystals must NOT promote into Cat-2; dense 2.0 mm graupel MUST promote!
+        const double pi_c = echo::phys::pi_num;
+        echo::Real s_qi1 = echo::Real(5.0e-4), s_qir1 = echo::Real(3.2e-4), s_bir1 = echo::Real(3.2e-4 / 350.0);
+        echo::Real s_ni1 = static_cast<echo::Real>(5.0e-4 / ((pi_c / 6.0) * 260.0 * std::pow(8.0e-4, 3)));
+        echo::Real s_qi2 = echo::Real(0.0), s_qir2 = echo::Real(0.0), s_bir2 = echo::Real(0.0), s_ni2 = echo::Real(0.0);
+        echo::Real s_z1 = echo::Real(0.0), s_z2 = echo::Real(0.0);
+        echo::microphysics::p3_ice_promote_cat1_to_cat2_impl<false>(
+            rho, echo::Real(60.0), s_qi1, s_qir1, s_bir1, s_ni1, s_qi2, s_qir2, s_bir2, s_ni2, s_z1, s_z2);
+
+        echo::Real g_qi1 = echo::Real(1.5e-3), g_qir1 = echo::Real(1.275e-3), g_bir1 = echo::Real(1.275e-3 / 600.0);
+        echo::Real g_ni1 = static_cast<echo::Real>(1.5e-3 / ((pi_c / 6.0) * 525.0 * std::pow(2.0e-3, 3)));
+        echo::Real g_qi2 = echo::Real(0.0), g_qir2 = echo::Real(0.0), g_bir2 = echo::Real(0.0), g_ni2 = echo::Real(0.0);
+        echo::microphysics::p3_ice_promote_cat1_to_cat2_impl<false>(
+            rho, echo::Real(60.0), g_qi1, g_qir1, g_bir1, g_ni1, g_qi2, g_qir2, g_bir2, g_ni2, s_z1, s_z2);
+        check(s_qi2 == echo::Real(0.0) && g_qi2 > echo::Real(5.0e-4) &&
+              std::abs((g_qi1 + g_qi2) - echo::Real(1.5e-3)) < echo::Real(1.0e-7),
+              "v5.2 (a2): Cat-1->Cat-2 promotion blocks 0.8 mm crystals & promotes >=1.2 mm dense graupel conservatively");
+
+        // Land/ocean Twomey CCN contrast (2.2e8 vs 1.0e8 -> ~3.8-4.1x autoconversion contrast, not 11x)
+        auto eval_warm_auto = [&](echo::Real lf_val) {
+            TestP3Col c(8);
+            c.lf = lf_val;
+            for (int k = 0; k < 8; ++k) {
+                c.v_thb[k] = echo::Real(288.0);
+                c.v_pib[k] = echo::Real(1.0);
+                c.v_rhob[k] = echo::Real(1.18);
+                c.v_w[k] = echo::Real(0.5);
+                c.v_qv[k] = echo::microphysics::qsat_from_es(
+                    echo::microphysics::p3_esat_liquid(echo::Real(288.0)), echo::Real(100000.0));
+            }
+            c.v_w[8] = echo::Real(0.5);
+            c.v_qc[4] = echo::StorageReal(6.0e-4f);
+            c.v_nc[4] = echo::StorageReal(0.0f);
+            echo::microphysics::step_p3_column(c, 8, 60.0, false, echo::Real(1.0e8), 1);
+            double qr_tot = static_cast<double>(c.pr_rain);
+            for (int k = 0; k < 8; ++k) {
+                qr_tot += static_cast<double>(c.v_rhob[k]) * static_cast<double>(c.v_dz[k]) * static_cast<double>(c.v_qr[k]);
+            }
+            return std::make_pair(static_cast<double>(c.v_nc[4]), qr_tot);
+        };
+        auto [nc_ocn, rain_ocn] = eval_warm_auto(echo::Real(0.0));
+        auto [nc_lnd, rain_lnd] = eval_warm_auto(echo::Real(1.0));
+        const double auto_ratio = rain_ocn / std::max(1.0e-12, rain_lnd);
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  Twomey coastal CCN: nc_lnd/nc_ocn=" << (nc_lnd / std::max(1.0, nc_ocn))
+                  << "x, warm-rain ratio=" << auto_ratio << "x (target ~3.5-4.5x)\n";
+        check(nc_lnd > 2.0 * nc_ocn && nc_lnd < 2.5 * nc_ocn &&
+              auto_ratio > 3.0 && auto_ratio < 5.0,
+              "v5.2 (a3): Land/ocean Twomey CCN (2.2e8 vs 1.0e8) yields realistic ~3.8-4.1x warm-rain contrast");
+
+        // Active-precip n_sub=2 threshold (qr + qi > 1e-4 vs calm <= 1e-4):
+        // Calm qr=5e-5 takes n_sub=1 (0-ULP identical to n_substeps=1), while active qr=2e-4 takes n_sub=2.
+        auto make_precip_sub_col = [](float qr_val) {
+            TestP3Col c(8, echo::Real(300.0));
+            for (int k = 0; k < 8; ++k) {
+                c.v_pib[k] = echo::Real(0.95);
+                c.v_thb[k] = echo::Real(286.0) / c.v_pib[k];
+                c.v_rhob[k] = echo::Real(1.05);
+                c.v_qv[k] = echo::Real(0.004);  // Subsaturated so rain evaporation distinguishes dt=60s vs 2x30s
+            }
+            c.v_qr[4] = echo::StorageReal(qr_val);
+            c.v_nr[4] = echo::StorageReal(2.0e3f);
+            return c;
+        };
+        auto calm_n1 = make_precip_sub_col(5.0e-5f);
+        auto calm_n2 = make_precip_sub_col(5.0e-5f);
+        echo::microphysics::step_p3_column(calm_n1, 8, 60.0, true, echo::Real(1.0e8), 1);
+        echo::microphysics::step_p3_column(calm_n2, 8, 60.0, true, echo::Real(1.0e8), 2);
+        auto act_n1 = make_precip_sub_col(2.0e-4f);
+        auto act_n2 = make_precip_sub_col(2.0e-4f);
+        echo::microphysics::step_p3_column(act_n1, 8, 60.0, true, echo::Real(1.0e8), 1);
+        echo::microphysics::step_p3_column(act_n2, 8, 60.0, true, echo::Real(1.0e8), 2);
+        check(calm_n1.pr_rain == calm_n2.pr_rain && calm_n1.v_qv[4] == calm_n2.v_qv[4] &&
+              (act_n1.pr_rain != act_n2.pr_rain || act_n1.v_qv[4] != act_n2.v_qv[4]),
+              "v5.2 (a4): Active precip (qr+qi > 1e-4) keeps n_sub=2 while calm (<= 1e-4) uses n_sub=1 fast path");
+    }
+
+    // (c) out_phase_bits accurately reflects > 1e-10 post-P3 active phases (bits 1u, 2u, 4u, 8u)
+    {
+        auto brute_phase_bits = [](const TestP3Col& c, bool ice_on) {
+            uint8_t b = 0u;
+            for (int k = 0; k < c.nz; ++k) {
+                if (static_cast<echo::Real>(c.v_qc[k]) + static_cast<echo::Real>(c.v_qr[k]) > echo::Real(1.0e-10)) b |= 1u;
+                if (ice_on && static_cast<echo::Real>(c.v_qi[k]) > echo::Real(1.0e-10)) b |= 2u;
+                if (ice_on && static_cast<echo::Real>(c.v_qi2[k]) > echo::Real(1.0e-10)) b |= 4u;
+                if (static_cast<echo::Real>(c.v_q_smoke[k]) > echo::Real(1.0e-10)) b |= 8u;
+            }
+            return b;
+        };
+        auto make_cold_dry_col = []() {
+            TestP3Col c(10, echo::Real(400.0));
+            for (int k = 0; k < 10; ++k) {
+                c.v_pib[k]  = echo::Real(0.92 - 0.02 * k);
+                c.v_thb[k]  = echo::Real(258.0) / c.v_pib[k];
+                c.v_rhob[k] = echo::Real(0.95);
+                c.v_qv[k]   = echo::Real(1.0e-5);
+            }
+            return c;
+        };
+
+        bool all_pb_ok = true;
+        // 1. Clear dry -> 0u
+        {
+            auto c = make_cold_dry_col();
+            uint8_t pb = 0xFFu;
+            echo::microphysics::step_p3_column<true, true, true>(c, c.nz, 30.0, true, echo::Real(1.0e8), 2, false, &pb);
+            if (pb != 0u || pb != brute_phase_bits(c, true)) all_pb_ok = false;
+        }
+        // 2. Sub-threshold dust (1e-11 <= 1e-10) -> 0u
+        {
+            auto c = make_cold_dry_col();
+            c.v_qc[3] = echo::StorageReal(1.0e-11f);
+            c.v_qi[4] = echo::StorageReal(1.0e-11f);
+            c.v_qi2[5] = echo::StorageReal(1.0e-11f);
+            c.v_q_smoke[6] = echo::StorageReal(1.0e-11f);
+            uint8_t pb = 0xFFu;
+            echo::microphysics::step_p3_column<true, true, true>(c, c.nz, 30.0, true, echo::Real(1.0e8), 1, false, &pb);
+            if (pb != 0u || pb != brute_phase_bits(c, true)) all_pb_ok = false;
+        }
+        // 3. Liquid-only (warm rain) -> 1u
+        {
+            TestP3Col c(10, echo::Real(400.0));
+            for (int k = 0; k < 10; ++k) {
+                c.v_pib[k] = echo::Real(0.98);
+                c.v_thb[k] = echo::Real(288.0) / c.v_pib[k];
+                c.v_qv[k]  = echo::microphysics::qsat_from_es(
+                    echo::microphysics::p3_esat_liquid(echo::Real(288.0)),
+                    echo::microphysics::fast_p_from_pi(c.v_pib[k], static_cast<echo::Real>(echo::phys::p0)));
+            }
+            c.v_qr[5] = echo::StorageReal(5.0e-4f);
+            c.v_nr[5] = echo::StorageReal(2.0e3f);
+            uint8_t pb = 0xFFu;
+            echo::microphysics::step_p3_column<true, true, true>(c, c.nz, 30.0, true, echo::Real(1.0e8), 2, false, &pb);
+            if (pb != 1u || pb != brute_phase_bits(c, true)) all_pb_ok = false;
+        }
+        // 4. Cat-1 ice only -> 2u
+        {
+            auto c = make_cold_dry_col();
+            c.v_qi[6] = echo::StorageReal(4.0e-4f);
+            c.v_ni[6] = echo::StorageReal(1.0e4f);
+            c.v_zi1[6] = echo::StorageReal(echo::microphysics::p3_zi_from_moments(4.0e-4f, 1.0e4f, 100.0f, 2.0f));
+            uint8_t pb = 0xFFu;
+            echo::microphysics::step_p3_column<true, true, true>(c, c.nz, 20.0, true, echo::Real(1.0e8), 1, false, &pb);
+            if (pb != 2u || pb != brute_phase_bits(c, true)) all_pb_ok = false;
+        }
+        // 5. Cat-2 hail only -> 4u
+        {
+            auto c = make_cold_dry_col();
+            c.v_qi2[7] = echo::StorageReal(2.0e-3f);
+            c.v_qir2[7] = echo::StorageReal(2.0e-3f);
+            c.v_bir2[7] = echo::StorageReal(2.0e-3f / 850.0f);
+            c.v_ni2[7] = echo::StorageReal(100.0f);
+            c.v_zi2[7] = echo::StorageReal(echo::microphysics::p3_zi_from_moments(2.0e-3f, 100.0f, 850.0f, 1.0f));
+            uint8_t pb = 0xFFu;
+            echo::microphysics::step_p3_column<true, true, true>(c, c.nz, 20.0, true, echo::Real(1.0e8), 1, false, &pb);
+            if (pb != 4u || pb != brute_phase_bits(c, true)) all_pb_ok = false;
+        }
+        // 6. Clear-sky smoke aloft only -> 8u
+        {
+            auto c = make_cold_dry_col();
+            c.v_q_smoke[7] = echo::StorageReal(1.0e-7f);
+            uint8_t pb = 0xFFu;
+            echo::microphysics::step_p3_column<true, true, true>(c, c.nz, 30.0, true, echo::Real(1.0e8), 2, false, &pb);
+            if (pb != 8u || pb != brute_phase_bits(c, true)) all_pb_ok = false;
+        }
+        // 7. All 4 phases simultaneously -> 15u
+        {
+            TestP3Col c(12, echo::Real(350.0));
+            for (int k = 0; k < 12; ++k) {
+                c.v_pib[k]  = echo::Real(0.98 - 0.025 * k);
+                const double tk = 282.0 - 3.0 * k;
+                c.v_thb[k]  = static_cast<echo::Real>(tk / c.v_pib[k]);
+                c.v_rhob[k] = echo::Real(1.0);
+                c.v_qv[k]   = echo::microphysics::qsat_from_es(
+                    echo::microphysics::p3_esat_liquid(static_cast<echo::Real>(tk)),
+                    echo::microphysics::fast_p_from_pi(c.v_pib[k], static_cast<echo::Real>(echo::phys::p0)));
+            }
+            c.v_qr[2] = echo::StorageReal(8.0e-4f); c.v_nr[2] = echo::StorageReal(3.0e3f);
+            c.v_qi[8] = echo::StorageReal(6.0e-4f); c.v_ni[8] = echo::StorageReal(1.5e4f);
+            c.v_zi1[8] = echo::StorageReal(echo::microphysics::p3_zi_from_moments(6.0e-4f, 1.5e4f, 100.0f, 1.5f));
+            c.v_qi2[7] = echo::StorageReal(2.0e-3f); c.v_qir2[7] = echo::StorageReal(2.0e-3f);
+            c.v_bir2[7] = echo::StorageReal(2.0e-3f / 850.0f); c.v_ni2[7] = echo::StorageReal(120.0f);
+            c.v_zi2[7] = echo::StorageReal(echo::microphysics::p3_zi_from_moments(2.0e-3f, 120.0f, 850.0f, 1.0f));
+            c.v_q_smoke[9] = echo::StorageReal(2.0e-7f);
+            uint8_t pb = 0xFFu;
+            echo::microphysics::step_p3_column<true, true, true>(c, c.nz, 30.0, true, echo::Real(1.0e8), 2, false, &pb);
+            if (pb != 15u || pb != brute_phase_bits(c, true)) all_pb_ok = false;
+        }
+        check(all_pb_ok, "v5.2 (c): step_p3_column out_phase_bits exactly matches post-P3 >1e-10 active phases (1u|2u|4u|8u)");
+    }
+
+    // (d) P3-1 ECHO_NOINLINE n_sed > 1 sedimentation: exact water conservation, 0-ULP parity vs SMEM,
+    //     and consistency with single-substep (n_sed == 1) limit!
+    {
+        auto make_high_cfl_col = []() {
+            // Thin dz = 40 m with fast rain + Cat-1/Cat-2 hail -> CFL >> 1 -> n_sed > 1!
+            TestP3Col c(20, echo::Real(40.0));
+            for (int k = 0; k < 20; ++k) {
+                c.v_pib[k]  = echo::Real(0.95 - 0.005 * k);
+                c.v_thb[k]  = echo::Real(260.0) / c.v_pib[k];
+                c.v_rhob[k] = echo::Real(1.0);
+                c.v_qv[k]   = echo::microphysics::qsat_from_es(
+                    echo::microphysics::p3_esat_ice(echo::Real(260.0)),
+                    echo::microphysics::fast_p_from_pi(c.v_pib[k], static_cast<echo::Real>(echo::phys::p0)));
+            }
+            for (int k = 12; k <= 16; ++k) {
+                c.v_qi[k]   = echo::StorageReal(1.2e-3f);
+                c.v_qir[k]  = echo::StorageReal(8.0e-4f);
+                c.v_bir[k]  = echo::StorageReal(8.0e-4f / 500.0f);
+                c.v_ni[k]   = echo::StorageReal(4.0e3f);
+                c.v_zi1[k]  = echo::StorageReal(echo::microphysics::p3_zi_from_moments(1.2e-3f, 4.0e3f, 366.7f, 1.5f));
+                c.v_qi2[k]  = echo::StorageReal(2.5e-3f);
+                c.v_qir2[k] = echo::StorageReal(2.5e-3f);
+                c.v_bir2[k] = echo::StorageReal(2.5e-3f / 850.0f);
+                c.v_ni2[k]  = echo::StorageReal(80.0f);
+                c.v_zi2[k]  = echo::StorageReal(echo::microphysics::p3_zi_from_moments(2.5e-3f, 80.0f, 850.0f, 0.8f));
+            }
+            // Warm rain in lower column (separate test below checks warm rain too)
+            c.v_qr[10] = echo::StorageReal(2.0e-3f);
+            c.v_nr[10] = echo::StorageReal(5.0e3f);
+            return c;
+        };
+
+        // 1. 0-ULP bit-identity between NoLocalSedBuf+ECHO_NOINLINE (step_p3_column<true>) and SMEM (step_p3_column_smem<true>)
+        auto c_noinline = make_high_cfl_col();
+        auto c_smem     = make_high_cfl_col();
+        std::vector<echo::Real> smem_buf(static_cast<size_t>(echo::microphysics::P3_SED_SMEM_FLOATS_PER_THREAD), echo::Real(0.0));
+        uint8_t pb_ni = 0u, pb_sm = 0u;
+        echo::microphysics::step_p3_column<true, false, false>(c_noinline, c_noinline.nz, 45.0, true, echo::Real(1.0e8), 1, false, &pb_ni);
+        echo::microphysics::step_p3_column_smem<true>(c_smem, smem_buf.data(), 0, 1, c_smem.nz, 45.0, true, echo::Real(1.0e8), 1, &pb_sm);
+        bool bit_exact_sed = (c_noinline.pr_rain == c_smem.pr_rain) && (c_noinline.pr_ice == c_smem.pr_ice) && (pb_ni == pb_sm);
+        for (int k = 0; k < c_noinline.nz; ++k) {
+            if (static_cast<echo::Real>(c_noinline.v_qr[k]) != static_cast<echo::Real>(c_smem.v_qr[k]) ||
+                static_cast<echo::Real>(c_noinline.v_qi[k]) != static_cast<echo::Real>(c_smem.v_qi[k]) ||
+                static_cast<echo::Real>(c_noinline.v_qi2[k]) != static_cast<echo::Real>(c_smem.v_qi2[k]) ||
+                c_noinline.v_qv[k] != c_smem.v_qv[k]) {
+                bit_exact_sed = false;
+            }
+        }
+
+        // 2. 3M + Smoke n_sed > 1 exact total water conservation (< 1e-6)
+        auto c_3m = make_high_cfl_col();
+        for (int k = 0; k < c_3m.nz; ++k) c_3m.v_q_smoke[k] = echo::StorageReal(5.0e-8f);
+        auto col_water = [](const TestP3Col& c) {
+            double w = static_cast<double>(c.pr_rain) + static_cast<double>(c.pr_ice);
+            for (int k = 0; k < c.nz; ++k) {
+                const double mk = static_cast<double>(c.v_rhob[k]) * static_cast<double>(c.v_dz[k]);
+                w += mk * (double(c.v_qv[k]) + double(c.v_qc[k]) + double(c.v_qr[k]) +
+                           double(c.v_qi[k]) + double(c.v_qi2[k]));
+            }
+            return w;
+        };
+        const double w_before_3m = col_water(c_3m);
+        echo::microphysics::step_p3_column<true, true, true>(c_3m, c_3m.nz, 45.0, true, echo::Real(1.0e8), 2, false);
+        const double w_after_3m = col_water(c_3m);
+        const double w_err_3m = std::abs(w_after_3m - w_before_3m) / std::max(1.0e-12, w_before_3m);
+
+        // 3. Compare n_sed > 1 single step (dt=40s, dz=50m -> CFL ~ 3 -> n_sed=4) vs 4x n_sed==1 steps (dt=10s)
+        //    on a pure saturated warm-rain falling shaft (zero evaporation/condensation).
+        auto make_pure_rain = []() {
+            TestP3Col c(16, echo::Real(50.0));
+            for (int k = 0; k < 16; ++k) {
+                c.v_pib[k]  = echo::Real(0.98);
+                c.v_thb[k]  = echo::Real(288.0) / c.v_pib[k];
+                c.v_rhob[k] = echo::Real(1.1);
+                c.v_qv[k]   = echo::microphysics::qsat_from_es(
+                    echo::microphysics::p3_esat_liquid(echo::Real(288.0)),
+                    echo::microphysics::fast_p_from_pi(c.v_pib[k], static_cast<echo::Real>(echo::phys::p0)));
+            }
+            for (int k = 3; k <= 6; ++k) {
+                c.v_qr[k] = echo::StorageReal(2.0e-3f);
+                c.v_nr[k] = echo::StorageReal(4.0e3f);
+            }
+            return c;
+        };
+        auto c_multi = make_pure_rain();
+        auto c_single = make_pure_rain();
+        const double wr0 = col_water(c_multi);
+        echo::microphysics::step_p3_column(c_multi, c_multi.nz, 40.0, false, echo::Real(1.0e8), 1);
+        for (int s = 0; s < 4; ++s) {
+            echo::microphysics::step_p3_column(c_single, c_single.nz, 10.0, false, echo::Real(1.0e8), 1);
+        }
+        const double wr_err_m = std::abs(col_water(c_multi) - wr0) / std::max(1.0e-12, wr0);
+        const double wr_err_s = std::abs(col_water(c_single) - wr0) / std::max(1.0e-12, wr0);
+        const double pr_diff_rel = std::abs(double(c_multi.pr_rain) - double(c_single.pr_rain)) /
+                                   std::max(1.0e-6, double(c_single.pr_rain));
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  P3-1 n_sed>1: 0-ULP_vs_SMEM=" << bit_exact_sed
+                  << ", 3M+smoke w_err=" << w_err_3m
+                  << ", rain_multi_vs_4x10s pr_rel_diff=" << pr_diff_rel << std::fixed << "\n";
+        check(bit_exact_sed && w_err_3m < 1.0e-6 && wr_err_m < 1.0e-6 && wr_err_s < 1.0e-6 &&
+              c_multi.pr_rain > echo::Real(0.05) && pr_diff_rel < 0.08,
+              "v5.2 (d): P3-1 ECHO_NOINLINE n_sed>1 matches SMEM 0-ULP, conserves water <1e-6 & matches n_sed==1 limit");
+    }
+
+    // (e) reset_hazard_swaths zeroes all swept-maximum hazard swaths cleanly without erasing cumulative winter totals
+    {
+        echo::GridConfig cfg;
+        cfg.nx = 4; cfg.ny = 4; cfg.nz = 8;
+        echo::ensemble::EnsembleDiagnostics diag(cfg);
+
+        Kokkos::deep_copy(diag.swath_w_up,      echo::Real(24.5));
+        Kokkos::deep_copy(diag.swath_w_dn,      echo::Real(14.2));
+        Kokkos::deep_copy(diag.swath_uh_2_5,    echo::Real(185.0));
+        Kokkos::deep_copy(diag.swath_uh_0_3,    echo::Real(95.0));
+        Kokkos::deep_copy(diag.swath_hail_mm,   echo::Real(32.0));
+        Kokkos::deep_copy(diag.swath_gust_10m,  echo::Real(28.0));
+        Kokkos::deep_copy(diag.swath_lightning, echo::Real(12.5));
+        Kokkos::deep_copy(diag.swath_dbz,       echo::Real(62.0));
+        Kokkos::deep_copy(diag.fzra_accum_mm,   echo::Real(4.5));
+        Kokkos::deep_copy(diag.snow_accum_cm,   echo::Real(15.0));
+
+        echo::ensemble::reset_hazard_swaths(diag);
+        Kokkos::fence();
+
+        auto max_abs = [](const echo::View3D<echo::Real>& v) {
+            auto h = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, v);
+            double m = 0.0;
+            for (size_t e = 0; e < h.extent(0); ++e)
+                for (size_t j = 0; j < h.extent(1); ++j)
+                    for (size_t i = 0; i < h.extent(2); ++i)
+                        m = std::max(m, std::abs(static_cast<double>(h(e, j, i))));
+            return m;
+        };
+        auto h_dbz  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, diag.swath_dbz);
+        auto h_fzra = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, diag.fzra_accum_mm);
+        auto h_snow = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, diag.snow_accum_cm);
+        const bool swaths_zero =
+            max_abs(diag.swath_w_up) == 0.0 && max_abs(diag.swath_w_dn) == 0.0 &&
+            max_abs(diag.swath_uh_2_5) == 0.0 && max_abs(diag.swath_uh_0_3) == 0.0 &&
+            max_abs(diag.swath_hail_mm) == 0.0 && max_abs(diag.swath_gust_10m) == 0.0 &&
+            max_abs(diag.swath_lightning) == 0.0 &&
+            h_dbz(0, cfg.ng, cfg.ng) == echo::Real(-30.0) &&
+            h_fzra(0, cfg.ng, cfg.ng) == echo::Real(4.5) &&
+            h_snow(0, cfg.ng, cfg.ng) == echo::Real(15.0);
+        check(swaths_zero,
+              "v5.2 (e): reset_hazard_swaths zeroes all swept-max hazard swaths (-30 dBZ floor) & preserves winter accum");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1242,6 +1698,7 @@ int main(int argc, char* argv[]) {
         test_w33a_p3_3mom_size_sorting_and_conservation();
         test_w33b_wildfire_smoke_scavenging_and_ccn();
         test_p3_2cat_rimed_core_retention_and_wet_hail_diag();
+        test_v52_p3_skill_p31_stack_and_swath_reset();
     }
     Kokkos::finalize();
     return (g_failures == 0) ? 0 : 1;

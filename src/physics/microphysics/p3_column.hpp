@@ -3,6 +3,22 @@
 #include "core/types.hpp"
 #include "physics/microphysics/p3.hpp"
 
+// Non-inlined host+device qualifier for cold multi-substep sedimentation paths (P3-1):
+// Uses __host__ __device__ / KOKKOS_FUNCTION (never KOKKOS_INLINE_FUNCTION, which forces
+// __forceinline__ on nvcc!) paired with __noinline__ / __attribute__((noinline)) so local
+// multi-substep buffers stay completely off the hot n_sed==1 thread stack.
+#ifndef ECHO_NOINLINE
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define ECHO_NOINLINE __host__ __device__ __noinline__
+#elif defined(_MSC_VER)
+#define ECHO_NOINLINE KOKKOS_FUNCTION __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define ECHO_NOINLINE KOKKOS_FUNCTION __attribute__((noinline))
+#else
+#define ECHO_NOINLINE KOKKOS_FUNCTION
+#endif
+#endif
+
 namespace echo::microphysics {
 
 // Fast hardware powf/expf on CUDA/HIP (<=2 ULP accuracy, 5-10x faster than IEEE libm; exact Kokkos math on CPU)
@@ -484,52 +500,34 @@ ECHO_INLINE Real fast_p_from_pi(Real pi_tot, Real p0_r) {
     return p0_r * (pi_tot * pi_tot * pi_tot * Kokkos::sqrt(pi_tot));
 }
 
-// Warp-strided shared-memory (0 B local-memory spill) or thread-local sedimentation buffer
-// accessor for step_p3_column_impl (6 x 64 floats/thread = 1,536 B/thread).
+// Warp-strided shared-memory or zero-stack sedimentation buffer accessors for
+// step_p3_column_impl (P3-1: default path allocates 0 B on the hot n_sed==1 stack and
+// moves multi-substep buffers into ECHO_NOINLINE device helpers).
 constexpr int P3_SED_BUF = 64;
 constexpr int P3_SED_SMEM_FLOATS_PER_THREAD = 6 * P3_SED_BUF;
 
-struct LocalP3SedBuf {
-    Real rho_b[P3_SED_BUF];
-    Real mass_b[P3_SED_BUF];
-    Real s0_b[P3_SED_BUF];
-    Real s1_b[P3_SED_BUF];
-    Real s2_b[P3_SED_BUF];
-    Real s3_b[P3_SED_BUF];
-
-    ECHO_INLINE Real& rho(int k)  { return rho_b[k]; }
-    ECHO_INLINE Real& mass(int k) { return mass_b[k]; }
-    ECHO_INLINE Real& s0(int k)   { return s0_b[k]; }
-    ECHO_INLINE Real& s1(int k)   { return s1_b[k]; }
-    ECHO_INLINE Real& s2(int k)   { return s2_b[k]; }
-    ECHO_INLINE Real& s3(int k)   { return s3_b[k]; }
+struct NoLocalSedBuf {
+    static constexpr bool use_external_buf = false;
+    static constexpr bool has_smoke_flux   = false;
 };
 
-// Lean per-mode column-local buffers for SM90 LaunchBounds<128,4> occupancy:
-//   - LocalP3SedBuf      (2M, no smoke) : 6 * 64 * 4 = 1,536 B/thread
-//   - LocalP3SedBuf3M    (3M, no smoke) : 7 * 64 * 4 = 1,792 B/thread (-512 B vs Ext!)
-//   - LocalP3SedBufSmoke (2M + smoke)   : 8 * 64 * 4 = 2,048 B/thread (-256 B vs Ext!)
-//   - LocalP3SedBufExt   (3M + smoke)   : 9 * 64 * 4 = 2,304 B/thread
-struct LocalP3SedBuf3M : LocalP3SedBuf {
-    Real s4_b[P3_SED_BUF];      // 6th-moment zi buffer for multi-substep 3M ice sedimentation
-    ECHO_INLINE Real& s4(int k) { return s4_b[k]; }
-};
+struct LocalP3SmokeFluxBuf {
+    static constexpr bool use_external_buf = false;
+    static constexpr bool has_smoke_flux   = true;
 
-struct LocalP3SedBufSmoke : LocalP3SedBuf {
     Real fr_flux_b[P3_SED_BUF]; // Time-averaged downward rain mass flux [kg m^-2 s^-1] for smoke washout
     Real fi_flux_b[P3_SED_BUF]; // Time-averaged downward ice/snow mass flux [kg m^-2 s^-1] for smoke washout
-    ECHO_INLINE Real& fr_flux(int k) { return fr_flux_b[k]; }
-    ECHO_INLINE Real& fi_flux(int k) { return fi_flux_b[k]; }
-};
 
-struct LocalP3SedBufExt : LocalP3SedBuf3M {
-    Real fr_flux_b[P3_SED_BUF]; // Time-averaged downward rain mass flux [kg m^-2 s^-1] for smoke washout
-    Real fi_flux_b[P3_SED_BUF]; // Time-averaged downward ice/snow mass flux [kg m^-2 s^-1] for smoke washout
     ECHO_INLINE Real& fr_flux(int k) { return fr_flux_b[k]; }
     ECHO_INLINE Real& fi_flux(int k) { return fi_flux_b[k]; }
+    ECHO_INLINE Real* fr_flux_ptr() { return fr_flux_b; }
+    ECHO_INLINE Real* fi_flux_ptr() { return fi_flux_b; }
 };
 
 struct SmemP3SedBuf {
+    static constexpr bool use_external_buf = true;
+    static constexpr bool has_smoke_flux   = false;
+
     Real* base;
     int tid;
     int stride;
@@ -729,6 +727,9 @@ ECHO_INLINE void p3_ice_subzero_step_impl(Real& T, Real& th_tot, Real pi_tot, Re
                 Real b_v = (Real(1.0) - fr_post) * Real(0.41) + fr_post * Real(0.50);
                 Real alpha_rim = Real(2.0) * ((mu_cur + Real(5.0) + b_v) * (mu_cur + Real(4.0) + b_v) * (mu_cur + Real(3.0) + b_v)) /
                                  ((mu_cur + Real(6.0)) * (mu_cur + Real(5.0)) * (mu_cur + Real(4.0)));
+                // Milbrandt et al. (2021) riming moment closure floor: prevents alpha_rim ~ 1.44
+                // from collapsing mu_i -> 12 (monodisperse) under sustained riming growth.
+                alpha_rim = Kokkos::max(Real(1.92), alpha_rim);
                 zi_k *= fast_pow_pos(vol_ratio, alpha_rim);
             }
         } else {
@@ -767,6 +768,7 @@ ECHO_INLINE void p3_ice_subzero_step_impl(Real& T, Real& th_tot, Real pi_tot, Re
                 Real b_v = (Real(1.0) - fr_post) * Real(0.41) + fr_post * Real(0.50);
                 Real alpha_rim = Real(2.0) * ((mu_cur + Real(5.0) + b_v) * (mu_cur + Real(4.0) + b_v) * (mu_cur + Real(3.0) + b_v)) /
                                  ((mu_cur + Real(6.0)) * (mu_cur + Real(5.0)) * (mu_cur + Real(4.0)));
+                alpha_rim = Kokkos::max(Real(1.92), alpha_rim);
                 zi_k *= fast_pow_pos(vol_ratio, alpha_rim);
             }
         } else {
@@ -986,10 +988,10 @@ ECHO_INLINE void p3_ice_melt_wetbulb(Real& T, Real& th_tot, Real pi_tot, Real p_
 }
 
 // Exact zero-heat, mass/rime/volume-conserving Cat-1 -> Cat-2 rimed-core promotion
-// (C1-TRAP-1 size gate + GUARD C1-3 dt-invariant exponential rate).
-// Lowered d_mean threshold (1.5 mm -> 0.6 mm) & fr1 >= 0.60, rho_r1 >= 300 prevent graupel
-// promotion deadlock; called BEFORE Cooper/Bigg-qc nucleation in step_p3_column_impl so rimed
-// cores separate into Cat-2 cleanly without inheriting 10^5 kg^-1 crystal ni1.
+// (C1-TRAP-1 size gate + GUARD C1-3 dt-invariant exponential rate, tau = 60 s).
+// Thresholds (d_mean >= 1.2 mm, fr1 >= 0.70, rho_r1 >= 400 kg/m^3) ensure Cat-2 represents
+// true dense rimed graupel/hail rather than inheriting 10^4 kg^-1 small-crystal ni1;
+// called BEFORE Cooper/Bigg-qc nucleation in step_p3_column_impl so rimed cores separate cleanly.
 template <bool Enable3Mom = false>
 ECHO_INLINE void p3_ice_promote_cat1_to_cat2_impl(Real rho, Real dt_r,
                                                   Real& qi1, Real& qir1, Real& bir1, Real& ni1,
@@ -1001,15 +1003,15 @@ ECHO_INLINE void p3_ice_promote_cat1_to_cat2_impl(Real rho, Real dt_r,
     }
     if (qi1 <= Real(1.0e-6)) return;
     IceProps ip1 = compute_p3_ice_props(qi1, qir1, bir1, ni1, rho);
-    if (ip1.fr >= Real(0.60) && ip1.rho_r >= Real(300.0) && ip1.d_mean >= Real(0.6e-3)) {
+    if (ip1.fr >= Real(0.70) && ip1.rho_r >= Real(400.0) && ip1.d_mean >= Real(1.2e-3)) {
         bool size_ok = true;
         if (qi2 > Real(1.0e-4)) {
             IceProps ip2 = compute_p3_ice_props(qi2, qir2, bir2, ni2, rho);
             size_ok = (ip1.d_mean >= Real(0.35) * ip2.d_mean);
         }
         if (size_ok) {
-            Real f_raw = Kokkos::min(Real(1.0), (ip1.fr - Real(0.60)) * Real(5.0)) *
-                         Kokkos::min(Real(1.0), (ip1.rho_r - Real(300.0)) / Real(150.0));
+            Real f_raw = Kokkos::min(Real(1.0), (ip1.fr - Real(0.70)) * Real(5.0)) *
+                         Kokkos::min(Real(1.0), (ip1.rho_r - Real(400.0)) / Real(150.0));
             Real f_tr = Real(1.0) - p3_fast_exp(-f_raw * dt_r / Real(60.0));
             Real dq_t  = qi1 * f_tr;
             Real dqr_t = qir1 * f_tr;
@@ -1083,6 +1085,7 @@ ECHO_INLINE void p3_ice_intercategory_transfers_impl(Real T, Real rho, Real dt_r
                     Real b_v = (Real(1.0) - fr2_p) * Real(0.41) + fr2_p * Real(0.50);
                     Real alpha_c = Real(2.0) * ((mu2 + Real(5.0) + b_v) * (mu2 + Real(4.0) + b_v) * (mu2 + Real(3.0) + b_v)) /
                                    ((mu2 + Real(6.0)) * (mu2 + Real(5.0)) * (mu2 + Real(4.0)));
+                    alpha_c = Kokkos::max(Real(1.92), alpha_c);
                     zi2 *= fast_pow_pos(vol_ratio, alpha_c);
                 }
             } else {
@@ -1218,24 +1221,195 @@ ECHO_INLINE void p3_sediment_ice_cell(Real qi_k, Real qir_k, Real bir_k, Real ni
     }
 }
 
-// Shared column-local implicit ice sedimentation sweep (reuses buf.s0..s3 sequentially for Cat 1 then Cat 2).
+// P3-1: Cold multi-substep ice sedimentation helper placed behind ECHO_NOINLINE so its
+// local P3_SED_BUF buffers (1.5-1.8 KB/thread) stay completely off the hot n_sed==1 stack!
+template <bool IsCat2, bool Enable3Mom, bool EnableSmoke, typename ColumnAccessor>
+ECHO_NOINLINE void p3_sediment_ice_multisub_local(ColumnAccessor& col,
+                                                  int k_top_ice, int n_sed_i,
+                                                  SolverReal dt_sed_i, Real inv_nsed_i,
+                                                  SolverReal& precip_ice_acc,
+                                                  Real* fi_flux_buf,
+                                                  bool* out_any_qi_gt) {
+    constexpr Real q_tiny = Real(1.0e-12);
+    if constexpr (!EnableSmoke) {
+        (void)inv_nsed_i;
+        (void)fi_flux_buf;
+    }
+
+    if (k_top_ice < P3_SED_BUF) {
+        Real rho_b[P3_SED_BUF];
+        Real mass_b[P3_SED_BUF];
+        Real s0_b[P3_SED_BUF];
+        Real s1_b[P3_SED_BUF];
+        Real s2_b[P3_SED_BUF];
+        Real s3_b[P3_SED_BUF];
+        Real s4_b[Enable3Mom ? P3_SED_BUF : 1];
+        if constexpr (!Enable3Mom) {
+            s4_b[0] = Real(0.0);
+            (void)s4_b;
+        }
+        for (int k = 0; k <= k_top_ice; ++k) {
+            const Real dz_k  = Kokkos::max(Real(1.0), col.dz_s(k));
+            const Real rho_k = Kokkos::max(Real(1.0e-5), col.rho_bar(k));
+            rho_b[k]  = rho_k;
+            mass_b[k] = rho_k * dz_k;
+            if constexpr (IsCat2) {
+                s0_b[k] = col.get_qi2(k);  s1_b[k] = col.get_qir2(k);
+                s2_b[k] = col.get_bir2(k); s3_b[k] = col.get_ni2(k);
+                if constexpr (Enable3Mom) s4_b[k] = col.get_zi2(k);
+            } else {
+                s0_b[k] = static_cast<Real>(col.qi(k));  s1_b[k] = static_cast<Real>(col.qir(k));
+                s2_b[k] = static_cast<Real>(col.bir(k)); s3_b[k] = static_cast<Real>(col.ni(k));
+                if constexpr (Enable3Mom) s4_b[k] = col.get_zi1(k);
+            }
+        }
+        for (int sed = 0; sed < n_sed_i; ++sed) {
+            SolverReal flux_qi = SolverReal(0.0), flux_qir = SolverReal(0.0),
+                       flux_bir = SolverReal(0.0), flux_ni = SolverReal(0.0), flux_zi = SolverReal(0.0);
+            for (int k = k_top_ice; k >= 0; --k) {
+                const Real qi_k = s0_b[k];
+                if (qi_k <= q_tiny && flux_qi <= SolverReal(0.0)) continue;
+                Real zi_k = Real(0.0);
+                if constexpr (Enable3Mom) zi_k = s4_b[k];
+                Real qi_o = Real(0.0), qir_o = Real(0.0), bir_o = Real(0.0), ni_o = Real(0.0), zi_o = Real(0.0);
+                p3_sediment_ice_cell<IsCat2, Enable3Mom>(
+                    qi_k, s1_b[k], s2_b[k], s3_b[k], zi_k,
+                    rho_b[k], static_cast<SolverReal>(mass_b[k]), dt_sed_i,
+                    flux_qi, flux_qir, flux_bir, flux_ni, flux_zi, qi_o, qir_o, bir_o, ni_o, zi_o);
+                if constexpr (EnableSmoke) {
+                    fi_flux_buf[k] += static_cast<Real>(flux_qi) * inv_nsed_i;
+                }
+                s0_b[k] = qi_o; s1_b[k] = qir_o; s2_b[k] = bir_o; s3_b[k] = ni_o;
+                if constexpr (Enable3Mom) s4_b[k] = zi_o;
+            }
+            precip_ice_acc += dt_sed_i * flux_qi;
+        }
+        for (int k = 0; k <= k_top_ice; ++k) {
+            Real qi_st = s0_b[k];
+            if constexpr (IsCat2) {
+                col.set_ice2(k, s0_b[k], s1_b[k], s2_b[k], s3_b[k]);
+                if constexpr (Enable3Mom) col.set_zi2(k, s4_b[k]);
+                qi_st = col.get_qi2(k);
+            } else {
+                col.qi(k) = s0_b[k]; col.qir(k) = s1_b[k];
+                col.bir(k) = s2_b[k]; col.ni(k) = s3_b[k];
+                if constexpr (Enable3Mom) col.set_zi1(k, s4_b[k]);
+                qi_st = static_cast<Real>(col.qi(k));
+            }
+            if (out_any_qi_gt != nullptr && qi_st > Real(1.0e-10)) {
+                *out_any_qi_gt = true;
+            }
+            const Real dq_i = s0_b[k] - qi_st;
+            if (dq_i != Real(0.0)) {
+                if (col.qv(k) + dq_i >= Real(0.0)) {
+                    col.qv(k) += dq_i;
+                    if constexpr (Enable3Mom) {
+                        const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
+                        col.thp(k) -= (static_cast<Real>(phys::Ls) / (static_cast<Real>(phys::cp) * pi_k)) * dq_i;
+                    }
+                } else {
+                    const SolverReal dm_i = static_cast<SolverReal>(mass_b[k]) * static_cast<SolverReal>(dq_i);
+                    if (precip_ice_acc + dm_i >= SolverReal(0.0)) precip_ice_acc += dm_i;
+                }
+            }
+        }
+    } else {
+        for (int sed = 0; sed < n_sed_i; ++sed) {
+            const bool last_sed = (sed == n_sed_i - 1);
+            SolverReal flux_qi = SolverReal(0.0), flux_qir = SolverReal(0.0),
+                       flux_bir = SolverReal(0.0), flux_ni = SolverReal(0.0), flux_zi = SolverReal(0.0);
+            for (int k = k_top_ice; k >= 0; --k) {
+                Real qi_k = Real(0.0), qir_k = Real(0.0), bir_k = Real(0.0), ni_k = Real(0.0), zi_k = Real(0.0);
+                if constexpr (IsCat2) {
+                    qi_k = col.get_qi2(k);
+                    if (qi_k <= q_tiny && flux_qi <= SolverReal(0.0)) continue;
+                    qir_k = col.get_qir2(k); bir_k = col.get_bir2(k); ni_k = col.get_ni2(k);
+                    if constexpr (Enable3Mom) zi_k = col.get_zi2(k);
+                } else {
+                    qi_k = static_cast<Real>(col.qi(k));
+                    if (qi_k <= q_tiny && flux_qi <= SolverReal(0.0)) continue;
+                    qir_k = static_cast<Real>(col.qir(k));
+                    bir_k = static_cast<Real>(col.bir(k));
+                    ni_k  = static_cast<Real>(col.ni(k));
+                    if constexpr (Enable3Mom) zi_k = col.get_zi1(k);
+                }
+                const Real rho_f = Kokkos::max(Real(1.0e-5), col.rho_bar(k));
+                const SolverReal mass_k = static_cast<SolverReal>(rho_f) *
+                                          static_cast<SolverReal>(Kokkos::max(Real(1.0), col.dz_s(k)));
+                Real qi_o = Real(0.0), qir_o = Real(0.0), bir_o = Real(0.0), ni_o = Real(0.0), zi_o = Real(0.0);
+                const SolverReal flux_qi_in = flux_qi;
+                p3_sediment_ice_cell<IsCat2, Enable3Mom>(
+                    qi_k, qir_k, bir_k, ni_k, zi_k, rho_f, mass_k, dt_sed_i,
+                    flux_qi, flux_qir, flux_bir, flux_ni, flux_zi, qi_o, qir_o, bir_o, ni_o, zi_o);
+                if constexpr (EnableSmoke) {
+                    if (k < P3_SED_BUF) fi_flux_buf[k] += static_cast<Real>(flux_qi) * inv_nsed_i;
+                }
+                Real qi_st = qi_o;
+                if constexpr (IsCat2) {
+                    col.set_ice2(k, qi_o, qir_o, bir_o, ni_o);
+                    if constexpr (Enable3Mom) col.set_zi2(k, zi_o);
+                    qi_st = col.get_qi2(k);
+                } else {
+                    col.qi(k) = qi_o; col.qir(k) = qir_o; col.bir(k) = bir_o; col.ni(k) = ni_o;
+                    if constexpr (Enable3Mom) col.set_zi1(k, zi_o);
+                    qi_st = static_cast<Real>(col.qi(k));
+                }
+                if (last_sed && out_any_qi_gt != nullptr && qi_st > Real(1.0e-10)) {
+                    *out_any_qi_gt = true;
+                }
+                if (qi_st != qi_o) {
+                    const SolverReal f_exact = flux_qi_in + mass_k * (static_cast<SolverReal>(qi_k) - static_cast<SolverReal>(qi_st)) / dt_sed_i;
+                    if (f_exact >= SolverReal(0.0)) {
+                        flux_qi = f_exact;
+                    } else {
+                        flux_qi = SolverReal(0.0);
+                        const Real dq_rem = static_cast<Real>((f_exact * dt_sed_i) / mass_k);
+                        if (col.qv(k) + dq_rem >= Real(0.0)) {
+                            col.qv(k) += dq_rem;
+                            if constexpr (Enable3Mom) {
+                                const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
+                                col.thp(k) -= (static_cast<Real>(phys::Ls) / (static_cast<Real>(phys::cp) * pi_k)) * dq_rem;
+                            }
+                        }
+                    }
+                }
+            }
+            precip_ice_acc += dt_sed_i * flux_qi;
+        }
+    }
+}
+
+// Shared column-local implicit ice sedimentation sweep (zero-stack n_sed == 1 fast path;
+// n_sed > 1 dispatches to ECHO_NOINLINE helper or external SMEM buffer).
 template <bool IsCat2, bool Enable3Mom = false, bool EnableSmoke = false,
           typename ColumnAccessor, typename SedBufAccessor>
 ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf,
                                         int k_top_ice, int& k_metric_loaded,
-                                        Real dt_r, SolverReal dt_s) {
+                                        Real dt_r, SolverReal dt_s,
+                                        bool* out_any_qi_gt = nullptr) {
     constexpr Real q_tiny = Real(1.0e-12);
+    if constexpr (!SedBufAccessor::use_external_buf && !SedBufAccessor::has_smoke_flux) {
+        (void)buf;
+    }
+    if constexpr (!SedBufAccessor::use_external_buf) {
+        (void)k_metric_loaded;
+    }
     SolverReal precip_ice_acc = SolverReal(0.0);
     Real cfl_i = Real(0.0);
     Real dz_prev = Real(1.0);
     for (int k = 0; k <= k_top_ice; ++k) {
         const Real dz_k  = Kokkos::max(Real(1.0), col.dz_s(k));
-        const Real rho_k = (k < P3_SED_BUF && k <= k_metric_loaded)
-                               ? buf.rho(k)
-                               : Kokkos::max(Real(1.0e-5), col.rho_bar(k));
-        if (k < P3_SED_BUF && k > k_metric_loaded) {
-            buf.rho(k)  = rho_k;
-            buf.mass(k) = rho_k * dz_k;
+        Real rho_k = Real(0.0);
+        if constexpr (SedBufAccessor::use_external_buf) {
+            rho_k = (k < P3_SED_BUF && k <= k_metric_loaded)
+                        ? buf.rho(k)
+                        : Kokkos::max(Real(1.0e-5), col.rho_bar(k));
+            if (k < P3_SED_BUF && k > k_metric_loaded) {
+                buf.rho(k)  = rho_k;
+                buf.mass(k) = rho_k * dz_k;
+            }
+        } else {
+            rho_k = Kokkos::max(Real(1.0e-5), col.rho_bar(k));
         }
         Real qi_k = Real(0.0), qir_k = Real(0.0), bir_k = Real(0.0), ni_k = Real(0.0), zi_k = Real(0.0);
         if constexpr (IsCat2) {
@@ -1266,7 +1440,9 @@ ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf
         }
         dz_prev = dz_k;
     }
-    if (k_top_ice < P3_SED_BUF && k_top_ice > k_metric_loaded) k_metric_loaded = k_top_ice;
+    if constexpr (SedBufAccessor::use_external_buf) {
+        if (k_top_ice < P3_SED_BUF && k_top_ice > k_metric_loaded) k_metric_loaded = k_top_ice;
+    }
 
     const int n_sed_i = Kokkos::max(1, Kokkos::min(16, static_cast<int>(Kokkos::ceil(cfl_i))));
     const SolverReal dt_sed_i = dt_s / static_cast<SolverReal>(n_sed_i);
@@ -1290,18 +1466,30 @@ ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf
                 ni_k  = static_cast<Real>(col.ni(k));
                 if constexpr (Enable3Mom) zi_k = col.get_zi1(k);
             }
-            const Real rho_f = (k < P3_SED_BUF) ? buf.rho(k) : Kokkos::max(Real(1.0e-5), col.rho_bar(k));
-            const SolverReal mass_k = (k < P3_SED_BUF)
-                                          ? static_cast<SolverReal>(buf.mass(k))
-                                          : (static_cast<SolverReal>(rho_f) *
-                                             static_cast<SolverReal>(Kokkos::max(Real(1.0), col.dz_s(k))));
+            Real rho_f = Real(0.0);
+            SolverReal mass_k = SolverReal(0.0);
+            if constexpr (SedBufAccessor::use_external_buf) {
+                rho_f = (k < P3_SED_BUF) ? buf.rho(k) : Kokkos::max(Real(1.0e-5), col.rho_bar(k));
+                mass_k = (k < P3_SED_BUF)
+                             ? static_cast<SolverReal>(buf.mass(k))
+                             : (static_cast<SolverReal>(rho_f) *
+                                static_cast<SolverReal>(Kokkos::max(Real(1.0), col.dz_s(k))));
+            } else {
+                const Real dz_k = Kokkos::max(Real(1.0), col.dz_s(k));
+                rho_f = Kokkos::max(Real(1.0e-5), col.rho_bar(k));
+                mass_k = (k < P3_SED_BUF)
+                             ? static_cast<SolverReal>(rho_f * dz_k)
+                             : (static_cast<SolverReal>(rho_f) * static_cast<SolverReal>(dz_k));
+            }
             Real qi_o = Real(0.0), qir_o = Real(0.0), bir_o = Real(0.0), ni_o = Real(0.0), zi_o = Real(0.0);
             const SolverReal flux_qi_in = flux_qi;
             p3_sediment_ice_cell<IsCat2, Enable3Mom>(
                 qi_k, qir_k, bir_k, ni_k, zi_k, rho_f, mass_k, dt_sed_i,
                 flux_qi, flux_qir, flux_bir, flux_ni, flux_zi, qi_o, qir_o, bir_o, ni_o, zi_o);
             if constexpr (EnableSmoke) {
-                if (k < P3_SED_BUF) buf.fi_flux(k) += static_cast<Real>(flux_qi);
+                if constexpr (SedBufAccessor::has_smoke_flux) {
+                    if (k < P3_SED_BUF) buf.fi_flux(k) += static_cast<Real>(flux_qi);
+                }
             }
             Real qi_st = qi_o;
             if constexpr (IsCat2) {
@@ -1312,6 +1500,9 @@ ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf
                 col.qi(k) = qi_o; col.qir(k) = qir_o; col.bir(k) = bir_o; col.ni(k) = ni_o;
                 if constexpr (Enable3Mom) col.set_zi1(k, zi_o);
                 qi_st = static_cast<Real>(col.qi(k));
+            }
+            if (out_any_qi_gt != nullptr && qi_st > Real(1.0e-10)) {
+                *out_any_qi_gt = true;
             }
             if (qi_st != qi_o) {
                 const SolverReal f_exact = flux_qi_in + mass_k * (static_cast<SolverReal>(qi_k) - static_cast<SolverReal>(qi_st)) / dt_sed_i;
@@ -1331,124 +1522,66 @@ ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf
             }
         }
         precip_ice_acc = dt_sed_i * flux_qi;
-    } else if (k_top_ice < P3_SED_BUF) {
-        for (int k = 0; k <= k_top_ice; ++k) {
-            if constexpr (IsCat2) {
-                buf.s0(k) = col.get_qi2(k); buf.s1(k) = col.get_qir2(k);
-                buf.s2(k) = col.get_bir2(k); buf.s3(k) = col.get_ni2(k);
-                if constexpr (Enable3Mom) buf.s4(k) = col.get_zi2(k);
-            } else {
-                buf.s0(k) = static_cast<Real>(col.qi(k)); buf.s1(k) = static_cast<Real>(col.qir(k));
-                buf.s2(k) = static_cast<Real>(col.bir(k)); buf.s3(k) = static_cast<Real>(col.ni(k));
-                if constexpr (Enable3Mom) buf.s4(k) = col.get_zi1(k);
-            }
-        }
-        for (int sed = 0; sed < n_sed_i; ++sed) {
-            SolverReal flux_qi = SolverReal(0.0), flux_qir = SolverReal(0.0),
-                       flux_bir = SolverReal(0.0), flux_ni = SolverReal(0.0), flux_zi = SolverReal(0.0);
-            for (int k = k_top_ice; k >= 0; --k) {
-                const Real qi_k = buf.s0(k);
-                if (qi_k <= q_tiny && flux_qi <= SolverReal(0.0)) continue;
-                Real zi_k = Real(0.0);
-                if constexpr (Enable3Mom) zi_k = buf.s4(k);
-                Real qi_o = Real(0.0), qir_o = Real(0.0), bir_o = Real(0.0), ni_o = Real(0.0), zi_o = Real(0.0);
-                p3_sediment_ice_cell<IsCat2, Enable3Mom>(
-                    qi_k, buf.s1(k), buf.s2(k), buf.s3(k), zi_k,
-                    buf.rho(k), static_cast<SolverReal>(buf.mass(k)), dt_sed_i,
-                    flux_qi, flux_qir, flux_bir, flux_ni, flux_zi, qi_o, qir_o, bir_o, ni_o, zi_o);
-                if constexpr (EnableSmoke) {
-                    buf.fi_flux(k) += static_cast<Real>(flux_qi) * inv_nsed_i;
-                }
-                buf.s0(k) = qi_o; buf.s1(k) = qir_o; buf.s2(k) = bir_o; buf.s3(k) = ni_o;
-                if constexpr (Enable3Mom) buf.s4(k) = zi_o;
-            }
-            precip_ice_acc += dt_sed_i * flux_qi;
-        }
-        for (int k = 0; k <= k_top_ice; ++k) {
-            Real qi_st = buf.s0(k);
-            if constexpr (IsCat2) {
-                col.set_ice2(k, buf.s0(k), buf.s1(k), buf.s2(k), buf.s3(k));
-                if constexpr (Enable3Mom) col.set_zi2(k, buf.s4(k));
-                qi_st = col.get_qi2(k);
-            } else {
-                col.qi(k) = buf.s0(k); col.qir(k) = buf.s1(k);
-                col.bir(k) = buf.s2(k); col.ni(k) = buf.s3(k);
-                if constexpr (Enable3Mom) col.set_zi1(k, buf.s4(k));
-                qi_st = static_cast<Real>(col.qi(k));
-            }
-            const Real dq_i = buf.s0(k) - qi_st;
-            if (dq_i != Real(0.0)) {
-                if (col.qv(k) + dq_i >= Real(0.0)) {
-                    col.qv(k) += dq_i;
-                    if constexpr (Enable3Mom) {
-                        const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
-                        col.thp(k) -= (static_cast<Real>(phys::Ls) / (static_cast<Real>(phys::cp) * pi_k)) * dq_i;
-                    }
-                } else {
-                    const SolverReal dm_i = static_cast<SolverReal>(buf.mass(k)) * static_cast<SolverReal>(dq_i);
-                    if (precip_ice_acc + dm_i >= SolverReal(0.0)) precip_ice_acc += dm_i;
-                }
-            }
-        }
-    } else {
-        for (int sed = 0; sed < n_sed_i; ++sed) {
-            SolverReal flux_qi = SolverReal(0.0), flux_qir = SolverReal(0.0),
-                       flux_bir = SolverReal(0.0), flux_ni = SolverReal(0.0), flux_zi = SolverReal(0.0);
-            for (int k = k_top_ice; k >= 0; --k) {
-                Real qi_k = Real(0.0), qir_k = Real(0.0), bir_k = Real(0.0), ni_k = Real(0.0), zi_k = Real(0.0);
+    } else if constexpr (SedBufAccessor::use_external_buf) {
+        if (k_top_ice < P3_SED_BUF) {
+            for (int k = 0; k <= k_top_ice; ++k) {
                 if constexpr (IsCat2) {
-                    qi_k = col.get_qi2(k);
-                    if (qi_k <= q_tiny && flux_qi <= SolverReal(0.0)) continue;
-                    qir_k = col.get_qir2(k); bir_k = col.get_bir2(k); ni_k = col.get_ni2(k);
-                    if constexpr (Enable3Mom) zi_k = col.get_zi2(k);
+                    buf.s0(k) = col.get_qi2(k); buf.s1(k) = col.get_qir2(k);
+                    buf.s2(k) = col.get_bir2(k); buf.s3(k) = col.get_ni2(k);
                 } else {
-                    qi_k = static_cast<Real>(col.qi(k));
+                    buf.s0(k) = static_cast<Real>(col.qi(k)); buf.s1(k) = static_cast<Real>(col.qir(k));
+                    buf.s2(k) = static_cast<Real>(col.bir(k)); buf.s3(k) = static_cast<Real>(col.ni(k));
+                }
+            }
+            for (int sed = 0; sed < n_sed_i; ++sed) {
+                SolverReal flux_qi = SolverReal(0.0), flux_qir = SolverReal(0.0),
+                           flux_bir = SolverReal(0.0), flux_ni = SolverReal(0.0), flux_zi = SolverReal(0.0);
+                for (int k = k_top_ice; k >= 0; --k) {
+                    const Real qi_k = buf.s0(k);
                     if (qi_k <= q_tiny && flux_qi <= SolverReal(0.0)) continue;
-                    qir_k = static_cast<Real>(col.qir(k));
-                    bir_k = static_cast<Real>(col.bir(k));
-                    ni_k  = static_cast<Real>(col.ni(k));
-                    if constexpr (Enable3Mom) zi_k = col.get_zi1(k);
+                    Real qi_o = Real(0.0), qir_o = Real(0.0), bir_o = Real(0.0), ni_o = Real(0.0), zi_o = Real(0.0);
+                    p3_sediment_ice_cell<IsCat2, false>(
+                        qi_k, buf.s1(k), buf.s2(k), buf.s3(k), Real(0.0),
+                        buf.rho(k), static_cast<SolverReal>(buf.mass(k)), dt_sed_i,
+                        flux_qi, flux_qir, flux_bir, flux_ni, flux_zi, qi_o, qir_o, bir_o, ni_o, zi_o);
+                    buf.s0(k) = qi_o; buf.s1(k) = qir_o; buf.s2(k) = bir_o; buf.s3(k) = ni_o;
                 }
-                const Real rho_f = Kokkos::max(Real(1.0e-5), col.rho_bar(k));
-                const SolverReal mass_k = static_cast<SolverReal>(rho_f) *
-                                          static_cast<SolverReal>(Kokkos::max(Real(1.0), col.dz_s(k)));
-                Real qi_o = Real(0.0), qir_o = Real(0.0), bir_o = Real(0.0), ni_o = Real(0.0), zi_o = Real(0.0);
-                const SolverReal flux_qi_in = flux_qi;
-                p3_sediment_ice_cell<IsCat2, Enable3Mom>(
-                    qi_k, qir_k, bir_k, ni_k, zi_k, rho_f, mass_k, dt_sed_i,
-                    flux_qi, flux_qir, flux_bir, flux_ni, flux_zi, qi_o, qir_o, bir_o, ni_o, zi_o);
-                if constexpr (EnableSmoke) {
-                    if (k < P3_SED_BUF) buf.fi_flux(k) += static_cast<Real>(flux_qi) * inv_nsed_i;
-                }
-                Real qi_st = qi_o;
+                precip_ice_acc += dt_sed_i * flux_qi;
+            }
+            for (int k = 0; k <= k_top_ice; ++k) {
+                Real qi_st = buf.s0(k);
                 if constexpr (IsCat2) {
-                    col.set_ice2(k, qi_o, qir_o, bir_o, ni_o);
-                    if constexpr (Enable3Mom) col.set_zi2(k, zi_o);
+                    col.set_ice2(k, buf.s0(k), buf.s1(k), buf.s2(k), buf.s3(k));
                     qi_st = col.get_qi2(k);
                 } else {
-                    col.qi(k) = qi_o; col.qir(k) = qir_o; col.bir(k) = bir_o; col.ni(k) = ni_o;
-                    if constexpr (Enable3Mom) col.set_zi1(k, zi_o);
+                    col.qi(k) = buf.s0(k); col.qir(k) = buf.s1(k);
+                    col.bir(k) = buf.s2(k); col.ni(k) = buf.s3(k);
                     qi_st = static_cast<Real>(col.qi(k));
                 }
-                if (qi_st != qi_o) {
-                    const SolverReal f_exact = flux_qi_in + mass_k * (static_cast<SolverReal>(qi_k) - static_cast<SolverReal>(qi_st)) / dt_sed_i;
-                    if (f_exact >= SolverReal(0.0)) {
-                        flux_qi = f_exact;
+                if (out_any_qi_gt != nullptr && qi_st > Real(1.0e-10)) {
+                    *out_any_qi_gt = true;
+                }
+                const Real dq_i = buf.s0(k) - qi_st;
+                if (dq_i != Real(0.0)) {
+                    if (col.qv(k) + dq_i >= Real(0.0)) {
+                        col.qv(k) += dq_i;
                     } else {
-                        flux_qi = SolverReal(0.0);
-                        const Real dq_rem = static_cast<Real>((f_exact * dt_sed_i) / mass_k);
-                        if (col.qv(k) + dq_rem >= Real(0.0)) {
-                            col.qv(k) += dq_rem;
-                            if constexpr (Enable3Mom) {
-                                const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
-                                col.thp(k) -= (static_cast<Real>(phys::Ls) / (static_cast<Real>(phys::cp) * pi_k)) * dq_rem;
-                            }
-                        }
+                        const SolverReal dm_i = static_cast<SolverReal>(buf.mass(k)) * static_cast<SolverReal>(dq_i);
+                        if (precip_ice_acc + dm_i >= SolverReal(0.0)) precip_ice_acc += dm_i;
                     }
                 }
             }
-            precip_ice_acc += dt_sed_i * flux_qi;
+        } else {
+            p3_sediment_ice_multisub_local<IsCat2, Enable3Mom, EnableSmoke>(
+                col, k_top_ice, n_sed_i, dt_sed_i, inv_nsed_i, precip_ice_acc, nullptr, out_any_qi_gt);
         }
+    } else {
+        Real* fi_ptr = nullptr;
+        if constexpr (EnableSmoke && SedBufAccessor::has_smoke_flux) {
+            fi_ptr = buf.fi_flux_ptr();
+        }
+        p3_sediment_ice_multisub_local<IsCat2, Enable3Mom, EnableSmoke>(
+            col, k_top_ice, n_sed_i, dt_sed_i, inv_nsed_i, precip_ice_acc, fi_ptr, out_any_qi_gt);
     }
     if constexpr (!EnableSmoke) {
         (void)inv_nsed_i;
@@ -1456,35 +1589,382 @@ ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf
     col.add_precip_ice(static_cast<Real>(precip_ice_acc));
 }
 
+// P3-1: Cold multi-substep rain sedimentation helper placed behind ECHO_NOINLINE so its
+// local P3_SED_BUF buffers stay completely off the hot n_sed==1 stack!
+template <bool Enable3Mom, bool EnableSmoke, typename ColumnAccessor>
+ECHO_NOINLINE void p3_sediment_rain_multisub_local(ColumnAccessor& col,
+                                                   int k_top_rain, int n_sed_r,
+                                                   SolverReal dt_sed_r, Real inv_nsed_r,
+                                                   SolverReal& precip_rain_acc,
+                                                   Real* fr_flux_buf,
+                                                   bool any_qc_pos,
+                                                   bool* out_any_liq_gt) {
+    constexpr Real q_tiny = Real(1.0e-12);
+    constexpr Real cp_r   = static_cast<Real>(phys::cp);
+    constexpr Real lv_r   = static_cast<Real>(phys::Lv);
+    if constexpr (!EnableSmoke) {
+        (void)inv_nsed_r;
+        (void)fr_flux_buf;
+    }
+
+    if (k_top_rain < P3_SED_BUF) {
+        Real rho_b[P3_SED_BUF];
+        Real mass_b[P3_SED_BUF];
+        Real s0_b[P3_SED_BUF];
+        Real s1_b[P3_SED_BUF];
+        for (int k = 0; k <= k_top_rain; ++k) {
+            const Real dz_k  = Kokkos::max(Real(1.0), col.dz_s(k));
+            const Real rho_k = Kokkos::max(Real(1.0e-5), col.rho_bar(k));
+            rho_b[k]  = rho_k;
+            mass_b[k] = rho_k * dz_k;
+            s0_b[k]   = static_cast<Real>(col.qr(k));
+            s1_b[k]   = static_cast<Real>(col.nr(k));
+        }
+        for (int sed = 0; sed < n_sed_r; ++sed) {
+            SolverReal flux_qr = SolverReal(0.0);
+            SolverReal flux_nr = SolverReal(0.0);
+            for (int k = k_top_rain; k >= 0; --k) {
+                const Real qr_k = s0_b[k];
+                if (qr_k <= q_tiny && flux_qr <= SolverReal(0.0)) continue;
+                const Real nr_k = s1_b[k];
+                const Real rho_f = rho_b[k];
+                const SolverReal rho_k  = static_cast<SolverReal>(rho_f);
+                const SolverReal mass_k = static_cast<SolverReal>(mass_b[k]);
+                const SolverReal qr_est = static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr / mass_k;
+                const SolverReal nr_est = static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr / mass_k;
+                Real d_r = Real(0.0), vtr_m = Real(0.0), vtr_n = Real(0.0);
+                compute_rain_fallspeed(static_cast<Real>(qr_est), static_cast<Real>(nr_est),
+                                       rho_f, d_r, vtr_m, vtr_n);
+
+                const SolverReal denom_qr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_m);
+                const SolverReal qr_new   = (mass_k * static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr) / denom_qr;
+                flux_qr = rho_k * static_cast<SolverReal>(vtr_m) * qr_new;
+                if constexpr (EnableSmoke) {
+                    fr_flux_buf[k] += static_cast<Real>(flux_qr) * inv_nsed_r;
+                }
+
+                const SolverReal denom_nr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_n);
+                const SolverReal nr_new   = (mass_k * static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr) / denom_nr;
+                flux_nr = rho_k * static_cast<SolverReal>(vtr_n) * nr_new;
+
+                s0_b[k] = static_cast<Real>(qr_new);
+                s1_b[k] = (qr_new > SolverReal(1.0e-12)) ? static_cast<Real>(nr_new) : Real(0.0);
+            }
+            precip_rain_acc += dt_sed_r * flux_qr;
+        }
+        for (int k = 0; k <= k_top_rain; ++k) {
+            col.qr(k) = s0_b[k];
+            col.nr(k) = s1_b[k];
+            const Real qr_st = static_cast<Real>(col.qr(k));
+            if (out_any_liq_gt != nullptr && !(*out_any_liq_gt)) {
+                if (qr_st > Real(1.0e-10) ||
+                    (any_qc_pos && (static_cast<Real>(col.qc(k)) + qr_st) > Real(1.0e-10))) {
+                    *out_any_liq_gt = true;
+                }
+            }
+            const Real dq_r = s0_b[k] - qr_st;
+            if (dq_r != Real(0.0)) {
+                if (col.qv(k) + dq_r >= Real(0.0)) {
+                    col.qv(k) += dq_r;
+                    if constexpr (Enable3Mom) {
+                        const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
+                        col.thp(k) -= (lv_r / (cp_r * pi_k)) * dq_r;
+                    }
+                } else {
+                    const SolverReal dm_r = static_cast<SolverReal>(mass_b[k]) * static_cast<SolverReal>(dq_r);
+                    if (precip_rain_acc + dm_r >= SolverReal(0.0)) precip_rain_acc += dm_r;
+                }
+            }
+        }
+    } else {
+        // Arbitrary-nz (> 64) multi-substep direct fallback
+        for (int sed = 0; sed < n_sed_r; ++sed) {
+            const bool last_sed = (sed == n_sed_r - 1);
+            SolverReal flux_qr = SolverReal(0.0);
+            SolverReal flux_nr = SolverReal(0.0);
+            for (int k = k_top_rain; k >= 0; --k) {
+                const Real qr_k = static_cast<Real>(col.qr(k));
+                if (qr_k <= q_tiny && flux_qr <= SolverReal(0.0)) continue;
+                const Real nr_k = static_cast<Real>(col.nr(k));
+                const SolverReal rho_k  = Kokkos::max(SolverReal(1.0e-5), static_cast<SolverReal>(col.rho_bar(k)));
+                const SolverReal mass_k = rho_k * Kokkos::max(SolverReal(1.0), static_cast<SolverReal>(col.dz_s(k)));
+                const SolverReal qr_est = static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr / mass_k;
+                const SolverReal nr_est = static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr / mass_k;
+                Real d_r = Real(0.0), vtr_m = Real(0.0), vtr_n = Real(0.0);
+                compute_rain_fallspeed(static_cast<Real>(qr_est), static_cast<Real>(nr_est),
+                                       static_cast<Real>(rho_k), d_r, vtr_m, vtr_n);
+                const SolverReal flux_qr_in = flux_qr;
+                const SolverReal denom_qr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_m);
+                const SolverReal qr_new   = (mass_k * static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr) / denom_qr;
+                flux_qr = rho_k * static_cast<SolverReal>(vtr_m) * qr_new;
+                if constexpr (EnableSmoke) {
+                    if (k < P3_SED_BUF) fr_flux_buf[k] += static_cast<Real>(flux_qr) * inv_nsed_r;
+                }
+                const SolverReal denom_nr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_n);
+                const SolverReal nr_new   = (mass_k * static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr) / denom_nr;
+                flux_nr = rho_k * static_cast<SolverReal>(vtr_n) * nr_new;
+                const Real qr_new_r = static_cast<Real>(qr_new);
+                col.qr(k) = qr_new_r;
+                col.nr(k) = (qr_new > SolverReal(1.0e-12)) ? static_cast<Real>(nr_new) : Real(0.0);
+                const Real qr_st = static_cast<Real>(col.qr(k));
+                if (last_sed && out_any_liq_gt != nullptr && !(*out_any_liq_gt)) {
+                    if (qr_st > Real(1.0e-10) ||
+                        (any_qc_pos && (static_cast<Real>(col.qc(k)) + qr_st) > Real(1.0e-10))) {
+                        *out_any_liq_gt = true;
+                    }
+                }
+                if (qr_st != qr_new_r) {
+                    const SolverReal f_exact = flux_qr_in + mass_k * (static_cast<SolverReal>(qr_k) - static_cast<SolverReal>(qr_st)) / dt_sed_r;
+                    if (f_exact >= SolverReal(0.0)) {
+                        flux_qr = f_exact;
+                    } else {
+                        flux_qr = SolverReal(0.0);
+                        const Real dq_rem = static_cast<Real>((f_exact * dt_sed_r) / mass_k);
+                        if (col.qv(k) + dq_rem >= Real(0.0)) {
+                            col.qv(k) += dq_rem;
+                            if constexpr (Enable3Mom) {
+                                const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
+                                col.thp(k) -= (lv_r / (cp_r * pi_k)) * dq_rem;
+                            }
+                        }
+                    }
+                }
+            }
+            precip_rain_acc += dt_sed_r * flux_qr;
+        }
+    }
+}
+
+// Shared column-local implicit rain sedimentation sweep (zero-stack n_sed == 1 fast path;
+// n_sed > 1 dispatches to ECHO_NOINLINE helper or external SMEM buffer).
+template <bool Enable3Mom = false, bool EnableSmoke = false,
+          typename ColumnAccessor, typename SedBufAccessor>
+ECHO_INLINE void p3_sediment_rain_column(ColumnAccessor& col, SedBufAccessor& buf,
+                                         int k_top_rain, int& k_metric_loaded,
+                                         Real dt_r, SolverReal dt_s,
+                                         bool any_qc_pos,
+                                         bool* out_any_liq_gt = nullptr) {
+    constexpr Real q_tiny = Real(1.0e-12);
+    constexpr Real cp_r   = static_cast<Real>(phys::cp);
+    constexpr Real lv_r   = static_cast<Real>(phys::Lv);
+    if constexpr (!SedBufAccessor::use_external_buf && !SedBufAccessor::has_smoke_flux) {
+        (void)buf;
+    }
+    if constexpr (!SedBufAccessor::use_external_buf) {
+        (void)k_metric_loaded;
+    }
+
+    SolverReal precip_rain_acc = SolverReal(0.0);
+    Real cfl_r = Real(0.0);
+    Real dz_prev = Real(1.0);
+    for (int k = 0; k <= k_top_rain; ++k) {
+        const Real dz_k  = Kokkos::max(Real(1.0), col.dz_s(k));
+        const Real rho_k = Kokkos::max(Real(1.0e-5), col.rho_bar(k));
+        if constexpr (SedBufAccessor::use_external_buf) {
+            if (k < P3_SED_BUF && k > k_metric_loaded) {
+                buf.rho(k)  = rho_k;
+                buf.mass(k) = rho_k * dz_k;
+            }
+        }
+        const Real qr_k = static_cast<Real>(col.qr(k));
+        if (qr_k > q_tiny) {
+            const Real dz_cfl = (k > 0) ? Kokkos::min(dz_k, dz_prev) : dz_k;
+            Real d_r = Real(0.0), vtr_m = Real(0.0), vtr_n = Real(0.0);
+            compute_rain_fallspeed(qr_k, static_cast<Real>(col.nr(k)), rho_k, d_r, vtr_m, vtr_n);
+            cfl_r = Kokkos::max(cfl_r, vtr_m * dt_r / dz_cfl);
+        }
+        dz_prev = dz_k;
+    }
+    if constexpr (SedBufAccessor::use_external_buf) {
+        if (k_top_rain < P3_SED_BUF && k_top_rain > k_metric_loaded) k_metric_loaded = k_top_rain;
+    }
+
+    const int n_sed_r = Kokkos::max(1, Kokkos::min(16, static_cast<int>(Kokkos::ceil(cfl_r))));
+    const SolverReal dt_sed_r = dt_s / static_cast<SolverReal>(n_sed_r);
+    const Real inv_nsed_r = Real(1.0) / static_cast<Real>(n_sed_r);
+
+    if (n_sed_r == 1) {
+        // Zero-copy single-pass sweep (0 B stack traffic when CFL <= 1)
+        SolverReal flux_qr = SolverReal(0.0);
+        SolverReal flux_nr = SolverReal(0.0);
+        for (int k = k_top_rain; k >= 0; --k) {
+            const Real qr_k = static_cast<Real>(col.qr(k));
+            if (qr_k <= q_tiny && flux_qr <= SolverReal(0.0)) continue;
+            const Real nr_k = static_cast<Real>(col.nr(k));
+            Real rho_f = Real(0.0);
+            SolverReal mass_k = SolverReal(0.0);
+            if constexpr (SedBufAccessor::use_external_buf) {
+                rho_f = (k < P3_SED_BUF) ? buf.rho(k) : Kokkos::max(Real(1.0e-5), col.rho_bar(k));
+                mass_k = (k < P3_SED_BUF)
+                             ? static_cast<SolverReal>(buf.mass(k))
+                             : (static_cast<SolverReal>(rho_f) *
+                                static_cast<SolverReal>(Kokkos::max(Real(1.0), col.dz_s(k))));
+            } else {
+                const Real dz_k = Kokkos::max(Real(1.0), col.dz_s(k));
+                rho_f = Kokkos::max(Real(1.0e-5), col.rho_bar(k));
+                mass_k = (k < P3_SED_BUF)
+                             ? static_cast<SolverReal>(rho_f * dz_k)
+                             : (static_cast<SolverReal>(rho_f) * static_cast<SolverReal>(dz_k));
+            }
+            const SolverReal rho_k  = static_cast<SolverReal>(rho_f);
+            const SolverReal qr_est = static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr / mass_k;
+            const SolverReal nr_est = static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr / mass_k;
+            Real d_r = Real(0.0), vtr_m = Real(0.0), vtr_n = Real(0.0);
+            compute_rain_fallspeed(static_cast<Real>(qr_est), static_cast<Real>(nr_est),
+                                   rho_f, d_r, vtr_m, vtr_n);
+            const SolverReal flux_qr_in = flux_qr;
+            const SolverReal denom_qr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_m);
+            const SolverReal qr_new   = (mass_k * static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr) / denom_qr;
+            flux_qr = rho_k * static_cast<SolverReal>(vtr_m) * qr_new;
+            if constexpr (EnableSmoke) {
+                if constexpr (SedBufAccessor::has_smoke_flux) {
+                    if (k < P3_SED_BUF) buf.fr_flux(k) += static_cast<Real>(flux_qr);
+                }
+            }
+            const SolverReal denom_nr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_n);
+            const SolverReal nr_new   = (mass_k * static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr) / denom_nr;
+            flux_nr = rho_k * static_cast<SolverReal>(vtr_n) * nr_new;
+            const Real qr_new_r = static_cast<Real>(qr_new);
+            col.qr(k) = qr_new_r;
+            col.nr(k) = (qr_new > SolverReal(1.0e-12)) ? static_cast<Real>(nr_new) : Real(0.0);
+            const Real qr_st = static_cast<Real>(col.qr(k));
+            if (out_any_liq_gt != nullptr && !(*out_any_liq_gt)) {
+                if (qr_st > Real(1.0e-10) ||
+                    (any_qc_pos && (static_cast<Real>(col.qc(k)) + qr_st) > Real(1.0e-10))) {
+                    *out_any_liq_gt = true;
+                }
+            }
+            if (qr_st != qr_new_r) {
+                const SolverReal f_exact = flux_qr_in + mass_k * (static_cast<SolverReal>(qr_k) - static_cast<SolverReal>(qr_st)) / dt_sed_r;
+                if (f_exact >= SolverReal(0.0)) {
+                    flux_qr = f_exact;
+                } else {
+                    flux_qr = SolverReal(0.0);
+                    const Real dq_rem = static_cast<Real>((f_exact * dt_sed_r) / mass_k);
+                    if (col.qv(k) + dq_rem >= Real(0.0)) {
+                        col.qv(k) += dq_rem;
+                        if constexpr (Enable3Mom) {
+                            const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
+                            col.thp(k) -= (lv_r / (cp_r * pi_k)) * dq_rem;
+                        }
+                    }
+                }
+            }
+        }
+        precip_rain_acc = dt_sed_r * flux_qr;
+    } else if constexpr (SedBufAccessor::use_external_buf) {
+        if (k_top_rain < P3_SED_BUF) {
+            for (int k = 0; k <= k_top_rain; ++k) {
+                buf.s0(k) = static_cast<Real>(col.qr(k));
+                buf.s1(k) = static_cast<Real>(col.nr(k));
+            }
+            for (int sed = 0; sed < n_sed_r; ++sed) {
+                SolverReal flux_qr = SolverReal(0.0);
+                SolverReal flux_nr = SolverReal(0.0);
+                for (int k = k_top_rain; k >= 0; --k) {
+                    const Real qr_k = buf.s0(k);
+                    if (qr_k <= q_tiny && flux_qr <= SolverReal(0.0)) continue;
+                    const Real nr_k = buf.s1(k);
+                    const Real rho_f = buf.rho(k);
+                    const SolverReal rho_k  = static_cast<SolverReal>(rho_f);
+                    const SolverReal mass_k = static_cast<SolverReal>(buf.mass(k));
+                    const SolverReal qr_est = static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr / mass_k;
+                    const SolverReal nr_est = static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr / mass_k;
+                    Real d_r = Real(0.0), vtr_m = Real(0.0), vtr_n = Real(0.0);
+                    compute_rain_fallspeed(static_cast<Real>(qr_est), static_cast<Real>(nr_est),
+                                           rho_f, d_r, vtr_m, vtr_n);
+
+                    const SolverReal denom_qr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_m);
+                    const SolverReal qr_new   = (mass_k * static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr) / denom_qr;
+                    flux_qr = rho_k * static_cast<SolverReal>(vtr_m) * qr_new;
+
+                    const SolverReal denom_nr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_n);
+                    const SolverReal nr_new   = (mass_k * static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr) / denom_nr;
+                    flux_nr = rho_k * static_cast<SolverReal>(vtr_n) * nr_new;
+
+                    buf.s0(k) = static_cast<Real>(qr_new);
+                    buf.s1(k) = (qr_new > SolverReal(1.0e-12)) ? static_cast<Real>(nr_new) : Real(0.0);
+                }
+                precip_rain_acc += dt_sed_r * flux_qr;
+            }
+            for (int k = 0; k <= k_top_rain; ++k) {
+                col.qr(k) = buf.s0(k);
+                col.nr(k) = buf.s1(k);
+                const Real qr_st = static_cast<Real>(col.qr(k));
+                if (out_any_liq_gt != nullptr && !(*out_any_liq_gt)) {
+                    if (qr_st > Real(1.0e-10) ||
+                        (any_qc_pos && (static_cast<Real>(col.qc(k)) + qr_st) > Real(1.0e-10))) {
+                        *out_any_liq_gt = true;
+                    }
+                }
+                const Real dq_r = buf.s0(k) - qr_st;
+                if (dq_r != Real(0.0)) {
+                    if (col.qv(k) + dq_r >= Real(0.0)) {
+                        col.qv(k) += dq_r;
+                    } else {
+                        const SolverReal dm_r = static_cast<SolverReal>(buf.mass(k)) * static_cast<SolverReal>(dq_r);
+                        if (precip_rain_acc + dm_r >= SolverReal(0.0)) precip_rain_acc += dm_r;
+                    }
+                }
+            }
+        } else {
+            p3_sediment_rain_multisub_local<Enable3Mom, EnableSmoke>(
+                col, k_top_rain, n_sed_r, dt_sed_r, inv_nsed_r, precip_rain_acc, nullptr,
+                any_qc_pos, out_any_liq_gt);
+        }
+    } else {
+        Real* fr_ptr = nullptr;
+        if constexpr (EnableSmoke && SedBufAccessor::has_smoke_flux) {
+            fr_ptr = buf.fr_flux_ptr();
+        }
+        p3_sediment_rain_multisub_local<Enable3Mom, EnableSmoke>(
+            col, k_top_rain, n_sed_r, dt_sed_r, inv_nsed_r, precip_rain_acc, fr_ptr,
+            any_qc_pos, out_any_liq_gt);
+    }
+    if constexpr (!EnableSmoke) {
+        (void)inv_nsed_r;
+    }
+    col.add_precip_rain(static_cast<Real>(precip_rain_acc));
+}
+
 // W3.3B: Physical wildfire smoke wet scavenging (in-cloud nucleation + below-cloud rain/snow
 // collection washout proportional to precipitation rate) and surface dry deposition.
 // Preserves strict non-negativity (q_smoke >= 0) and exact column smoke mass balance
 // (air_new + wet_dep + dry_dep == air_old) in both FP32 and BFloat16 storage.
-template <bool Enable2Cat, typename ColumnAccessor, typename SedBufAccessor>
+template <bool Enable2Cat, bool HasPrecipFlux, typename ColumnAccessor, typename SedBufAccessor>
 ECHO_INLINE void p3_smoke_scav_and_dry_dep(ColumnAccessor& col, SedBufAccessor& buf,
                                            int nz, Real dt_r, Real f_land,
-                                           bool enable_ice, bool has_precip_flux) {
+                                           bool enable_ice,
+                                           bool* out_any_smoke_gt = nullptr) {
     constexpr Real q_tiny       = Real(1.0e-12);
     constexpr Real q_smoke_tiny = Real(1.0e-20);
+    if constexpr (!HasPrecipFlux) {
+        (void)buf;
+        (void)enable_ice;
+        (void)q_tiny;
+    }
     // Surface dry deposition velocity v_d [m s^-1]: 3.0 mm/s over vegetated land, 1.0 mm/s over water
     const Real v_dry = f_land * Real(0.003) + (Real(1.0) - f_land) * Real(0.001);
 
     SolverReal wet_dep_acc = SolverReal(0.0);
     SolverReal dry_dep_acc = SolverReal(0.0);
 
-    const int k_max = has_precip_flux ? (nz - 1) : 0;
-    for (int k = 0; k <= k_max; ++k) {
+    const int k_max = HasPrecipFlux ? (nz - 1) : 0;
+    for (int k = 0; k <= k_max && k < nz; ++k) {
         const Real qs_old = Kokkos::max(Real(0.0), col.get_q_smoke(k));
         if (qs_old <= q_smoke_tiny) continue;
 
         Real lam_wet = Real(0.0);
-        if (has_precip_flux) {
+        if constexpr (HasPrecipFlux) {
             Real f_r = Real(0.0);
             Real f_i = Real(0.0);
-            if (k < P3_SED_BUF) {
-                f_r = Kokkos::max(Real(0.0), buf.fr_flux(k));
-                f_i = Kokkos::max(Real(0.0), buf.fi_flux(k));
-            } else {
+            if constexpr (SedBufAccessor::has_smoke_flux) {
+                if (k < P3_SED_BUF) {
+                    f_r = Kokkos::max(Real(0.0), buf.fr_flux(k));
+                    f_i = Kokkos::max(Real(0.0), buf.fi_flux(k));
+                }
+            }
+            if (!SedBufAccessor::has_smoke_flux || k >= P3_SED_BUF) {
                 const Real rho_k = Kokkos::max(Real(1.0e-5), col.rho_bar(k));
                 const Real qr_k  = static_cast<Real>(col.qr(k));
                 if (qr_k > q_tiny) {
@@ -1540,11 +2020,19 @@ ECHO_INLINE void p3_smoke_scav_and_dry_dep(ColumnAccessor& col, SedBufAccessor& 
         const Real dz_k    = Kokkos::max(Real(1.0), col.dz_s(k));
         const Real lam_dry = (k == 0) ? (v_dry / dz_k) : Real(0.0);
         const Real lam_tot = lam_wet + lam_dry;
-        if (lam_tot <= Real(0.0)) continue;
+        if (lam_tot <= Real(0.0)) {
+            if (out_any_smoke_gt != nullptr && qs_old > Real(1.0e-10)) {
+                *out_any_smoke_gt = true;
+            }
+            continue;
+        }
 
         const Real qs_new = qs_old * p3_fast_exp(-lam_tot * dt_r);
         col.set_q_smoke(k, qs_new);
         const Real qs_stored  = Kokkos::max(Real(0.0), col.get_q_smoke(k));
+        if (out_any_smoke_gt != nullptr && qs_stored > Real(1.0e-10)) {
+            *out_any_smoke_gt = true;
+        }
         const Real dqs_actual = Kokkos::max(Real(0.0), qs_old - qs_stored);
         if (dqs_actual > Real(0.0)) {
             const SolverReal rho_k  = static_cast<SolverReal>(Kokkos::max(Real(1.0e-5), col.rho_bar(k)));
@@ -1558,8 +2046,90 @@ ECHO_INLINE void p3_smoke_scav_and_dry_dep(ColumnAccessor& col, SedBufAccessor& 
         }
     }
 
+    if constexpr (!HasPrecipFlux) {
+        if (out_any_smoke_gt != nullptr && !(*out_any_smoke_gt)) {
+            for (int k = 1; k < nz; ++k) {
+                if (col.get_q_smoke(k) > Real(1.0e-10)) {
+                    *out_any_smoke_gt = true;
+                    break;
+                }
+            }
+        }
+    }
+
     if (wet_dep_acc > SolverReal(0.0)) col.add_smoke_wet_dep(wet_dep_acc);
     if (dry_dep_acc > SolverReal(0.0)) col.add_smoke_dry_dep(dry_dep_acc);
+}
+
+// Shared Phase-2 sedimentation driver (rain + Cat-1 ice + Cat-2 ice + optional smoke washout).
+template <bool Enable2Cat, bool Enable3Mom, bool EnableSmoke,
+          typename ColumnAccessor, typename SedBufAccessor>
+ECHO_INLINE void p3_phase2_sedimentation(ColumnAccessor& col, SedBufAccessor& buf,
+                                         int nz, int k_top_rain, int k_top_ice, int k_top_ice2,
+                                         int& k_metric_loaded, Real dt_r, SolverReal dt_s,
+                                         Real f_land, bool enable_ice, bool any_qc_pos,
+                                         bool* out_any_liq_gt, bool* out_any_qi_gt,
+                                         bool* out_any_qi2_gt, bool* out_any_smoke_gt) {
+    if constexpr (!EnableSmoke) {
+        (void)nz;
+        (void)f_land;
+        (void)enable_ice;
+        (void)out_any_smoke_gt;
+    }
+    if constexpr (!Enable2Cat) {
+        (void)k_top_ice2;
+        (void)out_any_qi2_gt;
+    }
+
+    if constexpr (EnableSmoke && SedBufAccessor::has_smoke_flux) {
+        const int k_clr = (nz < P3_SED_BUF) ? nz : P3_SED_BUF;
+        for (int k = 0; k < k_clr; ++k) {
+            buf.fr_flux(k) = Real(0.0);
+            buf.fi_flux(k) = Real(0.0);
+        }
+    }
+
+    // 2A. Rain Sedimentation [0 .. k_top_rain]
+    if (k_top_rain >= 0) {
+        p3_sediment_rain_column<Enable3Mom, EnableSmoke>(
+            col, buf, k_top_rain, k_metric_loaded, dt_r, dt_s, any_qc_pos, out_any_liq_gt);
+    }
+
+    // 2B. Cat-1 Ice Sedimentation [0 .. k_top_ice]
+    if (k_top_ice >= 0) {
+        p3_sediment_ice_column<false, Enable3Mom, EnableSmoke>(
+            col, buf, k_top_ice, k_metric_loaded, dt_r, dt_s, out_any_qi_gt);
+    }
+
+    // 2C. Cat-2 Graupel/Hail Sedimentation [0 .. k_top_ice2]
+    if constexpr (Enable2Cat) {
+        if (k_top_ice2 >= 0) {
+            p3_sediment_ice_column<true, Enable3Mom, EnableSmoke>(
+                col, buf, k_top_ice2, k_metric_loaded, dt_r, dt_s, out_any_qi2_gt);
+        }
+    }
+
+    // 2D. W3.3B Wildfire Smoke Wet Scavenging & Surface Dry Deposition
+    if constexpr (EnableSmoke) {
+        p3_smoke_scav_and_dry_dep<Enable2Cat, true>(
+            col, buf, nz, dt_r, f_land, enable_ice, out_any_smoke_gt);
+    }
+}
+
+// P3-1: Non-inlined smoke Phase-2 wrapper keeping LocalP3SmokeFluxBuf (512 B) off clear/cloud stacks.
+template <bool Enable2Cat, bool Enable3Mom, typename ColumnAccessor>
+ECHO_NOINLINE void p3_phase2_sedimentation_smoke(ColumnAccessor& col,
+                                                 int nz, int k_top_rain, int k_top_ice, int k_top_ice2,
+                                                 Real dt_r, SolverReal dt_s,
+                                                 Real f_land, bool enable_ice, bool any_qc_pos,
+                                                 bool* out_any_liq_gt, bool* out_any_qi_gt,
+                                                 bool* out_any_qi2_gt, bool* out_any_smoke_gt) {
+    LocalP3SmokeFluxBuf sbuf;
+    int k_metric_unused = -1;
+    p3_phase2_sedimentation<Enable2Cat, Enable3Mom, true>(
+        col, sbuf, nz, k_top_rain, k_top_ice, k_top_ice2, k_metric_unused,
+        dt_r, dt_s, f_land, enable_ice, any_qc_pos,
+        out_any_liq_gt, out_any_qi_gt, out_any_qi2_gt, out_any_smoke_gt);
 }
 
 // Shared column-local P3 microphysics kernel (Morrison & Milbrandt 2015 + 2M Twomey cloud):
@@ -1588,7 +2158,8 @@ template <bool Enable2Cat = false, bool Enable3Mom = false, bool EnableSmoke = f
 ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                                      int nz, double dt, bool enable_ice,
                                      Real nc0, int n_substeps = 1,
-                                     bool smoke_ccn_feedback = false) {
+                                     bool smoke_ccn_feedback = false,
+                                     uint8_t* out_phase_bits = nullptr) {
     constexpr Real q_tiny = Real(1.0e-12);
     constexpr Real cp_r   = static_cast<Real>(phys::cp);
     constexpr Real lv_r   = static_cast<Real>(phys::Lv);
@@ -1612,19 +2183,20 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
     }
 
     // P3-C: Calm stratiform n_sub=1 fast path — keep full n_substeps (>=2) whenever convective
-    // updrafts/downdrafts (|w| >= 1 m/s) or heavy condensate (max(qc,qr,qi,qi2) >= 0.5 g/kg) are
-    // present; calm stratiform/cirrus columns run 1 Phase-1 pass while Phase-2 sedimentation
-    // still substeps independently via exact per-column Courant n_sed = ceil(cfl).
+    // updrafts/downdrafts (|w| >= 1 m/s), heavy cloud water (qc >= 0.5 g/kg), or active
+    // precipitation (qr + qi [+ qi2] > 0.1 g/kg) are present; calm stratiform/cirrus columns
+    // run 1 Phase-1 pass while Phase-2 sedimentation still substeps via exact per-column CFL.
     int nsub = (n_substeps > 1) ? n_substeps : 1;
     if (nsub > 1) {
         bool need_substep = false;
         for (int k = 0; k < nz; ++k) {
-            bool has_heavy_i2 = false;
+            const Real qr_k = static_cast<Real>(col.qr(k));
+            Real qi_tot_k = enable_ice ? static_cast<Real>(col.qi(k)) : Real(0.0);
             if constexpr (Enable2Cat) {
-                has_heavy_i2 = (enable_ice && col.get_qi2(k) >= Real(5.0e-4));
+                if (enable_ice) qi_tot_k += col.get_qi2(k);
             }
-            if (static_cast<Real>(col.qc(k)) >= Real(5.0e-4) || static_cast<Real>(col.qr(k)) >= Real(5.0e-4) ||
-                (enable_ice && static_cast<Real>(col.qi(k)) >= Real(5.0e-4)) || has_heavy_i2 ||
+            if (static_cast<Real>(col.qc(k)) >= Real(5.0e-4) ||
+                (qr_k + qi_tot_k) > Real(1.0e-4) ||
                 Kokkos::abs(col.w_half(k)) >= Real(1.0)) {
                 need_substep = true;
                 break;
@@ -1641,18 +2213,28 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
     // Sublinear Twomey CCN scaling anchored at default p3_nc0 = 1.0e8 kg^-1 (condensational
     // supersaturation depletion limits Nc growth when aerosol loading nc0 increases).
     const Real ccn_scale = fast_pow_pos(Kokkos::max(Real(0.05), nc0 / Real(1.0e8)), Real(0.25));
-    // Twomey CCN spectrum C [kg^-1 at 1% supersat]: continental/urban 4.0e8 vs clean lake/marine 1.0e8
-    const Real c_ccn = ccn_scale * (f_land * Real(4.0e8) + (Real(1.0) - f_land) * Real(1.0e8));
+    // Twomey CCN spectrum C [kg^-1 at 1% supersat]: continental/urban 2.2e8 vs clean lake/marine 1.0e8
+    // (realistic ~3.8-4.1x land-vs-ocean warm-rain autoconversion contrast for prompt coastal rain).
+    const Real c_ccn_base = f_land * Real(2.2e8) + (Real(1.0) - f_land) * Real(1.0e8);
+    const Real c_ccn = ccn_scale * c_ccn_base;
 
     int k_metric_loaded = -1;
+    bool pb_liq   = false;
+    bool pb_qi    = false;
+    bool pb_qi2   = false;
+    bool pb_smoke = false;
 
     int k_scan_max = nz - 1;
     for (int sub = 0; sub < nsub; ++sub) {
+        const bool record_pb = (out_phase_bits != nullptr) && (sub == nsub - 1);
         bool col_any_active = false;
         int  k_top_rain     = -1;
         int  k_top_ice      = -1;
         int  k_top_ice2     = -1;
         int  k_top_active   = -1;
+        bool any_liq_phase1 = false;
+        bool any_qc_gt      = false;
+        bool any_qc_pos     = false;
 
         // Phase 1: Local thermodynamic & microphysical conversions across active levels [0, k_scan_max]
         for (int k = 0; k <= k_scan_max; ++k) {
@@ -1719,7 +2301,7 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
 
             // Twomey (1959) updraft CCN activation (0.25 m/s subgrid turbulent activation floor +
             // condensational supersaturation depletion cap at 0.45% so marine stratiform stays ~55-70 cm^-3,
-            // continental stays ~215-260 cm^-3, and strong convective updrafts never over-suppress warm rain)
+            // continental stays ~125-175 cm^-3, and strong convective updrafts never over-suppress warm rain)
             Real w_up = Kokkos::max(Real(0.25), Real(0.5) * (col.w_half(k) + col.w_half(k + 1)));
             Real s_max_pct = Kokkos::min(Real(0.45), Real(0.36) * fast_pow_pos(w_up, Real(0.35)));
             Real c_ccn_eff = c_ccn;
@@ -1729,7 +2311,7 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                     if (q_smk > Real(0.0)) {
                         const Real nc_eff   = compute_smoke_ccn_eff(nc0, q_smk);
                         const Real ccn_sc_k = fast_pow_pos(Kokkos::max(Real(0.05), nc_eff / Real(1.0e8)), Real(0.25));
-                        c_ccn_eff = ccn_sc_k * (f_land * Real(4.0e8) + (Real(1.0) - f_land) * Real(1.0e8));
+                        c_ccn_eff = ccn_sc_k * c_ccn_base;
                     }
                 }
             }
@@ -2144,10 +2726,20 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
             col.nc(k)  = (qc_k > q_tiny) ? Kokkos::max(Real(0.0), nc_k) : Real(0.0);
             col.qr(k)  = qr_w;
             col.nr(k)  = (qr_k > q_tiny) ? Kokkos::max(Real(0.0), nr_k) : Real(0.0);
-            Real dq_liq_bf = (qc_w - static_cast<Real>(col.qc(k))) +
-                             (qr_w - static_cast<Real>(col.qr(k)));
+            const Real qc_st = static_cast<Real>(col.qc(k));
+            const Real qr_st = static_cast<Real>(col.qr(k));
+            Real dq_liq_bf = (qc_w - qc_st) + (qr_w - qr_st);
             Real dq_ice_bf = Real(0.0);
             if (qr_k > q_tiny) k_top_rain = k;
+            if (record_pb) {
+                if (qc_st > Real(0.0)) any_qc_pos = true;
+                if ((qc_st + qr_st) > Real(1.0e-10)) {
+                    any_liq_phase1 = true;
+                    if (qc_st > Real(1.0e-10) || qr_k <= q_tiny) {
+                        any_qc_gt = true;
+                    }
+                }
+            }
             if (enable_ice) {
                 col.qi(k)  = qi_k;
                 col.qir(k) = qir_k;
@@ -2185,9 +2777,14 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
         const bool col_has_ice  = (k_top_ice >= 0);
         const bool col_has_ice2 = (k_top_ice2 >= 0);
         if (!col_any_active && !col_has_rain && !col_has_ice && !col_has_ice2) {
+            pb_liq = false;
+            pb_qi  = false;
+            pb_qi2 = false;
             if constexpr (EnableSmoke) {
                 const Real dt_rem = dt_r * static_cast<Real>(nsub - sub);
-                p3_smoke_scav_and_dry_dep<Enable2Cat>(col, buf, nz, dt_rem, f_land, enable_ice, false);
+                p3_smoke_scav_and_dry_dep<Enable2Cat, false>(
+                    col, buf, nz, dt_rem, f_land, enable_ice,
+                    (out_phase_bits != nullptr) ? &pb_smoke : nullptr);
             }
             break;
         }
@@ -2200,252 +2797,75 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
 
         // Phase 2: Exactly Mass-Conserving Top-Down Implicit Sedimentation with
         //          Decoupled Split (n_sed_rain, n_sed_ice, n_sed_ice2) Courant Substepping &
-        //          Sequential Column-Local Buffer Reuse (0 B extra SMEM for Cat 2!)
+        //          P3-1 Zero-Stack n_sed == 1 Fast Path (n_sed > 1 in ECHO_NOINLINE helpers)
         if (!col_has_rain && !col_has_ice && !col_has_ice2) {
+            if (record_pb) {
+                pb_liq = any_liq_phase1;
+                pb_qi  = false;
+                pb_qi2 = false;
+            }
             if constexpr (EnableSmoke) {
-                p3_smoke_scav_and_dry_dep<Enable2Cat>(col, buf, nz, dt_r, f_land, enable_ice, false);
+                p3_smoke_scav_and_dry_dep<Enable2Cat, false>(
+                    col, buf, nz, dt_r, f_land, enable_ice,
+                    record_pb ? &pb_smoke : nullptr);
             }
             continue;
         }
 
-        if constexpr (EnableSmoke) {
-            const int k_clr = (nz < P3_SED_BUF) ? nz : P3_SED_BUF;
-            for (int k = 0; k < k_clr; ++k) {
-                buf.fr_flux(k) = Real(0.0);
-                buf.fi_flux(k) = Real(0.0);
-            }
+        if (record_pb) {
+            pb_liq   = col_has_rain ? any_qc_gt : any_liq_phase1;
+            pb_qi    = false;
+            pb_qi2   = false;
+            pb_smoke = false;
         }
+        bool* p_liq   = record_pb ? &pb_liq : nullptr;
+        bool* p_qi    = record_pb ? &pb_qi : nullptr;
+        bool* p_qi2   = record_pb ? &pb_qi2 : nullptr;
+        bool* p_smoke = record_pb ? &pb_smoke : nullptr;
 
-        // 2A. Rain Sedimentation [0 .. k_top_rain]
-        if (col_has_rain) {
-            SolverReal precip_rain_acc = SolverReal(0.0);
-            Real cfl_r = Real(0.0);
-            Real dz_prev = Real(1.0);
-            for (int k = 0; k <= k_top_rain; ++k) {
-                const Real dz_k = Kokkos::max(Real(1.0), col.dz_s(k));
-                const Real rho_k = Kokkos::max(Real(1.0e-5), col.rho_bar(k));
-                if (k < P3_SED_BUF && k > k_metric_loaded) {
-                    buf.rho(k)  = rho_k;
-                    buf.mass(k) = rho_k * dz_k;
-                }
-                const Real qr_k = static_cast<Real>(col.qr(k));
-                if (qr_k > q_tiny) {
-                    const Real dz_cfl = (k > 0) ? Kokkos::min(dz_k, dz_prev) : dz_k;
-                    Real d_r = Real(0.0), vtr_m = Real(0.0), vtr_n = Real(0.0);
-                    compute_rain_fallspeed(qr_k, static_cast<Real>(col.nr(k)), rho_k, d_r, vtr_m, vtr_n);
-                    cfl_r = Kokkos::max(cfl_r, vtr_m * dt_r / dz_cfl);
-                }
-                dz_prev = dz_k;
-            }
-            if (k_top_rain < P3_SED_BUF && k_top_rain > k_metric_loaded) k_metric_loaded = k_top_rain;
-
-            const int n_sed_r = Kokkos::max(1, Kokkos::min(16, static_cast<int>(Kokkos::ceil(cfl_r))));
-            const SolverReal dt_sed_r = dt_s / static_cast<SolverReal>(n_sed_r);
-            const Real inv_nsed_r = Real(1.0) / static_cast<Real>(n_sed_r);
-
-            if (n_sed_r == 1) {
-                // Zero-copy single-pass sweep (eliminates all local/SMEM buffer traffic when CFL <= 1)
-                SolverReal flux_qr = SolverReal(0.0);
-                SolverReal flux_nr = SolverReal(0.0);
-                for (int k = k_top_rain; k >= 0; --k) {
-                    const Real qr_k = static_cast<Real>(col.qr(k));
-                    if (qr_k <= q_tiny && flux_qr <= SolverReal(0.0)) continue;
-                    const Real nr_k = static_cast<Real>(col.nr(k));
-                    const Real rho_f = (k < P3_SED_BUF) ? buf.rho(k) : Kokkos::max(Real(1.0e-5), col.rho_bar(k));
-                    const SolverReal rho_k  = static_cast<SolverReal>(rho_f);
-                    const SolverReal mass_k = (k < P3_SED_BUF)
-                                                  ? static_cast<SolverReal>(buf.mass(k))
-                                                  : (rho_k * static_cast<SolverReal>(Kokkos::max(Real(1.0), col.dz_s(k))));
-                    const SolverReal qr_est = static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr / mass_k;
-                    const SolverReal nr_est = static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr / mass_k;
-                    Real d_r = Real(0.0), vtr_m = Real(0.0), vtr_n = Real(0.0);
-                    compute_rain_fallspeed(static_cast<Real>(qr_est), static_cast<Real>(nr_est),
-                                           rho_f, d_r, vtr_m, vtr_n);
-                    const SolverReal flux_qr_in = flux_qr;
-                    const SolverReal denom_qr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_m);
-                    const SolverReal qr_new   = (mass_k * static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr) / denom_qr;
-                    flux_qr = rho_k * static_cast<SolverReal>(vtr_m) * qr_new;
-                    if constexpr (EnableSmoke) {
-                        if (k < P3_SED_BUF) buf.fr_flux(k) += static_cast<Real>(flux_qr);
-                    }
-                    const SolverReal denom_nr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_n);
-                    const SolverReal nr_new   = (mass_k * static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr) / denom_nr;
-                    flux_nr = rho_k * static_cast<SolverReal>(vtr_n) * nr_new;
-                    const Real qr_new_r = static_cast<Real>(qr_new);
-                    col.qr(k) = qr_new_r;
-                    col.nr(k) = (qr_new > SolverReal(1.0e-12)) ? static_cast<Real>(nr_new) : Real(0.0);
-                    const Real qr_st = static_cast<Real>(col.qr(k));
-                    if (qr_st != qr_new_r) {
-                        const SolverReal f_exact = flux_qr_in + mass_k * (static_cast<SolverReal>(qr_k) - static_cast<SolverReal>(qr_st)) / dt_sed_r;
-                        if (f_exact >= SolverReal(0.0)) {
-                            flux_qr = f_exact;
-                        } else {
-                            flux_qr = SolverReal(0.0);
-                            const Real dq_rem = static_cast<Real>((f_exact * dt_sed_r) / mass_k);
-                            if (col.qv(k) + dq_rem >= Real(0.0)) {
-                                col.qv(k) += dq_rem;
-                                if constexpr (Enable3Mom) {
-                                    const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
-                                    col.thp(k) -= (lv_r / (cp_r * pi_k)) * dq_rem;
-                                }
-                            }
-                        }
-                    }
-                }
-                precip_rain_acc = dt_sed_r * flux_qr;
-            } else if (k_top_rain < P3_SED_BUF) {
-                for (int k = 0; k <= k_top_rain; ++k) {
-                    buf.s0(k) = static_cast<Real>(col.qr(k));
-                    buf.s1(k) = static_cast<Real>(col.nr(k));
-                }
-                for (int sed = 0; sed < n_sed_r; ++sed) {
-                    SolverReal flux_qr = SolverReal(0.0);
-                    SolverReal flux_nr = SolverReal(0.0);
-                    for (int k = k_top_rain; k >= 0; --k) {
-                        const Real qr_k = buf.s0(k);
-                        if (qr_k <= q_tiny && flux_qr <= SolverReal(0.0)) continue;
-                        const Real nr_k = buf.s1(k);
-                        const Real rho_f = buf.rho(k);
-                        const SolverReal rho_k  = static_cast<SolverReal>(rho_f);
-                        const SolverReal mass_k = static_cast<SolverReal>(buf.mass(k));
-                        const SolverReal qr_est = static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr / mass_k;
-                        const SolverReal nr_est = static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr / mass_k;
-                        Real d_r = Real(0.0), vtr_m = Real(0.0), vtr_n = Real(0.0);
-                        compute_rain_fallspeed(static_cast<Real>(qr_est), static_cast<Real>(nr_est),
-                                               rho_f, d_r, vtr_m, vtr_n);
-
-                        const SolverReal denom_qr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_m);
-                        const SolverReal qr_new   = (mass_k * static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr) / denom_qr;
-                        flux_qr = rho_k * static_cast<SolverReal>(vtr_m) * qr_new;
-                        if constexpr (EnableSmoke) {
-                            buf.fr_flux(k) += static_cast<Real>(flux_qr) * inv_nsed_r;
-                        }
-
-                        const SolverReal denom_nr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_n);
-                        const SolverReal nr_new   = (mass_k * static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr) / denom_nr;
-                        flux_nr = rho_k * static_cast<SolverReal>(vtr_n) * nr_new;
-
-                        buf.s0(k) = static_cast<Real>(qr_new);
-                        buf.s1(k) = (qr_new > SolverReal(1.0e-12)) ? static_cast<Real>(nr_new) : Real(0.0);
-                    }
-                    precip_rain_acc += dt_sed_r * flux_qr;
-                }
-                for (int k = 0; k <= k_top_rain; ++k) {
-                    col.qr(k) = buf.s0(k);
-                    col.nr(k) = buf.s1(k);
-                    const Real dq_r = buf.s0(k) - static_cast<Real>(col.qr(k));
-                    if (dq_r != Real(0.0)) {
-                        if (col.qv(k) + dq_r >= Real(0.0)) {
-                            col.qv(k) += dq_r;
-                            if constexpr (Enable3Mom) {
-                                const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
-                                col.thp(k) -= (lv_r / (cp_r * pi_k)) * dq_r;
-                            }
-                        } else {
-                            const SolverReal dm_r = static_cast<SolverReal>(buf.mass(k)) * static_cast<SolverReal>(dq_r);
-                            if (precip_rain_acc + dm_r >= SolverReal(0.0)) precip_rain_acc += dm_r;
-                        }
-                    }
-                }
-            } else {
-                // Arbitrary-nz (> 64) multi-substep direct fallback
-                for (int sed = 0; sed < n_sed_r; ++sed) {
-                    SolverReal flux_qr = SolverReal(0.0);
-                    SolverReal flux_nr = SolverReal(0.0);
-                    for (int k = k_top_rain; k >= 0; --k) {
-                        const Real qr_k = static_cast<Real>(col.qr(k));
-                        if (qr_k <= q_tiny && flux_qr <= SolverReal(0.0)) continue;
-                        const Real nr_k = static_cast<Real>(col.nr(k));
-                        const SolverReal rho_k  = Kokkos::max(SolverReal(1.0e-5), static_cast<SolverReal>(col.rho_bar(k)));
-                        const SolverReal mass_k = rho_k * Kokkos::max(SolverReal(1.0), static_cast<SolverReal>(col.dz_s(k)));
-                        const SolverReal qr_est = static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr / mass_k;
-                        const SolverReal nr_est = static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr / mass_k;
-                        Real d_r = Real(0.0), vtr_m = Real(0.0), vtr_n = Real(0.0);
-                        compute_rain_fallspeed(static_cast<Real>(qr_est), static_cast<Real>(nr_est),
-                                               static_cast<Real>(rho_k), d_r, vtr_m, vtr_n);
-                        const SolverReal flux_qr_in = flux_qr;
-                        const SolverReal denom_qr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_m);
-                        const SolverReal qr_new   = (mass_k * static_cast<SolverReal>(qr_k) + dt_sed_r * flux_qr) / denom_qr;
-                        flux_qr = rho_k * static_cast<SolverReal>(vtr_m) * qr_new;
-                        if constexpr (EnableSmoke) {
-                            if (k < P3_SED_BUF) buf.fr_flux(k) += static_cast<Real>(flux_qr) * inv_nsed_r;
-                        }
-                        const SolverReal denom_nr = mass_k + dt_sed_r * rho_k * static_cast<SolverReal>(vtr_n);
-                        const SolverReal nr_new   = (mass_k * static_cast<SolverReal>(nr_k) + dt_sed_r * flux_nr) / denom_nr;
-                        flux_nr = rho_k * static_cast<SolverReal>(vtr_n) * nr_new;
-                        const Real qr_new_r = static_cast<Real>(qr_new);
-                        col.qr(k) = qr_new_r;
-                        col.nr(k) = (qr_new > SolverReal(1.0e-12)) ? static_cast<Real>(nr_new) : Real(0.0);
-                        const Real qr_st = static_cast<Real>(col.qr(k));
-                        if (qr_st != qr_new_r) {
-                            const SolverReal f_exact = flux_qr_in + mass_k * (static_cast<SolverReal>(qr_k) - static_cast<SolverReal>(qr_st)) / dt_sed_r;
-                            if (f_exact >= SolverReal(0.0)) {
-                                flux_qr = f_exact;
-                            } else {
-                                flux_qr = SolverReal(0.0);
-                                const Real dq_rem = static_cast<Real>((f_exact * dt_sed_r) / mass_k);
-                                if (col.qv(k) + dq_rem >= Real(0.0)) {
-                                    col.qv(k) += dq_rem;
-                                    if constexpr (Enable3Mom) {
-                                        const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
-                                        col.thp(k) -= (lv_r / (cp_r * pi_k)) * dq_rem;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    precip_rain_acc += dt_sed_r * flux_qr;
-                }
-            }
-            if constexpr (!EnableSmoke) {
-                (void)inv_nsed_r;
-            }
-            col.add_precip_rain(static_cast<Real>(precip_rain_acc));
+        if constexpr (EnableSmoke && !SedBufAccessor::use_external_buf && !SedBufAccessor::has_smoke_flux) {
+            p3_phase2_sedimentation_smoke<Enable2Cat, Enable3Mom>(
+                col, nz, k_top_rain, k_top_ice, k_top_ice2,
+                dt_r, dt_s, f_land, enable_ice, any_qc_pos,
+                p_liq, p_qi, p_qi2, p_smoke);
+        } else {
+            p3_phase2_sedimentation<Enable2Cat, Enable3Mom, EnableSmoke>(
+                col, buf, nz, k_top_rain, k_top_ice, k_top_ice2, k_metric_loaded,
+                dt_r, dt_s, f_land, enable_ice, any_qc_pos,
+                p_liq, p_qi, p_qi2, p_smoke);
         }
+    }
 
-        // 2B. Cat-1 Ice Sedimentation [0 .. k_top_ice]
-        if (col_has_ice) {
-            p3_sediment_ice_column<false, Enable3Mom, EnableSmoke>(
-                col, buf, k_top_ice, k_metric_loaded, dt_r, dt_s);
-        }
-
-        // 2C. Cat-2 Graupel/Hail Sedimentation [0 .. k_top_ice2] (reuses buf.s0..s3 -> 0 B extra SMEM!)
+    if (out_phase_bits != nullptr) {
+        uint8_t pb = 0u;
+        if (pb_liq) pb |= static_cast<uint8_t>(1u);
+        if (pb_qi)  pb |= static_cast<uint8_t>(2u);
         if constexpr (Enable2Cat) {
-            if (col_has_ice2) {
-                p3_sediment_ice_column<true, Enable3Mom, EnableSmoke>(
-                    col, buf, k_top_ice2, k_metric_loaded, dt_r, dt_s);
-            }
+            if (pb_qi2) pb |= static_cast<uint8_t>(4u);
+        } else {
+            (void)pb_qi2;
         }
-
-        // 2D. W3.3B Wildfire Smoke Wet Scavenging & Surface Dry Deposition
         if constexpr (EnableSmoke) {
-            p3_smoke_scav_and_dry_dep<Enable2Cat>(col, buf, nz, dt_r, f_land, enable_ice, true);
+            if (pb_smoke) pb |= static_cast<uint8_t>(8u);
+        } else {
+            (void)pb_smoke;
         }
+        *out_phase_bits = pb;
     }
 }
 
-// Backward-compatible default entry point (lean per-mode stack buffer + zero-copy n_sed == 1 fast path)
+// Backward-compatible default entry point (P3-1 zero-stack n_sed == 1 hot path; n_sed > 1
+// buffers live strictly inside ECHO_NOINLINE device helpers).
+// Optional out_phase_bits records post-P3 active phases in registers:
+//   bit 1u: qc + qr > 1e-10,  bit 2u: qi > 1e-10,  bit 4u: qi2 > 1e-10,  bit 8u: q_smoke > 1e-10.
 template <bool Enable2Cat = false, bool Enable3Mom = false, bool EnableSmoke = false, typename ColumnAccessor>
 ECHO_INLINE void step_p3_column(ColumnAccessor& col, int nz, double dt,
                                 bool enable_ice, Real nc0, int n_substeps = 1,
-                                bool smoke_ccn_feedback = false) {
-    if constexpr (Enable3Mom && EnableSmoke) {
-        LocalP3SedBufExt buf;
-        step_p3_column_impl<Enable2Cat, true, true>(
-            col, buf, nz, dt, enable_ice, nc0, n_substeps, smoke_ccn_feedback);
-    } else if constexpr (Enable3Mom) {
-        LocalP3SedBuf3M buf;
-        step_p3_column_impl<Enable2Cat, true, false>(
-            col, buf, nz, dt, enable_ice, nc0, n_substeps, false);
-    } else if constexpr (EnableSmoke) {
-        LocalP3SedBufSmoke buf;
-        step_p3_column_impl<Enable2Cat, false, true>(
-            col, buf, nz, dt, enable_ice, nc0, n_substeps, smoke_ccn_feedback);
-    } else {
-        LocalP3SedBuf buf;
-        step_p3_column_impl<Enable2Cat, false, false>(
-            col, buf, nz, dt, enable_ice, nc0, n_substeps, false);
-    }
+                                bool smoke_ccn_feedback = false,
+                                uint8_t* out_phase_bits = nullptr) {
+    NoLocalSedBuf buf;
+    step_p3_column_impl<Enable2Cat, Enable3Mom, EnableSmoke>(
+        col, buf, nz, dt, enable_ice, nc0, n_substeps, smoke_ccn_feedback, out_phase_bits);
 }
 
 // TeamPolicy / GPU shared-memory entry point (0 B thread-local spill; caller provides
@@ -2453,9 +2873,11 @@ ECHO_INLINE void step_p3_column(ColumnAccessor& col, int nz, double dt,
 template <bool Enable2Cat = false, typename ColumnAccessor>
 ECHO_INLINE void step_p3_column_smem(ColumnAccessor& col, Real* smem_base, int tid, int stride,
                                      int nz, double dt, bool enable_ice,
-                                     Real nc0, int n_substeps = 1) {
+                                     Real nc0, int n_substeps = 1,
+                                     uint8_t* out_phase_bits = nullptr) {
     SmemP3SedBuf buf{smem_base, tid, stride};
-    step_p3_column_impl<Enable2Cat, false, false>(col, buf, nz, dt, enable_ice, nc0, n_substeps, false);
+    step_p3_column_impl<Enable2Cat, false, false>(
+        col, buf, nz, dt, enable_ice, nc0, n_substeps, false, out_phase_bits);
 }
 
 }  // namespace echo::microphysics

@@ -256,11 +256,11 @@ int main(int argc, char* argv[]) {
         const bool cape_ok = (m2.init_cape > 1200.0);
         const bool w_ok    = (m2.peak_w > 12.0 && m2.peak_w < 75.0 && std::isfinite(m2.peak_w) &&
                               m3.peak_w > 12.0 && m3.peak_w < 75.0 && std::isfinite(m3.peak_w));
-        const bool dbz_ok  = (m2.peak_dbz > 40.0 && m3.peak_dbz_3m > 40.0 && std::isfinite(m3.peak_dbz_3m));
+        const bool dbz_ok  = (m2.peak_dbz > 40.0 && m3.peak_dbz_3m > 55.0 && std::isfinite(m3.peak_dbz_3m));
         const bool uh_ok   = (m2.peak_uh > 20.0 && m3.peak_uh > 20.0);
         const bool ice_ok  = (m2.peak_qi > 1.0e-3 && m3.peak_qi > 1.0e-3);
         const bool m3_ok   = (m3.max_mu_hail > m3.min_mu_hail + 0.5 &&
-                              m3.peak_hail_3m_mm > 5.0 && m3.peak_hail_3m_mm <= 120.0 &&
+                              m3.peak_hail_3m_mm >= 18.0 && m3.peak_hail_3m_mm <= 120.0 &&
                               std::isfinite(m3.peak_hail_3m_mm));
 
         if (cape_ok && w_ok && dbz_ok && uh_ok && ice_ok && m3_ok) {

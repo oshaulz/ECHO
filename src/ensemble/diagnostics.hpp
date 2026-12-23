@@ -237,6 +237,10 @@ void compute_swath_only_diagnostics(const Grid& grid, const ReferenceState& ref,
 void update_hazard_swaths(const Grid& grid, const ReferenceState& ref,
                           const State& state, EnsembleDiagnostics& out);
 
+// Reset all swept-maximum severe-weather hazard swaths (e.g. for hourly or post-boost swath
+// windows) without altering cumulative winter precipitation totals (fzra_accum_mm, snow_accum_cm).
+void reset_hazard_swaths(EnsembleDiagnostics& diag);
+
 // Compute ensemble mean, spread (std dev), and probability of exceeding threshold directly on GPU
 void compute_ensemble_stats(const GridConfig& cfg, const View3D<Real>& field3d, Real threshold,
                             View2D<Real>& mean2d, View2D<Real>& spread2d, View2D<Real>& prob2d);

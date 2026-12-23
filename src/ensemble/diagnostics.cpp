@@ -970,6 +970,17 @@ void update_hazard_swaths(const Grid& grid, const ReferenceState& ref,
         });
 }
 
+void reset_hazard_swaths(EnsembleDiagnostics& diag) {
+    if (diag.swath_uh_2_5.size() > 0)    Kokkos::deep_copy(diag.swath_uh_2_5, Real(0.0));
+    if (diag.swath_uh_0_3.size() > 0)    Kokkos::deep_copy(diag.swath_uh_0_3, Real(0.0));
+    if (diag.swath_w_up.size() > 0)      Kokkos::deep_copy(diag.swath_w_up, Real(0.0));
+    if (diag.swath_w_dn.size() > 0)      Kokkos::deep_copy(diag.swath_w_dn, Real(0.0));
+    if (diag.swath_gust_10m.size() > 0)  Kokkos::deep_copy(diag.swath_gust_10m, Real(0.0));
+    if (diag.swath_dbz.size() > 0)       Kokkos::deep_copy(diag.swath_dbz, Real(-30.0));
+    if (diag.swath_hail_mm.size() > 0)   Kokkos::deep_copy(diag.swath_hail_mm, Real(0.0));
+    if (diag.swath_lightning.size() > 0) Kokkos::deep_copy(diag.swath_lightning, Real(0.0));
+}
+
 void compute_ensemble_stats(const GridConfig& cfg, const View3D<Real>& field3d, Real threshold,
                             View2D<Real>& mean2d, View2D<Real>& spread2d, View2D<Real>& prob2d) {
     const int ne = cfg.n_ens;
