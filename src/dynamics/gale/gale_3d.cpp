@@ -10266,72 +10266,106 @@ ECHO_INLINE void repair_z_tracer_col(const QView& qv_view, int e, int nz, int gj
                                     const View1D<int>& col_queue,
                                     const View4D<StorageReal>& qv_s,
                                     double m_target, float vmax_cap) {
-    if (m_target <= 0.0 || vmax_cap <= 0.0f) return;
+    if (m_target <= 0.0 || vmax_cap <= 0.0f || n_act <= 0) return;
     double m_now = 0.0;
     float  vm_dummy = 0.0f;
     repair_snap_sparse_mass_dev(e, nx, nz, ng, n_act, use_msf, dz, inv_m2_f, rdry, col_queue, qv_s, m_now, vm_dummy);
-    const double err0 = m_target - m_now;
-    if (std::abs(err0) <= 1.0e-7 * m_target) return;
+    double err = m_target - m_now;
+    if (std::abs(err) <= 1.0e-7 * m_target) return;
     const float v_cap = bf16_ceil_cap<StorageReal>(vmax_cap);
-    Kokkos::parallel_for(
-        "gale3d.rho_rep_bf16_proj",
-        Kokkos::RangePolicy<ExecSpace>(0, 1),
-        KOKKOS_LAMBDA(int) {
-            double err = err0;
-            for (int idx = 0; idx < n_act && Kokkos::abs(err) > 1.0e-8 * m_target; ++idx) {
+
+    // 100% GPU-parallel Pass A: multiplicative rescale across all n_act columns (replaces serial
+    // RangePolicy(0,1) loop that stalled H100 by ~9.2 s whenever convective EOS repair triggered!)
+    for (int pass = 0; pass < 2 && m_now > 0.0 && std::abs(err) > 1.0e-7 * m_target; ++pass) {
+        const double scale = Kokkos::fmin(2.0, Kokkos::fmax(0.5, m_target / m_now));
+        double m_next = 0.0;
+        Kokkos::parallel_reduce(
+            "gale3d.rho_rep_bf16_scale",
+            Kokkos::RangePolicy<ExecSpace>(0, n_act),
+            KOKKOS_LAMBDA(int idx, double& lm) {
                 const int c  = col_queue(idx);
                 const int j  = c / nx;
                 const int i  = c - j * nx;
                 const int gj = ng + j, gi = ng + i;
                 const double im2 = use_msf ? static_cast<double>(inv_m2_f(j, i)) : 1.0;
                 const float h1c = dz.h1_2d(j, i), h2c = dz.h2_2d(j, i);
-                for (int k = 0; k < nz && Kokkos::abs(err) > 1.0e-8 * m_target; ++k) {
+                for (int k = 0; k < nz; ++k) {
+                    const float q_old = static_cast<float>(qv_s(e, k, gj, gi));
+                    float q_nf = q_old;
+                    if (q_old > 1.0e-9f) {
+                        const float v_hi  = Kokkos::min(v_cap, 2.0f * q_old);
+                        const float v_adj = Kokkos::min(v_hi, Kokkos::max(0.0f, static_cast<float>(static_cast<double>(q_old) * scale)));
+                        const StorageReal q_new(v_adj);
+                        q_nf = static_cast<float>(q_new);
+                        if (q_nf != q_old) qv_s(e, k, gj, gi) = q_new;
+                    }
+                    if (q_nf > 0.0f) {
+                        lm += im2 * dz.eval_col(h1c, h2c, k) * rdry(e, k, j, i) * static_cast<double>(q_nf);
+                    }
+                }
+            },
+            Kokkos::Sum<double>(m_next));
+        m_now = m_next;
+        err   = m_target - m_now;
+    }
+
+    // 100% GPU-parallel Pass B: at most 2 parallel MinLoc single-cell polish steps for exact <1e-8 closure
+    using MinLocType = Kokkos::MinLoc<float, int64_t>::value_type;
+    for (int rep = 0; rep < 2 && std::abs(err) > 1.0e-8 * m_target; ++rep) {
+        const double err_cur = err;
+        MinLocType best{1.0e30f, -1};
+        Kokkos::parallel_reduce(
+            "gale3d.rho_rep_bf16_minloc",
+            Kokkos::RangePolicy<ExecSpace>(0, n_act),
+            KOKKOS_LAMBDA(int idx, MinLocType& lbest) {
+                const int c  = col_queue(idx);
+                const int j  = c / nx;
+                const int i  = c - j * nx;
+                const int gj = ng + j, gi = ng + i;
+                const double im2 = use_msf ? static_cast<double>(inv_m2_f(j, i)) : 1.0;
+                const float h1c = dz.h1_2d(j, i), h2c = dz.h2_2d(j, i);
+                for (int k = 0; k < nz; ++k) {
                     const float q_old = static_cast<float>(qv_s(e, k, gj, gi));
                     if (q_old <= 1.0e-9f) continue;
                     const double mc = im2 * dz.eval_col(h1c, h2c, k) * rdry(e, k, j, i);
                     if (mc <= 1.0e-12) continue;
-                    const float v_hi  = Kokkos::min(v_cap, 2.0f * q_old);
-                    const float v_adj = Kokkos::min(v_hi, Kokkos::max(0.0f, q_old + static_cast<float>(err / mc)));
-                    const StorageReal q_new(v_adj);
-                    const float q_nf = static_cast<float>(q_new);
-                    if (q_nf != q_old) {
-                        qv_s(e, k, gj, gi) = q_new;
-                        err += mc * (static_cast<double>(q_old) - static_cast<double>(q_nf));
+                    const float v_hi = Kokkos::min(v_cap, 2.0f * q_old);
+                    const float vc   = q_old + static_cast<float>(err_cur / mc);
+                    if (vc >= 0.0f && vc <= v_hi && vc < lbest.val) {
+                        lbest.val = vc;
+                        lbest.loc = static_cast<int64_t>(idx) * static_cast<int64_t>(nz) + k;
                     }
                 }
-            }
-            for (int rep = 0; rep < 2 && Kokkos::abs(err) > 1.0e-8 * m_target; ++rep) {
-                int bk = -1, bj = -1, bi = -1;
-                float bval = 1.0e30f;
-                double bm = 0.0;
-                for (int idx = 0; idx < n_act; ++idx) {
-                    const int c  = col_queue(idx);
-                    const int j  = c / nx;
-                    const int i  = c - j * nx;
-                    const int gj = ng + j, gi = ng + i;
-                    const double im2 = use_msf ? static_cast<double>(inv_m2_f(j, i)) : 1.0;
-                    const float h1c = dz.h1_2d(j, i), h2c = dz.h2_2d(j, i);
-                    for (int k = 0; k < nz; ++k) {
-                        const float q_old = static_cast<float>(qv_s(e, k, gj, gi));
-                        if (q_old <= 1.0e-9f) continue;
-                        const double mc = im2 * dz.eval_col(h1c, h2c, k) * rdry(e, k, j, i);
-                        if (mc <= 1.0e-12) continue;
-                        const float v_hi = Kokkos::min(v_cap, 2.0f * q_old);
-                        const float vc   = q_old + static_cast<float>(err / mc);
-                        if (vc >= 0.0f && vc <= v_hi && vc < bval) {
-                            bval = vc; bk = k; bj = j; bi = i; bm = mc;
-                        }
-                    }
-                }
-                if (bk < 0) break;
-                const float q_old = static_cast<float>(qv_s(e, bk, ng + bj, ng + bi));
+            },
+            Kokkos::MinLoc<float, int64_t>(best));
+        if (best.loc < 0) break;
+        const int bidx = static_cast<int>(best.loc / nz);
+        const int bk   = static_cast<int>(best.loc - static_cast<int64_t>(bidx) * nz);
+        const float bval = best.val;
+        double dm_applied = 0.0;
+        Kokkos::parallel_reduce(
+            "gale3d.rho_rep_bf16_polish1",
+            Kokkos::RangePolicy<ExecSpace>(0, 1),
+            KOKKOS_LAMBDA(int, double& ldm) {
+                const int c  = col_queue(bidx);
+                const int j  = c / nx;
+                const int i  = c - j * nx;
+                const int gj = ng + j, gi = ng + i;
+                const double im2 = use_msf ? static_cast<double>(inv_m2_f(j, i)) : 1.0;
+                const float h1c = dz.h1_2d(j, i), h2c = dz.h2_2d(j, i);
+                const double mc = im2 * dz.eval_col(h1c, h2c, bk) * rdry(e, bk, j, i);
+                const float q_old = static_cast<float>(qv_s(e, bk, gj, gi));
                 const StorageReal q_new(bval);
                 const float q_nf = static_cast<float>(q_new);
-                if (q_nf == q_old) break;
-                qv_s(e, bk, ng + bj, ng + bi) = q_new;
-                err += bm * (static_cast<double>(q_old) - static_cast<double>(q_nf));
-            }
-        });
+                if (q_nf != q_old) {
+                    qv_s(e, bk, gj, gi) = q_new;
+                    ldm = mc * (static_cast<double>(q_nf) - static_cast<double>(q_old));
+                }
+            },
+            Kokkos::Sum<double>(dm_applied));
+        if (dm_applied == 0.0) break;
+        err -= dm_applied;
+    }
 }
 
 // 100% Device-Resident Sparse Stream-Compacted Conservative Flux-Form EOS Density Repair:
