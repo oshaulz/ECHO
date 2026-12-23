@@ -470,12 +470,12 @@ struct LatentHeatingIAUConfig {
     double z_agl_top0_m  = 11000.0; // Start of upper-troposphere taper [m AGL]
     double z_agl_top1_m  = 14000.0; // Zero upper-troposphere cutoff [m AGL]
     double min_temp_k    = 210.0;   // Tropopause cold guard [K]
-    double w_up_start    = 2.0;     // Start of updraft self-shutdown [m/s]
-    double w_up_zero     = 4.0;     // Full updraft handoff to ECHO/P3 [m/s]
+    double w_up_start    = 1.5;     // Start of updraft self-shutdown [m/s]
+    double w_up_zero     = 3.0;     // Full updraft handoff to ECHO/P3 [m/s]
     double w_dn_zero     = -2.0;    // Full cold-pool downdraft cutoff [m/s]
     double w_dn_start    = -1.0;    // Start of downdraft taper [m/s]
-    double max_cum_dth_k = 1.2;     // Baroclinic-safe cumulative leg warming cap [K]
-    double cum_taper_k   = 0.4;     // Smooth taper width below max_cum_dth_k [K]
+    double max_cum_dth_k = 0.95;    // Baroclinic-safe cumulative leg warming cap [K]
+    double cum_taper_k   = 0.35;    // Smooth taper width below max_cum_dth_k [K]
     double max_rh_cap    = 0.96;    // Companion RH-preserving qv cap (<= 0.96 * qsat_new)
     double tukey_frac    = 0.15;    // 15% cosine ramp-in / 15% cosine ramp-out
     // Phase 2: Guarded Sub-Cloud Evaporative Cold-Pool Nudging (pre-cycling --lh-iau-radar ONLY)
@@ -696,5 +696,23 @@ bool save_restart_netcdf(const std::string& path, const Grid& grid, const State&
 bool load_restart_netcdf(const std::string& path, const Grid& grid, State& state,
                          const ReferenceState* ref = nullptr,
                          bool* loaded_sfc_diag = nullptr);
+
+// Ordered causal leg configuration for the in-process Pre-Forecast Boost Period (--boost-manifest).
+struct BoostLegConfig {
+    double      duration_min      = 0.0;   // Leg integration length [min]
+    std::string obs_csv;                   // Optional leg observations CSV (time_s in [0, duration_min*60] for FGAT)
+    std::string mrms_goes;                 // Optional leg-end Pass-A MRMS+GOES NetCDF-4
+    std::string fused_radar;               // Optional leg-end Pass-B GriddedDA multi-radar NetCDF-4
+    std::string lh_iau_radar;              // Optional start-of-leg LH-IAU radar NetCDF-4
+    std::string lh_iau_radar_end;          // Optional end-of-leg LH-IAU radar NetCDF-4
+    double      lh_iau_minutes    = -1.0;  // LH-IAU duration [min] (<0 => min(duration_min, 15))
+    bool        use_fgat          = true;  // Evaluate H(x(t_obs)) along trajectory before leg-end 3D-Var
+};
+
+// Parse JSON boost manifest: {"legs": [{duration_min, obs_csv, mrms_goes, fused_radar, lh_iau_radar, lh_iau_radar_end, lh_iau_minutes, use_fgat}]}
+bool load_boost_manifest(const std::string& path, std::vector<BoostLegConfig>& legs_out);
+
+// Advance CaseMetadata solar clock and ISO-8601 valid_time_utc by delta_s seconds (used at boost -> forecast handoff).
+void advance_case_metadata_time(CaseMetadata& meta, double delta_s);
 
 }  // namespace echo::io
