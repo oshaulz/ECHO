@@ -1,0 +1,1254 @@
+#include "io/dual_res_envar.hpp"
+
+#include <Kokkos_Core.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <random>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+#include <netcdf.h>
+#endif
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check_cond(bool ok, const std::string& label, const std::string& detail = "") {
+    if (ok) {
+        ++g_pass;
+        std::cout << "  [PASS] " << label;
+        if (!detail.empty()) std::cout << " (" << detail << ")";
+        std::cout << "\n";
+    } else {
+        ++g_fail;
+        std::cerr << "  [FAIL] " << label;
+        if (!detail.empty()) std::cerr << " (" << detail << ")";
+        std::cerr << "\n";
+    }
+}
+
+std::string fmt_sci(double x) {
+    std::ostringstream oss;
+    oss << std::scientific << std::setprecision(3) << x;
+    return oss.str();
+}
+
+std::string fmt_fix(double x, int prec = 3) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(prec) << x;
+    return oss.str();
+}
+
+echo::View1D<double> make_z_levels(int nz, double z_top = 12000.0) {
+    echo::View1D<double> z("test.z", nz);
+    auto hz = Kokkos::create_mirror_view(z);
+    for (int k = 0; k < nz; ++k) {
+        const double frac = (nz > 1) ? (static_cast<double>(k) / static_cast<double>(nz - 1)) : 0.0;
+        // Slightly stretched vertical grid (denser in PBL)
+        hz(k) = z_top * (0.45 * frac + 0.55 * frac * frac);
+    }
+    Kokkos::deep_copy(z, hz);
+    return z;
+}
+
+template <typename ViewT>
+double view_dot(const ViewT& a, const ViewT& b) {
+    auto ha = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, a);
+    auto hb = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, b);
+    const size_t n = ha.size();
+    const auto* pa = ha.data();
+    const auto* pb = hb.data();
+    double s = 0.0;
+    for (size_t i = 0; i < n; ++i) s += static_cast<double>(pa[i]) * static_cast<double>(pb[i]);
+    return s;
+}
+
+template <typename ViewT>
+void fill_random_view(const ViewT& v, uint64_t seed) {
+    auto h = Kokkos::create_mirror_view(v);
+    std::mt19937_64 rng(seed);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    const size_t n = h.size();
+    auto* p = h.data();
+    for (size_t i = 0; i < n; ++i) {
+        p[i] = static_cast<typename ViewT::value_type>(nd(rng));
+    }
+    Kokkos::deep_copy(v, h);
+}
+
+// ============================================================================
+// Test 1: Exact H100 VRAM Budget Verification
+// ============================================================================
+void test_vram_budget() {
+    std::cout << "\n[Test 1] Dual-Resolution Coarse Ensemble VRAM Budget (80 GB H100)\n";
+
+    // 10 km Continental NA (3200x2560x60 / stride 5 = 640x512x60), M = 24, BF16
+    const auto b10_bf16 = echo::da::compute_vram_budget_breakdown(640, 512, 60, 24, true);
+    const uint64_t bytes10 = echo::da::compute_vram_budget_bytes(640, 512, 60, 24, true);
+    check_cond(bytes10 == b10_bf16.total_bytes, "compute_vram_budget_bytes matches breakdown total");
+    check_cond(b10_bf16.total_gib() < 4.0,
+               "24-member 10 km NA (640x512x60) BF16 total VRAM < 4.0 GiB",
+               "total=" + fmt_fix(b10_bf16.total_gib()) + " GiB, pert=" +
+               fmt_fix(b10_bf16.pert_gib()) + " GiB, scratch=" +
+               fmt_fix(static_cast<double>(b10_bf16.loc_scratch_bytes) / (1024.0 * 1024.0 * 1024.0)) + " GiB");
+
+    // 12 km Continental NA (3200x2560x60 / stride 6 = 534x427x60), M = 24, BF16
+    const auto b12_bf16 = echo::da::compute_vram_budget_breakdown(534, 427, 60, 24, true);
+    check_cond(b12_bf16.total_gib() < 3.5,
+               "24-member 12 km NA (534x427x60) BF16 total VRAM < 3.5 GiB",
+               "total=" + fmt_fix(b12_bf16.total_gib()) + " GiB, pert=" + fmt_fix(b12_bf16.pert_gib()) + " GiB");
+
+    // Verify BF16 halves perturbation storage vs FP32
+    const auto b10_fp32 = echo::da::compute_vram_budget_breakdown(640, 512, 60, 24, false);
+    const double ratio = static_cast<double>(b10_fp32.pert_3d_bytes + b10_fp32.pert_psfc_bytes) /
+                         static_cast<double>(b10_bf16.pert_3d_bytes + b10_bf16.pert_psfc_bytes);
+    check_cond(std::abs(ratio - 2.0) < 1.0e-12,
+               "BF16 perturbation VRAM is exact 2.0x smaller than FP32",
+               "FP32=" + fmt_fix(b10_fp32.total_gib()) + " GiB vs BF16=" + fmt_fix(b10_bf16.total_gib()) + " GiB");
+
+    // Verify total footprint with 73.76 GiB 2 km NA state fits comfortably on 80 GB H100
+    check_cond(73.76 + b10_bf16.total_gib() < 80.0,
+               "73.76 GiB 2 km NA + 10 km 24-mem BF16 Dual-Res fits inside 80 GB H100",
+               "peak=" + fmt_fix(73.76 + b10_bf16.total_gib(), 2) + " / 80.00 GiB");
+}
+
+// ============================================================================
+// Test 2: Exact Discrete Adjoint of Prolongation P & Restriction P^T (< 1e-12)
+// ============================================================================
+void test_prolongation_restriction_adjoints() {
+    std::cout << "\n[Test 2] Exact Discrete Adjoint <P x_c, y_f> == <x_c, P^T y_f>\n";
+
+    struct GeomCase {
+        std::string name;
+        int nx_f, ny_f, nx_c, ny_c, nz;
+        bool use_coast;
+        bool use_terrain;
+    };
+
+    const std::vector<GeomCase> cases = {
+        {"Stride-5 divisible smooth (35x25 -> 7x5)",            35, 25, 7, 5, 6, false, false},
+        {"Non-divisible stride-6 smooth (37x29 -> 7x6)",        37, 29, 7, 6, 5, false, false},
+        {"Coastline + Terrain aware (35x30 -> 7x6)",            35, 30, 7, 6, 4, true,  true},
+        {"Degenerate 1D strip (ny_c=1, 25x5 -> 5x1)",           25,  5, 5, 1, 3, false, false}
+    };
+
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const auto& gc = cases[ci];
+        echo::da::DualResConfig cfg;
+        cfg.nx_f = gc.nx_f; cfg.ny_f = gc.ny_f; cfg.nz = gc.nz;
+        cfg.nx_c = gc.nx_c; cfg.ny_c = gc.ny_c;
+        cfg.dx_f = 2000.0;  cfg.dy_f = 2000.0;
+        cfg.horiz_loc_m = 40000.0;
+        cfg.vert_loc_m  = 2500.0;
+        cfg.enable_coastal_mask    = gc.use_coast;
+        cfg.enable_terrain_weights = gc.use_terrain;
+        cfg.elev_barrier_m         = 350.0;
+
+        auto z_lvl = make_z_levels(gc.nz);
+        echo::View2D<echo::Real> lmf, htf;
+        if (gc.use_coast || gc.use_terrain) {
+            lmf = echo::View2D<echo::Real>("test.lmf", gc.ny_f, gc.nx_f);
+            htf = echo::View2D<echo::Real>("test.htf", gc.ny_f, gc.nx_f);
+            auto h_lm = Kokkos::create_mirror_view(lmf);
+            auto h_ht = Kokkos::create_mirror_view(htf);
+            for (int j = 0; j < gc.ny_f; ++j) {
+                for (int i = 0; i < gc.nx_f; ++i) {
+                    const bool is_land = (i >= gc.nx_f / 2);
+                    h_lm(j, i) = is_land ? echo::Real(1.0) : echo::Real(0.0);
+                    h_ht(j, i) = is_land ? static_cast<echo::Real>(200.0 + 900.0 * std::exp(-std::pow((i - 0.75 * gc.nx_f) / 4.0, 2.0)))
+                                         : echo::Real(0.0);
+                }
+            }
+            Kokkos::deep_copy(lmf, h_lm);
+            Kokkos::deep_copy(htf, h_ht);
+        }
+
+        echo::da::DualResEnVarOp op;
+        op.initialize(cfg, z_lvl, lmf, htf);
+
+        // Partition of unity: P(1) == 1
+        echo::View3D<double> ones_c("test.ones_c", gc.nz, gc.ny_c, gc.nx_c);
+        echo::View3D<double> ones_f("test.ones_f", gc.nz, gc.ny_f, gc.nx_f);
+        Kokkos::deep_copy(ones_c, 1.0);
+        op.prolongate_3d(ones_c, ones_f);
+        auto h_of = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ones_f);
+        double max_pou_err = 0.0;
+        for (size_t idx = 0; idx < h_of.size(); ++idx) {
+            max_pou_err = std::max(max_pou_err, std::abs(h_of.data()[idx] - 1.0));
+        }
+        check_cond(max_pou_err < 1.0e-13, gc.name + " partition of unity P(1)=1",
+                   "err=" + fmt_sci(max_pou_err));
+
+        // 3D Adjoint <P x_c, y_f> == <x_c, P^T y_f>
+        echo::View3D<double> x_c("test.xc", gc.nz, gc.ny_c, gc.nx_c);
+        echo::View3D<double> y_f("test.yf", gc.nz, gc.ny_f, gc.nx_f);
+        echo::View3D<double> Px("test.Px",  gc.nz, gc.ny_f, gc.nx_f);
+        echo::View3D<double> PTy("test.PTy", gc.nz, gc.ny_c, gc.nx_c);
+        fill_random_view(x_c, 1001ULL + ci * 17ULL);
+        fill_random_view(y_f, 2003ULL + ci * 29ULL);
+        op.prolongate_3d(x_c, Px);
+        op.restrict_adj_3d(y_f, PTy);
+        const double lhs3 = view_dot(Px, y_f);
+        const double rhs3 = view_dot(x_c, PTy);
+        const double err3 = std::abs(lhs3 - rhs3) / std::max(1.0, std::max(std::abs(lhs3), std::abs(rhs3)));
+        check_cond(err3 < 1.0e-12, gc.name + " 3D adjoint <P x_c, y_f> = <x_c, P^T y_f>",
+                   "rel_err=" + fmt_sci(err3));
+
+        // 2D Adjoint <P_2d x_c, y_f> == <x_c, P_2d^T y_f>
+        echo::View2D<double> x2_c("test.x2c", gc.ny_c, gc.nx_c);
+        echo::View2D<double> y2_f("test.y2f", gc.ny_f, gc.nx_f);
+        echo::View2D<double> P2x("test.P2x",  gc.ny_f, gc.nx_f);
+        echo::View2D<double> P2Ty("test.P2Ty", gc.ny_c, gc.nx_c);
+        fill_random_view(x2_c, 3007ULL + ci * 31ULL);
+        fill_random_view(y2_f, 4009ULL + ci * 37ULL);
+        op.prolongate_2d(x2_c, P2x);
+        op.restrict_adj_2d(y2_f, P2Ty);
+        const double lhs2 = view_dot(P2x, y2_f);
+        const double rhs2 = view_dot(x2_c, P2Ty);
+        const double err2 = std::abs(lhs2 - rhs2) / std::max(1.0, std::max(std::abs(lhs2), std::abs(rhs2)));
+        check_cond(err2 < 1.0e-12, gc.name + " 2D adjoint <P x_c, y_f> = <x_c, P^T y_f>",
+                   "rel_err=" + fmt_sci(err2));
+
+        // Coastal zero-leak check when coastal mask is enabled
+        if (gc.use_coast) {
+            echo::View2D<double> water_only_c("test.woc", gc.ny_c, gc.nx_c);
+            echo::View2D<double> water_only_f("test.wof", gc.ny_f, gc.nx_f);
+            auto h_lmc = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, lmf);
+            auto h_wc  = Kokkos::create_mirror_view(water_only_c);
+            for (int jc = 0; jc < gc.ny_c; ++jc) {
+                for (int ic = 0; ic < gc.nx_c; ++ic) {
+                    // Water lives strictly in the left half (ic < nx_c/2)
+                    h_wc(jc, ic) = (ic < gc.nx_c / 2) ? 10.0 : 0.0;
+                }
+            }
+            Kokkos::deep_copy(water_only_c, h_wc);
+            op.prolongate_2d(water_only_c, water_only_f);
+            auto h_wf = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, water_only_f);
+            double max_land_leak = 0.0;
+            for (int jf = 0; jf < gc.ny_f; ++jf) {
+                for (int if_ = 0; if_ < gc.nx_f; ++if_) {
+                    if (h_lmc(jf, if_) > echo::Real(0.5)) {
+                        max_land_leak = std::max(max_land_leak, std::abs(h_wf(jf, if_)));
+                    }
+                }
+            }
+            check_cond(max_land_leak == 0.0, gc.name + " coastal mask exact 0.0 water->land leak in P",
+                       "leak=" + fmt_sci(max_land_leak));
+        }
+    }
+}
+
+// ============================================================================
+// Test 3: Exact Discrete Adjoint of L_c^{1/2}, Full U_e_dual, and Streamed B_ens_dual
+// ============================================================================
+void test_full_u_e_dual_adjoint_and_streaming() {
+    std::cout << "\n[Test 3] Full U_e_dual Adjoint (< 1e-12) & Streamed B_ens_dual Equivalence\n";
+
+    const int nx_f = 30, ny_f = 25, nz = 6;
+    const int nx_c = 6,  ny_c = 5,  n_ens = 12;
+
+    echo::da::DualResConfig cfg;
+    cfg.nx_f = nx_f; cfg.ny_f = ny_f; cfg.nz = nz;
+    cfg.nx_c = nx_c; cfg.ny_c = ny_c;
+    cfg.dx_f = 2000.0; cfg.dy_f = 2000.0;
+    cfg.horiz_loc_m = 45000.0;
+    cfg.vert_loc_m  = 3000.0;
+    cfg.filter_passes = 2;
+    cfg.infl_factor   = 1.15;
+    cfg.enable_coastal_mask    = true;
+    cfg.enable_terrain_weights = true;
+    cfg.elev_barrier_m         = 400.0;
+
+    auto z_lvl = make_z_levels(nz);
+    echo::View2D<echo::Real> lmf("test3.lmf", ny_f, nx_f);
+    echo::View2D<echo::Real> htf("test3.htf", ny_f, nx_f);
+    {
+        auto h_lm = Kokkos::create_mirror_view(lmf);
+        auto h_ht = Kokkos::create_mirror_view(htf);
+        for (int j = 0; j < ny_f; ++j) {
+            for (int i = 0; i < nx_f; ++i) {
+                h_lm(j, i) = (i >= nx_f / 2) ? echo::Real(1.0) : echo::Real(0.0);
+                h_ht(j, i) = (i >= nx_f / 2) ? static_cast<echo::Real>(100.0 + 30.0 * (i - nx_f / 2)) : echo::Real(0.0);
+            }
+        }
+        Kokkos::deep_copy(lmf, h_lm);
+        Kokkos::deep_copy(htf, h_ht);
+    }
+
+    echo::da::DualResEnVarOp op;
+    op.initialize(cfg, z_lvl, lmf, htf);
+
+    echo::da::CoarseEnsembleMembers mem("test3.mem", n_ens, nz, ny_c, nx_c);
+    fill_random_view(mem.T,    5101ULL);
+    fill_random_view(mem.qv,   5102ULL);
+    fill_random_view(mem.u,    5103ULL);
+    fill_random_view(mem.v,    5104ULL);
+    fill_random_view(mem.psfc, 5105ULL);
+    op.build_perturbations(mem);
+
+    // 3a. Exact L_c^{1/2} adjoint <L^{1/2} a, b> == <a, L^{1/2 T} b>
+    echo::View3D<double> a("test3.a", nz, ny_c, nx_c);
+    echo::View3D<double> b("test3.b", nz, ny_c, nx_c);
+    echo::View3D<double> La("test3.La", nz, ny_c, nx_c);
+    echo::View3D<double> LTb("test3.LTb", nz, ny_c, nx_c);
+    fill_random_view(a, 6101ULL);
+    fill_random_view(b, 6102ULL);
+    Kokkos::deep_copy(La, a);
+    Kokkos::deep_copy(LTb, b);
+    op.apply_L_half_1m_inplace(La);
+    op.apply_L_half_adj_1m_inplace(LTb);
+    const double lhs_L = view_dot(La, b);
+    const double rhs_L = view_dot(a, LTb);
+    const double err_L = std::abs(lhs_L - rhs_L) / std::max(1.0, std::max(std::abs(lhs_L), std::abs(rhs_L)));
+    check_cond(err_L < 1.0e-12, "Coarse localization L_c^{1/2} adjoint <L^{1/2} a, b> = <a, L^{1/2 T} b>",
+               "rel_err=" + fmt_sci(err_L));
+
+    // 3b. Full Dual-Res U_e_dual adjoint <U_e_dual v, g> == <v, U_e_dual^T g>
+    echo::da::DualResEnsCtrl v_in("test3.vin", n_ens, nz, ny_c, nx_c);
+    echo::da::DualResEnsCtrl v_adj("test3.vadj", n_ens, nz, ny_c, nx_c);
+    echo::da::DualResFieldSet g_f("test3.gf", nz, ny_f, nx_f);
+    echo::da::DualResFieldSet dx_f("test3.dxf", nz, ny_f, nx_f);
+    fill_random_view(v_in.v, 7101ULL);
+    fill_random_view(g_f.f3d, 7102ULL);
+    fill_random_view(g_f.psfc, 7103ULL);
+
+    op.apply_U_e_dual(v_in, dx_f);
+    op.apply_U_e_dual_adj(g_f, v_adj);
+
+    const double lhs_U = echo::da::dot_field_set(dx_f, g_f);
+    const double rhs_U = echo::da::dot_ens_ctrl(v_in, v_adj);
+    const double err_U = std::abs(lhs_U - rhs_U) / std::max(1.0, std::max(std::abs(lhs_U), std::abs(rhs_U)));
+    check_cond(err_U < 1.0e-12, "Full U_e_dual adjoint <U_e_dual v, g> = <v, U_e_dual^T g>",
+               "rel_err=" + fmt_sci(err_U) + " (StorageReal=" + std::to_string(sizeof(echo::StorageReal)) + "B)");
+
+    // 3c. Verify member-streamed apply_B_ens_dual == explicit U_e_dual(U_e_dual^T(g_f))
+    echo::da::DualResFieldSet dx_explicit("test3.dx_exp", nz, ny_f, nx_f);
+    echo::da::DualResFieldSet dx_streamed("test3.dx_str", nz, ny_f, nx_f);
+    const double v_norm2_exp = echo::da::dot_ens_ctrl(v_adj, v_adj);
+    op.apply_U_e_dual(v_adj, dx_explicit);
+
+    double v_norm2_str = 0.0;
+    op.apply_B_ens_dual(g_f, dx_streamed, 1.0, false, &v_norm2_str);
+
+    double max_diff_B = 0.0;
+    {
+        auto h1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_explicit.f3d);
+        auto h2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_streamed.f3d);
+        for (size_t i = 0; i < h1.size(); ++i) max_diff_B = std::max(max_diff_B, std::abs(h1.data()[i] - h2.data()[i]));
+        auto p1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_explicit.psfc);
+        auto p2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_streamed.psfc);
+        for (size_t i = 0; i < p1.size(); ++i) max_diff_B = std::max(max_diff_B, std::abs(p1.data()[i] - p2.data()[i]));
+    }
+    const double rel_vn2 = std::abs(v_norm2_exp - v_norm2_str) / std::max(1.0, v_norm2_exp);
+    check_cond(max_diff_B < 1.0e-12 && rel_vn2 < 1.0e-12,
+               "Streamed apply_B_ens_dual matches explicit U_e U_e^T & ||v||^2",
+               "max_diff=" + fmt_sci(max_diff_B) + ", vn2_rel_err=" + fmt_sci(rel_vn2));
+
+    // 3d. Verify VarPhys 5-component packed adapter symmetry <B5 x, y> == <x, B5 y> & PSD
+    echo::View4D<double> x5("test3.x5", 5, nz, ny_f, nx_f);
+    echo::View4D<double> y5("test3.y5", 5, nz, ny_f, nx_f);
+    echo::View4D<double> Bx5("test3.Bx5", 5, nz, ny_f, nx_f);
+    echo::View4D<double> By5("test3.By5", 5, nz, ny_f, nx_f);
+    fill_random_view(x5, 8101ULL);
+    fill_random_view(y5, 8102ULL);
+    double vn5 = 0.0;
+    op.apply_B_ens_dual_packed5(x5, Bx5, 1.0, false, &vn5);
+    op.apply_B_ens_dual_packed5(y5, By5, 1.0, false, nullptr);
+    const double sym_l = view_dot(Bx5, y5);
+    const double sym_r = view_dot(x5, By5);
+    const double sym_err = std::abs(sym_l - sym_r) / std::max(1.0, std::max(std::abs(sym_l), std::abs(sym_r)));
+    const double quad_x = view_dot(Bx5, x5);
+    const double quad_err = std::abs(quad_x - vn5) / std::max(1.0, vn5);
+    check_cond(sym_err < 1.0e-12 && quad_err < 1.0e-12 && quad_x > 0.0,
+               "Packed5 VarPhys adapter B_ens is SPD & <x, B x> == ||U_e^T x||^2",
+               "sym_err=" + fmt_sci(sym_err) + ", quad_err=" + fmt_sci(quad_err));
+}
+
+// ============================================================================
+// Test 4: Perturbation Centering, Inflation & CoarseEnsembleStepper
+// ============================================================================
+void test_perturbation_builder_and_stepper() {
+    std::cout << "\n[Test 4] Perturbation Zero-Mean Centering, Inflation & CoarseEnsembleStepper\n";
+
+    const int nx_f = 40, ny_f = 40, nz = 6;
+    const int nx_c = 8,  ny_c = 8,  n_ens = 16;
+
+    echo::da::DualResConfig cfg;
+    cfg.nx_f = nx_f; cfg.ny_f = ny_f; cfg.nz = nz;
+    cfg.nx_c = nx_c; cfg.ny_c = ny_c;
+    cfg.dx_f = 2000.0; cfg.dy_f = 2000.0;
+    cfg.horiz_loc_m = 30000.0;
+    cfg.vert_loc_m  = 2500.0;
+    cfg.infl_factor = 1.0;
+
+    auto z_lvl = make_z_levels(nz);
+    echo::da::DualResEnVarOp op1, op2;
+    op1.initialize(cfg, z_lvl);
+    cfg.infl_factor = 1.5;
+    op2.initialize(cfg, z_lvl);
+
+    // Build coarse background with a sharp thermal/wind front
+    echo::da::DualResFieldSet bg_c("test4.bgc", nz, ny_c, nx_c);
+    {
+        auto hf = Kokkos::create_mirror_view(bg_c.f3d);
+        auto hp = Kokkos::create_mirror_view(bg_c.psfc);
+        for (int j = 0; j < ny_c; ++j) {
+            for (int i = 0; i < nx_c; ++i) {
+                const double s = ((i - 3.5) + (j - 3.5)) * 0.70710678 * 10000.0;
+                const double f = 0.5 * (1.0 + std::tanh(s / 12000.0));
+                hp(j, i) = 101300.0 - 400.0 * f;
+                for (int k = 0; k < nz; ++k) {
+                    hf(echo::da::kVarT,  k, j, i) = 285.0 - 4.0 * k + 6.0 * f;
+                    hf(echo::da::kVarQv, k, j, i) = (0.004 + 0.005 * f) * std::exp(-0.35 * k);
+                    hf(echo::da::kVarU,  k, j, i) = 5.0 + 7.0 * f;
+                    hf(echo::da::kVarV,  k, j, i) = -4.0 + 9.0 * f;
+                }
+            }
+        }
+        Kokkos::deep_copy(bg_c.f3d, hf);
+        Kokkos::deep_copy(bg_c.psfc, hp);
+    }
+
+    echo::da::CoarseEnsembleStepper stepper;
+    echo::da::CoarseStepperConfig scfg;
+    scfg.n_ens = n_ens;
+    scfg.pos_shift_std_m = 14000.0;
+    stepper.init_from_coarse_background(op1, bg_c, scfg);
+
+    op1.build_perturbations(stepper.members());
+    op2.build_perturbations(stepper.members());
+
+    // Verify near-zero mean of stored perturbations (exact in FP32, ~BF16 ULP tolerance when BF16=ON)
+    auto h_xp1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, op1.xp_3d());
+    auto h_xp2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, op2.xp_3d());
+    double max_mean_abs = 0.0, var1 = 0.0, var2 = 0.0;
+    for (int k = 0; k < nz; ++k) {
+        for (int j = 0; j < ny_c; ++j) {
+            for (int i = 0; i < nx_c; ++i) {
+                double s_m = 0.0;
+                for (int m = 0; m < n_ens; ++m) {
+                    const double v1 = static_cast<double>(static_cast<float>(h_xp1(m * 4 + 0, k, j, i)));
+                    const double v2 = static_cast<double>(static_cast<float>(h_xp2(m * 4 + 0, k, j, i)));
+                    s_m  += v1;
+                    var1 += v1 * v1;
+                    var2 += v2 * v2;
+                }
+                max_mean_abs = std::max(max_mean_abs, std::abs(s_m / static_cast<double>(n_ens)));
+            }
+        }
+    }
+    const double mean_tol = (sizeof(echo::StorageReal) == 2) ? 2.0e-2 : 1.0e-5;
+    const double infl_ratio = std::sqrt(var2 / std::max(1.0e-30, var1));
+    const double infl_tol = (sizeof(echo::StorageReal) == 2) ? 2.0e-2 : 1.0e-4;
+    check_cond(max_mean_abs < mean_tol,
+               "Zero-mean centering of coarse perturbations",
+               "max|mean(x')|=" + fmt_sci(max_mean_abs));
+    check_cond(std::abs(infl_ratio - 1.5) < infl_tol,
+               "Multiplicative inflation scales spread by exact 1.5x",
+               "measured_ratio=" + fmt_fix(infl_ratio, 4));
+
+    // Advance stepper by 1800 s and confirm finite, non-degenerate evolved frontal spread
+    stepper.step(900.0);
+    stepper.step(900.0);
+    op1.build_perturbations(stepper.members());
+    auto h_xp_adv = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, op1.xp_3d());
+    double var_adv = 0.0;
+    bool all_fin = true;
+    for (size_t idx = 0; idx < h_xp_adv.size(); ++idx) {
+        const double val = static_cast<double>(static_cast<float>(h_xp_adv.data()[idx]));
+        if (!std::isfinite(val)) all_fin = false;
+        var_adv += val * val;
+    }
+    check_cond(all_fin && var_adv > 0.0,
+               "CoarseEnsembleStepper semi-Lagrangian advance stays finite with active spread",
+               "sum(x'^2)=" + fmt_fix(var_adv, 2));
+}
+
+// ============================================================================
+// Helper: Isotropic 2 km Static B_static = U_s U_s^T (exact SPD Thomas smoother)
+//   for head-to-head Static 3D-Var vs Dual-Res Hybrid EnVar RPCG comparison
+// ============================================================================
+struct Static2kmCovOp {
+    int nz = 0, ny = 0, nx = 0, n_passes = 2;
+    double scale_3d[4] = {1.0, 1.0, 1.0, 1.0};
+    double scale_psfc  = 1.0;
+    echo::View1D<double> wx, cpx, idx;
+    echo::View1D<double> wy, cpy, idy;
+    echo::View1D<double> wz, cpz, idz;
+
+    void initialize(int nz_in, int ny_in, int nx_in, double dx, double dy,
+                    const echo::View1D<double>& z_lvl,
+                    double lh_m, double lz_m,
+                    double sig_T, double sig_qv, double sig_u, double sig_v, double sig_psfc) {
+        nz = nz_in; ny = ny_in; nx = nx_in; n_passes = 2;
+        const double denom = 4.0 * static_cast<double>(n_passes);
+        const double bx = (lh_m * lh_m) / (denom * dx * dx);
+        const double by = (lh_m * lh_m) / (denom * dy * dy);
+        const double lz2 = (lz_m * lz_m) / denom;
+
+        std::vector<double> wxv(static_cast<size_t>(std::max(0, nx - 1)), bx);
+        std::vector<double> wyv(static_cast<size_t>(std::max(0, ny - 1)), by);
+        std::vector<double> wzv(static_cast<size_t>(std::max(0, nz - 1)), 0.0);
+        auto hz = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, z_lvl);
+        for (int k = 0; k < nz - 1; ++k) {
+            const double dz = std::max(10.0, std::abs(hz(k + 1) - hz(k)));
+            wzv[static_cast<size_t>(k)] = lz2 / (dz * dz);
+        }
+        echo::da::detail::precompute_thomas_1d(wxv, wx, cpx, idx);
+        echo::da::detail::precompute_thomas_1d(wyv, wy, cpy, idy);
+        echo::da::detail::precompute_thomas_1d(wzv, wz, cpz, idz);
+
+        const double gx = echo::da::detail::compute_1d_filter_norm(wxv, n_passes);
+        const double gy = echo::da::detail::compute_1d_filter_norm(wyv, n_passes);
+        const double gz = echo::da::detail::compute_1d_filter_norm(wzv, n_passes);
+        const double g3 = gx * gy * gz;
+        const double g2 = gx * gy;
+
+        scale_3d[0] = sig_T  * g3;
+        scale_3d[1] = sig_qv * g3;
+        scale_3d[2] = sig_u  * g3;
+        scale_3d[3] = sig_v  * g3;
+        scale_psfc  = sig_psfc * g2;
+    }
+
+    void smooth_3d_inplace(const echo::View4D<double>& f, bool adj) const {
+        const int nzl = nz, nyl = ny, nxl = nx, np = n_passes;
+        auto wx_v = wx; auto cpx_v = cpx; auto idx_v = idx;
+        auto wy_v = wy; auto cpy_v = cpy; auto idy_v = idy;
+        auto wz_v = wz; auto cpz_v = cpz; auto idz_v = idz;
+        auto run_x = [&]() {
+            for (int p = 0; p < np; ++p) {
+                Kokkos::parallel_for("stat.sx", echo::da::detail::make_dualres_policy_3d(4, nzl, nyl),
+                    KOKKOS_LAMBDA(int c, int k, int j) {
+                        f(c, k, j, 0) *= idx_v(0);
+                        for (int i = 1; i < nxl; ++i)
+                            f(c, k, j, i) = (f(c, k, j, i) + wx_v(i - 1) * f(c, k, j, i - 1)) * idx_v(i);
+                        for (int i = nxl - 2; i >= 0; --i)
+                            f(c, k, j, i) -= cpx_v(i) * f(c, k, j, i + 1);
+                    });
+            }
+        };
+        auto run_y = [&]() {
+            for (int p = 0; p < np; ++p) {
+                Kokkos::parallel_for("stat.sy", echo::da::detail::make_dualres_policy_3d(4, nzl, nxl),
+                    KOKKOS_LAMBDA(int c, int k, int i) {
+                        f(c, k, 0, i) *= idy_v(0);
+                        for (int j = 1; j < nyl; ++j)
+                            f(c, k, j, i) = (f(c, k, j, i) + wy_v(j - 1) * f(c, k, j - 1, i)) * idy_v(j);
+                        for (int j = nyl - 2; j >= 0; --j)
+                            f(c, k, j, i) -= cpy_v(j) * f(c, k, j + 1, i);
+                    });
+            }
+        };
+        auto run_z = [&]() {
+            for (int p = 0; p < np; ++p) {
+                Kokkos::parallel_for("stat.sz", echo::da::detail::make_dualres_policy_3d(4, nyl, nxl),
+                    KOKKOS_LAMBDA(int c, int j, int i) {
+                        f(c, 0, j, i) *= idz_v(0);
+                        for (int k = 1; k < nzl; ++k)
+                            f(c, k, j, i) = (f(c, k, j, i) + wz_v(k - 1) * f(c, k - 1, j, i)) * idz_v(k);
+                        for (int k = nzl - 2; k >= 0; --k)
+                            f(c, k, j, i) -= cpz_v(k) * f(c, k + 1, j, i);
+                    });
+            }
+        };
+        if (!adj) { run_x(); run_y(); run_z(); }
+        else      { run_z(); run_y(); run_x(); }
+    }
+
+    void smooth_2d_inplace(const echo::View2D<double>& p2, bool adj) const {
+        const int nyl = ny, nxl = nx, np = n_passes;
+        auto wx_v = wx; auto cpx_v = cpx; auto idx_v = idx;
+        auto wy_v = wy; auto cpy_v = cpy; auto idy_v = idy;
+        auto run_x = [&]() {
+            for (int p = 0; p < np; ++p) {
+                Kokkos::parallel_for("stat.px", nyl, KOKKOS_LAMBDA(int j) {
+                    p2(j, 0) *= idx_v(0);
+                    for (int i = 1; i < nxl; ++i) p2(j, i) = (p2(j, i) + wx_v(i - 1) * p2(j, i - 1)) * idx_v(i);
+                    for (int i = nxl - 2; i >= 0; --i) p2(j, i) -= cpx_v(i) * p2(j, i + 1);
+                });
+            }
+        };
+        auto run_y = [&]() {
+            for (int p = 0; p < np; ++p) {
+                Kokkos::parallel_for("stat.py", nxl, KOKKOS_LAMBDA(int i) {
+                    p2(0, i) *= idy_v(0);
+                    for (int j = 1; j < nyl; ++j) p2(j, i) = (p2(j, i) + wy_v(j - 1) * p2(j - 1, i)) * idy_v(j);
+                    for (int j = nyl - 2; j >= 0; --j) p2(j, i) -= cpy_v(j) * p2(j + 1, i);
+                });
+            }
+        };
+        if (!adj) { run_x(); run_y(); }
+        else      { run_y(); run_x(); }
+    }
+
+    // Apply dx_out = scale * B_static(g_in) = scale * U_s U_s^T g_in, with exact ||U_s^T g_in||^2
+    void apply_B_static(const echo::da::DualResFieldSet& g_in,
+                        echo::da::DualResFieldSet& dx_out,
+                        double scale,
+                        double* v_norm2_out = nullptr) const {
+        Kokkos::deep_copy(dx_out.f3d, g_in.f3d);
+        Kokkos::deep_copy(dx_out.psfc, g_in.psfc);
+
+        const double s0 = scale_3d[0], s1 = scale_3d[1], s2 = scale_3d[2], s3 = scale_3d[3], sp = scale_psfc;
+        auto f = dx_out.f3d; auto p = dx_out.psfc;
+        const int nzl = nz, nyl = ny, nxl = nx;
+
+        // U_s^T = scale * S^T
+        smooth_3d_inplace(f, true);
+        smooth_2d_inplace(p, true);
+        Kokkos::parallel_for("stat.sc_adj3", echo::da::detail::make_dualres_policy_3d(nzl, nyl, nxl),
+            KOKKOS_LAMBDA(int k, int j, int i) {
+                f(0, k, j, i) *= s0; f(1, k, j, i) *= s1;
+                f(2, k, j, i) *= s2; f(3, k, j, i) *= s3;
+            });
+        Kokkos::parallel_for("stat.sc_adj2", echo::da::detail::make_dualres_policy_2d(nyl, nxl),
+            KOKKOS_LAMBDA(int j, int i) { p(j, i) *= sp; });
+
+        if (v_norm2_out != nullptr) {
+            *v_norm2_out = echo::da::dot_field_set(dx_out, dx_out);
+        }
+
+        // U_s = S * scale
+        Kokkos::parallel_for("stat.sc_fwd3", echo::da::detail::make_dualres_policy_3d(nzl, nyl, nxl),
+            KOKKOS_LAMBDA(int k, int j, int i) {
+                f(0, k, j, i) *= s0 * scale; f(1, k, j, i) *= s1 * scale;
+                f(2, k, j, i) *= s2 * scale; f(3, k, j, i) *= s3 * scale;
+            });
+        Kokkos::parallel_for("stat.sc_fwd2", echo::da::detail::make_dualres_policy_2d(nyl, nxl),
+            KOKKOS_LAMBDA(int j, int i) { p(j, i) *= sp * scale; });
+        smooth_3d_inplace(f, false);
+        smooth_2d_inplace(p, false);
+    }
+};
+
+// Point observation on the 2 km fine grid (var: 0=T, 1=qv, 2=u, 3=v, 4=Psfc)
+struct PointObs {
+    int var = 0;
+    int k = 0, j = 0, i = 0;
+    double innov = 0.0;
+    double inv_sig = 1.0;
+    double inv_r = 1.0;
+};
+
+struct RpcgResult {
+    int iters = 0;
+    double cost_init = 0.0;
+    double cost_final = 0.0;
+    double rel_res = 1.0;
+    bool monotone = true;
+};
+
+// Exact Gratton-Tshimanga (2009) RPCG solver identical to ECHO real_case_io.cpp!
+// Solves (I + R^{-1/2} H B_hyb H^T R^{-1/2}) lam = R^{-1/2} d
+// where B_hyb = (1 - beta_hyb) * B_static_2km + beta_hyb * B_ens_dual_10km
+RpcgResult solve_dualres_hybrid_rpcg(const Static2kmCovOp& stat_op,
+                                     const echo::da::DualResEnVarOp& ens_op,
+                                     double beta_hyb,
+                                     const std::vector<PointObs>& h_obs_vec,
+                                     echo::da::DualResFieldSet& dx_out,
+                                     int max_iters = 80,
+                                     double tol = 1.0e-7) {
+    RpcgResult res{};
+    const int n_obs = static_cast<int>(h_obs_vec.size());
+    dx_out.zero();
+    if (n_obs <= 0) return res;
+
+    echo::View1D<PointObs> d_obs("rpcg.obs", n_obs);
+    {
+        auto ho = Kokkos::create_mirror_view(d_obs);
+        for (int m = 0; m < n_obs; ++m) ho(m) = h_obs_vec[static_cast<size_t>(m)];
+        Kokkos::deep_copy(d_obs, ho);
+    }
+
+    const int nz = dx_out.nz(), ny = dx_out.ny(), nx = dx_out.nx();
+    echo::da::DualResFieldSet g_tmp("rpcg.g", nz, ny, nx);
+    echo::da::DualResFieldSet dx_tmp("rpcg.dx", nz, ny, nx);
+
+    echo::View1D<double> lam("rpcg.lam", n_obs), b_vec("rpcg.b", n_obs);
+    echo::View1D<double> r("rpcg.r", n_obs), rh("rpcg.rh", n_obs);
+    echo::View1D<double> p("rpcg.p", n_obs), ph("rpcg.ph", n_obs), z("rpcg.z", n_obs);
+    echo::View1D<double> y_r("rpcg.yr", n_obs), y_h("rpcg.yh", n_obs);
+    Kokkos::deep_copy(lam, 0.0);
+
+    auto apply_H = [&](const echo::da::DualResFieldSet& x, const echo::View1D<double>& y) {
+        auto f3 = x.f3d; auto ps = x.psfc;
+        Kokkos::parallel_for("rpcg.H", n_obs, KOKKOS_LAMBDA(int m) {
+            const PointObs ob = d_obs(m);
+            y(m) = (ob.var == 4) ? ps(ob.j, ob.i) : f3(ob.var, ob.k, ob.j, ob.i);
+        });
+    };
+
+    auto apply_H_adj = [&](const echo::View1D<double>& y, echo::da::DualResFieldSet& g) {
+        g.zero();
+        auto f3 = g.f3d; auto ps = g.psfc;
+        Kokkos::parallel_for("rpcg.HT", n_obs, KOKKOS_LAMBDA(int m) {
+            const PointObs ob = d_obs(m);
+            const double ym = y(m);
+            if (ob.var == 4) Kokkos::atomic_add(&ps(ob.j, ob.i), ym);
+            else             Kokkos::atomic_add(&f3(ob.var, ob.k, ob.j, ob.i), ym);
+        });
+    };
+
+    const double w_stat = 1.0 - beta_hyb;
+    auto apply_M = [&](const echo::View1D<double>& in_v, const echo::View1D<double>& out_v) {
+        Kokkos::parallel_for("rpcg.rinv_in", n_obs, KOKKOS_LAMBDA(int m) {
+            y_r(m) = d_obs(m).inv_sig * in_v(m);
+        });
+        apply_H_adj(y_r, g_tmp);
+        dx_tmp.zero();
+        if (w_stat > 1.0e-12) stat_op.apply_B_static(g_tmp, dx_tmp, w_stat);
+        if (beta_hyb > 1.0e-12) ens_op.apply_B_ens_dual(g_tmp, dx_tmp, beta_hyb, w_stat > 1.0e-12);
+        apply_H(dx_tmp, y_h);
+        Kokkos::parallel_for("rpcg.rinv_out", n_obs, KOKKOS_LAMBDA(int m) {
+            out_v(m) = d_obs(m).inv_sig * y_h(m);
+        });
+    };
+
+    double bb = 0.0;
+    Kokkos::parallel_reduce("rpcg.rhs", n_obs, KOKKOS_LAMBDA(int m, double& lbb) {
+        const PointObs ob = d_obs(m);
+        const double bm = ob.inv_sig * ob.innov;
+        b_vec(m) = bm; r(m) = bm; p(m) = bm;
+        lbb += bm * bm;
+    }, bb);
+    res.cost_init = 0.5 * bb;
+    if (bb <= 1.0e-30) {
+        res.cost_final = 0.0;
+        res.rel_res = 0.0;
+        return res;
+    }
+
+    apply_M(r, rh);
+    Kokkos::deep_copy(ph, rh);
+    double rho = 0.0;
+    Kokkos::parallel_reduce("rpcg.rho0", n_obs, KOKKOS_LAMBDA(int m, double& lr) { lr += r(m) * rh(m); }, rho);
+    const double g0 = std::sqrt(std::max(0.0, rho));
+    double cur_cost = res.cost_init;
+
+    for (int it = 0; it < max_iters && g0 > 1.0e-30; ++it) {
+        double delta = 0.0;
+        Kokkos::parallel_reduce("rpcg.delta", n_obs, KOKKOS_LAMBDA(int m, double& ld) {
+            ld += ph(m) * (p(m) + ph(m));
+        }, delta);
+        if (!std::isfinite(delta) || delta <= 1.0e-30) break;
+        const double alpha = rho / delta;
+        apply_M(ph, z);
+
+        const double next_cost = cur_cost - 0.5 * alpha * rho;
+        if (next_cost > cur_cost + 1.0e-10 * std::max(1.0, res.cost_init)) res.monotone = false;
+        cur_cost = next_cost;
+
+        double rho_new = 0.0;
+        Kokkos::parallel_reduce("rpcg.upd", n_obs, KOKKOS_LAMBDA(int m, double& lr) {
+            lam(m) += alpha * p(m);
+            const double rm  = r(m)  - alpha * (p(m)  + ph(m));
+            const double rhm = rh(m) - alpha * (ph(m) + z(m));
+            r(m) = rm; rh(m) = rhm;
+            lr += rm * rhm;
+        }, rho_new);
+        res.iters = it + 1;
+        if (!std::isfinite(rho_new) || rho_new <= 0.0) { res.rel_res = 0.0; break; }
+        res.rel_res = std::sqrt(rho_new) / g0;
+        if (res.rel_res <= tol) break;
+        const double bcg = rho_new / std::max(1.0e-30, rho);
+        Kokkos::parallel_for("rpcg.p", n_obs, KOKKOS_LAMBDA(int m) {
+            p(m)  = r(m)  + bcg * p(m);
+            ph(m) = rh(m) + bcg * ph(m);
+        });
+        rho = rho_new;
+    }
+
+    // Exact primal recovery: dx_a = B_hyb H^T R^{-1/2} lam
+    Kokkos::parallel_for("rpcg.rinv_lam", n_obs, KOKKOS_LAMBDA(int m) {
+        y_r(m) = d_obs(m).inv_sig * lam(m);
+    });
+    apply_H_adj(y_r, g_tmp);
+    double vn2_stat = 0.0, vn2_ens = 0.0;
+    dx_out.zero();
+    if (w_stat > 1.0e-12) stat_op.apply_B_static(g_tmp, dx_out, w_stat, &vn2_stat);
+    if (beta_hyb > 1.0e-12) ens_op.apply_B_ens_dual(g_tmp, dx_out, beta_hyb, w_stat > 1.0e-12, &vn2_ens);
+
+    apply_H(dx_out, y_h);
+    double cost_obs = 0.0;
+    Kokkos::parallel_reduce("rpcg.cost_f", n_obs, KOKKOS_LAMBDA(int m, double& lc) {
+        const PointObs ob = d_obs(m);
+        const double diff = y_h(m) - ob.innov;
+        lc += 0.5 * ob.inv_r * diff * diff;
+    }, cost_obs);
+    res.cost_final = 0.5 * (w_stat * vn2_stat + beta_hyb * vn2_ens) + cost_obs;
+    if (res.cost_final > res.cost_init + 1.0e-9 * std::max(1.0, res.cost_init)) res.monotone = false;
+    return res;
+}
+
+// ============================================================================
+// Analytic Slanted Sharp Cold-Front Generator (all 5 coupled fields!)
+// ============================================================================
+struct ColdFrontProfile {
+    double x0_m = 80000.0;
+    double y0_m = 80000.0;
+    double cos_th = 0.7071067811865475;  // 45 deg slanted front (SW-NE axis, NW->SE normal)
+    double sin_th = 0.7071067811865475;
+    double width_m = 8500.0;             // Sharp 8.5 km frontal zone (~4 fine 2 km cells)
+
+    void eval_column(double x_m, double y_m, double z_m, double s_shift_m,
+                     double& T_k, double& qv, double& u_ms, double& v_ms,
+                     double front_amp = 1.0) const {
+        // Cross-front coordinate s (positive in warm sector, negative in cold air)
+        const double s = (x_m - x0_m) * cos_th + (y_m - y0_m) * sin_th;
+        // Baroclinic tilt: cold air undercuts warm sector with height
+        const double s_front = s_shift_m - 1.8 * z_m;
+        const double f = 0.5 * (1.0 + std::tanh((s - s_front) / width_m));
+        const double z_fac_T  = std::exp(-z_m / 9000.0);
+        const double z_fac_qv = std::exp(-z_m / 2800.0);
+        const double z_fac_uv = 0.7 + 0.3 * std::min(1.0, z_m / 4000.0);
+
+        T_k  = (286.0 - 0.0062 * z_m) + (7.0 * front_amp) * z_fac_T * f;
+        qv   = (0.0035 + (0.0065 * front_amp) * f) * z_fac_qv;
+        u_ms = (-4.0 + (10.0 * front_amp) * f) * z_fac_uv;
+        v_ms = (-6.0 + (14.0 * front_amp) * f) * z_fac_uv;
+    }
+
+    double eval_psfc(double x_m, double y_m, double s_shift_m, double front_amp = 1.0) const {
+        const double s = (x_m - x0_m) * cos_th + (y_m - y0_m) * sin_th;
+        const double f = 0.5 * (1.0 + std::tanh((s - s_shift_m) / width_m));
+        return 101600.0 - (520.0 * front_amp) * f;
+    }
+};
+
+// ============================================================================
+// Test 5 & Test 6: Single-Obs Anisotropy + Displaced Sharp Cold-Front 2 km OSSE
+// ============================================================================
+void test_displaced_cold_front_assimilation() {
+    std::cout << "\n[Test 5 & 6] Displaced Sharp Cold-Front 2 km Assimilation (5x Coarse Ensemble vs Static 3D-Var)\n";
+
+    // Fine 2 km grid: 80 x 80 x 10 (160 km x 160 km), Coarse 10 km grid (stride 5): 16 x 16 x 10, M = 24
+    const int nx_f = 80, ny_f = 80, nz = 10;
+    const int stride = 5;
+    const int nx_c = nx_f / stride;  // 16
+    const int ny_c = ny_f / stride;  // 16
+    const int n_ens = 24;
+    const double dx_f = 2000.0, dy_f = 2000.0;
+    const double dx_c = dx_f * stride, dy_c = dy_f * stride;
+
+    auto z_lvl = make_z_levels(nz, 10000.0);
+    auto h_z   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, z_lvl);
+
+    echo::da::DualResConfig dcfg;
+    dcfg.nx_f = nx_f; dcfg.ny_f = ny_f; dcfg.nz = nz;
+    dcfg.nx_c = nx_c; dcfg.ny_c = ny_c;
+    dcfg.stride_x = stride; dcfg.stride_y = stride;
+    dcfg.dx_f = dx_f; dcfg.dy_f = dy_f;
+    dcfg.horiz_loc_m = 55000.0;
+    dcfg.vert_loc_m  = 3500.0;
+    dcfg.filter_passes = 2;
+    dcfg.infl_factor   = 1.05;
+
+    echo::da::DualResEnVarOp ens_op;
+    ens_op.initialize(dcfg, z_lvl);
+
+    ColdFrontProfile front;
+    const double s_true = 0.0;       // True front passes through domain center
+    const double s_bg   = 15000.0;   // Background front displaced +15 km (timing/phase error)
+
+    // Populate true and background 2 km fine fields
+    echo::da::DualResFieldSet x_true("cf.true", nz, ny_f, nx_f);
+    echo::da::DualResFieldSet x_bg("cf.bg",     nz, ny_f, nx_f);
+    {
+        auto htf = Kokkos::create_mirror_view(x_true.f3d);
+        auto htp = Kokkos::create_mirror_view(x_true.psfc);
+        auto hbf = Kokkos::create_mirror_view(x_bg.f3d);
+        auto hbp = Kokkos::create_mirror_view(x_bg.psfc);
+        for (int j = 0; j < ny_f; ++j) {
+            const double ym = (static_cast<double>(j) + 0.5) * dy_f;
+            for (int i = 0; i < nx_f; ++i) {
+                const double xm = (static_cast<double>(i) + 0.5) * dx_f;
+                htp(j, i) = front.eval_psfc(xm, ym, s_true);
+                hbp(j, i) = front.eval_psfc(xm, ym, s_bg);
+                for (int k = 0; k < nz; ++k) {
+                    double Tt, qt, ut, vt, Tb, qb, ub, vb;
+                    front.eval_column(xm, ym, h_z(k), s_true, Tt, qt, ut, vt);
+                    front.eval_column(xm, ym, h_z(k), s_bg,   Tb, qb, ub, vb);
+                    htf(0, k, j, i) = Tt; htf(1, k, j, i) = qt; htf(2, k, j, i) = ut; htf(3, k, j, i) = vt;
+                    hbf(0, k, j, i) = Tb; hbf(1, k, j, i) = qb; hbf(2, k, j, i) = ub; hbf(3, k, j, i) = vb;
+                }
+            }
+        }
+        Kokkos::deep_copy(x_true.f3d, htf); Kokkos::deep_copy(x_true.psfc, htp);
+        Kokkos::deep_copy(x_bg.f3d,   hbf); Kokkos::deep_copy(x_bg.psfc,   hbp);
+    }
+
+    // Build 24-member coarse (10 km) ensemble representing realistic frontal position + amplitude spread
+    echo::da::CoarseEnsembleMembers coarse_ens("cf.ens", n_ens, nz, ny_c, nx_c);
+    {
+        auto hT = Kokkos::create_mirror_view(coarse_ens.T);
+        auto hQ = Kokkos::create_mirror_view(coarse_ens.qv);
+        auto hU = Kokkos::create_mirror_view(coarse_ens.u);
+        auto hV = Kokkos::create_mirror_view(coarse_ens.v);
+        auto hP = Kokkos::create_mirror_view(coarse_ens.psfc);
+
+        std::mt19937_64 rng(20260502ULL);
+        std::normal_distribution<double> nd(0.0, 1.0);
+        for (int m = 0; m < n_ens; ++m) {
+            // Stratified + random frontal position uncertainty around s_bg (std ~ 15 km)
+            const double z_strat = (static_cast<double>(m) + 0.5) / static_cast<double>(n_ens) * 2.0 - 1.0;
+            const double s_m = s_bg + 18000.0 * z_strat + 4500.0 * nd(rng);
+            const double amp_scale = 1.0 + 0.08 * nd(rng);
+            const double dt_bg = 0.25 * nd(rng);
+            const double dq_bg = 2.0e-4 * nd(rng);
+            const double du_bg = 0.4 * nd(rng);
+            const double dv_bg = 0.4 * nd(rng);
+            const double dp_bg = 25.0 * nd(rng);
+
+            for (int jc = 0; jc < ny_c; ++jc) {
+                const double ym = (static_cast<double>(jc) + 0.5) * dy_c;
+                for (int ic = 0; ic < nx_c; ++ic) {
+                    const double xm = (static_cast<double>(ic) + 0.5) * dx_c;
+                    hP(m, jc, ic) = static_cast<echo::Real>(front.eval_psfc(xm, ym, s_m, amp_scale) + dp_bg);
+                    for (int k = 0; k < nz; ++k) {
+                        double Tm, qm, um, vm;
+                        front.eval_column(xm, ym, h_z(k), s_m, Tm, qm, um, vm, amp_scale);
+                        hT(m, k, jc, ic) = static_cast<echo::Real>(Tm + dt_bg);
+                        hQ(m, k, jc, ic) = static_cast<echo::Real>(std::max(0.0, qm + dq_bg));
+                        hU(m, k, jc, ic) = static_cast<echo::Real>(um + du_bg);
+                        hV(m, k, jc, ic) = static_cast<echo::Real>(vm + dv_bg);
+                    }
+                }
+            }
+        }
+        Kokkos::deep_copy(coarse_ens.T,    hT);
+        Kokkos::deep_copy(coarse_ens.qv,   hQ);
+        Kokkos::deep_copy(coarse_ens.u,    hU);
+        Kokkos::deep_copy(coarse_ens.v,    hV);
+        Kokkos::deep_copy(coarse_ens.psfc, hP);
+    }
+    ens_op.build_perturbations(coarse_ens);
+
+    // Build 2 km Static B_static (isotropic synoptic correlation scale = 28 km, Lz = 2500 m)
+    Static2kmCovOp stat_op;
+    stat_op.initialize(nz, ny_f, nx_f, dx_f, dy_f, z_lvl,
+                       /*lh_m=*/28000.0, /*lz_m=*/2500.0,
+                       /*sig_T=*/2.2, /*sig_qv=*/0.0020, /*sig_u=*/3.0, /*sig_v=*/4.0, /*sig_psfc=*/180.0);
+
+    // ------------------------------------------------------------------------
+    // Test 5: Single-Observation Anisotropy & Cross-Variable Covariance Proof
+    //   Place ONE T observation at (k=0, j=40, i=40) right on the frontal zone!
+    // ------------------------------------------------------------------------
+    {
+        auto h_true_f3 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, x_true.f3d);
+        auto h_bg_f3   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, x_bg.f3d);
+        PointObs single_T;
+        single_T.var = echo::da::kVarT;
+        single_T.k = 0; single_T.j = ny_f / 2; single_T.i = nx_f / 2;
+        single_T.innov   = h_true_f3(0, 0, single_T.j, single_T.i) - h_bg_f3(0, 0, single_T.j, single_T.i);
+        single_T.inv_sig = 1.0 / 0.5;
+        single_T.inv_r   = single_T.inv_sig * single_T.inv_sig;
+
+        echo::da::DualResFieldSet dx_s1("s1.stat", nz, ny_f, nx_f);
+        echo::da::DualResFieldSet dx_h1("s1.hyb",  nz, ny_f, nx_f);
+        solve_dualres_hybrid_rpcg(stat_op, ens_op, 0.0,  {single_T}, dx_s1);
+        solve_dualres_hybrid_rpcg(stat_op, ens_op, 0.85, {single_T}, dx_h1);
+
+        auto h_ds = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_s1.f3d);
+        auto h_dh = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_h1.f3d);
+        auto h_dp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_h1.psfc);
+
+        // Measure along-front (SW-NE: di = +d, dj = -d) vs across-front (NW-SE: di = +d, dj = +d)
+        // increment amplitude at distance d = 8 fine cells (~22.6 km) from the observation!
+        const int jc = ny_f / 2, ic = nx_f / 2, d = 8;
+        const double along_hyb  = 0.5 * (std::abs(h_dh(0, 0, jc - d, ic + d)) + std::abs(h_dh(0, 0, jc + d, ic - d)));
+        const double across_hyb = 0.5 * (std::abs(h_dh(0, 0, jc + d, ic + d)) + std::abs(h_dh(0, 0, jc - d, ic - d)));
+        const double along_stat  = 0.5 * (std::abs(h_ds(0, 0, jc - d, ic + d)) + std::abs(h_ds(0, 0, jc + d, ic - d)));
+        const double across_stat = 0.5 * (std::abs(h_ds(0, 0, jc + d, ic + d)) + std::abs(h_ds(0, 0, jc - d, ic - d)));
+
+        const double aniso_hyb  = along_hyb  / std::max(1.0e-12, across_hyb);
+        const double aniso_stat = along_stat / std::max(1.0e-12, across_stat);
+
+        check_cond(aniso_hyb > 2.0 && std::abs(aniso_stat - 1.0) < 0.05,
+                   "Single-obs Dual-Res Hybrid increment is strongly front-aligned anisotropic (vs isotropic Static)",
+                   "aniso_hyb=" + fmt_fix(aniso_hyb, 2) + "x vs aniso_stat=" + fmt_fix(aniso_stat, 2) + "x");
+
+        // Verify cross-variable coupling from a single T obs: warm-sector T>0 => qv>0, u>0, v>0, Psfc<0!
+        const double dT0 = h_dh(0, 0, jc, ic);
+        const double dQ0 = h_dh(1, 0, jc, ic);
+        const double dU0 = h_dh(2, 0, jc, ic);
+        const double dV0 = h_dh(3, 0, jc, ic);
+        const double dP0 = h_dp(jc, ic);
+        const bool signs_ok = (dT0 > 0.5) && (dQ0 > 1.0e-4) && (dU0 > 0.5) && (dV0 > 0.5) && (dP0 < -20.0);
+        check_cond(signs_ok,
+                   "Single T obs generates physically coupled multivariate (qv, u, v, Psfc) frontal increments",
+                   "dT=" + fmt_fix(dT0, 2) + "K, dqv=" + fmt_fix(dQ0 * 1000.0, 2) + "g/kg, du=" +
+                   fmt_fix(dU0, 2) + ", dv=" + fmt_fix(dV0, 2) + "m/s, dPsfc=" + fmt_fix(dP0, 1) + "Pa");
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 6: Full Sparse-Network Displaced Cold-Front 2 km Assimilation
+    //   Assimilate realistic sparse observations across domain & compare 2 km RMSE
+    //   of Static-only 3D-Var (beta=0.0) vs Dual-Res Hybrid EnVar (beta=0.75) on ALL 5 fields!
+    // ------------------------------------------------------------------------
+    auto h_true_f3 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, x_true.f3d);
+    auto h_true_ps = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, x_true.psfc);
+    auto h_bg_f3   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, x_bg.f3d);
+    auto h_bg_ps   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, x_bg.psfc);
+
+    std::vector<PointObs> obs_net;
+    std::mt19937_64 obs_rng(99887766ULL);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    const double sig_obs[5] = {0.6, 5.0e-4, 1.0, 1.0, 50.0};
+
+    // 4x4 sparse surface station network (spacing = 18 fine cells = 36 km) + 3 sounding profiles
+    // Realistic partial observability: alternating stations measure T/Psfc vs U/V/qv
+    int stn_idx = 0;
+    for (int j = 13; j < ny_f - 8; j += 18) {
+        for (int i = 13; i < nx_f - 8; i += 18) {
+            auto add_ob = [&](int var, int k) {
+                PointObs ob;
+                ob.var = var; ob.k = k; ob.j = j; ob.i = i;
+                const double truth = (var == 4) ? h_true_ps(j, i) : h_true_f3(var, k, j, i);
+                const double bg    = (var == 4) ? h_bg_ps(j, i)   : h_bg_f3(var, k, j, i);
+                ob.innov   = (truth + sig_obs[var] * 0.25 * nd(obs_rng)) - bg;
+                ob.inv_sig = 1.0 / sig_obs[var];
+                ob.inv_r   = ob.inv_sig * ob.inv_sig;
+                obs_net.push_back(ob);
+            };
+            if (stn_idx % 2 == 0) {
+                add_ob(echo::da::kVarT, 0);
+                add_ob(4, 0);  // Psfc
+            } else {
+                add_ob(echo::da::kVarU, 0);
+                add_ob(echo::da::kVarV, 0);
+                add_ob(echo::da::kVarQv, 0);
+            }
+            // Add upper-air sonde at 3 interior stations (k = 2, 5)
+            if (stn_idx == 5 || stn_idx == 6 || stn_idx == 10) {
+                add_ob(echo::da::kVarT, 2);
+                add_ob(echo::da::kVarU, 2);
+                add_ob(echo::da::kVarV, 2);
+                add_ob(echo::da::kVarT, 5);
+                add_ob(echo::da::kVarQv, 2);
+            }
+            ++stn_idx;
+        }
+    }
+
+    echo::da::DualResFieldSet dx_stat("cf.dx_stat", nz, ny_f, nx_f);
+    echo::da::DualResFieldSet dx_hyb("cf.dx_hyb",   nz, ny_f, nx_f);
+
+    const auto r_stat = solve_dualres_hybrid_rpcg(stat_op, ens_op, 0.0,  obs_net, dx_stat);
+    const auto r_hyb  = solve_dualres_hybrid_rpcg(stat_op, ens_op, 0.75, obs_net, dx_hyb);
+
+    check_cond(r_stat.monotone && r_stat.cost_final < r_stat.cost_init && r_stat.rel_res < 1.0e-5,
+               "Static 3D-Var RPCG monotone convergence",
+               "iters=" + std::to_string(r_stat.iters) + ", J0=" + fmt_fix(r_stat.cost_init, 1) +
+               " -> Jf=" + fmt_fix(r_stat.cost_final, 1) + ", rel=" + fmt_sci(r_stat.rel_res));
+    check_cond(r_hyb.monotone && r_hyb.cost_final < r_hyb.cost_init && r_hyb.rel_res < 1.0e-5,
+               "Dual-Res Hybrid EnVar RPCG monotone convergence",
+               "iters=" + std::to_string(r_hyb.iters) + ", J0=" + fmt_fix(r_hyb.cost_init, 1) +
+               " -> Jf=" + fmt_fix(r_hyb.cost_final, 1) + ", rel=" + fmt_sci(r_hyb.rel_res));
+
+    // Compute 2 km fine-grid RMSE across ALL 5 fields (T, qv, u, v, Psfc)
+    auto h_ds_f3 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_stat.f3d);
+    auto h_ds_ps = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_stat.psfc);
+    auto h_dh_f3 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_hyb.f3d);
+    auto h_dh_ps = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_hyb.psfc);
+
+    const char* var_names[5] = {"T [K]", "qv [kg/kg]", "u [m/s]", "v [m/s]", "Psfc [Pa]"};
+    const double n3 = static_cast<double>(nz * ny_f * nx_f);
+    const double n2 = static_cast<double>(ny_f * nx_f);
+
+    double rmse_bg[5] = {}, rmse_stat[5] = {}, rmse_hyb[5] = {};
+    for (int var = 0; var < 4; ++var) {
+        double sb = 0.0, ss = 0.0, sh = 0.0;
+        for (int k = 0; k < nz; ++k) {
+            for (int j = 0; j < ny_f; ++j) {
+                for (int i = 0; i < nx_f; ++i) {
+                    const double err_b = h_bg_f3(var, k, j, i) - h_true_f3(var, k, j, i);
+                    const double err_s = (h_bg_f3(var, k, j, i) + h_ds_f3(var, k, j, i)) - h_true_f3(var, k, j, i);
+                    const double err_h = (h_bg_f3(var, k, j, i) + h_dh_f3(var, k, j, i)) - h_true_f3(var, k, j, i);
+                    sb += err_b * err_b; ss += err_s * err_s; sh += err_h * err_h;
+                }
+            }
+        }
+        rmse_bg[var]   = std::sqrt(sb / n3);
+        rmse_stat[var] = std::sqrt(ss / n3);
+        rmse_hyb[var]  = std::sqrt(sh / n3);
+    }
+    {
+        double sb = 0.0, ss = 0.0, sh = 0.0;
+        for (int j = 0; j < ny_f; ++j) {
+            for (int i = 0; i < nx_f; ++i) {
+                const double err_b = h_bg_ps(j, i) - h_true_ps(j, i);
+                const double err_s = (h_bg_ps(j, i) + h_ds_ps(j, i)) - h_true_ps(j, i);
+                const double err_h = (h_bg_ps(j, i) + h_dh_ps(j, i)) - h_true_ps(j, i);
+                sb += err_b * err_b; ss += err_s * err_s; sh += err_h * err_h;
+            }
+        }
+        rmse_bg[4]   = std::sqrt(sb / n2);
+        rmse_stat[4] = std::sqrt(ss / n2);
+        rmse_hyb[4]  = std::sqrt(sh / n2);
+    }
+
+    for (int var = 0; var < 5; ++var) {
+        const double gain_pct = 100.0 * (rmse_stat[var] - rmse_hyb[var]) / std::max(1.0e-30, rmse_stat[var]);
+        const double scale = (var == 1) ? 1000.0 : 1.0;
+        const std::string unit_note = (var == 1) ? " (x1e3 g/kg)" : "";
+        check_cond(rmse_hyb[var] < 0.80 * rmse_stat[var] && rmse_hyb[var] < rmse_bg[var],
+                   std::string("Dual-Res Hybrid beats Static 3D-Var by >20% on ") + var_names[var],
+                   "bg=" + fmt_fix(rmse_bg[var] * scale, 3) +
+                   ", static=" + fmt_fix(rmse_stat[var] * scale, 3) +
+                   ", hybrid=" + fmt_fix(rmse_hyb[var] * scale, 3) + unit_note +
+                   " [gain=" + fmt_fix(gain_pct, 1) + "%]");
+    }
+}
+
+// ============================================================================
+// Test 7: Gaspari-Cohn Helpers, Fine-State Adapter & GEPS NetCDF Round-Trip
+// ============================================================================
+void test_adapters_and_geps_io() {
+    std::cout << "\n[Test 7] Gaspari-Cohn Helpers, Fine-State Adapter & GEPS NetCDF Ingest\n";
+
+    // 7a. Gaspari-Cohn analytic invariants
+    const double c_hw = 100000.0;
+    const double gc0   = echo::da::gaspari_cohn_5th(0.0, c_hw);
+    const double gc_c  = echo::da::gaspari_cohn_5th(c_hw, c_hw);
+    const double gc_2c = echo::da::gaspari_cohn_5th(2.0 * c_hw, c_hw);
+    const double gc_3c = echo::da::gaspari_cohn_5th(3.0 * c_hw, c_hw);
+    const double L_eq  = echo::da::gc_cutoff_to_length_scale(2.0 * c_hw);
+    const double rt_2c = echo::da::length_scale_to_gc_cutoff(L_eq);
+    check_cond(std::abs(gc0 - 1.0) < 1.0e-15 && std::abs(gc_c - 0.2083333333333333) < 1.0e-12 &&
+               gc_2c == 0.0 && gc_3c == 0.0 && std::abs(rt_2c - 2.0 * c_hw) < 1.0e-9,
+               "Gaspari-Cohn 5th-order compact support & length-scale round-trip",
+               "GC(0)=" + fmt_fix(gc0, 3) + ", GC(c)=" + fmt_fix(gc_c, 4) + ", GC(2c)=" + fmt_fix(gc_2c, 1));
+
+    // 7b. build_perturbations_from_fine_state adapter (echo::Grid + ReferenceState + State)
+    echo::GridConfig gcfg;
+    gcfg.nx = 20; gcfg.ny = 15; gcfg.nz = 5; gcfg.ng = 3; gcfg.n_ens = 4;
+    gcfg.dx = 2000.0; gcfg.dy = 2000.0; gcfg.z_top = 8000.0;
+    echo::Grid fine_grid(gcfg);
+    echo::ReferenceState fine_ref(fine_grid);
+    fine_ref.init_from_profile(
+        fine_grid,
+        [](double z) { return 290.0 + 0.004 * z; },
+        [](double z) { return 0.008 * std::exp(-z / 2500.0); },
+        echo::phys::p0);
+    echo::State fine_state(gcfg);
+    {
+        auto h_th = Kokkos::create_mirror_view(fine_state.theta_p);
+        auto h_pi = Kokkos::create_mirror_view(fine_state.pi_p);
+        auto h_qv = Kokkos::create_mirror_view(fine_state.qv);
+        auto h_u  = Kokkos::create_mirror_view(fine_state.u);
+        auto h_v  = Kokkos::create_mirror_view(fine_state.v);
+        for (int m = 0; m < gcfg.n_ens; ++m) {
+            const double sgn = (m % 2 == 0) ? 1.0 : -1.0;
+            const double amp = sgn * (0.5 + 0.25 * m);
+            for (int k = 0; k < gcfg.nz; ++k) {
+                for (int j = 0; j < gcfg.ny_tot(); ++j) {
+                    for (int i = 0; i < gcfg.nx_tot(); ++i) {
+                        h_th(m, k, j, i) = static_cast<echo::Real>(amp * 1.5);
+                        h_pi(m, k, j, i) = static_cast<echo::Real>(amp * 2.0e-4);
+                        h_qv(m, k, j, i) = static_cast<echo::Real>(0.005 + amp * 5.0e-4);
+                        h_u(m, k, j, i)  = static_cast<echo::Real>(amp * 2.0);
+                        h_v(m, k, j, i)  = static_cast<echo::Real>(-amp * 1.5);
+                    }
+                }
+            }
+        }
+        Kokkos::deep_copy(fine_state.theta_p, h_th);
+        Kokkos::deep_copy(fine_state.pi_p,    h_pi);
+        Kokkos::deep_copy(fine_state.qv,      h_qv);
+        Kokkos::deep_copy(fine_state.u,       h_u);
+        Kokkos::deep_copy(fine_state.v,       h_v);
+    }
+
+    echo::da::DualResConfig dcfg;
+    dcfg.nx_f = gcfg.nx; dcfg.ny_f = gcfg.ny; dcfg.nz = gcfg.nz;
+    dcfg.stride_x = 5;   dcfg.stride_y = 5;
+    dcfg.dx_f = gcfg.dx; dcfg.dy_f = gcfg.dy;
+    auto z_lvl = make_z_levels(gcfg.nz, gcfg.z_top);
+    echo::da::DualResEnVarOp op;
+    op.initialize(dcfg, z_lvl);
+    op.build_perturbations_from_fine_state(fine_grid, fine_ref, fine_state, true, true);
+    check_cond(op.has_ensemble() && op.n_ens() == 4 && op.nx_c() == 4 && op.ny_c() == 3,
+               "build_perturbations_from_fine_state populates coarse 5-var perturbations",
+               "coarse=" + std::to_string(op.nx_c()) + "x" + std::to_string(op.ny_c()) + "x" + std::to_string(op.nz()));
+
+    // 7c. GEPS NetCDF missing-file graceful fallback (+ round-trip when ECHO_HAS_NETCDF == 1)
+    echo::da::CoarseEnsembleMembers geps_out;
+    const bool missing_ok = !echo::da::CoarseEnsembleStepper::load_geps_ensemble_netcdf(
+        "/nonexistent/echo_missing_geps.nc", 4, 5, 3, 4, geps_out);
+    check_cond(missing_ok, "load_geps_ensemble_netcdf returns false cleanly on missing file");
+
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+    const std::string tmp_nc = (std::filesystem::temp_directory_path() / "echo_test_dualres_geps.nc").string();
+    {
+        int ncid = -1;
+        int d_ens = -1, d_z = -1, d_y = -1, d_x = -1;
+        int vT = -1, vQ = -1, vU = -1, vV = -1, vP = -1;
+        if (nc_create(tmp_nc.c_str(), NC_CLOBBER | NC_NETCDF4, &ncid) == NC_NOERR) {
+            nc_def_dim(ncid, "ens", 3, &d_ens);
+            nc_def_dim(ncid, "z",   2, &d_z);
+            nc_def_dim(ncid, "y",   4, &d_y);
+            nc_def_dim(ncid, "x",   5, &d_x);
+            int dims4[4] = {d_ens, d_z, d_y, d_x};
+            int dims3[3] = {d_ens, d_y, d_x};
+            nc_def_var(ncid, "T",    NC_FLOAT, 4, dims4, &vT);
+            nc_def_var(ncid, "qv",   NC_FLOAT, 4, dims4, &vQ);
+            nc_def_var(ncid, "u",    NC_FLOAT, 4, dims4, &vU);
+            nc_def_var(ncid, "v",    NC_FLOAT, 4, dims4, &vV);
+            nc_def_var(ncid, "psfc", NC_FLOAT, 3, dims3, &vP);
+            nc_enddef(ncid);
+            std::vector<float> f4(3 * 2 * 4 * 5, 290.5f);
+            std::vector<float> f3(3 * 4 * 5, 101250.0f);
+            nc_put_var_float(ncid, vT, f4.data());
+            nc_put_var_float(ncid, vQ, f4.data());
+            nc_put_var_float(ncid, vU, f4.data());
+            nc_put_var_float(ncid, vV, f4.data());
+            nc_put_var_float(ncid, vP, f3.data());
+            nc_close(ncid);
+        }
+    }
+    echo::da::CoarseEnsembleMembers geps_rt;
+    const bool loaded = echo::da::CoarseEnsembleStepper::load_geps_ensemble_netcdf(tmp_nc, 3, 2, 4, 5, geps_rt);
+    std::error_code ec;
+    std::filesystem::remove(tmp_nc, ec);
+    bool rt_val_ok = false;
+    if (loaded) {
+        auto hT = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, geps_rt.T);
+        auto hP = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, geps_rt.psfc);
+        rt_val_ok = (std::abs(static_cast<double>(hT(1, 1, 2, 3)) - 290.5) < 1.0e-5) &&
+                    (std::abs(static_cast<double>(hP(2, 1, 4)) - 101250.0) < 1.0e-3);
+    }
+    check_cond(loaded && rt_val_ok, "load_geps_ensemble_netcdf NetCDF4 round-trip succeeds");
+#endif
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    Kokkos::initialize(argc, argv);
+    {
+        std::cout << "=== ECHO W5.2 Dual-Resolution Hybrid EnVar Unit Test Suite ===\n";
+        std::cout << "  StorageReal = " << sizeof(echo::StorageReal) << " bytes ("
+                  << ((sizeof(echo::StorageReal) == 2) ? "BF16" : "FP32") << ")\n";
+        test_vram_budget();
+        test_prolongation_restriction_adjoints();
+        test_full_u_e_dual_adjoint_and_streaming();
+        test_perturbation_builder_and_stepper();
+        test_displaced_cold_front_assimilation();
+        test_adapters_and_geps_io();
+    }
+    Kokkos::finalize();
+
+    std::cout << "\nSummary: " << g_pass << " passed, " << g_fail << " failed.\n";
+    return (g_fail == 0) ? 0 : 1;
+}
