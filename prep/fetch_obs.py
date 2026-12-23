@@ -4074,6 +4074,7 @@ def main() -> int:
     ap.add_argument("--fetch-mesonets", action="store_true", help="Fetch high-density Mesonet (OK/NY/WTX/Synoptic/RWIS) obs")
     ap.add_argument("--fetch-gps-ipw", action="store_true", help="Fetch NOAA/SuomiNet GPS-IPW column water vapor obs")
     ap.add_argument("--fetch-goes-abi", action="store_true", help="Fetch GOES-16/18/19 ABI WV/IR radiance rows (ABI_WV62..IR103)")
+    ap.add_argument("--no-madis", action="store_true", help="Disable default NOAA public MADIS NetCDF ingestion (metar/hfmetar/mesonet/maritime/acars/raob)")
     ap.add_argument("--synoptic-token", default=None, help="Optional Synoptic/MesoWest API token")
     ap.add_argument("--gridded-da-mask", default=None, help="Optional normalized fused_radar.nc to exclude overlapping VAD obs")
     args = ap.parse_args()
@@ -4092,17 +4093,45 @@ def main() -> int:
         print(f"[fetch_obs] SWOB-ML: {len(swob)} obs", flush=True)
     except Exception as exc:
         print(f"[fetch_obs] Warning: SWOB-ML skipped ({exc})", flush=True)
-    for name, fn in (
-        ("US-METAR", lambda: fetch_us_metar_obs(bbox, cycle_utc=cyc, existing_coords=swob_coords, include_cloud_obs=args.fetch_cloud_obs)),
-        ("NDBC", lambda: fetch_ndbc_buoys(bbox, cycle_utc=cyc)),
-    ):
+
+    madis_got_sfc = False
+    madis_got_ua = False
+    if not args.no_madis:
         try:
-            got = fn()
-            rows.extend(got)
-            print(f"[fetch_obs] {name}: {len(got)} obs", flush=True)
+            mds = ("metar", "hfmetar", "maritime", "mesonet") if args.no_upper_air else (
+                "metar", "hfmetar", "maritime", "mesonet", "acars", "raob"
+            )
+            madis_rows = fetch_madis_obs(bbox, cyc, datasets=mds, include_cloud_obs=args.fetch_cloud_obs)
+            if madis_rows:
+                swob_bins = {
+                    (int(round(lat / 0.02)), int(round(lon / 0.02))) for lat, lon in swob_coords
+                }
+                kept_m = [
+                    r for r in madis_rows
+                    if not (
+                        r["type"] in ("T2m", "Q2m", "U10m", "V10m", "Psfc")
+                        and (int(round(r["lat"] / 0.02)), int(round(r["lon"] / 0.02))) in swob_bins
+                    )
+                ]
+                rows.extend(kept_m)
+                madis_got_sfc = any(r["station_id"].startswith("METAR_") for r in kept_m)
+                madis_got_ua = any(r["station_id"].startswith(("ACARS_", "RAOB_")) for r in kept_m)
+                print(f"[fetch_obs] NOAA MADIS total kept: {len(kept_m)} obs", flush=True)
         except Exception as exc:
-            print(f"[fetch_obs] Warning: {name} skipped ({exc})", flush=True)
-    if args.fetch_mesonets:
+            print(f"[fetch_obs] Warning: MADIS skipped ({exc})", flush=True)
+
+    if not madis_got_sfc:
+        for name, fn in (
+            ("US-METAR", lambda: fetch_us_metar_obs(bbox, cycle_utc=cyc, existing_coords=swob_coords, include_cloud_obs=args.fetch_cloud_obs)),
+            ("NDBC", lambda: fetch_ndbc_buoys(bbox, cycle_utc=cyc)),
+        ):
+            try:
+                got = fn()
+                rows.extend(got)
+                print(f"[fetch_obs] {name}: {len(got)} obs", flush=True)
+            except Exception as exc:
+                print(f"[fetch_obs] Warning: {name} skipped ({exc})", flush=True)
+    if args.fetch_mesonets and not madis_got_sfc:
         try:
             got = fetch_mesonet_obs(bbox, cycle_utc=cyc, synoptic_token=args.synoptic_token)
             rows.extend(got)
@@ -4124,13 +4153,17 @@ def main() -> int:
         except Exception as exc:
             print(f"[fetch_obs] Warning: GOES-ABI skipped ({exc})", flush=True)
     if not args.no_upper_air:
-        for name, fn in (
-            ("AMDAR", lambda: fetch_amdar_obs(bbox, cycle_utc=cyc)),
-            ("ACARS", lambda: fetch_acars_soundings(bbox, cycle_utc=cyc)),
+        ua_feeds = [
             ("NEXRAD-VAD", lambda: fetch_nexrad_vad_obs(bbox, cycle_utc=cyc)),
             ("GOES-AMV", lambda: fetch_goes_amv_obs(bbox, cycle_utc=cyc)),
-            ("RAOB", lambda: fetch_raob_sondes(bbox, cycle_utc=cyc)),
-        ):
+        ]
+        if not madis_got_ua:
+            ua_feeds = [
+                ("AMDAR", lambda: fetch_amdar_obs(bbox, cycle_utc=cyc)),
+                ("ACARS", lambda: fetch_acars_soundings(bbox, cycle_utc=cyc)),
+                ("RAOB", lambda: fetch_raob_sondes(bbox, cycle_utc=cyc)),
+            ] + ua_feeds
+        for name, fn in ua_feeds:
             try:
                 got = fn()
                 rows.extend(got)

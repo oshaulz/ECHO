@@ -50,6 +50,7 @@ from fetch_obs import (
     fetch_goes_abi_radiance_obs,
     fetch_goes_amv_obs,
     fetch_gps_ipw_obs,
+    fetch_madis_obs,
     fetch_mesonet_obs,
     fetch_ndbc_buoys,
     fetch_nexrad_vad_obs,
@@ -711,6 +712,7 @@ def main() -> int:
     p.add_argument("--fetch-obs", action="store_true", help="Fetch live SWOB-ML, METAR, NDBC buoys + 24/7 upper-air (AMDAR/ACARS/VAD/AMV/RAOB)")
     p.add_argument("--fetch-upper-air", action="store_true", help="Fetch live AMDAR/ACARS aircraft, NEXRAD VAD, GOES AMV, & 00Z/12Z RAOB sondes")
     p.add_argument("--no-upper-air", action="store_true", help="Skip upper-air obs when --fetch-obs is set")
+    p.add_argument("--no-madis", action="store_true", help="Disable default NOAA public MADIS NetCDF ingestion")
     p.add_argument("--no-vad", action="store_true", help="Skip NEXRAD Level-III VAD wind profiles")
     p.add_argument("--no-amv", action="store_true", help="Skip GOES-16/18 Atmospheric Motion Vectors (AMV)")
     p.add_argument("--fetch-cloud-obs", action="store_true", help="Emit METAR Ceil / ClrSky rows for HRRR cloud analysis")
@@ -1171,6 +1173,8 @@ def main() -> int:
 
     if args.fetch_obs or args.fetch_upper_air or args.fetch_gps_ipw or args.fetch_mesonets or args.fetch_goes_abi:
         rows = []
+        madis_got_sfc = False
+        madis_got_ua = False
         if args.fetch_obs:
             swob_coords: list[tuple[float, float]] = []
             try:
@@ -1180,35 +1184,62 @@ def main() -> int:
                 print(f"[echo-prep] Fetched {len(swob)} QA-passed ECCC SWOB-ML observations (cycle-matched)")
             except Exception as exc:
                 print(f"[echo-prep] Warning: SWOB-ML fetch failed ({exc})")
-            try:
-                metar = fetch_us_metar_obs(
-                    bbox, cycle_utc=cycle_utc, existing_coords=swob_coords,
-                    include_cloud_obs=args.fetch_cloud_obs,
-                )
-                rows.extend(metar)
-                print(f"[echo-prep] Fetched {len(metar)} QA-passed US/CA ASOS/METAR observations (deduplicated)")
-            except Exception as exc:
-                print(f"[echo-prep] Warning: US METAR fetch failed ({exc})")
-            try:
-                buoys = fetch_ndbc_buoys(bbox, cycle_utc=cycle_utc)
-                rows.extend(buoys)
-                print(f"[echo-prep] Fetched {len(buoys)} cycle-matched NDBC/GLOS buoy observations")
-            except Exception as exc:
-                print(f"[echo-prep] Warning: NDBC buoy fetch failed ({exc})")
+            if not getattr(args, "no_madis", False):
+                try:
+                    mds = ("metar", "hfmetar", "maritime", "mesonet") if args.no_upper_air else (
+                        "metar", "hfmetar", "maritime", "mesonet", "acars", "raob"
+                    )
+                    madis_rows = fetch_madis_obs(
+                        bbox, cycle_utc, datasets=mds, include_cloud_obs=args.fetch_cloud_obs,
+                    )
+                    if madis_rows:
+                        swob_bins = {
+                            (int(round(lat / 0.02)), int(round(lon / 0.02))) for lat, lon in swob_coords
+                        }
+                        kept_m = [
+                            r for r in madis_rows
+                            if not (
+                                r["type"] in ("T2m", "Q2m", "U10m", "V10m", "Psfc")
+                                and (int(round(r["lat"] / 0.02)), int(round(r["lon"] / 0.02))) in swob_bins
+                            )
+                        ]
+                        rows.extend(kept_m)
+                        madis_got_sfc = any(r["station_id"].startswith("METAR_") for r in kept_m)
+                        madis_got_ua = any(r["station_id"].startswith(("ACARS_", "RAOB_")) for r in kept_m)
+                        print(f"[echo-prep] Fetched {len(kept_m)} NOAA MADIS observations (metar/hfmetar/maritime/mesonet/acars/raob)")
+                except Exception as exc:
+                    print(f"[echo-prep] Warning: MADIS fetch failed ({exc})")
+            if not madis_got_sfc:
+                try:
+                    metar = fetch_us_metar_obs(
+                        bbox, cycle_utc=cycle_utc, existing_coords=swob_coords,
+                        include_cloud_obs=args.fetch_cloud_obs,
+                    )
+                    rows.extend(metar)
+                    print(f"[echo-prep] Fetched {len(metar)} QA-passed US/CA ASOS/METAR observations (deduplicated)")
+                except Exception as exc:
+                    print(f"[echo-prep] Warning: US METAR fetch failed ({exc})")
+                try:
+                    buoys = fetch_ndbc_buoys(bbox, cycle_utc=cycle_utc)
+                    rows.extend(buoys)
+                    print(f"[echo-prep] Fetched {len(buoys)} cycle-matched NDBC/GLOS buoy observations")
+                except Exception as exc:
+                    print(f"[echo-prep] Warning: NDBC buoy fetch failed ({exc})")
         if (args.fetch_upper_air or (args.fetch_obs and not args.no_upper_air)):
-            try:
-                amdar = fetch_amdar_obs(bbox, cycle_utc=cycle_utc)
-                rows.extend(amdar)
-                print(f"[echo-prep] Fetched {len(amdar)} QA-passed AMDAR/PIREP upper-air observations")
-            except Exception as exc:
-                print(f"[echo-prep] Warning: AMDAR fetch failed ({exc})")
-            try:
-                acars = fetch_acars_soundings(bbox, cycle_utc=cycle_utc)
-                rows.extend(acars)
-                if acars:
-                    print(f"[echo-prep] Fetched {len(acars)} QA-passed ACARS ascent/descent sounding observations")
-            except Exception as exc:
-                print(f"[echo-prep] Warning: ACARS fetch failed ({exc})")
+            if not madis_got_ua:
+                try:
+                    amdar = fetch_amdar_obs(bbox, cycle_utc=cycle_utc)
+                    rows.extend(amdar)
+                    print(f"[echo-prep] Fetched {len(amdar)} QA-passed AMDAR/PIREP upper-air observations")
+                except Exception as exc:
+                    print(f"[echo-prep] Warning: AMDAR fetch failed ({exc})")
+                try:
+                    acars = fetch_acars_soundings(bbox, cycle_utc=cycle_utc)
+                    rows.extend(acars)
+                    if acars:
+                        print(f"[echo-prep] Fetched {len(acars)} QA-passed ACARS ascent/descent sounding observations")
+                except Exception as exc:
+                    print(f"[echo-prep] Warning: ACARS fetch failed ({exc})")
             if not args.no_vad:
                 try:
                     vad = fetch_nexrad_vad_obs(bbox, cycle_utc=cycle_utc)
@@ -1225,13 +1256,14 @@ def main() -> int:
                         print(f"[echo-prep] Fetched {len(amv)} QA-passed GOES-16/18 AMV wind observations")
                 except Exception as exc:
                     print(f"[echo-prep] Warning: GOES AMV fetch failed ({exc})")
-            try:
-                raob = fetch_raob_sondes(bbox, cycle_utc=cycle_utc)
-                rows.extend(raob)
-                if raob:
-                    print(f"[echo-prep] Fetched {len(raob)} synoptic 00Z/12Z RAOB radiosonde observations")
-            except Exception as exc:
-                print(f"[echo-prep] Warning: RAOB fetch failed ({exc})")
+            if not madis_got_ua:
+                try:
+                    raob = fetch_raob_sondes(bbox, cycle_utc=cycle_utc)
+                    rows.extend(raob)
+                    if raob:
+                        print(f"[echo-prep] Fetched {len(raob)} synoptic 00Z/12Z RAOB radiosonde observations")
+                except Exception as exc:
+                    print(f"[echo-prep] Warning: RAOB fetch failed ({exc})")
         rows.extend(
             collect_wave2_obs(
                 bbox,
