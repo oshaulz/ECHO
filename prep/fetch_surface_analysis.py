@@ -1090,8 +1090,16 @@ def stamp_ims_snodas_snow(
     has_snow = land & ((cover_cur > np.float32(0.0)) | (depth_cur > np.float32(1.0e-4)) | (swe_cur > np.float32(0.1)))
     deep_snow = land & ((depth_cur >= np.float32(deep_snow_depth_m)) | (swe_cur >= np.float32(deep_snow_swe_kgm2)))
 
+    # Guard t_sn0 symmetrically with t_skin_prior (halfway blend when t_skin_prior < min(273.15, t_air) - 1.5 K;
+    # avoids one-sided min(t_skin_prior, t_air) cold bias while keeping deep snowpack <= 273.15 K).
+    t_sn_ref = np.minimum(np.float32(_T0_MELT), t_air)
+    t_skin_guard = np.where(
+        land & (t_skin_prior < (t_sn_ref - np.float32(1.5))),
+        np.float32(0.5) * (t_skin_prior + t_sn_ref),
+        t_skin_prior,
+    ).astype(np.float32)
     t_sn0_cand = np.clip(
-        np.minimum(np.float32(_T0_MELT), np.minimum(t_skin_prior, t_air)),
+        np.minimum(np.float32(_T0_MELT), t_skin_guard),
         np.float32(200.0),
         np.float32(_T0_MELT),
     ).astype(np.float32)

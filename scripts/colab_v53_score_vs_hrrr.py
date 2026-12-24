@@ -9,6 +9,7 @@ Q2m, U10m/V10m/WSPD10m, and storm hazards), writes JSON, and saves a 6-panel PNG
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import gzip
 import json
@@ -19,7 +20,7 @@ import sys
 import urllib.request
 
 import numpy as np
-from scipy.ndimage import uniform_filter
+from scipy.ndimage import distance_transform_edt, uniform_filter
 from scipy.spatial import cKDTree
 
 os.environ["HDF5_USE_FILE_LOCKING"] = "FALSE"
@@ -217,6 +218,255 @@ def read_hrrr_vars(init_utc: datetime, lead_h: int, cache_dir: Path) -> dict[str
             finally:
                 eccodes.codes_release(gid)
     return out if "lat" in out else None
+
+
+def _fetch_zarr_array_slice(
+    base_url: str,
+    rel_path: str,
+    t_idx: int | None,
+    timeout: int = 20,
+) -> np.ndarray | None:
+    """Fetch a single 2D slice (or full 2D array) from a public Zarr v2 HTTP store using numcodecs."""
+    try:
+        import numcodecs
+    except Exception:
+        return None
+
+    arr_url = f"{base_url.rstrip('/')}/{rel_path.strip('/')}"
+    try:
+        req = urllib.request.Request(arr_url + "/.zarray", headers={"User-Agent": "ECHO-v532-Verify/1.0"})
+        meta = json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8"))
+    except Exception:
+        return None
+
+    shape = tuple(int(s) for s in meta["shape"])
+    chunks = tuple(int(c) for c in meta["chunks"])
+    dtype = np.dtype(meta["dtype"])
+    order = meta.get("order", "C")
+    sep = meta.get("dimension_separator", ".")
+    comp_cfg = meta.get("compressor")
+    compressor = numcodecs.get_codec(comp_cfg) if comp_cfg is not None else None
+    fill_val = meta.get("fill_value", np.nan)
+
+    if len(shape) == 3:
+        if t_idx is None or t_idx < 0 or t_idx >= shape[0]:
+            return None
+        ny, nx = shape[1], shape[2]
+        ct, cy, cx = chunks
+        it_c = t_idx // ct
+        it_in = t_idx % ct
+        n_cy = (ny + cy - 1) // cy
+        n_cx = (nx + cx - 1) // cx
+        keys = [(iy, ix, f"{it_c}{sep}{iy}{sep}{ix}") for iy in range(n_cy) for ix in range(n_cx)]
+    elif len(shape) == 2:
+        ny, nx = shape[0], shape[1]
+        cy, cx = chunks
+        it_in = None
+        n_cy = (ny + cy - 1) // cy
+        n_cx = (nx + cx - 1) // cx
+        keys = [(iy, ix, f"{iy}{sep}{ix}") for iy in range(n_cy) for ix in range(n_cx)]
+    else:
+        return None
+
+    out = np.full((ny, nx), np.nan if np.issubdtype(dtype, np.floating) else 0, dtype=np.float32)
+
+    def _get_chunk(item: tuple[int, int, str]) -> tuple[int, int, np.ndarray | None]:
+        iy, ix, key = item
+        url = f"{arr_url}/{key}"
+        for _ in range(2):
+            try:
+                rq = urllib.request.Request(url, headers={"User-Agent": "ECHO-v532-Verify/1.0"})
+                raw = urllib.request.urlopen(rq, timeout=timeout).read()
+                buf = compressor.decode(raw) if compressor is not None else raw
+                arr = np.frombuffer(buf, dtype=dtype).reshape(chunks, order=order)
+                slc = arr[it_in] if it_in is not None else arr
+                return iy, ix, np.asarray(slc, dtype=np.float32)
+            except Exception:
+                pass
+        return iy, ix, None
+
+    ok_chunks = 0
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        for iy, ix, blk in pool.map(_get_chunk, keys):
+            if blk is None:
+                continue
+            ok_chunks += 1
+            y0, y1 = iy * cy, min(ny, (iy + 1) * cy)
+            x0, x1 = ix * cx, min(nx, (ix + 1) * cx)
+            out[y0:y1, x0:x1] = blk[: y1 - y0, : x1 - x0]
+
+    if ok_chunks == 0:
+        return None
+    if fill_val is not None and isinstance(fill_val, (int, float)) and not math.isnan(float(fill_val)):
+        out = np.where(out == np.float32(fill_val), np.nan, out)
+    return out
+
+
+def _read_hrrr_seb_grib2(init_utc: datetime, lead_h: int, cache_dir: Path, timeout: int = 30) -> dict[str, np.ndarray] | None:
+    """Fallback HRRR SEB reader via .idx HTTP Range requests on noaa-hrrr-bdp-pds."""
+    try:
+        import eccodes
+    except Exception:
+        return None
+
+    ymd = init_utc.strftime("%Y%m%d")
+    hh = init_utc.strftime("%H")
+    fn = f"hrrr.t{hh}z.wrfsfcf{lead_h:02d}.grib2"
+    base_url = f"https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.{ymd}/conus/{fn}"
+    dst = cache_dir / "hrrr_seb" / f"{ymd}_{fn}.seb"
+    if not (dst.exists() and dst.stat().st_size > 10_000):
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            req = urllib.request.Request(base_url + ".idx", headers={"User-Agent": "ECHO-v532-Verify/1.0"})
+            idx_txt = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", errors="ignore")
+            entries: list[tuple[int, str]] = []
+            for ln in idx_txt.splitlines():
+                parts = ln.split(":")
+                if len(parts) >= 6 and parts[1].isdigit():
+                    entries.append((int(parts[1]), ln))
+            want = (
+                ":DSWRF:surface:",
+                ":SHTFL:surface:",
+                ":LHTFL:surface:",
+                ":HPBL:surface:",
+                ":TMP:surface:",
+                ":TMP:2 m above ground:",
+                ":SPFH:2 m above ground:",
+                ":WEASD:surface:",
+                ":LAND:surface:",
+            )
+            chunks = bytearray()
+            for i, (start_b, ln) in enumerate(entries):
+                if any(pat in ln for pat in want):
+                    end_b = entries[i + 1][0] - 1 if (i + 1) < len(entries) else ""
+                    r_req = urllib.request.Request(
+                        base_url,
+                        headers={"User-Agent": "ECHO-v532-Verify/1.0", "Range": f"bytes={start_b}-{end_b}"},
+                    )
+                    with urllib.request.urlopen(r_req, timeout=timeout) as resp:
+                        chunks.extend(resp.read())
+            if len(chunks) <= 10_000:
+                return None
+            tmp = dst.with_suffix(".seb.part")
+            tmp.write_bytes(bytes(chunks))
+            tmp.replace(dst)
+        except Exception:
+            return None
+
+    out: dict[str, np.ndarray] = {}
+    with open(dst, "rb") as f:
+        while True:
+            gid = eccodes.codes_grib_new_from_file(f)
+            if gid is None:
+                break
+            try:
+                sn = str(eccodes.codes_get(gid, "shortName")).lower()
+                tol = str(eccodes.codes_get(gid, "typeOfLevel"))
+                lvl = int(eccodes.codes_get(gid, "level"))
+                ni = int(eccodes.codes_get(gid, "Ni"))
+                nj = int(eccodes.codes_get(gid, "Nj"))
+                vals = eccodes.codes_get_values(gid).reshape(nj, ni).astype(np.float32)
+                if sn in ("sdswrf", "dswrf") and tol == "surface":
+                    out["dswrf"] = vals
+                elif sn in ("ishf", "shtfl") and tol == "surface":
+                    out["hfx"] = vals
+                elif sn in ("slhtf", "lhtfl") and tol == "surface":
+                    out["lhfx"] = vals
+                elif sn in ("blh", "hpbl") and tol == "surface":
+                    out["pblh"] = vals
+                elif sn in ("t", "tmp") and tol == "surface":
+                    out["t_skin"] = vals
+                elif sn == "2t" and tol == "heightAboveGround" and lvl == 2:
+                    out["t2m"] = vals
+                elif sn == "2sh" and tol == "heightAboveGround" and lvl == 2:
+                    out["q2m"] = vals * np.float32(1000.0)
+                elif sn in ("sdwe", "weasd") and tol == "surface":
+                    out["swe"] = vals
+                elif sn in ("lsm", "land") and tol == "surface":
+                    out["land"] = vals
+            except Exception:
+                pass
+            finally:
+                eccodes.codes_release(gid)
+    return out if ("hfx" in out and "t2m" in out) else None
+
+
+def fetch_hrrr_seb_hour(
+    init_utc: datetime,
+    lead_h: int,
+    cache_dir: Path,
+    *,
+    land_cache: dict[str, np.ndarray | None] | None = None,
+) -> dict[str, np.ndarray] | None:
+    """Fetch HRRR hourly SEB fields (DSWRF, SHTFL, LHTFL, HPBL, T2m, Q2m, Tsfc, WEASD, LAND).
+
+    Tries public HRRR Zarr (s3://hrrrzarr) first with local .npz caching, gracefully falls back
+    to HRRR GRIB2 .idx byte-range downloads, and returns None cleanly if unavailable/offline.
+    """
+    ymd = init_utc.strftime("%Y%m%d")
+    hh = init_utc.strftime("%H")
+    npz_path = cache_dir / "hrrr_seb" / f"{ymd}_{hh}z_f{lead_h:02d}_seb.npz"
+    if npz_path.exists() and npz_path.stat().st_size > 10_000:
+        try:
+            with np.load(npz_path) as d:
+                return {k: d[k].astype(np.float32) for k in d.files}
+        except Exception:
+            pass
+
+    seb: dict[str, np.ndarray] = {}
+    base_fcst = f"https://hrrrzarr.s3.amazonaws.com/sfc/{ymd}/{ymd}_{hh}z_fcst.zarr"
+    base_anl = f"https://hrrrzarr.s3.amazonaws.com/sfc/{ymd}/{ymd}_{hh}z_anl.zarr"
+    t_idx = lead_h - 1  # hrrrzarr forecast_period starts at 1 (f001 -> idx 0)
+
+    zarr_vars = {
+        "dswrf": "surface/DSWRF/surface/DSWRF",
+        "hfx": "surface/SHTFL/surface/SHTFL",
+        "lhfx": "surface/LHTFL/surface/LHTFL",
+        "pblh": "surface/HPBL/surface/HPBL",
+        "t2m": "2m_above_ground/TMP/2m_above_ground/TMP",
+        "q2m": "2m_above_ground/SPFH/2m_above_ground/SPFH",
+        "t_skin": "surface/TMP/surface/TMP",
+        "swe": "surface/WEASD/surface/WEASD",
+    }
+    if lead_h >= 1:
+        probe = _fetch_zarr_array_slice(base_fcst, zarr_vars["hfx"], t_idx)
+        if probe is not None:
+            seb["hfx"] = probe
+            for key, rel in zarr_vars.items():
+                if key == "hfx":
+                    continue
+                arr = _fetch_zarr_array_slice(base_fcst, rel, t_idx)
+                if arr is not None:
+                    seb[key] = arr * np.float32(1000.0) if key == "q2m" else arr
+            if land_cache is not None and land_cache.get("land") is not None:
+                seb["land"] = land_cache["land"]
+            else:
+                l_arr = _fetch_zarr_array_slice(base_fcst, "surface/LAND/surface/LAND", t_idx)
+                if l_arr is None:
+                    l_arr = _fetch_zarr_array_slice(base_anl, "surface/LAND/surface/LAND", None)
+                if l_arr is not None:
+                    seb["land"] = l_arr
+                    if land_cache is not None:
+                        land_cache["land"] = l_arr
+
+    # Graceful fallback to HRRR GRIB2 .idx range download if Zarr unavailable or missing core vars
+    if not ("hfx" in seb and "lhfx" in seb and "t2m" in seb):
+        grib_seb = _read_hrrr_seb_grib2(init_utc, lead_h, cache_dir)
+        if grib_seb is not None:
+            for k, v in grib_seb.items():
+                seb.setdefault(k, v)
+            if land_cache is not None and "land" in seb and land_cache.get("land") is None:
+                land_cache["land"] = seb["land"]
+
+    if "hfx" not in seb or "t2m" not in seb:
+        return None
+
+    try:
+        npz_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(npz_path, **seb)
+    except Exception:
+        pass
+    return seb
 
 
 def fss_and_fbi(fcst: np.ndarray, obs: np.ndarray, thresh: float, radius_cells: int, mask: np.ndarray) -> tuple[float, float, float]:
@@ -429,6 +679,15 @@ def main() -> int:
                 ok[m] = True
         return vals, ok
 
+    # Precompute Euclidean distance to nearest model land pixel [km] for open-water (>9 km) vs coastal-pier (<=9 km) split
+    dx_attr = float(f.attrs["dx"]) if "dx" in f.attrs else None
+    if dx_attr is not None and np.isfinite(dx_attr) and dx_attr > 10.0:
+        dx_km = dx_attr / 1000.0
+    else:
+        dlat_km = float(np.nanmedian(np.abs(np.diff(lat, axis=0)))) * 111.195
+        dx_km = max(0.5, dlat_km)
+    dist_to_land_km = (distance_transform_edt(land < 0.5) * dx_km).astype(np.float32)
+
     # Fetch HRRR for requested leads and build CONUS overlap mask + HRRR->ECHO index map
     hrrr_data: dict[int, dict[str, np.ndarray]] = {}
     for l in leads:
@@ -613,13 +872,18 @@ def main() -> int:
             if vname == "T2m":
                 lm_v, _ = sample_echo_pts(land, la, lo)
                 sw_v = sample_echo_pts(snow_swe[idx_e].astype(np.float32), la, lo)[0] if snow_swe is not None else np.zeros_like(lm_v)
+                dist_v, _ = sample_echo_pts(dist_to_land_km, la, lo)
+                is_buoy = np.array([str(r.get("station_id", "")).startswith("BUOY_") for r in vr], dtype=bool)
                 splits = {}
-                for sname, smask in [
-                    ("land_snow", ok & (lm_v >= 0.5) & (sw_v >= 1.0)),
-                    ("land_nosnow", ok & (lm_v >= 0.5) & (sw_v < 1.0)),
-                    ("water", ok & (lm_v < 0.5)),
+                for sname, smask, min_n in [
+                    ("land_snow", ok & (lm_v >= 0.5) & (sw_v >= 1.0), 10),
+                    ("land_nosnow", ok & (lm_v >= 0.5) & (sw_v < 1.0), 10),
+                    ("water", ok & (lm_v < 0.5), 10),
+                    ("open_water", ok & (lm_v < 0.5) & is_buoy & (dist_v > 9.0), 5),
+                    ("coastal_pier", ok & (lm_v < 0.5) & is_buoy & (dist_v <= 9.0), 5),
+                    ("metar_on_water", ok & (lm_v < 0.5) & (~is_buoy), 5),
                 ]:
-                    if smask.sum() >= 10:
+                    if smask.sum() >= min_n:
                         sde, sdh = ev[smask] - ov[smask], hv[smask] - ov[smask]
                         splits[sname] = {
                             "n": int(smask.sum()),
@@ -629,43 +893,105 @@ def main() -> int:
                             "hrrr_bias": round(float(np.mean(sdh)), 2),
                         }
                 scorecard["surface"][k]["T2m_split"] = splits
-                if splits:
+                primary_keys = [sn for sn in ("land_snow", "land_nosnow", "water") if sn in splits]
+                water_keys = [sn for sn in ("open_water", "coastal_pier", "metar_on_water") if sn in splits]
+                if primary_keys:
                     sp_str = " | ".join(
-                        f"{sn}(n={v['n']}): ECHO {v['echo_rmse']:.2f}/{v['echo_bias']:+.2f} vs HRRR {v['hrrr_rmse']:.2f}/{v['hrrr_bias']:+.2f}"
-                        for sn, v in splits.items()
+                        f"{sn}(n={splits[sn]['n']}): ECHO {splits[sn]['echo_rmse']:.2f}/{splits[sn]['echo_bias']:+.2f} vs HRRR {splits[sn]['hrrr_rmse']:.2f}/{splits[sn]['hrrr_bias']:+.2f}"
+                        for sn in primary_keys
                     )
                     print(f"       split: {sp_str}", flush=True)
+                if water_keys:
+                    w_str = " | ".join(
+                        f"{sn}(n={splits[sn]['n']}): ECHO {splits[sn]['echo_rmse']:.2f}/{splits[sn]['echo_bias']:+.2f} vs HRRR {splits[sn]['hrrr_rmse']:.2f}/{splits[sn]['hrrr_bias']:+.2f}"
+                        for sn in water_keys
+                    )
+                    print(f"       water_split (>9km/<=9km/METAR): {w_str}", flush=True)
 
-    # 4) CONUS Diurnal Surface Energy Balance & PBL Diagnostic Table (v5.3.1 Daytime Verification)
+    # 4) CONUS Diurnal Surface Energy Balance & PBL Diagnostic Table (v5.3.2 Hourly SEB vs HRRR Zarr)
     if "hfx_mean" in f and "lhfx_mean" in f and "pblh_mean" in f:
-        print("\n=== 4. CONUS DIURNAL FLUX & PBLH DIAGNOSTICS ===", flush=True)
+        print("\n=== 4. CONUS DIURNAL FLUX, RADIATION & PBLH DIAGNOSTICS (ECHO vs HRRR) ===", flush=True)
+        has_swd = "sw_down_mean" in f
+        has_tskin = "t_skin_mean" in f
+        has_swe = "snow_swe_mean" in f
+
+        seb_leads = sorted({h for h in (3, 6, 9, 10, 11, 12, 13, 14, 15, 18, *leads) if h in lead_to_idx})
+
         lat_s = lat[::4, ::4]
         lon_s = lon[::4, ::4]
         lm_s = land[::4, ::4]
-        c_land = (lat_s >= 25.0) & (lat_s <= 49.0) & (lon_s >= -124.0) & (lon_s <= -68.0) & (lm_s >= 0.5)
-        c_wat = (lat_s >= 25.0) & (lat_s <= 49.0) & (lon_s >= -124.0) & (lon_s <= -68.0) & (lm_s < 0.5)
+        in_conus_e = (lat_s >= 25.0) & (lat_s <= 49.0) & (lon_s >= -124.0) & (lon_s <= -68.0)
+        c_land = in_conus_e & (lm_s >= 0.5)
+        c_wat = in_conus_e & (lm_s < 0.5)
         c_e = c_land & (lon_s >= -90.0)
         c_c = c_land & (lon_s >= -105.0) & (lon_s < -90.0)
         c_w = c_land & (lon_s < -105.0)
-        scorecard["diurnal_diag"] = {}
-        print("  lead(UTC) | HFX_land LHFX_land PBLH_land | HFX_E HFX_C HFX_W |  T2m_E  T2m_C  T2m_W | Q2m_land | HFX_wat PBLH_wat", flush=True)
-        def _safe_mean(arr, mask, nd):
-            return round(float(np.nanmean(arr[mask])), nd) if np.any(mask) else None
-        def _fmt(val, spec, width):
+
+        h_in_conus = (h_lat >= 25.0) & (h_lat <= 49.0) & (h_lon >= -124.0) & (h_lon <= -68.0)
+
+        def _safe_mean(arr: np.ndarray | None, mask: np.ndarray, nd: int) -> float | None:
+            if arr is None or not np.any(mask):
+                return None
+            vals = arr[mask]
+            vals = vals[np.isfinite(vals)]
+            return round(float(np.mean(vals)), nd) if vals.size > 0 else None
+
+        def _fmt(val: float | None, spec: str, width: int) -> str:
             return format(val, spec) if val is not None else "N/A".rjust(width)
-        for l in leads:
+
+        def _seb_stats(
+            swd: np.ndarray | None,
+            hfx: np.ndarray | None,
+            lhfx: np.ndarray | None,
+            pblh: np.ndarray | None,
+            t2c: np.ndarray | None,
+            q2g: np.ndarray | None,
+            ts_t2: np.ndarray | None,
+            mask: np.ndarray,
+        ) -> dict[str, float | None]:
+            return {
+                "sw_dn": _safe_mean(swd, mask, 1),
+                "hfx": _safe_mean(hfx, mask, 1),
+                "lhfx": _safe_mean(lhfx, mask, 1),
+                "pblh": _safe_mean(pblh, mask, 1),
+                "t2m_c": _safe_mean(t2c, mask, 2),
+                "q2m_gkg": _safe_mean(q2g, mask, 3),
+                "ts_minus_t2": _safe_mean(ts_t2, mask, 2),
+            }
+
+        scorecard["diurnal_diag"] = {}
+        scorecard["seb_vs_hrrr"] = {}
+        hrrr_land_cache: dict[str, np.ndarray | None] = {"land": None}
+        hrrr_seb_by_lead: dict[int, dict[str, np.ndarray]] = {}
+        for l in seb_leads:
+            hs = fetch_hrrr_seb_hour(init_utc, l, cache_dir, land_cache=hrrr_land_cache)
+            if hs is not None:
+                hrrr_seb_by_lead[l] = hs
+
+        print("  -- 4A. ECHO CONUS Summary (f003..f018) --", flush=True)
+        print("  lead(UTC) |  SW_dn HFX_land LHFX_land PBLH_land  Ts-T2 | HFX_E HFX_C HFX_W |  T2m_E  T2m_C  T2m_W | Q2m_land | HFX_wat PBLH_wat", flush=True)
+        for l in seb_leads:
             idx_e = lead_to_idx[l]
             vutc = init_utc + timedelta(hours=l)
             hfx = f["hfx_mean"][idx_e, ::4, ::4].astype(np.float32)
             lhfx = f["lhfx_mean"][idx_e, ::4, ::4].astype(np.float32)
             pblh = f["pblh_mean"][idx_e, ::4, ::4].astype(np.float32)
-            t2c = f["t2m_mean"][idx_e, ::4, ::4].astype(np.float32) - 273.15
-            q2g = f["q2m_mean"][idx_e, ::4, ::4].astype(np.float32) * 1000.0
+            t2k = f["t2m_mean"][idx_e, ::4, ::4].astype(np.float32)
+            t2c = t2k - np.float32(273.15)
+            q2g = f["q2m_mean"][idx_e, ::4, ::4].astype(np.float32) * np.float32(1000.0)
+            swd = f["sw_down_mean"][idx_e, ::4, ::4].astype(np.float32) if has_swd else None
+            ts_t2 = (f["t_skin_mean"][idx_e, ::4, ::4].astype(np.float32) - t2k) if has_tskin else None
+            swe_s = f["snow_swe_mean"][idx_e, ::4, ::4].astype(np.float32) if has_swe else np.zeros_like(lm_s)
+            c_snow = c_land & (swe_s >= np.float32(1.0))
+            c_nosnow = c_land & (swe_s < np.float32(1.0))
+
             rec = {
                 "valid_utc": vutc.strftime("%HZ"),
+                "sw_down_land": _safe_mean(swd, c_land, 1),
                 "hfx_land": _safe_mean(hfx, c_land, 1),
                 "lhfx_land": _safe_mean(lhfx, c_land, 1),
                 "pblh_land": _safe_mean(pblh, c_land, 1),
+                "ts_minus_t2_land": _safe_mean(ts_t2, c_land, 2),
                 "hfx_east": _safe_mean(hfx, c_e, 1),
                 "hfx_cent": _safe_mean(hfx, c_c, 1),
                 "hfx_west": _safe_mean(hfx, c_w, 1),
@@ -678,12 +1004,80 @@ def main() -> int:
             }
             scorecard["diurnal_diag"][f"f{l:03d}"] = rec
             print(
-                f"  f{l:03d} ({rec['valid_utc']}) | {_fmt(rec['hfx_land'], '+8.1f', 8)} {_fmt(rec['lhfx_land'], '+9.1f', 9)} {_fmt(rec['pblh_land'], '9.1f', 9)} | "
+                f"  f{l:03d} ({rec['valid_utc']}) | {_fmt(rec['sw_down_land'], '6.1f', 6)} {_fmt(rec['hfx_land'], '+8.1f', 8)} "
+                f"{_fmt(rec['lhfx_land'], '+9.1f', 9)} {_fmt(rec['pblh_land'], '9.1f', 9)} {_fmt(rec['ts_minus_t2_land'], '+6.2f', 6)} | "
                 f"{_fmt(rec['hfx_east'], '+5.1f', 5)} {_fmt(rec['hfx_cent'], '+5.1f', 5)} {_fmt(rec['hfx_west'], '+5.1f', 5)} | "
                 f"{_fmt(rec['t2m_east_c'], '+6.2f', 6)} {_fmt(rec['t2m_cent_c'], '+6.2f', 6)} {_fmt(rec['t2m_west_c'], '+6.2f', 6)} | "
                 f"{_fmt(rec['q2m_land_gkg'], '8.3f', 8)} | {_fmt(rec['hfx_wat'], '+7.1f', 7)} {_fmt(rec['pblh_wat'], '8.1f', 8)}",
                 flush=True,
             )
+
+            e_reg = {
+                "all_land": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_land),
+                "east": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_e),
+                "cent": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_c),
+                "west": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_w),
+                "snow": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_snow),
+                "nosnow": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_nosnow),
+            }
+            h_reg: dict[str, dict[str, float | None]] = {}
+            hs = hrrr_seb_by_lead.get(l)
+            if hs is not None:
+                hlm = hs.get("land")
+                if hlm is not None and hlm.shape == h_lat.shape:
+                    h_land = h_in_conus & (hlm >= np.float32(0.5))
+                else:
+                    h_land = h_in_conus
+                h_e = h_land & (h_lon >= -90.0)
+                h_c = h_land & (h_lon >= -105.0) & (h_lon < -90.0)
+                h_w = h_land & (h_lon < -105.0)
+                hswe = hs.get("swe")
+                h_snow = h_land & (hswe >= np.float32(1.0)) if hswe is not None else np.zeros_like(h_land)
+                h_nosnow = h_land & (hswe < np.float32(1.0)) if hswe is not None else h_land
+                ht2k = hs.get("t2m")
+                ht2c = (ht2k - np.float32(273.15)) if ht2k is not None else None
+                hts_t2 = (hs["t_skin"] - ht2k) if ("t_skin" in hs and ht2k is not None) else None
+                h_reg = {
+                    "all_land": _seb_stats(hs.get("dswrf"), hs.get("hfx"), hs.get("lhfx"), hs.get("pblh"), ht2c, hs.get("q2m"), hts_t2, h_land),
+                    "east": _seb_stats(hs.get("dswrf"), hs.get("hfx"), hs.get("lhfx"), hs.get("pblh"), ht2c, hs.get("q2m"), hts_t2, h_e),
+                    "cent": _seb_stats(hs.get("dswrf"), hs.get("hfx"), hs.get("lhfx"), hs.get("pblh"), ht2c, hs.get("q2m"), hts_t2, h_c),
+                    "west": _seb_stats(hs.get("dswrf"), hs.get("hfx"), hs.get("lhfx"), hs.get("pblh"), ht2c, hs.get("q2m"), hts_t2, h_w),
+                    "snow": _seb_stats(hs.get("dswrf"), hs.get("hfx"), hs.get("lhfx"), hs.get("pblh"), ht2c, hs.get("q2m"), hts_t2, h_snow),
+                    "nosnow": _seb_stats(hs.get("dswrf"), hs.get("hfx"), hs.get("lhfx"), hs.get("pblh"), ht2c, hs.get("q2m"), hts_t2, h_nosnow),
+                }
+            scorecard["seb_vs_hrrr"][f"f{l:03d}"] = {
+                "valid_utc": vutc.strftime("%HZ"),
+                "echo": e_reg,
+                "hrrr": h_reg if h_reg else None,
+            }
+
+        # Print Section 4B side-by-side Regional (E/C/W) & Snow/Nosnow SEB comparison vs HRRR
+        print("\n  -- 4B. Regional (E/C/W) & Snow/Nosnow Diurnal SEB: ECHO vs HRRR --", flush=True)
+        for reg_key, reg_label in (
+            ("all_land", "CONUS LAND ALL"),
+            ("east", "EAST (lon >= -90)"),
+            ("cent", "CENTRAL (-105 <= lon < -90)"),
+            ("west", "WEST (lon < -105)"),
+            ("snow", "SNOW (SWE >= 1 kg/m2)"),
+            ("nosnow", "SNOW-FREE (SWE < 1 kg/m2)"),
+        ):
+            print(f"  [{reg_label}]", flush=True)
+            print("    lead(UTC) |     SW_dn (E / H) |       HFX (E / H) |      LHFX (E / H) |      PBLH (E / H) |       T2m (E / H) |      Q2m (E / H) |     Ts-T2 (E / H)", flush=True)
+            for l in seb_leads:
+                entry = scorecard["seb_vs_hrrr"][f"f{l:03d}"]
+                er = entry["echo"][reg_key]
+                hr = entry["hrrr"][reg_key] if entry["hrrr"] is not None else {}
+                print(
+                    f"    f{l:03d} ({entry['valid_utc']}) | "
+                    f"{_fmt(er.get('sw_dn'), '6.1f', 6)} / {_fmt(hr.get('sw_dn'), '6.1f', 6)} | "
+                    f"{_fmt(er.get('hfx'), '+6.1f', 6)} / {_fmt(hr.get('hfx'), '+6.1f', 6)} | "
+                    f"{_fmt(er.get('lhfx'), '+6.1f', 6)} / {_fmt(hr.get('lhfx'), '+6.1f', 6)} | "
+                    f"{_fmt(er.get('pblh'), '6.1f', 6)} / {_fmt(hr.get('pblh'), '6.1f', 6)} | "
+                    f"{_fmt(er.get('t2m_c'), '+6.2f', 6)} / {_fmt(hr.get('t2m_c'), '+6.2f', 6)} | "
+                    f"{_fmt(er.get('q2m_gkg'), '5.2f', 5)} / {_fmt(hr.get('q2m_gkg'), '5.2f', 5)} | "
+                    f"{_fmt(er.get('ts_minus_t2'), '+5.2f', 5)} / {_fmt(hr.get('ts_minus_t2'), '+5.2f', 5)}",
+                    flush=True,
+                )
 
     f.close()
     Path(args.out_json).write_text(json.dumps(scorecard, indent=2) + "\n")

@@ -6957,6 +6957,56 @@ int main(int argc, char* argv[]) {
                               m_clk.valid_time_utc == "2026-12-05T00:00:00Z" &&
                               std::abs(m_clk.utc_hour) < 1e-6 && std::abs(m_clk.day_of_year - 339.0) < 1e-6,
                           "v5.2 (16E): FGAT records exact arrival-time yb & solves positive innovation; boost manifest & clock handoff exact");
+
+                    // [16F] v5.3.2 P1-2: FGAT bypass for MW_TB and GPSRO (prevents zero yb_vals from clobbering GPU innovations!)
+                    {
+                        echo::State fs_mw(fcfg16);
+                        fs_mw.init_moisture_from_ref(fr16);
+                        Kokkos::deep_copy(fs_mw.sfc.land_mask, echo::Real(1.0));
+                        Kokkos::deep_copy(fs_mw.sfc.t_skin, echo::Real(282.0));
+                        Kokkos::deep_copy(fs_mw.sfc.t2m, echo::Real(282.0));
+
+                        // Evaluate exact background MW_TB (ch 3 = 54.4 GHz) & GPSRO (4 km) via a 1st pass or realistic obs
+                        echo::da::Observation o_mw{};
+                        o_mw.x_m = static_cast<echo::Real>(5.5 * fcfg16.dx);
+                        o_mw.y_m = static_cast<echo::Real>(5.5 * fcfg16.dy);
+                        o_mw.z_m = echo::Real(3.0);  // Channel 3 (54.4 GHz O2 mid-trop)
+                        o_mw.value = echo::Real(240.0);
+                        o_mw.error_std = echo::Real(1.0);
+                        o_mw.land_mask = echo::Real(1.0);
+                        o_mw.type = static_cast<int>(echo::da::ObsType::MW_TB);
+                        o_mw.time_s = echo::Real(60.0);
+                        o_mw.aux_param = echo::Real(15.0);  // 15 deg zenith
+
+                        echo::da::Observation o_ro{};
+                        o_ro.x_m = static_cast<echo::Real>(4.5 * fcfg16.dx);
+                        o_ro.y_m = static_cast<echo::Real>(4.5 * fcfg16.dy);
+                        o_ro.z_m = echo::Real(4000.0);
+                        o_ro.value = echo::Real(0.011);
+                        o_ro.error_std = echo::Real(0.0005);
+                        o_ro.land_mask = echo::Real(1.0);
+                        o_ro.type = static_cast<int>(echo::da::ObsType::GPSRO);
+                        o_ro.time_s = echo::Real(60.0);
+                        o_ro.aux_param = echo::Real(90.0);
+
+                        std::vector<echo::da::Observation> sat_obs = {o_early, o_mw, o_ro};
+                        echo::da::EnsembleObsTrajectory sat_traj(sat_obs, 1);
+                        // Record trajectory (MW_TB and GPSRO get yb_vals=0.0 in record_obs_slot; T2m gets 282.0)
+                        echo::da::record_obs_slot(fg16, fr16, fs_mw, 0.0, 30.0, sat_traj);
+                        echo::da::record_obs_slot(fg16, fr16, fs_mw, 60.0, 30.0, sat_traj);
+
+                        echo::io::Balanced3DVarConfig vcfg_sat{};
+                        echo::io::Balanced3DVarStats vst_sat{};
+                        echo::io::apply_balanced_3dvar_deterministic(
+                            fg16, fr16, sat_obs, fs_mw, nullptr, vcfg_sat, &vst_sat,
+                            nullptr, nullptr, nullptr, &sat_traj, nullptr);
+                        std::cout << "  [16F] v5.3.2 FGAT Sat Bypass: used=" << vst_sat.n_obs_used
+                                  << " (MW=" << vst_sat.n_mw_used << ", GPSRO=" << vst_sat.n_gpsro_used
+                                  << "), used_4d_traj=" << vst_sat.used_4d_traj << "\n";
+                        check(vst_sat.used_4d_traj && vst_sat.n_mw_used == 1 && vst_sat.n_gpsro_used == 1 &&
+                                  vst_sat.cost_monotone,
+                              "v5.3.2 (16F): FGAT bypass rescues MW_TB & GPSRO from 0.0 trajectory clobber");
+                    }
                 }
             }
 
