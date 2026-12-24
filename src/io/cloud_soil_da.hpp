@@ -264,7 +264,7 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback(
         grid, ref, dt3, dq3, state, precip_1h_mm, theta_wilt, theta_fc, day_of_year, utc_hour);
 }
 
-// 2. Lean HRRR Cloud Analysis — All-NA GOES-IR + METAR Ceilometer Clearing & Stratus Building
+// 2. GSD Cloud Analysis (based on NOAA/GSD HRRR; Benjamin et al., 2016) — All-NA GOES-IR + METAR Ceilometer Clearing & Stratus Building
 //    Step 1: GOES-IR above-top & inversion-safe full clearing (ensemble-mean T_skin, zero MRMS-cov handcuff).
 //    Step 2: METAR Ceil (14) / ClrSky (15) clearing below min(3658 m, z_ceil) EVEN under high cirrus +
 //            non-precipitating stratus building at exact 1.00 * qsat (TRAP-DA-3); protects radar echoes & theta_p.

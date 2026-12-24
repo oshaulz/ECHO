@@ -624,7 +624,7 @@ bool run_cloud_analysis_if_enabled(const echo::Grid& grid,
     }
     auto cst = echo::io::apply_hrrr_cloud_analysis(grid, ref, state, goes_bt, echo_mask, obs);
     if (cst.n_goes_cleared_cols > 0 || cst.n_metar_cleared_cols > 0 || cst.n_stratus_built_cols > 0) {
-        std::cout << "  CloudDA   : Lean HRRR cloud analysis (GOES_clr=" << cst.n_goes_cleared_cols
+        std::cout << "  CloudDA   : GSD Cloud Analysis (GOES_clr=" << cst.n_goes_cleared_cols
                   << ", METAR_clr=" << cst.n_metar_cleared_cols
                   << ", stratus_built=" << cst.n_stratus_built_cols << ")\n";
         return true;
@@ -687,7 +687,7 @@ void print_usage() {
               << "  --det-3dvar           Force Deterministic Balanced GPU 3D-Var on cold-start / n_ens=1 runs\n"
               << "  --ls-blend-alpha <A>  Scale-selective 2D DCT-II parent blending weight on warm cycles [0..1]\n"
               << "  --caldas-soil-da      Enable CaLDAS/HRRR dRH2 -> root-zone q_soil & 3-layer T_soil feedback\n"
-              << "  --cloud-analysis      Force Lean HRRR GOES-IR + METAR Ceil/ClrSky cloud analysis\n"
+              << "  --cloud-analysis      Force GSD Cloud Analysis (GOES-IR + METAR Ceil/ClrSky, based on HRRR)\n"
               << "  --mrms-goes <file>    Full-domain MRMS+GOES NetCDF-4 (Pass A storm init + aloft clear-air)\n"
               << "  --lh-iau-radar <file> Guarded pre-forecast radar latent-heating IAU NetCDF-4 (pre-cycling only)\n"
               << "  --lh-iau-radar-end <f> Optional end-of-leg radar NetCDF-4 for moving-storm LH-IAU interpolation\n"
@@ -1618,7 +1618,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 std::cout << ")\n";
             }
         }
-        // 7c2. Lean HRRR Cloud Analysis (auto-enabled with --mrms-goes, Ceil/ClrSky obs, or --cloud-analysis)
+        // 7c2. GSD Cloud Analysis (based on NOAA/GSD HRRR; auto-enabled with --mrms-goes, Ceil/ClrSky obs, or --cloud-analysis)
         if (run_cloud_analysis_if_enabled(*grid, *ref, mrms_goes_path, fused_radar_path, all_obs, enable_cloud_analysis, *state)) {
             radar_or_cloud_modified = true;
         }
@@ -2479,7 +2479,7 @@ int run_real_case(int argc, char* argv[]) {
             }
         }
 
-        // 5b2. Lean HRRR Cloud Analysis (RK3-HEVI)
+        // 5b2. GSD Cloud Analysis (based on NOAA/GSD HRRR; RK3-HEVI)
         if (run_cloud_analysis_if_enabled(*grid, *ref, mrms_goes_path, fused_radar_path, all_obs, enable_cloud_analysis, *state)) {
             radar_or_cloud_modified = true;
         }
