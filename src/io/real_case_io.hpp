@@ -442,7 +442,7 @@ void couple_soil_from_bg_thp0(const Grid& grid,
 
 // Load 2D GOES-IR brightness temperature [K] and 2D radar-echo protection mask (1 where column-max
 // radar dBZ >= 10 dBZ, with 1D lat/lon gap-fill, 2-cell dilation, and optional fused_radar_path union)
-// onto ECHO interior (ny, nx) for Lean HRRR Cloud Analysis (0 B 3D VRAM).
+// onto ECHO interior (ny, nx) for GSD Cloud Analysis (based on NOAA/GSD HRRR; 0 B 3D VRAM).
 bool load_goes_ir_and_echo_mask(const std::string& path,
                                 const Grid& grid,
                                 View2D<float>& goes_ir_bt_out,
