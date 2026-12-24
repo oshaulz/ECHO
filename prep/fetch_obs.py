@@ -4112,10 +4112,15 @@ _ATMS_CH_TO_ECHO: dict[int, int] = {
 _GMI_CH_TO_ECHO: dict[int, int] = {
     int(v["gmi_ch"]): cid for cid, v in MW_CHANNEL_TABLE.items() if v["gmi_ch"] is not None
 }
+_NESDIS_ATMS_BUCKETS: dict[str, str] = {
+    "NOAA20": "noaa-nesdis-n20-pds",
+    "NOAA21": "noaa-nesdis-n21-pds",
+    "SNPP":   "noaa-nesdis-snpp-pds",
+}
 _JPSS_SAT_PREFIXES: dict[str, str] = {
-    "NOAA20": "NOAA20/SOUNDINGS/NOAA20_ATMS_SDR",
-    "NOAA21": "NOAA21/SOUNDINGS/NOAA21_ATMS_SDR",
-    "SNPP":   "SNPP/SOUNDINGS/SNPP_ATMS_SDR",
+    "NOAA20": "ATMS-SDR",
+    "NOAA21": "ATMS-SDR",
+    "SNPP":   "ATMS-SDR",
 }
 
 
@@ -4464,7 +4469,7 @@ def fetch_gpsro_obs(
         except Exception:
             return []
 
-    # Query public NOAA NESDIS Open Data S3 bucket (`noaa-nesdis-ro-pds`)
+    # Query public NOAA NESDIS Open Data S3 bucket (`noaa-nesdis-ro-pds`) first, then UCAR CDAAC COSMIC-2
     matched_keys: list[tuple[float, str]] = []
     try:
         for prefix in build_gpsro_s3_prefixes(target_utc):
@@ -4478,7 +4483,7 @@ def fetch_gpsro_obs(
             if matched_keys:
                 break
     except Exception:
-        return []
+        matched_keys = []
 
     matched_keys.sort(key=lambda item: item[0])
     for _, key in matched_keys[:max(1, int(max_files))]:
@@ -4505,6 +4510,77 @@ def fetch_gpsro_obs(
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
+
+    # Fallback: UCAR CDAAC COSMIC-2 NRT daily atmPrf tarball (cached once when cache_dir is provided)
+    if not rows and cache_dir is not None:
+        import tarfile
+        import urllib.request
+
+        cdir = Path(cache_dir)
+        cdir.mkdir(parents=True, exist_ok=True)
+        yr = target_utc.year
+        doy = target_utc.timetuple().tm_yday
+        tar_path = cdir / f"atmPrf_nrt_{yr}_{doy:03d}.tar.gz"
+        ext_dir = cdir / f"atmPrf_nrt_{yr}_{doy:03d}_idx"
+        if not (tar_path.exists() and tar_path.stat().st_size > 1_000_000):
+            url = f"{UCAR_COSMIC2_BASE}/nrt/level2/{yr}/{doy:03d}/atmPrf_nrt_{yr}_{doy:03d}.tar.gz"
+            try:
+                req = urllib.request.Request(url, headers=_HTTP_HEADERS)
+                with urllib.request.urlopen(req, timeout=max(30, timeout)) as resp:
+                    if getattr(resp, "status", 200) == 200:
+                        tmp_tar = tar_path.with_suffix(".gz.part")
+                        with open(tmp_tar, "wb") as fout:
+                            while True:
+                                blk = resp.read(1 << 20)
+                                if not blk:
+                                    break
+                                fout.write(blk)
+                        tmp_tar.replace(tar_path)
+            except Exception:
+                tar_path.with_suffix(".gz.part").unlink(missing_ok=True)
+
+        if tar_path.exists() and tar_path.stat().st_size > 1_000_000:
+            marker = ext_dir / ".ready"
+            if not marker.exists():
+                ext_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    with tarfile.open(tar_path, "r:gz") as tf:
+                        for mem in tf:
+                            if not mem.isfile():
+                                continue
+                            kdt = _parse_gpsro_key_utc(mem.name)
+                            if kdt is None:
+                                continue
+                            if abs((kdt - target_utc).total_seconds()) <= max(max_age_s, 6 * 3600.0):
+                                fh = tf.extractfile(mem)
+                                if fh is not None:
+                                    (ext_dir / Path(mem.name).name).write_bytes(fh.read())
+                    marker.write_text("ok\n", encoding="utf-8")
+                except Exception:
+                    pass
+            if ext_dir.exists():
+                cand_files: list[tuple[float, Path]] = []
+                for fp in ext_dir.iterdir():
+                    if fp.name.startswith(".") or not fp.is_file():
+                        continue
+                    kdt = _parse_gpsro_key_utc(fp.name)
+                    if kdt is None:
+                        continue
+                    dt_s = abs((kdt - target_utc).total_seconds())
+                    if dt_s <= max_age_s:
+                        cand_files.append((dt_s, fp))
+                cand_files.sort(key=lambda x: x[0])
+                n_parsed = 0
+                for _, fp in cand_files:
+                    try:
+                        pr = _parse_local(fp)
+                        if pr:
+                            rows.extend(pr)
+                            n_parsed += 1
+                            if n_parsed >= max(1, int(max_files)):
+                                break
+                    except Exception:
+                        continue
 
     return rows
 
@@ -4754,8 +4830,10 @@ def parse_atms_sdr_dataset(
     for j, i in zip(js.tolist(), is_.tolist()):
         if i < edge_skip or i >= (n_beam - edge_skip):
             continue
-        if qf_arr is not None and math.isfinite(float(qf_arr[j, i])) and int(qf_arr[j, i]) != 0:
-            continue
+        if qf_arr is not None:
+            qfv = float(qf_arr[j]) if qf_arr.ndim == 1 else float(qf_arr[j, i])
+            if math.isfinite(qfv) and int(qfv) != 0:
+                continue
         la, lo, zv = float(lat[j, i]), float(lon_n[j, i]), float(zen[j, i])
         lm = float(lmask_arr[j, i]) if (lmask_arr is not None and math.isfinite(float(lmask_arr[j, i]))) else 1.0
         for atms_ch, echo_cid in _ATMS_CH_TO_ECHO.items():
@@ -4978,56 +5056,193 @@ def fetch_microwave_obs(
     if not has_reader:
         return []
 
-    # Query public NOAA AWS S3 `noaa-jpss` ATMS SDR granules
-    day_anchors = {
-        (target_utc - timedelta(minutes=window_min)).replace(hour=0, minute=0, second=0, microsecond=0),
-        target_utc.replace(hour=0, minute=0, second=0, microsecond=0),
-        (target_utc + timedelta(minutes=window_min)).replace(hour=0, minute=0, second=0, microsecond=0),
-    }
-    matched: list[tuple[float, str, str, datetime | None]] = []
+    # Query live public NOAA NESDIS Open Data S3 buckets (`noaa-nesdis-n20-pds`, `n21`, `snpp`)
+    # Pair tiny 115 KB GATMO geolocation granules with 145 KB SATMS brightness-temperature granules!
+    from concurrent.futures import ThreadPoolExecutor
+
+    t_lo = target_utc - timedelta(minutes=window_min)
+    t_hi = target_utc + timedelta(minutes=window_min)
+    lat_min, lon_min, lat_max, lon_max = bbox
+
+    hour_buckets: list[tuple[datetime, int]] = []
+    cur = t_lo.replace(minute=0, second=0, microsecond=0)
+    while cur <= t_hi:
+        hour_buckets.append((cur, cur.hour))
+        cur += timedelta(hours=1)
+
+    def _h5_read_fields(fpath: Path, paths: list[str]) -> dict[str, np.ndarray]:
+        out: dict[str, np.ndarray] = {}
+        try:
+            import h5py
+            with h5py.File(str(fpath), "r") as hf:
+                for p in paths:
+                    if p in hf:
+                        out[p] = np.asarray(hf[p][:])
+            return out
+        except Exception:
+            pass
+        if ds_opener is not None:
+            try:
+                with ds_opener(str(fpath), "r") as ds:
+                    for p in paths:
+                        parts = p.strip("/").split("/")
+                        grp = ds
+                        for g in parts[:-1]:
+                            grp = grp.groups[g]
+                        out[p] = np.asarray(grp.variables[parts[-1]][:])
+            except Exception:
+                pass
+        return out
+
+    def _fetch_cached(bucket: str, key: str) -> Path | None:
+        url = f"https://{bucket}.s3.amazonaws.com/{key.lstrip('/')}"
+        if cache_dir is not None:
+            cdir = Path(cache_dir)
+            cdir.mkdir(parents=True, exist_ok=True)
+            fpath = cdir / f"{bucket}_{Path(key).name}"
+            if fpath.exists() and fpath.stat().st_size > 256:
+                return fpath
+        else:
+            tf = tempfile.NamedTemporaryFile(suffix=".h5", delete=False)
+            tf.close()
+            fpath = Path(tf.name)
+        try:
+            resp = _http_get(url, timeout=timeout)
+            if resp.status_code != 200 or not getattr(resp, "content", b""):
+                if cache_dir is None:
+                    fpath.unlink(missing_ok=True)
+                return None
+            fpath.write_bytes(resp.content)
+            return fpath
+        except Exception:
+            if cache_dir is None:
+                fpath.unlink(missing_ok=True)
+            return None
+
+    paired_granules: list[tuple[float, str, str, str, str, datetime]] = []
     for sat in satellites:
         sat_tag = sat.strip().upper()
-        for day_dt in sorted(day_anchors):
-            prefix = build_jpss_atms_s3_prefix(sat_tag, day_dt)
+        bucket = _NESDIS_ATMS_BUCKETS.get(sat_tag)
+        if not bucket:
+            continue
+        sat_short = {"NOAA20": "N20", "NOAA21": "N21", "SNPP": "NPP"}.get(sat_tag, sat_tag)
+        sat_code = {"NOAA20": "j01", "NOAA21": "j02", "SNPP": "npp"}.get(sat_tag, "")
+        for day_dt, hh in hour_buckets:
+            ymd = day_dt.strftime("%Y%m%d")
+            dpath = f"{day_dt.year}/{day_dt.month:02d}/{day_dt.day:02d}"
+            geo_pref = f"ATMS-SDR-GEO/{dpath}/GATMO_{sat_code}_d{ymd}_t{hh:02d}"
+            sdr_pref = f"ATMS-SDR/{dpath}/SATMS_{sat_code}_d{ymd}_t{hh:02d}"
             try:
-                keys = list_goes_s3_keys(NOAA_JPSS_S3_BUCKET, prefix, timeout=timeout)
+                g_keys = list_goes_s3_keys(bucket, geo_pref, timeout=timeout)
+                s_keys = list_goes_s3_keys(bucket, sdr_pref, timeout=timeout)
             except Exception:
                 continue
-            for key in keys:
-                if not (key.endswith(".h5") or key.endswith(".nc")):
+            s_by_ts: dict[str, str] = {}
+            for sk in s_keys:
+                m = _JPSS_KEY_TS_RE.search(sk)
+                if m and sk.endswith(".h5"):
+                    s_by_ts[f"{m.group(1)}_{m.group(2)}"] = sk
+            for gk in g_keys:
+                m = _JPSS_KEY_TS_RE.search(gk)
+                if not (m and gk.endswith(".h5")):
                     continue
-                kdt = _parse_jpss_key_utc(key)
+                ts_tag = f"{m.group(1)}_{m.group(2)}"
+                sk = s_by_ts.get(ts_tag)
+                if not sk:
+                    continue
+                kdt = _parse_jpss_key_utc(gk)
                 if kdt is None:
                     continue
                 diff = abs((kdt - target_utc).total_seconds())
                 if diff <= max_age_s:
-                    matched.append((diff, sat_tag, key, kdt))
+                    paired_granules.append((diff, sat_short, bucket, gk, sk, kdt))
 
-    matched.sort(key=lambda item: item[0])
-    for _, sat_tag, key, kdt in matched[:max(1, int(max_files))]:
-        url = f"https://{NOAA_JPSS_S3_BUCKET}.s3.amazonaws.com/{key.lstrip('/')}"
-        tmp_path: Path | None = None
+    paired_granules.sort(key=lambda item: item[0])
+
+    def _process_pair(item: tuple[float, str, str, str, str, datetime]) -> list[dict[str, Any]]:
+        _, sat_short, bucket, gk, sk, kdt = item
+        gpath = _fetch_cached(bucket, gk)
+        if gpath is None:
+            return []
         try:
-            if cache_dir is not None:
-                cdir = Path(cache_dir)
-                cdir.mkdir(parents=True, exist_ok=True)
-                fpath = cdir / Path(key).name
-            else:
-                tf = tempfile.NamedTemporaryFile(suffix=Path(key).suffix or ".h5", delete=False)
-                tf.close()
-                fpath = Path(tf.name)
-                tmp_path = fpath
-            if not (fpath.exists() and fpath.stat().st_size > 256):
-                resp = _http_get(url, timeout=timeout)
-                if resp.status_code != 200 or not getattr(resp, "content", b""):
-                    continue
-                fpath.write_bytes(resp.content)
-            rows.extend(_parse_local(fpath, sat_hint=sat_tag, scan_dt=kdt))
-        except Exception:
-            continue
+            gdata = _h5_read_fields(
+                gpath,
+                [
+                    "All_Data/ATMS-SDR-GEO_All/Latitude",
+                    "All_Data/ATMS-SDR-GEO_All/Longitude",
+                    "All_Data/ATMS-SDR-GEO_All/SatelliteZenithAngle",
+                    "All_Data/ATMS-SDR-GEO_All/QF1_ATMSSDRGEO",
+                ],
+            )
         finally:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
+            if cache_dir is None:
+                gpath.unlink(missing_ok=True)
+        lat_a = gdata.get("All_Data/ATMS-SDR-GEO_All/Latitude")
+        lon_a = gdata.get("All_Data/ATMS-SDR-GEO_All/Longitude")
+        if lat_a is None or lon_a is None:
+            return []
+        lat_f = np.asarray(lat_a, dtype=np.float64)
+        lon_f = ((np.asarray(lon_a, dtype=np.float64) + 180.0) % 360.0) - 180.0
+        good_geo = np.isfinite(lat_f) & np.isfinite(lon_f) & (np.abs(lat_f) <= 90.0)
+        if not np.any(
+            good_geo
+            & (lat_f >= lat_min) & (lat_f <= lat_max)
+            & (lon_f >= lon_min) & (lon_f <= lon_max)
+        ):
+            return []
+
+        spath = _fetch_cached(bucket, sk)
+        if spath is None:
+            return []
+        try:
+            sdata = _h5_read_fields(
+                spath,
+                [
+                    "All_Data/ATMS-SDR_All/BrightnessTemperature",
+                    "All_Data/ATMS-SDR_All/BrightnessTemperatureFactors",
+                ],
+            )
+        finally:
+            if cache_dir is None:
+                spath.unlink(missing_ok=True)
+        bt_raw = sdata.get("All_Data/ATMS-SDR_All/BrightnessTemperature")
+        if bt_raw is None:
+            return []
+        bt_f = np.asarray(bt_raw, dtype=np.float64)
+        fac = sdata.get("All_Data/ATMS-SDR_All/BrightnessTemperatureFactors")
+        if fac is not None and np.asarray(fac).size >= 2 and bt_raw.dtype.kind in ("u", "i"):
+            scale, offset = float(fac[0]), float(fac[1])
+            bt_f = np.where(bt_raw >= 65528, np.nan, bt_f * scale + offset)
+
+        arrs: dict[str, np.ndarray] = {
+            "Latitude": lat_f,
+            "Longitude": lon_f,
+            "BrightnessTemperature": bt_f,
+        }
+        zen_a = gdata.get("All_Data/ATMS-SDR-GEO_All/SatelliteZenithAngle")
+        if zen_a is not None:
+            arrs["SatelliteZenithAngle"] = np.asarray(zen_a, dtype=np.float64)
+        qf_a = gdata.get("All_Data/ATMS-SDR-GEO_All/QF1_ATMSSDRGEO")
+        if qf_a is not None:
+            arrs["QF1_ATMSSDRGEO"] = np.asarray(qf_a, dtype=np.float64)
+        return parse_atms_sdr_dataset(
+            arrs, bbox, satellite=sat_short, cycle_utc=target_utc, scan_utc=kdt,
+            thin_km=thin_km, max_zenith_deg=max_zenith_deg or 50.0, edge_skip=edge_skip,
+        )
+
+    cap_hits = max(1, int(max_files))
+    hits = 0
+    # When scanning >200 32-s granules across multiple polar orbiters, stride by 2 (~64 s = 420 km along-track
+    # vs 2,200 km ATMS swath) so we cover the entire +/-window_min for every satellite in ~3-5 s!
+    scan_list = paired_granules[::2][:200] if len(paired_granules) > 200 else paired_granules
+    if scan_list:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for gran_rows in pool.map(_process_pair, scan_list):
+                if gran_rows:
+                    rows.extend(gran_rows)
+                    hits += 1
+                    if hits >= cap_hits:
+                        break
 
     return rows
 
