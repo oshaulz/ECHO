@@ -5049,6 +5049,7 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
     const double psfc_max_dz = cfg.psfc_max_dz_m;
     const bool coast_block = cfg.var_coast_block;
     const double z_sponge_cap = grid.cfg.z_top - std::max(3000.0, 0.25 * grid.cfg.z_top);
+    const double z_ro_max     = grid.cfg.z_top + 10000.0;
 
     auto z_s = grid.z_s; auto z_w = grid.z_w; auto dz_s = grid.dz_s;
     auto thbar = ref.theta_bar; auto pibar = ref.pi_bar; auto rhobar = ref.rho_bar;
@@ -5243,7 +5244,7 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
         } else if (tp == da::ObsType::GPSRO) {
             const double h_imp = static_cast<double>(o.z_m);
             if (!Kokkos::isfinite(o.value) || o.value <= Real(0.0) || o.value > Real(0.1) ||
-                !Kokkos::isfinite(h_imp) || h_imp < 0.0 || h_imp > grid.cfg.z_top + 10000.0) {
+                !Kokkos::isfinite(h_imp) || h_imp < 0.0 || h_imp > z_ro_max) {
                 d_status(m) = -1; return;
             }
             it.abi_ch = -1;

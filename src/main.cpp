@@ -330,14 +330,63 @@ void init_optional_dual_res_envar(const echo::Grid& grid,
         Kokkos::deep_copy(z_lev, h_z);
     }
 
+    echo::View2D<echo::Real> lm_s, ht_s;
+    if (dcfg.enable_coastal_mask || dcfg.enable_terrain_weights) {
+        if (dcfg.enable_coastal_mask)    lm_s = echo::View2D<echo::Real>("main.dualres_lms", ny_s, nx_s);
+        if (dcfg.enable_terrain_weights) ht_s = echo::View2D<echo::Real>("main.dualres_hts", ny_s, nx_s);
+        const bool do_lm = dcfg.enable_coastal_mask;
+        const bool do_ht = dcfg.enable_terrain_weights;
+        auto v_lm = state.sfc.land_mask;
+        auto v_ht = grid.h_topo;
+        Kokkos::parallel_for(
+            "main.dualres_sample_sfc",
+            Kokkos::MDRangePolicy<echo::ExecSpace,
+                                  Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+                {0, 0}, {ny_s, nx_s}),
+            KOKKOS_LAMBDA(int js, int is) {
+                const int jf = (ny_s <= 1 || ny <= 1) ? 0
+                    : Kokkos::max(0, Kokkos::min(ny - 1, static_cast<int>(Kokkos::floor(
+                        (static_cast<double>(js) + 0.5) * (static_cast<double>(ny) / static_cast<double>(ny_s))))));
+                const int if_ = (nx_s <= 1 || nx <= 1) ? 0
+                    : Kokkos::max(0, Kokkos::min(nx - 1, static_cast<int>(Kokkos::floor(
+                        (static_cast<double>(is) + 0.5) * (static_cast<double>(nx) / static_cast<double>(nx_s))))));
+                if (do_lm) lm_s(js, is) = v_lm(ng + jf, ng + if_);
+                if (do_ht) ht_s(js, is) = v_ht(ng + jf, ng + if_);
+            });
+    }
+
     auto op = std::make_unique<echo::da::DualResEnVarOp>();
-    op->initialize(dcfg, z_lev);
+    op->initialize(dcfg, z_lev, lm_s, ht_s);
 
     bool loaded_geps = false;
     if (!t1.dual_res_geps_path.empty()) {
         echo::da::CoarseEnsembleMembers geps_mem;
         if (echo::da::CoarseEnsembleStepper::load_geps_ensemble_netcdf(
                 t1.dual_res_geps_path, n_mem, nz, ny_c, nx_c, geps_mem)) {
+            // Convert GEPS surface pressure from Pascals (> 1000 Pa) to dimensionless Exner pi
+            // so xp_psfc_ matches VarPhys::f3(0, 0, ...) Exner units in apply_B_ens_dual_packed5!
+            auto g_ps = geps_mem.psfc;
+            const int g_ne = g_ps.extent_int(0);
+            double max_ps = 0.0;
+            Kokkos::parallel_reduce(
+                "main.dualres_geps_psmax",
+                echo::make_policy_3d({0, 0, 0}, {g_ne, ny_c, nx_c}),
+                KOKKOS_LAMBDA(int m, int jc, int ic, double& lmax) {
+                    const double v = static_cast<double>(g_ps(m, jc, ic));
+                    if (v > lmax) lmax = v;
+                },
+                Kokkos::Max<double>(max_ps));
+            if (max_ps > 1000.0) {
+                const double p0_d  = double(echo::phys::p0);
+                const double rd_cp = double(echo::phys::Rd) / double(echo::phys::cp);
+                Kokkos::parallel_for(
+                    "main.dualres_geps_ps2pi",
+                    echo::make_policy_3d({0, 0, 0}, {g_ne, ny_c, nx_c}),
+                    KOKKOS_LAMBDA(int m, int jc, int ic) {
+                        const double ps_pa = Kokkos::max(1000.0, static_cast<double>(g_ps(m, jc, ic)));
+                        g_ps(m, jc, ic) = static_cast<echo::Real>(Kokkos::pow(ps_pa / p0_d, rd_cp));
+                    });
+            }
             op->build_perturbations(geps_mem);
             loaded_geps = true;
         } else {
@@ -370,6 +419,9 @@ void init_optional_dual_res_envar(const echo::Grid& grid,
                 });
             echo::da::CoarseStepperConfig scfg{};
             scfg.n_ens = n_mem;
+            // Convert 35 Pa default psfc perturbation std into dimensionless Exner pi units (~1.0e-4)
+            // to match VarPhys::f3(0, 0, ...) Exner units in apply_B_ens_dual_packed5!
+            scfg.amp_psfc_std_pa = 35.0 / ((double(echo::phys::cp) / double(echo::phys::Rd)) * double(echo::phys::p0));
             auto stepper = std::make_unique<echo::da::CoarseEnsembleStepper>();
             stepper->init_from_coarse_background(*op, bg_c, scfg);
             stepper->bind_to_operator(*op);
@@ -1158,6 +1210,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                     *grid, *ref, leg_obs, *state, &dycore.helmholtz(), vcfg, &vstats,
                     &dycore.scratch_rhs(), &dycore.scratch_dphi(),
                     ens_bg_ptr, use_fgat_now ? &fgat_traj : nullptr, &varbc_state);
+                leg_dual_op.reset();
+                leg_dual_stepper.reset();
                 if (n_ass > 0) {
                     if (vstats.n_abi_used > 0 && t1.enable_varbc) {
                         varbc_updated = true;
@@ -1272,6 +1326,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 *grid, *ref, all_obs, *state, &dycore.helmholtz(), vcfg, &vstats,
                 &dycore.scratch_rhs(), &dycore.scratch_dphi(),
                 ens_bg_ptr, nullptr, &varbc_state);
+            cold_dual_op.reset();
+            cold_dual_stepper.reset();
             if (n_assimilated > 0) {
                 if (vstats.n_abi_used > 0 && t1.enable_varbc) varbc_updated = true;
                 save_varbc_now("post-3DVar");
@@ -1400,6 +1456,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 *grid, *ref, all_obs, *state, &dycore.helmholtz(), vcfg, &vstats,
                 &dycore.scratch_rhs(), &dycore.scratch_dphi(),
                 state.get(), nullptr, &varbc_state);
+            warm_dual_op.reset();
+            warm_dual_stepper.reset();
             if (hybrid_obs_used > 0) {
                 has_hybrid_mean = true;
                 hybrid_psfc_used = vstats.n_psfc_used;
@@ -1776,6 +1834,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 *grid, *ref, obs_4d_traj.obs_host, *state, &dycore.helmholtz(), vcfg_4d, &vstats_4d,
                 &dycore.scratch_rhs(), &dycore.scratch_dphi(),
                 state.get(), &obs_4d_traj, &varbc_state);
+            dual_4d_op.reset();
+            dual_4d_stepper.reset();
             if (n_4de > 0) {
                 has_4denvar_mean = true;
                 psfc_4denvar = vstats_4d.n_psfc_used;
@@ -2285,6 +2345,8 @@ int run_real_case(int argc, char* argv[]) {
             const int n_assimilated = echo::io::apply_balanced_3dvar_deterministic(
                 *grid, *ref, all_obs, *state, nullptr, vcfg, &vstats, nullptr, nullptr,
                 ens_bg_ptr, nullptr, &varbc_state);
+            rk3_dual_op.reset();
+            rk3_dual_stepper.reset();
             if (n_assimilated > 0) {
                 if (vstats.n_abi_used > 0 && t1_opts.enable_varbc) varbc_updated = true;
                 if (!eff_varbc_out.empty() && t1_opts.enable_varbc &&
