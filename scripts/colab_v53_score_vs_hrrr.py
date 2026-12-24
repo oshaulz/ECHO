@@ -100,15 +100,68 @@ def fetch_mrms_field(dt_utc: datetime, product: str, cache_dir: Path) -> tuple[n
     return lats, lons, vals
 
 
-def read_hrrr_vars(init_utc: datetime, lead_h: int, cache_dir: Path) -> dict[str, np.ndarray] | None:
-    import eccodes
-
+def download_hrrr_subset(init_utc: datetime, lead_h: int, cache_dir: Path, timeout: int = 30) -> Path | None:
+    """Download only the 8 needed HRRR surface fields via .idx HTTP Range requests (~8 MB vs 157 MB!)."""
     ymd = init_utc.strftime("%Y%m%d")
     hh = init_utc.strftime("%H")
     fn = f"hrrr.t{hh}z.wrfsfcf{lead_h:02d}.grib2"
-    url = f"https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.{ymd}/conus/{fn}"
-    dst = cache_dir / "hrrr" / f"{ymd}_{fn}"
-    if not download_file(url, dst, timeout=45):
+    base_url = f"https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.{ymd}/conus/{fn}"
+    dst = cache_dir / "hrrr" / f"{ymd}_{fn}.sub"
+    if dst.exists() and dst.stat().st_size > 10_000:
+        return dst
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        req = urllib.request.Request(base_url + ".idx", headers={"User-Agent": "ECHO-v53-Verify/1.0"})
+        idx_txt = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", errors="ignore")
+        entries: list[tuple[int, str]] = []
+        for ln in idx_txt.splitlines():
+            parts = ln.split(":")
+            if len(parts) >= 6 and parts[1].isdigit():
+                entries.append((int(parts[1]), ln))
+        if not entries:
+            raise RuntimeError("Empty .idx")
+        want_patterns = (
+            ":REFC:entire atmosphere:",
+            ":TMP:2 m above ground:",
+            ":SPFH:2 m above ground:",
+            ":UGRD:10 m above ground:",
+            ":VGRD:10 m above ground:",
+            f":APCP:surface:0-{lead_h} hour acc",
+            ":CAPE:surface:",
+            ":GUST:surface:",
+        )
+        chunks = bytearray()
+        for i, (start_b, ln) in enumerate(entries):
+            if any(pat in ln for pat in want_patterns):
+                end_b = entries[i + 1][0] - 1 if (i + 1) < len(entries) else ""
+                r_req = urllib.request.Request(
+                    base_url,
+                    headers={
+                        "User-Agent": "ECHO-v53-Verify/1.0",
+                        "Range": f"bytes={start_b}-{end_b}",
+                    },
+                )
+                with urllib.request.urlopen(r_req, timeout=timeout) as resp:
+                    chunks.extend(resp.read())
+        if len(chunks) > 10_000:
+            tmp = dst.with_suffix(".sub.part")
+            tmp.write_bytes(bytes(chunks))
+            tmp.replace(dst)
+            return dst
+    except Exception as exc:
+        print(f"[v53-score] Note: HRRR .idx range fetch fallback for {fn} ({exc})", flush=True)
+
+    full_dst = cache_dir / "hrrr" / f"{ymd}_{fn}"
+    if download_file(base_url, full_dst, timeout=90):
+        return full_dst
+    return None
+
+
+def read_hrrr_vars(init_utc: datetime, lead_h: int, cache_dir: Path) -> dict[str, np.ndarray] | None:
+    import eccodes
+
+    dst = download_hrrr_subset(init_utc, lead_h, cache_dir)
+    if dst is None:
         return None
     out: dict[str, np.ndarray] = {}
     with open(dst, "rb") as f:
@@ -138,7 +191,6 @@ def read_hrrr_vars(init_utc: datetime, lead_h: int, cache_dir: Path) -> dict[str
                 elif sn == "10v" and tol == "heightAboveGround" and lvl == 10:
                     out["v10m"] = eccodes.codes_get_values(gid).reshape(nj, ni).astype(np.float32)
                 elif sn == "tp" and step_type == "accum":
-                    # Keep total run accumulation (longest stepRange)
                     sr = str(eccodes.codes_get(gid, "stepRange"))
                     if sr.startswith("0-") or "tp" not in out:
                         out["tp"] = eccodes.codes_get_values(gid).reshape(nj, ni).astype(np.float32)
@@ -329,8 +381,15 @@ def main() -> int:
     lon = f["lon"][:].astype(np.float32)
     land = f["land_mask"][:].astype(np.float32)
     snow_swe = f["snow_swe_mean"][:] if "snow_swe_mean" in f else None
-    times_s = f["time"][:] if "time" in f else np.arange(f["t2m_mean"].shape[0]) * 3600.0
+    if "time_s" in f:
+        times_s = np.asarray(f["time_s"][:], dtype=np.float64)
+    elif "time" in f and float(np.nanmax(np.abs(f["time"][:]))) > 0.0:
+        times_s = np.asarray(f["time"][:], dtype=np.float64)
+    else:
+        times_s = np.arange(f["t2m_mean"].shape[0], dtype=np.float64) * 3600.0
+    times_s = times_s - times_s[0]
     lead_to_idx = {int(round(float(t) / 3600.0)): i for i, t in enumerate(times_s)}
+    print(f"[v53-score] Forecast time leads (h): {sorted(lead_to_idx.keys())}", flush=True)
     leads = [l for l in leads if l in lead_to_idx]
     ny, nx = lat.shape
 
@@ -432,7 +491,10 @@ def main() -> int:
             arr = sample_mrms_to_grid(q[0], q[1], q[2], lat_b, lon_b)
             mrms_qpe_1h[hh] = np.where(np.isfinite(arr) & (arr >= 0.0), arr, np.nan)
 
-    qpf_var = "precip_mm_mean" if "precip_mm_mean" in f else ("rain_accum_mean" if "rain_accum_mean" in f else None)
+    qpf_var = next(
+        (v for v in ("precip_total_mean", "precip_mm_mean", "rain_accum_mean") if v in f),
+        None,
+    )
     for w0, w1 in ((0, 6), (6, 12), (12, 18), (0, 18)):
         if qpf_var is None or w1 not in lead_to_idx or w1 not in hrrr_data or "tp" not in hrrr_data[w1]:
             continue
