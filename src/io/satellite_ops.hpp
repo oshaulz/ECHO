@@ -79,7 +79,7 @@ struct GPSROOperator {
         const double P_hPa = 0.01 * Pk;
         const double e_hPa = (qvk / (eps_v + qvk)) * P_hPa;
         const double N_raw = k1 * (P_hPa / Tk) + k2 * (e_hPa / (Tk * Tk));
-        return Kokkos::max(kRefractMin, N_raw);
+        return Kokkos::max(double(kRefractMin), N_raw);
     }
 
     // Smith-Weintraub refractivity N + exact derivatives w.r.t. (T [K], qv [kg/kg], P [Pa])
@@ -105,7 +105,7 @@ struct GPSROOperator {
         const double inv_T  = 1.0 / Tk;
         const double inv_T2 = inv_T * inv_T;
         const double N_raw  = k1 * P_hPa * inv_T + k2 * e_hPa * inv_T2;
-        const double N      = Kokkos::max(kRefractMin, N_raw);
+        const double N      = Kokkos::max(double(kRefractMin), N_raw);
         const double n_act  = (N_raw > kRefractMin) ? 1.0 : 0.0;
 
         dN_dT  = n_act * dT_act * (-(k1 * P_hPa * inv_T2) - 2.0 * k2 * e_hPa * inv_T2 * inv_T);
@@ -173,9 +173,9 @@ struct GPSROOperator {
         if (a_target <= 0.0 || h1 <= h_target + kEpsNode || h1 <= h0 + kEpsNode) return 0.0;
 
         const double dx_raw = h1 - h0;
-        const double dx     = Kokkos::max(kDxMin, dx_raw);
+        const double dx     = Kokkos::max(double(kDxMin), dx_raw);
         const double k_raw  = (Kokkos::log(N0) - Kokkos::log(N1)) / dx;
-        const double kval   = Kokkos::max(kKvalMin, Kokkos::min(kKvalMax, k_raw));
+        const double kval   = Kokkos::max(double(kKvalMin), Kokkos::min(double(kKvalMax), k_raw));
 
         const bool above_a = (h0 > h_target + kEpsNode);
         const double d_lo  = above_a ? (h0 - h_target) : 0.0;
@@ -208,10 +208,10 @@ struct GPSROOperator {
         if (a_target <= 0.0 || h1 <= h_target + kEpsNode || h1 <= h0 + kEpsNode) return 0.0;
 
         const double dx_raw = h1 - h0;
-        const double dx     = Kokkos::max(kDxMin, dx_raw);
-        const double dx_act = (dx_raw > kDxMin) ? 1.0 : 0.0;
+        const double dx     = Kokkos::max(double(kDxMin), dx_raw);
+        const double dx_act = (dx_raw > double(kDxMin)) ? 1.0 : 0.0;
         const double k_raw  = (Kokkos::log(N0) - Kokkos::log(N1)) / dx;
-        const double kval   = Kokkos::max(kKvalMin, Kokkos::min(kKvalMax, k_raw));
+        const double kval   = Kokkos::max(double(kKvalMin), Kokkos::min(double(kKvalMax), k_raw));
         const double k_act  = (k_raw > kKvalMin && k_raw < kKvalMax) ? 1.0 : 0.0;
 
         const bool above_a = (h0 > h_target + kEpsNode);
@@ -284,9 +284,9 @@ struct GPSROOperator {
         constexpr double kEpsNode = 1.0e-9;
         if (a_target <= 0.0) return 0.0;
         const double dx_raw = h_top - h_prev;
-        const double dx     = Kokkos::max(kDxMin, dx_raw);
+        const double dx     = Kokkos::max(double(kDxMin), dx_raw);
         const double k_raw  = (Kokkos::log(N_prev) - Kokkos::log(N_top)) / dx;
-        const double kval   = Kokkos::max(kKvalMin, Kokkos::min(kKvalMax, k_raw));
+        const double kval   = Kokkos::max(double(kKvalMin), Kokkos::min(double(kKvalMax), k_raw));
 
         const bool above_a = (h_top > h_target + kEpsNode);
         const double d_lo  = above_a ? (h_top - h_target) : 0.0;
@@ -314,10 +314,10 @@ struct GPSROOperator {
         constexpr double kEpsNode = 1.0e-9;
         if (a_target <= 0.0) return 0.0;
         const double dx_raw = h_top - h_prev;
-        const double dx     = Kokkos::max(kDxMin, dx_raw);
-        const double dx_act = (dx_raw > kDxMin) ? 1.0 : 0.0;
+        const double dx     = Kokkos::max(double(kDxMin), dx_raw);
+        const double dx_act = (dx_raw > double(kDxMin)) ? 1.0 : 0.0;
         const double k_raw  = (Kokkos::log(N_prev) - Kokkos::log(N_top)) / dx;
-        const double kval   = Kokkos::max(kKvalMin, Kokkos::min(kKvalMax, k_raw));
+        const double kval   = Kokkos::max(double(kKvalMin), Kokkos::min(double(kKvalMax), k_raw));
         const double k_act  = (k_raw > kKvalMin && k_raw < kKvalMax) ? 1.0 : 0.0;
 
         const bool above_a = (h_top > h_target + kEpsNode);
