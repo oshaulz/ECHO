@@ -15,7 +15,7 @@ REPO_URL="${REPO_URL:-https://github.com/oshaulz/ECHO.git}"
 BRANCH="${BRANCH:-perf-improvements}"
 WORKDIR="${WORKDIR:-/content/ECHO}"
 STATIC_BUNDLE_DIR="${STATIC_BUNDLE_DIR:-/content/drive/MyDrive/ECHO}"
-PRESET="${PRESET:-cuda-release}"
+PRESET="${PRESET:-cuda-lean}"
 RUN_CTEST="${RUN_CTEST:-1}"
 
 echo "====================================================================="
@@ -53,12 +53,18 @@ if command -v apt-get >/dev/null 2>&1; then
     fi
     if [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; then
         $SUDO apt-get update -qq || echo "  Note: apt-get update hit an unrelated mirror warning (continuing)"
-        $SUDO apt-get install -y -qq libnetcdf-dev libeccodes-dev cmake ninja-build ffmpeg >/dev/null
-        echo "  Installed/verified: libnetcdf-dev libeccodes-dev cmake ninja-build ffmpeg"
+        $SUDO apt-get install -y -qq libnetcdf-dev libeccodes-dev libeccodes-tools cmake ninja-build ffmpeg >/dev/null
+        echo "  Installed/verified: libnetcdf-dev libeccodes-dev libeccodes-tools cmake ninja-build ffmpeg"
     else
         echo "  Non-root without sudo; skipping apt-get install"
     fi
 fi
+# Ensure CMake >= 3.24 (CMakeLists.txt minimum; Ubuntu 22.04 apt ships 3.22)
+if ! python3 -c 'import re, subprocess, sys; m = re.search(r"(\d+)\.(\d+)", subprocess.check_output(["cmake", "--version"], text=True)); sys.exit(0 if (m and (int(m.group(1)), int(m.group(2))) >= (3, 24)) else 1)'; then
+    echo "  Upgrading CMake via pip (>= 3.28 required for ECHO v5.3)..."
+    pip install -q "cmake>=3.28"
+fi
+echo "  $(cmake --version | head -n 1)"
 command -v ffmpeg >/dev/null 2>&1 && ffmpeg -version | head -n 1 || echo "  Note: system ffmpeg absent; will rely on imageio-ffmpeg"
 
 # 3. Clone or update ECHO repo & checkout requested branch
