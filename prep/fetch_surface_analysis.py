@@ -1115,11 +1115,13 @@ def stamp_ims_snodas_snow(
     t_skin_land = np.where(deep_snow, np.minimum(t_skin_land, np.float32(_T0_MELT)), t_skin_land)
     fields["t_skin"] = np.where(water, t_skin_prior, t_skin_land).astype(np.float32)
 
+    # Preserve the sub-snow ~0 C geothermal soil buffer: only cap warm soil > 0 C down to 273.15 K
+    # under deep snowpack (never pre-freeze thawed sub-snow soil down to cold air/crust t_sn1_cand!).
     if "t_soil" in fields and np.asarray(fields["t_soil"]).ndim == 3:
         t_soil_new = np.asarray(fields["t_soil"], dtype=np.float32).copy()
         t_soil_new[0] = np.where(
-            has_snow & (t_soil_new[0] > t_sn1_cand),
-            (np.float32(1.0) - f_eff) * t_soil_new[0] + f_eff * t_sn1_cand,
+            has_snow & (t_soil_new[0] > np.float32(_T0_MELT)),
+            (np.float32(1.0) - f_eff) * t_soil_new[0] + f_eff * np.float32(_T0_MELT),
             t_soil_new[0],
         ).astype(np.float32)
         fields["t_soil"] = t_soil_new

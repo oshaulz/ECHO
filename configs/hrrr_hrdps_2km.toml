@@ -46,7 +46,7 @@ enable_turbulence = true
 enable_pbl_tke = true
 enable_surface = true
 enable_radiation = true
-rad_dt = 600.0
+rad_dt = 300.0
 enable_microphysics = true
 enable_p3_ice = true
 

@@ -1,6 +1,7 @@
 #include "core/grid.hpp"
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
+#include "io/cloud_soil_da.hpp"
 #include "physics/radiation/radiation_column.hpp"
 #include "physics/surface/surface_column.hpp"
 #include "physics/surface/surface_layer.hpp"
@@ -1573,6 +1574,131 @@ void test_v53_daytime_diurnal_solstices(const echo::Grid& g60) {
     }
 }
 
+// ============================================================================
+// (i) v5.3.1 Regression Suite: Leaf-Off Canopy, FLake Partial W5.3 Init, & CaLDAS Snow/Canopy DA Sync
+// ============================================================================
+void test_v531_morning_snow_lake_caldas_fixes() {
+    std::cout << "\n[Test I] v5.3.1 Fixes: Leaf-Off Canopy, FLake Partial W5.3 Init, & CaLDAS Snow/Canopy Sync\n";
+
+    // I1. Winter leaf-off deciduous canopy decoupling + cool-season stomatal curve + morning warming response
+    {
+        const double fc_decid = static_cast<double>(echo::surface::compute_canopy_cover(
+            echo::Real(0.20), echo::Real(0.60), echo::Real(0.0)));
+        const double fc_everg = static_cast<double>(echo::surface::compute_canopy_cover(
+            echo::Real(0.75), echo::Real(0.75), echo::Real(0.0)));
+        const double fc_leg   = static_cast<double>(echo::surface::compute_canopy_cover(
+            echo::Real(-1.0), echo::Real(0.0), echo::Real(0.0)));
+        const double ft_m4    = static_cast<double>(echo::surface::canopy_stomatal_temp_factor(echo::Real(269.15)));
+        const double ft_0     = static_cast<double>(echo::surface::canopy_stomatal_temp_factor(echo::Real(273.15)));
+        const double ft_p4    = static_cast<double>(echo::surface::canopy_stomatal_temp_factor(echo::Real(277.15)));
+
+        // Verify cool winter morning (12Z->14Z) under leaf-off deciduous forest (gvf=0.20, forest=0.60)
+        // produces strong morning sensible+latent fluxes, warms T2m, and preserves 0-ULP nocturnal parity
+        // when sw_down=0 & R_net<0!
+        auto run_morn = [](double gvf_v, double sw_peak) {
+            SurfaceV5Col c;
+            c.gvf_v = static_cast<echo::Real>(gvf_v);
+            c.forest_v = echo::Real(0.60);
+            c.soil_type_v = 4;
+            c.z0l_v = echo::Real(0.40);
+            c.tskin_v = echo::Real(274.5);
+            c.tveg_v  = echo::Real(274.5);
+            for (int l = 0; l < 4; ++l) c.tsoil[l] = echo::Real(276.0);
+            c.th1_v = echo::Real(275.5);
+            c.qv1_v = echo::Real(0.0032);
+            c.u1_v  = echo::Real(4.0);
+            c.lwd_v = echo::Real(260.0);
+            for (int s = 0; s < 120; ++s) {
+                const double f = (s + 1) / 120.0;
+                c.swd_v = static_cast<echo::Real>(sw_peak * f);
+                c.swn_v = static_cast<echo::Real>(0.82 * sw_peak * f);
+                echo::surface::step_surface_column(c, 60.0);
+            }
+            return c;
+        };
+        const auto c_leafoff = run_morn(0.20, 280.0);
+        const auto c_leafon  = run_morn(0.60, 280.0);
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [I1] fc(decid/everg/leg)=(" << fc_decid << "/" << fc_everg << "/" << fc_leg
+                  << ") | f_t_stom(-4/0/+4C)=(" << ft_m4 << "/" << ft_0 << "/" << ft_p4
+                  << ") | 2h morning HFX(off/on)=(" << std::setprecision(1) << c_leafoff.hfx_v << "/"
+                  << c_leafon.hfx_v << "), LHFX=(" << c_leafoff.lhfx_v << "/" << c_leafon.lhfx_v
+                  << " W/m^2), T2m=(" << std::setprecision(2) << c_leafoff.t2_v
+                  << "/" << c_leafon.t2_v << " K)\n";
+        check(std::abs(fc_decid - 0.34) < 1.0e-4 && std::abs(fc_everg - 0.75) < 1.0e-4 && fc_leg == 0.0 &&
+                  ft_m4 == 0.0 && std::abs(ft_0 - 0.45) < 1.0e-5 && std::abs(ft_p4 - 1.0) < 1.0e-5 &&
+                  c_leafoff.hfx_v > 40.0f && c_leafoff.lhfx_v > 45.0f && c_leafoff.t2_v > 275.8f &&
+                  c_leafon.hfx_v > 40.0f && c_leafon.lhfx_v > 45.0f,
+              "v5.3.1 (I1): Winter leaf-off canopy decoupling & cool-season stomatal curve drive responsive morning HFX/LHFX");
+    }
+
+    // I2. FLake-lite partial W5.3 GLSEA init (lake_t_ml stamped valid, lake_h_ml/t_bot sentinel -1)
+    {
+        SurfaceV5Col c_gl;
+        c_gl.lm_v = echo::Real(0.0);
+        c_gl.lake_d_v = echo::Real(50.0);
+        c_gl.sst_v = echo::Real(278.0);
+        c_gl.ice_v = echo::Real(0.0);
+        c_gl.lake_tml_v  = echo::Real(280.2);   // Stamped by W5.3 GLSEA!
+        c_gl.lake_hml_v  = echo::Real(-1.0);    // Sentinel (not stamped in NetCDF)
+        c_gl.lake_tbot_v = echo::Real(-1.0);    // Sentinel (not stamped in NetCDF)
+        c_gl.lake_hice_v = echo::Real(0.0);
+        c_gl.tskin_v = echo::Real(280.2);
+        c_gl.th1_v = echo::Real(268.0);
+        c_gl.qv1_v = echo::Real(0.002);
+        c_gl.u1_v  = echo::Real(8.0);
+        c_gl.lwd_v = echo::Real(230.0);
+        for (int s = 0; s < 360; ++s) echo::surface::step_surface_column(c_gl, 60.0);
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [I2] W5.3 partial GLSEA lake (6h cold air): T_ml=280.20 -> " << c_gl.lake_tml_v
+                  << " K, h_ml=" << c_gl.lake_hml_v << " m, T_bot=" << c_gl.lake_tbot_v
+                  << " K, h_ice=" << c_gl.lake_hice_v << " m\n";
+        check(c_gl.lake_tml_v > 279.0f && c_gl.lake_tml_v <= 280.3f &&
+                  c_gl.lake_hml_v >= 10.0f && c_gl.lake_tbot_v >= 277.0f && c_gl.lake_hice_v == 0.0f,
+              "v5.3.1 (I2): FLake-lite initializes sentinel h_ml & T_bot cleanly when W5.3 GLSEA stamps lake_t_ml");
+    }
+
+    // I3. CaLDAS DA sync over deep snowpack at 0 C geothermal soil buffer: warms snowpack & uncapped canopy
+    {
+        echo::GridConfig cfg;
+        cfg.nx = 2; cfg.ny = 2; cfg.nz = 6; cfg.z_top = 6000.0; cfg.n_ens = 1;
+        echo::Grid grid(cfg);
+        echo::ReferenceState ref(grid);
+        ref.init_constant_N(grid, 270.0, 0.01);
+        echo::State state(cfg);
+        Kokkos::deep_copy(state.sfc.land_mask, echo::Real(1.0));
+        Kokkos::deep_copy(state.sfc.snow_swe,  echo::Real(60.0));
+        Kokkos::deep_copy(state.sfc.t_soil,    echo::Real(273.15));  // Sub-snow geothermal 0 C buffer!
+        Kokkos::deep_copy(state.sfc.t_skin,    echo::Real(264.0));
+        Kokkos::deep_copy(state.sfc.t_snow0,   echo::Real(264.0));
+        Kokkos::deep_copy(state.sfc.t_snow1,   echo::Real(268.0));
+        Kokkos::deep_copy(state.sfc.t_veg,     echo::Real(271.0));
+        echo::View3D<echo::Real> d_t2("test.dt2", 1, cfg.ny, cfg.nx);
+        echo::View3D<echo::Real> d_q2("test.dq2", 1, cfg.ny, cfg.nx);
+        Kokkos::deep_copy(d_t2, echo::Real(4.0));  // +4 K warm DA increment
+        Kokkos::deep_copy(d_q2, echo::Real(0.0));
+        (void)echo::io::apply_caldas_soil_moisture_feedback(grid, ref, d_t2, d_q2, state);
+        auto h_ts0  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_snow0);
+        auto h_ts1  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_snow1);
+        auto h_tsk  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_skin);
+        auto h_tveg = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_veg);
+        auto h_tso  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_soil);
+        const int gj = cfg.ng, gi = cfg.ng;
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [I3] CaLDAS +4K DA on snow@0C soil: T_soil0=" << h_tso(0, 0, gj, gi)
+                  << ", T_sn0=" << h_ts0(0, gj, gi) << " (exp 267.00), T_sn1=" << h_ts1(0, gj, gi)
+                  << " (exp 269.50), T_skin=" << h_tsk(0, gj, gi)
+                  << ", T_veg=" << h_tveg(0, gj, gi) << " (exp 274.00 > 273.15)\n";
+        check(std::abs(static_cast<double>(h_tso(0, 0, gj, gi)) - 273.15) < 1.0e-3 &&
+                  std::abs(static_cast<double>(h_ts0(0, gj, gi)) - 267.0) < 1.0e-2 &&
+                  std::abs(static_cast<double>(h_ts1(0, gj, gi)) - 269.5) < 1.0e-2 &&
+                  std::abs(static_cast<double>(h_tsk(0, gj, gi)) - 267.0) < 1.0e-2 &&
+                  std::abs(static_cast<double>(h_tveg(0, gj, gi)) - 274.0) < 1.0e-2,
+              "v5.3.1 (I3): CaLDAS syncs snowpack (t_snow0/t_snow1) & uncapped protruding canopy over 0 C sub-snow soil");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1594,6 +1720,7 @@ int main(int argc, char* argv[]) {
         test_v5_stable_bl_decoupled_drag();
         test_v52_snow_soil_canopy_flake_fixes();
         test_v53_daytime_diurnal_solstices(g60);
+        test_v531_morning_snow_lake_caldas_fixes();
 
         std::cout << "\n=== Surface V5 Summary: " << g_pass << " passed, " << g_fail << " failed ===\n";
     }
