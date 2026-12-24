@@ -128,7 +128,7 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
     auto stype = state.sfc.soil_type;
     auto t2m_v = state.sfc.t2m;    auto q2m_v = state.sfc.q2m;      auto u10_v = state.sfc.u10m;
     auto v10_v = state.sfc.v10m;   auto tskin = state.sfc.t_skin;   auto tsoil = state.sfc.t_soil;
-    auto tveg  = state.sfc.t_veg;
+    auto tveg  = state.sfc.t_veg;  auto tsnow0 = state.sfc.t_snow0; auto tsnow1 = state.sfc.t_snow1;
     auto qsoil = state.sfc.q_soil; auto pip = state.pi_p;           auto qc = state.qc; auto qi = state.qi;
     auto qi2 = state.qi2;
     auto pibar = ref.pi_bar;       auto rhobar = ref.rho_bar;       auto dz_s = grid.dz_s;
@@ -159,18 +159,31 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
 
                 const Real swe = swe_v(e, gj, gi), t0_old = tsoil(e, 0, gj, gi);
 
-                // Multi-layer T_soil(0..2) (0.75, 0.40, 0.15) + exact coastal f_land-scaled t_skin
+                // Multi-layer T_soil(0..2) (0.75, 0.40, 0.15), 2-layer snowpack (t_snow0, t_snow1),
+                // exact coastal f_land-scaled t_skin, and uncapped protruding canopy t_veg
                 if (Kokkos::abs(dt2) >= Real(1.0e-7)) {
-                    const Real t_soil_cap = (swe > Real(5.0)) ? t0_r : Real(340.0);
+                    const bool has_snow = (swe > Real(5.0));
+                    const Real t_soil_cap = has_snow ? t0_r : Real(340.0);
                     const Real t_skin_cap = (f_land > Real(0.99)) ? t_soil_cap : Real(340.0);
-                    const Real t0_new = Kokkos::max(Real(200.0), Kokkos::min(t_soil_cap, t0_old + Real(0.75) * dt2));
+                    const Real d_t0_raw = Real(0.75) * dt2;
+                    const Real t0_new = Kokkos::max(Real(200.0), Kokkos::min(t_soil_cap, t0_old + d_t0_raw));
                     tsoil(e, 0, gj, gi) = t0_new;
                     tsoil(e, 1, gj, gi) = Kokkos::max(Real(200.0), Kokkos::min(Real(340.0), tsoil(e, 1, gj, gi) + Real(0.40) * dt2));
                     tsoil(e, 2, gj, gi) = Kokkos::max(Real(200.0), Kokkos::min(Real(340.0), tsoil(e, 2, gj, gi) + Real(0.15) * dt2));
-                    const Real d_ts_l = (swe > Real(5.0)) ? (t0_new - t0_old) : (Real(0.80) * (t0_new - t0_old) / Real(0.75));
+                    // Decouple skin/snow/veg increment from capped t0_new - t0_old so warm DA increments
+                    // over ~0 C sub-snow geothermal soil still warm cold snowpack & protruding forest crowns!
+                    const Real d_ts_l = has_snow ? d_t0_raw : (Real(0.80) * dt2);
                     tskin(e, gj, gi)  = Kokkos::max(Real(200.0), Kokkos::min(t_skin_cap, tskin(e, gj, gi) + f_land * d_ts_l));
+                    if (has_snow) {
+                        if (tsnow0(e, gj, gi) > Real(150.0)) {
+                            tsnow0(e, gj, gi) = Kokkos::max(Real(200.0), Kokkos::min(t0_r, tsnow0(e, gj, gi) + d_ts_l));
+                        }
+                        if (tsnow1(e, gj, gi) > Real(150.0)) {
+                            tsnow1(e, gj, gi) = Kokkos::max(Real(200.0), Kokkos::min(t0_r, tsnow1(e, gj, gi) + Real(0.5) * d_ts_l));
+                        }
+                    }
                     if (tveg(e, gj, gi) > Real(150.0)) {
-                        tveg(e, gj, gi) = Kokkos::max(Real(200.0), Kokkos::min(t_soil_cap, tveg(e, gj, gi) + d_ts_l));
+                        tveg(e, gj, gi) = Kokkos::max(Real(200.0), Kokkos::min(Real(340.0), tveg(e, gj, gi) + d_ts_l));
                     }
                 }
 

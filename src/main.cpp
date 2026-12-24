@@ -99,33 +99,41 @@ echo::View3D<echo::Real> snapshot_k0_thp(const echo::State& state) {
     return out;
 }
 
-void snapshot_soil0_skin(const echo::State& state,
-                         echo::View3D<echo::Real>& bg_tskin,
-                         echo::View3D<echo::Real>& bg_tsoil0,
-                         echo::View3D<echo::Real>& bg_tveg) {
-    bg_tskin  = echo::View3D<echo::Real>("main.bg_tskin", state.n_ens, state.ny_tot, state.nx_tot);
-    bg_tsoil0 = echo::View3D<echo::Real>("main.bg_tsoil0", state.n_ens, state.ny_tot, state.nx_tot);
-    bg_tveg   = echo::View3D<echo::Real>("main.bg_tveg", state.n_ens, state.ny_tot, state.nx_tot);
-    Kokkos::deep_copy(bg_tskin, state.sfc.t_skin);
-    Kokkos::deep_copy(bg_tveg, state.sfc.t_veg);
+struct SoilSkinSnap {
+    echo::View3D<echo::Real> tskin, tsoil0, tveg, tsnow0, tsnow1;
+};
+
+SoilSkinSnap snapshot_soil0_skin(const echo::State& state) {
+    SoilSkinSnap snap;
+    snap.tskin  = echo::View3D<echo::Real>("main.bg_tskin", state.n_ens, state.ny_tot, state.nx_tot);
+    snap.tsoil0 = echo::View3D<echo::Real>("main.bg_tsoil0", state.n_ens, state.ny_tot, state.nx_tot);
+    snap.tveg   = echo::View3D<echo::Real>("main.bg_tveg", state.n_ens, state.ny_tot, state.nx_tot);
+    snap.tsnow0 = echo::View3D<echo::Real>("main.bg_tsnow0", state.n_ens, state.ny_tot, state.nx_tot);
+    snap.tsnow1 = echo::View3D<echo::Real>("main.bg_tsnow1", state.n_ens, state.ny_tot, state.nx_tot);
+    Kokkos::deep_copy(snap.tskin, state.sfc.t_skin);
+    Kokkos::deep_copy(snap.tveg, state.sfc.t_veg);
+    Kokkos::deep_copy(snap.tsnow0, state.sfc.t_snow0);
+    Kokkos::deep_copy(snap.tsnow1, state.sfc.t_snow1);
     auto tsoil = state.sfc.t_soil;
+    auto s_tsoil0 = snap.tsoil0;
     Kokkos::parallel_for(
         "main.snap_tsoil0",
         echo::make_policy_3d({0, 0, 0}, {state.n_ens, state.ny_tot, state.nx_tot}),
-        KOKKOS_LAMBDA(int e, int j, int i) { bg_tsoil0(e, j, i) = tsoil(e, 0, j, i); });
+        KOKKOS_LAMBDA(int e, int j, int i) { s_tsoil0(e, j, i) = tsoil(e, 0, j, i); });
+    return snap;
 }
 
-void restore_soil0_skin(const echo::View3D<echo::Real>& bg_tskin,
-                        const echo::View3D<echo::Real>& bg_tsoil0,
-                        const echo::View3D<echo::Real>& bg_tveg,
-                        echo::State& state) {
-    Kokkos::deep_copy(state.sfc.t_skin, bg_tskin);
-    Kokkos::deep_copy(state.sfc.t_veg, bg_tveg);
+void restore_soil0_skin(const SoilSkinSnap& snap, echo::State& state) {
+    Kokkos::deep_copy(state.sfc.t_skin, snap.tskin);
+    Kokkos::deep_copy(state.sfc.t_veg, snap.tveg);
+    Kokkos::deep_copy(state.sfc.t_snow0, snap.tsnow0);
+    Kokkos::deep_copy(state.sfc.t_snow1, snap.tsnow1);
     auto tsoil = state.sfc.t_soil;
+    auto s_tsoil0 = snap.tsoil0;
     Kokkos::parallel_for(
         "main.rest_tsoil0",
         echo::make_policy_3d({0, 0, 0}, {state.n_ens, state.ny_tot, state.nx_tot}),
-        KOKKOS_LAMBDA(int e, int j, int i) { tsoil(e, 0, j, i) = bg_tsoil0(e, j, i); });
+        KOKKOS_LAMBDA(int e, int j, int i) { tsoil(e, 0, j, i) = s_tsoil0(e, j, i); });
 }
 
 struct PreRadarScreenSnap {
@@ -1193,10 +1201,11 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             // Leg-end balanced 3D-Var with exact FGAT innovations (updates VarBC in memory!)
             if (!leg_obs.empty()) {
                 const bool use_fgat_now = (leg.use_fgat && fgat_traj.n_obs > 0 && fgat_traj.count_recorded() > 0);
-                echo::View3D<echo::Real> b_t2m, b_q2m, b_thp0, b_tskin, b_tsoil0, b_tveg;
+                echo::View3D<echo::Real> b_t2m, b_q2m, b_thp0;
+                SoilSkinSnap b_sfc_snap;
                 if (enable_caldas_soil_da && mcfg.enable_surface) snapshot_screen_tq(*state, b_t2m, b_q2m);
                 if (mcfg.enable_surface) {
-                    snapshot_soil0_skin(*state, b_tskin, b_tsoil0, b_tveg);
+                    b_sfc_snap = snapshot_soil0_skin(*state);
                     b_thp0 = snapshot_k0_thp(*state);
                 }
                 echo::io::Balanced3DVarConfig vcfg{};
@@ -1218,7 +1227,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                         save_varbc_now("boost-leg");
                     }
                     if (mcfg.enable_surface) {
-                        restore_soil0_skin(b_tskin, b_tsoil0, b_tveg, *state);
+                        restore_soil0_skin(b_sfc_snap, *state);
                         if (enable_caldas_soil_da) {
                             echo::View3D<echo::Real> d_t2, d_q2;
                             compute_screen_inc(*grid, b_t2m, b_q2m, *state, d_t2, d_q2);
@@ -1307,8 +1316,9 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             if (iau_steps > 0 && has_radar_da) {
                 std::cout << "  DA-Order  : Radar DA active; applying balanced 3D-Var/EnVar directly before Pass A/B (no IAU rewind)\n";
             }
-            echo::View3D<echo::Real> bg_thp0, bg_tskin, bg_tsoil0, bg_tveg;
-            if (mcfg.enable_surface) snapshot_soil0_skin(*state, bg_tskin, bg_tsoil0, bg_tveg);
+            echo::View3D<echo::Real> bg_thp0;
+            SoilSkinSnap bg_sfc_snap;
+            if (mcfg.enable_surface) bg_sfc_snap = snapshot_soil0_skin(*state);
             if (arm_3dvar_iau) {
                 iau_inc = echo::da::IAUIncrement(grid->cfg, iau_steps);
                 stash_iau_bg(*state, iau_inc);
@@ -1331,7 +1341,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             if (n_assimilated > 0) {
                 if (vstats.n_abi_used > 0 && t1.enable_varbc) varbc_updated = true;
                 save_varbc_now("post-3DVar");
-                if (mcfg.enable_surface) restore_soil0_skin(bg_tskin, bg_tsoil0, bg_tveg, *state);
+                if (mcfg.enable_surface) restore_soil0_skin(bg_sfc_snap, *state);
                 if (arm_3dvar_iau) {
                     if (enable_caldas_soil_da && mcfg.enable_surface) {
                         compute_screen_inc(*grid, bg_t2m, bg_q2m, *state, caldas_dt2m, caldas_dq2m);
@@ -1359,12 +1369,12 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 iau_inc = echo::da::IAUIncrement();
             }
         } else {
-            echo::View3D<echo::Real> bg_tskin, bg_tsoil0, bg_tveg;
-            if (enable_caldas_soil_da && mcfg.enable_surface) snapshot_soil0_skin(*state, bg_tskin, bg_tsoil0, bg_tveg);
+            SoilSkinSnap bg_sfc_snap;
+            if (enable_caldas_soil_da && mcfg.enable_surface) bg_sfc_snap = snapshot_soil0_skin(*state);
             const int n_assimilated = echo::io::apply_surface_obs_oi(*grid, *ref, all_obs, *state);
             if (n_assimilated > 0) {
                 if (enable_caldas_soil_da && mcfg.enable_surface) {
-                    restore_soil0_skin(bg_tskin, bg_tsoil0, bg_tveg, *state);
+                    restore_soil0_skin(bg_sfc_snap, *state);
                     compute_screen_inc(*grid, bg_t2m, bg_q2m, *state, caldas_dt2m, caldas_dq2m);
                     const double cur_utc_hr = (mcfg.start_utc_seconds + state->sim_time_s + boost_offset_s) / 3600.0;
                     auto cst = echo::io::apply_caldas_soil_moisture_feedback(
@@ -1410,9 +1420,10 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         if (iau_steps > 0 && has_radar_da) {
             std::cout << "  DA-Order  : Radar DA active; applying ensemble DA directly before Pass A/B (no IAU rewind)\n";
         }
-        echo::View3D<echo::Real> bg_thp0, bg_t2m, bg_q2m, bg_tskin, bg_tsoil0, bg_tveg;
+        echo::View3D<echo::Real> bg_thp0, bg_t2m, bg_q2m;
+        SoilSkinSnap bg_sfc_snap;
         if (enable_caldas_soil_da && mcfg.enable_surface) snapshot_screen_tq(*state, bg_t2m, bg_q2m);
-        if (mcfg.enable_surface) snapshot_soil0_skin(*state, bg_tskin, bg_tsoil0, bg_tveg);
+        if (mcfg.enable_surface) bg_sfc_snap = snapshot_soil0_skin(*state);
         if (arm_letkf_iau) {
             iau_inc = echo::da::IAUIncrement(grid->cfg, iau_steps);
             stash_iau_bg(*state, iau_inc);
@@ -1464,7 +1475,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 if (vstats.n_abi_used > 0 && t1.enable_varbc) varbc_updated = true;
                 save_varbc_now("post-HybridEnVar");
                 envar_mean = snapshot_ensemble_mean(*state, mcfg.enable_surface);
-                if (mcfg.enable_surface) restore_soil0_skin(bg_tskin, bg_tsoil0, bg_tveg, *state);
+                if (mcfg.enable_surface) restore_soil0_skin(bg_sfc_snap, *state);
                 if (need_prior_restore) {
                     // Restore exact unclipped member moisture + linear prior means before Morphing LETKF
                     Kokkos::deep_copy(state->qv, prior_qv);
@@ -1543,7 +1554,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
 
         const bool any_ens_da = (letkf_assimilated > 0 || hybrid_obs_used > 0);
         if (arm_letkf_iau && any_ens_da) {
-            if (mcfg.enable_surface) restore_soil0_skin(bg_tskin, bg_tsoil0, bg_tveg, *state);
+            if (mcfg.enable_surface) restore_soil0_skin(bg_sfc_snap, *state);
             if (enable_caldas_soil_da && mcfg.enable_surface) {
                 compute_screen_inc(*grid, bg_t2m, bg_q2m, *state, caldas_dt2m, caldas_dq2m);
                 caldas_iau_pending = true;
@@ -1555,7 +1566,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         } else if (arm_letkf_iau) {
             iau_inc = echo::da::IAUIncrement();
         } else if (any_ens_da && mcfg.enable_surface) {
-            restore_soil0_skin(bg_tskin, bg_tsoil0, bg_tveg, *state);
+            restore_soil0_skin(bg_sfc_snap, *state);
             if (enable_caldas_soil_da) {
                 compute_screen_inc(*grid, bg_t2m, bg_q2m, *state, caldas_dt2m, caldas_dq2m);
                 const double cur_utc_hr = (mcfg.start_utc_seconds + state->sim_time_s + boost_offset_s) / 3600.0;
@@ -1803,10 +1814,11 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     writer.close();
 
     if (obs_4d_traj.n_obs > 0 && obs_4d_traj.count_recorded() > 0) {
-        echo::View3D<echo::Real> bg_thp0_4d, bg_tskin_4d, bg_tsoil0_4d, bg_tveg_4d;
+        echo::View3D<echo::Real> bg_thp0_4d;
+        SoilSkinSnap bg_sfc_4d;
         if (mcfg.enable_surface) {
             bg_thp0_4d = snapshot_k0_thp(*state);
-            snapshot_soil0_skin(*state, bg_tskin_4d, bg_tsoil0_4d, bg_tveg_4d);
+            bg_sfc_4d = snapshot_soil0_skin(*state);
         }
 
         // Optional 4D-EnVar mean update when --hybrid-envar <beta> > 0 (recentered onto 4D-LETKF perturbations!)
@@ -1841,7 +1853,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 psfc_4denvar = vstats_4d.n_psfc_used;
                 if (vstats_4d.n_abi_used > 0 && t1.enable_varbc) varbc_updated = true;
                 envar4d_mean = snapshot_ensemble_mean(*state, mcfg.enable_surface);
-                if (mcfg.enable_surface) restore_soil0_skin(bg_tskin_4d, bg_tsoil0_4d, bg_tveg_4d, *state);
+                if (mcfg.enable_surface) restore_soil0_skin(bg_sfc_4d, *state);
                 Kokkos::deep_copy(state->qv, prior4d_qv);
                 if (mcfg.enable_surface) Kokkos::deep_copy(state->sfc.q2m, prior4d_q2m);
                 recenter_ensemble_to_mean(prior4d_mean, *state, true, mcfg.enable_surface, /*include_q=*/false);
@@ -1873,7 +1885,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         }
         if (st4d.assimilated_obs > 0 || has_4denvar_mean) {
             if (mcfg.enable_surface) {
-                restore_soil0_skin(bg_tskin_4d, bg_tsoil0_4d, bg_tveg_4d, *state);
+                restore_soil0_skin(bg_sfc_4d, *state);
                 echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0_4d, *state, 1.0);
                 sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
             }
@@ -2327,8 +2339,9 @@ int run_real_case(int argc, char* argv[]) {
         if (use_3dvar) {
             const bool arm_3dvar_iau = (iau_steps > 0 && !will_run_radar_letkf && !has_radar_da &&
                                         can_fit_iau_buffer(grid->cfg, 5.5));
-            echo::View3D<echo::Real> bg_thp0, bg_tskin, bg_tsoil0, bg_tveg;
-            if (mcfg.enable_surface) snapshot_soil0_skin(*state, bg_tskin, bg_tsoil0, bg_tveg);
+            echo::View3D<echo::Real> bg_thp0;
+            SoilSkinSnap bg_sfc_snap;
+            if (mcfg.enable_surface) bg_sfc_snap = snapshot_soil0_skin(*state);
             if (arm_3dvar_iau) {
                 iau_inc = echo::da::IAUIncrement(grid->cfg, iau_steps);
                 stash_iau_bg(*state, iau_inc);
@@ -2353,7 +2366,7 @@ int run_real_case(int argc, char* argv[]) {
                     (varbc_updated || !t1_opts.varbc_file_path.empty() || !t1_opts.varbc_out_path.empty())) {
                     (void)echo::io::save_varbc_state(eff_varbc_out, varbc_state);
                 }
-                if (mcfg.enable_surface) restore_soil0_skin(bg_tskin, bg_tsoil0, bg_tveg, *state);
+                if (mcfg.enable_surface) restore_soil0_skin(bg_sfc_snap, *state);
                 if (arm_3dvar_iau) {
                     echo::da::init_iau_from_analysis(*grid, *state, iau_inc);
                     use_iau = true;

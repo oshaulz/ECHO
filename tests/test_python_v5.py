@@ -1338,6 +1338,10 @@ class TestPythonV5Pipeline(unittest.TestCase):
         self.assertTrue(np.all(fields["t_snow1"][north_land] <= 273.1501))
         self.assertTrue(np.all(fields["t_skin"][north_land] <= 273.1501))
         self.assertTrue(np.all(fields["t_snow0"][north_land] >= 200.0))
+        # Sub-snow geothermal soil buffer: warm soil (> 273.15 K) capped to ~273.15 K, never pre-frozen
+        # down to cold snow-crust temperature when snow is stamped over thawed ground!
+        self.assertTrue(np.all(fields["t_soil"][0][north_land] <= 273.1505))
+        self.assertTrue(np.all(fields["t_soil"][0][north_land] >= 273.14))
 
         # Water pixels strictly snow-free and water t_skin untouched
         self.assertTrue(np.all(fields["snow_swe"][water] == 0.0))

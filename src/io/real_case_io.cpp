@@ -1085,8 +1085,12 @@ bool load_init_netcdf(const std::string& path,
                                       : tsk_init;
                     if (single_lvl_soil) {
                         if (s == 0) {
-                            // Equilibrate lagged coarse topsoil with cold-start skin temperature
-                            ts_val = Real(0.45) * ts_val + Real(0.55) * tsk_init;
+                            // Equilibrate lagged coarse topsoil with cold-start skin on snow-free fraction,
+                            // while preserving the ~0 C sub-snow geothermal soil buffer under snowpack.
+                            const Real t_eq = (f_sn_ic > Real(0.0))
+                                                  ? ((Real(1.0) - f_sn_ic) * tsk_init + f_sn_ic * std::min(ts_val, Real(273.15)))
+                                                  : tsk_init;
+                            ts_val = Real(0.45) * ts_val + Real(0.55) * t_eq;
                         } else if (ts_val < Real(274.65)) {
                             // Physical zero-curtain & annual thermal-damping depth for winter single-level dumps:
                             // sub-surface soil at 0.25-1.5 m is buffered against shallow overnight frost
@@ -1094,9 +1098,11 @@ bool load_init_netcdf(const std::string& path,
                             ts_val = (Real(1.0) - w_deep) * ts_val + w_deep * Real(274.65);
                         }
                     }
-                    // Over snowpack, only cool an anomalously warm (> t_snow_top) top thermal slab
-                    if (!has_w && s == 0 && is_land && f_sn_ic > Real(0.0) && ts_val > t_snow_top_ic) {
-                        ts_val = (Real(1.0) - f_sn_ic) * ts_val + f_sn_ic * t_snow_top_ic;
+                    // Over snowpack, preserve the ~0 C sub-snow geothermal soil buffer: only cap warm soil
+                    // (> 273.15 K) down to 273.15 K on the snow-covered fraction (never crush thawed sub-snow
+                    // soil down to sub-freezing air/crust temperature t_snow_top_ic!).
+                    if (!has_w && s == 0 && is_land && f_sn_ic > Real(0.0) && ts_val > Real(273.15)) {
+                        ts_val = (Real(1.0) - f_sn_ic) * ts_val + f_sn_ic * Real(273.15);
                     }
                     if (s == 0) ts0_ref = ts_val;
                     h_tsoil(e, s, j, i) = ts_val;
@@ -6407,6 +6413,7 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
     auto lm = state.sfc.land_mask; auto snow = state.sfc.snow_swe;
     auto t2m = state.sfc.t2m; auto q2m = state.sfc.q2m; auto u10m = state.sfc.u10m; auto v10m = state.sfc.v10m;
     auto tskin = state.sfc.t_skin; auto tsoil = state.sfc.t_soil; auto tveg = state.sfc.t_veg;
+    auto tsnow0 = state.sfc.t_snow0; auto tsnow1 = state.sfc.t_snow1;
     auto thp = state.theta_p; auto pip = state.pi_p; auto qv = state.qv;
     auto d_f3 = dx.f3; auto d_sfc = dx.sfc;
 
@@ -6471,15 +6478,27 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
                     if (dt2 != 0.0) {
                         t2m(e, gj, gi) += static_cast<Real>(dt2);
                         if (has_land_tile) {
-                            const Real t_soil_cap = (snow(e, gj, gi) > Real(5.0)) ? T0_r : Real(340.0);
+                            const bool has_snow = (snow(e, gj, gi) > Real(5.0));
+                            const Real t_soil_cap = has_snow ? T0_r : Real(340.0);
                             const Real t_skin_cap = (f_land > Real(0.99)) ? t_soil_cap : Real(340.0);
+                            const Real dts_da = static_cast<Real>(0.8 * dt2);
                             tskin(e, gj, gi) = Kokkos::max(
-                                Real(200.0), Kokkos::min(t_skin_cap, tskin(e, gj, gi) + f_land * static_cast<Real>(0.8 * dt2)));
+                                Real(200.0), Kokkos::min(t_skin_cap, tskin(e, gj, gi) + f_land * dts_da));
                             tsoil(e, 0, gj, gi) = Kokkos::max(
-                                Real(200.0), Kokkos::min(t_soil_cap, tsoil(e, 0, gj, gi) + static_cast<Real>(0.8 * dt2)));
+                                Real(200.0), Kokkos::min(t_soil_cap, tsoil(e, 0, gj, gi) + dts_da));
+                            if (has_snow) {
+                                if (tsnow0(e, gj, gi) > Real(150.0)) {
+                                    tsnow0(e, gj, gi) = Kokkos::max(
+                                        Real(200.0), Kokkos::min(T0_r, tsnow0(e, gj, gi) + dts_da));
+                                }
+                                if (tsnow1(e, gj, gi) > Real(150.0)) {
+                                    tsnow1(e, gj, gi) = Kokkos::max(
+                                        Real(200.0), Kokkos::min(T0_r, tsnow1(e, gj, gi) + Real(0.5) * dts_da));
+                                }
+                            }
                             if (tveg(e, gj, gi) > Real(150.0)) {
                                 tveg(e, gj, gi) = Kokkos::max(
-                                    Real(200.0), Kokkos::min(t_soil_cap, tveg(e, gj, gi) + static_cast<Real>(0.8 * dt2)));
+                                    Real(200.0), Kokkos::min(Real(340.0), tveg(e, gj, gi) + dts_da));
                             }
                         }
                     }
@@ -8142,9 +8161,11 @@ void couple_soil_to_da_increment(const Grid& grid,
     auto pib   = ref.pi_bar;
     auto land  = state.sfc.land_mask;
     auto swe   = state.sfc.snow_swe;
-    auto tsoil = state.sfc.t_soil;
-    auto tskin = state.sfc.t_skin;
-    auto tveg  = state.sfc.t_veg;
+    auto tsoil  = state.sfc.t_soil;
+    auto tskin  = state.sfc.t_skin;
+    auto tveg   = state.sfc.t_veg;
+    auto tsnow0 = state.sfc.t_snow0;
+    auto tsnow1 = state.sfc.t_snow1;
 
     Kokkos::parallel_for(
         "io.couple_soil_da",
@@ -8160,13 +8181,22 @@ void couple_soil_to_da_increment(const Grid& grid,
             const Real soil_cap = has_snow ? Real(273.15) : Real(340.0);
             const Real skin_cap = (f_land > Real(0.99)) ? soil_cap : Real(340.0);
             const Real t0_old = tsoil(e, 0, j, i);
-            const Real t0_new = Kokkos::max(Real(200.0), Kokkos::min(soil_cap, t0_old + Real(0.75) * dT0));
+            const Real dts_da = Real(0.75) * dT0;
+            const Real t0_new = Kokkos::max(Real(200.0), Kokkos::min(soil_cap, t0_old + dts_da));
             const Real t1_new = Kokkos::max(Real(200.0), Kokkos::min(Real(340.0), tsoil(e, 1, j, i) + Real(0.35) * dT0));
             tsoil(e, 0, j, i) = t0_new;
             tsoil(e, 1, j, i) = t1_new;
-            tskin(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(skin_cap, tskin(e, j, i) + f_land * (t0_new - t0_old)));
+            tskin(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(skin_cap, tskin(e, j, i) + f_land * dts_da));
+            if (has_snow) {
+                if (tsnow0(e, j, i) > Real(150.0)) {
+                    tsnow0(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(Real(273.15), tsnow0(e, j, i) + dts_da));
+                }
+                if (tsnow1(e, j, i) > Real(150.0)) {
+                    tsnow1(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(Real(273.15), tsnow1(e, j, i) + Real(0.5) * dts_da));
+                }
+            }
             if (tveg(e, j, i) > Real(150.0)) {
-                tveg(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(soil_cap, tveg(e, j, i) + (t0_new - t0_old)));
+                tveg(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(Real(340.0), tveg(e, j, i) + dts_da));
             }
         });
 }
@@ -8183,14 +8213,16 @@ void couple_soil_from_bg_thp0(const Grid& grid,
     const int ng = grid.cfg.ng;
     const Real w_r = static_cast<Real>(weight);
 
-    auto thp   = state.theta_p;
-    auto pip   = state.pi_p;
-    auto pib   = ref.pi_bar;
-    auto land  = state.sfc.land_mask;
-    auto swe   = state.sfc.snow_swe;
-    auto tsoil = state.sfc.t_soil;
-    auto tskin = state.sfc.t_skin;
-    auto tveg  = state.sfc.t_veg;
+    auto thp    = state.theta_p;
+    auto pip    = state.pi_p;
+    auto pib    = ref.pi_bar;
+    auto land   = state.sfc.land_mask;
+    auto swe    = state.sfc.snow_swe;
+    auto tsoil  = state.sfc.t_soil;
+    auto tskin  = state.sfc.t_skin;
+    auto tveg   = state.sfc.t_veg;
+    auto tsnow0 = state.sfc.t_snow0;
+    auto tsnow1 = state.sfc.t_snow1;
 
     Kokkos::parallel_for(
         "io.couple_soil_da_bg0",
@@ -8206,13 +8238,22 @@ void couple_soil_from_bg_thp0(const Grid& grid,
             const Real soil_cap = has_snow ? Real(273.15) : Real(340.0);
             const Real skin_cap = (f_land > Real(0.99)) ? soil_cap : Real(340.0);
             const Real t0_old = tsoil(e, 0, j, i);
-            const Real t0_new = Kokkos::max(Real(200.0), Kokkos::min(soil_cap, t0_old + Real(0.75) * dT0));
+            const Real dts_da = Real(0.75) * dT0;
+            const Real t0_new = Kokkos::max(Real(200.0), Kokkos::min(soil_cap, t0_old + dts_da));
             const Real t1_new = Kokkos::max(Real(200.0), Kokkos::min(Real(340.0), tsoil(e, 1, j, i) + Real(0.35) * dT0));
             tsoil(e, 0, j, i) = t0_new;
             tsoil(e, 1, j, i) = t1_new;
-            tskin(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(skin_cap, tskin(e, j, i) + f_land * (t0_new - t0_old)));
+            tskin(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(skin_cap, tskin(e, j, i) + f_land * dts_da));
+            if (has_snow) {
+                if (tsnow0(e, j, i) > Real(150.0)) {
+                    tsnow0(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(Real(273.15), tsnow0(e, j, i) + dts_da));
+                }
+                if (tsnow1(e, j, i) > Real(150.0)) {
+                    tsnow1(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(Real(273.15), tsnow1(e, j, i) + Real(0.5) * dts_da));
+                }
+            }
             if (tveg(e, j, i) > Real(150.0)) {
-                tveg(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(soil_cap, tveg(e, j, i) + (t0_new - t0_old)));
+                tveg(e, j, i) = Kokkos::max(Real(200.0), Kokkos::min(Real(340.0), tveg(e, j, i) + dts_da));
             }
         });
 }

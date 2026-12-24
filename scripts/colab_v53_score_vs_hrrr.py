@@ -636,6 +636,55 @@ def main() -> int:
                     )
                     print(f"       split: {sp_str}", flush=True)
 
+    # 4) CONUS Diurnal Surface Energy Balance & PBL Diagnostic Table (v5.3.1 Daytime Verification)
+    if "hfx_mean" in f and "lhfx_mean" in f and "pblh_mean" in f:
+        print("\n=== 4. CONUS DIURNAL FLUX & PBLH DIAGNOSTICS ===", flush=True)
+        lat_s = lat[::4, ::4]
+        lon_s = lon[::4, ::4]
+        lm_s = land[::4, ::4]
+        c_land = (lat_s >= 25.0) & (lat_s <= 49.0) & (lon_s >= -124.0) & (lon_s <= -68.0) & (lm_s >= 0.5)
+        c_wat = (lat_s >= 25.0) & (lat_s <= 49.0) & (lon_s >= -124.0) & (lon_s <= -68.0) & (lm_s < 0.5)
+        c_e = c_land & (lon_s >= -90.0)
+        c_c = c_land & (lon_s >= -105.0) & (lon_s < -90.0)
+        c_w = c_land & (lon_s < -105.0)
+        scorecard["diurnal_diag"] = {}
+        print("  lead(UTC) | HFX_land LHFX_land PBLH_land | HFX_E HFX_C HFX_W |  T2m_E  T2m_C  T2m_W | Q2m_land | HFX_wat PBLH_wat", flush=True)
+        def _safe_mean(arr, mask, nd):
+            return round(float(np.nanmean(arr[mask])), nd) if np.any(mask) else None
+        def _fmt(val, spec, width):
+            return format(val, spec) if val is not None else "N/A".rjust(width)
+        for l in leads:
+            idx_e = lead_to_idx[l]
+            vutc = init_utc + timedelta(hours=l)
+            hfx = f["hfx_mean"][idx_e, ::4, ::4].astype(np.float32)
+            lhfx = f["lhfx_mean"][idx_e, ::4, ::4].astype(np.float32)
+            pblh = f["pblh_mean"][idx_e, ::4, ::4].astype(np.float32)
+            t2c = f["t2m_mean"][idx_e, ::4, ::4].astype(np.float32) - 273.15
+            q2g = f["q2m_mean"][idx_e, ::4, ::4].astype(np.float32) * 1000.0
+            rec = {
+                "valid_utc": vutc.strftime("%HZ"),
+                "hfx_land": _safe_mean(hfx, c_land, 1),
+                "lhfx_land": _safe_mean(lhfx, c_land, 1),
+                "pblh_land": _safe_mean(pblh, c_land, 1),
+                "hfx_east": _safe_mean(hfx, c_e, 1),
+                "hfx_cent": _safe_mean(hfx, c_c, 1),
+                "hfx_west": _safe_mean(hfx, c_w, 1),
+                "t2m_east_c": _safe_mean(t2c, c_e, 2),
+                "t2m_cent_c": _safe_mean(t2c, c_c, 2),
+                "t2m_west_c": _safe_mean(t2c, c_w, 2),
+                "q2m_land_gkg": _safe_mean(q2g, c_land, 3),
+                "hfx_wat": _safe_mean(hfx, c_wat, 1),
+                "pblh_wat": _safe_mean(pblh, c_wat, 1),
+            }
+            scorecard["diurnal_diag"][f"f{l:03d}"] = rec
+            print(
+                f"  f{l:03d} ({rec['valid_utc']}) | {_fmt(rec['hfx_land'], '+8.1f', 8)} {_fmt(rec['lhfx_land'], '+9.1f', 9)} {_fmt(rec['pblh_land'], '9.1f', 9)} | "
+                f"{_fmt(rec['hfx_east'], '+5.1f', 5)} {_fmt(rec['hfx_cent'], '+5.1f', 5)} {_fmt(rec['hfx_west'], '+5.1f', 5)} | "
+                f"{_fmt(rec['t2m_east_c'], '+6.2f', 6)} {_fmt(rec['t2m_cent_c'], '+6.2f', 6)} {_fmt(rec['t2m_west_c'], '+6.2f', 6)} | "
+                f"{_fmt(rec['q2m_land_gkg'], '8.3f', 8)} | {_fmt(rec['hfx_wat'], '+7.1f', 7)} {_fmt(rec['pblh_wat'], '8.1f', 8)}",
+                flush=True,
+            )
+
     f.close()
     Path(args.out_json).write_text(json.dumps(scorecard, indent=2) + "\n")
     print(f"\n[v53-score] Saved JSON scorecard -> {args.out_json}", flush=True)

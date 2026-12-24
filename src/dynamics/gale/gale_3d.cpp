@@ -16977,7 +16977,7 @@ double Gale3DDycore::effective_rad_dt(double sim_time_s) const {
     // Only relaxes LW-only cadence to 600 s when 100% of the domain is strictly nocturnal (max_mu0 <= -0.02);
     // keeps full rad_dt (e.g., 300 s) whenever ANY point is in daytime or twilight!
     constexpr double deg2rad = phys::pi_num / 180.0;
-    const double utc_now = mcfg_.start_utc_seconds + sim_time_s;
+    const double utc_now = mcfg_.start_utc_seconds + sim_time_s + 0.5 * mcfg_.rad_dt;
     const double d = static_cast<double>(mcfg_.start_day_of_year) + utc_now / 86400.0;
     const double decl = 23.44 * deg2rad * std::sin(2.0 * phys::pi_num * (d - 81.0) / 365.0);
     const double s_dec = std::sin(decl);
@@ -17025,7 +17025,9 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
         const int ng = grid_.cfg.ng;
         const int nt_x = nt_x_;
         const int doy = mcfg_.start_day_of_year;
-        const double utc_now = mcfg_.start_utc_seconds + state.sim_time_s;
+        // Evaluate solar geometry at midpoint of radiation hold window (eliminates -5 min mean / -10 min
+        // hourly-snapshot phase lag at 15Z while costing 0 FLOPs and preserving 0-ULP nocturnal parity).
+        const double utc_now = mcfg_.start_utc_seconds + state.sim_time_s + 0.5 * eff_rad_dt;
         const bool has_moist     = mcfg_.enable_microphysics;
         const bool has_ice       = mcfg_.enable_microphysics && mcfg_.enable_p3_ice;
         const bool has_2cat      = has_ice && mcfg_.enable_p3_2cat_ice && state.has_p3_2cat();

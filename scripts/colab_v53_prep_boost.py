@@ -102,6 +102,10 @@ def ensure_v53_init_upgraded(
                     "sst": np.asarray(ds.variables["sst"][:], dtype=np.float32) if "sst" in ds.variables else np.full_like(lat, 280.0),
                     "ice_frac": np.asarray(ds.variables["ice_frac"][:], dtype=np.float32) if "ice_frac" in ds.variables else np.zeros_like(lat),
                 }
+                if "t_soil" in ds.variables:
+                    fields["t_soil"] = np.asarray(ds.variables["t_soil"][:], dtype=np.float32)
+                if "t2m" in ds.variables:
+                    fields["t2m"] = np.asarray(ds.variables["t2m"][:], dtype=np.float32)
                 if "q_soil" in ds.variables:
                     fields["q_soil"] = np.asarray(ds.variables["q_soil"][:], dtype=np.float32)
                 if "soil_type" in ds.variables:
@@ -113,7 +117,7 @@ def ensure_v53_init_upgraded(
                     fields, lat, lon, cycle_utc, raw_dir=sfc_cache, allow_remote=True
                 )
                 fields.pop("_smap_valid_mask", None)
-                for vname in ("snow_swe", "t_skin", "sst", "ice_frac", "q_soil"):
+                for vname in ("snow_swe", "t_skin", "t_soil", "sst", "ice_frac", "q_soil"):
                     if vname in fields and vname in ds.variables:
                         ds.variables[vname][:] = np.asarray(fields[vname], dtype=np.float32)
                 for opt2d in ("snow_depth", "snow_cover", "t_snow0", "t_snow1", "t_lake_ml", "h_ice"):
