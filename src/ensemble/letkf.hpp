@@ -29,15 +29,19 @@ enum class ObsType : int {
     ABI_WV62  = 17, // GOES-16/18 ABI Band 8 (6.19 um upper-trop WV) brightness temp [K]
     ABI_WV69  = 18, // GOES-16/18 ABI Band 9 (6.95 um mid-trop WV) brightness temp [K]
     ABI_WV73  = 19, // GOES-16/18 ABI Band 10 (7.34 um lower-mid WV) brightness temp [K]
-    ABI_IR103 = 20  // GOES-16/18 ABI Band 13 (10.35 um clean IR window) brightness temp [K]
+    ABI_IR103 = 20, // GOES-16/18 ABI Band 13 (10.35 um clean IR window) brightness temp [K]
+    GPSRO     = 21, // COSMIC-2 / MetOp / Spire GNSS-RO bending angle alpha [rad] (z_m = impact_height_m)
+    MW_TB     = 22  // ATMS / MHS / GMI all-sky microwave brightness temp Tb [K] (z_m = channel_id 0..5)
 };
 
 enum class ObsSourceClass : int {
-    Standard = 0,  // SWOB-ML, METAR, Buoy, RAOB, AMDAR, Fused Radar
-    GoesAMV  = 1,  // GOES-16/18 Atmospheric Motion Vectors (QI + height-assignment error inflation)
-    Mesonet  = 2,  // High-density Mesonets (exposure QC + 10-15 km buddy thinning + coastal isolation)
-    GpsIPW   = 3,  // GNSS / SuomiNet GPS-IPW column precipitable water
-    GoesABI  = 4   // GOES-16/18 ABI all-sky infrared / water-vapor radiances
+    Standard  = 0,  // SWOB-ML, METAR, Buoy, RAOB, AMDAR, Fused Radar
+    GoesAMV   = 1,  // GOES-16/18 Atmospheric Motion Vectors (QI + height-assignment error inflation)
+    Mesonet   = 2,  // High-density Mesonets (exposure QC + 10-15 km buddy thinning + coastal isolation)
+    GpsIPW    = 3,  // GNSS / SuomiNet GPS-IPW column precipitable water
+    GoesABI   = 4,  // GOES-16/18 ABI all-sky infrared / water-vapor radiances
+    GpsRO     = 5,  // COSMIC-2 / NESDIS GNSS Radio Occultation bending angles
+    MwSounder = 6   // JPSS ATMS / MetOp MHS / GPM GMI all-sky microwave radiances
 };
 
 ECHO_INLINE bool is_abi_obs(ObsType t) {
@@ -48,6 +52,18 @@ ECHO_INLINE bool is_abi_obs(ObsType t) {
 ECHO_INLINE int abi_channel_index(ObsType t) {
     if (!is_abi_obs(t)) return -1;
     return static_cast<int>(t) - static_cast<int>(ObsType::ABI_WV62);
+}
+
+ECHO_INLINE bool is_gpsro_obs(ObsType t) {
+    return t == ObsType::GPSRO;
+}
+
+ECHO_INLINE bool is_mw_obs(ObsType t) {
+    return t == ObsType::MW_TB;
+}
+
+ECHO_INLINE bool is_col_jac_obs(ObsType t) {
+    return is_abi_obs(t) || is_gpsro_obs(t) || is_mw_obs(t);
 }
 
 // Single observation record (POD struct safe for Kokkos device views)

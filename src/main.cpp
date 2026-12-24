@@ -11,6 +11,7 @@
 #include "ensemble/letkf.hpp"
 #include "ensemble/stochastic.hpp"
 #include "io/cloud_soil_da.hpp"
+#include "io/dual_res_envar.hpp"
 #include "io/real_case_io.hpp"
 #include "io/snapshot_writer.hpp"
 #include "physics/surface/surface_layer.hpp"
@@ -255,7 +256,134 @@ struct Tier1CLIOptions {
     bool        enable_morphing_letkf = true;
     bool        cmra_sup1_blend       = false;
     std::string boost_manifest_path;
+
+    // W5.2 Dual-Resolution Flow-Dependent Hybrid EnVar (0 B VRAM when off!)
+    bool        enable_dual_res_envar = false;
+    double      dual_res_beta         = 0.5;
+    int         dual_res_stride       = 5;
+    int         dual_res_members      = 24;
+    std::string dual_res_geps_path;
+
+    // W5.4 / W5.5 Terrain/Coast B & Multi-Outer-Loop Huber VarQC
+    double      var_topo_scale_m      = 300.0;
+    bool        var_coast_block       = true;
+    int         var_outer_loops       = 2;
+    bool        varqc_huber           = true;
+    double      varqc_huber_c         = 2.5;
 };
+
+void configure_3dvar_from_cli(const Tier1CLIOptions& t1,
+                              echo::io::Balanced3DVarConfig& vcfg,
+                              const echo::da::DualResEnVarOp* dual_res_op = nullptr) {
+    vcfg.hybrid_beta      = t1.hybrid_envar_beta;
+    vcfg.enable_varbc     = t1.enable_varbc;
+    vcfg.var_topo_scale_m = t1.var_topo_scale_m;
+    vcfg.var_coast_block  = t1.var_coast_block;
+    vcfg.var_outer_loops  = t1.var_outer_loops;
+    vcfg.varqc_huber      = t1.varqc_huber;
+    vcfg.varqc_huber_c    = t1.varqc_huber_c;
+    if (t1.enable_dual_res_envar && dual_res_op != nullptr && t1.dual_res_beta > 0.0) {
+        vcfg.dual_res_op   = dual_res_op;
+        vcfg.dual_res_beta = t1.dual_res_beta;
+    }
+}
+
+void init_optional_dual_res_envar(const echo::Grid& grid,
+                                  const echo::ReferenceState& ref,
+                                  const echo::State& state,
+                                  const Tier1CLIOptions& t1,
+                                  std::unique_ptr<echo::da::DualResEnVarOp>& op_out,
+                                  std::unique_ptr<echo::da::CoarseEnsembleStepper>& stepper_out) {
+    op_out.reset();
+    stepper_out.reset();
+    if (!t1.enable_dual_res_envar || t1.dual_res_beta <= 1.0e-12) return;
+
+    const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
+    const int stride_syn = (static_cast<int64_t>(ny) * static_cast<int64_t>(nx) > 1000000LL) ? 4 : 1;
+    const int ny_s = (ny + stride_syn - 1) / stride_syn;
+    const int nx_s = (nx + stride_syn - 1) / stride_syn;
+    const int c_stride = std::max(2, t1.dual_res_stride);
+    const int nx_c = std::min(nx_s, std::max(2, (nx + c_stride - 1) / c_stride));
+    const int ny_c = std::min(ny_s, std::max(2, (ny + c_stride - 1) / c_stride));
+    const int n_mem = std::max(2, t1.dual_res_members);
+
+    echo::da::DualResConfig dcfg{};
+    dcfg.nx_f = nx_s;
+    dcfg.ny_f = ny_s;
+    dcfg.nz   = nz;
+    dcfg.nx_c = nx_c;
+    dcfg.ny_c = ny_c;
+    dcfg.stride_x = c_stride;
+    dcfg.stride_y = c_stride;
+    dcfg.dx_f = (nx * grid.cfg.dx) / static_cast<double>(nx_s);
+    dcfg.dy_f = (ny * grid.cfg.dy) / static_cast<double>(ny_s);
+    dcfg.enable_coastal_mask    = t1.var_coast_block;
+    dcfg.enable_terrain_weights = (t1.var_topo_scale_m > 0.0);
+    dcfg.elev_barrier_m         = (t1.var_topo_scale_m > 0.0) ? t1.var_topo_scale_m : 300.0;
+
+    echo::View1D<double> z_lev("main.dualres_z", nz);
+    {
+        auto h_z  = Kokkos::create_mirror_view(z_lev);
+        auto h_zs = grid.host_z_s();
+        const int jc = ng + ny / 2, ic = ng + nx / 2;
+        for (int k = 0; k < nz; ++k) h_z(k) = static_cast<double>(h_zs(k, jc, ic));
+        Kokkos::deep_copy(z_lev, h_z);
+    }
+
+    auto op = std::make_unique<echo::da::DualResEnVarOp>();
+    op->initialize(dcfg, z_lev);
+
+    bool loaded_geps = false;
+    if (!t1.dual_res_geps_path.empty()) {
+        echo::da::CoarseEnsembleMembers geps_mem;
+        if (echo::da::CoarseEnsembleStepper::load_geps_ensemble_netcdf(
+                t1.dual_res_geps_path, n_mem, nz, ny_c, nx_c, geps_mem)) {
+            op->build_perturbations(geps_mem);
+            loaded_geps = true;
+        } else {
+            std::cerr << "[DualRes-EnVar] Warning: could not load GEPS file '" << t1.dual_res_geps_path
+                      << "'; falling back to CoarseEnsembleStepper background perturbations.\n";
+        }
+    }
+    if (!loaded_geps) {
+        if (state.n_ens >= 2 && stride_syn == 1) {
+            op->build_perturbations_from_fine_state(grid, ref, state,
+                                                    /*use_temperature_k=*/false,
+                                                    /*use_psfc_pa=*/false);
+        } else {
+            echo::da::DualResFieldSet bg_c("main.dualres_bgc", nz, ny_c, nx_c);
+            auto f3c = bg_c.f3d;
+            auto psc = bg_c.psfc;
+            auto thp = state.theta_p; auto pip = state.pi_p; auto qv = state.qv;
+            auto u = state.u; auto v = state.v;
+            Kokkos::parallel_for(
+                "main.dualres_bgc_3d",
+                echo::make_policy_3d({0, 0, 0}, {nz, ny_c, nx_c}),
+                KOKKOS_LAMBDA(int k, int jc, int ic) {
+                    const int gj = ng + Kokkos::min(ny - 1, (jc * ny) / ny_c);
+                    const int gi = ng + Kokkos::min(nx - 1, (ic * nx) / nx_c);
+                    f3c(echo::da::kVarT,  k, jc, ic) = static_cast<double>(thp(0, k, gj, gi));
+                    f3c(echo::da::kVarQv, k, jc, ic) = static_cast<double>(qv(0, k, gj, gi));
+                    f3c(echo::da::kVarU,  k, jc, ic) = 0.5 * static_cast<double>(u(0, k, gj, gi) + u(0, k, gj, gi + 1));
+                    f3c(echo::da::kVarV,  k, jc, ic) = 0.5 * static_cast<double>(v(0, k, gj, gi) + v(0, k, gj + 1, gi));
+                    if (k == 0) psc(jc, ic) = static_cast<double>(pip(0, 0, gj, gi));
+                });
+            echo::da::CoarseStepperConfig scfg{};
+            scfg.n_ens = n_mem;
+            auto stepper = std::make_unique<echo::da::CoarseEnsembleStepper>();
+            stepper->init_from_coarse_background(*op, bg_c, scfg);
+            stepper->bind_to_operator(*op);
+            stepper_out = std::move(stepper);
+        }
+    }
+    const auto vram = echo::da::compute_vram_budget_breakdown(
+        nx_c, ny_c, nz, op->n_ens(), sizeof(echo::StorageReal) == 2);
+    std::cout << "  DualRes   : Active (" << nx_c << "x" << ny_c << "x" << nz
+              << " -> " << nx_s << "x" << ny_s << ", M=" << op->n_ens()
+              << ", beta=" << std::fixed << std::setprecision(2) << t1.dual_res_beta
+              << ", VRAM=" << std::setprecision(3) << vram.total_gib() << " GiB)\n";
+    op_out = std::move(op);
+}
 
 struct EnsembleMeanSnapshot {
     echo::View3D<echo::Real> u, v, w, theta_p, pi_p, qv;
@@ -483,6 +611,16 @@ void print_usage() {
               << "  --spec-nudge-tau <S>  Spectral nudging relaxation timescale [s] (default: 3600; enables nudging)\n"
               << "  --spec-nudge-per-member  Nudge each ensemble member individually instead of ensemble-mean-only\n"
               << "  --hybrid-envar <beta> Hybrid 3D/4D-EnVar ensemble covariance weight beta in [0, 1]\n"
+              << "  --dual-res-envar      Enable W5.2 Dual-Resolution 10-12km->2km Hybrid EnVar (0 B VRAM when off)\n"
+              << "  --dual-res-beta <B>   Dual-Res ensemble covariance weight beta in [0, 1] (default: 0.5)\n"
+              << "  --dual-res-stride <S> Dual-Res coarse stride 5 (10 km) or 6 (12 km) (default: 5)\n"
+              << "  --dual-res-members <N> Dual-Res coarse ensemble member count (default: 24)\n"
+              << "  --dual-res-geps <f>   Optional GEPS coarse ensemble NetCDF-4 for Dual-Res EnVar\n"
+              << "  --var-topo-scale <m>  W5.4 3D-Var terrain-difference correlation scale [m] (default: 300; <=0 off)\n"
+              << "  --no-var-coast-block  Disable W5.4 strict land/water coastline blocking in 3D-Var\n"
+              << "  --var-outer-loops <N> W5.5 3D-Var nonlinear outer loops (default: 2)\n"
+              << "  --no-varqc-huber      Disable W5.5 smooth Huber-norm Variational QC (VarQC)\n"
+              << "  --varqc-huber-c <c>   W5.5 Huber VarQC transition cutoff [sigma] (default: 2.5)\n"
               << "  --varbc / --no-varbc  Toggle Online GOES ABI Variational Bias Correction (VarBC, default: ON)\n"
               << "  --varbc-file <path>   Load & persist VarBC JSON coefficients across cycles (read + write)\n"
               << "  --varbc-in <path>     Load initial VarBC JSON coefficients (defaults to <restart-in>.varbc.json)\n"
@@ -705,7 +843,7 @@ bool should_use_det_3dvar(const std::vector<echo::da::Observation>& obs, bool fo
         if (tp == echo::da::ObsType::Psfc || tp == echo::da::ObsType::U3D ||
             tp == echo::da::ObsType::V3D || tp == echo::da::ObsType::T3D ||
             tp == echo::da::ObsType::Theta3D || tp == echo::da::ObsType::Qv3D ||
-            tp == echo::da::ObsType::IPW || echo::da::is_abi_obs(tp)) {
+            tp == echo::da::ObsType::IPW || echo::da::is_col_jac_obs(tp)) {
             return true;
         }
     }
@@ -1010,8 +1148,10 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                     b_thp0 = snapshot_k0_thp(*state);
                 }
                 echo::io::Balanced3DVarConfig vcfg{};
-                vcfg.hybrid_beta  = t1.hybrid_envar_beta;
-                vcfg.enable_varbc = t1.enable_varbc;
+                std::unique_ptr<echo::da::DualResEnVarOp> leg_dual_op;
+                std::unique_ptr<echo::da::CoarseEnsembleStepper> leg_dual_stepper;
+                init_optional_dual_res_envar(*grid, *ref, *state, t1, leg_dual_op, leg_dual_stepper);
+                configure_3dvar_from_cli(t1, vcfg, leg_dual_op.get());
                 const echo::State* ens_bg_ptr = (n_ens >= 2 && vcfg.hybrid_beta > 0.0) ? state.get() : nullptr;
                 echo::io::Balanced3DVarStats vstats{};
                 const int n_ass = echo::io::apply_balanced_3dvar_deterministic(
@@ -1122,8 +1262,10 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 bg_thp0 = snapshot_k0_thp(*state);
             }
             echo::io::Balanced3DVarConfig vcfg{};
-            vcfg.hybrid_beta  = t1.hybrid_envar_beta;
-            vcfg.enable_varbc = t1.enable_varbc;
+            std::unique_ptr<echo::da::DualResEnVarOp> cold_dual_op;
+            std::unique_ptr<echo::da::CoarseEnsembleStepper> cold_dual_stepper;
+            init_optional_dual_res_envar(*grid, *ref, *state, t1, cold_dual_op, cold_dual_stepper);
+            configure_3dvar_from_cli(t1, vcfg, cold_dual_op.get());
             const echo::State* ens_bg_ptr = (n_ens >= 2 && vcfg.hybrid_beta > 0.0) ? state.get() : nullptr;
             echo::io::Balanced3DVarStats vstats{};
             const int n_assimilated = echo::io::apply_balanced_3dvar_deterministic(
@@ -1249,8 +1391,10 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 }
             }
             echo::io::Balanced3DVarConfig vcfg{};
-            vcfg.hybrid_beta  = t1.hybrid_envar_beta;
-            vcfg.enable_varbc = t1.enable_varbc;
+            std::unique_ptr<echo::da::DualResEnVarOp> warm_dual_op;
+            std::unique_ptr<echo::da::CoarseEnsembleStepper> warm_dual_stepper;
+            init_optional_dual_res_envar(*grid, *ref, *state, t1, warm_dual_op, warm_dual_stepper);
+            configure_3dvar_from_cli(t1, vcfg, warm_dual_op.get());
             echo::io::Balanced3DVarStats vstats{};
             hybrid_obs_used = echo::io::apply_balanced_3dvar_deterministic(
                 *grid, *ref, all_obs, *state, &dycore.helmholtz(), vcfg, &vstats,
@@ -1623,8 +1767,10 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 Kokkos::deep_copy(prior4d_q2m, state->sfc.q2m);
             }
             echo::io::Balanced3DVarConfig vcfg_4d{};
-            vcfg_4d.hybrid_beta  = t1.hybrid_envar_beta;
-            vcfg_4d.enable_varbc = t1.enable_varbc;
+            std::unique_ptr<echo::da::DualResEnVarOp> dual_4d_op;
+            std::unique_ptr<echo::da::CoarseEnsembleStepper> dual_4d_stepper;
+            init_optional_dual_res_envar(*grid, *ref, *state, t1, dual_4d_op, dual_4d_stepper);
+            configure_3dvar_from_cli(t1, vcfg_4d, dual_4d_op.get());
             echo::io::Balanced3DVarStats vstats_4d{};
             const int n_4de = echo::io::apply_balanced_3dvar_deterministic(
                 *grid, *ref, obs_4d_traj.obs_host, *state, &dycore.helmholtz(), vcfg_4d, &vstats_4d,
@@ -1830,6 +1976,43 @@ int run_real_case(int argc, char* argv[]) {
             else if (arg == "--hybrid-envar") {
                 t1_opts.hybrid_envar_beta = std::max(0.0, std::min(1.0, std::stod(next_val(arg))));
                 if (t1_opts.hybrid_envar_beta > 0.0) t1_opts.force_det_3dvar = true;
+            }
+            else if (arg == "--dual-res-envar") {
+                t1_opts.enable_dual_res_envar = true;
+                t1_opts.force_det_3dvar = true;
+            }
+            else if (arg == "--dual-res-beta") {
+                t1_opts.dual_res_beta = std::max(0.0, std::min(1.0, std::stod(next_val(arg))));
+                if (t1_opts.dual_res_beta > 0.0) {
+                    t1_opts.enable_dual_res_envar = true;
+                    t1_opts.force_det_3dvar = true;
+                }
+            }
+            else if (arg == "--dual-res-stride") {
+                t1_opts.dual_res_stride = std::max(2, std::min(16, std::stoi(next_val(arg))));
+            }
+            else if (arg == "--dual-res-members") {
+                t1_opts.dual_res_members = std::max(2, std::min(64, std::stoi(next_val(arg))));
+            }
+            else if (arg == "--dual-res-geps") {
+                t1_opts.dual_res_geps_path = next_val(arg);
+                t1_opts.enable_dual_res_envar = true;
+                t1_opts.force_det_3dvar = true;
+            }
+            else if (arg == "--var-topo-scale") {
+                t1_opts.var_topo_scale_m = std::stod(next_val(arg));
+            }
+            else if (arg == "--no-var-coast-block") {
+                t1_opts.var_coast_block = false;
+            }
+            else if (arg == "--var-outer-loops") {
+                t1_opts.var_outer_loops = std::max(1, std::stoi(next_val(arg)));
+            }
+            else if (arg == "--no-varqc-huber") {
+                t1_opts.varqc_huber = false;
+            }
+            else if (arg == "--varqc-huber-c") {
+                t1_opts.varqc_huber_c = std::max(0.5, std::stod(next_val(arg)));
             }
             else if (arg == "--varbc")            t1_opts.enable_varbc = true;
             else if (arg == "--no-varbc")         t1_opts.enable_varbc = false;
@@ -2093,8 +2276,10 @@ int run_real_case(int argc, char* argv[]) {
                 bg_thp0 = snapshot_k0_thp(*state);
             }
             echo::io::Balanced3DVarConfig vcfg{};
-            vcfg.hybrid_beta  = t1_opts.hybrid_envar_beta;
-            vcfg.enable_varbc = t1_opts.enable_varbc;
+            std::unique_ptr<echo::da::DualResEnVarOp> rk3_dual_op;
+            std::unique_ptr<echo::da::CoarseEnsembleStepper> rk3_dual_stepper;
+            init_optional_dual_res_envar(*grid, *ref, *state, t1_opts, rk3_dual_op, rk3_dual_stepper);
+            configure_3dvar_from_cli(t1_opts, vcfg, rk3_dual_op.get());
             const echo::State* ens_bg_ptr = (n_ens >= 2 && vcfg.hybrid_beta > 0.0) ? state.get() : nullptr;
             echo::io::Balanced3DVarStats vstats{};
             const int n_assimilated = echo::io::apply_balanced_3dvar_deterministic(

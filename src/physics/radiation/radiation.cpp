@@ -9,6 +9,7 @@ struct CGridRadColumn {
     int e, j, i;
     bool has_2cat;
     bool has_smoke;
+    bool use_snow_age;
     Real h1_c, h2_c;
     View4D<Real> v_thp, v_pip, v_qv;
     View4D<StorageReal> v_qc, v_nc, v_qi, v_qir, v_bir, v_ni;
@@ -20,19 +21,20 @@ struct CGridRadColumn {
     Grid::MetricView v_z_s, v_dz_s;
     View2D<Real> v_lat, v_lon, v_land_mask, v_ice_frac, v_alb_land, v_em_land;
     View2D<Real> v_slope_x, v_slope_y, v_sky_view;
-    View3D<Real> v_snow_swe, v_t_skin, v_sw_down, v_sw_net_sfc, v_lw_down, v_lw_net_sfc;
+    View3D<Real> v_snow_swe, v_snow_age, v_t_skin, v_sw_down, v_sw_net_sfc, v_lw_down, v_lw_net_sfc;
 
-    ECHO_INLINE Real lat_deg() const     { return v_lat(j, i); }
-    ECHO_INLINE Real lon_deg() const     { return v_lon(j, i); }
-    ECHO_INLINE Real land_mask() const   { return v_land_mask(j, i); }
-    ECHO_INLINE Real ice_frac() const    { return v_ice_frac(j, i); }
-    ECHO_INLINE Real albedo_land() const { return v_alb_land(j, i); }
-    ECHO_INLINE Real emiss_land() const  { return v_em_land(j, i); }
-    ECHO_INLINE Real slope_x() const     { return v_slope_x(j, i); }
-    ECHO_INLINE Real slope_y() const     { return v_slope_y(j, i); }
-    ECHO_INLINE Real sky_view() const    { return v_sky_view(j, i); }
-    ECHO_INLINE Real snow_swe() const    { return v_snow_swe(e, j, i); }
-    ECHO_INLINE Real t_skin() const      { return v_t_skin(e, j, i); }
+    ECHO_INLINE Real lat_deg() const       { return v_lat(j, i); }
+    ECHO_INLINE Real lon_deg() const       { return v_lon(j, i); }
+    ECHO_INLINE Real land_mask() const     { return v_land_mask(j, i); }
+    ECHO_INLINE Real ice_frac() const      { return v_ice_frac(j, i); }
+    ECHO_INLINE Real albedo_land() const   { return v_alb_land(j, i); }
+    ECHO_INLINE Real emiss_land() const    { return v_em_land(j, i); }
+    ECHO_INLINE Real slope_x() const       { return v_slope_x(j, i); }
+    ECHO_INLINE Real slope_y() const       { return v_slope_y(j, i); }
+    ECHO_INLINE Real sky_view() const      { return v_sky_view(j, i); }
+    ECHO_INLINE Real snow_swe() const      { return v_snow_swe(e, j, i); }
+    ECHO_INLINE Real snow_age_days() const { return use_snow_age ? v_snow_age(e, j, i) : Real(-1.0); }
+    ECHO_INLINE Real t_skin() const        { return v_t_skin(e, j, i); }
 
     ECHO_INLINE Real z_s_k(int k) const   { return v_z_s.c0(k) + h1_c * v_z_s.b1(k) + h2_c * v_z_s.b2(k); }
     ECHO_INLINE Real th_bar(int k) const  { return v_th_bar.eval_at_z(z_s_k(k)); }
@@ -85,6 +87,7 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
     const bool has_ice = mcfg.enable_microphysics && mcfg.enable_p3_ice;
     const bool has_2cat = has_ice && mcfg.enable_p3_2cat_ice && state.has_p3_2cat();
     const bool has_smoke = enable_smoke_rad && (q_smoke_ptr != nullptr) && (q_smoke_ptr->size() > 0);
+    const bool use_snow_age = mcfg.enable_surface_v5;
     View4D<StorageReal> q_smoke_v = has_smoke ? *q_smoke_ptr : View4D<StorageReal>{};
 
     auto thp = state.theta_p;
@@ -118,6 +121,7 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
     auto slope_y    = state.sfc.slope_y;
     auto sky_view   = state.sfc.sky_view;
     auto snow_swe   = state.sfc.snow_swe;
+    auto snow_age   = state.sfc.snow_age_days;
     auto t_skin     = state.sfc.t_skin;
     auto sw_down    = state.sfc.sw_down;
     auto sw_net_sfc = state.sfc.sw_net;
@@ -130,12 +134,12 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
             make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
             KOKKOS_LAMBDA(int e, int j, int i) {
                 CGridRadColumn col{
-                    e, j, i, has_2cat, has_smoke, h1(j, i), h2(j, i),
+                    e, j, i, has_2cat, has_smoke, use_snow_age, h1(j, i), h2(j, i),
                     thp, pip, qv, qc, nc, qi, qir, bir, ni, tke, qi2, q_smoke_v, rad,
                     th_bar, pi_bar, rho_bar, z_s, dz_s,
                     lat, lon, land_mask, ice_frac, alb_land, em_land,
                     slope_x, slope_y, sky_view,
-                    snow_swe, t_skin, sw_down, sw_net_sfc, lw_down, lw_net_sfc
+                    snow_swe, snow_age, t_skin, sw_down, sw_net_sfc, lw_down, lw_net_sfc
                 };
                 compute_radiation_column<64>(col, nz, doy, utc_now, has_moist, has_ice, has_smoke);
             });
@@ -145,12 +149,12 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
             make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
             KOKKOS_LAMBDA(int e, int j, int i) {
                 CGridRadColumn col{
-                    e, j, i, has_2cat, has_smoke, h1(j, i), h2(j, i),
+                    e, j, i, has_2cat, has_smoke, use_snow_age, h1(j, i), h2(j, i),
                     thp, pip, qv, qc, nc, qi, qir, bir, ni, tke, qi2, q_smoke_v, rad,
                     th_bar, pi_bar, rho_bar, z_s, dz_s,
                     lat, lon, land_mask, ice_frac, alb_land, em_land,
                     slope_x, slope_y, sky_view,
-                    snow_swe, t_skin, sw_down, sw_net_sfc, lw_down, lw_net_sfc
+                    snow_swe, snow_age, t_skin, sw_down, sw_net_sfc, lw_down, lw_net_sfc
                 };
                 compute_radiation_column<RAD_MAX_NZ>(col, nz, doy, utc_now, has_moist, has_ice, has_smoke);
             });

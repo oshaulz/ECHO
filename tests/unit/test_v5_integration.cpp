@@ -8,12 +8,16 @@
 #include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
 #include "ensemble/stochastic.hpp"
+#include "io/dual_res_envar.hpp"
 #include "io/radar_p3_inverse.hpp"
 #include "io/real_case_io.hpp"
+#include "io/satellite_ops.hpp"
 #include "physics/microphysics/p3_column.hpp"
 #include "physics/turbulence/pbl_tke.hpp"
+#include "physics/radiation/radiation.hpp"
 #include "physics/radiation/radiation_column.hpp"
 #include "physics/surface/surface_layer.hpp"
+#include <fstream>
 
 #include <Kokkos_Core.hpp>
 
@@ -1345,6 +1349,520 @@ void test_part7_v52_cross_track_seams() {
     }
 }
 
+void test_part8_v53_wave5_seams() {
+    std::cout << "\n[Part 8] v5.3 Wave 5 Cross-Track E2E Integration Seams (W5.1 / W5.2 / W5.3 / snow_age_days)\n";
+
+    // 8A. W5.1 GPSRO + MW_TB 12-col CSV -> ObsType -> GPU Balanced 3D-Var (2 outer loops) & <1e-12 adjoint
+    {
+        const int nx = 16, ny = 16, nz = 24;
+        echo::GridConfig gcfg = make_test_grid_cfg(nx, ny, nz, 1, /*davies=*/false);
+        echo::Grid grid(gcfg);
+        echo::ReferenceState ref(grid);
+        init_moist_base_state(grid, ref);
+
+        echo::State bg_state(gcfg);
+        init_basic_atmos(grid, ref, bg_state, 6.0, 2.0);
+        Kokkos::deep_copy(bg_state.sfc.land_mask, echo::Real(0.0));  // Ocean column for crisp MW sensitivity
+        Kokkos::deep_copy(bg_state.sfc.t_skin,    echo::Real(286.0));
+        Kokkos::deep_copy(bg_state.sfc.t2m,       echo::Real(285.5));
+        Kokkos::deep_copy(bg_state.sfc.u10m,      echo::Real(6.0));
+        Kokkos::deep_copy(bg_state.sfc.v10m,      echo::Real(2.0));
+
+        // Build synthetic truth column (+1.8 K warmer, +1.2 g/kg moister) at domain center
+        const int ng = gcfg.ng;
+        const int jc = ng + ny / 2, ic = ng + nx / 2;
+        auto h_zs   = grid.host_z_s();
+        auto h_dzs  = grid.host_dz_s();
+        auto h_thb  = ref.host_theta_bar();
+        auto h_pib  = ref.host_pi_bar();
+        auto h_rhob = ref.host_rho_bar();
+        auto h_qv   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bg_state.qv);
+        const double cp_rd = double(echo::phys::cp) / double(echo::phys::Rd);
+        const double p0_d  = double(echo::phys::p0);
+
+        std::vector<double> T_bg(nz), qv_bg(nz), P_bg(nz), pf_bg(nz), am_bg(nz), z_col(nz), qc0(nz, 0.0), qi0(nz, 0.0);
+        std::vector<double> T_tr(nz), qv_tr(nz), P_tr(nz), pf_tr(nz);
+        for (int k = 0; k < nz; ++k) {
+            const double th0 = static_cast<double>(h_thb(k, jc, ic));
+            const double pi0 = static_cast<double>(h_pib(k, jc, ic));
+            const double q0  = static_cast<double>(h_qv(0, k, jc, ic));
+            z_col[k] = static_cast<double>(h_zs(k, jc, ic));
+            am_bg[k] = static_cast<double>(h_rhob(k, jc, ic)) * static_cast<double>(h_dzs(k, jc, ic));
+            T_bg[k]  = th0 * pi0;
+            qv_bg[k] = q0;
+            P_bg[k]  = p0_d * std::pow(pi0, cp_rd);
+            pf_bg[k] = std::pow(pi0, cp_rd);
+
+            const double th1 = th0 + 1.8;
+            const double q1  = q0 + 0.0012 * std::exp(-z_col[k] / 3500.0);
+            T_tr[k]  = th1 * pi0;
+            qv_tr[k] = q1;
+            P_tr[k]  = P_bg[k];
+            pf_tr[k] = pf_bg[k];
+        }
+
+        // Verify exact < 1e-12 discrete adjoint for GPS-RO & MW on this ECHO column
+        const double a_4km = echo::sat::GPSROOperator::impact_height_to_param(4000.0);
+        const double a_8km = echo::sat::GPSROOperator::impact_height_to_param(8000.0);
+        std::vector<double> dT_p(nz), dqv_p(nz), dP_p(nz), aT(nz, 0.0), aqv(nz, 0.0), aP(nz, 0.0);
+        for (int k = 0; k < nz; ++k) {
+            dT_p[k]  = 0.5 * std::sin(0.31 * (k + 1));
+            dqv_p[k] = 2.0e-4 * std::cos(0.47 * (k + 1));
+            dP_p[k]  = 15.0 * std::sin(0.23 * (k + 1));
+        }
+        double d_alpha = 0.0;
+        (void)echo::sat::GPSROOperator::eval_bending_angle_tlm(
+            nz, T_bg.data(), qv_bg.data(), P_bg.data(), z_col.data(),
+            dT_p.data(), dqv_p.data(), dP_p.data(), a_4km, d_alpha);
+        (void)echo::sat::GPSROOperator::eval_bending_angle_adj(
+            nz, T_bg.data(), qv_bg.data(), P_bg.data(), z_col.data(),
+            a_4km, 1.0, aT.data(), aqv.data(), aP.data());
+        double rhs_ro = 0.0;
+        for (int k = 0; k < nz; ++k) rhs_ro += aT[k] * dT_p[k] + aqv[k] * dqv_p[k] + aP[k] * dP_p[k];
+        const double ro_adj_err = std::abs(d_alpha - rhs_ro) / std::max(1.0e-15, std::abs(d_alpha));
+
+        const double alpha_obs_4 = echo::sat::GPSROOperator::eval_bending_angle(
+            nz, T_tr.data(), qv_tr.data(), P_tr.data(), z_col.data(), a_4km);
+        const double alpha_obs_8 = echo::sat::GPSROOperator::eval_bending_angle(
+            nz, T_tr.data(), qv_tr.data(), P_tr.data(), z_col.data(), a_8km);
+        const double tb_obs_ch0 = echo::sat::MicrowaveSounderOp::eval_column_tb(
+            0, nz, T_tr.data(), qv_tr.data(), qc0.data(), qi0.data(), pf_tr.data(), am_bg.data(),
+            286.0, 20.0, std::hypot(6.0, 2.0), 0.0);
+        const double tb_obs_ch3 = echo::sat::MicrowaveSounderOp::eval_column_tb(
+            3, nz, T_tr.data(), qv_tr.data(), qc0.data(), qi0.data(), pf_tr.data(), am_bg.data(),
+            286.0, 20.0, std::hypot(6.0, 2.0), 0.0);
+
+        // Write 12-col CSV matching prep/fetch_obs.py exact schema and load via load_obs_csv
+        auto h_lat = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, grid.lat);
+        auto h_lon = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, grid.lon);
+        const double lat_c = static_cast<double>(h_lat(jc, ic));
+        const double lon_c = static_cast<double>(h_lon(jc, ic));
+
+        const std::string csv_path = "/tmp/echo_v53_test_sat_obs.csv";
+        {
+            std::ofstream ofs(csv_path);
+            ofs << "station_id,lat,lon,z_m,type,value,error_std,land_mask,holdout,time_s,quality,aux_param\n";
+            ofs << std::setprecision(10)
+                << "GPSRO_C2_001," << lat_c << "," << lon_c << ",4000.0,GPSRO," << alpha_obs_4 << ",0.00025,0,0,0,98,42.5\n"
+                << "GPSRO_C2_002," << lat_c << "," << lon_c << ",8000.0,GPSRO," << alpha_obs_8 << ",0.000008,0,0,0,98,42.5\n"
+                << "ATMS_N20_001," << lat_c << "," << lon_c << ",0,MW_TB," << tb_obs_ch0 << ",1.2,0,0,0,100,20.0\n"
+                << "ATMS_N20_002," << lat_c << "," << lon_c << ",3,MW_TB," << tb_obs_ch3 << ",0.5,0,0,0,100,20.0\n";
+        }
+        std::vector<echo::da::Observation> obs_loaded;
+        const bool csv_ok = echo::io::load_obs_csv(csv_path, grid, obs_loaded);
+        std::remove(csv_path.c_str());
+
+        const bool csv_parsed_ok =
+            csv_ok && obs_loaded.size() == 4u &&
+            obs_loaded[0].type == static_cast<int>(echo::da::ObsType::GPSRO) &&
+            obs_loaded[1].type == static_cast<int>(echo::da::ObsType::GPSRO) &&
+            obs_loaded[1].error_std < echo::Real(9.0e-6) &&
+            obs_loaded[2].type == static_cast<int>(echo::da::ObsType::MW_TB) &&
+            obs_loaded[3].type == static_cast<int>(echo::da::ObsType::MW_TB) &&
+            obs_loaded[0].source_class == static_cast<int>(echo::da::ObsSourceClass::GpsRO) &&
+            obs_loaded[2].source_class == static_cast<int>(echo::da::ObsSourceClass::MwSounder) &&
+            std::abs(static_cast<double>(obs_loaded[2].aux_param) - 20.0) < 1.0e-5;
+        check_cond(csv_parsed_ok && ro_adj_err < 1.0e-12,
+                   "W5.1 12-col GPSRO + MW_TB CSV parse & column adjoint < 1e-12",
+                   "n=" + std::to_string(obs_loaded.size()) + ", ro_adj=" + std::to_string(ro_adj_err));
+
+        echo::io::Balanced3DVarConfig vcfg{};
+        vcfg.var_outer_loops   = 2;
+        vcfg.varqc_huber       = true;
+        vcfg.project_helmholtz = false;
+        vcfg.enable_amv_meso_qc = false;
+        echo::io::Balanced3DVarStats vstats{};
+        const int n_ass = echo::io::apply_balanced_3dvar_deterministic(
+            grid, ref, obs_loaded, bg_state, nullptr, vcfg, &vstats);
+
+        check_cond(n_ass == 4 && vstats.n_gpsro_used == 2 && vstats.n_mw_used == 2 &&
+                   vstats.outer_loops_run == 2 && vstats.cost_monotone &&
+                   vstats.cost_final < 0.5 * vstats.cost_initial &&
+                   view_all_finite(bg_state.theta_p) && view_all_finite(bg_state.qv),
+                   "W5.1 GPU 3D-Var assimilates GPSRO + MW_TB with 2 outer loops & monotone cost drop",
+                   "ro=" + std::to_string(vstats.n_gpsro_used) + ", mw=" + std::to_string(vstats.n_mw_used) +
+                   ", J=" + std::to_string(vstats.cost_initial) + "->" + std::to_string(vstats.cost_final));
+    }
+
+    // 8B. W5.2 DualResEnVarOp wired into Balanced3DVar via apply_B_ens_dual_packed5 (exact SPD & RMSE win)
+    {
+        const int nx = 20, ny = 20, nz = 12, n_ens_c = 12;
+        echo::GridConfig gcfg = make_test_grid_cfg(nx, ny, nz, n_ens_c, /*davies=*/false);
+        echo::Grid grid(gcfg);
+        echo::ReferenceState ref(grid);
+        init_moist_base_state(grid, ref);
+
+        // Build displaced sharp diagonal cold front ensemble (n_ens_c members shifting front position)
+        echo::State ens_state(gcfg);
+        init_basic_atmos(grid, ref, ens_state, 0.0, 0.0);
+        const int ng = gcfg.ng;
+        auto h_thp_e = Kokkos::create_mirror_view(ens_state.theta_p);
+        auto h_qv_e  = Kokkos::create_mirror_view(ens_state.qv);
+        auto h_u_e   = Kokkos::create_mirror_view(ens_state.u);
+        auto h_v_e   = Kokkos::create_mirror_view(ens_state.v);
+        auto h_pip_e = Kokkos::create_mirror_view(ens_state.pi_p);
+        auto h_qvb   = ref.host_qv_bar();
+        auto front_val = [&](double s) { return std::tanh(s / 2.2); };
+        for (int e = 0; e < n_ens_c; ++e) {
+            const double shift = -3.5 + 7.0 * static_cast<double>(e) / static_cast<double>(n_ens_c - 1);
+            for (int k = 0; k < nz; ++k) {
+                const double vz = std::exp(-0.15 * static_cast<double>(k));
+                for (int j = 0; j < ny; ++j) {
+                    for (int i = 0; i < nx; ++i) {
+                        const double s = 0.70710678 * ((i - 10.0) + (j - 10.0)) - shift;
+                        const double f = front_val(s) * vz;
+                        h_thp_e(e, k, ng + j, ng + i) = echo::Real(3.5 * f);
+                        h_qv_e(e, k, ng + j, ng + i)  = echo::Real(std::max(0.0, static_cast<double>(h_qvb(k, ng + j, ng + i)) + 0.0020 * f));
+                        h_u_e(e, k, ng + j, ng + i)   = echo::Real(4.0 * f);
+                        h_v_e(e, k, ng + j, ng + i)   = echo::Real(-3.0 * f);
+                        h_pip_e(e, k, ng + j, ng + i) = echo::Real(-0.0005 * f);
+                    }
+                    h_u_e(e, k, ng + j, ng + nx) = h_u_e(e, k, ng + j, ng + nx - 1);
+                }
+                for (int i = 0; i < nx; ++i) h_v_e(e, k, ng + ny, ng + i) = h_v_e(e, k, ng + ny - 1, ng + i);
+            }
+        }
+        Kokkos::deep_copy(ens_state.theta_p, h_thp_e);
+        Kokkos::deep_copy(ens_state.qv, h_qv_e);
+        Kokkos::deep_copy(ens_state.u, h_u_e);
+        Kokkos::deep_copy(ens_state.v, h_v_e);
+        Kokkos::deep_copy(ens_state.pi_p, h_pip_e);
+
+        echo::da::DualResConfig dcfg{};
+        dcfg.nx_f = nx; dcfg.ny_f = ny; dcfg.nz = nz;
+        dcfg.nx_c = 4;  dcfg.ny_c = 4;
+        dcfg.stride_x = 5; dcfg.stride_y = 5;
+        dcfg.dx_f = gcfg.dx; dcfg.dy_f = gcfg.dy;
+        dcfg.horiz_loc_m = 40000.0;
+        dcfg.vert_loc_m  = 5000.0;
+        echo::View1D<double> z_lev("v53.dual_z", nz);
+        {
+            auto h_z  = Kokkos::create_mirror_view(z_lev);
+            auto h_zs = grid.host_z_s();
+            for (int k = 0; k < nz; ++k) h_z(k) = static_cast<double>(h_zs(k, ng, ng));
+            Kokkos::deep_copy(z_lev, h_z);
+        }
+        echo::da::DualResEnVarOp dual_op;
+        dual_op.initialize(dcfg, z_lev);
+        dual_op.build_perturbations_from_fine_state(grid, ref, ens_state,
+                                                    /*use_temperature_k=*/false,
+                                                    /*use_psfc_pa=*/false);
+
+        // Exact SPD symmetry check on packed5 operator
+        echo::View4D<double> x5("v53.x5", 5, nz, ny, nx), y5("v53.y5", 5, nz, ny, nx);
+        echo::View4D<double> bx5("v53.bx5", 5, nz, ny, nx), by5("v53.by5", 5, nz, ny, nx);
+        Kokkos::parallel_for("v53.fill5", echo::make_policy_4d({0, 0, 0, 0}, {5, nz, ny, nx}),
+            KOKKOS_LAMBDA(int c, int k, int j, int i) {
+                x5(c, k, j, i) = Kokkos::sin(0.21 * (c + 1) + 0.37 * k + 0.53 * j + 0.71 * i);
+                y5(c, k, j, i) = Kokkos::cos(0.33 * (c + 1) - 0.19 * k + 0.41 * j - 0.61 * i);
+            });
+        dual_op.apply_B_ens_dual_packed5(x5, bx5, 1.0, false);
+        dual_op.apply_B_ens_dual_packed5(y5, by5, 1.0, false);
+        double lhs_p5 = 0.0, rhs_p5 = 0.0;
+        Kokkos::parallel_reduce("v53.dot_p5", echo::make_policy_4d({0, 0, 0, 0}, {5, nz, ny, nx}),
+            KOKKOS_LAMBDA(int c, int k, int j, int i, double& l1, double& l2) {
+                l1 += bx5(c, k, j, i) * y5(c, k, j, i);
+                l2 += x5(c, k, j, i) * by5(c, k, j, i);
+            }, lhs_p5, rhs_p5);
+        const double p5_sym_err = std::abs(lhs_p5 - rhs_p5) / std::max(1.0e-15, std::abs(lhs_p5));
+
+        // Deterministic 1-member background (front at shift=0) vs truth (front at shift=+2.5)
+        echo::GridConfig gcfg1 = make_test_grid_cfg(nx, ny, nz, 1, /*davies=*/false);
+        echo::Grid grid1(gcfg1);
+        echo::ReferenceState ref1(grid1);
+        init_moist_base_state(grid1, ref1);
+        echo::State st_stat(gcfg1), st_dual(gcfg1), st_truth(gcfg1);
+        init_basic_atmos(grid1, ref1, st_stat, 0.0, 0.0);
+        init_basic_atmos(grid1, ref1, st_dual, 0.0, 0.0);
+        init_basic_atmos(grid1, ref1, st_truth, 0.0, 0.0);
+        auto h_th_tr = Kokkos::create_mirror_view(st_truth.theta_p);
+        auto h_u_tr  = Kokkos::create_mirror_view(st_truth.u);
+        auto h_v_tr  = Kokkos::create_mirror_view(st_truth.v);
+        {
+            auto h_th_b = Kokkos::create_mirror_view(st_stat.theta_p);
+            auto h_u_b  = Kokkos::create_mirror_view(st_stat.u);
+            auto h_v_b  = Kokkos::create_mirror_view(st_stat.v);
+            for (int k = 0; k < nz; ++k) {
+                const double vz = std::exp(-0.15 * static_cast<double>(k));
+                for (int j = 0; j < ny; ++j) {
+                    for (int i = 0; i < nx; ++i) {
+                        const double sb = 0.70710678 * ((i - 10.0) + (j - 10.0));
+                        const double st = sb - 2.5;
+                        h_th_b(0, k, ng + j, ng + i)  = echo::Real(3.5 * front_val(sb) * vz);
+                        h_u_b(0, k, ng + j, ng + i)   = echo::Real(4.0 * front_val(sb) * vz);
+                        h_v_b(0, k, ng + j, ng + i)   = echo::Real(-3.0 * front_val(sb) * vz);
+                        h_th_tr(0, k, ng + j, ng + i) = echo::Real(3.5 * front_val(st) * vz);
+                        h_u_tr(0, k, ng + j, ng + i)  = echo::Real(4.0 * front_val(st) * vz);
+                        h_v_tr(0, k, ng + j, ng + i)  = echo::Real(-3.0 * front_val(st) * vz);
+                    }
+                    h_u_b(0, k, ng + j, ng + nx)  = h_u_b(0, k, ng + j, ng + nx - 1);
+                    h_u_tr(0, k, ng + j, ng + nx) = h_u_tr(0, k, ng + j, ng + nx - 1);
+                }
+                for (int i = 0; i < nx; ++i) {
+                    h_v_b(0, k, ng + ny, ng + i)  = h_v_b(0, k, ng + ny - 1, ng + i);
+                    h_v_tr(0, k, ng + ny, ng + i) = h_v_tr(0, k, ng + ny - 1, ng + i);
+                }
+            }
+            Kokkos::deep_copy(st_stat.theta_p, h_th_b); Kokkos::deep_copy(st_dual.theta_p, h_th_b);
+            Kokkos::deep_copy(st_stat.u, h_u_b);        Kokkos::deep_copy(st_dual.u, h_u_b);
+            Kokkos::deep_copy(st_stat.v, h_v_b);        Kokkos::deep_copy(st_dual.v, h_v_b);
+            Kokkos::deep_copy(st_truth.theta_p, h_th_tr);
+            Kokkos::deep_copy(st_truth.u, h_u_tr);
+            Kokkos::deep_copy(st_truth.v, h_v_tr);
+        }
+
+        // Observe ONLY Theta3D at 4 points along the front (multivariate u/v recovery requires flow-dependent B_ens!)
+        std::vector<echo::da::Observation> f_obs;
+        auto h_zs1 = grid1.host_z_s();
+        auto h_thb1 = ref1.host_theta_bar();
+        const int obs_pts[4][2] = {{6, 14}, {9, 11}, {11, 9}, {14, 6}};
+        for (int p = 0; p < 4; ++p) {
+            const int jj = obs_pts[p][0], ii = obs_pts[p][1], kk = 2;
+            echo::da::Observation o{};
+            o.x_m = echo::Real((ii + 0.5) * gcfg1.dx);
+            o.y_m = echo::Real((jj + 0.5) * gcfg1.dy);
+            o.z_m = h_zs1(kk, ng + jj, ng + ii);
+            o.type = static_cast<int>(echo::da::ObsType::Theta3D);
+            o.value = h_thb1(kk, ng + jj, ng + ii) + h_th_tr(0, kk, ng + jj, ng + ii);
+            o.error_std = echo::Real(0.25);
+            o.land_mask = echo::Real(1.0);
+            f_obs.push_back(o);
+        }
+
+        echo::io::Balanced3DVarConfig vc_stat{};
+        vc_stat.project_helmholtz = false;
+        vc_stat.var_outer_loops = 1;
+        vc_stat.varqc_huber = false;
+        vc_stat.enable_amv_meso_qc = false;
+        echo::io::Balanced3DVarStats st_s{}, st_d{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid1, ref1, f_obs, st_stat, nullptr, vc_stat, &st_s);
+
+        echo::io::Balanced3DVarConfig vc_dual = vc_stat;
+        vc_dual.dual_res_op   = &dual_op;
+        vc_dual.dual_res_beta = 0.85;
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid1, ref1, f_obs, st_dual, nullptr, vc_dual, &st_d);
+
+        // Compute unobserved wind u RMSE (Dual-Res cross-variable covariance should cut u RMSE cleanly!)
+        auto h_us = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_stat.u);
+        auto h_ud = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_dual.u);
+        double se_s = 0.0, se_d = 0.0;
+        int cnt_u = 0;
+        for (int k = 1; k < 6; ++k) {
+            for (int j = 2; j < ny - 2; ++j) {
+                for (int i = 2; i < nx - 2; ++i) {
+                    const double ut = static_cast<double>(h_u_tr(0, k, ng + j, ng + i));
+                    const double ds = static_cast<double>(h_us(0, k, ng + j, ng + i)) - ut;
+                    const double dd = static_cast<double>(h_ud(0, k, ng + j, ng + i)) - ut;
+                    se_s += ds * ds;
+                    se_d += dd * dd;
+                    ++cnt_u;
+                }
+            }
+        }
+        const double rmse_u_stat = std::sqrt(se_s / static_cast<double>(cnt_u));
+        const double rmse_u_dual = std::sqrt(se_d / static_cast<double>(cnt_u));
+
+        check_cond(p5_sym_err < 1.0e-12 && st_d.hybrid_beta_eff > 0.80 && st_d.cost_monotone &&
+                   st_d.cost_final < st_d.cost_initial && rmse_u_dual < 0.85 * rmse_u_stat,
+                   "W5.2 DualResEnVarOp packed5 wired in Balanced3DVar (exact SPD < 1e-12 & multivariate RMSE win)",
+                   "p5_sym=" + std::to_string(p5_sym_err) + ", u_rmse: " +
+                   std::to_string(rmse_u_stat) + " -> " + std::to_string(rmse_u_dual) + " m/s");
+    }
+
+    // 8C. W5.3 Optional echo_init.nc snow/lake 2D fields loading + graceful cold-start fallback
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+    {
+        const int nx = 8, ny = 8, nz = 10;
+        echo::GridConfig gcfg = make_test_grid_cfg(nx, ny, nz, 1, /*davies=*/true);
+        echo::Grid grid(gcfg);
+        echo::ReferenceState ref(grid);
+        init_moist_base_state(grid, ref);
+        echo::State st(gcfg);
+        init_basic_atmos(grid, ref, st, 4.0, 1.0);
+        const int ng = gcfg.ng;
+        {
+            auto h_lm  = Kokkos::create_mirror_view(st.sfc.land_mask);
+            auto h_swe = Kokkos::create_mirror_view(st.sfc.snow_swe);
+            for (int j = 0; j < gcfg.ny_tot(); ++j) {
+                for (int i = 0; i < gcfg.nx_tot(); ++i) {
+                    const bool is_l = (i < ng + nx / 2);
+                    h_lm(j, i)     = is_l ? echo::Real(1.0) : echo::Real(0.0);
+                    h_swe(0, j, i) = is_l ? echo::Real(60.0) : echo::Real(0.0);
+                }
+            }
+            Kokkos::deep_copy(st.sfc.land_mask, h_lm);
+            Kokkos::deep_copy(st.sfc.snow_swe, h_swe);
+        }
+        echo::io::CaseMetadata meta{};
+        meta.grid_cfg = gcfg;
+        const std::string nc_base = "/tmp/echo_v53_init_base.nc";
+        const std::string nc_w53  = "/tmp/echo_v53_init_w53.nc";
+        const bool w_ok = echo::io::write_init_netcdf(nc_base, meta, grid, ref, st) &&
+                          echo::io::write_init_netcdf(nc_w53,  meta, grid, ref, st);
+
+        // Append the 6 optional W5.3 2D variables to nc_w53
+        bool app_ok = false;
+        if (w_ok) {
+            int ncid = -1;
+            if (nc_open(nc_w53.c_str(), NC_WRITE, &ncid) == NC_NOERR) {
+                int dy_id = -1, dx_id = -1;
+                if (nc_inq_dimid(ncid, "y", &dy_id) == NC_NOERR &&
+                    nc_inq_dimid(ncid, "x", &dx_id) == NC_NOERR) {
+                    int dims2[2] = {dy_id, dx_id};
+                    int v_swe = -1, v_sd = -1, v_sc = -1, v_ts0 = -1, v_ts1 = -1, v_lkt = -1, v_hi = -1;
+                    nc_redef(ncid);
+                    nc_def_var(ncid, "snow_swe",   NC_FLOAT, 2, dims2, &v_swe);
+                    nc_def_var(ncid, "snow_depth", NC_FLOAT, 2, dims2, &v_sd);
+                    nc_def_var(ncid, "snow_cover", NC_FLOAT, 2, dims2, &v_sc);
+                    nc_def_var(ncid, "t_snow0",    NC_FLOAT, 2, dims2, &v_ts0);
+                    nc_def_var(ncid, "t_snow1",    NC_FLOAT, 2, dims2, &v_ts1);
+                    nc_def_var(ncid, "t_lake_ml",  NC_FLOAT, 2, dims2, &v_lkt);
+                    nc_def_var(ncid, "h_ice",      NC_FLOAT, 2, dims2, &v_hi);
+                    nc_enddef(ncid);
+
+                    std::vector<float> swe(nx * ny), sd(nx * ny), sc(nx * ny), ts0(nx * ny), ts1(nx * ny), lkt(nx * ny), hi(nx * ny);
+                    for (int j = 0; j < ny; ++j) {
+                        for (int i = 0; i < nx; ++i) {
+                            const size_t idx = static_cast<size_t>(j) * nx + i;
+                            const bool is_l = (i < nx / 2);
+                            swe[idx] = is_l ? 60.0f : 0.0f;
+                            sd[idx]  = is_l ? 0.20f : 0.0f;     // 60 mm / 0.20 m = 300 kg/m^3
+                            sc[idx]  = is_l ? 1.0f : 0.0f;
+                            ts0[idx] = is_l ? 268.5f : 275.0f;
+                            ts1[idx] = is_l ? 270.0f : 275.0f;
+                            lkt[idx] = is_l ? 275.0f : 279.25f;
+                            hi[idx]  = is_l ? 0.9f : 0.18f;
+                        }
+                    }
+                    nc_put_var_float(ncid, v_swe, swe.data());
+                    nc_put_var_float(ncid, v_sd,  sd.data());
+                    nc_put_var_float(ncid, v_sc,  sc.data());
+                    nc_put_var_float(ncid, v_ts0, ts0.data());
+                    nc_put_var_float(ncid, v_ts1, ts1.data());
+                    nc_put_var_float(ncid, v_lkt, lkt.data());
+                    nc_put_var_float(ncid, v_hi,  hi.data());
+                    app_ok = true;
+                }
+                nc_close(ncid);
+            }
+        }
+
+        echo::io::CaseMetadata m_base, m_w53;
+        std::unique_ptr<echo::Grid> g_base, g_w53;
+        std::unique_ptr<echo::ReferenceState> r_base, r_w53;
+        std::unique_ptr<echo::State> s_base, s_w53;
+        const bool l_ok = app_ok &&
+            echo::io::load_init_netcdf(nc_base, 1, m_base, g_base, r_base, s_base) &&
+            echo::io::load_init_netcdf(nc_w53,  1, m_w53,  g_w53,  r_w53,  s_w53);
+        std::remove(nc_base.c_str());
+        std::remove(nc_w53.c_str());
+
+        bool fallback_ok = false, loaded_ok = false;
+        if (l_ok) {
+            const int ngb = g_base->cfg.ng;
+            const int jl = ngb + 2, il = ngb + 1, iw = ngb + nx - 2;
+            auto b_ts0 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_base->sfc.t_snow0);
+            auto b_rho = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_base->sfc.rho_snow);
+            auto b_lkt = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_base->sfc.lake_t_ml);
+            auto b_hi  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_base->sfc.lake_h_ice);
+            fallback_ok = (std::abs(static_cast<double>(b_ts0(0, jl, il)) + 1.0) < 1.0e-5) &&
+                          (std::abs(static_cast<double>(b_rho(0, jl, il)) - 240.0) < 1.0e-3) &&
+                          (std::abs(static_cast<double>(b_lkt(0, jl, iw)) + 1.0) < 1.0e-5) &&
+                          (std::abs(static_cast<double>(b_hi(0, jl, iw))) < 1.0e-6);
+
+            auto w_ts0 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_w53->sfc.t_snow0);
+            auto w_ts1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_w53->sfc.t_snow1);
+            auto w_rho = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_w53->sfc.rho_snow);
+            auto w_lkt = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_w53->sfc.lake_t_ml);
+            auto w_hi  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_w53->sfc.lake_h_ice);
+            loaded_ok = (std::abs(static_cast<double>(w_ts0(0, jl, il)) - 268.5) < 1.0e-3) &&
+                        (std::abs(static_cast<double>(w_ts1(0, jl, il)) - 270.0) < 1.0e-3) &&
+                        (std::abs(static_cast<double>(w_rho(0, jl, il)) - 300.0) < 1.0e-2) &&
+                        (std::abs(static_cast<double>(w_lkt(0, jl, il)) + 1.0) < 1.0e-5) &&
+                        (std::abs(static_cast<double>(w_hi(0, jl, il))) < 1.0e-6) &&
+                        (std::abs(static_cast<double>(w_ts0(0, jl, iw)) + 1.0) < 1.0e-5) &&
+                        (std::abs(static_cast<double>(w_lkt(0, jl, iw)) - 279.25) < 1.0e-3) &&
+                        (std::abs(static_cast<double>(w_hi(0, jl, iw)) - 0.18) < 1.0e-4);
+        }
+        check_cond(l_ok && fallback_ok && loaded_ok,
+                   "W5.3 Optional echo_init.nc snow/lake fields load cleanly with mask isolation & cold-start fallback");
+    }
+#endif
+
+    // 8D. Daytime snow_age_days() radiation seam (CGridRadColumn + Gale3DRadColumnDev + rad2_eval_sfc_props)
+    {
+        const int nx = 8, ny = 8, nz = 16;
+        echo::GridConfig gcfg = make_test_grid_cfg(nx, ny, nz, 1, /*davies=*/false);
+        echo::Grid grid(gcfg);
+        echo::ReferenceState ref(grid);
+        init_moist_base_state(grid, ref);
+
+        auto run_rad_pair = [&](bool use_gale, bool enable_v5, double age_days,
+                                double& sw_dn_out, double& sw_net_out) {
+            echo::State st(gcfg);
+            init_basic_atmos(grid, ref, st, 3.0, 0.0);
+            Kokkos::deep_copy(st.sfc.land_mask,     echo::Real(1.0));
+            Kokkos::deep_copy(st.sfc.albedo_land,   echo::Real(0.20));
+            Kokkos::deep_copy(st.sfc.snow_swe,      echo::Real(50.0));  // Full snow cover (f_snow = 1)
+            Kokkos::deep_copy(st.sfc.snow_age_days, echo::Real(age_days));
+            Kokkos::deep_copy(st.sfc.t_skin,        echo::Real(268.0));
+
+            echo::ModelConfig mcfg{};
+            mcfg.enable_radiation    = true;
+            mcfg.enable_microphysics = false;
+            mcfg.enable_pbl_tke      = false;
+            mcfg.enable_surface      = false;
+            mcfg.enable_surface_v5   = enable_v5;
+            mcfg.start_day_of_year   = 339;          // Dec 5
+            mcfg.start_utc_seconds   = 18.0 * 3600.0; // Noon CONUS
+
+            if (!use_gale) {
+                echo::radiation::compute_radiation(grid, ref, mcfg, st, 0.0);
+            } else {
+                echo::GaleSettings gs{};
+                gs.enable_qdeim = false;
+                echo::gale::Gale3DDycore dyc(grid, ref, mcfg, gs);
+                dyc.import_from_state(st);
+                dyc.step(st, 60.0);
+            }
+            Kokkos::fence();
+            const int j_chk = gcfg.ng + 3, i_chk = gcfg.ng + 3; // Non-anchor RAD-2 corner (odd, odd)
+            auto h_swd = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.sfc.sw_down);
+            auto h_swn = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.sfc.sw_net);
+            sw_dn_out  = static_cast<double>(h_swd(0, j_chk, i_chk));
+            sw_net_out = static_cast<double>(h_swn(0, j_chk, i_chk));
+        };
+
+        double c_dn_off_f = 0, c_net_off_f = 0, c_dn_off_a = 0, c_net_off_a = 0;
+        double c_dn_v5_f  = 0, c_net_v5_f  = 0, c_dn_v5_a  = 0, c_net_v5_a  = 0;
+        double g_dn_off_f = 0, g_net_off_f = 0, g_dn_off_a = 0, g_net_off_a = 0;
+        double g_dn_v5_f  = 0, g_net_v5_f  = 0, g_dn_v5_a  = 0, g_net_v5_a  = 0;
+
+        run_rad_pair(false, false,  0.0, c_dn_off_f, c_net_off_f);
+        run_rad_pair(false, false, 20.0, c_dn_off_a, c_net_off_a);
+        run_rad_pair(false, true,   0.0, c_dn_v5_f,  c_net_v5_f);
+        run_rad_pair(false, true,  20.0, c_dn_v5_a,  c_net_v5_a);
+
+        run_rad_pair(true,  false,  0.0, g_dn_off_f, g_net_off_f);
+        run_rad_pair(true,  false, 20.0, g_dn_off_a, g_net_off_a);
+        run_rad_pair(true,  true,   0.0, g_dn_v5_f,  g_net_v5_f);
+        run_rad_pair(true,  true,  20.0, g_dn_v5_a,  g_net_v5_a);
+
+        const double alb_c_fresh = 1.0 - c_net_v5_f / std::max(1.0, c_dn_v5_f);
+        const double alb_c_aged  = 1.0 - c_net_v5_a / std::max(1.0, c_dn_v5_a);
+        const double alb_g_fresh = 1.0 - g_net_v5_f / std::max(1.0, g_dn_v5_f);
+        const double alb_g_aged  = 1.0 - g_net_v5_a / std::max(1.0, g_dn_v5_a);
+
+        check_cond(c_dn_v5_f > 200.0 && g_dn_v5_f > 200.0 &&
+                   c_net_off_f == c_net_off_a && g_net_off_f == g_net_off_a &&
+                   std::abs(alb_c_fresh - 0.82) < 0.01 && std::abs(alb_c_aged - 0.552) < 0.01 &&
+                   std::abs(alb_g_fresh - 0.82) < 0.01 && std::abs(alb_g_aged - 0.552) < 0.01,
+                   "snow_age_days() radiation seam active in CGrid & Gale3D (incl. RAD-2) with 0-ULP default-off parity",
+                   "CGrid alb=" + std::to_string(alb_c_fresh) + "/" + std::to_string(alb_c_aged) +
+                   ", Gale3D alb=" + std::to_string(alb_g_fresh) + "/" + std::to_string(alb_g_aged));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1360,6 +1878,7 @@ int main(int argc, char* argv[]) {
         test_part5_zero_ulp_default_off();
         test_part6_wet_hail_dielectric_and_varbc();
         test_part7_v52_cross_track_seams();
+        test_part8_v53_wave5_seams();
 
         std::cout << "\n====================================================================\n";
         std::cout << "Summary: " << g_pass << " passed, " << g_fail << " failed\n";
