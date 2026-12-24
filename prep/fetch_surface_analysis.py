@@ -82,6 +82,10 @@ _DEFAULT_SNOW_DENSITY = 250.0  # kg/m^3 bulk snowpack density fallback
 # Public remote endpoints (zero-crash fallback when offline or date absent)
 IMS_1KM_NC_URL = (
     "https://noaadata.apps.nsidc.org/NOAA/G02156/netcdf/1km/{year}/"
+    "ims{year}{doy:03d}_1km_v1.3.nc.gz"
+)
+IMS_1KM_NC_GIS_URL = (
+    "https://noaadata.apps.nsidc.org/NOAA/G02156/netcdf/1km/{year}/"
     "ims{year}{doy:03d}_1km_GIS_v1.3.nc.gz"
 )
 IMS_1KM_ASC_URL = (
@@ -264,7 +268,11 @@ def _extract_nc_vars(ds: Any) -> dict[str, np.ndarray]:
     for k, v in ds.variables.items():
         raw = v[:]
         if np.ma.isMaskedArray(raw):
-            arr = np.asarray(raw.filled(np.nan), dtype=np.float64)
+            # Keep huge integer flag grids (e.g. 24576x24576 IMS 1 km byte arrays) compact
+            if raw.size > 20_000_000 and raw.dtype.kind in ("i", "u"):
+                arr = np.asarray(raw.filled(0), dtype=np.int16)
+            else:
+                arr = np.asarray(raw.filled(np.nan), dtype=np.float64)
         else:
             arr = np.asarray(raw)
         out[k] = arr
@@ -318,29 +326,52 @@ def regrid_regular_2d(
     """
     sy = np.asarray(src_y_1d, dtype=np.float64).ravel()
     sx = np.asarray(src_x_1d, dtype=np.float64).ravel()
-    sf = np.asarray(src_field, dtype=np.float64)
-    if sf.shape == (sx.size, sy.size) and sf.shape != (sy.size, sx.size):
-        sf = sf.T
-    if sf.shape != (sy.size, sx.size):
-        raise ValueError(f"Source field shape {sf.shape} does not match axes ({sy.size}, {sx.size})")
-
-    vm = np.isfinite(sf) if valid_mask is None else (np.asarray(valid_mask, dtype=bool) & np.isfinite(sf))
-
-    # Ensure strictly ascending axes
-    if sy.size >= 2 and sy[0] > sy[-1]:
-        sy = sy[::-1]
-        sf = sf[::-1, :]
-        vm = vm[::-1, :]
-    if sx.size >= 2 and sx[0] > sx[-1]:
-        sx = sx[::-1]
-        sf = sf[:, ::-1]
-        vm = vm[:, ::-1]
+    sf_in = np.asarray(src_field)
+    if sf_in.shape == (sx.size, sy.size) and sf_in.shape != (sy.size, sx.size):
+        sf_in = sf_in.T
+    if sf_in.shape != (sy.size, sx.size):
+        raise ValueError(f"Source field shape {sf_in.shape} does not match axes ({sy.size}, {sx.size})")
 
     dy = np.asarray(dst_y, dtype=np.float64)
     dx = np.asarray(dst_x, dtype=np.float64)
     out = np.full(dy.shape, np.nan, dtype=np.float64)
     out_valid = np.zeros(dy.shape, dtype=bool)
-    if sy.size == 0 or sx.size == 0 or not np.any(vm):
+    if sy.size == 0 or sx.size == 0:
+        return out.astype(np.float32), out_valid
+
+    # Ensure strictly ascending axes before any cropping
+    y_flip = sy.size >= 2 and sy[0] > sy[-1]
+    x_flip = sx.size >= 2 and sx[0] > sx[-1]
+    if y_flip:
+        sy = sy[::-1]
+        sf_in = sf_in[::-1, :]
+        if valid_mask is not None:
+            valid_mask = np.asarray(valid_mask, dtype=bool)[::-1, :]
+    if x_flip:
+        sx = sx[::-1]
+        sf_in = sf_in[:, ::-1]
+        if valid_mask is not None:
+            valid_mask = np.asarray(valid_mask, dtype=bool)[:, ::-1]
+
+    # Crop huge source grids (e.g. 24576x24576 IMS 1 km) to destination bbox before float64 cast
+    if sf_in.size > 16_000_000 and np.any(np.isfinite(dy)) and np.any(np.isfinite(dx)):
+        pad_y = 2.0 * abs(float(sy[1] - sy[0])) if sy.size >= 2 else 1.0
+        pad_x = 2.0 * abs(float(sx[1] - sx[0])) if sx.size >= 2 else 1.0
+        j0 = max(0, int(np.searchsorted(sy, float(np.nanmin(dy)) - pad_y, side="left")) - 1)
+        j1 = min(sy.size, int(np.searchsorted(sy, float(np.nanmax(dy)) + pad_y, side="right")) + 1)
+        i0 = max(0, int(np.searchsorted(sx, float(np.nanmin(dx)) - pad_x, side="left")) - 1)
+        i1 = min(sx.size, int(np.searchsorted(sx, float(np.nanmax(dx)) + pad_x, side="right")) + 1)
+        if j1 <= j0 or i1 <= i0:
+            return out.astype(np.float32), out_valid
+        sy = sy[j0:j1]
+        sx = sx[i0:i1]
+        sf_in = sf_in[j0:j1, i0:i1]
+        if valid_mask is not None:
+            valid_mask = np.asarray(valid_mask, dtype=bool)[j0:j1, i0:i1]
+
+    sf = np.asarray(sf_in, dtype=np.float64)
+    vm = np.isfinite(sf) if valid_mask is None else (np.asarray(valid_mask, dtype=bool) & np.isfinite(sf))
+    if not np.any(vm):
         return out.astype(np.float32), out_valid
 
     # Half-cell tolerance at edges so boundary target pixels sample cleanly
@@ -847,6 +878,7 @@ def fetch_ims_snow(
     cdir = Path(raw_dir) if raw_dir is not None else Path(tempfile.gettempdir())
     candidates = [
         (IMS_1KM_NC_URL.format(year=year, doy=doy), cdir / f"ims{year}{doy:03d}_1km.nc.gz"),
+        (IMS_1KM_NC_GIS_URL.format(year=year, doy=doy), cdir / f"ims{year}{doy:03d}_1km_gis.nc.gz"),
         (IMS_1KM_ASC_URL.format(year=year, doy=doy), cdir / f"ims{year}{doy:03d}_1km.asc.gz"),
         (IMS_USNIC_ASC_URL.format(year=year, doy=doy), cdir / f"ims{year}{doy:03d}_1km_usnic.asc.gz"),
     ]

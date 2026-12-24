@@ -58,7 +58,9 @@ def add_bins(rows, bins, bin_deg=0.02):
 def ensure_v53_init_upgraded(
     repo_root: Path,
     init_nc: Path,
+    domain: str,
     cycle_utc: datetime,
+    cache_dir: Path,
     enable_surface_analysis: bool,
 ) -> None:
     """Upgrade a reused older echo_init.nc (e.g. from Drive archive) with v5 static geo + W5.3 surface analysis."""
@@ -82,36 +84,44 @@ def ensure_v53_init_upgraded(
         try:
             import netCDF4 as nc4
             import numpy as np
+            from grid import PRESETS, build_grid_coords
             from fetch_surface_analysis import apply_highres_surface_analysis
 
             print(f"[v53-prep] Applying W5.3 IMS/SNODAS/SMAP/GLSEA surface analysis onto reused {init_nc.name}...", flush=True)
+            coords = build_grid_coords(PRESETS[domain])
+            lat = np.asarray(coords["lat"], dtype=np.float32)
+            lon = np.asarray(coords["lon"], dtype=np.float32)
+            sfc_cache = cache_dir / "sfc_analysis"
+            sfc_cache.mkdir(parents=True, exist_ok=True)
             with nc4.Dataset(init_nc, "r+") as ds:
-                lat = np.asarray(ds.variables["lat"][:], dtype=np.float32)
-                lon = np.asarray(ds.variables["lon"][:], dtype=np.float32)
                 land = np.asarray(ds.variables["land_mask"][:], dtype=np.float32)
-                state = {
+                fields = {
+                    "land_mask": land,
                     "snow_swe": np.asarray(ds.variables["snow_swe"][:], dtype=np.float32) if "snow_swe" in ds.variables else np.zeros_like(lat),
                     "t_skin": np.asarray(ds.variables["t_skin"][:], dtype=np.float32) if "t_skin" in ds.variables else np.full_like(lat, 280.0),
                     "sst": np.asarray(ds.variables["sst"][:], dtype=np.float32) if "sst" in ds.variables else np.full_like(lat, 280.0),
                     "ice_frac": np.asarray(ds.variables["ice_frac"][:], dtype=np.float32) if "ice_frac" in ds.variables else np.zeros_like(lat),
                 }
                 if "q_soil" in ds.variables:
-                    state["q_soil"] = np.asarray(ds.variables["q_soil"][:], dtype=np.float32)
+                    fields["q_soil"] = np.asarray(ds.variables["q_soil"][:], dtype=np.float32)
                 if "soil_type" in ds.variables:
-                    state["soil_type"] = np.asarray(ds.variables["soil_type"][:], dtype=np.float32)
-                if "soil_avail" in ds.variables:
-                    state["soil_avail"] = np.asarray(ds.variables["soil_avail"][:], dtype=np.float32)
+                    fields["soil_type"] = np.asarray(ds.variables["soil_type"][:], dtype=np.float32)
+                if "lake_depth" in ds.variables:
+                    fields["lake_depth"] = np.asarray(ds.variables["lake_depth"][:], dtype=np.float32)
 
-                updated = apply_highres_surface_analysis(lat, lon, land, state, cycle_utc=cycle_utc)
+                summary = apply_highres_surface_analysis(
+                    fields, lat, lon, cycle_utc, raw_dir=sfc_cache, allow_remote=True
+                )
+                fields.pop("_smap_valid_mask", None)
                 for vname in ("snow_swe", "t_skin", "sst", "ice_frac", "q_soil"):
-                    if vname in updated and vname in ds.variables:
-                        ds.variables[vname][:] = updated[vname]
+                    if vname in fields and vname in ds.variables:
+                        ds.variables[vname][:] = np.asarray(fields[vname], dtype=np.float32)
                 for opt2d in ("snow_depth", "snow_cover", "t_snow0", "t_snow1", "t_lake_ml", "h_ice"):
-                    if opt2d in updated:
+                    if opt2d in fields:
                         if opt2d not in ds.variables:
                             ds.createVariable(opt2d, "f4", ("y", "x"), zlib=True, complevel=1)
-                        ds.variables[opt2d][:] = np.asarray(updated[opt2d], dtype=np.float32)
-            print(f"[v53-prep] W5.3 surface analysis stamped cleanly onto {init_nc.name}!", flush=True)
+                        ds.variables[opt2d][:] = np.asarray(fields[opt2d], dtype=np.float32)
+            print(f"[v53-prep] W5.3 surface analysis stamped cleanly onto {init_nc.name}! ({summary})", flush=True)
         except Exception as exc:
             print(f"[v53-prep] Note: W5.3 upgrade on reused init skipped ({exc})", flush=True)
 
@@ -124,13 +134,14 @@ def run_base_prep(
     cycle_utc: datetime,
     total_hours: int,
     case_dir: Path,
+    cache_dir: Path,
     enable_surface_analysis: bool,
 ) -> str:
     init_nc = case_dir / "echo_init.nc"
     lbc_nc = case_dir / "echo_lbc.nc"
     if init_nc.exists() and init_nc.stat().st_size > 1_000_000 and lbc_nc.exists() and lbc_nc.stat().st_size > 1_000_000:
         print(f"[v53-prep] Reusing existing {init_nc.name} & {lbc_nc.name} in {case_dir}", flush=True)
-        ensure_v53_init_upgraded(repo_root, init_nc, cycle_utc, enable_surface_analysis)
+        ensure_v53_init_upgraded(repo_root, init_nc, domain, cycle_utc, cache_dir, enable_surface_analysis)
         return driver
 
     drivers_to_try = [driver]
@@ -181,9 +192,12 @@ def build_leg_obs(
     enable_w51: bool = True,
 ) -> int:
     if out_csv.exists() and out_csv.stat().st_size > 10_000:
-        n_lines = max(0, sum(1 for _ in open(out_csv, "rb")) - 1)
-        print(f"  [{name}] Reusing cached {out_csv.name} ({n_lines:,} rows)", flush=True)
-        return n_lines
+        raw_txt = out_csv.read_text(encoding="utf-8", errors="ignore")
+        if "METAR_" in raw_txt:
+            n_lines = max(0, raw_txt.count("\n") - 1)
+            print(f"  [{name}] Reusing cached {out_csv.name} ({n_lines:,} rows)", flush=True)
+            return n_lines
+        print(f"  [{name}] Regenerating incomplete cached {out_csv.name} (missing MADIS METARs)...", flush=True)
 
     from fetch_obs import (
         fetch_eccc_swob,
@@ -191,6 +205,7 @@ def build_leg_obs(
         fetch_nexrad_vad_obs,
         fetch_goes_abi_radiance_obs,
         fetch_goes_amv_obs,
+        fetch_gps_ipw_obs,
         fetch_gpsro_obs,
         fetch_microwave_obs,
         write_obs_csv,
@@ -232,8 +247,6 @@ def build_leg_obs(
             datasets=madis_ds,
             window_min=half_win_min,
             mesonet_thin_deg=0.15,
-            mesonet_include_wind=False,
-            mesonet_include_q2m=False,
             acars_thin_deg=0.35,
             acars_thin_dz_m=600.0,
             exclude_cwop=True,
@@ -243,7 +256,11 @@ def build_leg_obs(
         metar_r = dedup_surface_against([r for r in m_rows if r["station_id"].startswith("METAR_")], seen_sfc, 0.02)
         add_bins(metar_r, seen_sfc, 0.02)
         buoy_r = [r for r in m_rows if r["station_id"].startswith("BUOY_")]
-        meso_r = dedup_surface_against([r for r in m_rows if r["station_id"].startswith("MESO_")], seen_sfc, 0.02)
+        meso_r = dedup_surface_against(
+            [r for r in m_rows if r["station_id"].startswith("MESO_") and r["type"] in ("T2m", "Psfc")],
+            seen_sfc,
+            0.02,
+        )
         add_bins(meso_r, seen_sfc, 0.02)
         ua_r = [r for r in m_rows if r["station_id"].startswith(("ACARS_", "RAOB_"))]
         for grp in (metar_r, buoy_r, meso_r, ua_r):
@@ -255,6 +272,18 @@ def build_leg_obs(
         )
     except Exception as exc:
         print(f"  [{name}] MADIS skipped ({exc})", flush=True)
+
+    # 2b) NOAA GPS-IPW (ground-based GNSS precipitable water)
+    try:
+        ipw = fetch_gps_ipw_obs(bbox, cycle_utc=t_end, window_min=30)
+        if ipw:
+            dt_shift = (t_end - center).total_seconds()
+            for r in ipw:
+                r["time_s"] = float(r.get("time_s", 0.0)) + dt_shift
+            all_rows.extend(ipw)
+            print(f"  [{name}] GPS-IPW: {len(ipw):,} rows", flush=True)
+    except Exception:
+        pass
 
     # 3) NEXRAD WSR-88D 147-site VAD wind profiles
     try:
@@ -292,16 +321,28 @@ def build_leg_obs(
     except Exception as exc:
         print(f"  [{name}] GOES AMV skipped ({exc})", flush=True)
 
-    # 5) Wave 5.1 Satellite Sounders: COSMIC-2/NESDIS GPS-RO + JPSS ATMS / GPM GMI Microwave
+    # 5) Wave 5.1 Satellite Sounders: COSMIC-2 GPS-RO + NOAA-20/21/SNPP ATMS Microwave
     if enable_w51:
         try:
-            ro = fetch_gpsro_obs(bbox, cycle_utc=center, window_min=max(45, half_win_min))
+            ro = fetch_gpsro_obs(
+                bbox,
+                cycle_utc=center,
+                window_min=max(45, half_win_min),
+                cache_dir=cache_dir / "gpsro",
+                max_files=80,
+            )
             all_rows.extend(ro)
             print(f"  [{name}] W5.1 GPS-RO: {len(ro):,} rows", flush=True)
         except Exception as exc:
             print(f"  [{name}] W5.1 GPS-RO skipped ({exc})", flush=True)
         try:
-            mw = fetch_microwave_obs(bbox, cycle_utc=center, window_min=max(45, half_win_min))
+            mw = fetch_microwave_obs(
+                bbox,
+                cycle_utc=center,
+                window_min=max(45, half_win_min),
+                cache_dir=cache_dir / "atms",
+                max_files=32,
+            )
             all_rows.extend(mw)
             print(f"  [{name}] W5.1 ATMS/GMI MW_TB: {len(mw):,} rows", flush=True)
         except Exception as exc:
@@ -364,6 +405,7 @@ def main() -> int:
         t0_cycle,
         total_hours,
         case_dir,
+        cache_dir,
         enable_surface_analysis=not args.no_surface_analysis,
     )
 
