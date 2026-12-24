@@ -1192,7 +1192,7 @@ public:
         return compute_vram_budget_bytes(nx_c_, ny_c_, nz_, n_ens_, sizeof(StorageReal) == 2);
     }
 
-private:
+    // Internal Kokkos kernel helpers (public for NVCC extended __host__ __device__ lambda rule)
     static void build_support_ranges_1d_(int n_f, int n_c,
                                          View1D<int>& d_beg, View1D<int>& d_end) {
         auto h_beg = Kokkos::create_mirror_view(d_beg);
@@ -1524,6 +1524,7 @@ private:
             });
     }
 
+private:
     DualResConfig cfg_{};
     bool initialized_ = false;
     bool use_coast_   = false;
@@ -1922,7 +1923,7 @@ public:
     const View4D<StorageReal>& pert_3d()   const { return pert_3d_; }
     const View3D<StorageReal>& pert_psfc() const { return pert_psfc_; }
 
-private:
+    // Internal Kokkos kernel helper (public for NVCC extended __host__ __device__ lambda rule)
     void recenter_inplace_() {
         const int ne = n_ens_, nz = nz_, nyc = ny_c_, nxc = nx_c_;
         const double inv_ne = 1.0 / static_cast<double>(ne);
@@ -1964,6 +1965,7 @@ private:
             });
     }
 
+private:
     CoarseStepperConfig scfg_{};
     int nx_c_ = 0, ny_c_ = 0, nz_ = 0, n_ens_ = 0;
     double dx_c_ = 10000.0, dy_c_ = 10000.0;
