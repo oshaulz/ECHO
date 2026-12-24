@@ -20,8 +20,6 @@ import sys
 import urllib.request
 
 import numpy as np
-from scipy.ndimage import distance_transform_edt, uniform_filter
-from scipy.spatial import cKDTree
 
 os.environ["HDF5_USE_FILE_LOCKING"] = "FALSE"
 
@@ -302,6 +300,24 @@ def _fetch_zarr_array_slice(
     return out
 
 
+_HRRR_SEB_IDX_PATTERNS = (
+    ":DSWRF:surface:",
+    ":SHTFL:surface:",
+    ":LHTFL:surface:",
+    ":HPBL:surface:",
+    ":TMP:surface:",
+    ":TMP:2 m above ground:",
+    ":SPFH:2 m above ground:",
+    ":WEASD:surface:",
+    ":LAND:surface:",
+)
+
+
+def _match_hrrr_seb_idx_line(ln: str) -> bool:
+    """Match instantaneous HRRR SEB records in .idx (excluding 1-h accumulated snowfall WEASD 'acc fcst')."""
+    return any(pat in ln for pat in _HRRR_SEB_IDX_PATTERNS) and ("acc fcst" not in ln)
+
+
 def _read_hrrr_seb_grib2(init_utc: datetime, lead_h: int, cache_dir: Path, timeout: int = 30) -> dict[str, np.ndarray] | None:
     """Fallback HRRR SEB reader via .idx HTTP Range requests on noaa-hrrr-bdp-pds."""
     try:
@@ -324,20 +340,9 @@ def _read_hrrr_seb_grib2(init_utc: datetime, lead_h: int, cache_dir: Path, timeo
                 parts = ln.split(":")
                 if len(parts) >= 6 and parts[1].isdigit():
                     entries.append((int(parts[1]), ln))
-            want = (
-                ":DSWRF:surface:",
-                ":SHTFL:surface:",
-                ":LHTFL:surface:",
-                ":HPBL:surface:",
-                ":TMP:surface:",
-                ":TMP:2 m above ground:",
-                ":SPFH:2 m above ground:",
-                ":WEASD:surface:",
-                ":LAND:surface:",
-            )
             chunks = bytearray()
             for i, (start_b, ln) in enumerate(entries):
-                if any(pat in ln for pat in want):
+                if _match_hrrr_seb_idx_line(ln):
                     end_b = entries[i + 1][0] - 1 if (i + 1) < len(entries) else ""
                     r_req = urllib.request.Request(
                         base_url,
@@ -363,6 +368,7 @@ def _read_hrrr_seb_grib2(init_utc: datetime, lead_h: int, cache_dir: Path, timeo
                 sn = str(eccodes.codes_get(gid, "shortName")).lower()
                 tol = str(eccodes.codes_get(gid, "typeOfLevel"))
                 lvl = int(eccodes.codes_get(gid, "level"))
+                step_type = str(eccodes.codes_get(gid, "stepType")).lower()
                 ni = int(eccodes.codes_get(gid, "Ni"))
                 nj = int(eccodes.codes_get(gid, "Nj"))
                 vals = eccodes.codes_get_values(gid).reshape(nj, ni).astype(np.float32)
@@ -380,7 +386,7 @@ def _read_hrrr_seb_grib2(init_utc: datetime, lead_h: int, cache_dir: Path, timeo
                     out["t2m"] = vals
                 elif sn == "2sh" and tol == "heightAboveGround" and lvl == 2:
                     out["q2m"] = vals * np.float32(1000.0)
-                elif sn in ("sdwe", "weasd") and tol == "surface":
+                elif sn in ("sdwe", "weasd") and tol == "surface" and step_type == "instant":
                     out["swe"] = vals
                 elif sn in ("lsm", "land") and tol == "surface":
                     out["land"] = vals
@@ -470,6 +476,8 @@ def fetch_hrrr_seb_hour(
 
 
 def fss_and_fbi(fcst: np.ndarray, obs: np.ndarray, thresh: float, radius_cells: int, mask: np.ndarray) -> tuple[float, float, float]:
+    from scipy.ndimage import uniform_filter
+
     valid = mask & np.isfinite(fcst) & np.isfinite(obs)
     if valid.sum() < 100:
         return float("nan"), float("nan"), float("nan")
@@ -630,6 +638,8 @@ def main() -> int:
     args = ap.parse_args()
 
     import h5py
+    from scipy.ndimage import distance_transform_edt
+    from scipy.spatial import cKDTree
 
     repo_root = Path(args.repo_root).resolve()
     sys.path.insert(0, str(repo_root / "prep"))

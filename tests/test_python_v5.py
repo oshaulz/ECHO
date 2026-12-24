@@ -1879,6 +1879,61 @@ class TestPythonV5Pipeline(unittest.TestCase):
             self.assertTrue(res2["already_upgraded"])
             self.assertEqual(res2["healed_tsoil0_cells"], 0)
 
+    def test_v532_hrrr_seb_grib2_weasd_instant_vs_accum_filter(self) -> None:
+        scripts_dir = REPO_ROOT / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import colab_v53_score_vs_hrrr
+
+        # .idx filter must accept instantaneous WEASD snowpack and reject 1-h accumulated snowfall
+        self.assertTrue(
+            colab_v53_score_vs_hrrr._match_hrrr_seb_idx_line(
+                "78:45123400:d=2026120503:WEASD:surface:9 hour fcst:"
+            )
+        )
+        self.assertFalse(
+            colab_v53_score_vs_hrrr._match_hrrr_seb_idx_line(
+                "94:54123400:d=2026120503:WEASD:surface:8-9 hour acc fcst:"
+            )
+        )
+
+        # ecCodes loop must ignore a subsequent stepType=='accum' WEASD record so snowpack SWE is preserved
+        fake_msgs = [
+            {"shortName": "ishf", "typeOfLevel": "surface", "level": 0, "stepType": "instant", "Ni": 2, "Nj": 2, "vals": np.full(4, -10.0, dtype=np.float32)},
+            {"shortName": "2t", "typeOfLevel": "heightAboveGround", "level": 2, "stepType": "instant", "Ni": 2, "Nj": 2, "vals": np.full(4, 275.0, dtype=np.float32)},
+            {"shortName": "sdwe", "typeOfLevel": "surface", "level": 0, "stepType": "instant", "Ni": 2, "Nj": 2, "vals": np.full(4, 42.0, dtype=np.float32)},
+            {"shortName": "sdwe", "typeOfLevel": "surface", "level": 0, "stepType": "accum", "Ni": 2, "Nj": 2, "vals": np.full(4, 0.2, dtype=np.float32)},
+        ]
+        idx_iter = iter(range(len(fake_msgs)))
+
+        class _FakeEccodes:
+            @staticmethod
+            def codes_grib_new_from_file(_f):
+                return next(idx_iter, None)
+
+            @staticmethod
+            def codes_get(gid, key):
+                return fake_msgs[gid][key]
+
+            @staticmethod
+            def codes_get_values(gid):
+                return fake_msgs[gid]["vals"]
+
+            @staticmethod
+            def codes_release(_gid):
+                pass
+
+        cyc = datetime(2026, 12, 5, 3, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = Path(td)
+            seb_file = cache_dir / "hrrr_seb" / "20261205_hrrr.t03z.wrfsfcf09.grib2.seb"
+            seb_file.parent.mkdir(parents=True, exist_ok=True)
+            seb_file.write_bytes(b"0" * 12_000)
+            with mock.patch.dict(sys.modules, {"eccodes": _FakeEccodes}):
+                got = colab_v53_score_vs_hrrr._read_hrrr_seb_grib2(cyc, 9, cache_dir)
+        self.assertIsNotNone(got)
+        self.assertTrue(np.allclose(got["swe"], 42.0, atol=1e-4))
+
 
 if __name__ == "__main__":
     unittest.main()
