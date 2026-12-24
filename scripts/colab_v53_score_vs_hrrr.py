@@ -54,22 +54,36 @@ def download_file(url: str, dst: Path, timeout: int = 30) -> bool:
 
 def fetch_mrms_field(dt_utc: datetime, product: str, cache_dir: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     import eccodes
+    import xml.etree.ElementTree as ET
 
     ymd = dt_utc.strftime("%Y%m%d")
     hms = dt_utc.strftime("%H%M%S")
-    # Try exact :00:00 then :00:30 / :01:00 / :02:00
-    cands = [
-        f"MRMS_{product}_{ymd}-{hms}.grib2.gz",
-        f"MRMS_{product}_{ymd}-{dt_utc.strftime('%H')}0030.grib2.gz",
-        f"MRMS_{product}_{ymd}-{dt_utc.strftime('%H')}0200.grib2.gz",
-    ]
+    hh = dt_utc.strftime("%H")
+    # Try exact :00:00 first (QPE is always exact :00:00), then list S3 hour prefix for nearest REFC (:00:34..:01:59)
     gz_path = None
-    for fn in cands:
-        url = f"https://noaa-mrms-pds.s3.amazonaws.com/CONUS/{product}/{ymd}/{fn}"
-        dst = cache_dir / "mrms" / fn
-        if download_file(url, dst, timeout=25):
-            gz_path = dst
-            break
+    exact_fn = f"MRMS_{product}_{ymd}-{hms}.grib2.gz"
+    exact_url = f"https://noaa-mrms-pds.s3.amazonaws.com/CONUS/{product}/{ymd}/{exact_fn}"
+    exact_dst = cache_dir / "mrms" / exact_fn
+    if download_file(exact_url, exact_dst, timeout=25):
+        gz_path = exact_dst
+    else:
+        try:
+            pref = f"CONUS/{product}/{ymd}/MRMS_{product}_{ymd}-{hh}"
+            list_url = f"https://noaa-mrms-pds.s3.amazonaws.com/?list-type=2&prefix={pref}&max-keys=12"
+            req = urllib.request.Request(list_url, headers={"User-Agent": "ECHO-v53-Verify/1.0"})
+            xml_bytes = urllib.request.urlopen(req, timeout=15).read()
+            root = ET.fromstring(xml_bytes)
+            ns = {"s": "http://s3.amazonaws.com/doc/2006-03-01/"}
+            keys = [e.text for e in root.findall(".//s:Contents/s:Key", ns) if e.text and e.text.endswith(".grib2.gz")]
+            if keys:
+                key = keys[0]
+                fn = Path(key).name
+                url = f"https://noaa-mrms-pds.s3.amazonaws.com/{key.lstrip('/')}"
+                dst = cache_dir / "mrms" / fn
+                if download_file(url, dst, timeout=25):
+                    gz_path = dst
+        except Exception:
+            pass
     if gz_path is None:
         return None
     grib_path = gz_path.with_suffix("")
@@ -180,7 +194,7 @@ def read_hrrr_vars(init_utc: datetime, lead_h: int, cache_dir: Path) -> dict[str
                     out["lat"] = eccodes.codes_get_array(gid, "latitudes").reshape(nj, ni).astype(np.float32)
                     lo = eccodes.codes_get_array(gid, "longitudes").reshape(nj, ni).astype(np.float32)
                     out["lon"] = np.where(lo > 180.0, lo - 360.0, lo)
-                if sn == "refc" and tol == "atmosphere":
+                if sn == "refc" or (sn == "unknown" and "atmosphere" in str(tol).lower()):
                     out["refc"] = eccodes.codes_get_values(gid).reshape(nj, ni).astype(np.float32)
                 elif sn == "2t" and tol == "heightAboveGround" and lvl == 2:
                     out["t2m"] = eccodes.codes_get_values(gid).reshape(nj, ni).astype(np.float32)
