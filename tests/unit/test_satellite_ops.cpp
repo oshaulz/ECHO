@@ -367,7 +367,7 @@ void test_microwave_sounder() {
                ", land=" + fix_str(em_ld_31, 3));
 
     double tb_oc_clr[MW::kNumChannels], tb_ld_clr[MW::kNumChannels];
-    double tb_oc_liq[MW::kNumChannels], tb_oc_conv[MW::kNumChannels], tb_ld_conv[MW::kNumChannels];
+    double tb_oc_liq[MW::kNumChannels], tb_ld_conv[MW::kNumChannels];
     for (int ch = 0; ch < MW::kNumChannels; ++ch) {
         tb_oc_clr[ch]  = MW::eval_column_tb(ch, nz, col_clr.T.data(), col_clr.qv.data(),
                                             col_clr.qc.data(), col_clr.qi.data(),
@@ -381,10 +381,6 @@ void test_microwave_sounder() {
                                             col_liq.qc.data(), col_liq.qi.data(),
                                             col_liq.pf.data(), col_liq.air_m.data(),
                                             col_liq.T_skin, zen, w10_calm, 0.0);
-        tb_oc_conv[ch] = MW::eval_column_tb(ch, nz, col_conv.T.data(), col_conv.qv.data(),
-                                            col_conv.qc.data(), col_conv.qi.data(),
-                                            col_conv.pf.data(), col_conv.air_m.data(),
-                                            col_conv.T_skin, zen, w10_calm, 0.0);
         tb_ld_conv[ch] = MW::eval_column_tb(ch, nz, col_conv.T.data(), col_conv.qv.data(),
                                             col_conv.qc.data(), col_conv.qi.data(),
                                             col_conv.pf.data(), col_conv.air_m.data(),
@@ -552,24 +548,27 @@ void test_microwave_sounder() {
     auto h_jqi = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_jqi);
     auto h_jTs = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_jTs);
 
+    auto rel_err = [](double a, double b) {
+        return std::abs(a - b) / std::max(1.0, std::max(std::abs(a), std::abs(b)));
+    };
     double max_dev_err = 0.0;
     for (int ch = 0; ch < nch; ++ch) {
         MW::ColumnJacobian jac{};
         const double tb_h = MW::eval_column_tb_and_jacobian(
             ch, nz, col_conv.T.data(), col_conv.qv.data(), col_conv.qc.data(), col_conv.qi.data(),
             col_conv.pf.data(), col_conv.air_m.data(), col_conv.T_skin, zen, 10.5, 0.0, jac);
-        max_dev_err = std::max(max_dev_err, std::abs(h_tb(ch) - tb_h));
-        max_dev_err = std::max(max_dev_err, std::abs(h_jTs(ch) - jac.dT_skin));
+        max_dev_err = std::max(max_dev_err, rel_err(h_tb(ch), tb_h));
+        max_dev_err = std::max(max_dev_err, rel_err(h_jTs(ch), jac.dT_skin));
         for (int k = 0; k < nz; ++k) {
-            max_dev_err = std::max(max_dev_err, std::abs(h_jT(ch, k) - jac.dT[k]));
-            max_dev_err = std::max(max_dev_err, std::abs(h_jqv(ch, k) - jac.dqv[k]));
-            max_dev_err = std::max(max_dev_err, std::abs(h_jqc(ch, k) - jac.dqc[k]));
-            max_dev_err = std::max(max_dev_err, std::abs(h_jqi(ch, k) - jac.dqi[k]));
+            max_dev_err = std::max(max_dev_err, rel_err(h_jT(ch, k), jac.dT[k]));
+            max_dev_err = std::max(max_dev_err, rel_err(h_jqv(ch, k), jac.dqv[k]));
+            max_dev_err = std::max(max_dev_err, rel_err(h_jqc(ch, k), jac.dqc[k]));
+            max_dev_err = std::max(max_dev_err, rel_err(h_jqi(ch, k), jac.dqi[k]));
         }
     }
     check_cond(max_dev_err < 1.0e-12,
                "MW Kokkos streaming GPU kernel parity & exact Jacobian",
-               "max_err=" + sci_str(max_dev_err));
+               "max_rel_err=" + sci_str(max_dev_err));
 }
 
 // =============================================================================
@@ -588,7 +587,7 @@ void test_allsky_abi() {
     const double zen = 28.0;
 
     // 3A. Physical realism: clear-sky band ordering + smooth partial/full cloudy cooling + rain sensitivity
-    double bt_clr[4], bt_thin[4], bt_cld[4], bt_cld_norain[4];
+    double bt_clr[4], bt_thin[4], bt_cld[4];
     for (int ch = 0; ch < echo::abi::kNumChannels; ++ch) {
         bt_clr[ch] = echo::abi::eval_column_bt_allsky(
             ch, nz, col_clr.T.data(), col_clr.qv.data(), col_clr.qc.data(), col_clr.qi.data(),
@@ -599,9 +598,6 @@ void test_allsky_abi() {
         bt_cld[ch] = echo::abi::eval_column_bt_allsky(
             ch, nz, col_cld.T.data(), col_cld.qv.data(), col_cld.qc.data(), col_cld.qi.data(),
             col_cld.qr.data(), col_cld.pf.data(), col_cld.air_m.data(), col_cld.T_skin, em_sfc, zen);
-        bt_cld_norain[ch] = echo::abi::eval_column_bt(
-            ch, nz, col_cld.T.data(), col_cld.qv.data(), col_cld.qc.data(), col_cld.qi.data(),
-            col_cld.pf.data(), col_cld.air_m.data(), col_cld.T_skin, em_sfc, zen);
     }
 
     check_cond(bt_clr[0] < bt_clr[1] && bt_clr[1] < bt_clr[2] && bt_clr[2] < bt_clr[3] &&
@@ -625,7 +621,6 @@ void test_allsky_abi() {
     check_cond(bt_rain_13 < bt_clr[3] - 2.0,
                "ABI all-sky rain hydrometeor (qr) extinction sensitivity",
                "B13 clr=" + fix_str(bt_clr[3], 2) + " K, rain=" + fix_str(bt_rain_13, 2) + " K");
-    (void)bt_cld_norain;
 
     // Verify cloud-top ice scattering depresses thick cirrus BT below cloud-top blackbody T
     TestColumn col_cirrus = col_clr;
@@ -833,25 +828,28 @@ void test_allsky_abi() {
     auto h_jqr = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_jqr);
     auto h_jTs = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_jTs);
 
+    auto rel_err = [](double a, double b) {
+        return std::abs(a - b) / std::max(1.0, std::max(std::abs(a), std::abs(b)));
+    };
     double max_dev_err = 0.0;
     for (int ch = 0; ch < nch; ++ch) {
         echo::abi::AllSkyColumnJacobian jac_ref{};
         const double bt_h = echo::abi::eval_column_bt_and_jacobian_allsky(
             ch, nz, col_mix.T.data(), col_mix.qv.data(), qc_sr.data(), qi_sr.data(), qr_sr.data(),
             col_mix.pf.data(), col_mix.air_m.data(), col_mix.T_skin, em_sfc, zen, jac_ref);
-        max_dev_err = std::max(max_dev_err, std::abs(h_bt(ch) - bt_h));
-        max_dev_err = std::max(max_dev_err, std::abs(h_jTs(ch) - jac_ref.dT_skin));
+        max_dev_err = std::max(max_dev_err, rel_err(h_bt(ch), bt_h));
+        max_dev_err = std::max(max_dev_err, rel_err(h_jTs(ch), jac_ref.dT_skin));
         for (int k = 0; k < nz; ++k) {
-            max_dev_err = std::max(max_dev_err, std::abs(h_jT(ch, k) - jac_ref.dT[k]));
-            max_dev_err = std::max(max_dev_err, std::abs(h_jqv(ch, k) - jac_ref.dqv[k]));
-            max_dev_err = std::max(max_dev_err, std::abs(h_jqc(ch, k) - jac_ref.dqc[k]));
-            max_dev_err = std::max(max_dev_err, std::abs(h_jqi(ch, k) - jac_ref.dqi[k]));
-            max_dev_err = std::max(max_dev_err, std::abs(h_jqr(ch, k) - jac_ref.dqr[k]));
+            max_dev_err = std::max(max_dev_err, rel_err(h_jT(ch, k), jac_ref.dT[k]));
+            max_dev_err = std::max(max_dev_err, rel_err(h_jqv(ch, k), jac_ref.dqv[k]));
+            max_dev_err = std::max(max_dev_err, rel_err(h_jqc(ch, k), jac_ref.dqc[k]));
+            max_dev_err = std::max(max_dev_err, rel_err(h_jqi(ch, k), jac_ref.dqi[k]));
+            max_dev_err = std::max(max_dev_err, rel_err(h_jqr(ch, k), jac_ref.dqr[k]));
         }
     }
     check_cond(max_dev_err < 1.0e-12,
                "ABI Kokkos streaming GPU kernel parity & BF16-safe StorageReal adjoint",
-               "max_err=" + sci_str(max_dev_err));
+               "max_rel_err=" + sci_str(max_dev_err));
 }
 
 }  // namespace

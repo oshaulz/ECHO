@@ -1132,40 +1132,40 @@ void test_part7_v52_cross_track_seams() {
                 swd = sdd = echo::SolverReal(0.0);
             }
 
-            echo::Real& thp(int k) { return thp_a[k]; }
-            echo::Real  pip(int k) const { return pip_a[k]; }
-            echo::Real  w_half(int k) const { return w_a[k]; }
-            echo::Real& qv(int k) { return qv_a[k]; }
-            echo::Real& qc(int k) { return qc_a[k]; }
-            echo::Real& nc(int k) { return nc_a[k]; }
-            echo::Real& qr(int k) { return qr_a[k]; }
-            echo::Real& nr(int k) { return nr_a[k]; }
-            echo::Real& qi(int k) { return qi_a[k]; }
-            echo::Real& qir(int k) { return qir_a[k]; }
-            echo::Real& bir(int k) { return bir_a[k]; }
-            echo::Real& ni(int k) { return ni_a[k]; }
-            echo::Real  th_bar(int k) const { return thb_a[k]; }
-            echo::Real  pi_bar(int k) const { return pib_a[k]; }
-            echo::Real  rho_bar(int k) const { return rho_a[k]; }
-            echo::Real  dz_s(int k) const { return dz_a[k]; }
-            echo::Real  land_frac() const { return echo::Real(1.0); }
-            void add_precip_rain(echo::Real d) { pr_r += d; }
-            void add_precip_ice(echo::Real d) { pr_i += d; }
-            echo::Real get_qi2(int k) const { return qi2_a[k]; }
-            echo::Real get_qir2(int k) const { return qir2_a[k]; }
-            echo::Real get_bir2(int k) const { return bir2_a[k]; }
-            echo::Real get_ni2(int k) const { return ni2_a[k]; }
-            void set_ice2(int k, echo::Real a, echo::Real b, echo::Real c, echo::Real d) {
+            ECHO_INLINE echo::Real& thp(int k) { return thp_a[k]; }
+            ECHO_INLINE echo::Real  pip(int k) const { return pip_a[k]; }
+            ECHO_INLINE echo::Real  w_half(int k) const { return w_a[k]; }
+            ECHO_INLINE echo::Real& qv(int k) { return qv_a[k]; }
+            ECHO_INLINE echo::Real& qc(int k) { return qc_a[k]; }
+            ECHO_INLINE echo::Real& nc(int k) { return nc_a[k]; }
+            ECHO_INLINE echo::Real& qr(int k) { return qr_a[k]; }
+            ECHO_INLINE echo::Real& nr(int k) { return nr_a[k]; }
+            ECHO_INLINE echo::Real& qi(int k) { return qi_a[k]; }
+            ECHO_INLINE echo::Real& qir(int k) { return qir_a[k]; }
+            ECHO_INLINE echo::Real& bir(int k) { return bir_a[k]; }
+            ECHO_INLINE echo::Real& ni(int k) { return ni_a[k]; }
+            ECHO_INLINE echo::Real  th_bar(int k) const { return thb_a[k]; }
+            ECHO_INLINE echo::Real  pi_bar(int k) const { return pib_a[k]; }
+            ECHO_INLINE echo::Real  rho_bar(int k) const { return rho_a[k]; }
+            ECHO_INLINE echo::Real  dz_s(int k) const { return dz_a[k]; }
+            ECHO_INLINE echo::Real  land_frac() const { return echo::Real(1.0); }
+            ECHO_INLINE void add_precip_rain(echo::Real d) { pr_r += d; }
+            ECHO_INLINE void add_precip_ice(echo::Real d) { pr_i += d; }
+            ECHO_INLINE echo::Real get_qi2(int k) const { return qi2_a[k]; }
+            ECHO_INLINE echo::Real get_qir2(int k) const { return qir2_a[k]; }
+            ECHO_INLINE echo::Real get_bir2(int k) const { return bir2_a[k]; }
+            ECHO_INLINE echo::Real get_ni2(int k) const { return ni2_a[k]; }
+            ECHO_INLINE void set_ice2(int k, echo::Real a, echo::Real b, echo::Real c, echo::Real d) {
                 qi2_a[k] = a; qir2_a[k] = b; bir2_a[k] = c; ni2_a[k] = d;
             }
-            echo::Real get_zi1(int k) const { return zi1_a[k]; }
-            void set_zi1(int k, echo::Real v) { zi1_a[k] = v; }
-            echo::Real get_zi2(int k) const { return zi2_a[k]; }
-            void set_zi2(int k, echo::Real v) { zi2_a[k] = v; }
-            echo::Real get_q_smoke(int k) const { return qs_a[k]; }
-            void set_q_smoke(int k, echo::Real v) { qs_a[k] = v; }
-            void add_smoke_wet_dep(echo::SolverReal d) { swd += d; }
-            void add_smoke_dry_dep(echo::SolverReal d) { sdd += d; }
+            ECHO_INLINE echo::Real get_zi1(int k) const { return zi1_a[k]; }
+            ECHO_INLINE void set_zi1(int k, echo::Real v) { zi1_a[k] = v; }
+            ECHO_INLINE echo::Real get_zi2(int k) const { return zi2_a[k]; }
+            ECHO_INLINE void set_zi2(int k, echo::Real v) { zi2_a[k] = v; }
+            ECHO_INLINE echo::Real get_q_smoke(int k) const { return qs_a[k]; }
+            ECHO_INLINE void set_q_smoke(int k, echo::Real v) { qs_a[k] = v; }
+            ECHO_INLINE void add_smoke_wet_dep(echo::SolverReal d) { swd += d; }
+            ECHO_INLINE void add_smoke_dry_dep(echo::SolverReal d) { sdd += d; }
         };
 
         auto map_to_gale = [](uint8_t p3_pb) -> uint8_t {
