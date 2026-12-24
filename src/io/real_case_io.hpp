@@ -27,6 +27,10 @@ namespace echo::gale {
 class Gale3DHelmholtz;
 }  // namespace echo::gale
 
+namespace echo::da {
+class DualResEnVarOp;
+}  // namespace echo::da
+
 namespace echo::io {
 
 // Metadata loaded from echo_init.nc (RDPS / RAP / RRFS + WCPS / GLERL + DEM)
@@ -345,6 +349,10 @@ struct Balanced3DVarConfig {
     bool   varqc_huber        = true;    // Smooth Huber-norm Variational QC via IRLS weights
     double varqc_huber_c      = 2.5;     // Huber transition cutoff c [sigma]
     double varqc_gross_sigma  = 9.0;     // Hard gross-error rejection guard [sigma_tot]
+
+    // W5.2: Optional GPU-native Dual-Resolution Flow-Dependent Hybrid B_ens (0 B VRAM when off!)
+    const da::DualResEnVarOp* dual_res_op   = nullptr;
+    double                    dual_res_beta = 0.0; // Dual-res ensemble weight in [0, 1]
 };
 
 struct Balanced3DVarStats {
@@ -355,6 +363,8 @@ struct Balanced3DVarStats {
     int    n_sfc_used          = 0;
     int    n_ipw_used          = 0;
     int    n_abi_used          = 0;
+    int    n_gpsro_used        = 0;
+    int    n_mw_used           = 0;
     int    cg_iters            = 0;
     double cost_initial        = 0.0;   // J(0) = prior variational cost (Huber-norm when varqc_huber=true)
     double cost_final          = 0.0;   // J(v_a) = posterior variational cost anchored to x_b

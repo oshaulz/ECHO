@@ -1,7 +1,9 @@
 #include "io/real_case_io.hpp"
 #include "io/abi_radiance_op.hpp"
+#include "io/dual_res_envar.hpp"
 #include "io/ensemble_products.hpp"
 #include "io/radar_p3_inverse.hpp"
+#include "io/satellite_ops.hpp"
 #include "dynamics/boundary.hpp"
 #include "dynamics/gale/gale_da.hpp"
 #include "physics/surface/surface_column.hpp"
@@ -94,6 +96,12 @@ bool parse_obs_type(const std::string& tok, int& out_type) {
     }
     if (t == "abi_ir103" || t == "ir103" || t == "abi13" || t == "20") {
         out_type = static_cast<int>(da::ObsType::ABI_IR103); return true;
+    }
+    if (t == "gpsro" || t == "gps_ro" || t == "gps-ro" || t == "ro" || t == "21") {
+        out_type = static_cast<int>(da::ObsType::GPSRO); return true;
+    }
+    if (t == "mw_tb" || t == "mwtb" || t == "mw" || t == "atms" || t == "gmi" || t == "mhs" || t == "22") {
+        out_type = static_cast<int>(da::ObsType::MW_TB); return true;
     }
     return false;
 }
@@ -579,9 +587,12 @@ bool load_init_netcdf(const std::string& path,
     bool has_slx = false, has_sly = false, has_svf = false;
     bool has_w = false, has_pi = false, has_psfc = false, has_qc = false, has_qr = false, has_qi = false;
     std::vector<float> v_gvf, v_soiltype, v_forest, v_urban, v_lakedep;
+    std::vector<float> v_snow_depth, v_snow_cover, v_tsnow0, v_tsnow1, v_tlakeml, v_hice;
     bool has_tsoil = false, has_qsoil = false, has_tskin = false, has_t2m = false, has_q2m = false;
     bool has_u10m = false, has_v10m = false, has_thref = false, has_qvref = false;
     bool has_gvf = false, has_soiltype = false, has_forest = false, has_urban = false, has_lakedep = false;
+    bool has_snow_depth = false, has_snow_cover = false, has_tsnow0 = false, has_tsnow1 = false;
+    bool has_tlakeml = false, has_hice = false;
 
     int nz = 0, ny = 0, nx = 0, ng = 0, ne = 1;
     size_t n2 = 0, n3 = 0, nsoil2 = 0;
@@ -679,7 +690,13 @@ bool load_init_netcdf(const std::string& path,
         has_forest   = read_var_float_opt(ncid, "forest_frac", v_forest);
         has_urban    = read_var_float_opt(ncid, "urban_frac", v_urban);
         has_lakedep  = read_var_float_opt(ncid, "lake_depth", v_lakedep);
-        has_snow  = read_var_float_opt(ncid, "snow_swe", v_snow);
+        has_snow       = read_var_float_opt(ncid, "snow_swe", v_snow);
+        has_snow_depth = read_var_float_opt(ncid, "snow_depth", v_snow_depth);
+        has_snow_cover = read_var_float_opt(ncid, "snow_cover", v_snow_cover);
+        has_tsnow0     = read_var_float_opt(ncid, "t_snow0", v_tsnow0);
+        has_tsnow1     = read_var_float_opt(ncid, "t_snow1", v_tsnow1);
+        has_tlakeml    = read_var_float_opt(ncid, "t_lake_ml", v_tlakeml);
+        has_hice       = read_var_float_opt(ncid, "h_ice", v_hice);
         has_w     = read_var_float_opt(ncid, "w", v_w);
         has_pi    = read_var_float_opt(ncid, "pi_p", v_pi);
         has_psfc  = read_var_float_opt(ncid, "p_sfc", v_psfc);
@@ -914,8 +931,13 @@ bool load_init_netcdf(const std::string& path,
     auto h_beta  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.soil_avail);
     auto h_tsoil = Kokkos::create_mirror_view(state->sfc.t_soil);
     auto h_qsoil = Kokkos::create_mirror_view(state->sfc.q_soil);
-    auto h_snow  = Kokkos::create_mirror_view(state->sfc.snow_swe);
-    auto h_tskin = Kokkos::create_mirror_view(state->sfc.t_skin);
+    auto h_snow   = Kokkos::create_mirror_view(state->sfc.snow_swe);
+    auto h_rhosn  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.rho_snow);
+    auto h_tsnow0 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.t_snow0);
+    auto h_tsnow1 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.t_snow1);
+    auto h_lktml  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.lake_t_ml);
+    auto h_lkhice = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.lake_h_ice);
+    auto h_tskin  = Kokkos::create_mirror_view(state->sfc.t_skin);
     auto h_tice  = Kokkos::create_mirror_view(state->sfc.t_ice);
     auto h_t2m   = Kokkos::create_mirror_view(state->sfc.t2m);
     auto h_q2m   = Kokkos::create_mirror_view(state->sfc.q2m);
@@ -964,6 +986,40 @@ bool load_init_netcdf(const std::string& path,
                 v10_v = vg10;
             }
             Real snow_v = (has_snow && v_snow.size() == n2) ? std::max(Real(0.0), static_cast<Real>(v_snow[id2])) : Real(0.0);
+            const bool use_sndep = (has_snow_depth && v_snow_depth.size() == n2);
+            const bool use_sncov = (has_snow_cover && v_snow_cover.size() == n2);
+            const Real sndep_v   = use_sndep ? std::max(Real(0.0), static_cast<Real>(v_snow_depth[id2])) : Real(0.0);
+            const Real sncov_v   = use_sncov ? std::max(Real(0.0), std::min(Real(1.0), static_cast<Real>(v_snow_cover[id2]))) : Real(0.0);
+            if (is_land) {
+                if (use_sndep && snow_v <= Real(0.0) && sndep_v > Real(1.0e-4)) {
+                    snow_v = sndep_v * Real(240.0);
+                } else if (!has_snow && !use_sndep && use_sncov && sncov_v > Real(0.5)) {
+                    snow_v = Real(25.0) * sncov_v;
+                }
+            }
+            const bool set_rhosn = (is_land && use_sndep && snow_v > Real(1.0e-3) && sndep_v > Real(1.0e-4));
+            const Real rhosn_v   = set_rhosn
+                ? std::max(Real(80.0), std::min(Real(450.0), snow_v / sndep_v))
+                : Real(240.0);
+            const bool set_tsn0 = (is_land && has_tsnow0 && v_tsnow0.size() == n2 &&
+                                   std::isfinite(v_tsnow0[id2]) && v_tsnow0[id2] > 150.0f && v_tsnow0[id2] < 320.0f);
+            const bool set_tsn1 = (is_land && has_tsnow1 && v_tsnow1.size() == n2 &&
+                                   std::isfinite(v_tsnow1[id2]) && v_tsnow1[id2] > 150.0f && v_tsnow1[id2] < 320.0f);
+            const Real tsn0_v   = set_tsn0
+                ? ((snow_v > Real(0.0)) ? std::min(Real(273.15), static_cast<Real>(v_tsnow0[id2]))
+                                        : static_cast<Real>(v_tsnow0[id2]))
+                : Real(-1.0);
+            const Real tsn1_v   = set_tsn1
+                ? ((snow_v > Real(0.0)) ? std::min(Real(273.15), static_cast<Real>(v_tsnow1[id2]))
+                                        : static_cast<Real>(v_tsnow1[id2]))
+                : Real(-1.0);
+            const bool set_lkml = (!is_land && has_tlakeml && v_tlakeml.size() == n2 &&
+                                   std::isfinite(v_tlakeml[id2]) && v_tlakeml[id2] > 250.0f && v_tlakeml[id2] < 330.0f);
+            const Real lkml_v   = set_lkml ? static_cast<Real>(v_tlakeml[id2]) : Real(-1.0);
+            const bool set_hice = (!is_land && has_hice && v_hice.size() == n2 &&
+                                   std::isfinite(v_hice[id2]) && v_hice[id2] >= 0.0f);
+            const Real hice_v   = set_hice ? std::max(Real(0.0), std::min(Real(5.0), static_cast<Real>(v_hice[id2])))
+                                           : Real(0.0);
             // Always initialize missing land skin/soil temperature from true sensible t_air2m (not potential temp!)
             Real tsk_v  = (has_tskin && v_tskin.size() == n2)
                               ? static_cast<Real>(v_tskin[id2])
@@ -1002,6 +1058,11 @@ bool load_init_netcdf(const std::string& path,
                 h_u10m(e, j, i) = u10_v;
                 h_v10m(e, j, i) = v10_v;
                 h_snow(e, j, i) = snow_v;
+                if (set_rhosn) h_rhosn(e, j, i)  = rhosn_v;
+                if (set_tsn0)  h_tsnow0(e, j, i) = tsn0_v;
+                if (set_tsn1)  h_tsnow1(e, j, i) = tsn1_v;
+                if (set_lkml)  h_lktml(e, j, i)  = lkml_v;
+                if (set_hice)  h_lkhice(e, j, i) = hice_v;
                 h_tskin(e, j, i) = tsk_init;
                 h_tice(e, j, i)  = tice_v;
                 Real ts0_ref = tsk_init;
@@ -1058,6 +1119,11 @@ bool load_init_netcdf(const std::string& path,
     Kokkos::deep_copy(state->sfc.t_soil, h_tsoil);
     Kokkos::deep_copy(state->sfc.q_soil, h_qsoil);
     Kokkos::deep_copy(state->sfc.snow_swe, h_snow);
+    if (has_snow_depth && v_snow_depth.size() == n2) Kokkos::deep_copy(state->sfc.rho_snow, h_rhosn);
+    if (has_tsnow0     && v_tsnow0.size() == n2)     Kokkos::deep_copy(state->sfc.t_snow0, h_tsnow0);
+    if (has_tsnow1     && v_tsnow1.size() == n2)     Kokkos::deep_copy(state->sfc.t_snow1, h_tsnow1);
+    if (has_tlakeml    && v_tlakeml.size() == n2)    Kokkos::deep_copy(state->sfc.lake_t_ml, h_lktml);
+    if (has_hice       && v_hice.size() == n2)       Kokkos::deep_copy(state->sfc.lake_h_ice, h_lkhice);
     Kokkos::deep_copy(state->sfc.t_skin, h_tskin);
     Kokkos::deep_copy(state->sfc.t_ice, h_tice);
     Kokkos::deep_copy(state->sfc.t2m, h_t2m);
@@ -1909,7 +1975,8 @@ bool load_obs_csv(const std::string& path,
                 (otype == static_cast<int>(da::ObsType::Psfc)) ? std::max(-500.0, z_m)
                                                                : std::max(0.0, z_m));
             ob.value = static_cast<Real>(val);
-            ob.error_std = static_cast<Real>(std::max(1.0e-5, err));
+            const double err_floor = (otype == static_cast<int>(da::ObsType::GPSRO)) ? 1.0e-7 : 1.0e-5;
+            ob.error_std = static_cast<Real>(std::max(err_floor, err));
             ob.land_mask = static_cast<Real>(std::max(0.0, std::min(1.0, lmk)));
             ob.type = otype;
             if (cols.size() >= 10 && !cols[9].empty()) {
@@ -1935,6 +2002,10 @@ bool load_obs_csv(const std::string& path,
                 ob.source_class = static_cast<int>(da::ObsSourceClass::GpsIPW);
             } else if (da::is_abi_obs(obt_enum)) {
                 ob.source_class = static_cast<int>(da::ObsSourceClass::GoesABI);
+            } else if (da::is_gpsro_obs(obt_enum)) {
+                ob.source_class = static_cast<int>(da::ObsSourceClass::GpsRO);
+            } else if (da::is_mw_obs(obt_enum)) {
+                ob.source_class = static_cast<int>(da::ObsSourceClass::MwSounder);
             } else {
                 const std::string sid_lo = lower_copy(cols[0]);
                 if (sid_lo.rfind("amv", 0) == 0 || sid_lo.find("_amv") != std::string::npos) {
@@ -1955,6 +2026,10 @@ bool load_obs_csv(const std::string& path,
                     ob.source_class = static_cast<int>(da::ObsSourceClass::GpsIPW);
                 } else if (sc_lo == "abi" || sc_lo == "goes_abi" || sc_lo == "4") {
                     ob.source_class = static_cast<int>(da::ObsSourceClass::GoesABI);
+                } else if (sc_lo == "gpsro" || sc_lo == "gps_ro" || sc_lo == "5") {
+                    ob.source_class = static_cast<int>(da::ObsSourceClass::GpsRO);
+                } else if (sc_lo == "mw" || sc_lo == "mw_tb" || sc_lo == "6") {
+                    ob.source_class = static_cast<int>(da::ObsSourceClass::MwSounder);
                 }
             }
             parsed.push_back(ParsedObs{cols[0], lon, ob, false});
@@ -3418,6 +3493,7 @@ struct VarObsItem {
     int i_sfc = 0, j_sfc = 0;
     int abi_idx = -1;
     int abi_ch  = -1;
+    int mw_ch   = -1;
     int obs_4d_idx = -1;
     double wx = 0.0, wy = 0.0, wz = 0.0;
     double innov = 0.0;
@@ -4271,7 +4347,7 @@ void apply_H(int n_obs, const View1D<VarObsItem>& d_obs, const VarAux& aux,
                 }
                 val += wh[c] * col_sum;
             }
-        } else if (da::is_abi_obs(tp)) {
+        } else if (da::is_col_jac_obs(tp)) {
             if (has_abi_jac && ob.abi_idx >= 0) {
                 const int a = ob.abi_idx;
                 for (int c = 0; c < 4; ++c) {
@@ -4347,7 +4423,7 @@ void apply_H_adj(int n_obs, const View1D<VarObsItem>& d_obs, const VarAux& aux,
                     Kokkos::atomic_add(&f3(2, k, cj, ci), wy_m * rho_dz(k, cj, ci));
                 }
             }
-        } else if (da::is_abi_obs(tp)) {
+        } else if (da::is_col_jac_obs(tp)) {
             if (has_abi_jac && ob.abi_idx >= 0) {
                 const int a = ob.abi_idx;
                 for (int c = 0; c < 4; ++c) {
@@ -4787,7 +4863,7 @@ void apply_H4D_from_alpha(int n_obs, const View1D<VarObsItem>& d_obs, const VarE
                 for (int c = 0; c < 4; ++c) ae += wh[c] * a3(e, 0, jj[c >> 1], ii[c & 1]);
                 val += ybp(m, e) * ae;
             }
-        } else if (tp == da::ObsType::IPW || da::is_abi_obs(tp)) {
+        } else if (tp == da::ObsType::IPW || da::is_col_jac_obs(tp)) {
             for (int e = 0; e < ne; ++e) {
                 double ae = 0.0;
                 for (int c = 0; c < 4; ++c) {
@@ -4840,7 +4916,7 @@ void apply_H4D_U_ens_adj(int n_obs, const View1D<VarObsItem>& d_obs, const VarEn
                 const double w_e = ybp(m, e) * ym;
                 for (int c = 0; c < 4; ++c) Kokkos::atomic_add(&a3(e, 0, jj[c >> 1], ii[c & 1]), wh[c] * w_e);
             }
-        } else if (tp == da::ObsType::IPW || da::is_abi_obs(tp)) {
+        } else if (tp == da::ObsType::IPW || da::is_col_jac_obs(tp)) {
             for (int e = 0; e < ne; ++e) {
                 const double w_e = ybp(m, e) * ym * inv_nz;
                 for (int c = 0; c < 4; ++c) {
@@ -4990,7 +5066,8 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
         const auto tp = static_cast<da::ObsType>(o.type);
         VarObsItem it{};
         it.type = o.type;
-        const double sig_o = Kokkos::max(1.0e-5, static_cast<double>(o.error_std));
+        const double sig_floor = (tp == da::ObsType::GPSRO) ? 1.0e-7 : 1.0e-5;
+        const double sig_o = Kokkos::max(sig_floor, static_cast<double>(o.error_std));
         it.inv_r = 1.0 / (sig_o * sig_o);
         it.inv_sig = 1.0 / sig_o;
 
@@ -5163,6 +5240,28 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
             it.abi_ch = da::abi_channel_index(tp);
             d_out(m) = it;
             d_status(m) = 5;
+        } else if (tp == da::ObsType::GPSRO) {
+            const double h_imp = static_cast<double>(o.z_m);
+            if (!Kokkos::isfinite(o.value) || o.value <= Real(0.0) || o.value > Real(0.1) ||
+                !Kokkos::isfinite(h_imp) || h_imp < 0.0 || h_imp > grid.cfg.z_top + 10000.0) {
+                d_status(m) = -1; return;
+            }
+            it.abi_ch = -1;
+            it.mw_ch  = -1;
+            d_out(m) = it;
+            d_status(m) = 6;
+        } else if (tp == da::ObsType::MW_TB) {
+            const int mw_ch = static_cast<int>(Kokkos::floor(static_cast<double>(o.z_m) + 0.5));
+            if (!Kokkos::isfinite(o.value) || o.value < Real(50.0) || o.value > Real(360.0) ||
+                mw_ch < 0 || mw_ch >= sat::MicrowaveSounderOp::kNumChannels) {
+                d_status(m) = -1; return;
+            }
+            it.i_sfc  = Kokkos::max(0, Kokkos::min(nx - 1, static_cast<int>(Kokkos::floor(ox / dx))));
+            it.j_sfc  = (ny > 1) ? Kokkos::max(0, Kokkos::min(ny - 1, static_cast<int>(Kokkos::floor(oy / dy)))) : 0;
+            it.abi_ch = -1;
+            it.mw_ch  = mw_ch;
+            d_out(m) = it;
+            d_status(m) = 7;
         }
     });
 }
@@ -5207,15 +5306,42 @@ struct VarAbiRadBuf {
 };
 
 struct VarAbiJacWriter {
-    int a;
+    int col_a;
+    int jac_a;
     View3D<double> col;
     View2D<double> jpi;
     View2D<double> jth;
     View2D<double> jqv;
     ECHO_INLINE void add(int k, double dT, double dqv, double /*dqc*/, double /*dqi*/) const {
-        jpi(a, k) += dT * col(a, k, 6);
-        jth(a, k) += dT * col(a, k, 7);
-        jqv(a, k) += dqv;
+        jpi(jac_a, k) += dT * col(col_a, k, 6);
+        jth(jac_a, k) += dT * col(col_a, k, 7);
+        jqv(jac_a, k) += dqv;
+    }
+};
+
+// Zero-stack-array standalone ECHO_INLINE functors for GPU GPS-RO streaming operator (0 nested lambdas!)
+struct VarGpsroColFetcher {
+    int a;
+    View3D<double> col; // (n_ro, nz, 7): 0=T, 1=qv, 2=P_pa, 3=z_m, 4=th (dT/dpi), 5=pi (dT/dth), 6=dP/dpi
+    ECHO_INLINE void operator()(int k, double& Tk, double& qvk, double& Pk, double& zk) const {
+        Tk  = col(a, k, 0);
+        qvk = col(a, k, 1);
+        Pk  = col(a, k, 2);
+        zk  = col(a, k, 3);
+    }
+};
+
+struct VarGpsroAdjWriter {
+    int col_a;
+    int jac_a;
+    View3D<double> col;
+    View2D<double> jpi;
+    View2D<double> jth;
+    View2D<double> jqv;
+    ECHO_INLINE void add(int k, double aT, double aqv, double aP) const {
+        jpi(jac_a, k) += aT * col(col_a, k, 4) + aP * col(col_a, k, 6);
+        jth(jac_a, k) += aT * col(col_a, k, 5);
+        jqv(jac_a, k) += aqv;
     }
 };
 
@@ -5332,7 +5458,7 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
 
         const VarAbiColFetcher fetch{a, d_col};
         const VarAbiRadBuf buf{a, d_dn, d_up};
-        const VarAbiJacWriter writer{a, d_col, d_jpi, d_jth, d_jqv};
+        const VarAbiJacWriter writer{a, a, d_col, d_jpi, d_jth, d_jqv};
         double dT_skin_k = 0.0;
         const double bt_bg = abi::eval_column_bt_and_jacobian_stream(
             ch, nz, fetch, ts_m, em_sfc, zen_deg, buf, writer, dT_skin_k);
@@ -5380,6 +5506,239 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
     });
 }
 
+// W5.1: Dedicated GPU kernel for GNSS Radio Occultation (COSMIC-2 / MetOp / Spire) bending angles:
+// streaming Healy-Thepaut Abel forward + exact analytical column Jacobian (dalpha/d(pi, th, qv))
+// with ZERO per-level stack arrays and ZERO nested lambdas.
+void eval_gpsro_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& state,
+                        const View1D<da::Observation>& d_in,
+                        const View1D<int>& d_ro_orig_idx,
+                        int n_ro_cand,
+                        const View1D<VarObsItem>& d_out,
+                        const View1D<int>& d_status,
+                        const View2D<double>& d_jpi,
+                        const View2D<double>& d_jth,
+                        const View2D<double>& d_jqv) {
+    if (n_ro_cand <= 0) return;
+    const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
+    const int ne = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
+    const double inv_ne = 1.0 / static_cast<double>(ne);
+    const double dx = grid.cfg.dx, dy = grid.cfg.dy;
+    const double cp_rd = double(phys::cp) / double(phys::Rd);
+    const double p0_d  = double(phys::p0);
+
+    View3D<double> d_col("var3d.rocol", n_ro_cand, nz, 7);
+
+    auto z_s   = grid.z_s;
+    auto thbar = ref.theta_bar; auto pibar = ref.pi_bar;
+    auto thp   = state.theta_p; auto pip = state.pi_p; auto qv = state.qv;
+
+    Kokkos::parallel_for("var3d.eval_gpsro", n_ro_cand, KOKKOS_LAMBDA(int a) {
+        const int m = d_ro_orig_idx(a);
+        const da::Observation o = d_in(m);
+        VarObsItem it = d_out(m);
+        const double ox = static_cast<double>(o.x_m), oy = static_cast<double>(o.y_m);
+        const double fif = ox / dx - 0.5;
+        const double fjf = (ny > 1) ? (oy / dy - 0.5) : 0.0;
+        const int if0 = Kokkos::max(0, Kokkos::min(nx - 1, static_cast<int>(Kokkos::floor(fif))));
+        const int if1 = Kokkos::min(nx - 1, if0 + 1);
+        const double wxf = Kokkos::max(0.0, Kokkos::min(1.0, fif - static_cast<double>(if0)));
+        const int jf0 = Kokkos::max(0, Kokkos::min(ny - 1, static_cast<int>(Kokkos::floor(fjf))));
+        const int jf1 = Kokkos::min(ny - 1, jf0 + 1);
+        const double wyf = (ny > 1) ? Kokkos::max(0.0, Kokkos::min(1.0, fjf - static_cast<double>(jf0))) : 0.0;
+        const int jjf[2] = {ng + jf0, ng + jf1}, iif[2] = {ng + if0, ng + if1};
+        const double whf[4] = {(1.0 - wyf) * (1.0 - wxf), (1.0 - wyf) * wxf, wyf * (1.0 - wxf), wyf * wxf};
+
+        for (int k = 0; k < nz; ++k) {
+            double th_m = 0.0, pi_m = 0.0, qv_m = 0.0, z_m = 0.0;
+            for (int c = 0; c < 4; ++c) {
+                const int gj = jjf[c >> 1], gi = iif[c & 1];
+                double e_th = 0.0, e_pi = 0.0, e_qv = 0.0;
+                for (int e = 0; e < ne; ++e) {
+                    e_th += static_cast<double>(thp(e, k, gj, gi));
+                    e_pi += static_cast<double>(pip(e, k, gj, gi));
+                    e_qv += Kokkos::max(0.0, static_cast<double>(qv(e, k, gj, gi)));
+                }
+                const double w = whf[c];
+                th_m += w * (static_cast<double>(thbar(k, gj, gi)) + e_th * inv_ne);
+                pi_m += w * Kokkos::max(0.05, static_cast<double>(pibar(k, gj, gi)) + e_pi * inv_ne);
+                qv_m += w * (e_qv * inv_ne);
+                z_m  += w * static_cast<double>(z_s(k, gj, gi));
+            }
+            const double T_k    = th_m * pi_m;
+            const double P_k    = p0_d * Kokkos::pow(pi_m, cp_rd);
+            const double dP_dpi = cp_rd * P_k / pi_m;
+            d_col(a, k, 0) = T_k;
+            d_col(a, k, 1) = qv_m;
+            d_col(a, k, 2) = P_k;
+            d_col(a, k, 3) = z_m;
+            d_col(a, k, 4) = th_m;
+            d_col(a, k, 5) = pi_m;
+            d_col(a, k, 6) = dP_dpi;
+            d_jpi(a, k) = 0.0;
+            d_jth(a, k) = 0.0;
+            d_jqv(a, k) = 0.0;
+        }
+
+        const double h_imp = static_cast<double>(o.z_m);
+        const double a_tgt = sat::GPSROOperator::impact_height_to_param(h_imp);
+        const VarGpsroColFetcher fetch{a, d_col};
+        const VarGpsroAdjWriter writer{a, a, d_col, d_jpi, d_jth, d_jqv};
+        const double alpha_bg = sat::GPSROOperator::eval_bending_angle_adj_stream(
+            nz, fetch, a_tgt, 1.0, writer);
+
+        const double alpha_obs = static_cast<double>(o.value);
+        const double d = alpha_obs - alpha_bg;
+        const double max_d = Kokkos::max(0.015, 0.5 * Kokkos::abs(alpha_bg) + 0.005);
+        if (!Kokkos::isfinite(alpha_bg) || !Kokkos::isfinite(d) || Kokkos::abs(d) > max_d) {
+            d_status(m) = -1;
+            return;
+        }
+        const double sig_in = Kokkos::max(3.0e-6, static_cast<double>(o.error_std));
+        it.inv_sig = 1.0 / sig_in;
+        it.inv_r   = 1.0 / (sig_in * sig_in);
+        it.c_tskin = 0.0;
+        it.abi_idx = a;
+        it.abi_ch  = -1;
+        it.mw_ch   = -1;
+        it.innov   = d;
+        d_out(m)    = it;
+        d_status(m) = 6;
+    });
+}
+
+// W5.1: Dedicated GPU kernel for All-Sky 6-ch Microwave Sounder/Imager radiances (ATMS / MHS / GMI):
+// streaming forward Tb + exact column Jacobian + Geer-Bauer symmetric cloud obs error (0 B stack arrays!).
+void eval_mw_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& state,
+                     const View1D<da::Observation>& d_in,
+                     const View1D<int>& d_mw_orig_idx,
+                     int n_mw_cand,
+                     const View1D<VarObsItem>& d_out,
+                     const View1D<int>& d_status,
+                     const View2D<double>& d_jpi,
+                     const View2D<double>& d_jth,
+                     const View2D<double>& d_jqv) {
+    if (n_mw_cand <= 0) return;
+    const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
+    const int ne = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
+    const double inv_ne = 1.0 / static_cast<double>(ne);
+    const double dx = grid.cfg.dx, dy = grid.cfg.dy;
+    const double cp_rd = double(phys::cp) / double(phys::Rd);
+
+    View3D<double> d_col("var3d.mwcol", n_mw_cand, nz, 8);
+    View2D<double> d_dn("var3d.mwdn", n_mw_cand, nz);
+    View2D<double> d_up("var3d.mwup", n_mw_cand, nz);
+
+    auto dz_s   = grid.dz_s;
+    auto thbar  = ref.theta_bar; auto pibar = ref.pi_bar; auto rhobar = ref.rho_bar;
+    auto thp    = state.theta_p; auto pip = state.pi_p; auto qv = state.qv;
+    auto qc     = state.qc; auto qi = state.qi;
+    const bool has_2cat = state.has_p3_2cat();
+    auto qi2    = state.qi2;
+    auto tskin  = state.sfc.t_skin; auto lm = state.sfc.land_mask;
+    auto u10m   = state.sfc.u10m;   auto v10m = state.sfc.v10m;
+
+    Kokkos::parallel_for("var3d.eval_mw", n_mw_cand, KOKKOS_LAMBDA(int a) {
+        const int m = d_mw_orig_idx(a);
+        const da::Observation o = d_in(m);
+        VarObsItem it = d_out(m);
+        const int ch = it.mw_ch;
+        const double ox = static_cast<double>(o.x_m), oy = static_cast<double>(o.y_m);
+        const double fif = ox / dx - 0.5;
+        const double fjf = (ny > 1) ? (oy / dy - 0.5) : 0.0;
+        const int if0 = Kokkos::max(0, Kokkos::min(nx - 1, static_cast<int>(Kokkos::floor(fif))));
+        const int if1 = Kokkos::min(nx - 1, if0 + 1);
+        const double wxf = Kokkos::max(0.0, Kokkos::min(1.0, fif - static_cast<double>(if0)));
+        const int jf0 = Kokkos::max(0, Kokkos::min(ny - 1, static_cast<int>(Kokkos::floor(fjf))));
+        const int jf1 = Kokkos::min(ny - 1, jf0 + 1);
+        const double wyf = (ny > 1) ? Kokkos::max(0.0, Kokkos::min(1.0, fjf - static_cast<double>(jf0))) : 0.0;
+        const int jjf[2] = {ng + jf0, ng + jf1}, iif[2] = {ng + if0, ng + if1};
+        const double whf[4] = {(1.0 - wyf) * (1.0 - wxf), (1.0 - wyf) * wxf, wyf * (1.0 - wxf), wyf * wxf};
+
+        double lwp_iwp = 0.0;
+        for (int k = 0; k < nz; ++k) {
+            double th_m = 0.0, pi_m = 0.0, qv_m = 0.0, qc_m = 0.0, qi_m = 0.0, am_m = 0.0;
+            for (int c = 0; c < 4; ++c) {
+                const int gj = jjf[c >> 1], gi = iif[c & 1];
+                double e_th = 0.0, e_pi = 0.0, e_qv = 0.0, e_qc = 0.0, e_qi = 0.0;
+                for (int e = 0; e < ne; ++e) {
+                    e_th += static_cast<double>(thp(e, k, gj, gi));
+                    e_pi += static_cast<double>(pip(e, k, gj, gi));
+                    e_qv += Kokkos::max(0.0, static_cast<double>(qv(e, k, gj, gi)));
+                    e_qc += Kokkos::max(0.0, static_cast<double>(static_cast<float>(qc(e, k, gj, gi))));
+                    double qik = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi(e, k, gj, gi))));
+                    if (has_2cat) qik += Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi2(e, k, gj, gi))));
+                    e_qi += qik;
+                }
+                const double w = whf[c];
+                th_m += w * (static_cast<double>(thbar(k, gj, gi)) + e_th * inv_ne);
+                pi_m += w * Kokkos::max(0.05, static_cast<double>(pibar(k, gj, gi)) + e_pi * inv_ne);
+                qv_m += w * (e_qv * inv_ne);
+                qc_m += w * (e_qc * inv_ne);
+                qi_m += w * (e_qi * inv_ne);
+                am_m += w * (static_cast<double>(rhobar(k, gj, gi)) * static_cast<double>(dz_s(k, gj, gi)));
+            }
+            const double T_k  = th_m * pi_m;
+            const double pf_k = Kokkos::pow(pi_m, cp_rd);
+            d_col(a, k, 0) = T_k;
+            d_col(a, k, 1) = qv_m;
+            d_col(a, k, 2) = qc_m;
+            d_col(a, k, 3) = qi_m;
+            d_col(a, k, 4) = pf_k;
+            d_col(a, k, 5) = am_m;
+            d_col(a, k, 6) = th_m;
+            d_col(a, k, 7) = pi_m;
+            d_jpi(a, k) = 0.0;
+            d_jth(a, k) = 0.0;
+            d_jqv(a, k) = 0.0;
+            lwp_iwp += (qc_m + qi_m) * am_m;
+        }
+
+        const int gj_s = ng + it.j_sfc, gi_s = ng + it.i_sfc;
+        double ts_m = 0.0, u10_m = 0.0, v10_m = 0.0;
+        for (int e = 0; e < ne; ++e) {
+            ts_m  += static_cast<double>(tskin(e, gj_s, gi_s));
+            u10_m += static_cast<double>(u10m(e, gj_s, gi_s));
+            v10_m += static_cast<double>(v10m(e, gj_s, gi_s));
+        }
+        ts_m  *= inv_ne;
+        u10_m *= inv_ne;
+        v10_m *= inv_ne;
+        const double fl      = Kokkos::max(0.0, Kokkos::min(1.0, static_cast<double>(lm(gj_s, gi_s))));
+        const double wspd10  = Kokkos::sqrt(u10_m * u10_m + v10_m * v10_m);
+        const double zen_deg = static_cast<double>(o.aux_param);
+
+        const VarAbiColFetcher fetch{a, d_col};
+        const VarAbiRadBuf buf{a, d_dn, d_up};
+        const VarAbiJacWriter writer{a, a, d_col, d_jpi, d_jth, d_jqv};
+        double dT_skin_k = 0.0;
+        const double tb_bg = sat::MicrowaveSounderOp::eval_column_tb_and_jacobian_stream(
+            ch, nz, fetch, ts_m, zen_deg, wspd10, fl, buf, writer, dT_skin_k);
+        const double tb_clr = (lwp_iwp < 1.0e-6)
+                                  ? tb_bg
+                                  : sat::MicrowaveSounderOp::eval_column_tb_stream(
+                                        ch, nz, VarAbiClrFetcher{a, d_col}, ts_m, zen_deg, wspd10, fl);
+
+        const double tb_obs = static_cast<double>(o.value);
+        const double d = tb_obs - tb_bg;
+        if (!Kokkos::isfinite(tb_bg) || !Kokkos::isfinite(d) || Kokkos::abs(d) > 100.0) {
+            d_status(m) = -1;
+            return;
+        }
+        const double sig0   = Kokkos::max(1.0e-5, static_cast<double>(o.error_std));
+        const double gb_sig = sat::MicrowaveSounderOp::geer_bauer_obs_error(ch, tb_obs, tb_bg, tb_clr);
+        const double sig_ef = Kokkos::max(sig0, gb_sig);
+        it.inv_sig = 1.0 / sig_ef;
+        it.inv_r   = 1.0 / (sig_ef * sig_ef);
+        it.c_tskin = dT_skin_k * (0.8 * fl);
+        it.abi_idx = a;
+        it.abi_ch  = -1;
+        it.mw_ch   = ch;
+        it.innov   = d;
+        d_out(m)    = it;
+        d_status(m) = 7;
+    });
+}
+
 // NVCC-safe device helper to sample synoptic increment dx_cur.f3 at a fine-grid bilinear corner
 ECHO_INLINE double sample_dx_corner_dev(const View4D<double>& df3, int comp, int ck, int stride_syn,
                                         const int jjs[2], const int iis[2],
@@ -5419,7 +5778,7 @@ void re_eval_accepted_obs_gpu(const Grid& grid, const ReferenceState& ref, const
     Kokkos::parallel_for("var3d.re_eval_obs", n_obs, KOKKOS_LAMBDA(int m) {
         VarObsItem it = d_obs(m);
         const auto tp = static_cast<da::ObsType>(it.type);
-        if (da::is_abi_obs(tp)) return;  // Re-evaluated in dedicated re_eval_accepted_abi_gpu
+        if (da::is_col_jac_obs(tp)) return;  // Re-evaluated in dedicated ABI / GPSRO / MW GPU kernels
         const da::Observation o = d_in_acc(m);
 
         if (it.type <= 3) {
@@ -5647,9 +6006,10 @@ void re_eval_accepted_abi_gpu(const Grid& grid, const ReferenceState& ref, const
             d_col(a, k, 5) = am_m;
             d_col(a, k, 6) = th_m;
             d_col(a, k, 7) = pi_m;
-            d_jpi(a, k) = 0.0;
-            d_jth(a, k) = 0.0;
-            d_jqv(a, k) = 0.0;
+            const int jac_a = it.abi_idx;
+            d_jpi(jac_a, k) = 0.0;
+            d_jth(jac_a, k) = 0.0;
+            d_jqv(jac_a, k) = 0.0;
             pw_col += qv_m * am_m;
             if (pf_k >= 0.30 && pf_k <= 0.70) {
                 t_mid_sum += T_k * am_m;
@@ -5677,7 +6037,7 @@ void re_eval_accepted_abi_gpu(const Grid& grid, const ReferenceState& ref, const
 
         const VarAbiColFetcher fetch{a, d_col};
         const VarAbiRadBuf buf{a, d_dn, d_up};
-        const VarAbiJacWriter writer{a, d_col, d_jpi, d_jth, d_jqv};
+        const VarAbiJacWriter writer{a, it.abi_idx, d_col, d_jpi, d_jth, d_jqv};
         double dT_skin_k = 0.0;
         const double bt_cur = abi::eval_column_bt_and_jacobian_stream(
             ch, nz, fetch, ts_m, em_sfc, zen_deg, buf, writer, dT_skin_k);
@@ -5691,6 +6051,231 @@ void re_eval_accepted_abi_gpu(const Grid& grid, const ReferenceState& ref, const
         it.abi_pred[3] = abi::zenith_deg_to_secant(zen_deg) - 1.0;
         it.innov       = bt_obs - bt_cur;
         d_obs(m)       = it;
+    });
+}
+
+// W5.5 + W5.1: Re-evaluate nonlinear GPS-RO bending angle & re-linearize column Jacobians
+// around updated trajectory x_k = x_b + dx_cur (0 B per-level stack arrays!).
+void re_eval_accepted_gpsro_gpu(const Grid& grid, const ReferenceState& ref, const State& state,
+                                const VarPhys& dx_cur,
+                                const View1D<da::Observation>& d_in_acc,
+                                const View1D<int>& d_ro_acc_idx,
+                                int n_ro,
+                                const View1D<VarObsItem>& d_obs,
+                                const View2D<double>& d_jpi,
+                                const View2D<double>& d_jth,
+                                const View2D<double>& d_jqv) {
+    if (n_ro <= 0) return;
+    const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
+    const int ne = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
+    const double inv_ne = 1.0 / static_cast<double>(ne);
+    const double dx = grid.cfg.dx, dy = grid.cfg.dy;
+    const double cp_rd = double(phys::cp) / double(phys::Rd);
+    const double p0_d  = double(phys::p0);
+
+    View3D<double> d_col("var3d.rocol_re", n_ro, nz, 7);
+
+    auto z_s   = grid.z_s;
+    auto thbar = ref.theta_bar; auto pibar = ref.pi_bar;
+    auto thp   = state.theta_p; auto pip = state.pi_p; auto qv = state.qv;
+    auto df3   = dx_cur.f3;
+
+    Kokkos::parallel_for("var3d.re_eval_gpsro", n_ro, KOKKOS_LAMBDA(int a) {
+        const int m = d_ro_acc_idx(a);
+        const da::Observation o = d_in_acc(m);
+        VarObsItem it = d_obs(m);
+        const int jac_a = it.abi_idx;
+        const double ox = static_cast<double>(o.x_m), oy = static_cast<double>(o.y_m);
+        const double fif = ox / dx - 0.5;
+        const double fjf = (ny > 1) ? (oy / dy - 0.5) : 0.0;
+        const int if0 = Kokkos::max(0, Kokkos::min(nx - 1, static_cast<int>(Kokkos::floor(fif))));
+        const int if1 = Kokkos::min(nx - 1, if0 + 1);
+        const double wxf = Kokkos::max(0.0, Kokkos::min(1.0, fif - static_cast<double>(if0)));
+        const int jf0 = Kokkos::max(0, Kokkos::min(ny - 1, static_cast<int>(Kokkos::floor(fjf))));
+        const int jf1 = Kokkos::min(ny - 1, jf0 + 1);
+        const double wyf = (ny > 1) ? Kokkos::max(0.0, Kokkos::min(1.0, fjf - static_cast<double>(jf0))) : 0.0;
+        const int jjf[2] = {ng + jf0, ng + jf1}, iif[2] = {ng + if0, ng + if1};
+        const double whf[4] = {(1.0 - wyf) * (1.0 - wxf), (1.0 - wyf) * wxf, wyf * (1.0 - wxf), wyf * wxf};
+        const int jjs[2] = {it.j0, it.j1}, iis[2] = {it.i0, it.i1};
+        const double whs[4] = {(1.0 - it.wy) * (1.0 - it.wx), (1.0 - it.wy) * it.wx,
+                               it.wy * (1.0 - it.wx), it.wy * it.wx};
+
+        for (int k = 0; k < nz; ++k) {
+            double th_m = 0.0, pi_m = 0.0, qv_m = 0.0, z_m = 0.0;
+            for (int c = 0; c < 4; ++c) {
+                const int gj = jjf[c >> 1], gi = iif[c & 1];
+                double e_th = 0.0, e_pi = 0.0, e_qv = 0.0;
+                for (int e = 0; e < ne; ++e) {
+                    e_th += static_cast<double>(thp(e, k, gj, gi));
+                    e_pi += static_cast<double>(pip(e, k, gj, gi));
+                    e_qv += Kokkos::max(0.0, static_cast<double>(qv(e, k, gj, gi)));
+                }
+                const double w = whf[c];
+                th_m += w * (static_cast<double>(thbar(k, gj, gi)) + e_th * inv_ne);
+                pi_m += w * Kokkos::max(0.05, static_cast<double>(pibar(k, gj, gi)) + e_pi * inv_ne);
+                qv_m += w * (e_qv * inv_ne);
+                z_m  += w * static_cast<double>(z_s(k, gj, gi));
+            }
+            double dpi_k = 0.0, dth_k = 0.0, dqv_k = 0.0;
+            for (int c = 0; c < 4; ++c) {
+                const int cj = jjs[c >> 1], ci = iis[c & 1];
+                dpi_k += whs[c] * df3(0, k, cj, ci);
+                dth_k += whs[c] * df3(1, k, cj, ci);
+                dqv_k += whs[c] * df3(2, k, cj, ci);
+            }
+            pi_m = Kokkos::max(0.05, pi_m + dpi_k);
+            th_m = Kokkos::max(150.0, th_m + dth_k);
+            qv_m = Kokkos::max(0.0, qv_m + dqv_k);
+            const double T_k    = th_m * pi_m;
+            const double P_k    = p0_d * Kokkos::pow(pi_m, cp_rd);
+            const double dP_dpi = cp_rd * P_k / pi_m;
+            d_col(a, k, 0) = T_k;
+            d_col(a, k, 1) = qv_m;
+            d_col(a, k, 2) = P_k;
+            d_col(a, k, 3) = z_m;
+            d_col(a, k, 4) = th_m;
+            d_col(a, k, 5) = pi_m;
+            d_col(a, k, 6) = dP_dpi;
+            d_jpi(jac_a, k) = 0.0;
+            d_jth(jac_a, k) = 0.0;
+            d_jqv(jac_a, k) = 0.0;
+        }
+
+        const double a_tgt = sat::GPSROOperator::impact_height_to_param(static_cast<double>(o.z_m));
+        const VarGpsroColFetcher fetch{a, d_col};
+        const VarGpsroAdjWriter writer{a, jac_a, d_col, d_jpi, d_jth, d_jqv};
+        const double alpha_cur = sat::GPSROOperator::eval_bending_angle_adj_stream(
+            nz, fetch, a_tgt, 1.0, writer);
+        it.innov = static_cast<double>(o.value) - alpha_cur;
+        d_obs(m) = it;
+    });
+}
+
+// W5.5 + W5.1: Re-evaluate nonlinear All-Sky Microwave Tb & re-linearize column Jacobians
+// around updated trajectory x_k = x_b + dx_cur (0 B per-level stack arrays!).
+void re_eval_accepted_mw_gpu(const Grid& grid, const ReferenceState& ref, const State& state,
+                             const VarPhys& dx_cur,
+                             const View1D<da::Observation>& d_in_acc,
+                             const View1D<int>& d_mw_acc_idx,
+                             int n_mw,
+                             const View1D<VarObsItem>& d_obs,
+                             const View2D<double>& d_jpi,
+                             const View2D<double>& d_jth,
+                             const View2D<double>& d_jqv) {
+    if (n_mw <= 0) return;
+    const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
+    const int ne = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
+    const double inv_ne = 1.0 / static_cast<double>(ne);
+    const double dx = grid.cfg.dx, dy = grid.cfg.dy;
+    const double cp_rd = double(phys::cp) / double(phys::Rd);
+
+    View3D<double> d_col("var3d.mwcol_re", n_mw, nz, 8);
+    View2D<double> d_dn("var3d.mwdn_re", n_mw, nz);
+    View2D<double> d_up("var3d.mwup_re", n_mw, nz);
+
+    auto dz_s   = grid.dz_s;
+    auto thbar  = ref.theta_bar; auto pibar = ref.pi_bar; auto rhobar = ref.rho_bar;
+    auto thp    = state.theta_p; auto pip = state.pi_p; auto qv = state.qv;
+    auto qc     = state.qc; auto qi = state.qi;
+    const bool has_2cat = state.has_p3_2cat();
+    auto qi2    = state.qi2;
+    auto tskin  = state.sfc.t_skin; auto lm = state.sfc.land_mask;
+    auto u10m   = state.sfc.u10m;   auto v10m = state.sfc.v10m;
+    auto df3    = dx_cur.f3; auto dsfc = dx_cur.sfc;
+
+    Kokkos::parallel_for("var3d.re_eval_mw", n_mw, KOKKOS_LAMBDA(int a) {
+        const int m = d_mw_acc_idx(a);
+        const da::Observation o = d_in_acc(m);
+        VarObsItem it = d_obs(m);
+        const int ch = it.mw_ch;
+        const int jac_a = it.abi_idx;
+        const double ox = static_cast<double>(o.x_m), oy = static_cast<double>(o.y_m);
+        const double fif = ox / dx - 0.5;
+        const double fjf = (ny > 1) ? (oy / dy - 0.5) : 0.0;
+        const int if0 = Kokkos::max(0, Kokkos::min(nx - 1, static_cast<int>(Kokkos::floor(fif))));
+        const int if1 = Kokkos::min(nx - 1, if0 + 1);
+        const double wxf = Kokkos::max(0.0, Kokkos::min(1.0, fif - static_cast<double>(if0)));
+        const int jf0 = Kokkos::max(0, Kokkos::min(ny - 1, static_cast<int>(Kokkos::floor(fjf))));
+        const int jf1 = Kokkos::min(ny - 1, jf0 + 1);
+        const double wyf = (ny > 1) ? Kokkos::max(0.0, Kokkos::min(1.0, fjf - static_cast<double>(jf0))) : 0.0;
+        const int jjf[2] = {ng + jf0, ng + jf1}, iif[2] = {ng + if0, ng + if1};
+        const double whf[4] = {(1.0 - wyf) * (1.0 - wxf), (1.0 - wyf) * wxf, wyf * (1.0 - wxf), wyf * wxf};
+        const int jjs[2] = {it.j0, it.j1}, iis[2] = {it.i0, it.i1};
+        const double whs[4] = {(1.0 - it.wy) * (1.0 - it.wx), (1.0 - it.wy) * it.wx,
+                               it.wy * (1.0 - it.wx), it.wy * it.wx};
+
+        for (int k = 0; k < nz; ++k) {
+            double th_m = 0.0, pi_m = 0.0, qv_m = 0.0, qc_m = 0.0, qi_m = 0.0, am_m = 0.0;
+            for (int c = 0; c < 4; ++c) {
+                const int gj = jjf[c >> 1], gi = iif[c & 1];
+                double e_th = 0.0, e_pi = 0.0, e_qv = 0.0, e_qc = 0.0, e_qi = 0.0;
+                for (int e = 0; e < ne; ++e) {
+                    e_th += static_cast<double>(thp(e, k, gj, gi));
+                    e_pi += static_cast<double>(pip(e, k, gj, gi));
+                    e_qv += Kokkos::max(0.0, static_cast<double>(qv(e, k, gj, gi)));
+                    e_qc += Kokkos::max(0.0, static_cast<double>(static_cast<float>(qc(e, k, gj, gi))));
+                    double qik = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi(e, k, gj, gi))));
+                    if (has_2cat) qik += Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi2(e, k, gj, gi))));
+                    e_qi += qik;
+                }
+                const double w = whf[c];
+                th_m += w * (static_cast<double>(thbar(k, gj, gi)) + e_th * inv_ne);
+                pi_m += w * Kokkos::max(0.05, static_cast<double>(pibar(k, gj, gi)) + e_pi * inv_ne);
+                qv_m += w * (e_qv * inv_ne);
+                qc_m += w * (e_qc * inv_ne);
+                qi_m += w * (e_qi * inv_ne);
+                am_m += w * (static_cast<double>(rhobar(k, gj, gi)) * static_cast<double>(dz_s(k, gj, gi)));
+            }
+            double dpi_k = 0.0, dth_k = 0.0, dqv_k = 0.0;
+            for (int c = 0; c < 4; ++c) {
+                const int cj = jjs[c >> 1], ci = iis[c & 1];
+                dpi_k += whs[c] * df3(0, k, cj, ci);
+                dth_k += whs[c] * df3(1, k, cj, ci);
+                dqv_k += whs[c] * df3(2, k, cj, ci);
+            }
+            pi_m = Kokkos::max(0.05, pi_m + dpi_k);
+            th_m = Kokkos::max(150.0, th_m + dth_k);
+            qv_m = Kokkos::max(0.0, qv_m + dqv_k);
+            const double T_k  = th_m * pi_m;
+            const double pf_k = Kokkos::pow(pi_m, cp_rd);
+            d_col(a, k, 0) = T_k;
+            d_col(a, k, 1) = qv_m;
+            d_col(a, k, 2) = qc_m;
+            d_col(a, k, 3) = qi_m;
+            d_col(a, k, 4) = pf_k;
+            d_col(a, k, 5) = am_m;
+            d_col(a, k, 6) = th_m;
+            d_col(a, k, 7) = pi_m;
+            d_jpi(jac_a, k) = 0.0;
+            d_jth(jac_a, k) = 0.0;
+            d_jqv(jac_a, k) = 0.0;
+        }
+
+        const int gj_s = ng + it.j_sfc, gi_s = ng + it.i_sfc;
+        double ts_m = 0.0, u10_m = 0.0, v10_m = 0.0;
+        for (int e = 0; e < ne; ++e) {
+            ts_m  += static_cast<double>(tskin(e, gj_s, gi_s));
+            u10_m += static_cast<double>(u10m(e, gj_s, gi_s));
+            v10_m += static_cast<double>(v10m(e, gj_s, gi_s));
+        }
+        ts_m  *= inv_ne;
+        u10_m *= inv_ne;
+        v10_m *= inv_ne;
+        const double fl      = Kokkos::max(0.0, Kokkos::min(1.0, static_cast<double>(lm(gj_s, gi_s))));
+        const double wspd10  = Kokkos::sqrt(u10_m * u10_m + v10_m * v10_m);
+        const double zen_deg = static_cast<double>(o.aux_param);
+        ts_m = Kokkos::max(200.0, Kokkos::min(340.0, ts_m + 0.8 * fl * dsfc(0, it.j_sfc, it.i_sfc)));
+
+        const VarAbiColFetcher fetch{a, d_col};
+        const VarAbiRadBuf buf{a, d_dn, d_up};
+        const VarAbiJacWriter writer{a, jac_a, d_col, d_jpi, d_jth, d_jqv};
+        double dT_skin_k = 0.0;
+        const double tb_cur = sat::MicrowaveSounderOp::eval_column_tb_and_jacobian_stream(
+            ch, nz, fetch, ts_m, zen_deg, wspd10, fl, buf, writer, dT_skin_k);
+
+        it.c_tskin = dT_skin_k * (0.8 * fl);
+        it.innov   = static_cast<double>(o.value) - tb_cur;
+        d_obs(m)   = it;
     });
 }
 
@@ -5937,7 +6522,11 @@ inline void apply_M_rpcg(int n_obs,
                          const View1D<VarObsItem>& d_obs,
                          const VarAux& aux,
                          const VarEnsAux* eaux,
-                         double beta_hyb,
+                         double w_stat,
+                         double beta_ens,
+                         const da::DualResEnVarOp* dual_res_op,
+                         double beta_dual,
+                         const View4D<double>& g_dual_f5,
                          const VarBCOp& vbc,
                          const Grid& grid,
                          const View1D<double>& in_v,
@@ -5953,15 +6542,20 @@ inline void apply_M_rpcg(int n_obs,
         y_acc(m) = 0.0;
     });
 
-    const double w_stat = 1.0 - beta_hyb;
-    const bool do_stat  = (w_stat > 1.0e-12);
-    const bool do_ens   = (beta_hyb > 1.0e-12 && eaux != nullptr && eaux->ne >= 2 && ve_tmp != nullptr);
-    const bool do_ens3d = (do_ens && !eaux->has_4d);
-    const bool do_ens4d = (do_ens && eaux->has_4d);
+    const bool do_stat     = (w_stat > 1.0e-12);
+    const bool do_ens      = (beta_ens > 1.0e-12 && eaux != nullptr && eaux->ne >= 2 && ve_tmp != nullptr);
+    const bool do_ens3d    = (do_ens && !eaux->has_4d);
+    const bool do_ens4d    = (do_ens && eaux->has_4d);
+    const bool do_dual_res = (beta_dual > 1.0e-12 && dual_res_op != nullptr &&
+                              dual_res_op->is_initialized() && dual_res_op->n_ens() >= 2 &&
+                              g_dual_f5.size() > 0);
 
-    // 1. Shared H^T(y_r) for static U_s and 3DEnVar U_e (evaluate U_e^T BEFORE K_bal^T mutates dx_tmp!)
-    if (do_stat || do_ens3d) {
+    // 1. Shared H^T(y_r) for static U_s, 3DEnVar U_e, and Dual-Res B_ens_dual
+    if (do_stat || do_ens3d || do_dual_res) {
         apply_H_adj(n_obs, d_obs, aux, y_r, dx_tmp);
+        if (do_dual_res) {
+            Kokkos::deep_copy(g_dual_f5, dx_tmp.f3);
+        }
         if (do_ens3d) {
             apply_U_ens_adj(*eaux, grid, dx_tmp, *ve_tmp);
         }
@@ -5980,7 +6574,15 @@ inline void apply_M_rpcg(int n_obs,
             apply_U_ens_from_alpha(*eaux, *ve_tmp, dx_tmp, 1.0, false);
             apply_H(n_obs, d_obs, aux, dx_tmp, y_part);
             Kokkos::parallel_for("var3d.acc_ens3d", n_obs, KOKKOS_LAMBDA(int m) {
-                y_acc(m) += beta_hyb * y_part(m);
+                y_acc(m) += beta_ens * y_part(m);
+            });
+        }
+        if (do_dual_res) {
+            Kokkos::deep_copy(dx_tmp.sfc, 0.0);
+            dual_res_op->apply_B_ens_dual_packed5(g_dual_f5, dx_tmp.f3, 1.0, /*accumulate=*/false);
+            apply_H(n_obs, d_obs, aux, dx_tmp, y_part);
+            Kokkos::parallel_for("var3d.acc_dualres", n_obs, KOKKOS_LAMBDA(int m) {
+                y_acc(m) += beta_dual * y_part(m);
             });
         }
     }
@@ -5991,7 +6593,7 @@ inline void apply_M_rpcg(int n_obs,
         apply_L_half_inplace(*eaux, grid, *ve_tmp);
         apply_H4D_from_alpha(n_obs, d_obs, *eaux, *ve_tmp, y_part);
         Kokkos::parallel_for("var3d.acc_ens4d", n_obs, KOKKOS_LAMBDA(int m) {
-            y_acc(m) += beta_hyb * y_part(m);
+            y_acc(m) += beta_ens * y_part(m);
         });
     }
 
@@ -6042,7 +6644,22 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
     const double dx_s = (nx * grid.cfg.dx) / static_cast<double>(nx_s);
     const double dy_s = (ny * grid.cfg.dy) / static_cast<double>(ny_s);
 
-    const double beta_eff = (ne_cov >= 2) ? std::max(0.0, std::min(1.0, cfg.hybrid_beta)) : 0.0;
+    const bool do_dual_res = (cfg.dual_res_op != nullptr &&
+                              cfg.dual_res_beta > 1.0e-12 &&
+                              cfg.dual_res_op->is_initialized() &&
+                              cfg.dual_res_op->n_ens() >= 2 &&
+                              cfg.dual_res_op->nz() == nz &&
+                              cfg.dual_res_op->ny_f() == ny_s &&
+                              cfg.dual_res_op->nx_f() == nx_s);
+    double beta_ens_eff  = (ne_cov >= 2) ? std::max(0.0, std::min(1.0, cfg.hybrid_beta)) : 0.0;
+    double beta_dual_eff = do_dual_res ? std::max(0.0, std::min(1.0, cfg.dual_res_beta)) : 0.0;
+    if (beta_ens_eff + beta_dual_eff > 1.0) {
+        const double inv_sum = 1.0 / (beta_ens_eff + beta_dual_eff);
+        beta_ens_eff  *= inv_sum;
+        beta_dual_eff *= inv_sum;
+    }
+    const double w_stat_eff = std::max(0.0, 1.0 - beta_ens_eff - beta_dual_eff);
+    const double beta_eff   = beta_ens_eff + beta_dual_eff;
     const bool do_varbc   = cfg.enable_varbc && (varbc_state == nullptr || varbc_state->enabled);
     VarBCState local_varbc{};
     VarBCState& vbc_ref = (varbc_state != nullptr) ? *varbc_state : local_varbc;
@@ -6052,9 +6669,17 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
     std::vector<double> inv_sig_base_used;
     std::vector<int> used_abi_cand_idx;
     std::vector<int> used_abi_acc_idx;
+    std::vector<int> used_ro_cand_idx;
+    std::vector<int> used_ro_acc_idx;
+    std::vector<int> used_mw_cand_idx;
+    std::vector<int> used_mw_acc_idx;
+    // Maps unified column-Jacobian slot -> (src_kind: 0=ABI, 1=GPSRO, 2=MW_TB; src_cand_idx)
+    std::vector<std::pair<int, int>> used_coljac_src;
     std::vector<int> used_orig_idx;
     View2D<double> abi_jpi_cand, abi_jth_cand, abi_jqv_cand;
-    int n_psfc = 0, n_ua = 0, n_sfc = 0, n_ipw = 0, n_abi = 0, n_rej = 0;
+    View2D<double> ro_jpi_cand, ro_jth_cand, ro_jqv_cand;
+    View2D<double> mw_jpi_cand, mw_jth_cand, mw_jqv_cand;
+    int n_psfc = 0, n_ua = 0, n_sfc = 0, n_ipw = 0, n_abi = 0, n_gpsro = 0, n_mw = 0, n_rej = 0;
 
     // Host mirrors of 4D / FGAT observation trajectory when active (supports BOTH n_ens == 1 FGAT & n_ens >= 2 4DEnVar)
     std::vector<int> h_rec_4d;
@@ -6097,10 +6722,12 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         det3dvar::eval_3dvar_obs_gpu(grid, ref, state, cfg, ny_s, nx_s, dx_s, dy_s, d_in, n_in, d_out, d_st);
         auto h_st = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, d_st);
 
-        // Evaluate all-sky GOES ABI radiances + exact analytical Jacobians in dedicated GPU kernel
-        std::vector<int> abi_orig_list;
+        // Evaluate all-sky GOES ABI, GPS-RO, and all-sky MW radiances in dedicated zero-stack GPU kernels
+        std::vector<int> abi_orig_list, ro_orig_list, mw_orig_list;
         for (int m = 0; m < n_in; ++m) {
             if (h_st(m) == 5) abi_orig_list.push_back(m);
+            else if (h_st(m) == 6) ro_orig_list.push_back(m);
+            else if (h_st(m) == 7) mw_orig_list.push_back(m);
         }
         const int n_abi_cand = static_cast<int>(abi_orig_list.size());
         if (n_abi_cand > 0) {
@@ -6113,6 +6740,32 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             abi_jqv_cand = View2D<double>("var3d.abijqv_c", n_abi_cand, nz);
             det3dvar::eval_abi_obs_gpu(grid, ref, state, d_in, d_abi_idx, n_abi_cand,
                                        d_out, d_st, abi_jpi_cand, abi_jth_cand, abi_jqv_cand);
+        }
+        const int n_ro_cand = static_cast<int>(ro_orig_list.size());
+        if (n_ro_cand > 0) {
+            View1D<int> d_ro_idx("var3d.ro_idx", n_ro_cand);
+            auto h_ridx = Kokkos::create_mirror_view(d_ro_idx);
+            for (int a = 0; a < n_ro_cand; ++a) h_ridx(a) = ro_orig_list[static_cast<size_t>(a)];
+            Kokkos::deep_copy(d_ro_idx, h_ridx);
+            ro_jpi_cand = View2D<double>("var3d.rojpi_c", n_ro_cand, nz);
+            ro_jth_cand = View2D<double>("var3d.rojth_c", n_ro_cand, nz);
+            ro_jqv_cand = View2D<double>("var3d.rojqv_c", n_ro_cand, nz);
+            det3dvar::eval_gpsro_obs_gpu(grid, ref, state, d_in, d_ro_idx, n_ro_cand,
+                                         d_out, d_st, ro_jpi_cand, ro_jth_cand, ro_jqv_cand);
+        }
+        const int n_mw_cand = static_cast<int>(mw_orig_list.size());
+        if (n_mw_cand > 0) {
+            View1D<int> d_mw_idx("var3d.mw_idx", n_mw_cand);
+            auto h_midx = Kokkos::create_mirror_view(d_mw_idx);
+            for (int a = 0; a < n_mw_cand; ++a) h_midx(a) = mw_orig_list[static_cast<size_t>(a)];
+            Kokkos::deep_copy(d_mw_idx, h_midx);
+            mw_jpi_cand = View2D<double>("var3d.mwjpi_c", n_mw_cand, nz);
+            mw_jth_cand = View2D<double>("var3d.mwjth_c", n_mw_cand, nz);
+            mw_jqv_cand = View2D<double>("var3d.mwjqv_c", n_mw_cand, nz);
+            det3dvar::eval_mw_obs_gpu(grid, ref, state, d_in, d_mw_idx, n_mw_cand,
+                                      d_out, d_st, mw_jpi_cand, mw_jth_cand, mw_jqv_cand);
+        }
+        if (n_abi_cand > 0 || n_ro_cand > 0 || n_mw_cand > 0) {
             h_st = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, d_st);
         }
 
@@ -6152,7 +6805,9 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                                             : (tp == da::ObsType::Q2m || tp == da::ObsType::Qv3D) ? 0.015
                                             : (tp == da::ObsType::T2m || tp == da::ObsType::T3D || tp == da::ObsType::Theta3D) ? 25.0
                                             : (tp == da::ObsType::IPW) ? 40.0
-                                            : da::is_abi_obs(tp) ? 65.0 : 60.0;
+                                            : da::is_abi_obs(tp) ? 65.0
+                                            : (tp == da::ObsType::GPSRO) ? 0.015
+                                            : (tp == da::ObsType::MW_TB) ? 100.0 : 60.0;
                     if (!std::isfinite(h_out(m).innov) || std::abs(h_out(m).innov) > max_d_fgat) {
                         ++n_rej;
                         continue;
@@ -6178,6 +6833,11 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                     sb = 4.0;
                 } else if (da::is_abi_obs(tp)) {
                     sb = 3.5;
+                } else if (tp == da::ObsType::GPSRO) {
+                    const double ro_bg = std::abs(static_cast<double>(ob.value) - h_out(m).innov);
+                    sb = std::max(5.0e-5, 0.05 * std::max(1.0e-4, ro_bg));
+                } else if (tp == da::ObsType::MW_TB) {
+                    sb = 4.0;
                 }
                 if (use_4d && h_yb_std_4d[static_cast<size_t>(m)] > 1.0e-6) {
                     sb = std::hypot(std::sqrt(1.0 - beta_eff) * sb, std::sqrt(beta_eff) * h_yb_std_4d[static_cast<size_t>(m)]);
@@ -6246,10 +6906,25 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                 const int acc_idx = static_cast<int>(obs_used.size());
                 if (h_st(m) == 5) {
                     const int cand_a = item.abi_idx;
-                    item.abi_idx = n_abi;
+                    item.abi_idx = static_cast<int>(used_coljac_src.size());
+                    used_coljac_src.push_back({0, cand_a});
                     used_abi_cand_idx.push_back(cand_a);
                     used_abi_acc_idx.push_back(acc_idx);
                     ++n_abi;
+                } else if (h_st(m) == 6) {
+                    const int cand_a = item.abi_idx;
+                    item.abi_idx = static_cast<int>(used_coljac_src.size());
+                    used_coljac_src.push_back({1, cand_a});
+                    used_ro_cand_idx.push_back(cand_a);
+                    used_ro_acc_idx.push_back(acc_idx);
+                    ++n_gpsro;
+                } else if (h_st(m) == 7) {
+                    const int cand_a = item.abi_idx;
+                    item.abi_idx = static_cast<int>(used_coljac_src.size());
+                    used_coljac_src.push_back({2, cand_a});
+                    used_mw_cand_idx.push_back(cand_a);
+                    used_mw_acc_idx.push_back(acc_idx);
+                    ++n_mw;
                 } else if (h_st(m) == 1) {
                     ++n_psfc;
                 } else if (h_st(m) == 2) {
@@ -6272,11 +6947,12 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
     }
 
     const int n_obs = static_cast<int>(obs_used.size());
+    const int n_coljac = static_cast<int>(used_coljac_src.size());
     const int n_outer = std::max(1, cfg.var_outer_loops);
     const bool do_huber = cfg.varqc_huber;
     const double c_huber = std::max(0.5, cfg.varqc_huber_c);
-    const bool has_syn = (n_psfc > 0 || n_ua > 0 || n_ipw > 0 || n_abi > 0);
-    const bool has_sfc = (n_sfc > 0 || n_abi > 0);
+    const bool has_syn = (n_psfc > 0 || n_ua > 0 || n_ipw > 0 || n_abi > 0 || n_gpsro > 0 || n_mw > 0);
+    const bool has_sfc = (n_sfc > 0 || n_abi > 0 || n_mw > 0);
     const bool do_helm_inc = (helm != nullptr && cfg.project_helmholtz && has_syn);
     int iters = 0;
     int outer_loops_run = 0;
@@ -6287,42 +6963,79 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
     // Single-member background velocity snapshot (0 B when do_helm_inc == false) so
     // Helmholtz continuity projection acts STRICTLY on the DA wind increment (du, dv, dw),
     // never recoiling across the background PBL Ekman/synoptic flow.
+    // Auditor Tip #247: allocate u_bg0/v_bg0/w_bg0 AFTER aux/w_tmp/eaux/RPCG buffers destruct
+    // so H100 gains +2.5 GiB transient safety cushion before Helmholtz projection!
     View3D<Real> u_bg0, v_bg0, w_bg0;
+    det3dvar::VarPhys dx_final;
+    det3dvar::VarAux aux_meta{};
 
     // Scoped Multi-Outer-Loop Dual/PSAS 3D-Var / Hybrid 3D/4D-EnVar solve:
-    // 100% of temporary views freed BEFORE Helmholtz projection; 0 B fine-grid x_b snapshot!
+    // 100% of temporary views (aux, w_tmp, eaux, ve_tmp, g_dual_f5, RPCG) freed BEFORE u_bg0 snapshot!
     {
         det3dvar::VarAux aux;
         det3dvar::build_var_aux(grid, ref, state, cfg, aux);
+        aux_meta.ny_s = aux.ny_s; aux_meta.nx_s = aux.nx_s;
+        aux_meta.dx   = aux.dx;   aux_meta.dy   = aux.dy;
+        aux_meta.dx_s = aux.dx_s; aux_meta.dy_s = aux.dy_s;
 
-        // Compact passing ABI Jacobians into aux
-        if (n_abi > 0) {
-            aux.abi_j_pi = View2D<double>("var3d.abijpi", n_abi, nz);
-            aux.abi_j_th = View2D<double>("var3d.abijth", n_abi, nz);
-            aux.abi_j_qv = View2D<double>("var3d.abijqv", n_abi, nz);
-            auto h_jpi_c = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, abi_jpi_cand);
-            auto h_jth_c = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, abi_jth_cand);
-            auto h_jqv_c = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, abi_jqv_cand);
+        // Compact passing ABI + GPSRO + MW_TB column Jacobians into unified aux.abi_j_* table
+        if (n_coljac > 0) {
+            aux.abi_j_pi = View2D<double>("var3d.coljpi", n_coljac, nz);
+            aux.abi_j_th = View2D<double>("var3d.coljth", n_coljac, nz);
+            aux.abi_j_qv = View2D<double>("var3d.coljqv", n_coljac, nz);
             auto h_jpi   = Kokkos::create_mirror_view(aux.abi_j_pi);
             auto h_jth   = Kokkos::create_mirror_view(aux.abi_j_th);
             auto h_jqv   = Kokkos::create_mirror_view(aux.abi_j_qv);
-            for (int a = 0; a < n_abi; ++a) {
-                const int src_a = used_abi_cand_idx[static_cast<size_t>(a)];
+            HostView2D<double> h_ajpi, h_ajth, h_ajqv;
+            HostView2D<double> h_rjpi, h_rjth, h_rjqv;
+            HostView2D<double> h_mjpi, h_mjth, h_mjqv;
+            if (n_abi > 0) {
+                h_ajpi = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, abi_jpi_cand);
+                h_ajth = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, abi_jth_cand);
+                h_ajqv = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, abi_jqv_cand);
+            }
+            if (n_gpsro > 0) {
+                h_rjpi = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, ro_jpi_cand);
+                h_rjth = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, ro_jth_cand);
+                h_rjqv = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, ro_jqv_cand);
+            }
+            if (n_mw > 0) {
+                h_mjpi = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, mw_jpi_cand);
+                h_mjth = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, mw_jth_cand);
+                h_mjqv = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, mw_jqv_cand);
+            }
+            for (int jidx = 0; jidx < n_coljac; ++jidx) {
+                const int kind  = used_coljac_src[static_cast<size_t>(jidx)].first;
+                const int src_a = used_coljac_src[static_cast<size_t>(jidx)].second;
                 for (int k = 0; k < nz; ++k) {
-                    h_jpi(a, k) = h_jpi_c(src_a, k);
-                    h_jth(a, k) = h_jth_c(src_a, k);
-                    h_jqv(a, k) = h_jqv_c(src_a, k);
+                    if (kind == 0) {
+                        h_jpi(jidx, k) = h_ajpi(src_a, k);
+                        h_jth(jidx, k) = h_ajth(src_a, k);
+                        h_jqv(jidx, k) = h_ajqv(src_a, k);
+                    } else if (kind == 1) {
+                        h_jpi(jidx, k) = h_rjpi(src_a, k);
+                        h_jth(jidx, k) = h_rjth(src_a, k);
+                        h_jqv(jidx, k) = h_rjqv(src_a, k);
+                    } else {
+                        h_jpi(jidx, k) = h_mjpi(src_a, k);
+                        h_jth(jidx, k) = h_mjth(src_a, k);
+                        h_jqv(jidx, k) = h_mjqv(src_a, k);
+                    }
                 }
             }
             Kokkos::deep_copy(aux.abi_j_pi, h_jpi);
             Kokkos::deep_copy(aux.abi_j_th, h_jth);
             Kokkos::deep_copy(aux.abi_j_qv, h_jqv);
         }
+        // Release candidate Jacobian buffers immediately
+        abi_jpi_cand = View2D<double>{}; abi_jth_cand = View2D<double>{}; abi_jqv_cand = View2D<double>{};
+        ro_jpi_cand  = View2D<double>{}; ro_jth_cand  = View2D<double>{}; ro_jqv_cand  = View2D<double>{};
+        mw_jpi_cand  = View2D<double>{}; mw_jth_cand  = View2D<double>{}; mw_jqv_cand  = View2D<double>{};
 
-        // Build ensemble auxiliary covariance operator U_e when hybrid_beta > 0 and ne_cov >= 2
+        // Build ensemble auxiliary covariance operator U_e when beta_ens_eff > 0 and ne_cov >= 2
         det3dvar::VarEnsAux eaux;
         std::unique_ptr<det3dvar::VarEnsCtrl> ve_tmp;
-        if (beta_eff > 1.0e-12 && ne_cov >= 2) {
+        if (beta_ens_eff > 1.0e-12 && ne_cov >= 2) {
             det3dvar::build_ens_aux(grid, ens_src, aux, cfg, eaux);
             ve_tmp = std::make_unique<det3dvar::VarEnsCtrl>("var3d.ve", ne_cov, nz, ny_s, nx_s, ny, nx);
             if (use_4d) {
@@ -6340,6 +7053,12 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                 }
                 Kokkos::deep_copy(eaux.yb_4d_pert, h_yb_dst);
             }
+        }
+
+        // Optional Dual-Res gradient staging buffer (strictly 0 B VRAM when do_dual_res == false!)
+        View4D<double> g_dual_f5;
+        if (do_dual_res) {
+            g_dual_f5 = View4D<double>("var3d.g_dual_f5", 5, nz, ny_s, nx_s);
         }
 
         const VarBCState vbc_bg = vbc_ref;
@@ -6368,6 +7087,8 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         View1D<double> d_inv_sig_base("var3d.isig_base", n_obs);
         View1D<double> d_orig_fgat("var3d.orig_fgat", has_fgat_traj ? n_obs : 1);
         View1D<int> d_abi_acc_idx("var3d.abi_acc", std::max(1, n_abi));
+        View1D<int> d_ro_acc_idx("var3d.ro_acc", std::max(1, n_gpsro));
+        View1D<int> d_mw_acc_idx("var3d.mw_acc", std::max(1, n_mw));
         {
             auto h_obs = Kokkos::create_mirror_view(d_obs);
             auto h_raw = Kokkos::create_mirror_view(d_obs_raw);
@@ -6388,6 +7109,16 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                 for (int a = 0; a < n_abi; ++a) h_ai(a) = used_abi_acc_idx[static_cast<size_t>(a)];
                 Kokkos::deep_copy(d_abi_acc_idx, h_ai);
             }
+            if (n_gpsro > 0) {
+                auto h_ri = Kokkos::create_mirror_view(d_ro_acc_idx);
+                for (int a = 0; a < n_gpsro; ++a) h_ri(a) = used_ro_acc_idx[static_cast<size_t>(a)];
+                Kokkos::deep_copy(d_ro_acc_idx, h_ri);
+            }
+            if (n_mw > 0) {
+                auto h_mi = Kokkos::create_mirror_view(d_mw_acc_idx);
+                for (int a = 0; a < n_mw; ++a) h_mi(a) = used_mw_acc_idx[static_cast<size_t>(a)];
+                Kokkos::deep_copy(d_mw_acc_idx, h_mi);
+            }
         }
 
         // Gratton & Tshimanga (2009) RPCG in 1D obs space wrapped in W5.5 incremental outer loops:
@@ -6402,12 +7133,13 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         Kokkos::deep_copy(lam, 0.0);
         Kokkos::deep_copy(w_prev, 1.0);
 
-        const double w_stat   = 1.0 - beta_eff;
+        const double w_stat   = w_stat_eff;
         const bool do_stat    = (w_stat > 1.0e-12);
-        const det3dvar::VarEnsAux* eaux_ptr = (beta_eff > 1.0e-12 && ne_cov >= 2) ? &eaux : nullptr;
-        const bool do_ens     = (beta_eff > 1.0e-12 && eaux_ptr != nullptr && ve_tmp != nullptr);
+        const det3dvar::VarEnsAux* eaux_ptr = (beta_ens_eff > 1.0e-12 && ne_cov >= 2) ? &eaux : nullptr;
+        const bool do_ens     = (beta_ens_eff > 1.0e-12 && eaux_ptr != nullptr && ve_tmp != nullptr);
         const bool do_ens3d   = (do_ens && !eaux.has_4d);
         const bool do_ens4d   = (do_ens && eaux.has_4d);
+        const da::DualResEnVarOp* dual_ptr = do_dual_res ? cfg.dual_res_op : nullptr;
 
         det3dvar::VarCtrl w_tmp("var3d.w", nz, ny_s, nx_s, ny, nx);
         det3dvar::VarPhys dx_tmp("var3d.dx", nz, ny_s, nx_s, ny, nx);
@@ -6442,6 +7174,14 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                         det3dvar::re_eval_accepted_abi_gpu(grid, ref, state, dx_tmp, d_obs_raw, d_abi_acc_idx, n_abi,
                                                            d_obs, aux.abi_j_pi, aux.abi_j_th, aux.abi_j_qv);
                     }
+                    if (n_gpsro > 0) {
+                        det3dvar::re_eval_accepted_gpsro_gpu(grid, ref, state, dx_tmp, d_obs_raw, d_ro_acc_idx, n_gpsro,
+                                                             d_obs, aux.abi_j_pi, aux.abi_j_th, aux.abi_j_qv);
+                    }
+                    if (n_mw > 0) {
+                        det3dvar::re_eval_accepted_mw_gpu(grid, ref, state, dx_tmp, d_obs_raw, d_mw_acc_idx, n_mw,
+                                                          d_obs, aux.abi_j_pi, aux.abi_j_th, aux.abi_j_qv);
+                    }
                 }
                 if (vbc_active) {
                     auto h_vc = Kokkos::create_mirror_view(d_vbc_cur);
@@ -6454,7 +7194,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                 // Compute H_k(dx_tot) on GPU BEFORE RPCG reuses dx_tmp as scratch (0 B extra VarPhys!).
                 // For FGAT/4DEnVar trajectories, y_acc already holds exact H_traj(dx_tot) + P*(beta_cur - beta_bg)!
                 if (!has_fgat_traj) {
-                    if (do_stat || do_ens3d) {
+                    if (do_stat || do_ens3d || do_dual_res) {
                         det3dvar::apply_H(n_obs, d_obs, aux, dx_tmp, y_part);
                     } else {
                         Kokkos::deep_copy(y_part, 0.0);
@@ -6535,7 +7275,8 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                     const double ratio = w_prev(m) / Kokkos::max(w_cur(m), 1.0e-12);
                     lam(m) *= Kokkos::sqrt(ratio);
                 });
-                det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, beta_eff, vbc_op, grid,
+                det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, beta_ens_eff,
+                                       dual_ptr, beta_dual_eff, g_dual_f5, vbc_op, grid,
                                        lam, z_vec, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
                 double q_warm = 0.0;
                 Kokkos::parallel_reduce("var3d.q_warm", n_obs, KOKKOS_LAMBDA(int m, double& lq) {
@@ -6557,7 +7298,8 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             Kokkos::deep_copy(p, r);
 
             if (b_norm > 1.0e-30) {
-                det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, beta_eff, vbc_op, grid,
+                det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, beta_ens_eff,
+                                       dual_ptr, beta_dual_eff, g_dual_f5, vbc_op, grid,
                                        r, rh, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
                 Kokkos::deep_copy(ph, rh);
                 double rho = 0.0;
@@ -6580,7 +7322,8 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                         const double alpha = rho / delta;
                         if (!std::isfinite(alpha) || alpha <= 0.0) break;
 
-                        det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, beta_eff, vbc_op, grid,
+                        det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, beta_ens_eff,
+                                               dual_ptr, beta_dual_eff, g_dual_f5, vbc_op, grid,
                                                ph, z_vec, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
 
                         const double next_primal = cur_primal - 0.5 * alpha * rho;
@@ -6599,12 +7342,14 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                         ++iters;
 
                         if (!std::isfinite(rho_new) || rho_new <= 0.0 || (((it + 1) % 20 == 0) && it + 1 < max_it)) {
-                            det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, beta_eff, vbc_op, grid,
+                            det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, beta_ens_eff,
+                                                   dual_ptr, beta_dual_eff, g_dual_f5, vbc_op, grid,
                                                    lam, z_vec, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
                             Kokkos::parallel_for("var3d.rpcg_re_r", n_obs, KOKKOS_LAMBDA(int m) {
                                 r(m) = b_vec(m) - lam(m) - z_vec(m);
                             });
-                            det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, beta_eff, vbc_op, grid,
+                            det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, beta_ens_eff,
+                                                   dual_ptr, beta_dual_eff, g_dual_f5, vbc_op, grid,
                                                    r, rh, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
                             rho_new = 0.0;
                             Kokkos::parallel_reduce("var3d.rpcg_re_rho", n_obs, KOKKOS_LAMBDA(int m, double& lr) {
@@ -6628,8 +7373,8 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             }
 
             // Exact total primal recovery anchored to x_b & beta_bg:
-            //   v_s = sqrt(1-beta) U_s^T H_k^T y_r, v_e = sqrt(beta) (H_e U_e)^T y_r, v_beta = B_beta^{1/2} P_k^T y_r
-            //   dx_tot = sqrt(1-beta) U_s v_s + sqrt(beta) U_e v_e,  beta_tot = beta_bg + B_beta^{1/2} v_beta
+            //   v_s = sqrt(w_stat) U_s^T H_k^T y_r, v_e = sqrt(beta_ens) (H_e U_e)^T y_r,
+            //   v_d = sqrt(beta_dual) U_d^T H_k^T y_r, v_beta = B_beta^{1/2} P_k^T y_r
             Kokkos::parallel_for("var3d.rinv_lam", n_obs, KOKKOS_LAMBDA(int m) {
                 y_r(m) = d_obs(m).inv_sig * lam(m);
                 y_acc(m) = 0.0;
@@ -6639,11 +7384,14 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             Kokkos::deep_copy(dx_tmp.f3, 0.0);
             Kokkos::deep_copy(dx_tmp.sfc, 0.0);
 
-            if (do_stat || do_ens3d) {
+            if (do_stat || do_ens3d || do_dual_res) {
                 det3dvar::apply_H_adj(n_obs, d_obs, aux, y_r, dx_tmp);
+                if (do_dual_res) {
+                    Kokkos::deep_copy(g_dual_f5, dx_tmp.f3);
+                }
                 if (do_ens3d) {
                     det3dvar::apply_U_ens_adj(eaux, grid, dx_tmp, *ve_tmp);
-                    v_norm2 += beta_eff * det3dvar::dot_ens_ctrl(*ve_tmp, *ve_tmp);
+                    v_norm2 += beta_ens_eff * det3dvar::dot_ens_ctrl(*ve_tmp, *ve_tmp);
                 }
                 if (do_stat) {
                     det3dvar::apply_K_bal_adj(aux, dx_tmp, w_tmp);
@@ -6660,29 +7408,37 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                             make_policy_3d({0, 0, 0}, {4, ny, nx}),
                             KOKKOS_LAMBDA(int c, int j, int i) { dsfc(c, j, i) *= w_stat; });
                     }
-                    det3dvar::apply_H(n_obs, d_obs, aux, dx_tmp, y_part);
-                    Kokkos::parallel_for("var3d.rec_stat_y", n_obs, KOKKOS_LAMBDA(int m) {
-                        y_acc(m) += y_part(m);
-                    });
                 } else {
                     Kokkos::deep_copy(dx_tmp.f3, 0.0);
                     Kokkos::deep_copy(dx_tmp.sfc, 0.0);
                 }
             }
 
+            bool dx_has_content = do_stat;
             if (do_ens3d) {
                 det3dvar::apply_L_half_inplace(eaux, grid, *ve_tmp);
-                det3dvar::apply_U_ens_from_alpha(eaux, *ve_tmp, dx_tmp, beta_eff, /*accumulate=*/true);
+                det3dvar::apply_U_ens_from_alpha(eaux, *ve_tmp, dx_tmp, beta_ens_eff, /*accumulate=*/dx_has_content);
+                dx_has_content = true;
+            }
+            if (do_dual_res) {
+                double vn2_dual = 0.0;
+                dual_ptr->apply_B_ens_dual_packed5(g_dual_f5, dx_tmp.f3, beta_dual_eff,
+                                                   /*accumulate=*/dx_has_content, &vn2_dual);
+                v_norm2 += beta_dual_eff * vn2_dual;
+                dx_has_content = true;
+            }
+            if (dx_has_content) {
                 det3dvar::apply_H(n_obs, d_obs, aux, dx_tmp, y_acc);
-            } else if (do_ens4d) {
+            }
+            if (do_ens4d) {
                 det3dvar::apply_H4D_U_ens_adj(n_obs, d_obs, eaux, grid, y_r, *ve_tmp);
-                v_norm2 += beta_eff * det3dvar::dot_ens_ctrl(*ve_tmp, *ve_tmp);
+                v_norm2 += beta_ens_eff * det3dvar::dot_ens_ctrl(*ve_tmp, *ve_tmp);
                 det3dvar::apply_L_half_inplace(eaux, grid, *ve_tmp);
                 det3dvar::apply_H4D_from_alpha(n_obs, d_obs, eaux, *ve_tmp, y_part);
                 Kokkos::parallel_for("var3d.rec_ens4d_y", n_obs, KOKKOS_LAMBDA(int m) {
-                    y_acc(m) += beta_eff * y_part(m);
+                    y_acc(m) += beta_ens_eff * y_part(m);
                 });
-                det3dvar::apply_U_ens_from_alpha(eaux, *ve_tmp, dx_tmp, beta_eff, /*accumulate=*/do_stat);
+                det3dvar::apply_U_ens_from_alpha(eaux, *ve_tmp, dx_tmp, beta_ens_eff, /*accumulate=*/dx_has_content);
             }
 
             vbc_cur = vbc_bg;
@@ -6721,6 +7477,14 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                 det3dvar::re_eval_accepted_abi_gpu(grid, ref, state, dx_tmp, d_obs_raw, d_abi_acc_idx, n_abi,
                                                    d_obs, aux.abi_j_pi, aux.abi_j_th, aux.abi_j_qv);
             }
+            if (n_gpsro > 0) {
+                det3dvar::re_eval_accepted_gpsro_gpu(grid, ref, state, dx_tmp, d_obs_raw, d_ro_acc_idx, n_gpsro,
+                                                     d_obs, aux.abi_j_pi, aux.abi_j_th, aux.abi_j_qv);
+            }
+            if (n_mw > 0) {
+                det3dvar::re_eval_accepted_mw_gpu(grid, ref, state, dx_tmp, d_obs_raw, d_mw_acc_idx, n_mw,
+                                                  d_obs, aux.abi_j_pi, aux.abi_j_th, aux.abi_j_qv);
+            }
             if (vbc_active) {
                 auto h_vc = Kokkos::create_mirror_view(d_vbc_cur);
                 for (int c = 0; c < VarBCState::kNumChannels; ++c)
@@ -6753,7 +7517,10 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         }
         if (cost_final > cost_init + 1.0e-9 * std::max(1.0, cost_init)) monotone = false;
         vbc_ref = vbc_cur;
+        dx_final = std::move(dx_tmp);
+    }  // aux, w_tmp, eaux, ve_tmp, g_dual_f5, and all RPCG buffers freed BEFORE u_bg0/v_bg0/w_bg0!
 
+    {
         if (do_helm_inc) {
             u_bg0 = View3D<Real>("var3d.u_bg0", nz, grid.cfg.ny_tot(), grid.cfg.nx_tot() + 1);
             v_bg0 = View3D<Real>("var3d.v_bg0", nz, grid.cfg.ny_tot() + 1, grid.cfg.nx_tot());
@@ -6770,9 +7537,10 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         }
 
         const bool taper_syn_wind = (has_sfc || beta_eff < 1.0e-6);
-        det3dvar::apply_3dvar_increments_gpu(grid, ref, aux, dx_tmp, has_syn, has_sfc, state,
+        det3dvar::apply_3dvar_increments_gpu(grid, ref, aux_meta, dx_final, has_syn, has_sfc, state,
                                              do_helm_inc, taper_syn_wind, cfg.var_coast_block);
-    }  // All 3D-Var / EnVar GPU buffers freed here!
+        dx_final = det3dvar::VarPhys{};  // Free dx_final BEFORE Helmholtz projection!
+    }
 
     // Enforce exact discrete vertical hydrostatic balance (anchored at k=0 when Psfc was assimilated)
     if (helm != nullptr) {
@@ -6832,6 +7600,8 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         stats_out->n_sfc_used           = n_sfc;
         stats_out->n_ipw_used           = n_ipw;
         stats_out->n_abi_used           = n_abi;
+        stats_out->n_gpsro_used         = n_gpsro;
+        stats_out->n_mw_used            = n_mw;
         stats_out->cg_iters             = iters;
         stats_out->cost_initial         = cost_init;
         stats_out->cost_final           = cost_final;
@@ -6848,10 +7618,11 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
     }
 
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::cout << (beta_eff > 0.0 ? (use_4d ? "[4DEnVar-GPU] " : "[3DEnVar-GPU] ") : "[3DVar-GPU] ")
+    std::cout << (beta_eff > 0.0 ? (use_4d ? "[4DEnVar-GPU] " : (do_dual_res ? "[DualRes-EnVar-GPU] " : "[3DEnVar-GPU] ")) : "[3DVar-GPU] ")
               << "Assimilated " << n_obs << " obs (Psfc=" << n_psfc
               << ", UA=" << n_ua << ", Sfc=" << n_sfc << ", IPW=" << n_ipw
-              << ", ABI=" << n_abi << ", QC_rej=" << n_rej
+              << ", ABI=" << n_abi << ", GPSRO=" << n_gpsro << ", MW=" << n_mw
+              << ", QC_rej=" << n_rej
               << ", Huber_dw=" << n_huber_dw
               << ") in " << std::fixed << std::setprecision(2) << elapsed_s
               << " s | beta=" << beta_eff << " | outer=" << outer_loops_run

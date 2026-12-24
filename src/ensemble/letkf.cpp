@@ -1829,7 +1829,7 @@ int apply_buddy_and_huber_qc(const std::vector<Observation>& obs,
                         if (is_sfc && std::abs(static_cast<double>(obs[nb].land_mask) -
                                                static_cast<double>(obs[m].land_mask)) > 0.5) continue;
                         if (std::abs(static_cast<double>(obs[nb].z_m) -
-                                     static_cast<double>(obs[m].z_m)) > 500.0) continue;
+                                     static_cast<double>(obs[m].z_m)) > (obt == ObsType::MW_TB ? 0.5 : 500.0)) continue;
                         const double dxo = static_cast<double>(obs[nb].x_m) - static_cast<double>(obs[m].x_m);
                         const double dyo = has_y ? (static_cast<double>(obs[nb].y_m) - static_cast<double>(obs[m].y_m)) : 0.0;
                         if (dxo * dxo + dyo * dyo <= r_bud2) bud_d.push_back(d[nb]);

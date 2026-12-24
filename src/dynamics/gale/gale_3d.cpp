@@ -10915,14 +10915,18 @@ struct Gale3DP3Column {
 
 // Exact 2 km surface albedo/emissivity & clear-sky 3D topographic solar slope/sky-view helpers
 // shared by RAD-2 smooth-clear-sky 2x2 radiation interpolation (matches radiation_column.hpp bit-for-bit!)
-ECHO_INLINE void rad2_eval_sfc_props(Real lm, Real icef, Real swe, Real alb_land, Real em_land,
+ECHO_INLINE void rad2_eval_sfc_props(Real lm, Real icef, Real swe, Real snow_age_d, Real alb_land, Real em_land,
                                      Real& alb_sfc, Real& em_sfc) {
     const Real f_land   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), lm));
     const Real f_ice    = (Real(1.0) - f_land) * Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), icef));
     const Real f_wat    = Kokkos::max(Real(0.0), Real(1.0) - f_land - f_ice);
     const Real f_snow   = Kokkos::min(Real(1.0), Kokkos::max(Real(0.0), swe) / Real(25.0));
+    Real alb_sn_target  = Real(0.55);
+    if (Kokkos::isfinite(snow_age_d) && snow_age_d >= Real(0.0)) {
+        alb_sn_target = Real(0.55) + Real(0.27) * echo::radiation::rad_fast_exp(-snow_age_d / Real(4.0));
+    }
     const Real w_bare   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.34) - alb_land) / Real(0.12)));
-    const Real alb_snow = (Real(1.0) - f_snow) * alb_land + f_snow * Kokkos::max(alb_land, Real(0.55));
+    const Real alb_snow = (Real(1.0) - f_snow) * alb_land + f_snow * Kokkos::max(alb_land, alb_sn_target);
     const Real alb_l    = alb_land + w_bare * (alb_snow - alb_land);
     alb_sfc = f_land * alb_l + f_ice * Real(0.65) + f_wat * Real(0.07);
     const Real f_snow_em   = Kokkos::max(Real(0.0), (f_snow - Real(0.2)) / Real(0.8));
@@ -10948,6 +10952,7 @@ struct Gale3DRadColumnDev {
     int samp_idx;  // -1 => direct write to State views; >= 0 => write to Q-DEIM sample buffers
     bool has_2cat;
     bool has_smoke;
+    bool use_snow_age;
     View4D<Real> v_thp, v_pip, v_qv;
     View4D<StorageReal> v_qc, v_nc, v_qi, v_qir, v_bir, v_ni;
     View4D<Real> v_tke;
@@ -10957,23 +10962,24 @@ struct Gale3DRadColumnDev {
     Grid::MetricView v_dz_s;
     View2D<Real> v_lat, v_lon, v_land_mask, v_ice_frac, v_alb_land, v_em_land;
     View2D<Real> v_slope_x, v_slope_y, v_sky_view;
-    View3D<Real> v_snow_swe, v_t_skin;
+    View3D<Real> v_snow_swe, v_snow_age, v_t_skin;
     View4D<StorageReal> v_rad;
     View3D<Real> v_swd, v_swn, v_lwd, v_lwn;
     View2D<double> v_rad_samp;
     View2D<double> v_sfc_samp;
 
-    ECHO_INLINE Real lat_deg() const     { return v_lat(j_g, i_g); }
-    ECHO_INLINE Real lon_deg() const     { return v_lon(j_g, i_g); }
-    ECHO_INLINE Real land_mask() const   { return v_land_mask(j_g, i_g); }
-    ECHO_INLINE Real ice_frac() const    { return v_ice_frac(j_g, i_g); }
-    ECHO_INLINE Real albedo_land() const { return v_alb_land(j_g, i_g); }
-    ECHO_INLINE Real emiss_land() const  { return v_em_land(j_g, i_g); }
-    ECHO_INLINE Real slope_x() const     { return v_slope_x(j_g, i_g); }
-    ECHO_INLINE Real slope_y() const     { return v_slope_y(j_g, i_g); }
-    ECHO_INLINE Real sky_view() const    { return v_sky_view(j_g, i_g); }
-    ECHO_INLINE Real snow_swe() const    { return v_snow_swe(e, j_g, i_g); }
-    ECHO_INLINE Real t_skin() const      { return v_t_skin(e, j_g, i_g); }
+    ECHO_INLINE Real lat_deg() const       { return v_lat(j_g, i_g); }
+    ECHO_INLINE Real lon_deg() const       { return v_lon(j_g, i_g); }
+    ECHO_INLINE Real land_mask() const     { return v_land_mask(j_g, i_g); }
+    ECHO_INLINE Real ice_frac() const      { return v_ice_frac(j_g, i_g); }
+    ECHO_INLINE Real albedo_land() const   { return v_alb_land(j_g, i_g); }
+    ECHO_INLINE Real emiss_land() const    { return v_em_land(j_g, i_g); }
+    ECHO_INLINE Real slope_x() const       { return v_slope_x(j_g, i_g); }
+    ECHO_INLINE Real slope_y() const       { return v_slope_y(j_g, i_g); }
+    ECHO_INLINE Real sky_view() const      { return v_sky_view(j_g, i_g); }
+    ECHO_INLINE Real snow_swe() const      { return v_snow_swe(e, j_g, i_g); }
+    ECHO_INLINE Real snow_age_days() const { return use_snow_age ? v_snow_age(e, j_g, i_g) : Real(-1.0); }
+    ECHO_INLINE Real t_skin() const        { return v_t_skin(e, j_g, i_g); }
 
     ECHO_INLINE Real th_bar(int k) const  { return v_th_bar(k, j_g, i_g); }
     ECHO_INLINE Real pi_bar(int k) const  { return v_pi_bar(k, j_g, i_g); }
@@ -17024,6 +17030,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
         const bool has_ice       = mcfg_.enable_microphysics && mcfg_.enable_p3_ice;
         const bool has_2cat      = has_ice && mcfg_.enable_p3_2cat_ice && state.has_p3_2cat();
         const bool has_smoke_rad = mcfg_.enable_smoke_tracer && mcfg_.smoke_rad_feedback && state.has_smoke();
+        const bool use_snow_age  = mcfg_.enable_surface_v5;
         const bool use_qdeim     = gcfg_.enable_qdeim && (total_qdeim_samples_ > 0);
 
         auto v_thp  = state.theta_p;
@@ -17053,8 +17060,9 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
         auto v_slx  = state.sfc.slope_x;
         auto v_sly  = state.sfc.slope_y;
         auto v_svf  = state.sfc.sky_view;
-        auto v_swe  = state.sfc.snow_swe;
-        auto v_ts   = state.sfc.t_skin;
+        auto v_swe   = state.sfc.snow_swe;
+        auto v_snage = state.sfc.snow_age_days;
+        auto v_ts    = state.sfc.t_skin;
 
         auto v_swd  = state.sfc.sw_down;
         auto v_swn  = state.sfc.sw_net;
@@ -17157,6 +17165,14 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                     if (Kokkos::max(Kokkos::max(sw00, sw01), Kokkos::max(sw10, sw11)) -
                         Kokkos::min(Kokkos::min(sw00, sw01), Kokkos::min(sw10, sw11)) >= Real(1.0)) {
                         quad_sm(qidx) = 0u; return;
+                    }
+                    if (use_snow_age && Kokkos::max(Kokkos::max(sw00, sw01), Kokkos::max(sw10, sw11)) > Real(0.1)) {
+                        const Real sa00 = v_snage(e, gj0, gi0), sa01 = v_snage(e, gj0, gi1);
+                        const Real sa10 = v_snage(e, gj1, gi0), sa11 = v_snage(e, gj1, gi1);
+                        if (Kokkos::max(Kokkos::max(sa00, sa01), Kokkos::max(sa10, sa11)) -
+                            Kokkos::min(Kokkos::min(sa00, sa01), Kokkos::min(sa10, sa11)) >= Real(0.25)) {
+                            quad_sm(qidx) = 0u; return;
+                        }
                     }
 
                     const Real al00 = v_alb(gj0, gi0), al01 = v_alb(gj0, gi1);
@@ -17280,10 +17296,10 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                             if (d_clr(t_idx) != 0u) continue;
                         }
                         Gale3DRadColumnDev col{
-                            e, ng + j, ng + i, -1, has_2cat, has_smoke_rad,
+                            e, ng + j, ng + i, -1, has_2cat, has_smoke_rad, use_snow_age,
                             v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2, v_qsmk,
                             v_thb, v_pib, v_rhob, v_dzs,
-                            v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_ts,
+                            v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_snage, v_ts,
                             v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
                         };
                         echo::radiation::compute_radiation_column_smem(
@@ -17317,10 +17333,10 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         if (d_clr(t_idx) != 0u) return;
                     }
                     Gale3DRadColumnDev col{
-                        e, ng + j, ng + i, -1, has_2cat, has_smoke_rad,
+                        e, ng + j, ng + i, -1, has_2cat, has_smoke_rad, use_snow_age,
                         v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2, v_qsmk,
                         v_thb, v_pib, v_rhob, v_dzs,
-                        v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_ts,
+                        v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_snage, v_ts,
                         v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
                     };
                     echo::radiation::compute_radiation_column<64>(col, nz, doy, utc_now, has_moist, has_ice, has_smoke_rad);
@@ -17339,10 +17355,10 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         if (d_clr(t_idx) != 0u) return;
                     }
                     Gale3DRadColumnDev col{
-                        e, ng + j, ng + i, -1, has_2cat, has_smoke_rad,
+                        e, ng + j, ng + i, -1, has_2cat, has_smoke_rad, use_snow_age,
                         v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2, v_qsmk,
                         v_thb, v_pib, v_rhob, v_dzs,
-                        v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_ts,
+                        v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_snage, v_ts,
                         v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
                     };
                     echo::radiation::compute_radiation_column<64>(col, nz, doy, utc_now, has_moist, has_ice, has_smoke_rad);
@@ -17362,10 +17378,10 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         if (d_clr(t_idx) != 0u) return;
                     }
                     Gale3DRadColumnDev col{
-                        e, ng + j, ng + i, -1, has_2cat, has_smoke_rad,
+                        e, ng + j, ng + i, -1, has_2cat, has_smoke_rad, use_snow_age,
                         v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2, v_qsmk,
                         v_thb, v_pib, v_rhob, v_dzs,
-                        v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_ts,
+                        v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_snage, v_ts,
                         v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
                     };
                     echo::radiation::compute_radiation_column<echo::radiation::RAD_MAX_NZ>(
@@ -17412,7 +17428,9 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         const Real svf_a = Kokkos::max(Real(0.55), Kokkos::min(Real(1.0), v_svf(aj, ai)));
                         if (svf_a < Real(0.999)) {
                             Real alb_a = Real(0.0), em_a = Real(0.0);
-                            rad2_eval_sfc_props(v_lm(aj, ai), v_if(aj, ai), v_swe(e, aj, ai), v_alb(aj, ai), v_em(aj, ai), alb_a, em_a);
+                            rad2_eval_sfc_props(v_lm(aj, ai), v_if(aj, ai), v_swe(e, aj, ai),
+                                                use_snow_age ? v_snage(e, aj, ai) : Real(-1.0),
+                                                v_alb(aj, ai), v_em(aj, ai), alb_a, em_a);
                             const Real ts_a = Kokkos::max(Real(180.0), Kokkos::min(Real(350.0), v_ts(e, aj, ai)));
                             const Real ts2_a = ts_a * ts_a;
                             const Real lw_wall = em_a * Real(5.670374419e-8) * ts2_a * ts2_a;
@@ -17442,7 +17460,9 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                             sw_dn_c = Kokkos::max(Real(0.0), sw_tr_c * mu0_c * tf_c);
                         }
                         Real alb_c = Real(0.0), em_c = Real(0.0);
-                        rad2_eval_sfc_props(v_lm(tj, ti), v_if(tj, ti), v_swe(e, tj, ti), v_alb(tj, ti), v_em(tj, ti), alb_c, em_c);
+                        rad2_eval_sfc_props(v_lm(tj, ti), v_if(tj, ti), v_swe(e, tj, ti),
+                                            use_snow_age ? v_snage(e, tj, ti) : Real(-1.0),
+                                            v_alb(tj, ti), v_em(tj, ti), alb_c, em_c);
                         const Real sw_net_c = sw_dn_c * (Real(1.0) - alb_c);
 
                         const Real ts_c  = Kokkos::max(Real(180.0), Kokkos::min(Real(350.0), v_ts(e, tj, ti)));
@@ -17525,10 +17545,10 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                             const int gj = ng + d_sj(q);
                             const int gi = ng + d_si(q);
                             Gale3DRadColumnDev col{
-                                0, gj, gi, q, has_2cat, has_smoke_rad,
+                                0, gj, gi, q, has_2cat, has_smoke_rad, use_snow_age,
                                 v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2, v_qsmk,
                                 v_thb, v_pib, v_rhob, v_dzs,
-                                v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_ts,
+                                v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_snage, v_ts,
                                 v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
                             };
                             echo::radiation::compute_radiation_column_smem(
@@ -17545,10 +17565,10 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         const int gj = ng + d_sj(q);
                         const int gi = ng + d_si(q);
                         Gale3DRadColumnDev col{
-                            0, gj, gi, q, has_2cat, has_smoke_rad,
+                            0, gj, gi, q, has_2cat, has_smoke_rad, use_snow_age,
                             v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2, v_qsmk,
                             v_thb, v_pib, v_rhob, v_dzs,
-                            v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_ts,
+                            v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_snage, v_ts,
                             v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
                         };
                         echo::radiation::compute_radiation_column<64>(col, nz, doy, utc_now, has_moist, has_ice, has_smoke_rad);
@@ -17561,10 +17581,10 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         const int gj = ng + d_sj(q);
                         const int gi = ng + d_si(q);
                         Gale3DRadColumnDev col{
-                            0, gj, gi, q, has_2cat, has_smoke_rad,
+                            0, gj, gi, q, has_2cat, has_smoke_rad, use_snow_age,
                             v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2, v_qsmk,
                             v_thb, v_pib, v_rhob, v_dzs,
-                            v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_ts,
+                            v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_snage, v_ts,
                             v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
                         };
                         echo::radiation::compute_radiation_column<echo::radiation::RAD_MAX_NZ>(
