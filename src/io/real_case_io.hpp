@@ -693,7 +693,7 @@ private:
     int v_u10m_mean_ = -1, v_u10m_spr_ = -1;
     int v_v10m_mean_ = -1, v_v10m_spr_ = -1, v_wspd10m_mean_ = -1;
     int v_u500_mean_ = -1, v_v500_mean_ = -1;
-    int v_pblh_mean_ = -1, v_hfx_mean_ = -1, v_lhfx_mean_ = -1;
+    int v_pblh_mean_ = -1, v_hfx_mean_ = -1, v_lhfx_mean_ = -1, v_sw_down_mean_ = -1, v_t_skin_mean_ = -1;
     int v_dbz_mean_ = -1, v_dbz_max_ = -1, v_dbz_1km_mean_ = -1, v_prob_dbz40_ = -1;
     int v_dbz_pmm_ = -1, v_dbz_med_ = -1, v_precip_pmm_ = -1;
     int v_nmep_dbz40_ = -1, v_nmep_dbz35_ = -1, v_nmep_uh75_ = -1, v_nmep_p10_ = -1;

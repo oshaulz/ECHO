@@ -1005,11 +1005,11 @@ bool load_init_netcdf(const std::string& path,
                                    std::isfinite(v_tsnow0[id2]) && v_tsnow0[id2] > 150.0f && v_tsnow0[id2] < 320.0f);
             const bool set_tsn1 = (is_land && has_tsnow1 && v_tsnow1.size() == n2 &&
                                    std::isfinite(v_tsnow1[id2]) && v_tsnow1[id2] > 150.0f && v_tsnow1[id2] < 320.0f);
-            const Real tsn0_v   = set_tsn0
+            Real tsn0_v   = set_tsn0
                 ? ((snow_v > Real(0.0)) ? std::min(Real(273.15), static_cast<Real>(v_tsnow0[id2]))
                                         : static_cast<Real>(v_tsnow0[id2]))
                 : Real(-1.0);
-            const Real tsn1_v   = set_tsn1
+            Real tsn1_v   = set_tsn1
                 ? ((snow_v > Real(0.0)) ? std::min(Real(273.15), static_cast<Real>(v_tsnow1[id2]))
                                         : static_cast<Real>(v_tsnow1[id2]))
                 : Real(-1.0);
@@ -1029,26 +1029,41 @@ bool load_init_netcdf(const std::string& path,
             if (!has_w && is_land && tsk_v < t2_val - Real(1.5)) {
                 tsk_v = Real(0.5) * (tsk_v + t2_val);
             }
+            // Symmetric cold-start t_snow0 consistency blend (strictly !has_w -> 0-ULP warm-start parity).
+            if (!has_w && set_tsn0 && snow_v > Real(1.0)) {
+                const Real t_sn_ref = std::min(Real(273.15), t2_val);
+                if (tsn0_v < t_sn_ref - Real(1.5)) {
+                    tsn0_v = std::min(Real(273.15), Real(0.5) * (tsn0_v + t_sn_ref));
+                }
+            }
             Real tice_v = std::min(Real(273.15), t_air2m);
 
             // Detect single-level soil temperature broadcast (e.g. GDPS shallow TSOIL replicated across all 4 depths)
             // on cold-start ICs only (!has_w); warm-start restarts always preserve exact 4-layer soil profiles.
+            // Precompute order-safe ts1_eff BEFORE the s=0..3 loop respecting the 274.65 K zero-curtain buffer.
             bool single_lvl_soil = false;
+            bool has_ts1_eff = false;
+            Real ts1_eff = Real(273.15);
             if (!has_w && is_land && has_tsoil && v_tsoil.size() == nsoil2) {
                 const size_t sid1 = (static_cast<size_t>(1) * ny + j0) * nx + i0;
                 const size_t sid2 = (static_cast<size_t>(2) * ny + j0) * nx + i0;
                 const size_t sid3 = (static_cast<size_t>(3) * ny + j0) * nx + i0;
                 single_lvl_soil = (std::abs(v_tsoil[sid1] - v_tsoil[sid2]) < 1.0e-3f &&
                                    std::abs(v_tsoil[sid2] - v_tsoil[sid3]) < 1.0e-3f);
+                ts1_eff = static_cast<Real>(v_tsoil[sid1]);
+                if (single_lvl_soil && ts1_eff < Real(274.65)) {
+                    ts1_eff = Real(0.65) * ts1_eff + Real(0.35) * Real(274.65);
+                }
+                has_ts1_eff = true;
             }
-            // Over snowpack, cap the snow-covered fraction of skin temperature at <= min(273.15 K, t_skin, t2m)
-            // WITHOUT overwriting land skin temperature with a colder lagged soil slab!
+            // Over snowpack, cap the snow-covered fraction of skin temperature at <= min(273.15 K, tsk_v)
+            // (avoiding one-sided min(tsk_v, t2_val) cold bias and without overwriting land skin with lagged soil).
             Real tsk_init = tsk_v;
             Real f_sn_ic = Real(0.0);
             Real t_snow_top_ic = tsk_v;
             if (!has_w && is_land && snow_v > Real(1.0)) {
                 f_sn_ic = std::min(Real(1.0), snow_v / Real(25.0));
-                t_snow_top_ic = std::min(Real(273.15), std::min(tsk_v, t2_val));
+                t_snow_top_ic = std::min(Real(273.15), tsk_v);
                 tsk_init = (Real(1.0) - f_sn_ic) * tsk_v + f_sn_ic * t_snow_top_ic;
             }
 
@@ -1098,11 +1113,19 @@ bool load_init_netcdf(const std::string& path,
                             ts_val = (Real(1.0) - w_deep) * ts_val + w_deep * Real(274.65);
                         }
                     }
-                    // Over snowpack, preserve the ~0 C sub-snow geothermal soil buffer: only cap warm soil
-                    // (> 273.15 K) down to 273.15 K on the snow-covered fraction (never crush thawed sub-snow
-                    // soil down to sub-freezing air/crust temperature t_snow_top_ic!).
-                    if (!has_w && s == 0 && is_land && f_sn_ic > Real(0.0) && ts_val > Real(273.15)) {
-                        ts_val = (Real(1.0) - f_sn_ic) * ts_val + f_sn_ic * Real(273.15);
+                    // Over snowpack (cold-start only), heal crushed cached t_soil[0] (< min(273.15, ts1_eff) - 1 K)
+                    // toward min(273.15, ts1_eff) (preserving genuine permafrost where ts1_eff itself is cold),
+                    // and cap warm sub-snow soil (> 273.15 K) down to 273.15 K on the snow-covered fraction.
+                    if (!has_w && s == 0 && is_land && f_sn_ic > Real(0.0)) {
+                        if (has_ts1_eff) {
+                            const Real t_sub_ref = std::min(Real(273.15), ts1_eff);
+                            if (ts_val < t_sub_ref - Real(1.0)) {
+                                ts_val = (Real(1.0) - f_sn_ic) * ts_val + f_sn_ic * t_sub_ref;
+                            }
+                        }
+                        if (ts_val > Real(273.15)) {
+                            ts_val = (Real(1.0) - f_sn_ic) * ts_val + f_sn_ic * Real(273.15);
+                        }
                     }
                     if (s == 0) ts0_ref = ts_val;
                     h_tsoil(e, s, j, i) = ts_val;
@@ -1118,6 +1141,13 @@ bool load_init_netcdf(const std::string& path,
                         qs_val = std::max(qs_val, q_cold_floor);
                     }
                     h_qsoil(e, s, j, i) = qs_val;
+                }
+                // Heal double-chilled t_snow1 after ts0_ref is computed (cold-start only -> 0-ULP warm-start parity).
+                if (!has_w && set_tsn1 && snow_v > Real(1.0)) {
+                    const Real t_sn0_ref = set_tsn0 ? tsn0_v : t_snow_top_ic;
+                    const Real tsn1_floor = std::min(
+                        Real(273.15), Real(0.5) * (t_sn0_ref + std::min(Real(273.15), ts0_ref)));
+                    h_tsnow1(e, j, i) = std::max(tsn1_v, tsn1_floor);
                 }
             }
         }
@@ -6800,14 +6830,15 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         cand_idx.reserve(static_cast<size_t>(n_in));
 
         for (int m = 0; m < n_in; ++m) {
-            if (has_fgat_traj && (m >= static_cast<int>(h_rec_4d.size()) || h_rec_4d[static_cast<size_t>(m)] == 0)) {
+            const auto& ob = work_obs[static_cast<size_t>(m)];
+            const auto tp = static_cast<da::ObsType>(ob.type);
+            const bool use_fgat_obs = has_fgat_traj && !da::is_mw_obs(tp) && !da::is_gpsro_obs(tp);
+            if (use_fgat_obs && (m >= static_cast<int>(h_rec_4d.size()) || h_rec_4d[static_cast<size_t>(m)] == 0)) {
                 continue;
             }
             if (h_st(m) == -1) {
                 ++n_rej;
             } else if (h_st(m) > 0) {
-                const auto& ob = work_obs[static_cast<size_t>(m)];
-                const auto tp = static_cast<da::ObsType>(ob.type);
                 double bias_bg = 0.0;
                 if (h_st(m) == 5 && do_varbc) {
                     const int ch = h_out(m).abi_ch;
@@ -6818,7 +6849,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                     }
                     h_out(m).innov -= bias_bg;
                 }
-                if (has_fgat_traj) {
+                if (use_fgat_obs) {
                     const double bg4 = h_yb_mean_4d[static_cast<size_t>(m)] + bias_bg;
                     h_out(m).innov = static_cast<double>(ob.value) - bg4;
                     const double max_d_fgat = (tp == da::ObsType::Psfc) ? 4000.0
@@ -6859,7 +6890,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                 } else if (tp == da::ObsType::MW_TB) {
                     sb = 4.0;
                 }
-                if (use_4d && h_yb_std_4d[static_cast<size_t>(m)] > 1.0e-6) {
+                if (use_4d && use_fgat_obs && h_yb_std_4d[static_cast<size_t>(m)] > 1.0e-6) {
                     sb = std::hypot(std::sqrt(1.0 - beta_eff) * sb, std::sqrt(beta_eff) * h_yb_std_4d[static_cast<size_t>(m)]);
                 }
                 cand_obs.push_back(ob);
@@ -11522,7 +11553,7 @@ bool ForecastWriter::create(const std::string& path,
     v_u10m_mean_ = v_u10m_spr_ = -1;
     v_v10m_mean_ = v_v10m_spr_ = v_wspd10m_mean_ = -1;
     v_u500_mean_ = v_v500_mean_ = -1;
-    v_pblh_mean_ = v_hfx_mean_ = v_lhfx_mean_ = -1;
+    v_pblh_mean_ = v_hfx_mean_ = v_lhfx_mean_ = v_sw_down_mean_ = v_t_skin_mean_ = -1;
     v_dbz_mean_ = v_dbz_max_ = v_dbz_1km_mean_ = v_prob_dbz40_ = -1;
     v_dbz_pmm_ = v_dbz_med_ = v_precip_pmm_ = -1;
     v_nmep_dbz40_ = v_nmep_dbz35_ = v_nmep_uh75_ = v_nmep_p10_ = -1;
@@ -11674,6 +11705,8 @@ bool ForecastWriter::create(const std::string& path,
         def3("v10m_spread", "m s-1", v_v10m_spr_);
         def3("hfx_mean", "W m-2", v_hfx_mean_);
         def3("lhfx_mean", "W m-2", v_lhfx_mean_);
+        def3("sw_down_mean", "W m-2", v_sw_down_mean_);
+        def3("t_skin_mean", "K", v_t_skin_mean_);
         def3("dbz_1km_mean", "dBZ", v_dbz_1km_mean_);
         def3("prob_dbz_40", "1", v_prob_dbz40_);
         def3("uh_0_3_mean", "m2 s-2", v_uh03_mean_);
@@ -11860,7 +11893,7 @@ bool ForecastWriter::append_step(double sim_time_s,
     job.nx = nx;
     job.dx_m = static_cast<float>(cfg_.dx);
     job.dy_m = static_cast<float>(cfg_.dy);
-    job.fields2d.reserve(64);
+    job.fields2d.reserve(72);
 
     static constexpr float FORECAST_FILL_VAL = -999.0f;
     int ring_cursor = 0;
@@ -12002,6 +12035,8 @@ bool ForecastWriter::append_step(double sim_time_s,
     stats_and_write(state.sfc.pblh,     Real(1000.0), v_pblh_mean_, -1, -1);
     stats_and_write(state.sfc.hfx,      Real(100.0),  v_hfx_mean_, -1, -1);
     stats_and_write(state.sfc.lhfx,     Real(100.0),  v_lhfx_mean_, -1, -1);
+    stats_and_write(state.sfc.sw_down,  Real(200.0),  v_sw_down_mean_, -1, -1);
+    stats_and_write(state.sfc.t_skin,   Real(273.15), v_t_skin_mean_, -1, -1);
     stats_and_write(diag.dbz_comp,        Real(40.0),   v_dbz_mean_, -1, v_prob_dbz40_);
     stats_and_write(diag.dbz_1km,         Real(40.0),   v_dbz_1km_mean_, -1, -1);
     stats_and_write(diag.uh_2_5,          Real(75.0),   v_uh_mean_, -1, v_prob_uh75_);

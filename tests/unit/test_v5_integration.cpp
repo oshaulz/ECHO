@@ -606,14 +606,41 @@ void test_part1_and_part4_full_v5_and_io() {
     w_core.close();
 
     int nvars_full = 0, nvars_core = 0;
+    bool full_has_swd_tskin = false, core_omits_swd_tskin = false, full_vals_match = false;
+    double dbg_swd_nc = -1.0, dbg_swd_st = -1.0, dbg_tsk_nc = -1.0, dbg_tsk_st = -1.0;
     if (ok_full && ok_core) {
         int ncid = -1;
         if (nc_open(full_path.c_str(), NC_NOWRITE, &ncid) == NC_NOERR) {
             nc_inq_nvars(ncid, &nvars_full);
+            int vid_swd = -1, vid_tskn = -1;
+            full_has_swd_tskin = (nc_inq_varid(ncid, "sw_down_mean", &vid_swd) == NC_NOERR &&
+                                  nc_inq_varid(ncid, "t_skin_mean", &vid_tskn) == NC_NOERR);
+            if (full_has_swd_tskin) {
+                std::vector<float> swd_buf(static_cast<size_t>(ny) * nx, -999.0f);
+                std::vector<float> tsk_buf(static_cast<size_t>(ny) * nx, -999.0f);
+                size_t start[3] = {1, 0, 0};
+                size_t count[3] = {1, static_cast<size_t>(ny), static_cast<size_t>(nx)};
+                if (nc_get_vara_float(ncid, vid_swd, start, count, swd_buf.data()) == NC_NOERR &&
+                    nc_get_vara_float(ncid, vid_tskn, start, count, tsk_buf.data()) == NC_NOERR) {
+                    auto h_swd_s = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.sw_down);
+                    auto h_tsk_s = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_skin);
+                    dbg_swd_nc = static_cast<double>(swd_buf[12 * nx + 13]);
+                    dbg_swd_st = static_cast<double>(h_swd_s(0, ng + 12, ng + 13));
+                    dbg_tsk_nc = static_cast<double>(tsk_buf[12 * nx + 13]);
+                    dbg_tsk_st = static_cast<double>(h_tsk_s(0, ng + 12, ng + 13));
+                    const double e_swd = std::abs(dbg_swd_nc - dbg_swd_st);
+                    const double e_tsk = std::abs(dbg_tsk_nc - dbg_tsk_st);
+                    full_vals_match = (dbg_swd_nc > 10.0 && dbg_tsk_nc > 250.0 &&
+                                       e_swd < 1.0e-3 && e_tsk < 1.0e-3);
+                }
+            }
             nc_close(ncid);
         }
         if (nc_open(core_path.c_str(), NC_NOWRITE, &ncid) == NC_NOERR) {
             nc_inq_nvars(ncid, &nvars_core);
+            int vid_tmp = -1;
+            core_omits_swd_tskin = (nc_inq_varid(ncid, "sw_down_mean", &vid_tmp) != NC_NOERR &&
+                                    nc_inq_varid(ncid, "t_skin_mean", &vid_tmp) != NC_NOERR);
             nc_close(ncid);
         }
     }
@@ -622,10 +649,13 @@ void test_part1_and_part4_full_v5_and_io() {
     check_cond(ok_full && ok_core &&
                w_full.active_out_profile() == echo::OutputProfile::Full &&
                w_core.active_out_profile() == echo::OutputProfile::Core &&
-               nvars_core > 15 && nvars_core < nvars_full / 2 && sz_core < sz_full,
-               "IO-3 ForecastWriter Core vs Full profile",
+               nvars_core > 15 && nvars_core < nvars_full / 2 && sz_core < sz_full &&
+               full_has_swd_tskin && core_omits_swd_tskin && full_vals_match,
+               "IO-3 ForecastWriter Core vs Full profile + v5.3.2 sw_down_mean/t_skin_mean export",
                "nvars_core=" + std::to_string(nvars_core) + "/" + std::to_string(nvars_full) +
-               ", bytes_core=" + std::to_string(sz_core) + "/" + std::to_string(sz_full));
+               ", bytes_core=" + std::to_string(sz_core) + "/" + std::to_string(sz_full) +
+               ", swd=" + std::to_string(dbg_swd_nc) + "/" + std::to_string(dbg_swd_st) +
+               ", tsk=" + std::to_string(dbg_tsk_nc) + "/" + std::to_string(dbg_tsk_st));
 
     std::remove(rst_path.c_str());
     std::remove(init_path.c_str());
@@ -1861,6 +1891,152 @@ void test_part8_v53_wave5_seams() {
                    "CGrid alb=" + std::to_string(alb_c_fresh) + "/" + std::to_string(alb_c_aged) +
                    ", Gale3D alb=" + std::to_string(alb_g_fresh) + "/" + std::to_string(alb_g_aged));
     }
+
+    // 8E. v5.3.2 P0-5c Cold-Start Sub-Snow Recovery (order-safe ts1_eff, permafrost preservation, 0-ULP warm-start parity)
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+    {
+        const int nx = 8, ny = 6, nz = 8;
+        echo::GridConfig gcfg = make_test_grid_cfg(nx, ny, nz, 1, /*davies=*/true);
+        const std::string nc_cold = "/tmp/echo_v532_p05c_cold.nc";
+        const std::string nc_warm = "/tmp/echo_v532_p05c_warm.nc";
+
+        auto write_p05c_file = [&](const std::string& path, bool include_w) {
+            int ncid = -1, dz, dy, dx, dsoil;
+            int vu, vv, vw, vth, vqv, vht, vlm, vsst, vt2, vq2, vts, vsn, vtsn0, vtsn1, vtsoil, vqsoil;
+            nc_create(path.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid);
+            nc_def_dim(ncid, "z", nz, &dz);
+            nc_def_dim(ncid, "y", ny, &dy);
+            nc_def_dim(ncid, "x", nx, &dx);
+            nc_def_dim(ncid, "soil", 4, &dsoil);
+            int d3[3] = {dz, dy, dx}, d2[2] = {dy, dx}, ds3[3] = {dsoil, dy, dx};
+            nc_def_var(ncid, "u", NC_FLOAT, 3, d3, &vu);
+            nc_def_var(ncid, "v", NC_FLOAT, 3, d3, &vv);
+            if (include_w) nc_def_var(ncid, "w", NC_FLOAT, 3, d3, &vw);
+            nc_def_var(ncid, "theta", NC_FLOAT, 3, d3, &vth);
+            nc_def_var(ncid, "qv", NC_FLOAT, 3, d3, &vqv);
+            nc_def_var(ncid, "h_topo", NC_FLOAT, 2, d2, &vht);
+            nc_def_var(ncid, "land_mask", NC_FLOAT, 2, d2, &vlm);
+            nc_def_var(ncid, "sst", NC_FLOAT, 2, d2, &vsst);
+            nc_def_var(ncid, "t2m", NC_FLOAT, 2, d2, &vt2);
+            nc_def_var(ncid, "q2m", NC_FLOAT, 2, d2, &vq2);
+            nc_def_var(ncid, "t_skin", NC_FLOAT, 2, d2, &vts);
+            nc_def_var(ncid, "snow_swe", NC_FLOAT, 2, d2, &vsn);
+            nc_def_var(ncid, "t_snow0", NC_FLOAT, 2, d2, &vtsn0);
+            nc_def_var(ncid, "t_snow1", NC_FLOAT, 2, d2, &vtsn1);
+            nc_def_var(ncid, "t_soil", NC_FLOAT, 3, ds3, &vtsoil);
+            nc_def_var(ncid, "q_soil", NC_FLOAT, 3, ds3, &vqsoil);
+            nc_put_att_double(ncid, NC_GLOBAL, "dx", NC_DOUBLE, 1, &gcfg.dx);
+            nc_put_att_double(ncid, NC_GLOBAL, "dy", NC_DOUBLE, 1, &gcfg.dy);
+            nc_put_att_double(ncid, NC_GLOBAL, "z_top", NC_DOUBLE, 1, &gcfg.z_top);
+            nc_put_att_double(ncid, NC_GLOBAL, "ref_lat", NC_DOUBLE, 1, &gcfg.ref_lat);
+            nc_put_att_double(ncid, NC_GLOBAL, "ref_lon", NC_DOUBLE, 1, &gcfg.ref_lon);
+            nc_enddef(ncid);
+
+            const size_t n2 = static_cast<size_t>(ny) * nx;
+            const size_t n3 = static_cast<size_t>(nz) * n2;
+            std::vector<float> z3(n3, 0.0f), th3(n3, 275.0f), qv3(n3, 0.002f);
+            std::vector<float> z2(n2, 0.0f), lm2(n2, 1.0f), sst2(n2, 278.0f);
+            std::vector<float> t2(n2, 270.0f), q2(n2, 0.002f), ts(n2, 268.0f), sn(n2, 50.0f);
+            std::vector<float> tsn0(n2, 260.0f), tsn1(n2, 261.0f);
+            std::vector<float> tsoil(4 * n2, 272.0f), qsoil(4 * n2, 0.25f);
+
+            // Col i=1: Single-level GDPS soil (layers 1..3 = 272.0 K -> ts1_eff = 0.65*272 + 0.35*274.65 = 272.9275 K)
+            //          with crushed t_soil[0] = 262.0 K, cold t_snow0 = 260.0 K vs t2m = 270.0 K, double-chilled t_snow1 = 261.0 K
+            // Col i=2: Multi-level genuine permafrost (t_soil = [258.0, 258.5, 259.5, 261.0]) -> MUST NOT warm!
+            // Col i=3: Warm sub-snow soil (t_soil = [278.0, 276.0, 275.0, 274.5]) -> capped to 273.15 K
+            // Col i=4: Snow-skin milder than air (t_skin=271.0 K > t2m=267.0 K) -> avoids one-sided min(tsk,t2m) cold bias!
+            for (int j = 0; j < ny; ++j) {
+                // i=1: crushed single-level
+                tsoil[(0 * ny + j) * nx + 1] = 262.0f;
+                // i=2: genuine permafrost
+                tsoil[(0 * ny + j) * nx + 2] = 258.0f;
+                tsoil[(1 * ny + j) * nx + 2] = 258.5f;
+                tsoil[(2 * ny + j) * nx + 2] = 259.5f;
+                tsoil[(3 * ny + j) * nx + 2] = 261.0f;
+                t2[j * nx + 2] = 258.0f;
+                ts[j * nx + 2] = 258.0f;
+                tsn0[j * nx + 2] = 258.0f;
+                tsn1[j * nx + 2] = 258.0f;
+                // i=3: warm sub-snow soil
+                tsoil[(0 * ny + j) * nx + 3] = 278.0f;
+                tsoil[(1 * ny + j) * nx + 3] = 276.0f;
+                tsoil[(2 * ny + j) * nx + 3] = 275.0f;
+                tsoil[(3 * ny + j) * nx + 3] = 274.5f;
+                // i=4: skin > t2m under snow
+                t2[j * nx + 4] = 267.0f;
+                ts[j * nx + 4] = 271.0f;
+                tsn0[j * nx + 4] = 271.0f;
+                tsn1[j * nx + 4] = 271.5f;
+            }
+            nc_put_var_float(ncid, vu, z3.data());
+            nc_put_var_float(ncid, vv, z3.data());
+            if (include_w) nc_put_var_float(ncid, vw, z3.data());
+            nc_put_var_float(ncid, vth, th3.data());
+            nc_put_var_float(ncid, vqv, qv3.data());
+            nc_put_var_float(ncid, vht, z2.data());
+            nc_put_var_float(ncid, vlm, lm2.data());
+            nc_put_var_float(ncid, vsst, sst2.data());
+            nc_put_var_float(ncid, vt2, t2.data());
+            nc_put_var_float(ncid, vq2, q2.data());
+            nc_put_var_float(ncid, vts, ts.data());
+            nc_put_var_float(ncid, vsn, sn.data());
+            nc_put_var_float(ncid, vtsn0, tsn0.data());
+            nc_put_var_float(ncid, vtsn1, tsn1.data());
+            nc_put_var_float(ncid, vtsoil, tsoil.data());
+            nc_put_var_float(ncid, vqsoil, qsoil.data());
+            nc_close(ncid);
+        };
+
+        write_p05c_file(nc_cold, /*include_w=*/false);
+        write_p05c_file(nc_warm, /*include_w=*/true);
+
+        echo::io::CaseMetadata mc, mw;
+        std::unique_ptr<echo::Grid> gc, gw;
+        std::unique_ptr<echo::ReferenceState> rc, rw;
+        std::unique_ptr<echo::State> sc, sw;
+        const bool ok_load = echo::io::load_init_netcdf(nc_cold, 1, mc, gc, rc, sc) &&
+                             echo::io::load_init_netcdf(nc_warm, 1, mw, gw, rw, sw);
+        std::remove(nc_cold.c_str());
+        std::remove(nc_warm.c_str());
+
+        bool cold_ok = false, warm_0ulp_ok = false;
+        if (ok_load) {
+            const int ngc = gc->cfg.ng;
+            const int jj = ngc + 2;
+            auto c_tsoil = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, sc->sfc.t_soil);
+            auto c_tsn0  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, sc->sfc.t_snow0);
+            auto c_tsn1  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, sc->sfc.t_snow1);
+            auto c_tskn  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, sc->sfc.t_skin);
+
+            const double exp_ts1_eff = 0.65 * 272.0 + 0.35 * 274.65;  // 272.9275 K
+            const double exp_tsn0    = 0.5 * (260.0 + 270.0);         // 265.0 K
+            const double exp_tsn1    = 0.5 * (exp_tsn0 + exp_ts1_eff);// 268.96375 K
+            const double ts0_healed  = static_cast<double>(c_tsoil(0, 0, jj, ngc + 1));
+            const double tsn0_blend  = static_cast<double>(c_tsn0(0, jj, ngc + 1));
+            const double tsn1_healed = static_cast<double>(c_tsn1(0, jj, ngc + 1));
+            const double ts0_perma   = static_cast<double>(c_tsoil(0, 0, jj, ngc + 2));
+            const double ts0_capped  = static_cast<double>(c_tsoil(0, 0, jj, ngc + 3));
+            const double tsk_mild    = static_cast<double>(c_tskn(0, jj, ngc + 4));
+
+            cold_ok = (std::abs(ts0_healed - exp_ts1_eff) < 1.0e-3) &&
+                      (std::abs(tsn0_blend - exp_tsn0) < 1.0e-3) &&
+                      (std::abs(tsn1_healed - exp_tsn1) < 1.0e-3) &&
+                      (std::abs(ts0_perma - 258.0) < 1.0e-4) &&
+                      (std::abs(ts0_capped - 273.15) < 1.0e-3) &&
+                      (std::abs(tsk_mild - 271.0) < 1.0e-3);
+
+            // Warm-start (has_w == true): exact 0-ULP preservation of raw 262.0 / 260.0 / 261.0!
+            auto w_tsoil = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, sw->sfc.t_soil);
+            auto w_tsn0  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, sw->sfc.t_snow0);
+            auto w_tsn1  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, sw->sfc.t_snow1);
+            warm_0ulp_ok = (w_tsoil(0, 0, jj, ngc + 1) == echo::Real(262.0f)) &&
+                           (w_tsn0(0, jj, ngc + 1) == echo::Real(260.0f)) &&
+                           (w_tsn1(0, jj, ngc + 1) == echo::Real(261.0f));
+        }
+        check_cond(ok_load && cold_ok && warm_0ulp_ok,
+                   "v5.3.2 P0-5c order-safe cold-start sub-snow recovery, permafrost preservation & 0-ULP warm-start parity");
+    }
+#endif
 }
 
 }  // namespace

@@ -379,6 +379,50 @@ def derive_v5_static_geo_fields(
     }
 
 
+def condition_snow_skin_and_topsoil(
+    fields: dict[str, Any],
+    water: np.ndarray,
+    t_skin_init: np.ndarray,
+    t2m_init: np.ndarray,
+    sst_use: np.ndarray,
+) -> None:
+    """Cap warm sub-snow t_soil[0] and t_skin at 273.15 K without pre-freezing thawed sub-snow soil.
+
+    Over snowpack, only cap warm t_soil[0] (> 273.15 K) down to 273.15 K on the snow-covered
+    fraction (preserving the ~0 C sub-snow geothermal soil buffer and never pulling sub-snow
+    t_soil[0] down to cold snow-crust/air temperature!). Guard t_skin symmetrically with the
+    < t2m - 1.5 K halfway blend before applying the <= 273.15 K melting cap over snowpack.
+    On snow-free land (f_sn == 0), strictly preserve driver radiative t_skin_init and t_soil[0].
+    """
+    if "snow_swe" not in fields or "t_soil" not in fields:
+        return
+    land = ~water
+    f_sn = np.clip(np.asarray(fields["snow_swe"], dtype=np.float32) / np.float32(25.0), 0.0, 1.0)
+    t_soil_adj = np.asarray(fields["t_soil"], dtype=np.float32).copy()
+    ts0 = t_soil_adj[0]
+    cap_soil = land & (f_sn > np.float32(0.0)) & (ts0 > np.float32(273.15))
+    t_soil_adj[0] = np.where(
+        cap_soil,
+        (np.float32(1.0) - f_sn) * ts0 + f_sn * np.float32(273.15),
+        ts0,
+    ).astype(np.float32)
+    fields["t_soil"] = t_soil_adj
+
+    t_sn_ref = np.minimum(np.float32(273.15), np.asarray(t2m_init, dtype=np.float32))
+    t_skin_init = np.asarray(t_skin_init, dtype=np.float32)
+    t_skin_guard = np.where(
+        land & (f_sn > np.float32(0.0)) & (t_skin_init < (t_sn_ref - np.float32(1.5))),
+        np.float32(0.5) * (t_skin_init + t_sn_ref),
+        t_skin_init,
+    ).astype(np.float32)
+    t_sn_top = np.minimum(np.float32(273.15), t_skin_guard)
+    fields["t_skin"] = np.where(
+        water,
+        np.asarray(sst_use, dtype=np.float32),
+        (1.0 - f_sn) * t_skin_init + f_sn * t_sn_top,
+    ).astype(np.float32)
+
+
 def write_echo_init(path: Path, preset, fields: dict, *, dataset_cls=None) -> None:
     ds_opener = dataset_cls if dataset_cls is not None else Dataset
     if ds_opener is None:
@@ -401,6 +445,7 @@ def write_echo_init(path: Path, preset, fields: dict, *, dataset_cls=None) -> No
         nc.p_sfc_ref = 100000.0
         nc.valid_time_utc = str(fields["valid_time_utc"])
         nc.source_model = str(fields["source_model"])
+        nc.v532_snow_init = 1
 
         for v3 in ("u", "v", "theta", "qv", "pi_p"):
             if v3 in fields:
@@ -1180,20 +1225,10 @@ def main() -> int:
             fields["t_soil"] = np.clip(fields["t_soil"] + dt_elev[None, :, :], 200.0, 340.0).astype(np.float32)
         if "snow_swe" in fields:
             fields["snow_swe"] = np.where(water, 0.0, fields["snow_swe"]).astype(np.float32)
-        # Over snowpack, top soil thermal slab (layer 0) & skin represent the cold snow-air
-        # interface, not insulated ~0 C sub-snow soil underneath (deeper layers 1..3 keep GDPS
-        # soil temp). On snow-free land (f_sn == 0), strictly preserve GDPS radiative t_skin_init!
-        if "snow_swe" in fields and "t_soil" in fields:
-            f_sn = np.clip(fields["snow_swe"] / 25.0, 0.0, 1.0)
-            t_sn_top = np.minimum(273.15, np.minimum(t_skin_init, t2m_init))
-            t_soil_adj = fields["t_soil"].copy()
-            t_soil_adj[0] = np.where(water, t_soil_adj[0], (1.0 - f_sn) * t_soil_adj[0] + f_sn * t_sn_top).astype(np.float32)
-            fields["t_soil"] = t_soil_adj
-            fields["t_skin"] = np.where(
-                water,
-                sst_use,
-                (1.0 - f_sn) * t_skin_init + f_sn * t_sn_top,
-            ).astype(np.float32)
+        # Preserve the sub-snow ~0 C geothermal soil buffer: only cap warm sub-snow t_soil[0]
+        # (> 273.15 K) down to 273.15 K (never pull sub-snow t_soil[0] down to cold skin/air!).
+        # On snow-free land (f_sn == 0), strictly preserve GDPS radiative t_skin_init & t_soil[0].
+        condition_snow_skin_and_topsoil(fields, water, t_skin_init, t2m_init, sst_use)
         proj_init = LambertConformalProjection(preset.ref_lat, preset.ref_lon, preset.truelat1, preset.truelat2)
         fields.update(
             derive_v5_static_geo_fields(

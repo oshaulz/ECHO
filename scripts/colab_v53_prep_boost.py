@@ -55,6 +55,142 @@ def add_bins(rows, bins, bin_deg=0.02):
             bins.add((int(round(r["lat"] / bin_deg)), int(round(r["lon"] / bin_deg)), tp))
 
 
+def heal_v532_snow_init(
+    init_nc: Path,
+    *,
+    dataset_cls=None,
+) -> dict[str, int | bool]:
+    """Ensure cached echo_init.nc has v532_snow_init=1 and heal crushed sub-snow t_soil[0]/t_snow0/t_snow1.
+
+    Older v5.3/v5.3.1 echo_init.nc files (reused from Drive cache) had sub-snow t_soil[0]
+    pre-frozen to cold snow-crust temperatures and double-chilled t_snow1. This mirrors
+    ECHO v5.3.2 C++ order-safe cold-start recovery:
+      - Preserves genuine permafrost (only heals where t_soil[0] < min(273.15, ts1_eff) - 1.0 K)
+      - Respects single-level soil 274.65 K zero-curtain buffer when computing ts1_eff
+      - Guards t_snow0 symmetrically with t2m (halfway blend when < min(273.15, t2m) - 1.5 K)
+      - Floors double-chilled t_snow1 to min(273.15, 0.5 * (t_sn0_ref + min(273.15, t_soil[0])))
+      - Stamps global attribute v532_snow_init=1 so subsequent runs skip in O(1)
+    """
+    import numpy as np
+
+    if dataset_cls is None:
+        import netCDF4 as nc4
+        ds_opener = nc4.Dataset
+    else:
+        ds_opener = dataset_cls
+
+    n_tsn0 = 0
+    n_tsoil0 = 0
+    n_tsn1 = 0
+    with ds_opener(str(init_nc), "r+") as ds:
+        if int(getattr(ds, "v532_snow_init", 0)) == 1:
+            return {
+                "already_upgraded": True,
+                "healed_tsoil0_cells": 0,
+                "healed_tsnow0_cells": 0,
+                "healed_tsnow1_cells": 0,
+            }
+
+        if "land_mask" in ds.variables and "snow_swe" in ds.variables:
+            land = np.asarray(ds.variables["land_mask"][:], dtype=np.float32) >= np.float32(0.5)
+            snow = np.asarray(ds.variables["snow_swe"][:], dtype=np.float32)
+            has_snow = land & (snow > np.float32(1.0))
+            f_sn = np.clip(snow / np.float32(25.0), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+
+            t2m = (
+                np.asarray(ds.variables["t2m"][:], dtype=np.float32)
+                if "t2m" in ds.variables
+                else None
+            )
+            t_skin = (
+                np.asarray(ds.variables["t_skin"][:], dtype=np.float32)
+                if "t_skin" in ds.variables
+                else None
+            )
+
+            # 1) Symmetric t_snow0 consistency guard
+            tsn0 = None
+            if "t_snow0" in ds.variables:
+                tsn0 = np.asarray(ds.variables["t_snow0"][:], dtype=np.float32).copy()
+                if t2m is not None:
+                    valid_tsn0 = has_snow & np.isfinite(tsn0) & (tsn0 > np.float32(150.0)) & (tsn0 < np.float32(320.0))
+                    t_sn_ref = np.minimum(np.float32(273.15), t2m)
+                    cold_tsn0 = valid_tsn0 & (tsn0 < (t_sn_ref - np.float32(1.5)))
+                    n_tsn0 = int(np.sum(cold_tsn0))
+                    if n_tsn0 > 0:
+                        tsn0 = np.where(
+                            cold_tsn0,
+                            np.minimum(np.float32(273.15), np.float32(0.5) * (tsn0 + t_sn_ref)),
+                            tsn0,
+                        ).astype(np.float32)
+                        ds.variables["t_snow0"][:] = tsn0
+
+            # 2) Order-safe heal of crushed sub-snow t_soil[0] (preserving permafrost & water)
+            t_soil0 = None
+            if "t_soil" in ds.variables:
+                t_soil = np.asarray(ds.variables["t_soil"][:], dtype=np.float32).copy()
+                if t_soil.ndim == 3 and t_soil.shape[0] >= 4:
+                    single_lvl = (
+                        (np.abs(t_soil[1] - t_soil[2]) < np.float32(1.0e-3))
+                        & (np.abs(t_soil[2] - t_soil[3]) < np.float32(1.0e-3))
+                    )
+                    ts1_eff = np.where(
+                        single_lvl & (t_soil[1] < np.float32(274.65)),
+                        np.float32(0.65) * t_soil[1] + np.float32(0.35) * np.float32(274.65),
+                        t_soil[1],
+                    ).astype(np.float32)
+                    t_sub_ref = np.minimum(np.float32(273.15), ts1_eff)
+                    crushed = has_snow & (t_soil[0] < (t_sub_ref - np.float32(1.0)))
+                    n_tsoil0 = int(np.sum(crushed))
+                    if n_tsoil0 > 0:
+                        t_soil[0] = np.where(
+                            crushed,
+                            (np.float32(1.0) - f_sn) * t_soil[0] + f_sn * t_sub_ref,
+                            t_soil[0],
+                        ).astype(np.float32)
+                    warm_sub = has_snow & (t_soil[0] > np.float32(273.15))
+                    if np.any(warm_sub):
+                        t_soil[0] = np.where(
+                            warm_sub,
+                            (np.float32(1.0) - f_sn) * t_soil[0] + f_sn * np.float32(273.15),
+                            t_soil[0],
+                        ).astype(np.float32)
+                    if n_tsoil0 > 0 or np.any(warm_sub):
+                        ds.variables["t_soil"][:] = t_soil
+                    t_soil0 = t_soil[0]
+
+            # 3) Heal double-chilled t_snow1 after t_soil[0] recovery
+            if "t_snow1" in ds.variables and t_soil0 is not None:
+                tsn1 = np.asarray(ds.variables["t_snow1"][:], dtype=np.float32).copy()
+                valid_tsn1 = has_snow & np.isfinite(tsn1) & (tsn1 > np.float32(150.0)) & (tsn1 < np.float32(320.0))
+                if tsn0 is not None:
+                    valid_top = np.isfinite(tsn0) & (tsn0 > np.float32(150.0)) & (tsn0 < np.float32(320.0))
+                    fallback_top = np.minimum(np.float32(273.15), t_skin) if t_skin is not None else np.minimum(np.float32(273.15), t_soil0)
+                    t_top_ref = np.where(valid_top, np.minimum(np.float32(273.15), tsn0), fallback_top)
+                elif t_skin is not None:
+                    t_top_ref = np.minimum(np.float32(273.15), t_skin)
+                else:
+                    t_top_ref = np.minimum(np.float32(273.15), t_soil0)
+                tsn1_floor = np.minimum(
+                    np.float32(273.15),
+                    np.float32(0.5) * (t_top_ref + np.minimum(np.float32(273.15), t_soil0)),
+                ).astype(np.float32)
+                chilled_tsn1 = valid_tsn1 & (tsn1 < (tsn1_floor - np.float32(1.0e-3)))
+                n_tsn1 = int(np.sum(chilled_tsn1))
+                if n_tsn1 > 0:
+                    tsn1 = np.where(chilled_tsn1, tsn1_floor, tsn1).astype(np.float32)
+                    ds.variables["t_snow1"][:] = tsn1
+
+        ds.v532_snow_init = np.int32(1)
+
+    return {
+        "already_upgraded": False,
+        "healed_tsoil0_cells": n_tsoil0,
+        "healed_tsnow0_cells": n_tsn0,
+        "healed_tsnow1_cells": n_tsn1,
+    }
+
+
 def ensure_v53_init_upgraded(
     repo_root: Path,
     init_nc: Path,
@@ -63,11 +199,12 @@ def ensure_v53_init_upgraded(
     cache_dir: Path,
     enable_surface_analysis: bool,
 ) -> None:
-    """Upgrade a reused older echo_init.nc (e.g. from Drive archive) with v5 static geo + W5.3 surface analysis."""
+    """Upgrade a reused older echo_init.nc (e.g. from Drive archive) with v5 static geo, W5.3 surface analysis, and v5.3.2 sub-snow heal."""
     import h5py
 
     with h5py.File(init_nc, "r", locking=False) as f:
         existing = set(f.keys())
+        has_v532_snow = int(f.attrs.get("v532_snow_init", 0)) == 1
 
     # 1) Stamp v5 static geo (gvf, forest_frac, urban_frac, lake_depth, soil_type) if missing
     needed_v5 = {"gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type"}
@@ -79,7 +216,21 @@ def ensure_v53_init_upgraded(
             check=False,
         )
 
-    # 2) Apply W5.3 IMS/SNODAS/SMAP/GLSEA surface analysis onto reused init if not yet stamped
+    # 2) Heal crushed sub-snow t_soil[0]/t_snow0/t_snow1 BEFORE W5.3 stamping (or on already-stamped v5.3/v5.3.1 files)
+    if not has_v532_snow:
+        try:
+            heal_info = heal_v532_snow_init(init_nc)
+            print(
+                f"[v53-prep] v5.3.2 sub-snow init heal on {init_nc.name}: "
+                f"t_soil[0]={heal_info['healed_tsoil0_cells']:,}, "
+                f"t_snow0={heal_info['healed_tsnow0_cells']:,}, "
+                f"t_snow1={heal_info['healed_tsnow1_cells']:,} cells (v532_snow_init=1)",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[v53-prep] Note: v5.3.2 sub-snow heal skipped ({exc})", flush=True)
+
+    # 3) Apply W5.3 IMS/SNODAS/SMAP/GLSEA surface analysis onto reused init if not yet stamped
     if enable_surface_analysis and "snow_cover" not in existing:
         try:
             import netCDF4 as nc4
@@ -125,6 +276,7 @@ def ensure_v53_init_upgraded(
                         if opt2d not in ds.variables:
                             ds.createVariable(opt2d, "f4", ("y", "x"), zlib=True, complevel=1)
                         ds.variables[opt2d][:] = np.asarray(fields[opt2d], dtype=np.float32)
+                ds.v532_snow_init = np.int32(1)
             print(f"[v53-prep] W5.3 surface analysis stamped cleanly onto {init_nc.name}! ({summary})", flush=True)
         except Exception as exc:
             print(f"[v53-prep] Note: W5.3 upgrade on reused init skipped ({exc})", flush=True)

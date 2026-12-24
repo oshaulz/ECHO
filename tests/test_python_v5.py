@@ -1748,6 +1748,137 @@ class TestPythonV5Pipeline(unittest.TestCase):
             for flag in expected_flags:
                 self.assertIn(flag, proc.stdout, f"Missing CLI flag {flag} in {script.name}")
 
+    # ========================================================================
+    # 13. ECHO v5.3.2 Regressions: P0-5a (echo_prep sub-snow t_soil[0]),
+    #     P0-5b (fetch_surface_analysis symmetric t_sn0), and P1-3 cached
+    #     echo_init.nc v532_snow_init heal in colab_v53_prep_boost.py
+    # ========================================================================
+    def test_v532_p05a_echo_prep_subsnow_tsoil_cap_only(self) -> None:
+        ny, nx = 2, 4
+        water = np.zeros((ny, nx), dtype=bool)
+        water[:, 3] = True
+        # Col 0: deep snow over thawed sub-snow soil (273.0 K) with cold skin (261.0 K) -> t_soil[0] MUST stay 273.0 K!
+        # Col 1: deep snow over warm soil (278.0 K) -> t_soil[0] capped down to 273.15 K
+        # Col 2: snow-free land (swe=0) with warm soil (278.0 K) & skin (276.0 K) -> strictly untouched
+        # Col 3: water pixel -> untouched bit-for-bit
+        t_soil = np.full((4, ny, nx), 273.0, dtype=np.float32)
+        t_soil[0, :, 0] = 273.0
+        t_soil[0, :, 1] = 278.0
+        t_soil[0, :, 2] = 278.0
+        t_soil[0, :, 3] = 282.0
+        t_skin_init = np.array([[261.0, 275.0, 276.0, 282.0]] * ny, dtype=np.float32)
+        t2m_init = np.array([[267.0, 274.0, 277.0, 282.0]] * ny, dtype=np.float32)
+        sst_use = np.full((ny, nx), 282.0, dtype=np.float32)
+        fields = {
+            "snow_swe": np.array([[50.0, 50.0, 0.0, 0.0]] * ny, dtype=np.float32),
+            "t_soil": t_soil.copy(),
+            "t_skin": t_skin_init.copy(),
+        }
+        echo_prep.condition_snow_skin_and_topsoil(fields, water, t_skin_init, t2m_init, sst_use)
+
+        # Col 0: sub-snow t_soil[0] preserved (never crushed down to 261 K!), t_skin guarded halfway (261+267)/2 = 264 K
+        self.assertTrue(np.allclose(fields["t_soil"][0, :, 0], 273.0, atol=1e-4))
+        self.assertTrue(np.allclose(fields["t_skin"][:, 0], 264.0, atol=1e-4))
+        # Col 1: warm sub-snow t_soil[0] capped at 273.15 K & t_skin capped at 273.15 K
+        self.assertTrue(np.allclose(fields["t_soil"][0, :, 1], 273.15, atol=1e-4))
+        self.assertTrue(np.allclose(fields["t_skin"][:, 1], 273.15, atol=1e-4))
+        # Col 2 & 3: snow-free land and water untouched
+        self.assertTrue(np.allclose(fields["t_soil"][0, :, 2], 278.0, atol=1e-4))
+        self.assertTrue(np.allclose(fields["t_skin"][:, 2], 276.0, atol=1e-4))
+        self.assertTrue(np.allclose(fields["t_soil"][0, :, 3], 282.0, atol=1e-4))
+        self.assertTrue(np.allclose(fields["t_skin"][:, 3], 282.0, atol=1e-4))
+
+    def test_v532_p05b_fetch_surface_analysis_symmetric_tsn0_guard(self) -> None:
+        ny, nx = 2, 3
+        lat_2d = np.broadcast_to(np.linspace(43.0, 44.0, ny, dtype=np.float32)[:, None], (ny, nx)).copy()
+        lon_2d = np.broadcast_to(np.linspace(-112.0, -110.0, nx, dtype=np.float32)[None, :], (ny, nx)).copy()
+        land_mask = np.ones((ny, nx), dtype=np.float32)
+
+        # Col 0: anomalously cold driver t_skin (260 K) vs t2m (270 K) -> halfway blend to 265 K
+        # Col 1: milder t_skin (271 K) vs colder t2m (267 K) -> stays 271 K (no one-sided min(t_skin, t2m) cold bias!)
+        # Col 2: above-freezing t_skin (276 K) & t2m (275 K) over snow -> capped at 273.15 K
+        fields = {
+            "land_mask": land_mask.copy(),
+            "snow_swe": np.full((ny, nx), 60.0, dtype=np.float32),
+            "t_skin": np.array([[260.0, 271.0, 276.0]] * ny, dtype=np.float32),
+            "t2m": np.array([[270.0, 267.0, 275.0]] * ny, dtype=np.float32),
+            "t_soil": np.full((4, ny, nx), 273.0, dtype=np.float32),
+        }
+        fetch_surface_analysis.stamp_ims_snodas_snow(fields, lat_2d, lon_2d, land_mask)
+        self.assertTrue(np.allclose(fields["t_snow0"][:, 0], 265.0, atol=1e-3))
+        self.assertTrue(np.allclose(fields["t_snow0"][:, 1], 271.0, atol=1e-3))
+        self.assertTrue(np.allclose(fields["t_snow0"][:, 2], 273.15, atol=1e-3))
+        # t_snow1 midpoint between t_snow0 and min(273.15, t_soil[0]=273.0)
+        self.assertTrue(np.allclose(fields["t_snow1"][:, 0], 0.5 * (265.0 + 273.0), atol=1e-3))
+        self.assertTrue(np.allclose(fields["t_snow1"][:, 1], 0.5 * (271.0 + 273.0), atol=1e-3))
+
+    def test_v532_colab_prep_boost_cached_init_snow_heal(self) -> None:
+        scripts_dir = REPO_ROOT / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import colab_v53_prep_boost
+
+        ny, nx = 2, 4
+        with tempfile.TemporaryDirectory() as td:
+            init_nc = Path(td) / "cached_echo_init.nc"
+            with _FakeNCDataset(str(init_nc), "w") as ds:
+                ds.createDimension("y", ny)
+                ds.createDimension("x", nx)
+                ds.createDimension("soil", 4)
+                lm = np.ones((ny, nx), dtype=np.float32)
+                lm[:, 3] = 0.0  # water
+                swe = np.array([[50.0, 50.0, 50.0, 0.0]] * ny, dtype=np.float32)
+                t2m = np.array([[270.0, 258.0, 270.0, 280.0]] * ny, dtype=np.float32)
+                tskin = np.array([[268.0, 258.0, 270.0, 280.0]] * ny, dtype=np.float32)
+                tsn0 = np.array([[260.0, 258.0, 270.0, 0.0]] * ny, dtype=np.float32)
+                tsn1 = np.array([[261.0, 258.0, 272.0, 0.0]] * ny, dtype=np.float32)
+                tsoil = np.full((4, ny, nx), 272.0, dtype=np.float32)
+                # Col 0: single-level GDPS soil (1..3=272.0 -> ts1_eff=272.9275) with crushed t_soil[0]=262.0
+                tsoil[0, :, 0] = 262.0
+                # Col 1: genuine multi-level permafrost [258.0, 258.5, 259.5, 261.0] -> preserved!
+                tsoil[0, :, 1] = 258.0
+                tsoil[1, :, 1] = 258.5
+                tsoil[2, :, 1] = 259.5
+                tsoil[3, :, 1] = 261.0
+                # Col 2: warm sub-snow soil 277.0 -> capped to 273.15
+                tsoil[0, :, 2] = 277.0
+                # Col 3: water sentinel -> untouched!
+                tsoil[:, :, 3] = 280.0
+
+                ds.createVariable("land_mask", "f4", ("y", "x"))[:] = lm
+                ds.createVariable("snow_swe", "f4", ("y", "x"))[:] = swe
+                ds.createVariable("t2m", "f4", ("y", "x"))[:] = t2m
+                ds.createVariable("t_skin", "f4", ("y", "x"))[:] = tskin
+                ds.createVariable("t_snow0", "f4", ("y", "x"))[:] = tsn0
+                ds.createVariable("t_snow1", "f4", ("y", "x"))[:] = tsn1
+                ds.createVariable("t_soil", "f4", ("soil", "y", "x"))[:] = tsoil
+
+            res1 = colab_v53_prep_boost.heal_v532_snow_init(init_nc, dataset_cls=_FakeNCDataset)
+            self.assertFalse(res1["already_upgraded"])
+            self.assertEqual(res1["healed_tsoil0_cells"], ny)
+            self.assertEqual(res1["healed_tsnow0_cells"], ny)
+            self.assertEqual(res1["healed_tsnow1_cells"], ny)
+
+            exp_ts1_eff = 0.65 * 272.0 + 0.35 * 274.65
+            exp_tsn0 = 0.5 * (260.0 + 270.0)
+            exp_tsn1 = 0.5 * (exp_tsn0 + exp_ts1_eff)
+            with _FakeNCDataset(str(init_nc), "r") as ds:
+                self.assertEqual(int(getattr(ds, "v532_snow_init", 0)), 1)
+                ts_out = ds.variables["t_soil"][:]
+                sn0_out = ds.variables["t_snow0"][:]
+                sn1_out = ds.variables["t_snow1"][:]
+                self.assertTrue(np.allclose(ts_out[0, :, 0], exp_ts1_eff, atol=1e-3))
+                self.assertTrue(np.allclose(sn0_out[:, 0], exp_tsn0, atol=1e-3))
+                self.assertTrue(np.allclose(sn1_out[:, 0], exp_tsn1, atol=1e-3))
+                self.assertTrue(np.allclose(ts_out[0, :, 1], 258.0, atol=1e-4))
+                self.assertTrue(np.allclose(ts_out[0, :, 2], 273.15, atol=1e-3))
+                self.assertTrue(np.allclose(ts_out[:, :, 3], 280.0, atol=1e-4))
+
+            # Second call is a fast O(1) no-op because v532_snow_init == 1
+            res2 = colab_v53_prep_boost.heal_v532_snow_init(init_nc, dataset_cls=_FakeNCDataset)
+            self.assertTrue(res2["already_upgraded"])
+            self.assertEqual(res2["healed_tsoil0_cells"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
