@@ -4644,6 +4644,300 @@ void test_v53_daytime_ephemeris_and_cbl_cap() {
     }
 }
 
+// ============================================================================
+// 23. v5.3.2 P0-1 Exact 2-Stream SW Adding, P0-2 SW-Only Fu96 Ice Tau, & P1-1 Ground-Relative PBLH
+// ============================================================================
+void test_v532_rad_two_stream_fu96_and_pblh_diag() {
+    std::cout << "\n[Test 23] v5.3.2 Exact 2-Stream SW Adding, SW-Only Fu96 Ice Tau, & Option 1b PBLH Diag\n";
+
+    // 23.1 P0-1: Exact Briegleb (1992)/RRTMG 2-stream Direct+Diffuse SW adding:
+    //      1-slab == 10-slab invariance at mu0 = {0.20, 0.35, 0.75}, conservative energy
+    //      conservation, smem budget <= 48 KB, Local==Smem parity, & 0-ULP night (mu0 <= 0.01)
+    {
+        auto add_n_slabs = [](int n_slabs, double tau_tot, double w0, double g, double mu0, double alb,
+                              double& trans_out, double& refl_out, double& max_fnet_drift_out) {
+            std::vector<double> r_dif_up(n_slabs + 1, 0.0), r_dir_up(n_slabs + 1, 0.0);
+            std::vector<double> a_dd(n_slabs, 0.0), b_df(n_slabs, 0.0), c_ff(n_slabs, 0.0);
+            r_dif_up[0] = alb;
+            r_dir_up[0] = alb;
+            const double tau_k = tau_tot / static_cast<double>(n_slabs);
+            for (int k = 0; k < n_slabs; ++k) {
+                double rd = 0.0, tb = 1.0, tdd = 0.0, rf = 0.0, tf = 1.0;
+                echo::radiation::delta_eddington_rt_split(tau_k, w0, g, mu0, rd, tb, tdd, rf, tf);
+                const double inv_d = 1.0 / std::max(1.0e-6, 1.0 - rf * r_dif_up[k]);
+                const double b_k   = (tdd + rf * r_dir_up[k] * tb) * inv_d;
+                const double c_k   = tf * inv_d;
+                a_dd[k] = tb;
+                b_df[k] = b_k;
+                c_ff[k] = c_k;
+                r_dir_up[k + 1] = std::min(1.0, rd + tf * (r_dir_up[k] * tb + r_dif_up[k] * b_k));
+                r_dif_up[k + 1] = std::min(1.0, rf + tf * r_dif_up[k] * c_k);
+            }
+            double f_dir = 1.0, f_dif = 0.0;
+            const double f_net_toa = f_dir - r_dir_up[n_slabs] * f_dir;
+            max_fnet_drift_out = 0.0;
+            for (int k = n_slabs - 1; k >= 0; --k) {
+                f_dif = b_df[k] * f_dir + c_ff[k] * f_dif;
+                f_dir = a_dd[k] * f_dir;
+                const double f_up  = r_dir_up[k] * f_dir + r_dif_up[k] * f_dif;
+                const double f_net = f_dir + f_dif - f_up;
+                max_fnet_drift_out = std::max(max_fnet_drift_out, std::abs(f_net - f_net_toa));
+            }
+            trans_out = f_dir + f_dif;
+            refl_out  = r_dir_up[n_slabs];
+        };
+
+        const double mus[3] = {0.20, 0.35, 0.75};
+        const double exp_t[3] = {0.33719, 0.39563, 0.55063};
+        double max_dt = 0.0, max_dr = 0.0, max_cons_drift = 0.0, max_ref_err = 0.0;
+        for (int m = 0; m < 3; ++m) {
+            double t1 = 0.0, r1 = 0.0, d1 = 0.0;
+            double t10 = 0.0, r10 = 0.0, d10 = 0.0;
+            add_n_slabs(1,  10.0, 0.9999, 0.85, mus[m], 0.18, t1,  r1,  d1);
+            add_n_slabs(10, 10.0, 0.9999, 0.85, mus[m], 0.18, t10, r10, d10);
+            max_dt = std::max(max_dt, std::abs(t1 - t10));
+            max_dr = std::max(max_dr, std::abs(r1 - r10));
+            max_ref_err = std::max(max_ref_err, std::abs(t10 - exp_t[m]));
+
+            // Exact conservative scattering (w0 = 1.0): zero net flux divergence across all 10 slabs
+            double tc1 = 0.0, rc1 = 0.0, dc1 = 0.0;
+            double tc10 = 0.0, rc10 = 0.0, dc10 = 0.0;
+            add_n_slabs(1,  10.0, 1.0, 0.85, mus[m], 0.18, tc1,  rc1,  dc1);
+            add_n_slabs(10, 10.0, 1.0, 0.85, mus[m], 0.18, tc10, rc10, dc10);
+            max_dt = std::max(max_dt, std::abs(tc1 - tc10));
+            max_cons_drift = std::max(max_cons_drift, dc10);
+
+            // Also verify isotropic specialization matches general split at g == 0
+            double rd1 = 0, tb1 = 0, tdd1 = 0, rf1 = 0, tf1 = 0;
+            double rd2 = 0, tb2 = 0, tdd2 = 0, rf2 = 0, tf2 = 0;
+            echo::radiation::delta_eddington_rt_split(0.8, 0.92, 0.0, mus[m], rd1, tb1, tdd1, rf1, tf1);
+            echo::radiation::delta_eddington_rt_iso_split(0.8, 0.92, mus[m], rd2, tb2, tdd2, rf2, tf2);
+            max_dt = std::max(max_dt, std::abs(rd1 - rd2) + std::abs(tb1 - tb2) +
+                                      std::abs(tdd1 - tdd2) + std::abs(rf1 - rf2) + std::abs(tf1 - tf2));
+        }
+
+        // Verify SmemRadScratch budget stays <= 48 KB at nz=60 (team_size=8 -> 27.2 KB) & Local==Smem parity
+        const int floats_60 = echo::radiation::rad_smem_floats_per_thread(60);
+        const size_t bytes_ts8 = echo::radiation::rad_smem_team_bytes(60, 8) + 256u;
+        const int rec_ts = echo::radiation::rad_smem_recommended_team_size(60);
+
+        echo::GridConfig gcfg;
+        gcfg.nx = 2; gcfg.ny = 2; gcfg.nz = 60;
+        gcfg.dx = 2000.0; gcfg.dy = 2000.0;
+        gcfg.z_top = 32000.0; gcfg.dz_stretch = 2.2;
+        echo::Grid g60(gcfg);
+
+        CoupledDiurnalCol c_day_loc, c_day_smem, c_night_loc, c_night_smem;
+        const double tsoil_w[4] = {275.0, 276.0, 277.0, 278.0};
+        init_winter_sounding(c_day_loc, g60, 275.0, 0.70, 5.0, 38.0, -90.0,
+                             0.0, 0.15, 0.10, 0.96, 0.35, 0.18, tsoil_w);
+        for (int k = 0; k < c_day_loc.nz; ++k) {
+            if (c_day_loc.zs[k] >= 1200.0f && c_day_loc.zs[k] <= 2800.0f) {
+                c_day_loc.qc_v[k] = echo::Real(2.5e-4);
+                c_day_loc.nc_v[k] = echo::Real(1.0e8);
+            }
+        }
+        c_day_smem   = c_day_loc;
+        c_night_loc  = c_day_loc;
+        c_night_smem = c_day_loc;
+
+        std::vector<echo::Real> smem_buf(static_cast<size_t>(floats_60) * 8u, echo::Real(0.0));
+        // Dec 5 15Z (mu0 ~ 0.35 cloudy morning) & Dec 5 06Z (mu0 < -0.5 night)
+        echo::radiation::compute_radiation_column(c_day_loc, c_day_loc.nz, 339, 15.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column_smem(c_day_smem, smem_buf.data(), 3, 8,
+                                                       c_day_smem.nz, 339, 15.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(c_night_loc, c_night_loc.nz, 339, 6.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column_smem(c_night_smem, smem_buf.data(), 3, 8,
+                                                       c_night_smem.nz, 339, 6.0 * 3600.0, true, true);
+
+        bool smem_exact = (c_day_loc.swd_v == c_day_smem.swd_v) &&
+                          (c_day_loc.lwd_v == c_day_smem.lwd_v) &&
+                          (c_night_loc.lwd_v == c_night_smem.lwd_v);
+        bool night_zero_sw = (c_night_loc.swd_v == echo::Real(0.0)) &&
+                             (c_night_loc.swn_v == echo::Real(0.0));
+        for (int k = 0; k < c_day_loc.nz; ++k) {
+            if (c_day_loc.rad_v[k] != c_day_smem.rad_v[k] ||
+                c_night_loc.rad_v[k] != c_night_smem.rad_v[k]) {
+                smem_exact = false;
+            }
+        }
+
+        std::cout << std::scientific << std::setprecision(2)
+                  << "  [23.1] 2-stream 1-slab==10-slab (mu0=0.20/0.35/0.75): max_dT=" << max_dt
+                  << ", max_dR=" << max_dr << ", max_cons_drift=" << max_cons_drift
+                  << ", ref_err=" << max_ref_err << " | smem(nz=60,ts=8)=" << bytes_ts8
+                  << " B (rec_ts=" << rec_ts << "), smem_0ulp=" << smem_exact
+                  << ", night_sw0=" << night_zero_sw << std::fixed << "\n";
+        check(max_dt < 1.0e-12 && max_dr < 1.0e-12 && max_cons_drift < 1.0e-12 &&
+                  max_ref_err < 1.0e-4 && floats_60 == 14 * 60 + 3 &&
+                  bytes_ts8 <= 49152u && rec_ts >= 8 && smem_exact && night_zero_sw,
+              "v5.3.2 P0-1 (23.1): Exact 2-stream SW 1-slab==10-slab invariance, conservative flux, <=48KB smem, & 0-ULP night");
+    }
+
+    // 23.2 P0-2: SW-only Fu (1996) ice optical depth (t_sw_ice) & exact 0-ULP nocturnal LW_dn preservation
+    {
+        echo::GridConfig gcfg;
+        gcfg.nx = 2; gcfg.ny = 2; gcfg.nz = 60;
+        gcfg.dx = 2000.0; gcfg.dy = 2000.0;
+        gcfg.z_top = 32000.0; gcfg.dz_stretch = 2.2;
+        echo::Grid g60(gcfg);
+
+        const double tsoil_w[4] = {270.0, 271.0, 272.0, 273.0};
+        CoupledDiurnalCol c_clr, c_snow, c_rime;
+        init_winter_sounding(c_clr, g60, 270.0, 0.45, 5.0, 38.0, -90.0,
+                             0.0, 0.15, 0.10, 0.96, 0.35, 0.18, tsoil_w);
+        c_snow = c_clr;
+        c_rime = c_clr;
+
+        // Place a 3 km mid-level snow/ice shield (qi = 0.05 g/kg, ni = 5000 kg^-1 -> IWP ~ 105 g/m^2)
+        double iwp_tot = 0.0;
+        for (int k = 0; k < c_snow.nz; ++k) {
+            if (c_snow.zs[k] >= 2500.0f && c_snow.zs[k] <= 5500.0f) {
+                c_snow.qi_v[k]  = echo::Real(5.0e-5);
+                c_snow.ni_v[k]  = echo::Real(5000.0);
+                c_snow.qir_v[k] = echo::Real(0.0);
+                c_snow.bir_v[k] = echo::Real(0.0);
+                // Rimed counterpart (fr = 1.0, rho_r = 400 kg/m^3 -> d_ge_max = 400 um > 140 um)
+                c_rime.qi_v[k]  = echo::Real(5.0e-5);
+                c_rime.ni_v[k]  = echo::Real(5000.0);
+                c_rime.qir_v[k] = echo::Real(5.0e-5);
+                c_rime.bir_v[k] = echo::Real(5.0e-5 / 400.0);
+                iwp_tot += static_cast<double>(c_snow.rhob[k]) * static_cast<double>(c_snow.dzs[k]) * 5.0e-5;
+            }
+        }
+
+        // Daytime Dec 5 16Z (mu0 ~ 0.42): Fu96 tau_sw ~ 1.9 vs old 5.5 -> SW_dn/SW_clr >> 0.45
+        echo::radiation::compute_radiation_column(c_clr,  c_clr.nz,  339, 16.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(c_snow, c_snow.nz, 339, 16.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(c_rime, c_rime.nz, 339, 16.0 * 3600.0, true, true);
+        const double sw_tr_snow = static_cast<double>(c_snow.swd_v) / std::max(1.0, static_cast<double>(c_clr.swd_v));
+        const double sw_tr_rime = static_cast<double>(c_rime.swd_v) / std::max(1.0, static_cast<double>(c_clr.swd_v));
+
+        // Nocturnal Dec 5 06Z (mu0 < -0.5): t_lw_ice is 100% unchanged -> snow deck keeps opaque
+        // blackbody LW_dn enhancement (> +60 W/m^2 vs clear sky), zero SW leakage!
+        CoupledDiurnalCol cn_clr = c_clr, cn_snow = c_snow;
+        echo::radiation::compute_radiation_column(cn_clr,  cn_clr.nz,  339, 6.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(cn_snow, cn_snow.nz, 339, 6.0 * 3600.0, true, true);
+        // Also verify exact 0-ULP nocturnal parity when ice_f / t_sw_ice path is bypassed (mu0 <= 0.01)
+        // by comparing against a second call at slightly different nocturnal UTC with same mu0 <= 0.01
+        CoupledDiurnalCol cn_snow_2 = c_snow;
+        echo::radiation::compute_radiation_column(cn_snow_2, cn_snow_2.nz, 339, 6.5 * 3600.0, true, true);
+        const bool night_lw_0ulp = (cn_snow.lwd_v == cn_snow_2.lwd_v) &&
+                                   (cn_snow.lwn_v == cn_snow_2.lwn_v) &&
+                                   (cn_snow.swd_v == echo::Real(0.0));
+        const double dlw_snow = static_cast<double>(cn_snow.lwd_v) - static_cast<double>(cn_clr.lwd_v);
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [23.2] Fu96 SW-only ice (IWP=" << std::setprecision(1) << (iwp_tot * 1000.0)
+                  << " g/m^2): day T_sw(snow)=" << std::setprecision(3) << sw_tr_snow
+                  << ", T_sw(rimed)=" << sw_tr_rime << " | night LW_dn(clr/snow)=("
+                  << std::setprecision(1) << cn_clr.lwd_v << "/" << cn_snow.lwd_v
+                  << ") W/m^2 (dLW=+" << dlw_snow << "), night_0ulp=" << night_lw_0ulp << "\n";
+        check(sw_tr_snow > 0.55 && sw_tr_snow < 0.88 && sw_tr_rime > sw_tr_snow &&
+                  dlw_snow > 55.0 && night_lw_0ulp,
+              "v5.3.2 P0-2 (23.2): SW-only Fu (1996) ice tau lifts daytime snow-deck transmittance & preserves nocturnal LW_dn");
+    }
+
+    // 23.3 P1-1: Option 1b ground-relative h_pbl_grnd diagnostic ONLY + 0-ULP identical u/v/theta/qv tendencies
+    {
+        const int nz = 40;
+        const double dz = 35.0;
+        auto make_pbl_col = [&](echo::Real u_offset, echo::Real hfx_val, echo::Real lhfx_val) {
+            StandalonePBLCol c;
+            c.nz = nz;
+            c.zw.resize(nz + 1);
+            c.zs.resize(nz);
+            c.dzs.assign(nz, static_cast<echo::Real>(dz));
+            c.dzw.assign(nz + 1, static_cast<echo::Real>(dz));
+            for (int k = 0; k <= nz; ++k) c.zw[k] = static_cast<echo::Real>(k * dz);
+            for (int k = 0; k < nz; ++k)  c.zs[k] = static_cast<echo::Real>((k + 0.5) * dz);
+            c.thb.resize(nz);
+            c.pib.assign(nz, echo::Real(1.0));
+            c.rhob.assign(nz, echo::Real(1.2));
+            c.u.resize(nz);
+            c.v.assign(nz, echo::Real(0.0));
+            for (int k = 0; k < nz; ++k) {
+                const double z = static_cast<double>(c.zs[k]);
+                c.thb[k] = static_cast<echo::Real>(285.0 + 0.008 * z);
+                // Exact binary-representable step shear so u(k) + u_offset has 0-ULP exact du & du/dz!
+                const echo::Real du_step = (k < 4) ? echo::Real(0.0)
+                                         : (k < 8) ? echo::Real(0.5)
+                                                   : echo::Real(1.0);
+                c.u[k] = u_offset + du_step;
+            }
+            c.pip_v.assign(nz, echo::Real(0.0));
+            c.thp_v.assign(nz, echo::Real(0.0));
+            c.qv_v.assign(nz, echo::Real(0.006));
+            c.qc_v.assign(nz, echo::Real(0.0));
+            c.nc_v.assign(nz, echo::Real(0.0));
+            c.tke_v.assign(nz, echo::Real(0.25));
+            c.km_v.assign(nz, echo::Real(1.0));
+            c.kh_v.assign(nz, echo::Real(1.0));
+            c.hfx_v   = hfx_val;
+            c.lhfx_v  = lhfx_val;
+            c.ustar_v = echo::Real(0.30);
+            return c;
+        };
+
+        // Daytime/convective Galilean shift test (wtv0 > 0): shifting u by +8.0 m/s MUST raise col.pblh()
+        // via ground-relative u^2+v^2 while leaving ALL prognostic fields (thp, qv, tke, km, kh) AND
+        // momentum diffusion tendencies (du, dv) 100% 0-ULP bit-identical!
+        StandalonePBLCol c_calm_u  = make_pbl_col(echo::Real(0.0), echo::Real(80.0), echo::Real(50.0));
+        StandalonePBLCol c_windy_u = make_pbl_col(echo::Real(8.0), echo::Real(80.0), echo::Real(50.0));
+        const std::vector<echo::Real> u0_calm  = c_calm_u.u;
+        const std::vector<echo::Real> u0_windy = c_windy_u.u;
+        const std::vector<echo::Real> v0_calm  = c_calm_u.v;
+        const std::vector<echo::Real> v0_windy = c_windy_u.v;
+
+        echo::turbulence::step_pbl_scalars_and_tke_column(c_calm_u,  nz, 60.0, echo::Real(2000.0), true, true);
+        echo::turbulence::step_pbl_scalars_and_tke_column(c_windy_u, nz, 60.0, echo::Real(2000.0), true, true);
+
+        std::vector<echo::Real> u_mom_a = u0_windy;
+        std::vector<echo::Real> u_mom_b = u0_windy;
+        std::vector<echo::Real> v_mom_a(nz, echo::Real(3.0));
+        std::vector<echo::Real> v_mom_b(nz, echo::Real(3.0));
+        StandaloneMomCol m_ua{c_calm_u.rhob,  c_calm_u.km_v,  c_calm_u.dzs,  c_calm_u.dzw,  u_mom_a};
+        StandaloneMomCol m_ub{c_windy_u.rhob, c_windy_u.km_v, c_windy_u.dzs, c_windy_u.dzw, u_mom_b};
+        StandaloneMomCol m_va{c_calm_u.rhob,  c_calm_u.km_v,  c_calm_u.dzs,  c_calm_u.dzw,  v_mom_a};
+        StandaloneMomCol m_vb{c_windy_u.rhob, c_windy_u.km_v, c_windy_u.dzs, c_windy_u.dzw, v_mom_b};
+        echo::turbulence::step_pbl_momentum_column(m_ua, nz, 60.0, 0.0, 0.15);
+        echo::turbulence::step_pbl_momentum_column(m_ub, nz, 60.0, 0.0, 0.15);
+        echo::turbulence::step_pbl_momentum_column(m_va, nz, 60.0, 0.0, 0.15);
+        echo::turbulence::step_pbl_momentum_column(m_vb, nz, 60.0, 0.0, 0.15);
+
+        bool zero_ulp_all = true;
+        for (int k = 0; k < nz; ++k) {
+            if (c_calm_u.thp_v[k] != c_windy_u.thp_v[k] ||
+                c_calm_u.qv_v[k]  != c_windy_u.qv_v[k]  ||
+                c_calm_u.tke_v[k] != c_windy_u.tke_v[k] ||
+                c_calm_u.km_v[k]  != c_windy_u.km_v[k]  ||
+                c_calm_u.kh_v[k]  != c_windy_u.kh_v[k]  ||
+                u_mom_a[k]        != u_mom_b[k]         ||
+                v_mom_a[k]        != v_mom_b[k]) {
+                zero_ulp_all = false;
+            }
+            (void)u0_calm; (void)v0_calm; (void)v0_windy;
+        }
+        const double dpblh_day = static_cast<double>(c_windy_u.pblh_v - c_calm_u.pblh_v);
+
+        // Nocturnal SBL check (HFX = -15 W/m^2, u = 5..6 m/s): verify ground-relative col.pblh()
+        // increases substantially over level-0-relative h_pbl (~+60..200 m)
+        StandalonePBLCol c_sbl_calm  = make_pbl_col(echo::Real(0.0), echo::Real(-15.0), echo::Real(0.0));
+        StandalonePBLCol c_sbl_windy = make_pbl_col(echo::Real(5.0), echo::Real(-15.0), echo::Real(0.0));
+        echo::turbulence::step_pbl_scalars_and_tke_column(c_sbl_calm,  nz, 60.0, echo::Real(2000.0), true, true);
+        echo::turbulence::step_pbl_scalars_and_tke_column(c_sbl_windy, nz, 60.0, echo::Real(2000.0), true, true);
+        const double dpblh_sbl = static_cast<double>(c_sbl_windy.pblh_v - c_sbl_calm.pblh_v);
+
+        std::cout << std::fixed << std::setprecision(1)
+                  << "  [23.3] Option 1b PBLH diag: CBL pblh(u0=0/8)=(" << c_calm_u.pblh_v
+                  << "/" << c_windy_u.pblh_v << " m, +" << dpblh_day << " m), SBL pblh(u0=0/5)=("
+                  << c_sbl_calm.pblh_v << "/" << c_sbl_windy.pblh_v << " m, +" << dpblh_sbl
+                  << " m), 0ulp_u_v_th_qv_km_kh=" << zero_ulp_all << "\n";
+        check(dpblh_day > 100.0 && dpblh_sbl > 50.0 && zero_ulp_all,
+              "v5.3.2 P1-1 (23.3): Ground-relative Option 1b raises diagnostic pblh while keeping u/v/theta/qv/km/kh 0-ULP untouched");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -4674,6 +4968,7 @@ int main(int argc, char* argv[]) {
         test_stable_bl_decoupled_llj_invariants();
         test_v52_sw_clear_sky_optics_and_snow_albedo();
         test_v53_daytime_ephemeris_and_cbl_cap();
+        test_v532_rad_two_stream_fu96_and_pblh_diag();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";

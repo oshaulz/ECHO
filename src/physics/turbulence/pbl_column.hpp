@@ -317,11 +317,13 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
     Real wq0  = has_moist ? (sfc_lhfx / (rho0 * l_sfc_eff)) : Real(0.0);
     Real wtv0 = wt0 + rv_m1 * Kokkos::max(Real(140.0), th0) * wq0;
 
-    // Diagnose PBL height h_PBL via linearly interpolated bulk Richardson number Ri_b = 0.25,
-    // using moist-conserved theta_vl inside shallow boundary-layer clouds (z <= 2.5 km, qc <= 1.2 g/kg)
-    // so stratocumulus / lake-effect decks reach their true cloud-top inversion rather than stopping
-    // prematurely at cloud base (LCL), while keeping deep convective cores above h_pbl cleanly capped!
+    // Diagnose internal PBL height h_pbl (level-0-relative shear; feeds l_inf, kh_cbl, EDMF,
+    // gamma_c/q, sigma_s 100% unchanged) AND ground-relative diagnostic h_pbl_grnd (v5.3.2 P1-1
+    // Option 1b: u(k)^2 + v(k)^2 + 1.0 + w_boost2, feeding col.pblh() diagnostic ONLY so winds,
+    // T2m, and Q2m remain 0-ULP untouched!). Both use linearly interpolated Ri_b = 0.25 with
+    // moist-conserved theta_vl inside shallow boundary-layer clouds (z <= 2.5 km, qc <= 1.2 g/kg).
     Real h_pbl = Real(100.0);
+    Real h_pbl_grnd = Real(100.0);
     Real u_ref = col.u_col(0);
     Real v_ref = col.v_col(0);
     Real thv_exc = (wtv0 > Real(0.0))
@@ -333,6 +335,9 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
                         : Real(0.0);
     Real z_prev = Kokkos::max(Real(5.0), col.z_s(0) - z_sfc);
     Real rib_prev = Real(0.0);
+    Real rib_grnd_prev = Real(0.0);
+    bool found_pbl = false;
+    bool found_pbl_grnd = false;
     for (int k = 1; k < nz; ++k) {
         Real z_agl = col.z_s(k) - z_sfc;
         if (z_agl > Real(5000.0)) break;
@@ -345,22 +350,43 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
             Real thl_kh = th_k - (lv_r / (cp_r * pi_kh)) * qc_kh;
             thv_k = thl_kh * (Real(1.0) + rv_m1 * (qv_k + qc_kh));
         }
-        Real du = col.u_col(k) - u_ref;
-        Real dv = col.v_col(k) - v_ref;
-        Real spd2 = du * du + dv * dv + Real(1.0) + w_boost2;
-        Real rib = (g_r * z_agl / thvl0_s) * (thv_k - thv_parcel) / spd2;
-        if (rib >= Real(0.25)) {
-            Real denom = Kokkos::max(Real(1.0e-6), rib - rib_prev);
-            Real frac  = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.25) - rib_prev) / denom));
-            Real z_int = z_prev + frac * (z_agl - z_prev);
-            h_pbl = Kokkos::max(Real(100.0), z_int);
-            break;
+        const Real uk = col.u_col(k);
+        const Real vk = col.v_col(k);
+        const Real buoy_num = (g_r * z_agl / thvl0_s) * (thv_k - thv_parcel);
+        if (!found_pbl) {
+            Real du = uk - u_ref;
+            Real dv = vk - v_ref;
+            Real spd2 = du * du + dv * dv + Real(1.0) + w_boost2;
+            Real rib = buoy_num / spd2;
+            if (rib >= Real(0.25)) {
+                Real denom = Kokkos::max(Real(1.0e-6), rib - rib_prev);
+                Real frac  = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.25) - rib_prev) / denom));
+                Real z_int = z_prev + frac * (z_agl - z_prev);
+                h_pbl = Kokkos::max(Real(100.0), z_int);
+                found_pbl = true;
+            } else {
+                h_pbl = Kokkos::max(h_pbl, z_agl);
+                rib_prev = rib;
+            }
         }
-        h_pbl = Kokkos::max(h_pbl, z_agl);
+        if (!found_pbl_grnd) {
+            Real spd2_grnd = uk * uk + vk * vk + Real(1.0) + w_boost2;
+            Real rib_grnd = buoy_num / spd2_grnd;
+            if (rib_grnd >= Real(0.25)) {
+                Real denom = Kokkos::max(Real(1.0e-6), rib_grnd - rib_grnd_prev);
+                Real frac  = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.25) - rib_grnd_prev) / denom));
+                Real z_int = z_prev + frac * (z_agl - z_prev);
+                h_pbl_grnd = Kokkos::max(Real(100.0), z_int);
+                found_pbl_grnd = true;
+            } else {
+                h_pbl_grnd = Kokkos::max(h_pbl_grnd, z_agl);
+                rib_grnd_prev = rib_grnd;
+            }
+        }
+        if (found_pbl && found_pbl_grnd) break;
         z_prev = z_agl;
-        rib_prev = rib;
     }
-    col.pblh() = h_pbl;
+    col.pblh() = h_pbl_grnd;
 
     // Convective velocity scale w*, Shin-Hong (2015) scale-awareness weights,
     // and nonlocal counter-gradient / EDMF terms for BOTH theta and qv!
