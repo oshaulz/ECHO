@@ -297,13 +297,13 @@ void test_gps_ro() {
         }
         const double adj_near_err = std::abs(d_alpha_near - rhs_n) / std::max(1.0e-15, std::abs(d_alpha_near));
 
-        // Central FD check right next to node (a_node - 1e-2 m, eps = 5e-5 -> |dh| ~ 9e-5 m << 1e-2 m, avoids 1e-6 erfc roundoff)
+        // Central FD check right next to node (a_node - 1e-2 m, eps = 2e-5 -> optimal O(eps^2) vs erfc roundoff balance)
         const double a_fd = a_node - 1.0e-2;
         double d_alpha_fd = 0.0;
         (void)RO::eval_bending_angle_tlm(
             nz, col_kink.T.data(), col_kink.qv.data(), col_kink.P_pa.data(), col_kink.z_m.data(),
             dT.data(), dqv.data(), dP.data(), a_fd, d_alpha_fd);
-        const double eps_n = 5.0e-5;
+        const double eps_n = 2.0e-5;
         std::vector<double> Tp(nz), Tm(nz), qvp(nz), qvm(nz), Pp(nz), Pm(nz);
         for (int k = 0; k < nz; ++k) {
             Tp[k]  = col_kink.T[k]    + eps_n * dT[k];  Tm[k]  = col_kink.T[k]    - eps_n * dT[k];
