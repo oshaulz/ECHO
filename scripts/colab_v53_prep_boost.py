@@ -204,7 +204,8 @@ def ensure_v53_init_upgraded(
 
     with h5py.File(init_nc, "r", locking=False) as f:
         existing = set(f.keys())
-        has_v532_snow = int(f.attrs.get("v532_snow_init", 0)) == 1
+        _v532_raw = f.attrs.get("v532_snow_init", 0)
+        has_v532_snow = int(_v532_raw.flat[0] if hasattr(_v532_raw, "flat") else _v532_raw) == 1
 
     # 1) Stamp v5 static geo (gvf, forest_frac, urban_frac, lake_depth, soil_type) if missing
     needed_v5 = {"gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type"}
