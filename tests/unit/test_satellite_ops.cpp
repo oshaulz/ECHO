@@ -253,6 +253,81 @@ void test_gps_ro() {
                "GPS-RO exact discrete adjoint dot-product (< 1e-12)",
                "max_rel_err=" + sci_str(max_adj_err));
 
+    // 1C-v533. Regularized Abel near-node (d_reg = 0.25 m) M_ii conditioning, exact adjoint & continuity
+    {
+        // Continuous profile with a sharp scale-height kink at 10 km (H = 7 km -> 6 km, continuous T & P)
+        TestColumn col_kink = col_moist;
+        const double z_kink = 10000.0;
+        const double P_kink = 101325.0 * std::exp(-z_kink / 7000.0);
+        for (int k = 0; k < nz; ++k) {
+            const double z = col_kink.z_m[k];
+            col_kink.T[k]  = 240.0;
+            col_kink.qv[k] = 1.0e-5;
+            col_kink.P_pa[k] = (z < z_kink)
+                                   ? (101325.0 * std::exp(-z / 7000.0))
+                                   : (P_kink * std::exp(-(z - z_kink) / 6000.0));
+        }
+        int k_node = 0;
+        for (int k = 0; k < nz; ++k) {
+            if (col_kink.z_m[k] >= z_kink) { k_node = k; break; }
+        }
+        const double N_node = RO::eval_refractivity(col_kink.T[k_node], col_kink.qv[k_node], col_kink.P_pa[k_node]);
+        const double a_node = RO::eval_impact_param(N_node, col_kink.z_m[k_node]);
+        const double a_near = a_node - 1.0e-6;  // d = 1e-6 m above target (unregularized M_ii > 150,000!)
+
+        double d_alpha_near = 0.0;
+        const double al_near = RO::eval_bending_angle_tlm(
+            nz, col_kink.T.data(), col_kink.qv.data(), col_kink.P_pa.data(), col_kink.z_m.data(),
+            dT.data(), dqv.data(), dP.data(), a_near, d_alpha_near);
+
+        std::vector<double> aT_n(nz, 0.0), aqv_n(nz, 0.0), aP_n(nz, 0.0);
+        (void)RO::eval_bending_angle_adj(
+            nz, col_kink.T.data(), col_kink.qv.data(), col_kink.P_pa.data(), col_kink.z_m.data(),
+            a_near, 1.0, aT_n.data(), aqv_n.data(), aP_n.data());
+
+        double rhs_n = 0.0;
+        double m_ii = 0.0;
+        const double sig_n = 2.0 * RO::sigma_ro(col_kink.z_m[k_node], al_near);
+        for (int k = 0; k < nz; ++k) {
+            rhs_n += aT_n[k] * dT[k] + aqv_n[k] * dqv[k] + aP_n[k] * dP[k];
+            const double gT = aT_n[k] * 1.5;
+            const double gq = aqv_n[k] * 1.0e-4;
+            const double gP = aP_n[k] * (0.001 * col_kink.P_pa[k]);
+            m_ii += (gT * gT + gq * gq + gP * gP) / (sig_n * sig_n);
+        }
+        const double adj_near_err = std::abs(d_alpha_near - rhs_n) / std::max(1.0e-15, std::abs(d_alpha_near));
+
+        // Central FD check right next to node (a_node - 1e-2 m, eps = 1e-6 so perturbation stays on one side of node)
+        const double a_fd = a_node - 1.0e-2;
+        double d_alpha_fd = 0.0;
+        (void)RO::eval_bending_angle_tlm(
+            nz, col_kink.T.data(), col_kink.qv.data(), col_kink.P_pa.data(), col_kink.z_m.data(),
+            dT.data(), dqv.data(), dP.data(), a_fd, d_alpha_fd);
+        const double eps_n = 1.0e-6;
+        std::vector<double> Tp(nz), Tm(nz), qvp(nz), qvm(nz), Pp(nz), Pm(nz);
+        for (int k = 0; k < nz; ++k) {
+            Tp[k]  = col_kink.T[k]    + eps_n * dT[k];  Tm[k]  = col_kink.T[k]    - eps_n * dT[k];
+            qvp[k] = col_kink.qv[k]   + eps_n * dqv[k]; qvm[k] = col_kink.qv[k]   - eps_n * dqv[k];
+            Pp[k]  = col_kink.P_pa[k] + eps_n * dP[k];  Pm[k]  = col_kink.P_pa[k] - eps_n * dP[k];
+        }
+        const double ap_n = RO::eval_bending_angle(nz, Tp.data(), qvp.data(), Pp.data(), col_kink.z_m.data(), a_fd);
+        const double am_n = RO::eval_bending_angle(nz, Tm.data(), qvm.data(), Pm.data(), col_kink.z_m.data(), a_fd);
+        const double fd_n = (ap_n - am_n) / (2.0 * eps_n);
+        const double fd_near_err = std::abs(fd_n - d_alpha_fd) / std::max(1.0e-15, std::abs(d_alpha_fd));
+
+        // Continuity across node (h0 = h_target +/- 1e-3 m)
+        const double al_below = RO::eval_bending_angle(
+            nz, col_kink.T.data(), col_kink.qv.data(), col_kink.P_pa.data(), col_kink.z_m.data(), a_node - 1.0e-3);
+        const double al_above = RO::eval_bending_angle(
+            nz, col_kink.T.data(), col_kink.qv.data(), col_kink.P_pa.data(), col_kink.z_m.data(), a_node + 1.0e-3);
+        const double cont_rel = std::abs(al_above - al_below) / std::max(1.0e-12, al_near);
+
+        check_cond(m_ii < 10.0 && adj_near_err < 1.0e-14 && fd_near_err < 1.0e-7 && cont_rel < 1.0e-5,
+                   "GPS-RO v5.3.3 regularized Abel (d_reg=0.25m) near-node M_ii, exact adjoint & continuity",
+                   "M_ii=" + fix_str(m_ii, 3) + ", adj=" + sci_str(adj_near_err) +
+                   ", fd=" + sci_str(fd_near_err) + ", cont=" + sci_str(cont_rel));
+    }
+
     // 1D. Kokkos GPU-native parallel_for streaming kernel check (0 B stack arrays)
     const int n_obs = 4;
     echo::View1D<double> d_T("ro.T", nz), d_qv("ro.qv", nz), d_P("ro.P", nz), d_z("ro.z", nz);
@@ -601,8 +676,11 @@ void test_allsky_abi() {
     }
 
     check_cond(bt_clr[0] < bt_clr[1] && bt_clr[1] < bt_clr[2] && bt_clr[2] < bt_clr[3] &&
+               bt_clr[0] > 224.0 && bt_clr[0] < 240.0 &&
+               bt_clr[1] > 238.0 && bt_clr[1] < 254.0 &&
+               bt_clr[2] > 250.0 && bt_clr[2] < 266.0 &&
                bt_clr[3] > 280.0 && bt_clr[3] < 292.0,
-               "ABI clear-sky channel ordering (B8 < B9 < B10 < B13 ~287 K)",
+               "ABI v5.3.3 recalibrated clear-sky channel ordering & WV BTs (B8 < B9 < B10 < B13)",
                "B8=" + fix_str(bt_clr[0], 1) + ", B9=" + fix_str(bt_clr[1], 1) +
                ", B10=" + fix_str(bt_clr[2], 1) + ", B13=" + fix_str(bt_clr[3], 1) + " K");
 

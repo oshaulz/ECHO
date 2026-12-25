@@ -3915,16 +3915,19 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
             }
         });
 
-    // W5.4: Terrain-damped & coastline-blocked symmetric edge conductances (both synoptic & surface!)
+    // W5.4 + v5.3.3 P1-2: Terrain-damped & coastline-blocked symmetric edge conductances.
+    // Restrict var_topo_scale damping strictly to near-surface (<= 1 km AGL: cx_syn_sfc + cx_sfc)
+    // so aloft 500/300 hPa synoptic analyses are not damped over mountains.
     const bool do_topo     = (cfg.var_topo_scale_m > 0.0);
     const double inv_dh2   = do_topo ? (1.0 / (cfg.var_topo_scale_m * cfg.var_topo_scale_m)) : 0.0;
     const bool coast_block = cfg.var_coast_block;
+    const bool split_sfc   = (do_topo || coast_block);
     auto lm = state.sfc.land_mask;
 
     // 1. Synoptic 2D edge conductances & precomputed read-only Thomas factors (tiny ny_s x nx_s!)
     aux.cx_syn = View2D<double>("var3d.cx_syn", ny_s, std::max(1, nx_s - 1));
     aux.cy_syn = View2D<double>("var3d.cy_syn", std::max(1, ny_s - 1), nx_s);
-    if (coast_block) {
+    if (split_sfc) {
         aux.cx_syn_sfc = View2D<double>("var3d.cx_syn_sfc", ny_s, std::max(1, nx_s - 1));
         aux.cy_syn_sfc = View2D<double>("var3d.cy_syn_sfc", std::max(1, ny_s - 1), nx_s);
     } else {
@@ -3943,29 +3946,29 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
             const double h0 = static_cast<double>(h_topo(gj0, gi0));
             const bool l0   = (static_cast<double>(lm(gj0, gi0)) >= 0.5);
             if (is < nx_s - 1) {
-                const int gi1 = ng + syn_to_fine_idx(is + 1, nx, nx_s);
-                const double dh = static_cast<double>(h_topo(gj0, gi1)) - h0;
-                const double w_topo = do_topo ? (bx_syn * Kokkos::exp(-dh * dh * inv_dh2)) : bx_syn;
-                cx_syn(js, is) = w_topo;
-                if (coast_block) {
+                cx_syn(js, is) = bx_syn;
+                if (split_sfc) {
+                    const int gi1 = ng + syn_to_fine_idx(is + 1, nx, nx_s);
+                    const double dh = static_cast<double>(h_topo(gj0, gi1)) - h0;
+                    const double w_topo = do_topo ? (bx_syn * Kokkos::exp(-dh * dh * inv_dh2)) : bx_syn;
                     const bool l1 = (static_cast<double>(lm(gj0, gi1)) >= 0.5);
-                    cx_syn_s(js, is) = (l0 == l1) ? w_topo : 0.0;
+                    cx_syn_s(js, is) = (!coast_block || (l0 == l1)) ? w_topo : 0.0;
                 }
             }
             if (js < ny_s - 1) {
-                const int gj1 = ng + syn_to_fine_idx(js + 1, ny, ny_s);
-                const double dh = static_cast<double>(h_topo(gj1, gi0)) - h0;
-                const double w_topo = do_topo ? (by_syn * Kokkos::exp(-dh * dh * inv_dh2)) : by_syn;
-                cy_syn(js, is) = w_topo;
-                if (coast_block) {
+                cy_syn(js, is) = by_syn;
+                if (split_sfc) {
+                    const int gj1 = ng + syn_to_fine_idx(js + 1, ny, ny_s);
+                    const double dh = static_cast<double>(h_topo(gj1, gi0)) - h0;
+                    const double w_topo = do_topo ? (by_syn * Kokkos::exp(-dh * dh * inv_dh2)) : by_syn;
                     const bool l1 = (static_cast<double>(lm(gj1, gi0)) >= 0.5);
-                    cy_syn_s(js, is) = (l0 == l1) ? w_topo : 0.0;
+                    cy_syn_s(js, is) = (!coast_block || (l0 == l1)) ? w_topo : 0.0;
                 }
             }
         });
     precompute_2d_thomas_x(ny_s, nx_s, aux.cx_syn, aux.cp_syn_x, aux.id_syn_x);
     precompute_2d_thomas_y(ny_s, nx_s, aux.cy_syn, aux.cp_syn_y, aux.id_syn_y);
-    if (coast_block) {
+    if (split_sfc) {
         precompute_2d_thomas_x(ny_s, nx_s, aux.cx_syn_sfc, aux.cp_syn_x_sfc, aux.id_syn_x_sfc);
         precompute_2d_thomas_y(ny_s, nx_s, aux.cy_syn_sfc, aux.cp_syn_y_sfc, aux.id_syn_y_sfc);
     } else {
@@ -5085,7 +5088,7 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
     const double psfc_max_dz = cfg.psfc_max_dz_m;
     const bool coast_block = cfg.var_coast_block;
     const double z_sponge_cap = grid.cfg.z_top - std::max(3000.0, 0.25 * grid.cfg.z_top);
-    const double z_ro_max     = grid.cfg.z_top + 10000.0;
+    const double z_ro_max     = z_sponge_cap;
 
     auto z_s = grid.z_s; auto z_w = grid.z_w; auto dz_s = grid.dz_s;
     auto thbar = ref.theta_bar; auto pibar = ref.pi_bar; auto rhobar = ref.rho_bar;
@@ -5382,6 +5385,10 @@ struct VarGpsroAdjWriter {
     }
 };
 
+struct VarBCBetaPod {
+    double b[4][4];
+};
+
 // Dedicated GPU kernel for All-Sky GOES-16/18 ABI Radiances: computes exact background BT,
 // analytical column Jacobians (dBT/d(pi, th, qv, T_skin)), and per-channel VarBC predictors
 // with ZERO per-level stack arrays (~256 B/thread frame, 0 CUDA local-memory spill!).
@@ -5389,12 +5396,20 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
                       const View1D<da::Observation>& d_in,
                       const View1D<int>& d_abi_orig_idx,
                       int n_abi_cand,
+                      const VarBCState& vbc_bg,
+                      bool do_varbc,
                       const View1D<VarObsItem>& d_out,
                       const View1D<int>& d_status,
                       const View2D<double>& d_jpi,
                       const View2D<double>& d_jth,
                       const View2D<double>& d_jqv) {
     if (n_abi_cand <= 0) return;
+    VarBCBetaPod vbc_beta{};
+    for (int c = 0; c < 4; ++c) {
+        for (int p = 0; p < 4; ++p) {
+            vbc_beta.b[c][p] = vbc_bg.beta[c][p];
+        }
+    }
     const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
     const int ne = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
     const double inv_ne = 1.0 / static_cast<double>(ne);
@@ -5504,40 +5519,47 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
                                   : abi::eval_column_bt_stream(
                                         ch, nz, VarAbiClrFetcher{a, d_col}, ts_m, em_sfc, zen_deg);
 
+        const double t_mid = (t_mid_w > 1.0e-6) ? (t_mid_sum / t_mid_w) : 255.0;
+        it.abi_pred[0] = 1.0;
+        it.abi_pred[1] = (pw_col - 20.0) / 20.0;
+        it.abi_pred[2] = (t_mid - 255.0) / 15.0;
+        it.abi_pred[3] = abi::zenith_deg_to_secant(zen_deg) - 1.0;
+
+        double bias_bg = 0.0;
+        if (do_varbc && ch >= 0 && ch < 4) {
+            for (int p = 0; p < 4; ++p) {
+                bias_bg += vbc_beta.b[ch][p] * it.abi_pred[p];
+            }
+        }
         const double bt_obs = static_cast<double>(o.value);
-        const double d = bt_obs - bt_bg;
-        if (!Kokkos::isfinite(d) || Kokkos::abs(d) > 65.0) {
+        const double d_raw  = bt_obs - bt_bg;
+        const double d_bc   = d_raw - bias_bg;
+        if (!Kokkos::isfinite(d_bc) || Kokkos::abs(d_bc) > 65.0) {
             d_status(m) = -1;
             return;
         }
         // Reject deep-cloud ABI_IR103 / ABI_WV pixels over a cloud-free model column (lwp+iwp < 1e-4 kg/m^2)
-        // so missing cold-start clouds never inject -2.5..-7.2 K land cooling or +2.8..+5.6 mm PWAT inflation.
-        if (lwp_iwp < 1.0e-4 && d < -8.0) {
+        // AFTER subtracting VarBC background bias so systematic RT/channel bias never triggers false clear-sky rejects.
+        if (lwp_iwp < 1.0e-4 && d_bc < -8.0) {
             d_status(m) = -1;
             return;
         }
-        // Zero c_tskin on cloudy innovations (d < -6 K) or IR103 cloud-vs-clear mismatch (bt_obs < T_skin - 6 K
-        // while column lwp+iwp < 1e-4) so cloudy ABI_IR103 never drives land T2m/t_skin/t_soil cooling.
-        const bool cld_mismatch_sfc = (ch == 3 && lwp_iwp < 1.0e-4 && bt_obs < ts_m - 6.0);
-        const bool zero_tskin_sens  = (d < -6.0) || cld_mismatch_sfc;
+        // Zero c_tskin for all WV channels (ch < 3) so WV bands never leak into land T2m/t_skin/t_soil,
+        // and on cloudy IR103 departures (d_bc < -6 K) or clear-column IR103 cloud-vs-clear mismatch.
+        const bool cld_mismatch_sfc = (ch == 3 && lwp_iwp < 1.0e-4 && (bt_obs - bias_bg) < ts_m - 6.0);
+        const bool zero_tskin_sens  = (ch < 3) || (d_bc < -6.0) || cld_mismatch_sfc;
         // Geer & Bauer (2011) symmetric cloud-error inflation: sigma_o = hypot(sig0, 0.5*(C_obs + C_bg))
-        // where C_obs = max(0, bt_clr - bt_obs), C_bg = max(0, bt_clr - bt_bg) (0 for clear-sky warm departures).
         const double sig0   = Kokkos::max(1.0e-5, static_cast<double>(o.error_std));
-        const double c_obs  = Kokkos::max(0.0, bt_clr - bt_obs);
+        const double c_obs  = Kokkos::max(0.0, bt_clr - (bt_obs - bias_bg));
         const double c_bg   = Kokkos::max(0.0, bt_clr - bt_bg);
         const double c_sym  = 0.5 * (c_obs + c_bg);
         const double sig_ef = Kokkos::sqrt(sig0 * sig0 + c_sym * c_sym);
         it.inv_sig     = 1.0 / sig_ef;
         it.inv_r       = 1.0 / (sig_ef * sig_ef);
 
-        const double t_mid = (t_mid_w > 1.0e-6) ? (t_mid_sum / t_mid_w) : 255.0;
         it.c_tskin     = zero_tskin_sens ? 0.0 : (dT_skin_k * (0.8 * fl));
         it.abi_idx     = a;
-        it.abi_pred[0] = 1.0;
-        it.abi_pred[1] = (pw_col - 20.0) / 20.0;
-        it.abi_pred[2] = (t_mid - 255.0) / 15.0;
-        it.abi_pred[3] = abi::zenith_deg_to_secant(zen_deg) - 1.0;
-        it.innov       = d;
+        it.innov       = d_raw;
         d_out(m)       = it;
         d_status(m)    = 5;
     });
@@ -5630,7 +5652,8 @@ void eval_gpsro_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
             d_status(m) = -1;
             return;
         }
-        const double sig_in = Kokkos::max(3.0e-6, static_cast<double>(o.error_std));
+        // 2.0x vertical-correlation R inflation (applied here ONLY; works on cached CSVs)
+        const double sig_in = 2.0 * Kokkos::max(3.0e-6, static_cast<double>(o.error_std));
         it.inv_sig = 1.0 / sig_in;
         it.inv_r   = 1.0 / (sig_in * sig_in);
         it.c_tskin = 0.0;
@@ -6062,7 +6085,7 @@ void re_eval_accepted_abi_gpu(const Grid& grid, const ReferenceState& ref, const
         }
         ts_m *= inv_ne; sn_m *= inv_ne;
         const double fl = Kokkos::max(0.0, Kokkos::min(1.0, static_cast<double>(lm(gj_s, gi_s))));
-        const bool had_tskin_sens = (it.c_tskin != 0.0);
+        const bool had_tskin_sens = (ch == 3) && (it.c_tskin != 0.0);
         if (had_tskin_sens) {
             ts_m = Kokkos::max(200.0, Kokkos::min(340.0, ts_m + 0.8 * fl * dsfc(0, it.j_sfc, it.i_sfc)));
         }
@@ -6508,7 +6531,7 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
                     if (dt2 != 0.0) {
                         t2m(e, gj, gi) += static_cast<Real>(dt2);
                         if (has_land_tile) {
-                            const bool has_snow = (snow(e, gj, gi) > Real(5.0));
+                            const bool has_snow = (snow(e, gj, gi) > Real(1.0));
                             const Real t_soil_cap = has_snow ? T0_r : Real(340.0);
                             const Real t_skin_cap = (f_land > Real(0.99)) ? t_soil_cap : Real(340.0);
                             const Real dts_da = static_cast<Real>(0.8 * dt2);
@@ -6789,7 +6812,8 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             abi_jth_cand = View2D<double>("var3d.abijth_c", n_abi_cand, nz);
             abi_jqv_cand = View2D<double>("var3d.abijqv_c", n_abi_cand, nz);
             det3dvar::eval_abi_obs_gpu(grid, ref, state, d_in, d_abi_idx, n_abi_cand,
-                                       d_out, d_st, abi_jpi_cand, abi_jth_cand, abi_jqv_cand);
+                                       vbc_ref, do_varbc, d_out, d_st,
+                                       abi_jpi_cand, abi_jth_cand, abi_jqv_cand);
         }
         const int n_ro_cand = static_cast<int>(ro_orig_list.size());
         if (n_ro_cand > 0) {
@@ -11416,9 +11440,10 @@ bool RadarLatentHeatingIAU::apply_step(double sim_time_s,
     const double dt_eff = std::min(dt, cfg_.duration_s - t0);
     if (dt_eff <= 0.0) return false;
 
-    // Temporal Tukey taper (15% cosine ramp-in / 15% cosine ramp-out)
-    const double tau = std::max(0.0, std::min(1.0, (t0 + 0.5 * dt_eff) / cfg_.duration_s));
-    const double tf  = std::max(0.0, std::min(0.49, cfg_.tukey_frac));
+    // Temporal Tukey taper (15% cosine ramp-in / 15% cosine ramp-out) over heating window duration_s
+    const double t_mid = t0 + 0.5 * dt_eff;
+    const double tau   = std::max(0.0, std::min(1.0, t_mid / cfg_.duration_s));
+    const double tf    = std::max(0.0, std::min(0.49, cfg_.tukey_frac));
     constexpr double kPi = 3.14159265358979323846;
     double f_t = 1.0;
     if (tf > 0.0 && tau < tf) {
@@ -11427,6 +11452,10 @@ bool RadarLatentHeatingIAU::apply_step(double sim_time_s,
         f_t = 0.5 * (1.0 - std::cos(kPi * (1.0 - tau) / tf));
     }
     if (f_t <= 1.0e-12) return false;
+
+    // Separate spatial interpolation fraction across [0, end_time_s] (defaults to duration_s when <= 0)
+    const double end_span_s = (cfg_.end_time_s > 0.0) ? cfg_.end_time_s : cfg_.duration_s;
+    const double frac_t     = std::max(0.0, std::min(1.0, t_mid / end_span_s));
 
     const int ne = state.n_ens;
     const int nz = grid.cfg.nz;
@@ -11438,7 +11467,7 @@ bool RadarLatentHeatingIAU::apply_step(double sim_time_s,
         Kokkos::deep_copy(d_cum_dth_, 0.0f);
     }
 
-    lh_iau_apply_kernel_gpu(grid, ref, d_dbz_, d_dbz_end_, d_cum_dth_, cfg_, f_t, tau, dt_eff, state);
+    lh_iau_apply_kernel_gpu(grid, ref, d_dbz_, d_dbz_end_, d_cum_dth_, cfg_, f_t, frac_t, dt_eff, state);
     bc::fill_scalar_halos(state.theta_p, grid.cfg);
     bc::fill_scalar_halos(state.qv, grid.cfg);
     return true;

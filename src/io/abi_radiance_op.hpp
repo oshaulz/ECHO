@@ -62,7 +62,7 @@ ECHO_INLINE ChannelSpec get_channel_spec(int ch) {
         return ChannelSpec{
             1615.51,
             {0.60, 0.40},
-            {1.80, 18.00},
+            {5.50, 55.0},
             {1.0e-6, 5.0e-6},
             0.04,
             135.0,
@@ -78,7 +78,7 @@ ECHO_INLINE ChannelSpec get_channel_spec(int ch) {
         return ChannelSpec{
             1438.85,
             {0.60, 0.40},
-            {0.45, 4.50},
+            {1.20, 12.0},
             {1.0e-6, 5.0e-6},
             0.08,
             132.0,
@@ -94,7 +94,7 @@ ECHO_INLINE ChannelSpec get_channel_spec(int ch) {
         return ChannelSpec{
             1362.40,
             {0.60, 0.40},
-            {0.12, 1.20},
+            {0.36, 3.60},
             {1.2e-6, 6.0e-6},
             0.14,
             130.0,
@@ -189,8 +189,7 @@ ECHO_INLINE void eval_layer_optics_allsky(const ChannelSpec& sp, int g, double s
     double dB_unused = 0.0;
     B_out = planck_radiance(sp.nu_cm1, Tk, dB_unused);
 
-    const double spf     = Kokkos::sqrt(pfk);
-    const double p_broad = spf * Kokkos::sqrt(spf) * Kokkos::sqrt(260.0 / Tk);
+    const double p_broad = pfk * Kokkos::sqrt(260.0 / Tk);
     const double u_h2o   = qvk * am;
     const double e_v     = (qvk / (eps_v + qvk)) * pfk;
     const double xc      = Kokkos::max(-3.0, Kokkos::min(3.0, 1800.0 * (1.0 / Tk - 1.0 / 296.0)));
@@ -272,8 +271,7 @@ ECHO_INLINE void eval_layer_optics_allsky_deriv(const ChannelSpec& sp, int g, do
     out.B     = planck_radiance(sp.nu_cm1, Tk, dB);
     out.dB_dT = dB * dTe_dT;
 
-    const double spf    = Kokkos::sqrt(pfk);
-    const double pb     = spf * Kokkos::sqrt(spf) * Kokkos::sqrt(260.0 / Tk);
+    const double pb     = pfk * Kokkos::sqrt(260.0 / Tk);
     const double dpb_dT = -0.5 * pb / Tk;
     const double u_h2o  = qvk * am;
 
