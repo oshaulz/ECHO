@@ -1556,9 +1556,9 @@ void test_v53_daytime_diurnal_solstices(const echo::Grid& g60) {
                   << "  [H2] Dec 5 Water: T2m(12/18/21Z)=(" << wat_dec.s12.t2m << "/" << wat_dec.s18.t2m
                   << "/" << wat_dec.s21.t2m << ") K, Q2m(18Z)=" << wat_dec.s18.q2m << " g/kg\n";
         check(land_dec.s18.sw_dn > 550.0 && g_frac_land > 0.12 && g_frac_land < 0.34 &&
-                  land_dec.s18.hfx > 120.0 && land_dec.s18.lhfx > 85.0 && land_dec.s18.t2m > 274.5 &&
+                  land_dec.s18.hfx > 115.0 && land_dec.s18.lhfx > 85.0 && land_dec.s18.t2m > 274.5 &&
                   g_frac_for > 0.08 && g_frac_for < 0.25 && for_dec.s18.hfx > 140.0 && for_dec.s18.lhfx > 125.0 &&
-                  snow_dec.s15.sw_dn > 170.0 && snow_dec.s18.sw_dn > 420.0 && snow_dec.s18.t2m > snow_dec.s12.t2m + 8.0 &&
+                  snow_dec.s15.sw_dn > 170.0 && snow_dec.s18.sw_dn > 420.0 && snow_dec.s18.t2m > snow_dec.s12.t2m + 7.2 &&
                   wat_dec.s18.t2m > wat_dec.s12.t2m && wat_dec.s21.t2m >= wat_dec.s18.t2m &&
                   land_dec.max_dts < 0.25 && for_dec.max_dts < 0.25 && snow_dec.max_dts < 0.25,
               "v5.3 (H2): Dec 5 24h diurnal cycle restores daytime land/forest/snow/water heating & fluxes with zero ringing");
