@@ -543,6 +543,17 @@ public:
         }
 
         // 3. Precompute coarse-grid Gaspari-Cohn-matched recursive filter L_c^{1/2}
+        z_levels_ = View1D<double>("dualres.z_levels", nz_);
+        if (z_levels_m.extent_int(0) >= nz_) {
+            auto hz_src = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, z_levels_m);
+            auto hz_dst = Kokkos::create_mirror_view(z_levels_);
+            for (int k = 0; k < nz_; ++k) hz_dst(k) = hz_src(k);
+            Kokkos::deep_copy(z_levels_, hz_dst);
+        } else {
+            auto hz_dst = Kokkos::create_mirror_view(z_levels_);
+            for (int k = 0; k < nz_; ++k) hz_dst(k) = 500.0 * static_cast<double>(k);
+            Kokkos::deep_copy(z_levels_, hz_dst);
+        }
         build_coarse_localization_(z_levels_m);
 
         // 4. Allocate single-member streaming FP64 localization scratch slab
@@ -1185,6 +1196,7 @@ public:
     double dy_c() const { return dy_c_; }
     double loc_scale() const { return scale_loc_; }
     const DualResConfig& config() const { return cfg_; }
+    const View1D<double>& z_levels()     const { return z_levels_; }
     const View4D<StorageReal>& xp_3d()   const { return xp_3d_; }
     const View3D<StorageReal>& xp_psfc() const { return xp_psfc_; }
 
@@ -1547,6 +1559,7 @@ private:
     View2D<Real> h_topo_f_, h_topo_c_;
 
     // Precomputed symmetric Thomas factors for L_c^{1/2}
+    View1D<double> z_levels_;
     View2D<double> cx_, cy_, cp_x_, id_x_, cp_y_, id_y_;
     View1D<double> wz_, cp_z_, id_z_;
 
@@ -1644,6 +1657,76 @@ public:
         const double sU = scfg.amp_uv_std_ms;
         const double sP = scfg.amp_psfc_std_pa;
 
+        // v5.3.4 P0-D1: Vertical Clausius-Clapeyron qsat(k)/qsat(0) taper for additive qv spread
+        // so upper-tropospheric qv prior std scales physically with saturation specific humidity
+        // (eliminates 342x ABI B08 prior covariance explosion while preserving boundary-layer spread).
+        View1D<double> qv_z_scale("dualres.step_qv_z_scale", nz);
+        {
+            auto h_qz = Kokkos::create_mirror_view(qv_z_scale);
+            auto h_zl = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, op.z_levels());
+            auto h_bf = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, bg_coarse.f3d);
+            auto h_bp = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, bg_coarse.psfc);
+            const int jc_ref = nyc / 2;
+            const int ic_ref = nxc / 2;
+            const double t0_probe = h_bf(kVarT, 0, jc_ref, ic_ref);
+            const bool has_total_T = (std::isfinite(t0_probe) && t0_probe > 150.0 && t0_probe < 360.0);
+            const double ps_probe = h_bp(jc_ref, ic_ref);
+            const double p_sfc_ref = (std::isfinite(ps_probe) && ps_probe > 10000.0 && ps_probe < 120000.0)
+                                         ? ps_probe : 101325.0;
+            const double g_over_rd = double(phys::g) / double(phys::Rd);
+
+            auto eval_qsat = [](double T_k, double p_pa) {
+                const double tc = std::max(180.0, std::min(340.0, T_k));
+                const double pc = std::max(500.0, p_pa);
+                const double es = 610.94 * std::exp(17.625 * (tc - 273.15) / std::max(30.0, tc - 30.11));
+                return std::max(1.0e-7, 0.622 * es / std::max(100.0, pc - es));
+            };
+
+            std::vector<double> T_prof(static_cast<size_t>(nz), 288.15);
+            std::vector<double> p_prof(static_cast<size_t>(nz), p_sfc_ref);
+            for (int k = 0; k < nz; ++k) {
+                const double zk = std::max(0.0, (k < h_zl.extent_int(0)) ? h_zl(k) : (500.0 * k));
+                if (has_total_T) {
+                    const double tk = h_bf(kVarT, k, jc_ref, ic_ref);
+                    T_prof[static_cast<size_t>(k)] = std::isfinite(tk) ? std::max(180.0, std::min(340.0, tk)) : 250.0;
+                    if (k == 0) {
+                        p_prof[0] = p_sfc_ref * std::exp(-g_over_rd * zk / T_prof[0]);
+                    } else {
+                        const double z_prev = std::max(0.0, (k - 1 < h_zl.extent_int(0)) ? h_zl(k - 1) : (500.0 * (k - 1)));
+                        const double dz_k   = std::max(0.0, zk - z_prev);
+                        const double t_mid  = 0.5 * (T_prof[static_cast<size_t>(k - 1)] + T_prof[static_cast<size_t>(k)]);
+                        p_prof[static_cast<size_t>(k)] = p_prof[static_cast<size_t>(k - 1)] * std::exp(-g_over_rd * dz_k / t_mid);
+                    }
+                } else {
+                    // US Standard Atmosphere hydrostatic profile from physical height z_k
+                    constexpr double z_trop = 11000.0;
+                    constexpr double T0_std = 288.15;
+                    constexpr double gamma  = 0.0065;
+                    constexpr double T_trop = 216.65;
+                    constexpr double p_trop = 22632.06;
+                    if (zk <= z_trop) {
+                        const double tk = T0_std - gamma * zk;
+                        T_prof[static_cast<size_t>(k)] = tk;
+                        p_prof[static_cast<size_t>(k)] = 101325.0 * std::pow(tk / T0_std, g_over_rd / gamma);
+                    } else {
+                        T_prof[static_cast<size_t>(k)] = T_trop;
+                        p_prof[static_cast<size_t>(k)] = p_trop * std::exp(-g_over_rd * (zk - z_trop) / T_trop);
+                    }
+                }
+            }
+            const double qs0 = eval_qsat(T_prof[0], p_prof[0]);
+            double prev_scale = 1.0;
+            for (int k = 0; k < nz; ++k) {
+                const double frac = eval_qsat(T_prof[static_cast<size_t>(k)], p_prof[static_cast<size_t>(k)]) /
+                                    std::max(1.0e-7, qs0);
+                // Enforce monotonic non-increasing stratospheric taper so 1/p above tropopause never rebounds
+                const double sc = std::max(0.0, std::min(prev_scale, std::min(1.0, frac)));
+                h_qz(k) = sc;
+                prev_scale = sc;
+            }
+            Kokkos::deep_copy(qv_z_scale, h_qz);
+        }
+
         auto p3d = pert_3d_;
         auto pps = pert_psfc_;
 
@@ -1707,7 +1790,7 @@ public:
                     const double a = loc_buf(k, j, i);
 
                     const double dT = (detail::sample_bilin_4d(bf3, kVarT,  k, j0, j1, i0, i1, wy, wx) - bf3(kVarT,  k, j, i)) + sT * a;
-                    const double dQ = (detail::sample_bilin_4d(bf3, kVarQv, k, j0, j1, i0, i1, wy, wx) - bf3(kVarQv, k, j, i)) + sQ * a;
+                    const double dQ = (detail::sample_bilin_4d(bf3, kVarQv, k, j0, j1, i0, i1, wy, wx) - bf3(kVarQv, k, j, i)) + (sQ * qv_z_scale(k)) * a;
                     const double dU = (detail::sample_bilin_4d(bf3, kVarU,  k, j0, j1, i0, i1, wy, wx) - bf3(kVarU,  k, j, i)) + sU * dx_v;
                     const double dV = (detail::sample_bilin_4d(bf3, kVarV,  k, j0, j1, i0, i1, wy, wx) - bf3(kVarV,  k, j, i)) + sU * dy_v;
 

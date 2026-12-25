@@ -1,4 +1,6 @@
 #include "io/dual_res_envar.hpp"
+#include "io/cloud_soil_da.hpp"
+#include "io/real_case_io.hpp"
 
 #include <Kokkos_Core.hpp>
 
@@ -1348,6 +1350,346 @@ void test_adapters_and_geps_io() {
 #endif
 }
 
+// ============================================================================
+// Test 8: ECHO v5.3.4 DA & IO Fixes (qsat taper, B_sfc under DualRes, CaLDAS 0.95, Coast/Qsoil)
+// ============================================================================
+void test_v534_da_and_io_fixes() {
+    std::cout << "\n[Test 8] ECHO v5.3.4 DA Fixes (qsat taper, B_sfc under DualRes, CaLDAS 0.95, Coast/Qsoil)\n";
+
+    // 8a. DualRes vertical qsat(k)/qsat(0) taper on amp_qv_std (both theta_p mode & total-T mode)
+    {
+        const int nz = 20, ny_f = 15, nx_f = 15, ny_c = 5, nx_c = 5, n_ens = 16;
+        echo::da::DualResConfig dcfg;
+        dcfg.nx_f = nx_f; dcfg.ny_f = ny_f; dcfg.nz = nz;
+        dcfg.nx_c = nx_c; dcfg.ny_c = ny_c;
+        dcfg.dx_f = 2000.0; dcfg.dy_f = 2000.0;
+        dcfg.horiz_loc_m = 20000.0;
+        dcfg.vert_loc_m  = 1500.0;
+        auto z_lvl = make_z_levels(nz, 18000.0);
+        auto hz = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, z_lvl);
+
+        echo::da::DualResEnVarOp op;
+        op.initialize(dcfg, z_lvl);
+
+        // Mode 1: perturbation theta_p / pi_p background (exactly as in src/main.cpp!)
+        echo::da::DualResFieldSet bg_pert("v534.bg_pert", nz, ny_c, nx_c);
+        Kokkos::deep_copy(bg_pert.f3d, 0.0);
+        Kokkos::deep_copy(bg_pert.psfc, 0.0);
+
+        echo::da::CoarseStepperConfig scfg;
+        scfg.n_ens = n_ens;
+        scfg.pos_shift_std_m = 0.0;  // Isolate additive amp_qv_std vertical taper
+        scfg.amp_qv_std = 3.0e-4;
+        echo::da::CoarseEnsembleStepper stepper;
+        stepper.init_from_coarse_background(op, bg_pert, scfg);
+
+        auto h_p3d = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, stepper.pert_3d());
+        auto level_qv_rms = [&](int k) {
+            double s2 = 0.0;
+            int cnt = 0;
+            for (int m = 0; m < n_ens; ++m) {
+                const int slot = m * echo::da::kNumVars3D + echo::da::kVarQv;
+                for (int j = 0; j < ny_c; ++j) {
+                    for (int i = 0; i < nx_c; ++i) {
+                        const double v = static_cast<double>(static_cast<float>(h_p3d(slot, k, j, i)));
+                        s2 += v * v;
+                        ++cnt;
+                    }
+                }
+            }
+            return std::sqrt(s2 / std::max(1, cnt));
+        };
+
+        int k_10km = nz - 1;
+        for (int k = 0; k < nz; ++k) {
+            if (hz(k) >= 9500.0) { k_10km = k; break; }
+        }
+        const double rms_sfc   = level_qv_rms(0);
+        const double rms_10km  = level_qv_rms(k_10km);
+        const double rms_top   = level_qv_rms(nz - 1);
+        const double ratio_10k = rms_10km / std::max(1.0e-12, rms_sfc);
+
+        check_cond(rms_sfc > 1.0e-4 && ratio_10k < 0.04 && rms_top <= rms_10km * 1.15,
+                   "P0-D1: DualRes amp_qv_std tapers physically with qsat(k)/qsat(0) and never rebounds in stratosphere",
+                   "rms_sfc=" + fmt_sci(rms_sfc) + ", rms_10km=" + fmt_sci(rms_10km) +
+                   " (ratio=" + fmt_fix(ratio_10k, 4) + "), rms_top=" + fmt_sci(rms_top));
+    }
+
+    // 8b. P0-D2: Preserve full static B_sfc variance under DualRes (w_sfc_stat = 1.0 when !do_ens)
+    {
+        echo::GridConfig gcfg;
+        gcfg.nx = 10; gcfg.ny = 10; gcfg.nz = 10; gcfg.ng = 3; gcfg.n_ens = 1;
+        gcfg.dx = 10000.0; gcfg.dy = 10000.0; gcfg.z_top = 12000.0;
+        echo::Grid grid(gcfg);
+        echo::ReferenceState ref(grid);
+        ref.init_constant_N(grid, 285.0, 0.01);
+
+        auto make_state = [&]() {
+            echo::State st(gcfg);
+            st.init_moisture_from_ref(ref);
+            st.sfc.init_defaults(285.0f, 285.0f);
+            Kokkos::deep_copy(st.sfc.land_mask, echo::Real(1.0));
+            Kokkos::deep_copy(st.sfc.t2m, echo::Real(285.0));
+            Kokkos::deep_copy(st.sfc.t_skin, echo::Real(285.0));
+            return st;
+        };
+
+        // Build DualResEnVarOp matching grid (stride_syn == 1 on 10x10)
+        echo::da::DualResConfig dcfg;
+        dcfg.nx_f = gcfg.nx; dcfg.ny_f = gcfg.ny; dcfg.nz = gcfg.nz;
+        dcfg.nx_c = 5; dcfg.ny_c = 5;
+        dcfg.dx_f = gcfg.dx; dcfg.dy_f = gcfg.dy;
+        dcfg.horiz_loc_m = 40000.0; dcfg.vert_loc_m = 3000.0;
+        auto z_lvl = make_z_levels(gcfg.nz, gcfg.z_top);
+        echo::da::DualResEnVarOp op;
+        op.initialize(dcfg, z_lvl);
+        echo::da::DualResFieldSet bg_c("v534.d2_bgc", gcfg.nz, 5, 5);
+        Kokkos::deep_copy(bg_c.f3d, 0.0);
+        Kokkos::deep_copy(bg_c.psfc, 0.0);
+        echo::da::CoarseStepperConfig scfg;
+        scfg.n_ens = 8;
+        echo::da::CoarseEnsembleStepper stepper;
+        stepper.init_from_coarse_background(op, bg_c, scfg);
+        stepper.bind_to_operator(op);
+
+        // Single land T2m obs (+4.0 K innovation) at grid center
+        echo::da::Observation ob;
+        ob.x_m = static_cast<echo::Real>(5.5 * gcfg.dx);
+        ob.y_m = static_cast<echo::Real>(5.5 * gcfg.dy);
+        ob.z_m = echo::Real(2.0);
+        ob.value = echo::Real(289.0);
+        ob.error_std = echo::Real(1.0);
+        ob.land_mask = echo::Real(1.0);
+        ob.type = static_cast<int>(echo::da::ObsType::T2m);
+
+        echo::io::Balanced3DVarConfig vcfg_stat{};
+        vcfg_stat.var_outer_loops = 1;
+        vcfg_stat.varqc_huber = false;
+        vcfg_stat.enable_amv_meso_qc = false;
+        echo::io::Balanced3DVarStats st_stat{};
+        echo::State s_stat = make_state();
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {ob}, s_stat, nullptr, vcfg_stat, &st_stat);
+
+        echo::io::Balanced3DVarConfig vcfg_dual = vcfg_stat;
+        vcfg_dual.dual_res_op = &op;
+        vcfg_dual.dual_res_beta = 0.35;
+        echo::io::Balanced3DVarStats st_dual{};
+        echo::State s_dual = make_state();
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {ob}, s_dual, nullptr, vcfg_dual, &st_dual);
+
+        // Extreme test: dual_res_beta = 1.0 (w_stat = 0.0, w_sfc_stat = 1.0)
+        echo::io::Balanced3DVarConfig vcfg_full = vcfg_stat;
+        vcfg_full.dual_res_op = &op;
+        vcfg_full.dual_res_beta = 1.0;
+        echo::io::Balanced3DVarStats st_full{};
+        echo::State s_full = make_state();
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {ob}, s_full, nullptr, vcfg_full, &st_full);
+
+        auto h_t_stat = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_stat.sfc.t2m);
+        auto h_t_dual = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_dual.sfc.t2m);
+        auto h_t_full = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_full.sfc.t2m);
+        const int gj = gcfg.ng + 5, gi = gcfg.ng + 5;
+        const double dt_stat = static_cast<double>(h_t_stat(0, gj, gi)) - 285.0;
+        const double dt_dual = static_cast<double>(h_t_dual(0, gj, gi)) - 285.0;
+        const double dt_full = static_cast<double>(h_t_full(0, gj, gi)) - 285.0;
+        const double frac_35 = dt_dual / std::max(1.0e-6, dt_stat);
+        const double frac_100 = dt_full / std::max(1.0e-6, dt_stat);
+
+        check_cond(st_dual.cost_monotone && st_full.cost_monotone &&
+                   st_dual.cost_final < st_dual.cost_initial &&
+                   st_full.cost_final < st_full.cost_initial &&
+                   std::abs(frac_35 - 1.0) < 0.05 && std::abs(frac_100 - 1.0) < 0.05,
+                   "P0-D2: DualRes preserves 100% static B_sfc variance (w_sfc_stat=1.0) with monotone RPCG",
+                   "dT2m stat=" + fmt_fix(dt_stat, 3) + ", dual(0.35)=" + fmt_fix(dt_dual, 3) +
+                   ", dual(1.0)=" + fmt_fix(dt_full, 3) + " K");
+    }
+
+    // 8c. P0-D3: CaLDAS 0.95 coupling on snow-free, cold snow, and near-0C snow (<= 273.15 K cap!)
+    {
+        echo::GridConfig ccfg;
+        ccfg.nx = 3; ccfg.ny = 1; ccfg.nz = 6; ccfg.ng = 3; ccfg.n_ens = 1;
+        ccfg.dx = 4000.0; ccfg.dy = 4000.0; ccfg.z_top = 6000.0;
+        echo::Grid cgrid(ccfg);
+        echo::ReferenceState cref(cgrid);
+        cref.init_constant_N(cgrid, 275.0, 0.01);
+        echo::State cst(ccfg);
+        cst.sfc.init_defaults(275.0f, 275.0f);
+        {
+            auto h_lm  = Kokkos::create_mirror_view(cst.sfc.land_mask);
+            auto h_swe = Kokkos::create_mirror_view(cst.sfc.snow_swe);
+            auto h_tsk = Kokkos::create_mirror_view(cst.sfc.t_skin);
+            auto h_sn0 = Kokkos::create_mirror_view(cst.sfc.t_snow0);
+            auto h_sn1 = Kokkos::create_mirror_view(cst.sfc.t_snow1);
+            auto h_tvg = Kokkos::create_mirror_view(cst.sfc.t_veg);
+            auto h_tso = Kokkos::create_mirror_view(cst.sfc.t_soil);
+            const int gj = ccfg.ng;
+            for (int i = 0; i < 3; ++i) {
+                const int gi = ccfg.ng + i;
+                h_lm(gj, gi) = echo::Real(1.0);
+                for (int s = 0; s < echo::SurfaceState::N_SOIL; ++s) h_tso(0, s, gj, gi) = echo::Real(273.15);
+            }
+            // i=0: snow-free bare land (278 K)
+            h_swe(0, gj, ccfg.ng + 0) = echo::Real(0.0);
+            h_tsk(0, gj, ccfg.ng + 0) = echo::Real(278.0);
+            h_tvg(0, gj, ccfg.ng + 0) = echo::Real(278.0);
+            // i=1: cold deep snow (264 K, +4 K -> 267.8 K)
+            h_swe(0, gj, ccfg.ng + 1) = echo::Real(60.0);
+            h_tsk(0, gj, ccfg.ng + 1) = echo::Real(264.0);
+            h_sn0(0, gj, ccfg.ng + 1) = echo::Real(264.0);
+            h_sn1(0, gj, ccfg.ng + 1) = echo::Real(268.0);
+            h_tvg(0, gj, ccfg.ng + 1) = echo::Real(271.0);
+            // i=2: near-0C snow (272.5 K, +4 K -> capped at 273.15 K!)
+            h_swe(0, gj, ccfg.ng + 2) = echo::Real(60.0);
+            h_tsk(0, gj, ccfg.ng + 2) = echo::Real(272.5);
+            h_sn0(0, gj, ccfg.ng + 2) = echo::Real(272.5);
+            h_sn1(0, gj, ccfg.ng + 2) = echo::Real(272.8);
+            h_tvg(0, gj, ccfg.ng + 2) = echo::Real(272.5);
+            Kokkos::deep_copy(cst.sfc.land_mask, h_lm);
+            Kokkos::deep_copy(cst.sfc.snow_swe,  h_swe);
+            Kokkos::deep_copy(cst.sfc.t_skin,    h_tsk);
+            Kokkos::deep_copy(cst.sfc.t_snow0,   h_sn0);
+            Kokkos::deep_copy(cst.sfc.t_snow1,   h_sn1);
+            Kokkos::deep_copy(cst.sfc.t_veg,     h_tvg);
+            Kokkos::deep_copy(cst.sfc.t_soil,    h_tso);
+        }
+
+        echo::View3D<echo::Real> dt2("v534.dt2", 1, 1, 3);
+        echo::View3D<echo::Real> dq2("v534.dq2", 1, 1, 3);
+        Kokkos::deep_copy(dt2, echo::Real(4.0));
+        Kokkos::deep_copy(dq2, echo::Real(0.0));
+        (void)echo::io::apply_caldas_soil_moisture_feedback(cgrid, cref, dt2, dq2, cst);
+
+        auto h_tsk = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cst.sfc.t_skin);
+        auto h_sn0 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cst.sfc.t_snow0);
+        auto h_sn1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cst.sfc.t_snow1);
+        auto h_tvg = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cst.sfc.t_veg);
+        const int gj = ccfg.ng;
+        const double tsk_bare = static_cast<double>(h_tsk(0, gj, ccfg.ng + 0));
+        const double tsk_cold = static_cast<double>(h_tsk(0, gj, ccfg.ng + 1));
+        const double sn0_cold = static_cast<double>(h_sn0(0, gj, ccfg.ng + 1));
+        const double sn1_cold = static_cast<double>(h_sn1(0, gj, ccfg.ng + 1));
+        const double tvg_cold = static_cast<double>(h_tvg(0, gj, ccfg.ng + 1));
+        const double tsk_melt = static_cast<double>(h_tsk(0, gj, ccfg.ng + 2));
+        const double sn0_melt = static_cast<double>(h_sn0(0, gj, ccfg.ng + 2));
+
+        check_cond(std::abs(tsk_bare - 281.80) < 1.0e-3 &&
+                   std::abs(tsk_cold - 267.80) < 1.0e-3 &&
+                   std::abs(sn0_cold - 267.80) < 1.0e-3 &&
+                   std::abs(sn1_cold - 269.90) < 1.0e-3 &&
+                   std::abs(tvg_cold - 274.80) < 1.0e-3 &&
+                   std::abs(tsk_melt - 273.15) < 1.0e-3 &&
+                   std::abs(sn0_melt - 273.15) < 1.0e-3,
+                   "P0-D3: CaLDAS 0.95 t_skin/t_snow0 coupling & strict <=273.15 K snow melting cap",
+                   "bare=" + fmt_fix(tsk_bare, 2) + ", cold_sn0=" + fmt_fix(sn0_cold, 2) +
+                   ", melt_cap=" + fmt_fix(sn0_melt, 2) + " K");
+    }
+
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+    // 8d. P1-S-QSOIL (qs < 0.14) & P0-S-COAST (fractional coastal cell land_mask=0.25 vs open-water 0.0)
+    {
+        const std::string init_nc = (std::filesystem::temp_directory_path() / "echo_test_v534_coast_qsoil.nc").string();
+        const int nx = 4, ny = 2, nz = 6;
+        {
+            int ncid = -1, dz, dy, dx, dsoil;
+            int vu, vv, vth, vqv, vht, vlm, vsst, vbeta, vstype, vz0, vt2, vq2, vts, vsn, vtsoil, vqsoil;
+            nc_create(init_nc.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid);
+            nc_def_dim(ncid, "z", nz, &dz);
+            nc_def_dim(ncid, "y", ny, &dy);
+            nc_def_dim(ncid, "x", nx, &dx);
+            nc_def_dim(ncid, "soil_layers", 4, &dsoil);
+            int d3[3] = {dz, dy, dx}, d2[2] = {dy, dx}, ds3[3] = {dsoil, dy, dx};
+            nc_def_var(ncid, "u", NC_FLOAT, 3, d3, &vu);
+            nc_def_var(ncid, "v", NC_FLOAT, 3, d3, &vv);
+            nc_def_var(ncid, "theta", NC_FLOAT, 3, d3, &vth);
+            nc_def_var(ncid, "qv", NC_FLOAT, 3, d3, &vqv);
+            nc_def_var(ncid, "h_topo", NC_FLOAT, 2, d2, &vht);
+            nc_def_var(ncid, "land_mask", NC_FLOAT, 2, d2, &vlm);
+            nc_def_var(ncid, "sst", NC_FLOAT, 2, d2, &vsst);
+            nc_def_var(ncid, "soil_avail", NC_FLOAT, 2, d2, &vbeta);
+            nc_def_var(ncid, "soil_type", NC_FLOAT, 2, d2, &vstype);
+            nc_def_var(ncid, "z0_land", NC_FLOAT, 2, d2, &vz0);
+            nc_def_var(ncid, "t2m", NC_FLOAT, 2, d2, &vt2);
+            nc_def_var(ncid, "q2m", NC_FLOAT, 2, d2, &vq2);
+            nc_def_var(ncid, "t_skin", NC_FLOAT, 2, d2, &vts);
+            nc_def_var(ncid, "snow_swe", NC_FLOAT, 2, d2, &vsn);
+            nc_def_var(ncid, "t_soil", NC_FLOAT, 3, ds3, &vtsoil);
+            nc_def_var(ncid, "q_soil", NC_FLOAT, 3, ds3, &vqsoil);
+            double d_dx = 2000.0, d_zt = 8000.0, d_lat = 40.0, d_lon = -90.0;
+            nc_put_att_double(ncid, NC_GLOBAL, "dx", NC_DOUBLE, 1, &d_dx);
+            nc_put_att_double(ncid, NC_GLOBAL, "dy", NC_DOUBLE, 1, &d_dx);
+            nc_put_att_double(ncid, NC_GLOBAL, "z_top", NC_DOUBLE, 1, &d_zt);
+            nc_put_att_double(ncid, NC_GLOBAL, "ref_lat", NC_DOUBLE, 1, &d_lat);
+            nc_put_att_double(ncid, NC_GLOBAL, "ref_lon", NC_DOUBLE, 1, &d_lon);
+            nc_enddef(ncid);
+
+            const size_t n2 = static_cast<size_t>(ny * nx);
+            const size_t n3 = static_cast<size_t>(nz) * n2;
+            std::vector<float> z3(n3, 0.0f), th3(n3, 280.0f), qv3(n3, 0.004f);
+            std::vector<float> z2(n2, 0.0f), lm2(n2, 1.0f), sst2(n2, 279.0f);
+            std::vector<float> beta2(n2, 0.45f), stype2(n2, 4.0f), z02(n2, 0.05f);
+            std::vector<float> t2(n2, 274.0f), q2(n2, 0.004f), ts(n2, 274.0f), sn(n2, 0.0f);
+            std::vector<float> tsoil(4 * n2, 273.0f), qsoil(4 * n2, 0.11f);
+            // i=0: open water (land_mask=0.0, soil_type=0, z0=0.0005, qsoil=0.11 -> MUST stay untouched!)
+            // i=1: fractional coast (land_mask=0.25, legacy soil_type=0, z0=0.0005, qsoil=0.11 -> MUST populate & floor!)
+            // i=2: cold moist land (land_mask=1.0, qsoil=0.11 < 0.14 -> MUST floor to >=0.18!)
+            // i=3: cold arid desert (land_mask=1.0, soil_avail=0.10, qsoil=0.11 -> MUST stay 0.11!)
+            for (int j = 0; j < ny; ++j) {
+                lm2[j * nx + 0] = 0.0f;  stype2[j * nx + 0] = 0.0f; z02[j * nx + 0] = 0.0005f;
+                lm2[j * nx + 1] = 0.25f; stype2[j * nx + 1] = 0.0f; z02[j * nx + 1] = 0.0005f;
+                lm2[j * nx + 2] = 1.0f;  stype2[j * nx + 2] = 4.0f; z02[j * nx + 2] = 0.05f;
+                lm2[j * nx + 3] = 1.0f;  beta2[j * nx + 3] = 0.10f; stype2[j * nx + 3] = 1.0f;
+            }
+            nc_put_var_float(ncid, vu, z3.data());
+            nc_put_var_float(ncid, vv, z3.data());
+            nc_put_var_float(ncid, vth, th3.data());
+            nc_put_var_float(ncid, vqv, qv3.data());
+            nc_put_var_float(ncid, vht, z2.data());
+            nc_put_var_float(ncid, vlm, lm2.data());
+            nc_put_var_float(ncid, vsst, sst2.data());
+            nc_put_var_float(ncid, vbeta, beta2.data());
+            nc_put_var_float(ncid, vstype, stype2.data());
+            nc_put_var_float(ncid, vz0, z02.data());
+            nc_put_var_float(ncid, vt2, t2.data());
+            nc_put_var_float(ncid, vq2, q2.data());
+            nc_put_var_float(ncid, vts, ts.data());
+            nc_put_var_float(ncid, vsn, sn.data());
+            nc_put_var_float(ncid, vtsoil, tsoil.data());
+            nc_put_var_float(ncid, vqsoil, qsoil.data());
+            nc_close(ncid);
+        }
+        echo::io::CaseMetadata cmeta;
+        std::unique_ptr<echo::Grid> lg;
+        std::unique_ptr<echo::ReferenceState> lr;
+        std::unique_ptr<echo::State> ls;
+        const bool ok_load = echo::io::load_init_netcdf(init_nc, 1, cmeta, lg, lr, ls);
+        std::error_code ec;
+        std::filesystem::remove(init_nc, ec);
+        if (ok_load) {
+            auto h_qs = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ls->sfc.q_soil);
+            auto h_st = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ls->sfc.soil_type);
+            auto h_z0 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ls->sfc.z0_land);
+            const int ng = lg->cfg.ng;
+            const double qs_wat  = static_cast<double>(h_qs(0, 0, ng, ng + 0));
+            const double qs_cst  = static_cast<double>(h_qs(0, 0, ng, ng + 1));
+            const double qs_lnd  = static_cast<double>(h_qs(0, 0, ng, ng + 2));
+            const double qs_des  = static_cast<double>(h_qs(0, 0, ng, ng + 3));
+            const int st_wat = h_st(ng, ng + 0);
+            const int st_cst = h_st(ng, ng + 1);
+            const double z0_wat = static_cast<double>(h_z0(ng, ng + 0));
+            const double z0_cst = static_cast<double>(h_z0(ng, ng + 1));
+            check_cond(std::abs(qs_wat - 0.11) < 1.0e-5 && st_wat == 0 && std::abs(z0_wat - 0.0005) < 1.0e-6 &&
+                       st_cst == 4 && z0_cst >= 0.005 && qs_cst >= 0.18 &&
+                       qs_lnd >= 0.18 && std::abs(qs_des - 0.11) < 1.0e-5,
+                       "P1-S-QSOIL & P0-S-COAST: fractional coast populated, qs<0.14 floored, open-water & desert untouched",
+                       "wat_qs=" + fmt_fix(qs_wat, 3) + ", cst_qs=" + fmt_fix(qs_cst, 3) +
+                       ", lnd_qs=" + fmt_fix(qs_lnd, 3) + ", des_qs=" + fmt_fix(qs_des, 3));
+        } else {
+            check_cond(false, "P1-S-QSOIL & P0-S-COAST: load_init_netcdf succeeded");
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1362,6 +1704,7 @@ int main(int argc, char* argv[]) {
         test_perturbation_builder_and_stepper();
         test_displaced_cold_front_assimilation();
         test_adapters_and_geps_io();
+        test_v534_da_and_io_fixes();
     }
     Kokkos::finalize();
 

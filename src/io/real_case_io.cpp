@@ -179,6 +179,109 @@ void rotate_lcc_winds_to_earth_2d_f32(const View2D<Real>& u_in,
         });
 }
 
+// Namespace-scope fetcher for NVCC-clean GPU GOES ABI Band 13 (10.35 um) BT computation (0 extra SMEM)
+struct ForecastAbiIr103Fetcher {
+    int e, gj, gi;
+    double cp_rd;
+    bool has_2cat;
+    ReferenceState::RefView thbar, pibar, rhobar;
+    Grid::MetricView dz_s;
+    View4D<Real> thp, pip, qv;
+    View4D<StorageReal> qc, qi, qi2, qr;
+
+    ECHO_INLINE void operator()(int k, double& Tk, double& qvk, double& qck,
+                                double& qik, double& qrk, double& pfk, double& amk) const {
+        const double pi_k = Kokkos::max(0.05, static_cast<double>(pibar(k, gj, gi) + pip(e, k, gj, gi)));
+        const double th_k = Kokkos::max(150.0, static_cast<double>(thbar(k, gj, gi) + thp(e, k, gj, gi)));
+        Tk  = th_k * pi_k;
+        pfk = Kokkos::pow(pi_k, cp_rd);
+        qvk = Kokkos::max(0.0, static_cast<double>(qv(e, k, gj, gi)));
+        qck = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qc(e, k, gj, gi))));
+        double qi_tot = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi(e, k, gj, gi))));
+        if (has_2cat) {
+            qi_tot += Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi2(e, k, gj, gi))));
+        }
+        qik = qi_tot;
+        qrk = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qr(e, k, gj, gi))));
+        amk = Kokkos::max(0.0, static_cast<double>(rhobar(k, gj, gi) * dz_s(k, gj, gi)));
+    }
+};
+
+// v5.3.4 P1-FEAT-IR13: On-GPU simulated GOES ABI Band 13 (10.3 um) all-sky brightness temperature [K].
+// Uses existing zero-stack abi::eval_column_bt_allsky_stream (BF16-safe StorageReal, 0 extra SMEM).
+void compute_bt_ir103_mean_2d(const Grid& grid,
+                              const ReferenceState& ref,
+                              const State& state,
+                              View2D<Real>& out_bt) {
+    const int ne = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
+    const int nz = grid.cfg.nz;
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+    const double inv_ne = 1.0 / static_cast<double>(ne);
+    const double cp_rd  = double(phys::cp) / double(phys::Rd);
+    const bool has_2cat = state.has_p3_2cat();
+    const bool use_goes_geom = grid.cfg.enable_map_factors;
+
+    auto thbar  = ref.theta_bar;
+    auto pibar  = ref.pi_bar;
+    auto rhobar = ref.rho_bar;
+    auto dz_s   = grid.dz_s;
+    auto lat_v  = grid.lat;
+    auto lon_v  = grid.lon;
+    auto thp    = state.theta_p;
+    auto pip    = state.pi_p;
+    auto qv     = state.qv;
+    auto qc     = state.qc;
+    auto qi     = state.qi;
+    auto qi2    = state.qi2;
+    auto qr     = state.qr;
+    auto tskin  = state.sfc.t_skin;
+    auto lm     = state.sfc.land_mask;
+    auto snow   = state.sfc.snow_swe;
+    auto em_lnd = state.sfc.emiss_land;
+
+    Kokkos::parallel_for(
+        "fw.bt_ir103_mean",
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {ng, ng}, {ng + ny, ng + nx}),
+        KOKKOS_LAMBDA(int gj, int gi) {
+            double zen_deg = 0.0;
+            if (use_goes_geom) {
+                // GOES-East (GOES-19) geostationary sub-satellite point (0 deg, -75.2 deg)
+                // Clamped to <= 66.4 deg (sec_theta <= 2.5) for numerical safety at extreme limbs.
+                constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
+                constexpr double kSatRatio = 42164.16 / 6371.0;
+                const double phi  = static_cast<double>(lat_v(gj, gi)) * kDeg2Rad;
+                const double dlam = (static_cast<double>(lon_v(gj, gi)) - (-75.2)) * kDeg2Rad;
+                if (Kokkos::isfinite(phi) && Kokkos::isfinite(dlam)) {
+                    const double cos_psi = Kokkos::max(-1.0, Kokkos::min(1.0, Kokkos::cos(phi) * Kokkos::cos(dlam)));
+                    const double sin_psi = Kokkos::sqrt(Kokkos::max(0.0, 1.0 - cos_psi * cos_psi));
+                    const double zen_rad = Kokkos::atan2(kSatRatio * sin_psi, kSatRatio * cos_psi - 1.0);
+                    zen_deg = Kokkos::max(0.0, Kokkos::min(66.4, zen_rad / kDeg2Rad));
+                }
+            }
+            const double fl = Kokkos::max(0.0, Kokkos::min(1.0, static_cast<double>(lm(gj, gi))));
+            const double em_base = Kokkos::max(0.85, Kokkos::min(0.995, static_cast<double>(em_lnd(gj, gi))));
+            double bt_sum = 0.0;
+            for (int e = 0; e < ne; ++e) {
+                const double sn = Kokkos::max(0.0, static_cast<double>(snow(e, gj, gi)));
+                const double fs = Kokkos::min(1.0, sn / 25.0);
+                const double em_l = em_base +
+                                    Kokkos::max(0.0, (fs - 0.2) / 0.8) * Kokkos::max(0.0, 0.985 - em_base);
+                const double em_sfc = fl * em_l + (1.0 - fl) * 0.985;
+                const double ts_raw = static_cast<double>(tskin(e, gj, gi));
+                const double ts_k   = Kokkos::isfinite(ts_raw) ? Kokkos::max(170.0, Kokkos::min(360.0, ts_raw)) : 275.0;
+                const ForecastAbiIr103Fetcher fetch{e, gj, gi, cp_rd, has_2cat,
+                                                    thbar, pibar, rhobar, dz_s,
+                                                    thp, pip, qv, qc, qi, qi2, qr};
+                const double bt_e = abi::eval_column_bt_allsky_stream(3, nz, fetch, ts_k, em_sfc, zen_deg);
+                bt_sum += Kokkos::isfinite(bt_e) ? bt_e : 250.0;
+            }
+            out_bt(gj, gi) = static_cast<Real>(bt_sum * inv_ne);
+        });
+}
+
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
 
 struct RawCompactLBC {
@@ -929,6 +1032,42 @@ bool load_init_netcdf(const std::string& path,
     auto h_sst   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.sst);
     auto h_stype = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.soil_type);
     auto h_beta  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.soil_avail);
+    auto h_z0_i  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.z0_land);
+    auto h_alb_i = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.albedo_land);
+    auto h_em_i  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state->sfc.emiss_land);
+    bool coastal_props_patched = false;
+    for (int j = 0; j < ny_tot; ++j) {
+        for (int i = 0; i < nx_tot; ++i) {
+            // v5.3.4 P0-S-COAST: ensure fractional coastal cells (land_mask > 0.01) have valid
+            // land-tile properties while keeping pure open-water cells (land_mask == 0.0) 0-ULP untouched.
+            if (h_land(j, i) > Real(0.01)) {
+                if (h_stype(j, i) == 0) { h_stype(j, i) = 4; coastal_props_patched = true; }
+                if (!std::isfinite(static_cast<double>(h_z0_i(j, i))) || h_z0_i(j, i) < Real(0.005)) {
+                    h_z0_i(j, i) = Real(0.05);
+                    coastal_props_patched = true;
+                }
+                if (!std::isfinite(static_cast<double>(h_alb_i(j, i))) || h_alb_i(j, i) < Real(0.05)) {
+                    h_alb_i(j, i) = Real(0.18);
+                    coastal_props_patched = true;
+                }
+                if (!std::isfinite(static_cast<double>(h_em_i(j, i))) || h_em_i(j, i) < Real(0.80)) {
+                    h_em_i(j, i) = Real(0.96);
+                    coastal_props_patched = true;
+                }
+                if (!std::isfinite(static_cast<double>(h_beta(j, i))) || h_beta(j, i) <= Real(0.0)) {
+                    h_beta(j, i) = Real(0.45);
+                    coastal_props_patched = true;
+                }
+            }
+        }
+    }
+    if (coastal_props_patched) {
+        Kokkos::deep_copy(state->sfc.soil_type,   h_stype);
+        Kokkos::deep_copy(state->sfc.z0_land,     h_z0_i);
+        Kokkos::deep_copy(state->sfc.albedo_land, h_alb_i);
+        Kokkos::deep_copy(state->sfc.emiss_land,  h_em_i);
+        Kokkos::deep_copy(state->sfc.soil_avail,  h_beta);
+    }
     auto h_tsoil = Kokkos::create_mirror_view(state->sfc.t_soil);
     auto h_qsoil = Kokkos::create_mirror_view(state->sfc.q_soil);
     auto h_snow   = Kokkos::create_mirror_view(state->sfc.snow_swe);
@@ -955,7 +1094,10 @@ bool load_init_netcdf(const std::string& path,
             Real t_air0 = th_0 * pi_0;
             // Hydrostatic lapse-adjusted sensible 2m temperature from z1 (~30 m AGL) -> 2 m AGL
             Real t_air2m = t_air0 + static_cast<Real>(phys::g / phys::cp) * std::max(Real(0.0), z1_agl - Real(2.0));
-            const bool is_land = (h_land(j, i) > Real(0.5));
+            const Real f_land = std::max(Real(0.0), std::min(Real(1.0), h_land(j, i)));
+            const bool is_land       = (f_land > Real(0.5));
+            const bool has_land_tile = (f_land > Real(0.01));
+            const bool has_water_tile = (f_land < Real(0.99));
             const bool file_has_t2m = (has_t2m && v_t2m.size() == n2);
             Real t2_val = file_has_t2m ? static_cast<Real>(v_t2m[id2]) : t_air2m;
             // Guard against legacy echo_prep.py files that stored potential temp (theta[0] - 0.5)
@@ -990,20 +1132,20 @@ bool load_init_netcdf(const std::string& path,
             const bool use_sncov = (has_snow_cover && v_snow_cover.size() == n2);
             const Real sndep_v   = use_sndep ? std::max(Real(0.0), static_cast<Real>(v_snow_depth[id2])) : Real(0.0);
             const Real sncov_v   = use_sncov ? std::max(Real(0.0), std::min(Real(1.0), static_cast<Real>(v_snow_cover[id2]))) : Real(0.0);
-            if (is_land) {
+            if (has_land_tile) {
                 if (use_sndep && snow_v <= Real(0.0) && sndep_v > Real(1.0e-4)) {
                     snow_v = sndep_v * Real(240.0);
                 } else if (!has_snow && !use_sndep && use_sncov && sncov_v > Real(0.5)) {
                     snow_v = Real(25.0) * sncov_v;
                 }
             }
-            const bool set_rhosn = (is_land && use_sndep && snow_v > Real(1.0e-3) && sndep_v > Real(1.0e-4));
+            const bool set_rhosn = (has_land_tile && use_sndep && snow_v > Real(1.0e-3) && sndep_v > Real(1.0e-4));
             const Real rhosn_v   = set_rhosn
                 ? std::max(Real(80.0), std::min(Real(450.0), snow_v / sndep_v))
                 : Real(240.0);
-            const bool set_tsn0 = (is_land && has_tsnow0 && v_tsnow0.size() == n2 &&
+            const bool set_tsn0 = (has_land_tile && has_tsnow0 && v_tsnow0.size() == n2 &&
                                    std::isfinite(v_tsnow0[id2]) && v_tsnow0[id2] > 150.0f && v_tsnow0[id2] < 320.0f);
-            const bool set_tsn1 = (is_land && has_tsnow1 && v_tsnow1.size() == n2 &&
+            const bool set_tsn1 = (has_land_tile && has_tsnow1 && v_tsnow1.size() == n2 &&
                                    std::isfinite(v_tsnow1[id2]) && v_tsnow1[id2] > 150.0f && v_tsnow1[id2] < 320.0f);
             Real tsn0_v   = set_tsn0
                 ? ((snow_v > Real(0.0)) ? std::min(Real(273.15), static_cast<Real>(v_tsnow0[id2]))
@@ -1013,17 +1155,19 @@ bool load_init_netcdf(const std::string& path,
                 ? ((snow_v > Real(0.0)) ? std::min(Real(273.15), static_cast<Real>(v_tsnow1[id2]))
                                         : static_cast<Real>(v_tsnow1[id2]))
                 : Real(-1.0);
-            const bool set_lkml = (!is_land && has_tlakeml && v_tlakeml.size() == n2 &&
+            const bool set_lkml = (has_water_tile && has_tlakeml && v_tlakeml.size() == n2 &&
                                    std::isfinite(v_tlakeml[id2]) && v_tlakeml[id2] > 250.0f && v_tlakeml[id2] < 330.0f);
             const Real lkml_v   = set_lkml ? static_cast<Real>(v_tlakeml[id2]) : Real(-1.0);
-            const bool set_hice = (!is_land && has_hice && v_hice.size() == n2 &&
+            const bool set_hice = (has_water_tile && has_hice && v_hice.size() == n2 &&
                                    std::isfinite(v_hice[id2]) && v_hice[id2] >= 0.0f);
             const Real hice_v   = set_hice ? std::max(Real(0.0), std::min(Real(5.0), static_cast<Real>(v_hice[id2])))
                                            : Real(0.0);
             // Always initialize missing land skin/soil temperature from true sensible t_air2m (not potential temp!)
             Real tsk_v  = (has_tskin && v_tskin.size() == n2)
                               ? static_cast<Real>(v_tskin[id2])
-                              : (is_land ? t_air2m : h_sst(j, i));
+                              : (has_land_tile
+                                     ? (has_water_tile ? (f_land * t_air2m + (Real(1.0) - f_land) * h_sst(j, i)) : t_air2m)
+                                     : h_sst(j, i));
             // Cold-start land t_skin consistency: if raw driver t_skin is anomalously colder than t2m
             // (< t2m - 1.5 K), blend halfway toward t2m before snow/soil equilibration & sync_surface_ic_diagnostics.
             if (!has_w && is_land && tsk_v < t2_val - Real(1.5)) {
@@ -1044,7 +1188,7 @@ bool load_init_netcdf(const std::string& path,
             bool single_lvl_soil = false;
             bool has_ts1_eff = false;
             Real ts1_eff = Real(273.15);
-            if (!has_w && is_land && has_tsoil && v_tsoil.size() == nsoil2) {
+            if (!has_w && has_land_tile && has_tsoil && v_tsoil.size() == nsoil2) {
                 const size_t sid1 = (static_cast<size_t>(1) * ny + j0) * nx + i0;
                 const size_t sid2 = (static_cast<size_t>(2) * ny + j0) * nx + i0;
                 const size_t sid3 = (static_cast<size_t>(3) * ny + j0) * nx + i0;
@@ -1061,10 +1205,11 @@ bool load_init_netcdf(const std::string& path,
             Real tsk_init = tsk_v;
             Real f_sn_ic = Real(0.0);
             Real t_snow_top_ic = tsk_v;
-            if (!has_w && is_land && snow_v > Real(1.0)) {
+            if (!has_w && has_land_tile && snow_v > Real(1.0)) {
                 f_sn_ic = std::min(Real(1.0), snow_v / Real(25.0));
                 t_snow_top_ic = std::min(Real(273.15), tsk_v);
-                tsk_init = (Real(1.0) - f_sn_ic) * tsk_v + f_sn_ic * t_snow_top_ic;
+                const Real f_sn_skin = f_land * f_sn_ic;
+                tsk_init = (Real(1.0) - f_sn_skin) * tsk_v + f_sn_skin * t_snow_top_ic;
             }
 
             for (int e = 0; e < ne; ++e) {
@@ -1093,18 +1238,22 @@ bool load_init_netcdf(const std::string& path,
                     : Real(1.0);
                 const Real f_moist_eff = (snow_v > Real(0.0)) ? Real(1.0) : f_moist_aridity;
                 const Real q_cold_floor = wilt_loc + Real(0.35) * f_moist_eff * (fc_loc - wilt_loc);
+                const Real t_soil_fallback = (has_land_tile && has_water_tile) ? t2_val : tsk_init;
                 for (int s = 0; s < SurfaceState::N_SOIL; ++s) {
                     size_t sid = (static_cast<size_t>(s) * ny + j0) * nx + i0;
                     Real ts_val = (has_tsoil && v_tsoil.size() == nsoil2)
                                       ? static_cast<Real>(v_tsoil[sid])
-                                      : tsk_init;
+                                      : t_soil_fallback;
+                    if (has_land_tile && (!std::isfinite(static_cast<double>(ts_val)) || ts_val < Real(180.0))) {
+                        ts_val = t_soil_fallback;
+                    }
                     if (single_lvl_soil) {
                         if (s == 0) {
                             // Equilibrate lagged coarse topsoil with cold-start skin on snow-free fraction,
                             // while preserving the ~0 C sub-snow geothermal soil buffer under snowpack.
                             const Real t_eq = (f_sn_ic > Real(0.0))
-                                                  ? ((Real(1.0) - f_sn_ic) * tsk_init + f_sn_ic * std::min(ts_val, Real(273.15)))
-                                                  : tsk_init;
+                                                  ? ((Real(1.0) - f_sn_ic) * t_soil_fallback + f_sn_ic * std::min(ts_val, Real(273.15)))
+                                                  : t_soil_fallback;
                             ts_val = Real(0.45) * ts_val + Real(0.55) * t_eq;
                         } else if (ts_val < Real(274.65)) {
                             // Physical zero-curtain & annual thermal-damping depth for winter single-level dumps:
@@ -1116,7 +1265,7 @@ bool load_init_netcdf(const std::string& path,
                     // Over snowpack (cold-start only), heal crushed cached t_soil[0] (< min(273.15, ts1_eff) - 1 K)
                     // toward min(273.15, ts1_eff) (preserving genuine permafrost where ts1_eff itself is cold),
                     // and cap warm sub-snow soil (> 273.15 K) down to 273.15 K on the snow-covered fraction.
-                    if (!has_w && s == 0 && is_land && f_sn_ic > Real(0.0)) {
+                    if (!has_w && s == 0 && has_land_tile && f_sn_ic > Real(0.0)) {
                         if (has_ts1_eff) {
                             const Real t_sub_ref = std::min(Real(273.15), ts1_eff);
                             if (ts_val < t_sub_ref - Real(1.0)) {
@@ -1132,11 +1281,14 @@ bool load_init_netcdf(const std::string& path,
                     Real qs_val = (has_qsoil && v_qsoil.size() == nsoil2)
                                       ? static_cast<Real>(v_qsoil[sid])
                                       : Real(0.28);
-                    // Cold-start frozen/moist soil guard: when GDPS delivers liquid-only frozen soil
-                    // crushed below wilting point (< 0.08) over cold or snow-covered land, floor to
-                    // field-relevant moisture while leaving warm AND cold arid deserts untouched.
-                    if (!has_w && is_land && has_qsoil && v_qsoil.size() == nsoil2 &&
-                        f_moist_eff > Real(0.0) && qs_val < Real(0.08) &&
+                    if (has_land_tile && (!std::isfinite(static_cast<double>(qs_val)) || qs_val <= Real(0.0))) {
+                        qs_val = (f_moist_eff > Real(0.0)) ? q_cold_floor : Real(0.24);
+                    }
+                    // Cold-start frozen/moist soil guard (v5.3.4 P1-S-QSOIL): when GDPS delivers liquid-only
+                    // frozen soil crushed below/near wilting point (< 0.14) over cold or snow-covered land,
+                    // floor to field-relevant moisture while leaving warm AND cold arid deserts untouched.
+                    if (!has_w && has_land_tile && has_qsoil && v_qsoil.size() == nsoil2 &&
+                        f_moist_eff > Real(0.0) && qs_val < Real(0.14) &&
                         (ts_val < Real(276.0) || ts0_ref < Real(276.0) || snow_v > Real(0.0))) {
                         qs_val = std::max(qs_val, q_cold_floor);
                     }
@@ -1183,10 +1335,12 @@ bool load_init_netcdf(const std::string& path,
             if (z_agl >= z_blend_top) { w_bl = 0.0; return 1.0; }
             double z0_base = std::max(5.0e-4, static_cast<double>(h_z0(j, i)));
             double z0_eff = 0.0005;
-            if (h_land(j, i) > Real(0.5)) {
+            if (h_land(j, i) > Real(0.01)) {
+                const double fl = std::max(0.0, std::min(1.0, static_cast<double>(h_land(j, i))));
                 double f_sn = std::min(1.0, static_cast<double>(h_snow(0, j, i)) / 25.0);
                 double z0_sn = std::max(0.005, 0.55 * z0_base);
-                z0_eff = (1.0 - f_sn) * z0_base + f_sn * z0_sn;
+                double z0_l = (1.0 - f_sn) * z0_base + f_sn * z0_sn;
+                z0_eff = (fl >= 0.999) ? z0_l : std::exp(fl * std::log(z0_l) + (1.0 - fl) * std::log(0.0005));
             }
             z0_eff = std::max(1.0e-4, std::min(0.25 * z_agl, z0_eff));
             double z10 = std::max(2.0 * z0_eff, 10.0);
@@ -3784,9 +3938,14 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
             return std::max(1.0e-6, 0.622 * es / std::max(100.0, p_k - es));
         };
         const double qs0 = ref_qsat(0);
+        double prev_qz = 1.0;
         for (int k = 0; k < nz; ++k) {
             const double frac = ref_qsat(k) / std::max(1.0e-6, qs0);
-            h_qz(k) = std::max(0.03, std::min(1.0, frac));
+            // v5.3.4 P0-D1: lower B_stat qv_z_scale floor 0.03 -> 0.003 with monotonic
+            // stratospheric guard to prevent upper-trop WV prior variance explosion.
+            const double capped = std::min(prev_qz, std::min(1.0, frac));
+            h_qz(k) = std::max(0.003, capped);
+            prev_qz = capped;
         }
         Kokkos::deep_copy(aux.qv_z_scale, h_qz);
     }
@@ -5045,7 +5204,7 @@ void add_varbc_term(int n_obs, const View1D<VarObsItem>& d_obs, const VarBCOp& v
     });
 }
 
-double dot_ctrl(const VarCtrl& a, const VarCtrl& b) {
+double dot_ctrl_weighted(const VarCtrl& a, const VarCtrl& b, double w_syn, double w_sfc) {
     double s1 = 0.0, s2 = 0.0, s3 = 0.0;
     auto aps = a.ps, bps = b.ps;
     Kokkos::parallel_reduce("var3d.dps", make_policy_2d(aps.extent_int(0), aps.extent_int(1)),
@@ -5057,7 +5216,11 @@ double dot_ctrl(const VarCtrl& a, const VarCtrl& b) {
     auto as = a.sfc, bs = b.sfc;
     Kokkos::parallel_reduce("var3d.dsfc", make_policy_3d({0, 0, 0}, {4, as.extent_int(1), as.extent_int(2)}),
         KOKKOS_LAMBDA(int c, int j, int i, double& l) { l += as(c, j, i) * bs(c, j, i); }, s3);
-    return s1 + s2 + s3;
+    return w_syn * (s1 + s2) + w_sfc * s3;
+}
+
+double dot_ctrl(const VarCtrl& a, const VarCtrl& b) {
+    return dot_ctrl_weighted(a, b, 1.0, 1.0);
 }
 
 double dot_phys(const VarPhys& a, const VarPhys& b) {
@@ -5544,10 +5707,9 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
             d_status(m) = -1;
             return;
         }
-        // Zero c_tskin for all WV channels (ch < 3) so WV bands never leak into land T2m/t_skin/t_soil,
-        // and on cloudy IR103 departures (d_bc < -6 K) or clear-column IR103 cloud-vs-clear mismatch.
-        const bool cld_mismatch_sfc = (ch == 3 && lwp_iwp < 1.0e-4 && (bt_obs - bias_bg) < ts_m - 6.0);
-        const bool zero_tskin_sens  = (ch < 3) || (d_bc < -6.0) || cld_mismatch_sfc;
+        // v5.3.4 P1-D4: Zero c_tskin for all WV channels (ch < 3) AND for ABI_IR103 over land
+        // (fl > 0.01) or cold departures (d_bc < -2 K) so undetected thin cirrus never directly cools sfc(0) (T2m).
+        const bool zero_tskin_sens  = (ch < 3) || (fl > 0.01) || (d_bc < -2.0);
         // Geer & Bauer (2011) symmetric cloud-error inflation: sigma_o = hypot(sig0, 0.5*(C_obs + C_bg))
         const double sig0   = Kokkos::max(1.0e-5, static_cast<double>(o.error_std));
         const double c_obs  = Kokkos::max(0.0, bt_clr - (bt_obs - bias_bg));
@@ -6622,9 +6784,12 @@ inline void apply_M_rpcg(int n_obs,
     const bool do_dual_res = (beta_dual > 1.0e-12 && dual_res_op != nullptr &&
                               dual_res_op->is_initialized() && dual_res_op->n_ens() >= 2 &&
                               g_dual_f5.size() > 0);
+    // v5.3.4 P0-D2: DualRes zeroes dx_tmp.sfc, so preserve full static B_sfc variance when no 3D/4D eaux is active.
+    const double w_sfc_stat = do_ens ? w_stat : 1.0;
+    const bool do_sfc_stat  = (w_sfc_stat > 1.0e-12);
 
     // 1. Shared H^T(y_r) for static U_s, 3DEnVar U_e, and Dual-Res B_ens_dual
-    if (do_stat || do_ens3d || do_dual_res) {
+    if (do_stat || do_sfc_stat || do_ens3d || do_dual_res) {
         apply_H_adj(n_obs, d_obs, aux, y_r, dx_tmp);
         if (do_dual_res) {
             Kokkos::deep_copy(g_dual_f5, dx_tmp.f3);
@@ -6632,15 +6797,33 @@ inline void apply_M_rpcg(int n_obs,
         if (do_ens3d) {
             apply_U_ens_adj(*eaux, grid, dx_tmp, *ve_tmp);
         }
-        if (do_stat) {
+        if (do_stat || do_sfc_stat) {
             apply_K_bal_adj(aux, dx_tmp, w_tmp);
             apply_B_half_adj_inplace(aux, grid, w_tmp);
             apply_B_half_inplace(aux, grid, w_tmp);
             apply_K_bal(aux, w_tmp, dx_tmp);
-            apply_H(n_obs, d_obs, aux, dx_tmp, y_part);
-            Kokkos::parallel_for("var3d.acc_stat", n_obs, KOKKOS_LAMBDA(int m) {
-                y_acc(m) += w_stat * y_part(m);
-            });
+            if (std::abs(w_sfc_stat - w_stat) <= 1.0e-12) {
+                apply_H(n_obs, d_obs, aux, dx_tmp, y_part);
+                Kokkos::parallel_for("var3d.acc_stat", n_obs, KOKKOS_LAMBDA(int m) {
+                    y_acc(m) += w_stat * y_part(m);
+                });
+            } else {
+                auto df3 = dx_tmp.f3; auto dsfc = dx_tmp.sfc;
+                if (std::abs(w_stat - 1.0) > 1.0e-12) {
+                    Kokkos::parallel_for("var3d.m_sc_f3",
+                        make_policy_4d({0, 0, 0, 0}, {5, aux.nz, aux.ny_s, aux.nx_s}),
+                        KOKKOS_LAMBDA(int c, int k, int j, int i) { df3(c, k, j, i) *= w_stat; });
+                }
+                if (std::abs(w_sfc_stat - 1.0) > 1.0e-12) {
+                    Kokkos::parallel_for("var3d.m_sc_sfc",
+                        make_policy_3d({0, 0, 0}, {4, aux.ny, aux.nx}),
+                        KOKKOS_LAMBDA(int c, int j, int i) { dsfc(c, j, i) *= w_sfc_stat; });
+                }
+                apply_H(n_obs, d_obs, aux, dx_tmp, y_part);
+                Kokkos::parallel_for("var3d.acc_stat_blk", n_obs, KOKKOS_LAMBDA(int m) {
+                    y_acc(m) += y_part(m);
+                });
+            }
         }
         if (do_ens3d) {
             apply_L_half_inplace(*eaux, grid, *ve_tmp);
@@ -7214,6 +7397,8 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         const bool do_ens     = (beta_ens_eff > 1.0e-12 && eaux_ptr != nullptr && ve_tmp != nullptr);
         const bool do_ens3d   = (do_ens && !eaux.has_4d);
         const bool do_ens4d   = (do_ens && eaux.has_4d);
+        const double w_sfc_stat = do_ens ? w_stat : 1.0;
+        const bool do_sfc_stat  = (w_sfc_stat > 1.0e-12);
         const da::DualResEnVarOp* dual_ptr = do_dual_res ? cfg.dual_res_op : nullptr;
 
         det3dvar::VarCtrl w_tmp("var3d.w", nz, ny_s, nx_s, ny, nx);
@@ -7269,7 +7454,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                 // Compute H_k(dx_tot) on GPU BEFORE RPCG reuses dx_tmp as scratch (0 B extra VarPhys!).
                 // For FGAT/4DEnVar trajectories, y_acc already holds exact H_traj(dx_tot) + P*(beta_cur - beta_bg)!
                 if (!has_fgat_traj) {
-                    if (do_stat || do_ens3d || do_dual_res) {
+                    if (do_stat || do_sfc_stat || do_ens3d || do_dual_res) {
                         det3dvar::apply_H(n_obs, d_obs, aux, dx_tmp, y_part);
                     } else {
                         Kokkos::deep_copy(y_part, 0.0);
@@ -7459,7 +7644,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             Kokkos::deep_copy(dx_tmp.f3, 0.0);
             Kokkos::deep_copy(dx_tmp.sfc, 0.0);
 
-            if (do_stat || do_ens3d || do_dual_res) {
+            if (do_stat || do_sfc_stat || do_ens3d || do_dual_res) {
                 det3dvar::apply_H_adj(n_obs, d_obs, aux, y_r, dx_tmp);
                 if (do_dual_res) {
                     Kokkos::deep_copy(g_dual_f5, dx_tmp.f3);
@@ -7468,20 +7653,23 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                     det3dvar::apply_U_ens_adj(eaux, grid, dx_tmp, *ve_tmp);
                     v_norm2 += beta_ens_eff * det3dvar::dot_ens_ctrl(*ve_tmp, *ve_tmp);
                 }
-                if (do_stat) {
+                if (do_stat || do_sfc_stat) {
                     det3dvar::apply_K_bal_adj(aux, dx_tmp, w_tmp);
                     det3dvar::apply_B_half_adj_inplace(aux, grid, w_tmp);
-                    v_norm2 += w_stat * det3dvar::dot_ctrl(w_tmp, w_tmp);
+                    v_norm2 += det3dvar::dot_ctrl_weighted(w_tmp, w_tmp, w_stat, w_sfc_stat);
                     det3dvar::apply_B_half_inplace(aux, grid, w_tmp);
                     det3dvar::apply_K_bal(aux, w_tmp, dx_tmp);
                     if (w_stat < 1.0 - 1.0e-12) {
-                        auto df3 = dx_tmp.f3; auto dsfc = dx_tmp.sfc;
+                        auto df3 = dx_tmp.f3;
                         Kokkos::parallel_for("var3d.sc_dx3",
                             make_policy_4d({0, 0, 0, 0}, {5, nz, ny_s, nx_s}),
                             KOKKOS_LAMBDA(int c, int k, int j, int i) { df3(c, k, j, i) *= w_stat; });
+                    }
+                    if (w_sfc_stat < 1.0 - 1.0e-12) {
+                        auto dsfc = dx_tmp.sfc;
                         Kokkos::parallel_for("var3d.sc_dxs",
                             make_policy_3d({0, 0, 0}, {4, ny, nx}),
-                            KOKKOS_LAMBDA(int c, int j, int i) { dsfc(c, j, i) *= w_stat; });
+                            KOKKOS_LAMBDA(int c, int j, int i) { dsfc(c, j, i) *= w_sfc_stat; });
                     }
                 } else {
                     Kokkos::deep_copy(dx_tmp.f3, 0.0);
@@ -7489,7 +7677,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                 }
             }
 
-            bool dx_has_content = do_stat;
+            bool dx_has_content = (do_stat || do_sfc_stat);
             if (do_ens3d) {
                 det3dvar::apply_L_half_inplace(eaux, grid, *ve_tmp);
                 det3dvar::apply_U_ens_from_alpha(eaux, *ve_tmp, dx_tmp, beta_ens_eff, /*accumulate=*/dx_has_content);
@@ -11584,6 +11772,7 @@ bool ForecastWriter::create(const std::string& path,
     v_u500_mean_ = v_v500_mean_ = -1;
     v_pblh_mean_ = v_hfx_mean_ = v_lhfx_mean_ = v_sw_down_mean_ = v_t_skin_mean_ = -1;
     v_dbz_mean_ = v_dbz_max_ = v_dbz_1km_mean_ = v_prob_dbz40_ = -1;
+    v_bt_ir103_mean_ = -1;
     v_dbz_pmm_ = v_dbz_med_ = v_precip_pmm_ = -1;
     v_nmep_dbz40_ = v_nmep_dbz35_ = v_nmep_uh75_ = v_nmep_p10_ = -1;
     v_uh_mean_ = v_uh03_mean_ = v_prob_uh75_ = -1;
@@ -11704,6 +11893,9 @@ bool ForecastWriter::create(const std::string& path,
     def3("pblh_mean", "m", v_pblh_mean_);
     def3("dbz_comp_mean", "dBZ", v_dbz_mean_);
     def3("dbz_comp_max", "dBZ", v_dbz_max_);
+    def3("bt_ir103_mean", "K", v_bt_ir103_mean_);
+    put_text_att(ncid_, v_bt_ir103_mean_, "long_name",
+                 "Simulated GOES ABI Band 13 (10.3 um) Brightness Temperature");
     def3("uh_2_5_mean", "m2 s-2", v_uh_mean_);
     def3("cape_mean", "J kg-1", v_cape_mean_);
     def3("precip_total_mean", "mm", v_precip_mean_);
@@ -12067,6 +12259,10 @@ bool ForecastWriter::append_step(double sim_time_s,
     stats_and_write(state.sfc.sw_down,  Real(200.0),  v_sw_down_mean_, -1, -1);
     stats_and_write(state.sfc.t_skin,   Real(273.15), v_t_skin_mean_, -1, -1);
     stats_and_write(diag.dbz_comp,        Real(40.0),   v_dbz_mean_, -1, v_prob_dbz40_);
+    if (v_bt_ir103_mean_ >= 0) {
+        compute_bt_ir103_mean_2d(grid, ref, state, tmp_mean_);
+        stage2d(v_bt_ir103_mean_, tmp_mean_);
+    }
     stats_and_write(diag.dbz_1km,         Real(40.0),   v_dbz_1km_mean_, -1, -1);
     stats_and_write(diag.uh_2_5,          Real(75.0),   v_uh_mean_, -1, v_prob_uh75_);
     stats_and_write(diag.uh_0_3,          Real(50.0),   v_uh03_mean_, -1, -1);

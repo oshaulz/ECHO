@@ -333,7 +333,7 @@ struct Balanced3DVarConfig {
 
     // GOES ABI radiance spatial-correlation R-inflation & Online VarBC
     double abi_corr_radius_m = 120000.0; // Spatial error-correlation radius for same-channel ABI pixels [m]
-    double abi_r_inflate_max = 6.0;      // Cap on spatial-correlation R variance inflation factor
+    double abi_r_inflate_max = 12.0;     // Cap on spatial-correlation R variance inflation factor
     bool   enable_varbc      = true;     // Jointly augment RPCG control vector with VarBC bias predictors
 
     // Automatic AMV / Mesonet QC preprocessing before variational solve
@@ -696,6 +696,7 @@ private:
     int v_u500_mean_ = -1, v_v500_mean_ = -1;
     int v_pblh_mean_ = -1, v_hfx_mean_ = -1, v_lhfx_mean_ = -1, v_sw_down_mean_ = -1, v_t_skin_mean_ = -1;
     int v_dbz_mean_ = -1, v_dbz_max_ = -1, v_dbz_1km_mean_ = -1, v_prob_dbz40_ = -1;
+    int v_bt_ir103_mean_ = -1;
     int v_dbz_pmm_ = -1, v_dbz_med_ = -1, v_precip_pmm_ = -1;
     int v_nmep_dbz40_ = -1, v_nmep_dbz35_ = -1, v_nmep_uh75_ = -1, v_nmep_p10_ = -1;
     int v_uh_mean_ = -1, v_uh03_mean_ = -1, v_prob_uh75_ = -1;

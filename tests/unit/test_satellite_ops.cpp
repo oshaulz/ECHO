@@ -1,16 +1,22 @@
 #include "core/types.hpp"
 #include "io/abi_radiance_op.hpp"
+#include "io/real_case_io.hpp"
 #include "io/satellite_ops.hpp"
 
 #include <Kokkos_Core.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
+
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+#include <netcdf.h>
+#endif
 
 namespace {
 
@@ -938,6 +944,172 @@ void test_allsky_abi() {
                "max_rel_err=" + sci_str(max_dev_err));
 }
 
+// =============================================================================
+// Test 4: ECHO v5.3.4 Simulated GOES Band 13 (bt_ir103_mean) NetCDF Round-Trip & Land IR103 Guard
+// =============================================================================
+void test_bt_ir103_netcdf_and_land_guard() {
+    std::cout << "\n=== [4] Simulated GOES Band 13 (bt_ir103_mean) & Land IR103 Guard ===\n";
+
+    echo::GridConfig gcfg;
+    gcfg.nx = 8; gcfg.ny = 8; gcfg.nz = 30; gcfg.ng = 3; gcfg.n_ens = 2;
+    gcfg.dx = 4000.0; gcfg.dy = 4000.0; gcfg.z_top = 16000.0;
+    gcfg.enable_map_factors = true;
+    gcfg.ref_lat = 35.0; gcfg.ref_lon = -95.0;
+    gcfg.truelat1 = 30.0; gcfg.truelat2 = 45.0;
+
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    ref.init_from_profile(
+        grid,
+        [](double z) { return 295.0 + 0.0035 * z; },
+        [](double z) { return 0.010 * std::exp(-z / 2500.0); },
+        echo::phys::p0);
+
+    echo::State state(gcfg);
+    state.init_moisture_from_ref(ref);
+    state.sfc.init_defaults(295.0f, 295.0f);
+    Kokkos::deep_copy(state.sfc.land_mask, echo::Real(1.0));
+    Kokkos::deep_copy(state.sfc.t_skin, echo::Real(295.0));
+    Kokkos::deep_copy(state.sfc.t2m, echo::Real(294.0));
+    Kokkos::deep_copy(state.sfc.emiss_land, echo::Real(0.97));
+    Kokkos::deep_copy(state.qc, echo::StorageReal(0.0f));
+    Kokkos::deep_copy(state.qi, echo::StorageReal(0.0f));
+    Kokkos::deep_copy(state.qr, echo::StorageReal(0.0f));
+
+    // Populate right half (i >= 4) with deep convective cloud + ice anvil + rain
+    {
+        auto h_zs = grid.host_z_s();
+        auto h_qc = Kokkos::create_mirror_view(state.qc);
+        auto h_qi = Kokkos::create_mirror_view(state.qi);
+        auto h_qr = Kokkos::create_mirror_view(state.qr);
+        for (int e = 0; e < gcfg.n_ens; ++e) {
+            for (int k = 0; k < gcfg.nz; ++k) {
+                for (int j = 0; j < gcfg.ny; ++j) {
+                    for (int i = gcfg.nx / 2; i < gcfg.nx; ++i) {
+                        const int gj = gcfg.ng + j, gi = gcfg.ng + i;
+                        const double zk = static_cast<double>(h_zs(k, gj, gi));
+                        if (zk >= 1500.0 && zk <= 5000.0) h_qc(e, k, gj, gi) = echo::StorageReal(5.0e-4f);
+                        if (zk >= 500.0  && zk <= 3500.0) h_qr(e, k, gj, gi) = echo::StorageReal(4.0e-4f);
+                        if (zk >= 7500.0 && zk <= 11500.0) h_qi(e, k, gj, gi) = echo::StorageReal(1.5e-3f);
+                    }
+                }
+            }
+        }
+        Kokkos::deep_copy(state.qc, h_qc);
+        Kokkos::deep_copy(state.qi, h_qi);
+        Kokkos::deep_copy(state.qr, h_qr);
+    }
+
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+    const std::string fcst_nc = (std::filesystem::temp_directory_path() / "echo_test_bt_ir103.nc").string();
+    {
+        echo::io::CaseMetadata meta;
+        meta.grid_cfg = gcfg;
+        meta.valid_time_utc = "2026-12-05T03:00:00Z";
+        echo::ensemble::EnsembleDiagnostics diag(gcfg);
+        echo::io::ForecastWriter writer;
+        echo::io::ForecastWriterOptions opts;
+        opts.members_mode = echo::MembersExportMode::None;
+        opts.out_profile  = echo::OutputProfile::Core;
+        const bool ok_cr = writer.create(fcst_nc, meta, grid, state, opts);
+        const bool ok_ap = ok_cr && writer.append_step(3600.0, grid, ref, state, diag);
+        writer.flush();
+        writer.close();
+        check_cond(ok_cr && ok_ap, "ForecastWriter Core profile writes bt_ir103_mean cleanly");
+    }
+
+    int ncid = -1;
+    int vid = -1;
+    bool open_ok = (nc_open(fcst_nc.c_str(), NC_NOWRITE, &ncid) == NC_NOERR);
+    bool var_ok  = open_ok && (nc_inq_varid(ncid, "bt_ir103_mean", &vid) == NC_NOERR);
+    std::string units_str, long_str;
+    std::vector<float> bt_buf(static_cast<size_t>(gcfg.ny * gcfg.nx), -999.0f);
+    if (var_ok) {
+        size_t ulen = 0, llen = 0;
+        if (nc_inq_attlen(ncid, vid, "units", &ulen) == NC_NOERR && ulen > 0) {
+            units_str.resize(ulen, '\0');
+            nc_get_att_text(ncid, vid, "units", units_str.data());
+            while (!units_str.empty() && units_str.back() == '\0') units_str.pop_back();
+        }
+        if (nc_inq_attlen(ncid, vid, "long_name", &llen) == NC_NOERR && llen > 0) {
+            long_str.resize(llen, '\0');
+            nc_get_att_text(ncid, vid, "long_name", long_str.data());
+            while (!long_str.empty() && long_str.back() == '\0') long_str.pop_back();
+        }
+        const size_t start[3] = {0, 0, 0};
+        const size_t count[3] = {1, static_cast<size_t>(gcfg.ny), static_cast<size_t>(gcfg.nx)};
+        nc_get_vara_float(ncid, vid, start, count, bt_buf.data());
+    }
+    if (open_ok) nc_close(ncid);
+    std::error_code ec;
+    std::filesystem::remove(fcst_nc, ec);
+
+    double clr_sum = 0.0, cld_sum = 0.0;
+    int clr_n = 0, cld_n = 0;
+    bool all_finite = true;
+    for (int j = 0; j < gcfg.ny; ++j) {
+        for (int i = 0; i < gcfg.nx; ++i) {
+            const float v = bt_buf[static_cast<size_t>(j * gcfg.nx + i)];
+            if (!std::isfinite(v) || v < 185.0f || v > 330.0f) all_finite = false;
+            if (i < gcfg.nx / 2) { clr_sum += v; ++clr_n; }
+            else                  { cld_sum += v; ++cld_n; }
+        }
+    }
+    const double bt_clr_mean = (clr_n > 0) ? (clr_sum / clr_n) : 0.0;
+    const double bt_cld_mean = (cld_n > 0) ? (cld_sum / cld_n) : 0.0;
+    check_cond(var_ok && units_str == "K" && !long_str.empty() && all_finite &&
+               bt_clr_mean > 275.0 && bt_clr_mean < 315.0 &&
+               bt_cld_mean > 195.0 && bt_cld_mean < 255.0 &&
+               bt_cld_mean < bt_clr_mean - 35.0,
+               "bt_ir103_mean NetCDF round-trip & clear vs deep-anvil BT separation",
+               "units=" + units_str + ", clear=" + fix_str(bt_clr_mean, 1) +
+               " K, anvil=" + fix_str(bt_cld_mean, 1) + " K");
+#endif
+
+    // P1-D4: ABI_IR103 over land with thin-cirrus cold departure (-3 K) must have zero c_tskin (no direct sfc(0) T2m cooling)
+    {
+        echo::GridConfig acfg;
+        acfg.nx = 8; acfg.ny = 8; acfg.nz = 16; acfg.ng = 3; acfg.n_ens = 1;
+        acfg.dx = 10000.0; acfg.dy = 10000.0; acfg.z_top = 14000.0;
+        echo::Grid agrid(acfg);
+        echo::ReferenceState aref(agrid);
+        aref.init_constant_N(agrid, 285.0, 0.01);
+        echo::State ast(acfg);
+        ast.init_moisture_from_ref(aref);
+        ast.sfc.init_defaults(285.0f, 285.0f);
+        Kokkos::deep_copy(ast.sfc.land_mask, echo::Real(1.0));
+        Kokkos::deep_copy(ast.sfc.t_skin, echo::Real(285.0));
+        Kokkos::deep_copy(ast.sfc.t2m, echo::Real(285.0));
+
+        echo::da::Observation o_ir;
+        o_ir.x_m = static_cast<echo::Real>(4.5 * acfg.dx);
+        o_ir.y_m = static_cast<echo::Real>(4.5 * acfg.dy);
+        o_ir.value = echo::Real(281.5);  // -3.5 K thin-cirrus cold departure over land
+        o_ir.error_std = echo::Real(1.0);
+        o_ir.land_mask = echo::Real(1.0);
+        o_ir.type = static_cast<int>(echo::da::ObsType::ABI_IR103);
+        o_ir.aux_param = echo::Real(30.0);
+        o_ir.source_class = static_cast<int>(echo::da::ObsSourceClass::GoesABI);
+
+        echo::io::Balanced3DVarConfig vcfg{};
+        vcfg.enable_varbc = false;
+        vcfg.var_outer_loops = 1;
+        vcfg.varqc_huber = false;
+        echo::io::Balanced3DVarStats vst{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(agrid, aref, {o_ir}, ast, nullptr, vcfg, &vst);
+        auto h_t2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ast.sfc.t2m);
+        auto h_th = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ast.theta_p);
+        auto h_pb = aref.host_pi_bar();
+        const int gj = acfg.ng + 4, gi = acfg.ng + 4;
+        const double dt2 = static_cast<double>(h_t2(0, gj, gi)) - 285.0;
+        const double dT0 = static_cast<double>(h_th(0, 0, gj, gi)) * static_cast<double>(h_pb(0, gj, gi));
+        // With c_tskin == 0 over land, sfc(0) has zero direct increment so dt2 equals synoptic k=0 increment only!
+        check_cond(vst.n_abi_used == 1 && std::abs(dt2 - dT0) < 1.0e-3,
+                   "P1-D4: ABI_IR103 over land zeros c_tskin (no direct sfc(0) thin-cirrus T2m cooling)",
+                   "dT2m=" + fix_str(dt2, 4) + " K, dT_k0=" + fix_str(dT0, 4) + " K");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -947,6 +1119,7 @@ int main(int argc, char** argv) {
         test_gps_ro();
         test_microwave_sounder();
         test_allsky_abi();
+        test_bt_ir103_netcdf_and_land_guard();
 
         std::cout << "\n========================================\n"
                   << "Summary: " << g_pass << " passed, " << g_fail << " failed\n"
