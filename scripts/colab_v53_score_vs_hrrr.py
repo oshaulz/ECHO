@@ -690,7 +690,7 @@ def main() -> int:
         return vals, ok
 
     # Precompute Euclidean distance to nearest model land pixel [km] for open-water (>9 km) vs coastal-pier (<=9 km) split
-    dx_attr = float(f.attrs["dx"]) if "dx" in f.attrs else None
+    dx_attr = float(np.asarray(f.attrs["dx"]).flat[0]) if "dx" in f.attrs else None
     if dx_attr is not None and np.isfinite(dx_attr) and dx_attr > 10.0:
         dx_km = dx_attr / 1000.0
     else:
