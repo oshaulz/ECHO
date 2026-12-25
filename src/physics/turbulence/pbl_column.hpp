@@ -738,7 +738,8 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
                                  ? (Real(1.0) / h_pbl)
                                  : Real(0.0);
     Real eps_ent = do_edmf ? (Real(0.8) / h_pbl) : Real(0.0);
-    Real eps_cu  = do_edmf_cu ? Kokkos::max(Real(0.8) / h_pbl, Real(1.2e-3)) : Real(0.0);
+    // v5.3.4 P0-P1: Siebesma (2003) BOMEX shallow-Cu entrainment floor (2.5e-3 m^-1)
+    Real eps_cu  = do_edmf_cu ? Kokkos::max(Real(0.8) / h_pbl, Real(2.5e-3)) : Real(0.0);
     if constexpr (has_spp_edmf) {
         const Real m_ent = col.spp_edmf_ent();
         if (m_ent != Real(1.0)) {
@@ -857,7 +858,13 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
                         const Real f_res = Kokkos::max(
                             Real(0.0), Kokkos::min(Real(1.0), Real(1.0) - qc_next_raw / Real(2.0e-4)));
                         const Real w_cu  = Kokkos::min(Real(2.0), Kokkos::sqrt(w2_up));
-                        mf_cu = rho_t * Real(0.018) * p_nl * f_res * w_cu;
+                        // v5.3.4 P0-P1: Physical Siebesma/Neggers shallow-Cu area (a_cu=0.005)
+                        // with exponential cloud-layer detrainment decay (400 m e-folding above 0.85*h_pbl).
+                        // Preserves 0-ULP on Km/winds, nocturnal SBL (wtv0<=0), dry CBL (ql_up==0),
+                        // and resolved deep convection (qc >= 2e-4 -> f_res == 0).
+                        const Real f_det = Kokkos::exp(
+                            -Kokkos::max(Real(0.0), z_f - Real(0.85) * h_pbl) / Real(400.0));
+                        mf_cu = rho_t * Real(0.005) * p_nl * f_res * f_det * w_cu;
                     }
                 }
 
