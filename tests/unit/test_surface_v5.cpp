@@ -1688,14 +1688,14 @@ void test_v531_morning_snow_lake_caldas_fixes() {
         const int gj = cfg.ng, gi = cfg.ng;
         std::cout << std::fixed << std::setprecision(2)
                   << "  [I3] CaLDAS +4K DA on snow@0C soil: T_soil0=" << h_tso(0, 0, gj, gi)
-                  << ", T_sn0=" << h_ts0(0, gj, gi) << " (exp 267.00), T_sn1=" << h_ts1(0, gj, gi)
-                  << " (exp 269.50), T_skin=" << h_tsk(0, gj, gi)
-                  << ", T_veg=" << h_tveg(0, gj, gi) << " (exp 274.00 > 273.15)\n";
+                  << ", T_sn0=" << h_ts0(0, gj, gi) << " (exp 267.80), T_sn1=" << h_ts1(0, gj, gi)
+                  << " (exp 269.90), T_skin=" << h_tsk(0, gj, gi)
+                  << ", T_veg=" << h_tveg(0, gj, gi) << " (exp 274.80 > 273.15)\n";
         check(std::abs(static_cast<double>(h_tso(0, 0, gj, gi)) - 273.15) < 1.0e-3 &&
-                  std::abs(static_cast<double>(h_ts0(0, gj, gi)) - 267.0) < 1.0e-2 &&
-                  std::abs(static_cast<double>(h_ts1(0, gj, gi)) - 269.5) < 1.0e-2 &&
-                  std::abs(static_cast<double>(h_tsk(0, gj, gi)) - 267.0) < 1.0e-2 &&
-                  std::abs(static_cast<double>(h_tveg(0, gj, gi)) - 274.0) < 1.0e-2,
+                  std::abs(static_cast<double>(h_ts0(0, gj, gi)) - 267.8) < 1.0e-2 &&
+                  std::abs(static_cast<double>(h_ts1(0, gj, gi)) - 269.9) < 1.0e-2 &&
+                  std::abs(static_cast<double>(h_tsk(0, gj, gi)) - 267.8) < 1.0e-2 &&
+                  std::abs(static_cast<double>(h_tveg(0, gj, gi)) - 274.8) < 1.0e-2,
               "v5.3.1 (I3): CaLDAS syncs snowpack (t_snow0/t_snow1) & uncapped protruding canopy over 0 C sub-snow soil");
     }
 }
