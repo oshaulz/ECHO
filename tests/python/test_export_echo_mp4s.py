@@ -404,7 +404,7 @@ class TestExportEchoMP4s(unittest.TestCase):
         )
         np.testing.assert_array_equal(rgb_t2m_with, rgb_t2m_without)
 
-        # Render ir13 with and without spc_feats -> MUST be pixel-identical (STRICT RULE: NO SPC outlines on ir13!)
+        # Render ir13 & ir13_sim with and without spc_feats -> MUST be pixel-identical (STRICT RULE: NO SPC outlines!)
         ir_field = np.full((vg.ny, vg.nx), -45.0, dtype=np.float32)
         for sd in (False, True):
             rgb_ir_with = mod.render_comparison_frame(
@@ -418,6 +418,25 @@ class TestExportEchoMP4s(unittest.TestCase):
                 valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), show_diff=sd, dpi=72,
             )
             np.testing.assert_array_equal(rgb_ir_with, rgb_ir_without)
+
+        rgb_ir_sim_with = mod.render_comparison_frame(
+            var_key="ir13_sim", vg=vg, map_layers=[], spc_features=spc_feats, land_mask_view=None,
+            echo_field=ir_field, obs_field=None, obs_source_label="SIM", lead_sec=3600.0,
+            valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), show_diff=True, dpi=72,
+        )
+        rgb_ir_sim_without = mod.render_comparison_frame(
+            var_key="ir13_sim", vg=vg, map_layers=[], spc_features=[], land_mask_view=None,
+            echo_field=ir_field, obs_field=None, obs_source_label="SIM", lead_sec=3600.0,
+            valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), show_diff=True, dpi=72,
+        )
+        np.testing.assert_array_equal(rgb_ir_sim_with, rgb_ir_sim_without)
+        # Single-panel ir13_sim must remain compact single-panel width (< 2-panel ir13) even when show_diff=True
+        rgb_ir_2p = mod.render_comparison_frame(
+            var_key="ir13", vg=vg, map_layers=[], spc_features=[], land_mask_view=None,
+            echo_field=ir_field, obs_field=ir_field, obs_source_label="GOES-19", lead_sec=3600.0,
+            valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), show_diff=False, dpi=72,
+        )
+        self.assertLess(rgb_ir_sim_without.shape[1], rgb_ir_2p.shape[1])
 
         # Render refl with and without spc_feats -> MUST differ because SPC outline is drawn!
         rgb_refl_with = mod.render_comparison_frame(
@@ -459,7 +478,7 @@ class TestExportEchoMP4s(unittest.TestCase):
                 forecast_nc=nc_path,
                 out_dir=out_dir,
                 cache_dir=cache_dir,
-                vars_list=["t2m", "td2m", "refl", "uh", "ir13"],
+                vars_list=["t2m", "td2m", "refl", "uh", "ir13", "ir13_sim"],
                 zooms_list=["spc", "full"],
                 units="F",
                 show_diff=True,
@@ -477,6 +496,7 @@ class TestExportEchoMP4s(unittest.TestCase):
                 "refl_vs_mrms_spc.mp4", "refl_vs_mrms_full.mp4",
                 "uh_tracks_vs_mrms_spc.mp4", "uh_tracks_vs_mrms_full.mp4",
                 "ir13_vs_goes_spc.mp4", "ir13_vs_goes_full.mp4",
+                "ir13_sim_spc.mp4", "ir13_sim_full.mp4",
             ]
             self.assertEqual(len(res["videos"]), len(expected_names))
 
@@ -531,7 +551,7 @@ class TestExportEchoMP4s(unittest.TestCase):
                 forecast_nc=nc_path,
                 out_dir=td / "out",
                 cache_dir=td / "cache",
-                vars_list=None,  # Uses default ["t2m", "td2m", "refl", "uh", "ir13"]
+                vars_list=None,  # Uses default ["t2m", "td2m", "refl", "uh", "ir13", "ir13_sim"]
                 zooms_list=["full"],
                 dpi=72,
                 drive_dir="none",
@@ -540,6 +560,58 @@ class TestExportEchoMP4s(unittest.TestCase):
             )
             exported_vars = [v["var"] for v in res["videos"]]
             self.assertEqual(exported_vars, ["t2m", "td2m", "refl", "uh"])
+
+    def test_ir13_sim_solo_skips_goes_download_and_saves_to_drive(self) -> None:
+        """Running --vars ir13_sim solo must NEVER fetch GOES-19 obs, produces valid H.264, and syncs to Drive."""
+        ffmpeg_exe = mod.find_ffmpeg_exe()
+        self.assertIsNotNone(ffmpeg_exe)
+
+        orig_goes = mod.fetch_goes_ir13
+        orig_spc_otlk = mod.fetch_spc_day1_outlook
+        orig_spc_rpts = mod.fetch_spc_storm_reports
+
+        def _forbid_goes(*_a, **_kw):
+            raise AssertionError("fetch_goes_ir13 must NOT be called for solo ir13_sim!")
+
+        mod.fetch_goes_ir13 = _forbid_goes  # type: ignore[assignment]
+        mod.fetch_spc_day1_outlook = lambda *_a, **_kw: None  # type: ignore[assignment]
+        mod.fetch_spc_storm_reports = lambda *_a, **_kw: []  # type: ignore[assignment]
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                td = Path(tmp)
+                nc_path = make_synthetic_forecast_nc(td / "sim_only.nc", nt=2, ny=24, nx=32, include_ir13=True)
+                out_dir = td / "out"
+                drive_dir = td / "fake_drive"
+                res = mod.export_echo_mp4s(
+                    forecast_nc=nc_path,
+                    out_dir=out_dir,
+                    cache_dir=td / "cache",
+                    vars_list=["ir13_sim"],
+                    zooms_list=["full"],
+                    dpi=72,
+                    crf=23,
+                    drive_dir=str(drive_dir),
+                    offline=False,  # Deliberately online to prove GOES fetch is skipped!
+                    save_previews=True,
+                )
+                self.assertEqual(len(res["videos"]), 1)
+                self.assertEqual(res["videos"][0]["var"], "ir13_sim")
+                mp4 = out_dir / "ir13_sim_full.mp4"
+                raw = mp4.read_bytes()
+                self.assertGreater(len(raw), 4096)
+                self.assertEqual(raw[4:8], b"ftyp")
+                self.assertIn(b"avc1", raw)
+                self.assertTrue((drive_dir / "ir13_sim_full.mp4").exists())
+                self.assertTrue((drive_dir / "ir13_sim_full.png").exists())
+                chk = subprocess.run(
+                    [str(ffmpeg_exe), "-v", "error", "-i", str(mp4), "-f", "null", "-"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(chk.returncode, 0, f"ffmpeg decode failed: {chk.stderr}")
+        finally:
+            mod.fetch_goes_ir13 = orig_goes  # type: ignore[assignment]
+            mod.fetch_spc_day1_outlook = orig_spc_otlk  # type: ignore[assignment]
+            mod.fetch_spc_storm_reports = orig_spc_rpts  # type: ignore[assignment]
 
 
 if __name__ == "__main__":

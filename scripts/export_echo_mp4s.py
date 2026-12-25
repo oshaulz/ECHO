@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Export publication-grade side-by-side comparison MP4s for ECHO forecasts vs NOAA RTMA, MRMS & GOES-19.
 
-Generates up to 5 separate H.264 MP4 comparison videos (each showing ECHO alongside live
-operational NOAA observations, optionally across multiple zoom regions in a single pass
-sharing all cached downloads):
+Generates up to 6 separate H.264 MP4 videos (side-by-side ECHO vs live operational NOAA
+observations + standalone sim-only GOES Band 13, optionally across multiple zoom regions
+in a single pass sharing all cached downloads):
 
   1. t2m_vs_rtma_<zoom>.mp4       — 2 m Temperature: ECHO vs NOAA RTMA 2.5 km (+ optional Diff panel)
   2. td2m_vs_rtma_<zoom>.mp4      — 2 m Dewpoint (Bolton 1980 from q2m+psfc/topo if needed): ECHO vs RTMA
@@ -12,6 +12,8 @@ sharing all cached downloads):
                                     over subtle grayscale reflectivity + cumulative SPC Storm Reports
   5. ir13_vs_goes_<zoom>.mp4      — Simulated GOES Band 13 (10.3 µm Clean IR, bt_ir103_mean) vs
                                     real NOAA GOES-19 ABI L1b Band 13 (M6C13) (+ optional Diff panel)
+  6. ir13_sim_<zoom>.mp4          — Standalone sim-only ECHO GOES Band 13 (10.3 µm Clean IR, single
+                                    full-width panel, NO GOES obs download, NO SPC outlines)
 
 Meteorological colormaps and physical value domains are adapted directly from the user's
 Mesonet styling (`mesonet-core/src/colormaps/presets.rs` & `catalog/profiles.rs`):
@@ -2616,13 +2618,22 @@ def render_comparison_frame(
     uh_alpha_hi: float = 35.0,
     spc_reports_cum: list[dict[str, Any]] | None = None,
 ) -> np.ndarray:
-    """Render one publication-grade comparison frame (2 panels, or 3 with --show-diff) -> uint8 RGB."""
-    n_panels = 3 if (show_diff and var_key in ("t2m", "td2m", "ir13")) else 2
+    """Render one publication-grade frame (1 panel for ir13_sim, 2 panels default, or 3 with --show-diff) -> uint8 RGB."""
+    if var_key == "ir13_sim":
+        n_panels = 1
+    elif show_diff and var_key in ("t2m", "td2m", "ir13"):
+        n_panels = 3
+    else:
+        n_panels = 2
     # Compute crisp ~1080p figure geometry
     panel_ratio = (vg.lon1 - vg.lon0) * vg.cos_lat / max(1.0e-3, vg.lat1 - vg.lat0)
     panel_ratio = float(np.clip(panel_ratio, 0.85, 1.95))
-    fig_h = 6.9 if n_panels == 2 else 6.4
-    fig_w = min(16.8, max(10.8, (fig_h - 1.55) * panel_ratio * n_panels + (1.4 if n_panels == 2 else 2.2)))
+    if n_panels == 1:
+        fig_h = 7.2
+        fig_w = min(13.6, max(8.2, (fig_h - 1.55) * panel_ratio + 1.1))
+    else:
+        fig_h = 6.9 if n_panels == 2 else 6.4
+        fig_w = min(16.8, max(10.8, (fig_h - 1.55) * panel_ratio * n_panels + (1.4 if n_panels == 2 else 2.2)))
 
     fig = plt.figure(figsize=(fig_w, fig_h), dpi=dpi, facecolor="#ffffff")
     extent = [vg.lon0, vg.lon1, vg.lat0, vg.lat1]
@@ -2635,11 +2646,12 @@ def render_comparison_frame(
 
     u_sym = "°F" if units.upper() == "F" else "°C"
     var_titles = {
-        "t2m":  f"2 m Temperature ({u_sym}) — ECHO vs NOAA {obs_source_label}",
-        "td2m": f"2 m Dewpoint ({u_sym}) — ECHO vs NOAA {obs_source_label}",
-        "refl": "Composite Reflectivity (dBZ) — ECHO vs NOAA MRMS",
-        "uh":   "Updraft Helicity Swath vs NOAA MRMS Mid-Level Rotation Track + SPC Reports",
-        "ir13": f"Simulated GOES Band 13 (10.3 µm Clean IR, °C) — ECHO vs {obs_source_label}",
+        "t2m":      f"2 m Temperature ({u_sym}) — ECHO vs NOAA {obs_source_label}",
+        "td2m":     f"2 m Dewpoint ({u_sym}) — ECHO vs NOAA {obs_source_label}",
+        "refl":     "Composite Reflectivity (dBZ) — ECHO vs NOAA MRMS",
+        "uh":       "Updraft Helicity Swath vs NOAA MRMS Mid-Level Rotation Track + SPC Reports",
+        "ir13":     f"Simulated GOES Band 13 (10.3 µm Clean IR, °C) — ECHO vs {obs_source_label}",
+        "ir13_sim": "Simulated GOES Band 13 (10.3 µm Clean IR, °C)",
     }
     fig.text(0.025, 0.962, f"ECHO v5.3.4 · {var_titles[var_key]}", fontsize=12.2, fontweight="bold", color="#0f172a", va="top")
     fig.text(0.975, 0.962, f"{vg.label}  |  {time_str}", fontsize=10.2, fontweight="bold", color="#334155", ha="right", va="top")
@@ -2648,7 +2660,9 @@ def render_comparison_frame(
     top_y = 0.885
     bot_y = 0.145
     ax_h = top_y - bot_y
-    if n_panels == 2:
+    if n_panels == 1:
+        axes = [fig.add_axes([0.055, bot_y, 0.890, ax_h])]
+    elif n_panels == 2:
         gap = 0.042
         w_each = (0.950 - gap) / 2.0
         axes = [
@@ -2910,6 +2924,28 @@ def render_comparison_frame(
             dcb.set_label(f"ECHO − {obs_source_label} (K)", fontsize=8.4, color="#1e293b", labelpad=3)
             dcb.ax.tick_params(labelsize=7.8, colors="#334155")
 
+    elif var_key == "ir13_sim":
+        # Standalone sim-only ECHO GOES Band 13 (single crisp full-width panel, NO GOES obs, STRICTLY NO SPC OUTLINES!)
+        ir_bg = "#1e293b"
+        cmap_main = CMAP_MESONET_IR.with_extremes(bad=ir_bg)
+        vmin, vmax = MESONET_IR_DOMAIN_C
+        ticks = [-90, -80, -70, -60, -50, -40, -30, -20, 0, 20, 40]
+        cb_label = "10.3 µm Clean IR Brightness Temperature (°C)  [Mesonet ir, 180–320 K]"
+
+        _draw_base_map(axes[0], vg, map_layers, spc_features, land_mask_view, bg_color=ir_bg, show_spc=False, dark_bg=True)
+        axes[0].imshow(echo_field, origin="lower", extent=extent, cmap=cmap_main, vmin=vmin, vmax=vmax, interpolation="bilinear", zorder=2)
+        emin = float(np.nanmin(echo_field)) if np.any(np.isfinite(echo_field)) else float("nan")
+        axes[0].set_title("ECHO Simulated GOES Band 13 (10.3 µm Clean IR)", fontsize=10.6, fontweight="bold", color="#0f172a", pad=5)
+        if np.isfinite(emin):
+            _draw_badge(axes[0], f"Min Cloud Top: {emin:.1f}°C", loc="upper right")
+
+        cax = fig.add_axes([0.12, 0.068, 0.76, 0.024])
+        sm = plt.cm.ScalarMappable(norm=Normalize(vmin=vmin, vmax=vmax), cmap=cmap_main)
+        sm.set_array([])
+        cb = fig.colorbar(sm, cax=cax, orientation="horizontal", ticks=ticks)
+        cb.set_label(cb_label, fontsize=8.8, color="#1e293b", labelpad=3)
+        cb.ax.tick_params(labelsize=8.0, colors="#334155")
+
     rgb = _fig_to_rgb(fig)
     plt.close(fig)
     return rgb
@@ -2947,7 +2983,7 @@ def export_echo_mp4s(
     cache_path.mkdir(parents=True, exist_ok=True)
     repo_root = Path(__file__).resolve().parent.parent
 
-    req_vars = [v.strip().lower() for v in (vars_list or ["t2m", "td2m", "refl", "uh", "ir13"]) if v.strip()]
+    req_vars = [v.strip().lower() for v in (vars_list or ["t2m", "td2m", "refl", "uh", "ir13", "ir13_sim"]) if v.strip()]
     req_zooms = [z.strip() for z in (zooms_list or ["spc", "full"]) if z.strip()]
     units = "C" if units.strip().upper().startswith("C") else "F"
 
@@ -3069,7 +3105,8 @@ def export_echo_mp4s(
         mrms_rot_by_ti: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, str] | None] = {}
         goes_ir13_by_ti: dict[int, dict[str, Any] | None] = {}
 
-        if not offline and valid_times:
+        need_any_obs = need_rtma_t or need_rtma_td or need_mrms_refl or need_mrms_rot or need_goes_ir13
+        if not offline and valid_times and need_any_obs:
             print(f"\n[2/4] Downloading & caching NOAA obs in parallel ({len(t_indices)} frames, workers={max_workers})...", flush=True)
 
             def _fetch_step(pair: tuple[int, datetime]) -> tuple[int, Any, Any, Any, Any]:
@@ -3103,13 +3140,14 @@ def export_echo_mp4s(
         print(f"\n[3/4] Rendering & encoding H.264 MP4s (crf={crf}, fps={fps}, dpi={dpi})...", flush=True)
         outputs: list[dict[str, Any]] = []
 
-        var_obs_tag = {"t2m": "rtma", "td2m": "rtma", "refl": "mrms", "uh": "mrms", "ir13": "goes-19"}
+        var_obs_tag = {"t2m": "rtma", "td2m": "rtma", "refl": "mrms", "uh": "mrms", "ir13": "goes-19", "ir13_sim": "sim"}
         var_file_stem = {
             "t2m": "t2m_vs_rtma",
             "td2m": "td2m_vs_rtma",
             "refl": "refl_vs_mrms",
             "uh": "uh_tracks_vs_mrms",
             "ir13": "ir13_vs_goes",
+            "ir13_sim": "ir13_sim",
         }
 
         for vkey in req_vars:
@@ -3128,8 +3166,8 @@ def export_echo_mp4s(
             if vkey == "uh" and (v_uh is None and v_wmax is None and v_refl is None):
                 print("  [skip] No UH, w_max, or reflectivity variable found for UH tracks.", flush=True)
                 continue
-            if vkey == "ir13" and v_ir13 is None:
-                print("  [skip] No bt_ir103_mean (GOES Band 13) variable found in NetCDF — skipping ir13_vs_goes video.", flush=True)
+            if vkey in ("ir13", "ir13_sim") and v_ir13 is None:
+                print(f"  [skip] No bt_ir103_mean (GOES Band 13) variable found in NetCDF — skipping {var_file_stem[vkey]} video.", flush=True)
                 continue
 
             for vg, mlayers, lm_view in views:
@@ -3202,17 +3240,18 @@ def export_echo_mp4s(
                             if mr is not None:
                                 obs_v = sample_regular_latlon(mr[0], mr[1], mr[2], vg.lat_2d, vg.lon_2d, pool_max_radius=1)
 
-                        elif vkey == "ir13":
+                        elif vkey in ("ir13", "ir13_sim"):
                             assert v_ir13 is not None
                             ir_raw = ds.read_array(v_ir13, t_idx=ti)
                             med_ir = float(np.nanmedian(ir_raw)) if np.any(np.isfinite(ir_raw)) else 260.0
                             ir_c = (ir_raw - np.float32(273.15)) if med_ir > 150.0 else ir_raw.astype(np.float32)
                             echo_v = vg.map_echo(ir_c)
-                            gd = goes_ir13_by_ti.get(ti)
-                            if gd is not None:
-                                obs_src_lbl = f"{gd.get('source', 'GOES-19')} ({gd.get('product', 'RadC')})"
-                                obs_k = sample_goes_abi_to_latlon(gd, vg.lat_2d, vg.lon_2d)
-                                obs_v = (obs_k - np.float32(273.15)).astype(np.float32)
+                            if vkey == "ir13":
+                                gd = goes_ir13_by_ti.get(ti)
+                                if gd is not None:
+                                    obs_src_lbl = f"{gd.get('source', 'GOES-19')} ({gd.get('product', 'RadC')})"
+                                    obs_k = sample_goes_abi_to_latlon(gd, vg.lat_2d, vg.lon_2d)
+                                    obs_v = (obs_k - np.float32(273.15)).astype(np.float32)
 
                         else:  # vkey == "uh"
                             if v_refl is not None:
@@ -3317,7 +3356,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out-dir", required=True, help="Output directory for MP4s & preview PNGs")
     ap.add_argument("--cache-dir", default="./.echo_mp4_cache", help="Persistent cache dir for RTMA, MRMS, GOES-19, SPC, and map vectors")
     ap.add_argument("--init-utc", default=None, help="Forecast init UTC ISO8601 (auto-inferred from NetCDF attrs if omitted)")
-    ap.add_argument("--vars", default="t2m,td2m,refl,uh,ir13", help="Comma-separated subset of videos: t2m,td2m,refl,uh,ir13")
+    ap.add_argument("--vars", default="t2m,td2m,refl,uh,ir13,ir13_sim", help="Comma-separated subset of videos: t2m,td2m,refl,uh,ir13,ir13_sim")
     ap.add_argument(
         "--zooms", "--zoom", dest="zooms", default="spc,full",
         help="Comma-separated zoom regions sharing cached obs: spc, full, conus, auto, or bbox:lon0,lon1,lat0,lat1",
