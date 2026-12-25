@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+"""Unit and end-to-end tests for scripts/export_echo_mp4s.py."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import export_echo_mp4s as mod  # noqa: E402
+
+
+# =============================================================================
+# Minimal Pure-Python NetCDF-3 Classic Writer (so tests run with zero NetCDF deps)
+# =============================================================================
+
+def _pad4(b: bytes) -> bytes:
+    rem = len(b) % 4
+    return b + (b"\x00" * (4 - rem) if rem else b"")
+
+
+def _nc3_str(s: str) -> bytes:
+    raw = s.encode("utf-8")
+    return struct.pack(">I", len(raw)) + _pad4(raw)
+
+
+def _nc3_attrs(attrs: dict[str, object]) -> bytes:
+    if not attrs:
+        return struct.pack(">II", 0, 0)
+    parts = [struct.pack(">II", 12, len(attrs))]
+    for name, val in attrs.items():
+        parts.append(_nc3_str(name))
+        if isinstance(val, str):
+            raw = val.encode("utf-8")
+            parts.append(struct.pack(">II", 2, len(raw)) + _pad4(raw))
+        else:
+            parts.append(struct.pack(">II", 6, 1) + struct.pack(">d", float(val)))
+    return b"".join(parts)
+
+
+def write_synthetic_nc3(
+    path: Path,
+    *,
+    dims: dict[str, int],
+    global_attrs: dict[str, object],
+    variables: dict[str, tuple[tuple[str, ...], np.ndarray, dict[str, object]]],
+) -> None:
+    """Write a standard NetCDF-3 Classic (CDF\\x01) file with fixed-size dimensions."""
+    dim_names = list(dims.keys())
+    dim_id_map = {n: i for i, n in enumerate(dim_names)}
+
+    # Build header with placeholder offsets first, then patch exact offsets
+    header_prefix = bytearray()
+    header_prefix.extend(b"CDF\x01")
+    header_prefix.extend(struct.pack(">I", 0))  # numrecs = 0 (all fixed dims)
+    header_prefix.extend(struct.pack(">II", 10, len(dim_names)))
+    for dn in dim_names:
+        header_prefix.extend(_nc3_str(dn))
+        header_prefix.extend(struct.pack(">I", int(dims[dn])))
+    header_prefix.extend(_nc3_attrs(global_attrs))
+
+    var_names = list(variables.keys())
+    var_metas: list[tuple[str, list[int], dict[str, object], int, bytes]] = []
+    for vn in var_names:
+        vdims, arr, vattrs = variables[vn]
+        a = np.asarray(arr)
+        if a.dtype == np.float64:
+            nc_type = 6
+            raw = a.astype(">f8").tobytes()
+        else:
+            nc_type = 5
+            raw = a.astype(">f4").tobytes()
+        raw_padded = _pad4(raw)
+        var_metas.append((vn, [dim_id_map[d] for d in vdims], vattrs, nc_type, raw_padded))
+
+    def _build_var_list(offsets: list[int]) -> bytes:
+        out = bytearray(struct.pack(">II", 11, len(var_metas)))
+        for (vn, dids, vattrs, nc_type, raw_padded), off in zip(var_metas, offsets):
+            out.extend(_nc3_str(vn))
+            out.extend(struct.pack(">I", len(dids)))
+            for did in dids:
+                out.extend(struct.pack(">I", did))
+            out.extend(_nc3_attrs(vattrs))
+            out.extend(struct.pack(">III", nc_type, len(raw_padded), off))
+        return bytes(out)
+
+    dummy_vl = _build_var_list([0] * len(var_metas))
+    data_start = len(header_prefix) + len(dummy_vl)
+    offsets: list[int] = []
+    cur = data_start
+    for _, _, _, _, raw_padded in var_metas:
+        offsets.append(cur)
+        cur += len(raw_padded)
+
+    final_bytes = bytes(header_prefix) + _build_var_list(offsets) + b"".join(m[4] for m in var_metas)
+    path.write_bytes(final_bytes)
+
+
+def make_synthetic_forecast_nc(
+    path: Path,
+    *,
+    nt: int = 3,
+    ny: int = 40,
+    nx: int = 56,
+    include_uh: bool = True,
+    q_in_g_per_kg: bool = False,
+) -> Path:
+    """Create a realistic synthetic ECHO Southern Plains forecast NetCDF file."""
+    lats = np.linspace(29.0, 38.0, ny, dtype=np.float32)
+    lons = np.linspace(-103.0, -90.0, nx, dtype=np.float32)
+    lon2, lat2 = np.meshgrid(lons, lats)
+    h_topo = np.clip(((-95.0 - lon2) * 120.0), 0.0, 1400.0).astype(np.float32)
+    land_mask = np.where((lat2 < 30.2) & (lon2 > -96.0), 0.0, 1.0).astype(np.float32)
+
+    times_s = np.arange(nt, dtype=np.float64) * 3600.0
+    t2m = np.empty((nt, ny, nx), dtype=np.float32)
+    q2m = np.empty((nt, ny, nx), dtype=np.float32)
+    dbz = np.empty((nt, ny, nx), dtype=np.float32)
+    uh = np.empty((nt, ny, nx), dtype=np.float32)
+
+    for ti in range(nt):
+        # Warm moist sector east of dryline (-99 deg), cooler dry air west
+        t_c = 22.0 + 2.5 * ti - 0.8 * (lat2 - 33.0) + 0.4 * (lon2 + 97.0)
+        t2m[ti] = t_c + 273.15
+        q_kg = np.where(lon2 > -99.0 + 0.4 * ti, 0.0145, 0.0045).astype(np.float32)
+        q2m[ti] = q_kg * 1000.0 if q_in_g_per_kg else q_kg
+        # Supercell tracking NE across TX/OK
+        cx = -98.0 + 1.2 * ti
+        cy = 32.5 + 0.8 * ti
+        r2 = (lon2 - cx) ** 2 + (lat2 - cy) ** 2
+        dbz[ti] = np.clip(62.0 * np.exp(-r2 / 0.85) - 4.0, -10.0, 68.0).astype(np.float32)
+        uh[ti] = np.clip(195.0 * np.exp(-r2 / 0.25), 0.0, 220.0).astype(np.float32)
+
+    variables: dict[str, tuple[tuple[str, ...], np.ndarray, dict[str, object]]] = {
+        "time_s": (("time",), times_s, {"units": "seconds since init"}),
+        "lat": (("y", "x"), lat2, {"units": "degrees_north"}),
+        "lon": (("y", "x"), lon2, {"units": "degrees_east"}),
+        "h_topo": (("y", "x"), h_topo, {"units": "m"}),
+        "land_mask": (("y", "x"), land_mask, {"units": "1"}),
+        "t2m_mean": (("time", "y", "x"), t2m, {"units": "K"}),
+        "q2m_mean": (("time", "y", "x"), q2m, {"units": "g kg-1" if q_in_g_per_kg else "kg kg-1"}),
+        "dbz_comp_mean": (("time", "y", "x"), dbz, {"units": "dBZ"}),
+    }
+    if include_uh:
+        variables["uh_2_5_mean"] = (("time", "y", "x"), uh, {"units": "m2 s-2"})
+
+    write_synthetic_nc3(
+        path,
+        dims={"time": nt, "y": ny, "x": nx},
+        global_attrs={"valid_time_init_utc": "2026-12-05T18:00:00Z", "p_sfc_ref": 101325.0},
+        variables=variables,
+    )
+    return path
+
+
+# =============================================================================
+# Test Cases
+# =============================================================================
+
+class TestExportEchoMP4s(unittest.TestCase):
+    def test_bolton_td2m_accuracy_and_units(self) -> None:
+        # 1. Exact saturation at T = 20 C, p = 1013.25 hPa:
+        #    e_s(20 C) = 6.112 * exp(17.67 * 20 / 263.5) = 23.369 hPa
+        #    w_s = 0.62198 * e_s / (p - e_s) = 0.014681 -> q_s = w_s / (1 + w_s) = 0.014469 kg/kg
+        p_pa = np.array([[101325.0, 101325.0]], dtype=np.float32)
+        q_kg = np.array([[0.014469, 0.007568]], dtype=np.float32)  # 20 C sat & ~10 C dewpoint
+        t_k = np.array([[293.15, 303.15]], dtype=np.float32)
+
+        td_from_kg = mod.compute_td2m_bolton_k(q_kg, p_pa, t2m_k=t_k, q_units="kg kg-1")
+        td_from_g = mod.compute_td2m_bolton_k(q_kg * 1000.0, p_pa, t2m_k=t_k, q_units="g/kg")
+        td_auto_g = mod.compute_td2m_bolton_k(q_kg * 1000.0, p_pa, t2m_k=t_k)
+
+        np.testing.assert_allclose(td_from_kg - 273.15, [[20.0, 10.0]], atol=0.10)
+        np.testing.assert_allclose(td_from_kg, td_from_g, atol=1.0e-4)
+        np.testing.assert_allclose(td_from_kg, td_auto_g, atol=1.0e-4)
+
+        # 2. Supersaturation clamp: Td must never exceed T2m
+        td_sup = mod.compute_td2m_bolton_k(np.array([[0.025]]), np.array([[101325.0]]), t2m_k=np.array([[290.0]]))
+        self.assertLessEqual(float(td_sup[0, 0]), 290.0 + 1.0e-5)
+
+        # 3. Elevation hypsometric pressure effect: Denver (1600 m) has lower p_sfc -> lower Td for same q
+        p_denver = mod.estimate_psfc_pa_from_topo(np.array([[1600.0]]), (1, 1))
+        self.assertAlmostEqual(float(p_denver[0, 0]), 83530.0, delta=600.0)
+        td_sl = mod.compute_td2m_bolton_k(np.array([[0.010]]), np.array([[101325.0]]))
+        td_dn = mod.compute_td2m_bolton_k(np.array([[0.010]]), p_denver)
+        self.assertGreater(float(td_sl[0, 0] - td_dn[0, 0]), 2.0)
+
+    def test_mesonet_colormaps_exact_anchors(self) -> None:
+        # Dewpoint 59.9 F (green) -> 60.0 F (teal) severe-weather moisture jump from mesonet presets.rs
+        lo, hi = mod.MESONET_DEWPOINT_DOMAIN_F
+        c59 = mod.CMAP_MESONET_DEWPOINT((59.8 - lo) / (hi - lo))
+        c60 = mod.CMAP_MESONET_DEWPOINT((60.2 - lo) / (hi - lo))
+        # At 59.8 F green dominates blue; at 60.2 F blue overtakes green
+        self.assertGreater(c59[1], c59[2])
+        self.assertGreater(c60[2], c60[1])
+
+        # Temp freezing transition (-1 C cyan-blue -> +1 C green)
+        tlo, thi = mod.MESONET_TEMP_DOMAIN_C
+        c_neg = mod.CMAP_MESONET_TEMP((-1.5 - tlo) / (thi - tlo))
+        c_pos = mod.CMAP_MESONET_TEMP((1.5 - tlo) / (thi - tlo))
+        self.assertGreater(c_neg[2], c_neg[1])
+        self.assertGreater(c_pos[1], c_pos[2])
+
+        # Reflectivity endpoints match mesonet presets.rs
+        r0 = tuple(int(round(v * 255)) for v in mod.CMAP_MESONET_REFL(0.0)[:3])
+        r1 = tuple(int(round(v * 255)) for v in mod.CMAP_MESONET_REFL(1.0)[:3])
+        self.assertEqual(r0, (4, 233, 231))
+        self.assertEqual(r1, (253, 253, 253))
+
+    def test_spc_geojson_bbox_colors_and_fallback(self) -> None:
+        gj = {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"LABEL": "SLGT", "DN": 4},
+                    "geometry": {"type": "Polygon", "coordinates": [[[-100, 31], [-93, 31], [-93, 36], [-100, 36], [-100, 31]]]},
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"LABEL": "ENH", "DN": 5},
+                    "geometry": {"type": "Polygon", "coordinates": [[[-98, 32], [-95, 32], [-95, 34.5], [-98, 34.5], [-98, 32]]]},
+                },
+            ],
+        }
+        feats = mod.parse_spc_outlook_features(gj)
+        self.assertEqual([f["label"] for f in feats], ["SLGT", "ENH"])
+        self.assertEqual(feats[0]["color"], "#FFE600")
+        self.assertEqual(feats[1]["color"], "#FF9900")
+
+        dom = (-125.0, -68.0, 24.0, 50.0)
+        res = mod.compute_spc_aoi_bbox(feats, dom)
+        self.assertIsNotNone(res)
+        assert res is not None
+        bbox, lbl = res
+        self.assertEqual(lbl, "SPC Day 1 ENH")
+        # Must encompass ENH polygon with padding
+        self.assertLess(bbox[0], -98.0)
+        self.assertGreater(bbox[1], -95.0)
+        self.assertLess(bbox[2], 32.0)
+        self.assertGreater(bbox[3], 34.5)
+
+        # Fallback when no SPC features exist -> auto peak convective activity bbox
+        lats = np.linspace(25.0, 48.0, 40)
+        lons = np.linspace(-110.0, -80.0, 50)
+        lon2, lat2 = np.meshgrid(lons, lats)
+        act = np.exp(-((lon2 + 95.0) ** 2 + (lat2 - 35.0) ** 2) / 1.5) * 60.0
+        tag, lbl_fb, bbox_fb = mod.resolve_zoom_spec("spc", lat2, lon2, [], act)
+        self.assertEqual(tag, "spc")
+        self.assertIn("No SPC Risk", lbl_fb)
+        self.assertTrue(bbox_fb[0] < -95.0 < bbox_fb[1])
+        self.assertTrue(bbox_fb[2] < 35.0 < bbox_fb[3])
+
+    def test_spc_reports_csv_utc_rollover(self) -> None:
+        csv_txt = "\n".join([
+            "Time,F_Scale,Location,County,State,Lat,Lon,Comments",
+            "2038,UNK,3 E Nacogdoches,Nacogdoches,TX,31.60,-94.60,EF2 tornado",
+            "0115,UNK,2 N Shreveport,Caddo,LA,32.55,-93.75,After midnight UTC",
+            "Time,Size,Location,County,State,Lat,Lon,Comments",
+            "2110,175,4 W Tyler,Smith,TX,32.35,-95.35,Golf ball hail",
+            "Time,Speed,Location,County,State,Lat,Lon,Comments",
+            "2200,65,5 S Dallas,Dallas,TX,32.70,-96.80,Trees down",
+        ])
+        spc_dt = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+        rpts = mod.parse_spc_reports_csv(csv_txt, spc_dt)
+        self.assertEqual(len(rpts), 4)
+        self.assertEqual([r["kind"] for r in rpts], ["torn", "torn", "hail", "wind"])
+        # 2038Z is on Dec 5; 0115Z rolls over to Dec 6!
+        self.assertEqual(rpts[0]["utc"], datetime(2026, 12, 5, 20, 38, tzinfo=timezone.utc))
+        self.assertEqual(rpts[1]["utc"], datetime(2026, 12, 6, 1, 15, tzinfo=timezone.utc))
+
+    def test_rtma_and_mrms_regridding_and_fss(self) -> None:
+        # Synthetic RTMA LCC grid matching official NDFD 2.5 km projection
+        rtma_grid = {
+            "r_earth": 6371200.0, "nx": 120, "ny": 100,
+            "la1": 28.0, "lo1": -102.0, "lad": 25.0, "lov": -95.0,
+            "dx": 10000.0, "dy": 10000.0, "latin1": 25.0, "latin2": 25.0,
+        }
+        proj = mod.LambertConformal(25.0, -95.0, 25.0, 25.0, r_earth=6371200.0)
+        x0, y0 = proj.latlon_to_xy(np.array([28.0]), np.array([-102.0]))
+        jj, ii = np.meshgrid(np.arange(100), np.arange(120), indexing="ij")
+        # Linear field in grid indices -> bilinear interpolation must be exact
+        vals = (270.0 + 0.1 * ii + 0.2 * jj).astype(np.float32)
+
+        q_lat = np.array([[32.0, 65.0]], dtype=np.float64)  # 65 N is outside RTMA grid
+        q_lon = np.array([[-96.0, -96.0]], dtype=np.float64)
+        sampled = mod.sample_rtma_to_latlon(rtma_grid, vals, q_lat, q_lon)
+        qx, qy = proj.latlon_to_xy(np.array([32.0]), np.array([-96.0]))
+        expected = 270.0 + 0.1 * ((float(qx[0]) - float(x0[0])) / 10000.0) + 0.2 * ((float(qy[0]) - float(y0[0])) / 10000.0)
+        self.assertAlmostEqual(float(sampled[0, 0]), expected, places=3)
+        self.assertTrue(np.isnan(sampled[0, 1]))  # Out-of-bounds cleanly NaN
+
+        # MRMS local max-pooling preserves narrow 1-cell rotation peak
+        mlat = np.linspace(30.0, 35.0, 501)  # 0.01 deg
+        mlon = np.linspace(-100.0, -95.0, 501)
+        mvals = np.zeros((501, 501), dtype=np.float32)
+        mvals[251, 251] = 14.0  # narrow spike 1 cell offset from (32.5, -97.5)
+        qlat2 = np.array([[32.50]])
+        qlon2 = np.array([[-97.50]])
+        pooled = mod.sample_regular_latlon(mlat, mlon, mvals, qlat2, qlon2, pool_max_radius=2)
+        self.assertAlmostEqual(float(pooled[0, 0]), 14.0, places=4)
+
+        # FSS check: identical fields -> 1.0, disjoint fields -> 0.0
+        a = np.zeros((30, 30), dtype=np.float32)
+        b = np.zeros((30, 30), dtype=np.float32)
+        a[10:15, 10:15] = 45.0
+        b[10:15, 10:15] = 45.0
+        self.assertAlmostEqual(mod.compute_fss(a, b, 35.0, 10.0, 2.0), 1.0, places=6)
+        b[:] = 0.0
+        b[0:3, 0:3] = 45.0
+        self.assertLess(mod.compute_fss(a, b, 35.0, 4.0, 2.0), 0.05)
+
+    def test_spc_outlines_only_on_refl_and_uh(self) -> None:
+        """Verify SPC Day 1 outlines are drawn ONLY on refl/uh and NOT on t2m/td2m."""
+        lats = np.linspace(30.0, 36.0, 20, dtype=np.float32)
+        lons = np.linspace(-100.0, -92.0, 24, dtype=np.float32)
+        lon2, lat2 = np.meshgrid(lons, lats)
+        vg = mod.ViewGrid("spc", "SPC Day 1 ENH", (-100.0, -92.0, 30.0, 36.0), lat2, lon2, {}, max_px=64)
+        spc_feats = mod.parse_spc_outlook_features({
+            "features": [{
+                "properties": {"LABEL": "ENH", "DN": 5},
+                "geometry": {"type": "Polygon", "coordinates": [[[-98, 32], [-94, 32], [-94, 34], [-98, 34], [-98, 32]]]},
+            }]
+        })
+        field = np.full((vg.ny, vg.nx), 65.0, dtype=np.float32)
+
+        # Render t2m with and without spc_feats -> must be pixel-identical (no SPC outlines on t2m!)
+        rgb_t2m_with = mod.render_comparison_frame(
+            var_key="t2m", vg=vg, map_layers=[], spc_features=spc_feats, land_mask_view=None,
+            echo_field=field, obs_field=field, obs_source_label="RTMA", lead_sec=3600.0,
+            valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), dpi=72,
+        )
+        rgb_t2m_without = mod.render_comparison_frame(
+            var_key="t2m", vg=vg, map_layers=[], spc_features=[], land_mask_view=None,
+            echo_field=field, obs_field=field, obs_source_label="RTMA", lead_sec=3600.0,
+            valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), dpi=72,
+        )
+        np.testing.assert_array_equal(rgb_t2m_with, rgb_t2m_without)
+
+        # Render refl with and without spc_feats -> MUST differ because SPC outline is drawn!
+        rgb_refl_with = mod.render_comparison_frame(
+            var_key="refl", vg=vg, map_layers=[], spc_features=spc_feats, land_mask_view=None,
+            echo_field=field, obs_field=field, obs_source_label="MRMS", lead_sec=3600.0,
+            valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), dpi=72,
+        )
+        rgb_refl_without = mod.render_comparison_frame(
+            var_key="refl", vg=vg, map_layers=[], spc_features=[], land_mask_view=None,
+            echo_field=field, obs_field=field, obs_source_label="MRMS", lead_sec=3600.0,
+            valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), dpi=72,
+        )
+        self.assertGreater(int(np.sum(rgb_refl_with != rgb_refl_without)), 500)
+
+    def test_end_to_end_synthetic_nc_to_mp4s_and_drive_autosave(self) -> None:
+        ffmpeg_exe = mod.find_ffmpeg_exe()
+        self.assertIsNotNone(ffmpeg_exe, "ffmpeg executable must be available to verify real H.264 MP4 export")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            nc_path = make_synthetic_forecast_nc(td / "synthetic_echo.nc", nt=3, ny=32, nx=44, include_uh=True)
+            out_dir = td / "out"
+            cache_dir = td / "cache"
+            drive_dir = td / "fake_drive"
+
+            # Pre-seed SPC cache so offline test exercises real SPC zoom & report overlays
+            spc_dir = cache_dir / "spc"
+            spc_dir.mkdir(parents=True, exist_ok=True)
+            (spc_dir / "day1otlk_20261205_cat.geojson").write_text(json.dumps({
+                "type": "FeatureCollection",
+                "features": [{
+                    "type": "Feature",
+                    "properties": {"LABEL": "ENH", "DN": 5},
+                    "geometry": {"type": "Polygon", "coordinates": [[[-99, 31], [-94, 31], [-94, 35], [-99, 35], [-99, 31]]]},
+                }],
+            }))
+
+            res = mod.export_echo_mp4s(
+                forecast_nc=nc_path,
+                out_dir=out_dir,
+                cache_dir=cache_dir,
+                vars_list=["t2m", "td2m", "refl", "uh"],
+                zooms_list=["spc", "full"],
+                units="F",
+                show_diff=True,
+                fps=2.0,
+                dpi=72,
+                crf=23,
+                drive_dir=str(drive_dir),
+                offline=True,
+                save_previews=True,
+            )
+
+            expected_names = [
+                "t2m_vs_rtma_spc.mp4", "t2m_vs_rtma_full.mp4",
+                "td2m_vs_rtma_spc.mp4", "td2m_vs_rtma_full.mp4",
+                "refl_vs_mrms_spc.mp4", "refl_vs_mrms_full.mp4",
+                "uh_tracks_vs_mrms_spc.mp4", "uh_tracks_vs_mrms_full.mp4",
+            ]
+            self.assertEqual(len(res["videos"]), len(expected_names))
+
+            for fname in expected_names:
+                mp4 = out_dir / fname
+                self.assertTrue(mp4.exists(), f"Missing {fname}")
+                raw = mp4.read_bytes()
+                self.assertGreater(len(raw), 4096, f"{fname} unexpectedly small ({len(raw)} B)")
+                # Valid ISO BMFF MP4 + H.264 (avc1) + faststart moov check
+                self.assertEqual(raw[4:8], b"ftyp", f"{fname} missing MP4 ftyp header")
+                self.assertIn(b"moov", raw, f"{fname} missing MP4 moov atom")
+                self.assertIn(b"avc1", raw, f"{fname} missing H.264 avc1 codec box")
+                # Immediate Google Drive auto-save check (both MP4 and preview PNG)
+                drv_mp4 = drive_dir / fname
+                drv_png = drive_dir / fname.replace(".mp4", ".png")
+                self.assertTrue(drv_mp4.exists() and drv_mp4.stat().st_size == len(raw))
+                self.assertTrue(drv_png.exists() and drv_png.stat().st_size > 1000)
+
+            # Verify one MP4 decodes cleanly via ffmpeg null muxer
+            chk = subprocess.run(
+                [str(ffmpeg_exe), "-v", "error", "-i", str(out_dir / "refl_vs_mrms_spc.mp4"), "-f", "null", "-"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(chk.returncode, 0, f"ffmpeg decode check failed: {chk.stderr}")
+            self.assertEqual(chk.stderr.strip(), "")
+
+    def test_uh_graceful_fallback_without_uh_var(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            nc_path = make_synthetic_forecast_nc(td / "no_uh.nc", nt=2, ny=24, nx=32, include_uh=False, q_in_g_per_kg=True)
+            res = mod.export_echo_mp4s(
+                forecast_nc=nc_path,
+                out_dir=td / "out",
+                cache_dir=td / "cache",
+                vars_list=["td2m", "uh"],
+                zooms_list=["auto"],
+                dpi=72,
+                drive_dir="none",
+                offline=True,
+                save_previews=False,
+            )
+            self.assertEqual(len(res["videos"]), 2)
+            for item in res["videos"]:
+                p = Path(item["mp4"])
+                self.assertTrue(p.exists() and p.stat().st_size > 2048)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
