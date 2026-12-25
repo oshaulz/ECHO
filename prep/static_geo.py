@@ -286,20 +286,32 @@ def rasterize_ne_land_mask(
     dx: float,
     dy: float,
     cache_dir: Path,
+    oversample: int = 4,
 ) -> np.ndarray:
-    """Rasterize Natural Earth 10m land + lakes polygons directly onto ECHO's LCC grid (<0.3 s on 3200x2560)."""
+    """Rasterize Natural Earth 10m land + lakes polygons onto ECHO's LCC grid with 4x4 supersampling.
+
+    Produces fractional coastal land_mask in [0.0, 1.0] as exact IEEE-754 dyadic fractions k/16:
+    - Every open-water pixel >2 km offshore has 0/16 sub-pixels inside land -> exact IEEE-754 0.0f.
+    - Every interior land pixel has 16/16 sub-pixels inside land -> exact IEEE-754 1.0f.
+    - Coastal shoreline pixels take exact fractional values {1/16, 2/16, ..., 15/16}.
+    """
     if Image is None or ImageDraw is None:
         raise RuntimeError("Pillow (PIL) required for fast high-res land_mask polygon rasterization")
+
+    os_f = max(1, int(oversample))
+    nx_hr = int(nx) * os_f
+    ny_hr = int(ny) * os_f
 
     land_p = _ensure_ne_geojson(("ne_10m_land.geojson", "ne_50m_land.geojson"), cache_dir)
     lakes_p = _ensure_ne_geojson(("ne_10m_lakes.geojson", "ne_50m_lakes.geojson"), cache_dir)
 
-    img = Image.new("L", (nx, ny), 0)
+    img = Image.new("L", (nx_hr, ny_hr), 0)
     draw = ImageDraw.Draw(img)
     half_lx = 0.5 * nx * dx
     half_ly = 0.5 * ny * dy
-    inv_dx = 1.0 / dx
-    inv_dy = 1.0 / dy
+    inv_dx_hr = float(os_f) / float(dx)
+    inv_dy_hr = float(os_f) / float(dy)
+    pad_hr = 50.0 * float(os_f)
 
     def _draw_geojson(path: Path, outer_val: int, hole_val: int) -> None:
         gj = json.loads(path.read_text(encoding="utf-8"))
@@ -320,12 +332,12 @@ def rasterize_ne_land_mask(
                     if float(np.min(lons)) > -15.0 and float(np.max(lons)) < 160.0:
                         continue
                     xm, ym = proj.latlon_to_xy(lats, lons)
-                    px = (xm + half_lx) * inv_dx - 0.5
+                    px = (xm + half_lx) * inv_dx_hr - 0.5
                     # PIL y=0 is top (north), ECHO j=0 is south -> flip y during draw
-                    py = (ny - 1.0) - ((ym + half_ly) * inv_dy - 0.5)
+                    py = (ny_hr - 1.0) - ((ym + half_ly) * inv_dy_hr - 0.5)
                     if (
-                        float(np.max(px)) < -50.0 or float(np.min(px)) > nx + 50.0
-                        or float(np.max(py)) < -50.0 or float(np.min(py)) > ny + 50.0
+                        float(np.max(px)) < -pad_hr or float(np.min(px)) > nx_hr + pad_hr
+                        or float(np.max(py)) < -pad_hr or float(np.min(py)) > ny_hr + pad_hr
                     ):
                         continue
                     if len(lons) > 1 and float(np.max(np.abs(np.diff(lons)))) > 120.0:
@@ -335,8 +347,13 @@ def rasterize_ne_land_mask(
 
     _draw_geojson(land_p, outer_val=1, hole_val=0)
     _draw_geojson(lakes_p, outer_val=0, hole_val=1)
-    # Flip vertical back to ECHO j=0 (south) .. ny-1 (north)
-    return np.asarray(img, dtype=np.float32)[::-1, :].copy()
+    # Flip vertical back to ECHO j=0 (south) .. ny-1 (north) and downsample exact sub-pixel counts
+    if os_f == 1:
+        return np.asarray(img, dtype=np.float32)[::-1, :].copy()
+    arr_hr = np.asarray(img, dtype=np.uint8)[::-1, :]
+    counts = arr_hr.reshape(int(ny), os_f, int(nx), os_f).sum(axis=(1, 3), dtype=np.uint16)
+    inv_n = np.float32(1.0 / float(os_f * os_f))
+    return (counts.astype(np.float32) * inv_n).copy()
 
 
 def rasterize_ne_urban_mask(
@@ -395,7 +412,7 @@ def compute_topo_radiation_fields(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute Earth-relative (slope_x=dh/dE, slope_y=dh/dN) and 8-dir Dozier-Frew sky_view [0.55..1.0]."""
     h = h_topo.astype(np.float64)
-    water = land_mask < 0.5
+    water = land_mask <= 0.01
     dh_dy_g, dh_dx_g = np.gradient(h, float(dy), float(dx))
 
     # Exact LCC grid -> Earth-relative (East, North) gradient rotation
@@ -995,7 +1012,9 @@ def classify_na_biome_surface_params(
     Fallback (ZERO lat/lon rectangles!): smooth continuous physical derivation from live GDPS Albedo_Sfc
     + snowpack canopy-masking + ETOPO alpine treeline + Natural Earth 10m urban polygons.
     """
-    water = land_mask < 0.5
+    # P0-S-COAST: populate land-tile properties on ALL cells with fractional land_mask > 0.01;
+    # open-water pixels (<= 0.01) stay untouched with ocean defaults.
+    water = np.asarray(land_mask, dtype=np.float32) <= np.float32(0.01)
     cdir = Path(cache_dir) if cache_dir is not None else (Path(__file__).resolve().parent / ".static_geo")
     lc = _load_or_build_na_landcover(cdir)
     veg_frac = None

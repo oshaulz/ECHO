@@ -191,6 +191,146 @@ def heal_v532_snow_init(
     }
 
 
+def upgrade_v534_coastal_land_mask(
+    init_nc: Path,
+    *,
+    cache_dir: Path | None = None,
+    dataset_cls=None,
+    land_mask_fn=None,
+) -> dict[str, int | bool]:
+    """Idempotently upgrade cached echo_init.nc to 4x4 supersampled fractional coastal land_mask.
+
+    - Checks global attr `v534_coastal_mask == 1` for O(1) idempotent skip on re-runs.
+    - Recomputes exact 4x4 supersampled Natural Earth `land_mask in [0.0, 1.0]` in <2 s with
+      ZERO GDPS re-download (open-water pixels >2 km offshore remain exact IEEE-754 0.0f).
+    - Populates land-tile properties (`z0_land`, `albedo_land`, `emiss_land`, `soil_avail`,
+      `gvf`, `forest_frac`, `urban_frac`, `soil_type`, `t_skin`, `t_soil`, `q_soil`) ONLY on
+      newly fractional coastal pixels (`lm_old < 0.5` & `lm_new > 0.01`) via nearest land neighbor.
+    - Stamps `v534_coastal_mask = 1`.
+    """
+    import numpy as np
+
+    if dataset_cls is None:
+        import netCDF4 as nc4
+        ds_opener = nc4.Dataset
+    else:
+        ds_opener = dataset_cls
+
+    n_fractional = 0
+    n_newly_coastal = 0
+    with ds_opener(str(init_nc), "r+") as ds:
+        if int(getattr(ds, "v534_coastal_mask", 0)) == 1:
+            return {
+                "already_upgraded": True,
+                "fractional_cells": 0,
+                "newly_coastal_cells": 0,
+            }
+
+        if "land_mask" in ds.variables:
+            lm_old = np.asarray(ds.variables["land_mask"][:], dtype=np.float32)
+            ny, nx = lm_old.shape
+            dx = float(getattr(ds, "dx", 2000.0))
+            dy = float(getattr(ds, "dy", dx))
+            ref_lat = float(getattr(ds, "ref_lat", 35.5))
+            ref_lon = float(getattr(ds, "ref_lon", -95.0))
+            truelat1 = float(getattr(ds, "truelat1", 30.0))
+            truelat2 = float(getattr(ds, "truelat2", 42.0))
+
+            if land_mask_fn is not None:
+                lm_new = np.asarray(land_mask_fn(nx, ny, dx, dy, ref_lat, ref_lon, truelat1, truelat2), dtype=np.float32)
+            else:
+                from grid import LambertConformalProjection
+                from static_geo import rasterize_ne_land_mask
+
+                cdir = Path(cache_dir) if cache_dir is not None else (Path(__file__).resolve().parent.parent / "prep" / ".static_geo")
+                proj = LambertConformalProjection(ref_lat, ref_lon, truelat1, truelat2)
+                lm_new = rasterize_ne_land_mask(proj, nx, ny, dx, dy, cdir, oversample=4)
+
+            lm_new = np.where(lm_new <= np.float32(0.01), np.float32(0.0), np.clip(lm_new, np.float32(0.0), np.float32(1.0))).astype(np.float32)
+            n_fractional = int(np.sum((lm_new > np.float32(0.01)) & (lm_new < np.float32(0.99))))
+            ds.variables["land_mask"][:] = lm_new
+
+            from echo_prep import populate_fractional_coastal_land_tiles
+
+            land_prop_vars = (
+                "z0_land", "albedo_land", "emiss_land", "soil_avail",
+                "gvf", "forest_frac", "urban_frac", "soil_type",
+                "t_skin", "t_soil", "q_soil",
+            )
+            fields: dict[str, np.ndarray] = {"land_mask": lm_new}
+            for vn in land_prop_vars:
+                if vn in ds.variables:
+                    fields[vn] = np.asarray(ds.variables[vn][:], dtype=np.float32)
+            n_newly_coastal = populate_fractional_coastal_land_tiles(fields, ref_land_mask=lm_old)
+            if n_newly_coastal > 0:
+                for vn in land_prop_vars:
+                    if vn in ds.variables and vn in fields:
+                        ds.variables[vn][:] = np.asarray(fields[vn], dtype=np.float32)
+
+        ds.v534_coastal_mask = np.int32(1)
+
+    return {
+        "already_upgraded": False,
+        "fractional_cells": n_fractional,
+        "newly_coastal_cells": n_newly_coastal,
+    }
+
+
+def inspect_lbc_coverage(lbc_nc: Path, *, dataset_cls=None) -> tuple[int, float]:
+    """Return (n_times, max_span_hours) for an existing echo_lbc.nc file."""
+    import numpy as np
+
+    if dataset_cls is not None:
+        with dataset_cls(str(lbc_nc), "r") as ds:
+            if "time_s" not in ds.variables:
+                return 0, 0.0
+            ts = np.asarray(ds.variables["time_s"][:], dtype=np.float64)
+    else:
+        if not lbc_nc.exists() or lbc_nc.stat().st_size < 1024:
+            return 0, 0.0
+        try:
+            import h5py
+            with h5py.File(str(lbc_nc), "r", locking=False) as f:
+                if "time_s" not in f:
+                    return 0, 0.0
+                ts = np.asarray(f["time_s"][:], dtype=np.float64)
+        except Exception:
+            import netCDF4 as nc4
+            with nc4.Dataset(str(lbc_nc), "r") as ds:
+                if "time_s" not in ds.variables:
+                    return 0, 0.0
+                ts = np.asarray(ds.variables["time_s"][:], dtype=np.float64)
+    n_times = int(ts.size)
+    if n_times == 0:
+        return 0, 0.0
+    span_h = float(ts[-1] - ts[0]) / 3600.0
+    return n_times, span_h
+
+
+def lbc_needs_extension(
+    lbc_nc: Path,
+    driver: str,
+    total_hours: int,
+    *,
+    lbc_step: int = 3,
+    dataset_cls=None,
+) -> tuple[bool, int, float, int]:
+    """Check whether cached echo_lbc.nc covers the required boost+forecast horizon.
+
+    Returns `(needs_extension, current_n_times, current_max_hours, required_min_times)`.
+    """
+    n_times, max_h = inspect_lbc_coverage(lbc_nc, dataset_cls=dataset_cls)
+    min_cadence = 3 if driver in ("gdps", "geps") else 1
+    step_h = max(min_cadence, int(lbc_step))
+    req_leads = list(range(0, max(0, int(total_hours)) + 1, step_h))
+    if req_leads[-1] < int(total_hours):
+        req_leads.append(req_leads[-1] + step_h)
+    req_min_times = len(req_leads)
+    # Must cover at least total_hours AND have at least the cadence slice count (or hourly >= total_hours+1)
+    sufficient = (n_times >= req_min_times) and (max_h + 1.0e-6 >= float(total_hours))
+    return (not sufficient), n_times, max_h, req_min_times
+
+
 def ensure_v53_init_upgraded(
     repo_root: Path,
     init_nc: Path,
@@ -206,6 +346,8 @@ def ensure_v53_init_upgraded(
         existing = set(f.keys())
         _v532_raw = f.attrs.get("v532_snow_init", 0)
         has_v532_snow = int(_v532_raw.flat[0] if hasattr(_v532_raw, "flat") else _v532_raw) == 1
+        _v534_raw = f.attrs.get("v534_coastal_mask", 0)
+        has_v534_coast = int(_v534_raw.flat[0] if hasattr(_v534_raw, "flat") else _v534_raw) == 1
 
     # 1) Stamp v5 static geo (gvf, forest_frac, urban_frac, lake_depth, soil_type) if missing
     needed_v5 = {"gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type"}
@@ -216,6 +358,22 @@ def ensure_v53_init_upgraded(
             cwd=str(repo_root),
             check=False,
         )
+
+    # 1b) Upgrade cached echo_init.nc to v5.3.4 4x4 supersampled fractional coastal land_mask (<2 s, ZERO GDPS re-download!)
+    if not has_v534_coast:
+        try:
+            t_c0 = time.time()
+            coast_info = upgrade_v534_coastal_land_mask(
+                init_nc, cache_dir=repo_root / "prep" / ".static_geo"
+            )
+            print(
+                f"[v53-prep] v5.3.4 4x4 coastal land_mask upgrade on {init_nc.name} in {time.time() - t_c0:.2f}s: "
+                f"fractional={coast_info['fractional_cells']:,}, "
+                f"newly_coastal_filled={coast_info['newly_coastal_cells']:,} cells (v534_coastal_mask=1)",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[v53-prep] Note: v5.3.4 coastal land_mask upgrade skipped ({exc})", flush=True)
 
     # 2) Heal crushed sub-snow t_soil[0]/t_snow0/t_snow1 BEFORE W5.3 stamping (or on already-stamped v5.3/v5.3.1 files)
     if not has_v532_snow:
@@ -296,14 +454,53 @@ def run_base_prep(
 ) -> str:
     init_nc = case_dir / "echo_init.nc"
     lbc_nc = case_dir / "echo_lbc.nc"
-    if init_nc.exists() and init_nc.stat().st_size > 1_000_000 and lbc_nc.exists() and lbc_nc.stat().st_size > 1_000_000:
-        print(f"[v53-prep] Reusing existing {init_nc.name} & {lbc_nc.name} in {case_dir}", flush=True)
-        ensure_v53_init_upgraded(repo_root, init_nc, domain, cycle_utc, cache_dir, enable_surface_analysis)
-        return driver
-
     drivers_to_try = [driver]
     if driver == "gdps":
         drivers_to_try.append("gfs")
+
+    if init_nc.exists() and init_nc.stat().st_size > 1_000_000:
+        ensure_v53_init_upgraded(repo_root, init_nc, domain, cycle_utc, cache_dir, enable_surface_analysis)
+        needs_ext, cur_n, cur_h, req_n = lbc_needs_extension(lbc_nc, driver, total_hours)
+        if not needs_ext and lbc_nc.exists() and lbc_nc.stat().st_size > 1_000_000:
+            print(
+                f"[v53-prep] Reusing existing {init_nc.name} & {lbc_nc.name} in {case_dir} "
+                f"(LBC covers {cur_h:.1f}h / {cur_n} slices >= {total_hours}h)",
+                flush=True,
+            )
+            return driver
+
+        print(
+            f"[v53-prep] Reusing existing {init_nc.name} (ZERO init re-download!); "
+            f"{lbc_nc.name} covers {cur_h:.1f}h ({cur_n} slices) < required {total_hours}h ({req_n} slices) "
+            f"-> extending {lbc_nc.name} to cover full {total_hours}h window...",
+            flush=True,
+        )
+        for drv in drivers_to_try:
+            cmd = [
+                sys.executable,
+                str(repo_root / "prep" / "echo_prep.py"),
+                "--domain", domain,
+                "--driver", drv,
+                "--cycle", cycle_iso,
+                "--hours", str(total_hours),
+                "--lbc-only",
+                "--out-dir", str(case_dir),
+            ]
+            if domain == "hrrr_hrdps_2km":
+                cmd.append("--compact-lbc")
+            print(f"[v53-prep] Extending LBC only ({drv}): {' '.join(cmd)}", flush=True)
+            rc = subprocess.run(cmd, cwd=str(repo_root)).returncode
+            if rc == 0 and lbc_nc.exists():
+                ext_still, new_n, new_h, _ = lbc_needs_extension(lbc_nc, drv, total_hours)
+                if not ext_still:
+                    print(
+                        f"[v53-prep] Extended {lbc_nc.name} cleanly via {drv.upper()} "
+                        f"({new_n} slices, 0..{new_h:.1f}h) while reusing {init_nc.name}!",
+                        flush=True,
+                    )
+                    return drv
+            print(f"[v53-prep] LBC-only extension with driver={drv} returned rc={rc}; trying fallback if available...", flush=True)
+        raise RuntimeError(f"LBC extension failed for all drivers: {drivers_to_try}")
 
     for drv in drivers_to_try:
         cmd = [

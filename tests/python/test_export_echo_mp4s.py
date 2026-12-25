@@ -113,6 +113,7 @@ def make_synthetic_forecast_nc(
     ny: int = 40,
     nx: int = 56,
     include_uh: bool = True,
+    include_ir13: bool = True,
     q_in_g_per_kg: bool = False,
 ) -> Path:
     """Create a realistic synthetic ECHO Southern Plains forecast NetCDF file."""
@@ -127,6 +128,7 @@ def make_synthetic_forecast_nc(
     q2m = np.empty((nt, ny, nx), dtype=np.float32)
     dbz = np.empty((nt, ny, nx), dtype=np.float32)
     uh = np.empty((nt, ny, nx), dtype=np.float32)
+    bt_ir103 = np.empty((nt, ny, nx), dtype=np.float32)
 
     for ti in range(nt):
         # Warm moist sector east of dryline (-99 deg), cooler dry air west
@@ -140,6 +142,8 @@ def make_synthetic_forecast_nc(
         r2 = (lon2 - cx) ** 2 + (lat2 - cy) ** 2
         dbz[ti] = np.clip(62.0 * np.exp(-r2 / 0.85) - 4.0, -10.0, 68.0).astype(np.float32)
         uh[ti] = np.clip(195.0 * np.exp(-r2 / 0.25), 0.0, 220.0).astype(np.float32)
+        # Simulated 10.3 um Clean IR BT [K]: warm clear ground (~294 K) + cold overshooting anvil (~204 K)
+        bt_ir103[ti] = np.clip(294.0 - 90.0 * np.exp(-r2 / 1.4), 195.0, 305.0).astype(np.float32)
 
     variables: dict[str, tuple[tuple[str, ...], np.ndarray, dict[str, object]]] = {
         "time_s": (("time",), times_s, {"units": "seconds since init"}),
@@ -153,6 +157,8 @@ def make_synthetic_forecast_nc(
     }
     if include_uh:
         variables["uh_2_5_mean"] = (("time", "y", "x"), uh, {"units": "m2 s-2"})
+    if include_ir13:
+        variables["bt_ir103_mean"] = (("time", "y", "x"), bt_ir103, {"units": "K"})
 
     write_synthetic_nc3(
         path,
@@ -216,6 +222,57 @@ class TestExportEchoMP4s(unittest.TestCase):
         r1 = tuple(int(round(v * 255)) for v in mod.CMAP_MESONET_REFL(1.0)[:3])
         self.assertEqual(r0, (4, 233, 231))
         self.assertEqual(r1, (253, 253, 253))
+
+        # Exact Mesonet IR Band 13 endpoints & key convective enhancement anchors (180..320 K)
+        ilo, ihi = mod.MESONET_IR_DOMAIN_K
+        self.assertEqual((ilo, ihi), (180.0, 320.0))
+        ir0 = tuple(int(round(v * 255)) for v in mod.CMAP_MESONET_IR(0.0)[:3])
+        ir1 = tuple(int(round(v * 255)) for v in mod.CMAP_MESONET_IR(1.0)[:3])
+        self.assertEqual(ir0, (255, 255, 255))  # 180 K overshooting top white
+        self.assertEqual(ir1, (10, 10, 10))     # 320 K hot ground dark
+        # -64 C (209.15 K) bright convective red (235, 40, 20)
+        c_m64 = mod.CMAP_MESONET_IR(((-64.0 + 273.15) - ilo) / (ihi - ilo))
+        self.assertGreater(c_m64[0], 0.85)
+        self.assertLess(c_m64[2], 0.15)
+
+    def test_goes_planck_bt_and_abi_fixed_grid_projection(self) -> None:
+        # Real GOES-19 ABI Band 13 Planck constants
+        fk1, fk2, bc1, bc2 = 10803.3, 1392.74, 0.0755, 0.99975
+        rad = np.array([[10.0, 50.0, 100.0, 0.0, -5.0, np.nan]], dtype=np.float64)
+        bt = mod.planck_radiance_to_bt_k(rad, fk1, fk2, bc1, bc2)
+        # Higher radiance -> warmer brightness temperature in physical ~195..305 K range
+        self.assertTrue(190.0 < float(bt[0, 0]) < 210.0)
+        self.assertTrue(250.0 < float(bt[0, 1]) < 268.0)
+        self.assertTrue(290.0 < float(bt[0, 2]) < 305.0)
+        self.assertTrue(np.isnan(bt[0, 3]) and np.isnan(bt[0, 4]) and np.isnan(bt[0, 5]))
+
+        # Geostationary projection sanity: nadir (0 N, -75 W) -> (x=0, y=0, visible=True); antipode invisible
+        proj = {
+            "perspective_point_height": 35786023.0,
+            "semi_major_axis": 6378137.0,
+            "semi_minor_axis": 6356752.31414,
+            "longitude_of_projection_origin": -75.0,
+            "sweep_angle_axis": "x",
+        }
+        x_r, y_r, vis = mod.goes_latlon_to_abi_xy(np.array([0.0, 32.78, 0.0]), np.array([-75.0, -96.80, 105.0]), proj)
+        self.assertAlmostEqual(float(x_r[0]), 0.0, places=6)
+        self.assertAlmostEqual(float(y_r[0]), 0.0, places=6)
+        self.assertTrue(bool(vis[0]) and bool(vis[1]))
+        self.assertFalse(bool(vis[2]))
+        # Dallas (32.78 N, -96.80 W) is NW of nadir -> x < 0, y > 0
+        self.assertLess(float(x_r[1]), 0.0)
+        self.assertGreater(float(y_r[1]), 0.0)
+
+        # Bilinear sampling on synthetic GOES ABI fixed grid (x ascending, y descending)
+        gx = np.linspace(-0.10, 0.04, 141)
+        gy = np.linspace(0.13, 0.04, 91)  # descending top-to-bottom like real ABI L1b!
+        xx, yy = np.meshgrid(gx, gy)
+        bt_grid = (260.0 + 100.0 * xx - 50.0 * yy).astype(np.float32)
+        goes_data = {"x_rad": gx, "y_rad": gy, "bt_k": bt_grid, "proj": proj}
+        sampled = mod.sample_goes_abi_to_latlon(goes_data, np.array([[32.78, 0.0]]), np.array([[-96.80, 105.0]]))
+        exp_dal = 260.0 + 100.0 * float(x_r[1]) - 50.0 * float(y_r[1])
+        self.assertAlmostEqual(float(sampled[0, 0]), exp_dal, places=3)
+        self.assertTrue(np.isnan(sampled[0, 1]))
 
     def test_spc_geojson_bbox_colors_and_fallback(self) -> None:
         gj = {
@@ -347,6 +404,21 @@ class TestExportEchoMP4s(unittest.TestCase):
         )
         np.testing.assert_array_equal(rgb_t2m_with, rgb_t2m_without)
 
+        # Render ir13 with and without spc_feats -> MUST be pixel-identical (STRICT RULE: NO SPC outlines on ir13!)
+        ir_field = np.full((vg.ny, vg.nx), -45.0, dtype=np.float32)
+        for sd in (False, True):
+            rgb_ir_with = mod.render_comparison_frame(
+                var_key="ir13", vg=vg, map_layers=[], spc_features=spc_feats, land_mask_view=None,
+                echo_field=ir_field, obs_field=ir_field, obs_source_label="GOES-19", lead_sec=3600.0,
+                valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), show_diff=sd, dpi=72,
+            )
+            rgb_ir_without = mod.render_comparison_frame(
+                var_key="ir13", vg=vg, map_layers=[], spc_features=[], land_mask_view=None,
+                echo_field=ir_field, obs_field=ir_field, obs_source_label="GOES-19", lead_sec=3600.0,
+                valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), show_diff=sd, dpi=72,
+            )
+            np.testing.assert_array_equal(rgb_ir_with, rgb_ir_without)
+
         # Render refl with and without spc_feats -> MUST differ because SPC outline is drawn!
         rgb_refl_with = mod.render_comparison_frame(
             var_key="refl", vg=vg, map_layers=[], spc_features=spc_feats, land_mask_view=None,
@@ -387,7 +459,7 @@ class TestExportEchoMP4s(unittest.TestCase):
                 forecast_nc=nc_path,
                 out_dir=out_dir,
                 cache_dir=cache_dir,
-                vars_list=["t2m", "td2m", "refl", "uh"],
+                vars_list=["t2m", "td2m", "refl", "uh", "ir13"],
                 zooms_list=["spc", "full"],
                 units="F",
                 show_diff=True,
@@ -404,6 +476,7 @@ class TestExportEchoMP4s(unittest.TestCase):
                 "td2m_vs_rtma_spc.mp4", "td2m_vs_rtma_full.mp4",
                 "refl_vs_mrms_spc.mp4", "refl_vs_mrms_full.mp4",
                 "uh_tracks_vs_mrms_spc.mp4", "uh_tracks_vs_mrms_full.mp4",
+                "ir13_vs_goes_spc.mp4", "ir13_vs_goes_full.mp4",
             ]
             self.assertEqual(len(res["videos"]), len(expected_names))
 
@@ -449,6 +522,24 @@ class TestExportEchoMP4s(unittest.TestCase):
             for item in res["videos"]:
                 p = Path(item["mp4"])
                 self.assertTrue(p.exists() and p.stat().st_size > 2048)
+
+    def test_ir13_gracefully_skipped_on_older_nc_without_bt_ir103(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            nc_path = make_synthetic_forecast_nc(td / "older_v533.nc", nt=2, ny=24, nx=32, include_ir13=False)
+            res = mod.export_echo_mp4s(
+                forecast_nc=nc_path,
+                out_dir=td / "out",
+                cache_dir=td / "cache",
+                vars_list=None,  # Uses default ["t2m", "td2m", "refl", "uh", "ir13"]
+                zooms_list=["full"],
+                dpi=72,
+                drive_dir="none",
+                offline=True,
+                save_previews=False,
+            )
+            exported_vars = [v["var"] for v in res["videos"]]
+            self.assertEqual(exported_vars, ["t2m", "td2m", "refl", "uh"])
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Export publication-grade side-by-side comparison MP4s for ECHO forecasts vs NOAA RTMA & MRMS.
+"""Export publication-grade side-by-side comparison MP4s for ECHO forecasts vs NOAA RTMA, MRMS & GOES-19.
 
-Generates up to 4 separate H.264 MP4 comparison videos (each showing ECHO alongside live
+Generates up to 5 separate H.264 MP4 comparison videos (each showing ECHO alongside live
 operational NOAA observations, optionally across multiple zoom regions in a single pass
 sharing all cached downloads):
 
@@ -10,6 +10,8 @@ sharing all cached downloads):
   3. refl_vs_mrms_<zoom>.mp4      — Composite Reflectivity: ECHO vs NOAA MRMS (+ live FSS20/FSS40 badge)
   4. uh_tracks_vs_mrms_<zoom>.mp4 — 2-5 km UH Running Swath vs NOAA MRMS Mid-Level Rotation Track
                                     over subtle grayscale reflectivity + cumulative SPC Storm Reports
+  5. ir13_vs_goes_<zoom>.mp4      — Simulated GOES Band 13 (10.3 µm Clean IR, bt_ir103_mean) vs
+                                    real NOAA GOES-19 ABI L1b Band 13 (M6C13) (+ optional Diff panel)
 
 Meteorological colormaps and physical value domains are adapted directly from the user's
 Mesonet styling (`mesonet-core/src/colormaps/presets.rs` & `catalog/profiles.rs`):
@@ -17,6 +19,7 @@ Mesonet styling (`mesonet-core/src/colormaps/presets.rs` & `catalog/profiles.rs`
   - Td2m:         Mesonet "dewpoint" (-40..+90 F, classic dryline + 60 F severe moisture jump)
   - Reflectivity: Mesonet "reflectivity" (5..75 dBZ, transparent <5 dBZ)
   - UH / Rot:     Mesonet "cape" (UH 0..250 m^2/s^2; MRMS ML Rotation 0..16 x 10^-3 s^-1)
+  - IR Band 13:   Mesonet "ir" (180..320 K / -93.15..+46.85 C, exact 18-stop IR enhancement, NO SPC outlines)
   - Diff panels:  Mesonet "rdbu" (reversed for warm=red/cold=blue) & "puor"
 
 Zero mandatory cartopy/scipy/eccodes dependency:
@@ -96,6 +99,9 @@ _R_EARTH_RTMA = 6371200.0
 RTMA_AWS_BASE = "https://noaa-rtma-pds.s3.amazonaws.com"
 URMA_AWS_BASE = "https://noaa-urma-pds.s3.amazonaws.com"
 MRMS_AWS_BASE = "https://noaa-mrms-pds.s3.amazonaws.com"
+GOES19_AWS_BASE = "https://noaa-goes19.s3.amazonaws.com"
+GOES16_AWS_BASE = "https://noaa-goes16.s3.amazonaws.com"
+GOES18_AWS_BASE = "https://noaa-goes18.s3.amazonaws.com"
 SPC_OUTLOOK_ARCH_BASE = "https://www.spc.noaa.gov/products/outlook/archive"
 SPC_OUTLOOK_LIVE_URL = "https://www.spc.noaa.gov/products/outlook/day1otlk_cat.nolyr.geojson"
 SPC_REPORTS_BASE = "https://www.spc.noaa.gov/climo/reports"
@@ -201,6 +207,31 @@ MESONET_CAPE_STOPS_REL: tuple[tuple[float, tuple[int, int, int]], ...] = (
     (1.0,  (200, 162, 230)),
 )
 
+# Exact Mesonet "ir" stops on SATELLITE_BT_DOMAIN_K (180..320 K / -93.15..+46.85 C)
+# From /Users/oshaulz/mesonet/core/crates/mesonet-core/src/colormaps/presets.rs & catalog/profiles.rs ("satir_band13")
+MESONET_IR_DOMAIN_K: tuple[float, float] = (180.0, 320.0)
+MESONET_IR_DOMAIN_C: tuple[float, float] = (180.0 - 273.15, 320.0 - 273.15)
+MESONET_IR_STOPS_K: tuple[tuple[float, tuple[int, int, int]], ...] = (
+    (180.0,          (255, 255, 255)),
+    (-88.0 + 273.15, (215, 215, 215)),
+    (-84.0 + 273.15, (110, 110, 110)),
+    (-80.0 + 273.15, (10,  10,  10)),
+    (-76.0 + 273.15, (95,  0,   0)),
+    (-70.0 + 273.15, (180, 10,  10)),
+    (-64.0 + 273.15, (235, 40,  20)),
+    (-58.0 + 273.15, (255, 140, 0)),
+    (-52.0 + 273.15, (255, 235, 0)),
+    (-47.0 + 273.15, (150, 240, 20)),
+    (-43.0 + 273.15, (20,  215, 40)),
+    (-39.0 + 273.15, (30,  60,  235)),
+    (-35.0 + 273.15, (150, 30,  230)),
+    (-32.0 + 273.15, (235, 60,  235)),
+    (-30.0 + 273.15, (240, 240, 240)),
+    (0.0   + 273.15, (150, 150, 150)),
+    (20.0  + 273.15, (70,  70,  70)),
+    (320.0,          (10,  10,  10)),
+)
+
 # Exact Mesonet "rdbu" (reversed so negative=blue, positive=red for ECHO - RTMA bias)
 MESONET_RDBU_REV_STOPS_REL: tuple[tuple[float, tuple[int, int, int]], ...] = (
     (0.0,  (5, 48, 97)),
@@ -270,6 +301,7 @@ CMAP_MESONET_TEMP = _build_cmap_from_value_stops("mesonet_temp", MESONET_TEMP_DO
 CMAP_MESONET_DEWPOINT = _build_cmap_from_value_stops("mesonet_dewpoint", MESONET_DEWPOINT_DOMAIN_F, MESONET_DEWPOINT_STOPS_F)
 CMAP_MESONET_REFL = _build_cmap_from_rel_stops("mesonet_reflectivity", MESONET_REFL_STOPS_REL)
 CMAP_MESONET_UH = _build_cmap_from_rel_stops("mesonet_cape_uh", MESONET_CAPE_STOPS_REL)
+CMAP_MESONET_IR = _build_cmap_from_value_stops("mesonet_ir", MESONET_IR_DOMAIN_K, MESONET_IR_STOPS_K)
 CMAP_MESONET_DIFF_T = _build_cmap_from_rel_stops("mesonet_rdbu_rev", MESONET_RDBU_REV_STOPS_REL)
 CMAP_MESONET_DIFF_TD = _build_cmap_from_rel_stops("mesonet_puor", MESONET_PUOR_STOPS_REL)
 
@@ -1327,6 +1359,339 @@ def sample_regular_latlon(
 
 
 # =============================================================================
+# NOAA GOES-19 / GOES-16 ABI L1b Band 13 (10.3 µm Clean IR Window) Fetcher
+# =============================================================================
+
+def _parse_goes_scan_start_utc(key: str) -> datetime | None:
+    """Parse GOES ABI L1b filename scan start timestamp `_sYYYYJJJHHMMSS[t]` -> UTC datetime."""
+    m = re.search(r"_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})", key)
+    if not m:
+        return None
+    year, doy, hh, mm, ss = (int(m.group(i)) for i in range(1, 6))
+    return datetime(year, 1, 1, tzinfo=timezone.utc) + timedelta(days=doy - 1, hours=hh, minutes=mm, seconds=ss)
+
+
+def _load_libnetcdf_ctypes():
+    """Load system libnetcdf via ctypes as zero-wheel fallback for reading NetCDF-4 GOES files."""
+    import ctypes
+    import ctypes.util
+
+    for path in (
+        "/opt/homebrew/opt/netcdf/lib/libnetcdf.dylib",
+        "/opt/homebrew/lib/libnetcdf.dylib",
+        "/usr/local/opt/netcdf/lib/libnetcdf.dylib",
+        "/usr/lib/x86_64-linux-gnu/libnetcdf.so",
+        "/usr/lib/aarch64-linux-gnu/libnetcdf.so",
+        ctypes.util.find_library("netcdf"),
+    ):
+        if not path:
+            continue
+        try:
+            return ctypes.CDLL(path)
+        except OSError:
+            continue
+    return None
+
+
+def planck_radiance_to_bt_k(
+    rad: np.ndarray,
+    fk1: float,
+    fk2: float,
+    bc1: float,
+    bc2: float,
+) -> np.ndarray:
+    """Convert GOES-R ABI L1b Band 13 spectral radiance [mW/(m^2 sr cm^-1)] -> brightness temp [K]."""
+    r = np.asarray(rad, dtype=np.float64)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        bt = (float(fk2) / np.log(float(fk1) / r + 1.0) - float(bc1)) / float(bc2)
+    bt = np.where(np.isfinite(bt) & np.isfinite(r) & (r > 0.0) & (bt >= 150.0) & (bt <= 360.0), bt, np.nan)
+    return bt.astype(np.float32)
+
+
+def decode_goes_abi_l1b_ir13(nc_path: Path) -> dict[str, Any] | None:
+    """Decode a GOES-16/18/19 ABI L1b M6C13 NetCDF-4 file into fixed-grid (x_rad, y_rad, bt_k, proj)."""
+    if not nc_path.exists() or nc_path.stat().st_size < 4096:
+        return None
+
+    # 1) Try h5py
+    try:
+        import h5py  # type: ignore[import-not-found]
+        with h5py.File(str(nc_path), "r", locking=False) as f:
+            rad_ds = f["Rad"]
+            rad_raw = np.asarray(rad_ds[:], dtype=np.float64)
+            sf_r = float(_unwrap_attr(rad_ds.attrs.get("scale_factor", 1.0)))
+            ao_r = float(_unwrap_attr(rad_ds.attrs.get("add_offset", 0.0)))
+            fv_r = _unwrap_attr(rad_ds.attrs.get("_FillValue", None))
+            rad = rad_raw * sf_r + ao_r
+            if fv_r is not None:
+                rad = np.where(rad_raw == float(fv_r), np.nan, rad)
+
+            x_ds, y_ds = f["x"], f["y"]
+            x_rad = np.asarray(x_ds[:], dtype=np.float64) * float(_unwrap_attr(x_ds.attrs.get("scale_factor", 1.0))) + float(_unwrap_attr(x_ds.attrs.get("add_offset", 0.0)))
+            y_rad = np.asarray(y_ds[:], dtype=np.float64) * float(_unwrap_attr(y_ds.attrs.get("scale_factor", 1.0))) + float(_unwrap_attr(y_ds.attrs.get("add_offset", 0.0)))
+            fk1 = float(np.asarray(f["planck_fk1"][()]).flat[0])
+            fk2 = float(np.asarray(f["planck_fk2"][()]).flat[0])
+            bc1 = float(np.asarray(f["planck_bc1"][()]).flat[0])
+            bc2 = float(np.asarray(f["planck_bc2"][()]).flat[0])
+            gp = f["goes_imager_projection"].attrs
+            proj = {
+                "perspective_point_height": float(_unwrap_attr(gp.get("perspective_point_height", 35786023.0))),
+                "semi_major_axis": float(_unwrap_attr(gp.get("semi_major_axis", 6378137.0))),
+                "semi_minor_axis": float(_unwrap_attr(gp.get("semi_minor_axis", 6356752.31414))),
+                "longitude_of_projection_origin": float(_unwrap_attr(gp.get("longitude_of_projection_origin", -75.0))),
+                "sweep_angle_axis": str(_unwrap_attr(gp.get("sweep_angle_axis", "x"))).strip() or "x",
+            }
+            bt_k = planck_radiance_to_bt_k(rad, fk1, fk2, bc1, bc2)
+            return {"x_rad": x_rad, "y_rad": y_rad, "bt_k": bt_k, "proj": proj}
+    except Exception:
+        pass
+
+    # 2) Try netCDF4
+    try:
+        from netCDF4 import Dataset  # type: ignore[import-not-found]
+        with Dataset(str(nc_path), "r") as ds:
+            rad = np.ma.filled(ds.variables["Rad"][:], np.nan).astype(np.float64)
+            x_rad = np.ma.filled(ds.variables["x"][:], np.nan).astype(np.float64)
+            y_rad = np.ma.filled(ds.variables["y"][:], np.nan).astype(np.float64)
+            fk1 = float(ds.variables["planck_fk1"][:])
+            fk2 = float(ds.variables["planck_fk2"][:])
+            bc1 = float(ds.variables["planck_bc1"][:])
+            bc2 = float(ds.variables["planck_bc2"][:])
+            gp = ds.variables["goes_imager_projection"]
+            proj = {
+                "perspective_point_height": float(getattr(gp, "perspective_point_height", 35786023.0)),
+                "semi_major_axis": float(getattr(gp, "semi_major_axis", 6378137.0)),
+                "semi_minor_axis": float(getattr(gp, "semi_minor_axis", 6356752.31414)),
+                "longitude_of_projection_origin": float(getattr(gp, "longitude_of_projection_origin", -75.0)),
+                "sweep_angle_axis": str(getattr(gp, "sweep_angle_axis", "x")).strip() or "x",
+            }
+            bt_k = planck_radiance_to_bt_k(rad, fk1, fk2, bc1, bc2)
+            return {"x_rad": x_rad, "y_rad": y_rad, "bt_k": bt_k, "proj": proj}
+    except Exception:
+        pass
+
+    # 3) Zero-wheel ctypes libnetcdf fallback (macOS Homebrew / Ubuntu libnetcdf-dev)
+    try:
+        import ctypes
+        lib = _load_libnetcdf_ctypes()
+        if lib is None:
+            return None
+        ncid = ctypes.c_int(-1)
+        if lib.nc_open(str(nc_path).encode("utf-8"), ctypes.c_int(0), ctypes.byref(ncid)) != 0:
+            return None
+        try:
+            def _vid(name: str) -> int | None:
+                v = ctypes.c_int(-1)
+                return v.value if lib.nc_inq_varid(ncid, name.encode("utf-8"), ctypes.byref(v)) == 0 else None
+
+            def _att_f64(vid: int, aname: str, default: float | None = None) -> float | None:
+                val = ctypes.c_double(0.0)
+                rc = lib.nc_get_att_double(ncid, ctypes.c_int(vid), aname.encode("utf-8"), ctypes.byref(val))
+                return float(val.value) if rc == 0 else default
+
+            def _att_str(vid: int, aname: str, default: str = "") -> str:
+                alen = ctypes.c_size_t(0)
+                if lib.nc_inq_attlen(ncid, ctypes.c_int(vid), aname.encode("utf-8"), ctypes.byref(alen)) != 0:
+                    return default
+                buf = ctypes.create_string_buffer(alen.value + 1)
+                if lib.nc_get_att_text(ncid, ctypes.c_int(vid), aname.encode("utf-8"), buf) != 0:
+                    return default
+                return buf.value.decode("utf-8", errors="ignore").strip() or default
+
+            def _var_f64(name: str) -> tuple[int, Any]:
+                vid = _vid(name)
+                if vid is None:
+                    raise KeyError(name)
+                nd = ctypes.c_int(0)
+                if lib.nc_inq_varndims(ncid, ctypes.c_int(vid), ctypes.byref(nd)) != 0:
+                    raise RuntimeError(name)
+                dids = (ctypes.c_int * nd.value)()
+                if nd.value > 0 and lib.nc_inq_vardimid(ncid, ctypes.c_int(vid), dids) != 0:
+                    raise RuntimeError(name)
+                shape: list[int] = []
+                for d in dids:
+                    dl = ctypes.c_size_t(0)
+                    lib.nc_inq_dimlen(ncid, ctypes.c_int(d), ctypes.byref(dl))
+                    shape.append(int(dl.value))
+                arr = np.empty(shape if shape else (1,), dtype=np.float64)
+                if lib.nc_get_var_double(ncid, ctypes.c_int(vid), arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))) != 0:
+                    raise RuntimeError(name)
+                return vid, (arr if shape else float(arr[0]))
+
+            vid_r, rad_raw = _var_f64("Rad")
+            sf_r = _att_f64(vid_r, "scale_factor", 1.0) or 1.0
+            ao_r = _att_f64(vid_r, "add_offset", 0.0) or 0.0
+            fv_r = _att_f64(vid_r, "_FillValue", None)
+            rad = rad_raw * sf_r + ao_r
+            if fv_r is not None:
+                rad = np.where(rad_raw == fv_r, np.nan, rad)
+
+            vid_x, x_raw = _var_f64("x")
+            x_rad = x_raw * (_att_f64(vid_x, "scale_factor", 1.0) or 1.0) + (_att_f64(vid_x, "add_offset", 0.0) or 0.0)
+            vid_y, y_raw = _var_f64("y")
+            y_rad = y_raw * (_att_f64(vid_y, "scale_factor", 1.0) or 1.0) + (_att_f64(vid_y, "add_offset", 0.0) or 0.0)
+            _, fk1 = _var_f64("planck_fk1")
+            _, fk2 = _var_f64("planck_fk2")
+            _, bc1 = _var_f64("planck_bc1")
+            _, bc2 = _var_f64("planck_bc2")
+            vp = _vid("goes_imager_projection")
+            proj = {
+                "perspective_point_height": (_att_f64(vp, "perspective_point_height", 35786023.0) if vp is not None else 35786023.0),
+                "semi_major_axis": (_att_f64(vp, "semi_major_axis", 6378137.0) if vp is not None else 6378137.0),
+                "semi_minor_axis": (_att_f64(vp, "semi_minor_axis", 6356752.31414) if vp is not None else 6356752.31414),
+                "longitude_of_projection_origin": (_att_f64(vp, "longitude_of_projection_origin", -75.0) if vp is not None else -75.0),
+                "sweep_angle_axis": (_att_str(vp, "sweep_angle_axis", "x") if vp is not None else "x"),
+            }
+            bt_k = planck_radiance_to_bt_k(rad, fk1, fk2, bc1, bc2)
+            return {"x_rad": x_rad, "y_rad": y_rad, "bt_k": bt_k, "proj": proj}
+        finally:
+            lib.nc_close(ncid)
+    except Exception:
+        return None
+
+
+def goes_latlon_to_abi_xy(
+    lat_deg: np.ndarray,
+    lon_deg: np.ndarray,
+    proj: dict[str, Any],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact GOES-R PUG Vol. 3 forward projection: geodetic (lat, lon) -> ABI fixed-grid (x_rad, y_rad, visible)."""
+    req = float(proj.get("semi_major_axis", 6378137.0))
+    rpol = float(proj.get("semi_minor_axis", 6356752.31414))
+    h_sat = float(proj.get("perspective_point_height", 35786023.0)) + req
+    lon0 = math.radians(float(proj.get("longitude_of_projection_origin", -75.0)))
+    sweep = str(proj.get("sweep_angle_axis", "x")).lower()
+
+    e2 = (req * req - rpol * rpol) / (req * req)
+    rpol2_over_req2 = (rpol * rpol) / (req * req)
+    req2_over_rpol2 = (req * req) / (rpol * rpol)
+
+    phi = np.deg2rad(np.asarray(lat_deg, dtype=np.float64))
+    lam = np.deg2rad(np.asarray(lon_deg, dtype=np.float64))
+    dlam = ((lam - lon0 + math.pi) % (2.0 * math.pi)) - math.pi
+
+    phi_c = np.arctan(rpol2_over_req2 * np.tan(phi))
+    cos_pc = np.cos(phi_c)
+    sin_pc = np.sin(phi_c)
+    rc = rpol / np.sqrt(np.maximum(1.0e-12, 1.0 - e2 * cos_pc * cos_pc))
+
+    sx = h_sat - rc * cos_pc * np.cos(dlam)
+    sy = -rc * cos_pc * np.sin(dlam)
+    sz = rc * sin_pc
+
+    # Visibility criterion (Earth limb test)
+    visible = (h_sat * (h_sat - sx)) >= (sy * sy + req2_over_rpol2 * sz * sz)
+    norm_s = np.sqrt(np.maximum(1.0e-12, sx * sx + sy * sy + sz * sz))
+    if sweep == "y":
+        y_rad = np.arcsin(np.clip(sz / norm_s, -1.0, 1.0))
+        x_rad = np.arctan2(-sy, sx)
+    else:
+        x_rad = np.arcsin(np.clip(-sy / norm_s, -1.0, 1.0))
+        y_rad = np.arctan2(sz, sx)
+    return x_rad, y_rad, visible
+
+
+def sample_goes_abi_to_latlon(
+    goes_data: dict[str, Any],
+    target_lat: np.ndarray,
+    target_lon: np.ndarray,
+) -> np.ndarray:
+    """Bilinearly sample GOES ABI fixed-grid brightness temperature [K] onto target (lat, lon)."""
+    x_1d = np.asarray(goes_data["x_rad"], dtype=np.float64)
+    y_1d = np.asarray(goes_data["y_rad"], dtype=np.float64)
+    bt_2d = np.asarray(goes_data["bt_k"], dtype=np.float32)
+    ny, nx = bt_2d.shape
+    if nx < 2 or ny < 2:
+        return np.full(target_lat.shape, np.nan, dtype=np.float32)
+
+    qx, qy, vis = goes_latlon_to_abi_xy(target_lat, target_lon, goes_data["proj"])
+    dx = (x_1d[-1] - x_1d[0]) / float(nx - 1)
+    dy = (y_1d[-1] - y_1d[0]) / float(ny - 1)
+    fx = (qx - x_1d[0]) / dx
+    fy = (qy - y_1d[0]) / dy
+
+    inb = vis & np.isfinite(fx) & np.isfinite(fy) & (fx >= 0.0) & (fx <= nx - 1.0001) & (fy >= 0.0) & (fy <= ny - 1.0001)
+    out = np.full(target_lat.shape, np.nan, dtype=np.float32)
+    if not np.any(inb):
+        return out
+
+    fx_v = fx[inb]
+    fy_v = fy[inb]
+    i0 = np.floor(fx_v).astype(np.int32)
+    j0 = np.floor(fy_v).astype(np.int32)
+    wx = (fx_v - i0).astype(np.float32)
+    wy = (fy_v - j0).astype(np.float32)
+
+    v00 = bt_2d[j0, i0]
+    v01 = bt_2d[j0, i0 + 1]
+    v10 = bt_2d[j0 + 1, i0]
+    v11 = bt_2d[j0 + 1, i0 + 1]
+    val = (1.0 - wy) * ((1.0 - wx) * v00 + wx * v01) + wy * ((1.0 - wx) * v10 + wx * v11)
+    out[inb] = val.astype(np.float32)
+    return out
+
+
+def fetch_goes_ir13(
+    valid_utc: datetime,
+    cache_dir: Path,
+    *,
+    prefer_full_disk: bool = False,
+    timeout: int = 25,
+) -> dict[str, Any] | None:
+    """Fetch & decode closest NOAA GOES-19 (fallback GOES-16) ABI L1b Band 13 (M6C13) from AWS S3."""
+    gdir = cache_dir / "goes_ir13"
+    gdir.mkdir(parents=True, exist_ok=True)
+
+    prods = ("ABI-L1b-RadF", "ABI-L1b-RadC") if prefer_full_disk else ("ABI-L1b-RadC", "ABI-L1b-RadF")
+    # GOES-19 became operational GOES-East in April 2025; fallback to GOES-16 for earlier historical cases
+    buckets = (
+        (("GOES-19", GOES19_AWS_BASE), ("GOES-16", GOES16_AWS_BASE))
+        if valid_utc >= datetime(2025, 4, 1, tzinfo=timezone.utc)
+        else (("GOES-16", GOES16_AWS_BASE), ("GOES-19", GOES19_AWS_BASE))
+    )
+
+    for sat_lbl, b_url in buckets:
+        for prod in prods:
+            best_key: str | None = None
+            best_dt_s = 1.0e18
+            best_scan: datetime | None = None
+            hour_candidates = [valid_utc]
+            if valid_utc.minute < 15:
+                hour_candidates.append(valid_utc - timedelta(hours=1))
+            elif valid_utc.minute > 45:
+                hour_candidates.append(valid_utc + timedelta(hours=1))
+            for hdt in hour_candidates:
+                doy = hdt.timetuple().tm_yday
+                prefix = f"{prod}/{hdt.year:04d}/{doy:03d}/{hdt.hour:02d}/OR_{prod}-M6C13_"
+                keys = _s3_list_keys(b_url, prefix, max_keys=60, timeout=12)
+                for k in keys:
+                    if not k.endswith(".nc"):
+                        continue
+                    sdt = _parse_goes_scan_start_utc(k)
+                    if sdt is None:
+                        continue
+                    diff_s = abs((sdt - valid_utc).total_seconds())
+                    if diff_s < best_dt_s:
+                        best_dt_s = diff_s
+                        best_key = k
+                        best_scan = sdt
+            if best_key is None or best_dt_s > 1500.0:
+                continue
+            dst = gdir / Path(best_key).name
+            if not (dst.exists() and dst.stat().st_size > 4096):
+                if not _http_download_file(f"{b_url}/{best_key}", dst, min_bytes=4096, timeout=timeout):
+                    continue
+            decoded = decode_goes_abi_l1b_ir13(dst)
+            if decoded is not None:
+                decoded["source"] = sat_lbl
+                decoded["product"] = prod.split("-")[-1]  # "RadC" or "RadF"
+                decoded["scan_utc"] = best_scan
+                decoded["key"] = best_key
+                return decoded
+    return None
+
+
+# =============================================================================
 # SPC Day 1 Convective Outlook GeoJSON & Storm Reports CSV
 # =============================================================================
 
@@ -2141,6 +2506,7 @@ def _draw_base_map(
     land_mask_view: np.ndarray | None = None,
     bg_color: str = "#e9eef5",
     show_spc: bool = True,
+    dark_bg: bool = False,
 ) -> None:
     ax.set_facecolor(bg_color)
     # Subtle offline land-mask coastline fallback if no Natural Earth vectors loaded
@@ -2148,13 +2514,14 @@ def _draw_base_map(
         try:
             ax.contour(
                 vg.lon_1d, vg.lat_1d, land_mask_view, levels=[0.5],
-                colors="#334155", linewidths=0.8, zorder=6,
+                colors="#cbd5e1" if dark_bg else "#334155", linewidths=0.8, zorder=6,
             )
         except Exception:
             pass
     for segs, color, lw, zord in map_layers:
         if segs:
-            ax.add_collection(LineCollection(segs, colors=color, linewidths=lw, zorder=zord, antialiased=True))
+            draw_col = ("#cbd5e1" if zord >= 7 else "#94a3b8") if dark_bg else color
+            ax.add_collection(LineCollection(segs, colors=draw_col, linewidths=lw, zorder=zord, antialiased=True))
     if show_spc and spc_features:
         for feat in spc_features:
             if feat["label"] == "TSTM" and vg.tag == "spc" and any(f["rank"] >= 4 for f in spc_features):
@@ -2250,7 +2617,7 @@ def render_comparison_frame(
     spc_reports_cum: list[dict[str, Any]] | None = None,
 ) -> np.ndarray:
     """Render one publication-grade comparison frame (2 panels, or 3 with --show-diff) -> uint8 RGB."""
-    n_panels = 3 if (show_diff and var_key in ("t2m", "td2m")) else 2
+    n_panels = 3 if (show_diff and var_key in ("t2m", "td2m", "ir13")) else 2
     # Compute crisp ~1080p figure geometry
     panel_ratio = (vg.lon1 - vg.lon0) * vg.cos_lat / max(1.0e-3, vg.lat1 - vg.lat0)
     panel_ratio = float(np.clip(panel_ratio, 0.85, 1.95))
@@ -2272,8 +2639,9 @@ def render_comparison_frame(
         "td2m": f"2 m Dewpoint ({u_sym}) — ECHO vs NOAA {obs_source_label}",
         "refl": "Composite Reflectivity (dBZ) — ECHO vs NOAA MRMS",
         "uh":   "Updraft Helicity Swath vs NOAA MRMS Mid-Level Rotation Track + SPC Reports",
+        "ir13": f"Simulated GOES Band 13 (10.3 µm Clean IR, °C) — ECHO vs {obs_source_label}",
     }
-    fig.text(0.025, 0.962, f"ECHO v5.3 · {var_titles[var_key]}", fontsize=12.2, fontweight="bold", color="#0f172a", va="top")
+    fig.text(0.025, 0.962, f"ECHO v5.3.4 · {var_titles[var_key]}", fontsize=12.2, fontweight="bold", color="#0f172a", va="top")
     fig.text(0.975, 0.962, f"{vg.label}  |  {time_str}", fontsize=10.2, fontweight="bold", color="#334155", ha="right", va="top")
 
     # Layout axes cleanly
@@ -2486,6 +2854,62 @@ def render_comparison_frame(
         cb_r.set_label("MRMS Mid-Level Rotation Track (×10⁻³ s⁻¹)  [Mesonet cape]", fontsize=8.3, color="#1e293b", labelpad=3)
         cb_r.ax.tick_params(labelsize=7.8, colors="#334155")
 
+    elif var_key == "ir13":
+        # Exact Mesonet IR Band 13 palette (180..320 K = -93.15..+46.85 C); STRICTLY NO SPC OUTLINES!
+        ir_bg = "#1e293b"
+        cmap_main = CMAP_MESONET_IR.with_extremes(bad=ir_bg)
+        vmin, vmax = MESONET_IR_DOMAIN_C
+        ticks = [-90, -80, -70, -60, -50, -40, -30, -20, 0, 20, 40]
+        cb_label = "10.3 µm Clean IR Brightness Temperature (°C)  [Mesonet ir, 180–320 K]"
+
+        # Panel 1: ECHO Simulated GOES Band 13 (NO SPC outlines!)
+        _draw_base_map(axes[0], vg, map_layers, spc_features, land_mask_view, bg_color=ir_bg, show_spc=False, dark_bg=True)
+        axes[0].imshow(echo_field, origin="lower", extent=extent, cmap=cmap_main, vmin=vmin, vmax=vmax, interpolation="bilinear", zorder=2)
+        emin = float(np.nanmin(echo_field)) if np.any(np.isfinite(echo_field)) else float("nan")
+        axes[0].set_title("ECHO Simulated GOES Band 13 (10.3 µm)", fontsize=10.3, fontweight="bold", color="#0f172a", pad=5)
+        if np.isfinite(emin):
+            _draw_badge(axes[0], f"Min Cloud Top: {emin:.1f}°C", loc="upper right")
+
+        # Panel 2: Real NOAA GOES-19 ABI L1b Band 13 (NO SPC outlines!)
+        _draw_base_map(axes[1], vg, map_layers, spc_features, land_mask_view, bg_color=ir_bg, show_spc=False, dark_bg=True)
+        if obs_field is not None and np.any(np.isfinite(obs_field)):
+            axes[1].imshow(obs_field, origin="lower", extent=extent, cmap=cmap_main, vmin=vmin, vmax=vmax, interpolation="bilinear", zorder=2)
+            rmse, bias, n_ok = compute_masked_rmse_bias(echo_field, obs_field)
+            if np.isfinite(rmse):
+                _draw_badge(axes[1], f"RMSE: {rmse:.2f} K   Bias: {bias:+.2f} K\n(n={n_ok:,} valid)", loc="upper right")
+        else:
+            _draw_badge(axes[1], f"{obs_source_label} unavailable", loc="upper right")
+        axes[1].set_title(f"NOAA {obs_source_label} Band 13 (10.3 µm)", fontsize=10.3, fontweight="bold", color="#0f172a", pad=5)
+
+        if n_panels == 2:
+            cax = fig.add_axes([0.14, 0.068, 0.72, 0.024])
+        else:
+            cax = fig.add_axes([0.045, 0.068, 0.56, 0.024])
+        sm = plt.cm.ScalarMappable(norm=Normalize(vmin=vmin, vmax=vmax), cmap=cmap_main)
+        sm.set_array([])
+        cb = fig.colorbar(sm, cax=cax, orientation="horizontal", ticks=ticks)
+        cb.set_label(cb_label, fontsize=8.8, color="#1e293b", labelpad=3)
+        cb.ax.tick_params(labelsize=8.0, colors="#334155")
+
+        # Optional 3rd panel: ECHO - GOES-19 Difference (NO SPC outlines!)
+        if n_panels == 3:
+            _draw_base_map(axes[2], vg, map_layers, spc_features, land_mask_view, bg_color=obs_bg, show_spc=False)
+            d_lim = 30.0
+            d_cmap = CMAP_MESONET_DIFF_T.with_extremes(bad=obs_bg)
+            if obs_field is not None and np.any(np.isfinite(obs_field)):
+                diff_f = echo_field - obs_field
+                axes[2].imshow(diff_f, origin="lower", extent=extent, cmap=d_cmap, vmin=-d_lim, vmax=d_lim, interpolation="bilinear", zorder=2)
+                _, bias, _ = compute_masked_rmse_bias(echo_field, obs_field)
+                if np.isfinite(bias):
+                    _draw_badge(axes[2], f"Mean Δ: {bias:+.2f} K", loc="upper right")
+            axes[2].set_title(f"ECHO − {obs_source_label} (K)", fontsize=10.3, fontweight="bold", color="#0f172a", pad=5)
+            dcax = fig.add_axes([0.68, 0.068, 0.28, 0.024])
+            dsm = plt.cm.ScalarMappable(norm=Normalize(vmin=-d_lim, vmax=d_lim), cmap=d_cmap)
+            dsm.set_array([])
+            dcb = fig.colorbar(dsm, cax=dcax, orientation="horizontal", ticks=[-30, -20, -10, 0, 10, 20, 30])
+            dcb.set_label(f"ECHO − {obs_source_label} (K)", fontsize=8.4, color="#1e293b", labelpad=3)
+            dcb.ax.tick_params(labelsize=7.8, colors="#334155")
+
     rgb = _fig_to_rgb(fig)
     plt.close(fig)
     return rgb
@@ -2523,12 +2947,12 @@ def export_echo_mp4s(
     cache_path.mkdir(parents=True, exist_ok=True)
     repo_root = Path(__file__).resolve().parent.parent
 
-    req_vars = [v.strip().lower() for v in (vars_list or ["t2m", "td2m", "refl", "uh"]) if v.strip()]
+    req_vars = [v.strip().lower() for v in (vars_list or ["t2m", "td2m", "refl", "uh", "ir13"]) if v.strip()]
     req_zooms = [z.strip() for z in (zooms_list or ["spc", "full"]) if z.strip()]
     units = "C" if units.strip().upper().startswith("C") else "F"
 
     print("=" * 72, flush=True)
-    print("  ECHO v5.3 -> H.264 MP4 Comparison Exporter (RTMA + MRMS + SPC)", flush=True)
+    print("  ECHO v5.3.4 -> H.264 MP4 Comparison Exporter (RTMA + MRMS + GOES-19 + SPC)", flush=True)
     print("=" * 72, flush=True)
 
     with ForecastDataset(forecast_nc) as ds:
@@ -2559,6 +2983,7 @@ def export_echo_mp4s(
         v_refl = ds.find_var(("dbz_comp_mean", "dbz_comp_pmm", "dbz_comp_max", "dbz_comp", "refl_comp", "refc"))
         v_uh = ds.find_var(("swath_uh_2_5_max", "uh_2_5_mean", "uh_max", "uh_2_5km", "uh_2_5", "uh", "mxuphl_2_5km"))
         v_wmax = ds.find_var(("swath_w_up_max", "w_max", "w_up_max"))
+        v_ir13 = ds.find_var(("bt_ir103_mean", "bt_ir103", "bt_ir13_mean", "bt_ir13", "ir13_bt_mean", "abi_c13_bt"))
 
         p0_ref = float(ds.global_attrs.get("p_sfc_ref", 101325.0))
         psfc_topo = estimate_psfc_pa_from_topo(h_topo, (ny, nx), p0_pa=p0_ref)
@@ -2566,7 +2991,7 @@ def export_echo_mp4s(
 
         print(f"  Forecast NC : {forecast_nc} ({ds._backend}, {ny}x{nx}, {len(t_indices)} frames)", flush=True)
         print(f"  Init UTC    : {init_dt.strftime('%Y-%m-%dT%H:%M:%SZ') if init_dt else 'Unknown (relative lead only)'}", flush=True)
-        print(f"  Variables   : t2m={v_t2m}, td2m={v_td2m or f'Bolton({v_q2m})'}, refl={v_refl}, uh={v_uh or v_wmax or 'refl>=40dBZ'}", flush=True)
+        print(f"  Variables   : t2m={v_t2m}, td2m={v_td2m or f'Bolton({v_q2m})'}, refl={v_refl}, uh={v_uh or v_wmax or 'refl>=40dBZ'}, ir13={v_ir13 or 'missing (skip)'}", flush=True)
         print(f"  Requested   : vars={req_vars}  zooms={req_zooms}  units={units}  fps={fps}  dpi={dpi}", flush=True)
         print(f"  Drive Sync  : {drive_target if drive_target else 'disabled'}", flush=True)
 
@@ -2631,20 +3056,23 @@ def export_echo_mp4s(
                 flush=True,
             )
 
-        # 4. Pre-fetch live RTMA & MRMS observations in parallel (shared across ALL zooms!)
+        # 4. Pre-fetch live RTMA, MRMS & GOES-19 Band 13 observations in parallel (shared across ALL zooms!)
         need_rtma_t = "t2m" in req_vars
         need_rtma_td = "td2m" in req_vars
         need_mrms_refl = ("refl" in req_vars) or ("uh" in req_vars)
         need_mrms_rot = "uh" in req_vars
+        need_goes_ir13 = ("ir13" in req_vars) and (v_ir13 is not None)
+        prefer_goes_radf = any((vg.lat1 > 50.5 or vg.lon0 < -128.0) for vg, _, _ in views)
 
         rtma_by_ti: dict[int, dict[str, Any] | None] = {}
         mrms_refl_by_ti: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, str] | None] = {}
         mrms_rot_by_ti: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, str] | None] = {}
+        goes_ir13_by_ti: dict[int, dict[str, Any] | None] = {}
 
         if not offline and valid_times:
             print(f"\n[2/4] Downloading & caching NOAA obs in parallel ({len(t_indices)} frames, workers={max_workers})...", flush=True)
 
-            def _fetch_step(pair: tuple[int, datetime]) -> tuple[int, Any, Any, Any]:
+            def _fetch_step(pair: tuple[int, datetime]) -> tuple[int, Any, Any, Any, Any]:
                 ti, vdt = pair
                 r_res = fetch_rtma_t2m_td2m(vdt, cache_path, need_t2m=need_rtma_t, need_td2m=need_rtma_td) if (need_rtma_t or need_rtma_td) else None
                 m_ref = fetch_mrms_product(vdt, ("MergedReflectivityQCComposite_00.50",), cache_path) if need_mrms_refl else None
@@ -2653,18 +3081,21 @@ def export_echo_mp4s(
                     ("RotationTrackML60min_00.50", "RotationTrack60min_00.50", "MergedAzShear_3-6kmAGL_00.50"),
                     cache_path,
                 ) if need_mrms_rot else None
-                return ti, r_res, m_ref, m_rot
+                g_ir = fetch_goes_ir13(vdt, cache_path, prefer_full_disk=prefer_goes_radf) if need_goes_ir13 else None
+                return ti, r_res, m_ref, m_rot, g_ir
 
             with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
-                for ti, r_res, m_ref, m_rot in pool.map(_fetch_step, zip(t_indices, valid_times)):
+                for ti, r_res, m_ref, m_rot, g_ir in pool.map(_fetch_step, zip(t_indices, valid_times)):
                     rtma_by_ti[ti] = r_res
                     mrms_refl_by_ti[ti] = m_ref
                     mrms_rot_by_ti[ti] = m_rot
+                    goes_ir13_by_ti[ti] = g_ir
 
             print(
                 f"  Fetched: RTMA={sum(1 for v in rtma_by_ti.values() if v)}/{len(t_indices)}, "
                 f"MRMS_REFC={sum(1 for v in mrms_refl_by_ti.values() if v)}/{len(t_indices)}, "
-                f"MRMS_ROT={sum(1 for v in mrms_rot_by_ti.values() if v)}/{len(t_indices)}",
+                f"MRMS_ROT={sum(1 for v in mrms_rot_by_ti.values() if v)}/{len(t_indices)}, "
+                f"GOES_IR13={sum(1 for v in goes_ir13_by_ti.values() if v)}/{len(t_indices)}",
                 flush=True,
             )
 
@@ -2672,8 +3103,14 @@ def export_echo_mp4s(
         print(f"\n[3/4] Rendering & encoding H.264 MP4s (crf={crf}, fps={fps}, dpi={dpi})...", flush=True)
         outputs: list[dict[str, Any]] = []
 
-        var_obs_tag = {"t2m": "rtma", "td2m": "rtma", "refl": "mrms", "uh": "mrms"}
-        var_file_stem = {"t2m": "t2m_vs_rtma", "td2m": "td2m_vs_rtma", "refl": "refl_vs_mrms", "uh": "uh_tracks_vs_mrms"}
+        var_obs_tag = {"t2m": "rtma", "td2m": "rtma", "refl": "mrms", "uh": "mrms", "ir13": "goes-19"}
+        var_file_stem = {
+            "t2m": "t2m_vs_rtma",
+            "td2m": "td2m_vs_rtma",
+            "refl": "refl_vs_mrms",
+            "uh": "uh_tracks_vs_mrms",
+            "ir13": "ir13_vs_goes",
+        }
 
         for vkey in req_vars:
             if vkey not in var_file_stem:
@@ -2690,6 +3127,9 @@ def export_echo_mp4s(
                 continue
             if vkey == "uh" and (v_uh is None and v_wmax is None and v_refl is None):
                 print("  [skip] No UH, w_max, or reflectivity variable found for UH tracks.", flush=True)
+                continue
+            if vkey == "ir13" and v_ir13 is None:
+                print("  [skip] No bt_ir103_mean (GOES Band 13) variable found in NetCDF — skipping ir13_vs_goes video.", flush=True)
                 continue
 
             for vg, mlayers, lm_view in views:
@@ -2761,6 +3201,18 @@ def export_echo_mp4s(
                             mr = mrms_refl_by_ti.get(ti)
                             if mr is not None:
                                 obs_v = sample_regular_latlon(mr[0], mr[1], mr[2], vg.lat_2d, vg.lon_2d, pool_max_radius=1)
+
+                        elif vkey == "ir13":
+                            assert v_ir13 is not None
+                            ir_raw = ds.read_array(v_ir13, t_idx=ti)
+                            med_ir = float(np.nanmedian(ir_raw)) if np.any(np.isfinite(ir_raw)) else 260.0
+                            ir_c = (ir_raw - np.float32(273.15)) if med_ir > 150.0 else ir_raw.astype(np.float32)
+                            echo_v = vg.map_echo(ir_c)
+                            gd = goes_ir13_by_ti.get(ti)
+                            if gd is not None:
+                                obs_src_lbl = f"{gd.get('source', 'GOES-19')} ({gd.get('product', 'RadC')})"
+                                obs_k = sample_goes_abi_to_latlon(gd, vg.lat_2d, vg.lon_2d)
+                                obs_v = (obs_k - np.float32(273.15)).astype(np.float32)
 
                         else:  # vkey == "uh"
                             if v_refl is not None:
@@ -2858,20 +3310,20 @@ def export_echo_mp4s(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="Export ECHO forecast comparison MP4s vs NOAA RTMA (T2m, Td2m) & MRMS (Refl, Rotation Tracks) + SPC.",
+        description="Export ECHO forecast comparison MP4s vs NOAA RTMA (T2m, Td2m), MRMS (Refl, Rotation Tracks) & GOES-19 (IR Band 13) + SPC.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    ap.add_argument("--forecast-nc", required=True, help="Path to ECHO forecast NetCDF (e.g. echo_v533_forecast.nc)")
+    ap.add_argument("--forecast-nc", required=True, help="Path to ECHO forecast NetCDF (e.g. echo_v534_forecast.nc)")
     ap.add_argument("--out-dir", required=True, help="Output directory for MP4s & preview PNGs")
-    ap.add_argument("--cache-dir", default="./.echo_mp4_cache", help="Persistent cache dir for RTMA, MRMS, SPC, and map vectors")
+    ap.add_argument("--cache-dir", default="./.echo_mp4_cache", help="Persistent cache dir for RTMA, MRMS, GOES-19, SPC, and map vectors")
     ap.add_argument("--init-utc", default=None, help="Forecast init UTC ISO8601 (auto-inferred from NetCDF attrs if omitted)")
-    ap.add_argument("--vars", default="t2m,td2m,refl,uh", help="Comma-separated subset of videos: t2m,td2m,refl,uh")
+    ap.add_argument("--vars", default="t2m,td2m,refl,uh,ir13", help="Comma-separated subset of videos: t2m,td2m,refl,uh,ir13")
     ap.add_argument(
         "--zooms", "--zoom", dest="zooms", default="spc,full",
         help="Comma-separated zoom regions sharing cached obs: spc, full, conus, auto, or bbox:lon0,lon1,lat0,lat1",
     )
     ap.add_argument("--units", default="F", choices=["F", "C", "f", "c"], help="Temperature/Dewpoint display units")
-    ap.add_argument("--show-diff", action="store_true", help="Add 3rd panel (ECHO - RTMA difference) to T2m & Td2m videos")
+    ap.add_argument("--show-diff", action="store_true", help="Add 3rd panel (ECHO - Obs difference) to T2m, Td2m & IR13 videos")
     ap.add_argument("--fps", type=float, default=2.0, help="MP4 playback frames per second")
     ap.add_argument("--dpi", type=int, default=150, help="Frame rasterization DPI (150 ~= 1080p)")
     ap.add_argument("--crf", type=int, default=18, help="FFmpeg H.264 CRF quality (lower = higher quality)")
