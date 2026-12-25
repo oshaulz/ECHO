@@ -162,7 +162,7 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
                 // Multi-layer T_soil(0..2) (0.75, 0.40, 0.15), 2-layer snowpack (t_snow0, t_snow1),
                 // exact coastal f_land-scaled t_skin, and uncapped protruding canopy t_veg
                 if (Kokkos::abs(dt2) >= Real(1.0e-7)) {
-                    const bool has_snow = (swe > Real(5.0));
+                    const bool has_snow = (swe > Real(1.0));
                     const Real t_soil_cap = has_snow ? t0_r : Real(340.0);
                     const Real t_skin_cap = (f_land > Real(0.99)) ? t_soil_cap : Real(340.0);
                     const Real d_t0_raw = Real(0.75) * dt2;

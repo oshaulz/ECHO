@@ -288,10 +288,10 @@ struct VarBCState {
 
     double beta[kNumChannels][kNumPredictors] = {};
     double bg_std[kNumChannels][kNumPredictors] = {
-        {3.5, 0.5, 0.5, 0.5},
-        {3.5, 0.5, 0.5, 0.5},
-        {3.5, 0.5, 0.5, 0.5},
-        {3.5, 0.5, 0.5, 0.5}
+        {1.0, 0.5, 0.5, 0.5},
+        {1.0, 0.5, 0.5, 0.5},
+        {1.0, 0.5, 0.5, 0.5},
+        {1.0, 0.5, 0.5, 0.5}
     };
     bool enabled = true;
 };
@@ -304,7 +304,7 @@ bool load_varbc_state(const std::string& path, VarBCState& varbc);
 // Configuration & diagnostics for Deterministic Balanced GPU 3D-Var & Hybrid 3D/4D-EnVar
 // (Gratton-Tshimanga monotone RPCG solver with optional Online VarBC).
 struct Balanced3DVarConfig {
-    int    max_cg_iters      = 60;       // Max RPCG iterations on strictly SPD Hessian (I + M)
+    int    max_cg_iters      = 80;       // Max RPCG iterations on strictly SPD Hessian (I + M)
     double cg_rel_tol        = 1.0e-5;   // Relative residual convergence tolerance ||g|| / ||g_0||
     double syn_horiz_loc_m   = 200000.0; // Synoptic (Psfc / upper-air) horizontal correlation scale L_h [m]
     double syn_vert_loc_m    = 3000.0;   // Synoptic vertical correlation scale L_z [m] (theta/qv)
@@ -332,8 +332,8 @@ struct Balanced3DVarConfig {
     double ens_infl_factor   = 1.0;      // Optional ensemble perturbation inflation factor
 
     // GOES ABI radiance spatial-correlation R-inflation & Online VarBC
-    double abi_corr_radius_m = 40000.0;  // Spatial error-correlation radius for same-channel ABI pixels [m]
-    double abi_r_inflate_max = 4.0;      // Cap on spatial-correlation R variance inflation factor
+    double abi_corr_radius_m = 120000.0; // Spatial error-correlation radius for same-channel ABI pixels [m]
+    double abi_r_inflate_max = 6.0;      // Cap on spatial-correlation R variance inflation factor
     bool   enable_varbc      = true;     // Jointly augment RPCG control vector with VarBC bias predictors
 
     // Automatic AMV / Mesonet QC preprocessing before variational solve
@@ -485,6 +485,7 @@ bool apply_gridded_radar_da(const std::string& path,
 // shields without eroding PBL/T2m/caps, overcooking active updrafts, or violating rho_dry / RH.
 struct LatentHeatingIAUConfig {
     double duration_s    = 900.0;   // Pre-forecast ramp window [s] (hard-capped <= 3600 s)
+    double end_time_s    = -1.0;    // Time separation [s] between start & end radar snapshots (<= 0 => duration_s)
     double max_rate_k_s  = 0.0012;  // Peak diabatic heating rate [K/s] (<= 0.072 K/step @ dt=60s)
     double min_dbz       = 25.0;    // Lower reflectivity gate [dBZ]
     double full_dbz      = 45.0;    // Reflectivity where Q reaches max_rate_k_s [dBZ]

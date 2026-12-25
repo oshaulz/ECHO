@@ -505,10 +505,51 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
     int gj0 = gcfg.ng + j0, gj1 = gcfg.ng + j1;
 
     const auto otype = static_cast<ObsType>(obs.type);
-    if (otype == ObsType::T2m)  return eval_obs_interp2d(e, gj0, gj1, gi0, gi1, wx, wy, t2m);
-    if (otype == ObsType::Q2m)  return eval_obs_interp2d(e, gj0, gj1, gi0, gi1, wx, wy, q2m);
-    if (otype == ObsType::U10m) return eval_obs_interp2d(e, gj0, gj1, gi0, gi1, wx, wy, u10m);
-    if (otype == ObsType::V10m) return eval_obs_interp2d(e, gj0, gj1, gi0, gi1, wx, wy, v10m);
+    if (otype == ObsType::T2m || otype == ObsType::Q2m ||
+        otype == ObsType::U10m || otype == ObsType::V10m) {
+        // Coastal mask-aware snap: exact 0-ULP bilinear on open water (>4 km) & uniform masks;
+        // prevents cross-coast land/water leak on coastal METARs & piers (matches eval_3dvar_obs_gpu).
+        const bool o_land = (static_cast<double>(obs.land_mask) >= 0.5);
+        const bool m00 = (static_cast<double>(land_mask(gj0, gi0)) >= 0.5);
+        const bool m10 = (static_cast<double>(land_mask(gj0, gi1)) >= 0.5);
+        const bool m01 = (static_cast<double>(land_mask(gj1, gi0)) >= 0.5);
+        const bool m11 = (static_cast<double>(land_mask(gj1, gi1)) >= 0.5);
+        if (m00 != o_land || m10 != o_land || m01 != o_land || m11 != o_land) {
+            const int i_s = Kokkos::max(0, Kokkos::min(gcfg.nx - 1,
+                                static_cast<int>(Kokkos::floor(obs.x_m / static_cast<Real>(gcfg.dx)))));
+            const int j_s = (gcfg.ny > 1)
+                                ? Kokkos::max(0, Kokkos::min(gcfg.ny - 1,
+                                      static_cast<int>(Kokkos::floor(obs.y_m / static_cast<Real>(gcfg.dy)))))
+                                : 0;
+            int best_d2 = 999999, bi = -1, bj = -1;
+            const int dj_lo = (gcfg.ny > 1) ? -2 : 0;
+            const int dj_hi = (gcfg.ny > 1) ? 2 : 0;
+            for (int dj = dj_lo; dj <= dj_hi; ++dj) {
+                const int nj = j_s + dj;
+                if (nj < 0 || nj >= gcfg.ny) continue;
+                for (int di = -2; di <= 2; ++di) {
+                    const int ni = i_s + di;
+                    if (ni < 0 || ni >= gcfg.nx) continue;
+                    if ((static_cast<double>(land_mask(gcfg.ng + nj, gcfg.ng + ni)) >= 0.5) == o_land) {
+                        const int d2 = di * di + dj * dj;
+                        if (d2 < best_d2) { best_d2 = d2; bi = ni; bj = nj; }
+                    }
+                }
+            }
+            if (bi >= 0) {
+                const int gjs = gcfg.ng + bj;
+                const int gis = gcfg.ng + bi;
+                if (otype == ObsType::T2m)  return t2m(e, gjs, gis);
+                if (otype == ObsType::Q2m)  return q2m(e, gjs, gis);
+                if (otype == ObsType::U10m) return u10m(e, gjs, gis);
+                return v10m(e, gjs, gis);
+            }
+        }
+        if (otype == ObsType::T2m)  return eval_obs_interp2d(e, gj0, gj1, gi0, gi1, wx, wy, t2m);
+        if (otype == ObsType::Q2m)  return eval_obs_interp2d(e, gj0, gj1, gi0, gi1, wx, wy, q2m);
+        if (otype == ObsType::U10m) return eval_obs_interp2d(e, gj0, gj1, gi0, gi1, wx, wy, u10m);
+        return eval_obs_interp2d(e, gj0, gj1, gi0, gi1, wx, wy, v10m);
+    }
     if (otype == ObsType::Psfc) {
         // Hydrostatic station pressure at obs.z_m [m MSL], matching surface_column.hpp:81
         const double z_stn = static_cast<double>(obs.z_m);

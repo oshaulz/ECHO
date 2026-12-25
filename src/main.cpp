@@ -1153,6 +1153,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
 
             std::vector<echo::da::Observation> leg_obs;
             echo::da::EnsembleObsTrajectory fgat_traj;
+            bool fgat_end_relative = false;
             if (!leg.obs_csv.empty()) {
                 int leg_ho = 0;
                 if (echo::io::load_obs_csv(leg.obs_csv, *grid, leg_obs, &leg_ho) && !leg_obs.empty()) {
@@ -1161,8 +1162,15 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                         echo::io::ObsPreprocessConfig pcfg{};
                         auto leg_obs_qc = echo::io::preprocess_and_qc_obs(*grid, *ref, *state, leg_obs, pcfg, nullptr);
                         if (!leg_obs_qc.empty()) {
+                            double min_obs_t = 0.0;
+                            for (const auto& ob : leg_obs_qc) {
+                                const double ot = static_cast<double>(ob.time_s);
+                                if (std::isfinite(ot)) min_obs_t = std::min(min_obs_t, ot);
+                            }
+                            fgat_end_relative = (min_obs_t < -0.5 * dt);
                             fgat_traj = echo::da::EnsembleObsTrajectory(leg_obs_qc, n_ens);
-                            (void)echo::da::record_obs_slot(*grid, *ref, *state, 0.0, 0.5 * dt, fgat_traj);
+                            const double t_rec0 = fgat_end_relative ? (0.0 - leg_dur_s) : 0.0;
+                            (void)echo::da::record_obs_slot(*grid, *ref, *state, t_rec0, 0.5 * dt, fgat_traj);
                         }
                     }
                 }
@@ -1175,6 +1183,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                                            ? leg.lh_iau_minutes
                                            : std::min(leg.duration_min, 15.0);
                 lh_cfg.duration_s = std::max(0.0, std::min(60.0, req_min)) * 60.0;
+                lh_cfg.end_time_s = leg_dur_s;
                 if (leg_lh_iau.init(leg.lh_iau_radar, *grid, lh_cfg)) {
                     if (!leg.lh_iau_radar_end.empty()) {
                         leg_lh_iau.set_end_reflectivity(leg.lh_iau_radar_end, *grid);
@@ -1193,7 +1202,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 dycore.step(*state, dt);
                 if (leg.use_fgat && fgat_traj.n_obs > 0) {
                     const double leg_t_after = static_cast<double>(s) * dt;
-                    (void)echo::da::record_obs_slot(*grid, *ref, *state, leg_t_after, 0.5 * dt, fgat_traj);
+                    const double t_rec = fgat_end_relative ? (leg_t_after - leg_dur_s) : leg_t_after;
+                    (void)echo::da::record_obs_slot(*grid, *ref, *state, t_rec, 0.5 * dt, fgat_traj);
                 }
             }
             leg_lh_iau = echo::io::RadarLatentHeatingIAU{};  // Release LH-IAU buffers before leg-end DA
@@ -1257,7 +1267,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 echo::io::FusedRadarConfig mcfg_rad;
                 mcfg_rad.nudge_weight        = (lidx == 0 && !warm_started) ? 0.85 : 0.65;
                 mcfg_rad.clear_air_z_min_m   = 1500.0;
-                mcfg_rad.clear_air_qv_cap_rh = 0.85;
+                mcfg_rad.clear_air_qv_cap_rh = 0.90;
                 if (echo::io::apply_fused_radar_nudging(leg.mrms_goes, *grid, *ref, mcfg_rad, *state)) {
                     leg_rad_mod = true;
                 }

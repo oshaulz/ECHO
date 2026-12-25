@@ -164,12 +164,14 @@ struct GPSROOperator {
     // Register-only single Abel segment integral between levels (N0, h0) and (N1, h1)
     // where h_k = x_k - r_curv and h_target = a_target - r_curv (avoids ~6.37e6 m cancellation).
     // Uses Healy & Thepaut (2006) log-linear refractivity in impact-parameter space.
-    // Safely guards super-refraction ducts (h1 <= h0) and exact-node singularities (h -> h_target).
+    // Safely guards super-refraction ducts (h1 <= h0) and regularizes near-node distances
+    // (d_reg = 0.25 m) consistently in forward/TLM/adjoint to remove the 1/sqrt(d) Jacobian singularity.
     ECHO_INLINE static double eval_abel_segment(double N0, double h0,
                                                 double N1, double h1,
                                                 double h_target,
                                                 double a_target) {
         constexpr double kEpsNode = 1.0e-9;
+        constexpr double kDReg    = 0.25;
         if (a_target <= 0.0 || h1 <= h_target + kEpsNode || h1 <= h0 + kEpsNode) return 0.0;
 
         const double dx_raw = h1 - h0;
@@ -181,11 +183,11 @@ struct GPSROOperator {
         const double d_lo  = above_a ? (h0 - h_target) : 0.0;
         const double d_hi  = h1 - h_target;
 
-        const double u_lo  = above_a ? Kokkos::sqrt(kval * d_lo) : 0.0;
-        const double u_hi  = Kokkos::sqrt(kval * d_hi);
+        const double u_lo  = Kokkos::sqrt(kval * (d_lo + kDReg));
+        const double u_hi  = Kokkos::sqrt(kval * (d_hi + kDReg));
         const double E_lo  = above_a ? 1.0 : Kokkos::exp(kval * (h0 - h_target));
         const double E_hi  = Kokkos::exp(kval * (h0 - h1));
-        const double F_lo  = above_a ? erfcx_safe(u_lo) : 1.0;
+        const double F_lo  = erfcx_safe(u_lo);
         const double F_hi  = erfcx_safe(u_hi);
 
         const double C = 1.0e-6 * Kokkos::sqrt(2.0 * phys::pi_num * a_target * kval);
@@ -205,6 +207,7 @@ struct GPSROOperator {
         adj_N1 = 0.0;
         adj_x1 = 0.0;
         constexpr double kEpsNode = 1.0e-9;
+        constexpr double kDReg    = 0.25;
         if (a_target <= 0.0 || h1 <= h_target + kEpsNode || h1 <= h0 + kEpsNode) return 0.0;
 
         const double dx_raw = h1 - h0;
@@ -218,14 +221,14 @@ struct GPSROOperator {
         const double d_lo  = above_a ? (h0 - h_target) : 0.0;
         const double d_hi  = h1 - h_target;
 
-        const double u_lo  = above_a ? Kokkos::sqrt(kval * d_lo) : 0.0;
-        const double u_hi  = Kokkos::sqrt(kval * d_hi);
+        const double u_lo  = Kokkos::sqrt(kval * (d_lo + kDReg));
+        const double u_hi  = Kokkos::sqrt(kval * (d_hi + kDReg));
         const double E_lo  = above_a ? 1.0 : Kokkos::exp(kval * (h0 - h_target));
         const double E_hi  = Kokkos::exp(kval * (h0 - h1));
 
         double dFlo_du = 0.0;
         double dFhi_du = 0.0;
-        const double F_lo = above_a ? erfcx_safe_deriv(u_lo, dFlo_du) : 1.0;
+        const double F_lo = erfcx_safe_deriv(u_lo, dFlo_du);
         const double F_hi = erfcx_safe_deriv(u_hi, dFhi_du);
 
         const double S   = E_lo * F_lo - E_hi * F_hi;
@@ -246,13 +249,13 @@ struct GPSROOperator {
 
         const double adj_uhi = adj_Fhi * dFhi_du;
         const double adj_yhi = adj_uhi / (2.0 * u_hi);
-        adj_k  += adj_yhi * d_hi;
+        adj_k  += adj_yhi * (d_hi + kDReg);
         adj_x1 += adj_yhi * kval;
 
+        const double adj_ulo = adj_Flo * dFlo_du;
+        const double adj_ylo = adj_ulo / (2.0 * u_lo);
+        adj_k  += adj_ylo * (d_lo + kDReg);
         if (above_a) {
-            const double adj_ulo = adj_Flo * dFlo_du;
-            const double adj_ylo = adj_ulo / (2.0 * u_lo);
-            adj_k  += adj_ylo * d_lo;
             adj_x0 += adj_ylo * kval;
         } else {
             const double adj_plo = adj_Elo * E_lo;
@@ -282,6 +285,7 @@ struct GPSROOperator {
                                                  double h_target,
                                                  double a_target) {
         constexpr double kEpsNode = 1.0e-9;
+        constexpr double kDReg    = 0.25;
         if (a_target <= 0.0) return 0.0;
         const double dx_raw = h_top - h_prev;
         const double dx     = Kokkos::max(double(kDxMin), dx_raw);
@@ -290,9 +294,9 @@ struct GPSROOperator {
 
         const bool above_a = (h_top > h_target + kEpsNode);
         const double d_lo  = above_a ? (h_top - h_target) : 0.0;
-        const double u_lo  = above_a ? Kokkos::sqrt(kval * d_lo) : 0.0;
+        const double u_lo  = Kokkos::sqrt(kval * (d_lo + kDReg));
         const double E_lo  = above_a ? 1.0 : Kokkos::exp(kval * (h_top - h_target));
-        const double F_lo  = above_a ? erfcx_safe(u_lo) : 1.0;
+        const double F_lo  = erfcx_safe(u_lo);
 
         const double C = 1.0e-6 * Kokkos::sqrt(2.0 * phys::pi_num * a_target * kval);
         return C * N_top * E_lo * F_lo;
@@ -312,6 +316,7 @@ struct GPSROOperator {
         adj_xt = 0.0;
 
         constexpr double kEpsNode = 1.0e-9;
+        constexpr double kDReg    = 0.25;
         if (a_target <= 0.0) return 0.0;
         const double dx_raw = h_top - h_prev;
         const double dx     = Kokkos::max(double(kDxMin), dx_raw);
@@ -322,11 +327,11 @@ struct GPSROOperator {
 
         const bool above_a = (h_top > h_target + kEpsNode);
         const double d_lo  = above_a ? (h_top - h_target) : 0.0;
-        const double u_lo  = above_a ? Kokkos::sqrt(kval * d_lo) : 0.0;
+        const double u_lo  = Kokkos::sqrt(kval * (d_lo + kDReg));
         const double E_lo  = above_a ? 1.0 : Kokkos::exp(kval * (h_top - h_target));
 
         double dFlo_du = 0.0;
-        const double F_lo = above_a ? erfcx_safe_deriv(u_lo, dFlo_du) : 1.0;
+        const double F_lo = erfcx_safe_deriv(u_lo, dFlo_du);
 
         const double S   = E_lo * F_lo;
         const double C   = 1.0e-6 * Kokkos::sqrt(2.0 * phys::pi_num * a_target * kval);
@@ -340,10 +345,10 @@ struct GPSROOperator {
         const double adj_Elo = adj_S * F_lo;
         const double adj_Flo = adj_S * E_lo;
 
+        const double adj_ulo = adj_Flo * dFlo_du;
+        const double adj_ylo = adj_ulo / (2.0 * u_lo);
+        adj_k  += adj_ylo * (d_lo + kDReg);
         if (above_a) {
-            const double adj_ulo = adj_Flo * dFlo_du;
-            const double adj_ylo = adj_ulo / (2.0 * u_lo);
-            adj_k  += adj_ylo * d_lo;
             adj_xt += adj_ylo * kval;
         } else {
             const double adj_plo = adj_Elo * E_lo;

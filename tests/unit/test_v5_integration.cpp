@@ -2036,6 +2036,83 @@ void test_part8_v53_wave5_seams() {
         check_cond(ok_load && cold_ok && warm_0ulp_ok,
                    "v5.3.2 P0-5c order-safe cold-start sub-snow recovery, permafrost preservation & 0-ULP warm-start parity");
     }
+
+    // 8E. v5.3.3 Integrated DA Seam: Negative-time_s FGAT + Coastal Snap + GPS-RO 24 km Cap + Shallow-Snow 3D-Var
+    {
+        echo::GridConfig gcfg = make_test_grid_cfg(14, 10, 20, 1, /*davies=*/false);
+        gcfg.dx = 4000.0; gcfg.dy = 4000.0; gcfg.z_top = 32000.0;
+        echo::Grid grid(gcfg);
+        echo::ReferenceState ref(grid);
+        init_moist_base_state(grid, ref);
+        echo::State st(gcfg);
+        init_basic_atmos(grid, ref, st, 0.0, 0.0);
+
+        const int ng = gcfg.ng;
+        {
+            auto h_lm  = Kokkos::create_mirror_view(st.sfc.land_mask);
+            auto h_t2  = Kokkos::create_mirror_view(st.sfc.t2m);
+            auto h_swe = Kokkos::create_mirror_view(st.sfc.snow_swe);
+            auto h_sn0 = Kokkos::create_mirror_view(st.sfc.t_snow0);
+            auto h_sn1 = Kokkos::create_mirror_view(st.sfc.t_snow1);
+            for (int j = 0; j < gcfg.ny_tot(); ++j) {
+                for (int i = 0; i < gcfg.nx_tot(); ++i) {
+                    const bool is_land = (i < ng + 7);
+                    h_lm(j, i)     = is_land ? echo::Real(1.0) : echo::Real(0.0);
+                    h_t2(0, j, i)  = is_land ? echo::Real(270.0) : echo::Real(286.0);
+                    h_swe(0, j, i) = is_land ? echo::Real(2.5) : echo::Real(0.0);
+                    h_sn0(0, j, i) = echo::Real(266.0);
+                    h_sn1(0, j, i) = echo::Real(267.0);
+                }
+            }
+            Kokkos::deep_copy(st.sfc.land_mask, h_lm);
+            Kokkos::deep_copy(st.sfc.t2m, h_t2);
+            Kokkos::deep_copy(st.sfc.snow_swe, h_swe);
+            Kokkos::deep_copy(st.sfc.t_snow0, h_sn0);
+            Kokkos::deep_copy(st.sfc.t_snow1, h_sn1);
+        }
+
+        // Negative time_s (-3600 s & 0 s) coastal land METAR + GPS-RO above sponge cap (26 km -> rejected)
+        std::vector<echo::da::Observation> v533_obs(2);
+        v533_obs[0].x_m = static_cast<echo::Real>(7.2 * gcfg.dx);  // Coastal water cell i=7, land_mask=1 -> snaps to land i=6
+        v533_obs[0].y_m = static_cast<echo::Real>(5.5 * gcfg.dy);
+        v533_obs[0].z_m = echo::Real(2.0);
+        v533_obs[0].value = echo::Real(272.0);  // +2 K warm innovation vs land 270 K (not -14 K vs water 286 K!)
+        v533_obs[0].error_std = echo::Real(0.8);
+        v533_obs[0].land_mask = echo::Real(1.0);
+        v533_obs[0].time_s = echo::Real(-3600.0);
+        v533_obs[0].type = static_cast<int>(echo::da::ObsType::T2m);
+
+        v533_obs[1].x_m = static_cast<echo::Real>(4.5 * gcfg.dx);
+        v533_obs[1].y_m = static_cast<echo::Real>(5.5 * gcfg.dy);
+        v533_obs[1].z_m = echo::Real(26000.0);  // Above 24 km z_sponge_cap -> rejected!
+        v533_obs[1].value = echo::Real(0.0005);
+        v533_obs[1].error_std = echo::Real(1.0e-5);
+        v533_obs[1].type = static_cast<int>(echo::da::ObsType::GPSRO);
+        v533_obs[1].source_class = static_cast<int>(echo::da::ObsSourceClass::GpsRO);
+
+        echo::da::EnsembleObsTrajectory ftraj(v533_obs, 1);
+        (void)echo::da::record_obs_slot(grid, ref, st, -3600.0, 30.0, ftraj);
+
+        echo::io::Balanced3DVarConfig vcfg{};
+        vcfg.enable_amv_meso_qc = false;
+        vcfg.project_helmholtz = false;
+        echo::io::Balanced3DVarStats vst{};
+        const int n_ass = echo::io::apply_balanced_3dvar_deterministic(
+            grid, ref, v533_obs, st, nullptr, vcfg, &vst, nullptr, nullptr, nullptr, &ftraj);
+
+        auto h_t2_a  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.sfc.t2m);
+        auto h_sn0_a = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.sfc.t_snow0);
+        const double t2_land_after  = static_cast<double>(h_t2_a(0, ng + 5, ng + 6));
+        const double t2_water_after = static_cast<double>(h_t2_a(0, ng + 5, ng + 7));
+        const double sn0_after      = static_cast<double>(h_sn0_a(0, ng + 5, ng + 6));
+
+        check_cond(n_ass == 1 && vst.n_sfc_used == 1 && vst.n_gpsro_used == 0 && vst.n_obs_rejected == 1 &&
+                   t2_land_after > 270.8 && std::abs(t2_water_after - 286.0) < 1.0e-6 &&
+                   sn0_after > 266.5 && view_all_finite(st.theta_p),
+                   "v5.3.3 integrated DA seam (neg-time FGAT, coastal snap, 24 km RO cap, shallow-snow 3D-Var)",
+                   "T2_land=" + std::to_string(t2_land_after) + ", T2_water=" + std::to_string(t2_water_after) +
+                   ", Tsn0=" + std::to_string(sn0_after));
+    }
 #endif
 }
 
