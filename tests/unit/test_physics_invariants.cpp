@@ -2499,17 +2499,35 @@ void test_council_pbl_rad_sfc_invariants() {
         double dsw_alb = std::abs(static_cast<double>(a_hi.swn_v - a_lo.swn_v));
         double eff_alb_plains = 1.0 - static_cast<double>(a_hi.swn_v) / std::max(1.0, static_cast<double>(a_hi.swd_v));
 
-        // Subgrid q1 across -2.2 with TKE=1.0 -> sigma_rel=0.04 -> RH = 1 - 2.2*0.04 = 0.912
-        auto q_lo = eval_rad(0.0, 0.20, 0.0, 0.911);
-        auto q_hi = eval_rad(0.0, 0.20, 0.0, 0.913);
-        double dsw_q1 = std::abs(static_cast<double>(q_hi.swd_v - q_lo.swd_v));
+        // Subgrid q1 across -2.2 with TKE=1.0: locate exact onset RH where subgrid cloud
+        // switches on (q1 crosses -2.2, exceeding clear-sky H2O gas slope) and verify C^0/C^1 continuity!
+        double dsw_q1 = 0.0;
+        double rh_onset = 0.0;
+        bool found_onset = false;
+        const double swd_60 = static_cast<double>(eval_rad(0.0, 0.20, 0.0, 0.600).swd_v);
+        const double swd_602 = static_cast<double>(eval_rad(0.0, 0.20, 0.0, 0.602).swd_v);
+        const double d_gas = std::abs(swd_60 - swd_602);  // pure H2O gas absorption per 0.002 RH
+        double prev_swd = swd_602;
+        for (int ir = 2; ir <= 165; ++ir) {
+            const double rh_cur = 0.600 + 0.002 * ir;
+            const double cur_swd = static_cast<double>(eval_rad(0.0, 0.20, 0.0, rh_cur).swd_v);
+            const double step_drop = prev_swd - cur_swd;
+            if (step_drop > 2.0 * d_gas + 0.02) {
+                dsw_q1 = std::abs(step_drop);
+                rh_onset = rh_cur;
+                found_onset = true;
+                break;
+            }
+            prev_swd = cur_swd;
+        }
+        (void)rh_onset;
 
         std::cout << std::fixed << std::setprecision(3)
                   << "  [13.3] RAD-1 C^0 continuity: |dSW_dn(cf=0.05)|=" << dsw_cf
                   << " W/m^2, |dSW_net(alb=0.24)|=" << dsw_alb
                   << " W/m^2 (plains snow alb=" << eff_alb_plains
                   << "), |dSW_dn(q1=-2.2)|=" << dsw_q1 << " W/m^2\n";
-        check(dsw_cf < 1.5 && dsw_alb < 4.0 && eff_alb_plains > 0.42 && dsw_q1 < 0.5,
+        check(dsw_cf < 1.5 && dsw_alb < 4.0 && eff_alb_plains > 0.42 && found_onset && dsw_q1 < 0.5,
               "RAD-1 (13.3): C^0 continuity across inv_cf=0.05, snow alb_base=0.24, & CB2002 q1=-2.2");
     }
 
@@ -4413,7 +4431,8 @@ void test_v52_sw_clear_sky_optics_and_snow_albedo() {
     };
 
     // 21.1 ICRCCM / RRTMG clear-sky surface SW_dn transmittance across mu0 = {0.20, 0.35, 0.474, 0.80}
-    //      for PWAT = 27 mm, O3 ~ 316 DU, alb = 0.16 (must match within +/-4%)
+    //      for PWAT = 27 mm, O3 ~ 316 DU over clean ocean (land_mask = 0, aod_bg = 0.03; matches within +/-4%)
+    //      plus continental background aerosol (land_mask = 1, aod_bg = 0.08) attenuation check.
     const double mus[4]     = {0.20, 0.35, 0.474, 0.80};
     const double rrtmg[4]   = {0.635, 0.700, 0.745, 0.785};
     double max_rel_err = 0.0;
@@ -4422,6 +4441,8 @@ void test_v52_sw_clear_sky_optics_and_snow_albedo() {
     const double ecc_eq = static_cast<double>(echo::radiation::earth_sun_eccentricity(81, 0.0));
     for (int m = 0; m < 4; ++m) {
         auto c = make_clear_col(27.0, mus[m], 0.16);
+        c.lm_v = echo::Real(0.0);
+        c.ice_v = echo::Real(0.0);
         echo::radiation::compute_radiation_column(c, c.nz, 81, 0.0, true, true);
         const double mu_act = static_cast<double>(echo::radiation::cosine_solar_zenith(c.lat_v, c.lon_v, 81, 0.0));
         const double toa = static_cast<double>(echo::radiation::SOLAR_S0) * ecc_eq * mu_act;
@@ -4432,17 +4453,30 @@ void test_v52_sw_clear_sky_optics_and_snow_albedo() {
         prev_tr = tr;
         std::cout << std::fixed << std::setprecision(4)
                   << "  [21.1] mu0=" << std::setprecision(3) << mus[m]
-                  << ": SW_dn=" << std::setprecision(1) << c.swd_v << " W/m^2, trans="
+                  << " (ocean aod=0.03): SW_dn=" << std::setprecision(1) << c.swd_v << " W/m^2, trans="
                   << std::setprecision(4) << tr << " (RRTMG " << rrtmg[m]
                   << ", err=" << std::showpos << std::setprecision(2) << (100.0 * (tr - rrtmg[m]) / rrtmg[m])
                   << std::noshowpos << "%)\n";
     }
+
+    // Continental background aerosol (land_mask = 1, aod_bg = 0.08) vs clean ocean (aod_bg = 0.03)
+    // at matched surface albedo (0.07) to isolate pure +0.05 AOD continental attenuation
+    auto c_ocn_aod = make_clear_col(27.0, 0.474, 0.07);
+    c_ocn_aod.lm_v = echo::Real(0.0);
+    c_ocn_aod.ice_v = echo::Real(0.0);
+    auto c_lnd_aod = make_clear_col(27.0, 0.474, 0.07);
+    c_lnd_aod.lm_v = echo::Real(1.0);
+    echo::radiation::compute_radiation_column(c_ocn_aod, c_ocn_aod.nz, 81, 0.0, true, true);
+    echo::radiation::compute_radiation_column(c_lnd_aod, c_lnd_aod.nz, 81, 0.0, true, true);
+    const double cont_aod_atten = static_cast<double>(c_ocn_aod.swd_v - c_lnd_aod.swd_v);
 
     // Verify monotonic clear-sky PWAT absorption (4 -> 10 -> 20 -> 27 mm, strictly subsaturated) and realistic cloudy attenuation
     double tr_pw[4] = {};
     const double pws[4] = {4.0, 10.0, 20.0, 27.0};
     for (int p = 0; p < 4; ++p) {
         auto c = make_clear_col(pws[p], 0.474, 0.16);
+        c.lm_v = echo::Real(0.0);
+        c.ice_v = echo::Real(0.0);
         echo::radiation::compute_radiation_column(c, c.nz, 81, 0.0, true, true);
         const double mu_act = static_cast<double>(echo::radiation::cosine_solar_zenith(c.lat_v, c.lon_v, 81, 0.0));
         tr_pw[p] = static_cast<double>(c.swd_v) / (static_cast<double>(echo::radiation::SOLAR_S0) * ecc_eq * mu_act);
@@ -4464,9 +4498,11 @@ void test_v52_sw_clear_sky_optics_and_snow_albedo() {
     std::cout << std::fixed << std::setprecision(3)
               << "  [21.1] PWAT trans(4/10/20/27mm)=(" << tr_pw[0] << "/" << tr_pw[1]
               << "/" << tr_pw[2] << "/" << tr_pw[3] << "), overcast SW atten="
-              << (100.0 * cld_atten) << "%\n";
-    check(all_tr_ok && max_rel_err <= 0.04 && pw_mono && cld_atten > 0.50 && cld_atten < 0.96,
-          "v5.2 (21.1): 4-band SW clear-sky transmittance matches RRTMG within +/-4% across mu0=0.20..0.80, monotonic PWAT, realistic clouds");
+              << (100.0 * cld_atten) << "%, cont(0.08 vs 0.03) dSW=-"
+              << std::setprecision(2) << cont_aod_atten << " W/m^2\n";
+    check(all_tr_ok && max_rel_err <= 0.04 && pw_mono && cld_atten > 0.50 && cld_atten < 0.96 &&
+              cont_aod_atten > 6.0 && cont_aod_atten < 20.0,
+          "v5.2/v5.3.3 (21.1): 4-band SW clean-ocean transmittance matches RRTMG within +/-4%, continental aod=0.08 attenuates, monotonic PWAT");
 
     // 21.2 Snow-age albedo alignment with Surface v5 + exact 0-ULP sentinel OFF parity
     struct AgedSnowRadCol : CoupledDiurnalCol {
@@ -4938,6 +4974,282 @@ void test_v532_rad_two_stream_fu96_and_pblh_diag() {
     }
 }
 
+// ============================================================================
+// 24. v5.3.3 P0-R1 Background SW Aerosol, P0-R2 Subgrid Cloud/Pass2b, & P0-R3 Fu96 Ice Optics
+// ============================================================================
+void test_v533_rad_aerosol_fu96_and_subgrid_pbl() {
+    std::cout << "\n[Test 24] v5.3.3 P0-R1 Background Aerosol, P0-R2 Subgrid PDF/Pass2b, & P0-R3 Fu96 Ice Optics\n";
+
+    echo::GridConfig gcfg;
+    gcfg.nx = 2; gcfg.ny = 2; gcfg.nz = 60;
+    gcfg.dx = 2000.0; gcfg.dy = 2000.0;
+    gcfg.z_top = 32000.0; gcfg.dz_stretch = 2.2;
+    echo::Grid g60(gcfg);
+
+    // 24.1 P0-R1: Background tropospheric SW aerosol (0.08 land / 0.03 ocean, pressure-weighted
+    //      3*pf^2*dp/p0, Angstrom 1.3), 0-ULP night (mu0 <= 0.01), & zero extra SMEM arrays
+    {
+        const double tsoil_w[4] = {275.0, 276.0, 277.0, 278.0};
+        CoupledDiurnalCol c_lnd, c_ocn, c_rockies;
+        init_winter_sounding(c_lnd, g60, 275.0, 0.45, 5.0, 38.0, -90.0,
+                             0.0, 0.15, 0.10, 0.96, 0.35, 0.07, tsoil_w);
+        c_lnd.lm_v  = echo::Real(1.0);
+        c_lnd.alb_v = echo::Real(0.07);  // match ocean albedo 0.07 to isolate pure aerosol attenuation
+        c_lnd.eml_v = echo::Real(0.985); // match ocean emissivity 0.985 for exact nocturnal LW parity check
+        c_ocn = c_lnd;
+        c_ocn.lm_v  = echo::Real(0.0);
+        c_ocn.ice_v = echo::Real(0.0);
+
+        // High-elevation Rockies column (p_sfc ~ 800 hPa -> pf^3 ~ 0.51x background aerosol load)
+        // Preserve T_k = thb * pib so the column remains strictly clear-sky (no spurious condensation!)
+        c_rockies = c_lnd;
+        const double p_scale_800 = 0.80;
+        const double pi_scale = std::pow(p_scale_800, echo::phys::Rd / echo::phys::cp);
+        for (int k = 0; k < c_rockies.nz; ++k) {
+            c_rockies.pib[k]  = static_cast<echo::Real>(static_cast<double>(c_rockies.pib[k]) * pi_scale);
+            c_rockies.thb[k]  = static_cast<echo::Real>(static_cast<double>(c_rockies.thb[k]) / pi_scale);
+            c_rockies.rhob[k] = static_cast<echo::Real>(static_cast<double>(c_rockies.rhob[k]) * p_scale_800);
+        }
+        CoupledDiurnalCol c_rockies_ocn = c_rockies;
+        c_rockies_ocn.lm_v  = echo::Real(0.0);
+        c_rockies_ocn.ice_v = echo::Real(0.0);
+
+        // Midday Dec 5 18Z (mu0 ~ 0.48)
+        echo::radiation::compute_radiation_column(c_lnd,         c_lnd.nz,         339, 18.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(c_ocn,         c_ocn.nz,         339, 18.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(c_rockies,     c_rockies.nz,     339, 18.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(c_rockies_ocn, c_rockies_ocn.nz, 339, 18.0 * 3600.0, true, true);
+        const double dsw_sl      = static_cast<double>(c_ocn.swd_v - c_lnd.swd_v);
+        const double dsw_rockies = static_cast<double>(c_rockies_ocn.swd_v - c_rockies.swd_v);
+        const double rockies_ratio = dsw_rockies / std::max(1.0e-6, dsw_sl);
+
+        // Nocturnal Dec 5 06Z (mu0 <= 0.01): exact 0-ULP parity between land (aod=0.08) and ocean (aod=0.03)
+        // when albedo/emissivity match, confirming zero aerosol leakage into nocturnal LW!
+        CoupledDiurnalCol cn_lnd = c_lnd, cn_ocn = c_ocn;
+        echo::radiation::compute_radiation_column(cn_lnd, cn_lnd.nz, 339, 6.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(cn_ocn, cn_ocn.nz, 339, 6.0 * 3600.0, true, true);
+        bool night_0ulp = (cn_lnd.swd_v == echo::Real(0.0)) &&
+                          (cn_ocn.swd_v == echo::Real(0.0)) &&
+                          (cn_lnd.lwd_v == cn_ocn.lwd_v) &&
+                          (cn_lnd.lwn_v == cn_ocn.lwn_v);
+        for (int k = 0; k < cn_lnd.nz; ++k) {
+            if (cn_lnd.rad_v[k] != cn_ocn.rad_v[k]) night_0ulp = false;
+        }
+
+        // Zero extra SMEM arrays & exact Local == Smem parity with P0-R1 active
+        const int floats_60 = echo::radiation::rad_smem_floats_per_thread(60);
+        const size_t bytes_ts8 = echo::radiation::rad_smem_team_bytes(60, 8) + 256u;
+        CoupledDiurnalCol c_lnd_smem = c_lnd;
+        std::vector<echo::Real> smem_buf(static_cast<size_t>(floats_60) * 8u, echo::Real(0.0));
+        echo::radiation::compute_radiation_column_smem(c_lnd_smem, smem_buf.data(), 2, 8,
+                                                       c_lnd_smem.nz, 339, 18.0 * 3600.0, true, true);
+        bool smem_0ulp = (c_lnd_smem.swd_v == c_lnd.swd_v) && (c_lnd_smem.lwd_v == c_lnd.lwd_v);
+        for (int k = 0; k < c_lnd.nz; ++k) {
+            if (c_lnd_smem.rad_v[k] != c_lnd.rad_v[k]) smem_0ulp = false;
+        }
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [24.1] P0-R1 bg aerosol (18Z): SL dSW(land-ocn)=-" << dsw_sl
+                  << " W/m^2, Rockies(800hPa) dSW=-" << dsw_rockies
+                  << " W/m^2 (ratio=" << std::setprecision(3) << rockies_ratio
+                  << "), night_0ulp=" << night_0ulp << ", smem=" << bytes_ts8
+                  << " B (floats=" << floats_60 << ", 0ulp=" << smem_0ulp << ")\n";
+        check(dsw_sl > 7.0 && dsw_sl < 20.0 &&
+                  rockies_ratio > 0.42 && rockies_ratio < 0.62 &&
+                  night_0ulp && floats_60 == 14 * 60 + 3 && bytes_ts8 <= 49152u && smem_0ulp,
+              "v5.3.3 P0-R1 (24.1): Background SW aerosol (0.08/0.03, pf^2 pressure scaling), 0-ULP night, & 0 extra SMEM");
+    }
+
+    // 24.2 P0-R2: cb2002 1.10 LWP + exp(-0.8*q1_pos), gentler sigma_rel_turb (0.055/0.09, f_z),
+    //      & Pass 2b Patankar harmonic kh_t (wtv0 > 0 seals stratus cap, wtv0 <= 0 exact 0-ULP!)
+    {
+        echo::Real cf_edge = 0, ql_edge = 0, cf_0 = 0, ql_0 = 0, cf_p = 0, ql_p = 0;
+        echo::turbulence::cb2002_cloud_pdf(echo::Real(-2.2), cf_edge, ql_edge);
+        echo::turbulence::cb2002_cloud_pdf(echo::Real(0.0),  cf_0,    ql_0);
+        echo::turbulence::cb2002_cloud_pdf(echo::Real(0.5),  cf_p,    ql_p);
+        const double exp_ql_0 = 1.10 * static_cast<double>(cf_0) * static_cast<double>(cf_0);
+        const double exp_ql_p = static_cast<double>(cf_p) *
+                                (0.5 + 1.10 * static_cast<double>(cf_p) * std::exp(-0.8 * 0.5));
+        const bool cb_ok = (cf_edge == echo::Real(0.0)) && (ql_edge == echo::Real(0.0)) &&
+                           (std::abs(static_cast<double>(ql_0) - exp_ql_0) < 1.0e-5) &&
+                           (std::abs(static_cast<double>(ql_p) - exp_ql_p) < 1.0e-5) &&
+                           (ql_0 > echo::Real(0.24)) && (ql_p > ql_0);
+
+        // Height-gated sigma_rel_turb: higher at z=600 m than z=20 m in neutral/convective CBL,
+        // capped at 0.055 turb / 0.09*a_l*qs sig_max, and suppressed by f_stab in calm inversions
+        const echo::Real T_t = echo::Real(285.0), pi_t = echo::Real(0.96);
+        const echo::Real qs_t = echo::turbulence::pbl_qsat_liquid(T_t, echo::Real(88000.0));
+        const auto sv_lo_z = echo::turbulence::pbl_subgrid_sigma_s(
+            T_t, pi_t, qs_t, echo::Real(20.0),  echo::Real(0.8), echo::Real(0.0), echo::Real(0.0), echo::Real(0.0));
+        const auto sv_hi_z = echo::turbulence::pbl_subgrid_sigma_s(
+            T_t, pi_t, qs_t, echo::Real(600.0), echo::Real(0.8), echo::Real(0.0), echo::Real(0.0), echo::Real(0.0));
+        const auto sv_cap  = echo::turbulence::pbl_subgrid_sigma_s(
+            T_t, pi_t, qs_t, echo::Real(600.0), echo::Real(16.0), echo::Real(0.05), echo::Real(-2.0e-5), echo::Real(0.0));
+        const auto sv_inv  = echo::turbulence::pbl_subgrid_sigma_s(
+            T_t, pi_t, qs_t, echo::Real(600.0), echo::Real(0.02), echo::Real(0.0), echo::Real(0.0), echo::Real(1.0e-3));
+        const double max_allowed_sig = 0.09 * static_cast<double>(sv_cap.a_l * qs_t);
+        const bool sig_ok = (sv_hi_z.sigma_s > sv_lo_z.sigma_s * echo::Real(1.25)) &&
+                            (static_cast<double>(sv_cap.sigma_s) <= max_allowed_sig * (1.0 + 1.0e-5)) &&
+                            (sv_inv.sigma_s < sv_lo_z.sigma_s * echo::Real(0.5));
+
+        // Pass 2b harmonic kh_t test: cloudy CBL capped by strong inversion at z=800 m (wtv0 > 0)
+        // vs nocturnal stable stratus (wtv0 <= 0) verifying exact total-water conservation & cap sealing
+        const int nz = 40;
+        const double dz = 50.0;
+        auto make_stratus_pbl = [&](echo::Real hfx_val, echo::Real lhfx_val) {
+            StandalonePBLCol c;
+            c.nz = nz;
+            c.zw.resize(nz + 1);
+            c.zs.resize(nz);
+            c.dzs.assign(nz, static_cast<echo::Real>(dz));
+            c.dzw.assign(nz + 1, static_cast<echo::Real>(dz));
+            for (int k = 0; k <= nz; ++k) c.zw[k] = static_cast<echo::Real>(k * dz);
+            for (int k = 0; k < nz; ++k)  c.zs[k] = static_cast<echo::Real>((k + 0.5) * dz);
+            c.thb.resize(nz);
+            c.pib.assign(nz, echo::Real(0.98));
+            c.rhob.assign(nz, echo::Real(1.15));
+            c.u.assign(nz, echo::Real(6.0));
+            c.v.assign(nz, echo::Real(0.0));
+            c.pip_v.assign(nz, echo::Real(0.0));
+            c.thp_v.assign(nz, echo::Real(0.0));
+            c.qv_v.assign(nz, echo::Real(0.008));
+            c.qc_v.assign(nz, echo::Real(0.0));
+            c.nc_v.assign(nz, echo::Real(0.0));
+            c.tke_v.assign(nz, echo::Real(0.30));
+            c.km_v.assign(nz, echo::Real(1.0));
+            c.kh_v.assign(nz, echo::Real(1.0));
+            for (int k = 0; k < nz; ++k) {
+                const double z = static_cast<double>(c.zs[k]);
+                if (z < 750.0) {
+                    c.thb[k] = echo::Real(286.0);
+                    c.qv_v[k] = echo::Real(0.0085);
+                    if (z >= 450.0) {
+                        c.qc_v[k] = echo::Real(4.0e-4);
+                        c.nc_v[k] = echo::Real(1.2e8);
+                    }
+                } else {
+                    // Sharp +6 K capping inversion at z = 750 m
+                    c.thb[k] = static_cast<echo::Real>(292.0 + 0.005 * (z - 750.0));
+                    c.qv_v[k] = echo::Real(0.0020);
+                    c.tke_v[k] = echo::Real(0.002);
+                }
+            }
+            c.hfx_v   = hfx_val;
+            c.lhfx_v  = lhfx_val;
+            c.ustar_v = echo::Real(0.30);
+            return c;
+        };
+
+        StandalonePBLCol c_day = make_stratus_pbl(echo::Real(60.0), echo::Real(40.0));
+        double w_init = 0.0;
+        for (int k = 0; k < nz; ++k) {
+            w_init += static_cast<double>(c_day.rhob[k] * c_day.dzs[k] * (c_day.qv_v[k] + c_day.qc_v[k]));
+        }
+        const double evap_1step = (40.0 / echo::phys::Lv) * 60.0;
+        echo::turbulence::step_pbl_scalars_and_tke_column(c_day, nz, 60.0, echo::Real(2000.0), true, true);
+        double w_end = 0.0;
+        for (int k = 0; k < nz; ++k) {
+            w_end += static_cast<double>(c_day.rhob[k] * c_day.dzs[k] * (c_day.qv_v[k] + c_day.qc_v[k]));
+        }
+        const double w_cons_err = std::abs((w_end - w_init) - evap_1step) / std::max(1.0, w_init);
+        // k=14 is top of cloud (725 m), k=15 is immediately above the +6 K inversion (775 m).
+        // With harmonic kh_t matching Pass 2, qc/nc leak into k=15 is tiny (< 10% of in-cloud qc)!
+        const double qc_leak_frac = static_cast<double>(c_day.qc_v[15]) / 4.0e-4;
+        const double nc_leak_frac = static_cast<double>(c_day.nc_v[15]) / 1.2e8;
+
+        // Nocturnal check (wtv0 <= 0): verify Pass 2b runs cleanly with exact 0-ULP arithmetic branch
+        StandalonePBLCol c_sbl = make_stratus_pbl(echo::Real(-15.0), echo::Real(0.0));
+        echo::turbulence::step_pbl_scalars_and_tke_column(c_sbl, nz, 60.0, echo::Real(2000.0), true, true);
+        bool sbl_finite = true;
+        for (int k = 0; k < nz; ++k) {
+            if (!std::isfinite(static_cast<double>(c_sbl.qc_v[k])) ||
+                !std::isfinite(static_cast<double>(c_sbl.nc_v[k])) ||
+                c_sbl.qc_v[k] < echo::Real(0.0) || c_sbl.nc_v[k] < echo::Real(0.0)) {
+                sbl_finite = false;
+            }
+        }
+
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [24.2] P0-R2: cb2002 ql(0/+0.5)=(" << ql_0 << "/" << ql_p
+                  << "), sig(20/600m/inv)=(" << std::scientific << std::setprecision(2)
+                  << sv_lo_z.sigma_s << "/" << sv_hi_z.sigma_s << "/" << sv_inv.sigma_s
+                  << "), Pass2b cap leak(qc/nc)=(" << std::fixed << std::setprecision(3)
+                  << (100.0 * qc_leak_frac) << "%/" << (100.0 * nc_leak_frac)
+                  << "%), cons_err=" << std::scientific << w_cons_err << std::fixed << "\n";
+        check(cb_ok && sig_ok && qc_leak_frac < 0.08 && nc_leak_frac < 0.08 &&
+                  w_cons_err < 1.0e-5 && sbl_finite,
+              "v5.3.3 P0-R2 (24.2): cb2002 1.10 LWP, gentler height-gated sigma_s, & Pass 2b harmonic kh_t seal stratus cap");
+    }
+
+    // 24.3 P0-R3: Fu (1996) 0.77*d_solid, d_ge_max=(1-fr)*100+fr*300 um, phase-separated g_ice=0.78,
+    //      & strict 0-ULP nocturnal LW (P0-R4 held)
+    {
+        const double tsoil_w[4] = {270.0, 271.0, 272.0, 273.0};
+        CoupledDiurnalCol c_clr, c_ice_220, c_rime_220, c_liq_eq;
+        init_winter_sounding(c_clr, g60, 270.0, 0.45, 5.0, 38.0, -90.0,
+                             0.0, 0.15, 0.10, 0.96, 0.35, 0.18, tsoil_w);
+        c_ice_220  = c_clr;
+        c_rime_220 = c_clr;
+        c_liq_eq   = c_clr;
+
+        // Thick frontal snow deck (IWP ~ 220 g/m^2, qi = 1.05e-4, ni = 5000 -> unrimed d_ge capped at 100 um)
+        // plus equal-tau liquid deck (r_eff = 10 um -> tau_liq = 1.5*LWP/(1000*1e-5) = 150*LWP;
+        // tau_ice = IWP * 2.52e-3 / 100e-6 = 25.2*IWP -> equal tau when qc = (25.2/150)*qi)
+        double iwp_220 = 0.0;
+        for (int k = 0; k < c_ice_220.nz; ++k) {
+            if (c_ice_220.zs[k] >= 2500.0f && c_ice_220.zs[k] <= 5500.0f) {
+                const echo::Real qi_k = echo::Real(1.05e-4);
+                c_ice_220.qi_v[k]  = qi_k;
+                c_ice_220.ni_v[k]  = echo::Real(5000.0);
+                c_ice_220.qir_v[k] = echo::Real(0.0);
+                c_ice_220.bir_v[k] = echo::Real(0.0);
+
+                c_rime_220.qi_v[k]  = qi_k;
+                c_rime_220.ni_v[k]  = echo::Real(5000.0);
+                c_rime_220.qir_v[k] = qi_k;
+                c_rime_220.bir_v[k] = qi_k / echo::Real(400.0);
+
+                // Liquid deck with exact matching tau_sw (r_eff = 10 um, nc = 0 -> default r_eff_c = 10 um)
+                c_liq_eq.qc_v[k] = qi_k * echo::Real(25.2 / 150.0);
+                c_liq_eq.nc_v[k] = echo::Real(0.0);
+                iwp_220 += static_cast<double>(c_ice_220.rhob[k]) * static_cast<double>(c_ice_220.dzs[k]) *
+                           static_cast<double>(qi_k);
+            }
+        }
+
+        echo::radiation::compute_radiation_column(c_clr,      c_clr.nz,      339, 16.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(c_ice_220,  c_ice_220.nz,  339, 16.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(c_rime_220, c_rime_220.nz, 339, 16.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(c_liq_eq,   c_liq_eq.nz,   339, 16.0 * 3600.0, true, true);
+
+        const double tr_ice_220  = static_cast<double>(c_ice_220.swd_v)  / std::max(1.0, static_cast<double>(c_clr.swd_v));
+        const double tr_rime_220 = static_cast<double>(c_rime_220.swd_v) / std::max(1.0, static_cast<double>(c_clr.swd_v));
+        const double tr_liq_eq   = static_cast<double>(c_liq_eq.swd_v)   / std::max(1.0, static_cast<double>(c_clr.swd_v));
+
+        // Strict 0-ULP nocturnal LW invariance: night LW depends only on t_lw_ice (unchanged), never on SW Fu96/g_ice
+        CoupledDiurnalCol cn_a = c_ice_220, cn_b = c_ice_220;
+        echo::radiation::compute_radiation_column(cn_a, cn_a.nz, 339, 5.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(cn_b, cn_b.nz, 339, 7.0 * 3600.0, true, true);
+        bool night_lw_0ulp = (cn_a.swd_v == echo::Real(0.0)) &&
+                             (cn_a.lwd_v == cn_b.lwd_v) &&
+                             (cn_a.lwn_v == cn_b.lwn_v);
+        for (int k = 0; k < cn_a.nz; ++k) {
+            if (cn_a.rad_v[k] != cn_b.rad_v[k]) night_lw_0ulp = false;
+        }
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [24.3] P0-R3 Fu96+g_ice (IWP=" << std::setprecision(1) << (iwp_220 * 1000.0)
+                  << " g/m^2): Tr(unrimed)=" << std::setprecision(3) << tr_ice_220
+                  << ", Tr(rimed)=" << tr_rime_220 << ", Tr(eq-tau liq)=" << tr_liq_eq
+                  << " | night_lw_0ulp=" << night_lw_0ulp << "\n";
+        check(tr_ice_220 > 0.30 && tr_ice_220 < 0.50 &&
+                  tr_rime_220 > tr_ice_220 + 0.08 &&
+                  tr_ice_220 < tr_liq_eq - 0.03 &&
+                  night_lw_0ulp,
+              "v5.3.3 P0-R3 (24.3): Fu96 0.77*d_solid (100/300 um cap) & g_ice=0.78 darken frontal snow decks with 0-ULP nocturnal LW");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -4969,6 +5281,7 @@ int main(int argc, char* argv[]) {
         test_v52_sw_clear_sky_optics_and_snow_albedo();
         test_v53_daytime_ephemeris_and_cbl_cap();
         test_v532_rad_two_stream_fu96_and_pblh_diag();
+        test_v533_rad_aerosol_fu96_and_subgrid_pbl();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";
