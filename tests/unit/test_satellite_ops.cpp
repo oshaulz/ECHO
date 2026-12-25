@@ -297,18 +297,26 @@ void test_gps_ro() {
         }
         const double adj_near_err = std::abs(d_alpha_near - rhs_n) / std::max(1.0e-15, std::abs(d_alpha_near));
 
-        // Central FD check right next to node (a_node - 1e-2 m, eps = 2e-5 -> optimal O(eps^2) vs erfc roundoff balance)
+        // Central FD check right next to node (a_node - 1e-2 m): use non-canceling smooth
+        // perturbation so |d_alpha_fd| ~ 3e-5 (avoids 2100x a0/|d_alpha| erfc roundoff) and eps=1e-4
+        // (|dh| ~ 1.8e-4 m << 1e-2 m clearance from node).
         const double a_fd = a_node - 1.0e-2;
+        std::vector<double> dT_n(nz), dqv_n(nz), dP_n(nz);
+        for (int k = 0; k < nz; ++k) {
+            dT_n[k]  = 0.75 * (1.0 + 0.5 * std::sin(0.37 * (k + 1)));
+            dqv_n[k] = 1.0e-6 * (1.0 + 0.3 * std::cos(0.51 * (k + 1)));
+            dP_n[k]  = 45.0 * (col_kink.P_pa[k] / 101325.0) * (1.0 + 0.4 * std::cos(0.29 * (k + 1)));
+        }
         double d_alpha_fd = 0.0;
         (void)RO::eval_bending_angle_tlm(
             nz, col_kink.T.data(), col_kink.qv.data(), col_kink.P_pa.data(), col_kink.z_m.data(),
-            dT.data(), dqv.data(), dP.data(), a_fd, d_alpha_fd);
-        const double eps_n = 2.0e-5;
+            dT_n.data(), dqv_n.data(), dP_n.data(), a_fd, d_alpha_fd);
+        const double eps_n = 1.0e-4;
         std::vector<double> Tp(nz), Tm(nz), qvp(nz), qvm(nz), Pp(nz), Pm(nz);
         for (int k = 0; k < nz; ++k) {
-            Tp[k]  = col_kink.T[k]    + eps_n * dT[k];  Tm[k]  = col_kink.T[k]    - eps_n * dT[k];
-            qvp[k] = col_kink.qv[k]   + eps_n * dqv[k]; qvm[k] = col_kink.qv[k]   - eps_n * dqv[k];
-            Pp[k]  = col_kink.P_pa[k] + eps_n * dP[k];  Pm[k]  = col_kink.P_pa[k] - eps_n * dP[k];
+            Tp[k]  = col_kink.T[k]    + eps_n * dT_n[k];  Tm[k]  = col_kink.T[k]    - eps_n * dT_n[k];
+            qvp[k] = col_kink.qv[k]   + eps_n * dqv_n[k]; qvm[k] = col_kink.qv[k]   - eps_n * dqv_n[k];
+            Pp[k]  = col_kink.P_pa[k] + eps_n * dP_n[k];  Pm[k]  = col_kink.P_pa[k] - eps_n * dP_n[k];
         }
         const double ap_n = RO::eval_bending_angle(nz, Tp.data(), qvp.data(), Pp.data(), col_kink.z_m.data(), a_fd);
         const double am_n = RO::eval_bending_angle(nz, Tm.data(), qvm.data(), Pm.data(), col_kink.z_m.data(), a_fd);
