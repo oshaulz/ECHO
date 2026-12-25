@@ -78,14 +78,17 @@ ECHO_INLINE SubgridVarianceDiag pbl_subgrid_sigma_s(Real T_k, Real pi_k, Real qs
         Real(0.0), qt_var - Real(2.0) * alpha_l * cov_thl_qt + alpha_l * alpha_l * thl_var);
 
     // Residual isotropic TKE/mesoscale subgrid variance (non-double-counted with var_s_grad,
-    // smoothly damped by f_stab in strong surface inversions)
-    const Real sigma_rel_turb = Real(0.008) +
-                                f_stab * Kokkos::min(Real(0.045), Real(0.006) + Real(0.018) * sqrt_e);
+    // smoothly damped by f_stab in strong surface inversions, with height-gated CBL boost)
+    const Real z_pos = Kokkos::max(Real(0.0), z_agl);
+    const Real f_z   = z_pos / (z_pos + Real(150.0));
+    const Real sigma_rel_turb =
+        Real(0.008) +
+        f_stab * Kokkos::min(Real(0.055), Real(0.006) + (Real(0.018) + Real(0.022) * f_z) * sqrt_e);
     const Real sig_turb = a_l * sigma_rel_turb * qs_s;
     const Real sigma_raw = Kokkos::sqrt(var_s_grad + sig_turb * sig_turb);
 
     const Real sig_min = Kokkos::max(Real(1.0e-7), Real(0.008) * a_l * qs_s);
-    const Real sig_max = Kokkos::max(sig_min, Real(0.08) * a_l * qs_s);
+    const Real sig_max = Kokkos::max(sig_min, Real(0.09) * a_l * qs_s);
     const Real sigma_s = Kokkos::max(sig_min, Kokkos::min(sig_max, sigma_raw));
 
     return SubgridVarianceDiag{l_mix, f_stab, a_l, thl_var, qt_var, cov_thl_qt, sigma_s};
@@ -108,8 +111,8 @@ ECHO_INLINE void cb2002_cloud_pdf(Real q1, Real& cf_out, Real& ql_norm_out) {
     cf_out = Kokkos::max(Real(0.0), Kokkos::min(Real(0.85), cf_raw));
     // Exact C^1-smooth condensate onset (d(ql/sigma_s)/dq1 -> 0 as cf -> 0 at q1 = -2.2)
     // and C^0-continuous transition into linear supersaturated regime (q1 > 0)
-    const Real ql_tail = Kokkos::max(Real(0.0), q1) + Real(0.55) * cf_out;
-    ql_norm_out = cf_out * ql_tail;
+    const Real q1_pos = Kokkos::max(Real(0.0), q1);
+    ql_norm_out = cf_out * (q1_pos + Real(1.10) * cf_out * Kokkos::exp(Real(-0.8) * q1_pos));
 }
 
 // Read-only 2-step Newton liquid condensation diagnosis for single-plume EDMF-M parcel
@@ -959,7 +962,15 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
             if (k < k_top_qc) {
                 Real rho_next = col.rho_bar(k + 1);
                 Real kh_next  = scr.kh_col(k + 1);
-                Real g_t = Real(0.25) * (rho_k + rho_next) * (kh_k + kh_next) / Kokkos::max(Real(1.0), col.dz_w(k + 1));
+                // v5.3.3 P0-R2: Match Pass 2 Patankar (1980) harmonic kh_t for unstable BLs (wtv0 > 0)
+                // so qc/nc do not leak across sharp stratus caps while keeping nocturnal SBLs (wtv0 <= 0)
+                // exact 0-ULP bit-identical!
+                Real g_t = (wtv0 > Real(0.0))
+                               ? ((Real(0.5) * (rho_k + rho_next)) *
+                                  ((Real(2.0) * kh_k * kh_next) / Kokkos::max(Real(1.0e-6), kh_k + kh_next)) /
+                                  Kokkos::max(Real(1.0), col.dz_w(k + 1)))
+                               : (Real(0.25) * (rho_k + rho_next) * (kh_k + kh_next) /
+                                  Kokkos::max(Real(1.0), col.dz_w(k + 1)));
                 c_k_mat = -dt_r * g_t * inv_cap;
                 g_prev  = g_t;
                 rho_k   = rho_next;

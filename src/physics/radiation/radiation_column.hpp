@@ -979,13 +979,13 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                                         (static_cast<Real>(phys::pi_num) * rho_eff));
                 Real r_eff_i = Kokkos::max(Real(1.5e-5), Kokkos::min(Real(3.0e-3), Real(0.5) * d_i));
                 Real iwp = qi_k * air_m;
-                // v5.3.2 P0-2: Upgrade SW-only ice optical depth to Fu (1996) using solid-ice
-                // volume-equivalent diameter d_solid (rho_i = 917 kg m^-3) and fractal cap d_ge,
-                // read strictly when mu0 > 0.01; keep t_lw_ice 100% unchanged (0-ULP nocturnal LW_dn!).
+                // v5.3.3 P0-R3: Fu (1996) hexagonal aspect-ratio conversion (0.77 * d_solid) and
+                // fractal cap d_ge_max = (1 - fr) * 100 um + fr * 300 um, read strictly when
+                // mu0 > 0.01; keep t_lw_ice 100% unchanged (0-ULP nocturnal LW_dn!).
                 Real d_solid = Kokkos::cbrt(Real(6.0) * (qi_k / ni_k) /
                                             (static_cast<Real>(phys::pi_num) * Real(917.0)));
-                Real d_ge_max = (Real(1.0) - fr) * Real(140.0e-6) + fr * Real(400.0e-6);
-                Real d_ge = Kokkos::max(Real(30.0e-6), Kokkos::min(d_ge_max, d_solid));
+                Real d_ge_max = (Real(1.0) - fr) * Real(100.0e-6) + fr * Real(300.0e-6);
+                Real d_ge = Kokkos::max(Real(30.0e-6), Kokkos::min(d_ge_max, Real(0.77) * d_solid));
                 t_sw_ice = iwp * (Real(2.52e-3) / d_ge);
                 t_lw_ice = Real(1.0) * iwp / (rho_eff * r_eff_i);
             }
@@ -1150,10 +1150,17 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
             {Real(1.0e-6), Real(1.0e-6)},
             {Real(3.0e-6), Real(4.5e-5)}
         };
-        constexpr Real sw_kray[4]  = {Real(3.6e-5), Real(9.2e-6), Real(1.5e-6), Real(2.5e-7)};
-        constexpr Real sw_ssa_l[4] = {Real(0.9999), Real(0.9999), Real(0.994), Real(0.960)};
-        constexpr Real sw_ssa_i[4] = {Real(0.9999), Real(0.9999), Real(0.985), Real(0.920)};
-        constexpr Real g_cld       = Real(0.85);
+        constexpr Real sw_kray[4]   = {Real(3.6e-5), Real(9.2e-6), Real(1.5e-6), Real(2.5e-7)};
+        constexpr Real sw_ssa_l[4]  = {Real(0.9999), Real(0.9999), Real(0.994), Real(0.960)};
+        constexpr Real sw_ssa_i[4]  = {Real(0.9999), Real(0.9999), Real(0.985), Real(0.920)};
+        // v5.3.3 P0-R1: Climatological background tropospheric SW aerosol (Angstrom alpha=1.3,
+        // SSA=0.91, g=0.66; AOD_550 = 0.08 land / 0.03 ocean; pressure-weighted 3*pf^2*dp/p0).
+        // Zero extra SMEM arrays; strictly bypassed at night (mu0 <= 0.01) for 0-ULP nocturnal LW!
+        constexpr Real sw_bg_ang[4] = {Real(1.80), Real(1.00), Real(0.46), Real(0.21)};
+        constexpr Real bg_ssa       = Real(0.91);
+        constexpr Real bg_g         = Real(0.66);
+        const Real aod_bg           = f_land * Real(0.08) + (Real(1.0) - f_land) * Real(0.03);
+        const Real bg_col_fac       = aod_bg * Real(3.0) * (g_r / p0_r);
         const Real mu_eff      = Kokkos::max(Real(0.08), mu0);
         const bool do_clr_sub  = (c_tot < Real(1.0) - Real(1.0e-4));
         const bool do_cld_sub  = (c_tot > Real(1.0e-4));
@@ -1162,6 +1169,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
         const Real s0_eff      = SOLAR_S0 * earth_sun_eccentricity(doy, utc_now);
 
         for (int b = 0; b < 4; ++b) {
+            const Real bg_band_fac = bg_col_fac * sw_bg_ang[b];
             const int n_g = (b != 1) ? 2 : 1;
             for (int g = 0; g < n_g; ++g) {
                 Real w_bg = sw_frac[b] * sw_gw[b][g];
@@ -1189,6 +1197,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                         const Real tau_ray = sw_kray[b] * air_m;
                         const Real tau_c0  = tau_gas + tau_ray;
                         const Real w0_c0   = (tau_c0 > Real(1.0e-12)) ? (tau_ray / tau_c0) : Real(0.0);
+                        const Real tau_bg  = bg_band_fac * pf_k * pf_k * air_m;
                         Real tau_smk = Real(0.0), ssa_smk = Real(0.0), g_smk = Real(0.0);
                         if constexpr (has_smoke_acc) {
                             if (col_has_smoke) {
@@ -1199,17 +1208,20 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                                 }
                             }
                         }
+                        const Real tau_aer   = tau_bg + tau_smk;
+                        const Real sca_aer   = bg_ssa * tau_bg + ssa_smk * tau_smk;
+                        const Real g_sca_aer = bg_ssa * bg_g * tau_bg + ssa_smk * g_smk * tau_smk;
                         Real rl_dir = Real(0.0), tl_beam = Real(1.0), tl_dd = Real(0.0);
                         Real rl_dif = Real(0.0), tl_dif  = Real(1.0);
                         const Real cf_k = scr.c_frac(k);
                         const bool has_cld_k = (is_cld == 1 && cf_k > Real(1.0e-4));
                         const Real wk = has_cld_k ? Kokkos::min(Real(1.0), cf_k * inv_ctot) : Real(0.0);
                         if (!has_cld_k || wk < Real(0.9999)) {
-                            if (tau_smk > Real(1.0e-12)) {
-                                const Real tau_clr = tau_c0 + tau_smk;
-                                const Real sca_clr = tau_ray + ssa_smk * tau_smk;
+                            if (tau_aer > Real(1.0e-12)) {
+                                const Real tau_clr = tau_c0 + tau_aer;
+                                const Real sca_clr = tau_ray + sca_aer;
                                 const Real w0_clr  = (tau_clr > Real(1.0e-12)) ? (sca_clr / tau_clr) : Real(0.0);
-                                const Real g_clr   = (sca_clr > Real(1.0e-12)) ? ((ssa_smk * tau_smk * g_smk) / sca_clr) : Real(0.0);
+                                const Real g_clr   = (sca_clr > Real(1.0e-12)) ? (g_sca_aer / sca_clr) : Real(0.0);
                                 delta_eddington_rt_split(tau_clr, w0_clr, g_clr, mu_eff,
                                                          rl_dir, tl_beam, tl_dd, rl_dif, tl_dif);
                             } else {
@@ -1219,14 +1231,15 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                         }
                         if (has_cld_k) {
                             const Real ice_f_k = scr.sw_b(k);
-                            Real ssa = (Real(1.0) - ice_f_k) * sw_ssa_l[b] + ice_f_k * sw_ssa_i[b];
-                            Real tc  = scr.sw_a(k);
-                            Real tau_tot = tau_c0 + tau_smk + tc;
-                            Real sca_tot = tau_ray + ssa_smk * tau_smk + ssa * tc;
-                            Real w0_tot  = (tau_tot > Real(1.0e-12)) ? (sca_tot / tau_tot) : Real(0.0);
-                            Real g_tot   = (sca_tot > Real(1.0e-12))
-                                               ? ((ssa_smk * tau_smk * g_smk + ssa * tc * g_cld) / sca_tot)
-                                               : Real(0.0);
+                            const Real ssa     = (Real(1.0) - ice_f_k) * sw_ssa_l[b] + ice_f_k * sw_ssa_i[b];
+                            const Real g_cld_k = (Real(1.0) - ice_f_k) * Real(0.85) + ice_f_k * Real(0.78);
+                            const Real tc      = scr.sw_a(k);
+                            const Real tau_tot = tau_c0 + tau_aer + tc;
+                            const Real sca_tot = tau_ray + sca_aer + ssa * tc;
+                            const Real w0_tot  = (tau_tot > Real(1.0e-12)) ? (sca_tot / tau_tot) : Real(0.0);
+                            const Real g_tot   = (sca_tot > Real(1.0e-12))
+                                                     ? ((g_sca_aer + ssa * tc * g_cld_k) / sca_tot)
+                                                     : Real(0.0);
                             Real rc_dir, tc_beam, tc_dd, rc_dif, tc_dif;
                             delta_eddington_rt_split(tau_tot, w0_tot, g_tot, mu_eff,
                                                      rc_dir, tc_beam, tc_dd, rc_dif, tc_dif);
