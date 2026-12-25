@@ -78,7 +78,7 @@ ECHO_INLINE ChannelSpec get_channel_spec(int ch) {
         return ChannelSpec{
             1438.85,
             {0.60, 0.40},
-            {1.20, 12.0},
+            {1.90, 19.0},
             {1.0e-6, 5.0e-6},
             0.08,
             132.0,
@@ -94,7 +94,7 @@ ECHO_INLINE ChannelSpec get_channel_spec(int ch) {
         return ChannelSpec{
             1362.40,
             {0.60, 0.40},
-            {0.36, 3.60},
+            {0.65, 6.50},
             {1.2e-6, 6.0e-6},
             0.14,
             130.0,

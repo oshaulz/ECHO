@@ -172,7 +172,9 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
                     tsoil(e, 2, gj, gi) = Kokkos::max(Real(200.0), Kokkos::min(Real(340.0), tsoil(e, 2, gj, gi) + Real(0.15) * dt2));
                     // Decouple skin/snow/veg increment from capped t0_new - t0_old so warm DA increments
                     // over ~0 C sub-snow geothermal soil still warm cold snowpack & protruding forest crowns!
-                    const Real d_ts_l = has_snow ? d_t0_raw : (Real(0.80) * dt2);
+                    // v5.3.4 P0-D3: raise t_skin/t_snow0 coupling 0.75/0.80 -> 0.95 (preserving <= 273.15 K
+                    // snow melting cap) to eliminate post-DA nocturnal SBL T2m clawback.
+                    const Real d_ts_l = Real(0.95) * dt2;
                     tskin(e, gj, gi)  = Kokkos::max(Real(200.0), Kokkos::min(t_skin_cap, tskin(e, gj, gi) + f_land * d_ts_l));
                     if (has_snow) {
                         if (tsnow0(e, gj, gi) > Real(150.0)) {
