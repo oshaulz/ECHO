@@ -2115,6 +2115,304 @@ void test_v532_et_snow_c0_z0h_parity(const echo::Grid& g60) {
     }
 }
 
+// ============================================================================
+// (k) v5.3.4 Regression Suite: P0-S-SNOW1 Plowed/Partial Snow Unclamp,
+//     P0-S-BOW1 Low-VPD Wet-Film Persistence (0.25, no f_cool), & P0-S-URB Daytime Crust
+// ============================================================================
+void test_v534_bowen_partial_snow_urban() {
+    std::cout << "\n[Test K] v5.3.4 Fixes: P0-S-SNOW1 Partial/Airport Snow Unclamp, P0-S-BOW1 (0.25), & P0-S-URB\n";
+
+    // K1. P0-S-SNOW1: Plowed snowy airport & partial snow unclamping + C^0 urban threshold
+    //     + step/refresh parity + strict full-snow (f_snow=1) clamp preservation
+    {
+        auto run_mild_snow = [](double swe_mm, double f_urb, int n_steps, double gvf_in = 0.20) {
+            SurfaceV5Col c;
+            c.swe_v = static_cast<echo::Real>(swe_mm);
+            c.urban_v = static_cast<echo::Real>(f_urb);
+            c.gvf_v = static_cast<echo::Real>(gvf_in);
+            c.forest_v = echo::Real(0.0);
+            c.soil_type_v = 4;
+            c.z0l_v = echo::Real(0.10);
+            c.sa_v = echo::Real(0.40);
+            c.qsoil[0] = echo::Real(0.24);
+            c.qsoil[1] = echo::Real(0.24);
+            c.rhosn_v = echo::Real(240.0);
+            c.snage_v = echo::Real(3.5);
+            c.tsnow0_v = echo::Real(272.5);
+            c.tsnow1_v = echo::Real(272.5);
+            c.tskin_v = echo::Real(272.5);
+            c.tveg_v = echo::Real(272.5);
+            for (int l = 0; l < 4; ++l) c.tsoil[l] = echo::Real(273.5);
+            c.th1_v = echo::Real(278.0);
+            c.qv1_v = echo::Real(0.0035);
+            c.u1_v = echo::Real(4.0);
+            c.swd_v = echo::Real(420.0);
+            c.swn_v = echo::Real(260.0);
+            c.lwd_v = echo::Real(290.0);
+            for (int s = 0; s < n_steps; ++s) echo::surface::step_surface_column(c, 60.0);
+            return c;
+        };
+
+        // (i) Plowed snowy airport: swe=30 mm, urban=0.80 -> f_snow = 0.60 < 0.999
+        auto c_airpt = run_mild_snow(30.0, 0.80, 120);
+        const double airpt_t2_s = static_cast<double>(c_airpt.t2_v);
+        const double airpt_q2_s = static_cast<double>(c_airpt.q2_v) * 1000.0;
+        const double airpt_u10_s = static_cast<double>(c_airpt.u10_v);
+        echo::surface::refresh_u10m_v10m_column(c_airpt);
+        const double airpt_dt2 = std::abs(static_cast<double>(c_airpt.t2_v) - airpt_t2_s);
+        const double airpt_dq2 = std::abs(static_cast<double>(c_airpt.q2_v) * 1000.0 - airpt_q2_s);
+        const double airpt_du10 = std::abs(static_cast<double>(c_airpt.u10_v) - airpt_u10_s);
+
+        // (ii) Plowed urban airport C^0 across f_snow = 0.48 gate (urban=0.80: swe=19.8 vs 20.2 mm)
+        const auto c_u_lo = run_mild_snow(19.8, 0.80, 60);
+        const auto c_u_hi = run_mild_snow(20.2, 0.80, 60);
+        const double urb_gate_jump = std::abs(static_cast<double>(c_u_hi.t2_v - c_u_lo.t2_v));
+
+        // (iii) Non-urban partial snowpack: swe=15 mm -> f_snow = 0.60
+        auto c_part = run_mild_snow(15.0, 0.0, 120);
+        const double part_t2_s = static_cast<double>(c_part.t2_v);
+        echo::surface::refresh_u10m_v10m_column(c_part);
+        const double part_dt2 = std::abs(static_cast<double>(c_part.t2_v) - part_t2_s);
+
+        // (iv) Full deep open snowpack (f_snow == 1.0, gvf == 0.0): strictly clamped <= 273.15 K
+        auto c_full = run_mild_snow(60.0, 0.0, 120, 0.0);
+        const double full_t2_s = static_cast<double>(c_full.t2_v);
+        echo::surface::refresh_u10m_v10m_column(c_full);
+        const double full_dt2 = std::abs(static_cast<double>(c_full.t2_v) - full_t2_s);
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [K1] P0-S-SNOW1: Airport(30mm,u=0.8) Ts=" << c_airpt.tskin_v
+                  << " K, Tsn0=" << c_airpt.tsnow0_v << " K, T2m=" << airpt_t2_s
+                  << " K, swe=" << c_airpt.swe_v << " mm, parity=(" << airpt_dt2 << "/" << airpt_dq2
+                  << "/" << airpt_du10 << ") | urb_gate_dT2=" << urb_gate_jump
+                  << " K | Part(15mm) Ts=" << c_part.tskin_v << " K (dT2=" << part_dt2
+                  << ") | Full(60mm) Ts=" << c_full.tskin_v << " K, Tsn0=" << c_full.tsnow0_v
+                  << " K (dT2=" << full_dt2 << ")\n";
+        check(c_airpt.tskin_v > 275.0f && airpt_t2_s > 276.5 &&
+                  c_airpt.tsnow0_v <= 273.151f && c_airpt.swe_v > 0.0f && c_airpt.swe_v < 30.0f &&
+                  airpt_dt2 < 0.05 && airpt_dq2 < 0.05 && airpt_du10 < 0.02 &&
+                  urb_gate_jump < 0.15 &&
+                  c_part.tskin_v > 274.5f && part_dt2 < 0.05 &&
+                  c_full.tskin_v <= 273.151f && c_full.tsnow0_v <= 273.151f && full_dt2 < 0.05,
+              "v5.3.4 (K1): P0-S-SNOW1 unclamps plowed-airport & partial snow with C^0 gate & refresh parity while preserving f_snow=1 clamp");
+    }
+
+    // K2. P0-S-BOW1: Pure physical low-VPD wet-film/stomatal boost (coeff=0.25, NO f_cool)
+    //     + exact 0-ULP guards (night, desert, sub-wilting, RH<=78%, full snow, sentinel) + refresh parity
+    {
+        const auto sp = echo::surface::usda_soil_props(4);  // silt loam: wilt=0.10, fc=0.36
+
+        // Direct helper invariants
+        const echo::Real b_peak_250 = echo::surface::humid_vpd_wet_boost(
+            echo::Real(0.95), echo::Real(250.0), echo::Real(0.40), echo::Real(0.24), true,
+            echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
+        const echo::Real b_peak_900 = echo::surface::humid_vpd_wet_boost(
+            echo::Real(0.95), echo::Real(900.0), echo::Real(0.40), echo::Real(0.24), true,
+            echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
+        const echo::Real b_mid_rh = echo::surface::humid_vpd_wet_boost(
+            echo::Real(0.85), echo::Real(300.0), echo::Real(0.40), echo::Real(0.24), true,
+            echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
+        const echo::Real b_night = echo::surface::humid_vpd_wet_boost(
+            echo::Real(0.95), echo::Real(0.0), echo::Real(0.40), echo::Real(0.30), true,
+            echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
+        const echo::Real b_desert = echo::surface::humid_vpd_wet_boost(
+            echo::Real(0.95), echo::Real(400.0), echo::Real(0.12), echo::Real(0.30), true,
+            echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
+        const echo::Real b_wilt = echo::surface::humid_vpd_wet_boost(
+            echo::Real(0.95), echo::Real(400.0), echo::Real(0.40), echo::Real(0.12), true,
+            echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
+        const echo::Real b_dry_rh = echo::surface::humid_vpd_wet_boost(
+            echo::Real(0.78), echo::Real(400.0), echo::Real(0.40), echo::Real(0.30), true,
+            echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
+        const echo::Real b_full_sn = echo::surface::humid_vpd_wet_boost(
+            echo::Real(0.95), echo::Real(400.0), echo::Real(0.40), echo::Real(0.30), true,
+            echo::Real(1.0), sp.theta_wilt, sp.theta_fc);
+
+        const double no_fcool_diff = std::abs(static_cast<double>(b_peak_900 - b_peak_250));
+
+        // Column-level humid daytime boost + exact step/refresh parity
+        SurfaceV5Col c_hum;
+        c_hum.sa_v = echo::Real(0.40);
+        c_hum.gvf_v = echo::Real(0.45);
+        c_hum.forest_v = echo::Real(0.0);
+        c_hum.soil_type_v = 4;
+        c_hum.z0l_v = echo::Real(0.10);
+        c_hum.qsoil[0] = echo::Real(0.20);
+        c_hum.qsoil[1] = echo::Real(0.20);
+        c_hum.tskin_v = echo::Real(286.0);
+        c_hum.tveg_v = echo::Real(286.0);
+        for (int l = 0; l < 4; ++l) c_hum.tsoil[l] = echo::Real(284.0);
+        c_hum.th1_v = echo::Real(284.0);
+        const echo::Real qs_284 = echo::microphysics::qsat_from_es(
+            echo::microphysics::esat_liquid(echo::Real(284.0)), echo::Real(100000.0));
+        c_hum.qv1_v = echo::Real(0.90) * qs_284;  // RH = 90%
+        c_hum.u1_v = echo::Real(4.5);
+        c_hum.swd_v = echo::Real(320.0);
+        c_hum.swn_v = echo::Real(260.0);
+        c_hum.lwd_v = echo::Real(320.0);
+        for (int s = 0; s < 30; ++s) echo::surface::step_surface_column(c_hum, 60.0);
+        const double hum_t2_s = static_cast<double>(c_hum.t2_v);
+        const double hum_q2_s = static_cast<double>(c_hum.q2_v) * 1000.0;
+        const double hum_u10_s = static_cast<double>(c_hum.u10_v);
+        echo::surface::refresh_u10m_v10m_column(c_hum);
+        const double hum_dt2 = std::abs(static_cast<double>(c_hum.t2_v) - hum_t2_s);
+        const double hum_dq2 = std::abs(static_cast<double>(c_hum.q2_v) * 1000.0 - hum_q2_s);
+        const double hum_du10 = std::abs(static_cast<double>(c_hum.u10_v) - hum_u10_s);
+
+        // Compare humid column LHFX vs single-step MOST without vpd boost at the same converged state
+        const echo::Real beta_gnd_nob = echo::surface::compute_land_beta_evap(
+            c_hum.sa_v, c_hum.qsoil[0], true, c_hum.swd_v, false, echo::Real(0.0),
+            echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
+        const echo::Real beta_veg_nob = echo::surface::compute_canopy_beta_evap(
+            c_hum.sa_v, c_hum.qsoil[0], true, c_hum.swd_v, true,
+            c_hum.tveg_v, sp.theta_wilt, sp.theta_fc, echo::Real(0.0));
+        const echo::Real beta_gnd_b = beta_gnd_nob +
+            echo::surface::humid_vpd_wet_boost(echo::Real(0.90), c_hum.swd_v, c_hum.sa_v, c_hum.qsoil[0],
+                                               true, echo::Real(0.0), sp.theta_wilt, sp.theta_fc) *
+                (echo::Real(1.0) - beta_gnd_nob);
+        const echo::Real beta_veg_b = beta_veg_nob +
+            echo::surface::humid_vpd_wet_boost(echo::Real(0.90), c_hum.swd_v, c_hum.sa_v, c_hum.qsoil[0],
+                                               true, echo::Real(0.0), sp.theta_wilt, sp.theta_fc) *
+                (echo::Real(1.0) - beta_veg_nob);
+
+        // Sentinel 0-ULP even under humid daytime air (RH=92%, swd=400)
+        struct LegacyWithBucket2 : LegacyMinimalCol {
+            echo::Real qsoil[4] = {echo::Real(0.24), echo::Real(0.24), echo::Real(0.24), echo::Real(0.24)};
+            ECHO_INLINE echo::Real q_soil0() const { return qsoil[0]; }
+            ECHO_INLINE echo::Real& q_soil(int l)  { return qsoil[l]; }
+        };
+        LegacyWithBucket2 c_leg_h;
+        SurfaceV5Col c_sent_h;
+        const echo::Real qs_288 = echo::microphysics::qsat_from_es(
+            echo::microphysics::esat_liquid(echo::Real(288.0)), echo::Real(100000.0));
+        c_leg_h.qv1_v = echo::Real(0.92) * qs_288;
+        c_sent_h.dz0_v = c_leg_h.dz0_v; c_sent_h.u1_v = c_leg_h.u1_v; c_sent_h.v1_v = c_leg_h.v1_v;
+        c_sent_h.pi1_v = c_leg_h.pi1_v; c_sent_h.rho1_v = c_leg_h.rho1_v; c_sent_h.th1_v = c_leg_h.th1_v;
+        c_sent_h.qv1_v = c_leg_h.qv1_v; c_sent_h.lm_v = c_leg_h.lm_v; c_sent_h.z0l_v = c_leg_h.z0l_v;
+        c_sent_h.eml_v = c_leg_h.eml_v; c_sent_h.sa_v = c_leg_h.sa_v;
+        for (int l = 0; l < 4; ++l) { c_sent_h.qsoil[l] = c_leg_h.qsoil[l]; c_sent_h.tsoil[l] = c_leg_h.tsoil[l]; }
+        c_sent_h.sst_v = c_leg_h.sst_v; c_sent_h.ice_v = c_leg_h.ice_v;
+        c_sent_h.swd_v = c_leg_h.swd_v; c_sent_h.swn_v = c_leg_h.swn_v;
+        c_sent_h.lwd_v = c_leg_h.lwd_v; c_sent_h.lwn_v = c_leg_h.lwn_v;
+        c_sent_h.swe_v = echo::Real(0.0); c_sent_h.tice_v = c_leg_h.tice_v; c_sent_h.tskin_v = c_leg_h.tskin_v;
+        c_sent_h.us_v = c_leg_h.us_v;
+        c_sent_h.gvf_v = echo::Real(-1.0); c_sent_h.forest_v = echo::Real(0.0);
+        c_sent_h.urban_v = echo::Real(0.0); c_sent_h.soil_type_v = 0;
+        for (int s = 0; s < 10; ++s) {
+            echo::surface::step_surface_column(c_leg_h, 60.0);
+            echo::surface::step_surface_column(c_sent_h, 60.0);
+        }
+        const double sent_hum_diff = std::abs(static_cast<double>(c_leg_h.lhfx_v - c_sent_h.lhfx_v)) +
+                                     std::abs(static_cast<double>(c_leg_h.t2_v   - c_sent_h.t2_v)) +
+                                     std::abs(static_cast<double>(c_leg_h.q2_v   - c_sent_h.q2_v));
+
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [K2] P0-S-BOW1: peak(250/900)=" << b_peak_250 << "/" << b_peak_900
+                  << " (no_fcool_diff=" << std::scientific << std::setprecision(1) << no_fcool_diff
+                  << "), mid_rh85=" << std::fixed << std::setprecision(4) << b_mid_rh
+                  << " | 0-ULP guards(night/des/wilt/rh78/snow)=(" << b_night << "/" << b_desert << "/"
+                  << b_wilt << "/" << b_dry_rh << "/" << b_full_sn << "), sent_hum_diff="
+                  << std::scientific << sent_hum_diff
+                  << " | humid crop beta_gnd " << std::fixed << std::setprecision(3) << beta_gnd_nob << "->" << beta_gnd_b
+                  << ", beta_veg " << beta_veg_nob << "->" << beta_veg_b
+                  << ", LE=" << std::setprecision(1) << c_hum.lhfx_v << " W/m^2, parity=("
+                  << std::setprecision(4) << hum_dt2 << "/" << hum_dq2 << "/" << hum_du10 << ")\n";
+        check(std::abs(static_cast<double>(b_peak_250) - 0.25) < 1.0e-6 && no_fcool_diff == 0.0 &&
+                  std::abs(static_cast<double>(b_mid_rh) - 0.125) < 1.0e-5 &&
+                  b_night == echo::Real(0.0) && b_desert == echo::Real(0.0) &&
+                  b_wilt == echo::Real(0.0) && b_dry_rh == echo::Real(0.0) &&
+                  b_full_sn == echo::Real(0.0) && sent_hum_diff == 0.0 &&
+                  beta_gnd_b > beta_gnd_nob + 0.10f && beta_veg_b > beta_veg_nob + 0.10f &&
+                  c_hum.lhfx_v > 55.0f && hum_dt2 < 0.05 && hum_dq2 < 0.05 && hum_du10 < 0.02,
+              "v5.3.4 (K2): P0-S-BOW1 (0.25, no f_cool) boosts humid daytime beta/LE with exact 0-ULP guards & refresh parity");
+    }
+
+    // K3. P0-S-URB: Daytime urban surface-crust resistance (0.0015 + 0.020 * s_day)
+    //     warms daytime urban tiles, keeps beta_urb=0.22, & stays exact 0-ULP at night / non-urban
+    {
+        // (i) Daytime sunlit urban airport (urban=0.80, 3h midday heating)
+        SurfaceV5Col c_urb_day, c_rur_day;
+        auto init_day = [](SurfaceV5Col& c, double furb) {
+            c.urban_v = static_cast<echo::Real>(furb);
+            c.gvf_v = echo::Real(0.35);
+            c.forest_v = echo::Real(0.0);
+            c.soil_type_v = 4;
+            c.z0l_v = echo::Real(0.12);
+            c.sa_v = echo::Real(0.40);
+            c.qsoil[0] = echo::Real(0.24);
+            c.qsoil[1] = echo::Real(0.24);
+            c.tskin_v = echo::Real(282.0);
+            c.tveg_v = echo::Real(282.0);
+            for (int l = 0; l < 4; ++l) c.tsoil[l] = echo::Real(282.0);
+            c.th1_v = echo::Real(282.0);
+            c.qv1_v = echo::Real(0.0045);
+            c.u1_v = echo::Real(4.0);
+            c.swd_v = echo::Real(450.0);
+            c.swn_v = echo::Real(380.0);
+            c.lwd_v = echo::Real(290.0);
+        };
+        init_day(c_urb_day, 0.80);
+        init_day(c_rur_day, 0.00);
+        for (int s = 0; s < 180; ++s) {
+            echo::surface::step_surface_column(c_urb_day, 60.0);
+            echo::surface::step_surface_column(c_rur_day, 60.0);
+        }
+        const double rn_urb = static_cast<double>(c_urb_day.swn_v + c_urb_day.lwn_v);
+        const double g_urb  = rn_urb - static_cast<double>(c_urb_day.hfx_v + c_urb_day.lhfx_v);
+        const double g_frac_urb = g_urb / std::max(1.0, rn_urb);
+        const double urb_t2_s = static_cast<double>(c_urb_day.t2_v);
+        const double urb_q2_s = static_cast<double>(c_urb_day.q2_v) * 1000.0;
+        const double urb_u10_s = static_cast<double>(c_urb_day.u10_v);
+        echo::surface::refresh_u10m_v10m_column(c_urb_day);
+        const double urb_dt2 = std::abs(static_cast<double>(c_urb_day.t2_v) - urb_t2_s);
+        const double urb_dq2 = std::abs(static_cast<double>(c_urb_day.q2_v) * 1000.0 - urb_q2_s);
+        const double urb_du10 = std::abs(static_cast<double>(c_urb_day.u10_v) - urb_u10_s);
+
+        // (ii) Pure nocturnal calm clear cooling (swd=0, R_net<0, t_gnd<=t_soil0 -> s_day==0 identically):
+        //      urban retains strong nocturnal UHI & exact step/refresh parity
+        SurfaceV5Col c_urb_ngt, c_rur_ngt;
+        auto init_ngt = [](SurfaceV5Col& c, double furb) {
+            c.urban_v = static_cast<echo::Real>(furb);
+            c.gvf_v = echo::Real(0.45);
+            c.forest_v = echo::Real(0.0);
+            c.soil_type_v = 4;
+            c.z0l_v = echo::Real(0.12);
+            c.sa_v = echo::Real(0.45);
+            c.qsoil[0] = echo::Real(0.26);
+            c.qsoil[1] = echo::Real(0.26);
+            c.tskin_v = echo::Real(280.0);
+            c.tveg_v = echo::Real(280.0);
+            for (int l = 0; l < 4; ++l) c.tsoil[l] = echo::Real(281.0);
+            c.th1_v = echo::Real(281.0);
+            c.qv1_v = echo::Real(0.0040);
+            c.u1_v = echo::Real(2.5);
+            c.swd_v = echo::Real(0.0);
+            c.swn_v = echo::Real(0.0);
+            c.lwd_v = echo::Real(230.0);
+        };
+        init_ngt(c_urb_ngt, 0.80);
+        init_ngt(c_rur_ngt, 0.00);
+        for (int s = 0; s < 360; ++s) {
+            echo::surface::step_surface_column(c_urb_ngt, 60.0);
+            echo::surface::step_surface_column(c_rur_ngt, 60.0);
+        }
+        const double ngt_uhi = static_cast<double>(c_urb_ngt.t2_v - c_rur_ngt.t2_v);
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [K3] P0-S-URB: Daytime Urban(0.8) Ts=" << c_urb_day.tskin_v
+                  << " K, T2m=" << urb_t2_s << " K (Rural=" << c_rur_day.t2_v
+                  << " K), HFX=" << c_urb_day.hfx_v << ", LHFX=" << c_urb_day.lhfx_v
+                  << " W/m^2, G/Rn=" << std::setprecision(3) << g_frac_urb
+                  << ", parity=(" << std::setprecision(4) << urb_dt2 << "/" << urb_dq2 << "/" << urb_du10
+                  << ") | Night UHI=+" << std::setprecision(2) << ngt_uhi << " K\n";
+        check(c_urb_day.tskin_v > 285.0f && urb_t2_s > static_cast<double>(c_rur_day.t2_v) + 0.10 &&
+                  c_urb_day.hfx_v > 135.0f && g_frac_urb < 0.25 &&
+                  urb_dt2 < 0.05 && urb_dq2 < 0.05 && urb_du10 < 0.02 &&
+                  ngt_uhi > 1.0 && ngt_uhi < 4.0,
+              "v5.3.4 (K3): P0-S-URB warms daytime urban tiles & curbs G_soil sink while preserving nocturnal UHI & refresh parity");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -2138,6 +2436,7 @@ int main(int argc, char* argv[]) {
         test_v53_daytime_diurnal_solstices(g60);
         test_v531_morning_snow_lake_caldas_fixes();
         test_v532_et_snow_c0_z0h_parity(g60);
+        test_v534_bowen_partial_snow_urban();
 
         std::cout << "\n=== Surface V5 Summary: " << g_pass << " passed, " << g_fail << " failed ===\n";
     }
