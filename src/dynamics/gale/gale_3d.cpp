@@ -1736,6 +1736,9 @@ void diff6_qc_mw_1pass_sram_dev(const char* label,
     const size_t shmem = FfslScratchF2D::shmem_size(S, S) +
                          2u * FfslScratchF2D::shmem_size(M, M) +
                          FfslScratchF2D::shmem_size(T, T + 1);
+#if !defined(ECHO_USE_BF16_STORAGE) || (ECHO_USE_BF16_STORAGE == 0)
+    (void)s_qv;
+#endif
     Kokkos::parallel_for(
         label,
         make_gale_trans_team_policy(nz * nty * ntx, shmem),
@@ -1831,12 +1834,12 @@ void diff6_qc_mw_1pass_sram_dev(const char* label,
                 const float qco = static_cast<float>(qc_orig(j, i, k));
                 const StorageReal qc_st = static_cast<StorageReal>(qcn);
                 s_qc(e, k, gj, gi) = qc_st;
-                if constexpr (sizeof(StorageReal) < sizeof(float)) {
-                    const float dq_bf16 = qcn - static_cast<float>(qc_st);
-                    if (dq_bf16 != 0.0f) {
-                        s_qv(e, k, gj, gi) = Kokkos::max(Real(0.0), s_qv(e, k, gj, gi) + static_cast<Real>(dq_bf16));
-                    }
+#if defined(ECHO_USE_BF16_STORAGE) && (ECHO_USE_BF16_STORAGE == 1)
+                const float dq_bf16 = qcn - static_cast<float>(qc_st);
+                if (dq_bf16 != 0.0f) {
+                    s_qv(e, k, gj, gi) = Kokkos::max(Real(0.0), s_qv(e, k, gj, gi) + static_cast<Real>(dq_bf16));
                 }
+#endif
                 if (has_nc) {
                     float ncn = 0.0f;
                     if (qcn > 1.0e-10f) {
@@ -9398,6 +9401,10 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                     }
                 }
 #else
+                (void)dz; (void)rho_3f; (void)tile_k_bit;
+                (void)b0; (void)b1; (void)b2; (void)b3;
+                (void)om_mid; (void)dt_halff;
+                (void)q0_state; (void)q1_state; (void)q2_state; (void)q3_state;
                 if constexpr (sizeof(QS) < sizeof(float)) {
                     Kokkos::single(Kokkos::PerTeam(team), [&]() {
                         float err0 = 0.0f, vmax0 = 0.0f, m_last0 = 0.0f;
@@ -12326,12 +12333,12 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                         const int gj = ng + j, gi = ng + i;
                         const StorageReal qc_st = static_cast<StorageReal>(qcn);
                         s_qc(e, k, gj, gi) = qc_st;
-                        if constexpr (sizeof(StorageReal) < sizeof(float)) {
-                            const float dq_bf16 = qcn - static_cast<float>(qc_st);
-                            if (dq_bf16 != 0.0f) {
-                                s_qv(e, k, gj, gi) = Kokkos::max(Real(0.0), s_qv(e, k, gj, gi) + static_cast<Real>(dq_bf16));
-                            }
+#if defined(ECHO_USE_BF16_STORAGE) && (ECHO_USE_BF16_STORAGE == 1)
+                        const float dq_bf16 = qcn - static_cast<float>(qc_st);
+                        if (dq_bf16 != 0.0f) {
+                            s_qv(e, k, gj, gi) = Kokkos::max(Real(0.0), s_qv(e, k, gj, gi) + static_cast<Real>(dq_bf16));
                         }
+#endif
                         if (has_nc) {
                             float ncn = 0.0f;
                             if (qcn > 1.0e-10f) {

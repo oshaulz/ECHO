@@ -56,9 +56,11 @@ public:
     bool is_north_edge() const { return is_north_edge_; }
     bool is_distributed() const { return size_ > 1; }
 
-private:
+    // Public for NVCC cudafe++ extended-lambda parent-function access rule under ECHO_ENABLE_MPI=1
     template <typename Scalar>
     void exchange_halos_4d_typed(View4D<Scalar>& field, int width) const;
+
+private:
     void allocate_buffers(const GridConfig& local_cfg);
 
     int rank_ = 0;

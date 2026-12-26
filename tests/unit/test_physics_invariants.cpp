@@ -5906,65 +5906,65 @@ void test_v536_eml_lid_seal_and_low_sun_3d_cloud_sw() {
 // 28. v5.3.7 PHYS-S7a Sub-Humid Stage-I Bowen Release (0-ULP West-TX / Summer / Night Guards)
 //     & PHYS-S7c Urban Impervious Dry-Pavement Step/Refresh Invariance
 // ============================================================================
+struct SfcV537InvCol {
+    echo::Real swd_v = echo::Real(300.0), swn_v = echo::Real(246.0), lwd_v = echo::Real(308.0), lwn_v = echo::Real(-55.0);
+    echo::Real tsoil_v[4] = {echo::Real(286.0), echo::Real(285.8), echo::Real(285.5), echo::Real(285.2)};
+    echo::Real qsoil_v[4] = {echo::Real(0.175), echo::Real(0.175), echo::Real(0.175), echo::Real(0.175)};
+    echo::Real swe_v = echo::Real(0.0), tice_v = echo::Real(268.0), tskin_v = echo::Real(286.5), tveg_v = echo::Real(286.5);
+    echo::Real hfx_v = echo::Real(0.0), lhfx_v = echo::Real(0.0), ustar_v = echo::Real(0.24);
+    echo::Real taux_v = echo::Real(0.0), tauy_v = echo::Real(0.0);
+    echo::Real t2m_v = echo::Real(286.0), q2m_v = echo::Real(0.0068), u10m_v = echo::Real(3.8), v10m_v = echo::Real(0.0);
+    echo::Real sa_v = echo::Real(0.37), gvf_v = echo::Real(0.42), for_v = echo::Real(0.02), urb_v = echo::Real(0.0);
+    echo::Real z0_v = echo::Real(0.11);
+    int st_v = 4;
+
+    [[maybe_unused]] ECHO_INLINE echo::Real dz0() const { return echo::Real(40.0); }
+    [[maybe_unused]] ECHO_INLINE echo::Real u1() const { return echo::Real(4.6); }
+    [[maybe_unused]] ECHO_INLINE echo::Real v1() const { return echo::Real(0.0); }
+    [[maybe_unused]] ECHO_INLINE echo::Real pi1() const { return echo::Real(1.0); }
+    [[maybe_unused]] ECHO_INLINE echo::Real rho1() const { return echo::Real(1.21); }
+    [[maybe_unused]] ECHO_INLINE echo::Real th1() const { return echo::Real(286.0); }
+    [[maybe_unused]] ECHO_INLINE echo::Real qv1() const { return echo::Real(0.0068); }
+    [[maybe_unused]] ECHO_INLINE echo::Real land_mask() const { return echo::Real(1.0); }
+    [[maybe_unused]] ECHO_INLINE echo::Real z0_land() const { return z0_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real emiss_land() const { return echo::Real(0.96); }
+    [[maybe_unused]] ECHO_INLINE echo::Real soil_avail() const { return sa_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real gvf() const { return gvf_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real forest_frac() const { return for_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real urban_frac() const { return urb_v; }
+    [[maybe_unused]] ECHO_INLINE int soil_type() const { return st_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real q_soil0() const { return qsoil_v[0]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& q_soil(int l) { return qsoil_v[l]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real sst() const { return echo::Real(285.0); }
+    [[maybe_unused]] ECHO_INLINE echo::Real ice_frac() const { return echo::Real(0.0); }
+    [[maybe_unused]] ECHO_INLINE echo::Real sw_down() const { return swd_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real sw_net() const { return swn_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real lw_down() const { return lwd_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& lw_net() { return lwn_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& t_soil(int l) { return tsoil_v[l]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real t_soil(int l) const { return tsoil_v[l]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& snow_swe() { return swe_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real snow_swe() const { return swe_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& t_veg() { return tveg_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real t_veg() const { return tveg_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& t_ice() { return tice_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real t_ice() const { return tice_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& t_skin() { return tskin_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real t_skin() const { return tskin_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& hfx() { return hfx_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& lhfx() { return lhfx_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& ustar() { return ustar_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real ustar() const { return ustar_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& taux() { return taux_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& tauy() { return tauy_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& t2m() { return t2m_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& q2m() { return q2m_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& u10m() { return u10m_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& v10m() { return v10m_v; }
+};
+
 void test_v537_seb_0ulp_guards_and_urban_refresh_parity() {
     std::cout << "\n[Test 28] v5.3.7 PHYS-S7a Sub-Humid Stage-I Bowen Release & PHYS-S7c Urban Dry-Pavement Parity\n";
-
-    struct SfcV537InvCol {
-        echo::Real swd_v = echo::Real(300.0), swn_v = echo::Real(246.0), lwd_v = echo::Real(308.0), lwn_v = echo::Real(-55.0);
-        echo::Real tsoil_v[4] = {echo::Real(286.0), echo::Real(285.8), echo::Real(285.5), echo::Real(285.2)};
-        echo::Real qsoil_v[4] = {echo::Real(0.175), echo::Real(0.175), echo::Real(0.175), echo::Real(0.175)};
-        echo::Real swe_v = echo::Real(0.0), tice_v = echo::Real(268.0), tskin_v = echo::Real(286.5), tveg_v = echo::Real(286.5);
-        echo::Real hfx_v = echo::Real(0.0), lhfx_v = echo::Real(0.0), ustar_v = echo::Real(0.24);
-        echo::Real taux_v = echo::Real(0.0), tauy_v = echo::Real(0.0);
-        echo::Real t2m_v = echo::Real(286.0), q2m_v = echo::Real(0.0068), u10m_v = echo::Real(3.8), v10m_v = echo::Real(0.0);
-        echo::Real sa_v = echo::Real(0.37), gvf_v = echo::Real(0.42), for_v = echo::Real(0.02), urb_v = echo::Real(0.0);
-        echo::Real z0_v = echo::Real(0.11);
-        int st_v = 4;
-
-        [[maybe_unused]] ECHO_INLINE echo::Real dz0() const { return echo::Real(40.0); }
-        [[maybe_unused]] ECHO_INLINE echo::Real u1() const { return echo::Real(4.6); }
-        [[maybe_unused]] ECHO_INLINE echo::Real v1() const { return echo::Real(0.0); }
-        [[maybe_unused]] ECHO_INLINE echo::Real pi1() const { return echo::Real(1.0); }
-        [[maybe_unused]] ECHO_INLINE echo::Real rho1() const { return echo::Real(1.21); }
-        [[maybe_unused]] ECHO_INLINE echo::Real th1() const { return echo::Real(286.0); }
-        [[maybe_unused]] ECHO_INLINE echo::Real qv1() const { return echo::Real(0.0068); }
-        [[maybe_unused]] ECHO_INLINE echo::Real land_mask() const { return echo::Real(1.0); }
-        [[maybe_unused]] ECHO_INLINE echo::Real z0_land() const { return z0_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real emiss_land() const { return echo::Real(0.96); }
-        [[maybe_unused]] ECHO_INLINE echo::Real soil_avail() const { return sa_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real gvf() const { return gvf_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real forest_frac() const { return for_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real urban_frac() const { return urb_v; }
-        [[maybe_unused]] ECHO_INLINE int soil_type() const { return st_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real q_soil0() const { return qsoil_v[0]; }
-        [[maybe_unused]] ECHO_INLINE echo::Real& q_soil(int l) { return qsoil_v[l]; }
-        [[maybe_unused]] ECHO_INLINE echo::Real sst() const { return echo::Real(285.0); }
-        [[maybe_unused]] ECHO_INLINE echo::Real ice_frac() const { return echo::Real(0.0); }
-        [[maybe_unused]] ECHO_INLINE echo::Real sw_down() const { return swd_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real sw_net() const { return swn_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real lw_down() const { return lwd_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real& lw_net() { return lwn_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real& t_soil(int l) { return tsoil_v[l]; }
-        [[maybe_unused]] ECHO_INLINE echo::Real t_soil(int l) const { return tsoil_v[l]; }
-        [[maybe_unused]] ECHO_INLINE echo::Real& snow_swe() { return swe_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real snow_swe() const { return swe_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real& t_veg() { return tveg_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real t_veg() const { return tveg_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real& t_ice() { return tice_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real t_ice() const { return tice_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real& t_skin() { return tskin_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real t_skin() const { return tskin_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real& hfx() { return hfx_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real& lhfx() { return lhfx_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real& ustar() { return ustar_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real ustar() const { return ustar_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real& taux() { return taux_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real& tauy() { return tauy_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real& t2m() { return t2m_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real& q2m() { return q2m_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real& u10m() { return u10m_v; }
-        [[maybe_unused]] ECHO_INLINE echo::Real& v10m() { return v10m_v; }
-    };
 
     const auto sp4 = echo::surface::usda_soil_props(4);
     // C^0 continuity across West-TX dryline gate soil_avail = 0.25 (0.250 vs 0.251)
