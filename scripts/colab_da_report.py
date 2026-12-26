@@ -53,7 +53,16 @@ def parse_run_log(log_path: Path) -> list[dict]:
     re_cld = re.compile(
         r"CloudDA\s*:.*?\(GOES_clr=(\d+),\s*METAR_clr=(\d+),\s*stratus_built=(\d+)\)"
     )
+    re_vbc = re.compile(
+        r"VarBC\s*:\s*Saved ABI bias state.*?(?:c0|beta0)=\[\s*([0-9eE.+-]+)\s*,\s*([0-9eE.+-]+)\s*,\s*([0-9eE.+-]+)\s*,\s*([0-9eE.+-]+)\s*\]"
+    )
+    re_lh = re.compile(
+        r"LH-IAU\s*:\s*Active\s*\(\s*([\d.]+)\s*min,\s*echo_cells=(\d+),\s*moving_end=(ON|OFF)\s*\)"
+    )
     for line in txt.splitlines():
+        if "[Boost Period] Complete" in line:
+            cur = None
+            continue
         m = re_leg.search(line)
         if m:
             cur = {
@@ -108,6 +117,21 @@ def parse_run_log(log_path: Path) -> list[dict]:
                 "metar_clr": int(m.group(2)),
                 "stratus_built": int(m.group(3)),
             })
+            continue
+        m = re_vbc.search(line)
+        if m:
+            cur["varbc_beta0"] = [
+                float(m.group(1)),
+                float(m.group(2)),
+                float(m.group(3)),
+                float(m.group(4)),
+            ]
+            continue
+        m = re_lh.search(line)
+        if m:
+            cur["lh_iau_min"] = float(m.group(1))
+            cur["lh_iau_cells"] = int(m.group(2))
+            cur["lh_iau_moving"] = m.group(3)
     return legs
 
 
@@ -358,14 +382,22 @@ def load_obs_sample(obs_csv: Path, max_pts: int = 25000) -> dict[str, tuple[np.n
     return out
 
 
-def plot_da_dashboard(legs: list[dict], varbc: dict | None, obs_pts: dict, f000: dict | None, out_png: Path) -> None:
+def plot_da_dashboard(
+    legs: list[dict],
+    varbc: dict | None,
+    obs_pts: dict,
+    f000: dict | None,
+    out_png: Path,
+    *,
+    version_label: str = "v5.3.6",
+) -> None:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.colors import BoundaryNorm, ListedColormap
 
     fig, axes = plt.subplots(2, 3, figsize=(18.5, 10.5), dpi=150)
-    fig.suptitle("ECHO v5.3.5 Wave 5 Boost DA & 03Z Analysis Diagnostic Dashboard", fontsize=15, fontweight="bold")
+    fig.suptitle(f"ECHO {version_label} Wave 5 Boost DA & 03Z Analysis Diagnostic Dashboard", fontsize=15, fontweight="bold")
 
     # (a) Per-leg assimilated obs stacked bars
     ax = axes[0, 0]
@@ -385,8 +417,10 @@ def plot_da_dashboard(legs: list[dict], varbc: dict | None, obs_pts: dict, f000:
             vals = np.array([g.get(k, 0) for g in done_legs], dtype=float) / 1e3
             ax.bar(xs, vals, bottom=bottom, label=k, color=col, width=0.58)
             bottom += vals
+        top_a = float(np.max(bottom)) if len(bottom) else 10.0
+        ax.set_ylim(0.0, max(1.0, top_a * 1.15))
         for i, g in enumerate(done_legs):
-            ax.text(i, bottom[i] + 1.5, f"{g['assimilated']/1e3:.1f}k", ha="center", va="bottom", fontsize=9, fontweight="bold")
+            ax.text(i, bottom[i] + 0.015 * top_a, f"{g['assimilated']/1e3:.1f}k", ha="center", va="bottom", fontsize=9, fontweight="bold")
         ax2 = ax.twinx()
         rej = [g.get("QC_rej", 0) / 1e3 for g in done_legs]
         ax2.plot(xs, rej, "r--o", lw=1.8, label="QC_rej (k)")
@@ -407,9 +441,11 @@ def plot_da_dashboard(legs: list[dict], varbc: dict | None, obs_pts: dict, f000:
         j1 = [g["J1"] / 1e3 for g in done_legs]
         ax.bar(xs - w / 2, j0, width=w, color="#94a3b8", label="J_init (×10³)")
         ax.bar(xs + w / 2, j1, width=w, color="#2563eb", label="J_final (×10³)")
+        top_j = max(max(j0, default=1.0), max(j1, default=1.0))
+        ax.set_ylim(0.0, max(1.0, top_j * 1.16))
         for i in range(len(done_legs)):
             pct = 100.0 * (1.0 - j1[i] / max(1e-6, j0[i]))
-            ax.text(i, max(j0[i], j1[i]) + 1.2, f"-{pct:.0f}%", ha="center", va="bottom", fontsize=9, fontweight="bold", color="#1d4ed8")
+            ax.text(i, max(j0[i], j1[i]) + 0.025 * top_j, f"-{pct:.0f}%", ha="center", va="bottom", fontsize=9, fontweight="bold", color="#1d4ed8")
         ax.set_xticks(xs)
         ax.set_xticklabels([f"Leg {g['leg']}" for g in done_legs])
         ax.set_ylabel("Cost Function J (×10³)")
@@ -428,12 +464,16 @@ def plot_da_dashboard(legs: list[dict], varbc: dict | None, obs_pts: dict, f000:
         ax.bar(xs - w / 2, v532_b0[:len(cur_b0)], width=w, color="#cbd5e1", label="v5.3.2 (pre-WV RT fix)")
         ax.bar(xs + w / 2, cur_b0, width=w, color="#0ea5e9", label="Current Run (VarBC β₀)")
         ax.axhline(0.0, color="#0f172a", lw=0.8)
+        lo_v = min([0.0, *v532_b0[:len(cur_b0)], *cur_b0])
+        hi_v = max([0.0, *v532_b0[:len(cur_b0)], *cur_b0])
+        span_v = max(2.0, hi_v - lo_v)
+        ax.set_ylim(lo_v - 0.12 * span_v, hi_v + 0.14 * span_v)
         for i, v in enumerate(cur_b0):
-            ax.text(i + w / 2, v + (0.35 if v >= 0 else -0.85), f"{v:+.2f}K", ha="center", fontsize=8.5, fontweight="bold")
+            ax.text(i + w / 2, v + (0.03 * span_v if v >= 0 else -0.065 * span_v), f"{v:+.2f}K", ha="center", fontsize=8.5, fontweight="bold")
         ax.set_xticks(xs)
         ax.set_xticklabels(chs[:len(cur_b0)])
         ax.set_ylabel("VarBC Constant Bias β₀ (K)")
-        ax.set_title("(c) GOES ABI VarBC Channel Bias (v5.3.5 vs v5.3.2)", fontweight="bold")
+        ax.set_title(f"(c) GOES ABI VarBC Channel Bias ({version_label} vs v5.3.2)", fontweight="bold")
         ax.legend(fontsize=8)
         ax.grid(axis="y", alpha=0.3)
     else:
@@ -496,9 +536,12 @@ def plot_da_dashboard(legs: list[dict], varbc: dict | None, obs_pts: dict, f000:
         h_rmse = [f000["stats"][v].get("holdout", {}).get("rmse", np.nan) for v in vlist]
         ax.bar(xs - w / 2, a_rmse, width=w, color="#10b981", label="Assimilated (80%)")
         ax.bar(xs + w / 2, h_rmse, width=w, color="#2563eb", label="Blind Holdout (20%)")
+        finite_bars = [float(val) for val in (*a_rmse, *h_rmse) if np.isfinite(val)]
+        ymax_f = max(finite_bars) if finite_bars else 1.0
+        ax.set_ylim(0.0, max(0.5, ymax_f * 1.22))
         for i, v in enumerate(vlist):
             hb = f000["stats"][v]["holdout"]["bias"]
-            ax.text(i + w / 2, h_rmse[i] + 0.04, f"{h_rmse[i]:.2f}\n({hb:+.2f})", ha="center", va="bottom", fontsize=8, fontweight="bold")
+            ax.text(i + w / 2, h_rmse[i] + 0.025 * ymax_f, f"{h_rmse[i]:.2f}\n({hb:+.2f})", ha="center", va="bottom", fontsize=8, fontweight="bold")
         ax.set_xticks(xs)
         ax.set_xticklabels(["T2m (K)", "Q2m (g/kg)", "U10m (m/s)", "V10m (m/s)"][:len(vlist)])
         ax.set_ylabel("03Z Analysis RMSE")
@@ -514,17 +557,28 @@ def plot_da_dashboard(legs: list[dict], varbc: dict | None, obs_pts: dict, f000:
     plt.close(fig)
 
 
+def _infer_version_label(run_dir: Path, explicit: str = "") -> str:
+    if explicit.strip():
+        return explicit.strip()
+    m = re.match(r"v(\d)(\d)(\d+)_", run_dir.name)
+    if m:
+        return f"v{m.group(1)}.{m.group(2)}.{m.group(3)}"
+    return "v5.3.6"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="ECHO v5.3.x Boost DA & 03Z Analysis Report")
     ap.add_argument("--run-dir", required=True, help="Run directory containing echo_v53*_run.log, varbc_final.json, obs/, etc.")
-    ap.add_argument("--out-png", default="", help="Optional output PNG path (default: <run-dir>/v535_da_boost_dashboard.png)")
-    ap.add_argument("--drive-dir", default="/content/drive/MyDrive/ECHO/runs_v535", help="Optional Drive dir to copy PNG to if mounted")
+    ap.add_argument("--out-png", default="", help="Optional output PNG path (default: <run-dir>/v536_da_boost_dashboard.png)")
+    ap.add_argument("--drive-dir", default="/content/drive/MyDrive/ECHO/runs_v536", help="Optional Drive dir to copy PNG to if mounted")
+    ap.add_argument("--version-label", default="", help="Optional ECHO version label override (auto-inferred from run-dir, default v5.3.6)")
     args = ap.parse_args()
 
     run_dir = Path(args.run_dir).resolve()
-    log_path = _find_first(run_dir, ["echo_v535_run.log", "echo_v534_run.log", "echo_v533_run.log", "echo_v532_run.log", "echo_v53*_run.log", "*run*.log"])
+    ver_lbl = _infer_version_label(run_dir, args.version_label)
+    log_path = _find_first(run_dir, ["echo_v536_run.log", "echo_v535_run.log", "echo_v534_run.log", "echo_v533_run.log", "echo_v532_run.log", "echo_v53*_run.log", "*run*.log"])
     varbc_path = run_dir / "varbc_final.json"
-    nc_path = _find_first(run_dir, ["echo_v535_forecast.nc", "echo_v534_forecast.nc", "echo_v533_forecast.nc", "echo_v532_forecast.nc", "echo_v53*_forecast.nc"])
+    nc_path = _find_first(run_dir, ["echo_v536_forecast.nc", "echo_v535_forecast.nc", "echo_v534_forecast.nc", "echo_v533_forecast.nc", "echo_v532_forecast.nc", "echo_v53*_forecast.nc"])
     obs_csv = _find_first(run_dir / "obs", ["obs_hr_0300z.csv", "obs_hr_*.csv"]) if (run_dir / "obs").is_dir() else None
 
     legs = parse_run_log(log_path) if log_path else []
@@ -563,11 +617,26 @@ def main() -> int:
         print("\n  [RadarSpin & GSD Cloud Analysis]")
         for g in legs:
             if "wet_echo" in g:
+                lh_sfx = (
+                    f" | LH-IAU={g['lh_iau_min']:.0f}m({g['lh_iau_cells']:,d},{g['lh_iau_moving']})"
+                    if "lh_iau_min" in g
+                    else ""
+                )
                 print(
                     f"  Leg {g['leg']}: wet_echo={g['wet_echo']:,d} | damped={g['damped']:,d} | "
                     f"clear_dried={g['dried_cols']:,d} | GOES_clr={g.get('goes_clr', 0):,d} | "
-                    f"METAR_clr={g.get('metar_clr', 0):,d} | stratus={g.get('stratus_built', 0):,d}"
+                    f"METAR_clr={g.get('metar_clr', 0):,d} | stratus={g.get('stratus_built', 0):,d}{lh_sfx}"
                 )
+
+        if any("varbc_beta0" in g for g in legs):
+            print("\n  [Per-Leg Online VarBC Constant Bias Trajectory (B08, B09, B10, B13)]")
+            for g in legs:
+                if "varbc_beta0" in g:
+                    b0 = g["varbc_beta0"]
+                    print(
+                        f"  Leg {g['leg']}: B08={b0[0]:+6.2f} K | B09={b0[1]:+6.2f} K | "
+                        f"B10={b0[2]:+6.2f} K | B13={b0[3]:+6.2f} K"
+                    )
 
     if varbc and "beta" in varbc:
         names = ["B08 (6.2 um WV)", "B09 (6.9 um WV)", "B10 (7.3 um WV)", "B13 (10.3 um IR)"]
@@ -603,9 +672,10 @@ def main() -> int:
         print("\n  [INFO] f000 (03Z) NetCDF not flushed yet — re-run once step 1+ writes to include 03Z station fit & maps.")
 
     obs_pts = load_obs_sample(obs_csv) if obs_csv else {}
-    out_png = Path(args.out_png) if args.out_png else (run_dir / "v535_da_boost_dashboard.png")
+    ver_tag = ver_lbl.lstrip("v").replace(".", "")
+    out_png = Path(args.out_png) if args.out_png else (run_dir / f"v{ver_tag}_da_boost_dashboard.png")
     try:
-        plot_da_dashboard(legs, varbc, obs_pts, f000, out_png)
+        plot_da_dashboard(legs, varbc, obs_pts, f000, out_png, version_label=ver_lbl)
         print(f"\n[OK] Saved DA dashboard PNG -> {out_png}")
         ddir = Path(args.drive_dir)
         if ddir.parent.is_dir():

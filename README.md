@@ -58,7 +58,7 @@ python3 prep/echo_prep.py --domain hrrr_hrdps_mini --synthetic --hours 6 --out-d
   --spec-nudge-tau 10800 --out-profile core
 ```
 
-To reproduce the end-to-end Continental North America `2 km` GDPS + `3 h` FGAT Boost forecast, blind HRRR/MRMS scoring, and diagnostic MP4 export on a single 80–96 GB CUDA GPU, see [`scripts/echo_v535_colab.ipynb`](scripts/echo_v535_colab.ipynb).
+To reproduce the end-to-end Continental North America `2 km` GDPS + `3 h` FGAT Boost forecast, blind HRRR/MRMS scoring, and diagnostic MP4/GRIB2 export on a single 80–96 GB CUDA GPU, see [`scripts/echo_v536_colab.ipynb`](scripts/echo_v536_colab.ipynb).
 
 ## Repository Layout
 
@@ -69,7 +69,7 @@ To reproduce the end-to-end Continental North America `2 km` GDPS + `3 h` FGAT B
 | `src/io/`, `src/ensemble/` | GPU RPCG 3D-Var, Dual-Res Hybrid 3D/4D-EnVar, all-sky GOES ABI/MW/GPS-RO operators + Online VarBC, CaLDAS, GSD Cloud Analysis, Morphing LETKF, stochastic physics, CF-1.10 NetCDF-4 |
 | `configs/` | Domain `.toml` presets (`2 km` continental & regional, `1 km` cloud-resolving, `6 km` synoptic) |
 | `prep/` | Real-data ingestion (ECCC GDPS/GEPS, NOAA HRRR/MRMS, MADIS/SWOB-ML, GOES ABI, COSMIC-2, IMS/SNODAS/GLSEA), static geography, GRIB2 export, and verification |
-| `scripts/` | CUDA build/benchmark helpers, MP4/diagnostic exporters, and [`echo_v535_colab.ipynb`](scripts/echo_v535_colab.ipynb) |
+| `scripts/` | CUDA build/benchmark helpers, MP4/diagnostic exporters, and [`echo_v536_colab.ipynb`](scripts/echo_v536_colab.ipynb) |
 | `tests/` | 22 C++ CTest targets (physics invariants, TLM/adjoint checks, dynamical & DA integration) and 69 offline `pytest` unit tests |
 
 ## Citation & License
@@ -80,7 +80,7 @@ If you use ECHO in research, please cite the software via [`CITATION.cff`](CITAT
 @software{shaule2026echo,
   author  = {Shaule, Owen},
   title   = {{ECHO: Explicit Convection \& Hydrodynamics Optimizer}},
-  version = {5.3.5},
+  version = {5.3.6},
   year    = {2026},
   url     = {https://github.com/oshaulz/ECHO},
   license = {MIT}

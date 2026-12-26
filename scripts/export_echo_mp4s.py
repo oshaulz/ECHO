@@ -94,7 +94,7 @@ except Exception:
 #   /Users/oshaulz/mesonet/core/crates/mesonet-core/src/catalog/profiles.rs
 # =============================================================================
 
-_USER_AGENT = "ECHO-v535-VizMP4/1.0 (+https://github.com/oshaulz/ECHO)"
+_USER_AGENT = "ECHO-v536-VizMP4/1.0 (+https://github.com/oshaulz/ECHO)"
 _R_EARTH_ECHO = 6371229.0
 _R_EARTH_RTMA = 6371200.0
 
@@ -2577,22 +2577,44 @@ def _draw_badge(ax: plt.Axes, text: str, loc: str = "upper right") -> None:
     )
 
 
+def _order_spc_legend_handles_row_major(spc_features: list[dict[str, Any]]) -> tuple[list[Line2D], int]:
+    """Build SPC legend handles sorted strictly by risk rank (TSTM -> MRGL -> SLGT -> ENH -> MDT -> HIGH)
+    and permuted so Matplotlib's column-major legend layout reads left-to-right in exact rank order."""
+    unique_by_lbl: dict[str, tuple[int, int, dict[str, Any]]] = {}
+    for idx, f in enumerate(spc_features):
+        lbl = str(f["label"])
+        rank = int(f.get("rank", SPC_RISK_RANK.get(lbl.upper(), 99)))
+        if lbl not in unique_by_lbl or rank < unique_by_lbl[lbl][0]:
+            unique_by_lbl[lbl] = (rank, idx, f)
+    ordered = [item[2] for item in sorted(unique_by_lbl.values(), key=lambda t: (t[0], t[1]))]
+    row_handles = [
+        Line2D([0], [0], color=f["color"], lw=f["lw"], ls=f["ls"], label=f"SPC {f['label']}")
+        for f in ordered
+    ]
+    n = len(row_handles)
+    if n <= 4:
+        return row_handles, max(1, n)
+    ncol = 3
+    nrows = (n + ncol - 1) // ncol
+    # Permute row-major list into Matplotlib's column-major slot order so row 0 reads [0, 1, 2] and row 1 reads [3, 4, ...]
+    grid: list[list[Line2D]] = [[] for _ in range(ncol)]
+    for r_idx, h in enumerate(row_handles):
+        c = r_idx % ncol
+        if (r_idx // ncol) < nrows:
+            grid[c].append(h)
+    col_major = [h for col_items in grid for h in col_items]
+    return col_major, ncol
+
+
 def _draw_spc_legend(ax: plt.Axes, spc_features: list[dict[str, Any]]) -> None:
     if not spc_features:
         return
-    seen: set[str] = set()
-    handles: list[Line2D] = []
-    for f in spc_features:
-        lbl = f["label"]
-        if lbl in seen:
-            continue
-        seen.add(lbl)
-        handles.append(Line2D([0], [0], color=f["color"], lw=f["lw"], ls=f["ls"], label=f"SPC {lbl}"))
+    handles, ncol = _order_spc_legend_handles_row_major(spc_features)
     if handles:
         leg = ax.legend(
-            handles=handles, loc="lower left", fontsize=7.0, framealpha=0.86,
-            facecolor="#ffffff", edgecolor="#94a3b8", ncol=min(3, len(handles)),
-            handlelength=1.6, columnspacing=0.8, borderpad=0.3,
+            handles=handles, loc="lower left", fontsize=6.9, framealpha=0.88,
+            facecolor="#ffffff", edgecolor="#94a3b8", ncol=ncol,
+            handlelength=1.5, columnspacing=0.7, borderpad=0.3,
         )
         leg.set_zorder(20)
 
@@ -2662,7 +2684,7 @@ def render_comparison_frame(
         "ir13":     f"Simulated GOES Band 13 (10.3 µm Clean IR, °C) — ECHO vs {obs_source_label}",
         "ir13_sim": "Simulated GOES Band 13 (10.3 µm Clean IR, °C)",
     }
-    title_left = f"ECHO v5.3.5 · {var_titles[var_key]}"
+    title_left = f"ECHO v5.3.6 · {var_titles[var_key]}"
     title_right = f"{vg.label}  |  {time_str}"
 
     # Compute horizontal panel bounds first so header text aligns cleanly and never collides
@@ -2941,9 +2963,16 @@ def render_comparison_frame(
         _draw_base_map(axes[1], vg, map_layers, spc_features, land_mask_view, bg_color=ir_bg, show_spc=False, dark_bg=True)
         if obs_field is not None and np.any(np.isfinite(obs_field)):
             axes[1].imshow(obs_field, origin="lower", extent=extent, cmap=cmap_main, vmin=vmin, vmax=vmax, interpolation="bilinear", zorder=2)
+            omin = float(np.nanmin(obs_field))
             rmse, bias, n_ok = compute_masked_rmse_bias(echo_field, obs_field)
             if np.isfinite(rmse):
-                _draw_badge(axes[1], f"RMSE: {rmse:.2f} K   Bias: {bias:+.2f} K\n(n={n_ok:,} valid)", loc="upper right")
+                _draw_badge(
+                    axes[1],
+                    f"RMSE: {rmse:.2f}°C   Bias: {bias:+.2f}°C\nGOES Min: {omin:.1f}°C  (n={n_ok:,})",
+                    loc="upper right",
+                )
+            elif np.isfinite(omin):
+                _draw_badge(axes[1], f"GOES Min: {omin:.1f}°C", loc="upper right")
         else:
             _draw_badge(axes[1], f"{obs_source_label} unavailable", loc="upper right")
         axes[1].set_title(f"NOAA {obs_source_label} Band 13 (10.3 µm)", fontsize=10.3, fontweight="bold", color="#0f172a", pad=5)
@@ -2968,13 +2997,13 @@ def render_comparison_frame(
                 axes[2].imshow(diff_f, origin="lower", extent=extent, cmap=d_cmap, vmin=-d_lim, vmax=d_lim, interpolation="bilinear", zorder=2)
                 _, bias, _ = compute_masked_rmse_bias(echo_field, obs_field)
                 if np.isfinite(bias):
-                    _draw_badge(axes[2], f"Mean Δ: {bias:+.2f} K", loc="upper right")
-            axes[2].set_title(f"ECHO − {obs_source_label} (K)", fontsize=10.3, fontweight="bold", color="#0f172a", pad=5)
+                    _draw_badge(axes[2], f"Mean Δ: {bias:+.2f}°C", loc="upper right")
+            axes[2].set_title(f"ECHO − {obs_source_label} (°C)", fontsize=10.3, fontweight="bold", color="#0f172a", pad=5)
             dcax = fig.add_axes([0.68, 0.068, 0.28, 0.024])
             dsm = plt.cm.ScalarMappable(norm=Normalize(vmin=-d_lim, vmax=d_lim), cmap=d_cmap)
             dsm.set_array([])
             dcb = fig.colorbar(dsm, cax=dcax, orientation="horizontal", ticks=[-30, -20, -10, 0, 10, 20, 30])
-            dcb.set_label(f"ECHO − {obs_source_label} (K)", fontsize=8.4, color="#1e293b", labelpad=3)
+            dcb.set_label(f"ECHO − {obs_source_label} (°C)", fontsize=8.4, color="#1e293b", labelpad=3)
             dcb.ax.tick_params(labelsize=7.8, colors="#334155")
 
     elif var_key == "ir13_sim":
@@ -3041,7 +3070,7 @@ def export_echo_mp4s(
     units = "C" if units.strip().upper().startswith("C") else "F"
 
     print("=" * 72, flush=True)
-    print("  ECHO v5.3.5 -> H.264 MP4 Comparison Exporter (RTMA + MRMS + GOES-19 + SPC)", flush=True)
+    print("  ECHO v5.3.6 -> H.264 MP4 Comparison Exporter (RTMA + MRMS + GOES-19 + SPC)", flush=True)
     print("=" * 72, flush=True)
 
     with ForecastDataset(forecast_nc) as ds:
@@ -3405,7 +3434,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Export ECHO forecast comparison MP4s vs NOAA RTMA (T2m, Td2m), MRMS (Refl, Rotation Tracks) & GOES-19 (IR Band 13) + SPC.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    ap.add_argument("--forecast-nc", required=True, help="Path to ECHO forecast NetCDF (e.g. echo_v535_forecast.nc)")
+    ap.add_argument("--forecast-nc", required=True, help="Path to ECHO forecast NetCDF (e.g. echo_v536_forecast.nc)")
     ap.add_argument("--out-dir", required=True, help="Output directory for MP4s & preview PNGs")
     ap.add_argument("--cache-dir", default="./.echo_mp4_cache", help="Persistent cache dir for RTMA, MRMS, GOES-19, SPC, and map vectors")
     ap.add_argument("--init-utc", default=None, help="Forecast init UTC ISO8601 (auto-inferred from NetCDF attrs if omitted)")
