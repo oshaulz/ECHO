@@ -1527,16 +1527,31 @@ def stamp_glsea_ostia_water(
     *,
     glsea_data: dict[str, Any] | None = None,
     ostia_data: dict[str, Any] | None = None,
+    h_topo: np.ndarray | None = None,
+    dx_km: float | None = None,
+    marine_mask: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Stamp GLSEA Great Lakes SST/Ice & OSTIA global SST/Sea-Ice STRICTLY on water (`land_mask < 0.5`).
+    """Stamp GLSEA Great Lakes SST/Ice & OSTIA global ocean SST/Sea-Ice STRICTLY on eligible water.
 
-    Land pixels (`land_mask >= 0.5`) are NEVER modified (bit-for-bit preserved for `t_skin`,
-    `sst`, `t_lake_ml`, `h_ice`, `ice_frac`).
+    - Land pixels (`land_mask >= 0.5`) are NEVER modified (0-ULP bit-for-bit preserved).
+    - Global marine SST (`OSTIA / jplMURSST41`) is strictly restricted to ocean & bridged sea-level
+      tidal estuaries (`marine_water` within <= 15 km of boundary-connected ocean, `max_dist=0.135` deg)
+      so `jplMURSST41`'s ocean-OI-prior inland lake values (`mask==5`) and coastal nearest-neighbor
+      extrapolation NEVER contaminate non-GLSEA continental inland lakes!
+    - High-resolution 1.3 km NOAA GLSEA overrides the 5 Laurentian Great Lakes + Lake St. Clair.
     """
+    from static_geo import build_marine_water_mask
+
     lm = np.asarray(land_mask, dtype=np.float32)
     water = lm < 0.5
     land = ~water
     shape = lm.shape
+    topo_arr = h_topo if h_topo is not None else fields.get("h_topo")
+    marine_water = (
+        (water & np.asarray(marine_mask, dtype=bool))
+        if marine_mask is not None
+        else build_marine_water_mask(lm, topo_arr, lat=dst_lat, lon=dst_lon, dx_km=dx_km, max_coastal_dist_km=15.0)
+    )
 
     sst_cur = np.asarray(
         fields.get("sst", np.full(shape, 278.0, dtype=np.float32)), dtype=np.float32
@@ -1569,8 +1584,10 @@ def stamp_glsea_ostia_water(
     stamped_water = np.zeros(shape, dtype=bool)
     explicit_h_ice = np.zeros(shape, dtype=bool)
 
-    def _apply_water_source(src: dict[str, Any], max_dist: float) -> int:
+    def _apply_water_source(src: dict[str, Any], max_dist: float, eligible_water: np.ndarray) -> int:
         nonlocal sst_cur, ice_cur, h_ice_cur, stamped_water, explicit_h_ice
+        if not np.any(eligible_water):
+            return 0
         s_lat = src["lat"]
         s_lon = src["lon"]
         s_sst = src.get("sst")
@@ -1582,7 +1599,7 @@ def stamp_glsea_ostia_water(
             r_sst, v_sst = regrid_latlon_to_echo(
                 s_lat, s_lon, s_sst, dst_lat, dst_lon, method="linear", max_dist_deg=max_dist
             )
-            use_sst = water & v_sst & np.isfinite(r_sst)
+            use_sst = eligible_water & v_sst & np.isfinite(r_sst)
             if np.any(use_sst):
                 lo_t = np.where(is_lake, np.float32(_T0_MELT), np.float32(271.35))
                 sst_clamped = np.clip(r_sst, lo_t, np.float32(310.0)).astype(np.float32)
@@ -1593,7 +1610,7 @@ def stamp_glsea_ostia_water(
             r_ice, v_ice = regrid_latlon_to_echo(
                 s_lat, s_lon, s_ice, dst_lat, dst_lon, method="linear", max_dist_deg=max_dist
             )
-            use_ice = water & v_ice & np.isfinite(r_ice)
+            use_ice = eligible_water & v_ice & np.isfinite(r_ice)
             if np.any(use_ice):
                 ice_cur = np.where(use_ice, np.clip(r_ice, 0.0, 1.0), ice_cur).astype(np.float32)
                 v_any |= use_ice
@@ -1602,7 +1619,7 @@ def stamp_glsea_ostia_water(
             r_hi, v_hi = regrid_latlon_to_echo(
                 s_lat, s_lon, s_hice, dst_lat, dst_lon, method="linear", max_dist_deg=max_dist
             )
-            use_hi = water & v_hi & np.isfinite(r_hi)
+            use_hi = eligible_water & v_hi & np.isfinite(r_hi)
             if np.any(use_hi):
                 hi_cap = (
                     np.where(is_lake, np.minimum(np.float32(2.5), np.float32(0.5) * np.asarray(lake_depth, dtype=np.float32)), np.float32(4.0))
@@ -1616,15 +1633,15 @@ def stamp_glsea_ostia_water(
         stamped_water |= v_any
         return int(np.sum(v_any))
 
-    # Tier 1: Global OSTIA / MUR SST & sea-ice
+    # Tier 1: Global OSTIA / MUR ocean SST & sea-ice (STRICTLY marine_water & <= ~15 km = 0.135 deg!)
     if ostia_data is not None:
-        n_ostia = _apply_water_source(ostia_data, max_dist=0.35)
+        n_ostia = _apply_water_source(ostia_data, max_dist=0.135, eligible_water=marine_water)
         if n_ostia > 0:
             sources.append(str(ostia_data.get("source", "OSTIA")))
 
     # Tier 2: High-res 1.3 km NOAA GLSEA Great Lakes SST & Ice override
     if glsea_data is not None:
-        n_glsea = _apply_water_source(glsea_data, max_dist=0.08)
+        n_glsea = _apply_water_source(glsea_data, max_dist=0.08, eligible_water=water)
         if n_glsea > 0:
             sources.append(str(glsea_data.get("source", "GLSEA")))
 

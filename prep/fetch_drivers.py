@@ -1251,6 +1251,71 @@ def condition_cold_soil_moisture(
     return q_out
 
 
+def calibrate_driver_isba_to_usda_soil_moisture(
+    q_soil: np.ndarray,
+    land_mask: np.ndarray,
+    *,
+    soil_type: np.ndarray | None = None,
+    soil_avail: np.ndarray | None = None,
+    smap_valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """PHYS-S7b: Translate non-arid ECCC GDPS ISBA volumetric soil moisture onto USDA porosity.
+
+    ECCC GDPS ISBA uses a low effective field capacity (`wilt ~ 0.06, fc ~ 0.22`), which leaves
+    sub-humid/humid USDA silt-loam & clay-loam columns (`theta_fc = 0.35..0.41`) artificially
+    moisture-stressed whenever NASA SMAP L4 is absent. Smoothly maps ISBA relative wetness onto
+    USDA `[theta_wilt, theta_fc]` strictly on sub-humid/humid land (`soil_avail > 0.25`):
+      - 0-ULP bit-identical on arid deserts & semi-arid West TX (`soil_avail <= 0.25`)
+      - 0-ULP bit-identical on water (`land_mask < 0.5`)
+      - 0-ULP bypassed on all cells with valid SMAP L4 retrievals (`smap_valid_mask == True`)
+      - Monotone `max(q_raw, ...)` so rain-wet soils (`q_raw >= q_usda`) are never dried out.
+    """
+    q_arr = np.asarray(q_soil, dtype=np.float32)
+    q_out = q_arr.copy()
+    if soil_avail is None:
+        return q_out
+
+    is_3d = q_arr.ndim == 3
+    q2 = q_out[0] if is_3d else q_out
+    land = np.asarray(land_mask, dtype=np.float32) >= np.float32(0.5)
+    sa = np.asarray(soil_avail, dtype=np.float32)
+    w_sub = np.clip((sa - np.float32(0.25)) / np.float32(0.16), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+    active = land & (w_sub > np.float32(0.0))
+    if smap_valid_mask is not None:
+        active = active & (~np.asarray(smap_valid_mask, dtype=bool))
+    if not np.any(active):
+        return q_out
+
+    theta_wilt = np.full(q2.shape, 0.10, dtype=np.float32)
+    theta_fc = np.full(q2.shape, 0.36, dtype=np.float32)
+    theta_sat = np.full(q2.shape, 0.485, dtype=np.float32)
+    if soil_type is not None:
+        st_int = np.rint(np.asarray(soil_type, dtype=np.float32)).astype(np.int32)
+        for cid, (tw, tfc, tsat) in _USDA_SOIL_HYDRAULICS.items():
+            m = st_int == cid
+            if np.any(m):
+                theta_wilt[m] = np.float32(tw)
+                theta_fc[m] = np.float32(tfc)
+                theta_sat[m] = np.float32(tsat)
+
+    w_blend = (np.float32(0.65) * w_sub).astype(np.float32)
+    one_m_w = (np.float32(1.0) - w_blend).astype(np.float32)
+    span_fc = (theta_fc - theta_wilt).astype(np.float32)
+
+    def _cal_layer(layer: np.ndarray) -> np.ndarray:
+        s_isba = np.clip((layer - np.float32(0.06)) / np.float32(0.16), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+        q_usda = theta_wilt + s_isba * span_fc
+        q_cal = np.minimum(theta_sat, np.maximum(layer, one_m_w * layer + w_blend * q_usda)).astype(np.float32)
+        return np.where(active, q_cal, layer).astype(np.float32)
+
+    if is_3d:
+        for k in range(q_out.shape[0]):
+            q_out[k] = _cal_layer(q_out[k])
+    else:
+        q_out = _cal_layer(q_out)
+    return q_out
+
+
 def regrid_surface_grib_to_echo(
     grib_path: str | Path,
     dst_lat: np.ndarray,
@@ -1506,17 +1571,21 @@ def regrid_surface_grib_to_echo(
                 sst_raw = sst_raw[0]
             if np.any(np.isfinite(sst_raw)) and float(np.nanmedian(sst_raw)) < 150.0:
                 sst_raw = sst_raw + 273.15
-            if use_tskin_as_sst:
+            if raw_land_da is not None:
                 land_raw = np.asarray(raw_land_da.values, dtype=np.float64)
                 while land_raw.ndim > 2:
                     land_raw = land_raw[0]
                 if land_raw.shape == sst_raw.shape:
                     if np.any(np.isfinite(land_raw)) and float(np.nanmax(land_raw)) > 1.5:
                         land_raw = land_raw * 0.01
-                    sst_raw = np.where(np.isfinite(land_raw) & (land_raw < 0.5), sst_raw, np.nan)
-                    has_sst = bool(np.any(np.isfinite(sst_raw)))
-            else:
-                has_sst = True
+                    masked_water = np.where(np.isfinite(land_raw) & (land_raw < 0.5), sst_raw, np.nan)
+                    if np.any(np.isfinite(masked_water)):
+                        sst_raw = masked_water
+                        has_sst = True
+                    elif not use_tskin_as_sst:
+                        has_sst = bool(np.any(np.isfinite(sst_raw)))
+            elif not use_tskin_as_sst:
+                has_sst = bool(np.any(np.isfinite(sst_raw)))
         else:
             sst_raw = np.full(s2_lat.shape, 277.0, dtype=np.float64)
         if raw_ice_da is not None:
@@ -1903,7 +1972,7 @@ def fetch_rtg_ostia_sst_ice(
         s_lat, s_lon, s_sst, ice_in,
         dst_lat, dst_lon, dst_land_mask,
         fallback_sst_k=278.0,
-        max_water_dist_deg=0.35,
+        max_water_dist_deg=0.135,
         fallback_sst_arr=fallback_sst_arr,
         return_valid_mask=True,
     )
@@ -1923,13 +1992,20 @@ def fetch_highres_sst_ice_cascade(
     base_sst: np.ndarray,
     base_ice: np.ndarray,
     *,
+    h_topo: np.ndarray | None = None,
+    dx_km: float | None = None,
     is_continental: bool = False,
     timeout: int = 20,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """Multi-source high-res SST & sea-ice cascade: ECCC RIOPS -> NOAA RTG/OSTIA -> GLSEA 1.3 km -> driver.
 
+    Global marine products (`RIOPS`, `NOAA RTG/OSTIA/jplMURSST41`) are strictly gated to ocean &
+    bridged sea-level tidal estuaries (`build_marine_water_mask`, `<= 15 km`) so `jplMURSST41`'s
+    ocean-OI-prior inland lake values (`mask==5`) never contaminate non-GLSEA continental lakes!
     Returns `(sst_k, ice_frac, provenance)` with exact per-source cell counts and zero land bleed.
     """
+    from static_geo import build_marine_water_mask
+
     water = np.asarray(dst_land_mask, dtype=np.float32) < 0.5
     sst_cur = np.asarray(base_sst, dtype=np.float32).copy()
     ice_cur = np.clip(np.asarray(base_ice, dtype=np.float32).copy(), 0.0, 1.0)
@@ -1943,20 +2019,25 @@ def fetch_highres_sst_ice_cascade(
     if not np.any(water):
         return sst_cur, ice_cur, provenance
 
+    marine_water = build_marine_water_mask(
+        dst_land_mask, h_topo, lat=dst_lat, lon=dst_lon, dx_km=dx_km, max_coastal_dist_km=15.0
+    )
+    marine_land_mask = np.where(marine_water, np.float32(0.0), np.float32(1.0))
     patched_any = np.zeros_like(water, dtype=bool)
 
-    # Tier 1: ECCC RIOPS 1/12-deg ocean SST + sea-ice
+    # Tier 1: ECCC RIOPS 1/12-deg ocean SST + sea-ice (marine water only)
     riops_res = None
-    try:
-        riops_res = fetch_riops_sst_ice(
-            cycle_utc, dst_lat, dst_lon, dst_land_mask, raw_dir,
-            fallback_sst_arr=sst_cur, fallback_ice_arr=ice_cur, timeout=timeout,
-        )
-    except Exception as exc:
-        print(f"[echo-prep] Warning: RIOPS SST/ice skipped ({exc})", flush=True)
+    if np.any(marine_water):
+        try:
+            riops_res = fetch_riops_sst_ice(
+                cycle_utc, dst_lat, dst_lon, marine_land_mask, raw_dir,
+                fallback_sst_arr=sst_cur, fallback_ice_arr=ice_cur, timeout=timeout,
+            )
+        except Exception as exc:
+            print(f"[echo-prep] Warning: RIOPS SST/ice skipped ({exc})", flush=True)
     if riops_res is not None:
         r_sst, r_ice, r_mask = riops_res
-        use_r = water & r_mask
+        use_r = marine_water & r_mask
         n_r = int(np.sum(use_r))
         if n_r > 0:
             sst_cur = np.where(use_r, r_sst, sst_cur).astype(np.float32)
@@ -1965,20 +2046,20 @@ def fetch_highres_sst_ice_cascade(
             provenance["riops_cells"] = n_r
             provenance["sources"].append("RIOPS_1_12deg")
 
-    # Tier 2: NOAA RTG / OSTIA global fallback for remaining unpatched water cells
-    rem_water = water & (~patched_any)
-    if np.any(rem_water):
+    # Tier 2: NOAA RTG / OSTIA / MUR global ocean fallback for remaining unpatched MARINE water cells
+    rem_marine = marine_water & (~patched_any)
+    if np.any(rem_marine):
         rtg_res = None
         try:
             rtg_res = fetch_rtg_ostia_sst_ice(
-                cycle_utc, dst_lat, dst_lon, dst_land_mask, raw_dir,
+                cycle_utc, dst_lat, dst_lon, marine_land_mask, raw_dir,
                 fallback_sst_arr=sst_cur, fallback_ice_arr=ice_cur, timeout=timeout,
             )
         except Exception as exc:
             print(f"[echo-prep] Warning: NOAA RTG/OSTIA SST/ice skipped ({exc})", flush=True)
         if rtg_res is not None:
             o_sst, o_ice, o_mask = rtg_res
-            use_o = rem_water & o_mask
+            use_o = rem_marine & o_mask
             n_o = int(np.sum(use_o))
             if n_o > 0:
                 sst_cur = np.where(use_o, o_sst, sst_cur).astype(np.float32)

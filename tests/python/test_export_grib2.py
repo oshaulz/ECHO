@@ -189,6 +189,7 @@ def build_full_diagnostic_fields(ny: int = 24, nx: int = 32) -> dict[str, np.nda
         "p_sfc_mean": p_sfc,
         "t_skin_mean": t2m + 3.5 * np.sin(math.pi * x),
         "snow_swe_mean": np.where(y > 0.75, 18.5 * (y - 0.75) * 4.0, 0.0),
+        "snow_depth_m_mean": np.where(y > 0.75, 0.085 * (y - 0.75) * 4.0, 0.0),
         "land_mask": np.where((y < 0.15) & (x > 0.65), 0.0, 1.0),
         "sw_down_mean": 680.0 * (1.0 - 0.65 * np.exp(-r2 / 0.09)),
         "lw_down_mean": 325.0 + 75.0 * np.exp(-r2 / 0.09),
@@ -245,7 +246,8 @@ class TestExportGrib2Suite(unittest.TestCase):
         self.assertTrue(np.all(td_supersat <= t2m_k + 1.0e-12))
 
     def test_full_diagnostic_roundtrip_wmo_codes_and_noaa_idx_format(self) -> None:
-        """Test binary WMO GRIB2 round-trip across all 29 HRRR/SEB/GOES-IR13 specs + .idx format."""
+        """Test binary WMO GRIB2 round-trip across all 30 HRRR/SEB/GOES-IR13 specs + .idx format."""
+        self.assertEqual(len(grib.HRRR_UPP_SPECS), 30)
         cyc = datetime(2026, 12, 5, 3, 0, tzinfo=timezone.utc)
         fields = build_full_diagnostic_fields(ny=20, nx=26)
         grid_meta = {
@@ -310,6 +312,8 @@ class TestExportGrib2Suite(unittest.TestCase):
             self.assertEqual(by_key["TMP:2 m above ground"]["fcst_str"], "6 hour fcst")
             self.assertEqual(by_key["BRTMP:top of atmosphere"]["fcst_str"], "6 hour fcst")
             self.assertEqual(by_key["APCP:surface"]["fcst_str"], "0-6 hour acc fcst")
+            self.assertEqual(by_key["ASNOW:surface"]["fcst_str"], "0-6 hour acc fcst")
+            self.assertEqual(by_key["SNOD:surface"]["fcst_str"], "6 hour fcst")
             self.assertEqual(by_key["FRZR:surface"]["fcst_str"], "0-6 hour acc fcst")
             self.assertEqual(by_key["MXUPHL:5000-2000 m above ground"]["fcst_str"], "0-6 hour max fcst")
             self.assertEqual(by_key["HAIL:surface"]["fcst_str"], "0-6 hour max fcst")
@@ -799,6 +803,43 @@ class TestExportGrib2Suite(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 grib.export_fields_to_grib2(fields_0, Path(td) / "bad.grib2", datetime(2026, 12, 5, 3, tzinfo=timezone.utc), 0, stride=0)
+
+    def test_snod_vs_asnow_wmo_semantics_swe_fallback_and_psfc_bolton_priority(self) -> None:
+        """Verify SNOD (0/1/11 PDT 4.0) vs ASNOW (0/1/29 PDT 4.8) + SWE*0.004 fallback + dynamic p_sfc_mean Bolton."""
+        cyc = datetime(2026, 12, 5, 3, 0, tzinfo=timezone.utc)
+        fields = build_full_diagnostic_fields(ny=12, nx=14)
+        # Make p_sfc_mean distinctly lower (780 hPa mountain cyclone) than standard sea-level 1013.25 hPa
+        fields["p_sfc_mean"] = np.full((12, 14), 78000.0, dtype=np.float64)
+        fields.pop("snow_depth_m_mean", None)  # Force SWE * 0.004 fallback for SNOD!
+
+        with tempfile.TemporaryDirectory() as td:
+            gp = Path(td) / "echo.t03z.wrfsfcf06.grib2"
+            res = grib.export_fields_to_grib2(fields, gp, cyc, lead_hr=6)
+            self.assertEqual(res["n_messages"], 30)
+
+            dec_snod = grib.read_grib2_field_by_idx(gp, ":SNOD:surface:")
+            dec_asnow = grib.read_grib2_field_by_idx(gp, ":ASNOW:surface:")
+            dec_dpt = grib.read_grib2_field_by_idx(gp, ":DPT:2 m above ground:")
+            assert isinstance(dec_snod, dict) and isinstance(dec_asnow, dict) and isinstance(dec_dpt, dict)
+
+            # SNOD = instantaneous total snow depth (0/1/11, PDT 4.0 -> "6 hour fcst"), SWE * 0.004 fallback
+            self.assertEqual((dec_snod["discipline"], dec_snod["category"], dec_snod["parameter"]), (0, 1, 11))
+            self.assertEqual(dec_snod["pdt_num"], 0)
+            self.assertEqual(dec_snod["fcst_str"], "6 hour fcst")
+            np.testing.assert_allclose(dec_snod["values"], fields["snow_swe_mean"] * 0.004, atol=1.0e-4)
+
+            # ASNOW = forecast snowfall accumulation (0/1/29, PDT 4.8 -> "0-6 hour acc fcst"), snow_accum_cm * 0.01
+            self.assertEqual((dec_asnow["discipline"], dec_asnow["category"], dec_asnow["parameter"]), (0, 1, 29))
+            self.assertEqual(dec_asnow["pdt_num"], 8)
+            self.assertEqual(dec_asnow["stat_proc"], 1)
+            self.assertEqual(dec_asnow["fcst_str"], "0-6 hour acc fcst")
+            np.testing.assert_allclose(dec_asnow["values"], fields["snow_accum_cm_mean"] * 0.01, atol=1.0e-4)
+
+            # Bolton DPT must use p_sfc_mean = 78000 Pa (not 101325 Pa!)
+            dpt_expected = grib.compute_td2m_bolton_k(fields["q2m_mean"], fields["p_sfc_mean"], t2m_k=fields["t2m_mean"])
+            dpt_wrong_slp = grib.compute_td2m_bolton_k(fields["q2m_mean"], np.full((12, 14), 101325.0), t2m_k=fields["t2m_mean"])
+            np.testing.assert_allclose(dec_dpt["values"], dpt_expected, atol=2.0e-3)
+            self.assertGreater(float(np.max(np.abs(dec_dpt["values"] - dpt_wrong_slp))), 1.5)
 
 
 if __name__ == "__main__":

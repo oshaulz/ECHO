@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """ECHO NOAA HRRR/NOMADS-Compatible GRIB2 + .grib2.idx Exporter & Byte-Range Reader (SFE 2027).
 
-Exports ECHO CF-1.10 NetCDF-4 forecast slices (`echo_v536_forecast.nc` / `echo_forecast.nc`) into:
+Exports ECHO CF-1.10 NetCDF-4 forecast slices (`echo_v537_forecast.nc` / `echo_forecast.nc`) into:
   1. WMO FM 92 GRIB Edition 2 (`echo.t{HH}z.wrfsfcf{FF}.grib2`) with operational NOAA HRRR/UPP
      parameter codes (Discipline, Category, Parameter, Fixed Surfaces, Forecast / Interval PDT):
-     - Full surface, thermodynamic (including on-the-fly Bolton 1980 `DPT` & `RH`), wind/gust,
-       surface energy balance (`DSWRF`, `DLWRF`, `ULWRF`, `SHTFL`, `LHTFL`, `HPBL`), radar/severe
-       (`REFC`, `REFD`, `MXUPHL`, `APCP`, `CAPE`, `CIN`, `PWAT`, `HAIL`, `SNOD`, `FRZR`), and
-       simulated GOES-R ABI Band 13 Clean IR (`BRTMP:top of atmosphere`) diagnostic coverage.
+     - Full 30-variable surface, thermodynamic (including on-the-fly Bolton 1980 `DPT` & `RH` using
+       dynamic `p_sfc_mean` when present), wind/gust, pressure (`PRMSL`, `PRES`), surface energy
+       balance (`DSWRF`, `DLWRF`, `ULWRF`, `SHTFL`, `LHTFL`, `HPBL`), radar/severe (`REFC`, `REFD`,
+       `MXUPHL`, `APCP`, `CAPE`, `CIN`, `PWAT`, `HAIL`, `SNOD`, `ASNOW`, `FRZR`), and simulated
+       GOES-R ABI Band 13 Clean IR (`BRTMP:top of atmosphere`) diagnostic coverage.
      - Pure-Python/NumPy WMO GRIB2 binary encoder & decoder (Sections 0..8, LCC GDT 3.30,
        PDT 4.0 instantaneous & PDT 4.8 accumulation/maximum intervals, DRT 5.0 simple packing,
        Section 6 missing-value bitmap) with zero mandatory C-library dependencies.
@@ -221,8 +222,13 @@ HRRR_UPP_SPECS: tuple[GRIB2VarSpec, ...] = (
         scale_factor=0.001, pdt_num=8, stat_proc=2, units="m",
     ),
     GRIB2VarSpec(
-        ("snow_accum_cm_mean", "snow_accum_mean", "snow_accum_cm"),
-        "SNOD", "surface", 0, 1, 11, 1, 0, scale_factor=0.01, units="m",
+        ("snow_depth_m_mean", "snow_depth_mean", "snow_depth", "snod_mean"),
+        "SNOD", "surface", 0, 1, 11, 1, 0, scale_factor=1.0, units="m",
+    ),
+    GRIB2VarSpec(
+        ("snow_accum_cm_mean", "snow_accum_mean", "snow_accum_cm", "asnow_cm_mean"),
+        "ASNOW", "surface", 0, 1, 29, 1, 0,
+        scale_factor=0.01, pdt_num=8, stat_proc=1, units="m",
     ),
     GRIB2VarSpec(
         ("fzra_accum_mm_mean", "fzra_accum_mean", "fzra_accum_mm"),
@@ -1882,6 +1888,10 @@ def export_fields_to_grib2(
             if q2m is None or t2m is None or q2m.shape != t2m.shape:
                 return None
             return compute_rh2m_bolton_pct(t2m, q2m, _get_psfc(q2m.shape))
+        if spec.short_name == "SNOD" and spec.level_desc == "surface":
+            swe = _get_2d(("snow_swe_mean", "snow_swe", "weasd_mean"))
+            if swe is not None:
+                return np.maximum(0.0, swe) * 0.004
         return None
 
     res = _stream_specs_to_grib2(
@@ -1985,7 +1995,10 @@ def export_netcdf_to_grib2(
                 return psfc_step[0]
 
             def _resolve_spec_streaming(spec: GRIB2VarSpec) -> np.ndarray | None:
-                is_thermo_base = spec.short_name in ("TMP", "SPFH") and spec.level_desc == "2 m above ground"
+                is_thermo_base = (
+                    (spec.short_name in ("TMP", "SPFH") and spec.level_desc == "2 m above ground")
+                    or (spec.short_name == "PRES" and spec.level_desc == "surface")
+                )
                 arr, units = _read_cand_2d(spec.nc_candidates, cache_thermo=is_thermo_base)
                 if arr is not None:
                     if spec.short_name == "SPFH":
@@ -2007,6 +2020,10 @@ def export_netcdf_to_grib2(
                     if q2m is None or t2m is None or q2m.shape != t2m.shape:
                         return None
                     return compute_rh2m_bolton_pct(t2m, q2m, _get_psfc_step(q2m.shape), q_units=q_units)
+                if spec.short_name == "SNOD" and spec.level_desc == "surface":
+                    swe, _ = _read_cand_2d(("snow_swe_mean", "snow_swe", "weasd_mean"), cache_thermo=False)
+                    if swe is not None:
+                        return np.maximum(0.0, swe) * 0.004
                 return None
 
             out_grib = out_root / f"echo.t{hh}z.wrfsfcf{lead_hr:02d}.grib2"

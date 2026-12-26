@@ -804,6 +804,306 @@ def repair_v536_ims_snow_margin(
     }
 
 
+def repair_v537_cached_init(
+    init_nc: Path,
+    *,
+    domain: str = "hrrr_hrdps_2km",
+    smap_valid_mask=None,
+    dataset_cls=None,
+) -> dict[str, int | bool]:
+    """Unified idempotent <1 s in-place v5.3.7 repair for cached Drive `echo_init.nc`.
+
+    Applies all three v5.3.7 initialization repairs in a single fast pass (`v537_init_repaired = 1`):
+      (a) Bridged-marine `inland_non_glsea` warm-lake SST heal: identifies non-GLSEA continental
+          inland lakes (`land_mask < 0.5 & ~build_marine_water_mask & ~glsea_5lakes`) contaminated
+          by `jplMURSST41` ocean-OI-prior / nearest-neighbor coastal extrapolation (`16-22 C` in
+          winter onto alpine/desert lakes such as Tahoe, Mead, Powell, Pyramid, Great Salt Lake,
+          Yellowstone) and heals `sst`, `t_lake_ml`, `t_skin`, `ice_frac`, and `h_ice` uniformly
+          across each contaminated lake while leaving 100% of oceans, bridged tidal estuaries,
+          land cells, and the 5 Laurentian Great Lakes (`GLSEA`) 0-ULP bit-for-bit untouched.
+      (b) `PHYS-S7b`: Non-SMAP sub-humid/humid (`soil_avail > 0.25`) GDPS ISBA (`fc ~ 0.22`) ->
+          USDA (`theta_fc`) porosity translation (`max(q_raw, ...)`), strictly 0-ULP on arid deserts
+          & semi-arid West TX (`soil_avail <= 0.25`), water, and SMAP-stamped cells.
+      (c) `PHYS-S7c`: Clamps fake urban forest canopy (`forest_frac <= (1 - urban_frac)^2` where
+          `urban_frac >= 0.15`), preserving rural `urban_frac < 0.15` 0-ULP untouched.
+    """
+    from collections import deque
+    import numpy as np
+    from fetch_drivers import calibrate_driver_isba_to_usda_soil_moisture
+    from grid import LambertConformalProjection, PRESETS, build_grid_coords
+    from static_geo import build_glsea_great_lakes_mask, build_marine_water_mask, exact_edt_2d
+
+    if dataset_cls is None:
+        try:
+            import netCDF4 as nc4
+            ds_opener = nc4.Dataset
+        except ImportError:
+            import h5py
+
+            class _H5CompatDataset:
+                def __init__(self, p: str, mode: str = "r+") -> None:
+                    object.__setattr__(self, "_h5", h5py.File(p, mode))
+                    object.__setattr__(self, "variables", self._h5)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc_val, exc_tb):
+                    self._h5.close()
+                    return False
+
+                def __getattr__(self, name: str):
+                    h5 = object.__getattribute__(self, "_h5")
+                    if name in h5.attrs:
+                        v = h5.attrs[name]
+                        return v.flat[0] if hasattr(v, "flat") and getattr(v, "size", 0) == 1 else v
+                    raise AttributeError(name)
+
+                def __setattr__(self, name: str, value) -> None:
+                    if name.startswith("_") or name == "variables":
+                        object.__setattr__(self, name, value)
+                    else:
+                        object.__getattribute__(self, "_h5").attrs[name] = value
+
+            ds_opener = _H5CompatDataset
+    else:
+        ds_opener = dataset_cls
+
+    with ds_opener(str(init_nc), "r+") as ds:
+        if int(getattr(ds, "v537_init_repaired", 0)) == 1:
+            return {
+                "already_repaired": True,
+                "inland_lake_repaired_cells": 0,
+                "qsoil_calibrated_cells": 0,
+                "urban_forest_clamped_cells": 0,
+            }
+
+        if "land_mask" not in ds.variables:
+            ds.v537_init_repaired = np.int32(1)
+            ds.v537_inland_lake_sst = np.int32(1)
+            return {
+                "already_repaired": True,
+                "inland_lake_repaired_cells": 0,
+                "qsoil_calibrated_cells": 0,
+                "urban_forest_clamped_cells": 0,
+            }
+
+        lm = np.asarray(ds.variables["land_mask"][:], dtype=np.float32)
+        ny, nx = lm.shape
+        water = lm < np.float32(0.5)
+        land = ~water
+
+        # Resolve 2D (lat, lon) and grid spacing dx_km
+        dx_m = float(getattr(ds, "dx", PRESETS.get(domain, PRESETS["hrrr_hrdps_2km"]).dx))
+        dy_m = float(getattr(ds, "dy", dx_m))
+        dx_km = max(0.25, 0.5 * (dx_m + dy_m) * 1.0e-3)
+        if "lat" in ds.variables and "lon" in ds.variables:
+            dst_lat = np.asarray(ds.variables["lat"][:], dtype=np.float32)
+            dst_lon = np.asarray(ds.variables["lon"][:], dtype=np.float32)
+        elif hasattr(ds, "ref_lat") and hasattr(ds, "ref_lon"):
+            proj = LambertConformalProjection(
+                float(getattr(ds, "ref_lat", 35.5)),
+                float(getattr(ds, "ref_lon", -95.0)),
+                float(getattr(ds, "truelat1", 30.0)),
+                float(getattr(ds, "truelat2", 42.0)),
+            )
+            x_1d = (np.arange(nx, dtype=np.float64) + 0.5) * dx_m - 0.5 * nx * dx_m
+            y_1d = (np.arange(ny, dtype=np.float64) + 0.5) * dy_m - 0.5 * ny * dy_m
+            xm, ym = np.meshgrid(x_1d, y_1d)
+            la2, lo2 = proj.xy_to_latlon(xm, ym)
+            dst_lat, dst_lon = la2.astype(np.float32), lo2.astype(np.float32)
+        elif domain in PRESETS and (PRESETS[domain].ny, PRESETS[domain].nx) == (ny, nx):
+            coords = build_grid_coords(PRESETS[domain])
+            dst_lat = np.asarray(coords["lat"], dtype=np.float32)
+            dst_lon = np.asarray(coords["lon"], dtype=np.float32)
+        else:
+            la1 = np.linspace(25.0, 50.0, ny, dtype=np.float32)
+            lo1 = np.linspace(-125.0, -70.0, nx, dtype=np.float32)
+            dst_lon, dst_lat = np.meshgrid(lo1, la1)
+
+        h_topo = np.asarray(ds.variables["h_topo"][:], dtype=np.float32) if "h_topo" in ds.variables else None
+
+        # --------------------------------------------------------------------
+        # (a) Bridged-marine `inland_non_glsea` warm-lake SST heal (#109)
+        # --------------------------------------------------------------------
+        n_lake_rep = 0
+        if "sst" in ds.variables and np.any(water) and np.any(land):
+            marine = build_marine_water_mask(
+                lm, h_topo, lat=dst_lat, lon=dst_lon, dx_km=dx_km, max_coastal_dist_km=15.0
+            )
+            glsea_5lakes = build_glsea_great_lakes_mask(
+                dst_lat, dst_lon, lm, h_topo, marine_mask=marine
+            )
+            inland_non_glsea = water & (~marine) & (~glsea_5lakes)
+            if np.any(inland_non_glsea):
+                sst_old = np.asarray(ds.variables["sst"][:], dtype=np.float32)
+                t2m_arr = (
+                    np.asarray(ds.variables["t2m"][:], dtype=np.float32)
+                    if "t2m" in ds.variables
+                    else (
+                        np.asarray(ds.variables["t_skin"][:], dtype=np.float32)
+                        if "t_skin" in ds.variables
+                        else np.full((ny, nx), 278.0, dtype=np.float32)
+                    )
+                )
+                t_soil_arr = np.asarray(ds.variables["t_soil"][:], dtype=np.float32) if "t_soil" in ds.variables else None
+                if t_soil_arr is not None and t_soil_arr.ndim == 3 and t_soil_arr.shape[0] >= 1:
+                    t_soil_deep = t_soil_arr[-1]
+                elif t_soil_arr is not None and t_soil_arr.ndim == 2:
+                    t_soil_deep = t_soil_arr
+                else:
+                    t_soil_deep = None
+
+                edt_res = exact_edt_2d(land, return_indices=True)
+                assert isinstance(edt_res, tuple)
+                _, lj, li = edt_res
+                t_air_near = t2m_arr[lj, li]
+                t_land_ref = (
+                    (np.float32(0.65) * t_soil_deep[lj, li] + np.float32(0.35) * t_air_near).astype(np.float32)
+                    if t_soil_deep is not None
+                    else t_air_near.astype(np.float32)
+                )
+
+                h_lake = (
+                    np.asarray(ds.variables["lake_depth"][:], dtype=np.float32)
+                    if "lake_depth" in ds.variables
+                    else np.where(inland_non_glsea, np.float32(15.0), np.float32(0.0)).astype(np.float32)
+                )
+                f_deep = np.clip((h_lake - np.float32(8.0)) / np.float32(35.0), np.float32(0.0), np.float32(1.0))
+                t_turnover = np.where(
+                    t_land_ref >= np.float32(272.15),
+                    np.float32(273.15) + np.float32(5.5) * f_deep,
+                    np.where(
+                        t_land_ref >= np.float32(269.15),
+                        np.float32(273.15) + np.float32(5.5) * f_deep * ((t_land_ref - np.float32(269.15)) / np.float32(3.0)),
+                        np.float32(273.15),
+                    ),
+                ).astype(np.float32)
+                t_lake_eq = np.clip(np.maximum(t_land_ref, t_turnover), 273.15, 303.15).astype(np.float32)
+
+                seed_anom = inland_non_glsea & (sst_old > np.maximum(np.float32(277.15), t_lake_eq + np.float32(3.5)))
+                if np.any(seed_anom):
+                    # Propagate across 8-connected anomalous inland lake basins to heal 15 K MUR 0.05-deg stride cliffs!
+                    in_anom_basin = seed_anom.copy()
+                    try:
+                        from scipy.ndimage import label as _sp_label  # type: ignore
+                        lbls, n_c = _sp_label(inland_non_glsea, structure=np.ones((3, 3), dtype=np.int32))
+                        if n_c > 0:
+                            hit_ids = np.unique(lbls[seed_anom])
+                            hit_lut = np.zeros(int(n_c) + 1, dtype=bool)
+                            hit_lut[hit_ids] = True
+                            hit_lut[0] = False
+                            in_anom_basin = hit_lut[lbls]
+                    except Exception:
+                        inl_l = inland_non_glsea.tolist()
+                        vis_l = in_anom_basin.tolist()
+                        q: deque[tuple[int, int]] = deque(zip(*np.where(seed_anom)))
+                        while q:
+                            cj, ci = q.popleft()
+                            for nj in range(max(0, cj - 1), min(ny, cj + 2)):
+                                for ni in range(max(0, ci - 1), min(nx, ci + 2)):
+                                    if inl_l[nj][ni] and not vis_l[nj][ni]:
+                                        vis_l[nj][ni] = True
+                                        q.append((nj, ni))
+                        in_anom_basin = np.asarray(vis_l, dtype=bool)
+
+                    fix_lake = in_anom_basin & (sst_old > t_lake_eq + np.float32(0.25))
+                    if np.any(fix_lake):
+                        n_lake_rep = int(np.sum(fix_lake))
+                        sst_new = np.where(fix_lake, t_lake_eq, sst_old).astype(np.float32)
+                        ds.variables["sst"][:] = sst_new
+
+                        ice_old = (
+                            np.asarray(ds.variables["ice_frac"][:], dtype=np.float32)
+                            if "ice_frac" in ds.variables
+                            else np.zeros((ny, nx), dtype=np.float32)
+                        )
+                        ice_diag = np.where(
+                            t_land_ref < np.float32(270.15),
+                            np.clip((np.float32(270.65) - t_land_ref) / np.float32(6.0), 0.0, 0.85),
+                            ice_old,
+                        ).astype(np.float32)
+                        ice_new = np.where(fix_lake, np.maximum(ice_old, ice_diag), ice_old).astype(np.float32)
+                        if "ice_frac" in ds.variables and np.any(ice_new != ice_old):
+                            ds.variables["ice_frac"][:] = ice_new
+
+                        if "h_ice" in ds.variables:
+                            hi_old = np.asarray(ds.variables["h_ice"][:], dtype=np.float32)
+                            hi_diag = np.where(
+                                ice_new > np.float32(0.02),
+                                np.float32(0.08) * ice_new + np.float32(0.25) * (ice_new ** 2),
+                                np.float32(0.0),
+                            ).astype(np.float32)
+                            hi_new = np.where(fix_lake, np.maximum(hi_old, hi_diag), hi_old).astype(np.float32)
+                            if np.any(hi_new != hi_old):
+                                ds.variables["h_ice"][:] = hi_new
+
+                        if "t_lake_ml" in ds.variables:
+                            tml_old = np.asarray(ds.variables["t_lake_ml"][:], dtype=np.float32)
+                            tml_new = np.where(fix_lake, np.maximum(np.float32(273.15), sst_new), tml_old).astype(np.float32)
+                            ds.variables["t_lake_ml"][:] = tml_new
+
+                        if "t_skin" in ds.variables:
+                            tsk_old = np.asarray(ds.variables["t_skin"][:], dtype=np.float32)
+                            t_ice_sfc = np.minimum(np.float32(273.15), t2m_arr).astype(np.float32)
+                            tsk_wat = ((np.float32(1.0) - ice_new) * sst_new + ice_new * t_ice_sfc).astype(np.float32)
+                            ds.variables["t_skin"][:] = np.where(fix_lake, tsk_wat, tsk_old).astype(np.float32)
+
+        # --------------------------------------------------------------------
+        # (b) PHYS-S7b: Non-SMAP sub-humid/humid ISBA -> USDA q_soil (#113)
+        # --------------------------------------------------------------------
+        n_qsoil_cal = 0
+        has_smap_attr = int(getattr(ds, "v537_smap_stamped", 0)) == 1
+        if "q_soil" in ds.variables and "soil_avail" in ds.variables and not has_smap_attr:
+            q_old = np.asarray(ds.variables["q_soil"][:], dtype=np.float32)
+            sa_arr = np.asarray(ds.variables["soil_avail"][:], dtype=np.float32)
+            st_arr = np.asarray(ds.variables["soil_type"][:], dtype=np.float32) if "soil_type" in ds.variables else None
+            q_new = calibrate_driver_isba_to_usda_soil_moisture(
+                q_old,
+                lm,
+                soil_type=st_arr,
+                soil_avail=sa_arr,
+                smap_valid_mask=smap_valid_mask,
+            )
+            diff_q = (
+                np.any(np.abs(q_new - q_old) > np.float32(1.0e-7), axis=0)
+                if q_new.ndim == 3
+                else (np.abs(q_new - q_old) > np.float32(1.0e-7))
+            )
+            if np.any(diff_q):
+                n_qsoil_cal = int(np.sum(diff_q))
+                ds.variables["q_soil"][:] = q_new
+
+        # --------------------------------------------------------------------
+        # (c) PHYS-S7c: Urban fake-forest clamp on urban_frac >= 0.15 (#113)
+        # --------------------------------------------------------------------
+        n_urb_clamp = 0
+        if "urban_frac" in ds.variables and "forest_frac" in ds.variables:
+            uf = np.clip(np.asarray(ds.variables["urban_frac"][:], dtype=np.float32), 0.0, 1.0)
+            ff = np.asarray(ds.variables["forest_frac"][:], dtype=np.float32)
+            urb_gate = land & (uf >= np.float32(0.15))
+            if np.any(urb_gate):
+                cap_sq = ((np.float32(1.0) - uf) ** 2).astype(np.float32)
+                ff_new = np.where(urb_gate, np.minimum(ff, cap_sq), ff).astype(np.float32)
+                clamped = ff_new < (ff - np.float32(1.0e-7))
+                if np.any(clamped):
+                    n_urb_clamp = int(np.sum(clamped))
+                    ds.variables["forest_frac"][:] = ff_new
+
+        ds.v537_inland_lake_sst = np.int32(1)
+        ds.v537_init_repaired = np.int32(1)
+
+    return {
+        "already_repaired": False,
+        "inland_lake_repaired_cells": n_lake_rep,
+        "qsoil_calibrated_cells": n_qsoil_cal,
+        "urban_forest_clamped_cells": n_urb_clamp,
+    }
+
+
+repair_v537_inland_lake_sst = repair_v537_cached_init
+
+
 def inspect_lbc_coverage(lbc_nc: Path, *, dataset_cls=None) -> tuple[int, float]:
     """Return (n_times, max_span_hours) for an existing echo_lbc.nc file."""
     import numpy as np
@@ -880,6 +1180,8 @@ def ensure_v53_init_upgraded(
         has_v535_binary = int(_v535_raw.flat[0] if hasattr(_v535_raw, "flat") else _v535_raw) == 1
         _v536_raw = f.attrs.get("v536_snow_init", 0)
         has_v536_snow = int(_v536_raw.flat[0] if hasattr(_v536_raw, "flat") else _v536_raw) == 1
+        _v537_raw = f.attrs.get("v537_init_repaired", 0)
+        has_v537_init = int(_v537_raw.flat[0] if hasattr(_v537_raw, "flat") else _v537_raw) == 1
 
     # 1) Stamp v5 static geo (gvf, forest_frac, urban_frac, lake_depth, soil_type) if missing
     needed_v5 = {"gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type"}
@@ -959,7 +1261,18 @@ def ensure_v53_init_upgraded(
                 summary = apply_highres_surface_analysis(
                     fields, lat, lon, cycle_utc, raw_dir=sfc_cache, allow_remote=True
                 )
-                fields.pop("_smap_valid_mask", None)
+                smap_mask_up = fields.pop("_smap_valid_mask", None)
+                if int(summary.get("soil", {}).get("smap_cells", 0)) > 0:
+                    ds.v537_smap_stamped = np.int32(1)
+                if "q_soil" in fields and "soil_avail" in ds.variables:
+                    from fetch_drivers import calibrate_driver_isba_to_usda_soil_moisture
+                    fields["q_soil"] = calibrate_driver_isba_to_usda_soil_moisture(
+                        fields["q_soil"],
+                        land,
+                        soil_type=fields.get("soil_type"),
+                        soil_avail=np.asarray(ds.variables["soil_avail"][:], dtype=np.float32),
+                        smap_valid_mask=smap_mask_up,
+                    )
                 for vname in ("snow_swe", "t_skin", "t_soil", "sst", "ice_frac", "q_soil"):
                     if vname in fields and vname in ds.variables:
                         ds.variables[vname][:] = np.asarray(fields[vname], dtype=np.float32)
@@ -993,6 +1306,22 @@ def ensure_v53_init_upgraded(
                 )
         except Exception as exc:
             print(f"[v53-prep] Note: v5.3.6 IMS snow-margin check skipped ({exc})", flush=True)
+
+    # 4) Unified v5.3.7 cached-init repair (inland-lake warm-SST heal + PHYS-S7b ISBA->USDA q_soil + PHYS-S7c urban forest clamp)
+    if not has_v537_init:
+        try:
+            t_v7 = time.time()
+            rep_v7 = repair_v537_cached_init(init_nc, domain=domain)
+            if not rep_v7["already_repaired"]:
+                print(
+                    f"[v53-prep] v5.3.7 cached-init repair on {init_nc.name} in {time.time() - t_v7:.2f}s: "
+                    f"inland_lake_sst={rep_v7['inland_lake_repaired_cells']:,}, "
+                    f"qsoil_isba_usda={rep_v7['qsoil_calibrated_cells']:,}, "
+                    f"urban_forest_clamp={rep_v7['urban_forest_clamped_cells']:,} cells (v537_init_repaired=1)",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[v53-prep] Note: v5.3.7 cached-init repair skipped ({exc})", flush=True)
 
 
 def run_base_prep(

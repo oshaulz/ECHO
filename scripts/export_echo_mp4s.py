@@ -94,7 +94,7 @@ except Exception:
 #   /Users/oshaulz/mesonet/core/crates/mesonet-core/src/catalog/profiles.rs
 # =============================================================================
 
-_USER_AGENT = "ECHO-v536-VizMP4/1.0 (+https://github.com/oshaulz/ECHO)"
+_USER_AGENT = "ECHO-v537-VizMP4/1.0 (+https://github.com/oshaulz/ECHO)"
 _R_EARTH_ECHO = 6371229.0
 _R_EARTH_RTMA = 6371200.0
 
@@ -2684,7 +2684,7 @@ def render_comparison_frame(
         "ir13":     f"Simulated GOES Band 13 (10.3 µm Clean IR, °C) — ECHO vs {obs_source_label}",
         "ir13_sim": "Simulated GOES Band 13 (10.3 µm Clean IR, °C)",
     }
-    title_left = f"ECHO v5.3.6 · {var_titles[var_key]}"
+    title_left = f"ECHO v5.3.7 · {var_titles[var_key]}"
     title_right = f"{vg.label}  |  {time_str}"
 
     # Compute horizontal panel bounds first so header text aligns cleanly and never collides
@@ -3070,7 +3070,7 @@ def export_echo_mp4s(
     units = "C" if units.strip().upper().startswith("C") else "F"
 
     print("=" * 72, flush=True)
-    print("  ECHO v5.3.6 -> H.264 MP4 Comparison Exporter (RTMA + MRMS + GOES-19 + SPC)", flush=True)
+    print("  ECHO v5.3.7 -> H.264 MP4 Comparison Exporter (RTMA + MRMS + GOES-19 + SPC)", flush=True)
     print("=" * 72, flush=True)
 
     with ForecastDataset(forecast_nc) as ds:
@@ -3434,7 +3434,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Export ECHO forecast comparison MP4s vs NOAA RTMA (T2m, Td2m), MRMS (Refl, Rotation Tracks) & GOES-19 (IR Band 13) + SPC.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    ap.add_argument("--forecast-nc", required=True, help="Path to ECHO forecast NetCDF (e.g. echo_v536_forecast.nc)")
+    ap.add_argument("--forecast-nc", required=True, help="Path to ECHO forecast NetCDF (e.g. echo_v537_forecast.nc)")
     ap.add_argument("--out-dir", required=True, help="Output directory for MP4s & preview PNGs")
     ap.add_argument("--cache-dir", default="./.echo_mp4_cache", help="Persistent cache dir for RTMA, MRMS, GOES-19, SPC, and map vectors")
     ap.add_argument("--init-utc", default=None, help="Forecast init UTC ISO8601 (auto-inferred from NetCDF attrs if omitted)")

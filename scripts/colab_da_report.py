@@ -389,7 +389,7 @@ def plot_da_dashboard(
     f000: dict | None,
     out_png: Path,
     *,
-    version_label: str = "v5.3.6",
+    version_label: str = "v5.3.7",
 ) -> None:
     import matplotlib
     matplotlib.use("Agg")
@@ -563,22 +563,22 @@ def _infer_version_label(run_dir: Path, explicit: str = "") -> str:
     m = re.match(r"v(\d)(\d)(\d+)_", run_dir.name)
     if m:
         return f"v{m.group(1)}.{m.group(2)}.{m.group(3)}"
-    return "v5.3.6"
+    return "v5.3.7"
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="ECHO v5.3.x Boost DA & 03Z Analysis Report")
     ap.add_argument("--run-dir", required=True, help="Run directory containing echo_v53*_run.log, varbc_final.json, obs/, etc.")
-    ap.add_argument("--out-png", default="", help="Optional output PNG path (default: <run-dir>/v536_da_boost_dashboard.png)")
-    ap.add_argument("--drive-dir", default="/content/drive/MyDrive/ECHO/runs_v536", help="Optional Drive dir to copy PNG to if mounted")
-    ap.add_argument("--version-label", default="", help="Optional ECHO version label override (auto-inferred from run-dir, default v5.3.6)")
+    ap.add_argument("--out-png", default="", help="Optional output PNG path (default: <run-dir>/v537_da_boost_dashboard.png)")
+    ap.add_argument("--drive-dir", default="/content/drive/MyDrive/ECHO/runs_v537", help="Optional Drive dir to copy PNG to if mounted")
+    ap.add_argument("--version-label", default="", help="Optional ECHO version label override (auto-inferred from run-dir, default v5.3.7)")
     args = ap.parse_args()
 
     run_dir = Path(args.run_dir).resolve()
     ver_lbl = _infer_version_label(run_dir, args.version_label)
-    log_path = _find_first(run_dir, ["echo_v536_run.log", "echo_v535_run.log", "echo_v534_run.log", "echo_v533_run.log", "echo_v532_run.log", "echo_v53*_run.log", "*run*.log"])
+    log_path = _find_first(run_dir, ["echo_v537_run.log", "echo_v536_run.log", "echo_v535_run.log", "echo_v534_run.log", "echo_v533_run.log", "echo_v532_run.log", "echo_v53*_run.log", "*run*.log"])
     varbc_path = run_dir / "varbc_final.json"
-    nc_path = _find_first(run_dir, ["echo_v536_forecast.nc", "echo_v535_forecast.nc", "echo_v534_forecast.nc", "echo_v533_forecast.nc", "echo_v532_forecast.nc", "echo_v53*_forecast.nc"])
+    nc_path = _find_first(run_dir, ["echo_v537_forecast.nc", "echo_v536_forecast.nc", "echo_v535_forecast.nc", "echo_v534_forecast.nc", "echo_v533_forecast.nc", "echo_v532_forecast.nc", "echo_v53*_forecast.nc"])
     obs_csv = _find_first(run_dir / "obs", ["obs_hr_0300z.csv", "obs_hr_*.csv"]) if (run_dir / "obs").is_dir() else None
 
     legs = parse_run_log(log_path) if log_path else []
