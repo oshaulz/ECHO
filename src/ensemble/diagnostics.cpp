@@ -11,6 +11,16 @@ namespace {
 
 constexpr int MAX_NZ_DIAG = 128;
 
+// Smooth C^1 moist-condensate gate for 2-5 km & 0-3 km Updraft Helicity (MXUPHL):
+// Zeroes dry terrain / warm-lake rotors (q_cond_col_max <= 1e-5 kg/kg -> 0) while preserving
+// 100% of moist convective updrafts (LP & classic supercells, q_cond_col_max >= 4e-5 kg/kg -> 1).
+ECHO_INLINE Real moist_uh_gate_smoothstep(Real q_cond_col_max) {
+    const Real t = Kokkos::max(Real(0.0),
+                               Kokkos::min(Real(1.0),
+                                           (q_cond_col_max - Real(1.0e-5)) / Real(3.0e-5)));
+    return t * t * (Real(3.0) - Real(2.0) * t);
+}
+
 // Shared P3 rime density, prognostic hail sizing (2M or W3.3A 3M) & McCaul (2009) lightning flux accumulator
 ECHO_INLINE void accum_p3_ice_hazards(Real qi_k, Real qir_k, Real bir_k, Real ni_k,
                                       Real rho_k, Real dzk, Real zk, Real T_k, Real wk,
@@ -219,6 +229,7 @@ void compute_convective_diagnostics_impl(const Grid& grid, const ReferenceState&
             Real best_1km_dist = Real(1.0e9);
             Real uh25_sum = Real(0.0);
             Real uh03_sum = Real(0.0);
+            Real q_cond_col_max = Real(0.0);
             Real pwat_sum = Real(0.0);
             Real t_max_col = Real(220.0);
             Real rho_eff_weighted = Real(0.0);
@@ -311,6 +322,8 @@ void compute_convective_diagnostics_impl(const Grid& grid, const ReferenceState&
                     ni2_k  = Kokkos::max(Real(0.0), static_cast<Real>(ni2(e, k, j, i)));
                     if (has_3mom_cat2) zi2_k = Kokkos::max(Real(0.0), static_cast<Real>(zi2(e, k, j, i)));
                 }
+                const Real q_cond_k = qc_k + qr_k + qi_k + qi2_k;
+                if (q_cond_k > q_cond_col_max) q_cond_col_max = q_cond_k;
 
                 if (zk < Real(2000.0) && (qr_k + qi_k + qi2_k > Real(1.0e-6))) has_low_precip = true;
 
@@ -486,10 +499,11 @@ void compute_convective_diagnostics_impl(const Grid& grid, const ReferenceState&
                 }
             }
 
+            const Real w_moist_uh = moist_uh_gate_smoothstep(q_cond_col_max);
             dbz_out(e, j, i)   = max_dbz;
             dbz1k_out(e, j, i) = dbz_1km_val;
-            uh25_out(e, j, i)  = uh25_sum;
-            uh03_out(e, j, i)  = uh03_sum;
+            uh25_out(e, j, i)  = w_moist_uh * uh25_sum;
+            uh03_out(e, j, i)  = w_moist_uh * uh03_sum;
             cape_out(e, j, i)  = sb_cape;
             cin_out(e, j, i)   = sb_cin;
             mlc_out(e, j, i)   = ml_cape;
@@ -689,6 +703,7 @@ void compute_swath_only_diagnostics(const Grid& grid, const ReferenceState& ref,
             Real best_1km_dist = Real(1.0e9);
             Real uh25_sum = Real(0.0);
             Real uh03_sum = Real(0.0);
+            Real q_cond_col_max = Real(0.0);
             Real t_max_col = Real(220.0);
             Real rho_eff_weighted = Real(0.0);
             Real qi_weight_sum = Real(0.0);
@@ -744,6 +759,8 @@ void compute_swath_only_diagnostics(const Grid& grid, const ReferenceState& ref,
                     ni2_k  = Kokkos::max(Real(0.0), static_cast<Real>(ni2(e, k, j, i)));
                     if (has_3mom_cat2) zi2_k = Kokkos::max(Real(0.0), static_cast<Real>(zi2(e, k, j, i)));
                 }
+                const Real q_cond_k = qc_k + qr_k + qi_k + qi2_k;
+                if (q_cond_k > q_cond_col_max) q_cond_col_max = q_cond_k;
 
                 if (zk < Real(2000.0) && (qr_k + qi_k + qi2_k > Real(1.0e-6))) has_low_precip = true;
 
@@ -865,10 +882,11 @@ void compute_swath_only_diagnostics(const Grid& grid, const ReferenceState& ref,
                 }
             }
 
+            const Real w_moist_uh = moist_uh_gate_smoothstep(q_cond_col_max);
             dbz_out(e, j, i)   = max_dbz;
             dbz1k_out(e, j, i) = dbz_1km_val;
-            uh25_out(e, j, i)  = uh25_sum;
-            uh03_out(e, j, i)  = uh03_sum;
+            uh25_out(e, j, i)  = w_moist_uh * uh25_sum;
+            uh03_out(e, j, i)  = w_moist_uh * uh03_sum;
             gust_out(e, j, i)  = gust_val;
             hail_out(e, j, i)  = d_sfc_mm;
             hke_out(e, j, i)   = hke_val;

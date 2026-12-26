@@ -2609,6 +2609,234 @@ void test_v536_stage1_bowen_and_solar_snow_patch_melt() {
     }
 }
 
+// ============================================================================
+// (m) v5.3.7 Regression Suite: PHYS-S7a Sub-Humid Stage-I / Single-Counted Root-Zone
+//     Bowen Release (0-ULP Guards) & PHYS-S7c Dry Impervious Urban Airport Parity
+// ============================================================================
+void test_v537_subhumid_stage1_bowen_and_urban_dry_pavement() {
+    std::cout << "\n[Test M] v5.3.7 Fixes: PHYS-S7a Sub-Humid Stage-I Bowen Release (0-ULP Guards) & PHYS-S7c Dry Urban Parity\n";
+
+    // Exact v5.3.6 reference formulas to assert 0-ULP bit-identity across all 5 guard regimes
+    auto ref_v536_land_beta = [](echo::Real soil_avail, echo::Real qs0, bool has_qs0,
+                                 echo::Real sw_dn_stom, bool apply_sw_gate, echo::Real f_snow,
+                                 echo::Real gvf_val, echo::Real theta_wilt, echo::Real theta_fc) -> echo::Real {
+        using echo::Real;
+        Real beta_day = soil_avail;
+        if (has_qs0 && qs0 > Real(0.0)) {
+            const Real q_fac = Kokkos::max(Real(0.70), Kokkos::min(Real(1.25),
+                                           Real(0.65) + Real(1.6) * (qs0 - Real(0.05))));
+            beta_day = Kokkos::max(Real(0.02), Kokkos::min(Real(1.0), beta_day * q_fac));
+        }
+        Real beta_veg = beta_day;
+        if (apply_sw_gate) {
+            const Real f_sw       = Kokkos::min(Real(1.0), (sw_dn_stom / (sw_dn_stom + Real(80.0))) * Real(1.4));
+            const Real beta_night = Kokkos::min(beta_day, Real(0.04));
+            beta_veg = beta_night + f_sw * (beta_day - beta_night);
+        }
+        Real beta_land = beta_veg;
+        if (gvf_val >= Real(0.0)) {
+            const Real g = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), gvf_val));
+            const Real bare_wet = (has_qs0 && qs0 > Real(0.0))
+                                      ? Kokkos::max(Real(0.02),
+                                                    Kokkos::min(Real(1.0),
+                                                                (qs0 - theta_wilt) / Kokkos::max(Real(0.05), theta_fc - theta_wilt)))
+                                      : Real(0.5);
+            const Real f_sun = (sw_dn_stom > Real(5.0)) ? Kokkos::min(Real(1.0), sw_dn_stom / Real(80.0)) : Real(0.0);
+            const Real w_na  = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (soil_avail - Real(0.12)) / Real(0.08)));
+            const Real bare_wet_moist = Kokkos::max(Real(0.0), (bare_wet - Real(0.70)) / Real(0.30));
+            const Real bare_wet_hi    = Kokkos::max(Real(0.0), (bare_wet - Real(0.80)) / Real(0.20));
+            const Real beta_bare_base = Kokkos::min(beta_day, bare_wet);
+            const Real f_non_baked = (sw_dn_stom > Real(5.0))
+                                         ? Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(680.0) - sw_dn_stom) / Real(230.0)))
+                                         : Real(0.0);
+            const Real beta_lin  = Kokkos::min(Real(1.0), Real(0.76) * bare_wet + Real(0.19) * bare_wet_hi);
+            const Real beta_hyd  = Kokkos::min(Real(1.0), beta_lin + f_non_baked * Real(0.20) * bare_wet_moist);
+            const Real beta_bare_wet = Kokkos::max(beta_bare_base, w_na * beta_hyd);
+            const Real beta_bare_sun = beta_bare_base + f_sun * (beta_bare_wet - beta_bare_base);
+            const Real f_morn_dew =
+                (sw_dn_stom > Real(5.0) && bare_wet > Real(0.15))
+                    ? (Kokkos::min(Real(1.0), sw_dn_stom / Real(120.0)) *
+                       Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(650.0) - sw_dn_stom) / Real(350.0))))
+                    : Real(0.0);
+            const Real dew_amp = Real(0.06) + Real(0.05) * f_non_baked * bare_wet_moist;
+            const Real beta_bare = Kokkos::min(
+                Real(1.0),
+                beta_bare_sun +
+                    w_na * f_morn_dew * dew_amp * Kokkos::max(Real(0.0), bare_wet - Real(0.15)) / Real(0.85));
+            beta_land = (Real(1.0) - g) * beta_bare + g * beta_veg;
+        }
+        return (Real(1.0) - f_snow) * beta_land + f_snow * Real(1.0);
+    };
+
+    auto ref_v536_canopy_beta = [&](echo::Real soil_avail, echo::Real qs0, bool has_qs0,
+                                    echo::Real sw_dn_stom, bool apply_sw_gate,
+                                    echo::Real t_veg_k, echo::Real theta_wilt, echo::Real theta_fc) -> echo::Real {
+        using echo::Real;
+        Real sa_eff = soil_avail;
+        const Real f_sm_stom = echo::surface::canopy_stomatal_moisture_factor(qs0, has_qs0, theta_wilt, theta_fc);
+        if (apply_sw_gate && sw_dn_stom > Real(5.0) && has_qs0 && qs0 > Real(0.0) && soil_avail > Real(0.12)) {
+            const Real f_sun_sa  = Kokkos::min(Real(1.0), (sw_dn_stom - Real(5.0)) / Real(75.0));
+            const Real w_na_sa   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (soil_avail - Real(0.12)) / Real(0.08)));
+            const Real w_soil    = Kokkos::max(
+                Real(0.02),
+                Kokkos::min(Real(1.0), (qs0 - theta_wilt) / Kokkos::max(Real(0.05), theta_fc - theta_wilt)));
+            const Real f_mod_rad = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(750.0) - sw_dn_stom) / Real(250.0)));
+            const Real f_t_hyd   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (t_veg_k - Real(277.15)) / Real(6.0)));
+            const Real sa_base   = Kokkos::min(Real(0.40), Real(0.65) * w_soil);
+            const Real sa_unst   = Kokkos::min(Real(0.68), (Real(0.18) + Real(1.00) * soil_avail) * f_sm_stom);
+            const Real sa_hyd    = sa_base + (f_mod_rad * f_t_hyd) * Kokkos::max(Real(0.0), sa_unst - sa_base);
+            sa_eff += f_sun_sa * w_na_sa * Kokkos::max(Real(0.0), sa_hyd - soil_avail);
+        }
+        const Real beta_sw = ref_v536_land_beta(
+            sa_eff, qs0, has_qs0, sw_dn_stom * Real(1.35), apply_sw_gate, Real(0.0),
+            Real(-1.0), theta_wilt, theta_fc);
+        const Real f_t_stom  = echo::surface::canopy_stomatal_temp_factor(t_veg_k);
+        const Real beta_stom = Real(0.02) + f_t_stom * f_sm_stom * Kokkos::max(Real(0.0), beta_sw - Real(0.02));
+        if (!apply_sw_gate || sw_dn_stom <= Real(5.0)) return beta_stom;
+        const Real f_sun = Kokkos::min(Real(1.0), (sw_dn_stom - Real(5.0)) / Real(75.0));
+        const Real bare_wet = Kokkos::max(
+            Real(0.02),
+            Kokkos::min(Real(1.0), (qs0 - theta_wilt) / Kokkos::max(Real(0.05), theta_fc - theta_wilt)));
+        const Real bare_wet_mid = Kokkos::max(Real(0.0), (bare_wet - Real(0.35)) / Real(0.65));
+        const Real bare_wet_hi  = Kokkos::max(Real(0.0), (bare_wet - Real(0.80)) / Real(0.20));
+        const Real w_na         = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (soil_avail - Real(0.12)) / Real(0.08)));
+        const Real f_cool_sun   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(750.0) - sw_dn_stom) / Real(300.0)));
+        const Real f_t_film     = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (t_veg_k - Real(277.15)) / Real(6.0)));
+        const Real c_mid        = Real(0.14) + Real(0.11) * f_t_film;
+        const Real f_wet_c      = w_na * f_sun * (c_mid * bare_wet_mid * f_cool_sun + Real(0.25) * bare_wet_hi * f_cool_sun);
+        return beta_stom + f_wet_c * (Real(1.0) - beta_stom);
+    };
+
+    // M1. PHYS-S7a: Exact 0-ULP guards (night, desert, West-TX sa<=0.25, cold morning T<=277.15 K,
+    //     summer 800 W/m^2) + sub-humid Silt-Loam cropland Stage-I Bowen release!
+    {
+        const auto sp4 = echo::surface::usda_soil_props(4);  // Silt loam (0.10, 0.36)
+        const auto sp3 = echo::surface::usda_soil_props(3);  // Sandy loam (0.08, 0.27)
+
+        // 1) Night (sw_dn <= 5.0 W/m^2): exact 0-ULP
+        const bool ngt_0ulp =
+            (echo::surface::compute_land_beta_evap(echo::Real(0.38), echo::Real(0.18), true, echo::Real(5.0), false,
+                                                   echo::Real(0.0), echo::Real(0.0), sp4.theta_wilt, sp4.theta_fc, echo::Real(286.0)) ==
+             ref_v536_land_beta(echo::Real(0.38), echo::Real(0.18), true, echo::Real(5.0), false,
+                                echo::Real(0.0), echo::Real(0.0), sp4.theta_wilt, sp4.theta_fc)) &&
+            (echo::surface::compute_canopy_beta_evap(echo::Real(0.38), echo::Real(0.18), true, echo::Real(5.0), true,
+                                                     echo::Real(286.0), sp4.theta_wilt, sp4.theta_fc) ==
+             ref_v536_canopy_beta(echo::Real(0.38), echo::Real(0.18), true, echo::Real(5.0), true,
+                                  echo::Real(286.0), sp4.theta_wilt, sp4.theta_fc));
+
+        // 2) Arid desert (soil_avail <= 0.12): exact 0-ULP
+        const bool des_0ulp =
+            (echo::surface::compute_land_beta_evap(echo::Real(0.12), echo::Real(0.16), true, echo::Real(340.0), false,
+                                                   echo::Real(0.0), echo::Real(0.0), sp3.theta_wilt, sp3.theta_fc, echo::Real(292.0)) ==
+             ref_v536_land_beta(echo::Real(0.12), echo::Real(0.16), true, echo::Real(340.0), false,
+                                echo::Real(0.0), echo::Real(0.0), sp3.theta_wilt, sp3.theta_fc)) &&
+            (echo::surface::compute_canopy_beta_evap(echo::Real(0.12), echo::Real(0.16), true, echo::Real(340.0), true,
+                                                     echo::Real(292.0), sp3.theta_wilt, sp3.theta_fc) ==
+             ref_v536_canopy_beta(echo::Real(0.12), echo::Real(0.16), true, echo::Real(340.0), true,
+                                  echo::Real(292.0), sp3.theta_wilt, sp3.theta_fc));
+
+        // 3) Semi-arid West TX dryline (soil_avail <= 0.25): exact 0-ULP
+        const bool wtx_0ulp =
+            (echo::surface::compute_land_beta_evap(echo::Real(0.25), echo::Real(0.14), true, echo::Real(385.0), false,
+                                                   echo::Real(0.0), echo::Real(0.0), sp3.theta_wilt, sp3.theta_fc, echo::Real(291.0)) ==
+             ref_v536_land_beta(echo::Real(0.25), echo::Real(0.14), true, echo::Real(385.0), false,
+                                echo::Real(0.0), echo::Real(0.0), sp3.theta_wilt, sp3.theta_fc)) &&
+            (echo::surface::compute_canopy_beta_evap(echo::Real(0.25), echo::Real(0.14), true, echo::Real(385.0), true,
+                                                     echo::Real(291.0), sp3.theta_wilt, sp3.theta_fc) ==
+             ref_v536_canopy_beta(echo::Real(0.25), echo::Real(0.14), true, echo::Real(385.0), true,
+                                  echo::Real(291.0), sp3.theta_wilt, sp3.theta_fc));
+
+        // 4) Cold winter morning (T <= 277.15 K = +4 C): exact 0-ULP
+        const bool cold_0ulp =
+            (echo::surface::compute_land_beta_evap(echo::Real(0.38), echo::Real(0.18), true, echo::Real(220.0), false,
+                                                   echo::Real(0.0), echo::Real(0.0), sp4.theta_wilt, sp4.theta_fc, echo::Real(277.15)) ==
+             ref_v536_land_beta(echo::Real(0.38), echo::Real(0.18), true, echo::Real(220.0), false,
+                                echo::Real(0.0), echo::Real(0.0), sp4.theta_wilt, sp4.theta_fc)) &&
+            (echo::surface::compute_canopy_beta_evap(echo::Real(0.38), echo::Real(0.18), true, echo::Real(220.0), true,
+                                                     echo::Real(277.15), sp4.theta_wilt, sp4.theta_fc) ==
+             ref_v536_canopy_beta(echo::Real(0.38), echo::Real(0.18), true, echo::Real(220.0), true,
+                                  echo::Real(277.15), sp4.theta_wilt, sp4.theta_fc));
+
+        // 5) Summer 800 W/m^2 midday (>= 750 W/m^2): exact 0-ULP
+        const bool sum_0ulp =
+            (echo::surface::compute_land_beta_evap(echo::Real(0.38), echo::Real(0.18), true, echo::Real(800.0), false,
+                                                   echo::Real(0.0), echo::Real(0.0), sp4.theta_wilt, sp4.theta_fc, echo::Real(298.0)) ==
+             ref_v536_land_beta(echo::Real(0.38), echo::Real(0.18), true, echo::Real(800.0), false,
+                                echo::Real(0.0), echo::Real(0.0), sp4.theta_wilt, sp4.theta_fc)) &&
+            (echo::surface::compute_canopy_beta_evap(echo::Real(0.38), echo::Real(0.18), true, echo::Real(800.0), true,
+                                                     echo::Real(298.0), sp4.theta_wilt, sp4.theta_fc) ==
+             ref_v536_canopy_beta(echo::Real(0.38), echo::Real(0.18), true, echo::Real(800.0), true,
+                                  echo::Real(298.0), sp4.theta_wilt, sp4.theta_fc));
+
+        // 6) Sub-humid Silt-Loam cropland (sa=0.37, SW=295, T=288 K):
+        //    - At raw driver qs0=0.175 (w_soil=0.288 < 0.40), single-counted f_root_w lifts beta_can by +0.084 (+30%)!
+        //    - At PHYS-S7b porosity-calibrated qs0=0.220 (w_soil=0.462 < 0.70), Stage-I bare_wet_sub lifts beta_gnd by +0.161 (+44%)!
+        const echo::Real b_can_536 = ref_v536_canopy_beta(
+            echo::Real(0.37), echo::Real(0.175), true, echo::Real(295.0), true,
+            echo::Real(288.0), sp4.theta_wilt, sp4.theta_fc);
+        const echo::Real b_can_537 = echo::surface::compute_canopy_beta_evap(
+            echo::Real(0.37), echo::Real(0.175), true, echo::Real(295.0), true,
+            echo::Real(288.0), sp4.theta_wilt, sp4.theta_fc);
+        const echo::Real b_gnd_536 = ref_v536_land_beta(
+            echo::Real(0.37), echo::Real(0.220), true, echo::Real(295.0), false,
+            echo::Real(0.0), echo::Real(0.0), sp4.theta_wilt, sp4.theta_fc);
+        const echo::Real b_gnd_537 = echo::surface::compute_land_beta_evap(
+            echo::Real(0.37), echo::Real(0.220), true, echo::Real(295.0), false,
+            echo::Real(0.0), echo::Real(0.0), sp4.theta_wilt, sp4.theta_fc, echo::Real(288.0));
+
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [M1] PHYS-S7a 0-ULP(ngt/des/wtx/cold/sum800)=(" << ngt_0ulp << "/" << des_0ulp
+                  << "/" << wtx_0ulp << "/" << cold_0ulp << "/" << sum_0ulp
+                  << ") | SubHumid SiltLoam beta_can(q0=0.175): " << b_can_536 << " -> " << b_can_537
+                  << ", beta_gnd(q0=0.220): " << b_gnd_536 << " -> " << b_gnd_537 << "\n";
+        check(ngt_0ulp && des_0ulp && wtx_0ulp && cold_0ulp && sum_0ulp &&
+                  b_can_537 > b_can_536 + echo::Real(0.06) &&
+                  b_gnd_537 > b_gnd_536 + echo::Real(0.12),
+              "v5.3.7 (M1): PHYS-S7a releases sub-humid Silt-Loam cropland ET while keeping 0-ULP night/desert/West-TX/cold/800W guards");
+    }
+
+    // M2. PHYS-S7c: Dry impervious urban airport pavement (beta_urb = 0.06) curbs spurious
+    //     runway evaporation (Bowen > 1.25), warms daytime airport T2m, & keeps 1:1 refresh parity!
+    {
+        SurfaceV5Col c_air;
+        c_air.urban_v = echo::Real(0.65);
+        c_air.forest_v = echo::Real(0.03);
+        c_air.gvf_v = echo::Real(0.28);
+        c_air.soil_type_v = 4;
+        c_air.z0l_v = echo::Real(0.42);
+        c_air.sa_v = echo::Real(0.26);
+        c_air.qsoil[0] = echo::Real(0.165);
+        c_air.qsoil[1] = echo::Real(0.165);
+        c_air.tskin_v = echo::Real(286.0);
+        c_air.tveg_v  = echo::Real(286.0);
+        for (int l = 0; l < 4; ++l) c_air.tsoil[l] = echo::Real(285.5);
+        c_air.th1_v = echo::Real(286.0);
+        c_air.qv1_v = echo::Real(0.0065);
+        c_air.u1_v  = echo::Real(4.2);
+        c_air.swd_v = echo::Real(320.0);
+        c_air.swn_v = echo::Real(266.0);
+        c_air.lwd_v = echo::Real(310.0);
+
+        for (int s = 0; s < 120; ++s) echo::surface::step_surface_column(c_air, 60.0);
+        const double air_bowen = static_cast<double>(c_air.hfx_v) / std::max(1.0, static_cast<double>(c_air.lhfx_v));
+        const double t2_step  = static_cast<double>(c_air.t2_v);
+        const double q2_step  = static_cast<double>(c_air.q2_v) * 1000.0;
+        const double u10_step = static_cast<double>(c_air.u10_v);
+        echo::surface::refresh_u10m_v10m_column(c_air);
+        const double dt2_par  = std::abs(static_cast<double>(c_air.t2_v) - t2_step);
+        const double dq2_par  = std::abs(static_cast<double>(c_air.q2_v) * 1000.0 - q2_step);
+        const double du10_par = std::abs(static_cast<double>(c_air.u10_v) - u10_step);
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [M2] PHYS-S7c: UrbanAirport(0.65) H/LE=(" << c_air.hfx_v << "/" << c_air.lhfx_v
+                  << " W/m^2, B=" << air_bowen << "), T2m=" << t2_step
+                  << " K | refresh parity=(" << std::setprecision(5) << dt2_par << "/" << dq2_par << "/" << du10_par << ")\n";
+        check(c_air.hfx_v > c_air.lhfx_v && air_bowen > 1.25 &&
+                  dt2_par < 0.01 && dq2_par < 0.01 && du10_par < 0.005,
+              "v5.3.7 (M2): PHYS-S7c dry-pavement beta_urb=0.06 restores B>1.25 over urban airports with 1:1 step/refresh parity");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -2634,6 +2862,7 @@ int main(int argc, char* argv[]) {
         test_v532_et_snow_c0_z0h_parity(g60);
         test_v534_bowen_partial_snow_urban();
         test_v536_stage1_bowen_and_solar_snow_patch_melt();
+        test_v537_subhumid_stage1_bowen_and_urban_dry_pavement();
 
         std::cout << "\n=== Surface V5 Summary: " << g_pass << " passed, " << g_fail << " failed ===\n";
     }

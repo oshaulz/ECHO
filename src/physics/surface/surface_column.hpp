@@ -84,7 +84,8 @@ ECHO_INLINE UsdaSoilProps usda_soil_props(int st) {
 // partitions bare-soil direct evaporation (1 - g) vs. SW-gated canopy transpiration (g).
 ECHO_INLINE Real compute_land_beta_evap(Real soil_avail, Real qs0, bool has_qs0,
                                         Real sw_dn_stom, bool apply_sw_gate, Real f_snow,
-                                        Real gvf_val, Real theta_wilt, Real theta_fc) {
+                                        Real gvf_val, Real theta_wilt, Real theta_fc,
+                                        Real t_gnd_k = Real(288.0)) {
     Real beta_day = soil_avail;
     if (has_qs0 && qs0 > Real(0.0)) {
         const Real q_fac = Kokkos::max(Real(0.70), Kokkos::min(Real(1.25),
@@ -105,21 +106,30 @@ ECHO_INLINE Real compute_land_beta_evap(Real soil_avail, Real qs0, bool has_qs0,
                                                 Kokkos::min(Real(1.0),
                                                             (qs0 - theta_wilt) / Kokkos::max(Real(0.05), theta_fc - theta_wilt)))
                                   : Real(0.5);
-        // Sunlit non-arid bare-soil hydraulic wetness release (v5.3.3 + v5.3.6 PHYS-S2b):
-        // Stage-I capillary topsoil/understory-litter moisture release above 70% relative soil
-        // wetness under moderate radiative load (f_non_baked tapers cleanly to 0.0 at sw_dn_stom >= 680 W/m^2,
-        // preserving 0-ULP at night sw_dn_stom <= 5, on arid deserts soil_avail <= 0.12, on moderate/dry
-        // soils bare_wet <= 0.70 [Test I1/J2/K2/K3], on sentinel gvf < 0, and at summer midday Test H3).
+        // Sunlit non-arid bare-soil hydraulic wetness release (v5.3.3 + v5.3.6 PHYS-S2b + v5.3.7 PHYS-S7a):
+        // Stage-I capillary topsoil/understory-litter moisture release over sub-humid/humid warm ground
+        // (soil_avail > 0.25, t_gnd_k > 277.15 K) and wet soils (bare_wet > 0.70) under moderate radiative
+        // load, preserving exact 0-ULP at night (sw_dn_stom <= 5), on arid deserts & semi-arid West TX
+        // (soil_avail <= 0.25), on cold mornings (t_gnd_k <= 277.15 K), on sentinel gvf < 0, and at summer
+        // midday (sw_dn_stom >= 680 W/m^2).
         const Real f_sun = (sw_dn_stom > Real(5.0)) ? Kokkos::min(Real(1.0), sw_dn_stom / Real(80.0)) : Real(0.0);
         const Real w_na  = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (soil_avail - Real(0.12)) / Real(0.08)));
+        const Real w_subhum       = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (soil_avail - Real(0.25)) / Real(0.08)));
+        const Real bare_wet_sub   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (bare_wet - Real(0.14)) / Real(0.36)));
         const Real bare_wet_moist = Kokkos::max(Real(0.0), (bare_wet - Real(0.70)) / Real(0.30));
         const Real bare_wet_hi    = Kokkos::max(Real(0.0), (bare_wet - Real(0.80)) / Real(0.20));
         const Real beta_bare_base = Kokkos::min(beta_day, bare_wet);
         const Real f_non_baked = (sw_dn_stom > Real(5.0))
                                      ? Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(680.0) - sw_dn_stom) / Real(230.0)))
                                      : Real(0.0);
+        const Real f_mod_bare  = (sw_dn_stom > Real(5.0))
+                                     ? Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(520.0) - sw_dn_stom) / Real(180.0)))
+                                     : Real(0.0);
+        const Real f_t_bare  = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (t_gnd_k - Real(277.15)) / Real(6.0)));
         const Real beta_lin  = Kokkos::min(Real(1.0), Real(0.76) * bare_wet + Real(0.19) * bare_wet_hi);
-        const Real beta_hyd  = Kokkos::min(Real(1.0), beta_lin + f_non_baked * Real(0.20) * bare_wet_moist);
+        const Real beta_hyd  = Kokkos::min(Real(1.0),
+                                           beta_lin + f_mod_bare * Real(0.18) * w_subhum * f_t_bare * bare_wet_sub +
+                                               f_non_baked * Real(0.20) * bare_wet_moist);
         const Real beta_bare_wet = Kokkos::max(beta_bare_base, w_na * beta_hyd);
         const Real beta_bare_sun = beta_bare_base + f_sun * (beta_bare_wet - beta_bare_base);
         // Daytime morning dew/surface-film evaporation boost strictly for sunlit, non-arid soils:
@@ -249,15 +259,21 @@ ECHO_INLINE Real compute_canopy_beta_evap(Real soil_avail, Real qs0, bool has_qs
         const Real w_soil    = Kokkos::max(
             Real(0.02),
             Kokkos::min(Real(1.0), (qs0 - theta_wilt) / Kokkos::max(Real(0.05), theta_fc - theta_wilt)));
-        // v5.3.6 PHYS-S2b: LAI-scaled unstressed Penman-Monteith root-zone availability
-        // min(0.68, (0.24 + 0.85 * soil_avail) * f_sm_stom) gated by warm-root thermal aquaporin
-        // factor f_t_hyd (> +4 C -> +10 C, keeping near-freezing 0..+4 C winter mornings balanced)
-        // and moderate radiative load f_mod_rad (tapering smoothly to 0.0 at sw_dn_stom >= 750 W/m^2
-        // for exact 0-ULP summer midday Test J4 & H3 parity!).
+        // v5.3.6 PHYS-S2b + v5.3.7 PHYS-S7a: Single-counted root-zone hydraulic availability
+        // eliminating double f_sm_stom penalty over sub-humid/humid land (soil_avail > 0.25) while
+        // preserving exact 0-ULP at night (sw_dn_stom <= 5), on arid deserts & semi-arid West TX
+        // (soil_avail <= 0.25), on cold mornings (t_veg_k <= 277.15 K), and at summer midday
+        // (sw_dn_stom >= 750 W/m^2).
         const Real f_mod_rad = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(750.0) - sw_dn_stom) / Real(250.0)));
         const Real f_t_hyd   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (t_veg_k - Real(277.15)) / Real(6.0)));
+        const Real w_subhum  = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (soil_avail - Real(0.25)) / Real(0.08)));
+        const Real f_root_w  = Kokkos::max(
+            f_sm_stom,
+            Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (w_soil - Real(0.08)) / Real(0.20))));
         const Real sa_base   = Kokkos::min(Real(0.40), Real(0.65) * w_soil);
-        const Real sa_unst   = Kokkos::min(Real(0.68), (Real(0.18) + Real(1.00) * soil_avail) * f_sm_stom);
+        const Real sa_unst   = Kokkos::min(Real(0.68),
+                                           (Real(0.18) + Real(1.00) * soil_avail) *
+                                               ((Real(1.0) - w_subhum) * f_sm_stom + w_subhum * f_root_w));
         const Real sa_hyd    = sa_base + (f_mod_rad * f_t_hyd) * Kokkos::max(Real(0.0), sa_unst - sa_base);
         sa_eff += f_sun_sa * w_na_sa * Kokkos::max(Real(0.0), sa_hyd - soil_avail);
     }
@@ -1079,7 +1095,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             }
             Real beta_eff = compute_land_beta_evap(
                 col.soil_avail(), qs0_val, has_qsoil0, sw_dn_stom, true, f_snow,
-                gvf_val, sp.theta_wilt, sp.theta_fc);
+                gvf_val, sp.theta_wilt, sp.theta_fc, ts_l);
 
             TileFlux tf = compute_most_tile(z1, u1_spd, th1, thv1, qv1, rho1, p1, pi1_v,
                                             ts_l, z0_eff, z0h_eff, beta_eff, f_snow > Real(0.5), dt_over_dz);
@@ -1437,9 +1453,9 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
 
             Real beta_gnd = compute_land_beta_evap(
                 col.soil_avail(), qs0_val, has_qsoil0, sw_dn_stom, !use_canopy, f_snow,
-                use_canopy ? Real(0.0) : gvf_val, sp.theta_wilt, sp.theta_fc);
+                use_canopy ? Real(0.0) : gvf_val, sp.theta_wilt, sp.theta_fc, t_gnd_r);
             if (use_urban) {
-                beta_gnd = (Real(1.0) - f_urb) * beta_gnd + f_urb * Real(0.22);
+                beta_gnd = (Real(1.0) - f_urb) * beta_gnd + f_urb * Real(0.06);
             }
             const bool gnd_is_snow = (f_snow > Real(0.5));
             const TileFlux tf_gnd = compute_most_tile(z1, u1_spd, th1, thv1, qv1, rho1, p1, pi1_v,
@@ -2334,9 +2350,9 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
 
         Real beta_gnd = compute_land_beta_evap(
             col.soil_avail(), qs0_val, has_qsoil0, sw_dn_stom, has_sw_any && !use_canopy, f_snow,
-            use_canopy ? Real(0.0) : gvf_val, sp.theta_wilt, sp.theta_fc);
+            use_canopy ? Real(0.0) : gvf_val, sp.theta_wilt, sp.theta_fc, ts_l);
         if (use_urban) {
-            beta_gnd = (Real(1.0) - f_urb) * beta_gnd + f_urb * Real(0.22);
+            beta_gnd = (Real(1.0) - f_urb) * beta_gnd + f_urb * Real(0.06);
         }
         const TileFlux tf_gnd = compute_most_tile(z1, u1_spd, th1, thv1, qv1, rho1, p1, pi1_v,
                                                   ts_l, z0_eff, z0h_eff, beta_gnd, f_snow > Real(0.5));

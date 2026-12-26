@@ -443,10 +443,49 @@ void diff6_qv_mw_to_state_dev(const char* label, const SrcView& src, const View4
         });
 }
 
-template <typename TendView>
+template <typename ZsView>
+ECHO_INLINE float eval_marine_mbl_weight(int e, int k, int j, int i, int ng,
+                                         const View2D<Real>& s_land,
+                                         const View3D<Real>& s_pblh,
+                                         const ZsView& g_zs,
+                                         const View2D<Real>& g_htopo) {
+    if (s_land.extent(0) == 0 || s_pblh.extent(0) == 0) return 0.0f;
+    const int gj = ng + j;
+    const int gi = ng + i;
+    const float lm = static_cast<float>(s_land(gj, gi));
+    if (lm >= 0.5f) return 0.0f;
+    const float hp = static_cast<float>(s_pblh(e, gj, gi));
+    if (!(hp > 0.0f)) return 0.0f;
+    const float z_agl = static_cast<float>(g_zs(k, gj, gi) - g_htopo(gj, gi));
+    const float z_hi  = 1.30f * hp;
+    if (z_agl >= z_hi) return 0.0f;
+    const float f_wat = Kokkos::min(1.0f, Kokkos::max(0.0f, 1.0f - 2.0f * lm));
+    float psi_z = 1.0f;
+    if (z_agl > hp) {
+        const float t = (z_hi - z_agl) / (0.30f * hp);
+        psi_z = t * t * (3.0f - 2.0f * t);
+    }
+    return f_wat * psi_z;
+}
+
+ECHO_INLINE Real diff_6th_linear_2d(Real qxm3, Real qxm2, Real qxm1, Real q0,
+                                    Real qxp1, Real qxp2, Real qxp3,
+                                    Real qym3, Real qym2, Real qym1,
+                                    Real qyp1, Real qyp2, Real qyp3, Real factor) {
+    const Real fp_x = (qxp3 - qxm2) - Real(5.0) * (qxp2 - qxm1) + Real(10.0) * (qxp1 - q0);
+    const Real fm_x = (qxp2 - qxm3) - Real(5.0) * (qxp1 - qxm2) + Real(10.0) * (q0 - qxm1);
+    const Real fp_y = (qyp3 - qym2) - Real(5.0) * (qyp2 - qym1) + Real(10.0) * (qyp1 - q0);
+    const Real fm_y = (qyp2 - qym3) - Real(5.0) * (qyp1 - qym2) + Real(10.0) * (q0 - qym1);
+    return (factor * Real(1.0 / 64.0)) * ((fp_x - fm_x) + (fp_y - fm_y));
+}
+
+template <typename TendView, typename ZsView>
 void apply_diff6_u_faces(const GaleView3D<Real>& u, const TendView& df,
                          int ny, int nx, int k_lo, int k_hi,
-                         bool per_x, bool per_y, Real fac) {
+                         bool per_x, bool per_y, Real fac,
+                         int e, int ng, Real fac_lin_mbl,
+                         const View2D<Real>& s_land, const View3D<Real>& s_pblh,
+                         const ZsView& g_zs, const View2D<Real>& g_htopo) {
     using TendT = typename TendView::non_const_value_type;
     const int n_faces_x = per_x ? nx : (nx + 1);
     Kokkos::parallel_for(
@@ -469,11 +508,25 @@ void apply_diff6_u_faces(const GaleView3D<Real>& u, const TendView& df,
             const int jp1 = wrap_or_clamp_3d(j + 1, ny, per_y);
             const int jp2 = wrap_or_clamp_3d(j + 2, ny, per_y);
             const int jp3 = wrap_or_clamp_3d(j + 3, ny, per_y);
-            const Real inc = echo::turbulence::diff_6th_monotonic(
+            Real inc = echo::turbulence::diff_6th_monotonic(
                 u(j, im3, k), u(j, im2, k), u(j, im1, k), u(j, i, k),
                 u(j, ip1, k), u(j, ip2, k), u(j, ip3, k),
                 u(jm3, i, k), u(jm2, i, k), u(jm1, i, k),
                 u(jp1, i, k), u(jp2, i, k), u(jp3, i, k), fac);
+            if (fac_lin_mbl > Real(0.0)) {
+                const int il = (i == 0) ? (nx - 1) : (i - 1);
+                const float wu = Kokkos::min(
+                    eval_marine_mbl_weight(e, k, j, il, ng, s_land, s_pblh, g_zs, g_htopo),
+                    eval_marine_mbl_weight(e, k, j, i,  ng, s_land, s_pblh, g_zs, g_htopo));
+                if (wu > 0.0f) {
+                    inc += diff_6th_linear_2d(
+                        u(j, im3, k), u(j, im2, k), u(j, im1, k), u(j, i, k),
+                        u(j, ip1, k), u(j, ip2, k), u(j, ip3, k),
+                        u(jm3, i, k), u(jm2, i, k), u(jm1, i, k),
+                        u(jp1, i, k), u(jp2, i, k), u(jp3, i, k),
+                        fac_lin_mbl * static_cast<Real>(wu));
+                }
+            }
             df(j, i, k) = static_cast<TendT>(inc);
         });
     Kokkos::parallel_for(
@@ -488,10 +541,13 @@ void apply_diff6_u_faces(const GaleView3D<Real>& u, const TendView& df,
         });
 }
 
-template <typename TendView>
+template <typename TendView, typename ZsView>
 void apply_diff6_v_faces(const GaleView3D<Real>& v, const TendView& df,
                          int ny, int nx, int k_lo, int k_hi,
-                         bool per_x, bool per_y, Real fac) {
+                         bool per_x, bool per_y, Real fac,
+                         int e, int ng, Real fac_lin_mbl,
+                         const View2D<Real>& s_land, const View3D<Real>& s_pblh,
+                         const ZsView& g_zs, const View2D<Real>& g_htopo) {
     using TendT = typename TendView::non_const_value_type;
     const int n_faces_y = per_y ? ny : (ny + 1);
     Kokkos::parallel_for(
@@ -514,11 +570,25 @@ void apply_diff6_v_faces(const GaleView3D<Real>& v, const TendView& df,
             const int jp1 = wrap_or_clamp_3d(j + 1, n_faces_y, per_y);
             const int jp2 = wrap_or_clamp_3d(j + 2, n_faces_y, per_y);
             const int jp3 = wrap_or_clamp_3d(j + 3, n_faces_y, per_y);
-            const Real inc = echo::turbulence::diff_6th_monotonic(
+            Real inc = echo::turbulence::diff_6th_monotonic(
                 v(j, im3, k), v(j, im2, k), v(j, im1, k), v(j, i, k),
                 v(j, ip1, k), v(j, ip2, k), v(j, ip3, k),
                 v(jm3, i, k), v(jm2, i, k), v(jm1, i, k),
                 v(jp1, i, k), v(jp2, i, k), v(jp3, i, k), fac);
+            if (fac_lin_mbl > Real(0.0)) {
+                const int js = (j == 0) ? (ny - 1) : (j - 1);
+                const float wv = Kokkos::min(
+                    eval_marine_mbl_weight(e, k, js, i, ng, s_land, s_pblh, g_zs, g_htopo),
+                    eval_marine_mbl_weight(e, k, j,  i, ng, s_land, s_pblh, g_zs, g_htopo));
+                if (wv > 0.0f) {
+                    inc += diff_6th_linear_2d(
+                        v(j, im3, k), v(j, im2, k), v(j, im1, k), v(j, i, k),
+                        v(j, ip1, k), v(j, ip2, k), v(j, ip3, k),
+                        v(jm3, i, k), v(jm2, i, k), v(jm1, i, k),
+                        v(jp1, i, k), v(jp2, i, k), v(jp3, i, k),
+                        fac_lin_mbl * static_cast<Real>(wv));
+                }
+            }
             df(j, i, k) = static_cast<TendT>(inc);
         });
     Kokkos::parallel_for(
@@ -1367,10 +1437,13 @@ void diff6_cell_1pass_sram_dev(const char* label, const SrcView& src, const DstV
         });
 }
 
-template <typename SrcView>
+template <typename SrcView, typename ZsView>
 void diff6_u_1pass_sram_dev(const char* label, const SrcView& src, const GaleView3D<Real>& u_dst,
                             int ny, int nx, int nz,
-                            bool per_x, bool per_y, Real fac_uv) {
+                            bool per_x, bool per_y, Real fac_uv,
+                            int e, int ng, Real fac_uv_lin,
+                            const View2D<Real>& s_land, const View3D<Real>& s_pblh,
+                            const ZsView& g_zs, const View2D<Real>& g_htopo) {
     constexpr int TY = 32;
     constexpr int TX = 16;
     constexpr int SY = TY + 6;
@@ -1420,15 +1493,33 @@ void diff6_u_1pass_sram_dev(const char* label, const SrcView& src, const GaleVie
                     u_dst(j, 0, k) = c0;
                     return;
                 }
-                const Real inc = echo::turbulence::diff_6th_monotonic(
-                    static_cast<Real>(s_src(sy, sx - 3)), static_cast<Real>(s_src(sy, sx - 2)),
-                    static_cast<Real>(s_src(sy, sx - 1)), c0,
-                    static_cast<Real>(s_src(sy, sx + 1)), static_cast<Real>(s_src(sy, sx + 2)),
-                    static_cast<Real>(s_src(sy, sx + 3)),
-                    static_cast<Real>(s_src(sy - 3, sx)), static_cast<Real>(s_src(sy - 2, sx)),
-                    static_cast<Real>(s_src(sy - 1, sx)),
-                    static_cast<Real>(s_src(sy + 1, sx)), static_cast<Real>(s_src(sy + 2, sx)),
-                    static_cast<Real>(s_src(sy + 3, sx)), fac_uv);
+                const Real qxm3 = static_cast<Real>(s_src(sy, sx - 3));
+                const Real qxm2 = static_cast<Real>(s_src(sy, sx - 2));
+                const Real qxm1 = static_cast<Real>(s_src(sy, sx - 1));
+                const Real qxp1 = static_cast<Real>(s_src(sy, sx + 1));
+                const Real qxp2 = static_cast<Real>(s_src(sy, sx + 2));
+                const Real qxp3 = static_cast<Real>(s_src(sy, sx + 3));
+                const Real qym3 = static_cast<Real>(s_src(sy - 3, sx));
+                const Real qym2 = static_cast<Real>(s_src(sy - 2, sx));
+                const Real qym1 = static_cast<Real>(s_src(sy - 1, sx));
+                const Real qyp1 = static_cast<Real>(s_src(sy + 1, sx));
+                const Real qyp2 = static_cast<Real>(s_src(sy + 2, sx));
+                const Real qyp3 = static_cast<Real>(s_src(sy + 3, sx));
+                Real inc = echo::turbulence::diff_6th_monotonic(
+                    qxm3, qxm2, qxm1, c0, qxp1, qxp2, qxp3,
+                    qym3, qym2, qym1, qyp1, qyp2, qyp3, fac_uv);
+                if (fac_uv_lin > Real(0.0)) {
+                    const int il = (i == 0) ? (nx - 1) : (i - 1);
+                    const float wu = Kokkos::min(
+                        eval_marine_mbl_weight(e, k, j, il, ng, s_land, s_pblh, g_zs, g_htopo),
+                        eval_marine_mbl_weight(e, k, j, i,  ng, s_land, s_pblh, g_zs, g_htopo));
+                    if (wu > 0.0f) {
+                        inc += diff_6th_linear_2d(
+                            qxm3, qxm2, qxm1, c0, qxp1, qxp2, qxp3,
+                            qym3, qym2, qym1, qyp1, qyp2, qyp3,
+                            fac_uv_lin * static_cast<Real>(wu));
+                    }
+                }
                 const Real val = static_cast<Real>(c0 + inc);
                 u_dst(j, i, k) = val;
                 if (per_x && i == 0) u_dst(j, nx, k) = val;
@@ -1436,10 +1527,13 @@ void diff6_u_1pass_sram_dev(const char* label, const SrcView& src, const GaleVie
         });
 }
 
-template <typename SrcView>
+template <typename SrcView, typename ZsView>
 void diff6_v_1pass_sram_dev(const char* label, const SrcView& src, const GaleView3D<Real>& v_dst,
                             int ny, int nx, int nz,
-                            bool per_x, bool per_y, Real fac_uv) {
+                            bool per_x, bool per_y, Real fac_uv,
+                            int e, int ng, Real fac_uv_lin,
+                            const View2D<Real>& s_land, const View3D<Real>& s_pblh,
+                            const ZsView& g_zs, const View2D<Real>& g_htopo) {
     constexpr int TY = 32;
     constexpr int TX = 16;
     constexpr int SY = TY + 6;
@@ -1489,15 +1583,33 @@ void diff6_v_1pass_sram_dev(const char* label, const SrcView& src, const GaleVie
                     v_dst(0, i, k) = c0;
                     return;
                 }
-                const Real inc = echo::turbulence::diff_6th_monotonic(
-                    static_cast<Real>(s_src(sy, sx - 3)), static_cast<Real>(s_src(sy, sx - 2)),
-                    static_cast<Real>(s_src(sy, sx - 1)), c0,
-                    static_cast<Real>(s_src(sy, sx + 1)), static_cast<Real>(s_src(sy, sx + 2)),
-                    static_cast<Real>(s_src(sy, sx + 3)),
-                    static_cast<Real>(s_src(sy - 3, sx)), static_cast<Real>(s_src(sy - 2, sx)),
-                    static_cast<Real>(s_src(sy - 1, sx)),
-                    static_cast<Real>(s_src(sy + 1, sx)), static_cast<Real>(s_src(sy + 2, sx)),
-                    static_cast<Real>(s_src(sy + 3, sx)), fac_uv);
+                const Real qxm3 = static_cast<Real>(s_src(sy, sx - 3));
+                const Real qxm2 = static_cast<Real>(s_src(sy, sx - 2));
+                const Real qxm1 = static_cast<Real>(s_src(sy, sx - 1));
+                const Real qxp1 = static_cast<Real>(s_src(sy, sx + 1));
+                const Real qxp2 = static_cast<Real>(s_src(sy, sx + 2));
+                const Real qxp3 = static_cast<Real>(s_src(sy, sx + 3));
+                const Real qym3 = static_cast<Real>(s_src(sy - 3, sx));
+                const Real qym2 = static_cast<Real>(s_src(sy - 2, sx));
+                const Real qym1 = static_cast<Real>(s_src(sy - 1, sx));
+                const Real qyp1 = static_cast<Real>(s_src(sy + 1, sx));
+                const Real qyp2 = static_cast<Real>(s_src(sy + 2, sx));
+                const Real qyp3 = static_cast<Real>(s_src(sy + 3, sx));
+                Real inc = echo::turbulence::diff_6th_monotonic(
+                    qxm3, qxm2, qxm1, c0, qxp1, qxp2, qxp3,
+                    qym3, qym2, qym1, qyp1, qyp2, qyp3, fac_uv);
+                if (fac_uv_lin > Real(0.0)) {
+                    const int js = (j == 0) ? (ny - 1) : (j - 1);
+                    const float wv = Kokkos::min(
+                        eval_marine_mbl_weight(e, k, js, i, ng, s_land, s_pblh, g_zs, g_htopo),
+                        eval_marine_mbl_weight(e, k, j,  i, ng, s_land, s_pblh, g_zs, g_htopo));
+                    if (wv > 0.0f) {
+                        inc += diff_6th_linear_2d(
+                            qxm3, qxm2, qxm1, c0, qxp1, qxp2, qxp3,
+                            qym3, qym2, qym1, qyp1, qyp2, qyp3,
+                            fac_uv_lin * static_cast<Real>(wv));
+                    }
+                }
                 const Real val = static_cast<Real>(c0 + inc);
                 v_dst(j, i, k) = val;
                 if (per_y && j == 0) v_dst(ny, i, k) = val;
@@ -1597,6 +1709,152 @@ void diff6_qv_mw_1pass_sram_dev(const char* label, const SrcView& src, const Vie
                 const int li = idx & 31;
                 if (lj < jcnt && li < icnt) {
                     s_qv(e, k, ng + j0 + lj, ng + i0 + li) = static_cast<Real>(s_out(lj, li));
+                }
+            });
+        });
+}
+
+// SRAM-fused single-pass marine-MBL dry-mass-weighted conservative Filter6 on qc (+ proportional nc scaling).
+// Strictly skips writing any cell with w_mbl <= 0 (0-ULP bit-identical on LAND >= 0.5 and z_agl >= 1.30 * HPBL),
+// while symmetric face weights w_face = min(w_A, w_B) conserve dry-mass-weighted cloud water to machine precision.
+template <typename SrcView, typename OrigView, typename WmblView, typename MassView>
+void diff6_qc_mw_1pass_sram_dev(const char* label,
+                                const SrcView& src, const OrigView& qc_orig,
+                                const WmblView& wm_view, const MassView& mass_cell,
+                                const View4D<StorageReal>& s_qc, const View4D<StorageReal>& s_nc,
+                                const View4D<Real>& s_qv,
+                                const View2D<uint64_t>& qcm_v, bool update_qcm,
+                                bool has_nc, float nc0_f,
+                                int e, int ny, int nx, int nz, int ng,
+                                bool per_x, bool per_y, Real fac) {
+    constexpr int T  = 32;
+    constexpr int S  = T + 6;   // 38 (3-cell halo for 1 pass)
+    constexpr int M  = T + 2;   // 34 (1-cell halo around 32x32 interior for mf_e/w/n/s and wm_e/w/n/s)
+    const int nty = (ny + T - 1) / T;
+    const int ntx = (nx + T - 1) / T;
+    const Real fac_64 = fac * Real(1.0 / 64.0);
+    const size_t shmem = FfslScratchF2D::shmem_size(S, S) +
+                         2u * FfslScratchF2D::shmem_size(M, M) +
+                         FfslScratchF2D::shmem_size(T, T + 1);
+    Kokkos::parallel_for(
+        label,
+        make_gale_trans_team_policy(nz * nty * ntx, shmem),
+        KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
+            const int rank = team.league_rank();
+            const int tx   = rank % ntx;
+            const int rem  = rank / ntx;
+            const int ty   = rem % nty;
+            const int k    = rem / nty;
+            const int j0   = ty * T;
+            const int i0   = tx * T;
+            const int jcnt = Kokkos::min(int(T), ny - j0);
+            const int icnt = Kokkos::min(int(T), nx - i0);
+
+            FfslScratchF2D s_src(team.team_scratch(0), S, S);
+            FfslScratchF2D s_mc (team.team_scratch(0), M, M);
+            FfslScratchF2D s_wm (team.team_scratch(0), M, M);
+            FfslScratchF2D s_out(team.team_scratch(0), T, T + 1);
+
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, S * S), [&](int idx) {
+                const int sy = idx % S;
+                const int sx = idx / S;
+                const int jg = wrap_or_clamp_3d(j0 + sy - 3, ny, per_y);
+                const int ig = wrap_or_clamp_3d(i0 + sx - 3, nx, per_x);
+                s_src(sy, sx) = static_cast<float>(src(jg, ig, k));
+            });
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, M * M), [&](int idx) {
+                const int my = idx % M;
+                const int mx = idx / M;
+                const int jg = wrap_or_clamp_3d(j0 + my - 1, ny, per_y);
+                const int ig = wrap_or_clamp_3d(i0 + mx - 1, nx, per_x);
+                s_mc(my, mx) = static_cast<float>(mass_cell(jg, ig, k));
+                s_wm(my, mx) = static_cast<float>(wm_view(jg, ig, k));
+            });
+            team.team_barrier();
+
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, T * T), [&](int idx) {
+                const int lj = idx & 31;
+                const int li = idx >> 5;
+                if (lj >= jcnt || li >= icnt) return;
+                const int my = lj + 1;
+                const int mx = li + 1;
+                const float wm_c = s_wm(my, mx);
+                if (wm_c <= 0.0f) {
+                    s_out(lj, li) = -1.0f;
+                    return;
+                }
+                const int sy = lj + 3;
+                const int sx = li + 3;
+                const Real c0   = static_cast<Real>(s_src(sy, sx));
+                const Real mc   = static_cast<Real>(s_mc(my, mx));
+                const Real qxm2 = static_cast<Real>(s_src(sy, sx - 2));
+                const Real qxm1 = static_cast<Real>(s_src(sy, sx - 1));
+                const Real qxp1 = static_cast<Real>(s_src(sy, sx + 1));
+                const Real qxp2 = static_cast<Real>(s_src(sy, sx + 2));
+                const Real fp_x = echo::turbulence::diff_6th_monotonic_flux(
+                    qxm2, qxm1, c0, qxp1, qxp2, static_cast<Real>(s_src(sy, sx + 3)));
+                const Real fm_x = echo::turbulence::diff_6th_monotonic_flux(
+                    static_cast<Real>(s_src(sy, sx - 3)), qxm2, qxm1, c0, qxp1, qxp2);
+                const Real we   = static_cast<Real>(Kokkos::min(wm_c, s_wm(my, mx + 1)));
+                const Real ww   = static_cast<Real>(Kokkos::min(s_wm(my, mx - 1), wm_c));
+                const Real mf_e = we * Kokkos::min(mc, static_cast<Real>(s_mc(my, mx + 1)));
+                const Real mf_w = ww * Kokkos::min(static_cast<Real>(s_mc(my, mx - 1)), mc);
+
+                const Real qym2 = static_cast<Real>(s_src(sy - 2, sx));
+                const Real qym1 = static_cast<Real>(s_src(sy - 1, sx));
+                const Real qyp1 = static_cast<Real>(s_src(sy + 1, sx));
+                const Real qyp2 = static_cast<Real>(s_src(sy + 2, sx));
+                const Real fp_y = echo::turbulence::diff_6th_monotonic_flux(
+                    qym2, qym1, c0, qyp1, qyp2, static_cast<Real>(s_src(sy + 3, sx)));
+                const Real fm_y = echo::turbulence::diff_6th_monotonic_flux(
+                    static_cast<Real>(s_src(sy - 3, sx)), qym2, qym1, c0, qyp1, qyp2);
+                const Real wn   = static_cast<Real>(Kokkos::min(wm_c, s_wm(my + 1, mx)));
+                const Real ws   = static_cast<Real>(Kokkos::min(s_wm(my - 1, mx), wm_c));
+                const Real mf_n = wn * Kokkos::min(mc, static_cast<Real>(s_mc(my + 1, mx)));
+                const Real mf_s = ws * Kokkos::min(static_cast<Real>(s_mc(my - 1, mx)), mc);
+
+                const Real inc = (fac_64 / mc) * ((mf_e * fp_x - mf_w * fm_x) + (mf_n * fp_y - mf_s * fm_y));
+                s_out(lj, li) = static_cast<float>(Kokkos::max(Real(0.0), c0 + inc));
+            });
+            team.team_barrier();
+
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, T * T), [&](int idx) {
+                const int lj = idx >> 5;
+                const int li = idx & 31;
+                if (lj >= jcnt || li >= icnt) return;
+                const float qcn = s_out(lj, li);
+                if (qcn < 0.0f) return;
+                const int j  = j0 + lj;
+                const int i  = i0 + li;
+                const int gj = ng + j;
+                const int gi = ng + i;
+                const float qco = static_cast<float>(qc_orig(j, i, k));
+                const StorageReal qc_st = static_cast<StorageReal>(qcn);
+                s_qc(e, k, gj, gi) = qc_st;
+                if constexpr (sizeof(StorageReal) < sizeof(float)) {
+                    const float dq_bf16 = qcn - static_cast<float>(qc_st);
+                    if (dq_bf16 != 0.0f) {
+                        s_qv(e, k, gj, gi) = Kokkos::max(Real(0.0), s_qv(e, k, gj, gi) + static_cast<Real>(dq_bf16));
+                    }
+                }
+                if (has_nc) {
+                    float ncn = 0.0f;
+                    if (qcn > 1.0e-10f) {
+                        const float nco = static_cast<float>(s_nc(e, k, gj, gi));
+                        if (qco > 1.0e-9f && nco > 0.0f) {
+                            ncn = Kokkos::min(5.0f * nc0_f, nco * (qcn / qco));
+                        } else {
+                            ncn = nc0_f * Kokkos::min(1.0f, qcn * 1.0e4f);
+                        }
+                    }
+                    s_nc(e, k, gj, gi) = static_cast<StorageReal>(ncn);
+                }
+                if (update_qcm && qcn > 1.0e-10f) {
+                    const int ty_q = j / TILE_N;
+                    const int tx_q = i / TILE_N;
+                    if ((qcm_v(ty_q, tx_q) & 1ULL) == 0ULL) {
+                        Kokkos::atomic_fetch_or(&qcm_v(ty_q, tx_q), 1ULL);
+                    }
                 }
             });
         });
@@ -11287,24 +11545,27 @@ void Gale3DDycore::init_metrics_and_workspace(double dt_init) {
             const int gi = ng + i;
             m_cor(j, i) = grid_.cfg.enable_coriolis ? static_cast<double>(h_cor(gj, gi)) : 0.0;
 
-            double wt = 0.0;
+            double wt_x = 0.0;
+            double wt_y = 0.0;
             if (w_dav > 0) {
                 if (use_dx) {
                     const int dist = std::min(i, nx - 1 - i);
                     if (dist < w_dav) {
                         const double r = (dist <= 0) ? 1.0 : static_cast<double>(w_dav - dist) / static_cast<double>(w_dav);
-                        wt = std::max(wt, r * r);
+                        const double s = std::sin(0.5 * phys::pi_num * r);
+                        wt_x = s * s * r;
                     }
                 }
                 if (use_dy) {
                     const int dist = std::min(j, ny - 1 - j);
                     if (dist < w_dav) {
                         const double r = (dist <= 0) ? 1.0 : static_cast<double>(w_dav - dist) / static_cast<double>(w_dav);
-                        wt = std::max(wt, r * r);
+                        const double s = std::sin(0.5 * phys::pi_num * r);
+                        wt_y = s * s * r;
                     }
                 }
             }
-            m_dav(j, i) = wt;
+            m_dav(j, i) = wt_x + wt_y - wt_x * wt_y;
         }
     }
 
@@ -11704,27 +11965,42 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
     const bool per_y = (grid_.cfg.bc_y == BoundaryType::Periodic);
     const bool has_moist = mcfg_.enable_microphysics;
 
-    auto u    = u_adv_;
-    auto v    = v_adv_;
-    auto w    = w_buf_;
-    auto thp  = thp_buf_;
-    auto s_qv = state.qv;
-    auto rdry = rho_dry_;
+    auto u      = u_adv_;
+    auto v      = v_adv_;
+    auto w      = w_buf_;
+    auto thp    = thp_buf_;
+    auto s_qv   = state.qv;
+    auto s_qc   = state.qc;
+    auto s_nc   = state.nc;
+    auto s_tke  = state.tke;
+    auto s_land = state.sfc.land_mask;
+    auto s_pblh = state.sfc.pblh;
+    auto rdry   = rho_dry_;
     // Alias 4 FP32 scratch views inside idle FP64 rhs_ & dphi_ + idle helm_.s_xkm1 (0 B extra VRAM!)
     static_assert(sizeof(double) == 2 * sizeof(float), "FP32 alias into FP64 scratch requires IEEE-754 double/float");
     const size_t n_cells = static_cast<size_t>(ny) * static_cast<size_t>(nx) * static_cast<size_t>(nz);
     float* rhs_f_ptr  = reinterpret_cast<float*>(rhs_.data());
     float* dphi_f_ptr = reinterpret_cast<float*>(dphi_.data());
     GaleView3DUnmanaged<float> km(rhs_f_ptr, ny, nx, nz);
-    GaleView3DUnmanaged<float> tmp_a(rhs_f_ptr + n_cells, ny, nx, nz);   // cell dry mass M_cell for conservative qv
+    GaleView3DUnmanaged<float> tmp_a(rhs_f_ptr + n_cells, ny, nx, nz);   // cell dry mass M_cell for conservative qv/qc
     GaleView3DUnmanaged<float> tend(dphi_f_ptr, ny, nx, nz);
     GaleView3DUnmanaged<float> tmp_b(dphi_f_ptr + n_cells, ny, nx, nz);  // fused second tendency / Filter6 scratch
-    auto qv_g = helm_.s_xkm1;  // idle FP32 GaleLayout view holding staged qv for fused (thp, qv) Smag!
-    auto g_dz = grid_.dz_s;
-    auto g_zs = grid_.z_s;
-    auto im2f = helm_.inv_m2_f;
-    auto m2d  = m_2d_;
-    const bool use_msf  = grid_.cfg.enable_map_factors;
+    auto qv_g    = helm_.s_xkm1;  // idle FP32 GaleLayout view holding staged qv/qc for fused Smag!
+    auto g_dz    = grid_.dz_s;
+    auto g_zs    = grid_.z_s;
+    auto g_htopo = grid_.h_topo;
+    auto im2f    = helm_.inv_m2_f;
+    auto m2d     = m_2d_;
+    auto qcm_v   = qcond_tile_mask_;
+    const bool use_msf    = grid_.cfg.enable_map_factors;
+    const bool has_qc     = has_moist && (s_qc.size() > 0);
+    const bool has_nc     = has_qc && (s_nc.size() > 0);
+    const bool has_tke    = (s_tke.size() > 0);
+    const bool update_qcm = has_qc && qcond_mask_valid_ && (grid_.cfg.n_ens == 1) && (qcm_v.size() > 0);
+    const float nc0_f     = static_cast<float>(mcfg_.p3_nc0);
+    const bool use_dav_x  = (grid_.cfg.bc_x == BoundaryType::Davies);
+    const bool use_dav_y  = (grid_.cfg.bc_y == BoundaryType::Davies);
+    const int  w_sp       = ((use_dav_x || use_dav_y) && mcfg_.davies_tau > 0.0) ? (mcfg_.davies_width - 4) : 0;
 
     const bool do_smag  = mcfg_.enable_turbulence && (mcfg_.smag_cs > 0.0 || mcfg_.k_min > 0.0);
     const bool do_diff6 = (diff_6th_factor_ > 0.0 && nx >= 8 && ny >= 8);
@@ -11733,22 +12009,30 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
 
     // Single monotonic pass of 6th-order filter (1x0.10 scalar / 1x0.06 UV; <= 0.16 for strict monotonicity):
     // doubles 4*dx convective core retention (tau: 40 -> 80 min) while keeping 2*dx damping tight (~9.5 min)
-    // and halving Filter6 bandwidth/ALU!
-    const Real fac    = do_diff6 ? static_cast<Real>(std::min(0.16, diff_6th_factor_)) : Real(0);
-    const Real fac_uv = do_diff6 ? static_cast<Real>(std::min(0.10, 0.6 * static_cast<double>(fac))) : Real(0);
+    // and halving Filter6 bandwidth/ALU! Over marine MBL (w_mbl > 0), fac_uv_lin (+0.08) unclips shear-locked 4-6*dx ripples.
+    const Real fac        = do_diff6 ? static_cast<Real>(std::min(0.16, diff_6th_factor_)) : Real(0);
+    const Real fac_uv     = do_diff6 ? static_cast<Real>(std::min(0.10, 0.6 * static_cast<double>(fac))) : Real(0);
+    const Real fac_uv_lin = (do_diff6 && fac_uv > Real(0))
+                                ? static_cast<Real>(0.08 * (static_cast<double>(fac_uv) / 0.06))
+                                : Real(0);
 
     if (do_smag) {
         // Track 3 Exp A: HRRR v4 (km_opt=4) / ICON-D2 2D horizontal Smagorinsky:
         // honor mcfg_.smag_cs directly (default 0.20, preserves 0.0 for Straka constant-K) and use
         // horizontal scalar Pr_t_horiz = 1.0 (Kh_h = Km) while keeping vertical Pr_t (3D LES / do_vert) untouched!
-        const float cs_smag  = (mcfg_.smag_cs > 0.0) ? static_cast<float>(mcfg_.smag_cs) : 0.0f;
-        const float cs2_dxdy = cs_smag * cs_smag * dx_f * dy_f;
-        const float inv_pr_h = static_cast<float>(1.0 / std::max(0.1, mcfg_.prandtl_t_horiz));
-        const float inv_pr_v = static_cast<float>(1.0 / std::max(0.1, mcfg_.prandtl_t));
-        const float k_min    = static_cast<float>(mcfg_.k_min);
-        const float dh_min   = std::min(dx_f, dy_f);
-        const float k_cap_h  = 0.10f * dh_min * dh_min / std::max(1.0f, dt_f);
-        const float k_cap_vf = 0.12f / std::max(1.0f, dt_f);
+        const float cs_smag       = (mcfg_.smag_cs > 0.0) ? static_cast<float>(mcfg_.smag_cs) : 0.0f;
+        const float cs2_dxdy      = cs_smag * cs_smag * dx_f * dy_f;
+        const float inv_pr_h      = static_cast<float>(1.0 / std::max(0.1, mcfg_.prandtl_t_horiz));
+        const float inv_pr_v      = static_cast<float>(1.0 / std::max(0.1, mcfg_.prandtl_t));
+        const float k_min         = static_cast<float>(mcfg_.k_min);
+        const float dh_min        = std::min(dx_f, dy_f);
+        const float dt_eff_f      = std::max(1.0f, dt_f);
+        const float k_cap_h       = 0.10f * dh_min * dh_min / dt_eff_f;
+        const float k_sp_amp      = 0.08f * dh_min * dh_min / dt_eff_f;
+        const float nu_div_mbl    = 0.030f * dh_min * dh_min / dt_eff_f;
+        const float k_div_budget  = 0.12f * dh_min * dh_min / dt_eff_f;
+        const float half_pi_sp    = 0.5f * static_cast<float>(phys::pi_num);
+        const float k_cap_vf      = 0.12f / dt_eff_f;
 
         Kokkos::parallel_for(
             "gale3d.smag2d_visc",
@@ -11771,7 +12055,44 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                 const float dh_t  = u_x - v_y;
                 const float dh_s  = u_y + v_x;
                 const float def_h = Kokkos::sqrt(dh_t * dh_t + dh_s * dh_s);
-                km(j, i, k) = Kokkos::min(k_cap_h * im2_c, k_min + (cs2_dxdy * im2_c) * def_h);
+                const float km_base = k_min + (cs2_dxdy * im2_c) * def_h;
+                float km_extra = 0.0f;
+
+                const float w_mbl = eval_marine_mbl_weight(e, k, j, i, ng, s_land, s_pblh, g_zs, g_htopo);
+                if (w_mbl > 0.0f && has_tke) {
+                    const int gj = ng + j, gi = ng + i;
+                    const float hp    = static_cast<float>(s_pblh(e, gj, gi));
+                    const float l_mbl = Kokkos::min(0.35f * dh_min, 0.5f * hp);
+                    const float tke_k = Kokkos::max(0.0f, static_cast<float>(s_tke(e, k, gj, gi)));
+                    km_extra += (w_mbl * 0.09f * l_mbl * Kokkos::sqrt(tke_k)) * im2_c;
+                }
+                if (w_sp > 0) {
+                    float s4_x = 0.0f;
+                    if (use_dav_x) {
+                        const int dx_r = Kokkos::min(i, nx - 1 - i);
+                        if (dx_r < w_sp) {
+                            const float rx = (dx_r <= 0) ? 1.0f : (static_cast<float>(w_sp - dx_r) / static_cast<float>(w_sp));
+                            const float sx = Kokkos::sin(half_pi_sp * rx);
+                            const float s2 = sx * sx;
+                            s4_x = s2 * s2;
+                        }
+                    }
+                    float s4_y = 0.0f;
+                    if (use_dav_y) {
+                        const int dy_r = Kokkos::min(j, ny - 1 - j);
+                        if (dy_r < w_sp) {
+                            const float ry = (dy_r <= 0) ? 1.0f : (static_cast<float>(w_sp - dy_r) / static_cast<float>(w_sp));
+                            const float sy = Kokkos::sin(half_pi_sp * ry);
+                            const float s2 = sy * sy;
+                            s4_y = s2 * s2;
+                        }
+                    }
+                    const float s4_sp = s4_x + s4_y - s4_x * s4_y;
+                    if (s4_sp > 0.0f) {
+                        km_extra += (k_sp_amp * im2_c) * s4_sp;
+                    }
+                }
+                km(j, i, k) = Kokkos::min(k_cap_h * im2_c, (km_extra > 0.0f) ? (km_base + km_extra) : km_base);
             });
 
         // Stage M_cell -> tmp_a and qv -> qv_g with 32x33 SRAM transpose on GPU (0 sector amp!)
@@ -11939,7 +12260,107 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                 });
         }
 
-        // 2. FFSL-5: Fused (u, v) Conservative Face-Averaged Km Flux Smag sharing km loads -> SRAM 2-subpass Filter6!
+        // 1b. Marine-MBL Moist-Conserved Horizontal qc (+ proportional nc) Mixing:
+        //     Reuses live tmp_a (M_cell), free qv_g (qc_orig), free tend (w_mbl), and free tmp_b (qc_smag)
+        //     with 0 B extra VRAM and strict 0-ULP no-write on LAND >= 0.5 and z_agl >= 1.30 * HPBL!
+        if (has_qc && s_land.extent(0) > 0 && s_pblh.extent(0) > 0) {
+            Kokkos::parallel_for(
+                "gale3d.stage_qc_wmbl",
+                make_gale_mixed_policy_3d(ny, nx, nz),
+                KOKKOS_LAMBDA(int j, int i, int k) {
+                    qv_g(j, i, k) = Kokkos::max(0.0f, static_cast<float>(s_qc(e, k, ng + j, ng + i)));
+                    tend(j, i, k) = eval_marine_mbl_weight(e, k, j, i, ng, s_land, s_pblh, g_zs, g_htopo);
+                });
+            Kokkos::parallel_for(
+                "gale3d.smag_tend_qc_mbl",
+                make_gale_policy_3d(ny, nx, nz),
+                KOKKOS_LAMBDA(int j, int i, int k) {
+                    const float wm_c = tend(j, i, k);
+                    const float qc0  = qv_g(j, i, k);
+                    if (wm_c <= 0.0f) {
+                        if (do_diff6) tmp_b(j, i, k) = qc0;
+                        return;
+                    }
+                    const int im = per_x ? ((i == 0) ? (nx - 1) : (i - 1)) : ((i > 0) ? (i - 1) : 0);
+                    const int ip = per_x ? ((i == nx - 1) ? 0 : (i + 1))   : ((i < nx - 1) ? (i + 1) : (nx - 1));
+                    const int jm = per_y ? ((j == 0) ? (ny - 1) : (j - 1)) : ((j > 0) ? (j - 1) : 0);
+                    const int jp = per_y ? ((j == ny - 1) ? 0 : (j + 1))   : ((j < ny - 1) ? (j + 1) : (ny - 1));
+                    const float im2_c  = use_msf ? im2f(j, i) : 1.0f;
+                    const float mc_msf = use_msf ? m2d(j, i) : 1.0f;
+
+                    const float kh_c = Kokkos::min(k_cap_h * im2_c, km(j, i, k) * inv_pr_h);
+                    const float kh_e = Kokkos::min(k_cap_h * (use_msf ? im2f(j, ip) : 1.0f), km(j, ip, k) * inv_pr_h);
+                    const float kh_w = Kokkos::min(k_cap_h * (use_msf ? im2f(j, im) : 1.0f), km(j, im, k) * inv_pr_h);
+                    const float kh_n = Kokkos::min(k_cap_h * (use_msf ? im2f(jp, i) : 1.0f), km(jp, i, k) * inv_pr_h);
+                    const float kh_s = Kokkos::min(k_cap_h * (use_msf ? im2f(jm, i) : 1.0f), km(jm, i, k) * inv_pr_h);
+                    const float ke = 0.5f * (kh_c + kh_e);
+                    const float kw = 0.5f * (kh_c + kh_w);
+                    const float kn = 0.5f * (kh_c + kh_n);
+                    const float ks = 0.5f * (kh_c + kh_s);
+
+                    const float m_e_f = use_msf ? (0.5f * (mc_msf + m2d(j, ip))) : 1.0f;
+                    const float m_w_f = use_msf ? (0.5f * (mc_msf + m2d(j, im))) : 1.0f;
+                    const float m_n_f = use_msf ? (0.5f * (mc_msf + m2d(jp, i))) : 1.0f;
+                    const float m_s_f = use_msf ? (0.5f * (mc_msf + m2d(jm, i))) : 1.0f;
+
+                    const float mc = tmp_a(j, i, k);
+                    const float we = Kokkos::min(wm_c, tend(j, ip, k));
+                    const float ww = Kokkos::min(tend(j, im, k), wm_c);
+                    const float wn = Kokkos::min(wm_c, tend(jp, i, k));
+                    const float ws = Kokkos::min(tend(jm, i, k), wm_c);
+
+                    const float mf_e = we * Kokkos::min(mc, tmp_a(j, ip, k));
+                    const float mf_w = ww * Kokkos::min(tmp_a(j, im, k), mc);
+                    const float mf_n = wn * Kokkos::min(mc, tmp_a(jp, i, k));
+                    const float mf_s = ws * Kokkos::min(tmp_a(jm, i, k), mc);
+
+                    const float fx_e = mf_e * (ke * (m_e_f * m_e_f)) * (qv_g(j, ip, k) - qc0) * inv_dx2_f;
+                    const float fx_w = mf_w * (kw * (m_w_f * m_w_f)) * (qc0 - qv_g(j, im, k)) * inv_dx2_f;
+                    const float fy_n = mf_n * (kn * (m_n_f * m_n_f)) * (qv_g(jp, i, k) - qc0) * inv_dy2_f;
+                    const float fy_s = mf_s * (ks * (m_s_f * m_s_f)) * (qc0 - qv_g(jm, i, k)) * inv_dy2_f;
+                    const float qcn  = Kokkos::max(0.0f, qc0 + (dt_f / mc) * ((fx_e - fx_w) + (fy_n - fy_s)));
+
+                    if (do_diff6) {
+                        tmp_b(j, i, k) = qcn;
+                    } else {
+                        const int gj = ng + j, gi = ng + i;
+                        const StorageReal qc_st = static_cast<StorageReal>(qcn);
+                        s_qc(e, k, gj, gi) = qc_st;
+                        if constexpr (sizeof(StorageReal) < sizeof(float)) {
+                            const float dq_bf16 = qcn - static_cast<float>(qc_st);
+                            if (dq_bf16 != 0.0f) {
+                                s_qv(e, k, gj, gi) = Kokkos::max(Real(0.0), s_qv(e, k, gj, gi) + static_cast<Real>(dq_bf16));
+                            }
+                        }
+                        if (has_nc) {
+                            float ncn = 0.0f;
+                            if (qcn > 1.0e-10f) {
+                                const float nco = static_cast<float>(s_nc(e, k, gj, gi));
+                                if (qc0 > 1.0e-9f && nco > 0.0f) {
+                                    ncn = Kokkos::min(5.0f * nc0_f, nco * (qcn / qc0));
+                                } else {
+                                    ncn = nc0_f * Kokkos::min(1.0f, qcn * 1.0e4f);
+                                }
+                            }
+                            s_nc(e, k, gj, gi) = static_cast<StorageReal>(ncn);
+                        }
+                        if (update_qcm && qcn > 1.0e-10f) {
+                            const int ty_q = j / TILE_N, tx_q = i / TILE_N;
+                            if ((qcm_v(ty_q, tx_q) & 1ULL) == 0ULL) {
+                                Kokkos::atomic_fetch_or(&qcm_v(ty_q, tx_q), 1ULL);
+                            }
+                        }
+                    }
+                });
+            if (do_diff6) {
+                diff6_qc_mw_1pass_sram_dev(
+                    "gale3d.diff6_qc_1p_sram", tmp_b, qv_g, tend, tmp_a,
+                    s_qc, s_nc, s_qv, qcm_v, update_qcm, has_nc, nc0_f,
+                    e, ny, nx, nz, ng, per_x, per_y, fac);
+            }
+        }
+
+        // 2. FFSL-5: Fused (u, v) Conservative Face-Averaged Km Flux Smag (+ Marine-MBL Irrotational C-Grid Div Damping) -> SRAM Filter6!
         Kokkos::parallel_for(
             "gale3d.smag_tend_uv",
             make_gale_policy_3d(ny, nx, nz),
@@ -11956,6 +12377,7 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                 const float km_s  = km(js, i, k);
                 const float km_n  = km(jp, i, k);
                 const float km_e  = km(j, ip, k);
+                const float wm_c  = eval_marine_mbl_weight(e, k, j, i, ng, s_land, s_pblh, g_zs, g_htopo);
 
                 // u-face (j, i)
                 const float uc = static_cast<float>(u(j, i, k));
@@ -11967,10 +12389,27 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                     const float ku_n = 0.5f * (ku_c + 0.5f * (km_n + km(jp, il, k)));
                     const float ku_s = 0.5f * (ku_c + 0.5f * (km(jm, i, k) + km(jm, il, k)));
                     const float m_fu = use_msf ? (0.5f * (m2d(j, il) + m2d(j, i))) : 1.0f;
-                    float tu = (m_fu * m_fu) * ((km_c * (static_cast<float>(u(j, i + 1, k)) - uc) -
-                                                 km_w * (uc - static_cast<float>(u(j, im_u, k)))) * inv_dx2_f +
-                                                (ku_n * (static_cast<float>(u(jp, i, k)) - uc) -
-                                                 ku_s * (uc - static_cast<float>(u(jm, i, k)))) * inv_dy2_f);
+                    const float m2_u = m_fu * m_fu;
+                    float tu = m2_u * ((km_c * (static_cast<float>(u(j, i + 1, k)) - uc) -
+                                        km_w * (uc - static_cast<float>(u(j, im_u, k)))) * inv_dx2_f +
+                                       (ku_n * (static_cast<float>(u(jp, i, k)) - uc) -
+                                        ku_s * (uc - static_cast<float>(u(jm, i, k)))) * inv_dy2_f);
+                    if (wm_c > 0.0f) {
+                        const float wm_w = eval_marine_mbl_weight(e, k, j, im_u, ng, s_land, s_pblh, g_zs, g_htopo);
+                        const float wu   = Kokkos::min(wm_c, wm_w);
+                        if (wu > 0.0f) {
+                            const float nu_eff = Kokkos::min(wu * nu_div_mbl, Kokkos::max(0.0f, k_div_budget - m2_u * ku_c));
+                            if (nu_eff > 0.0f) {
+                                const float mc_c  = use_msf ? m2d(j, i) : 1.0f;
+                                const float mc_w  = use_msf ? m2d(j, im_u) : 1.0f;
+                                const float div_c = mc_c * ((static_cast<float>(u(j, i + 1, k)) - uc) * inv_dx_f +
+                                                            (static_cast<float>(v(j + 1, i, k)) - static_cast<float>(v(j, i, k))) * inv_dy_f);
+                                const float div_w = mc_w * ((uc - static_cast<float>(u(j, im_u, k))) * inv_dx_f +
+                                                            (static_cast<float>(v(j + 1, im_u, k)) - static_cast<float>(v(j, im_u, k))) * inv_dy_f);
+                                tu += (nu_eff / m_fu) * (div_c - div_w) * inv_dx_f;
+                            }
+                        }
+                    }
                     if (do_vert) {
                         const int gj = ng + j, gi = ng + i;
                         const float dzk = static_cast<float>(g_dz(k, gj, gi));
@@ -11994,10 +12433,27 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                     const float kv_e = 0.5f * (kv_c + 0.5f * (km_e + km(js, ip, k)));
                     const float kv_w = 0.5f * (kv_c + 0.5f * (km(j, im, k) + km(js, im, k)));
                     const float m_fv = use_msf ? (0.5f * (m2d(js, i) + m2d(j, i))) : 1.0f;
-                    float tv = (m_fv * m_fv) * ((kv_e * (static_cast<float>(v(j, ip, k)) - vc) -
-                                                 kv_w * (vc - static_cast<float>(v(j, im, k)))) * inv_dx2_f +
-                                                (km_c * (static_cast<float>(v(j + 1, i, k)) - vc) -
-                                                 km_s * (vc - static_cast<float>(v(jm_v, i, k)))) * inv_dy2_f);
+                    const float m2_v = m_fv * m_fv;
+                    float tv = m2_v * ((kv_e * (static_cast<float>(v(j, ip, k)) - vc) -
+                                        kv_w * (vc - static_cast<float>(v(j, im, k)))) * inv_dx2_f +
+                                       (km_c * (static_cast<float>(v(j + 1, i, k)) - vc) -
+                                        km_s * (vc - static_cast<float>(v(jm_v, i, k)))) * inv_dy2_f);
+                    if (wm_c > 0.0f) {
+                        const float wm_s = eval_marine_mbl_weight(e, k, jm_v, i, ng, s_land, s_pblh, g_zs, g_htopo);
+                        const float wv   = Kokkos::min(wm_c, wm_s);
+                        if (wv > 0.0f) {
+                            const float nu_eff = Kokkos::min(wv * nu_div_mbl, Kokkos::max(0.0f, k_div_budget - m2_v * kv_c));
+                            if (nu_eff > 0.0f) {
+                                const float mc_c  = use_msf ? m2d(j, i) : 1.0f;
+                                const float mc_s  = use_msf ? m2d(jm_v, i) : 1.0f;
+                                const float div_c = mc_c * ((static_cast<float>(u(j, i + 1, k)) - static_cast<float>(u(j, i, k))) * inv_dx_f +
+                                                            (static_cast<float>(v(j + 1, i, k)) - vc) * inv_dy_f);
+                                const float div_s = mc_s * ((static_cast<float>(u(jm_v, i + 1, k)) - static_cast<float>(u(jm_v, i, k))) * inv_dx_f +
+                                                            (vc - static_cast<float>(v(jm_v, i, k))) * inv_dy_f);
+                                tv += (nu_eff / m_fv) * (div_c - div_s) * inv_dy_f;
+                            }
+                        }
+                    }
                     if (do_vert) {
                         const int gj = ng + j, gi = ng + i;
                         const float dzk = static_cast<float>(g_dz(k, gj, gi));
@@ -12012,8 +12468,10 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                 }
             });
         if (do_diff6) {
-            diff6_u_1pass_sram_dev("gale3d.diff6_u_1p_sram", tend,  u, ny, nx, nz, per_x, per_y, fac_uv);
-            diff6_v_1pass_sram_dev("gale3d.diff6_v_1p_sram", tmp_b, v, ny, nx, nz, per_x, per_y, fac_uv);
+            diff6_u_1pass_sram_dev("gale3d.diff6_u_1p_sram", tend,  u, ny, nx, nz, per_x, per_y, fac_uv,
+                                   e, ng, fac_uv_lin, s_land, s_pblh, g_zs, g_htopo);
+            diff6_v_1pass_sram_dev("gale3d.diff6_v_1p_sram", tmp_b, v, ny, nx, nz, per_x, per_y, fac_uv,
+                                   e, ng, fac_uv_lin, s_land, s_pblh, g_zs, g_htopo);
         } else {
             Kokkos::parallel_for(
                 "gale3d.smag_apply_u",
@@ -12086,8 +12544,10 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
             KOKKOS_LAMBDA(int j, int i, int k) {
                 w(j, i, k) = static_cast<Real>(tmp_b(j, i, k));
             });
-        apply_diff6_u_faces(u, tend, ny, nx, 0, nz, per_x, per_y, fac_uv);
-        apply_diff6_v_faces(v, tend, ny, nx, 0, nz, per_x, per_y, fac_uv);
+        apply_diff6_u_faces(u, tend, ny, nx, 0, nz, per_x, per_y, fac_uv,
+                            e, ng, fac_uv_lin, s_land, s_pblh, g_zs, g_htopo);
+        apply_diff6_v_faces(v, tend, ny, nx, 0, nz, per_x, per_y, fac_uv,
+                            e, ng, fac_uv_lin, s_land, s_pblh, g_zs, g_htopo);
         if (has_moist) {
             Kokkos::parallel_for(
                 "gale3d.stage_qv_mass_nd",
@@ -12100,6 +12560,21 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                     tmp_b(j, i, k) = static_cast<float>(s_qv(e, k, gj, gi));
                 });
             diff6_qv_mw_to_state_dev("gale3d.diff6_qv_nd1", tmp_b, s_qv, tmp_a, e, ny, nx, nz, ng, per_x, per_y, fac);
+            if (has_qc && s_land.extent(0) > 0 && s_pblh.extent(0) > 0) {
+                Kokkos::parallel_for(
+                    "gale3d.stage_qc_wmbl_nd",
+                    make_gale_mixed_policy_3d(ny, nx, nz),
+                    KOKKOS_LAMBDA(int j, int i, int k) {
+                        const float qco = Kokkos::max(0.0f, static_cast<float>(s_qc(e, k, ng + j, ng + i)));
+                        qv_g(j, i, k)  = qco;
+                        tmp_b(j, i, k) = qco;
+                        tend(j, i, k)  = eval_marine_mbl_weight(e, k, j, i, ng, s_land, s_pblh, g_zs, g_htopo);
+                    });
+                diff6_qc_mw_1pass_sram_dev(
+                    "gale3d.diff6_qc_nd1_sram", tmp_b, qv_g, tend, tmp_a,
+                    s_qc, s_nc, s_qv, qcm_v, update_qcm, has_nc, nc0_f,
+                    e, ny, nx, nz, ng, per_x, per_y, fac);
+            }
         }
     }
 }
@@ -18174,10 +18649,33 @@ void Gale3DDycore::apply_davies_lbc(State& state, double dt) {
             KOKKOS_LAMBDA(int e, int k, int j, int i) {
                 const double wt = dav(j, i);
                 if (wt <= 0.0) return;
+                auto eval_cand_d_fac = [&](int jj, int ii) -> double {
+                    const double f_base = Kokkos::min(1.0, dt_inv_tau * dav(jj, ii));
+                    double r6_x = 0.0;
+                    if (use_dx) {
+                        const int dx_d = Kokkos::min(ii, nx - 1 - ii);
+                        if (dx_d < w_dav) {
+                            const double r  = (dx_d <= 0) ? 1.0 : static_cast<double>(w_dav - dx_d) / static_cast<double>(w_dav);
+                            const double r2 = r * r;
+                            r6_x = r2 * r2 * r2;
+                        }
+                    }
+                    double r6_y = 0.0;
+                    if (use_dy) {
+                        const int dy_d = Kokkos::min(jj, ny - 1 - jj);
+                        if (dy_d < w_dav) {
+                            const double r  = (dy_d <= 0) ? 1.0 : static_cast<double>(w_dav - dy_d) / static_cast<double>(w_dav);
+                            const double r2 = r * r;
+                            r6_y = r2 * r2 * r2;
+                        }
+                    }
+                    const double r6 = r6_x + r6_y - r6_x * r6_y;
+                    return Kokkos::min(1.0, f_base + (1.0 - f_base) * r6);
+                };
                 const bool on_x_rim = use_dx && (i == 0 || i == nx - 1);
                 const bool on_y_rim = use_dy && (j == 0 || j == ny - 1);
-                // Clamp outermost dist==0 boundary cell & outer normal face to fac=1.0 (eliminates rim runaway)
-                const double fac = (on_x_rim || on_y_rim) ? 1.0 : Kokkos::min(1.0, dt_inv_tau * wt);
+                // Smooth C^2 Cand-D Davies relaxation + outer r^6 closure (eliminates 1.0 -> 0.27 step shock & corner crease)
+                const double fac = (on_x_rim || on_y_rim) ? 1.0 : eval_cand_d_fac(j, i);
                 const Real f_r   = static_cast<Real>(fac);
                 const int gj = ng + j;
                 const int gi = ng + i;
@@ -18256,7 +18754,7 @@ void Gale3DDycore::apply_davies_lbc(State& state, double dt) {
                 // Symmetric face relaxation: outer faces (i=0, i=nx; j=0, j=ny) clamped to 1.0,
                 // while interior face i=nx-1 matches mirror face i=1 (and j=ny-1 matches j=1).
                 const Real fu_w = (use_dx && i == nx - 1 && !on_y_rim && nx > 1)
-                                      ? static_cast<Real>(Kokkos::min(1.0, dt_inv_tau * dav(j, nx - 2)))
+                                      ? static_cast<Real>(eval_cand_d_fac(j, nx - 2))
                                       : f_r;
                 const Real u_tw = u_tgt(k, gj, gi);
                 u(e, k, gj, gi) = (fu_w >= Real(1.0)) ? u_tw : (u(e, k, gj, gi) + fu_w * (u_tw - u(e, k, gj, gi)));
@@ -18266,7 +18764,7 @@ void Gale3DDycore::apply_davies_lbc(State& state, double dt) {
                     u(e, k, gj, gi + 1) = (fu_e >= Real(1.0)) ? u_te : (u(e, k, gj, gi + 1) + fu_e * (u_te - u(e, k, gj, gi + 1)));
                 }
                 const Real fv_s = (use_dy && j == ny - 1 && !on_x_rim && ny > 1)
-                                      ? static_cast<Real>(Kokkos::min(1.0, dt_inv_tau * dav(ny - 2, i)))
+                                      ? static_cast<Real>(eval_cand_d_fac(ny - 2, i))
                                       : f_r;
                 const Real v_ts = v_tgt(k, gj, gi);
                 v(e, k, gj, gi) = (fv_s >= Real(1.0)) ? v_ts : (v(e, k, gj, gi) + fv_s * (v_ts - v(e, k, gj, gi)));
