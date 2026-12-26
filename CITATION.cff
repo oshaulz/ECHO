@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+title: "ECHO: Explicit Convection & Hydrodynamics Optimizer"
+message: "If you use ECHO in your research, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: Owen
+    family-names: Shaule
+version: "5.3.5"
+license: MIT
+repository-code: "https://github.com/oshaulz/ECHO"
+abstract: >-
+  GPU-native, convection-allowing numerical weather prediction (NWP) and
+  hybrid ensemble-variational data assimilation (DA) system written in C++20
+  on Kokkos with zero external physics, linear-algebra, or machine-learning
+  library dependencies.
+keywords:
+  - numerical weather prediction
+  - convection-allowing model
+  - data assimilation
+  - hybrid EnVar
+  - atmospheric physics
+  - GPU computing
+  - Kokkos
+  - C++20
