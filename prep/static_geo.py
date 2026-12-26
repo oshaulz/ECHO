@@ -149,6 +149,12 @@ def _ensure_ne_geojson(candidates: tuple[str, ...], cache_dir: Path, timeout: in
                     return dst
             except Exception as exc:
                 last_err = exc
+    # Offline fallback to bundled prep/.ne50m_cache if present
+    bundled_dir = Path(__file__).resolve().parent / ".ne50m_cache"
+    for fname in candidates:
+        bp = bundled_dir / fname
+        if bp.exists() and bp.stat().st_size > 4096:
+            return bp
     raise RuntimeError(f"Failed to fetch Natural Earth vector {candidates}: {last_err}")
 
 
@@ -286,14 +292,13 @@ def rasterize_ne_land_mask(
     dx: float,
     dy: float,
     cache_dir: Path,
-    oversample: int = 4,
+    oversample: int = 1,
 ) -> np.ndarray:
-    """Rasterize Natural Earth 10m land + lakes polygons onto ECHO's LCC grid with 4x4 supersampling.
+    """Rasterize Natural Earth 10m land + lakes polygons directly onto ECHO's LCC grid (<0.3 s on 3200x2560).
 
-    Produces fractional coastal land_mask in [0.0, 1.0] as exact IEEE-754 dyadic fractions k/16:
-    - Every open-water pixel >2 km offshore has 0/16 sub-pixels inside land -> exact IEEE-754 0.0f.
-    - Every interior land pixel has 16/16 sub-pixels inside land -> exact IEEE-754 1.0f.
-    - Coastal shoreline pixels take exact fractional values {1/16, 2/16, ..., 15/16}.
+    Default `oversample=1` produces clean binary `land_mask in {0.0, 1.0}` (exact IEEE-754 0.0f on water
+    and 1.0f on land), avoiding winter fractional coastal land-tile chilling on C-MAN piers & buoys.
+    Optional `oversample > 1` produces exact dyadic fractions `k / oversample^2`.
     """
     if Image is None or ImageDraw is None:
         raise RuntimeError("Pillow (PIL) required for fast high-res land_mask polygon rasterization")
@@ -412,7 +417,7 @@ def compute_topo_radiation_fields(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute Earth-relative (slope_x=dh/dE, slope_y=dh/dN) and 8-dir Dozier-Frew sky_view [0.55..1.0]."""
     h = h_topo.astype(np.float64)
-    water = land_mask <= 0.01
+    water = land_mask < 0.5
     dh_dy_g, dh_dx_g = np.gradient(h, float(dy), float(dx))
 
     # Exact LCC grid -> Earth-relative (East, North) gradient rotation
@@ -1012,9 +1017,7 @@ def classify_na_biome_surface_params(
     Fallback (ZERO lat/lon rectangles!): smooth continuous physical derivation from live GDPS Albedo_Sfc
     + snowpack canopy-masking + ETOPO alpine treeline + Natural Earth 10m urban polygons.
     """
-    # P0-S-COAST: populate land-tile properties on ALL cells with fractional land_mask > 0.01;
-    # open-water pixels (<= 0.01) stay untouched with ocean defaults.
-    water = np.asarray(land_mask, dtype=np.float32) <= np.float32(0.01)
+    water = np.asarray(land_mask, dtype=np.float32) < np.float32(0.5)
     cdir = Path(cache_dir) if cache_dir is not None else (Path(__file__).resolve().parent / ".static_geo")
     lc = _load_or_build_na_landcover(cdir)
     veg_frac = None

@@ -587,7 +587,7 @@ def plot_dashboard(scorecard: dict, out_png: Path) -> None:
 
     fig, axes = plt.subplots(2, 3, figsize=(18.5, 10.4), dpi=160)
     fig.suptitle(
-        f"ECHO v5.3.4 ({scorecard['meta']['domain']}, {scorecard['meta']['init_utc']}) vs. Operational NOAA HRRR & Blind Obs",
+        f"ECHO v5.3.5 ({scorecard['meta']['domain']}, {scorecard['meta']['init_utc']}) vs. Operational NOAA HRRR & Blind Obs",
         fontsize=13.5, fontweight="bold", y=0.985, color="#0f172a",
     )
 
@@ -597,7 +597,7 @@ def plot_dashboard(scorecard: dict, out_png: Path) -> None:
     if rleads:
         xr = np.arange(len(rleads))
         ev = [scorecard["radar"][l]["echo"]["fss40_35"] for l in rleads]
-        ax.bar(xr - w / 2, ev, w, color="#2563eb", label="ECHO v5.3.4 (2 km)")
+        ax.bar(xr - w / 2, ev, w, color="#2563eb", label="ECHO v5.3.5 (2 km)")
         h_idx = [i for i, l in enumerate(rleads) if scorecard["radar"][l].get("hrrr") is not None]
         if h_idx:
             hv = [scorecard["radar"][rleads[i]]["hrrr"]["fss40_35"] for i in h_idx]
@@ -651,7 +651,7 @@ def plot_dashboard(scorecard: dict, out_png: Path) -> None:
 
     # (d) T2m RMSE
     ax = axes[1, 0]
-    _plot_sfc_pair(ax, "T2m", "#2563eb", "#0f172a", "ECHO v5.3.4 T2m RMSE", "HRRR T2m RMSE")
+    _plot_sfc_pair(ax, "T2m", "#2563eb", "#0f172a", "ECHO v5.3.5 T2m RMSE", "HRRR T2m RMSE")
     ax.set_xticks(x); ax.set_xticklabels(lbls, fontsize=8.0)
     ax.set_ylabel("Blind T2m RMSE (K)")
     ax.set_title("(d) Blind Surface T2m RMSE (f003–f018 vs HRRR + Extended)")
@@ -681,7 +681,7 @@ def plot_dashboard(scorecard: dict, out_png: Path) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Score ECHO v5.3.4 forecast head-to-head vs Operational NOAA HRRR + extended blind MADIS/MRMS")
+    ap = argparse.ArgumentParser(description="Score ECHO v5.3.5 forecast head-to-head vs Operational NOAA HRRR + extended blind MADIS/MRMS")
     ap.add_argument("--repo-root", default=".")
     ap.add_argument("--forecast-nc", required=True)
     ap.add_argument("--init-utc", required=True, help="Free forecast start UTC (e.g. 2026-12-05T03:00:00Z)")
@@ -930,7 +930,7 @@ def main() -> int:
             )
 
     # 3) Blind Surface METAR/SWOB/Buoy Verification (head-to-head vs HRRR + extended ECHO-only vs MADIS/SWOB)
-    print("\n=== 3. BLIND SURFACE VERIFICATION (ECHO v5.3.4 vs HRRR + Extended MADIS/SWOB) ===", flush=True)
+    print("\n=== 3. BLIND SURFACE VERIFICATION (ECHO v5.3.5 vs HRRR + Extended MADIS/SWOB) ===", flush=True)
     bbox_conus = (float(lat_b.min()), float(lon_b.min()), float(lat_b.max()), float(lon_b.max()))
     for l in leads:
         vutc = init_utc + timedelta(hours=l)

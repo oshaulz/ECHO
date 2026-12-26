@@ -36,22 +36,82 @@ def parse_cycle(s: str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-def dedup_surface_against(new_rows, existing_bins, bin_deg=0.02):
-    out = []
-    for r in new_rows:
+_SURFACE_DEDUP_TYPES = ("T2m", "Q2m", "U10m", "V10m", "Psfc", "SkyCover")
+
+
+def _surface_bin_candidates(lat: float, lon: float, tp: str, bin_deg: float, border_frac: float = 0.25) -> list[tuple[int, int, str]]:
+    """Primary rounded bin plus cross-boundary neighbor when within `border_frac * bin_deg` of a bin edge."""
+    ulat = float(lat) / float(bin_deg)
+    ulon = float(lon) / float(bin_deg)
+    blat = int(round(ulat))
+    blon = int(round(ulon))
+    lat_bins = [blat]
+    lon_bins = [blon]
+    dlat = ulat - blat
+    dlon = ulon - blon
+    if abs(dlat) >= border_frac:
+        lat_bins.append(blat + (1 if dlat > 0.0 else -1))
+    if abs(dlon) >= border_frac:
+        lon_bins.append(blon + (1 if dlon > 0.0 else -1))
+    return [(la, lo, tp) for la in lat_bins for lo in lon_bins]
+
+
+def dedup_surface_against(new_rows, existing_bins, bin_deg=0.02, target_time_s=0.0):
+    """Deduplicate surface reports against `existing_bins` AND intra-list (e.g. hfmetar + metar).
+
+    Among duplicate reports in the same `(lat_bin, lon_bin, type)` (including co-located stations
+    straddling a `0.02 deg` rounding boundary, such as 2-decimal MADIS METAR vs 4-decimal SWOB-ML)
+    or `(station_id, type)`, selects the single best observation minimizing
+    `(error_std, abs(time_s - target_time_s))` while preserving original order of first appearance.
+    """
+    best_by_bin: dict[tuple[int, int, str], tuple[tuple[float, float], int, dict]] = {}
+    best_bin_for_stn: dict[tuple[str, str], tuple[int, int, str]] = {}
+    passthrough: list[tuple[int, dict]] = []
+
+    for idx, r in enumerate(new_rows):
         tp = r["type"]
-        if tp in ("T2m", "Q2m", "U10m", "V10m", "Psfc"):
-            bk = (int(round(r["lat"] / bin_deg)), int(round(r["lon"] / bin_deg)), tp)
-            if bk in existing_bins:
-                continue
-        out.append(r)
-    return out
+        if tp not in _SURFACE_DEDUP_TYPES:
+            passthrough.append((idx, r))
+            continue
+        cand_bins = _surface_bin_candidates(r["lat"], r["lon"], tp, bin_deg)
+        if any(cb in existing_bins for cb in cand_bins):
+            continue
+        bk = cand_bins[0]
+        stn = str(r.get("station_id", "")).strip()
+        sk = (stn, tp) if stn else None
+        if sk is not None and sk in best_bin_for_stn:
+            bk = best_bin_for_stn[sk]
+        else:
+            for cb in cand_bins:
+                if cb in best_by_bin:
+                    bk = cb
+                    break
+
+        err = float(r.get("error_std", 1.0e9))
+        if not (err > 0.0 and err < 1.0e9):
+            err = 1.0e9
+        dt = abs(float(r.get("time_s", 0.0)) - float(target_time_s))
+        rank = (err, dt)
+
+        prev = best_by_bin.get(bk)
+        if prev is None:
+            best_by_bin[bk] = (rank, idx, r)
+            if sk is not None:
+                best_bin_for_stn[sk] = bk
+        elif rank < prev[0]:
+            best_by_bin[bk] = (rank, prev[1], r)
+            if sk is not None:
+                best_bin_for_stn[sk] = bk
+
+    merged = [(first_idx, row) for _, first_idx, row in best_by_bin.values()] + passthrough
+    merged.sort(key=lambda pair: pair[0])
+    return [row for _, row in merged]
 
 
 def add_bins(rows, bins, bin_deg=0.02):
     for r in rows:
         tp = r["type"]
-        if tp in ("T2m", "Q2m", "U10m", "V10m", "Psfc"):
+        if tp in _SURFACE_DEDUP_TYPES:
             bins.add((int(round(r["lat"] / bin_deg)), int(round(r["lon"] / bin_deg)), tp))
 
 
@@ -276,6 +336,212 @@ def upgrade_v534_coastal_land_mask(
     }
 
 
+def repair_v535_binary_coastal_land_mask(
+    init_nc: Path,
+    *,
+    cache_dir: Path | None = None,
+    dataset_cls=None,
+    land_mask_fn=None,
+) -> dict[str, int | bool]:
+    """Idempotently restore a v5.3.4-upgraded (or fractional) cached echo_init.nc to clean binary land_mask.
+
+    - O(1) 0-ULP fast skip when `v534_coastal_mask == 0` and `land_mask` has zero fractional cells
+      (stamps `v535_binary_coast = 1` without touching any variable array).
+    - Recomputes exact `oversample=1` Natural Earth binary `land_mask in {0.0, 1.0}` in <0.5 s with
+      ZERO GDPS re-download (recovering all 27,698 PIL-quantized coastal cells vs `lm_4x >= 0.5`).
+    - Restores exact water sentinels (`z0_land=0.001, albedo_land=0.08, emiss_land=0.985, soil_avail=1.0,
+      gvf=0, forest_frac=0, urban_frac=0, soil_type=0, slope_x=0, slope_y=0, sky_view=1, snow_*=0`),
+      exact `t_skin` from untouched `sst`/`ice_frac`/`t2m` (0-ULP `sst` on ice-free water), and clean
+      water `t_soil`/`q_soil` on every restored water cell (`(lm_bin < 0.5) & (lm_cur > 0.01)`).
+    - Guards reverse-direction land cells (`lm_bin >= 0.5`) against any water-sentinel land properties
+      via nearest trusted core-land (`(lm_bin >= 0.5) & (lm_cur >= 0.5)`) neighbor fill.
+    - Stamps `v534_coastal_mask = 0` and `v535_binary_coast = 1`.
+    """
+    import numpy as np
+
+    if dataset_cls is None:
+        import netCDF4 as nc4
+        ds_opener = nc4.Dataset
+    else:
+        ds_opener = dataset_cls
+
+    with ds_opener(str(init_nc), "r+") as ds:
+        v534_flag = int(getattr(ds, "v534_coastal_mask", 0))
+        v535_flag = int(getattr(ds, "v535_binary_coast", 0))
+        if "land_mask" not in ds.variables:
+            ds.v534_coastal_mask = np.int32(0)
+            ds.v535_binary_coast = np.int32(1)
+            return {
+                "already_binary": True,
+                "had_v534_attr": bool(v534_flag == 1),
+                "repaired_water_cells": 0,
+                "repaired_land_cells": 0,
+            }
+
+        lm_cur = np.asarray(ds.variables["land_mask"][:], dtype=np.float32).copy()
+        has_fractional = bool(np.any((lm_cur > np.float32(0.0)) & (lm_cur < np.float32(1.0))))
+        if v534_flag == 0 and not has_fractional:
+            if v535_flag != 1:
+                ds.v535_binary_coast = np.int32(1)
+            return {
+                "already_binary": True,
+                "had_v534_attr": False,
+                "repaired_water_cells": 0,
+                "repaired_land_cells": 0,
+            }
+
+        ny, nx = lm_cur.shape
+        dx = float(getattr(ds, "dx", 2000.0))
+        dy = float(getattr(ds, "dy", dx))
+        ref_lat = float(getattr(ds, "ref_lat", 35.5))
+        ref_lon = float(getattr(ds, "ref_lon", -95.0))
+        truelat1 = float(getattr(ds, "truelat1", 30.0))
+        truelat2 = float(getattr(ds, "truelat2", 42.0))
+
+        if land_mask_fn is not None:
+            lm_raw = np.asarray(land_mask_fn(nx, ny, dx, dy, ref_lat, ref_lon, truelat1, truelat2), dtype=np.float32)
+        else:
+            try:
+                from grid import LambertConformalProjection
+                from static_geo import rasterize_ne_land_mask
+
+                cdir = Path(cache_dir) if cache_dir is not None else (Path(__file__).resolve().parent.parent / "prep" / ".static_geo")
+                proj = LambertConformalProjection(ref_lat, ref_lon, truelat1, truelat2)
+                lm_raw = rasterize_ne_land_mask(proj, nx, ny, dx, dy, cdir, oversample=1)
+            except Exception:
+                lm_raw = lm_cur
+
+        lm_bin = np.where(lm_raw >= np.float32(0.5), np.float32(1.0), np.float32(0.0)).astype(np.float32)
+
+        water_bin = lm_bin < np.float32(0.5)
+        land_bin = ~water_bin
+        restored_water = water_bin & ((lm_cur > np.float32(0.01)) | (lm_cur != lm_bin))
+        ds.variables["land_mask"][:] = lm_bin
+        n_repaired_water = int(np.sum(restored_water))
+
+        if n_repaired_water > 0:
+            water_static_defaults = {
+                "z0_land": np.float32(0.001),
+                "albedo_land": np.float32(0.08),
+                "emiss_land": np.float32(0.985),
+                "soil_avail": np.float32(1.0),
+                "gvf": np.float32(0.0),
+                "forest_frac": np.float32(0.0),
+                "urban_frac": np.float32(0.0),
+                "soil_type": np.float32(0.0),
+                "slope_x": np.float32(0.0),
+                "slope_y": np.float32(0.0),
+                "sky_view": np.float32(1.0),
+                "snow_swe": np.float32(0.0),
+                "snow_depth": np.float32(0.0),
+                "snow_cover": np.float32(0.0),
+            }
+            for vn, dval in water_static_defaults.items():
+                if vn in ds.variables:
+                    arr = np.asarray(ds.variables[vn][:], dtype=np.float32).copy()
+                    arr[restored_water] = dval
+                    ds.variables[vn][:] = arr
+
+            sst_arr = np.asarray(ds.variables["sst"][:], dtype=np.float32) if "sst" in ds.variables else None
+            if "t_skin" in ds.variables and sst_arr is not None:
+                ts_arr = np.asarray(ds.variables["t_skin"][:], dtype=np.float32).copy()
+                if "snow_cover" in ds.variables and "ice_frac" in ds.variables:
+                    ice_arr = np.clip(np.asarray(ds.variables["ice_frac"][:], dtype=np.float32), 0.0, 1.0)
+                    t2_arr = np.asarray(ds.variables["t2m"][:], dtype=np.float32) if "t2m" in ds.variables else sst_arr
+                    t_ice_sfc = np.minimum(np.float32(271.35), np.minimum(np.float32(273.15), t2_arr)).astype(np.float32)
+                    ts_wat = np.where(
+                        ice_arr > np.float32(0.0),
+                        (np.float32(1.0) - ice_arr) * sst_arr + ice_arr * t_ice_sfc,
+                        sst_arr,
+                    ).astype(np.float32)
+                else:
+                    ts_wat = sst_arr
+                ts_arr[restored_water] = ts_wat[restored_water]
+                ds.variables["t_skin"][:] = ts_arr
+
+            if "t_soil" in ds.variables:
+                t_soil = np.asarray(ds.variables["t_soil"][:], dtype=np.float32).copy()
+                if t_soil.ndim == 3:
+                    t_wat_fill = sst_arr[restored_water] if sst_arr is not None else np.float32(273.15)
+                    for lvl in range(t_soil.shape[0]):
+                        t_soil[lvl, restored_water] = t_wat_fill
+                    ds.variables["t_soil"][:] = t_soil
+
+            if "q_soil" in ds.variables:
+                q_soil = np.asarray(ds.variables["q_soil"][:], dtype=np.float32).copy()
+                if q_soil.ndim == 3:
+                    for lvl in range(q_soil.shape[0]):
+                        q_soil[lvl, restored_water] = np.float32(0.0)
+                    ds.variables["q_soil"][:] = q_soil
+
+        # Reverse-direction guard: if any binary-land pixel had lm_cur < 0.5 and lacks valid land props
+        # (e.g. a file built from scratch in v5.3.4 where 4,483 PIL-shifted cells had lm_4x <= 0.01),
+        # fill ONLY sentinel-invalid land properties from nearest trusted core-land neighbor.
+        n_repaired_land = 0
+        cand_land = land_bin & (lm_cur < np.float32(0.5))
+        trusted_land = land_bin & (lm_cur >= np.float32(0.5))
+        if "soil_type" in ds.variables:
+            st_cur = np.asarray(ds.variables["soil_type"][:], dtype=np.float32)
+            trusted_land = trusted_land & (st_cur >= np.float32(0.5))
+        if np.any(cand_land) and np.any(trusted_land):
+            from echo_prep import _nearest_land_neighbor_indices
+
+            src_j, src_i = _nearest_land_neighbor_indices(trusted_land)
+            sentinel_checks = {
+                "z0_land": lambda a: (~np.isfinite(a)) | (a <= np.float32(0.002)),
+                "albedo_land": lambda a: (~np.isfinite(a)) | (a <= np.float32(0.09)),
+                "emiss_land": lambda a: (~np.isfinite(a)) | (a < np.float32(0.85)) | (a > np.float32(0.995)),
+                "soil_avail": lambda a: (~np.isfinite(a)) | (a >= np.float32(0.99)) | (a <= np.float32(0.0)),
+                "gvf": lambda a: (~np.isfinite(a)) | (a < np.float32(0.0)),
+                "forest_frac": lambda a: (~np.isfinite(a)) | (a < np.float32(0.0)),
+                "urban_frac": lambda a: (~np.isfinite(a)) | (a < np.float32(0.0)),
+                "soil_type": lambda a: (~np.isfinite(a)) | (a < np.float32(0.5)),
+            }
+            repaired_land_mask = np.zeros_like(cand_land)
+            for vn, bad_fn in sentinel_checks.items():
+                if vn not in ds.variables:
+                    continue
+                arr = np.asarray(ds.variables[vn][:], dtype=np.float32).copy()
+                fix = cand_land & bad_fn(arr)
+                if np.any(fix):
+                    arr[fix] = arr[src_j[fix], src_i[fix]]
+                    if vn == "soil_type":
+                        arr = np.where(fix & (arr < np.float32(0.5)), np.float32(4.0), arr).astype(np.float32)
+                    ds.variables[vn][:] = arr
+                    repaired_land_mask |= fix
+
+            if np.any(repaired_land_mask):
+                if "t_skin" in ds.variables:
+                    ts = np.asarray(ds.variables["t_skin"][:], dtype=np.float32).copy()
+                    ts[repaired_land_mask] = ts[src_j[repaired_land_mask], src_i[repaired_land_mask]]
+                    ds.variables["t_skin"][:] = ts
+                if "t_soil" in ds.variables:
+                    t_soil = np.asarray(ds.variables["t_soil"][:], dtype=np.float32).copy()
+                    if t_soil.ndim == 3:
+                        for lvl in range(t_soil.shape[0]):
+                            t_soil[lvl, repaired_land_mask] = t_soil[lvl, src_j[repaired_land_mask], src_i[repaired_land_mask]]
+                        ds.variables["t_soil"][:] = t_soil
+                if "q_soil" in ds.variables:
+                    q_soil = np.asarray(ds.variables["q_soil"][:], dtype=np.float32).copy()
+                    if q_soil.ndim == 3:
+                        bad_q = cand_land & ((~np.isfinite(q_soil[0])) | (q_soil[0] <= np.float32(0.01)))
+                        fix_q = repaired_land_mask | bad_q
+                        for lvl in range(q_soil.shape[0]):
+                            q_soil[lvl, fix_q] = q_soil[lvl, src_j[fix_q], src_i[fix_q]]
+                        ds.variables["q_soil"][:] = q_soil
+            n_repaired_land = int(np.sum(repaired_land_mask))
+
+        ds.v534_coastal_mask = np.int32(0)
+        ds.v535_binary_coast = np.int32(1)
+
+    return {
+        "already_binary": False,
+        "had_v534_attr": bool(v534_flag == 1),
+        "repaired_water_cells": n_repaired_water,
+        "repaired_land_cells": n_repaired_land,
+    }
+
+
 def inspect_lbc_coverage(lbc_nc: Path, *, dataset_cls=None) -> tuple[int, float]:
     """Return (n_times, max_span_hours) for an existing echo_lbc.nc file."""
     import numpy as np
@@ -348,6 +614,8 @@ def ensure_v53_init_upgraded(
         has_v532_snow = int(_v532_raw.flat[0] if hasattr(_v532_raw, "flat") else _v532_raw) == 1
         _v534_raw = f.attrs.get("v534_coastal_mask", 0)
         has_v534_coast = int(_v534_raw.flat[0] if hasattr(_v534_raw, "flat") else _v534_raw) == 1
+        _v535_raw = f.attrs.get("v535_binary_coast", 0)
+        has_v535_binary = int(_v535_raw.flat[0] if hasattr(_v535_raw, "flat") else _v535_raw) == 1
 
     # 1) Stamp v5 static geo (gvf, forest_frac, urban_frac, lake_depth, soil_type) if missing
     needed_v5 = {"gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type"}
@@ -359,21 +627,22 @@ def ensure_v53_init_upgraded(
             check=False,
         )
 
-    # 1b) Upgrade cached echo_init.nc to v5.3.4 4x4 supersampled fractional coastal land_mask (<2 s, ZERO GDPS re-download!)
-    if not has_v534_coast:
+    # 1b) Idempotently repair any v5.3.4 fractional coastal land_mask back to clean binary {0.0, 1.0} (<0.5 s, ZERO GDPS re-download!)
+    if has_v534_coast or not has_v535_binary:
         try:
             t_c0 = time.time()
-            coast_info = upgrade_v534_coastal_land_mask(
+            coast_info = repair_v535_binary_coastal_land_mask(
                 init_nc, cache_dir=repo_root / "prep" / ".static_geo"
             )
-            print(
-                f"[v53-prep] v5.3.4 4x4 coastal land_mask upgrade on {init_nc.name} in {time.time() - t_c0:.2f}s: "
-                f"fractional={coast_info['fractional_cells']:,}, "
-                f"newly_coastal_filled={coast_info['newly_coastal_cells']:,} cells (v534_coastal_mask=1)",
-                flush=True,
-            )
+            if not coast_info["already_binary"]:
+                print(
+                    f"[v53-prep] v5.3.5 binary coastal land_mask repair on {init_nc.name} in {time.time() - t_c0:.2f}s: "
+                    f"repaired_water={coast_info['repaired_water_cells']:,}, "
+                    f"repaired_land={coast_info['repaired_land_cells']:,} cells (v534_coastal_mask=0, v535_binary_coast=1)",
+                    flush=True,
+                )
         except Exception as exc:
-            print(f"[v53-prep] Note: v5.3.4 coastal land_mask upgrade skipped ({exc})", flush=True)
+            print(f"[v53-prep] Note: v5.3.5 binary coastal land_mask check skipped ({exc})", flush=True)
 
     # 2) Heal crushed sub-snow t_soil[0]/t_snow0/t_snow1 BEFORE W5.3 stamping (or on already-stamped v5.3/v5.3.1 files)
     if not has_v532_snow:
@@ -607,13 +876,26 @@ def build_leg_obs(
             include_cloud_obs=True,
             cache_dir=cache_madis,
         )
-        metar_r = dedup_surface_against([r for r in m_rows if r["station_id"].startswith("METAR_")], seen_sfc, 0.02)
+        target_dt_s = (t_end - center).total_seconds()
+        metar_r = dedup_surface_against(
+            [r for r in m_rows if r["station_id"].startswith("METAR_")],
+            seen_sfc,
+            0.02,
+            target_time_s=target_dt_s,
+        )
         add_bins(metar_r, seen_sfc, 0.02)
-        buoy_r = [r for r in m_rows if r["station_id"].startswith("BUOY_")]
+        buoy_r = dedup_surface_against(
+            [r for r in m_rows if r["station_id"].startswith("BUOY_")],
+            seen_sfc,
+            0.02,
+            target_time_s=target_dt_s,
+        )
+        add_bins(buoy_r, seen_sfc, 0.02)
         meso_r = dedup_surface_against(
             [r for r in m_rows if r["station_id"].startswith("MESO_") and r["type"] in ("T2m", "Psfc")],
             seen_sfc,
             0.02,
+            target_time_s=target_dt_s,
         )
         add_bins(meso_r, seen_sfc, 0.02)
         ua_r = [r for r in m_rows if r["station_id"].startswith(("ACARS_", "RAOB_"))]

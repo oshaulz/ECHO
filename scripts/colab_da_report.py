@@ -111,33 +111,100 @@ def parse_run_log(log_path: Path) -> list[dict]:
     return legs
 
 
-def eval_f000_station_fit(nc_path: Path, obs_csv: Path) -> dict | None:
-    if not nc_path or not nc_path.exists() or not obs_csv or not obs_csv.exists():
-        return None
+def _load_f000_nc_fields(nc_path: Path) -> dict[str, np.ndarray] | None:
+    """Load f000 2D fields via h5py, netCDF4, or scipy.io.netcdf_file."""
     try:
         import h5py
-    except ImportError:
-        return None
-    try:
+
         with h5py.File(nc_path, "r", locking=False) as f:
             if "t2m_mean" not in f or f["t2m_mean"].shape[0] < 1:
                 return None
-            lat = f["lat"][:].astype(np.float32)
-            lon = f["lon"][:].astype(np.float32)
-            t2m = f["t2m_mean"][0].astype(np.float32)
-            q2m = f["q2m_mean"][0].astype(np.float32) * np.float32(1000.0) if "q2m_mean" in f else None
-            u10 = f["u10m_mean"][0].astype(np.float32) if "u10m_mean" in f else None
-            v10 = f["v10m_mean"][0].astype(np.float32) if "v10m_mean" in f else None
-            land = f["land_mask"][:].astype(np.float32) if "land_mask" in f else None
-            swe = f["snow_swe_mean"][0].astype(np.float32) if "snow_swe_mean" in f else None
-            dbz = f["dbz_comp_mean"][0].astype(np.float32) if "dbz_comp_mean" in f else None
+            return {
+                "lat": f["lat"][:].astype(np.float32),
+                "lon": f["lon"][:].astype(np.float32),
+                "t2m": f["t2m_mean"][0].astype(np.float32),
+                "q2m": f["q2m_mean"][0].astype(np.float32) * np.float32(1000.0) if "q2m_mean" in f else None,
+                "u10": f["u10m_mean"][0].astype(np.float32) if "u10m_mean" in f else None,
+                "v10": f["v10m_mean"][0].astype(np.float32) if "v10m_mean" in f else None,
+                "land": f["land_mask"][:].astype(np.float32) if "land_mask" in f else None,
+                "swe": f["snow_swe_mean"][0].astype(np.float32) if "snow_swe_mean" in f else None,
+                "dbz": f["dbz_comp_mean"][0].astype(np.float32) if "dbz_comp_mean" in f else None,
+            }
     except Exception:
+        pass
+
+    for loader in ("netCDF4", "scipy"):
+        try:
+            if loader == "netCDF4":
+                import netCDF4 as nc4
+
+                ds_ctx = nc4.Dataset(str(nc_path), "r")
+            else:
+                from scipy.io import netcdf_file
+
+                ds_ctx = netcdf_file(str(nc_path), "r", mmap=False)
+            with ds_ctx as ds:
+                vs = ds.variables
+                if "t2m_mean" not in vs or vs["t2m_mean"].shape[0] < 1:
+                    return None
+                return {
+                    "lat": np.asarray(vs["lat"][:], dtype=np.float32),
+                    "lon": np.asarray(vs["lon"][:], dtype=np.float32),
+                    "t2m": np.asarray(vs["t2m_mean"][0], dtype=np.float32),
+                    "q2m": np.asarray(vs["q2m_mean"][0], dtype=np.float32) * np.float32(1000.0) if "q2m_mean" in vs else None,
+                    "u10": np.asarray(vs["u10m_mean"][0], dtype=np.float32) if "u10m_mean" in vs else None,
+                    "v10": np.asarray(vs["v10m_mean"][0], dtype=np.float32) if "v10m_mean" in vs else None,
+                    "land": np.asarray(vs["land_mask"][:], dtype=np.float32) if "land_mask" in vs else None,
+                    "swe": np.asarray(vs["snow_swe_mean"][0], dtype=np.float32) if "snow_swe_mean" in vs else None,
+                    "dbz": np.asarray(vs["dbz_comp_mean"][0], dtype=np.float32) if "dbz_comp_mean" in vs else None,
+                }
+        except Exception:
+            continue
+
+    try:
+        from export_echo_mp4s import _PureNetCDF3Reader
+
+        pnc = _PureNetCDF3Reader(nc_path)
+        pvars = set(pnc.keys())
+        if "t2m_mean" not in pvars:
+            return None
+        t2_all = np.asarray(pnc.read_var("t2m_mean"), dtype=np.float32)
+        if t2_all.ndim < 3 or t2_all.shape[0] < 1:
+            return None
+        return {
+            "lat": np.asarray(pnc.read_var("lat"), dtype=np.float32),
+            "lon": np.asarray(pnc.read_var("lon"), dtype=np.float32),
+            "t2m": t2_all[0],
+            "q2m": np.asarray(pnc.read_var("q2m_mean", 0), dtype=np.float32) * np.float32(1000.0) if "q2m_mean" in pvars else None,
+            "u10": np.asarray(pnc.read_var("u10m_mean", 0), dtype=np.float32) if "u10m_mean" in pvars else None,
+            "v10": np.asarray(pnc.read_var("v10m_mean", 0), dtype=np.float32) if "v10m_mean" in pvars else None,
+            "land": np.asarray(pnc.read_var("land_mask"), dtype=np.float32) if "land_mask" in pvars else None,
+            "swe": np.asarray(pnc.read_var("snow_swe_mean", 0), dtype=np.float32) if "snow_swe_mean" in pvars else None,
+            "dbz": np.asarray(pnc.read_var("dbz_comp_mean", 0), dtype=np.float32) if "dbz_comp_mean" in pvars else None,
+        }
+    except Exception:
+        pass
+    return None
+
+
+def eval_f000_station_fit(nc_path: Path, obs_csv: Path) -> dict | None:
+    if not nc_path or not nc_path.exists() or not obs_csv or not obs_csv.exists():
         return None
+    loaded = _load_f000_nc_fields(nc_path)
+    if loaded is None:
+        return None
+    lat = loaded["lat"]
+    lon = loaded["lon"]
+    t2m = loaded["t2m"]
+    q2m = loaded["q2m"]
+    u10 = loaded["u10"]
+    v10 = loaded["v10"]
+    land = loaded["land"]
+    swe = loaded["swe"]
+    dbz = loaded["dbz"]
 
     if not np.isfinite(t2m).any() or float(np.nanmean(t2m)) < 150.0:
         return None
-
-    from scipy.spatial import cKDTree
 
     ny, nx = lat.shape
     step = 4 if ny * nx > 1_000_000 else 1
@@ -145,10 +212,17 @@ def eval_f000_station_fit(nc_path: Path, obs_csv: Path) -> dict | None:
     lon_c = lon[::step, ::step]
 
     def _xyz(la, lo):
-        rl, ro = np.radians(la), np.radians(lo)
+        rl = np.radians(np.asarray(la, dtype=np.float64))
+        ro = np.radians(np.asarray(lo, dtype=np.float64))
         return np.column_stack([np.cos(rl) * np.cos(ro), np.cos(rl) * np.sin(ro), np.sin(rl)])
 
-    tree = cKDTree(_xyz(lat_c.ravel(), lon_c.ravel()))
+    try:
+        from scipy.spatial import cKDTree
+
+        tree = cKDTree(_xyz(lat_c.ravel(), lon_c.ravel()))
+    except ImportError:
+        tree = None
+        xyz_c = _xyz(lat_c.ravel(), lon_c.ravel())
 
     rows_by_var: dict[str, list[tuple[float, float, float, int]]] = {
         "T2m": [], "Q2m": [], "U10m": [], "V10m": []
@@ -174,7 +248,12 @@ def eval_f000_station_fit(nc_path: Path, obs_csv: Path) -> dict | None:
             rows_by_var[tp].append((la, lo, val, ho))
 
     def _sample(field2d, lats, lons):
-        _, idx_c = tree.query(_xyz(lats, lons))
+        q_xyz = _xyz(lats, lons)
+        if tree is not None:
+            _, idx_c = tree.query(q_xyz)
+        else:
+            d2_xyz = np.sum((q_xyz[:, None, :] - xyz_c[None, :, :]) ** 2, axis=2)
+            idx_c = np.argmin(d2_xyz, axis=1)
         iy0, ix0 = np.unravel_index(idx_c, lat_c.shape)
         iy0, ix0 = iy0 * step, ix0 * step
         out = np.full(len(lats), np.nan, dtype=np.float32)
@@ -219,6 +298,7 @@ def eval_f000_station_fit(nc_path: Path, obs_csv: Path) -> dict | None:
             lm_v, _ = _sample(land, la, lo)
             sw_v = _sample(swe, la, lo)[0] if swe is not None else np.zeros_like(lm_v)
             for tag, msk in (
+                ("assim_water", ok & (ho == 0) & (lm_v < 0.5)),
                 ("holdout_west", ok & (ho == 1) & (lm_v >= 0.5) & (lo < -105.0)),
                 ("holdout_cent", ok & (ho == 1) & (lm_v >= 0.5) & (lo >= -105.0) & (lo < -90.0)),
                 ("holdout_east", ok & (ho == 1) & (lm_v >= 0.5) & (lo >= -90.0)),
@@ -285,7 +365,7 @@ def plot_da_dashboard(legs: list[dict], varbc: dict | None, obs_pts: dict, f000:
     from matplotlib.colors import BoundaryNorm, ListedColormap
 
     fig, axes = plt.subplots(2, 3, figsize=(18.5, 10.5), dpi=150)
-    fig.suptitle("ECHO v5.3.3 Wave 5 Boost DA & 03Z Analysis Diagnostic Dashboard", fontsize=15, fontweight="bold")
+    fig.suptitle("ECHO v5.3.5 Wave 5 Boost DA & 03Z Analysis Diagnostic Dashboard", fontsize=15, fontweight="bold")
 
     # (a) Per-leg assimilated obs stacked bars
     ax = axes[0, 0]
@@ -353,7 +433,7 @@ def plot_da_dashboard(legs: list[dict], varbc: dict | None, obs_pts: dict, f000:
         ax.set_xticks(xs)
         ax.set_xticklabels(chs[:len(cur_b0)])
         ax.set_ylabel("VarBC Constant Bias β₀ (K)")
-        ax.set_title("(c) GOES ABI VarBC Channel Bias (v5.3.3 vs v5.3.2)", fontweight="bold")
+        ax.set_title("(c) GOES ABI VarBC Channel Bias (v5.3.5 vs v5.3.2)", fontweight="bold")
         ax.legend(fontsize=8)
         ax.grid(axis="y", alpha=0.3)
     else:
@@ -437,14 +517,14 @@ def plot_da_dashboard(legs: list[dict], varbc: dict | None, obs_pts: dict, f000:
 def main() -> int:
     ap = argparse.ArgumentParser(description="ECHO v5.3.x Boost DA & 03Z Analysis Report")
     ap.add_argument("--run-dir", required=True, help="Run directory containing echo_v53*_run.log, varbc_final.json, obs/, etc.")
-    ap.add_argument("--out-png", default="", help="Optional output PNG path (default: <run-dir>/v533_da_boost_dashboard.png)")
-    ap.add_argument("--drive-dir", default="/content/drive/MyDrive/ECHO/runs_v533", help="Optional Drive dir to copy PNG to if mounted")
+    ap.add_argument("--out-png", default="", help="Optional output PNG path (default: <run-dir>/v535_da_boost_dashboard.png)")
+    ap.add_argument("--drive-dir", default="/content/drive/MyDrive/ECHO/runs_v535", help="Optional Drive dir to copy PNG to if mounted")
     args = ap.parse_args()
 
     run_dir = Path(args.run_dir).resolve()
-    log_path = _find_first(run_dir, ["echo_v533_run.log", "echo_v532_run.log", "echo_v53*_run.log", "*run*.log"])
+    log_path = _find_first(run_dir, ["echo_v535_run.log", "echo_v534_run.log", "echo_v533_run.log", "echo_v532_run.log", "echo_v53*_run.log", "*run*.log"])
     varbc_path = run_dir / "varbc_final.json"
-    nc_path = _find_first(run_dir, ["echo_v533_forecast.nc", "echo_v532_forecast.nc", "echo_v53*_forecast.nc"])
+    nc_path = _find_first(run_dir, ["echo_v535_forecast.nc", "echo_v534_forecast.nc", "echo_v533_forecast.nc", "echo_v532_forecast.nc", "echo_v53*_forecast.nc"])
     obs_csv = _find_first(run_dir / "obs", ["obs_hr_0300z.csv", "obs_hr_*.csv"]) if (run_dir / "obs").is_dir() else None
 
     legs = parse_run_log(log_path) if log_path else []
@@ -513,17 +593,17 @@ def main() -> int:
             print(f"  {vname:4s} | " + "  |  ".join(parts))
             if vname == "T2m":
                 reg = [
-                    f"{k.replace('holdout_', '')}(n={st[k]['n']}): {st[k]['rmse']:.2f}/{st[k]['bias']:+.2f}"
-                    for k in ("holdout_west", "holdout_cent", "holdout_east", "holdout_snow", "holdout_water")
+                    f"{k.replace('holdout_', 'ho_')}(n={st[k]['n']}): {st[k]['rmse']:.2f}/{st[k]['bias']:+.2f}"
+                    for k in ("assim_water", "holdout_water", "holdout_west", "holdout_cent", "holdout_east", "holdout_snow")
                     if k in st
                 ]
                 if reg:
-                    print("       blind T2m split: " + " | ".join(reg))
+                    print("       03Z T2m split: " + " | ".join(reg))
     else:
         print("\n  [INFO] f000 (03Z) NetCDF not flushed yet — re-run once step 1+ writes to include 03Z station fit & maps.")
 
     obs_pts = load_obs_sample(obs_csv) if obs_csv else {}
-    out_png = Path(args.out_png) if args.out_png else (run_dir / "v533_da_boost_dashboard.png")
+    out_png = Path(args.out_png) if args.out_png else (run_dir / "v535_da_boost_dashboard.png")
     try:
         plot_da_dashboard(legs, varbc, obs_pts, f000, out_png)
         print(f"\n[OK] Saved DA dashboard PNG -> {out_png}")
