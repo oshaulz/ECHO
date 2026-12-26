@@ -542,6 +542,268 @@ def repair_v535_binary_coastal_land_mask(
     }
 
 
+def repair_v536_ims_snow_margin(
+    init_nc: Path,
+    *,
+    domain: str = "hrrr_hrdps_2km",
+    cycle_utc: datetime | None = None,
+    sfc_cache_dir: Path | None = None,
+    snodas_data: dict | None = None,
+    allow_remote_snodas: bool = False,
+    ims_fallback_swe_kgm2: float = 3.5,
+    ims_max_temp_k: float = 273.65,
+    dataset_cls=None,
+) -> dict[str, int | bool]:
+    """Idempotently repair binary-IMS over-stamped marginal snow cells on a cached Drive echo_init.nc.
+
+    In pre-v5.3.6 `stamp_ims_snodas_snow`, binary IMS `code == 4` unconditionally stamped
+    `snow_cover = 1.0`, `snow_swe = max(snow_swe, 10.0)`, and `snow_depth = max(snow_depth, 0.04)`
+    across all `ims_r >= 0.5` cells, overwriting valid `0..9.9 kg/m^2` 1 km NOHRSC SNODAS cells and
+    warm (`T > 273.65 K`) trace/frost margins. Because genuine GDPS/SNODAS cells with `SWE < 25` and
+    `depth < 0.10` always obey `snow_cover = max(SWE/25, depth/0.10) < 1.0`, any land pixel with
+    `snow_cover > 0.99 & snow_swe < 24.9 & snow_depth < 0.099` is uniquely identified as an old
+    binary-IMS override:
+      - O(1) 0-ULP fast skip when `v536_snow_init == 1` or zero IMS-overstamped pixels exist.
+      - Where 1 km SNODAS is available (passed via `snodas_data` or cached in `sfc_cache_dir`),
+        restores exact SNODAS `snow_swe`, `snow_depth`, and fractional `snow_cover`.
+      - Outside SNODAS (`~snodas_valid`), clears warm marginal (`t2m > 273.65 K`, or warm sub-soil
+        `t_soil[1] > 274.65 K` with `t2m > 273.15 K`) `10 kg/m^2` IMS stamps to `0.0` and trims cold
+        IMS-floored `10 kg/m^2` margins to conservative `3.5 kg/m^2` (`depth = 0.014 m`, `cover = 0.14`).
+      - Un-clamps warm `t_skin` / `t_soil[0]` on cleared/partial cells while preserving water cells,
+        snow-free land, and deep snowpack (`>= 25 kg/m^2`) 0-ULP bit-for-bit.
+      - Stamps `v536_snow_init = 1`.
+    """
+    import numpy as np
+
+    if dataset_cls is None:
+        import netCDF4 as nc4
+        ds_opener = nc4.Dataset
+    else:
+        ds_opener = dataset_cls
+
+    with ds_opener(str(init_nc), "r+") as ds:
+        if int(getattr(ds, "v536_snow_init", 0)) == 1:
+            return {
+                "already_repaired": True,
+                "snodas_restored_cells": 0,
+                "warm_cleared_cells": 0,
+                "cold_trimmed_cells": 0,
+            }
+
+        if not all(v in ds.variables for v in ("land_mask", "snow_swe", "snow_cover")):
+            ds.v536_snow_init = np.int32(1)
+            return {
+                "already_repaired": True,
+                "snodas_restored_cells": 0,
+                "warm_cleared_cells": 0,
+                "cold_trimmed_cells": 0,
+            }
+
+        lm = np.asarray(ds.variables["land_mask"][:], dtype=np.float32)
+        land = lm >= np.float32(0.5)
+        swe_old = np.asarray(ds.variables["snow_swe"][:], dtype=np.float32)
+        cov_old = np.asarray(ds.variables["snow_cover"][:], dtype=np.float32)
+        dep_old = (
+            np.asarray(ds.variables["snow_depth"][:], dtype=np.float32)
+            if "snow_depth" in ds.variables
+            else (swe_old / np.float32(250.0)).astype(np.float32)
+        )
+
+        ims_overstamped = land & (cov_old > np.float32(0.99)) & (swe_old < np.float32(24.9)) & (dep_old < np.float32(0.099))
+        if not np.any(ims_overstamped):
+            ds.v536_snow_init = np.int32(1)
+            return {
+                "already_repaired": True,
+                "snodas_restored_cells": 0,
+                "warm_cleared_cells": 0,
+                "cold_trimmed_cells": 0,
+            }
+
+        ny, nx = lm.shape
+        swe_new = swe_old.copy()
+        dep_new = dep_old.copy()
+        cov_new = cov_old.copy()
+
+        # Try loading local cached SNODAS (or explicit snodas_data) if available
+        sn_use = snodas_data
+        if sn_use is None and sfc_cache_dir is not None and Path(sfc_cache_dir).is_dir():
+            try:
+                from fetch_surface_analysis import fetch_snodas_snow, load_snodas_file
+
+                if cycle_utc is not None:
+                    ymd = cycle_utc.strftime("%Y%m%d")
+                    for cand_name in (f"SNODAS_{ymd}.tar", f"SNODAS_unmasked_{ymd}.tar"):
+                        cand_p = Path(sfc_cache_dir) / cand_name
+                        if cand_p.exists() and cand_p.stat().st_size > 1024:
+                            sn_use = load_snodas_file(cand_p)
+                            break
+                if sn_use is None and allow_remote_snodas and cycle_utc is not None:
+                    sn_use = fetch_snodas_snow(cycle_utc, Path(sfc_cache_dir), allow_remote=True, timeout=6)
+            except Exception:
+                sn_use = None
+
+        snodas_valid = np.zeros((ny, nx), dtype=bool)
+        n_snodas_restored = 0
+        if sn_use is not None:
+            try:
+                from fetch_surface_analysis import regrid_latlon_to_echo
+                from grid import LambertConformalProjection, PRESETS, build_grid_coords
+
+                if "lat" in ds.variables and "lon" in ds.variables:
+                    dst_lat = np.asarray(ds.variables["lat"][:], dtype=np.float32)
+                    dst_lon = np.asarray(ds.variables["lon"][:], dtype=np.float32)
+                elif hasattr(ds, "dx") and hasattr(ds, "ref_lat"):
+                    dx = float(getattr(ds, "dx", 2000.0))
+                    dy = float(getattr(ds, "dy", dx))
+                    proj = LambertConformalProjection(
+                        float(getattr(ds, "ref_lat", 35.5)),
+                        float(getattr(ds, "ref_lon", -95.0)),
+                        float(getattr(ds, "truelat1", 30.0)),
+                        float(getattr(ds, "truelat2", 42.0)),
+                    )
+                    x_1d = (np.arange(nx, dtype=np.float64) + 0.5) * dx - 0.5 * nx * dx
+                    y_1d = (np.arange(ny, dtype=np.float64) + 0.5) * dy - 0.5 * ny * dy
+                    xm, ym = np.meshgrid(x_1d, y_1d)
+                    la2, lo2 = proj.xy_to_latlon(xm, ym)
+                    dst_lat, dst_lon = la2.astype(np.float32), lo2.astype(np.float32)
+                else:
+                    coords = build_grid_coords(PRESETS[domain])
+                    dst_lat = np.asarray(coords["lat"], dtype=np.float32)
+                    dst_lon = np.asarray(coords["lon"], dtype=np.float32)
+
+                s_lat, s_lon = sn_use["lat"], sn_use["lon"]
+                swe_r = dep_r = None
+                swe_v = np.zeros((ny, nx), dtype=bool)
+                dep_v = np.zeros((ny, nx), dtype=bool)
+                if sn_use.get("snow_swe") is not None:
+                    swe_r, swe_v = regrid_latlon_to_echo(s_lat, s_lon, sn_use["snow_swe"], dst_lat, dst_lon, method="linear")
+                    swe_v &= land & np.isfinite(swe_r)
+                if sn_use.get("snow_depth") is not None:
+                    dep_r, dep_v = regrid_latlon_to_echo(s_lat, s_lon, sn_use["snow_depth"], dst_lat, dst_lon, method="linear")
+                    dep_v &= land & np.isfinite(dep_r)
+                snodas_valid = swe_v | dep_v
+                fix_sn = ims_overstamped & snodas_valid
+                if np.any(fix_sn):
+                    if swe_r is not None:
+                        swe_new = np.where(fix_sn & swe_v, np.clip(swe_r, 0.0, 3000.0), swe_new).astype(np.float32)
+                    if dep_r is not None:
+                        dep_new = np.where(fix_sn & dep_v, np.clip(dep_r, 0.0, 12.0), dep_new).astype(np.float32)
+                    elif swe_r is not None:
+                        dep_new = np.where(fix_sn & swe_v, swe_new / np.float32(250.0), dep_new).astype(np.float32)
+                    cov_new = np.where(
+                        fix_sn,
+                        np.clip(np.maximum(swe_new / np.float32(25.0), dep_new / np.float32(0.10)), 0.0, 1.0),
+                        cov_new,
+                    ).astype(np.float32)
+                    n_snodas_restored = int(np.sum(fix_sn))
+            except Exception:
+                snodas_valid = np.zeros((ny, nx), dtype=bool)
+
+        # Outside SNODAS (~snodas_valid), repair IMS-overstamped pixels directly using untouched t2m / t_soil[1]
+        t_skin_old = np.asarray(ds.variables["t_skin"][:], dtype=np.float32) if "t_skin" in ds.variables else None
+        t2m = np.asarray(ds.variables["t2m"][:], dtype=np.float32) if "t2m" in ds.variables else t_skin_old
+        t_soil = np.asarray(ds.variables["t_soil"][:], dtype=np.float32) if "t_soil" in ds.variables else None
+        t_soil1 = t_soil[1] if (t_soil is not None and t_soil.ndim == 3 and t_soil.shape[0] >= 2) else None
+
+        warm_margin = np.zeros((ny, nx), dtype=bool)
+        if t2m is not None:
+            warm_margin |= t2m > np.float32(ims_max_temp_k)
+        if t_skin_old is not None:
+            warm_margin |= t_skin_old > np.float32(ims_max_temp_k)
+        if t_soil1 is not None and t2m is not None:
+            warm_margin |= (t_soil1 > np.float32(274.65)) & (t2m > np.float32(273.15))
+
+        rem_ims = ims_overstamped & (~snodas_valid)
+        ims_floored_10 = rem_ims & (swe_old <= np.float32(10.05)) & (dep_old <= np.float32(0.0405))
+        warm_clear = ims_floored_10 & warm_margin
+        cold_trim = ims_floored_10 & (~warm_margin)
+        mid_cov_fix = rem_ims & (~ims_floored_10)
+
+        fb_swe = np.float32(ims_fallback_swe_kgm2)
+        fb_dep = np.float32(float(ims_fallback_swe_kgm2) / 250.0)
+        fb_cov = np.float32(min(1.0, max(float(fb_swe) / 25.0, float(fb_dep) / 0.10)))
+
+        if np.any(warm_clear):
+            swe_new = np.where(warm_clear, np.float32(0.0), swe_new).astype(np.float32)
+            dep_new = np.where(warm_clear, np.float32(0.0), dep_new).astype(np.float32)
+            cov_new = np.where(warm_clear, np.float32(0.0), cov_new).astype(np.float32)
+        if np.any(cold_trim):
+            swe_new = np.where(cold_trim, fb_swe, swe_new).astype(np.float32)
+            dep_new = np.where(cold_trim, fb_dep, dep_new).astype(np.float32)
+            cov_new = np.where(cold_trim, fb_cov, cov_new).astype(np.float32)
+        if np.any(mid_cov_fix):
+            cov_new = np.where(
+                mid_cov_fix,
+                np.clip(np.maximum(swe_new / np.float32(25.0), dep_new / np.float32(0.10)), 0.0, 1.0),
+                cov_new,
+            ).astype(np.float32)
+
+        changed = (swe_new != swe_old) | (dep_new != dep_old) | (cov_new != cov_old)
+        if np.any(changed):
+            ds.variables["snow_swe"][:] = swe_new
+            if "snow_depth" in ds.variables:
+                ds.variables["snow_depth"][:] = dep_new
+            ds.variables["snow_cover"][:] = cov_new
+
+            cleared_now = changed & (swe_new <= np.float32(0.1)) & (dep_new <= np.float32(1.0e-4))
+            partial_now = changed & (~cleared_now)
+
+            if "t_snow0" in ds.variables and np.any(cleared_now):
+                tsn0 = np.asarray(ds.variables["t_snow0"][:], dtype=np.float32).copy()
+                tsn0[cleared_now] = np.float32(0.0)
+                ds.variables["t_snow0"][:] = tsn0
+            if "t_snow1" in ds.variables and np.any(cleared_now):
+                tsn1 = np.asarray(ds.variables["t_snow1"][:], dtype=np.float32).copy()
+                tsn1[cleared_now] = np.float32(0.0)
+                ds.variables["t_snow1"][:] = tsn1
+
+            # Restore artificially clamped sub-snow t_soil[0] on cleared/partial warm cells
+            t_soil0_ref = None
+            if t_soil is not None and t_soil.ndim == 3 and t_soil.shape[0] >= 2:
+                ts_upd = t_soil.copy()
+                warm_sub = changed & (ts_upd[1] > np.float32(273.15)) & (ts_upd[0] <= np.float32(273.16))
+                if np.any(warm_sub):
+                    ts_upd[0] = np.where(
+                        warm_sub,
+                        (np.float32(1.0) - cov_new) * ts_upd[1] + cov_new * np.float32(273.15),
+                        ts_upd[0],
+                    ).astype(np.float32)
+                    ds.variables["t_soil"][:] = ts_upd
+                t_soil0_ref = ts_upd[0]
+
+            # Restore artificially clamped t_skin on cleared/partial warm cells (water strictly untouched!)
+            if t_skin_old is not None and t2m is not None:
+                ts_prior_est = (
+                    np.float32(0.5) * (t2m + t_soil0_ref)
+                    if t_soil0_ref is not None
+                    else t2m
+                )
+                warm_skin_clamped = changed & (t2m > np.float32(273.15)) & (t_skin_old <= np.float32(273.16))
+                if np.any(warm_skin_clamped):
+                    ts_new = t_skin_old.copy()
+                    ts_restored = np.maximum(t_skin_old, ts_prior_est)
+                    ts_new = np.where(
+                        warm_skin_clamped & cleared_now,
+                        ts_restored,
+                        ts_new,
+                    ).astype(np.float32)
+                    ts_new = np.where(
+                        warm_skin_clamped & partial_now,
+                        (np.float32(1.0) - cov_new) * ts_restored + cov_new * np.minimum(np.float32(273.15), t_skin_old),
+                        ts_new,
+                    ).astype(np.float32)
+                    ds.variables["t_skin"][:] = ts_new
+
+        ds.v536_snow_init = np.int32(1)
+
+    return {
+        "already_repaired": False,
+        "snodas_restored_cells": n_snodas_restored,
+        "warm_cleared_cells": int(np.sum(warm_clear)),
+        "cold_trimmed_cells": int(np.sum(cold_trim)),
+    }
+
+
 def inspect_lbc_coverage(lbc_nc: Path, *, dataset_cls=None) -> tuple[int, float]:
     """Return (n_times, max_span_hours) for an existing echo_lbc.nc file."""
     import numpy as np
@@ -616,6 +878,8 @@ def ensure_v53_init_upgraded(
         has_v534_coast = int(_v534_raw.flat[0] if hasattr(_v534_raw, "flat") else _v534_raw) == 1
         _v535_raw = f.attrs.get("v535_binary_coast", 0)
         has_v535_binary = int(_v535_raw.flat[0] if hasattr(_v535_raw, "flat") else _v535_raw) == 1
+        _v536_raw = f.attrs.get("v536_snow_init", 0)
+        has_v536_snow = int(_v536_raw.flat[0] if hasattr(_v536_raw, "flat") else _v536_raw) == 1
 
     # 1) Stamp v5 static geo (gvf, forest_frac, urban_frac, lake_depth, soil_type) if missing
     needed_v5 = {"gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type"}
@@ -705,9 +969,30 @@ def ensure_v53_init_upgraded(
                             ds.createVariable(opt2d, "f4", ("y", "x"), zlib=True, complevel=1)
                         ds.variables[opt2d][:] = np.asarray(fields[opt2d], dtype=np.float32)
                 ds.v532_snow_init = np.int32(1)
+                ds.v536_snow_init = np.int32(1)
             print(f"[v53-prep] W5.3 surface analysis stamped cleanly onto {init_nc.name}! ({summary})", flush=True)
         except Exception as exc:
             print(f"[v53-prep] Note: W5.3 upgrade on reused init skipped ({exc})", flush=True)
+    elif enable_surface_analysis and not has_v536_snow:
+        try:
+            t_s0 = time.time()
+            snow_rep = repair_v536_ims_snow_margin(
+                init_nc,
+                domain=domain,
+                cycle_utc=cycle_utc,
+                sfc_cache_dir=cache_dir / "sfc_analysis",
+                allow_remote_snodas=True,
+            )
+            if not snow_rep["already_repaired"]:
+                print(
+                    f"[v53-prep] v5.3.6 IMS snow-margin repair on {init_nc.name} in {time.time() - t_s0:.2f}s: "
+                    f"snodas_restored={snow_rep['snodas_restored_cells']:,}, "
+                    f"warm_cleared={snow_rep['warm_cleared_cells']:,}, "
+                    f"cold_trimmed={snow_rep['cold_trimmed_cells']:,} cells (v536_snow_init=1)",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[v53-prep] Note: v5.3.6 IMS snow-margin check skipped ({exc})", flush=True)
 
 
 def run_base_prep(
@@ -1003,6 +1288,27 @@ def build_leg_obs(
     return len(all_rows)
 
 
+def make_boost_leg_entry(
+    h: int,
+    obs_csv: Path | str,
+    rad_str: str,
+    prev_rad: str,
+    lh_iau_minutes: float = 60.0,
+) -> dict:
+    """Build a single Boost manifest leg entry (100% 60-min moving-storm LH-IAU duty cycle by default)."""
+    moving_lh_iau = bool(h > 0 and prev_rad and rad_str)
+    return {
+        "duration_min": 0.0 if h == 0 else 60.0,
+        "obs_csv": str(obs_csv),
+        "mrms_goes": rad_str,
+        "fused_radar": "",
+        "lh_iau_radar": prev_rad if moving_lh_iau else "",
+        "lh_iau_radar_end": rad_str if moving_lh_iau else "",
+        "lh_iau_minutes": float(lh_iau_minutes) if moving_lh_iau else 0.0,
+        "use_fgat": (h > 0),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Prepare ECHO v5.3 case + 4-leg 3h FGAT Boost Period")
     ap.add_argument("--repo-root", default=".")
@@ -1011,6 +1317,12 @@ def main() -> int:
     ap.add_argument("--cycle", required=True, help="Start of 3h boost (e.g. 2026-12-05T00:00:00Z)")
     ap.add_argument("--forecast-hours", type=int, default=18, help="Free forecast hours after 3h boost")
     ap.add_argument("--boost-hours", type=int, default=3, help="0 = cold start, 3 = clean 4-leg hourly FGAT boost")
+    ap.add_argument(
+        "--lh-iau-minutes",
+        type=float,
+        default=60.0,
+        help="Moving-storm LH-IAU active window in minutes on 60-min Boost legs (default: 60.0 = 100%% duty cycle)",
+    )
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--no-surface-analysis", action="store_true")
     ap.add_argument("--no-w51", action="store_true")
@@ -1057,7 +1369,7 @@ def main() -> int:
         print(f"[v53-prep] Cold-start case ready in {case_dir} (driver={used_driver})", flush=True)
         return 0
 
-    # Clean 4-leg hourly sub-hourly-FGAT boost (00Z, 01Z, 02Z, 03Z; 25% LH-IAU duty cycle)
+    # Clean 4-leg hourly sub-hourly-FGAT boost (00Z, 01Z, 02Z, 03Z; 100% 60-min moving-storm LH-IAU duty cycle)
     levels_10 = (0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 7.0, 9.0, 11.0)
     raw_rad = cache_dir / "mrms_raw"
     raw_rad.mkdir(parents=True, exist_ok=True)
@@ -1100,16 +1412,15 @@ def main() -> int:
         rad_paths.append(rad_str)
 
         prev_rad = rad_paths[h - 1] if h > 0 else ""
-        legs.append({
-            "duration_min": 0.0 if h == 0 else 60.0,
-            "obs_csv": str(obs_csv),
-            "mrms_goes": rad_str,
-            "fused_radar": "",
-            "lh_iau_radar": prev_rad if (h > 0 and prev_rad and rad_str) else "",
-            "lh_iau_radar_end": rad_str if (h > 0 and prev_rad and rad_str) else "",
-            "lh_iau_minutes": 15.0 if (h > 0 and prev_rad and rad_str) else 0.0,
-            "use_fgat": (h > 0),
-        })
+        legs.append(
+            make_boost_leg_entry(
+                h,
+                obs_csv,
+                rad_str,
+                prev_rad,
+                lh_iau_minutes=float(args.lh_iau_minutes),
+            )
+        )
 
     manifest = {
         "description": (

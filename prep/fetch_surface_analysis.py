@@ -940,6 +940,8 @@ def stamp_ims_snodas_snow(
     snodas_data: dict[str, Any] | None = None,
     deep_snow_depth_m: float = 0.05,
     deep_snow_swe_kgm2: float = 15.0,
+    ims_fallback_swe_kgm2: float | None = None,
+    ims_max_temp_k: float = 273.65,
 ) -> dict[str, Any]:
     """Stamp high-res IMS 1 km snow cover + SNODAS 1 km SWE & depth onto ECHO's 2 km fields.
 
@@ -980,6 +982,7 @@ def stamp_ims_snodas_snow(
     n_snodas = 0
     n_ims_cleared = 0
     n_ims_added = 0
+    n_ims_warm_skipped = 0
     sources: list[str] = []
 
     # Step 1: Stamp 1 km NOHRSC SNODAS SWE & Snow Depth directly onto land pixels
@@ -1058,12 +1061,38 @@ def stamp_ims_snodas_snow(
             depth_cur = np.where(ims_clear, np.float32(0.0), depth_cur).astype(np.float32)
             cover_cur = np.where(ims_clear, np.float32(0.0), cover_cur).astype(np.float32)
 
-            # IMS snow-covered land: sharpen snow edge where GDPS smeared snow to 0
-            ims_snow = ims_land & (ims_r >= 0.5)
-            n_ims_added = int(np.sum(ims_snow & (swe_cur < 1.0)))
-            cover_cur = np.where(ims_snow, np.float32(1.0), cover_cur).astype(np.float32)
-            swe_cur = np.where(ims_snow & (swe_cur < np.float32(10.0)), np.float32(10.0), swe_cur).astype(np.float32)
-            depth_cur = np.where(ims_snow & (depth_cur < np.float32(0.04)), np.float32(0.04), depth_cur).astype(np.float32)
+            # IMS snow-covered land: sharpen snow edge ONLY where SNODAS is unavailable (~snodas_valid)
+            # and never overwrite valid 0..9.9 kg/m^2 SNODAS pixels or warm (> +0.5 C) marginal cells to 10 kg/m^2.
+            has_thermo_state = ("t2m" in fields) or ("t_soil" in fields) or (ims_fallback_swe_kgm2 is not None)
+            if has_thermo_state:
+                t_skin_chk = np.asarray(fields.get("t_skin", fields.get("t2m", np.full(shape, _T0_MELT, dtype=np.float32))), dtype=np.float32)
+                t_air_chk = np.asarray(fields.get("t2m", t_skin_chk), dtype=np.float32)
+                warm_margin = (t_air_chk > np.float32(ims_max_temp_k)) | (t_skin_chk > np.float32(ims_max_temp_k))
+                if "t_soil" in fields:
+                    t_soil_arr = np.asarray(fields["t_soil"], dtype=np.float32)
+                    t_soil_top = t_soil_arr[0] if t_soil_arr.ndim == 3 else t_soil_arr
+                    warm_margin = warm_margin | ((t_soil_top > np.float32(274.65)) & (t_air_chk > np.float32(_T0_MELT)))
+                fb_swe = np.float32(3.5 if ims_fallback_swe_kgm2 is None else ims_fallback_swe_kgm2)
+                fb_depth = np.float32(float(fb_swe) / _DEFAULT_SNOW_DENSITY)
+                fb_cover = np.float32(min(1.0, max(float(fb_swe) / 25.0, float(fb_depth) / 0.10)))
+                ims_cand = ims_land & (ims_r >= 0.5) & (~snodas_valid)
+                n_ims_warm_skipped = int(np.sum(ims_cand & warm_margin & (swe_cur < fb_swe)))
+                ims_snow = ims_cand & (~warm_margin)
+                n_ims_added = int(np.sum(ims_snow & (swe_cur < 1.0)))
+                swe_cur = np.where(ims_snow & (swe_cur < fb_swe), fb_swe, swe_cur).astype(np.float32)
+                depth_cur = np.where(ims_snow & (depth_cur < fb_depth), fb_depth, depth_cur).astype(np.float32)
+                cover_cur = np.where(
+                    ims_snow,
+                    np.clip(np.maximum(cover_cur, np.maximum(swe_cur / np.float32(25.0), depth_cur / np.float32(0.10))), fb_cover, 1.0),
+                    cover_cur,
+                ).astype(np.float32)
+            else:
+                # Bare-dict projection test fallback (when caller supplies neither t2m nor t_soil)
+                ims_snow = ims_land & (ims_r >= 0.5) & (~snodas_valid)
+                n_ims_added = int(np.sum(ims_snow & (swe_cur < 1.0)))
+                cover_cur = np.where(ims_snow, np.float32(1.0), cover_cur).astype(np.float32)
+                swe_cur = np.where(ims_snow & (swe_cur < np.float32(10.0)), np.float32(10.0), swe_cur).astype(np.float32)
+                depth_cur = np.where(ims_snow & (depth_cur < np.float32(0.04)), np.float32(0.04), depth_cur).astype(np.float32)
             sources.append(str(ims_data.get("source", "IMS_1km")))
 
     # Strictly zero snow on water pixels
@@ -1139,6 +1168,7 @@ def stamp_ims_snodas_snow(
         "snodas_cells": n_snodas,
         "ims_cleared_cells": n_ims_cleared,
         "ims_added_cells": n_ims_added,
+        "ims_warm_skipped_cells": n_ims_warm_skipped,
         "snow_cells": int(np.sum(has_snow)),
         "deep_snow_cells": int(np.sum(deep_snow)),
     }
