@@ -2472,6 +2472,143 @@ void test_v534_bowen_partial_snow_urban() {
     }
 }
 
+// ============================================================================
+// (l) v5.3.6 Regression Suite: PHYS-S2b Stage-I Warm-Sector Bowen Release &
+//     PHYS-S1b Direct Solar Snow-Patch Melt Absorption
+// ============================================================================
+void test_v536_stage1_bowen_and_solar_snow_patch_melt() {
+    std::cout << "\n[Test L] v5.3.6 Fixes: PHYS-S2b Warm-Sector Stage-I Bowen Release & PHYS-S1b Solar Snow-Patch Melt\n";
+
+    // L1. PHYS-S2b: Uncapped warm-sector canopy + moist-topsoil Stage-I hydraulic release
+    //     lifts Eastern/Southern warm-sector LHFX (where soil_avail = 0.42..0.52 was previously
+    //     clipped by min(0.40, 0.65*w_soil)), while keeping night (sw<=5), desert (sa<=0.12),
+    //     summer midday (sw>=750 canopy / sw>=680 ground), and sentinel (gvf<0) exact 0-ULP!
+    {
+        const auto sp = echo::surface::usda_soil_props(4);  // silt loam: wilt=0.10, fc=0.36
+
+        // Warm-sector Eastern forest (sa=0.45 > 0.40!, qs0=0.32 -> bare_wet=0.846, T_veg=288 K, SW=290 W/m^2)
+        const echo::Real beta_can_warm = echo::surface::compute_canopy_beta_evap(
+            echo::Real(0.45), echo::Real(0.32), true, echo::Real(290.0), true,
+            echo::Real(288.0), sp.theta_wilt, sp.theta_fc, echo::Real(0.0));
+        // Compare against what old 0.40-capped canopy beta gave at summer-tapered SW=800 (no Stage-I boost)
+        const echo::Real beta_can_summer_hi = echo::surface::compute_canopy_beta_evap(
+            echo::Real(0.45), echo::Real(0.32), true, echo::Real(800.0), true,
+            echo::Real(288.0), sp.theta_wilt, sp.theta_fc, echo::Real(0.0));
+        const echo::Real beta_gnd_warm = echo::surface::compute_land_beta_evap(
+            echo::Real(0.45), echo::Real(0.32), true, echo::Real(290.0), false,
+            echo::Real(0.0), echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
+        const echo::Real beta_gnd_summer_hi = echo::surface::compute_land_beta_evap(
+            echo::Real(0.45), echo::Real(0.32), true, echo::Real(700.0), false,
+            echo::Real(0.0), echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
+
+        // Exact 0-ULP arid desert invariance across ALL irradiances (including moderate SW=290 W/m^2!)
+        const echo::Real b_des_gnd = echo::surface::compute_land_beta_evap(
+            echo::Real(0.10), echo::Real(0.34), true, echo::Real(290.0), true,
+            echo::Real(0.0), echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
+        const echo::Real b_des_sent = echo::surface::compute_land_beta_evap(
+            echo::Real(0.10), echo::Real(0.34), true, echo::Real(290.0), true,
+            echo::Real(0.0), echo::Real(-1.0), sp.theta_wilt, sp.theta_fc);
+        const double des_290_diff = std::abs(static_cast<double>(b_des_gnd - b_des_sent));
+
+        // Coupled humid warm-sector Eastern forest column (T=287 K, RH=89%, SW=290 W/m^2):
+        // LHFX dominates HFX (Bowen < 0.65), Ts - T2 stays moderate (< 1.35 K), & exact step/refresh parity!
+        SurfaceV5Col c_warm;
+        c_warm.sa_v = echo::Real(0.45);
+        c_warm.gvf_v = echo::Real(0.28);
+        c_warm.forest_v = echo::Real(0.62);
+        c_warm.soil_type_v = 4;
+        c_warm.z0l_v = echo::Real(0.42);
+        c_warm.qsoil[0] = echo::Real(0.32);
+        c_warm.qsoil[1] = echo::Real(0.32);
+        c_warm.tskin_v = echo::Real(287.0);
+        c_warm.tveg_v  = echo::Real(287.0);
+        for (int l = 0; l < 4; ++l) c_warm.tsoil[l] = echo::Real(286.0);
+        c_warm.th1_v = echo::Real(287.0);
+        const echo::Real qs_287 = echo::microphysics::qsat_from_es(
+            echo::microphysics::esat_liquid(echo::Real(287.0)), echo::Real(100000.0));
+        c_warm.qv1_v = echo::Real(0.89) * qs_287;
+        c_warm.u1_v  = echo::Real(4.5);
+        c_warm.swd_v = echo::Real(290.0);
+        c_warm.swn_v = echo::Real(242.0);
+        c_warm.lwd_v = echo::Real(332.0);
+        for (int s = 0; s < 90; ++s) echo::surface::step_surface_column(c_warm, 60.0);
+        const double bowen_warm = static_cast<double>(c_warm.hfx_v) / std::max(1.0, static_cast<double>(c_warm.lhfx_v));
+        const double ts_t2_warm = static_cast<double>(c_warm.tskin_v - c_warm.t2_v);
+        const double t2_s = static_cast<double>(c_warm.t2_v);
+        const double q2_s = static_cast<double>(c_warm.q2_v) * 1000.0;
+        const double u10_s = static_cast<double>(c_warm.u10_v);
+        echo::surface::refresh_u10m_v10m_column(c_warm);
+        const double dt2_p = std::abs(static_cast<double>(c_warm.t2_v) - t2_s);
+        const double dq2_p = std::abs(static_cast<double>(c_warm.q2_v) * 1000.0 - q2_s);
+        const double du10_p = std::abs(static_cast<double>(c_warm.u10_v) - u10_s);
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [L1] PHYS-S2b: warm_can(290 vs 800)=(" << beta_can_warm << " vs " << beta_can_summer_hi
+                  << "), warm_gnd(290 vs 700)=(" << beta_gnd_warm << " vs " << beta_gnd_summer_hi
+                  << "), des290_diff=" << std::scientific << std::setprecision(1) << des_290_diff
+                  << std::fixed << std::setprecision(1)
+                  << " | EastWarm H/LE=(" << c_warm.hfx_v << "/" << c_warm.lhfx_v
+                  << " W/m^2, B=" << std::setprecision(2) << bowen_warm
+                  << ", Ts-T2=" << ts_t2_warm << " K), parity=(" << std::setprecision(4)
+                  << dt2_p << "/" << dq2_p << "/" << du10_p << ")\n";
+        check(beta_can_warm > 0.72f && beta_can_warm > beta_can_summer_hi + 0.22f &&
+                  beta_gnd_warm > beta_gnd_summer_hi + 0.05f &&
+                  des_290_diff == 0.0 &&
+                  c_warm.lhfx_v > 105.0f && bowen_warm < 0.65 && ts_t2_warm < 1.35 &&
+                  dt2_p < 0.02 && dq2_p < 0.02 && du10_p < 0.01,
+              "v5.3.6 (L1): PHYS-S2b releases warm-sector canopy/topsoil ET above 0.40 while tapering cleanly at summer midday");
+    }
+
+    // L2. PHYS-S1b: Direct solar patch absorption accelerates warm-margin partial-snow melt,
+    //     preserves C^0 continuity across 12 mm SWE gate, and keeps L-stability & full-snow clamp!
+    {
+        auto run_patch_melt = [](double swe_init, double sw_dn_val, double swn_val, double lwd_val, int n_steps) {
+            SurfaceV5Col c;
+            c.swe_v = static_cast<echo::Real>(swe_init);
+            c.gvf_v = echo::Real(0.20);
+            c.forest_v = echo::Real(0.05);
+            c.soil_type_v = 4;
+            c.z0l_v = echo::Real(0.08);
+            c.sa_v = echo::Real(0.35);
+            c.qsoil[0] = echo::Real(0.26);
+            c.qsoil[1] = echo::Real(0.26);
+            c.rhosn_v = echo::Real(220.0);
+            c.snage_v = echo::Real(2.5);
+            c.tsnow0_v = echo::Real(272.8);
+            c.tsnow1_v = echo::Real(272.8);
+            c.tskin_v = echo::Real(274.2);
+            c.tveg_v  = echo::Real(274.2);
+            for (int l = 0; l < 4; ++l) c.tsoil[l] = echo::Real(274.5);
+            c.th1_v = echo::Real(276.0);
+            c.qv1_v = echo::Real(0.0034);
+            c.u1_v  = echo::Real(4.0);
+            c.swd_v = static_cast<echo::Real>(sw_dn_val);
+            c.swn_v = static_cast<echo::Real>(swn_val);
+            c.lwd_v = static_cast<echo::Real>(lwd_val);
+            for (int s = 0; s < n_steps; ++s) echo::surface::step_surface_column(c, 60.0);
+            return c;
+        };
+
+        // Compare matched net surface heating (200 W/m^2 absorbed SW vs +200 W/m^2 overcast LW with sw_dn=0):
+        // direct solar patch absorption (q_sw_patch > 0) melts snow faster while staying >= 273.15 K!
+        const auto c_solar = run_patch_melt(4.0, 280.0, 200.0, 275.0, 180);
+        const auto c_dark  = run_patch_melt(4.0,   0.0,   0.0, 483.3, 180);  // em=0.96 -> 0.96*208.3 = +200 W/m^2
+        const auto c_1195  = run_patch_melt(11.95, 320.0, 225.0, 280.0, 60);
+        const auto c_1205  = run_patch_melt(12.05, 320.0, 225.0, 280.0, 60);
+        const double gate12_dt2  = std::abs(static_cast<double>(c_1205.t2_v - c_1195.t2_v));
+        const double gate12_dswe = std::abs(static_cast<double>(c_1205.swe_v - c_1195.swe_v));
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [L2] PHYS-S1b: 3h 4mm SWE(solar=" << c_solar.swe_v << " mm < dark_eq=" << c_dark.swe_v
+                  << " mm, Ts=" << c_solar.tskin_v << " K >= 273.15) | 12mm gate |dT2|=" << gate12_dt2
+                  << " K, |dSWE|=" << gate12_dswe << " mm\n";
+        check(c_solar.swe_v < c_dark.swe_v - 0.15f &&
+                  c_solar.tskin_v >= 273.15f &&
+                  gate12_dt2 < 0.12 && gate12_dswe < 0.25,
+              "v5.3.6 (L2): PHYS-S1b direct solar snow-patch absorption accelerates marginal melt with L-stability & 12mm C^0 continuity");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -2496,6 +2633,7 @@ int main(int argc, char* argv[]) {
         test_v531_morning_snow_lake_caldas_fixes();
         test_v532_et_snow_c0_z0h_parity(g60);
         test_v534_bowen_partial_snow_urban();
+        test_v536_stage1_bowen_and_solar_snow_patch_melt();
 
         std::cout << "\n=== Surface V5 Summary: " << g_pass << " passed, " << g_fail << " failed ===\n";
     }

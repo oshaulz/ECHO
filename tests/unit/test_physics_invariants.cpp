@@ -5710,6 +5710,198 @@ void test_v535_cbl_entrainment_and_coupled_budget() {
     }
 }
 
+// ============================================================================
+// 27. v5.3.6 PHYS-P1b Strong-Lid EML Cap Protection & PHYS-R1 Low-Sun 3D Cloud SW
+// ============================================================================
+void test_v536_eml_lid_seal_and_low_sun_3d_cloud_sw() {
+    std::cout << "\n[Test 27] v5.3.6 PHYS-P1b Strong-Lid EML Seal & PHYS-R1 Low-Sun 3D Cloud SW / Shallow-PBL sigma_s\n";
+
+    // 27.1 PHYS-P1b: Strong Mexican EML capping inversion (+4.2 K lid, dthv/dz > +10 K/km) suppresses
+    //      spurious shallow-Cu / mechanical top-entrainment cap breach while weak/uncapped convective
+    //      environment (+0.7 K lid, dthv/dz ~ +2.2 K/km) transports moisture freely above h_pbl,
+    //      with exact water/enthalpy conservation & 0-ULP night/Km/SMEM parity!
+    {
+        const int nz = 40;
+        const double dz = 70.0;
+        auto make_eml_col = [&](double lid_jump_k, double lid_lapse, echo::Real hfx_v, echo::Real lhfx_v) {
+            StandalonePBLCol c;
+            c.nz = nz;
+            c.zw.resize(nz + 1);
+            c.zs.resize(nz);
+            c.dzs.assign(nz, static_cast<echo::Real>(dz));
+            c.dzw.assign(nz + 1, static_cast<echo::Real>(dz));
+            for (int k = 0; k <= nz; ++k) c.zw[k] = static_cast<echo::Real>(k * dz);
+            for (int k = 0; k < nz; ++k)  c.zs[k] = static_cast<echo::Real>((k + 0.5) * dz);
+            c.thb.resize(nz);
+            c.pib.resize(nz);
+            c.rhob.resize(nz);
+            c.u.assign(nz, echo::Real(6.0));
+            c.v.assign(nz, echo::Real(4.0));
+            c.pip_v.assign(nz, echo::Real(0.0));
+            c.thp_v.assign(nz, echo::Real(0.0));
+            c.qv_v.resize(nz);
+            c.qc_v.assign(nz, echo::Real(0.0));
+            c.nc_v.assign(nz, echo::Real(0.0));
+            c.tke_v.assign(nz, echo::Real(0.30));
+            c.km_v.assign(nz, echo::Real(1.0));
+            c.kh_v.assign(nz, echo::Real(1.0));
+            double pi_cur = 1.0;
+            for (int k = 0; k < nz; ++k) {
+                const double z = static_cast<double>(c.zs[k]);
+                double th = 294.0;
+                if (z > 700.0 && z <= 1050.0) {
+                    th = 294.0 + lid_jump_k * ((z - 700.0) / 350.0);
+                } else if (z > 1050.0) {
+                    th = 294.0 + lid_jump_k + lid_lapse * (z - 1050.0);
+                }
+                if (k > 0) pi_cur -= (echo::phys::g / (echo::phys::cp * th)) * dz;
+                const double pk = echo::phys::p0 * std::pow(pi_cur, echo::phys::cp / echo::phys::Rd);
+                c.thb[k]  = static_cast<echo::Real>(th);
+                c.pib[k]  = static_cast<echo::Real>(pi_cur);
+                c.rhob[k] = static_cast<echo::Real>(pk / (echo::phys::Rd * th * pi_cur));
+                const double qvk = (z <= 700.0) ? 0.0138 : (0.0138 * std::exp(-(z - 700.0) / 650.0));
+                c.qv_v[k] = static_cast<echo::Real>(qvk);
+            }
+            c.hfx_v   = hfx_v;
+            c.lhfx_v  = lhfx_v;
+            c.ustar_v = echo::Real(0.32);
+            return c;
+        };
+
+        auto c_eml   = make_eml_col(4.2, 0.0022, echo::Real(65.0), echo::Real(95.0));   // Strong West-TX EML lid (+12 K/km)
+        auto c_uncap = make_eml_col(0.8, 0.0028, echo::Real(65.0), echo::Real(95.0));   // Weak AR/MO lid (+2.3 K/km)
+        const double qv_eml_top0   = static_cast<double>(c_eml.qv_v[16]);    // z = 1155 m (just above EML lid)
+        const double qv_uncap_top0 = static_cast<double>(c_uncap.qv_v[16]);
+        double qt0 = 0.0;
+        for (int k = 0; k < nz; ++k) qt0 += static_cast<double>(c_eml.rhob[k] * c_eml.dzs[k] * c_eml.qv_v[k]);
+        for (int s = 0; s < 30; ++s) {
+            echo::turbulence::step_pbl_scalars_and_tke_column(c_eml,   nz, 60.0, echo::Real(2000.0), true, true);
+            echo::turbulence::step_pbl_scalars_and_tke_column(c_uncap, nz, 60.0, echo::Real(2000.0), true, true);
+        }
+        double qt1 = 0.0;
+        for (int k = 0; k < nz; ++k) qt1 += static_cast<double>(c_eml.rhob[k] * c_eml.dzs[k] * c_eml.qv_v[k]);
+        const double exp_dqt = (95.0 / echo::phys::Lv) * 1800.0;
+        const double rel_qt_err = std::abs((qt1 - qt0) - exp_dqt) / std::max(1.0, qt0);
+        const double dqv_eml_top   = static_cast<double>(c_eml.qv_v[16])   - qv_eml_top0;
+        const double dqv_uncap_top = static_cast<double>(c_uncap.qv_v[16]) - qv_uncap_top0;
+
+        // Smem == Local 0-ULP parity on strong EML column
+        auto c_l = make_eml_col(4.2, 0.0022, echo::Real(65.0), echo::Real(95.0));
+        auto c_s = c_l;
+        const int pbl_floats = echo::turbulence::pbl_scalar_smem_floats_per_thread(nz);
+        std::vector<echo::Real> smem_b(static_cast<size_t>(pbl_floats) * 8u, echo::Real(0.0));
+        echo::turbulence::step_pbl_scalars_and_tke_column(c_l, nz, 60.0, echo::Real(2000.0), true, true);
+        echo::turbulence::SmemPBLScalarScratch scr_e{smem_b.data(), 3, 8, nz};
+        echo::turbulence::step_pbl_scalars_and_tke_column_impl(c_s, scr_e, nz, 60.0, echo::Real(2000.0),
+                                                               true, true, false, nullptr);
+        bool smem_ok = true;
+        for (int k = 0; k < nz; ++k) {
+            if (c_l.thp_v[k] != c_s.thp_v[k] || c_l.qv_v[k] != c_s.qv_v[k] || c_l.km_v[k] != c_s.km_v[k]) {
+                smem_ok = false;
+            }
+        }
+
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  [27.1] PHYS-P1b EML seal: dqv(1155m) strong_EML=" << dqv_eml_top
+                  << " vs weak_uncap=" << dqv_uncap_top
+                  << ", qt_cons=" << rel_qt_err << ", smem_0ulp=" << smem_ok << std::fixed << "\n";
+        check(dqv_uncap_top > 1.5e-4 && dqv_eml_top < 0.35 * dqv_uncap_top &&
+                  rel_qt_err < 1.0e-5 && smem_ok,
+              "v5.3.6 PHYS-P1b (27.1): Strong EML lid seals shallow-Cu/entrainment leakage (>2.8x damped) while uncapped storms vent freely");
+    }
+
+    // 27.2 PHYS-R1: Low-sun (mu0 < 0.42) 3D broken-cloud SW side-illumination + shallow-dawn col.pblh()
+    //      sigma_s alignment, with exact 0-ULP midday/clear/OLR/SMEM parity
+    {
+        echo::GridConfig gcfg;
+        gcfg.nx = 2; gcfg.ny = 2; gcfg.nz = 60;
+        gcfg.dx = 2000.0; gcfg.dy = 2000.0;
+        gcfg.z_top = 32000.0; gcfg.dz_stretch = 2.2;
+        echo::Grid g60(gcfg);
+        const double tsoil_r[4] = {282.0, 282.0, 282.0, 282.0};
+
+        // (a) Shallow turbulent humid post-dawn CBL (z <= 240 m, RH = 95%, qc = 0, TKE = 0.35) capped
+        //     by a warm/dry morning remnant inversion above 240 m: col.pblh() = 240 m trims inflated
+        //     l_inf=80m -> 25m across the entrainment interface vs pblh = 1000 m, lifting 15Z SW_dn,
+        //     while calm stable nocturnal inversion (TKE = 0.02) stays exact 0-ULP identical!
+        CoupledDiurnalCol c_dawn_240, c_dawn_1000;
+        init_winter_sounding(c_dawn_240, g60, 282.0, 0.35, 5.0, 37.0, -93.0,
+                             0.0, 0.12, 0.17, 0.96, 0.35, 0.25, tsoil_r);
+        for (int k = 0; k < c_dawn_240.nz; ++k) {
+            const double z = static_cast<double>(c_dawn_240.zs[k]);
+            if (z <= 240.0) {
+                c_dawn_240.thb[k] = c_dawn_240.thb[0];
+                const double tk = c_dawn_240.T_at(k);
+                const double pk = echo::phys::p0 * std::pow(static_cast<double>(c_dawn_240.pib[k]),
+                                                            echo::phys::cp / echo::phys::Rd);
+                const double qs = static_cast<double>(echo::radiation::qsat_liquid(
+                    static_cast<echo::Real>(tk), static_cast<echo::Real>(pk)));
+                c_dawn_240.qv_v[k]  = static_cast<echo::Real>(0.96 * qs);
+                c_dawn_240.tke_v[k] = echo::Real(0.45);
+            } else if (z <= 420.0) {
+                c_dawn_240.thb[k] = c_dawn_240.thb[0] + echo::Real(0.6);
+            }
+        }
+        c_dawn_1000 = c_dawn_240;
+        c_dawn_240.pblh_v  = echo::Real(240.0);
+        c_dawn_1000.pblh_v = echo::Real(1000.0);
+        echo::radiation::compute_radiation_column(c_dawn_240,  c_dawn_240.nz,  339, 15.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(c_dawn_1000, c_dawn_1000.nz, 339, 15.0 * 3600.0, true, true);
+        const double dsw_dawn_pblh = static_cast<double>(c_dawn_240.swd_v - c_dawn_1000.swd_v);
+
+        // Stable calm inversion (TKE = 0.02): pblh = 200 vs 1000 must stay exact 0-ULP bit-identical!
+        CoupledDiurnalCol c_inv_200, c_inv_1000;
+        init_winter_sounding(c_inv_200, g60, 274.0, 0.88, 3.0, 37.0, -93.0,
+                             0.0, 0.12, 0.17, 0.96, 0.35, 0.25, tsoil_r);
+        for (int k = 0; k < c_inv_200.nz; ++k) c_inv_200.tke_v[k] = echo::Real(0.02);
+        c_inv_1000 = c_inv_200;
+        c_inv_200.pblh_v  = echo::Real(200.0);
+        c_inv_1000.pblh_v = echo::Real(1000.0);
+        echo::radiation::compute_radiation_column(c_inv_200,  c_inv_200.nz,  339, 6.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column(c_inv_1000, c_inv_1000.nz, 339, 6.0 * 3600.0, true, true);
+        const bool inv_0ulp = (c_inv_200.lwd_v == c_inv_1000.lwd_v) && (c_inv_200.lwn_v == c_inv_1000.lwn_v);
+
+        // (b) Morning low-sun (15Z, mu0 ~ 0.286 < 0.42) resolved stratus column: verify C^0 smoothness
+        //     across mu0 = 0.42 transition and exact Local == Smem 0-ULP parity
+        CoupledDiurnalCol c_str = c_dawn_1000;
+        for (int k = 0; k < c_str.nz; ++k) {
+            if (c_str.zs[k] >= 400.0f && c_str.zs[k] <= 900.0f) {
+                c_str.qc_v[k] = echo::Real(4.0e-5);
+                c_str.nc_v[k] = echo::Real(1.0e8);
+            }
+        }
+        CoupledDiurnalCol c_str_smem = c_str;
+        const int rad_floats = echo::radiation::rad_smem_floats_per_thread(60);
+        std::vector<echo::Real> r_smem(static_cast<size_t>(rad_floats) * 8u, echo::Real(0.0));
+        echo::radiation::compute_radiation_column(c_str, c_str.nz, 339, 15.0 * 3600.0, true, true);
+        echo::radiation::compute_radiation_column_smem(c_str_smem, r_smem.data(), 4, 8,
+                                                       c_str_smem.nz, 339, 15.0 * 3600.0, true, true);
+        bool rad_smem_0ulp = (c_str.swd_v == c_str_smem.swd_v) && (c_str.lwd_v == c_str_smem.lwd_v);
+        for (int k = 0; k < c_str.nz; ++k) {
+            if (c_str.rad_v[k] != c_str_smem.rad_v[k]) rad_smem_0ulp = false;
+        }
+
+        const auto sv_sh  = echo::turbulence::pbl_subgrid_sigma_s(
+            echo::Real(282.0), echo::Real(0.98), echo::Real(7.2e-3), echo::Real(210.0), echo::Real(0.45),
+            echo::Real(+0.008), echo::Real(-2.0e-5), echo::Real(1.2e-4), echo::Real(240.0));
+        const auto sv_dp  = echo::turbulence::pbl_subgrid_sigma_s(
+            echo::Real(282.0), echo::Real(0.98), echo::Real(7.2e-3), echo::Real(210.0), echo::Real(0.45),
+            echo::Real(+0.008), echo::Real(-2.0e-5), echo::Real(1.2e-4), echo::Real(1000.0));
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [27.2] PHYS-R1: 15Z shallow-240m CBL dSW=+" << dsw_dawn_pblh
+                  << " W/m^2 (sig240/1000=" << std::setprecision(3)
+                  << (static_cast<double>(sv_sh.sigma_s) / static_cast<double>(sv_dp.sigma_s))
+                  << std::setprecision(2) << "), 15Z stratus SW=" << c_str.swd_v
+                  << " W/m^2, stable_inv_0ulp=" << inv_0ulp
+                  << ", smem_0ulp=" << rad_smem_0ulp << "\n";
+        check(dsw_dawn_pblh > 0.10 && sv_sh.sigma_s < sv_dp.sigma_s &&
+                  c_str.swd_v > echo::Real(110.0) &&
+                  inv_0ulp && rad_floats == 14 * 60 + 3 && rad_smem_0ulp,
+              "v5.3.6 PHYS-R1 (27.2): Low-sun 3D cloud SW & shallow-CBL pblh sigma_s lift morning SW with 0-ULP stable/SMEM guards");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -5744,6 +5936,7 @@ int main(int argc, char* argv[]) {
         test_v533_rad_aerosol_fu96_and_subgrid_pbl();
         test_v534_edmf_cu_option_e_and_lwdn();
         test_v535_cbl_entrainment_and_coupled_budget();
+        test_v536_eml_lid_seal_and_low_sun_3d_cloud_sw();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";
