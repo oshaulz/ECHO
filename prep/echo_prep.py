@@ -282,10 +282,7 @@ def derive_v5_static_geo_fields(
     """
     src = dict(geo) if geo else {}
     lm = np.asarray(land_mask, dtype=np.float32)
-    # P0-S-COAST: populate land-tile properties on all cells with land_mask > 0.01
-    # while preserving lake_depth topological separation on water-dominant cells (lm < 0.5).
-    water = lm <= np.float32(0.01)
-    water_lake = lm < np.float32(0.5)
+    water = lm < np.float32(0.5)
     ht = np.asarray(h_topo, dtype=np.float32)
 
     if (
@@ -336,7 +333,7 @@ def derive_v5_static_geo_fields(
     else:
         lake_depth = estimate_lake_depth_2d(lat, lon, lm, h_topo=ht)
     lake_depth = np.where(
-        water_lake & (lake_depth > np.float32(0.0)),
+        water & (lake_depth > np.float32(0.0)),
         np.clip(lake_depth, 2.0, 250.0),
         np.float32(0.0),
     ).astype(np.float32)
@@ -587,6 +584,8 @@ def write_echo_init(path: Path, preset, fields: dict, *, dataset_cls=None) -> No
         nc.v532_snow_init = 1
         if int(fields.get("v534_coastal_mask", 0)) == 1:
             nc.v534_coastal_mask = 1
+        if int(fields.get("v535_binary_coast", 1)) == 1 and int(fields.get("v534_coastal_mask", 0)) != 1:
+            nc.v535_binary_coast = 1
 
         for v3 in ("u", "v", "theta", "qv", "pi_p"):
             if v3 in fields:
@@ -1565,14 +1564,13 @@ def main() -> int:
                 )
             )
         )
-        water = geo["land_mask"] <= 0.01
-        water_dom = geo["land_mask"] < 0.5
+        water = geo["land_mask"] < 0.5
         sst_def = np.clip(301.0 - 0.55 * np.maximum(0.0, coords["lat"] - 22.0), 271.5, 303.0).astype(np.float32)
-        ice_def = np.where(water_dom & (coords["lat"] > 62.0), np.clip((coords["lat"] - 62.0) / 10.0, 0.0, 1.0), 0.0).astype(np.float32)
+        ice_def = np.where(water & (coords["lat"] > 62.0), np.clip((coords["lat"] - 62.0) / 10.0, 0.0, 1.0), 0.0).astype(np.float32)
         sst_base = sfc_obs.get("sst", sst_def if is_continental else np.full_like(coords["lat"], 278.0, dtype=np.float32))
         ice_base = sfc_obs.get("ice_frac", ice_def if is_continental else np.zeros_like(coords["lat"], dtype=np.float32))
         # Multi-source high-res SST & sea-ice cascade (RIOPS 1/12 deg -> NOAA RTG/OSTIA -> GLSEA 1.3 km Great Lakes)
-        if args.highres_sst or args.highres_geo or np.any(water_dom & (coords["lat"] >= 41.0) & (coords["lat"] <= 49.5) & (coords["lon"] >= -93.0) & (coords["lon"] <= -75.5)):
+        if args.highres_sst or args.highres_geo or np.any(water & (coords["lat"] >= 41.0) & (coords["lat"] <= 49.5) & (coords["lon"] >= -93.0) & (coords["lon"] <= -75.5)):
             sst_use, ice_use, sst_prov = fetch_highres_sst_ice_cascade(
                 cycle_utc, coords["lat"], coords["lon"], geo["land_mask"], raw_dir,
                 sst_base, ice_base, is_continental=is_continental,
@@ -1621,7 +1619,7 @@ def main() -> int:
             "utc_hour": float(cycle_utc.hour + cycle_utc.minute / 60.0),
             "valid_time_utc": cycle_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "source_model": src_tag,
-            "v534_coastal_mask": 1 if using_highres_mask else 0,
+            "v535_binary_coast": 1,
         }
         for opt_k in ("snow_swe", "t_soil", "q_soil"):
             if opt_k in sfc_obs:
@@ -1642,12 +1640,6 @@ def main() -> int:
                 proj=proj_init, dx=preset.dx, dy=preset.dy,
             )
         )
-        n_coast_filled = populate_fractional_coastal_land_tiles(fields)
-        if n_coast_filled > 0:
-            print(
-                f"[echo-prep] Populated land-tile properties on {n_coast_filled:,} fractional coastal pixels (0.01 < lm < 0.5)",
-                flush=True,
-            )
         if "q_soil" in fields:
             fields["q_soil"] = condition_cold_soil_moisture(
                 fields["q_soil"],

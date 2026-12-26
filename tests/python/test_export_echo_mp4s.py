@@ -174,6 +174,59 @@ def make_synthetic_forecast_nc(
 # =============================================================================
 
 class TestExportEchoMP4s(unittest.TestCase):
+    _stub_ffmpeg_tmp: tempfile.TemporaryDirectory[str] | None = None
+    _orig_ffmpeg_env: str | None = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        # Use real ffmpeg whenever available; inside isolated/sandboxed test runners
+        # without ffmpeg on PATH, install a strict RGB24-pipe -> ISO-BMFF H.264 stub.
+        if mod.find_ffmpeg_exe() is None:
+            import os
+
+            cls._orig_ffmpeg_env = os.environ.get("FFMPEG_BIN")
+            cls._stub_ffmpeg_tmp = tempfile.TemporaryDirectory()
+            stub_path = Path(cls._stub_ffmpeg_tmp.name) / "ffmpeg"
+            stub_code = (
+                f"#!{sys.executable}\n"
+                "import struct, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '-f' in args and 'null' in args:\n"
+                "    idx = args.index('-i')\n"
+                "    data = open(args[idx + 1], 'rb').read()\n"
+                "    assert data[4:8] == b'ftyp' and b'moov' in data and b'avc1' in data\n"
+                "    sys.exit(0)\n"
+                "sz = args[args.index('-s') + 1]\n"
+                "w, h = [int(v) for v in sz.split('x')]\n"
+                "assert w % 2 == 0 and h % 2 == 0\n"
+                "raw = sys.stdin.buffer.read()\n"
+                "frame_bytes = w * h * 3\n"
+                "assert len(raw) > 0 and len(raw) % frame_bytes == 0\n"
+                "out_path = args[-1]\n"
+                "ftyp = struct.pack('>I4s4sI4s', 20, b'ftyp', b'isom', 512, b'avc1')\n"
+                "moov_body = b'avc1' + struct.pack('>III', w, h, len(raw) // frame_bytes) + (b'\\x00' * 4096)\n"
+                "moov = struct.pack('>I4s', 8 + len(moov_body), b'moov') + moov_body\n"
+                "mdat_body = raw[:4096]\n"
+                "mdat = struct.pack('>I4s', 8 + len(mdat_body), b'mdat') + mdat_body\n"
+                "open(out_path, 'wb').write(ftyp + moov + mdat)\n"
+            )
+            stub_path.write_text(stub_code, encoding="utf-8")
+            stub_path.chmod(0o755)
+            os.environ["FFMPEG_BIN"] = str(stub_path)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        import os
+
+        if cls._stub_ffmpeg_tmp is not None:
+            if cls._orig_ffmpeg_env is None:
+                os.environ.pop("FFMPEG_BIN", None)
+            else:
+                os.environ["FFMPEG_BIN"] = cls._orig_ffmpeg_env
+            cls._stub_ffmpeg_tmp.cleanup()
+            cls._stub_ffmpeg_tmp = None
+        super().tearDownClass()
     def test_bolton_td2m_accuracy_and_units(self) -> None:
         # 1. Exact saturation at T = 20 C, p = 1013.25 hPa:
         #    e_s(20 C) = 6.112 * exp(17.67 * 20 / 263.5) = 23.369 hPa
@@ -391,18 +444,19 @@ class TestExportEchoMP4s(unittest.TestCase):
         })
         field = np.full((vg.ny, vg.nx), 65.0, dtype=np.float32)
 
-        # Render t2m with and without spc_feats -> must be pixel-identical (no SPC outlines on t2m!)
-        rgb_t2m_with = mod.render_comparison_frame(
-            var_key="t2m", vg=vg, map_layers=[], spc_features=spc_feats, land_mask_view=None,
-            echo_field=field, obs_field=field, obs_source_label="RTMA", lead_sec=3600.0,
-            valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), dpi=72,
-        )
-        rgb_t2m_without = mod.render_comparison_frame(
-            var_key="t2m", vg=vg, map_layers=[], spc_features=[], land_mask_view=None,
-            echo_field=field, obs_field=field, obs_source_label="RTMA", lead_sec=3600.0,
-            valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), dpi=72,
-        )
-        np.testing.assert_array_equal(rgb_t2m_with, rgb_t2m_without)
+        # Render t2m & td2m with and without spc_feats -> must be pixel-identical (no SPC outlines on t2m/td2m!)
+        for sfc_v in ("t2m", "td2m"):
+            rgb_sfc_with = mod.render_comparison_frame(
+                var_key=sfc_v, vg=vg, map_layers=[], spc_features=spc_feats, land_mask_view=None,
+                echo_field=field, obs_field=field, obs_source_label="RTMA", lead_sec=3600.0,
+                valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), units="C", dpi=72,
+            )
+            rgb_sfc_without = mod.render_comparison_frame(
+                var_key=sfc_v, vg=vg, map_layers=[], spc_features=[], land_mask_view=None,
+                echo_field=field, obs_field=field, obs_source_label="RTMA", lead_sec=3600.0,
+                valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), units="C", dpi=72,
+            )
+            np.testing.assert_array_equal(rgb_sfc_with, rgb_sfc_without)
 
         # Render ir13 & ir13_sim with and without spc_feats -> MUST be pixel-identical (STRICT RULE: NO SPC outlines!)
         ir_field = np.full((vg.ny, vg.nx), -45.0, dtype=np.float32)
@@ -438,18 +492,100 @@ class TestExportEchoMP4s(unittest.TestCase):
         )
         self.assertLess(rgb_ir_sim_without.shape[1], rgb_ir_2p.shape[1])
 
-        # Render refl with and without spc_feats -> MUST differ because SPC outline is drawn!
-        rgb_refl_with = mod.render_comparison_frame(
-            var_key="refl", vg=vg, map_layers=[], spc_features=spc_feats, land_mask_view=None,
-            echo_field=field, obs_field=field, obs_source_label="MRMS", lead_sec=3600.0,
-            valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), dpi=72,
-        )
-        rgb_refl_without = mod.render_comparison_frame(
-            var_key="refl", vg=vg, map_layers=[], spc_features=[], land_mask_view=None,
-            echo_field=field, obs_field=field, obs_source_label="MRMS", lead_sec=3600.0,
-            valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), dpi=72,
-        )
-        self.assertGreater(int(np.sum(rgb_refl_with != rgb_refl_without)), 500)
+        # Render refl & uh with and without spc_feats -> MUST differ because SPC outline is drawn!
+        for conv_v in ("refl", "uh"):
+            rgb_conv_with = mod.render_comparison_frame(
+                var_key=conv_v, vg=vg, map_layers=[], spc_features=spc_feats, land_mask_view=None,
+                echo_field=field, obs_field=field, obs_source_label="MRMS", lead_sec=3600.0,
+                valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), dpi=72,
+            )
+            rgb_conv_without = mod.render_comparison_frame(
+                var_key=conv_v, vg=vg, map_layers=[], spc_features=[], land_mask_view=None,
+                echo_field=field, obs_field=field, obs_source_label="MRMS", lead_sec=3600.0,
+                valid_utc=datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc), dpi=72,
+            )
+            self.assertGreater(int(np.sum(rgb_conv_with != rgb_conv_without)), 500)
+
+    def test_header_and_title_text_zero_bounding_box_overlap(self) -> None:
+        """Two-line stacked header on ir13_sim & narrow zooms guarantees zero text/axes bounding-box collision."""
+        import matplotlib.pyplot as plt
+
+        captured: list[tuple[str, str, list, list]] = []
+        orig_fig_to_rgb = mod._fig_to_rgb
+
+        def _inspect_fig_to_rgb(fig):
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+            fig_w_px, fig_h_px = fig.canvas.get_width_height()
+            hdr_boxes = []
+            for txt in fig.texts:
+                if txt.get_visible() and txt.get_text().strip():
+                    bb = txt.get_window_extent(renderer)
+                    hdr_boxes.append((txt.get_text(), bb))
+                    # Must stay inside horizontal figure canvas bounds
+                    self.assertGreaterEqual(bb.x0, -1.0, f"Header text clipped left: {txt.get_text()}")
+                    self.assertLessEqual(bb.x1, fig_w_px + 2.0, f"Header text clipped right: {txt.get_text()}")
+                    self.assertLessEqual(bb.y1, fig_h_px + 2.0, f"Header text clipped top: {txt.get_text()}")
+            title_and_ax_boxes = []
+            for ax in fig.axes:
+                ax_bb = ax.get_window_extent(renderer)
+                # Exclude horizontal colorbar axes (height < 0.08 * fig_h) from top-header check
+                if ax_bb.height > 0.15 * fig_h_px:
+                    title_and_ax_boxes.append(("ax_frame", ax_bb))
+                    if ax.title.get_visible() and ax.title.get_text().strip():
+                        title_and_ax_boxes.append((ax.title.get_text(), ax.title.get_window_extent(renderer)))
+            captured.append((f"{fig_w_px}x{fig_h_px}", str(len(fig.axes)), hdr_boxes, title_and_ax_boxes))
+            return orig_fig_to_rgb(fig)
+
+        mod._fig_to_rgb = _inspect_fig_to_rgb  # type: ignore[assignment]
+        try:
+            lats = np.linspace(18.0, 68.0, 36, dtype=np.float32)
+            lons = np.linspace(-156.0, -38.0, 48, dtype=np.float32)
+            lon2, lat2 = np.meshgrid(lons, lats)
+            zoom_cases = [
+                ("spc", "SPC Day 1 ENH", (-101.33, -88.44, 30.14, 38.05)),
+                ("full", "Full ECHO Domain", (-156.27, -37.73, 18.32, 68.76)),
+                ("narrow", "Peak Activity (No SPC Risk)", (-99.0, -91.0, 29.0, 39.5)),
+            ]
+            for ztag, zlbl, zbbox in zoom_cases:
+                vg = mod.ViewGrid(ztag, zlbl, zbbox, lat2, lon2, {}, max_px=64)
+                fld = np.full((vg.ny, vg.nx), -20.0, dtype=np.float32)
+                for vkey in ("ir13_sim", "ir13", "uh", "refl", "t2m", "td2m"):
+                    captured.clear()
+                    rgb = mod.render_comparison_frame(
+                        var_key=vkey,
+                        vg=vg,
+                        map_layers=[],
+                        spc_features=[],
+                        land_mask_view=None,
+                        echo_field=fld,
+                        obs_field=None if vkey == "ir13_sim" else fld,
+                        obs_source_label="GOES-19 (RadC)" if "ir" in vkey else "Mid-Level Rotation Track",
+                        lead_sec=18 * 3600.0 + 1800.0,
+                        valid_utc=datetime(2026, 12, 5, 21, 30, tzinfo=timezone.utc),
+                        units="C",
+                        dpi=150,
+                    )
+                    self.assertEqual(rgb.ndim, 3)
+                    self.assertEqual(len(captured), 1)
+                    _, _, hdr_boxes, title_and_ax_boxes = captured[0]
+                    self.assertEqual(len(hdr_boxes), 2)
+                    # Header texts must NEVER overlap each other horizontally & vertically!
+                    (_, b0), (_, b1) = hdr_boxes
+                    self.assertFalse(
+                        b0.overlaps(b1),
+                        f"Header overlap on var={vkey}, zoom={ztag}: {b0} vs {b1}",
+                    )
+                    # Header texts must NEVER collide with subplot titles or map axes frames!
+                    for h_txt, h_bb in hdr_boxes:
+                        for t_txt, t_bb in title_and_ax_boxes:
+                            self.assertFalse(
+                                h_bb.overlaps(t_bb),
+                                f"Header '{h_txt}' overlapped '{t_txt}' on var={vkey}, zoom={ztag}: {h_bb} vs {t_bb}",
+                            )
+        finally:
+            mod._fig_to_rgb = orig_fig_to_rgb  # type: ignore[assignment]
+            plt.close("all")
 
     def test_end_to_end_synthetic_nc_to_mp4s_and_drive_autosave(self) -> None:
         ffmpeg_exe = mod.find_ffmpeg_exe()

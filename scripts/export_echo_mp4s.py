@@ -94,7 +94,7 @@ except Exception:
 #   /Users/oshaulz/mesonet/core/crates/mesonet-core/src/catalog/profiles.rs
 # =============================================================================
 
-_USER_AGENT = "ECHO-v534-VizMP4/1.0 (+https://github.com/oshaulz/ECHO)"
+_USER_AGENT = "ECHO-v535-VizMP4/1.0 (+https://github.com/oshaulz/ECHO)"
 _R_EARTH_ECHO = 6371229.0
 _R_EARTH_RTMA = 6371200.0
 
@@ -2311,15 +2311,24 @@ def resolve_zoom_spec(
 # FFmpeg H.264 Pipe Writer & Google Drive Auto-Save
 # =============================================================================
 
+def _safe_path_exists(p: str | Path | None) -> bool:
+    if not p:
+        return False
+    try:
+        return Path(p).is_file()
+    except OSError:
+        return False
+
+
 def find_ffmpeg_exe(explicit: str | None = None) -> str | None:
     """Locate ffmpeg via explicit flag, env, PATH, imageio-ffmpeg, or common local macOS/Linux paths."""
     for cand in (explicit, os.environ.get("FFMPEG_BIN"), shutil.which("ffmpeg")):
-        if cand and Path(cand).exists():
+        if _safe_path_exists(cand):
             return str(cand)
     try:
         import imageio_ffmpeg  # type: ignore[import-not-found]
         exe = imageio_ffmpeg.get_ffmpeg_exe()
-        if exe and Path(exe).exists():
+        if _safe_path_exists(exe):
             return str(exe)
     except Exception:
         pass
@@ -2329,7 +2338,7 @@ def find_ffmpeg_exe(explicit: str | None = None) -> str | None:
         "/usr/bin/ffmpeg",
         os.path.expanduser("~/Library/Application Support/AdvantageScope/ffmpeg"),
     ):
-        if Path(fallback).exists():
+        if _safe_path_exists(fallback):
             return fallback
     return None
 
@@ -2653,29 +2662,73 @@ def render_comparison_frame(
         "ir13":     f"Simulated GOES Band 13 (10.3 µm Clean IR, °C) — ECHO vs {obs_source_label}",
         "ir13_sim": "Simulated GOES Band 13 (10.3 µm Clean IR, °C)",
     }
-    fig.text(0.025, 0.962, f"ECHO v5.3.4 · {var_titles[var_key]}", fontsize=12.2, fontweight="bold", color="#0f172a", va="top")
-    fig.text(0.975, 0.962, f"{vg.label}  |  {time_str}", fontsize=10.2, fontweight="bold", color="#334155", ha="right", va="top")
+    title_left = f"ECHO v5.3.5 · {var_titles[var_key]}"
+    title_right = f"{vg.label}  |  {time_str}"
 
-    # Layout axes cleanly
-    top_y = 0.885
+    # Compute horizontal panel bounds first so header text aligns cleanly and never collides
     bot_y = 0.145
-    ax_h = top_y - bot_y
     if n_panels == 1:
-        axes = [fig.add_axes([0.055, bot_y, 0.890, ax_h])]
+        ax_left = 0.055
+        w_each = 0.890
+        gap = 0.0
+        ax_right = ax_left + w_each
     elif n_panels == 2:
+        ax_left = 0.032
         gap = 0.042
         w_each = (0.950 - gap) / 2.0
+        ax_right = ax_left + 2.0 * w_each + gap
+    else:
+        ax_left = 0.030
+        gap = 0.034
+        w_each = (0.946 - 2.0 * gap) / 3.0
+        ax_right = ax_left + 3.0 * w_each + 2.0 * gap
+
+    # Always use crisp two-line stacked header on single-panel ir13_sim, and automatically fall
+    # back to two-line stacked header on narrow multi-panel aspect ratios if single-line gap < 24 px.
+    use_stacked_header = (n_panels == 1)
+    t_hdr_l = None
+    t_hdr_r = None
+    if not use_stacked_header:
+        t_hdr_l = fig.text(ax_left, 0.964, title_left, fontsize=12.0, fontweight="bold", color="#0f172a", ha="left", va="top")
+        t_hdr_r = fig.text(ax_right, 0.964, title_right, fontsize=10.0, fontweight="bold", color="#334155", ha="right", va="top")
+        try:
+            renderer = fig.canvas.get_renderer()
+            b_l = t_hdr_l.get_window_extent(renderer)
+            b_r = t_hdr_r.get_window_extent(renderer)
+            if (b_r.x0 - b_l.x1) < 24.0:
+                t_hdr_l.remove()
+                t_hdr_r.remove()
+                use_stacked_header = True
+        except Exception:
+            pass
+
+    if use_stacked_header:
+        fig.text(
+            ax_left, 0.978, title_left,
+            fontsize=(11.6 if n_panels == 1 else 11.8),
+            fontweight="bold", color="#0f172a", ha="left", va="top",
+        )
+        fig.text(
+            ax_left, 0.940, title_right,
+            fontsize=9.8, fontweight="bold", color="#334155", ha="left", va="top",
+        )
+        top_y = 0.865
+    else:
+        top_y = 0.885
+
+    ax_h = top_y - bot_y
+    if n_panels == 1:
+        axes = [fig.add_axes([ax_left, bot_y, w_each, ax_h])]
+    elif n_panels == 2:
         axes = [
-            fig.add_axes([0.032, bot_y, w_each, ax_h]),
-            fig.add_axes([0.032 + w_each + gap, bot_y, w_each, ax_h]),
+            fig.add_axes([ax_left, bot_y, w_each, ax_h]),
+            fig.add_axes([ax_left + w_each + gap, bot_y, w_each, ax_h]),
         ]
     else:
-        gap = 0.034
-        w_each = (0.946 - 2 * gap) / 3.0
         axes = [
-            fig.add_axes([0.030, bot_y, w_each, ax_h]),
-            fig.add_axes([0.030 + w_each + gap, bot_y, w_each, ax_h]),
-            fig.add_axes([0.030 + 2 * (w_each + gap), bot_y, w_each, ax_h]),
+            fig.add_axes([ax_left, bot_y, w_each, ax_h]),
+            fig.add_axes([ax_left + w_each + gap, bot_y, w_each, ax_h]),
+            fig.add_axes([ax_left + 2.0 * (w_each + gap), bot_y, w_each, ax_h]),
         ]
 
     # Subtle background tint for missing/outside-CONUS obs
@@ -2694,7 +2747,7 @@ def render_comparison_frame(
         else:
             cmap_main = CMAP_MESONET_DEWPOINT.with_extremes(bad=obs_bg)
             vmin, vmax = MESONET_DEWPOINT_DOMAIN_F if units.upper() == "F" else MESONET_DEWPOINT_DOMAIN_C
-            ticks = [-40, -20, 0, 20, 36, 45, 55, 60, 66, 75, 85] if units.upper() == "F" else [-40, -25, -10, 0, 5, 10, 15.6, 20, 25, 30]
+            ticks = [-40, -20, 0, 20, 36, 45, 55, 60, 66, 75, 85] if units.upper() == "F" else [-40, -30, -20, -10, 0, 5, 10, 15, 20, 25, 30]
             cb_label = f"2 m Dewpoint ({u_sym})  [Mesonet dewpoint]"
 
         # Panel 1: ECHO (no SPC outlines on T2m/Td2m — keep surface thermodynamic maps clean!)
@@ -2935,7 +2988,7 @@ def render_comparison_frame(
         _draw_base_map(axes[0], vg, map_layers, spc_features, land_mask_view, bg_color=ir_bg, show_spc=False, dark_bg=True)
         axes[0].imshow(echo_field, origin="lower", extent=extent, cmap=cmap_main, vmin=vmin, vmax=vmax, interpolation="bilinear", zorder=2)
         emin = float(np.nanmin(echo_field)) if np.any(np.isfinite(echo_field)) else float("nan")
-        axes[0].set_title("ECHO Simulated GOES Band 13 (10.3 µm Clean IR)", fontsize=10.6, fontweight="bold", color="#0f172a", pad=5)
+        axes[0].set_title("ECHO Forecast — 10.3 µm Clean IR Window", fontsize=10.5, fontweight="bold", color="#0f172a", pad=5)
         if np.isfinite(emin):
             _draw_badge(axes[0], f"Min Cloud Top: {emin:.1f}°C", loc="upper right")
 
@@ -2988,7 +3041,7 @@ def export_echo_mp4s(
     units = "C" if units.strip().upper().startswith("C") else "F"
 
     print("=" * 72, flush=True)
-    print("  ECHO v5.3.4 -> H.264 MP4 Comparison Exporter (RTMA + MRMS + GOES-19 + SPC)", flush=True)
+    print("  ECHO v5.3.5 -> H.264 MP4 Comparison Exporter (RTMA + MRMS + GOES-19 + SPC)", flush=True)
     print("=" * 72, flush=True)
 
     with ForecastDataset(forecast_nc) as ds:
@@ -3352,7 +3405,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Export ECHO forecast comparison MP4s vs NOAA RTMA (T2m, Td2m), MRMS (Refl, Rotation Tracks) & GOES-19 (IR Band 13) + SPC.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    ap.add_argument("--forecast-nc", required=True, help="Path to ECHO forecast NetCDF (e.g. echo_v534_forecast.nc)")
+    ap.add_argument("--forecast-nc", required=True, help="Path to ECHO forecast NetCDF (e.g. echo_v535_forecast.nc)")
     ap.add_argument("--out-dir", required=True, help="Output directory for MP4s & preview PNGs")
     ap.add_argument("--cache-dir", default="./.echo_mp4_cache", help="Persistent cache dir for RTMA, MRMS, GOES-19, SPC, and map vectors")
     ap.add_argument("--init-utc", default=None, help="Forecast init UTC ISO8601 (auto-inferred from NetCDF attrs if omitted)")
