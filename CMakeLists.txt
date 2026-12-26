@@ -17,6 +17,7 @@ option(ECHO_USE_CUDA_GRAPH "Capture RK3 dynamics macro-steps into native CUDA Gr
 option(ECHO_ENABLE_MPI "Enable 2D GPU-aware MPI domain decomposition for multi-GPU scaling" OFF)
 option(ECHO_BUILD_TESTS "Build ECHO unit tests and idealized atmospheric benchmarks" ON)
 option(ECHO_ENABLE_NETCDF "Enable NetCDF4 output if NetCDF-C is installed" ON)
+option(ECHO_FORCE_GPU_LAYOUT "Force GPU LayoutLeft views and GPU MDRange tile policies on host backends" OFF)
 
 if(ECHO_BACKEND STREQUAL "OPENMP")
     include(cmake/AppleOpenMP.cmake)
@@ -119,6 +120,10 @@ if(ECHO_USE_CUDA_GRAPH)
     target_compile_definitions(echo_core PUBLIC ECHO_USE_CUDA_GRAPH=1)
 else()
     target_compile_definitions(echo_core PUBLIC ECHO_USE_CUDA_GRAPH=0)
+endif()
+
+if(ECHO_FORCE_GPU_LAYOUT)
+    target_compile_definitions(echo_core PUBLIC ECHO_FORCE_GPU_LAYOUT=1)
 endif()
 
 if(ECHO_ENABLE_MPI)

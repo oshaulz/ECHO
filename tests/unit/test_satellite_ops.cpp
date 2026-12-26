@@ -1066,7 +1066,10 @@ void test_bt_ir103_netcdf_and_land_guard() {
                " K, anvil=" + fix_str(bt_cld_mean, 1) + " K");
 #endif
 
-    // P1-D4: ABI_IR103 over land with thin-cirrus cold departure (-3 K) must have zero c_tskin (no direct sfc(0) T2m cooling)
+    // v5.3.5 DA-R5 + P3 Band 13 + SAT-G1:
+    // (a) Surface-dominated land ABI_IR103 (dT_skin_k > 0.20) zeros c_tskin AND damps atmospheric continuum
+    //     Jacobian + inflates cold thin-cirrus departures (preventing synoptic PBL corruption while keeping VarBC active!),
+    //     whereas marine ABI_IR103 (fl == 0.0) retains full clear-sky atmospheric sensitivity.
     {
         echo::GridConfig acfg;
         acfg.nx = 8; acfg.ny = 8; acfg.nz = 16; acfg.ng = 3; acfg.n_ens = 1;
@@ -1074,17 +1077,25 @@ void test_bt_ir103_netcdf_and_land_guard() {
         echo::Grid agrid(acfg);
         echo::ReferenceState aref(agrid);
         aref.init_constant_N(agrid, 285.0, 0.01);
-        echo::State ast(acfg);
-        ast.init_moisture_from_ref(aref);
-        ast.sfc.init_defaults(285.0f, 285.0f);
-        Kokkos::deep_copy(ast.sfc.land_mask, echo::Real(1.0));
-        Kokkos::deep_copy(ast.sfc.t_skin, echo::Real(285.0));
-        Kokkos::deep_copy(ast.sfc.t2m, echo::Real(285.0));
+
+        auto make_abi_state = [&](echo::Real fl_val) {
+            echo::State st(acfg);
+            st.init_moisture_from_ref(aref);
+            st.sfc.init_defaults(285.0f, 285.0f);
+            Kokkos::deep_copy(st.sfc.land_mask, fl_val);
+            Kokkos::deep_copy(st.sfc.emiss_land, echo::Real(0.985));
+            Kokkos::deep_copy(st.sfc.t_skin, echo::Real(285.0));
+            Kokkos::deep_copy(st.sfc.t2m, echo::Real(285.0));
+            return st;
+        };
+
+        echo::State ast_lnd = make_abi_state(echo::Real(1.0));
+        echo::State ast_sea = make_abi_state(echo::Real(0.0));
 
         echo::da::Observation o_ir;
         o_ir.x_m = static_cast<echo::Real>(4.5 * acfg.dx);
         o_ir.y_m = static_cast<echo::Real>(4.5 * acfg.dy);
-        o_ir.value = echo::Real(281.5);  // -3.5 K thin-cirrus cold departure over land
+        o_ir.value = echo::Real(279.1);  // -4.5 K thin-cirrus/T_skin cold departure
         o_ir.error_std = echo::Real(1.0);
         o_ir.land_mask = echo::Real(1.0);
         o_ir.type = static_cast<int>(echo::da::ObsType::ABI_IR103);
@@ -1095,18 +1106,131 @@ void test_bt_ir103_netcdf_and_land_guard() {
         vcfg.enable_varbc = false;
         vcfg.var_outer_loops = 1;
         vcfg.varqc_huber = false;
-        echo::io::Balanced3DVarStats vst{};
-        (void)echo::io::apply_balanced_3dvar_deterministic(agrid, aref, {o_ir}, ast, nullptr, vcfg, &vst);
-        auto h_t2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ast.sfc.t2m);
-        auto h_th = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ast.theta_p);
-        auto h_pb = aref.host_pi_bar();
+        echo::io::Balanced3DVarStats vst_lnd{}, vst_sea{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(agrid, aref, {o_ir}, ast_lnd, nullptr, vcfg, &vst_lnd);
+        echo::da::Observation o_sea = o_ir;
+        o_sea.land_mask = echo::Real(0.0);
+        (void)echo::io::apply_balanced_3dvar_deterministic(agrid, aref, {o_sea}, ast_sea, nullptr, vcfg, &vst_sea);
+
+        auto h_t2_l = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ast_lnd.sfc.t2m);
+        auto h_th_l = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ast_lnd.theta_p);
+        auto h_th_s = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ast_sea.theta_p);
+        auto h_pb   = aref.host_pi_bar();
         const int gj = acfg.ng + 4, gi = acfg.ng + 4;
-        const double dt2 = static_cast<double>(h_t2(0, gj, gi)) - 285.0;
-        const double dT0 = static_cast<double>(h_th(0, 0, gj, gi)) * static_cast<double>(h_pb(0, gj, gi));
-        // With c_tskin == 0 over land, sfc(0) has zero direct increment so dt2 equals synoptic k=0 increment only!
-        check_cond(vst.n_abi_used == 1 && std::abs(dt2 - dT0) < 1.0e-3,
-                   "P1-D4: ABI_IR103 over land zeros c_tskin (no direct sfc(0) thin-cirrus T2m cooling)",
-                   "dT2m=" + fix_str(dt2, 4) + " K, dT_k0=" + fix_str(dT0, 4) + " K");
+        const double dt2_lnd = static_cast<double>(h_t2_l(0, gj, gi)) - 285.0;
+        const double dT0_lnd = static_cast<double>(h_th_l(0, 0, gj, gi)) * static_cast<double>(h_pb(0, gj, gi));
+        const double dT0_sea = static_cast<double>(h_th_s(0, 0, gj, gi)) * static_cast<double>(h_pb(0, gj, gi));
+
+        check_cond(vst_lnd.n_abi_used == 1 && vst_sea.n_abi_used == 1 &&
+                   std::abs(dt2_lnd - dT0_lnd) < 1.0e-4 &&
+                   std::abs(dT0_lnd) < 0.05 * std::abs(dT0_sea),
+                   "DA-R5: Land ABI_IR103 zeros c_tskin & damps cold thin-cirrus window bleed >95% vs marine",
+                   "dT0_land=" + fix_str(dT0_lnd, 5) + " K vs dT0_sea=" + fix_str(dT0_sea, 5) + " K");
+    }
+
+    // (b) P3 Cat-2 rimed graupel core above 208 K anvil does not overshoot to -82 C (191 K),
+    //     translucent sub-grid cirrus veil cools BT physically, and SAT-G1 eliminates Western NA limb darkening
+    {
+        echo::GridConfig wcfg = gcfg;
+        wcfg.ref_lat = 47.0; wcfg.ref_lon = -130.0; // Pacific NW / GOES-West sector
+        echo::Grid wgrid(wcfg);
+        echo::ReferenceState wref(wgrid);
+        wref.init_from_profile(
+            wgrid,
+            [](double z) { return 288.0 + 0.0040 * z; },
+            [](double z) { return 0.005 * std::exp(-z / 1350.0); },
+            echo::phys::p0);
+        auto make_west_state = [&]() {
+            echo::State st(wcfg);
+            st.init_moisture_from_ref(wref);
+            st.sfc.init_defaults(288.0f, 288.0f);
+            Kokkos::deep_copy(st.sfc.land_mask, echo::Real(0.0));
+            Kokkos::deep_copy(st.sfc.t_skin, echo::Real(288.0));
+            return st;
+        };
+        echo::State wst_dry = make_west_state();
+
+        // Moist upper-trop translucent sub-grid cirrus veil (RH_ice ~ 96%, qi = 0)
+        echo::State wst_veil = make_west_state();
+        {
+            auto h_zs = wgrid.host_z_s();
+            auto h_tb = wref.host_theta_bar();
+            auto h_pb = wref.host_pi_bar();
+            auto h_qv = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, wst_veil.qv);
+            const double cp_rd = double(echo::phys::cp) / double(echo::phys::Rd);
+            for (int e = 0; e < wcfg.n_ens; ++e) {
+                for (int k = 0; k < wcfg.nz; ++k) {
+                    for (int j = 0; j < wcfg.ny; ++j) {
+                        for (int i = 0; i < wcfg.nx; ++i) {
+                            const int gj = wcfg.ng + j, gi = wcfg.ng + i;
+                            const double zk = static_cast<double>(h_zs(k, gj, gi));
+                            if (zk >= 8000.0 && zk <= 10500.0) {
+                                const double pk = static_cast<double>(h_pb(k, gj, gi));
+                                const double Tk = static_cast<double>(h_tb(k, gj, gi)) * pk;
+                                const double ppa = double(echo::phys::p0) * std::pow(pk, cp_rd);
+                                const double esi = 611.2 * std::exp(21.875 * (Tk - 273.15) / std::max(30.0, Tk - 7.66));
+                                const double qsi = 0.622 * esi / std::max(100.0, ppa - esi);
+                                h_qv(e, k, gj, gi) = static_cast<echo::Real>(0.96 * qsi);
+                            }
+                        }
+                    }
+                }
+            }
+            Kokkos::deep_copy(wst_veil.qv, h_qv);
+        }
+
+        // Deep anvil at 8.5-10.5 km (T ~ 214 K) with RadarSpin Cat-2 graupel trace up to 12.5 km (T ~ 198 K)
+        echo::State wst_core = make_west_state();
+        wst_core.enable_p3_2cat_storage();
+        {
+            auto h_zs  = wgrid.host_z_s();
+            auto h_qi  = Kokkos::create_mirror_view(wst_core.qi);
+            auto h_ni  = Kokkos::create_mirror_view(wst_core.ni);
+            auto h_qi2 = Kokkos::create_mirror_view(wst_core.qi2);
+            auto h_ni2 = Kokkos::create_mirror_view(wst_core.ni2);
+            for (int e = 0; e < wcfg.n_ens; ++e) {
+                for (int k = 0; k < wcfg.nz; ++k) {
+                    for (int j = 0; j < wcfg.ny; ++j) {
+                        for (int i = 0; i < wcfg.nx; ++i) {
+                            const int gj = wcfg.ng + j, gi = wcfg.ng + i;
+                            const double zk = static_cast<double>(h_zs(k, gj, gi));
+                            if (zk >= 8500.0 && zk <= 10500.0) {
+                                h_qi(e, k, gj, gi) = echo::StorageReal(8.0e-4f);
+                                h_ni(e, k, gj, gi) = echo::StorageReal(5.0e6f);
+                            }
+                            if (zk > 10500.0 && zk <= 12500.0) {
+                                h_qi2(e, k, gj, gi) = echo::StorageReal(4.0e-4f); // Rimed graupel core trace
+                                h_ni2(e, k, gj, gi) = echo::StorageReal(1.5e3f);
+                            }
+                        }
+                    }
+                }
+            }
+            Kokkos::deep_copy(wst_core.qi,  h_qi);
+            Kokkos::deep_copy(wst_core.ni,  h_ni);
+            Kokkos::deep_copy(wst_core.qi2, h_qi2);
+            Kokkos::deep_copy(wst_core.ni2, h_ni2);
+        }
+
+        echo::View2D<echo::Real> bt_dry("bt.dry", wcfg.ny_tot(), wcfg.nx_tot());
+        echo::View2D<echo::Real> bt_veil("bt.veil", wcfg.ny_tot(), wcfg.nx_tot());
+        echo::View2D<echo::Real> bt_core("bt.core", wcfg.ny_tot(), wcfg.nx_tot());
+        echo::io::compute_bt_ir103_mean_2d(wgrid, wref, wst_dry, bt_dry);
+        echo::io::compute_bt_ir103_mean_2d(wgrid, wref, wst_veil, bt_veil);
+        echo::io::compute_bt_ir103_mean_2d(wgrid, wref, wst_core, bt_core);
+        auto h_dry  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bt_dry);
+        auto h_veil = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bt_veil);
+        auto h_core = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bt_core);
+        const double v_dry  = static_cast<double>(h_dry(wcfg.ng + 4, wcfg.ng + 4));
+        const double v_veil = static_cast<double>(h_veil(wcfg.ng + 4, wcfg.ng + 4));
+        const double v_core = static_cast<double>(h_core(wcfg.ng + 4, wcfg.ng + 4));
+
+        check_cond(v_dry > 284.5 &&
+                   (v_dry - v_veil) > 2.0 && (v_dry - v_veil) < 20.0 &&
+                   v_core > 205.0 && v_core < 235.0,
+                   "P3 Band 13 + SAT-G1: No -82 C graupel-core crash, translucent subgrid cirrus veil & GOES-West geometry",
+                   "West_dry=" + fix_str(v_dry, 2) + " K, veil=" + fix_str(v_veil, 2) +
+                   " K, core=" + fix_str(v_core, 2) + " K");
     }
 }
 

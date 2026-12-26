@@ -309,15 +309,15 @@ struct Balanced3DVarConfig {
     double syn_horiz_loc_m   = 200000.0; // Synoptic (Psfc / upper-air) horizontal correlation scale L_h [m]
     double syn_vert_loc_m    = 3000.0;   // Synoptic vertical correlation scale L_z [m] (theta/qv)
     double syn_vert_loc_wind_m = 1500.0; // Synoptic vertical correlation scale L_z [m] for wind (u/v)
-    double sfc_horiz_loc_m   = 60000.0;  // Surface (T2m/Q2m/U10m/V10m) horizontal correlation scale [m]
+    double sfc_horiz_loc_m   = 75000.0;  // Surface (T2m/Q2m/U10m/V10m) horizontal correlation scale [m]
     double sfc_elev_bar_m    = 400.0;    // Surface topographic elevation-barrier scale [m]
     double bg_sigma_ps_pi    = 4.0e-4;   // Background Exner surface-pressure std (~140 Pa)
     double bg_sigma_theta_k  = 1.5;      // Background synoptic theta std [K]
     double bg_sigma_qv       = 0.002;    // Background synoptic qv std [kg/kg]
     double bg_sigma_uv_unb   = 4.5;      // Background unbalanced horizontal wind std [m/s]
-    double bg_sigma_t2m_k    = 2.5;      // Background T2m std [K]
-    double bg_sigma_q2m      = 0.002;    // Background Q2m std [kg/kg]
-    double bg_sigma_uv10     = 1.8;      // Background U10m/V10m std [m/s]
+    double bg_sigma_t2m_k    = 1.8;      // Background T2m std [K] (calibrated for w_sfc_stat=1.0)
+    double bg_sigma_q2m      = 0.0016;   // Warm-ceiling background Q2m std [kg/kg] (modulated by 0.22*qsat(T2m))
+    double bg_sigma_uv10     = 1.4;      // Background U10m/V10m std [m/s] (matches v5.3.3 effective 1.45 m/s)
     double geo_balance_w     = 0.25;     // Damped mesoscale-synoptic geostrophic / thermal-wind coupling weight
     double f_min_s           = 5.0e-5;   // Minimum |f_eff| Coriolis floor [s^-1]
     double psfc_max_dz_m     = 300.0;    // Max |z_stn - h_topo| elevation QC for Psfc [m]
@@ -335,6 +335,12 @@ struct Balanced3DVarConfig {
     double abi_corr_radius_m = 120000.0; // Spatial error-correlation radius for same-channel ABI pixels [m]
     double abi_r_inflate_max = 12.0;     // Cap on spatial-correlation R variance inflation factor
     bool   enable_varbc      = true;     // Jointly augment RPCG control vector with VarBC bias predictors
+
+    // v5.3.5 DA-R1 & DA-R6: Surface spatial/FGAT-cycling R-inflation & PBL synoptic scalar taper
+    double sfc_corr_radius_m  = 40000.0; // Spatial error-correlation radius for dense same-type Sfc/Psfc obs [m]
+    double sfc_r_inflate_max  = 4.0;     // Cap on surface spatial-correlation R variance inflation factor
+    double sfc_fgat_r_inflate = 2.0;     // Cycled FGAT leg R variance inflation for serially correlated hourly Sfc/Psfc
+    bool   taper_syn_pbl      = true;    // Smoothstep (250..1000 m AGL) synoptic dtheta/dqv taper when surface obs active
 
     // Automatic AMV / Mesonet QC preprocessing before variational solve
     bool   enable_amv_meso_qc = true;
@@ -721,6 +727,11 @@ bool save_restart_netcdf(const std::string& path, const Grid& grid, const State&
 bool load_restart_netcdf(const std::string& path, const Grid& grid, State& state,
                          const ReferenceState* ref = nullptr,
                          bool* loaded_sfc_diag = nullptr);
+
+// On-GPU P3-moment-aware simulated GOES ABI Band 13 (10.35 um) all-sky brightness temperature [K]
+// (decoupled from EnVar abi_radiance_op.hpp; out_bt has haloed extent ny_tot x nx_tot).
+void compute_bt_ir103_mean_2d(const Grid& grid, const ReferenceState& ref,
+                              const State& state, View2D<Real>& out_bt);
 
 // Ordered causal leg configuration for the in-process Pre-Forecast Boost Period (--boost-manifest).
 struct BoostLegConfig {
