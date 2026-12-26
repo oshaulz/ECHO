@@ -44,6 +44,7 @@ output/
 *.gif
 *.mp4
 colab_bundle/
+viz_*/
 viz_na/
 viz_na_*/
 static_geo/
