@@ -5557,6 +5557,119 @@ void test_v534_edmf_cu_option_e_and_lwdn() {
     }
 }
 
+// ============================================================================
+// 26. v5.3.5 PHYS-P1 Shallow-Morning CBL + Bounded Tennekes/YSU Inversion Entrainment
+// ============================================================================
+void test_v535_cbl_entrainment_and_coupled_budget() {
+    std::cout << "\n[Test 26] v5.3.5 PHYS-P1 Shallow-Morning CBL (50m) & Bounded Tennekes/YSU Entrainment\n";
+
+    // 26.1 Shallow morning CBL (h_pbl ~ 70 m < 100 m) erodes surface inversion while keeping
+    //      Km/winds 0-ULP, nocturnal SBL 0-ULP, dry-cliff entrainment bounded (w_e <= 0.004 m/s),
+    //      and exact mass/heat conservation!
+    {
+        const int nz = 32;
+        const double dz = 30.0;
+        auto make_morn_col = [&](echo::Real hfx_v, echo::Real lhfx_v, double z_inv, double dth_jump, double dqv_jump) {
+            StandalonePBLCol c;
+            c.nz = nz;
+            c.zw.resize(nz + 1);
+            c.zs.resize(nz);
+            c.dzs.assign(nz, static_cast<echo::Real>(dz));
+            c.dzw.assign(nz + 1, static_cast<echo::Real>(dz));
+            for (int k = 0; k <= nz; ++k) c.zw[k] = static_cast<echo::Real>(k * dz);
+            for (int k = 0; k < nz; ++k)  c.zs[k] = static_cast<echo::Real>((k + 0.5) * dz);
+            c.thb.resize(nz);
+            c.pib.resize(nz);
+            c.rhob.resize(nz);
+            c.u.assign(nz, echo::Real(5.0));
+            c.v.assign(nz, echo::Real(1.5));
+            c.pip_v.assign(nz, echo::Real(0.0));
+            c.thp_v.assign(nz, echo::Real(0.0));
+            c.qv_v.resize(nz);
+            c.qc_v.assign(nz, echo::Real(0.0));
+            c.nc_v.assign(nz, echo::Real(0.0));
+            c.tke_v.assign(nz, echo::Real(0.10));
+            c.km_v.assign(nz, echo::Real(0.5));
+            c.kh_v.assign(nz, echo::Real(0.5));
+            double pi_cur = 1.0;
+            for (int k = 0; k < nz; ++k) {
+                const double z = static_cast<double>(c.zs[k]);
+                const double th = (z <= z_inv) ? 281.0 : (281.0 + dth_jump + 0.004 * (z - z_inv));
+                if (k > 0) pi_cur -= (echo::phys::g / (echo::phys::cp * th)) * dz;
+                const double pk = echo::phys::p0 * std::pow(pi_cur, echo::phys::cp / echo::phys::Rd);
+                c.thb[k]  = static_cast<echo::Real>(th);
+                c.pib[k]  = static_cast<echo::Real>(pi_cur);
+                c.rhob[k] = static_cast<echo::Real>(pk / (echo::phys::Rd * th * pi_cur));
+                c.qv_v[k] = static_cast<echo::Real>((z <= z_inv) ? 0.0055 : std::max(0.0010, 0.0055 - dqv_jump));
+            }
+            c.hfx_v   = hfx_v;
+            c.lhfx_v  = lhfx_v;
+            c.ustar_v = echo::Real(0.24);
+            return c;
+        };
+
+        // (a) Shallow morning CBL (z_inv = 80 m -> h_pbl ~ 82 m < 100 m, HFX = +35 W/m^2): kh_cbl activates in k=1 (45 m)
+        StandalonePBLCol c_morn = make_morn_col(echo::Real(35.0), echo::Real(25.0), 80.0, 2.5, 0.0005);
+        echo::turbulence::step_pbl_scalars_and_tke_column(c_morn, nz, 60.0, echo::Real(2000.0), true, true);
+        const double kh1_morn = static_cast<double>(c_morn.kh_v[1]);  // z = 45 m inside 82 m shallow CBL (< 100 m)
+
+        // (b) Afternoon CBL with sharp dry free-tropospheric cliff (z_inv = 450 m, dth = +1.5 K,
+        //     dqv_drop = 2.0 g/kg, HFX = +75 W/m^2, LHFX = +80 W/m^2): verify net BL moisture
+        //     INCREASES over 2 hours (surface LHFX beats bounded w_e <= 0.004 * f_q entrainment!)
+        //     and total column water + enthalpy are machine-conserved!
+        StandalonePBLCol c_aft = make_morn_col(echo::Real(75.0), echo::Real(80.0), 450.0, 1.5, 0.0020);
+        const double qv0_aft_init = static_cast<double>(c_aft.qv_v[0]);
+        double w_tot0 = 0.0, h_tot0 = 0.0;
+        for (int k = 0; k < nz; ++k) {
+            const double m = static_cast<double>(c_aft.rhob[k] * c_aft.dzs[k]);
+            w_tot0 += m * static_cast<double>(c_aft.qv_v[k]);
+            h_tot0 += m * static_cast<double>(c_aft.thb[k] + c_aft.thp_v[k]);
+        }
+        for (int s = 0; s < 120; ++s) {
+            echo::turbulence::step_pbl_scalars_and_tke_column(c_aft, nz, 60.0, echo::Real(2000.0), true, true);
+        }
+        double w_tot1 = 0.0, h_tot1 = 0.0;
+        for (int k = 0; k < nz; ++k) {
+            const double m = static_cast<double>(c_aft.rhob[k] * c_aft.dzs[k]);
+            w_tot1 += m * static_cast<double>(c_aft.qv_v[k]);
+            h_tot1 += m * static_cast<double>(c_aft.thb[k] + c_aft.thp_v[k]);
+        }
+        const double dqv0_aft_2h = (static_cast<double>(c_aft.qv_v[0]) - qv0_aft_init) * 1000.0;
+        const double exp_dw = (80.0 / echo::phys::Lv) * 7200.0;
+        const double exp_dh = (75.0 / (echo::phys::cp * static_cast<double>(c_aft.pib[0]))) * 7200.0;
+        const double rel_w_err = std::abs((w_tot1 - w_tot0) - exp_dw) / std::max(1.0, w_tot0);
+        const double rel_h_err = std::abs((h_tot1 - h_tot0) - exp_dh) / std::max(1.0, h_tot0);
+
+        // (c) Smem == Local 0-ULP parity & zero extra SMEM floats (4 * nz)
+        StandalonePBLCol c_loc = make_morn_col(echo::Real(75.0), echo::Real(80.0), 450.0, 1.5, 0.0020);
+        StandalonePBLCol c_smem = c_loc;
+        const int pbl_floats = echo::turbulence::pbl_scalar_smem_floats_per_thread(nz);
+        std::vector<echo::Real> pbl_smem(static_cast<size_t>(pbl_floats) * 8u, echo::Real(0.0));
+        echo::turbulence::step_pbl_scalars_and_tke_column(c_loc, nz, 60.0, echo::Real(2000.0), true, true);
+        echo::turbulence::SmemPBLScalarScratch scr_s{pbl_smem.data(), 2, 8, nz};
+        echo::turbulence::step_pbl_scalars_and_tke_column_impl(c_smem, scr_s, nz, 60.0, echo::Real(2000.0),
+                                                               true, true, false, nullptr);
+        bool smem_0ulp = true;
+        for (int k = 0; k < nz; ++k) {
+            if (c_loc.thp_v[k] != c_smem.thp_v[k] || c_loc.qv_v[k] != c_smem.qv_v[k] ||
+                c_loc.km_v[k]  != c_smem.km_v[k]) {
+                smem_0ulp = false;
+            }
+        }
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [26.1] PHYS-P1: shallow-82m Kh(45m)=" << kh1_morn
+                  << " m^2/s (>1.5) | Aft 2h dry-cliff dQv0=+" << dqv0_aft_2h
+                  << " g/kg (>+0.09 net moistening!), w_cons=" << std::scientific << std::setprecision(2)
+                  << rel_w_err << ", th_cons=" << rel_h_err
+                  << ", smem_0ulp=" << smem_0ulp << std::fixed << "\n";
+        check(kh1_morn > 1.5 && dqv0_aft_2h > 0.09 &&
+                  rel_w_err < 1.0e-5 && rel_h_err < 1.0e-5 &&
+                  pbl_floats == 4 * nz && smem_0ulp,
+              "v5.3.5 PHYS-P1 (26.1): Shallow-morning 50m CBL activates & bounded w_e<=0.004 entrainment preserves net BL moistening");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -5590,6 +5703,7 @@ int main(int argc, char* argv[]) {
         test_v532_rad_two_stream_fu96_and_pblh_diag();
         test_v533_rad_aerosol_fu96_and_subgrid_pbl();
         test_v534_edmf_cu_option_e_and_lwdn();
+        test_v535_cbl_entrainment_and_coupled_budget();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";

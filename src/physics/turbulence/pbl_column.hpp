@@ -325,7 +325,8 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
     // Option 1b: u(k)^2 + v(k)^2 + 1.0 + w_boost2, feeding col.pblh() diagnostic ONLY so winds,
     // T2m, and Q2m remain 0-ULP untouched!). Both use linearly interpolated Ri_b = 0.25 with
     // moist-conserved theta_vl inside shallow boundary-layer clouds (z <= 2.5 km, qc <= 1.2 g/kg).
-    Real h_pbl = Real(100.0);
+    const Real h_pbl_min = (wtv0 > Real(0.0)) ? Real(50.0) : Real(100.0);
+    Real h_pbl = h_pbl_min;
     Real h_pbl_grnd = Real(100.0);
     Real u_ref = col.u_col(0);
     Real v_ref = col.v_col(0);
@@ -365,7 +366,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
                 Real denom = Kokkos::max(Real(1.0e-6), rib - rib_prev);
                 Real frac  = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.25) - rib_prev) / denom));
                 Real z_int = z_prev + frac * (z_agl - z_prev);
-                h_pbl = Kokkos::max(Real(100.0), z_int);
+                h_pbl = Kokkos::max(h_pbl_min, z_int);
                 found_pbl = true;
             } else {
                 h_pbl = Kokkos::max(h_pbl, z_agl);
@@ -401,10 +402,10 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
                   (Real(0.243) * dstar * dstar + Real(0.931) * dstar + Real(1.0));
     Real p_loc  = (dstar * (dstar + Real(1.0))) / (dstar * dstar + dstar + Real(0.25));
 
-    Real gamma_c = (wtv0 > Real(0.0) && wt0 > Real(0.0) && h_pbl > Real(100.0))
+    Real gamma_c = (wtv0 > Real(0.0) && wt0 > Real(0.0) && h_pbl > Real(50.0))
                        ? (p_nl * Kokkos::min(Real(0.005), Real(6.8) * wt0 / (Kokkos::max(Real(0.5), ws_mix) * h_pbl)))
                        : Real(0.0);
-    Real gamma_q = (has_moist && wtv0 > Real(0.0) && wq0 > Real(0.0) && h_pbl > Real(100.0))
+    Real gamma_q = (has_moist && wtv0 > Real(0.0) && wq0 > Real(0.0) && h_pbl > Real(50.0))
                        ? (p_nl * Kokkos::min(Real(5.0e-6), Real(6.8) * wq0 / (Kokkos::max(Real(0.5), ws_mix) * h_pbl)))
                        : Real(0.0);
 
@@ -613,7 +614,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         // at Ri_c = 0.25: preserves active mixing inside weakly-stratified mixed layers while
         // sharply suppressing kh_cbl inside capping inversions so dry free-tropospheric air is not
         // spuriously entrained down into marine & continental boundary layers!
-        if (wtv0 > Real(0.0) && wstar > Real(0.05) && z_agl < h_pbl && h_pbl > Real(100.0)) {
+        if (wtv0 > Real(0.0) && wstar > Real(0.05) && z_agl < h_pbl && h_pbl > Real(50.0)) {
             Real sigma  = z_agl / h_pbl;
             Real om_sig = Real(1.0) - sigma;
             Real w_cbl  = Real(0.8434) * wstar;
@@ -646,19 +647,21 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
             const Real qt_t  = qv_p + qc_t;
             const auto sv = pbl_subgrid_sigma_s(
                 T_k, pi_k, qs_k, z_agl, e_new,
-                (thl_t - thl_b) * inv_dz2, (qt_t - qt_b) * inv_dz2, n2, h_pbl);
+                (thl_t - thl_b) * inv_dz2, (qt_t - qt_b) * inv_dz2, n2,
+                Kokkos::max(Real(100.0), h_pbl));
             col.sigma_s(k) = sv.sigma_s;
         }
         scr.kh_col(k) = kh_upd;
-        const Real fo_thresh = Real(5.0e-5) * dzs_cur * dzs_cur;
-        const bool in_pbl_k  = (z_agl <= h_pbl);
+        const Real fo_thresh  = Real(5.0e-5) * dzs_cur * dzs_cur;
+        const bool in_pbl_k   = (z_agl <= h_pbl);
+        const bool in_pbl_mom = (z_agl <= Kokkos::max(Real(100.0), h_pbl));
         if (has_moist && qc_k > Real(1.0e-12)) {
             col_has_qc = true;
             k_qc_hi = k;
             k_mix_hi = k;
         }
         if (in_pbl_k || (do_edmf_cu && z_agl <= z_cu_max) || dt_r * kh_upd > fo_thresh) k_mix_hi = k;
-        if (in_pbl_k || dt_r * km_upd > fo_thresh) k_mom_hi = k;
+        if (in_pbl_mom || dt_r * km_upd > fo_thresh) k_mom_hi = k;
         if (k == k_mom_hi || e_new > e_floor + Real(1.0e-5) || e_old > e_floor + Real(1.0e-5)) {
             k_tke_hi = k;
         }
@@ -806,6 +809,31 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
             Real kh_t     = (wtv0 > Real(0.0))
                                 ? ((Real(2.0) * kh_k * kh_next) / Kokkos::max(Real(1.0e-6), kh_k + kh_next))
                                 : (Real(0.5) * (kh_k + kh_next));
+            // v5.3.5 PHYS-P1: Bounded Tennekes/YSU sensible-buoyancy CBL-top inversion entrainment
+            // strictly at the capping-inversion interface (z_s(k) <= h_pbl < z_s(k+1)) when wtv0 > 0,
+            // wt0 > 0, and sub-inversion layer k is cloud-free (0-ULP on nocturnal SBL, momentum
+            // Km/winds, and Lock stratus-top Sc; w_e <= 0.004 m/s & dry-cliff f_q damping seal
+            // warm-ocean caps and preserve net afternoon CBL moisture gain).
+            if (wtv0 > Real(0.0) && wt0 > Real(0.0) &&
+                (col.z_s(k) - z_sfc) <= h_pbl && (col.z_s(k + 1) - z_sfc) > h_pbl &&
+                (!has_moist || static_cast<Real>(col.qc(k)) <= Real(1.0e-5))) {
+                const Real th_k_raw = col.th_bar(k) + col.thp(k);
+                const Real th_n_raw = col.th_bar(k + 1) + col.thp(k + 1);
+                const Real qv_k_raw = has_moist ? Kokkos::max(Real(0.0), col.qv(k)) : Real(0.0);
+                const Real qv_n_raw = has_moist ? Kokkos::max(Real(0.0), col.qv(k + 1)) : Real(0.0);
+                const Real dthv_ent = th_n_raw * (Real(1.0) + rv_m1 * qv_n_raw) -
+                                      th_k_raw * (Real(1.0) + rv_m1 * qv_k_raw);
+                if (dthv_ent > Real(0.4)) {
+                    const Real t_inv = Kokkos::min(Real(1.0), (dthv_ent - Real(0.4)) / Real(0.6));
+                    const Real f_inv = t_inv * t_inv * (Real(3.0) - Real(2.0) * t_inv);
+                    const Real dqv_d = Kokkos::max(Real(0.0), qv_k_raw - qv_n_raw);
+                    const Real f_q   = Real(1.0) / (Real(1.0) + dqv_d / Real(1.5e-3));
+                    const Real w_ent = f_inv * f_q *
+                                       Kokkos::min(Real(0.004),
+                                                   Real(0.12) * wt0 / Kokkos::max(Real(1.0), dthv_ent));
+                    kh_t = Kokkos::max(kh_t, w_ent * Kokkos::max(Real(1.0), col.dz_w(k + 1)));
+                }
+            }
             Real g_t      = rho_t * kh_t / Kokkos::max(Real(1.0), col.dz_w(k + 1));
 
             // Implicit upwind EDMF compensating subsidence on super-diagonal + conserved buoyant plume flux
