@@ -30,8 +30,7 @@ struct BFloat16 {
         __nv_bfloat16 bf = __float2bfloat16_rn(f);
         bits = static_cast<uint16_t>(__bfloat16_as_ushort(bf));
 #else
-        uint32_t u = 0;
-        std::memcpy(&u, &f, sizeof(u));
+        const uint32_t u = Kokkos::bit_cast<uint32_t>(f);
         // Exact IEEE-754 round-to-nearest-even (preserving NaN)
         if ((u & 0x7fffffffu) > 0x7f800000u) {
             bits = static_cast<uint16_t>((u >> 16) | 0x0040u);
@@ -50,10 +49,8 @@ struct BFloat16 {
         __nv_bfloat16 bf = __ushort_as_bfloat16(bits);
         return __bfloat162float(bf);
 #else
-        uint32_t u = static_cast<uint32_t>(bits) << 16;
-        float f = 0.0f;
-        std::memcpy(&f, &u, sizeof(f));
-        return f;
+        const uint32_t u = static_cast<uint32_t>(bits) << 16;
+        return Kokkos::bit_cast<float>(u);
 #endif
     }
 

@@ -106,8 +106,7 @@ struct Float16 {
     Float16() = default;
 
     ECHO_INLINE explicit Float16(float f) {
-        uint32_t u = 0;
-        std::memcpy(&u, &f, sizeof(u));
+        const uint32_t u = Kokkos::bit_cast<uint32_t>(f);
         const uint32_t sign = (u >> 16) & 0x8000u;
         const uint32_t exp  = (u >> 23) & 0xffu;
         const uint32_t mant = u & 0x007fffffu;
@@ -186,9 +185,7 @@ struct Float16 {
             out = sign | ((exp + 112u) << 23) | (mant << 13);
         }
 
-        float f = 0.0f;
-        std::memcpy(&f, &out, sizeof(f));
-        return f;
+        return Kokkos::bit_cast<float>(out);
     }
 };
 static_assert(sizeof(Float16) == 2, "echo::gale::Float16 must be exactly 2 bytes");

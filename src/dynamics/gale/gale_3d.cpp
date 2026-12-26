@@ -1704,10 +1704,6 @@ struct DzGridAccessor {
 struct DzStaggerUAccessor {
     DzGridAccessor dz;
     int nx_full;
-    ECHO_INLINE double operator()(int j, int i, int k) const {
-        const int ip = (i + 1 == nx_full) ? 0 : (i + 1);
-        return 0.5 * (dz(j, i, k) + dz(j, ip, k));
-    }
     ECHO_INLINE float eval_f32(int j, int i, int k) const {
         const int ip = (i + 1 == nx_full) ? 0 : (i + 1);
         return 0.5f * (dz.eval_f32(j, i, k) + dz.eval_f32(j, ip, k));
@@ -1717,10 +1713,6 @@ struct DzStaggerUAccessor {
 struct DzStaggerVAccessor {
     DzGridAccessor dz;
     int ny_full;
-    ECHO_INLINE double operator()(int j, int i, int k) const {
-        const int jp = (j + 1 == ny_full) ? 0 : (j + 1);
-        return 0.5 * (dz(j, i, k) + dz(jp, i, k));
-    }
     ECHO_INLINE float eval_f32(int j, int i, int k) const {
         const int jp = (j + 1 == ny_full) ? 0 : (j + 1);
         return 0.5f * (dz.eval_f32(j, i, k) + dz.eval_f32(jp, i, k));
@@ -1731,13 +1723,6 @@ struct DzStaggerVAccessor {
 struct DzStaggerWAccessor {
     View1D<Real>      dzeta_w, db1_w, db2_w;
     GaleView2D<float> h1_2d, h2_2d;
-    ECHO_INLINE double operator()(int j, int i, int k) const {
-        return eval_col(h1_2d(j, i), h2_2d(j, i), k);
-    }
-    ECHO_INLINE double eval_col(float h1, float h2, int k) const {
-        const Real dzk = dzeta_w(k + 1) + static_cast<Real>(h1) * db1_w(k + 1) + static_cast<Real>(h2) * db2_w(k + 1);
-        return static_cast<double>(dzk);
-    }
     ECHO_INLINE float eval_f32(int j, int i, int k) const {
         return eval_col_f32(h1_2d(j, i), h2_2d(j, i), k);
     }
@@ -1752,15 +1737,6 @@ struct VelViewXSplitAccessor {
     GaleView2D<float> m_2d;
     int nx_full;
     bool per_x, use_msf;
-    ECHO_INLINE double operator()(int j, int i, int k) const {
-        const double uv = (i < nx_full)
-                              ? static_cast<double>(u_int(j, i, k))
-                              : static_cast<double>(per_x ? u_int(j, 0, k) : u_east(j, k));
-        if (!use_msf) return uv;
-        const int i_l = (i == 0) ? (per_x ? (nx_full - 1) : 0) : (i - 1);
-        const int i_r = (i >= nx_full) ? (per_x ? 0 : (nx_full - 1)) : i;
-        return msf_face_x(m_2d, true, j, i_l, i_r) * uv;
-    }
     ECHO_INLINE float eval_f32(int j, int i, int k) const {
         const float uv = (i < nx_full)
                              ? u_int(j, i, k)
@@ -1778,15 +1754,6 @@ struct VelViewYSplitAccessor {
     GaleView2D<float> m_2d;
     int ny_full;
     bool per_y, use_msf;
-    ECHO_INLINE double operator()(int j, int i, int k) const {
-        const double vv = (j < ny_full)
-                              ? static_cast<double>(v_int(j, i, k))
-                              : static_cast<double>(per_y ? v_int(0, i, k) : v_north(i, k));
-        if (!use_msf) return vv;
-        const int j_s = (j == 0) ? (per_y ? (ny_full - 1) : 0) : (j - 1);
-        const int j_n = (j >= ny_full) ? (per_y ? 0 : (ny_full - 1)) : j;
-        return msf_face_y(m_2d, true, j_s, j_n, i) * vv;
-    }
     ECHO_INLINE float eval_f32(int j, int i, int k) const {
         const float vv = (j < ny_full)
                              ? v_int(j, i, k)
@@ -17265,8 +17232,9 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
         const int64_t n_per_phase = static_cast<int64_t>(ne) * static_cast<int64_t>(nph_y) * static_cast<int64_t>(nph_x);
         const int64_t n_total_rad = static_cast<int64_t>(4) * n_per_phase;
         constexpr int rad_ts = 0;  // Use full-occupancy L1 RangePolicy on SM90 (4.2x faster than 16-thr SMEM)
+        constexpr int rad_ts_div = (rad_ts > 0) ? rad_ts : 1;
         if constexpr (rad_ts > 0) {
-            const int n_teams = static_cast<int>((n_total_rad + rad_ts - 1) / rad_ts);
+            const int n_teams = static_cast<int>((n_total_rad + rad_ts - 1) / rad_ts_div);
             const size_t rad_smem_bytes = echo::radiation::rad_smem_team_bytes(nz, rad_ts);
             auto rad_policy = echo::radiation::make_rad_smem_team_policy(n_teams, nz, rad_ts);
             Kokkos::parallel_for(
@@ -17530,7 +17498,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
             const int n_qsamp = total_qdeim_samples_;
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
             if constexpr (rad_ts > 0) {
-                const int n_qteams = (n_qsamp + rad_ts - 1) / rad_ts;
+                const int n_qteams = (n_qsamp + rad_ts - 1) / rad_ts_div;
                 const size_t qrad_smem_bytes = echo::radiation::rad_smem_team_bytes(nz, rad_ts);
                 auto qrad_policy = echo::radiation::make_rad_smem_team_policy(n_qteams, nz, rad_ts);
                 Kokkos::parallel_for(

@@ -137,18 +137,35 @@ endif()
 
 if(ECHO_HAS_NETCDF)
     target_compile_definitions(echo_core PUBLIC ECHO_HAS_NETCDF=1)
-    target_include_directories(echo_core PUBLIC "${NETCDF_INCLUDE_DIR}")
+    target_include_directories(echo_core SYSTEM PUBLIC "${NETCDF_INCLUDE_DIR}")
     target_link_libraries(echo_core PUBLIC "${NETCDF_LIBRARY}")
 else()
     target_compile_definitions(echo_core PUBLIC ECHO_HAS_NETCDF=0)
 endif()
 
-# Optimization & warning flags
+# Strict compiler warning & optimization flags across all targets
+set(ECHO_WARNING_FLAGS
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Wunused
+    -Wunused-parameter
+    -Wunused-variable
+    -Wunused-function
+    -Wunused-value
+    -Wsign-compare
+    -Wmissing-field-initializers
+    -Woverloaded-virtual
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    list(APPEND ECHO_WARNING_FLAGS -Wunused-lambda-capture)
+endif()
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(echo_core PRIVATE
-        -Wall -Wextra -Wpedantic -Wno-unused-parameter
-        $<$<CONFIG:Release>:-O3 -fno-math-errno>
-    )
+    target_compile_options(echo_core PRIVATE ${ECHO_WARNING_FLAGS})
+    if(NOT CMAKE_CXX_COMPILER MATCHES "nvcc_wrapper" AND NOT ECHO_BACKEND STREQUAL "CUDA")
+        target_compile_options(echo_core PRIVATE $<$<CONFIG:Release>:-O3 -fno-math-errno>)
+    endif()
     if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64")
         target_compile_options(echo_core PRIVATE $<$<CONFIG:Release>:-mcpu=native>)
     endif()
@@ -160,7 +177,7 @@ endif()
 add_executable(echo src/main.cpp)
 target_link_libraries(echo PRIVATE echo_core)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(echo PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
+    target_compile_options(echo PRIVATE ${ECHO_WARNING_FLAGS})
 endif()
 
 # ---------------------------------------------------------------------------
@@ -169,118 +186,119 @@ endif()
 if(ECHO_BUILD_TESTS)
     enable_testing()
 
+    function(echo_add_test_warnings target_name)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+            target_compile_options(${target_name} PRIVATE ${ECHO_WARNING_FLAGS})
+        endif()
+    endfunction()
+
     add_executable(test_core tests/unit/test_core.cpp)
     target_link_libraries(test_core PRIVATE echo_core)
+    echo_add_test_warnings(test_core)
     add_test(NAME unit_core COMMAND test_core)
 
     add_executable(test_config tests/unit/test_config.cpp)
     target_link_libraries(test_config PRIVATE echo_core)
-    add_test(NAME unit_config COMMAND test_config)
+    echo_add_test_warnings(test_config)
+    add_test(NAME unit_config COMMAND test_config WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(test_physics_invariants tests/unit/test_physics_invariants.cpp)
     target_link_libraries(test_physics_invariants PRIVATE echo_core)
+    echo_add_test_warnings(test_physics_invariants)
     add_test(NAME unit_physics_invariants COMMAND test_physics_invariants)
 
     add_executable(test_surface_v5 tests/unit/test_surface_v5.cpp)
     target_link_libraries(test_surface_v5 PRIVATE echo_core)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-        target_compile_options(test_surface_v5 PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
-    endif()
+    echo_add_test_warnings(test_surface_v5)
     add_test(NAME unit_surface_v5 COMMAND test_surface_v5)
 
     add_executable(test_v5_integration tests/unit/test_v5_integration.cpp)
     target_link_libraries(test_v5_integration PRIVATE echo_core)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-        target_compile_options(test_v5_integration PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
-    endif()
+    echo_add_test_warnings(test_v5_integration)
     add_test(NAME unit_v5_integration COMMAND test_v5_integration)
 
     add_executable(test_satellite_ops tests/unit/test_satellite_ops.cpp)
     target_link_libraries(test_satellite_ops PRIVATE echo_core)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-        target_compile_options(test_satellite_ops PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
-    endif()
+    echo_add_test_warnings(test_satellite_ops)
     add_test(NAME unit_satellite_ops COMMAND test_satellite_ops)
 
     add_executable(test_dual_res_envar tests/unit/test_dual_res_envar.cpp)
     target_link_libraries(test_dual_res_envar PRIVATE echo_core)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-        target_compile_options(test_dual_res_envar PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
-    endif()
+    echo_add_test_warnings(test_dual_res_envar)
     add_test(NAME unit_dual_res_envar COMMAND test_dual_res_envar)
 
     add_executable(bench_schar tests/benchmarks/bench_schar.cpp)
     target_link_libraries(bench_schar PRIVATE echo_core)
+    echo_add_test_warnings(bench_schar)
     add_test(NAME benchmark_schar_mountain COMMAND bench_schar)
 
     add_executable(bench_straka tests/benchmarks/bench_straka.cpp)
     target_link_libraries(bench_straka PRIVATE echo_core)
+    echo_add_test_warnings(bench_straka)
     add_test(NAME benchmark_straka_density_current COMMAND bench_straka)
 
     add_executable(bench_moist_bubble tests/benchmarks/bench_moist_bubble.cpp)
     target_link_libraries(bench_moist_bubble PRIVATE echo_core)
+    echo_add_test_warnings(bench_moist_bubble)
     add_test(NAME benchmark_bryan_fritsch_moist_bubble COMMAND bench_moist_bubble)
 
     add_executable(bench_perf tests/benchmarks/bench_perf.cpp)
     target_link_libraries(bench_perf PRIVATE echo_core)
+    echo_add_test_warnings(bench_perf)
     add_test(NAME benchmark_ensemble_throughput COMMAND bench_perf)
 
     add_executable(bench_lake_effect tests/benchmarks/bench_lake_effect.cpp)
     target_link_libraries(bench_lake_effect PRIVATE echo_core)
+    echo_add_test_warnings(bench_lake_effect)
     add_test(NAME benchmark_lake_effect_snow COMMAND bench_lake_effect)
 
     add_executable(bench_supercell tests/benchmarks/bench_supercell.cpp)
     target_link_libraries(bench_supercell PRIVATE echo_core)
+    echo_add_test_warnings(bench_supercell)
     add_test(NAME benchmark_weisman_klemp_supercell COMMAND bench_supercell)
 
     add_executable(bench_letkf tests/benchmarks/bench_letkf.cpp)
     target_link_libraries(bench_letkf PRIVATE echo_core)
+    echo_add_test_warnings(bench_letkf)
     add_test(NAME benchmark_letkf_twin_experiment COMMAND bench_letkf)
 
     add_executable(test_real_case_io tests/benchmarks/test_real_case_io.cpp)
     target_link_libraries(test_real_case_io PRIVATE echo_core)
+    echo_add_test_warnings(test_real_case_io)
     add_test(NAME integration_real_case_io COMMAND test_real_case_io)
 
     add_executable(bench_hazards tests/benchmarks/bench_hazards.cpp)
     target_link_libraries(bench_hazards PRIVATE echo_core)
+    echo_add_test_warnings(bench_hazards)
     add_test(NAME benchmark_severe_winter_hazards COMMAND bench_hazards)
 
     add_executable(bench_advanced tests/benchmarks/bench_advanced_features.cpp)
     target_link_libraries(bench_advanced PRIVATE echo_core)
+    echo_add_test_warnings(bench_advanced)
     add_test(NAME benchmark_advanced_features COMMAND bench_advanced)
 
     add_executable(bench_gale_2d tests/benchmarks/bench_gale_2d.cpp)
     target_link_libraries(bench_gale_2d PRIVATE echo_core)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-        target_compile_options(bench_gale_2d PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
-    endif()
+    echo_add_test_warnings(bench_gale_2d)
     add_test(NAME benchmark_gale_2d_crucible COMMAND bench_gale_2d)
 
     add_executable(bench_gale_3d tests/benchmarks/bench_gale_3d.cpp)
     target_link_libraries(bench_gale_3d PRIVATE echo_core)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-        target_compile_options(bench_gale_3d PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
-    endif()
+    echo_add_test_warnings(bench_gale_3d)
     add_test(NAME benchmark_gale_3d_crucible COMMAND bench_gale_3d)
 
     add_executable(bench_gale_gate2 tests/benchmarks/bench_gale_gate2.cpp)
     target_link_libraries(bench_gale_gate2 PRIVATE echo_core)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-        target_compile_options(bench_gale_gate2 PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
-    endif()
+    echo_add_test_warnings(bench_gale_gate2)
     add_test(NAME benchmark_gale_gate2_hazards_da COMMAND bench_gale_gate2)
 
     add_executable(test_gale_e2e tests/benchmarks/test_gale_e2e.cpp)
     target_link_libraries(test_gale_e2e PRIVATE echo_core)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-        target_compile_options(test_gale_e2e PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
-    endif()
-    add_test(NAME integration_gale_e2e COMMAND test_gale_e2e)
+    echo_add_test_warnings(test_gale_e2e)
+    add_test(NAME integration_gale_e2e COMMAND test_gale_e2e WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(bench_gale_parity tests/benchmarks/bench_gale_parity.cpp)
     target_link_libraries(bench_gale_parity PRIVATE echo_core)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-        target_compile_options(bench_gale_parity PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
-    endif()
+    echo_add_test_warnings(bench_gale_parity)
     add_test(NAME benchmark_gale_parity COMMAND bench_gale_parity)
 endif()

@@ -1463,7 +1463,7 @@ ECHO_INLINE float helm_rsqrtf(float x) {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return rsqrtf(x);
 #else
-    return 1.0f / std::sqrt(x);
+    return 1.0f / Kokkos::sqrt(x);
 #endif
 }
 

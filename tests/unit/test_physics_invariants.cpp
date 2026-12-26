@@ -30,6 +30,38 @@ namespace {
 int g_pass = 0;
 int g_fail = 0;
 
+// Value-copyable fixed-capacity column buffer with device-safe ECHO_INLINE indexing
+// (avoids host-only std::vector::operator[] under GCC 11 / NVCC #20011-D and shallow-pointer aliasing).
+template <typename T, int MaxN = 132>
+struct ColVec {
+    T data_[MaxN]{};
+    int n_ = 0;
+
+    ColVec() = default;
+    ColVec(int n, T val = T{}) : n_(n) {
+        for (int i = 0; i < n; ++i) data_[i] = val;
+    }
+    void resize(int n, T val = T{}) {
+        for (int i = n_; i < n; ++i) data_[i] = val;
+        n_ = n;
+    }
+    void assign(int n, T val) {
+        n_ = n;
+        for (int i = 0; i < n; ++i) data_[i] = val;
+    }
+    [[maybe_unused]] ECHO_INLINE int size() const { return n_; }
+    [[maybe_unused]] ECHO_INLINE bool empty() const { return n_ == 0; }
+    [[maybe_unused]] ECHO_INLINE T* data() { return data_; }
+    [[maybe_unused]] ECHO_INLINE const T* data() const { return data_; }
+    [[maybe_unused]] ECHO_INLINE T& operator[](int k) { return data_[k]; }
+    [[maybe_unused]] ECHO_INLINE const T& operator[](int k) const { return data_[k]; }
+    [[maybe_unused]] ECHO_INLINE T* begin() { return data_; }
+    [[maybe_unused]] ECHO_INLINE T* end() { return data_ + n_; }
+    [[maybe_unused]] ECHO_INLINE const T* begin() const { return data_; }
+    [[maybe_unused]] ECHO_INLINE const T* end() const { return data_ + n_; }
+    operator std::vector<T>() const { return std::vector<T>(data_, data_ + n_); }
+};
+
 void check(bool cond, const std::string& msg) {
     if (cond) {
         std::cout << "  [PASS] " << msg << "\n";
@@ -82,49 +114,53 @@ void test_sw_delta_eddington() {
 // ============================================================================
 struct StandalonePBLCol {
     int nz;
-    std::vector<echo::Real> zs, zw, dzs, dzw;
-    std::vector<echo::Real> thb, pib, rhob, u, v, pip_v;
-    std::vector<echo::Real> thp_v, qv_v, qc_v, nc_v, tke_v, km_v, kh_v;
+    ColVec<echo::Real> zs, zw, dzs, dzw;
+    ColVec<echo::Real> thb, pib, rhob, u, v, pip_v;
+    ColVec<echo::Real> thp_v, qv_v, qc_v, nc_v, tke_v, km_v, kh_v;
     echo::Real hfx_v = 0.0f, lhfx_v = 0.0f, ustar_v = 0.4f, pblh_v = 500.0f;
     echo::Real lat_sfc_v = static_cast<echo::Real>(echo::phys::Lv);
 
-    echo::Real z_sfc() const { return zw[0]; }
-    echo::Real z_s(int k) const { return zs[k]; }
-    echo::Real z_w(int k) const { return zw[k]; }
-    echo::Real dz_s(int k) const { return dzs[k]; }
-    echo::Real dz_w(int k) const { return dzw[k]; }
-    echo::Real th_bar(int k) const { return thb[k]; }
-    echo::Real pi_bar(int k) const { return pib[k]; }
-    echo::Real rho_bar(int k) const { return rhob[k]; }
-    echo::Real u_col(int k) const { return u[k]; }
-    echo::Real v_col(int k) const { return v[k]; }
-    echo::Real pip(int k) const { return pip_v[k]; }
-    echo::Real& thp(int k) { return thp_v[k]; }
-    echo::Real& qv(int k) { return qv_v[k]; }
-    echo::Real& qc(int k) { return qc_v[k]; }
-    echo::Real& nc(int k) { return nc_v[k]; }
-    echo::Real& tke(int k) { return tke_v[k]; }
-    echo::Real& km(int k) { return km_v[k]; }
-    echo::Real& kh(int k) { return kh_v[k]; }
-    echo::Real hfx() const { return hfx_v; }
-    echo::Real lhfx() const { return lhfx_v; }
-    echo::Real ustar() const { return ustar_v; }
-    echo::Real latent_sfc() const { return lat_sfc_v; }
-    echo::Real& pblh() { return pblh_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real z_sfc() const { return zw[0]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real z_s(int k) const { return zs[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real z_w(int k) const { return zw[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real dz_s(int k) const { return dzs[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real dz_w(int k) const { return dzw[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real th_bar(int k) const { return thb[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real pi_bar(int k) const { return pib[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real rho_bar(int k) const { return rhob[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real u_col(int k) const { return u[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real v_col(int k) const { return v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real pip(int k) const { return pip_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& thp(int k) { return thp_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& qv(int k) { return qv_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& qc(int k) { return qc_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& nc(int k) { return nc_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& tke(int k) { return tke_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& km(int k) { return km_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& kh(int k) { return kh_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real hfx() const { return hfx_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real lhfx() const { return lhfx_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real ustar() const { return ustar_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real latent_sfc() const { return lat_sfc_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& pblh() { return pblh_v; }
 };
 
 struct StandaloneMomCol {
-    const std::vector<echo::Real>& rhob;
-    const std::vector<echo::Real>& km_v;
-    const std::vector<echo::Real>& dzs;
-    const std::vector<echo::Real>& dzw;
-    std::vector<echo::Real>& u;
+    const echo::Real* rhob;
+    const echo::Real* km_v;
+    const echo::Real* dzs;
+    const echo::Real* dzw;
+    echo::Real* u;
 
-    echo::SolverReal rho(int k) const { return static_cast<echo::SolverReal>(rhob[k]); }
-    echo::SolverReal km(int k) const { return static_cast<echo::SolverReal>(km_v[k]); }
-    echo::SolverReal dz_s(int k) const { return static_cast<echo::SolverReal>(dzs[k]); }
-    echo::SolverReal dz_w(int k) const { return static_cast<echo::SolverReal>(dzw[k]); }
-    echo::Real& vel(int k) { return u[k]; }
+    template <typename V1, typename V2, typename V3, typename V4, typename V5>
+    StandaloneMomCol(const V1& r, const V2& km_in, const V3& ds, const V4& dw, V5& u_in)
+        : rhob(r.data()), km_v(km_in.data()), dzs(ds.data()), dzw(dw.data()), u(u_in.data()) {}
+
+    [[maybe_unused]] ECHO_INLINE echo::SolverReal rho(int k) const { return static_cast<echo::SolverReal>(rhob[k]); }
+    [[maybe_unused]] ECHO_INLINE echo::SolverReal km(int k) const { return static_cast<echo::SolverReal>(km_v[k]); }
+    [[maybe_unused]] ECHO_INLINE echo::SolverReal dz_s(int k) const { return static_cast<echo::SolverReal>(dzs[k]); }
+    [[maybe_unused]] ECHO_INLINE echo::SolverReal dz_w(int k) const { return static_cast<echo::SolverReal>(dzw[k]); }
+    [[maybe_unused]] ECHO_INLINE echo::Real& vel(int k) { return u[k]; }
 };
 
 void test_pbl_mynn_and_cbl() {
@@ -275,32 +311,32 @@ void test_pbl_mynn_and_cbl() {
 // ============================================================================
 struct StandaloneP3Col {
     int nz;
-    std::vector<echo::Real> thp_v, pip_v, w_v;
-    std::vector<echo::Real> qv_v, qc_v, nc_v, qr_v, nr_v;
-    std::vector<echo::Real> qi_v, qir_v, bir_v, ni_v;
-    std::vector<echo::Real> thb, pib, rhob, dzs;
+    ColVec<echo::Real> thp_v, pip_v, w_v;
+    ColVec<echo::Real> qv_v, qc_v, nc_v, qr_v, nr_v;
+    ColVec<echo::Real> qi_v, qir_v, bir_v, ni_v;
+    ColVec<echo::Real> thb, pib, rhob, dzs;
     echo::Real pr_rain = 0.0f, pr_ice = 0.0f;
     echo::Real lf_v = 1.0f;
 
-    echo::Real& thp(int k) { return thp_v[k]; }
-    echo::Real  pip(int k) const { return pip_v[k]; }
-    echo::Real  w_half(int k) const { return w_v[k]; }
-    echo::Real& qv(int k) { return qv_v[k]; }
-    echo::Real& qc(int k) { return qc_v[k]; }
-    echo::Real& nc(int k) { return nc_v[k]; }
-    echo::Real& qr(int k) { return qr_v[k]; }
-    echo::Real& nr(int k) { return nr_v[k]; }
-    echo::Real& qi(int k) { return qi_v[k]; }
-    echo::Real& qir(int k) { return qir_v[k]; }
-    echo::Real& bir(int k) { return bir_v[k]; }
-    echo::Real& ni(int k) { return ni_v[k]; }
-    echo::Real  th_bar(int k) const { return thb[k]; }
-    echo::Real  pi_bar(int k) const { return pib[k]; }
-    echo::Real  rho_bar(int k) const { return rhob[k]; }
-    echo::Real  dz_s(int k) const { return dzs[k]; }
-    echo::Real  land_frac() const { return lf_v; }
-    void add_precip_rain(echo::Real dmm) { pr_rain += dmm; }
-    void add_precip_ice(echo::Real dmm) { pr_ice += dmm; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& thp(int k) { return thp_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real  pip(int k) const { return pip_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real  w_half(int k) const { return w_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& qv(int k) { return qv_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& qc(int k) { return qc_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& nc(int k) { return nc_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& qr(int k) { return qr_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& nr(int k) { return nr_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& qi(int k) { return qi_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& qir(int k) { return qir_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& bir(int k) { return bir_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& ni(int k) { return ni_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real  th_bar(int k) const { return thb[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real  pi_bar(int k) const { return pib[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real  rho_bar(int k) const { return rhob[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real  dz_s(int k) const { return dzs[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real  land_frac() const { return lf_v; }
+    [[maybe_unused]] ECHO_INLINE void add_precip_rain(echo::Real dmm) { pr_rain += dmm; }
+    [[maybe_unused]] ECHO_INLINE void add_precip_ice(echo::Real dmm) { pr_ice += dmm; }
 };
 
 void test_p3_cold_pool_and_sedimentation() {
@@ -548,36 +584,36 @@ struct StandaloneSurfaceCol {
     echo::Real hfx_v = 0.0f, lhfx_v = 0.0f, us_v = 0.25f, tx_v = 0.0f, ty_v = 0.0f;
     echo::Real t2_v = 290.0f, q2_v = 0.005f, u10_v = 5.0f, v10_v = 0.0f;
 
-    echo::Real dz0() const { return dz0_v; }
-    echo::Real u1() const { return u1_v; }
-    echo::Real v1() const { return v1_v; }
-    echo::Real pi1() const { return pi1_v; }
-    echo::Real rho1() const { return rho1_v; }
-    echo::Real th1() const { return th1_v; }
-    echo::Real qv1() const { return qv1_v; }
-    echo::Real land_mask() const { return lm_v; }
-    echo::Real z0_land() const { return z0l_v; }
-    echo::Real emiss_land() const { return eml_v; }
-    echo::Real soil_avail() const { return sa_v; }
-    echo::Real q_soil0() const { return qs0_v; }
-    echo::Real sst() const { return sst_v; }
-    echo::Real ice_frac() const { return ice_v; }
-    echo::Real sw_net() const { return swn_v; }
-    echo::Real lw_down() const { return lwd_v; }
-    echo::Real& lw_net() { return lwn_v; }
-    echo::Real& t_soil(int l) { return tsoil[l]; }
-    echo::Real& snow_swe() { return swe_v; }
-    echo::Real& t_ice() { return tice_v; }
-    echo::Real& t_skin() { return tskin_v; }
-    echo::Real& hfx() { return hfx_v; }
-    echo::Real& lhfx() { return lhfx_v; }
-    echo::Real& ustar() { return us_v; }
-    echo::Real& taux() { return tx_v; }
-    echo::Real& tauy() { return ty_v; }
-    echo::Real& t2m() { return t2_v; }
-    echo::Real& q2m() { return q2_v; }
-    echo::Real& u10m() { return u10_v; }
-    echo::Real& v10m() { return v10_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real dz0() const { return dz0_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real u1() const { return u1_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real v1() const { return v1_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real pi1() const { return pi1_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real rho1() const { return rho1_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real th1() const { return th1_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real qv1() const { return qv1_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real land_mask() const { return lm_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real z0_land() const { return z0l_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real emiss_land() const { return eml_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real soil_avail() const { return sa_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real q_soil0() const { return qs0_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real sst() const { return sst_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real ice_frac() const { return ice_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real sw_net() const { return swn_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real lw_down() const { return lwd_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& lw_net() { return lwn_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& t_soil(int l) { return tsoil[l]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& snow_swe() { return swe_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& t_ice() { return tice_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& t_skin() { return tskin_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& hfx() { return hfx_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& lhfx() { return lhfx_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& ustar() { return us_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& taux() { return tx_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& tauy() { return ty_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& t2m() { return t2_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& q2m() { return q2_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& u10m() { return u10_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& v10m() { return v10_v; }
 };
 
 void test_surface_pi1_and_live_lw() {
@@ -749,12 +785,12 @@ void test_mount_logan_k0_p3_and_surface_stress() {
     //     strictly damp |u| with zero kinetic-energy injection!
     struct RotorMomCol {
         int nz;
-        std::vector<echo::Real> vel_v, km_v, rho_v, dzs_v, dzw_v;
-        echo::SolverReal rho(int k) const  { return rho_v[k]; }
-        echo::SolverReal km(int k) const   { return km_v[k]; }
-        echo::SolverReal dz_s(int k) const { return dzs_v[k]; }
-        echo::SolverReal dz_w(int k) const { return dzw_v[k]; }
-        echo::Real& vel(int k)             { return vel_v[k]; }
+        ColVec<echo::Real, 16> vel_v, km_v, rho_v, dzs_v, dzw_v;
+        [[maybe_unused]] ECHO_INLINE echo::SolverReal rho(int k) const  { return rho_v[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::SolverReal km(int k) const   { return km_v[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::SolverReal dz_s(int k) const { return dzs_v[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::SolverReal dz_w(int k) const { return dzw_v[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real& vel(int k)             { return vel_v[k]; }
     };
     RotorMomCol rcol;
     rcol.nz = 6;
@@ -934,11 +970,11 @@ void test_mount_logan_k0_p3_and_surface_stress() {
 // ============================================================================
 struct CoupledDiurnalCol {
     int nz = 60;
-    std::vector<echo::Real> zs, zw, dzs, dzw;
-    std::vector<echo::Real> thb, pib, rhob;
-    std::vector<echo::Real> u, v, thp_v, pip_v, qv_v, qc_v, nc_v;
-    std::vector<echo::Real> qi_v, qir_v, bir_v, ni_v;
-    std::vector<echo::Real> tke_v, km_v, rad_v;
+    ColVec<echo::Real> zs, zw, dzs, dzw;
+    ColVec<echo::Real> thb, pib, rhob;
+    ColVec<echo::Real> u, v, thp_v, pip_v, qv_v, qc_v, nc_v;
+    ColVec<echo::Real> qi_v, qir_v, bir_v, ni_v;
+    ColVec<echo::Real> tke_v, km_v, rad_v;
 
     echo::Real lat_v = 50.0f, lon_v = -100.0f;
     echo::Real lm_v = 1.0f, z0l_v = 0.05f, alb_v = 0.70f, eml_v = 0.96f;
@@ -951,88 +987,88 @@ struct CoupledDiurnalCol {
     echo::Real pblh_v = 200.0f, t2_v = 268.0f, q2_v = 0.0015f, u10_v = 3.0f, v10_v = 0.0f;
 
     // Radiation accessor methods
-    echo::Real lat_deg() const     { return lat_v; }
-    echo::Real lon_deg() const     { return lon_v; }
-    echo::Real land_mask() const   { return lm_v; }
-    echo::Real ice_frac() const    { return ice_v; }
-    echo::Real albedo_land() const { return alb_v; }
-    echo::Real emiss_land() const  { return eml_v; }
-    echo::Real slope_x() const     { return slx_v; }
-    echo::Real slope_y() const     { return sly_v; }
-    echo::Real sky_view() const    { return svf_v; }
-    echo::Real snow_swe() const    { return swe_v; }
-    echo::Real t_skin() const      { return tskin_v; }
-    echo::Real th_bar(int k) const  { return thb[k]; }
-    echo::Real pi_bar(int k) const  { return pib[k]; }
-    echo::Real rho_bar(int k) const { return rhob[k]; }
-    echo::Real dz_s(int k) const    { return dzs[k]; }
-    echo::Real thp(int k) const { return thp_v[k]; }
-    echo::Real pip(int k) const { return pip_v[k]; }
-    echo::Real qv(int k) const  { return qv_v[k]; }
-    echo::Real qc(int k) const  { return qc_v[k]; }
-    echo::Real nc(int k) const  { return nc_v[k]; }
-    echo::Real qi(int k) const  { return qi_v[k]; }
-    echo::Real qir(int k) const { return qir_v[k]; }
-    echo::Real bir(int k) const { return bir_v[k]; }
-    echo::Real ni(int k) const  { return ni_v[k]; }
-    echo::Real tke(int k) const { return tke_v[k]; }
-    void set_sfc_fluxes(echo::Real sw_dn, echo::Real sw_net, echo::Real lw_dn, echo::Real lw_net) {
+    [[maybe_unused]] ECHO_INLINE echo::Real lat_deg() const     { return lat_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real lon_deg() const     { return lon_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real land_mask() const   { return lm_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real ice_frac() const    { return ice_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real albedo_land() const { return alb_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real emiss_land() const  { return eml_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real slope_x() const     { return slx_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real slope_y() const     { return sly_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real sky_view() const    { return svf_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real snow_swe() const    { return swe_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real t_skin() const      { return tskin_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real th_bar(int k) const  { return thb[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real pi_bar(int k) const  { return pib[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real rho_bar(int k) const { return rhob[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real dz_s(int k) const    { return dzs[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real thp(int k) const { return thp_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real pip(int k) const { return pip_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real qv(int k) const  { return qv_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real qc(int k) const  { return qc_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real nc(int k) const  { return nc_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real qi(int k) const  { return qi_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real qir(int k) const { return qir_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real bir(int k) const { return bir_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real ni(int k) const  { return ni_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real tke(int k) const { return tke_v[k]; }
+    [[maybe_unused]] ECHO_INLINE void set_sfc_fluxes(echo::Real sw_dn, echo::Real sw_net, echo::Real lw_dn, echo::Real lw_net) {
         swd_v = sw_dn; swn_v = sw_net; lwd_v = lw_dn; lwn_v = lw_net;
     }
-    void set_rad_tend(int k, echo::Real dth_dt) { rad_v[k] = dth_dt; }
+    [[maybe_unused]] ECHO_INLINE void set_rad_tend(int k, echo::Real dth_dt) { rad_v[k] = dth_dt; }
 
     // Surface accessor methods
-    echo::Real dz0() const  { return dzs[0]; }
-    echo::Real u1() const   { return u[0]; }
-    echo::Real v1() const   { return v[0]; }
-    echo::Real pi1() const  { return pib[0] + pip_v[0]; }
-    echo::Real rho1() const { return rhob[0]; }
-    echo::Real th1() const  { return thb[0] + thp_v[0]; }
-    echo::Real qv1() const  { return qv_v[0]; }
-    echo::Real z0_land() const    { return z0l_v; }
-    echo::Real soil_avail() const { return sa_v; }
-    echo::Real q_soil0() const    { return qs0_v; }
-    echo::Real sst() const        { return sst_v; }
-    echo::Real sw_net() const     { return swn_v; }
-    echo::Real lw_down() const    { return lwd_v; }
-    echo::Real& lw_net()          { return lwn_v; }
-    echo::Real& t_soil(int l)     { return tsoil[l]; }
-    echo::Real& snow_swe()        { return swe_v; }
-    echo::Real& t_ice()           { return tice_v; }
-    echo::Real& t_skin()          { return tskin_v; }
-    echo::Real& hfx()             { return hfx_v; }
-    echo::Real& lhfx()            { return lhfx_v; }
-    echo::Real& ustar()           { return us_v; }
-    echo::Real& taux()            { return tx_v; }
-    echo::Real& tauy()            { return ty_v; }
-    echo::Real& t2m()             { return t2_v; }
-    echo::Real& q2m()             { return q2_v; }
-    echo::Real& u10m()            { return u10_v; }
-    echo::Real& v10m()            { return v10_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real dz0() const  { return dzs[0]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real u1() const   { return u[0]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real v1() const   { return v[0]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real pi1() const  { return pib[0] + pip_v[0]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real rho1() const { return rhob[0]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real th1() const  { return thb[0] + thp_v[0]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real qv1() const  { return qv_v[0]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real z0_land() const    { return z0l_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real soil_avail() const { return sa_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real q_soil0() const    { return qs0_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real sst() const        { return sst_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real sw_net() const     { return swn_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real lw_down() const    { return lwd_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& lw_net()          { return lwn_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& t_soil(int l)     { return tsoil[l]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& snow_swe()        { return swe_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& t_ice()           { return tice_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& t_skin()          { return tskin_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& hfx()             { return hfx_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& lhfx()            { return lhfx_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& ustar()           { return us_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& taux()            { return tx_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& tauy()            { return ty_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& t2m()             { return t2_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& q2m()             { return q2_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& u10m()            { return u10_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& v10m()            { return v10_v; }
 
     // PBL accessor methods
-    echo::Real z_sfc() const       { return zw[0]; }
-    echo::Real z_s(int k) const    { return zs[k]; }
-    echo::Real z_w(int kh) const   { return zw[kh]; }
-    echo::Real dz_w(int kh) const  { return dzw[kh]; }
-    echo::Real u_col(int k) const  { return u[k]; }
-    echo::Real v_col(int k) const  { return v[k]; }
-    echo::Real rad_tend(int k) const { return rad_v[k]; }
-    echo::Real& thp(int k) { return thp_v[k]; }
-    echo::Real& qv(int k)  { return qv_v[k]; }
-    echo::Real& qc(int k)  { return qc_v[k]; }
-    echo::Real& nc(int k)  { return nc_v[k]; }
-    echo::Real& tke(int k) { return tke_v[k]; }
-    echo::Real& km(int k)  { return km_v[k]; }
-    echo::Real hfx() const   { return hfx_v; }
-    echo::Real lhfx() const  { return lhfx_v; }
-    echo::Real ustar() const { return us_v; }
-    echo::Real& pblh()       { return pblh_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real z_sfc() const       { return zw[0]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real z_s(int k) const    { return zs[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real z_w(int kh) const   { return zw[kh]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real dz_w(int kh) const  { return dzw[kh]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real u_col(int k) const  { return u[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real v_col(int k) const  { return v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real rad_tend(int k) const { return rad_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& thp(int k) { return thp_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& qv(int k)  { return qv_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& qc(int k)  { return qc_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& nc(int k)  { return nc_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& tke(int k) { return tke_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& km(int k)  { return km_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real hfx() const   { return hfx_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real lhfx() const  { return lhfx_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real ustar() const { return us_v; }
+    [[maybe_unused]] ECHO_INLINE echo::Real& pblh()       { return pblh_v; }
 
-    double T_at(int k) const {
+    [[maybe_unused]] double T_at(int k) const {
         return static_cast<double>(thb[k] + thp_v[k]) * static_cast<double>(pib[k] + pip_v[k]);
     }
-    double T_interp(double z_m) const {
+    [[maybe_unused]] double T_interp(double z_m) const {
         if (z_m <= zs[0]) return T_at(0);
         for (int k = 1; k < nz; ++k) {
             if (zs[k] >= z_m) {
@@ -1045,17 +1081,21 @@ struct CoupledDiurnalCol {
 };
 
 struct DiurnalMomCol {
-    const std::vector<echo::Real>& rhob;
-    const std::vector<echo::Real>& km_v;
-    const std::vector<echo::Real>& dzs;
-    const std::vector<echo::Real>& dzw;
-    std::vector<echo::Real>& v_arr;
+    const echo::Real* rhob;
+    const echo::Real* km_v;
+    const echo::Real* dzs;
+    const echo::Real* dzw;
+    echo::Real* v_arr;
 
-    echo::SolverReal rho(int k) const  { return static_cast<echo::SolverReal>(rhob[k]); }
-    echo::SolverReal km(int k) const   { return static_cast<echo::SolverReal>(km_v[k]); }
-    echo::SolverReal dz_s(int k) const { return static_cast<echo::SolverReal>(dzs[k]); }
-    echo::SolverReal dz_w(int k) const { return static_cast<echo::SolverReal>(dzw[k]); }
-    echo::Real& vel(int k)             { return v_arr[k]; }
+    template <typename V1, typename V2, typename V3, typename V4, typename V5>
+    DiurnalMomCol(const V1& r, const V2& km_in, const V3& ds, const V4& dw, V5& v_in)
+        : rhob(r.data()), km_v(km_in.data()), dzs(ds.data()), dzw(dw.data()), v_arr(v_in.data()) {}
+
+    [[maybe_unused]] ECHO_INLINE echo::SolverReal rho(int k) const  { return static_cast<echo::SolverReal>(rhob[k]); }
+    [[maybe_unused]] ECHO_INLINE echo::SolverReal km(int k) const   { return static_cast<echo::SolverReal>(km_v[k]); }
+    [[maybe_unused]] ECHO_INLINE echo::SolverReal dz_s(int k) const { return static_cast<echo::SolverReal>(dzs[k]); }
+    [[maybe_unused]] ECHO_INLINE echo::SolverReal dz_w(int k) const { return static_cast<echo::SolverReal>(dzw[k]); }
+    [[maybe_unused]] ECHO_INLINE echo::Real& vel(int k)             { return v_arr[k]; }
 };
 
 void init_stretched_60_metrics(CoupledDiurnalCol& col, const echo::Grid& g60) {
@@ -3291,10 +3331,10 @@ void test_phase_c1_p3_2cat_ice_invariants() {
     // Local 2-cat column accessor for unit proofs
     struct ColP3TwoCat {
         int nz;
-        std::vector<echo::Real> v_thp, v_pip, v_w, v_qv, v_qc, v_nc, v_qr, v_nr;
-        std::vector<echo::Real> v_qi, v_qir, v_bir, v_ni;
-        std::vector<echo::Real> v_qi2, v_qir2, v_bir2, v_ni2;
-        std::vector<echo::Real> v_thb, v_pib, v_rhob, v_dz;
+        ColVec<echo::Real, 32> v_thp, v_pip, v_w, v_qv, v_qc, v_nc, v_qr, v_nr;
+        ColVec<echo::Real, 32> v_qi, v_qir, v_bir, v_ni;
+        ColVec<echo::Real, 32> v_qi2, v_qir2, v_bir2, v_ni2;
+        ColVec<echo::Real, 32> v_thb, v_pib, v_rhob, v_dz;
         echo::Real pr_rain = echo::Real(0.0), pr_ice = echo::Real(0.0);
 
         explicit ColP3TwoCat(int n)
@@ -3304,32 +3344,32 @@ void test_phase_c1_p3_2cat_ice_invariants() {
               v_qi2(n, 0), v_qir2(n, 0), v_bir2(n, 0), v_ni2(n, 0),
               v_thb(n, 280), v_pib(n, 1), v_rhob(n, 1), v_dz(n, 400) {}
 
-        ECHO_INLINE echo::Real& thp(int k) { return v_thp[k]; }
-        ECHO_INLINE echo::Real  pip(int k) const { return v_pip[k]; }
-        ECHO_INLINE echo::Real  w_half(int k) const { return v_w[k]; }
-        ECHO_INLINE echo::Real& qv(int k)  { return v_qv[k]; }
-        ECHO_INLINE echo::Real& qc(int k)  { return v_qc[k]; }
-        ECHO_INLINE echo::Real& nc(int k)  { return v_nc[k]; }
-        ECHO_INLINE echo::Real& qr(int k)  { return v_qr[k]; }
-        ECHO_INLINE echo::Real& nr(int k)  { return v_nr[k]; }
-        ECHO_INLINE echo::Real& qi(int k)  { return v_qi[k]; }
-        ECHO_INLINE echo::Real& qir(int k) { return v_qir[k]; }
-        ECHO_INLINE echo::Real& bir(int k) { return v_bir[k]; }
-        ECHO_INLINE echo::Real& ni(int k)  { return v_ni[k]; }
-        ECHO_INLINE echo::Real get_qi2(int k)  const { return v_qi2[k]; }
-        ECHO_INLINE echo::Real get_qir2(int k) const { return v_qir2[k]; }
-        ECHO_INLINE echo::Real get_bir2(int k) const { return v_bir2[k]; }
-        ECHO_INLINE echo::Real get_ni2(int k)  const { return v_ni2[k]; }
-        ECHO_INLINE void set_ice2(int k, echo::Real a, echo::Real b, echo::Real c, echo::Real d) {
+        [[maybe_unused]] ECHO_INLINE echo::Real& thp(int k) { return v_thp[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real  pip(int k) const { return v_pip[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real  w_half(int k) const { return v_w[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real& qv(int k)  { return v_qv[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real& qc(int k)  { return v_qc[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real& nc(int k)  { return v_nc[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real& qr(int k)  { return v_qr[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real& nr(int k)  { return v_nr[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real& qi(int k)  { return v_qi[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real& qir(int k) { return v_qir[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real& bir(int k) { return v_bir[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real& ni(int k)  { return v_ni[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real get_qi2(int k)  const { return v_qi2[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real get_qir2(int k) const { return v_qir2[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real get_bir2(int k) const { return v_bir2[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real get_ni2(int k)  const { return v_ni2[k]; }
+        [[maybe_unused]] ECHO_INLINE void set_ice2(int k, echo::Real a, echo::Real b, echo::Real c, echo::Real d) {
             v_qi2[k] = a; v_qir2[k] = b; v_bir2[k] = c; v_ni2[k] = d;
         }
-        ECHO_INLINE echo::Real th_bar(int k) const  { return v_thb[k]; }
-        ECHO_INLINE echo::Real pi_bar(int k) const  { return v_pib[k]; }
-        ECHO_INLINE echo::Real rho_bar(int k) const { return v_rhob[k]; }
-        ECHO_INLINE echo::Real dz_s(int k) const    { return v_dz[k]; }
-        ECHO_INLINE echo::Real land_frac() const { return echo::Real(1.0); }
-        ECHO_INLINE void add_precip_rain(echo::Real d) { pr_rain += d; }
-        ECHO_INLINE void add_precip_ice(echo::Real d)  { pr_ice  += d; }
+        [[maybe_unused]] ECHO_INLINE echo::Real th_bar(int k) const  { return v_thb[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real pi_bar(int k) const  { return v_pib[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real rho_bar(int k) const { return v_rhob[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real dz_s(int k) const    { return v_dz[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real land_frac() const { return echo::Real(1.0); }
+        [[maybe_unused]] ECHO_INLINE void add_precip_rain(echo::Real d) { pr_rain += d; }
+        [[maybe_unused]] ECHO_INLINE void add_precip_ice(echo::Real d)  { pr_ice  += d; }
     };
 
     // 17.1 OFF-mode 0 B VRAM, 0-ULP bit-identity, and p3.cpp surface rain infiltration
@@ -3669,8 +3709,8 @@ void test_wave3_unified_subgrid_variance() {
 
         // (c) Verify PBL step_pbl_scalars_and_tke_column populates optional sigma_s(k) accessor cleanly
         struct VarPBLCol : StandalonePBLCol {
-            std::vector<echo::Real> sig_s_v;
-            echo::Real& sigma_s(int k) { return sig_s_v[k]; }
+            ColVec<echo::Real> sig_s_v;
+            [[maybe_unused]] ECHO_INLINE echo::Real& sigma_s(int k) { return sig_s_v[k]; }
         };
         VarPBLCol vcol;
         const int vnz = 24;
@@ -3955,8 +3995,8 @@ void test_wave3_wildfire_smoke_radiation() {
     echo::Grid g60(gcfg);
 
     struct SmokeDiurnalCol : CoupledDiurnalCol {
-        std::vector<echo::Real> q_smoke_v;
-        echo::Real q_smoke(int k) const { return q_smoke_v[k]; }
+        ColVec<echo::Real> q_smoke_v;
+        [[maybe_unused]] ECHO_INLINE echo::Real q_smoke(int k) const { return q_smoke_v[k]; }
     };
 
     const std::vector<double> z_tab = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 20, 25, 30, 35};
@@ -4513,7 +4553,7 @@ void test_v52_sw_clear_sky_optics_and_snow_albedo() {
     // 21.2 Snow-age albedo alignment with Surface v5 + exact 0-ULP sentinel OFF parity
     struct AgedSnowRadCol : CoupledDiurnalCol {
         echo::Real snow_age_v = echo::Real(-1.0);
-        echo::Real snow_age_days() const { return snow_age_v; }
+        [[maybe_unused]] ECHO_INLINE echo::Real snow_age_days() const { return snow_age_v; }
     };
     CoupledDiurnalCol c_leg = make_clear_col(10.0, 0.474, 0.18);
     c_leg.swe_v = echo::Real(50.0);
@@ -4601,8 +4641,8 @@ void test_v53_daytime_ephemeris_and_cbl_cap() {
     // 22.2 Warm-Ocean +4 K Capping-Inversion Preservation & Moisture Conservation (pbl_column.hpp)
     {
         struct OceanCapCol : CoupledDiurnalCol {
-            std::vector<echo::Real> kh_v;
-            echo::Real& kh(int k) { return kh_v[k]; }
+            ColVec<echo::Real> kh_v;
+            [[maybe_unused]] ECHO_INLINE echo::Real& kh(int k) { return kh_v[k]; }
         };
         OceanCapCol c;
         init_stretched_60_metrics(c, g60);
