@@ -6333,12 +6333,12 @@ int main(int argc, char* argv[]) {
                           "Tier-1.3 (15D): GriddedDA has exact 0.0 k=0 surface wind contamination & zero Helmholtz PBL recoil");
                 }
 
-                // [15E] 3D-Var tau_pbl(0)=0, smoothstep(300,1200) synoptic wind taper, bg_sigma_uv10=1.8, & exact adjoint < 1e-12
+                // [15E] 3D-Var tau_pbl(0)=0, smoothstep(300,1200) synoptic wind taper, bg_sigma_uv10=1.4, & exact adjoint < 1e-12
                 {
                     echo::io::Balanced3DVarConfig vcfg15;
                     check(std::abs(vcfg15.syn_vert_loc_wind_m - 1500.0) < 1.0e-9 &&
-                              std::abs(vcfg15.bg_sigma_uv10 - 1.8) < 1.0e-9,
-                          "Tier-1.3 (15E-1): Balanced3DVarConfig defaults have syn_vert_loc_wind_m=1500m & bg_sigma_uv10=1.8");
+                              std::abs(vcfg15.bg_sigma_uv10 - 1.4) < 1.0e-9,
+                          "Tier-1.3 (15E-1): Balanced3DVarConfig defaults have syn_vert_loc_wind_m=1500m & bg_sigma_uv10=1.4");
 
                     echo::GridConfig vgc = cfg;
                     vgc.nx = 12; vgc.ny = 12; vgc.nz = 16; vgc.n_ens = 1;

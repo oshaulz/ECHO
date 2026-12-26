@@ -1572,14 +1572,14 @@ void test_v534_da_and_io_fixes() {
         const double tsk_melt = static_cast<double>(h_tsk(0, gj, ccfg.ng + 2));
         const double sn0_melt = static_cast<double>(h_sn0(0, gj, ccfg.ng + 2));
 
-        check_cond(std::abs(tsk_bare - 281.80) < 1.0e-3 &&
+        check_cond(std::abs(tsk_bare - 281.00) < 1.0e-3 &&
                    std::abs(tsk_cold - 267.80) < 1.0e-3 &&
                    std::abs(sn0_cold - 267.80) < 1.0e-3 &&
                    std::abs(sn1_cold - 269.90) < 1.0e-3 &&
                    std::abs(tvg_cold - 274.80) < 1.0e-3 &&
                    std::abs(tsk_melt - 273.15) < 1.0e-3 &&
                    std::abs(sn0_melt - 273.15) < 1.0e-3,
-                   "P0-D3: CaLDAS 0.95 t_skin/t_snow0 coupling & strict <=273.15 K snow melting cap",
+                   "DA-R4: CaLDAS regime-split coupling (0.75 snow-free, 0.95 snow & strict <=273.15 K melting cap)",
                    "bare=" + fmt_fix(tsk_bare, 2) + ", cold_sn0=" + fmt_fix(sn0_cold, 2) +
                    ", melt_cap=" + fmt_fix(sn0_melt, 2) + " K");
     }
@@ -1688,6 +1688,156 @@ void test_v534_da_and_io_fixes() {
         }
     }
 #endif
+
+    // 8e. v5.3.5 DA-R1, DA-R2, DA-R6 & GSD Cloud Analysis Gaspari-Cohn Radial Taper
+    {
+        // (i) DA-R2: Exact self-adjointness <B^{1/2}x,y> == <x,B^{1/2 T}y> across cold (-15 C) -> warm (+25 C) Q2m gradient
+        //            and cold-air Q2m Kalman gain damping + DA-R1 same-cell duplicate superobbing (min(sigma_i))
+        echo::GridConfig gcfg;
+        gcfg.nx = 24; gcfg.ny = 8; gcfg.nz = 24; gcfg.ng = 3; gcfg.n_ens = 1;
+        gcfg.dx = 2000.0; gcfg.dy = 2000.0; gcfg.z_top = 14000.0; gcfg.dz_stretch = 4.0;
+        echo::Grid grid(gcfg);
+        echo::ReferenceState ref(grid);
+        ref.init_constant_N(grid, 285.0, 0.01);
+
+        auto make_grad_state = [&]() {
+            echo::State st(gcfg);
+            st.init_moisture_from_ref(ref);
+            st.sfc.init_defaults(280.0f, 280.0f);
+            Kokkos::deep_copy(st.sfc.land_mask, echo::Real(1.0));
+            auto h_t2 = Kokkos::create_mirror_view(st.sfc.t2m);
+            auto h_q2 = Kokkos::create_mirror_view(st.sfc.q2m);
+            for (int j = 0; j < gcfg.ny_tot(); ++j) {
+                for (int i = 0; i < gcfg.nx_tot(); ++i) {
+                    const bool cold_side = (i < gcfg.ng + gcfg.nx / 2);
+                    h_t2(0, j, i) = cold_side ? echo::Real(258.15) : echo::Real(298.15); // -15 C vs +25 C
+                    h_q2(0, j, i) = cold_side ? echo::Real(0.0008) : echo::Real(0.0100);
+                }
+            }
+            Kokkos::deep_copy(st.sfc.t2m, h_t2);
+            Kokkos::deep_copy(st.sfc.q2m, h_q2);
+            return st;
+        };
+
+        echo::State s_adj = make_grad_state();
+        echo::io::Balanced3DVarConfig vcfg{};
+        vcfg.var_outer_loops = 1;
+        vcfg.varqc_huber = false;
+        vcfg.enable_amv_meso_qc = false;
+        const double adj_err = echo::io::verify_balanced_3dvar_adjoint(grid, ref, s_adj, vcfg);
+
+        // Compare +1.0 g/kg Q2m innovation in cold (-15 C, i=4) vs warm (+25 C, i=19) sector,
+        // and verify N=2 co-located METAR+HFMETAR duplicates give identical increment as N=1!
+        echo::da::Observation ob_cold{};
+        ob_cold.x_m = static_cast<echo::Real>(4.5 * gcfg.dx);
+        ob_cold.y_m = static_cast<echo::Real>(4.5 * gcfg.dy);
+        ob_cold.z_m = echo::Real(2.0);
+        ob_cold.value = echo::Real(0.0018); // +1.0 g/kg
+        ob_cold.error_std = echo::Real(0.0008);
+        ob_cold.land_mask = echo::Real(1.0);
+        ob_cold.type = static_cast<int>(echo::da::ObsType::Q2m);
+
+        echo::da::Observation ob_warm = ob_cold;
+        ob_warm.x_m = static_cast<echo::Real>(19.5 * gcfg.dx);
+        ob_warm.value = echo::Real(0.0110); // +1.0 g/kg
+
+        echo::State s_1 = make_grad_state();
+        echo::io::Balanced3DVarStats st_1{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {ob_cold, ob_warm}, s_1, nullptr, vcfg, &st_1);
+
+        // Duplicate both obs (simulating MADIS metar + hfmetar in cached CSV)
+        echo::State s_2 = make_grad_state();
+        echo::io::Balanced3DVarStats st_2{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(
+            grid, ref, {ob_cold, ob_cold, ob_warm, ob_warm}, s_2, nullptr, vcfg, &st_2);
+
+        auto h_q1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_1.sfc.q2m);
+        auto h_q2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_2.sfc.q2m);
+        const double dq_cold_1 = static_cast<double>(h_q1(0, gcfg.ng + 4, gcfg.ng + 4)) - 0.0008;
+        const double dq_warm_1 = static_cast<double>(h_q1(0, gcfg.ng + 4, gcfg.ng + 19)) - 0.0100;
+        const double dq_warm_2 = static_cast<double>(h_q2(0, gcfg.ng + 4, gcfg.ng + 19)) - 0.0100;
+
+        check_cond(adj_err < 1.0e-13 &&
+                   dq_cold_1 > 5.0e-5 && dq_warm_1 > 4.0e-4 &&
+                   dq_cold_1 < 0.45 * dq_warm_1 &&
+                   st_1.n_sfc_used == 2 && st_2.n_sfc_used == 2 &&
+                   std::abs(dq_warm_2 - dq_warm_1) < 1.0e-10,
+                   "DA-R1 & DA-R2: Self-adjoint qsat-scaled B_sfc(Q2m) (<1e-13) & idempotent same-cell duplicate superobbing",
+                   "adj=" + fmt_sci(adj_err) + ", dq_cold=" + fmt_fix(dq_cold_1 * 1e3, 3) +
+                   " g/kg, dq_warm=" + fmt_fix(dq_warm_1 * 1e3, 3) + " g/kg");
+
+        // (ii) DA-R6: Stretched-grid PBL taper prevents opposite-sign aloft Qv3D from flipping surface Q2m
+        echo::da::Observation ob_aloft{};
+        ob_aloft.x_m = ob_warm.x_m;
+        ob_aloft.y_m = ob_warm.y_m;
+        ob_aloft.z_m = echo::Real(900.0);
+        ob_aloft.value = echo::Real(0.0010); // Strong dry innovation aloft
+        ob_aloft.error_std = echo::Real(0.0005);
+        ob_aloft.land_mask = echo::Real(1.0);
+        ob_aloft.type = static_cast<int>(echo::da::ObsType::Qv3D);
+
+        echo::State s_pbl = make_grad_state();
+        echo::io::Balanced3DVarStats st_pbl{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {ob_cold, ob_warm, ob_aloft}, s_pbl, nullptr, vcfg, &st_pbl);
+        auto h_qpbl = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_pbl.sfc.q2m);
+        const double dq_sfc_with_aloft = static_cast<double>(h_qpbl(0, gcfg.ng + 4, gcfg.ng + 19)) - 0.0100;
+        check_cond(std::abs(dq_sfc_with_aloft - dq_warm_1) < 1.0e-7,
+                   "DA-R6: PBL synoptic scalar taper preserves exact 1:1 surface Q2m/T2m apply_H match against aloft drying",
+                   "dq_sfc=" + fmt_fix(dq_sfc_with_aloft * 1e3, 3) + " vs " + fmt_fix(dq_warm_1 * 1e3, 3) + " g/kg");
+
+        // (iii) GSD Cloud Analysis: Gaspari-Cohn radial taper eliminates hard-cutoff 45-88 km cookie-cutter disks
+        //       while preserving exact particle mean mass (qc/nc, qi/ni) and rime density (qir/bir)
+        echo::GridConfig clcfg;
+        clcfg.nx = 16; clcfg.ny = 3; clcfg.nz = 10; clcfg.ng = 3; clcfg.n_ens = 1;
+        clcfg.dx = 5000.0; clcfg.dy = 5000.0; clcfg.z_top = 10000.0; // 80 km span at 5 km spacing
+        echo::Grid clg(clcfg);
+        echo::ReferenceState clr(clg);
+        clr.init_constant_N(clg, 280.0, 0.01);
+        echo::State cls(clcfg);
+        cls.init_moisture_from_ref(clr);
+        Kokkos::deep_copy(cls.qc,  echo::StorageReal(4.0e-4f));
+        Kokkos::deep_copy(cls.nc,  echo::StorageReal(1.0e8f));
+        Kokkos::deep_copy(cls.qi,  echo::StorageReal(2.0e-4f));
+        Kokkos::deep_copy(cls.qir, echo::StorageReal(1.0e-4f));
+        Kokkos::deep_copy(cls.bir, echo::StorageReal(2.0e-7f));
+        Kokkos::deep_copy(cls.ni,  echo::StorageReal(2.0e4f));
+
+        echo::da::Observation clr_metar{};
+        clr_metar.x_m = static_cast<echo::Real>(0.5 * clcfg.dx); // i=0 center
+        clr_metar.y_m = static_cast<echo::Real>(1.5 * clcfg.dy); // j=1 center
+        clr_metar.z_m = echo::Real(2.0);
+        clr_metar.value = echo::Real(1.0);
+        clr_metar.error_std = echo::Real(0.1);
+        clr_metar.land_mask = echo::Real(1.0);
+        clr_metar.type = static_cast<int>(echo::da::ObsType::ClrSky);
+
+        (void)echo::io::apply_hrrr_cloud_analysis(clg, clr, cls, echo::View2D<float>{}, echo::View2D<uint8_t>{}, {clr_metar});
+        auto h_qc_t  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cls.qc);
+        auto h_nc_t  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cls.nc);
+        auto h_qir_t = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cls.qir);
+        auto h_bir_t = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cls.bir);
+        const int gjc = clcfg.ng + 1;
+        const double qc_0km  = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 0)));  // r = 0 km
+        const double qc_20km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 4)));  // r = 20 km
+        const double qc_35km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 7)));  // r = 35 km
+        const double qc_50km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 10))); // r = 50 km (>= 45 km)
+        const double nc_20km = static_cast<double>(static_cast<float>(h_nc_t(0, 0, gjc, clcfg.ng + 4)));
+        const double rr_20km = static_cast<double>(static_cast<float>(h_qir_t(0, 0, gjc, clcfg.ng + 4))) /
+                               std::max(1.0e-15, static_cast<double>(static_cast<float>(h_bir_t(0, 0, gjc, clcfg.ng + 4))));
+        const double q0_orig = static_cast<double>(static_cast<float>(echo::StorageReal(4.0e-4f)));
+        const double ratio_q = qc_20km / q0_orig;
+        const double ratio_n = nc_20km / static_cast<double>(static_cast<float>(echo::StorageReal(1.0e8f)));
+
+        check_cond(qc_0km == 0.0 &&
+                   qc_20km > 0.10 * q0_orig && qc_20km < 0.85 * q0_orig &&
+                   qc_35km > qc_20km && qc_35km < q0_orig &&
+                   std::abs(qc_50km - q0_orig) < 1.0e-7 &&
+                   std::abs(ratio_q - ratio_n) < 0.02 &&
+                   std::abs(rr_20km - 500.0) < 10.0,
+                   "GSD Cloud Analysis: Smooth Gaspari-Cohn radial taper & moment/rime-invariant attenuation",
+                   "qc(0/20/35/50km)=" + fmt_fix(qc_0km * 1e3, 3) + "/" + fmt_fix(qc_20km * 1e3, 3) + "/" +
+                   fmt_fix(qc_35km * 1e3, 3) + "/" + fmt_fix(qc_50km * 1e3, 3) + " g/kg");
+    }
 }
 
 }  // namespace
