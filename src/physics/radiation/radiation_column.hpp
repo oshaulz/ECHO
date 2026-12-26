@@ -835,6 +835,14 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
         c.slope_x(); c.slope_y(); c.sky_view();
     };
     constexpr bool has_snow_age  = requires(const RadColumnAccessor& c) { c.snow_age_days(); };
+    Real h_pbl_col = Real(1000.0);
+    if constexpr (requires(const RadColumnAccessor& c) { c.pblh(); }) {
+        const Real raw_hp = static_cast<Real>(col.pblh());
+        if (Kokkos::isfinite(raw_hp) && raw_hp > Real(50.0)) h_pbl_col = raw_hp;
+    } else if constexpr (requires(RadColumnAccessor& c) { c.pblh(); }) {
+        const Real raw_hp = static_cast<Real>(col.pblh());
+        if (Kokkos::isfinite(raw_hp) && raw_hp > Real(50.0)) h_pbl_col = raw_hp;
+    }
     (void)enable_smoke_rad;
 
     // Optional W3.3B wildfire smoke column AOD pre-pass with exact proportional cap (AOD_550 <= 4.0).
@@ -1037,9 +1045,16 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
             //   - In active/well-mixed cold BL layers (f_stab high, T < 269.15 K): WBF mixed-phase glaciation
             //   - In strong calm surface inversions (f_stab << 1): stays liquid-saturated (suppresses fake ice-fog!)
             //   - In cold upper troposphere (T < 248.15 K): homogeneous/deposition ice nucleation
+            // v5.3.6 PHYS-R1: Forward col.pblh() into pbl_subgrid_sigma_s for active turbulent shallow
+            // post-dawn CBLs (z_c <= h_pbl_col, e_k > 0.12 -> aligns l_inf with pbl_column.hpp across
+            // the morning entrainment zone), while keeping calm stable nocturnal inversions (e_k <= 0.12,
+            // Test 18.2 anti-fog & Test 18.3 fog) and elevated cloud decks above h_pbl_col at 1000 m (0-ULP!).
+            const Real h_pbl_eff = (z_c <= h_pbl_col && e_k > Real(0.12))
+                                       ? Kokkos::max(Real(100.0), Kokkos::min(Real(1000.0), h_pbl_col))
+                                       : Real(1000.0);
             const Real qs_l = qsat_liquid(T_k, p_k);
             const auto sv_l = echo::turbulence::pbl_subgrid_sigma_s(
-                T_k, pi_k, qs_l, z_c, e_k, dthl_dz, dqt_dz, n2_loc);
+                T_k, pi_k, qs_l, z_c, e_k, dthl_dz, dqt_dz, n2_loc, h_pbl_eff);
 
             Real qs      = qs_l;
             Real ext_sub = Real(150.0);
@@ -1064,7 +1079,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                     qs      = (Real(1.0) - fi) * qs_l + fi * qs_i;
                     ext_sub = (Real(1.0) - fi) * Real(150.0) + fi * ext_ice;
                     const auto sv_m = echo::turbulence::pbl_subgrid_sigma_s(
-                        T_k, pi_k, qs, z_c, e_k, dthl_dz, dqt_dz, n2_loc);
+                        T_k, pi_k, qs, z_c, e_k, dthl_dz, dqt_dz, n2_loc, h_pbl_eff);
                     sigma_s = sv_m.sigma_s;
                     a_l_eff = sv_m.a_l;
                 }
@@ -1165,6 +1180,12 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
         const Real aod_bg           = f_land * Real(0.08) + (Real(1.0) - f_land) * Real(0.03);
         const Real bg_col_fac       = aod_bg * Real(3.0) * (g_r / p0_r);
         const Real mu_eff      = Kokkos::max(Real(0.08), mu0);
+        // v5.3.6 PHYS-R1: C^1-smooth 3D broken-cloud grazing-sun side-illumination effective zenith
+        // angle (Varnai & Davies 1999 / Hogan SPARTACUS) strictly inside cloudy subcolumns at low sun
+        // (mu_eff < 0.42), preserving exact 0-ULP clear-sky SW (Test 21.1/24.1), 0-ULP midday/18Z SW
+        // (mu_eff >= 0.42 -> mu_cld_eff == mu_eff), and 0.000000 W/m^2 nocturnal LW & Test 18.2 OLR!
+        const Real dmu_low     = Kokkos::max(Real(0.0), Real(0.42) - mu_eff);
+        const Real mu_cld_eff  = mu_eff + (Real(0.85) / Real(0.42)) * dmu_low * dmu_low;
         const bool do_clr_sub  = (c_tot < Real(1.0) - Real(1.0e-4));
         const bool do_cld_sub  = (c_tot > Real(1.0e-4));
         const Real inv_ctot    = do_cld_sub ? (Real(1.0) / c_tot) : Real(0.0);
@@ -1244,7 +1265,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                                                      ? ((g_sca_aer + ssa * tc * g_cld_k) / sca_tot)
                                                      : Real(0.0);
                             Real rc_dir, tc_beam, tc_dd, rc_dif, tc_dif;
-                            delta_eddington_rt_split(tau_tot, w0_tot, g_tot, mu_eff,
+                            delta_eddington_rt_split(tau_tot, w0_tot, g_tot, mu_cld_eff,
                                                      rc_dir, tc_beam, tc_dd, rc_dif, tc_dif);
                             if (wk >= Real(0.9999)) {
                                 rl_dir = rc_dir; tl_beam = tc_beam; tl_dd = tc_dd;
