@@ -10242,7 +10242,7 @@ bool apply_gridded_radar_da(const std::string& path,
     std::vector<float> z_vec, lat_vec, lon_vec;
     std::vector<float> u_rad, v_rad, w_rad, sup_rad;
     std::vector<float> dbz_rad, zdr_rad, kdp_rad, rhohv_rad;
-    std::vector<float> zdr_col_rad, etop_rad, goes_rad;
+    std::vector<float> zdr_col_rad, goes_rad;
 
     int nz_u = 0, ny_u = 0, nx_u = 0;
     int nz_v = 0, ny_v = 0, nx_v = 0;
@@ -10251,13 +10251,12 @@ bool apply_gridded_radar_da(const std::string& path,
     int nz_r = 0, ny_r = 0, nx_r = 0;
     int nz_d = 0, ny_d = 0, nx_d = 0;
     int ny_zc = 0, nx_zc = 0;
-    int ny_et = 0, nx_et = 0;
     int ny_gb = 0, nx_gb = 0;
 
     bool has_z = false, has_lat = false, has_lon = false;
     bool has_u = false, has_v = false, has_w = false, has_sup = false;
     bool has_dbz = false, has_zdr = false, has_kdp = false, has_rhohv = false;
-    bool has_zdr_col = false, has_etop = false, has_goes = false;
+    bool has_zdr_col = false, has_goes = false;
 
     {
         std::lock_guard<std::recursive_mutex> lk(netcdf_io_mutex());
@@ -10301,17 +10300,11 @@ bool apply_gridded_radar_da(const std::string& path,
 
         has_zdr_col = read_var_2d_or_3d_last(ncid, "zdr_col_depth", zdr_col_rad, ny_zc, nx_zc) ||
                       read_var_2d_or_3d_last(ncid, "ZDR_COL_DEPTH", zdr_col_rad, ny_zc, nx_zc);
-        has_etop    = read_var_2d_or_3d_last(ncid, "echo_top_msl", etop_rad, ny_et, nx_et) ||
-                      read_var_2d_or_3d_last(ncid, "ETOP18_MSL", etop_rad, ny_et, nx_et);
         has_goes    = read_var_2d_or_3d_last(ncid, "goes_ir_bt", goes_rad, ny_gb, nx_gb) ||
                       read_var_2d_or_3d_last(ncid, "goes_bt", goes_rad, ny_gb, nx_gb) ||
                       read_var_2d_or_3d_last(ncid, "ir_bt", goes_rad, ny_gb, nx_gb);
         nc_close(ncid);
     }
-    (void)has_etop;
-    (void)etop_rad;
-    (void)ny_et;
-    (void)nx_et;
 
     if (!has_z || !has_lat || !has_lon || z_vec.empty()) {
         std::cerr << "[ECHO GriddedDA] Missing z/lat/lon coordinates in: " << path << "\n";

@@ -130,7 +130,14 @@ inline void svd_thin(int m, int n, const double* A,
                         best_c = c;
                     }
                 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstringop-overflow"
+#endif
                 std::fill(vr, vr + n, 0.0);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
                 vr[best_c] = 1.0;
             }
             for (int pass = 0; pass < 2; ++pass) {

@@ -1079,7 +1079,6 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     }
 
     bool use_iau = false;
-    bool iau_anchor_surface = false;
     bool caldas_iau_pending = false;
     echo::View3D<echo::Real> caldas_dt2m, caldas_dq2m;
     echo::da::IAUIncrement iau_inc;
@@ -1358,7 +1357,6 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                         caldas_iau_pending = true;
                     }
                     echo::da::init_iau_from_analysis(*grid, *state, iau_inc);
-                    iau_anchor_surface = (vstats.n_psfc_used > 0);
                     use_iau = true;
                 } else if (mcfg.enable_surface) {
                     if (enable_caldas_soil_da) {
@@ -1569,7 +1567,6 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 compute_screen_inc(*grid, bg_t2m, bg_q2m, *state, caldas_dt2m, caldas_dq2m);
                 caldas_iau_pending = true;
             }
-            iau_anchor_surface = (letkf_psfc_used > 0 || hybrid_psfc_used > 0);
             echo::da::init_iau_from_analysis(*grid, *state, iau_inc);
             use_iau = true;
             if (mcfg.enable_surface) sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
@@ -1749,7 +1746,6 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             }
             // Note: iau_inc is already hydrostatically & Sturm-Liouville continuity balanced at t=0;
             // avoid re-running full-domain rebalance/projection at step==iau_steps against live Davies LBCs.
-            (void)iau_anchor_surface;
             dycore.sync_rho_dry_after_iau(*state);
         }
         const double abs_time_s = state->sim_time_s + boost_offset_s;

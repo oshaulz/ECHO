@@ -1231,6 +1231,7 @@ void test_v52_p3_skill_p31_stack_and_swath_reset() {
     std::cout << "--- v5.2 P3 Skill (3M Riming, Cat-2 Promotion, Twomey CCN), P3-1 Noinline Sed, Phase Bits & Swath Reset ---\n";
 
     // Standalone full-featured 2-Cat + 3M + Smoke column accessor for direct step_p3_column unit tests
+    static constexpr int kTestP3MaxN = 32;
     struct TestP3Col {
         int nz = 0;
         echo::Real lf = echo::Real(1.0);
@@ -1238,63 +1239,59 @@ void test_v52_p3_skill_p31_stack_and_swath_reset() {
         echo::Real pr_ice  = echo::Real(0.0);
         echo::SolverReal smoke_wet = echo::SolverReal(0.0);
         echo::SolverReal smoke_dry = echo::SolverReal(0.0);
-        std::vector<echo::Real> v_thp, v_pip, v_w, v_qv;
-        std::vector<echo::StorageReal> v_qc, v_nc, v_qr, v_nr, v_qi, v_qir, v_bir, v_ni;
-        std::vector<echo::StorageReal> v_qi2, v_qir2, v_bir2, v_ni2, v_zi1, v_zi2, v_q_smoke;
-        std::vector<echo::Real> v_thb, v_pib, v_rhob, v_dz;
+        echo::Real v_thp[kTestP3MaxN]{}, v_pip[kTestP3MaxN]{}, v_w[kTestP3MaxN]{}, v_qv[kTestP3MaxN]{};
+        echo::StorageReal v_qc[kTestP3MaxN]{}, v_nc[kTestP3MaxN]{}, v_qr[kTestP3MaxN]{}, v_nr[kTestP3MaxN]{};
+        echo::StorageReal v_qi[kTestP3MaxN]{}, v_qir[kTestP3MaxN]{}, v_bir[kTestP3MaxN]{}, v_ni[kTestP3MaxN]{};
+        echo::StorageReal v_qi2[kTestP3MaxN]{}, v_qir2[kTestP3MaxN]{}, v_bir2[kTestP3MaxN]{}, v_ni2[kTestP3MaxN]{};
+        echo::StorageReal v_zi1[kTestP3MaxN]{}, v_zi2[kTestP3MaxN]{}, v_q_smoke[kTestP3MaxN]{};
+        echo::Real v_thb[kTestP3MaxN]{}, v_pib[kTestP3MaxN]{}, v_rhob[kTestP3MaxN]{}, v_dz[kTestP3MaxN]{};
 
-        explicit TestP3Col(int n, echo::Real dz_val = echo::Real(300.0))
-            : nz(n),
-              v_thp(n, echo::Real(0.0)), v_pip(n, echo::Real(0.0)), v_w(n + 1, echo::Real(0.0)),
-              v_qv(n, echo::Real(0.0)),
-              v_qc(n, echo::StorageReal(0.0f)), v_nc(n, echo::StorageReal(0.0f)),
-              v_qr(n, echo::StorageReal(0.0f)), v_nr(n, echo::StorageReal(0.0f)),
-              v_qi(n, echo::StorageReal(0.0f)), v_qir(n, echo::StorageReal(0.0f)),
-              v_bir(n, echo::StorageReal(0.0f)), v_ni(n, echo::StorageReal(0.0f)),
-              v_qi2(n, echo::StorageReal(0.0f)), v_qir2(n, echo::StorageReal(0.0f)),
-              v_bir2(n, echo::StorageReal(0.0f)), v_ni2(n, echo::StorageReal(0.0f)),
-              v_zi1(n, echo::StorageReal(0.0f)), v_zi2(n, echo::StorageReal(0.0f)),
-              v_q_smoke(n, echo::StorageReal(0.0f)),
-              v_thb(n, echo::Real(290.0)), v_pib(n, echo::Real(0.95)),
-              v_rhob(n, echo::Real(1.0)), v_dz(n, dz_val) {}
+        explicit TestP3Col(int n, echo::Real dz_val = echo::Real(300.0)) : nz(n) {
+            for (int k = 0; k < n; ++k) {
+                v_thb[k]  = echo::Real(290.0);
+                v_pib[k]  = echo::Real(0.95);
+                v_rhob[k] = echo::Real(1.0);
+                v_dz[k]   = dz_val;
+            }
+        }
 
-        echo::Real& thp(int k) { return v_thp[k]; }
-        echo::Real  pip(int k) const { return v_pip[k]; }
-        echo::Real  w_half(int k) const { return v_w[k]; }
-        echo::Real& qv(int k)  { return v_qv[k]; }
-        echo::StorageReal& qc(int k)  { return v_qc[k]; }
-        echo::StorageReal& nc(int k)  { return v_nc[k]; }
-        echo::StorageReal& qr(int k)  { return v_qr[k]; }
-        echo::StorageReal& nr(int k)  { return v_nr[k]; }
-        echo::StorageReal& qi(int k)  { return v_qi[k]; }
-        echo::StorageReal& qir(int k) { return v_qir[k]; }
-        echo::StorageReal& bir(int k) { return v_bir[k]; }
-        echo::StorageReal& ni(int k)  { return v_ni[k]; }
-        echo::Real get_qi2(int k)  const { return static_cast<echo::Real>(v_qi2[k]); }
-        echo::Real get_qir2(int k) const { return static_cast<echo::Real>(v_qir2[k]); }
-        echo::Real get_bir2(int k) const { return static_cast<echo::Real>(v_bir2[k]); }
-        echo::Real get_ni2(int k)  const { return static_cast<echo::Real>(v_ni2[k]); }
-        void set_ice2(int k, echo::Real q2, echo::Real qr2, echo::Real b2, echo::Real n2) {
+        [[maybe_unused]] ECHO_INLINE echo::Real& thp(int k) { return v_thp[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real  pip(int k) const { return v_pip[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real  w_half(int k) const { return v_w[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real& qv(int k)  { return v_qv[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::StorageReal& qc(int k)  { return v_qc[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::StorageReal& nc(int k)  { return v_nc[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::StorageReal& qr(int k)  { return v_qr[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::StorageReal& nr(int k)  { return v_nr[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::StorageReal& qi(int k)  { return v_qi[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::StorageReal& qir(int k) { return v_qir[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::StorageReal& bir(int k) { return v_bir[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::StorageReal& ni(int k)  { return v_ni[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real get_qi2(int k)  const { return static_cast<echo::Real>(v_qi2[k]); }
+        [[maybe_unused]] ECHO_INLINE echo::Real get_qir2(int k) const { return static_cast<echo::Real>(v_qir2[k]); }
+        [[maybe_unused]] ECHO_INLINE echo::Real get_bir2(int k) const { return static_cast<echo::Real>(v_bir2[k]); }
+        [[maybe_unused]] ECHO_INLINE echo::Real get_ni2(int k)  const { return static_cast<echo::Real>(v_ni2[k]); }
+        [[maybe_unused]] ECHO_INLINE void set_ice2(int k, echo::Real q2, echo::Real qr2, echo::Real b2, echo::Real n2) {
             v_qi2[k]  = echo::StorageReal(q2);
             v_qir2[k] = echo::StorageReal(qr2);
             v_bir2[k] = echo::StorageReal(b2);
             v_ni2[k]  = echo::StorageReal(n2);
         }
-        echo::Real get_zi1(int k) const { return static_cast<echo::Real>(v_zi1[k]); }
-        void set_zi1(int k, echo::Real z1) { v_zi1[k] = echo::StorageReal(z1); }
-        echo::Real get_zi2(int k) const { return static_cast<echo::Real>(v_zi2[k]); }
-        void set_zi2(int k, echo::Real z2) { v_zi2[k] = echo::StorageReal(z2); }
-        echo::Real get_q_smoke(int k) const { return static_cast<echo::Real>(v_q_smoke[k]); }
-        void set_q_smoke(int k, echo::Real qs) { v_q_smoke[k] = echo::StorageReal(qs); }
-        void add_smoke_wet_dep(echo::SolverReal d) { smoke_wet += d; }
-        void add_smoke_dry_dep(echo::SolverReal d) { smoke_dry += d; }
-        echo::Real th_bar(int k) const  { return v_thb[k]; }
-        echo::Real pi_bar(int k) const  { return v_pib[k]; }
-        echo::Real rho_bar(int k) const { return v_rhob[k]; }
-        echo::Real dz_s(int k) const    { return v_dz[k]; }
-        echo::Real land_frac() const    { return lf; }
-        void add_precip_rain(echo::Real d) { pr_rain += d; }
-        void add_precip_ice(echo::Real d)  { pr_ice += d; }
+        [[maybe_unused]] ECHO_INLINE echo::Real get_zi1(int k) const { return static_cast<echo::Real>(v_zi1[k]); }
+        [[maybe_unused]] ECHO_INLINE void set_zi1(int k, echo::Real z1) { v_zi1[k] = echo::StorageReal(z1); }
+        [[maybe_unused]] ECHO_INLINE echo::Real get_zi2(int k) const { return static_cast<echo::Real>(v_zi2[k]); }
+        [[maybe_unused]] ECHO_INLINE void set_zi2(int k, echo::Real z2) { v_zi2[k] = echo::StorageReal(z2); }
+        [[maybe_unused]] ECHO_INLINE echo::Real get_q_smoke(int k) const { return static_cast<echo::Real>(v_q_smoke[k]); }
+        [[maybe_unused]] ECHO_INLINE void set_q_smoke(int k, echo::Real qs) { v_q_smoke[k] = echo::StorageReal(qs); }
+        [[maybe_unused]] ECHO_INLINE void add_smoke_wet_dep(echo::SolverReal d) { smoke_wet += d; }
+        [[maybe_unused]] ECHO_INLINE void add_smoke_dry_dep(echo::SolverReal d) { smoke_dry += d; }
+        [[maybe_unused]] ECHO_INLINE echo::Real th_bar(int k) const  { return v_thb[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real pi_bar(int k) const  { return v_pib[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real rho_bar(int k) const { return v_rhob[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real dz_s(int k) const    { return v_dz[k]; }
+        [[maybe_unused]] ECHO_INLINE echo::Real land_frac() const    { return lf; }
+        [[maybe_unused]] ECHO_INLINE void add_precip_rain(echo::Real d) { pr_rain += d; }
+        [[maybe_unused]] ECHO_INLINE void add_precip_ice(echo::Real d)  { pr_ice += d; }
     };
 
     // (a) 3M P3 heavy riming does NOT collapse mu_i -> 12 (stays < 6.0), yielding realistic
