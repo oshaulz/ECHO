@@ -2180,100 +2180,127 @@ void test_v534_bowen_partial_snow_urban() {
         echo::surface::refresh_u10m_v10m_column(c_full);
         const double full_dt2 = std::abs(static_cast<double>(c_full.t2_v) - full_t2_s);
 
+        // (v) v5.3.5 PHYS-S1 continuous steady-state +5 C partial-snow melt completion across 12 mm gate,
+        //     unconditional L-stability (T_gnd >= T0 under dense canopy / large dt), & fractional ts_l_rec safety clamp
+        auto c_thin6 = run_mild_snow(6.0, 0.0, 360);   // 6h at +4.85 C sunlit ground: thin 6 mm snow melts < 1.0 mm!
+        auto c_mid15 = run_mild_snow(15.0, 0.0, 360);  // 6h: crosses 12 mm 2L->1L gate & keeps melting steadily
+        SurfaceV5Col c_lstab;
+        c_lstab.swe_v = echo::Real(8.0);
+        c_lstab.gvf_v = echo::Real(0.85);
+        c_lstab.forest_v = echo::Real(0.80);
+        c_lstab.soil_type_v = 4;
+        c_lstab.tskin_v = echo::Real(274.0);
+        c_lstab.tveg_v  = echo::Real(276.0);
+        for (int l = 0; l < 4; ++l) c_lstab.tsoil[l] = echo::Real(274.0);
+        c_lstab.th1_v = echo::Real(279.0);
+        c_lstab.swd_v = echo::Real(450.0);
+        c_lstab.swn_v = echo::Real(320.0);
+        c_lstab.lwd_v = echo::Real(300.0);
+        echo::surface::step_surface_column(c_lstab, 300.0);  // Large dt=300s under dense canopy: T_skin must stay >= T0!
+
+        // Defensive fractional coastal ts_l_rec clamp (f_land = 0.0625 with unblended inland t_skin = 276 K & SST = 285 K)
+        SurfaceV5Col c_frac;
+        c_frac.lm_v = echo::Real(0.0625);
+        c_frac.sst_v = echo::Real(285.0);
+        c_frac.tskin_v = echo::Real(276.0);  // Unblended inland T_skin -> raw (276 - 0.9375*285)/0.0625 = 141 K without clamp!
+        for (int l = 0; l < 4; ++l) c_frac.tsoil[l] = echo::Real(276.0);
+        c_frac.th1_v = echo::Real(278.0);
+        c_frac.qv1_v = echo::Real(0.0040);
+        echo::surface::refresh_u10m_v10m_column(c_frac);
+        const double frac_t2_ref = static_cast<double>(c_frac.t2_v);
+        echo::surface::step_surface_column(c_frac, 0.0);
+        const double frac_parity = std::abs(static_cast<double>(c_frac.t2_v) - frac_t2_ref);
+
         std::cout << std::fixed << std::setprecision(3)
-                  << "  [K1] P0-S-SNOW1: Airport(30mm,u=0.8) Ts=" << c_airpt.tskin_v
+                  << "  [K1] PHYS-S1: Airport(30mm,u=0.8) Ts=" << c_airpt.tskin_v
                   << " K, Tsn0=" << c_airpt.tsnow0_v << " K, T2m=" << airpt_t2_s
                   << " K, swe=" << c_airpt.swe_v << " mm, parity=(" << airpt_dt2 << "/" << airpt_dq2
                   << "/" << airpt_du10 << ") | urb_gate_dT2=" << urb_gate_jump
-                  << " K | Part(15mm) Ts=" << c_part.tskin_v << " K (dT2=" << part_dt2
-                  << ") | Full(60mm) Ts=" << c_full.tskin_v << " K, Tsn0=" << c_full.tsnow0_v
-                  << " K (dT2=" << full_dt2 << ")\n";
-        check(c_airpt.tskin_v > 275.0f && airpt_t2_s > 276.5 &&
-                  c_airpt.tsnow0_v <= 273.151f && c_airpt.swe_v > 0.0f && c_airpt.swe_v < 30.0f &&
+                  << " K | Thin6mm(6h)_swe=" << c_thin6.swe_v << " mm, Mid15mm(6h)_swe=" << c_mid15.swe_v
+                  << " mm (<11mm) | Lstab_Ts=" << c_lstab.tskin_v
+                  << " K | FracCoast_T2=" << frac_t2_ref << " K (dT2=" << frac_parity
+                  << ") | Full(60mm) Ts=" << c_full.tskin_v << " K (dT2=" << full_dt2 << ")\n";
+        check(c_airpt.tskin_v > 274.5f && airpt_t2_s > 276.0 &&
+                  c_airpt.tsnow0_v <= 273.151f && c_airpt.swe_v > 0.0f && c_airpt.swe_v < 27.5f &&
                   airpt_dt2 < 0.05 && airpt_dq2 < 0.05 && airpt_du10 < 0.02 &&
                   urb_gate_jump < 0.15 &&
-                  c_part.tskin_v > 274.5f && part_dt2 < 0.05 &&
+                  c_part.tskin_v > 274.0f && part_dt2 < 0.05 &&
+                  c_thin6.swe_v < 1.0f && c_mid15.swe_v < 10.5f &&
+                  c_lstab.tskin_v >= 273.15f &&
+                  frac_t2_ref > 275.0 && frac_parity < 0.05 &&
                   c_full.tskin_v <= 273.151f && c_full.tsnow0_v <= 273.151f && full_dt2 < 0.05,
-              "v5.3.4 (K1): P0-S-SNOW1 unclamps plowed-airport & partial snow with C^0 gate & refresh parity while preserving f_snow=1 clamp");
+              "v5.3.5 (K1): PHYS-S1 melts warm-margin partial snow across 12mm gate with L-stability, frac clamp & refresh parity");
     }
 
-    // K2. P0-S-BOW1: Pure physical low-VPD wet-film/stomatal boost (coeff=0.25, NO f_cool)
-    //     + exact 0-ULP guards (night, desert, sub-wilting, RH<=78%, full snow, sentinel) + refresh parity
+    // K2. PHYS-S2 & PHYS-S3: Universal sunlit root-zone canopy hydraulic availability release
+    //     (no overcast RH>78% cold bias), morning/daytime HTESSEL r_skin_day, 0-ULP guards, & refresh parity
     {
         const auto sp = echo::surface::usda_soil_props(4);  // silt loam: wilt=0.10, fc=0.36
 
-        // Direct helper invariants
-        const echo::Real b_peak_250 = echo::surface::humid_vpd_wet_boost(
-            echo::Real(0.95), echo::Real(250.0), echo::Real(0.40), echo::Real(0.24), true,
-            echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
-        const echo::Real b_peak_900 = echo::surface::humid_vpd_wet_boost(
-            echo::Real(0.95), echo::Real(900.0), echo::Real(0.40), echo::Real(0.24), true,
-            echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
-        const echo::Real b_mid_rh = echo::surface::humid_vpd_wet_boost(
-            echo::Real(0.85), echo::Real(300.0), echo::Real(0.40), echo::Real(0.24), true,
-            echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
-        const echo::Real b_night = echo::surface::humid_vpd_wet_boost(
-            echo::Real(0.95), echo::Real(0.0), echo::Real(0.40), echo::Real(0.30), true,
-            echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
-        const echo::Real b_desert = echo::surface::humid_vpd_wet_boost(
-            echo::Real(0.95), echo::Real(400.0), echo::Real(0.12), echo::Real(0.30), true,
-            echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
-        const echo::Real b_wilt = echo::surface::humid_vpd_wet_boost(
-            echo::Real(0.95), echo::Real(400.0), echo::Real(0.40), echo::Real(0.12), true,
-            echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
-        const echo::Real b_dry_rh = echo::surface::humid_vpd_wet_boost(
-            echo::Real(0.78), echo::Real(400.0), echo::Real(0.40), echo::Real(0.30), true,
-            echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
-        const echo::Real b_full_sn = echo::surface::humid_vpd_wet_boost(
-            echo::Real(0.95), echo::Real(400.0), echo::Real(0.40), echo::Real(0.30), true,
-            echo::Real(1.0), sp.theta_wilt, sp.theta_fc);
+        // (i) Winter cropland/grassland (sa=0.20, qs0=0.26 -> w_soil=0.615, T_veg=286 K, SW=320 W/m^2):
+        //     canopy hydraulic release recovers sunlit conductance toward moist root-zone capacity,
+        //     while dry sub-wilting soil (qs0=0.11), arid desert (sa=0.12), and night (SW=0) stay strictly unboosted!
+        const echo::Real beta_can_moist = echo::surface::compute_canopy_beta_evap(
+            echo::Real(0.20), echo::Real(0.26), true, echo::Real(320.0), true,
+            echo::Real(286.0), sp.theta_wilt, sp.theta_fc, echo::Real(0.0));
+        const echo::Real beta_can_dry = echo::surface::compute_canopy_beta_evap(
+            echo::Real(0.20), echo::Real(0.12), true, echo::Real(320.0), true,
+            echo::Real(286.0), sp.theta_wilt, sp.theta_fc, echo::Real(0.0));
+        const echo::Real beta_can_night_moist = echo::surface::compute_canopy_beta_evap(
+            echo::Real(0.20), echo::Real(0.32), true, echo::Real(0.0), true,
+            echo::Real(280.0), sp.theta_wilt, sp.theta_fc, echo::Real(0.0));
+        const echo::Real beta_can_night_mod = echo::surface::compute_canopy_beta_evap(
+            echo::Real(0.20), echo::Real(0.22), true, echo::Real(0.0), true,
+            echo::Real(280.0), sp.theta_wilt, sp.theta_fc, echo::Real(0.0));
+        const echo::Real beta_can_des = echo::surface::compute_canopy_beta_evap(
+            echo::Real(0.12), echo::Real(0.32), true, echo::Real(500.0), true,
+            echo::Real(292.0), sp.theta_wilt, sp.theta_fc, echo::Real(0.0));
+        const echo::Real q_fac_32 = echo::Real(0.65) + echo::Real(1.6) * (echo::Real(0.32) - echo::Real(0.05));
+        const echo::Real beta_des_exp = echo::surface::compute_land_beta_evap(
+            echo::Real(0.12), echo::Real(0.32), true, echo::Real(500.0) * echo::Real(1.35), true,
+            echo::Real(0.0), echo::Real(-1.0), sp.theta_wilt, sp.theta_fc);
+        (void)q_fac_32;
+        // C^0 sunrise continuity across sw_dn_stom = 5.0 W/m^2
+        const echo::Real beta_sw_50 = echo::surface::compute_canopy_beta_evap(
+            echo::Real(0.20), echo::Real(0.28), true, echo::Real(5.0), true,
+            echo::Real(282.0), sp.theta_wilt, sp.theta_fc, echo::Real(0.0));
+        const echo::Real beta_sw_51 = echo::surface::compute_canopy_beta_evap(
+            echo::Real(0.20), echo::Real(0.28), true, echo::Real(5.1), true,
+            echo::Real(282.0), sp.theta_wilt, sp.theta_fc, echo::Real(0.0));
+        const double sunrise_jump = std::abs(static_cast<double>(beta_sw_51 - beta_sw_50));
 
-        const double no_fcool_diff = std::abs(static_cast<double>(b_peak_900 - b_peak_250));
-
-        // Column-level humid daytime boost + exact step/refresh parity
-        SurfaceV5Col c_hum;
-        c_hum.sa_v = echo::Real(0.40);
-        c_hum.gvf_v = echo::Real(0.45);
-        c_hum.forest_v = echo::Real(0.0);
-        c_hum.soil_type_v = 4;
-        c_hum.z0l_v = echo::Real(0.10);
-        c_hum.qsoil[0] = echo::Real(0.20);
-        c_hum.qsoil[1] = echo::Real(0.20);
-        c_hum.tskin_v = echo::Real(286.0);
-        c_hum.tveg_v = echo::Real(286.0);
-        for (int l = 0; l < 4; ++l) c_hum.tsoil[l] = echo::Real(284.0);
-        c_hum.th1_v = echo::Real(284.0);
+        // (ii) Sunlit winter CBL column (RH=60%, sa=0.22, qs0=0.26, gvf=0.35): strong LHFX & exact step/refresh parity,
+        //      and morning low-sun G_soil stays < 35% of R_net (PHYS-S3)
+        SurfaceV5Col c_sun;
+        c_sun.sa_v = echo::Real(0.22);
+        c_sun.gvf_v = echo::Real(0.35);
+        c_sun.forest_v = echo::Real(0.15);
+        c_sun.soil_type_v = 4;
+        c_sun.z0l_v = echo::Real(0.12);
+        c_sun.qsoil[0] = echo::Real(0.26);
+        c_sun.qsoil[1] = echo::Real(0.26);
+        c_sun.tskin_v = echo::Real(284.0);
+        c_sun.tveg_v = echo::Real(284.0);
+        for (int l = 0; l < 4; ++l) c_sun.tsoil[l] = echo::Real(283.5);
+        c_sun.th1_v = echo::Real(284.0);
         const echo::Real qs_284 = echo::microphysics::qsat_from_es(
             echo::microphysics::esat_liquid(echo::Real(284.0)), echo::Real(100000.0));
-        c_hum.qv1_v = echo::Real(0.90) * qs_284;  // RH = 90%
-        c_hum.u1_v = echo::Real(4.5);
-        c_hum.swd_v = echo::Real(320.0);
-        c_hum.swn_v = echo::Real(260.0);
-        c_hum.lwd_v = echo::Real(320.0);
-        for (int s = 0; s < 30; ++s) echo::surface::step_surface_column(c_hum, 60.0);
-        const double hum_t2_s = static_cast<double>(c_hum.t2_v);
-        const double hum_q2_s = static_cast<double>(c_hum.q2_v) * 1000.0;
-        const double hum_u10_s = static_cast<double>(c_hum.u10_v);
-        echo::surface::refresh_u10m_v10m_column(c_hum);
-        const double hum_dt2 = std::abs(static_cast<double>(c_hum.t2_v) - hum_t2_s);
-        const double hum_dq2 = std::abs(static_cast<double>(c_hum.q2_v) * 1000.0 - hum_q2_s);
-        const double hum_du10 = std::abs(static_cast<double>(c_hum.u10_v) - hum_u10_s);
-
-        // Compare humid column LHFX vs single-step MOST without vpd boost at the same converged state
-        const echo::Real beta_gnd_nob = echo::surface::compute_land_beta_evap(
-            c_hum.sa_v, c_hum.qsoil[0], true, c_hum.swd_v, false, echo::Real(0.0),
-            echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
-        const echo::Real beta_veg_nob = echo::surface::compute_canopy_beta_evap(
-            c_hum.sa_v, c_hum.qsoil[0], true, c_hum.swd_v, true,
-            c_hum.tveg_v, sp.theta_wilt, sp.theta_fc, echo::Real(0.0));
-        const echo::Real beta_gnd_b = beta_gnd_nob +
-            echo::surface::humid_vpd_wet_boost(echo::Real(0.90), c_hum.swd_v, c_hum.sa_v, c_hum.qsoil[0],
-                                               true, echo::Real(0.0), sp.theta_wilt, sp.theta_fc) *
-                (echo::Real(1.0) - beta_gnd_nob);
-        const echo::Real beta_veg_b = beta_veg_nob +
-            echo::surface::humid_vpd_wet_boost(echo::Real(0.90), c_hum.swd_v, c_hum.sa_v, c_hum.qsoil[0],
-                                               true, echo::Real(0.0), sp.theta_wilt, sp.theta_fc) *
-                (echo::Real(1.0) - beta_veg_nob);
+        c_sun.qv1_v = echo::Real(0.60) * qs_284;  // Sunny afternoon RH = 60% (< 78%!)
+        c_sun.u1_v = echo::Real(4.5);
+        c_sun.swd_v = echo::Real(320.0);
+        c_sun.swn_v = echo::Real(262.0);
+        c_sun.lwd_v = echo::Real(305.0);
+        for (int s = 0; s < 60; ++s) echo::surface::step_surface_column(c_sun, 60.0);
+        const double sun_rn = static_cast<double>(c_sun.swn_v + c_sun.lwn_v);
+        const double sun_g  = sun_rn - static_cast<double>(c_sun.hfx_v + c_sun.lhfx_v);
+        const double sun_g_frac = sun_g / std::max(1.0, sun_rn);
+        const double sun_t2_s = static_cast<double>(c_sun.t2_v);
+        const double sun_q2_s = static_cast<double>(c_sun.q2_v) * 1000.0;
+        const double sun_u10_s = static_cast<double>(c_sun.u10_v);
+        echo::surface::refresh_u10m_v10m_column(c_sun);
+        const double sun_dt2 = std::abs(static_cast<double>(c_sun.t2_v) - sun_t2_s);
+        const double sun_dq2 = std::abs(static_cast<double>(c_sun.q2_v) * 1000.0 - sun_q2_s);
+        const double sun_du10 = std::abs(static_cast<double>(c_sun.u10_v) - sun_u10_s);
 
         // Sentinel 0-ULP even under humid daytime air (RH=92%, swd=400)
         struct LegacyWithBucket2 : LegacyMinimalCol {
@@ -2306,25 +2333,23 @@ void test_v534_bowen_partial_snow_urban() {
                                      std::abs(static_cast<double>(c_leg_h.t2_v   - c_sent_h.t2_v)) +
                                      std::abs(static_cast<double>(c_leg_h.q2_v   - c_sent_h.q2_v));
 
-        std::cout << std::fixed << std::setprecision(4)
-                  << "  [K2] P0-S-BOW1: peak(250/900)=" << b_peak_250 << "/" << b_peak_900
-                  << " (no_fcool_diff=" << std::scientific << std::setprecision(1) << no_fcool_diff
-                  << "), mid_rh85=" << std::fixed << std::setprecision(4) << b_mid_rh
-                  << " | 0-ULP guards(night/des/wilt/rh78/snow)=(" << b_night << "/" << b_desert << "/"
-                  << b_wilt << "/" << b_dry_rh << "/" << b_full_sn << "), sent_hum_diff="
-                  << std::scientific << sent_hum_diff
-                  << " | humid crop beta_gnd " << std::fixed << std::setprecision(3) << beta_gnd_nob << "->" << beta_gnd_b
-                  << ", beta_veg " << beta_veg_nob << "->" << beta_veg_b
-                  << ", LE=" << std::setprecision(1) << c_hum.lhfx_v << " W/m^2, parity=("
-                  << std::setprecision(4) << hum_dt2 << "/" << hum_dq2 << "/" << hum_du10 << ")\n";
-        check(std::abs(static_cast<double>(b_peak_250) - 0.25) < 1.0e-6 && no_fcool_diff == 0.0 &&
-                  std::abs(static_cast<double>(b_mid_rh) - 0.125) < 1.0e-5 &&
-                  b_night == echo::Real(0.0) && b_desert == echo::Real(0.0) &&
-                  b_wilt == echo::Real(0.0) && b_dry_rh == echo::Real(0.0) &&
-                  b_full_sn == echo::Real(0.0) && sent_hum_diff == 0.0 &&
-                  beta_gnd_b > beta_gnd_nob + 0.10f && beta_veg_b > beta_veg_nob + 0.10f &&
-                  c_hum.lhfx_v > 55.0f && hum_dt2 < 0.05 && hum_dq2 < 0.05 && hum_du10 < 0.02,
-              "v5.3.4 (K2): P0-S-BOW1 (0.25, no f_cool) boosts humid daytime beta/LE with exact 0-ULP guards & refresh parity");
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [K2] PHYS-S2/S3: beta_can(moist/dry/des)=(" << beta_can_moist << "/" << beta_can_dry
+                  << "/" << beta_can_des << "), night_diff=" << std::scientific << std::setprecision(1)
+                  << std::abs(static_cast<double>(beta_can_night_moist - beta_can_night_mod))
+                  << ", des_diff=" << std::abs(static_cast<double>(beta_can_des - beta_des_exp))
+                  << ", sw5_jump=" << sunrise_jump << ", sent_diff=" << sent_hum_diff
+                  << std::fixed << std::setprecision(1)
+                  << " | sunny RH60% LE=" << c_sun.lhfx_v << " W/m^2, H=" << c_sun.hfx_v
+                  << ", G/Rn=" << std::setprecision(3) << sun_g_frac
+                  << ", parity=(" << std::setprecision(4) << sun_dt2 << "/" << sun_dq2 << "/" << sun_du10 << ")\n";
+        check(beta_can_moist > 0.36f && beta_can_moist > beta_can_dry + 0.30f &&
+                  beta_can_night_moist == beta_can_night_mod &&
+                  std::abs(static_cast<double>(beta_can_des - beta_des_exp)) < 1.0e-6 &&
+                  sunrise_jump < 1.0e-2 && sent_hum_diff == 0.0 &&
+                  c_sun.lhfx_v > 75.0f && sun_g_frac > 0.08 && sun_g_frac < 0.30 &&
+                  sun_dt2 < 0.05 && sun_dq2 < 0.05 && sun_du10 < 0.02,
+              "v5.3.5 (K2): PHYS-S2/S3 sunlit canopy hydraulic release & HTESSEL r_skin_day boost sunny LE & curb G_soil with 0-ULP guards");
     }
 
     // K3. P0-S-URB: Daytime urban surface-crust resistance (0.0015 + 0.020 * s_day)
