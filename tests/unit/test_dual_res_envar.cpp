@@ -1766,7 +1766,12 @@ void test_v534_da_and_io_fixes() {
                    "adj=" + fmt_sci(adj_err) + ", dq_cold=" + fmt_fix(dq_cold_1 * 1e3, 3) +
                    " g/kg, dq_warm=" + fmt_fix(dq_warm_1 * 1e3, 3) + " g/kg");
 
-        // (ii) DA-R6: Stretched-grid PBL taper prevents opposite-sign aloft Qv3D from flipping surface Q2m
+        // (ii) G-DA3 & DA-R6: Default taper_syn_pbl is false (protecting 700-850 hPa EML cap stability),
+        //      while optional taper_syn_pbl=true still preserves exact 1:1 surface Q2m/T2m apply_H match
+        check_cond(!echo::io::Balanced3DVarConfig{}.taper_syn_pbl,
+                   "v5.3.6 G-DA3: taper_syn_pbl defaults to false to preserve lower-tropospheric EML cap stability",
+                   "default taper_syn_pbl=false");
+
         echo::da::Observation ob_aloft{};
         ob_aloft.x_m = ob_warm.x_m;
         ob_aloft.y_m = ob_warm.y_m;
@@ -1776,20 +1781,22 @@ void test_v534_da_and_io_fixes() {
         ob_aloft.land_mask = echo::Real(1.0);
         ob_aloft.type = static_cast<int>(echo::da::ObsType::Qv3D);
 
+        echo::io::Balanced3DVarConfig vcfg_taper = vcfg;
+        vcfg_taper.taper_syn_pbl = true;
         echo::State s_pbl = make_grad_state();
         echo::io::Balanced3DVarStats st_pbl{};
-        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {ob_cold, ob_warm, ob_aloft}, s_pbl, nullptr, vcfg, &st_pbl);
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {ob_cold, ob_warm, ob_aloft}, s_pbl, nullptr, vcfg_taper, &st_pbl);
         auto h_qpbl = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_pbl.sfc.q2m);
         const double dq_sfc_with_aloft = static_cast<double>(h_qpbl(0, gcfg.ng + 4, gcfg.ng + 19)) - 0.0100;
         check_cond(std::abs(dq_sfc_with_aloft - dq_warm_1) < 1.0e-7,
-                   "DA-R6: PBL synoptic scalar taper preserves exact 1:1 surface Q2m/T2m apply_H match against aloft drying",
+                   "DA-R6 (opt-in): PBL synoptic scalar taper preserves exact 1:1 surface Q2m/T2m apply_H match against aloft drying",
                    "dq_sfc=" + fmt_fix(dq_sfc_with_aloft * 1e3, 3) + " vs " + fmt_fix(dq_warm_1 * 1e3, 3) + " g/kg");
 
-        // (iii) GSD Cloud Analysis: Gaspari-Cohn radial taper eliminates hard-cutoff 45-88 km cookie-cutter disks
-        //       while preserving exact particle mean mass (qc/nc, qi/ni) and rime density (qir/bir)
+        // (iii) v5.3.6 G-DA4 GSD Cloud Analysis: widened C^2 Gaspari-Cohn radial taper (c = 45 km, 2c = 90 km compact support)
+        //       eliminates hard-cutoff cookie-cutter disks while preserving particle mean mass (qc/nc) and rime density (qir/bir)
         echo::GridConfig clcfg;
-        clcfg.nx = 16; clcfg.ny = 3; clcfg.nz = 10; clcfg.ng = 3; clcfg.n_ens = 1;
-        clcfg.dx = 5000.0; clcfg.dy = 5000.0; clcfg.z_top = 10000.0; // 80 km span at 5 km spacing
+        clcfg.nx = 24; clcfg.ny = 3; clcfg.nz = 10; clcfg.ng = 3; clcfg.n_ens = 1;
+        clcfg.dx = 5000.0; clcfg.dy = 5000.0; clcfg.z_top = 10000.0; // 120 km span at 5 km spacing
         echo::Grid clg(clcfg);
         echo::ReferenceState clr(clg);
         clr.init_constant_N(clg, 280.0, 0.01);
@@ -1818,26 +1825,257 @@ void test_v534_da_and_io_fixes() {
         auto h_bir_t = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cls.bir);
         const int gjc = clcfg.ng + 1;
         const double qc_0km  = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 0)));  // r = 0 km
-        const double qc_20km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 4)));  // r = 20 km
-        const double qc_35km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 7)));  // r = 35 km
-        const double qc_50km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 10))); // r = 50 km (>= 45 km)
-        const double nc_20km = static_cast<double>(static_cast<float>(h_nc_t(0, 0, gjc, clcfg.ng + 4)));
-        const double rr_20km = static_cast<double>(static_cast<float>(h_qir_t(0, 0, gjc, clcfg.ng + 4))) /
-                               std::max(1.0e-15, static_cast<double>(static_cast<float>(h_bir_t(0, 0, gjc, clcfg.ng + 4))));
+        const double qc_25km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 5)));  // r = 25 km
+        const double qc_50km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 10))); // r = 50 km (< 90 km)
+        const double qc_75km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 15))); // r = 75 km (< 90 km)
+        const double qc_95km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 19))); // r = 95 km (>= 90 km)
+        const double nc_25km = static_cast<double>(static_cast<float>(h_nc_t(0, 0, gjc, clcfg.ng + 5)));
+        const double rr_25km = static_cast<double>(static_cast<float>(h_qir_t(0, 0, gjc, clcfg.ng + 5))) /
+                               std::max(1.0e-15, static_cast<double>(static_cast<float>(h_bir_t(0, 0, gjc, clcfg.ng + 5))));
         const double q0_orig = static_cast<double>(static_cast<float>(echo::StorageReal(4.0e-4f)));
-        const double ratio_q = qc_20km / q0_orig;
-        const double ratio_n = nc_20km / static_cast<double>(static_cast<float>(echo::StorageReal(1.0e8f)));
+        const double ratio_q = qc_25km / q0_orig;
+        const double ratio_n = nc_25km / static_cast<double>(static_cast<float>(echo::StorageReal(1.0e8f)));
 
         check_cond(qc_0km == 0.0 &&
-                   qc_20km > 0.10 * q0_orig && qc_20km < 0.85 * q0_orig &&
-                   qc_35km > qc_20km && qc_35km < q0_orig &&
-                   std::abs(qc_50km - q0_orig) < 1.0e-7 &&
+                   qc_25km > 0.05 * q0_orig && qc_25km < 0.75 * q0_orig &&
+                   qc_50km > qc_25km && qc_50km < qc_75km &&
+                   qc_75km < q0_orig &&
+                   std::abs(qc_95km - q0_orig) < 1.0e-7 &&
                    std::abs(ratio_q - ratio_n) < 0.02 &&
-                   std::abs(rr_20km - 500.0) < 10.0,
-                   "GSD Cloud Analysis: Smooth Gaspari-Cohn radial taper & moment/rime-invariant attenuation",
-                   "qc(0/20/35/50km)=" + fmt_fix(qc_0km * 1e3, 3) + "/" + fmt_fix(qc_20km * 1e3, 3) + "/" +
-                   fmt_fix(qc_35km * 1e3, 3) + "/" + fmt_fix(qc_50km * 1e3, 3) + " g/kg");
+                   std::abs(rr_25km - 500.0) < 10.0,
+                   "v5.3.6 G-DA4 GSD Cloud Analysis: Smooth 45/90 km Gaspari-Cohn taper & moment/rime-invariant attenuation",
+                   "qc(0/25/50/75/95km)=" + fmt_fix(qc_0km * 1e3, 3) + "/" + fmt_fix(qc_25km * 1e3, 3) + "/" +
+                   fmt_fix(qc_50km * 1e3, 3) + "/" + fmt_fix(qc_75km * 1e3, 3) + "/" + fmt_fix(qc_95km * 1e3, 3) + " g/kg");
     }
+}
+
+void test_v536_fgat_ua_and_wind_gain_balance() {
+    std::cout << "\n[9] Testing v5.3.6 G-DA1 3D UA Cluster R-Inflation, Cycled FGAT Regularization & Surface Wind Gain...\n";
+
+    echo::GridConfig gcfg;
+    gcfg.nx = 16; gcfg.ny = 16; gcfg.nz = 16; gcfg.ng = 3; gcfg.n_ens = 1;
+    gcfg.dx = 8000.0; gcfg.dy = 8000.0; gcfg.z_top = 12000.0;
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 290.0, 0.01);
+
+    auto make_base_state = [&]() {
+        echo::State s(gcfg);
+        s.init_moisture_from_ref(ref);
+        s.sfc.init_defaults(290.0f, 290.0f);
+        Kokkos::deep_copy(s.sfc.land_mask, echo::Real(1.0));
+        Kokkos::deep_copy(s.sfc.t2m, echo::Real(290.0));
+        Kokkos::deep_copy(s.sfc.u10m, echo::Real(0.0));
+        Kokkos::deep_copy(s.sfc.v10m, echo::Real(0.0));
+        return s;
+    };
+
+    // 9a. Dense 3D UA ACARS/VAD vertical-horizontal stack cluster R-inflation prevents 10x single-corridor pull
+    std::vector<echo::da::Observation> ua_cluster;
+    for (int m = 0; m < 10; ++m) {
+        echo::da::Observation ob{};
+        ob.x_m = static_cast<echo::Real>((7.5 + 0.15 * (m % 3)) * gcfg.dx);
+        ob.y_m = static_cast<echo::Real>((7.5 + 0.15 * (m / 3)) * gcfg.dy);
+        ob.z_m = static_cast<echo::Real>(2800.0 + 45.0 * m); // 10 reports within 405 m (< 750 m) and < 18 km (< 45 km)
+        ob.value = echo::Real(5.0);
+        ob.error_std = echo::Real(1.8);
+        ob.land_mask = echo::Real(1.0);
+        ob.type = static_cast<int>(echo::da::ObsType::U3D);
+        ua_cluster.push_back(ob);
+    }
+
+    echo::io::Balanced3DVarConfig cfg_v536{};
+    cfg_v536.var_outer_loops = 1;
+    cfg_v536.varqc_huber = false;
+    cfg_v536.enable_amv_meso_qc = false;
+
+    echo::io::Balanced3DVarConfig cfg_no_ua_inf = cfg_v536;
+    cfg_no_ua_inf.ua_r_inflate_max = 1.0;
+
+    echo::State s_ua_reg = make_base_state();
+    echo::State s_ua_raw = make_base_state();
+    echo::io::Balanced3DVarStats st_reg{}, st_raw{};
+    (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, ua_cluster, s_ua_reg, nullptr, cfg_v536, &st_reg);
+    (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, ua_cluster, s_ua_raw, nullptr, cfg_no_ua_inf, &st_raw);
+
+    auto h_u_reg = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_ua_reg.u);
+    auto h_u_raw = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_ua_raw.u);
+    const int k_mid = 4, gj = gcfg.ng + 8, gi = gcfg.ng + 8;
+    const double du_reg = static_cast<double>(h_u_reg(0, k_mid, gj, gi));
+    const double du_raw = static_cast<double>(h_u_raw(0, k_mid, gj, gi));
+
+    check_cond(st_reg.n_ua_used == 10 && st_reg.cost_monotone &&
+               du_reg > 1.0 && du_reg < 0.85 * du_raw,
+               "v5.3.6 G-DA1: O(N) 3D UA cluster R-inflation regularizes dense ACARS/VAD corridor stacks",
+               "du_reg=" + fmt_fix(du_reg, 3) + " vs du_uninflated=" + fmt_fix(du_raw, 3) + " m/s");
+
+    // 9b. Cycled FGAT leg regularization (fgat_syn_b_scale=0.52, ua_fgat_r_inflate=2.0, sfc_wind_fgat_r_inflate=1.25):
+    //     Competing aloft U3D (-4 m/s at 900 m) no longer overrides post-superob surface U10m (+3 m/s) on FGAT legs!
+    std::vector<echo::da::Observation> fg_obs;
+    for (int m = 0; m < 4; ++m) {
+        echo::da::Observation o_ua{};
+        o_ua.x_m = static_cast<echo::Real>((7.5 + 0.1 * m) * gcfg.dx);
+        o_ua.y_m = static_cast<echo::Real>(7.5 * gcfg.dy);
+        o_ua.z_m = static_cast<echo::Real>(900.0 + 40.0 * m);
+        o_ua.value = echo::Real(-4.0);
+        o_ua.error_std = echo::Real(1.8);
+        o_ua.land_mask = echo::Real(1.0);
+        o_ua.time_s = echo::Real(0.0);
+        o_ua.type = static_cast<int>(echo::da::ObsType::U3D);
+        fg_obs.push_back(o_ua);
+    }
+    echo::da::Observation o_u10{};
+    o_u10.x_m = static_cast<echo::Real>(7.5 * gcfg.dx);
+    o_u10.y_m = static_cast<echo::Real>(7.5 * gcfg.dy);
+    o_u10.z_m = echo::Real(10.0);
+    o_u10.value = echo::Real(3.0);
+    o_u10.error_std = echo::Real(1.5);
+    o_u10.land_mask = echo::Real(1.0);
+    o_u10.time_s = echo::Real(0.0);
+    o_u10.type = static_cast<int>(echo::da::ObsType::U10m);
+    fg_obs.push_back(o_u10);
+
+    echo::State s_fgat = make_base_state();
+    echo::da::EnsembleObsTrajectory fgat_traj(fg_obs, 1);
+    (void)echo::da::record_obs_slot(grid, ref, s_fgat, 0.0, 1.0, fgat_traj);
+
+    echo::io::Balanced3DVarConfig cfg_fgat{};
+    cfg_fgat.enable_amv_meso_qc = false;
+    echo::io::Balanced3DVarStats st_fgat{};
+    (void)echo::io::apply_balanced_3dvar_deterministic(
+        grid, ref, fg_obs, s_fgat, nullptr, cfg_fgat, &st_fgat, nullptr, nullptr, nullptr, &fgat_traj);
+
+    auto h_u10_fg = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_fgat.sfc.u10m);
+    const double du10_fg = static_cast<double>(h_u10_fg(0, gcfg.ng + 7, gcfg.ng + 7));
+    const double adj_v536 = echo::io::verify_balanced_3dvar_adjoint(grid, ref, s_fgat, cfg_fgat);
+
+    check_cond(st_fgat.used_4d_traj && st_fgat.cost_monotone &&
+               st_fgat.cost_final < st_fgat.cost_initial &&
+               du10_fg > 0.70 && adj_v536 < 1.0e-13,
+               "v5.3.6 G-DA1: Cycled FGAT regularization preserves positive U10m obs pull against competing 3D UA (<1e-13 adjoint)",
+               "du10_fgat=" + fmt_fix(du10_fg, 3) + " m/s, rel_res=" + fmt_sci(st_fgat.cg_rel_res) +
+               ", adj=" + fmt_sci(adj_v536));
+}
+
+void test_v536_peninsula_marginal_norm_and_q2m_buddy_qc() {
+    std::cout << "\n[10] Testing v5.3.6 Per-Cell 1D Marginal Normalization (Wishbone Lake Peninsula) & Broken-Hygrometer Q2m Buddy QC...\n";
+
+    echo::GridConfig gcfg;
+    gcfg.nx = 24; gcfg.ny = 24; gcfg.nz = 8; gcfg.ng = 3; gcfg.n_ens = 1;
+    gcfg.dx = 2000.0; gcfg.dy = 2000.0; gcfg.z_top = 8000.0;
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 295.0, 0.01);
+
+    auto make_texoma_state = [&]() {
+        echo::State s(gcfg);
+        s.init_moisture_from_ref(ref);
+        s.sfc.init_defaults(295.0f, 295.0f);
+        auto h_lm = Kokkos::create_mirror_view(s.sfc.land_mask);
+        for (int j = 0; j < gcfg.ny_tot(); ++j) {
+            for (int i = 0; i < gcfg.nx_tot(); ++i) {
+                h_lm(j, i) = echo::Real(1.0);
+            }
+        }
+        // Carve a Lake Texoma-style wishbone lake pinching a 1-cell-wide land peninsula at i = 16 (j = 9..15)
+        // between flanking water arms at i = 15 and i = 17, plus a northern lake bar at j = 16 (i = 15..17),
+        // while (j = 12, i = 4) is open-interior land far from any coastline.
+        for (int j = 9; j <= 15; ++j) {
+            h_lm(gcfg.ng + j, gcfg.ng + 15) = echo::Real(0.0);
+            h_lm(gcfg.ng + j, gcfg.ng + 17) = echo::Real(0.0);
+        }
+        for (int i = 15; i <= 17; ++i) {
+            h_lm(gcfg.ng + 16, gcfg.ng + i) = echo::Real(0.0);
+        }
+        Kokkos::deep_copy(s.sfc.land_mask, h_lm);
+        Kokkos::deep_copy(s.sfc.t2m, echo::Real(296.0));
+        Kokkos::deep_copy(s.sfc.q2m, echo::Real(0.0100)); // 10.0 g/kg warm moist background
+        return s;
+    };
+
+    echo::io::Balanced3DVarConfig vcfg{};
+    vcfg.var_outer_loops    = 1;
+    vcfg.varqc_huber        = true;
+    vcfg.enable_amv_meso_qc = false;
+    vcfg.var_coast_block    = true;
+    vcfg.sfc_horiz_loc_m    = 12000.0; // 6-cell correlation scale on 24x24 grid so 1-cell peninsula is 6x narrower than L_h
+
+    // 10a. Exact discrete self-adjointness on irregular wishbone-lake peninsula geometry
+    echo::State s_adj = make_texoma_state();
+    const double adj_pen = echo::io::verify_balanced_3dvar_adjoint(grid, ref, s_adj, vcfg);
+    check_cond(adj_pen < 1.0e-13,
+               "v5.3.6 Peninsula 1D marginal normalization preserves exact discrete self-adjointness (<1e-13)",
+               "adj=" + fmt_sci(adj_pen));
+
+    // 10b. Identical -2.0 g/kg Q2m innovation on 1-cell peninsula (12, 16) vs open-interior land (12, 4):
+    //      Prior variance on the 1-cell peninsula matches open interior (eliminating Neumann boundary spike
+    //      and 1-pixel vertical N-S ray!) with exact 0.000000 leakage into flanking lake arms (12, 15) & (12, 17).
+    echo::da::Observation ob_pen{};
+    ob_pen.x_m       = static_cast<echo::Real>(16.5 * gcfg.dx);
+    ob_pen.y_m       = static_cast<echo::Real>(12.5 * gcfg.dy);
+    ob_pen.z_m       = echo::Real(2.0);
+    ob_pen.value     = echo::Real(0.0080); // -2.0 g/kg
+    ob_pen.error_std = echo::Real(0.0008);
+    ob_pen.land_mask = echo::Real(1.0);
+    ob_pen.type      = static_cast<int>(echo::da::ObsType::Q2m);
+
+    echo::da::Observation ob_open = ob_pen;
+    ob_open.x_m = static_cast<echo::Real>(4.5 * gcfg.dx);
+
+    echo::State s_pen  = make_texoma_state();
+    echo::State s_open = make_texoma_state();
+    echo::io::Balanced3DVarStats st_pen{}, st_open{};
+    (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {ob_pen},  s_pen,  nullptr, vcfg, &st_pen);
+    (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {ob_open}, s_open, nullptr, vcfg, &st_open);
+
+    auto h_qp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_pen.sfc.q2m);
+    auto h_qo = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_open.sfc.q2m);
+    const double q_bg0        = static_cast<double>(echo::Real(0.0100));
+    const double dq_pen       = static_cast<double>(h_qp(0, gcfg.ng + 12, gcfg.ng + 16)) - q_bg0;
+    const double dq_open      = static_cast<double>(h_qo(0, gcfg.ng + 12, gcfg.ng + 4))  - q_bg0;
+    const double dq_water_w   = static_cast<double>(h_qp(0, gcfg.ng + 12, gcfg.ng + 15)) - q_bg0;
+    const double dq_water_e   = static_cast<double>(h_qp(0, gcfg.ng + 12, gcfg.ng + 17)) - q_bg0;
+    const double dq_ray_south = std::abs(static_cast<double>(h_qp(0, gcfg.ng + 3, gcfg.ng + 16)) - q_bg0);
+    const double dq_iso_south = std::abs(static_cast<double>(h_qo(0, gcfg.ng + 3, gcfg.ng + 4))  - q_bg0);
+    const double gain_ratio   = std::abs(dq_pen) / std::max(1.0e-12, std::abs(dq_open));
+
+    check_cond(gain_ratio > 0.90 && gain_ratio < 1.08 &&
+               std::abs(dq_water_w) == 0.0 && std::abs(dq_water_e) == 0.0 &&
+               dq_ray_south <= 1.08 * dq_iso_south,
+               "v5.3.6 Wishbone-lake 1-cell peninsula: Unit marginal variance (no 38x spike / no 1-px vertical ray) & 0.0 water leak",
+               "dq_pen=" + fmt_fix(dq_pen * 1e3, 3) + " vs dq_open=" + fmt_fix(dq_open * 1e3, 3) +
+               " g/kg (ratio=" + fmt_fix(gain_ratio, 3) + "), south_tail=" + fmt_fix(dq_ray_south * 1e3, 3) +
+               " vs " + fmt_fix(dq_iso_south * 1e3, 3) + " g/kg");
+
+    // 10c. Broken dry hygrometer (-3.8 g/kg, z < 2.5 under sig_b = 1.85 g/kg!) surrounded by 4 agreeing
+    //      Mesonet stations (+0.1 g/kg within 20 km) is cleanly rejected by Q2m spatial buddy QC.
+    std::vector<echo::da::Observation> q_net;
+    echo::da::Observation ob_bad = ob_open;
+    ob_bad.x_m   = static_cast<echo::Real>(8.5 * gcfg.dx);
+    ob_bad.y_m   = static_cast<echo::Real>(8.5 * gcfg.dy);
+    ob_bad.value = echo::Real(0.0062); // -3.8 g/kg stuck dry hygrometer
+    q_net.push_back(ob_bad);
+
+    const double off_ij[4][2] = {{-3.0, 0.0}, {3.0, 0.0}, {0.0, -3.0}, {0.0, 3.0}}; // 6 km radius (< 60 km)
+    for (int m = 0; m < 4; ++m) {
+        echo::da::Observation ob_good = ob_bad;
+        ob_good.x_m   = static_cast<echo::Real>((8.5 + off_ij[m][0]) * gcfg.dx);
+        ob_good.y_m   = static_cast<echo::Real>((8.5 + off_ij[m][1]) * gcfg.dy);
+        ob_good.value = static_cast<echo::Real>(0.0101 + 0.00005 * (m - 1.5)); // ~+0.1 g/kg consistent neighbors
+        q_net.push_back(ob_good);
+    }
+
+    echo::State s_qbud = make_texoma_state();
+    echo::io::Balanced3DVarStats st_qbud{};
+    (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, q_net, s_qbud, nullptr, vcfg, &st_qbud);
+    auto h_qb = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_qbud.sfc.q2m);
+    const double dq_at_bad = static_cast<double>(h_qb(0, gcfg.ng + 8, gcfg.ng + 8)) - 0.0100;
+
+    check_cond(st_qbud.n_sfc_used == 4 && st_qbud.n_obs_rejected >= 1 && dq_at_bad > -1.0e-4,
+               "v5.3.6 Broken dry hygrometer (-3.8 g/kg) rejected by 60 km Q2m buddy QC despite z_bg < 2.5",
+               "n_sfc_used=" + std::to_string(st_qbud.n_sfc_used) +
+               ", rejected=" + std::to_string(st_qbud.n_obs_rejected) +
+               ", dq_center=" + fmt_fix(dq_at_bad * 1e3, 3) + " g/kg");
 }
 
 }  // namespace
@@ -1855,6 +2093,8 @@ int main(int argc, char* argv[]) {
         test_displaced_cold_front_assimilation();
         test_adapters_and_geps_io();
         test_v534_da_and_io_fixes();
+        test_v536_fgat_ua_and_wind_gain_balance();
+        test_v536_peninsula_marginal_norm_and_q2m_buddy_qc();
     }
     Kokkos::finalize();
 

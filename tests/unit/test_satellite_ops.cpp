@@ -1,6 +1,7 @@
 #include "core/types.hpp"
 #include "io/abi_radiance_op.hpp"
 #include "io/real_case_io.hpp"
+#include "io/cloud_soil_da.hpp"
 #include "io/satellite_ops.hpp"
 
 #include <Kokkos_Core.hpp>
@@ -1234,6 +1235,355 @@ void test_bt_ir103_netcdf_and_land_guard() {
     }
 }
 
+void test_v536_varbc_qc_and_max_random_ir103() {
+    std::cout << "\n[5] v5.3.6 Two-Sided ABI Cloud QC, Symmetric VarBC Guard & 2-Stream Max-Random Overlap Band 13\n";
+
+    echo::GridConfig acfg;
+    acfg.nx = 8; acfg.ny = 8; acfg.nz = 16; acfg.ng = 3; acfg.n_ens = 1;
+    acfg.dx = 10000.0; acfg.dy = 10000.0; acfg.z_top = 14000.0;
+    echo::Grid agrid(acfg);
+    echo::ReferenceState aref(agrid);
+    aref.init_constant_N(agrid, 285.0, 0.01);
+
+    auto make_state = [&](echo::Real fl_val) {
+        echo::State st(acfg);
+        st.init_moisture_from_ref(aref);
+        st.sfc.init_defaults(285.0f, 285.0f);
+        Kokkos::deep_copy(st.sfc.land_mask, fl_val);
+        Kokkos::deep_copy(st.sfc.emiss_land, echo::Real(0.985));
+        Kokkos::deep_copy(st.sfc.t_skin, echo::Real(285.0));
+        Kokkos::deep_copy(st.sfc.t2m, echo::Real(285.0));
+        return st;
+    };
+
+    // (a) Spurious opaque model-anvil over clear GOES sky (c_bg > 7 K, c_obs < 2 K, d_bc > +7 K)
+    //     is rejected cleanly so unobservable model qi cannot corrupt Online VarBC positive!
+    {
+        echo::State st_clr = make_state(echo::Real(1.0));
+        echo::View2D<echo::Real> bt_clr_2d("v536.bt_clr", acfg.ny_tot(), acfg.nx_tot());
+        echo::io::compute_bt_ir103_mean_2d(agrid, aref, st_clr, bt_clr_2d);
+        auto h_bt_clr = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bt_clr_2d);
+        const double clear_bt_val = static_cast<double>(h_bt_clr(acfg.ng + 4, acfg.ng + 4));
+
+        echo::State st_anvil = make_state(echo::Real(1.0));
+        {
+            auto h_zs = agrid.host_z_s();
+            auto h_qi = Kokkos::create_mirror_view(st_anvil.qi);
+            for (int k = 0; k < acfg.nz; ++k)
+                for (int j = 0; j < acfg.ny; ++j)
+                    for (int i = 0; i < acfg.nx; ++i)
+                        if (static_cast<double>(h_zs(k, acfg.ng + j, acfg.ng + i)) >= 8500.0 &&
+                            static_cast<double>(h_zs(k, acfg.ng + j, acfg.ng + i)) <= 10500.0)
+                            h_qi(0, k, acfg.ng + j, acfg.ng + i) = echo::StorageReal(5.0e-4f);
+            Kokkos::deep_copy(st_anvil.qi, h_qi);
+        }
+
+        echo::da::Observation o_clear_obs{};
+        o_clear_obs.x_m = static_cast<echo::Real>(4.5 * acfg.dx);
+        o_clear_obs.y_m = static_cast<echo::Real>(4.5 * acfg.dy);
+        o_clear_obs.value = static_cast<echo::Real>(clear_bt_val); // Clear GOES sky over opaque model anvil!
+        o_clear_obs.error_std = echo::Real(1.5);
+        o_clear_obs.land_mask = echo::Real(1.0);
+        o_clear_obs.type = static_cast<int>(echo::da::ObsType::ABI_WV69);
+        o_clear_obs.aux_param = echo::Real(25.0);
+        o_clear_obs.source_class = static_cast<int>(echo::da::ObsSourceClass::GoesABI);
+
+        echo::io::Balanced3DVarConfig vcfg{};
+        vcfg.enable_varbc = true;
+        vcfg.enable_amv_meso_qc = false;
+        echo::io::VarBCState vbc_st{};
+        echo::io::Balanced3DVarStats vst{};
+        const int n_used = echo::io::apply_balanced_3dvar_deterministic(
+            agrid, aref, {o_clear_obs}, st_anvil, nullptr, vcfg, &vst, nullptr, nullptr, nullptr, nullptr, &vbc_st);
+
+        check_cond(n_used == 0 && vst.n_abi_used == 0 && vst.n_obs_rejected == 1 &&
+                   std::abs(vbc_st.beta[1][0]) < 1.0e-12,
+                   "v5.3.6 G-DA2: Two-sided ABI cloud-mismatch QC rejects spurious model-anvil over clear GOES sky (0 VarBC drift)",
+                   "n_used=" + std::to_string(n_used) + ", beta0_B09=" + fix_str(vbc_st.beta[1][0], 5) + " K");
+    }
+
+    // (b) Symmetric land ABI_IR103 window guard damps +4.5 K warm skin departure identically to -4.5 K cold departure,
+    //     and cycled FGAT VarBC prior std tightening (0.20x) suppresses hourly bias random walk >10x vs cold spin-up
+    {
+        echo::State st_lnd_w = make_state(echo::Real(1.0));
+        echo::State st_sea_w = make_state(echo::Real(0.0));
+        echo::da::Observation o_warm{};
+        o_warm.x_m = static_cast<echo::Real>(4.5 * acfg.dx);
+        o_warm.y_m = static_cast<echo::Real>(4.5 * acfg.dy);
+        o_warm.value = echo::Real(288.1); // +4.5 K warm skin departure over land
+        o_warm.error_std = echo::Real(1.0);
+        o_warm.land_mask = echo::Real(1.0);
+        o_warm.type = static_cast<int>(echo::da::ObsType::ABI_IR103);
+        o_warm.aux_param = echo::Real(30.0);
+        o_warm.source_class = static_cast<int>(echo::da::ObsSourceClass::GoesABI);
+
+        echo::io::Balanced3DVarConfig vcfg_n{};
+        vcfg_n.enable_varbc = false;
+        vcfg_n.var_outer_loops = 1;
+        vcfg_n.varqc_huber = false;
+        echo::io::Balanced3DVarStats vst_lw{}, vst_sw{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(agrid, aref, {o_warm}, st_lnd_w, nullptr, vcfg_n, &vst_lw);
+        echo::da::Observation o_warm_sea = o_warm;
+        o_warm_sea.land_mask = echo::Real(0.0);
+        (void)echo::io::apply_balanced_3dvar_deterministic(agrid, aref, {o_warm_sea}, st_sea_w, nullptr, vcfg_n, &vst_sw);
+
+        auto h_th_lw = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_lnd_w.theta_p);
+        auto h_th_sw = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_sea_w.theta_p);
+        auto h_pb    = aref.host_pi_bar();
+        const int gj = acfg.ng + 4, gi = acfg.ng + 4;
+        const double dT0_lw = static_cast<double>(h_th_lw(0, 0, gj, gi)) * static_cast<double>(h_pb(0, gj, gi));
+        const double dT0_sw = static_cast<double>(h_th_sw(0, 0, gj, gi)) * static_cast<double>(h_pb(0, gj, gi));
+
+        // Compare cold-start Leg 1 vs cycled FGAT Leg 2 VarBC step on a +2.5 K moist B09 departure
+        echo::ReferenceState aref_moist(agrid);
+        aref_moist.init_from_profile(
+            agrid,
+            [](double z) { return 288.0 + 0.004 * z; },
+            [](double z) { return 0.006 * std::exp(-z / 1800.0) + 1.0e-5; },
+            echo::phys::p0);
+        echo::State st_cold(acfg), st_cyc(acfg);
+        st_cold.init_moisture_from_ref(aref_moist);
+        st_cyc.init_moisture_from_ref(aref_moist);
+        st_cold.sfc.init_defaults(288.0f, 288.0f);
+        st_cyc.sfc.init_defaults(288.0f, 288.0f);
+        Kokkos::deep_copy(st_cold.sfc.land_mask, echo::Real(1.0));
+        Kokkos::deep_copy(st_cyc.sfc.land_mask,  echo::Real(1.0));
+        Kokkos::deep_copy(st_cold.sfc.emiss_land, echo::Real(0.985));
+        Kokkos::deep_copy(st_cyc.sfc.emiss_land,  echo::Real(0.985));
+
+        echo::da::Observation o_wv{};
+        o_wv.x_m = static_cast<echo::Real>(4.5 * acfg.dx);
+        o_wv.y_m = static_cast<echo::Real>(4.5 * acfg.dy);
+        o_wv.value = echo::Real(245.0);
+        o_wv.error_std = echo::Real(1.5);
+        o_wv.land_mask = echo::Real(1.0);
+        o_wv.time_s = echo::Real(0.0);
+        o_wv.type = static_cast<int>(echo::da::ObsType::ABI_WV69);
+        o_wv.aux_param = echo::Real(0.0);
+        o_wv.source_class = static_cast<int>(echo::da::ObsSourceClass::GoesABI);
+
+        echo::da::EnsembleObsTrajectory fgat_probe({o_wv}, 1);
+        (void)echo::da::record_obs_slot(agrid, aref_moist, st_cyc, 0.0, 1.0, fgat_probe);
+        {
+            auto h_yb = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, fgat_probe.yb_vals);
+            o_wv.value = static_cast<echo::Real>(static_cast<double>(h_yb(0, 0)) + 2.5); // Exact +2.5 K B09 departure!
+        }
+        echo::da::EnsembleObsTrajectory fgat_wv({o_wv}, 1);
+        (void)echo::da::record_obs_slot(agrid, aref_moist, st_cyc, 0.0, 1.0, fgat_wv);
+
+        echo::io::Balanced3DVarConfig vcfg_vbc{};
+        vcfg_vbc.enable_varbc = true;
+        vcfg_vbc.enable_amv_meso_qc = false;
+        vcfg_vbc.varqc_huber = false;
+        echo::io::VarBCState vbc_cold{}, vbc_cyc{};
+        echo::io::Balanced3DVarStats st_c1{}, st_c2{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(
+            agrid, aref_moist, {o_wv}, st_cold, nullptr, vcfg_vbc, &st_c1, nullptr, nullptr, nullptr, nullptr, &vbc_cold);
+        (void)echo::io::apply_balanced_3dvar_deterministic(
+            agrid, aref_moist, {o_wv}, st_cyc, nullptr, vcfg_vbc, &st_c2, nullptr, nullptr, nullptr, &fgat_wv, &vbc_cyc);
+
+        check_cond(vst_lw.n_abi_used == 1 && std::abs(dT0_lw) < 0.05 * std::abs(dT0_sw) &&
+                   st_c1.n_abi_used == 1 && st_c2.n_abi_used == 1 &&
+                   st_c1.cost_monotone && st_c2.cost_monotone &&
+                   std::abs(vbc_cold.beta[1][0]) > 1.0e-2 &&
+                   std::abs(vbc_cyc.beta[1][0]) > 1.0e-4 &&
+                   std::abs(vbc_cyc.beta[1][0]) < 0.15 * std::abs(vbc_cold.beta[1][0]),
+                   "v5.3.6 G-DA2: Symmetric +4.5 K land IR guard & >8x tighter cycled FGAT VarBC step stability",
+                   "dT0_warm_lnd=" + fix_str(dT0_lw, 5) + " K, dbeta_cyc/cold=" +
+                   fix_str(std::abs(vbc_cyc.beta[1][0]) / std::max(1.0e-12, std::abs(vbc_cold.beta[1][0])), 3));
+    }
+
+    // (c) v5.3.6 G-DA5: RH_ice=88% produces 0.0 K warm-sector purple veil, and 2-stream Maximum-Random Overlap
+    //     keeps 6-layer contiguous thin cirrus (qi=2e-5 kg/kg, cf=0.40) semi-transparent (> 262 K instead of -33 C!)
+    {
+        echo::GridConfig mcfg;
+        mcfg.nx = 6; mcfg.ny = 6; mcfg.nz = 24; mcfg.ng = 3; mcfg.n_ens = 1;
+        mcfg.dx = 8000.0; mcfg.dy = 8000.0; mcfg.z_top = 14400.0; // 600 m spacing -> 6 levels in 8.0..11.6 km
+        mcfg.ref_lat = 35.0; mcfg.ref_lon = -97.0;
+        echo::Grid mgrid(mcfg);
+        echo::ReferenceState mref(mgrid);
+        mref.init_from_profile(
+            mgrid,
+            [](double z) { return 292.0 + 0.0042 * z; },
+            [](double z) { return 0.006 * std::exp(-z / 1400.0); },
+            echo::phys::p0);
+
+        auto make_mstate = [&]() {
+            echo::State st(mcfg);
+            st.init_moisture_from_ref(mref);
+            st.sfc.init_defaults(292.0f, 292.0f);
+            Kokkos::deep_copy(st.sfc.land_mask, echo::Real(1.0));
+            Kokkos::deep_copy(st.sfc.emiss_land, echo::Real(0.98));
+            Kokkos::deep_copy(st.sfc.t_skin, echo::Real(292.0));
+            return st;
+        };
+
+        echo::State mst_rh88 = make_mstate();
+        echo::State mst_rh91 = make_mstate();
+        echo::State mst_thin = make_mstate();
+        {
+            auto h_zs = mgrid.host_z_s();
+            auto h_tb = mref.host_theta_bar();
+            auto h_pb = mref.host_pi_bar();
+            auto h_qv88 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, mst_rh88.qv);
+            auto h_qv91 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, mst_rh91.qv);
+            auto h_qi = Kokkos::create_mirror_view(mst_thin.qi);
+            auto h_ni = Kokkos::create_mirror_view(mst_thin.ni);
+            const double cp_rd = double(echo::phys::cp) / double(echo::phys::Rd);
+            for (int k = 0; k < mcfg.nz; ++k) {
+                for (int j = 0; j < mcfg.ny; ++j) {
+                    for (int i = 0; i < mcfg.nx; ++i) {
+                        const int gj = mcfg.ng + j, gi = mcfg.ng + i;
+                        const double zk = static_cast<double>(h_zs(k, gj, gi));
+                        if (zk >= 8000.0 && zk <= 11600.0) {
+                            const double pk  = static_cast<double>(h_pb(k, gj, gi));
+                            const double Tk  = static_cast<double>(h_tb(k, gj, gi)) * pk;
+                            const double ppa = double(echo::phys::p0) * std::pow(pk, cp_rd);
+                            const double esi = 611.2 * std::exp(21.875 * (Tk - 273.15) / std::max(30.0, Tk - 7.66));
+                            const double qsi = 0.622 * esi / std::max(100.0, ppa - esi);
+                            h_qv88(0, k, gj, gi) = static_cast<echo::Real>(0.88 * qsi); // 88% RH_ice <= 92% gate!
+                            h_qv91(0, k, gj, gi) = static_cast<echo::Real>(0.91 * qsi); // 91% RH_ice <= 92% gate!
+                            h_qi(0, k, gj, gi)   = echo::StorageReal(2.0e-5f);          // cf_res = 0.40 across 6 contiguous levels
+                            h_ni(0, k, gj, gi)   = echo::StorageReal(1.2e5f);
+                        }
+                    }
+                }
+            }
+            Kokkos::deep_copy(mst_rh88.qv, h_qv88);
+            Kokkos::deep_copy(mst_rh91.qv, h_qv91);
+            Kokkos::deep_copy(mst_thin.qi, h_qi);
+            Kokkos::deep_copy(mst_thin.ni, h_ni);
+        }
+
+        echo::View2D<echo::Real> bt88("v536.bt88", mcfg.ny_tot(), mcfg.nx_tot());
+        echo::View2D<echo::Real> bt91("v536.bt91", mcfg.ny_tot(), mcfg.nx_tot());
+        echo::View2D<echo::Real> bt_ci("v536.btci", mcfg.ny_tot(), mcfg.nx_tot());
+        echo::io::compute_bt_ir103_mean_2d(mgrid, mref, mst_rh88, bt88);
+        echo::io::compute_bt_ir103_mean_2d(mgrid, mref, mst_rh91, bt91);
+        echo::io::compute_bt_ir103_mean_2d(mgrid, mref, mst_thin, bt_ci);
+        auto h88 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bt88);
+        auto h91 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bt91);
+        auto hci = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bt_ci);
+        const double v88 = static_cast<double>(h88(mcfg.ng + 3, mcfg.ng + 3));
+        const double v91 = static_cast<double>(h91(mcfg.ng + 3, mcfg.ng + 3));
+        const double vci = static_cast<double>(hci(mcfg.ng + 3, mcfg.ng + 3));
+
+        check_cond(std::abs(v88 - v91) < 0.01 && vci > 262.0 && vci < v88 - 6.0,
+                   "v5.3.6 G-DA5: Zero subgrid purple veil below RH_ice=92% & semi-transparent 2-stream Max-Random cirrus (>262 K)",
+                   "BT_rh88=" + fix_str(v88, 2) + " K, BT_rh91=" + fix_str(v91, 2) +
+                   " K, BT_6lvl_cirrus=" + fix_str(vci, 2) + " K");
+    }
+
+    // (d) v5.3.6 GSD Cloud Analysis Continuous Feathering (KRUE/KPAH Cookie-Cutter Elimination):
+    //     1) Isolated CLR METAR inside regional OVC stratus deck + warm GOES full_clear feathers qc(r) & BT13(r)
+    //        monotonically over ~55 km with max |dBT/dr|*dx < 1.5 K/cell (vs >10 K/cell binary cliff previously);
+    //     2) Isolated OVC METAR in clear stable air builds Gaspari-Cohn tapered stratus smoothly to 0 at r = 50 km.
+    {
+        echo::GridConfig kcfg;
+        kcfg.nx = 50; kcfg.ny = 3; kcfg.nz = 20; kcfg.ng = 3; kcfg.n_ens = 1;
+        kcfg.dx = 2000.0; kcfg.dy = 2000.0; kcfg.z_top = 10000.0; // 100 km radial transect at 2 km native spacing
+        kcfg.ref_lat = 35.25; kcfg.ref_lon = -93.10;
+        echo::Grid kgrid(kcfg);
+        echo::ReferenceState kref(kgrid);
+        kref.init_constant_N(kgrid, 286.0, 0.012); // Stable winter boundary layer (dth_1500 > 4.5 K, CAPE = 0)
+
+        auto make_krue_state = [&](bool with_stratus_deck) {
+            echo::State st(kcfg);
+            st.init_moisture_from_ref(kref);
+            st.sfc.init_defaults(286.0f, 286.0f);
+            Kokkos::deep_copy(st.sfc.land_mask, echo::Real(1.0));
+            Kokkos::deep_copy(st.sfc.emiss_land, echo::Real(0.98));
+            Kokkos::deep_copy(st.sfc.t_skin, echo::Real(287.0));
+            Kokkos::deep_copy(st.sfc.pblh, echo::Real(1000.0));
+            if (with_stratus_deck) {
+                auto h_zs = kgrid.host_z_s();
+                auto h_qc = Kokkos::create_mirror_view(st.qc);
+                auto h_nc = Kokkos::create_mirror_view(st.nc);
+                for (int k = 0; k < kcfg.nz; ++k) {
+                    const double zk = static_cast<double>(h_zs(k, kcfg.ng + 1, kcfg.ng));
+                    if (zk >= 550.0 && zk <= 1300.0) {
+                        for (int j = 0; j < kcfg.ny_tot(); ++j) {
+                            for (int i = 0; i < kcfg.nx_tot(); ++i) {
+                                h_qc(0, k, j, i) = echo::StorageReal(2.5e-4f);
+                                h_nc(0, k, j, i) = echo::StorageReal(1.2e8f);
+                            }
+                        }
+                    }
+                }
+                Kokkos::deep_copy(st.qc, h_qc);
+                Kokkos::deep_copy(st.nc, h_nc);
+            }
+            return st;
+        };
+
+        // Case 1: Isolated CLR at i=0 (x=1 km, KRUE) + surrounding OVC Ceil=700 m at x=95 km + warm GOES full_clear (284.5 K)
+        echo::State st_hole = make_krue_state(true);
+        echo::View2D<float> gbt("v536.krue_gbt", kcfg.ny, kcfg.nx);
+        Kokkos::deep_copy(gbt, 284.5f); // >= t_skin - 6 K -> triggers Step 1 full_clear everywhere!
+
+        echo::da::Observation ob_clr{};
+        ob_clr.x_m = static_cast<echo::Real>(0.5 * kcfg.dx);
+        ob_clr.y_m = static_cast<echo::Real>(1.5 * kcfg.dy);
+        ob_clr.z_m = echo::Real(2.0);
+        ob_clr.value = echo::Real(1.0);
+        ob_clr.error_std = echo::Real(0.1);
+        ob_clr.land_mask = echo::Real(1.0);
+        ob_clr.type = static_cast<int>(echo::da::ObsType::ClrSky);
+
+        echo::da::Observation ob_ovc_far = ob_clr;
+        ob_ovc_far.x_m   = static_cast<echo::Real>(47.5 * kcfg.dx); // 95 km away
+        ob_ovc_far.value = echo::Real(700.0);
+        ob_ovc_far.type  = static_cast<int>(echo::da::ObsType::Ceil);
+
+        (void)echo::io::apply_hrrr_cloud_analysis(kgrid, kref, st_hole, gbt, echo::View2D<uint8_t>{}, {ob_clr, ob_ovc_far});
+        echo::View2D<echo::Real> bt_hole("v536.bt_hole", kcfg.ny_tot(), kcfg.nx_tot());
+        echo::io::compute_bt_ir103_mean_2d(kgrid, kref, st_hole, bt_hole);
+        auto h_bth = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bt_hole);
+
+        double max_dbt_hole = 0.0;
+        bool mono_hole = true;
+        const int gjc = kcfg.ng + 1;
+        for (int i = 0; i < kcfg.nx - 1; ++i) {
+            const double b0 = static_cast<double>(h_bth(gjc, kcfg.ng + i));
+            const double b1 = static_cast<double>(h_bth(gjc, kcfg.ng + i + 1));
+            max_dbt_hole = std::max(max_dbt_hole, std::abs(b1 - b0));
+            if (b1 > b0 + 0.05) mono_hole = false; // Warm CLR center cools monotonically into OVC stratus deck
+        }
+        const double bt_clr_center = static_cast<double>(h_bth(gjc, kcfg.ng + 0));
+        const double bt_ovc_deck   = static_cast<double>(h_bth(gjc, kcfg.ng + 47));
+
+        // Case 2: Isolated OVC Ceil=700 m at i=0 in clear stable air -> smooth Rule B3 radial stratus taper to 0 at r >= 50 km
+        echo::State st_b3 = make_krue_state(false);
+        echo::da::Observation ob_ovc0 = ob_ovc_far;
+        ob_ovc0.x_m = static_cast<echo::Real>(0.5 * kcfg.dx);
+        (void)echo::io::apply_hrrr_cloud_analysis(kgrid, kref, st_b3, echo::View2D<float>{}, echo::View2D<uint8_t>{}, {ob_ovc0});
+        echo::View2D<echo::Real> bt_b3("v536.bt_b3", kcfg.ny_tot(), kcfg.nx_tot());
+        echo::io::compute_bt_ir103_mean_2d(kgrid, kref, st_b3, bt_b3);
+        auto h_btb3 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bt_b3);
+        auto h_qcb3 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_b3.qc);
+
+        double max_dbt_b3 = 0.0;
+        bool mono_b3 = true;
+        for (int i = 0; i < kcfg.nx - 1; ++i) {
+            const double b0 = static_cast<double>(h_btb3(gjc, kcfg.ng + i));
+            const double b1 = static_cast<double>(h_btb3(gjc, kcfg.ng + i + 1));
+            max_dbt_b3 = std::max(max_dbt_b3, std::abs(b1 - b0));
+            if (b1 < b0 - 0.05) mono_b3 = false; // Cold stratus center warms monotonically into clear air
+        }
+        double qc_b3_0km = 0.0, qc_b3_54km = 0.0;
+        for (int k = 0; k < kcfg.nz; ++k) {
+            qc_b3_0km  = std::max(qc_b3_0km,  static_cast<double>(static_cast<float>(h_qcb3(0, k, gjc, kcfg.ng + 0))));
+            qc_b3_54km = std::max(qc_b3_54km, static_cast<double>(static_cast<float>(h_qcb3(0, k, gjc, kcfg.ng + 27))));
+        }
+
+        check_cond(mono_hole && bt_clr_center > bt_ovc_deck + 3.0 && max_dbt_hole < 1.5 &&
+                   mono_b3 && qc_b3_0km >= 1.4e-4 && qc_b3_54km == 0.0 && max_dbt_b3 < 1.5,
+                   "v5.3.6 GSD Cloud DA: Smooth monotone feathering (<1.5 K/2km cell) for CLR-in-OVC holes & Rule B3 stratus",
+                   "hole_dBT_max=" + fix_str(max_dbt_hole, 3) + " K/cell (clr=" + fix_str(bt_clr_center, 1) +
+                   " vs ovc=" + fix_str(bt_ovc_deck, 1) + " K), b3_dBT_max=" + fix_str(max_dbt_b3, 3) + " K/cell");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1244,6 +1594,7 @@ int main(int argc, char** argv) {
         test_microwave_sounder();
         test_allsky_abi();
         test_bt_ir103_netcdf_and_land_guard();
+        test_v536_varbc_qc_and_max_random_ir103();
 
         std::cout << "\n========================================\n"
                   << "Summary: " << g_pass << " passed, " << g_fail << " failed\n"

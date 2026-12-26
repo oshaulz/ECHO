@@ -422,22 +422,21 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
             const Real z_sfc = z_w(0, gj, gi);
 
             // 0. METAR Ceil/ClrSky horizontal analysis
-            //    Rule B2 clearing uses compact-support 5th-order Gaspari-Cohn (c = 22.5 km, exact 0 at r >= 45 km)
-            //    with 400 m terrain barrier (eliminating ~88 km hard-cutoff cookie-cutter clearing disks!);
-            //    Rule B3 shallow-stratus building is strictly capped to r_cut <= 40 km (R = 20 km).
+            //    Rule B2 clearing uses compact-support 5th-order Gaspari-Cohn (c = 45.0 km, exact 0 at r >= 90 km)
+            //    with 400 m terrain barrier (smooth C^2 mesoscale clearing between sparse METAR stations without hard cutoffs!);
+            //    Rule B3 shallow-stratus building uses compact-support 5th-order Gaspari-Cohn (c = 25.0 km, exact 0 at r >= 50 km).
             float w_tot = 0.0f, w_ovc = 0.0f, w_cb_sum = 0.0f;
             float w_tot_gc = 0.0f, w_clr_gc = 0.0f, w_ovc_gc = 0.0f, w_cb_gc = 0.0f;
             float w_peak_clr = 0.0f, w_peak_ovc = 0.0f;
-            float w_tot_b3 = 0.0f, w_ovc_b3 = 0.0f, w_cb_b3 = 0.0f;
+            float w_tot_b3 = 0.0f, w_ovc_b3 = 0.0f, w_cb_b3 = 0.0f, w_peak_b3 = 0.0f;
             if (n_ceil > 0) {
                 const float x_g = static_cast<float>(x_s(gi) - x_u(ng));
                 const float y_g = static_cast<float>(y_s(gj) - y_v(ng));
                 const float h_g = static_cast<float>(htopo(gj, gi));
                 constexpr float r_cut = 112500.0f, r_cut2 = r_cut * r_cut;
-                constexpr float c_gc_b2 = 22500.0f, r_cut_b2 = 2.0f * c_gc_b2, r_cut_b2_2 = r_cut_b2 * r_cut_b2;
-                constexpr float r_cut_b3 = 40000.0f, r_cut_b3_2 = r_cut_b3 * r_cut_b3;
+                constexpr float c_gc_b2 = 45000.0f, r_cut_b2 = 2.0f * c_gc_b2, r_cut_b2_2 = r_cut_b2 * r_cut_b2;
+                constexpr float c_gc_b3 = 25000.0f, r_cut_b3 = 2.0f * c_gc_b3, r_cut_b3_2 = r_cut_b3 * r_cut_b3;
                 constexpr float inv_2r2 = 1.0f / (2.0f * 45000.0f * 45000.0f);
-                constexpr float inv_2r2_b3 = 1.0f / (2.0f * 20000.0f * 20000.0f);
                 constexpr float inv_2dh2 = 1.0f / (2.0f * 400.0f * 400.0f);
                 for (int m = 0; m < n_ceil; ++m) {
                     const detail::CeilObsDev ob = d_ceil(m);
@@ -446,11 +445,13 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                     const float r2 = dxm * dxm + dym * dym; if (r2 > r_cut2) continue;
                     const float dh = h_g - ob.h_topo_m;
                     const float dh_pen = dh * dh * inv_2dh2;
-                    const float wm = Kokkos::exp(-(r2 * inv_2r2 + dh_pen));
+                    const float r_dist = Kokkos::sqrt(r2);
+                    const float e_topo = Kokkos::exp(-dh_pen);
+                    const float wm = Kokkos::exp(-r2 * inv_2r2) * e_topo;
                     w_tot += wm;
                     if (ob.is_clear == 0 && ob.ceil_m >= 0.0f) { w_ovc += wm; w_cb_sum += wm * ob.ceil_m; }
                     if (r2 <= r_cut_b2_2) {
-                        const float wm_gc = detail::gaspari_cohn_5th(Kokkos::sqrt(r2), c_gc_b2) * Kokkos::exp(-dh_pen);
+                        const float wm_gc = detail::gaspari_cohn_5th(r_dist, c_gc_b2) * e_topo;
                         if (wm_gc > 0.0f) {
                             w_tot_gc += wm_gc;
                             if (ob.is_clear != 0) {
@@ -464,33 +465,47 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                         }
                     }
                     if (r2 <= r_cut_b3_2) {
-                        const float wb3 = Kokkos::exp(-(r2 * inv_2r2_b3 + dh_pen));
-                        w_tot_b3 += wb3;
-                        if (ob.is_clear == 0 && ob.ceil_m >= 0.0f) {
-                            w_ovc_b3 += wb3;
-                            w_cb_b3  += wb3 * ob.ceil_m;
+                        const float wb3 = detail::gaspari_cohn_5th(r_dist, c_gc_b3) * e_topo;
+                        if (wb3 > 0.0f) {
+                            w_tot_b3 += wb3;
+                            if (ob.is_clear == 0 && ob.ceil_m >= 0.0f) {
+                                w_ovc_b3 += wb3;
+                                w_cb_b3  += wb3 * ob.ceil_m;
+                                if (wb3 > w_peak_b3) w_peak_b3 = wb3;
+                            }
                         }
                     }
                 }
             }
-            const bool has_metar_ovc_guard = (w_tot > 0.15f);
-            const float ovc_wt   = has_metar_ovc_guard ? (w_ovc / w_tot) : 0.0f;
-            const Real z_cb_obs  = (has_metar_ovc_guard && w_ovc > 0.05f) ? static_cast<Real>(w_cb_sum / w_ovc) : Real(-1.0);
-            const bool metar_ovc = has_metar_ovc_guard && (ovc_wt > 0.60f) && (z_cb_obs >= Real(30.0)) && (z_cb_obs <= Real(3600.0));
+            // v5.3.6: Continuous low-cloud OVC shield weight in [0, 1] (eliminates binary ~40 km cookie-cutter
+            // dark holes around isolated CLR stations like KRUE/KPAH inside regional OVC stratus decks).
+            const float ovc_wt   = (w_tot > 1.0e-5f) ? (w_ovc / w_tot) : 0.0f;
+            const Real  z_cb_obs = (w_ovc > 1.0e-4f) ? static_cast<Real>(w_cb_sum / w_ovc) : Real(-1.0);
+            const float w_cov_s  = detail::smoothstep01(0.02f, 0.35f, w_tot);
+            const float w_ovc_s  = detail::smoothstep01(0.02f, 0.75f, ovc_wt);
+            const float w_zcb_s  = (z_cb_obs >= Real(30.0))
+                                       ? (1.0f - detail::smoothstep01(3200.0f, 4000.0f, static_cast<float>(z_cb_obs)))
+                                       : 0.0f;
+            const float alpha_ovc_shield = w_cov_s * w_ovc_s * w_zcb_s;
+            const Real  z_shield_top     = (z_cb_obs >= Real(30.0)) ? (z_cb_obs + Real(1500.0)) : Real(300.0);
 
             const float clr_wt_gc = (w_tot_gc > 1.0e-5f) ? (w_clr_gc / w_tot_gc) : 0.0f;
             const float ovc_wt_gc = (w_tot_gc > 1.0e-5f) ? (w_ovc_gc / w_tot_gc) : 0.0f;
             const Real  z_cb_gc   = (w_ovc_gc > 1.0e-5f) ? static_cast<Real>(w_cb_gc / w_ovc_gc) : Real(-1.0);
-            const float alpha_h_clr = w_peak_clr * detail::smoothstep01(0.55f, 0.85f, clr_wt_gc);
-            const float alpha_h_ovc = (z_cb_gc > Real(100.0))
-                                          ? (w_peak_ovc * detail::smoothstep01(0.55f, 0.85f, ovc_wt_gc))
-                                          : 0.0f;
+            const float s_clr_b2  = detail::smoothstep01(0.20f, 0.85f, clr_wt_gc);
+            const float s_ovc_b2  = detail::smoothstep01(0.20f, 0.85f, ovc_wt_gc);
+            const float alpha_h_clr = w_peak_clr * (s_clr_b2 * s_clr_b2);
+            const float alpha_h_ovc = (z_cb_gc > Real(100.0)) ? (w_peak_ovc * (s_ovc_b2 * s_ovc_b2)) : 0.0f;
 
-            const bool has_metar_b3 = (w_tot_b3 > 0.15f);
-            const float ovc_wt_b3   = has_metar_b3 ? (w_ovc_b3 / w_tot_b3) : 0.0f;
-            const Real z_cb_b3      = (has_metar_b3 && w_ovc_b3 > 0.05f) ? static_cast<Real>(w_cb_b3 / w_ovc_b3) : Real(-1.0);
-            const bool metar_ovc_b3 = has_metar_b3 && (ovc_wt_b3 > 0.60f) && (z_cb_b3 >= Real(30.0)) && (z_cb_b3 <= Real(1200.0));
-            const bool has_metar_any = (alpha_h_clr > 1.0e-4f) || (alpha_h_ovc > 1.0e-4f) || metar_ovc_b3;
+            const float ovc_wt_b3 = (w_tot_b3 > 1.0e-5f) ? (w_ovc_b3 / w_tot_b3) : 0.0f;
+            const Real  z_cb_b3   = (w_ovc_b3 > 1.0e-5f) ? static_cast<Real>(w_cb_b3 / w_ovc_b3) : Real(-1.0);
+            const float w_zcb_b3  = (z_cb_b3 >= Real(30.0))
+                                        ? (1.0f - detail::smoothstep01(1050.0f, 1350.0f, static_cast<float>(z_cb_b3)))
+                                        : 0.0f;
+            const float s_ovc_b3  = detail::smoothstep01(0.20f, 0.80f, ovc_wt_b3);
+            const float alpha_b3  = (w_peak_b3 * w_peak_b3 * w_peak_b3) * (s_ovc_b3 * s_ovc_b3 * s_ovc_b3) * w_zcb_b3;
+            const bool  metar_ovc_b3 = (alpha_b3 > 1.0e-4f);
+            const bool  has_metar_any = (alpha_h_clr > 1.0e-4f) || (alpha_h_ovc > 1.0e-4f) || metar_ovc_b3;
 
             // 1. All-NA GOES-IR clearing (ensemble-mean T_skin, inversion-safe, thin-cirrus guarded)
             //    qv drying floor strictly >= 1500 m AGL at 0.90*qsat (only clear qc/qi below 1500 m);
@@ -533,7 +548,6 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                 }
                 const bool full_clear = Kokkos::isfinite(ts_mean) && (ts_mean > Real(180.0)) &&
                                         (bt >= ts_mean - Real(6.0)) && (ts_mean >= t_max_low - Real(2.0));
-                const Real z_fc_min = metar_ovc ? (z_cb_obs + Real(1500.0)) : Real(300.0);
                 for (int k = 0; k < nz; ++k) {
                     const Real z_agl = Kokkos::max(Real(0.0), z_s(k, gj, gi) - z_sfc);
                     if (z_agl > Real(16000.0)) break;
@@ -541,15 +555,27 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                     for (int e = 0; e < ne; ++e)
                         tk_mean += (thbar(k, gj, gi) + thp(e, k, gj, gi)) * Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
                     tk_mean *= inv_ne;
-                    const bool clear_k = (full_clear && z_agl >= z_fc_min) ||
-                                         (!full_clear && bt <= Real(265.0) && z_top_ir_tol >= Real(0.0) &&
-                                          z_agl > z_top_ir_tol + Real(1000.0) && tk_mean < bt - Real(6.0));
-                    if (!clear_k) continue;
+                    float alpha_goes_k = 0.0f;
+                    if (full_clear && z_agl >= Real(300.0)) {
+                        const float shield_v = (alpha_ovc_shield > 1.0e-4f && z_agl < z_shield_top + Real(500.0))
+                                                   ? (alpha_ovc_shield *
+                                                      (1.0f - detail::smoothstep01(
+                                                                  0.0f, 500.0f,
+                                                                  static_cast<float>(z_agl - z_shield_top))))
+                                                   : 0.0f;
+                        // Quadratic condensate-retention ramp (keep = shield_v^2) smooths optical-depth
+                        // transition across optically thick liquid stratus decks (tau >> 1 -> <1.0 K/2km cell).
+                        alpha_goes_k = Kokkos::max(0.0f, 1.0f - shield_v * shield_v);
+                    } else if (!full_clear && bt <= Real(265.0) && z_top_ir_tol >= Real(0.0) &&
+                               z_agl > z_top_ir_tol + Real(1000.0) && tk_mean < bt - Real(6.0)) {
+                        alpha_goes_k = 1.0f;
+                    }
+                    if (alpha_goes_k <= 1.0e-4f) continue;
                     const bool cap_qv_k = (z_agl >= Real(1500.0));
                     for (int e = 0; e < ne; ++e) {
                         const Real pi_k = Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
                         const Real qcap = Real(0.90) * detail::cloud_qsat_at((thbar(k, gj, gi) + thp(e, k, gj, gi)) * pi_k, pi_k, p0_r, cp_rd);
-                        if (detail::clear_cloud_cell(e, k, gj, gi, qcap, cap_qv_k, true, has_2cat,
+                        if (detail::atten_cloud_cell(e, k, gj, gi, static_cast<Real>(alpha_goes_k), qcap, cap_qv_k, true, has_2cat,
                                                      qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2))
                             goes_cleared = true;
                     }
@@ -658,8 +684,10 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                         th_prev = th_k;
                     }
                 }
-                const bool conv_unstable = (cape_est > Real(200.0)) || (dth_1500 < Real(3.0));
-                if (!conv_unstable) {
+                const float w_cape_b3 = 1.0f - detail::smoothstep01(120.0f, 200.0f, static_cast<float>(cape_est));
+                const float w_dth_b3  = detail::smoothstep01(3.0f, 3.8f, static_cast<float>(dth_1500));
+                const float alpha_b3_eff = alpha_b3 * w_cape_b3 * w_dth_b3;
+                if (alpha_b3_eff > 1.0e-4f) {
                     Real z_ct = z_cb_b3 + Kokkos::max(Real(150.0), Kokkos::min(Real(400.0), pbl_mean - z_cb_b3));
                     if (goes_valid && z_top_ir_blk >= z_cb_b3 + Real(100.0) && z_top_ir_blk <= z_cb_b3 + Real(400.0))
                         z_ct = Kokkos::max(z_cb_b3 + Real(150.0), Kokkos::min(z_cb_b3 + Real(400.0), z_top_ir_blk));
@@ -672,27 +700,36 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                         const Real dm = Kokkos::abs(z_agl - z_mid);
                         if (dm < d_near) { d_near = dm; k_near = k; }
                     }
+                    const Real a_b3 = static_cast<Real>(alpha_b3_eff);
                     bool built = false;
                     for (int k = 0; k < nz; ++k) {
                         const Real z_agl = Kokkos::max(Real(0.0), z_s(k, gj, gi) - z_sfc);
                         if (!(any_in_band ? (z_agl >= z_cb_b3 && z_agl <= z_ct) : (k == k_near))) continue;
                         for (int e = 0; e < ne; ++e) {
-                            const Real q_cld = static_cast<Real>(qc(e, k, gj, gi)) + static_cast<Real>(qi(e, k, gj, gi)) +
-                                               (has_2cat ? static_cast<Real>(qi2(e, k, gj, gi)) : Real(0.0));
-                            if (q_cld >= Real(1.0e-5)) continue;
-                            const Real pi_k = Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
-                            const Real T_k  = (thbar(k, gj, gi) + thp(e, k, gj, gi)) * pi_k;
-                            const Real qs_k = detail::cloud_qsat_at(T_k, pi_k, p0_r, cp_rd);
-                            const Real q_tgt = Real(0.95) * qs_k;
-                            if (qv(e, k, gj, gi) < q_tgt) qv(e, k, gj, gi) = q_tgt;
-                            if (T_k >= Real(263.15)) {
-                                qc(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(qc(e, k, gj, gi)), Real(1.5e-4)));
-                                nc(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(nc(e, k, gj, gi)), Real(1.5e8)));
-                            } else {
-                                qi(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(qi(e, k, gj, gi)), Real(1.0e-4)));
-                                ni(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(ni(e, k, gj, gi)), Real(1.0e4)));
+                            const Real pi_k   = Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
+                            const Real T_k    = (thbar(k, gj, gi) + thp(e, k, gj, gi)) * pi_k;
+                            const Real qs_k   = detail::cloud_qsat_at(T_k, pi_k, p0_r, cp_rd);
+                            const Real q_tgt  = Real(0.95) * qs_k;
+                            if (qv(e, k, gj, gi) < q_tgt) {
+                                qv(e, k, gj, gi) = qv(e, k, gj, gi) + a_b3 * (q_tgt - qv(e, k, gj, gi));
                             }
-                            built = true;
+                            if (T_k >= Real(263.15)) {
+                                const Real qc_tgt = Real(1.5e-4) * a_b3;
+                                const Real nc_tgt = Real(1.5e8)  * a_b3;
+                                if (static_cast<Real>(qc(e, k, gj, gi)) < qc_tgt) {
+                                    qc(e, k, gj, gi) = StorageReal(qc_tgt);
+                                    nc(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(nc(e, k, gj, gi)), nc_tgt));
+                                    built = true;
+                                }
+                            } else {
+                                const Real qi_tgt = Real(1.0e-4) * a_b3;
+                                const Real ni_tgt = Real(1.0e4)  * a_b3;
+                                if (static_cast<Real>(qi(e, k, gj, gi)) < qi_tgt) {
+                                    qi(e, k, gj, gi) = StorageReal(qi_tgt);
+                                    ni(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(ni(e, k, gj, gi)), ni_tgt));
+                                    built = true;
+                                }
+                            }
                         }
                     }
                     if (built) lacc.n_stratus_built += 1;

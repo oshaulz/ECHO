@@ -1108,7 +1108,11 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         if (!eff_varbc_out.empty() && t1.enable_varbc &&
             (varbc_updated || !t1.varbc_file_path.empty() || !t1.varbc_out_path.empty())) {
             if (echo::io::save_varbc_state(eff_varbc_out, varbc_state)) {
-                std::cout << "  VarBC     : Saved ABI bias state (" << tag << ") -> " << eff_varbc_out << "\n";
+                std::cout << "  VarBC     : Saved ABI bias state (" << tag << ", beta0=["
+                          << std::fixed << std::setprecision(2)
+                          << varbc_state.beta[0][0] << ", " << varbc_state.beta[1][0] << ", "
+                          << varbc_state.beta[2][0] << ", " << varbc_state.beta[3][0]
+                          << "] K) -> " << eff_varbc_out << "\n";
             } else {
                 std::cerr << "[ECHO] Warning: Failed to save VarBC state to " << eff_varbc_out << "\n";
             }
@@ -1178,14 +1182,23 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             echo::io::RadarLatentHeatingIAU leg_lh_iau;
             if (!leg.lh_iau_radar.empty() && leg_steps > 0) {
                 echo::io::LatentHeatingIAUConfig lh_cfg;
+                const bool has_moving_end = !leg.lh_iau_radar_end.empty();
+                const double default_lh_min = has_moving_end ? 60.0 : 15.0;
                 const double req_min = (leg.lh_iau_minutes >= 0.0)
                                            ? leg.lh_iau_minutes
-                                           : std::min(leg.duration_min, 15.0);
+                                           : std::min(leg.duration_min, default_lh_min);
                 lh_cfg.duration_s = std::max(0.0, std::min(60.0, req_min)) * 60.0;
                 lh_cfg.end_time_s = leg_dur_s;
                 if (leg_lh_iau.init(leg.lh_iau_radar, *grid, lh_cfg)) {
-                    if (!leg.lh_iau_radar_end.empty()) {
-                        leg_lh_iau.set_end_reflectivity(leg.lh_iau_radar_end, *grid);
+                    bool loaded_end = false;
+                    if (has_moving_end) {
+                        loaded_end = leg_lh_iau.set_end_reflectivity(leg.lh_iau_radar_end, *grid);
+                    }
+                    if (leg_lh_iau.is_active()) {
+                        std::cout << "    LH-IAU  : Active (" << std::fixed << std::setprecision(1)
+                                  << (leg_lh_iau.duration_s() / 60.0) << " min, echo_cells="
+                                  << leg_lh_iau.num_echo_cells() << ", moving_end="
+                                  << (loaded_end ? "ON" : "OFF") << ")\n";
                     }
                 }
             }
