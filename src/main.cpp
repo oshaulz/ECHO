@@ -1123,7 +1123,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     //     in-process Boost Period shares the exact same LBC stream aligned with init start time.
     echo::io::LBCStreamer lbc;
     if (!lbc_path.empty()) {
-        if (lbc.open(lbc_path, *grid)) {
+        if (lbc.open(lbc_path, *grid, mcfg.davies_width)) {
             lbc.update(0.0, *ref, *state);
             std::cout << "  LBC Stream: Opened " << lbc_path << " (" << lbc.num_times() << " time levels)\n";
         }
@@ -1277,7 +1277,9 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             bool leg_rad_mod = false;
             if (!leg.mrms_goes.empty()) {
                 echo::io::FusedRadarConfig mcfg_rad;
-                mcfg_rad.nudge_weight        = (lidx == 0 && !warm_started) ? 0.85 : 0.65;
+                mcfg_rad.nudge_weight =
+                    (lidx == 0 && !warm_started) ? 0.85
+                                                 : ((lidx + 1 < boost_legs.size()) ? 0.55 : 0.48);
                 mcfg_rad.clear_air_z_min_m   = 1500.0;
                 mcfg_rad.clear_air_qv_cap_rh = 0.90;
                 if (echo::io::apply_fused_radar_nudging(leg.mrms_goes, *grid, *ref, mcfg_rad, *state)) {
@@ -1616,7 +1618,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         bool radar_or_cloud_modified = false;
         if (!mrms_goes_path.empty()) {
             echo::io::FusedRadarConfig mrms_cfg;
-            mrms_cfg.nudge_weight        = warm_started ? 0.65 : 0.85;
+            mrms_cfg.nudge_weight        = warm_started ? 0.48 : 0.85;
             mrms_cfg.clear_air_z_min_m   = 1500.0;
             mrms_cfg.clear_air_qv_cap_rh = 0.85;
             if (echo::io::apply_fused_radar_nudging(mrms_goes_path, *grid, *ref, mrms_cfg, *state)) {
@@ -2484,7 +2486,7 @@ int run_real_case(int argc, char* argv[]) {
         bool radar_or_cloud_modified = false;
         if (!mrms_goes_path.empty()) {
             echo::io::FusedRadarConfig mrms_cfg;
-            mrms_cfg.nudge_weight        = warm_started ? 0.65 : 0.85;
+            mrms_cfg.nudge_weight        = warm_started ? 0.48 : 0.85;
             mrms_cfg.clear_air_z_min_m   = 1500.0;
             mrms_cfg.clear_air_qv_cap_rh = 0.85;
             if (echo::io::apply_fused_radar_nudging(mrms_goes_path, *grid, *ref, mrms_cfg, *state)) {
@@ -2561,7 +2563,7 @@ int run_real_case(int argc, char* argv[]) {
     // 6. Open optional time-varying Davies LBC streamer
     echo::io::LBCStreamer lbc;
     if (!lbc_path.empty()) {
-        if (lbc.open(lbc_path, *grid)) {
+        if (lbc.open(lbc_path, *grid, mcfg.davies_width)) {
             lbc.update(0.0, *ref, *state);
             std::cout << "  LBC Stream: Opened " << lbc_path << " (" << lbc.num_times() << " time levels)\n";
         }

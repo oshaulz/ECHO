@@ -6,6 +6,7 @@
 #include "io/satellite_ops.hpp"
 #include "dynamics/boundary.hpp"
 #include "dynamics/gale/gale_da.hpp"
+#include "physics/radiation/radiation_column.hpp"
 #include "physics/surface/surface_column.hpp"
 
 #include <algorithm>
@@ -513,6 +514,580 @@ void compute_bt_ir103_mean_2d_impl(const Grid& grid,
                 bt_sum += Kokkos::isfinite(bt_e) ? bt_e : 250.0;
             }
             out_bt(gj, gi) = static_cast<Real>(bt_sum * inv_ne);
+        });
+}
+
+// v5.3.7: On-demand 0-B permanent-VRAM 5-band x 2-g correlated-k TOA outgoing longwave radiation [W m^-2]
+// matching radiation_column.hpp's Planck LUT, P3 2-cat ice/liquid + CB2002 sub-grid cloud optics,
+// fine-mode smoke LW absorption, and conservative maximum-random cloud overlap (0 per-thread stack arrays!).
+struct ForecastOlrContext {
+    double cp_rd = 3.5;
+    double p0_d  = 100000.0;
+    bool has_nc    = false;
+    bool has_i1m   = false;
+    bool has_2cat  = false;
+    bool has_smoke = false;
+    bool has_tke   = false;
+    bool has_pblh  = false;
+    ReferenceState::RefView th_bar, pi_bar, rho_bar;
+    Grid::MetricView dz_s;
+    View4D<Real> thp, pip, qv, tke;
+    View4D<StorageReal> qc, nc, qi, qir, bir, ni, qi2, q_smoke;
+    View3D<Real> pblh;
+
+    ECHO_INLINE void eval_layer_lw(int e, int k, int nz, int gj, int gi, Real smoke_cap_scale,
+                                   Real& T_k, Real& u_h2o_pb, Real& u_air_pb,
+                                   Real& u_cont, Real& u_o3_spf,
+                                   Real& cf_out, Real& tr_cld_lw_out) const {
+        const Real p0_r  = static_cast<Real>(p0_d);
+        const Real g_r   = Real(phys::g);
+        const Real cp_r  = Real(phys::cp);
+        const Real lv_r  = Real(phys::Lv);
+        const Real rv_m1 = Real(phys::rv_rd_m1);
+
+        const Real pi_k  = Kokkos::max(Real(0.05), pi_bar(k, gj, gi) + pip(e, k, gj, gi));
+        const Real s_pi  = Kokkos::sqrt(pi_k);
+        const Real pf_k  = pi_k * pi_k * pi_k * s_pi;
+        const Real s_pf  = Kokkos::sqrt(pf_k);
+        const Real p_k   = p0_r * pf_k;
+        const Real th_c  = th_bar(k, gj, gi) + thp(e, k, gj, gi);
+        T_k              = Kokkos::max(Real(170.0), Kokkos::min(Real(350.0), th_c * pi_k));
+        const Real dz_k  = dz_s(k, gj, gi);
+        const Real air_m = rho_bar(k, gj, gi) * dz_k;
+        const Real qv_k  = Kokkos::max(Real(0.0), qv(e, k, gj, gi));
+        const Real qc_k  = Kokkos::max(Real(0.0), static_cast<Real>(qc(e, k, gj, gi)));
+        const Real h2o_m = qv_k * air_m;
+
+        const Real p_broad = s_pf * Kokkos::sqrt(s_pf) * Kokkos::sqrt(Real(260.0) / T_k);
+        const Real e_h2o   = (qv_k / (static_cast<Real>(phys::eps_v) + qv_k)) * pf_k;
+        const Real t_cont  = radiation::rad_fast_exp(Kokkos::max(
+            Real(-3.0), Kokkos::min(Real(3.0), Real(1800.0) * (Real(1.0) / T_k - Real(1.0 / 296.0)))));
+        u_cont   = h2o_m * e_h2o * t_cont;
+        u_o3_spf = radiation::ozone_mmr_profile(pf_k) * air_m * s_pf;
+        u_h2o_pb = h2o_m * p_broad;
+        u_air_pb = air_m * p_broad;
+
+        Real t_lw_liq = Real(0.0);
+        if (qc_k > Real(1.0e-10)) {
+            Real r_eff_c = Real(1.0e-5);
+            if (has_nc) {
+                const Real nc_k = static_cast<Real>(nc(e, k, gj, gi));
+                if (nc_k > Real(1.0e3)) {
+                    const Real r_v = Kokkos::cbrt(
+                        Real(3.0) * qc_k / (Real(4.0) * static_cast<Real>(phys::pi_num) * Real(1000.0) * nc_k));
+                    r_eff_c = Kokkos::max(Real(4.0e-6), Kokkos::min(Real(2.5e-5), Real(1.08) * r_v));
+                }
+            }
+            t_lw_liq = Real(1.3) * (qc_k * air_m) / (Real(1000.0) * r_eff_c);
+        }
+
+        Real t_lw_ice = Real(0.0);
+        const Real qi_k = Kokkos::max(Real(0.0), static_cast<Real>(qi(e, k, gj, gi)));
+        if (qi_k > Real(1.0e-10)) {
+            Real rho_eff = Real(200.0);
+            Real r_eff_i = Real(4.0e-5);
+            if (has_i1m) {
+                const Real qir_k = Kokkos::min(qi_k, Kokkos::max(Real(0.0), static_cast<Real>(qir(e, k, gj, gi))));
+                const Real bir_k = Kokkos::max(Real(0.0), static_cast<Real>(bir(e, k, gj, gi)));
+                const Real ni_k  = Kokkos::max(Real(1.0), static_cast<Real>(ni(e, k, gj, gi)));
+                const Real fr    = qir_k / qi_k;
+                const Real rho_r = (bir_k > Real(1.0e-15) && qir_k > Real(1.0e-10))
+                                       ? Kokkos::max(Real(50.0), Kokkos::min(Real(900.0), qir_k / bir_k))
+                                       : Real(300.0);
+                rho_eff = (Real(1.0) - fr) * Real(100.0) + fr * rho_r;
+                const Real d_i = Kokkos::cbrt(
+                    Real(6.0) * (qi_k / ni_k) / (static_cast<Real>(phys::pi_num) * rho_eff));
+                r_eff_i = Kokkos::max(Real(1.5e-5), Kokkos::min(Real(3.0e-3), Real(0.5) * d_i));
+            }
+            t_lw_ice = (qi_k * air_m) / (rho_eff * r_eff_i);
+        }
+        Real qi2_k = Real(0.0);
+        if (has_2cat) {
+            qi2_k = Kokkos::max(Real(0.0), static_cast<Real>(qi2(e, k, gj, gi)));
+            if (qi2_k > Real(1.0e-10)) {
+                t_lw_ice += (qi2_k * air_m) / (Real(700.0) * Real(1.5e-4));
+            }
+        }
+
+        const Real q_cond = qc_k + qi_k + qi2_k;
+        Real cf   = (q_cond > Real(1.0e-7)) ? Kokkos::min(Real(1.0), q_cond / Real(4.0e-5)) : Real(0.0);
+        Real t_lw = t_lw_liq + t_lw_ice;
+
+        const Real sub_wt = Kokkos::max(Real(0.0), Real(1.0) - q_cond / Real(4.0e-5));
+        if (qv_k > Real(1.0e-6) && sub_wt > Real(0.01)) {
+            Real z_c = Real(0.0);
+            for (int kk = 0; kk < k; ++kk) z_c += dz_s(kk, gj, gi);
+            z_c += Real(0.5) * dz_k;
+
+            const int km = (k > 0) ? (k - 1) : 0;
+            const int kp = (k + 1 < nz) ? (k + 1) : (nz - 1);
+            const Real dz_m = dz_s(km, gj, gi);
+            const Real dz_p = dz_s(kp, gj, gi);
+            const Real z_m  = (k > 0) ? (z_c - Real(0.5) * (dz_k + dz_m)) : z_c;
+            const Real z_p  = (k + 1 < nz) ? (z_c + Real(0.5) * (dz_k + dz_p)) : z_c;
+
+            auto eval_thl_qt_thv = [&](int idx, Real& thl_o, Real& qt_o, Real& thv_o) {
+                const Real pi_i = Kokkos::max(Real(0.05), pi_bar(idx, gj, gi) + pip(e, idx, gj, gi));
+                const Real th_i = th_bar(idx, gj, gi) + thp(e, idx, gj, gi);
+                const Real qv_i = Kokkos::max(Real(0.0), qv(e, idx, gj, gi));
+                const Real qc_i = Kokkos::max(Real(0.0), static_cast<Real>(qc(e, idx, gj, gi)));
+                thl_o = (qc_i > Real(1.0e-12)) ? (th_i - (lv_r / (cp_r * pi_i)) * qc_i) : th_i;
+                qt_o  = qv_i + qc_i;
+                thv_o = th_i * (Real(1.0) + rv_m1 * qv_i - qc_i);
+            };
+            Real thl_c = Real(0.0), qt_c = Real(0.0), thv_c = Real(0.0);
+            Real thl_m = Real(0.0), qt_m = Real(0.0), thv_m = Real(0.0);
+            Real thl_p = Real(0.0), qt_p = Real(0.0), thv_p = Real(0.0);
+            eval_thl_qt_thv(k,  thl_c, qt_c, thv_c);
+            eval_thl_qt_thv(km, thl_m, qt_m, thv_m);
+            eval_thl_qt_thv(kp, thl_p, qt_p, thv_p);
+
+            const Real inv_dz  = Real(1.0) / Kokkos::max(Real(1.0), z_p - z_m);
+            const Real dthl_dz = (thl_p - thl_m) * inv_dz;
+            const Real dqt_dz  = (qt_p - qt_m) * inv_dz;
+            const Real n2_loc  = (g_r / Kokkos::max(Real(140.0), thv_c)) * (thv_p - thv_m) * inv_dz;
+            const Real e_k     = has_tke ? Kokkos::max(Real(1.0e-4), tke(e, k, gj, gi)) : Real(0.01);
+            const Real h_pbl   = has_pblh ? pblh(e, gj, gi) : Real(1000.0);
+            const Real h_eff   = (z_c <= h_pbl && e_k > Real(0.12))
+                                     ? Kokkos::max(Real(100.0), Kokkos::min(Real(1000.0), h_pbl))
+                                     : Real(1000.0);
+            const Real qs_l = radiation::qsat_liquid(T_k, p_k);
+            const auto sv_l = turbulence::pbl_subgrid_sigma_s(
+                T_k, pi_k, qs_l, z_c, e_k, dthl_dz, dqt_dz, n2_loc, h_eff);
+            Real qs      = qs_l;
+            Real ext_sub = Real(150.0);
+            Real sigma_s = sv_l.sigma_s;
+            Real a_l_eff = sv_l.a_l;
+            if (T_k < Real(269.15)) {
+                const Real tc   = T_k - Real(273.15);
+                const Real es_i = Real(611.2) * radiation::rad_fast_exp(
+                    Real(21.875) * tc / Kokkos::max(Real(30.0), T_k - Real(7.66)));
+                const Real qs_i = static_cast<Real>(phys::eps_v) * es_i / Kokkos::max(Real(100.0), p_k - es_i);
+                const Real f_wbf = Real(1.0) / (Real(1.0) + e_k / Real(0.12));
+                const Real fi_bl = sv_l.f_stab * f_wbf *
+                                   Kokkos::max(Real(0.0), Kokkos::min(Real(0.75), (Real(269.15) - T_k) / Real(15.0)));
+                const Real fi_cold = (T_k < Real(248.15))
+                                         ? Kokkos::min(Real(1.0), (Real(248.15) - T_k) * Real(0.05))
+                                         : Real(0.0);
+                const Real fi = Kokkos::max(fi_bl, fi_cold);
+                if (fi > Real(1.0e-4)) {
+                    const Real w_cir   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(253.15) - T_k) / Real(20.0)));
+                    const Real ext_ice = Real(60.0) - Real(35.0) * w_cir;
+                    qs      = (Real(1.0) - fi) * qs_l + fi * qs_i;
+                    ext_sub = (Real(1.0) - fi) * Real(150.0) + fi * ext_ice;
+                    const auto sv_m = turbulence::pbl_subgrid_sigma_s(
+                        T_k, pi_k, qs, z_c, e_k, dthl_dz, dqt_dz, n2_loc, h_eff);
+                    sigma_s = sv_m.sigma_s;
+                    a_l_eff = sv_m.a_l;
+                }
+            }
+            const Real q1 = a_l_eff * (qt_c - qs) / Kokkos::max(Real(1.0e-7), sigma_s);
+            Real cf_sub = Real(0.0), ql_norm = Real(0.0);
+            turbulence::cb2002_cloud_pdf(q1, cf_sub, ql_norm);
+            if (cf_sub > Real(0.0)) {
+                if (cf_sub > cf) cf = cf_sub;
+                const Real lwp_sub = sub_wt * ql_norm * sigma_s * air_m;
+                t_lw += Real(0.75) * Kokkos::min(Real(8.0), ext_sub * lwp_sub);
+            }
+        }
+
+        cf_out = cf;
+        if (cf > Real(1.0e-4)) {
+            const Real inv_cf   = Real(1.0) / Kokkos::max(Real(0.05), cf);
+            const Real tau_lw_k = Kokkos::min(Real(60.0), t_lw * inv_cf);
+            tr_cld_lw_out = radiation::rad_fast_exp(-Kokkos::min(Real(25.0), Real(1.66) * tau_lw_k));
+        } else {
+            tr_cld_lw_out = Real(1.0);
+        }
+        (void)smoke_cap_scale;
+    }
+
+    ECHO_INLINE double eval_member_olr(int e, int nz, int gj, int gi,
+                                       Real ts_k, Real em_sfc) const {
+        constexpr Real lw_gw0 = Real(0.60), lw_gw1 = Real(0.40);
+        constexpr Real lw_kh2o[5][2] = {
+            {Real(0.235),  Real(6.00)},
+            {Real(0.026),  Real(0.85)},
+            {Real(0.0012), Real(0.014)},
+            {Real(0.38),   Real(7.00)},
+            {Real(0.02),   Real(0.30)}
+        };
+        constexpr Real lw_kco2[5][2] = {
+            {Real(1.5e-6), Real(8.0e-6)},
+            {Real(8.9e-5), Real(1.2e-3)},
+            {Real(1.0e-6), Real(6.0e-6)},
+            {Real(1.0e-6), Real(5.0e-6)},
+            {Real(2.5e-5), Real(2.5e-4)}
+        };
+        constexpr Real lw_kcont_up[5] = {Real(0.25), Real(0.12), Real(0.76), Real(0.04), Real(0.0)};
+        constexpr Real lw_kcont_dn[5] = {Real(0.25), Real(0.12), Real(0.58), Real(0.04), Real(0.0)};
+        constexpr Real lw_d_up        = Real(1.66);
+        constexpr Real lw_d_dn        = Real(1.95);
+        constexpr Real lw_ko3_b2      = Real(132.0);
+        const Real exp_m25            = radiation::rad_fast_exp(Real(-25.0));
+
+        Real smoke_cap_scale = Real(1.0);
+        bool col_has_smoke   = false;
+        if (has_smoke) {
+            Real tau550_col = Real(0.0);
+            for (int k = 0; k < nz; ++k) {
+                const Real qs_k = Kokkos::max(Real(0.0), static_cast<Real>(q_smoke(e, k, gj, gi)));
+                if (qs_k > Real(1.0e-12)) {
+                    tau550_col += radiation::SMOKE_EXT_550 * qs_k * (rho_bar(k, gj, gi) * dz_s(k, gj, gi));
+                }
+            }
+            if (tau550_col > Real(1.0e-7)) {
+                col_has_smoke = true;
+                if (tau550_col > radiation::SMOKE_AOD_CAP) {
+                    smoke_cap_scale = radiation::SMOKE_AOD_CAP / tau550_col;
+                }
+            }
+        }
+
+        const Real ts2   = ts_k * ts_k;
+        const Real b_sfc = radiation::SIGMA_SB * ts2 * ts2;
+        Real w_sfc[5];
+        radiation::planck_band_weights(ts_k, w_sfc);
+
+        double olr_tot = 0.0;
+        for (int b = 0; b < 5; ++b) {
+            const Real b_sfc_b  = w_sfc[b] * b_sfc;
+            const bool has_cont = (b < 4);
+            const bool has_o3   = (b == 2);
+            const Real kh0 = lw_kh2o[b][0], kh1 = lw_kh2o[b][1];
+            const Real kc0 = lw_kco2[b][0], kc1 = lw_kco2[b][1];
+            const Real kcnt_up = lw_kcont_up[b];
+            const Real kcnt_dn = lw_kcont_dn[b];
+
+            // Pass 1 (top-down, scalar registers only): exact max-random overlap downward LW flux at surface
+            Real f0_dn_clr = Real(0.0), f0_dn_cld = Real(0.0);
+            Real f1_dn_clr = Real(0.0), f1_dn_cld = Real(0.0);
+            Real c_prev = Real(0.0);
+            Real c0_sfc = Real(0.0);
+            for (int k = nz - 1; k >= 0; --k) {
+                Real Tk = Real(0.0), uh_pb = Real(0.0), ua_pb = Real(0.0);
+                Real u_cnt = Real(0.0), u_o3 = Real(0.0), ck = Real(0.0), tr_cld_lw = Real(1.0);
+                eval_layer_lw(e, k, nz, gj, gi, smoke_cap_scale,
+                              Tk, uh_pb, ua_pb, u_cnt, u_o3, ck, tr_cld_lw);
+                if (k == 0) c0_sfc = ck;
+                Real tau_common = has_cont ? (kcnt_dn * u_cnt) : Real(0.0);
+                if (has_o3) tau_common += lw_ko3_b2 * u_o3;
+                if (col_has_smoke) {
+                    const Real qs_k = Kokkos::max(Real(0.0), static_cast<Real>(q_smoke(e, k, gj, gi)));
+                    if (qs_k > Real(1.0e-12)) {
+                        tau_common += radiation::smoke_lw_tau(
+                            smoke_cap_scale * radiation::SMOKE_EXT_550 * qs_k * (rho_bar(k, gj, gi) * dz_s(k, gj, gi)));
+                    }
+                }
+                const Real tr0_clr = radiation::rad_fast_exp(-Kokkos::min(Real(25.0), lw_d_dn * (kh0 * uh_pb + kc0 * ua_pb + tau_common)));
+                const Real tr1_clr = radiation::rad_fast_exp(-Kokkos::min(Real(25.0), lw_d_dn * (kh1 * uh_pb + kc1 * ua_pb + tau_common)));
+                const Real tr0_cld = (ck > Real(1.0e-4)) ? Kokkos::max(exp_m25, tr0_clr * tr_cld_lw) : tr0_clr;
+                const Real tr1_cld = (ck > Real(1.0e-4)) ? Kokkos::max(exp_m25, tr1_clr * tr_cld_lw) : tr1_clr;
+
+                const Real p_cc = (c_prev > Real(1.0e-6)) ? (Kokkos::min(c_prev, ck) / c_prev) : Real(0.0);
+                const Real p_0c = (c_prev < Real(1.0) - Real(1.0e-6))
+                                      ? (Kokkos::max(Real(0.0), ck - c_prev) / (Real(1.0) - c_prev))
+                                      : Real(0.0);
+                const Real in0_cld = p_cc * f0_dn_cld + p_0c * f0_dn_clr;
+                const Real in0_clr = (Real(1.0) - p_cc) * f0_dn_cld + (Real(1.0) - p_0c) * f0_dn_clr;
+                const Real in1_cld = p_cc * f1_dn_cld + p_0c * f1_dn_clr;
+                const Real in1_clr = (Real(1.0) - p_cc) * f1_dn_cld + (Real(1.0) - p_0c) * f1_dn_clr;
+
+                const Real b_em = radiation::planck_band_emission(Tk, b);
+                const Real b0_k = lw_gw0 * b_em;
+                const Real b1_k = lw_gw1 * b_em;
+                f0_dn_clr = tr0_clr * in0_clr + (Real(1.0) - tr0_clr) * (Real(1.0) - ck) * b0_k;
+                f0_dn_cld = tr0_cld * in0_cld + (Real(1.0) - tr0_cld) * ck * b0_k;
+                f1_dn_clr = tr1_clr * in1_clr + (Real(1.0) - tr1_clr) * (Real(1.0) - ck) * b1_k;
+                f1_dn_cld = tr1_cld * in1_cld + (Real(1.0) - tr1_cld) * ck * b1_k;
+                c_prev = ck;
+            }
+
+            // Surface emission + reflection partitioned into layer-0 clear/cloudy subcolumns
+            Real f0_up_clr = em_sfc * (Real(1.0) - c0_sfc) * (lw_gw0 * b_sfc_b) + (Real(1.0) - em_sfc) * f0_dn_clr;
+            Real f0_up_cld = em_sfc * c0_sfc * (lw_gw0 * b_sfc_b) + (Real(1.0) - em_sfc) * f0_dn_cld;
+            Real f1_up_clr = em_sfc * (Real(1.0) - c0_sfc) * (lw_gw1 * b_sfc_b) + (Real(1.0) - em_sfc) * f1_dn_clr;
+            Real f1_up_cld = em_sfc * c0_sfc * (lw_gw1 * b_sfc_b) + (Real(1.0) - em_sfc) * f1_dn_cld;
+
+            // Pass 2 (bottom-up, scalar registers only): exact max-random overlap upward LW flux to TOA
+            c_prev = c0_sfc;
+            for (int k = 0; k < nz; ++k) {
+                Real Tk = Real(0.0), uh_pb = Real(0.0), ua_pb = Real(0.0);
+                Real u_cnt = Real(0.0), u_o3 = Real(0.0), ck = Real(0.0), tr_cld_lw = Real(1.0);
+                eval_layer_lw(e, k, nz, gj, gi, smoke_cap_scale,
+                              Tk, uh_pb, ua_pb, u_cnt, u_o3, ck, tr_cld_lw);
+                Real in0_cld = f0_up_cld, in0_clr = f0_up_clr;
+                Real in1_cld = f1_up_cld, in1_clr = f1_up_clr;
+                if (k > 0) {
+                    const Real p_cc = (c_prev > Real(1.0e-6)) ? (Kokkos::min(c_prev, ck) / c_prev) : Real(0.0);
+                    const Real p_0c = (c_prev < Real(1.0) - Real(1.0e-6))
+                                          ? (Kokkos::max(Real(0.0), ck - c_prev) / (Real(1.0) - c_prev))
+                                          : Real(0.0);
+                    in0_cld = p_cc * f0_up_cld + p_0c * f0_up_clr;
+                    in0_clr = (Real(1.0) - p_cc) * f0_up_cld + (Real(1.0) - p_0c) * f0_up_clr;
+                    in1_cld = p_cc * f1_up_cld + p_0c * f1_up_clr;
+                    in1_clr = (Real(1.0) - p_cc) * f1_up_cld + (Real(1.0) - p_0c) * f1_up_clr;
+                }
+
+                Real tau_common = has_cont ? (kcnt_up * u_cnt) : Real(0.0);
+                if (has_o3) tau_common += lw_ko3_b2 * u_o3;
+                if (col_has_smoke) {
+                    const Real qs_k = Kokkos::max(Real(0.0), static_cast<Real>(q_smoke(e, k, gj, gi)));
+                    if (qs_k > Real(1.0e-12)) {
+                        tau_common += radiation::smoke_lw_tau(
+                            smoke_cap_scale * radiation::SMOKE_EXT_550 * qs_k * (rho_bar(k, gj, gi) * dz_s(k, gj, gi)));
+                    }
+                }
+                const Real tr0_clr = radiation::rad_fast_exp(-Kokkos::min(Real(25.0), lw_d_up * (kh0 * uh_pb + kc0 * ua_pb + tau_common)));
+                const Real tr1_clr = radiation::rad_fast_exp(-Kokkos::min(Real(25.0), lw_d_up * (kh1 * uh_pb + kc1 * ua_pb + tau_common)));
+                const Real tr0_cld = (ck > Real(1.0e-4)) ? Kokkos::max(exp_m25, tr0_clr * tr_cld_lw) : tr0_clr;
+                const Real tr1_cld = (ck > Real(1.0e-4)) ? Kokkos::max(exp_m25, tr1_clr * tr_cld_lw) : tr1_clr;
+
+                const Real b_em = radiation::planck_band_emission(Tk, b);
+                const Real b0_k = lw_gw0 * b_em;
+                const Real b1_k = lw_gw1 * b_em;
+                f0_up_clr = tr0_clr * in0_clr + (Real(1.0) - tr0_clr) * (Real(1.0) - ck) * b0_k;
+                f0_up_cld = tr0_cld * in0_cld + (Real(1.0) - tr0_cld) * ck * b0_k;
+                f1_up_clr = tr1_clr * in1_clr + (Real(1.0) - tr1_clr) * (Real(1.0) - ck) * b1_k;
+                f1_up_cld = tr1_cld * in1_cld + (Real(1.0) - tr1_cld) * ck * b1_k;
+                c_prev = ck;
+            }
+            olr_tot += static_cast<double>((f0_up_clr + f0_up_cld) + (f1_up_clr + f1_up_cld));
+        }
+        return olr_tot;
+    }
+};
+
+void compute_olr_mean_2d_impl(const Grid& grid,
+                              const ReferenceState& ref,
+                              const State& state,
+                              View2D<Real>& out_olr) {
+    const int ne = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
+    const int nz = grid.cfg.nz;
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+    const double inv_ne = 1.0 / static_cast<double>(ne);
+    const double cp_rd  = double(phys::cp) / double(phys::Rd);
+    const double p0_d   = double(phys::p0);
+    const bool has_nc    = (state.nc.size() > 0);
+    const bool has_i1m   = (state.ni.size() > 0 && state.qir.size() > 0 && state.bir.size() > 0);
+    const bool has_2cat  = state.has_p3_2cat();
+    const bool has_smoke = (state.q_smoke.size() > 0);
+    const bool has_tke   = (state.tke.size() > 0);
+    const bool has_pblh  = (state.sfc.pblh.size() > 0);
+    const bool has_ice_f = (state.sfc.ice_frac.size() > 0);
+
+    auto tskin   = state.sfc.t_skin;
+    auto lm      = state.sfc.land_mask;
+    auto snow    = state.sfc.snow_swe;
+    auto em_lnd  = state.sfc.emiss_land;
+    auto ice_frc = state.sfc.ice_frac;
+
+    const ForecastOlrContext ctx{
+        cp_rd, p0_d, has_nc, has_i1m, has_2cat, has_smoke, has_tke, has_pblh,
+        ref.theta_bar, ref.pi_bar, ref.rho_bar, grid.dz_s,
+        state.theta_p, state.pi_p, state.qv, state.tke,
+        state.qc, state.nc, state.qi, state.qir, state.bir, state.ni,
+        state.qi2, state.q_smoke, state.sfc.pblh};
+
+    Kokkos::parallel_for(
+        "fw.olr_mean",
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {ng, ng}, {ng + ny, ng + nx}),
+        KOKKOS_LAMBDA(int gj, int gi) {
+            const Real f_land  = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), lm(gj, gi)));
+            const Real f_ice   = has_ice_f
+                                     ? ((Real(1.0) - f_land) * Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), ice_frc(gj, gi))))
+                                     : Real(0.0);
+            const Real f_wat   = Kokkos::max(Real(0.0), Real(1.0) - f_land - f_ice);
+            const Real em_base = Kokkos::max(Real(0.85), Kokkos::min(Real(0.995), em_lnd(gj, gi)));
+            double olr_sum = 0.0;
+            for (int e = 0; e < ne; ++e) {
+                const Real f_sn  = Kokkos::min(Real(1.0), Kokkos::max(Real(0.0), snow(e, gj, gi)) / Real(25.0));
+                const Real f_sem = Kokkos::max(Real(0.0), (f_sn - Real(0.2)) / Real(0.8));
+                const Real em_l  = em_base + f_sem * Kokkos::max(Real(0.0), Real(0.985) - em_base);
+                const Real em_s  = f_land * em_l + f_ice * Real(0.97) + f_wat * Real(0.985);
+                const Real ts_r  = tskin(e, gj, gi);
+                const Real ts_k  = Kokkos::isfinite(ts_r) ? Kokkos::max(Real(180.0), Kokkos::min(Real(350.0), ts_r)) : Real(275.0);
+                const double olr_e = ctx.eval_member_olr(e, nz, gj, gi, ts_k, em_s);
+                olr_sum += Kokkos::isfinite(olr_e) ? olr_e : 240.0;
+            }
+            out_olr(gj, gi) = static_cast<Real>(olr_sum * inv_ne);
+        });
+}
+
+// v5.3.7: Exact hydrostatic surface air pressure [Pa] reduced from k=0 scalar center to z_w(0).
+void compute_p_sfc_mean_2d_impl(const Grid& grid,
+                                const ReferenceState& ref,
+                                const State& state,
+                                View2D<Real>& out_psfc) {
+    const int ne = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+    const double inv_ne = 1.0 / static_cast<double>(ne);
+    const double p0_d   = double(phys::p0);
+    const double g_cp   = double(phys::g) / double(phys::cp);
+    const double cp_rd  = double(phys::cp) / double(phys::Rd);
+    const double rv_m1  = double(phys::rv_rd_m1);
+
+    auto z_s   = grid.z_s;
+    auto z_w   = grid.z_w;
+    auto thbar = ref.theta_bar;
+    auto pibar = ref.pi_bar;
+    auto thp   = state.theta_p;
+    auto pip   = state.pi_p;
+    auto qv    = state.qv;
+
+    Kokkos::parallel_for(
+        "fw.p_sfc_mean",
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {ng, ng}, {ng + ny, ng + nx}),
+        KOKKOS_LAMBDA(int gj, int gi) {
+            const double dz0 = Kokkos::max(0.0, static_cast<double>(z_s(0, gj, gi) - z_w(0, gj, gi)));
+            double ps_sum = 0.0;
+            for (int e = 0; e < ne; ++e) {
+                const double pi0  = Kokkos::max(0.05, static_cast<double>(pibar(0, gj, gi) + pip(e, 0, gj, gi)));
+                const double qv0  = Kokkos::max(0.0, static_cast<double>(qv(e, 0, gj, gi)));
+                const double thv0 = Kokkos::max(
+                    150.0, static_cast<double>(thbar(0, gj, gi) + thp(e, 0, gj, gi)) * (1.0 + rv_m1 * qv0));
+                const double pi_sfc = pi0 + g_cp * dz0 / thv0;
+                const double ps_e   = p0_d * Kokkos::pow(pi_sfc, cp_rd);
+                ps_sum += Kokkos::isfinite(ps_e) ? ps_e : p0_d;
+            }
+            out_psfc(gj, gi) = static_cast<Real>(ps_sum * inv_ne);
+        });
+}
+
+// v5.3.7: WMO / NCEP HRRR Shuell (1952) / Benjamin-Miller (1990) MSLP [Pa] anchored at 150 m AGL
+// virtual temperature (immune to shallow nocturnal 2 m valley inversions) with warm-plateau cap.
+void compute_mslp_mean_2d_impl(const Grid& grid,
+                               const ReferenceState& ref,
+                               const State& state,
+                               View2D<Real>& out_mslp) {
+    const int ne = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
+    const int nz = grid.cfg.nz;
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+    const double inv_ne = 1.0 / static_cast<double>(ne);
+    const double p0_d   = double(phys::p0);
+    const double g_d    = double(phys::g);
+    const double rd_d   = double(phys::Rd);
+    const double g_cp   = g_d / double(phys::cp);
+    const double cp_rd  = double(phys::cp) / rd_d;
+    const double rv_m1  = double(phys::rv_rd_m1);
+
+    auto z_s    = grid.z_s;
+    auto z_w    = grid.z_w;
+    auto h_topo = grid.h_topo;
+    auto thbar  = ref.theta_bar;
+    auto pibar  = ref.pi_bar;
+    auto thp    = state.theta_p;
+    auto pip    = state.pi_p;
+    auto qv     = state.qv;
+
+    Kokkos::parallel_for(
+        "fw.mslp_mean",
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {ng, ng}, {ng + ny, ng + nx}),
+        KOKKOS_LAMBDA(int gj, int gi) {
+            const double z0_w  = static_cast<double>(z_w(0, gj, gi));
+            const double dz0   = Kokkos::max(0.0, static_cast<double>(z_s(0, gj, gi)) - z0_w);
+            const double h_sfc = static_cast<double>(h_topo(gj, gi));
+
+            int k_lo = 0, k_hi = 0;
+            double z_lo = dz0, z_hi = dz0;
+            for (int k = 0; k < nz; ++k) {
+                const double zk = Kokkos::max(0.0, static_cast<double>(z_s(k, gj, gi)) - z0_w);
+                if (zk <= 150.0) {
+                    k_lo = k;
+                    z_lo = zk;
+                }
+                k_hi = k;
+                z_hi = zk;
+                if (zk >= 150.0) break;
+            }
+            const double w_hi = (k_hi > k_lo && (z_hi - z_lo) > 1.0e-3)
+                                    ? Kokkos::max(0.0, Kokkos::min(1.0, (150.0 - z_lo) / (z_hi - z_lo)))
+                                    : 0.0;
+            const double z_ref_agl = (1.0 - w_hi) * z_lo + w_hi * z_hi;
+
+            double mslp_sum = 0.0;
+            for (int e = 0; e < ne; ++e) {
+                const double pi0  = Kokkos::max(0.05, static_cast<double>(pibar(0, gj, gi) + pip(e, 0, gj, gi)));
+                const double qv0  = Kokkos::max(0.0, static_cast<double>(qv(e, 0, gj, gi)));
+                const double thv0 = Kokkos::max(
+                    150.0, static_cast<double>(thbar(0, gj, gi) + thp(e, 0, gj, gi)) * (1.0 + rv_m1 * qv0));
+                const double pi_sfc = pi0 + g_cp * dz0 / thv0;
+                const double p_sfc  = p0_d * Kokkos::pow(pi_sfc, cp_rd);
+
+                double mslp_e = p_sfc;
+                if (Kokkos::abs(h_sfc) > 1.0e-3) {
+                    auto eval_tv_k = [&](int kk) -> double {
+                        const double pik = Kokkos::max(0.05, static_cast<double>(pibar(kk, gj, gi) + pip(e, kk, gj, gi)));
+                        const double thk = static_cast<double>(thbar(kk, gj, gi) + thp(e, kk, gj, gi));
+                        const double qvk = Kokkos::max(0.0, static_cast<double>(qv(e, kk, gj, gi)));
+                        const double tk  = Kokkos::max(160.0, Kokkos::min(340.0, thk * pik));
+                        return tk * (1.0 + rv_m1 * qvk);
+                    };
+                    const double tv_ref = (k_hi > k_lo)
+                                              ? ((1.0 - w_hi) * eval_tv_k(k_lo) + w_hi * eval_tv_k(k_hi))
+                                              : eval_tv_k(k_lo);
+                    const double tv_sfc = tv_ref + 0.0065 * z_ref_agl;
+                    double tv_msl       = tv_sfc + 0.0065 * h_sfc;
+                    // WMO Shuell (1952) warm-plateau cap (290.5 K) prevents high-terrain summer thermal-low blowup
+                    if (tv_sfc <= 290.5 && tv_msl > 290.5) {
+                        tv_msl = 290.5;
+                    } else if (tv_sfc > 290.5 && tv_msl > 290.5) {
+                        const double d_warm = tv_sfc - 290.5;
+                        tv_msl = 290.5 - 0.005 * d_warm * d_warm;
+                    }
+                    const double tv_bar = Kokkos::max(180.0, 0.5 * (tv_sfc + tv_msl));
+                    mslp_e = p_sfc * Kokkos::exp((g_d * h_sfc) / (rd_d * tv_bar));
+                }
+                mslp_sum += Kokkos::isfinite(mslp_e) ? mslp_e : p0_d;
+            }
+            out_mslp(gj, gi) = static_cast<Real>(mslp_sum * inv_ne);
+        });
+}
+
+// v5.3.7: Physical snowpack thickness [m] = snow_swe / clamp(rho_snow, 80, 450) over land.
+void compute_snow_depth_m_mean_2d_impl(const Grid& grid,
+                                       const State& state,
+                                       View2D<Real>& out_snod) {
+    const int ne = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
+    const int ny = grid.cfg.ny;
+    const int nx = grid.cfg.nx;
+    const int ng = grid.cfg.ng;
+    const double inv_ne = 1.0 / static_cast<double>(ne);
+    const bool has_rho  = (state.sfc.rho_snow.size() > 0);
+
+    auto lm       = state.sfc.land_mask;
+    auto snow_swe = state.sfc.snow_swe;
+    auto rho_snow = state.sfc.rho_snow;
+
+    Kokkos::parallel_for(
+        "fw.snow_depth_m_mean",
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {ng, ng}, {ng + ny, ng + nx}),
+        KOKKOS_LAMBDA(int gj, int gi) {
+            const bool is_land = (static_cast<double>(lm(gj, gi)) >= 0.5);
+            double snod_sum = 0.0;
+            if (is_land) {
+                for (int e = 0; e < ne; ++e) {
+                    const double swe = static_cast<double>(snow_swe(e, gj, gi));
+                    if (Kokkos::isfinite(swe) && swe > 0.0) {
+                        const double rr  = has_rho ? static_cast<double>(rho_snow(e, gj, gi)) : 250.0;
+                        const double rho = (Kokkos::isfinite(rr) && rr > 1.0)
+                                               ? Kokkos::max(80.0, Kokkos::min(450.0, rr))
+                                               : 250.0;
+                        snod_sum += swe / rho;
+                    }
+                }
+            }
+            out_snod(gj, gi) = static_cast<Real>(snod_sum * inv_ne);
         });
 }
 
@@ -1836,8 +2411,9 @@ void LBCStreamer::close() {
     cv_u_ = cv_v_ = cv_th_ = cv_qv_ = cv_pi_ = {};
 }
 
-bool LBCStreamer::open(const std::string& path, const Grid& grid) {
+bool LBCStreamer::open(const std::string& path, const Grid& grid, int davies_width) {
     close();
+    (void)davies_width;
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
     {
     std::lock_guard<std::recursive_mutex> lk(netcdf_io_mutex());
@@ -1962,7 +2538,7 @@ bool LBCStreamer::open(const std::string& path, const Grid& grid) {
     h_zw_     = grid.host_z_w();
     has_z0_eff_ = false;
 
-    const int rim_w = cfg_.ng + std::max(is_compact_ ? n_rim_ : 0, 16);
+    const int rim_w = cfg_.ng + std::max({is_compact_ ? n_rim_ : 0, std::max(0, davies_width) + 6, 16});
     const int nys = is_compact_ ? ny_syn_ : std::max(2, (cfg_.ny + 7) / 8);
     const int nxs = is_compact_ ? nx_syn_ : std::max(2, (cfg_.nx + 7) / 8);
     const Real sy = (cfg_.ny > 1 && nys > 1)
@@ -4138,6 +4714,132 @@ void compute_2d_marginal_norm_y(int ny, int nx, int n_passes, double beta_nom,
     }
 }
 
+// v5.3.7 A3c: Exact per-cell Joint-2D marginal normalization
+//   norm_2d(j, i) = 1 / || (S_x^{(1)} S_y^{(1)})^{n_passes} e_{j, i} ||_2
+// for the interleaved 2D mask- & terrain-aware surface operator
+//   B_sfc^{1/2} = D_2D (S_y^{(1)} S_x^{(1)})^{n_passes} Sigma,
+//   B_sfc^{1/2 T} = Sigma (S_x^{(1)} S_y^{(1)})^{n_passes} D_2D.
+// Probed in batched FP32 strided 2D combs (stride >= 64 cells, 3*l_cells collision-free margin)
+// and stored in FP64 norm_2d so <B^{1/2} x, y> == <x, B^{1/2 T} y> holds to machine epsilon (<1e-15)
+// while eliminating diagonal peninsula/bay/island variance anisotropy.
+void compute_2d_joint_norm_interleaved_sfc(int ny, int nx, int n_passes,
+                                           double beta_x, double beta_y,
+                                           const View2D<double>& cx, const View2D<double>& cp_x,
+                                           const View2D<double>& id_x,
+                                           const View2D<double>& cy, const View2D<double>& cp_y,
+                                           const View2D<double>& id_y,
+                                           View2D<double>& norm_2d) {
+    norm_2d = View2D<double>("var3d.norm2d_sfc", std::max(1, ny), std::max(1, nx));
+    if (ny <= 0 || nx <= 0) return;
+    const bool do_x = (nx > 1 && beta_x > 0.0 && n_passes > 0);
+    const bool do_y = (ny > 1 && beta_y > 0.0 && n_passes > 0);
+    if (!do_x && !do_y) {
+        Kokkos::deep_copy(norm_2d, 1.0);
+        return;
+    }
+
+    const int lx = do_x ? static_cast<int>(std::ceil(2.0 * std::sqrt(beta_x * static_cast<double>(n_passes)))) : 1;
+    const int ly = do_y ? static_cast<int>(std::ceil(2.0 * std::sqrt(beta_y * static_cast<double>(n_passes)))) : 1;
+    const int Kx = do_x ? std::min(nx, std::max(64, 3 * std::max(1, lx))) : 1;
+    const int Ky = do_y ? std::min(ny, std::max(64, 3 * std::max(1, ly))) : 1;
+    const int n_comb = Ky * Kx;
+    const int B_s = std::min(n_comb, 32);
+
+    View2D<float> cx_f("var3d.cxf_jn", ny, std::max(1, nx - 1));
+    View2D<float> cpx_f("var3d.cpxf_jn", ny, std::max(1, nx));
+    View2D<float> idx_f("var3d.idxf_jn", ny, std::max(1, nx));
+    View2D<float> cy_f("var3d.cyf_jn", std::max(1, ny - 1), nx);
+    View2D<float> cpy_f("var3d.cpyf_jn", std::max(1, ny), nx);
+    View2D<float> idy_f("var3d.idyf_jn", std::max(1, ny), nx);
+    if (do_x) {
+        Kokkos::parallel_for(
+            "var3d.jn_cast_x", make_policy_2d(ny, nx),
+            KOKKOS_LAMBDA(int j, int i) {
+                if (i < nx - 1) cx_f(j, i) = static_cast<float>(cx(j, i));
+                cpx_f(j, i) = static_cast<float>(cp_x(j, i));
+                idx_f(j, i) = static_cast<float>(id_x(j, i));
+            });
+    }
+    if (do_y) {
+        Kokkos::parallel_for(
+            "var3d.jn_cast_y", make_policy_2d(ny, nx),
+            KOKKOS_LAMBDA(int j, int i) {
+                if (j < ny - 1) cy_f(j, i) = static_cast<float>(cy(j, i));
+                cpy_f(j, i) = static_cast<float>(cp_y(j, i));
+                idy_f(j, i) = static_cast<float>(id_y(j, i));
+            });
+    }
+
+    View3D<float> work("var3d.jnorm_work", B_s, ny, nx);
+    auto n2_out = norm_2d;
+
+    auto run_x1 = [&](int s_cnt) {
+        if (!do_x) return;
+        Kokkos::parallel_for(
+            "var3d.jn_x1", make_policy_2d(s_cnt, ny),
+            KOKKOS_LAMBDA(int sb, int j) {
+                work(sb, j, 0) *= idx_f(j, 0);
+                for (int i = 1; i < nx; ++i) {
+                    work(sb, j, i) = (work(sb, j, i) + cx_f(j, i - 1) * work(sb, j, i - 1)) * idx_f(j, i);
+                }
+                for (int i = nx - 2; i >= 0; --i) {
+                    work(sb, j, i) -= cpx_f(j, i) * work(sb, j, i + 1);
+                }
+            });
+    };
+    auto run_y1 = [&](int s_cnt) {
+        if (!do_y) return;
+        Kokkos::parallel_for(
+            "var3d.jn_y1", make_policy_2d(s_cnt, nx),
+            KOKKOS_LAMBDA(int sb, int i) {
+                work(sb, 0, i) *= idy_f(0, i);
+                for (int j = 1; j < ny; ++j) {
+                    work(sb, j, i) = (work(sb, j, i) + cy_f(j - 1, i) * work(sb, j - 1, i)) * idy_f(j, i);
+                }
+                for (int j = ny - 2; j >= 0; --j) {
+                    work(sb, j, i) -= cpy_f(j, i) * work(sb, j + 1, i);
+                }
+            });
+    };
+
+    for (int c0 = 0; c0 < n_comb; c0 += B_s) {
+        const int s_cnt = std::min(B_s, n_comb - c0);
+        Kokkos::parallel_for(
+            "var3d.jn_init", make_policy_3d({0, 0, 0}, {s_cnt, ny, nx}),
+            KOKKOS_LAMBDA(int sb, int j, int i) {
+                const int cid = c0 + sb;
+                const int sy  = cid / Kx;
+                const int sx  = cid - sy * Kx;
+                work(sb, j, i) = (((j % Ky) == sy) && ((i % Kx) == sx)) ? 1.0f : 0.0f;
+            });
+        // Unnormalized adjoint (S_x^{(1)} S_y^{(1)})^{n_passes}: Y -> X repeated n_passes times
+        for (int p = 0; p < n_passes; ++p) {
+            run_y1(s_cnt);
+            run_x1(s_cnt);
+        }
+        // Unnormalized forward (S_y^{(1)} S_x^{(1)})^{n_passes}: X -> Y repeated n_passes times
+        for (int p = 0; p < n_passes; ++p) {
+            run_x1(s_cnt);
+            run_y1(s_cnt);
+        }
+        const int ny_tiles = (ny + Ky - 1) / Ky;
+        const int nx_tiles = (nx + Kx - 1) / Kx;
+        Kokkos::parallel_for(
+            "var3d.jn_gather", make_policy_3d({0, 0, 0}, {s_cnt, ny_tiles, nx_tiles}),
+            KOKKOS_LAMBDA(int sb, int ty, int tx) {
+                const int cid = c0 + sb;
+                const int sy  = cid / Kx;
+                const int sx  = cid - sy * Kx;
+                const int j   = ty * Ky + sy;
+                const int i   = tx * Kx + sx;
+                if (j < ny && i < nx) {
+                    const double dval = static_cast<double>(work(sb, j, i));
+                    n2_out(j, i) = (dval > 1.0e-20) ? (1.0 / Kokkos::sqrt(dval)) : 1.0;
+                }
+            });
+    }
+}
+
 // Packed control (ps + 4x3D [th,qv,u,v] on synoptic grid + 4x2D [t2,q2,u10,v10] on native grid)
 struct VarCtrl {
     View2D<double> ps;
@@ -4187,7 +4889,8 @@ struct VarAux {
     View2D<double> cx_sfc, cy_sfc;                 // Native 2D mask-aware & terrain-damped surface conductances
     View2D<double> cp_sfc_x, id_sfc_x;             // Native 2D surface precomputed Thomas along X
     View2D<double> cp_sfc_y, id_sfc_y;             // Native 2D surface precomputed Thomas along Y
-    View2D<double> norm_sfc_x, norm_sfc_y;         // Native 2D surface exact 1D marginal norms along X & Y
+    View2D<double> norm_sfc_2d;                    // Native 2D surface Joint-2D interleaved marginal norm D_2D
+    View2D<int>    lm_syn;                         // (ny_s, nx_s) 1=land (lm>=0.5), 0=water (lm<0.5) for masked prolongation
     View2D<double> q2m_scale;                      // (ny, nx) Clausius-Clapeyron 0.22*qsat(T2m)/bg_sigma_q2m diagonal weight
     View3D<double> sfc_obs_cov;                    // (2, ny, nx) local T2m/Q2m station coverage [0, 1] for PBL synoptic taper
     View2D<double> abi_j_pi, abi_j_th, abi_j_qv;   // (n_abi, nz) exact GOES ABI column Jacobians
@@ -4218,7 +4921,7 @@ struct VarEnsAux {
     View1D<double> cp_x, id_x, cp_y, id_y;
     View2D<double> cx_sfc, cy_sfc;
     View2D<double> cp_sfc_x, id_sfc_x, cp_sfc_y, id_sfc_y;
-    View2D<double> norm_sfc_x, norm_sfc_y;
+    View2D<double> norm_sfc_2d;
     View2D<double> yb_4d_pert; // (n_obs, ne) normalized 4D trajectory obs perturbations
     bool has_4d = false;
 };
@@ -4243,6 +4946,47 @@ ECHO_INLINE double sample_syn_2d(const View4D<double>& f, int comp, int k,
     const double wy = (ny_s > 1) ? Kokkos::max(0.0, Kokkos::min(1.0, fj - static_cast<double>(j0))) : 0.0;
     return (1.0 - wy) * ((1.0 - wx) * f(comp, k, j0, i0) + wx * f(comp, k, j0, i1)) +
            wy * ((1.0 - wx) * f(comp, k, j1, i0) + wx * f(comp, k, j1, i1));
+}
+
+// v5.3.7 A3a: Mask-gated 8 km -> 2 km synoptic bilinear prolongation below 1000 m AGL
+// (smoothly blending to unmasked synoptic prolongation across 1000..1500 m AGL, with unmasked
+// fallback only when all 4 surrounding synoptic corners have opposite land/water mask).
+// Eliminates 8 km land-corner bleed onto 2 km coastal/bay/harbor water cells!
+ECHO_INLINE double sample_syn_2d_masked(const View4D<double>& f, int comp, int k,
+                                        double x_m, double y_m, int ny_s, int nx_s,
+                                        double dx_s, double dy_s,
+                                        const View2D<int>& lm_syn, int target_is_land,
+                                        double z_agl, bool coast_block) {
+    const double val_raw = sample_syn_2d(f, comp, k, x_m, y_m, ny_s, nx_s, dx_s, dy_s);
+    if (!coast_block || z_agl >= 1500.0 ||
+        lm_syn.extent_int(0) != ny_s || lm_syn.extent_int(1) != nx_s) {
+        return val_raw;
+    }
+    const double fi = x_m / dx_s - 0.5;
+    const double fj = (ny_s > 1) ? (y_m / dy_s - 0.5) : 0.0;
+    const int i0 = Kokkos::max(0, Kokkos::min(nx_s - 1, static_cast<int>(Kokkos::floor(fi))));
+    const int i1 = Kokkos::min(nx_s - 1, i0 + 1);
+    const double wx = Kokkos::max(0.0, Kokkos::min(1.0, fi - static_cast<double>(i0)));
+    const int j0 = Kokkos::max(0, Kokkos::min(ny_s - 1, static_cast<int>(Kokkos::floor(fj))));
+    const int j1 = Kokkos::min(ny_s - 1, j0 + 1);
+    const double wy = (ny_s > 1) ? Kokkos::max(0.0, Kokkos::min(1.0, fj - static_cast<double>(j0))) : 0.0;
+
+    const double w00 = (1.0 - wy) * (1.0 - wx) * ((lm_syn(j0, i0) == target_is_land) ? 1.0 : 0.0);
+    const double w01 = (1.0 - wy) * wx         * ((lm_syn(j0, i1) == target_is_land) ? 1.0 : 0.0);
+    const double w10 = wy         * (1.0 - wx) * ((lm_syn(j1, i0) == target_is_land) ? 1.0 : 0.0);
+    const double w11 = wy         * wx         * ((lm_syn(j1, i1) == target_is_land) ? 1.0 : 0.0);
+    const double w_sum = w00 + w01 + w10 + w11;
+    if (w_sum <= 1.0e-12) {
+        return val_raw;
+    }
+    const double val_masked = (w00 * f(comp, k, j0, i0) + w01 * f(comp, k, j0, i1) +
+                               w10 * f(comp, k, j1, i0) + w11 * f(comp, k, j1, i1)) / w_sum;
+    if (z_agl <= 1000.0) {
+        return val_masked;
+    }
+    const double tb = Kokkos::max(0.0, Kokkos::min(1.0, (z_agl - 1000.0) / 500.0));
+    const double wb = tb * tb * (3.0 - 2.0 * tb);
+    return (1.0 - wb) * val_masked + wb * val_raw;
 }
 
 // Overlap-free PBL residual between mask-isolated surface increment `t` and synoptic k=0 increment `s`:
@@ -4484,6 +5228,7 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
     auto lm = state.sfc.land_mask;
 
     // 1. Synoptic 2D edge conductances & precomputed read-only Thomas factors (tiny ny_s x nx_s!)
+    aux.lm_syn = View2D<int>("var3d.lm_syn", ny_s, nx_s);
     aux.cx_syn = View2D<double>("var3d.cx_syn", ny_s, std::max(1, nx_s - 1));
     aux.cy_syn = View2D<double>("var3d.cy_syn", std::max(1, ny_s - 1), nx_s);
     if (split_sfc) {
@@ -4495,6 +5240,7 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
     }
     const double bx_syn = aux.beta_syn_x;
     const double by_syn = aux.beta_syn_y;
+    auto lm_syn = aux.lm_syn;
     auto cx_syn = aux.cx_syn; auto cy_syn = aux.cy_syn;
     auto cx_syn_s = aux.cx_syn_sfc; auto cy_syn_s = aux.cy_syn_sfc;
     Kokkos::parallel_for(
@@ -4504,6 +5250,7 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
             const int gi0 = ng + syn_to_fine_idx(is, nx, nx_s);
             const double h0 = static_cast<double>(h_topo(gj0, gi0));
             const bool l0   = (static_cast<double>(lm(gj0, gi0)) >= 0.5);
+            lm_syn(js, is)  = l0 ? 1 : 0;
             if (is < nx_s - 1) {
                 cx_syn(js, is) = bx_syn;
                 if (split_sfc) {
@@ -4585,10 +5332,10 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
         });
     precompute_2d_thomas_x(ny, nx, aux.cx_sfc, aux.cp_sfc_x, aux.id_sfc_x);
     precompute_2d_thomas_y(ny, nx, aux.cy_sfc, aux.cp_sfc_y, aux.id_sfc_y);
-    compute_2d_marginal_norm_x(ny, nx, aux.n_passes, aux.beta_sfc_x,
-                               aux.cx_sfc, aux.cp_sfc_x, aux.id_sfc_x, aux.norm_sfc_x);
-    compute_2d_marginal_norm_y(ny, nx, aux.n_passes, aux.beta_sfc_y,
-                               aux.cy_sfc, aux.cp_sfc_y, aux.id_sfc_y, aux.norm_sfc_y);
+    compute_2d_joint_norm_interleaved_sfc(ny, nx, aux.n_passes, aux.beta_sfc_x, aux.beta_sfc_y,
+                                          aux.cx_sfc, aux.cp_sfc_x, aux.id_sfc_x,
+                                          aux.cy_sfc, aux.cp_sfc_y, aux.id_sfc_y,
+                                          aux.norm_sfc_2d);
 }
 
 // Unified 3D self-adjoint implicit Thomas smoother for all 4 synoptic fields (f3: (4, nz, ny_s, nx_s))
@@ -4782,45 +5529,54 @@ void smooth_ps_inplace(const View2D<double>& ps, const VarAux& aux, bool reverse
 
 void smooth_sfc_masked_inplace(const View3D<double>& sfc, const VarAux& aux, bool reverse_axes) {
     const int ny = aux.ny, nx = aux.nx, np = aux.n_passes;
-    auto cx = aux.cx_sfc; auto cp_x = aux.cp_sfc_x; auto id_x = aux.id_sfc_x; auto nx_v = aux.norm_sfc_x;
-    auto cy = aux.cy_sfc; auto cp_y = aux.cp_sfc_y; auto id_y = aux.id_sfc_y; auto ny_v = aux.norm_sfc_y;
-    for (int step = 0; step < 2; ++step) {
-        const int ax = reverse_axes ? (1 - step) : step;
-        if (ax == 0) {
-            if (nx <= 1 || aux.beta_sfc_x <= 0.0) continue;
-            Kokkos::parallel_for("var3d.smsfc_x", make_policy_2d(4, ny), KOKKOS_LAMBDA(int c, int j) {
-                if (reverse_axes) {
-                    for (int i = 0; i < nx; ++i) sfc(c, j, i) *= nx_v(j, i);
-                }
-                for (int p = 0; p < np; ++p) {
-                    sfc(c, j, 0) *= id_x(j, 0);
-                    for (int i = 1; i < nx; ++i)
-                        sfc(c, j, i) = (sfc(c, j, i) + cx(j, i - 1) * sfc(c, j, i - 1)) * id_x(j, i);
-                    for (int i = nx - 2; i >= 0; --i)
-                        sfc(c, j, i) -= cp_x(j, i) * sfc(c, j, i + 1);
-                }
-                if (!reverse_axes) {
-                    for (int i = 0; i < nx; ++i) sfc(c, j, i) *= nx_v(j, i);
-                }
-            });
-        } else {
-            if (ny <= 1 || aux.beta_sfc_y <= 0.0) continue;
-            Kokkos::parallel_for("var3d.smsfc_y", make_policy_2d(4, nx), KOKKOS_LAMBDA(int c, int i) {
-                if (reverse_axes) {
-                    for (int j = 0; j < ny; ++j) sfc(c, j, i) *= ny_v(j, i);
-                }
-                for (int p = 0; p < np; ++p) {
-                    sfc(c, 0, i) *= id_y(0, i);
-                    for (int j = 1; j < ny; ++j)
-                        sfc(c, j, i) = (sfc(c, j, i) + cy(j - 1, i) * sfc(c, j - 1, i)) * id_y(j, i);
-                    for (int j = ny - 2; j >= 0; --j)
-                        sfc(c, j, i) -= cp_y(j, i) * sfc(c, j + 1, i);
-                }
-                if (!reverse_axes) {
-                    for (int j = 0; j < ny; ++j) sfc(c, j, i) *= ny_v(j, i);
-                }
-            });
+    const bool do_x = (nx > 1 && aux.beta_sfc_x > 0.0 && np > 0);
+    const bool do_y = (ny > 1 && aux.beta_sfc_y > 0.0 && np > 0);
+    if (!do_x && !do_y) return;
+
+    auto cx = aux.cx_sfc; auto cp_x = aux.cp_sfc_x; auto id_x = aux.id_sfc_x;
+    auto cy = aux.cy_sfc; auto cp_y = aux.cp_sfc_y; auto id_y = aux.id_sfc_y;
+    auto n2d = aux.norm_sfc_2d;
+
+    auto apply_d2d = [&]() {
+        Kokkos::parallel_for(
+            "var3d.smsfc_d2d", make_policy_3d({0, 0, 0}, {4, ny, nx}),
+            KOKKOS_LAMBDA(int c, int j, int i) { sfc(c, j, i) *= n2d(j, i); });
+    };
+    auto apply_x1 = [&]() {
+        if (!do_x) return;
+        Kokkos::parallel_for("var3d.smsfc_x1", make_policy_2d(4, ny), KOKKOS_LAMBDA(int c, int j) {
+            sfc(c, j, 0) *= id_x(j, 0);
+            for (int i = 1; i < nx; ++i)
+                sfc(c, j, i) = (sfc(c, j, i) + cx(j, i - 1) * sfc(c, j, i - 1)) * id_x(j, i);
+            for (int i = nx - 2; i >= 0; --i)
+                sfc(c, j, i) -= cp_x(j, i) * sfc(c, j, i + 1);
+        });
+    };
+    auto apply_y1 = [&]() {
+        if (!do_y) return;
+        Kokkos::parallel_for("var3d.smsfc_y1", make_policy_2d(4, nx), KOKKOS_LAMBDA(int c, int i) {
+            sfc(c, 0, i) *= id_y(0, i);
+            for (int j = 1; j < ny; ++j)
+                sfc(c, j, i) = (sfc(c, j, i) + cy(j - 1, i) * sfc(c, j - 1, i)) * id_y(j, i);
+            for (int j = ny - 2; j >= 0; --j)
+                sfc(c, j, i) -= cp_y(j, i) * sfc(c, j + 1, i);
+        });
+    };
+
+    if (reverse_axes) {
+        // Exact adjoint (S_x^{(1)} S_y^{(1)})^{np} D_2D: D_2D -> (Y -> X) x np
+        apply_d2d();
+        for (int p = 0; p < np; ++p) {
+            apply_y1();
+            apply_x1();
         }
+    } else {
+        // Forward D_2D (S_y^{(1)} S_x^{(1)})^{np}: (X -> Y) x np -> D_2D
+        for (int p = 0; p < np; ++p) {
+            apply_x1();
+            apply_y1();
+        }
+        apply_d2d();
     }
 }
 
@@ -5207,10 +5963,10 @@ void build_ens_aux(const Grid& grid, const State& ens_src, const VarAux& aux,
         });
     precompute_2d_thomas_x(ny, nx, eaux.cx_sfc, eaux.cp_sfc_x, eaux.id_sfc_x);
     precompute_2d_thomas_y(ny, nx, eaux.cy_sfc, eaux.cp_sfc_y, eaux.id_sfc_y);
-    compute_2d_marginal_norm_x(ny, nx, eaux.n_passes, eaux.beta_sfc_x,
-                               eaux.cx_sfc, eaux.cp_sfc_x, eaux.id_sfc_x, eaux.norm_sfc_x);
-    compute_2d_marginal_norm_y(ny, nx, eaux.n_passes, eaux.beta_sfc_y,
-                               eaux.cy_sfc, eaux.cp_sfc_y, eaux.id_sfc_y, eaux.norm_sfc_y);
+    compute_2d_joint_norm_interleaved_sfc(ny, nx, eaux.n_passes, eaux.beta_sfc_x, eaux.beta_sfc_y,
+                                          eaux.cx_sfc, eaux.cp_sfc_x, eaux.id_sfc_x,
+                                          eaux.cy_sfc, eaux.cp_sfc_y, eaux.id_sfc_y,
+                                          eaux.norm_sfc_2d);
 
     // Extract normalized ensemble perturbations x'_m = infl * (x_m - mean(x)) / sqrt(ne - 1)
     eaux.xp_3d  = View4D<double>("var3d.xp3d", ne * 5, nz, ny_s, nx_s);
@@ -5342,45 +6098,52 @@ void smooth_ens_a3_axis_inplace(const View4D<double>& a3, const VarEnsAux& eaux,
 
 void smooth_ens_sfc_masked_inplace(const View3D<double>& asfc, const VarEnsAux& eaux, bool reverse_axes) {
     const int ne = eaux.ne, ny = eaux.ny, nx = eaux.nx, np = eaux.n_passes;
-    auto cx = eaux.cx_sfc; auto cp_x = eaux.cp_sfc_x; auto id_x = eaux.id_sfc_x; auto nx_v = eaux.norm_sfc_x;
-    auto cy = eaux.cy_sfc; auto cp_y = eaux.cp_sfc_y; auto id_y = eaux.id_sfc_y; auto ny_v = eaux.norm_sfc_y;
-    for (int step = 0; step < 2; ++step) {
-        const int ax = reverse_axes ? (1 - step) : step;
-        if (ax == 0) {
-            if (nx <= 1 || eaux.beta_sfc_x <= 0.0) continue;
-            Kokkos::parallel_for("var3d.ens_smsfc_x", make_policy_2d(ne, ny), KOKKOS_LAMBDA(int e, int j) {
-                if (reverse_axes) {
-                    for (int i = 0; i < nx; ++i) asfc(e, j, i) *= nx_v(j, i);
-                }
-                for (int p = 0; p < np; ++p) {
-                    asfc(e, j, 0) *= id_x(j, 0);
-                    for (int i = 1; i < nx; ++i)
-                        asfc(e, j, i) = (asfc(e, j, i) + cx(j, i - 1) * asfc(e, j, i - 1)) * id_x(j, i);
-                    for (int i = nx - 2; i >= 0; --i)
-                        asfc(e, j, i) -= cp_x(j, i) * asfc(e, j, i + 1);
-                }
-                if (!reverse_axes) {
-                    for (int i = 0; i < nx; ++i) asfc(e, j, i) *= nx_v(j, i);
-                }
-            });
-        } else {
-            if (ny <= 1 || eaux.beta_sfc_y <= 0.0) continue;
-            Kokkos::parallel_for("var3d.ens_smsfc_y", make_policy_2d(ne, nx), KOKKOS_LAMBDA(int e, int i) {
-                if (reverse_axes) {
-                    for (int j = 0; j < ny; ++j) asfc(e, j, i) *= ny_v(j, i);
-                }
-                for (int p = 0; p < np; ++p) {
-                    asfc(e, 0, i) *= id_y(0, i);
-                    for (int j = 1; j < ny; ++j)
-                        asfc(e, j, i) = (asfc(e, j, i) + cy(j - 1, i) * asfc(e, j - 1, i)) * id_y(j, i);
-                    for (int j = ny - 2; j >= 0; --j)
-                        asfc(e, j, i) -= cp_y(j, i) * asfc(e, j + 1, i);
-                }
-                if (!reverse_axes) {
-                    for (int j = 0; j < ny; ++j) asfc(e, j, i) *= ny_v(j, i);
-                }
-            });
+    const bool do_x = (nx > 1 && eaux.beta_sfc_x > 0.0 && np > 0);
+    const bool do_y = (ny > 1 && eaux.beta_sfc_y > 0.0 && np > 0);
+    if (!do_x && !do_y) return;
+
+    auto cx = eaux.cx_sfc; auto cp_x = eaux.cp_sfc_x; auto id_x = eaux.id_sfc_x;
+    auto cy = eaux.cy_sfc; auto cp_y = eaux.cp_sfc_y; auto id_y = eaux.id_sfc_y;
+    auto n2d = eaux.norm_sfc_2d;
+
+    auto apply_d2d = [&]() {
+        Kokkos::parallel_for(
+            "var3d.ens_smsfc_d2d", make_policy_3d({0, 0, 0}, {ne, ny, nx}),
+            KOKKOS_LAMBDA(int e, int j, int i) { asfc(e, j, i) *= n2d(j, i); });
+    };
+    auto apply_x1 = [&]() {
+        if (!do_x) return;
+        Kokkos::parallel_for("var3d.ens_smsfc_x1", make_policy_2d(ne, ny), KOKKOS_LAMBDA(int e, int j) {
+            asfc(e, j, 0) *= id_x(j, 0);
+            for (int i = 1; i < nx; ++i)
+                asfc(e, j, i) = (asfc(e, j, i) + cx(j, i - 1) * asfc(e, j, i - 1)) * id_x(j, i);
+            for (int i = nx - 2; i >= 0; --i)
+                asfc(e, j, i) -= cp_x(j, i) * asfc(e, j, i + 1);
+        });
+    };
+    auto apply_y1 = [&]() {
+        if (!do_y) return;
+        Kokkos::parallel_for("var3d.ens_smsfc_y1", make_policy_2d(ne, nx), KOKKOS_LAMBDA(int e, int i) {
+            asfc(e, 0, i) *= id_y(0, i);
+            for (int j = 1; j < ny; ++j)
+                asfc(e, j, i) = (asfc(e, j, i) + cy(j - 1, i) * asfc(e, j - 1, i)) * id_y(j, i);
+            for (int j = ny - 2; j >= 0; --j)
+                asfc(e, j, i) -= cp_y(j, i) * asfc(e, j + 1, i);
+        });
+    };
+
+    if (reverse_axes) {
+        apply_d2d();
+        for (int p = 0; p < np; ++p) {
+            apply_y1();
+            apply_x1();
         }
+    } else {
+        for (int p = 0; p < np; ++p) {
+            apply_x1();
+            apply_y1();
+        }
+        apply_d2d();
     }
 }
 
@@ -7007,6 +7770,7 @@ void apply_staggered_vel_gpu(const Grid& grid, const ReferenceState& ref, const 
     auto lm = state.sfc.land_mask; auto z0l = state.sfc.z0_land; auto thp = state.theta_p;
     auto vel = (Axis == 0) ? state.u : state.v;
     auto d_f3 = dx.f3; auto d_sfc = dx.sfc;
+    auto lm_syn = aux.lm_syn;
 
     Kokkos::parallel_for(
         (Axis == 0) ? "var3d.apply_u" : "var3d.apply_v",
@@ -7028,9 +7792,10 @@ void apply_staggered_vel_gpu(const Grid& grid, const ReferenceState& ref, const 
             const double xm_r = (static_cast<double>(ir) + 0.5) * dx_f;
             const double ym_l = (static_cast<double>(jl) + 0.5) * dy_f;
             const double ym_r = (static_cast<double>(jr) + 0.5) * dy_f;
+            const int lnd_l   = (static_cast<double>(lm(gjl, gil)) >= 0.5) ? 1 : 0;
+            const int lnd_r   = (static_cast<double>(lm(gjr, gir)) >= 0.5) ? 1 : 0;
 
-            const bool same_mask = (!coast_block) ||
-                                   ((static_cast<double>(lm(gjl, gil)) >= 0.5) == (static_cast<double>(lm(gjr, gir)) >= 0.5));
+            const bool same_mask = (!coast_block) || (lnd_l == lnd_r);
             double dpbl_raw = 0.0;
             if (has_sfc && same_mask) {
                 const double t_f = 0.5 * (d_sfc(pbl_comp, jl, il) + d_sfc(pbl_comp, jr, ir));
@@ -7040,8 +7805,10 @@ void apply_staggered_vel_gpu(const Grid& grid, const ReferenceState& ref, const 
                 const double ts0 = Kokkos::max(0.0, Kokkos::min(1.0, (z_agl_0 - 300.0) / 900.0));
                 const double ws0 = taper_syn_wind ? (ts0 * ts0 * (3.0 - 2.0 * ts0)) : 1.0;
                 const double s_f = has_syn
-                    ? (ws0 * 0.5 * (sample_syn_2d(d_f3, syn_comp, 0, xm_l, ym_l, ny_s, nx_s, dx_s, dy_s) +
-                                    sample_syn_2d(d_f3, syn_comp, 0, xm_r, ym_r, ny_s, nx_s, dx_s, dy_s)))
+                    ? (ws0 * 0.5 * (sample_syn_2d_masked(d_f3, syn_comp, 0, xm_l, ym_l, ny_s, nx_s, dx_s, dy_s,
+                                                         lm_syn, lnd_l, z_agl_0, coast_block) +
+                                    sample_syn_2d_masked(d_f3, syn_comp, 0, xm_r, ym_r, ny_s, nx_s, dx_s, dy_s,
+                                                         lm_syn, lnd_r, z_agl_0, coast_block)))
                     : 0.0;
                 dpbl_raw = pbl_overlap_resid(t_f, s_f);
             }
@@ -7070,13 +7837,27 @@ void apply_staggered_vel_gpu(const Grid& grid, const ReferenceState& ref, const 
             for (int k = 0; k < nz; ++k) {
                 const float z_agl = Kokkos::max(0.0f, 0.5f * static_cast<float>(
                     (z_s(k, gjl, gil) - z_w(0, gjl, gil)) + (z_s(k, gjr, gir) - z_w(0, gjr, gir))));
+                const double z_agl_d = static_cast<double>(z_agl);
                 // Smoothly taper synoptic upper-air wind increments to 0 below 300 m AGL (smoothstep 300..1200 m)
                 // so aloft VWP/RAOB/AMV LLJ winds never contaminate the surface layer (k=0).
-                const double t_syn = Kokkos::max(0.0, Kokkos::min(1.0, (static_cast<double>(z_agl) - 300.0) / 900.0));
+                const double t_syn = Kokkos::max(0.0, Kokkos::min(1.0, (z_agl_d - 300.0) / 900.0));
                 const double w_syn_pbl = taper_syn_wind ? (t_syn * t_syn * (3.0 - 2.0 * t_syn)) : 1.0;
-                double dv_f = has_syn ? (w_syn_pbl * 0.5 * (sample_syn_2d(d_f3, syn_comp, k, xm_l, ym_l, ny_s, nx_s, dx_s, dy_s) +
-                                                            sample_syn_2d(d_f3, syn_comp, k, xm_r, ym_r, ny_s, nx_s, dx_s, dy_s)))
-                                      : 0.0;
+                double w_face_coast = 1.0;
+                if (!same_mask && coast_block) {
+                    if (z_agl_d <= 1000.0) {
+                        w_face_coast = 0.0;
+                    } else if (z_agl_d < 1500.0) {
+                        const double tc = (z_agl_d - 1000.0) / 500.0;
+                        w_face_coast = tc * tc * (3.0 - 2.0 * tc);
+                    }
+                }
+                double dv_f = (has_syn && w_face_coast > 0.0)
+                    ? (w_face_coast * w_syn_pbl * 0.5 *
+                       (sample_syn_2d_masked(d_f3, syn_comp, k, xm_l, ym_l, ny_s, nx_s, dx_s, dy_s,
+                                             lm_syn, lnd_l, z_agl_d, coast_block) +
+                        sample_syn_2d_masked(d_f3, syn_comp, k, xm_r, ym_r, ny_s, nx_s, dx_s, dy_s,
+                                             lm_syn, lnd_r, z_agl_d, coast_block)))
+                    : 0.0;
                 if (do_pbl && z_agl <= z_cut) {
                     const float sc = oi_most_wind_scale(gjl, gil, z_agl, lm, z0l);
                     dv_f += static_cast<double>(Kokkos::exp(-(z_agl * z_agl) * inv_z2) * sc) * dpbl_raw;
@@ -7113,6 +7894,7 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
     auto tsnow0 = state.sfc.t_snow0; auto tsnow1 = state.sfc.t_snow1;
     auto thp = state.theta_p; auto pip = state.pi_p; auto qv = state.qv;
     auto d_f3 = dx.f3; auto d_sfc = dx.sfc;
+    auto lm_syn = aux.lm_syn;
     auto sfc_cov = aux.sfc_obs_cov;
     const bool has_sfc_cov = (taper_syn_pbl && sfc_cov.extent_int(0) == 2 &&
                               sfc_cov.extent_int(1) == ny && sfc_cov.extent_int(2) == nx);
@@ -7141,18 +7923,21 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
             const double xm = (static_cast<double>(i) + 0.5) * dx_f;
             const double ym = (static_cast<double>(j) + 0.5) * dy_f;
             const double z0_w = static_cast<double>(z_w(0, gj, gi));
+            const int cell_is_land = (static_cast<double>(lm(gj, gi)) >= 0.5) ? 1 : 0;
             const double cov_t = has_sfc_cov ? sfc_cov(0, j, i) : 0.0;
             const double cov_q = has_sfc_cov ? sfc_cov(1, j, i) : 0.0;
             const double z_agl_0 = Kokkos::max(0.0, static_cast<double>(z_s(0, gj, gi)) - z0_w);
-            const double ts0_pbl = Kokkos::max(0.0, Kokkos::min(1.0, (z_agl_0 - 250.0) / 750.0));
-            const double ws0_raw = ts0_pbl * ts0_pbl * (3.0 - 2.0 * ts0_pbl);
-            const double w_syn_t0 = 1.0 - cov_t * (1.0 - ws0_raw);
-            const double w_syn_q0 = 1.0 - cov_q * (1.0 - ws0_raw);
+            // Screen-level (z = 2 m <= 40 m -> ws_screen == 0) synoptic weight: exact 1:1 apply_H match
+            // at assimilated T2m/Q2m stations & over water (cov==1), full synoptic coupling in data-voids (cov==0).
+            const double w_syn_t0 = 1.0 - cov_t;
+            const double w_syn_q0 = 1.0 - cov_q;
 
             double dth0_s = 0.0, dqv0_s = 0.0, s_t = 0.0;
             if (has_syn) {
-                dth0_s = Kokkos::max(-12.0, Kokkos::min(12.0, w_lbc * w_syn_t0 * sample_syn_2d(d_f3, 1, 0, xm, ym, ny_s, nx_s, dx_s, dy_s)));
-                dqv0_s = Kokkos::max(-0.006, Kokkos::min(0.006, w_lbc * w_syn_q0 * sample_syn_2d(d_f3, 2, 0, xm, ym, ny_s, nx_s, dx_s, dy_s)));
+                dth0_s = Kokkos::max(-12.0, Kokkos::min(12.0, w_lbc * w_syn_t0 *
+                    sample_syn_2d_masked(d_f3, 1, 0, xm, ym, ny_s, nx_s, dx_s, dy_s, lm_syn, cell_is_land, z_agl_0, coast_block)));
+                dqv0_s = Kokkos::max(-0.006, Kokkos::min(0.006, w_lbc * w_syn_q0 *
+                    sample_syn_2d_masked(d_f3, 2, 0, xm, ym, ny_s, nx_s, dx_s, dy_s, lm_syn, cell_is_land, z_agl_0, coast_block)));
                 double pim0 = 0.0;
                 for (int e = 0; e < ne; ++e) pim0 += static_cast<double>(pip(e, 0, gj, gi));
                 const double pi0_m = Kokkos::max(0.05, static_cast<double>(pibar(0, gj, gi)) + pim0 * static_cast<double>(inv_ne_f));
@@ -7227,16 +8012,28 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
 
                 for (int k = 0; k < nz; ++k) {
                     const float z_agl = Kokkos::max(0.0f, static_cast<float>(static_cast<double>(z_s(k, gj, gi)) - z0_w));
+                    const double z_agl_d = static_cast<double>(z_agl);
                     const double pbl_w = (do_pbl_sc && z_agl <= z_cut)
                         ? static_cast<double>(Kokkos::exp(-(z_agl * z_agl) * inv_z2)) : 0.0;
-                    const double ts_k = Kokkos::max(0.0, Kokkos::min(1.0, (static_cast<double>(z_agl) - 250.0) / 750.0));
+                    // v5.3.7 A3b: Shallow surface-layer smoothstep(40..180 m AGL) synoptic dtheta/dqv taper:
+                    // isolates nocturnal/marine surface layer (z <= 40 m) while keeping z >= 180 m (700-850 hPa EML cap) 100% untouched!
+                    const double ts_k = Kokkos::max(0.0, Kokkos::min(1.0, (z_agl_d - 40.0) / 140.0));
                     const double wsk_raw = ts_k * ts_k * (3.0 - 2.0 * ts_k);
                     const double w_syn_tk = 1.0 - cov_t * (1.0 - wsk_raw);
                     const double w_syn_qk = 1.0 - cov_q * (1.0 - wsk_raw);
                     const double pi_k = Kokkos::max(0.05, static_cast<double>(pibar(k, gj, gi) + pip(e, k, gj, gi)));
-                    const double dth_s = has_syn ? Kokkos::max(-12.0, Kokkos::min(12.0, w_lbc * w_syn_tk * sample_syn_2d(d_f3, 1, k, xm, ym, ny_s, nx_s, dx_s, dy_s))) : 0.0;
-                    const double dpi_s = has_syn ? Kokkos::max(-0.003, Kokkos::min(0.003, w_lbc * sample_syn_2d(d_f3, 0, k, xm, ym, ny_s, nx_s, dx_s, dy_s))) : 0.0;
-                    const double dqv_s = has_syn ? Kokkos::max(-0.006, Kokkos::min(0.006, w_lbc * w_syn_qk * sample_syn_2d(d_f3, 2, k, xm, ym, ny_s, nx_s, dx_s, dy_s))) : 0.0;
+                    const double dth_s = has_syn
+                        ? Kokkos::max(-12.0, Kokkos::min(12.0, w_lbc * w_syn_tk *
+                              sample_syn_2d_masked(d_f3, 1, k, xm, ym, ny_s, nx_s, dx_s, dy_s, lm_syn, cell_is_land, z_agl_d, coast_block)))
+                        : 0.0;
+                    const double dpi_s = has_syn
+                        ? Kokkos::max(-0.003, Kokkos::min(0.003, w_lbc *
+                              sample_syn_2d_masked(d_f3, 0, k, xm, ym, ny_s, nx_s, dx_s, dy_s, lm_syn, cell_is_land, z_agl_d, coast_block)))
+                        : 0.0;
+                    const double dqv_s = has_syn
+                        ? Kokkos::max(-0.006, Kokkos::min(0.006, w_lbc * w_syn_qk *
+                              sample_syn_2d_masked(d_f3, 2, k, xm, ym, ny_s, nx_s, dx_s, dy_s, lm_syn, cell_is_land, z_agl_d, coast_block)))
+                        : 0.0;
                     const double dth_k = dth_s + pbl_w * dt_pbl / pi_k;
                     const double dqv_k = dqv_s + pbl_w * dq_pbl;
 
@@ -7265,6 +8062,7 @@ inline void apply_M_rpcg(int n_obs,
                          const VarAux& aux,
                          const VarEnsAux* eaux,
                          double w_stat,
+                         double w_sfc_stat_in,
                          double beta_ens,
                          const da::DualResEnVarOp* dual_res_op,
                          double beta_dual,
@@ -7291,8 +8089,9 @@ inline void apply_M_rpcg(int n_obs,
     const bool do_dual_res = (beta_dual > 1.0e-12 && dual_res_op != nullptr &&
                               dual_res_op->is_initialized() && dual_res_op->n_ens() >= 2 &&
                               g_dual_f5.size() > 0);
-    // v5.3.4 P0-D2: DualRes zeroes dx_tmp.sfc, so preserve full static B_sfc variance when no 3D/4D eaux is active.
-    const double w_sfc_stat = do_ens ? w_stat : 1.0;
+    // v5.3.7 A2: DualRes zeroes dx_tmp.sfc, so preserve full/FGAT-scaled static B_sfc variance w_sfc_stat_in
+    // symmetrically across RPCG Hessian (I + M) and primal recovery.
+    const double w_sfc_stat = do_ens ? w_stat : w_sfc_stat_in;
     const bool do_sfc_stat  = (w_sfc_stat > 1.0e-12);
 
     // 1. Shared H^T(y_r) for static U_s, 3DEnVar U_e, and Dual-Res B_ens_dual
@@ -7735,82 +8534,238 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                                          state.sfc.land_mask, qc_ok, huber_w_bg,
                                          c_huber_bg, c_gross_res, c_gross_iso);
 
-            // v5.3.6: Broken dry/wet hygrometer spatial buddy-QC guard for Q2m.
-            // Because bg_sigma_q2m = 1.85e-3 kg/kg yields sig_tot >= 2.02e-3 kg/kg in warm moist air,
-            // a single stuck/uncalibrated Mesonet or CWOP hygrometer (-3.5 to -5.0 g/kg) has z <= 2.5
-            // and would otherwise bypass Huber buddy QC intact. Reject isolated Q2m spikes when >= 3
-            // nearby same-mask, similar-elevation stations within 60 km tightly agree on the background departure.
-            {
-                std::vector<size_t> q2m_c;
-                q2m_c.reserve(cand_obs.size());
+            // v5.3.7 A4: Unified Two-Tier (60 -> 110 km) Dryline-Safe Screen Buddy QC, Isolated Gross-Error Cap
+            // (3.6*sig_tot screen / 4.5*sig_tot non-screen), 90 km Cross-Mask Coastal Wind Check, and Physical
+            // Dewpoint/Marine-SST Sanity Guards across all 4 screen types (T2m, Q2m, U10m, V10m).
+            // Strictly gated per obs type on type_c.size() >= 4u && cfg.varqc_huber so 2-obs synthetic Test 17D
+            // (varqc_gross_sigma = 9.0) and explicit varqc_huber=false unit tests remain 0-ULP preserved!
+            if (cfg.varqc_huber && cand_obs.size() >= 4u) {
+                std::unordered_map<int, std::vector<size_t>> by_type;
+                by_type.reserve(16);
                 for (size_t c = 0; c < cand_obs.size(); ++c) {
-                    if (qc_ok[c] != 0 && huber_w_bg[c] > 0.0 &&
-                        static_cast<da::ObsType>(cand_obs[c].type) == da::ObsType::Q2m) {
-                        q2m_c.push_back(c);
+                    if (qc_ok[c] != 0 && huber_w_bg[c] > 0.0) {
+                        by_type[cand_obs[c].type].push_back(c);
                     }
                 }
-                if (q2m_c.size() >= 4u) {
-                    const double r_qbud  = 60000.0;
-                    const double r2_qbud = r_qbud * r_qbud;
-                    const double inv_qc  = 1.0 / r_qbud;
-                    const int nqx = std::max(1, static_cast<int>(std::ceil(nx * grid.cfg.dx * inv_qc)) + 1);
-                    const int nqy = std::max(1, static_cast<int>(std::ceil(ny * grid.cfg.dy * inv_qc)) + 1);
-                    std::vector<std::vector<size_t>> q_bins(static_cast<size_t>(nqx * nqy));
-                    std::vector<double> q_topo(cand_obs.size(), 0.0);
+                bool any_ge4 = false;
+                for (const auto& kv : by_type) {
+                    if (kv.second.size() >= 4u) { any_ge4 = true; break; }
+                }
+                if (any_ge4) {
                     const int ng_q = grid.cfg.ng;
+                    const int ne_q = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
+                    const double inv_ne_q = 1.0 / static_cast<double>(ne_q);
                     auto h_topo_q  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, grid.h_topo);
-                    for (size_t c : q2m_c) {
-                        const int ix_f = std::max(0, std::min(nx - 1, static_cast<int>(std::floor(static_cast<double>(cand_obs[c].x_m) / grid.cfg.dx))));
-                        const int iy_f = (ny > 1) ? std::max(0, std::min(ny - 1, static_cast<int>(std::floor(static_cast<double>(cand_obs[c].y_m) / grid.cfg.dy)))) : 0;
-                        q_topo[c] = static_cast<double>(h_topo_q(ng_q + iy_f, ng_q + ix_f));
-                        const int bx = std::max(0, std::min(nqx - 1, static_cast<int>(std::floor(static_cast<double>(cand_obs[c].x_m) * inv_qc))));
-                        const int by = (ny > 1) ? std::max(0, std::min(nqy - 1, static_cast<int>(std::floor(static_cast<double>(cand_obs[c].y_m) * inv_qc)))) : 0;
-                        q_bins[static_cast<size_t>(by * nqx + bx)].push_back(c);
+                    auto h_lm_q    = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.land_mask);
+                    auto h_t2m_q   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.t2m);
+                    auto h_tskin_q = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.t_skin);
+
+                    std::vector<double> c_topo(cand_obs.size(), 0.0);
+                    std::vector<double> c_glm(cand_obs.size(), 1.0);
+                    std::vector<double> c_t2bg(cand_obs.size(), 285.0);
+                    std::vector<double> c_tsbg(cand_obs.size(), 285.0);
+                    for (const auto& kv : by_type) {
+                        if (kv.second.size() < 4u) continue;
+                        for (size_t c : kv.second) {
+                            const int ix_f = std::max(0, std::min(nx - 1, static_cast<int>(std::floor(static_cast<double>(cand_obs[c].x_m) / grid.cfg.dx))));
+                            const int iy_f = (ny > 1) ? std::max(0, std::min(ny - 1, static_cast<int>(std::floor(static_cast<double>(cand_obs[c].y_m) / grid.cfg.dy)))) : 0;
+                            const int gj_f = ng_q + iy_f, gi_f = ng_q + ix_f;
+                            c_topo[c] = static_cast<double>(h_topo_q(gj_f, gi_f));
+                            c_glm[c]  = static_cast<double>(h_lm_q(gj_f, gi_f));
+                            double t2_s = 0.0, ts_s = 0.0;
+                            for (int e = 0; e < ne_q; ++e) {
+                                t2_s += static_cast<double>(h_t2m_q(e, gj_f, gi_f));
+                                ts_s += static_cast<double>(h_tskin_q(e, gj_f, gi_f));
+                            }
+                            c_t2bg[c] = t2_s * inv_ne_q;
+                            c_tsbg[c] = ts_s * inv_ne_q;
+                        }
                     }
+
                     auto median_vec = [](std::vector<double>& v) -> double {
                         std::sort(v.begin(), v.end());
                         const size_t k = v.size();
                         return (k & 1u) ? v[k / 2] : 0.5 * (v[k / 2 - 1] + v[k / 2]);
                     };
-                    std::vector<size_t> q_reject;
-                    std::vector<double> bud_q, dev_q;
-                    for (size_t ca : q2m_c) {
-                        const double d_ca = static_cast<double>(cand_obs[ca].value) - cand_bg[ca];
-                        const int bx0 = std::max(0, std::min(nqx - 1, static_cast<int>(std::floor(static_cast<double>(cand_obs[ca].x_m) * inv_qc))));
-                        const int by0 = (ny > 1) ? std::max(0, std::min(nqy - 1, static_cast<int>(std::floor(static_cast<double>(cand_obs[ca].y_m) * inv_qc)))) : 0;
-                        bud_q.clear();
-                        for (int by = std::max(0, by0 - 1); by <= std::min(nqy - 1, by0 + 1); ++by) {
-                            for (int bx = std::max(0, bx0 - 1); bx <= std::min(nqx - 1, bx0 + 1); ++bx) {
-                                for (size_t cb : q_bins[static_cast<size_t>(by * nqx + bx)]) {
-                                    if (cb == ca) continue;
-                                    if (std::abs(static_cast<double>(cand_obs[cb].land_mask) -
-                                                 static_cast<double>(cand_obs[ca].land_mask)) > 0.5) continue;
-                                    if (std::abs(static_cast<double>(cand_obs[cb].z_m) -
-                                                 static_cast<double>(cand_obs[ca].z_m)) > 500.0) continue;
-                                    if (std::abs(q_topo[cb] - q_topo[ca]) > 500.0) continue;
-                                    const double dxo = static_cast<double>(cand_obs[cb].x_m) - static_cast<double>(cand_obs[ca].x_m);
-                                    const double dyo = (ny > 1) ? (static_cast<double>(cand_obs[cb].y_m) - static_cast<double>(cand_obs[ca].y_m)) : 0.0;
-                                    if (dxo * dxo + dyo * dyo <= r2_qbud) {
-                                        bud_q.push_back(static_cast<double>(cand_obs[cb].value) - cand_bg[cb]);
+
+                    const double r_bin  = 55000.0;
+                    const double inv_rb = 1.0 / r_bin;
+                    const int nbx = std::max(1, static_cast<int>(std::ceil(nx * grid.cfg.dx * inv_rb)) + 1);
+                    const int nby = std::max(1, static_cast<int>(std::ceil(ny * grid.cfg.dy * inv_rb)) + 1);
+                    const double r2_60  = 60000.0 * 60000.0;
+                    const double r2_90  = 90000.0 * 90000.0;
+                    const double r2_110 = 110000.0 * 110000.0;
+                    const double r2_120 = 120000.0 * 120000.0;
+
+                    std::vector<std::vector<size_t>> bins(static_cast<size_t>(nbx * nby));
+                    std::vector<double> bud_60, bud_110, bud_cm90, dev_v;
+                    std::vector<size_t> rej_list;
+
+                    for (const auto& kv : by_type) {
+                        const int tp_int = kv.first;
+                        const auto& type_c = kv.second;
+                        if (type_c.size() < 4u) continue;
+
+                        const auto tp = static_cast<da::ObsType>(tp_int);
+                        const bool is_screen = (tp == da::ObsType::T2m || tp == da::ObsType::Q2m ||
+                                                tp == da::ObsType::U10m || tp == da::ObsType::V10m);
+                        const bool is_wind10 = (tp == da::ObsType::U10m || tp == da::ObsType::V10m);
+                        for (auto& b : bins) b.clear();
+                        for (size_t c : type_c) {
+                            const int bx = std::max(0, std::min(nbx - 1, static_cast<int>(std::floor(static_cast<double>(cand_obs[c].x_m) * inv_rb))));
+                            const int by = (ny > 1) ? std::max(0, std::min(nby - 1, static_cast<int>(std::floor(static_cast<double>(cand_obs[c].y_m) * inv_rb)))) : 0;
+                            bins[static_cast<size_t>(by * nbx + bx)].push_back(c);
+                        }
+
+                        rej_list.clear();
+                        for (size_t ca : type_c) {
+                            const double obs_val = static_cast<double>(cand_obs[ca].value);
+                            const double d_ca    = obs_val - cand_bg[ca];
+                            const double sig_o   = std::max(1.0e-6, static_cast<double>(cand_obs[ca].error_std));
+                            const double sig_b   = std::max(0.0, cand_sig_b[ca]);
+                            const double sig_tot = std::sqrt(sig_o * sig_o + sig_b * sig_b);
+                            const double z_ca    = std::abs(d_ca) / std::max(1.0e-9, sig_tot);
+                            const double lm_a    = static_cast<double>(cand_obs[ca].land_mask);
+
+                            if (is_screen) {
+                                // Physical gross sanity guards:
+                                // (a) Stuck -45 C dewpoint AWOS hygrometer (e.g. KAQR Q2m < 0.15 g/kg in T2m_bg > 270 K air)
+                                if (tp == da::ObsType::Q2m && obs_val < 1.5e-4 &&
+                                    c_t2bg[ca] > 270.0 && d_ca < -2.0e-3) {
+                                    rej_list.push_back(ca);
+                                    continue;
+                                }
+                                // (b) Uncalibrated warm/cold ship deck sensor over open unfrozen marine water
+                                if (tp == da::ObsType::T2m && lm_a < 0.5 && c_glm[ca] < 0.5 &&
+                                    c_tsbg[ca] > 275.0 && std::abs(obs_val - c_tsbg[ca]) > 9.0 &&
+                                    std::abs(d_ca) > 5.0) {
+                                    rej_list.push_back(ca);
+                                    continue;
+                                }
+
+                                const int bx0 = std::max(0, std::min(nbx - 1, static_cast<int>(std::floor(static_cast<double>(cand_obs[ca].x_m) * inv_rb))));
+                                const int by0 = (ny > 1) ? std::max(0, std::min(nby - 1, static_cast<int>(std::floor(static_cast<double>(cand_obs[ca].y_m) * inv_rb)))) : 0;
+                                bud_60.clear();
+                                bud_110.clear();
+                                bud_cm90.clear();
+                                for (int by = std::max(0, by0 - 2); by <= std::min(nby - 1, by0 + 2); ++by) {
+                                    for (int bx = std::max(0, bx0 - 2); bx <= std::min(nbx - 1, bx0 + 2); ++bx) {
+                                        for (size_t cb : bins[static_cast<size_t>(by * nbx + bx)]) {
+                                            if (cb == ca) continue;
+                                            const double dxo = static_cast<double>(cand_obs[cb].x_m) - static_cast<double>(cand_obs[ca].x_m);
+                                            const double dyo = (ny > 1) ? (static_cast<double>(cand_obs[cb].y_m) - static_cast<double>(cand_obs[ca].y_m)) : 0.0;
+                                            const double r2  = dxo * dxo + dyo * dyo;
+                                            if (r2 > r2_110) continue;
+                                            const double dz_obs  = std::abs(static_cast<double>(cand_obs[cb].z_m) - static_cast<double>(cand_obs[ca].z_m));
+                                            const double dz_topo = std::abs(c_topo[cb] - c_topo[ca]);
+                                            const double d_cb    = static_cast<double>(cand_obs[cb].value) - cand_bg[cb];
+                                            const bool same_m    = (std::abs(static_cast<double>(cand_obs[cb].land_mask) - lm_a) <= 0.5);
+                                            if (same_m) {
+                                                if (r2 <= r2_60 && dz_obs <= 500.0 && dz_topo <= 500.0) {
+                                                    bud_60.push_back(d_cb);
+                                                }
+                                                if (dz_obs <= 350.0 && dz_topo <= 350.0) {
+                                                    bud_110.push_back(d_cb);
+                                                }
+                                            }
+                                            if (is_wind10 && r2 <= r2_90 && dz_obs <= 300.0 && dz_topo <= 300.0) {
+                                                bud_cm90.push_back(d_cb);
+                                            }
+                                        }
                                     }
                                 }
+
+                                const double sig_oa = (tp == da::ObsType::Q2m) ? std::max(0.75e-3, sig_o)
+                                                    : (tp == da::ObsType::T2m) ? std::max(0.90, sig_o)
+                                                                               : std::max(1.35, sig_o);
+                                bool bad = false;
+                                if (bud_60.size() >= 3u) {
+                                    // Tier-1 (60 km, z-unconditional): tight local same-mask buddy check
+                                    const double d_med = median_vec(bud_60);
+                                    dev_v.resize(bud_60.size());
+                                    for (size_t q = 0; q < bud_60.size(); ++q) dev_v[q] = std::abs(bud_60[q] - d_med);
+                                    const double mad   = 1.4826 * median_vec(dev_v);
+                                    const double s_bud = std::max(sig_oa, mad);
+                                    if (std::abs(d_ca - d_med) > 3.0 * s_bud) bad = true;
+                                } else if (bud_110.size() >= 3u) {
+                                    // Tier-2 (110 km rural AWOS fallback, ONLY when <3 buddies in 60 km):
+                                    // gated by dryline/frontal airmass consensus MAD cap + physical floor!
+                                    const double d_med = median_vec(bud_110);
+                                    dev_v.resize(bud_110.size());
+                                    for (size_t q = 0; q < bud_110.size(); ++q) dev_v[q] = std::abs(bud_110[q] - d_med);
+                                    const double mad     = 1.4826 * median_vec(dev_v);
+                                    const double mad_max = (tp == da::ObsType::Q2m) ? 1.2e-3
+                                                         : (tp == da::ObsType::T2m) ? 1.8
+                                                                                    : 2.2;
+                                    const double flr     = (tp == da::ObsType::Q2m) ? 2.5e-3
+                                                         : (tp == da::ObsType::T2m) ? 3.5
+                                                                                    : 4.8;
+                                    if (mad <= mad_max) {
+                                        const double s_bud = std::max(sig_oa, mad);
+                                        if (std::abs(d_ca - d_med) > std::max(3.5 * s_bud, flr)) bad = true;
+                                    } else if (z_ca > 4.5) {
+                                        bad = true;
+                                    }
+                                } else {
+                                    // Sparse / isolated screen station (<3 same-mask buddies in 110 km)
+                                    const double z_cap = (bud_110.size() < 2u) ? 3.6 : 4.0;
+                                    if (z_ca > z_cap) bad = true;
+                                    if (!bad && bud_110.size() == 2u) {
+                                        const double mad2 = std::abs(bud_110[0] - bud_110[1]);
+                                        const double mad_max = (tp == da::ObsType::Q2m) ? 1.2e-3
+                                                             : (tp == da::ObsType::T2m) ? 1.8
+                                                                                        : 2.2;
+                                        const double flr = (tp == da::ObsType::Q2m) ? 2.5e-3
+                                                         : (tp == da::ObsType::T2m) ? 3.5
+                                                                                    : 4.8;
+                                        if (mad2 <= mad_max &&
+                                            std::abs(d_ca - 0.5 * (bud_110[0] + bud_110[1])) >
+                                                std::max(4.0 * sig_oa, 1.25 * flr)) {
+                                            bad = true;
+                                        }
+                                    }
+                                    if (!bad && is_wind10 && bud_cm90.size() >= 2u) {
+                                        const double d_med_cm = median_vec(bud_cm90);
+                                        dev_v.resize(bud_cm90.size());
+                                        for (size_t q = 0; q < bud_cm90.size(); ++q) {
+                                            dev_v[q] = std::abs(bud_cm90[q] - d_med_cm);
+                                        }
+                                        const double mad_cm = 1.4826 * median_vec(dev_v);
+                                        const double s_cm   = std::max(1.85, mad_cm);
+                                        if (std::abs(d_ca - d_med_cm) > std::max(6.5, 3.8 * s_cm)) {
+                                            bad = true;
+                                        }
+                                    }
+                                }
+                                if (bad) rej_list.push_back(ca);
+                            } else if (z_ca > 4.5) {
+                                // Non-screen isolated gross-error cap (4.5 * sig_tot when <2 buddies in 120 km)
+                                const int bx0 = std::max(0, std::min(nbx - 1, static_cast<int>(std::floor(static_cast<double>(cand_obs[ca].x_m) * inv_rb))));
+                                const int by0 = (ny > 1) ? std::max(0, std::min(nby - 1, static_cast<int>(std::floor(static_cast<double>(cand_obs[ca].y_m) * inv_rb)))) : 0;
+                                int n_bud_ns = 0;
+                                for (int by = std::max(0, by0 - 3); by <= std::min(nby - 1, by0 + 3) && n_bud_ns < 2; ++by) {
+                                    for (int bx = std::max(0, bx0 - 3); bx <= std::min(nbx - 1, bx0 + 3) && n_bud_ns < 2; ++bx) {
+                                        for (size_t cb : bins[static_cast<size_t>(by * nbx + bx)]) {
+                                            if (cb == ca) continue;
+                                            if (std::abs(static_cast<double>(cand_obs[cb].z_m) -
+                                                         static_cast<double>(cand_obs[ca].z_m)) > 1000.0) continue;
+                                            const double dxo = static_cast<double>(cand_obs[cb].x_m) - static_cast<double>(cand_obs[ca].x_m);
+                                            const double dyo = (ny > 1) ? (static_cast<double>(cand_obs[cb].y_m) - static_cast<double>(cand_obs[ca].y_m)) : 0.0;
+                                            if (dxo * dxo + dyo * dyo <= r2_120) {
+                                                ++n_bud_ns;
+                                                if (n_bud_ns >= 2) break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (n_bud_ns < 2) rej_list.push_back(ca);
                             }
                         }
-                        if (bud_q.size() >= 3u) {
-                            const double d_med = median_vec(bud_q);
-                            dev_q.resize(bud_q.size());
-                            for (size_t q = 0; q < bud_q.size(); ++q) dev_q[q] = std::abs(bud_q[q] - d_med);
-                            const double mad_q  = 1.4826 * median_vec(dev_q);
-                            const double sig_oa = std::max(0.75e-3, static_cast<double>(cand_obs[ca].error_std));
-                            const double s_qbud = std::max(sig_oa, mad_q);
-                            if (std::abs(d_ca - d_med) > 3.0 * s_qbud) {
-                                q_reject.push_back(ca);
-                            }
+
+                        for (size_t ca : rej_list) {
+                            qc_ok[ca]      = 0u;
+                            huber_w_bg[ca] = 0.0;
                         }
-                    }
-                    for (size_t ca : q_reject) {
-                        qc_ok[ca]      = 0u;
-                        huber_w_bg[ca] = 0.0;
                     }
                 }
             }
@@ -8054,6 +9009,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         aux_meta.ny_s = aux.ny_s; aux_meta.nx_s = aux.nx_s;
         aux_meta.dx   = aux.dx;   aux_meta.dy   = aux.dy;
         aux_meta.dx_s = aux.dx_s; aux_meta.dy_s = aux.dy_s;
+        aux_meta.lm_syn = aux.lm_syn;
 
         // Compact passing ABI + GPSRO + MW_TB column Jacobians into unified aux.abi_j_* table
         if (n_coljac > 0) {
@@ -8224,7 +9180,10 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         const bool do_ens           = (beta_ens_rpcg > 1.0e-12 && eaux_ptr != nullptr && ve_tmp != nullptr);
         const bool do_ens3d         = (do_ens && !eaux.has_4d);
         const bool do_ens4d         = (do_ens && eaux.has_4d);
-        const double w_sfc_stat     = do_ens ? w_stat : 1.0;
+        const double fgat_bsfc_scale = (has_fgat_traj && cfg.fgat_sfc_b_scale > 0.0)
+                                           ? cfg.fgat_sfc_b_scale
+                                           : 1.0;
+        const double w_sfc_stat     = do_ens ? w_stat : fgat_bsfc_scale;
         const bool do_sfc_stat      = (w_sfc_stat > 1.0e-12);
         const da::DualResEnVarOp* dual_ptr = (do_dual_res && beta_dual_rpcg > 1.0e-12) ? cfg.dual_res_op : nullptr;
         const double eff_cg_tol     = (has_fgat_traj && cfg.fgat_cg_rel_tol > cfg.cg_rel_tol)
@@ -8368,7 +9327,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                     const double ratio = w_prev(m) / Kokkos::max(w_cur(m), 1.0e-12);
                     lam(m) *= Kokkos::sqrt(ratio);
                 });
-                det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, beta_ens_rpcg,
+                det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, w_sfc_stat, beta_ens_rpcg,
                                        dual_ptr, beta_dual_rpcg, g_dual_f5, vbc_op, grid,
                                        lam, z_vec, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
                 double q_warm = 0.0;
@@ -8391,7 +9350,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             Kokkos::deep_copy(p, r);
 
             if (b_norm > 1.0e-30) {
-                det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, beta_ens_rpcg,
+                det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, w_sfc_stat, beta_ens_rpcg,
                                        dual_ptr, beta_dual_rpcg, g_dual_f5, vbc_op, grid,
                                        r, rh, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
                 Kokkos::deep_copy(ph, rh);
@@ -8403,7 +9362,12 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                 if (outer == 0) g0_norm_ref = g0_norm;
                 const double g_scale = std::max(g0_norm_ref, g0_norm);
                 rel_res = (g_scale > 1.0e-30) ? (g0_norm / g_scale) : 0.0;
-                if (g_scale > 1.0e-30 && rel_res > eff_cg_tol) {
+                const double outer_g_target = (outer >= 1)
+                    ? std::max(cfg.cg_rel_tol * g_scale, 0.50 * g0_norm)
+                    : (eff_cg_tol * g_scale);
+                const bool need_rpcg = (g_scale > 1.0e-30) &&
+                                       ((rel_res > eff_cg_tol) || (outer >= 1 && g0_norm > cfg.cg_rel_tol * g_scale));
+                if (need_rpcg) {
                     const int max_it = std::max(1, cfg.max_cg_iters);
                     for (int it = 0; it < max_it; ++it) {
                         double delta = 0.0;
@@ -8415,7 +9379,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                         const double alpha = rho / delta;
                         if (!std::isfinite(alpha) || alpha <= 0.0) break;
 
-                        det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, beta_ens_rpcg,
+                        det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, w_sfc_stat, beta_ens_rpcg,
                                                dual_ptr, beta_dual_rpcg, g_dual_f5, vbc_op, grid,
                                                ph, z_vec, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
 
@@ -8435,13 +9399,13 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                         ++iters;
 
                         if (!std::isfinite(rho_new) || rho_new <= 0.0 || (((it + 1) % 20 == 0) && it + 1 < max_it)) {
-                            det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, beta_ens_rpcg,
+                            det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, w_sfc_stat, beta_ens_rpcg,
                                                    dual_ptr, beta_dual_rpcg, g_dual_f5, vbc_op, grid,
                                                    lam, z_vec, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
                             Kokkos::parallel_for("var3d.rpcg_re_r", n_obs, KOKKOS_LAMBDA(int m) {
                                 r(m) = b_vec(m) - lam(m) - z_vec(m);
                             });
-                            det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, beta_ens_rpcg,
+                            det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, w_sfc_stat, beta_ens_rpcg,
                                                    dual_ptr, beta_dual_rpcg, g_dual_f5, vbc_op, grid,
                                                    r, rh, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
                             rho_new = 0.0;
@@ -8453,8 +9417,9 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                             rel_res = 0.0;
                             break;
                         }
-                        rel_res = std::sqrt(rho_new) / g_scale;
-                        if (rel_res <= eff_cg_tol) { rho = rho_new; break; }
+                        const double g_cur = std::sqrt(rho_new);
+                        rel_res = g_cur / g_scale;
+                        if (rel_res <= eff_cg_tol && g_cur <= outer_g_target) { rho = rho_new; break; }
                         const double beta_cg = rho_new / std::max(1.0e-30, rho);
                         Kokkos::parallel_for("var3d.rpcg_p", n_obs, KOKKOS_LAMBDA(int m) {
                             p(m)  = r(m)  + beta_cg * p(m);
@@ -8639,48 +9604,71 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         }
 
         const bool taper_syn_wind = (has_sfc || beta_eff < 1.0e-6);
-        const bool do_taper_syn_pbl = (n_sfc > 0 && cfg.taper_syn_pbl);
+        const bool do_taper_syn_pbl = (has_syn && cfg.taper_syn_pbl);
         if (do_taper_syn_pbl) {
-            // Build local coast-isolated T2m/Q2m station coverage mask [0, 1] so surface-layer synoptic
-            // dtheta/dqv tapers smoothly around assimilated surface stations (exact 1:1 apply_H match at stations)
-            // while preserving 100% of synoptic increments in remote surface-data-void regions (Test 13A-4)!
+            // v5.3.7 A3b: Build local coast-isolated T2m/Q2m coverage mask [0, 1] for shallow (40..180 m AGL)
+            // surface-layer synoptic dtheta/dqv taper:
+            //   - Over water (LAND < 0.5): sfc_obs_cov = 1.0 (SST anchors the marine surface layer!)
+            //   - Over land (LAND >= 0.5): Gaussian station coverage around assimilated T2m/Q2m stations
+            //     (exact 1:1 apply_H match at stations, 100% synoptic coupling in remote land data-voids Test 13A-4,
+            //     and 100% untouched z >= 180 m 700-850 hPa EML cap everywhere!).
             struct SfcCovPt { int j0, i0, comp, is_land; };
             std::vector<SfcCovPt> cov_pts;
-            cov_pts.reserve(static_cast<size_t>(n_sfc));
-            for (size_t m = 0; m < obs_used.size(); ++m) {
-                const int tp_i = obs_used[m].type;
-                if (tp_i == 0 || tp_i == 1) {
-                    const int il = (static_cast<double>(obs_raw_used[m].land_mask) >= 0.5) ? 1 : 0;
-                    cov_pts.push_back(SfcCovPt{obs_used[m].j0, obs_used[m].i0, tp_i, il});
+            if (n_sfc > 0) {
+                cov_pts.reserve(static_cast<size_t>(n_sfc));
+                for (size_t m = 0; m < obs_used.size(); ++m) {
+                    const int tp_i = obs_used[m].type;
+                    if (tp_i == 0 || tp_i == 1) {
+                        const int il = (static_cast<double>(obs_raw_used[m].land_mask) >= 0.5) ? 1 : 0;
+                        cov_pts.push_back(SfcCovPt{obs_used[m].j0, obs_used[m].i0, tp_i, il});
+                    }
                 }
             }
-            if (!cov_pts.empty()) {
+            auto h_lm = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.land_mask);
+            const int ng_g = grid.cfg.ng;
+            bool has_any_water = false;
+            if (cov_pts.empty()) {
+                for (int j = 0; j < ny && !has_any_water; ++j) {
+                    for (int i = 0; i < nx; ++i) {
+                        if (static_cast<double>(h_lm(ng_g + j, ng_g + i)) < 0.5) {
+                            has_any_water = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!cov_pts.empty() || has_any_water) {
                 aux_meta.sfc_obs_cov = View3D<double>("var3d.sfc_cov", 2, ny, nx);
-                Kokkos::deep_copy(aux_meta.sfc_obs_cov, 0.0);
                 auto h_cov = Kokkos::create_mirror_view(aux_meta.sfc_obs_cov);
-                Kokkos::deep_copy(h_cov, 0.0);
-                auto h_lm = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.land_mask);
-                const double lh_s = std::max(4000.0, cfg.sfc_horiz_loc_m);
-                const double r_cut = 2.5 * lh_s;
-                const double inv_2lh2 = 1.0 / (2.0 * lh_s * lh_s);
-                const int rx = std::max(1, static_cast<int>(std::ceil(r_cut / std::max(1.0, grid.cfg.dx))));
-                const int ry = std::max(1, static_cast<int>(std::ceil(r_cut / std::max(1.0, grid.cfg.dy))));
-                const int ng_g = grid.cfg.ng;
-                for (const auto& pt : cov_pts) {
-                    const int j_lo = std::max(0, pt.j0 - ry), j_hi = std::min(ny - 1, pt.j0 + ry);
-                    const int i_lo = std::max(0, pt.i0 - rx), i_hi = std::min(nx - 1, pt.i0 + rx);
-                    for (int j = j_lo; j <= j_hi; ++j) {
-                        const double dy_m = static_cast<double>(j - pt.j0) * grid.cfg.dy;
-                        for (int i = i_lo; i <= i_hi; ++i) {
-                            if (cfg.var_coast_block &&
-                                ((static_cast<double>(h_lm(ng_g + j, ng_g + i)) >= 0.5 ? 1 : 0) != pt.is_land)) {
-                                continue;
+                for (int j = 0; j < ny; ++j) {
+                    for (int i = 0; i < nx; ++i) {
+                        const double w0 = (static_cast<double>(h_lm(ng_g + j, ng_g + i)) < 0.5) ? 1.0 : 0.0;
+                        h_cov(0, j, i) = w0;
+                        h_cov(1, j, i) = w0;
+                    }
+                }
+                if (!cov_pts.empty()) {
+                    const double lh_s = std::max(4000.0, cfg.sfc_horiz_loc_m);
+                    const double r_cut = 2.5 * lh_s;
+                    const double inv_2lh2 = 1.0 / (2.0 * lh_s * lh_s);
+                    const int rx = std::max(1, static_cast<int>(std::ceil(r_cut / std::max(1.0, grid.cfg.dx))));
+                    const int ry = std::max(1, static_cast<int>(std::ceil(r_cut / std::max(1.0, grid.cfg.dy))));
+                    for (const auto& pt : cov_pts) {
+                        const int j_lo = std::max(0, pt.j0 - ry), j_hi = std::min(ny - 1, pt.j0 + ry);
+                        const int i_lo = std::max(0, pt.i0 - rx), i_hi = std::min(nx - 1, pt.i0 + rx);
+                        for (int j = j_lo; j <= j_hi; ++j) {
+                            const double dy_m = static_cast<double>(j - pt.j0) * grid.cfg.dy;
+                            for (int i = i_lo; i <= i_hi; ++i) {
+                                if (cfg.var_coast_block &&
+                                    ((static_cast<double>(h_lm(ng_g + j, ng_g + i)) >= 0.5 ? 1 : 0) != pt.is_land)) {
+                                    continue;
+                                }
+                                const double dx_m = static_cast<double>(i - pt.i0) * grid.cfg.dx;
+                                const double r2 = dx_m * dx_m + dy_m * dy_m;
+                                if (r2 > r_cut * r_cut) continue;
+                                const double w = std::exp(-r2 * inv_2lh2);
+                                if (w > h_cov(pt.comp, j, i)) h_cov(pt.comp, j, i) = w;
                             }
-                            const double dx_m = static_cast<double>(i - pt.i0) * grid.cfg.dx;
-                            const double r2 = dx_m * dx_m + dy_m * dy_m;
-                            if (r2 > r_cut * r_cut) continue;
-                            const double w = std::exp(-r2 * inv_2lh2);
-                            if (w > h_cov(pt.comp, j, i)) h_cov(pt.comp, j, i) = w;
                         }
                     }
                 }
@@ -8690,6 +9678,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         det3dvar::apply_3dvar_increments_gpu(grid, ref, aux_meta, dx_final, has_syn, has_sfc, state,
                                              do_helm_inc, taper_syn_wind, cfg.var_coast_block, do_taper_syn_pbl);
         aux_meta.sfc_obs_cov = View3D<double>{};
+        aux_meta.lm_syn      = View2D<int>{};
         dx_final = det3dvar::VarPhys{};  // Free dx_final BEFORE Helmholtz projection!
     }
 
@@ -10296,7 +11285,7 @@ bool apply_fused_radar_nudging(const std::string& path,
                         // with Ze-conserving power split (f^(4/7)) and softened bright-band attenuation (0.35 max)
                         const double q_bg_tot = qr_v + qi_v + qi2_v;
                         const double w_nudge_eff =
-                            (q_bg_tot < 1.0e-6 && w_nudge_d >= 0.5) ? std::max(w_nudge_d, 0.88) : w_nudge_d;
+                            (q_bg_tot < 1.0e-6 && w_nudge_d >= 0.64) ? std::max(w_nudge_d, 0.88) : w_nudge_d;
 
                         double f_rain = std::max(0.0, std::min(1.0, (T_k - 271.15) / 4.0));
                         const bool confirmed_heavy_rain =
@@ -10343,7 +11332,8 @@ bool apply_fused_radar_nudging(const std::string& path,
                                     static_cast<Real>(ni_chk), static_cast<Real>(T_k),
                                     static_cast<Real>(qc_v + qr_v));
                                 if (ze_chk > 1.0e-3 && ze_chk < 0.96 * ze_eff) {
-                                    const double scale_q = std::min(2.2, std::pow(ze_eff / ze_chk, 0.65));
+                                    const double scale_q_max = (w_nudge_d >= 0.64) ? 2.2 : 1.65;
+                                    const double scale_q = std::min(scale_q_max, std::pow(ze_eff / ze_chk, 0.65));
                                     qi_full = std::min(radar_p3::kQMaxHydrometeor, qi_full * scale_q);
                                 } else {
                                     break;
@@ -10404,13 +11394,14 @@ bool apply_fused_radar_nudging(const std::string& path,
                     }
 
                     // Aloft-only spread-preserving core moisture nudging (z_agl >= 600 m, dBZ >= 25 -> 0.96*qsat_eff)
-                    // + v5.3.6 gentle cold-start (w_nudge >= 0.60) stratiform shield qv floor (z_agl >= 1500 m,
-                    //   15 <= dBZ < 28 -> 0.84..0.90*qsat_eff) so 15 km dry-slot IC pockets do not evaporate seeded shields.
+                    // + gentle cold-start-only (w_nudge >= 0.75) stratiform shield qv floor (z_agl >= 1500 m,
+                    //   15 <= dBZ < 28 -> 0.84..0.90*qsat_eff) so 15 km dry-slot IC pockets do not evaporate seeded shields,
+                    //   while warm-cycled legs (w_nudge = 0.55 / 0.48 < 0.75) avoid re-inflating spun-up echoes.
                     const double T_m    = (static_cast<double>(h_thbar(k, gj, gi)) + thp_m) * pi_a;
                     const double qsat_m = calc_qsat_eff(T_m, p_pa);
                     double dqv = radar_p3::compute_core_qv_increment(
                         qv_m, qsat_m, z_agl, static_cast<double>(zdbz), w_nudge_d);
-                    if (w_nudge_d >= 0.60 && z_agl >= 1500.0 && zdbz >= 15.0f && zdbz < 28.0f) {
+                    if (w_nudge_d >= 0.75 && z_agl >= 1500.0 && zdbz >= 15.0f && zdbz < 28.0f) {
                         const double s_sh = std::max(0.0, std::min(1.0, (static_cast<double>(zdbz) - 15.0) / 13.0));
                         const double qv_strat_flr = (0.84 + 0.06 * s_sh) * qsat_m;
                         if (qv_m + dqv < qv_strat_flr) {
@@ -12745,6 +13736,7 @@ bool ForecastWriter::create(const std::string& path,
     v_v10m_mean_ = v_v10m_spr_ = v_wspd10m_mean_ = -1;
     v_u500_mean_ = v_v500_mean_ = -1;
     v_pblh_mean_ = v_hfx_mean_ = v_lhfx_mean_ = v_sw_down_mean_ = v_t_skin_mean_ = -1;
+    v_lw_down_mean_ = v_olr_mean_ = v_p_sfc_mean_ = v_mslp_mean_ = v_snow_depth_m_mean_ = -1;
     v_dbz_mean_ = v_dbz_max_ = v_dbz_1km_mean_ = v_prob_dbz40_ = -1;
     v_bt_ir103_mean_ = -1;
     v_dbz_pmm_ = v_dbz_med_ = v_precip_pmm_ = -1;
@@ -12901,6 +13893,16 @@ bool ForecastWriter::create(const std::string& path,
         def3("hfx_mean", "W m-2", v_hfx_mean_);
         def3("lhfx_mean", "W m-2", v_lhfx_mean_);
         def3("sw_down_mean", "W m-2", v_sw_down_mean_);
+        def3("lw_down_mean", "W m-2", v_lw_down_mean_);
+        put_text_att(ncid_, v_lw_down_mean_, "standard_name", "surface_downwelling_longwave_flux_in_air");
+        def3("olr_mean", "W m-2", v_olr_mean_);
+        put_text_att(ncid_, v_olr_mean_, "standard_name", "toa_outgoing_longwave_flux");
+        def3("p_sfc_mean", "Pa", v_p_sfc_mean_);
+        put_text_att(ncid_, v_p_sfc_mean_, "standard_name", "surface_air_pressure");
+        def3("mslp_mean", "Pa", v_mslp_mean_);
+        put_text_att(ncid_, v_mslp_mean_, "standard_name", "air_pressure_at_mean_sea_level");
+        def3("snow_depth_m_mean", "m", v_snow_depth_m_mean_);
+        put_text_att(ncid_, v_snow_depth_m_mean_, "standard_name", "surface_snow_thickness");
         def3("t_skin_mean", "K", v_t_skin_mean_);
         def3("dbz_1km_mean", "dBZ", v_dbz_1km_mean_);
         def3("prob_dbz_40", "1", v_prob_dbz40_);
@@ -13231,11 +14233,28 @@ bool ForecastWriter::append_step(double sim_time_s,
     stats_and_write(state.sfc.hfx,      Real(100.0),  v_hfx_mean_, -1, -1);
     stats_and_write(state.sfc.lhfx,     Real(100.0),  v_lhfx_mean_, -1, -1);
     stats_and_write(state.sfc.sw_down,  Real(200.0),  v_sw_down_mean_, -1, -1);
+    stats_and_write(state.sfc.lw_down,  Real(300.0),  v_lw_down_mean_, -1, -1);
     stats_and_write(state.sfc.t_skin,   Real(273.15), v_t_skin_mean_, -1, -1);
     stats_and_write(diag.dbz_comp,        Real(40.0),   v_dbz_mean_, -1, v_prob_dbz40_);
     if (v_bt_ir103_mean_ >= 0) {
         compute_bt_ir103_mean_2d(grid, ref, state, tmp_mean_);
         stage2d(v_bt_ir103_mean_, tmp_mean_);
+    }
+    if (v_olr_mean_ >= 0) {
+        compute_olr_mean_2d(grid, ref, state, tmp_mean_);
+        stage2d(v_olr_mean_, tmp_mean_);
+    }
+    if (v_p_sfc_mean_ >= 0) {
+        compute_p_sfc_mean_2d(grid, ref, state, tmp_mean_);
+        stage2d(v_p_sfc_mean_, tmp_mean_);
+    }
+    if (v_mslp_mean_ >= 0) {
+        compute_mslp_mean_2d(grid, ref, state, tmp_mean_);
+        stage2d(v_mslp_mean_, tmp_mean_);
+    }
+    if (v_snow_depth_m_mean_ >= 0) {
+        compute_snow_depth_m_mean_2d(grid, state, tmp_mean_);
+        stage2d(v_snow_depth_m_mean_, tmp_mean_);
     }
     stats_and_write(diag.dbz_1km,         Real(40.0),   v_dbz_1km_mean_, -1, -1);
     stats_and_write(diag.uh_2_5,          Real(75.0),   v_uh_mean_, -1, v_prob_uh75_);
@@ -14376,6 +15395,26 @@ void advance_case_metadata_time(CaseMetadata& meta, double delta_s) {
 void compute_bt_ir103_mean_2d(const Grid& grid, const ReferenceState& ref,
                               const State& state, View2D<Real>& out_bt) {
     compute_bt_ir103_mean_2d_impl(grid, ref, state, out_bt);
+}
+
+void compute_olr_mean_2d(const Grid& grid, const ReferenceState& ref,
+                         const State& state, View2D<Real>& out_olr) {
+    compute_olr_mean_2d_impl(grid, ref, state, out_olr);
+}
+
+void compute_p_sfc_mean_2d(const Grid& grid, const ReferenceState& ref,
+                           const State& state, View2D<Real>& out_psfc) {
+    compute_p_sfc_mean_2d_impl(grid, ref, state, out_psfc);
+}
+
+void compute_mslp_mean_2d(const Grid& grid, const ReferenceState& ref,
+                          const State& state, View2D<Real>& out_mslp) {
+    compute_mslp_mean_2d_impl(grid, ref, state, out_mslp);
+}
+
+void compute_snow_depth_m_mean_2d(const Grid& grid, const State& state,
+                                  View2D<Real>& out_snod) {
+    compute_snow_depth_m_mean_2d_impl(grid, state, out_snod);
 }
 
 }  // namespace echo::io

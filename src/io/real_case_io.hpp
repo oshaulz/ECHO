@@ -157,7 +157,7 @@ public:
     LBCStreamer& operator=(const LBCStreamer&) = delete;
 
     // Open echo_lbc.nc and validate dimensions against Grid
-    bool open(const std::string& path, const Grid& grid);
+    bool open(const std::string& path, const Grid& grid, int davies_width = 10);
     void close();
 
     bool is_open() const { return ncid_ >= 0 && !times_s_.empty(); }
@@ -309,7 +309,7 @@ struct Balanced3DVarConfig {
     double syn_horiz_loc_m   = 200000.0; // Synoptic (Psfc / upper-air) horizontal correlation scale L_h [m]
     double syn_vert_loc_m    = 3000.0;   // Synoptic vertical correlation scale L_z [m] (theta/qv)
     double syn_vert_loc_wind_m = 1500.0; // Synoptic vertical correlation scale L_z [m] for wind (u/v)
-    double sfc_horiz_loc_m   = 60000.0;  // Surface (T2m/Q2m/U10m/V10m) horizontal correlation scale [m]
+    double sfc_horiz_loc_m   = 75000.0;  // Surface (T2m/Q2m/U10m/V10m) horizontal correlation scale [m]
     double sfc_elev_bar_m    = 400.0;    // Surface topographic elevation-barrier scale [m]
     double bg_sigma_ps_pi    = 4.0e-4;   // Background Exner surface-pressure std (~140 Pa)
     double bg_sigma_theta_k  = 1.5;      // Background synoptic theta std [K]
@@ -338,19 +338,20 @@ struct Balanced3DVarConfig {
     bool   enable_varbc           = true;     // Jointly augment RPCG control vector with VarBC bias predictors
     double varbc_cycle_std_scale  = 0.20;     // Cycled FGAT leg VarBC prior std scale (stabilizes hourly random walk)
 
-    // v5.3.6 G-DA1 & G-DA3: Decoupled surface & 3D upper-air spatial/FGAT-cycling regularization
+    // v5.3.6/v5.3.7 G-DA1..A3: Decoupled surface & 3D upper-air spatial/FGAT-cycling regularization
     double sfc_corr_radius_m       = 40000.0; // Spatial error-correlation radius for dense same-type Sfc/Psfc obs [m]
     double sfc_r_inflate_max       = 2.75;    // Cap on thermo (T2m/Q2m) spatial-correlation R variance inflation
     double sfc_fgat_r_inflate      = 1.50;    // Cycled FGAT leg R variance inflation for hourly T2m/Q2m
-    double sfc_wind_r_inflate_max  = 1.75;    // Post-superob kinematic/mass (U10m/V10m/Psfc) spatial R inflation cap
-    double sfc_wind_fgat_r_inflate = 1.25;    // Post-superob kinematic/mass (U10m/V10m/Psfc) FGAT R inflation
-    bool   taper_syn_pbl           = false;   // Optional smoothstep (250..1000 m AGL) synoptic dtheta/dqv taper (off by default to preserve EML cap stability)
+    double sfc_wind_r_inflate_max  = 1.30;    // Post-superob kinematic/mass (U10m/V10m/Psfc) spatial R inflation cap
+    double sfc_wind_fgat_r_inflate = 1.10;    // Post-superob kinematic/mass (U10m/V10m/Psfc) FGAT R inflation
+    bool   taper_syn_pbl           = true;    // Shallow surface-layer (40..180 m AGL) synoptic dtheta/dqv taper (preserves >=180 m EML cap)
     double ua_corr_radius_m        = 45000.0; // Horizontal cluster radius for dense 3D UA (ACARS/AMDAR/VAD/AMV) [m]
     double ua_corr_dz_m            = 750.0;   // Vertical cluster thickness for dense 3D UA [m]
     double ua_r_inflate_max        = 10.0;    // Cap on 3D UA spatial-cluster R variance inflation factor
     double ua_fgat_r_inflate       = 2.0;     // Cycled FGAT leg R variance inflation for hourly 3D UA
     double fgat_syn_b_scale        = 0.52;    // Cycled FGAT leg 3D synoptic B variance damping (1.0 on cold start)
-    double fgat_cg_rel_tol         = 0.15;    // Morozov discrepancy RPCG tolerance on cycled FGAT legs
+    double fgat_sfc_b_scale        = 0.85;    // Cycled FGAT leg 2D surface B variance damping (1.0 on cold start)
+    double fgat_cg_rel_tol         = 0.075;   // Morozov discrepancy RPCG tolerance on cycled FGAT legs
 
     // Automatic AMV / Mesonet QC preprocessing before variational solve
     bool   enable_amv_meso_qc = true;
@@ -719,6 +720,7 @@ private:
     int v_v10m_mean_ = -1, v_v10m_spr_ = -1, v_wspd10m_mean_ = -1;
     int v_u500_mean_ = -1, v_v500_mean_ = -1;
     int v_pblh_mean_ = -1, v_hfx_mean_ = -1, v_lhfx_mean_ = -1, v_sw_down_mean_ = -1, v_t_skin_mean_ = -1;
+    int v_lw_down_mean_ = -1, v_olr_mean_ = -1, v_p_sfc_mean_ = -1, v_mslp_mean_ = -1, v_snow_depth_m_mean_ = -1;
     int v_dbz_mean_ = -1, v_dbz_max_ = -1, v_dbz_1km_mean_ = -1, v_prob_dbz40_ = -1;
     int v_bt_ir103_mean_ = -1;
     int v_dbz_pmm_ = -1, v_dbz_med_ = -1, v_precip_pmm_ = -1;
@@ -750,6 +752,20 @@ bool load_restart_netcdf(const std::string& path, const Grid& grid, State& state
 // (decoupled from EnVar abi_radiance_op.hpp; out_bt has haloed extent ny_tot x nx_tot).
 void compute_bt_ir103_mean_2d(const Grid& grid, const ReferenceState& ref,
                               const State& state, View2D<Real>& out_bt);
+
+// On-demand 0-B permanent-VRAM WMO HRRR 2D diagnostic fields (haloed extent ny_tot x nx_tot):
+//   - compute_olr_mean_2d          : 5-band x 2-g correlated-k TOA outgoing longwave flux [W m^-2]
+//   - compute_p_sfc_mean_2d        : exact hydrostatic surface air pressure [Pa]
+//   - compute_mslp_mean_2d         : WMO/HRRR Shuell (1952) / Benjamin-Miller 150 m AGL MSLP [Pa]
+//   - compute_snow_depth_m_mean_2d : physical land snowpack thickness snow_swe / rho_snow [m]
+void compute_olr_mean_2d(const Grid& grid, const ReferenceState& ref,
+                         const State& state, View2D<Real>& out_olr);
+void compute_p_sfc_mean_2d(const Grid& grid, const ReferenceState& ref,
+                           const State& state, View2D<Real>& out_psfc);
+void compute_mslp_mean_2d(const Grid& grid, const ReferenceState& ref,
+                          const State& state, View2D<Real>& out_mslp);
+void compute_snow_depth_m_mean_2d(const Grid& grid, const State& state,
+                                  View2D<Real>& out_snod);
 
 // Ordered causal leg configuration for the in-process Pre-Forecast Boost Period (--boost-manifest).
 struct BoostLegConfig {

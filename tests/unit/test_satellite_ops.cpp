@@ -1,4 +1,5 @@
 #include "core/types.hpp"
+#include "ensemble/diagnostics.hpp"
 #include "io/abi_radiance_op.hpp"
 #include "io/real_case_io.hpp"
 #include "io/cloud_soil_da.hpp"
@@ -1584,6 +1585,278 @@ void test_v536_varbc_qc_and_max_random_ir103() {
     }
 }
 
+void test_v537_rule_b2_stratus_guard_and_moist_uh() {
+    std::cout << "\n[Test 6] v5.3.7 Rule B2 Nocturnal Stratus Guard (w_peak_clr^2, c=40km) & Moist MXUPHL Gate\n";
+
+    // (a) Rule B2 WV-continuum safety, nocturnal 260 K feeder-stratus preservation, inversion safety, & 4-leg r_50:
+    {
+        echo::GridConfig scfg;
+        scfg.nx = 6; scfg.ny = 3; scfg.nz = 24; scfg.ng = 3; scfg.n_ens = 1;
+        scfg.dx = 2000.0; scfg.dy = 2000.0; scfg.z_top = 12000.0;
+        scfg.ref_lat = 35.0; scfg.ref_lon = -97.0;
+        echo::Grid sgrid(scfg);
+        auto h_zs = sgrid.host_z_s();
+        const int gj = scfg.ng + 1, gi = scfg.ng + 1;
+
+        echo::da::Observation ob_clr{};
+        ob_clr.x_m = static_cast<echo::Real>(1.5 * scfg.dx);
+        ob_clr.y_m = static_cast<echo::Real>(1.5 * scfg.dy);
+        ob_clr.z_m = echo::Real(2.0);
+        ob_clr.value = echo::Real(1.0);
+        ob_clr.error_std = echo::Real(0.1);
+        ob_clr.land_mask = echo::Real(1.0);
+        ob_clr.type = static_cast<int>(echo::da::ObsType::ClrSky);
+
+        // 1) Humid clear-sky WV-continuum safety (bt = ts_mean - 5.5 K and pure-Rule-B2 bt = ts_mean - 6.8 K):
+        //    Must NOT falsely trigger the bt < t_ref_ir - 8.5 K stratus cap; false cloud at 1.8-2.6 km clears cleanly.
+        echo::ReferenceState ref_wv(sgrid);
+        ref_wv.init_constant_N(sgrid, 294.0, 0.010);
+        auto run_wv_case = [&](float bt_val, double tskin_val) {
+            echo::State st(scfg);
+            st.init_moisture_from_ref(ref_wv);
+            st.sfc.init_defaults(static_cast<float>(tskin_val), static_cast<float>(tskin_val));
+            Kokkos::deep_copy(st.sfc.land_mask, echo::Real(1.0));
+            Kokkos::deep_copy(st.sfc.t_skin, static_cast<echo::Real>(tskin_val));
+            Kokkos::deep_copy(st.sfc.pblh, echo::Real(900.0));
+            auto h_qc = Kokkos::create_mirror_view(st.qc);
+            auto h_nc = Kokkos::create_mirror_view(st.nc);
+            for (int k = 0; k < scfg.nz; ++k) {
+                const double zk = static_cast<double>(h_zs(k, gj, gi));
+                if (zk >= 1700.0 && zk <= 2700.0) {
+                    for (int j = 0; j < scfg.ny_tot(); ++j) {
+                        for (int i = 0; i < scfg.nx_tot(); ++i) {
+                            h_qc(0, k, j, i) = echo::StorageReal(2.5e-4f);
+                            h_nc(0, k, j, i) = echo::StorageReal(1.0e8f);
+                        }
+                    }
+                }
+            }
+            Kokkos::deep_copy(st.qc, h_qc);
+            Kokkos::deep_copy(st.nc, h_nc);
+            echo::View2D<float> gbt("v537.wv_gbt", scfg.ny, scfg.nx);
+            Kokkos::deep_copy(gbt, bt_val);
+            (void)echo::io::apply_hrrr_cloud_analysis(sgrid, ref_wv, st, gbt, echo::View2D<uint8_t>{}, {ob_clr});
+            auto h_after = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qc);
+            double qc_max = 0.0;
+            for (int k = 0; k < scfg.nz; ++k) {
+                const double zk = static_cast<double>(h_zs(k, gj, gi));
+                if (zk >= 1700.0 && zk <= 2700.0) {
+                    qc_max = std::max(qc_max, static_cast<double>(static_cast<float>(h_after(0, k, gj, gi))));
+                }
+            }
+            return qc_max;
+        };
+        const double qc_wv_5p5 = run_wv_case(289.5f, 295.0); // bt = ts_mean - 5.5 K
+        const double qc_wv_6p8 = run_wv_case(288.2f, 295.0); // bt = ts_mean - 6.8 K (Step 1 full_clear off; pure Rule B2)
+        // Nocturnal surface radiative inversion: cold t_skin = 268 K under warm 294 K air aloft (t_ref_ir = min(ts, t_max_low) = 268 K)
+        const double qc_inv_safe = run_wv_case(264.0f, 268.0); // bt = 264 K >= 268 - 8.5 K -> no false stratus trigger!
+
+        // 2) Nocturnal 260 K low/mid stratus feeder deck (ts_mean = 275 K, bt = 260 K < t_ref_ir - 8.5 K):
+        //    Feeder deck at 2.2-3.0 km must be preserved by z_cap_clr, while <450 m sub-cloud scud still clears!
+        echo::ReferenceState ref_noc(sgrid);
+        ref_noc.init_constant_N(sgrid, 275.0, 0.010);
+        echo::State st_noc(scfg);
+        st_noc.init_moisture_from_ref(ref_noc);
+        st_noc.sfc.init_defaults(275.0f, 275.0f);
+        Kokkos::deep_copy(st_noc.sfc.land_mask, echo::Real(1.0));
+        Kokkos::deep_copy(st_noc.sfc.t_skin, echo::Real(275.0));
+        Kokkos::deep_copy(st_noc.sfc.pblh, echo::Real(500.0));
+        double qc_deck_init = 0.0, qc_scud_init = 0.0;
+        {
+            auto h_qc = Kokkos::create_mirror_view(st_noc.qc);
+            auto h_nc = Kokkos::create_mirror_view(st_noc.nc);
+            for (int k = 0; k < scfg.nz; ++k) {
+                const double zk = static_cast<double>(h_zs(k, gj, gi));
+                if (zk <= 450.0) {
+                    qc_scud_init = static_cast<double>(static_cast<float>(echo::StorageReal(2.0e-4f)));
+                    for (int j = 0; j < scfg.ny_tot(); ++j)
+                        for (int i = 0; i < scfg.nx_tot(); ++i) {
+                            h_qc(0, k, j, i) = echo::StorageReal(2.0e-4f);
+                            h_nc(0, k, j, i) = echo::StorageReal(8.0e7f);
+                        }
+                } else if (zk >= 2200.0 && zk <= 3000.0) {
+                    qc_deck_init = static_cast<double>(static_cast<float>(echo::StorageReal(3.0e-4f)));
+                    for (int j = 0; j < scfg.ny_tot(); ++j)
+                        for (int i = 0; i < scfg.nx_tot(); ++i) {
+                            h_qc(0, k, j, i) = echo::StorageReal(3.0e-4f);
+                            h_nc(0, k, j, i) = echo::StorageReal(1.0e8f);
+                        }
+                }
+            }
+            Kokkos::deep_copy(st_noc.qc, h_qc);
+            Kokkos::deep_copy(st_noc.nc, h_nc);
+        }
+        echo::View2D<float> gbt_noc("v537.noc_gbt", scfg.ny, scfg.nx);
+        Kokkos::deep_copy(gbt_noc, 260.0f);
+        (void)echo::io::apply_hrrr_cloud_analysis(sgrid, ref_noc, st_noc, gbt_noc, echo::View2D<uint8_t>{}, {ob_clr});
+        auto h_noc_after = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_noc.qc);
+        double qc_deck_after = 0.0, qc_scud_after = 0.0;
+        for (int k = 0; k < scfg.nz; ++k) {
+            const double zk = static_cast<double>(h_zs(k, gj, gi));
+            const double qv_k = static_cast<double>(static_cast<float>(h_noc_after(0, k, gj, gi)));
+            if (zk <= 450.0) qc_scud_after = std::max(qc_scud_after, qv_k);
+            if (zk >= 2200.0 && zk <= 3000.0) qc_deck_after = std::max(qc_deck_after, qv_k);
+        }
+
+        check_cond(qc_wv_5p5 < 1.0e-6 && qc_wv_6p8 < 2.0e-5 && qc_inv_safe < 2.0e-5 &&
+                   qc_deck_init > 2.5e-4 && std::abs(qc_deck_after - qc_deck_init) < 1.0e-7 &&
+                   qc_scud_init > 1.5e-4 && qc_scud_after < 5.0e-6,
+                   "v5.3.7 Rule B2 GOES-IR Stratus Guard: WV-continuum & inversion safe, preserves 260 K feeder deck while clearing <450 m scud",
+                   "wv6.8_qc=" + sci_str(qc_wv_6p8) + ", inv_qc=" + sci_str(qc_inv_safe) +
+                   ", deck_260K=" + sci_str(qc_deck_after) + "/" + sci_str(qc_deck_init) +
+                   ", scud=" + sci_str(qc_scud_after));
+    }
+
+    // (b) Rule B2 c_gc_b2 = 40 km & w_peak_clr^2 radial footprint (exact 4-leg GC5 r_50 = 31.1 km vs 49.0 km in v5.3.6; exact 0 at r >= 80 km):
+    {
+        echo::GridConfig rcfg;
+        rcfg.nx = 50; rcfg.ny = 3; rcfg.nz = 16; rcfg.ng = 3; rcfg.n_ens = 1;
+        rcfg.dx = 2000.0; rcfg.dy = 2000.0; rcfg.z_top = 8000.0; // x centers at 1, 3, ..., 99 km
+        echo::Grid rgrid(rcfg);
+        echo::ReferenceState rref(rgrid);
+        rref.init_constant_N(rgrid, 285.0, 0.011);
+        echo::State rst(rcfg);
+        rst.init_moisture_from_ref(rref);
+        rst.sfc.init_defaults(285.0f, 285.0f);
+        Kokkos::deep_copy(rst.sfc.land_mask, echo::Real(1.0));
+
+        const auto h_rzs = rgrid.host_z_s();
+        const int gjc = rcfg.ng + 1;
+        int k_cloud = 2;
+        for (int k = 0; k < rcfg.nz; ++k) {
+            const double zk = static_cast<double>(h_rzs(k, gjc, rcfg.ng));
+            if (zk >= 700.0 && zk <= 1100.0) { k_cloud = k; break; }
+        }
+        constexpr float qc0 = 2.0e-4f;
+        const float qc0_st = static_cast<float>(echo::StorageReal(qc0));
+        Kokkos::deep_copy(rst.qc, echo::StorageReal(qc0));
+        Kokkos::deep_copy(rst.nc, echo::StorageReal(1.0e8f));
+
+        echo::da::Observation ob0{};
+        ob0.x_m = echo::Real(0.0); // Exact origin -> cell i has r = (i + 0.5)*2 km
+        ob0.y_m = static_cast<echo::Real>(1.5 * rcfg.dy);
+        ob0.z_m = echo::Real(2.0);
+        ob0.value = echo::Real(1.0);
+        ob0.error_std = echo::Real(0.1);
+        ob0.land_mask = echo::Real(1.0);
+        ob0.type = static_cast<int>(echo::da::ObsType::ClrSky);
+
+        for (int leg = 0; leg < 4; ++leg) {
+            (void)echo::io::apply_hrrr_cloud_analysis(rgrid, rref, rst, echo::View2D<float>{}, echo::View2D<uint8_t>{}, {ob0});
+        }
+        auto h_rqc = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, rst.qc);
+        const double clr_4leg_29km = 1.0 - static_cast<double>(static_cast<float>(h_rqc(0, k_cloud, gjc, rcfg.ng + 14))) / static_cast<double>(qc0_st);
+        const double clr_4leg_33km = 1.0 - static_cast<double>(static_cast<float>(h_rqc(0, k_cloud, gjc, rcfg.ng + 16))) / static_cast<double>(qc0_st);
+        bool exact_zero_ge_80km = true;
+        for (int i = 40; i < rcfg.nx; ++i) { // r = 81..99 km
+            const float qci = static_cast<float>(h_rqc(0, k_cloud, gjc, rcfg.ng + i));
+            if (std::abs(qci - qc0_st) > 0.0f) exact_zero_ge_80km = false;
+        }
+        check_cond(clr_4leg_29km > 0.55 && clr_4leg_33km < 0.45 && exact_zero_ge_80km,
+                   "v5.3.7 Rule B2 Radial Footprint: w_peak_clr^2 & c=40 km shrinks 4-leg r_50 to 31.1 km (vs 49 km) with exact 0 at r >= 80 km",
+                   "4leg_clr(29km)=" + fix_str(100.0 * clr_4leg_29km, 1) + "%, 4leg_clr(33km)=" +
+                   fix_str(100.0 * clr_4leg_33km, 1) + "%, exact_zero_ge_80km=" + (exact_zero_ge_80km ? "true" : "false"));
+    }
+
+    // (c) Moist MXUPHL Gate (smoothstep(1e-5, 4e-5, q_cond_col_max)) & 1:1 Diagnostic Parity:
+    {
+        echo::GridConfig ucfg;
+        ucfg.nx = 9; ucfg.ny = 9; ucfg.nz = 25; ucfg.ng = 3; ucfg.n_ens = 1;
+        ucfg.dx = 2000.0; ucfg.dy = 2000.0; ucfg.z_top = 10000.0;
+        echo::Grid ugrid(ucfg);
+        echo::ReferenceState uref(ugrid);
+        uref.init_constant_N(ugrid, 298.0, 0.011);
+        echo::State ust(ucfg);
+        ust.init_moisture_from_ref(uref);
+        ust.sfc.init_defaults(298.0f, 298.0f);
+
+        const int jc = ucfg.ng + 4, ic = ucfg.ng + 4;
+        auto h_uzs = ugrid.host_z_s();
+        int k_mid = 10;
+        {
+            auto hu = Kokkos::create_mirror_view(ust.u);
+            auto hv = Kokkos::create_mirror_view(ust.v);
+            auto hw = Kokkos::create_mirror_view(ust.w);
+            Kokkos::deep_copy(hu, echo::Real(0.0));
+            Kokkos::deep_copy(hv, echo::Real(0.0));
+            Kokkos::deep_copy(hw, echo::Real(0.0));
+            for (int k = 0; k < ucfg.nz; ++k) {
+                const double zk = static_cast<double>(h_uzs(k, jc, ic));
+                if (zk >= 3000.0 && zk <= 3800.0) k_mid = k;
+                if (zk <= 5500.0) {
+                    hv(0, k, jc, ic + 1) = echo::Real(10.0);
+                    hv(0, k, jc + 1, ic + 1) = echo::Real(10.0);
+                    hv(0, k, jc, ic - 1) = echo::Real(-10.0);
+                    hv(0, k, jc + 1, ic - 1) = echo::Real(-10.0);
+                    hu(0, k, jc + 1, ic) = echo::Real(-10.0);
+                    hu(0, k, jc + 1, ic + 1) = echo::Real(-10.0);
+                    hu(0, k, jc - 1, ic) = echo::Real(10.0);
+                    hu(0, k, jc - 1, ic + 1) = echo::Real(10.0);
+                    hw(0, k, jc, ic) = echo::Real(18.0);
+                    hw(0, k + 1, jc, ic) = echo::Real(18.0);
+                }
+            }
+            Kokkos::deep_copy(ust.u, hu);
+            Kokkos::deep_copy(ust.v, hv);
+            Kokkos::deep_copy(ust.w, hw);
+        }
+
+        auto eval_uh = [&](float q_cond_val, double& uh25_conv, double& uh03_conv,
+                           double& uh25_swath_inst, double& uh03_swath_inst, double& uh25_swath_max) {
+            auto h_qc = Kokkos::create_mirror_view(ust.qc);
+            Kokkos::deep_copy(h_qc, echo::StorageReal(0.0f));
+            h_qc(0, k_mid, jc, ic) = echo::StorageReal(q_cond_val);
+            Kokkos::deep_copy(ust.qc, h_qc);
+
+            echo::ensemble::EnsembleDiagnostics d_conv(ucfg);
+            echo::ensemble::EnsembleDiagnostics d_swath(ucfg);
+            echo::ensemble::compute_convective_diagnostics(ugrid, uref, ust, d_conv);
+            echo::ensemble::update_hazard_swaths(ugrid, uref, ust, d_swath);
+
+            auto hc25 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_conv.uh_2_5);
+            auto hc03 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_conv.uh_0_3);
+            auto hs25 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_swath.uh_2_5);
+            auto hs03 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_swath.uh_0_3);
+            auto hm25 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_swath.swath_uh_2_5);
+            uh25_conv       = static_cast<double>(hc25(0, jc, ic));
+            uh03_conv       = static_cast<double>(hc03(0, jc, ic));
+            uh25_swath_inst = static_cast<double>(hs25(0, jc, ic));
+            uh03_swath_inst = static_cast<double>(hs03(0, jc, ic));
+            uh25_swath_max  = static_cast<double>(hm25(0, jc, ic));
+        };
+
+        double dry25_c = -1.0, dry03_c = -1.0, dry25_s = -1.0, dry03_s = -1.0, dry25_m = -1.0;
+        double sub25_c = -1.0, sub03_c = -1.0, sub25_s = -1.0, sub03_s = -1.0, sub25_m = -1.0;
+        double mid25_c = -1.0, mid03_c = -1.0, mid25_s = -1.0, mid03_s = -1.0, mid25_m = -1.0;
+        double lp25_c  = -1.0, lp03_c  = -1.0, lp25_s  = -1.0, lp03_s  = -1.0, lp25_m  = -1.0;
+        double hi25_c  = -1.0, hi03_c  = -1.0, hi25_s  = -1.0, hi03_s  = -1.0, hi25_m  = -1.0;
+
+        eval_uh(0.0f,    dry25_c, dry03_c, dry25_s, dry03_s, dry25_m); // Dry Lake-Mead rotor (0 kg/kg)
+        eval_uh(0.8e-5f, sub25_c, sub03_c, sub25_s, sub03_s, sub25_m); // Sub-threshold haze (<= 1e-5 kg/kg)
+        eval_uh(2.5e-5f, mid25_c, mid03_c, mid25_s, mid03_s, mid25_m); // Midpoint (w_moist_uh = 0.5)
+        eval_uh(5.0e-5f, lp25_c,  lp03_c,  lp25_s,  lp03_s,  lp25_m);  // LP supercell (>= 4e-5 kg/kg -> 100%)
+        eval_uh(2.0e-3f, hi25_c,  hi03_c,  hi25_s,  hi03_s,  hi25_m);  // Classic supercell core (2 g/kg -> 100%)
+
+        const double q_mid_st = static_cast<double>(static_cast<float>(echo::StorageReal(2.5e-5f)));
+        const double t_mid_st = std::max(0.0, std::min(1.0, (q_mid_st - 1.0e-5) / 3.0e-5));
+        const double w_mid_exp = t_mid_st * t_mid_st * (3.0 - 2.0 * t_mid_st);
+
+        const bool dry_zero = (dry25_c == 0.0 && dry03_c == 0.0 && dry25_s == 0.0 && dry03_s == 0.0 && dry25_m == 0.0 &&
+                               sub25_c == 0.0 && sub03_c == 0.0 && sub25_s == 0.0 && sub03_s == 0.0 && sub25_m == 0.0);
+        const bool moist_full = (lp25_c > 200.0 && lp03_c > 100.0 &&
+                                 lp25_c == hi25_c && lp03_c == hi03_c);
+        const bool mid_half = (std::abs(mid25_c - w_mid_exp * hi25_c) / hi25_c < 1.0e-5 &&
+                               std::abs(mid03_c - w_mid_exp * hi03_c) / hi03_c < 1.0e-5);
+        const bool parity_1to1 = (mid25_c == mid25_s && mid03_c == mid03_s && mid25_s == mid25_m &&
+                                  lp25_c == lp25_s && lp03_c == lp03_s && lp25_s == lp25_m);
+
+        check_cond(dry_zero && moist_full && mid_half && parity_1to1,
+                   "v5.3.7 Moist MXUPHL Gate: Dry rotor UH=0, LP/classic supercell UH=100%, midpoint=50%, 1:1 conv vs swath parity",
+                   "dry_UH25=" + fix_str(dry25_c, 2) + ", mid_UH25=" + fix_str(mid25_c, 1) +
+                   ", moist_UH25=" + fix_str(lp25_c, 1) + " (swath=" + fix_str(lp25_m, 1) + ") m^2/s^2");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1595,6 +1868,7 @@ int main(int argc, char** argv) {
         test_allsky_abi();
         test_bt_ir103_netcdf_and_land_guard();
         test_v536_varbc_qc_and_max_random_ir103();
+        test_v537_rule_b2_stratus_guard_and_moist_uh();
 
         std::cout << "\n========================================\n"
                   << "Summary: " << g_pass << " passed, " << g_fail << " failed\n"

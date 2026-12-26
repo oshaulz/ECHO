@@ -8166,6 +8166,334 @@ int main(int argc, char* argv[]) {
                               dth_lh_cape == 0.0 && dth_lh_wup == 0.0 && rh_lh_cold > 0.78 && rh_lh_cold <= 0.90,
                           "v5.3.6 (18F): 15-25 dBZ stratiform shield maintenance recovers dry-slot qv & cold-shield ascent with 0.0 K high-CAPE/PBL warming");
                 }
+
+                // (18G) v5.3.7 Warm-Cycled RadarSpin Handoff (0.85 vs 0.55/0.48), LBCStreamer davies_width=24 on cached
+                //       n_rim=4 compact LBC, and ForecastWriter 0-B permanent-VRAM full_prof WMO variables
+                {
+                    // (18G-1) Warm-cycled RadarSpin (w_nudge = 0.55 / 0.48 < 0.75) skips empty-cell 0.88 jump & 15-28 dBZ stratiform qv re-floor
+                    const std::string warm_rad_nc = "/tmp/echo_test_v537_warm_radar.nc";
+                    echo::GridConfig rcfg_w;
+                    rcfg_w.nx = 6; rcfg_w.ny = 6; rcfg_w.nz = 8; rcfg_w.ng = 3; rcfg_w.n_ens = 1;
+                    rcfg_w.dx = 2000.0; rcfg_w.dy = 2000.0; rcfg_w.z_top = 8000.0;
+                    echo::Grid rg_w(rcfg_w);
+                    echo::ReferenceState rr_w(rg_w);
+                    rr_w.init_constant_N(rg_w, 286.0, 0.01);
+                    auto h_tb_w = rr_w.host_theta_bar();
+                    auto h_pb_w = rr_w.host_pi_bar();
+                    auto qsat_w = [](double T, double p_pa) {
+                        const double es_w = 610.94 * std::exp(17.625 * (T - 273.15) / std::max(30.0, T - 30.11));
+                        const double es_i = 611.21 * std::exp(22.587 * (T - 273.15) / std::max(30.0, T + 0.7));
+                        const double fi   = std::max(0.0, std::min(1.0, (273.15 - T) / 20.0));
+                        const double es   = (1.0 - fi) * es_w + fi * es_i;
+                        return 0.622 * es / std::max(100.0, p_pa - es);
+                    };
+
+                    auto make_rad_st = [&]() {
+                        echo::State s(rcfg_w);
+                        auto h_qv = Kokkos::create_mirror_view(s.qv);
+                        for (int k = 0; k < rcfg_w.nz; ++k) {
+                            for (int j = 0; j < rcfg_w.ny_tot(); ++j) {
+                                for (int i = 0; i < rcfg_w.nx_tot(); ++i) {
+                                    const double pk = static_cast<double>(h_pb_w(k, j, i));
+                                    const double Tk = static_cast<double>(h_tb_w(k, j, i)) * pk;
+                                    const double pp = double(echo::phys::p0) * std::pow(pk, double(echo::phys::cp) / double(echo::phys::Rd));
+                                    h_qv(0, k, j, i) = static_cast<echo::Real>(0.60 * qsat_w(Tk, pp));
+                                }
+                            }
+                        }
+                        Kokkos::deep_copy(s.qv, h_qv);
+                        return s;
+                    };
+
+                    {
+                        int ncid = -1, dz = -1, dy = -1, dx = -1, vz = -1, vlat = -1, vlon = -1, vdbz = -1;
+                        nc_create(warm_rad_nc.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid);
+                        nc_def_dim(ncid, "z", rcfg_w.nz, &dz);
+                        nc_def_dim(ncid, "y", rcfg_w.ny, &dy);
+                        nc_def_dim(ncid, "x", rcfg_w.nx, &dx);
+                        const int d2[2] = {dy, dx};
+                        const int d3[3] = {dz, dy, dx};
+                        nc_def_var(ncid, "z", NC_FLOAT, 1, &dz, &vz);
+                        nc_def_var(ncid, "lat", NC_FLOAT, 2, d2, &vlat);
+                        nc_def_var(ncid, "lon", NC_FLOAT, 2, d2, &vlon);
+                        nc_def_var(ncid, "reflectivity", NC_FLOAT, 3, d3, &vdbz);
+                        nc_enddef(ncid);
+                        std::vector<float> zv(static_cast<size_t>(rcfg_w.nz));
+                        for (int k = 0; k < rcfg_w.nz; ++k) zv[static_cast<size_t>(k)] = static_cast<float>((k + 0.5) * 1000.0);
+                        nc_put_var_float(ncid, vz, zv.data());
+                        std::vector<float> latv(static_cast<size_t>(rcfg_w.ny * rcfg_w.nx)), lonv(static_cast<size_t>(rcfg_w.ny * rcfg_w.nx));
+                        for (int j = 0; j < rcfg_w.ny; ++j) {
+                            const double yc = (j + 0.5 - 0.5 * rcfg_w.ny) * rcfg_w.dy;
+                            for (int i = 0; i < rcfg_w.nx; ++i) {
+                                const double xc = (i + 0.5 - 0.5 * rcfg_w.nx) * rcfg_w.dx;
+                                double la = 0.0, lo = 0.0, mf = 1.0, cf_p = 0.0;
+                                rg_w.proj.xy_to_latlon(xc, yc, la, lo, mf, cf_p);
+                                latv[static_cast<size_t>(j * rcfg_w.nx + i)] = static_cast<float>(la);
+                                lonv[static_cast<size_t>(j * rcfg_w.nx + i)] = static_cast<float>(lo);
+                            }
+                        }
+                        nc_put_var_float(ncid, vlat, latv.data());
+                        nc_put_var_float(ncid, vlon, lonv.data());
+                        std::vector<float> dbzv(static_cast<size_t>(rcfg_w.nz * rcfg_w.ny * rcfg_w.nx), 22.0f);
+                        nc_put_var_float(ncid, vdbz, dbzv.data());
+                        nc_close(ncid);
+                    }
+
+                    echo::State s_cold_r = make_rad_st(), s_warm_48 = make_rad_st();
+                    echo::io::FusedRadarConfig fc_cold{}, fc_w48{};
+                    fc_cold.nudge_weight = 0.85;
+                    fc_w48.nudge_weight  = 0.48;
+                    const bool ok_rc = echo::io::apply_fused_radar_nudging(warm_rad_nc, rg_w, rr_w, fc_cold, s_cold_r);
+                    const bool ok_rw = echo::io::apply_fused_radar_nudging(warm_rad_nc, rg_w, rr_w, fc_w48,  s_warm_48);
+                    std::remove(warm_rad_nc.c_str());
+
+                    auto h_qi_c = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_cold_r.qi);
+                    auto h_qi_w = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_warm_48.qi);
+                    auto h_qv_c = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_cold_r.qv);
+                    auto h_qv_w = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_warm_48.qv);
+                    const int gjw = rcfg_w.ng + 3, giw = rcfg_w.ng + 3, kw = 4; // 4.5 km AGL
+                    const double qi_cold = static_cast<double>(static_cast<float>(h_qi_c(0, kw, gjw, giw)));
+                    const double qi_warm = static_cast<double>(static_cast<float>(h_qi_w(0, kw, gjw, giw)));
+                    const double pkw     = static_cast<double>(h_pb_w(kw, gjw, giw));
+                    const double ppw     = double(echo::phys::p0) * std::pow(pkw, double(echo::phys::cp) / double(echo::phys::Rd));
+                    const double qsw     = qsat_w(static_cast<double>(h_tb_w(kw, gjw, giw)) * pkw, ppw);
+                    const double rh_c_up = static_cast<double>(h_qv_c(0, kw, gjw, giw)) / qsw;
+                    const double rh_w_up = static_cast<double>(h_qv_w(0, kw, gjw, giw)) / qsw;
+
+                    check(ok_rc && ok_rw && qi_cold > 0.0 && qi_warm > 0.0 &&
+                              qi_warm < 0.62 * qi_cold && rh_c_up > 0.855 && std::abs(rh_w_up - 0.60) < 1.0e-3,
+                          "v5.3.7 (18G-1): Warm-cycled RadarSpin handoff (w=0.48) avoids empty-cell 0.88 jump & 15-28 dBZ stratiform qv re-floor");
+
+                    // (18G-2) LBCStreamer::open(..., davies_width=24) with cached n_rim=4 compact LBC expands rim_w to ng+30=33
+                    const std::string comp_lbc_nc = "/tmp/echo_test_v537_compact_lbc24.nc";
+                    echo::GridConfig lcfg24;
+                    lcfg24.nx = 64; lcfg24.ny = 16; lcfg24.nz = 4; lcfg24.ng = 3; lcfg24.n_ens = 1;
+                    lcfg24.dx = 2000.0; lcfg24.dy = 2000.0; lcfg24.z_top = 8000.0;
+                    echo::Grid lg24(lcfg24);
+                    echo::ReferenceState lr24(lg24);
+                    lr24.init_constant_N(lg24, 290.0, 0.01);
+                    echo::State ls24(lcfg24);
+                    ls24.init_moisture_from_ref(lr24);
+                    ls24.sfc.init_defaults(290.0f, 290.0f);
+                    {
+                        int ncid = -1, dt_id = -1, dz_id = -1, dye = -1, dxe = -1, dys = -1, dxs = -1, drim = -1, vt = -1;
+                        nc_create(comp_lbc_nc.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid);
+                        const char* fmt_s = "ECHO_COMPACT_LBC_V1";
+                        nc_put_att_text(ncid, NC_GLOBAL, "format", std::strlen(fmt_s), fmt_s);
+                        nc_def_dim(ncid, "time", 2, &dt_id);
+                        nc_def_dim(ncid, "z", lcfg24.nz, &dz_id);
+                        nc_def_dim(ncid, "y_e", lcfg24.ny, &dye);
+                        nc_def_dim(ncid, "x_e", lcfg24.nx, &dxe);
+                        nc_def_dim(ncid, "y_syn", 4, &dys);
+                        nc_def_dim(ncid, "x_syn", 9, &dxs);
+                        nc_def_dim(ncid, "rim", 4, &drim);
+                        nc_def_var(ncid, "time_s", NC_DOUBLE, 1, &dt_id, &vt);
+                        auto def_cvar = [&](const char* base, float fill_val) {
+                            int vs = -1, vw = -1, ve = -1, vso = -1, vno = -1;
+                            const int ds[4]  = {dt_id, dz_id, dys, dxs};
+                            const int dwe[4] = {dt_id, dz_id, dye, drim};
+                            const int dsn[4] = {dt_id, dz_id, drim, dxe};
+                            nc_def_var(ncid, (std::string(base) + "_syn").c_str(),   NC_FLOAT, 4, ds,  &vs);
+                            nc_def_var(ncid, (std::string(base) + "_west").c_str(),  NC_FLOAT, 4, dwe, &vw);
+                            nc_def_var(ncid, (std::string(base) + "_east").c_str(),  NC_FLOAT, 4, dwe, &ve);
+                            nc_def_var(ncid, (std::string(base) + "_south").c_str(), NC_FLOAT, 4, dsn, &vso);
+                            nc_def_var(ncid, (std::string(base) + "_north").c_str(), NC_FLOAT, 4, dsn, &vno);
+                            (void)fill_val;
+                        };
+                        def_cvar("u", 6.0f);
+                        def_cvar("v", 2.0f);
+                        def_cvar("theta", 295.0f);
+                        def_cvar("qv", 0.005f);
+                        nc_enddef(ncid);
+                        const double ts[2] = {0.0, 3600.0};
+                        nc_put_var_double(ncid, vt, ts);
+                        auto put_all = [&](const char* base, float val) {
+                            int vs = -1, vw = -1, ve = -1, vso = -1, vno = -1;
+                            nc_inq_varid(ncid, (std::string(base) + "_syn").c_str(),   &vs);
+                            nc_inq_varid(ncid, (std::string(base) + "_west").c_str(),  &vw);
+                            nc_inq_varid(ncid, (std::string(base) + "_east").c_str(),  &ve);
+                            nc_inq_varid(ncid, (std::string(base) + "_south").c_str(), &vso);
+                            nc_inq_varid(ncid, (std::string(base) + "_north").c_str(), &vno);
+                            std::vector<float> bs(static_cast<size_t>(2 * lcfg24.nz * 4 * 9), val);
+                            std::vector<float> bwe(static_cast<size_t>(2 * lcfg24.nz * lcfg24.ny * 4), val);
+                            std::vector<float> bsn(static_cast<size_t>(2 * lcfg24.nz * 4 * lcfg24.nx), val);
+                            nc_put_var_float(ncid, vs, bs.data());
+                            nc_put_var_float(ncid, vw, bwe.data());
+                            nc_put_var_float(ncid, ve, bwe.data());
+                            nc_put_var_float(ncid, vso, bsn.data());
+                            nc_put_var_float(ncid, vno, bsn.data());
+                        };
+                        put_all("u", 6.0f);
+                        put_all("v", 2.0f);
+                        put_all("theta", 295.0f);
+                        put_all("qv", 0.005f);
+                        nc_close(ncid);
+                    }
+                    echo::io::LBCStreamer lbc24;
+                    const bool ok_lbc24 = lbc24.open(comp_lbc_nc, lg24, /*davies_width=*/24) &&
+                                          lbc24.update(1800.0, lr24, ls24);
+                    lbc24.close();
+                    std::remove(comp_lbc_nc.c_str());
+                    const int rim_x_got = ls24.lbc.u_tgt.n_rim_x;
+                    // Verify cell d=20 inside the expanded 24-cell Davies zone (beyond n_rim=4!) sits inside the full-res rim strip!
+                    double th_d20 = 0.0;
+                    Kokkos::parallel_reduce(
+                        "test.lbc24_d20", 1,
+                        KOKKOS_LAMBDA(int, double& lsum) {
+                            lsum += static_cast<double>(ls24.lbc.theta_p_tgt(2, lcfg24.ng + 8, lcfg24.ng + 20));
+                        }, th_d20);
+                    check(ok_lbc24 && rim_x_got == lcfg24.ng + 30 && std::isfinite(th_d20),
+                          "v5.3.7 (18G-2): LBCStreamer::open(..., davies_width=24) expands cached n_rim=4 compact LBC rim_w to ng+30=33 cleanly");
+
+                    // (18G-3) ForecastWriter 0-B permanent-VRAM full_prof WMO vars (lw_down_mean, olr_mean, p_sfc_mean, mslp_mean, snow_depth_m_mean)
+                    const std::string fcst_core_nc = "/tmp/echo_test_v537_fcst_core.nc";
+                    const std::string fcst_full_nc = "/tmp/echo_test_v537_fcst_full.nc";
+                    echo::GridConfig fcfg;
+                    fcfg.nx = 8; fcfg.ny = 6; fcfg.nz = 36; fcfg.ng = 3; fcfg.n_ens = 1;
+                    fcfg.dx = 2000.0; fcfg.dy = 2000.0; fcfg.z_top = 12000.0; fcfg.dz_stretch = 4.0;
+                    echo::Grid fg(fcfg);
+                    {
+                        auto h_ht = Kokkos::create_mirror_view(fg.h_topo);
+                        for (int j = 0; j < fcfg.ny_tot(); ++j) {
+                            for (int i = 0; i < fcfg.nx_tot(); ++i) {
+                                // East half i >= ng + 4 is a 1200 m elevated plateau; west half is 0 m sea level
+                                h_ht(j, i) = (i >= fcfg.ng + 4) ? echo::Real(1200.0) : echo::Real(0.0);
+                            }
+                        }
+                        Kokkos::deep_copy(fg.h_topo, h_ht);
+                        fg.rebuild_metrics();
+                    }
+                    echo::ReferenceState fr(fg);
+                    fr.init_constant_N(fg, 288.0, 0.01);
+                    echo::State fs(fcfg);
+                    fs.init_moisture_from_ref(fr);
+                    fs.sfc.init_defaults(285.0f, 285.0f);
+                    {
+                        auto h_tb_f = fr.host_theta_bar();
+                        auto h_pb_f = fr.host_pi_bar();
+                        auto h_qv_f = Kokkos::create_mirror_view(fs.qv);
+                        for (int k = 0; k < fcfg.nz; ++k) {
+                            for (int j = 0; j < fcfg.ny_tot(); ++j) {
+                                for (int i = 0; i < fcfg.nx_tot(); ++i) {
+                                    const double pk = static_cast<double>(h_pb_f(k, j, i));
+                                    const double tk = static_cast<double>(h_tb_f(k, j, i)) * pk;
+                                    const double pp = double(echo::phys::p0) * std::pow(pk, double(echo::phys::cp) / double(echo::phys::Rd));
+                                    h_qv_f(0, k, j, i) = static_cast<echo::Real>(0.45 * qsat_w(tk, pp)); // 45% RH clear troposphere
+                                }
+                            }
+                        }
+                        Kokkos::deep_copy(fs.qv, h_qv_f);
+                        auto h_lm   = Kokkos::create_mirror_view(fs.sfc.land_mask);
+                        auto h_lw   = Kokkos::create_mirror_view(fs.sfc.lw_down);
+                        auto h_swe  = Kokkos::create_mirror_view(fs.sfc.snow_swe);
+                        auto h_rsno = Kokkos::create_mirror_view(fs.sfc.rho_snow);
+                        auto h_ts   = Kokkos::create_mirror_view(fs.sfc.t_skin);
+                        auto h_thp  = Kokkos::create_mirror_view(fs.theta_p);
+                        auto h_qi   = Kokkos::create_mirror_view(fs.qi);
+                        auto h_ni   = Kokkos::create_mirror_view(fs.ni);
+                        for (int j = 0; j < fcfg.ny_tot(); ++j) {
+                            for (int i = 0; i < fcfg.nx_tot(); ++i) {
+                                const bool is_water = (i == fcfg.ng + 0);
+                                h_lm(j, i)      = is_water ? echo::Real(0.0) : echo::Real(1.0);
+                                h_lw(0, j, i)   = echo::Real(315.0);
+                                h_swe(0, j, i)  = echo::Real(30.0);  // 30 kg/m^2 SWE
+                                h_rsno(0, j, i) = echo::Real(200.0); // 200 kg/m^3 -> 0.150 m on land, 0.0 m on water!
+                                h_ts(0, j, i)   = echo::Real(286.0);
+                                // Impose strong -10 K shallow nocturnal k=0 valley skin inversion on plateau:
+                                // 150 m AGL Shuell/Benjamin-Miller MSLP must stay immune to k=0 skin inversion!
+                                if (i >= fcfg.ng + 4) h_thp(0, 0, j, i) = echo::Real(-10.0);
+                            }
+                        }
+                        // Place cold high ice anvil cloud at (j = ng+2, i = ng+2) -> OLR must drop vs clear-sky (ng+2, ng+1)!
+                        for (int k = 24; k < fcfg.nz; ++k) {
+                            h_qi(0, k, fcfg.ng + 2, fcfg.ng + 2) = echo::StorageReal(4.0e-4f);
+                            h_ni(0, k, fcfg.ng + 2, fcfg.ng + 2) = echo::StorageReal(1.5e5f);
+                        }
+                        Kokkos::deep_copy(fs.sfc.land_mask, h_lm);
+                        Kokkos::deep_copy(fs.sfc.lw_down,   h_lw);
+                        Kokkos::deep_copy(fs.sfc.snow_swe,  h_swe);
+                        Kokkos::deep_copy(fs.sfc.rho_snow,  h_rsno);
+                        Kokkos::deep_copy(fs.sfc.t_skin,    h_ts);
+                        Kokkos::deep_copy(fs.theta_p,       h_thp);
+                        Kokkos::deep_copy(fs.qi,            h_qi);
+                        Kokkos::deep_copy(fs.ni,            h_ni);
+                    }
+                    echo::ensemble::EnsembleDiagnostics fdiag(fcfg);
+                    echo::io::CaseMetadata fmeta{};
+                    fmeta.valid_time_utc = "2026-12-05T03:00:00Z";
+
+                    {
+                        echo::io::ForecastWriter wc, wf;
+                        echo::io::ForecastWriterOptions oc{}, of{};
+                        oc.out_profile = echo::OutputProfile::Core;
+                        of.out_profile = echo::OutputProfile::Full;
+                        const bool ok_c = wc.create(fcst_core_nc, fmeta, fg, fs, oc) &&
+                                          wc.append_step(0.0, fg, fr, fs, fdiag);
+                        wc.close();
+                        const bool ok_f = wf.create(fcst_full_nc, fmeta, fg, fs, of) &&
+                                          wf.append_step(0.0, fg, fr, fs, fdiag);
+                        wf.close();
+                        check(ok_c && ok_f, "v5.3.7 (18G-3a): ForecastWriter Core & Full profiles created & flushed cleanly");
+                    }
+
+                    {
+                        int ncc = -1, ncf = -1, vid = -1;
+                        nc_open(fcst_core_nc.c_str(), NC_NOWRITE, &ncc);
+                        nc_open(fcst_full_nc.c_str(), NC_NOWRITE, &ncf);
+                        const char* v537_vars[5] = {
+                            "lw_down_mean", "olr_mean", "p_sfc_mean", "mslp_mean", "snow_depth_m_mean"
+                        };
+                        bool absent_in_core = true, present_in_full = true;
+                        for (const char* vn : v537_vars) {
+                            if (nc_inq_varid(ncc, vn, &vid) == NC_NOERR) absent_in_core = false;
+                            if (nc_inq_varid(ncf, vn, &vid) != NC_NOERR) present_in_full = false;
+                        }
+                        auto read_field = [&](const char* vn) {
+                            std::vector<float> buf(static_cast<size_t>(fcfg.ny * fcfg.nx), -999.0f);
+                            int v = -1;
+                            if (nc_inq_varid(ncf, vn, &v) == NC_NOERR) {
+                                const size_t st[3] = {0, 0, 0};
+                                const size_t ct[3] = {1, static_cast<size_t>(fcfg.ny), static_cast<size_t>(fcfg.nx)};
+                                nc_get_vara_float(ncf, v, st, ct, buf.data());
+                            }
+                            return buf;
+                        };
+                        const auto b_lwd  = read_field("lw_down_mean");
+                        const auto b_olr  = read_field("olr_mean");
+                        const auto b_psfc = read_field("p_sfc_mean");
+                        const auto b_mslp = read_field("mslp_mean");
+                        const auto b_snod = read_field("snow_depth_m_mean");
+                        nc_close(ncc);
+                        nc_close(ncf);
+                        std::remove(fcst_core_nc.c_str());
+                        std::remove(fcst_full_nc.c_str());
+
+                        const size_t idx_wat = 2 * static_cast<size_t>(fcfg.nx) + 0;
+                        const size_t idx_clr = 2 * static_cast<size_t>(fcfg.nx) + 1;
+                        const size_t idx_cld = 2 * static_cast<size_t>(fcfg.nx) + 2;
+                        const size_t idx_mtn = 2 * static_cast<size_t>(fcfg.nx) + 6; // 1200 m plateau with -10 K k=0 inversion
+
+                        std::cout << std::fixed << std::setprecision(2)
+                                  << "  [18G-3] WMO full_prof: lw_dn=" << b_lwd[idx_clr]
+                                  << " W/m2, olr(clr/cld)=" << b_olr[idx_clr] << "/" << b_olr[idx_cld]
+                                  << " W/m2, psfc(0m/1200m)=" << b_psfc[idx_clr] << "/" << b_psfc[idx_mtn]
+                                  << " Pa, mslp(0m/1200m)=" << b_mslp[idx_clr] << "/" << b_mslp[idx_mtn]
+                                  << " Pa, snod(lnd/wat)=" << std::setprecision(3)
+                                  << b_snod[idx_clr] << "/" << b_snod[idx_wat] << " m\n";
+
+                        check(absent_in_core && present_in_full &&
+                                  std::abs(b_lwd[idx_clr] - 315.0f) < 1.0e-3f &&
+                                  b_olr[idx_clr] > 180.0f && b_olr[idx_clr] < 320.0f &&
+                                  b_olr[idx_cld] < b_olr[idx_clr] - 25.0f &&
+                                  b_psfc[idx_clr] > 98000.0f && b_psfc[idx_clr] < 103000.0f &&
+                                  std::abs(b_mslp[idx_clr] - b_psfc[idx_clr]) < 5.0f &&
+                                  b_psfc[idx_mtn] < 90000.0f &&
+                                  std::abs(b_mslp[idx_mtn] - b_psfc[idx_clr]) < 1500.0f &&
+                                  std::abs(b_snod[idx_clr] - 0.150f) < 1.0e-4f &&
+                                  b_snod[idx_wat] == 0.0f,
+                              "v5.3.7 (18G-3b): ForecastWriter full_prof lw_down/olr/p_sfc/mslp/snow_depth_m physics & Core-omission verified");
+                    }
+                }
             }
         }
 

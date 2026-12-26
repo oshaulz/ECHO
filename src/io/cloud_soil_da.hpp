@@ -422,7 +422,7 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
             const Real z_sfc = z_w(0, gj, gi);
 
             // 0. METAR Ceil/ClrSky horizontal analysis
-            //    Rule B2 clearing uses compact-support 5th-order Gaspari-Cohn (c = 45.0 km, exact 0 at r >= 90 km)
+            //    Rule B2 clearing uses compact-support 5th-order Gaspari-Cohn (c = 40.0 km, exact 0 at r >= 80 km)
             //    with 400 m terrain barrier (smooth C^2 mesoscale clearing between sparse METAR stations without hard cutoffs!);
             //    Rule B3 shallow-stratus building uses compact-support 5th-order Gaspari-Cohn (c = 25.0 km, exact 0 at r >= 50 km).
             float w_tot = 0.0f, w_ovc = 0.0f, w_cb_sum = 0.0f;
@@ -434,7 +434,7 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                 const float y_g = static_cast<float>(y_s(gj) - y_v(ng));
                 const float h_g = static_cast<float>(htopo(gj, gi));
                 constexpr float r_cut = 112500.0f, r_cut2 = r_cut * r_cut;
-                constexpr float c_gc_b2 = 45000.0f, r_cut_b2 = 2.0f * c_gc_b2, r_cut_b2_2 = r_cut_b2 * r_cut_b2;
+                constexpr float c_gc_b2 = 40000.0f, r_cut_b2 = 2.0f * c_gc_b2, r_cut_b2_2 = r_cut_b2 * r_cut_b2;
                 constexpr float c_gc_b3 = 25000.0f, r_cut_b3 = 2.0f * c_gc_b3, r_cut_b3_2 = r_cut_b3 * r_cut_b3;
                 constexpr float inv_2r2 = 1.0f / (2.0f * 45000.0f * 45000.0f);
                 constexpr float inv_2dh2 = 1.0f / (2.0f * 400.0f * 400.0f);
@@ -494,7 +494,7 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
             const Real  z_cb_gc   = (w_ovc_gc > 1.0e-5f) ? static_cast<Real>(w_cb_gc / w_ovc_gc) : Real(-1.0);
             const float s_clr_b2  = detail::smoothstep01(0.20f, 0.85f, clr_wt_gc);
             const float s_ovc_b2  = detail::smoothstep01(0.20f, 0.85f, ovc_wt_gc);
-            const float alpha_h_clr = w_peak_clr * (s_clr_b2 * s_clr_b2);
+            const float alpha_h_clr = (w_peak_clr * w_peak_clr) * (s_clr_b2 * s_clr_b2);
             const float alpha_h_ovc = (z_cb_gc > Real(100.0)) ? (w_peak_ovc * (s_ovc_b2 * s_ovc_b2)) : 0.0f;
 
             const float ovc_wt_b3 = (w_tot_b3 > 1.0e-5f) ? (w_ovc_b3 / w_tot_b3) : 0.0f;
@@ -519,9 +519,9 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
             ts_mean *= inv_ne; pbl_mean *= inv_ne;
 
             Real z_top_ir_tol = Real(-1.0), z_top_ir_blk = Real(-1.0);
+            Real t_max_low = Real(0.0);
             bool goes_cleared = false;
             if (goes_valid) {
-                Real t_max_low = Real(0.0);
                 int k_trop = -1, k_hi16 = -1;
                 Real t_trop_min = Real(1.0e9);
                 for (int k = 0; k < nz; ++k) {
@@ -585,19 +585,25 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
             if (!has_metar_any) return;
 
             // 2a. Rule B2: Smooth Gaspari-Cohn radial taper + moment-preserving proportional clearing of false
-            //     low clouds below z_cap EVEN under high cirrus, with GOES-IR cold-overcast (bt < 245 K) ceiling
-            //     guard so 12,000 ft-limited ASOS CLR reports never erode cold mid/upper cloud decks.
+            //     low clouds below z_cap EVEN under high cirrus, with WV-continuum- & nocturnal-inversion-safe
+            //     GOES-IR ceiling guard (cold anvil bt < 245 K, plus 245-275 K low/mid stratus bt < t_ref_ir - 8.5 K)
+            //     so 12,000 ft-limited ASOS CLR reports never erode cold mid/upper or 03Z nocturnal feeder cloud decks.
             //     Strictly preserve PBL qv below 1500 m AGL (only attenuate condensate below 1500 m; blend qv >= 1500 m toward 0.90 RH).
             bool metar_cleared = false;
             if (alpha_h_clr > 1.0e-4f || alpha_h_ovc > 1.0e-4f) {
                 const bool is_clr = (alpha_h_clr >= alpha_h_ovc);
                 const float alpha_h = is_clr ? alpha_h_clr : alpha_h_ovc;
-                const Real z_cap_clr = (goes_valid && bt < Real(245.0))
-                                           ? Kokkos::min(Real(2200.0),
-                                                         (z_top_ir_tol >= Real(0.0))
-                                                             ? Kokkos::max(Real(0.0), z_top_ir_tol - Real(1500.0))
-                                                             : Real(2200.0))
-                                           : Real(3658.0);
+                const Real t_ref_ir = (t_max_low > Real(180.0)) ? Kokkos::min(ts_mean, t_max_low) : ts_mean;
+                Real z_cap_clr = Real(3658.0);
+                if (goes_valid && bt < Real(245.0)) {
+                    z_cap_clr = Kokkos::min(Real(2200.0),
+                                            (z_top_ir_tol >= Real(0.0))
+                                                ? Kokkos::max(Real(0.0), z_top_ir_tol - Real(1500.0))
+                                                : Real(2200.0));
+                } else if (goes_valid && t_ref_ir > Real(180.0) && bt < t_ref_ir - Real(8.5) &&
+                           z_top_ir_tol >= Real(600.0)) {
+                    z_cap_clr = Kokkos::min(Real(3658.0), Kokkos::max(Real(600.0), z_top_ir_tol - Real(650.0)));
+                }
                 const Real z_cap  = is_clr ? z_cap_clr : Kokkos::min(Real(3658.0), Real(0.80) * z_cb_gc);
                 const Real rh_cap = is_clr ? Real(0.90) : Real(0.92);
                 for (int k = 0; k < nz; ++k) {

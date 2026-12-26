@@ -1766,11 +1766,18 @@ void test_v534_da_and_io_fixes() {
                    "adj=" + fmt_sci(adj_err) + ", dq_cold=" + fmt_fix(dq_cold_1 * 1e3, 3) +
                    " g/kg, dq_warm=" + fmt_fix(dq_warm_1 * 1e3, 3) + " g/kg");
 
-        // (ii) G-DA3 & DA-R6: Default taper_syn_pbl is false (protecting 700-850 hPa EML cap stability),
-        //      while optional taper_syn_pbl=true still preserves exact 1:1 surface Q2m/T2m apply_H match
-        check_cond(!echo::io::Balanced3DVarConfig{}.taper_syn_pbl,
-                   "v5.3.6 G-DA3: taper_syn_pbl defaults to false to preserve lower-tropospheric EML cap stability",
-                   "default taper_syn_pbl=false");
+        // (ii) v5.3.7 A1..A3 & DA-R6: Default Balanced3DVarConfig enables shallow (40..180 m AGL)
+        //      surface-layer synoptic dtheta/dqv taper (protecting >=180 m 700-850 hPa EML cap stability
+        //      while isolating 2 m / k=0 nocturnal & marine surface layers) alongside locked v5.3.7 gains.
+        const echo::io::Balanced3DVarConfig vcfg_def{};
+        check_cond(vcfg_def.taper_syn_pbl &&
+                   std::abs(vcfg_def.sfc_horiz_loc_m - 75000.0) < 1.0e-9 &&
+                   std::abs(vcfg_def.sfc_wind_r_inflate_max - 1.30) < 1.0e-9 &&
+                   std::abs(vcfg_def.sfc_wind_fgat_r_inflate - 1.10) < 1.0e-9 &&
+                   std::abs(vcfg_def.fgat_sfc_b_scale - 0.85) < 1.0e-9 &&
+                   std::abs(vcfg_def.fgat_cg_rel_tol - 0.075) < 1.0e-9,
+                   "v5.3.7 A1-A3: Balanced3DVarConfig defaults match locked v5.3.7 surface/FGAT specification",
+                   "taper_syn_pbl=true, L_sfc=75km, wind_r=1.30/1.10, fgat_bsfc=0.85, fgat_tol=0.075");
 
         echo::da::Observation ob_aloft{};
         ob_aloft.x_m = ob_warm.x_m;
@@ -1792,7 +1799,7 @@ void test_v534_da_and_io_fixes() {
                    "DA-R6 (opt-in): PBL synoptic scalar taper preserves exact 1:1 surface Q2m/T2m apply_H match against aloft drying",
                    "dq_sfc=" + fmt_fix(dq_sfc_with_aloft * 1e3, 3) + " vs " + fmt_fix(dq_warm_1 * 1e3, 3) + " g/kg");
 
-        // (iii) v5.3.6 G-DA4 GSD Cloud Analysis: widened C^2 Gaspari-Cohn radial taper (c = 45 km, 2c = 90 km compact support)
+        // (iii) v5.3.6/v5.3.7 Rule B2 GSD Cloud Analysis: C^2 Gaspari-Cohn radial taper (c = 40 km, 2c = 80 km compact support)
         //       eliminates hard-cutoff cookie-cutter disks while preserving particle mean mass (qc/nc) and rime density (qir/bir)
         echo::GridConfig clcfg;
         clcfg.nx = 24; clcfg.ny = 3; clcfg.nz = 10; clcfg.ng = 3; clcfg.n_ens = 1;
@@ -1826,9 +1833,9 @@ void test_v534_da_and_io_fixes() {
         const int gjc = clcfg.ng + 1;
         const double qc_0km  = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 0)));  // r = 0 km
         const double qc_25km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 5)));  // r = 25 km
-        const double qc_50km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 10))); // r = 50 km (< 90 km)
-        const double qc_75km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 15))); // r = 75 km (< 90 km)
-        const double qc_95km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 19))); // r = 95 km (>= 90 km)
+        const double qc_35km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 7)));  // r = 35 km (< 80 km)
+        const double qc_50km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 10))); // r = 50 km (< 80 km, >3 BF16 ULPs)
+        const double qc_85km = static_cast<double>(static_cast<float>(h_qc_t(0, 0, gjc, clcfg.ng + 17))); // r = 85 km (>= 80 km)
         const double nc_25km = static_cast<double>(static_cast<float>(h_nc_t(0, 0, gjc, clcfg.ng + 5)));
         const double rr_25km = static_cast<double>(static_cast<float>(h_qir_t(0, 0, gjc, clcfg.ng + 5))) /
                                std::max(1.0e-15, static_cast<double>(static_cast<float>(h_bir_t(0, 0, gjc, clcfg.ng + 5))));
@@ -1837,15 +1844,15 @@ void test_v534_da_and_io_fixes() {
         const double ratio_n = nc_25km / static_cast<double>(static_cast<float>(echo::StorageReal(1.0e8f)));
 
         check_cond(qc_0km == 0.0 &&
-                   qc_25km > 0.05 * q0_orig && qc_25km < 0.75 * q0_orig &&
-                   qc_50km > qc_25km && qc_50km < qc_75km &&
-                   qc_75km < q0_orig &&
-                   std::abs(qc_95km - q0_orig) < 1.0e-7 &&
+                   qc_25km > 0.05 * q0_orig && qc_25km < 0.85 * q0_orig &&
+                   qc_35km > qc_25km && qc_35km < qc_50km &&
+                   qc_50km < q0_orig &&
+                   std::abs(qc_85km - q0_orig) < 1.0e-7 &&
                    std::abs(ratio_q - ratio_n) < 0.02 &&
                    std::abs(rr_25km - 500.0) < 10.0,
-                   "v5.3.6 G-DA4 GSD Cloud Analysis: Smooth 45/90 km Gaspari-Cohn taper & moment/rime-invariant attenuation",
-                   "qc(0/25/50/75/95km)=" + fmt_fix(qc_0km * 1e3, 3) + "/" + fmt_fix(qc_25km * 1e3, 3) + "/" +
-                   fmt_fix(qc_50km * 1e3, 3) + "/" + fmt_fix(qc_75km * 1e3, 3) + "/" + fmt_fix(qc_95km * 1e3, 3) + " g/kg");
+                   "v5.3.7 Rule B2 GSD Cloud Analysis: Smooth 40/80 km Gaspari-Cohn taper & moment/rime-invariant attenuation",
+                   "qc(0/25/35/50/85km)=" + fmt_fix(qc_0km * 1e3, 3) + "/" + fmt_fix(qc_25km * 1e3, 3) + "/" +
+                   fmt_fix(qc_35km * 1e3, 3) + "/" + fmt_fix(qc_50km * 1e3, 3) + "/" + fmt_fix(qc_85km * 1e3, 3) + " g/kg");
     }
 }
 
@@ -2078,6 +2085,384 @@ void test_v536_peninsula_marginal_norm_and_q2m_buddy_qc() {
                ", dq_center=" + fmt_fix(dq_at_bad * 1e3, 3) + " g/kg");
 }
 
+void test_v537_joint2d_interleaved_masked_prolong_and_a4_qc() {
+    std::cout << "\n[11] Testing v5.3.7 Joint-2D Interleaved B_sfc/L_sfc, Mask-Gated Prolongation, 2-Outer FGAT RPCG & A4 QC...\n";
+
+    // 11a. A3c: Interleaved Joint-2D D_2D (S_y^{(1)} S_x^{(1)})^2 discrete self-adjointness & diagonal-coastline
+    //      unit variance across open land, 45-deg diagonal bay, 1-cell peninsula, and 1-cell island (static + hybrid ens)
+    {
+        echo::GridConfig gcfg;
+        gcfg.nx = 24; gcfg.ny = 24; gcfg.nz = 48; gcfg.ng = 3; gcfg.n_ens = 4;
+        gcfg.dx = 2000.0; gcfg.dy = 2000.0; gcfg.z_top = 12000.0; gcfg.dz_stretch = 5.0;
+        echo::Grid grid(gcfg);
+        echo::ReferenceState ref(grid);
+        ref.init_constant_N(grid, 290.0, 0.01);
+
+        auto make_coast_state = [&]() {
+            echo::State s(gcfg);
+            s.init_moisture_from_ref(ref);
+            s.sfc.init_defaults(288.0f, 288.0f);
+            auto h_lm = Kokkos::create_mirror_view(s.sfc.land_mask);
+            for (int j = 0; j < gcfg.ny_tot(); ++j) {
+                for (int i = 0; i < gcfg.nx_tot(); ++i) {
+                    h_lm(j, i) = echo::Real(1.0);
+                }
+            }
+            // 45-degree diagonal bay in SW corner + 1-cell island at (4, 3) + 1-cell wishbone peninsula at (12, 16)
+            for (int j = 0; j < 9; ++j) {
+                for (int i = 0; i < 9 - j; ++i) {
+                    h_lm(gcfg.ng + j, gcfg.ng + i) = echo::Real(0.0);
+                }
+            }
+            h_lm(gcfg.ng + 4, gcfg.ng + 3) = echo::Real(1.0);
+            for (int j = 9; j <= 15; ++j) {
+                h_lm(gcfg.ng + j, gcfg.ng + 15) = echo::Real(0.0);
+                h_lm(gcfg.ng + j, gcfg.ng + 17) = echo::Real(0.0);
+            }
+            for (int i = 15; i <= 17; ++i) {
+                h_lm(gcfg.ng + 16, gcfg.ng + i) = echo::Real(0.0);
+            }
+            Kokkos::deep_copy(s.sfc.land_mask, h_lm);
+            auto h_t2 = Kokkos::create_mirror_view(s.sfc.t2m);
+            auto h_q2 = Kokkos::create_mirror_view(s.sfc.q2m);
+            auto h_u10 = Kokkos::create_mirror_view(s.sfc.u10m);
+            for (int e = 0; e < gcfg.n_ens; ++e) {
+                const double ep = 0.4 * (e - 1.5);
+                for (int j = 0; j < gcfg.ny_tot(); ++j) {
+                    for (int i = 0; i < gcfg.nx_tot(); ++i) {
+                        const double lmv = static_cast<double>(h_lm(j, i));
+                        h_t2(e, j, i)  = static_cast<echo::Real>(288.0 + ep * (lmv >= 0.5 ? 1.0 : -0.6));
+                        h_q2(e, j, i)  = static_cast<echo::Real>(0.0080);
+                        h_u10(e, j, i) = static_cast<echo::Real>(ep * 0.8);
+                    }
+                }
+            }
+            Kokkos::deep_copy(s.sfc.t2m, h_t2);
+            Kokkos::deep_copy(s.sfc.q2m, h_q2);
+            Kokkos::deep_copy(s.sfc.u10m, h_u10);
+            Kokkos::deep_copy(s.sfc.v10m, echo::Real(0.0));
+            return s;
+        };
+
+        echo::io::Balanced3DVarConfig vcfg{};
+        vcfg.var_outer_loops    = 1;
+        vcfg.varqc_huber        = false;
+        vcfg.enable_amv_meso_qc = false;
+        vcfg.var_coast_block    = true;
+        vcfg.sfc_horiz_loc_m    = 12000.0;
+        vcfg.ens_sfc_loc_m      = 10000.0;
+
+        echo::State s_adj = make_coast_state();
+        const double adj_stat = echo::io::verify_balanced_3dvar_adjoint(grid, ref, s_adj, vcfg);
+
+        auto probe_t2m_gain = [&](int j_pt, int i_pt, double hyb_beta, double& dt_self, double& max_water_leak) {
+            echo::State s = make_coast_state();
+            echo::HostView3D<echo::Real> h_t2_bg("test.t2bg_snap", gcfg.n_ens, gcfg.ny_tot(), gcfg.nx_tot());
+            Kokkos::deep_copy(h_t2_bg, Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s.sfc.t2m));
+            auto h_lm_bg = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s.sfc.land_mask);
+            echo::da::Observation ob{};
+            ob.x_m       = static_cast<echo::Real>((i_pt + 0.5) * gcfg.dx);
+            ob.y_m       = static_cast<echo::Real>((j_pt + 0.5) * gcfg.dy);
+            ob.z_m       = echo::Real(2.0);
+            ob.value     = echo::Real(291.0); // +3.0 K over ensemble mean 288.0 K
+            ob.error_std = echo::Real(1.0);
+            ob.land_mask = echo::Real(1.0);
+            ob.type      = static_cast<int>(echo::da::ObsType::T2m);
+            echo::io::Balanced3DVarConfig c = vcfg;
+            c.hybrid_beta = hyb_beta;
+            echo::io::Balanced3DVarStats st{};
+            (void)echo::io::apply_balanced_3dvar_deterministic(
+                grid, ref, {ob}, s, nullptr, c, &st, nullptr, nullptr, (hyb_beta > 0.0) ? &s : nullptr);
+            auto h_t2_an = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s.sfc.t2m);
+            dt_self = static_cast<double>(h_t2_an(0, gcfg.ng + j_pt, gcfg.ng + i_pt) -
+                                          h_t2_bg(0, gcfg.ng + j_pt, gcfg.ng + i_pt));
+            max_water_leak = 0.0;
+            for (int j = 0; j < gcfg.ny; ++j) {
+                for (int i = 0; i < gcfg.nx; ++i) {
+                    if (static_cast<double>(h_lm_bg(gcfg.ng + j, gcfg.ng + i)) < 0.5) {
+                        max_water_leak = std::max(max_water_leak, std::abs(static_cast<double>(
+                            h_t2_an(0, gcfg.ng + j, gcfg.ng + i) - h_t2_bg(0, gcfg.ng + j, gcfg.ng + i))));
+                    }
+                }
+            }
+            return st.cost_monotone;
+        };
+
+        double dt_open = 0.0, dt_diag = 0.0, dt_isl = 0.0, dt_hyb = 0.0;
+        double lk_open = 0.0, lk_diag = 0.0, lk_isl = 0.0, lk_hyb = 0.0;
+        const bool m_open = probe_t2m_gain(18, 6, 0.0, dt_open, lk_open);
+        const bool m_diag = probe_t2m_gain(4,  5, 0.0, dt_diag, lk_diag);  // 45-deg diagonal shoreline cell
+        const bool m_isl  = probe_t2m_gain(4,  3, 0.0, dt_isl,  lk_isl);   // 1-pixel island
+        const bool m_hyb  = probe_t2m_gain(4,  5, 0.5, dt_hyb,  lk_hyb);   // Hybrid static + ensemble interleaved L_sfc
+
+        check_cond(adj_stat < 1.0e-13 && m_open && m_diag && m_isl && m_hyb &&
+                   std::abs(dt_diag / dt_open - 1.0) < 0.03 &&
+                   std::abs(dt_isl / dt_open - 1.0) < 0.03 &&
+                   dt_hyb > 0.5 &&
+                   lk_open == 0.0 && lk_diag == 0.0 && lk_isl == 0.0 && lk_hyb == 0.0,
+                   "v5.3.7 A3c: Joint-2D interleaved D_2D(S_y S_x)^2 gives unit variance on 45-deg coast & 1-px island with 0.0 water leak",
+                   "adj=" + fmt_sci(adj_stat) + ", dt(open/diag/isl)=" + fmt_fix(dt_open, 4) + "/" +
+                   fmt_fix(dt_diag, 4) + "/" + fmt_fix(dt_isl, 4) + ", leak=" + fmt_sci(lk_diag + lk_hyb));
+
+        // 11b. A3a + A3b: Marine surface-layer (z <= 40 m) SST isolation, >= 180 m EML cap 100% preservation,
+        //      and 300..1200 m LLJ wind protection at k=0
+        auto h_zs = grid.host_z_s();
+        auto h_zw = grid.host_z_w();
+        const int gj_w = gcfg.ng + 2, gi_w = gcfg.ng + 2; // Open water in SW bay (2 + 2 < 9)
+        const int gj_l = gcfg.ng + 18, gi_l = gcfg.ng + 18; // Open land
+        const double z0_agl = static_cast<double>(h_zs(0, gj_w, gi_w) - h_zw(0, gj_w, gi_w));
+        int k_eml = gcfg.nz - 2;
+        for (int k = 0; k < gcfg.nz; ++k) {
+            const double zk = static_cast<double>(h_zs(k, gj_w, gi_w) - h_zw(0, gj_w, gi_w));
+            if (zk >= 1400.0) { k_eml = k; break; }
+        }
+        const double z_eml = static_cast<double>(h_zs(k_eml, gj_w, gi_w));
+        auto h_thb = ref.host_theta_bar();
+
+        echo::da::Observation ob_marine_th{};
+        ob_marine_th.x_m       = static_cast<echo::Real>(2.5 * gcfg.dx);
+        ob_marine_th.y_m       = static_cast<echo::Real>(2.5 * gcfg.dy);
+        ob_marine_th.z_m       = static_cast<echo::Real>(z_eml);
+        ob_marine_th.value     = h_thb(k_eml, gj_w, gi_w) + echo::Real(3.0);
+        ob_marine_th.error_std = echo::Real(0.7);
+        ob_marine_th.land_mask = echo::Real(0.0);
+        ob_marine_th.type      = static_cast<int>(echo::da::ObsType::Theta3D);
+
+        int k_llj = 4;
+        for (int k = 0; k < gcfg.nz; ++k) {
+            const double zk = static_cast<double>(h_zs(k, gj_l, gi_l) - h_zw(0, gj_l, gi_l));
+            if (zk >= 400.0) { k_llj = k; break; }
+        }
+        echo::da::Observation ob_land_llj{};
+        ob_land_llj.x_m       = static_cast<echo::Real>(18.5 * gcfg.dx);
+        ob_land_llj.y_m       = static_cast<echo::Real>(18.5 * gcfg.dy);
+        ob_land_llj.z_m       = h_zs(k_llj, gj_l, gi_l);
+        ob_land_llj.value     = echo::Real(8.0); // Supergeostrophic 420 m LLJ U3D obs
+        ob_land_llj.error_std = echo::Real(1.2);
+        ob_land_llj.land_mask = echo::Real(1.0);
+        ob_land_llj.type      = static_cast<int>(echo::da::ObsType::U3D);
+
+        echo::State s_tap_on  = make_coast_state();
+        echo::State s_tap_off = make_coast_state();
+        echo::io::Balanced3DVarConfig c_on = vcfg;  c_on.taper_syn_pbl  = true;
+        echo::io::Balanced3DVarConfig c_off = vcfg; c_off.taper_syn_pbl = false;
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {ob_marine_th, ob_land_llj}, s_tap_on,  nullptr, c_on);
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {ob_marine_th, ob_land_llj}, s_tap_off, nullptr, c_off);
+
+        auto h_t2_on  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_tap_on.sfc.t2m);
+        auto h_th_on  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_tap_on.theta_p);
+        auto h_th_off = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_tap_off.theta_p);
+        auto h_u_on   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_tap_on.u);
+        auto h_t2_ref = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_adj.sfc.t2m);
+
+        const double dt2_water     = std::abs(static_cast<double>(h_t2_on(0, gj_w, gi_w) - h_t2_ref(0, gj_w, gi_w)));
+        const double dth_k0_water  = std::abs(static_cast<double>(h_th_on(0, 0, gj_w, gi_w)));
+        const double dth_eml_on    = static_cast<double>(h_th_on(0, k_eml, gj_w, gi_w));
+        const double dth_eml_off   = static_cast<double>(h_th_off(0, k_eml, gj_w, gi_w));
+        const double du_k0_llj     = std::abs(static_cast<double>(h_u_on(0, 0, gj_l, gi_l)));
+        const double du_llj_aloft  = static_cast<double>(h_u_on(0, k_llj, gj_l, gi_l));
+
+        check_cond(z0_agl < 40.0 && dt2_water == 0.0 && dth_k0_water == 0.0 &&
+                   dth_eml_on > 1.0 && std::abs(dth_eml_on - dth_eml_off) == 0.0 &&
+                   du_k0_llj == 0.0 && du_llj_aloft > 0.20,
+                   "v5.3.7 A3b: 40-180 m thermo taper isolates marine T2m/k=0 while preserving 0-ULP >=180 m EML cap & 300-1200 m LLJ k=0 shield",
+                   "z0=" + fmt_fix(z0_agl, 1) + "m, dt2_wat=" + fmt_sci(dt2_water) +
+                   ", dth_eml_diff=" + fmt_sci(std::abs(dth_eml_on - dth_eml_off)) +
+                   ", du_k0=" + fmt_sci(du_k0_llj) + ", du_llj=" + fmt_fix(du_llj_aloft, 3));
+    }
+
+    // 11c. A1 + A2: Cycled FGAT 2-outer-loop RPCG post-Huber-VarQC convergence (outer 2 runs > 0 iters!)
+    //      and fgat_sfc_b_scale = 0.85 cycled surface gain regularization (cold-start stays 1.0!)
+    {
+        echo::GridConfig gcfg;
+        gcfg.nx = 20; gcfg.ny = 20; gcfg.nz = 8; gcfg.ng = 3; gcfg.n_ens = 1;
+        gcfg.dx = 16000.0; gcfg.dy = 16000.0; gcfg.z_top = 8000.0;
+        echo::Grid grid(gcfg);
+        echo::ReferenceState ref(grid);
+        ref.init_constant_N(grid, 290.0, 0.01);
+
+        auto make_fg_state = [&]() {
+            echo::State s(gcfg);
+            s.init_moisture_from_ref(ref);
+            s.sfc.init_defaults(288.0f, 288.0f);
+            Kokkos::deep_copy(s.sfc.land_mask, echo::Real(1.0));
+            Kokkos::deep_copy(s.sfc.t2m, echo::Real(288.0));
+            return s;
+        };
+
+        std::vector<echo::da::Observation> obs_fg;
+        const double pts[6][3] = {
+            {3.5, 3.5, 290.2}, {9.5, 3.5, 290.5}, {15.5, 3.5, 289.9},
+            {3.5, 14.5, 290.4}, {15.5, 14.5, 290.1}, {9.5, 9.5, 294.6} // 6th obs ~3.27*sig_tot: >2.5 Huber, <3.6 isolated cap!
+        };
+        for (int m = 0; m < 6; ++m) {
+            echo::da::Observation ob{};
+            ob.x_m       = static_cast<echo::Real>(pts[m][0] * gcfg.dx);
+            ob.y_m       = static_cast<echo::Real>(pts[m][1] * gcfg.dy);
+            ob.z_m       = echo::Real(2.0);
+            ob.value     = static_cast<echo::Real>(pts[m][2]);
+            ob.error_std = echo::Real(0.9);
+            ob.land_mask = echo::Real(1.0);
+            ob.time_s    = echo::Real(0.0);
+            ob.type      = static_cast<int>(echo::da::ObsType::T2m);
+            obs_fg.push_back(ob);
+        }
+
+        echo::State s_o1 = make_fg_state(), s_o2 = make_fg_state();
+        echo::State s_b85 = make_fg_state(), s_b100 = make_fg_state();
+        echo::State s_cold_85 = make_fg_state(), s_cold_100 = make_fg_state();
+        echo::da::EnsembleObsTrajectory traj(obs_fg, 1);
+        (void)echo::da::record_obs_slot(grid, ref, s_o1, 0.0, 1.0, traj);
+
+        echo::io::Balanced3DVarConfig c1{};
+        c1.enable_amv_meso_qc = false;
+        c1.var_outer_loops    = 1;
+        echo::io::Balanced3DVarConfig c2 = c1;
+        c2.var_outer_loops    = 2;
+        echo::io::Balanced3DVarConfig c_b85 = c2;
+        c_b85.fgat_cg_rel_tol = 1.0e-5;
+        echo::io::Balanced3DVarConfig c_b100 = c_b85;
+        c_b100.fgat_sfc_b_scale = 1.0;
+
+        echo::io::Balanced3DVarStats st1{}, st2{}, st_b85{}, st_b100{}, st_c85{}, st_c100{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, obs_fg, s_o1,   nullptr, c1,     &st1,     nullptr, nullptr, nullptr, &traj);
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, obs_fg, s_o2,   nullptr, c2,     &st2,     nullptr, nullptr, nullptr, &traj);
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, obs_fg, s_b85,  nullptr, c_b85,  &st_b85,  nullptr, nullptr, nullptr, &traj);
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, obs_fg, s_b100, nullptr, c_b100, &st_b100, nullptr, nullptr, nullptr, &traj);
+        // Cold-start (traj == nullptr): fgat_sfc_b_scale = 0.85 MUST stay 0-ULP identical to 1.0!
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, obs_fg, s_cold_85,  nullptr, c2,     &st_c85);
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, obs_fg, s_cold_100, nullptr, c_b100, &st_c100);
+
+        auto h_t2_fg85  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_b85.sfc.t2m);
+        auto h_t2_fg100 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_b100.sfc.t2m);
+        auto h_t2_c85   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_cold_85.sfc.t2m);
+        auto h_t2_c100  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_cold_100.sfc.t2m);
+        const double dt_fg85  = static_cast<double>(h_t2_fg85(0, gcfg.ng + 3, gcfg.ng + 3)) - 288.0;
+        const double dt_fg100 = static_cast<double>(h_t2_fg100(0, gcfg.ng + 3, gcfg.ng + 3)) - 288.0;
+        const double cold_diff = std::abs(static_cast<double>(
+            h_t2_c85(0, gcfg.ng + 3, gcfg.ng + 3) - h_t2_c100(0, gcfg.ng + 3, gcfg.ng + 3)));
+
+        check_cond(st2.outer_loops_run == 2 && st2.n_huber_downweighted >= 1 &&
+                   st2.cg_iters > st1.cg_iters && st2.cost_final < st1.cost_final && st2.cost_monotone &&
+                   dt_fg85 > 0.3 && dt_fg85 < dt_fg100 && cold_diff == 0.0,
+                   "v5.3.7 A1+A2: Outer loop 2 converges post-Huber-VarQC FGAT RPCG (>0 iters) & fgat_sfc_b_scale=0.85 preserves 0-ULP cold start",
+                   "iters(o1->o2)=" + std::to_string(st1.cg_iters) + "->" + std::to_string(st2.cg_iters) +
+                   ", dt_fg(0.85/1.0)=" + fmt_fix(dt_fg85, 3) + "/" + fmt_fix(dt_fg100, 3) +
+                   " K, cold_diff=" + fmt_sci(cold_diff));
+    }
+
+    // 11d. A4: Two-Tier (60 -> 110 km) rural AWOS buddy QC, dryline airmass-consensus preservation,
+    //      physical -45 C dewpoint & marine SST sanity guards, isolated 3.6*sig cap, and 90 km coastal buoy wind check
+    {
+        echo::GridConfig gcfg;
+        gcfg.nx = 64; gcfg.ny = 64; gcfg.nz = 6; gcfg.ng = 3; gcfg.n_ens = 1;
+        gcfg.dx = 5000.0; gcfg.dy = 5000.0; gcfg.z_top = 6000.0; // 320 km x 320 km domain
+        echo::Grid grid(gcfg);
+        echo::ReferenceState ref(grid);
+        ref.init_constant_N(grid, 292.0, 0.01);
+
+        auto make_qc_state = [&]() {
+            echo::State s(gcfg);
+            s.init_moisture_from_ref(ref);
+            s.sfc.init_defaults(290.0f, 290.0f);
+            auto h_lm = Kokkos::create_mirror_view(s.sfc.land_mask);
+            for (int j = 0; j < gcfg.ny_tot(); ++j) {
+                for (int i = 0; i < gcfg.nx_tot(); ++i) {
+                    // East side i >= ng + 48 is marine ocean (LAND = 0.0), west is land (LAND = 1.0)
+                    h_lm(j, i) = (i >= gcfg.ng + 48) ? echo::Real(0.0) : echo::Real(1.0);
+                }
+            }
+            Kokkos::deep_copy(s.sfc.land_mask, h_lm);
+            Kokkos::deep_copy(s.sfc.t2m, echo::Real(290.0));
+            Kokkos::deep_copy(s.sfc.t_skin, echo::Real(289.0)); // Unfrozen ocean > 275 K
+            Kokkos::deep_copy(s.sfc.q2m, echo::Real(0.0090));   // 9.0 g/kg background
+            Kokkos::deep_copy(s.sfc.u10m, echo::Real(0.0));
+            return s;
+        };
+
+        echo::io::Balanced3DVarConfig vcfg{};
+        vcfg.enable_amv_meso_qc = false;
+        vcfg.var_outer_loops    = 1;
+
+        // (i) Tier-2 110 km rural AWOS catch: bad station at (16, 16) (-4.2 g/kg, z < 2.5!) with ZERO buddies
+        //     inside 60 km and 4 consistent buddies at r = 80..90 km (16..18 cells * 5 km), PLUS isolated
+        //     stuck -45 C KAQR dewpoint at (52, 52 -> wait: land cell (40, 52)) with Q2m = 0.08 g/kg < 0.15 g/kg!
+        std::vector<echo::da::Observation> q_rural;
+        auto mk_q = [&](double ci, double cj, double qval) {
+            echo::da::Observation o{};
+            o.x_m       = static_cast<echo::Real>(ci * gcfg.dx);
+            o.y_m       = static_cast<echo::Real>(cj * gcfg.dy);
+            o.z_m       = echo::Real(2.0);
+            o.value     = static_cast<echo::Real>(qval);
+            o.error_std = echo::Real(0.0008);
+            o.land_mask = echo::Real(1.0);
+            o.type      = static_cast<int>(echo::da::ObsType::Q2m);
+            return o;
+        };
+        q_rural.push_back(mk_q(16.5, 16.5, 0.0048)); // -4.2 g/kg rural broken AWOS (0 buddies < 60 km!)
+        q_rural.push_back(mk_q(33.5, 16.5, 0.0091)); // 85 km E (+0.1 g/kg)
+        q_rural.push_back(mk_q(0.5,  16.5, 0.0089)); // 80 km W (-0.1 g/kg)
+        q_rural.push_back(mk_q(16.5, 33.5, 0.0092)); // 85 km N (+0.2 g/kg)
+        q_rural.push_back(mk_q(16.5, 0.5,  0.0090)); // 80 km S ( 0.0 g/kg)
+        q_rural.push_back(mk_q(40.5, 54.5, 0.00008)); // Isolated stuck -45 C KAQR dewpoint (< 0.15 g/kg @ T2m=290 K)
+
+        echo::State s_rur = make_qc_state();
+        echo::io::Balanced3DVarStats st_rur{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, q_rural, s_rur, nullptr, vcfg, &st_rur);
+
+        // (ii) Genuine West-TX dryline preservation: dry station (-3.8 g/kg) at (20, 20) with 0 buddies < 60 km
+        //      and 4 buddies at 80-85 km straddling a sharp dryline (MAD > 1.2 g/kg -> Tier-2 does NOT false-reject!)
+        std::vector<echo::da::Observation> q_dryline;
+        q_dryline.push_back(mk_q(20.5, 20.5, 0.0052)); // -3.8 g/kg dryline intrusion
+        q_dryline.push_back(mk_q(37.5, 20.5, 0.0112)); // +2.2 g/kg moist sector E (85 km)
+        q_dryline.push_back(mk_q(20.5, 37.5, 0.0108)); // +1.8 g/kg moist sector N (85 km)
+        q_dryline.push_back(mk_q(3.5,  20.5, 0.0064)); // -2.6 g/kg dry sector W (85 km)
+        q_dryline.push_back(mk_q(20.5, 3.5,  0.0068)); // -2.2 g/kg dry sector S (85 km)
+
+        echo::State s_dry = make_qc_state();
+        echo::io::Balanced3DVarStats st_dry{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, q_dryline, s_dry, nullptr, vcfg, &st_dry);
+
+        // (iii) Marine SST gross T2m check + 90 km coastal cross-mask wind check + 3.6*sig isolated wind cap
+        std::vector<echo::da::Observation> tw_mix;
+        auto mk_obs = [&](double ci, double cj, double val, double err, double lm, echo::da::ObsType tp) {
+            echo::da::Observation o{};
+            o.x_m       = static_cast<echo::Real>(ci * gcfg.dx);
+            o.y_m       = static_cast<echo::Real>(cj * gcfg.dy);
+            o.z_m       = echo::Real((tp == echo::da::ObsType::T2m) ? 2.0 : 10.0);
+            o.value     = static_cast<echo::Real>(val);
+            o.error_std = static_cast<echo::Real>(err);
+            o.land_mask = static_cast<echo::Real>(lm);
+            o.type      = static_cast<int>(tp);
+            return o;
+        };
+        // 4 T2m obs: 3 good land/marine + 1 broken +14 K ship deck sensor over T_skin=289 K ocean
+        tw_mix.push_back(mk_obs(10.5, 10.5, 290.5, 1.0, 1.0, echo::da::ObsType::T2m));
+        tw_mix.push_back(mk_obs(12.5, 10.5, 290.3, 1.0, 1.0, echo::da::ObsType::T2m));
+        tw_mix.push_back(mk_obs(52.5, 10.5, 289.4, 1.0, 0.0, echo::da::ObsType::T2m));
+        tw_mix.push_back(mk_obs(58.5, 30.5, 303.0, 1.5, 0.0, echo::da::ObsType::T2m)); // |303 - 289| = 14 K > 9 K -> REJECT!
+        // 5 U10m obs: 3 onshore coastal land METARs (+1.0 m/s at i=45..46) + 1 broken coastal buoy (-8.0 m/s at i=50, 20 km offshore!)
+        //             + 1 isolated inland 4.2*sig_tot wind glitch (+9.5 m/s at (8, 52), z_ca ~ 4.3 > 3.6 -> REJECT!)
+        tw_mix.push_back(mk_obs(45.5, 24.5,  1.0, 1.5, 1.0, echo::da::ObsType::U10m));
+        tw_mix.push_back(mk_obs(46.5, 26.5,  1.2, 1.5, 1.0, echo::da::ObsType::U10m));
+        tw_mix.push_back(mk_obs(45.5, 28.5,  0.9, 1.5, 1.0, echo::da::ObsType::U10m));
+        tw_mix.push_back(mk_obs(50.5, 26.5, -8.0, 1.5, 0.0, echo::da::ObsType::U10m)); // |d - d_med_cm| = 9.0 m/s > 7.03 m/s -> REJECT!
+        tw_mix.push_back(mk_obs(8.5,  52.5,  9.5, 1.5, 1.0, echo::da::ObsType::U10m)); // Isolated z_ca ~ 4.33 > 3.6 -> REJECT!
+
+        echo::State s_tw = make_qc_state();
+        echo::io::Balanced3DVarStats st_tw{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, tw_mix, s_tw, nullptr, vcfg, &st_tw);
+
+        check_cond(st_rur.n_sfc_used == 4 && st_rur.n_obs_rejected == 2 &&
+                   st_dry.n_sfc_used == 5 && st_dry.n_obs_rejected == 0 &&
+                   st_tw.n_sfc_used == 6 && st_tw.n_obs_rejected == 3,
+                   "v5.3.7 A4: 110 km rural AWOS + KAQR -45 C + marine SST + coastal buoy wind + 3.6-sig isolated QC pass while preserving dryline",
+                   "rural(used/rej)=" + std::to_string(st_rur.n_sfc_used) + "/" + std::to_string(st_rur.n_obs_rejected) +
+                   ", dryline=" + std::to_string(st_dry.n_sfc_used) + "/" + std::to_string(st_dry.n_obs_rejected) +
+                   ", tw_mix=" + std::to_string(st_tw.n_sfc_used) + "/" + std::to_string(st_tw.n_obs_rejected));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -2095,6 +2480,7 @@ int main(int argc, char* argv[]) {
         test_v534_da_and_io_fixes();
         test_v536_fgat_ua_and_wind_gain_balance();
         test_v536_peninsula_marginal_norm_and_q2m_buddy_qc();
+        test_v537_joint2d_interleaved_masked_prolong_and_a4_qc();
     }
     Kokkos::finalize();
 
