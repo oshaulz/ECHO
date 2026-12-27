@@ -1309,7 +1309,8 @@ def fetch_mrms_product(
             dec = decode_mrms_grib2(raw)
             if dec is not None:
                 slat, slon, vals = dec
-                vals = np.where((vals < -90.0) | ~np.isfinite(vals), np.nan, vals)
+                # P9-VER1: Keep MRMS -99.0 dBZ radar-confirmed clear air valid; mask only < -900 (no coverage).
+                vals = np.where((vals < -900.0) | ~np.isfinite(vals), np.nan, vals)
                 return slat, slon, vals, prod
         except Exception:
             continue

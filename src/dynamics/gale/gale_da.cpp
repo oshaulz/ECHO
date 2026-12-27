@@ -97,7 +97,10 @@ struct MemberObsCache {
     std::vector<double> psfc_thv1; // (ny * nx) k=0 virtual potential temperature
     std::vector<double> psfc_z0;   // (ny * nx) k=0 MSL height z_s(0)
     std::vector<double> ipw_mm;    // (ny * nx) column-integrated precipitable water [mm]
-    std::vector<double> abi_bt[4]; // (ny * nx) zenith=0 ABI channel brightness temps [K]
+    // P11-DA2: Per-column ABI profile cache for exact slant-path zenith evaluation at ob.aux_param
+    int abi_n_eff = 0;
+    std::vector<double> abi_T, abi_qv, abi_qc, abi_qi, abi_pf, abi_am; // (ny * nx * abi_n_eff), contiguous per column
+    std::vector<double> abi_ts, abi_em_sfc;                            // (ny * nx)
 
     inline size_t idx2(int j, int i) const {
         return static_cast<size_t>(j) * static_cast<size_t>(nx) + static_cast<size_t>(i);
@@ -254,35 +257,41 @@ struct MemberObsCache {
             auto h_pib = ref.host_pi_bar();
             auto h_rb  = ref.host_rho_bar();
             auto h_dz  = grid.host_dz_s();
-            for (int ch = 0; ch < 4; ++ch) abi_bt[ch].assign(n2, 250.0);
             const int n_eff = std::min(nz, abi::kMaxLevels);
+            abi_n_eff = n_eff;
+            const size_t n_col = n2 * static_cast<size_t>(n_eff);
+            abi_T.assign(n_col, 250.0);
+            abi_qv.assign(n_col, 0.0);
+            abi_qc.assign(n_col, 0.0);
+            abi_qi.assign(n_col, 0.0);
+            abi_pf.assign(n_col, 1.0);
+            abi_am.assign(n_col, 0.0);
+            abi_ts.assign(n2, 280.0);
+            abi_em_sfc.assign(n2, 0.985);
             const double cp_rd = double(phys::cp) / double(phys::Rd);
-            double T_c[abi::kMaxLevels], qv_c[abi::kMaxLevels], qc_c[abi::kMaxLevels];
-            double qi_c[abi::kMaxLevels], pf_c[abi::kMaxLevels], am_c[abi::kMaxLevels];
             for (int j = 0; j < ny; ++j) {
                 const int gj = ng + j;
                 for (int i = 0; i < nx; ++i) {
                     const int gi = ng + i;
+                    const size_t id2 = idx2(j, i);
+                    const size_t base = id2 * static_cast<size_t>(n_eff);
                     for (int k = 0; k < n_eff; ++k) {
                         const double pk = std::max(0.05, static_cast<double>(h_pib(k, gj, gi) + h_pip(k, gj, gi)));
-                        T_c[k]  = static_cast<double>(h_thb(k, gj, gi) + h_thp(k, gj, gi)) * pk;
-                        qv_c[k] = std::max(0.0, static_cast<double>(h_qv(k, gj, gi)));
-                        qc_c[k] = std::max(0.0, static_cast<double>(static_cast<float>(h_qc(k, gj, gi))));
+                        abi_T[base + k]  = static_cast<double>(h_thb(k, gj, gi) + h_thp(k, gj, gi)) * pk;
+                        abi_qv[base + k] = std::max(0.0, static_cast<double>(h_qv(k, gj, gi)));
+                        abi_qc[base + k] = std::max(0.0, static_cast<double>(static_cast<float>(h_qc(k, gj, gi))));
                         double qik = std::max(0.0, static_cast<double>(static_cast<float>(h_qi(k, gj, gi))));
                         if (has_2cat) qik += std::max(0.0, static_cast<double>(static_cast<float>(h_qi2(k, gj, gi))));
-                        qi_c[k] = qik;
-                        pf_c[k] = std::pow(pk, cp_rd);
-                        am_c[k] = static_cast<double>(h_rb(k, gj, gi)) * static_cast<double>(h_dz(k, gj, gi));
+                        abi_qi[base + k] = qik;
+                        abi_pf[base + k] = std::pow(pk, cp_rd);
+                        abi_am[base + k] = static_cast<double>(h_rb(k, gj, gi)) * static_cast<double>(h_dz(k, gj, gi));
                     }
                     const double fl = std::max(0.0, std::min(1.0, static_cast<double>(h_lm(gj, gi))));
                     const double fs = std::min(1.0, std::max(0.0, static_cast<double>(h_sn(gj, gi))) / 25.0);
                     const double eml = static_cast<double>(h_em(gj, gi)) +
                                        std::max(0.0, (fs - 0.2) / 0.8) * std::max(0.0, 0.985 - static_cast<double>(h_em(gj, gi)));
-                    const double em_sfc = fl * eml + (1.0 - fl) * 0.985;
-                    const double ts_v   = static_cast<double>(h_ts(gj, gi));
-                    for (int ch = 0; ch < 4; ++ch) {
-                        abi_bt[ch][idx2(j, i)] = abi::eval_column_bt(ch, n_eff, T_c, qv_c, qc_c, qi_c, pf_c, am_c, ts_v, em_sfc, 0.0);
-                    }
+                    abi_em_sfc[id2] = fl * eml + (1.0 - fl) * 0.985;
+                    abi_ts[id2]     = static_cast<double>(h_ts(gj, gi));
                 }
             }
         }
@@ -590,7 +599,52 @@ struct MemberObsCache {
             case da::ObsType::ABI_WV73:
             case da::ObsType::ABI_IR103: {
                 const int ch = da::abi_channel_index(t);
-                return (ch >= 0 && ch < 4 && !abi_bt[ch].empty()) ? sample_2d(abi_bt[ch], x_src, y_src) : 250.0;
+                if (ch < 0 || ch >= 4 || abi_n_eff <= 0 || abi_T.empty()) return 250.0;
+                const double zen_deg = std::max(0.0, std::min(75.0, static_cast<double>(ob.aux_param)));
+                double fx = x_src / dx - 0.5;
+                double fy = (ny > 1) ? (y_src / dy - 0.5) : 0.0;
+                int i0 = 0, i1 = 0, j0 = 0, j1 = 0;
+                double wx = 0.0, wy = 0.0;
+                if (per_x) {
+                    fx -= std::floor(fx / nx) * nx;
+                    i0 = static_cast<int>(std::floor(fx));
+                    wx = fx - i0;
+                    i0 = ((i0 % nx) + nx) % nx;
+                    i1 = (i0 + 1) % nx;
+                } else {
+                    fx = std::max(0.0, std::min(static_cast<double>(nx - 1), fx));
+                    i0 = static_cast<int>(std::floor(fx));
+                    i1 = std::min(nx - 1, i0 + 1);
+                    wx = fx - i0;
+                }
+                if (ny <= 1) {
+                    j0 = j1 = 0; wy = 0.0;
+                } else if (per_y) {
+                    fy -= std::floor(fy / ny) * ny;
+                    j0 = static_cast<int>(std::floor(fy));
+                    wy = fy - j0;
+                    j0 = ((j0 % ny) + ny) % ny;
+                    j1 = (j0 + 1) % ny;
+                } else {
+                    fy = std::max(0.0, std::min(static_cast<double>(ny - 1), fy));
+                    j0 = static_cast<int>(std::floor(fy));
+                    j1 = std::min(ny - 1, j0 + 1);
+                    wy = fy - j0;
+                }
+                auto eval_col = [&](int jj, int ii) {
+                    const size_t id2 = idx2(jj, ii);
+                    const size_t base = id2 * static_cast<size_t>(abi_n_eff);
+                    return abi::eval_column_bt(
+                        ch, abi_n_eff,
+                        &abi_T[base], &abi_qv[base], &abi_qc[base], &abi_qi[base], &abi_pf[base], &abi_am[base],
+                        abi_ts[id2], abi_em_sfc[id2], zen_deg);
+                };
+                const double b00 = eval_col(j0, i0);
+                const double b10 = (i1 == i0) ? b00 : eval_col(j0, i1);
+                const double b01 = (j1 == j0) ? b00 : eval_col(j1, i0);
+                const double b11 = (j1 == j0) ? b10 : ((i1 == i0) ? b01 : eval_col(j1, i1));
+                return (1.0 - wy) * ((1.0 - wx) * b00 + wx * b10) +
+                       wy * ((1.0 - wx) * b01 + wx * b11);
             }
             default: {
                 if (ob.type == 12 || ob.type == 13) {
@@ -696,6 +750,10 @@ std::vector<da::Observation> filter_morph_obs(const std::vector<da::Observation>
 
     for (size_t oi = 0; oi < obs.size(); ++oi) {
         const auto& ob = obs[oi];
+        const auto obt = static_cast<da::ObsType>(ob.type);
+        // P10-DA1: Skip unsupported GPSRO / MW_TB / cloud-only obs in morph filter
+        if (obt == da::ObsType::Ceil || obt == da::ObsType::ClrSky ||
+            da::is_gpsro_obs(obt) || da::is_mw_obs(obt)) continue;
         const double var_b = vars[oi];
         const double sig_o = std::max(1.0e-6, static_cast<double>(ob.error_std));
         const double innov = std::abs(static_cast<double>(ob.value) - means[oi]);
@@ -779,6 +837,16 @@ void copy_morphed_member_fields(const State& src, int e_src, State& dst, int e_d
         cp4s(src.qir2, dst.qir2);
         cp4s(src.bir2, dst.bir2);
         cp4s(src.ni2, dst.ni2);
+    }
+    // P11-DA3: Copy 3M P3 zi1/zi2 and wildfire smoke q_smoke when allocated
+    if (src.has_p3_3mom() && dst.has_p3_3mom()) {
+        cp4s(src.zi1, dst.zi1);
+    }
+    if (src.has_p3_3mom_cat2() && dst.has_p3_3mom_cat2()) {
+        cp4s(src.zi2, dst.zi2);
+    }
+    if (src.has_smoke() && dst.has_smoke()) {
+        cp4s(src.q_smoke, dst.q_smoke);
     }
     cp3(src.sfc.t2m, dst.sfc.t2m);
     cp3(src.sfc.q2m, dst.sfc.q2m);
@@ -934,6 +1002,16 @@ void apply_morph_2d_gpu(const Grid& grid, const ReferenceState& ref,
         pull_scalar_4d_from_map_2d(src.qir2, e_src, dst.qir2, e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
         pull_scalar_4d_from_map_2d(src.bir2, e_src, dst.bir2, e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
         pull_scalar_4d_from_map_2d(src.ni2,  e_src, dst.ni2,  e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
+    }
+    // P11-DA3: Morph 3M P3 zi1/zi2 and wildfire smoke q_smoke when allocated
+    if (src.has_p3_3mom() && dst.has_p3_3mom()) {
+        pull_scalar_4d_from_map_2d(src.zi1, e_src, dst.zi1, e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
+    }
+    if (src.has_p3_3mom_cat2() && dst.has_p3_3mom_cat2()) {
+        pull_scalar_4d_from_map_2d(src.zi2, e_src, dst.zi2, e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
+    }
+    if (src.has_smoke() && dst.has_smoke()) {
+        pull_scalar_4d_from_map_2d(src.q_smoke, e_src, dst.q_smoke, e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
     }
     pull_scalar_4d_from_map_2d(src.tke,     e_src, dst.tke,     e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
 
@@ -1203,6 +1281,55 @@ void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
                 d_qir2(e_dst, k, gj, gi) = cast_morphed_scalar<StorageReal>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_qir2, e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
                 d_bir2(e_dst, k, gj, gi) = cast_morphed_scalar<StorageReal>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_bir2, e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
                 d_ni2(e_dst, k, gj, gi)  = cast_morphed_scalar<StorageReal>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_ni2,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
+            });
+    }
+    // P11-DA3: 3D morph of zi1, zi2, q_smoke when allocated
+    if (src.has_p3_3mom() && dst.has_p3_3mom()) {
+        auto s_zi1 = src.zi1; auto d_zi1 = dst.zi1;
+        Kokkos::parallel_for(
+            "gale.morph3d_zi1",
+            make_policy_3d({0, 0, 0}, {nz, ny, nx}),
+            KOKKOS_LAMBDA(int k, int j, int i) {
+                const double y_c = (static_cast<double>(j) + 0.5) * dy;
+                const double x_c = (static_cast<double>(i) + 0.5) * dx;
+                double xs = 0.0, ys = 0.0;
+                invert_point(d_dx, d_dy, k, x_c, y_c, nx, ny, dx, dy, per_x, per_y, xs, ys);
+                const double fi = xs / dx - 0.5;
+                const double fj = (ny > 1) ? (ys / dy - 0.5) : 0.0;
+                d_zi1(e_dst, k, ng + j, ng + i) = cast_morphed_scalar<StorageReal>(
+                    Kokkos::max(0.0, sample_2d_clamped_cubic(s_zi1, e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
+            });
+    }
+    if (src.has_p3_3mom_cat2() && dst.has_p3_3mom_cat2()) {
+        auto s_zi2 = src.zi2; auto d_zi2 = dst.zi2;
+        Kokkos::parallel_for(
+            "gale.morph3d_zi2",
+            make_policy_3d({0, 0, 0}, {nz, ny, nx}),
+            KOKKOS_LAMBDA(int k, int j, int i) {
+                const double y_c = (static_cast<double>(j) + 0.5) * dy;
+                const double x_c = (static_cast<double>(i) + 0.5) * dx;
+                double xs = 0.0, ys = 0.0;
+                invert_point(d_dx, d_dy, k, x_c, y_c, nx, ny, dx, dy, per_x, per_y, xs, ys);
+                const double fi = xs / dx - 0.5;
+                const double fj = (ny > 1) ? (ys / dy - 0.5) : 0.0;
+                d_zi2(e_dst, k, ng + j, ng + i) = cast_morphed_scalar<StorageReal>(
+                    Kokkos::max(0.0, sample_2d_clamped_cubic(s_zi2, e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
+            });
+    }
+    if (src.has_smoke() && dst.has_smoke()) {
+        auto s_smk = src.q_smoke; auto d_smk = dst.q_smoke;
+        Kokkos::parallel_for(
+            "gale.morph3d_smoke",
+            make_policy_3d({0, 0, 0}, {nz, ny, nx}),
+            KOKKOS_LAMBDA(int k, int j, int i) {
+                const double y_c = (static_cast<double>(j) + 0.5) * dy;
+                const double x_c = (static_cast<double>(i) + 0.5) * dx;
+                double xs = 0.0, ys = 0.0;
+                invert_point(d_dx, d_dy, k, x_c, y_c, nx, ny, dx, dy, per_x, per_y, xs, ys);
+                const double fi = xs / dx - 0.5;
+                const double fj = (ny > 1) ? (ys / dy - 0.5) : 0.0;
+                d_smk(e_dst, k, ng + j, ng + i) = cast_morphed_scalar<StorageReal>(
+                    Kokkos::max(0.0, sample_2d_clamped_cubic(s_smk, e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
             });
     }
 
@@ -2949,6 +3076,12 @@ MorphLETKFStats GaleMorphingLETKF::assimilate(const Grid& grid, const ReferenceS
         if (state.has_p3_2cat()) {
             member_tmp.enable_p3_2cat_storage();
         }
+        if (state.has_p3_3mom()) {
+            member_tmp.allocate_p3_3mom();
+        }
+        if (state.has_smoke()) {
+            member_tmp.allocate_smoke();
+        }
 
         // 2. Morph ensemble in-place into observation-aligned frame with exact horizontal-SO(2) rotation
         for (int e = 0; e < ne; ++e) {
@@ -3051,11 +3184,21 @@ MorphLETKFStats GaleMorphingLETKF::assimilate_4d(const Grid& grid, const Referen
         scfg.n_ens = 1;
         State member_tmp(scfg);
         bool need_2cat = analysis_state.has_p3_2cat();
+        bool need_3mom = analysis_state.has_p3_3mom();
+        bool need_smoke = analysis_state.has_smoke();
         for (const auto& ts : time_slot_states) {
             need_2cat = need_2cat || ts.has_p3_2cat();
+            need_3mom = need_3mom || ts.has_p3_3mom();
+            need_smoke = need_smoke || ts.has_smoke();
         }
         if (need_2cat) {
             member_tmp.enable_p3_2cat_storage();
+        }
+        if (need_3mom) {
+            member_tmp.allocate_p3_3mom();
+        }
+        if (need_smoke) {
+            member_tmp.allocate_smoke();
         }
 
         // 2. Build asynchronous 4D-LETKF observation trajectory in morphed space (member-by-member on GPU)

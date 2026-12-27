@@ -225,6 +225,7 @@ void Dycore::compute_contravariant_omega(const State& state) {
     auto gxw = grid_.gx_w;
     auto gyw = grid_.gy_w;
     auto jac = grid_.jac;
+    auto msf = grid_.msf;
 
     Kokkos::parallel_for(
         "dycore.omega",
@@ -238,7 +239,8 @@ void Dycore::compute_contravariant_omega(const State& state) {
                 Real v_w = Real(0.25) * (v(e, k - 1, j, i) + v(e, k - 1, j + 1, i) +
                                          v(e, k, j, i) + v(e, k, j + 1, i));
                 Real jac_w = Real(0.5) * (jac(k - 1, j, i) + jac(k, j, i));
-                omega(e, k, j, i) = (w(e, k, j, i) - u_w * gxw(k, j, i) - v_w * gyw(k, j, i)) / jac_w;
+                Real mf = msf(j, i);
+                omega(e, k, j, i) = (w(e, k, j, i) - mf * (u_w * gxw(k, j, i) + v_w * gyw(k, j, i))) / jac_w;
             }
         });
 }
@@ -951,6 +953,7 @@ void Dycore::acoustic_substeps(State& state, double dt_stage, int n_sub, int sta
 
     for (int s = 0; s < n_sub; ++s) {
         // Step A: Compute Skamarock-Klemp divergence-damped pressure pi_dag (1-cell halo only!)
+        // Uses contravariant J*omega = w - m*(u_w*gx + v_w*gy) so steep terrain has zero spurious div_damp dipole.
         Kokkos::parallel_for(
             "dycore.div_damp",
             make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
@@ -958,7 +961,25 @@ void Dycore::acoustic_substeps(State& state, double dt_stage, int n_sub, int sta
                 Real mf = msf(j, i);
                 Real du_dx = mf * (u(e, k, j, i + 1) - u(e, k, j, i)) * inv_dx_s(i);
                 Real dv_dy = has_y ? mf * (v(e, k, j + 1, i) - v(e, k, j, i)) * inv_dy_s(j) : Real(0.0);
-                Real dw_dz = (w(e, k + 1, j, i) - w(e, k, j, i)) / dz_s(k, j, i);
+                Real j_om_bot = Real(0.0);
+                if (k > 0) {
+                    Real u_wb = Real(0.25) * (u(e, k - 1, j, i) + u(e, k - 1, j, i + 1) +
+                                              u(e, k, j, i) + u(e, k, j, i + 1));
+                    Real v_wb = has_y ? Real(0.25) * (v(e, k - 1, j, i) + v(e, k - 1, j + 1, i) +
+                                                      v(e, k, j, i) + v(e, k, j + 1, i))
+                                      : Real(0.0);
+                    j_om_bot = w(e, k, j, i) - mf * (u_wb * gxw(k, j, i) + v_wb * gyw(k, j, i));
+                }
+                Real j_om_top = Real(0.0);
+                if (k + 1 < nz) {
+                    Real u_wt = Real(0.25) * (u(e, k, j, i) + u(e, k, j, i + 1) +
+                                              u(e, k + 1, j, i) + u(e, k + 1, j, i + 1));
+                    Real v_wt = has_y ? Real(0.25) * (v(e, k, j, i) + v(e, k, j + 1, i) +
+                                                      v(e, k + 1, j, i) + v(e, k + 1, j + 1, i))
+                                      : Real(0.0);
+                    j_om_top = w(e, k + 1, j, i) - mf * (u_wt * gxw(k + 1, j, i) + v_wt * gyw(k + 1, j, i));
+                }
+                Real dw_dz = (j_om_top - j_om_bot) / dz_s(k, j, i);
                 Real div = du_dx + dv_dy + dw_dz;
                 Real d_loc = has_y ? Kokkos::min(dx_s_v(i), dy_s_v(j)) : dx_s_v(i);
                 Real nu_div = div_alpha_dt * d_loc * d_loc;
@@ -1043,9 +1064,12 @@ void Dycore::acoustic_substeps(State& state, double dt_stage, int n_sub, int sta
 
                 Real u_sfc = Real(0.5) * (u(e, 0, j, i) + u(e, 0, j, i + 1));
                 Real v_sfc = has_y ? Real(0.5) * (v(e, 0, j, i) + v(e, 0, j + 1, i)) : Real(0.0);
-                SolverReal w0_new = static_cast<SolverReal>(u_sfc * gxw(0, j, i) + v_sfc * gyw(0, j, i));
+                SolverReal w0_new = static_cast<SolverReal>(mf * (u_sfc * gxw(0, j, i) + v_sfc * gyw(0, j, i)));
 
                 // 1. Explicit pressure RHS using precomputed static rthj ratios & B_v/M_v
+                // Includes exact contravariant terrain-metric mass flux -M_v * w_met at every face
+                // (beta_b + beta_f == 1 => net +B_v*(M_{k+1}*w_met_{k+1} - M_k*w_met_k) with unchanged LU!).
+                SolverReal w_met_bot = w0_new;
                 for (int k = 0; k < nz; ++k) {
                     SolverReal hdiv = static_cast<SolverReal>(mf * inv_dx_s(i)) *
                                       (static_cast<SolverReal>(rthj_e(k, j, i)) * static_cast<SolverReal>(u(e, k, j, i + 1)) -
@@ -1056,12 +1080,25 @@ void Dycore::acoustic_substeps(State& state, double dt_stage, int n_sub, int sta
                                  static_cast<SolverReal>(rthj_s(k, j, i)) * static_cast<SolverReal>(v(e, k, j, i)));
                     }
 
+                    SolverReal w_met_top = SolverReal(0.0);
+                    if (k + 1 < nz) {
+                        Real u_wt = Real(0.25) * (u(e, k, j, i) + u(e, k, j, i + 1) +
+                                                  u(e, k + 1, j, i) + u(e, k + 1, j, i + 1));
+                        Real v_wt = has_y ? Real(0.25) * (v(e, k, j, i) + v(e, k, j + 1, i) +
+                                                          v(e, k + 1, j, i) + v(e, k + 1, j + 1, i))
+                                          : Real(0.0);
+                        w_met_top = static_cast<SolverReal>(mf * (u_wt * gxw(k + 1, j, i) + v_wt * gyw(k + 1, j, i)));
+                    }
+
                     SolverReal vflux_old = M_v(k + 1, j, i) * static_cast<SolverReal>(w(e, k + 1, j, i)) -
                                            M_v(k, j, i) * static_cast<SolverReal>(w(e, k, j, i));
+                    SolverReal vflux_met = M_v(k + 1, j, i) * w_met_top - M_v(k, j, i) * w_met_bot;
                     pi_rhs[k] = static_cast<SolverReal>(pip(e, k, j, i)) +
                                 dt_s * (static_cast<SolverReal>(rpi(e, k, j, i)) -
                                         rd_cv_s * static_cast<SolverReal>(pi_bar(k, j, i)) * hdiv -
-                                        beta_b * B_v(k, j, i) * vflux_old);
+                                        beta_b * B_v(k, j, i) * vflux_old +
+                                        B_v(k, j, i) * vflux_met);
+                    w_met_bot = w_met_top;
                 }
 
                 // 2. Forward elimination using pre-factored a_v, inv_den (ZERO divisions!)
@@ -1237,7 +1274,8 @@ void advect_hydrometeor_field(const Grid& grid, DycoreWorkspace& ws,
 }  // namespace
 
 void Dycore::advect_hydrometeors_stage3(State& state, double dt) {
-    if (!mcfg_.enable_microphysics) return;
+    const bool has_smoke = mcfg_.enable_smoke_tracer && state.has_smoke();
+    if (!mcfg_.enable_microphysics && !has_smoke) return;
 
     const Real dt_r = static_cast<Real>(dt);
     const bool has_y = (grid_.cfg.ny > 1);
@@ -1250,21 +1288,32 @@ void Dycore::advect_hydrometeors_stage3(State& state, double dt) {
 
     // Zero-copy Stage-3-only positive-definite advection with dry-stencil early exit!
     // Cuts hydrometeor advection traffic by ~10x (skips WENO5-Z on clear-sky cells & runs once per step).
-    advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.qc, dt_r, "dycore.s3_qc");
-    advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.nc, dt_r, "dycore.s3_nc");
-    advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.qr, dt_r, "dycore.s3_qr");
-    advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.nr, dt_r, "dycore.s3_nr");
-    if (mcfg_.enable_p3_ice) {
-        advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.qi,  dt_r, "dycore.s3_qi");
-        advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.qir, dt_r, "dycore.s3_qir");
-        advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.bir, dt_r, "dycore.s3_bir");
-        advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.ni,  dt_r, "dycore.s3_ni");
-        if (mcfg_.enable_p3_2cat_ice && state.has_p3_2cat()) {
-            advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.qi2,  dt_r, "dycore.s3_qi2");
-            advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.qir2, dt_r, "dycore.s3_qir2");
-            advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.bir2, dt_r, "dycore.s3_bir2");
-            advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.ni2,  dt_r, "dycore.s3_ni2");
+    if (mcfg_.enable_microphysics) {
+        advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.qc, dt_r, "dycore.s3_qc");
+        advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.nc, dt_r, "dycore.s3_nc");
+        advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.qr, dt_r, "dycore.s3_qr");
+        advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.nr, dt_r, "dycore.s3_nr");
+        if (mcfg_.enable_p3_ice) {
+            advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.qi,  dt_r, "dycore.s3_qi");
+            advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.qir, dt_r, "dycore.s3_qir");
+            advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.bir, dt_r, "dycore.s3_bir");
+            advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.ni,  dt_r, "dycore.s3_ni");
+            if (mcfg_.enable_p3_3mom_ice && state.has_p3_3mom()) {
+                advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.zi1, dt_r, "dycore.s3_zi1");
+            }
+            if (mcfg_.enable_p3_2cat_ice && state.has_p3_2cat()) {
+                advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.qi2,  dt_r, "dycore.s3_qi2");
+                advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.qir2, dt_r, "dycore.s3_qir2");
+                advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.bir2, dt_r, "dycore.s3_bir2");
+                advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.ni2,  dt_r, "dycore.s3_ni2");
+                if (mcfg_.enable_p3_3mom_ice && state.has_p3_3mom_cat2()) {
+                    advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.zi2, dt_r, "dycore.s3_zi2");
+                }
+            }
         }
+    }
+    if (has_smoke) {
+        advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.q_smoke, dt_r, "dycore.s3_q_smoke");
     }
 }
 
@@ -1377,7 +1426,14 @@ void Dycore::step(State& state, double dt) {
             const bool has_smoke_rad = mcfg_.enable_smoke_tracer && mcfg_.smoke_rad_feedback && state.has_smoke();
             radiation::compute_radiation(grid_, ref_, mcfg_, state, state.sim_time_s,
                                          has_smoke_rad ? &state.q_smoke : nullptr, has_smoke_rad);
+            last_rad_sw_utc_s_ = mcfg_.start_utc_seconds + state.sim_time_s +
+                                 ((mcfg_.rad_dt > 0.0) ? (0.5 * mcfg_.rad_dt) : 0.0);
             time_since_rad_ = 0.0;
+        }
+        if (last_rad_sw_utc_s_ >= 0.0 && mcfg_.rad_dt > 0.0) {
+            const double cur_utc_s = mcfg_.start_utc_seconds + state.sim_time_s;
+            radiation::rescale_sw_zenith(grid_, mcfg_, state, last_rad_sw_utc_s_, cur_utc_s);
+            last_rad_sw_utc_s_ = cur_utc_s;
         }
         time_since_rad_ += dt;
     }

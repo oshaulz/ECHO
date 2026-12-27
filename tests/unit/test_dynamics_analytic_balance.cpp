@@ -1,0 +1,257 @@
+#include "core/grid.hpp"
+#include "core/reference_state.hpp"
+#include "core/state.hpp"
+#include "dynamics/dycore.hpp"
+#include "dynamics/gale/gale_3d.hpp"
+#include "dynamics/gale/gale_hazards.hpp"
+
+#include <Kokkos_Core.hpp>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check_law(bool ok, const std::string& label, const std::string& detail = "") {
+    if (ok) {
+        ++g_pass;
+        std::cout << "  [PASS] " << label;
+        if (!detail.empty()) std::cout << " (" << detail << ")";
+        std::cout << "\n";
+    } else {
+        ++g_fail;
+        std::cerr << "  [FAIL] " << label;
+        if (!detail.empty()) std::cerr << " (" << detail << ")";
+        std::cerr << "\n";
+    }
+}
+
+std::string fmt_sci(double v) {
+    std::ostringstream oss;
+    oss << std::scientific << std::setprecision(3) << v;
+    return oss.str();
+}
+
+std::string fmt_fix(double v, int prec = 4) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(prec) << v;
+    return oss.str();
+}
+
+// ============================================================================
+// 1. Resting Hydrostatic Atmosphere Over Steep SLEVE Mountain (P12-DYN1)
+// ============================================================================
+void test_resting_hydrostatic_over_sleve_mountain() {
+    std::cout << "[Dyn 1] Resting Hydrostatic Atmosphere Over Steep SLEVE Mountain (RK3-HEVI)\n";
+    echo::GridConfig gcfg;
+    gcfg.nx = 16; gcfg.ny = 6; gcfg.nz = 16; gcfg.n_ens = 1; gcfg.ng = 3;
+    gcfg.dx = 2000.0; gcfg.dy = 2000.0; gcfg.z_top = 12000.0;
+    gcfg.bc_x = echo::BoundaryType::Periodic; gcfg.bc_y = echo::BoundaryType::Periodic;
+    echo::Grid grid(gcfg);
+
+    echo::HostView2D<echo::Real> h_topo("dyn.h_topo", gcfg.ny_tot(), gcfg.nx_tot());
+    const double xc = 0.5 * static_cast<double>(gcfg.nx) * gcfg.dx;
+    for (int j = 0; j < gcfg.ny_tot(); ++j) {
+        for (int i = 0; i < gcfg.nx_tot(); ++i) {
+            const double x = (static_cast<double>(i - gcfg.ng) + 0.5) * gcfg.dx;
+            const double r = (x - xc) / 6000.0;
+            h_topo(j, i) = static_cast<echo::Real>(1200.0 * std::exp(-r * r));
+        }
+    }
+    grid.set_terrain(h_topo);
+
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 300.0, 0.01);
+    echo::State state(gcfg);
+
+    echo::ModelConfig mcfg;
+    mcfg.enable_microphysics = false;
+    mcfg.enable_surface = false;
+    mcfg.enable_radiation = false;
+    mcfg.enable_pbl_tke = false;
+    mcfg.enable_turbulence = false;
+    mcfg.n_acoustic = 6;
+
+    echo::Dycore dycore(grid, ref, mcfg);
+    dycore.advance(state, 5, 4.0);
+
+    auto h_w   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.w);
+    auto h_u   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.u);
+    auto h_thp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.theta_p);
+
+    double max_w = 0.0, max_u = 0.0, max_thp = 0.0;
+    bool all_finite = true;
+    for (int k = 0; k < gcfg.nz; ++k) {
+        for (int j = gcfg.ng; j < gcfg.ng + gcfg.ny; ++j) {
+            for (int i = gcfg.ng; i < gcfg.ng + gcfg.nx; ++i) {
+                const double wv = static_cast<double>(h_w(0, k, j, i));
+                const double uv = static_cast<double>(h_u(0, k, j, i));
+                const double tv = static_cast<double>(h_thp(0, k, j, i));
+                if (!std::isfinite(wv) || !std::isfinite(uv) || !std::isfinite(tv)) all_finite = false;
+                max_w   = std::max(max_w, std::abs(wv));
+                max_u   = std::max(max_u, std::abs(uv));
+                max_thp = std::max(max_thp, std::abs(tv));
+            }
+        }
+    }
+    check_law(all_finite && max_w < 0.05 && max_u < 0.15 && max_thp < 0.05,
+              "Resting hydrostatic atmosphere stays balanced over 1200 m SLEVE mountain",
+              "max|w|=" + fmt_sci(max_w) + ", max|u|=" + fmt_sci(max_u) + ", max|thp|=" + fmt_sci(max_thp));
+}
+
+// ============================================================================
+// 2. Curved-LCC Geodesic Curvature Acceleration (P2-DYN1)
+// ============================================================================
+void test_curved_lcc_geodesic_curvature() {
+    std::cout << "[Dyn 2] Curved-LCC Conformal Geodesic Curvature Acceleration (P2-DYN1)\n";
+    echo::GridConfig gcfg;
+    gcfg.nx = 12; gcfg.ny = 12; gcfg.nz = 8; gcfg.n_ens = 1; gcfg.ng = 3;
+    gcfg.dx = 10000.0; gcfg.dy = 10000.0; gcfg.z_top = 8000.0;
+    gcfg.bc_x = echo::BoundaryType::Periodic; gcfg.bc_y = echo::BoundaryType::Open;
+    gcfg.enable_map_factors = true;
+    echo::Grid grid(gcfg);
+
+    // Linear conformal map-scale factor m(y) = 1.0 + dm_dy * (y - yc)
+    const double dm_dy = 2.0e-7;  // [m^-1], realistic LCC curvature (~2% over 100 km)
+    const double yc = 0.5 * static_cast<double>(gcfg.ny) * gcfg.dy;
+    auto h_msf = Kokkos::create_mirror_view(grid.msf);
+    for (int j = 0; j < gcfg.ny_tot(); ++j) {
+        const double y = (static_cast<double>(j - gcfg.ng) + 0.5) * gcfg.dy;
+        const echo::Real mv = static_cast<echo::Real>(1.0 + dm_dy * (y - yc));
+        for (int i = 0; i < gcfg.nx_tot(); ++i) h_msf(j, i) = mv;
+    }
+    Kokkos::deep_copy(grid.msf, h_msf);
+    Kokkos::deep_copy(grid.coriolis, echo::Real(0.0));
+
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 300.0, 0.01);
+    echo::State state(gcfg);
+
+    // Uniform zonal jet U0 = 40 m/s, v = 0 -> analytic geodesic acceleration dv/dt = -U0^2 * (dm/dy)
+    const double U0 = 40.0;
+    Kokkos::deep_copy(state.u, static_cast<echo::Real>(U0));
+    Kokkos::deep_copy(state.v, echo::Real(0.0));
+
+    echo::ModelConfig mcfg;
+    mcfg.dycore = echo::DycoreType::GALE;
+    mcfg.enable_microphysics = false;
+    mcfg.enable_surface = false;
+    mcfg.enable_radiation = false;
+    mcfg.enable_pbl_tke = false;
+    mcfg.enable_turbulence = false;
+    mcfg.dt = 2.0;
+
+    const double dt = 2.0;
+    echo::gale::Gale3DDycore dycore(grid, ref, mcfg);
+    dycore.step(state, dt);
+
+    auto h_v = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.v);
+    const int jc = gcfg.ng + gcfg.ny / 2;
+    const int ic = gcfg.ng + gcfg.nx / 2;
+    const int kc = gcfg.nz / 2;
+    const double dv_dt_num = static_cast<double>(h_v(0, kc, jc, ic)) / dt;
+    const double dv_dt_ana = -U0 * U0 * dm_dy;  // -1600 * 2e-7 = -3.2e-4 m/s^2
+    const double rel_err = std::abs(dv_dt_num - dv_dt_ana) / std::abs(dv_dt_ana);
+
+    check_law(rel_err < 0.10,
+              "Curved-LCC metric dv/dt matches analytic -U0^2 * (dm/dy)",
+              "num=" + fmt_sci(dv_dt_num) + ", ana=" + fmt_sci(dv_dt_ana) + ", rel=" + fmt_fix(rel_err, 3));
+}
+
+// ============================================================================
+// 3. Lagrangian Hail Tracker dt-Stride Invariance (P11-HAZ1)
+// ============================================================================
+void test_hail_tracker_dt_stride_invariance() {
+    std::cout << "[Dyn 3] Lagrangian Hail Tracker dt-Stride Invariance (P11-HAZ1)\n";
+    echo::GridConfig gcfg;
+    gcfg.nx = 8; gcfg.ny = 8; gcfg.nz = 16; gcfg.n_ens = 1; gcfg.ng = 1;
+    gcfg.dx = 2000.0; gcfg.dy = 2000.0; gcfg.z_top = 12000.0;
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 300.0, 0.01);
+    echo::State state(gcfg);
+
+    // Steady supercooled updraft column
+    auto h_w   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.w);
+    auto h_u   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.u);
+    auto h_qc  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.qc);
+    auto h_qv  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.qv);
+    auto h_thp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.theta_p);
+    auto h_thb = ref.host_theta_bar();
+    auto h_pib = ref.host_pi_bar();
+    auto h_z   = grid.host_z_s();
+
+    for (int k = 0; k < gcfg.nz; ++k) {
+        const double zk = static_cast<double>(h_z(k, gcfg.ng, gcfg.ng));
+        const double T_k = std::max(220.0, 290.0 - 0.007 * zk);
+        const echo::Real thp_k = static_cast<echo::Real>(T_k / static_cast<double>(h_pib(k, gcfg.ng, gcfg.ng)) - static_cast<double>(h_thb(k, gcfg.ng, gcfg.ng)));
+        for (int j = 0; j < gcfg.ny_tot(); ++j) {
+            for (int i = 0; i < gcfg.nx_tot(); ++i) {
+                h_thp(0, k, j, i) = thp_k;
+                h_u(0, k, j, i)   = echo::Real(12.0);
+                h_w(0, k, j, i)   = (zk > 1500.0 && zk < 9000.0) ? echo::Real(14.0) : echo::Real(2.0);
+                h_qc(0, k, j, i)  = (T_k < 273.15 && T_k > 235.0) ? echo::StorageReal(0.0020f) : echo::StorageReal(0.0f);
+                h_qv(0, k, j, i)  = echo::Real(0.005);
+            }
+        }
+    }
+    Kokkos::deep_copy(state.w, h_w);
+    Kokkos::deep_copy(state.u, h_u);
+    Kokkos::deep_copy(state.qc, h_qc);
+    Kokkos::deep_copy(state.qv, h_qv);
+    Kokkos::deep_copy(state.theta_p, h_thp);
+
+    echo::gale::HailTrackerConfig hcfg;
+    hcfg.embryos_per_cell = 1;
+    hcfg.max_sub_dt_s = 5.0;
+
+    echo::gale::GaleHailTracker t_fine(hcfg);
+    echo::gale::GaleHailTracker t_stride(hcfg);
+    echo::gale::SparseHazardCanvas500m c_fine(gcfg.nx, gcfg.ny, gcfg.dx, gcfg.dy);
+    echo::gale::SparseHazardCanvas500m c_stride(gcfg.nx, gcfg.ny, gcfg.dx, gcfg.dy);
+
+    t_fine.seed_embryos(grid, ref, state, 0);
+    t_stride.seed_embryos(grid, ref, state, 0);
+
+    // Advance 6 x 5s vs 1 x 30s (both total 30 s)
+    for (int s = 0; s < 6; ++s) {
+        t_fine.step(grid, ref, state, 5.0, c_fine, 0);
+    }
+    t_stride.step(grid, ref, state, 30.0, c_stride, 0);
+
+    const double d_fine   = t_fine.max_aloft_diam_mm();
+    const double d_stride = t_stride.max_aloft_diam_mm();
+    const double d_rel = std::abs(d_fine - d_stride) / std::max(1.0e-6, d_fine);
+    const size_t n_fine = t_fine.active_count();
+    const size_t n_stride = t_stride.active_count();
+
+    check_law(n_fine > 0 && n_fine == n_stride && d_rel < 1.0e-3,
+              "GaleHailTracker 6x5s vs 1x30s strided step produces identical hail growth",
+              "d_fine=" + fmt_fix(d_fine, 3) + " mm, d_stride=" + fmt_fix(d_stride, 3) +
+                  " mm, rel=" + fmt_sci(d_rel));
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Kokkos::initialize(argc, argv);
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+        std::cout << "=== ECHO Layer-2 Dynamics & Hazard Analytic Balance Laws ===\n";
+        test_resting_hydrostatic_over_sleve_mountain();
+        test_curved_lcc_geodesic_curvature();
+        test_hail_tracker_dt_stride_invariance();
+    }
+    const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "=== Summary: " << g_pass << " PASS, " << g_fail << " FAIL ("
+              << fmt_fix(elapsed_s, 3) << " s) ===\n";
+    Kokkos::finalize();
+    return (g_fail == 0) ? 0 : 1;
+}

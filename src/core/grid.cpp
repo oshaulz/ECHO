@@ -260,28 +260,21 @@ void Grid::rebuild_metrics() {
     Kokkos::deep_copy(h_topo1, h_h1_);
     Kokkos::deep_copy(h_topo2, h_h2_);
 
-    // Precompute high-pass subgrid terrain std-dev sigma_h [m] for Beljaars et al. (2004) TOFD
-    // (subtracts local resolved 2 km plane slope (hx, hy) so resolved ramps are never double-counted;
-    //  rebuilt automatically in Grid(), set_terrain(), and rebuild_metrics() so never stale).
+    // Precompute high-pass subgrid terrain std-dev sigma_h [m] for Beljaars et al. (2004) TOFD,
+    // Lott-Miller OGWD, and Jimenez-Dudhia (2012) valley ctopo (5x5 / ~8 km plane-detrended stencil:
+    // subtracts local resolved plane slope (hx, hy) with exact boundary-aware denominators so uniform
+    // tilted ramps yield exact 0.000000 m everywhere including borders).
     if (static_cast<int>(sigma_h.extent(0)) != ny_t || static_cast<int>(sigma_h.extent(1)) != nx_t) {
         sigma_h = View2D<Real>("grid.sigma_h", ny_t, nx_t);
     }
     auto h_sig = Kokkos::create_mirror_view(sigma_h);
     for (int jc = 0; jc < ny_t; ++jc) {
-        const int jm = (jc > 0) ? (jc - 1) : 0;
-        const int jp = (jc + 1 < ny_t) ? (jc + 1) : (ny_t - 1);
+        const int jm = std::max(0, jc - 2);
+        const int jp = std::min(ny_t - 1, jc + 2);
         for (int ic = 0; ic < nx_t; ++ic) {
-            const int im = (ic > 0) ? (ic - 1) : 0;
-            const int ip = (ic + 1 < nx_t) ? (ic + 1) : (nx_t - 1);
+            const int im = std::max(0, ic - 2);
+            const int ip = std::min(nx_t - 1, ic + 2);
             const float h_c = static_cast<float>(h_h(jc, ic));
-            if (h_c == 0.0f &&
-                static_cast<float>(h_h(jm, ic)) == 0.0f && static_cast<float>(h_h(jp, ic)) == 0.0f &&
-                static_cast<float>(h_h(jc, im)) == 0.0f && static_cast<float>(h_h(jc, ip)) == 0.0f &&
-                static_cast<float>(h_h(jm, im)) == 0.0f && static_cast<float>(h_h(jm, ip)) == 0.0f &&
-                static_cast<float>(h_h(jp, im)) == 0.0f && static_cast<float>(h_h(jp, ip)) == 0.0f) {
-                h_sig(jc, ic) = Real(0.0);
-                continue;
-            }
             const float hx = (ip > im) ? ((static_cast<float>(h_h(jc, ip)) - static_cast<float>(h_h(jc, im))) /
                                           static_cast<float>(ip - im))
                                        : 0.0f;

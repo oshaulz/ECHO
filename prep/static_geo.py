@@ -76,15 +76,15 @@ def seasonal_greenness(lat: np.ndarray, cycle_utc: datetime | None = None) -> np
     """Smooth latitude- and hemisphere-aware seasonal phenology curve g(lat, doy) in [0, 1].
 
     Peaks mid-July (DOY 196) in Northern Hemisphere, trough mid-January (DOY 15).
-    Stays evergreen (~0.88..1.0) in tropics (|lat| <= 22 deg), transitioning smoothly
-    to full winter dormancy (0.0..1.0) poleward of 42 deg.
+    Stays evergreen (~0.88..1.0) in frost-free tropics (|lat| <= 19 deg), transitioning smoothly
+    to full temperate winter dormancy (0.0..1.0) poleward of 32 deg (SEB-1b).
     """
     doy = float(cycle_utc.timetuple().tm_yday) if cycle_utc is not None else 172.0
     lat_f = lat.astype(np.float32)
     phase_nh = np.float32(0.5 * (1.0 + np.cos(2.0 * np.pi * (doy - 196.0) / 365.25)))
     phase_sh = np.float32(0.5 * (1.0 + np.cos(2.0 * np.pi * (doy - 13.5) / 365.25)))
     phase = np.where(lat_f >= 0.0, phase_nh, phase_sh).astype(np.float32)
-    f_mid = np.clip((np.abs(lat_f) - np.float32(22.0)) / np.float32(20.0), np.float32(0.0), np.float32(1.0))
+    f_mid = np.clip((np.abs(lat_f) - np.float32(19.0)) / np.float32(13.0), np.float32(0.0), np.float32(1.0))
     g_trop = np.float32(0.88) + np.float32(0.12) * phase
     return ((np.float32(1.0) - f_mid) * g_trop + f_mid * phase).astype(np.float32)
 
@@ -240,11 +240,59 @@ def _box_mean_2d(arr: np.ndarray, half_w: int = 2) -> np.ndarray:
 
 
 def _local_terrain_std(z_raw: np.ndarray, half_w: int = 2) -> np.ndarray:
-    """Compute local subgrid terrain standard deviation sigma_h [m] over (2*half_w+1)^2 window."""
-    zf = z_raw.astype(np.float64)
-    m1 = _box_mean_2d(zf, half_w)
-    m2 = _box_mean_2d(zf * zf, half_w)
-    return np.sqrt(np.maximum(0.0, m2 - m1 * m1)).astype(np.float32)
+    """Compute plane-detrended local subgrid terrain std sigma_h [m] over (2*half_w+1)^2 window (P6-SFC1 / WIND-TOPO3).
+
+    Removes the resolved local best-fit plane so tilted linear ramps (including borders) have
+    exact sigma_h == 0.0 m, isolating genuine subgrid roughness / valley-ridge variability.
+    """
+    zf = np.asarray(z_raw, dtype=np.float64)
+    r = max(0, int(half_w))
+    if r == 0 or zf.size == 0 or zf.ndim != 2:
+        return np.zeros_like(zf, dtype=np.float32)
+    ny, nx = zf.shape
+    if ny < 2 or nx < 2:
+        return np.zeros_like(zf, dtype=np.float32)
+
+    # Linear-extrapolation padding so planar ramps have exact 0.0 sigma_h even on borders
+    p = np.empty((ny + 2 * r, nx + 2 * r), dtype=np.float64)
+    p[r : r + ny, r : r + nx] = zf
+    for k in range(1, r + 1):
+        p[r - k, r : r + nx] = zf[0, :] - float(k) * (zf[1, :] - zf[0, :])
+        p[r + ny - 1 + k, r : r + nx] = zf[-1, :] + float(k) * (zf[-1, :] - zf[-2, :])
+    for k in range(1, r + 1):
+        p[:, r - k] = p[:, r] - float(k) * (p[:, r + 1] - p[:, r])
+        p[:, r + nx - 1 + k] = p[:, r + nx - 1] + float(k) * (p[:, r + nx - 1] - p[:, r + nx - 2])
+
+    win = 2 * r + 1
+    inv_n = 1.0 / float(win * win)
+    var_d = float(r * (r + 1)) / 3.0  # mean(di^2) == mean(dj^2) on symmetric [-r..r] grid
+
+    dm1 = np.zeros((ny, nx), dtype=np.float64)
+    mx = np.zeros((ny, nx), dtype=np.float64)
+    my = np.zeros((ny, nx), dtype=np.float64)
+    for dj in range(-r, r + 1):
+        j0 = r + dj
+        for di in range(-r, r + 1):
+            i0 = r + di
+            ds = p[j0 : j0 + ny, i0 : i0 + nx] - zf
+            dm1 += ds
+            if di != 0:
+                mx += float(di) * ds
+            if dj != 0:
+                my += float(dj) * ds
+    dm1 *= inv_n
+    bx = (mx * inv_n) / var_d
+    by = (my * inv_n) / var_d
+
+    res2 = np.zeros((ny, nx), dtype=np.float64)
+    for dj in range(-r, r + 1):
+        j0 = r + dj
+        for di in range(-r, r + 1):
+            i0 = r + di
+            ds = p[j0 : j0 + ny, i0 : i0 + nx] - zf
+            diff = ds - dm1 - bx * float(di) - by * float(dj)
+            res2 += diff * diff
+    return np.sqrt(np.maximum(0.0, res2 * inv_n)).astype(np.float32)
 
 
 def sample_etopo_dem(
@@ -299,7 +347,7 @@ def rasterize_ne_land_mask(
 
     Default `oversample=1` produces clean binary `land_mask in {0.0, 1.0}` (exact IEEE-754 0.0f on water
     and 1.0f on land), avoiding winter fractional coastal land-tile chilling on C-MAN piers & buoys.
-    Optional `oversample > 1` produces exact dyadic fractions `k / oversample^2`.
+    Optional `oversample > 1` (e.g. `oversample=4`) produces exact dyadic fractions `k / oversample^2`.
     """
     if Image is None or ImageDraw is None:
         raise RuntimeError("Pillow (PIL) required for fast high-res land_mask polygon rasterization")
@@ -1201,6 +1249,13 @@ def estimate_lake_depth_2d(
     # Great Slave & Great Bear Lakes (~70 m)
     boreal = inland_lake & (lat_f >= 60.5) & (lat_f <= 67.2) & (lon_f >= -125.5) & (lon_f <= -108.5)
     basin_max = np.where(boreal, np.float32(85.0), basin_max)
+    # Lake Tahoe (~300 m mean -> capped 250 m), Lake Champlain (~122 m), Great Salt Lake (~5 m)
+    tahoe = inland_lake & (lat_f >= 38.85) & (lat_f <= 39.35) & (lon_f >= -120.25) & (lon_f <= -119.85)
+    basin_max = np.where(tahoe, np.float32(250.0), basin_max)
+    champlain = inland_lake & (lat_f >= 43.5) & (lat_f <= 45.15) & (lon_f >= -73.55) & (lon_f <= -73.0)
+    basin_max = np.where(champlain, np.float32(122.0), basin_max)
+    gsl = inland_lake & (lat_f >= 40.55) & (lat_f <= 41.85) & (lon_f >= -113.2) & (lon_f <= -111.8)
+    basin_max = np.where(gsl, np.float32(5.0), basin_max)
 
     raw_depth = np.clip(basin_max * (0.20 + 0.80 * shore_frac), 2.0, 250.0).astype(np.float32)
     depth = np.where(inland_lake, raw_depth, np.float32(0.0)).astype(np.float32)
@@ -1321,9 +1376,11 @@ def classify_na_biome_surface_params(
         emiss  = np.where(is_urb, 0.950, emiss)
         albedo = np.where(is_urb, 0.16, albedo)
 
-    # Halved subgrid orographic roughness excess (+0.002*sigma_h vs +0.004*sigma_h)
-    # to stop triple-counting drag alongside Beljaars TOFD + Lott-Miller OGWD.
-    z0_oro = z0_veg if sigma_h is None else np.clip(z0_veg + 0.002 * sigma_h, 0.005, 2.5)
+    # P6-SFC1: Keep z0_land = z0_veg (do NOT bake +0.002*sigma_h into z0_land;
+    # Beljaars TOFD + Lott-Miller OGWD + Jimenez-Dudhia ctopo handle orographic form drag
+    # without inflating alpine C_H / z0_snow!).
+    _ = sigma_h
+    z0_oro = np.clip(z0_veg, 0.005, 2.5)
 
     # Wave 3.1 / 3.4 2D static fields: urban_frac [0,1], forest_frac [0,1], lake_depth [m]
     urb_raw: np.ndarray | None = None

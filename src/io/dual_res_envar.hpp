@@ -962,22 +962,78 @@ public:
 
     // ------------------------------------------------------------------------
     // Coarse-Grid Schur Localization L_c^{1/2} & Exact Adjoint L_c^{1/2 T}
-    //   Forward: scale -> Smooth_X -> Smooth_Y -> Smooth_Z
-    //   Adjoint: Smooth_Z -> Smooth_Y -> Smooth_X -> scale
-    //   Zero per-thread stack arrays; precomputed symmetric Thomas factors!
+    //   P2-DA1: Per-node diagonal normalization in exact transpose order so
+    //   diag(L_c) === 1.0 at every coast/island/terrain/stretched-k cell AND
+    //   <L^{1/2} x, y> == <x, L^{1/2 T} y> to < 1e-14:
+    //     Forward: S_x -> D_x -> S_y -> D_y -> S_z -> D_z
+    //     Adjoint: D_z -> S_z -> D_y -> S_y -> D_x -> S_x
+    //   Coast/terrain edge blocking is restricted strictly to z_agl <= 1000 m.
     // ------------------------------------------------------------------------
     void apply_L_half_1m_inplace(const View3D<double>& a) const {
-        scale_1m_inplace_(a);
         smooth_1m_x_inplace_(a);
+        scale_1m_x_inplace_(a);
         smooth_1m_y_inplace_(a);
+        scale_1m_y_inplace_(a);
         smooth_1m_z_inplace_(a);
+        scale_1m_z_inplace_(a);
+    }
+
+    // 2D-only horizontal localization on slice k=0 (S_x -> D_x -> S_y -> D_y) for 2D fields like Psfc
+    void apply_L_half_2d_slice0_inplace(const View3D<double>& a) const {
+        const int nyc = ny_c_, nxc = nx_c_;
+        if (nxc > 1 && beta_x_ > 0.0) {
+            auto cx = cx_; auto cpx = cp_x_; auto idx = id_x_;
+            auto nx2d = norm_x_;
+            for (int p = 0; p < n_passes_; ++p) {
+                Kokkos::parallel_for(
+                    "dualres.smooth_x_2d_k0",
+                    Kokkos::RangePolicy<ExecSpace>(0, nyc),
+                    KOKKOS_LAMBDA(int j) {
+                        a(0, j, 0) *= idx(j, 0);
+                        for (int i = 1; i < nxc; ++i) {
+                            a(0, j, i) = (a(0, j, i) + cx(j, i - 1) * a(0, j, i - 1)) * idx(j, i);
+                        }
+                        for (int i = nxc - 2; i >= 0; --i) {
+                            a(0, j, i) -= cpx(j, i) * a(0, j, i + 1);
+                        }
+                    });
+            }
+            Kokkos::parallel_for(
+                "dualres.scale_x_2d_k0",
+                detail::make_dualres_policy_2d(nyc, nxc),
+                KOKKOS_LAMBDA(int j, int i) { a(0, j, i) *= nx2d(j, i); });
+        }
+        if (nyc > 1 && beta_y_ > 0.0) {
+            auto cy = cy_; auto cpy = cp_y_; auto idy = id_y_;
+            auto ny2d = norm_y_;
+            for (int p = 0; p < n_passes_; ++p) {
+                Kokkos::parallel_for(
+                    "dualres.smooth_y_2d_k0",
+                    Kokkos::RangePolicy<ExecSpace>(0, nxc),
+                    KOKKOS_LAMBDA(int i) {
+                        a(0, 0, i) *= idy(0, i);
+                        for (int j = 1; j < nyc; ++j) {
+                            a(0, j, i) = (a(0, j, i) + cy(j - 1, i) * a(0, j - 1, i)) * idy(j, i);
+                        }
+                        for (int j = nyc - 2; j >= 0; --j) {
+                            a(0, j, i) -= cpy(j, i) * a(0, j + 1, i);
+                        }
+                    });
+            }
+            Kokkos::parallel_for(
+                "dualres.scale_y_2d_k0",
+                detail::make_dualres_policy_2d(nyc, nxc),
+                KOKKOS_LAMBDA(int j, int i) { a(0, j, i) *= ny2d(j, i); });
+        }
     }
 
     void apply_L_half_adj_1m_inplace(const View3D<double>& a) const {
+        scale_1m_z_inplace_(a);
         smooth_1m_z_inplace_(a);
+        scale_1m_y_inplace_(a);
         smooth_1m_y_inplace_(a);
+        scale_1m_x_inplace_(a);
         smooth_1m_x_inplace_(a);
-        scale_1m_inplace_(a);
     }
 
     void apply_L_half_inplace(DualResEnsCtrl& v_ens) const {
@@ -1257,6 +1313,40 @@ public:
             });
     }
 
+    static void compute_1d_diag_norms_(int n, const double* w, const double* cp, const double* id,
+                                       int n_passes, double* out_norm) {
+        if (n <= 1) {
+            if (n == 1) out_norm[0] = 1.0;
+            return;
+        }
+        bool any_w = false;
+        for (int i = 0; i < n - 1; ++i) {
+            if (w[i] > 0.0) { any_w = true; break; }
+        }
+        if (!any_w || n_passes <= 0) {
+            for (int i = 0; i < n; ++i) out_norm[i] = 1.0;
+            return;
+        }
+        std::vector<double> v(static_cast<size_t>(n), 0.0);
+        for (int i0 = 0; i0 < n; ++i0) {
+            std::fill(v.begin(), v.end(), 0.0);
+            v[static_cast<size_t>(i0)] = 1.0;
+            for (int p = 0; p < n_passes; ++p) {
+                v[0] *= id[0];
+                for (int i = 1; i < n; ++i) {
+                    v[static_cast<size_t>(i)] =
+                        (v[static_cast<size_t>(i)] + w[i - 1] * v[static_cast<size_t>(i - 1)]) * id[i];
+                }
+                for (int i = n - 2; i >= 0; --i) {
+                    v[static_cast<size_t>(i)] -= cp[i] * v[static_cast<size_t>(i + 1)];
+                }
+            }
+            double s2 = 0.0;
+            for (int i = 0; i < n; ++i) s2 += v[static_cast<size_t>(i)] * v[static_cast<size_t>(i)];
+            out_norm[i0] = (s2 > 1.0e-30) ? (1.0 / std::sqrt(s2)) : 1.0;
+        }
+    }
+
     void build_coarse_localization_(const View1D<double>& z_levels_m) {
         const double denom_p = 4.0 * static_cast<double>(n_passes_);
         const double lh = std::max(0.0, cfg_.horiz_loc_m);
@@ -1265,13 +1355,42 @@ public:
         beta_y_ = (ny_c_ > 1 && lh > 0.0) ? ((lh * lh) / (denom_p * dy_c_ * dy_c_)) : 0.0;
         const double lz2 = (nz_ > 1 && lz > 0.0) ? ((lz * lz) / denom_p) : 0.0;
 
-        // Horizontal 2D symmetric edge conductances & precomputed Thomas factors
-        cx_   = View2D<double>("dualres.cx",   ny_c_, std::max(1, nx_c_ - 1));
-        cy_   = View2D<double>("dualres.cy",   std::max(1, ny_c_ - 1), nx_c_);
-        cp_x_ = View2D<double>("dualres.cp_x", ny_c_, nx_c_);
-        id_x_ = View2D<double>("dualres.id_x", ny_c_, nx_c_);
-        cp_y_ = View2D<double>("dualres.cp_y", ny_c_, nx_c_);
-        id_y_ = View2D<double>("dualres.id_y", ny_c_, nx_c_);
+        // P2-DA1: Restrict coast/terrain edge blocking strictly to z_agl <= 1000 m
+        auto h_z = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, z_levels_);
+        k_bl_max_ = -1;
+        for (int k = 0; k < nz_; ++k) {
+            if (h_z(k) <= 1000.0) k_bl_max_ = k;
+        }
+
+        // Unmasked 1D horizontal Thomas factors & per-node norms for aloft levels (z_agl > 1000 m)
+        std::vector<double> wx_aloft_vec(static_cast<size_t>(std::max(0, nx_c_ - 1)), beta_x_);
+        std::vector<double> wy_aloft_vec(static_cast<size_t>(std::max(0, ny_c_ - 1)), beta_y_);
+        View1D<double> wx_aloft_tmp, wy_aloft_tmp;
+        detail::precompute_thomas_1d(wx_aloft_vec, wx_aloft_tmp, cp_x_aloft_, id_x_aloft_);
+        detail::precompute_thomas_1d(wy_aloft_vec, wy_aloft_tmp, cp_y_aloft_, id_y_aloft_);
+
+        norm_x_aloft_ = View1D<double>("dualres.norm_x_aloft", std::max(1, nx_c_));
+        norm_y_aloft_ = View1D<double>("dualres.norm_y_aloft", std::max(1, ny_c_));
+        auto h_cpx_a = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, cp_x_aloft_);
+        auto h_idx_a = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, id_x_aloft_);
+        auto h_cpy_a = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, cp_y_aloft_);
+        auto h_idy_a = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, id_y_aloft_);
+        auto h_nx_a  = Kokkos::create_mirror_view(norm_x_aloft_);
+        auto h_ny_a  = Kokkos::create_mirror_view(norm_y_aloft_);
+        compute_1d_diag_norms_(nx_c_, wx_aloft_vec.data(), h_cpx_a.data(), h_idx_a.data(), n_passes_, h_nx_a.data());
+        compute_1d_diag_norms_(ny_c_, wy_aloft_vec.data(), h_cpy_a.data(), h_idy_a.data(), n_passes_, h_ny_a.data());
+        Kokkos::deep_copy(norm_x_aloft_, h_nx_a);
+        Kokkos::deep_copy(norm_y_aloft_, h_ny_a);
+
+        // Horizontal 2D symmetric edge conductances & precomputed Thomas factors (BL k <= k_bl_max_)
+        cx_     = View2D<double>("dualres.cx",     ny_c_, std::max(1, nx_c_ - 1));
+        cy_     = View2D<double>("dualres.cy",     std::max(1, ny_c_ - 1), nx_c_);
+        cp_x_   = View2D<double>("dualres.cp_x",   ny_c_, nx_c_);
+        id_x_   = View2D<double>("dualres.id_x",   ny_c_, nx_c_);
+        cp_y_   = View2D<double>("dualres.cp_y",   ny_c_, nx_c_);
+        id_y_   = View2D<double>("dualres.id_y",   ny_c_, nx_c_);
+        norm_x_ = View2D<double>("dualres.norm_x", ny_c_, nx_c_);
+        norm_y_ = View2D<double>("dualres.norm_y", ny_c_, nx_c_);
 
         const int nyc = ny_c_, nxc = nx_c_;
         const double bx = beta_x_, by = beta_y_, idh2 = inv_dh2_;
@@ -1344,53 +1463,157 @@ public:
             }
         });
 
-        // Vertical 1D symmetric Thomas factors from z_levels_m
+        // Exact per-node 2D diagonal normalization norm_x_(j,i), norm_y_(j,i) (P2-DA1)
+        auto h_cx  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, cx_);
+        auto h_cpx = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, cp_x_);
+        auto h_idx = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, id_x_);
+        auto h_cy  = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, cy_);
+        auto h_cpy = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, cp_y_);
+        auto h_idy = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, id_y_);
+        auto h_nx  = Kokkos::create_mirror_view(norm_x_);
+        auto h_ny  = Kokkos::create_mirror_view(norm_y_);
+
+        {
+            std::vector<double> w_row(static_cast<size_t>(std::max(1, nxc - 1)));
+            std::vector<double> cp_row(static_cast<size_t>(std::max(1, nxc)));
+            std::vector<double> id_row(static_cast<size_t>(std::max(1, nxc)));
+            std::vector<double> nr_row(static_cast<size_t>(std::max(1, nxc)));
+            for (int j = 0; j < nyc; ++j) {
+                bool uniform = true;
+                for (int i = 0; i < nxc - 1; ++i) {
+                    w_row[static_cast<size_t>(i)] = h_cx(j, i);
+                    if (std::abs(h_cx(j, i) - beta_x_) > 1.0e-12 * std::max(1.0, beta_x_)) uniform = false;
+                }
+                if (uniform) {
+                    for (int i = 0; i < nxc; ++i) h_nx(j, i) = h_nx_a(i);
+                } else {
+                    for (int i = 0; i < nxc; ++i) {
+                        cp_row[static_cast<size_t>(i)] = h_cpx(j, i);
+                        id_row[static_cast<size_t>(i)] = h_idx(j, i);
+                    }
+                    compute_1d_diag_norms_(nxc, w_row.data(), cp_row.data(), id_row.data(), n_passes_, nr_row.data());
+                    for (int i = 0; i < nxc; ++i) h_nx(j, i) = nr_row[static_cast<size_t>(i)];
+                }
+            }
+        }
+        {
+            std::vector<double> w_col(static_cast<size_t>(std::max(1, nyc - 1)));
+            std::vector<double> cp_col(static_cast<size_t>(std::max(1, nyc)));
+            std::vector<double> id_col(static_cast<size_t>(std::max(1, nyc)));
+            std::vector<double> nr_col(static_cast<size_t>(std::max(1, nyc)));
+            for (int i = 0; i < nxc; ++i) {
+                bool uniform = true;
+                for (int j = 0; j < nyc - 1; ++j) {
+                    w_col[static_cast<size_t>(j)] = h_cy(j, i);
+                    if (std::abs(h_cy(j, i) - beta_y_) > 1.0e-12 * std::max(1.0, beta_y_)) uniform = false;
+                }
+                if (uniform) {
+                    for (int j = 0; j < nyc; ++j) h_ny(j, i) = h_ny_a(j);
+                } else {
+                    for (int j = 0; j < nyc; ++j) {
+                        cp_col[static_cast<size_t>(j)] = h_cpy(j, i);
+                        id_col[static_cast<size_t>(j)] = h_idy(j, i);
+                    }
+                    compute_1d_diag_norms_(nyc, w_col.data(), cp_col.data(), id_col.data(), n_passes_, nr_col.data());
+                    for (int j = 0; j < nyc; ++j) h_ny(j, i) = nr_col[static_cast<size_t>(j)];
+                }
+            }
+        }
+        Kokkos::deep_copy(norm_x_, h_nx);
+        Kokkos::deep_copy(norm_y_, h_ny);
+
+        // Vertical 1D symmetric Thomas factors & exact per-level 1/sqrt(diag(L_z)_k) (P2-DA1)
         std::vector<double> wz_vec(static_cast<size_t>(std::max(0, nz_ - 1)), 0.0);
         if (nz_ > 1 && lz2 > 0.0) {
-            auto h_z = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, z_levels_m);
+            auto h_z_in = (z_levels_m.extent_int(0) >= nz_)
+                ? Kokkos::create_mirror_view_and_copy(HostMemSpace{}, z_levels_m)
+                : h_z;
             for (int k = 0; k < nz_ - 1; ++k) {
-                const double dz_k = std::max(10.0, std::abs(h_z(k + 1) - h_z(k)));
+                const double dz_k = std::max(10.0, std::abs(h_z_in(k + 1) - h_z_in(k)));
                 wz_vec[static_cast<size_t>(k)] = lz2 / (dz_k * dz_k);
             }
         }
         detail::precompute_thomas_1d(wz_vec, wz_, cp_z_, id_z_);
 
-        // Exact discrete variance normalization factor so diag(L_c) == 1 in interior
-        const double gx = (nx_c_ > 1 && beta_x_ > 0.0)
-            ? detail::compute_1d_filter_norm(std::vector<double>(static_cast<size_t>(nx_c_ - 1), beta_x_), n_passes_)
-            : 1.0;
-        const double gy = (ny_c_ > 1 && beta_y_ > 0.0)
-            ? detail::compute_1d_filter_norm(std::vector<double>(static_cast<size_t>(ny_c_ - 1), beta_y_), n_passes_)
-            : 1.0;
-        const double gz = (nz_ > 1 && lz2 > 0.0)
-            ? detail::compute_1d_filter_norm(wz_vec, n_passes_)
-            : 1.0;
+        norm_z_ = View1D<double>("dualres.norm_z", std::max(1, nz_));
+        auto h_cpz = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, cp_z_);
+        auto h_idz = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, id_z_);
+        auto h_nz  = Kokkos::create_mirror_view(norm_z_);
+        compute_1d_diag_norms_(nz_, wz_vec.data(), h_cpz.data(), h_idz.data(), n_passes_, h_nz.data());
+        Kokkos::deep_copy(norm_z_, h_nz);
+
+        // Representative interior normalization scalar for diagnostics/accessors
+        const double gx = (nx_c_ > 0) ? h_nx_a(nx_c_ / 2) : 1.0;
+        const double gy = (ny_c_ > 0) ? h_ny_a(ny_c_ / 2) : 1.0;
+        const double gz = (nz_ > 0)   ? h_nz(nz_ / 2)     : 1.0;
         scale_loc_ = gx * gy * gz;
     }
 
-    void scale_1m_inplace_(const View3D<double>& a) const {
-        const double s = scale_loc_;
+    void scale_1m_x_inplace_(const View3D<double>& a) const {
+        if (nx_c_ <= 1 || beta_x_ <= 0.0) return;
+        const int nz = nz_, nyc = ny_c_, nxc = nx_c_, kbl = k_bl_max_;
+        auto nx2d = norm_x_;
+        auto nxa  = norm_x_aloft_;
         Kokkos::parallel_for(
-            "dualres.scale_1m",
-            detail::make_dualres_policy_3d(nz_, ny_c_, nx_c_),
-            KOKKOS_LAMBDA(int k, int j, int i) { a(k, j, i) *= s; });
+            "dualres.scale_x_1m",
+            detail::make_dualres_policy_3d(nz, nyc, nxc),
+            KOKKOS_LAMBDA(int k, int j, int i) {
+                a(k, j, i) *= (k <= kbl) ? nx2d(j, i) : nxa(i);
+            });
+    }
+
+    void scale_1m_y_inplace_(const View3D<double>& a) const {
+        if (ny_c_ <= 1 || beta_y_ <= 0.0) return;
+        const int nz = nz_, nyc = ny_c_, nxc = nx_c_, kbl = k_bl_max_;
+        auto ny2d = norm_y_;
+        auto nya  = norm_y_aloft_;
+        Kokkos::parallel_for(
+            "dualres.scale_y_1m",
+            detail::make_dualres_policy_3d(nz, nyc, nxc),
+            KOKKOS_LAMBDA(int k, int j, int i) {
+                a(k, j, i) *= (k <= kbl) ? ny2d(j, i) : nya(j);
+            });
+    }
+
+    void scale_1m_z_inplace_(const View3D<double>& a) const {
+        if (nz_ <= 1 || cfg_.vert_loc_m <= 0.0) return;
+        const int nz = nz_, nyc = ny_c_, nxc = nx_c_;
+        auto nzv = norm_z_;
+        Kokkos::parallel_for(
+            "dualres.scale_z_1m",
+            detail::make_dualres_policy_3d(nz, nyc, nxc),
+            KOKKOS_LAMBDA(int k, int j, int i) {
+                a(k, j, i) *= nzv(k);
+            });
     }
 
     void smooth_1m_x_inplace_(const View3D<double>& a) const {
         if (nx_c_ <= 1 || beta_x_ <= 0.0) return;
-        const int nz = nz_, nyc = ny_c_, nxc = nx_c_;
+        const int nz = nz_, nyc = ny_c_, nxc = nx_c_, kbl = k_bl_max_;
+        const double bx = beta_x_;
         auto cx = cx_; auto cpx = cp_x_; auto idx = id_x_;
+        auto cpxa = cp_x_aloft_; auto idxa = id_x_aloft_;
         for (int p = 0; p < n_passes_; ++p) {
             Kokkos::parallel_for(
                 "dualres.smooth_x_1m",
                 detail::make_dualres_policy_2d(nz, nyc),
                 KOKKOS_LAMBDA(int k, int j) {
-                    a(k, j, 0) *= idx(j, 0);
-                    for (int i = 1; i < nxc; ++i) {
-                        a(k, j, i) = (a(k, j, i) + cx(j, i - 1) * a(k, j, i - 1)) * idx(j, i);
-                    }
-                    for (int i = nxc - 2; i >= 0; --i) {
-                        a(k, j, i) -= cpx(j, i) * a(k, j, i + 1);
+                    if (k <= kbl) {
+                        a(k, j, 0) *= idx(j, 0);
+                        for (int i = 1; i < nxc; ++i) {
+                            a(k, j, i) = (a(k, j, i) + cx(j, i - 1) * a(k, j, i - 1)) * idx(j, i);
+                        }
+                        for (int i = nxc - 2; i >= 0; --i) {
+                            a(k, j, i) -= cpx(j, i) * a(k, j, i + 1);
+                        }
+                    } else {
+                        a(k, j, 0) *= idxa(0);
+                        for (int i = 1; i < nxc; ++i) {
+                            a(k, j, i) = (a(k, j, i) + bx * a(k, j, i - 1)) * idxa(i);
+                        }
+                        for (int i = nxc - 2; i >= 0; --i) {
+                            a(k, j, i) -= cpxa(i) * a(k, j, i + 1);
+                        }
                     }
                 });
         }
@@ -1398,19 +1621,31 @@ public:
 
     void smooth_1m_y_inplace_(const View3D<double>& a) const {
         if (ny_c_ <= 1 || beta_y_ <= 0.0) return;
-        const int nz = nz_, nyc = ny_c_, nxc = nx_c_;
+        const int nz = nz_, nyc = ny_c_, nxc = nx_c_, kbl = k_bl_max_;
+        const double by = beta_y_;
         auto cy = cy_; auto cpy = cp_y_; auto idy = id_y_;
+        auto cpya = cp_y_aloft_; auto idya = id_y_aloft_;
         for (int p = 0; p < n_passes_; ++p) {
             Kokkos::parallel_for(
                 "dualres.smooth_y_1m",
                 detail::make_dualres_policy_2d(nz, nxc),
                 KOKKOS_LAMBDA(int k, int i) {
-                    a(k, 0, i) *= idy(0, i);
-                    for (int j = 1; j < nyc; ++j) {
-                        a(k, j, i) = (a(k, j, i) + cy(j - 1, i) * a(k, j - 1, i)) * idy(j, i);
-                    }
-                    for (int j = nyc - 2; j >= 0; --j) {
-                        a(k, j, i) -= cpy(j, i) * a(k, j + 1, i);
+                    if (k <= kbl) {
+                        a(k, 0, i) *= idy(0, i);
+                        for (int j = 1; j < nyc; ++j) {
+                            a(k, j, i) = (a(k, j, i) + cy(j - 1, i) * a(k, j - 1, i)) * idy(j, i);
+                        }
+                        for (int j = nyc - 2; j >= 0; --j) {
+                            a(k, j, i) -= cpy(j, i) * a(k, j + 1, i);
+                        }
+                    } else {
+                        a(k, 0, i) *= idya(0);
+                        for (int j = 1; j < nyc; ++j) {
+                            a(k, j, i) = (a(k, j, i) + by * a(k, j - 1, i)) * idya(j);
+                        }
+                        for (int j = nyc - 2; j >= 0; --j) {
+                            a(k, j, i) -= cpya(j) * a(k, j + 1, i);
+                        }
                     }
                 });
         }
@@ -1558,10 +1793,14 @@ private:
     View2D<Real> land_mask_f_, land_mask_c_;
     View2D<Real> h_topo_f_, h_topo_c_;
 
-    // Precomputed symmetric Thomas factors for L_c^{1/2}
+    // Precomputed symmetric Thomas factors & exact per-node norms for L_c^{1/2} (P2-DA1)
+    int k_bl_max_ = -1;
     View1D<double> z_levels_;
     View2D<double> cx_, cy_, cp_x_, id_x_, cp_y_, id_y_;
-    View1D<double> wz_, cp_z_, id_z_;
+    View2D<double> norm_x_, norm_y_;
+    View1D<double> cp_x_aloft_, id_x_aloft_, norm_x_aloft_;
+    View1D<double> cp_y_aloft_, id_y_aloft_, norm_y_aloft_;
+    View1D<double> wz_, cp_z_, id_z_, norm_z_;
 
     // Coarse ensemble perturbations in StorageReal (BF16 when ECHO_USE_BF16_STORAGE=1)
     View4D<StorageReal> xp_3d_;    // (n_ens * 4, nz, ny_c, nx_c)
@@ -1761,16 +2000,17 @@ public:
                 detail::make_dualres_policy_3d(nz, nyc, nxc),
                 KOKKOS_LAMBDA(int k, int j, int i) { dy_fld(k, j, i) = static_cast<Real>(loc_buf(k, j, i)); });
 
-            // Smooth additive synoptic field kept in loc_buf (FP64)
+            // NCH-A3b: Independent smooth additive fields (separate hash salts) for dT, dQv, dU, dV, dPsfc,
+            // leaving genuine front/jet cross-variable covariance solely to the shared phase warp (dx, dy).
+            // Pass 1: warp + independent dT additive field (salt 303)
             Kokkos::parallel_for(
-                "dualres.step_rng_add",
+                "dualres.step_rng_add_T",
                 detail::make_dualres_policy_3d(nz, nyc, nxc),
                 KOKKOS_LAMBDA(int k, int j, int i) {
                     loc_buf(k, j, i) = detail::hash_randn(seed, m, k, j, i, 303);
                 });
             op.apply_L_half_1m_inplace(loc_buf);
 
-            // Warp background & store centered perturbation (x_warped - x_bg) directly in StorageReal
             Kokkos::parallel_for(
                 "dualres.step_warp_3d",
                 detail::make_dualres_policy_3d(nz, nyc, nxc),
@@ -1787,18 +2027,74 @@ public:
                     const int j1 = Kokkos::min(nyc - 1, j0 + 1);
                     const double wx = xs - static_cast<double>(i0);
                     const double wy = ys - static_cast<double>(j0);
-                    const double a = loc_buf(k, j, i);
 
-                    const double dT = (detail::sample_bilin_4d(bf3, kVarT,  k, j0, j1, i0, i1, wy, wx) - bf3(kVarT,  k, j, i)) + sT * a;
-                    const double dQ = (detail::sample_bilin_4d(bf3, kVarQv, k, j0, j1, i0, i1, wy, wx) - bf3(kVarQv, k, j, i)) + (sQ * qv_z_scale(k)) * a;
-                    const double dU = (detail::sample_bilin_4d(bf3, kVarU,  k, j0, j1, i0, i1, wy, wx) - bf3(kVarU,  k, j, i)) + sU * dx_v;
-                    const double dV = (detail::sample_bilin_4d(bf3, kVarV,  k, j0, j1, i0, i1, wy, wx) - bf3(kVarV,  k, j, i)) + sU * dy_v;
+                    const double dT = (detail::sample_bilin_4d(bf3, kVarT,  k, j0, j1, i0, i1, wy, wx) - bf3(kVarT,  k, j, i)) + sT * loc_buf(k, j, i);
+                    const double dQ = (detail::sample_bilin_4d(bf3, kVarQv, k, j0, j1, i0, i1, wy, wx) - bf3(kVarQv, k, j, i));
+                    const double dU = (detail::sample_bilin_4d(bf3, kVarU,  k, j0, j1, i0, i1, wy, wx) - bf3(kVarU,  k, j, i));
+                    const double dV = (detail::sample_bilin_4d(bf3, kVarV,  k, j0, j1, i0, i1, wy, wx) - bf3(kVarV,  k, j, i));
 
                     p3d(b + kVarT,  k, j, i) = StorageReal(static_cast<float>(dT));
                     p3d(b + kVarQv, k, j, i) = StorageReal(static_cast<float>(dQ));
                     p3d(b + kVarU,  k, j, i) = StorageReal(static_cast<float>(dU));
                     p3d(b + kVarV,  k, j, i) = StorageReal(static_cast<float>(dV));
                 });
+
+            // Pass 2: independent dQv additive field (salt 404)
+            Kokkos::parallel_for(
+                "dualres.step_rng_add_Qv",
+                detail::make_dualres_policy_3d(nz, nyc, nxc),
+                KOKKOS_LAMBDA(int k, int j, int i) {
+                    loc_buf(k, j, i) = detail::hash_randn(seed, m, k, j, i, 404);
+                });
+            op.apply_L_half_1m_inplace(loc_buf);
+            Kokkos::parallel_for(
+                "dualres.step_add_Qv",
+                detail::make_dualres_policy_3d(nz, nyc, nxc),
+                KOKKOS_LAMBDA(int k, int j, int i) {
+                    const double cur = static_cast<double>(static_cast<float>(p3d(b + kVarQv, k, j, i)));
+                    p3d(b + kVarQv, k, j, i) = StorageReal(static_cast<float>(cur + (sQ * qv_z_scale(k)) * loc_buf(k, j, i)));
+                });
+
+            // Pass 3: independent dU additive field (salt 505)
+            Kokkos::parallel_for(
+                "dualres.step_rng_add_U",
+                detail::make_dualres_policy_3d(nz, nyc, nxc),
+                KOKKOS_LAMBDA(int k, int j, int i) {
+                    loc_buf(k, j, i) = detail::hash_randn(seed, m, k, j, i, 505);
+                });
+            op.apply_L_half_1m_inplace(loc_buf);
+            Kokkos::parallel_for(
+                "dualres.step_add_U",
+                detail::make_dualres_policy_3d(nz, nyc, nxc),
+                KOKKOS_LAMBDA(int k, int j, int i) {
+                    const double cur = static_cast<double>(static_cast<float>(p3d(b + kVarU, k, j, i)));
+                    p3d(b + kVarU, k, j, i) = StorageReal(static_cast<float>(cur + sU * loc_buf(k, j, i)));
+                });
+
+            // Pass 4: independent dV additive field (salt 606)
+            Kokkos::parallel_for(
+                "dualres.step_rng_add_V",
+                detail::make_dualres_policy_3d(nz, nyc, nxc),
+                KOKKOS_LAMBDA(int k, int j, int i) {
+                    loc_buf(k, j, i) = detail::hash_randn(seed, m, k, j, i, 606);
+                });
+            op.apply_L_half_1m_inplace(loc_buf);
+            Kokkos::parallel_for(
+                "dualres.step_add_V",
+                detail::make_dualres_policy_3d(nz, nyc, nxc),
+                KOKKOS_LAMBDA(int k, int j, int i) {
+                    const double cur = static_cast<double>(static_cast<float>(p3d(b + kVarV, k, j, i)));
+                    p3d(b + kVarV, k, j, i) = StorageReal(static_cast<float>(cur + sU * loc_buf(k, j, i)));
+                });
+
+            // Pass 5: independent 2D dPsfc additive field (salt 707, k=0 slice only)
+            Kokkos::parallel_for(
+                "dualres.step_rng_add_Psfc",
+                detail::make_dualres_policy_2d(nyc, nxc),
+                KOKKOS_LAMBDA(int j, int i) {
+                    loc_buf(0, j, i) = detail::hash_randn(seed, m, 0, j, i, 707);
+                });
+            op.apply_L_half_2d_slice0_inplace(loc_buf);
 
             Kokkos::parallel_for(
                 "dualres.step_warp_psfc",

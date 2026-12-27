@@ -189,6 +189,85 @@ struct State {
 
     bool has_smoke_dep() const { return smoke_wet_dep.size() > 0; }
 
+    // Layer-1 centralized P3 hydrometeor moment visitor (visits all allocated StorageReal P3 moments
+    // so advection, DA, morphing, and LETKF never silently drop optional 2-cat / 3-mom fields).
+    template <typename Fn>
+    void for_each_p3_moment(Fn&& fn) {
+        fn(qc, "qc");
+        fn(nc, "nc");
+        fn(qr, "qr");
+        fn(nr, "nr");
+        fn(qi, "qi");
+        fn(qir, "qir");
+        fn(bir, "bir");
+        fn(ni, "ni");
+        if (has_p3_2cat()) {
+            fn(qi2, "qi2");
+            fn(qir2, "qir2");
+            fn(bir2, "bir2");
+            fn(ni2, "ni2");
+        }
+        if (has_p3_3mom()) {
+            fn(zi1, "zi1");
+            if (has_p3_3mom_cat2()) {
+                fn(zi2, "zi2");
+            }
+        }
+    }
+
+    template <typename Fn>
+    void for_each_p3_moment(Fn&& fn) const {
+        fn(qc, "qc");
+        fn(nc, "nc");
+        fn(qr, "qr");
+        fn(nr, "nr");
+        fn(qi, "qi");
+        fn(qir, "qir");
+        fn(bir, "bir");
+        fn(ni, "ni");
+        if (has_p3_2cat()) {
+            fn(qi2, "qi2");
+            fn(qir2, "qir2");
+            fn(bir2, "bir2");
+            fn(ni2, "ni2");
+        }
+        if (has_p3_3mom()) {
+            fn(zi1, "zi1");
+            if (has_p3_3mom_cat2()) {
+                fn(zi2, "zi2");
+            }
+        }
+    }
+
+    // Layer-1 centralized prognostic StorageReal tracer visitor (all allocated P3 moments + optional q_smoke).
+    template <typename Fn>
+    void for_each_prog_tracer(Fn&& fn) {
+        for_each_p3_moment(fn);
+        if (has_smoke()) {
+            fn(q_smoke, "q_smoke");
+        }
+    }
+
+    template <typename Fn>
+    void for_each_prog_tracer(Fn&& fn) const {
+        for_each_p3_moment(fn);
+        if (has_smoke()) {
+            fn(q_smoke, "q_smoke");
+        }
+    }
+
+    // Zero all per-cycle precipitation & smoke deposition accumulators (e.g. on --restart-in handoff).
+    void zero_cycle_accumulators() {
+        if (precip_rain.size() > 0) Kokkos::deep_copy(precip_rain, Real(0.0));
+        if (precip_ice.size() > 0) Kokkos::deep_copy(precip_ice, Real(0.0));
+        if (sfc.step_precip_rain.size() > 0) Kokkos::deep_copy(sfc.step_precip_rain, Real(0.0));
+        if (sfc.step_precip_ice.size() > 0) Kokkos::deep_copy(sfc.step_precip_ice, Real(0.0));
+        if (has_smoke_dep()) {
+            Kokkos::deep_copy(smoke_wet_dep, SolverReal(0.0));
+            Kokkos::deep_copy(smoke_dry_dep, SolverReal(0.0));
+        }
+    }
+
     void zero() {
         sim_time_s = 0.0;
         Kokkos::deep_copy(u, Real(0.0));

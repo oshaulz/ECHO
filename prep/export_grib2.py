@@ -218,7 +218,7 @@ HRRR_UPP_SPECS: tuple[GRIB2VarSpec, ...] = (
     ),
     GRIB2VarSpec(
         ("swath_hail_mm_max", "hail_diam_mm_max", "hail_diam_max_swath", "hail_diam_mean", "hail_diam_mm"),
-        "HAIL", "surface", 0, 1, 198, 1, 0,
+        "HAIL", "surface", 0, 1, 31, 1, 0,
         scale_factor=0.001, pdt_num=8, stat_proc=2, units="m",
     ),
     GRIB2VarSpec(
@@ -453,7 +453,7 @@ def _build_grib2_section3_lcc(
         int(ny),                                    # Ny
         _encode_signed_u32(int(round(lat1_deg * 1e6))),
         int(round(lon1_pos * 1e6)) & 0xFFFFFFFF,
-        8,                                          # Resolution & component flags
+        48,                                         # Resolution & component flags (0x30: Di/DjGiven=1, Earth-relative u/v=0; P3-OUT1)
         _encode_signed_u32(int(round(lad_deg * 1e6))),
         int(round(lov_pos * 1e6)) & 0xFFFFFFFF,
         int(round(dx_m * 1e3)) & 0xFFFFFFFF,        # Dx [mm]
@@ -1659,10 +1659,12 @@ class _ForecastNetCDFStream:
 
         lad_default = center_lat if center_lat is not None else 38.5
         lov_default = center_lon if center_lon is not None else -97.5
-        lad_deg = float(ga.get("lad_deg", ga.get("ref_lat", ga.get("cen_lat", lad_default))))
         lov_deg = float(ga.get("lov_deg", ga.get("ref_lon", ga.get("stand_lon", ga.get("cen_lon", lov_default)))))
-        latin1_deg = float(ga.get("latin1_deg", ga.get("truelat1", lad_deg)))
+        latin1_deg = float(ga.get("latin1_deg", ga.get("truelat1", ga.get("ref_lat", ga.get("cen_lat", lad_default)))))
         latin2_deg = float(ga.get("latin2_deg", ga.get("truelat2", latin1_deg)))
+        # P3-OUT1: WMO GDT 3.30 requires m(LaD) == 1.0 where Dx/Dy are defined, so LaD = Latin1
+        # (unless explicitly provided via lad_deg), never ref_lat between secant parallels!
+        lad_deg = float(ga.get("lad_deg", latin1_deg))
         dx_m = float(ga.get("dx_m", ga.get("dx", est_dx_m if est_dx_m is not None else 2000.0)))
         dy_m = float(ga.get("dy_m", ga.get("dy", est_dy_m if est_dy_m is not None else dx_m)))
 
@@ -1957,10 +1959,24 @@ def export_netcdf_to_grib2(
         )
 
         hh = f"{cyc.hour:02d}"
+        # P17-OUT1: Map each integer lead_hr to the single t_idx minimizing
+        # |times_s[t_idx] - base_s - lead_hr * 3600| within <= 30 s tolerance so sub-hourly
+        # NetCDFs (900 s / 1800 s) never overwrite exact-hour GRIB2s with lagged frames.
+        best_by_lead: dict[int, tuple[float, int]] = {}
         for t_idx in cand_indices:
-            lead_hr = int(round((float(times_s[t_idx]) - base_s) / 3600.0))
+            rel_s = float(times_s[t_idx]) - base_s
+            lead_hr = int(round(rel_s / 3600.0))
+            err_s = abs(rel_s - float(lead_hr) * 3600.0)
+            if err_s > 30.0:
+                continue
             if wanted_leads is not None and lead_hr not in wanted_leads:
                 continue
+            prev = best_by_lead.get(lead_hr)
+            if prev is None or err_s < prev[0]:
+                best_by_lead[lead_hr] = (err_s, t_idx)
+
+        for lead_hr in sorted(best_by_lead):
+            t_idx = best_by_lead[lead_hr][1]
 
             # Small per-step cache ONLY for thermodynamic derivation inputs (t2m, q2m, psfc)
             # so all other 3200x2560 2D fields stream strictly 1 slice in RAM at a time!

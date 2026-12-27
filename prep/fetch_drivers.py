@@ -378,7 +378,12 @@ def coastline_preserving_lake_interp(
         ``[0.65 * max_water_dist_deg, max_water_dist_deg]`` to clipped ``local_tskin_k``
         (avoiding any discontinuous step-function seam across open lakes).
     """
-    valid = np.isfinite(src_sst_k) & (src_sst_k > 265.0) & (src_sst_k < 315.0)
+    # P12-PREP2: Preserve cold sea-ice pack (TMP <= 265 K) independently of the open-water
+    # SST threshold by clamping water SST under pack ice (ice > 0.1) to seawater freezing (271.35 K).
+    ice_clean = np.clip(np.nan_to_num(src_ice, nan=0.0), 0.0, 1.0)
+    has_pack_ice = np.isfinite(src_ice) & (ice_clean > 0.1)
+    sst_eff = np.where(has_pack_ice & ((~np.isfinite(src_sst_k)) | (src_sst_k < 271.35)), 271.35, src_sst_k)
+    valid = np.isfinite(sst_eff) & (sst_eff > 265.0) & (sst_eff < 315.0)
     if fallback_sst_arr is not None:
         sst_out = np.asarray(fallback_sst_arr, dtype=np.float32).copy()
     else:
@@ -389,20 +394,33 @@ def coastline_preserving_lake_interp(
     if not np.any(valid):
         return (sst_out, ice_out, patched_mask) if return_valid_mask else (sst_out, ice_out)
 
-    if cKDTree is None:
-        return (sst_out, ice_out, patched_mask) if return_valid_mask else (sst_out, ice_out)
-
     water_idx = dst_land_mask < 0.5
     if np.any(water_idx):
         lat_ref = float(np.median(dst_lat[water_idx]))
         cos_lat = max(0.15, float(np.cos(np.deg2rad(lat_ref))))
         src_pts = np.column_stack([src_lat[valid].ravel(), src_lon[valid].ravel() * cos_lat])
-        tree = cKDTree(src_pts)
         q_pts = np.column_stack([dst_lat[water_idx].ravel(), dst_lon[water_idx].ravel() * cos_lat])
         k_idw = min(4, len(src_pts))
-        dists, nn = _kdtree_query(tree, q_pts, k=k_idw)
-        sst_src = src_sst_k[valid].ravel()
-        ice_src = np.clip(np.nan_to_num(src_ice[valid].ravel(), nan=0.0), 0.0, 1.0)
+        if cKDTree is not None:
+            tree = cKDTree(src_pts)
+            dists, nn = _kdtree_query(tree, q_pts, k=k_idw)
+        elif len(src_pts) * len(q_pts) <= 2_000_000:
+            # Pure-NumPy exact k-NN fallback when scipy is unavailable
+            d2 = np.sum((q_pts[:, None, :] - src_pts[None, :, :]) ** 2, axis=-1)
+            if k_idw == 1:
+                nn = np.argmin(d2, axis=-1)
+                dists = np.sqrt(d2[np.arange(len(q_pts)), nn])
+            else:
+                nn = np.argpartition(d2, kth=k_idw - 1, axis=-1)[:, :k_idw]
+                row_idx = np.arange(len(q_pts))[:, None]
+                d_sub = np.sqrt(d2[row_idx, nn])
+                ord_k = np.argsort(d_sub, axis=-1)
+                nn = nn[row_idx, ord_k]
+                dists = d_sub[row_idx, ord_k]
+        else:
+            return (sst_out, ice_out, patched_mask) if return_valid_mask else (sst_out, ice_out)
+        sst_src = sst_eff[valid].ravel()
+        ice_src = ice_clean[valid].ravel()
         if k_idw == 1:
             sst_vals = sst_src[nn]
             ice_vals = ice_src[nn]
@@ -1349,6 +1367,7 @@ def regrid_surface_grib_to_echo(
     q_lon = dst_lon.astype(np.float64)
 
     def _regrid_2d(da: Any) -> np.ndarray | None:
+        """P12-PREP1: Valid-only masked bilinear/IDW regrid (never fills ocean NaNs with global land median)."""
         vals = np.asarray(da.values, dtype=np.float64)
         while vals.ndim > 2:
             vals = vals[0]
@@ -1359,21 +1378,80 @@ def regrid_surface_grib_to_echo(
         if slat.ndim == 1 and slon.ndim == 1:
             lat_ord, lon_ord, j0, j1, wy, i0, i1, wx = _get_rect_bilinear_plan(slat, slon, q_lat, q_lon)
             v2 = vals[lat_ord, :][:, lon_ord]
-            if not np.all(np.isfinite(v2)):
-                med = float(np.nanmedian(v2)) if np.any(np.isfinite(v2)) else 0.0
-                v2 = np.where(np.isfinite(v2), v2, med)
-            return (
-                (1.0 - wy) * ((1.0 - wx) * v2[j0, i0] + wx * v2[j0, i1])
-                + wy * ((1.0 - wx) * v2[j1, i0] + wx * v2[j1, i1])
+            if np.all(np.isfinite(v2)):
+                return (
+                    (1.0 - wy) * ((1.0 - wx) * v2[j0, i0] + wx * v2[j0, i1])
+                    + wy * ((1.0 - wx) * v2[j1, i0] + wx * v2[j1, i1])
+                )
+            # Normalized valid-only bilinear interpolation (zeroes NaN corner weights)
+            c00 = v2[j0, i0]
+            c01 = v2[j0, i1]
+            c10 = v2[j1, i0]
+            c11 = v2[j1, i1]
+            w00 = np.where(np.isfinite(c00), (1.0 - wy) * (1.0 - wx), 0.0)
+            w01 = np.where(np.isfinite(c01), (1.0 - wy) * wx, 0.0)
+            w10 = np.where(np.isfinite(c10), wy * (1.0 - wx), 0.0)
+            w11 = np.where(np.isfinite(c11), wy * wx, 0.0)
+            wsum = w00 + w01 + w10 + w11
+            num = (
+                w00 * np.where(np.isfinite(c00), c00, 0.0)
+                + w01 * np.where(np.isfinite(c01), c01, 0.0)
+                + w10 * np.where(np.isfinite(c10), c10, 0.0)
+                + w11 * np.where(np.isfinite(c11), c11, 0.0)
             )
+            out = np.where(wsum > 1.0e-12, num / np.maximum(wsum, 1.0e-12), np.nan)
+            missing = ~np.isfinite(out)
+            if np.any(missing):
+                fin = np.isfinite(v2)
+                if np.any(fin) and cKDTree is not None:
+                    slat_s = slat[lat_ord]
+                    slon_s = slon[lon_ord]
+                    s2_la, s2_lo = np.meshgrid(slat_s, slon_s, indexing="ij")
+                    lat_ref = float(np.median(q_lat))
+                    cos_l = max(0.15, float(np.cos(np.deg2rad(lat_ref))))
+                    tree = cKDTree(np.column_stack([s2_la[fin].ravel(), s2_lo[fin].ravel() * cos_l]))
+                    _, nn_f = _kdtree_query(
+                        tree,
+                        np.column_stack([q_lat[missing].ravel(), q_lon[missing].ravel() * cos_l]),
+                        k=1,
+                    )
+                    out[missing] = v2[fin].ravel()[nn_f]
+                else:
+                    med = float(np.nanmedian(v2)) if np.any(fin) else 0.0
+                    out[missing] = med
+            return out
         s2_lat, s2_lon = (np.meshgrid(slon, slat)[::-1]) if slat.ndim == 1 else (slat, slon)
         nn, w, _ = _get_kdtree_idw_plan(s2_lat, s2_lon, q_lat, q_lon)
         flat = vals.ravel()
-        if not np.all(np.isfinite(flat)):
-            med = float(np.nanmedian(flat)) if np.any(np.isfinite(flat)) else 0.0
-            flat = np.where(np.isfinite(flat), flat, med)
-        out = flat[nn] if w is None else np.sum(flat[nn] * w, axis=-1)
-        return out.reshape(ny, nx)
+        if np.all(np.isfinite(flat)):
+            out = flat[nn] if w is None else np.sum(flat[nn] * w, axis=-1)
+            return out.reshape(ny, nx)
+        if w is None:
+            out_1d = flat[nn].astype(np.float64, copy=True)
+        else:
+            nbr = flat[nn]
+            w_eff = np.where(np.isfinite(nbr), w, 0.0)
+            wsum = np.sum(w_eff, axis=-1)
+            num = np.sum(w_eff * np.where(np.isfinite(nbr), nbr, 0.0), axis=-1)
+            out_1d = np.where(wsum > 1.0e-12, num / np.maximum(wsum, 1.0e-12), np.nan)
+        out = out_1d.reshape(ny, nx)
+        missing = ~np.isfinite(out)
+        if np.any(missing):
+            fin = np.isfinite(flat)
+            if np.any(fin) and cKDTree is not None:
+                lat_ref = float(np.median(q_lat))
+                cos_l = max(0.15, float(np.cos(np.deg2rad(lat_ref))))
+                tree = cKDTree(np.column_stack([s2_lat.ravel()[fin], s2_lon.ravel()[fin] * cos_l]))
+                _, nn_f = _kdtree_query(
+                    tree,
+                    np.column_stack([q_lat[missing].ravel(), q_lon[missing].ravel() * cos_l]),
+                    k=1,
+                )
+                out[missing] = flat[fin][nn_f]
+            else:
+                med = float(np.nanmedian(flat)) if np.any(fin) else 0.0
+                out[missing] = med
+        return out
 
     out: dict[str, np.ndarray] = {}
     raw_land_da = None
@@ -1401,11 +1479,11 @@ def regrid_surface_grib_to_echo(
     raw_ice_da = None
     raw_u10_da = None
     raw_v10_da = None
+    raw_ws10_da = None
+    raw_wd10_da = None
     q_soil_ice_arr = None
     dpt2_arr = None
     rh2_arr = None
-    ws10_arr = None
-    wd10_arr = None
 
     for ds in ds_list:
         for vname, da in ds.data_vars.items():
@@ -1428,6 +1506,9 @@ def regrid_surface_grib_to_echo(
                         swe = np.clip(arr * 1000.0, 0.0, 2000.0)
                         out["snow_swe"] = np.where(water, 0.0, swe).astype(np.float32)
                     elif sname in ("sde", "snod") or units == "m":
+                        # P8-SFC1: Preserve native GDPS/GFS snow depth [m] in out["snow_depth"]!
+                        snod_m = np.where(water, 0.0, np.clip(arr, 0.0, 10.0)).astype(np.float32)
+                        out["snow_depth"] = snod_m
                         swe = np.clip(arr * 200.0, 0.0, 2000.0)
                         out.setdefault("snow_swe", np.where(water, 0.0, swe).astype(np.float32))
                     else:
@@ -1486,9 +1567,9 @@ def regrid_surface_grib_to_echo(
             elif sname in ("10v", "v10") or (sname == "v" and lvl_type == "heightaboveground" and abs(lvl_val - 10.0) < 0.5):
                 raw_v10_da = da
             elif sname in ("10si", "si10", "ws") and lvl_type == "heightaboveground":
-                ws10_arr = _regrid_2d(da)
+                raw_ws10_da = da
             elif sname in ("10wdir", "wdir10", "wdir") and lvl_type == "heightaboveground":
-                wd10_arr = _regrid_2d(da)
+                raw_wd10_da = da
             elif (sname in ("orog", "gh", "hgt", "z") or "geopotential" in gname or "orography" in gname) and lvl_type == "surface":
                 arr = _regrid_2d(da)
                 if arr is not None:
@@ -1524,12 +1605,17 @@ def regrid_surface_grib_to_echo(
         ev = np.minimum(0.5 * p_pa, rh * es)
         out["q2m"] = np.clip(0.62199 * ev / np.maximum(1000.0, p_pa - ev), 0.0, 0.035).astype(np.float32)
 
-    # 10m Earth-relative winds: prefer True-North WS+WD when available, else rotate 10u/10v if uvRelativeToGrid==1
-    if ws10_arr is not None and wd10_arr is not None:
-        rad = np.deg2rad(wd10_arr)
-        out["u10m"] = (-ws10_arr * np.sin(rad)).astype(np.float32)
-        out["v10m"] = (-ws10_arr * np.cos(rad)).astype(np.float32)
-    elif raw_u10_da is not None and raw_v10_da is not None:
+    # P8-PREP1: 10m Earth-relative winds — prefer Cartesian 10u/10v (rotated to Earth-relative if
+    # uvRelativeToGrid==1), or convert native (ws, wd) to Cartesian (u, v) BEFORE regridding so
+    # scalar interpolation never averages WDIR across the 360/0 North seam!
+    class _ArrProxy:
+        def __init__(self, a, ref_da):
+            self.values = a
+            self._ref = ref_da
+        def __getitem__(self, k):
+            return self._ref[k]
+
+    if raw_u10_da is not None and raw_v10_da is not None:
         u_vals = np.asarray(raw_u10_da.values, dtype=np.float64)
         v_vals = np.asarray(raw_v10_da.values, dtype=np.float64)
         while u_vals.ndim > 2:
@@ -1541,18 +1627,27 @@ def regrid_surface_grib_to_echo(
         uv_grid_rel = int(raw_u10_da.attrs.get("GRIB_uvRelativeToGrid", 0)) == 1
         if uv_grid_rel and slat_w.ndim == 2 and u_vals.shape == v_vals.shape == slat_w.shape:
             u_vals, v_vals = rotate_grid_winds_to_earth(u_vals, v_vals, slat_w, slon_w)
-        # Regrid rotated (or Earth-relative) 2D arrays using the exact same interpolator
-        class _ArrProxy:
-            def __init__(self, a, ref_da):
-                self.values = a
-                self._ref = ref_da
-            def __getitem__(self, k):
-                return self._ref[k]
         u_rg = _regrid_2d(_ArrProxy(u_vals, raw_u10_da))
         v_rg = _regrid_2d(_ArrProxy(v_vals, raw_v10_da))
         if u_rg is not None and v_rg is not None:
             out["u10m"] = u_rg.astype(np.float32)
             out["v10m"] = v_rg.astype(np.float32)
+    elif raw_ws10_da is not None and raw_wd10_da is not None:
+        ws_vals = np.asarray(raw_ws10_da.values, dtype=np.float64)
+        wd_vals = np.asarray(raw_wd10_da.values, dtype=np.float64)
+        while ws_vals.ndim > 2:
+            ws_vals = ws_vals[0]
+        while wd_vals.ndim > 2:
+            wd_vals = wd_vals[0]
+        if ws_vals.shape == wd_vals.shape:
+            rad_nat = np.deg2rad(wd_vals)
+            u_nat = -ws_vals * np.sin(rad_nat)
+            v_nat = -ws_vals * np.cos(rad_nat)
+            u_rg = _regrid_2d(_ArrProxy(u_nat, raw_ws10_da))
+            v_rg = _regrid_2d(_ArrProxy(v_nat, raw_ws10_da))
+            if u_rg is not None and v_rg is not None:
+                out["u10m"] = u_rg.astype(np.float32)
+                out["v10m"] = v_rg.astype(np.float32)
 
     # Coastline-preserving water-only interpolation for SST & sea/lake ice cover.
     # For drivers without a separate WTMP field (e.g. GFS 0.25-deg), derive ocean/lake SST cleanly
@@ -1599,10 +1694,11 @@ def regrid_surface_grib_to_echo(
             ice_raw = np.zeros(s2_lat.shape, dtype=np.float64)
 
         if has_sst:
-            # Fill NaN SST on sea-ice covered water pixels with seawater freezing point (271.35 K)
-            # so coastline_preserving_lake_interp never pulls warm southern SST into frozen Hudson Bay!
+            # P12-PREP2: Clamp water SST under sea-ice (ice_raw > 0.1) to seawater freezing (271.35 K)
+            # whenever NaN or sub-freezing pack-ice skin temp (< 271.35 K) so coastline_preserving_lake_interp
+            # never drops pack-ice pixels or pulls warm southern SST into frozen Arctic/Hudson Bay!
             if raw_ice_da is not None and ice_raw.shape == s2_lat.shape:
-                sst_raw = np.where((~np.isfinite(sst_raw)) & (ice_raw > 0.1), 271.35, sst_raw)
+                sst_raw = np.where((ice_raw > 0.1) & ((~np.isfinite(sst_raw)) | (sst_raw < 271.35)), 271.35, sst_raw)
             # Crop global GDPS/GFS grid to destination bbox + 2 deg margin before KDTree
             in_box = (
                 (s2_lat >= float(np.min(q_lat)) - 2.0) & (s2_lat <= float(np.max(q_lat)) + 2.0) &
@@ -2413,10 +2509,13 @@ def regrid_grib_to_echo(
             u_ms = _sample("u", 0.0)
             v_ms = _sample("v", 0.0)
     elif _find_var_ds("ws") is not None and _find_var_ds("wdir") is not None:
-        ws = _sample("ws", 0.0).astype(np.float64)
-        wd_rad = np.deg2rad(_sample("wdir", 0.0).astype(np.float64))
-        u_ms = (-ws * np.sin(wd_rad)).astype(np.float32)
-        v_ms = (-ws * np.cos(wd_rad)).astype(np.float32)
+        # P8-PREP1: Convert native (ws, wdir) to Cartesian (u, v) BEFORE spatial regridding!
+        ws_raw = _extract_3d("ws", 0.0)
+        wd_raw = _extract_3d("wdir", 0.0)
+        assert ws_raw is not None and wd_raw is not None
+        wd_rad = np.deg2rad(wd_raw.astype(np.float64))
+        u_ms = _sample_raw((-ws_raw * np.sin(wd_rad)).astype(np.float32))
+        v_ms = _sample_raw((-ws_raw * np.cos(wd_rad)).astype(np.float32))
     else:
         u_ms = _sample("u", 0.0)
         v_ms = _sample("v", 0.0)
@@ -2526,6 +2625,10 @@ def regrid_grib_to_echo(
         z_target, th_out, qv_out, np.asarray(zeta_s, dtype=np.float64), p_sfc_ref, ref_prof=ref_prof
     )
     pi_p_out = (pi_tot - pi_bar).astype(np.float32)
+    # P2-DA4: Exact reference-profile perturbation theta_p = theta - theta_bar(z_s) so coarse
+    # synoptic LBC interpolation never injects (dtheta/dz)*(z_syn - z_2km) terrain spikes!
+    th_bar_3d = np.interp(z_target, np.asarray(zeta_s, dtype=np.float64), used_prof[0])
+    theta_p_out = (th_out.astype(np.float64) - th_bar_3d).astype(np.float32)
 
     for d in ds_list:
         try:
@@ -2536,6 +2639,7 @@ def regrid_grib_to_echo(
         "u": u_out,
         "v": v_out,
         "theta": th_out,
+        "theta_p": theta_p_out,
         "qv": qv_out,
         "pi_p": pi_p_out,
         "p_sfc": p_sfc,
@@ -2640,13 +2744,13 @@ def build_synthetic_great_lakes_case(
 
 def extract_compact_lbc_slice(
     fields_3d: dict[str, np.ndarray],
-    n_rim: int = 4,
+    n_rim: int = 24,
     stride_syn: int = 8,
 ) -> dict[str, np.ndarray]:
     """Pack a full 3D (nz, ny_e, nx_e) driver slice into compact ECHO_COMPACT_LBC_V1 form:
-      - 4 lateral rim strips of width n_rim elements (W/E/S/N) for 4-wall Davies sponge
-      - Coarse synoptic interior grid subsampled by stride_syn (~96 km on 12 km NA lattice)
-        for native p = 0 modal spectral nudging (lambda > 2000 km).
+      - 4 lateral rim strips of width n_rim elements (W/E/S/N, default 24 == davies_width)
+      - Coarse synoptic interior grid subsampled by stride_syn for modal spectral nudging
+      - Includes perturbation `theta_p = theta - theta_bar(z_s)` when present (P2-DA4).
     """
     u = fields_3d["u"].astype(np.float32)
     nz, nye, nxe = u.shape
@@ -2659,7 +2763,11 @@ def extract_compact_lbc_slice(
     iy = np.rint(ys_idx).astype(int)
 
     out: dict[str, np.ndarray] = {}
-    var_names = ("u", "v", "theta", "qv", "pi_p") if "pi_p" in fields_3d else ("u", "v", "theta", "qv")
+    var_names = ["u", "v", "theta", "qv"]
+    if "theta_p" in fields_3d:
+        var_names.append("theta_p")
+    if "pi_p" in fields_3d:
+        var_names.append("pi_p")
     for name in var_names:
         arr = fields_3d[name].astype(np.float32)
         out[f"{name}_syn"] = arr[:, iy[:, None], ix[None, :]]
@@ -2675,7 +2783,7 @@ def extract_compact_lbc_slice(
 
 
 def estimate_compact_lbc_gb(
-    nx_e: int, ny_e: int, nz: int, n_rim: int = 4, stride_syn: int = 8, n_times: int = 41
+    nx_e: int, ny_e: int, nz: int, n_rim: int = 24, stride_syn: int = 8, n_times: int = 41
 ) -> float:
     """Return uncompressed FP32 GB size of a compact Rim + Coarse-Synoptic echo_lbc.nc."""
     nx_syn = max(2, (nx_e - 1) // max(1, stride_syn) + 1) if nx_e > 1 else 1

@@ -110,7 +110,8 @@ def fetch_mrms_field(dt_utc: datetime, product: str, cache_dir: Path) -> tuple[n
         lo2 -= 360.0
     lats = np.linspace(la1, la2, nj, dtype=np.float32)
     lons = np.linspace(lo1, lo2, ni, dtype=np.float32)
-    vals = np.where((vals < -90.0) | ~np.isfinite(vals), np.nan, vals)
+    # P9-VER1: Keep MRMS -99.0 dBZ radar-confirmed clear air valid; mask only < -900 (no coverage).
+    vals = np.where((vals < -900.0) | ~np.isfinite(vals), np.nan, vals)
     return lats, lons, vals
 
 
@@ -178,6 +179,7 @@ def read_hrrr_vars(init_utc: datetime, lead_h: int, cache_dir: Path) -> dict[str
     if dst is None:
         return None
     out: dict[str, np.ndarray] = {}
+    uv_grid_rel = False
     with open(dst, "rb") as f:
         while True:
             gid = eccodes.codes_grib_new_from_file(f)
@@ -202,8 +204,18 @@ def read_hrrr_vars(init_utc: datetime, lead_h: int, cache_dir: Path) -> dict[str
                     out["q2m"] = eccodes.codes_get_values(gid).reshape(nj, ni).astype(np.float32) * 1000.0
                 elif sn == "10u" and tol == "heightAboveGround" and lvl == 10:
                     out["u10m"] = eccodes.codes_get_values(gid).reshape(nj, ni).astype(np.float32)
+                    try:
+                        if int(eccodes.codes_get(gid, "uvRelativeToGrid")) == 1:
+                            uv_grid_rel = True
+                    except Exception:
+                        pass
                 elif sn == "10v" and tol == "heightAboveGround" and lvl == 10:
                     out["v10m"] = eccodes.codes_get_values(gid).reshape(nj, ni).astype(np.float32)
+                    try:
+                        if int(eccodes.codes_get(gid, "uvRelativeToGrid")) == 1:
+                            uv_grid_rel = True
+                    except Exception:
+                        pass
                 elif sn == "tp" and step_type == "accum":
                     sr = str(eccodes.codes_get(gid, "stepRange"))
                     if sr.startswith("0-") or "tp" not in out:
@@ -216,6 +228,21 @@ def read_hrrr_vars(init_utc: datetime, lead_h: int, cache_dir: Path) -> dict[str
                 pass
             finally:
                 eccodes.codes_release(gid)
+    # P3-VER1: Rotate HRRR LCC grid-relative 10u/10v to Earth-relative (u_E, v_N) before scoring
+    # against Earth-relative MADIS/SWOB obs!
+    if uv_grid_rel and "u10m" in out and "v10m" in out and "lat" in out and "lon" in out:
+        prep_dir = str(Path(__file__).resolve().parent.parent / "prep")
+        if prep_dir not in sys.path:
+            sys.path.insert(0, prep_dir)
+        from fetch_drivers import rotate_grid_winds_to_earth
+        u_e, v_n = rotate_grid_winds_to_earth(
+            out["u10m"].astype(np.float64),
+            out["v10m"].astype(np.float64),
+            out["lat"].astype(np.float64),
+            out["lon"].astype(np.float64),
+        )
+        out["u10m"] = u_e.astype(np.float32)
+        out["v10m"] = v_n.astype(np.float32)
     return out if "lat" in out else None
 
 
@@ -723,7 +750,19 @@ def main() -> int:
     else:
         times_s = np.arange(f["t2m_mean"].shape[0], dtype=np.float64) * 3600.0
     times_s = times_s - times_s[0]
-    lead_to_idx = {int(round(float(t) / 3600.0)): i for i, t in enumerate(times_s)}
+    # P17-VER1: Select exact-hour indices minimizing |times_s[i] - h*3600| within <= 30 s tolerance
+    # so default 900s/1800s sub-hourly NetCDFs never overwrite exact-hour leads with lagged frames!
+    _best_lead: dict[int, tuple[float, int]] = {}
+    for i, t in enumerate(times_s):
+        rel_s = float(t)
+        h = int(round(rel_s / 3600.0))
+        err_s = abs(rel_s - float(h) * 3600.0)
+        if err_s > 30.0:
+            continue
+        prev = _best_lead.get(h)
+        if prev is None or err_s < prev[0]:
+            _best_lead[h] = (err_s, i)
+    lead_to_idx = {h: idx_i for h, (_, idx_i) in _best_lead.items()}
     print(f"[v53-score] Forecast time leads (h): {sorted(lead_to_idx.keys())}", flush=True)
     leads = [l for l in leads if l in lead_to_idx]
     ny, nx = lat.shape
@@ -893,7 +932,7 @@ def main() -> int:
             valid_q &= np.isfinite(mrms_qpe_1h[h])
             obs_acc += np.nan_to_num(mrms_qpe_1h[h], nan=0.0)
         e_acc = f[qpf_var][lead_to_idx[w1], y0b:y1b, x0b:x1b].astype(np.float32) - (
-            f[qpf_var][lead_to_idx[w0], y0b:y1b, x0b:x1b].astype(np.float32) if w0 > 0 else 0.0
+            f[qpf_var][lead_to_idx[w0], y0b:y1b, x0b:x1b].astype(np.float32) if w0 in lead_to_idx else 0.0
         )
         e1, ef1, ee1 = fss_and_fbi(e_acc, obs_acc, 1.0, 5, valid_q)
         e5, ef5, ee5 = fss_and_fbi(e_acc, obs_acc, 5.0, 5, valid_q)
@@ -935,15 +974,34 @@ def main() -> int:
     bbox_conus = (float(lat_b.min()), float(lon_b.min()), float(lat_b.max()), float(lon_b.max()))
     for l in leads:
         vutc = init_utc + timedelta(hours=l)
-        rows = []
+        swob_rows = []
+        madis_rows = []
         try:
-            rows.extend(fetch_madis_obs(bbox_conus, vutc, datasets=("metar", "maritime"), window_min=20, cache_dir=cache_dir / "madis"))
+            swob_rows = fetch_eccc_swob(bbox_conus, cycle_utc=vutc, window_min=20)
         except Exception:
             pass
         try:
-            rows.extend(fetch_eccc_swob(bbox_conus, cycle_utc=vutc, window_min=20))
+            madis_rows = fetch_madis_obs(bbox_conus, vutc, datasets=("metar", "maritime"), window_min=20, cache_dir=cache_dir / "madis")
         except Exception:
             pass
+        # P14-PREP1: Deduplicate MADIS vs SWOB co-located Canadian stations (0.02 deg bin) + (station_id, type)
+        swob_bins = {
+            (int(round(float(r["lat"]) / 0.02)), int(round(float(r["lon"]) / 0.02)), str(r["type"]))
+            for r in swob_rows
+        }
+        rows = list(swob_rows)
+        for r in madis_rows:
+            bin_k = (int(round(float(r["lat"]) / 0.02)), int(round(float(r["lon"]) / 0.02)), str(r["type"]))
+            if bin_k not in swob_bins:
+                rows.append(r)
+        if rows:
+            best_sfc: dict[tuple[str, str], dict] = {}
+            for r in rows:
+                sk = (str(r.get("station_id", "")), str(r.get("type", "")))
+                prev = best_sfc.get(sk)
+                if prev is None or abs(float(r.get("time_s", 0.0))) < abs(float(prev.get("time_s", 0.0))):
+                    best_sfc[sk] = r
+            rows = list(best_sfc.values())
         if not rows:
             continue
         k = f"f{l:03d}"

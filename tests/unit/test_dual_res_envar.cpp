@@ -1775,9 +1775,9 @@ void test_v534_da_and_io_fixes() {
                    std::abs(vcfg_def.sfc_wind_r_inflate_max - 1.30) < 1.0e-9 &&
                    std::abs(vcfg_def.sfc_wind_fgat_r_inflate - 1.10) < 1.0e-9 &&
                    std::abs(vcfg_def.fgat_sfc_b_scale - 0.85) < 1.0e-9 &&
-                   std::abs(vcfg_def.fgat_cg_rel_tol - 0.075) < 1.0e-9,
-                   "v5.3.7 A1-A3: Balanced3DVarConfig defaults match locked v5.3.7 surface/FGAT specification",
-                   "taper_syn_pbl=true, L_sfc=75km, wind_r=1.30/1.10, fgat_bsfc=0.85, fgat_tol=0.075");
+                   std::abs(vcfg_def.fgat_cg_rel_tol - 0.12) < 1.0e-9,
+                   "v5.3.8 WIND-DA4: Balanced3DVarConfig defaults match locked v5.3.8 surface/FGAT specification",
+                   "taper_syn_pbl=true, L_sfc=75km, wind_r=1.30/1.10, fgat_bsfc=0.85, fgat_tol=0.12");
 
         echo::da::Observation ob_aloft{};
         ob_aloft.x_m = ob_warm.x_m;

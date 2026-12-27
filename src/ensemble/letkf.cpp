@@ -4,6 +4,8 @@
 #include "io/abi_radiance_op.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <unordered_map>
 
 namespace echo::da {
 
@@ -653,6 +655,12 @@ ECHO_INLINE bool is_cloud_only_obs(ObsType obt) {
     return obt == ObsType::Ceil || obt == ObsType::ClrSky;
 }
 
+// P10-DA1: Filter unsupported satellite obs types (GPSRO/MW_TB) from LETKF so they never
+// fall through to H=0 and corrupt Desroziers inflation / chi^2 / RTPS.
+ECHO_INLINE bool is_letkf_unsupported_obs(ObsType obt) {
+    return is_cloud_only_obs(obt) || is_gpsro_obs(obt) || is_mw_obs(obt);
+}
+
 ECHO_INLINE bool is_radar_obs(ObsType obt) {
     return obt == ObsType::RadarDBZ || obt == ObsType::W3D ||
            obt == ObsType::RadarU3D || obt == ObsType::RadarV3D;
@@ -900,22 +908,97 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     }
 
     const bool use_4d = (precomputed_yb != nullptr && precomputed_rec != nullptr);
+    std::vector<Observation> obs_storage;
+    const std::vector<Observation>* obs_src = &obs_host;
     std::vector<int> active_orig_idx;
     active_orig_idx.reserve(obs_host.size());
     int n_eligible = 0;
     if (use_4d) {
         auto h_rec = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, *precomputed_rec);
         for (int m = 0; m < n_total_in; ++m) {
-            if (is_cloud_only_obs(static_cast<ObsType>(obs_host[m].type))) continue;
+            if (is_letkf_unsupported_obs(static_cast<ObsType>(obs_host[m].type))) continue;
             ++n_eligible;
             if (h_rec(m) != 0) active_orig_idx.push_back(m);
         }
     } else {
+        // P14-PREP1 (DA-R1): Deduplicate / superob co-located identical-type obs (within 500 m
+        // horiz & 20 m vert) so duplicate METAR/HFMETAR/SWOB records never collapse LETKF spread.
+        struct SuperobAccum {
+            Observation ob{};
+            double sum_val = 0.0;
+            double sum_x = 0.0;
+            double sum_y = 0.0;
+            double sum_z = 0.0;
+            int count = 0;
+        };
+        std::unordered_map<int64_t, size_t> cell_map;
+        cell_map.reserve(obs_host.size());
+        std::vector<SuperobAccum> accs;
+        accs.reserve(obs_host.size());
         for (int m = 0; m < n_total_in; ++m) {
-            if (is_cloud_only_obs(static_cast<ObsType>(obs_host[m].type))) continue;
-            ++n_eligible;
-            active_orig_idx.push_back(m);
+            const Observation& ob = obs_host[m];
+            const ObsType obt = static_cast<ObsType>(ob.type);
+            if (is_letkf_unsupported_obs(obt)) continue;
+            const bool is_sfc_like =
+                (obt == ObsType::T2m || obt == ObsType::Q2m ||
+                 obt == ObsType::U10m || obt == ObsType::V10m || obt == ObsType::Psfc);
+            if (is_sfc_like) {
+                const int64_t ix = static_cast<int64_t>(std::llround(static_cast<double>(ob.x_m) / 500.0));
+                const int64_t iy = static_cast<int64_t>(std::llround(static_cast<double>(ob.y_m) / 500.0));
+                const int64_t iz = static_cast<int64_t>(std::llround(static_cast<double>(ob.z_m) / 20.0));
+                const int64_t lm_b = (ob.land_mask > Real(0.5)) ? 1 : 0;
+                const int64_t key =
+                    (static_cast<int64_t>(ob.type) & 0x3FLL) |
+                    (lm_b << 6) |
+                    ((ix & 0x3FFFFLL) << 7) |
+                    ((iy & 0x3FFFFLL) << 25) |
+                    ((iz & 0xFFFFLL) << 43);
+                auto it = cell_map.find(key);
+                if (it == cell_map.end()) {
+                    cell_map.emplace(key, accs.size());
+                    SuperobAccum a;
+                    a.ob = ob;
+                    a.sum_val = static_cast<double>(ob.value);
+                    a.sum_x   = static_cast<double>(ob.x_m);
+                    a.sum_y   = static_cast<double>(ob.y_m);
+                    a.sum_z   = static_cast<double>(ob.z_m);
+                    a.count   = 1;
+                    accs.push_back(a);
+                } else {
+                    SuperobAccum& a = accs[it->second];
+                    a.sum_val += static_cast<double>(ob.value);
+                    a.sum_x   += static_cast<double>(ob.x_m);
+                    a.sum_y   += static_cast<double>(ob.y_m);
+                    a.sum_z   += static_cast<double>(ob.z_m);
+                    a.ob.error_std = Kokkos::max(a.ob.error_std, ob.error_std);
+                    a.count += 1;
+                }
+            } else {
+                SuperobAccum a;
+                a.ob = ob;
+                a.sum_val = static_cast<double>(ob.value);
+                a.sum_x   = static_cast<double>(ob.x_m);
+                a.sum_y   = static_cast<double>(ob.y_m);
+                a.sum_z   = static_cast<double>(ob.z_m);
+                a.count   = 1;
+                accs.push_back(a);
+            }
         }
+        obs_storage.reserve(accs.size());
+        for (size_t i = 0; i < accs.size(); ++i) {
+            Observation ob = accs[i].ob;
+            if (accs[i].count > 1) {
+                const double inv_c = 1.0 / static_cast<double>(accs[i].count);
+                ob.value = static_cast<Real>(accs[i].sum_val * inv_c);
+                ob.x_m   = static_cast<Real>(accs[i].sum_x * inv_c);
+                ob.y_m   = static_cast<Real>(accs[i].sum_y * inv_c);
+                ob.z_m   = static_cast<Real>(accs[i].sum_z * inv_c);
+            }
+            active_orig_idx.push_back(static_cast<int>(obs_storage.size()));
+            obs_storage.push_back(ob);
+        }
+        obs_src = &obs_storage;
+        n_eligible = static_cast<int>(obs_storage.size());
     }
     stats.total_obs = n_eligible;
 
@@ -934,7 +1017,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     if (cfg.adaptive_obs_loc) {
         max_rh_active = 1.0;
         for (int k_obs = 0; k_obs < n_obs; ++k_obs) {
-            const auto obt = static_cast<ObsType>(obs_host[active_orig_idx[k_obs]].type);
+            const auto obt = static_cast<ObsType>((*obs_src)[active_orig_idx[k_obs]].type);
             if (is_radar_obs(obt)) {
                 has_any_radar = true;
                 max_rh_active = std::max(max_rh_active, cfg.radar_horiz_loc_m);
@@ -947,7 +1030,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
         }
     } else {
         for (int k_obs = 0; k_obs < n_obs; ++k_obs) {
-            if (is_radar_obs(static_cast<ObsType>(obs_host[active_orig_idx[k_obs]].type))) {
+            if (is_radar_obs(static_cast<ObsType>((*obs_src)[active_orig_idx[k_obs]].type))) {
                 has_any_radar = true;
                 break;
             }
@@ -965,7 +1048,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     std::vector<int> tile_counts(n_tiles, 0);
     std::vector<int> obs_tile(n_obs, 0);
     for (int k_obs = 0; k_obs < n_obs; ++k_obs) {
-        const Observation& ob = obs_host[active_orig_idx[k_obs]];
+        const Observation& ob = (*obs_src)[active_orig_idx[k_obs]];
         int tx = std::max(0, std::min(n_tx - 1, static_cast<int>(std::floor(static_cast<double>(ob.x_m) * inv_tile))));
         int ty = (ny > 1) ? std::max(0, std::min(n_ty - 1, static_cast<int>(std::floor(static_cast<double>(ob.y_m) * inv_tile)))) : 0;
         int tid = ty * n_tx + tx;
@@ -991,8 +1074,8 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     for (int k_obs = 0; k_obs < n_obs; ++k_obs) {
         int dst = write_pos[obs_tile[k_obs]]++;
         int orig_m = active_orig_idx[k_obs];
-        h_obs(dst) = obs_host[orig_m];
-        obs_ordered[dst] = obs_host[orig_m];
+        h_obs(dst) = (*obs_src)[orig_m];
+        obs_ordered[dst] = (*obs_src)[orig_m];
         perm_orig[dst] = orig_m;
     }
     Kokkos::deep_copy(obs_dev, h_obs);
@@ -1018,6 +1101,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     auto pip = state.pi_p;
     auto qv = state.qv;
     auto qc = state.qc;
+    auto nc = state.nc;
     auto qr = state.qr;
     auto nr = state.nr;
     auto qi = state.qi;
@@ -1025,10 +1109,14 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
     auto bir = state.bir;
     auto ni = state.ni;
     const bool has_2cat = state.has_p3_2cat();
+    const bool has_3mom = state.has_p3_3mom();
+    const bool has_3mom_cat2 = state.has_p3_3mom_cat2();
     auto qi2 = state.qi2;
     auto qir2 = state.qir2;
     auto bir2 = state.bir2;
     auto ni2 = state.ni2;
+    auto zi1 = state.zi1;
+    auto zi2 = state.zi2;
     auto t2m = state.sfc.t2m;
     auto q2m = state.sfc.q2m;
     auto u10m = state.sfc.u10m;
@@ -1559,11 +1647,79 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                     letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, w, k, j, i, false);
                 }
                 if (upd_hydro) {
-                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qr, k, j, i, true);
-                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qi, k, j, i, true);
-                    if (has_2cat) {
-                        letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qi2, k, j, i, true);
+                    // P11-DA1: Transform all companion P3 moments with identical (w_bar, Wa) weights
+                    // and enforce post-update P3 invariants so DSDs/rime/3M shape stay consistent.
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qc,  k, j, i, true);
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, nc,  k, j, i, true);
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qr,  k, j, i, true);
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, nr,  k, j, i, true);
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qi,  k, j, i, true);
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qir, k, j, i, true);
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, bir, k, j, i, true);
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, ni,  k, j, i, true);
+                    if (has_3mom) {
+                        letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, zi1, k, j, i, true);
                     }
+                    if (has_2cat) {
+                        letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qi2,  k, j, i, true);
+                        letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qir2, k, j, i, true);
+                        letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, bir2, k, j, i, true);
+                        letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, ni2,  k, j, i, true);
+                        if (has_3mom_cat2) {
+                            letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, zi2, k, j, i, true);
+                        }
+                    }
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ne), [&](int e) {
+                        if (static_cast<Real>(qc(e, k, j, i)) <= Real(1.0e-10)) {
+                            qc(e, k, j, i) = StorageReal(0.0f);
+                            nc(e, k, j, i) = StorageReal(0.0f);
+                        } else if (static_cast<Real>(nc(e, k, j, i)) < Real(1.0)) {
+                            nc(e, k, j, i) = StorageReal(1.0f);
+                        }
+                        if (static_cast<Real>(qr(e, k, j, i)) <= Real(1.0e-10)) {
+                            qr(e, k, j, i) = StorageReal(0.0f);
+                            nr(e, k, j, i) = StorageReal(0.0f);
+                        } else if (static_cast<Real>(nr(e, k, j, i)) < Real(1.0)) {
+                            nr(e, k, j, i) = StorageReal(1.0f);
+                        }
+                        const Real qi1_v = static_cast<Real>(qi(e, k, j, i));
+                        if (qi1_v <= Real(1.0e-10)) {
+                            qi(e, k, j, i) = StorageReal(0.0f); qir(e, k, j, i) = StorageReal(0.0f);
+                            bir(e, k, j, i) = StorageReal(0.0f); ni(e, k, j, i) = StorageReal(0.0f);
+                            if (has_3mom) zi1(e, k, j, i) = StorageReal(0.0f);
+                        } else {
+                            const Real qir1_v = Kokkos::min(qi1_v, Kokkos::max(Real(0.0), static_cast<Real>(qir(e, k, j, i))));
+                            qir(e, k, j, i) = StorageReal(qir1_v);
+                            if (qir1_v <= Real(1.0e-10)) {
+                                qir(e, k, j, i) = StorageReal(0.0f);
+                                bir(e, k, j, i) = StorageReal(0.0f);
+                            } else {
+                                const Real b1 = Kokkos::max(qir1_v / Real(900.0), Kokkos::min(qir1_v / Real(50.0), static_cast<Real>(bir(e, k, j, i))));
+                                bir(e, k, j, i) = StorageReal(b1);
+                            }
+                            if (static_cast<Real>(ni(e, k, j, i)) < Real(1.0)) ni(e, k, j, i) = StorageReal(1.0f);
+                        }
+                        if (has_2cat) {
+                            const Real qi2_v = static_cast<Real>(qi2(e, k, j, i));
+                            if (qi2_v <= Real(1.0e-10)) {
+                                qi2(e, k, j, i) = StorageReal(0.0f); qir2(e, k, j, i) = StorageReal(0.0f);
+                                bir2(e, k, j, i) = StorageReal(0.0f); ni2(e, k, j, i) = StorageReal(0.0f);
+                                if (has_3mom_cat2) zi2(e, k, j, i) = StorageReal(0.0f);
+                            } else {
+                                const Real qir2_v = Kokkos::min(qi2_v, Kokkos::max(Real(0.0), static_cast<Real>(qir2(e, k, j, i))));
+                                qir2(e, k, j, i) = StorageReal(qir2_v);
+                                if (qir2_v <= Real(1.0e-10)) {
+                                    qir2(e, k, j, i) = StorageReal(0.0f);
+                                    bir2(e, k, j, i) = StorageReal(0.0f);
+                                } else {
+                                    const Real b2 = Kokkos::max(qir2_v / Real(900.0), Kokkos::min(qir2_v / Real(50.0), static_cast<Real>(bir2(e, k, j, i))));
+                                    bir2(e, k, j, i) = StorageReal(b2);
+                                }
+                                if (static_cast<Real>(ni2(e, k, j, i)) < Real(1.0)) ni2(e, k, j, i) = StorageReal(1.0f);
+                            }
+                        }
+                    });
+                    team.team_barrier();
                 }
 
                 if (k == 0) {
@@ -1734,11 +1890,79 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                 letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, w, k, j, i, false);
             }
             if (upd_hydro) {
-                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qr, k, j, i, true);
-                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qi, k, j, i, true);
-                if (has_2cat) {
-                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qi2, k, j, i, true);
+                // P11-DA1: Transform all companion P3 moments with identical (w_bar, Wa) weights
+                // and enforce post-update P3 invariants so DSDs/rime/3M shape stay consistent.
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qc,  k, j, i, true);
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, nc,  k, j, i, true);
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qr,  k, j, i, true);
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, nr,  k, j, i, true);
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qi,  k, j, i, true);
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qir, k, j, i, true);
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, bir, k, j, i, true);
+                letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, ni,  k, j, i, true);
+                if (has_3mom) {
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, zi1, k, j, i, true);
                 }
+                if (has_2cat) {
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qi2,  k, j, i, true);
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qir2, k, j, i, true);
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, bir2, k, j, i, true);
+                    letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, ni2,  k, j, i, true);
+                    if (has_3mom_cat2) {
+                        letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, zi2, k, j, i, true);
+                    }
+                }
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ne), [&](int e) {
+                    if (static_cast<Real>(qc(e, k, j, i)) <= Real(1.0e-10)) {
+                        qc(e, k, j, i) = StorageReal(0.0f);
+                        nc(e, k, j, i) = StorageReal(0.0f);
+                    } else if (static_cast<Real>(nc(e, k, j, i)) < Real(1.0)) {
+                        nc(e, k, j, i) = StorageReal(1.0f);
+                    }
+                    if (static_cast<Real>(qr(e, k, j, i)) <= Real(1.0e-10)) {
+                        qr(e, k, j, i) = StorageReal(0.0f);
+                        nr(e, k, j, i) = StorageReal(0.0f);
+                    } else if (static_cast<Real>(nr(e, k, j, i)) < Real(1.0)) {
+                        nr(e, k, j, i) = StorageReal(1.0f);
+                    }
+                    const Real qi1_v = static_cast<Real>(qi(e, k, j, i));
+                    if (qi1_v <= Real(1.0e-10)) {
+                        qi(e, k, j, i) = StorageReal(0.0f); qir(e, k, j, i) = StorageReal(0.0f);
+                        bir(e, k, j, i) = StorageReal(0.0f); ni(e, k, j, i) = StorageReal(0.0f);
+                        if (has_3mom) zi1(e, k, j, i) = StorageReal(0.0f);
+                    } else {
+                        const Real qir1_v = Kokkos::min(qi1_v, Kokkos::max(Real(0.0), static_cast<Real>(qir(e, k, j, i))));
+                        qir(e, k, j, i) = StorageReal(qir1_v);
+                        if (qir1_v <= Real(1.0e-10)) {
+                            qir(e, k, j, i) = StorageReal(0.0f);
+                            bir(e, k, j, i) = StorageReal(0.0f);
+                        } else {
+                            const Real b1 = Kokkos::max(qir1_v / Real(900.0), Kokkos::min(qir1_v / Real(50.0), static_cast<Real>(bir(e, k, j, i))));
+                            bir(e, k, j, i) = StorageReal(b1);
+                        }
+                        if (static_cast<Real>(ni(e, k, j, i)) < Real(1.0)) ni(e, k, j, i) = StorageReal(1.0f);
+                    }
+                    if (has_2cat) {
+                        const Real qi2_v = static_cast<Real>(qi2(e, k, j, i));
+                        if (qi2_v <= Real(1.0e-10)) {
+                            qi2(e, k, j, i) = StorageReal(0.0f); qir2(e, k, j, i) = StorageReal(0.0f);
+                            bir2(e, k, j, i) = StorageReal(0.0f); ni2(e, k, j, i) = StorageReal(0.0f);
+                            if (has_3mom_cat2) zi2(e, k, j, i) = StorageReal(0.0f);
+                        } else {
+                            const Real qir2_v = Kokkos::min(qi2_v, Kokkos::max(Real(0.0), static_cast<Real>(qir2(e, k, j, i))));
+                            qir2(e, k, j, i) = StorageReal(qir2_v);
+                            if (qir2_v <= Real(1.0e-10)) {
+                                qir2(e, k, j, i) = StorageReal(0.0f);
+                                bir2(e, k, j, i) = StorageReal(0.0f);
+                            } else {
+                                const Real b2 = Kokkos::max(qir2_v / Real(900.0), Kokkos::min(qir2_v / Real(50.0), static_cast<Real>(bir2(e, k, j, i))));
+                                bir2(e, k, j, i) = StorageReal(b2);
+                            }
+                            if (static_cast<Real>(ni2(e, k, j, i)) < Real(1.0)) ni2(e, k, j, i) = StorageReal(1.0f);
+                        }
+                    }
+                });
+                team.team_barrier();
             }
 
             if (k == 0) {
@@ -1991,7 +2215,7 @@ int record_obs_slot(const Grid& grid, const ReferenceState& ref,
         KOKKOS_LAMBDA(int m, int& lcnt) {
             if (recorded(m) != 0) return;
             Observation ob = obs_dev(m);
-            if (is_cloud_only_obs(static_cast<ObsType>(ob.type))) return;
+            if (is_letkf_unsupported_obs(static_cast<ObsType>(ob.type))) return;
             if (Kokkos::abs(ob.time_s - t_now) > t_tol) return;
             for (int e = 0; e < ne; ++e) {
                 yb_vals(m, e) = eval_obs_operator(

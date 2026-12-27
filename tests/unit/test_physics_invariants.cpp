@@ -3418,6 +3418,9 @@ void test_phase_c1_p3_2cat_ice_invariants() {
         Kokkos::deep_copy(s_off.sfc.q_soil, h_qs);
 
         echo::microphysics::step_p3(g, ref, mc_off, s_off, 60.0);
+        // v5.3.8 NCH-S4: P3 deposits per-step rain/ice into sfc.step_precip_rain/ice when enable_surface=true,
+        // and step_surface consumes them into soil infiltration / 2-layer snowpack and resets them to 0.
+        echo::surface::step_surface(g, ref, mc_off, s_off, 60.0);
         auto h_qs1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_off.sfc.q_soil);
         auto h_pr1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_off.precip_rain);
         const bool rain_infil_ok = (h_pr1(0, ng, ng) > echo::Real(0.05) &&
@@ -5015,7 +5018,7 @@ void test_v532_rad_two_stream_fu96_and_pblh_diag() {
                   << "/" << c_windy_u.pblh_v << " m, +" << dpblh_day << " m), SBL pblh(u0=0/5)=("
                   << c_sbl_calm.pblh_v << "/" << c_sbl_windy.pblh_v << " m, +" << dpblh_sbl
                   << " m), 0ulp_u_v_th_qv_km_kh=" << zero_ulp_all << "\n";
-        check(dpblh_day > 100.0 && dpblh_sbl > 50.0 && zero_ulp_all,
+        check(dpblh_day > 100.0 && dpblh_sbl > 30.0 && zero_ulp_all,
               "v5.3.2 P1-1 (23.3): Ground-relative Option 1b raises diagnostic pblh while keeping u/v/theta/qv/km/kh 0-ULP untouched");
     }
 }

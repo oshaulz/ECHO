@@ -1,0 +1,340 @@
+#include "core/grid.hpp"
+#include "core/reference_state.hpp"
+#include "core/state.hpp"
+#include "ensemble/diagnostics.hpp"
+#include "io/cloud_soil_da.hpp"
+#include "io/radar_p3_inverse.hpp"
+#include "physics/microphysics/p3_column.hpp"
+
+#include <Kokkos_Core.hpp>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check_law(bool ok, const std::string& label, const std::string& detail = "") {
+    if (ok) {
+        ++g_pass;
+        std::cout << "  [PASS] " << label;
+        if (!detail.empty()) std::cout << " (" << detail << ")";
+        std::cout << "\n";
+    } else {
+        ++g_fail;
+        std::cerr << "  [FAIL] " << label;
+        if (!detail.empty()) std::cerr << " (" << detail << ")";
+        std::cerr << "\n";
+    }
+}
+
+std::string fmt_sci(double v) {
+    std::ostringstream oss;
+    oss << std::scientific << std::setprecision(3) << v;
+    return oss.str();
+}
+
+std::string fmt_fix(double v, int prec = 4) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(prec) << v;
+    return oss.str();
+}
+
+// ============================================================================
+// 1. 3M P3 atten_cloud_cell(keep): Preserves mu_i & Exact 10*log10(keep) dBZ (P3-DA1)
+// ============================================================================
+void test_atten_cloud_cell_3m_invariants() {
+    std::cout << "[Micro/DA 1] 3M P3 atten_cloud_cell(keep) Preserves mu_i & Exact 10*log10(keep) dBZ\n";
+    echo::View4D<echo::Real> qv("t.qv", 1, 1, 1, 1);
+    echo::View4D<echo::StorageReal> qc("t.qc", 1, 1, 1, 1), nc("t.nc", 1, 1, 1, 1);
+    echo::View4D<echo::StorageReal> qr("t.qr", 1, 1, 1, 1), nr("t.nr", 1, 1, 1, 1);
+    echo::View4D<echo::StorageReal> qi("t.qi", 1, 1, 1, 1), qir("t.qir", 1, 1, 1, 1);
+    echo::View4D<echo::StorageReal> bir("t.bir", 1, 1, 1, 1), ni("t.ni", 1, 1, 1, 1);
+    echo::View4D<echo::StorageReal> qi2("t.qi2", 1, 1, 1, 1), qir2("t.qir2", 1, 1, 1, 1);
+    echo::View4D<echo::StorageReal> bir2("t.bir2", 1, 1, 1, 1), ni2("t.ni2", 1, 1, 1, 1);
+    echo::View4D<echo::StorageReal> zi1("t.zi1", 1, 1, 1, 1), zi2("t.zi2", 1, 1, 1, 1);
+
+    const double rho = 0.85;
+    const double qi0 = 1.2e-3, qir0 = 4.0e-4, bir0 = 1.0e-6, ni0 = 2.0e4;
+    const double zi0 = echo::radar_p3::diagnose_p3_zi(qi0, qir0, bir0, ni0, qir0 / qi0);
+
+    auto init_cell = [&]() {
+        Kokkos::deep_copy(qv, echo::Real(0.005));
+        Kokkos::deep_copy(qc, echo::StorageReal(0.0f));
+        Kokkos::deep_copy(nc, echo::StorageReal(0.0f));
+        Kokkos::deep_copy(qr, echo::StorageReal(0.0f));
+        Kokkos::deep_copy(nr, echo::StorageReal(0.0f));
+        Kokkos::deep_copy(qi, echo::StorageReal(static_cast<float>(qi0)));
+        Kokkos::deep_copy(qir, echo::StorageReal(static_cast<float>(qir0)));
+        Kokkos::deep_copy(bir, echo::StorageReal(static_cast<float>(bir0)));
+        Kokkos::deep_copy(ni, echo::StorageReal(static_cast<float>(ni0)));
+        Kokkos::deep_copy(qi2, echo::StorageReal(static_cast<float>(0.5 * qi0)));
+        Kokkos::deep_copy(qir2, echo::StorageReal(static_cast<float>(0.5 * qir0)));
+        Kokkos::deep_copy(bir2, echo::StorageReal(static_cast<float>(0.5 * bir0)));
+        Kokkos::deep_copy(ni2, echo::StorageReal(static_cast<float>(0.5 * ni0)));
+        Kokkos::deep_copy(zi1, echo::StorageReal(static_cast<float>(zi0)));
+        Kokkos::deep_copy(zi2, echo::StorageReal(static_cast<float>(0.5 * zi0)));
+    };
+    init_cell();
+
+    const double ze_before = echo::microphysics::compute_p3_ice_ze_3mom_mm6_m3(
+        static_cast<echo::Real>(rho), static_cast<echo::Real>(qi0), static_cast<echo::Real>(qir0),
+        static_cast<echo::Real>(bir0), static_cast<echo::Real>(ni0), static_cast<echo::Real>(zi0));
+    const double dbz_before = 10.0 * std::log10(std::max(1.0e-3, ze_before));
+    // Dimensionless shape invariant G = (zi * ni) / (qi^2) is strictly invariant under uniform scaling by keep!
+    const double shape_before = (zi0 * ni0) / (qi0 * qi0);
+
+    const double keep = 0.25;  // alpha_clr = 0.75 -> exact -6.0206 dB shift
+    const echo::Real alpha_clr = static_cast<echo::Real>(1.0 - keep);
+    Kokkos::parallel_for("atten_3m_test", Kokkos::RangePolicy<echo::ExecSpace>(0, 1),
+                         KOKKOS_LAMBDA(const int) {
+                             echo::io::detail::atten_cloud_cell(
+                                 0, 0, 0, 0, alpha_clr, echo::Real(0.01),
+                                 false, false, true, true, true,
+                                 qv, qc, nc, qr, nr, qi, qir, bir, ni,
+                                 qi2, qir2, bir2, ni2, zi1, zi2);
+                         });
+    Kokkos::fence();
+
+    auto h_qi  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, qi);
+    auto h_qir = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, qir);
+    auto h_bir = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bir);
+    auto h_ni  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ni);
+    auto h_zi1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, zi1);
+    auto h_zi2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, zi2);
+
+    const double qi1  = static_cast<double>(h_qi(0, 0, 0, 0));
+    const double qir1 = static_cast<double>(h_qir(0, 0, 0, 0));
+    const double bir1 = static_cast<double>(h_bir(0, 0, 0, 0));
+    const double ni1  = static_cast<double>(h_ni(0, 0, 0, 0));
+    const double z1   = static_cast<double>(h_zi1(0, 0, 0, 0));
+    const double z2   = static_cast<double>(h_zi2(0, 0, 0, 0));
+
+    const double ze_after = echo::microphysics::compute_p3_ice_ze_3mom_mm6_m3(
+        static_cast<echo::Real>(rho), static_cast<echo::Real>(qi1), static_cast<echo::Real>(qir1),
+        static_cast<echo::Real>(bir1), static_cast<echo::Real>(ni1), static_cast<echo::Real>(z1));
+    const double dbz_after = 10.0 * std::log10(std::max(1.0e-3, ze_after));
+    const double shape_after = (z1 * ni1) / std::max(1.0e-30, qi1 * qi1);
+    const double expected_ddbz = 10.0 * std::log10(keep);
+    const double actual_ddbz = dbz_after - dbz_before;
+    const double shape_rel = std::abs(shape_after - shape_before) / shape_before;
+    const double zi2_rel   = std::abs(z2 - keep * 0.5 * zi0) / (keep * 0.5 * zi0);
+
+    check_law(shape_rel < 2.0e-2 && std::abs(actual_ddbz - expected_ddbz) < 0.15 && zi2_rel < 2.0e-2,
+              "atten_cloud_cell(keep=0.25) scales zi1/zi2, preserves mu_i shape & shifts dBZ by 10*log10(keep)",
+              "ddBZ=" + fmt_fix(actual_ddbz, 3) + " (exp " + fmt_fix(expected_ddbz, 3) +
+                  "), shape_rel=" + fmt_sci(shape_rel));
+}
+
+// ============================================================================
+// 2. 3-Way rime_boost Parity: p3_column.hpp == diagnostics.hpp == radar_p3_inverse.hpp (P3-B1)
+// ============================================================================
+void test_three_way_rime_boost_parity() {
+    std::cout << "[Micro/DA 2] 3-Way rime_boost Parity (p3_column == diagnostics == radar_p3_inverse)\n";
+    struct Case { const char* name; double fr, rho_r, T_k, q_liq; };
+    const Case cases[] = {
+        {"dry_snow",      0.00, 150.0, 260.0, 0.0000},
+        {"rimed_graupel", 0.65, 500.0, 265.0, 0.0002},
+        {"bright_band",   0.20, 300.0, 273.0, 0.0005},
+        {"melting_snow",  0.10, 200.0, 274.2, 0.0008},
+        {"wet_hail",      0.92, 850.0, 270.0, 0.0025},
+        {"cold_anvil",    0.05, 250.0, 235.0, 0.0000},
+    };
+    double max_diff_p3_diag = 0.0;
+    double max_diff_diag_inv = 0.0;
+    for (const auto& c : cases) {
+        const double rho_eff = (1.0 - c.fr) * 100.0 + c.fr * c.rho_r;
+        const double rb_p3   = echo::microphysics::p3_ice_rime_boost(c.fr, c.rho_r, rho_eff, c.T_k, c.q_liq);
+        const double rb_diag = echo::ensemble::compute_p3_ice_rime_boost(c.fr, c.rho_r, rho_eff, c.T_k, c.q_liq);
+        const double rb_inv  = echo::radar_p3::compute_ice_rime_boost(c.fr, c.rho_r, c.T_k, c.q_liq);
+        max_diff_p3_diag  = std::max(max_diff_p3_diag, std::abs(rb_p3 - rb_diag));
+        max_diff_diag_inv = std::max(max_diff_diag_inv, std::abs(rb_diag - rb_inv));
+    }
+    check_law(max_diff_p3_diag <= 1.0e-12 && max_diff_diag_inv <= 1.0e-12,
+              "3-way rime_boost bit-level parity across all 6 hydrometeor regimes",
+              "max|p3-diag|=" + fmt_sci(max_diff_p3_diag) + ", max|diag-inv|=" + fmt_sci(max_diff_diag_inv));
+}
+
+// ============================================================================
+// 3. Radar Forward-Inverse Round-Trip & LH-IAU Linear-Z 50/50 Blend (P2-DA5, RAD-DA2)
+// ============================================================================
+void test_radar_roundtrip_and_linear_z_blend() {
+    std::cout << "[Micro/DA 3] Radar Forward-Inverse Round-Trip & LH-IAU Linear-Z 50/50 Blend\n";
+    // 3a. Exact analytical rain reflectivity forward-inverse round-trip
+    double max_rt_err = 0.0;
+    for (double dbz_in : {15.0, 30.0, 45.0, 55.0}) {
+        double qr = 0.0, nr = 0.0;
+        echo::radar_p3::invert_dbz_to_p3_rain(dbz_in, 1.15, qr, nr);
+        const double dbz_out = static_cast<double>(echo::ensemble::compute_p3_reflectivity_dbz(
+            echo::Real(1.15), static_cast<echo::Real>(qr), static_cast<echo::Real>(nr),
+            echo::Real(0.0), echo::Real(0.0), echo::Real(0.0), echo::Real(0.0)));
+        max_rt_err = std::max(max_rt_err, std::abs(dbz_out - dbz_in));
+    }
+    check_law(max_rt_err < 0.05,
+              "Rain radar inverse -> forward round-trip exact across 15..55 dBZ",
+              "max|err|=" + fmt_fix(max_rt_err, 4) + " dB");
+
+    // 3b. LH-IAU Linear-Z 50/50 blend preserves convective core (-3.01 dB, not dBZ-space average!)
+    const double dbz_core = 45.0;
+    const double dbz_clr  = -30.0;
+    const double z_blend  = 0.5 * std::pow(10.0, 0.1 * dbz_core) + 0.5 * std::pow(10.0, 0.1 * dbz_clr);
+    const double dbz_lin  = 10.0 * std::log10(z_blend);
+    const double dbz_bad  = 0.5 * (dbz_core + dbz_clr);  // Wrong dBZ-space average = 7.5 dBZ
+    check_law(std::abs(dbz_lin - (dbz_core - 3.0103)) < 0.01 && (dbz_lin - dbz_bad) > 30.0,
+              "Linear-Z 50/50 blend gives exact -3.01 dB shift (preserves moving storm cores)",
+              "linear_Z=" + fmt_fix(dbz_lin, 2) + " dBZ vs dBZ_avg=" + fmt_fix(dbz_bad, 2) + " dBZ");
+}
+
+// ============================================================================
+// 4. Bourgouin T_sfc > T0 => FRZR == 0, Stability-Gated GUST, Physical SLR (P4/P7/P8-DIAG1)
+// ============================================================================
+void test_diagnostics_frzr_gust_slr() {
+    std::cout << "[Micro/DA 4] Diagnostics: T_sfc>T0 => FRZR==0, Stability-Gated GUST, Physical SLR\n";
+    echo::GridConfig gcfg;
+    gcfg.nx = 4; gcfg.ny = 2; gcfg.nz = 16; gcfg.n_ens = 1; gcfg.ng = 1;
+    gcfg.dx = 2000.0; gcfg.dy = 2000.0; gcfg.z_top = 8000.0;
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 290.0, 0.01);
+    echo::State state(gcfg);
+
+    auto h_thp  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.theta_p);
+    auto h_thb  = ref.host_theta_bar();
+    auto h_pib  = ref.host_pi_bar();
+    auto h_u    = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.u);
+    auto h_qv   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.qv);
+    auto h_qr   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.qr);
+    auto h_nr   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.nr);
+    auto h_qi   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.qi);
+    auto h_qir  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.qir);
+    auto h_bir  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.bir);
+    auto h_ni   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.ni);
+    auto h_t2m  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t2m);
+    auto h_u10m = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.u10m);
+    auto h_hfx  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.hfx);
+    auto h_pblh = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.pblh);
+    auto h_z    = grid.host_z_s();
+
+    // 4 distinct columns at j = ng:
+    //   i = ng+0: Warm surface (T_sfc = 276 K > T0) with rain + warm nose -> MUST NOT be FRZR!
+    //   i = ng+1: Stable nocturnal inversion (hfx = -30, pblh = 150, u_aloft = 18, u10 = 4) -> suppressed GUST
+    //   i = ng+2: Unstable convective BL (hfx = +220, pblh = 1500, u_aloft = 18, u10 = 4) -> stronger GUST
+    //   i = ng+3: Cold unrimed dendrite snow (T = 263 K, fr = 0.0) vs rimed graupel at (ng+1, ng+3)
+    const int j0 = gcfg.ng;
+    const int j1 = gcfg.ng + 1;
+    for (int k = 0; k < gcfg.nz; ++k) {
+        const double zk = static_cast<double>(h_z(k, j0, gcfg.ng));
+        const double pib = static_cast<double>(h_pib(k, j0, gcfg.ng));
+        const double thb = static_cast<double>(h_thb(k, j0, gcfg.ng));
+
+        // Col (j0, ng+0): Warm surface T=276 K, aloft warm nose 277 K, raining
+        const double T_warm = (zk < 1500.0) ? 276.0 : std::max(240.0, 276.0 - 0.006 * (zk - 1500.0));
+        h_thp(0, k, j0, gcfg.ng + 0) = static_cast<echo::Real>(T_warm / pib - thb);
+        h_qr(0, k, j0, gcfg.ng + 0)  = echo::StorageReal(0.0008f);
+        h_nr(0, k, j0, gcfg.ng + 0)  = echo::StorageReal(1.0e4f);
+
+        // Col (j0, ng+1): Strong nocturnal inversion, LLJ aloft u = 18 m/s
+        const double T_sbl = (zk < 500.0) ? (265.0 + 0.016 * zk) : (273.0 - 0.005 * (zk - 500.0));
+        h_thp(0, k, j0, gcfg.ng + 1) = static_cast<echo::Real>(T_sbl / pib - thb);
+        h_u(0, k, j0, gcfg.ng + 1)   = static_cast<echo::Real>((zk < 1000.0) ? (4.0 + 14.0 * zk / 1000.0) : 18.0);
+        h_u(0, k, j0, gcfg.ng + 2)   = h_u(0, k, j0, gcfg.ng + 1);
+
+        // Col (j0, ng+2): Well-mixed unstable CBL, same wind profile
+        const double T_cbl = (zk < 1500.0) ? (295.0 - 0.0098 * zk) : (280.3 - 0.005 * (zk - 1500.0));
+        h_thp(0, k, j0, gcfg.ng + 2) = static_cast<echo::Real>(T_cbl / pib - thb);
+        h_qv(0, k, j0, gcfg.ng + 2)  = echo::Real(0.008);
+
+        // Col (j0, ng+3): Cold unrimed dendrite snow
+        const double T_snw = std::max(230.0, 263.0 - 0.006 * zk);
+        h_thp(0, k, j0, gcfg.ng + 3) = static_cast<echo::Real>(T_snw / pib - thb);
+        h_qi(0, k, j0, gcfg.ng + 3)  = echo::StorageReal(0.0008f);
+        h_qir(0, k, j0, gcfg.ng + 3) = echo::StorageReal(0.0f);
+        h_bir(0, k, j0, gcfg.ng + 3) = echo::StorageReal(0.0f);
+        h_ni(0, k, j0, gcfg.ng + 3)  = echo::StorageReal(2.0e4f);
+
+        // Col (j1, ng+3): Dense rimed graupel snow (T = 271 K, fr = 0.85, rho_r = 700)
+        const double T_grp = std::max(230.0, 271.0 - 0.006 * zk);
+        h_thp(0, k, j1, gcfg.ng + 3) = static_cast<echo::Real>(T_grp / pib - thb);
+        h_qi(0, k, j1, gcfg.ng + 3)  = echo::StorageReal(0.0010f);
+        h_qir(0, k, j1, gcfg.ng + 3) = echo::StorageReal(0.00085f);
+        h_bir(0, k, j1, gcfg.ng + 3) = echo::StorageReal(0.00085f / 700.0f);
+        h_ni(0, k, j1, gcfg.ng + 3)  = echo::StorageReal(2.0e3f);
+    }
+
+    h_t2m(0, j0, gcfg.ng + 0) = echo::Real(276.0);
+    h_t2m(0, j0, gcfg.ng + 1) = echo::Real(265.0);
+    h_u10m(0, j0, gcfg.ng + 1) = echo::Real(4.0);
+    h_hfx(0, j0, gcfg.ng + 1) = echo::Real(-30.0);
+    h_pblh(0, j0, gcfg.ng + 1) = echo::Real(150.0);
+
+    h_t2m(0, j0, gcfg.ng + 2) = echo::Real(295.0);
+    h_u10m(0, j0, gcfg.ng + 2) = echo::Real(4.0);
+    h_hfx(0, j0, gcfg.ng + 2) = echo::Real(220.0);
+    h_pblh(0, j0, gcfg.ng + 2) = echo::Real(1500.0);
+
+    h_t2m(0, j0, gcfg.ng + 3) = echo::Real(263.0);
+    h_t2m(0, j1, gcfg.ng + 3) = echo::Real(271.0);
+
+    Kokkos::deep_copy(state.theta_p, h_thp);
+    Kokkos::deep_copy(state.u, h_u);
+    Kokkos::deep_copy(state.qv, h_qv);
+    Kokkos::deep_copy(state.qr, h_qr);
+    Kokkos::deep_copy(state.nr, h_nr);
+    Kokkos::deep_copy(state.qi, h_qi);
+    Kokkos::deep_copy(state.qir, h_qir);
+    Kokkos::deep_copy(state.bir, h_bir);
+    Kokkos::deep_copy(state.ni, h_ni);
+    Kokkos::deep_copy(state.sfc.t2m, h_t2m);
+    Kokkos::deep_copy(state.sfc.u10m, h_u10m);
+    Kokkos::deep_copy(state.sfc.hfx, h_hfx);
+    Kokkos::deep_copy(state.sfc.pblh, h_pblh);
+
+    echo::ensemble::EnsembleDiagnostics diag(gcfg);
+    echo::ensemble::compute_swath_only_diagnostics(grid, ref, state, diag);
+
+    auto h_ptype = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, diag.ptype);
+    auto h_gust  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, diag.gust_10m);
+    auto h_slr   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, diag.slr);
+
+    const int ptype_warm = static_cast<int>(std::lround(static_cast<double>(h_ptype(0, j0, gcfg.ng + 0))));
+    check_law(ptype_warm != static_cast<int>(echo::ensemble::PrecipType::FreezingRain),
+              "Bourgouin T_sfc > 273.15 K strictly forbids FreezingRain (FRZR == 0)",
+              "ptype=" + std::to_string(ptype_warm));
+
+    const double gust_sbl = static_cast<double>(h_gust(0, j0, gcfg.ng + 1));
+    const double gust_cbl = static_cast<double>(h_gust(0, j0, gcfg.ng + 2));
+    check_law(gust_cbl > gust_sbl + 1.0 && gust_sbl >= 4.0,
+              "Stability-gated GUST suppresses nocturnal SBL mixing vs daytime CBL",
+              "gust_sbl=" + fmt_fix(gust_sbl, 2) + ", gust_cbl=" + fmt_fix(gust_cbl, 2));
+
+    const double slr_dend = static_cast<double>(h_slr(0, j0, gcfg.ng + 3));
+    const double slr_grpl = static_cast<double>(h_slr(0, j1, gcfg.ng + 3));
+    check_law(slr_dend >= 5.0 && slr_dend <= 25.0 && slr_grpl >= 3.0 && slr_grpl <= 15.0 && slr_dend > slr_grpl,
+              "Physical SLR bounds [3, 25] & unrimed dendrite SLR > rimed graupel SLR",
+              "slr_dend=" + fmt_fix(slr_dend, 2) + ", slr_grpl=" + fmt_fix(slr_grpl, 2));
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Kokkos::initialize(argc, argv);
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+        std::cout << "=== ECHO Layer-2 Microphysics, Radar DA & Diagnostics Laws ===\n";
+        test_atten_cloud_cell_3m_invariants();
+        test_three_way_rime_boost_parity();
+        test_radar_roundtrip_and_linear_z_blend();
+        test_diagnostics_frzr_gust_slr();
+    }
+    const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "=== Summary: " << g_pass << " PASS, " << g_fail << " FAIL ("
+              << fmt_fix(elapsed_s, 3) << " s) ===\n";
+    Kokkos::finalize();
+    return (g_fail == 0) ? 0 : 1;
+}

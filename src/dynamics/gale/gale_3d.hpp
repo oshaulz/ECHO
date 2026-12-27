@@ -185,6 +185,7 @@ private:
     // Radiation subcycling (RAD-3 nocturnal cadence bounds) & baseline mass tracking
     bool   rad_initialized_    = false;
     double last_rad_time_s_    = -1.0e30;
+    double last_rad_sw_utc_s_  = -1.0;
     bool   has_latlon_bounds_  = false;
     double lat_min_deg_        = -90.0;
     double lat_max_deg_        = 90.0;

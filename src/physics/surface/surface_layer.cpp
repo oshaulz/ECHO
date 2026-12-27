@@ -6,13 +6,48 @@ namespace echo::surface {
 
 namespace {
 
+// v5.3.8 WIND-TOPO3: Jimenez & Dudhia (2012, JAMC 51, 300-316) valley-aware momentum drag factor
+// (1.000 on exposed crests/ridges & flat terrain/ramps; 1.3..2.5 in sheltered valleys).
+ECHO_INLINE Real eval_jimenez_ctopo(int j, int i, int ny_tot, int nx_tot,
+                                    const View2D<Real>& v_sigma_h,
+                                    const View2D<Real>& v_h_topo1,
+                                    const View1D<Real>& v_dx_s,
+                                    Real f_land, Real u1_spd) {
+    if (f_land <= Real(1.0e-4)) return Real(1.0);
+    const float sig_h = static_cast<float>(v_sigma_h(j, i));
+    if (sig_h <= 3.5f) return Real(1.0);
+    const int im = (i > 0) ? (i - 1) : 0;
+    const int ip = (i + 1 < nx_tot) ? (i + 1) : (nx_tot - 1);
+    const int jm = (j > 0) ? (j - 1) : 0;
+    const int jp = (j + 1 < ny_tot) ? (j + 1) : (ny_tot - 1);
+    const float h_c = static_cast<float>(v_h_topo1(j, i));
+    const float h_avg = 0.25f * (static_cast<float>(v_h_topo1(j, ip)) +
+                                 static_cast<float>(v_h_topo1(j, im)) +
+                                 static_cast<float>(v_h_topo1(jp, i)) +
+                                 static_cast<float>(v_h_topo1(jm, i)));
+    const float dx_m = Kokkos::max(250.0f, static_cast<float>(v_dx_s(i)));
+    const float lap_eff = (h_avg - h_c) * (2000.0f / dx_m);
+    const float s_eff = Kokkos::max(0.0f, Kokkos::min(2.0f, (sig_h - 3.5f) / 50.0f));
+    const float w_lap = (lap_eff >= 0.0f)
+                            ? (1.0f + 0.55f * Kokkos::min(1.0f, lap_eff / 10.0f))
+                            : Kokkos::max(0.0f, Kokkos::min(1.0f, 1.0f + lap_eff / 4.0f));
+    const float w_spd = Kokkos::max(
+        0.45f,
+        Kokkos::min(1.0f,
+                    1.0f - 0.55f * Kokkos::max(0.0f, Kokkos::min(1.0f, (static_cast<float>(u1_spd) - 6.0f) / 10.0f))));
+    const float ctopo = Kokkos::max(1.0f, Kokkos::min(2.50f, 1.0f + 0.90f * Kokkos::pow(s_eff, 0.85f) * w_lap * w_spd));
+    return static_cast<Real>(ctopo);
+}
+
 struct CGridSurfaceColumn {
-    int e, j, i;
+    int e, j, i, ny_tot, nx_tot;
     bool use_spp;
     ensemble::SPPFields spp;
     View4D<Real> v_u, v_v, v_thp, v_pip, v_qv;
     ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
     Grid::MetricView v_dz_s;
+    View2D<Real> v_sigma_h, v_h_topo1;
+    View1D<Real> v_dx_s;
     View2D<Real> v_land_mask, v_z0_land, v_albedo_land, v_emiss_land, v_soil_avail, v_gvf;
     View2D<Real> v_forest_frac, v_urban_frac, v_lake_depth, v_sst, v_ice_frac;
     View2D<int>  v_soil_type;
@@ -73,13 +108,19 @@ struct CGridSurfaceColumn {
     ECHO_INLINE Real& v10m()           { return v_v10m(e, j, i); }
     ECHO_INLINE Real spp_r_skin() const { return use_spp ? spp.r_skin(e, j, i) : Real(1.0); }
     ECHO_INLINE Real spp_z0() const     { return use_spp ? spp.z0(e, j, i)     : Real(1.0); }
+    ECHO_INLINE Real ctopo_drag(Real f_land, Real u1_spd) const {
+        return eval_jimenez_ctopo(j, i, ny_tot, nx_tot, v_sigma_h, v_h_topo1, v_dx_s, f_land, u1_spd);
+    }
 };
+static_assert(ProductionSurfaceColumnAccessor<CGridSurfaceColumn>);
 
 struct CGridSurfaceRefreshColumn {
-    int e, j, i;
+    int e, j, i, ny_tot, nx_tot;
     View4D<Real> v_u, v_v, v_thp, v_pip, v_qv, v_t_soil, v_q_soil;
     ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
     Grid::MetricView v_dz_s;
+    View2D<Real> v_sigma_h, v_h_topo1;
+    View1D<Real> v_dx_s;
     View2D<Real> v_land_mask, v_z0_land, v_soil_avail, v_gvf, v_forest_frac, v_urban_frac, v_lake_depth, v_sst, v_ice_frac;
     View2D<int>  v_soil_type;
     View3D<Real> v_snow_swe, v_t_snow0, v_rho_snow, v_t_veg, v_lake_t_ml, v_lake_h_ice;
@@ -118,7 +159,11 @@ struct CGridSurfaceRefreshColumn {
     ECHO_INLINE Real& v10m()             { return v_v10m(e, j, i); }
     ECHO_INLINE Real& t2m()              { return v_t2m(e, j, i); }
     ECHO_INLINE Real& q2m()              { return v_q2m(e, j, i); }
+    ECHO_INLINE Real ctopo_drag(Real f_land, Real u1_spd) const {
+        return eval_jimenez_ctopo(j, i, ny_tot, nx_tot, v_sigma_h, v_h_topo1, v_dx_s, f_land, u1_spd);
+    }
 };
+static_assert(ProductionSurfaceRefreshAccessor<CGridSurfaceRefreshColumn>);
 
 }  // namespace
 
@@ -131,6 +176,8 @@ void step_surface(const Grid& grid, const ReferenceState& ref,
     const int ny = grid.cfg.ny;
     const int nx = grid.cfg.nx;
     const int ng = grid.cfg.ng;
+    const int ny_tot = grid.cfg.ny_tot();
+    const int nx_tot = grid.cfg.nx_tot();
     const bool use_spp = (spp != nullptr && spp->allocated());
     const ensemble::SPPFields spp_v = use_spp ? *spp : ensemble::SPPFields{};
 
@@ -144,6 +191,9 @@ void step_surface(const Grid& grid, const ReferenceState& ref,
     auto pi_bar = ref.pi_bar;
     auto rho_bar = ref.rho_bar;
     auto dz_s = grid.dz_s;
+    auto sigma_h = grid.sigma_h;
+    auto h_topo1 = grid.h_topo1;
+    auto dx_s    = grid.dx_s;
 
     auto land_mask   = state.sfc.land_mask;
     auto z0_land     = state.sfc.z0_land;
@@ -187,22 +237,29 @@ void step_surface(const Grid& grid, const ReferenceState& ref,
     auto q2m     = state.sfc.q2m;
     auto u10m    = state.sfc.u10m;
     auto v10m    = state.sfc.v10m;
+    auto step_precip_ice  = state.sfc.step_precip_ice;
+    auto step_precip_rain = state.sfc.step_precip_rain;
 
     Kokkos::parallel_for(
         "surface.most_and_soil",
         make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int e, int j, int i) {
             CGridSurfaceColumn col{
-                e, j, i, use_spp, spp_v,
+                e, j, i, ny_tot, nx_tot, use_spp, spp_v,
                 u, v, thp, pip, qv,
                 th_bar, pi_bar, rho_bar, dz_s,
+                sigma_h, h_topo1, dx_s,
                 land_mask, z0_land, albedo_land, emiss_land, soil_avail, gvf,
                 forest_frac, urban_frac, lake_depth, sst, ice_frac, soil_type,
                 t_soil, q_soil, snow_swe, t_snow0, t_snow1, rho_snow, snow_liq, snow_age_days,
                 t_veg, lake_t_ml, lake_h_ml, lake_t_bot, lake_h_ice, t_ice, t_skin,
                 hfx, lhfx, ustar, taux, tauy, sw_down, sw_net, lw_down, lw_net, t2m, q2m, u10m, v10m
             };
-            step_surface_column(col, dt);
+            const Real d_ice  = step_precip_ice(e, j, i);
+            const Real d_rain = step_precip_rain(e, j, i);
+            step_surface_column(col, dt, d_ice, d_rain);
+            step_precip_ice(e, j, i)  = Real(0.0);
+            step_precip_rain(e, j, i) = Real(0.0);
         });
 }
 
@@ -214,11 +271,15 @@ void refresh_surface_diagnostics(const Grid& grid, const ReferenceState& ref,
     const int ny = grid.cfg.ny;
     const int nx = grid.cfg.nx;
     const int ng = grid.cfg.ng;
+    const int ny_tot = grid.cfg.ny_tot();
+    const int nx_tot = grid.cfg.nx_tot();
 
     auto u = state.u, v = state.v, thp = state.theta_p, pip = state.pi_p, qv = state.qv;
     auto t_soil = state.sfc.t_soil, q_soil = state.sfc.q_soil;
     auto th_bar = ref.theta_bar, pi_bar = ref.pi_bar, rho_bar = ref.rho_bar;
     auto dz_s = grid.dz_s;
+    auto sigma_h = grid.sigma_h, h_topo1 = grid.h_topo1;
+    auto dx_s = grid.dx_s;
     auto land_mask = state.sfc.land_mask, z0_land = state.sfc.z0_land;
     auto soil_avail = state.sfc.soil_avail, gvf = state.sfc.gvf;
     auto forest_frac = state.sfc.forest_frac, urban_frac = state.sfc.urban_frac, lake_depth = state.sfc.lake_depth;
@@ -236,9 +297,10 @@ void refresh_surface_diagnostics(const Grid& grid, const ReferenceState& ref,
         make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int e, int j, int i) {
             CGridSurfaceRefreshColumn col{
-                e, j, i,
+                e, j, i, ny_tot, nx_tot,
                 u, v, thp, pip, qv, t_soil, q_soil,
                 th_bar, pi_bar, rho_bar, dz_s,
+                sigma_h, h_topo1, dx_s,
                 land_mask, z0_land, soil_avail, gvf, forest_frac, urban_frac, lake_depth, sst, ice_frac, soil_type,
                 snow_swe, t_snow0, rho_snow, t_veg, lake_t_ml, lake_h_ice,
                 t_ice, t_skin, sw_down, ustar, u10m, v10m, t2m, q2m

@@ -12,15 +12,16 @@ namespace {
 struct CGridPBLScalarColumn {
     int e, j, i;
     bool use_spp;
+    bool has_smoke_col;
     ensemble::SPPFields spp;
     Real h1_c, h2_c;
     View4D<Real> v_u, v_v, v_thp, v_pip, v_qv;
-    View4D<StorageReal> v_qc, v_nc;
+    View4D<StorageReal> v_qc, v_nc, v_q_smoke;
     View4D<Real> v_tke;
     View4D<StorageReal> v_km;
     View4D<StorageReal> v_rad;
     View3D<Real> v_hfx, v_lhfx, v_ustar, v_pblh, v_snow_swe;
-    View2D<Real> v_land_mask, v_ice_frac;
+    View2D<Real> v_land_mask, v_z0_land, v_ice_frac;
     ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
     Grid::MetricView v_z_s, v_z_w, v_dz_s, v_dz_w;
 
@@ -48,6 +49,10 @@ struct CGridPBLScalarColumn {
     ECHO_INLINE Real lhfx() const  { return v_lhfx(e, j, i); }
     ECHO_INLINE Real ustar() const { return v_ustar(e, j, i); }
     ECHO_INLINE Real& pblh()       { return v_pblh(e, j, i); }
+    ECHO_INLINE Real land_mask() const { return v_land_mask(j, i); }
+    ECHO_INLINE Real z0_land() const   { return v_z0_land(j, i); }
+    ECHO_INLINE bool has_smoke() const { return has_smoke_col; }
+    ECHO_INLINE StorageReal& q_smoke(int k) { return v_q_smoke(e, k, j, i); }
     ECHO_INLINE Real spp_edmf_ent() const { return use_spp ? spp.edmf_ent(e, j, i) : Real(1.0); }
     ECHO_INLINE Real latent_sfc() const {
         const Real f_land = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), v_land_mask(j, i)));
@@ -206,6 +211,7 @@ void launch_pbl_scalars(const Grid& grid, const ReferenceState& ref,
     const int nx = grid.cfg.nx;
     const int ng = grid.cfg.ng;
     const bool use_spp = (spp != nullptr && spp->allocated());
+    const bool has_smoke_col = state.has_smoke();
     const ensemble::SPPFields spp_v = use_spp ? *spp : ensemble::SPPFields{};
 
     auto u   = state.u;
@@ -215,6 +221,7 @@ void launch_pbl_scalars(const Grid& grid, const ReferenceState& ref,
     auto qv  = state.qv;
     auto qc  = state.qc;
     auto nc  = state.nc;
+    auto q_smoke = state.q_smoke;
     auto tke = state.tke;
     auto km  = state.km;
     auto rad = state.rad_dth_dt;
@@ -225,6 +232,7 @@ void launch_pbl_scalars(const Grid& grid, const ReferenceState& ref,
     auto pblh      = state.sfc.pblh;
     auto snow_swe  = state.sfc.snow_swe;
     auto land_mask = state.sfc.land_mask;
+    auto z0_land   = state.sfc.z0_land;
     auto ice_frac  = state.sfc.ice_frac;
 
     auto th_bar  = ref.theta_bar;
@@ -273,9 +281,9 @@ void launch_pbl_scalars(const Grid& grid, const ReferenceState& ref,
                     if (i >= ng + nx) continue;
                     Real dx_loc = has_y ? Kokkos::sqrt(dx_s_v(i) * dy_s_v(j)) : dx_s_v(i);
                     CGridPBLScalarColumn col{
-                        e, j, i, use_spp, spp_v, h1(j, i), h2(j, i),
-                        u, v, thp, pip, qv, qc, nc, tke, km, rad,
-                        hfx, lhfx, ustar, pblh, snow_swe, land_mask, ice_frac,
+                        e, j, i, use_spp, has_smoke_col, spp_v, h1(j, i), h2(j, i),
+                        u, v, thp, pip, qv, qc, nc, q_smoke, tke, km, rad,
+                        hfx, lhfx, ustar, pblh, snow_swe, land_mask, z0_land, ice_frac,
                         th_bar, pi_bar, rho_bar, z_s, z_w, dz_s, dz_w
                     };
                     int k_mom_top = nz - 1;
@@ -297,9 +305,9 @@ void launch_pbl_scalars(const Grid& grid, const ReferenceState& ref,
         KOKKOS_LAMBDA(int e, int j, int i) {
             Real dx_loc = has_y ? Kokkos::sqrt(dx_s_v(i) * dy_s_v(j)) : dx_s_v(i);
             CGridPBLScalarColumn col{
-                e, j, i, use_spp, spp_v, h1(j, i), h2(j, i),
-                u, v, thp, pip, qv, qc, nc, tke, km, rad,
-                hfx, lhfx, ustar, pblh, snow_swe, land_mask, ice_frac,
+                e, j, i, use_spp, has_smoke_col, spp_v, h1(j, i), h2(j, i),
+                u, v, thp, pip, qv, qc, nc, q_smoke, tke, km, rad,
+                hfx, lhfx, ustar, pblh, snow_swe, land_mask, z0_land, ice_frac,
                 th_bar, pi_bar, rho_bar, z_s, z_w, dz_s, dz_w
             };
             int k_mom_top = nz - 1;

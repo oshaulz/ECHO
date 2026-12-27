@@ -104,11 +104,12 @@ SNODAS_UNMASKED_URL = (
     "https://noaadata.apps.nsidc.org/NOAA/G02158/unmasked/{year}/{month:02d}_{mon_abbr}/"
     "SNODAS_unmasked_{ymd}.tar"
 )
+# P13-PREP1: Updated SMAP L4 Version 8 (SPL4SMGP.008) URLs (retired Vv7031/SPL4SMGP.007 removed)
 SMAP_L4_URLS: tuple[str, ...] = (
-    "https://n5eil01u.ecs.nsidc.org/SMAP/SPL4SMGP.007/{year}.{month:02d}.{day:02d}/"
-    "SMAP_L4_SM_gph_{ymd}T{hh:02d}3000_Vv7031_001.h5",
-    "https://opendap.earthdata.nasa.gov/collections/C2723754864-NSIDC_ECS/granules/"
-    "SMAP_L4_SM_gph_{ymd}T{hh:02d}3000_Vv7031_001.h5.nc4",
+    "https://data.nsidc.earthdatacloud.nasa.gov/nsidc-cumulus-prod-protected/SMAP/SPL4SMGP/008/"
+    "{year}.{month:02d}.{day:02d}/SMAP_L4_SM_gph_{ymd}T{hh:02d}3000_Vv8010_001.h5",
+    "https://opendap.earthdata.nasa.gov/collections/C3090273580-NSIDC_CPRD/granules/"
+    "SMAP_L4_SM_gph_{ymd}T{hh:02d}3000_Vv8010_001.h5.nc4",
 )
 GLSEA_ERDDAP_URL = "https://apps.glerl.noaa.gov/erddap/griddap/GLSEA_ACSPO_GCS.nc"
 OSTIA_ERDDAP_URLS: tuple[str, ...] = (
@@ -170,12 +171,39 @@ def _download_bytes(url: str, timeout: int = 20) -> bytes | None:
         return None
 
 
+_HDF5_NETCDF_MAGIC: tuple[bytes, ...] = (
+    b"\x89HDF\r\n\x1a\n",  # HDF5 / NetCDF-4
+    b"CDF\x01",            # NetCDF-3 classic
+    b"CDF\x02",            # NetCDF-3 64-bit offset
+    b"CDF\x05",            # NetCDF-5 64-bit data
+)
+
+
+def _has_valid_hdf5_netcdf_magic(data: bytes) -> bool:
+    """P13-PREP1: Reject HTTP 200 HTML/XML auth redirects masquerading as .h5/.nc4 files."""
+    if len(data) < 8:
+        return False
+    return any(data.startswith(sig) for sig in _HDF5_NETCDF_MAGIC)
+
+
 def _download_to_cache(url: str, dst_path: Path, timeout: int = 20) -> Path | None:
-    """Download URL to dst_path if not already cached; returns None on failure."""
+    """Download URL to dst_path if not already cached; validates HDF5/NetCDF magic bytes before caching."""
+    needs_hdf5_nc = dst_path.suffix.lower() in (".h5", ".hdf5", ".nc", ".nc4")
     if dst_path.exists() and dst_path.stat().st_size > 128:
-        return dst_path
+        if not needs_hdf5_nc:
+            return dst_path
+        try:
+            with open(dst_path, "rb") as fh:
+                head = fh.read(8)
+            if _has_valid_hdf5_netcdf_magic(head):
+                return dst_path
+            dst_path.unlink(missing_ok=True)
+        except Exception:
+            dst_path.unlink(missing_ok=True)
     raw = _download_bytes(url, timeout=timeout)
     if not raw or len(raw) <= 128:
+        return None
+    if needs_hdf5_nc and not _has_valid_hdf5_netcdf_magic(raw[:8]):
         return None
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst_path.with_suffix(dst_path.suffix + ".part")
@@ -295,13 +323,42 @@ def latlon_to_ims_polar_stereo(
     *,
     lon_0: float = -80.0,
     lat_ts: float = 60.0,
-    radius_m: float = 6371200.0,
+    semi_major_m: float = 6378137.0,
+    semi_minor_m: float = 6356257.0,
+    radius_m: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Project (lat, lon) [deg] to NSIDC/IMS North Polar Stereographic (x, y) [m]."""
+    """Project (lat, lon) [deg] to official ellipsoidal NSIDC/IMS North Polar Stereographic (x, y) [m].
+
+    P9-SFC1: Exact Snyder (1987) ellipsoidal Polar Stereographic (WGS-84 / NSIDC G02156 1 km IMS
+    a=6378137.0 m, b=6356257.0 m, lat_ts=60 N, lon_0=-80 W), eliminating the 10.2-12.9 km southward
+    bias caused by spherical projection. Passing explicit `radius_m` selects spherical mode.
+    """
     lat_r = np.deg2rad(np.clip(np.asarray(lat_deg, dtype=np.float64), -89.9, 89.999))
     dlon_r = np.deg2rad(np.asarray(lon_deg, dtype=np.float64) - lon_0)
-    k0 = 0.5 * (1.0 + math.sin(math.radians(lat_ts)))
-    rho = 2.0 * radius_m * k0 * np.tan(0.25 * math.pi - 0.5 * lat_r)
+    if radius_m is not None:
+        a = float(radius_m)
+        b = float(radius_m)
+    else:
+        a = float(semi_major_m)
+        b = float(semi_minor_m)
+
+    e2 = max(0.0, 1.0 - (b / a) ** 2)
+    e = math.sqrt(e2)
+    phi_c = math.radians(lat_ts)
+    if e < 1.0e-12:
+        k0 = 0.5 * (1.0 + math.sin(phi_c))
+        rho = 2.0 * a * k0 * np.tan(0.25 * math.pi - 0.5 * lat_r)
+    else:
+        sin_phi = np.sin(lat_r)
+        sin_c = math.sin(phi_c)
+        t_phi = np.tan(0.25 * math.pi - 0.5 * lat_r) / np.power(
+            (1.0 - e * sin_phi) / (1.0 + e * sin_phi), 0.5 * e
+        )
+        t_c = math.tan(0.25 * math.pi - 0.5 * phi_c) / math.pow(
+            (1.0 - e * sin_c) / (1.0 + e * sin_c), 0.5 * e
+        )
+        m_c = math.cos(phi_c) / math.sqrt(1.0 - e2 * sin_c * sin_c)
+        rho = a * m_c * (t_phi / t_c)
     x = rho * np.sin(dlon_r)
     y = -rho * np.cos(dlon_r)
     return x, y
@@ -1041,7 +1098,17 @@ def stamp_ims_snodas_snow(
             ims_snow_bin = np.clip(raw_sc, 0.0, 1.0).astype(np.float32)
 
         if "x_ps" in ims_data and "y_ps" in ims_data:
-            dx_ps, dy_ps = latlon_to_ims_polar_stereo(dst_lat, dst_lon)
+            ps_kw: dict[str, float] = {}
+            proj_meta = ims_data.get("proj_attrs") or {}
+            if "straight_vertical_longitude_from_pole" in proj_meta:
+                ps_kw["lon_0"] = float(proj_meta["straight_vertical_longitude_from_pole"])
+            if "standard_parallel" in proj_meta:
+                ps_kw["lat_ts"] = float(proj_meta["standard_parallel"])
+            if "semi_major_axis" in proj_meta:
+                ps_kw["semi_major_m"] = float(proj_meta["semi_major_axis"])
+            if "semi_minor_axis" in proj_meta:
+                ps_kw["semi_minor_m"] = float(proj_meta["semi_minor_axis"])
+            dx_ps, dy_ps = latlon_to_ims_polar_stereo(dst_lat, dst_lon, **ps_kw)
             ims_r, ims_v = regrid_regular_2d(
                 ims_data["y_ps"], ims_data["x_ps"], ims_snow_bin, dy_ps, dx_ps,
                 method="nearest", valid_mask=ims_land_valid,
@@ -1072,6 +1139,10 @@ def stamp_ims_snodas_snow(
                     t_soil_arr = np.asarray(fields["t_soil"], dtype=np.float32)
                     t_soil_top = t_soil_arr[0] if t_soil_arr.ndim == 3 else t_soil_arr
                     warm_margin = warm_margin | ((t_soil_top > np.float32(274.65)) & (t_air_chk > np.float32(_T0_MELT)))
+                    if t_soil_arr.ndim == 3 and t_soil_arr.shape[0] > 1:
+                        # SNOW-1: Unfrozen 10-40 cm root-zone soil (> +3 C) guards against nocturnal
+                        # valley drainage t2m < 273.15 K stamping fake SNOW_EXTRA onto warm valley floors.
+                        warm_margin = warm_margin | ((swe_cur < np.float32(0.5)) & (t_soil_arr[1] > np.float32(276.15)))
                 fb_swe = np.float32(3.5 if ims_fallback_swe_kgm2 is None else ims_fallback_swe_kgm2)
                 fb_depth = np.float32(float(fb_swe) / _DEFAULT_SNOW_DENSITY)
                 fb_cover = np.float32(min(1.0, max(float(fb_swe) / 25.0, float(fb_depth) / 0.10)))
@@ -1645,10 +1716,11 @@ def stamp_glsea_ostia_water(
         if n_glsea > 0:
             sources.append(str(glsea_data.get("source", "GLSEA")))
 
-    # Derive consistent water-only t_lake_ml, h_ice, and t_skin ONLY on stamped water pixels
-    if np.any(stamped_water):
-        # Diagnose h_ice from ice_frac where h_ice wasn't directly supplied
-        diag_hi_mask = stamped_water & (~explicit_h_ice)
+    # P7-SFC1: Diagnose h_ice from ice_frac across ALL water & (~explicit_h_ice) — NOT only
+    # stamped_water — so frozen non-GLSEA Arctic/Canadian inland lakes preserve their ice_frac -> h_ice
+    # instead of being wiped to 0.0 m open water!
+    if np.any(water):
+        diag_hi_mask = water & (~explicit_h_ice)
         hi_diag = np.where(
             ice_cur > np.float32(0.02),
             np.float32(0.10) * ice_cur + np.float32(0.35) * (ice_cur ** 2),
@@ -1663,6 +1735,8 @@ def stamp_glsea_ostia_water(
             hi_diag = np.minimum(hi_diag, hi_max).astype(np.float32)
         h_ice_cur = np.where(diag_hi_mask, hi_diag, h_ice_cur).astype(np.float32)
 
+    # Derive consistent water-only t_lake_ml and t_skin ONLY on stamped water pixels
+    if np.any(stamped_water):
         # Mixed-layer lake/water temperature (freshwater lakes >= 273.15 K)
         t_ml_new = np.where(is_lake, np.maximum(np.float32(_T0_MELT), sst_cur), sst_cur).astype(np.float32)
         t_lake_ml_cur = np.where(stamped_water, t_ml_new, t_lake_ml_cur).astype(np.float32)

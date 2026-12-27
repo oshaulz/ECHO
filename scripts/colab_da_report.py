@@ -41,7 +41,7 @@ def parse_run_log(log_path: Path) -> list[dict]:
     re_leg = re.compile(r"\[Boost Leg (\d+)/(\d+)\]\s+duration=([\d.]+)\s+min.*fgat=(ON|OFF)")
     re_csv = re.compile(r"Obs CSV\s*:\s*Loaded\s+(\d+)\s+obs\s+\((\d+)\s+holdout skipped\)")
     re_da = re.compile(
-        r"\[DualRes-EnVar-GPU\]\s+Assimilated\s+(\d+)\s+obs\s+"
+        r"\[(?:DualRes-EnVar-GPU|EnVar-GPU|3DVar-GPU|3DVar|EnVar)[^\]]*\]\s+Assimilated\s+(\d+)\s+obs\s+"
         r"\(Psfc=(\d+),\s*UA=(\d+),\s*Sfc=(\d+),\s*IPW=(\d+),\s*ABI=(\d+),\s*GPSRO=(\d+),\s*MW=(\d+),\s*"
         r"QC_rej=(\d+),\s*Huber_dw=(\d+)\)\s+in\s+([\d.]+)\s*s.*?"
         r"RPCG iters=(\d+)\s+\(rel_res=([0-9eE.+-]+)\)\s*\|\s*J:\s*([\d.]+)\s*->\s*([\d.]+)"

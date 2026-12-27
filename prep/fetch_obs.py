@@ -6,6 +6,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import csv
+import hashlib
 import io
 import json
 import math
@@ -905,14 +906,23 @@ def _ndbc_obs_rows(
     pres: float | None,
     atmp: float | None,
     dewp: float | None,
+    *,
+    anem_height_m: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Convert one QA-checked NDBC buoy record into ECHO surface obs rows (land_mask = 0.0)."""
+    """Convert one QA-checked NDBC buoy / C-MAN record into ECHO surface obs rows (land_mask = 0.0).
+
+    NCH-A3c: NDBC C-MAN coastal towers (alphanumeric IDs, e.g. ALSN6/DRYF1/PTGC1) mount anemometers
+    20-60 m above MSL; reduce wind speed to 10 m via neutral marine MOST log-law and inflate
+    wind error_std >= 2.0 m/s so elevated pier towers do not bias 10 m coastal winds.
+    """
     out: list[dict[str, Any]] = []
+    sid_clean = sid.strip()
+    is_cman = (len(sid_clean) > 0) and (not sid_clean.isdigit())
     t_valid: float | None = None
     if atmp is not None and -50.0 <= atmp <= 50.0:
         t_valid = atmp
         out.append({
-            "station_id": f"BUOY_{sid}", "lat": lat, "lon": lon, "z_m": 2.0,
+            "station_id": f"BUOY_{sid_clean}", "lat": lat, "lon": lon, "z_m": 2.0,
             "type": "T2m", "value": atmp + 273.15, "error_std": 0.6, "land_mask": 0.0, "time_s": time_s,
         })
     if pres is not None and 850.0 <= pres <= 1080.0:
@@ -920,7 +930,7 @@ def _ndbc_obs_rows(
         in_great_lakes = (41.0 <= lat <= 49.5 and -93.0 <= lon <= -75.5)
         if not in_great_lakes:
             out.append({
-                "station_id": f"BUOY_{sid}", "lat": lat, "lon": lon, "z_m": 0.0,
+                "station_id": f"BUOY_{sid_clean}", "lat": lat, "lon": lon, "z_m": 0.0,
                 "type": "Psfc", "value": pres * 100.0, "error_std": 60.0, "land_mask": 0.0, "time_s": time_s,
             })
     if dewp is not None and -50.0 <= dewp <= 40.0 and (t_valid is None or dewp <= t_valid + 0.5):
@@ -929,28 +939,35 @@ def _ndbc_obs_rows(
         qv = dewpoint_to_qv(td_use, p_pa)
         if 0.0 <= qv <= 0.035:
             out.append({
-                "station_id": f"BUOY_{sid}", "lat": lat, "lon": lon, "z_m": 2.0,
+                "station_id": f"BUOY_{sid_clean}", "lat": lat, "lon": lon, "z_m": 2.0,
                 "type": "Q2m", "value": qv, "error_std": 0.0007, "land_mask": 0.0, "time_s": time_s,
             })
     if wspd is not None and 0.0 <= wspd <= 60.0:
-        if wspd < 0.05:
+        # MOST log-law height reduction to 10 m for elevated C-MAN towers (z0_marine = 5e-4 m)
+        z_anem = float(anem_height_m) if anem_height_m is not None else (25.0 if is_cman else 10.0)
+        if z_anem > 10.5:
+            wspd_10 = wspd * (math.log(10.0 / 0.0005) / math.log(z_anem / 0.0005))
+        else:
+            wspd_10 = wspd
+        wind_err = 2.2 if (is_cman or z_anem > 15.0) else 1.2
+        if wspd_10 < 0.05:
             u10, v10 = 0.0, 0.0
             valid_wind = True
         elif wdir is not None and 0.0 <= wdir <= 360.0:
             rad = math.radians(wdir)
-            u10 = -wspd * math.sin(rad)
-            v10 = -wspd * math.cos(rad)
+            u10 = -wspd_10 * math.sin(rad)
+            v10 = -wspd_10 * math.cos(rad)
             valid_wind = True
         else:
             valid_wind = False
         if valid_wind:
             out.append({
-                "station_id": f"BUOY_{sid}", "lat": lat, "lon": lon, "z_m": 10.0,
-                "type": "U10m", "value": u10, "error_std": 1.2, "land_mask": 0.0, "time_s": time_s,
+                "station_id": f"BUOY_{sid_clean}", "lat": lat, "lon": lon, "z_m": 10.0,
+                "type": "U10m", "value": u10, "error_std": wind_err, "land_mask": 0.0, "time_s": time_s,
             })
             out.append({
-                "station_id": f"BUOY_{sid}", "lat": lat, "lon": lon, "z_m": 10.0,
-                "type": "V10m", "value": v10, "error_std": 1.2, "land_mask": 0.0, "time_s": time_s,
+                "station_id": f"BUOY_{sid_clean}", "lat": lat, "lon": lon, "z_m": 10.0,
+                "type": "V10m", "value": v10, "error_std": wind_err, "land_mask": 0.0, "time_s": time_s,
             })
     return out
 
@@ -2981,7 +2998,8 @@ def parse_okm_current_csv(csv_text: str) -> list[dict[str, Any]]:
             "elev_m": _clean_flt(row.get("ELEV")) or 0.0,
             "temp_c": _f_to_c(row.get("TAIR")),
             "dewp_c": _f_to_c(row.get("TDEW")),
-            "wspd_ms": _clean_flt(row.get("WSPD")),
+            # P10-PREP1: Oklahoma Mesonet current.csv WSPD is in mph (not m/s)!
+            "wspd_mph": _clean_flt(row.get("WSPD")),
             "wdir_deg": _clean_flt(row.get("WDIR")),
             "pres_hpa": _clean_flt(row.get("PRES")),
         }
@@ -3466,6 +3484,26 @@ def fetch_goes_abi_radiance_obs(
         return []
 
 
+_SURFACE_HOLDOUT_PREFIXES: tuple[str, ...] = (
+    "METAR_", "SWOB_", "BUOY_", "MESO_", "OKM_", "NYSM_", "WXM_", "RWIS_", "SYNOP_", "MAR_", "CMAN_",
+)
+
+
+def _is_surface_holdout_eligible(station_id: str) -> bool:
+    """P14-DA1: Holdouts apply strictly to surface stations, never sparse RAOB/VAD/GPSRO/ATMS/ABI/ACARS."""
+    return station_id.startswith(_SURFACE_HOLDOUT_PREFIXES)
+
+
+def _deterministic_holdout(station_id: str, holdout_frac: float, seed: int) -> bool:
+    """P14-DA1: Deterministic per-(station_id, seed) hash so blind holdouts stay invariant across DA legs."""
+    frac = max(0.0, min(0.5, float(holdout_frac)))
+    if frac <= 0.0 or not _is_surface_holdout_eligible(station_id):
+        return False
+    digest = hashlib.blake2b(f"{int(seed)}:{station_id}".encode("utf-8"), digest_size=8).digest()
+    bucket = int.from_bytes(digest, "big") % 10000
+    return bucket < int(round(frac * 10000.0))
+
+
 def write_obs_csv(
     path: str | Path,
     rows: list[dict[str, Any]],
@@ -3478,10 +3516,11 @@ def write_obs_csv(
       - quality   (col 10): AMV QI [0..100] / mesonet exposure score [0..100] (default 100.0)
       - aux_param (col 11): GOES ABI satellite zenith angle [deg] / AMV sigma_z [m] (default 0.0)
     """
-    rng = np.random.default_rng(seed)
-    stations = sorted({r["station_id"] for r in rows})
-    n_hold = int(round(len(stations) * max(0.0, min(0.5, holdout_frac))))
-    holdout_set = set(rng.choice(stations, size=n_hold, replace=False).tolist()) if n_hold > 0 else set()
+    holdout_set = {
+        r["station_id"]
+        for r in rows
+        if _deterministic_holdout(str(r["station_id"]), holdout_frac, seed)
+    }
 
     n_assim = 0
     n_hold_rows = 0
@@ -4081,6 +4120,22 @@ def fetch_madis_obs(
         if ds_rows:
             print(f"[fetch_obs] MADIS {ds_key}: {len(ds_rows)} obs", flush=True)
             all_rows.extend(ds_rows)
+    # P14-PREP1: Deduplicate across [H-1, H] hourly files AND metar+hfmetar by (station_id, type)
+    # (plus rounded altitude bin for 3D upper-air profiles), keeping the observation closest to cycle time.
+    if all_rows:
+        _sfc_types = {"T2m", "Q2m", "U10m", "V10m", "Psfc", "CLD_FRAC", "CLD_BASE", "PWAT"}
+        best_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for row in all_rows:
+            rtype = str(row.get("type", ""))
+            sid = str(row.get("station_id", ""))
+            if rtype in _sfc_types:
+                key: tuple[Any, ...] = (sid, rtype)
+            else:
+                key = (sid, rtype, int(round(float(row.get("z_m", 0.0)) / 10.0)))
+            prev = best_by_key.get(key)
+            if prev is None or abs(float(row.get("time_s", 0.0))) < abs(float(prev.get("time_s", 0.0))):
+                best_by_key[key] = row
+        all_rows = list(best_by_key.values())
     return all_rows
 
 
@@ -4089,7 +4144,8 @@ def fetch_madis_obs(
 #   1. UCAR COSMIC-2 / NOAA NESDIS GPS-RO Bending-Angle Profiles (`obs_type = GPSRO`)
 #   2. Polar-Orbiter Microwave Sounders: NOAA JPSS ATMS / GPM GMI (`obs_type = MW_TB`)
 # =============================================================================
-GPSRO_S3_BUCKET = "noaa-nesdis-ro-pds"
+# P10-PREP2: Live public AWS S3 bucket for GNSS-RO (noaa-nesdis-ro-pds does not exist)
+GPSRO_S3_BUCKET = "gnss-ro-data"
 UCAR_COSMIC2_BASE = "https://data.cosmic.ucar.edu/gnss-ro/cosmic2"
 NOAA_JPSS_S3_BUCKET = "noaa-jpss"
 
@@ -4098,9 +4154,13 @@ _JPSS_KEY_TS_RE = re.compile(r"_d(\d{8})_t(\d{6})")
 
 # Canonical ECHO Microwave Sounder channels (matching src/io/satellite_ops.hpp MicrowaveSounderOp):
 #   channel_id (stored in CSV col 3 `z_m`) -> metadata & native ATMS / GMI 1-based channel mapping
+# P9-DA1: GPM GMI L1C S1/Tc channels are 1=10.65V, 2=10.65H, 3=18.7V, 4=18.7H, 5=23.8V, 6=36.64V,
+# 7=36.64H, 8=89.0V, 9=89.0H; S2/Tc channels are 10=166V, 11=166H, 12=183.31+-3V, 13=183.31+-7V.
+# Therefore GMI ch 5 -> ECHO ch 0 (23.8 GHz), GMI has no 31.4 GHz (None -> ECHO ch 1),
+# GMI ch 8 -> ECHO ch 4 (89.0 GHz), and GMI S2 ch 12 (S2/Tc[:,:,2]) -> ECHO ch 5 (183.3+-3 GHz).
 MW_CHANNEL_TABLE: dict[int, dict[str, Any]] = {
-    0: {"freq_ghz": 23.8,  "atms_ch": 1,  "gmi_ch": 3,    "sigma_tb": 2.0, "desc": "23.8 GHz WV/TPW"},
-    1: {"freq_ghz": 31.4,  "atms_ch": 2,  "gmi_ch": 5,    "sigma_tb": 2.5, "desc": "31.4 GHz window/CLW"},
+    0: {"freq_ghz": 23.8,  "atms_ch": 1,  "gmi_ch": 5,    "sigma_tb": 2.0, "desc": "23.8 GHz WV/TPW"},
+    1: {"freq_ghz": 31.4,  "atms_ch": 2,  "gmi_ch": None, "sigma_tb": 2.5, "desc": "31.4 GHz window/CLW"},
     2: {"freq_ghz": 52.8,  "atms_ch": 5,  "gmi_ch": None, "sigma_tb": 1.2, "desc": "52.8 GHz lower-trop O2 T"},
     3: {"freq_ghz": 53.6,  "atms_ch": 6,  "gmi_ch": None, "sigma_tb": 0.8, "desc": "53.6 GHz mid-trop O2 T"},
     4: {"freq_ghz": 89.0,  "atms_ch": 16, "gmi_ch": 8,    "sigma_tb": 3.0, "desc": "89.0 GHz ice/precip scattering"},
@@ -4511,12 +4571,12 @@ def fetch_gpsro_obs(
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
 
-    # Fallback: UCAR CDAAC COSMIC-2 NRT daily atmPrf tarball (cached once when cache_dir is provided)
-    if not rows and cache_dir is not None:
+    # P10-PREP2: Fallback to UCAR CDAAC COSMIC-2 NRT daily atmPrf tarball even when cache_dir is None
+    if not rows:
         import tarfile
         import urllib.request
 
-        cdir = Path(cache_dir)
+        cdir = Path(cache_dir) if cache_dir is not None else (Path(tempfile.gettempdir()) / "echo_gpsro_ucar_cache")
         cdir.mkdir(parents=True, exist_ok=True)
         yr = target_utc.year
         doy = target_utc.timetuple().tm_yday
@@ -4826,6 +4886,7 @@ def parse_atms_sdr_dataset(
         time_s = (scan_utc.astimezone(timezone.utc) - cycle_utc.astimezone(timezone.utc)).total_seconds()
 
     n_ch_avail = bt.shape[2]
+    _mw_surface_window_cids = {0, 1, 2, 4}
     recs: list[dict[str, Any]] = []
     for j, i in zip(js.tolist(), is_.tolist()):
         if i < edge_skip or i >= (n_beam - edge_skip):
@@ -4836,7 +4897,16 @@ def parse_atms_sdr_dataset(
                 continue
         la, lo, zv = float(lat[j, i]), float(lon_n[j, i]), float(zen[j, i])
         lm = float(lmask_arr[j, i]) if (lmask_arr is not None and math.isfinite(float(lmask_arr[j, i]))) else 1.0
+        # P13-DA1: Screen surface-sensitive MW window channels (ch 0,1,2,4) over land/coast/sea-ice!
+        is_surface_contaminated = lm > 0.01
+        if not is_surface_contaminated and abs(la) >= 45.0 and n_ch_avail >= 2:
+            tb23_chk = float(bt[j, i, 0])
+            tb31_chk = float(bt[j, i, 1])
+            if math.isfinite(tb23_chk) and math.isfinite(tb31_chk) and tb23_chk >= 230.0 and tb31_chk >= 220.0:
+                is_surface_contaminated = True
         for atms_ch, echo_cid in _ATMS_CH_TO_ECHO.items():
+            if is_surface_contaminated and echo_cid in _mw_surface_window_cids:
+                continue
             ch_idx = atms_ch - 1
             if ch_idx >= n_ch_avail:
                 continue
@@ -4918,6 +4988,9 @@ def parse_gmi_l1c_dataset(
         time_s = (scan_utc.astimezone(timezone.utc) - cycle_utc.astimezone(timezone.utc)).total_seconds()
 
     n_ch_avail = tc.shape[2]
+    # P9-DA1: Read high-frequency GMI S2/Tc group (ch 10..13 -> 0-based 0..3; index 2 = 183.31+-3V = ch 12)
+    tc_s2 = _get_arr("S2/Tc", "Tc_S2")
+    n_ch_s2 = tc_s2.shape[2] if (tc_s2 is not None and tc_s2.ndim == 3 and tc_s2.shape[:2] == (n_scan, n_beam)) else 0
     recs: list[dict[str, Any]] = []
     for j, i in zip(js.tolist(), is_.tolist()):
         if i < edge_skip or i >= (n_beam - edge_skip):
@@ -4925,10 +4998,17 @@ def parse_gmi_l1c_dataset(
         la, lo, zv = float(lat[j, i]), float(lon_n[j, i]), float(zen[j, i])
         lm = float(lmask_arr[j, i]) if (lmask_arr is not None and math.isfinite(float(lmask_arr[j, i]))) else 1.0
         for gmi_ch, echo_cid in _GMI_CH_TO_ECHO.items():
-            ch_idx = gmi_ch - 1
-            if ch_idx >= n_ch_avail:
+            if gmi_ch <= 9:
+                ch_idx = gmi_ch - 1
+                if ch_idx >= n_ch_avail:
+                    continue
+                tbv = float(tc[j, i, ch_idx])
+            elif n_ch_s2 > (gmi_ch - 10):
+                tbv = float(tc_s2[j, i, gmi_ch - 10])
+            elif (gmi_ch - 1) < n_ch_avail:
+                tbv = float(tc[j, i, gmi_ch - 1])
+            else:
                 continue
-            tbv = float(tc[j, i, ch_idx])
             if not (math.isfinite(tbv) and 100.0 <= tbv <= 340.0):
                 continue
             recs.append({
@@ -5172,6 +5252,7 @@ def fetch_microwave_obs(
                     "All_Data/ATMS-SDR-GEO_All/Longitude",
                     "All_Data/ATMS-SDR-GEO_All/SatelliteZenithAngle",
                     "All_Data/ATMS-SDR-GEO_All/QF1_ATMSSDRGEO",
+                    "All_Data/ATMS-SDR-GEO_All/LandSeaMask",
                 ],
             )
         finally:
@@ -5225,6 +5306,9 @@ def fetch_microwave_obs(
         qf_a = gdata.get("All_Data/ATMS-SDR-GEO_All/QF1_ATMSSDRGEO")
         if qf_a is not None:
             arrs["QF1_ATMSSDRGEO"] = np.asarray(qf_a, dtype=np.float64)
+        lsm_a = gdata.get("All_Data/ATMS-SDR-GEO_All/LandSeaMask")
+        if lsm_a is not None:
+            arrs["LandSeaMask"] = np.asarray(lsm_a, dtype=np.float64)
         return parse_atms_sdr_dataset(
             arrs, bbox, satellite=sat_short, cycle_utc=target_utc, scan_utc=kdt,
             thin_km=thin_km, max_zenith_deg=max_zenith_deg or 50.0, edge_skip=edge_skip,

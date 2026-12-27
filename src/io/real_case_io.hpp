@@ -61,6 +61,7 @@ struct FusedRadarConfig {
     int  clear_air_dbz_stride     = 16;    // Clear-air no-precip stride (~32 km on 2 km grid)
     double sigma_clear_air_dbz    = 8.0;   // Clear-air 0 dBZ observation error [dBZ]
     double nudge_weight   = 0.25;    // Spin-up weight in [0, 1] for apply_fused_radar_nudging
+    double stratiform_qv_weight = -1.0; // RAD-DA2: < 0 uses legacy (w_nudge >= 0.75 ? 1.0 : 0.0)
     double clear_air_z_min_m = 600.0; // Min AGL height [m] for confirmed clear-air qv cap
     double clear_air_qv_cap_rh = 0.85; // Max mixed-phase RH in confirmed clear-air columns aloft
 };
@@ -200,6 +201,7 @@ private:
 
     // Optional ECHO_COMPACT_LBC_V1 layout (4 full-res rim strips + coarse synoptic interior)
     bool is_compact_ = false;
+    bool th_is_pert_ = false;  // P2-DA4: true when compact LBC stores theta_p = theta - theta_bar
     int n_rim_ = 0;
     int ny_syn_ = 0;
     int nx_syn_ = 0;
@@ -349,9 +351,11 @@ struct Balanced3DVarConfig {
     double ua_corr_dz_m            = 750.0;   // Vertical cluster thickness for dense 3D UA [m]
     double ua_r_inflate_max        = 10.0;    // Cap on 3D UA spatial-cluster R variance inflation factor
     double ua_fgat_r_inflate       = 2.0;     // Cycled FGAT leg R variance inflation for hourly 3D UA
+    double ua_qv_r_inflate_max     = 2.5;     // DA-UA-QV: Decoupled spatial R-inflation cap for Qv3D (RAOB/WVSS-II)
+    double ua_qv_fgat_r_inflate    = 1.25;    // DA-UA-QV: Decoupled FGAT R-inflation for Qv3D
     double fgat_syn_b_scale        = 0.52;    // Cycled FGAT leg 3D synoptic B variance damping (1.0 on cold start)
     double fgat_sfc_b_scale        = 0.85;    // Cycled FGAT leg 2D surface B variance damping (1.0 on cold start)
-    double fgat_cg_rel_tol         = 0.075;   // Morozov discrepancy RPCG tolerance on cycled FGAT legs
+    double fgat_cg_rel_tol         = 0.12;    // WIND-DA4: Morozov discrepancy RPCG tolerance on cycled FGAT legs
 
     // Automatic AMV / Mesonet QC preprocessing before variational solve
     bool   enable_amv_meso_qc = true;
@@ -550,6 +554,8 @@ struct LatentHeatingIAUConfig {
     double strat_w_up_zero           = 1.0;    // Shut off stratiform maintenance when w_c >= 1.0 m/s
     double strat_z_min_m             = 1500.0; // Strictly aloft [m AGL] (zero PBL/T2m/EML-cap impact)
     double strat_qv_tau_s            = 1800.0; // Sub-saturated qv maintenance timescale [s] toward RH_target = 0.86..0.93
+    // RAD-DA3: Strictly causal half-cosine decay 1 -> 0 from t0 over [0, duration_s] (03:00Z MRMS handoff)
+    bool   decay_from_t0             = false;
 };
 
 class RadarLatentHeatingIAU {

@@ -1883,11 +1883,13 @@ void test_part8_v53_wave5_seams() {
         const double alb_g_fresh = 1.0 - g_net_v5_f / std::max(1.0, g_dn_v5_f);
         const double alb_g_aged  = 1.0 - g_net_v5_a / std::max(1.0, g_dn_v5_a);
 
+        // v5.3.8 NCH-R4: snow_age_days() is unconditionally active in CGrid & Gale3D (matches surface_layer.cpp)
         check_cond(c_dn_v5_f > 200.0 && g_dn_v5_f > 200.0 &&
-                   c_net_off_f == c_net_off_a && g_net_off_f == g_net_off_a &&
+                   c_net_off_f == c_net_v5_f && c_net_off_a == c_net_v5_a &&
+                   g_net_off_f == g_net_v5_f && g_net_off_a == g_net_v5_a &&
                    std::abs(alb_c_fresh - 0.82) < 0.01 && std::abs(alb_c_aged - 0.552) < 0.01 &&
                    std::abs(alb_g_fresh - 0.82) < 0.01 && std::abs(alb_g_aged - 0.552) < 0.01,
-                   "snow_age_days() radiation seam active in CGrid & Gale3D (incl. RAD-2) with 0-ULP default-off parity",
+                   "snow_age_days() radiation seam active in CGrid & Gale3D (incl. RAD-2) with NCH-R4 unified parity",
                    "CGrid alb=" + std::to_string(alb_c_fresh) + "/" + std::to_string(alb_c_aged) +
                    ", Gale3D alb=" + std::to_string(alb_g_fresh) + "/" + std::to_string(alb_g_aged));
     }

@@ -288,6 +288,10 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
     constexpr bool has_rad_tend   = requires(const PBLColumnAccessor& c) { c.rad_tend(0); };
     constexpr bool has_latent_sfc = requires(const PBLColumnAccessor& c) { c.latent_sfc(); };
     constexpr bool has_spp_edmf   = requires(const PBLColumnAccessor& c) { c.spp_edmf_ent(); };
+    constexpr bool has_land_mask  = requires(const PBLColumnAccessor& c) { c.land_mask(); };
+    constexpr bool has_z0_land    = requires(const PBLColumnAccessor& c) { c.z0_land(); };
+    constexpr bool has_smoke_acc  = requires(PBLColumnAccessor& c) { c.q_smoke(0); };
+    constexpr bool has_smoke_flag = requires(const PBLColumnAccessor& c) { c.has_smoke(); };
 
     // Scratch backed by either LocalPBLScalarScratch (CPU) or warp-strided SmemPBLScalarScratch (GPU)
 
@@ -341,6 +345,8 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
     Real z_prev = Kokkos::max(Real(5.0), col.z_s(0) - z_sfc);
     Real rib_prev = Real(0.0);
     Real rib_grnd_prev = Real(0.0);
+    const Real f_uns_rib = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (wtv0 + Real(1.0e-4)) * Real(5000.0)));
+    const Real rib_crit_grnd = Real(0.16) + Real(0.09) * f_uns_rib;
     bool found_pbl = false;
     bool found_pbl_grnd = false;
     for (int k = 1; k < nz; ++k) {
@@ -349,8 +355,9 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         Real th_k  = col.th_bar(k) + col.thp(k);
         Real qv_k  = has_moist ? Kokkos::max(Real(0.0), col.qv(k)) : Real(0.0);
         Real qc_kh = has_moist ? Kokkos::max(Real(0.0), static_cast<Real>(col.qc(k))) : Real(0.0);
-        Real thv_k = th_k * (Real(1.0) + rv_m1 * qv_k);
-        if (has_moist && qc_kh > Real(1.0e-7) && qc_kh <= Real(1.2e-3) && z_agl <= Real(2500.0)) {
+        Real thv_k = th_k * (Real(1.0) + rv_m1 * qv_k - qc_kh);
+        if (has_moist && (wtv0 > Real(0.0) || qc0 > Real(1.0e-6)) &&
+            qc_kh > Real(1.0e-7) && qc_kh <= Real(1.2e-3) && z_agl <= Real(2500.0)) {
             Real pi_kh  = Kokkos::max(Real(0.2), col.pi_bar(k) + col.pip(k));
             Real thl_kh = th_k - (lv_r / (cp_r * pi_kh)) * qc_kh;
             thv_k = thl_kh * (Real(1.0) + rv_m1 * (qv_k + qc_kh));
@@ -377,9 +384,9 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         if (!found_pbl_grnd) {
             Real spd2_grnd = uk * uk + vk * vk + Real(1.0) + w_boost2;
             Real rib_grnd = buoy_num / spd2_grnd;
-            if (rib_grnd >= Real(0.25)) {
+            if (rib_grnd >= rib_crit_grnd) {
                 Real denom = Kokkos::max(Real(1.0e-6), rib_grnd - rib_grnd_prev);
-                Real frac  = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.25) - rib_grnd_prev) / denom));
+                Real frac  = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (rib_crit_grnd - rib_grnd_prev) / denom));
                 Real z_int = z_prev + frac * (z_agl - z_prev);
                 h_pbl_grnd = Kokkos::max(Real(100.0), z_int);
                 found_pbl_grnd = true;
@@ -409,6 +416,30 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
     Real gamma_q = (has_moist && wtv0 > Real(0.0) && wq0 > Real(0.0) && h_pbl > Real(50.0))
                        ? (p_nl * Kokkos::min(Real(5.0e-6), Real(6.8) * wq0 / (Kokkos::max(Real(0.5), ws_mix) * h_pbl)))
                        : Real(0.0);
+
+    // v5.3.8 WIND-PBL1: Galilean-invariant surface-roughness coupling f_rough (0-ULP on water / Test 12.2
+    // and 0-ULP on Galilean-shifted Test 23.3) for countergradient-consistent CBL momentum mixing.
+    Real f_rough = Real(1.0);
+    if constexpr (has_land_mask) {
+        const Real f_land = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), col.land_mask()));
+        if constexpr (has_z0_land) {
+            const Real z1_cbl  = Kokkos::max(Real(5.0), col.z_s(0) - z_sfc);
+            const Real cd_sqrt = kappa / Kokkos::log(Kokkos::max(Real(2.0), z1_cbl / Kokkos::max(Real(1.0e-4), col.z0_land())));
+            const Real t_rough = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (cd_sqrt - Real(0.052)) / Real(0.030)));
+            f_rough = f_land * t_rough * t_rough * (Real(3.0) - Real(2.0) * t_rough);
+        } else {
+            f_rough = f_land;
+        }
+    }
+    const Real wstar_s = (wtv0 > Real(0.0) && wt0 > Real(0.0))
+                             ? Kokkos::cbrt((g_r / thv0_s) * wt0 * h_pbl)
+                             : Real(0.0);
+    const Real ws3  = wstar_s * wstar_s * wstar_s;
+    const Real us_s = Real(2.4) * us;
+    const Real f_cmt = (ws3 > Real(0.0) && f_rough > Real(0.0))
+                           ? (f_rough * ws3 / Kokkos::max(Real(1.0e-6), ws3 + us_s * us_s * us_s))
+                           : Real(0.0);
+    const Real gamma_thv = gamma_c + rv_m1 * Kokkos::max(Real(140.0), th0) * gamma_q;
 
     // Pass 1: Evolve prognostic 1.5-order TKE, blend Shin-Hong/YSU CBL K-profile, check cloud presence,
     //         using a sliding 3-register vertical window (cuts u,v,thp,qv HBM3 reads 3x!) AND
@@ -529,15 +560,40 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         Real e_old  = Kokkos::max(e_floor, col.tke(k));
         Real sqrt_e = Kokkos::sqrt(e_old);
 
+        // v5.3.8 WIND-SBL2 & WIND-PBL1: Momentum buoyancy frequency n2_mom (leaves scalar n2/Kh 0-ULP untouched):
+        //   - At k==0 in nocturnal SBL (wtv0 < 0): include 0->z1 MOST surface-inversion N^2 parity.
+        //   - Inside active continental CBL (in_cbl_k && f_cmt > 0): subtract countergradient gamma_thv
+        //     so Pass-2 countergradient warming is not treated as a stable inversion for momentum Km.
+        Real n2_mom = n2;
+        if (k == 0 && has_sfc && wtv0 < Real(0.0)) {
+            const Real zeta_1 = Kokkos::min(
+                Real(2.8),
+                -(kappa * g_r * z_agl * wtv0) / (thv0_s * Kokkos::max(Real(1.0e-4), us * us * us)));
+            const Real n2_sfc = (g_r / thv0_s) * (-wtv0 / Kokkos::max(Real(1.0e-3), kappa * z_agl * us)) *
+                                (Real(1.0) + Real(5.0) * Kokkos::min(Real(1.0), zeta_1));
+            n2_mom = Kokkos::max(n2_mom, n2_sfc);
+        }
+        const bool in_cbl_k = (wtv0 > Real(0.0) && wstar > Real(0.05) && z_agl < h_pbl && h_pbl > Real(50.0));
+        const Real om_sig_k = in_cbl_k ? (Real(1.0) - z_agl / h_pbl) : Real(0.0);
+        if (in_cbl_k && f_cmt > Real(0.0)) {
+            n2_mom = n2 - f_rough * (g_r / thv0_s) * gamma_thv * om_sig_k * om_sig_k;
+        }
+
         // Blackadar + buoyancy + gray-zone scale-aware master mixing length (MYNN l_T ~= 0.08 * h_pbl)
         Real l_sfc = kappa * z_agl;
         Real l_inf = Kokkos::min(Real(120.0), Kokkos::max(Real(15.0), Real(0.08) * h_pbl));
-        Real l_mix = (l_sfc * l_inf) / (l_sfc + l_inf);
+        Real l_mix_base = (l_sfc * l_inf) / (l_sfc + l_inf);
         Real l_gz  = Real(0.25) * dx_eff;
-        l_mix = Kokkos::min(l_mix, l_gz);
+        l_mix_base = Kokkos::min(l_mix_base, l_gz);
+        Real l_mix = l_mix_base;
         if (n2 > Real(1.0e-6)) {
             Real l_buoy = Real(0.76) * sqrt_e / Kokkos::sqrt(n2);
             l_mix = Kokkos::min(l_mix, Kokkos::max(Real(1.5), l_buoy));
+        }
+        Real l_mix_m = l_mix_base;
+        if (n2_mom > Real(1.0e-6)) {
+            Real l_buoy_m = Real(0.76) * sqrt_e / Kokkos::sqrt(n2_mom);
+            l_mix_m = Kokkos::min(l_mix_m, Kokkos::max(Real(1.5), l_buoy_m));
         }
 
         // Operational long-tail MYNN/Louis stable damping for Ri > 0 (neutral/CBL n2 <= 0 untouched):
@@ -548,10 +604,13 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         //     (down from 0.45), and gives net buoyancy destruction (prod <= 0) for all Ri >= 0.39
         //     (down from 1.00), shutting down runaway shear TKE in capping inversions & nocturnal SBLs.
         Real ri_loc = (n2 > Real(0.0)) ? (n2 / Kokkos::max(Real(1.0e-5), shear2)) : Real(0.0);
+        Real ri_mom = (n2_mom > Real(0.0)) ? (n2_mom / Kokkos::max(Real(1.0e-5), shear2)) : Real(0.0);
         Real fm_s   = Real(1.0);
         Real fh_s   = Real(1.0) / Real(0.70);
+        if (n2_mom >= Real(0.0)) {
+            fm_s = Real(1.0) / (Real(1.0) + Real(5.5) * ri_mom);
+        }
         if (n2 >= Real(0.0)) {
-            fm_s = Real(1.0) / (Real(1.0) + Real(5.5) * ri_loc);
             fh_s = Real(1.0) / (Real(0.90) * (Real(1.0) + Real(8.0) * ri_loc));
         }
         // In-cloud turbulent diffusivity caps: keep shallow PBL clouds well-mixed (Kh <= 50 m^2/s),
@@ -561,7 +620,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         const bool deep_cld_k = (in_cloud_k && z_agl > h_pbl);
         const Real km_cap = deep_cld_k ? Real(20.0) : Real(350.0);
         const Real kh_cap = deep_cld_k ? Real(10.0) : (in_cloud_k ? Real(50.0) : Real(400.0));
-        Real km_k = Kokkos::min(km_cap, c_k * l_mix * sqrt_e * fm_s);
+        Real km_k = Kokkos::min(km_cap, c_k * l_mix_m * sqrt_e * fm_s);
         Real kh_k = Kokkos::min(kh_cap, c_k * l_mix * sqrt_e * fh_s);
 
         // TKE shear production minus buoyancy destruction (Ri_crit = 0.31, prod <= 0 for Ri >= 0.39).
@@ -580,6 +639,8 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
                 Real b_rem = b_sfc_d - Kokkos::max(Real(0.0), kh_buoy * n2);
                 if (b_rem > Real(0.0)) prod -= b_rem;
             }
+        } else if (k > 0 && in_cbl_k && f_cmt > Real(0.0)) {
+            prod += f_cmt * p_nl * (g_r / thv0_s) * wt0 * om_sig_k * om_sig_k;
         }
         Real rho_cur = col.rho_bar(k);
         Real dzs_cur = col.dz_s(k);
@@ -602,20 +663,25 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
 
         // Guarded nocturnal SBL & free-troposphere floors: allow realistic nocturnal decoupling
         // when Ri > 0.25 without over-collapsing windy nocturnal layers or steep-terrain shear.
-        Real km_min = (ri_loc > Real(0.25)) ? Real(0.05) : Real(0.15);
-        Real km_upd = Kokkos::max(km_min, Kokkos::min(km_cap, c_k * l_mix * Kokkos::sqrt(e_new) * fm_s));
-        Real kh_min = (ri_loc > Real(0.25)) ? Real(0.015) : Real(0.05);
+        Real km_min = (ri_mom > Real(0.25)) ? Real(0.02) : Real(0.15);
+        Real km_upd = Kokkos::max(km_min, Kokkos::min(km_cap, c_k * l_mix_m * Kokkos::sqrt(e_new) * fm_s));
+        if (k <= 1 && k + 1 < nz) {
+            const Real spd_0 = Kokkos::sqrt(u_c * u_c + v_c * v_c);
+            const Real spd_1 = Kokkos::sqrt(u_p * u_p + v_p * v_p);
+            const Real d_inv = spd_0 - spd_1 - Real(1.0);
+            if (d_inv > Real(0.0)) {
+                const Real dz_kh = Kokkos::max(Real(20.0), z_p - z_c);
+                km_upd = Kokkos::max(km_upd, Kokkos::min(Real(25.0), Real(0.1024) * dz_kh * d_inv));
+            }
+        }
+        const bool above_sbl_clear = (wtv0 <= Real(0.0) && z_agl > h_pbl && !in_cloud_k);
+        Real kh_min = (ri_loc > Real(0.25) || above_sbl_clear) ? Real(0.015) : Real(0.05);
         Real kh_upd = Kokkos::max(kh_min, Kokkos::min(kh_cap, c_k * l_mix * Kokkos::sqrt(e_new) * fh_s));
 
         // Scale-aware convective CBL K-profile for scalars inside z < h_PBL using pure buoyant w*
-        // (never shear u*), keeping momentum Km purely prognostic MYNN TKE so weakly unstable marine
-        // and continental boundary layers retain realistic Ekman backing and 10 m wind speeds.
-        // Locally damped by convective Richardson number Ri_cbl = N_+^2 / (S^2 + (w*/l_cbl)^2)
-        // with MYNN master length l_cbl = max(20, 0.08*h_pbl) and quadratic critical-Ri roll-off
-        // at Ri_c = 0.25: preserves active mixing inside weakly-stratified mixed layers while
-        // sharply suppressing kh_cbl inside capping inversions so dry free-tropospheric air is not
-        // spuriously entrained down into marine & continental boundary layers!
-        if (wtv0 > Real(0.0) && wstar > Real(0.05) && z_agl < h_pbl && h_pbl > Real(50.0)) {
+        // (never shear u*), plus roughness-coupled continental CBL momentum km_cbl (WIND-PBL1;
+        // 0-ULP on marine/water columns via f_rough == 0).
+        if (in_cbl_k) {
             Real sigma  = z_agl / h_pbl;
             Real om_sig = Real(1.0) - sigma;
             Real w_cbl  = Real(0.8434) * wstar;
@@ -629,6 +695,11 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
             }
             Real kh_cbl = f_stab_cbl * (p_loc * kappa * w_cbl * z_agl * om_sig * om_sig) / Real(0.75);
             kh_upd = Kokkos::max(kh_upd, Kokkos::min(kh_cap, kh_cbl));
+            if (f_cmt > Real(0.0)) {
+                Real km_cbl = f_stab_cbl * f_cmt *
+                              (p_loc * kappa * (Real(0.8434) * wstar_s) * z_agl * om_sig * om_sig);
+                km_upd = Kokkos::max(km_upd, Kokkos::min(km_cap, km_cbl));
+            }
         }
 
         col.km(k) = km_upd;
@@ -810,14 +881,12 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
             Real kh_t     = (wtv0 > Real(0.0))
                                 ? ((Real(2.0) * kh_k * kh_next) / Kokkos::max(Real(1.0e-6), kh_k + kh_next))
                                 : (Real(0.5) * (kh_k + kh_next));
-            // v5.3.5 PHYS-P1 + v5.3.6 PHYS-P1b: Bounded Tennekes/YSU sensible-buoyancy CBL-top
-            // inversion entrainment strictly at the capping-inversion interface (z_s(k) <= h_pbl < z_s(k+1))
-            // when wtv0 > 0, wt0 > 0, and sub-inversion layer k is cloud-free (0-ULP on nocturnal SBL,
-            // momentum Km/winds, and Lock stratus-top Sc; w_e <= 0.002 m/s, dry-cliff f_q damping, and
-            // quadratic strong-lid EML seal f_eml protect >= 2.5 K capping inversions from mechanical breach).
+            // v5.3.8 PBL-1: Bounded Tennekes/YSU buoyancy + mechanical shear CBL-top inversion entrainment
+            // strictly at the capping-inversion interface (z_s(k) <= h_pbl < z_s(k+1)) when wtv0 > 0 && wt0 > 0
+            // (0-ULP nocturnal SBL, 0-ULP Test 22.2 warm-ocean cap, strong-lid EML seal f_eml).
             if (wtv0 > Real(0.0) && wt0 > Real(0.0) &&
                 (col.z_s(k) - z_sfc) <= h_pbl && (col.z_s(k + 1) - z_sfc) > h_pbl &&
-                (!has_moist || static_cast<Real>(col.qc(k)) <= Real(1.0e-5))) {
+                (!has_moist || static_cast<Real>(col.qc(k)) <= Real(5.0e-5))) {
                 const Real th_k_raw = col.th_bar(k) + col.thp(k);
                 const Real th_n_raw = col.th_bar(k + 1) + col.thp(k + 1);
                 const Real qv_k_raw = has_moist ? Kokkos::max(Real(0.0), col.qv(k)) : Real(0.0);
@@ -825,15 +894,16 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
                 const Real dthv_ent = th_n_raw * (Real(1.0) + rv_m1 * qv_n_raw) -
                                       th_k_raw * (Real(1.0) + rv_m1 * qv_k_raw);
                 if (dthv_ent > Real(0.4)) {
-                    const Real t_inv    = Kokkos::min(Real(1.0), (dthv_ent - Real(0.4)) / Real(0.6));
-                    const Real f_inv    = t_inv * t_inv * (Real(3.0) - Real(2.0) * t_inv);
-                    const Real dqv_d    = Kokkos::max(Real(0.0), qv_k_raw - qv_n_raw);
-                    const Real f_q      = Real(1.0) / (Real(1.0) + dqv_d / Real(1.5e-3));
-                    const Real dthv_lid = Kokkos::max(Real(0.0), dthv_ent - Real(1.8));
-                    const Real f_eml    = Real(1.0) / (Real(1.0) + dthv_lid * dthv_lid);
-                    const Real w_ent    = f_inv * f_q * f_eml *
-                                          Kokkos::min(Real(0.002),
-                                                      Real(0.12) * wt0 / Kokkos::max(Real(1.0), dthv_ent));
+                    const Real t_inv     = Kokkos::min(Real(1.0), (dthv_ent - Real(0.4)) / Real(0.6));
+                    const Real f_inv     = t_inv * t_inv * (Real(3.0) - Real(2.0) * t_inv);
+                    const Real dqv_d     = Kokkos::max(Real(0.0), qv_k_raw - qv_n_raw);
+                    const Real f_q       = Real(1.0) / (Real(1.0) + dqv_d / Real(1.5e-3));
+                    const Real dthv_lid  = Kokkos::max(Real(0.0), dthv_ent - Real(1.6));
+                    const Real f_eml     = Real(1.0) / (Real(1.0) + Real(1.5) * dthv_lid * dthv_lid);
+                    const Real shear_ent = Real(5.0) * (us * us * us) * thv0_s /
+                                           (g_r * Kokkos::max(Real(80.0), h_pbl));
+                    const Real w_e_raw   = (Real(0.18) * wt0 + shear_ent) / Kokkos::max(Real(0.75), dthv_ent);
+                    const Real w_ent     = f_inv * f_q * f_eml * Kokkos::min(Real(0.006), w_e_raw);
                     kh_t = Kokkos::max(kh_t, w_ent * Kokkos::max(Real(1.0), col.dz_w(k + 1)));
                 }
             }
@@ -1079,6 +1149,53 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
             }
         }
     }
+
+    // Pass 2c (v5.3.8 P12-PHYS1): Optional zero-cost PBL Kh vertical mixing for wildfire smoke tracer
+    // (0 HBM3 reads when has_smoke == false; reuses scr.c_p / scr.d_th with exact mass conservation).
+    if constexpr (has_smoke_acc) {
+        bool col_do_smoke = true;
+        if constexpr (has_smoke_flag) col_do_smoke = col.has_smoke();
+        if (col_do_smoke) {
+            g_prev = Real(0.0);
+            rho_k  = col.rho_bar(0);
+            kh_k   = scr.kh_col(0);
+            for (int k = 0; k <= k_top_sc; ++k) {
+                Real inv_cap = Real(1.0) / Kokkos::max(Real(1.0e-4), rho_k * col.dz_s(k));
+                Real a_k = (k > 0) ? (-dt_r * g_prev * inv_cap) : Real(0.0);
+                Real c_k_mat = Real(0.0);
+                if (k < k_top_sc) {
+                    Real rho_next = col.rho_bar(k + 1);
+                    Real kh_next  = scr.kh_col(k + 1);
+                    Real kh_t = (wtv0 > Real(0.0))
+                                    ? ((Real(2.0) * kh_k * kh_next) / Kokkos::max(Real(1.0e-6), kh_k + kh_next))
+                                    : (Real(0.5) * (kh_k + kh_next));
+                    Real g_t = Real(0.5) * (rho_k + rho_next) * kh_t / Kokkos::max(Real(1.0), col.dz_w(k + 1));
+                    c_k_mat = -dt_r * g_t * inv_cap;
+                    g_prev  = g_t;
+                    rho_k   = rho_next;
+                    kh_k    = kh_next;
+                }
+                Real b_k = Real(1.0) - a_k - c_k_mat;
+                Real rhs_smk = Kokkos::max(Real(0.0), static_cast<Real>(col.q_smoke(k)));
+                if (k == 0) {
+                    Real inv_b = Real(1.0) / Kokkos::max(Real(1.0e-6), b_k);
+                    scr.c_p(0)  = c_k_mat * inv_b;
+                    scr.d_th(0) = rhs_smk * inv_b;
+                } else {
+                    Real inv_den = Real(1.0) / Kokkos::max(Real(1.0e-6), b_k - a_k * scr.c_p(k - 1));
+                    scr.c_p(k)  = c_k_mat * inv_den;
+                    scr.d_th(k) = (rhs_smk - a_k * scr.d_th(k - 1)) * inv_den;
+                }
+            }
+            using SmokeT = std::remove_cvref_t<decltype(col.q_smoke(0))>;
+            Real smk_next = scr.d_th(k_top_sc);
+            col.q_smoke(k_top_sc) = static_cast<SmokeT>(Kokkos::max(Real(0.0), smk_next));
+            for (int k = k_top_sc - 1; k >= 0; --k) {
+                smk_next = scr.d_th(k) - scr.c_p(k) * smk_next;
+                col.q_smoke(k) = static_cast<SmokeT>(Kokkos::max(Real(0.0), smk_next));
+            }
+        }
+    }
 }
 
 // Backward-compatible default entry point (thread-local stack scratch, ideal for CPU OpenMP & unit tests)
@@ -1156,7 +1273,8 @@ ECHO_INLINE void step_pbl_momentum_column_impl(MomColumnAccessor& col, MomScratc
         if (k < k_top) {
             Real rho_next = static_cast<Real>(col.rho(k + 1));
             Real km_next  = static_cast<Real>(col.km(k + 1));
-            Real g_t = Real(0.25) * (rho_k + rho_next) * (km_k + km_next) / Kokkos::max(Real(1.0), static_cast<Real>(col.dz_w(k + 1)));
+            Real km_t = (Real(2.0) * km_k * km_next) / Kokkos::max(Real(1.0e-6), km_k + km_next);
+            Real g_t = Real(0.5) * (rho_k + rho_next) * km_t / Kokkos::max(Real(1.0), static_cast<Real>(col.dz_w(k + 1)));
             c_k    = -dt_r * g_t * inv_cap;
             g_prev = g_t;
             rho_k  = rho_next;

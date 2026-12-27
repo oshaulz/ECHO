@@ -9,6 +9,7 @@
 #include "core/types.hpp"
 #include "dynamics/boundary.hpp"
 #include "ensemble/letkf.hpp"
+#include "io/radar_p3_inverse.hpp"
 #include "physics/microphysics/p3.hpp"
 #include "physics/surface/surface_column.hpp"
 #include <cmath>
@@ -101,14 +102,17 @@ ECHO_INLINE void scale_p3_moment_cell(const V4S& view, int e, int k, int gj, int
     view(e, k, gj, gi) = StorageReal((Kokkos::isfinite(nxt) && nxt > 1.0e-15f) ? nxt : 0.0f);
 }
 
-// Moment-preserving proportional condensate & moisture attenuation: scales mass, number, and rime
-// moments identically by (1 - alpha_clr) so mean particle mass q/n and rime density qir/bir are invariant.
+// Moment-preserving proportional condensate & moisture attenuation: scales mass, number, rime,
+// and 3M 6th-moment Zi identically by (1 - alpha_clr) so mean particle mass q/n, rime density qir/bir,
+// and Gamma shape mu_i are invariant (P3-DA1).
 template <typename V4, typename V4S>
 ECHO_INLINE bool atten_cloud_cell(int e, int k, int gj, int gi, Real alpha_clr, Real qcap,
                                   bool cap_qv, bool clear_rain, bool has_2cat,
+                                  bool has_3mom, bool has_3mom_cat2,
                                   const V4& qv, const V4S& qc, const V4S& nc, const V4S& qr, const V4S& nr,
                                   const V4S& qi, const V4S& qir, const V4S& bir, const V4S& ni,
-                                  const V4S& qi2, const V4S& qir2, const V4S& bir2, const V4S& ni2) {
+                                  const V4S& qi2, const V4S& qir2, const V4S& bir2, const V4S& ni2,
+                                  const V4S& zi1, const V4S& zi2) {
     const float a_f = Kokkos::max(0.0f, Kokkos::min(1.0f, static_cast<float>(alpha_clr)));
     if (a_f <= 1.0e-5f) return false;
     const float keep = (a_f >= 0.99999f) ? 0.0f : (1.0f - a_f);
@@ -123,11 +127,17 @@ ECHO_INLINE bool atten_cloud_cell(int e, int k, int gj, int gi, Real alpha_clr, 
     scale_p3_moment_cell(qir, e, k, gj, gi, keep);
     scale_p3_moment_cell(bir, e, k, gj, gi, keep);
     scale_p3_moment_cell(ni,  e, k, gj, gi, keep);
+    if (has_3mom) {
+        scale_p3_moment_cell(zi1, e, k, gj, gi, keep);
+    }
     if (has_2cat) {
         scale_p3_moment_cell(qi2,  e, k, gj, gi, keep);
         scale_p3_moment_cell(qir2, e, k, gj, gi, keep);
         scale_p3_moment_cell(bir2, e, k, gj, gi, keep);
         scale_p3_moment_cell(ni2,  e, k, gj, gi, keep);
+        if (has_3mom_cat2) {
+            scale_p3_moment_cell(zi2, e, k, gj, gi, keep);
+        }
     }
     if (clear_rain) {
         scale_p3_moment_cell(qr, e, k, gj, gi, keep);
@@ -141,10 +151,12 @@ ECHO_INLINE bool atten_cloud_cell(int e, int k, int gj, int gi, Real alpha_clr, 
 }
 
 template <typename V4, typename V4S>
-ECHO_INLINE bool clear_cloud_cell(int e, int k, int gj, int gi, Real qcap, bool cap_qv, bool clear_rain, bool has_2cat,
+ECHO_INLINE bool clear_cloud_cell(int e, int k, int gj, int gi, Real qcap, bool cap_qv, bool clear_rain,
+                                  bool has_2cat, bool has_3mom, bool has_3mom_cat2,
                                   const V4& qv, const V4S& qc, const V4S& nc, const V4S& qr, const V4S& nr,
                                   const V4S& qi, const V4S& qir, const V4S& bir, const V4S& ni,
-                                  const V4S& qi2, const V4S& qir2, const V4S& bir2, const V4S& ni2) {
+                                  const V4S& qi2, const V4S& qir2, const V4S& bir2, const V4S& ni2,
+                                  const V4S& zi1, const V4S& zi2) {
     const bool hit = (static_cast<Real>(qc(e, k, gj, gi)) > Real(1.0e-7) ||
                       static_cast<Real>(qi(e, k, gj, gi)) > Real(1.0e-7) ||
                       (has_2cat && static_cast<Real>(qi2(e, k, gj, gi)) > Real(1.0e-7)) ||
@@ -152,9 +164,15 @@ ECHO_INLINE bool clear_cloud_cell(int e, int k, int gj, int gi, Real qcap, bool 
     qc(e, k, gj, gi)  = StorageReal(0.0f); nc(e, k, gj, gi)  = StorageReal(0.0f);
     qi(e, k, gj, gi)  = StorageReal(0.0f); qir(e, k, gj, gi) = StorageReal(0.0f);
     bir(e, k, gj, gi) = StorageReal(0.0f); ni(e, k, gj, gi)  = StorageReal(0.0f);
+    if (has_3mom) {
+        zi1(e, k, gj, gi) = StorageReal(0.0f);
+    }
     if (has_2cat) {
         qi2(e, k, gj, gi)  = StorageReal(0.0f); qir2(e, k, gj, gi) = StorageReal(0.0f);
         bir2(e, k, gj, gi) = StorageReal(0.0f); ni2(e, k, gj, gi)  = StorageReal(0.0f);
+        if (has_3mom_cat2) {
+            zi2(e, k, gj, gi) = StorageReal(0.0f);
+        }
     }
     if (clear_rain) { qr(e, k, gj, gi) = StorageReal(0.0f); nr(e, k, gj, gi) = StorageReal(0.0f); }
     if (cap_qv && qv(e, k, gj, gi) > qcap) qv(e, k, gj, gi) = qcap;
@@ -260,7 +278,11 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
                 if (Kokkos::abs(dt2) >= Real(1.0e-7)) {
                     const bool has_snow = (swe > Real(1.0));
                     const bool is_daytime = (Kokkos::isfinite(swd) && swd > Real(50.0));
-                    const Real t_soil_cap = has_snow ? t0_r : Real(340.0);
+                    // SNOW-1 (NCH-A2): Fractional-snow melting cap matching load_init_netcdf:2015
+                    // so thin marginal snowpacks do not freeze warm bare-soil fractions to 273.15 K.
+                    const Real f_sn = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), swe / Real(25.0)));
+                    const Real t_snow_cap = (f_sn >= Real(0.999)) ? t0_r : (t0_r + (Real(1.0) - f_sn) * Real(66.85));
+                    const Real t_soil_cap = has_snow ? t_snow_cap : Real(340.0);
                     const Real t_skin_cap = (f_land > Real(0.99)) ? t_soil_cap : Real(340.0);
                     const Real noct_inv_damp = (!has_snow && !is_daytime && dt2 < Real(0.0)) ? Real(0.5) : Real(1.0);
                     const Real w_s0 = (has_snow || is_daytime) ? Real(0.75) : (Real(0.45) * noct_inv_damp);
@@ -404,6 +426,8 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
     const Real inv_ne = Real(1.0) / static_cast<Real>(ne);
     const Real p0_r = static_cast<Real>(phys::p0), cp_rd = static_cast<Real>(phys::cp / phys::Rd);
     const bool has_2cat = state.has_p3_2cat();
+    const bool has_3mom = state.has_p3_3mom();
+    const bool has_3mom_cat2 = state.has_p3_3mom_cat2();
     auto z_s = grid.z_s; auto z_w = grid.z_w; auto x_s = grid.x_s; auto x_u = grid.x_u;
     auto y_s = grid.y_s; auto y_v = grid.y_v; auto htopo = grid.h_topo;
     auto thbar = ref.theta_bar; auto pibar = ref.pi_bar;
@@ -412,6 +436,7 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
     auto qv = state.qv; auto qc = state.qc; auto nc = state.nc; auto qr = state.qr; auto nr = state.nr;
     auto qi = state.qi; auto qir = state.qir; auto bir = state.bir; auto ni = state.ni;
     auto qi2 = state.qi2; auto qir2 = state.qir2; auto bir2 = state.bir2; auto ni2 = state.ni2;
+    auto zi1 = state.zi1; auto zi2 = state.zi2;
 
     detail::CloudStatsAccum acc;
     Kokkos::parallel_reduce(
@@ -575,8 +600,9 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                     for (int e = 0; e < ne; ++e) {
                         const Real pi_k = Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
                         const Real qcap = Real(0.90) * detail::cloud_qsat_at((thbar(k, gj, gi) + thp(e, k, gj, gi)) * pi_k, pi_k, p0_r, cp_rd);
-                        if (detail::atten_cloud_cell(e, k, gj, gi, static_cast<Real>(alpha_goes_k), qcap, cap_qv_k, true, has_2cat,
-                                                     qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2))
+                        if (detail::atten_cloud_cell(e, k, gj, gi, static_cast<Real>(alpha_goes_k), qcap, cap_qv_k, true,
+                                                     has_2cat, has_3mom, has_3mom_cat2,
+                                                     qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2))
                             goes_cleared = true;
                     }
                 }
@@ -600,9 +626,13 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                                             (z_top_ir_tol >= Real(0.0))
                                                 ? Kokkos::max(Real(0.0), z_top_ir_tol - Real(1500.0))
                                                 : Real(2200.0));
-                } else if (goes_valid && t_ref_ir > Real(180.0) && bt < t_ref_ir - Real(8.5) &&
-                           z_top_ir_tol >= Real(600.0)) {
-                    z_cap_clr = Kokkos::min(Real(3658.0), Kokkos::max(Real(600.0), z_top_ir_tol - Real(650.0)));
+                } else if (goes_valid && t_ref_ir > Real(180.0) && bt < t_ref_ir - Real(7.5)) {
+                    const Real z_ir_ref = (z_top_ir_blk >= Real(0.0))
+                                              ? z_top_ir_blk
+                                              : Kokkos::max(Real(0.0), z_top_ir_tol - Real(600.0));
+                    if (z_ir_ref >= Real(550.0)) {
+                        z_cap_clr = Kokkos::min(Real(3658.0), Kokkos::max(Real(500.0), z_ir_ref - Real(550.0)));
+                    }
                 }
                 const Real z_cap  = is_clr ? z_cap_clr : Kokkos::min(Real(3658.0), Real(0.80) * z_cb_gc);
                 const Real rh_cap = is_clr ? Real(0.90) : Real(0.92);
@@ -616,8 +646,9 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                     for (int e = 0; e < ne; ++e) {
                         const Real pi_k = Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
                         const Real qcap = rh_cap * detail::cloud_qsat_at((thbar(k, gj, gi) + thp(e, k, gj, gi)) * pi_k, pi_k, p0_r, cp_rd);
-                        if (detail::atten_cloud_cell(e, k, gj, gi, alpha_clr, qcap, cap_qv_k, is_clr, has_2cat,
-                                                     qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2))
+                        if (detail::atten_cloud_cell(e, k, gj, gi, alpha_clr, qcap, cap_qv_k, is_clr,
+                                                     has_2cat, has_3mom, has_3mom_cat2,
+                                                     qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2))
                             metar_cleared = true;
                     }
                 }
@@ -715,7 +746,8 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                             const Real pi_k   = Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
                             const Real T_k    = (thbar(k, gj, gi) + thp(e, k, gj, gi)) * pi_k;
                             const Real qs_k   = detail::cloud_qsat_at(T_k, pi_k, p0_r, cp_rd);
-                            const Real q_tgt  = Real(0.95) * qs_k;
+                            // NCH-A1: Exact 1.00 * qsat equilibrium so Step-1 P3 does not evaporate built stratus.
+                            const Real q_tgt  = Real(1.00) * qs_k;
                             if (qv(e, k, gj, gi) < q_tgt) {
                                 qv(e, k, gj, gi) = qv(e, k, gj, gi) + a_b3 * (q_tgt - qv(e, k, gj, gi));
                             }
@@ -731,8 +763,13 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                                 const Real qi_tgt = Real(1.0e-4) * a_b3;
                                 const Real ni_tgt = Real(1.0e4)  * a_b3;
                                 if (static_cast<Real>(qi(e, k, gj, gi)) < qi_tgt) {
+                                    const Real ni_new = Kokkos::max(static_cast<Real>(ni(e, k, gj, gi)), ni_tgt);
                                     qi(e, k, gj, gi) = StorageReal(qi_tgt);
-                                    ni(e, k, gj, gi) = StorageReal(Kokkos::max(static_cast<Real>(ni(e, k, gj, gi)), ni_tgt));
+                                    ni(e, k, gj, gi) = StorageReal(ni_new);
+                                    if (has_3mom) {
+                                        zi1(e, k, gj, gi) = StorageReal(radar_p3::diagnose_p3_zi(
+                                            static_cast<double>(qi_tgt), 0.0, 0.0, static_cast<double>(ni_new), 0.0));
+                                    }
                                     built = true;
                                 }
                             }

@@ -584,6 +584,7 @@ def write_echo_init(path: Path, preset, fields: dict, *, dataset_cls=None) -> No
         nc.v532_snow_init = 1
         nc.v536_snow_init = 1
         nc.v537_init_repaired = 1
+        nc.v538_init_repaired = 1
         if int(fields.get("v537_smap_stamped", 0)) == 1:
             nc.v537_smap_stamped = 1
         if int(fields.get("v534_coastal_mask", 0)) == 1:
@@ -591,13 +592,13 @@ def write_echo_init(path: Path, preset, fields: dict, *, dataset_cls=None) -> No
         if int(fields.get("v535_binary_coast", 1)) == 1 and int(fields.get("v534_coastal_mask", 0)) != 1:
             nc.v535_binary_coast = 1
 
-        for v3 in ("u", "v", "theta", "qv", "pi_p"):
+        for v3 in ("u", "v", "theta", "qv", "pi_p", "q_smoke"):
             if v3 in fields:
                 var = nc.createVariable(v3, "f4", ("z", "y", "x"))
                 var[:] = fields[v3].astype(np.float32)
 
         for v2 in (
-            "h_topo", "land_mask", "sst", "ice_frac", "p_sfc",
+            "h_topo", "sigma_h", "land_mask", "sst", "ice_frac", "p_sfc",
             "z0_land", "albedo_land", "emiss_land", "soil_avail",
             "slope_x", "slope_y", "sky_view",
             "gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type",
@@ -739,12 +740,13 @@ def collect_wave5_sat_obs(
     fetch_microwave: bool = True,
     gpsro_files: list[str | Path] | None = None,
     microwave_files: list[str | Path] | None = None,
+    cache_dir: str | Path | None = None,
 ) -> list[dict]:
     """Collect Wave 5.1 public satellite sounder observations (COSMIC-2/NESDIS GPS-RO + JPSS ATMS / GPM GMI)."""
     rows: list[dict] = []
     if fetch_gpsro:
         try:
-            ro = fetch_gpsro_obs(bbox, cycle_utc=cycle_utc, local_files=gpsro_files)
+            ro = fetch_gpsro_obs(bbox, cycle_utc=cycle_utc, local_files=gpsro_files, cache_dir=cache_dir)
             rows.extend(ro)
             if ro:
                 print(f"[echo-prep] Fetched {len(ro)} COSMIC-2/NESDIS GPS-RO bending-angle observations")
@@ -752,7 +754,7 @@ def collect_wave5_sat_obs(
             print(f"[echo-prep] Warning: GPS-RO fetch failed ({exc})")
     if fetch_microwave:
         try:
-            mw = fetch_microwave_obs(bbox, cycle_utc=cycle_utc, local_files=microwave_files)
+            mw = fetch_microwave_obs(bbox, cycle_utc=cycle_utc, local_files=microwave_files, cache_dir=cache_dir)
             rows.extend(mw)
             if mw:
                 print(f"[echo-prep] Fetched {len(mw)} polar-orbiter microwave ATMS/GMI observations")
@@ -924,7 +926,12 @@ def write_echo_compact_lbc(
         vt = nc.createVariable("time_s", "f8", ("time",))
         vt[:] = np.asarray(times_s, dtype=np.float64)
 
-        compact_vars = ("u", "v", "theta", "qv", "pi_p") if (packed and "pi_p_syn" in packed[0]) else ("u", "v", "theta", "qv")
+        compact_vars = ["u", "v", "theta", "qv"]
+        if packed and "theta_p_syn" in packed[0]:
+            compact_vars.append("theta_p")
+            nc.has_theta_p = 1
+        if packed and "pi_p_syn" in packed[0]:
+            compact_vars.append("pi_p")
         for name in compact_vars:
             vs = nc.createVariable(f"{name}_syn", "f4", ("time", "z", "y_syn", "x_syn"), zlib=True, complevel=1)
             for ti, pk in enumerate(packed):
@@ -1053,7 +1060,7 @@ def _load_compatible_existing_lbc_slices(
                     exp_nys = len(range(0, preset.ny, max(1, int(stride_syn))))
                     if (nz, nys, nxs) != (int(preset.nz), exp_nys, exp_nxs):
                         return {}
-                    vnames = [v for v in ("u", "v", "theta", "qv", "pi_p") if f"{v}_syn" in f]
+                    vnames = [v for v in ("u", "v", "theta", "theta_p", "qv", "pi_p") if f"{v}_syn" in f]
                     if not {"u", "v", "theta", "qv"}.issubset(vnames):
                         return {}
                     for ti, ts in enumerate(ts_arr):
@@ -1069,7 +1076,7 @@ def _load_compatible_existing_lbc_slices(
                 else:
                     if tuple(f["u"].shape[1:]) != (int(preset.nz), int(preset.ny), int(preset.nx)):
                         return {}
-                    vnames = [v for v in ("u", "v", "theta", "qv", "pi_p") if v in f]
+                    vnames = [v for v in ("u", "v", "theta", "theta_p", "qv", "pi_p") if v in f]
                     if not {"u", "v", "theta", "qv"}.issubset(vnames):
                         return {}
                     for ti, ts in enumerate(ts_arr):
@@ -1099,7 +1106,7 @@ def _load_compatible_existing_lbc_slices(
                     exp_nys = len(range(0, preset.ny, max(1, int(stride_syn))))
                     if (nz, nys, nxs) != (int(preset.nz), exp_nys, exp_nxs):
                         return {}
-                    vnames = [v for v in ("u", "v", "theta", "qv", "pi_p") if f"{v}_syn" in ds.variables]
+                    vnames = [v for v in ("u", "v", "theta", "theta_p", "qv", "pi_p") if f"{v}_syn" in ds.variables]
                     if not {"u", "v", "theta", "qv"}.issubset(vnames):
                         return {}
                     for ti, ts in enumerate(ts_arr):
@@ -1115,7 +1122,7 @@ def _load_compatible_existing_lbc_slices(
                 else:
                     if tuple(ds.variables["u"].shape[1:]) != (int(preset.nz), int(preset.ny), int(preset.nx)):
                         return {}
-                    vnames = [v for v in ("u", "v", "theta", "qv", "pi_p") if v in ds.variables]
+                    vnames = [v for v in ("u", "v", "theta", "theta_p", "qv", "pi_p") if v in ds.variables]
                     if not {"u", "v", "theta", "qv"}.issubset(vnames):
                         return {}
                     for ti, ts in enumerate(ts_arr):
@@ -1746,7 +1753,7 @@ def main() -> int:
             "source_model": src_tag,
             "v535_binary_coast": 1,
         }
-        for opt_k in ("snow_swe", "t_soil", "q_soil"):
+        for opt_k in ("snow_swe", "snow_depth", "t_soil", "q_soil"):
             if opt_k in sfc_obs:
                 fields[opt_k] = sfc_obs[opt_k]
         if dt_elev is not None and "t_soil" in fields:
@@ -1811,15 +1818,9 @@ def main() -> int:
                 )
             except Exception as exc:
                 print(f"[echo-prep] Warning: W5.3 surface analysis skipped ({exc})", flush=True)
-        if "q_soil" in fields:
-            from fetch_drivers import calibrate_driver_isba_to_usda_soil_moisture
-            fields["q_soil"] = calibrate_driver_isba_to_usda_soil_moisture(
-                fields["q_soil"],
-                fields["land_mask"],
-                soil_type=fields.get("soil_type"),
-                soil_avail=fields.get("soil_avail"),
-                smap_valid_mask=smap_valid_mask,
-            )
+        # SEB-1b: Retired bulk non-SMAP PHYS-S7b calibration (calibrate_driver_isba_to_usda_soil_moisture)
+        # so single-counted C++ PHYS-S7a handles sub-humid root-zone availability without over-wetting.
+        _ = smap_valid_mask
         write_echo_init(out_dir / "echo_init.nc", preset, fields)
         del fields, s0
         if args.compact_lbc:
@@ -1949,6 +1950,7 @@ def main() -> int:
                     cycle_utc,
                     fetch_gpsro=not args.no_gpsro,
                     fetch_microwave=not args.no_microwave,
+                    cache_dir=raw_dir / "sat_obs",
                 )
             )
 

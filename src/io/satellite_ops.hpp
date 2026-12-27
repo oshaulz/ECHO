@@ -715,13 +715,17 @@ struct MicrowaveSounderOp {
 
     // Physically grounded ocean Fresnel / FASTEM-lite wind & zenith emissivity blended with land.
     // Also computes exact analytical derivative d(em_sfc)/d(T_skin) via seawater Debye permittivity.
+    // P10-DA2: Cross-track scanners (ATMS/MHS) mix ocean V/H polarization by mechanical scan angle
+    // theta_s = arcsin((R_e / (R_e + H_orb)) * sin(theta_e)), not Earth zenith theta_e.
+    // P9-DA1: Conical scanners (GPM GMI) use pure vertical polarization (pv = 1.0) when is_conical_v == true.
     ECHO_INLINE static double eval_surface_emissivity_deriv(int ch,
                                                             double T_skin,
                                                             double zenith_deg,
                                                             double wind10_ms,
                                                             double land_mask,
                                                             double em_land_override,
-                                                            double& dem_dTskin) {
+                                                            double& dem_dTskin,
+                                                            bool is_conical_v = false) {
         const MwChannelSpec sp = get_channel_spec(ch);
         const double fl = Kokkos::max(0.0, Kokkos::min(1.0, land_mask));
         const double em_l = (em_land_override > 0.0)
@@ -794,8 +798,13 @@ struct MicrowaveSounderOp {
         const double de_rgh_h  = 0.0025 * w10 * (1.0 + 0.005 * f) * ct;
         const double de_rgh_v  = 0.0008 * w10 * (1.0 - 0.5 * st2);
 
-        // Cross-track polarization mixing (quasi-V: cos^2 theta, quasi-H: sin^2 theta)
-        const double pv        = sp.is_qv_pol ? (ct * ct) : st2;
+        // Polarization mixing: conical pure-V (GMI, P9-DA1) vs cross-track mechanical scan angle theta_s (ATMS/MHS, P10-DA2)
+        constexpr double kOrbAltM = 824000.0;  // Nominal JPSS/NOAA-20/Suomi-NPP orbital altitude [m]
+        constexpr double kReRatio = phys::R_earth / (phys::R_earth + kOrbAltM);
+        const double sin_s     = Kokkos::min(1.0, kReRatio * st);
+        const double sin2_s    = sin_s * sin_s;
+        const double cos2_s    = 1.0 - sin2_s;
+        const double pv        = is_conical_v ? 1.0 : (sp.is_qv_pol ? cos2_s : sin2_s);
         const double emix_raw  = pv * (ev + de_rgh_v) + (1.0 - pv) * (eh + de_rgh_h);
         const double emix      = Kokkos::max(0.25, Kokkos::min(0.98, emix_raw));
         const double mix_act   = (emix_raw > 0.25 && emix_raw < 0.98) ? 1.0 : 0.0;
@@ -812,10 +821,11 @@ struct MicrowaveSounderOp {
                                                       double zenith_deg,
                                                       double wind10_ms,
                                                       double land_mask,
-                                                      double em_land_override = -1.0) {
+                                                      double em_land_override = -1.0,
+                                                      bool is_conical_v = false) {
         double dem_unused = 0.0;
         return eval_surface_emissivity_deriv(
-            ch, T_skin, zenith_deg, wind10_ms, land_mask, em_land_override, dem_unused);
+            ch, T_skin, zenith_deg, wind10_ms, land_mask, em_land_override, dem_unused, is_conical_v);
     }
 
     // Register-only single-layer microwave optics (forward only, 0 array storage)
@@ -971,13 +981,14 @@ struct MicrowaveSounderOp {
                                                     double zenith_deg,
                                                     double wind10_ms,
                                                     double land_mask,
-                                                    double em_land_override = -1.0) {
+                                                    double em_land_override = -1.0,
+                                                    bool is_conical_v = false) {
         if (nz <= 0) return 250.0;
         const MwChannelSpec sp = get_channel_spec(ch);
         const double sec_th    = zenith_deg_to_secant(zenith_deg);
         const double ts        = Kokkos::max(170.0, Kokkos::min(360.0, T_skin));
         const double em_sfc    = eval_surface_emissivity(
-            ch, T_skin, zenith_deg, wind10_ms, land_mask, em_land_override);
+            ch, T_skin, zenith_deg, wind10_ms, land_mask, em_land_override, is_conical_v);
 
         double tb_dn = kSpaceTempK;
         for (int k = nz - 1; k >= 0; --k) {
@@ -1012,7 +1023,8 @@ struct MicrowaveSounderOp {
                                                                  const BufAcc& buf,
                                                                  const JacWriter& jac_out,
                                                                  double& dT_skin_out,
-                                                                 double em_land_override = -1.0) {
+                                                                 double em_land_override = -1.0,
+                                                                 bool is_conical_v = false) {
         dT_skin_out = 0.0;
         if (nz <= 0) return 250.0;
         const MwChannelSpec sp = get_channel_spec(ch);
@@ -1021,7 +1033,7 @@ struct MicrowaveSounderOp {
         const double dts_ds    = (T_skin > 170.0 && T_skin < 360.0) ? 1.0 : 0.0;
         double dem_dTs         = 0.0;
         const double em_sfc    = eval_surface_emissivity_deriv(
-            ch, T_skin, zenith_deg, wind10_ms, land_mask, em_land_override, dem_dTs);
+            ch, T_skin, zenith_deg, wind10_ms, land_mask, em_land_override, dem_dTs, is_conical_v);
 
         // Forward downwelling pass (storing input tb_dn per layer)
         double tb_dn = kSpaceTempK;
@@ -1153,11 +1165,12 @@ struct MicrowaveSounderOp {
                                              double zenith_deg,
                                              double wind10_ms,
                                              double land_mask,
-                                             double em_land_override = -1.0) {
+                                             double em_land_override = -1.0,
+                                             bool is_conical_v = false) {
         if (nz <= 0 || nz > kMaxLevels) return 250.0;
         const PtrColumnFetcher fetch{T_col, qv_col, qc_col, qi_col, pf_col, air_m_col};
         return eval_column_tb_stream(
-            ch, nz, fetch, T_skin, zenith_deg, wind10_ms, land_mask, em_land_override);
+            ch, nz, fetch, T_skin, zenith_deg, wind10_ms, land_mask, em_land_override, is_conical_v);
     }
 
     // Host/standalone convenience wrapper (device kernels should use `eval_column_tb_and_jacobian_stream`)
@@ -1174,7 +1187,8 @@ struct MicrowaveSounderOp {
                                                      double wind10_ms,
                                                      double land_mask,
                                                      ColumnJacobian& jac,
-                                                     double em_land_override = -1.0) {
+                                                     double em_land_override = -1.0,
+                                                     bool is_conical_v = false) {
         jac.dT_skin = 0.0;
         if (nz <= 0 || nz > kMaxLevels) return 250.0;
         for (int k = 0; k < nz; ++k) {
@@ -1190,7 +1204,7 @@ struct MicrowaveSounderOp {
         const ColumnJacobianWriter writer{&jac};
         return eval_column_tb_and_jacobian_stream(
             ch, nz, fetch, T_skin, zenith_deg, wind10_ms, land_mask,
-            buf, writer, jac.dT_skin, em_land_override);
+            buf, writer, jac.dT_skin, em_land_override, is_conical_v);
     }
 
     ECHO_INLINE static double eval_column_tlm(int nz,

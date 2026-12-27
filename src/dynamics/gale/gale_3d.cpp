@@ -695,6 +695,38 @@ ECHO_INLINE float msf_face_y_f32(const GaleView2D<float>& m_2d, bool use_msf, in
     return 0.5f * (m_2d(j_s, i) + m_2d(j_n, i));
 }
 
+// Conformal LCC map-scale gradients (dm/dx, dm/dy) at staggered u-face (j, i+1/2) & v-face (j+1/2, i)
+// for P2-DYN1 horizontal momentum curvature terms: +v*(u*dm/dy - v*dm/dx), -u*(u*dm/dy - v*dm/dx).
+ECHO_INLINE void msf_grad_face_x(const GaleView2D<float>& m_2d, bool use_msf,
+                                 int j, int i, int ip, int ny, bool per_y,
+                                 double inv_dx, double inv_dy,
+                                 double& dm_dx, double& dm_dy) {
+    if (!use_msf) { dm_dx = 0.0; dm_dy = 0.0; return; }
+    dm_dx = (static_cast<double>(m_2d(j, ip)) - static_cast<double>(m_2d(j, i))) * inv_dx;
+    if (ny <= 1) { dm_dy = 0.0; return; }
+    const int jm = (j > 0) ? (j - 1) : (per_y ? (ny - 1) : 0);
+    const int jp = (j + 1 < ny) ? (j + 1) : (per_y ? 0 : (ny - 1));
+    const double span = (jm == jp) ? 1.0 : ((per_y || (j > 0 && j + 1 < ny)) ? 2.0 : 1.0);
+    const double m_hi = 0.5 * (static_cast<double>(m_2d(jp, i)) + static_cast<double>(m_2d(jp, ip)));
+    const double m_lo = 0.5 * (static_cast<double>(m_2d(jm, i)) + static_cast<double>(m_2d(jm, ip)));
+    dm_dy = (m_hi - m_lo) * (inv_dy / span);
+}
+
+ECHO_INLINE void msf_grad_face_y(const GaleView2D<float>& m_2d, bool use_msf,
+                                 int j, int jp, int i, int nx, bool per_x,
+                                 double inv_dx, double inv_dy,
+                                 double& dm_dx, double& dm_dy) {
+    if (!use_msf) { dm_dx = 0.0; dm_dy = 0.0; return; }
+    dm_dy = (static_cast<double>(m_2d(jp, i)) - static_cast<double>(m_2d(j, i))) * inv_dy;
+    if (nx <= 1) { dm_dx = 0.0; return; }
+    const int im = (i > 0) ? (i - 1) : (per_x ? (nx - 1) : 0);
+    const int ip = (i + 1 < nx) ? (i + 1) : (per_x ? 0 : (nx - 1));
+    const double span = (im == ip) ? 1.0 : ((per_x || (i > 0 && i + 1 < nx)) ? 2.0 : 1.0);
+    const double m_hi = 0.5 * (static_cast<double>(m_2d(j, ip)) + static_cast<double>(m_2d(jp, ip)));
+    const double m_lo = 0.5 * (static_cast<double>(m_2d(j, im)) + static_cast<double>(m_2d(jp, im)));
+    dm_dx = (m_hi - m_lo) * (inv_dx / span);
+}
+
 // Ideal-gas air density matching ReferenceState::init_from_profile exactly
 // Never mask non-finite inputs via Kokkos::max(floor, NaN).
 ECHO_INLINE double compute_ideal_rho(double th_tot, double pi_tot, double qv_val) {
@@ -1717,12 +1749,15 @@ void diff6_qv_mw_1pass_sram_dev(const char* label, const SrcView& src, const Vie
 // SRAM-fused single-pass marine-MBL dry-mass-weighted conservative Filter6 on qc (+ proportional nc scaling).
 // Strictly skips writing any cell with w_mbl <= 0 (0-ULP bit-identical on LAND >= 0.5 and z_agl >= 1.30 * HPBL),
 // while symmetric face weights w_face = min(w_A, w_B) conserve dry-mass-weighted cloud water to machine precision.
-template <typename SrcView, typename OrigView, typename WmblView, typename MassView>
+template <typename SrcView, typename OrigView, typename WmblView, typename MassView, typename ThpView>
 void diff6_qc_mw_1pass_sram_dev(const char* label,
                                 const SrcView& src, const OrigView& qc_orig,
                                 const WmblView& wm_view, const MassView& mass_cell,
                                 const View4D<StorageReal>& s_qc, const View4D<StorageReal>& s_nc,
                                 const View4D<Real>& s_qv,
+                                const ThpView& thp_buf,
+                                const View4D<Real>& s_pip,
+                                const ReferenceState::RefView& v_pib,
                                 const View2D<uint64_t>& qcm_v, bool update_qcm,
                                 bool has_nc, float nc0_f,
                                 int e, int ny, int nx, int nz, int ng,
@@ -1738,6 +1773,9 @@ void diff6_qc_mw_1pass_sram_dev(const char* label,
                          FfslScratchF2D::shmem_size(T, T + 1);
 #if !defined(ECHO_USE_BF16_STORAGE) || (ECHO_USE_BF16_STORAGE == 0)
     (void)s_qv;
+    (void)thp_buf;
+    (void)s_pip;
+    (void)v_pib;
 #endif
     Kokkos::parallel_for(
         label,
@@ -1837,7 +1875,15 @@ void diff6_qc_mw_1pass_sram_dev(const char* label,
 #if defined(ECHO_USE_BF16_STORAGE) && (ECHO_USE_BF16_STORAGE == 1)
                 const float dq_bf16 = qcn - static_cast<float>(qc_st);
                 if (dq_bf16 != 0.0f) {
-                    s_qv(e, k, gj, gi) = Kokkos::max(Real(0.0), s_qv(e, k, gj, gi) + static_cast<Real>(dq_bf16));
+                    const Real qv_old = s_qv(e, k, gj, gi);
+                    const Real qv_new = Kokkos::max(Real(0.0), qv_old + static_cast<Real>(dq_bf16));
+                    const Real dq_ret = qv_new - qv_old;
+                    s_qv(e, k, gj, gi) = qv_new;
+                    if (dq_ret != Real(0.0)) {
+                        const Real pi_k = Kokkos::max(Real(0.05), v_pib(k, gj, gi) + s_pip(e, k, gj, gi));
+                        thp_buf(j, i, k) -= static_cast<Real>(
+                            (phys::Lv / (phys::cp * static_cast<double>(pi_k))) * static_cast<double>(dq_ret));
+                    }
                 }
 #endif
                 if (has_nc) {
@@ -11066,11 +11112,9 @@ struct Gale3DP3Column {
     View4D<StorageReal> v_qi2, v_qir2, v_bir2, v_ni2;
     View4D<StorageReal> v_zi1, v_zi2;
     View4D<StorageReal> v_q_smoke;
-    View3D<Real> v_pr_rain, v_pr_ice, v_snow_swe;
+    View3D<Real> v_pr_rain, v_pr_ice, v_step_pr_rain, v_step_pr_ice;
     View3D<SolverReal> v_smoke_wet_dep, v_smoke_dry_dep;
-    View4D<Real> v_t_soil, v_q_soil;
     View2D<Real> v_land_mask;
-    View2D<int>  v_soil_type;
     ReferenceState::RefView v_th_bar, v_pi_bar;
     Grid::MetricView v_dz_s;
     View4D<double> v_rho_dry;
@@ -11125,45 +11169,34 @@ struct Gale3DP3Column {
     ECHO_INLINE void add_precip_rain(Real dmm) {
         v_pr_rain(e, j_g, i_g) += dmm;
         if (accum_snow && dmm > Real(0.0)) {
-            const Real fl = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), v_land_mask(j_g, i_g)));
-            if (fl > Real(0.01) && v_snow_swe(e, j_g, i_g) < Real(12.5) &&
-                v_t_soil(e, 0, j_g, i_g) > static_cast<Real>(phys::T0) &&
-                v_q_soil(e, 0, j_g, i_g) > Real(0.0)) {
-                const auto sp = echo::surface::usda_soil_props(v_soil_type(j_g, i_g));
-                const Real q0 = v_q_soil(e, 0, j_g, i_g);
-                v_q_soil(e, 0, j_g, i_g) = Kokkos::max(Kokkos::min(q0, sp.theta_wilt),
-                                                       Kokkos::min(sp.theta_sat, q0 + dmm / Real(100.0)));
-            }
+            v_step_pr_rain(e, j_g, i_g) += dmm;
         }
     }
-    ECHO_INLINE void add_precip_ice(Real dmm)  {
+    ECHO_INLINE void add_precip_ice(Real dmm) {
         v_pr_ice(e, j_g, i_g) += dmm;
         if (accum_snow && dmm > Real(0.0)) {
-            Real fl = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), v_land_mask(j_g, i_g)));
-            if (fl > Real(1.0e-4)) v_snow_swe(e, j_g, i_g) += dmm * fl;
+            v_step_pr_ice(e, j_g, i_g) += dmm;
         }
     }
 };
 
+static_assert(echo::microphysics::P3ColumnAccessor<Gale3DP3Column>,
+              "Gale3DP3Column must satisfy Layer-1 P3ColumnAccessor contract");
+
 // Exact 2 km surface albedo/emissivity & clear-sky 3D topographic solar slope/sky-view helpers
-// shared by RAD-2 smooth-clear-sky 2x2 radiation interpolation (matches radiation_column.hpp bit-for-bit!)
+// shared by RAD-2 smooth-clear-sky 2x2 radiation interpolation and Q-DEIM projection
+// (unified via echo::surface::compute_surface_albedo & compute_surface_emissivity!).
 ECHO_INLINE void rad2_eval_sfc_props(Real lm, Real icef, Real swe, Real snow_age_d, Real alb_land, Real em_land,
-                                     Real& alb_sfc, Real& em_sfc) {
-    const Real f_land   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), lm));
-    const Real f_ice    = (Real(1.0) - f_land) * Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), icef));
-    const Real f_wat    = Kokkos::max(Real(0.0), Real(1.0) - f_land - f_ice);
-    const Real f_snow   = Kokkos::min(Real(1.0), Kokkos::max(Real(0.0), swe) / Real(25.0));
-    Real alb_sn_target  = Real(0.55);
-    if (Kokkos::isfinite(snow_age_d) && snow_age_d >= Real(0.0)) {
-        alb_sn_target = Real(0.55) + Real(0.27) * echo::radiation::rad_fast_exp(-snow_age_d / Real(4.0));
-    }
-    const Real w_bare   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.34) - alb_land) / Real(0.12)));
-    const Real alb_snow = (Real(1.0) - f_snow) * alb_land + f_snow * Kokkos::max(alb_land, alb_sn_target);
-    const Real alb_l    = alb_land + w_bare * (alb_snow - alb_land);
-    alb_sfc = f_land * alb_l + f_ice * Real(0.65) + f_wat * Real(0.07);
-    const Real f_snow_em   = Kokkos::max(Real(0.0), (f_snow - Real(0.2)) / Real(0.8));
-    const Real em_land_eff = em_land + f_snow_em * Kokkos::max(Real(0.0), Real(0.985) - em_land);
-    em_sfc = f_land * em_land_eff + f_ice * Real(0.97) + f_wat * Real(0.985);
+                                     Real& alb_sfc, Real& em_sfc,
+                                     Real forest_f = Real(0.0), Real urban_f = Real(0.0),
+                                     Real gvf_v = Real(-1.0), Real rho_sn = Real(240.0)) {
+    const Real f_land = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), lm));
+    const Real f_ice  = (Real(1.0) - f_land) * Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), icef));
+    const Real f_wat  = Kokkos::max(Real(0.0), Real(1.0) - f_land - f_ice);
+    alb_sfc = echo::surface::compute_surface_albedo(
+        f_land, f_ice, f_wat, alb_land, swe, snow_age_d, forest_f, urban_f, gvf_v, rho_sn);
+    em_sfc = echo::surface::compute_surface_emissivity(
+        f_land, f_ice, f_wat, em_land, swe, urban_f);
 }
 
 ECHO_INLINE Real rad2_clear_topo_sw_fac(Real slx_raw, Real sly_raw, Real svf_raw,
@@ -11194,7 +11227,8 @@ struct Gale3DRadColumnDev {
     Grid::MetricView v_dz_s;
     View2D<Real> v_lat, v_lon, v_land_mask, v_ice_frac, v_alb_land, v_em_land;
     View2D<Real> v_slope_x, v_slope_y, v_sky_view;
-    View3D<Real> v_snow_swe, v_snow_age, v_t_skin;
+    View2D<Real> v_forest_frac, v_urban_frac, v_gvf;
+    View3D<Real> v_snow_swe, v_snow_age, v_rho_snow, v_t_skin, v_pblh;
     View4D<StorageReal> v_rad;
     View3D<Real> v_swd, v_swn, v_lwd, v_lwn;
     View2D<double> v_rad_samp;
@@ -11209,9 +11243,14 @@ struct Gale3DRadColumnDev {
     ECHO_INLINE Real slope_x() const       { return v_slope_x(j_g, i_g); }
     ECHO_INLINE Real slope_y() const       { return v_slope_y(j_g, i_g); }
     ECHO_INLINE Real sky_view() const      { return v_sky_view(j_g, i_g); }
+    ECHO_INLINE Real forest_frac() const   { return v_forest_frac(j_g, i_g); }
+    ECHO_INLINE Real urban_frac() const    { return v_urban_frac(j_g, i_g); }
+    ECHO_INLINE Real gvf() const           { return v_gvf(j_g, i_g); }
     ECHO_INLINE Real snow_swe() const      { return v_snow_swe(e, j_g, i_g); }
     ECHO_INLINE Real snow_age_days() const { return use_snow_age ? v_snow_age(e, j_g, i_g) : Real(-1.0); }
+    ECHO_INLINE Real rho_snow() const      { return v_rho_snow(e, j_g, i_g); }
     ECHO_INLINE Real t_skin() const        { return v_t_skin(e, j_g, i_g); }
+    ECHO_INLINE Real pblh() const          { return v_pblh(e, j_g, i_g); }
 
     ECHO_INLINE Real th_bar(int k) const  { return v_th_bar(k, j_g, i_g); }
     ECHO_INLINE Real pi_bar(int k) const  { return v_pi_bar(k, j_g, i_g); }
@@ -11254,6 +11293,27 @@ struct Gale3DRadColumnDev {
     }
 };
 
+// Layer-1 compile-time C++20 seam contract on Gale3DRadColumnDev (prevents silent NCH-R1/NCH-R4 drops)
+template <typename Col>
+concept ProductionRadColumnAccessor = requires(Col& c, const Col& cc, int k, Real r) {
+    { cc.pblh() } -> std::convertible_to<Real>;
+    { cc.land_mask() } -> std::convertible_to<Real>;
+    { cc.ice_frac() } -> std::convertible_to<Real>;
+    { cc.albedo_land() } -> std::convertible_to<Real>;
+    { cc.emiss_land() } -> std::convertible_to<Real>;
+    { cc.snow_swe() } -> std::convertible_to<Real>;
+    { cc.snow_age_days() } -> std::convertible_to<Real>;
+    { cc.forest_frac() } -> std::convertible_to<Real>;
+    { cc.urban_frac() } -> std::convertible_to<Real>;
+    { cc.gvf() } -> std::convertible_to<Real>;
+    { cc.rho_snow() } -> std::convertible_to<Real>;
+    { cc.t_skin() } -> std::convertible_to<Real>;
+    { c.set_sfc_fluxes(r, r, r, r) };
+    { c.set_rad_tend(k, r) };
+};
+static_assert(ProductionRadColumnAccessor<Gale3DRadColumnDev>,
+              "Gale3DRadColumnDev must satisfy Layer-1 ProductionRadColumnAccessor contract");
+
 template <bool Enable2Cat, bool Enable3Mom, bool EnableSmoke>
 void dispatch_gale3d_p3_strips(
     const char* label, int64_t n_launch, int stride_strips, bool persistent_gpu,
@@ -11270,10 +11330,10 @@ void dispatch_gale3d_p3_strips(
     const View4D<StorageReal>& bir2, const View4D<StorageReal>& ni2,
     const View4D<StorageReal>& zi1, const View4D<StorageReal>& zi2,
     const View4D<StorageReal>& q_smoke,
-    const View3D<Real>& pr_rain, const View3D<Real>& pr_ice, const View3D<Real>& snow_swe,
+    const View3D<Real>& pr_rain, const View3D<Real>& pr_ice,
+    const View3D<Real>& step_pr_rain, const View3D<Real>& step_pr_ice,
     const View3D<SolverReal>& smoke_wet_dep, const View3D<SolverReal>& smoke_dry_dep,
-    const View4D<Real>& t_soil, const View4D<Real>& q_soil,
-    const View2D<Real>& land_mask, const View2D<int>& soil_type,
+    const View2D<Real>& land_mask,
     const ReferenceState::RefView& th_bar, const ReferenceState::RefView& pi_bar,
     const Grid::MetricView& dz_s, const View4D<double>& rdry) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
@@ -11306,8 +11366,8 @@ void dispatch_gale3d_p3_strips(
                     qv, qc, nc, qr, nr, qi, qir, bir, ni,
                     qi2, qir2, bir2, ni2,
                     zi1, zi2, q_smoke,
-                    pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep,
-                    t_soil, q_soil, land_mask, soil_type,
+                    pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep,
+                    land_mask,
                     th_bar, pi_bar, dz_s, rdry
                 };
                 uint8_t p3_pb = 0u;
@@ -11976,6 +12036,8 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
     auto v      = v_adv_;
     auto w      = w_buf_;
     auto thp    = thp_buf_;
+    auto s_pip  = state.pi_p;
+    auto v_pib  = ref_.pi_bar;
     auto s_qv   = state.qv;
     auto s_qc   = state.qc;
     auto s_nc   = state.nc;
@@ -12336,7 +12398,15 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
 #if defined(ECHO_USE_BF16_STORAGE) && (ECHO_USE_BF16_STORAGE == 1)
                         const float dq_bf16 = qcn - static_cast<float>(qc_st);
                         if (dq_bf16 != 0.0f) {
-                            s_qv(e, k, gj, gi) = Kokkos::max(Real(0.0), s_qv(e, k, gj, gi) + static_cast<Real>(dq_bf16));
+                            const Real qv_old = s_qv(e, k, gj, gi);
+                            const Real qv_new = Kokkos::max(Real(0.0), qv_old + static_cast<Real>(dq_bf16));
+                            const Real dq_ret = qv_new - qv_old;
+                            s_qv(e, k, gj, gi) = qv_new;
+                            if (dq_ret != Real(0.0)) {
+                                const Real pi_k = Kokkos::max(Real(0.05), v_pib(k, gj, gi) + s_pip(e, k, gj, gi));
+                                thp(j, i, k) -= static_cast<Real>(
+                                    (phys::Lv / (phys::cp * static_cast<double>(pi_k))) * static_cast<double>(dq_ret));
+                            }
                         }
 #endif
                         if (has_nc) {
@@ -12362,7 +12432,7 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
             if (do_diff6) {
                 diff6_qc_mw_1pass_sram_dev(
                     "gale3d.diff6_qc_1p_sram", tmp_b, qv_g, tend, tmp_a,
-                    s_qc, s_nc, s_qv, qcm_v, update_qcm, has_nc, nc0_f,
+                    s_qc, s_nc, s_qv, thp, s_pip, v_pib, qcm_v, update_qcm, has_nc, nc0_f,
                     e, ny, nx, nz, ng, per_x, per_y, fac);
             }
         }
@@ -12413,7 +12483,7 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                                                             (static_cast<float>(v(j + 1, i, k)) - static_cast<float>(v(j, i, k))) * inv_dy_f);
                                 const float div_w = mc_w * ((uc - static_cast<float>(u(j, im_u, k))) * inv_dx_f +
                                                             (static_cast<float>(v(j + 1, im_u, k)) - static_cast<float>(v(j, im_u, k))) * inv_dy_f);
-                                tu += (nu_eff / m_fu) * (div_c - div_w) * inv_dx_f;
+                                tu += (nu_eff * m_fu) * (div_c - div_w) * inv_dx_f;
                             }
                         }
                     }
@@ -12457,7 +12527,7 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                                                             (static_cast<float>(v(j + 1, i, k)) - vc) * inv_dy_f);
                                 const float div_s = mc_s * ((static_cast<float>(u(jm_v, i + 1, k)) - static_cast<float>(u(jm_v, i, k))) * inv_dx_f +
                                                             (vc - static_cast<float>(v(jm_v, i, k))) * inv_dy_f);
-                                tv += (nu_eff / m_fv) * (div_c - div_s) * inv_dy_f;
+                                tv += (nu_eff * m_fv) * (div_c - div_s) * inv_dy_f;
                             }
                         }
                     }
@@ -12579,7 +12649,7 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                     });
                 diff6_qc_mw_1pass_sram_dev(
                     "gale3d.diff6_qc_nd1_sram", tmp_b, qv_g, tend, tmp_a,
-                    s_qc, s_nc, s_qv, qcm_v, update_qcm, has_nc, nc0_f,
+                    s_qc, s_nc, s_qv, thp, s_pip, v_pib, qcm_v, update_qcm, has_nc, nc0_f,
                     e, ny, nx, nz, ng, per_x, per_y, fac);
             }
         }
@@ -13821,7 +13891,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                 return static_cast<float>(0.5 * (im2_c * rdry(e, kk, j, i) + im2_e * rdry(e, kk, j, ip)));
                             };
                             auto eval_2b_q_col = [&](int j, int i, int ip, int gj, int gi, int gip,
-                                                     double f_u, double m_e, bool slope_e, bool flat0_e,
+                                                     double f_u, double m_e, double dm_dx_u, double dm_dy_u,
+                                                     bool slope_e, bool flat0_e,
                                                      float h1c, float h2c, float h1e, float h2e, int kk) -> float {
                                 const double phin_c = phys::cp * static_cast<double>(s_pip(e, kk, gj, gi));
                                 const double phin_e = phys::cp * static_cast<double>(s_pip(e, kk, gj, gip));
@@ -13843,14 +13914,16 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                     }
                                 }
                                 double cor_u = 0.0;
-                                if (has_cor) {
+                                const double u_cur = static_cast<double>(s_u(e, kk, gj, gi + 1));
+                                if (has_cor || use_msf) {
                                     const double v_at_u = 0.25 * (static_cast<double>(s_v(e, kk, gj, gi)) +
                                                                   static_cast<double>(s_v(e, kk, gj + 1, gi)) +
                                                                   static_cast<double>(s_v(e, kk, gj, gip)) +
                                                                   static_cast<double>(s_v(e, kk, gj + 1, gip)));
-                                    cor_u = f_u * v_at_u;
+                                    if (has_cor) cor_u = f_u * v_at_u;
+                                    if (use_msf) cor_u += v_at_u * (u_cur * dm_dy_u - v_at_u * dm_dx_u);
                                 }
-                                return static_cast<float>(static_cast<double>(s_u(e, kk, gj, gi + 1)) +
+                                return static_cast<float>(u_cur +
                                                           beta * dt * (cor_u - m_e * thv_f * dphi_dx));
                             };
 
@@ -13873,6 +13946,10 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                 const double im2_e_r = (ok_r && use_msf) ? static_cast<double>(im2f(jr, ip_r)) : 1.0;
                                 const double f_u_r   = (ok_r && has_cor) ? (0.5 * (cor(jr, ir) + cor(jr, ip_r))) : 0.0;
                                 const double m_e_r   = ok_r ? msf_face_x(m2d, use_msf, jr, ir, ip_r) : 1.0;
+                                double dm_dx_r = 0.0, dm_dy_r = 0.0;
+                                if (ok_r && use_msf) {
+                                    msf_grad_face_x(m2d, true, jr, ir, ip_r, ny, per_y, inv_dx, inv_dy, dm_dx_r, dm_dy_r);
+                                }
                                 const bool slope_e_r = ok_r ? ((fmask(jr, ir) & FLAT_SLOPE_E) != 0u) : false;
                                 const float h1c_r    = ok_r ? h1_2d(jr, ir) : 0.0f;
                                 const float h2c_r    = ok_r ? h2_2d(jr, ir) : 0.0f;
@@ -13888,6 +13965,10 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                 const double im2_e_g = (ok_g && use_msf) ? static_cast<double>(im2f(jg, ip_g)) : 1.0;
                                 const double f_u_g   = (ok_g && has_cor) ? (0.5 * (cor(jg, ig) + cor(jg, ip_g))) : 0.0;
                                 const double m_e_g   = ok_g ? msf_face_x(m2d, use_msf, jg, ig, ip_g) : 1.0;
+                                double dm_dx_g = 0.0, dm_dy_g = 0.0;
+                                if (ok_g && use_msf) {
+                                    msf_grad_face_x(m2d, true, jg, ig, ip_g, ny, per_y, inv_dx, inv_dy, dm_dx_g, dm_dy_g);
+                                }
                                 const bool slope_e_g = ok_g ? ((fmask(jg, ig) & FLAT_SLOPE_E) != 0u) : false;
                                 const float h1c_g    = ok_g ? h1_2d(jg, ig) : 0.0f;
                                 const float h2c_g    = ok_g ? h2_2d(jg, ig) : 0.0f;
@@ -13902,7 +13983,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                     for (int kp = 0; kp < k_pre; ++kp) {
                                         s_r(kp % 5, lj_r, li_r) = eval_2b_r_col(jr, ir, ip_r, im2_c_r, im2_e_r, kp);
                                         s_q(kp % 6, lj_r, li_r) = eval_2b_q_col(jr, ir, ip_r, gj_r, gi_r, gip_r,
-                                                                                f_u_r, m_e_r, slope_e_r, flat0_e_r,
+                                                                                f_u_r, m_e_r, dm_dx_r, dm_dy_r,
+                                                                                slope_e_r, flat0_e_r,
                                                                                 h1c_r, h2c_r, h1e_r, h2e_r, kp);
                                     }
                                 }
@@ -13914,7 +13996,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                         if (ok_r) {
                                             s_r(kn % 5, lj_r, li_r) = eval_2b_r_col(jr, ir, ip_r, im2_c_r, im2_e_r, kn);
                                             s_q(kn % 6, lj_r, li_r) = eval_2b_q_col(jr, ir, ip_r, gj_r, gi_r, gip_r,
-                                                                                    f_u_r, m_e_r, slope_e_r, flat0_e_r,
+                                                                                    f_u_r, m_e_r, dm_dx_r, dm_dy_r,
+                                                                                    slope_e_r, flat0_e_r,
                                                                                     h1c_r, h2c_r, h1e_r, h2e_r, kn);
                                         }
                                         team.team_barrier();
@@ -13934,7 +14017,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                             return (kk >= k - 2 && kk <= k + 3)
                                                 ? s_q(kk % 6, lj_g, li_g)
                                                 : eval_2b_q_col(jg, ig, ip_g, gj_g, gi_g, gip_g,
-                                                                f_u_g, m_e_g, slope_e_g, flat0_e_g,
+                                                                f_u_g, m_e_g, dm_dx_g, dm_dy_g,
+                                                                slope_e_g, flat0_e_g,
                                                                 h1c_g, h2c_g, h1e_g, h2e_g, kk);
                                         };
                                         float fr_cur = 0.0f, fq_cur = 0.0f;
@@ -13966,6 +14050,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                     const double im2_e = use_msf ? static_cast<double>(im2f(j, ip)) : 1.0;
                                     const double f_u   = has_cor ? (0.5 * (cor(j, i) + cor(j, ip))) : 0.0;
                                     const double m_e   = msf_face_x(m2d, use_msf, j, i, ip);
+                                    double dm_dx_u = 0.0, dm_dy_u = 0.0;
+                                    msf_grad_face_x(m2d, use_msf, j, i, ip, ny, per_y, inv_dx, inv_dy, dm_dx_u, dm_dy_u);
                                     const bool slope_e = (fmask(j, i) & FLAT_SLOPE_E) != 0u;
                                     const float h1c = h1_2d(j, i), h2c = h2_2d(j, i);
                                     const float h1e = slope_e ? h1_2d(j, ip) : h1c;
@@ -13974,7 +14060,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                     float r_col[MAX_NZ], q_col[MAX_NZ];
                                     for (int k = 0; k < nz; ++k) {
                                         r_col[k] = eval_2b_r_col(j, i, ip, im2_c, im2_e, k);
-                                        q_col[k] = eval_2b_q_col(j, i, ip, gj, gi, gip, f_u, m_e, slope_e, flat0_e,
+                                        q_col[k] = eval_2b_q_col(j, i, ip, gj, gi, gip, f_u, m_e, dm_dx_u, dm_dy_u,
+                                                                 slope_e, flat0_e,
                                                                  h1c, h2c, h1e, h2e, k);
                                     }
                                     auto get_dz = [&](int k) {
@@ -14016,6 +14103,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                         const double im2_c = use_msf ? static_cast<double>(im2f(j, i)) : 1.0;
                         const double im2_e = use_msf ? static_cast<double>(im2f(j, ip)) : 1.0;
                         const double m_e   = msf_face_x(m2d, use_msf, j, i, ip);
+                        double dm_dx_u = 0.0, dm_dy_u = 0.0;
+                        msf_grad_face_x(m2d, use_msf, j, i, ip, ny, per_y, inv_dx, inv_dy, dm_dx_u, dm_dy_u);
                         const bool slope_e = (fmask(j, i) & FLAT_SLOPE_E) != 0u;
                         const float h1c = h1_2d(j, i), h2c = h2_2d(j, i);
                         const float h1e = slope_e ? h1_2d(j, ip) : h1c;
@@ -14044,14 +14133,16 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                 }
                             }
                             double cor_u = 0.0;
-                            if (has_cor) {
+                            const double u_cur = static_cast<double>(s_u(e, k, gj, gi + 1));
+                            if (has_cor || use_msf) {
                                 const double v_at_u = 0.25 * (static_cast<double>(s_v(e, k, gj, gi)) +
                                                               static_cast<double>(s_v(e, k, gj + 1, gi)) +
                                                               static_cast<double>(s_v(e, k, gj, gip)) +
                                                               static_cast<double>(s_v(e, k, gj + 1, gip)));
-                                cor_u = f_u * v_at_u;
+                                if (has_cor) cor_u = f_u * v_at_u;
+                                if (use_msf) cor_u += v_at_u * (u_cur * dm_dy_u - v_at_u * dm_dx_u);
                             }
-                            q_col[k] = static_cast<float>(static_cast<double>(s_u(e, k, gj, gi + 1)) +
+                            q_col[k] = static_cast<float>(u_cur +
                                                           beta * dt * (cor_u - m_e * thv_f * dphi_dx));
                         }
                         auto get_dz = [&](int k) {
@@ -14091,6 +14182,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                         const double im2_c = use_msf ? static_cast<double>(im2f(j, i)) : 1.0;
                         const double im2_e = use_msf ? static_cast<double>(im2f(j, ip)) : 1.0;
                         const double m_e   = msf_face_x(m2d, use_msf, j, i, ip);
+                        double dm_dx_u = 0.0, dm_dy_u = 0.0;
+                        msf_grad_face_x(m2d, use_msf, j, i, ip, ny, per_y, inv_dx, inv_dy, dm_dx_u, dm_dy_u);
                         const bool slope_e = (fmask(j, i) & FLAT_SLOPE_E) != 0u;
                         const float h1c = h1_2d(j, i), h2c = h2_2d(j, i);
                         const float h1e = slope_e ? h1_2d(j, ip) : h1c;
@@ -14112,14 +14205,16 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                 thv_f = 0.5 * (thv_f + static_cast<double>(r_thvb.eval_at_z(z_e_r)));
                             }
                             double cor_u = 0.0;
-                            if (has_cor) {
+                            const double u_cur = static_cast<double>(s_u(e, k, gj, gi + 1));
+                            if (has_cor || use_msf) {
                                 const double v_at_u = 0.25 * (static_cast<double>(s_v(e, k, gj, gi)) +
                                                               static_cast<double>(s_v(e, k, gj + 1, gi)) +
                                                               static_cast<double>(s_v(e, k, gj, gip)) +
                                                               static_cast<double>(s_v(e, k, gj + 1, gip)));
-                                cor_u = f_u * v_at_u;
+                                if (has_cor) cor_u = f_u * v_at_u;
+                                if (use_msf) cor_u += v_at_u * (u_cur * dm_dy_u - v_at_u * dm_dx_u);
                             }
-                            qa(j, i, k) = static_cast<float>(static_cast<double>(s_u(e, k, gj, gi + 1)) +
+                            qa(j, i, k) = static_cast<float>(u_cur +
                                                              beta * dt * (cor_u - m_e * thv_f * dphi_dx));
                         }
                     });
@@ -14189,7 +14284,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                 return static_cast<float>(0.5 * (im2_c * rdry(e, kk, j, i) + im2_n * rdry(e, kk, jp, i)));
                             };
                             auto eval_2c_q_col = [&](int j, int jp, int i, int gj, int gjp, int gi,
-                                                     double f_v, double m_n, bool slope_n, bool flat0_n,
+                                                     double f_v, double m_n, double dm_dx_v, double dm_dy_v,
+                                                     bool slope_n, bool flat0_n,
                                                      float h1c, float h2c, float h1n, float h2n, int kk) -> float {
                                 const double phin_c = phys::cp * static_cast<double>(s_pip(e, kk, gj, gi));
                                 const double phin_n = phys::cp * static_cast<double>(s_pip(e, kk, gjp, gi));
@@ -14211,14 +14307,16 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                     }
                                 }
                                 double cor_v = 0.0;
-                                if (has_cor) {
+                                const double v_cur = static_cast<double>(s_v(e, kk, gj + 1, gi));
+                                if (has_cor || use_msf) {
                                     const double u_at_v = 0.25 * (static_cast<double>(s_u(e, kk, gj, gi)) +
                                                                   static_cast<double>(s_u(e, kk, gj, gi + 1)) +
                                                                   static_cast<double>(s_u(e, kk, gjp, gi)) +
                                                                   static_cast<double>(s_u(e, kk, gjp, gi + 1)));
-                                    cor_v = -f_v * u_at_v;
+                                    if (has_cor) cor_v = -f_v * u_at_v;
+                                    if (use_msf) cor_v -= u_at_v * (u_at_v * dm_dy_v - v_cur * dm_dx_v);
                                 }
-                                return static_cast<float>(static_cast<double>(s_v(e, kk, gj + 1, gi)) +
+                                return static_cast<float>(v_cur +
                                                           beta * dt * (cor_v - m_n * thv_f * dphi_dy));
                             };
 
@@ -14241,6 +14339,10 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                 const double im2_n_r = (ok_r && use_msf) ? static_cast<double>(im2f(jp_r, ir)) : 1.0;
                                 const double f_v_r   = (ok_r && has_cor) ? (0.5 * (cor(jr, ir) + cor(jp_r, ir))) : 0.0;
                                 const double m_n_r   = ok_r ? msf_face_y(m2d, use_msf, jr, jp_r, ir) : 1.0;
+                                double dm_dx_r = 0.0, dm_dy_r = 0.0;
+                                if (ok_r && use_msf) {
+                                    msf_grad_face_y(m2d, true, jr, jp_r, ir, nx, per_x, inv_dx, inv_dy, dm_dx_r, dm_dy_r);
+                                }
                                 const bool slope_n_r = ok_r ? ((fmask(jr, ir) & FLAT_SLOPE_N) != 0u) : false;
                                 const float h1c_r    = ok_r ? h1_2d(jr, ir) : 0.0f;
                                 const float h2c_r    = ok_r ? h2_2d(jr, ir) : 0.0f;
@@ -14256,6 +14358,10 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                 const double im2_n_g = (ok_g && use_msf) ? static_cast<double>(im2f(jp_g, ig)) : 1.0;
                                 const double f_v_g   = (ok_g && has_cor) ? (0.5 * (cor(jg, ig) + cor(jp_g, ig))) : 0.0;
                                 const double m_n_g   = ok_g ? msf_face_y(m2d, use_msf, jg, jp_g, ig) : 1.0;
+                                double dm_dx_g = 0.0, dm_dy_g = 0.0;
+                                if (ok_g && use_msf) {
+                                    msf_grad_face_y(m2d, true, jg, jp_g, ig, nx, per_x, inv_dx, inv_dy, dm_dx_g, dm_dy_g);
+                                }
                                 const bool slope_n_g = ok_g ? ((fmask(jg, ig) & FLAT_SLOPE_N) != 0u) : false;
                                 const float h1c_g    = ok_g ? h1_2d(jg, ig) : 0.0f;
                                 const float h2c_g    = ok_g ? h2_2d(jg, ig) : 0.0f;
@@ -14270,7 +14376,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                     for (int kp = 0; kp < k_pre; ++kp) {
                                         s_r(kp % 5, lj_r, li_r) = eval_2c_r_col(jr, jp_r, ir, im2_c_r, im2_n_r, kp);
                                         s_q(kp % 6, lj_r, li_r) = eval_2c_q_col(jr, jp_r, ir, gj_r, gjp_r, gi_r,
-                                                                                f_v_r, m_n_r, slope_n_r, flat0_n_r,
+                                                                                f_v_r, m_n_r, dm_dx_r, dm_dy_r,
+                                                                                slope_n_r, flat0_n_r,
                                                                                 h1c_r, h2c_r, h1n_r, h2n_r, kp);
                                     }
                                 }
@@ -14282,7 +14389,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                         if (ok_r) {
                                             s_r(kn % 5, lj_r, li_r) = eval_2c_r_col(jr, jp_r, ir, im2_c_r, im2_n_r, kn);
                                             s_q(kn % 6, lj_r, li_r) = eval_2c_q_col(jr, jp_r, ir, gj_r, gjp_r, gi_r,
-                                                                                    f_v_r, m_n_r, slope_n_r, flat0_n_r,
+                                                                                    f_v_r, m_n_r, dm_dx_r, dm_dy_r,
+                                                                                    slope_n_r, flat0_n_r,
                                                                                     h1c_r, h2c_r, h1n_r, h2n_r, kn);
                                         }
                                         team.team_barrier();
@@ -14302,7 +14410,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                             return (kk >= k - 2 && kk <= k + 3)
                                                 ? s_q(kk % 6, lj_g, li_g)
                                                 : eval_2c_q_col(jg, jp_g, ig, gj_g, gjp_g, gi_g,
-                                                                f_v_g, m_n_g, slope_n_g, flat0_n_g,
+                                                                f_v_g, m_n_g, dm_dx_g, dm_dy_g,
+                                                                slope_n_g, flat0_n_g,
                                                                 h1c_g, h2c_g, h1n_g, h2n_g, kk);
                                         };
                                         float fr_cur = 0.0f, fq_cur = 0.0f;
@@ -14334,6 +14443,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                     const double im2_n = use_msf ? static_cast<double>(im2f(jp, i)) : 1.0;
                                     const double f_v   = has_cor ? (0.5 * (cor(j, i) + cor(jp, i))) : 0.0;
                                     const double m_n   = msf_face_y(m2d, use_msf, j, jp, i);
+                                    double dm_dx_v = 0.0, dm_dy_v = 0.0;
+                                    msf_grad_face_y(m2d, use_msf, j, jp, i, nx, per_x, inv_dx, inv_dy, dm_dx_v, dm_dy_v);
                                     const bool slope_n = (fmask(j, i) & FLAT_SLOPE_N) != 0u;
                                     const float h1c = h1_2d(j, i), h2c = h2_2d(j, i);
                                     const float h1n = slope_n ? h1_2d(jp, i) : h1c;
@@ -14342,7 +14453,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                     float r_col[MAX_NZ], q_col[MAX_NZ];
                                     for (int k = 0; k < nz; ++k) {
                                         r_col[k] = eval_2c_r_col(j, jp, i, im2_c, im2_n, k);
-                                        q_col[k] = eval_2c_q_col(j, jp, i, gj, gjp, gi, f_v, m_n, slope_n, flat0_n,
+                                        q_col[k] = eval_2c_q_col(j, jp, i, gj, gjp, gi, f_v, m_n, dm_dx_v, dm_dy_v,
+                                                                 slope_n, flat0_n,
                                                                  h1c, h2c, h1n, h2n, k);
                                     }
                                     auto get_dz = [&](int k) {
@@ -14384,6 +14496,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                         const double im2_c = use_msf ? static_cast<double>(im2f(j, i)) : 1.0;
                         const double im2_n = use_msf ? static_cast<double>(im2f(jp, i)) : 1.0;
                         const double m_n   = msf_face_y(m2d, use_msf, j, jp, i);
+                        double dm_dx_v = 0.0, dm_dy_v = 0.0;
+                        msf_grad_face_y(m2d, use_msf, j, jp, i, nx, per_x, inv_dx, inv_dy, dm_dx_v, dm_dy_v);
                         const bool slope_n = (fmask(j, i) & FLAT_SLOPE_N) != 0u;
                         const float h1c = h1_2d(j, i), h2c = h2_2d(j, i);
                         const float h1n = slope_n ? h1_2d(jp, i) : h1c;
@@ -14412,14 +14526,16 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                 }
                             }
                             double cor_v = 0.0;
-                            if (has_cor) {
+                            const double v_cur = static_cast<double>(s_v(e, k, gj + 1, gi));
+                            if (has_cor || use_msf) {
                                 const double u_at_v = 0.25 * (static_cast<double>(s_u(e, k, gj, gi)) +
                                                               static_cast<double>(s_u(e, k, gj, gi + 1)) +
                                                               static_cast<double>(s_u(e, k, gjp, gi)) +
                                                               static_cast<double>(s_u(e, k, gjp, gi + 1)));
-                                cor_v = -f_v * u_at_v;
+                                if (has_cor) cor_v = -f_v * u_at_v;
+                                if (use_msf) cor_v -= u_at_v * (u_at_v * dm_dy_v - v_cur * dm_dx_v);
                             }
-                            q_col[k] = static_cast<float>(static_cast<double>(s_v(e, k, gj + 1, gi)) +
+                            q_col[k] = static_cast<float>(v_cur +
                                                           beta * dt * (cor_v - m_n * thv_f * dphi_dy));
                         }
                         auto get_dz = [&](int k) {
@@ -14459,6 +14575,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                         const double im2_c = use_msf ? static_cast<double>(im2f(j, i)) : 1.0;
                         const double im2_n = use_msf ? static_cast<double>(im2f(jp, i)) : 1.0;
                         const double m_n   = msf_face_y(m2d, use_msf, j, jp, i);
+                        double dm_dx_v = 0.0, dm_dy_v = 0.0;
+                        msf_grad_face_y(m2d, use_msf, j, jp, i, nx, per_x, inv_dx, inv_dy, dm_dx_v, dm_dy_v);
                         const bool slope_n = (fmask(j, i) & FLAT_SLOPE_N) != 0u;
                         const float h1c = h1_2d(j, i), h2c = h2_2d(j, i);
                         const float h1n = slope_n ? h1_2d(jp, i) : h1c;
@@ -14480,14 +14598,16 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                 thv_f = 0.5 * (thv_f + static_cast<double>(r_thvb.eval_at_z(z_n_r)));
                             }
                             double cor_v = 0.0;
-                            if (has_cor) {
+                            const double v_cur = static_cast<double>(s_v(e, k, gj + 1, gi));
+                            if (has_cor || use_msf) {
                                 const double u_at_v = 0.25 * (static_cast<double>(s_u(e, k, gj, gi)) +
                                                               static_cast<double>(s_u(e, k, gj, gi + 1)) +
                                                               static_cast<double>(s_u(e, k, gjp, gi)) +
                                                               static_cast<double>(s_u(e, k, gjp, gi + 1)));
-                                cor_v = -f_v * u_at_v;
+                                if (has_cor) cor_v = -f_v * u_at_v;
+                                if (use_msf) cor_v -= u_at_v * (u_at_v * dm_dy_v - v_cur * dm_dx_v);
                             }
-                            qa(j, i, k) = static_cast<float>(static_cast<double>(s_v(e, k, gj + 1, gi)) +
+                            qa(j, i, k) = static_cast<float>(v_cur +
                                                              beta * dt * (cor_v - m_n * thv_f * dphi_dy));
                         }
                     });
@@ -15055,11 +15175,19 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                             thv_f = 0.5f * (thvb_c + static_cast<float>(r_thvb.eval_at_z(z_e_r)));
                         }
                         float cor_u = 0.0f;
-                        if (has_cor) {
-                            const float f_u    = static_cast<float>(0.5 * (cor(j, i) + cor(j, ip)));
+                        if (has_cor || use_msf) {
                             const float v_at_u = 0.25f * (s_v_t(lj, li) + s_v_t(lj + 1, li) +
                                                           s_v_t(lj, li + 1) + s_v_t(lj + 1, li + 1));
-                            cor_u = f_u * v_at_u;
+                            if (has_cor) {
+                                const float f_u = static_cast<float>(0.5 * (cor(j, i) + cor(j, ip)));
+                                cor_u = f_u * v_at_u;
+                            }
+                            if (use_msf) {
+                                double dm_dx_u = 0.0, dm_dy_u = 0.0;
+                                msf_grad_face_x(m2d, true, j, i, ip, ny, per_y, inv_dx, inv_dy, dm_dx_u, dm_dy_u);
+                                const float u_cur = s_u_t(lj, li + 1);
+                                cor_u += v_at_u * (u_cur * static_cast<float>(dm_dy_u) - v_at_u * static_cast<float>(dm_dx_u));
+                            }
                         }
                         const float m_e = msf_face_x_f32(m2d, use_msf, j, i, ip);
                         u_a(j, i + 1, k) = static_cast<Real>(
@@ -15076,11 +15204,19 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                             thv_f = 0.5f * (thvb_c + static_cast<float>(r_thvb.eval_at_z(z_n_r)));
                         }
                         float cor_v = 0.0f;
-                        if (has_cor) {
-                            const float f_v    = static_cast<float>(0.5 * (cor(j, i) + cor(jp, i)));
+                        if (has_cor || use_msf) {
                             const float u_at_v = 0.25f * (s_u_t(lj, li) + s_u_t(lj, li + 1) +
                                                           s_u_t(lj + 1, li) + s_u_t(lj + 1, li + 1));
-                            cor_v = -f_v * u_at_v;
+                            if (has_cor) {
+                                const float f_v = static_cast<float>(0.5 * (cor(j, i) + cor(jp, i)));
+                                cor_v = -f_v * u_at_v;
+                            }
+                            if (use_msf) {
+                                double dm_dx_v = 0.0, dm_dy_v = 0.0;
+                                msf_grad_face_y(m2d, true, j, jp, i, nx, per_x, inv_dx, inv_dy, dm_dx_v, dm_dy_v);
+                                const float v_cur = s_v_t(lj + 1, li);
+                                cor_v -= u_at_v * (u_at_v * static_cast<float>(dm_dy_v) - v_cur * static_cast<float>(dm_dx_v));
+                            }
                         }
                         const float m_n = msf_face_y_f32(m2d, use_msf, j, jp, i);
                         v_a(j + 1, i, k) = static_cast<Real>(
@@ -15442,6 +15578,13 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
             const float f_v = (has_cor && act_y) ? static_cast<float>(0.5 * (cor(j, i) + cor(jp, i))) : 0.0f;
             const float m_e = act_x ? msf_face_x_f32(m2d, use_msf, j, i, ip) : 1.0f;
             const float m_n = act_y ? msf_face_y_f32(m2d, use_msf, j, jp, i) : 1.0f;
+            double dm_dx_u_d = 0.0, dm_dy_u_d = 0.0, dm_dx_v_d = 0.0, dm_dy_v_d = 0.0;
+            if (use_msf && act_x) msf_grad_face_x(m2d, true, j, i, ip, ny, per_y, inv_dx, inv_dy, dm_dx_u_d, dm_dy_u_d);
+            if (use_msf && act_y) msf_grad_face_y(m2d, true, j, jp, i, nx, per_x, inv_dx, inv_dy, dm_dx_v_d, dm_dy_v_d);
+            const float dm_dx_u_f = static_cast<float>(dm_dx_u_d);
+            const float dm_dy_u_f = static_cast<float>(dm_dy_u_d);
+            const float dm_dx_v_f = static_cast<float>(dm_dx_v_d);
+            const float dm_dy_v_f = static_cast<float>(dm_dy_v_d);
 
             const uint8_t fm = fmask(j, i);
             const bool is_fl   = (fm & FLAT_IS_ZERO_H) != 0u;
@@ -15468,12 +15611,16 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                         thv_f = 0.5f * (thvb_c + static_cast<float>(r_thvb.eval_at_z(z_e_r)));
                     }
                     float cor_u = 0.0f;
-                    if (has_cor) {
+                    if (has_cor || use_msf) {
                         const float v_at_u = 0.25f * (static_cast<float>(s_v(e, k, gj, gi)) +
                                                       static_cast<float>(s_v(e, k, gj + 1, gi)) +
                                                       static_cast<float>(s_v(e, k, gj, gip)) +
                                                       static_cast<float>(s_v(e, k, gj + 1, gip)));
-                        cor_u = f_u * v_at_u;
+                        if (has_cor) cor_u = f_u * v_at_u;
+                        if (use_msf) {
+                            const float u_cur = static_cast<float>(s_u(e, k, gj, gi + 1));
+                            cor_u += v_at_u * (u_cur * dm_dy_u_f - v_at_u * dm_dx_u_f);
+                        }
                     }
                     u_a(j, i + 1, k) = static_cast<Real>(
                         static_cast<float>(u_a(j, i + 1, k)) + adt_f * (cor_u - m_e * thv_f * dphi_dx));
@@ -15489,12 +15636,16 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                         thv_f = 0.5f * (thvb_c + static_cast<float>(r_thvb.eval_at_z(z_n_r)));
                     }
                     float cor_v = 0.0f;
-                    if (has_cor) {
+                    if (has_cor || use_msf) {
                         const float u_at_v = 0.25f * (static_cast<float>(s_u(e, k, gj, gi)) +
                                                       static_cast<float>(s_u(e, k, gj, gi + 1)) +
                                                       static_cast<float>(s_u(e, k, gjp, gi)) +
                                                       static_cast<float>(s_u(e, k, gjp, gi + 1)));
-                        cor_v = -f_v * u_at_v;
+                        if (has_cor) cor_v = -f_v * u_at_v;
+                        if (use_msf) {
+                            const float v_cur = static_cast<float>(s_v(e, k, gj + 1, gi));
+                            cor_v -= u_at_v * (u_at_v * dm_dy_v_f - v_cur * dm_dx_v_f);
+                        }
                     }
                     v_a(j + 1, i, k) = static_cast<Real>(
                         static_cast<float>(v_a(j + 1, i, k)) + adt_f * (cor_v - m_n * thv_f * dphi_dy));
@@ -17481,7 +17632,8 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
         const bool has_ice       = mcfg_.enable_microphysics && mcfg_.enable_p3_ice;
         const bool has_2cat      = has_ice && mcfg_.enable_p3_2cat_ice && state.has_p3_2cat();
         const bool has_smoke_rad = mcfg_.enable_smoke_tracer && mcfg_.smoke_rad_feedback && state.has_smoke();
-        const bool use_snow_age  = mcfg_.enable_surface_v5;
+        // v5.3.8 NCH-R4: Unconditionally align snow age albedo with radiation.cpp & surface_layer.cpp.
+        const bool use_snow_age  = true;
         const bool use_qdeim     = gcfg_.enable_qdeim && (total_qdeim_samples_ > 0);
 
         auto v_thp  = state.theta_p;
@@ -17508,12 +17660,17 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
         auto v_if   = state.sfc.ice_frac;
         auto v_alb  = state.sfc.albedo_land;
         auto v_em   = state.sfc.emiss_land;
-        auto v_slx  = state.sfc.slope_x;
-        auto v_sly  = state.sfc.slope_y;
-        auto v_svf  = state.sfc.sky_view;
+        auto v_slx   = state.sfc.slope_x;
+        auto v_sly   = state.sfc.slope_y;
+        auto v_svf   = state.sfc.sky_view;
+        auto v_for   = state.sfc.forest_frac;
+        auto v_urb   = state.sfc.urban_frac;
+        auto v_gvf   = state.sfc.gvf;
         auto v_swe   = state.sfc.snow_swe;
         auto v_snage = state.sfc.snow_age_days;
+        auto v_rhosn = state.sfc.rho_snow;
         auto v_ts    = state.sfc.t_skin;
+        auto v_pblh  = state.sfc.pblh;
 
         auto v_swd  = state.sfc.sw_down;
         auto v_swn  = state.sfc.sw_net;
@@ -17751,7 +17908,8 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                             e, ng + j, ng + i, -1, has_2cat, has_smoke_rad, use_snow_age,
                             v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2, v_qsmk,
                             v_thb, v_pib, v_rhob, v_dzs,
-                            v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_snage, v_ts,
+                            v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf,
+                            v_for, v_urb, v_gvf, v_swe, v_snage, v_rhosn, v_ts, v_pblh,
                             v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
                         };
                         echo::radiation::compute_radiation_column_smem(
@@ -17788,7 +17946,8 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         e, ng + j, ng + i, -1, has_2cat, has_smoke_rad, use_snow_age,
                         v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2, v_qsmk,
                         v_thb, v_pib, v_rhob, v_dzs,
-                        v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_snage, v_ts,
+                        v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf,
+                        v_for, v_urb, v_gvf, v_swe, v_snage, v_rhosn, v_ts, v_pblh,
                         v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
                     };
                     echo::radiation::compute_radiation_column<64>(col, nz, doy, utc_now, has_moist, has_ice, has_smoke_rad);
@@ -17810,7 +17969,8 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         e, ng + j, ng + i, -1, has_2cat, has_smoke_rad, use_snow_age,
                         v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2, v_qsmk,
                         v_thb, v_pib, v_rhob, v_dzs,
-                        v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_snage, v_ts,
+                        v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf,
+                        v_for, v_urb, v_gvf, v_swe, v_snage, v_rhosn, v_ts, v_pblh,
                         v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
                     };
                     echo::radiation::compute_radiation_column<64>(col, nz, doy, utc_now, has_moist, has_ice, has_smoke_rad);
@@ -17833,7 +17993,8 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         e, ng + j, ng + i, -1, has_2cat, has_smoke_rad, use_snow_age,
                         v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2, v_qsmk,
                         v_thb, v_pib, v_rhob, v_dzs,
-                        v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_snage, v_ts,
+                        v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf,
+                        v_for, v_urb, v_gvf, v_swe, v_snage, v_rhosn, v_ts, v_pblh,
                         v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
                     };
                     echo::radiation::compute_radiation_column<echo::radiation::RAD_MAX_NZ>(
@@ -17882,7 +18043,8 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                             Real alb_a = Real(0.0), em_a = Real(0.0);
                             rad2_eval_sfc_props(v_lm(aj, ai), v_if(aj, ai), v_swe(e, aj, ai),
                                                 use_snow_age ? v_snage(e, aj, ai) : Real(-1.0),
-                                                v_alb(aj, ai), v_em(aj, ai), alb_a, em_a);
+                                                v_alb(aj, ai), v_em(aj, ai), alb_a, em_a,
+                                                v_for(aj, ai), v_urb(aj, ai), v_gvf(aj, ai), v_rhosn(e, aj, ai));
                             const Real ts_a = Kokkos::max(Real(180.0), Kokkos::min(Real(350.0), v_ts(e, aj, ai)));
                             const Real ts2_a = ts_a * ts_a;
                             const Real lw_wall = em_a * Real(5.670374419e-8) * ts2_a * ts2_a;
@@ -17914,7 +18076,8 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         Real alb_c = Real(0.0), em_c = Real(0.0);
                         rad2_eval_sfc_props(v_lm(tj, ti), v_if(tj, ti), v_swe(e, tj, ti),
                                             use_snow_age ? v_snage(e, tj, ti) : Real(-1.0),
-                                            v_alb(tj, ti), v_em(tj, ti), alb_c, em_c);
+                                            v_alb(tj, ti), v_em(tj, ti), alb_c, em_c,
+                                            v_for(tj, ti), v_urb(tj, ti), v_gvf(tj, ti), v_rhosn(e, tj, ti));
                         const Real sw_net_c = sw_dn_c * (Real(1.0) - alb_c);
 
                         const Real ts_c  = Kokkos::max(Real(180.0), Kokkos::min(Real(350.0), v_ts(e, tj, ti)));
@@ -18000,7 +18163,8 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                                 0, gj, gi, q, has_2cat, has_smoke_rad, use_snow_age,
                                 v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2, v_qsmk,
                                 v_thb, v_pib, v_rhob, v_dzs,
-                                v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_snage, v_ts,
+                                v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf,
+                                v_for, v_urb, v_gvf, v_swe, v_snage, v_rhosn, v_ts, v_pblh,
                                 v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
                             };
                             echo::radiation::compute_radiation_column_smem(
@@ -18020,7 +18184,8 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                             0, gj, gi, q, has_2cat, has_smoke_rad, use_snow_age,
                             v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2, v_qsmk,
                             v_thb, v_pib, v_rhob, v_dzs,
-                            v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_snage, v_ts,
+                            v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf,
+                            v_for, v_urb, v_gvf, v_swe, v_snage, v_rhosn, v_ts, v_pblh,
                             v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
                         };
                         echo::radiation::compute_radiation_column<64>(col, nz, doy, utc_now, has_moist, has_ice, has_smoke_rad);
@@ -18036,7 +18201,8 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                             0, gj, gi, q, has_2cat, has_smoke_rad, use_snow_age,
                             v_thp, v_pip, v_qv, v_qc, v_nc, v_qi, v_qir, v_bir, v_ni, v_tke, v_qi2, v_qsmk,
                             v_thb, v_pib, v_rhob, v_dzs,
-                            v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf, v_swe, v_snage, v_ts,
+                            v_lat, v_lon, v_lm, v_if, v_alb, v_em, v_slx, v_sly, v_svf,
+                            v_for, v_urb, v_gvf, v_swe, v_snage, v_rhosn, v_ts, v_pblh,
                             v_rad, v_swd, v_swn, v_lwd, v_lwn, d_rs, d_ss
                         };
                         echo::radiation::compute_radiation_column<echo::radiation::RAD_MAX_NZ>(
@@ -18070,21 +18236,14 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                     const double lwd_c = Kokkos::max(0.0, lwd);
 
                     // Compute local 2 km surface SW_net & LW_net from smooth projected downwelling fluxes
-                    // using local 2 km albedo, emissivity, snow cover, and skin temperature (Kirchhoff law)
-                    // so lake/land/snow/urban discontinuities inside clear-sky Q-DEIM tiles are exact.
-                    const double f_land = Kokkos::max(0.0, Kokkos::min(1.0, static_cast<double>(v_lm(gj, gi))));
-                    const double f_ice  = (1.0 - f_land) * Kokkos::max(0.0, Kokkos::min(1.0, static_cast<double>(v_if(gj, gi))));
-                    const double f_wat  = Kokkos::max(0.0, 1.0 - f_land - f_ice);
-                    const double f_snow = Kokkos::min(1.0, static_cast<double>(v_swe(0, gj, gi)) / 25.0);
-                    const double alb_base = static_cast<double>(v_alb(gj, gi));
-                    const double w_bare   = Kokkos::max(0.0, Kokkos::min(1.0, (0.34 - alb_base) / 0.12));
-                    const double alb_snow = (1.0 - f_snow) * alb_base + f_snow * Kokkos::max(alb_base, 0.55);
-                    const double alb_l    = alb_base + w_bare * (alb_snow - alb_base);
-                    const double alb_sfc = f_land * alb_l + f_ice * 0.65 + f_wat * 0.07;
-                    const double f_snow_em = Kokkos::max(0.0, (f_snow - 0.2) / 0.8);
-                    const double em_land_v = static_cast<double>(v_em(gj, gi));
-                    const double em_land_eff = em_land_v + f_snow_em * Kokkos::max(0.0, 0.985 - em_land_v);
-                    const double em_sfc = f_land * em_land_eff + f_ice * 0.97 + f_wat * 0.985;
+                    // using unified NCH-R4 albedo & emissivity (matching radiation_column & surface_column!)
+                    Real alb_sfc_r = Real(0.0), em_sfc_r = Real(0.0);
+                    rad2_eval_sfc_props(v_lm(gj, gi), v_if(gj, gi), v_swe(0, gj, gi),
+                                        use_snow_age ? v_snage(0, gj, gi) : Real(-1.0),
+                                        v_alb(gj, gi), v_em(gj, gi), alb_sfc_r, em_sfc_r,
+                                        v_for(gj, gi), v_urb(gj, gi), v_gvf(gj, gi), v_rhosn(0, gj, gi));
+                    const double alb_sfc = static_cast<double>(alb_sfc_r);
+                    const double em_sfc  = static_cast<double>(em_sfc_r);
                     const double ts_k = Kokkos::max(180.0, Kokkos::min(350.0, static_cast<double>(v_ts(0, gj, gi))));
                     const double ts2 = ts_k * ts_k;
                     const double b_sfc = 5.670374419e-8 * ts2 * ts2;
@@ -18111,6 +18270,14 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
         stats_.qdeim_rad_col_frac = static_cast<double>(eval_cols) / static_cast<double>(std::max(1, tot_cols));
         rad_initialized_ = true;
         last_rad_time_s_ = state.sim_time_s;
+        last_rad_sw_utc_s_ = utc_now;
+    }
+
+    // v5.3.8 NCH-R2: Rescale cached sw_down/sw_net to live solar zenith on every step BEFORE step_surface!
+    if (last_rad_sw_utc_s_ >= 0.0 && eff_rad_dt > 0.0) {
+        const double cur_utc_s = mcfg_.start_utc_seconds + state.sim_time_s;
+        echo::radiation::rescale_sw_zenith(grid_, mcfg_, state, last_rad_sw_utc_s_, cur_utc_s);
+        last_rad_sw_utc_s_ = cur_utc_s;
     }
 
     if (dt > 0.0) {
@@ -18176,13 +18343,11 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
     auto q_smoke       = state.q_smoke;
     auto pr_rain       = state.precip_rain;
     auto pr_ice        = state.precip_ice;
-    auto snow_swe      = state.sfc.snow_swe;
+    auto step_pr_rain  = state.sfc.step_precip_rain;
+    auto step_pr_ice   = state.sfc.step_precip_ice;
     auto smoke_wet_dep = state.smoke_wet_dep;
     auto smoke_dry_dep = state.smoke_dry_dep;
-    auto t_soil    = state.sfc.t_soil;
-    auto q_soil    = state.sfc.q_soil;
-    auto land_mask = state.sfc.land_mask;
-    auto soil_type = state.sfc.soil_type;
+    auto land_mask     = state.sfc.land_mask;
     auto th_bar    = ref_.theta_bar;
     auto pi_bar    = ref_.pi_bar;
     auto dz_s      = grid_.dz_s;
@@ -18359,8 +18524,8 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
                                     qv, qc, nc, qr, nr, qi, qir, bir, ni,
                                     qi2, qir2, bir2, ni2,
                                     zi1, zi2, q_smoke,
-                                    pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep,
-                                    t_soil, q_soil, land_mask, soil_type,
+                                    pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep,
+                                    land_mask,
                                     th_bar, pi_bar, dz_s, rdry
                                 };
                                 uint8_t p3_pb = 0u;
@@ -18400,8 +18565,8 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
                                     qv, qc, nc, qr, nr, qi, qir, bir, ni,
                                     qi2, qir2, bir2, ni2,
                                     zi1, zi2, q_smoke,
-                                    pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep,
-                                    t_soil, q_soil, land_mask, soil_type,
+                                    pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep,
+                                    land_mask,
                                     th_bar, pi_bar, dz_s, rdry
                                 };
                                 uint8_t p3_pb = 0u;
@@ -18421,14 +18586,14 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
             const int stride_strips = max_teams;
             const int p3_mode = (enable_2cat ? 1 : 0) | (enable_3mom ? 2 : 0) | (enable_smoke ? 4 : 0);
             switch (p3_mode) {
-                case 0: dispatch_gale3d_p3_strips<false, false, false>("gale3d.p3_persistent_fb", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep, t_soil, q_soil, land_mask, soil_type, th_bar, pi_bar, dz_s, rdry); break;
-                case 1: dispatch_gale3d_p3_strips<true,  false, false>("gale3d.p3_persistent_fb_2cat", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep, t_soil, q_soil, land_mask, soil_type, th_bar, pi_bar, dz_s, rdry); break;
-                case 2: dispatch_gale3d_p3_strips<false, true,  false>("gale3d.p3_persistent_fb_3m", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep, t_soil, q_soil, land_mask, soil_type, th_bar, pi_bar, dz_s, rdry); break;
-                case 3: dispatch_gale3d_p3_strips<true,  true,  false>("gale3d.p3_persistent_fb_2cat_3m", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep, t_soil, q_soil, land_mask, soil_type, th_bar, pi_bar, dz_s, rdry); break;
-                case 4: dispatch_gale3d_p3_strips<false, false, true >("gale3d.p3_persistent_fb_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep, t_soil, q_soil, land_mask, soil_type, th_bar, pi_bar, dz_s, rdry); break;
-                case 5: dispatch_gale3d_p3_strips<true,  false, true >("gale3d.p3_persistent_fb_2cat_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep, t_soil, q_soil, land_mask, soil_type, th_bar, pi_bar, dz_s, rdry); break;
-                case 6: dispatch_gale3d_p3_strips<false, true,  true >("gale3d.p3_persistent_fb_3m_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep, t_soil, q_soil, land_mask, soil_type, th_bar, pi_bar, dz_s, rdry); break;
-                default: dispatch_gale3d_p3_strips<true, true,  true >("gale3d.p3_persistent_fb_2cat_3m_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep, t_soil, q_soil, land_mask, soil_type, th_bar, pi_bar, dz_s, rdry); break;
+                case 0: dispatch_gale3d_p3_strips<false, false, false>("gale3d.p3_persistent_fb", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 1: dispatch_gale3d_p3_strips<true,  false, false>("gale3d.p3_persistent_fb_2cat", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 2: dispatch_gale3d_p3_strips<false, true,  false>("gale3d.p3_persistent_fb_3m", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 3: dispatch_gale3d_p3_strips<true,  true,  false>("gale3d.p3_persistent_fb_2cat_3m", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 4: dispatch_gale3d_p3_strips<false, false, true >("gale3d.p3_persistent_fb_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 5: dispatch_gale3d_p3_strips<true,  false, true >("gale3d.p3_persistent_fb_2cat_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 6: dispatch_gale3d_p3_strips<false, true,  true >("gale3d.p3_persistent_fb_3m_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                default: dispatch_gale3d_p3_strips<true, true,  true >("gale3d.p3_persistent_fb_2cat_3m_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
             }
         }
         if (update_diag) {
@@ -18449,14 +18614,14 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
         const int64_t n_launch = static_cast<int64_t>(n_wet_strips) * 32;
         const int p3_mode = (enable_2cat ? 1 : 0) | (enable_3mom ? 2 : 0) | (enable_smoke ? 4 : 0);
         switch (p3_mode) {
-            case 0: dispatch_gale3d_p3_strips<false, false, false>("gale3d.p3_compacted_launch", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep, t_soil, q_soil, land_mask, soil_type, th_bar, pi_bar, dz_s, rdry); break;
-            case 1: dispatch_gale3d_p3_strips<true,  false, false>("gale3d.p3_compacted_launch_2cat", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep, t_soil, q_soil, land_mask, soil_type, th_bar, pi_bar, dz_s, rdry); break;
-            case 2: dispatch_gale3d_p3_strips<false, true,  false>("gale3d.p3_compacted_launch_3m", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep, t_soil, q_soil, land_mask, soil_type, th_bar, pi_bar, dz_s, rdry); break;
-            case 3: dispatch_gale3d_p3_strips<true,  true,  false>("gale3d.p3_compacted_launch_2cat_3m", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep, t_soil, q_soil, land_mask, soil_type, th_bar, pi_bar, dz_s, rdry); break;
-            case 4: dispatch_gale3d_p3_strips<false, false, true >("gale3d.p3_compacted_launch_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep, t_soil, q_soil, land_mask, soil_type, th_bar, pi_bar, dz_s, rdry); break;
-            case 5: dispatch_gale3d_p3_strips<true,  false, true >("gale3d.p3_compacted_launch_2cat_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep, t_soil, q_soil, land_mask, soil_type, th_bar, pi_bar, dz_s, rdry); break;
-            case 6: dispatch_gale3d_p3_strips<false, true,  true >("gale3d.p3_compacted_launch_3m_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep, t_soil, q_soil, land_mask, soil_type, th_bar, pi_bar, dz_s, rdry); break;
-            default: dispatch_gale3d_p3_strips<true, true,  true >("gale3d.p3_compacted_launch_2cat_3m_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep, t_soil, q_soil, land_mask, soil_type, th_bar, pi_bar, dz_s, rdry); break;
+            case 0: dispatch_gale3d_p3_strips<false, false, false>("gale3d.p3_compacted_launch", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 1: dispatch_gale3d_p3_strips<true,  false, false>("gale3d.p3_compacted_launch_2cat", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 2: dispatch_gale3d_p3_strips<false, true,  false>("gale3d.p3_compacted_launch_3m", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 3: dispatch_gale3d_p3_strips<true,  true,  false>("gale3d.p3_compacted_launch_2cat_3m", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 4: dispatch_gale3d_p3_strips<false, false, true >("gale3d.p3_compacted_launch_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 5: dispatch_gale3d_p3_strips<true,  false, true >("gale3d.p3_compacted_launch_2cat_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 6: dispatch_gale3d_p3_strips<false, true,  true >("gale3d.p3_compacted_launch_3m_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            default: dispatch_gale3d_p3_strips<true, true,  true >("gale3d.p3_compacted_launch_2cat_3m_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
         }
     }
 #endif

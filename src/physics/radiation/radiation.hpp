@@ -23,4 +23,9 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
 void apply_radiation_tendency(const Grid& grid, const ModelConfig& mcfg,
                               State& state, double dt);
 
+// v5.3.8 NCH-R2: Stateless per-step solar cosine-zenith rescaling of cached surface sw_down/sw_net
+// from prev_utc_s to cur_utc_s (zeros SW cleanly after sunset mu_cur <= 0; zero global static state).
+void rescale_sw_zenith(const Grid& grid, const ModelConfig& mcfg,
+                       State& state, double prev_utc_s, double cur_utc_s);
+
 }  // namespace echo::radiation

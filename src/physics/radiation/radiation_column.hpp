@@ -2,6 +2,7 @@
 
 #include "core/types.hpp"
 #include "physics/turbulence/pbl_column.hpp"
+#include "physics/surface/surface_column.hpp"
 
 namespace echo::radiation {
 
@@ -817,6 +818,21 @@ struct SmemRadScratch {
 //   Real qi(int k) const; Real qir(int k) const; Real bir(int k) const; Real ni(int k) const;
 //   void set_sfc_fluxes(Real sw_dn, Real sw_net, Real lw_dn, Real lw_net);
 //   void set_rad_tend(int k, Real dth_dt);
+// Layer-1 0-ms compile-time C++20 seam contract for production radiation driver accessors
+template <typename T>
+concept ProductionRadColumnAccessor = requires(T& c, const T& cc) {
+    { cc.pblh() } -> std::convertible_to<Real>;
+    { cc.land_mask() } -> std::convertible_to<Real>;
+    { cc.ice_frac() } -> std::convertible_to<Real>;
+    { cc.albedo_land() } -> std::convertible_to<Real>;
+    { cc.emiss_land() } -> std::convertible_to<Real>;
+    { cc.snow_swe() } -> std::convertible_to<Real>;
+    { cc.snow_age_days() } -> std::convertible_to<Real>;
+    { cc.t_skin() } -> std::convertible_to<Real>;
+    c.set_sfc_fluxes(Real(0), Real(0), Real(0), Real(0));
+    c.set_rad_tend(0, Real(0));
+};
+
 template <typename RadColumnAccessor, typename RadScratch>
 ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratch& scr, int nz,
                                                int doy, double utc_now,
@@ -870,28 +886,21 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
     Real f_land = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), col.land_mask()));
     Real f_ice  = (Real(1.0) - f_land) * Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), col.ice_frac()));
     Real f_wat  = Kokkos::max(Real(0.0), Real(1.0) - f_land - f_ice);
-    Real f_snow   = Kokkos::min(Real(1.0), col.snow_swe() / Real(25.0));
-    Real alb_base = col.albedo_land();
-    Real alb_sn_target = Real(0.55);
-    if constexpr (has_snow_age) {
-        const Real raw_age = col.snow_age_days();
-        if (Kokkos::isfinite(raw_age) && raw_age >= Real(0.0)) {
-            // Align with Surface v5 prognostic snowpack albedo (0.82 fresh -> 0.55 aged, tau = 4 d)
-            // while preserving exact 0-ULP default-off parity when snow_age_days < 0 (sentinel).
-            alb_sn_target = Real(0.55) + Real(0.27) * rad_fast_exp(-raw_age / Real(4.0));
-        }
-    }
-    // Smooth canopy-safe snow albedo blending: eliminates the +158 W/m^2 step cliff at
-    // alb_base == 0.24 so fresh snow brightens bright Plains/Rockies terrain (alb_base 0.24-0.32)
-    // without double-counting already snow-covered forested GDPS albedos (>= 0.34).
-    Real w_bare   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.34) - alb_base) / Real(0.12)));
-    Real alb_snow = (Real(1.0) - f_snow) * alb_base + f_snow * Kokkos::max(alb_base, alb_sn_target);
-    Real alb_l    = alb_base + w_bare * (alb_snow - alb_base);
-    Real alb_sfc = f_land * alb_l + f_ice * Real(0.65) + f_wat * Real(0.07);
-    // Established winter snowpack (> 5 mm SWE) acts as a near-blackbody IR emitter (emissivity ~0.985)
-    Real f_snow_em = Kokkos::max(Real(0.0), (f_snow - Real(0.2)) / Real(0.8));
-    Real em_land_eff = col.emiss_land() + f_snow_em * Kokkos::max(Real(0.0), Real(0.985) - col.emiss_land());
-    Real em_sfc  = f_land * em_land_eff + f_ice * Real(0.97) + f_wat * Real(0.985);
+    Real snow_age_v = Real(-1.0);
+    if constexpr (has_snow_age) snow_age_v = col.snow_age_days();
+    Real forest_v = Real(0.0);
+    if constexpr (requires(const RadColumnAccessor& c) { c.forest_frac(); }) forest_v = col.forest_frac();
+    Real urban_v = Real(0.0);
+    if constexpr (requires(const RadColumnAccessor& c) { c.urban_frac(); }) urban_v = col.urban_frac();
+    Real gvf_v = Real(-1.0);
+    if constexpr (requires(const RadColumnAccessor& c) { c.gvf(); }) gvf_v = col.gvf();
+    Real rho_sn_v = Real(240.0);
+    if constexpr (requires(const RadColumnAccessor& c) { c.rho_snow(); }) rho_sn_v = col.rho_snow();
+    Real alb_sfc = echo::surface::compute_surface_albedo(
+        f_land, f_ice, f_wat, col.albedo_land(), col.snow_swe(),
+        snow_age_v, forest_v, urban_v, gvf_v, rho_sn_v);
+    Real em_sfc = echo::surface::compute_surface_emissivity(
+        f_land, f_ice, f_wat, col.emiss_land(), col.snow_swe(), urban_v);
 
     // Lean Hopper-friendly scratch layout (14 arrays, 0 B stack spills when backed by SmemRadScratch):
     //   T_col    : layer temperature [K] (untouched during SW -> zero extra HBM3 reloads!)
@@ -1045,11 +1054,9 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
             //   - In active/well-mixed cold BL layers (f_stab high, T < 269.15 K): WBF mixed-phase glaciation
             //   - In strong calm surface inversions (f_stab << 1): stays liquid-saturated (suppresses fake ice-fog!)
             //   - In cold upper troposphere (T < 248.15 K): homogeneous/deposition ice nucleation
-            // v5.3.6 PHYS-R1: Forward col.pblh() into pbl_subgrid_sigma_s for active turbulent shallow
-            // post-dawn CBLs (z_c <= h_pbl_col, e_k > 0.12 -> aligns l_inf with pbl_column.hpp across
-            // the morning entrainment zone), while keeping calm stable nocturnal inversions (e_k <= 0.12,
-            // Test 18.2 anti-fog & Test 18.3 fog) and elevated cloud decks above h_pbl_col at 1000 m (0-ULP!).
-            const Real h_pbl_eff = (z_c <= h_pbl_col && e_k > Real(0.12))
+            // v5.3.8 RAD-1: Forward live col.pblh() across the morning entrainment zone (z_c <= 1.35*h_pbl, e_k > 0.05)
+            // while keeping calm nocturnal inversions (e_k <= 0.05, Test 18.2/27.2) at 1000 m (0-ULP!).
+            const Real h_pbl_eff = (z_c <= Real(1.35) * h_pbl_col && e_k > Real(0.05))
                                        ? Kokkos::max(Real(100.0), Kokkos::min(Real(1000.0), h_pbl_col))
                                        : Real(1000.0);
             const Real qs_l = qsat_liquid(T_k, p_k);
@@ -1092,7 +1099,10 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                 if (cf_sub > cf) cf = cf_sub;
                 const Real lwp_sub = sub_wt * ql_norm * sigma_s * air_m;
                 const Real tau_sub = Kokkos::min(Real(8.0), ext_sub * lwp_sub);
-                t_sw += tau_sub;
+                // v5.3.8 RAD-1: Barker/Cahalan 3D SW inhomogeneity scaling strictly on subgrid SW
+                // (t_lw untouched -> 0-ULP nocturnal LW, OLR, Fog & Arctic Stratus!).
+                const Real chi_sub_sw = Real(0.65) + Real(0.35) * cf_sub * cf_sub;
+                t_sw += chi_sub_sw * tau_sub;
                 t_lw += Real(0.75) * tau_sub;
             }
         }
@@ -1584,5 +1594,8 @@ ECHO_INLINE void compute_radiation_column_smem(RadColumnAccessor& col, Real* sme
     SmemRadScratch scr{smem_base, tid, stride, nz};
     compute_radiation_column_impl(col, scr, nz, doy, utc_now, has_moist, has_ice, enable_smoke_rad);
 }
+
+// Deprecated no-op kept briefly for cross-bucket link safety while Gale3D switches to rescale_sw_zenith.
+inline void set_last_rad_sw_utc(double) {}
 
 }  // namespace echo::radiation

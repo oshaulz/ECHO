@@ -1,6 +1,5 @@
 #include "physics/microphysics/p3.hpp"
 #include "physics/microphysics/p3_column.hpp"
-#include "physics/surface/surface_column.hpp"
 #include "ensemble/stochastic.hpp"
 
 #include <type_traits>
@@ -21,11 +20,9 @@ struct State4DP3Column {
     View4D<StorageReal> v_qi2, v_qir2, v_bir2, v_ni2;
     View4D<StorageReal> v_zi1, v_zi2;
     View4D<StorageReal> v_q_smoke;
-    View3D<Real> v_pr_rain, v_pr_ice, v_snow_swe;
+    View3D<Real> v_pr_rain, v_pr_ice, v_step_pr_rain, v_step_pr_ice;
     View3D<SolverReal> v_smoke_wet_dep, v_smoke_dry_dep;
-    View4D<Real> v_t_soil, v_q_soil;
     View2D<Real> v_land_mask;
-    View2D<int>  v_soil_type;
     ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
     Grid::MetricView v_dz_s;
 
@@ -79,25 +76,19 @@ struct State4DP3Column {
     ECHO_INLINE void add_precip_rain(Real dmm) {
         v_pr_rain(e, j, i) += dmm;
         if (accum_snow && dmm > Real(0.0)) {
-            const Real fl = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), v_land_mask(j, i)));
-            if (fl > Real(0.01) && v_snow_swe(e, j, i) < Real(12.5) &&
-                v_t_soil(e, 0, j, i) > static_cast<Real>(phys::T0) &&
-                v_q_soil(e, 0, j, i) > Real(0.0)) {
-                const auto sp = surface::usda_soil_props(v_soil_type(j, i));
-                const Real q0 = v_q_soil(e, 0, j, i);
-                v_q_soil(e, 0, j, i) = Kokkos::max(Kokkos::min(q0, sp.theta_wilt),
-                                                   Kokkos::min(sp.theta_sat, q0 + dmm / Real(100.0)));
-            }
+            v_step_pr_rain(e, j, i) += dmm;
         }
     }
-    ECHO_INLINE void add_precip_ice(Real dmm)  {
+    ECHO_INLINE void add_precip_ice(Real dmm) {
         v_pr_ice(e, j, i) += dmm;
         if (accum_snow && dmm > Real(0.0)) {
-            Real fl = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), v_land_mask(j, i)));
-            if (fl > Real(1.0e-4)) v_snow_swe(e, j, i) += dmm * fl;
+            v_step_pr_ice(e, j, i) += dmm;
         }
     }
 };
+
+static_assert(P3ColumnAccessor<State4DP3Column>,
+              "State4DP3Column must satisfy Layer-1 P3ColumnAccessor contract");
 
 template <bool Enable2Cat, bool Enable3Mom, bool EnableSmoke>
 void dispatch_p3_columns(const char* label, int64_t n_active,
@@ -115,10 +106,10 @@ void dispatch_p3_columns(const char* label, int64_t n_active,
                          View4D<StorageReal> bir2, View4D<StorageReal> ni2,
                          View4D<StorageReal> zi1, View4D<StorageReal> zi2,
                          View4D<StorageReal> q_smoke,
-                         View3D<Real> pr_rain, View3D<Real> pr_ice, View3D<Real> snow_swe,
+                         View3D<Real> pr_rain, View3D<Real> pr_ice,
+                         View3D<Real> step_pr_rain, View3D<Real> step_pr_ice,
                          View3D<SolverReal> smoke_wet_dep, View3D<SolverReal> smoke_dry_dep,
-                         View4D<Real> t_soil, View4D<Real> q_soil,
-                         View2D<Real> land_mask, View2D<int> soil_type,
+                         View2D<Real> land_mask,
                          ReferenceState::RefView th_bar, ReferenceState::RefView pi_bar,
                          ReferenceState::RefView rho_bar, Grid::MetricView dz_s) {
     const int64_t ny_nx = static_cast<int64_t>(ny) * nx;
@@ -138,9 +129,9 @@ void dispatch_p3_columns(const char* label, int64_t n_active,
                 qv, qc, nc, qr, nr, qi, qir, bir, ni,
                 qi2, qir2, bir2, ni2,
                 zi1, zi2, q_smoke,
-                pr_rain, pr_ice, snow_swe,
+                pr_rain, pr_ice, step_pr_rain, step_pr_ice,
                 smoke_wet_dep, smoke_dry_dep,
-                t_soil, q_soil, land_mask, soil_type,
+                land_mask,
                 th_bar, pi_bar, rho_bar, dz_s
             };
             step_p3_column<Enable2Cat, Enable3Mom, EnableSmoke>(
@@ -199,15 +190,13 @@ void step_p3(const Grid& grid, const ReferenceState& ref,
     auto zi1  = state.zi1;
     auto zi2  = state.zi2;
     auto q_smoke = state.q_smoke;
-    auto pr_rain   = state.precip_rain;
-    auto pr_ice    = state.precip_ice;
-    auto snow_swe  = state.sfc.snow_swe;
+    auto pr_rain       = state.precip_rain;
+    auto pr_ice        = state.precip_ice;
+    auto step_pr_rain  = state.sfc.step_precip_rain;
+    auto step_pr_ice   = state.sfc.step_precip_ice;
     auto smoke_wet_dep = state.smoke_wet_dep;
     auto smoke_dry_dep = state.smoke_dry_dep;
-    auto t_soil    = state.sfc.t_soil;
-    auto q_soil    = state.sfc.q_soil;
-    auto land_mask = state.sfc.land_mask;
-    auto soil_type = state.sfc.soil_type;
+    auto land_mask     = state.sfc.land_mask;
 
     auto th_bar  = ref.theta_bar;
     auto pi_bar  = ref.pi_bar;
@@ -287,8 +276,8 @@ void step_p3(const Grid& grid, const ReferenceState& ref,
             accum_snow, has_smoke_dep, use_spp, spp_v, active_cols,
             thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni,
             qi2, qir2, bir2, ni2, zi1, zi2, q_smoke,
-            pr_rain, pr_ice, snow_swe, smoke_wet_dep, smoke_dry_dep,
-            t_soil, q_soil, land_mask, soil_type,
+            pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep,
+            land_mask,
             th_bar, pi_bar, rho_bar, dz_s);
     };
     using F = std::false_type;

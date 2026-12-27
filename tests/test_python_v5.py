@@ -1094,7 +1094,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
         self.assertTrue(np.all(ld[8:13, 8:15] > 2.0))        # Enclosed inland lake > 2 m
         self.assertGreater(float(np.max(ld[20:28, 3:14])), 50.0)
 
-        # Halved subgrid orographic roughness excess: +0.002 * sigma_h (NOT +0.004 * sigma_h)
+        # P6-SFC1: z0_land = z0_veg (no +0.002 * sigma_h baked into z0_land; TOFD/OGWD/ctopo handle form drag)
         sigma_0 = np.zeros((ny, nx), dtype=np.float32)
         sigma_hi = np.full((ny, nx), 200.0, dtype=np.float32)
         with tempfile.TemporaryDirectory() as td:
@@ -1103,7 +1103,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
                 p1 = static_geo.classify_na_biome_surface_params(lat, lon, land_mask, h_topo, sigma_h=sigma_hi, cache_dir=td)
         land = land_mask >= 0.5
         dz0 = float(np.median(p1["z0_land"][land] - p0["z0_land"][land]))
-        self.assertAlmostEqual(dz0, 0.002 * 200.0, places=3)  # +0.40 m, NOT +0.80 m!
+        self.assertAlmostEqual(dz0, 0.0, places=5)
 
         # (f) stamp_v5_static_geo populates urban_frac > 0 via rasterize_ne_urban_mask AND via EarthEnv class 9 LUT
         preset = echo_grid.GridPreset(
@@ -1661,12 +1661,14 @@ class TestPythonV5Pipeline(unittest.TestCase):
         gmi_swath = {
             "S1/Latitude": np.full((2, 24), 38.0, dtype=np.float32),
             "S1/Longitude": np.broadcast_to(np.linspace(-92.0, -80.0, 24, dtype=np.float32)[None, :], (2, 24)).copy(),
-            "S1/Tc": np.full((2, 24, 13), 232.0, dtype=np.float32),
+            "S1/Tc": np.full((2, 24, 9), 232.0, dtype=np.float32),
+            "S2/Tc": np.full((2, 24, 4), 240.0, dtype=np.float32),
             "S1/incidenceAngle": np.full((2, 24), 52.8, dtype=np.float32),
         }
         gmi_swath_rows = fetch_obs.parse_gmi_l1c_dataset(gmi_swath, bbox, satellite="GPM", cycle_utc=cyc, thin_km=50.0)
         self.assertGreater(len(gmi_swath_rows), 0)
-        self.assertEqual(sorted({int(r["z_m"]) for r in gmi_swath_rows}), [0, 1, 4, 5])
+        # P9-DA1: GMI ch 5 -> 0 (23.8 GHz), None -> 1 (no 31.4 GHz), ch 8 -> 4 (89 GHz), S2/Tc[:,:,2] -> 5 (183.3 GHz)
+        self.assertEqual(sorted({int(r["z_m"]) for r in gmi_swath_rows}), [0, 4, 5])
 
         with tempfile.TemporaryDirectory() as td:
             csv_p = Path(td) / "mw_obs.csv"
@@ -1933,6 +1935,120 @@ class TestPythonV5Pipeline(unittest.TestCase):
                 got = colab_v53_score_vs_hrrr._read_hrrr_seb_grib2(cyc, 9, cache_dir)
         self.assertIsNotNone(got)
         self.assertTrue(np.allclose(got["swe"], 42.0, atol=1e-4))
+
+    def test_v538_bucket4_prep_export_and_notebook_contracts(self) -> None:
+        """Verify ECHO v5.3.8 Bucket 4 prep, export, verification, and notebook invariants."""
+        scripts_dir = str(REPO_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import colab_v53_prep_boost
+        import colab_da_report
+
+        # 1) SEB-1b: seasonal_greenness (19..32 N) & exact < 2e-7 bisection inverse of S7b
+        cyc_dec = datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)
+        g_33n = float(static_geo.seasonal_greenness(np.array([33.0], dtype=np.float32), cyc_dec)[0])
+        self.assertLess(g_33n, 0.20)
+        rng = np.random.default_rng(123)
+        q_raw = rng.uniform(0.08, 0.35, size=(4, 16, 16)).astype(np.float32)
+        lm = np.ones((16, 16), dtype=np.float32)
+        lm[:4, :4] = 0.0
+        sa = np.full((16, 16), 0.45, dtype=np.float32)
+        sa[:, :4] = 0.15  # arid
+        st = np.full((16, 16), 4.0, dtype=np.float32)
+        q_cal = fetch_drivers.calibrate_driver_isba_to_usda_soil_moisture(q_raw, lm, soil_type=st, soil_avail=sa)
+        q_inv = colab_v53_prep_boost.invert_v537_qsoil_calibration(q_cal, lm, soil_type=st, soil_avail=sa)
+        self.assertLess(float(np.max(np.abs(q_inv - q_raw))), 2.0e-6)
+
+        # 2) P6-SFC1 / WIND-TOPO3: plane-detrended 5x5 sigma_h == 0.0 on tilted 2% ramp (incl. borders)
+        yy, xx = np.mgrid[0:20, 0:20]
+        ramp = (500.0 + 40.0 * xx + 30.0 * yy).astype(np.float32)
+        sig_ramp = static_geo._local_terrain_std(ramp, half_w=2)
+        self.assertLess(float(np.max(sig_ramp)), 1.0e-5)
+
+        # 3) P2-DA4: compact LBC default n_rim=24 and theta_p_syn preservation
+        sl = {
+            "u": np.zeros((4, 30, 30), dtype=np.float32),
+            "v": np.zeros((4, 30, 30), dtype=np.float32),
+            "theta": np.full((4, 30, 30), 300.0, dtype=np.float32),
+            "theta_p": np.full((4, 30, 30), -1.5, dtype=np.float32),
+            "qv": np.full((4, 30, 30), 0.005, dtype=np.float32),
+        }
+        pk = fetch_drivers.extract_compact_lbc_slice(sl)
+        self.assertEqual(int(pk["n_rim"]), 24)
+        self.assertIn("theta_p_syn", pk)
+
+        # 4) P9-SFC1: WGS-84 ellipsoidal IMS Polar Stereo differs by ~12.45 km vs spherical at Lake Ontario
+        x_ell, y_ell = fetch_surface_analysis.latlon_to_ims_polar_stereo(np.array([43.25]), np.array([-80.0]))
+        x_sph, y_sph = fetch_surface_analysis.latlon_to_ims_polar_stereo(np.array([43.25]), np.array([-80.0]), radius_m=6371200.0)
+        shift_km = abs(float(y_ell[0] - y_sph[0])) / 1000.0
+        self.assertTrue(11.5 <= shift_km <= 13.5)
+
+        # 5) P12-PREP2: GFS pack-ice <= 265 K preserved in coastline_preserving_lake_interp
+        slat = np.broadcast_to(np.linspace(58.0, 62.0, 5)[:, None], (5, 5))
+        slon = np.broadcast_to(np.linspace(-86.0, -82.0, 5)[None, :], (5, 5))
+        sst_pack = np.full((5, 5), 248.0, dtype=np.float64)
+        ice_pack = np.ones((5, 5), dtype=np.float64)
+        sst_o, ice_o = fetch_drivers.coastline_preserving_lake_interp(
+            slat, slon, sst_pack, ice_pack, slat.astype(np.float32), slon.astype(np.float32), np.zeros((5, 5), dtype=np.float32)
+        )
+        self.assertTrue(np.allclose(ice_o, 1.0, atol=1e-4))
+        self.assertTrue(np.allclose(sst_o, 271.35, atol=1e-2))
+
+        # 6) P10-PREP1, P10-PREP2, NCH-A3c, P14-DA1, P13-PREP1
+        okm_csv = "STID,LAT,LON,ELEV,TAIR,TDEW,WSPD,WDIR,PRES\nNRMN,35.24,-97.48,362,77,60,20,180,1004\n"
+        okm_recs = fetch_obs.parse_okm_current_csv(okm_csv)
+        self.assertIn("wspd_mph", okm_recs[0])
+        self.assertNotIn("wspd_ms", okm_recs[0])
+        self.assertEqual(fetch_obs.GPSRO_S3_BUCKET, "gnss-ro-data")
+        cman_rows = fetch_obs._ndbc_obs_rows("ALSN6", 40.45, -73.80, 0.0, 180.0, 10.0, 1012.0, 10.0, 5.0)
+        cman_v = [r for r in cman_rows if r["type"] == "V10m"][0]
+        self.assertGreaterEqual(cman_v["error_std"], 2.0)
+        self.assertLess(abs(cman_v["value"]), 9.8)  # reduced from 25 m tower to 10 m
+        with tempfile.TemporaryDirectory() as td:
+            obs_p = Path(td) / "obs.csv"
+            mixed_rows = [
+                {"station_id": f"METAR_K{i:03d}", "lat": 35.0, "lon": -97.0, "z_m": 2.0, "type": "T2m", "value": 290.0, "error_std": 1.0, "land_mask": 1.0}
+                for i in range(40)
+            ] + [
+                {"station_id": f"RAOB_72{i:03d}", "lat": 35.0, "lon": -97.0, "z_m": 5000.0, "type": "T3D", "value": 260.0, "error_std": 0.8, "land_mask": 1.0}
+                for i in range(20)
+            ]
+            fetch_obs.write_obs_csv(obs_p, mixed_rows, holdout_frac=0.25, seed=42)
+            with open(obs_p, "r", encoding="utf-8") as fh:
+                parsed_obs = list(csv.DictReader(fh))
+            raob_held = [r for r in parsed_obs if r["station_id"].startswith("RAOB_") and r["holdout"] == "1"]
+            self.assertEqual(len(raob_held), 0)
+            # P13-PREP1: reject HTML masquerading as .h5
+            bad_h5 = Path(td) / "bad.h5"
+            with mock.patch.object(fetch_surface_analysis, "_download_bytes", return_value=b"<!DOCTYPE html>" + b"x" * 200):
+                self.assertIsNone(fetch_surface_analysis._download_to_cache("https://example.com/a.h5", bad_h5))
+            self.assertFalse(bad_h5.exists())
+
+        # 7) P3-OUT1, P4-OUT1, P17-OUT1 in export_grib2.py
+        hail_spec = [s for s in export_grib2.HRRR_UPP_SPECS if s.short_name == "HAIL"][0]
+        self.assertEqual((hail_spec.discipline, hail_spec.category, hail_spec.parameter), (0, 1, 31))
+        sec3 = export_grib2._build_grib2_section3_lcc(10, 10, latin1_deg=35.0, latin2_deg=57.0, lad_deg=35.0)
+        self.assertEqual(sec3[46], 0x30)
+
+        # 8) colab_da_report.py:42 regex matches non-DualRes [3DVar-GPU] too
+        with tempfile.TemporaryDirectory() as td:
+            lp = Path(td) / "run.log"
+            lp.write_text(
+                "[Boost Leg 1/4] duration=60.0 min fgat=ON\n"
+                "[3DVar-GPU] Assimilated 1200 obs (Psfc=10, UA=200, Sfc=800, IPW=5, ABI=100, GPSRO=50, MW=35, QC_rej=12, Huber_dw=4) in 2.5 s | RPCG iters=18 (rel_res=0.09) | J: 1000.0 -> 450.0\n",
+                encoding="utf-8",
+            )
+            legs = colab_da_report.parse_run_log(lp)
+            self.assertEqual(len(legs), 1)
+            self.assertEqual(legs[0]["assimilated"], 1200)
+
+        # 9) scripts/echo_v538_colab.ipynb valid JSON and strictly 0 "H100" mentions
+        nb_p = REPO_ROOT / "scripts" / "echo_v538_colab.ipynb"
+        self.assertTrue(nb_p.exists())
+        nb_txt = nb_p.read_text(encoding="utf-8")
+        self.assertNotIn("h100", nb_txt.lower())
+        nb_obj = json.loads(nb_txt)
+        self.assertGreaterEqual(len(nb_obj.get("cells", [])), 8)
 
 
 if __name__ == "__main__":

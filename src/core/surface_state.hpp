@@ -71,6 +71,10 @@ struct SurfaceState {
     View3D<Real> u10m;           // 10-meter zonal wind [m s^-1]
     View3D<Real> v10m;           // 10-meter meridional wind [m s^-1]
 
+    // Per-step surface precipitation accumulators [mm] from microphysics -> land surface (n_ens, ny_tot, nx_tot)
+    View3D<Real> step_precip_ice;
+    View3D<Real> step_precip_rain;
+
     SurfaceState() = default;
 
     explicit SurfaceState(const GridConfig& cfg)
@@ -125,6 +129,9 @@ struct SurfaceState {
         u10m = View3D<Real>("sfc.u10m", n_ens, ny_tot, nx_tot);
         v10m = View3D<Real>("sfc.v10m", n_ens, ny_tot, nx_tot);
 
+        step_precip_ice  = View3D<Real>("sfc.step_precip_ice", n_ens, ny_tot, nx_tot);
+        step_precip_rain = View3D<Real>("sfc.step_precip_rain", n_ens, ny_tot, nx_tot);
+
         init_defaults();
     }
 
@@ -173,6 +180,8 @@ struct SurfaceState {
         Kokkos::deep_copy(q2m, Real(0.005));
         Kokkos::deep_copy(u10m, Real(0.0));
         Kokkos::deep_copy(v10m, Real(0.0));
+        Kokkos::deep_copy(step_precip_ice, Real(0.0));
+        Kokkos::deep_copy(step_precip_rain, Real(0.0));
     }
 };
 

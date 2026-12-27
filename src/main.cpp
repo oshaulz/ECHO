@@ -395,6 +395,33 @@ void init_optional_dual_res_envar(const echo::Grid& grid,
                         g_ps(m, jc, ic) = static_cast<echo::Real>(Kokkos::pow(ps_pa / p0_d, rd_cp));
                     });
             }
+            // P13-DA2: Convert GEPS sensible temperature T [K] -> potential temperature theta = T / pi_bar
+            // and rotate Earth-relative (u, v) -> LCC grid-relative before build_perturbations.
+            {
+                auto g_T = geps_mem.T;
+                auto g_u = geps_mem.u;
+                auto g_v = geps_mem.v;
+                auto pib = ref.pi_bar;
+                auto lon_v = grid.lon;
+                const auto proj = grid.proj;
+                const bool rot_lcc = grid.cfg.enable_map_factors;
+                Kokkos::parallel_for(
+                    "main.dualres_geps_t2th_rot",
+                    echo::make_policy_4d({0, 0, 0, 0}, {g_ne, nz, ny_c, nx_c}),
+                    KOKKOS_LAMBDA(int m, int k, int jc, int ic) {
+                        const int gj = ng + Kokkos::min(ny - 1, (jc * ny) / ny_c);
+                        const int gi = ng + Kokkos::min(nx - 1, (ic * nx) / nx_c);
+                        const double pi_k = Kokkos::max(0.05, static_cast<double>(pib(k, gj, gi)));
+                        g_T(m, k, jc, ic) = static_cast<echo::Real>(static_cast<double>(g_T(m, k, jc, ic)) / pi_k);
+                        if (rot_lcc) {
+                            echo::Real ug = echo::Real(0.0), vg = echo::Real(0.0);
+                            proj.earth_to_grid_wind(g_u(m, k, jc, ic), g_v(m, k, jc, ic),
+                                                    static_cast<double>(lon_v(gj, gi)), ug, vg);
+                            g_u(m, k, jc, ic) = ug;
+                            g_v(m, k, jc, ic) = vg;
+                        }
+                    });
+            }
             op->build_perturbations(geps_mem);
             loaded_geps = true;
         } else {
@@ -1006,6 +1033,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             warm_started = true;
             std::cout << "  Warm Start: Loaded restart state from " << restart_in_path
                       << " (t=" << state->sim_time_s << " s)\n";
+            // P18-PIPE1: Zero cycle accumulators (precip_rain/ice, smoke_*_dep) on --restart-in handoff
+            state->zero_cycle_accumulators();
             state->sim_time_s = 0.0;
         } else {
             parent_ic.reset();
@@ -1132,6 +1161,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     // 6c. Optional In-Process Causal Sub-Hourly Pre-Forecast Boost Period with FGAT (--boost-manifest)
     //     Zero restart I/O, zero extra VRAM; 0-cost no-op when --boost-manifest is omitted.
     double boost_offset_s = 0.0;
+    std::string boost_last_mrms_goes;
     if (!t1.boost_manifest_path.empty()) {
         std::vector<echo::io::BoostLegConfig> boost_legs;
         if (!echo::io::load_boost_manifest(t1.boost_manifest_path, boost_legs)) {
@@ -1277,9 +1307,11 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             bool leg_rad_mod = false;
             if (!leg.mrms_goes.empty()) {
                 echo::io::FusedRadarConfig mcfg_rad;
+                const bool is_warm_leg = (warm_started || lidx > 0);
                 mcfg_rad.nudge_weight =
-                    (lidx == 0 && !warm_started) ? 0.85
-                                                 : ((lidx + 1 < boost_legs.size()) ? 0.55 : 0.48);
+                    (!is_warm_leg) ? 0.85
+                                   : ((lidx + 1 < boost_legs.size()) ? 0.55 : 0.52);
+                if (is_warm_leg) mcfg_rad.stratiform_qv_weight = 0.55;
                 mcfg_rad.clear_air_z_min_m   = 1500.0;
                 mcfg_rad.clear_air_qv_cap_rh = 0.90;
                 if (echo::io::apply_fused_radar_nudging(leg.mrms_goes, *grid, *ref, mcfg_rad, *state)) {
@@ -1311,8 +1343,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         // keep LBC & solar clock offset aligned with init start time, advance ForecastWriter metadata,
         // and reset EnsembleDiagnostics hazard swaths at forecast t0 (step 9 below, zero extra Boost VRAM).
         boost_offset_s = state->sim_time_s;
-        Kokkos::deep_copy(state->precip_rain, echo::Real(0.0));
-        Kokkos::deep_copy(state->precip_ice, echo::Real(0.0));
+        if (!boost_legs.empty()) boost_last_mrms_goes = boost_legs.back().mrms_goes;
+        state->zero_cycle_accumulators();
         state->sim_time_s = 0.0;
         echo::io::advance_case_metadata_time(meta, boost_offset_s);
         warm_started = true;
@@ -1618,7 +1650,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         bool radar_or_cloud_modified = false;
         if (!mrms_goes_path.empty()) {
             echo::io::FusedRadarConfig mrms_cfg;
-            mrms_cfg.nudge_weight        = warm_started ? 0.48 : 0.85;
+            mrms_cfg.nudge_weight        = warm_started ? 0.52 : 0.85;
+            if (warm_started) mrms_cfg.stratiform_qv_weight = 0.55;
             mrms_cfg.clear_air_z_min_m   = 1500.0;
             mrms_cfg.clear_air_qv_cap_rh = 0.85;
             if (echo::io::apply_fused_radar_nudging(mrms_goes_path, *grid, *ref, mrms_cfg, *state)) {
@@ -1664,6 +1697,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     dycore.import_from_state(*state);
 
     // 7d. Optional Guarded Pre-Forecast Radar Latent Heating IAU (pre-cycling only; 0 B / 0 ms when omitted)
+    //     RAD-DA3: After a Boost Period handoff, arm a strictly causal 20-min half-cosine t0 LH-IAU decay
+    //     using ONLY boost_legs.back().mrms_goes (t0 analysis, 0 post-t0 data) and release buffers at t=20 min.
     echo::io::RadarLatentHeatingIAU lh_iau;
     if (!lh_iau_radar_path.empty()) {
         echo::io::LatentHeatingIAUConfig lh_cfg;
@@ -1680,6 +1715,19 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                       << ", moving_end=" << (lh_iau.has_end_reflectivity() ? "ON" : "OFF")
                       << ", Q_max=" << std::setprecision(4) << lh_cfg.max_rate_k_s
                       << " K/s, dth_cap=" << std::setprecision(2) << lh_cfg.max_cum_dth_k << " K)\n";
+        }
+    } else if (boost_offset_s > 0.0 && !boost_last_mrms_goes.empty()) {
+        echo::io::LatentHeatingIAUConfig lh_cfg;
+        lh_cfg.duration_s          = std::min(duration_s, 1200.0);
+        lh_cfg.decay_from_t0       = true;
+        lh_cfg.max_cum_dth_k       = 0.40;
+        lh_cfg.strat_max_cum_dth_k = 0.14;
+        if (lh_iau.init(boost_last_mrms_goes, *grid, lh_cfg)) {
+            std::cout << "  LH-IAU    : Causal t0 boost-handoff decay from " << boost_last_mrms_goes
+                      << " (window=" << std::fixed << std::setprecision(1) << lh_iau.duration_s() / 60.0
+                      << " min, echo_cells=" << lh_iau.num_echo_cells()
+                      << ", dth_cap=" << std::setprecision(2) << lh_cfg.max_cum_dth_k
+                      << " K, strat_cap=" << lh_cfg.strat_max_cum_dth_k << " K)\n";
         }
     }
 
@@ -1742,6 +1790,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
 
     auto t_run0 = std::chrono::steady_clock::now();
     auto t_last_log = t_run0;
+    int last_hail_step = 0;
     for (int step = 1; step <= total_steps; ++step) {
         if (use_iau && step <= iau_steps) {
             echo::da::apply_iau_step(*grid, iau_inc, *state, step);
@@ -1767,8 +1816,12 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         if (lbc.is_open()) {
             lbc.update(abs_time_s, *ref, *state);
         }
-        if (lh_iau.is_active() && lh_iau.apply_step(state->sim_time_s, dt, *grid, *ref, *state)) {
-            dycore.invalidate_halos();
+        if (lh_iau.is_active()) {
+            if (state->sim_time_s >= lh_iau.duration_s()) {
+                lh_iau = echo::io::RadarLatentHeatingIAU{};
+            } else if (lh_iau.apply_step(state->sim_time_s, dt, *grid, *ref, *state)) {
+                dycore.invalidate_halos();
+            }
         }
 
         if (boost_offset_s > 0.0) state->sim_time_s = abs_time_s;
@@ -1782,9 +1835,12 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         if (step % swath_stride == 0 || step % out_stride == 0 || step == total_steps) {
             echo::ensemble::update_hazard_swaths(*grid, *ref, *state, ens_diag);
             if (gcfg.enable_hazards) {
+                // P11-HAZ1: Pass elapsed time (step - last_hail_step) * dt to Lagrangian hail tracker
+                const double dt_hail = static_cast<double>(std::max(1, step - last_hail_step)) * dt;
                 hail_tracker.seed_embryos(*grid, *ref, *state, 0);
-                hail_tracker.step(*grid, *ref, *state, dt, hazard_canvas, 0);
+                hail_tracker.step(*grid, *ref, *state, dt_hail, hazard_canvas, 0);
                 hazard_canvas.update_convective_swaths(*grid, *ref, *state, 0);
+                last_hail_step = step;
             }
         }
 
@@ -2298,6 +2354,8 @@ int run_real_case(int argc, char* argv[]) {
             warm_started = true;
             std::cout << "  Warm Start: Loaded restart state from " << restart_in_path
                       << " (t=" << state->sim_time_s << " s)\n";
+            // P18-PIPE1: Zero cycle accumulators (precip_rain/ice, smoke_*_dep) on --restart-in handoff
+            state->zero_cycle_accumulators();
             state->sim_time_s = 0.0;
         } else {
             std::cerr << "[ECHO] Warning: Failed to load restart " << restart_in_path
@@ -2486,7 +2544,8 @@ int run_real_case(int argc, char* argv[]) {
         bool radar_or_cloud_modified = false;
         if (!mrms_goes_path.empty()) {
             echo::io::FusedRadarConfig mrms_cfg;
-            mrms_cfg.nudge_weight        = warm_started ? 0.48 : 0.85;
+            mrms_cfg.nudge_weight        = warm_started ? 0.52 : 0.85;
+            if (warm_started) mrms_cfg.stratiform_qv_weight = 0.55;
             mrms_cfg.clear_air_z_min_m   = 1500.0;
             mrms_cfg.clear_air_qv_cap_rh = 0.85;
             if (echo::io::apply_fused_radar_nudging(mrms_goes_path, *grid, *ref, mrms_cfg, *state)) {

@@ -548,44 +548,47 @@ def _goes_xy_to_latlon(x_rad: np.ndarray, y_rad: np.ndarray, proj_attrs: dict[st
     return np.where(valid, lat, np.nan), np.where(valid, lon, np.nan)
 
 
-def _fetch_goes_ir_bt(
-    cycle_utc: datetime,
+def _fetch_one_goes_sat_ir_bt(
+    cyc: datetime,
+    sat_candidates: tuple[str, ...],
     bbox: tuple[float, float, float, float],
     dst_lat: np.ndarray,
     dst_lon: np.ndarray,
     raw_dir: Path,
     timeout: int = 15,
-) -> tuple[np.ndarray | None, str]:
-    """Fetch nearest NOAA GOES-19/16/18 ABI Band-13 (10.3 um IR) brightness temp [K] onto (dst_lat, dst_lon)."""
-    if requests is None or Dataset is None:
-        return None, ""
-    cyc = cycle_utc.astimezone(timezone.utc)
+) -> tuple[np.ndarray | None, str, float]:
+    """Fetch nearest Band-13 (10.3 um) Full Disk (`ABI-L2-CMIPF`, CONUS fallback) from one GOES group."""
     lat_min, lon_min, lat_max, lon_max = bbox
-    lon_center = 0.5 * (lon_min + lon_max)
-    buckets = ("noaa-goes18", "noaa-goes19", "noaa-goes16") if lon_center < -105.0 else ("noaa-goes19", "noaa-goes16", "noaa-goes18")
-    prefix = f"ABI-L2-CMIPC/{cyc.strftime('%Y')}/{cyc.timetuple().tm_yday:03d}/{cyc.strftime('%H')}/OR_ABI-L2-CMIPC-"
     ts_re = re.compile(r"_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})")
-
-    best_url, best_sat, best_dt = None, "", 1.0e9
-    for sat in buckets:
-        keys = [k for k in _s3_list_keys(f"https://{sat}.s3.amazonaws.com", prefix, timeout=timeout) if "C13_" in k and k.endswith(".nc")]
-        for k in keys:
-            m = ts_re.search(k)
-            if not m:
-                continue
-            yr, doy, hh, mm, ss = (int(g) for g in m.groups())
-            scan_dt = datetime.strptime(f"{yr}{doy:03d}{hh:02d}{mm:02d}{ss:02d}", "%Y%j%H%M%S").replace(tzinfo=timezone.utc)
-            diff = abs((scan_dt - cyc).total_seconds())
-            if diff < best_dt and diff <= 1200.0:
-                best_dt = diff
-                best_url = f"https://{sat}.s3.amazonaws.com/{k}"
-                best_sat = sat
+    best_url, best_sat, best_prod, best_dt = None, "", "", 1.0e9
+    # P12-DA1: Always prefer Full Disk ABI-L2-CMIPF so Canada, Alaska, Pacific, Baja & Atlantic are covered!
+    for prod in ("ABI-L2-CMIPF", "ABI-L2-CMIPC"):
+        prefix = f"{prod}/{cyc.strftime('%Y')}/{cyc.timetuple().tm_yday:03d}/{cyc.strftime('%H')}/OR_{prod}-"
+        for sat in sat_candidates:
+            keys = [
+                k for k in _s3_list_keys(f"https://{sat}.s3.amazonaws.com", prefix, timeout=timeout)
+                if "C13_" in k and k.endswith(".nc")
+            ]
+            for k in keys:
+                m = ts_re.search(k)
+                if not m:
+                    continue
+                yr, doy, hh, mm, ss = (int(g) for g in m.groups())
+                scan_dt = datetime.strptime(f"{yr}{doy:03d}{hh:02d}{mm:02d}{ss:02d}", "%Y%j%H%M%S").replace(tzinfo=timezone.utc)
+                diff = abs((scan_dt - cyc).total_seconds())
+                if diff < best_dt and diff <= 1200.0:
+                    best_dt = diff
+                    best_url = f"https://{sat}.s3.amazonaws.com/{k}"
+                    best_sat = sat
+                    best_prod = prod
+            if best_url is not None:
+                break
         if best_url is not None:
             break
     if best_url is None:
-        return None, ""
+        return None, "", 0.0
 
-    nc_path = raw_dir / f"{best_sat}_C13_{cyc.strftime('%Y%m%d%H%M')}.nc"
+    nc_path = raw_dir / f"{best_sat}_{best_prod}_C13_{cyc.strftime('%Y%m%d%H%M')}.nc"
     nc_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         if not (nc_path.exists() and nc_path.stat().st_size > 16384):
@@ -603,6 +606,7 @@ def _fetch_goes_ir_bt(
             cmi = np.asarray(ds.variables["CMI"][:], dtype=np.float64)
             proj_v = ds.variables.get("goes_imager_projection")
             proj_attrs = {a: getattr(proj_v, a) for a in proj_v.ncattrs()} if proj_v is not None else {}
+        sat_lon0 = float(proj_attrs.get("longitude_of_projection_origin", -75.0))
         glat, glon = _goes_xy_to_latlon(x_rad, y_rad, proj_attrs)
         mask = (
             np.isfinite(glat) & np.isfinite(glon) & np.isfinite(cmi) & (cmi > 160.0) & (cmi < 340.0) &
@@ -610,7 +614,7 @@ def _fetch_goes_ir_bt(
             (glon >= lon_min - 0.5) & (glon <= lon_max + 0.5)
         )
         if not np.any(mask):
-            return None, ""
+            return None, "", sat_lon0
         from scipy.spatial import cKDTree
         tree = cKDTree(np.column_stack([glat[mask].ravel(), glon[mask].ravel()]))
         q_lon2, q_lat2 = np.meshgrid(dst_lon, dst_lat)
@@ -620,10 +624,57 @@ def _fetch_goes_ir_bt(
         except TypeError:
             dists, nn = tree.query(q_pts, k=1)
         vals = cmi[mask].ravel()[nn]
-        bt = np.where(dists <= 0.15, vals, -9999.0).reshape(len(dst_lat), len(dst_lon)).astype(np.float32)
-        return bt, best_sat
+        bt = np.where(dists <= 0.25, vals, -9999.0).reshape(len(dst_lat), len(dst_lon)).astype(np.float32)
+        return bt, f"{best_sat}({best_prod})", sat_lon0
     except Exception:
+        return None, "", 0.0
+
+
+def _fetch_goes_ir_bt(
+    cycle_utc: datetime,
+    bbox: tuple[float, float, float, float],
+    dst_lat: np.ndarray,
+    dst_lon: np.ndarray,
+    raw_dir: Path,
+    timeout: int = 15,
+) -> tuple[np.ndarray | None, str]:
+    """P12-DA1: Fetch & fuse dual-sat GOES-East (19/16) + GOES-West (18) Full Disk Band-13 IR BT [K]."""
+    if requests is None or Dataset is None:
         return None, ""
+    cyc = cycle_utc.astimezone(timezone.utc)
+    _, lon_min, _, lon_max = bbox
+    groups: list[tuple[str, ...]] = []
+    if lon_max > -105.0:
+        groups.append(("noaa-goes19", "noaa-goes16"))
+    if lon_min < -100.0:
+        groups.append(("noaa-goes18",))
+    if not groups:
+        groups = [("noaa-goes19", "noaa-goes16", "noaa-goes18")]
+
+    fused_bt: np.ndarray | None = None
+    best_dlon: np.ndarray | None = None
+    sats_used: list[str] = []
+    q_lon2 = np.broadcast_to(np.asarray(dst_lon, dtype=np.float64)[None, :], (len(dst_lat), len(dst_lon)))
+
+    for grp in groups:
+        bt_g, sat_g, lon0_g = _fetch_one_goes_sat_ir_bt(cyc, grp, bbox, dst_lat, dst_lon, raw_dir, timeout=timeout)
+        if bt_g is None:
+            continue
+        sats_used.append(sat_g)
+        valid_g = bt_g > -900.0
+        dlon_g = np.abs(((q_lon2 - lon0_g + 180.0) % 360.0) - 180.0)
+        if fused_bt is None:
+            fused_bt = bt_g.copy()
+            best_dlon = np.where(valid_g, dlon_g, 1.0e9)
+        else:
+            assert best_dlon is not None
+            take = valid_g & ((fused_bt <= -900.0) | (dlon_g < best_dlon))
+            fused_bt = np.where(take, bt_g, fused_bt).astype(np.float32)
+            best_dlon = np.where(take, dlon_g, best_dlon)
+
+    if fused_bt is None:
+        return None, ""
+    return fused_bt, "+".join(sats_used)
 
 
 def _decode_png_bytes(png_bytes: bytes) -> np.ndarray:
@@ -904,15 +955,46 @@ def fetch_mrms_goes_fused_radar(
 
     fetched.sort(key=lambda t: t[0])
     z_arr = np.asarray([t[0] for t in fetched], dtype=np.float32)
-    lat_arr = fetched[0][1]
-    lon_arr = fetched[0][2]
+    mrms_lat = fetched[0][1].astype(np.float64)
+    mrms_lon = fetched[0][2].astype(np.float64)
+
+    # P12-DA1: Span the FULL requested model bbox (not cropped to MRMS CONUS!) so dual-sat
+    # GOES-East + GOES-West Full Disk goes_ir_bt covers Canada, Pacific, Baja & Atlantic too!
+    dlat = float(np.median(np.diff(mrms_lat))) if len(mrms_lat) > 1 else 0.02
+    dlon = float(np.median(np.diff(mrms_lon))) if len(mrms_lon) > 1 else 0.02
+    dlat = max(0.005, abs(dlat))
+    dlon = max(0.005, abs(dlon))
+    lat_lo = min(float(lat_min), float(mrms_lat[0]))
+    lat_hi = max(float(lat_max), float(mrms_lat[-1]))
+    lon_lo = min(float(lon_min), float(mrms_lon[0]))
+    lon_hi = max(float(lon_max), float(mrms_lon[-1]))
+    # Anchor grid points to mrms_lat[0]/mrms_lon[0] so MRMS cells map 1:1 with zero resampling!
+    n_south = max(0, int(math.ceil((float(mrms_lat[0]) - lat_lo) / dlat)))
+    n_north = max(0, int(math.ceil((lat_hi - float(mrms_lat[-1])) / dlat)))
+    n_west = max(0, int(math.ceil((float(mrms_lon[0]) - lon_lo) / dlon)))
+    n_east = max(0, int(math.ceil((lon_hi - float(mrms_lon[-1])) / dlon)))
+    lat_parts = []
+    if n_south > 0:
+        lat_parts.append(float(mrms_lat[0]) - dlat * np.arange(n_south, 0, -1, dtype=np.float64))
+    lat_parts.append(mrms_lat)
+    if n_north > 0:
+        lat_parts.append(float(mrms_lat[-1]) + dlat * np.arange(1, n_north + 1, dtype=np.float64))
+    lon_parts = []
+    if n_west > 0:
+        lon_parts.append(float(mrms_lon[0]) - dlon * np.arange(n_west, 0, -1, dtype=np.float64))
+    lon_parts.append(mrms_lon)
+    if n_east > 0:
+        lon_parts.append(float(mrms_lon[-1]) + dlon * np.arange(1, n_east + 1, dtype=np.float64))
+    lat_arr = np.concatenate(lat_parts).astype(np.float32)
+    lon_arr = np.concatenate(lon_parts).astype(np.float32)
     ny, nx = len(lat_arr), len(lon_arr)
+    m_ny, m_nx = len(mrms_lat), len(mrms_lon)
     refl_3d = np.full((len(z_arr), ny, nx), -9999.0, dtype=np.float32)
     for k, (_, la, lo, sub) in enumerate(fetched):
-        if sub.shape == (ny, nx):
-            refl_3d[k] = sub
+        if sub.shape == (m_ny, m_nx):
+            refl_3d[k, n_south : n_south + m_ny, n_west : n_west + m_nx] = sub
 
-    # Optional NOAA GOES-19/16/18 Band-13 IR cloud-top brightness temperature [K]
+    # Dual-sat NOAA GOES-19/16 + GOES-18 Full Disk Band-13 IR cloud-top brightness temperature [K]
     goes_bt, goes_sat = _fetch_goes_ir_bt(cyc, bbox, lat_arr, lon_arr, raw_dir, timeout=timeout)
     # Where MRMS has no coverage (-9999) and GOES C13 detects deep cold convective cloud top (< 235 K),
     # gently seed upper-level anvil/cloud echo (12 dBZ) at highest level without polluting clear/warm sky.

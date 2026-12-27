@@ -227,6 +227,26 @@ if(ECHO_BUILD_TESTS)
     echo_add_test_warnings(test_dual_res_envar)
     add_test(NAME unit_dual_res_envar COMMAND test_dual_res_envar)
 
+    add_executable(test_universal_physics_laws tests/unit/test_universal_physics_laws.cpp)
+    target_link_libraries(test_universal_physics_laws PRIVATE echo_core)
+    echo_add_test_warnings(test_universal_physics_laws)
+    add_test(NAME unit_universal_physics_laws COMMAND test_universal_physics_laws)
+
+    add_executable(test_envar_math_invariants tests/unit/test_envar_math_invariants.cpp)
+    target_link_libraries(test_envar_math_invariants PRIVATE echo_core)
+    echo_add_test_warnings(test_envar_math_invariants)
+    add_test(NAME unit_envar_math_invariants COMMAND test_envar_math_invariants)
+
+    add_executable(test_micro_da_and_diag_laws tests/unit/test_micro_da_and_diag_laws.cpp)
+    target_link_libraries(test_micro_da_and_diag_laws PRIVATE echo_core)
+    echo_add_test_warnings(test_micro_da_and_diag_laws)
+    add_test(NAME unit_micro_da_and_diag_laws COMMAND test_micro_da_and_diag_laws)
+
+    add_executable(test_dynamics_analytic_balance tests/unit/test_dynamics_analytic_balance.cpp)
+    target_link_libraries(test_dynamics_analytic_balance PRIVATE echo_core)
+    echo_add_test_warnings(test_dynamics_analytic_balance)
+    add_test(NAME unit_dynamics_analytic_balance COMMAND test_dynamics_analytic_balance)
+
     add_executable(bench_schar tests/benchmarks/bench_schar.cpp)
     target_link_libraries(bench_schar PRIVATE echo_core)
     echo_add_test_warnings(bench_schar)
