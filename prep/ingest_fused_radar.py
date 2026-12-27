@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import gzip
 import io
+import math
 from pathlib import Path
 import re
 import struct
