@@ -30,11 +30,11 @@ ECHO_INLINE Real eval_jimenez_ctopo(int j, int i, int ny_tot, int nx_tot,
     const float s_eff = Kokkos::max(0.0f, Kokkos::min(2.0f, (sig_h - 3.5f) / 50.0f));
     const float w_lap = (lap_eff >= 0.0f)
                             ? (1.0f + 0.55f * Kokkos::min(1.0f, lap_eff / 10.0f))
-                            : Kokkos::max(0.0f, Kokkos::min(1.0f, 1.0f + lap_eff / 4.0f));
+                            : Kokkos::max(0.25f, Kokkos::min(1.0f, 1.0f + lap_eff / 4.0f));
     const float w_spd = Kokkos::max(
-        0.45f,
+        0.60f,
         Kokkos::min(1.0f,
-                    1.0f - 0.55f * Kokkos::max(0.0f, Kokkos::min(1.0f, (static_cast<float>(u1_spd) - 6.0f) / 10.0f))));
+                    1.0f - 0.40f * Kokkos::max(0.0f, Kokkos::min(1.0f, (static_cast<float>(u1_spd) - 6.0f) / 10.0f))));
     const float ctopo = Kokkos::max(1.0f, Kokkos::min(2.50f, 1.0f + 0.90f * Kokkos::pow(s_eff, 0.85f) * w_lap * w_spd));
     return static_cast<Real>(ctopo);
 }

@@ -2050,6 +2050,139 @@ class TestPythonV5Pipeline(unittest.TestCase):
         nb_obj = json.loads(nb_txt)
         self.assertGreaterEqual(len(nb_obj.get("cells", [])), 8)
 
+    def test_v539_isba_usda_s7b_restore_and_repair_v539_cached_init(self) -> None:
+        """Verify ECHO v5.3.9 Bucket 3 (#258): PHYS-S7b restore, repair_v539_cached_init, and v539 notebook."""
+        scripts_dir = str(REPO_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import colab_v53_prep_boost
+
+        ny, nx = 4, 6
+        lm = np.ones((ny, nx), dtype=np.float32)
+        lm[:, 4:] = 0.0  # cols 4..5 are water
+        sa = np.full((ny, nx), 0.45, dtype=np.float32)
+        sa[:, 0] = 0.15  # col 0 is arid (0-ULP untouched)
+        sa[:, 4:] = 1.0  # water
+        st = np.full((ny, nx), 6.0, dtype=np.float32)  # clay-loam
+        st[:, 4:] = 0.0
+        q_raw = np.full((4, ny, nx), 0.14, dtype=np.float32)
+        q_raw[:, :, 4:] = 0.0
+        gvf_ref = np.full((ny, nx), 0.18, dtype=np.float32)
+        sig_ref = np.full((ny, nx), 12.5, dtype=np.float32)
+        z0_ref = np.full((ny, nx), 0.25, dtype=np.float32)
+        sst_ref = np.full((ny, nx), 280.5, dtype=np.float32)
+        hice_ref = np.where(lm < 0.5, 0.22, 0.0).astype(np.float32)
+
+        q_expected = fetch_drivers.calibrate_driver_isba_to_usda_soil_moisture(
+            q_raw, lm, soil_type=st, soil_avail=sa
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            # (1) Cached v5.3.8 GDPS/ISBA init (v538_init_repaired=1, non-SMAP) -> restores PHYS-S7b
+            #     while keeping gvf, sigma_h, z0_land, deep-lake sst, and h_ice 0-ULP bit-for-bit!
+            p_v538 = Path(td) / "v538_gdps_init.nc"
+            with _FakeNCDataset(str(p_v538), "w") as ds:
+                ds.source_model = "GDPS_15km"
+                ds.v537_init_repaired = np.int32(1)
+                ds.v538_init_repaired = np.int32(1)
+                ds.createDimension("y", ny)
+                ds.createDimension("x", nx)
+                ds.createDimension("soil", 4)
+                ds.createVariable("land_mask", "f4", ("y", "x"))[:] = lm
+                ds.createVariable("soil_avail", "f4", ("y", "x"))[:] = sa
+                ds.createVariable("soil_type", "f4", ("y", "x"))[:] = st
+                ds.createVariable("q_soil", "f4", ("soil", "y", "x"))[:] = q_raw.copy()
+                ds.createVariable("gvf", "f4", ("y", "x"))[:] = gvf_ref.copy()
+                ds.createVariable("sigma_h", "f4", ("y", "x"))[:] = sig_ref.copy()
+                ds.createVariable("z0_land", "f4", ("y", "x"))[:] = z0_ref.copy()
+                ds.createVariable("sst", "f4", ("y", "x"))[:] = sst_ref.copy()
+                ds.createVariable("h_ice", "f4", ("y", "x"))[:] = hice_ref.copy()
+
+            rep1 = colab_v53_prep_boost.repair_v539_cached_init(p_v538, dataset_cls=_FakeNCDataset)
+            self.assertFalse(rep1["already_repaired"])
+            self.assertEqual(rep1["qsoil_calibrated_cells"], ny * 3)  # cols 1, 2, 3 (humid land)
+            with _FakeNCDataset(str(p_v538), "r") as ds:
+                self.assertEqual(int(getattr(ds, "v539_init_repaired", 0)), 1)
+                q_out = ds.variables["q_soil"][:]
+                self.assertTrue(np.allclose(q_out, q_expected, atol=1e-6))
+                # Arid (col 0) and water (cols 4..5) strictly 0-ULP untouched
+                self.assertTrue(np.array_equal(q_out[:, :, 0], q_raw[:, :, 0]))
+                self.assertTrue(np.array_equal(q_out[:, :, 4:], q_raw[:, :, 4:]))
+                # v5.3.8 wins strictly 0-ULP untouched
+                self.assertTrue(np.array_equal(ds.variables["gvf"][:], gvf_ref))
+                self.assertTrue(np.array_equal(ds.variables["sigma_h"][:], sig_ref))
+                self.assertTrue(np.array_equal(ds.variables["z0_land"][:], z0_ref))
+                self.assertTrue(np.array_equal(ds.variables["sst"][:], sst_ref))
+                self.assertTrue(np.array_equal(ds.variables["h_ice"][:], hice_ref))
+
+            # Second call is O(1) idempotent no-op
+            rep2 = colab_v53_prep_boost.repair_v539_cached_init(p_v538, dataset_cls=_FakeNCDataset)
+            self.assertTrue(rep2["already_repaired"])
+            self.assertEqual(rep2["qsoil_calibrated_cells"], 0)
+
+            # (2) SMAP-stamped or GFS cached v5.3.8 init -> q_soil strictly 0-ULP untouched
+            for fname, src_m, smap_f in (
+                ("v538_smap_init.nc", "GDPS_15km", 1),
+                ("v538_gfs_init.nc", "GFS_0p25", 0),
+            ):
+                p_skip = Path(td) / fname
+                with _FakeNCDataset(str(p_skip), "w") as ds:
+                    ds.source_model = src_m
+                    ds.v537_init_repaired = np.int32(1)
+                    ds.v538_init_repaired = np.int32(1)
+                    if smap_f:
+                        ds.v537_smap_stamped = np.int32(1)
+                    ds.createDimension("y", ny)
+                    ds.createDimension("x", nx)
+                    ds.createDimension("soil", 4)
+                    ds.createVariable("land_mask", "f4", ("y", "x"))[:] = lm
+                    ds.createVariable("soil_avail", "f4", ("y", "x"))[:] = sa
+                    ds.createVariable("soil_type", "f4", ("y", "x"))[:] = st
+                    ds.createVariable("q_soil", "f4", ("soil", "y", "x"))[:] = q_raw.copy()
+                rep_s = colab_v53_prep_boost.repair_v539_cached_init(p_skip, dataset_cls=_FakeNCDataset)
+                self.assertFalse(rep_s["already_repaired"])
+                self.assertEqual(rep_s["qsoil_calibrated_cells"], 0)
+                with _FakeNCDataset(str(p_skip), "r") as ds:
+                    self.assertEqual(int(getattr(ds, "v539_init_repaired", 0)), 1)
+                    self.assertTrue(np.array_equal(ds.variables["q_soil"][:], q_raw))
+
+            # (3) Cached v5.3.7 init running repair_v538_cached_init -> does NOT invert q_soil,
+            #     stamps v539_init_repaired=1 so subsequent repair_v539_cached_init never double-calibrates!
+            p_v537 = Path(td) / "v537_gdps_init.nc"
+            with _FakeNCDataset(str(p_v537), "w") as ds:
+                ds.source_model = "GDPS_15km"
+                ds.v537_init_repaired = np.int32(1)
+                ds.createDimension("y", ny)
+                ds.createDimension("x", nx)
+                ds.createDimension("soil", 4)
+                ds.createVariable("land_mask", "f4", ("y", "x"))[:] = lm
+                ds.createVariable("soil_avail", "f4", ("y", "x"))[:] = sa
+                ds.createVariable("soil_type", "f4", ("y", "x"))[:] = st
+                ds.createVariable("q_soil", "f4", ("soil", "y", "x"))[:] = q_expected.copy()
+            rep_v8 = colab_v53_prep_boost.repair_v538_cached_init(p_v537, dataset_cls=_FakeNCDataset)
+            self.assertEqual(rep_v8["qsoil_inverted_cells"], 0)
+            rep_v9_after = colab_v53_prep_boost.repair_v539_cached_init(p_v537, dataset_cls=_FakeNCDataset)
+            self.assertTrue(rep_v9_after["already_repaired"])
+            with _FakeNCDataset(str(p_v537), "r") as ds:
+                self.assertTrue(np.array_equal(ds.variables["q_soil"][:], q_expected))
+
+        # (4) prep/echo_prep.py restores PHYS-S7b when smap_cells == 0 on ISBA drivers
+        prep_src = (REPO_ROOT / "prep" / "echo_prep.py").read_text(encoding="utf-8")
+        self.assertIn("calibrate_driver_isba_to_usda_soil_moisture", prep_src)
+        self.assertIn("smap_cells == 0", prep_src)
+        self.assertIn("nc.v539_init_repaired = 1", prep_src)
+
+        # (5) scripts/echo_v539_colab.ipynb valid JSON, 0 "H100" mentions, smart v538 cache reuse
+        nb9_p = REPO_ROOT / "scripts" / "echo_v539_colab.ipynb"
+        self.assertTrue(nb9_p.exists())
+        nb9_txt = nb9_p.read_text(encoding="utf-8")
+        self.assertNotIn("h100", nb9_txt.lower())
+        nb9_obj = json.loads(nb9_txt)
+        self.assertGreaterEqual(len(nb9_obj.get("cells", [])), 8)
+        self.assertIn("v538_lbc_cache", nb9_txt)
+        self.assertIn("boost_obs_cache_v538", nb9_txt)
+        self.assertIn("runs_v539", nb9_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

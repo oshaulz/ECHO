@@ -435,11 +435,10 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
                              ? Kokkos::cbrt((g_r / thv0_s) * wt0 * h_pbl)
                              : Real(0.0);
     const Real ws3  = wstar_s * wstar_s * wstar_s;
-    const Real us_s = Real(2.4) * us;
+    const Real us_s = Real(3.2) * us;
     const Real f_cmt = (ws3 > Real(0.0) && f_rough > Real(0.0))
-                           ? (f_rough * ws3 / Kokkos::max(Real(1.0e-6), ws3 + us_s * us_s * us_s))
+                           ? (Real(0.50) * f_rough * ws3 / Kokkos::max(Real(1.0e-6), ws3 + us_s * us_s * us_s))
                            : Real(0.0);
-    const Real gamma_thv = gamma_c + rv_m1 * Kokkos::max(Real(140.0), th0) * gamma_q;
 
     // Pass 1: Evolve prognostic 1.5-order TKE, blend Shin-Hong/YSU CBL K-profile, check cloud presence,
     //         using a sliding 3-register vertical window (cuts u,v,thp,qv HBM3 reads 3x!) AND
@@ -560,10 +559,9 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         Real e_old  = Kokkos::max(e_floor, col.tke(k));
         Real sqrt_e = Kokkos::sqrt(e_old);
 
-        // v5.3.8 WIND-SBL2 & WIND-PBL1: Momentum buoyancy frequency n2_mom (leaves scalar n2/Kh 0-ULP untouched):
+        // v5.3.9 WIND-SBL2: Momentum buoyancy frequency n2_mom (leaves scalar n2/Kh 0-ULP untouched):
         //   - At k==0 in nocturnal SBL (wtv0 < 0): include 0->z1 MOST surface-inversion N^2 parity.
-        //   - Inside active continental CBL (in_cbl_k && f_cmt > 0): subtract countergradient gamma_thv
-        //     so Pass-2 countergradient warming is not treated as a stable inversion for momentum Km.
+        //   - CBL countergradient subtraction removed to prevent km_cbl + n2_mom double-boost.
         Real n2_mom = n2;
         if (k == 0 && has_sfc && wtv0 < Real(0.0)) {
             const Real zeta_1 = Kokkos::min(
@@ -575,9 +573,6 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         }
         const bool in_cbl_k = (wtv0 > Real(0.0) && wstar > Real(0.05) && z_agl < h_pbl && h_pbl > Real(50.0));
         const Real om_sig_k = in_cbl_k ? (Real(1.0) - z_agl / h_pbl) : Real(0.0);
-        if (in_cbl_k && f_cmt > Real(0.0)) {
-            n2_mom = n2 - f_rough * (g_r / thv0_s) * gamma_thv * om_sig_k * om_sig_k;
-        }
 
         // Blackadar + buoyancy + gray-zone scale-aware master mixing length (MYNN l_T ~= 0.08 * h_pbl)
         Real l_sfc = kappa * z_agl;
@@ -696,7 +691,8 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
             Real kh_cbl = f_stab_cbl * (p_loc * kappa * w_cbl * z_agl * om_sig * om_sig) / Real(0.75);
             kh_upd = Kokkos::max(kh_upd, Kokkos::min(kh_cap, kh_cbl));
             if (f_cmt > Real(0.0)) {
-                Real km_cbl = f_stab_cbl * f_cmt *
+                constexpr Real pr_t_cbl = Real(0.90);
+                Real km_cbl = pr_t_cbl * f_stab_cbl * f_cmt *
                               (p_loc * kappa * (Real(0.8434) * wstar_s) * z_agl * om_sig * om_sig);
                 km_upd = Kokkos::max(km_upd, Kokkos::min(km_cap, km_cbl));
             }

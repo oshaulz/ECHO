@@ -90,10 +90,10 @@ ECHO_INLINE double compute_ice_rime_boost(double fr, double rho_r,
     const double rho_eff = (1.0 - fr_c) * 100.0 + fr_c * rr_c;
     const double rime_boost_dry = 0.208 * (0.8 + 0.5 * (rho_eff / 900.0));
 
-    // Melting-layer liquid coat (T_k > 271.65 K)
-    const double tm = Kokkos::max(0.0, Kokkos::min(1.0, (T_k - 271.65) / 2.5));
+    // Melting-layer liquid coat (T_k > 271.15 K)
+    const double tm = Kokkos::max(0.0, Kokkos::min(1.0, (T_k - 271.15) / 4.0));
     const double s_melt = tm * tm * (3.0 - 2.0 * tm);
-    const double f_melt = (0.68 + 0.32 * fr_c) * s_melt;
+    const double f_melt = (0.5 + 0.5 * fr_c) * s_melt;
 
     // Wet-growth riming coat (fr > 0.70, rho_r > 600, T_k > 263.15 K, q_liq > 5e-4)
     const double w_fr  = Kokkos::max(0.0, Kokkos::min(1.0, (fr_c - 0.70) / 0.25));

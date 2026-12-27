@@ -8007,9 +8007,9 @@ void apply_staggered_vel_gpu(const Grid& grid, const ReferenceState& ref, const 
                 const float z_agl = Kokkos::max(0.0f, 0.5f * static_cast<float>(
                     (z_s(k, gjl, gil) - z_w(0, gjl, gil)) + (z_s(k, gjr, gir) - z_w(0, gjr, gir))));
                 const double z_agl_d = static_cast<double>(z_agl);
-                // Smoothly taper synoptic upper-air wind increments to 0 below 300 m AGL (smoothstep 300..1200 m)
-                // so aloft VWP/RAOB/AMV LLJ winds never contaminate the surface layer (k=0).
-                const double t_syn = Kokkos::max(0.0, Kokkos::min(1.0, (z_agl_d - 300.0) / 900.0));
+                // Smoothly taper synoptic upper-air wind increments to 0 below 100 m AGL (smoothstep 100..600 m)
+                // so nocturnal VAD/RAOB LLJ obs constrain 100-400 m while protecting the surface layer (k=0).
+                const double t_syn = Kokkos::max(0.0, Kokkos::min(1.0, (z_agl_d - 100.0) / 500.0));
                 const double w_syn_pbl = taper_syn_wind ? (t_syn * t_syn * (3.0 - 2.0 * t_syn)) : 1.0;
                 double w_face_coast = 1.0;
                 if (!same_mask && coast_block) {
@@ -11916,13 +11916,13 @@ bool apply_fused_radar_nudging(const std::string& path,
                     // Valid MRMS pixel below min_dbz (weak echo or clear-air): gently damp spurious model storms (> dbz_obs + 10 dBZ)
                     const double dbz_obs_eff = std::max(0.0, static_cast<double>(zdbz_raw));
                     const size_t cid_d = static_cast<size_t>(j) * nx + i;
-                    // RAD-DA1: Tighten warm-clear IR gate to [ts_col - 5.5, ts_col + 3.5] K to preserve
-                    // warm-frontal nocturnal feeder decks & warm-nose overrunning stratus.
+                    // RAD-DA1: Warm-clear IR gate (>= ts_col - 5.5 K; no upper bound so nocturnal
+                    // inversion clear sky where GOES BT > T_skin is dried cleanly).
                     const float ts_col_d = static_cast<float>(h_tskin(0, gj, gi));
                     const bool ts_valid_d = std::isfinite(ts_col_d) && ts_col_d > 180.0f && ts_col_d < 340.0f;
                     const bool goes_warm_clr =
                         has_goes && (col_goes_bt[cid_d] > 160.0f) && (col_goes_bt[cid_d] < 340.0f) &&
-                        (ts_valid_d ? (col_goes_bt[cid_d] >= ts_col_d - 5.5f && col_goes_bt[cid_d] <= ts_col_d + 3.5f)
+                        (ts_valid_d ? (col_goes_bt[cid_d] >= ts_col_d - 5.5f)
                                     : (col_goes_bt[cid_d] >= 260.0f));
                     for (int e = 0; e < ne; ++e) {
                         double qr_v  = static_cast<double>(static_cast<float>(h_qr(e, k, gj, gi)));
@@ -12031,10 +12031,11 @@ bool apply_fused_radar_nudging(const std::string& path,
             const bool ts_valid = std::isfinite(ts_col) && ts_col > 180.0f && ts_col < 340.0f;
             const bool goes_valid_c = has_goes && (col_goes_bt[cid] > 160.0f) && (col_goes_bt[cid] < 340.0f);
             if (!goes_valid_c) continue;
-            // RAD-DA1: Tighten warm-clear IR gate to [ts_col - 5.5, ts_col + 3.5] K and
-            // skip levels below MRMS beam horizon (col_mrms_zmin_agl - 250 m).
+            // RAD-DA1: Warm-clear IR gate (>= ts_col - 5.5 K; no upper bound so nocturnal
+            // inversion clear sky is dried cleanly) and skip levels below MRMS beam horizon
+            // (col_mrms_zmin_agl - 250 m).
             const bool warm_clear = ts_valid
-                ? (col_goes_bt[cid] >= ts_col - 5.5f && col_goes_bt[cid] <= ts_col + 3.5f)
+                ? (col_goes_bt[cid] >= ts_col - 5.5f)
                 : (col_goes_bt[cid] >= 260.0f);
             const double z_beam_floor = (col_mrms_zmin_agl[cid] < 1.0e8)
                                             ? std::max(0.0, col_mrms_zmin_agl[cid] - 250.0)

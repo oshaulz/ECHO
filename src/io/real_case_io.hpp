@@ -355,7 +355,7 @@ struct Balanced3DVarConfig {
     double ua_qv_fgat_r_inflate    = 1.25;    // DA-UA-QV: Decoupled FGAT R-inflation for Qv3D
     double fgat_syn_b_scale        = 0.52;    // Cycled FGAT leg 3D synoptic B variance damping (1.0 on cold start)
     double fgat_sfc_b_scale        = 0.85;    // Cycled FGAT leg 2D surface B variance damping (1.0 on cold start)
-    double fgat_cg_rel_tol         = 0.12;    // WIND-DA4: Morozov discrepancy RPCG tolerance on cycled FGAT legs
+    double fgat_cg_rel_tol         = 0.05;    // WIND-DA4: Morozov discrepancy RPCG tolerance on cycled FGAT legs
 
     // Automatic AMV / Mesonet QC preprocessing before variational solve
     bool   enable_amv_meso_qc = true;

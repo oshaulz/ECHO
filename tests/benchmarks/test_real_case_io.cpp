@@ -6110,7 +6110,7 @@ int main(int argc, char* argv[]) {
                     echo::radar_p3::invert_dbz_to_p3_ice(60.0, 1.0, 0.90, qi_dry_t, ni_dry_t, 800.0, 260.0, 0.0);
                     echo::radar_p3::invert_dbz_to_p3_ice(60.0, 1.0, 0.90, qi_wet_t, ni_wet_t, 800.0, 271.15, 2.5e-3);
                     check(std::abs(rb_dry - exp_dry) < 1.0e-12 &&
-                              std::abs(rb_melt - ((1.0 - 0.952) * exp_dry + 0.952 * 0.96)) < 1.0e-12 &&
+                              std::abs(rb_melt - ((1.0 - 0.925) * exp_dry + 0.925 * 0.96)) < 1.0e-12 &&
                               std::abs(rb_wg - 0.96) < 1.0e-12 &&
                               qi_wet_t > 0.0 && qi_wet_t < qi_dry_t,
                           "Tier-1.2 (15C-1): Wet-hail & melting dielectric rime_boost exact parity & lower required qi for wet hail");

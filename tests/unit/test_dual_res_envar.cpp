@@ -1775,9 +1775,9 @@ void test_v534_da_and_io_fixes() {
                    std::abs(vcfg_def.sfc_wind_r_inflate_max - 1.30) < 1.0e-9 &&
                    std::abs(vcfg_def.sfc_wind_fgat_r_inflate - 1.10) < 1.0e-9 &&
                    std::abs(vcfg_def.fgat_sfc_b_scale - 0.85) < 1.0e-9 &&
-                   std::abs(vcfg_def.fgat_cg_rel_tol - 0.12) < 1.0e-9,
-                   "v5.3.8 WIND-DA4: Balanced3DVarConfig defaults match locked v5.3.8 surface/FGAT specification",
-                   "taper_syn_pbl=true, L_sfc=75km, wind_r=1.30/1.10, fgat_bsfc=0.85, fgat_tol=0.12");
+                   std::abs(vcfg_def.fgat_cg_rel_tol - 0.05) < 1.0e-9,
+                   "v5.3.9 WIND-DA4: Balanced3DVarConfig defaults match locked v5.3.9 surface/FGAT specification",
+                   "taper_syn_pbl=true, L_sfc=75km, wind_r=1.30/1.10, fgat_bsfc=0.85, fgat_tol=0.05");
 
         echo::da::Observation ob_aloft{};
         ob_aloft.x_m = ob_warm.x_m;
@@ -2205,7 +2205,7 @@ void test_v537_joint2d_interleaved_masked_prolong_and_a4_qc() {
                    fmt_fix(dt_diag, 4) + "/" + fmt_fix(dt_isl, 4) + ", leak=" + fmt_sci(lk_diag + lk_hyb));
 
         // 11b. A3a + A3b: Marine surface-layer (z <= 40 m) SST isolation, >= 180 m EML cap 100% preservation,
-        //      and 300..1200 m LLJ wind protection at k=0
+        //      and 100..600 m LLJ wind protection at k=0
         auto h_zs = grid.host_z_s();
         auto h_zw = grid.host_z_w();
         const int gj_w = gcfg.ng + 2, gi_w = gcfg.ng + 2; // Open water in SW bay (2 + 2 < 9)
@@ -2265,7 +2265,7 @@ void test_v537_joint2d_interleaved_masked_prolong_and_a4_qc() {
         check_cond(z0_agl < 40.0 && dt2_water == 0.0 && dth_k0_water == 0.0 &&
                    dth_eml_on > 1.0 && std::abs(dth_eml_on - dth_eml_off) == 0.0 &&
                    du_k0_llj == 0.0 && du_llj_aloft > 0.20,
-                   "v5.3.7 A3b: 40-180 m thermo taper isolates marine T2m/k=0 while preserving 0-ULP >=180 m EML cap & 300-1200 m LLJ k=0 shield",
+                   "v5.3.9 A3b: 40-180 m thermo taper isolates marine T2m/k=0 while preserving 0-ULP >=180 m EML cap & 100-600 m LLJ k=0 shield",
                    "z0=" + fmt_fix(z0_agl, 1) + "m, dt2_wat=" + fmt_sci(dt2_water) +
                    ", dth_eml_diff=" + fmt_sci(std::abs(dth_eml_on - dth_eml_off)) +
                    ", du_k0=" + fmt_sci(du_k0_llj) + ", du_llj=" + fmt_fix(du_llj_aloft, 3));

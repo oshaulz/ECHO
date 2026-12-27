@@ -585,6 +585,7 @@ def write_echo_init(path: Path, preset, fields: dict, *, dataset_cls=None) -> No
         nc.v536_snow_init = 1
         nc.v537_init_repaired = 1
         nc.v538_init_repaired = 1
+        nc.v539_init_repaired = 1
         if int(fields.get("v537_smap_stamped", 0)) == 1:
             nc.v537_smap_stamped = 1
         if int(fields.get("v534_coastal_mask", 0)) == 1:
@@ -1787,6 +1788,7 @@ def main() -> int:
             for k in ("ims_file", "snodas_file", "smap_file", "glsea_file", "ostia_file")
         )
         smap_valid_mask = None
+        smap_cells = 0
         if args.surface_analysis or has_local_sfc:
             try:
                 sfc_sum = apply_highres_surface_analysis(
@@ -1805,22 +1807,32 @@ def main() -> int:
                 smap_valid_mask = fields.pop("_smap_valid_mask", None)
                 snow_s = sfc_sum.get("snow", {})
                 soil_s = sfc_sum.get("soil", {})
-                if int(soil_s.get("smap_cells", 0)) > 0:
+                smap_cells = int(soil_s.get("smap_cells", 0))
+                if smap_cells > 0:
                     fields["v537_smap_stamped"] = 1
                 wat_s = sfc_sum.get("water", {})
                 print(
                     f"[echo-prep] W5.3 Surface Analysis: "
                     f"snow(snodas={snow_s.get('snodas_cells', 0)}, ims_clr={snow_s.get('ims_cleared_cells', 0)}, "
                     f"ims_add={snow_s.get('ims_added_cells', 0)}) | "
-                    f"soil(smap={soil_s.get('smap_cells', 0)}) | "
+                    f"soil(smap={smap_cells}) | "
                     f"water(glsea={wat_s.get('glsea_cells', 0)}, ostia={wat_s.get('ostia_cells', 0)})",
                     flush=True,
                 )
             except Exception as exc:
                 print(f"[echo-prep] Warning: W5.3 surface analysis skipped ({exc})", flush=True)
-        # SEB-1b: Retired bulk non-SMAP PHYS-S7b calibration (calibrate_driver_isba_to_usda_soil_moisture)
-        # so single-counted C++ PHYS-S7a handles sub-humid root-zone availability without over-wetting.
-        _ = smap_valid_mask
+        # v5.3.9 (#258): Restore ISBA -> USDA PHYS-S7b soil-moisture porosity translation
+        # (w_blend = 0.65 * w_sub) whenever SMAP L4 is absent on ECCC ISBA/GDPS drivers.
+        is_isba_driver = args.driver in ("gdps", "geps", "rdps")
+        if "q_soil" in fields and smap_cells == 0 and is_isba_driver:
+            from fetch_drivers import calibrate_driver_isba_to_usda_soil_moisture
+            fields["q_soil"] = calibrate_driver_isba_to_usda_soil_moisture(
+                fields["q_soil"],
+                fields["land_mask"],
+                soil_type=fields.get("soil_type"),
+                soil_avail=fields.get("soil_avail"),
+                smap_valid_mask=smap_valid_mask,
+            )
         write_echo_init(out_dir / "echo_init.nc", preset, fields)
         del fields, s0
         if args.compact_lbc:

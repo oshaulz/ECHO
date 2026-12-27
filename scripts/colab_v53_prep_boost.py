@@ -1057,7 +1057,16 @@ def repair_v537_cached_init(
         # --------------------------------------------------------------------
         n_qsoil_cal = 0
         has_smap_attr = int(getattr(ds, "v537_smap_stamped", 0)) == 1
-        if "q_soil" in ds.variables and "soil_avail" in ds.variables and not has_smap_attr:
+        already_s7b = int(getattr(ds, "v539_qsoil_s7b_applied", 0)) == 1
+        src_model_str = str(getattr(ds, "source_model", "") or "").upper()
+        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5"))
+        if (
+            "q_soil" in ds.variables
+            and "soil_avail" in ds.variables
+            and (not has_smap_attr)
+            and (not already_s7b)
+            and is_isba_drv
+        ):
             q_old = np.asarray(ds.variables["q_soil"][:], dtype=np.float32)
             sa_arr = np.asarray(ds.variables["soil_avail"][:], dtype=np.float32)
             st_arr = np.asarray(ds.variables["soil_type"][:], dtype=np.float32) if "soil_type" in ds.variables else None
@@ -1076,6 +1085,7 @@ def repair_v537_cached_init(
             if np.any(diff_q):
                 n_qsoil_cal = int(np.sum(diff_q))
                 ds.variables["q_soil"][:] = q_new
+            ds.v539_qsoil_s7b_applied = np.int32(1)
 
         # --------------------------------------------------------------------
         # (c) PHYS-S7c: Urban fake-forest clamp on urban_frac >= 0.15 (#113)
@@ -1308,23 +1318,8 @@ def repair_v538_cached_init(
                 except ValueError:
                     cyc = None
 
-        # (a) Exact bisection inverse of v5.3.7 PHYS-S7b q_soil (using pre-refresh soil_avail!)
+        # (a) v5.3.9 (#258): Keep PHYS-S7b ISBA->USDA q_soil intact (do NOT invert q_soil).
         n_qinv = 0
-        was_v537 = int(getattr(ds, "v537_init_repaired", 0)) == 1
-        has_smap = int(getattr(ds, "v537_smap_stamped", 0)) == 1
-        if was_v537 and (not has_smap) and "q_soil" in ds.variables and "soil_avail" in ds.variables:
-            q_old = np.asarray(ds.variables["q_soil"][:], dtype=np.float32)
-            sa_old = np.asarray(ds.variables["soil_avail"][:], dtype=np.float32)
-            st_arr = np.asarray(ds.variables["soil_type"][:], dtype=np.float32) if "soil_type" in ds.variables else None
-            q_inv = invert_v537_qsoil_calibration(q_old, lm, soil_type=st_arr, soil_avail=sa_old)
-            diff_q = (
-                np.any(np.abs(q_inv - q_old) > np.float32(1.0e-6), axis=0)
-                if q_inv.ndim == 3
-                else (np.abs(q_inv - q_old) > np.float32(1.0e-6))
-            )
-            if np.any(diff_q):
-                n_qinv = int(np.sum(diff_q))
-                ds.variables["q_soil"][:] = q_inv
 
         # (b) Plane-detrended 5x5 sigma_h + refreshed seasonal_greenness & P6-SFC1 z0_land
         h_topo = np.asarray(ds.variables["h_topo"][:], dtype=np.float32) if "h_topo" in ds.variables else None
@@ -1430,6 +1425,8 @@ def repair_v538_cached_init(
                 ds.variables["h_ice"][:] = np.where(need_hi, hi_diag, hi_c).astype(np.float32)
 
         ds.v538_init_repaired = np.int32(1)
+        if int(getattr(ds, "v537_init_repaired", 0)) == 1:
+            ds.v539_init_repaired = np.int32(1)
 
     return {
         "already_repaired": False,
@@ -1438,6 +1435,140 @@ def repair_v538_cached_init(
         "sigma_h_written": sigma_h_written,
         "deep_lake_warmed_cells": n_deep_lake,
         "frozen_lake_hice_restored": n_hice_fix,
+    }
+
+
+def repair_v539_cached_init(
+    init_nc: Path,
+    *,
+    domain: str = "hrrr_hrdps_2km",
+    cycle_utc: datetime | None = None,
+    static_geo_dir: Path | None = None,
+    smap_valid_mask=None,
+    dataset_cls=None,
+) -> dict[str, int | bool]:
+    """Idempotent v5.3.9 cached-init repair (`v539_init_repaired = 1`, #258 ISBA->USDA PHYS-S7b restore).
+
+    Re-applies `calibrate_driver_isba_to_usda_soil_moisture` (`w_blend = 0.65 * w_sub`) onto
+    `v538_init_repaired == 1` non-SMAP ISBA/GDPS cached `echo_init.nc` files (whose `q_soil` was
+    inverted to raw ISBA units by v5.3.8) while strictly preserving v5.3.8's `seasonal_greenness`,
+    plane-detrended `sigma_h`, `P6-SFC1 z0_land`, deep monomictic lakes, and `P7-SFC1 h_ice` 0-ULP!
+    """
+    import numpy as np
+    from fetch_drivers import calibrate_driver_isba_to_usda_soil_moisture
+
+    _repo_root = Path(__file__).resolve().parent.parent
+    cdir = static_geo_dir if static_geo_dir is not None else (_repo_root / "prep" / ".static_geo")
+
+    if dataset_cls is None:
+        try:
+            import netCDF4 as nc4
+            ds_opener = nc4.Dataset
+        except ImportError:
+            import h5py
+
+            class _H5CompatDataset:
+                def __init__(self, p: str, mode: str = "r+") -> None:
+                    object.__setattr__(self, "_h5", h5py.File(p, mode))
+                    object.__setattr__(self, "variables", self._h5)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc_val, exc_tb):
+                    self._h5.close()
+                    return False
+
+                def __getattr__(self, name: str):
+                    h5 = object.__getattribute__(self, "_h5")
+                    if name in h5.attrs:
+                        v = h5.attrs[name]
+                        return v.flat[0] if hasattr(v, "flat") and getattr(v, "size", 0) == 1 else v
+                    raise AttributeError(name)
+
+                def __setattr__(self, name: str, value) -> None:
+                    if name.startswith("_") or name == "variables":
+                        object.__setattr__(self, name, value)
+                    else:
+                        object.__getattribute__(self, "_h5").attrs[name] = value
+
+            ds_opener = _H5CompatDataset
+    else:
+        ds_opener = dataset_cls
+
+    with ds_opener(str(init_nc), "r+") as ds:
+        if int(getattr(ds, "v539_init_repaired", 0)) == 1:
+            return {
+                "already_repaired": True,
+                "qsoil_calibrated_cells": 0,
+            }
+        was_v538 = int(getattr(ds, "v538_init_repaired", 0)) == 1
+        was_v537 = int(getattr(ds, "v537_init_repaired", 0)) == 1
+
+    # Ensure v5.3.8 static-geo/lake/h_ice upgrades exist on pre-v5.3.8 files (without inverting q_soil)
+    if not was_v538:
+        repair_v538_cached_init(
+            init_nc,
+            domain=domain,
+            cycle_utc=cycle_utc,
+            static_geo_dir=cdir,
+            dataset_cls=dataset_cls,
+        )
+
+    with ds_opener(str(init_nc), "r+") as ds:
+        if int(getattr(ds, "v539_init_repaired", 0)) == 1:
+            return {
+                "already_repaired": True,
+                "qsoil_calibrated_cells": 0,
+            }
+
+        if "land_mask" not in ds.variables:
+            ds.v539_init_repaired = np.int32(1)
+            return {
+                "already_repaired": True,
+                "qsoil_calibrated_cells": 0,
+            }
+
+        n_qsoil_cal = 0
+        has_smap = int(getattr(ds, "v537_smap_stamped", 0)) == 1
+        already_s7b = int(getattr(ds, "v539_qsoil_s7b_applied", 0)) == 1
+        src_model_str = str(getattr(ds, "source_model", "") or "").upper()
+        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5"))
+        # Re-apply S7b on v538_init_repaired==1 files (inverted by v5.3.8) or pre-v5.3.7 files
+        needs_s7b = (was_v538 or (not was_v537)) and (not already_s7b)
+        if (
+            needs_s7b
+            and (not has_smap)
+            and is_isba_drv
+            and "q_soil" in ds.variables
+            and "soil_avail" in ds.variables
+        ):
+            lm = np.asarray(ds.variables["land_mask"][:], dtype=np.float32)
+            q_old = np.asarray(ds.variables["q_soil"][:], dtype=np.float32)
+            sa_arr = np.asarray(ds.variables["soil_avail"][:], dtype=np.float32)
+            st_arr = np.asarray(ds.variables["soil_type"][:], dtype=np.float32) if "soil_type" in ds.variables else None
+            q_new = calibrate_driver_isba_to_usda_soil_moisture(
+                q_old,
+                lm,
+                soil_type=st_arr,
+                soil_avail=sa_arr,
+                smap_valid_mask=smap_valid_mask,
+            )
+            diff_q = (
+                np.any(np.abs(q_new - q_old) > np.float32(1.0e-7), axis=0)
+                if q_new.ndim == 3
+                else (np.abs(q_new - q_old) > np.float32(1.0e-7))
+            )
+            if np.any(diff_q):
+                n_qsoil_cal = int(np.sum(diff_q))
+                ds.variables["q_soil"][:] = q_new
+            ds.v539_qsoil_s7b_applied = np.int32(1)
+
+        ds.v539_init_repaired = np.int32(1)
+
+    return {
+        "already_repaired": False,
+        "qsoil_calibrated_cells": n_qsoil_cal,
     }
 
 
@@ -1521,6 +1652,8 @@ def ensure_v53_init_upgraded(
         has_v537_init = int(_v537_raw.flat[0] if hasattr(_v537_raw, "flat") else _v537_raw) == 1
         _v538_raw = f.attrs.get("v538_init_repaired", 0)
         has_v538_init = int(_v538_raw.flat[0] if hasattr(_v538_raw, "flat") else _v538_raw) == 1
+        _v539_raw = f.attrs.get("v539_init_repaired", 0)
+        has_v539_init = int(_v539_raw.flat[0] if hasattr(_v539_raw, "flat") else _v539_raw) == 1
 
     # 1) Stamp v5 static geo (gvf, forest_frac, urban_frac, lake_depth, soil_type) if missing
     needed_v5 = {"gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type"}
@@ -1594,6 +1727,8 @@ def ensure_v53_init_upgraded(
                     fields["q_soil"] = np.asarray(ds.variables["q_soil"][:], dtype=np.float32)
                 if "soil_type" in ds.variables:
                     fields["soil_type"] = np.asarray(ds.variables["soil_type"][:], dtype=np.float32)
+                if "soil_avail" in ds.variables:
+                    fields["soil_avail"] = np.asarray(ds.variables["soil_avail"][:], dtype=np.float32)
                 if "lake_depth" in ds.variables:
                     fields["lake_depth"] = np.asarray(ds.variables["lake_depth"][:], dtype=np.float32)
 
@@ -1601,10 +1736,30 @@ def ensure_v53_init_upgraded(
                     fields, lat, lon, cycle_utc, raw_dir=sfc_cache, allow_remote=True
                 )
                 smap_mask_up = fields.pop("_smap_valid_mask", None)
-                if int(summary.get("soil", {}).get("smap_cells", 0)) > 0:
+                smap_cells_up = int(summary.get("soil", {}).get("smap_cells", 0))
+                if smap_cells_up > 0:
                     ds.v537_smap_stamped = np.int32(1)
-                # SEB-1b: Retired bulk non-SMAP PHYS-S7b calibration (single-counted C++ PHYS-S7a handles it)
-                _ = smap_mask_up
+                # v5.3.9 (#258): Restore ISBA -> USDA PHYS-S7b soil-moisture porosity translation
+                # whenever SMAP L4 is absent on ECCC ISBA/GDPS drivers.
+                src_model_up = str(getattr(ds, "source_model", "") or "").upper()
+                is_isba_up = not any(tok in src_model_up for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5"))
+                if (
+                    smap_cells_up == 0
+                    and is_isba_up
+                    and "q_soil" in fields
+                    and "soil_avail" in fields
+                    and int(getattr(ds, "v537_init_repaired", 0)) == 0
+                    and int(getattr(ds, "v539_qsoil_s7b_applied", 0)) == 0
+                ):
+                    from fetch_drivers import calibrate_driver_isba_to_usda_soil_moisture
+                    fields["q_soil"] = calibrate_driver_isba_to_usda_soil_moisture(
+                        fields["q_soil"],
+                        fields["land_mask"],
+                        soil_type=fields.get("soil_type"),
+                        soil_avail=fields.get("soil_avail"),
+                        smap_valid_mask=smap_mask_up,
+                    )
+                    ds.v539_qsoil_s7b_applied = np.int32(1)
                 for vname in ("snow_swe", "t_skin", "t_soil", "sst", "ice_frac", "q_soil"):
                     if vname in fields and vname in ds.variables:
                         ds.variables[vname][:] = np.asarray(fields[vname], dtype=np.float32)
@@ -1655,7 +1810,7 @@ def ensure_v53_init_upgraded(
         except Exception as exc:
             print(f"[v53-prep] Note: v5.3.7 cached-init repair skipped ({exc})", flush=True)
 
-    # 5) Unified v5.3.8 cached-init repair (SEB-1b S7b inverse + seasonal_greenness + sigma_h + deep lakes + P7-SFC1 h_ice)
+    # 5) Unified v5.3.8 cached-init repair (seasonal_greenness + sigma_h + P6-SFC1 z0_land + deep lakes + P7-SFC1 h_ice)
     if not has_v538_init:
         try:
             t_v8 = time.time()
@@ -1668,7 +1823,6 @@ def ensure_v53_init_upgraded(
             if not rep_v8["already_repaired"]:
                 print(
                     f"[v53-prep] v5.3.8 cached-init repair on {init_nc.name} in {time.time() - t_v8:.2f}s: "
-                    f"qsoil_inv={rep_v8['qsoil_inverted_cells']:,}, "
                     f"phenology={rep_v8['phenology_refreshed']}, "
                     f"sigma_h={rep_v8['sigma_h_written']}, "
                     f"deep_lakes={rep_v8['deep_lake_warmed_cells']:,}, "
@@ -1677,6 +1831,25 @@ def ensure_v53_init_upgraded(
                 )
         except Exception as exc:
             print(f"[v53-prep] Note: v5.3.8 cached-init repair skipped ({exc})", flush=True)
+
+    # 6) Unified v5.3.9 cached-init repair (#258: restore ISBA->USDA PHYS-S7b onto v538_init_repaired==1 inits)
+    if not has_v539_init:
+        try:
+            t_v9 = time.time()
+            rep_v9 = repair_v539_cached_init(
+                init_nc,
+                domain=domain,
+                cycle_utc=cycle_utc,
+                static_geo_dir=repo_root / "prep" / ".static_geo",
+            )
+            if not rep_v9["already_repaired"]:
+                print(
+                    f"[v53-prep] v5.3.9 cached-init repair on {init_nc.name} in {time.time() - t_v9:.2f}s: "
+                    f"qsoil_isba_usda={rep_v9['qsoil_calibrated_cells']:,} cells (v539_init_repaired=1)",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[v53-prep] Note: v5.3.9 cached-init repair skipped ({exc})", flush=True)
 
 
 def run_base_prep(

@@ -266,7 +266,7 @@ class TestPipelineContracts(unittest.TestCase):
         self.assertIn("uh_2_5", wofs_src)
 
     # ------------------------------------------------------------------
-    # 12. Colab v5.3.8 Notebook: Valid JSON & Strictly 0 "H100" Mentions
+    # 12. Colab v5.3.8 & v5.3.9 Notebooks: Valid JSON, 0 "H100" Mentions & Smart Cache Reuse
     # ------------------------------------------------------------------
     def test_colab_v538_notebook_zero_h100_and_valid_json(self) -> None:
         nb_path = SCRIPTS_DIR / "echo_v538_colab.ipynb"
@@ -277,6 +277,26 @@ class TestPipelineContracts(unittest.TestCase):
         self.assertGreater(len(nb["cells"]), 0)
         h100_hits = re.findall(r"H100", raw)
         self.assertEqual(len(h100_hits), 0, f"Found forbidden 'H100' mentions in {nb_path}: {len(h100_hits)}")
+
+    def test_colab_v539_notebook_zero_h100_valid_json_and_cache_reuse(self) -> None:
+        nb_path = SCRIPTS_DIR / "echo_v539_colab.ipynb"
+        self.assertTrue(nb_path.exists(), f"Missing {nb_path}")
+        raw = nb_path.read_text(encoding="utf-8")
+        nb = json.loads(raw)
+        self.assertIn("cells", nb)
+        self.assertGreaterEqual(len(nb["cells"]), 8)
+        h100_hits = re.findall(r"H100", raw, flags=re.IGNORECASE)
+        self.assertEqual(len(h100_hits), 0, f"Found forbidden 'H100' mentions in {nb_path}: {len(h100_hits)}")
+        for tok in (
+            "runs_v539",
+            "echo_v539_forecast.nc",
+            "v539_vs_hrrr_scorecard.json",
+            "v5.3.9",
+            "v538_lbc_cache",
+            "boost_obs_cache_v538",
+            "v539_init_repaired",
+        ):
+            self.assertIn(tok, raw, f"Missing expected v5.3.9 contract token {tok!r} in {nb_path}")
 
 
 if __name__ == "__main__":

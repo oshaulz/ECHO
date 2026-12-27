@@ -286,9 +286,9 @@ concept P3ColumnAccessor = requires(Col& c, const Col& cc, int k, Real r) {
 ECHO_INLINE double p3_ice_rime_boost(double fr, double rho_r, double rho_eff,
                                      double T_k = 263.15, double q_liq = 0.0) {
     const double rime_boost_dry = 0.208 * (0.8 + 0.5 * (rho_eff / 900.0));
-    const double tm     = Kokkos::max(0.0, Kokkos::min(1.0, (T_k - 271.65) / 2.5));
+    const double tm     = Kokkos::max(0.0, Kokkos::min(1.0, (T_k - 271.15) / 4.0));
     const double s_melt = tm * tm * (3.0 - 2.0 * tm);
-    const double f_melt = (0.68 + 0.32 * fr) * s_melt;
+    const double f_melt = (0.5 + 0.5 * fr) * s_melt;
 
     const double w_fr  = Kokkos::max(0.0, Kokkos::min(1.0, (fr - 0.70) / 0.25));
     const double w_rho = Kokkos::max(0.0, Kokkos::min(1.0, (rho_r - 600.0) / 250.0));
@@ -317,8 +317,8 @@ ECHO_INLINE double compute_p3_ice_ze_3mom_mm6_m3(Real rho, Real qi, Real qir, Re
     const double zi_use = (zi > Real(0.0))
                               ? Kokkos::max((4896.0 / 2730.0) * n_d6, Kokkos::min(20.0 * n_d6, static_cast<double>(zi)))
                               : (static_cast<double>(ip3.G_mu) * n_d6);
-    const double dT_anvil = Kokkos::max(-35.0, Kokkos::min(0.0, static_cast<double>(T_k) - 251.15));
-    const double t_fac = (1.0 - fr) * Kokkos::exp(0.075 * dT_anvil) + fr;
+    const double dT_anvil = Kokkos::max(-40.0, Kokkos::min(0.0, static_cast<double>(T_k) - 263.15));
+    const double t_fac = (1.0 - fr) * Kokkos::exp(0.15 * dT_anvil) + fr;
     const double rho_ratio = rho_eff / phys::rho_w;
     const double rime_boost = p3_ice_rime_boost(
         fr, rho_r, rho_eff, static_cast<double>(T_k), static_cast<double>(q_liq));
@@ -645,8 +645,8 @@ ECHO_INLINE void p3_ice_subzero_step_impl(Real& T, Real& th_tot, Real pi_tot, Re
     qi_k = Kokkos::max(Real(0.0), qi_k + dq_dep);
     if constexpr (Enable3Mom) {
         if (dq_dep > Real(0.0) && qi_pre_dep > q_tiny) {
-            // Diffusional growth narrows PSD; floor alpha_dep >= 1.90 to prevent unphysical mu_i -> 12 collapse
-            Real alpha_dep = Kokkos::max(Real(1.90), Real(2.0) * (mu_cur + Real(3.0)) / (mu_cur + Real(6.0)));
+            // Diffusional growth narrows PSD: exact analytical alpha_dep = 2*(mu+3)/(mu+6)
+            Real alpha_dep = Real(2.0) * (mu_cur + Real(3.0)) / (mu_cur + Real(6.0));
             zi_k *= fast_pow_pos(qi_k / qi_pre_dep, alpha_dep);
         }
     }
@@ -979,9 +979,8 @@ ECHO_INLINE void p3_ice_melt_wetbulb_impl(Real& T, Real& th_tot, Real pi_tot, Re
         Real dn_to_rain = (dq_ice_lost > q_tiny)
                               ? (dn_melt * Kokkos::min(Real(1.0), dq_rain_add / dq_ice_lost))
                               : Real(0.0);
-        // Melting coalescence cap (2.20893e-7 kg) + shed-drop floor D_shed = 1.45 mm (1.59626e-6 kg)
-        const Real dn_melt_coal = Kokkos::min(dn_to_rain, dq_rain_add / Real(2.20893e-7));
-        nr_k += Kokkos::max(dn_melt_coal, dq_rain_add / Real(1.59626e-6));
+        // Shed-drop floor D_shed = 1.45 mm (1.59626e-6 kg)
+        nr_k += Kokkos::max(dn_to_rain, dq_rain_add / Real(1.59626e-6));
     }
     th_tot -= (lv_r * dq_qv_add + lf_r * dq_ice_lost) / (cp_r * pi_tot);
     T = Kokkos::max(Real(150.0), Kokkos::min(Real(380.0), th_tot * pi_tot));
@@ -2063,7 +2062,7 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                 qc_k -= d_warm;
                 nc_k *= Kokkos::max(Real(0.0), Real(1.0) - frac_w);
                 qr_k += d_warm;
-                nr_k += dq_auto / Real(5.2360e-10);
+                nr_k += dq_auto / Real(6.545e-11);
             }
 
             // Rain self-collection & collisional breakup (unconditionally stable for any dt_r)
@@ -2071,10 +2070,8 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                 Real d_r = Real(0.0), vtm = Real(0.0), vtn = Real(0.0);
                 compute_rain_fallspeed(qr_k, nr_k, rho, d_r, vtm, vtn);
                 // Morrison et al. (2009/2012) convective rain self-collection / breakup calibration
-                // with drizzle self-collection acceleration below 0.75 mm to break warm-rain drizzle lock.
-                const Real s_drz = (d_r < Real(0.75e-3)) ? (Real(1.0) - d_r / Real(0.75e-3)) : Real(0.0);
                 Real ec = (d_r < Real(1.10e-3))
-                              ? (Real(1.0) + Real(4.5) * s_drz * s_drz)
+                              ? Real(1.0)
                               : Kokkos::max(Real(-5.0), Real(2.0) - p3_fast_exp(Real(2300.0) * (d_r - Real(1.10e-3))));
                 Real rate_sc = Real(5.78) * ec * rho * qr_k * dt_r;
                 Real nr_new = (rate_sc >= Real(0.0))

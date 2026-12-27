@@ -333,12 +333,13 @@ ECHO_INLINE Real esat_phase(Real t_k, bool is_ice_or_snow) {
     return eff_ice ? microphysics::esat_ice(t_k) : microphysics::esat_liquid(t_k);
 }
 
-// v5.3.8 P6-SFC1: Alpine/open-snow roughness decoupled from terrain/rock z0_land (only protruding
-// tall forest canopy contributes to snowpack aerodynamic roughness).
+// v5.3.9 P6-SFC1: Alpine/open-snow roughness decoupled from terrain/rock z0_land (only protruding
+// tall forest canopy contributes to snowpack aerodynamic roughness; 0.025 m open-snow floor curbs
+// nocturnal radiative decoupling on deep snow).
 ECHO_INLINE Real compute_z0_snow(Real z0_land_eff, Real forest_val, bool use_v5_z0sn) {
     const Real f_for = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), forest_val));
     return use_v5_z0sn
-               ? Kokkos::max(Real(0.012), f_for * Real(0.70) * z0_land_eff)
+               ? Kokkos::max(Real(0.025), f_for * Real(0.70) * z0_land_eff)
                : Kokkos::max(Real(0.005), f_for * Real(0.55) * z0_land_eff);
 }
 
