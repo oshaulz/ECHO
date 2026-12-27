@@ -1341,10 +1341,11 @@ def repair_v538_cached_init(
             sigma_h_written = True
 
         phenology_refreshed = False
-        cdir = static_geo_dir if static_geo_dir is not None else (REPO_ROOT / "prep" / ".static_geo")
+        _repo_root = Path(__file__).resolve().parent.parent
+        cdir = static_geo_dir if static_geo_dir is not None else (_repo_root / "prep" / ".static_geo")
         has_lc = any(
             (base / fname).exists()
-            for base in (cdir, REPO_ROOT / "static_geo")
+            for base in (cdir, _repo_root / "static_geo")
             for fname in ("na_landcover_1km.npz", "na_landcover_gfs_modis.npz")
         )
         if h_topo is not None and has_lc:
