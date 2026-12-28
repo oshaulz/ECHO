@@ -1054,12 +1054,16 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
             //   - In active/well-mixed cold BL layers (f_stab high, T < 269.15 K): WBF mixed-phase glaciation
             //   - In strong calm surface inversions (f_stab << 1): stays liquid-saturated (suppresses fake ice-fog!)
             //   - In cold upper troposphere (T < 248.15 K): homogeneous/deposition ice nucleation
-            // v5.3.8 RAD-1: Forward live col.pblh() across the morning entrainment zone (z_c <= 1.35*h_pbl, e_k > 0.05)
-            // while keeping calm nocturnal inversions (e_k <= 0.05, Test 18.2/27.2) at 1000 m (0-ULP!).
-            const Real h_pbl_eff = (z_c <= Real(1.35) * h_pbl_col && e_k > Real(0.05))
-                                       ? Kokkos::max(Real(100.0), Kokkos::min(Real(1000.0), h_pbl_col))
-                                       : Real(1000.0);
+            // v5.4.0 RAD-1: Floor h_pbl_eff >= 600 m for cloud-topped BLs (q_cond > 1e-6) and
+            // >= 450 m for near-saturated subgrid stratus (RH > 90%) to stop subgrid optical-depth
+            // collapse in shallow stratus, while keeping calm nocturnal inversions (e_k <= 0.05) at 1000 m (0-ULP!).
             const Real qs_l = qsat_liquid(T_k, p_k);
+            const Real h_pbl_floor = (q_cond > Real(1.0e-6))
+                                         ? Real(600.0)
+                                         : ((qt_c > Real(0.90) * qs_l) ? Real(450.0) : Real(100.0));
+            const Real h_pbl_eff = (z_c <= Real(1.35) * h_pbl_col && e_k > Real(0.05))
+                                       ? Kokkos::max(h_pbl_floor, Kokkos::min(Real(1000.0), h_pbl_col))
+                                       : Real(1000.0);
             const auto sv_l = echo::turbulence::pbl_subgrid_sigma_s(
                 T_k, pi_k, qs_l, z_c, e_k, dthl_dz, dqt_dz, n2_loc, h_pbl_eff);
 
@@ -1099,9 +1103,13 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                 if (cf_sub > cf) cf = cf_sub;
                 const Real lwp_sub = sub_wt * ql_norm * sigma_s * air_m;
                 const Real tau_sub = Kokkos::min(Real(8.0), ext_sub * lwp_sub);
-                // v5.3.8 RAD-1: Barker/Cahalan 3D SW inhomogeneity scaling strictly on subgrid SW
-                // (t_lw untouched -> 0-ULP nocturnal LW, OLR, Fog & Arctic Stratus!).
-                const Real chi_sub_sw = Real(0.65) + Real(0.35) * cf_sub * cf_sub;
+                // v5.4.0 RAD-1: Soften Barker/Cahalan 3D SW inhomogeneity for overcast/stratus decks
+                // (cf_sub > 0.5 -> base 0.85 instead of 0.65; t_lw untouched -> 0-ULP nocturnal LW & OLR!).
+                const Real chi_brk    = Real(0.65) + Real(0.35) * cf_sub * cf_sub;
+                const Real chi_ovc    = Real(0.85) + Real(0.15) * cf_sub * cf_sub;
+                const Real t_ovc      = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (cf_sub - Real(0.35)) / Real(0.20)));
+                const Real s_ovc      = t_ovc * t_ovc * (Real(3.0) - Real(2.0) * t_ovc);
+                const Real chi_sub_sw = (Real(1.0) - s_ovc) * chi_brk + s_ovc * chi_ovc;
                 t_sw += chi_sub_sw * tau_sub;
                 t_lw += Real(0.75) * tau_sub;
             }

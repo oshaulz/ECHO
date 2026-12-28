@@ -50,6 +50,7 @@ struct SurfaceState {
     View3D<Real> lake_h_ice;     // (n_ens, ny_tot, nx_tot) FLake-lite lake ice thickness [m]
     View3D<Real> t_ice;          // (n_ens, ny_tot, nx_tot) lake/sea ice skin temperature [K]
     View3D<Real> t_skin;         // (n_ens, ny_tot, nx_tot) tiled effective skin temperature [K]
+    View3D<Real> w_dew;          // (n_ens, ny_tot, nx_tot) prognostic surface/canopy dew & puddle wetness [mm]
 
     // Surface fluxes & PBL diagnostics (n_ens, ny_tot, nx_tot)
     View3D<Real> hfx;            // Upward sensible heat flux [W m^-2]
@@ -111,6 +112,7 @@ struct SurfaceState {
         lake_h_ice    = View3D<Real>("sfc.lake_h_ice", n_ens, ny_tot, nx_tot);
         t_ice         = View3D<Real>("sfc.t_ice", n_ens, ny_tot, nx_tot);
         t_skin        = View3D<Real>("sfc.t_skin", n_ens, ny_tot, nx_tot);
+        w_dew         = View3D<Real>("sfc.w_dew", n_ens, ny_tot, nx_tot);
 
         hfx   = View3D<Real>("sfc.hfx", n_ens, ny_tot, nx_tot);
         lhfx  = View3D<Real>("sfc.lhfx", n_ens, ny_tot, nx_tot);
@@ -166,6 +168,7 @@ struct SurfaceState {
         Kokkos::deep_copy(lake_h_ice, Real(0.0));
         Kokkos::deep_copy(t_ice, Real(268.0));
         Kokkos::deep_copy(t_skin, t_land_k);
+        Kokkos::deep_copy(w_dew, Real(0.0));
         Kokkos::deep_copy(hfx, Real(0.0));
         Kokkos::deep_copy(lhfx, Real(0.0));
         Kokkos::deep_copy(ustar, Real(0.1));

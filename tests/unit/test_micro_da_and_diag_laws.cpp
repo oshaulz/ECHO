@@ -320,6 +320,83 @@ void test_diagnostics_frzr_gust_slr() {
               "slr_dend=" + fmt_fix(slr_dend, 2) + ", slr_grpl=" + fmt_fix(slr_grpl, 2));
 }
 
+// ============================================================================
+// 5. v5.4.0 3M P3 Snow d_snow_cap Parity, Hail Invariance & Aggregation mu_i Conservation
+// ============================================================================
+void test_v540_p3_3m_snow_cap_and_aggregation() {
+    std::cout << "[Micro/DA 5] v5.4.0 3M P3 Snow d_snow_cap Parity, Hail Invariance & Aggregation mu_i\n";
+
+    // 5a. Unrimed stratiform snow (fr=0, T=-5C, ni=ni_floor, mu_i=2): 3M matches 2M within 1.0 dB
+    //     across qi = 0.01..0.50 g/kg (eliminating +13..+17 dB blowup!)
+    const double rho = 1.0;
+    const double T_k = 268.15;
+    double max_diff_db = 0.0;
+    double dbz_3m_001 = 0.0;
+    for (double qi_g : {0.01, 0.02, 0.05, 0.50}) {
+        const double qi = qi_g * 1.0e-3;
+        const double ni = 10.0 + std::min(2.0e4, qi / 1.8e-7);
+        const echo::Real zi = echo::microphysics::p3_zi_from_moments(
+            static_cast<echo::Real>(qi), static_cast<echo::Real>(ni),
+            echo::Real(100.0), echo::Real(2.0));
+        const double ze_2m = echo::ensemble::compute_p3_ice_ze_mm6_m3(
+            static_cast<echo::Real>(rho), static_cast<echo::Real>(qi),
+            echo::Real(0.0), echo::Real(0.0), static_cast<echo::Real>(ni),
+            static_cast<echo::Real>(T_k), echo::Real(0.0));
+        const double ze_3m = echo::microphysics::compute_p3_ice_ze_3mom_mm6_m3(
+            static_cast<echo::Real>(rho), static_cast<echo::Real>(qi),
+            echo::Real(0.0), echo::Real(0.0), static_cast<echo::Real>(ni), zi,
+            static_cast<echo::Real>(T_k), echo::Real(0.0));
+        const double dbz_2m = 10.0 * std::log10(std::max(1.0e-3, ze_2m));
+        const double dbz_3m = 10.0 * std::log10(std::max(1.0e-3, ze_3m));
+        if (qi_g < 0.015) dbz_3m_001 = dbz_3m;
+        max_diff_db = std::max(max_diff_db, std::abs(dbz_3m - dbz_2m));
+    }
+    check_law(max_diff_db < 1.0 && dbz_3m_001 < 5.0,
+              "3M P3 unrimed snow matches 2M d_snow_cap within 1 dB & keeps 0.01 g/kg < 5 dBZ",
+              "max|3M-2M|=" + fmt_fix(max_diff_db, 3) + " dB, dbz(0.01)=" + fmt_fix(dbz_3m_001, 2) + " dBZ");
+
+    // 5b. Convective rimed graupel/hail (fr=0.95, rho_r=850): d_eq_cap leaves hail reflectivity untouched (>45 dBZ)
+    const double qi_h = 2.0e-3, qir_h = 1.9e-3, bir_h = qir_h / 850.0, ni_h = 500.0;
+    const double rho_eff_h = 0.05 * 100.0 + 0.95 * 850.0;
+    const echo::Real zi_h = echo::microphysics::p3_zi_from_moments(
+        static_cast<echo::Real>(qi_h), static_cast<echo::Real>(ni_h),
+        static_cast<echo::Real>(rho_eff_h), echo::Real(1.0));
+    const double ze_hail = echo::microphysics::compute_p3_ice_ze_3mom_mm6_m3(
+        echo::Real(0.95), static_cast<echo::Real>(qi_h), static_cast<echo::Real>(qir_h),
+        static_cast<echo::Real>(bir_h), static_cast<echo::Real>(ni_h), zi_h,
+        echo::Real(270.0), echo::Real(1.5e-3));
+    const double dbz_hail = 10.0 * std::log10(std::max(1.0e-3, ze_hail));
+    check_law(dbz_hail > 45.0,
+              "Convective rimed graupel/hail (fr=0.95) remains uncapped (>45 dBZ)",
+              "dbz_hail=" + fmt_fix(dbz_hail, 2) + " dBZ");
+
+    // 5c. Snow aggregation exponent 1.00 conserves Gamma shape parameter G(mu_i) = zi / n_d6
+    echo::Real T = echo::Real(270.0), th_tot = echo::Real(275.0);
+    const echo::Real pi_tot = T / th_tot;
+    const echo::Real p_tot = echo::Real(90000.0);
+    const echo::Real es_i = echo::microphysics::p3_esat_ice(T);
+    echo::Real qv = static_cast<echo::Real>(echo::phys::eps_v) * es_i / (p_tot - es_i);
+    echo::Real qc = echo::Real(0.0), nc = echo::Real(0.0);
+    echo::Real qr = echo::Real(0.0), nr = echo::Real(0.0);
+    echo::Real qi = echo::Real(3.0e-4), qir = echo::Real(0.0), bir = echo::Real(0.0);
+    echo::Real ni = echo::Real(5.0e4);
+    echo::Real zi = echo::microphysics::p3_zi_from_moments(qi, ni, echo::Real(100.0), echo::Real(2.0));
+    echo::Real qi_hm = echo::Real(0.0), ni_hm = echo::Real(0.0), zi_hm = echo::Real(0.0);
+    const double g_before = static_cast<double>(zi) / echo::microphysics::p3_ice_n_d6(qi, ni, echo::Real(100.0));
+    const double ni_before = static_cast<double>(ni);
+    for (int s = 0; s < 35; ++s) {
+        echo::microphysics::p3_ice_subzero_step_impl<true, false, true>(
+            T, th_tot, pi_tot, p_tot, echo::Real(1.0), echo::Real(60.0),
+            qv, qc, nc, qr, nr, qi, qir, bir, ni, qi_hm, ni_hm, zi, zi_hm);
+    }
+    const double g_after = static_cast<double>(zi) / echo::microphysics::p3_ice_n_d6(qi, ni, echo::Real(100.0));
+    const double g_rel = std::abs(g_after - g_before) / std::max(1.0e-6, g_before);
+    check_law(static_cast<double>(ni) < 0.85 * ni_before && g_rel < 0.02,
+              "3M snow aggregation (exp=1.00) decays ni while conserving Gamma shape G(mu_i)",
+              "ni=" + fmt_sci(ni_before) + "->" + fmt_sci(static_cast<double>(ni)) +
+                  ", G=" + fmt_fix(g_before, 3) + "->" + fmt_fix(g_after, 3));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -331,6 +408,7 @@ int main(int argc, char** argv) {
         test_three_way_rime_boost_parity();
         test_radar_roundtrip_and_linear_z_blend();
         test_diagnostics_frzr_gust_slr();
+        test_v540_p3_3m_snow_cap_and_aggregation();
     }
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::cout << "=== Summary: " << g_pass << " PASS, " << g_fail << " FAIL ("

@@ -1771,13 +1771,15 @@ void test_v534_da_and_io_fixes() {
         //      while isolating 2 m / k=0 nocturnal & marine surface layers) alongside locked v5.3.7 gains.
         const echo::io::Balanced3DVarConfig vcfg_def{};
         check_cond(vcfg_def.taper_syn_pbl &&
-                   std::abs(vcfg_def.sfc_horiz_loc_m - 75000.0) < 1.0e-9 &&
+                   std::abs(vcfg_def.sfc_horiz_loc_m - 115000.0) < 1.0e-9 &&
+                   std::abs(vcfg_def.bg_sigma_q2m - 0.00120) < 1.0e-12 &&
+                   std::abs(vcfg_def.var_topo_scale_m - 450.0) < 1.0e-9 &&
                    std::abs(vcfg_def.sfc_wind_r_inflate_max - 1.30) < 1.0e-9 &&
                    std::abs(vcfg_def.sfc_wind_fgat_r_inflate - 1.10) < 1.0e-9 &&
                    std::abs(vcfg_def.fgat_sfc_b_scale - 0.85) < 1.0e-9 &&
                    std::abs(vcfg_def.fgat_cg_rel_tol - 0.05) < 1.0e-9,
-                   "v5.3.9 WIND-DA4: Balanced3DVarConfig defaults match locked v5.3.9 surface/FGAT specification",
-                   "taper_syn_pbl=true, L_sfc=75km, wind_r=1.30/1.10, fgat_bsfc=0.85, fgat_tol=0.05");
+                   "v5.4.0 B3: Balanced3DVarConfig defaults match locked v5.4.0 surface/FGAT specification",
+                   "taper_syn_pbl=true, L_sfc=115km, bg_q2m=1.20g/kg, topo=450m, wind_r=1.30/1.10, fgat_bsfc=0.85, fgat_tol=0.05");
 
         echo::da::Observation ob_aloft{};
         ob_aloft.x_m = ob_warm.x_m;
@@ -2463,6 +2465,136 @@ void test_v537_joint2d_interleaved_masked_prolong_and_a4_qc() {
     }
 }
 
+void test_v540_bucket3_da_fixes() {
+    std::cout << "\n[Test 11] v5.4.0 Bucket 3: Exact Reciprocal u10_fac Wind Projection, Per-Level Overlap Deduction & 0.975 qv(0) Cap\n";
+    echo::GridConfig gcfg{};
+    gcfg.nx = 16; gcfg.ny = 16; gcfg.nz = 40; gcfg.ng = 3; gcfg.n_ens = 1;
+    gcfg.dx = 4000.0; gcfg.dy = 4000.0; gcfg.z_top = 12000.0;
+    gcfg.dz_stretch = 2.2;
+    gcfg.bc_x = echo::BoundaryType::Periodic;
+    gcfg.bc_y = echo::BoundaryType::Periodic;
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 290.0, 0.01);
+
+    // (1) Exact reciprocal u10_fac projection: set u_k0 = 10 m/s, u10m = 5 m/s (u10_fac = 0.5 -> reciprocal = 2.0)
+    //     Assimilate U10m = 7 m/s (+2 m/s innovation) -> du(k=0) should be ~2.0 * du10m (clamped <= 2.2)!
+    {
+        echo::State st(gcfg);
+        st.init_moisture_from_ref(ref);
+        st.sfc.init_defaults(290.0f, 290.0f);
+        Kokkos::deep_copy(st.sfc.land_mask, echo::Real(1.0));
+        Kokkos::deep_copy(st.sfc.z0_land, echo::Real(0.25));
+        Kokkos::deep_copy(st.u, echo::Real(10.0));
+        Kokkos::deep_copy(st.v, echo::Real(0.0));
+        Kokkos::deep_copy(st.sfc.u10m, echo::Real(5.0));
+        Kokkos::deep_copy(st.sfc.v10m, echo::Real(0.0));
+
+        echo::da::Observation ob{};
+        ob.x_m = echo::Real(8.5 * gcfg.dx);
+        ob.y_m = echo::Real(8.5 * gcfg.dy);
+        ob.z_m = echo::Real(10.0);
+        ob.value = echo::Real(7.0);
+        ob.error_std = echo::Real(0.5);
+        ob.land_mask = echo::Real(1.0);
+        ob.type = static_cast<int>(echo::da::ObsType::U10m);
+
+        echo::io::Balanced3DVarConfig vcfg{};
+        vcfg.sfc_horiz_loc_m = 20000.0;
+        vcfg.var_coast_block = false;
+        vcfg.var_topo_scale_m = 0.0;
+        vcfg.project_helmholtz = false;
+        echo::io::Balanced3DVarStats vst{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {ob}, st, nullptr, vcfg, &vst);
+
+        auto h_u10 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.sfc.u10m);
+        auto h_u   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.u);
+        const int gj = gcfg.ng + 8, gi = gcfg.ng + 8;
+        const double du10 = static_cast<double>(h_u10(0, gj, gi)) - 5.0;
+        const double du0  = 0.5 * static_cast<double>(h_u(0, 0, gj, gi) + h_u(0, 0, gj, gi + 1)) - 10.0;
+        const double ratio = (du10 > 1.0e-6) ? (du0 / du10) : 0.0;
+        check_cond(vst.n_sfc_used == 1 && du10 > 1.0 && ratio > 1.75 && ratio < 2.15,
+                   "v5.4.0 B3-1: oi_most_wind_scale projects du10 onto u(k=0) via exact reciprocal u10_fac (~2.0x)",
+                   "du10=" + fmt_fix(du10, 3) + ", du0=" + fmt_fix(du0, 3) + ", ratio=" + fmt_fix(ratio, 3));
+    }
+
+    // (2) Humid k=0 qv saturation cap aligned at 0.975*qsat (no longer truncated at 0.94*qsat)
+    {
+        echo::State st(gcfg);
+        st.init_moisture_from_ref(ref);
+        st.sfc.init_defaults(290.0f, 290.0f);
+        Kokkos::deep_copy(st.sfc.land_mask, echo::Real(1.0));
+        Kokkos::deep_copy(st.sfc.pblh, echo::Real(200.0));
+        auto h_pb = ref.host_pi_bar();
+        auto h_tb = ref.host_theta_bar();
+        const int gj = gcfg.ng + 8, gi = gcfg.ng + 8;
+        const double pi0 = static_cast<double>(h_pb(0, gj, gi));
+        const double T0  = static_cast<double>(h_tb(0, gj, gi)) * pi0;
+        const double p0_pa = double(echo::phys::p0) * std::pow(pi0, double(echo::phys::cp) / double(echo::phys::Rd));
+        const double es0 = 610.94 * std::exp(17.625 * (T0 - 273.15) / (T0 - 30.11));
+        const double qsat0 = 0.622 * es0 / (p0_pa - es0);
+        Kokkos::deep_copy(st.qv, static_cast<echo::Real>(0.90 * qsat0));
+        Kokkos::deep_copy(st.sfc.q2m, static_cast<echo::Real>(0.90 * qsat0));
+        Kokkos::deep_copy(st.sfc.t2m, static_cast<echo::Real>(T0));
+
+        echo::da::Observation ob{};
+        ob.x_m = echo::Real(8.5 * gcfg.dx);
+        ob.y_m = echo::Real(8.5 * gcfg.dy);
+        ob.z_m = echo::Real(2.0);
+        ob.value = static_cast<echo::Real>(0.985 * qsat0);
+        ob.error_std = echo::Real(0.0002);
+        ob.land_mask = echo::Real(1.0);
+        ob.type = static_cast<int>(echo::da::ObsType::Q2m);
+
+        echo::io::Balanced3DVarConfig vcfg{};
+        vcfg.sfc_horiz_loc_m = 20000.0;
+        vcfg.var_coast_block = false;
+        vcfg.var_topo_scale_m = 0.0;
+        vcfg.project_helmholtz = false;
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {ob}, st, nullptr, vcfg);
+
+        auto h_qv = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qv);
+        const double rh0_new = static_cast<double>(h_qv(0, 0, gj, gi)) / qsat0;
+        check_cond(rh0_new > 0.955 && rh0_new <= 0.978,
+                   "v5.4.0 B3-2: k=0 DA qv saturation cap aligned at 0.975*qsat (above legacy 0.94 cap)",
+                   "rh0_new=" + fmt_fix(rh0_new, 4));
+    }
+
+    // (3) Coastal airport +-3 cell land-snap search (offset 3 cells offshore snaps cleanly onto land)
+    {
+        echo::State st(gcfg);
+        st.init_moisture_from_ref(ref);
+        st.sfc.init_defaults(290.0f, 290.0f);
+        Kokkos::deep_copy(st.sfc.land_mask, echo::Real(0.0));
+        auto h_lm = Kokkos::create_mirror_view(st.sfc.land_mask);
+        Kokkos::deep_copy(h_lm, st.sfc.land_mask);
+        for (int j = 0; j < gcfg.ny; ++j)
+            for (int i = 0; i <= 5; ++i)
+                h_lm(gcfg.ng + j, gcfg.ng + i) = echo::Real(1.0);
+        Kokkos::deep_copy(st.sfc.land_mask, h_lm);
+
+        // Land obs sitting at i=8 (3 cells east of land boundary i=5)
+        echo::da::Observation ob{};
+        ob.x_m = echo::Real(8.5 * gcfg.dx);
+        ob.y_m = echo::Real(8.5 * gcfg.dy);
+        ob.z_m = echo::Real(10.0);
+        ob.value = echo::Real(3.0);
+        ob.error_std = echo::Real(1.0);
+        ob.land_mask = echo::Real(1.0);
+        ob.type = static_cast<int>(echo::da::ObsType::U10m);
+
+        echo::io::Balanced3DVarConfig vcfg{};
+        vcfg.var_coast_block = true;
+        vcfg.var_topo_scale_m = 0.0;
+        vcfg.project_helmholtz = false;
+        echo::io::Balanced3DVarStats vst{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {ob}, st, nullptr, vcfg, &vst);
+        check_cond(vst.n_sfc_used == 1,
+                   "v5.4.0 B3-3: Coastal airport +-3 cell land-snap recovers land obs 3 cells from shoreline",
+                   "n_sfc_used=" + std::to_string(vst.n_sfc_used));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -2481,6 +2613,7 @@ int main(int argc, char* argv[]) {
         test_v536_fgat_ua_and_wind_gain_balance();
         test_v536_peninsula_marginal_norm_and_q2m_buddy_qc();
         test_v537_joint2d_interleaved_masked_prolong_and_a4_qc();
+        test_v540_bucket3_da_fixes();
     }
     Kokkos::finalize();
 

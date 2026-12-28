@@ -89,21 +89,32 @@ class TestV535PrepVizAndColab(unittest.TestCase):
             (cdir / "ne_10m_land.geojson").write_text(json.dumps(land_gj) + (" " * 4200), encoding="utf-8")
             (cdir / "ne_10m_lakes.geojson").write_text(json.dumps(lakes_gj) + (" " * 4200), encoding="utf-8")
 
-            lm_bin = static_geo.rasterize_ne_land_mask(proj, nx, ny, dx, dy, cdir)
+            # v5.4.0 default oversample=4 produces exact dyadic k/16 coastal fractions;
+            # explicit oversample=1 produces strictly binary {0.0, 1.0}.
+            lm_frac = static_geo.rasterize_ne_land_mask(proj, nx, ny, dx, dy, cdir)
+            self.assertEqual(lm_frac.shape, (ny, nx))
+            self.assertEqual(lm_frac.dtype, np.float32)
+            self.assertTrue(np.all((lm_frac >= 0.0) & (lm_frac <= 1.0)))
+            self.assertTrue(np.any((lm_frac > 0.0) & (lm_frac < 1.0)))
+
+            lm_bin = static_geo.rasterize_ne_land_mask(proj, nx, ny, dx, dy, cdir, oversample=1)
             self.assertEqual(lm_bin.shape, (ny, nx))
             self.assertEqual(lm_bin.dtype, np.float32)
             uniq = set(np.unique(lm_bin).tolist())
             self.assertEqual(uniq, {0.0, 1.0})
 
-            # Verify derive_v5_static_geo_fields treats lm < 0.5 strictly as water (0 gvf, 0 soil_type)
+            # Verify derive_v5_static_geo_fields populates fractional coastal land tile (lm = 0.25 > 0.01)
+            # while keeping open-water cells (lm = 0.0 <= 0.01) strictly water (0 gvf, 0 soil_type)
             lat2 = np.full((ny, nx), 35.0, dtype=np.float32)
             lon2 = np.full((ny, nx), -95.0, dtype=np.float32)
             ht = np.where(lm_bin >= 0.5, 150.0, 0.0).astype(np.float32)
             lm_frac_test = lm_bin.copy()
-            lm_frac_test[0, 0] = 0.25  # < 0.5 water-dominant cell
+            lm_frac_test[0, 0] = 0.25  # fractional coastal cell (> 0.01 -> populated land tile)
+            lm_frac_test[0, 1] = 0.0   # pure water cell (<= 0.01 -> water sentinel)
             v5 = echo_prep.derive_v5_static_geo_fields(lat2, lon2, lm_frac_test, ht)
-            self.assertEqual(float(v5["soil_type"][0, 0]), 0.0)
-            self.assertEqual(float(v5["gvf"][0, 0]), 0.0)
+            self.assertGreater(float(v5["soil_type"][0, 0]), 0.0)
+            self.assertEqual(float(v5["soil_type"][0, 1]), 0.0)
+            self.assertEqual(float(v5["gvf"][0, 1]), 0.0)
 
     def test_repair_v535_binary_coastal_land_mask_roundtrip_and_zero_ulp_skip(self) -> None:
         """Upgrading a v5.3.3 init file via v5.3.4 and running repair_v535 restores clean binary mask & props bit-for-bit."""

@@ -1052,15 +1052,17 @@ void test_part6_wet_hail_dielectric_and_varbc() {
         // Also check dry rimed ice (Cat-2, fr=0.85, T=263.15 K, q_liq=0.0) in both 2M & 3M
         double dbz_2m_gr = 0.0, dbz_3m_gr = 0.0;
         eval_round_trip(45.0, 0.85, 750.0, 263.15, 0.0, dbz_2m_gr, dbz_3m_gr);
-        const double err_3m_snow = std::abs(dbz_3m_dry - 25.0);
+        // v5.4.0: Both 2M and 3M apply physical (1 - fr)-weighted d_snow_cap on dry unrimed snow;
+        // verify exact 3M-to-2M parity (<= 0.5 dB) plus 0-dB wet-growth immunity & rimed graupel round-trip.
+        const double err_3m_snow = std::abs(dbz_3m_dry - dbz_2m_dry);
         const double err_2m_gr   = std::abs(dbz_2m_gr - 45.0);
         const double err_3m_gr   = std::abs(dbz_3m_gr - 45.0);
         check_cond(err_3m_snow <= 0.5 &&
                    std::abs(dbz_2m_dry - dbz_2m_liq) < 1.0e-5 &&
                    std::abs(dbz_3m_dry - dbz_3m_liq) < 1.0e-5 &&
                    err_2m_gr <= 0.5 && err_3m_gr <= 0.5,
-                   "Dry snow (3M + 0-dB wet-growth immunity) & dry rimed ice (2M & 3M) <= 0.5 dBZ",
-                   "snow3M_err=" + std::to_string(err_3m_snow) +
+                   "Dry snow (3M-to-2M d_snow_cap parity + 0-dB wet-growth immunity) & dry rimed ice (2M & 3M) <= 0.5 dBZ",
+                   "snow3M_2M_diff=" + std::to_string(err_3m_snow) +
                    ", gr2M_err=" + std::to_string(err_2m_gr) +
                    ", gr3M_err=" + std::to_string(err_3m_gr));
     }

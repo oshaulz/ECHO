@@ -341,13 +341,13 @@ def rasterize_ne_land_mask(
     dx: float,
     dy: float,
     cache_dir: Path,
-    oversample: int = 1,
+    oversample: int = 4,
 ) -> np.ndarray:
-    """Rasterize Natural Earth 10m land + lakes polygons directly onto ECHO's LCC grid (<0.3 s on 3200x2560).
+    """Rasterize Natural Earth 10m land + lakes polygons directly onto ECHO's LCC grid (<0.5 s on 3200x2560).
 
-    Default `oversample=1` produces clean binary `land_mask in {0.0, 1.0}` (exact IEEE-754 0.0f on water
-    and 1.0f on land), avoiding winter fractional coastal land-tile chilling on C-MAN piers & buoys.
-    Optional `oversample > 1` (e.g. `oversample=4`) produces exact dyadic fractions `k / oversample^2`.
+    Default `oversample=4` (v5.4.0) produces exact 4x4 dyadic coastal fractions `k / 16` in `[0.0, 1.0]`,
+    fixing coastal `metar_on_water` (6% f015 T2m gap) while keeping open-water buoys exact IEEE-754 `0.0f`
+    and inland cells exact `1.0f`. Pass `oversample=1` for strictly binary `{0.0, 1.0}`.
     """
     if Image is None or ImageDraw is None:
         raise RuntimeError("Pillow (PIL) required for fast high-res land_mask polygon rasterization")
@@ -466,7 +466,7 @@ def compute_topo_radiation_fields(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute Earth-relative (slope_x=dh/dE, slope_y=dh/dN) and 8-dir Dozier-Frew sky_view [0.55..1.0]."""
     h = h_topo.astype(np.float64)
-    water = land_mask < 0.5
+    water = land_mask <= 0.01
     dh_dy_g, dh_dx_g = np.gradient(h, float(dy), float(dx))
 
     # Exact LCC grid -> Earth-relative (East, North) gradient rotation
@@ -1282,7 +1282,9 @@ def classify_na_biome_surface_params(
     Fallback (ZERO lat/lon rectangles!): smooth continuous physical derivation from live GDPS Albedo_Sfc
     + snowpack canopy-masking + ETOPO alpine treeline + Natural Earth 10m urban polygons.
     """
-    water = np.asarray(land_mask, dtype=np.float32) < np.float32(0.5)
+    # v5.4.0: populate land-tile properties on ALL cells with fractional land_mask > 0.01;
+    # open-water pixels (<= 0.01) stay untouched with ocean defaults.
+    water = np.asarray(land_mask, dtype=np.float32) <= np.float32(0.01)
     cdir = Path(cache_dir) if cache_dir is not None else (Path(__file__).resolve().parent / ".static_geo")
     lc = _load_or_build_na_landcover(cdir)
     veg_frac = None
@@ -1297,9 +1299,11 @@ def classify_na_biome_surface_params(
             lz0_w = _sample_reg_2d(la_lc, lo_lc, lc["z0_win_u8"], lat, lon) * np.float32(6.5 / 255.0) - np.float32(6.0)
             z0_veg = np.exp((np.float32(1.0) - g) * lz0_w + g * lz0_s).astype(np.float32)
 
+            # v5.4.0 (#277 P4): Decouple hydraulic soil moisture capacity `soil_avail` from
+            # winter leaf phenology g(lat, doy) — dormant winter grassland/crops still sit over
+            # moist soil! Keep g(lat, doy) strictly for foliage/roughness/albedo/emissivity/veg_frac.
             so_s = _sample_reg_2d(la_lc, lo_lc, lc["soil_sum_u8"], lat, lon) / np.float32(250.0)
-            so_w = _sample_reg_2d(la_lc, lo_lc, lc["soil_win_u8"], lat, lon) / np.float32(250.0)
-            soil_a = ((np.float32(1.0) - g) * so_w + g * so_s).astype(np.float32)
+            soil_a = so_s.astype(np.float32)
 
             em_s = np.float32(0.90) + _sample_reg_2d(la_lc, lo_lc, lc["emiss_sum_u8"], lat, lon) / np.float32(2500.0)
             em_w = np.float32(0.90) + _sample_reg_2d(la_lc, lo_lc, lc["emiss_win_u8"], lat, lon) / np.float32(2500.0)
@@ -1369,19 +1373,6 @@ def classify_na_biome_surface_params(
             + u9 * np.float32(math.log(0.10))
         ).astype(np.float32)
 
-    if urban_mask is not None:
-        is_urb = (urban_mask > 0.5) & (~water)
-        z0_veg = np.where(is_urb, np.maximum(z0_veg, 0.85), z0_veg)
-        soil_a = np.where(is_urb, 0.18, soil_a)
-        emiss  = np.where(is_urb, 0.950, emiss)
-        albedo = np.where(is_urb, 0.16, albedo)
-
-    # P6-SFC1: Keep z0_land = z0_veg (do NOT bake +0.002*sigma_h into z0_land;
-    # Beljaars TOFD + Lott-Miller OGWD + Jimenez-Dudhia ctopo handle orographic form drag
-    # without inflating alpine C_H / z0_snow!).
-    _ = sigma_h
-    z0_oro = np.clip(z0_veg, 0.005, 2.5)
-
     # Wave 3.1 / 3.4 2D static fields: urban_frac [0,1], forest_frac [0,1], lake_depth [m]
     urb_raw: np.ndarray | None = None
     if urban_mask is not None:
@@ -1391,8 +1382,43 @@ def classify_na_biome_surface_params(
     if urb_raw is not None:
         urban_frac = np.where(water, np.float32(0.0), _smooth_121(urb_raw, passes=1)).astype(np.float32)
         urban_frac = np.clip(urban_frac, 0.0, 1.0).astype(np.float32)
+        # v5.4.0 (#277 P6): Cap urban_frac <= 0.55 over airport runway/grassland & non-core
+        # suburban complexes so METAR airports are not treated as 100% impervious desert tiles,
+        # while preserving dense downtown urban cores (>= 0.75 EarthEnv or >= 0.95 NE core).
+        if earthenv_urban is not None:
+            is_airport_or_suburb = earthenv_urban < np.float32(0.75)
+            urban_frac = np.where(
+                is_airport_or_suburb,
+                np.minimum(urban_frac, np.float32(0.55)),
+                urban_frac,
+            ).astype(np.float32)
+        else:
+            is_airport_or_suburb = urban_frac < np.float32(0.95)
+            urban_frac = np.where(
+                is_airport_or_suburb,
+                np.minimum(urban_frac, np.float32(0.55)),
+                urban_frac,
+            ).astype(np.float32)
     else:
         urban_frac = np.zeros_like(lat, dtype=np.float32)
+
+    if urban_mask is not None:
+        is_urb = (urban_mask > 0.5) & (~water)
+        z0_veg = np.where(is_urb, np.maximum(z0_veg, 0.85), z0_veg)
+        # Blend urban impervious soil_avail with vegetated infield rather than forcing 0.18 everywhere
+        soil_a = np.where(
+            is_urb,
+            (np.float32(1.0) - urban_frac) * soil_a + urban_frac * np.float32(0.18),
+            soil_a,
+        ).astype(np.float32)
+        emiss  = np.where(is_urb, 0.950, emiss)
+        albedo = np.where(is_urb, 0.16, albedo)
+
+    # P6-SFC1: Keep z0_land = z0_veg (do NOT bake +0.002*sigma_h into z0_land;
+    # Beljaars TOFD + Lott-Miller OGWD + Jimenez-Dudhia ctopo handle orographic form drag
+    # without inflating alpine C_H / z0_snow!).
+    _ = sigma_h
+    z0_oro = np.clip(z0_veg, 0.005, 2.5)
 
     # Forest canopy fraction [0, 1] from pre-urban natural tree-canopy roughness z0_veg_nat,
     # scaled by (1 - urban_frac) and bounded <= (1 - urban_frac)^2 on urban_frac >= 0.15 (0-ULP on rural land!)

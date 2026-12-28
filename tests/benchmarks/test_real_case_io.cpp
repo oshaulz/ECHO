@@ -4307,8 +4307,9 @@ int main(int argc, char* argv[]) {
                           << ", dT_soil2=" << dt_l2 << " K\n";
                 check(dw_wet > 0.005 && dw_wet <= 0.025 + 1.0e-6 &&
                           std::abs(dw_wet1 / dw_wet - 0.70) < 1.0e-3 &&
-                          dw_crh < 1.0e-6 && dw_ngt == 0.0 && std::abs(dt_l2 - (-0.45)) < 1.0e-3,
-                      "Tier-1 (13D-3): CaLDAS wets on hot+dry, ignores const-RH & night/snow, & updates 3 soil layers");
+                          dw_crh < 1.0e-6 && dw_ngt > 0.0 && dw_ngt <= 0.25 * dw_wet &&
+                          std::abs(dt_l2 - (-0.45)) < 1.0e-3,
+                      "Tier-1 (13D-3): CaLDAS wets on hot+dry, ignores const-RH, applies weak nocturnal dry-RH nudging, & updates 3 soil layers");
 
                 // [13D-4] Lean HRRR Cloud Analysis (wide 25 km spacing so all 4 columns are >150 km apart!)
                 echo::GridConfig clcfg = qcfg;
@@ -7423,9 +7424,9 @@ int main(int argc, char* argv[]) {
                     echo::io::Balanced3DVarConfig cfg_nl_def{};
                     check(cfg_nl_def.var_outer_loops == 2 && cfg_nl_def.varqc_huber &&
                               std::abs(cfg_nl_def.varqc_huber_c - 2.5) < 1.0e-12 &&
-                              std::abs(cfg_nl_def.var_topo_scale_m - 300.0) < 1.0e-12 &&
+                              std::abs(cfg_nl_def.var_topo_scale_m - 450.0) < 1.0e-12 &&
                               cfg_nl_def.var_coast_block,
-                          "W5.4/W5.5 (17C-0): Balanced3DVarConfig defaults match spec (outer=2, huber=true, c=2.5, topo=300m, coast=true)");
+                          "W5.4/W5.5 (17C-0): Balanced3DVarConfig defaults match v5.4.0 spec (outer=2, huber=true, c=2.5, topo=450m, coast=true)");
 
                     echo::io::Balanced3DVarConfig cfg_nl1{};
                     cfg_nl1.syn_horiz_loc_m   = 60000.0;
@@ -7757,10 +7758,10 @@ int main(int argc, char* argv[]) {
                     const double dth_end_def    = static_cast<double>(h_th_def(0, 4, gj4, lhg_cfg.ng + 12));
                     std::remove(lh_s_nc.c_str());
                     std::remove(lh_e_nc.c_str());
-                    // P2-DA5 linear-Z blend: with end_time_s=3600 (frac_t<=0.25), end-cell linear Z is 4x weaker
-                    // than default end_time_s<=0 (frac_t up to 1.0), eliminating 4x premature storm-arrival warp.
-                    check(init_ok && dth_start_3600 > 0.05 && dth_end_3600 < dth_end_def && dth_end_def > 0.05,
-                          "v5.3.3 P0-D (18B): LH-IAU end_time_s=3600 eliminates 4x storm warp while preserving default end_time_s<=0");
+                    // v5.4.0 P2-DA5 dBZ-space blend: with end_time_s=3600 (frac_t<=0.25), end-cell blended dBZ
+                    // stays below heating threshold (<15 dBZ) while start cell heats cleanly (zero double-footprint).
+                    check(init_ok && dth_start_3600 > 0.05 && dth_end_3600 < 1.0e-6 && dth_end_def > 0.05,
+                          "v5.4.0 P2-DA5 (18B): dBZ-space LH-IAU blend eliminates moving-storm double-footprint at end_time_s=3600");
                 }
 
                 // [18C] P0-B & P0-C: GPS-RO sponge cap, VarBC pre-QC subtraction, WV c_tskin=0 & updated defaults

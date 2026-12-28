@@ -314,9 +314,20 @@ ECHO_INLINE double compute_p3_ice_ze_3mom_mm6_m3(Real rho, Real qi, Real qir, Re
     const double rho_r = static_cast<double>(ip3.base.rho_r);
     const double rho_eff = static_cast<double>(ip3.base.rho_eff);
     const double n_d6 = p3_ice_n_d6(qi, ni, ip3.base.rho_eff);
-    const double zi_use = (zi > Real(0.0))
-                              ? Kokkos::max((4896.0 / 2730.0) * n_d6, Kokkos::min(20.0 * n_d6, static_cast<double>(zi)))
-                              : (static_cast<double>(ip3.G_mu) * n_d6);
+    double zi_use = (zi > Real(0.0))
+                        ? Kokkos::max((4896.0 / 2730.0) * n_d6, Kokkos::min(20.0 * n_d6, static_cast<double>(zi)))
+                        : (static_cast<double>(ip3.G_mu) * n_d6);
+    // v5.4.0: Apply (1 - fr)-weighted melted-equivalent d_snow_cap conserving qi (matching 2M
+    // diagnostics.hpp:171-172 for unrimed snow while leaving convective graupel/hail fr -> 1 untouched).
+    const double iwc_g = Kokkos::max(1.0e-6, static_cast<double>(rho) * static_cast<double>(qi) * 1000.0);
+    const double d_snow_cap = Kokkos::max(0.10e-3, Kokkos::min(0.95e-3, 0.72e-3 * Kokkos::pow(iwc_g, 0.22)));
+    const double d_eq_cap = d_snow_cap + 10.0e-3 * (fr * fr) * Kokkos::max(0.0, (rho_eff - 200.0) / 700.0);
+    const double ni_eff_cap = Kokkos::max(1.0, static_cast<double>(ni));
+    const double d_eq_w = Kokkos::cbrt(6.0 * (static_cast<double>(qi) / ni_eff_cap) / (phys::pi_num * phys::rho_w));
+    if (d_eq_w > d_eq_cap && d_eq_w > 1.0e-9) {
+        const double r_cap = d_eq_cap / d_eq_w;
+        zi_use *= (r_cap * r_cap * r_cap);
+    }
     const double dT_anvil = Kokkos::max(-40.0, Kokkos::min(0.0, static_cast<double>(T_k) - 263.15));
     const double t_fac = (1.0 - fr) * Kokkos::exp(0.15 * dT_anvil) + fr;
     const double rho_ratio = rho_eff / phys::rho_w;
@@ -800,9 +811,10 @@ ECHO_INLINE void p3_ice_subzero_step_impl(Real& T, Real& th_tot, Real pi_tot, Re
                              ip.d_mean * ip.d_mean * Real(0.2) * ip.vt_mass;
                 ni_k = Kokkos::max(ni_floor, ni_k / (Real(1.0) + agg_c * ni_k * dt_r));
                 if constexpr (Enable3Mom) {
-                    // Self-collection merges volumes -> Zi grows slightly faster than 1/ni (broadens toward mu -> 0)
+                    // v5.4.0: Conserve Gamma shape parameter mu_i under snow aggregation (exponent 1.15 -> 1.00)
+                    // so self-collection does not spuriously broaden PSD toward mu -> 0 (+5.2 dB Ze blowup).
                     if (ni_k > Real(0.0) && ni_pre_agg > ni_k) {
-                        zi_k *= fast_pow_pos(ni_pre_agg / ni_k, Real(1.15));
+                        zi_k *= (ni_pre_agg / ni_k);
                     }
                 } else {
                     (void)ni_pre_agg;

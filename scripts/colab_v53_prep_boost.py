@@ -24,6 +24,9 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import numpy as np
+
+_repo_root = Path(__file__).resolve().parent.parent
 
 
 def parse_cycle(s: str) -> datetime:
@@ -1627,6 +1630,34 @@ def lbc_needs_extension(
     return (not sufficient), n_times, max_h, req_min_times
 
 
+def is_v540_grid_z10_compatible(
+    nc_path: Path,
+    *,
+    dataset_cls=None,
+) -> bool:
+    """Return True iff `nc_path` carries `v540_grid_z10 == 1` (z_1 = 10 m vertical grid)."""
+    if dataset_cls is not None:
+        try:
+            with dataset_cls(str(nc_path), "r") as ds:
+                return int(getattr(ds, "v540_grid_z10", 0)) == 1
+        except Exception:
+            return False
+    if not nc_path.exists() or nc_path.stat().st_size < 1024:
+        return False
+    try:
+        import h5py
+        with h5py.File(str(nc_path), "r", locking=False) as f:
+            raw = f.attrs.get("v540_grid_z10", 0)
+            return int(raw.flat[0] if hasattr(raw, "flat") else raw) == 1
+    except Exception:
+        try:
+            import netCDF4 as nc4
+            with nc4.Dataset(str(nc_path), "r") as ds:
+                return int(getattr(ds, "v540_grid_z10", 0)) == 1
+        except Exception:
+            return False
+
+
 def ensure_v53_init_upgraded(
     repo_root: Path,
     init_nc: Path,
@@ -1654,6 +1685,8 @@ def ensure_v53_init_upgraded(
         has_v538_init = int(_v538_raw.flat[0] if hasattr(_v538_raw, "flat") else _v538_raw) == 1
         _v539_raw = f.attrs.get("v539_init_repaired", 0)
         has_v539_init = int(_v539_raw.flat[0] if hasattr(_v539_raw, "flat") else _v539_raw) == 1
+        _v540_raw = f.attrs.get("v540_init_repaired", 0)
+        has_v540_init = int(_v540_raw.flat[0] if hasattr(_v540_raw, "flat") else _v540_raw) == 1
 
     # 1) Stamp v5 static geo (gvf, forest_frac, urban_frac, lake_depth, soil_type) if missing
     needed_v5 = {"gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type"}
@@ -1665,8 +1698,8 @@ def ensure_v53_init_upgraded(
             check=False,
         )
 
-    # 1b) Idempotently repair any v5.3.4 fractional coastal land_mask back to clean binary {0.0, 1.0} (<0.5 s, ZERO GDPS re-download!)
-    if has_v534_coast or not has_v535_binary:
+    # 1b) Legacy v5.3.5 binary coastal land_mask repair — SKIP on v5.4.0 inits which intentionally restore oversample=4!
+    if (not has_v540_init) and (has_v534_coast or not has_v535_binary):
         try:
             t_c0 = time.time()
             coast_info = repair_v535_binary_coastal_land_mask(
@@ -1870,48 +1903,66 @@ def run_base_prep(
         drivers_to_try.append("gfs")
 
     if init_nc.exists() and init_nc.stat().st_size > 1_000_000:
-        ensure_v53_init_upgraded(repo_root, init_nc, domain, cycle_utc, cache_dir, enable_surface_analysis)
-        needs_ext, cur_n, cur_h, req_n = lbc_needs_extension(lbc_nc, driver, total_hours)
-        if not needs_ext and lbc_nc.exists() and lbc_nc.stat().st_size > 1_000_000:
+        if not is_v540_grid_z10_compatible(init_nc):
             print(
-                f"[v53-prep] Reusing existing {init_nc.name} & {lbc_nc.name} in {case_dir} "
-                f"(LBC covers {cur_h:.1f}h / {cur_n} slices >= {total_hours}h)",
+                f"[v540-prep] Incompatible legacy z_1=21.3m {init_nc.name} detected (missing v540_grid_z10=1) "
+                f"-> rebuilding fresh z_1=10m echo_init.nc & echo_lbc.nc!",
                 flush=True,
             )
-            return driver
+            init_nc.unlink(missing_ok=True)
+            if lbc_nc.exists() and not is_v540_grid_z10_compatible(lbc_nc):
+                lbc_nc.unlink(missing_ok=True)
+        else:
+            ensure_v53_init_upgraded(repo_root, init_nc, domain, cycle_utc, cache_dir, enable_surface_analysis)
+            lbc_z10_ok = lbc_nc.exists() and lbc_nc.stat().st_size > 1_000_000 and is_v540_grid_z10_compatible(lbc_nc)
+            needs_ext, cur_n, cur_h, req_n = lbc_needs_extension(lbc_nc, driver, total_hours)
+            if lbc_z10_ok and not needs_ext:
+                print(
+                    f"[v540-prep] Reusing v540_grid_z10=1 {init_nc.name} & {lbc_nc.name} in {case_dir} "
+                    f"(LBC covers {cur_h:.1f}h / {cur_n} slices >= {total_hours}h)",
+                    flush=True,
+                )
+                return driver
 
-        print(
-            f"[v53-prep] Reusing existing {init_nc.name} (ZERO init re-download!); "
-            f"{lbc_nc.name} covers {cur_h:.1f}h ({cur_n} slices) < required {total_hours}h ({req_n} slices) "
-            f"-> extending {lbc_nc.name} to cover full {total_hours}h window...",
-            flush=True,
-        )
-        for drv in drivers_to_try:
-            cmd = [
-                sys.executable,
-                str(repo_root / "prep" / "echo_prep.py"),
-                "--domain", domain,
-                "--driver", drv,
-                "--cycle", cycle_iso,
-                "--hours", str(total_hours),
-                "--lbc-only",
-                "--out-dir", str(case_dir),
-            ]
-            if domain == "hrrr_hrdps_2km":
-                cmd.append("--compact-lbc")
-            print(f"[v53-prep] Extending LBC only ({drv}): {' '.join(cmd)}", flush=True)
-            rc = subprocess.run(cmd, cwd=str(repo_root)).returncode
-            if rc == 0 and lbc_nc.exists():
-                ext_still, new_n, new_h, _ = lbc_needs_extension(lbc_nc, drv, total_hours)
-                if not ext_still:
-                    print(
-                        f"[v53-prep] Extended {lbc_nc.name} cleanly via {drv.upper()} "
-                        f"({new_n} slices, 0..{new_h:.1f}h) while reusing {init_nc.name}!",
-                        flush=True,
-                    )
-                    return drv
-            print(f"[v53-prep] LBC-only extension with driver={drv} returned rc={rc}; trying fallback if available...", flush=True)
-        raise RuntimeError(f"LBC extension failed for all drivers: {drivers_to_try}")
+            if not lbc_z10_ok and lbc_nc.exists():
+                print(
+                    f"[v540-prep] Incompatible legacy z_1=21.3m {lbc_nc.name} detected (missing v540_grid_z10=1) "
+                    f"-> regenerating z_1=10m {lbc_nc.name} while reusing {init_nc.name}...",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[v540-prep] Reusing existing {init_nc.name} (ZERO init re-download!); "
+                    f"{lbc_nc.name} covers {cur_h:.1f}h ({cur_n} slices) < required {total_hours}h ({req_n} slices) "
+                    f"-> extending {lbc_nc.name} to cover full {total_hours}h window...",
+                    flush=True,
+                )
+            for drv in drivers_to_try:
+                cmd = [
+                    sys.executable,
+                    str(repo_root / "prep" / "echo_prep.py"),
+                    "--domain", domain,
+                    "--driver", drv,
+                    "--cycle", cycle_iso,
+                    "--hours", str(total_hours),
+                    "--lbc-only",
+                    "--out-dir", str(case_dir),
+                ]
+                if domain == "hrrr_hrdps_2km":
+                    cmd.append("--compact-lbc")
+                print(f"[v540-prep] Extending LBC only ({drv}): {' '.join(cmd)}", flush=True)
+                rc = subprocess.run(cmd, cwd=str(repo_root)).returncode
+                if rc == 0 and lbc_nc.exists() and is_v540_grid_z10_compatible(lbc_nc):
+                    ext_still, new_n, new_h, _ = lbc_needs_extension(lbc_nc, drv, total_hours)
+                    if not ext_still:
+                        print(
+                            f"[v540-prep] Extended {lbc_nc.name} cleanly via {drv.upper()} "
+                            f"({new_n} slices, 0..{new_h:.1f}h, v540_grid_z10=1) while reusing {init_nc.name}!",
+                            flush=True,
+                        )
+                        return drv
+                print(f"[v540-prep] LBC-only extension with driver={drv} returned rc={rc}; trying fallback if available...", flush=True)
+            raise RuntimeError(f"LBC extension failed for all drivers: {drivers_to_try}")
 
     for drv in drivers_to_try:
         cmd = [
@@ -2051,9 +2102,9 @@ def build_leg_obs(
     except Exception as exc:
         print(f"  [{name}] MADIS skipped ({exc})", flush=True)
 
-    # 2b) NOAA GPS-IPW (ground-based GNSS precipitable water)
+    # 2b) NOAA MADIS GPS-IPW (ground-based GNSS precipitable water)
     try:
-        ipw = fetch_gps_ipw_obs(bbox, cycle_utc=t_end, window_min=30)
+        ipw = fetch_gps_ipw_obs(bbox, cycle_utc=t_end, window_min=30, cache_dir=cache_madis)
         if ipw:
             dt_shift = (t_end - center).total_seconds()
             for r in ipw:
@@ -2117,7 +2168,7 @@ def build_leg_obs(
             mw = fetch_microwave_obs(
                 bbox,
                 cycle_utc=center,
-                window_min=max(45, half_win_min),
+                window_min=max(90 if is_init_leg else 45, half_win_min),
                 cache_dir=cache_dir / "atms",
                 max_files=32,
             )

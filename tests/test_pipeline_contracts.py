@@ -298,6 +298,32 @@ class TestPipelineContracts(unittest.TestCase):
         ):
             self.assertIn(tok, raw, f"Missing expected v5.3.9 contract token {tok!r} in {nb_path}")
 
+    def test_colab_v540_notebook_zero_h100_valid_json_and_fresh_caches(self) -> None:
+        nb_path = SCRIPTS_DIR / "echo_v540_colab.ipynb"
+        self.assertTrue(nb_path.exists(), f"Missing {nb_path}")
+        raw = nb_path.read_text(encoding="utf-8")
+        nb = json.loads(raw)
+        self.assertIn("cells", nb)
+        self.assertGreaterEqual(len(nb["cells"]), 8)
+        h100_hits = re.findall(r"H100", raw, flags=re.IGNORECASE)
+        self.assertEqual(len(h100_hits), 0, f"Found forbidden 'H100' mentions in {nb_path}: {len(h100_hits)}")
+        for tok in (
+            "runs_v540",
+            "echo_v540_forecast.nc",
+            "v540_vs_hrrr_scorecard.json",
+            "v5.4.0",
+            "v540_lbc_cache",
+            "v540_init_cache",
+            "boost_obs_cache_v540",
+            "v540_grid_z10",
+            "v540_init_repaired",
+            "BOOST_HOURS",
+        ):
+            self.assertIn(tok, raw, f"Missing expected v5.4.0 contract token {tok!r} in {nb_path}")
+        # Must NEVER reuse legacy z_1=21.3m v538/v539 caches
+        for forbidden in ("v538_lbc_cache", "boost_obs_cache_v538", "v539_case_cache"):
+            self.assertNotIn(forbidden, raw, f"Forbidden legacy cache {forbidden!r} in {nb_path}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -53,7 +53,7 @@ struct CGridSurfaceColumn {
     View2D<int>  v_soil_type;
     View4D<Real> v_t_soil, v_q_soil;
     View3D<Real> v_snow_swe, v_t_snow0, v_t_snow1, v_rho_snow, v_snow_liq, v_snow_age_days;
-    View3D<Real> v_t_veg, v_lake_t_ml, v_lake_h_ml, v_lake_t_bot, v_lake_h_ice, v_t_ice, v_t_skin;
+    View3D<Real> v_t_veg, v_lake_t_ml, v_lake_h_ml, v_lake_t_bot, v_lake_h_ice, v_t_ice, v_t_skin, v_w_dew;
     View3D<Real> v_hfx, v_lhfx, v_ustar, v_taux, v_tauy, v_sw_down, v_sw_net, v_lw_down, v_lw_net, v_t2m, v_q2m, v_u10m, v_v10m;
 
     ECHO_INLINE Real dz0() const  { return v_dz_s(0, j, i); }
@@ -97,6 +97,7 @@ struct CGridSurfaceColumn {
     ECHO_INLINE Real& lake_h_ice()     { return v_lake_h_ice(e, j, i); }
     ECHO_INLINE Real& t_ice()          { return v_t_ice(e, j, i); }
     ECHO_INLINE Real& t_skin()         { return v_t_skin(e, j, i); }
+    ECHO_INLINE Real& w_dew()          { return v_w_dew(e, j, i); }
     ECHO_INLINE Real& hfx()            { return v_hfx(e, j, i); }
     ECHO_INLINE Real& lhfx()           { return v_lhfx(e, j, i); }
     ECHO_INLINE Real& ustar()          { return v_ustar(e, j, i); }
@@ -124,7 +125,7 @@ struct CGridSurfaceRefreshColumn {
     View2D<Real> v_land_mask, v_z0_land, v_soil_avail, v_gvf, v_forest_frac, v_urban_frac, v_lake_depth, v_sst, v_ice_frac;
     View2D<int>  v_soil_type;
     View3D<Real> v_snow_swe, v_t_snow0, v_rho_snow, v_t_veg, v_lake_t_ml, v_lake_h_ice;
-    View3D<Real> v_t_ice, v_t_skin, v_sw_down, v_ustar, v_u10m, v_v10m, v_t2m, v_q2m;
+    View3D<Real> v_t_ice, v_t_skin, v_w_dew, v_sw_down, v_ustar, v_u10m, v_v10m, v_t2m, v_q2m;
 
     ECHO_INLINE Real dz0() const         { return v_dz_s(0, j, i); }
     ECHO_INLINE Real u1() const          { return Real(0.5) * (v_u(e, 0, j, i) + v_u(e, 0, j, i + 1)); }
@@ -152,6 +153,7 @@ struct CGridSurfaceRefreshColumn {
     ECHO_INLINE Real lake_h_ice() const  { return v_lake_h_ice(e, j, i); }
     ECHO_INLINE Real t_ice() const       { return v_t_ice(e, j, i); }
     ECHO_INLINE Real t_skin() const      { return v_t_skin(e, j, i); }
+    ECHO_INLINE Real w_dew() const       { return v_w_dew(e, j, i); }
     ECHO_INLINE Real sw_down() const     { return v_sw_down(e, j, i); }
     ECHO_INLINE Real t_soil(int l) const { return v_t_soil(e, l, j, i); }
     ECHO_INLINE Real ustar() const       { return v_ustar(e, j, i); }
@@ -223,6 +225,7 @@ void step_surface(const Grid& grid, const ReferenceState& ref,
     auto lake_h_ice    = state.sfc.lake_h_ice;
     auto t_ice         = state.sfc.t_ice;
     auto t_skin        = state.sfc.t_skin;
+    auto w_dew         = state.sfc.w_dew;
 
     auto hfx     = state.sfc.hfx;
     auto lhfx    = state.sfc.lhfx;
@@ -252,7 +255,7 @@ void step_surface(const Grid& grid, const ReferenceState& ref,
                 land_mask, z0_land, albedo_land, emiss_land, soil_avail, gvf,
                 forest_frac, urban_frac, lake_depth, sst, ice_frac, soil_type,
                 t_soil, q_soil, snow_swe, t_snow0, t_snow1, rho_snow, snow_liq, snow_age_days,
-                t_veg, lake_t_ml, lake_h_ml, lake_t_bot, lake_h_ice, t_ice, t_skin,
+                t_veg, lake_t_ml, lake_h_ml, lake_t_bot, lake_h_ice, t_ice, t_skin, w_dew,
                 hfx, lhfx, ustar, taux, tauy, sw_down, sw_net, lw_down, lw_net, t2m, q2m, u10m, v10m
             };
             const Real d_ice  = step_precip_ice(e, j, i);
@@ -287,7 +290,7 @@ void refresh_surface_diagnostics(const Grid& grid, const ReferenceState& ref,
     auto soil_type = state.sfc.soil_type;
     auto snow_swe = state.sfc.snow_swe, t_snow0 = state.sfc.t_snow0, rho_snow = state.sfc.rho_snow;
     auto t_veg = state.sfc.t_veg, lake_t_ml = state.sfc.lake_t_ml, lake_h_ice = state.sfc.lake_h_ice;
-    auto t_ice = state.sfc.t_ice, t_skin = state.sfc.t_skin;
+    auto t_ice = state.sfc.t_ice, t_skin = state.sfc.t_skin, w_dew = state.sfc.w_dew;
     auto sw_down = state.sfc.sw_down;
     auto ustar = state.sfc.ustar, u10m = state.sfc.u10m, v10m = state.sfc.v10m;
     auto t2m = state.sfc.t2m, q2m = state.sfc.q2m;
@@ -303,7 +306,7 @@ void refresh_surface_diagnostics(const Grid& grid, const ReferenceState& ref,
                 sigma_h, h_topo1, dx_s,
                 land_mask, z0_land, soil_avail, gvf, forest_frac, urban_frac, lake_depth, sst, ice_frac, soil_type,
                 snow_swe, t_snow0, rho_snow, t_veg, lake_t_ml, lake_h_ice,
-                t_ice, t_skin, sw_down, ustar, u10m, v10m, t2m, q2m
+                t_ice, t_skin, w_dew, sw_down, ustar, u10m, v10m, t2m, q2m
             };
             refresh_u10m_v10m_column(col);
         });

@@ -576,10 +576,26 @@ def main() -> int:
 
     run_dir = Path(args.run_dir).resolve()
     ver_lbl = _infer_version_label(run_dir, args.version_label)
-    log_path = _find_first(run_dir, ["echo_v537_run.log", "echo_v536_run.log", "echo_v535_run.log", "echo_v534_run.log", "echo_v533_run.log", "echo_v532_run.log", "echo_v53*_run.log", "*run*.log"])
+    log_path = _find_first(run_dir, ["echo_v540_run.log", "echo_v5*_run.log", "echo_v537_run.log", "echo_v536_run.log", "echo_v535_run.log", "echo_v534_run.log", "echo_v533_run.log", "echo_v532_run.log", "echo_v53*_run.log", "*run*.log"])
     varbc_path = run_dir / "varbc_final.json"
-    nc_path = _find_first(run_dir, ["echo_v537_forecast.nc", "echo_v536_forecast.nc", "echo_v535_forecast.nc", "echo_v534_forecast.nc", "echo_v533_forecast.nc", "echo_v532_forecast.nc", "echo_v53*_forecast.nc"])
-    obs_csv = _find_first(run_dir / "obs", ["obs_hr_0300z.csv", "obs_hr_*.csv"]) if (run_dir / "obs").is_dir() else None
+    nc_path = _find_first(run_dir, ["echo_v540_forecast.nc", "echo_v5*_forecast.nc", "echo_v537_forecast.nc", "echo_v536_forecast.nc", "echo_v535_forecast.nc", "echo_v534_forecast.nc", "echo_v533_forecast.nc", "echo_v532_forecast.nc", "echo_v53*_forecast.nc", "*_forecast.nc"])
+    obs_csv = None
+    manifest_p = run_dir / "boost_manifest.json"
+    if manifest_p.exists():
+        try:
+            _mf = json.loads(manifest_p.read_text(encoding="utf-8"))
+            _mf_legs = _mf.get("legs") or []
+            if _mf_legs:
+                _last_obs = Path(str(_mf_legs[-1].get("obs_csv", "")))
+                if _last_obs.is_file():
+                    obs_csv = _last_obs
+                elif (run_dir / "obs" / _last_obs.name).is_file():
+                    obs_csv = run_dir / "obs" / _last_obs.name
+        except Exception:
+            obs_csv = None
+    if obs_csv is None and (run_dir / "obs").is_dir():
+        _obs_all = sorted((run_dir / "obs").glob("obs_hr_*.csv"))
+        obs_csv = _obs_all[-1] if _obs_all else None
 
     legs = parse_run_log(log_path) if log_path else []
     varbc = json.loads(varbc_path.read_text()) if varbc_path.exists() else None

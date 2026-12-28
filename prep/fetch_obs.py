@@ -46,7 +46,7 @@ GOES_S3_BUCKETS_WEST = ("noaa-goes18", "noaa-goes19", "noaa-goes16")
 GOES_S3_EAST_GROUP   = ("noaa-goes19", "noaa-goes16")
 GOES_S3_WEST_GROUP   = ("noaa-goes18", "noaa-goes17")
 _GOES_KEY_TS_RE = re.compile(r"_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})")
-GPS_IPW_API_URL   = "https://gpsmet.noaa.gov/cgi-bin/gnuplots/rti.cgi"
+GPS_IPW_API_URL   = "https://madis-data.ncep.noaa.gov/madisPublic1/data/LDAD/gpsmet/netCDF"
 OK_MESONET_URL    = "https://data.mesonet.org/data/public/mesonet/current/current.csv.txt"
 NY_MESONET_URL    = "https://api.nysmesonet.org/data/realtime/latest.json"
 WTX_MESONET_URL   = "https://www.mesonet.ttu.edu/data/current/current.json"
@@ -896,6 +896,26 @@ def fetch_us_metar_obs(
     return cleaned
 
 
+def reduce_marine_wind_to_10m(
+    wspd_ms: float | None,
+    z_anem_m: float | None,
+    *,
+    z0_marine: float = 0.0005,
+) -> float | None:
+    """Neutral marine MOST logarithmic wind reduction from anemometer height z_anem_m to 10 m."""
+    if wspd_ms is None or z_anem_m is None:
+        return wspd_ms
+    if not (math.isfinite(wspd_ms) and wspd_ms >= 0.0):
+        return wspd_ms
+    if not (math.isfinite(z_anem_m) and z_anem_m > 1.0):
+        return wspd_ms
+    z_clamped = max(2.0, min(100.0, float(z_anem_m)))
+    if abs(z_clamped - 10.0) <= 0.5:
+        return wspd_ms
+    z0 = max(1.0e-5, float(z0_marine))
+    return float(wspd_ms) * (math.log(10.0 / z0) / math.log(z_clamped / z0))
+
+
 def _ndbc_obs_rows(
     sid: str,
     lat: float,
@@ -943,12 +963,9 @@ def _ndbc_obs_rows(
                 "type": "Q2m", "value": qv, "error_std": 0.0007, "land_mask": 0.0, "time_s": time_s,
             })
     if wspd is not None and 0.0 <= wspd <= 60.0:
-        # MOST log-law height reduction to 10 m for elevated C-MAN towers (z0_marine = 5e-4 m)
+        # MOST log-law height reduction to 10 m for elevated C-MAN towers / non-10m buoys (z0_marine = 5e-4 m)
         z_anem = float(anem_height_m) if anem_height_m is not None else (25.0 if is_cman else 10.0)
-        if z_anem > 10.5:
-            wspd_10 = wspd * (math.log(10.0 / 0.0005) / math.log(z_anem / 0.0005))
-        else:
-            wspd_10 = wspd
+        wspd_10 = reduce_marine_wind_to_10m(wspd, z_anem) if (anem_height_m is not None or z_anem > 10.5) else wspd
         wind_err = 2.2 if (is_cman or z_anem > 15.0) else 1.2
         if wspd_10 < 0.05:
             u10, v10 = 0.0, 0.0
@@ -2826,35 +2843,232 @@ def parse_gps_ipw_records(
     return out
 
 
+def parse_madis_gpsmet_dataset(
+    ds: Any,
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime,
+    *,
+    window_min: int = 45,
+) -> list[dict[str, Any]]:
+    """Parse an opened NOAA MADIS `LDAD/gpsmet` NetCDF dataset into ECHO `PWAT` (ObsType::IPW) rows."""
+    vs = ds.variables if hasattr(ds, "variables") else ds
+    lat_var = next((k for k in ("latitude", "stationLat", "staLat") if k in vs), None)
+    lon_var = next((k for k in ("longitude", "stationLon", "staLon") if k in vs), None)
+    pwv_var = next((k for k in ("precipWater", "PWV", "pwv", "ipw", "IPW", "totalPrecipWater") if k in vs), None)
+    if lat_var is None or lon_var is None or pwv_var is None:
+        return []
+
+    raw_lat = vs[lat_var][:]
+    lats = np.asarray(raw_lat.filled(np.nan) if np.ma.isMaskedArray(raw_lat) else raw_lat, dtype=np.float64).ravel()
+    raw_lon = vs[lon_var][:]
+    lons = np.asarray(raw_lon.filled(np.nan) if np.ma.isMaskedArray(raw_lon) else raw_lon, dtype=np.float64).ravel()
+    n = min(len(lats), len(lons))
+    if n == 0:
+        return []
+    lats = lats[:n]
+    lons = ((lons[:n] + 180.0) % 360.0) - 180.0
+
+    pwv_raw = vs[pwv_var][:]
+    pwv = np.asarray(pwv_raw.filled(np.nan) if np.ma.isMaskedArray(pwv_raw) else pwv_raw, dtype=np.float64).ravel()[:n]
+    for _fv_attr in ("_FillValue", "missing_value"):
+        fv = getattr(vs[pwv_var], _fv_attr, None)
+        if fv is not None:
+            try:
+                fvf = float(np.asarray(fv).ravel()[0])
+                if math.isfinite(fvf):
+                    pwv = np.where(np.isclose(pwv, fvf, rtol=0.0, atol=1.0e-6), np.nan, pwv)
+            except Exception:
+                pass
+    pwv = np.where((np.abs(pwv) > 1.0e15) | (pwv >= 1000.0), np.nan, pwv)
+
+    raw_units = getattr(vs[pwv_var], "units", "")
+    if isinstance(raw_units, (bytes, bytearray, np.bytes_)):
+        units_str = bytes(raw_units).decode("ascii", errors="ignore").strip().lower()
+    else:
+        units_str = str(raw_units or "").strip().lower()
+    if "cm" in units_str or "centimeter" in units_str:
+        unit_scale = 10.0
+    elif units_str in ("m", "meter", "meters", "metre", "metres"):
+        unit_scale = 1000.0
+    elif "mm" in units_str or "millimeter" in units_str or "kg" in units_str:
+        unit_scale = 1.0
+    else:
+        fin = pwv[np.isfinite(pwv) & (pwv > 0.0) & (pwv < 1000.0)]
+        med = float(np.median(fin)) if fin.size > 0 else 20.0
+        if med < 0.12:
+            unit_scale = 1000.0
+        elif med < 7.0:
+            unit_scale = 10.0
+        else:
+            unit_scale = 1.0
+    pwv_mm = pwv * unit_scale
+
+    elev = _madis_float_array(vs, "elevation", n)
+    if elev is None:
+        elev = _madis_float_array(vs, "stationElev", n)
+    t_var = next((k for k in ("observationTime", "timeObs", "obsTime") if k in vs), None)
+    t_obs = _madis_float_array(vs, t_var, n) if t_var is not None else None
+    dd_var = next((k for k in (f"{pwv_var}DD", "precipWaterDD", "PWVDD") if k in vs), None)
+
+    lat_min, lon_min, lat_max, lon_max = bbox
+    target_epoch = cycle_utc.astimezone(timezone.utc).timestamp()
+    max_age_s = float(window_min) * 60.0
+    if t_obs is not None:
+        dt_arr = t_obs - target_epoch
+    else:
+        dt_arr = np.zeros(n, dtype=np.float64)
+
+    mask = (
+        np.isfinite(lats) & np.isfinite(lons) & np.isfinite(pwv_mm) & np.isfinite(dt_arr)
+        & (lats >= lat_min) & (lats <= lat_max)
+        & (lons >= lon_min) & (lons <= lon_max)
+        & (pwv_mm >= 0.5) & (pwv_mm <= 90.0)
+        & (np.abs(dt_arr) <= max_age_s)
+    )
+    idxs = np.nonzero(mask)[0]
+    if idxs.size == 0:
+        return []
+
+    id_var = next((k for k in ("stationId", "stationName", "staName") if k in vs), None)
+    sids = _madis_decode_str_array(vs[id_var][idxs]) if id_var is not None else [f"GPS_{int(i):04d}" for i in idxs]
+    dds = _madis_decode_dd(vs[dd_var][idxs]) if dd_var is not None else ["V"] * len(idxs)
+
+    best_by_sid: dict[str, tuple[float, dict[str, Any]]] = {}
+    for pos, i in enumerate(idxs):
+        if dds[pos] and dds[pos] not in _MADIS_GOOD_DD:
+            continue
+        sid_raw = (sids[pos] or f"{int(i):04d}").strip()
+        sid = sid_raw if sid_raw.upper().startswith("GPS_") else f"GPS_{sid_raw}"
+        dts = float(dt_arr[i])
+        score = (1000.0 if dds[pos] == "V" else 0.0) - abs(dts)
+        prev = best_by_sid.get(sid)
+        if prev is not None and score <= prev[0]:
+            continue
+        ev = float(elev[i]) if (elev is not None and math.isfinite(float(elev[i])) and -200.0 <= float(elev[i]) <= 6000.0) else 0.0
+        best_by_sid[sid] = (
+            score,
+            {
+                "station_id": sid,
+                "lat": float(lats[i]),
+                "lon": float(lons[i]),
+                "z_m": ev,
+                "type": "PWAT",
+                "value": float(pwv_mm[i]),
+                "error_std": 1.5,
+                "land_mask": 1.0,
+                "time_s": dts,
+                "quality": 100.0 if dds[pos] == "V" else 90.0,
+                "aux_param": 0.0,
+            },
+        )
+    return [item for _, item in best_by_sid.values()]
+
+
 def fetch_gps_ipw_obs(
     bbox: tuple[float, float, float, float],
     cycle_utc: datetime | None = None,
     *,
     window_min: int = 45,
     timeout: int = 15,
+    cache_dir: str | Path | None = None,
+    dataset_opener: Any = None,
 ) -> list[dict[str, Any]]:
-    """Fetch GPS-IPW integrated precipitable water obs inside bbox (non-fatal offline)."""
+    """Fetch GPS-IPW integrated precipitable water obs via NOAA MADIS `LDAD/gpsmet` NetCDF (non-fatal offline)."""
+    import gzip
+    import tempfile
+
     target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else datetime.now(timezone.utc)
-    lat_min, lon_min, lat_max, lon_max = bbox
-    try:
-        r = _http_get(
-            GPS_IPW_API_URL,
-            params={
-                "format": "json",
-                "bbox": f"{lat_min:.2f},{lon_min:.2f},{lat_max:.2f},{lon_max:.2f}",
-                "valid": target_utc.strftime("%Y-%m-%dT%H:%MZ"),
-            },
-            timeout=timeout,
-        )
-        if r.status_code != 200 or not r.text.strip():
-            return []
-        payload = r.json()
-        recs = payload.get("data") if isinstance(payload, dict) else payload
-        if not isinstance(recs, list):
-            return []
-        return parse_gps_ipw_records(recs, bbox, cycle_utc=target_utc, max_age_s=float(window_min) * 60.0)
-    except Exception:
-        return []
+    age_h = abs((datetime.now(timezone.utc) - target_utc).total_seconds()) / 3600.0
+    prefer_archive = age_h > 20.0
+
+    hour_anchors: list[datetime] = []
+    for dt_m in (-window_min, 0, window_min):
+        h = (target_utc + timedelta(minutes=dt_m)).replace(minute=0, second=0, microsecond=0)
+        if h not in hour_anchors:
+            hour_anchors.append(h)
+
+    def _open_nc(raw_bytes: bytes):
+        if dataset_opener is not None:
+            return dataset_opener(raw_bytes)
+        try:
+            from scipy.io import netcdf_file
+            return netcdf_file(io.BytesIO(raw_bytes), "r", mmap=False)
+        except Exception:
+            if _NC4Dataset is not None:
+                tf = tempfile.NamedTemporaryFile(suffix=".nc", delete=False)
+                tf.write(raw_bytes)
+                tf.close()
+                try:
+                    return _NC4Dataset(tf.name, "r")
+                finally:
+                    Path(tf.name).unlink(missing_ok=True)
+            raise
+
+    all_rows: list[dict[str, Any]] = []
+    for h_utc in hour_anchors:
+        raw_nc: bytes | None = None
+        cpath: Path | None = None
+        if cache_dir is not None:
+            cdir = Path(cache_dir)
+            cdir.mkdir(parents=True, exist_ok=True)
+            cpath = cdir / f"madis_gpsmet_{h_utc.strftime('%Y%m%d_%H00')}.nc.gz"
+            if cpath.exists() and cpath.stat().st_size > 128:
+                try:
+                    raw_nc = gzip.decompress(cpath.read_bytes())
+                except Exception:
+                    raw_nc = None
+        if raw_nc is None:
+            url_order = (
+                (build_madis_netcdf_url("gpsmet", h_utc, archive=True),)
+                if prefer_archive else
+                (build_madis_netcdf_url("gpsmet", h_utc, archive=False),
+                 build_madis_netcdf_url("gpsmet", h_utc, archive=True))
+            )
+            for url in url_order:
+                try:
+                    r = _http_get(url, timeout=timeout)
+                    if r.status_code != 200:
+                        continue
+                    content = getattr(r, "content", b"")
+                    if isinstance(content, (bytes, bytearray)) and len(content) >= 2 and content[:2] == b"\x1f\x8b":
+                        raw_nc = gzip.decompress(content)
+                        if cpath is not None:
+                            cpath.write_bytes(content)
+                        break
+                    # Backwards-compatible JSON response fallback (for mocked/JSON endpoints)
+                    if hasattr(r, "json"):
+                        payload = r.json()
+                        recs = payload.get("data") if isinstance(payload, dict) else payload
+                        if isinstance(recs, list):
+                            return parse_gps_ipw_records(
+                                recs, bbox, cycle_utc=target_utc, max_age_s=float(window_min) * 60.0
+                            )
+                except Exception:
+                    continue
+        if raw_nc is None:
+            continue
+        try:
+            nc_obj = _open_nc(raw_nc)
+            try:
+                all_rows.extend(
+                    parse_madis_gpsmet_dataset(nc_obj, bbox, target_utc, window_min=window_min)
+                )
+            finally:
+                if hasattr(nc_obj, "close"):
+                    nc_obj.close()
+        except Exception:
+            continue
+
+    # Deduplicate across bracketing hourly files by station_id (closest to cycle_utc)
+    if len(all_rows) > 1:
+        best: dict[str, dict[str, Any]] = {}
+        for row in all_rows:
+            sid = row["station_id"]
+            prev = best.get(sid)
+            if prev is None or abs(float(row["time_s"])) < abs(float(prev["time_s"])):
+                best[sid] = row
+        return list(best.values())
+    return all_rows
 
 
 # ============================================================================
@@ -3571,6 +3785,7 @@ _MADIS_REL_PATHS: dict[str, str] = {
     "raob":     "point/raob/netcdf",
     "mesonet":  "LDAD/mesonet/netCDF",
     "hfmetar":  "LDAD/hfmetar/netCDF",
+    "gpsmet":   "LDAD/gpsmet/netCDF",
 }
 _MADIS_GOOD_DD = {"V", "S"}
 _MADIS_EXCLUDED_MESONET_PROVIDERS = ("APRSWXNET", "CWOP")
@@ -3853,6 +4068,11 @@ def parse_madis_netcdf_dataset(
     id_var = "stationId" if "stationId" in vs else ("stationName" if "stationName" in vs else None)
     sids = _madis_decode_str_array(vs[id_var][idxs]) if id_var else [f"{ds_key.upper()}_{i}" for i in idxs]
     provs = _madis_decode_str_array(vs["dataProvider"][idxs]) if "dataProvider" in vs else [""] * len(idxs)
+    anem_h = None
+    for _ah_key in ("anemometerHeight", "windSensorHeight", "platformAnemometerHeight"):
+        anem_h = _madis_float_array(vs, _ah_key, n)
+        if anem_h is not None:
+            break
 
     is_marine = (ds_key == "maritime")
     is_meso = (ds_key == "mesonet")
@@ -3918,8 +4138,8 @@ def parse_madis_netcdf_dataset(
                 t_ref = t_k_val if t_k_val is not None else 288.15
                 p_pa = sv * math.exp(-9.80665 * ev / (287.05 * t_ref))
 
+        in_gl = is_marine and (41.0 <= la <= 49.5 and -93.0 <= lo <= -75.5)
         if p_pa is not None and ev is not None and 50000.0 <= p_pa <= 108000.0:
-            in_gl = is_marine and (41.0 <= la <= 49.5 and -93.0 <= lo <= -75.5)
             if not in_gl:
                 s_rows.append({
                     "station_id": sid, "lat": la, "lon": lo, "z_m": ev,
@@ -3943,6 +4163,22 @@ def parse_madis_netcdf_dataset(
         if wdir is not None and wspd is not None and wd_dd[pos] in _MADIS_GOOD_DD and ws_dd[pos] in _MADIS_GOOD_DD and (not is_meso or mesonet_include_wind):
             wd_v, ws_v = float(wdir[i]), float(wspd[i])
             if math.isfinite(ws_v) and 0.0 <= ws_v <= 60.0:
+                w_err_use = w_err
+                if is_marine:
+                    # Logarithmic anemometer-height reduction to 10 m for NDBC/C-MAN marine buoys & ships
+                    sid_tok = sid_raw.strip()
+                    is_cman_id = (len(sid_tok) > 0) and (not sid_tok.isdigit())
+                    z_anem_m: float | None = None
+                    if anem_h is not None and math.isfinite(float(anem_h[i])) and 1.5 <= float(anem_h[i]) <= 100.0:
+                        z_anem_m = float(anem_h[i])
+                    elif (not in_gl) and ev is not None and 10.5 < ev <= 80.0:
+                        z_anem_m = ev
+                    elif is_cman_id:
+                        z_anem_m = 25.0
+                    if z_anem_m is not None:
+                        ws_v = reduce_marine_wind_to_10m(ws_v, z_anem_m)
+                        if is_cman_id or z_anem_m > 15.0:
+                            w_err_use = max(w_err_use, 2.2)
                 if ws_v < 0.05:
                     u10, v10, ok_w = 0.0, 0.0, True
                 elif math.isfinite(wd_v) and 0.0 <= wd_v <= 360.0:
@@ -3954,12 +4190,12 @@ def parse_madis_netcdf_dataset(
                     q_w = 100.0 if ws_dd[pos] == "V" else 90.0
                     s_rows.append({
                         "station_id": sid, "lat": la, "lon": lo, "z_m": 10.0,
-                        "type": "U10m", "value": u10, "error_std": w_err, "land_mask": lmask,
+                        "type": "U10m", "value": u10, "error_std": w_err_use, "land_mask": lmask,
                         "time_s": dts, "quality": q_w, "aux_param": 0.0,
                     })
                     s_rows.append({
                         "station_id": sid, "lat": la, "lon": lo, "z_m": 10.0,
-                        "type": "V10m", "value": v10, "error_std": w_err, "land_mask": lmask,
+                        "type": "V10m", "value": v10, "error_std": w_err_use, "land_mask": lmask,
                         "time_s": dts, "quality": q_w, "aux_param": 0.0,
                     })
 
@@ -4897,8 +5133,14 @@ def parse_atms_sdr_dataset(
                 continue
         la, lo, zv = float(lat[j, i]), float(lon_n[j, i]), float(zen[j, i])
         lm = float(lmask_arr[j, i]) if (lmask_arr is not None and math.isfinite(float(lmask_arr[j, i]))) else 1.0
-        # P13-DA1: Screen surface-sensitive MW window channels (ch 0,1,2,4) over land/coast/sea-ice!
-        is_surface_contaminated = lm > 0.01
+        # v5.4.0: JPSS GATMO LandSeaMask is an 8-bit category enum:
+        #   0=Shallow Ocean, 1=Land, 2=Coast, 3-5=Inland Water, 6=Moderate Ocean, 7=Deep Ocean.
+        # Mark enum ocean categories {0, 6, 7} (or fractional land_mask <= 0.01) as clean ocean;
+        # screen surface-sensitive MW window channels (ch 0,1,2,4) over land/coast/inland-water/sea-ice!
+        lm_is_enum = abs(lm - round(lm)) <= 0.01
+        is_ocean_fov = (lm_is_enum and int(round(lm)) in (0, 6, 7)) or (0.0 <= lm <= 0.01)
+        is_surface_contaminated = not is_ocean_fov
+        lm_norm = 0.0 if is_ocean_fov else 1.0
         if not is_surface_contaminated and abs(la) >= 45.0 and n_ch_avail >= 2:
             tb23_chk = float(bt[j, i, 0])
             tb31_chk = float(bt[j, i, 1])
@@ -4925,7 +5167,7 @@ def parse_atms_sdr_dataset(
                 "beam_pos": i,
                 "n_scan_pos": n_beam,
                 "edge_skip": edge_skip,
-                "land_mask": lm,
+                "land_mask": lm_norm,
                 "time_s": time_s,
                 "quality": 100.0,
             })
@@ -5316,9 +5558,13 @@ def fetch_microwave_obs(
 
     cap_hits = max(1, int(max_files))
     hits = 0
-    # When scanning >200 32-s granules across multiple polar orbiters, stride by 2 (~64 s = 420 km along-track
-    # vs 2,200 km ATMS swath) so we cover the entire +/-window_min for every satellite in ~3-5 s!
-    scan_list = paired_granules[::2][:200] if len(paired_granules) > 200 else paired_granules
+    # v5.4.0: Adaptive stride covers the ENTIRE +/-window_min window uniformly across all satellites
+    # without [:200] truncating valid CONUS overpasses at the outer edges of the time window.
+    if len(paired_granules) > 240:
+        stride = max(1, (len(paired_granules) + 239) // 240)
+        scan_list = paired_granules[::stride]
+    else:
+        scan_list = paired_granules
     if scan_list:
         with ThreadPoolExecutor(max_workers=8) as pool:
             for gran_rows in pool.map(_process_pair, scan_list):

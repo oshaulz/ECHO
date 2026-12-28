@@ -111,16 +111,16 @@ def _parse_iso_utc(ts: str | None) -> datetime | None:
 
 def _compute_zeta_w(nz: int, z_top: float, dz_stretch: float) -> np.ndarray:
     """Mirror prep/grid.py controlled-dz_min vertical level spacing."""
-    eta_w = np.linspace(0.0, 1.0, nz + 1, dtype=np.float64)
+    eta_w = np.arange(nz + 1, dtype=np.float64) / float(nz)
     stretch = max(1.0, float(dz_stretch))
     if stretch > 1.01 and nz > 1:
         eta1 = 1.0 / float(nz)
         dz_unif = float(z_top) * eta1
         dz_pow = float(z_top) * (eta1 ** stretch)
         dz_floor = (
-            max(25.0, min(50.0, 0.08 * dz_unif))
+            max(18.0, min(25.0, 0.0375 * dz_unif))
             if z_top >= 12000.0
-            else min(50.0, 0.08 * dz_unif)
+            else min(25.0, 0.0375 * dz_unif)
         )
         dz_floor = min(dz_floor, dz_unif)
         blend_a = 1.0

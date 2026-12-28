@@ -273,7 +273,7 @@ struct Tier1CLIOptions {
     std::string dual_res_geps_path;
 
     // W5.4 / W5.5 Terrain/Coast B & Multi-Outer-Loop Huber VarQC
-    double      var_topo_scale_m      = 300.0;
+    double      var_topo_scale_m      = 450.0;
     bool        var_coast_block       = true;
     int         var_outer_loops       = 2;
     bool        varqc_huber           = true;
@@ -327,7 +327,7 @@ void init_optional_dual_res_envar(const echo::Grid& grid,
     dcfg.dy_f = (ny * grid.cfg.dy) / static_cast<double>(ny_s);
     dcfg.enable_coastal_mask    = t1.var_coast_block;
     dcfg.enable_terrain_weights = (t1.var_topo_scale_m > 0.0);
-    dcfg.elev_barrier_m         = (t1.var_topo_scale_m > 0.0) ? t1.var_topo_scale_m : 300.0;
+    dcfg.elev_barrier_m         = (t1.var_topo_scale_m > 0.0) ? t1.var_topo_scale_m : 450.0;
 
     echo::View1D<double> z_lev("main.dualres_z", nz);
     {
@@ -1172,6 +1172,11 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                   << " causal in-process pre-forecast legs from " << t1.boost_manifest_path << "\n";
         dycore.import_from_state(*state);
 
+        // Persist DualRes-EnVar operator & CoarseEnsembleStepper across boost legs so coarse
+        // ensemble perturbations advect forward by leg_dur_s instead of re-initializing each hour.
+        std::unique_ptr<echo::da::DualResEnVarOp> boost_dual_op;
+        std::unique_ptr<echo::da::CoarseEnsembleStepper> boost_dual_stepper;
+
         for (size_t lidx = 0; lidx < boost_legs.size(); ++lidx) {
             const auto& leg = boost_legs[lidx];
             const double leg_dur_s = std::max(0.0, leg.duration_min * 60.0);
@@ -1250,6 +1255,12 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             }
             leg_lh_iau = echo::io::RadarLatentHeatingIAU{};  // Release LH-IAU buffers before leg-end DA
 
+            // Advance persistent CoarseEnsembleStepper perturbations by leg_dur_s across boost legs
+            if (boost_dual_stepper && boost_dual_op && leg_dur_s > 0.0) {
+                boost_dual_stepper->step(leg_dur_s);
+                boost_dual_stepper->bind_to_operator(*boost_dual_op);
+            }
+
             // Leg-end balanced 3D-Var with exact FGAT innovations (updates VarBC in memory!)
             if (!leg_obs.empty()) {
                 const bool use_fgat_now = (leg.use_fgat && fgat_traj.n_obs > 0 && fgat_traj.count_recorded() > 0);
@@ -1261,18 +1272,20 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                     b_thp0 = snapshot_k0_thp(*state);
                 }
                 echo::io::Balanced3DVarConfig vcfg{};
-                std::unique_ptr<echo::da::DualResEnVarOp> leg_dual_op;
-                std::unique_ptr<echo::da::CoarseEnsembleStepper> leg_dual_stepper;
-                init_optional_dual_res_envar(*grid, *ref, *state, t1, leg_dual_op, leg_dual_stepper);
-                configure_3dvar_from_cli(t1, vcfg, leg_dual_op.get());
+                if (t1.enable_dual_res_envar && t1.dual_res_beta > 1.0e-12) {
+                    const bool need_fine_refresh =
+                        (boost_dual_op && !boost_dual_stepper && t1.dual_res_geps_path.empty());
+                    if (!boost_dual_op || need_fine_refresh) {
+                        init_optional_dual_res_envar(*grid, *ref, *state, t1, boost_dual_op, boost_dual_stepper);
+                    }
+                }
+                configure_3dvar_from_cli(t1, vcfg, boost_dual_op.get());
                 const echo::State* ens_bg_ptr = (n_ens >= 2 && vcfg.hybrid_beta > 0.0) ? state.get() : nullptr;
                 echo::io::Balanced3DVarStats vstats{};
                 const int n_ass = echo::io::apply_balanced_3dvar_deterministic(
                     *grid, *ref, leg_obs, *state, &dycore.helmholtz(), vcfg, &vstats,
                     &dycore.scratch_rhs(), &dycore.scratch_dphi(),
                     ens_bg_ptr, use_fgat_now ? &fgat_traj : nullptr, &varbc_state);
-                leg_dual_op.reset();
-                leg_dual_stepper.reset();
                 if (n_ass > 0) {
                     if (vstats.n_abi_used > 0 && t1.enable_varbc) {
                         varbc_updated = true;
@@ -1311,7 +1324,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 mcfg_rad.nudge_weight =
                     (!is_warm_leg) ? 0.85
                                    : ((lidx + 1 < boost_legs.size()) ? 0.55 : 0.52);
-                if (is_warm_leg) mcfg_rad.stratiform_qv_weight = 0.55;
+                if (is_warm_leg) mcfg_rad.stratiform_qv_weight = 0.25;
                 mcfg_rad.clear_air_z_min_m   = 1500.0;
                 mcfg_rad.clear_air_qv_cap_rh = 0.90;
                 if (echo::io::apply_fused_radar_nudging(leg.mrms_goes, *grid, *ref, mcfg_rad, *state)) {
@@ -1338,6 +1351,10 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             }
             dycore.import_from_state(*state);
         }
+
+        // Release boost-period DualRes-EnVar buffers before free forecast (0 B free-forecast VRAM)
+        boost_dual_op.reset();
+        boost_dual_stepper.reset();
 
         // Seamless Boost -> Free-Forecast handoff: zero forecast QPF accum, reset sim_time_s = 0,
         // keep LBC & solar clock offset aligned with init start time, advance ForecastWriter metadata,
@@ -1651,7 +1668,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         if (!mrms_goes_path.empty()) {
             echo::io::FusedRadarConfig mrms_cfg;
             mrms_cfg.nudge_weight        = warm_started ? 0.52 : 0.85;
-            if (warm_started) mrms_cfg.stratiform_qv_weight = 0.55;
+            if (warm_started) mrms_cfg.stratiform_qv_weight = 0.25;
             mrms_cfg.clear_air_z_min_m   = 1500.0;
             mrms_cfg.clear_air_qv_cap_rh = 0.85;
             if (echo::io::apply_fused_radar_nudging(mrms_goes_path, *grid, *ref, mrms_cfg, *state)) {
@@ -1718,10 +1735,10 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         }
     } else if (boost_offset_s > 0.0 && !boost_last_mrms_goes.empty()) {
         echo::io::LatentHeatingIAUConfig lh_cfg;
-        lh_cfg.duration_s          = std::min(duration_s, 1200.0);
+        lh_cfg.duration_s          = std::min(duration_s, 900.0);
         lh_cfg.decay_from_t0       = true;
-        lh_cfg.max_cum_dth_k       = 0.40;
-        lh_cfg.strat_max_cum_dth_k = 0.14;
+        lh_cfg.max_cum_dth_k       = 0.20;
+        lh_cfg.strat_max_cum_dth_k = 0.07;
         if (lh_iau.init(boost_last_mrms_goes, *grid, lh_cfg)) {
             std::cout << "  LH-IAU    : Causal t0 boost-handoff decay from " << boost_last_mrms_goes
                       << " (window=" << std::fixed << std::setprecision(1) << lh_iau.duration_s() / 60.0
@@ -2545,7 +2562,7 @@ int run_real_case(int argc, char* argv[]) {
         if (!mrms_goes_path.empty()) {
             echo::io::FusedRadarConfig mrms_cfg;
             mrms_cfg.nudge_weight        = warm_started ? 0.52 : 0.85;
-            if (warm_started) mrms_cfg.stratiform_qv_weight = 0.55;
+            if (warm_started) mrms_cfg.stratiform_qv_weight = 0.25;
             mrms_cfg.clear_air_z_min_m   = 1500.0;
             mrms_cfg.clear_air_qv_cap_rh = 0.85;
             if (echo::io::apply_fused_radar_nudging(mrms_goes_path, *grid, *ref, mrms_cfg, *state)) {

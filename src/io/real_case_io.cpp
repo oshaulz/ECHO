@@ -3489,15 +3489,22 @@ ECHO_INLINE float oi_compute_zpbl_eff(int nz, int ne, int gj, int gi, float inv_
 
 ECHO_INLINE float oi_most_wind_scale(int gj, int gi, float z_agl,
                                      const View2D<Real>& lm,
-                                     const View2D<Real>& z0l) {
-    if (z_agl <= 10.5f || z_agl >= 150.0f) return 1.0f;
-    const float z0_e = (lm(gj, gi) > Real(0.5))
-                           ? Kokkos::max(0.005f, Kokkos::min(1.5f, static_cast<float>(z0l(gj, gi))))
-                           : 0.0005f;
-    const float z_ref = Kokkos::min(z_agl, 60.0f);
-    const float ratio = Kokkos::log(Kokkos::max(2.0f * z0_e, z_ref) / z0_e) /
-                        Kokkos::max(0.5f, Kokkos::log(Kokkos::max(2.0f * z0_e, 10.0f) / z0_e));
-    const float sc = Kokkos::max(1.0f, Kokkos::min(1.25f, ratio));
+                                     const View2D<Real>& z0l,
+                                     float inv_u10_fac = 0.0f) {
+    if (z_agl >= 150.0f) return 1.0f;
+    float sc = 1.0f;
+    if (inv_u10_fac >= 1.0f) {
+        // Exact reciprocal of step_surface's effective u10_fac (spd_k0 / spd10), clamped [1.0, 2.2]
+        sc = Kokkos::max(1.0f, Kokkos::min(2.2f, inv_u10_fac));
+    } else if (z_agl > 10.5f) {
+        const float z0_e = (lm(gj, gi) > Real(0.5))
+                               ? Kokkos::max(0.005f, Kokkos::min(1.5f, static_cast<float>(z0l(gj, gi))))
+                               : 0.0005f;
+        const float z_ref = Kokkos::min(z_agl, 60.0f);
+        const float ratio = Kokkos::log(Kokkos::max(2.0f * z0_e, z_ref) / z0_e) /
+                            Kokkos::max(0.5f, Kokkos::log(Kokkos::max(2.0f * z0_e, 10.0f) / z0_e));
+        sc = Kokkos::max(1.0f, Kokkos::min(2.2f, ratio));
+    }
     const float blend = Kokkos::max(0.0f, Kokkos::min(1.0f, (150.0f - z_agl) / 90.0f));
     return 1.0f + blend * (sc - 1.0f);
 }
@@ -6664,10 +6671,10 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
             const bool o_land = (static_cast<double>(o.land_mask) >= 0.5);
             if (coast_block && ((static_cast<double>(lm(ng + j_s, ng + i_s)) >= 0.5) != o_land)) {
                 int best_d2 = 999999, bi = -1, bj = -1;
-                for (int dj = -2; dj <= 2; ++dj) {
+                for (int dj = -3; dj <= 3; ++dj) {
                     const int nj = j_s + dj;
                     if (nj < 0 || nj >= ny) continue;
-                    for (int di = -2; di <= 2; ++di) {
+                    for (int di = -3; di <= 3; ++di) {
                         const int ni = i_s + di;
                         if (ni < 0 || ni >= nx) continue;
                         if ((static_cast<double>(lm(ng + nj, ng + ni)) >= 0.5) == o_land) {
@@ -7919,6 +7926,7 @@ void re_eval_accepted_mw_gpu(const Grid& grid, const ReferenceState& ref, const 
 template <int Axis>
 void apply_staggered_vel_gpu(const Grid& grid, const ReferenceState& ref, const VarAux& aux,
                              const VarPhys& dx, bool has_syn, bool has_sfc, State& state,
+                             const View2D<float>& d_inv_u10_fac,
                              int e_limit = -1, bool taper_syn_wind = true, bool coast_block = true) {
     const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
     const int ne = state.n_ens;
@@ -7965,26 +7973,17 @@ void apply_staggered_vel_gpu(const Grid& grid, const ReferenceState& ref, const 
             const int lnd_r   = (static_cast<double>(lm(gjr, gir)) >= 0.5) ? 1 : 0;
 
             const bool same_mask = (!coast_block) || (lnd_l == lnd_r);
-            double dpbl_raw = 0.0;
-            if (has_sfc && same_mask) {
-                const double t_f = 0.5 * (d_sfc(pbl_comp, jl, il) + d_sfc(pbl_comp, jr, ir));
-                const double z_agl_0 = Kokkos::max(0.0, 0.5 * (
-                    static_cast<double>(z_s(0, gjl, gil) - z_w(0, gjl, gil)) +
-                    static_cast<double>(z_s(0, gjr, gir) - z_w(0, gjr, gir))));
-                const double ts0 = Kokkos::max(0.0, Kokkos::min(1.0, (z_agl_0 - 300.0) / 900.0));
-                const double ws0 = taper_syn_wind ? (ts0 * ts0 * (3.0 - 2.0 * ts0)) : 1.0;
-                const double s_f = has_syn
-                    ? (ws0 * 0.5 * (sample_syn_2d_masked(d_f3, syn_comp, 0, xm_l, ym_l, ny_s, nx_s, dx_s, dy_s,
-                                                         lm_syn, lnd_l, z_agl_0, coast_block) +
-                                    sample_syn_2d_masked(d_f3, syn_comp, 0, xm_r, ym_r, ny_s, nx_s, dx_s, dy_s,
-                                                         lm_syn, lnd_r, z_agl_0, coast_block)))
-                    : 0.0;
-                dpbl_raw = pbl_overlap_resid(t_f, s_f);
-            }
-            const bool do_pbl = (Kokkos::abs(dpbl_raw) > 1.0e-12);
+            const double t_f = (has_sfc && same_mask)
+                                   ? (0.5 * (d_sfc(pbl_comp, jl, il) + d_sfc(pbl_comp, jr, ir)))
+                                   : 0.0;
+            const bool do_pbl = (Kokkos::abs(t_f) > 1.0e-12);
             const float z_pbl = do_pbl ? oi_compute_zpbl_eff(nz, ne, gjl, gil, inv_ne_f, z_s, z_w, thbar, thp) : 400.0f;
             const float inv_z2 = 1.0f / (z_pbl * z_pbl);
             const float z_cut  = 3.0f * z_pbl;
+            const bool has_inv_u10 = (d_inv_u10_fac.extent_int(0) == ny && d_inv_u10_fac.extent_int(1) == nx);
+            const float inv_u10_face = has_inv_u10
+                                           ? (0.5f * (d_inv_u10_fac(jl, il) + d_inv_u10_fac(jr, ir)))
+                                           : 0.0f;
 
             double w_lbc = 1.0;
             if (open_x) {
@@ -8020,16 +8019,18 @@ void apply_staggered_vel_gpu(const Grid& grid, const ReferenceState& ref, const 
                         w_face_coast = tc * tc * (3.0 - 2.0 * tc);
                     }
                 }
-                double dv_f = (has_syn && w_face_coast > 0.0)
+                const double dv_syn_k = (has_syn && w_face_coast > 0.0)
                     ? (w_face_coast * w_syn_pbl * 0.5 *
                        (sample_syn_2d_masked(d_f3, syn_comp, k, xm_l, ym_l, ny_s, nx_s, dx_s, dy_s,
                                              lm_syn, lnd_l, z_agl_d, coast_block) +
                         sample_syn_2d_masked(d_f3, syn_comp, k, xm_r, ym_r, ny_s, nx_s, dx_s, dy_s,
                                              lm_syn, lnd_r, z_agl_d, coast_block)))
                     : 0.0;
+                double dv_f = dv_syn_k;
                 if (do_pbl && z_agl <= z_cut) {
-                    const float sc = oi_most_wind_scale(gjl, gil, z_agl, lm, z0l);
-                    dv_f += static_cast<double>(Kokkos::exp(-(z_agl * z_agl) * inv_z2) * sc) * dpbl_raw;
+                    const float sc = oi_most_wind_scale(gjl, gil, z_agl, lm, z0l, inv_u10_face);
+                    const double dv_pbl_k = static_cast<double>(Kokkos::exp(-(z_agl * z_agl) * inv_z2) * sc) * t_f;
+                    dv_f += pbl_overlap_resid(dv_pbl_k, dv_syn_k);
                 }
                 dv_f = Kokkos::max(-20.0, Kokkos::min(20.0, w_lbc * dv_f));
                 if (dv_f != 0.0) {
@@ -8073,6 +8074,34 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
     auto sfc_cov = aux.sfc_obs_cov;
     const bool has_sfc_cov = (taper_syn_pbl && sfc_cov.extent_int(0) == 2 &&
                               sfc_cov.extent_int(1) == ny && sfc_cov.extent_int(2) == nx);
+
+    // Precompute exact reciprocal of step_surface's effective u10_fac = spd10 / spd_k0
+    // BEFORE u10m/v10m or u/v are modified so u & v share identical isotropic MOST wind scaling.
+    View2D<float> d_inv_u10_fac;
+    if (has_sfc) {
+        d_inv_u10_fac = View2D<float>("var3d.inv_u10_fac", ny, nx);
+        auto u_bg = state.u;
+        auto v_bg = state.v;
+        Kokkos::parallel_for(
+            "var3d.precompute_inv_u10_fac", make_policy_2d(ny, nx),
+            KOKKOS_LAMBDA(int j, int i) {
+                const int gj = ng + j, gi = ng + i;
+                float u10_m = 0.0f, v10_m = 0.0f, u0_m = 0.0f, v0_m = 0.0f;
+                for (int e = 0; e < ne; ++e) {
+                    u10_m += static_cast<float>(u10m(e, gj, gi));
+                    v10_m += static_cast<float>(v10m(e, gj, gi));
+                    u0_m  += 0.5f * static_cast<float>(u_bg(e, 0, gj, gi) + u_bg(e, 0, gj, gi + 1));
+                    v0_m  += 0.5f * static_cast<float>(v_bg(e, 0, gj, gi) + v_bg(e, 0, gj + 1, gi));
+                }
+                u10_m *= inv_ne_f; v10_m *= inv_ne_f;
+                u0_m  *= inv_ne_f; v0_m  *= inv_ne_f;
+                const float spd10 = Kokkos::sqrt(u10_m * u10_m + v10_m * v10_m);
+                const float spd0  = Kokkos::sqrt(u0_m * u0_m + v0_m * v0_m);
+                d_inv_u10_fac(j, i) = (spd10 >= 0.5f && spd0 >= 0.5f)
+                                          ? Kokkos::max(1.0f, Kokkos::min(2.2f, spd0 / spd10))
+                                          : 0.0f;
+            });
+    }
 
     Kokkos::parallel_for(
         "var3d.apply_scalars", make_policy_2d(ny, nx),
@@ -8181,7 +8210,7 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
             // #212 Leg-1 cold-start 500 m pblh guard: gate 0.85*pblh_m lift by f_rl
             const double h_t_raw = z_pbl + f_rl * Kokkos::max(0.0, 0.85 * pblh_m - z_pbl);
             const double h_t_eff = Kokkos::min(0.82 * z_lid, Kokkos::max(240.0, Kokkos::min(820.0, h_t_raw)));
-            const double h_q_rl  = Kokkos::max(250.0, Kokkos::min(720.0, Kokkos::max(580.0, 1.35 * pblh_m)));
+            const double h_q_rl  = Kokkos::max(250.0, Kokkos::min(720.0, 1.35 * pblh_m));
             const double h_q_eff = Kokkos::min(0.82 * z_lid, h_t_eff + f_rl * Kokkos::max(0.0, h_q_rl - h_t_eff));
             const double z_top_t = Kokkos::min(z_lid, Kokkos::max(450.0, Kokkos::min(960.0, 2.2 * h_t_eff)));
             const double z_top_q = Kokkos::min(z_lid, Kokkos::max(450.0, Kokkos::min(1080.0, 1.55 * h_q_eff)));
@@ -8245,7 +8274,7 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
                     const double rt_p = z_agl_d / h_t_eff;
                     const double rq_p = z_agl_d / h_q_eff;
                     const double pbl_wt = (do_pbl_sc && lid_gate > 0.0) ? (lid_gate * Kokkos::exp(-(rt_p * rt_p))) : 0.0;
-                    const double pbl_wq = (do_pbl_sc && lid_gate > 0.0) ? (lid_gate * Kokkos::exp(-(rq_p * rq_p * rq_p))) : 0.0;
+                    const double pbl_wq = (do_pbl_sc && lid_gate > 0.0) ? (lid_gate * Kokkos::exp(-(rq_p * rq_p))) : 0.0;
                     const double wsk_t = (z_agl_d <= 40.0) ? 0.0 : smoothstep01_dev(z_lo_t, z_top_t, z_agl_d);
                     const double wsk_q = (z_agl_d <= 40.0) ? 0.0 : smoothstep01_dev(z_lo_q, z_top_q, z_agl_d);
                     const double w_syn_tk = 1.0 - cov_t * (1.0 - wsk_t);
@@ -8271,7 +8300,8 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
                     if (dqv_k != 0.0) {
                         const double pi_n = Kokkos::max(0.05, static_cast<double>(pibar(k, gj, gi) + pip(e, k, gj, gi)));
                         const double T_n  = static_cast<double>(thbar(k, gj, gi) + thp(e, k, gj, gi)) * pi_n;
-                        const double qcap = 0.94 * calc_qsat_eff_dev(T_n, p0_d * Kokkos::pow(pi_n, cp_rd_d));
+                        const double qcap_rh = (k == 0) ? 0.975 : 0.94;
+                        const double qcap = qcap_rh * calc_qsat_eff_dev(T_n, p0_d * Kokkos::pow(pi_n, cp_rd_d));
                         const double qv_o = Kokkos::max(0.0, static_cast<double>(qv(e, k, gj, gi)));
                         double qv_n = Kokkos::max(0.0, qv_o + dqv_k);
                         if (dqv_k > 0.0 && qv_n > qcap) qv_n = Kokkos::max(qv_o, qcap);
@@ -8282,8 +8312,8 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
         });
 
     const int vel_e_lim = wind_inc_member0_only ? 1 : -1;
-    apply_staggered_vel_gpu<0>(grid, ref, aux, dx, has_syn, has_sfc, state, vel_e_lim, taper_syn_wind, coast_block);
-    apply_staggered_vel_gpu<1>(grid, ref, aux, dx, has_syn, has_sfc, state, vel_e_lim, taper_syn_wind, coast_block);
+    apply_staggered_vel_gpu<0>(grid, ref, aux, dx, has_syn, has_sfc, state, d_inv_u10_fac, vel_e_lim, taper_syn_wind, coast_block);
+    apply_staggered_vel_gpu<1>(grid, ref, aux, dx, has_syn, has_sfc, state, d_inv_u10_fac, vel_e_lim, taper_syn_wind, coast_block);
 }
 
 inline void apply_M_rpcg(int n_obs,
@@ -13598,15 +13628,15 @@ void lh_iau_apply_kernel_gpu(const Grid& grid,
                 const bool v0 = Kokkos::isfinite(dbz0) && (dbz0 > -900.0f);
                 const bool v1 = Kokkos::isfinite(dbz1) && (dbz1 > -900.0f);
                 if (v0 && v1) {
-                    // P2-DA5: Blend moving_end reflectivity in linear Z without clamping clear air to 0 dBZ.
-                    const double Z0 = (dbz0 > -50.0f)
-                                          ? Kokkos::pow(10.0, 0.1 * Kokkos::min(85.0, static_cast<double>(dbz0)))
-                                          : 0.0;
-                    const double Z1 = (dbz1 > -50.0f)
-                                          ? Kokkos::pow(10.0, 0.1 * Kokkos::min(85.0, static_cast<double>(dbz1)))
-                                          : 0.0;
-                    const double Zb = (1.0 - frac_t_d) * Z0 + frac_t_d * Z1;
-                    dbz = (Zb > 1.0e-5) ? static_cast<float>(10.0 * Kokkos::log10(Zb)) : -99.0f;
+                    // v5.4.0 P2-DA5 fix: Blend moving_end reflectivity in dBZ space (treating sub-threshold
+                    // clear air cleanly) so translating storms never double-heat both origin A and destination B.
+                    if (dbz0 <= -50.0f && dbz1 <= -50.0f) {
+                        dbz = -99.0f;
+                    } else {
+                        const double d0 = Kokkos::max(0.0, Kokkos::min(85.0, static_cast<double>(dbz0)));
+                        const double d1 = Kokkos::max(0.0, Kokkos::min(85.0, static_cast<double>(dbz1)));
+                        dbz = static_cast<float>((1.0 - frac_t_d) * d0 + frac_t_d * d1);
+                    }
                 } else if (v0) {
                     dbz = dbz0;
                 } else if (v1) {
@@ -14137,8 +14167,8 @@ bool RadarLatentHeatingIAU::apply_step(double sim_time_s,
     constexpr double kPi = 3.14159265358979323846;
     double f_t = 1.0;
     if (cfg_.decay_from_t0) {
-        // RAD-DA3: Strictly causal C^1 half-cosine decay 1 -> 0 over [0, duration_s]
-        f_t = 0.5 * (1.0 + std::cos(kPi * tau));
+        // RAD-DA3: Strictly causal linear ramp-down 1 -> 0 over [0, duration_s] (HRRR DFI-TTEN)
+        f_t = 1.0 - tau;
     } else if (tf > 0.0 && tau < tf) {
         f_t = 0.5 * (1.0 - std::cos(kPi * tau / tf));
     } else if (tf > 0.0 && tau > 1.0 - tf) {

@@ -681,6 +681,166 @@ void test_galilean_f_rough_water_invariance() {
               "Over open water (land_mask==0), PBL km/kh/thp/pblh are 0-ULP Galilean & z0_land invariant");
 }
 
+// ============================================================================
+// 11. v5.4.0 Nocturnal SBL LLJ Coupling & Warm-Front Un-Stalling
+// ============================================================================
+void test_v540_sbl_llj_coupling_and_taper() {
+    std::cout << "[Law 11] v5.4.0 Nocturnal SBL LLJ Coupling & Warm-Front Un-Stalling\n";
+
+    // 11a. SBL momentum km_t = 0.5*(arith+harm) couples LLJ momentum to k=0 vs pure harmonic in CBL,
+    //      while calm uniform SBL (km=0.02) stays 0-ULP identical.
+    struct LawMomCol {
+        std::vector<echo::Real> rho_v, km_v, dzs_v, dzw_v, vel_v;
+        echo::Real wtv0_val;
+        ECHO_INLINE echo::SolverReal rho(int k) const  { return static_cast<echo::SolverReal>(rho_v[k]); }
+        ECHO_INLINE echo::SolverReal km(int k) const   { return static_cast<echo::SolverReal>(km_v[k]); }
+        ECHO_INLINE echo::SolverReal dz_s(int k) const { return static_cast<echo::SolverReal>(dzs_v[k]); }
+        ECHO_INLINE echo::SolverReal dz_w(int kh) const { return static_cast<echo::SolverReal>(dzw_v[kh]); }
+        ECHO_INLINE echo::Real& vel(int k)             { return vel_v[k]; }
+        ECHO_INLINE echo::Real wtv0() const            { return wtv0_val; }
+    };
+    const int nz = 12;
+    auto make_llj = [&](echo::Real wtv0_v, bool uniform_calm) {
+        LawMomCol m;
+        m.rho_v.assign(nz, echo::Real(1.2));
+        m.dzs_v.assign(nz, echo::Real(40.0));
+        m.dzw_v.assign(nz + 1, echo::Real(40.0));
+        m.km_v.assign(nz, uniform_calm ? echo::Real(0.02) : echo::Real(3.5));
+        m.km_v[0] = uniform_calm ? echo::Real(0.02) : echo::Real(0.08);
+        m.vel_v.assign(nz, echo::Real(12.0));
+        m.vel_v[0] = echo::Real(2.0);
+        m.wtv0_val = wtv0_v;
+        return m;
+    };
+    auto m_sbl = make_llj(echo::Real(-0.02), false);
+    auto m_cbl = make_llj(echo::Real(+0.02), false);
+    echo::turbulence::step_pbl_momentum_column(m_sbl, nz, 60.0, echo::SolverReal(0.0), echo::SolverReal(0.02));
+    echo::turbulence::step_pbl_momentum_column(m_cbl, nz, 60.0, echo::SolverReal(0.0), echo::SolverReal(0.02));
+
+    auto m_calm_sbl = make_llj(echo::Real(-0.02), true);
+    auto m_calm_cbl = make_llj(echo::Real(+0.02), true);
+    echo::turbulence::step_pbl_momentum_column(m_calm_sbl, nz, 60.0, echo::SolverReal(0.0), echo::SolverReal(0.02));
+    echo::turbulence::step_pbl_momentum_column(m_calm_cbl, nz, 60.0, echo::SolverReal(0.0), echo::SolverReal(0.02));
+    const bool calm_0ulp = (std::memcmp(&m_calm_sbl.vel_v[0], &m_calm_cbl.vel_v[0], sizeof(echo::Real)) == 0);
+
+    check_law(m_sbl.vel_v[0] > m_cbl.vel_v[0] + echo::Real(0.20) && calm_0ulp,
+              "SBL 0.5*(arith+harm) km_t mixes LLJ momentum to k=0 while calm uniform SBL stays 0-ULP",
+              "u0_sbl=" + fmt_fix(static_cast<double>(m_sbl.vel_v[0]), 3) +
+                  " vs u0_harm=" + fmt_fix(static_cast<double>(m_cbl.vel_v[0]), 3));
+
+    // 11b. WIND-SBL2 n2_sfc taper under strong shear (u* > 0.25) lifts k=0 Km vs calm night
+    LawPBLCol calm_sbl(24, echo::Real(1.0), echo::Real(0.10), false);
+    calm_sbl.hfx_v  = echo::Real(-25.0);
+    calm_sbl.lhfx_v = echo::Real(0.0);
+    calm_sbl.us_v   = echo::Real(0.12);
+    for (int k = 0; k < 24; ++k) {
+        calm_sbl.thb_v[k] = echo::Real(285.0) + echo::Real(0.004) * calm_sbl.zs_m[k];
+        calm_sbl.u_v[k]   = echo::Real(2.0) + echo::Real(0.3) * static_cast<echo::Real>(k);
+        calm_sbl.tke_v[k] = echo::Real(0.25);
+    }
+    LawPBLCol windy_sbl = calm_sbl;
+    windy_sbl.us_v = echo::Real(0.50);
+    for (int k = 0; k < 24; ++k) windy_sbl.u_v[k] = echo::Real(6.0) + echo::Real(0.6) * static_cast<echo::Real>(k);
+    echo::turbulence::step_pbl_scalars_and_tke_column(calm_sbl, calm_sbl.nz, 60.0, echo::Real(2000.0), true, true);
+    echo::turbulence::step_pbl_scalars_and_tke_column(windy_sbl, windy_sbl.nz, 60.0, echo::Real(2000.0), true, true);
+    check_law(windy_sbl.km_v[0] > echo::Real(3.0) * calm_sbl.km_v[0] && calm_sbl.km_v[0] < echo::Real(0.4),
+              "WIND-SBL2 n2_sfc taper releases strong-shear SBL Km(0) while preserving calm-night decoupling",
+              "km0_calm=" + fmt_fix(static_cast<double>(calm_sbl.km_v[0]), 3) +
+                  ", km0_windy=" + fmt_fix(static_cast<double>(windy_sbl.km_v[0]), 3));
+}
+
+// ============================================================================
+// 12. v5.4.0 Low-Cloud Protection, Sunrise Entrainment & Daytime CBL Momentum
+// ============================================================================
+void test_v540_low_cloud_and_cbl_momentum() {
+    std::cout << "[Law 12] v5.4.0 Low-Cloud Protection, Sunrise Entrainment & Daytime CBL Momentum\n";
+
+    // 12a. cb2002_cloud_pdf ceiling 0.85 -> 0.95 near saturation (q1 > 0.5)
+    echo::Real cf_05 = 0, ql_05 = 0, cf_20 = 0, ql_20 = 0, cf_edge = 0, ql_edge = 0;
+    echo::turbulence::cb2002_cloud_pdf(echo::Real(-2.2), cf_edge, ql_edge);
+    echo::turbulence::cb2002_cloud_pdf(echo::Real(0.5),  cf_05,   ql_05);
+    echo::turbulence::cb2002_cloud_pdf(echo::Real(2.0),  cf_20,   ql_20);
+    check_law(cf_edge == echo::Real(0.0) && cf_05 <= echo::Real(0.85) &&
+                  cf_20 > echo::Real(0.94) && cf_20 <= echo::Real(0.9501),
+              "cb2002_cloud_pdf lifts overcast ceiling to 0.95 for q1>0.5 while keeping q1<=0.5 <=0.85",
+              "cf(0.5)=" + fmt_fix(static_cast<double>(cf_05), 3) +
+                  ", cf(2.0)=" + fmt_fix(static_cast<double>(cf_20), 3));
+
+    // 12b. PBL-1 capping-inversion dry entrainment: gated OFF for RH>88%/qc>1e-6 & zero sunrise shock (+1 W/m^2)
+    auto make_cap_col = [&](echo::Real hfx_val, echo::Real rh_bl, echo::Real qc_bl) {
+        LawPBLCol c(24, echo::Real(1.0), echo::Real(0.03), false);
+        c.hfx_v  = hfx_val;
+        c.lhfx_v = echo::Real(10.0);
+        c.us_v   = echo::Real(0.35);
+        for (int k = 0; k < 24; ++k) {
+            const double z = static_cast<double>(c.zs_m[k]);
+            c.thb_v[k] = (z < 600.0) ? echo::Real(288.0) : static_cast<echo::Real>(292.0 + 0.005 * (z - 600.0));
+            const double T_k = static_cast<double>(c.thb_v[k] * c.pib_v[k]);
+            const double p_k = echo::phys::p0 * std::pow(static_cast<double>(c.pib_v[k]), echo::phys::cp / echo::phys::Rd);
+            const double qs  = static_cast<double>(echo::turbulence::pbl_qsat_liquid(
+                static_cast<echo::Real>(T_k), static_cast<echo::Real>(p_k)));
+            c.qv_v[k]  = (z < 600.0) ? static_cast<echo::Real>(static_cast<double>(rh_bl) * qs)
+                                     : static_cast<echo::Real>(0.20 * qs);
+            c.qc_v[k]  = (z < 600.0) ? qc_bl : echo::Real(0.0);
+            c.tke_v[k] = echo::Real(0.35);
+            c.u_v[k]   = echo::Real(8.0);
+        }
+        return c;
+    };
+    auto c_sunrise = make_cap_col(echo::Real(1.0), echo::Real(0.75), echo::Real(0.0));
+    const double qv_sun_0 = static_cast<double>(c_sunrise.qv_v[0]);
+    echo::turbulence::step_pbl_scalars_and_tke_column(c_sunrise, c_sunrise.nz, 60.0, echo::Real(2000.0), true, true);
+    const double dqv_sunrise = std::abs(static_cast<double>(c_sunrise.qv_v[0]) - qv_sun_0);
+    check_law(dqv_sunrise < 1.0e-4,
+              "PBL-1 smooth convective-onset shear_ent prevents sunrise (+1 W/m^2) drying shock",
+              "|dqv0|=" + fmt_sci(dqv_sunrise));
+
+    // 12c. WIND-PBL1 daytime smooth-plains CBL momentum mixing (z0=0.03 m, land_mask=1):
+    //      physical Km/Kh coupling (> 0.45) on land vs 0-ULP open-water invariance.
+    LawPBLCol c_plains(24, echo::Real(1.0), echo::Real(0.03), false);
+    c_plains.hfx_v  = echo::Real(150.0);
+    c_plains.lhfx_v = echo::Real(60.0);
+    c_plains.us_v   = echo::Real(0.40);
+    for (int k = 0; k < 24; ++k) {
+        const double z = static_cast<double>(c_plains.zs_m[k]);
+        c_plains.thb_v[k] = (z < 1000.0) ? echo::Real(295.0) : static_cast<echo::Real>(300.0 + 0.005 * (z - 1000.0));
+        c_plains.u_v[k]   = echo::Real(6.0) + echo::Real(0.3) * static_cast<echo::Real>(k);
+        c_plains.tke_v[k] = echo::Real(0.50);
+    }
+    echo::turbulence::step_pbl_scalars_and_tke_column(c_plains, c_plains.nz, 60.0, echo::Real(2000.0), true, true);
+    const double km_kh_ratio = static_cast<double>(c_plains.km_v[3]) / std::max(1.0e-6, static_cast<double>(c_plains.kh_v[3]));
+    check_law(km_kh_ratio > 0.45 && km_kh_ratio < 1.25,
+              "WIND-PBL1 couples smooth-plains daytime CBL Km to Kh (physical Pr_t)",
+              "Km[3]=" + fmt_fix(static_cast<double>(c_plains.km_v[3]), 2) +
+                  ", Kh[3]=" + fmt_fix(static_cast<double>(c_plains.kh_v[3]), 2) +
+                  ", Km/Kh=" + fmt_fix(km_kh_ratio, 3));
+
+    // 12d. Radiation cloud-topped BL h_pbl_eff >= 600 m floor preserves shallow stratus SW attenuation
+    struct LawRadTkeCol : LawRadCol {
+        std::vector<echo::Real> tke_v;
+        LawRadTkeCol(int n, echo::Real T_iso) : LawRadCol(n, T_iso), tke_v(n, echo::Real(0.35)) {}
+        ECHO_INLINE echo::Real tke(int k) const { return tke_v[k]; }
+    };
+    LawRadTkeCol r_380(20, echo::Real(282.0));
+    for (int k = 0; k < 20; ++k) {
+        r_380.dz_m[k] = echo::Real(120.0);
+        const double p_k = echo::phys::p0 * std::pow(static_cast<double>(r_380.pi_v[k]), echo::phys::cp / echo::phys::Rd);
+        const double qs  = static_cast<double>(echo::radiation::qsat_liquid(echo::Real(282.0), static_cast<echo::Real>(p_k)));
+        r_380.qv_v[k] = (k < 4) ? static_cast<echo::Real>(0.97 * qs) : static_cast<echo::Real>(0.25 * qs);
+        r_380.qc_v[k] = (k == 2 || k == 3) ? echo::Real(5.0e-6) : echo::Real(0.0);
+    }
+    LawRadTkeCol r_600 = r_380;
+    r_380.pblh_v = echo::Real(380.0);
+    r_600.pblh_v = echo::Real(600.0);
+    echo::radiation::compute_radiation_column(r_380, r_380.nz, 339, 15.0 * 3600.0, true, true);
+    echo::radiation::compute_radiation_column(r_600, r_600.nz, 339, 15.0 * 3600.0, true, true);
+    const double dsw_floor = std::abs(static_cast<double>(r_380.swd_v - r_600.swd_v));
+    check_law(dsw_floor < 1.0 && r_380.swd_v > echo::Real(0.0),
+              "Cloud-topped BL h_pbl_eff >= 600 m floor prevents shallow-stratus SW optical collapse",
+              "SW(380m)=" + fmt_fix(static_cast<double>(r_380.swd_v), 2) +
+                  ", SW(600m)=" + fmt_fix(static_cast<double>(r_600.swd_v), 2));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -698,6 +858,8 @@ int main(int argc, char** argv) {
         test_alpine_z0_snow_independence();
         test_pbl_smoke_mixing();
         test_galilean_f_rough_water_invariance();
+        test_v540_sbl_llj_coupling_and_taper();
+        test_v540_low_cloud_and_cbl_momentum();
     }
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::cout << "=== Summary: " << g_pass << " PASS, " << g_fail << " FAIL ("

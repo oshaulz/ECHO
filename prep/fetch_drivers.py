@@ -18,7 +18,7 @@ import re
 import ssl
 import threading
 import time
-from typing import Any
+from typing import Any, Sequence
 import urllib.error
 import urllib.request
 import numpy as np
@@ -1276,29 +1276,30 @@ def calibrate_driver_isba_to_usda_soil_moisture(
     soil_type: np.ndarray | None = None,
     soil_avail: np.ndarray | None = None,
     smap_valid_mask: np.ndarray | None = None,
+    w_blend_max: float = 0.35,
 ) -> np.ndarray:
-    """PHYS-S7b: Translate non-arid ECCC GDPS ISBA volumetric soil moisture onto USDA porosity.
+    """PHYS-S7b (v5.4.0 single-count): Translate moist ECCC GDPS ISBA volumetric soil moisture onto USDA porosity.
 
     ECCC GDPS ISBA uses a low effective field capacity (`wilt ~ 0.06, fc ~ 0.22`), which leaves
-    sub-humid/humid USDA silt-loam & clay-loam columns (`theta_fc = 0.35..0.41`) artificially
-    moisture-stressed whenever NASA SMAP L4 is absent. Smoothly maps ISBA relative wetness onto
-    USDA `[theta_wilt, theta_fc]` strictly on sub-humid/humid land (`soil_avail > 0.25`):
-      - 0-ULP bit-identical on arid deserts & semi-arid West TX (`soil_avail <= 0.25`)
+    USDA silt-loam & clay-loam columns (`theta_fc = 0.35..0.41`) artificially moisture-stressed
+    whenever NASA SMAP L4 is absent.
+    v5.4.0 rebalance (paired with Bucket 2 retiring PHYS-S7a double-count):
+      - Single-count `w_blend_max = 0.35` (down from 0.65)
+      - `w_sub` based directly on ISBA soil wetness `clip((q_raw - 0.08) / 0.10, 0, 1)` rather
+        than `soil_avail > 0.25`, so moist winter grasslands are not sabotaged by leaf phenology
+        while arid desert soils (`q_raw <= 0.08`) stay 0-ULP bit-identical
       - 0-ULP bit-identical on water (`land_mask < 0.5`)
       - 0-ULP bypassed on all cells with valid SMAP L4 retrievals (`smap_valid_mask == True`)
       - Monotone `max(q_raw, ...)` so rain-wet soils (`q_raw >= q_usda`) are never dried out.
     """
+    _ = soil_avail  # Kept in signature for caller compatibility; w_sub now uses soil wetness directly
     q_arr = np.asarray(q_soil, dtype=np.float32)
     q_out = q_arr.copy()
-    if soil_avail is None:
-        return q_out
 
     is_3d = q_arr.ndim == 3
     q2 = q_out[0] if is_3d else q_out
     land = np.asarray(land_mask, dtype=np.float32) >= np.float32(0.5)
-    sa = np.asarray(soil_avail, dtype=np.float32)
-    w_sub = np.clip((sa - np.float32(0.25)) / np.float32(0.16), np.float32(0.0), np.float32(1.0)).astype(np.float32)
-    active = land & (w_sub > np.float32(0.0))
+    active = land.copy()
     if smap_valid_mask is not None:
         active = active & (~np.asarray(smap_valid_mask, dtype=bool))
     if not np.any(active):
@@ -1316,15 +1317,17 @@ def calibrate_driver_isba_to_usda_soil_moisture(
                 theta_fc[m] = np.float32(tfc)
                 theta_sat[m] = np.float32(tsat)
 
-    w_blend = (np.float32(0.65) * w_sub).astype(np.float32)
-    one_m_w = (np.float32(1.0) - w_blend).astype(np.float32)
+    w_max = np.float32(np.clip(float(w_blend_max), 0.0, 1.0))
     span_fc = (theta_fc - theta_wilt).astype(np.float32)
 
     def _cal_layer(layer: np.ndarray) -> np.ndarray:
+        w_sub = np.clip((layer - np.float32(0.08)) / np.float32(0.10), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+        w_blend = (w_max * w_sub).astype(np.float32)
+        one_m_w = (np.float32(1.0) - w_blend).astype(np.float32)
         s_isba = np.clip((layer - np.float32(0.06)) / np.float32(0.16), np.float32(0.0), np.float32(1.0)).astype(np.float32)
         q_usda = theta_wilt + s_isba * span_fc
         q_cal = np.minimum(theta_sat, np.maximum(layer, one_m_w * layer + w_blend * q_usda)).astype(np.float32)
-        return np.where(active, q_cal, layer).astype(np.float32)
+        return np.where(active & (w_sub > np.float32(0.0)), q_cal, layer).astype(np.float32)
 
     if is_3d:
         for k in range(q_out.shape[0]):

@@ -311,14 +311,14 @@ struct Balanced3DVarConfig {
     double syn_horiz_loc_m   = 200000.0; // Synoptic (Psfc / upper-air) horizontal correlation scale L_h [m]
     double syn_vert_loc_m    = 3000.0;   // Synoptic vertical correlation scale L_z [m] (theta/qv)
     double syn_vert_loc_wind_m = 1500.0; // Synoptic vertical correlation scale L_z [m] for wind (u/v)
-    double sfc_horiz_loc_m   = 75000.0;  // Surface (T2m/Q2m/U10m/V10m) horizontal correlation scale [m]
+    double sfc_horiz_loc_m   = 115000.0; // Surface (T2m/Q2m/U10m/V10m) horizontal correlation scale [m]
     double sfc_elev_bar_m    = 400.0;    // Surface topographic elevation-barrier scale [m]
     double bg_sigma_ps_pi    = 4.0e-4;   // Background Exner surface-pressure std (~140 Pa)
     double bg_sigma_theta_k  = 1.5;      // Background synoptic theta std [K]
     double bg_sigma_qv       = 0.002;    // Background synoptic qv std [kg/kg]
     double bg_sigma_uv_unb   = 3.0;      // Background unbalanced horizontal wind std [m/s]
     double bg_sigma_t2m_k    = 1.8;      // Background T2m std [K] (calibrated for w_sfc_stat=1.0)
-    double bg_sigma_q2m      = 0.00185;  // Warm-ceiling background Q2m std [kg/kg] (modulated by 0.22*qsat(T2m))
+    double bg_sigma_q2m      = 0.00120;  // Warm-ceiling background Q2m std [kg/kg] (modulated by 0.22*qsat(T2m))
     double bg_sigma_uv10     = 1.60;     // Background U10m/V10m std [m/s] (rebalanced against 3D UA/ABI cycling)
     double geo_balance_w     = 0.25;     // Damped mesoscale-synoptic geostrophic / thermal-wind coupling weight
     double f_min_s           = 5.0e-5;   // Minimum |f_eff| Coriolis floor [s^-1]
@@ -362,7 +362,7 @@ struct Balanced3DVarConfig {
     ObsPreprocessConfig obs_qc_cfg{};
 
     // W5.4: Terrain- & coastline-aware 3D-Var background correlations (U_s & U_s^T)
-    double var_topo_scale_m   = 300.0;   // Elevation-difference damping scale dz_scale [m] (<= 0 disables)
+    double var_topo_scale_m   = 450.0;   // Elevation-difference damping scale dz_scale [m] (<= 0 disables)
     bool   var_coast_block    = true;    // Strict land/water mask blocking (land_mask >= 0.5 vs < 0.5)
 
     // W5.5: Multiple nonlinear outer loops & ECMWF-style smooth Huber-norm Variational QC (VarQC)
@@ -554,7 +554,7 @@ struct LatentHeatingIAUConfig {
     double strat_w_up_zero           = 1.0;    // Shut off stratiform maintenance when w_c >= 1.0 m/s
     double strat_z_min_m             = 1500.0; // Strictly aloft [m AGL] (zero PBL/T2m/EML-cap impact)
     double strat_qv_tau_s            = 1800.0; // Sub-saturated qv maintenance timescale [s] toward RH_target = 0.86..0.93
-    // RAD-DA3: Strictly causal half-cosine decay 1 -> 0 from t0 over [0, duration_s] (03:00Z MRMS handoff)
+    // RAD-DA3: Strictly causal linear ramp-down 1 -> 0 from t0 over [0, duration_s] (HRRR DFI-TTEN)
     bool   decay_from_t0             = false;
 };
 

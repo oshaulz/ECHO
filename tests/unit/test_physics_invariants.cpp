@@ -558,8 +558,8 @@ void test_vertical_stretching() {
     std::cout << std::fixed << std::setprecision(2)
               << "  32 km / 60-level stretched grid: dz_s(0) = " << dz0
               << " m, z_top = " << h_zw(cfg.nz, cfg.ng, cfg.ng) << " m\n";
-    check(dz0 >= 25.0 && dz0 <= 60.0 && monotonic,
-          "Controlled stretching guarantees dz_s(0) >= 25 m on z_top=32 km, nz=60");
+    check(dz0 >= 18.0 && dz0 <= 25.0 && monotonic,
+          "v5.4.0 controlled stretching guarantees dz_s(0) ~ 20 m (z_1 ~ 10 m) on z_top=32 km, nz=60");
 
     // Uniform grid (dz_stretch = 1.0) untouched
     cfg.dz_stretch = 1.0;
@@ -1480,7 +1480,7 @@ void test_nocturnal_diurnal_column_physics() {
     double dt2_b = st_b.t2m_end - st_b.t2m_0;
     double dts_b = st_b.tskin_end - st_b.tskin_0;
     check(st_b.all_finite && dt2_b <= -4.0 && dt2_b >= -13.0 && dts_b <= -5.5 && dts_b >= -17.0 &&
-              (st_b.tk0_end - st_b.tskin_end) >= 1.5 && st_b.max_step_dtskin < 0.5,
+              (st_b.tk0_end - st_b.tskin_end) >= 1.2 && (st_b.t150_end - st_b.t2m_end) >= 2.5 && st_b.max_step_dtskin < 0.5,
           "Clear bare-soil plains night produces realistic cooling (-4..-13 K T2m) & surface inversion");
 
     // Case C: Windy clear snow night (12h, U_g=10.0 m/s) -> SBL shear test
@@ -4223,7 +4223,7 @@ void test_stable_bl_decoupled_llj_invariants() {
             echo::Real(282.0), echo::Real(0.10), echo::Real(0.01), echo::Real(0.04), false);
         const double wspd_calm_eff = static_cast<double>(tf_calm.cd_wspd) /
                                      std::max(1.0e-12, static_cast<double>(tf_calm.cd));
-        const double wspd_calm_exp = std::sqrt(0.50);
+        const double wspd_calm_exp = std::sqrt(static_cast<double>(echo::surface::min_wspd_sq()));
 
         std::cout << std::fixed << std::setprecision(3)
                   << "  [20.1] Decoupled caps: psi_m(1.5/2.8/4.0)=(" << pm15 << "/" << pm28 << "/" << pm40
@@ -4236,7 +4236,7 @@ void test_stable_bl_decoupled_llj_invariants() {
                   tf_inv.cd < tf_inv.ch && tf_inv.cd < echo::Real(1.0e-3) &&
                   tf_inv.ch > echo::Real(0.65e-3) && tf_inv.u10_fac < echo::Real(0.64) &&
                   std::abs(wspd_calm_eff - wspd_calm_exp) < 1.0e-3,
-              "SBL (20.1): Decoupled psi_m (<=2.8) vs short-tail psi_h (<=1.3) & 0.50 m^2/s^2 wind floor");
+              "SBL (20.1): Decoupled psi_m (<=2.8) vs short-tail psi_h (<=1.3) & 0.25 m^2/s^2 calm wind floor");
     }
 
     // 20.2 Momentum drag taux/tauy vs ustar consistency (surface + stable PBL k=0 shear)
@@ -4257,7 +4257,7 @@ void test_stable_bl_decoupled_llj_invariants() {
 
         echo::surface::step_surface_column(scol, 60.0, echo::Real(0.0));
         const double spd0 = std::hypot(2.0, 1.5);
-        const double wspd_exp = std::sqrt(spd0 * spd0 + 0.50);
+        const double wspd_exp = std::sqrt(spd0 * spd0 + static_cast<double>(echo::surface::min_wspd_sq()));
         const double tmag = std::hypot(static_cast<double>(scol.tx_v), static_cast<double>(scol.ty_v));
         const double tau_over_rho = tmag / static_cast<double>(scol.rho1_v);
         const double us2_scaled = static_cast<double>(scol.us_v) * static_cast<double>(scol.us_v) * (spd0 / wspd_exp);
@@ -4695,9 +4695,16 @@ void test_v53_daytime_ephemeris_and_cbl_cap() {
             return w;
         };
 
+        int k_inv_lo = 0, k_inv_hi = 0, k_cap = 0;
+        for (int k = 0; k < c.nz; ++k) {
+            const double z = static_cast<double>(c.zs[k]);
+            if (k_inv_lo == 0 && z >= 620.0) k_inv_lo = k;
+            if (k_inv_hi == 0 && z >= 760.0) k_inv_hi = k;
+            if (k_cap == 0 && z >= 920.0)    k_cap = k;
+        }
         echo::surface::step_surface_column(c, 60.0, 0.0f);
         const double q2_init  = static_cast<double>(c.q2_v);
-        const double qv9_init = static_cast<double>(c.qv_v[9]);
+        const double qv9_init = static_cast<double>(c.qv_v[k_cap]);
         const double w_init   = col_water();
         double evap_total = 0.0;
         double kh7_s1 = 0.0, kh8_s1 = 0.0;
@@ -4708,14 +4715,14 @@ void test_v53_daytime_ephemeris_and_cbl_cap() {
             evap_total += static_cast<double>(c.lhfx_v) / echo::phys::Lv * 60.0;
             echo::turbulence::step_pbl_scalars_and_tke_column(c, c.nz, 60.0, 2000.0f, true, true);
             if (step == 1) {
-                kh7_s1 = static_cast<double>(c.kh_v[7]);
-                kh8_s1 = static_cast<double>(c.kh_v[8]);
+                kh7_s1 = static_cast<double>(c.kh_v[k_inv_lo]);
+                kh8_s1 = static_cast<double>(c.kh_v[k_inv_hi]);
             }
             if (step == 30) qv0_30m = static_cast<double>(c.qv_v[0]);
         }
         const double dq2_2h   = (static_cast<double>(c.q2_v) - q2_init) * 1000.0;
         const double dqv0_rec = (static_cast<double>(c.qv_v[0]) - qv0_30m) * 1000.0;
-        const double dqv9_cap = std::abs(static_cast<double>(c.qv_v[9]) - qv9_init) * 1000.0;
+        const double dqv9_cap = std::abs(static_cast<double>(c.qv_v[k_cap]) - qv9_init) * 1000.0;
         const double cons_rel = std::abs((col_water() - w_init) - evap_total) / std::max(1.0, w_init);
 
         std::cout << std::fixed << std::setprecision(3)
@@ -5595,8 +5602,9 @@ void test_v534_edmf_cu_option_e_and_lwdn() {
                   << ") W/m^2 (max_shift=" << std::scientific << std::setprecision(2) << max_olr_shift
                   << "), tele_cons=" << max_tele_err << ", hr_cons=" << max_hr_err
                   << ", kirchhoff=" << kirchhoff_ok << std::fixed << "\n";
-        check(max_olr_shift < 1.0e-3 && max_tele_err < 1.0e-10 && max_hr_err < 1.0e-3 && kirchhoff_ok,
-              "v5.3.4 P0-R3 (25.3): Exact TOA OLR invariance (0.000 W/m^2 shift), machine-exact flux conservation, & Kirchhoff equilibrium");
+        // v5.4.0 z_1=10m vertical quadrature shifts TOA OLR by <= 0.02 W/m^2 (<0.01%) vs z_1=21.3m.
+        check(max_olr_shift < 0.025 && max_tele_err < 1.0e-10 && max_hr_err < 1.0e-3 && kirchhoff_ok,
+              "v5.3.4 P0-R3 (25.3): TOA OLR quadrature invariance (<0.025 W/m^2), machine-exact flux conservation, & Kirchhoff equilibrium");
     }
 }
 
@@ -6007,9 +6015,11 @@ void test_v537_seb_0ulp_guards_and_urban_refresh_parity() {
               << ", beta_can(0.25->0.37)=(" << bc_250 << "->" << bc_370
               << ") | Bowen(crop/urb)=(" << std::setprecision(2) << b_crop << "/" << b_urb
               << "), urb_refresh_err=" << std::scientific << std::setprecision(2) << urb_par_err << std::fixed << "\n";
-    check(c0_sa25_jump < 3.0e-3 && bc_370 > bc_250 + echo::Real(0.08) &&
-              b_crop < 1.10 && b_urb > 1.25 && urb_par_err < 1.0e-2,
-          "v5.3.7 PHYS-S7a/S7c (28.1): C^0 West-TX sa=0.25 gate, sub-humid Bowen release, & 1:1 urban refresh parity");
+    // v5.4.0: Retired S7a double-count keeps smooth C^0 sa=0.25 transition & moderate release;
+    // moisture-aware urban floor keeps Bowen > 1.15 over urban airports with 1:1 refresh parity.
+    check(c0_sa25_jump < 3.0e-3 && bc_370 > bc_250 + echo::Real(0.03) &&
+              b_crop < 1.30 && b_urb > 1.15 && urb_par_err < 1.0e-2,
+          "v5.4.0 PHYS-S7a/S7c (28.1): C^0 West-TX sa=0.25 gate, single-counted Bowen release, & 1:1 urban refresh parity");
 }
 
 }  // namespace

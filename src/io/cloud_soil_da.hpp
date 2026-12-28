@@ -307,11 +307,30 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
                     }
                 }
 
-                // Daytime / clear / snow-free / unfrozen / dry physical gate G_soil in [0, 1]
+                // Physical soil moisture gate G_soil in [0, 1]:
+                // - Daytime (swd > 100 W/m^2): full Bowen-ratio weight g_sw in (0, 1].
+                // - Nocturnal (swd <= 100 W/m^2, v5.4.0): weak-weight nudging on persistent
+                //   dry-RH innovations (drh > 0.015) when background RH_bg < 85% so nocturnal
+                //   boost legs correct pre-dawn SW/NC dry soil bias without disturbing saturated fog/dew.
                 if (swe >= Real(1.0) || t0_old <= Real(274.15)) continue;
                 if (has_p1h && precip_1h_mm(e, gj, gi) >= Real(0.2)) continue;
-                if (!Kokkos::isfinite(swd) || swd <= Real(100.0)) continue;
-                const Real g_sw = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (swd - Real(100.0)) / Real(300.0)));
+
+                // Clausius-Clapeyron Bowen-ratio dRH2
+                const Real t2  = Kokkos::max(Real(200.0), Kokkos::min(Real(340.0), t2m_v(e, gj, gi)));
+                const Real q2  = Kokkos::max(Real(0.0), q2m_v(e, gj, gi));
+                const Real pi0 = Kokkos::max(Real(0.2), pibar(0, gj, gi) + pip(e, 0, gj, gi));
+                const Real qs2 = Kokkos::max(Real(1.0e-5), microphysics::qsat_from_es(microphysics::esat_liquid(t2), p0_r * Kokkos::pow(pi0, cp_rd)));
+                const Real rh2 = Kokkos::max(Real(0.0), Kokkos::min(Real(1.2), q2 / qs2));
+                const Real drh = Kokkos::max(Real(-0.25), Kokkos::min(Real(0.25), (dq2 / qs2) - rh2 * (lv_rv / (t2 * t2)) * dt2));
+
+                Real g_sw = Real(0.0);
+                if (Kokkos::isfinite(swd) && swd > Real(100.0)) {
+                    g_sw = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (swd - Real(100.0)) / Real(300.0)));
+                } else if (rh2 < Real(0.85) && drh > Real(0.015)) {
+                    const Real rh_dry_w = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.85) - rh2) / Real(0.15)));
+                    g_sw = Real(0.18) * rh_dry_w;
+                }
+                if (g_sw <= Real(1.0e-6)) continue;
 
                 Real lwp = Real(0.0);
                 for (int k = 0; k < nz; ++k) {
@@ -328,13 +347,7 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
                 const Real g_soil = f_land * g_sw * g_cld * g_ws;
                 if (g_soil <= Real(1.0e-6)) continue;
 
-                // Clausius-Clapeyron Bowen-ratio dRH2 -> bounded root-zone q_soil(0..2) in [wilt, fc]
-                const Real t2  = Kokkos::max(Real(200.0), Kokkos::min(Real(340.0), t2m_v(e, gj, gi)));
-                const Real q2  = Kokkos::max(Real(0.0), q2m_v(e, gj, gi));
-                const Real pi0 = Kokkos::max(Real(0.2), pibar(0, gj, gi) + pip(e, 0, gj, gi));
-                const Real qs2 = Kokkos::max(Real(1.0e-5), microphysics::qsat_from_es(microphysics::esat_liquid(t2), p0_r * Kokkos::pow(pi0, cp_rd)));
-                const Real rh2 = Kokkos::max(Real(0.0), Kokkos::min(Real(1.2), q2 / qs2));
-                const Real drh = Kokkos::max(Real(-0.25), Kokkos::min(Real(0.25), (dq2 / qs2) - rh2 * (lv_rv / (t2 * t2)) * dt2));
+                // Bounded root-zone q_soil(0..2) update in [wilt, fc]
                 const Real dw0 = Kokkos::max(Real(-0.025), Kokkos::min(Real(0.025), g_soil * Real(0.25) * span_loc * drh));
                 if (Kokkos::abs(dw0) <= Real(1.0e-8)) continue;
 

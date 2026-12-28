@@ -1944,7 +1944,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
         import colab_v53_prep_boost
         import colab_da_report
 
-        # 1) SEB-1b: seasonal_greenness (19..32 N) & exact < 2e-7 bisection inverse of S7b
+        # 1) SEB-1b: seasonal_greenness (19..32 N) & exact < 2e-6 bisection inverse of legacy v5.3.7 S7b
         cyc_dec = datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)
         g_33n = float(static_geo.seasonal_greenness(np.array([33.0], dtype=np.float32), cyc_dec)[0])
         self.assertLess(g_33n, 0.20)
@@ -1955,8 +1955,13 @@ class TestPythonV5Pipeline(unittest.TestCase):
         sa = np.full((16, 16), 0.45, dtype=np.float32)
         sa[:, :4] = 0.15  # arid
         st = np.full((16, 16), 4.0, dtype=np.float32)
-        q_cal = fetch_drivers.calibrate_driver_isba_to_usda_soil_moisture(q_raw, lm, soil_type=st, soil_avail=sa)
-        q_inv = colab_v53_prep_boost.invert_v537_qsoil_calibration(q_cal, lm, soil_type=st, soil_avail=sa)
+        # Forward legacy v5.3.7 S7b (w_blend=0.65 * clip((sa-0.25)/0.16, 0, 1)) for bisection-inverse check
+        w_sub_7 = np.clip((sa - np.float32(0.25)) / np.float32(0.16), np.float32(0.0), np.float32(1.0))
+        w_b7 = np.float32(0.65) * w_sub_7
+        s_isba_7 = np.clip((q_raw - np.float32(0.06)) / np.float32(0.16), np.float32(0.0), np.float32(1.0))
+        q_usda_7 = np.float32(0.10) + s_isba_7 * np.float32(0.26)
+        q_cal_v537 = np.where((lm >= 0.5) & (w_sub_7 > 0.0), np.minimum(np.float32(0.485), np.maximum(q_raw, (np.float32(1.0) - w_b7) * q_raw + w_b7 * q_usda_7)), q_raw).astype(np.float32)
+        q_inv = colab_v53_prep_boost.invert_v537_qsoil_calibration(q_cal_v537, lm, soil_type=st, soil_avail=sa)
         self.assertLess(float(np.max(np.abs(q_inv - q_raw))), 2.0e-6)
 
         # 2) P6-SFC1 / WIND-TOPO3: plane-detrended 5x5 sigma_h == 0.0 on tilted 2% ramp (incl. borders)
@@ -2066,6 +2071,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
         st = np.full((ny, nx), 6.0, dtype=np.float32)  # clay-loam
         st[:, 4:] = 0.0
         q_raw = np.full((4, ny, nx), 0.14, dtype=np.float32)
+        q_raw[:, :, 0] = 0.07  # col 0 is arid desert soil (<= 0.08 -> 0-ULP untouched)
         q_raw[:, :, 4:] = 0.0
         gvf_ref = np.full((ny, nx), 0.18, dtype=np.float32)
         sig_ref = np.full((ny, nx), 12.5, dtype=np.float32)
@@ -2182,6 +2188,207 @@ class TestPythonV5Pipeline(unittest.TestCase):
         self.assertIn("v538_lbc_cache", nb9_txt)
         self.assertIn("boost_obs_cache_v538", nb9_txt)
         self.assertIn("runs_v539", nb9_txt)
+
+    def test_v540_bucket4_atms_gpsipw_buoy_static_geo_s7b_z10_and_notebook(self) -> None:
+        """Verify ECHO v5.4.0 Bucket 4: ATMS enum, MADIS GPS-IPW, buoy wind, static_geo, S7b, z1=10m & v540 nb."""
+        scripts_dir = str(REPO_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import colab_v53_prep_boost
+        import grid as echo_grid
+        import verify as echo_verify
+
+        cyc = datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)
+        bbox = (25.0, -110.0, 50.0, -65.0)
+
+        # (1) ATMS LandSeaMask 8-bit category enum: {0, 6, 7} = ocean (window channels kept!),
+        #     {1, 2, 3, 4, 5} = land/coast/inland water (window channels screened!).
+        n_scan, n_beam = 2, 20
+        lat = np.full((n_scan, n_beam), 32.0, dtype=np.float64)
+        lon = np.linspace(-92.0, -78.0, n_beam, dtype=np.float64)[None, :].repeat(n_scan, axis=0)
+        zen = np.full((n_scan, n_beam), 15.0, dtype=np.float64)
+        bt = np.full((n_scan, n_beam, 22), 250.0, dtype=np.float64)
+        # Beam 8 = Deep Ocean (7), Beam 9 = Moderate Ocean (6), Beam 10 = Shallow Ocean (0), Beam 11 = Land (1)
+        lsm = np.ones((n_scan, n_beam), dtype=np.float64)
+        lsm[:, 8] = 7.0
+        lsm[:, 9] = 6.0
+        lsm[:, 10] = 0.0
+        lsm[:, 11] = 1.0
+        atms_rows = fetch_obs.parse_atms_sdr_dataset(
+            {"Latitude": lat, "Longitude": lon, "SatelliteZenithAngle": zen, "BrightnessTemperature": bt, "LandSeaMask": lsm},
+            bbox, satellite="N20", cycle_utc=cyc, scan_utc=cyc, thin_km=5.0, edge_skip=6,
+        )
+        ocean_win = [r for r in atms_rows if r["land_mask"] == 0.0 and int(r["z_m"]) in (0, 1, 2, 4)]
+        land_win = [r for r in atms_rows if r["land_mask"] == 1.0 and int(r["z_m"]) in (0, 1, 2, 4)]
+        self.assertGreater(len(ocean_win), 0, "ATMS ocean enum {0, 6, 7} must retain window channels!")
+        self.assertEqual(len(land_win), 0, "ATMS land/coast enum must screen window channels!")
+
+        # (2) NOAA MADIS LDAD/gpsmet NetCDF parser (cm -> mm conversion, PWAT type, station dedup)
+        self.assertIn("LDAD/gpsmet/netCDF", fetch_obs.GPS_IPW_API_URL)
+        class _FakeVar:
+            def __init__(self, arr, units=""):
+                self._a = np.asarray(arr)
+                self.units = units
+            def __getitem__(self, item):
+                return self._a[item]
+        t_ep = cyc.timestamp()
+        fake_gps_ds = {
+            "latitude": _FakeVar([35.2, 35.2, 40.0]),
+            "longitude": _FakeVar([-97.4, -97.4, -85.0]),
+            "elevation": _FakeVar([350.0, 350.0, 210.0]),
+            "stationId": _FakeVar([b"LMNO", b"LMNO", b"INDD"]),
+            "observationTime": _FakeVar([t_ep - 600.0, t_ep - 120.0, t_ep + 300.0]),
+            "precipWater": _FakeVar([2.40, 2.55, 1.80], units="cm"),
+            "precipWaterDD": _FakeVar([b"V", b"V", b"S"]),
+        }
+        gps_rows = fetch_obs.parse_madis_gpsmet_dataset(fake_gps_ds, bbox, cyc, window_min=45)
+        self.assertEqual(len(gps_rows), 2)
+        by_sid = {r["station_id"]: r for r in gps_rows}
+        self.assertEqual(by_sid["GPS_LMNO"]["type"], "PWAT")
+        self.assertAlmostEqual(by_sid["GPS_LMNO"]["value"], 25.5, places=2)
+        self.assertAlmostEqual(by_sid["GPS_INDD"]["value"], 18.0, places=2)
+
+        # (3) Logarithmic marine buoy / C-MAN wind height reduction to 10 m
+        w10_cman = fetch_obs.reduce_marine_wind_to_10m(12.0, 25.0)
+        self.assertLess(w10_cman, 11.2)
+        self.assertGreater(w10_cman, 10.5)
+        self.assertAlmostEqual(fetch_obs.reduce_marine_wind_to_10m(10.0, 10.0), 10.0, places=6)
+        fake_mar_ds = type("_FakeDS", (), {"variables": {
+            "latitude": _FakeVar([40.45, 36.00]),
+            "longitude": _FakeVar([-73.80, -74.50]),
+            "elevation": _FakeVar([28.0, 0.0]),
+            "stationId": _FakeVar([b"ALSN6", b"44014"]),
+            "observationTime": _FakeVar([t_ep, t_ep]),
+            "windDir": _FakeVar([180.0, 180.0]),
+            "windSpeed": _FakeVar([12.0, 12.0]),
+            "windDirDD": _FakeVar([b"V", b"V"]),
+            "windSpeedDD": _FakeVar([b"V", b"V"]),
+        }})()
+        mar_rows = fetch_obs.parse_madis_netcdf_dataset(fake_mar_ds, "maritime", bbox, cyc, window_min=30)
+        v_cman = [r for r in mar_rows if r["station_id"] == "BUOY_ALSN6" and r["type"] == "V10m"][0]
+        v_buoy = [r for r in mar_rows if r["station_id"] == "BUOY_44014" and r["type"] == "V10m"][0]
+        self.assertLess(abs(v_cman["value"]), 11.2)  # 28 m tower reduced to 10 m
+        self.assertGreaterEqual(v_cman["error_std"], 2.2)
+        self.assertAlmostEqual(abs(v_buoy["value"]), 12.0, places=2)  # 10 m buoy untouched
+
+        # (4) static_geo: decoupled hydraulic soil_avail + airport/suburb urban_frac <= 0.55
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            lat_1d = np.linspace(24.0, 50.0, 27, dtype=np.float32)
+            lon_1d = np.linspace(-105.0, -75.0, 31, dtype=np.float32)
+            ny_lc, nx_lc = len(lat_1d), len(lon_1d)
+            np.savez_compressed(
+                str(cdir / "na_landcover_1km.npz"),
+                lat=lat_1d, lon=lon_1d,
+                z0_sum_u8=np.full((ny_lc, nx_lc), 140, dtype=np.uint8),
+                z0_win_u8=np.full((ny_lc, nx_lc), 90, dtype=np.uint8),
+                soil_sum_u8=np.full((ny_lc, nx_lc), int(round(0.45 * 250)), dtype=np.uint8),
+                soil_win_u8=np.full((ny_lc, nx_lc), int(round(0.22 * 250)), dtype=np.uint8),
+                emiss_sum_u8=np.full((ny_lc, nx_lc), 162, dtype=np.uint8),
+                emiss_win_u8=np.full((ny_lc, nx_lc), 112, dtype=np.uint8),
+                alb_sum_u8=np.full((ny_lc, nx_lc), 45, dtype=np.uint8),
+                alb_win_u8=np.full((ny_lc, nx_lc), 58, dtype=np.uint8),
+                veg_sum_u8=np.full((ny_lc, nx_lc), 195, dtype=np.uint8),
+                veg_win_u8=np.full((ny_lc, nx_lc), 45, dtype=np.uint8),
+                dom_class_u8=np.full((ny_lc, nx_lc), 6, dtype=np.uint8),
+            )
+            la2 = np.full((6, 6), 35.0, dtype=np.float32)
+            lo2 = np.full((6, 6), -95.0, dtype=np.float32)
+            lm2 = np.ones((6, 6), dtype=np.float32)
+            ht2 = np.full((6, 6), 200.0, dtype=np.float32)
+            um2 = np.zeros((6, 6), dtype=np.float32)
+            um2[2:4, 2:4] = 1.0  # small airport/suburban patch (dom_class=6 -> earthenv_urban=0)
+            res_win = static_geo.classify_na_biome_surface_params(
+                la2, lo2, lm2, ht2, urban_mask=um2, cache_dir=cdir, cycle_utc=cyc
+            )
+            # Hydraulic soil_avail stays 0.45 on rural grassland in December (decoupled from winter g(lat, doy)!)
+            self.assertAlmostEqual(float(res_win["soil_avail"][0, 0]), 0.45, places=2)
+            # Airport/grassland urban patch capped <= 0.55!
+            self.assertLessEqual(float(np.max(res_win["urban_frac"])), 0.55 + 1e-6)
+
+        # (5) Single-count ISBA->USDA S7b (w_blend=0.35, wetness-weighted, independent of soil_avail)
+        lm_s = np.ones((2, 3), dtype=np.float32)
+        lm_s[0, 2] = 0.0  # water
+        st_s = np.full((2, 3), 4.0, dtype=np.float32)
+        sa_s = np.full((2, 3), 0.20, dtype=np.float32)  # < 0.25 winter grassland
+        q_s = np.array([[0.07, 0.18, 0.18], [0.18, 0.18, 0.40]], dtype=np.float32)
+        smap_m = np.zeros((2, 3), dtype=bool)
+        smap_m[1, 1] = True
+        q_out_s = fetch_drivers.calibrate_driver_isba_to_usda_soil_moisture(
+            q_s, lm_s, soil_type=st_s, soil_avail=sa_s, smap_valid_mask=smap_m
+        )
+        self.assertEqual(q_out_s[0, 0], q_s[0, 0])  # arid q<=0.08 untouched (0-ULP)
+        self.assertEqual(q_out_s[0, 2], q_s[0, 2])  # water untouched (0-ULP)
+        self.assertEqual(q_out_s[1, 1], q_s[1, 1])  # SMAP untouched (0-ULP)
+        self.assertEqual(q_out_s[1, 2], q_s[1, 2])  # rain-wet untouched (0-ULP)
+        # Moist land (q=0.18) calibrated with w_blend=0.35 even when soil_avail=0.20!
+        exp_q = 0.65 * 0.18 + 0.35 * (0.10 + ((0.18 - 0.06) / 0.16) * 0.26)
+        self.assertAlmostEqual(float(q_out_s[0, 1]), exp_q, places=5)
+
+        # (6) Exact z_1 = 10.0 m (dz_0 = 20.0 m) vertical grid sync across grid.py and verify.py
+        preset_conus = echo_grid.PRESETS["hrrr_hrdps_2km"]
+        coords_c = echo_grid.build_grid_coords(preset_conus)
+        zw_g = coords_c["zeta_w"]
+        zw_v = echo_verify._compute_zeta_w(preset_conus.nz, preset_conus.z_top, preset_conus.dz_stretch)
+        self.assertAlmostEqual(float(zw_g[1] - zw_g[0]), 20.0, places=4)
+        self.assertAlmostEqual(float(coords_c["zeta_s"][0]), 10.0, places=4)
+        np.testing.assert_allclose(zw_g, zw_v, rtol=0.0, atol=1e-12)
+
+        # (7) colab_v53_prep_boost v540_grid_z10 guard & _repo_root
+        self.assertTrue(colab_v53_prep_boost._repo_root.is_dir())
+        with tempfile.TemporaryDirectory() as td:
+            p_old = Path(td) / "old_init.nc"
+            p_new = Path(td) / "new_init.nc"
+            with _FakeNCDataset(str(p_old), "w") as ds:
+                ds.v539_init_repaired = np.int32(1)
+            with _FakeNCDataset(str(p_new), "w") as ds:
+                ds.v540_grid_z10 = np.int32(1)
+                ds.v540_init_repaired = np.int32(1)
+            self.assertFalse(colab_v53_prep_boost.is_v540_grid_z10_compatible(p_old, dataset_cls=_FakeNCDataset))
+            self.assertTrue(colab_v53_prep_boost.is_v540_grid_z10_compatible(p_new, dataset_cls=_FakeNCDataset))
+
+        # (8) Verifier #300 regression checks: bytes .units + fill value in GPS-IPW,
+        #     Lake Ontario buoy (ev=74.7 m MSL) NOT reduced, reduce_marine_wind_to_10m(10.0, None),
+        #     and fractional coastal land_mask=0.25 populated without water sentinels
+        fake_gps_bytes = {
+            "latitude": _FakeVar([35.2, 36.0]),
+            "longitude": _FakeVar([-97.4, -96.0]),
+            "elevation": _FakeVar([350.0, 300.0]),
+            "stationId": _FakeVar([b"OK01", b"OK02"]),
+            "observationTime": _FakeVar([t_ep, t_ep]),
+            "precipWater": _FakeVar([0.025, 99999.0], units=b"m"),
+            "precipWaterDD": _FakeVar([b"V", b"V"]),
+        }
+        gps_b_rows = fetch_obs.parse_madis_gpsmet_dataset(fake_gps_bytes, bbox, cyc, window_min=45)
+        self.assertEqual(len(gps_b_rows), 1)
+        self.assertAlmostEqual(gps_b_rows[0]["value"], 25.0, places=2)
+
+        self.assertEqual(fetch_obs.reduce_marine_wind_to_10m(10.0, None), 10.0)
+        fake_gl_ds = type("_FakeDS", (), {"variables": {
+            "latitude": _FakeVar([43.62]),
+            "longitude": _FakeVar([-77.40]),
+            "elevation": _FakeVar([74.7]),  # Lake Ontario MSL elevation — standard 3m buoy!
+            "stationId": _FakeVar([b"45012"]),
+            "observationTime": _FakeVar([t_ep]),
+            "windDir": _FakeVar([180.0]),
+            "windSpeed": _FakeVar([10.0]),
+            "windDirDD": _FakeVar([b"V"]),
+            "windSpeedDD": _FakeVar([b"V"]),
+        }})()
+        gl_rows = fetch_obs.parse_madis_netcdf_dataset(fake_gl_ds, "maritime", bbox, cyc, window_min=30)
+        v_gl = [r for r in gl_rows if r["type"] == "V10m"][0]
+        self.assertAlmostEqual(abs(v_gl["value"]), 10.0, places=3)
+        self.assertAlmostEqual(v_gl["error_std"], 1.2, places=3)
+
+        lm_c = np.array([[0.0, 0.25, 1.0], [0.0, 0.25, 1.0]], dtype=np.float32)
+        la_c = np.full((2, 3), 35.0, dtype=np.float32)
+        lo_c = np.full((2, 3), -76.0, dtype=np.float32)
+        ht_c = np.where(lm_c > 0.01, 10.0, 0.0).astype(np.float32)
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(static_geo, "_load_or_build_na_landcover", return_value=None):
+                geo_c = static_geo.classify_na_biome_surface_params(la_c, lo_c, lm_c, ht_c, cache_dir=td)
+        self.assertGreater(float(geo_c["z0_land"][0, 1]), 0.01)
+        self.assertAlmostEqual(float(geo_c["z0_land"][0, 0]), 0.001, places=6)
 
 
 if __name__ == "__main__":
