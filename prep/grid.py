@@ -32,6 +32,18 @@ PRESETS: dict[str, GridPreset] = {
         dx=2000.0, dy=2000.0, z_top=32000.0, dz_stretch=2.2,
         ref_lat=46.0, ref_lon=-97.0, truelat1=35.0, truelat2=57.0,
     ),
+    "hrrr_conus_2km": GridPreset(
+        name="hrrr_conus_2km",
+        nx=2688, ny=1600, nz=60,
+        dx=2000.0, dy=2000.0, z_top=32000.0, dz_stretch=2.2,
+        ref_lat=38.5, ref_lon=-97.5, truelat1=38.5, truelat2=38.5,
+    ),
+    "canada_severe_2km": GridPreset(
+        name="canada_severe_2km",
+        nx=2432, ny=1152, nz=60,
+        dx=2000.0, dy=2000.0, z_top=32000.0, dz_stretch=2.2,
+        ref_lat=49.5, ref_lon=-92.0, truelat1=44.0, truelat2=56.0,
+    ),
     "hrrr_hrdps_mini": GridPreset(
         name="hrrr_hrdps_mini",
         nx=64, ny=64, nz=40,

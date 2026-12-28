@@ -321,6 +321,31 @@ struct GridConfig {
         return cfg;
     }
 
+    // Exact HRRR-sized CONUS 2 km uniform domain (5,376 x 3,200 km, 258.05M cells, ~1.9x faster than hrrr_hrdps_2km)
+    static GridConfig hrrr_conus_2km(int ensemble_members = 1) {
+        GridConfig cfg = hrrr_hrdps_2km(ensemble_members);
+        cfg.nx = 2688;
+        cfg.ny = 1600;
+        cfg.ref_lat = 38.5;
+        cfg.ref_lon = -97.5;
+        cfg.truelat1 = 38.5;
+        cfg.truelat2 = 38.5;
+        return cfg;
+    }
+
+    // Canadian Severe Weather 2 km uniform domain (4,864 x 2,304 km, 168.1M cells, ~19 GiB / 4-member on 1x Blackwell):
+    // Covers Vancouver & Alberta Hail Alley across the Prairies, Great Lakes, ON/QC, and Maritimes + US Northern Plains inflow.
+    static GridConfig canada_severe_2km(int ensemble_members = 1) {
+        GridConfig cfg = hrrr_hrdps_2km(ensemble_members);
+        cfg.nx = 2432;
+        cfg.ny = 1152;
+        cfg.ref_lat = 49.5;
+        cfg.ref_lon = -92.0;
+        cfg.truelat1 = 44.0;
+        cfg.truelat2 = 56.0;
+        return cfg;
+    }
+
     ECHO_INLINE int nx_tot() const { return nx + 2 * ng; }
     ECHO_INLINE int ny_tot() const { return ny + 2 * ng; }
 };
