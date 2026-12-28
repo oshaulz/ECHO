@@ -2058,10 +2058,19 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
             // 1A. Warm-Rain Processes (Khairoutdinov & Kogan 2000)
             if (qc_k > q_tiny) {
                 Real nc_cm3 = Kokkos::max(Real(10.0), Kokkos::min(Real(2000.0), nc_k * rho * Real(1.0e-6)));
-                Real auto_rate = Real(1350.0) * fast_pow_pos(qc_k, Real(2.47)) *
-                                 fast_pow_pos(nc_cm3, Real(-1.79));
-                if (spp_auto_m != Real(1.0)) auto_rate *= spp_auto_m;
-                Real dq_auto = Kokkos::min(qc_k, auto_rate * dt_r);
+                // v5.4.1: Smooth C1 Hermite cloud-water autoconversion onset taper over
+                // [0.5e-4, 2.0e-4] kg/kg (Berry/Kessler collision-coalescence threshold):
+                // stops trace moist-PBL/stratus qc from precipitating into spurious warm rain
+                // while keeping convective/deep clouds (qc >= 2e-4) 0-ULP identical to KK2000.
+                Real dq_auto = Real(0.0);
+                if (qc_k > Real(0.5e-4)) {
+                    const Real t_ac = Kokkos::min(Real(1.0), (qc_k - Real(0.5e-4)) / Real(1.5e-4));
+                    const Real f_ac = t_ac * t_ac * (Real(3.0) - Real(2.0) * t_ac);
+                    Real auto_rate = f_ac * Real(1350.0) * fast_pow_pos(qc_k, Real(2.47)) *
+                                     fast_pow_pos(nc_cm3, Real(-1.79));
+                    if (spp_auto_m != Real(1.0)) auto_rate *= spp_auto_m;
+                    dq_auto = Kokkos::min(qc_k, auto_rate * dt_r);
+                }
 
                 Real dq_accr = Real(0.0);
                 if (qr_k > q_tiny) {

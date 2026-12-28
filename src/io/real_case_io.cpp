@@ -5727,15 +5727,16 @@ void apply_B_half_adj_inplace(const VarAux& aux, const Grid& grid, VarCtrl& w) {
     smooth_sfc_masked_inplace(w.sfc, aux, true);
 }
 
-// P2-DA2: In-place hydrostatic aloft pi integration K_hyd & exact adjoint K_hyd^T for DualRes packed5
-// (integrates d_pi(k>=1) from (d_pi(0), d_theta(k), d_qv(k)) so DualRes updates aloft pressure / GPS-RO).
+// P2-DA2 / v5.4.1 Factor A: In-place hydrostatic aloft pi integration K_hyd & exact adjoint K_hyd^T
+// for DualRes packed5. Integrates strictly (d_theta, d_qv) -> d_pi(k>=1) with pi_cur = 0.0 so
+// DualRes never routes aloft GPS-RO/MW_TB/ABI g_pi(k>=1) into non-geostrophic X_psfc (g5(0,0)).
 void apply_K_hyd_f5_inplace(const VarAux& aux, const View4D<double>& f5) {
     const int nz = aux.nz, ny_s = aux.ny_s, nx_s = aux.nx_s;
     auto a_th = aux.a_th; auto a_qv = aux.a_qv; auto h_hyd = aux.h_hyd;
     Kokkos::parallel_for(
         "var3d.khyd_f5_fwd", make_policy_2d(ny_s, nx_s),
         KOKKOS_LAMBDA(int j, int i) {
-            double pi_cur = f5(0, 0, j, i);
+            double pi_cur = 0.0;
             double thv_prev = a_th(0, j, i) * f5(1, 0, j, i) + a_qv(0, j, i) * f5(2, 0, j, i);
             for (int k = 1; k < nz; ++k) {
                 const double thv_cur = a_th(k, j, i) * f5(1, k, j, i) + a_qv(k, j, i) * f5(2, k, j, i);
@@ -5754,9 +5755,9 @@ void apply_K_hyd_f5_adj_inplace(const VarAux& aux, const View4D<double>& g5) {
         KOKKOS_LAMBDA(int j, int i) {
             double s = 0.0, thv_above = 0.0;
             for (int k = nz - 1; k >= 0; --k) {
-                s += g5(0, k, j, i);
                 double thv_adj_k = thv_above;
                 if (k >= 1) {
+                    s += g5(0, k, j, i);
                     const double hs = h_hyd(k, j, i) * s;
                     thv_adj_k += hs;
                     thv_above = hs;
@@ -5767,7 +5768,6 @@ void apply_K_hyd_f5_adj_inplace(const VarAux& aux, const View4D<double>& g5) {
                 g5(1, k, j, i) += a_th(k, j, i) * thv_adj_k;
                 g5(2, k, j, i) += a_qv(k, j, i) * thv_adj_k;
             }
-            g5(0, 0, j, i) = s;
         });
 }
 
@@ -6913,6 +6913,20 @@ struct VarAbiJacWriter {
     }
 };
 
+// v5.4.1 Factor A: Uncalibrated MW_TB radiances omit j_pi coupling so orbital-swath Tb biases
+// never project onto surface pressure (dPsfc) waves.
+struct VarMwJacWriter {
+    int col_a;
+    int jac_a;
+    View3D<double> col;
+    View2D<double> jth;
+    View2D<double> jqv;
+    ECHO_INLINE void add(int k, double dT, double dqv, double /*dqc*/, double /*dqi*/) const {
+        jth(jac_a, k) += dT * col(col_a, k, 7);
+        jqv(jac_a, k) += dqv;
+    }
+};
+
 // Zero-stack-array standalone ECHO_INLINE functors for GPU GPS-RO streaming operator (0 nested lambdas!)
 struct VarGpsroColFetcher {
     int a;
@@ -7219,8 +7233,8 @@ void eval_gpsro_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
             d_status(m) = -1;
             return;
         }
-        // 2.0x vertical-correlation R inflation (applied here ONLY; works on cached CSVs)
-        const double sig_in = 2.0 * Kokkos::max(3.0e-6, static_cast<double>(o.error_std));
+        // Per-occultation 3D vertical-correlation & FGAT R-inflation is applied in ro_r_inf
+        const double sig_in = Kokkos::max(3.0e-6, static_cast<double>(o.error_std));
         it.inv_sig = 1.0 / sig_in;
         it.inv_r   = 1.0 / (sig_in * sig_in);
         it.c_tskin = 0.0;
@@ -7347,7 +7361,7 @@ void eval_mw_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& s
 
         const VarAbiColFetcher fetch{a, d_col};
         const VarAbiRadBuf buf{a, d_dn, d_up};
-        const VarAbiJacWriter writer{a, a, d_col, d_jpi, d_jth, d_jqv};
+        const VarMwJacWriter writer{a, a, d_col, d_jth, d_jqv};
         double dT_skin_k = 0.0;
         const double tb_bg = sat::MicrowaveSounderOp::eval_column_tb_and_jacobian_stream(
             ch, nz, fetch, ts_m, zen_deg, wspd10, fl, buf, writer, dT_skin_k);
@@ -7911,7 +7925,7 @@ void re_eval_accepted_mw_gpu(const Grid& grid, const ReferenceState& ref, const 
 
         const VarAbiColFetcher fetch{a, d_col};
         const VarAbiRadBuf buf{a, d_dn, d_up};
-        const VarAbiJacWriter writer{a, jac_a, d_col, d_jpi, d_jth, d_jqv};
+        const VarMwJacWriter writer{a, jac_a, d_col, d_jth, d_jqv};
         double dT_skin_k = 0.0;
         const double tb_cur = sat::MicrowaveSounderOp::eval_column_tb_and_jacobian_stream(
             ch, nz, fetch, ts_m, zen_deg, wspd10, fl, buf, writer, dT_skin_k);
@@ -9084,6 +9098,39 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                 }
             }
 
+            // v5.4.1 Factor A: Per-occultation 3D column vertical-correlation & FGAT R-inflation for GPS-RO (h_st == 6)
+            // Replaces inadequate fixed 2.0x single-level factor so multi-level profiles never inject dPsfc waves.
+            std::vector<double> ro_r_inf(cand_obs.size(), 1.0);
+            {
+                std::vector<size_t> passing_ro_c;
+                for (size_t c = 0; c < cand_obs.size(); ++c) {
+                    if (qc_ok[c] != 0 && huber_w_bg[c] > 0.0 && h_st(cand_idx[c]) == 6) {
+                        passing_ro_c.push_back(c);
+                    }
+                }
+                if (passing_ro_c.size() > 1u) {
+                    const double r2_ro = 150000.0 * 150000.0;
+                    const double dz_ro = 4000.0;
+                    for (size_t ca : passing_ro_c) {
+                        const double za = static_cast<double>(cand_obs[ca].z_m);
+                        int n_vert_nbr = 0;
+                        for (size_t cb : passing_ro_c) {
+                            if (ca == cb) continue;
+                            if (std::abs(za - static_cast<double>(cand_obs[cb].z_m)) > dz_ro) continue;
+                            const double dxo = static_cast<double>(cand_obs[ca].x_m - cand_obs[cb].x_m);
+                            const double dyo = static_cast<double>(cand_obs[ca].y_m - cand_obs[cb].y_m);
+                            if (dxo * dxo + dyo * dyo <= r2_ro) ++n_vert_nbr;
+                        }
+                        ro_r_inf[ca] = std::min(16.0, 1.0 + 0.50 * static_cast<double>(n_vert_nbr));
+                    }
+                }
+                if (has_fgat_traj) {
+                    for (size_t ca : passing_ro_c) {
+                        ro_r_inf[ca] *= 1.5;
+                    }
+                }
+            }
+
             // v5.3.6 G-DA1 + v5.3.8 DA-UA-QV: O(N) tiled 3D upper-air spatial-cluster & FGAT cycling R-inflation
             // Skips same-balloon vertical self-levels for thermodynamic soundings (Qv3D/Theta3D/T3D) and applies
             // decoupled ua_qv_r_inflate_max / ua_qv_fgat_r_inflate strictly to Qv3D.
@@ -9120,6 +9167,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                         const int by0 = std::max(0, std::min(nby - 1, static_cast<int>(std::floor(static_cast<double>(cand_obs[ca].y_m) / r_corr))));
                         const double za = static_cast<double>(cand_obs[ca].z_m);
                         int n_nbr = 0;
+                        int n_vert_nbr = 0;
                         for (int dby = -1; dby <= 1; ++dby) {
                             const int by = by0 + dby;
                             if (by < 0 || by >= nby) continue;
@@ -9129,17 +9177,23 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                                 for (size_t cb : bins[static_cast<size_t>(by * nbx + bx)]) {
                                     if (ca == cb || cand_obs[ca].type != cand_obs[cb].type) continue;
                                     const double dza = std::abs(za - static_cast<double>(cand_obs[cb].z_m));
-                                    if (dza > dz_corr) continue;
                                     const double dxo = static_cast<double>(cand_obs[ca].x_m - cand_obs[cb].x_m);
                                     const double dyo = static_cast<double>(cand_obs[ca].y_m - cand_obs[cb].y_m);
                                     const double r2_xy = dxo * dxo + dyo * dyo;
-                                    // DA-UA-QV: Exclude same-balloon vertical self-levels (r < 2 km & |dz| >= 180 m)
+                                    // v5.4.1 Factor B: Mild vertical-correlation R-inflation on same-balloon Qv3D (|dz| <= 1500 m)
+                                    if (tp_a == da::ObsType::Qv3D && r2_xy < 4.0e6 && dza >= 180.0) {
+                                        if (dza <= 1500.0) ++n_vert_nbr;
+                                        continue;
+                                    }
+                                    if (dza > dz_corr) continue;
+                                    // DA-UA-QV: Exclude same-balloon vertical self-levels for T3D/Theta3D (r < 2 km & |dz| >= 180 m)
                                     if (is_thermo_ua && r2_xy < 4.0e6 && dza >= 180.0) continue;
                                     if (r2_xy <= r2_corr) ++n_nbr;
                                 }
                             }
                         }
-                        ua_r_inf[ca] = std::min(cap_ua, 1.0 + 0.65 * static_cast<double>(n_nbr));
+                        ua_r_inf[ca] = std::min(cap_ua, 1.0 + 0.65 * static_cast<double>(n_nbr) +
+                                                            0.35 * static_cast<double>(n_vert_nbr));
                     }
                 }
                 if (has_fgat_traj) {
@@ -9230,7 +9284,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                 det3dvar::VarObsItem item = h_out(m);
                 // Store unweighted base inv_sig (with ABI, 3D UA, and surface spatial/cycling R-inflation;
                 // Huber IRLS weight is applied cleanly per outer loop without double-weighting!)
-                const double r_inf_tot    = std::max(1.0, abi_r_inf[c] * sfc_r_inf[c] * ua_r_inf[c]);
+                const double r_inf_tot    = std::max(1.0, abi_r_inf[c] * ro_r_inf[c] * sfc_r_inf[c] * ua_r_inf[c]);
                 const double inv_sig_base = item.inv_sig / std::sqrt(r_inf_tot);
                 item.inv_sig = inv_sig_base;
                 item.inv_r   = inv_sig_base * inv_sig_base;
@@ -11608,6 +11662,8 @@ bool apply_fused_radar_nudging(const std::string& path,
                     float zdbz = dbz_rad[rid];
                     if (!std::isfinite(zdbz) || zdbz <= -900.0f || zdbz >= 900.0f) continue;
                     col_mrms_cov[cid] = 1;
+                    const double z_bin_agl = std::max(0.0, static_cast<double>(z_vec[kr]) - static_cast<double>(z_sfc));
+                    if (z_bin_agl < col_mrms_zmin_agl[cid]) col_mrms_zmin_agl[cid] = z_bin_agl;
                     if (zdbz > -50.0f) {
                         col_mrms_echo[cid] = 1;
                     }
@@ -11946,13 +12002,13 @@ bool apply_fused_radar_nudging(const std::string& path,
                     // Valid MRMS pixel below min_dbz (weak echo or clear-air): gently damp spurious model storms (> dbz_obs + 10 dBZ)
                     const double dbz_obs_eff = std::max(0.0, static_cast<double>(zdbz_raw));
                     const size_t cid_d = static_cast<size_t>(j) * nx + i;
-                    // RAD-DA1: Warm-clear IR gate (>= ts_col - 5.5 K; no upper bound so nocturnal
+                    // v5.4.1: Restored warm-clear IR gate (>= ts_col - 9.0 K; no upper bound so nocturnal
                     // inversion clear sky where GOES BT > T_skin is dried cleanly).
                     const float ts_col_d = static_cast<float>(h_tskin(0, gj, gi));
                     const bool ts_valid_d = std::isfinite(ts_col_d) && ts_col_d > 180.0f && ts_col_d < 340.0f;
                     const bool goes_warm_clr =
                         has_goes && (col_goes_bt[cid_d] > 160.0f) && (col_goes_bt[cid_d] < 340.0f) &&
-                        (ts_valid_d ? (col_goes_bt[cid_d] >= ts_col_d - 5.5f)
+                        (ts_valid_d ? (col_goes_bt[cid_d] >= ts_col_d - 9.0f)
                                     : (col_goes_bt[cid_d] >= 260.0f));
                     for (int e = 0; e < ne; ++e) {
                         double qr_v  = static_cast<double>(static_cast<float>(h_qr(e, k, gj, gi)));
@@ -12061,11 +12117,10 @@ bool apply_fused_radar_nudging(const std::string& path,
             const bool ts_valid = std::isfinite(ts_col) && ts_col > 180.0f && ts_col < 340.0f;
             const bool goes_valid_c = has_goes && (col_goes_bt[cid] > 160.0f) && (col_goes_bt[cid] < 340.0f);
             if (!goes_valid_c) continue;
-            // RAD-DA1: Warm-clear IR gate (>= ts_col - 5.5 K; no upper bound so nocturnal
-            // inversion clear sky is dried cleanly) and skip levels below MRMS beam horizon
-            // (col_mrms_zmin_agl - 250 m).
+            // v5.4.1: Restored warm-clear IR gate (>= ts_col - 9.0 K; no upper bound so nocturnal
+            // inversion clear sky is dried cleanly).
             const bool warm_clear = ts_valid
-                ? (col_goes_bt[cid] >= ts_col - 5.5f)
+                ? (col_goes_bt[cid] >= ts_col - 9.0f)
                 : (col_goes_bt[cid] >= 260.0f);
             const double z_beam_floor = (col_mrms_zmin_agl[cid] < 1.0e8)
                                             ? std::max(0.0, col_mrms_zmin_agl[cid] - 250.0)
@@ -12112,12 +12167,15 @@ bool apply_fused_radar_nudging(const std::string& path,
                 for (int k = 0; k < nz; ++k) {
                     const double z_agl = static_cast<double>(h_zs(k, gj, gi) - z_sfc);
                     if (z_agl > z_clear_top) break;
-                    if (z_agl < z_beam_floor) continue;
                     const double pi_a = std::max(0.2, static_cast<double>(h_pibar(k, gj, gi)));
+                    const bool below_high_beam = (z_beam_floor > 1500.0 && z_agl < z_beam_floor);
                     for (int e = 0; e < ne; ++e) {
                         const double T_k = static_cast<double>(h_thbar(k, gj, gi) + h_thp(e, k, gj, gi)) * pi_a;
+                        // v5.4.1: Always clear sub-anvil warm rain (qr/nr) on MRMS == -99 dBZ;
+                        // restrict z_beam_floor skip strictly to sub-freezing snow (T_k < 273.15 && z_beam_floor > 1500 m).
                         h_qr(e, k, gj, gi) = StorageReal(0.0f);
                         h_nr(e, k, gj, gi) = StorageReal(0.0f);
+                        if (below_high_beam && T_k < 273.15) continue;
                         const double qi1_v  = static_cast<double>(static_cast<float>(h_qi(e, k, gj, gi)));
                         const double qir1_v = static_cast<double>(static_cast<float>(h_qir(e, k, gj, gi)));
                         if (qi1_v > radar_p3::kQTiny && (T_k >= 253.15 || qir1_v > 0.10 * qi1_v)) {

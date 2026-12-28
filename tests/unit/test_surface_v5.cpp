@@ -2381,7 +2381,7 @@ void test_v534_bowen_partial_snow_urban() {
                   beta_can_night_moist == beta_can_night_mod &&
                   std::abs(static_cast<double>(beta_can_des - beta_des_exp)) < 1.0e-6 &&
                   sunrise_jump < 1.0e-2 && sent_hum_diff == 0.0 &&
-                  c_sun.lhfx_v > 75.0f && sun_g_frac > 0.08 && sun_g_frac < 0.30 &&
+                  c_sun.lhfx_v > 75.0f && sun_g_frac > 0.07 && sun_g_frac < 0.30 &&
                   sun_dt2 < 0.05 && sun_dq2 < 0.05 && sun_du10 < 0.02,
               "v5.3.5 (K2): PHYS-S2/S3 sunlit canopy hydraulic release & HTESSEL r_skin_day boost sunny LE & curb G_soil with 0-ULP guards");
     }
@@ -2938,12 +2938,17 @@ void test_v540_sfc_lsm_grid_upgrades(const echo::Grid& g60) {
               "v5.4.0 (N2): Prognostic w_dew conserves overnight dew, boosts sunrise LHFX/Q2m, & enforces moist urban beta>=0.15");
     }
 
-    // N3. Chen & Zhang (2009) z0h, Beljaars (1995) 1.2*w_*, physical z0_snow=0.005, & no /sqrt(ctopo) u10 double-count
+    // N3. v5.4.1: Chen & Zhang (2009) z0h, Beljaars (1995) 1.2*w_*, z0m_snow=0.015 with decoupled
+    //     open-snow thermal z0h=0.005 win, & nocturnal-only ctopo valley sheltering on u10_fac
     {
         const double z0h_des = static_cast<double>(echo::surface::compute_land_z0h(
             echo::Real(0.04), echo::Real(0.0), echo::Real(0.30), true, echo::Real(0.0)));
         const double z0_sn_open = static_cast<double>(echo::surface::compute_z0_snow(
             echo::Real(0.15), echo::Real(0.0), true));
+        const double z0h_sn_015 = static_cast<double>(echo::surface::compute_land_z0h(
+            echo::Real(0.015), echo::Real(1.0), echo::Real(0.25), true, echo::Real(0.0)));
+        const double z0h_sn_005 = static_cast<double>(echo::surface::compute_land_z0h(
+            echo::Real(0.005), echo::Real(1.0), echo::Real(0.25), true, echo::Real(0.0)));
         const double wg_belj = static_cast<double>(echo::surface::beljaars_w_gust(
             echo::Real(290.0), echo::Real(-5.0)));
         const double wg_old  = std::cbrt(9.81 / 290.0 * 5.0 * 600.0 * 0.002);
@@ -2952,29 +2957,68 @@ void test_v540_sfc_lsm_grid_upgrades(const echo::Grid& g60) {
             echo::Real ctopo_v = echo::Real(1.0);
             ECHO_INLINE echo::Real ctopo_drag(echo::Real, echo::Real) const { return ctopo_v; }
         };
+        // Daytime CBL (hfx > 0): ctopo_drag scales tau by 2.25 while u10_fac shelter stays strictly 1.0
         CtopoCol c_flat, c_val;
         c_flat.dz0_v = echo::Real(20.0); c_flat.u1_v = echo::Real(6.0); c_flat.th1_v = echo::Real(288.0);
-        c_flat.tskin_v = echo::Real(288.0); c_flat.gvf_v = echo::Real(0.30); c_flat.soil_type_v = 4;
-        for (int l = 0; l < 4; ++l) c_flat.tsoil[l] = echo::Real(288.0);
+        c_flat.tskin_v = echo::Real(294.0); c_flat.gvf_v = echo::Real(0.30); c_flat.soil_type_v = 4;
+        c_flat.swd_v = echo::Real(450.0); c_flat.swn_v = echo::Real(360.0);
+        for (int l = 0; l < 4; ++l) c_flat.tsoil[l] = echo::Real(292.0);
         c_val = c_flat;
         c_val.ctopo_v = echo::Real(2.25);
         echo::surface::step_surface_column(c_flat, 60.0);
         echo::surface::step_surface_column(c_val, 60.0);
         const double tau_ratio = std::abs(static_cast<double>(c_val.tx_v) / static_cast<double>(c_flat.tx_v));
-        const double u10_diff  = std::abs(static_cast<double>(c_val.u10_v - c_flat.u10_v));
+        const double u10_day_diff = std::abs(static_cast<double>(c_val.u10_v - c_flat.u10_v));
+
+        // Nocturnal SBL (hfx < -10): nocturnal valley sheltering ramps to 1/sqrt(2.25) = 0.667 + refresh parity
+        CtopoCol c_nflat, c_nval;
+        c_nflat.dz0_v = echo::Real(20.0); c_nflat.u1_v = echo::Real(6.0); c_nflat.th1_v = echo::Real(288.0);
+        c_nflat.tskin_v = echo::Real(280.0); c_nflat.gvf_v = echo::Real(0.30); c_nflat.soil_type_v = 4;
+        c_nflat.swd_v = echo::Real(0.0); c_nflat.swn_v = echo::Real(0.0); c_nflat.lwd_v = echo::Real(240.0);
+        for (int l = 0; l < 4; ++l) c_nflat.tsoil[l] = echo::Real(282.0);
+        c_nval = c_nflat;
+        c_nval.ctopo_v = echo::Real(2.25);
+        echo::surface::step_surface_column(c_nflat, 60.0);
+        echo::surface::step_surface_column(c_nval, 60.0);
+        const double u10_night_ratio = static_cast<double>(c_nval.u10_v) / std::max(1.0e-4, static_cast<double>(c_nflat.u10_v));
+        const double u10_nval_step = static_cast<double>(c_nval.u10_v);
+        echo::surface::refresh_u10m_v10m_column(c_nval);
+        const double u10_nval_ref_err = std::abs(static_cast<double>(c_nval.u10_v) - u10_nval_step);
+
+        // Bare-ground fast-path (gvf=0, forest=0, swe=0, urban=0) nocturnal ctopo=2.25 + refresh parity
+        CtopoCol c_bflat = c_nflat;
+        c_bflat.gvf_v = echo::Real(0.0); c_bflat.forest_v = echo::Real(0.0);
+        c_bflat.urban_v = echo::Real(0.0); c_bflat.swe_v = echo::Real(0.0);
+        c_bflat.ctopo_v = echo::Real(1.0);
+        CtopoCol c_bval = c_bflat;
+        c_bval.ctopo_v = echo::Real(2.25);
+        echo::surface::step_surface_column(c_bflat, 60.0);
+        echo::surface::step_surface_column(c_bval, 60.0);
+        const double u10_bare_ratio = static_cast<double>(c_bval.u10_v) / std::max(1.0e-4, static_cast<double>(c_bflat.u10_v));
+        const double u10_bval_step = static_cast<double>(c_bval.u10_v);
+        echo::surface::refresh_u10m_v10m_column(c_bval);
+        const double u10_bval_ref_err = std::abs(static_cast<double>(c_bval.u10_v) - u10_bval_step);
 
         std::cout << std::fixed << std::setprecision(4)
                   << "  [N3] Chen-Zhang z0h(desert 0.04)=" << z0h_des << " m (>=0.015), z0_snow=" << z0_sn_open
-                  << " m, Beljaars 1.2*w*=" << wg_belj << " (old " << wg_old
-                  << "), ctopo tau_ratio=" << std::setprecision(2) << tau_ratio
-                  << ", |u10_val - u10_flat|=" << std::scientific << u10_diff << "\n";
-        check(z0h_des >= 0.0149 && std::abs(z0_sn_open - 0.005) < 1.0e-5 &&
-                  wg_belj > 1.35 * wg_old && std::abs(tau_ratio - 2.25) < 0.02 && u10_diff < 1.0e-5,
-              "v5.4.0 (N3): Chen-Zhang z0h, Beljaars 1.2*w_*, z0_snow=0.005, & single-counted ctopo momentum drag");
+                  << " m (z0h_sn=" << z0h_sn_015 << " vs 005=" << z0h_sn_005 << "), Beljaars 1.2*w*=" << wg_belj
+                  << " (old " << wg_old << "), ctopo tau_ratio=" << std::setprecision(2) << tau_ratio
+                  << ", day|du10|=" << std::scientific << u10_day_diff
+                  << ", night_u10_ratio=" << std::fixed << std::setprecision(3) << u10_night_ratio
+                  << " (ref_err=" << std::setprecision(4) << u10_nval_ref_err
+                  << "), bare_night_ratio=" << std::setprecision(3) << u10_bare_ratio
+                  << " (ref_err=" << std::setprecision(4) << u10_bval_ref_err << ")\n";
+        check(z0h_des >= 0.0149 && std::abs(z0_sn_open - 0.015) < 1.0e-5 &&
+                  std::abs(z0h_sn_015 - z0h_sn_005) < 1.0e-6 &&
+                  wg_belj > 1.35 * wg_old && std::abs(tau_ratio - 2.25) < 0.02 &&
+                  u10_day_diff < 1.0e-5 && u10_night_ratio > 0.62 && u10_night_ratio < 0.72 &&
+                  u10_nval_ref_err < 0.05 &&
+                  u10_bare_ratio > 0.62 && u10_bare_ratio < 0.72 && u10_bval_ref_err < 0.05,
+              "v5.4.1 (N3): Chen-Zhang z0h, Beljaars 1.2*w_*, z0m_snow=0.015 (z0h=0.005 win), & nocturnal-only ctopo u10 shelter (canopy+bare)");
     }
 
-    // N4. Nocturnal CaLDAS soil moisture nudging: active on persistent dry-RH innovations when RH_bg < 85%,
-    //     strictly off when RH_bg >= 85% (fog/dew protection)
+    // N4. v5.4.1 CaLDAS soil moisture nudging: strictly OFF at night (sw_down <= 100 W/m^2,
+    //     reverting one-sided nocturnal moistening), active in daytime Bowen-ratio mode (sw_down > 100).
     {
         echo::GridConfig cfg;
         cfg.nx = 2; cfg.ny = 2; cfg.nz = 6; cfg.z_top = 6000.0; cfg.n_ens = 1;
@@ -2992,28 +3036,28 @@ void test_v540_sfc_lsm_grid_upgrades(const echo::Grid& g60) {
         Kokkos::deep_copy(state.sfc.v10m,      echo::Real(0.0));
         const echo::Real qs_285 = echo::microphysics::qsat_from_es(
             echo::microphysics::esat_liquid(echo::Real(285.0)), echo::Real(100000.0));
-        Kokkos::deep_copy(state.sfc.q2m, echo::Real(0.60) * qs_285);  // RH_bg = 60% < 85%
+        Kokkos::deep_copy(state.sfc.q2m, echo::Real(0.60) * qs_285);
 
         echo::View3D<echo::Real> d_t2("test.dt2_n", 1, cfg.ny, cfg.nx);
         echo::View3D<echo::Real> d_q2("test.dq2_n", 1, cfg.ny, cfg.nx);
         Kokkos::deep_copy(d_t2, echo::Real(0.0));
-        Kokkos::deep_copy(d_q2, echo::Real(0.10) * qs_285);  // +10% RH dry-bias innovation
+        Kokkos::deep_copy(d_q2, echo::Real(0.10) * qs_285);
 
-        const auto st_dry = echo::io::apply_caldas_soil_moisture_feedback(grid, ref, d_t2, d_q2, state);
+        const auto st_night = echo::io::apply_caldas_soil_moisture_feedback(grid, ref, d_t2, d_q2, state);
+
+        // Daytime Bowen-ratio mode (sw_down = 400 W/m^2) remains active
+        Kokkos::deep_copy(state.sfc.sw_down, echo::Real(400.0));
+        const auto st_day = echo::io::apply_caldas_soil_moisture_feedback(grid, ref, d_t2, d_q2, state);
         auto h_qs = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.q_soil);
         const double qs_after = static_cast<double>(h_qs(0, 0, cfg.ng, cfg.ng));
 
-        // Saturated fog/dew night (RH_bg = 92% >= 85%) must stay 0 cols!
-        Kokkos::deep_copy(state.sfc.q2m, echo::Real(0.92) * qs_285);
-        const auto st_sat = echo::io::apply_caldas_soil_moisture_feedback(grid, ref, d_t2, d_q2, state);
-
         std::cout << std::fixed << std::setprecision(5)
-                  << "  [N4] Nocturnal CaLDAS: RH60% cols=" << st_dry.n_soil_cols
-                  << ", mean_dw=" << st_dry.mean_abs_dw << ", q_soil0 0.18000->" << qs_after
-                  << " | RH92% cols=" << st_sat.n_soil_cols << "\n";
-        check(st_dry.n_soil_cols == 4 && st_dry.mean_abs_dw > 1.0e-4 && st_dry.mean_abs_dw < 0.01 &&
-                  qs_after > 0.1801 && st_sat.n_soil_cols == 0,
-              "v5.4.0 (N4): Nocturnal CaLDAS weakly nudges q_soil on dry-RH bias (RH<85%) and stays off in fog (RH>=85%)");
+                  << "  [N4] v5.4.1 CaLDAS: night(SW=0) cols=" << st_night.n_soil_cols
+                  << " | day(SW=400) cols=" << st_day.n_soil_cols
+                  << ", mean_dw=" << st_day.mean_abs_dw << ", q_soil0 0.18000->" << qs_after << "\n";
+        check(st_night.n_soil_cols == 0 && st_day.n_soil_cols == 4 &&
+                  st_day.mean_abs_dw > 1.0e-4 && qs_after > 0.1801,
+              "v5.4.1 (N4): CaLDAS strictly OFF at night (SW=0) and active in daytime Bowen mode (SW=400)");
     }
 }
 

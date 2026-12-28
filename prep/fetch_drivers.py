@@ -394,7 +394,7 @@ def coastline_preserving_lake_interp(
     if not np.any(valid):
         return (sst_out, ice_out, patched_mask) if return_valid_mask else (sst_out, ice_out)
 
-    water_idx = dst_land_mask < 0.5
+    water_idx = dst_land_mask < 0.99
     if np.any(water_idx):
         lat_ref = float(np.median(dst_lat[water_idx]))
         cos_lat = max(0.15, float(np.cos(np.deg2rad(lat_ref))))
@@ -448,7 +448,10 @@ def coastline_preserving_lake_interp(
                     ice_vals = np.where((d_min > max_water_dist_deg) & (ts_w < 271.5), 1.0, ice_vals)
             patched_mask[water_idx] = True
         sst_out[water_idx] = sst_vals.astype(np.float32)
-        ice_out[water_idx] = ice_vals.astype(np.float32)
+        # Keep ice classification strictly on dominant water (land_mask < 0.5) so coastal land
+        # pixels (0.5 <= lm < 0.99) get real ocean/lake SST without falsely turning into sea/lake ice.
+        ice_water = dst_land_mask[water_idx] < 0.5
+        ice_out[water_idx] = np.where(ice_water, ice_vals, 0.0).astype(np.float32)
     return (sst_out, ice_out, patched_mask) if return_valid_mask else (sst_out, ice_out)
 
 
@@ -1276,23 +1279,23 @@ def calibrate_driver_isba_to_usda_soil_moisture(
     soil_type: np.ndarray | None = None,
     soil_avail: np.ndarray | None = None,
     smap_valid_mask: np.ndarray | None = None,
-    w_blend_max: float = 0.35,
+    w_blend_max: float = 0.50,
 ) -> np.ndarray:
-    """PHYS-S7b (v5.4.0 single-count): Translate moist ECCC GDPS ISBA volumetric soil moisture onto USDA porosity.
+    """PHYS-S7b (v5.4.1 rebalanced): Translate moist ECCC GDPS ISBA volumetric soil moisture onto USDA porosity.
 
     ECCC GDPS ISBA uses a low effective field capacity (`wilt ~ 0.06, fc ~ 0.22`), which leaves
     USDA silt-loam & clay-loam columns (`theta_fc = 0.35..0.41`) artificially moisture-stressed
     whenever NASA SMAP L4 is absent.
-    v5.4.0 rebalance (paired with Bucket 2 retiring PHYS-S7a double-count):
-      - Single-count `w_blend_max = 0.35` (down from 0.65)
-      - `w_sub` based directly on ISBA soil wetness `clip((q_raw - 0.08) / 0.10, 0, 1)` rather
-        than `soil_avail > 0.25`, so moist winter grasslands are not sabotaged by leaf phenology
-        while arid desert soils (`q_raw <= 0.08`) stay 0-ULP bit-identical
+    v5.4.1 rebalance (paired with Bucket 2's 75% PHYS-S7a & moderated seasonal winter `soil_avail`):
+      - `w_blend_max = 0.50` so SE afternoon `Q2m` stays neutral (`~0.0 g/kg`)
+      - `soil_avail`-aware gate `w_sa = clip((soil_avail - 0.25) / 0.16, 0, 1)` combined with
+        ISBA soil wetness `w_wet = clip((q_raw - 0.08) / 0.10, 0, 1)` (`w_sub = w_wet * w_sa`),
+        preventing over-moistening of arid/dormant-winter non-SMAP shrub/grasslands while keeping
+        humid SE soils calibrated
       - 0-ULP bit-identical on water (`land_mask < 0.5`)
       - 0-ULP bypassed on all cells with valid SMAP L4 retrievals (`smap_valid_mask == True`)
       - Monotone `max(q_raw, ...)` so rain-wet soils (`q_raw >= q_usda`) are never dried out.
     """
-    _ = soil_avail  # Kept in signature for caller compatibility; w_sub now uses soil wetness directly
     q_arr = np.asarray(q_soil, dtype=np.float32)
     q_out = q_arr.copy()
 
@@ -1304,6 +1307,12 @@ def calibrate_driver_isba_to_usda_soil_moisture(
         active = active & (~np.asarray(smap_valid_mask, dtype=bool))
     if not np.any(active):
         return q_out
+
+    if soil_avail is not None:
+        sa = np.asarray(soil_avail, dtype=np.float32)
+        w_sa = np.clip((sa - np.float32(0.25)) / np.float32(0.16), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+    else:
+        w_sa = np.ones(q2.shape, dtype=np.float32)
 
     theta_wilt = np.full(q2.shape, 0.10, dtype=np.float32)
     theta_fc = np.full(q2.shape, 0.36, dtype=np.float32)
@@ -1321,7 +1330,8 @@ def calibrate_driver_isba_to_usda_soil_moisture(
     span_fc = (theta_fc - theta_wilt).astype(np.float32)
 
     def _cal_layer(layer: np.ndarray) -> np.ndarray:
-        w_sub = np.clip((layer - np.float32(0.08)) / np.float32(0.10), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+        w_wet = np.clip((layer - np.float32(0.08)) / np.float32(0.10), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+        w_sub = (w_wet * w_sa).astype(np.float32)
         w_blend = (w_max * w_sub).astype(np.float32)
         one_m_w = (np.float32(1.0) - w_blend).astype(np.float32)
         s_isba = np.clip((layer - np.float32(0.06)) / np.float32(0.16), np.float32(0.0), np.float32(1.0)).astype(np.float32)
@@ -2105,7 +2115,12 @@ def fetch_highres_sst_ice_cascade(
     """
     from static_geo import build_marine_water_mask
 
-    water = np.asarray(dst_land_mask, dtype=np.float32) < 0.5
+    # v5.4.1 (#312): Patch SST onto ALL cells with open-water tile (land_mask < 0.99) so fractional
+    # coastal cells (0.50 <= lm < 0.99) receive real ocean/lake SST instead of the 277.5 K moat sentinel,
+    # while keeping marine/lake/ice classification strictly on dominant water (land_mask < 0.5).
+    lm_f = np.asarray(dst_land_mask, dtype=np.float32)
+    water_dom = lm_f < 0.5
+    water = lm_f < 0.99
     sst_cur = np.asarray(base_sst, dtype=np.float32).copy()
     ice_cur = np.clip(np.asarray(base_ice, dtype=np.float32).copy(), 0.0, 1.0)
     provenance: dict[str, Any] = {
@@ -2118,13 +2133,21 @@ def fetch_highres_sst_ice_cascade(
     if not np.any(water):
         return sst_cur, ice_cur, provenance
 
-    marine_water = build_marine_water_mask(
+    marine_water_dom = build_marine_water_mask(
         dst_land_mask, h_topo, lat=dst_lat, lon=dst_lon, dx_km=dx_km, max_coastal_dist_km=15.0
     )
+    # Include fractional coastal land cells (0.50 <= lm < 0.99) adjacent to marine water for SST patching
+    p_m = np.pad(marine_water_dom, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+    marine_dil = (
+        p_m[1:-1, 1:-1]
+        | p_m[:-2, 1:-1] | p_m[2:, 1:-1] | p_m[1:-1, :-2] | p_m[1:-1, 2:]
+        | p_m[:-2, :-2] | p_m[:-2, 2:] | p_m[2:, :-2] | p_m[2:, 2:]
+    )
+    marine_water = marine_water_dom | (water & (~water_dom) & marine_dil)
     marine_land_mask = np.where(marine_water, np.float32(0.0), np.float32(1.0))
     patched_any = np.zeros_like(water, dtype=bool)
 
-    # Tier 1: ECCC RIOPS 1/12-deg ocean SST + sea-ice (marine water only)
+    # Tier 1: ECCC RIOPS 1/12-deg ocean SST + sea-ice (marine water & coastal fringe)
     riops_res = None
     if np.any(marine_water):
         try:
@@ -2140,7 +2163,7 @@ def fetch_highres_sst_ice_cascade(
         n_r = int(np.sum(use_r))
         if n_r > 0:
             sst_cur = np.where(use_r, r_sst, sst_cur).astype(np.float32)
-            ice_cur = np.where(use_r, r_ice, ice_cur).astype(np.float32)
+            ice_cur = np.where(use_r & water_dom, r_ice, ice_cur).astype(np.float32)
             patched_any |= use_r
             provenance["riops_cells"] = n_r
             provenance["sources"].append("RIOPS_1_12deg")
@@ -2162,7 +2185,7 @@ def fetch_highres_sst_ice_cascade(
             n_o = int(np.sum(use_o))
             if n_o > 0:
                 sst_cur = np.where(use_o, o_sst, sst_cur).astype(np.float32)
-                ice_cur = np.where(use_o, o_ice, ice_cur).astype(np.float32)
+                ice_cur = np.where(use_o & water_dom, o_ice, ice_cur).astype(np.float32)
                 patched_any |= use_o
                 provenance["rtg_ostia_cells"] = n_o
                 provenance["sources"].append("NOAA_RTG_OSTIA")
@@ -2215,7 +2238,7 @@ def fetch_highres_sst_ice_cascade(
     provenance["driver_fallback_cells"] = int(np.sum(water & (~patched_any)))
     if not provenance["sources"]:
         provenance["sources"].append("DRIVER_BASELINE")
-    return sst_cur, np.where(water, np.clip(ice_cur, 0.0, 1.0), 0.0).astype(np.float32), provenance
+    return sst_cur, np.where(water_dom, np.clip(ice_cur, 0.0, 1.0), 0.0).astype(np.float32), provenance
 
 
 def download_file(url: str, dst: Path, timeout: int = 60, retries: int = 3) -> Path:

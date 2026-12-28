@@ -687,8 +687,8 @@ void test_galilean_f_rough_water_invariance() {
 void test_v540_sbl_llj_coupling_and_taper() {
     std::cout << "[Law 11] v5.4.0 Nocturnal SBL LLJ Coupling & Warm-Front Un-Stalling\n";
 
-    // 11a. SBL momentum km_t = 0.5*(arith+harm) couples LLJ momentum to k=0 vs pure harmonic in CBL,
-    //      while calm uniform SBL (km=0.02) stays 0-ULP identical.
+    // 11a. v5.4.1: Pure Patankar harmonic km_t across both SBL & CBL (reverts v5.4.0's
+    //      0.5*(arith+harm) which collapsed nocturnal Kh(0) by 71-91% and over-mixed calm SBL winds).
     struct LawMomCol {
         std::vector<echo::Real> rho_v, km_v, dzs_v, dzw_v, vel_v;
         echo::Real wtv0_val;
@@ -721,12 +721,13 @@ void test_v540_sbl_llj_coupling_and_taper() {
     auto m_calm_cbl = make_llj(echo::Real(+0.02), true);
     echo::turbulence::step_pbl_momentum_column(m_calm_sbl, nz, 60.0, echo::SolverReal(0.0), echo::SolverReal(0.02));
     echo::turbulence::step_pbl_momentum_column(m_calm_cbl, nz, 60.0, echo::SolverReal(0.0), echo::SolverReal(0.02));
+    const bool harm_0ulp = (std::memcmp(&m_sbl.vel_v[0], &m_cbl.vel_v[0], sizeof(echo::Real)) == 0);
     const bool calm_0ulp = (std::memcmp(&m_calm_sbl.vel_v[0], &m_calm_cbl.vel_v[0], sizeof(echo::Real)) == 0);
 
-    check_law(m_sbl.vel_v[0] > m_cbl.vel_v[0] + echo::Real(0.20) && calm_0ulp,
-              "SBL 0.5*(arith+harm) km_t mixes LLJ momentum to k=0 while calm uniform SBL stays 0-ULP",
+    check_law(harm_0ulp && calm_0ulp && m_sbl.vel_v[0] < echo::Real(2.15),
+              "v5.4.1 pure harmonic km_t prevents nocturnal SBL over-mixing & stays 0-ULP vs CBL",
               "u0_sbl=" + fmt_fix(static_cast<double>(m_sbl.vel_v[0]), 3) +
-                  " vs u0_harm=" + fmt_fix(static_cast<double>(m_cbl.vel_v[0]), 3));
+                  " vs u0_cbl=" + fmt_fix(static_cast<double>(m_cbl.vel_v[0]), 3));
 
     // 11b. WIND-SBL2 n2_sfc taper under strong shear (u* > 0.25) lifts k=0 Km vs calm night
     LawPBLCol calm_sbl(24, echo::Real(1.0), echo::Real(0.10), false);
@@ -747,6 +748,20 @@ void test_v540_sbl_llj_coupling_and_taper() {
               "WIND-SBL2 n2_sfc taper releases strong-shear SBL Km(0) while preserving calm-night decoupling",
               "km0_calm=" + fmt_fix(static_cast<double>(calm_sbl.km_v[0]), 3) +
                   ", km0_windy=" + fmt_fix(static_cast<double>(windy_sbl.km_v[0]), 3));
+
+    // 11c. v5.4.1 SBL k=0 calibration for z_1 = 10 m: keeps Kh(0) >= 0.06 m^2/s when z_1 < 16 m
+    //      so nocturnal clear-sky cooling is not trapped in a 20 m slab.
+    LawPBLCol z10_sbl = calm_sbl;
+    z10_sbl.zs_m[0] = echo::Real(10.0);
+    z10_sbl.zw_m[1] = echo::Real(20.0);
+    z10_sbl.dzs_m[0] = echo::Real(20.0);
+    z10_sbl.dzw_m[0] = echo::Real(10.0);
+    z10_sbl.dzw_m[1] = z10_sbl.zs_m[1] - z10_sbl.zs_m[0];
+    z10_sbl.tke_v[0] = echo::Real(0.005);
+    echo::turbulence::step_pbl_scalars_and_tke_column(z10_sbl, z10_sbl.nz, 60.0, echo::Real(2000.0), true, true);
+    check_law(z10_sbl.kh_v[0] >= echo::Real(0.0599),
+              "v5.4.1 SBL k=0 calibration floors Kh(0) >= 0.06 m^2/s for z_1=10m",
+              "kh0_z10=" + fmt_fix(static_cast<double>(z10_sbl.kh_v[0]), 4));
 }
 
 // ============================================================================

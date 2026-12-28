@@ -395,6 +395,56 @@ void test_v540_p3_3m_snow_cap_and_aggregation() {
               "3M snow aggregation (exp=1.00) decays ni while conserving Gamma shape G(mu_i)",
               "ni=" + fmt_sci(ni_before) + "->" + fmt_sci(static_cast<double>(ni)) +
                   ", G=" + fmt_fix(g_before, 3) + "->" + fmt_fix(g_after, 3));
+
+    // 5d. v5.4.1 low-qc warm-rain autoconversion onset taper over [0.5e-4, 2.0e-4] kg/kg:
+    //     trace stratus qc (0.4e-4) produces 0 rain, mid qc (1.25e-4) is 50%-tapered,
+    //     convective qc (3.0e-4) retains full KK2000 autoconversion.
+    struct WarmAutoCol {
+        echo::Real thb = echo::Real(290.0), pib = echo::Real(0.97), rhob = echo::Real(1.1);
+        echo::Real dzs = echo::Real(200.0), thp_v = echo::Real(0.0), pip_v = echo::Real(0.0);
+        echo::Real qv_v = echo::Real(0.010), qc_v = echo::Real(0.0), nc_v = echo::Real(1.0e8);
+        echo::Real qr_v = echo::Real(0.0), nr_v = echo::Real(0.0);
+        echo::Real qi_v = echo::Real(0.0), qir_v = echo::Real(0.0), bir_v = echo::Real(0.0), ni_v = echo::Real(0.0);
+        echo::Real pr_v = echo::Real(0.0);
+        ECHO_INLINE echo::Real th_bar(int) const { return thb; }
+        ECHO_INLINE echo::Real pi_bar(int) const { return pib; }
+        ECHO_INLINE echo::Real rho_bar(int) const { return rhob; }
+        ECHO_INLINE echo::Real dz_s(int) const { return dzs; }
+        ECHO_INLINE echo::Real& thp(int) { return thp_v; }
+        ECHO_INLINE echo::Real pip(int) const { return pip_v; }
+        ECHO_INLINE echo::Real& qv(int) { return qv_v; }
+        ECHO_INLINE echo::Real& qc(int) { return qc_v; }
+        ECHO_INLINE echo::Real& nc(int) { return nc_v; }
+        ECHO_INLINE echo::Real& qr(int) { return qr_v; }
+        ECHO_INLINE echo::Real& nr(int) { return nr_v; }
+        ECHO_INLINE echo::Real& qi(int) { return qi_v; }
+        ECHO_INLINE echo::Real& qir(int) { return qir_v; }
+        ECHO_INLINE echo::Real& bir(int) { return bir_v; }
+        ECHO_INLINE echo::Real& ni(int) { return ni_v; }
+        ECHO_INLINE echo::Real w_half(int) const { return echo::Real(0.0); }
+        ECHO_INLINE echo::Real land_frac() const { return echo::Real(1.0); }
+        ECHO_INLINE void add_precip_rain(echo::Real) {}
+        ECHO_INLINE void add_precip_ice(echo::Real) {}
+        ECHO_INLINE echo::Real& precip_rate() { return pr_v; }
+    };
+    auto run_auto = [](echo::Real qc_init) {
+        WarmAutoCol c;
+        const echo::Real T_w = c.thb * c.pib;
+        const echo::Real p_w = static_cast<echo::Real>(echo::phys::p0) *
+                               std::pow(static_cast<double>(c.pib), echo::phys::cp / echo::phys::Rd);
+        const echo::Real es_w = echo::microphysics::p3_esat_liquid(T_w);
+        c.qv_v = static_cast<echo::Real>(echo::phys::eps_v) * es_w / (p_w - es_w);
+        c.qc_v = qc_init;
+        echo::microphysics::step_p3_column(c, 1, 60.0, false, false);
+        return static_cast<double>(c.qr_v);
+    };
+    const double qr_trace = run_auto(echo::Real(0.4e-4));
+    const double qr_mid   = run_auto(echo::Real(1.25e-4));
+    const double qr_conv  = run_auto(echo::Real(3.0e-4));
+    check_law(qr_trace == 0.0 && qr_mid > 0.0 && qr_conv > 10.0 * qr_mid,
+              "v5.4.1 low-qc autoconversion taper blocks trace stratus (0.4e-4) while preserving convective rain (3e-4)",
+              "qr(0.4e-4)=" + fmt_sci(qr_trace) + ", qr(1.25e-4)=" + fmt_sci(qr_mid) +
+                  ", qr(3.0e-4)=" + fmt_sci(qr_conv));
 }
 
 }  // namespace

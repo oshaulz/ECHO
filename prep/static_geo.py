@@ -1299,11 +1299,14 @@ def classify_na_biome_surface_params(
             lz0_w = _sample_reg_2d(la_lc, lo_lc, lc["z0_win_u8"], lat, lon) * np.float32(6.5 / 255.0) - np.float32(6.0)
             z0_veg = np.exp((np.float32(1.0) - g) * lz0_w + g * lz0_s).astype(np.float32)
 
-            # v5.4.0 (#277 P4): Decouple hydraulic soil moisture capacity `soil_avail` from
-            # winter leaf phenology g(lat, doy) — dormant winter grassland/crops still sit over
-            # moist soil! Keep g(lat, doy) strictly for foliage/roughness/albedo/emissivity/veg_frac.
+            # v5.4.1 (#312): Restore moderated seasonal g(lat, doy) blend on `soil_avail`
+            # using `so_w_mod = 0.5*so_w + 0.5*so_s` (NOT full summer `so_s` in dormant winter!)
+            # so dormant winter grass/shrubs in NW_ROCK/SW_DES stop over-evaporating while
+            # arid deserts stay dry and summer stays unchanged.
             so_s = _sample_reg_2d(la_lc, lo_lc, lc["soil_sum_u8"], lat, lon) / np.float32(250.0)
-            soil_a = so_s.astype(np.float32)
+            so_w = _sample_reg_2d(la_lc, lo_lc, lc["soil_win_u8"], lat, lon) / np.float32(250.0)
+            so_w_mod = np.float32(0.5) * so_w + np.float32(0.5) * so_s
+            soil_a = ((np.float32(1.0) - g) * so_w_mod + g * so_s).astype(np.float32)
 
             em_s = np.float32(0.90) + _sample_reg_2d(la_lc, lo_lc, lc["emiss_sum_u8"], lat, lon) / np.float32(2500.0)
             em_w = np.float32(0.90) + _sample_reg_2d(la_lc, lo_lc, lc["emiss_win_u8"], lat, lon) / np.float32(2500.0)

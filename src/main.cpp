@@ -273,7 +273,7 @@ struct Tier1CLIOptions {
     std::string dual_res_geps_path;
 
     // W5.4 / W5.5 Terrain/Coast B & Multi-Outer-Loop Huber VarQC
-    double      var_topo_scale_m      = 450.0;
+    double      var_topo_scale_m      = 350.0;
     bool        var_coast_block       = true;
     int         var_outer_loops       = 2;
     bool        varqc_huber           = true;
@@ -327,7 +327,7 @@ void init_optional_dual_res_envar(const echo::Grid& grid,
     dcfg.dy_f = (ny * grid.cfg.dy) / static_cast<double>(ny_s);
     dcfg.enable_coastal_mask    = t1.var_coast_block;
     dcfg.enable_terrain_weights = (t1.var_topo_scale_m > 0.0);
-    dcfg.elev_barrier_m         = (t1.var_topo_scale_m > 0.0) ? t1.var_topo_scale_m : 450.0;
+    dcfg.elev_barrier_m         = (t1.var_topo_scale_m > 0.0) ? t1.var_topo_scale_m : 350.0;
 
     echo::View1D<double> z_lev("main.dualres_z", nz);
     {
@@ -1324,9 +1324,9 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 mcfg_rad.nudge_weight =
                     (!is_warm_leg) ? 0.85
                                    : ((lidx + 1 < boost_legs.size()) ? 0.55 : 0.52);
-                if (is_warm_leg) mcfg_rad.stratiform_qv_weight = 0.25;
-                mcfg_rad.clear_air_z_min_m   = 1500.0;
-                mcfg_rad.clear_air_qv_cap_rh = 0.90;
+                if (is_warm_leg) mcfg_rad.stratiform_qv_weight = 0.0;
+                mcfg_rad.clear_air_z_min_m   = 800.0;
+                mcfg_rad.clear_air_qv_cap_rh = 0.85;
                 if (echo::io::apply_fused_radar_nudging(leg.mrms_goes, *grid, *ref, mcfg_rad, *state)) {
                     leg_rad_mod = true;
                 }
@@ -1668,8 +1668,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         if (!mrms_goes_path.empty()) {
             echo::io::FusedRadarConfig mrms_cfg;
             mrms_cfg.nudge_weight        = warm_started ? 0.52 : 0.85;
-            if (warm_started) mrms_cfg.stratiform_qv_weight = 0.25;
-            mrms_cfg.clear_air_z_min_m   = 1500.0;
+            if (warm_started) mrms_cfg.stratiform_qv_weight = 0.0;
+            mrms_cfg.clear_air_z_min_m   = 800.0;
             mrms_cfg.clear_air_qv_cap_rh = 0.85;
             if (echo::io::apply_fused_radar_nudging(mrms_goes_path, *grid, *ref, mrms_cfg, *state)) {
                 radar_or_cloud_modified = true;
@@ -1734,8 +1734,9 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                       << " K/s, dth_cap=" << std::setprecision(2) << lh_cfg.max_cum_dth_k << " K)\n";
         }
     } else if (boost_offset_s > 0.0 && !boost_last_mrms_goes.empty()) {
+        // v5.4.1: Post-t0 boost-handoff LH-IAU disabled (duration_s = 0.0, matching v5.3.7).
         echo::io::LatentHeatingIAUConfig lh_cfg;
-        lh_cfg.duration_s          = std::min(duration_s, 900.0);
+        lh_cfg.duration_s          = 0.0;
         lh_cfg.decay_from_t0       = true;
         lh_cfg.max_cum_dth_k       = 0.20;
         lh_cfg.strat_max_cum_dth_k = 0.07;
@@ -2562,8 +2563,8 @@ int run_real_case(int argc, char* argv[]) {
         if (!mrms_goes_path.empty()) {
             echo::io::FusedRadarConfig mrms_cfg;
             mrms_cfg.nudge_weight        = warm_started ? 0.52 : 0.85;
-            if (warm_started) mrms_cfg.stratiform_qv_weight = 0.25;
-            mrms_cfg.clear_air_z_min_m   = 1500.0;
+            if (warm_started) mrms_cfg.stratiform_qv_weight = 0.0;
+            mrms_cfg.clear_air_z_min_m   = 800.0;
             mrms_cfg.clear_air_qv_cap_rh = 0.85;
             if (echo::io::apply_fused_radar_nudging(mrms_goes_path, *grid, *ref, mrms_cfg, *state)) {
                 radar_or_cloud_modified = true;

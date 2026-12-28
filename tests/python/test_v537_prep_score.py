@@ -173,21 +173,21 @@ class TestV537PrepGribAndColab(unittest.TestCase):
         np.testing.assert_array_equal(fields["t_skin"][lm >= 0.5], np.full(int(np.sum(lm >= 0.5)), 270.0, dtype=np.float32))
 
     def test_phys_s7b_isba_to_usda_porosity_calibration_and_zero_ulp_guards(self) -> None:
-        """Verify PHYS-S7b (v5.4.0 w_blend=0.35, wetness-based w_sub) translates moist ISBA q_soil while staying 0-ULP on arid deserts (q<=0.08), water & SMAP."""
+        """Verify PHYS-S7b (v5.4.1 w_blend=0.50, wetness + soil_avail gated) translates humid ISBA q_soil while staying 0-ULP on arid deserts, dormant soil_avail<=0.25, water & SMAP."""
         ny, nx = 4, 4
         lm = np.ones((ny, nx), dtype=np.float32)
         lm[0, :] = 0.0  # Row 0: water
         soil_type = np.full((ny, nx), 4.0, dtype=np.float32)  # USDA Silt loam (wilt=0.10, fc=0.36, sat=0.485)
         soil_avail = np.array([
             [1.00, 1.00, 1.00, 1.00],  # Row 0: water
-            [0.12, 0.20, 0.25, 0.25],  # Row 1: arid desert (q <= 0.08) -> 0-ULP!
+            [0.12, 0.20, 0.25, 0.25],  # Row 1: arid desert (q <= 0.08 & soil_avail <= 0.25) -> 0-ULP!
             [0.45, 0.45, 0.45, 0.45],  # Row 2: humid EAST silt-loam (col 0 moist ISBA=0.19, col 1 rain-wet=0.40, col 2 SMAP=True)
-            [0.20, 0.20, 0.20, 0.20],  # Row 3: transitional wetness (q=0.13 -> w_sub = 0.5, independent of soil_avail!)
+            [0.33, 0.33, 0.33, 0.33],  # Row 3: transitional (q=0.13 -> w_wet=0.5, sa=0.33 -> w_sa=0.5)
         ], dtype=np.float32)
         q_raw = np.full((4, ny, nx), 0.19, dtype=np.float32)
-        q_raw[:, 1, :] = 0.07  # Arid desert (<= 0.08 -> w_sub = 0 -> 0-ULP!)
+        q_raw[:, 1, :] = 0.07  # Arid desert (<= 0.08 -> w_wet = 0 -> 0-ULP!)
         q_raw[:, 2, 1] = 0.40  # Rain-wet > q_usda -> max(q_raw, ...) preserves 0.40!
-        q_raw[:, 3, :] = 0.13  # Transitional wetness -> w_sub = (0.13 - 0.08) / 0.10 = 0.5
+        q_raw[:, 3, :] = 0.13  # Transitional wetness -> w_wet = 0.5, w_sa = 0.5 -> w_sub = 0.25
         smap_mask = np.zeros((ny, nx), dtype=bool)
         smap_mask[2, 2] = True  # Valid SMAP L4 -> 0-ULP bypassed!
 
@@ -201,10 +201,10 @@ class TestV537PrepGribAndColab(unittest.TestCase):
         np.testing.assert_array_equal(q_cal[:, 2, 1], q_raw[:, 2, 1])
         np.testing.assert_array_equal(q_cal[:, 2, 2], q_raw[:, 2, 2])
 
-        # Exact analytical check on Row 2 Col 0 (q=0.19 -> w_sub=1.0, w_blend=0.35, s_isba=(0.19-0.06)/0.16=0.8125)
+        # Exact analytical check on Row 2 Col 0 (q=0.19 -> w_wet=1.0, sa=0.45 -> w_sa=1.0, w_blend=0.50, s_isba=0.8125)
         s_isba = (0.19 - 0.06) / 0.16
         q_usda = 0.10 + s_isba * (0.36 - 0.10)
-        q_exp = 0.65 * 0.19 + 0.35 * q_usda
+        q_exp = 0.50 * 0.19 + 0.50 * q_usda
         np.testing.assert_allclose(q_cal[:, 2, 0], q_exp, rtol=1e-6, atol=1e-6)
         self.assertGreater(float(q_cal[0, 3, 0]), 0.13)
         self.assertLess(float(q_cal[0, 3, 0]), float(q_cal[0, 2, 0]))

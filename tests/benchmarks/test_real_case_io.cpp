@@ -4307,9 +4307,9 @@ int main(int argc, char* argv[]) {
                           << ", dT_soil2=" << dt_l2 << " K\n";
                 check(dw_wet > 0.005 && dw_wet <= 0.025 + 1.0e-6 &&
                           std::abs(dw_wet1 / dw_wet - 0.70) < 1.0e-3 &&
-                          dw_crh < 1.0e-6 && dw_ngt > 0.0 && dw_ngt <= 0.25 * dw_wet &&
+                          dw_crh < 1.0e-6 && dw_ngt < 1.0e-6 &&
                           std::abs(dt_l2 - (-0.45)) < 1.0e-3,
-                      "Tier-1 (13D-3): CaLDAS wets on hot+dry, ignores const-RH, applies weak nocturnal dry-RH nudging, & updates 3 soil layers");
+                      "Tier-1 (13D-3): CaLDAS wets on hot+dry, ignores const-RH & night sw_down=0, & updates 3 soil layers");
 
                 // [13D-4] Lean HRRR Cloud Analysis (wide 25 km spacing so all 4 columns are >150 km apart!)
                 echo::GridConfig clcfg = qcfg;
@@ -7424,9 +7424,9 @@ int main(int argc, char* argv[]) {
                     echo::io::Balanced3DVarConfig cfg_nl_def{};
                     check(cfg_nl_def.var_outer_loops == 2 && cfg_nl_def.varqc_huber &&
                               std::abs(cfg_nl_def.varqc_huber_c - 2.5) < 1.0e-12 &&
-                              std::abs(cfg_nl_def.var_topo_scale_m - 450.0) < 1.0e-12 &&
+                              std::abs(cfg_nl_def.var_topo_scale_m - 350.0) < 1.0e-12 &&
                               cfg_nl_def.var_coast_block,
-                          "W5.4/W5.5 (17C-0): Balanced3DVarConfig defaults match v5.4.0 spec (outer=2, huber=true, c=2.5, topo=450m, coast=true)");
+                          "W5.4/W5.5 (17C-0): Balanced3DVarConfig defaults match v5.4.1 spec (outer=2, huber=true, c=2.5, topo=350m, coast=true)");
 
                     echo::io::Balanced3DVarConfig cfg_nl1{};
                     cfg_nl1.syn_horiz_loc_m   = 60000.0;

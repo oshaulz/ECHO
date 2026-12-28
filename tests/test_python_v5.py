@@ -2301,16 +2301,18 @@ class TestPythonV5Pipeline(unittest.TestCase):
             res_win = static_geo.classify_na_biome_surface_params(
                 la2, lo2, lm2, ht2, urban_mask=um2, cache_dir=cdir, cycle_utc=cyc
             )
-            # Hydraulic soil_avail stays 0.45 on rural grassland in December (decoupled from winter g(lat, doy)!)
-            self.assertAlmostEqual(float(res_win["soil_avail"][0, 0]), 0.45, places=2)
+            # v5.4.1 (#312): Moderated seasonal soil_avail in December (so_w_mod = 0.5*0.22 + 0.5*0.45 = 0.335,
+            # blended with g(35N, Dec) -> ~0.35, NOT full summer 0.45!)
+            self.assertGreater(float(res_win["soil_avail"][0, 0]), 0.32)
+            self.assertLess(float(res_win["soil_avail"][0, 0]), 0.40)
             # Airport/grassland urban patch capped <= 0.55!
             self.assertLessEqual(float(np.max(res_win["urban_frac"])), 0.55 + 1e-6)
 
-        # (5) Single-count ISBA->USDA S7b (w_blend=0.35, wetness-weighted, independent of soil_avail)
+        # (5) v5.4.1 rebalanced ISBA->USDA S7b (w_blend=0.50, wetness + soil_avail gated)
         lm_s = np.ones((2, 3), dtype=np.float32)
         lm_s[0, 2] = 0.0  # water
         st_s = np.full((2, 3), 4.0, dtype=np.float32)
-        sa_s = np.full((2, 3), 0.20, dtype=np.float32)  # < 0.25 winter grassland
+        sa_s = np.array([[0.45, 0.45, 1.0], [0.20, 0.45, 0.45]], dtype=np.float32)
         q_s = np.array([[0.07, 0.18, 0.18], [0.18, 0.18, 0.40]], dtype=np.float32)
         smap_m = np.zeros((2, 3), dtype=bool)
         smap_m[1, 1] = True
@@ -2319,10 +2321,11 @@ class TestPythonV5Pipeline(unittest.TestCase):
         )
         self.assertEqual(q_out_s[0, 0], q_s[0, 0])  # arid q<=0.08 untouched (0-ULP)
         self.assertEqual(q_out_s[0, 2], q_s[0, 2])  # water untouched (0-ULP)
+        self.assertEqual(q_out_s[1, 0], q_s[1, 0])  # dormant/arid soil_avail<=0.25 untouched (0-ULP)
         self.assertEqual(q_out_s[1, 1], q_s[1, 1])  # SMAP untouched (0-ULP)
         self.assertEqual(q_out_s[1, 2], q_s[1, 2])  # rain-wet untouched (0-ULP)
-        # Moist land (q=0.18) calibrated with w_blend=0.35 even when soil_avail=0.20!
-        exp_q = 0.65 * 0.18 + 0.35 * (0.10 + ((0.18 - 0.06) / 0.16) * 0.26)
+        # Humid SE land (q=0.18, soil_avail=0.45) calibrated with w_blend=0.50
+        exp_q = 0.50 * 0.18 + 0.50 * (0.10 + ((0.18 - 0.06) / 0.16) * 0.26)
         self.assertAlmostEqual(float(q_out_s[0, 1]), exp_q, places=5)
 
         # (6) Exact z_1 = 10.0 m (dz_0 = 20.0 m) vertical grid sync across grid.py and verify.py
@@ -2389,6 +2392,121 @@ class TestPythonV5Pipeline(unittest.TestCase):
                 geo_c = static_geo.classify_na_biome_surface_params(la_c, lo_c, lm_c, ht_c, cache_dir=td)
         self.assertGreater(float(geo_c["z0_land"][0, 1]), 0.01)
         self.assertAlmostEqual(float(geo_c["z0_land"][0, 0]), 0.001, places=6)
+
+    def test_v541_bucket3_coastal_moat_soil_avail_s7b_buoy_gpsro_repair(self) -> None:
+        """Verify ECHO v5.4.1 Bucket 3: 277.5 K coastal moat fix, moderated soil_avail & S7b, buoy restriction, GPS-RO cache reuse, and repair_v541_cached_init."""
+        import io
+        import contextlib
+        import colab_v53_prep_boost
+
+        # (1) 277.5 K shoreline moat fix: coastline_preserving_lake_interp populates 0.50 <= lm < 0.99
+        #     with real ocean SST while keeping ice_frac == 0.0 on 0.50 <= lm < 0.99!
+        src_lat = np.array([[26.0, 26.0], [27.0, 27.0]], dtype=np.float32)
+        src_lon = np.array([[-81.0, -80.0], [-81.0, -80.0]], dtype=np.float32)
+        src_sst = np.full((2, 2), 298.5, dtype=np.float32)
+        src_ice = np.full((2, 2), 0.4, dtype=np.float32)
+        dst_lat = np.full((1, 4), 26.5, dtype=np.float32)
+        dst_lon = np.array([[-80.8, -80.6, -80.4, -80.2]], dtype=np.float32)
+        dst_lm = np.array([[0.0, 0.50, 0.875, 1.0]], dtype=np.float32)
+        sst_o, ice_o = fetch_drivers.coastline_preserving_lake_interp(
+            src_lat, src_lon, src_sst, src_ice, dst_lat, dst_lon, dst_lm, fallback_sst_k=277.5
+        )
+        self.assertAlmostEqual(float(sst_o[0, 0]), 298.5, places=3)  # lm=0.0 open ocean
+        self.assertAlmostEqual(float(sst_o[0, 1]), 298.5, places=3)  # lm=0.50 coastal pixel (no 277.5 K moat!)
+        self.assertAlmostEqual(float(sst_o[0, 2]), 298.5, places=3)  # lm=0.875 coastal pixel (no 277.5 K moat!)
+        self.assertAlmostEqual(float(sst_o[0, 3]), 277.5, places=3)  # lm=1.0 pure inland untouched
+        self.assertAlmostEqual(float(ice_o[0, 0]), 0.4, places=3)    # lm < 0.5 gets ice
+        self.assertEqual(float(ice_o[0, 1]), 0.0)                    # lm=0.50 does NOT falsely get ice
+        self.assertEqual(float(ice_o[0, 2]), 0.0)                    # lm=0.875 does NOT falsely get ice
+
+        # (2) Restrict reduce_marine_wind_to_10m strictly to elevated towers (z_anem_m > 12.0 m)
+        self.assertEqual(fetch_obs.reduce_marine_wind_to_10m(8.0, 3.0), 8.0)   # 3 m NDBC buoy NOT scaled upward
+        self.assertEqual(fetch_obs.reduce_marine_wind_to_10m(8.0, 5.0), 8.0)   # 5 m NDBC buoy NOT scaled upward
+        self.assertEqual(fetch_obs.reduce_marine_wind_to_10m(8.0, 12.0), 8.0)  # <= 12 m untouched
+        self.assertLess(fetch_obs.reduce_marine_wind_to_10m(12.0, 25.0), 11.2) # 25 m C-MAN reduced to 10 m
+
+        # (3) GPS-IPW transparency logging + GPS-RO cache reuse from case_dir/raw_grib/sat_obs
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            case_dir = td_p / "case"
+            sat_dir = case_dir / "raw_grib" / "sat_obs"
+            sat_dir.mkdir(parents=True, exist_ok=True)
+            (sat_dir / "atmPrf_nrt_2026_339.tar.gz").write_bytes(b"fake-tar")
+            cache_dir = td_p / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            out_csv = td_p / "obs_hr_0000z.csv"
+            t0 = datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)
+            seen_gpsro_cache: list[Path] = []
+
+            def _fake_gpsro(bbox, cycle_utc=None, window_min=45, cache_dir=None, max_files=80):
+                seen_gpsro_cache.append(Path(cache_dir))
+                return []
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), \
+                 mock.patch.object(fetch_obs, "fetch_eccc_swob", return_value=[]), \
+                 mock.patch.object(fetch_obs, "fetch_madis_obs", return_value=[]), \
+                 mock.patch.object(fetch_obs, "fetch_gps_ipw_obs", return_value=[]), \
+                 mock.patch.object(fetch_obs, "fetch_nexrad_vad_obs", return_value=[]), \
+                 mock.patch.object(fetch_obs, "fetch_goes_abi_radiance_obs", return_value=[]), \
+                 mock.patch.object(fetch_obs, "fetch_goes_amv_obs", return_value=[]), \
+                 mock.patch.object(fetch_obs, "fetch_gpsro_obs", side_effect=_fake_gpsro), \
+                 mock.patch.object(fetch_obs, "fetch_microwave_obs", return_value=[]):
+                colab_v53_prep_boost.build_leg_obs(
+                    "leg0_0000z", (25.0, -100.0, 45.0, -80.0), t0, t0, out_csv, cache_dir,
+                    is_init_leg=True, enable_w51=True, case_dir=case_dir,
+                )
+            self.assertIn("GPS-IPW: 0 rows", buf.getvalue())
+            self.assertEqual(seen_gpsro_cache, [sat_dir])
+
+        # (4) Fast in-place repair_v541_cached_init on a cached v540 echo_init.nc (idempotent, no double-cal)
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            init_p = td_p / "echo_init.nc"
+            ny, nx = 2, 4
+            lm = np.array([[0.0, 0.50, 0.875, 1.0], [0.0, 0.50, 0.875, 1.0]], dtype=np.float32)
+            sst = np.array([[297.0, 277.5, 277.5, 277.5], [296.0, 277.5, 277.5, 277.5]], dtype=np.float32)
+            st = np.full((ny, nx), 4.0, dtype=np.float32)
+            sa = np.array([[1.0, 0.45, 0.20, 0.45], [1.0, 0.45, 0.20, 0.45]], dtype=np.float32)
+            q_raw = np.full((4, ny, nx), 0.18, dtype=np.float32)
+            # Simulate v5.4.0's un-gated w_blend=0.35 S7b stored in cached v540 init
+            q_v540 = fetch_drivers.calibrate_driver_isba_to_usda_soil_moisture(
+                q_raw, lm, soil_type=st, soil_avail=None, w_blend_max=0.35
+            )
+            q_expected_v541 = fetch_drivers.calibrate_driver_isba_to_usda_soil_moisture(
+                q_raw, lm, soil_type=st, soil_avail=sa, w_blend_max=0.50
+            )
+            with _FakeNCDataset(str(init_p), "w") as ds:
+                ds.source_model = "GDPS_15km"
+                ds.v540_grid_z10 = np.int32(1)
+                ds.v540_init_repaired = np.int32(1)
+                ds.createVariable("land_mask", "f4", ("y", "x"))[:] = lm
+                ds.createVariable("sst", "f4", ("y", "x"))[:] = sst
+                ds.createVariable("soil_type", "f4", ("y", "x"))[:] = st
+                ds.createVariable("soil_avail", "f4", ("y", "x"))[:] = sa
+                ds.createVariable("q_soil", "f4", ("soil", "y", "x"))[:] = q_v540
+            rep1 = colab_v53_prep_boost.repair_v541_cached_init(
+                init_p, static_geo_dir=td_p / "empty_geo", dataset_cls=_FakeNCDataset
+            )
+            self.assertFalse(rep1["already_repaired"])
+            self.assertEqual(rep1["coastal_sst_repaired_cells"], 4)
+            with _FakeNCDataset(str(init_p), "r") as ds:
+                self.assertEqual(int(getattr(ds, "v541_init_repaired", 0)), 1)
+                sst_after = np.asarray(ds.variables["sst"][:], dtype=np.float32)
+                q_after = np.asarray(ds.variables["q_soil"][:], dtype=np.float32)
+            # Coastal moat cells (cols 1, 2) got NN ocean SST (297 / 296), pure land (col 3) untouched
+            np.testing.assert_allclose(sst_after[0, 1:3], 297.0, atol=1e-4)
+            np.testing.assert_allclose(sst_after[1, 1:3], 296.0, atol=1e-4)
+            np.testing.assert_allclose(sst_after[:, 3], 277.5, atol=1e-4)
+            # q_soil matches exact single-count v5.4.1 S7b (no double-calibration, col 2 sa=0.20 reverted to q_raw=0.18!)
+            np.testing.assert_allclose(q_after, q_expected_v541, atol=1e-5)
+            # Second call is 100% idempotent
+            rep2 = colab_v53_prep_boost.repair_v541_cached_init(
+                init_p, static_geo_dir=td_p / "empty_geo", dataset_cls=_FakeNCDataset
+            )
+            self.assertTrue(rep2["already_repaired"])
+            self.assertEqual(rep2["coastal_sst_repaired_cells"], 0)
+            self.assertEqual(rep2["qsoil_calibrated_cells"], 0)
 
 
 if __name__ == "__main__":

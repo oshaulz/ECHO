@@ -127,12 +127,12 @@ ECHO_INLINE Real compute_land_beta_evap(Real soil_avail, Real qs0, bool has_qs0,
                                      ? Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(520.0) - sw_dn_stom) / Real(180.0)))
                                      : Real(0.0);
         const Real f_t_bare  = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (t_gnd_k - Real(277.15)) / Real(6.0)));
-        // v5.4.0: Retire/halve redundant PHYS-S7a beta_hyd & synthetic f_morn_dew boosts
-        // (paired with single-count ISBA->USDA w_blend=0.35 and prognostic w_dew reservoir).
-        const Real beta_lin  = Kokkos::min(Real(1.0), Real(0.72) * bare_wet + Real(0.10) * bare_wet_hi);
+        // v5.4.1: Rebalance PHYS-S7a to ~75% of v5.3.9 (paired with S7b w_blend=0.50 and
+        // prognostic w_dew) so SE afternoon Q2m stays neutral without over-cooling West/NW.
+        const Real beta_lin  = Kokkos::min(Real(1.0), Real(0.74) * bare_wet + Real(0.15) * bare_wet_hi);
         const Real beta_hyd  = Kokkos::min(Real(1.0),
-                                           beta_lin + f_mod_bare * Real(0.08) * w_subhum * f_t_bare * bare_wet_sub +
-                                               f_non_baked * Real(0.08) * bare_wet_moist);
+                                           beta_lin + f_mod_bare * Real(0.14) * w_subhum * f_t_bare * bare_wet_sub +
+                                               f_non_baked * Real(0.14) * bare_wet_moist);
         const Real beta_bare_wet = Kokkos::max(beta_bare_base, w_na * beta_hyd);
         const Real beta_bare_sun = beta_bare_base + f_sun * (beta_bare_wet - beta_bare_base);
         const Real f_morn_dew =
@@ -274,11 +274,11 @@ ECHO_INLINE Real compute_canopy_beta_evap(Real soil_avail, Real qs0, bool has_qs
         const Real f_root_w  = Kokkos::max(
             f_sm_stom,
             Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (w_soil - Real(0.08)) / Real(0.20))));
-        // v5.4.0: Halve redundant PHYS-S7a sa_unst & canopy wet-film boosts to eliminate
-        // S7b x S7a double-counting over forested SE/OK while keeping winter grassland balanced.
+        // v5.4.1: Rebalance PHYS-S7a sa_unst & canopy wet-film boosts to ~75% of v5.3.9
+        // (paired with S7b w_blend=0.50) so SE afternoon Q2m stays neutral without over-cooling West/NW.
         const Real sa_base   = Kokkos::min(Real(0.40), Real(0.65) * w_soil);
-        const Real sa_unst   = Kokkos::min(Real(0.50),
-                                           (Real(0.12) + Real(0.85) * soil_avail) *
+        const Real sa_unst   = Kokkos::min(Real(0.60),
+                                           (Real(0.15) + Real(0.93) * soil_avail) *
                                                ((Real(1.0) - w_subhum) * f_sm_stom + w_subhum * f_root_w));
         const Real sa_hyd    = sa_base + (f_mod_rad * f_t_hyd) * Kokkos::max(Real(0.0), sa_unst - sa_base);
         sa_eff += f_sun_sa * w_na_sa * Kokkos::max(Real(0.0), sa_hyd - soil_avail);
@@ -316,10 +316,10 @@ ECHO_INLINE Real compute_canopy_beta_evap(Real soil_avail, Real qs0, bool has_qs
         const Real w_na         = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (soil_avail - Real(0.12)) / Real(0.08)));
         const Real f_cool_sun   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(750.0) - sw_dn_stom) / Real(300.0)));
         const Real f_t_film     = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (t_veg_k - Real(277.15)) / Real(6.0)));
-        const Real c_mid        = Real(0.07) + Real(0.05) * f_t_film;
+        const Real c_mid        = Real(0.11) + Real(0.08) * f_t_film;
         const Real f_nosn_c     = Kokkos::max(Real(0.0), Real(1.0) - f_snow);
         const Real f_wet_c      = f_nosn_c * w_na * f_sun *
-                                  (f_green * c_mid * bare_wet_mid * f_cool_sun + Real(0.10) * bare_wet_hi * f_cool_sun);
+                                  (f_green * c_mid * bare_wet_mid * f_cool_sun + Real(0.14) * bare_wet_hi * f_cool_sun);
         beta_out = beta_stom + f_wet_c * (Real(1.0) - beta_stom);
     }
     if (f_snow > Real(0.0)) {
@@ -335,13 +335,24 @@ ECHO_INLINE Real esat_phase(Real t_k, bool is_ice_or_snow) {
     return eff_ice ? microphysics::esat_ice(t_k) : microphysics::esat_liquid(t_k);
 }
 
-// v5.4.0: With z_1 = 10 m resolving the surface layer cleanly, open snow uses physical
-// aerodynamic roughness (0.005 m) while protruding tall forest canopy retains elevated z0.
+// v5.4.1: Aerodynamic snow roughness raised to 0.015 m (stopping +0.38..+0.69 m/s snow wind
+// overshoot) while compute_land_z0h preserves v5.4.0's 0.005 m open-snow thermal z0h win.
 ECHO_INLINE Real compute_z0_snow(Real z0_land_eff, Real forest_val, bool use_v5_z0sn) {
     const Real f_for = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), forest_val));
     return use_v5_z0sn
-               ? Kokkos::max(Real(0.005), f_for * Real(0.70) * z0_land_eff)
-               : Kokkos::max(Real(0.005), f_for * Real(0.55) * z0_land_eff);
+               ? Kokkos::max(Real(0.015), f_for * Real(0.70) * z0_land_eff)
+               : Kokkos::max(Real(0.015), f_for * Real(0.55) * z0_land_eff);
+}
+
+// v5.4.1: Nocturnal-only valley sheltering factor on 10 m wind diagnostic u10_fac:
+// strictly 1.0 in daytime CBL (hfx >= 0, preserving afternoon mountain wind win), smoothly
+// ramping to 1 / sqrt(ctopo) in stable nocturnal boundary layers (hfx <= -8 W/m^2).
+ECHO_INLINE Real nocturnal_ctopo_u10_shelter(Real ctopo, Real hfx) {
+    if (ctopo <= Real(1.0001) || hfx >= Real(0.0)) return Real(1.0);
+    const Real t_sbl = Kokkos::min(Real(1.0), (-hfx) / Real(8.0));
+    const Real f_sbl = t_sbl * t_sbl * (Real(3.0) - Real(2.0) * t_sbl);
+    const Real inv_sqrt_c = Real(1.0) / Kokkos::sqrt(ctopo);
+    return Real(1.0) + f_sbl * (inv_sqrt_c - Real(1.0));
 }
 
 // v5.3.8 NCH-R4: Unified broadband surface albedo & emissivity shared identically across
@@ -452,12 +463,19 @@ ECHO_INLINE Real land_thermal_z0_in(Real z0_m, Real f_snow) {
     return (Real(1.0) - f_snow) * Kokkos::min(Real(0.35), z0_m) + f_snow * Kokkos::min(Real(0.03), z0_m);
 }
 
-// v5.4.0: Chen & Zhang (2009, GRL 36, L10406) roughness-dependent thermal roughness z0h
-// with snow-free aerodynamic floor decoupled from P6-SFC1's z0_land reduction.
+// v5.4.1: Chen & Zhang (2009, GRL 36, L10406) roughness-dependent thermal roughness z0h
+// with open-snow thermal z0h_in capped at 0.005 m (decoupled from aerodynamic z0m_snow = 0.015 m
+// to keep v5.4.0's land_snow T2m win while stopping snow wind overshoots).
 ECHO_INLINE Real compute_land_z0h(Real z0_m, Real f_snow, Real ustar_aero,
                                   bool use_chen_zhang = true, Real forest_val = Real(0.0)) {
     constexpr Real nu_air = Real(1.5e-5);
-    const Real z0_h_in = land_thermal_z0_in(z0_m, f_snow);
+    const Real f_for = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), forest_val));
+    Real z0_h_in = land_thermal_z0_in(z0_m, f_snow);
+    if (f_snow > Real(0.0)) {
+        const Real z0_sn_th_cap = Real(0.005) + f_for * (Real(0.03) - Real(0.005));
+        z0_h_in = (Real(1.0) - f_snow) * Kokkos::min(Real(0.35), z0_m) +
+                  f_snow * Kokkos::min(z0_sn_th_cap, z0_m);
+    }
     const Real re_star = Kokkos::max(Real(0.0), ustar_aero * z0_h_in / nu_air);
     if (!use_chen_zhang) {
         const Real z0h_zil = z0_h_in * Kokkos::exp(-Real(0.4) * Real(0.1) * Kokkos::sqrt(re_star));
@@ -1554,7 +1572,8 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
                 }
             }
 
-            // v5.4.0: Remove double-counted /sqrt(ctopo) on u10_fac (ctopo drag already slows u(k=0)).
+            // v5.4.1: Nocturnal-only valley sheltering on u10_fac (1.0 in daytime CBL hfx >= 0,
+            // smoothly ramping to 1/sqrt(ctopo) in stable nocturnal SBL hfx < 0; 1:1 with unified/refresh).
             const Real ctopo_sqrt = (ctopo > Real(1.0001)) ? Kokkos::sqrt(ctopo) : Real(1.0);
             tot_hfx     += f_land * tf.hfx;
             tot_lhfx    += f_land * tf.lhfx;
@@ -1562,7 +1581,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             tot_ustar   += f_land * (tf.ustar * ctopo_sqrt);
             tot_t2    += f_land * tf.t2;
             tot_q2    += f_land * tf.q2;
-            tot_u10f  += f_land * tf.u10_fac;
+            tot_u10f  += f_land * tf.u10_fac * nocturnal_ctopo_u10_shelter(ctopo, tf.hfx);
             tot_tskin += f_land * ts_l_new;
         } else {
             // ----------------------------------------------------------------
@@ -2316,8 +2335,11 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             const Real us_land      = (use_canopy ? (f_can * tf_veg.ustar   + (Real(1.0) - f_can) * tf_gnd.ustar)   : tf_gnd.ustar) * ctopo_sqrt;
             const Real t2_land   = use_canopy ? (f_can * tf_veg.t2      + (Real(1.0) - f_can) * tf_gnd.t2)      : tf_gnd.t2;
             const Real q2_land   = use_canopy ? (f_can * tf_veg.q2      + (Real(1.0) - f_can) * tf_gnd.q2)      : tf_gnd.q2;
-            // v5.4.0: Remove double-counted /sqrt(ctopo) on u10_fac (ctopo drag already slows u(k=0)).
-            const Real u10_land  = use_canopy ? (f_can * tf_veg.u10_fac + (Real(1.0) - f_can) * tf_gnd.u10_fac) : tf_gnd.u10_fac;
+            // v5.4.1: Nocturnal-only valley sheltering on u10_fac (1.0 in daytime CBL hfx >= 0,
+            // smoothly ramping to 1/sqrt(ctopo) in stable nocturnal SBL hfx < 0).
+            const Real u10_land  = (use_canopy ? (f_can * tf_veg.u10_fac + (Real(1.0) - f_can) * tf_gnd.u10_fac)
+                                               : tf_gnd.u10_fac) *
+                                   nocturnal_ctopo_u10_shelter(ctopo, hfx_land);
 
             Real ts_l_new = t_gnd_new;
             if (use_canopy) {
@@ -2649,8 +2671,9 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
         if (beta_dew_r > Real(0.0)) {
             beta_gnd = beta_dew_r + (Real(1.0) - beta_dew_r) * beta_gnd;
         }
+        Real ctopo_r = Real(1.0);
         if constexpr (has_ctopo_drag) {
-            (void)col.ctopo_drag(f_land, u1_spd);
+            ctopo_r = Kokkos::max(Real(1.0), col.ctopo_drag(f_land, u1_spd));
         }
         const TileFlux tf_gnd = compute_most_tile(z1, u1_spd, th1, thv1, qv1, rho1, p1, pi1_v,
                                                   ts_l, z0_eff, z0h_eff, beta_gnd, f_snow > Real(0.5));
@@ -2670,17 +2693,19 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
                 }
                 const TileFlux tf_veg = compute_most_tile(z1_veg, u1_spd, th1, thv1, qv1, rho1, p1, pi1_v,
                                                           tv, z0_veg, z0h_veg, beta_veg_can, f_snow > Real(0.5));
-                const Real u10_l_eff = f_can * tf_veg.u10_fac + (Real(1.0) - f_can) * tf_gnd.u10_fac;
+                const Real hfx_l_eff = f_can * tf_veg.hfx + (Real(1.0) - f_can) * tf_gnd.hfx;
+                const Real u10_l_eff = (f_can * tf_veg.u10_fac + (Real(1.0) - f_can) * tf_gnd.u10_fac) *
+                                       nocturnal_ctopo_u10_shelter(ctopo_r, hfx_l_eff);
                 tot_u10f += f_land * u10_l_eff;
                 tot_t2   += f_land * (f_can * tf_veg.t2      + (Real(1.0) - f_can) * tf_gnd.t2);
                 tot_q2   += f_land * (f_can * tf_veg.q2      + (Real(1.0) - f_can) * tf_gnd.q2);
             } else {
-                tot_u10f += f_land * tf_gnd.u10_fac;
+                tot_u10f += f_land * tf_gnd.u10_fac * nocturnal_ctopo_u10_shelter(ctopo_r, tf_gnd.hfx);
                 tot_t2   += f_land * tf_gnd.t2;
                 tot_q2   += f_land * tf_gnd.q2;
             }
         } else {
-            tot_u10f += f_land * tf_gnd.u10_fac;
+            tot_u10f += f_land * tf_gnd.u10_fac * nocturnal_ctopo_u10_shelter(ctopo_r, tf_gnd.hfx);
             tot_t2   += f_land * tf_gnd.t2;
             tot_q2   += f_land * tf_gnd.q2;
         }

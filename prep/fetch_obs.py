@@ -910,7 +910,9 @@ def reduce_marine_wind_to_10m(
     if not (math.isfinite(z_anem_m) and z_anem_m > 1.0):
         return wspd_ms
     z_clamped = max(2.0, min(100.0, float(z_anem_m)))
-    if abs(z_clamped - 10.0) <= 0.5:
+    # v5.4.1 (#313): Restrict marine wind reduction strictly to elevated towers (z > 12 m, e.g. C-MAN);
+    # never scale 3-5 m NDBC buoys upward during DA while verification scores raw buoys.
+    if z_clamped <= 12.0:
         return wspd_ms
     z0 = max(1.0e-5, float(z0_marine))
     return float(wspd_ms) * (math.log(10.0 / z0) / math.log(z_clamped / z0))
@@ -4175,7 +4177,7 @@ def parse_madis_netcdf_dataset(
                         z_anem_m = ev
                     elif is_cman_id:
                         z_anem_m = 25.0
-                    if z_anem_m is not None:
+                    if z_anem_m is not None and z_anem_m > 12.0:
                         ws_v = reduce_marine_wind_to_10m(ws_v, z_anem_m)
                         if is_cman_id or z_anem_m > 15.0:
                             w_err_use = max(w_err_use, 2.2)

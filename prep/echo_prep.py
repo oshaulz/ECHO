@@ -591,6 +591,7 @@ def write_echo_init(path: Path, preset, fields: dict, *, dataset_cls=None) -> No
         nc.v539_init_repaired = 1
         nc.v540_grid_z10 = 1
         nc.v540_init_repaired = 1
+        nc.v541_init_repaired = 1
         if int(fields.get("v537_smap_stamped", 0)) == 1:
             nc.v537_smap_stamped = 1
         if int(fields.get("v534_coastal_mask", 1)) == 1:
@@ -1686,6 +1687,7 @@ def main() -> int:
         )
         water = geo["land_mask"] <= 0.01
         water_dom = geo["land_mask"] < 0.5
+        water_sst = geo["land_mask"] < 0.99
         # Convert lowest-level potential temperature theta[0] to true sensible 2m air temperature
         # using hydrostatic surface Exner pi_sfc = (p_sfc / p0)^(Rd/cp) (fallback when driver 2m T absent)
         p_sfc_arr = np.clip(s0["p_sfc"].astype(np.float64), 30000.0, 120000.0)
@@ -1711,7 +1713,7 @@ def main() -> int:
         sst_base = sfc_obs.get("sst", sst_def if is_continental else np.full_like(coords["lat"], 278.0, dtype=np.float32))
         ice_base = sfc_obs.get("ice_frac", ice_def if is_continental else np.zeros_like(coords["lat"], dtype=np.float32))
         # Multi-source high-res SST & sea-ice cascade (RIOPS 1/12 deg -> NOAA RTG/OSTIA [marine only!] -> GLSEA 1.3 km Great Lakes)
-        if args.highres_sst or args.highres_geo or np.any(water_dom & (coords["lat"] >= 41.0) & (coords["lat"] <= 49.5) & (coords["lon"] >= -93.0) & (coords["lon"] <= -75.5)):
+        if args.highres_sst or args.highres_geo or np.any(water_sst & (coords["lat"] >= 41.0) & (coords["lat"] <= 49.5) & (coords["lon"] >= -93.0) & (coords["lon"] <= -75.5)):
             sst_use, ice_use, sst_prov = fetch_highres_sst_ice_cascade(
                 cycle_utc, coords["lat"], coords["lon"], geo["land_mask"], raw_dir,
                 sst_base, ice_base, h_topo=geo.get("h_topo"), dx_km=dx_km_init, is_continental=is_continental,
@@ -1765,6 +1767,7 @@ def main() -> int:
             "v534_coastal_mask": 1,
             "v540_grid_z10": 1,
             "v540_init_repaired": 1,
+            "v541_init_repaired": 1,
         }
         for opt_k in ("snow_swe", "snow_depth", "t_soil", "q_soil"):
             if opt_k in sfc_obs:

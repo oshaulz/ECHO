@@ -1771,15 +1771,19 @@ void test_v534_da_and_io_fixes() {
         //      while isolating 2 m / k=0 nocturnal & marine surface layers) alongside locked v5.3.7 gains.
         const echo::io::Balanced3DVarConfig vcfg_def{};
         check_cond(vcfg_def.taper_syn_pbl &&
-                   std::abs(vcfg_def.sfc_horiz_loc_m - 115000.0) < 1.0e-9 &&
+                   std::abs(vcfg_def.sfc_horiz_loc_m - 90000.0) < 1.0e-9 &&
+                   std::abs(vcfg_def.bg_sigma_ps_pi - 3.0e-4) < 1.0e-12 &&
+                   std::abs(vcfg_def.geo_balance_w - 0.40) < 1.0e-9 &&
                    std::abs(vcfg_def.bg_sigma_q2m - 0.00120) < 1.0e-12 &&
-                   std::abs(vcfg_def.var_topo_scale_m - 450.0) < 1.0e-9 &&
+                   std::abs(vcfg_def.var_topo_scale_m - 350.0) < 1.0e-9 &&
+                   std::abs(vcfg_def.ua_qv_r_inflate_max - 4.0) < 1.0e-9 &&
+                   std::abs(vcfg_def.ua_qv_fgat_r_inflate - 1.6) < 1.0e-9 &&
                    std::abs(vcfg_def.sfc_wind_r_inflate_max - 1.30) < 1.0e-9 &&
                    std::abs(vcfg_def.sfc_wind_fgat_r_inflate - 1.10) < 1.0e-9 &&
                    std::abs(vcfg_def.fgat_sfc_b_scale - 0.85) < 1.0e-9 &&
                    std::abs(vcfg_def.fgat_cg_rel_tol - 0.05) < 1.0e-9,
-                   "v5.4.0 B3: Balanced3DVarConfig defaults match locked v5.4.0 surface/FGAT specification",
-                   "taper_syn_pbl=true, L_sfc=115km, bg_q2m=1.20g/kg, topo=450m, wind_r=1.30/1.10, fgat_bsfc=0.85, fgat_tol=0.05");
+                   "v5.4.1 B1: Balanced3DVarConfig defaults match locked v5.4.1 DA specification",
+                   "L_sfc=90km, sig_ps=3e-4, geo_w=0.40, topo=350m, ua_qv_r=4.0/1.6");
 
         echo::da::Observation ob_aloft{};
         ob_aloft.x_m = ob_warm.x_m;
@@ -2595,6 +2599,106 @@ void test_v540_bucket3_da_fixes() {
     }
 }
 
+void test_v541_bucket1_da_fixes() {
+    std::cout << "\n[Test 12] ECHO v5.4.1 Bucket 1 DA Fixes (Factor A MW/GPS-RO/K_hyd & Factor B RAOB Qv3D)\n";
+    echo::GridConfig gcfg{};
+    gcfg.nx = 12; gcfg.ny = 12; gcfg.nz = 14; gcfg.ng = 1; gcfg.n_ens = 1;
+    gcfg.dx = 10000.0; gcfg.dy = 10000.0; gcfg.z_top = 14000.0;
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 290.0, 0.01);
+
+    auto make_base_state = [&]() {
+        echo::State st(gcfg);
+        st.init_moisture_from_ref(ref);
+        Kokkos::deep_copy(st.sfc.land_mask, echo::Real(1.0));
+        Kokkos::deep_copy(st.sfc.t_skin, echo::Real(288.0));
+        Kokkos::deep_copy(st.sfc.t2m, echo::Real(288.0));
+        return st;
+    };
+
+    // 12a. Uncalibrated MW_TB O2 channel (ch 3) must NOT project onto surface pressure pi_p(0)
+    {
+        echo::State st = make_base_state();
+        echo::da::Observation o_mw{};
+        o_mw.x_m = echo::Real(5.5 * gcfg.dx);
+        o_mw.y_m = echo::Real(5.5 * gcfg.dy);
+        o_mw.z_m = echo::Real(3.0);
+        o_mw.value = echo::Real(240.0);
+        o_mw.error_std = echo::Real(1.0);
+        o_mw.land_mask = echo::Real(1.0);
+        o_mw.type = static_cast<int>(echo::da::ObsType::MW_TB);
+        o_mw.aux_param = echo::Real(15.0);
+
+        echo::io::Balanced3DVarConfig vcfg{};
+        vcfg.project_helmholtz = false;
+        vcfg.var_outer_loops = 1;
+        echo::io::Balanced3DVarStats vst{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {o_mw}, st, nullptr, vcfg, &vst);
+        auto h_pip = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.pi_p);
+        double max_pi0 = 0.0;
+        for (int j = gcfg.ng; j < gcfg.ng + gcfg.ny; ++j) {
+            for (int i = gcfg.ng; i < gcfg.ng + gcfg.nx; ++i) {
+                max_pi0 = std::max(max_pi0, std::abs(static_cast<double>(h_pip(0, 0, j, i))));
+            }
+        }
+        check_cond(vst.n_mw_used == 1 && vst.cost_monotone && max_pi0 < 1.0e-5,
+                   "v5.4.1 B1-1: Uncalibrated MW_TB omits j_pi coupling (< 0.035 hPa hydrostatic residual)",
+                   "n_mw=" + std::to_string(vst.n_mw_used) + ", max|dpi0|=" + fmt_sci(max_pi0));
+    }
+
+    // 12b. Single-balloon coastal RAOB Qv3D vertical-correlation R-inflation (|dz| <= 1500 m)
+    {
+        echo::State st_single = make_base_state();
+        echo::State st_col    = make_base_state();
+        auto h_qv0 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_single.qv);
+        auto h_zs  = grid.host_z_s();
+        const int kc = 3;
+        const double zc = static_cast<double>(h_zs(kc, gcfg.ng + 5, gcfg.ng + 5));
+        const double qv_bg = static_cast<double>(h_qv0(0, kc, gcfg.ng + 5, gcfg.ng + 5));
+
+        echo::da::Observation o_mid{};
+        o_mid.x_m = echo::Real(5.5 * gcfg.dx);
+        o_mid.y_m = echo::Real(5.5 * gcfg.dy);
+        o_mid.z_m = static_cast<echo::Real>(zc);
+        o_mid.value = static_cast<echo::Real>(qv_bg + 0.0020);
+        o_mid.error_std = echo::Real(0.0008);
+        o_mid.land_mask = echo::Real(1.0);
+        o_mid.type = static_cast<int>(echo::da::ObsType::Qv3D);
+
+        // Build a 7-level same-balloon profile with zero innovation at neighboring levels (except o_mid)
+        // so any reduction in dqv(kc) vs single-ob proves same-balloon vertical R-inflation is active!
+        std::vector<echo::da::Observation> col_obs = {o_mid};
+        for (int dk : {-3, -2, -1, 1, 2, 3}) {
+            const int kk = kc + dk;
+            if (kk < 1 || kk >= gcfg.nz - 1) continue;
+            const double zk = static_cast<double>(h_zs(kk, gcfg.ng + 5, gcfg.ng + 5));
+            if (std::abs(zk - zc) > 1450.0) continue;
+            echo::da::Observation ok = o_mid;
+            ok.z_m = static_cast<echo::Real>(zk);
+            ok.value = static_cast<echo::Real>(h_qv0(0, kk, gcfg.ng + 5, gcfg.ng + 5));
+            col_obs.push_back(ok);
+        }
+
+        echo::io::Balanced3DVarConfig vcfg{};
+        vcfg.project_helmholtz = false;
+        vcfg.var_outer_loops = 1;
+        vcfg.varqc_huber = false;
+        vcfg.syn_vert_loc_m = 200.0; // Narrow vertical B so neighboring 0-innov obs isolate R-inflation at kc
+        echo::io::Balanced3DVarStats st1{}, st2{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {o_mid}, st_single, nullptr, vcfg, &st1);
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, col_obs, st_col, nullptr, vcfg, &st2);
+        auto h_q1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_single.qv);
+        auto h_q2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_col.qv);
+        const double dq1 = static_cast<double>(h_q1(0, kc, gcfg.ng + 5, gcfg.ng + 5)) - qv_bg;
+        const double dq2 = static_cast<double>(h_q2(0, kc, gcfg.ng + 5, gcfg.ng + 5)) - qv_bg;
+        check_cond(st1.n_ua_used == 1 && st2.n_ua_used == static_cast<int>(col_obs.size()) &&
+                   dq1 > 1.0e-4 && dq2 > 0.0 && dq2 < 0.85 * dq1,
+                   "v5.4.1 B1-2: Same-balloon Qv3D vertical R-inflation damps single-RAOB moisture overshoot",
+                   "n_col=" + std::to_string(col_obs.size()) + ", dq_single=" + fmt_sci(dq1) + ", dq_col=" + fmt_sci(dq2));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -2614,6 +2718,7 @@ int main(int argc, char* argv[]) {
         test_v536_peninsula_marginal_norm_and_q2m_buddy_qc();
         test_v537_joint2d_interleaved_masked_prolong_and_a4_qc();
         test_v540_bucket3_da_fixes();
+        test_v541_bucket1_da_fixes();
     }
     Kokkos::finalize();
 
