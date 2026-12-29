@@ -6998,6 +6998,7 @@ int main(int argc, char* argv[]) {
                         echo::da::record_obs_slot(fg16, fr16, fs_mw, 60.0, 30.0, sat_traj);
 
                         echo::io::Balanced3DVarConfig vcfg_sat{};
+                        vcfg_sat.enable_mw_tb = true;
                         echo::io::Balanced3DVarStats vst_sat{};
                         echo::io::apply_balanced_3dvar_deterministic(
                             fg16, fr16, sat_obs, fs_mw, nullptr, vcfg_sat, &vst_sat,
@@ -7895,10 +7896,10 @@ int main(int argc, char* argv[]) {
                     for (int k = 0; k < scfg_v.nz; ++k) max_dth_wv = std::max(max_dth_wv, std::abs(static_cast<double>(h_th_wv(0, k, gj, gi))));
                     const double s_t0_wv = static_cast<double>(h_pb(0, gj, gi)) * static_cast<double>(h_th_wv(0, 0, gj, gi));
                     const double dt2_wv  = static_cast<double>(h_t2_wv(0, gj, gi)) - 288.0;
-                    // With c_tskin == 0, sfc block increment t_t == 0, so dt2 equals synoptic s_t0_wv (zero direct T_skin forcing!)
+                    // With c_tskin == 0, sfc block increment t_t == 0, so dt2 equals synoptic s_t0_wv (within FP32 ULP at 288 K)
                     check(st_pre.n_abi_used == 1 && st_pre.n_obs_rejected == 0 &&
                               st_wv.n_abi_used == 1 && max_dth_wv > 1.0e-3 &&
-                              std::abs(dt2_wv - s_t0_wv) < 1.0e-5,
+                              std::abs(dt2_wv - s_t0_wv) < 5.0e-5,
                           "v5.3.3 P0-C (18C-2): ABI subtracts VarBC bias_bg before -8 K QC & zeros c_tskin on WV channels (ch < 3)");
                 }
 

@@ -290,16 +290,29 @@ def normalize_q2m_kgkg(q2m: np.ndarray, q_units: str | None = None) -> np.ndarra
     return q * 1.0e-3 if is_g_per_kg else q
 
 
+def mixing_ratio_to_spfh_kgkg(r_kgkg: np.ndarray, q_units: str | None = None) -> np.ndarray:
+    """Convert ECHO internal water-vapor mixing ratio r [kg/kg] (or [g/kg]) to WMO specific humidity q = r / (1 + r)."""
+    r = normalize_q2m_kgkg(r_kgkg, q_units=q_units)
+    out = np.full(r.shape, np.nan, dtype=np.float64)
+    valid = np.isfinite(r)
+    if np.any(valid):
+        rv = np.maximum(r[valid], 0.0)
+        out[valid] = rv / (1.0 + rv)
+    return out
+
+
 def compute_td2m_bolton_k(
     q2m: np.ndarray,
     psfc_pa: np.ndarray,
     t2m_k: np.ndarray | None = None,
     q_units: str | None = None,
+    *,
+    is_mixing_ratio: bool = False,
 ) -> np.ndarray:
     """Derive 2 m dewpoint temperature [K] via exact Bolton (1980) Eq. (10) inversion.
 
     Given specific humidity `q2m` [kg/kg] (or [g/kg]) and surface pressure `psfc_pa` [Pa] (or [hPa]):
-      w     = q / (1 - q)
+      w     = q / (1 - q)   (or w = q directly when `is_mixing_ratio=True`, e.g. ECHO internal q2m)
       e_hPa = (w * p_hPa) / (0.62198 + w)
       ln_r  = ln(e_hPa / 6.112)
       Td_C  = (243.5 * ln_r) / (17.67 - ln_r)
@@ -319,7 +332,7 @@ def compute_td2m_bolton_k(
     if np.any(valid):
         qv = np.clip(q_kg[valid], 1.0e-7, 0.25)
         pv = p_hpa[valid]
-        w = qv / np.maximum(1.0 - qv, 1.0e-9)
+        w = qv if is_mixing_ratio else (qv / np.maximum(1.0 - qv, 1.0e-9))
         e_hpa = np.maximum(1.0e-4, (w * pv) / (0.62198 + w))
         ln_r = np.log(e_hpa / 6.112)
         td_c = (243.5 * ln_r) / np.maximum(1.0e-6, 17.67 - ln_r)
@@ -336,8 +349,14 @@ def compute_rh2m_bolton_pct(
     q2m: np.ndarray,
     psfc_pa: np.ndarray,
     q_units: str | None = None,
+    *,
+    is_mixing_ratio: bool = False,
 ) -> np.ndarray:
-    """Derive 2 m relative humidity [%] (0..100) consistent with Bolton (1980) saturation vapor pressure."""
+    """Derive 2 m relative humidity [%] (0..100) consistent with Bolton (1980) saturation vapor pressure.
+
+    Pass `is_mixing_ratio=True` when `q2m` is ECHO's internal water-vapor mixing ratio r so `w = r`
+    is used directly without double-converting via `r / (1 - r)` (#339).
+    """
     t_k, q_kg, p_hpa = np.broadcast_arrays(
         np.asarray(t2m_k, dtype=np.float64),
         normalize_q2m_kgkg(q2m, q_units=q_units),
@@ -350,7 +369,7 @@ def compute_rh2m_bolton_pct(
         tv_c = t_k[valid] - 273.15
         qv = np.clip(q_kg[valid], 0.0, 0.25)
         pv = p_hpa[valid]
-        w = qv / np.maximum(1.0 - qv, 1.0e-9)
+        w = qv if is_mixing_ratio else (qv / np.maximum(1.0 - qv, 1.0e-9))
         e_hpa = (w * pv) / (0.62198 + w)
         es_hpa = 6.112 * np.exp((17.67 * tv_c) / np.maximum(1.0, tv_c + 243.5))
         rh[valid] = np.clip(100.0 * (e_hpa / np.maximum(1.0e-6, es_hpa)), 0.0, 100.0)
@@ -1872,7 +1891,8 @@ def export_fields_to_grib2(
         direct = _get_2d(spec.nc_candidates)
         if direct is not None:
             if spec.short_name == "SPFH":
-                return normalize_q2m_kgkg(direct)
+                # v5.4.2 (#339): ECHO internal q2m is mixing ratio r -> export WMO SPFH q = r / (1 + r)
+                return mixing_ratio_to_spfh_kgkg(direct)
             if spec.short_name in ("PRES", "PRMSL"):
                 return normalize_pressure_pa(direct)
             return direct
@@ -1883,13 +1903,13 @@ def export_fields_to_grib2(
             if q2m is None:
                 return None
             t2m = _get_2d(("t2m_mean", "t2m"))
-            return compute_td2m_bolton_k(q2m, _get_psfc(q2m.shape), t2m_k=t2m)
+            return compute_td2m_bolton_k(q2m, _get_psfc(q2m.shape), t2m_k=t2m, is_mixing_ratio=True)
         if spec.short_name == "RH" and spec.level_desc == "2 m above ground":
             q2m = _get_2d(("q2m_mean", "q2m"))
             t2m = _get_2d(("t2m_mean", "t2m"))
             if q2m is None or t2m is None or q2m.shape != t2m.shape:
                 return None
-            return compute_rh2m_bolton_pct(t2m, q2m, _get_psfc(q2m.shape))
+            return compute_rh2m_bolton_pct(t2m, q2m, _get_psfc(q2m.shape), is_mixing_ratio=True)
         if spec.short_name == "SNOD" and spec.level_desc == "surface":
             swe = _get_2d(("snow_swe_mean", "snow_swe", "weasd_mean"))
             if swe is not None:
@@ -2018,7 +2038,8 @@ def export_netcdf_to_grib2(
                 arr, units = _read_cand_2d(spec.nc_candidates, cache_thermo=is_thermo_base)
                 if arr is not None:
                     if spec.short_name == "SPFH":
-                        return normalize_q2m_kgkg(arr, q_units=units)
+                        # v5.4.2 (#339): ECHO internal q2m is mixing ratio r -> export WMO SPFH q = r / (1 + r)
+                        return mixing_ratio_to_spfh_kgkg(arr, q_units=units)
                     if spec.short_name in ("PRES", "PRMSL"):
                         return normalize_pressure_pa(arr)
                     return arr
@@ -2029,13 +2050,13 @@ def export_netcdf_to_grib2(
                     if q2m is None:
                         return None
                     t2m, _ = _read_cand_2d(("t2m_mean", "t2m"), cache_thermo=True)
-                    return compute_td2m_bolton_k(q2m, _get_psfc_step(q2m.shape), t2m_k=t2m, q_units=q_units)
+                    return compute_td2m_bolton_k(q2m, _get_psfc_step(q2m.shape), t2m_k=t2m, q_units=q_units, is_mixing_ratio=True)
                 if spec.short_name == "RH" and spec.level_desc == "2 m above ground":
                     q2m, q_units = _read_cand_2d(("q2m_mean", "q2m"), cache_thermo=True)
                     t2m, _ = _read_cand_2d(("t2m_mean", "t2m"), cache_thermo=True)
                     if q2m is None or t2m is None or q2m.shape != t2m.shape:
                         return None
-                    return compute_rh2m_bolton_pct(t2m, q2m, _get_psfc_step(q2m.shape), q_units=q_units)
+                    return compute_rh2m_bolton_pct(t2m, q2m, _get_psfc_step(q2m.shape), q_units=q_units, is_mixing_ratio=True)
                 if spec.short_name == "SNOD" and spec.level_desc == "surface":
                     swe, _ = _read_cand_2d(("snow_swe_mean", "snow_swe", "weasd_mean"), cache_thermo=False)
                     if swe is not None:

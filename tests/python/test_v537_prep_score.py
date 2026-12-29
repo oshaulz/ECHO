@@ -173,40 +173,42 @@ class TestV537PrepGribAndColab(unittest.TestCase):
         np.testing.assert_array_equal(fields["t_skin"][lm >= 0.5], np.full(int(np.sum(lm >= 0.5)), 270.0, dtype=np.float32))
 
     def test_phys_s7b_isba_to_usda_porosity_calibration_and_zero_ulp_guards(self) -> None:
-        """Verify PHYS-S7b (v5.4.1 w_blend=0.50, wetness + soil_avail gated) translates humid ISBA q_soil while staying 0-ULP on arid deserts, dormant soil_avail<=0.25, water & SMAP."""
+        """Verify PHYS-S7b (v5.4.2 #338 single-count w_blend=0.70, so_sum aridity * ISBA wetness gated) translates humid ISBA q_soil while staying 0-ULP on arid deserts, water & SMAP."""
         ny, nx = 4, 4
         lm = np.ones((ny, nx), dtype=np.float32)
         lm[0, :] = 0.0  # Row 0: water
         soil_type = np.full((ny, nx), 4.0, dtype=np.float32)  # USDA Silt loam (wilt=0.10, fc=0.36, sat=0.485)
-        soil_avail = np.array([
+        soil_sum = np.array([
             [1.00, 1.00, 1.00, 1.00],  # Row 0: water
-            [0.12, 0.20, 0.25, 0.25],  # Row 1: arid desert (q <= 0.08 & soil_avail <= 0.25) -> 0-ULP!
-            [0.45, 0.45, 0.45, 0.45],  # Row 2: humid EAST silt-loam (col 0 moist ISBA=0.19, col 1 rain-wet=0.40, col 2 SMAP=True)
-            [0.33, 0.33, 0.33, 0.33],  # Row 3: transitional (q=0.13 -> w_wet=0.5, sa=0.33 -> w_sa=0.5)
+            [0.10, 0.25, 0.30, 0.30],  # Row 1: arid desert/shrub (so_sum <= 0.30) -> 0-ULP!
+            [0.55, 0.55, 0.55, 0.55],  # Row 2: humid Midwest/SE silt-loam (col 0 moist ISBA=0.20, col 1 rain-wet=0.40, col 2 SMAP=True, col 3 dry q=0.11)
+            [0.38, 0.38, 0.38, 0.38],  # Row 3: transitional (q=0.16 -> w_wet=0.5, so_sum=0.38 -> w_arid=0.5)
         ], dtype=np.float32)
-        q_raw = np.full((4, ny, nx), 0.19, dtype=np.float32)
-        q_raw[:, 1, :] = 0.07  # Arid desert (<= 0.08 -> w_wet = 0 -> 0-ULP!)
+        q_raw = np.full((4, ny, nx), 0.20, dtype=np.float32)
+        q_raw[:, 1, :] = 0.18  # Arid so_sum <= 0.30 -> w_arid = 0 -> 0-ULP!
         q_raw[:, 2, 1] = 0.40  # Rain-wet > q_usda -> max(q_raw, ...) preserves 0.40!
-        q_raw[:, 3, :] = 0.13  # Transitional wetness -> w_wet = 0.5, w_sa = 0.5 -> w_sub = 0.25
+        q_raw[:, 2, 3] = 0.11  # Dry ISBA (<= 0.12 -> w_wet = 0 -> 0-ULP!)
+        q_raw[:, 3, :] = 0.16  # Transitional wetness -> w_wet = 0.5, w_arid = 0.5 -> w_sub = 0.25
         smap_mask = np.zeros((ny, nx), dtype=bool)
         smap_mask[2, 2] = True  # Valid SMAP L4 -> 0-ULP bypassed!
 
         q_cal = fetch_drivers.calibrate_driver_isba_to_usda_soil_moisture(
-            q_raw, lm, soil_type=soil_type, soil_avail=soil_avail, smap_valid_mask=smap_mask
+            q_raw, lm, soil_type=soil_type, soil_sum=soil_sum, smap_valid_mask=smap_mask
         )
 
-        # 0-ULP bit-exact identity on water, arid desert (q <= 0.08), rain-wet (0.40), and SMAP-covered cell
+        # 0-ULP bit-exact identity on water, arid (so_sum <= 0.30), dry (q <= 0.12), rain-wet (0.40), and SMAP
         np.testing.assert_array_equal(q_cal[:, 0, :], q_raw[:, 0, :])
         np.testing.assert_array_equal(q_cal[:, 1, :], q_raw[:, 1, :])
         np.testing.assert_array_equal(q_cal[:, 2, 1], q_raw[:, 2, 1])
         np.testing.assert_array_equal(q_cal[:, 2, 2], q_raw[:, 2, 2])
+        np.testing.assert_array_equal(q_cal[:, 2, 3], q_raw[:, 2, 3])
 
-        # Exact analytical check on Row 2 Col 0 (q=0.19 -> w_wet=1.0, sa=0.45 -> w_sa=1.0, w_blend=0.50, s_isba=0.8125)
-        s_isba = (0.19 - 0.06) / 0.16
+        # Exact analytical check on Row 2 Col 0 (q=0.20 -> w_wet=1.0, so_sum=0.55 -> w_arid=1.0, w_blend=0.70, s_isba=0.875)
+        s_isba = (0.20 - 0.06) / 0.16
         q_usda = 0.10 + s_isba * (0.36 - 0.10)
-        q_exp = 0.50 * 0.19 + 0.50 * q_usda
+        q_exp = 0.30 * 0.20 + 0.70 * q_usda
         np.testing.assert_allclose(q_cal[:, 2, 0], q_exp, rtol=1e-6, atol=1e-6)
-        self.assertGreater(float(q_cal[0, 3, 0]), 0.13)
+        self.assertGreater(float(q_cal[0, 3, 0]), 0.16)
         self.assertLess(float(q_cal[0, 3, 0]), float(q_cal[0, 2, 0]))
 
     def test_phys_s7c_airport_urban_roughness_eliminates_fake_forest_canopy(self) -> None:

@@ -210,6 +210,7 @@ void compute_convective_diagnostics_impl(const Grid& grid, const ReferenceState&
     constexpr Real p0_r  = static_cast<Real>(phys::p0);
     constexpr Real rd_r  = static_cast<Real>(phys::Rd);
     constexpr Real t0_r  = static_cast<Real>(phys::T0);
+    const Real rv_rd_r   = static_cast<Real>(phys::Rv / phys::Rd);
 
     Kokkos::parallel_for(
         "diag.severe_winter_column",
@@ -293,7 +294,9 @@ void compute_convective_diagnostics_impl(const Grid& grid, const ReferenceState&
                     if (zk >= Real(5000.0) && zk <= Real(6500.0)) { u_hi += uk; v_hi += vk; ++n_hi; }
                 }
 
-                pwat_sum += rho_k * qv_k * dzk;  // kg m^-2 == mm
+                const Real rho_d_k = p_k / (rd_r * Kokkos::max(Real(100.0), T_k) *
+                                            (Real(1.0) + rv_rd_r * qv_k));
+                pwat_sum += rho_d_k * qv_k * dzk;  // kg m^-2 == mm (exact dry-air density * mixing ratio)
                 if (zk < Real(5000.0) && T_k > t_max_col) t_max_col = T_k;
                 if (zk <= Real(1000.0)) {
                     ml_th_sum += th_k * dzk;

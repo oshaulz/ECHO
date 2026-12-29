@@ -850,6 +850,15 @@ def fetch_eccc_surface_grib(
     agl2_lvls = ("_AGL-2m_", "_TGL_2_", "_TGL-2m_", "_HeightAboveGround-2m_")
     agl10_lvls = ("_AGL-10m_", "_TGL_10_", "_TGL-10m_", "_HeightAboveGround-10m_")
     soil_lvls = ("_DBS-0to10cm_", "_DBS-", "_DBS_", "_DBLY_", "_DBLY-", "_SoilLayer", "_0to10cm", "_0-10cm", "_Sfc_")
+    # v5.4.2 (#338): Also fetch GDPS/RDPS deep soil temperature layers (10-40cm / 10-200cm / 40-100cm / 100-200cm)
+    # when exposed on Datamart so echo_init.nc gets real deep t_soil instead of duplicating cold 0-10cm topsoil!
+    soil_deep1_lvls = (
+        "_DBS-10to40cm_", "_DBS-10to200cm_", "_DBS-10to100cm_",
+        "_DBLY_10-40_", "_DBLY_10-200_", "_DBLY_10-100_",
+        "_10to40cm", "_10to200cm", "_10to100cm", "_10-40cm", "_10-200cm",
+    )
+    soil_deep2_lvls = ("_DBS-40to100cm_", "_DBLY_40-100_", "_40to100cm", "_40-100cm")
+    soil_deep3_lvls = ("_DBS-100to200cm_", "_DBLY_100-200_", "_100to200cm", "_100-200cm")
 
     def _pick_sfc(var_names: tuple[str, ...], lvl_pats: tuple[str, ...]) -> str | None:
         for vn in var_names:
@@ -869,7 +878,10 @@ def fetch_eccc_surface_grib(
         ("ALBEDO", ("Albedo", "ALBDO"), sfc_lvls),
         ("SWE",    ("SnowWaterEquiv", "SnowWaterEquivalent", "WEASD", "SDWE", "SWE"), sfc_lvls),
         ("SNOD",   ("SnowDepth", "SNOD"), sfc_lvls),
-        ("TSOIL",  ("SoilTemp", "TSOIL"), soil_lvls),
+        ("TSOIL",    ("SoilTemp", "TSOIL"), soil_lvls),
+        ("TSOIL_D1", ("SoilTemp", "TSOIL"), soil_deep1_lvls),
+        ("TSOIL_D2", ("SoilTemp", "TSOIL"), soil_deep2_lvls),
+        ("TSOIL_D3", ("SoilTemp", "TSOIL"), soil_deep3_lvls),
         ("QSOIL",  ("SoilVolumetricWaterContent", "SOILW", "SoilMoisture", "VolumetricSoilMoisture", "SOILVIC"), soil_lvls),
         ("ISOIL",  ("SoilVolumetricIceContent", "SOILI", "ISOIL", "FrozenSoilMoisture"), soil_lvls),
         ("T2M",    ("AirTemp", "TMP", "Temp"), agl2_lvls),
@@ -1138,6 +1150,9 @@ def fetch_gfs_surface_grib(
         ("WEASD", "surface"),
         ("SNOD", "surface"),
         ("TSOIL", "0-0.1 m below ground"),
+        ("TSOIL", "0.1-0.4 m below ground"),
+        ("TSOIL", "0.4-1 m below ground"),
+        ("TSOIL", "1-2 m below ground"),
         ("SOILW", "0-0.1 m below ground"),
         ("TMP", "2 m above ground"),
         ("SPFH", "2 m above ground"),
@@ -1278,23 +1293,27 @@ def calibrate_driver_isba_to_usda_soil_moisture(
     *,
     soil_type: np.ndarray | None = None,
     soil_avail: np.ndarray | None = None,
+    soil_sum: np.ndarray | None = None,
     smap_valid_mask: np.ndarray | None = None,
-    w_blend_max: float = 0.50,
+    w_blend_max: float = 0.70,
 ) -> np.ndarray:
-    """PHYS-S7b (v5.4.1 rebalanced): Translate moist ECCC GDPS ISBA volumetric soil moisture onto USDA porosity.
+    """PHYS-S7b (v5.4.2 #338 true single-count): Translate moist ECCC GDPS ISBA soil moisture onto USDA porosity.
 
     ECCC GDPS ISBA uses a low effective field capacity (`wilt ~ 0.06, fc ~ 0.22`), which leaves
     USDA silt-loam & clay-loam columns (`theta_fc = 0.35..0.41`) artificially moisture-stressed
     whenever NASA SMAP L4 is absent.
-    v5.4.1 rebalance (paired with Bucket 2's 75% PHYS-S7a & moderated seasonal winter `soil_avail`):
-      - `w_blend_max = 0.50` so SE afternoon `Q2m` stays neutral (`~0.0 g/kg`)
-      - `soil_avail`-aware gate `w_sa = clip((soil_avail - 0.25) / 0.16, 0, 1)` combined with
-        ISBA soil wetness `w_wet = clip((q_raw - 0.08) / 0.10, 0, 1)` (`w_sub = w_wet * w_sa`),
-        preventing over-moistening of arid/dormant-winter non-SMAP shrub/grasslands while keeping
-        humid SE soils calibrated
+    v5.4.2 single-count formulation (paired with retiring in-model `S7a` in `surface_column.hpp`
+    so there is ZERO double-counting!):
+      - `w_blend_max = 0.70` (within #338 verified `0.65..0.80` single-count range)
+      - Climatological aridity gate `w_arid = clip((so_sum - 0.30) / 0.16, 0, 1)` (using `soil_sum`
+        when provided, falling back to `soil_avail`) combined with ISBA wetness gate
+        `w_wet = clip((q_raw - 0.12) / 0.08, 0, 1)` (`w_sub = w_arid * w_wet`), leaving arid/semi-arid
+        deserts & shrublands (`so_sum <= 0.30` or `q_raw <= 0.12`) 0-ULP untouched while calibrating
+        humid Midwest/SE soils cleanly across both winter (DOY=339) and summer solstice (DOY=172)
       - 0-ULP bit-identical on water (`land_mask < 0.5`)
       - 0-ULP bypassed on all cells with valid SMAP L4 retrievals (`smap_valid_mask == True`)
-      - Monotone `max(q_raw, ...)` so rain-wet soils (`q_raw >= q_usda`) are never dried out.
+      - Monotone `max(q_raw, ...)` so rain-wet soils (`q_raw >= q_usda`) are never dried out and the
+        mapping remains strictly monotone & invertible via bisection.
     """
     q_arr = np.asarray(q_soil, dtype=np.float32)
     q_out = q_arr.copy()
@@ -1308,11 +1327,12 @@ def calibrate_driver_isba_to_usda_soil_moisture(
     if not np.any(active):
         return q_out
 
-    if soil_avail is not None:
-        sa = np.asarray(soil_avail, dtype=np.float32)
-        w_sa = np.clip((sa - np.float32(0.25)) / np.float32(0.16), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+    aridity_ref = soil_sum if soil_sum is not None else soil_avail
+    if aridity_ref is not None:
+        sa = np.asarray(aridity_ref, dtype=np.float32)
+        w_arid = np.clip((sa - np.float32(0.30)) / np.float32(0.16), np.float32(0.0), np.float32(1.0)).astype(np.float32)
     else:
-        w_sa = np.ones(q2.shape, dtype=np.float32)
+        w_arid = np.ones(q2.shape, dtype=np.float32)
 
     theta_wilt = np.full(q2.shape, 0.10, dtype=np.float32)
     theta_fc = np.full(q2.shape, 0.36, dtype=np.float32)
@@ -1330,8 +1350,8 @@ def calibrate_driver_isba_to_usda_soil_moisture(
     span_fc = (theta_fc - theta_wilt).astype(np.float32)
 
     def _cal_layer(layer: np.ndarray) -> np.ndarray:
-        w_wet = np.clip((layer - np.float32(0.08)) / np.float32(0.10), np.float32(0.0), np.float32(1.0)).astype(np.float32)
-        w_sub = (w_wet * w_sa).astype(np.float32)
+        w_wet = np.clip((layer - np.float32(0.12)) / np.float32(0.08), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+        w_sub = (w_wet * w_arid).astype(np.float32)
         w_blend = (w_max * w_sub).astype(np.float32)
         one_m_w = (np.float32(1.0) - w_blend).astype(np.float32)
         s_isba = np.clip((layer - np.float32(0.06)) / np.float32(0.16), np.float32(0.0), np.float32(1.0)).astype(np.float32)
@@ -1495,6 +1515,7 @@ def regrid_surface_grib_to_echo(
     raw_ws10_da = None
     raw_wd10_da = None
     q_soil_ice_arr = None
+    t_soil_layers: list[tuple[float, np.ndarray]] = []
     dpt2_arr = None
     rh2_arr = None
 
@@ -1544,12 +1565,38 @@ def regrid_surface_grib_to_echo(
                         arr = arr + 273.15
                     out["t_skin"] = np.clip(arr, 200.0, 340.0).astype(np.float32)
             elif sname in ("st", "tsoil") or ("depthbelowland" in lvl_type and (sname in ("t", "st", "tsoil") or "temp" in gname)):
-                arr = _regrid_2d(da)
-                if arr is not None:
-                    if float(np.nanmedian(arr)) < 150.0:
-                        arr = arr + 273.15
-                    t0 = np.clip(arr, 200.0, 340.0).astype(np.float32)
-                    out["t_soil"] = np.broadcast_to(t0[None, :, :], (4, ny, nx)).copy()
+                # v5.4.2 (#338): Preserve multi-level GDPS/GFS soil temperatures (0-10cm, 10-40cm / 10-200cm, etc.)
+                def _norm_soil_depth_m(val: float) -> float:
+                    if not np.isfinite(val) or val < 0.0:
+                        return 0.0
+                    # GRIB2 depthBelowLandLayer may be encoded in cm (10, 40, 100) or m (0.1, 0.4, 1.0)
+                    return val * 0.01 if val > 5.0 else val
+
+                soil_dim = next(
+                    (dm for dm in getattr(da, "dims", ()) if "depthbelowland" in str(dm).lower()),
+                    None,
+                )
+                if soil_dim is not None and da.sizes.get(soil_dim, 0) > 1:
+                    d_coords = np.asarray(da.coords[soil_dim].values, dtype=np.float64)
+                    for idx_d in range(int(da.sizes[soil_dim])):
+                        sub_da = da.isel({soil_dim: idx_d})
+                        arr_d = _regrid_2d(sub_da)
+                        if arr_d is not None:
+                            if float(np.nanmedian(arr_d)) < 150.0:
+                                arr_d = arr_d + 273.15
+                            t_d = np.clip(arr_d, 200.0, 340.0).astype(np.float32)
+                            d_m = _norm_soil_depth_m(float(d_coords[idx_d])) if idx_d < len(d_coords) else float(idx_d) * 0.3
+                            t_soil_layers.append((d_m, t_d))
+                else:
+                    arr = _regrid_2d(da)
+                    if arr is not None:
+                        if float(np.nanmedian(arr)) < 150.0:
+                            arr = arr + 273.15
+                        t0 = np.clip(arr, 200.0, 340.0).astype(np.float32)
+                        raw_d = lvl_val
+                        if raw_d < 0.0:
+                            raw_d = float(da.attrs.get("GRIB_level", 0.0))
+                        t_soil_layers.append((_norm_soil_depth_m(raw_d), t0))
             elif sname in ("soili", "isoil") or ("depthbelowland" in lvl_type and "ice" in gname and "soil" in gname):
                 arr = _regrid_2d(da)
                 if arr is not None:
@@ -1568,7 +1615,9 @@ def regrid_surface_grib_to_echo(
             elif sname in ("2sh", "sh2") or (sname == "q" and lvl_type == "heightaboveground" and abs(lvl_val - 2.0) < 0.5):
                 arr = _regrid_2d(da)
                 if arr is not None:
-                    out["q2m"] = np.clip(arr, 0.0, 0.035).astype(np.float32)
+                    # v5.4.2 (#339): ECHO core uses water-vapor mixing ratio r = q / (1 - q); driver SPFH is specific humidity q.
+                    q_sp = np.clip(arr.astype(np.float64), 0.0, 0.035)
+                    out["q2m"] = np.clip(q_sp / np.maximum(1.0 - q_sp, 1.0e-6), 0.0, 0.036).astype(np.float32)
             elif sname in ("2d", "d2m", "dpt") and (lvl_type != "isobaricinhpa"):
                 arr = _regrid_2d(da)
                 if arr is not None:
@@ -1589,6 +1638,43 @@ def regrid_surface_grib_to_echo(
                     if "s**-2" in units or "s-2" in units or float(np.nanmax(arr)) > 9500.0:
                         arr = arr / 9.80665
                     out["h_topo"] = np.where(water, 0.0, np.clip(arr, 0.0, 6500.0)).astype(np.float32)
+
+    # Assemble 4-layer ECHO t_soil from collected shallow + deep soil temperature layers (#338)
+    if t_soil_layers:
+        t_soil_layers.sort(key=lambda item: item[0])
+        # Deduplicate identical depths (keep first occurrence at each distinct depth within 2 cm)
+        uniq_ts: list[tuple[float, np.ndarray]] = []
+        for dm, t_arr in t_soil_layers:
+            if not uniq_ts or abs(dm - uniq_ts[-1][0]) >= 0.02:
+                uniq_ts.append((dm, t_arr))
+        if len(uniq_ts) == 1:
+            # Single-level fallback: broadcast equal across s=0..3 so real_case_io.cpp's single_lvl_soil buffer fires
+            out["t_soil"] = np.broadcast_to(uniq_ts[0][1][None, :, :], (4, ny, nx)).copy()
+        elif len(uniq_ts) == 2:
+            # 2-layer driver (e.g. GDPS 0-10 cm + 10-200 cm or 10-40 cm): smooth monotonic transition across
+            # ECHO's 4 soil midpoints (0.05, 0.25, 0.70, 1.50 m) so s=1..3 reflect real deep soil temperature
+            # and are distinct (preventing real_case_io.cpp from double-applying single_lvl_soil).
+            t_sh, t_dp = uniq_ts[0][1], uniq_ts[1][1]
+            t_4 = np.empty((4, ny, nx), dtype=np.float32)
+            t_4[0] = t_sh
+            t_4[1] = (np.float32(0.35) * t_sh + np.float32(0.65) * t_dp).astype(np.float32)
+            t_4[2] = (np.float32(0.10) * t_sh + np.float32(0.90) * t_dp).astype(np.float32)
+            t_4[3] = t_dp
+            out["t_soil"] = t_4
+        elif len(uniq_ts) >= 4:
+            # Full 4-layer driver (e.g. GFS 0-0.1, 0.1-0.4, 0.4-1.0, 1.0-2.0 m): direct 1-to-1 map
+            t_4 = np.empty((4, ny, nx), dtype=np.float32)
+            for s_idx in range(4):
+                t_4[s_idx] = uniq_ts[s_idx][1]
+            out["t_soil"] = t_4
+        else:
+            # 3-layer driver: map [0, 1, 2] -> s=0, 1, 3 and interpolate s=2
+            t_4 = np.empty((4, ny, nx), dtype=np.float32)
+            t_4[0] = uniq_ts[0][1]
+            t_4[1] = uniq_ts[1][1]
+            t_4[2] = (np.float32(0.45) * uniq_ts[1][1] + np.float32(0.55) * uniq_ts[2][1]).astype(np.float32)
+            t_4[3] = uniq_ts[2][1]
+            out["t_soil"] = t_4
 
     # Combine liquid + frozen soil water if ISOIL was present, then guard against GDPS liquid-only frozen soil collapse
     if "q_soil" in out:
@@ -2546,13 +2632,16 @@ def regrid_grib_to_echo(
         u_ms = _sample("u", 0.0)
         v_ms = _sample("v", 0.0)
     if _find_var_ds("q") is not None:
-        q_kg = _sample("q", 0.002)
+        # v5.4.2 (#339): ECHO core uses water-vapor mixing ratio r = q / (1 - q); driver GRIB2 q is specific humidity.
+        q_sp = np.clip(_sample("q", 0.002).astype(np.float64), 0.0, 0.04)
+        q_kg = (q_sp / np.maximum(1.0 - q_sp, 1.0e-6)).astype(np.float32)
     elif _find_var_ds("r") is not None:
         rh = np.clip(_sample("r", 50.0).astype(np.float64), 0.0, 100.0) * 0.01
         tc = t_k.astype(np.float64) - 273.15
         es = 611.2 * np.exp(17.67 * tc / np.maximum(30.0, tc + 243.5))
         e_v = np.minimum(0.5 * p_pa[:, None, None], rh * es)
-        q_kg = (0.62197 * e_v / np.maximum(1.0, p_pa[:, None, None] - 0.37803 * e_v)).astype(np.float32)
+        # v5.4.2 (#339): Mixing ratio r = 0.62197 * e / (p - e) (NOT specific humidity p - 0.37803 * e)
+        q_kg = (0.62197 * e_v / np.maximum(1.0, p_pa[:, None, None] - e_v)).astype(np.float32)
     else:
         q_kg = np.full((nlev, ny, nx), 0.002, dtype=np.float32)
 

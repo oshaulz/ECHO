@@ -238,6 +238,133 @@ void test_hail_tracker_dt_stride_invariance() {
                   " mm, rel=" + fmt_sci(d_rel));
 }
 
+// ============================================================================
+// 4. v5.4.2 GALE3D Spectral-Nudging Exner Coupling & EOS Mass Conservation
+// ============================================================================
+void test_v542_gale3d_spectral_nudging_mass_conservation() {
+    std::cout << "[Dyn 4] v5.4.2 GALE3D Spectral-Nudging Diabatic Exner Coupling & Mass Conservation\n";
+    echo::GridConfig gcfg;
+    gcfg.nx = 12; gcfg.ny = 12; gcfg.nz = 32; gcfg.n_ens = 1; gcfg.ng = 3;
+    gcfg.dx = 10000.0; gcfg.dy = 10000.0; gcfg.z_top = 32000.0;
+    gcfg.bc_x = echo::BoundaryType::Periodic;
+    gcfg.bc_y = echo::BoundaryType::Periodic;
+    gcfg.enable_coriolis = false;
+    gcfg.enable_map_factors = false;
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 290.0, 0.01);
+
+    echo::State state(gcfg);
+    // Initialize dry atmosphere with a -2.0 K aloft cold anomaly (z > 1500 m) in hydrostatic balance,
+    // and activate spectral nudging toward 0 K LBC target (strictly dry -> tests || enable_spectral_nudging).
+    auto h_zs   = grid.host_z_s();
+    auto h_dzs  = grid.host_dz_s();
+    auto h_thb  = ref.host_theta_bar();
+    auto h_pib  = ref.host_pi_bar();
+    auto h_thp  = Kokkos::create_mirror_view(state.theta_p);
+    auto h_pip  = Kokkos::create_mirror_view(state.pi_p);
+    for (int j = 0; j < gcfg.ny_tot(); ++j) {
+        for (int i = 0; i < gcfg.nx_tot(); ++i) {
+            for (int k = 0; k < gcfg.nz; ++k) {
+                const double z = static_cast<double>(h_zs(k, j, i));
+                double ramp = 0.0;
+                if (z > 1500.0) {
+                    const double f = std::min(1.0, (z - 1500.0) / 2000.0);
+                    const double s = std::sin(0.5 * echo::phys::pi_num * f);
+                    ramp = s * s;
+                }
+                h_thp(0, k, j, i) = static_cast<echo::Real>(-2.0 * ramp);
+                h_pip(0, k, j, i) = echo::Real(0.0);
+            }
+            // Top-down hydrostatic balance for initial state
+            for (int k = gcfg.nz - 2; k >= 0; --k) {
+                const double dzm  = static_cast<double>(h_zs(k + 1, j, i) - h_zs(k, j, i));
+                const double thm  = 0.5 * static_cast<double>(h_thb(k, j, i) + h_thb(k + 1, j, i));
+                const double thpm = 0.5 * static_cast<double>(h_thp(0, k, j, i) + h_thp(0, k + 1, j, i));
+                const double dpi  = (echo::phys::g / (echo::phys::cp * thm)) * (thpm / thm) * dzm;
+                h_pip(0, k, j, i) = static_cast<echo::Real>(static_cast<double>(h_pip(0, k + 1, j, i)) - dpi);
+            }
+        }
+    }
+    Kokkos::deep_copy(state.theta_p, h_thp);
+    Kokkos::deep_copy(state.pi_p, h_pip);
+
+    // Zero LBC targets (so spectral nudging warms the -2 K aloft cold anomaly back toward 0 K!)
+    state.lbc.active = true;
+    auto set_lbc_const = [](echo::CompactLBCField& f, echo::Real val) {
+        f.use_const = true;
+        f.const_val = val;
+    };
+    set_lbc_const(state.lbc.u_tgt,       echo::Real(0.0));
+    set_lbc_const(state.lbc.v_tgt,       echo::Real(0.0));
+    set_lbc_const(state.lbc.w_tgt,       echo::Real(0.0));
+    set_lbc_const(state.lbc.theta_p_tgt, echo::Real(0.0));
+    set_lbc_const(state.lbc.pi_p_tgt,    echo::Real(0.0));
+    set_lbc_const(state.lbc.qv_tgt,      echo::Real(0.0));
+
+    auto eval_eos_mass_and_psfc = [&](double& mass_out, double& psfc_hpa_out, double& thp_mid_out) {
+        auto m_thp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.theta_p);
+        auto m_pip = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.pi_p);
+        double msum = 0.0, p0sum = 0.0, tmsum = 0.0;
+        const int km = gcfg.nz / 2;
+        int n_col = 0;
+        for (int j = gcfg.ng; j < gcfg.ng + gcfg.ny; ++j) {
+            for (int i = gcfg.ng; i < gcfg.ng + gcfg.nx; ++i) {
+                for (int k = 0; k < gcfg.nz; ++k) {
+                    const double pi = std::max(0.05, static_cast<double>(h_pib(k, j, i) + m_pip(0, k, j, i)));
+                    const double th = static_cast<double>(h_thb(k, j, i) + m_thp(0, k, j, i));
+                    const double p  = echo::phys::p0 * std::pow(pi, echo::phys::cp / echo::phys::Rd);
+                    const double T  = th * pi;
+                    const double rho = p / (echo::phys::Rd * T);
+                    msum += rho * static_cast<double>(h_dzs(k, j, i));
+                }
+                const double pi0 = std::max(0.05, static_cast<double>(h_pib(0, j, i) + m_pip(0, 0, j, i)));
+                p0sum += echo::phys::p0 * std::pow(pi0, echo::phys::cp / echo::phys::Rd) / 100.0;
+                tmsum += static_cast<double>(m_thp(0, km, j, i));
+                ++n_col;
+            }
+        }
+        mass_out     = msum / static_cast<double>(n_col);
+        psfc_hpa_out = p0sum / static_cast<double>(n_col);
+        thp_mid_out  = tmsum / static_cast<double>(n_col);
+    };
+
+    double mass0 = 0.0, ps0 = 0.0, thm0 = 0.0;
+    eval_eos_mass_and_psfc(mass0, ps0, thm0);
+
+    echo::ModelConfig mcfg;
+    mcfg.dt                          = 60.0;
+    mcfg.enable_microphysics         = false;
+    mcfg.enable_surface              = false;
+    mcfg.enable_radiation            = false;
+    mcfg.enable_pbl_tke              = false;
+    mcfg.enable_turbulence           = false;
+    mcfg.enable_spectral_nudging     = true;
+    mcfg.spectral_nudge_tau          = 1800.0;
+    mcfg.spectral_nudge_wavelength_m = 40000.0;
+
+    echo::GaleSettings gcfg_dyn;
+    gcfg_dyn.n_fast_modes = std::min(gcfg.nz, 12);
+    echo::gale::Gale3DDycore dycore(grid, ref, mcfg, gcfg_dyn);
+    dycore.import_from_state(state);
+    for (int s = 0; s < 30; ++s) {
+        dycore.step(state, 60.0);
+    }
+
+    double mass1 = 0.0, ps1 = 0.0, thm1 = 0.0;
+    eval_eos_mass_and_psfc(mass1, ps1, thm1);
+    const double dm_pct  = 100.0 * (mass1 - mass0) / std::max(1.0, mass0);
+    const double dp0_hpa = ps1 - ps0;
+    const double dth_mid = thm1 - thm0;
+
+    // Without Exner coupling, +1.2 K nudged warming destroys >0.25% EOS mass & drops Psfc by ~-2.8 hPa!
+    // With v5.4.2 spectral-nudging Exner coupling, mass drift is < 0.03% and |dp0| < 0.35 hPa.
+    check_law(dth_mid > 0.8 && std::abs(dm_pct) < 0.03 && std::abs(dp0_hpa) < 0.35,
+              "v5.4.2 dry GALE3D spectral nudging couples into dphi_diab_ with negligible mass/pressure drift",
+              "dth_mid=" + fmt_fix(dth_mid, 3) + " K, dm=" + fmt_fix(dm_pct, 4) +
+                  "%, dp0=" + fmt_fix(dp0_hpa, 3) + " hPa");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -248,6 +375,7 @@ int main(int argc, char** argv) {
         test_resting_hydrostatic_over_sleve_mountain();
         test_curved_lcc_geodesic_curvature();
         test_hail_tracker_dt_stride_invariance();
+        test_v542_gale3d_spectral_nudging_mass_conservation();
     }
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::cout << "=== Summary: " << g_pass << " PASS, " << g_fail << " FAIL ("

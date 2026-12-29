@@ -770,16 +770,21 @@ void test_v540_sbl_llj_coupling_and_taper() {
 void test_v540_low_cloud_and_cbl_momentum() {
     std::cout << "[Law 12] v5.4.0 Low-Cloud Protection, Sunrise Entrainment & Daytime CBL Momentum\n";
 
-    // 12a. cb2002_cloud_pdf ceiling 0.85 -> 0.95 near saturation (q1 > 0.5)
-    echo::Real cf_05 = 0, ql_05 = 0, cf_20 = 0, ql_20 = 0, cf_edge = 0, ql_edge = 0;
-    echo::turbulence::cb2002_cloud_pdf(echo::Real(-2.2), cf_edge, ql_edge);
-    echo::turbulence::cb2002_cloud_pdf(echo::Real(0.5),  cf_05,   ql_05);
-    echo::turbulence::cb2002_cloud_pdf(echo::Real(2.0),  cf_20,   ql_20);
+    // 12a. v5.4.2 cb2002_cloud_pdf ceiling: reverted to 0.85 for subgrid-only layers (q_cond <= 1e-6,
+    //      default allow_overcast_lift=false) while preserving 0.85 -> 0.95 lift for resolved clouds (q_cond > 1e-6)
+    echo::Real cf_05 = 0, ql_05 = 0, cf_20_sub = 0, ql_20_sub = 0, cf_20_res = 0, ql_20_res = 0;
+    echo::Real cf_edge = 0, ql_edge = 0;
+    echo::turbulence::cb2002_cloud_pdf(echo::Real(-2.2), cf_edge,   ql_edge);
+    echo::turbulence::cb2002_cloud_pdf(echo::Real(0.5),  cf_05,     ql_05);
+    echo::turbulence::cb2002_cloud_pdf(echo::Real(2.0),  cf_20_sub, ql_20_sub);
+    echo::turbulence::cb2002_cloud_pdf(echo::Real(2.0),  cf_20_res, ql_20_res, true);
     check_law(cf_edge == echo::Real(0.0) && cf_05 <= echo::Real(0.85) &&
-                  cf_20 > echo::Real(0.94) && cf_20 <= echo::Real(0.9501),
-              "cb2002_cloud_pdf lifts overcast ceiling to 0.95 for q1>0.5 while keeping q1<=0.5 <=0.85",
+                  cf_20_sub <= echo::Real(0.8501) && cf_20_sub >= echo::Real(0.849) &&
+                  cf_20_res > echo::Real(0.94) && cf_20_res <= echo::Real(0.9501),
+              "v5.4.2 cb2002_cloud_pdf caps subgrid-only cf at 0.85 while keeping 0.95 lift for resolved q_cond>1e-6",
               "cf(0.5)=" + fmt_fix(static_cast<double>(cf_05), 3) +
-                  ", cf(2.0)=" + fmt_fix(static_cast<double>(cf_20), 3));
+                  ", cf_sub(2.0)=" + fmt_fix(static_cast<double>(cf_20_sub), 3) +
+                  ", cf_res(2.0)=" + fmt_fix(static_cast<double>(cf_20_res), 3));
 
     // 12b. PBL-1 capping-inversion dry entrainment: gated OFF for RH>88%/qc>1e-6 & zero sunrise shock (+1 W/m^2)
     auto make_cap_col = [&](echo::Real hfx_val, echo::Real rh_bl, echo::Real qc_bl) {

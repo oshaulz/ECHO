@@ -1688,7 +1688,9 @@ bool load_init_netcdf(const std::string& path,
     auto h_thbar = ref->host_theta_bar();
     auto h_pibar = ref->host_pi_bar();
     auto h_dzs   = grid->host_dz_s();
+    auto h_lat   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, grid->lat);
     auto h_lon   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, grid->lon);
+    auto h_topo_ic = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, grid->h_topo);
 
     // Rotate Earth-relative (East/North) 3D driver winds onto LCC grid-relative (x/y) axes
     if (meta.grid_cfg.enable_map_factors && v_u.size() == n3 && v_v.size() == n3) {
@@ -2042,6 +2044,28 @@ bool load_init_netcdf(const std::string& path,
                 tsk_init = (Real(1.0) - f_sn_skin) * tsk_v + f_sn_skin * t_snow_top_ic;
             }
 
+            // Precompute per-column deep-soil thermal-damping climatology & diurnal/seasonal weight
+            // for single_lvl_soil fallback (extends s=1..3 warm buffer above 274.65 K on snow-free land
+            // while preserving exact 274.65 K zero-curtain buffer under snowpack and multi-level drivers).
+            double deep_t_clim = 274.65;
+            double deep_f_wbuf = 0.0;
+            if (single_lvl_soil) {
+                const double lat_deg  = static_cast<double>(h_lat(j, i));
+                const double lon_deg  = static_cast<double>(h_lon(j, i));
+                const double abs_lat  = std::abs(lat_deg);
+                const double elev_m   = std::max(0.0, static_cast<double>(h_topo_ic(j, i)));
+                const double doy_eff  = (lat_deg >= 0.0) ? meta.day_of_year
+                                                         : std::fmod(meta.day_of_year + 182.5, 365.0);
+                const double seas_cos = std::cos(2.0 * phys::pi_num * (doy_eff - 235.0) / 365.0);
+                const double t_ann    = 301.5 - 0.62 * std::max(0.0, abs_lat - 15.0) - 0.0055 * elev_m;
+                deep_t_clim = t_ann + (0.16 * std::max(0.0, abs_lat - 15.0)) * seas_cos;
+                const double lst_h    = std::fmod(meta.utc_hour + lon_deg / 15.0 + 48.0, 24.0);
+                const double f_cool   = std::max(0.0, std::min(1.0, (0.35 - seas_cos) / 0.55));
+                const double f_night  = std::max(0.0, std::min(1.0,
+                    0.5 * (1.0 - std::cos(2.0 * phys::pi_num * (lst_h - 14.5) / 24.0))));
+                deep_f_wbuf = std::max(f_cool, 0.6 * f_night);
+            }
+
             for (int e = 0; e < ne; ++e) {
                 h_t2m(e, j, i)  = t2_val;
                 h_q2m(e, j, i)  = std::max(Real(0.0), q2_val);
@@ -2085,11 +2109,19 @@ bool load_init_netcdf(const std::string& path,
                                                   ? ((Real(1.0) - f_sn_ic) * t_soil_fallback + f_sn_ic * std::min(ts_val, Real(273.15)))
                                                   : t_soil_fallback;
                             ts_val = Real(0.45) * ts_val + Real(0.55) * t_eq;
-                        } else if (ts_val < Real(274.65)) {
-                            // Physical zero-curtain & annual thermal-damping depth for winter single-level dumps:
-                            // sub-surface soil at 0.25-1.5 m is buffered against shallow overnight frost
-                            const Real w_deep = Real(0.35) + Real(0.20) * static_cast<Real>(s - 1);
-                            ts_val = (Real(1.0) - w_deep) * ts_val + w_deep * Real(274.65);
+                        } else {
+                            // v5.4.2: Physical zero-curtain & seasonal/diurnal thermal-damping buffer for
+                            // single-level driver dumps (extended above 274.65 K on snow-free land so cold
+                            // 00Z/03Z shallow topsoil is not replicated flat across 0.25-1.5 m depths).
+                            const double ts_d     = static_cast<double>(ts_val);
+                            const double t_sf_tgt = std::min(ts_d + 8.0,
+                                std::max(274.65, std::max(deep_t_clim, ts_d + 4.8 * deep_f_wbuf)));
+                            const double f_sn_d   = static_cast<double>(f_sn_ic);
+                            const Real t_deep_ref = static_cast<Real>((1.0 - f_sn_d) * t_sf_tgt + f_sn_d * 274.65);
+                            if (ts_val < t_deep_ref) {
+                                const Real w_deep = Real(0.35) + Real(0.20) * static_cast<Real>(s - 1);
+                                ts_val = (Real(1.0) - w_deep) * ts_val + w_deep * t_deep_ref;
+                            }
                         }
                     }
                     // Over snowpack (cold-start only), heal crushed cached t_soil[0] (< min(273.15, ts1_eff) - 1 K)
@@ -2174,7 +2206,7 @@ bool load_init_netcdf(const std::string& path,
             }
             z0_eff = std::max(1.0e-4, std::min(0.25 * z_agl, z0_eff));
             double z10 = std::max(2.0 * z0_eff, 10.0);
-            double sc = std::log(std::max(12.0, z_agl) / z0_eff) / std::max(0.5, std::log(z10 / z0_eff));
+            double sc = std::log(std::max(z10, z_agl) / z0_eff) / std::max(0.5, std::log(z10 / z0_eff));
             sc = std::max(1.0, std::min(2.2, sc));
             double z0_k0 = std::max(5.0, static_cast<double>(h_zs(0, j, i) - h_zw(0, j, i)));
             w_bl = (k == 0) ? 1.0 : std::max(0.0, std::min(1.0, (z_blend_top - z_agl) / std::max(10.0, z_blend_top - z0_k0)));
@@ -4917,6 +4949,7 @@ struct VarAux {
 
     View3D<double> a_th, a_qv, h_hyd, c_geo; // (nz, ny_s, nx_s)
     View3D<double> rho_dz;                   // (nz, ny_s, nx_s) exact rho_bar * dz_s for H_IPW / H_IPW^T
+    View3D<double> w_m0;                     // (nz, ny_s, nx_s) normalized Helmholtz Mode-0 weight (rho_bar*thv_bar^2*dz_s)/sum
     View1D<double> qv_z_scale;               // (nz) Clausius-Clapeyron qsat(z)/qsat(0) moisture error profile
     View1D<double> norm_syn_z;               // (nz) P2-DA1: exact per-level 1/sqrt(diag(L_z)_k) for th/qv
     View1D<double> norm_syn_z_wind;          // (nz) P2-DA1: exact per-level 1/sqrt(diag(L_z)_k) for u/v
@@ -5108,6 +5141,7 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
     aux.h_hyd  = View3D<double>("var3d.h_hyd", nz, ny_s, nx_s);
     aux.c_geo  = View3D<double>("var3d.c_geo", nz, ny_s, nx_s);
     aux.rho_dz = View3D<double>("var3d.rho_dz", nz, ny_s, nx_s);
+    aux.w_m0   = View3D<double>("var3d.w_m0", nz, ny_s, nx_s);
     aux.qv_z_scale = View1D<double>("var3d.qv_z_scale", nz);
     {
         auto h_qz  = Kokkos::create_mirror_view(aux.qv_z_scale);
@@ -5250,7 +5284,7 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
     auto thbar = ref.theta_bar; auto thvbar = ref.thetav_bar; auto rhobar = ref.rho_bar;
     auto thp = state.theta_p; auto qv = state.qv;
     auto a_th = aux.a_th; auto a_qv = aux.a_qv; auto h_hyd = aux.h_hyd; auto c_geo = aux.c_geo;
-    auto rho_dz = aux.rho_dz;
+    auto rho_dz = aux.rho_dz; auto w_m0 = aux.w_m0;
 
     Kokkos::parallel_for(
         "var3d.build_aux_syn", make_policy_2d(ny_s, nx_s),
@@ -5269,6 +5303,7 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
             const double m_val = static_cast<double>(msf(gj, gi));
             const double z0_w  = static_cast<double>(z_w(0, gj, gi));
 
+            double w_m0_sum = 0.0;
             for (int k = 0; k < nz; ++k) {
                 double thp_m = 0.0, qv_m = 0.0;
                 for (int e = 0; e < ne; ++e) {
@@ -5279,7 +5314,11 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
                 const double thvb = Kokkos::max(150.0, static_cast<double>(thvbar(k, gj, gi)));
                 a_th(k, js, is) = 1.0 + rv_m1 * (qv_m * inv_ne);
                 a_qv(k, js, is) = rv_m1 * th_b;
-                rho_dz(k, js, is) = static_cast<double>(rhobar(k, gj, gi)) * static_cast<double>(dz_s(k, gj, gi));
+                const double rdz = static_cast<double>(rhobar(k, gj, gi)) * static_cast<double>(dz_s(k, gj, gi));
+                rho_dz(k, js, is) = rdz;
+                const double wm_k = Kokkos::max(0.0, rdz * thvb * thvb);
+                w_m0(k, js, is) = wm_k;
+                w_m0_sum += wm_k;
                 const double z_agl = Kokkos::max(0.0, static_cast<double>(z_s(k, gj, gi)) - z0_w);
                 const double tau_pbl = Kokkos::min(1.0, z_agl / 1000.0);
                 // Smoothly taper geostrophic balance in the upper stratosphere / sponge (z > 0.55*z_top)
@@ -5298,6 +5337,11 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
                     const double thvm = Kokkos::max(150.0, 0.5 * (static_cast<double>(thvbar(k - 1, gj, gi)) + thvb));
                     h_hyd(k, js, is) = 0.5 * (g_cp / (thvm * thvm)) * dz_k;
                 }
+            }
+            const bool valid_wm0 = (w_m0_sum > 1.0e-30);
+            const double inv_wm0 = valid_wm0 ? (1.0 / w_m0_sum) : (1.0 / static_cast<double>(Kokkos::max(1, nz)));
+            for (int k = 0; k < nz; ++k) {
+                w_m0(k, js, is) = valid_wm0 ? (w_m0(k, js, is) * inv_wm0) : inv_wm0;
             }
         });
 
@@ -5727,37 +5771,48 @@ void apply_B_half_adj_inplace(const VarAux& aux, const Grid& grid, VarCtrl& w) {
     smooth_sfc_masked_inplace(w.sfc, aux, true);
 }
 
-// P2-DA2 / v5.4.1 Factor A: In-place hydrostatic aloft pi integration K_hyd & exact adjoint K_hyd^T
-// for DualRes packed5. Integrates strictly (d_theta, d_qv) -> d_pi(k>=1) with pi_cur = 0.0 so
-// DualRes never routes aloft GPS-RO/MW_TB/ABI g_pi(k>=1) into non-geostrophic X_psfc (g5(0,0)).
+// P2-DA2 / v5.4.2: Exact-adjoint Helmholtz Mode-0-orthogonal hydrostatic integration K_hyd & K_hyd^T
+// for DualRes packed5. Integrates thermal (d_theta, d_qv) -> dpi_th(k) = pi_bot(k) - sum_m w_m0(m)*pi_bot(m)
+// added to k=0 (f5(0,0) -= c_m0) and written to k>=1 (f5(0,k) = pi_bot(k) - c_m0), so thermal increments
+// launch zero 310 m/s external Lamb waves while g5(0,0) remains decoupled from aloft g_pi(k>=1) in DualRes!
 void apply_K_hyd_f5_inplace(const VarAux& aux, const View4D<double>& f5) {
     const int nz = aux.nz, ny_s = aux.ny_s, nx_s = aux.nx_s;
-    auto a_th = aux.a_th; auto a_qv = aux.a_qv; auto h_hyd = aux.h_hyd;
+    auto a_th = aux.a_th; auto a_qv = aux.a_qv; auto h_hyd = aux.h_hyd; auto w_m0 = aux.w_m0;
     Kokkos::parallel_for(
         "var3d.khyd_f5_fwd", make_policy_2d(ny_s, nx_s),
         KOKKOS_LAMBDA(int j, int i) {
             double pi_cur = 0.0;
+            double c_m0 = 0.0;
             double thv_prev = a_th(0, j, i) * f5(1, 0, j, i) + a_qv(0, j, i) * f5(2, 0, j, i);
             for (int k = 1; k < nz; ++k) {
                 const double thv_cur = a_th(k, j, i) * f5(1, k, j, i) + a_qv(k, j, i) * f5(2, k, j, i);
                 pi_cur += h_hyd(k, j, i) * (thv_prev + thv_cur);
                 f5(0, k, j, i) = pi_cur;
+                c_m0 += w_m0(k, j, i) * pi_cur;
                 thv_prev = thv_cur;
+            }
+            f5(0, 0, j, i) -= c_m0;
+            for (int k = 1; k < nz; ++k) {
+                f5(0, k, j, i) -= c_m0;
             }
         });
 }
 
 void apply_K_hyd_f5_adj_inplace(const VarAux& aux, const View4D<double>& g5) {
     const int nz = aux.nz, ny_s = aux.ny_s, nx_s = aux.nx_s;
-    auto a_th = aux.a_th; auto a_qv = aux.a_qv; auto h_hyd = aux.h_hyd;
+    auto a_th = aux.a_th; auto a_qv = aux.a_qv; auto h_hyd = aux.h_hyd; auto w_m0 = aux.w_m0;
     Kokkos::parallel_for(
         "var3d.khyd_f5_adj", make_policy_2d(ny_s, nx_s),
         KOKKOS_LAMBDA(int j, int i) {
+            double s_tot = 0.0;
+            for (int k = 0; k < nz; ++k) {
+                s_tot += g5(0, k, j, i);
+            }
             double s = 0.0, thv_above = 0.0;
             for (int k = nz - 1; k >= 0; --k) {
                 double thv_adj_k = thv_above;
                 if (k >= 1) {
-                    s += g5(0, k, j, i);
+                    s += g5(0, k, j, i) - w_m0(k, j, i) * s_tot;
                     const double hs = h_hyd(k, j, i) * s;
                     thv_adj_k += hs;
                     thv_above = hs;
@@ -5772,28 +5827,39 @@ void apply_K_hyd_f5_adj_inplace(const VarAux& aux, const View4D<double>& g5) {
 }
 
 // Forward Linear Balance K_bal: smoothed control w -> physical increment dx
+// v5.4.2: Exact-adjoint Helmholtz Mode-0-orthogonal thermal hydrostatic balance:
+//   dpi(k) = w.ps + (pi_bot(k) - sum_m w_m0(m) * pi_bot(m))
+// Eliminates spurious 310 m/s external Lamb waves from aloft thermal/radiance increments
+// while keeping exact discrete hydrostatic balance and FP64 adjoint (< 1e-15).
 void apply_K_bal(const VarAux& aux, const VarCtrl& w, VarPhys& dx) {
     const int nz = aux.nz, ny_s = aux.ny_s, nx_s = aux.nx_s;
     const double inv_dx = (aux.dx_s > 0.0) ? (1.0 / aux.dx_s) : 0.0;
     const double inv_dy = (aux.dy_s > 0.0) ? (1.0 / aux.dy_s) : 0.0;
 
     auto a_th = aux.a_th; auto a_qv = aux.a_qv; auto h_hyd = aux.h_hyd; auto c_geo = aux.c_geo;
+    auto w_m0 = aux.w_m0;
     auto w_ps = w.ps; auto w_f3 = w.f3; auto d_f3 = dx.f3;
 
-    // 1. Copy th, qv and integrate exact linear hydrostatic pi bottom-up from delta_pi_0 = w.ps
+    // 1. Copy th, qv and compute Mode-0-orthogonal linear hydrostatic pi + barotropic w.ps
     Kokkos::parallel_for(
         "var3d.kbal_hyd", make_policy_2d(ny_s, nx_s),
         KOKKOS_LAMBDA(int j, int i) {
-            double pi_cur = w_ps(j, i);
+            double pi_cur = 0.0;
+            double c_m0 = 0.0;
             const double th0 = w_f3(0, 0, j, i), qv0 = w_f3(1, 0, j, i);
             double thv_prev = a_th(0, j, i) * th0 + a_qv(0, j, i) * qv0;
-            d_f3(0, 0, j, i) = pi_cur; d_f3(1, 0, j, i) = th0; d_f3(2, 0, j, i) = qv0;
+            d_f3(0, 0, j, i) = 0.0; d_f3(1, 0, j, i) = th0; d_f3(2, 0, j, i) = qv0;
             for (int k = 1; k < nz; ++k) {
                 const double thk = w_f3(0, k, j, i), qvk = w_f3(1, k, j, i);
                 const double thv_cur = a_th(k, j, i) * thk + a_qv(k, j, i) * qvk;
                 pi_cur += h_hyd(k, j, i) * (thv_prev + thv_cur);
                 d_f3(0, k, j, i) = pi_cur; d_f3(1, k, j, i) = thk; d_f3(2, k, j, i) = qvk;
+                c_m0 += w_m0(k, j, i) * pi_cur;
                 thv_prev = thv_cur;
+            }
+            const double shift = w_ps(j, i) - c_m0;
+            for (int k = 0; k < nz; ++k) {
+                d_f3(0, k, j, i) += shift;
             }
         });
 
@@ -5821,7 +5887,7 @@ void apply_K_bal(const VarAux& aux, const VarCtrl& w, VarPhys& dx) {
     Kokkos::deep_copy(dx.sfc, w.sfc);
 }
 
-// Exact Adjoint K_bal^T: physical gradient g (f3(3..4) overwritten in-place as px/py scratch!) -> w_adj
+// Exact Adjoint K_bal^T: physical gradient g (f3(0, 3..4) overwritten in-place as scratch!) -> w_adj
 void apply_K_bal_adj(const VarAux& aux, VarPhys& g, VarCtrl& w_adj) {
     const int nz = aux.nz, ny_s = aux.ny_s, nx_s = aux.nx_s;
     const double inv_dx = (aux.dx_s > 0.0) ? (1.0 / aux.dx_s) : 0.0;
@@ -5843,13 +5909,14 @@ void apply_K_bal_adj(const VarAux& aux, VarPhys& g, VarCtrl& w_adj) {
             g_f3(4, k, j, i) = -cg * gu; // py in-place
         });
 
-    // 3. Exact D_x^T(px) + D_y^T(py) + top-down hydrostatic adjoint
-    auto a_th = aux.a_th; auto a_qv = aux.a_qv; auto h_hyd = aux.h_hyd; auto o_ps = w_adj.ps;
+    // 3. Exact D_x^T(px) + D_y^T(py) + Mode-0-orthogonal top-down hydrostatic adjoint
+    auto a_th = aux.a_th; auto a_qv = aux.a_qv; auto h_hyd = aux.h_hyd; auto w_m0 = aux.w_m0;
+    auto o_ps = w_adj.ps;
     Kokkos::parallel_for(
         "var3d.kbal_adj_hyd", make_policy_2d(ny_s, nx_s),
         KOKKOS_LAMBDA(int j, int i) {
-            double s = 0.0, thv_above = 0.0;
-            for (int k = nz - 1; k >= 0; --k) {
+            double s_tot = 0.0;
+            for (int k = 0; k < nz; ++k) {
                 double dx_t = 0.0, dy_t = 0.0;
                 if (nx_s >= 2) {
                     if (i >= 1) dx_t += ((i - 1 == 0) ? 1.0 : 0.5) * g_f3(3, k, j, i - 1);
@@ -5865,9 +5932,17 @@ void apply_K_bal_adj(const VarAux& aux, VarPhys& g, VarCtrl& w_adj) {
                     if (j + 1 < ny_s) dy_t += ((j + 1 == ny_s - 1) ? -1.0 : -0.5) * g_f3(4, k, j + 1, i);
                     dy_t *= inv_dy;
                 }
-                s += g_f3(0, k, j, i) + dx_t + dy_t;
+                const double g_pi_tot = g_f3(0, k, j, i) + dx_t + dy_t;
+                g_f3(0, k, j, i) = g_pi_tot;
+                s_tot += g_pi_tot;
+            }
+            o_ps(j, i) = s_tot;
+
+            double s = 0.0, thv_above = 0.0;
+            for (int k = nz - 1; k >= 0; --k) {
                 double thv_adj_k = thv_above;
                 if (k >= 1) {
+                    s += g_f3(0, k, j, i) - w_m0(k, j, i) * s_tot;
                     const double hs = h_hyd(k, j, i) * s;
                     thv_adj_k += hs;
                     thv_above = hs;
@@ -5877,7 +5952,6 @@ void apply_K_bal_adj(const VarAux& aux, VarPhys& g, VarCtrl& w_adj) {
                 o_f3(0, k, j, i) = g_f3(1, k, j, i) + a_th(k, j, i) * thv_adj_k;
                 o_f3(1, k, j, i) = g_f3(2, k, j, i) + a_qv(k, j, i) * thv_adj_k;
             }
-            o_ps(j, i) = s;
         });
 }
 
@@ -6641,6 +6715,7 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
     const double p0_d = double(phys::p0), rv_m1 = double(phys::rv_rd_m1);
     const double psfc_max_dz = cfg.psfc_max_dz_m;
     const bool coast_block = cfg.var_coast_block;
+    const bool enable_mw_tb = cfg.enable_mw_tb;
     const double z_sponge_cap = grid.cfg.z_top - std::max(3000.0, 0.25 * grid.cfg.z_top);
     const double z_ro_max     = z_sponge_cap;
 
@@ -6845,6 +6920,9 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
             d_out(m) = it;
             d_status(m) = 6;
         } else if (tp == da::ObsType::MW_TB) {
+            if (!enable_mw_tb) {
+                d_status(m) = 0; return;
+            }
             const int mw_ch = static_cast<int>(Kokkos::floor(static_cast<double>(o.z_m) + 0.5));
             if (!Kokkos::isfinite(o.value) || o.value < Real(50.0) || o.value > Real(360.0) ||
                 mw_ch < 0 || mw_ch >= sat::MicrowaveSounderOp::kNumChannels) {
@@ -9180,14 +9258,14 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                                     const double dxo = static_cast<double>(cand_obs[ca].x_m - cand_obs[cb].x_m);
                                     const double dyo = static_cast<double>(cand_obs[ca].y_m - cand_obs[cb].y_m);
                                     const double r2_xy = dxo * dxo + dyo * dyo;
-                                    // v5.4.1 Factor B: Mild vertical-correlation R-inflation on same-balloon Qv3D (|dz| <= 1500 m)
-                                    if (tp_a == da::ObsType::Qv3D && r2_xy < 4.0e6 && dza >= 180.0) {
+                                    // v5.4.2: Mild vertical-correlation R-inflation on same-balloon thermodynamic soundings
+                                    // (Qv3D, T3D, Theta3D; r < 2 km & 180 m <= |dz| <= 1500 m), excluding them from
+                                    // horizontal cluster counting so single-RAOB profiles neither overfit nor double-count.
+                                    if (is_thermo_ua && r2_xy < 4.0e6 && dza >= 180.0) {
                                         if (dza <= 1500.0) ++n_vert_nbr;
                                         continue;
                                     }
                                     if (dza > dz_corr) continue;
-                                    // DA-UA-QV: Exclude same-balloon vertical self-levels for T3D/Theta3D (r < 2 km & |dz| >= 180 m)
-                                    if (is_thermo_ua && r2_xy < 4.0e6 && dza >= 180.0) continue;
                                     if (r2_xy <= r2_corr) ++n_nbr;
                                 }
                             }
@@ -10386,7 +10464,30 @@ double verify_balanced_3dvar_adjoint(const Grid& grid,
     const double err_u = std::abs(lhs_u - rhs_u) /
                          std::max(1.0e-12, std::sqrt(det3dvar::dot_phys(ux, ux) * det3dvar::dot_phys(py, py)));
 
-    return std::max(err_b, err_u);
+    // 3. Test <K_hyd_f5 f5_x, f5_y> == <f5_x, K_hyd_f5^T f5_y> (v5.4.2 Mode-0-orthogonal DualRes hydrostatic op)
+    View4D<double> f5_x("var3d.adj_f5x", 5, nz, ny_s, nx_s);
+    View4D<double> f5_kx("var3d.adj_f5kx", 5, nz, ny_s, nx_s);
+    View4D<double> f5_kty("var3d.adj_f5kty", 5, nz, ny_s, nx_s);
+    Kokkos::deep_copy(f5_x, ux.f3);
+    Kokkos::deep_copy(f5_kx, f5_x);
+    Kokkos::deep_copy(f5_kty, py.f3);
+    det3dvar::apply_K_hyd_f5_inplace(aux, f5_kx);
+    det3dvar::apply_K_hyd_f5_adj_inplace(aux, f5_kty);
+    double lhs_k = 0.0, rhs_k = 0.0, nk1 = 0.0, nk2 = 0.0;
+    auto py_f3_k = py.f3;
+    Kokkos::parallel_reduce(
+        "var3d.adj_khyd_dot", make_policy_4d({0, 0, 0, 0}, {5, nz, ny_s, nx_s}),
+        KOKKOS_LAMBDA(int c, int k, int j, int i, double& l_acc, double& r_acc, double& n1_acc, double& n2_acc) {
+            const double kx = f5_kx(c, k, j, i);
+            const double pyv = py_f3_k(c, k, j, i);
+            l_acc  += kx * pyv;
+            r_acc  += f5_x(c, k, j, i) * f5_kty(c, k, j, i);
+            n1_acc += kx * kx;
+            n2_acc += pyv * pyv;
+        }, lhs_k, rhs_k, nk1, nk2);
+    const double err_khyd = std::abs(lhs_k - rhs_k) / std::max(1.0e-12, std::sqrt(nk1 * nk2));
+
+    return std::max(std::max(err_b, err_u), err_khyd);
 }
 
 HybridAdjointCheckResult verify_hybrid_envar_and_obs_adjoints(const Grid& grid,

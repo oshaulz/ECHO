@@ -97,9 +97,11 @@ ECHO_INLINE SubgridVarianceDiag pbl_subgrid_sigma_s(Real T_k, Real pi_k, Real qs
 
 // Exact C^0-continuous Chaboureau & Bechtold (2002) subgrid cloud PDF vanishing at q1 = -2.2.
 // Given normalized saturation deficit q1 = a_L * (q_t - q_s) / sigma_s, outputs:
-//   cf_out      : subgrid cloud fraction in [0, 0.85]
+//   cf_out      : subgrid cloud fraction in [0, 0.85] (or [0, 0.95] when allow_overcast_lift
+//                 is enabled for resolved-condensate layers q_cond > 1e-6)
 //   ql_norm_out : dimensionless subgrid condensate q_l / sigma_s (C^0 at q1=-2.2 and q1=0)
-ECHO_INLINE void cb2002_cloud_pdf(Real q1, Real& cf_out, Real& ql_norm_out) {
+ECHO_INLINE void cb2002_cloud_pdf(Real q1, Real& cf_out, Real& ql_norm_out,
+                                  bool allow_overcast_lift = false) {
     if (q1 <= Real(-2.2)) {
         cf_out      = Real(0.0);
         ql_norm_out = Real(0.0);
@@ -109,10 +111,13 @@ ECHO_INLINE void cb2002_cloud_pdf(Real q1, Real& cf_out, Real& ql_norm_out) {
     const Real cf_at_edge = Real(0.5) + Real(0.36) * Real(-1.2854911);
     const Real inv_norm   = Real(1.0) / (Real(1.0) - cf_at_edge);
     const Real cf_raw     = (Real(0.5) + Real(0.36) * Kokkos::atan(Real(1.55) * q1) - cf_at_edge) * inv_norm;
-    // v5.4.0: Raise cf_sub ceiling smoothly 0.85 -> 0.95 near saturation (q1 > 0.5) to prevent
-    // permanent 15% clear holes in overcast stratus while preserving calm-inversion f_stab fog suppression.
-    const Real cf_ceil    = Real(0.85) +
-                            Real(0.10) * Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (q1 - Real(0.5)) / Real(1.0)));
+    // v5.4.2: Revert v5.4.0 RAD-1's 0.85 -> 0.95 cf_ceil lift strictly for subgrid-only layers
+    // (q_cond <= 1e-6, allow_overcast_lift == false) to suppress qc==0 dawn-fog over-blocking,
+    // while preserving 0-ULP overcast stratus ceiling for resolved clouds (q_cond > 1e-6).
+    const Real cf_ceil    = allow_overcast_lift
+                                ? (Real(0.85) +
+                                   Real(0.10) * Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (q1 - Real(0.5)) / Real(1.0))))
+                                : Real(0.85);
     cf_out = Kokkos::max(Real(0.0), Kokkos::min(cf_ceil, cf_raw));
     // Exact C^1-smooth condensate onset (d(ql/sigma_s)/dq1 -> 0 as cf -> 0 at q1 = -2.2)
     // and C^0-continuous transition into linear supersaturated regime (q1 > 0)

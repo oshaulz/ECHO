@@ -313,14 +313,14 @@ struct Balanced3DVarConfig {
     double syn_vert_loc_wind_m = 1500.0; // Synoptic vertical correlation scale L_z [m] for wind (u/v)
     double sfc_horiz_loc_m   = 90000.0;  // Surface (T2m/Q2m/U10m/V10m) horizontal correlation scale [m]
     double sfc_elev_bar_m    = 400.0;    // Surface topographic elevation-barrier scale [m]
-    double bg_sigma_ps_pi    = 3.0e-4;   // Background Exner surface-pressure std (~105 Pa)
+    double bg_sigma_ps_pi    = 4.0e-4;   // Background Exner surface-pressure std (~140 Pa)
     double bg_sigma_theta_k  = 1.5;      // Background synoptic theta std [K]
     double bg_sigma_qv       = 0.002;    // Background synoptic qv std [kg/kg]
     double bg_sigma_uv_unb   = 3.0;      // Background unbalanced horizontal wind std [m/s]
     double bg_sigma_t2m_k    = 1.8;      // Background T2m std [K] (calibrated for w_sfc_stat=1.0)
     double bg_sigma_q2m      = 0.00120;  // Warm-ceiling background Q2m std [kg/kg] (modulated by 0.22*qsat(T2m))
     double bg_sigma_uv10     = 1.60;     // Background U10m/V10m std [m/s] (rebalanced against 3D UA/ABI cycling)
-    double geo_balance_w     = 0.40;     // Damped mesoscale-synoptic geostrophic / thermal-wind coupling weight
+    double geo_balance_w     = 0.25;     // Damped mesoscale-synoptic geostrophic / thermal-wind coupling weight
     double f_min_s           = 5.0e-5;   // Minimum |f_eff| Coriolis floor [s^-1]
     double psfc_max_dz_m     = 300.0;    // Max |z_stn - h_topo| elevation QC for Psfc [m]
     bool   project_helmholtz = true;     // Apply GALE SLEVE continuity projection when helm != nullptr
@@ -339,6 +339,7 @@ struct Balanced3DVarConfig {
     double abi_fgat_r_inflate     = 1.8;      // Cycled FGAT leg R variance inflation for serially correlated hourly ABI
     bool   enable_varbc           = true;     // Jointly augment RPCG control vector with VarBC bias predictors
     double varbc_cycle_std_scale  = 0.20;     // Cycled FGAT leg VarBC prior std scale (stabilizes hourly random walk)
+    bool   enable_mw_tb           = false;    // v5.4.2: Gate uncalibrated MW_TB assimilation OFF by default until MW VarBC exists
 
     // v5.3.6/v5.3.7 G-DA1..A3: Decoupled surface & 3D upper-air spatial/FGAT-cycling regularization
     double sfc_corr_radius_m       = 40000.0; // Spatial error-correlation radius for dense same-type Sfc/Psfc obs [m]

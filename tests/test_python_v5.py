@@ -2301,31 +2301,31 @@ class TestPythonV5Pipeline(unittest.TestCase):
             res_win = static_geo.classify_na_biome_surface_params(
                 la2, lo2, lm2, ht2, urban_mask=um2, cache_dir=cdir, cycle_utc=cyc
             )
-            # v5.4.1 (#312): Moderated seasonal soil_avail in December (so_w_mod = 0.5*0.22 + 0.5*0.45 = 0.335,
-            # blended with g(35N, Dec) -> ~0.35, NOT full summer 0.45!)
-            self.assertGreater(float(res_win["soil_avail"][0, 0]), 0.32)
-            self.assertLess(float(res_win["soil_avail"][0, 0]), 0.40)
+            # v5.4.2 (#338): Reverted so_w_mod -> so_w on Grass (dom_class=6, so_s=0.45 <= 0.45):
+            # soil_avail = (1 - g)*0.22 + g*0.45 ~= 0.245 in December (NOT inflated so_w_mod ~0.35!).
+            self.assertGreater(float(res_win["soil_avail"][0, 0]), 0.22)
+            self.assertLess(float(res_win["soil_avail"][0, 0]), 0.28)
             # Airport/grassland urban patch capped <= 0.55!
             self.assertLessEqual(float(np.max(res_win["urban_frac"])), 0.55 + 1e-6)
 
-        # (5) v5.4.1 rebalanced ISBA->USDA S7b (w_blend=0.50, wetness + soil_avail gated)
+        # (5) v5.4.2 single-count ISBA->USDA S7b (w_blend=0.70, so_sum aridity 0.30..0.46 * ISBA wetness 0.12..0.20)
         lm_s = np.ones((2, 3), dtype=np.float32)
         lm_s[0, 2] = 0.0  # water
         st_s = np.full((2, 3), 4.0, dtype=np.float32)
-        sa_s = np.array([[0.45, 0.45, 1.0], [0.20, 0.45, 0.45]], dtype=np.float32)
-        q_s = np.array([[0.07, 0.18, 0.18], [0.18, 0.18, 0.40]], dtype=np.float32)
+        sa_s = np.array([[0.55, 0.55, 1.0], [0.25, 0.55, 0.55]], dtype=np.float32)
+        q_s = np.array([[0.11, 0.20, 0.20], [0.20, 0.20, 0.40]], dtype=np.float32)
         smap_m = np.zeros((2, 3), dtype=bool)
         smap_m[1, 1] = True
         q_out_s = fetch_drivers.calibrate_driver_isba_to_usda_soil_moisture(
-            q_s, lm_s, soil_type=st_s, soil_avail=sa_s, smap_valid_mask=smap_m
+            q_s, lm_s, soil_type=st_s, soil_sum=sa_s, smap_valid_mask=smap_m
         )
-        self.assertEqual(q_out_s[0, 0], q_s[0, 0])  # arid q<=0.08 untouched (0-ULP)
+        self.assertEqual(q_out_s[0, 0], q_s[0, 0])  # dry q<=0.12 untouched (0-ULP)
         self.assertEqual(q_out_s[0, 2], q_s[0, 2])  # water untouched (0-ULP)
-        self.assertEqual(q_out_s[1, 0], q_s[1, 0])  # dormant/arid soil_avail<=0.25 untouched (0-ULP)
+        self.assertEqual(q_out_s[1, 0], q_s[1, 0])  # arid so_sum<=0.30 untouched (0-ULP)
         self.assertEqual(q_out_s[1, 1], q_s[1, 1])  # SMAP untouched (0-ULP)
         self.assertEqual(q_out_s[1, 2], q_s[1, 2])  # rain-wet untouched (0-ULP)
-        # Humid SE land (q=0.18, soil_avail=0.45) calibrated with w_blend=0.50
-        exp_q = 0.50 * 0.18 + 0.50 * (0.10 + ((0.18 - 0.06) / 0.16) * 0.26)
+        # Humid SE/Midwest land (q=0.20, so_sum=0.55) calibrated with single-count w_blend=0.70
+        exp_q = 0.30 * 0.20 + 0.70 * (0.10 + ((0.20 - 0.06) / 0.16) * 0.26)
         self.assertAlmostEqual(float(q_out_s[0, 1]), exp_q, places=5)
 
         # (6) Exact z_1 = 10.0 m (dz_0 = 20.0 m) vertical grid sync across grid.py and verify.py
@@ -2469,10 +2469,16 @@ class TestPythonV5Pipeline(unittest.TestCase):
             st = np.full((ny, nx), 4.0, dtype=np.float32)
             sa = np.array([[1.0, 0.45, 0.20, 0.45], [1.0, 0.45, 0.20, 0.45]], dtype=np.float32)
             q_raw = np.full((4, ny, nx), 0.18, dtype=np.float32)
-            # Simulate v5.4.0's un-gated w_blend=0.35 S7b stored in cached v540 init
-            q_v540 = fetch_drivers.calibrate_driver_isba_to_usda_soil_moisture(
-                q_raw, lm, soil_type=st, soil_avail=None, w_blend_max=0.35
-            )
+            # Simulate v5.4.0's un-gated w_blend=0.35 S7b (wetness gate 0.08..0.18) stored in cached v540 init
+            w_wet_540 = np.clip((q_raw - np.float32(0.08)) / np.float32(0.10), 0.0, 1.0)
+            s_isba_540 = np.clip((q_raw - np.float32(0.06)) / np.float32(0.16), 0.0, 1.0)
+            q_usda_540 = np.float32(0.10) + s_isba_540 * np.float32(0.26)
+            wb_540 = np.float32(0.35) * w_wet_540
+            q_v540 = np.where(
+                lm[None, :, :] >= np.float32(0.5),
+                np.minimum(np.float32(0.485), np.maximum(q_raw, (np.float32(1.0) - wb_540) * q_raw + wb_540 * q_usda_540)),
+                q_raw,
+            ).astype(np.float32)
             q_expected_v541 = fetch_drivers.calibrate_driver_isba_to_usda_soil_moisture(
                 q_raw, lm, soil_type=st, soil_avail=sa, w_blend_max=0.50
             )
@@ -2507,6 +2513,301 @@ class TestPythonV5Pipeline(unittest.TestCase):
             self.assertTrue(rep2["already_repaired"])
             self.assertEqual(rep2["coastal_sst_repaired_cells"], 0)
             self.assertEqual(rep2["qsoil_calibrated_cells"], 0)
+
+    def test_v542_bucket3_deep_tsoil_s7b_moisture_static_geo_repair_and_solstice(self) -> None:
+        """Verify ECHO v5.4.2 Bucket 3 (#338/#339): GDPS deep t_soil, single-count S7b, q->r units,
+        biome-targeted winter albedo + DOY=172 Summer Solstice neutrality, aridity-gated greenness,
+        oversample=1 binary mask, and 0-ULP idempotent repair_v542_cached_init."""
+        import colab_v53_prep_boost
+
+        cyc_win = datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)  # DOY=339 Winter
+        cyc_sum = datetime(2026, 6, 21, 0, 0, tzinfo=timezone.utc)  # DOY=172 Summer Solstice
+
+        # (1) Biome-targeted winter albedo_land + DOY=172 Summer Solstice neutrality + aridity-gated greenness
+        #     Build a pre-baked v2 EarthEnv npz covering all key biomes:
+        #     col 0=Decid(3), col 1=Mixed(4), col 2=Shrub(5), col 3=Grass(6), col 4=Crop(7), col 5=Barren(11)
+        #     row 0=27N (subtropical MEX_STX), row 1=40N (temperate CONUS)
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            lat_1d = np.array([27.0, 40.0], dtype=np.float32)
+            lon_1d = np.array([-100.0, -96.0, -92.0, -88.0, -84.0, -80.0], dtype=np.float32)
+            cls_ids = [3, 4, 5, 6, 7, 11]
+            # Old pre-baked v2 winter albedos from before v5.4.2
+            old_alb_w = {3: 0.20, 4: 0.17, 5: 0.22, 6: 0.23, 7: 0.22, 11: 0.28}
+            lut_by_id = {row[0]: row for row in static_geo._EARTHENV_SEASONAL_CLASSES}
+            # Verify _EARTHENV_SEASONAL_CLASSES itself has exact v5.4.2 values
+            self.assertAlmostEqual(lut_by_id[3][8], 0.155, places=6)
+            self.assertAlmostEqual(lut_by_id[4][8], 0.145, places=6)
+            self.assertAlmostEqual(lut_by_id[5][8], 0.220, places=6)  # Shrub untouched
+            self.assertAlmostEqual(lut_by_id[6][8], 0.200, places=6)
+            self.assertAlmostEqual(lut_by_id[7][8], 0.180, places=6)
+            self.assertAlmostEqual(lut_by_id[11][8], 0.280, places=6)  # Barren untouched
+
+            shp = (2, 6)
+            so_s_u8 = np.zeros(shp, dtype=np.uint8)
+            so_w_u8 = np.zeros(shp, dtype=np.uint8)
+            al_s_u8 = np.zeros(shp, dtype=np.uint8)
+            al_w_u8 = np.zeros(shp, dtype=np.uint8)
+            vg_s_u8 = np.zeros(shp, dtype=np.uint8)
+            vg_w_u8 = np.zeros(shp, dtype=np.uint8)
+            dom_u8 = np.zeros(shp, dtype=np.uint8)
+            for ci, cid in enumerate(cls_ids):
+                row = lut_by_id[cid]
+                so_s_u8[:, ci] = int(round(row[3] * 250))
+                so_w_u8[:, ci] = int(round(row[4] * 250))
+                al_s_u8[:, ci] = int(round(row[7] * 250))
+                al_w_u8[:, ci] = int(round(old_alb_w[cid] * 250))
+                vg_s_u8[:, ci] = int(round(row[9] * 250))
+                vg_w_u8[:, ci] = int(round(row[10] * 250))
+                dom_u8[:, ci] = cid
+            np.savez_compressed(
+                str(cdir / "na_landcover_1km.npz"),
+                lat=lat_1d, lon=lon_1d,
+                z0_sum_u8=np.full(shp, 140, dtype=np.uint8),
+                z0_win_u8=np.full(shp, 100, dtype=np.uint8),
+                soil_sum_u8=so_s_u8, soil_win_u8=so_w_u8,
+                emiss_sum_u8=np.full(shp, 165, dtype=np.uint8),
+                emiss_win_u8=np.full(shp, 120, dtype=np.uint8),
+                alb_sum_u8=al_s_u8, alb_win_u8=al_w_u8,
+                veg_sum_u8=vg_s_u8, veg_win_u8=vg_w_u8,
+                dom_class_u8=dom_u8,
+                source=np.array("EarthEnv_1km_Consensus_Seasonal_v2"),
+            )
+            lon2, lat2 = np.meshgrid(lon_1d, lat_1d)
+            lm2 = np.ones(shp, dtype=np.float32)
+            ht2 = np.full(shp, 200.0, dtype=np.float32)
+
+            res_win = static_geo.classify_na_biome_surface_params(lat2, lon2, lm2, ht2, cache_dir=cdir, cycle_utc=cyc_win)
+            res_sum = static_geo.classify_na_biome_surface_params(lat2, lon2, lm2, ht2, cache_dir=cdir, cycle_utc=cyc_sum)
+
+            # Winter (40N, row 1): Decid/Mixed/Grass/Crop darkened; Shrub (col 2) & Barren (col 5) untouched!
+            self.assertLess(float(res_win["albedo_land"][1, 0]), 0.165)     # Deciduous ~0.153
+            self.assertLess(float(res_win["albedo_land"][1, 1]), 0.152)     # Mixed ~0.144
+            self.assertAlmostEqual(float(res_win["albedo_land"][1, 2]), 0.2156, places=2)  # Shrub ~0.22 untouched
+            self.assertLess(float(res_win["albedo_land"][1, 3]), 0.205)     # Grass ~0.198
+            self.assertLess(float(res_win["albedo_land"][1, 4]), 0.186)     # Crop ~0.179
+            self.assertAlmostEqual(float(res_win["albedo_land"][1, 5]), 0.280, places=2)   # Barren 0.28 untouched
+
+            # Subtropical (27N, row 0): Arid Shrub (col 2, so_s=0.30) stays winter-dormant (g ~0.11, NOT 0.412!)
+            g_27_arid = float(static_geo.seasonal_greenness(np.array([27.0], dtype=np.float32), cyc_win, soil_sum=np.array([0.30], dtype=np.float32))[0])
+            g_27_hum = float(static_geo.seasonal_greenness(np.array([27.0], dtype=np.float32), cyc_win, soil_sum=np.array([0.60], dtype=np.float32))[0])
+            g_40_any = float(static_geo.seasonal_greenness(np.array([40.0], dtype=np.float32), cyc_win, soil_sum=np.array([0.10], dtype=np.float32))[0])
+            g_40_raw = float(static_geo.seasonal_greenness(np.array([40.0], dtype=np.float32), cyc_win)[0])
+            self.assertLess(g_27_arid, 0.15)
+            self.assertGreater(g_27_hum, 0.35)
+            self.assertEqual(g_40_any, g_40_raw)  # |lat| >= 32 deg 0-ULP untouched
+            # Shrub soil_avail at 27N in winter uses reverted so_w=0.18 + dormant g~0.11 -> ~0.193 (NOT ~0.28!)
+            self.assertLess(float(res_win["soil_avail"][0, 2]), 0.21)
+
+            # Summer Solstice (DOY=172): ALL biomes closely match summer alb_sum & soil_sum (Solstice neutrality!)
+            for ci, cid in enumerate(cls_ids):
+                row = lut_by_id[cid]
+                self.assertAlmostEqual(float(res_sum["albedo_land"][1, ci]), row[7], delta=0.005)
+                self.assertAlmostEqual(float(res_sum["soil_avail"][1, ci]), row[3], delta=0.015)
+                self.assertAlmostEqual(float(res_sum["soil_avail_sum"][1, ci]), row[3], delta=0.005)
+
+        # (2) GDPS multi-level deep t_soil assembly & q->r unit consistency in fetch_drivers
+        class _FakeDA:
+            def __init__(self, values, attrs, coords, dims=("y", "x")):
+                self.values = np.asarray(values, dtype=np.float32)
+                self.attrs = dict(attrs)
+                self.coords = coords
+                self.dims = dims
+                self.sizes = {d: self.values.shape[i] for i, d in enumerate(dims)}
+
+            def __getitem__(self, k):
+                return self.coords[k]
+
+        class _FakeCoord:
+            def __init__(self, vals):
+                self.values = np.asarray(vals)
+
+        class _FakeDS:
+            def __init__(self, data_vars):
+                self.data_vars = data_vars
+
+        slat = np.array([30.0, 32.0], dtype=np.float64)
+        slon = np.array([-90.0, -88.0], dtype=np.float64)
+        base_coords = {"latitude": _FakeCoord(slat), "longitude": _FakeCoord(slon)}
+        ds_sh = _FakeDS({
+            "st": _FakeDA(
+                np.full((2, 2), 278.0),
+                {"GRIB_shortName": "st", "GRIB_typeOfLevel": "depthBelowLandLayer", "GRIB_level": 0.0},
+                {**base_coords, "depthBelowLandLayer": _FakeCoord(0.0)},
+            ),
+            "sh2": _FakeDA(
+                np.full((2, 2), 0.015),
+                {"GRIB_shortName": "2sh", "GRIB_typeOfLevel": "heightAboveGround"},
+                {**base_coords, "heightAboveGround": _FakeCoord(2.0)},
+            ),
+        })
+        ds_dp = _FakeDS({
+            "st": _FakeDA(
+                np.full((2, 2), 284.0),
+                {"GRIB_shortName": "st", "GRIB_typeOfLevel": "depthBelowLandLayer", "GRIB_level": 0.1},
+                {**base_coords, "depthBelowLandLayer": _FakeCoord(0.1)},
+            ),
+        })
+        dlat = np.full((2, 2), 31.0, dtype=np.float32)
+        dlon = np.full((2, 2), -89.0, dtype=np.float32)
+        dlm = np.ones((2, 2), dtype=np.float32)
+        fake_cfgrib = type("_FakeCfgrib", (), {"open_datasets": staticmethod(lambda *a, **kw: [ds_sh, ds_dp])})()
+        with mock.patch.dict(sys.modules, {"cfgrib": fake_cfgrib}), \
+             mock.patch.object(fetch_drivers, "xr", object() if fetch_drivers.xr is None else fetch_drivers.xr), \
+             mock.patch.object(fetch_drivers, "cKDTree", object() if fetch_drivers.cKDTree is None else fetch_drivers.cKDTree):
+            rg = fetch_drivers.regrid_surface_grib_to_echo("dummy.grib2", dlat, dlon, dlm, preserve_land_mask=True)
+        self.assertIn("t_soil", rg)
+        self.assertEqual(rg["t_soil"].shape, (4, 2, 2))
+        self.assertAlmostEqual(float(rg["t_soil"][0, 0, 0]), 278.0, places=3)
+        self.assertAlmostEqual(float(rg["t_soil"][3, 0, 0]), 284.0, places=3)
+        # Distinct deep layers prevent false single_lvl_soil trigger in real_case_io.cpp
+        self.assertGreater(abs(float(rg["t_soil"][1, 0, 0] - rg["t_soil"][2, 0, 0])), 1.0)
+        # 2sh specific humidity q=0.015 converted to mixing ratio r = q/(1-q) = 0.0152284
+        self.assertAlmostEqual(float(rg["q2m"][0, 0]), 0.015 / (1.0 - 0.015), places=6)
+
+        # (3) Fast idempotent repair_v542_cached_init on BOTH cached v540 AND cached v541 inits
+        for src_ver in ("v540", "v541"):
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                init_p = td_p / f"echo_init_{src_ver}.nc"
+                ny, nx = 2, 4
+                # Fractional coastal mask (cols 0=ocean, 1=0.25 coastal->water, 2=0.75 coastal->land, 3=1.0 inland)
+                lm_old = np.array([[0.0, 0.25, 0.75, 1.0], [0.0, 0.25, 0.75, 1.0]], dtype=np.float32)
+                sst_old = np.array([[297.0, 277.5, 277.5, 277.5], [296.0, 277.5, 277.5, 277.5]], dtype=np.float32)
+                st = np.full((ny, nx), 4.0, dtype=np.float32)
+                sa_old = np.array([[1.0, 0.50, 0.25, 0.55], [1.0, 0.50, 0.25, 0.55]], dtype=np.float32)
+                q_raw = np.full((4, ny, nx), 0.20, dtype=np.float32)
+                q_raw[:, :, 0] = 0.0
+                # Simulate cached v540 or v541 calibrated q_soil
+                w_wet_old = np.clip((q_raw - np.float32(0.08)) / np.float32(0.10), 0.0, 1.0)
+                s_isba_old = np.clip((q_raw - np.float32(0.06)) / np.float32(0.16), 0.0, 1.0)
+                q_usda_old = np.float32(0.10) + s_isba_old * np.float32(0.26)
+                if src_ver == "v540":
+                    wb_old = np.float32(0.35) * w_wet_old
+                else:
+                    w_sa_old = np.clip((sa_old - np.float32(0.25)) / np.float32(0.16), 0.0, 1.0)[None, :, :]
+                    wb_old = np.float32(0.50) * w_wet_old * w_sa_old
+                q_cached = np.where(
+                    lm_old[None, :, :] >= np.float32(0.5),
+                    np.minimum(np.float32(0.485), np.maximum(q_raw, (np.float32(1.0) - wb_old) * q_raw + wb_old * q_usda_old)),
+                    q_raw,
+                ).astype(np.float32)
+
+                t_soil_1lvl = np.broadcast_to(np.full((ny, nx), 282.0, dtype=np.float32)[None, :, :], (4, ny, nx)).copy()
+                q2m_spfh = np.full((ny, nx), 0.012, dtype=np.float32)
+                qv_spfh = np.full((3, ny, nx), 0.010, dtype=np.float32)
+
+                with _FakeNCDataset(str(init_p), "w") as ds:
+                    ds.source_model = "GDPS_15km"
+                    ds.v540_grid_z10 = np.int32(1)
+                    ds.v540_init_repaired = np.int32(1)
+                    if src_ver == "v541":
+                        ds.v541_init_repaired = np.int32(1)
+                    ds.createVariable("land_mask", "f4", ("y", "x"))[:] = lm_old
+                    ds.createVariable("sst", "f4", ("y", "x"))[:] = sst_old
+                    ds.createVariable("t_skin", "f4", ("y", "x"))[:] = np.full((ny, nx), 281.0, dtype=np.float32)
+                    ds.createVariable("t2m", "f4", ("y", "x"))[:] = np.full((ny, nx), 281.0, dtype=np.float32)
+                    ds.createVariable("t_soil", "f4", ("soil", "y", "x"))[:] = t_soil_1lvl
+                    ds.createVariable("soil_type", "f4", ("y", "x"))[:] = st
+                    ds.createVariable("soil_avail", "f4", ("y", "x"))[:] = sa_old
+                    ds.createVariable("q_soil", "f4", ("soil", "y", "x"))[:] = q_cached
+                    ds.createVariable("q2m", "f4", ("y", "x"))[:] = q2m_spfh
+                    ds.createVariable("qv", "f4", ("z", "y", "x"))[:] = qv_spfh
+
+                rep1 = colab_v53_prep_boost.repair_v542_cached_init(
+                    init_p, static_geo_dir=td_p / "empty_geo", dataset_cls=_FakeNCDataset
+                )
+                self.assertFalse(rep1["already_repaired"])
+                self.assertEqual(rep1["restored_water_cells"], 2)
+                self.assertEqual(rep1["restored_land_cells"], 2)
+                self.assertTrue(rep1["single_lvl_soil"])
+                self.assertTrue(rep1["qv_converted"])
+
+                with _FakeNCDataset(str(init_p), "r") as ds:
+                    self.assertEqual(int(getattr(ds, "v542_init_repaired", 0)), 1)
+                    self.assertEqual(int(getattr(ds, "v542_binary_coast", 0)), 1)
+                    self.assertEqual(int(getattr(ds, "v542_qv_mixing_ratio", 0)), 1)
+                    self.assertEqual(int(getattr(ds, "v542_single_lvl_soil", 0)), 1)
+                    lm_a = np.asarray(ds.variables["land_mask"][:], dtype=np.float32)
+                    sst_a = np.asarray(ds.variables["sst"][:], dtype=np.float32)
+                    q_a = np.asarray(ds.variables["q_soil"][:], dtype=np.float32)
+                    q2_a = np.asarray(ds.variables["q2m"][:], dtype=np.float32)
+                    qv_a = np.asarray(ds.variables["qv"][:], dtype=np.float32)
+
+                # Binary mask {0.0, 1.0}, zero 277.5 K moat on restored water (col 1)
+                self.assertEqual(set(np.unique(lm_a).tolist()), {0.0, 1.0})
+                np.testing.assert_allclose(sst_a[0, 1], 297.0, atol=1e-4)
+                np.testing.assert_allclose(sst_a[1, 1], 296.0, atol=1e-4)
+                # q_soil matches exact single-count v5.4.2 S7b on land (col 2 arid sa=0.25 -> raw 0.20; col 3 humid sa=0.55 -> w_blend=0.70!)
+                lm_bin = (lm_old >= np.float32(0.5)).astype(np.float32)
+                q_raw_clean = q_raw.copy()
+                q_raw_clean[:, :, 1] = 0.0
+                q_exp_v542 = fetch_drivers.calibrate_driver_isba_to_usda_soil_moisture(
+                    q_raw_clean, lm_bin, soil_type=st, soil_avail=sa_old, w_blend_max=0.70
+                )
+                np.testing.assert_allclose(q_a, q_exp_v542, atol=1e-5)
+                # Moisture q -> r = q/(1-q)
+                np.testing.assert_allclose(q2_a, 0.012 / (1.0 - 0.012), atol=1e-6)
+                np.testing.assert_allclose(qv_a, 0.010 / (1.0 - 0.010), atol=1e-6)
+
+                # Second call is 0-ULP bit-for-bit idempotent!
+                rep2 = colab_v53_prep_boost.repair_v542_cached_init(
+                    init_p, static_geo_dir=td_p / "empty_geo", dataset_cls=_FakeNCDataset
+                )
+                self.assertTrue(rep2["already_repaired"])
+                with _FakeNCDataset(str(init_p), "r") as ds:
+                    np.testing.assert_array_equal(np.asarray(ds.variables["q_soil"][:], dtype=np.float32), q_a)
+                    np.testing.assert_array_equal(np.asarray(ds.variables["q2m"][:], dtype=np.float32), q2_a)
+                    np.testing.assert_array_equal(np.asarray(ds.variables["qv"][:], dtype=np.float32), qv_a)
+
+        # (4) Regression check (#348 verifier): newly-water cell flipping from lm_old >= 0.5 (e.g. 0.5625)
+        #     to lm_new = 0.0 under oversample=1 with non-277.5 K land-bleed SST (290 K) MUST get NN open-water SST,
+        #     and _finalize_fresh_v542_init works via dataset_cls/h5py fallback and stamps v541_init_repaired=1!
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            init_flip = td_p / "echo_init_flip.nc"
+            lm_old_f = np.array([[0.0, 0.5625, 1.0], [0.0, 0.5625, 1.0]], dtype=np.float32)
+            lm_bin_f = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+            sst_bleed = np.array([[297.0, 290.0, 290.0], [282.0, 290.0, 290.0]], dtype=np.float32)
+            with _FakeNCDataset(str(init_flip), "w") as ds:
+                ds.source_model = "GDPS_15km"
+                ds.ref_lat = 35.5
+                ds.ref_lon = -95.0
+                ds.truelat1 = 30.0
+                ds.truelat2 = 42.0
+                ds.dx = 2000.0
+                ds.dy = 2000.0
+                ds.v540_grid_z10 = np.int32(1)
+                ds.v540_init_repaired = np.int32(1)
+                ds.createVariable("land_mask", "f4", ("y", "x"))[:] = lm_old_f
+                ds.createVariable("sst", "f4", ("y", "x"))[:] = sst_bleed
+                ds.createVariable("t_skin", "f4", ("y", "x"))[:] = sst_bleed.copy()
+                ds.createVariable("t2m", "f4", ("y", "x"))[:] = sst_bleed.copy()
+            with mock.patch.object(static_geo, "rasterize_ne_land_mask", return_value=lm_bin_f):
+                colab_v53_prep_boost.repair_v542_cached_init(
+                    init_flip, static_geo_dir=td_p / "empty_geo", dataset_cls=_FakeNCDataset
+                )
+            with _FakeNCDataset(str(init_flip), "r") as ds:
+                sst_fixed = np.asarray(ds.variables["sst"][:], dtype=np.float32)
+            np.testing.assert_allclose(sst_fixed[:, 1], [297.0, 282.0], atol=1e-4)
+
+            init_fresh = td_p / "echo_init_fresh.nc"
+            with _FakeNCDataset(str(init_fresh), "w") as ds:
+                ds.source_model = "GDPS_15km"
+                ds.createVariable("land_mask", "f4", ("y", "x"))[:] = lm_bin_f
+                ds.createVariable("t_soil", "f4", ("soil", "y", "x"))[:] = np.full((4, 2, 3), 282.0, dtype=np.float32)
+            colab_v53_prep_boost._finalize_fresh_v542_init(
+                init_fresh, static_geo_dir=td_p / "empty_geo", dataset_cls=_FakeNCDataset
+            )
+            with _FakeNCDataset(str(init_fresh), "r") as ds:
+                self.assertEqual(int(getattr(ds, "v542_init_repaired", 0)), 1)
+                self.assertEqual(int(getattr(ds, "v541_init_repaired", 0)), 1)
+                self.assertEqual(int(getattr(ds, "v542_qv_mixing_ratio", 0)), 1)
+                self.assertEqual(int(getattr(ds, "v542_single_lvl_soil", 0)), 1)
+
+        # (5) Confirm fused_radar stays strictly "" in Boost manifest legs
+        leg_entry = colab_v53_prep_boost.make_boost_leg_entry(1, "obs.csv", "mrms_0100z.nc", "mrms_0000z.nc")
+        self.assertEqual(leg_entry["fused_radar"], "")
 
 
 if __name__ == "__main__":

@@ -89,19 +89,19 @@ class TestV535PrepVizAndColab(unittest.TestCase):
             (cdir / "ne_10m_land.geojson").write_text(json.dumps(land_gj) + (" " * 4200), encoding="utf-8")
             (cdir / "ne_10m_lakes.geojson").write_text(json.dumps(lakes_gj) + (" " * 4200), encoding="utf-8")
 
-            # v5.4.0 default oversample=4 produces exact dyadic k/16 coastal fractions;
-            # explicit oversample=1 produces strictly binary {0.0, 1.0}.
-            lm_frac = static_geo.rasterize_ne_land_mask(proj, nx, ny, dx, dy, cdir)
-            self.assertEqual(lm_frac.shape, (ny, nx))
-            self.assertEqual(lm_frac.dtype, np.float32)
-            self.assertTrue(np.all((lm_frac >= 0.0) & (lm_frac <= 1.0)))
-            self.assertTrue(np.any((lm_frac > 0.0) & (lm_frac < 1.0)))
-
-            lm_bin = static_geo.rasterize_ne_land_mask(proj, nx, ny, dx, dy, cdir, oversample=1)
+            # v5.4.2 (#338) default oversample=1 produces crisp strictly binary {0.0, 1.0};
+            # explicit oversample=4 still produces exact dyadic k/16 coastal fractions when requested.
+            lm_bin = static_geo.rasterize_ne_land_mask(proj, nx, ny, dx, dy, cdir)
             self.assertEqual(lm_bin.shape, (ny, nx))
             self.assertEqual(lm_bin.dtype, np.float32)
             uniq = set(np.unique(lm_bin).tolist())
             self.assertEqual(uniq, {0.0, 1.0})
+
+            lm_frac = static_geo.rasterize_ne_land_mask(proj, nx, ny, dx, dy, cdir, oversample=4)
+            self.assertEqual(lm_frac.shape, (ny, nx))
+            self.assertEqual(lm_frac.dtype, np.float32)
+            self.assertTrue(np.all((lm_frac >= 0.0) & (lm_frac <= 1.0)))
+            self.assertTrue(np.any((lm_frac > 0.0) & (lm_frac < 1.0)))
 
             # Verify derive_v5_static_geo_fields populates fractional coastal land tile (lm = 0.25 > 0.01)
             # while keeping open-water cells (lm = 0.0 <= 0.01) strictly water (0 gvf, 0 soil_type)

@@ -11568,7 +11568,8 @@ void Gale3DDycore::init_metrics_and_workspace(double dt_init) {
     // For n_ens > 1, allocate 4D pre-physics snapshots (needed by SPPT & multi-member diabatic Exner).
     // For n_ens == 1, thp_buf_ and phi_adv_ hold the pre-physics snapshots during physics (0 extra B/cell!).
     const bool has_diabatic = mcfg_.enable_surface || mcfg_.enable_pbl_tke ||
-                              mcfg_.enable_radiation || mcfg_.enable_microphysics;
+                              mcfg_.enable_radiation || mcfg_.enable_microphysics ||
+                              mcfg_.enable_spectral_nudging;
     const bool has_sppt     = mcfg_.enable_sppt && (ne > 1);
     if (ne > 1 && (has_diabatic || has_sppt)) {
         thp_pre_ = View4D<Real>("gale3d.thp_pre", ne, nz, grid_.cfg.ny_tot(), grid_.cfg.nx_tot());
@@ -12687,7 +12688,8 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
             }
             auto& sl = *dyn_graph_cache_->slots[slot_idx];
             const bool has_diab = mcfg_.enable_surface || mcfg_.enable_pbl_tke ||
-                                  mcfg_.enable_radiation || mcfg_.enable_microphysics;
+                                  mcfg_.enable_radiation || mcfg_.enable_microphysics ||
+                                  mcfg_.enable_spectral_nudging;
             const bool use_diab = has_diab && dphi_diab_pending_ && (dphi_diab_.size() > 0);
             const bool use_qcm  = mcfg_.enable_microphysics && qcond_mask_valid_ && (grid_.cfg.n_ens == 1);
             const bool has_2cat = mcfg_.enable_microphysics && mcfg_.enable_p3_ice &&
@@ -13241,7 +13243,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
         const bool has_moist = mcfg_.enable_microphysics;
         const bool has_cor   = grid_.cfg.enable_coriolis;
         const bool has_diab  = mcfg_.enable_surface || mcfg_.enable_pbl_tke ||
-                               mcfg_.enable_radiation || mcfg_.enable_microphysics;
+                               mcfg_.enable_radiation || mcfg_.enable_microphysics ||
+                               mcfg_.enable_spectral_nudging;
         const bool use_dphi_diab_s2 = has_diab && dphi_diab_pending_ && (dphi_diab_.size() > 0);
         auto dphi_diab_s2 = dphi_diab_;
         const double inv_a2dt = 1.0 / (alpha * alpha * dt);
@@ -19683,7 +19686,8 @@ void Gale3DDycore::step_impl(State& state, double dt_override, bool force_diag) 
     const bool use_skeb = (stoch_ != nullptr) && mcfg_.enable_skeb && (grid_.cfg.n_ens > 1);
     const bool use_spp  = (stoch_ != nullptr) && mcfg_.enable_spp  && (grid_.cfg.n_ens > 1) && stoch_->spp_enabled();
     const bool has_diabatic = mcfg_.enable_surface || mcfg_.enable_pbl_tke ||
-                              mcfg_.enable_radiation || mcfg_.enable_microphysics;
+                              mcfg_.enable_radiation || mcfg_.enable_microphysics ||
+                              mcfg_.enable_spectral_nudging;
     if (use_sppt || use_skeb) {
         stoch_->advance_patterns(grid_.cfg, dt, mcfg_.sppt_tau);
     } else if (use_spp) {
@@ -19827,6 +19831,18 @@ void Gale3DDycore::step_impl(State& state, double dt_override, bool force_diag) 
         chk_state_nan("Stochastic");
     }
 
+    //    (f2) Large-scale spectral nudging strictly AFTER SPPT/SKEB and BEFORE diabatic Exner coupling
+    //         & Davies LBC: couples nudged d(theta_p) into dphi_diab_ (eliminating the EOS mass/pressure
+    //         ratchet) and lets Davies LBC relax the rim cleanly without hard-rim overwrites.
+    const int nudge_stride = std::max(1, std::min(10, static_cast<int>(std::llround(300.0 / std::max(1.0, dt)))));
+    if (nudge_stride == 1 || (step_counter_ % nudge_stride == 0)) {
+        apply_spectral_nudging(state, dt * static_cast<double>(nudge_stride));
+        if (chk_nan && mcfg_.enable_spectral_nudging) {
+            chk_state_nan("Spectral_Nudging");
+        }
+    }
+    prof.ms_nudge += prof_lap_ms(prof_on, t_lap);
+
     //    (g) Diabatic Exner pressure expansion: d(pi') = (Rd/cv) * ((pi_bar + pi') / theta_v) * d(theta_v)
     if (has_diabatic) {
         apply_diabatic_exner_coupling(state);
@@ -19838,7 +19854,7 @@ void Gale3DDycore::step_impl(State& state, double dt_override, bool force_diag) 
         }
     }
 
-    // 4. Operational Davies lateral boundary relaxation & optional large-scale spectral nudging
+    // 4. Operational Davies lateral boundary relaxation
     apply_davies_lbc(state, dt);
     prof.ms_davies += prof_lap_ms(prof_on, t_lap);
     chk_state_nan("Davies_LBC");
@@ -19849,15 +19865,6 @@ void Gale3DDycore::step_impl(State& state, double dt_override, bool force_diag) 
         echo::surface::refresh_surface_diagnostics(grid_, ref_, mcfg_, state);
     }
     prof.ms_surface += prof_lap_ms(prof_on, t_lap);
-
-    const int nudge_stride = std::max(1, std::min(10, static_cast<int>(std::llround(300.0 / std::max(1.0, dt)))));
-    if (nudge_stride == 1 || (step_counter_ % nudge_stride == 0)) {
-        apply_spectral_nudging(state, dt * static_cast<double>(nudge_stride));
-        if (chk_nan && mcfg_.enable_spectral_nudging) {
-            chk_state_nan("Spectral_Nudging");
-        }
-    }
-    prof.ms_nudge += prof_lap_ms(prof_on, t_lap);
 
     // 5. Advance simulation clock, refresh halos, and update step diagnostics
     state.sim_time_s += dt;

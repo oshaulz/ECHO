@@ -1851,6 +1851,680 @@ def repair_v541_cached_init(
     }
 
 
+def invert_v541_qsoil_calibration(
+    q_cal: np.ndarray,
+    land_mask: np.ndarray,
+    *,
+    soil_type: np.ndarray | None = None,
+    soil_avail: np.ndarray | None = None,
+    w_blend_max: float = 0.50,
+    n_iters: int = 22,
+) -> np.ndarray:
+    """Exact 22-step vectorized bisection inverse of v5.4.1 PHYS-S7b (`w_blend=0.50`, wetness * soil_avail gated).
+
+    Recovers raw ISBA `q_soil` to < 2e-7 m^3/m^3 precision so `repair_v542_cached_init` can
+    cleanly upgrade cached v5.4.1 inits to v5.4.2 single-count `S7b` without double-calibration.
+    """
+    import numpy as np
+    from fetch_drivers import _USDA_SOIL_HYDRAULICS
+
+    q_arr = np.asarray(q_cal, dtype=np.float32)
+    q_out = q_arr.copy()
+    is_3d = q_arr.ndim == 3
+    q2 = q_out[0] if is_3d else q_out
+    land = np.asarray(land_mask, dtype=np.float32) >= np.float32(0.5)
+    if not np.any(land):
+        return q_out
+
+    if soil_avail is not None:
+        sa = np.asarray(soil_avail, dtype=np.float64)
+        w_sa = np.clip((sa - 0.25) / 0.16, 0.0, 1.0)
+    else:
+        w_sa = np.ones(q2.shape, dtype=np.float64)
+
+    theta_wilt = np.full(q2.shape, 0.10, dtype=np.float64)
+    theta_fc = np.full(q2.shape, 0.36, dtype=np.float64)
+    theta_sat = np.full(q2.shape, 0.485, dtype=np.float64)
+    if soil_type is not None:
+        st_int = np.rint(np.asarray(soil_type, dtype=np.float32)).astype(np.int32)
+        for cid, (tw, tfc, tsat) in _USDA_SOIL_HYDRAULICS.items():
+            m = st_int == cid
+            if np.any(m):
+                theta_wilt[m] = float(tw)
+                theta_fc[m] = float(tfc)
+                theta_sat[m] = float(tsat)
+
+    w_max = float(np.clip(float(w_blend_max), 0.0, 1.0))
+    span_fc = theta_fc - theta_wilt
+
+    def _inv_layer(layer: np.ndarray) -> np.ndarray:
+        tgt = layer.astype(np.float64)
+        active = land & (w_sa > 0.0) & (tgt > 0.08)
+        if not np.any(active):
+            return layer
+        lo = np.full(tgt.shape, 0.02, dtype=np.float64)
+        hi = np.minimum(0.60, tgt)
+        for _ in range(max(1, int(n_iters))):
+            mid = 0.5 * (lo + hi)
+            w_wet = np.clip((mid - 0.08) / 0.10, 0.0, 1.0)
+            w_blend = w_max * w_wet * w_sa
+            s_isba = np.clip((mid - 0.06) / 0.16, 0.0, 1.0)
+            q_usda = theta_wilt + s_isba * span_fc
+            f_mid = np.minimum(theta_sat, np.maximum(mid, (1.0 - w_blend) * mid + w_blend * q_usda))
+            go_hi = f_mid < tgt
+            lo = np.where(go_hi, mid, lo)
+            hi = np.where(go_hi, hi, mid)
+        q_inv = (0.5 * (lo + hi)).astype(np.float32)
+        return np.where(active, q_inv, layer).astype(np.float32)
+
+    if is_3d:
+        for k in range(q_out.shape[0]):
+            q_out[k] = _inv_layer(q_out[k])
+    else:
+        q_out = _inv_layer(q_out)
+    return q_out
+
+
+def invert_v542_qsoil_calibration(
+    q_cal: np.ndarray,
+    land_mask: np.ndarray,
+    *,
+    soil_type: np.ndarray | None = None,
+    soil_sum: np.ndarray | None = None,
+    soil_avail: np.ndarray | None = None,
+    w_blend_max: float = 0.70,
+    n_iters: int = 22,
+) -> np.ndarray:
+    """Exact 22-step vectorized bisection inverse of v5.4.2 single-count PHYS-S7b (`w_blend=0.70`)."""
+    import numpy as np
+    from fetch_drivers import _USDA_SOIL_HYDRAULICS
+
+    q_arr = np.asarray(q_cal, dtype=np.float32)
+    q_out = q_arr.copy()
+    is_3d = q_arr.ndim == 3
+    q2 = q_out[0] if is_3d else q_out
+    land = np.asarray(land_mask, dtype=np.float32) >= np.float32(0.5)
+    if not np.any(land):
+        return q_out
+
+    aridity_ref = soil_sum if soil_sum is not None else soil_avail
+    if aridity_ref is not None:
+        sa = np.asarray(aridity_ref, dtype=np.float64)
+        w_arid = np.clip((sa - 0.30) / 0.16, 0.0, 1.0)
+    else:
+        w_arid = np.ones(q2.shape, dtype=np.float64)
+
+    theta_wilt = np.full(q2.shape, 0.10, dtype=np.float64)
+    theta_fc = np.full(q2.shape, 0.36, dtype=np.float64)
+    theta_sat = np.full(q2.shape, 0.485, dtype=np.float64)
+    if soil_type is not None:
+        st_int = np.rint(np.asarray(soil_type, dtype=np.float32)).astype(np.int32)
+        for cid, (tw, tfc, tsat) in _USDA_SOIL_HYDRAULICS.items():
+            m = st_int == cid
+            if np.any(m):
+                theta_wilt[m] = float(tw)
+                theta_fc[m] = float(tfc)
+                theta_sat[m] = float(tsat)
+
+    w_max = float(np.clip(float(w_blend_max), 0.0, 1.0))
+    span_fc = theta_fc - theta_wilt
+
+    def _inv_layer(layer: np.ndarray) -> np.ndarray:
+        tgt = layer.astype(np.float64)
+        active = land & (w_arid > 0.0) & (tgt > 0.12)
+        if not np.any(active):
+            return layer
+        lo = np.full(tgt.shape, 0.02, dtype=np.float64)
+        hi = np.minimum(0.60, tgt)
+        for _ in range(max(1, int(n_iters))):
+            mid = 0.5 * (lo + hi)
+            w_wet = np.clip((mid - 0.12) / 0.08, 0.0, 1.0)
+            w_blend = w_max * w_wet * w_arid
+            s_isba = np.clip((mid - 0.06) / 0.16, 0.0, 1.0)
+            q_usda = theta_wilt + s_isba * span_fc
+            f_mid = np.minimum(theta_sat, np.maximum(mid, (1.0 - w_blend) * mid + w_blend * q_usda))
+            go_hi = f_mid < tgt
+            lo = np.where(go_hi, mid, lo)
+            hi = np.where(go_hi, hi, mid)
+        q_inv = (0.5 * (lo + hi)).astype(np.float32)
+        return np.where(active, q_inv, layer).astype(np.float32)
+
+    if is_3d:
+        for k in range(q_out.shape[0]):
+            q_out[k] = _inv_layer(q_out[k])
+    else:
+        q_out = _inv_layer(q_out)
+    return q_out
+
+
+def repair_v542_cached_init(
+    init_nc: Path,
+    *,
+    domain: str = "hrrr_hrdps_2km",
+    cycle_utc: datetime | None = None,
+    static_geo_dir: Path | None = None,
+    smap_valid_mask=None,
+    dataset_cls=None,
+) -> dict[str, int | bool]:
+    """Fast (<20 s) 0-ULP idempotent v5.4.2 in-place cached-init repair (`v542_init_repaired = 1`, #338/#339).
+
+    Upgrades a cached `v540` or `v541` `z_1 = 10 m` `echo_init.nc` on Google Drive with ZERO re-download:
+      (a) Reverts `oversample=4` fractional coastal `land_mask` -> crisp binary `oversample=1` `{0.0, 1.0}`
+          and cleans coastal `sst`/`t_skin`/`t_soil`/`q_soil` with ZERO `277.5 K` shoreline moat!
+      (b) Refreshes v5.4.2 static geo (`albedo_land`, `soil_avail`, `gvf`, `emiss_land`, `z0_land`,
+          `lake_depth`) with biome-targeted winter albedo, aridity-gated subtropical `seasonal_greenness`,
+          and reverted `so_w` on Shrub/Grass/Barren, extracting climatological `soil_avail_sum`.
+      (c) Cleanly inverts cached v5.4.0 (`w_blend=0.35`, un-gated) or v5.4.1 (`w_blend=0.50`, `soil_avail`-gated)
+          `S7b` via 22-step bisection and applies v5.4.2 true single-count `S7b` (`w_blend=0.70`, gated by
+          `soil_avail_sum` aridity * ISBA wetness) with ZERO double-calibration.
+      (d) Flags `v542_single_lvl_soil` when deep `t_soil[1..3]` is single-level broadcast so
+          `real_case_io.cpp`'s extended deep-soil thermal buffer runs cleanly once (never double-buffered).
+      (e) Converts cached specific humidity `q` -> mixing ratio `r = q / (1 - q)` on `q2m` and level-streamed
+          `qv` (guarded by `v542_qv_mixing_ratio = 1` so never double-converted).
+    """
+    import numpy as np
+    from fetch_drivers import calibrate_driver_isba_to_usda_soil_moisture
+    from grid import LambertConformalProjection, PRESETS, build_grid_coords
+    from static_geo import classify_na_biome_surface_params, exact_edt_2d, rasterize_ne_land_mask
+
+    _repo_root = Path(__file__).resolve().parent.parent
+    cdir = static_geo_dir if static_geo_dir is not None else (_repo_root / "prep" / ".static_geo")
+
+    if dataset_cls is None:
+        try:
+            import netCDF4 as nc4
+            ds_opener = nc4.Dataset
+        except ImportError:
+            import h5py
+
+            class _H5CompatDataset:
+                def __init__(self, p: str, mode: str = "r+") -> None:
+                    object.__setattr__(self, "_h5", h5py.File(p, mode))
+                    object.__setattr__(self, "variables", self._h5)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc_val, exc_tb):
+                    self._h5.close()
+                    return False
+
+                def __getattr__(self, name: str):
+                    h5 = object.__getattribute__(self, "_h5")
+                    if name in h5.attrs:
+                        v = h5.attrs[name]
+                        return v.flat[0] if hasattr(v, "flat") and getattr(v, "size", 0) == 1 else v
+                    raise AttributeError(name)
+
+                def __setattr__(self, name: str, value) -> None:
+                    if name.startswith("_") or name == "variables":
+                        object.__setattr__(self, name, value)
+                    else:
+                        object.__getattribute__(self, "_h5").attrs[name] = value
+
+            ds_opener = _H5CompatDataset
+    else:
+        ds_opener = dataset_cls
+
+    with ds_opener(str(init_nc), "r+") as ds:
+        if int(getattr(ds, "v542_init_repaired", 0)) == 1:
+            return {
+                "already_repaired": True,
+                "restored_water_cells": 0,
+                "restored_land_cells": 0,
+                "static_geo_refreshed": False,
+                "qsoil_calibrated_cells": 0,
+                "single_lvl_soil": bool(int(getattr(ds, "v542_single_lvl_soil", 0)) == 1),
+                "qv_converted": False,
+            }
+
+        if "land_mask" not in ds.variables:
+            ds.v542_init_repaired = np.int32(1)
+            return {
+                "already_repaired": True,
+                "restored_water_cells": 0,
+                "restored_land_cells": 0,
+                "static_geo_refreshed": False,
+                "qsoil_calibrated_cells": 0,
+                "single_lvl_soil": False,
+                "qv_converted": False,
+            }
+
+        lm_old = np.asarray(ds.variables["land_mask"][:], dtype=np.float32)
+        ny, nx = lm_old.shape
+        sa_old = np.asarray(ds.variables["soil_avail"][:], dtype=np.float32) if "soil_avail" in ds.variables else None
+        st_arr = np.asarray(ds.variables["soil_type"][:], dtype=np.float32) if "soil_type" in ds.variables else None
+
+        was_v541 = int(getattr(ds, "v541_init_repaired", 0)) == 1
+        was_v540 = int(getattr(ds, "v540_init_repaired", 0)) == 1
+        has_smap = int(getattr(ds, "v537_smap_stamped", 0)) == 1
+        already_qv_r = int(getattr(ds, "v542_qv_mixing_ratio", 0)) == 1
+        src_model_str = str(getattr(ds, "source_model", "") or "").upper()
+        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5"))
+
+        preset_fallback = PRESETS.get(domain, PRESETS["hrrr_hrdps_2km"])
+        dx_m = float(getattr(ds, "dx", preset_fallback.dx))
+        dy_m = float(getattr(ds, "dy", dx_m))
+        proj: LambertConformalProjection | None = None
+        if hasattr(ds, "ref_lat") and hasattr(ds, "ref_lon"):
+            proj = LambertConformalProjection(
+                float(getattr(ds, "ref_lat", preset_fallback.ref_lat)),
+                float(getattr(ds, "ref_lon", preset_fallback.ref_lon)),
+                float(getattr(ds, "truelat1", preset_fallback.truelat1)),
+                float(getattr(ds, "truelat2", preset_fallback.truelat2)),
+            )
+        elif domain in PRESETS and (PRESETS[domain].ny, PRESETS[domain].nx) == (ny, nx):
+            p = PRESETS[domain]
+            proj = LambertConformalProjection(p.ref_lat, p.ref_lon, p.truelat1, p.truelat2)
+
+        if "lat" in ds.variables and "lon" in ds.variables:
+            dst_lat = np.asarray(ds.variables["lat"][:], dtype=np.float32)
+            dst_lon = np.asarray(ds.variables["lon"][:], dtype=np.float32)
+        elif proj is not None:
+            x_1d = (np.arange(nx, dtype=np.float64) + 0.5) * dx_m - 0.5 * nx * dx_m
+            y_1d = (np.arange(ny, dtype=np.float64) + 0.5) * dy_m - 0.5 * ny * dy_m
+            xm, ym = np.meshgrid(x_1d, y_1d)
+            la2, lo2 = proj.xy_to_latlon(xm, ym)
+            dst_lat, dst_lon = la2.astype(np.float32), lo2.astype(np.float32)
+        else:
+            la1 = np.linspace(25.0, 50.0, ny, dtype=np.float32)
+            lo1 = np.linspace(-125.0, -70.0, nx, dtype=np.float32)
+            dst_lon, dst_lat = np.meshgrid(lo1, la1)
+
+        cyc = cycle_utc
+        if cyc is None:
+            vt_str = str(getattr(ds, "valid_time_utc", "") or "")
+            if vt_str:
+                try:
+                    cyc = datetime.fromisoformat(vt_str.replace("Z", "+00:00"))
+                except ValueError:
+                    cyc = None
+
+        # --------------------------------------------------------------------
+        # (a) Revert oversample=4 fractional coastal mask -> strict binary oversample=1
+        # --------------------------------------------------------------------
+        has_frac = bool(np.any((lm_old > np.float32(1.0e-3)) & (lm_old < np.float32(1.0 - 1.0e-3))))
+        lm_new = lm_old.copy()
+        if has_frac or int(getattr(ds, "v542_binary_coast", 0)) != 1:
+            if proj is not None:
+                try:
+                    lm_raw = rasterize_ne_land_mask(proj, nx, ny, dx_m, dy_m, cdir, oversample=1)
+                    lm_new = (lm_raw >= np.float32(0.5)).astype(np.float32)
+                except Exception:
+                    lm_new = (lm_old >= np.float32(0.5)).astype(np.float32)
+            else:
+                lm_new = (lm_old >= np.float32(0.5)).astype(np.float32)
+            if np.any(lm_new != lm_old):
+                ds.variables["land_mask"][:] = lm_new
+
+        water_new = lm_new < np.float32(0.5)
+        land_new = ~water_new
+        restored_water = water_new & (lm_old > np.float32(0.01))
+        restored_land = land_new & (lm_old < np.float32(0.99))
+        newly_land = land_new & (lm_old < np.float32(0.5))
+        n_restored_water = int(np.sum(restored_water))
+        n_restored_land = int(np.sum(restored_land))
+
+        # Clean coastal SST / t_skin / t_soil / snow on restored_water (ZERO 277.5 K shoreline moat!)
+        sst_cur = np.asarray(ds.variables["sst"][:], dtype=np.float32) if "sst" in ds.variables else None
+        if sst_cur is not None and np.any(water_new):
+            bad_water_sst = water_new & (
+                (~np.isfinite(sst_cur))
+                | (sst_cur <= np.float32(265.0))
+                | (sst_cur >= np.float32(315.0))
+                | (lm_old >= np.float32(0.5))
+                | (restored_water & (np.abs(sst_cur - np.float32(277.5)) < np.float32(0.05)))
+            )
+            valid_open_water = (
+                water_new
+                & (~bad_water_sst)
+                & (lm_old <= np.float32(0.01))
+                & np.isfinite(sst_cur)
+                & (sst_cur > np.float32(265.0))
+                & (sst_cur < np.float32(315.0))
+            )
+            if not np.any(valid_open_water):
+                valid_open_water = (
+                    water_new
+                    & (~bad_water_sst)
+                    & np.isfinite(sst_cur)
+                    & (sst_cur > np.float32(265.0))
+                    & (sst_cur < np.float32(315.0))
+                )
+            if np.any(bad_water_sst) and np.any(valid_open_water):
+                edt_w = exact_edt_2d(valid_open_water, return_indices=True)
+                assert isinstance(edt_w, tuple)
+                _, wy, wx = edt_w
+                sst_cur = np.where(bad_water_sst, sst_cur[wy, wx], sst_cur).astype(np.float32)
+                ds.variables["sst"][:] = sst_cur
+
+        if n_restored_water > 0:
+            t_wat_fill = sst_cur[restored_water] if sst_cur is not None else np.full(n_restored_water, 278.0, dtype=np.float32)
+            if "t_skin" in ds.variables:
+                tsk = np.asarray(ds.variables["t_skin"][:], dtype=np.float32).copy()
+                ice_c = (
+                    np.asarray(ds.variables["ice_frac"][:], dtype=np.float32)
+                    if "ice_frac" in ds.variables
+                    else np.zeros((ny, nx), dtype=np.float32)
+                )
+                t2_c = (
+                    np.asarray(ds.variables["t2m"][:], dtype=np.float32)
+                    if "t2m" in ds.variables
+                    else np.full((ny, nx), 278.0, dtype=np.float32)
+                )
+                ice_rw = np.clip(ice_c[restored_water], 0.0, 1.0)
+                t_ice_rw = np.minimum(np.float32(273.15), t2_c[restored_water])
+                tsk[restored_water] = ((np.float32(1.0) - ice_rw) * t_wat_fill + ice_rw * t_ice_rw).astype(np.float32)
+                ds.variables["t_skin"][:] = tsk
+            if "t_soil" in ds.variables:
+                ts_a = np.asarray(ds.variables["t_soil"][:], dtype=np.float32).copy()
+                if ts_a.ndim == 3:
+                    for lvl in range(ts_a.shape[0]):
+                        ts_a[lvl, restored_water] = t_wat_fill
+                    ds.variables["t_soil"][:] = ts_a
+            for sn_k in ("snow_swe", "snow_depth", "snow_cover"):
+                if sn_k in ds.variables:
+                    arr_sn = np.asarray(ds.variables[sn_k][:], dtype=np.float32).copy()
+                    arr_sn[restored_water] = np.float32(0.0)
+                    ds.variables[sn_k][:] = arr_sn
+            for f_k in ("urban_frac", "forest_frac"):
+                if f_k in ds.variables:
+                    arr_f = np.asarray(ds.variables[f_k][:], dtype=np.float32).copy()
+                    arr_f[restored_water] = np.float32(0.0)
+                    ds.variables[f_k][:] = arr_f
+
+        # Clean newly-land / restored_land cells via exact NN from pure inland (lm_old >= 0.99 & land_new)
+        pure_inland = land_new & (lm_old >= np.float32(0.99))
+        src_ly = src_lx = None
+        if n_restored_land > 0 and np.any(pure_inland):
+            edt_l = exact_edt_2d(pure_inland, return_indices=True)
+            assert isinstance(edt_l, tuple)
+            _, src_ly, src_lx = edt_l
+            if np.any(newly_land):
+                if "t_skin" in ds.variables:
+                    tsk = np.asarray(ds.variables["t_skin"][:], dtype=np.float32).copy()
+                    tsk[newly_land] = tsk[src_ly[newly_land], src_lx[newly_land]]
+                    ds.variables["t_skin"][:] = tsk
+                if "t_soil" in ds.variables:
+                    ts_a = np.asarray(ds.variables["t_soil"][:], dtype=np.float32).copy()
+                    if ts_a.ndim == 3:
+                        for lvl in range(ts_a.shape[0]):
+                            ts_a[lvl, newly_land] = ts_a[lvl, src_ly[newly_land], src_lx[newly_land]]
+                        ds.variables["t_soil"][:] = ts_a
+                if "soil_type" in ds.variables and st_arr is not None:
+                    st_new = st_arr.copy()
+                    st_new[newly_land] = st_new[src_ly[newly_land], src_lx[newly_land]]
+                    ds.variables["soil_type"][:] = st_new
+                    st_arr = st_new
+                for f_k in ("urban_frac", "forest_frac"):
+                    if f_k in ds.variables:
+                        arr_f = np.asarray(ds.variables[f_k][:], dtype=np.float32).copy()
+                        arr_f[newly_land] = arr_f[src_ly[newly_land], src_lx[newly_land]]
+                        ds.variables[f_k][:] = arr_f
+
+        # --------------------------------------------------------------------
+        # (b) Refresh v5.4.2 static geo (albedo_land, soil_avail, gvf, emiss_land, z0_land, lake_depth)
+        # --------------------------------------------------------------------
+        static_geo_refreshed = False
+        so_sum_arr = None
+        has_lc = any(
+            (base / fname).exists()
+            for base in (cdir, _repo_root / "static_geo")
+            for fname in ("na_landcover_1km.npz", "na_landcover_gfs_modis.npz")
+        )
+        if has_lc and "h_topo" in ds.variables:
+            h_topo = np.asarray(ds.variables["h_topo"][:], dtype=np.float32)
+            urb_in = np.asarray(ds.variables["urban_frac"][:], dtype=np.float32) if "urban_frac" in ds.variables else None
+            swe_in = np.asarray(ds.variables["snow_swe"][:], dtype=np.float32) if "snow_swe" in ds.variables else None
+            refreshed = classify_na_biome_surface_params(
+                dst_lat,
+                dst_lon,
+                lm_new,
+                h_topo,
+                urban_mask=urb_in,
+                snow_swe=swe_in,
+                cache_dir=cdir,
+                cycle_utc=cyc,
+            )
+            for k_ref in ("soil_avail", "albedo_land", "emiss_land", "z0_land", "lake_depth"):
+                if k_ref in refreshed and k_ref in ds.variables:
+                    ds.variables[k_ref][:] = refreshed[k_ref]
+            if "veg_frac" in refreshed and "gvf" in ds.variables:
+                ds.variables["gvf"][:] = refreshed["veg_frac"]
+            so_sum_arr = refreshed.get("soil_avail_sum")
+            static_geo_refreshed = True
+        else:
+            # Fallback water/land sentinels when offline land-cover .npz is absent
+            wat_sentinels = {
+                "z0_land": np.float32(0.001),
+                "albedo_land": np.float32(0.08),
+                "emiss_land": np.float32(0.985),
+                "soil_avail": np.float32(1.0),
+                "gvf": np.float32(0.0),
+            }
+            if n_restored_water > 0:
+                for k_s, v_s in wat_sentinels.items():
+                    if k_s in ds.variables:
+                        arr_s = np.asarray(ds.variables[k_s][:], dtype=np.float32).copy()
+                        arr_s[restored_water] = v_s
+                        ds.variables[k_s][:] = arr_s
+            if n_restored_land > 0 and src_ly is not None and src_lx is not None and np.any(newly_land):
+                for k_s in wat_sentinels:
+                    if k_s in ds.variables:
+                        arr_s = np.asarray(ds.variables[k_s][:], dtype=np.float32).copy()
+                        arr_s[newly_land] = arr_s[src_ly[newly_land], src_lx[newly_land]]
+                        ds.variables[k_s][:] = arr_s
+
+        # --------------------------------------------------------------------
+        # (c) Single-count v5.4.2 S7b soil moisture (invert v540/v541 cleanly, ZERO double-calibration!)
+        # --------------------------------------------------------------------
+        n_qsoil_cal = 0
+        if "q_soil" in ds.variables:
+            q_old = np.asarray(ds.variables["q_soil"][:], dtype=np.float32)
+            q_work = q_old.copy()
+            if (not has_smap) and is_isba_drv:
+                # Invert prior S7b using pre-repair land_mask & soil_avail to recover exact raw ISBA q_soil
+                if was_v541:
+                    q_work = invert_v541_qsoil_calibration(
+                        q_work, lm_old, soil_type=st_arr, soil_avail=sa_old, w_blend_max=0.50
+                    )
+                elif was_v540:
+                    q_work = invert_v540_qsoil_calibration(
+                        q_work, lm_old, soil_type=st_arr, w_blend_max=0.35
+                    )
+            # Clean coastal restored_water / newly_land on raw q_soil BEFORE v5.4.2 calibration
+            if q_work.ndim == 3:
+                if n_restored_water > 0:
+                    for lvl in range(q_work.shape[0]):
+                        q_work[lvl, restored_water] = np.float32(0.0)
+                if n_restored_land > 0 and src_ly is not None and src_lx is not None:
+                    bad_q = restored_land & (newly_land | (~np.isfinite(q_work[0])) | (q_work[0] <= np.float32(0.01)))
+                    if np.any(bad_q):
+                        for lvl in range(q_work.shape[0]):
+                            q_work[lvl, bad_q] = q_work[lvl, src_ly[bad_q], src_lx[bad_q]]
+            if (not has_smap) and is_isba_drv:
+                sa_new = np.asarray(ds.variables["soil_avail"][:], dtype=np.float32) if "soil_avail" in ds.variables else None
+                q_new = calibrate_driver_isba_to_usda_soil_moisture(
+                    q_work,
+                    lm_new,
+                    soil_type=st_arr,
+                    soil_avail=sa_new,
+                    soil_sum=so_sum_arr,
+                    smap_valid_mask=smap_valid_mask,
+                    w_blend_max=0.70,
+                )
+                ds.v542_qsoil_s7b_applied = np.int32(1)
+                ds.v542_qsoil_s7b_w_blend = np.float32(0.70)
+            else:
+                q_new = q_work
+            diff_q = (
+                np.any(np.abs(q_new - q_old) > np.float32(1.0e-7), axis=0)
+                if q_new.ndim == 3
+                else (np.abs(q_new - q_old) > np.float32(1.0e-7))
+            )
+            if np.any(diff_q):
+                n_qsoil_cal = int(np.sum(diff_q))
+                ds.variables["q_soil"][:] = q_new
+
+        # --------------------------------------------------------------------
+        # (d) Deep t_soil check: flag single_lvl_soil so real_case_io.cpp's deep buffer fires ONCE
+        # --------------------------------------------------------------------
+        is_single_lvl_soil = False
+        if "t_soil" in ds.variables:
+            ts_chk = np.asarray(ds.variables["t_soil"][:], dtype=np.float32)
+            if ts_chk.ndim == 3 and ts_chk.shape[0] >= 4 and np.any(land_new):
+                eq12 = np.abs(ts_chk[1] - ts_chk[2]) < np.float32(1.0e-3)
+                eq23 = np.abs(ts_chk[2] - ts_chk[3]) < np.float32(1.0e-3)
+                is_single_lvl_soil = bool(np.mean((eq12 & eq23)[land_new]) > 0.5)
+        ds.v542_single_lvl_soil = np.int32(1 if is_single_lvl_soil else 0)
+
+        # --------------------------------------------------------------------
+        # (e) Moisture unit consistency: cached q -> mixing ratio r = q / (1 - q) on q2m & qv (#339)
+        # --------------------------------------------------------------------
+        qv_converted = False
+        if not already_qv_r:
+            if "q2m" in ds.variables:
+                q2_arr = np.asarray(ds.variables["q2m"][:], dtype=np.float64)
+                q2_sp = np.clip(q2_arr, 0.0, 0.04)
+                r2_arr = np.where(np.isfinite(q2_arr), q2_sp / np.maximum(1.0 - q2_sp, 1.0e-6), q2_arr).astype(np.float32)
+                ds.variables["q2m"][:] = r2_arr
+                qv_converted = True
+            if "qv" in ds.variables:
+                qv_var = ds.variables["qv"]
+                qv_shape = getattr(qv_var, "shape", None)
+                if qv_shape is not None and len(qv_shape) == 3:
+                    for k_lvl in range(int(qv_shape[0])):
+                        qk = np.asarray(qv_var[k_lvl], dtype=np.float64)
+                        qk_sp = np.clip(qk, 0.0, 0.04)
+                        rk = np.where(np.isfinite(qk), qk_sp / np.maximum(1.0 - qk_sp, 1.0e-6), qk).astype(np.float32)
+                        qv_var[k_lvl] = rk
+                    qv_converted = True
+                else:
+                    qk = np.asarray(qv_var[:], dtype=np.float64)
+                    qk_sp = np.clip(qk, 0.0, 0.04)
+                    qv_var[:] = np.where(np.isfinite(qk), qk_sp / np.maximum(1.0 - qk_sp, 1.0e-6), qk).astype(np.float32)
+                    qv_converted = True
+            ds.v542_qv_mixing_ratio = np.int32(1)
+
+        ds.v542_binary_coast = np.int32(1)
+        ds.v541_init_repaired = np.int32(1)
+        ds.v542_init_repaired = np.int32(1)
+
+    return {
+        "already_repaired": False,
+        "restored_water_cells": n_restored_water,
+        "restored_land_cells": n_restored_land,
+        "static_geo_refreshed": static_geo_refreshed,
+        "qsoil_calibrated_cells": n_qsoil_cal,
+        "single_lvl_soil": is_single_lvl_soil,
+        "qv_converted": qv_converted,
+    }
+
+
+def _finalize_fresh_v542_init(
+    init_nc: Path,
+    *,
+    domain: str = "hrrr_hrdps_2km",
+    cycle_utc: datetime | None = None,
+    static_geo_dir: Path | None = None,
+    dataset_cls=None,
+) -> None:
+    """Stamp v5.4.2 flags on a freshly generated echo_prep.py init (already r & oversample=1) and align S7b to soil_avail_sum."""
+    import numpy as np
+    from fetch_drivers import calibrate_driver_isba_to_usda_soil_moisture
+    from grid import PRESETS, build_grid_coords
+    from static_geo import classify_na_biome_surface_params
+
+    if dataset_cls is None:
+        try:
+            import netCDF4 as nc4
+            ds_opener = nc4.Dataset
+        except ImportError:
+            import h5py
+
+            class _H5CompatDataset:
+                def __init__(self, p: str, mode: str = "r+") -> None:
+                    object.__setattr__(self, "_h5", h5py.File(p, mode))
+                    object.__setattr__(self, "variables", self._h5)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc_val, exc_tb):
+                    self._h5.close()
+                    return False
+
+                def __getattr__(self, name: str):
+                    h5 = object.__getattribute__(self, "_h5")
+                    if name in h5.attrs:
+                        v = h5.attrs[name]
+                        return v.flat[0] if hasattr(v, "flat") and getattr(v, "size", 0) == 1 else v
+                    raise AttributeError(name)
+
+                def __setattr__(self, name: str, value) -> None:
+                    if name.startswith("_") or name == "variables":
+                        object.__setattr__(self, name, value)
+                    else:
+                        object.__getattribute__(self, "_h5").attrs[name] = value
+
+            ds_opener = _H5CompatDataset
+    else:
+        ds_opener = dataset_cls
+
+    _repo_root = Path(__file__).resolve().parent.parent
+    cdir = static_geo_dir if static_geo_dir is not None else (_repo_root / "prep" / ".static_geo")
+    with ds_opener(str(init_nc), "r+") as ds:
+        if int(getattr(ds, "v542_init_repaired", 0)) == 1:
+            return
+        lm = np.asarray(ds.variables["land_mask"][:], dtype=np.float32)
+        land = lm >= np.float32(0.5)
+        has_smap = int(getattr(ds, "v537_smap_stamped", 0)) == 1
+        src_model_str = str(getattr(ds, "source_model", "") or "").upper()
+        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5"))
+        has_lc = any(
+            (base / fname).exists()
+            for base in (cdir, _repo_root / "static_geo")
+            for fname in ("na_landcover_1km.npz", "na_landcover_gfs_modis.npz")
+        )
+        if (not has_smap) and is_isba_drv and has_lc and "q_soil" in ds.variables and "h_topo" in ds.variables:
+            if "lat" in ds.variables and "lon" in ds.variables:
+                dst_lat = np.asarray(ds.variables["lat"][:], dtype=np.float32)
+                dst_lon = np.asarray(ds.variables["lon"][:], dtype=np.float32)
+            else:
+                coords = build_grid_coords(PRESETS.get(domain, PRESETS["hrrr_hrdps_2km"]))
+                dst_lat = np.asarray(coords["lat"], dtype=np.float32)
+                dst_lon = np.asarray(coords["lon"], dtype=np.float32)
+            h_topo = np.asarray(ds.variables["h_topo"][:], dtype=np.float32)
+            urb_in = np.asarray(ds.variables["urban_frac"][:], dtype=np.float32) if "urban_frac" in ds.variables else None
+            swe_in = np.asarray(ds.variables["snow_swe"][:], dtype=np.float32) if "snow_swe" in ds.variables else None
+            bio = classify_na_biome_surface_params(
+                dst_lat, dst_lon, lm, h_topo, urban_mask=urb_in, snow_swe=swe_in, cache_dir=cdir, cycle_utc=cycle_utc
+            )
+            so_sum = bio.get("soil_avail_sum")
+            if so_sum is not None:
+                q_cur = np.asarray(ds.variables["q_soil"][:], dtype=np.float32)
+                st_arr = np.asarray(ds.variables["soil_type"][:], dtype=np.float32) if "soil_type" in ds.variables else None
+                sa_arr = np.asarray(ds.variables["soil_avail"][:], dtype=np.float32) if "soil_avail" in ds.variables else None
+                q_raw = invert_v542_qsoil_calibration(q_cur, lm, soil_type=st_arr, soil_avail=sa_arr, w_blend_max=0.70)
+                ds.variables["q_soil"][:] = calibrate_driver_isba_to_usda_soil_moisture(
+                    q_raw, lm, soil_type=st_arr, soil_avail=sa_arr, soil_sum=so_sum, w_blend_max=0.70
+                )
+        is_single_lvl = False
+        if "t_soil" in ds.variables:
+            ts_chk = np.asarray(ds.variables["t_soil"][:], dtype=np.float32)
+            if ts_chk.ndim == 3 and ts_chk.shape[0] >= 4 and np.any(land):
+                eq12 = np.abs(ts_chk[1] - ts_chk[2]) < np.float32(1.0e-3)
+                eq23 = np.abs(ts_chk[2] - ts_chk[3]) < np.float32(1.0e-3)
+                is_single_lvl = bool(np.mean((eq12 & eq23)[land]) > 0.5)
+        ds.v542_single_lvl_soil = np.int32(1 if is_single_lvl else 0)
+        ds.v542_qv_mixing_ratio = np.int32(1)
+        ds.v542_binary_coast = np.int32(1)
+        ds.v542_qsoil_s7b_applied = np.int32(1 if (is_isba_drv and not has_smap) else 0)
+        ds.v542_qsoil_s7b_w_blend = np.float32(0.70)
+        ds.v541_init_repaired = np.int32(1)
+        ds.v542_init_repaired = np.int32(1)
+
+
 def inspect_lbc_coverage(lbc_nc: Path, *, dataset_cls=None) -> tuple[int, float]:
     """Return (n_times, max_span_hours) for an existing echo_lbc.nc file."""
     import numpy as np
@@ -1963,8 +2637,8 @@ def ensure_v53_init_upgraded(
         has_v539_init = int(_v539_raw.flat[0] if hasattr(_v539_raw, "flat") else _v539_raw) == 1
         _v540_raw = f.attrs.get("v540_init_repaired", 0)
         has_v540_init = int(_v540_raw.flat[0] if hasattr(_v540_raw, "flat") else _v540_raw) == 1
-        _v541_raw = f.attrs.get("v541_init_repaired", 0)
-        has_v541_init = int(_v541_raw.flat[0] if hasattr(_v541_raw, "flat") else _v541_raw) == 1
+        _v542_raw = f.attrs.get("v542_init_repaired", 0)
+        has_v542_init = int(_v542_raw.flat[0] if hasattr(_v542_raw, "flat") else _v542_raw) == 1
 
     # 1) Stamp v5 static geo (gvf, forest_frac, urban_frac, lake_depth, soil_type) if missing
     needed_v5 = {"gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type"}
@@ -2162,26 +2836,29 @@ def ensure_v53_init_upgraded(
         except Exception as exc:
             print(f"[v53-prep] Note: v5.3.9 cached-init repair skipped ({exc})", flush=True)
 
-    # 7) Fast (<5 s) in-place v5.4.1 cached-init repair (#312: coastal 277.5 K SST moat + moderated soil_avail + S7b w_blend=0.50)
-    if not has_v541_init:
+    # 7) Fast (<20 s) in-place v5.4.2 cached-init repair (#338/#339: supersedes v5.4.1 repair cleanly!)
+    if not has_v542_init:
         try:
-            t_v41 = time.time()
-            rep_v41 = repair_v541_cached_init(
+            t_v42 = time.time()
+            rep_v42 = repair_v542_cached_init(
                 init_nc,
                 domain=domain,
                 cycle_utc=cycle_utc,
                 static_geo_dir=repo_root / "prep" / ".static_geo",
             )
-            if not rep_v41["already_repaired"]:
+            if not rep_v42["already_repaired"]:
                 print(
-                    f"[v541-prep] v5.4.1 cached-init repair on {init_nc.name} in {time.time() - t_v41:.2f}s: "
-                    f"coastal_sst={rep_v41['coastal_sst_repaired_cells']:,}, "
-                    f"soil_avail_refreshed={rep_v41['soil_avail_refreshed']}, "
-                    f"qsoil_s7b={rep_v41['qsoil_calibrated_cells']:,} cells (v541_init_repaired=1)",
+                    f"[v542-prep] v5.4.2 cached-init repair on {init_nc.name} in {time.time() - t_v42:.2f}s: "
+                    f"restored_water={rep_v42['restored_water_cells']:,}, "
+                    f"restored_land={rep_v42['restored_land_cells']:,}, "
+                    f"static_geo={rep_v42['static_geo_refreshed']}, "
+                    f"qsoil_s7b={rep_v42['qsoil_calibrated_cells']:,}, "
+                    f"single_lvl_soil={rep_v42['single_lvl_soil']}, "
+                    f"qv_r={rep_v42['qv_converted']} (v542_init_repaired=1)",
                     flush=True,
                 )
         except Exception as exc:
-            print(f"[v541-prep] Note: v5.4.1 cached-init repair skipped ({exc})", flush=True)
+            print(f"[v542-prep] Note: v5.4.2 cached-init repair skipped ({exc})", flush=True)
 
 
 def run_base_prep(
@@ -2289,6 +2966,15 @@ def run_base_prep(
         print(f"[v53-prep] Running base prep ({drv}): {' '.join(cmd)}", flush=True)
         rc = subprocess.run(cmd, cwd=str(repo_root)).returncode
         if rc == 0 and init_nc.exists() and lbc_nc.exists():
+            try:
+                _finalize_fresh_v542_init(
+                    init_nc,
+                    domain=domain,
+                    cycle_utc=cycle_utc,
+                    static_geo_dir=repo_root / "prep" / ".static_geo",
+                )
+            except Exception as exc:
+                print(f"[v542-prep] Note: fresh init v5.4.2 finalize skipped ({exc})", flush=True)
             return drv
         print(f"[v53-prep] Base prep with driver={drv} returned rc={rc}; trying fallback if available...", flush=True)
 

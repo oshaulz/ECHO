@@ -352,6 +352,40 @@ class TestPipelineContracts(unittest.TestCase):
         for forbidden in ("v538_lbc_cache", "boost_obs_cache_v538", "v539_case_cache"):
             self.assertNotIn(forbidden, raw, f"Forbidden legacy cache {forbidden!r} in {nb_path}")
 
+    def test_colab_v542_notebook_zero_h100_valid_json_and_smart_cache_reuse(self) -> None:
+        import ast
+        nb_path = SCRIPTS_DIR / "echo_v542_colab.ipynb"
+        self.assertTrue(nb_path.exists(), f"Missing {nb_path}")
+        raw = nb_path.read_text(encoding="utf-8")
+        nb = json.loads(raw)
+        self.assertIn("cells", nb)
+        self.assertGreaterEqual(len(nb["cells"]), 8)
+        h100_hits = re.findall(r"H100", raw, flags=re.IGNORECASE)
+        self.assertEqual(len(h100_hits), 0, f"Found forbidden 'H100' mentions in {nb_path}: {len(h100_hits)}")
+        joined_src = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
+        for tok in (
+            "runs_v542",
+            "echo_v542_runs",
+            "echo_v542_forecast.nc",
+            "v542_vs_hrrr_scorecard.json",
+            "v5.4.2",
+            "ECHO_V542_CFG",
+            '"--var-topo-scale", "350"',
+            "v540_lbc_cache",
+            "v540_init_cache",
+            "boost_obs_cache_v540",
+            "v540_grid_z10",
+            "v542_init_repaired",
+            "BOOST_HOURS",
+        ):
+            self.assertIn(tok, joined_src, f"Missing expected v5.4.2 contract token {tok!r} in {nb_path}")
+        for forbidden in ("v538_lbc_cache", "boost_obs_cache_v538", "v539_case_cache"):
+            self.assertNotIn(forbidden, raw, f"Forbidden legacy cache {forbidden!r} in {nb_path}")
+        # Clean AST parse on every Python code cell
+        for idx, cell in enumerate(nb["cells"]):
+            if cell.get("cell_type") == "code":
+                ast.parse("".join(cell.get("source", [])), filename=f"echo_v542_colab.ipynb#cell{idx}")
+
 
 if __name__ == "__main__":
     unittest.main()

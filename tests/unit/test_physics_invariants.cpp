@@ -5831,16 +5831,16 @@ void test_v536_eml_lid_seal_and_low_sun_3d_cloud_sw() {
         echo::Grid g60(gcfg);
         const double tsoil_r[4] = {282.0, 282.0, 282.0, 282.0};
 
-        // (a) Shallow turbulent humid post-dawn CBL (z <= 240 m, RH = 95%, qc = 0, TKE = 0.35) capped
-        //     by a warm/dry morning remnant inversion above 240 m: col.pblh() = 240 m trims inflated
-        //     l_inf=80m -> 25m across the entrainment interface vs pblh = 1000 m, lifting 15Z SW_dn,
-        //     while calm stable nocturnal inversion (TKE = 0.02) stays exact 0-ULP identical!
+        // (a) Shallow turbulent humid post-dawn CBL (z <= 340 m, RH = 96%, qc = 0, TKE = 0.45) capped
+        //     by a warm/dry morning remnant inversion above 340 m: col.pblh() = 340 m trims inflated
+        //     l_inf=80m -> 34m across the elevated (z > 180 m) entrainment interface vs pblh = 1000 m,
+        //     lifting 15Z SW_dn, while calm stable nocturnal inversion (TKE = 0.02) stays 0-ULP identical!
         CoupledDiurnalCol c_dawn_240, c_dawn_1000;
         init_winter_sounding(c_dawn_240, g60, 282.0, 0.35, 5.0, 37.0, -93.0,
                              0.0, 0.12, 0.17, 0.96, 0.35, 0.25, tsoil_r);
         for (int k = 0; k < c_dawn_240.nz; ++k) {
             const double z = static_cast<double>(c_dawn_240.zs[k]);
-            if (z <= 240.0) {
+            if (z <= 340.0) {
                 c_dawn_240.thb[k] = c_dawn_240.thb[0];
                 const double tk = c_dawn_240.T_at(k);
                 const double pk = echo::phys::p0 * std::pow(static_cast<double>(c_dawn_240.pib[k]),
@@ -5849,12 +5849,12 @@ void test_v536_eml_lid_seal_and_low_sun_3d_cloud_sw() {
                     static_cast<echo::Real>(tk), static_cast<echo::Real>(pk)));
                 c_dawn_240.qv_v[k]  = static_cast<echo::Real>(0.96 * qs);
                 c_dawn_240.tke_v[k] = echo::Real(0.45);
-            } else if (z <= 420.0) {
+            } else if (z <= 520.0) {
                 c_dawn_240.thb[k] = c_dawn_240.thb[0] + echo::Real(0.6);
             }
         }
         c_dawn_1000 = c_dawn_240;
-        c_dawn_240.pblh_v  = echo::Real(240.0);
+        c_dawn_240.pblh_v  = echo::Real(340.0);
         c_dawn_1000.pblh_v = echo::Real(1000.0);
         echo::radiation::compute_radiation_column(c_dawn_240,  c_dawn_240.nz,  339, 15.0 * 3600.0, true, true);
         echo::radiation::compute_radiation_column(c_dawn_1000, c_dawn_1000.nz, 339, 15.0 * 3600.0, true, true);
@@ -6015,11 +6015,139 @@ void test_v537_seb_0ulp_guards_and_urban_refresh_parity() {
               << ", beta_can(0.25->0.37)=(" << bc_250 << "->" << bc_370
               << ") | Bowen(crop/urb)=(" << std::setprecision(2) << b_crop << "/" << b_urb
               << "), urb_refresh_err=" << std::scientific << std::setprecision(2) << urb_par_err << std::fixed << "\n";
-    // v5.4.0: Retired S7a double-count keeps smooth C^0 sa=0.25 transition & moderate release;
+    // v5.4.2: Retired S7a double-count keeps smooth C^0 sa=0.25 transition & single-counted release;
     // moisture-aware urban floor keeps Bowen > 1.15 over urban airports with 1:1 refresh parity.
     check(c0_sa25_jump < 3.0e-3 && bc_370 > bc_250 + echo::Real(0.03) &&
               b_crop < 1.30 && b_urb > 1.15 && urb_par_err < 1.0e-2,
-          "v5.4.0 PHYS-S7a/S7c (28.1): C^0 West-TX sa=0.25 gate, single-counted Bowen release, & 1:1 urban refresh parity");
+          "v5.4.2 PHYS-S7a/S7c (28.1): C^0 West-TX sa=0.25 gate, single-counted Bowen release, & 1:1 urban refresh parity");
+}
+
+// ============================================================================
+// 29. v5.4.2 CB2002 qc==0 Dawn-Fog Suppression & Resolved/Elevated Stratus Invariance
+// ============================================================================
+void test_v542_cb2002_dawn_fog_and_stratus_invariance() {
+    std::cout << "\n[Test 29] v5.4.2 CB2002 qc==0 Dawn-Fog Suppression & Resolved/Elevated Stratus Invariance\n";
+
+    echo::GridConfig gcfg = echo::GridConfig::hrrr_hrdps_2km(1);
+    gcfg.nx = 2; gcfg.ny = 2;
+    echo::Grid g60(gcfg);
+    const double tsoil_d[4] = {285.5, 285.5, 285.5, 285.5};
+
+    auto make_base_col = [&]() {
+        CoupledDiurnalCol c;
+        init_winter_sounding(c, g60, 286.0, 0.55, 5.0, 35.0, -84.0,
+                             0.0, 0.15, 0.18, 0.96, 0.35, 0.25, tsoil_d);
+        c.tskin_v = echo::Real(285.5);
+        c.pblh_v  = echo::Real(220.0);
+        return c;
+    };
+
+    // 29.1 Humid dawn clear-sky (qc==0, RH=96% at k=0..2, z=10..70 m, TKE=0.20):
+    //      smooth C^1 height taper (0 for z_c <= 80 m -> 1 at z_c >= 180 m) eliminates phantom
+    //      -25 K/d dawn-fog LW cooling & SW blocking at k=0..2.
+    CoupledDiurnalCol c_clear = make_base_col();
+    CoupledDiurnalCol c_dawn  = make_base_col();
+    for (int k = 0; k <= 2; ++k) {
+        const double tk = c_dawn.T_at(k);
+        const double pk = echo::phys::p0 * std::pow(static_cast<double>(c_dawn.pib[k]),
+                                                    echo::phys::cp / echo::phys::Rd);
+        const double qs = static_cast<double>(echo::radiation::qsat_liquid(
+            static_cast<echo::Real>(tk), static_cast<echo::Real>(pk)));
+        c_dawn.qv_v[k]  = static_cast<echo::Real>(0.96 * qs);
+        c_dawn.tke_v[k] = echo::Real(0.20);
+    }
+    echo::radiation::compute_radiation_column(c_clear, c_clear.nz, 339, 15.0 * 3600.0, true, true);
+    echo::radiation::compute_radiation_column(c_dawn,  c_dawn.nz,  339, 15.0 * 3600.0, true, true);
+    const double dawn_r0 = static_cast<double>(c_dawn.rad_v[0] * c_dawn.pib[0]) * 86400.0;
+    const double dawn_r1 = static_cast<double>(c_dawn.rad_v[1] * c_dawn.pib[1]) * 86400.0;
+    const double dawn_r2 = static_cast<double>(c_dawn.rad_v[2] * c_dawn.pib[2]) * 86400.0;
+    const double dawn_dsw = std::abs(static_cast<double>(c_dawn.swd_v - c_clear.swd_v));
+
+    // 29.2 Elevated subgrid stratus (qc==0, RH=96% at z=450..850 m, pblh=900 m):
+    //      z_c >= 180 m -> z_taper == 1.0, so elevated subgrid stratus remains fully active!
+    CoupledDiurnalCol c_elev = make_base_col();
+    c_elev.pblh_v = echo::Real(900.0);
+    for (int k = 0; k < c_elev.nz; ++k) {
+        if (c_elev.zs[k] >= 450.0f && c_elev.zs[k] <= 850.0f) {
+            const double tk = c_elev.T_at(k);
+            const double pk = echo::phys::p0 * std::pow(static_cast<double>(c_elev.pib[k]),
+                                                        echo::phys::cp / echo::phys::Rd);
+            const double qs = static_cast<double>(echo::radiation::qsat_liquid(
+                static_cast<echo::Real>(tk), static_cast<echo::Real>(pk)));
+            c_elev.qv_v[k]  = static_cast<echo::Real>(0.96 * qs);
+            c_elev.tke_v[k] = echo::Real(0.35);
+        }
+    }
+    CoupledDiurnalCol c_elev_smem = c_elev;
+    const int rad_floats = echo::radiation::rad_smem_floats_per_thread(c_elev.nz);
+    std::vector<echo::Real> r_smem(static_cast<size_t>(rad_floats) * 8u, echo::Real(0.0));
+    echo::radiation::compute_radiation_column(c_elev, c_elev.nz, 339, 15.0 * 3600.0, true, true);
+    echo::radiation::compute_radiation_column_smem(c_elev_smem, r_smem.data(), 3, 8,
+                                                   c_elev_smem.nz, 339, 15.0 * 3600.0, true, true);
+    double elev_min_cool = 0.0;
+    bool elev_smem_0ulp = (c_elev.swd_v == c_elev_smem.swd_v) && (c_elev.lwd_v == c_elev_smem.lwd_v);
+    for (int k = 0; k < c_elev.nz; ++k) {
+        if (c_elev.zs[k] < 1200.0f) {
+            elev_min_cool = std::min(elev_min_cool, static_cast<double>(c_elev.rad_v[k] * c_elev.pib[k]) * 86400.0);
+        }
+        if (c_elev.rad_v[k] != c_elev_smem.rad_v[k]) elev_smem_0ulp = false;
+    }
+
+    // 29.3 Resolved clouds (q_cond > 1e-6): both thin partially-resolved (qc = 1e-5) AND
+    //      overcast stratus (qc = 2.5e-4) at z=450..850 m retain full optical shading & SMEM 0-ULP!
+    CoupledDiurnalCol c_res_thin = make_base_col();
+    CoupledDiurnalCol c_res_ovc  = make_base_col();
+    c_res_thin.pblh_v = echo::Real(900.0);
+    c_res_ovc.pblh_v  = echo::Real(900.0);
+    for (int k = 0; k < c_res_ovc.nz; ++k) {
+        if (c_res_ovc.zs[k] >= 450.0f && c_res_ovc.zs[k] <= 850.0f) {
+            const double tk = c_res_ovc.T_at(k);
+            const double pk = echo::phys::p0 * std::pow(static_cast<double>(c_res_ovc.pib[k]),
+                                                        echo::phys::cp / echo::phys::Rd);
+            const double qs = static_cast<double>(echo::radiation::qsat_liquid(
+                static_cast<echo::Real>(tk), static_cast<echo::Real>(pk)));
+            c_res_thin.qv_v[k]  = static_cast<echo::Real>(qs);
+            c_res_thin.qc_v[k]  = echo::Real(1.0e-5);
+            c_res_thin.nc_v[k]  = echo::Real(1.0e8);
+            c_res_thin.tke_v[k] = echo::Real(0.35);
+            c_res_ovc.qv_v[k]   = static_cast<echo::Real>(qs);
+            c_res_ovc.qc_v[k]   = echo::Real(2.5e-4);
+            c_res_ovc.nc_v[k]   = echo::Real(1.0e8);
+            c_res_ovc.tke_v[k]  = echo::Real(0.35);
+        }
+    }
+    CoupledDiurnalCol c_res_thin_smem = c_res_thin;
+    CoupledDiurnalCol c_res_ovc_smem  = c_res_ovc;
+    echo::radiation::compute_radiation_column(c_res_thin, c_res_thin.nz, 339, 15.0 * 3600.0, true, true);
+    echo::radiation::compute_radiation_column_smem(c_res_thin_smem, r_smem.data(), 5, 8,
+                                                   c_res_thin_smem.nz, 339, 15.0 * 3600.0, true, true);
+    echo::radiation::compute_radiation_column(c_res_ovc,  c_res_ovc.nz,  339, 15.0 * 3600.0, true, true);
+    echo::radiation::compute_radiation_column_smem(c_res_ovc_smem, r_smem.data(), 6, 8,
+                                                   c_res_ovc_smem.nz, 339, 15.0 * 3600.0, true, true);
+    bool res_smem_0ulp = (c_res_thin.swd_v == c_res_thin_smem.swd_v) && (c_res_thin.lwd_v == c_res_thin_smem.lwd_v) &&
+                         (c_res_ovc.swd_v  == c_res_ovc_smem.swd_v)  && (c_res_ovc.lwd_v  == c_res_ovc_smem.lwd_v);
+    for (int k = 0; k < c_res_ovc.nz; ++k) {
+        if (c_res_thin.rad_v[k] != c_res_thin_smem.rad_v[k] || c_res_ovc.rad_v[k] != c_res_ovc_smem.rad_v[k]) {
+            res_smem_0ulp = false;
+        }
+    }
+
+    std::cout << std::fixed << std::setprecision(2)
+              << "  [29.1] Dawn(qc=0,k=0..2 RH=96%): SWdn=" << c_dawn.swd_v
+              << " (|dSW vs clr|=" << dawn_dsw << "), dT/dt(k0/k1/k2)=("
+              << dawn_r0 << "/" << dawn_r1 << "/" << dawn_r2 << " K/d)\n"
+              << "  [29.2] ElevStratus(qc=0,450-850m): SWdn=" << c_elev.swd_v
+              << " (clr=" << c_clear.swd_v << "), min_cool=" << elev_min_cool
+              << " K/d, smem_0ulp=" << elev_smem_0ulp << "\n"
+              << "  [29.3] ResolvedStratus: thin(1e-5) SW=" << c_res_thin.swd_v
+              << ", ovc(2.5e-4) SW=" << c_res_ovc.swd_v << ", DLW=" << c_res_ovc.lwd_v
+              << ", smem_0ulp=" << res_smem_0ulp << "\n";
+    check(dawn_r2 > -5.0 && dawn_r1 > -5.0 && dawn_r0 > -6.0 && dawn_dsw < 2.0 &&
+              c_elev.swd_v < c_clear.swd_v - echo::Real(12.0) && elev_min_cool < -8.0 && elev_smem_0ulp &&
+              c_res_thin.swd_v < c_clear.swd_v - echo::Real(50.0) &&
+              c_res_ovc.swd_v < echo::Real(140.0) && c_res_ovc.lwd_v > c_clear.lwd_v + echo::Real(60.0) &&
+              res_smem_0ulp,
+          "v5.4.2 (29.1-29.3): CB2002 C^1 z<=180m taper kills qc==0 dawn fog while preserving elevated & resolved stratus (SMEM 0-ULP)");
 }
 
 }  // namespace
@@ -6058,6 +6186,7 @@ int main(int argc, char* argv[]) {
         test_v535_cbl_entrainment_and_coupled_budget();
         test_v536_eml_lid_seal_and_low_sun_3d_cloud_sw();
         test_v537_seb_0ulp_guards_and_urban_refresh_parity();
+        test_v542_cb2002_dawn_fog_and_stratus_invariance();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";

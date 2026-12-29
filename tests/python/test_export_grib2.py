@@ -325,11 +325,14 @@ class TestExportGrib2Suite(unittest.TestCase):
             )
 
             # 3. Round-trip decode EVERY message and verify values + WMO metadata + LCC grid
+            # v5.4.2 (#339): ECHO q2m_mean is internal mixing ratio r -> exported SPFH is q = r / (1 + r),
+            # and derived DPT/RH use is_mixing_ratio=True (ZERO double-conversion!).
+            expected_spfh = grib.mixing_ratio_to_spfh_kgkg(fields["q2m_mean"])
             expected_dpt = grib.compute_td2m_bolton_k(
-                fields["q2m_mean"], fields["p_sfc_mean"], t2m_k=fields["t2m_mean"],
+                fields["q2m_mean"], fields["p_sfc_mean"], t2m_k=fields["t2m_mean"], is_mixing_ratio=True,
             )
             expected_rh = grib.compute_rh2m_bolton_pct(
-                fields["t2m_mean"], fields["q2m_mean"], fields["p_sfc_mean"],
+                fields["t2m_mean"], fields["q2m_mean"], fields["p_sfc_mean"], is_mixing_ratio=True,
             )
 
             for spec in grib.HRRR_UPP_SPECS:
@@ -357,7 +360,9 @@ class TestExportGrib2Suite(unittest.TestCase):
                 self.assertAlmostEqual(gm["dx_m"], 2000.0, places=2)
                 self.assertAlmostEqual(gm["dy_m"], 2000.0, places=2)
 
-                if key == "DPT:2 m above ground":
+                if key == "SPFH:2 m above ground":
+                    ref = expected_spfh
+                elif key == "DPT:2 m above ground":
                     ref = expected_dpt
                 elif key == "RH:2 m above ground":
                     ref = expected_rh
@@ -452,7 +457,8 @@ class TestExportGrib2Suite(unittest.TestCase):
             valid = np.isfinite(t2m_masked)
             np.testing.assert_allclose(dec_t["values"][valid], t2m_masked[valid], atol=1.0e-3)
             # Sub-arctic SPFH span is 0.0018 kg/kg -> 16-bit quantization error must be < 1e-7 kg/kg!
-            np.testing.assert_allclose(dec_q["values"], q_winter, atol=1.0e-7)
+            # v5.4.2 (#339): q_winter is ECHO mixing ratio r -> exported WMO SPFH is r / (1 + r).
+            np.testing.assert_allclose(dec_q["values"], q_winter / (1.0 + q_winter), atol=1.0e-7)
 
     def test_live_h5py_locking_false_streaming_leads_and_drive_sync(self) -> None:
         """Verify `h5py.File(..., locking=False)` 1-slice streaming, `--leads`, and `--drive-dir`."""
@@ -835,11 +841,45 @@ class TestExportGrib2Suite(unittest.TestCase):
             self.assertEqual(dec_asnow["fcst_str"], "0-6 hour acc fcst")
             np.testing.assert_allclose(dec_asnow["values"], fields["snow_accum_cm_mean"] * 0.01, atol=1.0e-4)
 
-            # Bolton DPT must use p_sfc_mean = 78000 Pa (not 101325 Pa!)
-            dpt_expected = grib.compute_td2m_bolton_k(fields["q2m_mean"], fields["p_sfc_mean"], t2m_k=fields["t2m_mean"])
-            dpt_wrong_slp = grib.compute_td2m_bolton_k(fields["q2m_mean"], np.full((12, 14), 101325.0), t2m_k=fields["t2m_mean"])
+            # Bolton DPT must use p_sfc_mean = 78000 Pa (not 101325 Pa!) and is_mixing_ratio=True (#339)
+            dpt_expected = grib.compute_td2m_bolton_k(
+                fields["q2m_mean"], fields["p_sfc_mean"], t2m_k=fields["t2m_mean"], is_mixing_ratio=True
+            )
+            dpt_wrong_slp = grib.compute_td2m_bolton_k(
+                fields["q2m_mean"], np.full((12, 14), 101325.0), t2m_k=fields["t2m_mean"], is_mixing_ratio=True
+            )
             np.testing.assert_allclose(dec_dpt["values"], dpt_expected, atol=2.0e-3)
             self.assertGreater(float(np.max(np.abs(dec_dpt["values"] - dpt_wrong_slp))), 1.5)
+
+    def test_v542_mixing_ratio_spfh_export_and_no_double_conversion(self) -> None:
+        """Verify ECHO internal mixing ratio r exports as WMO SPFH = r/(1+r) and Td/RH do NOT double-convert (#339)."""
+        cyc = datetime(2026, 12, 5, 3, 0, tzinfo=timezone.utc)
+        ny, nx = 6, 8
+        r_echo = np.linspace(0.005, 0.018, ny * nx, dtype=np.float64).reshape(ny, nx)
+        t2m_k = np.full((ny, nx), 300.0, dtype=np.float64)
+        psfc_pa = np.full((ny, nx), 101000.0, dtype=np.float64)
+
+        with tempfile.TemporaryDirectory() as td:
+            gp = Path(td) / "v542_moisture.grib2"
+            grib.export_fields_to_grib2(
+                {"t2m_mean": t2m_k, "q2m_mean": r_echo, "p_sfc_mean": psfc_pa},
+                gp, cyc, lead_hr=3, derive_diagnostics=True,
+            )
+            dec_q = grib.read_grib2_field_by_idx(gp, ":SPFH:2 m above ground:")
+            dec_td = grib.read_grib2_field_by_idx(gp, ":DPT:2 m above ground:")
+            dec_rh = grib.read_grib2_field_by_idx(gp, ":RH:2 m above ground:")
+            assert isinstance(dec_q, dict) and isinstance(dec_td, dict) and isinstance(dec_rh, dict)
+
+            q_expected = r_echo / (1.0 + r_echo)
+            np.testing.assert_allclose(dec_q["values"], q_expected, atol=1.0e-6)
+            # Td/RH derived from ECHO r MUST equal Td/RH computed from exported WMO specific humidity q = r/(1+r)
+            td_from_spfh = grib.compute_td2m_bolton_k(q_expected, psfc_pa, t2m_k=t2m_k, is_mixing_ratio=False)
+            rh_from_spfh = grib.compute_rh2m_bolton_pct(t2m_k, q_expected, psfc_pa, is_mixing_ratio=False)
+            td_double_bug = grib.compute_td2m_bolton_k(r_echo, psfc_pa, t2m_k=t2m_k, is_mixing_ratio=False)
+            np.testing.assert_allclose(dec_td["values"], td_from_spfh, atol=2.0e-3)
+            np.testing.assert_allclose(dec_rh["values"], rh_from_spfh, atol=2.0e-2)
+            # At r=18 g/kg, avoiding double-conversion removes ~0.27 K spurious warm Td bias!
+            self.assertGreater(float(np.max(td_double_bug - dec_td["values"])), 0.20)
 
 
 if __name__ == "__main__":

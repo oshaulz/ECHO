@@ -1054,13 +1054,12 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
             //   - In active/well-mixed cold BL layers (f_stab high, T < 269.15 K): WBF mixed-phase glaciation
             //   - In strong calm surface inversions (f_stab << 1): stays liquid-saturated (suppresses fake ice-fog!)
             //   - In cold upper troposphere (T < 248.15 K): homogeneous/deposition ice nucleation
-            // v5.4.0 RAD-1: Floor h_pbl_eff >= 600 m for cloud-topped BLs (q_cond > 1e-6) and
-            // >= 450 m for near-saturated subgrid stratus (RH > 90%) to stop subgrid optical-depth
-            // collapse in shallow stratus, while keeping calm nocturnal inversions (e_k <= 0.05) at 1000 m (0-ULP!).
+            // v5.4.2: Floor h_pbl_eff >= 600 m strictly for resolved cloud-topped BLs (q_cond > 1e-6);
+            // revert v5.4.0 RAD-1's 450 m floor for subgrid-only layers (q_cond <= 1e-6) back to 100 m
+            // while keeping calm nocturnal inversions (e_k <= 0.05) at 1000 m (0-ULP!).
+            const bool has_res_cond = (q_cond > Real(1.0e-6));
             const Real qs_l = qsat_liquid(T_k, p_k);
-            const Real h_pbl_floor = (q_cond > Real(1.0e-6))
-                                         ? Real(600.0)
-                                         : ((qt_c > Real(0.90) * qs_l) ? Real(450.0) : Real(100.0));
+            const Real h_pbl_floor = has_res_cond ? Real(600.0) : Real(100.0);
             const Real h_pbl_eff = (z_c <= Real(1.35) * h_pbl_col && e_k > Real(0.05))
                                        ? Kokkos::max(h_pbl_floor, Kokkos::min(Real(1000.0), h_pbl_col))
                                        : Real(1000.0);
@@ -1098,18 +1097,31 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
 
             const Real q1 = a_l_eff * (qt_c - qs) / Kokkos::max(Real(1.0e-7), sigma_s);
             Real cf_sub = Real(0.0), ql_norm = Real(0.0);
-            echo::turbulence::cb2002_cloud_pdf(q1, cf_sub, ql_norm);
-            if (cf_sub > Real(0.0)) {
-                if (cf_sub > cf) cf = cf_sub;
-                const Real lwp_sub = sub_wt * ql_norm * sigma_s * air_m;
+            echo::turbulence::cb2002_cloud_pdf(q1, cf_sub, ql_norm, has_res_cond);
+            // v5.4.2: Smooth C^1 height taper (0 for z_c <= 80 m -> 1 at z_c >= 180 m) strictly
+            // for q_cond <= 1e-7 to suppress qc==0 phantom dawn fog while leaving elevated subgrid
+            // stratus (z_c >= 180 m) and resolved clouds (q_cond > 1e-6) 0-ULP untouched.
+            Real z_taper = Real(1.0);
+            if (q_cond <= Real(1.0e-7)) {
+                const Real tz = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (z_c - Real(80.0)) / Real(100.0)));
+                z_taper = tz * tz * (Real(3.0) - Real(2.0) * tz);
+            }
+            if (cf_sub > Real(0.0) && z_taper > Real(0.0)) {
+                const Real cf_eff = cf_sub * z_taper;
+                if (cf_eff > cf) cf = cf_eff;
+                const Real lwp_sub = z_taper * sub_wt * ql_norm * sigma_s * air_m;
                 const Real tau_sub = Kokkos::min(Real(8.0), ext_sub * lwp_sub);
-                // v5.4.0 RAD-1: Soften Barker/Cahalan 3D SW inhomogeneity for overcast/stratus decks
-                // (cf_sub > 0.5 -> base 0.85 instead of 0.65; t_lw untouched -> 0-ULP nocturnal LW & OLR!).
-                const Real chi_brk    = Real(0.65) + Real(0.35) * cf_sub * cf_sub;
-                const Real chi_ovc    = Real(0.85) + Real(0.15) * cf_sub * cf_sub;
-                const Real t_ovc      = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (cf_sub - Real(0.35)) / Real(0.20)));
-                const Real s_ovc      = t_ovc * t_ovc * (Real(3.0) - Real(2.0) * t_ovc);
-                const Real chi_sub_sw = (Real(1.0) - s_ovc) * chi_brk + s_ovc * chi_ovc;
+                // v5.4.2: Revert v5.4.0 RAD-1's chi_ovc boost strictly for subgrid-only layers
+                // (q_cond <= 1e-6), preserving 0-ULP overcast stratus softening on resolved clouds
+                // (q_cond > 1e-6) and 0-ULP nocturnal LW & OLR.
+                const Real chi_brk = Real(0.65) + Real(0.35) * cf_eff * cf_eff;
+                Real chi_sub_sw = chi_brk;
+                if (has_res_cond) {
+                    const Real chi_ovc = Real(0.85) + Real(0.15) * cf_eff * cf_eff;
+                    const Real t_ovc   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (cf_eff - Real(0.35)) / Real(0.20)));
+                    const Real s_ovc   = t_ovc * t_ovc * (Real(3.0) - Real(2.0) * t_ovc);
+                    chi_sub_sw         = (Real(1.0) - s_ovc) * chi_brk + s_ovc * chi_ovc;
+                }
                 t_sw += chi_sub_sw * tau_sub;
                 t_lw += Real(0.75) * tau_sub;
             }

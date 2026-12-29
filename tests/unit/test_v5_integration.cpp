@@ -1503,6 +1503,7 @@ void test_part8_v53_wave5_seams() {
         vcfg.varqc_huber       = true;
         vcfg.project_helmholtz = false;
         vcfg.enable_amv_meso_qc = false;
+        vcfg.enable_mw_tb       = true;
         echo::io::Balanced3DVarStats vstats{};
         const int n_ass = echo::io::apply_balanced_3dvar_deterministic(
             grid, ref, obs_loaded, bg_state, nullptr, vcfg, &vstats);

@@ -58,35 +58,56 @@ _NE_MIRRORS = (
 # EarthEnv Global 1 km Consensus Land Cover (Tuanmu & Jetz 2014, 30-arcsec, 11 land classes)
 # Class ID -> (z0_sum, z0_win, soil_sum, soil_win, emiss_sum, emiss_win, alb_sum, alb_win, veg_sum, veg_win)
 _EARTHENV_SEASONAL_CLASSES: tuple[tuple[int, float, float, float, float, float, float, float, float, float, float], ...] = (
-    (1,  1.00,  0.95,  0.55, 0.50, 0.975, 0.975, 0.12, 0.13, 0.90, 0.88),  # Evergreen Needleleaf (Boreal)
-    (2,  1.10,  1.05,  0.65, 0.62, 0.980, 0.980, 0.13, 0.13, 0.92, 0.90),  # Evergreen Broadleaf
-    (3,  0.90,  0.45,  0.60, 0.40, 0.975, 0.955, 0.14, 0.20, 0.88, 0.25),  # Deciduous Broadleaf (hardwoods)
-    (4,  0.90,  0.65,  0.58, 0.45, 0.975, 0.965, 0.14, 0.17, 0.88, 0.55),  # Mixed Trees
-    (5,  0.20,  0.08,  0.30, 0.18, 0.960, 0.945, 0.18, 0.22, 0.65, 0.20),  # Shrubs
-    (6,  0.10,  0.025, 0.45, 0.22, 0.965, 0.945, 0.18, 0.23, 0.78, 0.18),  # Herbaceous / Grasslands (Prairies)
-    (7,  0.18,  0.030, 0.55, 0.25, 0.970, 0.945, 0.17, 0.22, 0.85, 0.12),  # Cultivated / Crops (Midwest/Prairies)
-    (8,  0.15,  0.050, 0.85, 0.75, 0.980, 0.970, 0.14, 0.17, 0.75, 0.20),  # Regularly Flooded / Wetlands
-    (9,  0.85,  0.85,  0.18, 0.18, 0.950, 0.950, 0.16, 0.16, 0.15, 0.10),  # Urban / Built-up (invariant)
-    (10, 0.005, 0.005, 0.50, 0.50, 0.975, 0.975, 0.72, 0.75, 0.00, 0.00),  # Permanent Snow / Ice (invariant)
-    (11, 0.015, 0.015, 0.10, 0.10, 0.935, 0.935, 0.28, 0.28, 0.03, 0.02),  # Barren / Desert / Rock (invariant)
+    (1,  1.00,  0.95,  0.55, 0.50, 0.975, 0.975, 0.12, 0.13,  0.90, 0.88),  # Evergreen Needleleaf (Boreal)
+    (2,  1.10,  1.05,  0.65, 0.62, 0.980, 0.980, 0.13, 0.13,  0.92, 0.90),  # Evergreen Broadleaf
+    (3,  0.90,  0.45,  0.60, 0.40, 0.975, 0.955, 0.14, 0.155, 0.88, 0.25),  # Deciduous Broadleaf (v5.4.2 #338: 0.20->0.155)
+    (4,  0.90,  0.65,  0.58, 0.45, 0.975, 0.965, 0.14, 0.145, 0.88, 0.55),  # Mixed Trees (v5.4.2 #338: 0.17->0.145)
+    (5,  0.20,  0.08,  0.30, 0.18, 0.960, 0.945, 0.18, 0.22,  0.65, 0.20),  # Shrubs (untouched: 0.22)
+    (6,  0.10,  0.025, 0.45, 0.22, 0.965, 0.945, 0.18, 0.200, 0.78, 0.18),  # Herbaceous / Grasslands (v5.4.2 #338: 0.23->0.200)
+    (7,  0.18,  0.030, 0.55, 0.25, 0.970, 0.945, 0.17, 0.180, 0.85, 0.12),  # Cultivated / Crops (v5.4.2 #338: 0.22->0.180)
+    (8,  0.15,  0.050, 0.85, 0.75, 0.980, 0.970, 0.14, 0.17,  0.75, 0.20),  # Regularly Flooded / Wetlands
+    (9,  0.85,  0.85,  0.18, 0.18, 0.950, 0.950, 0.16, 0.16,  0.15, 0.10),  # Urban / Built-up (invariant)
+    (10, 0.005, 0.005, 0.50, 0.50, 0.975, 0.975, 0.72, 0.75,  0.00, 0.00),  # Permanent Snow / Ice (invariant)
+    (11, 0.015, 0.015, 0.10, 0.10, 0.935, 0.935, 0.28, 0.28,  0.03, 0.02),  # Barren / Desert / Rock (untouched: 0.28)
+)
+
+# Per-class winter albedo deltas (v5.4.2 #338) applied at runtime when loading pre-baked v2 na_landcover_1km.npz
+# (only Deciduous=3, Mixed=4, Grass=6, Crop=7; Shrub=5 and Barren=11 are 0.0 untouched!)
+_V542_WINTER_ALBEDO_DELTA_LUT: np.ndarray = np.array(
+    [0.0, 0.0, 0.0, -0.045, -0.025, 0.0, -0.030, -0.040, 0.0, 0.0, 0.0, 0.0],
+    dtype=np.float32,
 )
 
 
-def seasonal_greenness(lat: np.ndarray, cycle_utc: datetime | None = None) -> np.ndarray:
+def seasonal_greenness(
+    lat: np.ndarray,
+    cycle_utc: datetime | None = None,
+    *,
+    soil_sum: np.ndarray | None = None,
+) -> np.ndarray:
     """Smooth latitude- and hemisphere-aware seasonal phenology curve g(lat, doy) in [0, 1].
 
     Peaks mid-July (DOY 196) in Northern Hemisphere, trough mid-January (DOY 15).
-    Stays evergreen (~0.88..1.0) in frost-free tropics (|lat| <= 19 deg), transitioning smoothly
+    Stays evergreen (~0.88..1.0) in humid frost-free tropics (|lat| <= 19 deg), transitioning smoothly
     to full temperate winter dormancy (0.0..1.0) poleward of 32 deg (SEB-1b).
+    When `soil_sum` is supplied (v5.4.2 #338), the subtropical evergreen boost (|lat| < 32 deg)
+    is gated by biome humidity `f_hum = clip((soil_sum - 0.45) / 0.15, 0, 1)` so arid subtropical
+    shrublands/deserts (e.g. Chihuahuan Desert / MEX_STX, soil_sum <= 0.45) remain winter-dormant
+    while humid tropical forests stay evergreen and temperate/boreal (|lat| >= 32 deg) are 0-ULP untouched.
     """
     doy = float(cycle_utc.timetuple().tm_yday) if cycle_utc is not None else 172.0
-    lat_f = lat.astype(np.float32)
+    lat_f = np.asarray(lat, dtype=np.float32)
     phase_nh = np.float32(0.5 * (1.0 + np.cos(2.0 * np.pi * (doy - 196.0) / 365.25)))
     phase_sh = np.float32(0.5 * (1.0 + np.cos(2.0 * np.pi * (doy - 13.5) / 365.25)))
     phase = np.where(lat_f >= 0.0, phase_nh, phase_sh).astype(np.float32)
     f_mid = np.clip((np.abs(lat_f) - np.float32(19.0)) / np.float32(13.0), np.float32(0.0), np.float32(1.0))
     g_trop = np.float32(0.88) + np.float32(0.12) * phase
-    return ((np.float32(1.0) - f_mid) * g_trop + f_mid * phase).astype(np.float32)
+    g_lat = ((np.float32(1.0) - f_mid) * g_trop + f_mid * phase).astype(np.float32)
+    if soil_sum is not None:
+        so_s = np.asarray(soil_sum, dtype=np.float32)
+        f_hum = np.clip((so_s - np.float32(0.45)) / np.float32(0.15), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+        return (f_hum * g_lat + (np.float32(1.0) - f_hum) * phase).astype(np.float32)
+    return g_lat
 
 # NOAA GFS 0.25 deg public AWS S3 (zero Cloudflare): MODIS/IGBP 20-class land cover & roughness
 # IGBP class ID (1..20) -> (z0_veg [m], soil_avail, emiss, albedo_snowfree)
@@ -341,13 +362,13 @@ def rasterize_ne_land_mask(
     dx: float,
     dy: float,
     cache_dir: Path,
-    oversample: int = 4,
+    oversample: int = 1,
 ) -> np.ndarray:
     """Rasterize Natural Earth 10m land + lakes polygons directly onto ECHO's LCC grid (<0.5 s on 3200x2560).
 
-    Default `oversample=4` (v5.4.0) produces exact 4x4 dyadic coastal fractions `k / 16` in `[0.0, 1.0]`,
-    fixing coastal `metar_on_water` (6% f015 T2m gap) while keeping open-water buoys exact IEEE-754 `0.0f`
-    and inland cells exact `1.0f`. Pass `oversample=1` for strictly binary `{0.0, 1.0}`.
+    Default `oversample=1` (v5.4.2 #338) produces crisp strictly binary `{0.0, 1.0}` coastal masks,
+    recovering +559..+707 K^2 coastal MSE on piers, coastal METARs, and fractional-land airports vs
+    `oversample=4`. Pass `oversample > 1` only when explicitly requesting sub-pixel coastal fractions.
     """
     if Image is None or ImageDraw is None:
         raise RuntimeError("Pillow (PIL) required for fast high-res land_mask polygon rasterization")
@@ -854,7 +875,7 @@ def bake_earthenv_1km(
         veg_sum_u8=veg_sum_u8,
         veg_win_u8=veg_win_u8,
         dom_class_u8=dom_class,
-        source=np.array("EarthEnv_1km_Consensus_Seasonal_v2"),
+        source=np.array("EarthEnv_1km_Consensus_Seasonal_v3"),
     )
     mb = dst_p.stat().st_size / (1024.0 * 1024.0)
     print(f"[static_geo] Baked seasonal EarthEnv 1 km NA land cover ({len(lat_1d)}x{len(lon_1d)}, {loaded} classes) -> {dst_p} ({mb:.1f} MB)", flush=True)
@@ -865,8 +886,10 @@ def _decode_landcover_npz(p: Path) -> dict[str, Any]:
     """Decode seasonal v2, legacy uint8 v1, or float32 land-cover .npz cleanly (lazy u8 decode on 2 km crop!)."""
     d = np.load(str(p))
     if "z0_sum_u8" in d:
+        src_s = str(d["source"].item()) if ("source" in d and np.ndim(d["source"]) == 0) else ""
         return {
             "mode": "seasonal_u8",
+            "source": src_s,
             "lat": d["lat"], "lon": d["lon"],
             "z0_sum_u8": d["z0_sum_u8"], "z0_win_u8": d["z0_win_u8"],
             "soil_sum_u8": d["soil_sum_u8"], "soil_win_u8": d["soil_win_u8"],
@@ -915,6 +938,17 @@ def _sample_reg_2d(lat_1d: np.ndarray, lon_1d: np.ndarray, vals: np.ndarray, dst
         (1.0 - wy) * ((1.0 - wx) * vals[j0, i0] + wx * vals[j0, i0 + 1])
         + wy * ((1.0 - wx) * vals[j0 + 1, i0] + wx * vals[j0 + 1, i0 + 1])
     ).astype(np.float32)
+
+
+def _sample_reg_2d_nn(lat_1d: np.ndarray, lon_1d: np.ndarray, vals: np.ndarray, dst_lat: np.ndarray, dst_lon: np.ndarray) -> np.ndarray:
+    """Fast pure-NumPy nearest-neighbor sampling for integer class maps from regular 1D (lat_1d, lon_1d)."""
+    q_lat = np.clip(dst_lat.astype(np.float64), float(lat_1d[0]), float(lat_1d[-1]))
+    q_lon = np.clip(dst_lon.astype(np.float64), float(lon_1d[0]), float(lon_1d[-1]))
+    dlat = (float(lat_1d[-1]) - float(lat_1d[0])) / max(1, len(lat_1d) - 1)
+    dlon = (float(lon_1d[-1]) - float(lon_1d[0])) / max(1, len(lon_1d) - 1)
+    j_nn = np.clip(np.rint((q_lat - float(lat_1d[0])) / dlat).astype(np.int32), 0, len(lat_1d) - 1)
+    i_nn = np.clip(np.rint((q_lon - float(lon_1d[0])) / dlon).astype(np.int32), 0, len(lon_1d) - 1)
+    return vals[j_nn, i_nn]
 
 
 def _boundary_connected_water_mask(water: np.ndarray) -> np.ndarray:
@@ -1289,24 +1323,30 @@ def classify_na_biome_surface_params(
     lc = _load_or_build_na_landcover(cdir)
     veg_frac = None
     earthenv_urban = None
+    soil_avail_sum = None
 
     if lc is not None:
         if lc.get("mode") == "seasonal_u8":
-            # Sample compact uint8 fields directly onto 2 km grid (low RAM!) and blend with g(lat, doy)
-            g = seasonal_greenness(lat, cycle_utc)
+            # Sample compact uint8 fields directly onto 2 km grid (low RAM!) and blend with g(lat, doy, soil_sum)
             la_lc, lo_lc = lc["lat"], lc["lon"]
+            so_s = _sample_reg_2d(la_lc, lo_lc, lc["soil_sum_u8"], lat, lon) / np.float32(250.0)
+            so_w = _sample_reg_2d(la_lc, lo_lc, lc["soil_win_u8"], lat, lon) / np.float32(250.0)
+            soil_avail_sum = so_s
+
+            # v5.4.2 (#338): Gate subtropical evergreen phenology (|lat| < 32 deg) by biome humidity
+            # f_hum = clip((so_s - 0.45) / 0.15, 0, 1) so arid subtropical shrub/deserts stay winter-dormant.
+            g = seasonal_greenness(lat, cycle_utc, soil_sum=so_s)
+
             lz0_s = _sample_reg_2d(la_lc, lo_lc, lc["z0_sum_u8"], lat, lon) * np.float32(6.5 / 255.0) - np.float32(6.0)
             lz0_w = _sample_reg_2d(la_lc, lo_lc, lc["z0_win_u8"], lat, lon) * np.float32(6.5 / 255.0) - np.float32(6.0)
             z0_veg = np.exp((np.float32(1.0) - g) * lz0_w + g * lz0_s).astype(np.float32)
 
-            # v5.4.1 (#312): Restore moderated seasonal g(lat, doy) blend on `soil_avail`
-            # using `so_w_mod = 0.5*so_w + 0.5*so_s` (NOT full summer `so_s` in dormant winter!)
-            # so dormant winter grass/shrubs in NW_ROCK/SW_DES stop over-evaporating while
-            # arid deserts stay dry and summer stays unchanged.
-            so_s = _sample_reg_2d(la_lc, lo_lc, lc["soil_sum_u8"], lat, lon) / np.float32(250.0)
-            so_w = _sample_reg_2d(la_lc, lo_lc, lc["soil_win_u8"], lat, lon) / np.float32(250.0)
-            so_w_mod = np.float32(0.5) * so_w + np.float32(0.5) * so_s
-            soil_a = ((np.float32(1.0) - g) * so_w_mod + g * so_s).astype(np.float32)
+            # v5.4.2 (#338): Revert so_w_mod -> so_w on Shrub/Grass/Barren (so_s <= 0.45 -> f_hum = 0),
+            # while keeping moderated winter conductance on humid forests/wetlands (f_hum -> 1) and
+            # preserving DOY=172 Summer Solstice (g -> 1 -> so_s).
+            f_hum = np.clip((so_s - np.float32(0.45)) / np.float32(0.15), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+            so_w_eff = (so_w + np.float32(0.5) * f_hum * (so_s - so_w)).astype(np.float32)
+            soil_a = ((np.float32(1.0) - g) * so_w_eff + g * so_s).astype(np.float32)
 
             em_s = np.float32(0.90) + _sample_reg_2d(la_lc, lo_lc, lc["emiss_sum_u8"], lat, lon) / np.float32(2500.0)
             em_w = np.float32(0.90) + _sample_reg_2d(la_lc, lo_lc, lc["emiss_win_u8"], lat, lon) / np.float32(2500.0)
@@ -1314,6 +1354,19 @@ def classify_na_biome_surface_params(
 
             al_s = _sample_reg_2d(la_lc, lo_lc, lc["alb_sum_u8"], lat, lon) / np.float32(250.0)
             al_w = _sample_reg_2d(la_lc, lo_lc, lc["alb_win_u8"], lat, lon) / np.float32(250.0)
+            # v5.4.2 (#338): Apply biome-targeted winter albedo adjustment on pre-baked v2 .npz files
+            # (ONLY Deciduous=3, Mixed=4, Grass=6, Crop=7; Shrub=5 & Barren=11 untouched, DOY=172 preserved).
+            if (
+                not str(lc.get("source", "")).endswith("_v3")
+                and "dom_class_u8" in lc
+                and lc["dom_class_u8"] is not None
+            ):
+                dom_nn = np.clip(
+                    _sample_reg_2d_nn(la_lc, lo_lc, np.asarray(lc["dom_class_u8"]), lat, lon).astype(np.int32),
+                    0,
+                    len(_V542_WINTER_ALBEDO_DELTA_LUT) - 1,
+                )
+                al_w = np.maximum(al_s, al_w + _V542_WINTER_ALBEDO_DELTA_LUT[dom_nn]).astype(np.float32)
             albedo = ((np.float32(1.0) - g) * al_w + g * al_s).astype(np.float32)
 
             vg_s = _sample_reg_2d(la_lc, lo_lc, lc["veg_sum_u8"], lat, lon) / np.float32(250.0)
@@ -1444,6 +1497,8 @@ def classify_na_biome_surface_params(
     }
     if veg_frac is not None:
         out["veg_frac"] = np.where(water, 0.0, veg_frac).astype(np.float32)
+    if soil_avail_sum is not None:
+        out["soil_avail_sum"] = np.where(water, 1.0, soil_avail_sum).astype(np.float32)
     return out
 
 

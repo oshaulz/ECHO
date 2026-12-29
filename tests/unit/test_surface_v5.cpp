@@ -1924,15 +1924,17 @@ void test_v532_et_snow_c0_z0h_parity(const echo::Grid& g60) {
                   << " W/m^2), Cen HFX=" << cen_mod.hfx_v
                   << " | herb_snow_fc=" << std::setprecision(3) << fc_herb_snow
                   << ", grass_night|Tv-Ts|=" << std::setprecision(2) << grass_tv_diff << " K\n";
+        // v5.4.2: Retired in-model PHYS-S7a/S2b wet-soil double-count: beta_bare == min(beta_day, bare_wet)
+        // (zero extra bare release), while wet soil still increases beta & LHFX monotonically via q_fac/bare_wet!
         check(night_bare_diff == 0.0 && night_can_diff == 0.0 &&
                   desert_bare_diff == 0.0 && desert_can_diff < 1.0e-6 &&
-                  cent_bare_release > 0.06 && cent_bare_release < 0.12 &&
-                  b_east_wet > 0.78f && c_east_wet > c_east_mod + 0.08f &&
-                  ec_wet.lhfx_v > ec_mod.lhfx_v + 25.0f && ec_wet.lhfx_v > 90.0f &&
+                  std::abs(cent_bare_release) < 1.0e-6 &&
+                  b_east_wet > 0.30f && c_east_wet > c_east_mod + 0.02f &&
+                  ec_wet.lhfx_v > ec_mod.lhfx_v + 5.0f && ec_wet.lhfx_v > 75.0f &&
                   ef_wet.lhfx_v > 90.0f && cen_mod.hfx_v > 30.0f && cen_mod.t2_v > 280.5f &&
                   std::abs(fc_herb_snow - 0.40 * std::exp(-2.0)) < 1.0e-4 &&
                   std::abs(fc_for_snow - 0.505) < 1.0e-4 && grass_tv_diff < 1.5,
-              "v5.3.3 (J2): Calibrated bare-soil hydraulic ET, 0-ULP night/desert guards, short-veg coupling & 0.12 m burial");
+              "v5.4.2 (J2): Single-counted bare-soil/canopy ET (no S7a double-count), 0-ULP night/desert guards, short-veg coupling & 0.12 m burial");
     }
 
     // J3. step_surface_column vs refresh_u10m_v10m_column parity across all v5.3.2 regimes
@@ -2139,13 +2141,15 @@ void test_v532_et_snow_c0_z0h_parity(const echo::Grid& g60) {
                   << ") | RoughBare parity=(" << rb_dt2 << "/" << rb_dq2 << "/" << rb_du10
                   << "), z0h floor Ch " << std::setprecision(5) << tf_zil.ch << "->" << tf_flr.ch
                   << " (Ts-T2 -" << std::setprecision(2) << flr_ts_t2_drop << " K)\n";
-        check(c_cool > c_hot + 0.03f && hot_sun_taper_err < 1.0e-6 &&
+        // v5.4.2: Retired in-model canopy cool-sun wet-film boost (c_cool == c_hot == c_hot_stom),
+        // while preserving snow-intercepted canopy sublimation (0.30), z0h floor, & step/refresh parity!
+        check(std::abs(static_cast<double>(c_cool - c_hot)) < 1.0e-6 && hot_sun_taper_err < 1.0e-6 &&
                   std::abs(static_cast<double>(c_sn_day) - 0.30) < 1.0e-5 && sn_can_ngt_diff == 0.0 &&
                   c_sn_for.lhfx_v > 5.0f &&
                   snfor_dt2 < 0.05 && snfor_dq2 < 0.05 && snfor_du10 < 0.02 &&
                   rb_dt2 < 0.05 && rb_dq2 < 0.05 && rb_du10 < 0.02 &&
                   z0h_floored > 4.0 * z0h_zil_raw && tf_flr.ch > tf_zil.ch * 1.15f && flr_ts_t2_drop > 0.25,
-              "v5.3.3 (J4): P0-S2 canopy moist-soil/snow-sublimation release, P0-S3 z0h floor, & step/refresh parity");
+              "v5.4.2 (J4): Single-counted canopy stomatal ET (no cool-sun wet-film boost), snow-sublimation release, z0h floor, & refresh parity");
     }
 }
 
@@ -2377,13 +2381,15 @@ void test_v534_bowen_partial_snow_urban() {
                   << " | sunny RH60% LE=" << c_sun.lhfx_v << " W/m^2, H=" << c_sun.hfx_v
                   << ", G/Rn=" << std::setprecision(3) << sun_g_frac
                   << ", parity=(" << std::setprecision(4) << sun_dt2 << "/" << sun_dq2 << "/" << sun_du10 << ")\n";
-        check(beta_can_moist > 0.36f && beta_can_moist > beta_can_dry + 0.30f &&
+        // v5.4.2: Single-counted canopy stomatal moisture response (beta_can_moist > beta_can_dry + 0.10
+        // without S7a sa_eff boost) + HTESSEL r_skin_day G/Rn < 0.30 + 0-ULP guards & refresh parity.
+        check(beta_can_moist > 0.18f && beta_can_moist > beta_can_dry + 0.10f &&
                   beta_can_night_moist == beta_can_night_mod &&
                   std::abs(static_cast<double>(beta_can_des - beta_des_exp)) < 1.0e-6 &&
                   sunrise_jump < 1.0e-2 && sent_hum_diff == 0.0 &&
                   c_sun.lhfx_v > 75.0f && sun_g_frac > 0.07 && sun_g_frac < 0.30 &&
                   sun_dt2 < 0.05 && sun_dq2 < 0.05 && sun_du10 < 0.02,
-              "v5.3.5 (K2): PHYS-S2/S3 sunlit canopy hydraulic release & HTESSEL r_skin_day boost sunny LE & curb G_soil with 0-ULP guards");
+              "v5.4.2 (K2): Single-counted canopy stomatal ET & HTESSEL r_skin_day boost sunny LE & curb G_soil with 0-ULP guards");
     }
 
     // K3. P0-S-URB: Daytime urban surface-crust resistance (0.0015 + 0.020 * s_day)
@@ -2551,13 +2557,14 @@ void test_v536_stage1_bowen_and_solar_snow_patch_melt() {
                   << " W/m^2, B=" << std::setprecision(2) << bowen_warm
                   << ", Ts-T2=" << ts_t2_warm << " K), parity=(" << std::setprecision(4)
                   << dt2_p << "/" << dq2_p << "/" << du10_p << ")\n";
-        // v5.4.0: PHYS-S7a/S2b redundant boost halved (paired with single-count ISBA->USDA w_blend=0.35 + w_dew).
-        check(beta_can_warm > 0.55f && beta_can_warm > beta_can_summer_hi + 0.08f &&
-                  beta_gnd_warm > beta_gnd_summer_hi + 0.05f &&
+        // v5.4.2: Retired PHYS-S7a/S2b moderate-SW boost (beta_can_warm == beta_can_summer_hi and
+        // beta_gnd_warm == beta_gnd_summer_hi) while humid East warm-sector still maintains LE > 105 W/m^2 & B < 0.65.
+        check(beta_can_warm > 0.45f && std::abs(static_cast<double>(beta_can_warm - beta_can_summer_hi)) < 1.0e-5 &&
+                  std::abs(static_cast<double>(beta_gnd_warm - beta_gnd_summer_hi)) < 1.0e-5 &&
                   des_290_diff == 0.0 &&
                   c_warm.lhfx_v > 105.0f && bowen_warm < 0.65 && ts_t2_warm < 1.35 &&
                   dt2_p < 0.02 && dq2_p < 0.02 && du10_p < 0.01,
-              "v5.3.6 (L1): PHYS-S2b releases warm-sector canopy/topsoil ET cleanly while tapering at summer midday");
+              "v5.4.2 (L1): Single-counted warm-sector canopy/topsoil ET (no S2b/S7a boost) preserves East warm LE & refresh parity");
     }
 
     // L2. PHYS-S1b: Direct solar patch absorption accelerates warm-margin partial-snow melt,
@@ -2763,18 +2770,19 @@ void test_v537_subhumid_stage1_bowen_and_urban_dry_pavement() {
             echo::Real(0.37), echo::Real(0.220), true, echo::Real(295.0), false,
             echo::Real(0.0), echo::Real(0.0), sp4.theta_wilt, sp4.theta_fc, echo::Real(288.0));
 
-        // v5.4.0: PHYS-S7a redundant boost retired/halved so forested SE/OK stop over-evaporating
-        // while preserving 0-ULP night/desert/summer-800W guards and moderate sub-humid release.
+        // v5.4.2: Fully retired in-model PHYS-S7a/S2b wet-soil double-count (soil calibration handled
+        // strictly once in prep S7b), so sub-humid beta_can/beta_gnd stay strictly below the double-counted
+        // v5.3.6 reference while preserving 0-ULP night/desert/summer-800W guards!
         std::cout << std::fixed << std::setprecision(4)
-                  << "  [M1] PHYS-S7a v5.4.0 single-count guards(ngt/des/sum800)=(" << ngt_0ulp << "/" << des_0ulp
+                  << "  [M1] PHYS-S7a v5.4.2 retired single-count guards(ngt/des/sum800)=(" << ngt_0ulp << "/" << des_0ulp
                   << "/" << sum_0ulp
                   << ") | SubHumid SiltLoam beta_can(q0=0.175)=" << b_can_537
                   << " (v5.3.6 ref " << b_can_536 << "), beta_gnd(q0=0.220)=" << b_gnd_537
                   << " (v5.3.6 ref " << b_gnd_536 << ")\n";
         check(ngt_0ulp && des_0ulp && sum_0ulp &&
-                  b_can_537 > b_can_536 && b_can_537 < b_can_536 + echo::Real(0.06) &&
-                  b_gnd_537 > b_gnd_536 && b_gnd_537 < b_gnd_536 + echo::Real(0.12),
-              "v5.4.0 (M1): Retired S7a double-count keeps moderate sub-humid release & 0-ULP night/desert/800W guards");
+                  b_can_537 < b_can_536 && b_can_537 > echo::Real(0.20) &&
+                  b_gnd_537 < b_gnd_536 && b_gnd_537 > echo::Real(0.30),
+              "v5.4.2 (M1): Fully retired S7a eliminates in-model double-count & preserves 0-ULP night/desert/800W guards");
     }
 
     // M2. PHYS-S7c: Dry impervious urban airport pavement (beta_urb = 0.06) curbs spurious
@@ -3061,6 +3069,127 @@ void test_v540_sfc_lsm_grid_upgrades(const echo::Grid& g60) {
     }
 }
 
+// ============================================================================
+// (o) v5.4.2 Regression Suite: Retired S7a Single-Count Soil Moisture &
+//     DOY=172 Summer Solstice 5-Biome Coupled Sanity
+// ============================================================================
+void test_v542_single_count_s7a_retire_and_solstice(const echo::Grid& g60) {
+    std::cout << "\n[Test O] v5.4.2 Fixes: Retired S7a Single-Count Beta & DOY=172 Summer Solstice 5-Biome Sanity\n";
+
+    // O1. Exact algebraic single-count identity across bare-soil & canopy beta_evap
+    {
+        const auto sp4 = echo::surface::usda_soil_props(4);  // Silt loam (0.10, 0.36)
+        bool bare_exact = true;
+        bool can_exact  = true;
+        const echo::Real sas[3] = {echo::Real(0.10), echo::Real(0.35), echo::Real(0.55)};
+        const echo::Real qss[3] = {echo::Real(0.12), echo::Real(0.24), echo::Real(0.35)};
+        const echo::Real sws[3] = {echo::Real(0.0),  echo::Real(280.0), echo::Real(850.0)};
+        for (echo::Real sa : sas) {
+            for (echo::Real qs0 : qss) {
+                const echo::Real q_fac = Kokkos::max(
+                    echo::Real(0.70),
+                    Kokkos::min(echo::Real(1.25), echo::Real(0.65) + echo::Real(1.6) * (qs0 - echo::Real(0.05))));
+                const echo::Real beta_day = Kokkos::max(echo::Real(0.02), Kokkos::min(echo::Real(1.0), sa * q_fac));
+                const echo::Real bare_wet = Kokkos::max(
+                    echo::Real(0.02),
+                    Kokkos::min(echo::Real(1.0), (qs0 - sp4.theta_wilt) / (sp4.theta_fc - sp4.theta_wilt)));
+                const echo::Real exp_bare = Kokkos::min(beta_day, bare_wet);
+                const echo::Real f_sm = echo::surface::canopy_stomatal_moisture_factor(
+                    qs0, true, sp4.theta_wilt, sp4.theta_fc);
+                const echo::Real f_t = echo::surface::canopy_stomatal_temp_factor(echo::Real(288.0));
+                for (echo::Real sw : sws) {
+                    const echo::Real got_bare = echo::surface::compute_land_beta_evap(
+                        sa, qs0, true, sw, true, echo::Real(0.0), echo::Real(0.0),
+                        sp4.theta_wilt, sp4.theta_fc, echo::Real(288.0));
+                    if (got_bare != exp_bare) bare_exact = false;
+
+                    const echo::Real beta_sw = echo::surface::compute_land_beta_evap(
+                        sa, qs0, true, sw * echo::Real(1.35), true, echo::Real(0.0), echo::Real(-1.0),
+                        sp4.theta_wilt, sp4.theta_fc);
+                    const echo::Real exp_can = echo::Real(0.02) + f_t * f_sm * Kokkos::max(echo::Real(0.0), beta_sw - echo::Real(0.02));
+                    const echo::Real got_can = echo::surface::compute_canopy_beta_evap(
+                        sa, qs0, true, sw, true, echo::Real(288.0), sp4.theta_wilt, sp4.theta_fc, echo::Real(0.0));
+                    if (std::abs(static_cast<double>(got_can - exp_can)) > 1.0e-6) can_exact = false;
+                }
+            }
+        }
+        // Snow-intercepted canopy sublimation still preserved (0.30 at sw=240, f_snow=1)
+        const echo::Real c_sn = echo::surface::compute_canopy_beta_evap(
+            echo::Real(0.40), echo::Real(0.28), true, echo::Real(240.0), true,
+            echo::Real(266.0), sp4.theta_wilt, sp4.theta_fc, echo::Real(1.0));
+        std::cout << "  [O1] Single-count exactness: bare_exact=" << bare_exact
+                  << ", can_exact=" << can_exact << ", snow_subl_beta=" << std::fixed << std::setprecision(3)
+                  << c_sn << "\n";
+        check(bare_exact && can_exact && std::abs(static_cast<double>(c_sn) - 0.30) < 1.0e-5,
+              "v5.4.2 (O1): compute_land_beta_evap & compute_canopy_beta_evap are strictly single-counted with snow sublimation intact");
+    }
+
+    // O2. DOY=172 Summer Solstice coupled 1D sanity across 5 CONUS biomes (single-count S7b soil moisture)
+    {
+        struct SolsticeBiome {
+            const char* name;
+            double lat, lon, z0, alb, forest;
+            int stype;
+            double sa, gvf, qs_s7b, rh_init;
+        };
+        const SolsticeBiome biomes[5] = {
+            {"AZ_BARREN",    33.5, -112.5, 0.02, 0.26, 0.00, 2, 0.10, 0.03, 0.07, 0.28},
+            {"MEX_STX_SHRB", 27.0, -100.0, 0.08, 0.22, 0.00, 3, 0.29, 0.61, 0.11, 0.35},
+            {"WEST_DRY_GRS", 36.5, -119.0, 0.05, 0.17, 0.00, 6, 0.43, 0.72, 0.12, 0.40},
+            {"MIDWEST_CROP", 40.0,  -88.0, 0.06, 0.18, 0.00, 4, 0.52, 0.79, 0.31, 0.62},
+            {"SE_HUMID_FOR", 33.0,  -84.0, 0.70, 0.14, 0.65, 4, 0.57, 0.84, 0.31, 0.65},
+        };
+        double t2_c[5]{}, bowen[5]{}, lhfx[5]{}, parity_max = 0.0;
+        bool all_finite = true;
+        for (int bi = 0; bi < 5; ++bi) {
+            const auto& bm = biomes[bi];
+            CoupledV5Col c;
+            init_coupled_sounding(c, g60, 299.0, bm.rh_init, 4.5, bm.lat, bm.lon);
+            c.z0l_v       = static_cast<echo::Real>(bm.z0);
+            c.alb_v       = static_cast<echo::Real>(bm.alb);
+            c.forest_v    = static_cast<echo::Real>(bm.forest);
+            c.soil_type_v = bm.stype;
+            c.sa_v        = static_cast<echo::Real>(bm.sa);
+            c.gvf_v       = static_cast<echo::Real>(bm.gvf);
+            c.tskin_v     = echo::Real(297.5);
+            c.tveg_v      = echo::Real(297.5);
+            for (int l = 0; l < 4; ++l) {
+                c.tsoil[l] = static_cast<echo::Real>(298.5 + 0.5 * l);
+                c.qsoil[l] = static_cast<echo::Real>(bm.qs_s7b);
+            }
+            // 03Z -> 18Z (15h = 900 x 60s steps) on DOY=172 Summer Solstice
+            for (int step = 0; step < 900; ++step) {
+                step_coupled_1d(c, 172, 3.0 * 3600.0 + step * 60.0, 60.0, 4.5, step);
+            }
+            if (!std::isfinite(c.t2_v) || !std::isfinite(c.q2_v) ||
+                !std::isfinite(c.hfx_v) || !std::isfinite(c.lhfx_v) || !std::isfinite(c.pblh_v)) {
+                all_finite = false;
+            }
+            t2_c[bi]  = static_cast<double>(c.t2_v) - 273.15;
+            lhfx[bi]  = static_cast<double>(c.lhfx_v);
+            bowen[bi] = static_cast<double>(c.hfx_v) / std::max(1.0, lhfx[bi]);
+            const double t2_s = static_cast<double>(c.t2_v);
+            echo::surface::refresh_u10m_v10m_column(c);
+            parity_max = std::max(parity_max, std::abs(static_cast<double>(c.t2_v) - t2_s));
+        }
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [O2] DOY=172 Summer Solstice f15 (T2m C / LHFX / Bowen): "
+                  << "AZ=(" << t2_c[0] << "/" << std::setprecision(0) << lhfx[0] << "/" << std::setprecision(2) << bowen[0] << ") "
+                  << "MEX=(" << t2_c[1] << "/" << std::setprecision(0) << lhfx[1] << "/" << std::setprecision(2) << bowen[1] << ") "
+                  << "WGR=(" << t2_c[2] << "/" << std::setprecision(0) << lhfx[2] << "/" << std::setprecision(2) << bowen[2] << ") "
+                  << "MW=(" << t2_c[3] << "/" << std::setprecision(0) << lhfx[3] << "/" << std::setprecision(2) << bowen[3] << ") "
+                  << "SE=(" << t2_c[4] << "/" << std::setprecision(0) << lhfx[4] << "/" << std::setprecision(2) << bowen[4]
+                  << ") | max_ref_dT2=" << std::setprecision(4) << parity_max << " K\n";
+        check(all_finite &&
+                  t2_c[0] > 26.0 && t2_c[0] < 45.0 && bowen[0] > 1.5 &&
+                  bowen[1] > 0.50 && bowen[1] > bowen[3] &&
+                  lhfx[3] > 350.0 && bowen[3] < 0.45 &&
+                  lhfx[4] > 350.0 && bowen[4] < 0.45 &&
+                  parity_max < 0.05,
+              "v5.4.2 (O2): DOY=172 Summer Solstice 5-biome coupled sanity (dry AZ/MEX, evaporative MW/SE, 1:1 refresh parity)");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -3088,6 +3217,7 @@ int main(int argc, char* argv[]) {
         test_v536_stage1_bowen_and_solar_snow_patch_melt();
         test_v537_subhumid_stage1_bowen_and_urban_dry_pavement();
         test_v540_sfc_lsm_grid_upgrades(g60);
+        test_v542_single_count_s7a_retire_and_solstice(g60);
 
         std::cout << "\n=== Surface V5 Summary: " << g_pass << " passed, " << g_fail << " failed ===\n";
     }

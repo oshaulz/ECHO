@@ -107,44 +107,10 @@ ECHO_INLINE Real compute_land_beta_evap(Real soil_avail, Real qs0, bool has_qs0,
                                                 Kokkos::min(Real(1.0),
                                                             (qs0 - theta_wilt) / Kokkos::max(Real(0.05), theta_fc - theta_wilt)))
                                   : Real(0.5);
-        // Sunlit non-arid bare-soil hydraulic wetness release (v5.3.3 + v5.3.6 PHYS-S2b + v5.3.7 PHYS-S7a):
-        // Stage-I capillary topsoil/understory-litter moisture release over sub-humid/humid warm ground
-        // (soil_avail > 0.25, t_gnd_k > 277.15 K) and wet soils (bare_wet > 0.70) under moderate radiative
-        // load, preserving exact 0-ULP at night (sw_dn_stom <= 5), on arid deserts & semi-arid West TX
-        // (soil_avail <= 0.25), on cold mornings (t_gnd_k <= 277.15 K), on sentinel gvf < 0, and at summer
-        // midday (sw_dn_stom >= 680 W/m^2).
-        const Real f_sun = (sw_dn_stom > Real(5.0)) ? Kokkos::min(Real(1.0), sw_dn_stom / Real(80.0)) : Real(0.0);
-        const Real w_na  = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (soil_avail - Real(0.12)) / Real(0.08)));
-        const Real w_subhum       = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (soil_avail - Real(0.25)) / Real(0.08)));
-        const Real bare_wet_sub   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (bare_wet - Real(0.14)) / Real(0.36)));
-        const Real bare_wet_moist = Kokkos::max(Real(0.0), (bare_wet - Real(0.70)) / Real(0.30));
-        const Real bare_wet_hi    = Kokkos::max(Real(0.0), (bare_wet - Real(0.80)) / Real(0.20));
-        const Real beta_bare_base = Kokkos::min(beta_day, bare_wet);
-        const Real f_non_baked = (sw_dn_stom > Real(5.0))
-                                     ? Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(680.0) - sw_dn_stom) / Real(230.0)))
-                                     : Real(0.0);
-        const Real f_mod_bare  = (sw_dn_stom > Real(5.0))
-                                     ? Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(520.0) - sw_dn_stom) / Real(180.0)))
-                                     : Real(0.0);
-        const Real f_t_bare  = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (t_gnd_k - Real(277.15)) / Real(6.0)));
-        // v5.4.1: Rebalance PHYS-S7a to ~75% of v5.3.9 (paired with S7b w_blend=0.50 and
-        // prognostic w_dew) so SE afternoon Q2m stays neutral without over-cooling West/NW.
-        const Real beta_lin  = Kokkos::min(Real(1.0), Real(0.74) * bare_wet + Real(0.15) * bare_wet_hi);
-        const Real beta_hyd  = Kokkos::min(Real(1.0),
-                                           beta_lin + f_mod_bare * Real(0.14) * w_subhum * f_t_bare * bare_wet_sub +
-                                               f_non_baked * Real(0.14) * bare_wet_moist);
-        const Real beta_bare_wet = Kokkos::max(beta_bare_base, w_na * beta_hyd);
-        const Real beta_bare_sun = beta_bare_base + f_sun * (beta_bare_wet - beta_bare_base);
-        const Real f_morn_dew =
-            (sw_dn_stom > Real(5.0) && bare_wet > Real(0.15))
-                ? (Kokkos::min(Real(1.0), sw_dn_stom / Real(120.0)) *
-                   Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(650.0) - sw_dn_stom) / Real(350.0))))
-                : Real(0.0);
-        const Real dew_amp = Real(0.02) + Real(0.02) * f_non_baked * bare_wet_moist;
-        const Real beta_bare = Kokkos::min(
-            Real(1.0),
-            beta_bare_sun +
-                w_na * f_morn_dew * dew_amp * Kokkos::max(Real(0.0), bare_wet - Real(0.15)) / Real(0.85));
+        // v5.4.2: Retire PHYS-S7a/S2b in-model bare-soil hydraulic wetness boost so soil-moisture
+        // calibration is strictly single-counted (handled once in prep S7b), eliminating the
+        // v5.3.9-v5.4.1 snow-free double-count while preserving prognostic w_dew & 0-ULP guards.
+        const Real beta_bare = Kokkos::min(beta_day, bare_wet);
         beta_land = (Real(1.0) - g) * beta_bare + g * beta_veg;
     }
     // v5.3.8 SEB-1a: Partial-snow sub-tile vapor consistency: melting 0 C snow patches
@@ -251,40 +217,19 @@ ECHO_INLINE Real canopy_stomatal_temp_factor(Real t_veg_k) {
 }
 
 // Shared 2-source canopy evapotranspiration beta (synced 1:1 between step_surface_column and
-// refresh_u10m_v10m_column): cloudy diffuse Jarvis response (sw * 1.35) + sunlit non-arid
-// root-zone hydraulic availability release + v5.3.8 SEB-1a seasonal green-crown fraction f_green
-// + snow-intercepted canopy sublimation (strictly 0-ULP at night, on arid deserts, and on dry soils).
+// refresh_u10m_v10m_column): cloudy diffuse Jarvis response (sw * 1.35) + v5.3.8 SEB-1a seasonal
+// green-crown fraction f_green + snow-intercepted canopy sublimation.
+// v5.4.2: Retire PHYS-S7a/S2b sunlit sa_eff & canopy wet-film boosts so soil-moisture calibration
+// is strictly single-counted (handled once in prep S7b) while preserving prognostic w_dew & 0-ULP guards.
 ECHO_INLINE Real compute_canopy_beta_evap(Real soil_avail, Real qs0, bool has_qs0,
                                           Real sw_dn_stom, bool apply_sw_gate,
                                           Real t_veg_k, Real theta_wilt, Real theta_fc,
                                           Real f_snow = Real(0.0),
                                           Real gvf_val = Real(-1.0),
                                           Real forest_val = Real(0.0)) {
-    Real sa_eff = soil_avail;
     const Real f_sm_stom = canopy_stomatal_moisture_factor(qs0, has_qs0, theta_wilt, theta_fc);
-    if (apply_sw_gate && sw_dn_stom > Real(5.0) && has_qs0 && qs0 > Real(0.0) && soil_avail > Real(0.12)) {
-        const Real f_sun_sa  = Kokkos::min(Real(1.0), (sw_dn_stom - Real(5.0)) / Real(75.0));
-        const Real w_na_sa   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (soil_avail - Real(0.12)) / Real(0.08)));
-        const Real w_soil    = Kokkos::max(
-            Real(0.02),
-            Kokkos::min(Real(1.0), (qs0 - theta_wilt) / Kokkos::max(Real(0.05), theta_fc - theta_wilt)));
-        const Real f_mod_rad = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(750.0) - sw_dn_stom) / Real(250.0)));
-        const Real f_t_hyd   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (t_veg_k - Real(277.15)) / Real(6.0)));
-        const Real w_subhum  = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (soil_avail - Real(0.25)) / Real(0.08)));
-        const Real f_root_w  = Kokkos::max(
-            f_sm_stom,
-            Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (w_soil - Real(0.08)) / Real(0.20))));
-        // v5.4.1: Rebalance PHYS-S7a sa_unst & canopy wet-film boosts to ~75% of v5.3.9
-        // (paired with S7b w_blend=0.50) so SE afternoon Q2m stays neutral without over-cooling West/NW.
-        const Real sa_base   = Kokkos::min(Real(0.40), Real(0.65) * w_soil);
-        const Real sa_unst   = Kokkos::min(Real(0.60),
-                                           (Real(0.15) + Real(0.93) * soil_avail) *
-                                               ((Real(1.0) - w_subhum) * f_sm_stom + w_subhum * f_root_w));
-        const Real sa_hyd    = sa_base + (f_mod_rad * f_t_hyd) * Kokkos::max(Real(0.0), sa_unst - sa_base);
-        sa_eff += f_sun_sa * w_na_sa * Kokkos::max(Real(0.0), sa_hyd - soil_avail);
-    }
     const Real beta_sw = compute_land_beta_evap(
-        sa_eff, qs0, has_qs0, sw_dn_stom * Real(1.35), apply_sw_gate, Real(0.0),
+        soil_avail, qs0, has_qs0, sw_dn_stom * Real(1.35), apply_sw_gate, Real(0.0),
         Real(-1.0), theta_wilt, theta_fc);
     const Real f_t_stom = canopy_stomatal_temp_factor(t_veg_k);
     // v5.3.8 SEB-1a: Seasonal green-crown fraction f_green (1.0 on crops/grasses & summer leaf-on forests;
@@ -305,24 +250,9 @@ ECHO_INLINE Real compute_canopy_beta_evap(Real soil_avail, Real qs0, bool has_qs
     if (!apply_sw_gate || sw_dn_stom <= Real(5.0)) {
         return beta_stom;
     }
-    const Real f_sun = Kokkos::min(Real(1.0), (sw_dn_stom - Real(5.0)) / Real(75.0));
     Real beta_out = beta_stom;
-    if (has_qs0 && qs0 > Real(0.0)) {
-        const Real bare_wet = Kokkos::max(
-            Real(0.02),
-            Kokkos::min(Real(1.0), (qs0 - theta_wilt) / Kokkos::max(Real(0.05), theta_fc - theta_wilt)));
-        const Real bare_wet_mid = Kokkos::max(Real(0.0), (bare_wet - Real(0.35)) / Real(0.65));
-        const Real bare_wet_hi  = Kokkos::max(Real(0.0), (bare_wet - Real(0.80)) / Real(0.20));
-        const Real w_na         = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (soil_avail - Real(0.12)) / Real(0.08)));
-        const Real f_cool_sun   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(750.0) - sw_dn_stom) / Real(300.0)));
-        const Real f_t_film     = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (t_veg_k - Real(277.15)) / Real(6.0)));
-        const Real c_mid        = Real(0.11) + Real(0.08) * f_t_film;
-        const Real f_nosn_c     = Kokkos::max(Real(0.0), Real(1.0) - f_snow);
-        const Real f_wet_c      = f_nosn_c * w_na * f_sun *
-                                  (f_green * c_mid * bare_wet_mid * f_cool_sun + Real(0.14) * bare_wet_hi * f_cool_sun);
-        beta_out = beta_stom + f_wet_c * (Real(1.0) - beta_stom);
-    }
     if (f_snow > Real(0.0)) {
+        const Real f_sun = Kokkos::min(Real(1.0), (sw_dn_stom - Real(5.0)) / Real(75.0));
         beta_out = Kokkos::max(beta_out, f_snow * f_sun * Real(0.30));
     }
     return beta_out;

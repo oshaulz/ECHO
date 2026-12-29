@@ -447,6 +447,70 @@ void test_v540_p3_3m_snow_cap_and_aggregation() {
                   ", qr(3.0e-4)=" + fmt_sci(qr_conv));
 }
 
+// ============================================================================
+// 6. v5.4.2 Exact Dry-Density PWAT Diagnostic (Eliminates rho_bar Airmass Bias)
+// ============================================================================
+void test_v542_exact_dry_density_pwat() {
+    std::cout << "[Micro/DA 6] v5.4.2 Exact Dry-Density PWAT Diagnostic (Zero rho_bar Airmass Bias)\n";
+    echo::GridConfig gcfg;
+    gcfg.nx = 4; gcfg.ny = 4; gcfg.nz = 16; gcfg.n_ens = 1; gcfg.ng = 1;
+    gcfg.dx = 2000.0; gcfg.dy = 2000.0; gcfg.z_top = 12000.0;
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 290.0, 0.01);
+    echo::State state(gcfg);
+
+    // Perturb column: warm humid Gulf column (+18 K, qv=0.016) vs cold Plains column (-22 K, qv=0.004)
+    auto h_thp  = Kokkos::create_mirror_view(state.theta_p);
+    auto h_pip  = Kokkos::create_mirror_view(state.pi_p);
+    auto h_qv   = Kokkos::create_mirror_view(state.qv);
+    auto h_thb  = ref.host_theta_bar();
+    auto h_pib  = ref.host_pi_bar();
+    auto h_rhob = ref.host_rho_bar();
+    auto h_dzs  = grid.host_dz_s();
+
+    for (int k = 0; k < gcfg.nz; ++k) {
+        for (int j = 0; j < gcfg.ny_tot(); ++j) {
+            for (int i = 0; i < gcfg.nx_tot(); ++i) {
+                const bool is_warm = (i < gcfg.ng + 2);
+                h_thp(0, k, j, i) = is_warm ? echo::Real(18.0) : echo::Real(-22.0);
+                h_pip(0, k, j, i) = is_warm ? echo::Real(-0.005) : echo::Real(0.008);
+                h_qv(0, k, j, i)  = is_warm ? echo::Real(0.016) : echo::Real(0.004);
+            }
+        }
+    }
+    Kokkos::deep_copy(state.theta_p, h_thp);
+    Kokkos::deep_copy(state.pi_p, h_pip);
+    Kokkos::deep_copy(state.qv, h_qv);
+
+    echo::ensemble::EnsembleDiagnostics diag(gcfg);
+    echo::ensemble::compute_convective_diagnostics(grid, ref, state, diag);
+    auto h_pwat = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, diag.pwat_mm);
+
+    auto check_col = [&](int j, int i, const char* tag) {
+        double pwat_exact = 0.0, pwat_rhobar = 0.0;
+        for (int k = 0; k < gcfg.nz; ++k) {
+            const double dzk  = static_cast<double>(h_dzs(k, j, i));
+            const double pi_k = std::max(0.05, static_cast<double>(h_pib(k, j, i) + h_pip(0, k, j, i)));
+            const double p_k  = echo::phys::p0 * std::pow(pi_k, echo::phys::cp / echo::phys::Rd);
+            const double T_k  = static_cast<double>(h_thb(k, j, i) + h_thp(0, k, j, i)) * pi_k;
+            const double qv_k = static_cast<double>(h_qv(0, k, j, i));
+            const double rho_d = p_k / (echo::phys::Rd * T_k * (1.0 + (echo::phys::Rv / echo::phys::Rd) * qv_k));
+            pwat_exact  += rho_d * qv_k * dzk;
+            pwat_rhobar += static_cast<double>(h_rhob(k, j, i)) * qv_k * dzk;
+        }
+        const double got = static_cast<double>(h_pwat(0, j, i));
+        const double rel_err = std::abs(got - pwat_exact) / std::max(1.0e-6, pwat_exact);
+        const double bar_err = std::abs(pwat_rhobar - pwat_exact) / std::max(1.0e-6, pwat_exact);
+        check_law(rel_err < 5.0e-4 && bar_err > 0.05,
+                  std::string("v5.4.2 exact dry-density PWAT matches analytic integral on ") + tag,
+                  "got=" + fmt_fix(got, 3) + " mm, exact=" + fmt_fix(pwat_exact, 3) +
+                      " mm, old_rhobar=" + fmt_fix(pwat_rhobar, 3) + " mm, rel_err=" + fmt_sci(rel_err));
+    };
+    check_col(gcfg.ng + 1, gcfg.ng + 1, "warm humid Gulf column");
+    check_col(gcfg.ng + 1, gcfg.ng + 3, "cold dry Plains column");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -459,6 +523,7 @@ int main(int argc, char** argv) {
         test_radar_roundtrip_and_linear_z_blend();
         test_diagnostics_frzr_gust_slr();
         test_v540_p3_3m_snow_cap_and_aggregation();
+        test_v542_exact_dry_density_pwat();
     }
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::cout << "=== Summary: " << g_pass << " PASS, " << g_fail << " FAIL ("
