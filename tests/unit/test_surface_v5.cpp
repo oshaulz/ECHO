@@ -3214,7 +3214,7 @@ void test_v542_single_count_s7a_retire_and_solstice(const echo::Grid& g60) {
 //     F2 Hybrid Chen-Zhang z0h, F3 swe/40.0 Sync, & F4a SBL-Only ctopo
 // ============================================================================
 void test_v543_lsm_seb_fixes() {
-    std::cout << "\n[Test P] v5.4.3 Red-Team COMB_OPT Fixes: F1a/F1b/F2/F3/F4a Surface & SEB Suite\n";
+    std::cout << "\n[Test P] v5.4.3 Coupled Surface/SEB Fixes: F1a/F1b/F2/F3/F4a Verification Suite\n";
 
     // P1. F1a cold-gate [273.15, 275.15] K, hydraulic 0.60*bw^1.5 boost, night_bare_min=0.06, & F1b airport Q_f
     {

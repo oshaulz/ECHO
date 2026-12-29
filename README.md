@@ -2,7 +2,7 @@
   <img src="assets/echo-logo.svg" alt="ECHO — Explicit Convection & Hydrodynamics Optimizer" width="480">
 </p>
 
-**ECHO** (*Explicit Convection & Hydrodynamics Optimizer*) is a GPU-native, convection-allowing numerical weather prediction (NWP) and hybrid ensemble-variational data assimilation (DA) system written in C++20 on [Kokkos](https://github.com/kokkos/kokkos). Every dynamical, physical, radiative, and variational/ensemble solver runs end-to-end on device with zero external physics, linear-algebra, or machine-learning library dependencies.
+**ECHO v5.4.3** (*Explicit Convection & Hydrodynamics Optimizer*) is a GPU-native, convection-allowing numerical weather prediction (NWP) and hybrid ensemble-variational data assimilation (DA) system written in C++20 on [Kokkos](https://github.com/kokkos/kokkos). Every dynamical, physical, radiative, and variational/ensemble solver runs end-to-end on device with zero external physics, linear-algebra, or machine-learning library dependencies.
 
 ## Architecture
 
@@ -13,7 +13,9 @@
 
 ## Continental 2 km Benchmark
 
-https://github.com/user-attachments/assets/344ff4c4-4ebd-42d2-a7ff-cb8ace45b020
+https://github.com/user-attachments/assets/4daa8692-2ba6-4fde-8cd4-12f89a0d3438
+
+*Continental 2 km 10 m wind forecast animation.*
 
 Single-GPU Continental North America `2 km` benchmark (`3200 × 2560 × 60`, `491.5M` cells) running at **`19.2×` real-time** (`3.13 s/step` in `cuda-lean` BF16). Initialized on `2026-12-05` from `15 km` ECCC GDPS + a `3 h` sub-hourly FGAT Boost (`00–03 UTC`) with no HRRR initial or lateral boundary data, ECHO `2 km` is verified blindly against operational `3 km` NOAA HRRR `t03z` across `f003–f018` (`06–21 UTC`) over `~3,300–3,875` live surface/marine stations and `4.25M` common `2 km` MRMS CONUS radar cells:
 
@@ -34,14 +36,14 @@ Single-GPU Continental North America `2 km` benchmark (`3200 × 2560 × 60`, `49
 # Multi-core CPU (OpenMP)
 cmake --preset apple-openmp
 cmake --build --preset apple-openmp -j
-ctest --test-dir build/apple-openmp --output-on-failure    # 22 CTest targets
+ctest --test-dir build/apple-openmp --output-on-failure    # 26 CTest targets
 
 # NVIDIA CUDA GPU (BF16 hydrometeor/auxiliary storage)
 cmake --preset cuda-lean
 cmake --build --preset cuda-lean -j
 ctest --test-dir build/cuda-lean --output-on-failure
 
-# Offline Python pipeline, DA & verification tests (90 tests)
+# Offline Python pipeline, DA & verification tests (114 tests)
 python3 -m pytest
 ```
 
@@ -58,7 +60,7 @@ python3 prep/echo_prep.py --domain hrrr_hrdps_mini --synthetic --hours 6 --out-d
   --spec-nudge-tau 10800 --out-profile core
 ```
 
-To reproduce the end-to-end Continental North America `2 km` GDPS + `3 h` FGAT Boost forecast, blind HRRR/MRMS scoring, and diagnostic MP4/GRIB2 export on a single 80–96 GB CUDA GPU, see [`scripts/echo_v537_colab.ipynb`](scripts/echo_v537_colab.ipynb).
+To reproduce the end-to-end Continental North America `2 km` GDPS + `3 h` FGAT Boost forecast, blind HRRR/MRMS scoring, and diagnostic MP4/GRIB2 export on a single 80–96 GB CUDA GPU (or auto-scaled `great_lakes_2km` / `southern_plains_2km` on smaller GPUs), see [`scripts/echo_v543_colab.ipynb`](scripts/echo_v543_colab.ipynb).
 
 ## Repository Layout
 
@@ -69,8 +71,8 @@ To reproduce the end-to-end Continental North America `2 km` GDPS + `3 h` FGAT B
 | `src/io/`, `src/ensemble/` | GPU RPCG 3D-Var, Dual-Res Hybrid 3D/4D-EnVar, all-sky GOES ABI/MW/GPS-RO operators + Online VarBC, CaLDAS, GSD Cloud Analysis, Morphing LETKF, stochastic physics, CF-1.10 NetCDF-4 |
 | `configs/` | Domain `.toml` presets (`2 km` continental & regional, `1 km` cloud-resolving, `6 km` synoptic) |
 | `prep/` | Real-data ingestion (ECCC GDPS/GEPS, NOAA HRRR/MRMS, MADIS/SWOB-ML, GOES ABI, COSMIC-2, IMS/SNODAS/GLSEA), static geography, GRIB2 export, and verification |
-| `scripts/` | CUDA build/benchmark helpers, MP4/diagnostic exporters, and [`echo_v537_colab.ipynb`](scripts/echo_v537_colab.ipynb) |
-| `tests/` | 22 C++ CTest targets (physics invariants, TLM/adjoint checks, dynamical & DA integration) and 90 offline `pytest` unit tests |
+| `scripts/` | CUDA build/benchmark helpers, MP4/diagnostic exporters, and [`echo_v543_colab.ipynb`](scripts/echo_v543_colab.ipynb) |
+| `tests/` | 26 C++ CTest targets (physics invariants, TLM/adjoint checks, dynamical & DA integration) and 114 offline `pytest` unit tests |
 
 ## Citation & License
 
@@ -80,7 +82,7 @@ If you use ECHO in research, please cite the software via [`CITATION.cff`](CITAT
 @software{shaule2026echo,
   author  = {Shaule, Owen},
   title   = {{ECHO: Explicit Convection \& Hydrodynamics Optimizer}},
-  version = {5.3.7},
+  version = {5.4.3},
   year    = {2026},
   url     = {https://github.com/oshaulz/ECHO},
   license = {MIT}
