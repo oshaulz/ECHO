@@ -63,8 +63,8 @@ _EARTHENV_SEASONAL_CLASSES: tuple[tuple[int, float, float, float, float, float, 
     (3,  0.90,  0.45,  0.60, 0.40, 0.975, 0.955, 0.14, 0.155, 0.88, 0.25),  # Deciduous Broadleaf (v5.4.2 #338: 0.20->0.155)
     (4,  0.90,  0.65,  0.58, 0.45, 0.975, 0.965, 0.14, 0.145, 0.88, 0.55),  # Mixed Trees (v5.4.2 #338: 0.17->0.145)
     (5,  0.20,  0.08,  0.30, 0.18, 0.960, 0.945, 0.18, 0.22,  0.65, 0.20),  # Shrubs (untouched: 0.22)
-    (6,  0.10,  0.025, 0.45, 0.22, 0.965, 0.945, 0.18, 0.200, 0.78, 0.18),  # Herbaceous / Grasslands (v5.4.2 #338: 0.23->0.200)
-    (7,  0.18,  0.030, 0.55, 0.25, 0.970, 0.945, 0.17, 0.180, 0.85, 0.12),  # Cultivated / Crops (v5.4.2 #338: 0.22->0.180)
+    (6,  0.10,  0.055, 0.45, 0.22, 0.965, 0.945, 0.18, 0.200, 0.78, 0.18),  # Herbaceous / Grasslands (v5.4.2 #338: alb 0.23->0.200; v5.4.3 #369 F2: z0_win 0.025->0.055)
+    (7,  0.18,  0.060, 0.55, 0.25, 0.970, 0.945, 0.17, 0.180, 0.85, 0.12),  # Cultivated / Crops (v5.4.2 #338: alb 0.22->0.180; v5.4.3 #369 F2: z0_win 0.030->0.060)
     (8,  0.15,  0.050, 0.85, 0.75, 0.980, 0.970, 0.14, 0.17,  0.75, 0.20),  # Regularly Flooded / Wetlands
     (9,  0.85,  0.85,  0.18, 0.18, 0.950, 0.950, 0.16, 0.16,  0.15, 0.10),  # Urban / Built-up (invariant)
     (10, 0.005, 0.005, 0.50, 0.50, 0.975, 0.975, 0.72, 0.75,  0.00, 0.00),  # Permanent Snow / Ice (invariant)
@@ -75,6 +75,13 @@ _EARTHENV_SEASONAL_CLASSES: tuple[tuple[int, float, float, float, float, float, 
 # (only Deciduous=3, Mixed=4, Grass=6, Crop=7; Shrub=5 and Barren=11 are 0.0 untouched!)
 _V542_WINTER_ALBEDO_DELTA_LUT: np.ndarray = np.array(
     [0.0, 0.0, 0.0, -0.045, -0.025, 0.0, -0.030, -0.040, 0.0, 0.0, 0.0, 0.0],
+    dtype=np.float32,
+)
+
+# Per-class winter ln(z0_win) deltas (v5.4.3 #369 F2) applied at runtime when loading pre-baked v2/v3 na_landcover_1km.npz
+# (ONLY Grass=6: 0.025->0.055 m and Crop=7: 0.030->0.060 m; all other biomes & DOY=172 summer z0_sum untouched!)
+_V543_WINTER_LZ0_DELTA_LUT: np.ndarray = np.array(
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, math.log(0.055 / 0.025), math.log(0.060 / 0.030), 0.0, 0.0, 0.0, 0.0],
     dtype=np.float32,
 )
 
@@ -875,7 +882,7 @@ def bake_earthenv_1km(
         veg_sum_u8=veg_sum_u8,
         veg_win_u8=veg_win_u8,
         dom_class_u8=dom_class,
-        source=np.array("EarthEnv_1km_Consensus_Seasonal_v3"),
+        source=np.array("EarthEnv_1km_Consensus_Seasonal_v4"),
     )
     mb = dst_p.stat().st_size / (1024.0 * 1024.0)
     print(f"[static_geo] Baked seasonal EarthEnv 1 km NA land cover ({len(lat_1d)}x{len(lon_1d)}, {loaded} classes) -> {dst_p} ({mb:.1f} MB)", flush=True)
@@ -1337,8 +1344,27 @@ def classify_na_biome_surface_params(
             # f_hum = clip((so_s - 0.45) / 0.15, 0, 1) so arid subtropical shrub/deserts stay winter-dormant.
             g = seasonal_greenness(lat, cycle_utc, soil_sum=so_s)
 
+            src_lc = str(lc.get("source", ""))
+            has_v542_alb_baked = src_lc.endswith("_v3") or src_lc.endswith("_v4")
+            has_v543_z0_baked = src_lc.endswith("_v4")
+            dom_nn: np.ndarray | None = None
+            if (
+                (not has_v542_alb_baked or not has_v543_z0_baked)
+                and "dom_class_u8" in lc
+                and lc["dom_class_u8"] is not None
+            ):
+                dom_nn = np.clip(
+                    _sample_reg_2d_nn(la_lc, lo_lc, np.asarray(lc["dom_class_u8"]), lat, lon).astype(np.int32),
+                    0,
+                    len(_V542_WINTER_ALBEDO_DELTA_LUT) - 1,
+                )
+
             lz0_s = _sample_reg_2d(la_lc, lo_lc, lc["z0_sum_u8"], lat, lon) * np.float32(6.5 / 255.0) - np.float32(6.0)
             lz0_w = _sample_reg_2d(la_lc, lo_lc, lc["z0_win_u8"], lat, lon) * np.float32(6.5 / 255.0) - np.float32(6.0)
+            # v5.4.3 (#369 F2): Raise winter snow-free roughness ONLY on Grass=6 (0.025->0.055 m) & Crop=7 (0.030->0.060 m)
+            # on pre-baked v2/v3 .npz files while keeping DOY=172 Summer Solstice z0_sum untouched!
+            if (not has_v543_z0_baked) and dom_nn is not None:
+                lz0_w = np.minimum(lz0_s, lz0_w + _V543_WINTER_LZ0_DELTA_LUT[dom_nn]).astype(np.float32)
             z0_veg = np.exp((np.float32(1.0) - g) * lz0_w + g * lz0_s).astype(np.float32)
 
             # v5.4.2 (#338): Revert so_w_mod -> so_w on Shrub/Grass/Barren (so_s <= 0.45 -> f_hum = 0),
@@ -1356,16 +1382,7 @@ def classify_na_biome_surface_params(
             al_w = _sample_reg_2d(la_lc, lo_lc, lc["alb_win_u8"], lat, lon) / np.float32(250.0)
             # v5.4.2 (#338): Apply biome-targeted winter albedo adjustment on pre-baked v2 .npz files
             # (ONLY Deciduous=3, Mixed=4, Grass=6, Crop=7; Shrub=5 & Barren=11 untouched, DOY=172 preserved).
-            if (
-                not str(lc.get("source", "")).endswith("_v3")
-                and "dom_class_u8" in lc
-                and lc["dom_class_u8"] is not None
-            ):
-                dom_nn = np.clip(
-                    _sample_reg_2d_nn(la_lc, lo_lc, np.asarray(lc["dom_class_u8"]), lat, lon).astype(np.int32),
-                    0,
-                    len(_V542_WINTER_ALBEDO_DELTA_LUT) - 1,
-                )
+            if (not has_v542_alb_baked) and dom_nn is not None:
                 al_w = np.maximum(al_s, al_w + _V542_WINTER_ALBEDO_DELTA_LUT[dom_nn]).astype(np.float32)
             albedo = ((np.float32(1.0) - g) * al_w + g * al_s).astype(np.float32)
 
@@ -1385,7 +1402,8 @@ def classify_na_biome_surface_params(
             albedo = _sample_reg_2d(lc["lat"], lc["lon"], lc["albedo"], lat, lon)
         if snow_swe is not None:
             # Physical winter snow-burial smoothing on low vegetation (prairies/crops/tundra) while tall trees poke through!
-            f_snow = np.clip(snow_swe.astype(np.float32) / 25.0, 0.0, 1.0)
+            # v5.4.3 (#369 F3): Sync snowpack fractional cover swe / 40.0 with surface_column.hpp & pbl_tke.cpp.
+            f_snow = np.clip(snow_swe.astype(np.float32) / np.float32(40.0), 0.0, 1.0)
             f_open = np.clip((0.35 - z0_veg) / 0.25, 0.0, 1.0)
             w_sn = f_snow * f_open
             z0_veg = np.exp((1.0 - w_sn) * np.log(np.maximum(0.005, z0_veg)) + w_sn * np.log(0.015)).astype(np.float32)
@@ -1438,21 +1456,21 @@ def classify_na_biome_surface_params(
     if urb_raw is not None:
         urban_frac = np.where(water, np.float32(0.0), _smooth_121(urb_raw, passes=1)).astype(np.float32)
         urban_frac = np.clip(urban_frac, 0.0, 1.0).astype(np.float32)
-        # v5.4.0 (#277 P6): Cap urban_frac <= 0.55 over airport runway/grassland & non-core
-        # suburban complexes so METAR airports are not treated as 100% impervious desert tiles,
+        # v5.4.3 (#369 F1b): Cap urban_frac <= 0.35 over grass-sited airport runway & non-core
+        # suburban complexes so METAR airports are not over-dried as impervious urban tiles,
         # while preserving dense downtown urban cores (>= 0.75 EarthEnv or >= 0.95 NE core).
         if earthenv_urban is not None:
             is_airport_or_suburb = earthenv_urban < np.float32(0.75)
             urban_frac = np.where(
                 is_airport_or_suburb,
-                np.minimum(urban_frac, np.float32(0.55)),
+                np.minimum(urban_frac, np.float32(0.35)),
                 urban_frac,
             ).astype(np.float32)
         else:
             is_airport_or_suburb = urban_frac < np.float32(0.95)
             urban_frac = np.where(
                 is_airport_or_suburb,
-                np.minimum(urban_frac, np.float32(0.55)),
+                np.minimum(urban_frac, np.float32(0.35)),
                 urban_frac,
             ).astype(np.float32)
     else:
@@ -1461,12 +1479,8 @@ def classify_na_biome_surface_params(
     if urban_mask is not None:
         is_urb = (urban_mask > 0.5) & (~water)
         z0_veg = np.where(is_urb, np.maximum(z0_veg, 0.85), z0_veg)
-        # Blend urban impervious soil_avail with vegetated infield rather than forcing 0.18 everywhere
-        soil_a = np.where(
-            is_urb,
-            (np.float32(1.0) - urban_frac) * soil_a + urban_frac * np.float32(0.18),
-            soil_a,
-        ).astype(np.float32)
+        # v5.4.3 (#369 F1b): Do NOT degrade soil_a = (1 - u)*soil_a + u*0.18 here; urban impervious
+        # soil evaporation reduction is single-counted cleanly in surface_column.hpp!
         emiss  = np.where(is_urb, 0.950, emiss)
         albedo = np.where(is_urb, 0.16, albedo)
 

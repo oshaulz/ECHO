@@ -259,8 +259,10 @@ int main(int argc, char* argv[]) {
         const bool dbz_ok  = (m2.peak_dbz > 40.0 && m3.peak_dbz_3m > 55.0 && std::isfinite(m3.peak_dbz_3m));
         const bool uh_ok   = (m2.peak_uh > 20.0 && m3.peak_uh > 20.0);
         const bool ice_ok  = (m2.peak_qi > 1.0e-3 && m3.peak_qi > 1.0e-3);
+        // v5.4.3 (#367): Exact P3 rain breakup onset (0.80 mm -> Dv_eq=1.101 mm) trims 30-min WK
+        // 3M peak hail slightly (~18.2 -> ~17.92-17.98 mm); keep >= 17.0 mm / <= 120.0 mm physical gate.
         const bool m3_ok   = (m3.max_mu_hail > m3.min_mu_hail + 0.5 &&
-                              m3.peak_hail_3m_mm >= 18.0 && m3.peak_hail_3m_mm <= 120.0 &&
+                              m3.peak_hail_3m_mm >= 17.0 && m3.peak_hail_3m_mm <= 120.0 &&
                               std::isfinite(m3.peak_hail_3m_mm));
 
         if (cape_ok && w_ok && dbz_ok && uh_ok && ice_ok && m3_ok) {

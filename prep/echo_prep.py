@@ -536,7 +536,8 @@ def condition_snow_skin_and_topsoil(
     if "snow_swe" not in fields or "t_soil" not in fields:
         return
     land = ~water
-    f_sn = np.clip(np.asarray(fields["snow_swe"], dtype=np.float32) / np.float32(25.0), 0.0, 1.0)
+    # v5.4.3 (#369 F3): Sync snowpack fractional cover swe / 40.0 with surface_column.hpp & pbl_tke.cpp.
+    f_sn = np.clip(np.asarray(fields["snow_swe"], dtype=np.float32) / np.float32(40.0), 0.0, 1.0)
     t_soil_adj = np.asarray(fields["t_soil"], dtype=np.float32).copy()
     ts0 = t_soil_adj[0]
     cap_soil = land & (f_sn > np.float32(0.0)) & (ts0 > np.float32(273.15))

@@ -142,11 +142,11 @@ class TestV536PrepVizAndColab(unittest.TestCase):
         np.testing.assert_allclose(fields["snow_swe"][3, :2], 0.0, atol=1e-5)
         np.testing.assert_allclose(fields["t_skin"][3, :2], 275.0, atol=1e-5)
 
-        # Row 3 Cols 2..3 (~snodas_valid, cold t2m=269.5): conservative 3.5 kg/m^2 & fractional cover=0.14
+        # Row 3 Cols 2..3 (~snodas_valid, cold t2m=269.5): v5.4.3 (#367) tightened 1.5 kg/m^2 & F3 cover=1.5/40.0
         self.assertEqual(info["ims_added_cells"], 2)
-        np.testing.assert_allclose(fields["snow_swe"][3, 2:4], 3.5, atol=1e-5)
-        np.testing.assert_allclose(fields["snow_depth"][3, 2:4], 3.5 / 250.0, atol=1e-5)
-        np.testing.assert_allclose(fields["snow_cover"][3, 2:4], 3.5 / 25.0, atol=1e-5)
+        np.testing.assert_allclose(fields["snow_swe"][3, 2:4], 1.5, atol=1e-5)
+        np.testing.assert_allclose(fields["snow_depth"][3, 2:4], 1.5 / 250.0, atol=1e-5)
+        np.testing.assert_allclose(fields["snow_cover"][3, 2:4], 1.5 / 40.0, atol=1e-5)
 
         # Col 4 (water): 0-ULP untouched
         np.testing.assert_array_equal(fields["t_skin"][:, 4], t_skin[:, 4])

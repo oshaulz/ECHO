@@ -2090,10 +2090,11 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
             if (qr_k > q_tiny) {
                 Real d_r = Real(0.0), vtm = Real(0.0), vtn = Real(0.0);
                 compute_rain_fallspeed(qr_k, nr_k, rho, d_r, vtm, vtn);
-                // Morrison et al. (2009/2012) convective rain self-collection / breakup calibration
-                Real ec = (d_r < Real(1.10e-3))
+                // v5.4.3 (#367): Collisional breakup onset on mean-volume diameter Dv = 0.80 mm
+                // (equilibrium Dv_eq = 0.80 + ln(2)/2300 = 1.101 mm, matching WRF-P3 / Morrison 2012 / Seifert 2008).
+                Real ec = (d_r < Real(0.80e-3))
                               ? Real(1.0)
-                              : Kokkos::max(Real(-5.0), Real(2.0) - p3_fast_exp(Real(2300.0) * (d_r - Real(1.10e-3))));
+                              : Kokkos::max(Real(-5.0), Real(2.0) - p3_fast_exp(Real(2300.0) * (d_r - Real(0.80e-3))));
                 Real rate_sc = Real(5.78) * ec * rho * qr_k * dt_r;
                 Real nr_new = (rate_sc >= Real(0.0))
                                   ? (nr_k * p3_fast_exp(-rate_sc))

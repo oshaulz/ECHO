@@ -1224,6 +1224,12 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                                            : std::min(leg.duration_min, default_lh_min);
                 lh_cfg.duration_s = std::max(0.0, std::min(60.0, req_min)) * 60.0;
                 lh_cfg.end_time_s = leg_dur_s;
+                // v5.4.3 warm-leg de-stacking: on warm Legs 3-4 (or warm-started cycles), disable
+                // stratiform maintenance and trim cumulative convective warming cap 0.95 -> 0.65 K.
+                if (warm_started || lidx >= 2) {
+                    lh_cfg.enable_stratiform_maint = false;
+                    lh_cfg.max_cum_dth_k = 0.65;
+                }
                 if (leg_lh_iau.init(leg.lh_iau_radar, *grid, lh_cfg)) {
                     bool loaded_end = false;
                     if (has_moving_end) {
@@ -1324,7 +1330,10 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 mcfg_rad.nudge_weight =
                     (!is_warm_leg) ? 0.85
                                    : ((lidx + 1 < boost_legs.size()) ? 0.55 : 0.52);
-                if (is_warm_leg) mcfg_rad.stratiform_qv_weight = 0.0;
+                if (is_warm_leg) {
+                    mcfg_rad.stratiform_qv_weight = 0.0;
+                    mcfg_rad.core_qv_weight       = 0.25;
+                }
                 mcfg_rad.clear_air_z_min_m   = 800.0;
                 mcfg_rad.clear_air_qv_cap_rh = 0.85;
                 if (echo::io::apply_fused_radar_nudging(leg.mrms_goes, *grid, *ref, mcfg_rad, *state)) {

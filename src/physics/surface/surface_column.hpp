@@ -107,10 +107,24 @@ ECHO_INLINE Real compute_land_beta_evap(Real soil_avail, Real qs0, bool has_qs0,
                                                 Kokkos::min(Real(1.0),
                                                             (qs0 - theta_wilt) / Kokkos::max(Real(0.05), theta_fc - theta_wilt)))
                                   : Real(0.5);
-        // v5.4.2: Retire PHYS-S7a/S2b in-model bare-soil hydraulic wetness boost so soil-moisture
-        // calibration is strictly single-counted (handled once in prep S7b), eliminating the
-        // v5.3.9-v5.4.1 snow-free double-count while preserving prognostic w_dew & 0-ULP guards.
-        const Real beta_bare = Kokkos::min(beta_day, bare_wet);
+        // v5.4.3 F1a: Hydraulic bare-soil conductance floor 0.60 * bare_wet^1.5 recovers winter
+        // bare-soil Q2m on moist dormant soils without regressing arid/summer deserts (0.00 K,
+        // since 0.60 * bw^1.5 <= bw for all bw). Smoothly cold-gated over [273.15, 275.15] K
+        // so bare soil adjacent to partial snow does not induce freezing fog.
+        const Real beta_ctrl = Kokkos::min(beta_day, bare_wet);
+        const Real f_warm_bare = Kokkos::max(
+            Real(0.0), Kokkos::min(Real(1.0), (t_gnd_k - static_cast<Real>(phys::T0)) / Real(2.0)));
+        const Real beta_hyd = (has_qs0 && qs0 > Real(0.0))
+                                  ? (f_warm_bare * Real(0.60) * bare_wet * Kokkos::sqrt(bare_wet))
+                                  : Real(0.0);
+        Real beta_bare = Kokkos::max(beta_ctrl, beta_hyd);
+        if (apply_sw_gate && sw_dn_stom < Real(25.0)) {
+            // Smooth nocturnal soil-crust damping of bare-soil evaporation (dew qv1 > qs_s stays
+            // at 100% potential since compute_most_tile uses min(qv1, qs_s) = qs_s).
+            const Real f_day_b = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), sw_dn_stom / Real(25.0)));
+            const Real b_n     = Kokkos::min(beta_bare, Real(0.06));
+            beta_bare = b_n + f_day_b * (beta_bare - b_n);
+        }
         beta_land = (Real(1.0) - g) * beta_bare + g * beta_veg;
     }
     // v5.3.8 SEB-1a: Partial-snow sub-tile vapor consistency: melting 0 C snow patches
@@ -156,9 +170,11 @@ ECHO_INLINE SolverReal usda_soil_thermal_k(SolverReal q_moist, Real t_soil0_k,
            static_cast<SolverReal>(sp.k_sat - sp.k_dry) * Kokkos::sqrt(se_eff);
 }
 
-// Minimum SWE [mm] to activate the 2-layer prognostic snowpack (established snowpack, f_snow >= 0.48)
-// so thin partial snow cover (2 <= swe < 12 mm) never collapses ground heat capacity or clamps bare soil.
-ECHO_INLINE constexpr Real snow_2layer_min_swe() { return Real(12.0); }
+// v5.4.3 F3: Full-cover SWE threshold [mm] and synced minimum SWE [mm] to activate the 2-layer
+// prognostic snowpack (established snowpack, f_snow >= 0.48 -> 0.48 * 40.0 = 19.2 mm) so thin
+// partial snow cover (< 19.2 mm) never collapses ground heat capacity or clamps bare soil.
+ECHO_INLINE constexpr Real snow_full_cover_swe() { return Real(40.0); }
+ECHO_INLINE constexpr Real snow_2layer_min_swe() { return Real(19.2); }
 
 // ============================================================================
 // W3.1 / W3.4 Physical Helpers (Snowpack, 2-Source Canopy, Urban, FLake-lite)
@@ -285,6 +301,16 @@ ECHO_INLINE Real nocturnal_ctopo_u10_shelter(Real ctopo, Real hfx) {
     return Real(1.0) + f_sbl * (inv_sqrt_c - Real(1.0));
 }
 
+// v5.4.3 F4a: SBL-only ctopo surface-stress inflation factor:
+// strictly 1.0 in daytime CBL (hfx >= 0, eliminating double-counted daytime mountain drag with
+// TOFD/OGWD), smoothly ramping via C^1 Hermite to full ctopo in stable nocturnal SBL (hfx <= -8 W/m^2).
+ECHO_INLINE Real nocturnal_ctopo_stress_factor(Real ctopo, Real hfx) {
+    if (ctopo <= Real(1.0001) || hfx >= Real(0.0)) return Real(1.0);
+    const Real t_sbl = Kokkos::min(Real(1.0), (-hfx) / Real(8.0));
+    const Real f_sbl = t_sbl * t_sbl * (Real(3.0) - Real(2.0) * t_sbl);
+    return Real(1.0) + f_sbl * (ctopo - Real(1.0));
+}
+
 // v5.3.8 NCH-R4: Unified broadband surface albedo & emissivity shared identically across
 // radiation (CGridRadColumn, Gale3DRadColumnDev, rad_qdeim_project) and surface_column.hpp.
 ECHO_INLINE Real compute_surface_albedo(Real f_land, Real f_ice, Real f_wat,
@@ -305,7 +331,7 @@ ECHO_INLINE Real compute_surface_albedo(Real f_land, Real f_ice, Real f_wat,
                            : Real(0.0);
     const bool use_urban = (f_urb > Real(1.0e-4));
     const Real swe_pos = Kokkos::max(Real(0.0), swe);
-    const Real f_snow_raw = Kokkos::min(Real(1.0), swe_pos / Real(25.0));
+    const Real f_snow_raw = Kokkos::min(Real(1.0), swe_pos / snow_full_cover_swe());
     const Real f_snow = use_urban ? (f_snow_raw * (Real(1.0) - Real(0.5) * f_urb)) : f_snow_raw;
 
     const bool has_age = Kokkos::isfinite(snow_age_days) && (snow_age_days >= Real(0.0));
@@ -352,7 +378,7 @@ ECHO_INLINE Real compute_surface_emissivity(Real f_land, Real f_ice, Real f_wat,
                            ? Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), urban_frac))
                            : Real(0.0);
     const bool use_urban = (f_urb > Real(1.0e-4));
-    const Real f_snow_raw = Kokkos::min(Real(1.0), Kokkos::max(Real(0.0), swe) / Real(25.0));
+    const Real f_snow_raw = Kokkos::min(Real(1.0), Kokkos::max(Real(0.0), swe) / snow_full_cover_swe());
     const Real f_snow = use_urban ? (f_snow_raw * (Real(1.0) - Real(0.5) * f_urb)) : f_snow_raw;
     const Real f_snow_em = Kokkos::max(Real(0.0), (f_snow - Real(0.2)) / Real(0.8));
     const Real em_land_eff = em_land_base + f_snow_em * Kokkos::max(Real(0.0), Real(0.985) - em_land_base);
@@ -411,12 +437,13 @@ ECHO_INLINE Real compute_land_z0h(Real z0_m, Real f_snow, Real ustar_aero,
         const Real z0h_zil = z0_h_in * Kokkos::exp(-Real(0.4) * Real(0.1) * Kokkos::sqrt(re_star));
         return Kokkos::max(Real(1.0e-5), z0h_zil);
     }
+    // v5.4.3 F2: Hybrid Chen-Zhang/MYNN thermal roughness with c_zil in [0.05, 0.10] and
+    // physical molecular floor (1e-5 m), dropping the artificial 0.25*z0_h_in forest floor
+    // so winter forest Ra_2m rises +19% while keeping DOY=172 Summer Forest within +0.19 K.
     const Real h_can = z0_m / Real(0.07);
-    const Real c_zil = Kokkos::max(Real(0.05), Kokkos::min(Real(0.25), Kokkos::pow(Real(10.0), Real(-0.4) * h_can)));
+    const Real c_zil = Kokkos::max(Real(0.05), Kokkos::min(Real(0.10), Kokkos::pow(Real(10.0), Real(-0.4) * h_can)));
     const Real z0h_cz = z0_h_in * Kokkos::exp(-Real(0.4) * c_zil * Kokkos::sqrt(re_star));
-    const Real floor_nosnow = Kokkos::max(Real(0.25) * z0_h_in, Kokkos::min(z0_m, Real(0.015)));
-    const Real floor_eff = Kokkos::max((Real(1.0) - f_snow) * floor_nosnow, Real(0.25) * forest_val * z0_h_in);
-    return Kokkos::max(Real(1.0e-5), Kokkos::min(z0_m, Kokkos::max(z0h_cz, floor_eff)));
+    return Kokkos::max(Real(1.0e-5), Kokkos::min(z0_m, z0h_cz));
 }
 
 // v5.4.0: Moisture-aware urban/airport impervious-plus-infield evaporation floor:
@@ -445,12 +472,19 @@ ECHO_INLINE Real beljaars_w_gust(Real thv1_s, Real dthv) {
 
 // Single-layer urban canopy anthropogenic heat flux Q_f [W m^-2] (Sailor & Lu 2004 / WRF SLUCM):
 // 6 W/m^2 warm city-scale baseline + winter space-heating boost below 285 K (capped 25 W/m^2), scaled by urban_frac.
+// v5.4.3 F1b: Non-core suburban/airport tiles (fu <= 0.45) apply 0.6x Q_f scaling to prevent nocturnal
+// Ts > T_dew dew suppression, smoothly ramping to 1.0x in dense downtown cores (fu >= 0.75).
 ECHO_INLINE SolverReal compute_urban_qf(Real urban_frac, Real t_air_k) {
     const Real fu = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), urban_frac));
     if (fu <= Real(1.0e-4)) return SolverReal(0.0);
     const SolverReal heat_boost = SolverReal(0.4) * Kokkos::max(SolverReal(0.0), SolverReal(285.0) - static_cast<SolverReal>(t_air_k));
     const SolverReal qf_dense   = Kokkos::min(SolverReal(25.0), SolverReal(6.0) + heat_boost);
-    return static_cast<SolverReal>(fu) * qf_dense;
+    const SolverReal t_core = Kokkos::max(
+        SolverReal(0.0),
+        Kokkos::min(SolverReal(1.0), (static_cast<SolverReal>(fu) - SolverReal(0.45)) / SolverReal(0.30)));
+    const SolverReal s_core   = t_core * t_core * (SolverReal(3.0) - SolverReal(2.0) * t_core);
+    const SolverReal qf_scale = SolverReal(0.60) + SolverReal(0.40) * s_core;
+    return static_cast<SolverReal>(fu) * qf_dense * qf_scale;
 }
 
 struct TileFlux {
@@ -1102,7 +1136,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
         const bool use_urban = (f_urb > Real(1.0e-4));
 
         // Snow cover fraction (urban impervious areas experience partial snow clearing)
-        const Real f_snow_raw = Kokkos::min(Real(1.0), swe / Real(25.0));
+        const Real f_snow_raw = Kokkos::min(Real(1.0), swe / snow_full_cover_swe());
         const Real f_snow = use_urban ? (f_snow_raw * (Real(1.0) - Real(0.5) * f_urb)) : f_snow_raw;
         // Established winter snowpack (> 5 mm SWE) acts as a near-blackbody IR emitter (~0.985)
         Real f_snow_em = Kokkos::max(Real(0.0), (f_snow - Real(0.2)) / Real(0.8));
@@ -1502,12 +1536,13 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
                 }
             }
 
-            // v5.4.1: Nocturnal-only valley sheltering on u10_fac (1.0 in daytime CBL hfx >= 0,
-            // smoothly ramping to 1/sqrt(ctopo) in stable nocturnal SBL hfx < 0; 1:1 with unified/refresh).
-            const Real ctopo_sqrt = (ctopo > Real(1.0001)) ? Kokkos::sqrt(ctopo) : Real(1.0);
+            // v5.4.3 F4a: SBL-only ctopo stress inflation (1.0 in daytime CBL hfx >= 0, full ctopo
+            // in nocturnal SBL hfx <= -8 W/m^2) paired with nocturnal-only u10 valley sheltering.
+            const Real ctopo_tau  = nocturnal_ctopo_stress_factor(ctopo, tf.hfx);
+            const Real ctopo_sqrt = (ctopo_tau > Real(1.0001)) ? Kokkos::sqrt(ctopo_tau) : Real(1.0);
             tot_hfx     += f_land * tf.hfx;
             tot_lhfx    += f_land * tf.lhfx;
-            tot_cd_wspd += f_land * (tf.cd_wspd * ctopo);
+            tot_cd_wspd += f_land * (tf.cd_wspd * ctopo_tau);
             tot_ustar   += f_land * (tf.ustar * ctopo_sqrt);
             tot_t2    += f_land * tf.t2;
             tot_q2    += f_land * tf.q2;
@@ -1637,7 +1672,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             const Real z0h_gnd = compute_land_z0h(z0_gnd, f_snow, us_prev, true, Real(0.0));
 
             Real beta_gnd = compute_land_beta_evap(
-                col.soil_avail(), qs0_val, has_qsoil0, sw_dn_stom, !use_canopy, f_snow,
+                col.soil_avail(), qs0_val, has_qsoil0, sw_dn_stom, true, f_snow,
                 use_canopy ? Real(0.0) : gvf_val, sp.theta_wilt, sp.theta_fc, t_gnd_r);
             if (use_urban) {
                 const Real beta_urb_b = compute_urban_beta_base(qs0_val, has_qsoil0, sp.theta_wilt, sp.theta_fc);
@@ -2258,10 +2293,13 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             }
 
             // Composite land fluxes & T^4-weighted radiative skin temperature
-            const Real ctopo_sqrt   = (ctopo > Real(1.0001)) ? Kokkos::sqrt(ctopo) : Real(1.0);
             const Real hfx_land     = use_canopy ? (f_can * tf_veg.hfx     + (Real(1.0) - f_can) * tf_gnd.hfx)     : tf_gnd.hfx;
             const Real lhfx_land    = use_canopy ? (f_can * tf_veg.lhfx    + (Real(1.0) - f_can) * tf_gnd.lhfx)    : tf_gnd.lhfx;
-            const Real cd_wspd_land = (use_canopy ? (f_can * tf_veg.cd_wspd + (Real(1.0) - f_can) * tf_gnd.cd_wspd) : tf_gnd.cd_wspd) * ctopo;
+            // v5.4.3 F4a: SBL-only ctopo stress inflation (1.0 in daytime CBL hfx >= 0, full ctopo
+            // in nocturnal SBL hfx <= -8 W/m^2) paired with nocturnal-only u10 valley sheltering.
+            const Real ctopo_tau    = nocturnal_ctopo_stress_factor(ctopo, hfx_land);
+            const Real ctopo_sqrt   = (ctopo_tau > Real(1.0001)) ? Kokkos::sqrt(ctopo_tau) : Real(1.0);
+            const Real cd_wspd_land = (use_canopy ? (f_can * tf_veg.cd_wspd + (Real(1.0) - f_can) * tf_gnd.cd_wspd) : tf_gnd.cd_wspd) * ctopo_tau;
             const Real us_land      = (use_canopy ? (f_can * tf_veg.ustar   + (Real(1.0) - f_can) * tf_gnd.ustar)   : tf_gnd.ustar) * ctopo_sqrt;
             const Real t2_land   = use_canopy ? (f_can * tf_veg.t2      + (Real(1.0) - f_can) * tf_gnd.t2)      : tf_gnd.t2;
             const Real q2_land   = use_canopy ? (f_can * tf_veg.q2      + (Real(1.0) - f_can) * tf_gnd.q2)      : tf_gnd.q2;
@@ -2476,7 +2514,7 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
             if (Kokkos::isfinite(raw_u)) f_urb = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), raw_u));
         }
         const bool use_urban = (f_urb > Real(1.0e-4));
-        const Real f_snow_raw = Kokkos::min(Real(1.0), swe / Real(25.0));
+        const Real f_snow_raw = Kokkos::min(Real(1.0), swe / snow_full_cover_swe());
         const Real f_snow = use_urban ? (f_snow_raw * (Real(1.0) - Real(0.5) * f_urb)) : f_snow_raw;
         Real rho_sn = Real(200.0);
         if constexpr (has_rho_snow) {
@@ -2514,7 +2552,7 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
         const bool use_canopy = has_t_veg && (f_can > Real(0.01));
 
         const bool use_v5_z0sn = (gvf_val >= Real(0.0) || (soil_cls >= 1 && soil_cls <= 12) ||
-                                  use_canopy || use_urban || (has_t_snow0 && swe >= Real(12.0)));
+                                  use_canopy || use_urban || (has_t_snow0 && swe >= snow_2layer_min_swe()));
         const Real z0_snow = compute_z0_snow(col.z0_land(), forest_val, use_v5_z0sn);
         Real z0_eff = (Real(1.0) - f_snow) * col.z0_land() + f_snow * z0_snow;
         if (use_urban) {
@@ -2592,7 +2630,7 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
                                     : Real(0.0);
 
         Real beta_gnd = compute_land_beta_evap(
-            col.soil_avail(), qs0_val, has_qsoil0, sw_dn_stom, has_sw_any && !use_canopy, f_snow,
+            col.soil_avail(), qs0_val, has_qsoil0, sw_dn_stom, has_sw_any, f_snow,
             use_canopy ? Real(0.0) : gvf_val, sp.theta_wilt, sp.theta_fc, ts_l);
         if (use_urban) {
             const Real beta_urb_b = compute_urban_beta_base(qs0_val, has_qsoil0, sp.theta_wilt, sp.theta_fc);

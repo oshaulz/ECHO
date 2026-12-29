@@ -2809,6 +2809,443 @@ class TestPythonV5Pipeline(unittest.TestCase):
         leg_entry = colab_v53_prep_boost.make_boost_leg_entry(1, "obs.csv", "mrms_0100z.nc", "mrms_0000z.nc")
         self.assertEqual(leg_entry["fused_radar"], "")
 
+    def test_v543_bucket3_f1b_f2_f3_ims_and_cached_init_repair(self) -> None:
+        """Verify ECHO v5.4.3 Bucket 3 (#367/#369): F1b urban soil_avail + <=0.35 non-core cap,
+        F2 winter Grass/Crop z0_win (v2/v3/v4 + DOY=172 neutrality), F3 swe/40 snow cover,
+        IMS 1.5 mm fallback & stricter warm-margin check, and 0-ULP idempotent repair_v543_cached_init."""
+        import colab_v53_prep_boost
+
+        cyc_win = datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)  # DOY=339 Winter
+        cyc_sum = datetime(2026, 6, 21, 0, 0, tzinfo=timezone.utc)  # DOY=172 Summer Solstice
+
+        # (1) F2: _EARTHENV_SEASONAL_CLASSES + runtime LUT for pre-baked v2/v3 + v4 no double-apply + DOY=172 neutrality
+        lut_by_id = {row[0]: row for row in static_geo._EARTHENV_SEASONAL_CLASSES}
+        self.assertAlmostEqual(lut_by_id[6][2], 0.055, places=6)  # Grass z0_win: 0.025 -> 0.055
+        self.assertAlmostEqual(lut_by_id[7][2], 0.060, places=6)  # Crop z0_win: 0.030 -> 0.060
+        self.assertAlmostEqual(lut_by_id[6][1], 0.100, places=6)  # Grass z0_sum untouched
+        self.assertAlmostEqual(lut_by_id[7][1], 0.180, places=6)  # Crop z0_sum untouched
+
+        def _q_z0(val: float) -> int:
+            return int(np.clip(np.rint((np.log(np.clip(val, 0.0025, 1.648)) + 6.0) * (255.0 / 6.5)), 0, 255))
+
+        for src_tag, use_old_z0w in (
+            ("EarthEnv_1km_Consensus_Seasonal_v2", True),
+            ("EarthEnv_1km_Consensus_Seasonal_v3", True),
+            ("EarthEnv_1km_Consensus_Seasonal_v4", False),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                cdir = Path(td)
+                lat_1d = np.array([38.0, 42.0], dtype=np.float32)
+                lon_1d = np.array([-96.0, -92.0, -88.0, -84.0, -80.0], dtype=np.float32)
+                # Cols: 0=Decid(3), 1=Shrub(5), 2=Grass(6), 3=Crop(7), 4=Urban(9)
+                cls_ids = [3, 5, 6, 7, 9]
+                old_z0w = {3: 0.45, 5: 0.08, 6: 0.025, 7: 0.030, 9: 0.85}
+                shp = (2, 5)
+                z0_s_u8 = np.zeros(shp, dtype=np.uint8)
+                z0_w_u8 = np.zeros(shp, dtype=np.uint8)
+                so_s_u8 = np.zeros(shp, dtype=np.uint8)
+                so_w_u8 = np.zeros(shp, dtype=np.uint8)
+                al_s_u8 = np.zeros(shp, dtype=np.uint8)
+                al_w_u8 = np.zeros(shp, dtype=np.uint8)
+                vg_s_u8 = np.zeros(shp, dtype=np.uint8)
+                vg_w_u8 = np.zeros(shp, dtype=np.uint8)
+                dom_u8 = np.zeros(shp, dtype=np.uint8)
+                for ci, cid in enumerate(cls_ids):
+                    row = lut_by_id[cid]
+                    z0_s_u8[:, ci] = _q_z0(row[1])
+                    z0_w_u8[:, ci] = _q_z0(old_z0w[cid] if use_old_z0w else row[2])
+                    so_s_u8[:, ci] = int(round(row[3] * 250))
+                    so_w_u8[:, ci] = int(round(row[4] * 250))
+                    al_s_u8[:, ci] = int(round(row[7] * 250))
+                    al_w_u8[:, ci] = int(round(row[8] * 250))
+                    vg_s_u8[:, ci] = int(round(row[9] * 250))
+                    vg_w_u8[:, ci] = int(round(row[10] * 250))
+                    dom_u8[:, ci] = cid
+                np.savez_compressed(
+                    str(cdir / "na_landcover_1km.npz"),
+                    lat=lat_1d, lon=lon_1d,
+                    z0_sum_u8=z0_s_u8, z0_win_u8=z0_w_u8,
+                    soil_sum_u8=so_s_u8, soil_win_u8=so_w_u8,
+                    emiss_sum_u8=np.full(shp, 165, dtype=np.uint8),
+                    emiss_win_u8=np.full(shp, 120, dtype=np.uint8),
+                    alb_sum_u8=al_s_u8, alb_win_u8=al_w_u8,
+                    veg_sum_u8=vg_s_u8, veg_win_u8=vg_w_u8,
+                    dom_class_u8=dom_u8,
+                    source=np.array(src_tag),
+                )
+                lon2, lat2 = np.meshgrid(lon_1d, lat_1d)
+                lm2 = np.ones(shp, dtype=np.float32)
+                ht2 = np.full(shp, 200.0, dtype=np.float32)
+
+                # Airport/suburb urban_mask=1.0 on Grass (col 2) + dense downtown core on Urban (col 4)
+                urb_m = np.zeros(shp, dtype=np.float32)
+                urb_m[:, 2] = 1.0  # Grass-sited airport (earthenv_urban == 0 < 0.75 -> capped <= 0.35!)
+                urb_m[:, 4] = 1.0  # Dense downtown core (earthenv_urban == 1.0 >= 0.75 -> preserved >= 0.75!)
+
+                res_win_nourb = static_geo.classify_na_biome_surface_params(lat2, lon2, lm2, ht2, cache_dir=cdir, cycle_utc=cyc_win)
+                res_win_urb = static_geo.classify_na_biome_surface_params(lat2, lon2, lm2, ht2, urban_mask=urb_m, cache_dir=cdir, cycle_utc=cyc_win)
+                res_sum = static_geo.classify_na_biome_surface_params(lat2, lon2, lm2, ht2, cache_dir=cdir, cycle_utc=cyc_sum)
+
+                # F2 winter z0_land: Grass (col 2) ~0.055..0.060, Crop (col 3) ~0.060..0.070 (NOT 0.025/0.030!)
+                self.assertGreater(float(res_win_nourb["z0_land"][1, 2]), 0.050)
+                self.assertLess(float(res_win_nourb["z0_land"][1, 2]), 0.068)
+                self.assertGreater(float(res_win_nourb["z0_land"][1, 3]), 0.055)
+                self.assertLess(float(res_win_nourb["z0_land"][1, 3]), 0.078)
+                # Shrub (col 1) untouched at ~0.08..0.095
+                self.assertGreater(float(res_win_nourb["z0_land"][1, 1]), 0.075)
+                self.assertLess(float(res_win_nourb["z0_land"][1, 1]), 0.105)
+
+                # F2 DOY=172 Summer Solstice neutrality: Grass ~0.10, Crop ~0.18
+                self.assertAlmostEqual(float(res_sum["z0_land"][1, 2]), 0.10, delta=0.01)
+                self.assertAlmostEqual(float(res_sum["z0_land"][1, 3]), 0.18, delta=0.015)
+
+                # F1b: Non-core grass-sited airport (col 2) capped <= 0.35; downtown core (col 4) preserved >= 0.75!
+                self.assertLessEqual(float(res_win_urb["urban_frac"][1, 2]), 0.35 + 1e-6)
+                self.assertGreaterEqual(float(res_win_urb["urban_frac"][1, 4]), 0.75 - 1e-6)
+                # F1b: Urban soil_avail double-penalty REMOVED (grass airport keeps natural grass soil_avail!)
+                np.testing.assert_allclose(res_win_urb["soil_avail"][:, 2], res_win_nourb["soil_avail"][:, 2], atol=1e-6)
+
+                # F3 (static_geo): Snow burial uses swe/40.0 (at SWE=20 mm -> f_snow=0.50, not 0.80!)
+                swe20 = np.full(shp, 20.0, dtype=np.float32)
+                res_sn = static_geo.classify_na_biome_surface_params(lat2, lon2, lm2, ht2, snow_swe=swe20, cache_dir=cdir, cycle_utc=cyc_win)
+                z0_base = float(res_win_nourb["z0_land"][1, 2])
+                f_open = min(1.0, max(0.0, (0.35 - z0_base) / 0.25))
+                w_sn_40 = 0.5 * f_open
+                z0_exp_40 = float(np.exp((1.0 - w_sn_40) * np.log(z0_base) + w_sn_40 * np.log(0.015)))
+                self.assertAlmostEqual(float(res_sn["z0_land"][1, 2]), z0_exp_40, delta=0.002)
+
+        # (2) F3 (echo_prep.py): condition_snow_skin_and_topsoil uses swe / 40.0
+        water_m = np.array([[False, True]], dtype=bool)
+        f_ep = {
+            "snow_swe": np.array([[20.0, 0.0]], dtype=np.float32),
+            "t_soil": np.full((4, 1, 2), 277.15, dtype=np.float32),
+        }
+        echo_prep.condition_snow_skin_and_topsoil(
+            f_ep,
+            water_m,
+            np.array([[277.15, 280.0]], dtype=np.float32),
+            np.array([[275.0, 280.0]], dtype=np.float32),
+            np.array([[280.0, 280.0]], dtype=np.float32),
+        )
+        # f_sn = 20 / 40 = 0.5 -> t_soil[0] = 0.5*277.15 + 0.5*273.15 = 275.15 K (NOT 273.95 K from /25!)
+        self.assertAlmostEqual(float(f_ep["t_soil"][0, 0, 0]), 275.15, places=3)
+
+        # (3) #367 IMS fallback (prep/fetch_surface_analysis.py): 1.5 mm + stricter warm-margin check
+        ny_i, nx_i = 2, 4
+        lat_i = np.array([[51.0] * nx_i, [51.0] * nx_i], dtype=np.float32)  # Outside SNODAS
+        lon_i = np.array([[-105.0, -104.0, -103.0, -102.0]] * ny_i, dtype=np.float32)
+        lm_i = np.ones((ny_i, nx_i), dtype=np.float32)
+        ims_i = {
+            "lat": np.linspace(50.0, 52.0, 5, dtype=np.float64),
+            "lon": np.linspace(-106.0, -101.0, 6, dtype=np.float64),
+            "ims_code": np.full((5, 6), 4.0, dtype=np.float32),
+            "source": "IMS_TEST",
+        }
+        # Col 0: cold (-4 C) -> 1.5 mm; Col 1: warm margin (+0.25 C = 273.4 K > 273.15 K) -> skipped!
+        # Col 2: cold air (-1 C) over unfrozen root soil (+2.5 C = 275.65 K > 275.15 K) -> skipped!
+        # Col 3: cold deep pre-existing snow (50 mm) -> preserved 50 mm!
+        t2m_i = np.array([[269.15, 273.40, 272.15, 265.15]] * ny_i, dtype=np.float32)
+        tsk_i = t2m_i.copy()
+        ts_i = np.full((4, ny_i, nx_i), 272.5, dtype=np.float32)
+        ts_i[1, :, 2] = 275.65
+        swe_i = np.zeros((ny_i, nx_i), dtype=np.float32)
+        swe_i[:, 3] = 50.0
+        f_ims = {"land_mask": lm_i, "snow_swe": swe_i, "t2m": t2m_i, "t_skin": tsk_i, "t_soil": ts_i}
+        fetch_surface_analysis.stamp_ims_snodas_snow(f_ims, lat_i, lon_i, lm_i, ims_data=ims_i)
+        np.testing.assert_allclose(f_ims["snow_swe"][:, 0], 1.5, atol=1e-5)
+        np.testing.assert_allclose(f_ims["snow_cover"][:, 0], 1.5 / 40.0, atol=1e-5)
+        np.testing.assert_allclose(f_ims["snow_swe"][:, 1], 0.0, atol=1e-5)
+        np.testing.assert_allclose(f_ims["snow_swe"][:, 2], 0.0, atol=1e-5)
+        np.testing.assert_allclose(f_ims["snow_swe"][:, 3], 50.0, atol=1e-5)
+
+        # (4) Fast 0-ULP idempotent repair_v543_cached_init on cached v540, v541, AND v542 inits
+        #     (using a view-returning dataset backend to guard against in-place aliasing of uf_old / sa_old!)
+        class _ViewNCVar:
+            def __init__(self, arr: np.ndarray) -> None:
+                self._arr = np.asarray(arr, dtype=np.float32).copy()
+
+            @property
+            def shape(self):
+                return self._arr.shape
+
+            def __getitem__(self, item):
+                return self._arr[item]  # returns live view on [:]!
+
+            def __setitem__(self, item, val) -> None:
+                self._arr[item] = np.asarray(val, dtype=np.float32)
+
+        class _ViewNCDataset:
+            store: dict[str, dict] = {}
+
+            def __init__(self, path: str, mode: str = "r", **_kw) -> None:
+                self._key = str(path)
+                if mode == "w":
+                    _ViewNCDataset.store[self._key] = {"attrs": {}, "variables": {}}
+                self._rec = _ViewNCDataset.store[self._key]
+                object.__setattr__(self, "variables", self._rec["variables"])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return False
+
+            def createVariable(self, name: str, _dtype: str, _dims: tuple[str, ...]):
+                v = _ViewNCVar(np.zeros((1,), dtype=np.float32))
+                self._rec["variables"][name] = v
+                return v
+
+            def __getattr__(self, name: str):
+                attrs = object.__getattribute__(self, "_rec")["attrs"]
+                if name in attrs:
+                    return attrs[name]
+                raise AttributeError(name)
+
+            def __setattr__(self, name: str, value) -> None:
+                if name.startswith("_") or name == "variables":
+                    object.__setattr__(self, name, value)
+                else:
+                    object.__getattribute__(self, "_rec")["attrs"][name] = value
+
+        for src_ver in ("v540", "v541", "v542"):
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                init_p = td_p / f"echo_init_{src_ver}.nc"
+                ny, nx = 2, 5
+                # Row 0: lat=51 N (outside CONUS SNODAS); Row 1: lat=40 N (inside CONUS SNODAS)
+                lat_c = np.array([[51.0] * nx, [40.0] * nx], dtype=np.float32)
+                lon_c = np.array([[-100.0, -98.0, -96.0, -94.0, -92.0]] * ny, dtype=np.float32)
+                lm_c = np.ones((ny, nx), dtype=np.float32)
+                lm_c[:, 0] = 0.0  # Col 0 = water
+                # Cols: 0=water, 1=airport (f_urb=0.55, degraded soil_avail), 2=downtown (f_urb=0.85),
+                #       3=rural warm thin snow (3.5 mm, T2m=275.5 K), 4=rural cold/moderate snow (20.0 mm, T2m=268 K)
+                uf_c = np.array([[0.0, 0.55, 0.85, 0.0, 0.0]] * ny, dtype=np.float32)
+                sa_nat = np.array([[1.0, 0.45, 0.45, 0.55, 0.55]] * ny, dtype=np.float32)
+                sa_deg = sa_nat.copy()
+                sa_deg[:, 1] = (1.0 - 0.55) * 0.45 + 0.55 * 0.18  # v5.4.0-v5.4.2 double-degraded airport = 0.3015
+                sa_deg[:, 2] = (1.0 - 0.85) * 0.45 + 0.85 * 0.18  # v5.4.0-v5.4.2 double-degraded downtown = 0.2205
+                st_c = np.full((ny, nx), 4.0, dtype=np.float32)
+                q_raw = np.full((4, ny, nx), 0.20, dtype=np.float32)
+                q_raw[:, :, 0] = 0.0
+
+                if src_ver == "v540":
+                    w_wet_540 = np.clip((q_raw - np.float32(0.08)) / np.float32(0.10), 0.0, 1.0)
+                    s_isba = np.clip((q_raw - np.float32(0.06)) / np.float32(0.16), 0.0, 1.0)
+                    q_usda = np.float32(0.10) + s_isba * np.float32(0.26)
+                    wb = np.float32(0.35) * w_wet_540
+                    q_init = np.where(lm_c[None, :, :] >= 0.5, (1.0 - wb) * q_raw + wb * q_usda, 0.0).astype(np.float32)
+                    q2m_init = np.full((ny, nx), 0.012, dtype=np.float32)
+                    qv_init = np.full((3, ny, nx), 0.010, dtype=np.float32)
+                elif src_ver == "v541":
+                    w_wet_541 = np.clip((q_raw - np.float32(0.08)) / np.float32(0.10), 0.0, 1.0)
+                    w_sa_541 = np.clip((sa_deg - np.float32(0.25)) / np.float32(0.16), 0.0, 1.0)[None, :, :]
+                    s_isba = np.clip((q_raw - np.float32(0.06)) / np.float32(0.16), 0.0, 1.0)
+                    q_usda = np.float32(0.10) + s_isba * np.float32(0.26)
+                    wb = np.float32(0.50) * w_wet_541 * w_sa_541
+                    q_init = np.where(lm_c[None, :, :] >= 0.5, (1.0 - wb) * q_raw + wb * q_usda, 0.0).astype(np.float32)
+                    q2m_init = np.full((ny, nx), 0.012, dtype=np.float32)
+                    qv_init = np.full((3, ny, nx), 0.010, dtype=np.float32)
+                else:
+                    q_init = fetch_drivers.calibrate_driver_isba_to_usda_soil_moisture(
+                        q_raw, lm_c, soil_type=st_c, soil_avail=sa_deg, w_blend_max=0.70
+                    )
+                    q2m_init = np.full((ny, nx), 0.012 / (1.0 - 0.012), dtype=np.float32)
+                    qv_init = np.full((3, ny, nx), 0.010 / (1.0 - 0.010), dtype=np.float32)
+
+                swe_c = np.array([[0.0, 0.0, 0.0, 3.5, 20.0]] * ny, dtype=np.float32)
+                dep_c = (swe_c / 250.0).astype(np.float32)
+                cov_c = np.clip(swe_c / 25.0, 0.0, 1.0).astype(np.float32)  # old /25 cover (0.14 and 0.80)
+                t2m_c = np.array([[280.0, 282.0, 282.0, 275.5, 268.0]] * ny, dtype=np.float32)
+                tsk_c = np.where(swe_c > 0.0, np.minimum(273.15, t2m_c), t2m_c).astype(np.float32)
+                ts_c = np.full((4, ny, nx), 276.0, dtype=np.float32)
+                ts_c[0, :, 3] = 273.15
+
+                with _ViewNCDataset(str(init_p), "w") as ds:
+                    ds.source_model = "GDPS_15km"
+                    ds.v540_grid_z10 = np.int32(1)
+                    ds.v540_init_repaired = np.int32(1)
+                    if src_ver in ("v541", "v542"):
+                        ds.v541_init_repaired = np.int32(1)
+                    if src_ver == "v542":
+                        ds.v542_init_repaired = np.int32(1)
+                        ds.v542_binary_coast = np.int32(1)
+                        ds.v542_qv_mixing_ratio = np.int32(1)
+                        ds.v542_qsoil_s7b_applied = np.int32(1)
+                        ds.v542_qsoil_s7b_w_blend = np.float32(0.70)
+                    for k_v, arr_v in (
+                        ("lat", lat_c), ("lon", lon_c), ("land_mask", lm_c),
+                        ("sst", np.full((ny, nx), 280.0, dtype=np.float32)),
+                        ("t_skin", tsk_c), ("t2m", t2m_c), ("t_soil", ts_c),
+                        ("soil_type", st_c), ("soil_avail", sa_deg), ("urban_frac", uf_c),
+                        ("forest_frac", np.zeros((ny, nx), dtype=np.float32)),
+                        ("q_soil", q_init), ("q2m", q2m_init), ("qv", qv_init),
+                        ("snow_swe", swe_c), ("snow_depth", dep_c), ("snow_cover", cov_c),
+                        ("t_snow0", np.where(swe_c > 0.0, 272.0, 0.0).astype(np.float32)),
+                        ("t_snow1", np.where(swe_c > 0.0, 272.5, 0.0).astype(np.float32)),
+                    ):
+                        ds.variables[k_v] = _ViewNCVar(arr_v)
+
+                rep1 = colab_v53_prep_boost.repair_v543_cached_init(
+                    init_p, static_geo_dir=td_p / "empty_geo", dataset_cls=_ViewNCDataset
+                )
+                self.assertFalse(rep1["already_repaired"])
+                self.assertEqual(rep1["ims_warm_trimmed_cells"], 1)   # ONLY row 0 (51 N), col 3!
+                self.assertEqual(rep1["urban_capped_cells"], 2)       # Both rows col 1 (0.55 -> 0.35)!
+                self.assertGreaterEqual(rep1["qsoil_recalibrated_cells"], 4)
+
+                with _ViewNCDataset(str(init_p), "r") as ds:
+                    self.assertEqual(int(getattr(ds, "v541_init_repaired", 0)), 1)
+                    self.assertEqual(int(getattr(ds, "v542_init_repaired", 0)), 1)
+                    self.assertEqual(int(getattr(ds, "v543_init_repaired", 0)), 1)
+                    uf_a = np.asarray(ds.variables["urban_frac"][:], dtype=np.float32).copy()
+                    sa_a = np.asarray(ds.variables["soil_avail"][:], dtype=np.float32).copy()
+                    q_a = np.asarray(ds.variables["q_soil"][:], dtype=np.float32).copy()
+                    q2_a = np.asarray(ds.variables["q2m"][:], dtype=np.float32).copy()
+                    qv_a = np.asarray(ds.variables["qv"][:], dtype=np.float32).copy()
+                    swe_a = np.asarray(ds.variables["snow_swe"][:], dtype=np.float32).copy()
+                    cov_a = np.asarray(ds.variables["snow_cover"][:], dtype=np.float32).copy()
+                    tsk_a = np.asarray(ds.variables["t_skin"][:], dtype=np.float32).copy()
+
+                # Non-core airport capped <= 0.35; dense downtown core 0.85 preserved untouched!
+                np.testing.assert_allclose(uf_a[:, 1], 0.35, atol=1e-6)
+                np.testing.assert_allclose(uf_a[:, 2], 0.85, atol=1e-6)
+                # Urban double-penalty restored cleanly back to 0.45!
+                np.testing.assert_allclose(sa_a[:, 1:3], 0.45, atol=1e-4)
+                # q_soil matches exact single-count v5.4.2/v5.4.3 S7b with restored sa_nat (ZERO double-calibration!)
+                q_exp = fetch_drivers.calibrate_driver_isba_to_usda_soil_moisture(
+                    q_raw, lm_c, soil_type=st_c, soil_avail=sa_nat, w_blend_max=0.70
+                )
+                np.testing.assert_allclose(q_a, q_exp, atol=1e-4)
+                # ZERO double-conversion of q -> r!
+                np.testing.assert_allclose(q2_a, 0.012 / (1.0 - 0.012), atol=1e-6)
+                np.testing.assert_allclose(qv_a, 0.010 / (1.0 - 0.010), atol=1e-6)
+                # Snow trim: row 0 (51 N) col 3 cleared to 0.0 + warm t_skin restored;
+                # row 1 (40 N CONUS SNODAS) col 3 preserved at 3.5 mm with F3 snow_cover=3.5/40.0;
+                # col 4 (20 mm) preserved with F3 snow_cover=20.0/40.0=0.50!
+                self.assertEqual(float(swe_a[0, 3]), 0.0)
+                self.assertGreater(float(tsk_a[0, 3]), 274.5)
+                self.assertAlmostEqual(float(swe_a[1, 3]), 3.5, places=5)
+                self.assertAlmostEqual(float(cov_a[1, 3]), 3.5 / 40.0, places=5)
+                np.testing.assert_allclose(swe_a[:, 4], 20.0, atol=1e-5)
+                np.testing.assert_allclose(cov_a[:, 4], 0.50, atol=1e-5)
+
+                # Second call is 0-ULP bit-for-bit idempotent!
+                rep2 = colab_v53_prep_boost.repair_v543_cached_init(
+                    init_p, static_geo_dir=td_p / "empty_geo", dataset_cls=_ViewNCDataset
+                )
+                self.assertTrue(rep2["already_repaired"])
+                with _ViewNCDataset(str(init_p), "r") as ds:
+                    np.testing.assert_array_equal(np.asarray(ds.variables["soil_avail"][:], dtype=np.float32), sa_a)
+                    np.testing.assert_array_equal(np.asarray(ds.variables["urban_frac"][:], dtype=np.float32), uf_a)
+                    np.testing.assert_array_equal(np.asarray(ds.variables["q_soil"][:], dtype=np.float32), q_a)
+                    np.testing.assert_array_equal(np.asarray(ds.variables["q2m"][:], dtype=np.float32), q2_a)
+                    np.testing.assert_array_equal(np.asarray(ds.variables["qv"][:], dtype=np.float32), qv_a)
+                    np.testing.assert_array_equal(np.asarray(ds.variables["snow_swe"][:], dtype=np.float32), swe_a)
+                    np.testing.assert_array_equal(np.asarray(ds.variables["snow_cover"][:], dtype=np.float32), cov_a)
+
+        # (5) Verifier #378 regressions: _H5CompatDataset decodes bytes valid_time_utc (DOY=339 winter, NOT DOY=172!),
+        #     and local prep/.ne50m_cache dir is passed directly to rasterize_ne_urban_mask (0 network downloads!).
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cdir_h5 = td_p / "geo"
+            cdir_h5.mkdir(parents=True, exist_ok=True)
+            lat_h = np.array([40.0, 42.0], dtype=np.float32)
+            lon_h = np.array([-90.0, -88.0], dtype=np.float32)
+            shp_h = (2, 2)
+            np.savez_compressed(
+                str(cdir_h5 / "na_landcover_1km.npz"),
+                lat=lat_h, lon=lon_h,
+                z0_sum_u8=np.full(shp_h, _q_z0(0.18), dtype=np.uint8),
+                z0_win_u8=np.full(shp_h, _q_z0(0.030), dtype=np.uint8),
+                soil_sum_u8=np.full(shp_h, int(round(0.55 * 250)), dtype=np.uint8),
+                soil_win_u8=np.full(shp_h, int(round(0.25 * 250)), dtype=np.uint8),
+                emiss_sum_u8=np.full(shp_h, 175, dtype=np.uint8),
+                emiss_win_u8=np.full(shp_h, 112, dtype=np.uint8),
+                alb_sum_u8=np.full(shp_h, int(round(0.17 * 250)), dtype=np.uint8),
+                alb_win_u8=np.full(shp_h, int(round(0.22 * 250)), dtype=np.uint8),
+                veg_sum_u8=np.full(shp_h, int(round(0.85 * 250)), dtype=np.uint8),
+                veg_win_u8=np.full(shp_h, int(round(0.12 * 250)), dtype=np.uint8),
+                dom_class_u8=np.full(shp_h, 7, dtype=np.uint8),  # Cropland
+                source=np.array("EarthEnv_1km_Consensus_Seasonal_v2"),
+            )
+            h5_init = td_p / "echo_init_h5_bytes.nc"
+            lon2h, lat2h = np.meshgrid(lon_h, lat_h)
+            h5_store: dict[str, dict] = {
+                str(h5_init): {
+                    "attrs": {
+                        "source_model": np.bytes_(b"GDPS_15km"),
+                        "valid_time_utc": np.bytes_(b"2026-12-05T00:00:00Z"),
+                        "v540_grid_z10": np.int32(1),
+                        "v540_init_repaired": np.int32(1),
+                        "v541_init_repaired": np.int32(1),
+                        "v542_init_repaired": np.int32(1),
+                        "v542_binary_coast": np.int32(1),
+                        "v542_qv_mixing_ratio": np.int32(1),
+                        "v542_qsoil_s7b_applied": np.int32(1),
+                    },
+                    "vars": {
+                        "lat": _ViewNCVar(lat2h),
+                        "lon": _ViewNCVar(lon2h),
+                        "land_mask": _ViewNCVar(np.ones(shp_h, dtype=np.float32)),
+                        "h_topo": _ViewNCVar(np.full(shp_h, 250.0, dtype=np.float32)),
+                        "z0_land": _ViewNCVar(np.full(shp_h, 0.030, dtype=np.float32)),
+                        "soil_avail": _ViewNCVar(np.full(shp_h, 0.30, dtype=np.float32)),
+                        "albedo_land": _ViewNCVar(np.full(shp_h, 0.22, dtype=np.float32)),
+                        "emiss_land": _ViewNCVar(np.full(shp_h, 0.95, dtype=np.float32)),
+                        "gvf": _ViewNCVar(np.full(shp_h, 0.50, dtype=np.float32)),
+                        "urban_frac": _ViewNCVar(np.zeros(shp_h, dtype=np.float32)),
+                        "forest_frac": _ViewNCVar(np.zeros(shp_h, dtype=np.float32)),
+                        "lake_depth": _ViewNCVar(np.zeros(shp_h, dtype=np.float32)),
+                    },
+                }
+            }
+
+            class _FakeH5File:
+                def __init__(self, path: str, _mode: str = "r+") -> None:
+                    self._rec = h5_store[str(path)]
+                    self.attrs = self._rec["attrs"]
+
+                def __contains__(self, k: str) -> bool:
+                    return k in self._rec["vars"]
+
+                def __getitem__(self, k: str):
+                    return self._rec["vars"][k]
+
+                def close(self) -> None:
+                    pass
+
+            fake_h5py = type("_FakeH5py", (), {"File": _FakeH5File})()
+            with mock.patch.dict(sys.modules, {"netCDF4": None, "h5py": fake_h5py}):
+                rep_h5 = colab_v53_prep_boost.repair_v543_cached_init(
+                    h5_init, static_geo_dir=cdir_h5, dataset_cls=None
+                )
+            self.assertFalse(rep_h5["already_repaired"])
+            self.assertTrue(rep_h5["static_geo_refreshed"])
+            rec_h5 = h5_store[str(h5_init)]
+            self.assertEqual(int(rec_h5["attrs"]["v543_init_repaired"]), 1)
+            # DOY=339 winter Cropland: gvf ~0.20 (NOT summer ~0.82!), z0_land ~0.068 (NOT summer ~0.17!)
+            self.assertLess(float(rec_h5["vars"]["gvf"][:][0, 0]), 0.30)
+            self.assertGreater(float(rec_h5["vars"]["z0_land"][:][0, 0]), 0.055)
+            self.assertLess(float(rec_h5["vars"]["z0_land"][:][0, 0]), 0.085)
+
+            # _finalize_fresh_v543_init stamps v541/v542/v543 flags cleanly
+            init_f = td_p / "echo_init_fresh_v543.nc"
+            with _FakeNCDataset(str(init_f), "w") as ds:
+                ds.source_model = "GDPS_15km"
+                ds.createVariable("land_mask", "f4", ("y", "x"))[:] = np.ones((2, 2), dtype=np.float32)
+                ds.createVariable("t_soil", "f4", ("soil", "y", "x"))[:] = np.full((4, 2, 2), 282.0, dtype=np.float32)
+            colab_v53_prep_boost._finalize_fresh_v543_init(
+                init_f, static_geo_dir=td_p / "empty_geo", dataset_cls=_FakeNCDataset
+            )
+            with _FakeNCDataset(str(init_f), "r") as ds:
+                self.assertEqual(int(getattr(ds, "v541_init_repaired", 0)), 1)
+                self.assertEqual(int(getattr(ds, "v542_init_repaired", 0)), 1)
+                self.assertEqual(int(getattr(ds, "v543_init_repaired", 0)), 1)
+
+        # (6) Confirm fused_radar stays strictly "" in Boost manifest legs
+        leg_entry = colab_v53_prep_boost.make_boost_leg_entry(1, "obs.csv", "mrms_0100z.nc", "mrms_0000z.nc")
+        self.assertEqual(leg_entry["fused_radar"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

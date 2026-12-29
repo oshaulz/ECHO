@@ -386,6 +386,108 @@ class TestPipelineContracts(unittest.TestCase):
             if cell.get("cell_type") == "code":
                 ast.parse("".join(cell.get("source", [])), filename=f"echo_v542_colab.ipynb#cell{idx}")
 
+    def test_colab_v543_notebook_zero_h100_valid_json_ast_and_smart_cache_reuse(self) -> None:
+        import ast
+        import builtins
+
+        nb_path = SCRIPTS_DIR / "echo_v543_colab.ipynb"
+        self.assertTrue(nb_path.exists(), f"Missing {nb_path}")
+        raw = nb_path.read_text(encoding="utf-8")
+        nb = json.loads(raw)
+        self.assertIn("cells", nb)
+        self.assertGreaterEqual(len(nb["cells"]), 8)
+        h100_hits = re.findall(r"H100", raw, flags=re.IGNORECASE)
+        self.assertEqual(len(h100_hits), 0, f"Found forbidden 'H100' mentions in {nb_path}: {len(h100_hits)}")
+        joined_src = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
+        for tok in (
+            "runs_v543",
+            "echo_v543_runs",
+            "echo_v543_forecast.nc",
+            "v543_vs_hrrr_scorecard.json",
+            "v5.4.3",
+            "ECHO_V543_CFG",
+            '"--var-topo-scale", "350"',
+            "v540_lbc_cache",
+            "v540_init_cache",
+            "boost_obs_cache_v540",
+            "v540_grid_z10",
+            "v543_init_repaired",
+            "repair_v543_cached_init",
+            "BOOST_HOURS",
+        ):
+            self.assertIn(tok, joined_src, f"Missing expected v5.4.3 contract token {tok!r} in {nb_path}")
+        for forbidden in ("v538_lbc_cache", "boost_obs_cache_v538", "v539_case_cache", "ECHO_V542_CFG", "runs_v542"):
+            self.assertNotIn(forbidden, raw, f"Forbidden stale token {forbidden!r} in {nb_path}")
+
+        builtin_names = set(dir(builtins))
+
+        def _check_undef(tree: ast.AST, label: str) -> None:
+            def _collect_defs(node: ast.AST) -> set[str]:
+                defs: set[str] = set()
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        defs.add(child.name)
+                    elif isinstance(child, ast.Import):
+                        for a in child.names:
+                            defs.add(a.asname or a.name.split(".")[0])
+                    elif isinstance(child, ast.ImportFrom):
+                        for a in child.names:
+                            if a.name != "*":
+                                defs.add(a.asname or a.name)
+                    elif isinstance(child, ast.Name) and isinstance(child.ctx, (ast.Store, ast.Del)):
+                        defs.add(child.id)
+                    elif isinstance(child, ast.ExceptHandler) and child.name:
+                        defs.add(child.name)
+                    if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
+                                              ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                        defs |= _collect_defs(child)
+                return defs
+
+            def _scan(node: ast.AST, env: set[str]) -> list[str]:
+                local_env = set(env) | _collect_defs(node)
+                undef: list[str] = []
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
+                        if child.id not in local_env:
+                            undef.append(child.id)
+                    elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        fenv = set(local_env)
+                        args = child.args
+                        for a in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                            fenv.add(a.arg)
+                        if args.vararg:
+                            fenv.add(args.vararg.arg)
+                        if args.kwarg:
+                            fenv.add(args.kwarg.arg)
+                        undef.extend(_scan(child, fenv))
+                    elif isinstance(child, ast.Lambda):
+                        lenv = set(local_env)
+                        args = child.args
+                        for a in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                            lenv.add(a.arg)
+                        undef.extend(_scan(child, lenv))
+                    elif isinstance(child, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                        cenv = set(local_env)
+                        for gen in child.generators:
+                            for n in ast.walk(gen.target):
+                                if isinstance(n, ast.Name):
+                                    cenv.add(n.id)
+                        undef.extend(_scan(child, cenv))
+                    elif isinstance(child, ast.ClassDef):
+                        undef.extend(_scan(child, local_env))
+                    else:
+                        undef.extend(_scan(child, local_env))
+                return undef
+
+            missing = _scan(tree, builtin_names)
+            self.assertEqual(missing, [], f"Undefined names in {label}: {missing}")
+
+        for idx, cell in enumerate(nb["cells"]):
+            if cell.get("cell_type") == "code":
+                src_c = "".join(cell.get("source", []))
+                tree = ast.parse(src_c, filename=f"echo_v543_colab.ipynb#cell{idx}")
+                _check_undef(tree, f"echo_v543_colab.ipynb#cell{idx}")
+
 
 if __name__ == "__main__":
     unittest.main()

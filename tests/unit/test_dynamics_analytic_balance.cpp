@@ -3,6 +3,7 @@
 #include "core/state.hpp"
 #include "dynamics/dycore.hpp"
 #include "dynamics/gale/gale_3d.hpp"
+#include "dynamics/gale/gale_da.hpp"
 #include "dynamics/gale/gale_hazards.hpp"
 
 #include <Kokkos_Core.hpp>
@@ -365,6 +366,225 @@ void test_v542_gale3d_spectral_nudging_mass_conservation() {
                   "%, dp0=" + fmt_fix(dp0_hpa, 3) + " hPa");
 }
 
+// ============================================================================
+// 5. v5.4.3 Exact Nonlinear Hydrostatic Buoyancy (Formulation B / V2):
+//    0-Drift on +20 K & -15 K Airmasses + Unconditional Stability at alpha=0.50/0.55
+// ============================================================================
+void test_v543_exact_nonlinear_hydrostatic_pgf_and_stability() {
+    std::cout << "[Dyn 5] v5.4.3 Exact Nonlinear Hydrostatic Buoyancy (+20K/-15K 0-Drift & alpha=0.50/0.55 Stability)\n";
+
+    auto run_case = [](double dth_k, double alpha_si, int n_steps, bool use_davies, double w_seed,
+                       double& rebal_dp500_hpa, double& dp_sfc_hpa, double& max_w, bool& all_finite) {
+        echo::GridConfig gcfg;
+        gcfg.nx = 10; gcfg.ny = 10; gcfg.nz = 60; gcfg.n_ens = 1; gcfg.ng = 3;
+        gcfg.dx = 2000.0; gcfg.dy = 2000.0; gcfg.z_top = 32000.0;
+        gcfg.dz_stretch = 2.2;
+        gcfg.bc_x = use_davies ? echo::BoundaryType::Davies : echo::BoundaryType::Periodic;
+        gcfg.bc_y = use_davies ? echo::BoundaryType::Davies : echo::BoundaryType::Periodic;
+
+        echo::Grid grid(gcfg);
+        echo::ReferenceState ref(grid);
+        auto ref_theta = [](double z) {
+            constexpr double z_tr  = 11000.0;
+            constexpr double th0   = 280.0;
+            constexpr double th_tr = 325.0;
+            if (z <= z_tr) return th0 + (th_tr - th0) * std::pow(z / z_tr, 1.15);
+            return th_tr * std::exp((echo::phys::g / (echo::phys::cp * 216.0)) * (z - z_tr));
+        };
+        auto ref_qv = [](double z) { return 0.004 * std::exp(-z / 2200.0); };
+        ref.init_from_profile(grid, ref_theta, ref_qv, 101325.0);
+
+        echo::ModelConfig mcfg;
+        mcfg.dt = 60.0;
+        mcfg.rayleigh_depth = 6000.0;
+        mcfg.rayleigh_tau   = 300.0;
+        mcfg.davies_width   = 4;
+        mcfg.davies_tau     = 180.0;
+        mcfg.enable_turbulence   = false;
+        mcfg.enable_microphysics = false;
+        mcfg.enable_p3_ice       = false;
+
+        echo::GaleSettings gs;
+        gs.alpha_si = alpha_si;
+        gs.cheb_outer_iters = 8;
+        gs.n_fast_modes = 10;
+
+        echo::State state(gcfg);
+        state.init_moisture_from_ref(ref);
+
+        const int nz = gcfg.nz;
+        const int ng = gcfg.ng;
+        const int ny_t = gcfg.ny_tot();
+        const int nx_t = gcfg.nx_tot();
+        auto h_zs  = grid.host_z_s();
+        auto h_zw  = grid.host_z_w();
+        auto h_thb = ref.host_theta_bar();
+        auto h_pib = ref.host_pi_bar();
+        auto h_qvb = ref.host_qv_bar();
+
+        std::vector<double> thp_1d(static_cast<size_t>(nz), 0.0);
+        std::vector<double> pip_1d(static_cast<size_t>(nz), 0.0);
+        const double pi_sfc_target = std::pow(101325.0 / echo::phys::p0, echo::phys::Rd_cp);
+        int k500 = 0;
+        double best_p500_diff = 1.0e9;
+
+        for (int k = 0; k < nz; ++k) {
+            const double z = static_cast<double>(h_zs(k, ng, ng));
+            double w_taper = 1.0;
+            if (z > 12000.0) {
+                const double t = std::min(1.0, (z - 12000.0) / 6000.0);
+                w_taper = 0.5 * (1.0 + std::cos(echo::phys::pi_num * t));
+            }
+            thp_1d[static_cast<size_t>(k)] = dth_k * w_taper;
+        }
+        {
+            const double thv0 = (static_cast<double>(h_thb(0, ng, ng)) + thp_1d[0]) *
+                                (1.0 + echo::phys::rv_rd_m1 * static_cast<double>(h_qvb(0, ng, ng)));
+            const double dz0 = static_cast<double>(h_zs(0, ng, ng) - h_zw(0, ng, ng));
+            double pi_prev = pi_sfc_target - (echo::phys::g / (echo::phys::cp * thv0)) * dz0;
+            pip_1d[0] = pi_prev - static_cast<double>(h_pib(0, ng, ng));
+            for (int k = 1; k < nz; ++k) {
+                const double dzm = static_cast<double>(h_zs(k, ng, ng) - h_zs(k - 1, ng, ng));
+                const double thv_lo = (static_cast<double>(h_thb(k - 1, ng, ng)) + thp_1d[static_cast<size_t>(k - 1)]) *
+                                      (1.0 + echo::phys::rv_rd_m1 * static_cast<double>(h_qvb(k - 1, ng, ng)));
+                const double thv_hi = (static_cast<double>(h_thb(k, ng, ng)) + thp_1d[static_cast<size_t>(k)]) *
+                                      (1.0 + echo::phys::rv_rd_m1 * static_cast<double>(h_qvb(k, ng, ng)));
+                const double pi_k = pi_prev - (echo::phys::g / (echo::phys::cp * 0.5 * (thv_lo + thv_hi))) * dzm;
+                pip_1d[static_cast<size_t>(k)] = pi_k - static_cast<double>(h_pib(k, ng, ng));
+                pi_prev = pi_k;
+                const double p_hpa = 0.01 * echo::phys::p0 * std::pow(std::max(0.05, pi_k), echo::phys::cp / echo::phys::Rd);
+                if (std::abs(p_hpa - 500.0) < best_p500_diff) {
+                    best_p500_diff = std::abs(p_hpa - 500.0);
+                    k500 = k;
+                }
+            }
+        }
+
+        auto h_thp = Kokkos::create_mirror_view(state.theta_p);
+        auto h_pip = Kokkos::create_mirror_view(state.pi_p);
+        for (int k = 0; k < nz; ++k) {
+            for (int j = 0; j < ny_t; ++j) {
+                for (int i = 0; i < nx_t; ++i) {
+                    h_thp(0, k, j, i) = static_cast<echo::Real>(thp_1d[static_cast<size_t>(k)]);
+                    h_pip(0, k, j, i) = static_cast<echo::Real>(pip_1d[static_cast<size_t>(k)]);
+                }
+            }
+        }
+        Kokkos::deep_copy(state.theta_p, h_thp);
+        Kokkos::deep_copy(state.pi_p, h_pip);
+
+        if (use_davies) {
+            state.lbc.active = true;
+            state.lbc.u_tgt.set_constant(echo::Real(0.0));
+            state.lbc.v_tgt.set_constant(echo::Real(0.0));
+            state.lbc.w_tgt.set_constant(echo::Real(0.0));
+            echo::View3D<echo::Real> thp_t("dyn5.thp", nz, ny_t, nx_t);
+            echo::View3D<echo::Real> pip_t("dyn5.pip", nz, ny_t, nx_t);
+            echo::View3D<echo::Real> qv_t("dyn5.qv", nz, ny_t, nx_t);
+            auto ht = Kokkos::create_mirror_view(thp_t);
+            auto hp = Kokkos::create_mirror_view(pip_t);
+            auto hq = Kokkos::create_mirror_view(qv_t);
+            for (int k = 0; k < nz; ++k) {
+                for (int j = 0; j < ny_t; ++j) {
+                    for (int i = 0; i < nx_t; ++i) {
+                        ht(k, j, i) = static_cast<echo::Real>(thp_1d[static_cast<size_t>(k)]);
+                        hp(k, j, i) = static_cast<echo::Real>(pip_1d[static_cast<size_t>(k)]);
+                        hq(k, j, i) = h_qvb(k, j, i);
+                    }
+                }
+            }
+            Kokkos::deep_copy(thp_t, ht);
+            Kokkos::deep_copy(pip_t, hp);
+            Kokkos::deep_copy(qv_t, hq);
+            state.lbc.theta_p_tgt.copy_from("dyn5.thp", thp_t);
+            state.lbc.pi_p_tgt.copy_from("dyn5.pip", pip_t);
+            state.lbc.qv_tgt.copy_from("dyn5.qv", qv_t);
+        }
+
+        const int gjc = ng + gcfg.ny / 2;
+        const int gic = ng + gcfg.nx / 2;
+        auto eval_psfc_hpa = [&]() {
+            auto mp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.pi_p);
+            auto mt = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.theta_p);
+            const double thv0 = (static_cast<double>(h_thb(0, gjc, gic)) + static_cast<double>(mt(0, 0, gjc, gic))) *
+                                (1.0 + echo::phys::rv_rd_m1 * static_cast<double>(h_qvb(0, gjc, gic)));
+            const double pi0  = static_cast<double>(h_pib(0, gjc, gic)) + static_cast<double>(mp(0, 0, gjc, gic));
+            const double dz0  = static_cast<double>(h_zs(0, gjc, gic) - h_zw(0, gjc, gic));
+            const double pi_s = pi0 + (echo::phys::g / (echo::phys::cp * std::max(100.0, thv0))) * dz0;
+            return 0.01 * echo::phys::p0 * std::pow(std::max(0.05, pi_s), echo::phys::cp / echo::phys::Rd);
+        };
+        auto eval_p500_hpa = [&]() {
+            auto mp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.pi_p);
+            const double pi_k = static_cast<double>(h_pib(k500, gjc, gic)) + static_cast<double>(mp(0, k500, gjc, gic));
+            return 0.01 * echo::phys::p0 * std::pow(std::max(0.05, pi_k), echo::phys::cp / echo::phys::Rd);
+        };
+
+        const double psfc_0 = eval_psfc_hpa();
+        const double p500_0 = eval_p500_hpa();
+        echo::gale::hydrostatic_terrain_rebalance(grid, ref, state, false, /*anchor_surface=*/true);
+        rebal_dp500_hpa = eval_p500_hpa() - p500_0;
+
+        if (w_seed != 0.0) {
+            auto h_w = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.w);
+            for (int k = 1; k < nz; ++k) {
+                const double sgn = ((k & 1) == 0) ? 1.0 : -1.0;
+                for (int j = 0; j < gcfg.ny; ++j)
+                    for (int i = 0; i < gcfg.nx; ++i)
+                        h_w(0, k, ng + j, ng + i) = static_cast<echo::Real>(w_seed * sgn);
+            }
+            Kokkos::deep_copy(state.w, h_w);
+        }
+
+        echo::gale::Gale3DDycore dycore(grid, ref, mcfg, gs);
+        dycore.reset_mass_baselines(state);
+        all_finite = true;
+        max_w = 0.0;
+        for (int s = 0; s < n_steps; ++s) {
+            dycore.step(state, mcfg.dt);
+            auto h_w = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.w);
+            for (int k = 0; k <= nz; ++k) {
+                for (int j = ng; j < ng + gcfg.ny; ++j) {
+                    for (int i = ng; i < ng + gcfg.nx; ++i) {
+                        const double wv = static_cast<double>(h_w(0, k, j, i));
+                        if (!std::isfinite(wv)) { all_finite = false; return; }
+                        max_w = std::max(max_w, std::abs(wv));
+                    }
+                }
+            }
+        }
+        dp_sfc_hpa = eval_psfc_hpa() - psfc_0;
+    };
+
+    double r500 = 0.0, dp = 0.0, mw = 0.0;
+    bool fin = true;
+
+    // (5a) +20 K warm airmass over 3 hours (180 x 60 s): old linearized PGF plunged -3.255 hPa!
+    run_case(+20.0, 0.55, 180, true, 0.0, r500, dp, mw, fin);
+    check_law(fin && std::abs(r500) < 0.05 && std::abs(dp) < 0.05 && mw < 0.05,
+              "v5.4.3 exact nonlinear vertical PGF: +20 K warm airmass has < 0.05 hPa 3h drift",
+              "rebal_dP500=" + fmt_fix(r500, 4) + " hPa, dPsfc_3h=" + fmt_fix(dp, 4) +
+                  " hPa, max|w|=" + fmt_sci(mw));
+
+    // (5b) -15 K cold airmass over 3 hours (180 x 60 s): old linearized PGF plunged ~-2.0 hPa!
+    run_case(-15.0, 0.55, 180, true, 0.0, r500, dp, mw, fin);
+    check_law(fin && std::abs(r500) < 0.05 && std::abs(dp) < 0.05 && mw < 0.05,
+              "v5.4.3 exact nonlinear vertical PGF: -15 K cold airmass has < 0.05 hPa 3h drift",
+              "rebal_dP500=" + fmt_fix(r500, 4) + " hPa, dPsfc_3h=" + fmt_fix(dp, 4) +
+                  " hPa, max|w|=" + fmt_sci(mw));
+
+    // (5c) Unconditional acoustic stability at alpha=0.50 (+15 K, 2dz w_seed=1e-3): Formulation A blew up 9,660x!
+    run_case(+15.0, 0.50, 60, false, 1.0e-3, r500, dp, mw, fin);
+    check_law(fin && std::abs(dp) < 0.05 && mw < 0.05,
+              "v5.4.3 Formulation B unconditionally stable at alpha_si=0.50, +15 K (w_seed=1e-3)",
+              "dPsfc=" + fmt_fix(dp, 4) + " hPa, max|w|=" + fmt_sci(mw));
+
+    // (5d) Unconditional acoustic stability at alpha=0.55 (+45 K, 2dz w_seed=1e-3): Formulation A blew up 3,170x!
+    run_case(+45.0, 0.55, 60, false, 1.0e-3, r500, dp, mw, fin);
+    check_law(fin && std::abs(dp) < 0.05 && mw < 0.05,
+              "v5.4.3 Formulation B unconditionally stable at alpha_si=0.55, +45 K (w_seed=1e-3)",
+              "dPsfc=" + fmt_fix(dp, 4) + " hPa, max|w|=" + fmt_sci(mw));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -376,6 +596,7 @@ int main(int argc, char** argv) {
         test_curved_lcc_geodesic_curvature();
         test_hail_tracker_dt_stride_invariance();
         test_v542_gale3d_spectral_nudging_mass_conservation();
+        test_v543_exact_nonlinear_hydrostatic_pgf_and_stability();
     }
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::cout << "=== Summary: " << g_pass << " PASS, " << g_fail << " FAIL ("

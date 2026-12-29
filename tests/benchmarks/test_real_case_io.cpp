@@ -6243,8 +6243,8 @@ int main(int argc, char* argv[]) {
                     check(rimed_qi1 == 0.0 && rimed_qi2 > 5.0e-4 && rimed_zi2 > 0.0 &&
                               snow_qi1 > 1.0e-5 && snow_qi2 == 0.0 && snow_zi1 > 0.0 &&
                               damp_qr < 3.5e-3 &&
-                              sub_qr == 0.0 && sub_qi2 == 0.0 && cir_qi1 > 2.5e-4,
-                          "Tier-1.2 (15C-2): 2-cat/3M routing (Cat-2 hail / Cat-1 snow + zi1/zi2), two-sided damping, & sub-anvil precip removal under cirrus");
+                              sub_qr == 0.0 && sub_qi2 == 0.0 && cir_qi1 > 5.0e-5 && cir_qi1 < 2.0e-4,
+                          "Tier-1.2 (15C-2): 2-cat/3M routing (Cat-2 hail / Cat-1 snow + zi1/zi2), two-sided damping, & sub-anvil precip removal + 12 dBZ cirrus cap");
                 }
 
                 // [15D] GriddedDA 400..800m AGL wind floor & increment-only Helmholtz projection (zero k=0 recoil!)
@@ -8494,6 +8494,245 @@ int main(int argc, char* argv[]) {
                                   std::abs(b_snod[idx_clr] - 0.150f) < 1.0e-4f &&
                                   b_snod[idx_wat] == 0.0f,
                               "v5.3.7 (18G-3b): ForecastWriter full_prof lw_down/olr/p_sfc/mslp/snow_depth_m physics & Core-omission verified");
+                    }
+
+                    // (18H) v5.4.3 RadarSpin Split-3 (!is_wet +3..+8 dBZ ramp, cold-anvil 12 dBZ cap),
+                    //       LH-IAU clear_air_mod_min_dbz=15.0, and warm-leg de-stacking (core_qv_weight & seed_updraft_qc gate)
+                    {
+                        const std::string s3_nc = "/tmp/echo_test_v543_split3_radar.nc";
+                        echo::GridConfig scfg;
+                        scfg.nx = 8; scfg.ny = 6; scfg.nz = 10; scfg.ng = 3; scfg.n_ens = 1;
+                        scfg.dx = 2000.0; scfg.dy = 2000.0; scfg.z_top = 10000.0;
+                        echo::Grid sg(scfg);
+                        echo::ReferenceState sr(sg);
+                        sr.init_constant_N(sg, 286.0, 0.01);
+
+                        auto h_pb_s = sr.host_pi_bar();
+                        auto h_tb_s = sr.host_theta_bar();
+                        auto h_zs_s = sg.host_z_s();
+                        {
+                            int ncid = -1, dz = -1, dy = -1, dx = -1;
+                            int vz = -1, vlat = -1, vlon = -1, vdbz = -1, vbt = -1;
+                            nc_create(s3_nc.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid);
+                            nc_def_dim(ncid, "z", scfg.nz, &dz);
+                            nc_def_dim(ncid, "y", scfg.ny, &dy);
+                            nc_def_dim(ncid, "x", scfg.nx, &dx);
+                            const int d2[2] = {dy, dx};
+                            const int d3[3] = {dz, dy, dx};
+                            nc_def_var(ncid, "z", NC_FLOAT, 1, &dz, &vz);
+                            nc_def_var(ncid, "lat", NC_FLOAT, 2, d2, &vlat);
+                            nc_def_var(ncid, "lon", NC_FLOAT, 2, d2, &vlon);
+                            nc_def_var(ncid, "reflectivity", NC_FLOAT, 3, d3, &vdbz);
+                            nc_def_var(ncid, "goes_ir_bt", NC_FLOAT, 2, d2, &vbt);
+                            nc_enddef(ncid);
+
+                            std::vector<float> zv(static_cast<size_t>(scfg.nz));
+                            for (int k = 0; k < scfg.nz; ++k) {
+                                zv[static_cast<size_t>(k)] = static_cast<float>(h_zs_s(k, scfg.ng, scfg.ng));
+                            }
+                            nc_put_var_float(ncid, vz, zv.data());
+
+                            std::vector<float> latv(static_cast<size_t>(scfg.ny * scfg.nx));
+                            std::vector<float> lonv(static_cast<size_t>(scfg.ny * scfg.nx));
+                            std::vector<float> btv(static_cast<size_t>(scfg.ny * scfg.nx), 285.0f);
+                            for (int j = 0; j < scfg.ny; ++j) {
+                                const double yc = (j + 0.5 - 0.5 * scfg.ny) * scfg.dy;
+                                for (int i = 0; i < scfg.nx; ++i) {
+                                    const double xc = (i + 0.5 - 0.5 * scfg.nx) * scfg.dx;
+                                    double la = 0.0, lo = 0.0, mf = 1.0, cf_p = 0.0;
+                                    sg.proj.xy_to_latlon(xc, yc, la, lo, mf, cf_p);
+                                    latv[static_cast<size_t>(j * scfg.nx + i)] = static_cast<float>(la);
+                                    lonv[static_cast<size_t>(j * scfg.nx + i)] = static_cast<float>(lo);
+                                    // Col i=2: cold GOES cirrus BT=225 K over confirmed clear air
+                                    if (i == 2) btv[static_cast<size_t>(j * scfg.nx + i)] = 225.0f;
+                                }
+                            }
+                            nc_put_var_float(ncid, vlat, latv.data());
+                            nc_put_var_float(ncid, vlon, lonv.data());
+                            nc_put_var_float(ncid, vbt, btv.data());
+
+                            // Col i=0: halo obs=8 dBZ (excess +8 -> heavy damping w=0.85)
+                            // Col i=1: halo obs=8 dBZ (excess +2 -> untouched!)
+                            // Col i=2: clear-air obs=-99 dBZ + cold GOES cirrus (capped to 12 dBZ, optics kept!)
+                            // Col i=3: is_wet obs=35 dBZ (excess +7 < +10 -> NOT damped!)
+                            // Col i=4: is_wet obs=40 dBZ (empty bg -> seed_updraft_qc fires)
+                            // Col i=5: is_wet obs=40 dBZ (mature bg >= 0.5*tgt -> seed_updraft_qc skipped)
+                            // Col i=6,7: clear-air obs=0 dBZ (for LH-IAU clear_air_mod_min_dbz=15.0 check)
+                            std::vector<float> dbzv(static_cast<size_t>(scfg.nz * scfg.ny * scfg.nx), 0.0f);
+                            for (int k = 0; k < scfg.nz; ++k) {
+                                for (int j = 0; j < scfg.ny; ++j) {
+                                    for (int i = 0; i < scfg.nx; ++i) {
+                                        float v = 0.0f;
+                                        if (i == 0 || i == 1) v = 8.0f;
+                                        else if (i == 2) v = -99.0f;
+                                        else if (i == 3) v = 35.0f;
+                                        else if (i == 4 || i == 5) v = 40.0f;
+                                        dbzv[static_cast<size_t>((k * scfg.ny + j) * scfg.nx + i)] = v;
+                                    }
+                                }
+                            }
+                            nc_put_var_float(ncid, vdbz, dbzv.data());
+                            nc_close(ncid);
+                        }
+
+                        auto make_s3_state = [&]() {
+                            echo::State s(scfg);
+                            s.init_moisture_from_ref(sr);
+                            s.sfc.init_defaults(285.0f, 285.0f);
+                            auto h_qr  = Kokkos::create_mirror_view(s.qr);
+                            auto h_nr  = Kokkos::create_mirror_view(s.nr);
+                            auto h_qi  = Kokkos::create_mirror_view(s.qi);
+                            auto h_ni  = Kokkos::create_mirror_view(s.ni);
+                            auto h_qv  = Kokkos::create_mirror_view(s.qv);
+                            auto h_thp = Kokkos::create_mirror_view(s.theta_p);
+                            Kokkos::deep_copy(h_qr, echo::StorageReal(0.0f));
+                            Kokkos::deep_copy(h_nr, echo::StorageReal(0.0f));
+                            Kokkos::deep_copy(h_qi, echo::StorageReal(0.0f));
+                            Kokkos::deep_copy(h_ni, echo::StorageReal(0.0f));
+                            Kokkos::deep_copy(h_thp, echo::Real(0.0));
+
+                            const int kw_rain = 2; // ~2.5 km AGL (warm rain)
+                            const int kw_ice  = 7; // ~7.5 km AGL (cold cirrus T < 253 K)
+                            for (int j = 0; j < scfg.ny; ++j) {
+                                const int gj = scfg.ng + j;
+                                // Ensure kw_rain is warm (285 K) and kw_ice is cold (< 240 K) BEFORE setting qv!
+                                const double pi_r = static_cast<double>(h_pb_s(kw_rain, gj, scfg.ng));
+                                const double p_r  = double(echo::phys::p0) * std::pow(pi_r, double(echo::phys::cp) / double(echo::phys::Rd));
+                                const double rho_r = p_r / (double(echo::phys::Rd) * 285.0);
+                                const double thp_r = 285.0 / pi_r - static_cast<double>(h_tb_s(kw_rain, gj, scfg.ng));
+
+                                const double pi_i = static_cast<double>(h_pb_s(kw_ice, gj, scfg.ng));
+                                const double p_i  = double(echo::phys::p0) * std::pow(pi_i, double(echo::phys::cp) / double(echo::phys::Rd));
+                                const double rho_i = p_i / (double(echo::phys::Rd) * 235.0);
+                                const double thp_i = 235.0 / pi_i - static_cast<double>(h_tb_s(kw_ice, gj, scfg.ng));
+                                for (int i = 0; i < scfg.nx; ++i) {
+                                    h_thp(0, kw_rain, gj, scfg.ng + i) = static_cast<echo::Real>(thp_r);
+                                    h_thp(0, kw_ice,  gj, scfg.ng + i) = static_cast<echo::Real>(thp_i);
+                                }
+                                // Set low-RH background (60%) for core_qv test and high-RH (95%) at i=6 for LH-IAU clear-air test
+                                for (int k = 0; k < scfg.nz; ++k) {
+                                    const double pk = static_cast<double>(h_pb_s(k, gj, scfg.ng));
+                                    const double pp = double(echo::phys::p0) * std::pow(pk, double(echo::phys::cp) / double(echo::phys::Rd));
+                                    for (int i = 0; i < scfg.nx; ++i) {
+                                        const double Tk = (static_cast<double>(h_tb_s(k, gj, scfg.ng)) +
+                                                           static_cast<double>(h_thp(0, k, gj, scfg.ng + i))) * pk;
+                                        const double qsk = qsat_w(Tk, pp);
+                                        const double rh0 = (i == 6) ? 0.95 : 0.60;
+                                        h_qv(0, k, gj, scfg.ng + i) = static_cast<echo::Real>(rh0 * qsk);
+                                    }
+                                }
+
+                                double q_val = 0.0, n_val = 0.0;
+                                // Col 0: 16 dBZ rain over 8 dBZ halo (+8 dBZ excess)
+                                echo::radar_p3::invert_dbz_to_p3_rain(16.0, rho_r, q_val, n_val);
+                                h_qr(0, kw_rain, gj, scfg.ng + 0) = echo::StorageReal(static_cast<float>(q_val));
+                                h_nr(0, kw_rain, gj, scfg.ng + 0) = echo::StorageReal(static_cast<float>(n_val));
+                                // Col 1: 10 dBZ rain over 8 dBZ halo (+2 dBZ <= +3 dBZ)
+                                echo::radar_p3::invert_dbz_to_p3_rain(10.0, rho_r, q_val, n_val);
+                                h_qr(0, kw_rain, gj, scfg.ng + 1) = echo::StorageReal(static_cast<float>(q_val));
+                                h_nr(0, kw_rain, gj, scfg.ng + 1) = echo::StorageReal(static_cast<float>(n_val));
+                                // Col 2: 22 dBZ unrimed cold cirrus over -99 dBZ clear air
+                                echo::radar_p3::invert_dbz_to_p3_ice(22.0, rho_i, 0.0, q_val, n_val, 300.0, 235.0, 0.0);
+                                h_qi(0, kw_ice, gj, scfg.ng + 2) = echo::StorageReal(static_cast<float>(q_val));
+                                h_ni(0, kw_ice, gj, scfg.ng + 2) = echo::StorageReal(static_cast<float>(n_val));
+                                // Col 3: 42 dBZ rain over 35 dBZ is_wet (+7 dBZ < +10 dBZ)
+                                echo::radar_p3::invert_dbz_to_p3_rain(42.0, rho_r, q_val, n_val);
+                                h_qr(0, kw_rain, gj, scfg.ng + 3) = echo::StorageReal(static_cast<float>(q_val));
+                                h_nr(0, kw_rain, gj, scfg.ng + 3) = echo::StorageReal(static_cast<float>(n_val));
+                                // Col 5: mature rain >= 0.70 * tgt(40 dBZ) -> seed_updraft_qc must skip
+                                echo::radar_p3::invert_dbz_to_p3_rain(40.0, rho_r, q_val, n_val);
+                                h_qr(0, kw_rain, gj, scfg.ng + 5) = echo::StorageReal(static_cast<float>(0.75 * q_val));
+                                h_nr(0, kw_rain, gj, scfg.ng + 5) = echo::StorageReal(static_cast<float>(echo::radar_p3::diagnose_mp_nr(0.75 * q_val, rho_r)));
+                                // Col 6: 19 dBZ false rain aloft over 0 dBZ clear air (for LH-IAU 15 dBZ check)
+                                echo::radar_p3::invert_dbz_to_p3_rain(19.0, rho_r, q_val, n_val);
+                                h_qr(0, kw_rain, gj, scfg.ng + 6) = echo::StorageReal(static_cast<float>(q_val));
+                                h_nr(0, kw_rain, gj, scfg.ng + 6) = echo::StorageReal(static_cast<float>(n_val));
+                            }
+                            Kokkos::deep_copy(s.qr, h_qr);
+                            Kokkos::deep_copy(s.nr, h_nr);
+                            Kokkos::deep_copy(s.qi, h_qi);
+                            Kokkos::deep_copy(s.ni, h_ni);
+                            Kokkos::deep_copy(s.qv, h_qv);
+                            Kokkos::deep_copy(s.theta_p, h_thp);
+                            return s;
+                        };
+
+                        echo::State s_s3_25 = make_s3_state();
+                        echo::State s_s3_55 = make_s3_state();
+                        const int gjc = scfg.ng + 3;
+                        const int kw_rain = 2, kw_ice = 7;
+                        double qr0_pre = 0.0, qr1_pre = 0.0, qi2_pre = 0.0, qr3_pre = 0.0, qv4_pre = 0.0;
+                        {
+                            auto h_qr_pre = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_s3_25.qr);
+                            auto h_qi_pre = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_s3_25.qi);
+                            auto h_qv_pre = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_s3_25.qv);
+                            qr0_pre = static_cast<double>(static_cast<float>(h_qr_pre(0, kw_rain, gjc, scfg.ng + 0)));
+                            qr1_pre = static_cast<double>(static_cast<float>(h_qr_pre(0, kw_rain, gjc, scfg.ng + 1)));
+                            qi2_pre = static_cast<double>(static_cast<float>(h_qi_pre(0, kw_ice,  gjc, scfg.ng + 2)));
+                            qr3_pre = static_cast<double>(static_cast<float>(h_qr_pre(0, kw_rain, gjc, scfg.ng + 3)));
+                            qv4_pre = static_cast<double>(h_qv_pre(0, kw_rain, gjc, scfg.ng + 4));
+                        }
+
+                        echo::io::FusedRadarConfig fc_25{}, fc_55{};
+                        fc_25.nudge_weight = 0.55; fc_25.stratiform_qv_weight = 0.0; fc_25.core_qv_weight = 0.25;
+                        fc_55.nudge_weight = 0.55; fc_55.stratiform_qv_weight = 0.0; fc_55.core_qv_weight = 0.55;
+
+                        const bool ok_25 = echo::io::apply_fused_radar_nudging(s3_nc, sg, sr, fc_25, s_s3_25);
+                        const bool ok_55 = echo::io::apply_fused_radar_nudging(s3_nc, sg, sr, fc_55, s_s3_55);
+
+                        auto h_qr_p = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_s3_25.qr);
+                        auto h_qi_p = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_s3_25.qi);
+                        auto h_qc_p = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_s3_25.qc);
+                        auto h_qv_25 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_s3_25.qv);
+                        auto h_qv_55 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_s3_55.qv);
+
+                        const double qr0_pos = static_cast<double>(static_cast<float>(h_qr_p(0, kw_rain, gjc, scfg.ng + 0)));
+                        const double qr1_pos = static_cast<double>(static_cast<float>(h_qr_p(0, kw_rain, gjc, scfg.ng + 1)));
+                        const double qi2_pos = static_cast<double>(static_cast<float>(h_qi_p(0, kw_ice,  gjc, scfg.ng + 2)));
+                        const double qr3_pos = static_cast<double>(static_cast<float>(h_qr_p(0, kw_rain, gjc, scfg.ng + 3)));
+                        const double qc4_pos = static_cast<double>(static_cast<float>(h_qc_p(0, kw_rain, gjc, scfg.ng + 4)));
+                        const double qc5_pos = static_cast<double>(static_cast<float>(h_qc_p(0, kw_rain, gjc, scfg.ng + 5)));
+                        const double dqv_25  = static_cast<double>(h_qv_25(0, kw_rain, gjc, scfg.ng + 4)) - qv4_pre;
+                        const double dqv_55  = static_cast<double>(h_qv_55(0, kw_rain, gjc, scfg.ng + 4)) - qv4_pre;
+
+                        // Verify Split-3:
+                        //  - Col 0 (+8 dBZ halo excess): qr damped by ~85% (qr_pos / qr_pre ~ 0.15)
+                        //  - Col 1 (+2 dBZ halo excess): untouched (qr_pos == qr_pre)
+                        //  - Col 2 (cold anvil cirrus 22 dBZ over -99 dBZ): capped to 12 dBZ (0 < qi_pos < 0.35*qi_pre)
+                        //  - Col 3 (is_wet 42 vs 35 dBZ, +7 < +10): untouched (qr_pos == qr_pre)
+                        check(ok_25 && ok_55 &&
+                                  qr0_pos < 0.25 * qr0_pre &&
+                                  std::abs(qr1_pos - qr1_pre) <= 1.0e-7 &&
+                                  qi2_pos > 1.0e-7 && qi2_pos < 0.40 * qi2_pre &&
+                                  std::abs(qr3_pos - qr3_pre) <= 1.0e-7,
+                              "v5.4.3 (18H-1): RadarSpin Split-3 damps +8 dBZ halo (w=0.85), preserves <=+3 dBZ halo & is_wet <+10 dBZ, and caps cold-anvil cirrus to 12 dBZ");
+
+                        // Verify warm-leg de-stacking: core_qv_weight=0.25 vs 0.55 and seed_updraft_qc gating
+                        const double qv_ratio = (dqv_55 > 1.0e-8) ? (dqv_25 / dqv_55) : 0.0;
+                        check(qc4_pos > 1.0e-6 && qc5_pos <= 1.0e-9 &&
+                                  qv_ratio > 0.40 && qv_ratio < 0.50,
+                              "v5.4.3 (18H-2): Warm-leg core_qv_weight=0.25 scales qv increment & seed_updraft_qc gates on q_bg < 0.5*(qr_tgt+qi_tgt)");
+
+                        // Verify LH-IAU default clear_air_mod_min_dbz == 15.0 suppresses a 19 dBZ false storm over 0 dBZ clear air
+                        echo::io::LatentHeatingIAUConfig lh_def_cfg{};
+                        echo::State s_lh = make_s3_state();
+                        double qv6_lh0 = 0.0;
+                        {
+                            auto h_qv_lh0 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_lh.qv);
+                            qv6_lh0 = static_cast<double>(h_qv_lh0(0, kw_rain, gjc, scfg.ng + 6));
+                        }
+                        echo::io::RadarLatentHeatingIAU lh_s3;
+                        lh_def_cfg.duration_s = 1800.0;
+                        lh_def_cfg.end_time_s = 1800.0;
+                        const bool ok_lh_init = lh_s3.init(s3_nc, sg, lh_def_cfg);
+                        const bool ok_lh_step = ok_lh_init && lh_s3.apply_step(600.0, 60.0, sg, sr, s_lh);
+                        auto h_qv_lh1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_lh.qv);
+                        const double dqv_clr19 = static_cast<double>(h_qv_lh1(0, kw_rain, gjc, scfg.ng + 6)) - qv6_lh0;
+                        std::remove(s3_nc.c_str());
+
+                        check(std::abs(lh_def_cfg.clear_air_mod_min_dbz - 15.0) < 1.0e-9 &&
+                                  ok_lh_step && dqv_clr19 < -1.0e-6,
+                              "v5.4.3 (18H-3): LH-IAU clear_air_mod_min_dbz=15.0 default dries 19 dBZ false storm over MRMS clear air");
                     }
                 }
             }

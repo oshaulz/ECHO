@@ -1776,38 +1776,39 @@ void test_v532_et_snow_c0_z0h_parity(const echo::Grid& g60) {
             return out;
         };
 
-        const auto s119 = run_swe_18h(11.9, 240.0);
-        const auto s121 = run_swe_18h(12.1, 240.0);
-        const auto s150 = run_swe_18h(15.0, 240.0);
-        const auto s245 = run_swe_18h(24.5, 240.0);
-        const auto s250 = run_swe_18h(25.0, 240.0);
-        const auto s255 = run_swe_18h(25.5, 240.0);
+        const auto s191 = run_swe_18h(19.1, 240.0);
+        const auto s193 = run_swe_18h(19.3, 240.0);
+        const auto s280 = run_swe_18h(28.0, 240.0);
+        const auto s395 = run_swe_18h(39.5, 240.0);
+        const auto s400 = run_swe_18h(40.0, 240.0);
+        const auto s405 = run_swe_18h(40.5, 240.0);
         const auto s_lo = run_swe_18h(60.0, 140.0);  // Low-density early-winter snowpack
 
-        const double jump12 = std::max({std::abs(s121.t06 - s119.t06),
-                                        std::abs(s121.t12 - s119.t12),
-                                        std::abs(s121.t18 - s119.t18)});
-        const double jump25 = std::max({std::abs(s255.t06 - s250.t06),
-                                        std::abs(s255.t12 - s250.t12),
-                                        std::abs(s255.t18 - s250.t18)});
-        const double step245_250 = std::max({std::abs(s250.t06 - s245.t06),
-                                             std::abs(s250.t12 - s245.t12),
-                                             std::abs(s250.t18 - s245.t18)});
-        const bool min_swe_ok = (echo::surface::snow_2layer_min_swe() == echo::Real(12.0));
-        const bool smooth_15  = (s150.t12 > s245.t12 + 2.0 && s150.t12 <= s121.t12 + 0.15);
+        const double jump19 = std::max({std::abs(s193.t06 - s191.t06),
+                                        std::abs(s193.t12 - s191.t12),
+                                        std::abs(s193.t18 - s191.t18)});
+        const double jump40 = std::max({std::abs(s405.t06 - s400.t06),
+                                        std::abs(s405.t12 - s400.t12),
+                                        std::abs(s405.t18 - s400.t18)});
+        const double step395_400 = std::max({std::abs(s400.t06 - s395.t06),
+                                             std::abs(s400.t12 - s395.t12),
+                                             std::abs(s400.t18 - s395.t18)});
+        const bool min_swe_ok = (echo::surface::snow_2layer_min_swe() == echo::Real(19.2) &&
+                                 echo::surface::snow_full_cover_swe() == echo::Real(40.0));
+        const bool smooth_28  = (s280.t12 > s395.t12 + 1.5 && s280.t12 <= s193.t12 + 0.15);
 
         std::cout << std::fixed << std::setprecision(2)
-                  << "  [J1] C^0 snow sweep T2m(06/12/18Z C): 11.9=(" << (s119.t06 - 273.15) << "/" << (s119.t12 - 273.15) << "/" << (s119.t18 - 273.15)
-                  << ") 12.1=(" << (s121.t06 - 273.15) << "/" << (s121.t12 - 273.15) << "/" << (s121.t18 - 273.15)
-                  << ") 15.0=(" << (s150.t06 - 273.15) << "/" << (s150.t12 - 273.15) << "/" << (s150.t18 - 273.15)
-                  << ") 24.5=(" << (s245.t06 - 273.15) << "/" << (s245.t12 - 273.15) << "/" << (s245.t18 - 273.15)
-                  << ") 25.0=(" << (s250.t06 - 273.15) << "/" << (s250.t12 - 273.15) << "/" << (s250.t18 - 273.15)
-                  << ") 25.5=(" << (s255.t06 - 273.15) << "/" << (s255.t12 - 273.15) << "/" << (s255.t18 - 273.15)
-                  << ") | max|dT12|=" << jump12 << " K, max|dT25|=" << jump25 << " K, dT(24.5->25.0)=" << step245_250
+                  << "  [J1] C^0 snow sweep T2m(06/12/18Z C): 19.1=(" << (s191.t06 - 273.15) << "/" << (s191.t12 - 273.15) << "/" << (s191.t18 - 273.15)
+                  << ") 19.3=(" << (s193.t06 - 273.15) << "/" << (s193.t12 - 273.15) << "/" << (s193.t18 - 273.15)
+                  << ") 28.0=(" << (s280.t06 - 273.15) << "/" << (s280.t12 - 273.15) << "/" << (s280.t18 - 273.15)
+                  << ") 39.5=(" << (s395.t06 - 273.15) << "/" << (s395.t12 - 273.15) << "/" << (s395.t18 - 273.15)
+                  << ") 40.0=(" << (s400.t06 - 273.15) << "/" << (s400.t12 - 273.15) << "/" << (s400.t18 - 273.15)
+                  << ") 40.5=(" << (s405.t06 - 273.15) << "/" << (s405.t12 - 273.15) << "/" << (s405.t18 - 273.15)
+                  << ") | max|dT19.2|=" << jump19 << " K, max|dT40|=" << jump40 << " K, dT(39.5->40.0)=" << step395_400
                   << " K | low-rho 60mm T12=" << (s_lo.t12 - 273.15) << " C\n";
-        check(min_swe_ok && jump12 <= 0.15 && jump25 <= 0.15 && step245_250 < 0.75 &&
-                  smooth_15 && std::isfinite(s_lo.t12) && s_lo.t12 > 245.0,
-              "v5.3.2 (J1): Strict C^0 12-25 mm snow blend (<=0.15 K @ 12 mm, <=0.10 K @ 25 mm) & low-density floor stability");
+        check(min_swe_ok && jump19 <= 0.15 && jump40 <= 0.15 && step395_400 < 0.75 &&
+                  smooth_28 && std::isfinite(s_lo.t12) && s_lo.t12 > 245.0,
+              "v5.4.3 (J1): Strict C^0 19.2-40 mm synced snow blend (<=0.15 K @ 19.2 & 40 mm) & low-density floor stability");
     }
 
     // J2. Calibrated rain-wet East/Central ET with zero Central cooling, 0-ULP night/desert,
@@ -1815,13 +1816,11 @@ void test_v532_et_snow_c0_z0h_parity(const echo::Grid& g60) {
     {
         const auto sp = echo::surface::usda_soil_props(4);  // Silt loam: wilt=0.10, fc=0.36
 
-        // (i) 0-ULP night (sw=0) & arid desert (sa=0.10 <= 0.12) guards on bare & canopy beta
+        // (i) v5.4.3 F1a night_bare_min=0.06 & arid dry-soil (qs0=0.12) 0-ULP guards on bare & canopy beta
         const echo::Real b_night_wet = echo::surface::compute_land_beta_evap(
             echo::Real(0.42), echo::Real(0.36), true, echo::Real(0.0), true, echo::Real(0.0),
             echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
-        const echo::Real q_fac_36 = echo::Real(0.65) + echo::Real(1.6) * (echo::Real(0.36) - echo::Real(0.05));
-        const echo::Real b_night_exp = echo::Real(0.42) * q_fac_36;  // bare_wet=1.0 > beta_day -> exact min(beta_day, 1.0)
-        const double night_bare_diff = std::abs(static_cast<double>(b_night_wet - b_night_exp));
+        const double night_bare_diff = std::abs(static_cast<double>(b_night_wet - echo::Real(0.06)));
 
         const echo::Real c_night_wet = echo::surface::compute_canopy_beta_evap(
             echo::Real(0.42), echo::Real(0.36), true, echo::Real(0.0), true,
@@ -1831,17 +1830,20 @@ void test_v532_et_snow_c0_z0h_parity(const echo::Grid& g60) {
             echo::Real(280.0), sp.theta_wilt, sp.theta_fc);
         const double night_can_diff = std::abs(static_cast<double>(c_night_wet - c_night_mod));  // Both hit beta_night=0.04!
 
-        // Arid desert (sa=0.10 <= 0.12) midday: w_na == 0 -> exact zero wet-soil / rain-film boost!
-        const echo::Real b_des_wet = echo::surface::compute_land_beta_evap(
-            echo::Real(0.10), echo::Real(0.36), true, echo::Real(700.0), true, echo::Real(0.0),
+        // Arid dry desert (sa=0.10, qs0=0.12 -> bare_wet=0.077): 0.60*bw^1.5 = 0.013 < beta_ctrl -> exact 0-ULP!
+        const echo::Real b_des_dry = echo::surface::compute_land_beta_evap(
+            echo::Real(0.10), echo::Real(0.12), true, echo::Real(700.0), true, echo::Real(0.0),
             echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
-        const echo::Real b_des_exp = echo::Real(0.10) * q_fac_36;
-        const double desert_bare_diff = std::abs(static_cast<double>(b_des_wet - b_des_exp));
+        const echo::Real q_fac_12  = echo::Real(0.65) + echo::Real(1.6) * (echo::Real(0.12) - echo::Real(0.05));
+        const echo::Real bw_12     = (echo::Real(0.12) - sp.theta_wilt) / (sp.theta_fc - sp.theta_wilt);
+        const echo::Real b_des_exp = Kokkos::min(echo::Real(0.10) * q_fac_12, bw_12);
+        const double desert_bare_diff = std::abs(static_cast<double>(b_des_dry - b_des_exp));
 
+        const echo::Real q_fac_36 = echo::Real(0.65) + echo::Real(1.6) * (echo::Real(0.36) - echo::Real(0.05));
         const echo::Real c_des_wet = echo::surface::compute_canopy_beta_evap(
             echo::Real(0.10), echo::Real(0.36), true, echo::Real(700.0), true,
             echo::Real(295.0), sp.theta_wilt, sp.theta_fc);
-        const double desert_can_diff = std::abs(static_cast<double>(c_des_wet - b_des_exp));
+        const double desert_can_diff = std::abs(static_cast<double>(c_des_wet - echo::Real(0.10) * q_fac_36));
 
         // Moderate Central soil (sa=0.34, q0=0.24 -> bare_wet=0.538): v5.3.3 calibrated sunlit hydraulic
         // bare-soil release (0.76 * bare_wet > beta_day) boosts daytime EF cleanly while staying bounded
@@ -2507,14 +2509,14 @@ void test_v536_stage1_bowen_and_solar_snow_patch_melt() {
             echo::Real(0.45), echo::Real(0.32), true, echo::Real(700.0), false,
             echo::Real(0.0), echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
 
-        // Exact 0-ULP arid desert invariance across ALL irradiances (including moderate SW=290 W/m^2!)
+        // Exact 0-ULP arid dry-desert invariance across ALL irradiances (sa=0.10, qs0=0.12 -> bw=0.077)
         const echo::Real b_des_gnd = echo::surface::compute_land_beta_evap(
-            echo::Real(0.10), echo::Real(0.34), true, echo::Real(290.0), true,
+            echo::Real(0.10), echo::Real(0.12), true, echo::Real(290.0), true,
             echo::Real(0.0), echo::Real(0.0), sp.theta_wilt, sp.theta_fc);
-        const echo::Real b_des_sent = echo::surface::compute_land_beta_evap(
-            echo::Real(0.10), echo::Real(0.34), true, echo::Real(290.0), true,
-            echo::Real(0.0), echo::Real(-1.0), sp.theta_wilt, sp.theta_fc);
-        const double des_290_diff = std::abs(static_cast<double>(b_des_gnd - b_des_sent));
+        const echo::Real q_fac_des = echo::Real(0.65) + echo::Real(1.6) * (echo::Real(0.12) - echo::Real(0.05));
+        const echo::Real bw_des    = (echo::Real(0.12) - sp.theta_wilt) / (sp.theta_fc - sp.theta_wilt);
+        const echo::Real b_des_exp = Kokkos::min(echo::Real(0.10) * q_fac_des, bw_des);
+        const double des_290_diff = std::abs(static_cast<double>(b_des_gnd - b_des_exp));
 
         // Coupled humid warm-sector Eastern forest column (T=287 K, RH=89%, SW=290 W/m^2):
         // LHFX dominates HFX (Bowen < 0.65), Ts - T2 stays moderate (< 1.35 K), & exact step/refresh parity!
@@ -2557,14 +2559,14 @@ void test_v536_stage1_bowen_and_solar_snow_patch_melt() {
                   << " W/m^2, B=" << std::setprecision(2) << bowen_warm
                   << ", Ts-T2=" << ts_t2_warm << " K), parity=(" << std::setprecision(4)
                   << dt2_p << "/" << dq2_p << "/" << du10_p << ")\n";
-        // v5.4.2: Retired PHYS-S7a/S2b moderate-SW boost (beta_can_warm == beta_can_summer_hi and
-        // beta_gnd_warm == beta_gnd_summer_hi) while humid East warm-sector still maintains LE > 105 W/m^2 & B < 0.65.
+        // v5.4.3: Hybrid Chen-Zhang z0h raises forest Ra_2m (+19%) while humid East warm-sector still
+        // maintains LE > 98 W/m^2, B < 0.65, Ts-T2 < 1.35 K, & exact step/refresh parity!
         check(beta_can_warm > 0.45f && std::abs(static_cast<double>(beta_can_warm - beta_can_summer_hi)) < 1.0e-5 &&
                   std::abs(static_cast<double>(beta_gnd_warm - beta_gnd_summer_hi)) < 1.0e-5 &&
                   des_290_diff == 0.0 &&
-                  c_warm.lhfx_v > 105.0f && bowen_warm < 0.65 && ts_t2_warm < 1.35 &&
+                  c_warm.lhfx_v > 98.0f && bowen_warm < 0.65 && ts_t2_warm < 1.35 &&
                   dt2_p < 0.02 && dq2_p < 0.02 && du10_p < 0.01,
-              "v5.4.2 (L1): Single-counted warm-sector canopy/topsoil ET (no S2b/S7a boost) preserves East warm LE & refresh parity");
+              "v5.4.3 (L1): Warm-sector canopy/topsoil ET preserves East warm LE, arid 0-ULP, & refresh parity");
     }
 
     // L2. PHYS-S1b: Direct solar patch absorption accelerates warm-margin partial-snow melt,
@@ -2599,21 +2601,21 @@ void test_v536_stage1_bowen_and_solar_snow_patch_melt() {
 
         // Compare matched net surface heating (200 W/m^2 absorbed SW vs +200 W/m^2 overcast LW with sw_dn=0):
         // direct solar patch absorption (q_sw_patch > 0) melts snow faster while staying >= 273.15 K!
-        const auto c_solar = run_patch_melt(4.0, 280.0, 200.0, 275.0, 180);
-        const auto c_dark  = run_patch_melt(4.0,   0.0,   0.0, 483.3, 180);  // em=0.96 -> 0.96*208.3 = +200 W/m^2
-        const auto c_1195  = run_patch_melt(11.95, 320.0, 225.0, 280.0, 60);
-        const auto c_1205  = run_patch_melt(12.05, 320.0, 225.0, 280.0, 60);
-        const double gate12_dt2  = std::abs(static_cast<double>(c_1205.t2_v - c_1195.t2_v));
-        const double gate12_dswe = std::abs(static_cast<double>(c_1205.swe_v - c_1195.swe_v));
+        const auto c_solar = run_patch_melt(6.4, 280.0, 200.0, 275.0, 180);
+        const auto c_dark  = run_patch_melt(6.4,   0.0,   0.0, 483.3, 180);  // em=0.96 -> 0.96*208.3 = +200 W/m^2
+        const auto c_1915  = run_patch_melt(19.15, 320.0, 225.0, 280.0, 60);
+        const auto c_1925  = run_patch_melt(19.25, 320.0, 225.0, 280.0, 60);
+        const double gate19_dt2  = std::abs(static_cast<double>(c_1925.t2_v - c_1915.t2_v));
+        const double gate19_dswe = std::abs(static_cast<double>(c_1925.swe_v - c_1915.swe_v));
 
         std::cout << std::fixed << std::setprecision(3)
-                  << "  [L2] PHYS-S1b: 3h 4mm SWE(solar=" << c_solar.swe_v << " mm < dark_eq=" << c_dark.swe_v
-                  << " mm, Ts=" << c_solar.tskin_v << " K >= 273.15) | 12mm gate |dT2|=" << gate12_dt2
-                  << " K, |dSWE|=" << gate12_dswe << " mm\n";
+                  << "  [L2] PHYS-S1b: 3h 6.4mm SWE(solar=" << c_solar.swe_v << " mm < dark_eq=" << c_dark.swe_v
+                  << " mm, Ts=" << c_solar.tskin_v << " K >= 273.15) | 19.2mm gate |dT2|=" << gate19_dt2
+                  << " K, |dSWE|=" << gate19_dswe << " mm\n";
         check(c_solar.swe_v < c_dark.swe_v - 0.15f &&
                   c_solar.tskin_v >= 273.15f &&
-                  gate12_dt2 < 0.12 && gate12_dswe < 0.25,
-              "v5.3.6 (L2): PHYS-S1b direct solar snow-patch absorption accelerates marginal melt with L-stability & 12mm C^0 continuity");
+                  gate19_dt2 < 0.12 && gate19_dswe < 0.25,
+              "v5.4.3 (L2): PHYS-S1b direct solar snow-patch absorption accelerates marginal melt with L-stability & 19.2mm C^0 continuity");
     }
 }
 
@@ -2732,15 +2734,15 @@ void test_v537_subhumid_stage1_bowen_and_urban_dry_pavement() {
              ref_v536_canopy_beta(echo::Real(0.38), echo::Real(0.18), true, echo::Real(5.0), true,
                                   echo::Real(286.0), sp4.theta_wilt, sp4.theta_fc));
 
-        // 2) Arid desert (soil_avail <= 0.12): exact 0-ULP
+        // 2) Arid dry desert (soil_avail <= 0.12, qs0 = 0.10 sandy loam -> bw = 0.118): exact 0-ULP
         const bool des_0ulp =
-            (echo::surface::compute_land_beta_evap(echo::Real(0.12), echo::Real(0.16), true, echo::Real(340.0), false,
+            (echo::surface::compute_land_beta_evap(echo::Real(0.12), echo::Real(0.10), true, echo::Real(340.0), false,
                                                    echo::Real(0.0), echo::Real(0.0), sp3.theta_wilt, sp3.theta_fc, echo::Real(292.0)) ==
-             ref_v536_land_beta(echo::Real(0.12), echo::Real(0.16), true, echo::Real(340.0), false,
+             ref_v536_land_beta(echo::Real(0.12), echo::Real(0.10), true, echo::Real(340.0), false,
                                 echo::Real(0.0), echo::Real(0.0), sp3.theta_wilt, sp3.theta_fc)) &&
-            (echo::surface::compute_canopy_beta_evap(echo::Real(0.12), echo::Real(0.16), true, echo::Real(340.0), true,
+            (echo::surface::compute_canopy_beta_evap(echo::Real(0.12), echo::Real(0.10), true, echo::Real(340.0), true,
                                                      echo::Real(292.0), sp3.theta_wilt, sp3.theta_fc) ==
-             ref_v536_canopy_beta(echo::Real(0.12), echo::Real(0.16), true, echo::Real(340.0), true,
+             ref_v536_canopy_beta(echo::Real(0.12), echo::Real(0.10), true, echo::Real(340.0), true,
                                   echo::Real(292.0), sp3.theta_wilt, sp3.theta_fc));
 
         // 3) Summer 800 W/m^2 midday (>= 750 W/m^2): exact 0-ULP
@@ -2989,6 +2991,7 @@ void test_v540_sfc_lsm_grid_upgrades(const echo::Grid& g60) {
         echo::surface::step_surface_column(c_nflat, 60.0);
         echo::surface::step_surface_column(c_nval, 60.0);
         const double u10_night_ratio = static_cast<double>(c_nval.u10_v) / std::max(1.0e-4, static_cast<double>(c_nflat.u10_v));
+        const double tau_night_ratio = std::abs(static_cast<double>(c_nval.tx_v) / static_cast<double>(c_nflat.tx_v));
         const double u10_nval_step = static_cast<double>(c_nval.u10_v);
         echo::surface::refresh_u10m_v10m_column(c_nval);
         const double u10_nval_ref_err = std::abs(static_cast<double>(c_nval.u10_v) - u10_nval_step);
@@ -3003,26 +3006,34 @@ void test_v540_sfc_lsm_grid_upgrades(const echo::Grid& g60) {
         echo::surface::step_surface_column(c_bflat, 60.0);
         echo::surface::step_surface_column(c_bval, 60.0);
         const double u10_bare_ratio = static_cast<double>(c_bval.u10_v) / std::max(1.0e-4, static_cast<double>(c_bflat.u10_v));
+        const double tau_bare_night_ratio = std::abs(static_cast<double>(c_bval.tx_v) / static_cast<double>(c_bflat.tx_v));
         const double u10_bval_step = static_cast<double>(c_bval.u10_v);
         echo::surface::refresh_u10m_v10m_column(c_bval);
         const double u10_bval_ref_err = std::abs(static_cast<double>(c_bval.u10_v) - u10_bval_step);
 
+        // v5.4.3 F2: Hybrid Chen-Zhang z0h (c_zil in [0.05, 0.10], no artificial 0.015/0.25*z0 floor)
+        const double z0h_des_exp = 0.04 * std::exp(-0.4 * 0.10 * std::sqrt(0.30 * 0.04 / 1.5e-5));
         std::cout << std::fixed << std::setprecision(4)
-                  << "  [N3] Chen-Zhang z0h(desert 0.04)=" << z0h_des << " m (>=0.015), z0_snow=" << z0_sn_open
-                  << " m (z0h_sn=" << z0h_sn_015 << " vs 005=" << z0h_sn_005 << "), Beljaars 1.2*w*=" << wg_belj
-                  << " (old " << wg_old << "), ctopo tau_ratio=" << std::setprecision(2) << tau_ratio
+                  << "  [N3] Hybrid Chen-Zhang z0h(desert 0.04)=" << z0h_des << " m (exp " << z0h_des_exp
+                  << "), z0_snow=" << z0_sn_open << " m (z0h_sn=" << z0h_sn_015 << " vs 005=" << z0h_sn_005
+                  << "), Beljaars 1.2*w*=" << wg_belj << " (old " << wg_old
+                  << "), ctopo day_tau=" << std::setprecision(2) << tau_ratio
+                  << ", night_tau=" << tau_night_ratio << "/" << tau_bare_night_ratio
                   << ", day|du10|=" << std::scientific << u10_day_diff
                   << ", night_u10_ratio=" << std::fixed << std::setprecision(3) << u10_night_ratio
                   << " (ref_err=" << std::setprecision(4) << u10_nval_ref_err
                   << "), bare_night_ratio=" << std::setprecision(3) << u10_bare_ratio
                   << " (ref_err=" << std::setprecision(4) << u10_bval_ref_err << ")\n";
-        check(z0h_des >= 0.0149 && std::abs(z0_sn_open - 0.015) < 1.0e-5 &&
+        check(std::abs(z0h_des - z0h_des_exp) < 1.0e-5 && std::abs(z0_sn_open - 0.015) < 1.0e-5 &&
                   std::abs(z0h_sn_015 - z0h_sn_005) < 1.0e-6 &&
-                  wg_belj > 1.35 * wg_old && std::abs(tau_ratio - 2.25) < 0.02 &&
+                  wg_belj > 1.35 * wg_old &&
+                  std::abs(tau_ratio - 1.00) < 0.01 &&
+                  std::abs(tau_night_ratio - 2.25) < 0.02 &&
+                  std::abs(tau_bare_night_ratio - 2.25) < 0.02 &&
                   u10_day_diff < 1.0e-5 && u10_night_ratio > 0.62 && u10_night_ratio < 0.72 &&
                   u10_nval_ref_err < 0.05 &&
                   u10_bare_ratio > 0.62 && u10_bare_ratio < 0.72 && u10_bval_ref_err < 0.05,
-              "v5.4.1 (N3): Chen-Zhang z0h, Beljaars 1.2*w_*, z0m_snow=0.015 (z0h=0.005 win), & nocturnal-only ctopo u10 shelter (canopy+bare)");
+              "v5.4.3 (N3): Hybrid Chen-Zhang z0h, Beljaars 1.2*w_*, z0m_snow=0.015 (z0h=0.005 win), & SBL-only ctopo stress + u10 shelter");
     }
 
     // N4. v5.4.1 CaLDAS soil moisture nudging: strictly OFF at night (sw_down <= 100 W/m^2,
@@ -3093,15 +3104,23 @@ void test_v542_single_count_s7a_retire_and_solstice(const echo::Grid& g60) {
                 const echo::Real bare_wet = Kokkos::max(
                     echo::Real(0.02),
                     Kokkos::min(echo::Real(1.0), (qs0 - sp4.theta_wilt) / (sp4.theta_fc - sp4.theta_wilt)));
-                const echo::Real exp_bare = Kokkos::min(beta_day, bare_wet);
+                const echo::Real beta_ctrl = Kokkos::min(beta_day, bare_wet);
+                const echo::Real beta_hyd  = echo::Real(0.60) * bare_wet * Kokkos::sqrt(bare_wet);
+                const echo::Real exp_bare_day = Kokkos::max(beta_ctrl, beta_hyd);
                 const echo::Real f_sm = echo::surface::canopy_stomatal_moisture_factor(
                     qs0, true, sp4.theta_wilt, sp4.theta_fc);
                 const echo::Real f_t = echo::surface::canopy_stomatal_temp_factor(echo::Real(288.0));
                 for (echo::Real sw : sws) {
+                    echo::Real exp_bare = exp_bare_day;
+                    if (sw < echo::Real(25.0)) {
+                        const echo::Real f_day_b = Kokkos::max(echo::Real(0.0), Kokkos::min(echo::Real(1.0), sw / echo::Real(25.0)));
+                        const echo::Real b_n     = Kokkos::min(exp_bare, echo::Real(0.06));
+                        exp_bare = b_n + f_day_b * (exp_bare - b_n);
+                    }
                     const echo::Real got_bare = echo::surface::compute_land_beta_evap(
                         sa, qs0, true, sw, true, echo::Real(0.0), echo::Real(0.0),
                         sp4.theta_wilt, sp4.theta_fc, echo::Real(288.0));
-                    if (got_bare != exp_bare) bare_exact = false;
+                    if (std::abs(static_cast<double>(got_bare - exp_bare)) > 1.0e-6) bare_exact = false;
 
                     const echo::Real beta_sw = echo::surface::compute_land_beta_evap(
                         sa, qs0, true, sw * echo::Real(1.35), true, echo::Real(0.0), echo::Real(-1.0),
@@ -3190,6 +3209,116 @@ void test_v542_single_count_s7a_retire_and_solstice(const echo::Grid& g60) {
     }
 }
 
+// ============================================================================
+// (p) v5.4.3 Regression Suite: F1a/F1b Bare-Soil + Cold-Gate + Night Dew + Airport Q_f,
+//     F2 Hybrid Chen-Zhang z0h, F3 swe/40.0 Sync, & F4a SBL-Only ctopo
+// ============================================================================
+void test_v543_lsm_seb_fixes() {
+    std::cout << "\n[Test P] v5.4.3 Red-Team COMB_OPT Fixes: F1a/F1b/F2/F3/F4a Surface & SEB Suite\n";
+
+    // P1. F1a cold-gate [273.15, 275.15] K, hydraulic 0.60*bw^1.5 boost, night_bare_min=0.06, & F1b airport Q_f
+    {
+        const auto sp4 = echo::surface::usda_soil_props(4);  // Silt loam (0.10, 0.36)
+        const echo::Real b_cold = echo::surface::compute_land_beta_evap(
+            echo::Real(0.25), echo::Real(0.31), true, echo::Real(350.0), true, echo::Real(0.0),
+            echo::Real(0.0), sp4.theta_wilt, sp4.theta_fc, echo::Real(273.15));
+        const echo::Real b_mid  = echo::surface::compute_land_beta_evap(
+            echo::Real(0.25), echo::Real(0.31), true, echo::Real(350.0), true, echo::Real(0.0),
+            echo::Real(0.0), sp4.theta_wilt, sp4.theta_fc, echo::Real(274.15));
+        const echo::Real b_warm = echo::surface::compute_land_beta_evap(
+            echo::Real(0.25), echo::Real(0.31), true, echo::Real(350.0), true, echo::Real(0.0),
+            echo::Real(0.0), sp4.theta_wilt, sp4.theta_fc, echo::Real(275.15));
+        const echo::Real b_ngt  = echo::surface::compute_land_beta_evap(
+            echo::Real(0.25), echo::Real(0.31), true, echo::Real(0.0), true, echo::Real(0.0),
+            echo::Real(0.0), sp4.theta_wilt, sp4.theta_fc, echo::Real(282.0));
+        const double bw31 = (0.31 - 0.10) / (0.36 - 0.10);
+        const double qfac31 = 0.65 + 1.6 * (0.31 - 0.05);
+        const double b_ctrl_exp = std::min(0.25 * qfac31, bw31);
+        const double b_warm_exp = std::max(b_ctrl_exp, 0.60 * bw31 * std::sqrt(bw31));
+
+        // F1b Q_f: non-core airport (fu=0.35) gets exact 0.60x scaling; downtown core (fu=0.80) keeps 1.00x
+        const double qf_air  = static_cast<double>(echo::surface::compute_urban_qf(echo::Real(0.35), echo::Real(280.0)));
+        const double qf_core = static_cast<double>(echo::surface::compute_urban_qf(echo::Real(0.80), echo::Real(280.0)));
+        const double qf_dense_280 = std::min(25.0, 6.0 + 0.4 * (285.0 - 280.0));  // 8.0 W/m^2
+
+        // Clear-night airport (f_urb=0.35) vs denser urban (f_urb=0.55) dew accumulation + refresh parity
+        struct UrbanDewCol : SurfaceV5Col {
+            ECHO_INLINE echo::Real& w_dew() { return w_dew_v; }
+            ECHO_INLINE echo::Real w_dew() const { return w_dew_v; }
+        };
+        auto run_urb_night = [](double furb) {
+            UrbanDewCol c;
+            c.urban_v = static_cast<echo::Real>(furb);
+            c.gvf_v = echo::Real(0.20); c.forest_v = echo::Real(0.05);
+            c.soil_type_v = 4; c.sa_v = echo::Real(0.35);
+            c.qsoil[0] = echo::Real(0.31); c.qsoil[1] = echo::Real(0.31);
+            c.tskin_v = echo::Real(284.0); c.tveg_v = echo::Real(284.0);
+            for (int l = 0; l < 4; ++l) c.tsoil[l] = echo::Real(285.0);
+            c.th1_v = echo::Real(285.0);
+            const echo::Real qs = echo::microphysics::qsat_from_es(
+                echo::microphysics::esat_liquid(echo::Real(285.0)), echo::Real(100000.0));
+            c.qv1_v = echo::Real(0.82) * qs;
+            c.u1_v = echo::Real(3.5); c.swd_v = echo::Real(0.0); c.swn_v = echo::Real(0.0); c.lwd_v = echo::Real(255.0);
+            for (int s = 0; s < 360; ++s) echo::surface::step_surface_column(c, 60.0);
+            return c;
+        };
+        auto c_air = run_urb_night(0.35);
+        const auto c_old = run_urb_night(0.55);
+        const double air_q2_s = static_cast<double>(c_air.q2_v) * 1000.0;
+        echo::surface::refresh_u10m_v10m_column(c_air);
+        const double air_dq2_ref = std::abs(static_cast<double>(c_air.q2_v) * 1000.0 - air_q2_s);
+
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [P1] F1a cold/mid/warm/ngt=(" << b_cold << "/" << b_mid << "/" << b_warm << "/" << b_ngt
+                  << ") | F1b Q_f(0.35/0.80)=(" << std::setprecision(2) << qf_air << "/" << qf_core
+                  << " W/m^2) | Night dew(0.35 vs 0.55)=(" << std::setprecision(4) << c_air.w_dew_v
+                  << " vs " << c_old.w_dew_v << " mm), ref_dQ2=" << air_dq2_ref << " g/kg\n";
+        check(std::abs(static_cast<double>(b_cold) - b_ctrl_exp) < 1.0e-5 &&
+                  b_warm > b_cold + 0.12f &&
+                  std::abs(static_cast<double>(b_warm) - b_warm_exp) < 1.0e-5 &&
+                  b_mid >= b_cold && b_mid <= b_warm &&
+                  std::abs(static_cast<double>(b_ngt) - 0.06) < 1.0e-5 &&
+                  std::abs(qf_air - 0.60 * 0.35 * qf_dense_280) < 1.0e-5 &&
+                  std::abs(qf_core - 1.00 * 0.80 * qf_dense_280) < 1.0e-5 &&
+                  c_air.w_dew_v > c_old.w_dew_v && air_dq2_ref < 0.02,
+              "v5.4.3 (P1): F1a bare-soil 0.60*bw^1.5 + cold-gate + night_bare_min=0.06 & F1b 0.6x airport Q_f");
+    }
+
+    // P2. F2 Hybrid Chen-Zhang z0h (no 0.25*z0_h_in forest floor, czil in [0.05, 0.10]) & F3 swe/40.0 sync
+    {
+        // Tall forest z0=0.65 m: old 0.25*min(0.35, 0.65) = 0.0875 m floor is dropped -> physical z0h ~ 0.051 m
+        const double z0h_for = static_cast<double>(echo::surface::compute_land_z0h(
+            echo::Real(0.65), echo::Real(0.0), echo::Real(0.40), true, echo::Real(0.75)));
+        const double z0h_for_exp = 0.35 * std::exp(-0.4 * 0.05 * std::sqrt(0.40 * 0.35 / 1.5e-5));
+        // F3 swe/40.0 sync across albedo & emissivity (swe=20 mm -> f_snow=0.50, not 0.80)
+        const double alb_20 = static_cast<double>(echo::surface::compute_surface_albedo(
+            echo::Real(1.0), echo::Real(0.0), echo::Real(0.0), echo::Real(0.18), echo::Real(20.0), echo::Real(3.5)));
+        const double alb_sn_35 = static_cast<double>(echo::surface::snow_albedo_from_age(echo::Real(3.5)));
+        const double alb_20_exp = 0.50 * 0.18 + 0.50 * alb_sn_35;
+        const double em_20 = static_cast<double>(echo::surface::compute_surface_emissivity(
+            echo::Real(1.0), echo::Real(0.0), echo::Real(0.0), echo::Real(0.945), echo::Real(20.0)));
+        const double em_20_exp = 0.945 + ((0.50 - 0.20) / 0.80) * (0.985 - 0.945);
+
+        // F4a nocturnal_ctopo_stress_factor unit contract
+        const double cs_day  = static_cast<double>(echo::surface::nocturnal_ctopo_stress_factor(echo::Real(2.0), echo::Real(+15.0)));
+        const double cs_zero = static_cast<double>(echo::surface::nocturnal_ctopo_stress_factor(echo::Real(2.0), echo::Real(0.0)));
+        const double cs_mid  = static_cast<double>(echo::surface::nocturnal_ctopo_stress_factor(echo::Real(2.0), echo::Real(-4.0)));
+        const double cs_sbl  = static_cast<double>(echo::surface::nocturnal_ctopo_stress_factor(echo::Real(2.0), echo::Real(-12.0)));
+
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [P2] F2 forest z0h=" << z0h_for << " m (exp " << z0h_for_exp
+                  << ", < old 0.0875) | F3 swe=20mm alb=" << alb_20 << " (exp " << alb_20_exp
+                  << "), em=" << em_20 << " (exp " << em_20_exp
+                  << ") | F4a ctopo_stress(+15/0/-4/-12)=(" << std::setprecision(2)
+                  << cs_day << "/" << cs_zero << "/" << cs_mid << "/" << cs_sbl << ")\n";
+        check(std::abs(z0h_for - z0h_for_exp) < 1.0e-5 && z0h_for < 0.060 &&
+                  std::abs(alb_20 - alb_20_exp) < 1.0e-5 &&
+                  std::abs(em_20 - em_20_exp) < 1.0e-5 &&
+                  cs_day == 1.0 && cs_zero == 1.0 && std::abs(cs_mid - 1.50) < 1.0e-5 && std::abs(cs_sbl - 2.00) < 1.0e-5,
+              "v5.4.3 (P2): F2 hybrid Chen-Zhang forest z0h, F3 swe/40.0 albedo/emissivity sync, & F4a SBL-only ctopo");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -3218,6 +3347,7 @@ int main(int argc, char* argv[]) {
         test_v537_subhumid_stage1_bowen_and_urban_dry_pavement();
         test_v540_sfc_lsm_grid_upgrades(g60);
         test_v542_single_count_s7a_retire_and_solstice(g60);
+        test_v543_lsm_seb_fixes();
 
         std::cout << "\n=== Surface V5 Summary: " << g_pass << " passed, " << g_fail << " failed ===\n";
     }

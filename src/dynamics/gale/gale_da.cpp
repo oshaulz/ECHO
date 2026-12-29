@@ -2604,8 +2604,8 @@ void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
                 const double thb  = static_cast<double>(th_bar(k, j, i));
                 const double qvb  = static_cast<double>(qv_bar(k, j, i));
                 const double qv_k = Kokkos::max(0.0, static_cast<double>(qv(e, k, j, i)));
-                const double mfac = 1.0 + phys::rv_rd_m1 * qvb;
-                // Re-referenced virtual potential temperature perturbation on local SLEVE z_s(k, j, i)
+                const double mfac = 1.0 + phys::rv_rd_m1 * qv_k;
+                // Exact nonlinear virtual potential temperature perturbation on local SLEVE z_s(k, j, i): thv - thv_bar
                 thvp[k] = static_cast<double>(thp(e, k, j, i)) * mfac +
                           thb * phys::rv_rd_m1 * (qv_k - qvb);
                 qcond[k] = include_condensate_loading
@@ -2616,8 +2616,8 @@ void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
                                : 0.0;
             }
 
-            // Exact discrete match to Gale3DDycore's linearized vertical PGF:
-            //   thv_bar_w * cp * dpi/dz = g * (thvp_w / thv_bar_w - qcond_w).
+            // Exact discrete match to Gale3DDycore's nonlinear hydrostatic buoyancy (Formulation B / V2):
+            //   thv_bar_w * cp * dpi/dz = g * ((thvp_w - thv_bar_w * qcond_w) / (thv_bar_w + thvp_w)).
             // When anchor_surface == true (Psfc observations assimilated), integrate bottom-up
             // from pi0_old so barotropic surface-pressure increments survive rebalancing intact;
             // otherwise integrate strictly top-down from pitop_old (zero free-tropospheric
@@ -2631,7 +2631,8 @@ void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
                     const double thvpw  = 0.5 * (thvp[k - 1] + thvp[k]);
                     const double qcw    = 0.5 * (qcond[k - 1] + qcond[k]);
                     const double th_ref = Kokkos::max(100.0, thvm);
-                    const double dpi_dz = (double(phys::g) / (double(phys::cp) * th_ref)) * (thvpw / th_ref - qcw);
+                    const double th_tot = Kokkos::max(100.0, thvm + thvpw);
+                    const double dpi_dz = (double(phys::g) / (double(phys::cp) * th_ref)) * ((thvpw - th_ref * qcw) / th_tot);
                     pi_col[k] = pi_col[k - 1] + dpi_dz * dzm;
                 }
             } else {
@@ -2644,7 +2645,8 @@ void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
                     const double thvpw  = 0.5 * (thvp[k] + thvp[k + 1]);
                     const double qcw    = 0.5 * (qcond[k] + qcond[k + 1]);
                     const double th_ref = Kokkos::max(100.0, thvm);
-                    const double dpi_dz = (double(phys::g) / (double(phys::cp) * th_ref)) * (thvpw / th_ref - qcw);
+                    const double th_tot = Kokkos::max(100.0, thvm + thvpw);
+                    const double dpi_dz = (double(phys::g) / (double(phys::cp) * th_ref)) * ((thvpw - th_ref * qcw) / th_tot);
                     pi_col[k] = pi_col[k + 1] - dpi_dz * dzm;
                 }
             }

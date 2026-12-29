@@ -687,8 +687,8 @@ void test_galilean_f_rough_water_invariance() {
 void test_v540_sbl_llj_coupling_and_taper() {
     std::cout << "[Law 11] v5.4.0 Nocturnal SBL LLJ Coupling & Warm-Front Un-Stalling\n";
 
-    // 11a. v5.4.1: Pure Patankar harmonic km_t across both SBL & CBL (reverts v5.4.0's
-    //      0.5*(arith+harm) which collapsed nocturnal Kh(0) by 71-91% and over-mixed calm SBL winds).
+    // 11a. v5.4.3 F4b: Unstable-only (wtv0 > 0) arithmetic Km_t(k=0->1) boosts daytime CBL momentum
+    //      mixing while keeping nocturnal SBL & neutral (wtv0 <= 0) exact 0-ULP Patankar harmonic!
     struct LawMomCol {
         std::vector<echo::Real> rho_v, km_v, dzs_v, dzw_v, vel_v;
         echo::Real wtv0_val;
@@ -712,20 +712,29 @@ void test_v540_sbl_llj_coupling_and_taper() {
         m.wtv0_val = wtv0_v;
         return m;
     };
-    auto m_sbl = make_llj(echo::Real(-0.02), false);
-    auto m_cbl = make_llj(echo::Real(+0.02), false);
-    echo::turbulence::step_pbl_momentum_column(m_sbl, nz, 60.0, echo::SolverReal(0.0), echo::SolverReal(0.02));
-    echo::turbulence::step_pbl_momentum_column(m_cbl, nz, 60.0, echo::SolverReal(0.0), echo::SolverReal(0.02));
+    auto m_sbl  = make_llj(echo::Real(-0.02), false);
+    auto m_neut = make_llj(echo::Real(0.00),  false);
+    auto m_cbl  = make_llj(echo::Real(+0.02), false);
+    auto m_cbl_smem = m_cbl;
+    const int mom_floats = echo::turbulence::pbl_mom_smem_floats_per_thread(nz);
+    std::vector<echo::Real> m_smem(static_cast<size_t>(mom_floats) * 4u, echo::Real(0.0));
+    echo::turbulence::step_pbl_momentum_column(m_sbl,  nz, 60.0, echo::SolverReal(0.0), echo::SolverReal(0.02));
+    echo::turbulence::step_pbl_momentum_column(m_neut, nz, 60.0, echo::SolverReal(0.0), echo::SolverReal(0.02));
+    echo::turbulence::step_pbl_momentum_column(m_cbl,  nz, 60.0, echo::SolverReal(0.0), echo::SolverReal(0.02));
+    echo::turbulence::step_pbl_momentum_column_smem(m_cbl_smem, m_smem.data(), 1, 4, nz, 60.0, echo::SolverReal(0.0), echo::SolverReal(0.02));
 
     auto m_calm_sbl = make_llj(echo::Real(-0.02), true);
     auto m_calm_cbl = make_llj(echo::Real(+0.02), true);
     echo::turbulence::step_pbl_momentum_column(m_calm_sbl, nz, 60.0, echo::SolverReal(0.0), echo::SolverReal(0.02));
     echo::turbulence::step_pbl_momentum_column(m_calm_cbl, nz, 60.0, echo::SolverReal(0.0), echo::SolverReal(0.02));
-    const bool harm_0ulp = (std::memcmp(&m_sbl.vel_v[0], &m_cbl.vel_v[0], sizeof(echo::Real)) == 0);
-    const bool calm_0ulp = (std::memcmp(&m_calm_sbl.vel_v[0], &m_calm_cbl.vel_v[0], sizeof(echo::Real)) == 0);
+    const bool sbl_neut_0ulp = (std::memcmp(&m_sbl.vel_v[0], &m_neut.vel_v[0], sizeof(echo::Real)) == 0);
+    const bool calm_0ulp     = (std::memcmp(&m_calm_sbl.vel_v[0], &m_calm_cbl.vel_v[0], sizeof(echo::Real)) == 0);
+    const bool smem_0ulp     = (std::memcmp(&m_cbl.vel_v[0], &m_cbl_smem.vel_v[0], sizeof(echo::Real)) == 0);
 
-    check_law(harm_0ulp && calm_0ulp && m_sbl.vel_v[0] < echo::Real(2.15),
-              "v5.4.1 pure harmonic km_t prevents nocturnal SBL over-mixing & stays 0-ULP vs CBL",
+    check_law(sbl_neut_0ulp && calm_0ulp && smem_0ulp &&
+                  m_sbl.vel_v[0] < echo::Real(2.15) &&
+                  m_cbl.vel_v[0] > m_sbl.vel_v[0] + echo::Real(0.40),
+              "v5.4.3 F4b unstable-only k=0->1 arithmetic Km_t boosts CBL while keeping SBL/neutral 0-ULP harmonic (+SMEM 0-ULP)",
               "u0_sbl=" + fmt_fix(static_cast<double>(m_sbl.vel_v[0]), 3) +
                   " vs u0_cbl=" + fmt_fix(static_cast<double>(m_cbl.vel_v[0]), 3));
 

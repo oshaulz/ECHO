@@ -1296,10 +1296,21 @@ ECHO_INLINE void step_pbl_momentum_column_impl(MomColumnAccessor& col, MomScratc
         if (k < k_top) {
             Real rho_next = static_cast<Real>(col.rho(k + 1));
             Real km_next  = static_cast<Real>(col.km(k + 1));
-            // v5.4.1: Pure Patankar harmonic interface momentum diffusivity across all stability
-            // regimes (reverts v5.4.0 SBL 0.5*(arith+harm) which collapsed nocturnal Kh(0) by 71-91%
-            // and over-mixed calm SBL winds).
+            // v5.4.3 F4b: Pure Patankar harmonic interface momentum diffusivity across all SBL/neutral
+            // columns (0-ULP nocturnal SBL preservation) and k >= 1; at k = 0 -> 1 strictly in unstable
+            // CBL (wtv0 > 0), use arithmetic mean 0.5*(km_0 + km_1) to relieve the k=0 momentum bottleneck.
             Real km_t = (Real(2.0) * km_k * km_next) / Kokkos::max(Real(1.0e-6), km_k + km_next);
+            if (k == 0) {
+                bool unstable_cbl = false;
+                if constexpr (requires(const MomColumnAccessor& c) { c.is_cbl_unstable(); }) {
+                    unstable_cbl = col.is_cbl_unstable();
+                } else if constexpr (requires(const MomColumnAccessor& c) { c.wtv0(); }) {
+                    unstable_cbl = (col.wtv0() > Real(0.0));
+                }
+                if (unstable_cbl) {
+                    km_t = Real(0.5) * (km_k + km_next);
+                }
+            }
             Real g_t = Real(0.5) * (rho_k + rho_next) * km_t / Kokkos::max(Real(1.0), static_cast<Real>(col.dz_w(k + 1)));
             c_k    = -dt_r * g_t * inv_cap;
             g_prev = g_t;

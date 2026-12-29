@@ -998,7 +998,7 @@ def stamp_ims_snodas_snow(
     deep_snow_depth_m: float = 0.05,
     deep_snow_swe_kgm2: float = 15.0,
     ims_fallback_swe_kgm2: float | None = None,
-    ims_max_temp_k: float = 273.65,
+    ims_max_temp_k: float = 273.15,
 ) -> dict[str, Any]:
     """Stamp high-res IMS 1 km snow cover + SNODAS 1 km SWE & depth onto ECHO's 2 km fields.
 
@@ -1031,7 +1031,7 @@ def stamp_ims_snodas_snow(
 
     cover_cur = np.where(
         land,
-        np.clip(np.maximum(swe_cur / np.float32(25.0), depth_cur / np.float32(0.10)), 0.0, 1.0),
+        np.clip(np.maximum(swe_cur / np.float32(40.0), depth_cur / np.float32(0.16)), 0.0, 1.0),
         np.float32(0.0),
     ).astype(np.float32)
 
@@ -1079,7 +1079,7 @@ def stamp_ims_snodas_snow(
 
             cover_cur = np.where(
                 snodas_valid,
-                np.clip(np.maximum(swe_cur / np.float32(25.0), depth_cur / np.float32(0.10)), 0.0, 1.0),
+                np.clip(np.maximum(swe_cur / np.float32(40.0), depth_cur / np.float32(0.16)), 0.0, 1.0),
                 cover_cur,
             ).astype(np.float32)
             n_snodas = int(np.sum(snodas_valid))
@@ -1129,7 +1129,10 @@ def stamp_ims_snodas_snow(
             cover_cur = np.where(ims_clear, np.float32(0.0), cover_cur).astype(np.float32)
 
             # IMS snow-covered land: sharpen snow edge ONLY where SNODAS is unavailable (~snodas_valid)
-            # and never overwrite valid 0..9.9 kg/m^2 SNODAS pixels or warm (> +0.5 C) marginal cells to 10 kg/m^2.
+            # and never overwrite valid 0..9.9 kg/m^2 SNODAS pixels or warm (> 0 C) marginal cells.
+            # v5.4.3 (#367): Tighten non-SNODAS IMS fallback 3.5 -> 1.5 mm with stricter warm-margin check
+            # (ims_max_temp_k=273.15 K, warm topsoil > +1 C, unfrozen root-zone > +2 C) so Canadian/border
+            # thin false-snow init is trimmed without touching real SNODAS or cold deep snowpack!
             has_thermo_state = ("t2m" in fields) or ("t_soil" in fields) or (ims_fallback_swe_kgm2 is not None)
             if has_thermo_state:
                 t_skin_chk = np.asarray(fields.get("t_skin", fields.get("t2m", np.full(shape, _T0_MELT, dtype=np.float32))), dtype=np.float32)
@@ -1138,14 +1141,14 @@ def stamp_ims_snodas_snow(
                 if "t_soil" in fields:
                     t_soil_arr = np.asarray(fields["t_soil"], dtype=np.float32)
                     t_soil_top = t_soil_arr[0] if t_soil_arr.ndim == 3 else t_soil_arr
-                    warm_margin = warm_margin | ((t_soil_top > np.float32(274.65)) & (t_air_chk > np.float32(_T0_MELT)))
+                    warm_margin = warm_margin | ((t_soil_top > np.float32(274.15)) & (t_air_chk > np.float32(_T0_MELT - 0.5)))
                     if t_soil_arr.ndim == 3 and t_soil_arr.shape[0] > 1:
-                        # SNOW-1: Unfrozen 10-40 cm root-zone soil (> +3 C) guards against nocturnal
-                        # valley drainage t2m < 273.15 K stamping fake SNOW_EXTRA onto warm valley floors.
-                        warm_margin = warm_margin | ((swe_cur < np.float32(0.5)) & (t_soil_arr[1] > np.float32(276.15)))
-                fb_swe = np.float32(3.5 if ims_fallback_swe_kgm2 is None else ims_fallback_swe_kgm2)
+                        # SNOW-1 / v5.4.3 (#367): Unfrozen 10-40 cm root-zone soil (> +2 C) guards against
+                        # nocturnal valley drainage t2m < 273.15 K stamping fake SNOW_EXTRA onto warm valley floors.
+                        warm_margin = warm_margin | ((swe_cur < np.float32(0.5)) & (t_soil_arr[1] > np.float32(275.15)))
+                fb_swe = np.float32(1.5 if ims_fallback_swe_kgm2 is None else ims_fallback_swe_kgm2)
                 fb_depth = np.float32(float(fb_swe) / _DEFAULT_SNOW_DENSITY)
-                fb_cover = np.float32(min(1.0, max(float(fb_swe) / 25.0, float(fb_depth) / 0.10)))
+                fb_cover = np.float32(min(1.0, max(float(fb_swe) / 40.0, float(fb_depth) / 0.16)))
                 ims_cand = ims_land & (ims_r >= 0.5) & (~snodas_valid)
                 n_ims_warm_skipped = int(np.sum(ims_cand & warm_margin & (swe_cur < fb_swe)))
                 ims_snow = ims_cand & (~warm_margin)
@@ -1154,7 +1157,7 @@ def stamp_ims_snodas_snow(
                 depth_cur = np.where(ims_snow & (depth_cur < fb_depth), fb_depth, depth_cur).astype(np.float32)
                 cover_cur = np.where(
                     ims_snow,
-                    np.clip(np.maximum(cover_cur, np.maximum(swe_cur / np.float32(25.0), depth_cur / np.float32(0.10))), fb_cover, 1.0),
+                    np.clip(np.maximum(cover_cur, np.maximum(swe_cur / np.float32(40.0), depth_cur / np.float32(0.16))), fb_cover, 1.0),
                     cover_cur,
                 ).astype(np.float32)
             else:

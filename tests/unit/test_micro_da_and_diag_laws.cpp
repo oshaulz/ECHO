@@ -511,6 +511,92 @@ void test_v542_exact_dry_density_pwat() {
     check_col(gcfg.ng + 1, gcfg.ng + 3, "cold dry Plains column");
 }
 
+// ============================================================================
+// 7. v5.4.3 P3 Raindrop Breakup Onset (0.80 mm -> Dv_eq ~ 1.101 mm) & 2.5 mm Ze Cap
+// ============================================================================
+void test_v543_p3_rain_breakup_and_ze_cap() {
+    std::cout << "[Micro/DA 7] v5.4.3 P3 Raindrop Breakup Equilibrium (Dv_eq ~ 1.101 mm) & 2.5 mm Ze Cap\n";
+
+    struct BreakupCol {
+        // Thick layer isolates pure collisional self-collection/breakup with negligible sedimentation loss
+        echo::Real dz_v = echo::Real(1.0e6);
+        echo::Real rhob = echo::Real(1.15), pib = echo::Real(0.98), thb = echo::Real(292.0);
+        echo::Real thp_v = echo::Real(0.0), pip_v = echo::Real(0.0);
+        echo::Real qv_v = echo::Real(0.0), qc_v = echo::Real(0.0), nc_v = echo::Real(0.0);
+        echo::Real qr_v = echo::Real(2.0e-3), nr_v = echo::Real(1.0);
+        echo::Real qi_v = echo::Real(0.0), qir_v = echo::Real(0.0), bir_v = echo::Real(0.0), ni_v = echo::Real(0.0);
+        echo::Real pr_v = echo::Real(0.0);
+        ECHO_INLINE echo::Real dz_s(int) const { return dz_v; }
+        ECHO_INLINE echo::Real rho_bar(int) const { return rhob; }
+        ECHO_INLINE echo::Real pi_bar(int) const { return pib; }
+        ECHO_INLINE echo::Real th_bar(int) const { return thb; }
+        ECHO_INLINE echo::Real& thp(int) { return thp_v; }
+        ECHO_INLINE echo::Real pip(int) const { return pip_v; }
+        ECHO_INLINE echo::Real& qv(int) { return qv_v; }
+        ECHO_INLINE echo::Real& qc(int) { return qc_v; }
+        ECHO_INLINE echo::Real& nc(int) { return nc_v; }
+        ECHO_INLINE echo::Real& qr(int) { return qr_v; }
+        ECHO_INLINE echo::Real& nr(int) { return nr_v; }
+        ECHO_INLINE echo::Real& qi(int) { return qi_v; }
+        ECHO_INLINE echo::Real& qir(int) { return qir_v; }
+        ECHO_INLINE echo::Real& bir(int) { return bir_v; }
+        ECHO_INLINE echo::Real& ni(int) { return ni_v; }
+        ECHO_INLINE echo::Real w_half(int) const { return echo::Real(0.0); }
+        ECHO_INLINE echo::Real land_frac() const { return echo::Real(1.0); }
+        ECHO_INLINE void add_precip_rain(echo::Real) {}
+        ECHO_INLINE void add_precip_ice(echo::Real) {}
+        ECHO_INLINE echo::Real& precip_rate() { return pr_v; }
+    };
+
+    auto run_breakup_eq = [](double dv_init_m) {
+        BreakupCol c;
+        const echo::Real T_w = c.thb * c.pib;
+        const echo::Real p_w = static_cast<echo::Real>(echo::phys::p0) *
+                               std::pow(static_cast<double>(c.pib), echo::phys::cp / echo::phys::Rd);
+        const echo::Real es_w = echo::microphysics::p3_esat_liquid(T_w);
+        const echo::Real qs_w = static_cast<echo::Real>(echo::phys::eps_v) * es_w / (p_w - es_w);
+        const double m_drop = (echo::phys::pi_num / 6.0) * echo::phys::rho_w * dv_init_m * dv_init_m * dv_init_m;
+        c.qr_v = echo::Real(2.0e-3);
+        c.nr_v = static_cast<echo::Real>(2.0e-3 / m_drop);
+        for (int s = 0; s < 120; ++s) {
+            c.qv_v = qs_w;
+            c.qr_v = echo::Real(2.0e-3);  // Hold qr fixed (steady heavy-rain core) to isolate breakup/self-collection
+            echo::microphysics::step_p3_column(c, 1, 5.0, false, false);
+        }
+        const double m_eq = static_cast<double>(c.qr_v) / std::max(1.0, static_cast<double>(c.nr_v));
+        return std::cbrt(6.0 * m_eq / (echo::phys::pi_num * echo::phys::rho_w)) * 1000.0;  // mm
+    };
+
+    const double dv_from_big   = run_breakup_eq(2.0e-3);
+    const double dv_from_small = run_breakup_eq(0.5e-3);
+    const double dv_analytic   = (0.80e-3 + std::log(2.0) / 2300.0) * 1000.0;  // 1.1014 mm
+
+    // Diagnostics d_r cap at 2.5 mm conserving qr: d_r=3.5 mm must equal d_r=2.5 mm exactly,
+    // and Dv=1.101 mm vs old buggy 1.401 mm cuts heavy-rain Ze by ~3.14 dB (3*10*log10(1.401/1.101))!
+    const echo::Real rho_t = echo::Real(1.15);
+    const echo::Real qr_t  = echo::Real(2.0e-3);
+    auto nr_for_dv = [&](double dv_m) {
+        return static_cast<echo::Real>(static_cast<double>(qr_t) /
+                                       ((echo::phys::pi_num / 6.0) * echo::phys::rho_w * dv_m * dv_m * dv_m));
+    };
+    const double ze_25 = echo::ensemble::compute_p3_rain_ze_mm6_m3(rho_t, qr_t, nr_for_dv(2.5e-3));
+    const double ze_35 = echo::ensemble::compute_p3_rain_ze_mm6_m3(rho_t, qr_t, nr_for_dv(3.5e-3));
+    const double ze_20 = echo::ensemble::compute_p3_rain_ze_mm6_m3(rho_t, qr_t, nr_for_dv(2.0e-3));
+    const double dbz_new = 10.0 * std::log10(echo::ensemble::compute_p3_rain_ze_mm6_m3(rho_t, qr_t, nr_for_dv(1.101e-3)));
+    const double dbz_old = 10.0 * std::log10(echo::ensemble::compute_p3_rain_ze_mm6_m3(rho_t, qr_t, nr_for_dv(1.401e-3)));
+
+    check_law(std::abs(dv_from_big - dv_analytic) < 0.03 &&
+                  std::abs(dv_from_small - dv_analytic) < 0.03 &&
+                  std::abs(ze_35 - ze_25) / std::max(1.0, ze_25) < 1.0e-6 &&
+                  ze_20 < ze_25 * 0.6 &&
+                  (dbz_old - dbz_new) > 3.0,
+              "v5.4.3 (#367): P3 rain breakup converges to Dv_eq ~ 1.101 mm from both sides & diagnostics caps d_r at 2.5 mm",
+              "Dv_eq(big/small/exact)=(" + fmt_fix(dv_from_big, 3) + "/" + fmt_fix(dv_from_small, 3) + "/" +
+                  fmt_fix(dv_analytic, 3) + " mm), Ze_cap_rel=" +
+                  fmt_sci(std::abs(ze_35 - ze_25) / std::max(1.0, ze_25)) +
+                  ", dBZ(1.401->1.101)=" + fmt_fix(dbz_old, 2) + "->" + fmt_fix(dbz_new, 2));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -524,6 +610,7 @@ int main(int argc, char** argv) {
         test_diagnostics_frzr_gust_slr();
         test_v540_p3_3m_snow_cap_and_aggregation();
         test_v542_exact_dry_density_pwat();
+        test_v543_p3_rain_breakup_and_ze_cap();
     }
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::cout << "=== Summary: " << g_pass << " PASS, " << g_fail << " FAIL ("

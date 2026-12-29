@@ -5304,6 +5304,7 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
             const double z0_w  = static_cast<double>(z_w(0, gj, gi));
 
             double w_m0_sum = 0.0;
+            double thv_bg_prev = 150.0;
             for (int k = 0; k < nz; ++k) {
                 double thp_m = 0.0, qv_m = 0.0;
                 for (int e = 0; e < ne; ++e) {
@@ -5312,7 +5313,9 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
                 }
                 const double th_b = Kokkos::max(150.0, static_cast<double>(thbar(k, gj, gi)) + thp_m * inv_ne);
                 const double thvb = Kokkos::max(150.0, static_cast<double>(thvbar(k, gj, gi)));
-                a_th(k, js, is) = 1.0 + rv_m1 * (qv_m * inv_ne);
+                const double a_th_k = 1.0 + rv_m1 * (qv_m * inv_ne);
+                const double thv_bg = Kokkos::max(150.0, th_b * a_th_k);
+                a_th(k, js, is) = a_th_k;
                 a_qv(k, js, is) = rv_m1 * th_b;
                 const double rdz = static_cast<double>(rhobar(k, gj, gi)) * static_cast<double>(dz_s(k, gj, gi));
                 rho_dz(k, js, is) = rdz;
@@ -5334,9 +5337,10 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
                     h_hyd(0, js, is) = 0.0;
                 } else {
                     const double dz_k = static_cast<double>(z_s(k, gj, gi) - z_s(k - 1, gj, gi));
-                    const double thvm = Kokkos::max(150.0, 0.5 * (static_cast<double>(thvbar(k - 1, gj, gi)) + thvb));
-                    h_hyd(k, js, is) = 0.5 * (g_cp / (thvm * thvm)) * dz_k;
+                    const double thv_bg_m = Kokkos::max(150.0, 0.5 * (thv_bg_prev + thv_bg));
+                    h_hyd(k, js, is) = 0.5 * (g_cp / (thv_bg_m * thv_bg_m)) * dz_k;
                 }
+                thv_bg_prev = thv_bg;
             }
             const bool valid_wm0 = (w_m0_sum > 1.0e-30);
             const double inv_wm0 = valid_wm0 ? (1.0 / w_m0_sum) : (1.0 / static_cast<double>(Kokkos::max(1, nz)));
@@ -8120,7 +8124,7 @@ void apply_staggered_vel_gpu(const Grid& grid, const ReferenceState& ref, const 
                     : 0.0;
                 double dv_f = dv_syn_k;
                 if (do_pbl && z_agl <= z_cut) {
-                    const float sc = oi_most_wind_scale(gjl, gil, z_agl, lm, z0l, inv_u10_face);
+                    const float sc = oi_most_wind_scale(gjl, gil, z_agl, lm, z0l, (k == 0) ? inv_u10_face : 0.0f);
                     const double dv_pbl_k = static_cast<double>(Kokkos::exp(-(z_agl * z_agl) * inv_z2) * sc) * t_f;
                     dv_f += pbl_overlap_resid(dv_pbl_k, dv_syn_k);
                 }
@@ -12057,8 +12061,12 @@ bool apply_fused_radar_nudging(const std::string& path,
                             if (e == 0) ++n_damped_cells;
                         }
 
-                        radar_p3::seed_updraft_qc(qc_v, nc_v, qr_tgt, qi_tgt, static_cast<double>(zdbz),
-                                                  T_k, z_agl, 0.0, w_nudge_eff);
+                        // v5.4.3: Gate updraft qc seeding on under-developed background precip so mature
+                        // warm-leg cores are not repeatedly re-seeded on top of existing cloud/hydrometeors.
+                        if (q_bg_tot < 0.5 * (qr_tgt + qi_tgt)) {
+                            radar_p3::seed_updraft_qc(qc_v, nc_v, qr_tgt, qi_tgt, static_cast<double>(zdbz),
+                                                      T_k, z_agl, 0.0, w_nudge_eff);
+                        }
 
                         h_qr(e, k, gj, gi)  = StorageReal(static_cast<Real>(qr_v));
                         h_nr(e, k, gj, gi)  = StorageReal(static_cast<Real>(nr_v));
@@ -12083,8 +12091,11 @@ bool apply_fused_radar_nudging(const std::string& path,
                     // scaled by rcfg.stratiform_qv_weight (default < 0 -> legacy w_nudge >= 0.75 ? 1 : 0).
                     const double T_m    = (static_cast<double>(h_thbar(k, gj, gi)) + thp_m) * pi_a;
                     const double qsat_m = calc_qsat_eff(T_m, p_pa);
+                    const double w_core_qv = (rcfg.core_qv_weight >= 0.0)
+                                                 ? std::min(1.0, rcfg.core_qv_weight)
+                                                 : w_nudge_d;
                     double dqv = radar_p3::compute_core_qv_increment(
-                        qv_m, qsat_m, z_agl, static_cast<double>(zdbz), w_nudge_d);
+                        qv_m, qsat_m, z_agl, static_cast<double>(zdbz), w_core_qv);
                     const double w_strat_qv = (rcfg.stratiform_qv_weight >= 0.0)
                                                   ? std::min(1.0, rcfg.stratiform_qv_weight)
                                                   : ((w_nudge_d >= 0.75) ? 1.0 : 0.0);
@@ -12165,14 +12176,36 @@ bool apply_fused_radar_nudging(const std::string& path,
                                           static_cast<Real>(bir_v), static_cast<Real>(ni_v),
                                           static_cast<Real>(T_k)));
                         }
-                        if (dbz_mod <= dbz_obs_eff + 10.0) continue;
-                        radar_p3::damp_p3_rain(qr_v, nr_v, 0.0, w_down_d, rho_a);
-                        // Preserve unrimed high cirrus above T < 253 K ONLY when GOES IR does NOT confirm warm clear sky
-                        if (goes_warm_clr || T_k >= 253.15 || qir_v > 0.10 * qi_v) {
-                            radar_p3::damp_p3_ice(qi_v, qir_v, bir_v, ni_v, zi1_v, 0.0, w_down_d, rho_a, has_3mom);
+                        // v5.4.3 Split-3: In !is_wet halo/clear-air cells, smoothly ramp downward damping
+                        // over +3..+8 dBZ excess -> w_down = 0.55..0.85 (while keeping is_wet at +10 dBZ / 0.50).
+                        // For cold-anvil unrimed cirrus (T < 253 K, !goes_warm_clr), cap qi to 12 dBZ equiv
+                        // so cirrus SW/LW optics are preserved while >= 15 dBZ false alarms are eliminated.
+                        const double exc_dbz = dbz_mod - dbz_obs_eff;
+                        if (exc_dbz <= 3.0) continue;
+                        const double f_halo = std::max(0.0, std::min(1.0, (exc_dbz - 3.0) / 5.0));
+                        const double w_down_halo = 0.55 + 0.30 * f_halo;
+                        radar_p3::damp_p3_rain(qr_v, nr_v, 0.0, w_down_halo, rho_a);
+                        const bool damp_qi1_full = (goes_warm_clr || T_k >= 253.15 || qir_v > 0.10 * qi_v);
+                        const bool damp_qi2_full = has_2cat && (goes_warm_clr || T_k >= 253.15 || qir2_v > 0.05 * qi2_v);
+                        if (damp_qi1_full) {
+                            radar_p3::damp_p3_ice(qi_v, qir_v, bir_v, ni_v, zi1_v, 0.0, w_down_halo, rho_a, has_3mom);
+                        } else if (dbz_mod > 14.0 && qi_v > radar_p3::kQTiny) {
+                            double qi_cap = 0.0, ni_cap = 0.0;
+                            radar_p3::invert_dbz_to_p3_ice(12.0, rho_a, 0.0, qi_cap, ni_cap, 300.0, T_k, 0.0);
+                            if (qi_v > qi_cap) {
+                                radar_p3::damp_p3_ice(qi_v, qir_v, bir_v, ni_v, zi1_v, qi_cap, 0.80, rho_a, has_3mom);
+                            }
                         }
-                        if (has_2cat && (goes_warm_clr || T_k >= 253.15 || qir2_v > 0.05 * qi2_v)) {
-                            radar_p3::damp_p3_ice(qi2_v, qir2_v, bir2_v, ni2_v, zi2_v, 0.0, w_down_d, rho_a, has_3mom_cat2);
+                        if (has_2cat) {
+                            if (damp_qi2_full) {
+                                radar_p3::damp_p3_ice(qi2_v, qir2_v, bir2_v, ni2_v, zi2_v, 0.0, w_down_halo, rho_a, has_3mom_cat2);
+                            } else if (dbz_mod > 14.0 && qi2_v > radar_p3::kQTiny) {
+                                double qi_cap2 = 0.0, ni_cap2 = 0.0;
+                                radar_p3::invert_dbz_to_p3_ice(12.0, rho_a, 0.0, qi_cap2, ni_cap2, 300.0, T_k, 0.0);
+                                if (qi2_v > qi_cap2) {
+                                    radar_p3::damp_p3_ice(qi2_v, qir2_v, bir2_v, ni2_v, zi2_v, qi_cap2, 0.80, rho_a, has_3mom_cat2);
+                                }
+                            }
                         }
                         h_qr(e, k, gj, gi)  = StorageReal(static_cast<Real>(qr_v));
                         h_nr(e, k, gj, gi)  = StorageReal(static_cast<Real>(nr_v));
@@ -12285,6 +12318,25 @@ bool apply_fused_radar_nudging(const std::string& path,
                             h_bir(e, k, gj, gi) = StorageReal(0.0f);
                             h_ni(e, k, gj, gi)  = StorageReal(0.0f);
                             if (has_3mom) h_zi1(e, k, gj, gi) = StorageReal(0.0f);
+                        } else if (qi1_v > radar_p3::kQTiny) {
+                            // v5.4.3 Split-3: Cap cold-anvil unrimed cirrus qi to 12 dBZ equiv on confirmed
+                            // clear-air columns (preserves cirrus SW/LW optics while eliminating >= 15 dBZ FAs).
+                            const double p_pa = phys::p0 * std::pow(pi_a, phys::cp / phys::Rd);
+                            const double rho_a = std::max(0.05, p_pa / (phys::Rd * std::max(180.0, T_k)));
+                            double qi_cap = 0.0, ni_cap = 0.0;
+                            radar_p3::invert_dbz_to_p3_ice(12.0, rho_a, 0.0, qi_cap, ni_cap, 300.0, T_k, 0.0);
+                            if (qi1_v > qi_cap) {
+                                double q1 = qi1_v, qr1 = qir1_v;
+                                double b1 = static_cast<double>(static_cast<float>(h_bir(e, k, gj, gi)));
+                                double n1 = static_cast<double>(static_cast<float>(h_ni(e, k, gj, gi)));
+                                double z1 = has_3mom ? static_cast<double>(static_cast<float>(h_zi1(e, k, gj, gi))) : 0.0;
+                                radar_p3::damp_p3_ice(q1, qr1, b1, n1, z1, qi_cap, 1.0, rho_a, has_3mom);
+                                h_qi(e, k, gj, gi)  = StorageReal(static_cast<Real>(q1));
+                                h_qir(e, k, gj, gi) = StorageReal(static_cast<Real>(qr1));
+                                h_bir(e, k, gj, gi) = StorageReal(static_cast<Real>(b1));
+                                h_ni(e, k, gj, gi)  = StorageReal(static_cast<Real>(n1));
+                                if (has_3mom) h_zi1(e, k, gj, gi) = StorageReal(static_cast<Real>(z1));
+                            }
                         }
                         if (has_2cat) {
                             const double qi2_v  = static_cast<double>(static_cast<float>(h_qi2(e, k, gj, gi)));
@@ -12295,6 +12347,23 @@ bool apply_fused_radar_nudging(const std::string& path,
                                 h_bir2(e, k, gj, gi) = StorageReal(0.0f);
                                 h_ni2(e, k, gj, gi)  = StorageReal(0.0f);
                                 if (has_3mom_cat2) h_zi2(e, k, gj, gi) = StorageReal(0.0f);
+                            } else if (qi2_v > radar_p3::kQTiny) {
+                                const double p_pa = phys::p0 * std::pow(pi_a, phys::cp / phys::Rd);
+                                const double rho_a = std::max(0.05, p_pa / (phys::Rd * std::max(180.0, T_k)));
+                                double qi_cap2 = 0.0, ni_cap2 = 0.0;
+                                radar_p3::invert_dbz_to_p3_ice(12.0, rho_a, 0.0, qi_cap2, ni_cap2, 300.0, T_k, 0.0);
+                                if (qi2_v > qi_cap2) {
+                                    double q2 = qi2_v, qr2 = qir2_v;
+                                    double b2 = static_cast<double>(static_cast<float>(h_bir2(e, k, gj, gi)));
+                                    double n2 = static_cast<double>(static_cast<float>(h_ni2(e, k, gj, gi)));
+                                    double z2 = has_3mom_cat2 ? static_cast<double>(static_cast<float>(h_zi2(e, k, gj, gi))) : 0.0;
+                                    radar_p3::damp_p3_ice(q2, qr2, b2, n2, z2, qi_cap2, 1.0, rho_a, has_3mom_cat2);
+                                    h_qi2(e, k, gj, gi)  = StorageReal(static_cast<Real>(q2));
+                                    h_qir2(e, k, gj, gi) = StorageReal(static_cast<Real>(qr2));
+                                    h_bir2(e, k, gj, gi) = StorageReal(static_cast<Real>(b2));
+                                    h_ni2(e, k, gj, gi)  = StorageReal(static_cast<Real>(n2));
+                                    if (has_3mom_cat2) h_zi2(e, k, gj, gi) = StorageReal(static_cast<Real>(z2));
+                                }
                             }
                         }
                     }
@@ -12477,8 +12546,6 @@ bool apply_gridded_radar_da(const std::string& path,
     auto h_zw    = grid.host_z_w();
     auto h_lon   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, grid.lon);
     auto h_thbar = ref.host_theta_bar();
-    auto h_thvb  = ref.host_thetav_bar();
-    auto h_qvb   = ref.host_qv_bar();
     auto h_pibar = ref.host_pi_bar();
     auto h_rho   = ref.host_rho_bar();
 
@@ -13603,18 +13670,34 @@ bool apply_gridded_radar_da(const std::string& path,
                         any_thermo_changed = true;
                         any_moisture_changed = true;
                         if (gcfg.enable_hydrostatic_rebal && nz >= 2) {
+                            const double g_cp = double(phys::g) / double(phys::cp);
+                            auto eval_col_thv_old_new = [&](int kk, double& thv_old_out, double& thv_new_out) {
+                                double thp_n = 0.0, qv_n = 0.0;
+                                for (int e = 0; e < ne; ++e) {
+                                    thp_n += static_cast<double>(h_thp(e, kk, gj, gi));
+                                    qv_n  += std::max(0.0, static_cast<double>(h_qv(e, kk, gj, gi)));
+                                }
+                                thp_n *= inv_ne;
+                                qv_n  *= inv_ne;
+                                const double thb_k = static_cast<double>(h_thbar(kk, gj, gi));
+                                const double thp_o = thp_n - col_dth[kk];
+                                const double qv_o  = std::max(0.0, qv_n - col_dqv[kk]);
+                                thv_new_out = std::max(100.0, (thb_k + thp_n) * (1.0 + phys::rv_rd_m1 * qv_n));
+                                thv_old_out = std::max(100.0, (thb_k + thp_o) * (1.0 + phys::rv_rd_m1 * qv_o));
+                            };
                             col_dpi[nz - 1] = 0.0;
+                            double thv_old_hi = 0.0, thv_new_hi = 0.0;
+                            eval_col_thv_old_new(nz - 1, thv_old_hi, thv_new_hi);
                             for (int k = nz - 2; k >= 0; --k) {
+                                double thv_old_lo = 0.0, thv_new_lo = 0.0;
+                                eval_col_thv_old_new(k, thv_old_lo, thv_new_lo);
                                 const double dzm = static_cast<double>(h_zs(k + 1, gj, gi) - h_zs(k, gj, gi));
-                                const double thv0 = static_cast<double>(h_thvb(k, gj, gi));
-                                const double thv1 = static_cast<double>(h_thvb(k + 1, gj, gi));
-                                const double thvm = std::max(100.0, 0.5 * (thv0 + thv1));
-                                const double dthv0 = col_dth[k] * (1.0 + phys::rv_rd_m1 * static_cast<double>(h_qvb(k, gj, gi))) +
-                                                     static_cast<double>(h_thbar(k, gj, gi)) * phys::rv_rd_m1 * col_dqv[k];
-                                const double dthv1 = col_dth[k + 1] * (1.0 + phys::rv_rd_m1 * static_cast<double>(h_qvb(k + 1, gj, gi))) +
-                                                     static_cast<double>(h_thbar(k + 1, gj, gi)) * phys::rv_rd_m1 * col_dqv[k + 1];
-                                const double ddpi_dz = (phys::g / (phys::cp * thvm * thvm)) * 0.5 * (dthv0 + dthv1);
+                                const double thv_old_m = std::max(100.0, 0.5 * (thv_old_lo + thv_old_hi));
+                                const double thv_new_m = std::max(100.0, 0.5 * (thv_new_lo + thv_new_hi));
+                                const double ddpi_dz = g_cp * (1.0 / thv_old_m - 1.0 / thv_new_m);
                                 col_dpi[k] = col_dpi[k + 1] - ddpi_dz * dzm;
+                                thv_old_hi = thv_old_lo;
+                                thv_new_hi = thv_new_lo;
                             }
                             for (int k = 0; k < nz; ++k) {
                                 const Real dp = static_cast<Real>(col_dpi[k]);

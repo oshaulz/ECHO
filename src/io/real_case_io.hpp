@@ -62,6 +62,7 @@ struct FusedRadarConfig {
     double sigma_clear_air_dbz    = 8.0;   // Clear-air 0 dBZ observation error [dBZ]
     double nudge_weight   = 0.25;    // Spin-up weight in [0, 1] for apply_fused_radar_nudging
     double stratiform_qv_weight = -1.0; // RAD-DA2: < 0 uses legacy (w_nudge >= 0.75 ? 1.0 : 0.0)
+    double core_qv_weight = -1.0;    // v5.4.3: < 0 defaults to nudge_weight (warm-leg de-stacking sets 0.25)
     double clear_air_z_min_m = 600.0; // Min AGL height [m] for confirmed clear-air qv cap
     double clear_air_qv_cap_rh = 0.85; // Max mixed-phase RH in confirmed clear-air columns aloft
 };
@@ -543,7 +544,7 @@ struct LatentHeatingIAUConfig {
     // ICON-D2 clear-air false-storm suppression (strictly aloft >=1500 m, zero PBL cold-pool creation)
     bool   enable_clear_air_suppress = true;  // Gently dry false aloft storms where radar confirms <5 dBZ
     double clear_air_obs_max_dbz     = 5.0;   // Confirmed radar clear-air ceiling [dBZ] (> -900)
-    double clear_air_mod_min_dbz     = 25.0;  // False model storm threshold [dBZ]
+    double clear_air_mod_min_dbz     = 15.0;  // False model storm threshold [dBZ] (v5.4.3: aligned with FSS20(15))
     double clear_air_z_min_m         = 1500.0;// Strictly aloft [m AGL]
     double clear_air_target_rh       = 0.85;  // Target drying RH in false storms
     double clear_air_tau_s           = 600.0; // Exponential drying timescale [s]

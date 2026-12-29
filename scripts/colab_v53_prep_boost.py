@@ -862,7 +862,11 @@ def repair_v537_cached_init(
                     h5 = object.__getattribute__(self, "_h5")
                     if name in h5.attrs:
                         v = h5.attrs[name]
-                        return v.flat[0] if hasattr(v, "flat") and getattr(v, "size", 0) == 1 else v
+                        if hasattr(v, "flat") and getattr(v, "size", 0) == 1:
+                            v = v.flat[0]
+                        if isinstance(v, (bytes, np.bytes_)):
+                            v = v.decode("utf-8", errors="replace")
+                        return v
                     raise AttributeError(name)
 
                 def __setattr__(self, name: str, value) -> None:
@@ -1245,7 +1249,11 @@ def repair_v538_cached_init(
                     h5 = object.__getattribute__(self, "_h5")
                     if name in h5.attrs:
                         v = h5.attrs[name]
-                        return v.flat[0] if hasattr(v, "flat") and getattr(v, "size", 0) == 1 else v
+                        if hasattr(v, "flat") and getattr(v, "size", 0) == 1:
+                            v = v.flat[0]
+                        if isinstance(v, (bytes, np.bytes_)):
+                            v = v.decode("utf-8", errors="replace")
+                        return v
                     raise AttributeError(name)
 
                 def __setattr__(self, name: str, value) -> None:
@@ -1486,7 +1494,11 @@ def repair_v539_cached_init(
                     h5 = object.__getattribute__(self, "_h5")
                     if name in h5.attrs:
                         v = h5.attrs[name]
-                        return v.flat[0] if hasattr(v, "flat") and getattr(v, "size", 0) == 1 else v
+                        if hasattr(v, "flat") and getattr(v, "size", 0) == 1:
+                            v = v.flat[0]
+                        if isinstance(v, (bytes, np.bytes_)):
+                            v = v.decode("utf-8", errors="replace")
+                        return v
                     raise AttributeError(name)
 
                 def __setattr__(self, name: str, value) -> None:
@@ -1692,7 +1704,11 @@ def repair_v541_cached_init(
                     h5 = object.__getattribute__(self, "_h5")
                     if name in h5.attrs:
                         v = h5.attrs[name]
-                        return v.flat[0] if hasattr(v, "flat") and getattr(v, "size", 0) == 1 else v
+                        if hasattr(v, "flat") and getattr(v, "size", 0) == 1:
+                            v = v.flat[0]
+                        if isinstance(v, (bytes, np.bytes_)):
+                            v = v.decode("utf-8", errors="replace")
+                        return v
                     raise AttributeError(name)
 
                 def __setattr__(self, name: str, value) -> None:
@@ -2053,7 +2069,11 @@ def repair_v542_cached_init(
                     h5 = object.__getattribute__(self, "_h5")
                     if name in h5.attrs:
                         v = h5.attrs[name]
-                        return v.flat[0] if hasattr(v, "flat") and getattr(v, "size", 0) == 1 else v
+                        if hasattr(v, "flat") and getattr(v, "size", 0) == 1:
+                            v = v.flat[0]
+                        if isinstance(v, (bytes, np.bytes_)):
+                            v = v.decode("utf-8", errors="replace")
+                        return v
                     raise AttributeError(name)
 
                 def __setattr__(self, name: str, value) -> None:
@@ -2090,10 +2110,10 @@ def repair_v542_cached_init(
                 "qv_converted": False,
             }
 
-        lm_old = np.asarray(ds.variables["land_mask"][:], dtype=np.float32)
+        lm_old = np.asarray(ds.variables["land_mask"][:], dtype=np.float32).copy()
         ny, nx = lm_old.shape
-        sa_old = np.asarray(ds.variables["soil_avail"][:], dtype=np.float32) if "soil_avail" in ds.variables else None
-        st_arr = np.asarray(ds.variables["soil_type"][:], dtype=np.float32) if "soil_type" in ds.variables else None
+        sa_old = np.asarray(ds.variables["soil_avail"][:], dtype=np.float32).copy() if "soil_avail" in ds.variables else None
+        st_arr = np.asarray(ds.variables["soil_type"][:], dtype=np.float32).copy() if "soil_type" in ds.variables else None
 
         was_v541 = int(getattr(ds, "v541_init_repaired", 0)) == 1
         was_v540 = int(getattr(ds, "v540_init_repaired", 0)) == 1
@@ -2458,7 +2478,11 @@ def _finalize_fresh_v542_init(
                     h5 = object.__getattribute__(self, "_h5")
                     if name in h5.attrs:
                         v = h5.attrs[name]
-                        return v.flat[0] if hasattr(v, "flat") and getattr(v, "size", 0) == 1 else v
+                        if hasattr(v, "flat") and getattr(v, "size", 0) == 1:
+                            v = v.flat[0]
+                        if isinstance(v, (bytes, np.bytes_)):
+                            v = v.decode("utf-8", errors="replace")
+                        return v
                     raise AttributeError(name)
 
                 def __setattr__(self, name: str, value) -> None:
@@ -2523,6 +2547,451 @@ def _finalize_fresh_v542_init(
         ds.v542_qsoil_s7b_w_blend = np.float32(0.70)
         ds.v541_init_repaired = np.int32(1)
         ds.v542_init_repaired = np.int32(1)
+
+
+def repair_v543_cached_init(
+    init_nc: Path,
+    *,
+    domain: str = "hrrr_hrdps_2km",
+    cycle_utc: datetime | None = None,
+    static_geo_dir: Path | None = None,
+    smap_valid_mask=None,
+    dataset_cls=None,
+) -> dict[str, int | bool]:
+    """Fast (<20 s) 0-ULP idempotent v5.4.3 in-place cached-init repair (`v543_init_repaired = 1`, #367/#369).
+
+    Upgrades any cached `v540`, `v541`, or `v542` `z_1 = 10 m` `echo_init.nc` on Google Drive with ZERO re-download:
+      (0) Automatically invokes `repair_v542_cached_init` first if `v542_init_repaired != 1`.
+      (a) Trims thin non-SNODAS warm-margin IMS fallback snow (`<= 3.5 mm` where `T2m > 274.15 K` and
+          outside CONUS SNODAS) cleanly if present, and syncs `snow_cover = min(1, max(swe/40, depth/0.16))`
+          (`F3` `swe / 40.0` matching `surface_column.hpp` & `pbl_tke.cpp`).
+      (b) Refreshes static geo (`z0_land` with `F2` winter Grass/Crop `0.055/0.060 m` & `F3` `swe/40` snow burial,
+          `soil_avail` without `F1b` urban double-penalty, `urban_frac` capped `<= 0.35` on non-core airports/suburbs
+          while preserving dense downtown urban cores `>= 0.75`, `forest_frac`, `albedo_land`, `emiss_land`, `gvf`).
+      (c) Re-computes `q_soil` cleanly from raw/inverted driver moisture if `soil_avail` changed on urban pixels
+          (preserving exact `S7b` monotonicity & ZERO double-conversion of `q -> r`!).
+      (d) Stamps `v541_init_repaired = 1`, `v542_init_repaired = 1`, `v543_init_repaired = 1`.
+    """
+    import numpy as np
+    from fetch_drivers import calibrate_driver_isba_to_usda_soil_moisture
+    from grid import LambertConformalProjection, PRESETS
+    from static_geo import classify_na_biome_surface_params, rasterize_ne_urban_mask
+
+    _repo_root = Path(__file__).resolve().parent.parent
+    cdir = static_geo_dir if static_geo_dir is not None else (_repo_root / "prep" / ".static_geo")
+
+    if dataset_cls is None:
+        try:
+            import netCDF4 as nc4
+            ds_opener = nc4.Dataset
+        except ImportError:
+            import h5py
+
+            class _H5CompatDataset:
+                def __init__(self, p: str, mode: str = "r+") -> None:
+                    object.__setattr__(self, "_h5", h5py.File(p, mode))
+                    object.__setattr__(self, "variables", self._h5)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc_val, exc_tb):
+                    self._h5.close()
+                    return False
+
+                def __getattr__(self, name: str):
+                    h5 = object.__getattribute__(self, "_h5")
+                    if name in h5.attrs:
+                        v = h5.attrs[name]
+                        if hasattr(v, "flat") and getattr(v, "size", 0) == 1:
+                            v = v.flat[0]
+                        if isinstance(v, (bytes, np.bytes_)):
+                            v = v.decode("utf-8", errors="replace")
+                        return v
+                    raise AttributeError(name)
+
+                def __setattr__(self, name: str, value) -> None:
+                    if name.startswith("_") or name == "variables":
+                        object.__setattr__(self, name, value)
+                    else:
+                        object.__getattribute__(self, "_h5").attrs[name] = value
+
+            ds_opener = _H5CompatDataset
+    else:
+        ds_opener = dataset_cls
+
+    # O(1) fast skip if already repaired; otherwise ensure v5.4.2 upgrade is present first
+    with ds_opener(str(init_nc), "r+") as ds:
+        if int(getattr(ds, "v543_init_repaired", 0)) == 1:
+            return {
+                "already_repaired": True,
+                "ims_warm_trimmed_cells": 0,
+                "snow_cover_synced_cells": 0,
+                "static_geo_refreshed": False,
+                "urban_capped_cells": 0,
+                "qsoil_recalibrated_cells": 0,
+            }
+        has_v542 = int(getattr(ds, "v542_init_repaired", 0)) == 1
+
+    if not has_v542:
+        repair_v542_cached_init(
+            init_nc,
+            domain=domain,
+            cycle_utc=cycle_utc,
+            static_geo_dir=cdir,
+            smap_valid_mask=smap_valid_mask,
+            dataset_cls=dataset_cls,
+        )
+
+    with ds_opener(str(init_nc), "r+") as ds:
+        if int(getattr(ds, "v543_init_repaired", 0)) == 1:
+            return {
+                "already_repaired": True,
+                "ims_warm_trimmed_cells": 0,
+                "snow_cover_synced_cells": 0,
+                "static_geo_refreshed": False,
+                "urban_capped_cells": 0,
+                "qsoil_recalibrated_cells": 0,
+            }
+
+        if "land_mask" not in ds.variables:
+            ds.v541_init_repaired = np.int32(1)
+            ds.v542_init_repaired = np.int32(1)
+            ds.v543_init_repaired = np.int32(1)
+            return {
+                "already_repaired": True,
+                "ims_warm_trimmed_cells": 0,
+                "snow_cover_synced_cells": 0,
+                "static_geo_refreshed": False,
+                "urban_capped_cells": 0,
+                "qsoil_recalibrated_cells": 0,
+            }
+
+        lm = np.asarray(ds.variables["land_mask"][:], dtype=np.float32).copy()
+        ny, nx = lm.shape
+        land = lm >= np.float32(0.5)
+        water = ~land
+        sa_old = np.asarray(ds.variables["soil_avail"][:], dtype=np.float32).copy() if "soil_avail" in ds.variables else None
+        st_arr = np.asarray(ds.variables["soil_type"][:], dtype=np.float32).copy() if "soil_type" in ds.variables else None
+        uf_old = np.asarray(ds.variables["urban_frac"][:], dtype=np.float32).copy() if "urban_frac" in ds.variables else None
+
+        has_smap = int(getattr(ds, "v537_smap_stamped", 0)) == 1
+        src_model_str = str(getattr(ds, "source_model", "") or "").upper()
+        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5"))
+
+        preset_fallback = PRESETS.get(domain, PRESETS["hrrr_hrdps_2km"])
+        dx_m = float(getattr(ds, "dx", preset_fallback.dx))
+        dy_m = float(getattr(ds, "dy", dx_m))
+        proj: LambertConformalProjection | None = None
+        if hasattr(ds, "ref_lat") and hasattr(ds, "ref_lon"):
+            proj = LambertConformalProjection(
+                float(getattr(ds, "ref_lat", preset_fallback.ref_lat)),
+                float(getattr(ds, "ref_lon", preset_fallback.ref_lon)),
+                float(getattr(ds, "truelat1", preset_fallback.truelat1)),
+                float(getattr(ds, "truelat2", preset_fallback.truelat2)),
+            )
+        elif domain in PRESETS and (PRESETS[domain].ny, PRESETS[domain].nx) == (ny, nx):
+            p = PRESETS[domain]
+            proj = LambertConformalProjection(p.ref_lat, p.ref_lon, p.truelat1, p.truelat2)
+
+        if "lat" in ds.variables and "lon" in ds.variables:
+            dst_lat = np.asarray(ds.variables["lat"][:], dtype=np.float32)
+            dst_lon = np.asarray(ds.variables["lon"][:], dtype=np.float32)
+        elif proj is not None:
+            x_1d = (np.arange(nx, dtype=np.float64) + 0.5) * dx_m - 0.5 * nx * dx_m
+            y_1d = (np.arange(ny, dtype=np.float64) + 0.5) * dy_m - 0.5 * ny * dy_m
+            xm, ym = np.meshgrid(x_1d, y_1d)
+            la2, lo2 = proj.xy_to_latlon(xm, ym)
+            dst_lat, dst_lon = la2.astype(np.float32), lo2.astype(np.float32)
+        else:
+            la1 = np.linspace(25.0, 50.0, ny, dtype=np.float32)
+            lo1 = np.linspace(-125.0, -70.0, nx, dtype=np.float32)
+            dst_lon, dst_lat = np.meshgrid(lo1, la1)
+
+        cyc = cycle_utc
+        if cyc is None:
+            vt_str = str(getattr(ds, "valid_time_utc", "") or "")
+            if vt_str:
+                try:
+                    cyc = datetime.fromisoformat(vt_str.replace("Z", "+00:00"))
+                except ValueError:
+                    cyc = None
+
+        # --------------------------------------------------------------------
+        # (a) Trim thin non-SNODAS warm-margin IMS fallback snow (<= 3.5 mm where T2m > 274.15 K
+        #     outside CONUS SNODAS) AND sync F3 snow_cover = min(1, max(swe/40, depth/0.16))
+        # --------------------------------------------------------------------
+        n_ims_trimmed = 0
+        n_scov_synced = 0
+        swe_cur = np.asarray(ds.variables["snow_swe"][:], dtype=np.float32).copy() if "snow_swe" in ds.variables else None
+        if swe_cur is not None:
+            dep_cur = (
+                np.asarray(ds.variables["snow_depth"][:], dtype=np.float32).copy()
+                if "snow_depth" in ds.variables
+                else (swe_cur / np.float32(250.0)).astype(np.float32)
+            )
+            outside_conus_snodas = (
+                (dst_lat > np.float32(49.0))
+                | (dst_lat < np.float32(24.9))
+                | (dst_lon < np.float32(-125.0))
+                | (dst_lon > np.float32(-66.9))
+            )
+            t2m_arr = np.asarray(ds.variables["t2m"][:], dtype=np.float32) if "t2m" in ds.variables else None
+            if t2m_arr is not None:
+                trim_mask = (
+                    land
+                    & outside_conus_snodas
+                    & (swe_cur > np.float32(0.0))
+                    & (swe_cur <= np.float32(3.55))
+                    & (t2m_arr > np.float32(274.15))
+                )
+                n_ims_trimmed = int(np.sum(trim_mask))
+                if n_ims_trimmed > 0:
+                    swe_cur[trim_mask] = np.float32(0.0)
+                    dep_cur[trim_mask] = np.float32(0.0)
+                    ds.variables["snow_swe"][:] = swe_cur
+                    if "snow_depth" in ds.variables:
+                        ds.variables["snow_depth"][:] = dep_cur
+                    for tsn_k in ("t_snow0", "t_snow1"):
+                        if tsn_k in ds.variables:
+                            tsn = np.asarray(ds.variables[tsn_k][:], dtype=np.float32).copy()
+                            tsn[trim_mask] = np.float32(0.0)
+                            ds.variables[tsn_k][:] = tsn
+                    t_soil0_ref = None
+                    if "t_soil" in ds.variables:
+                        ts_a = np.asarray(ds.variables["t_soil"][:], dtype=np.float32).copy()
+                        if ts_a.ndim == 3 and ts_a.shape[0] >= 2:
+                            warm_sub = trim_mask & (ts_a[1] > np.float32(273.15)) & (ts_a[0] <= np.float32(273.16))
+                            if np.any(warm_sub):
+                                ts_a[0] = np.where(warm_sub, ts_a[1], ts_a[0]).astype(np.float32)
+                                ds.variables["t_soil"][:] = ts_a
+                            t_soil0_ref = ts_a[0]
+                    if "t_skin" in ds.variables:
+                        tsk = np.asarray(ds.variables["t_skin"][:], dtype=np.float32).copy()
+                        ts_est = np.float32(0.5) * (t2m_arr + t_soil0_ref) if t_soil0_ref is not None else t2m_arr
+                        warm_sk = trim_mask & (tsk <= np.float32(273.16))
+                        if np.any(warm_sk):
+                            tsk = np.where(warm_sk, np.maximum(tsk, ts_est), tsk).astype(np.float32)
+                            ds.variables["t_skin"][:] = tsk
+
+            # Sync snow_cover to F3 swe / 40.0 (and depth / 0.16)
+            if "snow_cover" in ds.variables:
+                cov_old = np.asarray(ds.variables["snow_cover"][:], dtype=np.float32)
+                cov_new = np.where(
+                    land & (swe_cur > np.float32(0.0)),
+                    np.clip(np.maximum(swe_cur / np.float32(40.0), dep_cur / np.float32(0.16)), 0.0, 1.0),
+                    np.float32(0.0),
+                ).astype(np.float32)
+                diff_cov = np.abs(cov_new - cov_old) > np.float32(1.0e-6)
+                n_scov_synced = int(np.sum(diff_cov))
+                if n_scov_synced > 0:
+                    ds.variables["snow_cover"][:] = cov_new
+
+        # --------------------------------------------------------------------
+        # (b) Refresh static geo: F1b (no urban soil_avail double-penalty + non-core f_urb <= 0.35),
+        #     F2 (winter Grass/Crop z0_win 0.055/0.060 m), F3 (swe/40 snow burial)
+        # --------------------------------------------------------------------
+        static_geo_refreshed = False
+        n_urb_capped = 0
+        so_sum_arr = None
+        has_lc = any(
+            (base / fname).exists()
+            for base in (cdir, _repo_root / "static_geo")
+            for fname in ("na_landcover_1km.npz", "na_landcover_gfs_modis.npz")
+        )
+        if has_lc and "h_topo" in ds.variables:
+            h_topo = np.asarray(ds.variables["h_topo"][:], dtype=np.float32)
+            # Prefer locally cached Natural Earth urban polygons (0 network!), else cached urban_frac
+            urb_mask_in = uf_old
+            if proj is not None:
+                ne_urb_dir = next(
+                    (
+                        d
+                        for d in (cdir, _repo_root / "prep" / ".ne50m_cache")
+                        if any(
+                            (d / fn).exists() and (d / fn).stat().st_size > 4096
+                            for fn in ("ne_10m_urban_areas.geojson", "ne_50m_urban_areas.geojson")
+                        )
+                    ),
+                    None,
+                )
+                if ne_urb_dir is not None:
+                    try:
+                        urb_mask_in = rasterize_ne_urban_mask(proj, nx, ny, dx_m, dy_m, ne_urb_dir)
+                    except Exception:
+                        urb_mask_in = uf_old
+            refreshed = classify_na_biome_surface_params(
+                dst_lat,
+                dst_lon,
+                lm,
+                h_topo,
+                urban_mask=urb_mask_in,
+                snow_swe=swe_cur,
+                cache_dir=cdir,
+                cycle_utc=cyc,
+            )
+            for k_ref in ("soil_avail", "albedo_land", "emiss_land", "z0_land", "urban_frac", "forest_frac", "lake_depth"):
+                if k_ref in refreshed and k_ref in ds.variables:
+                    ds.variables[k_ref][:] = refreshed[k_ref]
+            if "veg_frac" in refreshed and "gvf" in ds.variables:
+                ds.variables["gvf"][:] = refreshed["veg_frac"]
+            if uf_old is not None and "urban_frac" in refreshed:
+                n_urb_capped = int(np.sum(land & (refreshed["urban_frac"] < (uf_old - np.float32(1.0e-5)))))
+            so_sum_arr = refreshed.get("soil_avail_sum")
+            static_geo_refreshed = True
+        else:
+            # Offline fallback when EarthEnv .npz is absent: cap non-core f_urb <= 0.35 (preserving >= 0.75 cores)
+            # and undo v5.4.0-v5.4.2 urban soil_avail double-penalty (soil_a = (1-u)*nat + u*0.18) cleanly!
+            if uf_old is not None and "urban_frac" in ds.variables:
+                is_non_core = land & (uf_old < np.float32(0.75))
+                uf_new = np.where(is_non_core, np.minimum(uf_old, np.float32(0.35)), np.where(water, np.float32(0.0), uf_old)).astype(np.float32)
+                capped = land & (uf_new < (uf_old - np.float32(1.0e-5)))
+                n_urb_capped = int(np.sum(capped))
+                if n_urb_capped > 0:
+                    ds.variables["urban_frac"][:] = uf_new
+                if sa_old is not None and "soil_avail" in ds.variables:
+                    # Invert (1 - u_old)*sa_nat + u_old*0.18 on previously urban-degraded pixels (u_old >= 0.50)
+                    urb_deg = land & (uf_old >= np.float32(0.50)) & (uf_old < np.float32(0.95)) & (sa_old > np.float32(0.18))
+                    if np.any(urb_deg):
+                        denom = np.maximum(np.float32(0.05), np.float32(1.0) - uf_old)
+                        sa_inv = np.clip((sa_old - uf_old * np.float32(0.18)) / denom, np.float32(0.10), np.float32(0.85)).astype(np.float32)
+                        sa_upd = np.where(urb_deg, np.maximum(sa_old, sa_inv), sa_old).astype(np.float32)
+                        if np.any(np.abs(sa_upd - sa_old) > np.float32(1.0e-6)):
+                            ds.variables["soil_avail"][:] = sa_upd
+
+        # --------------------------------------------------------------------
+        # (c) Re-compute q_soil cleanly from raw/inverted driver moisture if soil_avail changed on urban pixels
+        #     (preserves exact S7b monotonicity & ZERO double-conversion of q -> r!)
+        # --------------------------------------------------------------------
+        n_qsoil_recal = 0
+        sa_new = np.asarray(ds.variables["soil_avail"][:], dtype=np.float32) if "soil_avail" in ds.variables else None
+        if (not has_smap) and is_isba_drv and "q_soil" in ds.variables:
+            already_v542_s7b = int(getattr(ds, "v542_qsoil_s7b_applied", 0)) == 1
+            w_blend_v542 = float(getattr(ds, "v542_qsoil_s7b_w_blend", 0.70))
+            q_old = np.asarray(ds.variables["q_soil"][:], dtype=np.float32)
+            if not already_v542_s7b:
+                q_new = calibrate_driver_isba_to_usda_soil_moisture(
+                    q_old,
+                    lm,
+                    soil_type=st_arr,
+                    soil_avail=sa_new,
+                    soil_sum=so_sum_arr,
+                    smap_valid_mask=smap_valid_mask,
+                    w_blend_max=0.70,
+                )
+                diff_q = (
+                    np.any(np.abs(q_new - q_old) > np.float32(1.0e-7), axis=0)
+                    if q_new.ndim == 3
+                    else (np.abs(q_new - q_old) > np.float32(1.0e-7))
+                )
+                if np.any(diff_q):
+                    n_qsoil_recal = int(np.sum(diff_q))
+                    ds.variables["q_soil"][:] = q_new
+                ds.v542_qsoil_s7b_applied = np.int32(1)
+                ds.v542_qsoil_s7b_w_blend = np.float32(0.70)
+            elif so_sum_arr is None and sa_old is not None and sa_new is not None:
+                # Cached init had S7b applied using degraded urban sa_old (no soil_avail_sum available);
+                # cleanly invert with sa_old and re-apply single-count S7b with restored sa_new ONLY where soil_avail changed!
+                sa_changed = land & (np.abs(sa_new - sa_old) > np.float32(1.0e-5))
+                if np.any(sa_changed):
+                    q_raw = invert_v542_qsoil_calibration(
+                        q_old, lm, soil_type=st_arr, soil_avail=sa_old, w_blend_max=w_blend_v542
+                    )
+                    q_recal = calibrate_driver_isba_to_usda_soil_moisture(
+                        q_raw,
+                        lm,
+                        soil_type=st_arr,
+                        soil_avail=sa_new,
+                        smap_valid_mask=smap_valid_mask,
+                        w_blend_max=w_blend_v542,
+                    )
+                    mask_q = sa_changed[None, :, :] if q_old.ndim == 3 else sa_changed
+                    q_new = np.where(mask_q, q_recal, q_old).astype(np.float32)
+                    diff_q = (
+                        np.any(np.abs(q_new - q_old) > np.float32(1.0e-7), axis=0)
+                        if q_new.ndim == 3
+                        else (np.abs(q_new - q_old) > np.float32(1.0e-7))
+                    )
+                    if np.any(diff_q):
+                        n_qsoil_recal = int(np.sum(diff_q))
+                        ds.variables["q_soil"][:] = q_new
+
+        ds.v541_init_repaired = np.int32(1)
+        ds.v542_init_repaired = np.int32(1)
+        ds.v543_init_repaired = np.int32(1)
+
+    return {
+        "already_repaired": False,
+        "ims_warm_trimmed_cells": n_ims_trimmed,
+        "snow_cover_synced_cells": n_scov_synced,
+        "static_geo_refreshed": static_geo_refreshed,
+        "urban_capped_cells": n_urb_capped,
+        "qsoil_recalibrated_cells": n_qsoil_recal,
+    }
+
+
+def _finalize_fresh_v543_init(
+    init_nc: Path,
+    *,
+    domain: str = "hrrr_hrdps_2km",
+    cycle_utc: datetime | None = None,
+    static_geo_dir: Path | None = None,
+    dataset_cls=None,
+) -> None:
+    """Stamp v5.4.3 flags (`v541_init_repaired=1`, `v542_init_repaired=1`, `v543_init_repaired=1`) on a fresh echo_prep.py init."""
+    import numpy as np
+
+    _finalize_fresh_v542_init(
+        init_nc,
+        domain=domain,
+        cycle_utc=cycle_utc,
+        static_geo_dir=static_geo_dir,
+        dataset_cls=dataset_cls,
+    )
+    if dataset_cls is None:
+        try:
+            import netCDF4 as nc4
+            ds_opener = nc4.Dataset
+        except ImportError:
+            import h5py
+
+            class _H5CompatDataset:
+                def __init__(self, p: str, mode: str = "r+") -> None:
+                    object.__setattr__(self, "_h5", h5py.File(p, mode))
+                    object.__setattr__(self, "variables", self._h5)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc_val, exc_tb):
+                    self._h5.close()
+                    return False
+
+                def __getattr__(self, name: str):
+                    h5 = object.__getattribute__(self, "_h5")
+                    if name in h5.attrs:
+                        v = h5.attrs[name]
+                        if hasattr(v, "flat") and getattr(v, "size", 0) == 1:
+                            v = v.flat[0]
+                        if isinstance(v, (bytes, np.bytes_)):
+                            v = v.decode("utf-8", errors="replace")
+                        return v
+                    raise AttributeError(name)
+
+                def __setattr__(self, name: str, value) -> None:
+                    if name.startswith("_") or name == "variables":
+                        object.__setattr__(self, name, value)
+                    else:
+                        object.__getattribute__(self, "_h5").attrs[name] = value
+
+            ds_opener = _H5CompatDataset
+    else:
+        ds_opener = dataset_cls
+
+    with ds_opener(str(init_nc), "r+") as ds:
+        ds.v541_init_repaired = np.int32(1)
+        ds.v542_init_repaired = np.int32(1)
+        ds.v543_init_repaired = np.int32(1)
 
 
 def inspect_lbc_coverage(lbc_nc: Path, *, dataset_cls=None) -> tuple[int, float]:
@@ -2639,6 +3108,8 @@ def ensure_v53_init_upgraded(
         has_v540_init = int(_v540_raw.flat[0] if hasattr(_v540_raw, "flat") else _v540_raw) == 1
         _v542_raw = f.attrs.get("v542_init_repaired", 0)
         has_v542_init = int(_v542_raw.flat[0] if hasattr(_v542_raw, "flat") else _v542_raw) == 1
+        _v543_raw = f.attrs.get("v543_init_repaired", 0)
+        has_v543_init = int(_v543_raw.flat[0] if hasattr(_v543_raw, "flat") else _v543_raw) == 1
 
     # 1) Stamp v5 static geo (gvf, forest_frac, urban_frac, lake_depth, soil_type) if missing
     needed_v5 = {"gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type"}
@@ -2860,6 +3331,29 @@ def ensure_v53_init_upgraded(
         except Exception as exc:
             print(f"[v542-prep] Note: v5.4.2 cached-init repair skipped ({exc})", flush=True)
 
+    # 8) Fast (<20 s) in-place v5.4.3 cached-init repair (#367/#369: F1b urban/soil_avail, F2 z0_win, F3 swe/40, IMS trim)
+    if not has_v543_init:
+        try:
+            t_v43 = time.time()
+            rep_v43 = repair_v543_cached_init(
+                init_nc,
+                domain=domain,
+                cycle_utc=cycle_utc,
+                static_geo_dir=repo_root / "prep" / ".static_geo",
+            )
+            if not rep_v43["already_repaired"]:
+                print(
+                    f"[v543-prep] v5.4.3 cached-init repair on {init_nc.name} in {time.time() - t_v43:.2f}s: "
+                    f"ims_warm_trim={rep_v43['ims_warm_trimmed_cells']:,}, "
+                    f"snow_cover_sync={rep_v43['snow_cover_synced_cells']:,}, "
+                    f"static_geo={rep_v43['static_geo_refreshed']}, "
+                    f"urban_capped={rep_v43['urban_capped_cells']:,}, "
+                    f"qsoil_recal={rep_v43['qsoil_recalibrated_cells']:,} (v543_init_repaired=1)",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[v543-prep] Note: v5.4.3 cached-init repair skipped ({exc})", flush=True)
+
 
 def run_base_prep(
     repo_root: Path,
@@ -2967,14 +3461,14 @@ def run_base_prep(
         rc = subprocess.run(cmd, cwd=str(repo_root)).returncode
         if rc == 0 and init_nc.exists() and lbc_nc.exists():
             try:
-                _finalize_fresh_v542_init(
+                _finalize_fresh_v543_init(
                     init_nc,
                     domain=domain,
                     cycle_utc=cycle_utc,
                     static_geo_dir=repo_root / "prep" / ".static_geo",
                 )
             except Exception as exc:
-                print(f"[v542-prep] Note: fresh init v5.4.2 finalize skipped ({exc})", flush=True)
+                print(f"[v543-prep] Note: fresh init v5.4.3 finalize skipped ({exc})", flush=True)
             return drv
         print(f"[v53-prep] Base prep with driver={drv} returned rc={rc}; trying fallback if available...", flush=True)
 

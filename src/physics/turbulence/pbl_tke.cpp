@@ -57,7 +57,7 @@ struct CGridPBLScalarColumn {
     ECHO_INLINE Real latent_sfc() const {
         const Real f_land = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), v_land_mask(j, i)));
         const Real f_ice  = (Real(1.0) - f_land) * Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), v_ice_frac(j, i)));
-        const Real f_snow = Kokkos::min(Real(1.0), v_snow_swe(e, j, i) / Real(25.0));
+        const Real f_snow = Kokkos::min(Real(1.0), v_snow_swe(e, j, i) / Real(40.0));
         const Real f_subl = f_ice + f_land * ((f_snow > Real(0.5)) ? Real(1.0) : Real(0.0));
         return (Real(1.0) - f_subl) * static_cast<Real>(phys::Lv) + f_subl * static_cast<Real>(phys::Ls);
     }
@@ -83,6 +83,7 @@ struct CGridStaggeredUColumn {
     Real h1_l, h2_l, h1_r, h2_r, h1_m, h2_m;
     float sig_u, z0_u, dt_f;
     bool has_y;
+    bool cbl_unstable;
     View4D<Real> v_u, v_v;
     View4D<StorageReal> v_km;
     ReferenceState::RefView v_rho_bar;
@@ -104,6 +105,7 @@ struct CGridStaggeredUColumn {
         return v_dz_w.c0(kh_i) + h1_m * v_dz_w.b1(kh_i) + h2_m * v_dz_w.b2(kh_i);
     }
     ECHO_INLINE Real& vel(int k) { return v_u(e, k, j, i); }
+    ECHO_INLINE bool is_cbl_unstable() const { return cbl_unstable; }
 
     // Fused unconditionally stable implicit Beljaars (2004) TOFD during Thomas back-substitution
     // (0 FLOPs on flat/ocean columns or above 4.5 km AGL; eliminates separate u re-read/write pass!)
@@ -129,6 +131,7 @@ struct CGridStaggeredVColumn {
     int e, j, i;
     Real h1_s, h2_s, h1_n, h2_n, h1_m, h2_m;
     float sig_v, z0_v, dt_f;
+    bool cbl_unstable;
     View4D<Real> v_u, v_v;
     View4D<StorageReal> v_km;
     ReferenceState::RefView v_rho_bar;
@@ -150,6 +153,7 @@ struct CGridStaggeredVColumn {
         return v_dz_w.c0(kh_i) + h1_m * v_dz_w.b1(kh_i) + h2_m * v_dz_w.b2(kh_i);
     }
     ECHO_INLINE Real& vel(int k) { return v_v(e, k, j, i); }
+    ECHO_INLINE bool is_cbl_unstable() const { return cbl_unstable; }
 
     ECHO_INLINE Real apply_tofd(int k, Real v_val) const {
         if (sig_v <= 1.0f) return v_val;
@@ -363,8 +367,8 @@ void launch_pbl_precompute_cd_cell(const Grid& grid, State& state, bool has_y) {
 
 template <int MAX_K>
 void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
-                        State& state, double dt, bool has_y, bool use_cd_buf,
-                        bool use_ktop_buf) {
+                        State& state, double dt, bool has_y, bool has_moist,
+                        bool has_sfc, bool use_cd_buf, bool use_ktop_buf) {
     const int ne = grid.cfg.n_ens;
     const int nz = grid.cfg.nz;
     const int ny = grid.cfg.ny;
@@ -376,6 +380,8 @@ void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
     auto u       = state.u;
     auto v       = state.v;
     auto km      = state.km;
+    auto hfx     = state.sfc.hfx;
+    auto lhfx    = state.sfc.lhfx;
     auto rho_bar = ref.rho_bar;
     auto z_s     = grid.z_s;
     auto z_w     = grid.z_w;
@@ -436,12 +442,18 @@ void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
                         const Real h1_r = h1(j, i),     h2_r = h2(j, i);
                         const Real h1_m = Real(0.5) * (h1_l + h1_r);
                         const Real h2_m = Real(0.5) * (h2_l + h2_r);
-                        const float sig_u = Kokkos::min(
+                        const float sig_u = 0.55f * Kokkos::min(
                             120.0f,
                             0.5f * (static_cast<float>(sigma_h(j, i - 1)) + static_cast<float>(sigma_h(j, i))));
                         const float z0_u = (sig_u > 1.0f)
                                                ? static_cast<float>(z_w.c0(0) + h1_m * z_w.b1(0) + h2_m * z_w.b2(0))
                                                : 0.0f;
+                        const int il_g = ng + il;
+                        const int ir_g = ng + ir;
+                        const bool cbl_u =
+                            has_sfc &&
+                            ((0.5f * (static_cast<float>(hfx(e, j, il_g)) + static_cast<float>(hfx(e, j, ir_g))) +
+                              (has_moist ? 0.035f * (static_cast<float>(lhfx(e, j, il_g)) + static_cast<float>(lhfx(e, j, ir_g))) : 0.0f)) > 0.0f);
                         int k_top_u = nz - 1;
                         if (use_ktop_buf) {
                             k_top_u = Kokkos::max(static_cast<int>(k_top_buf(e, j - ng, il)),
@@ -456,7 +468,7 @@ void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
                             }
                         }
                         CGridStaggeredUColumn col{
-                            e, j, i, h1_l, h2_l, h1_r, h2_r, h1_m, h2_m, sig_u, z0_u, dt_f, has_y,
+                            e, j, i, h1_l, h2_l, h1_r, h2_r, h1_m, h2_m, sig_u, z0_u, dt_f, has_y, cbl_u,
                             u, v, km, rho_bar, z_s, dz_s, dz_w
                         };
                         step_pbl_momentum_column_smem(
@@ -482,12 +494,18 @@ void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
             const Real h1_r = h1(j, i),     h2_r = h2(j, i);
             const Real h1_m = Real(0.5) * (h1_l + h1_r);
             const Real h2_m = Real(0.5) * (h2_l + h2_r);
-            const float sig_u = Kokkos::min(
+            const float sig_u = 0.55f * Kokkos::min(
                 120.0f,
                 0.5f * (static_cast<float>(sigma_h(j, i - 1)) + static_cast<float>(sigma_h(j, i))));
             const float z0_u = (sig_u > 1.0f)
                                    ? static_cast<float>(z_w.c0(0) + h1_m * z_w.b1(0) + h2_m * z_w.b2(0))
                                    : 0.0f;
+            const int il_g = ng + il;
+            const int ir_g = ng + ir;
+            const bool cbl_u =
+                has_sfc &&
+                ((0.5f * (static_cast<float>(hfx(e, j, il_g)) + static_cast<float>(hfx(e, j, ir_g))) +
+                  (has_moist ? 0.035f * (static_cast<float>(lhfx(e, j, il_g)) + static_cast<float>(lhfx(e, j, ir_g))) : 0.0f)) > 0.0f);
             int k_top_u = nz - 1;
             if (use_ktop_buf) {
                 k_top_u = Kokkos::max(static_cast<int>(k_top_buf(e, j - ng, il)),
@@ -502,7 +520,7 @@ void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
                 }
             }
             CGridStaggeredUColumn col{
-                e, j, i, h1_l, h2_l, h1_r, h2_r, h1_m, h2_m, sig_u, z0_u, dt_f, has_y,
+                e, j, i, h1_l, h2_l, h1_r, h2_r, h1_m, h2_m, sig_u, z0_u, dt_f, has_y, cbl_u,
                 u, v, km, rho_bar, z_s, dz_s, dz_w
             };
             step_pbl_momentum_column<MAX_K>(col, nz, dt, SolverReal(0.0), c_drag_u, k_top_u);
@@ -511,8 +529,8 @@ void launch_pbl_vdiff_u(const Grid& grid, const ReferenceState& ref,
 
 template <int MAX_K>
 void launch_pbl_vdiff_v(const Grid& grid, const ReferenceState& ref,
-                        State& state, double dt, bool use_cd_buf,
-                        bool use_ktop_buf) {
+                        State& state, double dt, bool has_moist, bool has_sfc,
+                        bool use_cd_buf, bool use_ktop_buf) {
     const int ne = grid.cfg.n_ens;
     const int nz = grid.cfg.nz;
     const int ny = grid.cfg.ny;
@@ -524,6 +542,8 @@ void launch_pbl_vdiff_v(const Grid& grid, const ReferenceState& ref,
     auto u       = state.u;
     auto v       = state.v;
     auto km      = state.km;
+    auto hfx     = state.sfc.hfx;
+    auto lhfx    = state.sfc.lhfx;
     auto rho_bar = ref.rho_bar;
     auto z_s     = grid.z_s;
     auto z_w     = grid.z_w;
@@ -584,12 +604,18 @@ void launch_pbl_vdiff_v(const Grid& grid, const ReferenceState& ref,
                         const Real h1_n = h1(j,     i), h2_n = h2(j,     i);
                         const Real h1_m = Real(0.5) * (h1_s + h1_n);
                         const Real h2_m = Real(0.5) * (h2_s + h2_n);
-                        const float sig_v = Kokkos::min(
+                        const float sig_v = 0.55f * Kokkos::min(
                             120.0f,
                             0.5f * (static_cast<float>(sigma_h(j - 1, i)) + static_cast<float>(sigma_h(j, i))));
                         const float z0_v = (sig_v > 1.0f)
                                                ? static_cast<float>(z_w.c0(0) + h1_m * z_w.b1(0) + h2_m * z_w.b2(0))
                                                : 0.0f;
+                        const int js_g = ng + js;
+                        const int jn_g = ng + jn;
+                        const bool cbl_v =
+                            has_sfc &&
+                            ((0.5f * (static_cast<float>(hfx(e, js_g, i)) + static_cast<float>(hfx(e, jn_g, i))) +
+                              (has_moist ? 0.035f * (static_cast<float>(lhfx(e, js_g, i)) + static_cast<float>(lhfx(e, jn_g, i))) : 0.0f)) > 0.0f);
                         int k_top_v = nz - 1;
                         if (use_ktop_buf) {
                             k_top_v = Kokkos::max(static_cast<int>(k_top_buf(e, js, i - ng)),
@@ -604,7 +630,7 @@ void launch_pbl_vdiff_v(const Grid& grid, const ReferenceState& ref,
                             }
                         }
                         CGridStaggeredVColumn col{
-                            e, j, i, h1_s, h2_s, h1_n, h2_n, h1_m, h2_m, sig_v, z0_v, dt_f,
+                            e, j, i, h1_s, h2_s, h1_n, h2_n, h1_m, h2_m, sig_v, z0_v, dt_f, cbl_v,
                             u, v, km, rho_bar, z_s, dz_s, dz_w
                         };
                         step_pbl_momentum_column_smem(
@@ -630,12 +656,18 @@ void launch_pbl_vdiff_v(const Grid& grid, const ReferenceState& ref,
             const Real h1_n = h1(j,     i), h2_n = h2(j,     i);
             const Real h1_m = Real(0.5) * (h1_s + h1_n);
             const Real h2_m = Real(0.5) * (h2_s + h2_n);
-            const float sig_v = Kokkos::min(
+            const float sig_v = 0.55f * Kokkos::min(
                 120.0f,
                 0.5f * (static_cast<float>(sigma_h(j - 1, i)) + static_cast<float>(sigma_h(j, i))));
             const float z0_v = (sig_v > 1.0f)
                                    ? static_cast<float>(z_w.c0(0) + h1_m * z_w.b1(0) + h2_m * z_w.b2(0))
                                    : 0.0f;
+            const int js_g = ng + js;
+            const int jn_g = ng + jn;
+            const bool cbl_v =
+                has_sfc &&
+                ((0.5f * (static_cast<float>(hfx(e, js_g, i)) + static_cast<float>(hfx(e, jn_g, i))) +
+                  (has_moist ? 0.035f * (static_cast<float>(lhfx(e, js_g, i)) + static_cast<float>(lhfx(e, jn_g, i))) : 0.0f)) > 0.0f);
             int k_top_v = nz - 1;
             if (use_ktop_buf) {
                 k_top_v = Kokkos::max(static_cast<int>(k_top_buf(e, js, i - ng)),
@@ -650,7 +682,7 @@ void launch_pbl_vdiff_v(const Grid& grid, const ReferenceState& ref,
                 }
             }
             CGridStaggeredVColumn col{
-                e, j, i, h1_s, h2_s, h1_n, h2_n, h1_m, h2_m, sig_v, z0_v, dt_f,
+                e, j, i, h1_s, h2_s, h1_n, h2_n, h1_m, h2_m, sig_v, z0_v, dt_f, cbl_v,
                 u, v, km, rho_bar, z_s, dz_s, dz_w
             };
             step_pbl_momentum_column<MAX_K>(col, nz, dt, SolverReal(0.0), c_drag_v, k_top_v);
@@ -1182,13 +1214,13 @@ void step_pbl_tke(const Grid& grid, const ReferenceState& ref,
     launch_pbl_w_slope_project(grid, state, has_y, -1.0f);
 
     // 3. Streaming implicit vertical momentum diffusion + high-pass Beljaars (2004) TOFD on staggered u columns
-    if (nz <= 64) launch_pbl_vdiff_u<64>(grid, ref, state, dt, has_y, use_cd_buf, use_ktop_buf);
-    else          launch_pbl_vdiff_u<PBL_MAX_NZ>(grid, ref, state, dt, has_y, use_cd_buf, use_ktop_buf);
+    if (nz <= 64) launch_pbl_vdiff_u<64>(grid, ref, state, dt, has_y, has_moist, has_sfc, use_cd_buf, use_ktop_buf);
+    else          launch_pbl_vdiff_u<PBL_MAX_NZ>(grid, ref, state, dt, has_y, has_moist, has_sfc, use_cd_buf, use_ktop_buf);
 
     // 4. Streaming implicit vertical momentum diffusion + high-pass Beljaars (2004) TOFD on staggered v columns
     if (has_y) {
-        if (nz <= 64) launch_pbl_vdiff_v<64>(grid, ref, state, dt, use_cd_buf, use_ktop_buf);
-        else          launch_pbl_vdiff_v<PBL_MAX_NZ>(grid, ref, state, dt, use_cd_buf, use_ktop_buf);
+        if (nz <= 64) launch_pbl_vdiff_v<64>(grid, ref, state, dt, has_moist, has_sfc, use_cd_buf, use_ktop_buf);
+        else          launch_pbl_vdiff_v<PBL_MAX_NZ>(grid, ref, state, dt, has_moist, has_sfc, use_cd_buf, use_ktop_buf);
     }
 
     // 4.5 Scale-aware Lott-Miller (1997) OGWD + low-level blocking strictly inside the w_slope_project bracket

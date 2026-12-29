@@ -1054,12 +1054,18 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
             //   - In active/well-mixed cold BL layers (f_stab high, T < 269.15 K): WBF mixed-phase glaciation
             //   - In strong calm surface inversions (f_stab << 1): stays liquid-saturated (suppresses fake ice-fog!)
             //   - In cold upper troposphere (T < 248.15 K): homogeneous/deposition ice nucleation
-            // v5.4.2: Floor h_pbl_eff >= 600 m strictly for resolved cloud-topped BLs (q_cond > 1e-6);
-            // revert v5.4.0 RAD-1's 450 m floor for subgrid-only layers (q_cond <= 1e-6) back to 100 m
-            // while keeping calm nocturnal inversions (e_k <= 0.05) at 1000 m (0-ULP!).
+            // v5.4.3 F5: Bounded elevated low-stratus retention strictly within 180 m <= z_c <= 2500 m:
+            // restores RAD-1 (h_pbl_floor -> 450 m, overcast cf lift, chi_ovc) inside the low-stratus
+            // band while keeping 0-ULP dawn-fog guard (z_c <= 180 m) AND 0-ULP clear-sky/cirrus guard (z_c >= 2500 m).
             const bool has_res_cond = (q_cond > Real(1.0e-6));
             const Real qs_l = qsat_liquid(T_k, p_k);
-            const Real h_pbl_floor = has_res_cond ? Real(600.0) : Real(100.0);
+            const Real tz_lo = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (z_c - Real(180.0)) / Real(60.0)));
+            const Real tz_hi = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(2500.0) - z_c) / Real(400.0)));
+            const Real s_lo  = tz_lo * tz_lo * (Real(3.0) - Real(2.0) * tz_lo);
+            const Real s_hi  = tz_hi * tz_hi * (Real(3.0) - Real(2.0) * tz_hi);
+            const Real z_elev_rad1     = s_lo * s_hi;
+            const Real h_pbl_floor_sub = Real(100.0) + z_elev_rad1 * Real(350.0);
+            const Real h_pbl_floor     = has_res_cond ? Real(600.0) : h_pbl_floor_sub;
             const Real h_pbl_eff = (z_c <= Real(1.35) * h_pbl_col && e_k > Real(0.05))
                                        ? Kokkos::max(h_pbl_floor, Kokkos::min(Real(1000.0), h_pbl_col))
                                        : Real(1000.0);
@@ -1097,7 +1103,8 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
 
             const Real q1 = a_l_eff * (qt_c - qs) / Kokkos::max(Real(1.0e-7), sigma_s);
             Real cf_sub = Real(0.0), ql_norm = Real(0.0);
-            echo::turbulence::cb2002_cloud_pdf(q1, cf_sub, ql_norm, has_res_cond);
+            const bool allow_ovc_eff = has_res_cond || (z_elev_rad1 > Real(0.5));
+            echo::turbulence::cb2002_cloud_pdf(q1, cf_sub, ql_norm, allow_ovc_eff);
             // v5.4.2: Smooth C^1 height taper (0 for z_c <= 80 m -> 1 at z_c >= 180 m) strictly
             // for q_cond <= 1e-7 to suppress qc==0 phantom dawn fog while leaving elevated subgrid
             // stratus (z_c >= 180 m) and resolved clouds (q_cond > 1e-6) 0-ULP untouched.
@@ -1111,12 +1118,11 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                 if (cf_eff > cf) cf = cf_eff;
                 const Real lwp_sub = z_taper * sub_wt * ql_norm * sigma_s * air_m;
                 const Real tau_sub = Kokkos::min(Real(8.0), ext_sub * lwp_sub);
-                // v5.4.2: Revert v5.4.0 RAD-1's chi_ovc boost strictly for subgrid-only layers
-                // (q_cond <= 1e-6), preserving 0-ULP overcast stratus softening on resolved clouds
-                // (q_cond > 1e-6) and 0-ULP nocturnal LW & OLR.
+                // v5.4.3 F5: Bounded overcast stratus chi_ovc softening for resolved clouds (q_cond > 1e-6)
+                // and elevated low-stratus band (180 <= z_c <= 2500 m), keeping 0-ULP dawn-fog & cirrus guards.
                 const Real chi_brk = Real(0.65) + Real(0.35) * cf_eff * cf_eff;
                 Real chi_sub_sw = chi_brk;
-                if (has_res_cond) {
+                if (allow_ovc_eff) {
                     const Real chi_ovc = Real(0.85) + Real(0.15) * cf_eff * cf_eff;
                     const Real t_ovc   = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (cf_eff - Real(0.35)) / Real(0.20)));
                     const Real s_ovc   = t_ovc * t_ovc * (Real(3.0) - Real(2.0) * t_ovc);

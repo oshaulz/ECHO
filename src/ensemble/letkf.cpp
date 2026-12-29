@@ -2267,20 +2267,23 @@ void hydrostatic_rebalance(const Grid& grid, const ReferenceState& ref, State& s
             const SolverReal pi0_old   = static_cast<SolverReal>(pip(e, 0, j, i));
             const SolverReal pitop_old = static_cast<SolverReal>(pip(e, nz - 1, j, i));
 
-            // Integrate perturbation hydrostatic balance upward from 0:
-            //   cp * thv_bar * d(pi_p)/dz = g * (thv_p / thv_bar)
+            // Integrate exact nonlinear perturbation hydrostatic balance upward from 0:
+            //   d(pi_p)/dz = (g / cp) * (1 / thv_bar - 1 / thv_tot)
             pi_hyd[0] = SolverReal(0.0);
             for (int k = 1; k < nz; ++k) {
                 SolverReal th_tot0 = static_cast<SolverReal>(th_bar(k - 1, j, i) + thp(e, k - 1, j, i));
                 SolverReal th_tot1 = static_cast<SolverReal>(th_bar(k, j, i) + thp(e, k, j, i));
-                SolverReal thv0 = th_tot0 * (SolverReal(1.0) + static_cast<SolverReal>(phys::rv_rd_m1) * static_cast<SolverReal>(qv(e, k - 1, j, i)));
-                SolverReal thv1 = th_tot1 * (SolverReal(1.0) + static_cast<SolverReal>(phys::rv_rd_m1) * static_cast<SolverReal>(qv(e, k, j, i)));
-                SolverReal b0 = (thv0 - static_cast<SolverReal>(thv_bar(k - 1, j, i))) / static_cast<SolverReal>(thv_bar(k - 1, j, i));
-                SolverReal b1 = (thv1 - static_cast<SolverReal>(thv_bar(k, j, i))) / static_cast<SolverReal>(thv_bar(k, j, i));
-                SolverReal thv_mid = SolverReal(0.5) * (static_cast<SolverReal>(thv_bar(k - 1, j, i)) +
-                                                        static_cast<SolverReal>(thv_bar(k, j, i)));
-                SolverReal dpi_dz = (static_cast<SolverReal>(phys::g) / (static_cast<SolverReal>(phys::cp) * thv_mid)) *
-                                    SolverReal(0.5) * (b0 + b1);
+                SolverReal qv0 = Kokkos::max(SolverReal(0.0), static_cast<SolverReal>(qv(e, k - 1, j, i)));
+                SolverReal qv1 = Kokkos::max(SolverReal(0.0), static_cast<SolverReal>(qv(e, k, j, i)));
+                SolverReal thv0 = th_tot0 * (SolverReal(1.0) + static_cast<SolverReal>(phys::rv_rd_m1) * qv0);
+                SolverReal thv1 = th_tot1 * (SolverReal(1.0) + static_cast<SolverReal>(phys::rv_rd_m1) * qv1);
+                SolverReal thv_bar_mid = Kokkos::max(
+                    SolverReal(100.0),
+                    SolverReal(0.5) * (static_cast<SolverReal>(thv_bar(k - 1, j, i)) +
+                                       static_cast<SolverReal>(thv_bar(k, j, i))));
+                SolverReal thv_tot_mid = Kokkos::max(SolverReal(100.0), SolverReal(0.5) * (thv0 + thv1));
+                SolverReal dpi_dz = (static_cast<SolverReal>(phys::g) / static_cast<SolverReal>(phys::cp)) *
+                                    (SolverReal(1.0) / thv_bar_mid - SolverReal(1.0) / thv_tot_mid);
                 pi_hyd[k] = pi_hyd[k - 1] + dpi_dz * static_cast<SolverReal>(dz_w(k, j, i));
             }
 
