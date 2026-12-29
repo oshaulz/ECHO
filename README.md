@@ -2,105 +2,91 @@
   <img src="assets/echo-logo.svg" alt="ECHO — Explicit Convection & Hydrodynamics Optimizer" width="480">
 </p>
 
-GPU-native, convection-allowing numerical weather prediction (NWP) model and ensemble data assimilation system written from scratch in C++20 on [Kokkos](https://github.com/kokkos/kokkos) — zero external physics, linear-algebra, or ML dependencies.
+**ECHO v5.4.3** (*Explicit Convection & Hydrodynamics Optimizer*) is a GPU-native, convection-allowing numerical weather prediction (NWP) and hybrid ensemble-variational data assimilation (DA) system written in C++20 on [Kokkos](https://github.com/kokkos/kokkos). Every dynamical, physical, radiative, and variational/ensemble solver runs end-to-end on device with zero external physics, linear-algebra, or machine-learning library dependencies.
 
-## Highlights
+## Architecture
 
-- **Dual Dynamical Cores (`dycore = "gale" | "rk3_hevi"`):**
-  - **ECHO-GALE (default):** Semi-implicit non-hydrostatic finite-volume core (`dt = 60 s`, no acoustic substeps) with exact-adjoint 3D SLEVE Helmholtz (BF16/FP32/FP64), Colella–Sekora 4th-order extremum-preserving PPM FFSL transport, `B6-Gated-BE` steep-terrain splitting, Davies LBCs, and spectral nudging.
-  - **RK3-HEVI (baseline):** Fully compressible Wicker–Skamarock RK3 + WENO5-Z + HEVI with CUDA Graphs and optional BF16 storage.
-- **Column Physics:** 2-moment P3 microphysics (Macklin rime density, wet-growth `dT_s`, bimodal `ni` guard), MYNN-calibrated 1.5-order TKE + EDMF PBL with deep-cloud cap, Revised MOST surface layer with silt-loam/snow skin inertia, Beljaars (2004) orographic form drag, and 2-stream correlated-$k$ SW/LW radiation.
-- **Data Assimilation & Ensembles:** GPU mask-aware Surface OI, GPU 3D/4D-LETKF + IAU, MRMS + GOES storm init, coverage-masked 4D multi-radar gridded DA + Helmholtz balance, guarded pre-forecast radar LH-IAU, and SPPT/SKEB stochastic physics.
-- **Real-Data Pipeline & I/O:** ECCC GDPS/GEPS/RDPS and NOAA RAP/HRRR/RRFS drivers, ETOPO DEM + Natural Earth + EarthEnv land cover + GLSEA lake SST, Zstd CF-1.10 NetCDF-4 output, and live binary streaming.
-- **Portable:** OpenMP, CUDA, ROCm/HIP, SYCL, and optional GPU-aware MPI.
+- **Dynamical Core (`ECHO-GALE` & `RK3-HEVI`):** Semi-implicit non-hydrostatic finite-volume core (`dt = 60 s` at `2 km`, zero acoustic substeps) with 4th-order `CS08-PPM` flux-form semi-Lagrangian transport, mixed-precision `BF16/FP32/FP64` 3D SLEVE Helmholtz solver, CUDA Graphs, and 2D GPU-aware MPI, alongside a baseline compressible `RK3-HEVI` WENO5-Z core.
+- **Column Physics:** 2-category, 3-moment P3 microphysics (`qi`, `ni`, `zi`, `qir`, `bir` plus opt-in interactive wildfire smoke), MYNN-EDMF 1.5-order prognostic-TKE planetary boundary layer with subgrid cloud PDF and Beljaars TOFD/orographic gravity-wave drag, two-stream correlated-k shortwave/longwave radiation, and a coupled multi-tile surface, 4-layer soil, 2-layer snowpack, 2-source canopy, interactive 1D lake (`FLake`), and urban canopy scheme.
+- **Data Assimilation & Ensembles:** GPU RPCG Balanced 3D-Var, Dual-Resolution (`10–12 km → 2 km`) Hybrid 3D/4D-EnVar with in-process causal sub-hourly FGAT Boost cycling, all-sky GOES-19/18 ABI infrared radiances with Online VarBC, all-sky microwave and COSMIC-2 GPS-RO operators, CaLDAS screen-level soil DA, HRRR-based GSD Cloud Analysis, 3-moment radar spin-up, and horizontal SO(2) Morphing 3D/4D-LETKF with stochastic physics (`SPPT`, `SKEB`, `SPP`).
+- **Portability & I/O:** Single-source C++20/Kokkos execution across NVIDIA CUDA (`cuda-release`, `cuda-lean` BF16, `cuda-mpi`), AMD ROCm/HIP, SYCL, and multi-core OpenMP; compressed CF-1.10 NetCDF-4 (`full` and `core` profiles) and HRRR/UPP-compatible GRIB2 export.
 
-## Speed
+## Continental 2 km Benchmark
 
-Measured on a **single 80 GB NVIDIA H100 (SM90)** with full physics (`dt = 60 s`, 4th-order `CS08-PPM` FFSL, Zstd/Deflate NetCDF-4):
+https://github.com/user-attachments/assets/4daa8692-2ba6-4fde-8cd4-12f89a0d3438
 
-| Domain | Grid (Cells) | Speed | Real-Time Factor | Notes |
-| :--- | :--- | :---: | :---: | :--- |
-| **Southern Plains 2 km** (`n_ens = 1`) | `640 × 512 × 60` (19.7M) | **`7.9 s/fh`** (`121 ms/step`) | **`456×` RT** | **`47 s`** for 6 h (`0.01 s` GPU Surface OI, `1.4 s` 15-min LH-IAU cycle) |
-| **Continental North America 2 km** (`n_ens = 1`) | `3200 × 2560 × 60` (491.5M) | **`1.53–1.63 s/step`** (`302–321 MCUPS`) | **`37–39×` RT** | `0.12 s` GPU Surface OI on 11,373 obs (`Step3_RHS` `134 ms`, `Step4_Helm` `375 ms`) |
+*Continental 2 km 10 m wind forecast animation.*
 
-## 72 h Continental 2 m Temperature (2 km North America)
+Single-GPU Continental North America `2 km` benchmark (`3200 × 2560 × 60`, `491.5M` cells) running at **`19.2×` real-time** (`3.13 s/step` in `cuda-lean` BF16). Initialized on `2026-12-05` from `15 km` ECCC GDPS + a `3 h` sub-hourly FGAT Boost (`00–03 UTC`) with no HRRR initial or lateral boundary data, ECHO `2 km` is verified blindly against operational `3 km` NOAA HRRR `t03z` across `f003–f018` (`06–21 UTC`) over `~3,300–3,875` live surface/marine stations and `4.25M` common `2 km` MRMS CONUS radar cells:
 
-https://github.com/user-attachments/assets/344ff4c4-641f-4e52-ad2e-ce99500e866e
-
-## Benchmarks & Validation
-
-![ECHO 2 km Validation](assets/benchmarks/echo_validation.png)
-
-### Southern Plains 2 km Outbreak (`2026-12-05 21Z → 03Z`, ECHO 2 km vs. GDPS 15 km & NOAA HRRR 3 km)
-
-Verified against **133 live METAR/ASOS stations (`+03 h / 00Z`)** and **Observed MRMS (`+01..+06 h`)** on `640 × 512 × 60`:
-
-| Surface Metric (`+03 h`, n = 129–133) | GDPS 15 km (LBC) | **ECHO 2 km** | Skill vs. GDPS |
-| :--- | :---: | :---: | :---: |
-| **2 m Temp RMSE / Bias (K) ↓** | 1.886 / `-0.08` | **1.266** / **`-0.50`** | **`+32.9%`** |
-| **2 m Moisture RMSE / Bias (g/kg) ↓** | 1.006 / `-0.37` | **0.891** / **`-0.05`** | **`+11.4%`** |
-| **10 m Zonal Wind `U10m` RMSE (m/s) ↓** | 2.000 | **1.767** | **`+11.6%`** |
-| **10 m Meridional Wind `V10m` RMSE (m/s) ↓** | 2.778 | **1.925** | **`+30.7%`** |
-| **10 m Wind Speed RMSE (m/s) ↓** | 2.427 | **1.854** | **`+23.6%`** |
-| **10 m Wind Vector RMSE / Dir MAE ↓** | 3.423 / `33.0°` | **2.613** / **`25.1°`** | **`+23.7%`** |
-
-| Radar & Storm Structure (vs. Observed MRMS) | NOAA HRRR 3 km | **ECHO 2 km** |
-| :--- | :---: | :---: |
-| **`+03 h` MRMS FSS 20 km / 40 km (`≥35 dBZ`) ↑** | 0.281 / 0.396 | **0.296 / 0.400** |
-| **`+06 h` MRMS FSS 20 km / 40 km (`≥15 dBZ`) ↑** | 0.681 / 0.733 | **0.734 / 0.788** (`FBI = 0.94`) |
-| **Peak Updraft `max w` / `UH 2–5 km`** | — | **`25.7 m/s`** / **`624 m²/s²`** |
-| **Peak Hail / SW TX Core `dBZ p99`** | — / `49.1 dBZ` | **`35.2 mm`** / **`52.3 dBZ`** |
-
-### Continental North America 2 km (`3200 × 2560 × 60`, `2026-12-15 12Z`)
-
-| Metric | +3 h (ECHO / HRRR) | +6 h (ECHO / HRRR) | +12 h (ECHO / HRRR) | +18 h (ECHO / HRRR) | +24 h (ECHO / HRRR) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **10 m Wind RMSE (m/s) ↓** | **2.97** / 3.44 | **3.00** / 3.78 | **2.81** / 4.68 | **3.35** / 3.95 | **3.24** / 3.43 |
-| **500 hPa Jet VecRMSE (m/s) ↓** | 3.23 / **2.37** | **3.56** / 3.70 | **4.08** / 4.33 | **4.31** / 4.74 | **4.15** / 4.88 |
-| **MRMS FSS 20 km (≥15 dBZ) ↑** | **0.653** / 0.648 | 0.598 / **0.606** | **0.631** / 0.624 | 0.489 / **0.523** | 0.364 / **0.394** |
-| **2 m Temp RMSE (K) ↓** | **4.22** / 4.55 | 4.70 / **4.43** | 6.18 / **5.83** | 8.54 / **7.21** | 6.91 / **5.21** |
+| Metric (`f003–f018` unless noted) | ECHO `2 km` | NOAA HRRR `3 km` (`t03z`) | Summary |
+| :--- | :---: | :---: | :--- |
+| **10 m Zonal Wind `U10m` RMSE** (`m/s`) ↓ | **`1.51–1.76`** | `1.58–1.85` | `6/6` lead sweep |
+| **10 m Meridional Wind `V10m` RMSE** (`m/s`) ↓ | **`1.64–1.97`** | `1.74–2.00` | `6/6` lead sweep |
+| **Open-Water `T2m` RMSE** (`K`) ↓ | **`0.84–1.44`** | `1.13–1.70` | `6/6` lead sweep |
+| **Blind 2 m Specific Humidity `Q2m` RMSE** (`g/kg`) ↓ | **`0.69–0.99`** | `0.69–1.05` | `4/6` lead wins |
+| **CONUS Radar `FSS20` (`≥ 15 dBZ`, `f009–f018`)** ↑ | **`0.568–0.727`** | `0.500–0.699` | `4/4` lead sweep |
+| **Heavy Convective `FSS40` (`≥ 35 dBZ`, `f018`)** ↑ | **`0.241`** | `0.092` | `2.6×` HRRR |
 
 ## Quick Start
 
+### Build & Test
+
 ```bash
-# Build & test (presets: apple-openmp, cuda-release, cuda-lean, cuda-mpi, rocm-release, serial-debug)
+# Multi-core CPU (OpenMP)
 cmake --preset apple-openmp
 cmake --build --preset apple-openmp -j
-ctest --preset apple-openmp --output-on-failure
+ctest --test-dir build/apple-openmp --output-on-failure    # 26 CTest targets
 
-# Run smoke test or inspect a domain config
-./build/apple-openmp/echo smoke
-./build/apple-openmp/echo config-check --config configs/hrrr_hrdps_2km.toml
+# NVIDIA CUDA GPU (BF16 hydrometeor/auxiliary storage)
+cmake --preset cuda-lean
+cmake --build --preset cuda-lean -j
+ctest --test-dir build/cuda-lean --output-on-failure
+
+# Offline Python pipeline, DA & verification tests (114 tests)
+python3 -m pytest
 ```
 
-### Real-Case Prep & Forecast
+### Run a Forecast
 
 ```bash
 pip install -r prep/requirements.txt
 python3 prep/echo_prep.py --domain hrrr_hrdps_mini --synthetic --hours 6 --out-dir /tmp/echo_case
-./build/apple-openmp/echo run --init /tmp/echo_case/echo_init.nc --lbc /tmp/echo_case/echo_lbc.nc --hours 6
+
+./build/apple-openmp/echo run \
+  --init /tmp/echo_case/echo_init.nc \
+  --lbc /tmp/echo_case/echo_lbc.nc \
+  --hours 6 --surface-v5 --p3-3mom-ice \
+  --spec-nudge-tau 10800 --out-profile core
 ```
 
-For CUDA workstations or Colab:
+To reproduce the end-to-end Continental North America `2 km` GDPS + `3 h` FGAT Boost forecast, blind HRRR/MRMS scoring, and diagnostic MP4/GRIB2 export on a single 80–96 GB CUDA GPU (or auto-scaled `great_lakes_2km` / `southern_plains_2km` on smaller GPUs), see [`scripts/echo_v543_colab.ipynb`](scripts/echo_v543_colab.ipynb).
 
-```bash
-bash scripts/build_and_bench_cuda.sh cuda-release
-```
-
-## Layout
+## Repository Layout
 
 | Path | Description |
 | :--- | :--- |
-| `src/core/` | Grid, LCC projection, SLEVE metrics, hydrostatic reference, state, config, MPI halos |
-| `src/dynamics/` | ECHO-GALE (`gale/`) and RK3-HEVI (`dycore.*`, `weno.hpp`) dynamical cores |
-| `src/physics/` | Shared column microphysics (P3), PBL/turbulence, surface layer, and radiation |
-| `src/ensemble/` | GPU LETKF, stochastic physics (SPPT/SKEB), and forecast diagnostics |
-| `src/io/` | CF-1.10 NetCDF-4 I/O, LBC streaming, warm restarts, obs & radar ingest |
-| `configs/` | Domain `.toml` presets (`hrrr_hrdps_2km`, `great_lakes_2km`, `north_america_6km`) |
-| `prep/` | Driver, observation, static geography, verification, and plotting scripts |
-| `tests/` | Unit tests, idealized atmospheric benchmarks, and E2E gates |
-| `scripts/` | CUDA build/benchmark script and Colab notebook |
+| `src/core/`, `src/dynamics/` | Grid, LCC/SLEVE geometry, `BF16/FP32` prognostic state, `ECHO-GALE` semi-implicit FFSL/Helmholtz & `RK3-HEVI` dynamical cores, 2D GPU-aware MPI |
+| `src/physics/` | Single-source device 3-moment P3 microphysics + wildfire smoke, MYNN-EDMF PBL + OGWD, correlated-k SW/LW radiation, and multi-tile land/snow/canopy/FLake/urban surface |
+| `src/io/`, `src/ensemble/` | GPU RPCG 3D-Var, Dual-Res Hybrid 3D/4D-EnVar, all-sky GOES ABI/MW/GPS-RO operators + Online VarBC, CaLDAS, GSD Cloud Analysis, Morphing LETKF, stochastic physics, CF-1.10 NetCDF-4 |
+| `configs/` | Domain `.toml` presets (`2 km` continental & regional, `1 km` cloud-resolving, `6 km` synoptic) |
+| `prep/` | Real-data ingestion (ECCC GDPS/GEPS, NOAA HRRR/MRMS, MADIS/SWOB-ML, GOES ABI, COSMIC-2, IMS/SNODAS/GLSEA), static geography, GRIB2 export, and verification |
+| `scripts/` | CUDA build/benchmark helpers, MP4/diagnostic exporters, and [`echo_v543_colab.ipynb`](scripts/echo_v543_colab.ipynb) |
+| `tests/` | 26 C++ CTest targets (physics invariants, TLM/adjoint checks, dynamical & DA integration) and 114 offline `pytest` unit tests |
 
-## License
+## Citation & License
 
-[MIT](LICENSE)
+If you use ECHO in research, please cite the software via [`CITATION.cff`](CITATION.cff) (Zenodo deposit metadata in [`.zenodo.json`](.zenodo.json)):
+
+```bibtex
+@software{shaule2026echo,
+  author  = {Shaule, Owen},
+  title   = {{ECHO: Explicit Convection \& Hydrodynamics Optimizer}},
+  version = {5.4.3},
+  year    = {2026},
+  url     = {https://github.com/oshaulz/ECHO},
+  license = {MIT}
+}
+```
+
+Released under the [MIT License](LICENSE) © 2026 Owen Shaule.

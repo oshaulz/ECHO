@@ -14,8 +14,10 @@ Provides:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from datetime import datetime, timedelta, timezone
 import json
+import math
 from pathlib import Path
 import time
 from typing import Any
@@ -35,6 +37,11 @@ except ImportError:
     Image = None
     ImageDraw = None
 
+try:
+    from scipy.ndimage import label as _ndimage_label
+except ImportError:
+    _ndimage_label = None
+
 ETOPO_NA_URLS = (
     # Fast ~1.8 km (1-arcmin) North America subsets (~30-60 MB, seconds vs 475 MB global)
     "https://coastwatch.pfeg.noaa.gov/erddap/griddap/etopo180.nc?altitude[(12):1:(72)][(-165):1:(-30)]",
@@ -51,35 +58,63 @@ _NE_MIRRORS = (
 # EarthEnv Global 1 km Consensus Land Cover (Tuanmu & Jetz 2014, 30-arcsec, 11 land classes)
 # Class ID -> (z0_sum, z0_win, soil_sum, soil_win, emiss_sum, emiss_win, alb_sum, alb_win, veg_sum, veg_win)
 _EARTHENV_SEASONAL_CLASSES: tuple[tuple[int, float, float, float, float, float, float, float, float, float, float], ...] = (
-    (1,  1.00,  0.95,  0.55, 0.50, 0.975, 0.975, 0.12, 0.13, 0.90, 0.88),  # Evergreen Needleleaf (Boreal)
-    (2,  1.10,  1.05,  0.65, 0.62, 0.980, 0.980, 0.13, 0.13, 0.92, 0.90),  # Evergreen Broadleaf
-    (3,  0.90,  0.45,  0.60, 0.40, 0.975, 0.955, 0.14, 0.20, 0.88, 0.25),  # Deciduous Broadleaf (hardwoods)
-    (4,  0.90,  0.65,  0.58, 0.45, 0.975, 0.965, 0.14, 0.17, 0.88, 0.55),  # Mixed Trees
-    (5,  0.20,  0.08,  0.30, 0.18, 0.960, 0.945, 0.18, 0.22, 0.65, 0.20),  # Shrubs
-    (6,  0.10,  0.025, 0.45, 0.22, 0.965, 0.945, 0.18, 0.23, 0.78, 0.18),  # Herbaceous / Grasslands (Prairies)
-    (7,  0.18,  0.030, 0.55, 0.25, 0.970, 0.945, 0.17, 0.22, 0.85, 0.12),  # Cultivated / Crops (Midwest/Prairies)
-    (8,  0.15,  0.050, 0.85, 0.75, 0.980, 0.970, 0.14, 0.17, 0.75, 0.20),  # Regularly Flooded / Wetlands
-    (9,  0.85,  0.85,  0.18, 0.18, 0.950, 0.950, 0.16, 0.16, 0.15, 0.10),  # Urban / Built-up (invariant)
-    (10, 0.005, 0.005, 0.50, 0.50, 0.975, 0.975, 0.72, 0.75, 0.00, 0.00),  # Permanent Snow / Ice (invariant)
-    (11, 0.015, 0.015, 0.10, 0.10, 0.935, 0.935, 0.28, 0.28, 0.03, 0.02),  # Barren / Desert / Rock (invariant)
+    (1,  1.00,  0.95,  0.55, 0.50, 0.975, 0.975, 0.12, 0.13,  0.90, 0.88),  # Evergreen Needleleaf (Boreal)
+    (2,  1.10,  1.05,  0.65, 0.62, 0.980, 0.980, 0.13, 0.13,  0.92, 0.90),  # Evergreen Broadleaf
+    (3,  0.90,  0.45,  0.60, 0.40, 0.975, 0.955, 0.14, 0.155, 0.88, 0.25),  # Deciduous Broadleaf (v5.4.2 #338: 0.20->0.155)
+    (4,  0.90,  0.65,  0.58, 0.45, 0.975, 0.965, 0.14, 0.145, 0.88, 0.55),  # Mixed Trees (v5.4.2 #338: 0.17->0.145)
+    (5,  0.20,  0.08,  0.30, 0.18, 0.960, 0.945, 0.18, 0.22,  0.65, 0.20),  # Shrubs (untouched: 0.22)
+    (6,  0.10,  0.055, 0.45, 0.22, 0.965, 0.945, 0.18, 0.200, 0.78, 0.18),  # Herbaceous / Grasslands (v5.4.2 #338: alb 0.23->0.200; v5.4.3 #369 F2: z0_win 0.025->0.055)
+    (7,  0.18,  0.060, 0.55, 0.25, 0.970, 0.945, 0.17, 0.180, 0.85, 0.12),  # Cultivated / Crops (v5.4.2 #338: alb 0.22->0.180; v5.4.3 #369 F2: z0_win 0.030->0.060)
+    (8,  0.15,  0.050, 0.85, 0.75, 0.980, 0.970, 0.14, 0.17,  0.75, 0.20),  # Regularly Flooded / Wetlands
+    (9,  0.85,  0.85,  0.18, 0.18, 0.950, 0.950, 0.16, 0.16,  0.15, 0.10),  # Urban / Built-up (invariant)
+    (10, 0.005, 0.005, 0.50, 0.50, 0.975, 0.975, 0.72, 0.75,  0.00, 0.00),  # Permanent Snow / Ice (invariant)
+    (11, 0.015, 0.015, 0.10, 0.10, 0.935, 0.935, 0.28, 0.28,  0.03, 0.02),  # Barren / Desert / Rock (untouched: 0.28)
+)
+
+# Per-class winter albedo deltas (v5.4.2 #338) applied at runtime when loading pre-baked v2 na_landcover_1km.npz
+# (only Deciduous=3, Mixed=4, Grass=6, Crop=7; Shrub=5 and Barren=11 are 0.0 untouched!)
+_V542_WINTER_ALBEDO_DELTA_LUT: np.ndarray = np.array(
+    [0.0, 0.0, 0.0, -0.045, -0.025, 0.0, -0.030, -0.040, 0.0, 0.0, 0.0, 0.0],
+    dtype=np.float32,
+)
+
+# Per-class winter ln(z0_win) deltas (v5.4.3 #369 F2) applied at runtime when loading pre-baked v2/v3 na_landcover_1km.npz
+# (ONLY Grass=6: 0.025->0.055 m and Crop=7: 0.030->0.060 m; all other biomes & DOY=172 summer z0_sum untouched!)
+_V543_WINTER_LZ0_DELTA_LUT: np.ndarray = np.array(
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, math.log(0.055 / 0.025), math.log(0.060 / 0.030), 0.0, 0.0, 0.0, 0.0],
+    dtype=np.float32,
 )
 
 
-def seasonal_greenness(lat: np.ndarray, cycle_utc: datetime | None = None) -> np.ndarray:
+def seasonal_greenness(
+    lat: np.ndarray,
+    cycle_utc: datetime | None = None,
+    *,
+    soil_sum: np.ndarray | None = None,
+) -> np.ndarray:
     """Smooth latitude- and hemisphere-aware seasonal phenology curve g(lat, doy) in [0, 1].
 
     Peaks mid-July (DOY 196) in Northern Hemisphere, trough mid-January (DOY 15).
-    Stays evergreen (~0.88..1.0) in tropics (|lat| <= 22 deg), transitioning smoothly
-    to full winter dormancy (0.0..1.0) poleward of 42 deg.
+    Stays evergreen (~0.88..1.0) in humid frost-free tropics (|lat| <= 19 deg), transitioning smoothly
+    to full temperate winter dormancy (0.0..1.0) poleward of 32 deg (SEB-1b).
+    When `soil_sum` is supplied (v5.4.2 #338), the subtropical evergreen boost (|lat| < 32 deg)
+    is gated by biome humidity `f_hum = clip((soil_sum - 0.45) / 0.15, 0, 1)` so arid subtropical
+    shrublands/deserts (e.g. Chihuahuan Desert / MEX_STX, soil_sum <= 0.45) remain winter-dormant
+    while humid tropical forests stay evergreen and temperate/boreal (|lat| >= 32 deg) are 0-ULP untouched.
     """
     doy = float(cycle_utc.timetuple().tm_yday) if cycle_utc is not None else 172.0
-    lat_f = lat.astype(np.float32)
+    lat_f = np.asarray(lat, dtype=np.float32)
     phase_nh = np.float32(0.5 * (1.0 + np.cos(2.0 * np.pi * (doy - 196.0) / 365.25)))
     phase_sh = np.float32(0.5 * (1.0 + np.cos(2.0 * np.pi * (doy - 13.5) / 365.25)))
     phase = np.where(lat_f >= 0.0, phase_nh, phase_sh).astype(np.float32)
-    f_mid = np.clip((np.abs(lat_f) - np.float32(22.0)) / np.float32(20.0), np.float32(0.0), np.float32(1.0))
+    f_mid = np.clip((np.abs(lat_f) - np.float32(19.0)) / np.float32(13.0), np.float32(0.0), np.float32(1.0))
     g_trop = np.float32(0.88) + np.float32(0.12) * phase
-    return ((np.float32(1.0) - f_mid) * g_trop + f_mid * phase).astype(np.float32)
+    g_lat = ((np.float32(1.0) - f_mid) * g_trop + f_mid * phase).astype(np.float32)
+    if soil_sum is not None:
+        so_s = np.asarray(soil_sum, dtype=np.float32)
+        f_hum = np.clip((so_s - np.float32(0.45)) / np.float32(0.15), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+        return (f_hum * g_lat + (np.float32(1.0) - f_hum) * phase).astype(np.float32)
+    return g_lat
 
 # NOAA GFS 0.25 deg public AWS S3 (zero Cloudflare): MODIS/IGBP 20-class land cover & roughness
 # IGBP class ID (1..20) -> (z0_veg [m], soil_avail, emiss, albedo_snowfree)
@@ -143,6 +178,12 @@ def _ensure_ne_geojson(candidates: tuple[str, ...], cache_dir: Path, timeout: in
                     return dst
             except Exception as exc:
                 last_err = exc
+    # Offline fallback to bundled prep/.ne50m_cache if present
+    bundled_dir = Path(__file__).resolve().parent / ".ne50m_cache"
+    for fname in candidates:
+        bp = bundled_dir / fname
+        if bp.exists() and bp.stat().st_size > 4096:
+            return bp
     raise RuntimeError(f"Failed to fetch Natural Earth vector {candidates}: {last_err}")
 
 
@@ -227,11 +268,59 @@ def _box_mean_2d(arr: np.ndarray, half_w: int = 2) -> np.ndarray:
 
 
 def _local_terrain_std(z_raw: np.ndarray, half_w: int = 2) -> np.ndarray:
-    """Compute local subgrid terrain standard deviation sigma_h [m] over (2*half_w+1)^2 window."""
-    zf = z_raw.astype(np.float64)
-    m1 = _box_mean_2d(zf, half_w)
-    m2 = _box_mean_2d(zf * zf, half_w)
-    return np.sqrt(np.maximum(0.0, m2 - m1 * m1)).astype(np.float32)
+    """Compute plane-detrended local subgrid terrain std sigma_h [m] over (2*half_w+1)^2 window (P6-SFC1 / WIND-TOPO3).
+
+    Removes the resolved local best-fit plane so tilted linear ramps (including borders) have
+    exact sigma_h == 0.0 m, isolating genuine subgrid roughness / valley-ridge variability.
+    """
+    zf = np.asarray(z_raw, dtype=np.float64)
+    r = max(0, int(half_w))
+    if r == 0 or zf.size == 0 or zf.ndim != 2:
+        return np.zeros_like(zf, dtype=np.float32)
+    ny, nx = zf.shape
+    if ny < 2 or nx < 2:
+        return np.zeros_like(zf, dtype=np.float32)
+
+    # Linear-extrapolation padding so planar ramps have exact 0.0 sigma_h even on borders
+    p = np.empty((ny + 2 * r, nx + 2 * r), dtype=np.float64)
+    p[r : r + ny, r : r + nx] = zf
+    for k in range(1, r + 1):
+        p[r - k, r : r + nx] = zf[0, :] - float(k) * (zf[1, :] - zf[0, :])
+        p[r + ny - 1 + k, r : r + nx] = zf[-1, :] + float(k) * (zf[-1, :] - zf[-2, :])
+    for k in range(1, r + 1):
+        p[:, r - k] = p[:, r] - float(k) * (p[:, r + 1] - p[:, r])
+        p[:, r + nx - 1 + k] = p[:, r + nx - 1] + float(k) * (p[:, r + nx - 1] - p[:, r + nx - 2])
+
+    win = 2 * r + 1
+    inv_n = 1.0 / float(win * win)
+    var_d = float(r * (r + 1)) / 3.0  # mean(di^2) == mean(dj^2) on symmetric [-r..r] grid
+
+    dm1 = np.zeros((ny, nx), dtype=np.float64)
+    mx = np.zeros((ny, nx), dtype=np.float64)
+    my = np.zeros((ny, nx), dtype=np.float64)
+    for dj in range(-r, r + 1):
+        j0 = r + dj
+        for di in range(-r, r + 1):
+            i0 = r + di
+            ds = p[j0 : j0 + ny, i0 : i0 + nx] - zf
+            dm1 += ds
+            if di != 0:
+                mx += float(di) * ds
+            if dj != 0:
+                my += float(dj) * ds
+    dm1 *= inv_n
+    bx = (mx * inv_n) / var_d
+    by = (my * inv_n) / var_d
+
+    res2 = np.zeros((ny, nx), dtype=np.float64)
+    for dj in range(-r, r + 1):
+        j0 = r + dj
+        for di in range(-r, r + 1):
+            i0 = r + di
+            ds = p[j0 : j0 + ny, i0 : i0 + nx] - zf
+            diff = ds - dm1 - bx * float(di) - by * float(dj)
+            res2 += diff * diff
+    return np.sqrt(np.maximum(0.0, res2 * inv_n)).astype(np.float32)
 
 
 def sample_etopo_dem(
@@ -280,20 +369,31 @@ def rasterize_ne_land_mask(
     dx: float,
     dy: float,
     cache_dir: Path,
+    oversample: int = 1,
 ) -> np.ndarray:
-    """Rasterize Natural Earth 10m land + lakes polygons directly onto ECHO's LCC grid (<0.3 s on 3200x2560)."""
+    """Rasterize Natural Earth 10m land + lakes polygons directly onto ECHO's LCC grid (<0.5 s on 3200x2560).
+
+    Default `oversample=1` (v5.4.2 #338) produces crisp strictly binary `{0.0, 1.0}` coastal masks,
+    recovering +559..+707 K^2 coastal MSE on piers, coastal METARs, and fractional-land airports vs
+    `oversample=4`. Pass `oversample > 1` only when explicitly requesting sub-pixel coastal fractions.
+    """
     if Image is None or ImageDraw is None:
         raise RuntimeError("Pillow (PIL) required for fast high-res land_mask polygon rasterization")
+
+    os_f = max(1, int(oversample))
+    nx_hr = int(nx) * os_f
+    ny_hr = int(ny) * os_f
 
     land_p = _ensure_ne_geojson(("ne_10m_land.geojson", "ne_50m_land.geojson"), cache_dir)
     lakes_p = _ensure_ne_geojson(("ne_10m_lakes.geojson", "ne_50m_lakes.geojson"), cache_dir)
 
-    img = Image.new("L", (nx, ny), 0)
+    img = Image.new("L", (nx_hr, ny_hr), 0)
     draw = ImageDraw.Draw(img)
     half_lx = 0.5 * nx * dx
     half_ly = 0.5 * ny * dy
-    inv_dx = 1.0 / dx
-    inv_dy = 1.0 / dy
+    inv_dx_hr = float(os_f) / float(dx)
+    inv_dy_hr = float(os_f) / float(dy)
+    pad_hr = 50.0 * float(os_f)
 
     def _draw_geojson(path: Path, outer_val: int, hole_val: int) -> None:
         gj = json.loads(path.read_text(encoding="utf-8"))
@@ -314,12 +414,12 @@ def rasterize_ne_land_mask(
                     if float(np.min(lons)) > -15.0 and float(np.max(lons)) < 160.0:
                         continue
                     xm, ym = proj.latlon_to_xy(lats, lons)
-                    px = (xm + half_lx) * inv_dx - 0.5
+                    px = (xm + half_lx) * inv_dx_hr - 0.5
                     # PIL y=0 is top (north), ECHO j=0 is south -> flip y during draw
-                    py = (ny - 1.0) - ((ym + half_ly) * inv_dy - 0.5)
+                    py = (ny_hr - 1.0) - ((ym + half_ly) * inv_dy_hr - 0.5)
                     if (
-                        float(np.max(px)) < -50.0 or float(np.min(px)) > nx + 50.0
-                        or float(np.max(py)) < -50.0 or float(np.min(py)) > ny + 50.0
+                        float(np.max(px)) < -pad_hr or float(np.min(px)) > nx_hr + pad_hr
+                        or float(np.max(py)) < -pad_hr or float(np.min(py)) > ny_hr + pad_hr
                     ):
                         continue
                     if len(lons) > 1 and float(np.max(np.abs(np.diff(lons)))) > 120.0:
@@ -329,8 +429,13 @@ def rasterize_ne_land_mask(
 
     _draw_geojson(land_p, outer_val=1, hole_val=0)
     _draw_geojson(lakes_p, outer_val=0, hole_val=1)
-    # Flip vertical back to ECHO j=0 (south) .. ny-1 (north)
-    return np.asarray(img, dtype=np.float32)[::-1, :].copy()
+    # Flip vertical back to ECHO j=0 (south) .. ny-1 (north) and downsample exact sub-pixel counts
+    if os_f == 1:
+        return np.asarray(img, dtype=np.float32)[::-1, :].copy()
+    arr_hr = np.asarray(img, dtype=np.uint8)[::-1, :]
+    counts = arr_hr.reshape(int(ny), os_f, int(nx), os_f).sum(axis=(1, 3), dtype=np.uint16)
+    inv_n = np.float32(1.0 / float(os_f * os_f))
+    return (counts.astype(np.float32) * inv_n).copy()
 
 
 def rasterize_ne_urban_mask(
@@ -389,7 +494,7 @@ def compute_topo_radiation_fields(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute Earth-relative (slope_x=dh/dE, slope_y=dh/dN) and 8-dir Dozier-Frew sky_view [0.55..1.0]."""
     h = h_topo.astype(np.float64)
-    water = land_mask < 0.5
+    water = land_mask <= 0.01
     dh_dy_g, dh_dx_g = np.gradient(h, float(dy), float(dx))
 
     # Exact LCC grid -> Earth-relative (East, North) gradient rotation
@@ -777,7 +882,7 @@ def bake_earthenv_1km(
         veg_sum_u8=veg_sum_u8,
         veg_win_u8=veg_win_u8,
         dom_class_u8=dom_class,
-        source=np.array("EarthEnv_1km_Consensus_Seasonal_v2"),
+        source=np.array("EarthEnv_1km_Consensus_Seasonal_v4"),
     )
     mb = dst_p.stat().st_size / (1024.0 * 1024.0)
     print(f"[static_geo] Baked seasonal EarthEnv 1 km NA land cover ({len(lat_1d)}x{len(lon_1d)}, {loaded} classes) -> {dst_p} ({mb:.1f} MB)", flush=True)
@@ -788,8 +893,10 @@ def _decode_landcover_npz(p: Path) -> dict[str, Any]:
     """Decode seasonal v2, legacy uint8 v1, or float32 land-cover .npz cleanly (lazy u8 decode on 2 km crop!)."""
     d = np.load(str(p))
     if "z0_sum_u8" in d:
+        src_s = str(d["source"].item()) if ("source" in d and np.ndim(d["source"]) == 0) else ""
         return {
             "mode": "seasonal_u8",
+            "source": src_s,
             "lat": d["lat"], "lon": d["lon"],
             "z0_sum_u8": d["z0_sum_u8"], "z0_win_u8": d["z0_win_u8"],
             "soil_sum_u8": d["soil_sum_u8"], "soil_win_u8": d["soil_win_u8"],
@@ -840,6 +947,362 @@ def _sample_reg_2d(lat_1d: np.ndarray, lon_1d: np.ndarray, vals: np.ndarray, dst
     ).astype(np.float32)
 
 
+def _sample_reg_2d_nn(lat_1d: np.ndarray, lon_1d: np.ndarray, vals: np.ndarray, dst_lat: np.ndarray, dst_lon: np.ndarray) -> np.ndarray:
+    """Fast pure-NumPy nearest-neighbor sampling for integer class maps from regular 1D (lat_1d, lon_1d)."""
+    q_lat = np.clip(dst_lat.astype(np.float64), float(lat_1d[0]), float(lat_1d[-1]))
+    q_lon = np.clip(dst_lon.astype(np.float64), float(lon_1d[0]), float(lon_1d[-1]))
+    dlat = (float(lat_1d[-1]) - float(lat_1d[0])) / max(1, len(lat_1d) - 1)
+    dlon = (float(lon_1d[-1]) - float(lon_1d[0])) / max(1, len(lon_1d) - 1)
+    j_nn = np.clip(np.rint((q_lat - float(lat_1d[0])) / dlat).astype(np.int32), 0, len(lat_1d) - 1)
+    i_nn = np.clip(np.rint((q_lon - float(lon_1d[0])) / dlon).astype(np.int32), 0, len(lon_1d) - 1)
+    return vals[j_nn, i_nn]
+
+
+def _boundary_connected_water_mask(water: np.ndarray) -> np.ndarray:
+    """Identify all 4-connected water components touching the domain boundary (ocean water).
+
+    Uses scipy.ndimage.label when installed (C-speed on 3200x2560 grids), with an exact
+    pure-Python 4-connected BFS fallback when scipy is absent.
+    """
+    w = np.asarray(water, dtype=bool)
+    ny, nx = w.shape
+    if ny == 0 or nx == 0 or not np.any(w):
+        return np.zeros_like(w, dtype=bool)
+
+    if _ndimage_label is not None:
+        labels, n_comp = _ndimage_label(w)
+        if n_comp == 0:
+            return np.zeros_like(w, dtype=bool)
+        is_border = np.zeros(int(n_comp) + 1, dtype=bool)
+        is_border[labels[0, :]] = True
+        is_border[labels[-1, :]] = True
+        is_border[labels[:, 0]] = True
+        is_border[labels[:, -1]] = True
+        is_border[0] = False
+        return is_border[labels]
+
+    # Exact 4-connected BFS fallback from all water cells on the outer border
+    ocean = np.zeros((ny, nx), dtype=bool)
+    w_list = w.tolist()
+    visited = ocean.tolist()
+    q: deque[tuple[int, int]] = deque()
+    for i in range(nx):
+        if w_list[0][i] and not visited[0][i]:
+            visited[0][i] = True
+            q.append((0, i))
+        if ny > 1 and w_list[ny - 1][i] and not visited[ny - 1][i]:
+            visited[ny - 1][i] = True
+            q.append((ny - 1, i))
+    for j in range(1, ny - 1):
+        if w_list[j][0] and not visited[j][0]:
+            visited[j][0] = True
+            q.append((j, 0))
+        if nx > 1 and w_list[j][nx - 1] and not visited[j][nx - 1]:
+            visited[j][nx - 1] = True
+            q.append((j, nx - 1))
+    while q:
+        cj, ci = q.popleft()
+        if cj > 0 and w_list[cj - 1][ci] and not visited[cj - 1][ci]:
+            visited[cj - 1][ci] = True
+            q.append((cj - 1, ci))
+        if cj + 1 < ny and w_list[cj + 1][ci] and not visited[cj + 1][ci]:
+            visited[cj + 1][ci] = True
+            q.append((cj + 1, ci))
+        if ci > 0 and w_list[cj][ci - 1] and not visited[cj][ci - 1]:
+            visited[cj][ci - 1] = True
+            q.append((cj, ci - 1))
+        if ci + 1 < nx and w_list[cj][ci + 1] and not visited[cj][ci + 1]:
+            visited[cj][ci + 1] = True
+            q.append((cj, ci + 1))
+    return np.asarray(visited, dtype=bool)
+
+
+def estimate_grid_dx_km(lat: np.ndarray | None, lon: np.ndarray | None, default_dx_km: float = 2.0) -> float:
+    """Estimate physical grid cell spacing [km] from 2D (lat, lon) arrays (defaults to 2.0 km)."""
+    if lat is None or lon is None:
+        return float(default_dx_km)
+    la = np.asarray(lat, dtype=np.float64)
+    lo = np.asarray(lon, dtype=np.float64)
+    if la.ndim != 2 or lo.ndim != 2 or la.shape != lo.shape or min(la.shape) < 2:
+        return float(default_dx_km)
+    jc, ic = la.shape[0] // 2, la.shape[1] // 2
+    j1 = min(la.shape[0] - 1, jc + 1)
+    i1 = min(lo.shape[1] - 1, ic + 1)
+    cos_lat = max(0.15, float(np.cos(np.deg2rad(float(la[jc, ic])))))
+    dy_km = 111.195 * math.hypot(float(la[j1, ic] - la[jc, ic]), float((lo[j1, ic] - lo[jc, ic]) * cos_lat))
+    dx_km = 111.195 * math.hypot(float(la[jc, i1] - la[jc, ic]), float((lo[jc, i1] - lo[jc, ic]) * cos_lat))
+    vals = [v for v in (dx_km, dy_km) if np.isfinite(v) and v > 0.05]
+    return float(0.5 * sum(vals) / len(vals)) if len(vals) == 2 else (float(vals[0]) if vals else float(default_dx_km))
+
+
+def exact_edt_2d(
+    seed_mask: np.ndarray,
+    *,
+    return_indices: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact 2D Euclidean Distance Transform in grid cells (uses SciPy C fast-path or pure-NumPy FH12)."""
+    m = np.asarray(seed_mask, dtype=bool)
+    ny, nx = m.shape
+    if not np.any(m):
+        inf_d = np.full((ny, nx), 1.0e9, dtype=np.float32)
+        if not return_indices:
+            return inf_d
+        jj, ii = np.meshgrid(np.arange(ny, dtype=np.int32), np.arange(nx, dtype=np.int32), indexing="ij")
+        return inf_d, jj, ii
+    if np.all(m):
+        z_d = np.zeros((ny, nx), dtype=np.float32)
+        if not return_indices:
+            return z_d
+        jj, ii = np.meshgrid(np.arange(ny, dtype=np.int32), np.arange(nx, dtype=np.int32), indexing="ij")
+        return z_d, jj, ii
+    try:
+        from scipy.ndimage import distance_transform_edt as _scipy_edt  # type: ignore
+        if return_indices:
+            d, inds = _scipy_edt(~m, return_distances=True, return_indices=True)
+            return d.astype(np.float32), inds[0].astype(np.int32), inds[1].astype(np.int32)
+        return _scipy_edt(~m, return_distances=True).astype(np.float32)
+    except Exception:
+        pass
+
+    # Pure-NumPy exact 2D separable Felzenszwalb & Huttenlocher (2012) lower-envelope transform
+    inf = 1.0e12
+    f1d = np.where(m, 0.0, inf)
+    d_col = np.empty((ny, nx), dtype=np.float64)
+    ny_idx = np.empty((ny, nx), dtype=np.int32)
+    y_idx = np.arange(ny, dtype=np.float64)[:, None]
+    best_d = f1d.copy()
+    best_y = np.broadcast_to(np.arange(ny, dtype=np.int32)[:, None], (ny, nx)).copy()
+    for y in range(1, ny):
+        cand = best_d[y - 1] + 2.0 * (y - best_y[y - 1]) - 1.0
+        upd = cand < best_d[y]
+        best_d[y] = np.where(upd, cand, best_d[y])
+        best_y[y] = np.where(upd, best_y[y - 1], best_y[y])
+    for y in range(ny - 2, -1, -1):
+        cand = (y - best_y[y + 1].astype(np.float64)) ** 2 + f1d[best_y[y + 1], np.arange(nx)]
+        upd = cand < best_d[y]
+        best_d[y] = np.where(upd, cand, best_d[y])
+        best_y[y] = np.where(upd, best_y[y + 1], best_y[y])
+    d_col[:] = (y_idx - best_y.astype(np.float64)) ** 2 + f1d[best_y, np.arange(nx)[None, :]]
+    ny_idx[:] = best_y
+
+    best_d2 = d_col.copy()
+    best_x = np.broadcast_to(np.arange(nx, dtype=np.int32)[None, :], (ny, nx)).copy()
+    rows = np.arange(ny)
+    for x in range(1, nx):
+        cand = (x - best_x[:, x - 1].astype(np.float64)) ** 2 + d_col[rows, best_x[:, x - 1]]
+        upd = cand < best_d2[:, x]
+        best_d2[:, x] = np.where(upd, cand, best_d2[:, x])
+        best_x[:, x] = np.where(upd, best_x[:, x - 1], best_x[:, x])
+    for x in range(nx - 2, -1, -1):
+        cand = (x - best_x[:, x + 1].astype(np.float64)) ** 2 + d_col[rows, best_x[:, x + 1]]
+        upd = cand < best_d2[:, x]
+        best_d2[:, x] = np.where(upd, cand, best_d2[:, x])
+        best_x[:, x] = np.where(upd, best_x[:, x + 1], best_x[:, x])
+    dist = np.sqrt(np.maximum(0.0, best_d2)).astype(np.float32)
+    if not return_indices:
+        return dist
+    src_y = ny_idx[rows[:, None], best_x]
+    return dist, src_y.astype(np.int32), best_x.astype(np.int32)
+
+
+def build_marine_water_mask(
+    land_mask: np.ndarray,
+    h_topo_m: np.ndarray | None = None,
+    *,
+    lat: np.ndarray | None = None,
+    lon: np.ndarray | None = None,
+    dx_km: float | None = None,
+    max_coastal_dist_km: float = 15.0,
+    bridge_km: float = 4.0,
+    max_estuary_elev_m: float = 15.0,
+) -> np.ndarray:
+    """Identify ocean & sea-level tidal estuary water pixels eligible for global ocean SST (OSTIA/MUR/RIOPS).
+
+    1. Bridges narrow (`<= bridge_km`, e.g. 1-2 cells at 2 km: Golden Gate, Bolivar Roads, Outer Banks)
+       sea-level (`h_topo <= max_estuary_elev_m`) coastal inlets before 8-connected boundary flood-fill
+       so tidal bays (SF/San Pablo/Suisun Bay, Puget Sound, Galveston Bay, Laguna Madre, Pontchartrain,
+       Pamlico/Albemarle Sound, Chesapeake, Delaware, Long Island Sound) stay connected to the ocean.
+    2. Includes low-elevation (`h_topo <= max_estuary_elev_m`) coastal lagoons within `max_coastal_dist_km`
+       (~15 km) of boundary-connected marine water.
+    3. When `h_topo_m` is supplied, seeds boundary flood-fill only from sea-level (`h_topo <= max_estuary_elev_m`)
+       border water cells so elevated lakes touching a regional subdomain border (e.g. Lake Superior at 183 m)
+       are never misclassified as ocean, and excludes 100% of continental inland lakes & reservoirs
+       (including -72 m Salton Sea across mountains, 4 m Lake Okeechobee 73 km inland, Mead, Tahoe,
+       Powell, Pyramid, Great Salt Lake, Yellowstone, Champlain, Texoma, Winnipeg, and the 5 Great Lakes).
+    """
+    w = np.asarray(land_mask, dtype=np.float32) < 0.5
+    ny, nx = w.shape
+    if ny == 0 or nx == 0 or not np.any(w):
+        return np.zeros_like(w, dtype=bool)
+
+    eff_dx_km = float(dx_km) if (dx_km is not None and dx_km > 0.0) else estimate_grid_dx_km(lat, lon, default_dx_km=2.0)
+    low_elev = (
+        (np.asarray(h_topo_m, dtype=np.float32) <= float(max_estuary_elev_m))
+        if h_topo_m is not None
+        else np.ones((ny, nx), dtype=bool)
+    )
+
+    n_bridge = max(0, int(round(float(bridge_km) / max(0.25, eff_dx_km))))
+    cur = w & low_elev if h_topo_m is not None else w.copy()
+    for _ in range(n_bridge):
+        p = np.pad(cur, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+        dil = (
+            p[1:-1, 1:-1]
+            | p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
+            | p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:]
+        )
+        cur = (w & low_elev) | (dil & low_elev)
+    passable = cur
+
+    # 8-connected flood-fill from sea-level outer boundary water/bridge cells
+    seed_border = np.zeros((ny, nx), dtype=bool)
+    seed_border[0, :] = True
+    seed_border[-1, :] = True
+    seed_border[:, 0] = True
+    seed_border[:, -1] = True
+    has_border_seed = bool(np.any(w & low_elev & seed_border))
+
+    vis = np.zeros((ny, nx), dtype=bool)
+    if has_border_seed:
+        if _ndimage_label is not None:
+            labels, n_comp = _ndimage_label(passable, structure=np.ones((3, 3), dtype=np.int32))
+            if n_comp > 0:
+                border_ids = np.unique(labels[w & low_elev & seed_border])
+                is_ocean_id = np.zeros(int(n_comp) + 1, dtype=bool)
+                is_ocean_id[border_ids] = True
+                is_ocean_id[0] = False
+                vis = is_ocean_id[labels]
+        else:
+            p_list = passable.tolist()
+            vis_list = vis.tolist()
+            q: deque[tuple[int, int]] = deque()
+            sy, sx = np.where(w & low_elev & seed_border)
+            for j0, i0 in zip(sy.tolist(), sx.tolist()):
+                if not vis_list[j0][i0]:
+                    vis_list[j0][i0] = True
+                    q.append((j0, i0))
+            while q:
+                cj, ci = q.popleft()
+                ja = cj - 1 if cj > 0 else 0
+                jb = cj + 1 if cj + 1 < ny else ny - 1
+                ia = ci - 1 if ci > 0 else 0
+                ib = ci + 1 if ci + 1 < nx else nx - 1
+                for nj in range(ja, jb + 1):
+                    row_p = p_list[nj]
+                    row_v = vis_list[nj]
+                    for ni in range(ia, ib + 1):
+                        if row_p[ni] and not row_v[ni]:
+                            row_v[ni] = True
+                            q.append((nj, ni))
+            vis = np.asarray(vis_list, dtype=bool)
+
+    marine_core = w & vis
+    if not np.any(marine_core) or max_coastal_dist_km <= 0.0:
+        return marine_core
+    max_cells = float(max_coastal_dist_km) / max(0.25, eff_dx_km)
+    if max_cells < 1.0:
+        return marine_core
+    dist_cells = exact_edt_2d(marine_core, return_indices=False)
+    assert isinstance(dist_cells, np.ndarray)
+    return w & (marine_core | ((dist_cells <= max_cells) & low_elev))
+
+
+def build_glsea_great_lakes_mask(
+    lat: np.ndarray,
+    lon: np.ndarray,
+    land_mask: np.ndarray,
+    h_topo_m: np.ndarray | None = None,
+    *,
+    marine_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Identify the 5 Laurentian Great Lakes + Lake St. Clair water cells covered by 1.3 km NOAA GLSEA."""
+    la = np.asarray(lat, dtype=np.float32)
+    lo = np.asarray(lon, dtype=np.float32)
+    w = np.asarray(land_mask, dtype=np.float32) < 0.5
+    if marine_mask is None:
+        marine_mask = build_marine_water_mask(land_mask, h_topo_m, lat=la, lon=lo)
+    elev_ok = (np.asarray(h_topo_m, dtype=np.float32) <= 215.0) if h_topo_m is not None else np.ones_like(w, dtype=bool)
+    gl_box = (la >= 41.2) & (la <= 49.2) & (lo >= -92.5) & (lo <= -75.8)
+    return w & (~marine_mask) & gl_box & elev_ok
+
+
+def estimate_lake_depth_2d(
+    lat: np.ndarray,
+    lon: np.ndarray,
+    land_mask: np.ndarray,
+    h_topo: np.ndarray | None = None,
+) -> np.ndarray:
+    """Estimate physical 2D inland lake column depth [m] for W3.4 FLake-lite thermal column.
+
+    Returns strictly 0.0 m on ALL land cells (land_mask >= 0.5) AND ALL ocean water components
+    connected to the domain boundary (keeping fixed-SST ocean strictly untouched by FLake-lite),
+    and realistic positive depth [2..250 m] on enclosed inland/Great Lakes water bodies using
+    known North American lake basin depths combined with a smooth distance-from-shore profile.
+    """
+    _ = h_topo  # Kept for signature compatibility; ocean is identified topologically via boundary connectivity
+    lat_f = np.asarray(lat, dtype=np.float32)
+    lon_f = np.asarray(lon, dtype=np.float32)
+    water = np.asarray(land_mask, dtype=np.float32) < 0.5
+    depth = np.zeros_like(lat_f, dtype=np.float32)
+    if not np.any(water):
+        return depth
+
+    # Zero lake_depth on ALL boundary-connected ocean water so FLake-lite runs ONLY on enclosed lakes
+    ocean = _boundary_connected_water_mask(water)
+    inland_lake = water & (~ocean)
+    if not np.any(inland_lake):
+        return depth
+
+    # Iterative shoreline distance approximation on enclosed lakes (pure NumPy, ~12 grid cells inward)
+    dist_cells = np.zeros_like(lat_f, dtype=np.float32)
+    interior = inland_lake.copy()
+    for step in range(1, 13):
+        if not np.any(interior):
+            break
+        p = np.pad(interior, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+        eroded = interior & p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:]
+        ring = interior & (~eroded)
+        dist_cells[ring] = float(step)
+        interior = eroded
+    dist_cells[interior] = 13.0
+    shore_frac = np.clip(dist_cells / 10.0, 0.15, 1.0).astype(np.float32)
+
+    # Known North American major inland lake characteristic max depths [m]
+    basin_max = np.full_like(lat_f, 18.0, dtype=np.float32)
+    # Lake Superior (~147 m mean, 406 m max -> capped 250 m for FLake-lite mixed layer)
+    sup = inland_lake & (lat_f >= 46.3) & (lat_f <= 49.1) & (lon_f >= -92.3) & (lon_f <= -84.3)
+    basin_max = np.where(sup, np.float32(180.0), basin_max)
+    # Lake Michigan (~85 m mean)
+    mic = inland_lake & (lat_f >= 41.5) & (lat_f <= 46.2) & (lon_f >= -88.2) & (lon_f <= -84.7)
+    basin_max = np.where(mic, np.float32(110.0), basin_max)
+    # Lake Huron & Georgian Bay (~59 m mean)
+    hur = inland_lake & (lat_f >= 43.0) & (lat_f <= 46.4) & (lon_f >= -84.7) & (lon_f <= -79.7)
+    basin_max = np.where(hur, np.float32(80.0), basin_max)
+    # Lake Erie (~19 m mean, shallow!)
+    eri = inland_lake & (lat_f >= 41.3) & (lat_f <= 43.0) & (lon_f >= -83.6) & (lon_f <= -78.8)
+    basin_max = np.where(eri, np.float32(24.0), basin_max)
+    # Lake Ontario (~86 m mean)
+    ont = inland_lake & (lat_f >= 43.1) & (lat_f <= 44.3) & (lon_f >= -79.9) & (lon_f <= -76.0)
+    basin_max = np.where(ont, np.float32(115.0), basin_max)
+    # Lake Winnipeg (~12 m mean)
+    wpg = inland_lake & (lat_f >= 50.3) & (lat_f <= 54.0) & (lon_f >= -99.5) & (lon_f <= -96.2)
+    basin_max = np.where(wpg, np.float32(14.0), basin_max)
+    # Great Slave & Great Bear Lakes (~70 m)
+    boreal = inland_lake & (lat_f >= 60.5) & (lat_f <= 67.2) & (lon_f >= -125.5) & (lon_f <= -108.5)
+    basin_max = np.where(boreal, np.float32(85.0), basin_max)
+    # Lake Tahoe (~300 m mean -> capped 250 m), Lake Champlain (~122 m), Great Salt Lake (~5 m)
+    tahoe = inland_lake & (lat_f >= 38.85) & (lat_f <= 39.35) & (lon_f >= -120.25) & (lon_f <= -119.85)
+    basin_max = np.where(tahoe, np.float32(250.0), basin_max)
+    champlain = inland_lake & (lat_f >= 43.5) & (lat_f <= 45.15) & (lon_f >= -73.55) & (lon_f <= -73.0)
+    basin_max = np.where(champlain, np.float32(122.0), basin_max)
+    gsl = inland_lake & (lat_f >= 40.55) & (lat_f <= 41.85) & (lon_f >= -113.2) & (lon_f <= -111.8)
+    basin_max = np.where(gsl, np.float32(5.0), basin_max)
+
+    raw_depth = np.clip(basin_max * (0.20 + 0.80 * shore_frac), 2.0, 250.0).astype(np.float32)
+    depth = np.where(inland_lake, raw_depth, np.float32(0.0)).astype(np.float32)
+    return depth
+
+
 def classify_na_biome_surface_params(
     lat: np.ndarray,
     lon: np.ndarray,
@@ -860,23 +1323,56 @@ def classify_na_biome_surface_params(
     Fallback (ZERO lat/lon rectangles!): smooth continuous physical derivation from live GDPS Albedo_Sfc
     + snowpack canopy-masking + ETOPO alpine treeline + Natural Earth 10m urban polygons.
     """
-    water = land_mask < 0.5
+    # v5.4.0: populate land-tile properties on ALL cells with fractional land_mask > 0.01;
+    # open-water pixels (<= 0.01) stay untouched with ocean defaults.
+    water = np.asarray(land_mask, dtype=np.float32) <= np.float32(0.01)
     cdir = Path(cache_dir) if cache_dir is not None else (Path(__file__).resolve().parent / ".static_geo")
     lc = _load_or_build_na_landcover(cdir)
     veg_frac = None
+    earthenv_urban = None
+    soil_avail_sum = None
 
     if lc is not None:
         if lc.get("mode") == "seasonal_u8":
-            # Sample compact uint8 fields directly onto 2 km grid (low RAM!) and blend with g(lat, doy)
-            g = seasonal_greenness(lat, cycle_utc)
+            # Sample compact uint8 fields directly onto 2 km grid (low RAM!) and blend with g(lat, doy, soil_sum)
             la_lc, lo_lc = lc["lat"], lc["lon"]
-            lz0_s = _sample_reg_2d(la_lc, lo_lc, lc["z0_sum_u8"], lat, lon) * np.float32(6.5 / 255.0) - np.float32(6.0)
-            lz0_w = _sample_reg_2d(la_lc, lo_lc, lc["z0_win_u8"], lat, lon) * np.float32(6.5 / 255.0) - np.float32(6.0)
-            z0_veg = np.exp((np.float32(1.0) - g) * lz0_w + g * lz0_s).astype(np.float32)
-
             so_s = _sample_reg_2d(la_lc, lo_lc, lc["soil_sum_u8"], lat, lon) / np.float32(250.0)
             so_w = _sample_reg_2d(la_lc, lo_lc, lc["soil_win_u8"], lat, lon) / np.float32(250.0)
-            soil_a = ((np.float32(1.0) - g) * so_w + g * so_s).astype(np.float32)
+            soil_avail_sum = so_s
+
+            # v5.4.2 (#338): Gate subtropical evergreen phenology (|lat| < 32 deg) by biome humidity
+            # f_hum = clip((so_s - 0.45) / 0.15, 0, 1) so arid subtropical shrub/deserts stay winter-dormant.
+            g = seasonal_greenness(lat, cycle_utc, soil_sum=so_s)
+
+            src_lc = str(lc.get("source", ""))
+            has_v542_alb_baked = src_lc.endswith("_v3") or src_lc.endswith("_v4")
+            has_v543_z0_baked = src_lc.endswith("_v4")
+            dom_nn: np.ndarray | None = None
+            if (
+                (not has_v542_alb_baked or not has_v543_z0_baked)
+                and "dom_class_u8" in lc
+                and lc["dom_class_u8"] is not None
+            ):
+                dom_nn = np.clip(
+                    _sample_reg_2d_nn(la_lc, lo_lc, np.asarray(lc["dom_class_u8"]), lat, lon).astype(np.int32),
+                    0,
+                    len(_V542_WINTER_ALBEDO_DELTA_LUT) - 1,
+                )
+
+            lz0_s = _sample_reg_2d(la_lc, lo_lc, lc["z0_sum_u8"], lat, lon) * np.float32(6.5 / 255.0) - np.float32(6.0)
+            lz0_w = _sample_reg_2d(la_lc, lo_lc, lc["z0_win_u8"], lat, lon) * np.float32(6.5 / 255.0) - np.float32(6.0)
+            # v5.4.3 (#369 F2): Raise winter snow-free roughness ONLY on Grass=6 (0.025->0.055 m) & Crop=7 (0.030->0.060 m)
+            # on pre-baked v2/v3 .npz files while keeping DOY=172 Summer Solstice z0_sum untouched!
+            if (not has_v543_z0_baked) and dom_nn is not None:
+                lz0_w = np.minimum(lz0_s, lz0_w + _V543_WINTER_LZ0_DELTA_LUT[dom_nn]).astype(np.float32)
+            z0_veg = np.exp((np.float32(1.0) - g) * lz0_w + g * lz0_s).astype(np.float32)
+
+            # v5.4.2 (#338): Revert so_w_mod -> so_w on Shrub/Grass/Barren (so_s <= 0.45 -> f_hum = 0),
+            # while keeping moderated winter conductance on humid forests/wetlands (f_hum -> 1) and
+            # preserving DOY=172 Summer Solstice (g -> 1 -> so_s).
+            f_hum = np.clip((so_s - np.float32(0.45)) / np.float32(0.15), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+            so_w_eff = (so_w + np.float32(0.5) * f_hum * (so_s - so_w)).astype(np.float32)
+            soil_a = ((np.float32(1.0) - g) * so_w_eff + g * so_s).astype(np.float32)
 
             em_s = np.float32(0.90) + _sample_reg_2d(la_lc, lo_lc, lc["emiss_sum_u8"], lat, lon) / np.float32(2500.0)
             em_w = np.float32(0.90) + _sample_reg_2d(la_lc, lo_lc, lc["emiss_win_u8"], lat, lon) / np.float32(2500.0)
@@ -884,11 +1380,19 @@ def classify_na_biome_surface_params(
 
             al_s = _sample_reg_2d(la_lc, lo_lc, lc["alb_sum_u8"], lat, lon) / np.float32(250.0)
             al_w = _sample_reg_2d(la_lc, lo_lc, lc["alb_win_u8"], lat, lon) / np.float32(250.0)
+            # v5.4.2 (#338): Apply biome-targeted winter albedo adjustment on pre-baked v2 .npz files
+            # (ONLY Deciduous=3, Mixed=4, Grass=6, Crop=7; Shrub=5 & Barren=11 untouched, DOY=172 preserved).
+            if (not has_v542_alb_baked) and dom_nn is not None:
+                al_w = np.maximum(al_s, al_w + _V542_WINTER_ALBEDO_DELTA_LUT[dom_nn]).astype(np.float32)
             albedo = ((np.float32(1.0) - g) * al_w + g * al_s).astype(np.float32)
 
             vg_s = _sample_reg_2d(la_lc, lo_lc, lc["veg_sum_u8"], lat, lon) / np.float32(250.0)
             vg_w = _sample_reg_2d(la_lc, lo_lc, lc["veg_win_u8"], lat, lon) / np.float32(250.0)
             veg_frac = np.clip((np.float32(1.0) - g) * vg_w + g * vg_s, 0.0, 1.0).astype(np.float32)
+            if "dom_class_u8" in lc and lc["dom_class_u8"] is not None:
+                urb_cls9 = (np.asarray(lc["dom_class_u8"]) == 9).astype(np.float32)
+                if np.any(urb_cls9 > 0.0):
+                    earthenv_urban = np.clip(_sample_reg_2d(la_lc, lo_lc, urb_cls9, lat, lon), 0.0, 1.0).astype(np.float32)
             doy_i = cycle_utc.timetuple().tm_yday if cycle_utc is not None else 172
             print(f"[static_geo] Applied seasonal EarthEnv 1 km phenology (DOY={doy_i}, g_mean={float(np.mean(g[~water])):.2f})", flush=True)
         else:
@@ -898,7 +1402,8 @@ def classify_na_biome_surface_params(
             albedo = _sample_reg_2d(lc["lat"], lc["lon"], lc["albedo"], lat, lon)
         if snow_swe is not None:
             # Physical winter snow-burial smoothing on low vegetation (prairies/crops/tundra) while tall trees poke through!
-            f_snow = np.clip(snow_swe.astype(np.float32) / 25.0, 0.0, 1.0)
+            # v5.4.3 (#369 F3): Sync snowpack fractional cover swe / 40.0 with surface_column.hpp & pbl_tke.cpp.
+            f_snow = np.clip(snow_swe.astype(np.float32) / np.float32(40.0), 0.0, 1.0)
             f_open = np.clip((0.35 - z0_veg) / 0.25, 0.0, 1.0)
             w_sn = f_snow * f_open
             z0_veg = np.exp((1.0 - w_sn) * np.log(np.maximum(0.005, z0_veg)) + w_sn * np.log(0.015)).astype(np.float32)
@@ -931,22 +1436,83 @@ def classify_na_biome_surface_params(
         emiss  = np.clip(0.960 + 0.015 * f_canopy - 0.025 * f_arid, 0.935, 0.980).astype(np.float32)
         albedo = np.clip(0.19 - 0.05 * f_canopy + 0.05 * f_barren + 0.09 * f_arid, 0.12, 0.30).astype(np.float32)
 
+    # PHYS-S7c: Preserve pre-urban natural tree-canopy roughness z0_veg_nat BEFORE applying
+    # aerodynamic building roughness z0 = 0.85 m so grassland/cropland airports & cities
+    # never acquire fake boreal-forest transpiration canopy!
+    z0_veg_nat = z0_veg.copy()
+    if earthenv_urban is not None:
+        u9 = np.clip(earthenv_urban, 0.0, 1.0).astype(np.float32)
+        z0_veg_nat = np.exp(
+            (np.float32(1.0) - u9) * np.log(np.maximum(np.float32(0.005), z0_veg_nat))
+            + u9 * np.float32(math.log(0.10))
+        ).astype(np.float32)
+
+    # Wave 3.1 / 3.4 2D static fields: urban_frac [0,1], forest_frac [0,1], lake_depth [m]
+    urb_raw: np.ndarray | None = None
+    if urban_mask is not None:
+        urb_raw = np.clip(np.asarray(urban_mask, dtype=np.float32), 0.0, 1.0)
+    if earthenv_urban is not None:
+        urb_raw = earthenv_urban if urb_raw is None else np.maximum(urb_raw, earthenv_urban)
+    if urb_raw is not None:
+        urban_frac = np.where(water, np.float32(0.0), _smooth_121(urb_raw, passes=1)).astype(np.float32)
+        urban_frac = np.clip(urban_frac, 0.0, 1.0).astype(np.float32)
+        # v5.4.3 (#369 F1b): Cap urban_frac <= 0.35 over grass-sited airport runway & non-core
+        # suburban complexes so METAR airports are not over-dried as impervious urban tiles,
+        # while preserving dense downtown urban cores (>= 0.75 EarthEnv or >= 0.95 NE core).
+        if earthenv_urban is not None:
+            is_airport_or_suburb = earthenv_urban < np.float32(0.75)
+            urban_frac = np.where(
+                is_airport_or_suburb,
+                np.minimum(urban_frac, np.float32(0.35)),
+                urban_frac,
+            ).astype(np.float32)
+        else:
+            is_airport_or_suburb = urban_frac < np.float32(0.95)
+            urban_frac = np.where(
+                is_airport_or_suburb,
+                np.minimum(urban_frac, np.float32(0.35)),
+                urban_frac,
+            ).astype(np.float32)
+    else:
+        urban_frac = np.zeros_like(lat, dtype=np.float32)
+
     if urban_mask is not None:
         is_urb = (urban_mask > 0.5) & (~water)
         z0_veg = np.where(is_urb, np.maximum(z0_veg, 0.85), z0_veg)
-        soil_a = np.where(is_urb, 0.18, soil_a)
+        # v5.4.3 (#369 F1b): Do NOT degrade soil_a = (1 - u)*soil_a + u*0.18 here; urban impervious
+        # soil evaporation reduction is single-counted cleanly in surface_column.hpp!
         emiss  = np.where(is_urb, 0.950, emiss)
         albedo = np.where(is_urb, 0.16, albedo)
 
-    z0_oro = z0_veg if sigma_h is None else np.clip(z0_veg + 0.004 * sigma_h, 0.005, 2.5)
+    # P6-SFC1: Keep z0_land = z0_veg (do NOT bake +0.002*sigma_h into z0_land;
+    # Beljaars TOFD + Lott-Miller OGWD + Jimenez-Dudhia ctopo handle orographic form drag
+    # without inflating alpine C_H / z0_snow!).
+    _ = sigma_h
+    z0_oro = np.clip(z0_veg, 0.005, 2.5)
+
+    # Forest canopy fraction [0, 1] from pre-urban natural tree-canopy roughness z0_veg_nat,
+    # scaled by (1 - urban_frac) and bounded <= (1 - urban_frac)^2 on urban_frac >= 0.15 (0-ULP on rural land!)
+    log_z0_nat = np.log(np.clip(z0_veg_nat, 0.02, 1.5))
+    forest_raw = np.clip((log_z0_nat - np.log(0.14)) / (np.log(0.85) - np.log(0.14)), 0.0, 1.0).astype(np.float32)
+    one_minus_urb = np.float32(1.0) - urban_frac
+    forest_scaled = (forest_raw * one_minus_urb).astype(np.float32)
+    forest_cap = np.where(urban_frac >= np.float32(0.15), one_minus_urb * one_minus_urb, one_minus_urb).astype(np.float32)
+    forest_frac = np.where(water, np.float32(0.0), np.minimum(forest_scaled, forest_cap)).astype(np.float32)
+    lake_depth = estimate_lake_depth_2d(lat, lon, land_mask, h_topo=h_topo)
+
     out = {
         "z0_land": np.where(water, 0.001, z0_oro).astype(np.float32),
         "albedo_land": np.where(water, 0.08, albedo).astype(np.float32),
         "emiss_land": np.where(water, 0.985, emiss).astype(np.float32),
         "soil_avail": np.where(water, 1.0, soil_a).astype(np.float32),
+        "urban_frac": urban_frac,
+        "forest_frac": forest_frac,
+        "lake_depth": lake_depth,
     }
     if veg_frac is not None:
         out["veg_frac"] = np.where(water, 0.0, veg_frac).astype(np.float32)
+    if soil_avail_sum is not None:
+        out["soil_avail_sum"] = np.where(water, 1.0, soil_avail_sum).astype(np.float32)
     return out
 
 

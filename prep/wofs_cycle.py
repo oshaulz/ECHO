@@ -225,11 +225,42 @@ def stack_time_lagged_ensemble(
     lat_2d: Optional[np.ndarray] = None
     lon_2d: Optional[np.ndarray] = None
 
-    def _collect(ds, candidates: Sequence[str], bucket: str) -> None:
+    def _parse_iso_epoch(ts: str) -> Optional[float]:
+        if not ts:
+            return None
+        try:
+            from datetime import datetime, timezone
+            dt = datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            return None
+
+    def _dataset_valid_times(ds) -> Optional[np.ndarray]:
+        init_ep = _parse_iso_epoch(str(getattr(ds, "valid_time_init_utc", "") or getattr(ds, "valid_time_utc", "") or ""))
+        if init_ep is None or "time" not in ds.variables:
+            return None
+        t_arr = np.asarray(ds.variables["time"][:], dtype=np.float64)
+        if t_arr.ndim != 1 or t_arr.size == 0:
+            return None
+        return init_ep + t_arr
+
+    # P11-PIPE1: Determine target valid_time from the latest forecast at `time_index`
+    target_valid_ep: Optional[float] = None
+    if forecast_paths:
+        with nc.Dataset(forecast_paths[-1], "r") as ds_ref:
+            vt_ref = _dataset_valid_times(ds_ref)
+            if vt_ref is not None and vt_ref.size > 0:
+                ref_idx = time_index if time_index >= 0 else (vt_ref.size + time_index)
+                if 0 <= ref_idx < vt_ref.size:
+                    target_valid_ep = float(vt_ref[ref_idx])
+
+    def _collect(ds, candidates: Sequence[str], bucket: str, t_idx: int) -> None:
         for name in candidates:
             if name in ds.variables:
                 var = ds.variables[name]
-                data = np.asarray(var[time_index], dtype=np.float64)
+                data = np.asarray(var[t_idx], dtype=np.float64)
                 if data.ndim == 2:
                     stacks[bucket].append(data[None, :, :])
                 elif data.ndim == 3:
@@ -241,13 +272,24 @@ def stack_time_lagged_ensemble(
             if lat_2d is None and "lat" in ds.variables and "lon" in ds.variables:
                 lat_2d = np.asarray(ds.variables["lat"][:], dtype=np.float64)
                 lon_2d = np.asarray(ds.variables["lon"][:], dtype=np.float64)
-            _collect(ds, ("precip_members", "precip_total_mean", "precip_mean"), "precip")
-            _collect(ds, ("dbz_members", "dbz_comp_max_swath", "dbz_comp_mean"), "dbz")
-            _collect(ds, ("uh_2_5_max_swath", "uh_max_swath", "uh_2_5_mean"), "uh")
-            _collect(ds, ("hail_diam_max_swath", "hail_diam_mean"), "hail")
-            _collect(ds, ("gust_10m_max_swath", "wspd10m_members", "gust_10m_mean"), "gust")
-            _collect(ds, ("fzra_accum_mean",), "fzra")
-            _collect(ds, ("snow_accum_mean",), "snow")
+            # Align TLE by valid_time_utc when metadata is available (within <= 180 s)
+            t_use = time_index
+            if target_valid_ep is not None:
+                vt = _dataset_valid_times(ds)
+                if vt is not None and vt.size > 0:
+                    diffs = np.abs(vt - target_valid_ep)
+                    best_i = int(np.argmin(diffs))
+                    if float(diffs[best_i]) > 180.0:
+                        continue
+                    t_use = best_i
+            # P11-PIPE1: Exact ForecastWriter variable names first (with legacy aliases as fallback)
+            _collect(ds, ("member_precip_total", "precip_members", "precip_total_mean", "precip_pmm", "precip_mean"), "precip", t_use)
+            _collect(ds, ("member_dbz_comp", "swath_dbz_comp_max", "dbz_members", "dbz_comp_max_swath", "dbz_comp_mean"), "dbz", t_use)
+            _collect(ds, ("swath_uh_2_5_max", "uh_2_5_max_swath", "uh_max_swath", "uh_2_5_mean"), "uh", t_use)
+            _collect(ds, ("swath_hail_mm_max", "hail_diam_mm_max", "hail_diam_max_swath", "hail_diam_mean"), "hail", t_use)
+            _collect(ds, ("swath_gust_10m_max", "gust_10m_max_swath", "member_wind10m", "wspd10m_members", "gust_10m_mean"), "gust", t_use)
+            _collect(ds, ("fzra_accum_mm_mean", "fzra_accum_mean"), "fzra", t_use)
+            _collect(ds, ("snow_accum_cm_mean", "snow_accum_mean"), "snow", t_use)
 
     out_fields: Dict[str, np.ndarray] = {}
     summary: Dict[str, float] = {}
@@ -277,10 +319,12 @@ def stack_time_lagged_ensemble(
     if stacks["uh"]:
         u_all = np.concatenate(stacks["uh"], axis=0)
         out_fields["prob_uh_75"] = neighborhood_probability(u_all, 75.0, radius_km, dx_km)
+        out_fields["prob_uh_150"] = neighborhood_probability(u_all, 150.0, radius_km, dx_km)
 
     if stacks["hail"]:
         h_all = np.concatenate(stacks["hail"], axis=0)
         out_fields["prob_hail_25mm"] = neighborhood_probability(h_all, 25.0, radius_km, dx_km)
+        out_fields["prob_hail_50mm"] = neighborhood_probability(h_all, 50.0, radius_km, dx_km)
 
     if stacks["gust"]:
         g_all = np.concatenate(stacks["gust"], axis=0)
@@ -289,6 +333,7 @@ def stack_time_lagged_ensemble(
     if stacks["fzra"]:
         f_all = np.concatenate(stacks["fzra"], axis=0)
         out_fields["prob_fzra_2mm"] = neighborhood_probability(f_all, 2.0, radius_km, dx_km)
+        out_fields["prob_fzra_5mm"] = neighborhood_probability(f_all, 5.0, radius_km, dx_km)
 
     if not out_fields:
         raise RuntimeError("No supported forecast variables found in input NetCDF files.")
@@ -316,8 +361,39 @@ def stack_time_lagged_ensemble(
 
 
 # ============================================================================
-# 4. 6-Minute Rapid-Refresh Cycling Orchestrator
+# 4. Multi-Member ECCC GEPS LBC Pairing & 6-Minute Rapid-Refresh Cycling
 # ============================================================================
+def pair_geps_member_lbcs(
+    n_ens: int,
+    geps_lbc_dir: str | Path,
+    *,
+    pattern: str = "echo_lbc_m{member:02d}.nc",
+    n_geps_available: int = 21,
+) -> Dict[int, str]:
+    """Pair each ECHO ensemble member e = 0..n_ens-1 with a distinct ECCC GEPS member LBC file.
+
+    Resolves member e -> GEPS member (e % n_geps_available). Falls back to shared `echo_lbc.nc`
+    only if a per-member file does not exist and a shared file is present, raising FileNotFoundError
+    if neither exists when `geps_lbc_dir` exists on disk.
+    """
+    if n_ens < 1:
+        raise ValueError("n_ens must be >= 1")
+    root = Path(geps_lbc_dir)
+    mapping: Dict[int, str] = {}
+    for e in range(n_ens):
+        geps_m = int(e % max(1, n_geps_available))
+        cand = root / pattern.format(member=geps_m, echo_member=e)
+        if cand.exists() or not root.exists():
+            mapping[int(e)] = str(cand)
+        else:
+            fallback = root / "echo_lbc.nc"
+            if fallback.exists():
+                mapping[int(e)] = str(fallback)
+            else:
+                mapping[int(e)] = str(cand)
+    return mapping
+
+
 def run_wofs_cycling(
     echo_bin: str,
     init_nc: str,
@@ -328,7 +404,10 @@ def run_wofs_cycling(
     stack_size: int = 10,
     fused_radar_pattern: Optional[str] = None,
     obs_csv_pattern: Optional[str] = None,
+    lbc_nc: Optional[str] = None,
     lbc_dir: Optional[str] = None,
+    n_ens: int = 16,
+    geps_lbc_dir: Optional[str] = None,
     dry_run: bool = False,
 ) -> List[str]:
     """Run K consecutive 6-min warm-cycling ECHO runs + TLE probabilistic stacking."""
@@ -336,38 +415,65 @@ def run_wofs_cycling(
     root.mkdir(parents=True, exist_ok=True)
     forecast_ring: List[str] = []
     prev_restart: Optional[str] = None
+    lbc_path = lbc_nc or lbc_dir
+    geps_manifest_path: Optional[str] = None
+    if geps_lbc_dir:
+        member_map = pair_geps_member_lbcs(n_ens, geps_lbc_dir)
+        geps_manifest_path = str(root / "geps_lbc_pairing.json")
+        Path(geps_manifest_path).write_text(
+            json.dumps({"n_ens": int(n_ens), "member_lbcs": member_map}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        if not lbc_path and member_map:
+            lbc_path = member_map[0]
 
     for c in range(n_cycles):
         c_dir = root / f"cycle_{c:03d}"
         c_dir.mkdir(parents=True, exist_ok=True)
+        da_out = str(c_dir / "echo_da_advance.nc")
         out_fcst = str(c_dir / "echo_forecast.nc")
         next_restart = str(c_dir / "echo_restart.nc")
 
-        cmd = [
+        # P11-PIPE1: Separate 6-min DA-advance step (writing exact T+cycle_minutes restart)
+        # from the 3-hour free forecast so restarts never jump +174 min/cycle!
+        da_cmd = [
             echo_bin,
             "run",
             "--init", init_nc,
-            "--out", out_fcst,
-            "--hours", f"{forecast_minutes / 60.0:.4f}",
+            "--out", da_out,
+            "--hours", f"{cycle_minutes / 60.0:.4f}",
             "--restart-out", next_restart,
-            "--save-members",
         ]
         if prev_restart:
-            cmd.extend(["--restart-in", prev_restart])
-        if lbc_dir:
-            cmd.extend(["--lbc-dir", lbc_dir])
+            da_cmd.extend(["--restart-in", prev_restart])
+        if lbc_path:
+            da_cmd.extend(["--lbc", lbc_path])
         if fused_radar_pattern:
             rf = fused_radar_pattern.format(cycle=c, minute=c * cycle_minutes)
             if os.path.exists(rf):
-                cmd.extend(["--fused-radar", rf])
+                da_cmd.extend(["--fused-radar", rf])
         if obs_csv_pattern:
             of = obs_csv_pattern.format(cycle=c, minute=c * cycle_minutes)
             if os.path.exists(of):
-                cmd.extend(["--obs", of])
+                da_cmd.extend(["--obs", of])
 
-        print(f"[WoFS Cycle {c:03d} | t=+{c * cycle_minutes:03d} min] {' '.join(cmd)}")
+        fcst_cmd = [
+            echo_bin,
+            "run",
+            "--init", init_nc,
+            "--restart-in", next_restart,
+            "--out", out_fcst,
+            "--hours", f"{forecast_minutes / 60.0:.4f}",
+            "--members-mode", "all",
+        ]
+        if lbc_path:
+            fcst_cmd.extend(["--lbc", lbc_path])
+
+        print(f"[WoFS Cycle {c:03d} DA-advance | t=+{c * cycle_minutes:03d} min] {' '.join(da_cmd)}")
+        print(f"[WoFS Cycle {c:03d} Forecast   | t=+{c * cycle_minutes:03d} min] {' '.join(fcst_cmd)}")
         if not dry_run:
-            subprocess.run(cmd, check=True)
+            subprocess.run(da_cmd, check=True)
+            subprocess.run(fcst_cmd, check=True)
             forecast_ring.append(out_fcst)
             if len(forecast_ring) > stack_size:
                 forecast_ring.pop(0)
@@ -452,7 +558,7 @@ def main() -> int:
     parser.add_argument("--stack-size", type=int, default=10, help="Number of lagged cycles to stack")
     parser.add_argument("--fused-radar-pattern", default=None, help="Pattern e.g. radar_{minute:03d}m.nc")
     parser.add_argument("--obs-csv-pattern", default=None, help="Pattern e.g. obs_{minute:03d}m.csv")
-    parser.add_argument("--lbc-dir", default=None, help="Directory of hourly LBC NetCDF-4 files")
+    parser.add_argument("--lbc", "--lbc-dir", dest="lbc_nc", default=None, help="Path to LBC NetCDF-4 file (echo_lbc.nc)")
     parser.add_argument("--dry-run", action="store_true", help="Print cycling commands without executing")
     args = parser.parse_args()
 
@@ -479,7 +585,7 @@ def main() -> int:
             stack_size=args.stack_size,
             fused_radar_pattern=args.fused_radar_pattern,
             obs_csv_pattern=args.obs_csv_pattern,
-            lbc_dir=args.lbc_dir,
+            lbc_nc=args.lbc_nc,
             dry_run=args.dry_run,
         )
         return 0

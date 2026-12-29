@@ -4,9 +4,9 @@
 namespace echo::turbulence {
 
 namespace {
-ECHO_INLINE Real eval_kh_inline(const View4D<Real>& km, int e, int k, int j, int i,
+ECHO_INLINE Real eval_kh_inline(const View4D<StorageReal>& km, int e, int k, int j, int i,
                                 Real kh_scale, Real k_cap, bool const_visc) {
-    Real kv = km(e, k, j, i) * kh_scale;
+    Real kv = static_cast<Real>(km(e, k, j, i)) * kh_scale;
     return const_visc ? kv : Kokkos::min(kv, k_cap);
 }
 }  // namespace
@@ -21,6 +21,7 @@ void add_smagorinsky_tendencies(const Grid& grid, const ReferenceState& ref,
     const int ng = grid.cfg.ng;
     const Real cs2 = static_cast<Real>(mcfg.smag_cs * mcfg.smag_cs);
     const Real inv_pr = static_cast<Real>(1.0 / mcfg.prandtl_t);
+    const Real inv_pr_h = static_cast<Real>(1.0 / std::max(0.1, mcfg.prandtl_t_horiz));
     const Real k_min = static_cast<Real>(mcfg.k_min);
     const bool has_y = (ny > 1);
     const bool do_vert = !mcfg.enable_pbl_tke;  // Avoid double-counting vertical mixing when PBL TKE is active
@@ -41,23 +42,25 @@ void add_smagorinsky_tendencies(const Grid& grid, const ReferenceState& ref,
     auto inv_dx_u = grid.inv_dx_u;
     auto inv_dy_s = grid.inv_dy_s;
     auto inv_dy_v = grid.inv_dy_v;
+    auto msf      = grid.msf;
 
     // 1. Compute eddy viscosity Km ONCE per RK3 macro-step (Kh = Km / Pr_t evaluated inline)
     const Real dt_safe = Kokkos::max(Real(0.1), static_cast<Real>(mcfg.dt));
     if (recompute_eddy_visc) {
         if (const_visc) {
-            Kokkos::deep_copy(km, k_min);
+            Kokkos::deep_copy(km, StorageReal(k_min));
         } else {
-            const Real cs2_2d = Real(0.25 * 0.25);  // WRF km_opt=4 2D horizontal Smagorinsky c_s = 0.25
+            const Real cs2_2d = cs2;  // Honor configured mcfg.smag_cs (parity with gale_3d.cpp)
             Kokkos::parallel_for(
                 "turb.smag_eddy_visc",
-                Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>(
-                    {0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
+                make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
                 KOKKOS_LAMBDA(int e, int k, int j, int i) {
-                    Real dx_loc = dx_s_v(i);
-                    Real dy_loc = has_y ? dy_s_v(j) : dx_loc;
-                    Real idx_l  = inv_dx_s(i);
-                    Real idy_l  = inv_dy_s(j);
+                    Real m_c    = msf(j, i);
+                    Real inv_m  = Real(1.0) / Kokkos::max(Real(0.25), m_c);
+                    Real dx_loc = dx_s_v(i) * inv_m;
+                    Real dy_loc = has_y ? (dy_s_v(j) * inv_m) : dx_loc;
+                    Real idx_l  = inv_dx_s(i) * m_c;
+                    Real idy_l  = inv_dy_s(j) * m_c;
                     Real dh_min = Kokkos::min(dx_loc, dy_loc);
 
                     Real u_x = (u(e, k, j, i + 1) - u(e, k, j, i)) * idx_l;
@@ -131,7 +134,7 @@ void add_smagorinsky_tendencies(const Grid& grid, const ReferenceState& ref,
                         km_val = Kokkos::min(km_val, k_cap);
                     }
 
-                    km(e, k, j, i) = km_val;
+                    km(e, k, j, i) = StorageReal(km_val);
                 });
 
             bc::fill_scalar_halos_1(km, grid.cfg);
@@ -149,9 +152,9 @@ void add_smagorinsky_tendencies(const Grid& grid, const ReferenceState& ref,
     // 2. Diffusive flux divergence for u
     Kokkos::parallel_for(
         "turb.diff_u",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>(
-            {0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx + 1}),
+        make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx + 1}),
         KOKKOS_LAMBDA(int e, int k, int j, int i) {
+            Real m_u = Real(0.5) * (msf(j, i - 1) + msf(j, i));
             Real diff = (km(e, k, j, i) * (u(e, k, j, i + 1) - u(e, k, j, i)) * inv_dx_s(i) -
                          km(e, k, j, i - 1) * (u(e, k, j, i) - u(e, k, j, i - 1)) * inv_dx_s(i - 1)) * inv_dx_u(i);
 
@@ -163,6 +166,7 @@ void add_smagorinsky_tendencies(const Grid& grid, const ReferenceState& ref,
                 diff += (kn * (u(e, k, j + 1, i) - u(e, k, j, i)) * inv_dy_v(j + 1) -
                          ks * (u(e, k, j, i) - u(e, k, j - 1, i)) * inv_dy_v(j)) * inv_dy_s(j);
             }
+            diff *= (m_u * m_u);
 
             if (do_vert) {
                 Real dz_c = Real(0.5) * (dz_s(k, j, i - 1) + dz_s(k, j, i));
@@ -189,9 +193,9 @@ void add_smagorinsky_tendencies(const Grid& grid, const ReferenceState& ref,
     if (has_y) {
         Kokkos::parallel_for(
             "turb.diff_v",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>(
-                {0, 0, ng, ng}, {ne, nz, ng + ny + 1, ng + nx}),
+            make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny + 1, ng + nx}),
             KOKKOS_LAMBDA(int e, int k, int j, int i) {
+                Real m_v = Real(0.5) * (msf(j - 1, i) + msf(j, i));
                 Real ke = Real(0.25) * (km(e, k, j - 1, i) + km(e, k, j, i) +
                                         km(e, k, j - 1, i + 1) + km(e, k, j, i + 1));
                 Real kw = Real(0.25) * (km(e, k, j - 1, i - 1) + km(e, k, j, i - 1) +
@@ -201,6 +205,7 @@ void add_smagorinsky_tendencies(const Grid& grid, const ReferenceState& ref,
 
                 diff += (km(e, k, j, i) * (v(e, k, j + 1, i) - v(e, k, j, i)) * inv_dy_s(j) -
                          km(e, k, j - 1, i) * (v(e, k, j, i) - v(e, k, j - 1, i)) * inv_dy_s(j - 1)) * inv_dy_v(j);
+                diff *= (m_v * m_v);
 
                 if (do_vert) {
                     Real dz_c = Real(0.5) * (dz_s(k, j - 1, i) + dz_s(k, j, i));
@@ -227,9 +232,9 @@ void add_smagorinsky_tendencies(const Grid& grid, const ReferenceState& ref,
     // 4. Diffusive flux divergence for w
     Kokkos::parallel_for(
         "turb.diff_w",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>(
-            {0, 1, ng, ng}, {ne, nz, ng + ny, ng + nx}),
+        make_policy_4d({0, 1, ng, ng}, {ne, nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int e, int k, int j, int i) {
+            Real m_c = msf(j, i);
             Real ke = Real(0.25) * (km(e, k - 1, j, i) + km(e, k, j, i) +
                                     km(e, k - 1, j, i + 1) + km(e, k, j, i + 1));
             Real kw = Real(0.25) * (km(e, k - 1, j, i - 1) + km(e, k, j, i - 1) +
@@ -245,6 +250,7 @@ void add_smagorinsky_tendencies(const Grid& grid, const ReferenceState& ref,
                 diff += (kn * (w(e, k, j + 1, i) - w(e, k, j, i)) * inv_dy_v(j + 1) -
                          ks * (w(e, k, j, i) - w(e, k, j - 1, i)) * inv_dy_v(j)) * inv_dy_s(j);
             }
+            diff *= (m_c * m_c);
 
             if (do_vert) {
                 Real fz_t = km(e, k, j, i) * (w(e, k + 1, j, i) - w(e, k, j, i)) / dz_s(k, j, i);
@@ -255,14 +261,17 @@ void add_smagorinsky_tendencies(const Grid& grid, const ReferenceState& ref,
         });
 
     // 5. Fused diffusive flux divergence for theta_p and qv (Kh evaluated inline from Km / Pr_t!)
-    const Real kh_scale = const_visc ? Real(1.0) : inv_pr;
+    //    Use mcfg.prandtl_t_horiz in 2D horizontal mode (!do_vert) and mcfg.prandtl_t in 3D LES (do_vert).
+    const Real kh_scale = const_visc ? Real(1.0) : (do_vert ? inv_pr : inv_pr_h);
     Kokkos::parallel_for(
         "turb.diff_theta_qv",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>(
-            {0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
+        make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int e, int k, int j, int i) {
-            Real dx_loc = dx_s_v(i);
-            Real dy_loc = has_y ? dy_s_v(j) : dx_loc;
+            Real m_c    = msf(j, i);
+            Real inv_m  = Real(1.0) / Kokkos::max(Real(0.25), m_c);
+            Real m2_c   = m_c * m_c;
+            Real dx_loc = dx_s_v(i) * inv_m;
+            Real dy_loc = has_y ? (dy_s_v(j) * inv_m) : dx_loc;
             Real dh_min = Kokkos::min(dx_loc, dy_loc);
             Real dz_c   = dz_s(k, j, i);
             Real k_cap  = do_vert ? (Real(0.12) * Kokkos::min(dh_min * dh_min, dz_c * dz_c) / dt_safe)
@@ -290,6 +299,7 @@ void add_smagorinsky_tendencies(const Grid& grid, const ReferenceState& ref,
             if (has_y) {
                 dth += (kn * (thp(e, k, j + 1, i) - tc) * idy_n - ks * (tc - thp(e, k, j - 1, i)) * idy_s) * idy_c;
             }
+            dth *= m2_c;
             if (do_vert) {
                 Real ft = (k < nz - 1) ? kt_dz * (thp(e, k + 1, j, i) - tc) : Real(0.0);
                 Real fb = (k > 0)      ? kb_dz * (tc - thp(e, k - 1, j, i)) : Real(0.0);
@@ -304,6 +314,7 @@ void add_smagorinsky_tendencies(const Grid& grid, const ReferenceState& ref,
                 if (has_y) {
                     dqv += (kn * (qv(e, k, j + 1, i) - qc_v) * idy_n - ks * (qc_v - qv(e, k, j - 1, i)) * idy_s) * idy_c;
                 }
+                dqv *= m2_c;
                 if (do_vert) {
                     Real ft = (k < nz - 1) ? kt_dz * (qv(e, k + 1, j, i) - qc_v) : Real(0.0);
                     Real fb = (k > 0)      ? kb_dz * (qc_v - qv(e, k - 1, j, i)) : Real(0.0);

@@ -18,7 +18,7 @@ import re
 import ssl
 import threading
 import time
-from typing import Any
+from typing import Any, Sequence
 import urllib.error
 import urllib.request
 import numpy as np
@@ -378,7 +378,12 @@ def coastline_preserving_lake_interp(
         ``[0.65 * max_water_dist_deg, max_water_dist_deg]`` to clipped ``local_tskin_k``
         (avoiding any discontinuous step-function seam across open lakes).
     """
-    valid = np.isfinite(src_sst_k) & (src_sst_k > 265.0) & (src_sst_k < 315.0)
+    # P12-PREP2: Preserve cold sea-ice pack (TMP <= 265 K) independently of the open-water
+    # SST threshold by clamping water SST under pack ice (ice > 0.1) to seawater freezing (271.35 K).
+    ice_clean = np.clip(np.nan_to_num(src_ice, nan=0.0), 0.0, 1.0)
+    has_pack_ice = np.isfinite(src_ice) & (ice_clean > 0.1)
+    sst_eff = np.where(has_pack_ice & ((~np.isfinite(src_sst_k)) | (src_sst_k < 271.35)), 271.35, src_sst_k)
+    valid = np.isfinite(sst_eff) & (sst_eff > 265.0) & (sst_eff < 315.0)
     if fallback_sst_arr is not None:
         sst_out = np.asarray(fallback_sst_arr, dtype=np.float32).copy()
     else:
@@ -389,20 +394,33 @@ def coastline_preserving_lake_interp(
     if not np.any(valid):
         return (sst_out, ice_out, patched_mask) if return_valid_mask else (sst_out, ice_out)
 
-    if cKDTree is None:
-        return (sst_out, ice_out, patched_mask) if return_valid_mask else (sst_out, ice_out)
-
-    water_idx = dst_land_mask < 0.5
+    water_idx = dst_land_mask < 0.99
     if np.any(water_idx):
         lat_ref = float(np.median(dst_lat[water_idx]))
         cos_lat = max(0.15, float(np.cos(np.deg2rad(lat_ref))))
         src_pts = np.column_stack([src_lat[valid].ravel(), src_lon[valid].ravel() * cos_lat])
-        tree = cKDTree(src_pts)
         q_pts = np.column_stack([dst_lat[water_idx].ravel(), dst_lon[water_idx].ravel() * cos_lat])
         k_idw = min(4, len(src_pts))
-        dists, nn = _kdtree_query(tree, q_pts, k=k_idw)
-        sst_src = src_sst_k[valid].ravel()
-        ice_src = np.clip(np.nan_to_num(src_ice[valid].ravel(), nan=0.0), 0.0, 1.0)
+        if cKDTree is not None:
+            tree = cKDTree(src_pts)
+            dists, nn = _kdtree_query(tree, q_pts, k=k_idw)
+        elif len(src_pts) * len(q_pts) <= 2_000_000:
+            # Pure-NumPy exact k-NN fallback when scipy is unavailable
+            d2 = np.sum((q_pts[:, None, :] - src_pts[None, :, :]) ** 2, axis=-1)
+            if k_idw == 1:
+                nn = np.argmin(d2, axis=-1)
+                dists = np.sqrt(d2[np.arange(len(q_pts)), nn])
+            else:
+                nn = np.argpartition(d2, kth=k_idw - 1, axis=-1)[:, :k_idw]
+                row_idx = np.arange(len(q_pts))[:, None]
+                d_sub = np.sqrt(d2[row_idx, nn])
+                ord_k = np.argsort(d_sub, axis=-1)
+                nn = nn[row_idx, ord_k]
+                dists = d_sub[row_idx, ord_k]
+        else:
+            return (sst_out, ice_out, patched_mask) if return_valid_mask else (sst_out, ice_out)
+        sst_src = sst_eff[valid].ravel()
+        ice_src = ice_clean[valid].ravel()
         if k_idw == 1:
             sst_vals = sst_src[nn]
             ice_vals = ice_src[nn]
@@ -430,7 +448,10 @@ def coastline_preserving_lake_interp(
                     ice_vals = np.where((d_min > max_water_dist_deg) & (ts_w < 271.5), 1.0, ice_vals)
             patched_mask[water_idx] = True
         sst_out[water_idx] = sst_vals.astype(np.float32)
-        ice_out[water_idx] = ice_vals.astype(np.float32)
+        # Keep ice classification strictly on dominant water (land_mask < 0.5) so coastal land
+        # pixels (0.5 <= lm < 0.99) get real ocean/lake SST without falsely turning into sea/lake ice.
+        ice_water = dst_land_mask[water_idx] < 0.5
+        ice_out[water_idx] = np.where(ice_water, ice_vals, 0.0).astype(np.float32)
     return (sst_out, ice_out, patched_mask) if return_valid_mask else (sst_out, ice_out)
 
 
@@ -829,6 +850,15 @@ def fetch_eccc_surface_grib(
     agl2_lvls = ("_AGL-2m_", "_TGL_2_", "_TGL-2m_", "_HeightAboveGround-2m_")
     agl10_lvls = ("_AGL-10m_", "_TGL_10_", "_TGL-10m_", "_HeightAboveGround-10m_")
     soil_lvls = ("_DBS-0to10cm_", "_DBS-", "_DBS_", "_DBLY_", "_DBLY-", "_SoilLayer", "_0to10cm", "_0-10cm", "_Sfc_")
+    # v5.4.2 (#338): Also fetch GDPS/RDPS deep soil temperature layers (10-40cm / 10-200cm / 40-100cm / 100-200cm)
+    # when exposed on Datamart so echo_init.nc gets real deep t_soil instead of duplicating cold 0-10cm topsoil!
+    soil_deep1_lvls = (
+        "_DBS-10to40cm_", "_DBS-10to200cm_", "_DBS-10to100cm_",
+        "_DBLY_10-40_", "_DBLY_10-200_", "_DBLY_10-100_",
+        "_10to40cm", "_10to200cm", "_10to100cm", "_10-40cm", "_10-200cm",
+    )
+    soil_deep2_lvls = ("_DBS-40to100cm_", "_DBLY_40-100_", "_40to100cm", "_40-100cm")
+    soil_deep3_lvls = ("_DBS-100to200cm_", "_DBLY_100-200_", "_100to200cm", "_100-200cm")
 
     def _pick_sfc(var_names: tuple[str, ...], lvl_pats: tuple[str, ...]) -> str | None:
         for vn in var_names:
@@ -848,8 +878,12 @@ def fetch_eccc_surface_grib(
         ("ALBEDO", ("Albedo", "ALBDO"), sfc_lvls),
         ("SWE",    ("SnowWaterEquiv", "SnowWaterEquivalent", "WEASD", "SDWE", "SWE"), sfc_lvls),
         ("SNOD",   ("SnowDepth", "SNOD"), sfc_lvls),
-        ("TSOIL",  ("SoilTemp", "TSOIL"), soil_lvls),
+        ("TSOIL",    ("SoilTemp", "TSOIL"), soil_lvls),
+        ("TSOIL_D1", ("SoilTemp", "TSOIL"), soil_deep1_lvls),
+        ("TSOIL_D2", ("SoilTemp", "TSOIL"), soil_deep2_lvls),
+        ("TSOIL_D3", ("SoilTemp", "TSOIL"), soil_deep3_lvls),
         ("QSOIL",  ("SoilVolumetricWaterContent", "SOILW", "SoilMoisture", "VolumetricSoilMoisture", "SOILVIC"), soil_lvls),
+        ("ISOIL",  ("SoilVolumetricIceContent", "SOILI", "ISOIL", "FrozenSoilMoisture"), soil_lvls),
         ("T2M",    ("AirTemp", "TMP", "Temp"), agl2_lvls),
         ("Q2M",    ("SpecificHumidity", "SPFH"), agl2_lvls),
         ("DPT2M",  ("DewPoint", "DewPointTemp", "DPT"), agl2_lvls),
@@ -1116,6 +1150,9 @@ def fetch_gfs_surface_grib(
         ("WEASD", "surface"),
         ("SNOD", "surface"),
         ("TSOIL", "0-0.1 m below ground"),
+        ("TSOIL", "0.1-0.4 m below ground"),
+        ("TSOIL", "0.4-1 m below ground"),
+        ("TSOIL", "1-2 m below ground"),
         ("SOILW", "0-0.1 m below ground"),
         ("TMP", "2 m above ground"),
         ("SPFH", "2 m above ground"),
@@ -1143,6 +1180,193 @@ def fetch_gfs_surface_grib(
         return None
 
 
+# Cosby (1984) / Noah-MP USDA 12-class soil hydraulic parameters (theta_wilt, theta_fc, theta_sat),
+# matching src/physics/surface/surface_column.hpp::usda_soil_props.
+_USDA_SOIL_HYDRAULICS: dict[int, tuple[float, float, float]] = {
+    1:  (0.04, 0.16, 0.395),  # Sand
+    2:  (0.06, 0.20, 0.410),  # Loamy sand
+    3:  (0.08, 0.25, 0.435),  # Sandy loam
+    4:  (0.10, 0.36, 0.485),  # Silt loam (default)
+    5:  (0.09, 0.35, 0.480),  # Silt
+    6:  (0.10, 0.32, 0.451),  # Loam
+    7:  (0.14, 0.31, 0.420),  # Sandy clay loam
+    8:  (0.16, 0.38, 0.477),  # Silty clay loam
+    9:  (0.15, 0.36, 0.476),  # Clay loam
+    10: (0.18, 0.35, 0.426),  # Sandy clay
+    11: (0.20, 0.40, 0.492),  # Silty clay
+    12: (0.21, 0.41, 0.482),  # Clay
+}
+
+
+def condition_cold_soil_moisture(
+    q_soil: np.ndarray,
+    land_mask: np.ndarray,
+    *,
+    t_soil: np.ndarray | None = None,
+    snow_swe: np.ndarray | None = None,
+    soil_type: np.ndarray | None = None,
+    soil_avail: np.ndarray | None = None,
+    t2m: np.ndarray | None = None,
+) -> np.ndarray:
+    """Prevent GDPS liquid-only frozen soil moisture (0.02..0.09) from crushing cold-start q_soil.
+
+    In winter, ECCC GDPS SOILW reports unfrozen liquid water only (omitting frozen soil ice),
+    which drops >50% of continental land below USDA wilting point (theta_wilt) and collapses
+    both bare-soil evaporation and thermal conductivity k_soil. Over cold/snow-covered land
+    (t_soil < 277.15 K or snow_swe > 0.5 mm), smoothly floors q_soil to a soil-texture-consistent
+    physical moisture level [theta_wilt + 0.35 * f_moist * (theta_fc - theta_wilt), theta_sat]
+    while leaving warm arid desert soils (t_soil >= 277.15 K, snow_swe == 0) completely untouched.
+    """
+    q_arr = np.asarray(q_soil, dtype=np.float32)
+    is_3d = (q_arr.ndim == 3)
+    q_out = q_arr.copy()
+    q2 = q_out[0] if is_3d else q_out
+
+    lm = np.asarray(land_mask, dtype=np.float32)
+    land = lm >= 0.5
+    if not np.any(land):
+        return q_out
+
+    # Per-cell USDA (theta_wilt, theta_fc, theta_sat)
+    theta_wilt = np.full(q2.shape, 0.10, dtype=np.float32)
+    theta_fc = np.full(q2.shape, 0.36, dtype=np.float32)
+    theta_sat = np.full(q2.shape, 0.485, dtype=np.float32)
+    if soil_type is not None:
+        st_int = np.rint(np.asarray(soil_type, dtype=np.float32)).astype(np.int32)
+        for cid, (tw, tfc, tsat) in _USDA_SOIL_HYDRAULICS.items():
+            m = (st_int == cid)
+            if np.any(m):
+                theta_wilt[m] = np.float32(tw)
+                theta_fc[m] = np.float32(tfc)
+                theta_sat[m] = np.float32(tsat)
+
+    # Cold/frozen soil weighting f_freeze in [0, 1] (0 on warm snow-free land -> deserts untouched!)
+    f_cold = np.zeros(q2.shape, dtype=np.float32)
+    t_ref = None
+    if t_soil is not None:
+        ts_arr = np.asarray(t_soil, dtype=np.float32)
+        t_ref = ts_arr[0] if ts_arr.ndim == 3 else ts_arr
+    elif t2m is not None:
+        t_ref = np.asarray(t2m, dtype=np.float32)
+    if t_ref is not None:
+        # Smooth ramp from 0 at +4 C (277.15 K) to 1 at <= 0 C (273.15 K)
+        f_cold = np.clip((np.float32(277.15) - t_ref) / np.float32(4.0), np.float32(0.0), np.float32(1.0))
+
+    f_snow = np.zeros(q2.shape, dtype=np.float32)
+    if snow_swe is not None:
+        swe_arr = np.asarray(snow_swe, dtype=np.float32)
+        f_snow = np.clip((swe_arr - np.float32(0.5)) / np.float32(4.5), np.float32(0.0), np.float32(1.0))
+
+    f_freeze = np.maximum(f_cold, f_snow)
+    if not np.any(land & (f_freeze > np.float32(0.0))):
+        return q_out
+
+    # Aridity moderation so cold high-elevation arid basins/deserts are never over-moistened
+    if soil_avail is not None:
+        sa = np.asarray(soil_avail, dtype=np.float32)
+        f_moist = np.clip((sa - np.float32(0.12)) / np.float32(0.28), np.float32(0.0), np.float32(1.0))
+    elif soil_type is not None:
+        st_int = np.rint(np.asarray(soil_type, dtype=np.float32)).astype(np.int32)
+        f_moist = np.where((st_int >= 1) & (st_int <= 2), np.float32(0.05), np.float32(1.0))
+    else:
+        f_moist = np.ones(q2.shape, dtype=np.float32)
+
+    q_floor = np.minimum(theta_sat, theta_wilt + np.float32(0.35) * f_moist * (theta_fc - theta_wilt))
+
+    def _apply_layer(layer: np.ndarray) -> np.ndarray:
+        lifted = np.maximum(layer, q_floor)
+        blended = (np.float32(1.0) - f_freeze) * layer + f_freeze * lifted
+        bounded = np.clip(blended, np.float32(0.02), theta_sat)
+        return np.where(land, bounded, layer).astype(np.float32)
+
+    if is_3d:
+        for k in range(q_out.shape[0]):
+            q_out[k] = _apply_layer(q_out[k])
+    else:
+        q_out = _apply_layer(q_out)
+    return q_out
+
+
+def calibrate_driver_isba_to_usda_soil_moisture(
+    q_soil: np.ndarray,
+    land_mask: np.ndarray,
+    *,
+    soil_type: np.ndarray | None = None,
+    soil_avail: np.ndarray | None = None,
+    soil_sum: np.ndarray | None = None,
+    smap_valid_mask: np.ndarray | None = None,
+    w_blend_max: float = 0.70,
+) -> np.ndarray:
+    """PHYS-S7b (v5.4.2 #338 true single-count): Translate moist ECCC GDPS ISBA soil moisture onto USDA porosity.
+
+    ECCC GDPS ISBA uses a low effective field capacity (`wilt ~ 0.06, fc ~ 0.22`), which leaves
+    USDA silt-loam & clay-loam columns (`theta_fc = 0.35..0.41`) artificially moisture-stressed
+    whenever NASA SMAP L4 is absent.
+    v5.4.2 single-count formulation (paired with retiring in-model `S7a` in `surface_column.hpp`
+    so there is ZERO double-counting!):
+      - `w_blend_max = 0.70` (within #338 verified `0.65..0.80` single-count range)
+      - Climatological aridity gate `w_arid = clip((so_sum - 0.30) / 0.16, 0, 1)` (using `soil_sum`
+        when provided, falling back to `soil_avail`) combined with ISBA wetness gate
+        `w_wet = clip((q_raw - 0.12) / 0.08, 0, 1)` (`w_sub = w_arid * w_wet`), leaving arid/semi-arid
+        deserts & shrublands (`so_sum <= 0.30` or `q_raw <= 0.12`) 0-ULP untouched while calibrating
+        humid Midwest/SE soils cleanly across both winter (DOY=339) and summer solstice (DOY=172)
+      - 0-ULP bit-identical on water (`land_mask < 0.5`)
+      - 0-ULP bypassed on all cells with valid SMAP L4 retrievals (`smap_valid_mask == True`)
+      - Monotone `max(q_raw, ...)` so rain-wet soils (`q_raw >= q_usda`) are never dried out and the
+        mapping remains strictly monotone & invertible via bisection.
+    """
+    q_arr = np.asarray(q_soil, dtype=np.float32)
+    q_out = q_arr.copy()
+
+    is_3d = q_arr.ndim == 3
+    q2 = q_out[0] if is_3d else q_out
+    land = np.asarray(land_mask, dtype=np.float32) >= np.float32(0.5)
+    active = land.copy()
+    if smap_valid_mask is not None:
+        active = active & (~np.asarray(smap_valid_mask, dtype=bool))
+    if not np.any(active):
+        return q_out
+
+    aridity_ref = soil_sum if soil_sum is not None else soil_avail
+    if aridity_ref is not None:
+        sa = np.asarray(aridity_ref, dtype=np.float32)
+        w_arid = np.clip((sa - np.float32(0.30)) / np.float32(0.16), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+    else:
+        w_arid = np.ones(q2.shape, dtype=np.float32)
+
+    theta_wilt = np.full(q2.shape, 0.10, dtype=np.float32)
+    theta_fc = np.full(q2.shape, 0.36, dtype=np.float32)
+    theta_sat = np.full(q2.shape, 0.485, dtype=np.float32)
+    if soil_type is not None:
+        st_int = np.rint(np.asarray(soil_type, dtype=np.float32)).astype(np.int32)
+        for cid, (tw, tfc, tsat) in _USDA_SOIL_HYDRAULICS.items():
+            m = st_int == cid
+            if np.any(m):
+                theta_wilt[m] = np.float32(tw)
+                theta_fc[m] = np.float32(tfc)
+                theta_sat[m] = np.float32(tsat)
+
+    w_max = np.float32(np.clip(float(w_blend_max), 0.0, 1.0))
+    span_fc = (theta_fc - theta_wilt).astype(np.float32)
+
+    def _cal_layer(layer: np.ndarray) -> np.ndarray:
+        w_wet = np.clip((layer - np.float32(0.12)) / np.float32(0.08), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+        w_sub = (w_wet * w_arid).astype(np.float32)
+        w_blend = (w_max * w_sub).astype(np.float32)
+        one_m_w = (np.float32(1.0) - w_blend).astype(np.float32)
+        s_isba = np.clip((layer - np.float32(0.06)) / np.float32(0.16), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+        q_usda = theta_wilt + s_isba * span_fc
+        q_cal = np.minimum(theta_sat, np.maximum(layer, one_m_w * layer + w_blend * q_usda)).astype(np.float32)
+        return np.where(active & (w_sub > np.float32(0.0)), q_cal, layer).astype(np.float32)
+
+    if is_3d:
+        for k in range(q_out.shape[0]):
+            q_out[k] = _cal_layer(q_out[k])
+    else:
+        q_out = _cal_layer(q_out)
+    return q_out
+
+
 def regrid_surface_grib_to_echo(
     grib_path: str | Path,
     dst_lat: np.ndarray,
@@ -1150,6 +1374,9 @@ def regrid_surface_grib_to_echo(
     dst_land_mask: np.ndarray,
     p_sfc: np.ndarray | None = None,
     preserve_land_mask: bool = False,
+    soil_type: np.ndarray | None = None,
+    soil_avail: np.ndarray | None = None,
+    apply_cold_soil_floor: bool = True,
 ) -> dict[str, np.ndarray]:
     """Regrid ECCC GDPS/RDPS surface GRIB2 fields (snow_swe, t_skin, sst, ice_frac, t_soil,
     q_soil, t2m, q2m, u10m, v10m) onto ECHO's 2D (ny, nx) grid with coastline-preserving SST/ice.
@@ -1173,6 +1400,7 @@ def regrid_surface_grib_to_echo(
     q_lon = dst_lon.astype(np.float64)
 
     def _regrid_2d(da: Any) -> np.ndarray | None:
+        """P12-PREP1: Valid-only masked bilinear/IDW regrid (never fills ocean NaNs with global land median)."""
         vals = np.asarray(da.values, dtype=np.float64)
         while vals.ndim > 2:
             vals = vals[0]
@@ -1183,21 +1411,80 @@ def regrid_surface_grib_to_echo(
         if slat.ndim == 1 and slon.ndim == 1:
             lat_ord, lon_ord, j0, j1, wy, i0, i1, wx = _get_rect_bilinear_plan(slat, slon, q_lat, q_lon)
             v2 = vals[lat_ord, :][:, lon_ord]
-            if not np.all(np.isfinite(v2)):
-                med = float(np.nanmedian(v2)) if np.any(np.isfinite(v2)) else 0.0
-                v2 = np.where(np.isfinite(v2), v2, med)
-            return (
-                (1.0 - wy) * ((1.0 - wx) * v2[j0, i0] + wx * v2[j0, i1])
-                + wy * ((1.0 - wx) * v2[j1, i0] + wx * v2[j1, i1])
+            if np.all(np.isfinite(v2)):
+                return (
+                    (1.0 - wy) * ((1.0 - wx) * v2[j0, i0] + wx * v2[j0, i1])
+                    + wy * ((1.0 - wx) * v2[j1, i0] + wx * v2[j1, i1])
+                )
+            # Normalized valid-only bilinear interpolation (zeroes NaN corner weights)
+            c00 = v2[j0, i0]
+            c01 = v2[j0, i1]
+            c10 = v2[j1, i0]
+            c11 = v2[j1, i1]
+            w00 = np.where(np.isfinite(c00), (1.0 - wy) * (1.0 - wx), 0.0)
+            w01 = np.where(np.isfinite(c01), (1.0 - wy) * wx, 0.0)
+            w10 = np.where(np.isfinite(c10), wy * (1.0 - wx), 0.0)
+            w11 = np.where(np.isfinite(c11), wy * wx, 0.0)
+            wsum = w00 + w01 + w10 + w11
+            num = (
+                w00 * np.where(np.isfinite(c00), c00, 0.0)
+                + w01 * np.where(np.isfinite(c01), c01, 0.0)
+                + w10 * np.where(np.isfinite(c10), c10, 0.0)
+                + w11 * np.where(np.isfinite(c11), c11, 0.0)
             )
+            out = np.where(wsum > 1.0e-12, num / np.maximum(wsum, 1.0e-12), np.nan)
+            missing = ~np.isfinite(out)
+            if np.any(missing):
+                fin = np.isfinite(v2)
+                if np.any(fin) and cKDTree is not None:
+                    slat_s = slat[lat_ord]
+                    slon_s = slon[lon_ord]
+                    s2_la, s2_lo = np.meshgrid(slat_s, slon_s, indexing="ij")
+                    lat_ref = float(np.median(q_lat))
+                    cos_l = max(0.15, float(np.cos(np.deg2rad(lat_ref))))
+                    tree = cKDTree(np.column_stack([s2_la[fin].ravel(), s2_lo[fin].ravel() * cos_l]))
+                    _, nn_f = _kdtree_query(
+                        tree,
+                        np.column_stack([q_lat[missing].ravel(), q_lon[missing].ravel() * cos_l]),
+                        k=1,
+                    )
+                    out[missing] = v2[fin].ravel()[nn_f]
+                else:
+                    med = float(np.nanmedian(v2)) if np.any(fin) else 0.0
+                    out[missing] = med
+            return out
         s2_lat, s2_lon = (np.meshgrid(slon, slat)[::-1]) if slat.ndim == 1 else (slat, slon)
         nn, w, _ = _get_kdtree_idw_plan(s2_lat, s2_lon, q_lat, q_lon)
         flat = vals.ravel()
-        if not np.all(np.isfinite(flat)):
-            med = float(np.nanmedian(flat)) if np.any(np.isfinite(flat)) else 0.0
-            flat = np.where(np.isfinite(flat), flat, med)
-        out = flat[nn] if w is None else np.sum(flat[nn] * w, axis=-1)
-        return out.reshape(ny, nx)
+        if np.all(np.isfinite(flat)):
+            out = flat[nn] if w is None else np.sum(flat[nn] * w, axis=-1)
+            return out.reshape(ny, nx)
+        if w is None:
+            out_1d = flat[nn].astype(np.float64, copy=True)
+        else:
+            nbr = flat[nn]
+            w_eff = np.where(np.isfinite(nbr), w, 0.0)
+            wsum = np.sum(w_eff, axis=-1)
+            num = np.sum(w_eff * np.where(np.isfinite(nbr), nbr, 0.0), axis=-1)
+            out_1d = np.where(wsum > 1.0e-12, num / np.maximum(wsum, 1.0e-12), np.nan)
+        out = out_1d.reshape(ny, nx)
+        missing = ~np.isfinite(out)
+        if np.any(missing):
+            fin = np.isfinite(flat)
+            if np.any(fin) and cKDTree is not None:
+                lat_ref = float(np.median(q_lat))
+                cos_l = max(0.15, float(np.cos(np.deg2rad(lat_ref))))
+                tree = cKDTree(np.column_stack([s2_lat.ravel()[fin], s2_lon.ravel()[fin] * cos_l]))
+                _, nn_f = _kdtree_query(
+                    tree,
+                    np.column_stack([q_lat[missing].ravel(), q_lon[missing].ravel() * cos_l]),
+                    k=1,
+                )
+                out[missing] = flat[fin][nn_f]
+            else:
+                med = float(np.nanmedian(flat)) if np.any(fin) else 0.0
+                out[missing] = med
+        return out
 
     out: dict[str, np.ndarray] = {}
     raw_land_da = None
@@ -1225,10 +1512,12 @@ def regrid_surface_grib_to_echo(
     raw_ice_da = None
     raw_u10_da = None
     raw_v10_da = None
+    raw_ws10_da = None
+    raw_wd10_da = None
+    q_soil_ice_arr = None
+    t_soil_layers: list[tuple[float, np.ndarray]] = []
     dpt2_arr = None
     rh2_arr = None
-    ws10_arr = None
-    wd10_arr = None
 
     for ds in ds_list:
         for vname, da in ds.data_vars.items():
@@ -1251,6 +1540,9 @@ def regrid_surface_grib_to_echo(
                         swe = np.clip(arr * 1000.0, 0.0, 2000.0)
                         out["snow_swe"] = np.where(water, 0.0, swe).astype(np.float32)
                     elif sname in ("sde", "snod") or units == "m":
+                        # P8-SFC1: Preserve native GDPS/GFS snow depth [m] in out["snow_depth"]!
+                        snod_m = np.where(water, 0.0, np.clip(arr, 0.0, 10.0)).astype(np.float32)
+                        out["snow_depth"] = snod_m
                         swe = np.clip(arr * 200.0, 0.0, 2000.0)
                         out.setdefault("snow_swe", np.where(water, 0.0, swe).astype(np.float32))
                     else:
@@ -1273,12 +1565,42 @@ def regrid_surface_grib_to_echo(
                         arr = arr + 273.15
                     out["t_skin"] = np.clip(arr, 200.0, 340.0).astype(np.float32)
             elif sname in ("st", "tsoil") or ("depthbelowland" in lvl_type and (sname in ("t", "st", "tsoil") or "temp" in gname)):
+                # v5.4.2 (#338): Preserve multi-level GDPS/GFS soil temperatures (0-10cm, 10-40cm / 10-200cm, etc.)
+                def _norm_soil_depth_m(val: float) -> float:
+                    if not np.isfinite(val) or val < 0.0:
+                        return 0.0
+                    # GRIB2 depthBelowLandLayer may be encoded in cm (10, 40, 100) or m (0.1, 0.4, 1.0)
+                    return val * 0.01 if val > 5.0 else val
+
+                soil_dim = next(
+                    (dm for dm in getattr(da, "dims", ()) if "depthbelowland" in str(dm).lower()),
+                    None,
+                )
+                if soil_dim is not None and da.sizes.get(soil_dim, 0) > 1:
+                    d_coords = np.asarray(da.coords[soil_dim].values, dtype=np.float64)
+                    for idx_d in range(int(da.sizes[soil_dim])):
+                        sub_da = da.isel({soil_dim: idx_d})
+                        arr_d = _regrid_2d(sub_da)
+                        if arr_d is not None:
+                            if float(np.nanmedian(arr_d)) < 150.0:
+                                arr_d = arr_d + 273.15
+                            t_d = np.clip(arr_d, 200.0, 340.0).astype(np.float32)
+                            d_m = _norm_soil_depth_m(float(d_coords[idx_d])) if idx_d < len(d_coords) else float(idx_d) * 0.3
+                            t_soil_layers.append((d_m, t_d))
+                else:
+                    arr = _regrid_2d(da)
+                    if arr is not None:
+                        if float(np.nanmedian(arr)) < 150.0:
+                            arr = arr + 273.15
+                        t0 = np.clip(arr, 200.0, 340.0).astype(np.float32)
+                        raw_d = lvl_val
+                        if raw_d < 0.0:
+                            raw_d = float(da.attrs.get("GRIB_level", 0.0))
+                        t_soil_layers.append((_norm_soil_depth_m(raw_d), t0))
+            elif sname in ("soili", "isoil") or ("depthbelowland" in lvl_type and "ice" in gname and "soil" in gname):
                 arr = _regrid_2d(da)
                 if arr is not None:
-                    if float(np.nanmedian(arr)) < 150.0:
-                        arr = arr + 273.15
-                    t0 = np.clip(arr, 200.0, 340.0).astype(np.float32)
-                    out["t_soil"] = np.broadcast_to(t0[None, :, :], (4, ny, nx)).copy()
+                    q_soil_ice_arr = np.clip(arr / 100.0 if float(np.nanmax(arr)) > 1.5 else arr, 0.0, 0.60).astype(np.float32)
             elif sname in ("swvl1", "soilw", "vsw", "sm") or ("depthbelowland" in lvl_type and ("soil" in vn or "water" in gname or "moist" in gname)):
                 arr = _regrid_2d(da)
                 if arr is not None:
@@ -1293,7 +1615,9 @@ def regrid_surface_grib_to_echo(
             elif sname in ("2sh", "sh2") or (sname == "q" and lvl_type == "heightaboveground" and abs(lvl_val - 2.0) < 0.5):
                 arr = _regrid_2d(da)
                 if arr is not None:
-                    out["q2m"] = np.clip(arr, 0.0, 0.035).astype(np.float32)
+                    # v5.4.2 (#339): ECHO core uses water-vapor mixing ratio r = q / (1 - q); driver SPFH is specific humidity q.
+                    q_sp = np.clip(arr.astype(np.float64), 0.0, 0.035)
+                    out["q2m"] = np.clip(q_sp / np.maximum(1.0 - q_sp, 1.0e-6), 0.0, 0.036).astype(np.float32)
             elif sname in ("2d", "d2m", "dpt") and (lvl_type != "isobaricinhpa"):
                 arr = _regrid_2d(da)
                 if arr is not None:
@@ -1305,15 +1629,67 @@ def regrid_surface_grib_to_echo(
             elif sname in ("10v", "v10") or (sname == "v" and lvl_type == "heightaboveground" and abs(lvl_val - 10.0) < 0.5):
                 raw_v10_da = da
             elif sname in ("10si", "si10", "ws") and lvl_type == "heightaboveground":
-                ws10_arr = _regrid_2d(da)
+                raw_ws10_da = da
             elif sname in ("10wdir", "wdir10", "wdir") and lvl_type == "heightaboveground":
-                wd10_arr = _regrid_2d(da)
+                raw_wd10_da = da
             elif (sname in ("orog", "gh", "hgt", "z") or "geopotential" in gname or "orography" in gname) and lvl_type == "surface":
                 arr = _regrid_2d(da)
                 if arr is not None:
                     if "s**-2" in units or "s-2" in units or float(np.nanmax(arr)) > 9500.0:
                         arr = arr / 9.80665
                     out["h_topo"] = np.where(water, 0.0, np.clip(arr, 0.0, 6500.0)).astype(np.float32)
+
+    # Assemble 4-layer ECHO t_soil from collected shallow + deep soil temperature layers (#338)
+    if t_soil_layers:
+        t_soil_layers.sort(key=lambda item: item[0])
+        # Deduplicate identical depths (keep first occurrence at each distinct depth within 2 cm)
+        uniq_ts: list[tuple[float, np.ndarray]] = []
+        for dm, t_arr in t_soil_layers:
+            if not uniq_ts or abs(dm - uniq_ts[-1][0]) >= 0.02:
+                uniq_ts.append((dm, t_arr))
+        if len(uniq_ts) == 1:
+            # Single-level fallback: broadcast equal across s=0..3 so real_case_io.cpp's single_lvl_soil buffer fires
+            out["t_soil"] = np.broadcast_to(uniq_ts[0][1][None, :, :], (4, ny, nx)).copy()
+        elif len(uniq_ts) == 2:
+            # 2-layer driver (e.g. GDPS 0-10 cm + 10-200 cm or 10-40 cm): smooth monotonic transition across
+            # ECHO's 4 soil midpoints (0.05, 0.25, 0.70, 1.50 m) so s=1..3 reflect real deep soil temperature
+            # and are distinct (preventing real_case_io.cpp from double-applying single_lvl_soil).
+            t_sh, t_dp = uniq_ts[0][1], uniq_ts[1][1]
+            t_4 = np.empty((4, ny, nx), dtype=np.float32)
+            t_4[0] = t_sh
+            t_4[1] = (np.float32(0.35) * t_sh + np.float32(0.65) * t_dp).astype(np.float32)
+            t_4[2] = (np.float32(0.10) * t_sh + np.float32(0.90) * t_dp).astype(np.float32)
+            t_4[3] = t_dp
+            out["t_soil"] = t_4
+        elif len(uniq_ts) >= 4:
+            # Full 4-layer driver (e.g. GFS 0-0.1, 0.1-0.4, 0.4-1.0, 1.0-2.0 m): direct 1-to-1 map
+            t_4 = np.empty((4, ny, nx), dtype=np.float32)
+            for s_idx in range(4):
+                t_4[s_idx] = uniq_ts[s_idx][1]
+            out["t_soil"] = t_4
+        else:
+            # 3-layer driver: map [0, 1, 2] -> s=0, 1, 3 and interpolate s=2
+            t_4 = np.empty((4, ny, nx), dtype=np.float32)
+            t_4[0] = uniq_ts[0][1]
+            t_4[1] = uniq_ts[1][1]
+            t_4[2] = (np.float32(0.45) * uniq_ts[1][1] + np.float32(0.55) * uniq_ts[2][1]).astype(np.float32)
+            t_4[3] = uniq_ts[2][1]
+            out["t_soil"] = t_4
+
+    # Combine liquid + frozen soil water if ISOIL was present, then guard against GDPS liquid-only frozen soil collapse
+    if "q_soil" in out:
+        if q_soil_ice_arr is not None:
+            out["q_soil"] = np.clip(out["q_soil"] + q_soil_ice_arr[None, :, :], 0.02, 0.60).astype(np.float32)
+        if apply_cold_soil_floor:
+            out["q_soil"] = condition_cold_soil_moisture(
+                out["q_soil"],
+                out.get("land_mask", dst_land_mask),
+                t_soil=out.get("t_soil"),
+                snow_swe=out.get("snow_swe"),
+                soil_type=soil_type,
+                soil_avail=soil_avail,
+                t2m=out.get("t2m"),
+            )
 
     # Derive q2m from 2m dewpoint or RH if specific humidity wasn't present
     p_pa = np.full((ny, nx), 101325.0, dtype=np.float64) if p_sfc is None else np.clip(p_sfc.astype(np.float64), 30000.0, 110000.0)
@@ -1328,12 +1704,17 @@ def regrid_surface_grib_to_echo(
         ev = np.minimum(0.5 * p_pa, rh * es)
         out["q2m"] = np.clip(0.62199 * ev / np.maximum(1000.0, p_pa - ev), 0.0, 0.035).astype(np.float32)
 
-    # 10m Earth-relative winds: prefer True-North WS+WD when available, else rotate 10u/10v if uvRelativeToGrid==1
-    if ws10_arr is not None and wd10_arr is not None:
-        rad = np.deg2rad(wd10_arr)
-        out["u10m"] = (-ws10_arr * np.sin(rad)).astype(np.float32)
-        out["v10m"] = (-ws10_arr * np.cos(rad)).astype(np.float32)
-    elif raw_u10_da is not None and raw_v10_da is not None:
+    # P8-PREP1: 10m Earth-relative winds — prefer Cartesian 10u/10v (rotated to Earth-relative if
+    # uvRelativeToGrid==1), or convert native (ws, wd) to Cartesian (u, v) BEFORE regridding so
+    # scalar interpolation never averages WDIR across the 360/0 North seam!
+    class _ArrProxy:
+        def __init__(self, a, ref_da):
+            self.values = a
+            self._ref = ref_da
+        def __getitem__(self, k):
+            return self._ref[k]
+
+    if raw_u10_da is not None and raw_v10_da is not None:
         u_vals = np.asarray(raw_u10_da.values, dtype=np.float64)
         v_vals = np.asarray(raw_v10_da.values, dtype=np.float64)
         while u_vals.ndim > 2:
@@ -1345,18 +1726,27 @@ def regrid_surface_grib_to_echo(
         uv_grid_rel = int(raw_u10_da.attrs.get("GRIB_uvRelativeToGrid", 0)) == 1
         if uv_grid_rel and slat_w.ndim == 2 and u_vals.shape == v_vals.shape == slat_w.shape:
             u_vals, v_vals = rotate_grid_winds_to_earth(u_vals, v_vals, slat_w, slon_w)
-        # Regrid rotated (or Earth-relative) 2D arrays using the exact same interpolator
-        class _ArrProxy:
-            def __init__(self, a, ref_da):
-                self.values = a
-                self._ref = ref_da
-            def __getitem__(self, k):
-                return self._ref[k]
         u_rg = _regrid_2d(_ArrProxy(u_vals, raw_u10_da))
         v_rg = _regrid_2d(_ArrProxy(v_vals, raw_v10_da))
         if u_rg is not None and v_rg is not None:
             out["u10m"] = u_rg.astype(np.float32)
             out["v10m"] = v_rg.astype(np.float32)
+    elif raw_ws10_da is not None and raw_wd10_da is not None:
+        ws_vals = np.asarray(raw_ws10_da.values, dtype=np.float64)
+        wd_vals = np.asarray(raw_wd10_da.values, dtype=np.float64)
+        while ws_vals.ndim > 2:
+            ws_vals = ws_vals[0]
+        while wd_vals.ndim > 2:
+            wd_vals = wd_vals[0]
+        if ws_vals.shape == wd_vals.shape:
+            rad_nat = np.deg2rad(wd_vals)
+            u_nat = -ws_vals * np.sin(rad_nat)
+            v_nat = -ws_vals * np.cos(rad_nat)
+            u_rg = _regrid_2d(_ArrProxy(u_nat, raw_ws10_da))
+            v_rg = _regrid_2d(_ArrProxy(v_nat, raw_ws10_da))
+            if u_rg is not None and v_rg is not None:
+                out["u10m"] = u_rg.astype(np.float32)
+                out["v10m"] = v_rg.astype(np.float32)
 
     # Coastline-preserving water-only interpolation for SST & sea/lake ice cover.
     # For drivers without a separate WTMP field (e.g. GFS 0.25-deg), derive ocean/lake SST cleanly
@@ -1375,17 +1765,21 @@ def regrid_surface_grib_to_echo(
                 sst_raw = sst_raw[0]
             if np.any(np.isfinite(sst_raw)) and float(np.nanmedian(sst_raw)) < 150.0:
                 sst_raw = sst_raw + 273.15
-            if use_tskin_as_sst:
+            if raw_land_da is not None:
                 land_raw = np.asarray(raw_land_da.values, dtype=np.float64)
                 while land_raw.ndim > 2:
                     land_raw = land_raw[0]
                 if land_raw.shape == sst_raw.shape:
                     if np.any(np.isfinite(land_raw)) and float(np.nanmax(land_raw)) > 1.5:
                         land_raw = land_raw * 0.01
-                    sst_raw = np.where(np.isfinite(land_raw) & (land_raw < 0.5), sst_raw, np.nan)
-                    has_sst = bool(np.any(np.isfinite(sst_raw)))
-            else:
-                has_sst = True
+                    masked_water = np.where(np.isfinite(land_raw) & (land_raw < 0.5), sst_raw, np.nan)
+                    if np.any(np.isfinite(masked_water)):
+                        sst_raw = masked_water
+                        has_sst = True
+                    elif not use_tskin_as_sst:
+                        has_sst = bool(np.any(np.isfinite(sst_raw)))
+            elif not use_tskin_as_sst:
+                has_sst = bool(np.any(np.isfinite(sst_raw)))
         else:
             sst_raw = np.full(s2_lat.shape, 277.0, dtype=np.float64)
         if raw_ice_da is not None:
@@ -1399,10 +1793,11 @@ def regrid_surface_grib_to_echo(
             ice_raw = np.zeros(s2_lat.shape, dtype=np.float64)
 
         if has_sst:
-            # Fill NaN SST on sea-ice covered water pixels with seawater freezing point (271.35 K)
-            # so coastline_preserving_lake_interp never pulls warm southern SST into frozen Hudson Bay!
+            # P12-PREP2: Clamp water SST under sea-ice (ice_raw > 0.1) to seawater freezing (271.35 K)
+            # whenever NaN or sub-freezing pack-ice skin temp (< 271.35 K) so coastline_preserving_lake_interp
+            # never drops pack-ice pixels or pulls warm southern SST into frozen Arctic/Hudson Bay!
             if raw_ice_da is not None and ice_raw.shape == s2_lat.shape:
-                sst_raw = np.where((~np.isfinite(sst_raw)) & (ice_raw > 0.1), 271.35, sst_raw)
+                sst_raw = np.where((ice_raw > 0.1) & ((~np.isfinite(sst_raw)) | (sst_raw < 271.35)), 271.35, sst_raw)
             # Crop global GDPS/GFS grid to destination bbox + 2 deg margin before KDTree
             in_box = (
                 (s2_lat >= float(np.min(q_lat)) - 2.0) & (s2_lat <= float(np.max(q_lat)) + 2.0) &
@@ -1569,6 +1964,367 @@ def fetch_glsea_sst(
     except Exception as exc:
         print(f"[echo-prep] Warning: NOAA GLERL GLSEA_ACSPO_GCS fetch failed ({exc}); using driver SST", flush=True)
         return None
+
+
+# High-resolution ocean SST & sea-ice mirrors (ordered by resolution & North American coverage)
+RIOPS_SST_ICE_MIRRORS: tuple[str, ...] = (
+    "https://dd.weather.gc.ca/model_riops/netcdf/forecast/polar_stereographic/2d",
+    "https://hpfx.collab.science.gc.ca/{ymd}/WXO-DD/model_riops/netcdf/forecast/polar_stereographic/2d",
+)
+OSTIA_ERDDAP_MIRRORS: tuple[str, ...] = (
+    "https://coastwatch.pfeg.noaa.gov/erddap/griddap/jplMURSST41.nc",
+    "https://coastwatch.pfeg.noaa.gov/erddap/griddap/ncdcOisst21Agg_LonPM180.nc",
+)
+
+
+def _read_sst_ice_netcdf(
+    nc_path: Path,
+    sst_names: tuple[str, ...] = ("votemper", "analysed_sst", "sst", "TMP_SFC"),
+    ice_names: tuple[str, ...] = ("iiceconc", "sea_ice_fraction", "ice", "ICEC_SFC"),
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None] | None:
+    """Read (lat_2d, lon_2d, sst_k_2d, ice_frac_2d_or_None) from a downloaded SST/ice NetCDF file."""
+    lat_arr = lon_arr = sst_raw = ice_raw = None
+    if xr is not None:
+        ds = xr.open_dataset(str(nc_path))
+        try:
+            for k in ("latitude", "lat", "nav_lat"):
+                if k in ds:
+                    lat_arr = np.asarray(ds[k].values, dtype=np.float64)
+                    break
+            for k in ("longitude", "lon", "nav_lon"):
+                if k in ds:
+                    lon_arr = np.asarray(ds[k].values, dtype=np.float64)
+                    break
+            for k in sst_names:
+                if k in ds:
+                    sst_raw = np.asarray(ds[k].values, dtype=np.float64)
+                    break
+            for k in ice_names:
+                if k in ds:
+                    ice_raw = np.asarray(ds[k].values, dtype=np.float64)
+                    break
+        finally:
+            ds.close()
+    else:
+        from netCDF4 import Dataset as _NC4Dataset
+        with _NC4Dataset(str(nc_path), "r") as ds:
+            vs = ds.variables
+            for k in ("latitude", "lat", "nav_lat"):
+                if k in vs:
+                    lat_arr = np.asarray(vs[k][:], dtype=np.float64)
+                    break
+            for k in ("longitude", "lon", "nav_lon"):
+                if k in vs:
+                    lon_arr = np.asarray(vs[k][:], dtype=np.float64)
+                    break
+            for k in sst_names:
+                if k in vs:
+                    sst_raw = np.asarray(vs[k][:], dtype=np.float64)
+                    break
+            for k in ice_names:
+                if k in vs:
+                    ice_raw = np.asarray(vs[k][:], dtype=np.float64)
+                    break
+
+    if lat_arr is None or lon_arr is None or sst_raw is None:
+        return None
+    while sst_raw.ndim > 2:
+        sst_raw = sst_raw[0]
+    if ice_raw is not None:
+        while ice_raw.ndim > 2:
+            ice_raw = ice_raw[0]
+    if lat_arr.ndim == 1 and lon_arr.ndim == 1:
+        if sst_raw.shape == (lon_arr.size, lat_arr.size) and sst_raw.shape != (lat_arr.size, lon_arr.size):
+            sst_raw = sst_raw.T
+            if ice_raw is not None:
+                ice_raw = ice_raw.T
+        lon_2d, lat_2d = np.meshgrid(lon_arr, lat_arr)
+    else:
+        lat_2d, lon_2d = lat_arr, lon_arr
+    lon_2d = ((lon_2d + 180.0) % 360.0) - 180.0
+
+    sst_clean = np.where((sst_raw > -5.0) & (sst_raw < 350.0), sst_raw, np.nan)
+    if not np.any(np.isfinite(sst_clean)):
+        return None
+    if float(np.nanmedian(sst_clean)) < 150.0:
+        sst_clean = np.where((sst_clean > -5.0) & (sst_clean < 45.0), sst_clean + 273.15, np.nan)
+    else:
+        sst_clean = np.where((sst_clean > 268.0) & (sst_clean < 318.0), sst_clean, np.nan)
+    if not np.any(np.isfinite(sst_clean)):
+        return None
+
+    ice_clean: np.ndarray | None = None
+    if ice_raw is not None and ice_raw.shape == sst_clean.shape:
+        ice_v = np.where(np.isfinite(ice_raw) & (ice_raw >= 0.0) & (ice_raw <= 105.0), ice_raw, np.nan)
+        if np.any(np.isfinite(ice_v)):
+            if float(np.nanmax(ice_v)) > 1.5:
+                ice_v = ice_v * 0.01
+            ice_clean = np.clip(ice_v, 0.0, 1.0)
+    return lat_2d, lon_2d, sst_clean, ice_clean
+
+
+def fetch_riops_sst_ice(
+    cycle_utc: datetime,
+    dst_lat: np.ndarray,
+    dst_lon: np.ndarray,
+    dst_land_mask: np.ndarray,
+    raw_dir: Path,
+    *,
+    fallback_sst_arr: np.ndarray | None = None,
+    fallback_ice_arr: np.ndarray | None = None,
+    timeout: int = 20,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Fetch ECCC RIOPS 1/12-deg (~6-9 km) ocean SST & sea-ice concentration (coastline-preserving)."""
+    if cKDTree is None:
+        return None
+    cyc = cycle_utc.astimezone(timezone.utc) if cycle_utc.tzinfo is not None else cycle_utc.replace(tzinfo=timezone.utc)
+    riops_hr = (cyc.hour // 6) * 6
+    riops_dt = cyc.replace(hour=riops_hr, minute=0, second=0, microsecond=0)
+    ymd = riops_dt.strftime("%Y%m%d")
+    hh = f"{riops_hr:02d}"
+    dst_nc = raw_dir / f"riops_sst_ice_{ymd}{hh}.nc"
+
+    if not (dst_nc.exists() and dst_nc.stat().st_size > 1024):
+        fname = f"{ymd}T{hh}Z_MSC_RIOPS_VOTEMPER_DBS-0.5m_PS5km_P000.nc"
+        downloaded = False
+        for mirror in RIOPS_SST_ICE_MIRRORS:
+            url = f"{mirror.format(ymd=ymd)}/{hh}/000/{fname}"
+            try:
+                download_file(url, dst_nc, timeout=timeout, retries=1)
+                downloaded = True
+                break
+            except Exception:
+                continue
+        if not downloaded:
+            return None
+
+    parsed = _read_sst_ice_netcdf(dst_nc)
+    if parsed is None:
+        return None
+    s_lat, s_lon, s_sst, s_ice = parsed
+    ice_in = s_ice if s_ice is not None else np.zeros_like(s_sst)
+    sst_out, ice_out, patched = coastline_preserving_lake_interp(
+        s_lat, s_lon, s_sst, ice_in,
+        dst_lat, dst_lon, dst_land_mask,
+        fallback_sst_k=278.0,
+        max_water_dist_deg=0.20,
+        fallback_sst_arr=fallback_sst_arr,
+        return_valid_mask=True,
+    )
+    if s_ice is None and fallback_ice_arr is not None:
+        ice_out = fallback_ice_arr.astype(np.float32, copy=True)
+    elif fallback_ice_arr is not None:
+        ice_out = np.where(patched, ice_out, fallback_ice_arr).astype(np.float32)
+    return sst_out.astype(np.float32), np.clip(ice_out, 0.0, 1.0).astype(np.float32), patched
+
+
+def fetch_rtg_ostia_sst_ice(
+    cycle_utc: datetime,
+    dst_lat: np.ndarray,
+    dst_lon: np.ndarray,
+    dst_land_mask: np.ndarray,
+    raw_dir: Path,
+    *,
+    fallback_sst_arr: np.ndarray | None = None,
+    fallback_ice_arr: np.ndarray | None = None,
+    timeout: int = 20,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Fetch NOAA RTG / MUR / OISST high-res global ocean SST & sea-ice via ERDDAP mirrors."""
+    if cKDTree is None:
+        return None
+    cyc = cycle_utc.astimezone(timezone.utc) if cycle_utc.tzinfo is not None else cycle_utc.replace(tzinfo=timezone.utc)
+    lat_min = max(-89.5, float(np.min(dst_lat)) - 0.5)
+    lat_max = min(89.5, float(np.max(dst_lat)) + 0.5)
+    lon_min = max(-179.5, float(np.min(dst_lon)) - 0.5)
+    lon_max = min(179.5, float(np.max(dst_lon)) + 0.5)
+    ymd = cyc.strftime("%Y%m%d")
+    dst_nc = raw_dir / f"rtg_ostia_sst_ice_{ymd}.nc"
+
+    if not (dst_nc.exists() and dst_nc.stat().st_size > 1024):
+        now_utc = datetime.now(timezone.utc)
+        tsel = f"({cyc.strftime('%Y-%m-%d')}T09:00:00Z)" if (now_utc - cyc).total_seconds() > 7 * 86400 else "(last)"
+        downloaded = False
+        for mirror in OSTIA_ERDDAP_MIRRORS:
+            if "jplMURSST41" in mirror:
+                q = f"?analysed_sst[{tsel}][({lat_min:.2f}):5:({lat_max:.2f})][({lon_min:.2f}):5:({lon_max:.2f})],sea_ice_fraction[{tsel}][({lat_min:.2f}):5:({lat_max:.2f})][({lon_min:.2f}):5:({lon_max:.2f})]"
+            else:
+                q = f"?sst[{tsel}][(0.0)][({lat_min:.2f}):({lat_max:.2f})][({lon_min:.2f}):({lon_max:.2f})],ice[{tsel}][(0.0)][({lat_min:.2f}):({lat_max:.2f})][({lon_min:.2f}):({lon_max:.2f})]"
+            try:
+                download_file(mirror + q, dst_nc, timeout=timeout, retries=1)
+                downloaded = True
+                break
+            except Exception:
+                continue
+        if not downloaded:
+            return None
+
+    parsed = _read_sst_ice_netcdf(dst_nc)
+    if parsed is None:
+        return None
+    s_lat, s_lon, s_sst, s_ice = parsed
+    ice_in = s_ice if s_ice is not None else np.zeros_like(s_sst)
+    sst_out, ice_out, patched = coastline_preserving_lake_interp(
+        s_lat, s_lon, s_sst, ice_in,
+        dst_lat, dst_lon, dst_land_mask,
+        fallback_sst_k=278.0,
+        max_water_dist_deg=0.135,
+        fallback_sst_arr=fallback_sst_arr,
+        return_valid_mask=True,
+    )
+    if s_ice is None and fallback_ice_arr is not None:
+        ice_out = fallback_ice_arr.astype(np.float32, copy=True)
+    elif fallback_ice_arr is not None:
+        ice_out = np.where(patched, ice_out, fallback_ice_arr).astype(np.float32)
+    return sst_out.astype(np.float32), np.clip(ice_out, 0.0, 1.0).astype(np.float32), patched
+
+
+def fetch_highres_sst_ice_cascade(
+    cycle_utc: datetime,
+    dst_lat: np.ndarray,
+    dst_lon: np.ndarray,
+    dst_land_mask: np.ndarray,
+    raw_dir: Path,
+    base_sst: np.ndarray,
+    base_ice: np.ndarray,
+    *,
+    h_topo: np.ndarray | None = None,
+    dx_km: float | None = None,
+    is_continental: bool = False,
+    timeout: int = 20,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Multi-source high-res SST & sea-ice cascade: ECCC RIOPS -> NOAA RTG/OSTIA -> GLSEA 1.3 km -> driver.
+
+    Global marine products (`RIOPS`, `NOAA RTG/OSTIA/jplMURSST41`) are strictly gated to ocean &
+    bridged sea-level tidal estuaries (`build_marine_water_mask`, `<= 15 km`) so `jplMURSST41`'s
+    ocean-OI-prior inland lake values (`mask==5`) never contaminate non-GLSEA continental lakes!
+    Returns `(sst_k, ice_frac, provenance)` with exact per-source cell counts and zero land bleed.
+    """
+    from static_geo import build_marine_water_mask
+
+    # v5.4.1 (#312): Patch SST onto ALL cells with open-water tile (land_mask < 0.99) so fractional
+    # coastal cells (0.50 <= lm < 0.99) receive real ocean/lake SST instead of the 277.5 K moat sentinel,
+    # while keeping marine/lake/ice classification strictly on dominant water (land_mask < 0.5).
+    lm_f = np.asarray(dst_land_mask, dtype=np.float32)
+    water_dom = lm_f < 0.5
+    water = lm_f < 0.99
+    sst_cur = np.asarray(base_sst, dtype=np.float32).copy()
+    ice_cur = np.clip(np.asarray(base_ice, dtype=np.float32).copy(), 0.0, 1.0)
+    provenance: dict[str, Any] = {
+        "sources": [],
+        "riops_cells": 0,
+        "rtg_ostia_cells": 0,
+        "glsea_cells": 0,
+        "driver_fallback_cells": int(np.sum(water)),
+    }
+    if not np.any(water):
+        return sst_cur, ice_cur, provenance
+
+    marine_water_dom = build_marine_water_mask(
+        dst_land_mask, h_topo, lat=dst_lat, lon=dst_lon, dx_km=dx_km, max_coastal_dist_km=15.0
+    )
+    # Include fractional coastal land cells (0.50 <= lm < 0.99) adjacent to marine water for SST patching
+    p_m = np.pad(marine_water_dom, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+    marine_dil = (
+        p_m[1:-1, 1:-1]
+        | p_m[:-2, 1:-1] | p_m[2:, 1:-1] | p_m[1:-1, :-2] | p_m[1:-1, 2:]
+        | p_m[:-2, :-2] | p_m[:-2, 2:] | p_m[2:, :-2] | p_m[2:, 2:]
+    )
+    marine_water = marine_water_dom | (water & (~water_dom) & marine_dil)
+    marine_land_mask = np.where(marine_water, np.float32(0.0), np.float32(1.0))
+    patched_any = np.zeros_like(water, dtype=bool)
+
+    # Tier 1: ECCC RIOPS 1/12-deg ocean SST + sea-ice (marine water & coastal fringe)
+    riops_res = None
+    if np.any(marine_water):
+        try:
+            riops_res = fetch_riops_sst_ice(
+                cycle_utc, dst_lat, dst_lon, marine_land_mask, raw_dir,
+                fallback_sst_arr=sst_cur, fallback_ice_arr=ice_cur, timeout=timeout,
+            )
+        except Exception as exc:
+            print(f"[echo-prep] Warning: RIOPS SST/ice skipped ({exc})", flush=True)
+    if riops_res is not None:
+        r_sst, r_ice, r_mask = riops_res
+        use_r = marine_water & r_mask
+        n_r = int(np.sum(use_r))
+        if n_r > 0:
+            sst_cur = np.where(use_r, r_sst, sst_cur).astype(np.float32)
+            ice_cur = np.where(use_r & water_dom, r_ice, ice_cur).astype(np.float32)
+            patched_any |= use_r
+            provenance["riops_cells"] = n_r
+            provenance["sources"].append("RIOPS_1_12deg")
+
+    # Tier 2: NOAA RTG / OSTIA / MUR global ocean fallback for remaining unpatched MARINE water cells
+    rem_marine = marine_water & (~patched_any)
+    if np.any(rem_marine):
+        rtg_res = None
+        try:
+            rtg_res = fetch_rtg_ostia_sst_ice(
+                cycle_utc, dst_lat, dst_lon, marine_land_mask, raw_dir,
+                fallback_sst_arr=sst_cur, fallback_ice_arr=ice_cur, timeout=timeout,
+            )
+        except Exception as exc:
+            print(f"[echo-prep] Warning: NOAA RTG/OSTIA SST/ice skipped ({exc})", flush=True)
+        if rtg_res is not None:
+            o_sst, o_ice, o_mask = rtg_res
+            use_o = rem_marine & o_mask
+            n_o = int(np.sum(use_o))
+            if n_o > 0:
+                sst_cur = np.where(use_o, o_sst, sst_cur).astype(np.float32)
+                ice_cur = np.where(use_o & water_dom, o_ice, ice_cur).astype(np.float32)
+                patched_any |= use_o
+                provenance["rtg_ostia_cells"] = n_o
+                provenance["sources"].append("NOAA_RTG_OSTIA")
+
+    # Tier 3: 1.3 km NOAA GLERL ACSPO GLSEA override over Great Lakes
+    gl_box = (dst_lat >= 41.0) & (dst_lat <= 49.5) & (dst_lon >= -93.0) & (dst_lon <= -75.5)
+    gl_water = water & gl_box
+    if np.any(gl_water):
+        try:
+            if not is_continental:
+                glsea_res = fetch_glsea_sst(
+                    cycle_utc, dst_lat, dst_lon, dst_land_mask, raw_dir,
+                    timeout=timeout, fallback_sst_arr=sst_cur, return_valid_mask=True,
+                )
+                if glsea_res is not None:
+                    gl_sst, gl_mask = glsea_res
+                    use_g = gl_water & gl_mask
+                    n_g = int(np.sum(use_g))
+                    if n_g > 0:
+                        sst_cur = np.where(use_g, gl_sst, sst_cur).astype(np.float32)
+                        patched_any |= use_g
+                        provenance["glsea_cells"] = n_g
+                        provenance["sources"].append("GLSEA_1p3km")
+            else:
+                jj_gl, ii_gl = np.where(gl_water)
+                j0g, j1g = int(jj_gl.min()), int(jj_gl.max()) + 1
+                i0g, i1g = int(ii_gl.min()), int(ii_gl.max()) + 1
+                glsea_res = fetch_glsea_sst(
+                    cycle_utc,
+                    dst_lat[j0g:j1g, i0g:i1g],
+                    dst_lon[j0g:j1g, i0g:i1g],
+                    dst_land_mask[j0g:j1g, i0g:i1g],
+                    raw_dir,
+                    timeout=timeout,
+                    fallback_sst_arr=sst_cur[j0g:j1g, i0g:i1g],
+                    return_valid_mask=True,
+                )
+                if glsea_res is not None:
+                    gl_sub, gl_m_sub = glsea_res
+                    use_sub = gl_water[j0g:j1g, i0g:i1g] & gl_m_sub
+                    n_g = int(np.sum(use_sub))
+                    if n_g > 0:
+                        sst_cur[j0g:j1g, i0g:i1g] = np.where(use_sub, gl_sub, sst_cur[j0g:j1g, i0g:i1g]).astype(np.float32)
+                        patched_any[j0g:j1g, i0g:i1g] |= use_sub
+                        provenance["glsea_cells"] = n_g
+                        provenance["sources"].append("GLSEA_1p3km")
+        except Exception as exc:
+            print(f"[echo-prep] Warning: GLSEA SST patch skipped ({exc})", flush=True)
+
+    provenance["driver_fallback_cells"] = int(np.sum(water & (~patched_any)))
+    if not provenance["sources"]:
+        provenance["sources"].append("DRIVER_BASELINE")
+    return sst_cur, np.where(water_dom, np.clip(ice_cur, 0.0, 1.0), 0.0).astype(np.float32), provenance
 
 
 def download_file(url: str, dst: Path, timeout: int = 60, retries: int = 3) -> Path:
@@ -1865,21 +2621,27 @@ def regrid_grib_to_echo(
             u_ms = _sample("u", 0.0)
             v_ms = _sample("v", 0.0)
     elif _find_var_ds("ws") is not None and _find_var_ds("wdir") is not None:
-        ws = _sample("ws", 0.0).astype(np.float64)
-        wd_rad = np.deg2rad(_sample("wdir", 0.0).astype(np.float64))
-        u_ms = (-ws * np.sin(wd_rad)).astype(np.float32)
-        v_ms = (-ws * np.cos(wd_rad)).astype(np.float32)
+        # P8-PREP1: Convert native (ws, wdir) to Cartesian (u, v) BEFORE spatial regridding!
+        ws_raw = _extract_3d("ws", 0.0)
+        wd_raw = _extract_3d("wdir", 0.0)
+        assert ws_raw is not None and wd_raw is not None
+        wd_rad = np.deg2rad(wd_raw.astype(np.float64))
+        u_ms = _sample_raw((-ws_raw * np.sin(wd_rad)).astype(np.float32))
+        v_ms = _sample_raw((-ws_raw * np.cos(wd_rad)).astype(np.float32))
     else:
         u_ms = _sample("u", 0.0)
         v_ms = _sample("v", 0.0)
     if _find_var_ds("q") is not None:
-        q_kg = _sample("q", 0.002)
+        # v5.4.2 (#339): ECHO core uses water-vapor mixing ratio r = q / (1 - q); driver GRIB2 q is specific humidity.
+        q_sp = np.clip(_sample("q", 0.002).astype(np.float64), 0.0, 0.04)
+        q_kg = (q_sp / np.maximum(1.0 - q_sp, 1.0e-6)).astype(np.float32)
     elif _find_var_ds("r") is not None:
         rh = np.clip(_sample("r", 50.0).astype(np.float64), 0.0, 100.0) * 0.01
         tc = t_k.astype(np.float64) - 273.15
         es = 611.2 * np.exp(17.67 * tc / np.maximum(30.0, tc + 243.5))
         e_v = np.minimum(0.5 * p_pa[:, None, None], rh * es)
-        q_kg = (0.62197 * e_v / np.maximum(1.0, p_pa[:, None, None] - 0.37803 * e_v)).astype(np.float32)
+        # v5.4.2 (#339): Mixing ratio r = 0.62197 * e / (p - e) (NOT specific humidity p - 0.37803 * e)
+        q_kg = (0.62197 * e_v / np.maximum(1.0, p_pa[:, None, None] - e_v)).astype(np.float32)
     else:
         q_kg = np.full((nlev, ny, nx), 0.002, dtype=np.float32)
 
@@ -1978,6 +2740,10 @@ def regrid_grib_to_echo(
         z_target, th_out, qv_out, np.asarray(zeta_s, dtype=np.float64), p_sfc_ref, ref_prof=ref_prof
     )
     pi_p_out = (pi_tot - pi_bar).astype(np.float32)
+    # P2-DA4: Exact reference-profile perturbation theta_p = theta - theta_bar(z_s) so coarse
+    # synoptic LBC interpolation never injects (dtheta/dz)*(z_syn - z_2km) terrain spikes!
+    th_bar_3d = np.interp(z_target, np.asarray(zeta_s, dtype=np.float64), used_prof[0])
+    theta_p_out = (th_out.astype(np.float64) - th_bar_3d).astype(np.float32)
 
     for d in ds_list:
         try:
@@ -1988,6 +2754,7 @@ def regrid_grib_to_echo(
         "u": u_out,
         "v": v_out,
         "theta": th_out,
+        "theta_p": theta_p_out,
         "qv": qv_out,
         "pi_p": pi_p_out,
         "p_sfc": p_sfc,
@@ -2092,13 +2859,13 @@ def build_synthetic_great_lakes_case(
 
 def extract_compact_lbc_slice(
     fields_3d: dict[str, np.ndarray],
-    n_rim: int = 4,
+    n_rim: int = 24,
     stride_syn: int = 8,
 ) -> dict[str, np.ndarray]:
     """Pack a full 3D (nz, ny_e, nx_e) driver slice into compact ECHO_COMPACT_LBC_V1 form:
-      - 4 lateral rim strips of width n_rim elements (W/E/S/N) for 4-wall Davies sponge
-      - Coarse synoptic interior grid subsampled by stride_syn (~96 km on 12 km NA lattice)
-        for native p = 0 modal spectral nudging (lambda > 2000 km).
+      - 4 lateral rim strips of width n_rim elements (W/E/S/N, default 24 == davies_width)
+      - Coarse synoptic interior grid subsampled by stride_syn for modal spectral nudging
+      - Includes perturbation `theta_p = theta - theta_bar(z_s)` when present (P2-DA4).
     """
     u = fields_3d["u"].astype(np.float32)
     nz, nye, nxe = u.shape
@@ -2111,7 +2878,11 @@ def extract_compact_lbc_slice(
     iy = np.rint(ys_idx).astype(int)
 
     out: dict[str, np.ndarray] = {}
-    var_names = ("u", "v", "theta", "qv", "pi_p") if "pi_p" in fields_3d else ("u", "v", "theta", "qv")
+    var_names = ["u", "v", "theta", "qv"]
+    if "theta_p" in fields_3d:
+        var_names.append("theta_p")
+    if "pi_p" in fields_3d:
+        var_names.append("pi_p")
     for name in var_names:
         arr = fields_3d[name].astype(np.float32)
         out[f"{name}_syn"] = arr[:, iy[:, None], ix[None, :]]
@@ -2127,7 +2898,7 @@ def extract_compact_lbc_slice(
 
 
 def estimate_compact_lbc_gb(
-    nx_e: int, ny_e: int, nz: int, n_rim: int = 4, stride_syn: int = 8, n_times: int = 41
+    nx_e: int, ny_e: int, nz: int, n_rim: int = 24, stride_syn: int = 8, n_times: int = 41
 ) -> float:
     """Return uncompressed FP32 GB size of a compact Rim + Coarse-Synoptic echo_lbc.nc."""
     nx_syn = max(2, (nx_e - 1) // max(1, stride_syn) + 1) if nx_e > 1 else 1
@@ -2233,3 +3004,258 @@ def build_synthetic_north_america_case(
         "source_model": "GDPS_10.0.0_SYNTHETIC" if member == 0 else f"GEPS_MEM{member:02d}_SYNTHETIC",
     }
     return init_fields, times_s, slices
+
+
+# ============================================================================
+# Wave 4.1: Multi-Member ECCC GEPS Per-Member LBC Pairing (member e -> GEPS e)
+# ============================================================================
+GEPS_NUM_MEMBERS = 21  # Control mbr000 + 20 perturbed members mbr001..mbr020
+FIREWORK_DATAMART_BASE = "https://dd.weather.gc.ca/today/model_raqdps-fw/10km"
+
+
+def pair_geps_member_id(
+    echo_member: int,
+    *,
+    n_geps_members: int = GEPS_NUM_MEMBERS,
+    include_control: bool = True,
+) -> int:
+    """Deterministically map ECHO ensemble member index e -> distinct ECCC GEPS member index.
+
+    Member 0 pairs with GEPS control (0) when include_control=True; members 1..20 map 1-to-1
+    to perturbed GEPS members 1..20 (wrapping cyclically only if n_ens > n_geps_members).
+    """
+    if echo_member < 0:
+        raise ValueError(f"echo_member must be >= 0, got {echo_member}")
+    if include_control:
+        return int(echo_member % max(1, n_geps_members))
+    n_pert = max(1, n_geps_members - 1)
+    return 1 + int(echo_member % n_pert)
+
+
+def build_geps_member_lbc_manifest(
+    cycle_utc: datetime,
+    n_ens: int,
+    lead_hours: Sequence[int],
+    out_dir: str | Path,
+    *,
+    include_control: bool = True,
+) -> dict[str, Any]:
+    """Build deterministic Wave 4.1 per-member ECCC GEPS LBC pairing manifest for n_ens members."""
+    if n_ens < 1:
+        raise ValueError("n_ens must be >= 1")
+    cyc = cycle_utc.astimezone(timezone.utc)
+    root = Path(out_dir)
+    leads = [int(h) for h in lead_hours]
+    members: list[dict[str, Any]] = []
+    for e in range(n_ens):
+        gm = pair_geps_member_id(e, include_control=include_control)
+        lbc_path = root / f"echo_lbc_m{e:02d}.nc"
+        grib_urls = [build_geps_grib_url(cyc, "TMP", "ISBL_0500", lh, member=gm) for lh in leads]
+        members.append({
+            "echo_member": int(e),
+            "geps_member": int(gm),
+            "geps_tag": f"mbr{gm:03d}",
+            "lbc_nc": str(lbc_path),
+            "sample_urls": grib_urls,
+        })
+    return {
+        "driver": "geps",
+        "cycle_utc": cyc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "n_ens": int(n_ens),
+        "lead_hours": leads,
+        "members": members,
+    }
+
+
+def fetch_geps_ensemble_lbcs(
+    cycle_utc: datetime,
+    n_ens: int,
+    lead_hours: Sequence[int],
+    raw_dir: str | Path,
+    *,
+    include_control: bool = True,
+    timeout: int = 60,
+    fetch_fn: Any = None,
+) -> dict[int, list[Path]]:
+    """Fetch multi-level ECCC GEPS GRIB2 files per paired ECHO member e -> GEPS member e.
+
+    Supports injectable `fetch_fn(driver, cycle_utc, lead_hr, raw_dir, member=gm, timeout=timeout)`
+    for deterministic offline verification without network access.
+    """
+    cyc = cycle_utc.astimezone(timezone.utc)
+    rdir = Path(raw_dir)
+    rdir.mkdir(parents=True, exist_ok=True)
+    fetcher = fetch_fn if fetch_fn is not None else fetch_eccc_multilevel_grib
+    per_member: dict[int, list[Path]] = {}
+    for e in range(n_ens):
+        gm = pair_geps_member_id(e, include_control=include_control)
+        member_dir = rdir / f"geps_m{gm:03d}"
+        member_dir.mkdir(parents=True, exist_ok=True)
+        files: list[Path] = []
+        for lh in lead_hours:
+            files.append(Path(fetcher("geps", cyc, int(lh), member_dir, member=gm, timeout=timeout)))
+        per_member[int(e)] = files
+    return per_member
+
+
+# ============================================================================
+# Wave 3.3B: ECCC FireWork / GOES ABI AOD + VIIRS FRP Wildfire Smoke Profile
+# ============================================================================
+def build_firework_grib_url(
+    cycle_utc: datetime,
+    var_code: str = "PM25",
+    level_code: str = "SFC",
+    lead_hr: int = 0,
+) -> str:
+    """Construct ECCC FireWork / RAQDPS 10 km smoke PM2.5 GRIB2 URL on MSC Datamart."""
+    cyc = cycle_utc.astimezone(timezone.utc)
+    hh = f"{cyc.hour:02d}"
+    stamp = cyc.strftime("%Y%m%dT%HZ")
+    fff = f"{int(lead_hr):03d}"
+    fname = f"{stamp}_MSC_RAQDPS-FW_{var_code}_{level_code}_RLatLon0.09_PT{fff}H.grib2"
+    return f"{FIREWORK_DATAMART_BASE}/{hh}/{fff}/{fname}"
+
+
+def build_firework_pm25_to_qsmoke(
+    pm25_ug_m3: np.ndarray,
+    rho_air: np.ndarray | float = 1.225,
+    max_qsmoke: float = 5.0e-5,
+) -> np.ndarray:
+    """Convert ECCC FireWork PM2.5 mass concentration [ug m^-3] -> ECHO q_smoke [kg kg^-1]."""
+    pm = np.asarray(pm25_ug_m3, dtype=np.float64)
+    rho = np.maximum(0.05, np.asarray(rho_air, dtype=np.float64))
+    clean = np.where(np.isfinite(pm) & (pm > 0.0), pm, 0.0)
+    q_s = np.clip((clean * 1.0e-9) / rho, 0.0, float(max_qsmoke))
+    return q_s.astype(np.float32)
+
+
+def compute_smoke_plume_rise_profile(
+    z_agl_3d: np.ndarray,
+    pblh_2d: np.ndarray,
+    aod_550_2d: np.ndarray,
+    frp_mw_2d: np.ndarray | None = None,
+    *,
+    rho_3d: np.ndarray | None = None,
+    dz_3d: np.ndarray | None = None,
+    mec_m2_g: float = 4.5,
+    max_aod: float = 4.0,
+    plume_top_cap_m: float = 6000.0,
+) -> np.ndarray:
+    """Build mass-conserving 3D q_smoke [kg kg^-1] vertical plume-rise profile from GOES AOD + VIIRS FRP.
+
+    Enforces exact W3.3B constraints:
+      - Bit-exact 0.0 q_smoke wherever aod_550 <= 0 or non-finite.
+      - Column AOD hard-capped at max_aod (default 4.0).
+      - Active flaming fires (VIIRS FRP > 0 MW) inject into a buoyant plume-rise envelope
+        z_top = clip(max(pblh, 1200 + 280 * FRP^0.4), 500, plume_top_cap_m) with an elevated
+        detrainment peak; aged/transported smoke (FRP == 0) mixes uniformly inside the PBL.
+      - Exact optical-depth integral: sum_k (rho_k * q_smoke_k * dz_k) * (mec_m2_g * 1000) == aod_eff.
+    """
+    z_agl = np.asarray(z_agl_3d, dtype=np.float64)
+    if z_agl.ndim != 3:
+        raise ValueError(f"Expected 3D z_agl_3d (nz, ny, nx), got {z_agl.shape}")
+    nz, ny, nx = z_agl.shape
+
+    aod = np.asarray(aod_550_2d, dtype=np.float64)
+    pblh = np.clip(np.asarray(pblh_2d, dtype=np.float64), 300.0, plume_top_cap_m)
+    if aod.shape != (ny, nx) or pblh.shape != (ny, nx):
+        raise ValueError(f"2D shape mismatch: aod={aod.shape}, pblh={pblh.shape}, expected {(ny, nx)}")
+
+    if frp_mw_2d is not None:
+        frp = np.where(np.isfinite(frp_mw_2d) & (frp_mw_2d > 0.0), np.asarray(frp_mw_2d, dtype=np.float64), 0.0)
+    else:
+        frp = np.zeros((ny, nx), dtype=np.float64)
+
+    if rho_3d is not None:
+        rho = np.maximum(0.05, np.asarray(rho_3d, dtype=np.float64))
+    else:
+        rho = 1.225 * np.exp(-np.maximum(0.0, z_agl) / 8500.0)
+
+    if dz_3d is not None:
+        dz = np.maximum(1.0, np.asarray(dz_3d, dtype=np.float64))
+    else:
+        dz = np.empty_like(z_agl)
+        if nz == 1:
+            dz[0] = np.maximum(100.0, 2.0 * z_agl[0])
+        else:
+            dz[0] = np.maximum(10.0, z_agl[1] - z_agl[0])
+            dz[-1] = np.maximum(10.0, z_agl[-1] - z_agl[-2])
+            if nz > 2:
+                dz[1:-1] = np.maximum(10.0, 0.5 * (z_agl[2:] - z_agl[:-2]))
+
+    aod_eff = np.where(np.isfinite(aod) & (aod > 0.0), np.minimum(aod, float(max_aod)), 0.0)
+    # Buoyant plume-rise ceiling from VIIRS FRP [MW] (Freitas-style power law bounded by plume_top_cap_m)
+    z_buoy = np.where(frp > 0.0, 1200.0 + 280.0 * np.power(np.maximum(frp, 0.0), 0.4), 0.0)
+    z_top = np.clip(np.maximum(pblh, z_buoy), 500.0, float(plume_top_cap_m))
+    has_fire = frp > 0.0
+
+    # Vertical normalized mass-weighting kernel w(k, j, i)
+    z_top_3 = z_top[None, :, :]
+    pbl_3 = pblh[None, :, :]
+    # Transported smoke: uniform within PBL with smooth Gaussian detrainment tail above PBL
+    w_pbl = np.where(z_agl <= pbl_3, 1.0, np.exp(-0.5 * ((z_agl - pbl_3) / np.maximum(150.0, 0.25 * pbl_3)) ** 2))
+    w_pbl = np.where(z_agl <= z_top_3 + 500.0, w_pbl, 0.0)
+    # Active flaming fire: parabolic/Gaussian plume core peaking near 0.65 * z_top (elevated injection!)
+    z_core = 0.65 * z_top_3
+    z_sig = np.maximum(250.0, 0.28 * z_top_3)
+    w_fire = np.where(
+        z_agl <= z_top_3,
+        0.25 + 0.75 * np.exp(-0.5 * ((z_agl - z_core) / z_sig) ** 2),
+        0.0,
+    )
+    w = np.where(has_fire[None, :, :], w_fire, w_pbl)
+    w = np.where(aod_eff[None, :, :] > 0.0, w, 0.0)
+
+    # Normalize column mass integral so sum_k(rho * q_smoke * dz) * mec_m2_kg == aod_eff exactly
+    mec_m2_kg = max(100.0, float(mec_m2_g) * 1000.0)
+    col_mass_target = aod_eff / mec_m2_kg  # [kg m^-2]
+    denom = np.sum(w * rho * dz, axis=0)
+    # Fallback to lowest level if z_agl[0] > z_top
+    fallback_k0 = (aod_eff > 0.0) & (denom <= 1.0e-12)
+    if np.any(fallback_k0):
+        w[0] = np.where(fallback_k0, 1.0, w[0])
+        denom = np.sum(w * rho * dz, axis=0)
+
+    scale = np.where((aod_eff > 0.0) & (denom > 1.0e-12), col_mass_target / np.maximum(denom, 1.0e-12), 0.0)
+    q_smoke = np.where(aod_eff[None, :, :] > 0.0, w * scale[None, :, :], 0.0)
+    return q_smoke.astype(np.float32)
+
+
+def initialize_smoke_field(
+    z_agl_3d: np.ndarray,
+    pblh_2d: np.ndarray,
+    *,
+    firework_pm25_3d: np.ndarray | None = None,
+    goes_aod_2d: np.ndarray | None = None,
+    viirs_frp_2d: np.ndarray | None = None,
+    rho_3d: np.ndarray | None = None,
+    dz_3d: np.ndarray | None = None,
+    max_aod: float = 4.0,
+) -> dict[str, Any]:
+    """Initialize 3D q_smoke [kg kg^-1] from ECCC FireWork PM2.5 (primary) or GOES AOD + VIIRS FRP."""
+    z_agl = np.asarray(z_agl_3d, dtype=np.float64)
+    nz, ny, nx = z_agl.shape
+    rho = (
+        np.maximum(0.05, np.asarray(rho_3d, dtype=np.float64))
+        if rho_3d is not None
+        else 1.225 * np.exp(-np.maximum(0.0, z_agl) / 8500.0)
+    )
+    if firework_pm25_3d is not None:
+        q_smoke = build_firework_pm25_to_qsmoke(firework_pm25_3d, rho_air=rho)
+        source = "ECCC_FIREWORK_PM25"
+    elif goes_aod_2d is not None:
+        q_smoke = compute_smoke_plume_rise_profile(
+            z_agl, pblh_2d, goes_aod_2d, viirs_frp_2d,
+            rho_3d=rho, dz_3d=dz_3d, max_aod=max_aod,
+        )
+        source = "GOES_AOD+VIIRS_FRP" if viirs_frp_2d is not None else "GOES_AOD"
+    else:
+        q_smoke = np.zeros((nz, ny, nx), dtype=np.float32)
+        source = "NONE"
+
+    return {
+        "q_smoke": q_smoke,
+        "source": source,
+        "max_q_smoke": float(np.max(q_smoke)),
+        "nonzero_cols": int(np.sum(np.any(q_smoke > 0.0, axis=0))),
+    }

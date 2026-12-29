@@ -148,9 +148,11 @@ Grid::Grid(const GridConfig& config)
         const double eta1    = 1.0 / static_cast<double>(nz);
         const double dz_unif = cfg.z_top * eta1;
         const double dz_pow  = cfg.z_top * std::pow(eta1, stretch);
+        // v5.4.0: High-resolution near-surface stretching (dz_0 = 20.0 m, z_1 = 10.0 m at
+        // nz=60, z_top=32 km, dz_stretch=2.2) so k=0 resolves the 10 m anemometer level directly.
         double dz_floor = (cfg.z_top >= 12000.0)
-                              ? std::max(25.0, std::min(50.0, 0.08 * dz_unif))
-                              : std::min(50.0, 0.08 * dz_unif);
+                              ? std::max(18.0, std::min(25.0, 0.0375 * dz_unif))
+                              : std::min(25.0, 0.0375 * dz_unif);
         dz_floor = std::min(dz_floor, dz_unif);
         if (dz_pow < dz_floor && dz_unif > dz_pow + 1.0e-12) {
             blend_a = std::max(0.0, std::min(1.0, (dz_unif - dz_floor) / (dz_unif - dz_pow)));
@@ -260,28 +262,21 @@ void Grid::rebuild_metrics() {
     Kokkos::deep_copy(h_topo1, h_h1_);
     Kokkos::deep_copy(h_topo2, h_h2_);
 
-    // Precompute high-pass subgrid terrain std-dev sigma_h [m] for Beljaars et al. (2004) TOFD
-    // (subtracts local resolved 2 km plane slope (hx, hy) so resolved ramps are never double-counted;
-    //  rebuilt automatically in Grid(), set_terrain(), and rebuild_metrics() so never stale).
+    // Precompute high-pass subgrid terrain std-dev sigma_h [m] for Beljaars et al. (2004) TOFD,
+    // Lott-Miller OGWD, and Jimenez-Dudhia (2012) valley ctopo (5x5 / ~8 km plane-detrended stencil:
+    // subtracts local resolved plane slope (hx, hy) with exact boundary-aware denominators so uniform
+    // tilted ramps yield exact 0.000000 m everywhere including borders).
     if (static_cast<int>(sigma_h.extent(0)) != ny_t || static_cast<int>(sigma_h.extent(1)) != nx_t) {
         sigma_h = View2D<Real>("grid.sigma_h", ny_t, nx_t);
     }
     auto h_sig = Kokkos::create_mirror_view(sigma_h);
     for (int jc = 0; jc < ny_t; ++jc) {
-        const int jm = (jc > 0) ? (jc - 1) : 0;
-        const int jp = (jc + 1 < ny_t) ? (jc + 1) : (ny_t - 1);
+        const int jm = std::max(0, jc - 2);
+        const int jp = std::min(ny_t - 1, jc + 2);
         for (int ic = 0; ic < nx_t; ++ic) {
-            const int im = (ic > 0) ? (ic - 1) : 0;
-            const int ip = (ic + 1 < nx_t) ? (ic + 1) : (nx_t - 1);
+            const int im = std::max(0, ic - 2);
+            const int ip = std::min(nx_t - 1, ic + 2);
             const float h_c = static_cast<float>(h_h(jc, ic));
-            if (h_c == 0.0f &&
-                static_cast<float>(h_h(jm, ic)) == 0.0f && static_cast<float>(h_h(jp, ic)) == 0.0f &&
-                static_cast<float>(h_h(jc, im)) == 0.0f && static_cast<float>(h_h(jc, ip)) == 0.0f &&
-                static_cast<float>(h_h(jm, im)) == 0.0f && static_cast<float>(h_h(jm, ip)) == 0.0f &&
-                static_cast<float>(h_h(jp, im)) == 0.0f && static_cast<float>(h_h(jp, ip)) == 0.0f) {
-                h_sig(jc, ic) = Real(0.0);
-                continue;
-            }
             const float hx = (ip > im) ? ((static_cast<float>(h_h(jc, ip)) - static_cast<float>(h_h(jc, im))) /
                                           static_cast<float>(ip - im))
                                        : 0.0f;
@@ -316,6 +311,8 @@ void Grid::rebuild_metrics() {
         }
     }
     Kokkos::deep_copy(sigma_h, h_sig);
+    h_sigma_h_ = h_sig;
+    rebuild_ogwd_index();
 
     // Precompute compact list of sloped interior columns (|grad h1| or |grad h2| >= 1e-6)
     // for zero-divergence PBL w_slope_project (skips 60-65% flat ocean/plains bit-identically;
@@ -435,6 +432,142 @@ void Grid::rebuild_metrics() {
     gy_w = {b1_w, b2_w, inv_2dy_s, h_topo1, h_topo2, ny_t, false};
 
     Kokkos::fence();
+}
+
+void Grid::rebuild_ogwd_index() {
+    const int ng_l = cfg.ng;
+    const int ny_l = cfg.ny;
+    const int nx_l = cfg.nx;
+    const int nz_l = cfg.nz;
+    const bool has_y_l = (ny_l > 1);
+
+    h_sigma_h_ = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, sigma_h);
+
+    std::vector<int> cj_vec, ci_vec;
+    std::vector<int> uj_vec, ui_vec;
+    std::vector<int> vj_vec, vi_vec;
+
+    for (int j = ng_l; j < ng_l + ny_l; ++j) {
+        for (int i = ng_l; i < ng_l + nx_l; ++i) {
+            if (static_cast<float>(h_sigma_h_(j, i)) > 10.0f) {
+                cj_vec.push_back(j);
+                ci_vec.push_back(i);
+            }
+        }
+        for (int i = ng_l; i < ng_l + nx_l + 1; ++i) {
+            const float sig_u = 0.5f * (static_cast<float>(h_sigma_h_(j, i - 1)) +
+                                        static_cast<float>(h_sigma_h_(j, i)));
+            if (sig_u > 10.0f) {
+                uj_vec.push_back(j);
+                ui_vec.push_back(i);
+            }
+        }
+    }
+    if (has_y_l) {
+        for (int j = ng_l; j < ng_l + ny_l + 1; ++j) {
+            for (int i = ng_l; i < ng_l + nx_l; ++i) {
+                const float sig_v = 0.5f * (static_cast<float>(h_sigma_h_(j - 1, i)) +
+                                            static_cast<float>(h_sigma_h_(j, i)));
+                if (sig_v > 10.0f) {
+                    vj_vec.push_back(j);
+                    vi_vec.push_back(i);
+                }
+            }
+        }
+    }
+
+    n_ogwd_cols   = static_cast<int>(cj_vec.size());
+    n_ogwd_u_cols = static_cast<int>(uj_vec.size());
+    n_ogwd_v_cols = static_cast<int>(vj_vec.size());
+    has_ogwd      = (n_ogwd_u_cols > 0 || n_ogwd_v_cols > 0);
+
+    auto upload_list = [](const char* lj, const char* li,
+                          const std::vector<int>& vj, const std::vector<int>& vi,
+                          View1D<int>& dj, View1D<int>& di) {
+        const int n = static_cast<int>(vj.size());
+        if (n > 0) {
+            dj = View1D<int>(lj, n);
+            di = View1D<int>(li, n);
+            auto hj = Kokkos::create_mirror_view(dj);
+            auto hi = Kokkos::create_mirror_view(di);
+            for (int s = 0; s < n; ++s) {
+                hj(s) = vj[static_cast<size_t>(s)];
+                hi(s) = vi[static_cast<size_t>(s)];
+            }
+            Kokkos::deep_copy(dj, hj);
+            Kokkos::deep_copy(di, hi);
+        } else {
+            dj = View1D<int>();
+            di = View1D<int>();
+        }
+    };
+
+    upload_list("grid.ogwd_j",   "grid.ogwd_i",   cj_vec, ci_vec, ogwd_j,   ogwd_i);
+    upload_list("grid.ogwd_u_j", "grid.ogwd_u_i", uj_vec, ui_vec, ogwd_u_j, ogwd_u_i);
+    upload_list("grid.ogwd_v_j", "grid.ogwd_v_i", vj_vec, vi_vec, ogwd_v_j, ogwd_v_i);
+
+    ogwd_bands.clear();
+    ogwd_max_band_u_cols = 0;
+    if (!has_ogwd) return;
+
+    // Cap compact u_new buffer at ~32 MiB (1 single band whenever n_ogwd_u_cols <= ~140k at nz=60,
+    // which means just 3 compact mountain-only launches total; huge continental grids use <= 6-8 bands).
+    const size_t bytes_per_col = static_cast<size_t>(std::max(1, nz_l)) * sizeof(Real);
+    const int max_band_cols = std::max(
+        nx_l + 1,
+        static_cast<int>((32u * 1024u * 1024u) / bytes_per_col));
+
+    if (n_ogwd_u_cols <= max_band_cols) {
+        OgwdBand band;
+        band.j0 = ng_l;
+        band.j1 = ng_l + ny_l;
+        band.u_begin = 0;
+        band.u_end = n_ogwd_u_cols;
+        band.v_begin = 0;
+        band.v_end = n_ogwd_v_cols;
+        band.next_needs_seam = false;
+        ogwd_bands.push_back(band);
+        ogwd_max_band_u_cols = n_ogwd_u_cols;
+        return;
+    }
+
+    int u_pos = 0;
+    int v_pos = 0;
+    int j_cur = ng_l;
+    while (j_cur < ng_l + ny_l) {
+        const int j0 = j_cur;
+        const int u_begin = u_pos;
+        const int v_begin = v_pos;
+        int u_cnt = 0;
+        while (j_cur < ng_l + ny_l) {
+            int row_u_end = u_pos;
+            while (row_u_end < n_ogwd_u_cols && uj_vec[static_cast<size_t>(row_u_end)] == j_cur) {
+                ++row_u_end;
+            }
+            const int row_u_cnt = row_u_end - u_pos;
+            if (j_cur > j0 && (u_cnt + row_u_cnt) > max_band_cols) break;
+            u_pos = row_u_end;
+            u_cnt += row_u_cnt;
+            ++j_cur;
+        }
+        const int j1 = j_cur;
+        const bool is_last = (j1 == ng_l + ny_l);
+        const int v_j_limit = is_last ? (ng_l + ny_l + 1) : j1;
+        while (v_pos < n_ogwd_v_cols && vj_vec[static_cast<size_t>(v_pos)] < v_j_limit) {
+            ++v_pos;
+        }
+        OgwdBand band;
+        band.j0 = j0;
+        band.j1 = j1;
+        band.u_begin = u_begin;
+        band.u_end = u_pos;
+        band.v_begin = v_begin;
+        band.v_end = v_pos;
+        band.next_needs_seam = (!is_last && v_pos < n_ogwd_v_cols &&
+                                vj_vec[static_cast<size_t>(v_pos)] == j1);
+        ogwd_bands.push_back(band);
+        if (u_cnt > ogwd_max_band_u_cols) ogwd_max_band_u_cols = u_cnt;
+    }
 }
 
 }  // namespace echo

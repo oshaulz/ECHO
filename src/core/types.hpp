@@ -30,8 +30,7 @@ struct BFloat16 {
         __nv_bfloat16 bf = __float2bfloat16_rn(f);
         bits = static_cast<uint16_t>(__bfloat16_as_ushort(bf));
 #else
-        uint32_t u = 0;
-        std::memcpy(&u, &f, sizeof(u));
+        const uint32_t u = Kokkos::bit_cast<uint32_t>(f);
         // Exact IEEE-754 round-to-nearest-even (preserving NaN)
         if ((u & 0x7fffffffu) > 0x7f800000u) {
             bits = static_cast<uint16_t>((u >> 16) | 0x0040u);
@@ -50,10 +49,8 @@ struct BFloat16 {
         __nv_bfloat16 bf = __ushort_as_bfloat16(bits);
         return __bfloat162float(bf);
 #else
-        uint32_t u = static_cast<uint32_t>(bits) << 16;
-        float f = 0.0f;
-        std::memcpy(&f, &u, sizeof(f));
-        return f;
+        const uint32_t u = static_cast<uint32_t>(bits) << 16;
+        return Kokkos::bit_cast<float>(u);
 #endif
     }
 
@@ -324,6 +321,31 @@ struct GridConfig {
         return cfg;
     }
 
+    // Exact HRRR-sized CONUS 2 km uniform domain (5,376 x 3,200 km, 258.05M cells, ~1.9x faster than hrrr_hrdps_2km)
+    static GridConfig hrrr_conus_2km(int ensemble_members = 1) {
+        GridConfig cfg = hrrr_hrdps_2km(ensemble_members);
+        cfg.nx = 2688;
+        cfg.ny = 1600;
+        cfg.ref_lat = 38.5;
+        cfg.ref_lon = -97.5;
+        cfg.truelat1 = 38.5;
+        cfg.truelat2 = 38.5;
+        return cfg;
+    }
+
+    // Canadian Severe Weather 2 km uniform domain (4,864 x 2,304 km, 168.1M cells, ~19 GiB / 4-member on 1x Blackwell):
+    // Covers Vancouver & Alberta Hail Alley across the Prairies, Great Lakes, ON/QC, and Maritimes + US Northern Plains inflow.
+    static GridConfig canada_severe_2km(int ensemble_members = 1) {
+        GridConfig cfg = hrrr_hrdps_2km(ensemble_members);
+        cfg.nx = 2432;
+        cfg.ny = 1152;
+        cfg.ref_lat = 49.5;
+        cfg.ref_lon = -92.0;
+        cfg.truelat1 = 44.0;
+        cfg.truelat2 = 56.0;
+        return cfg;
+    }
+
     ECHO_INLINE int nx_tot() const { return nx + 2 * ng; }
     ECHO_INLINE int ny_tot() const { return ny + 2 * ng; }
 };
@@ -386,6 +408,11 @@ struct GaleSettings {
     bool   enable_wet_p3_compaction = true;
     bool   enable_cuda_graphs       = true;
     bool   enable_hazards           = false;
+    bool   enable_ab2_traj          = true;  // 2nd-order AB2 horizontal trajectories (1.5*u^n - 0.5*u^{n-1}) using post-physics winds
+    double ab2_max_vram_gib         = 4.0;   // Auto-gate: disable AB2 history if FP32 (u+v) exceeds cap [GiB] (<0 unlimited, 0 disables)
+    bool   helm_warm_start          = true;  // HELM-P6: damped BF16 dphi_prev warm-start across consecutive steps
+    float  helm_warm_damp           = 0.8f;  // HELM-P6: damping factor alpha in x_0 = alpha * dphi_prev
+    int    cheb_outer_iters_warm    = 6;     // HELM-P6: warm-started outer Chebyshev iterations (cold uses cheb_outer_iters)
 };
 
 // Selectable dynamical core backend
@@ -415,6 +442,8 @@ struct ModelConfig {
     bool enable_spectral_nudging = false;
     double spectral_nudge_wavelength_m = 2000000.0; // Low-pass wavelength cutoff [m]
     double spectral_nudge_tau = 3600.0;             // Relaxation timescale [s]
+    Real spec_nudge_tau_s = Real(3600.0);           // W2.4 calibrated 4-day spectral nudging timescale [s]
+    bool spec_nudge_ens_mean_only = true;           // W2.4 ensemble-safe nudging (nudge mean only to preserve spread)
 
     // Physics switches
     bool enable_turbulence = true;
@@ -425,6 +454,7 @@ struct ModelConfig {
 
     bool enable_pbl_tke = false;     // Scale-aware 1.5-order TKE PBL + nonlocal implicit vertical mixing
     bool enable_surface = false;     // Revised MOST surface layer + Great Lakes water/ice tiling + 4-layer soil/snow
+    bool enable_surface_v5 = false;  // W3.1/W3.4 2-layer snowpack + 2-source canopy + FLake-lite + Urban Canopy
     bool enable_radiation = false;   // Custom 2-stream multi-band SW/LW radiation with P3 cloud optics
     double rad_dt = 300.0;           // Radiation update cadence [s] (default 5 min)
     int start_day_of_year = 15;      // Day of year [1..366] for solar zenith calculation
@@ -432,17 +462,25 @@ struct ModelConfig {
 
     bool enable_microphysics = false;
     bool enable_p3_ice = true;       // Enable P3 mixed-phase ice/rime physics (false = warm-rain only)
+    bool enable_p3_2cat_ice = false; // Stage-B 2-category P3 ice (Cat 1 snow/anvil + Cat 2 graupel/hail; 0 B VRAM when OFF)
+    bool enable_p3_3mom_ice = false; // W3.3A 3-moment P3 ice (prognostic 6th-moment Zi -> dynamic mu_i; 0 B VRAM when OFF)
     double p3_nc0 = 1.0e8;           // Prescribed cloud droplet concentration [kg^-1] (continental ~1e8)
+
+    // W3.3B opt-in 1-tracer wildfire smoke (0 B VRAM & 0-ULP identity when OFF)
+    bool enable_smoke_tracer = false; // Prognostic wildfire smoke mass mixing ratio q_smoke [kg kg^-1]
+    bool smoke_rad_feedback  = false; // Couple q_smoke into SW/LW Delta-Eddington radiation
+    bool smoke_ccn_feedback  = false; // Bounded concave Twomey CCN boost (<= 1.5e9 kg^-1) in P3 warm rain
 
     // Optional ECHO-PULSE meshless sub-grid physics (disabled by default)
     PulseConfig pulse;
 
-    // Ensemble stochastic physics (SPPT / SKEB)
+    // Ensemble stochastic physics (SPPT / SKEB / SPP)
     bool enable_sppt = false;
     double sppt_stddev = 0.25;       // SPPT tendency perturbation std dev
     double sppt_tau = 3600.0;        // Temporal AR(1) decorrelation timescale [s]
     bool enable_skeb = false;
     double skeb_amp = 0.002;         // SKEB kinetic energy backscatter amplitude [m s^-2]
+    bool enable_spp = false;         // W4.2 Stochastically Perturbed Parameterizations (bounded log-normal; 0 B when OFF)
     uint64_t rng_seed = 424242ULL;
 };
 

@@ -36,6 +36,24 @@ enum class ForecastCompression : int {
     Zstd    = 2   // Shuffle + Zstd level 1 (filter 32015, 4-8x faster; graceful fallback to deflate)
 };
 
+// Output variable profile for CF-1.10 ForecastWriter (IO-3: ~15 core vs ~56 full vars)
+enum class OutputProfile : int {
+    Full = 0,  // All ~56 operational diagnostic & severe/winter hazard variables (default)
+    Core = 1   // Lean ~15 core forecast variables (~3.5x smaller NetCDF-4)
+};
+
+// Plain runtime settings for Stochastically Perturbed Parameterizations (W4.2 SPP)
+struct SPPRunSettings {
+    bool enabled = false;
+    double tau_s = 3600.0;
+    double sigma_r_skin = 0.25;
+    double sigma_z0 = 0.25;
+    double sigma_edmf_ent = 0.22;
+    double sigma_p3_rime = 0.28;
+    double sigma_p3_auto = 0.30;
+    double log_cap = 0.336472;
+};
+
 // Plain runtime I/O & forecast horizon settings
 struct IORunSettings {
     std::string init_path;
@@ -51,6 +69,7 @@ struct IORunSettings {
     bool save_members = true;
     MembersExportMode members_mode = MembersExportMode::All;
     ForecastCompression compress = ForecastCompression::Deflate;
+    OutputProfile out_profile = OutputProfile::Full;
     int sync_interval = 4;  // nc_sync cadence in output frames (0 = sync only on close)
     double duration_s = 6.0 * 3600.0;
     double out_interval_s = 1800.0;
@@ -62,6 +81,7 @@ struct RunConfig {
     GridConfig grid = GridConfig::great_lakes_2km(16);
     ModelConfig model;
     LETKFRunSettings letkf;
+    SPPRunSettings spp;
     IORunSettings io;
 };
 
@@ -71,6 +91,7 @@ const char* to_string(PulseMode mode);
 const char* to_string(DycoreType dy);
 const char* to_string(MembersExportMode mode);
 const char* to_string(ForecastCompression comp);
+const char* to_string(OutputProfile prof);
 
 // Create a ready-to-run configuration from a named preset:
 //   "hrrr_hrdps_2km", "great_lakes_2km", "north_america_stretched_gl2km", "north_america_6to12km", "custom"

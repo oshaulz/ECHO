@@ -2,6 +2,7 @@
 
 #include "core/map_projection.hpp"
 #include "core/types.hpp"
+#include <vector>
 
 namespace echo {
 
@@ -123,6 +124,31 @@ struct Grid {
     View1D<int> sloped_i;  // (n_sloped_cols) global i in [ng, ng + nx)
     int n_sloped_cols = 0;
 
+    // Precomputed compact lists of mountain-only OGWD columns (sigma_h > 10 m) for
+    // zero-divergence, zero-sync Lott-Miller OGWD (0 B slab & 0 launches when !has_ogwd).
+    struct OgwdBand {
+        int j0 = 0;       // First interior u-row in band
+        int j1 = 0;       // One-past-last interior u-row in band
+        int u_begin = 0;  // Start index in ogwd_u_{j,i}
+        int u_end = 0;    // End index in ogwd_u_{j,i}
+        int v_begin = 0;  // Start index in ogwd_v_{j,i}
+        int v_end = 0;    // End index in ogwd_v_{j,i}
+        bool next_needs_seam = false;  // True if next band has v-faces on row j == j1
+    };
+    View1D<int> ogwd_j;    // (n_ogwd_cols)   interior cell j with sigma_h(j, i) > 10 m
+    View1D<int> ogwd_i;    // (n_ogwd_cols)   interior cell i with sigma_h(j, i) > 10 m
+    int n_ogwd_cols = 0;
+    View1D<int> ogwd_u_j;  // (n_ogwd_u_cols) u-face j in [ng, ng + ny) with sig_u > 10 m
+    View1D<int> ogwd_u_i;  // (n_ogwd_u_cols) u-face i in [ng, ng + nx + 1)
+    int n_ogwd_u_cols = 0;
+    View1D<int> ogwd_v_j;  // (n_ogwd_v_cols) v-face j in [ng, ng + ny + 1) with sig_v > 10 m
+    View1D<int> ogwd_v_i;  // (n_ogwd_v_cols) v-face i in [ng, ng + nx)
+    int n_ogwd_v_cols = 0;
+    bool has_ogwd = false;
+    std::vector<OgwdBand> ogwd_bands;
+    int ogwd_max_band_u_cols = 0;
+    HostView2D<Real> h_sigma_h_;
+
     // Zero-VRAM on-the-fly 3D SLEVE physical heights & metric functors (same operator()(k,j,i) API!)
     MetricView z_w;      // (nz + 1, ny_tot, nx_tot) physical height of w-levels [m]
     MetricView z_s;      // (nz,     ny_tot, nx_tot) physical height of scalar-levels [m]
@@ -159,6 +185,9 @@ struct Grid {
 
     // Rebuild SLEVE 2D terrain split & 1D basis metrics from current h_topo
     void rebuild_metrics();
+
+    // Rebuild cached mountain-only OGWD compact index lists & bands from current sigma_h
+    void rebuild_ogwd_index();
 
     // Device-inline on-the-fly analytic SLEVE height z(zeta, h1, h2) and metric Jacobian dz/dzeta
     ECHO_INLINE static Real eval_sleve_z(Real zeta, Real z_top, Real h1, Real h2,

@@ -74,8 +74,9 @@ void DomainDecomp::allocate_buffers(const GridConfig& local_cfg) {
 }
 
 GridConfig DomainDecomp::init(const GridConfig& global_cfg, int px_req, int py_req, bool gpu_aware) {
-    gpu_aware_ = gpu_aware;
-    local_cfg_ = global_cfg;
+    gpu_aware_  = gpu_aware;
+    global_cfg_ = global_cfg;
+    local_cfg_  = global_cfg;
 
 #if defined(ECHO_ENABLE_MPI) && (ECHO_ENABLE_MPI == 1)
     int initialized = 0;
@@ -133,7 +134,8 @@ GridConfig DomainDecomp::init(const GridConfig& global_cfg, int px_req, int py_r
     return local_cfg_;
 }
 
-void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
+template <typename Scalar>
+void DomainDecomp::exchange_halos_4d_typed(View4D<Scalar>& field, int width) const {
 #if defined(ECHO_ENABLE_MPI) && (ECHO_ENABLE_MPI == 1)
     if (size_ <= 1 || cart_comm_ == MPI_COMM_NULL) return;
 
@@ -145,19 +147,28 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
     const int ny = ny_tot - 2 * ng;
     const int nx = nx_tot - 2 * ng;
     const int w  = std::max(1, std::min(ng, width));
+    const MPI_Datatype mpi_real = (sizeof(Real) == 8) ? MPI_DOUBLE : MPI_FLOAT;
 
-    // Phase 1: West / East exchange (packs contiguous strips of width w along x)
+    // Phase 1: West / East exchange (packs contiguous strips of width w along x; lossless FP32 wire for BF16!)
     if (px_ > 1) {
-        const int count_x = ne * nz * ny * w;
+        const size_t count_x_sz = static_cast<size_t>(ne) * static_cast<size_t>(nz) *
+                                  static_cast<size_t>(ny) * static_cast<size_t>(w);
+        const int count_x = static_cast<int>(count_x_sz);
+        if (send_w_.size() < count_x_sz) {
+            send_w_ = View1D<Real>("mpi.send_w", count_x_sz);
+            send_e_ = View1D<Real>("mpi.send_e", count_x_sz);
+            recv_w_ = View1D<Real>("mpi.recv_w", count_x_sz);
+            recv_e_ = View1D<Real>("mpi.recv_e", count_x_sz);
+        }
         auto sw = send_w_, se = send_e_, rw = recv_w_, re = recv_e_;
 
         Kokkos::parallel_for(
             "mpi.pack_x",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, ny, w}),
+            make_policy_4d({0, 0, 0, 0}, {ne, nz, ny, w}),
             KOKKOS_LAMBDA(int e, int k, int j, int g) {
                 int idx = ((e * nz + k) * ny + j) * w + g;
-                sw(idx) = field(e, k, ng + j, ng + g);
-                se(idx) = field(e, k, ng + j, ng + nx - w + g);
+                sw(idx) = static_cast<Real>(field(e, k, ng + j, ng + g));
+                se(idx) = static_cast<Real>(field(e, k, ng + j, ng + nx - w + g));
             });
         Kokkos::fence();
 
@@ -165,12 +176,12 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
         int nreq = 0;
         if (gpu_aware_) {
             if (rank_w_ != MPI_PROC_NULL) {
-                MPI_Irecv(rw.data(), count_x, MPI_FLOAT, rank_w_, 101, cart_comm_, &reqs[nreq++]);
-                MPI_Isend(sw.data(), count_x, MPI_FLOAT, rank_w_, 102, cart_comm_, &reqs[nreq++]);
+                MPI_Irecv(rw.data(), count_x, mpi_real, rank_w_, 101, cart_comm_, &reqs[nreq++]);
+                MPI_Isend(sw.data(), count_x, mpi_real, rank_w_, 102, cart_comm_, &reqs[nreq++]);
             }
             if (rank_e_ != MPI_PROC_NULL) {
-                MPI_Irecv(re.data(), count_x, MPI_FLOAT, rank_e_, 102, cart_comm_, &reqs[nreq++]);
-                MPI_Isend(se.data(), count_x, MPI_FLOAT, rank_e_, 101, cart_comm_, &reqs[nreq++]);
+                MPI_Irecv(re.data(), count_x, mpi_real, rank_e_, 102, cart_comm_, &reqs[nreq++]);
+                MPI_Isend(se.data(), count_x, mpi_real, rank_e_, 101, cart_comm_, &reqs[nreq++]);
             }
             MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
         } else {
@@ -179,12 +190,12 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
             auto h_rw = Kokkos::create_mirror_view(rw);
             auto h_re = Kokkos::create_mirror_view(re);
             if (rank_w_ != MPI_PROC_NULL) {
-                MPI_Irecv(h_rw.data(), count_x, MPI_FLOAT, rank_w_, 101, cart_comm_, &reqs[nreq++]);
-                MPI_Isend(h_sw.data(), count_x, MPI_FLOAT, rank_w_, 102, cart_comm_, &reqs[nreq++]);
+                MPI_Irecv(h_rw.data(), count_x, mpi_real, rank_w_, 101, cart_comm_, &reqs[nreq++]);
+                MPI_Isend(h_sw.data(), count_x, mpi_real, rank_w_, 102, cart_comm_, &reqs[nreq++]);
             }
             if (rank_e_ != MPI_PROC_NULL) {
-                MPI_Irecv(h_re.data(), count_x, MPI_FLOAT, rank_e_, 102, cart_comm_, &reqs[nreq++]);
-                MPI_Isend(h_se.data(), count_x, MPI_FLOAT, rank_e_, 101, cart_comm_, &reqs[nreq++]);
+                MPI_Irecv(h_re.data(), count_x, mpi_real, rank_e_, 102, cart_comm_, &reqs[nreq++]);
+                MPI_Isend(h_se.data(), count_x, mpi_real, rank_e_, 101, cart_comm_, &reqs[nreq++]);
             }
             MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
             Kokkos::deep_copy(rw, h_rw);
@@ -195,26 +206,34 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
         const bool has_e = (rank_e_ != MPI_PROC_NULL);
         Kokkos::parallel_for(
             "mpi.unpack_x",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, ny, w}),
+            make_policy_4d({0, 0, 0, 0}, {ne, nz, ny, w}),
             KOKKOS_LAMBDA(int e, int k, int j, int g) {
                 int idx = ((e * nz + k) * ny + j) * w + g;
-                if (has_w) field(e, k, ng + j, ng - w + g) = rw(idx);
-                if (has_e) field(e, k, ng + j, ng + nx + g) = re(idx);
+                if (has_w) field(e, k, ng + j, ng - w + g) = Scalar(rw(idx));
+                if (has_e) field(e, k, ng + j, ng + nx + g) = Scalar(re(idx));
             });
     }
 
     // Phase 2: South / North exchange (includes corners already populated by W/E exchange!)
     if (py_ > 1) {
-        const int count_y = ne * nz * w * nx_tot;
+        const size_t count_y_sz = static_cast<size_t>(ne) * static_cast<size_t>(nz) *
+                                  static_cast<size_t>(w) * static_cast<size_t>(nx_tot);
+        const int count_y = static_cast<int>(count_y_sz);
+        if (send_s_.size() < count_y_sz) {
+            send_s_ = View1D<Real>("mpi.send_s", count_y_sz);
+            send_n_ = View1D<Real>("mpi.send_n", count_y_sz);
+            recv_s_ = View1D<Real>("mpi.recv_s", count_y_sz);
+            recv_n_ = View1D<Real>("mpi.recv_n", count_y_sz);
+        }
         auto ss = send_s_, sn = send_n_, rs = recv_s_, rn = recv_n_;
 
         Kokkos::parallel_for(
             "mpi.pack_y",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, w, nx_tot}),
+            make_policy_4d({0, 0, 0, 0}, {ne, nz, w, nx_tot}),
             KOKKOS_LAMBDA(int e, int k, int g, int i) {
                 int idx = ((e * nz + k) * w + g) * nx_tot + i;
-                ss(idx) = field(e, k, ng + g, i);
-                sn(idx) = field(e, k, ng + ny - w + g, i);
+                ss(idx) = static_cast<Real>(field(e, k, ng + g, i));
+                sn(idx) = static_cast<Real>(field(e, k, ng + ny - w + g, i));
             });
         Kokkos::fence();
 
@@ -222,12 +241,12 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
         int nreq = 0;
         if (gpu_aware_) {
             if (rank_s_ != MPI_PROC_NULL) {
-                MPI_Irecv(rs.data(), count_y, MPI_FLOAT, rank_s_, 201, cart_comm_, &reqs[nreq++]);
-                MPI_Isend(ss.data(), count_y, MPI_FLOAT, rank_s_, 202, cart_comm_, &reqs[nreq++]);
+                MPI_Irecv(rs.data(), count_y, mpi_real, rank_s_, 201, cart_comm_, &reqs[nreq++]);
+                MPI_Isend(ss.data(), count_y, mpi_real, rank_s_, 202, cart_comm_, &reqs[nreq++]);
             }
             if (rank_n_ != MPI_PROC_NULL) {
-                MPI_Irecv(rn.data(), count_y, MPI_FLOAT, rank_n_, 202, cart_comm_, &reqs[nreq++]);
-                MPI_Isend(sn.data(), count_y, MPI_FLOAT, rank_n_, 201, cart_comm_, &reqs[nreq++]);
+                MPI_Irecv(rn.data(), count_y, mpi_real, rank_n_, 202, cart_comm_, &reqs[nreq++]);
+                MPI_Isend(sn.data(), count_y, mpi_real, rank_n_, 201, cart_comm_, &reqs[nreq++]);
             }
             MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
         } else {
@@ -236,12 +255,12 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
             auto h_rs = Kokkos::create_mirror_view(rs);
             auto h_rn = Kokkos::create_mirror_view(rn);
             if (rank_s_ != MPI_PROC_NULL) {
-                MPI_Irecv(h_rs.data(), count_y, MPI_FLOAT, rank_s_, 201, cart_comm_, &reqs[nreq++]);
-                MPI_Isend(h_ss.data(), count_y, MPI_FLOAT, rank_s_, 202, cart_comm_, &reqs[nreq++]);
+                MPI_Irecv(h_rs.data(), count_y, mpi_real, rank_s_, 201, cart_comm_, &reqs[nreq++]);
+                MPI_Isend(h_ss.data(), count_y, mpi_real, rank_s_, 202, cart_comm_, &reqs[nreq++]);
             }
             if (rank_n_ != MPI_PROC_NULL) {
-                MPI_Irecv(h_rn.data(), count_y, MPI_FLOAT, rank_n_, 202, cart_comm_, &reqs[nreq++]);
-                MPI_Isend(h_sn.data(), count_y, MPI_FLOAT, rank_n_, 201, cart_comm_, &reqs[nreq++]);
+                MPI_Irecv(h_rn.data(), count_y, mpi_real, rank_n_, 202, cart_comm_, &reqs[nreq++]);
+                MPI_Isend(h_sn.data(), count_y, mpi_real, rank_n_, 201, cart_comm_, &reqs[nreq++]);
             }
             MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
             Kokkos::deep_copy(rs, h_rs);
@@ -252,11 +271,11 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
         const bool has_n = (rank_n_ != MPI_PROC_NULL);
         Kokkos::parallel_for(
             "mpi.unpack_y",
-            Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>({0, 0, 0, 0}, {ne, nz, w, nx_tot}),
+            make_policy_4d({0, 0, 0, 0}, {ne, nz, w, nx_tot}),
             KOKKOS_LAMBDA(int e, int k, int g, int i) {
                 int idx = ((e * nz + k) * w + g) * nx_tot + i;
-                if (has_s) field(e, k, ng - w + g, i) = rs(idx);
-                if (has_n) field(e, k, ng + ny + g, i) = rn(idx);
+                if (has_s) field(e, k, ng - w + g, i) = Scalar(rs(idx));
+                if (has_n) field(e, k, ng + ny + g, i) = Scalar(rn(idx));
             });
     }
 #else
@@ -264,6 +283,16 @@ void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
     (void)width;
 #endif
 }
+
+void DomainDecomp::exchange_halos_4d(View4D<Real>& field, int width) const {
+    exchange_halos_4d_typed(field, width);
+}
+
+#if defined(ECHO_USE_BF16_STORAGE) && (ECHO_USE_BF16_STORAGE == 1)
+void DomainDecomp::exchange_halos_4d(View4D<StorageReal>& field, int width) const {
+    exchange_halos_4d_typed(field, width);
+}
+#endif
 
 double DomainDecomp::allreduce_max(double local_val) const {
 #if defined(ECHO_ENABLE_MPI) && (ECHO_ENABLE_MPI == 1)
@@ -285,6 +314,17 @@ double DomainDecomp::allreduce_sum(double local_val) const {
     }
 #endif
     return local_val;
+}
+
+void DomainDecomp::allreduce_sum_array(double* data, size_t count) const {
+#if defined(ECHO_ENABLE_MPI) && (ECHO_ENABLE_MPI == 1)
+    if (size_ > 1 && cart_comm_ != MPI_COMM_NULL && data != nullptr && count > 0) {
+        MPI_Allreduce(MPI_IN_PLACE, data, static_cast<int>(count), MPI_DOUBLE, MPI_SUM, cart_comm_);
+    }
+#else
+    (void)data;
+    (void)count;
+#endif
 }
 
 }  // namespace echo::mpi

@@ -34,7 +34,7 @@ Diagnostics compute_diagnostics(const Grid& grid, const ReferenceState& ref,
 
     Kokkos::parallel_reduce(
         "diag.max_w",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, ng, ng}, {nz + 1, ng + ny, ng + nx}),
+        make_policy_3d({0, ng, ng}, {nz + 1, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int k, int j, int i, double& lmax) {
             double v = Kokkos::abs(static_cast<double>(w(member, k, j, i)));
             if (v > lmax) lmax = v;
@@ -43,7 +43,7 @@ Diagnostics compute_diagnostics(const Grid& grid, const ReferenceState& ref,
 
     Kokkos::parallel_reduce(
         "diag.max_u",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, ng, ng}, {nz, ng + ny, ng + nx + 1}),
+        make_policy_3d({0, ng, ng}, {nz, ng + ny, ng + nx + 1}),
         KOKKOS_LAMBDA(int k, int j, int i, double& lmax) {
             double v = Kokkos::abs(static_cast<double>(u(member, k, j, i)));
             if (v > lmax) lmax = v;
@@ -52,7 +52,7 @@ Diagnostics compute_diagnostics(const Grid& grid, const ReferenceState& ref,
 
     Kokkos::parallel_reduce(
         "diag.min_th",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, ng, ng}, {nz, ng + ny, ng + nx}),
+        make_policy_3d({0, ng, ng}, {nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int k, int j, int i, double& lmin) {
             double v = static_cast<double>(thp(member, k, j, i));
             if (v < lmin) lmin = v;
@@ -61,7 +61,7 @@ Diagnostics compute_diagnostics(const Grid& grid, const ReferenceState& ref,
 
     Kokkos::parallel_reduce(
         "diag.max_th",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, ng, ng}, {nz, ng + ny, ng + nx}),
+        make_policy_3d({0, ng, ng}, {nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int k, int j, int i, double& lmax) {
             double v = static_cast<double>(thp(member, k, j, i));
             if (v > lmax) lmax = v;
@@ -70,39 +70,39 @@ Diagnostics compute_diagnostics(const Grid& grid, const ReferenceState& ref,
 
     Kokkos::parallel_reduce(
         "diag.max_qc",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, ng, ng}, {nz, ng + ny, ng + nx}),
+        make_policy_3d({0, ng, ng}, {nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int k, int j, int i, double& lmax) {
-            double v = static_cast<double>(qc(member, k, j, i));
+            double v = static_cast<double>(static_cast<float>(qc(member, k, j, i)));
             if (v > lmax) lmax = v;
         },
         Kokkos::Max<double>(diag.max_qc));
 
     Kokkos::parallel_reduce(
         "diag.max_qr",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, ng, ng}, {nz, ng + ny, ng + nx}),
+        make_policy_3d({0, ng, ng}, {nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int k, int j, int i, double& lmax) {
-            double v = static_cast<double>(qr(member, k, j, i));
+            double v = static_cast<double>(static_cast<float>(qr(member, k, j, i)));
             if (v > lmax) lmax = v;
         },
         Kokkos::Max<double>(diag.max_qr));
 
     Kokkos::parallel_reduce(
         "diag.max_qi",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, ng, ng}, {nz, ng + ny, ng + nx}),
+        make_policy_3d({0, ng, ng}, {nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int k, int j, int i, double& lmax) {
-            double v = static_cast<double>(qi(member, k, j, i));
+            double v = static_cast<double>(static_cast<float>(qi(member, k, j, i)));
             if (v > lmax) lmax = v;
         },
         Kokkos::Max<double>(diag.max_qi));
 
     Kokkos::parallel_reduce(
         "diag.water_mass",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, ng, ng}, {nz, ng + ny, ng + nx}),
+        make_policy_3d({0, ng, ng}, {nz, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int k, int j, int i, double& lsum) {
             double qt = static_cast<double>(qv(member, k, j, i)) +
-                        static_cast<double>(qc(member, k, j, i)) +
-                        static_cast<double>(qr(member, k, j, i)) +
-                        static_cast<double>(qi(member, k, j, i));
+                        static_cast<double>(static_cast<float>(qc(member, k, j, i))) +
+                        static_cast<double>(static_cast<float>(qr(member, k, j, i))) +
+                        static_cast<double>(static_cast<float>(qi(member, k, j, i)));
             lsum += qt * static_cast<double>(rho_bar(k, j, i)) *
                     static_cast<double>(dz_s(k, j, i)) * dA;
         },
@@ -110,7 +110,8 @@ Diagnostics compute_diagnostics(const Grid& grid, const ReferenceState& ref,
 
     Kokkos::parallel_reduce(
         "diag.precip_mass",
-        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({ng, ng}, {ng + ny, ng + nx}),
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+            {ng, ng}, {ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int j, int i, double& lsum) {
             lsum += (static_cast<double>(pr_r(member, j, i)) +
                      static_cast<double>(pr_i(member, j, i))) * dA;
@@ -167,9 +168,9 @@ bool write_netcdf_snapshot(const std::string& path, const Grid& grid,
             for (int j = 0; j < ny; ++j) {
                 for (int i = 0; i < nx; ++i) {
                     size_t idx = (static_cast<size_t>(k) * ny + j) * nx + i;
-                    buf3[idx] = avg_w ? 0.5f * (hv(member, k, j + ng, i + ng) +
-                                                hv(member, k + 1, j + ng, i + ng))
-                                      : hv(member, k, j + ng, i + ng);
+                    buf3[idx] = avg_w ? 0.5f * (static_cast<float>(hv(member, k, j + ng, i + ng)) +
+                                                static_cast<float>(hv(member, k + 1, j + ng, i + ng)))
+                                      : static_cast<float>(hv(member, k, j + ng, i + ng));
                 }
             }
         }

@@ -30,10 +30,14 @@ public:
     // Non-blocking 2D halo exchange for any 4D (ne, nz, ny_tot, nx_tot) scalar field
     // width = 1 (acoustic/turbulence halos) or ng (WENO5 halos)
     void exchange_halos_4d(View4D<Real>& field, int width = 3) const;
+#if defined(ECHO_USE_BF16_STORAGE) && (ECHO_USE_BF16_STORAGE == 1)
+    void exchange_halos_4d(View4D<StorageReal>& field, int width = 3) const;
+#endif
 
     // Global reductions across all MPI ranks (no-op passthrough in single-rank / non-MPI builds)
     double allreduce_max(double local_val) const;
     double allreduce_sum(double local_val) const;
+    void   allreduce_sum_array(double* data, size_t count) const;
 
     int rank() const { return rank_; }
     int size() const { return size_; }
@@ -43,11 +47,18 @@ public:
     int coord_y() const { return cy_; }
     int i_start() const { return i_start_; }
     int j_start() const { return j_start_; }
+    int global_nx() const { return global_cfg_.nx; }
+    int global_ny() const { return global_cfg_.ny; }
+    const GridConfig& global_cfg() const { return global_cfg_; }
     bool is_west_edge() const { return is_west_edge_; }
     bool is_east_edge() const { return is_east_edge_; }
     bool is_south_edge() const { return is_south_edge_; }
     bool is_north_edge() const { return is_north_edge_; }
     bool is_distributed() const { return size_ > 1; }
+
+    // Public for NVCC cudafe++ extended-lambda parent-function access rule under ECHO_ENABLE_MPI=1
+    template <typename Scalar>
+    void exchange_halos_4d_typed(View4D<Scalar>& field, int width) const;
 
 private:
     void allocate_buffers(const GridConfig& local_cfg);
@@ -60,6 +71,7 @@ private:
     bool is_west_edge_ = true, is_east_edge_ = true;
     bool is_south_edge_ = true, is_north_edge_ = true;
     bool gpu_aware_ = true;
+    GridConfig global_cfg_{};
     GridConfig local_cfg_{};
 
 #if defined(ECHO_ENABLE_MPI) && (ECHO_ENABLE_MPI == 1)

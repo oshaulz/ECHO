@@ -18,11 +18,11 @@ dt = 60.0
 n_acoustic = 1
 rayleigh_depth = 6000.0
 rayleigh_tau = 300.0
-davies_width = 10
-davies_tau = 180.0
+davies_width = 24
+davies_tau = 200.0
 enable_spectral_nudging = true
 spectral_nudge_wavelength_m = 2_000_000.0
-spectral_nudge_tau = 3600.0
+spectral_nudge_tau = 10800.0
 
 [gale]
 alpha_si = 0.55

@@ -54,14 +54,18 @@ enable_hazards = false
 enable_turbulence = true
 enable_pbl_tke = true
 enable_surface = true
+enable_surface_v5 = true
 enable_radiation = true
 rad_dt = 300.0
 enable_microphysics = true
 enable_p3_ice = true
+enable_p3_2cat_ice = true
+enable_p3_3mom_ice = true
 
 [ensemble]
 enable_sppt = true
 enable_skeb = true
+enable_spp = true
 
 # Optional ECHO-PULSE (disabled by default on explicit 2 km grids)
 [pulse]

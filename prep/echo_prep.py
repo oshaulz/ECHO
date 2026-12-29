@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import shutil
 import sys
+from typing import Any
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -28,6 +29,7 @@ from fetch_drivers import (
     build_synthetic_great_lakes_case,
     build_synthetic_north_america_case,
     check_eccc_cycle_ready,
+    condition_cold_soil_moisture,
     download_file,
     estimate_compact_lbc_gb,
     extract_compact_lbc_slice,
@@ -36,14 +38,40 @@ from fetch_drivers import (
     fetch_gfs_multilevel_grib,
     fetch_gfs_surface_grib,
     fetch_glsea_sst,
+    fetch_highres_sst_ice_cascade,
     latest_valid_cycle,
     regrid_grib_to_echo,
     regrid_surface_grib_to_echo,
 )
-from fetch_obs import fetch_amdar_obs, fetch_eccc_swob, fetch_ndbc_buoys, fetch_raob_sondes, fetch_us_metar_obs, write_obs_csv
-from grid import PRESETS, build_grid_coords, build_sleve_z_s
+from fetch_obs import (
+    fetch_acars_soundings,
+    fetch_all_obs,
+    fetch_amdar_obs,
+    fetch_eccc_swob,
+    fetch_goes_abi_radiance_obs,
+    fetch_goes_amv_obs,
+    fetch_gps_ipw_obs,
+    fetch_gpsro_obs,
+    fetch_madis_obs,
+    fetch_mesonet_obs,
+    fetch_microwave_obs,
+    fetch_ndbc_buoys,
+    fetch_nexrad_vad_obs,
+    fetch_raob_sondes,
+    fetch_us_metar_obs,
+    mask_vad_inside_gridded_radar,
+    write_obs_csv,
+)
+from fetch_surface_analysis import apply_highres_surface_analysis
+from grid import PRESETS, LambertConformalProjection, build_grid_coords, build_sleve_z_s
 from ingest_fused_radar import fetch_mrms_goes_fused_radar, normalize_fused_radar
-from static_geo import build_highres_static_geography, classify_na_biome_surface_params
+from static_geo import (
+    build_highres_static_geography,
+    classify_na_biome_surface_params,
+    estimate_lake_depth_2d,
+    rasterize_ne_urban_mask,
+    seasonal_greenness,
+)
 
 try:
     from netCDF4 import Dataset
@@ -230,10 +258,316 @@ except ImportError:
         Dataset = None
 
 
-def write_echo_init(path: Path, preset, fields: dict) -> None:
-    if Dataset is None:
+def derive_v5_static_geo_fields(
+    lat: np.ndarray,
+    lon: np.ndarray,
+    land_mask: np.ndarray,
+    h_topo: np.ndarray,
+    geo: dict[str, np.ndarray] | None = None,
+    *,
+    cycle_utc: datetime | None = None,
+    cache_dir: str | Path | None = None,
+    proj: LambertConformalProjection | None = None,
+    dx: float | None = None,
+    dy: float | None = None,
+) -> dict[str, np.ndarray]:
+    """Ensure all 5 ECHO v5 surface static geography fields are present and physically bounded.
+
+    Produces (float32, shape (ny, nx)):
+      - gvf         : green vegetation fraction in [0, 1] (0 on water)
+      - forest_frac : forest canopy fraction in [0, 1] (0 on water, forest_frac + urban_frac <= 1)
+      - urban_frac  : urban impervious fraction in [0, 1] (0 on water)
+      - lake_depth  : FLake-lite water column depth [m] (0 on land & ocean, [2, 250] on enclosed inland lakes)
+      - soil_type   : USDA 12-class soil texture ID (0 on water, 1..12 on land)
+    """
+    src = dict(geo) if geo else {}
+    lm = np.asarray(land_mask, dtype=np.float32)
+    # v5.4.0: populate land-tile properties on all cells with land_mask > 0.01
+    # while preserving lake_depth topological separation on water-dominant cells (lm < 0.5).
+    water = lm <= np.float32(0.01)
+    water_lake = lm < np.float32(0.5)
+    ht = np.asarray(h_topo, dtype=np.float32)
+
+    if (
+        "urban_frac" not in src
+        and "urban_mask" not in src
+        and proj is not None
+        and dx is not None
+        and dy is not None
+    ):
+        cdir = Path(cache_dir) if cache_dir is not None else (Path(__file__).resolve().parent / ".static_geo")
+        try:
+            ny, nx = lm.shape
+            urb_mask = rasterize_ne_urban_mask(proj, nx, ny, float(dx), float(dy), cdir)
+            if np.any(urb_mask > 0.0):
+                src["urban_mask"] = urb_mask
+        except Exception:
+            pass
+
+    if not all(k in src for k in ("forest_frac", "urban_frac", "lake_depth")):
+        bio = classify_na_biome_surface_params(
+            lat, lon, lm, ht,
+            sigma_h=src.get("sigma_h"),
+            urban_mask=src.get("urban_mask"),
+            driver_albedo=src.get("albedo_land"),
+            snow_swe=src.get("snow_swe"),
+            cache_dir=cache_dir,
+            cycle_utc=cycle_utc,
+        )
+    else:
+        bio = {}
+
+    urban_frac = np.clip(
+        np.asarray(src.get("urban_frac", bio.get("urban_frac", np.zeros_like(lm))), dtype=np.float32),
+        0.0, 1.0,
+    )
+    urban_frac = np.where(water, np.float32(0.0), urban_frac).astype(np.float32)
+
+    forest_raw = np.clip(
+        np.asarray(src.get("forest_frac", bio.get("forest_frac", np.zeros_like(lm))), dtype=np.float32),
+        0.0, 1.0,
+    )
+    forest_frac = np.where(water, np.float32(0.0), np.minimum(forest_raw, np.float32(1.0) - urban_frac)).astype(np.float32)
+
+    if "lake_depth" in src:
+        lake_depth = np.asarray(src["lake_depth"], dtype=np.float32)
+    elif "lake_depth" in bio:
+        lake_depth = np.asarray(bio["lake_depth"], dtype=np.float32)
+    else:
+        lake_depth = estimate_lake_depth_2d(lat, lon, lm, h_topo=ht)
+    lake_depth = np.where(
+        water_lake & (lake_depth > np.float32(0.0)),
+        np.clip(lake_depth, 2.0, 250.0),
+        np.float32(0.0),
+    ).astype(np.float32)
+
+    if "gvf" in src:
+        gvf = np.clip(np.asarray(src["gvf"], dtype=np.float32), 0.0, 1.0)
+    elif "veg_frac" in src:
+        gvf = np.clip(np.asarray(src["veg_frac"], dtype=np.float32), 0.0, 1.0)
+    elif "veg_frac" in bio:
+        gvf = np.clip(np.asarray(bio["veg_frac"], dtype=np.float32), 0.0, 1.0)
+    else:
+        g_seas = seasonal_greenness(lat, cycle_utc)
+        soil_a = np.asarray(src.get("soil_avail", bio.get("soil_avail", np.full_like(lm, 0.45))), dtype=np.float32)
+        gvf = np.clip(
+            (0.15 + 0.65 * g_seas) * (0.45 + 0.55 * np.clip(soil_a / 0.55, 0.15, 1.0)) * (1.0 - 0.80 * urban_frac)
+            + 0.25 * forest_frac,
+            0.02, 0.95,
+        ).astype(np.float32)
+    gvf = np.where(water, np.float32(0.0), gvf).astype(np.float32)
+
+    if "soil_type" in src:
+        soil_type = np.clip(np.rint(np.asarray(src["soil_type"], dtype=np.float32)), 0.0, 12.0).astype(np.float32)
+        soil_type = np.where(water, np.float32(0.0), np.maximum(np.float32(1.0), soil_type)).astype(np.float32)
+    else:
+        # Map physical land surface properties to Cosby (1984) / Noah-MP USDA 12-class soil texture:
+        # 2=Loamy sand (arid), 3=Sandy loam (semi-arid/alpine), 4=Silt loam (plains/crops),
+        # 6=Loam (forest/mixed), 8=Silty clay loam (moist/wetland)
+        soil_a = np.asarray(src.get("soil_avail", bio.get("soil_avail", np.full_like(lm, 0.45))), dtype=np.float32)
+        alb = np.asarray(src.get("albedo_land", bio.get("albedo_land", np.full_like(lm, 0.19))), dtype=np.float32)
+        st = np.full_like(lm, 4.0, dtype=np.float32)  # Default 4 = Silt loam
+        st = np.where(forest_frac >= 0.45, np.float32(6.0), st)
+        st = np.where(soil_a >= 0.68, np.float32(8.0), st)
+        st = np.where((soil_a <= 0.26) | (ht >= 2200.0), np.float32(3.0), st)
+        st = np.where((soil_a <= 0.14) | (alb >= 0.26), np.float32(2.0), st)
+        soil_type = np.where(water, np.float32(0.0), st).astype(np.float32)
+
+    return {
+        "gvf": gvf,
+        "forest_frac": forest_frac,
+        "urban_frac": urban_frac,
+        "lake_depth": lake_depth,
+        "soil_type": soil_type,
+    }
+
+
+def _nearest_land_neighbor_indices(
+    land_src_mask: np.ndarray,
+    max_iters: int = 16,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return (src_j, src_i) nearest-land indices for every cell (scipy EDT or pure-NumPy 8-nbr dilation)."""
+    src = np.asarray(land_src_mask, dtype=bool)
+    ny, nx = src.shape
+    jj0, ii0 = np.meshgrid(np.arange(ny, dtype=np.int32), np.arange(nx, dtype=np.int32), indexing="ij")
+    if not np.any(src) or np.all(src):
+        return jj0, ii0
+    try:
+        from scipy.ndimage import distance_transform_edt
+        inds = distance_transform_edt(~src, return_distances=False, return_indices=True)
+        return inds[0].astype(np.int32), inds[1].astype(np.int32)
+    except Exception:
+        pass
+    # Pure-NumPy 8-neighbor iterative index dilation (exact for coastal strips within max_iters cells)
+    filled = src.copy()
+    best_j = jj0.copy()
+    best_i = ii0.copy()
+    for _ in range(max_iters):
+        if np.all(filled):
+            break
+        pf = np.pad(filled, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+        pj = np.pad(best_j, ((1, 1), (1, 1)), mode="edge")
+        pi = np.pad(best_i, ((1, 1), (1, 1)), mode="edge")
+        new_f = filled.copy()
+        new_j = best_j.copy()
+        new_i = best_i.copy()
+        # Orthogonal neighbors first, then diagonals
+        for dj, di in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+            sl_y = slice(1 + dj, 1 + dj + ny)
+            sl_x = slice(1 + di, 1 + di + nx)
+            take = (~new_f) & pf[sl_y, sl_x]
+            if np.any(take):
+                new_f[take] = True
+                new_j[take] = pj[sl_y, sl_x][take]
+                new_i[take] = pi[sl_y, sl_x][take]
+        if np.array_equal(new_f, filled):
+            break
+        filled, best_j, best_i = new_f, new_j, new_i
+    return best_j, best_i
+
+
+def populate_fractional_coastal_land_tiles(
+    fields: dict[str, Any],
+    *,
+    ref_land_mask: np.ndarray | None = None,
+) -> int:
+    """Populate land-tile properties on all fractional coastal cells (land_mask > 0.01).
+
+    For cells with `land_mask > 0.01` that lack core land properties (e.g. newly fractional
+    coastal pixels with `0.01 < land_mask < 0.5`, or water-sentinel soil/static values from
+    coarse drivers), fills from the nearest core land neighbor (`land_mask >= 0.5`, or
+    `ref_land_mask >= 0.5` when upgrading a cached binary mask).
+    Strictly preserves open-water pixels (`land_mask <= 0.01`) bit-for-bit.
+    """
+    if "land_mask" not in fields:
+        return 0
+    lm = np.asarray(fields["land_mask"], dtype=np.float32)
+    has_land = lm > np.float32(0.01)
+    core_land = (
+        (np.asarray(ref_land_mask, dtype=np.float32) >= np.float32(0.5))
+        if ref_land_mask is not None
+        else (lm >= np.float32(0.5))
+    )
+    newly_coastal = has_land & (~core_land)
+    if not np.any(core_land):
+        return 0
+    if not np.any(newly_coastal) and ref_land_mask is not None:
+        return 0
+
+    src_j, src_i = _nearest_land_neighbor_indices(core_land)
+    n_updated = int(np.sum(newly_coastal))
+
+    # 2D static land-tile properties: fill newly fractional pixels + any water-sentinel gaps on has_land
+    static_sentinel_checks: dict[str, Any] = {
+        "z0_land": lambda a: (~np.isfinite(a)) | (a <= np.float32(0.002)),
+        "albedo_land": lambda a: (~np.isfinite(a)) | (a <= np.float32(0.09)),
+        "emiss_land": lambda a: (~np.isfinite(a)) | (a < np.float32(0.85)) | (a > np.float32(0.995)),
+        "soil_avail": lambda a: (~np.isfinite(a)) | (a >= np.float32(0.99)) | (a <= np.float32(0.0)),
+        "gvf": lambda a: (~np.isfinite(a)) | (a < np.float32(0.0)),
+        "forest_frac": lambda a: (~np.isfinite(a)) | (a < np.float32(0.0)),
+        "urban_frac": lambda a: (~np.isfinite(a)) | (a < np.float32(0.0)),
+        "soil_type": lambda a: (~np.isfinite(a)) | (a < np.float32(0.5)),
+    }
+    force_newly = ref_land_mask is not None
+    for k, bad_fn in static_sentinel_checks.items():
+        if k not in fields:
+            continue
+        arr = np.asarray(fields[k], dtype=np.float32).copy()
+        fill_mask = (newly_coastal if force_newly else np.zeros_like(has_land)) | (has_land & bad_fn(arr))
+        if np.any(fill_mask):
+            arr[fill_mask] = arr[src_j[fill_mask], src_i[fill_mask]]
+            if k == "soil_type":
+                arr = np.where(has_land & (arr < np.float32(0.5)), np.float32(4.0), arr).astype(np.float32)
+            fields[k] = arr
+
+    # Keep forest_frac + urban_frac <= 1.0 on all land-bearing cells
+    if "forest_frac" in fields and "urban_frac" in fields:
+        uf = np.clip(np.asarray(fields["urban_frac"], dtype=np.float32), 0.0, 1.0)
+        ff = np.clip(np.asarray(fields["forest_frac"], dtype=np.float32), 0.0, 1.0)
+        fields["forest_frac"] = np.where(has_land, np.minimum(ff, np.float32(1.0) - uf), np.float32(0.0)).astype(np.float32)
+
+    # Land-tile skin temperature on newly fractional coastal cells (sst holds the water tile temp!)
+    if "t_skin" in fields and np.any(newly_coastal):
+        ts = np.asarray(fields["t_skin"], dtype=np.float32).copy()
+        ts_fill = newly_coastal | (has_land & ((~np.isfinite(ts)) | (ts < np.float32(150.0)) | (ts > np.float32(360.0))))
+        if np.any(ts_fill):
+            ts[ts_fill] = ts[src_j[ts_fill], src_i[ts_fill]]
+            fields["t_skin"] = ts
+
+    # 3D multi-layer soil state (t_soil, q_soil) on newly fractional coastal pixels & driver-water gaps
+    if "t_soil" in fields:
+        t_soil = np.asarray(fields["t_soil"], dtype=np.float32).copy()
+        if t_soil.ndim == 3:
+            bad_ts = (~np.isfinite(t_soil[0])) | (t_soil[0] < np.float32(150.0)) | (t_soil[0] > np.float32(360.0))
+            fill_ts = newly_coastal | (has_land & bad_ts)
+            if np.any(fill_ts):
+                for lvl in range(t_soil.shape[0]):
+                    t_soil[lvl, fill_ts] = t_soil[lvl, src_j[fill_ts], src_i[fill_ts]]
+                fields["t_soil"] = t_soil
+
+    if "q_soil" in fields:
+        q_soil = np.asarray(fields["q_soil"], dtype=np.float32).copy()
+        if q_soil.ndim == 3:
+            bad_qs = (~np.isfinite(q_soil[0])) | (q_soil[0] <= np.float32(0.01)) | (q_soil[0] >= np.float32(0.95))
+            fill_qs = newly_coastal | (has_land & bad_qs)
+            if np.any(fill_qs):
+                for lvl in range(q_soil.shape[0]):
+                    q_soil[lvl, fill_qs] = q_soil[lvl, src_j[fill_qs], src_i[fill_qs]]
+                fields["q_soil"] = q_soil
+
+    return n_updated
+
+
+def condition_snow_skin_and_topsoil(
+    fields: dict[str, Any],
+    water: np.ndarray,
+    t_skin_init: np.ndarray,
+    t2m_init: np.ndarray,
+    sst_use: np.ndarray,
+) -> None:
+    """Cap warm sub-snow t_soil[0] and t_skin at 273.15 K without pre-freezing thawed sub-snow soil.
+
+    Over snowpack, only cap warm t_soil[0] (> 273.15 K) down to 273.15 K on the snow-covered
+    fraction (preserving the ~0 C sub-snow geothermal soil buffer and never pulling sub-snow
+    t_soil[0] down to cold snow-crust/air temperature!). Guard t_skin symmetrically with the
+    < t2m - 1.5 K halfway blend before applying the <= 273.15 K melting cap over snowpack.
+    On snow-free land (f_sn == 0), strictly preserve driver radiative t_skin_init and t_soil[0].
+    """
+    if "snow_swe" not in fields or "t_soil" not in fields:
+        return
+    land = ~water
+    # v5.4.3 (#369 F3): Sync snowpack fractional cover swe / 40.0 with surface_column.hpp & pbl_tke.cpp.
+    f_sn = np.clip(np.asarray(fields["snow_swe"], dtype=np.float32) / np.float32(40.0), 0.0, 1.0)
+    t_soil_adj = np.asarray(fields["t_soil"], dtype=np.float32).copy()
+    ts0 = t_soil_adj[0]
+    cap_soil = land & (f_sn > np.float32(0.0)) & (ts0 > np.float32(273.15))
+    t_soil_adj[0] = np.where(
+        cap_soil,
+        (np.float32(1.0) - f_sn) * ts0 + f_sn * np.float32(273.15),
+        ts0,
+    ).astype(np.float32)
+    fields["t_soil"] = t_soil_adj
+
+    t_sn_ref = np.minimum(np.float32(273.15), np.asarray(t2m_init, dtype=np.float32))
+    t_skin_init = np.asarray(t_skin_init, dtype=np.float32)
+    t_skin_guard = np.where(
+        land & (f_sn > np.float32(0.0)) & (t_skin_init < (t_sn_ref - np.float32(1.5))),
+        np.float32(0.5) * (t_skin_init + t_sn_ref),
+        t_skin_init,
+    ).astype(np.float32)
+    t_sn_top = np.minimum(np.float32(273.15), t_skin_guard)
+    fields["t_skin"] = np.where(
+        water,
+        np.asarray(sst_use, dtype=np.float32),
+        (1.0 - f_sn) * t_skin_init + f_sn * t_sn_top,
+    ).astype(np.float32)
+
+
+def write_echo_init(path: Path, preset, fields: dict, *, dataset_cls=None) -> None:
+    ds_opener = dataset_cls if dataset_cls is not None else Dataset
+    if ds_opener is None:
         raise RuntimeError("netCDF4 package is required to write echo_init.nc")
-    with Dataset(str(path), "w", format="NETCDF4") as nc:
+    with ds_opener(str(path), "w", format="NETCDF4") as nc:
         nc.createDimension("z", preset.nz)
         nc.createDimension("y", preset.ny)
         nc.createDimension("x", preset.nx)
@@ -251,17 +585,33 @@ def write_echo_init(path: Path, preset, fields: dict) -> None:
         nc.p_sfc_ref = 100000.0
         nc.valid_time_utc = str(fields["valid_time_utc"])
         nc.source_model = str(fields["source_model"])
+        nc.v532_snow_init = 1
+        nc.v536_snow_init = 1
+        nc.v537_init_repaired = 1
+        nc.v538_init_repaired = 1
+        nc.v539_init_repaired = 1
+        nc.v540_grid_z10 = 1
+        nc.v540_init_repaired = 1
+        nc.v541_init_repaired = 1
+        if int(fields.get("v537_smap_stamped", 0)) == 1:
+            nc.v537_smap_stamped = 1
+        if int(fields.get("v534_coastal_mask", 1)) == 1:
+            nc.v534_coastal_mask = 1
+        if int(fields.get("v535_binary_coast", 0)) == 1 and int(fields.get("v534_coastal_mask", 1)) != 1:
+            nc.v535_binary_coast = 1
 
-        for v3 in ("u", "v", "theta", "qv", "pi_p"):
+        for v3 in ("u", "v", "theta", "qv", "pi_p", "q_smoke"):
             if v3 in fields:
                 var = nc.createVariable(v3, "f4", ("z", "y", "x"))
                 var[:] = fields[v3].astype(np.float32)
 
         for v2 in (
-            "h_topo", "land_mask", "sst", "ice_frac", "p_sfc",
+            "h_topo", "sigma_h", "land_mask", "sst", "ice_frac", "p_sfc",
             "z0_land", "albedo_land", "emiss_land", "soil_avail",
             "slope_x", "slope_y", "sky_view",
-            "snow_swe", "t_skin", "t2m", "q2m", "u10m", "v10m",
+            "gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type",
+            "snow_swe", "snow_depth", "snow_cover", "t_snow0", "t_snow1",
+            "t_lake_ml", "h_ice", "t_skin", "t2m", "q2m", "u10m", "v10m",
         ):
             if v2 in fields:
                 var = nc.createVariable(v2, "f4", ("y", "x"))
@@ -275,6 +625,152 @@ def write_echo_init(path: Path, preset, fields: dict) -> None:
                     var[:] = fields[vs].astype(np.float32)
 
 
+def stamp_v5_static_geo(
+    init_nc: str | Path,
+    *,
+    cache_dir: str | Path | None = None,
+    dataset_cls=None,
+) -> dict[str, Any]:
+    """Stamp real ECHO v5 static geo fields (gvf, forest_frac, urban_frac, lake_depth, soil_type) into an existing echo_init.nc."""
+    ds_opener = dataset_cls if dataset_cls is not None else Dataset
+    if ds_opener is None:
+        raise RuntimeError("netCDF4 package is required to stamp echo_init.nc")
+    p = Path(init_nc)
+    with ds_opener(str(p), "r+") as nc:
+        dim_y = nc.dimensions["y"]
+        dim_x = nc.dimensions["x"]
+        ny = int(dim_y) if isinstance(dim_y, (int, np.integer)) else len(dim_y)
+        nx = int(dim_x) if isinstance(dim_x, (int, np.integer)) else len(dim_x)
+        dx = float(getattr(nc, "dx", 2000.0))
+        dy = float(getattr(nc, "dy", dx))
+        ref_lat = float(getattr(nc, "ref_lat", 35.5))
+        ref_lon = float(getattr(nc, "ref_lon", -95.0))
+        truelat1 = float(getattr(nc, "truelat1", 30.0))
+        truelat2 = float(getattr(nc, "truelat2", 42.0))
+        vt_str = str(getattr(nc, "valid_time_utc", "") or "")
+        cycle_utc: datetime | None = None
+        if vt_str:
+            try:
+                cycle_utc = datetime.fromisoformat(vt_str.replace("Z", "+00:00"))
+            except ValueError:
+                cycle_utc = None
+
+        proj = LambertConformalProjection(ref_lat, ref_lon, truelat1, truelat2)
+        x_1d = (np.arange(nx, dtype=np.float64) + 0.5) * dx - 0.5 * nx * dx
+        y_1d = (np.arange(ny, dtype=np.float64) + 0.5) * dy - 0.5 * ny * dy
+        xm, ym = np.meshgrid(x_1d, y_1d)
+        lat_2d, lon_2d = proj.xy_to_latlon(xm, ym)
+
+        land_mask = np.asarray(nc.variables["land_mask"][:], dtype=np.float32)
+        h_topo = np.asarray(nc.variables["h_topo"][:], dtype=np.float32)
+        existing_geo: dict[str, np.ndarray] = {}
+        for opt_k in ("albedo_land", "soil_avail", "z0_land", "snow_swe"):
+            if opt_k in nc.variables:
+                existing_geo[opt_k] = np.asarray(nc.variables[opt_k][:], dtype=np.float32)
+        cdir = Path(cache_dir) if cache_dir is not None else (Path(__file__).resolve().parent / ".static_geo")
+        try:
+            urb_mask = rasterize_ne_urban_mask(proj, nx, ny, dx, dy, cdir)
+            if np.any(urb_mask > 0.0):
+                existing_geo["urban_mask"] = urb_mask
+        except Exception:
+            pass
+
+        v5_fields = derive_v5_static_geo_fields(
+            lat_2d.astype(np.float32),
+            lon_2d.astype(np.float32),
+            land_mask,
+            h_topo,
+            geo=existing_geo,
+            cycle_utc=cycle_utc,
+            cache_dir=cache_dir,
+            proj=proj,
+            dx=dx,
+            dy=dy,
+        )
+        for name, arr in v5_fields.items():
+            var = nc.variables[name] if name in nc.variables else nc.createVariable(name, "f4", ("y", "x"))
+            var[:] = arr.astype(np.float32)
+
+    return {
+        "path": str(p),
+        "shape": (int(ny), int(nx)),
+        "variables": sorted(v5_fields.keys()),
+        "gvf_mean_land": float(np.mean(v5_fields["gvf"][land_mask >= 0.5])) if np.any(land_mask >= 0.5) else 0.0,
+        "forest_mean_land": float(np.mean(v5_fields["forest_frac"][land_mask >= 0.5])) if np.any(land_mask >= 0.5) else 0.0,
+        "urban_max": float(np.max(v5_fields["urban_frac"])),
+        "lake_depth_max": float(np.max(v5_fields["lake_depth"])),
+    }
+
+
+def collect_wave2_obs(
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime,
+    *,
+    fetch_gps_ipw: bool = False,
+    fetch_mesonets: bool = False,
+    fetch_goes_abi: bool = False,
+    synoptic_token: str | None = None,
+) -> list[dict]:
+    """Collect optional Wave 2 high-impact observations (GPS-IPW, Mesonets/RWIS, GOES ABI radiances)."""
+    rows: list[dict] = []
+    if fetch_gps_ipw:
+        try:
+            ipw = fetch_gps_ipw_obs(bbox, cycle_utc=cycle_utc)
+            rows.extend(ipw)
+            if ipw:
+                print(f"[echo-prep] Fetched {len(ipw)} GPS-IPW column water vapor observations")
+        except Exception as exc:
+            print(f"[echo-prep] Warning: GPS-IPW fetch failed ({exc})")
+    if fetch_mesonets:
+        try:
+            meso = fetch_mesonet_obs(bbox, cycle_utc=cycle_utc, synoptic_token=synoptic_token)
+            rows.extend(meso)
+            if meso:
+                print(f"[echo-prep] Fetched {len(meso)} QA-passed Mesonet/RWIS observations")
+        except Exception as exc:
+            print(f"[echo-prep] Warning: Mesonet fetch failed ({exc})")
+    if fetch_goes_abi:
+        try:
+            abi = fetch_goes_abi_radiance_obs(bbox, cycle_utc=cycle_utc)
+            rows.extend(abi)
+            if abi:
+                print(f"[echo-prep] Fetched {len(abi)} GOES ABI WV/IR radiance observations")
+        except Exception as exc:
+            print(f"[echo-prep] Warning: GOES ABI radiance fetch failed ({exc})")
+    return rows
+
+
+def collect_wave5_sat_obs(
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime,
+    *,
+    fetch_gpsro: bool = True,
+    fetch_microwave: bool = True,
+    gpsro_files: list[str | Path] | None = None,
+    microwave_files: list[str | Path] | None = None,
+    cache_dir: str | Path | None = None,
+) -> list[dict]:
+    """Collect Wave 5.1 public satellite sounder observations (COSMIC-2/NESDIS GPS-RO + JPSS ATMS / GPM GMI)."""
+    rows: list[dict] = []
+    if fetch_gpsro:
+        try:
+            ro = fetch_gpsro_obs(bbox, cycle_utc=cycle_utc, local_files=gpsro_files, cache_dir=cache_dir)
+            rows.extend(ro)
+            if ro:
+                print(f"[echo-prep] Fetched {len(ro)} COSMIC-2/NESDIS GPS-RO bending-angle observations")
+        except Exception as exc:
+            print(f"[echo-prep] Warning: GPS-RO fetch failed ({exc})")
+    if fetch_microwave:
+        try:
+            mw = fetch_microwave_obs(bbox, cycle_utc=cycle_utc, local_files=microwave_files, cache_dir=cache_dir)
+            rows.extend(mw)
+            if mw:
+                print(f"[echo-prep] Fetched {len(mw)} polar-orbiter microwave ATMS/GMI observations")
+        except Exception as exc:
+            print(f"[echo-prep] Warning: Microwave ATMS/GMI fetch failed ({exc})")
+    return rows
+
+
 def write_echo_lbc(path: Path, preset, times_s: list[float], slices: list[dict[str, np.ndarray]]) -> None:
     if Dataset is None:
         raise RuntimeError("netCDF4 package is required to write echo_lbc.nc")
@@ -283,6 +779,9 @@ def write_echo_lbc(path: Path, preset, times_s: list[float], slices: list[dict[s
         nc.createDimension("z", preset.nz)
         nc.createDimension("y", preset.ny)
         nc.createDimension("x", preset.nx)
+        nc.z_top = float(preset.z_top)
+        nc.dz_stretch = float(preset.dz_stretch)
+        nc.v540_grid_z10 = 1
 
         vt = nc.createVariable("time_s", "f8", ("time",))
         vt[:] = np.asarray(times_s, dtype=np.float64)
@@ -294,12 +793,104 @@ def write_echo_lbc(path: Path, preset, times_s: list[float], slices: list[dict[s
                 var[ti] = sl[name].astype(np.float32)
 
 
+def _conform_compact_lbc_slice_rim(
+    pk: dict[str, Any],
+    target_n_rim: int,
+    ny_e: int,
+    nx_e: int,
+) -> dict[str, Any]:
+    """Conform a compact LBC slice (`nr <= target_n_rim` or `nr > target_n_rim`) to `target_n_rim`.
+
+    When reusing cached `n_rim = 4` slices alongside `davies_width = 24` (`target_n_rim = 24`),
+    preserves the outer `0..nr-1` full-res 2 km cells bit-for-bit and smoothly bilinearly prolongates
+    `{var}_syn` onto `d = nr..target_n_rim-1` (matching C++ `RawCompactLBC::sample` with 0 ValueError).
+    """
+    nr = int(pk.get("n_rim", 0))
+    tgt = max(0, min(int(target_n_rim), min(int(ny_e), int(nx_e))))
+    if nr == tgt:
+        return pk
+
+    out: dict[str, Any] = dict(pk)
+    out["n_rim"] = np.int32(tgt)
+    nxs = int(pk["nx_syn"])
+    nys = int(pk["ny_syn"])
+    vnames = [
+        k[:-4]
+        for k, v in pk.items()
+        if k.endswith("_syn") and k not in ("nx_syn", "ny_syn") and np.ndim(v) == 3
+    ]
+
+    if tgt == 0:
+        for vn in vnames:
+            for side in ("west", "east", "south", "north"):
+                out.pop(f"{vn}_{side}", None)
+        return out
+
+    if nr > tgt:
+        for vn in vnames:
+            out[f"{vn}_west"] = np.asarray(pk[f"{vn}_west"][:, :, :tgt], dtype=np.float32).copy()
+            out[f"{vn}_east"] = np.asarray(pk[f"{vn}_east"][:, :, nr - tgt :], dtype=np.float32).copy()
+            out[f"{vn}_south"] = np.asarray(pk[f"{vn}_south"][:, :tgt, :], dtype=np.float32).copy()
+            out[f"{vn}_north"] = np.asarray(pk[f"{vn}_north"][:, nr - tgt :, :], dtype=np.float32).copy()
+        return out
+
+    # nr < tgt: bilinearly sample `{vn}_syn` (nz, nys, nxs) at exact integer grid nodes (iy, ix)
+    ix_nodes = np.rint(np.linspace(0, max(0, nx_e - 1), max(1, nxs))).astype(np.float64)
+    iy_nodes = np.rint(np.linspace(0, max(0, ny_e - 1), max(1, nys))).astype(np.float64)
+
+    def _axis_weights(nodes: np.ndarray, coords: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if len(nodes) <= 1:
+            z = np.zeros_like(coords, dtype=np.int32)
+            return z, z, np.zeros_like(coords, dtype=np.float32)
+        c = np.clip(coords.astype(np.float64), float(nodes[0]), float(nodes[-1]))
+        hi = np.clip(np.searchsorted(nodes, c, side="right"), 1, len(nodes) - 1).astype(np.int32)
+        lo = (hi - 1).astype(np.int32)
+        denom = np.maximum(1.0e-9, nodes[hi] - nodes[lo])
+        w = np.clip((c - nodes[lo]) / denom, 0.0, 1.0).astype(np.float32)
+        return lo, hi, w
+
+    def _syn_bilinear(syn: np.ndarray, jj: np.ndarray, ii: np.ndarray) -> np.ndarray:
+        j0, j1, wy2 = _axis_weights(iy_nodes, jj)
+        i0, i1, wx2 = _axis_weights(ix_nodes, ii)
+        wy = wy2[None, :, :]
+        wx = wx2[None, :, :]
+        c00 = syn[:, j0, i0]
+        c01 = syn[:, j0, i1]
+        c10 = syn[:, j1, i0]
+        c11 = syn[:, j1, i1]
+        return ((1.0 - wy) * ((1.0 - wx) * c00 + wx * c01) + wy * ((1.0 - wx) * c10 + wx * c11)).astype(np.float32)
+
+    all_y = np.arange(ny_e, dtype=np.int32)
+    all_x = np.arange(nx_e, dtype=np.int32)
+    yw_j, yw_i = np.meshgrid(all_y, np.arange(tgt, dtype=np.int32), indexing="ij")
+    ye_j, ye_i = np.meshgrid(all_y, np.arange(nx_e - tgt, nx_e, dtype=np.int32), indexing="ij")
+    ys_j, ys_i = np.meshgrid(np.arange(tgt, dtype=np.int32), all_x, indexing="ij")
+    yn_j, yn_i = np.meshgrid(np.arange(ny_e - tgt, ny_e, dtype=np.int32), all_x, indexing="ij")
+
+    for vn in vnames:
+        syn = np.asarray(pk[f"{vn}_syn"], dtype=np.float32)
+        w_pad = _syn_bilinear(syn, yw_j, yw_i)
+        e_pad = _syn_bilinear(syn, ye_j, ye_i)
+        s_pad = _syn_bilinear(syn, ys_j, ys_i)
+        n_pad = _syn_bilinear(syn, yn_j, yn_i)
+        if nr > 0:
+            w_pad[:, :, :nr] = np.asarray(pk[f"{vn}_west"], dtype=np.float32)
+            e_pad[:, :, tgt - nr :] = np.asarray(pk[f"{vn}_east"], dtype=np.float32)
+            s_pad[:, :nr, :] = np.asarray(pk[f"{vn}_south"], dtype=np.float32)
+            n_pad[:, tgt - nr :, :] = np.asarray(pk[f"{vn}_north"], dtype=np.float32)
+        out[f"{vn}_west"] = w_pad
+        out[f"{vn}_east"] = e_pad
+        out[f"{vn}_south"] = s_pad
+        out[f"{vn}_north"] = n_pad
+    return out
+
+
 def write_echo_compact_lbc(
     path: Path,
     preset,
     times_s: list[float],
     slices: list[dict[str, np.ndarray]],
-    n_rim: int = 4,
+    n_rim: int = 24,
     stride_syn: int = 8,
     source_model: str = "GDPS_10.0.0",
 ) -> None:
@@ -309,8 +900,11 @@ def write_echo_compact_lbc(
     """
     if Dataset is None:
         raise RuntimeError("netCDF4 package is required to write compact echo_lbc.nc")
+    target_nr = max(0, min(int(n_rim), min(int(preset.nx), int(preset.ny))))
     packed = [
-        sl if "u_syn" in sl else extract_compact_lbc_slice(sl, n_rim=n_rim, stride_syn=stride_syn)
+        _conform_compact_lbc_slice_rim(sl, target_nr, int(preset.ny), int(preset.nx))
+        if "u_syn" in sl
+        else extract_compact_lbc_slice(sl, n_rim=target_nr, stride_syn=stride_syn)
         for sl in slices
     ]
     nr = int(packed[0]["n_rim"])
@@ -339,11 +933,17 @@ def write_echo_compact_lbc(
         nc.dy_e = float(preset.dy)
         nc.z_top = float(preset.z_top)
         nc.dz_stretch = float(preset.dz_stretch)
+        nc.v540_grid_z10 = 1
 
         vt = nc.createVariable("time_s", "f8", ("time",))
         vt[:] = np.asarray(times_s, dtype=np.float64)
 
-        compact_vars = ("u", "v", "theta", "qv", "pi_p") if (packed and "pi_p_syn" in packed[0]) else ("u", "v", "theta", "qv")
+        compact_vars = ["u", "v", "theta", "qv"]
+        if packed and "theta_p_syn" in packed[0]:
+            compact_vars.append("theta_p")
+            nc.has_theta_p = 1
+        if packed and "pi_p_syn" in packed[0]:
+            compact_vars.append("pi_p")
         for name in compact_vars:
             vs = nc.createVariable(f"{name}_syn", "f4", ("time", "z", "y_syn", "x_syn"), zlib=True, complevel=1)
             for ti, pk in enumerate(packed):
@@ -381,23 +981,285 @@ def resolve_driver_cycle_offset(driver: str, cycle_utc: datetime) -> tuple[datet
 def resolve_driver_subhourly_bracket(
     driver: str, cycle_utc: datetime
 ) -> tuple[datetime, int, int, float] | None:
-    """Resolve sub-hourly GDPS/GEPS rapid-refresh cycles (e.g. 20:30Z, 20:45Z) to bracketing 3-h leads.
+    """Resolve off-cadence/sub-hourly GDPS/GEPS/RDPS/GFS cycles (e.g. 19:00Z GDPS, 20:30Z) to bracketing leads.
 
     Returns `(parent_synoptic_utc, h_lo, h_hi, alpha)` where `alpha in (0, 1)` linearly blends
-    `h_lo` and `h_hi` from `parent_synoptic_utc`, or `None` when whole-hour handling applies.
+    `h_lo` and `h_hi` from `parent_synoptic_utc`, or `None` when exact driver-cadence handling applies.
     """
-    if driver not in ("gdps", "geps"):
+    if driver not in ("gdps", "geps", "rdps", "gfs"):
         return None
-    if cycle_utc.minute == 0 and cycle_utc.second == 0:
+    step_h = 1 if driver in ("rdps", "gfs") else 3
+    if cycle_utc.minute == 0 and cycle_utc.second == 0 and (cycle_utc.hour % step_h == 0):
         return None
+    cadence_h = 6 if driver in ("rdps", "gfs") else 12
     parent_syn = cycle_utc.replace(
-        hour=(cycle_utc.hour // 12) * 12, minute=0, second=0, microsecond=0
+        hour=(cycle_utc.hour // cadence_h) * cadence_h, minute=0, second=0, microsecond=0
     )
     dt_h = (cycle_utc - parent_syn).total_seconds() / 3600.0
-    h_lo = int(dt_h // 3.0) * 3
-    h_hi = h_lo + 3
-    alpha = (dt_h - float(h_lo)) / 3.0
+    h_lo = int(dt_h // float(step_h)) * step_h
+    h_hi = h_lo + step_h
+    alpha = (dt_h - float(h_lo)) / float(step_h)
     return parent_syn, h_lo, h_hi, alpha
+
+
+def compute_lbc_lead_hours(driver: str, hours: int, lbc_step: int) -> list[int]:
+    """Compute LBC lead hours covering [0, hours] with >= 2 bracketing slices whenever hours > 0."""
+    min_cadence = 3 if driver in ("gdps", "geps") else 1
+    step_h = max(min_cadence, int(lbc_step))
+    h_end = max(0, int(hours))
+    lead_hours = list(range(0, h_end + 1, step_h))
+    if lead_hours[-1] < h_end:
+        lead_hours.append(lead_hours[-1] + step_h)
+    return lead_hours
+
+
+def _read_init_htopo_and_ref_prof(init_nc: Path) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray]]:
+    """Read h_topo and frozen f000 hydrostatic (th_prof, qv_prof) from an existing echo_init.nc."""
+    try:
+        import h5py  # type: ignore[import-not-found]
+        with h5py.File(str(init_nc), "r", locking=False) as f:
+            h_topo = np.asarray(f["h_topo"][:], dtype=np.float32)
+            th_prof = np.mean(np.asarray(f["theta"][:], dtype=np.float64), axis=(1, 2))
+            qv_prof = np.maximum(0.0, np.mean(np.asarray(f["qv"][:], dtype=np.float64), axis=(1, 2)))
+    except Exception:
+        if Dataset is None:
+            raise RuntimeError("h5py or netCDF4 required to read echo_init.nc for --lbc-only")
+        with Dataset(str(init_nc), "r") as ds:
+            h_topo = np.asarray(ds.variables["h_topo"][:], dtype=np.float32)
+            th_prof = np.mean(np.asarray(ds.variables["theta"][:], dtype=np.float64), axis=(1, 2))
+            qv_prof = np.maximum(0.0, np.mean(np.asarray(ds.variables["qv"][:], dtype=np.float64), axis=(1, 2)))
+    for k in range(1, len(th_prof)):
+        if th_prof[k] < th_prof[k - 1] + 0.05:
+            th_prof[k] = th_prof[k - 1] + 0.05
+    return h_topo, (th_prof, qv_prof)
+
+
+def _load_compatible_existing_lbc_slices(
+    lbc_nc: Path,
+    preset,
+    *,
+    compact_lbc: bool,
+    n_rim: int,
+    stride_syn: int,
+    expected_src_prefix: str,
+) -> dict[int, dict[str, Any]]:
+    """Load existing LBC slices keyed by integer seconds if format, grid, and driver match."""
+    if not lbc_nc.exists() or lbc_nc.stat().st_size < 1024:
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    try:
+        try:
+            import h5py  # type: ignore[import-not-found]
+            with h5py.File(str(lbc_nc), "r", locking=False) as f:
+                src_raw = f.attrs.get("source_model", "")
+                src_str = src_raw.decode("utf-8", errors="ignore") if isinstance(src_raw, (bytes, bytearray)) else str(src_raw)
+                fmt_raw = f.attrs.get("format", "")
+                fmt_str = fmt_raw.decode("utf-8", errors="ignore") if isinstance(fmt_raw, (bytes, bytearray)) else str(fmt_raw)
+                if expected_src_prefix and src_str and not src_str.upper().startswith(expected_src_prefix.upper()):
+                    return {}
+                is_cmp = (fmt_str == "ECHO_COMPACT_LBC_V1") or ("u_syn" in f)
+                if bool(compact_lbc) != bool(is_cmp):
+                    return {}
+                ts_arr = np.asarray(f["time_s"][:], dtype=np.float64)
+                if is_cmp:
+                    nr = int(np.asarray(f.attrs.get("n_rim", n_rim)).flat[0])
+                    if nr < 0 or nr > int(n_rim):
+                        return {}
+                    nxs = int(f["u_syn"].shape[-1])
+                    nys = int(f["u_syn"].shape[-2])
+                    nz = int(f["u_syn"].shape[1])
+                    exp_nxs = len(range(0, preset.nx, max(1, int(stride_syn))))
+                    exp_nys = len(range(0, preset.ny, max(1, int(stride_syn))))
+                    if (nz, nys, nxs) != (int(preset.nz), exp_nys, exp_nxs):
+                        return {}
+                    vnames = [v for v in ("u", "v", "theta", "theta_p", "qv", "pi_p") if f"{v}_syn" in f]
+                    if not {"u", "v", "theta", "qv"}.issubset(vnames):
+                        return {}
+                    for ti, ts in enumerate(ts_arr):
+                        pk: dict[str, Any] = {"n_rim": nr, "nx_syn": nxs, "ny_syn": nys}
+                        for vn in vnames:
+                            pk[f"{vn}_syn"] = np.asarray(f[f"{vn}_syn"][ti], dtype=np.float32)
+                            if nr > 0:
+                                for side in ("west", "east", "south", "north"):
+                                    pk[f"{vn}_{side}"] = np.asarray(f[f"{vn}_{side}"][ti], dtype=np.float32)
+                        out[int(round(float(ts)))] = _conform_compact_lbc_slice_rim(
+                            pk, int(n_rim), int(preset.ny), int(preset.nx)
+                        )
+                else:
+                    if tuple(f["u"].shape[1:]) != (int(preset.nz), int(preset.ny), int(preset.nx)):
+                        return {}
+                    vnames = [v for v in ("u", "v", "theta", "theta_p", "qv", "pi_p") if v in f]
+                    if not {"u", "v", "theta", "qv"}.issubset(vnames):
+                        return {}
+                    for ti, ts in enumerate(ts_arr):
+                        out[int(round(float(ts)))] = {
+                            vn: np.asarray(f[vn][ti], dtype=np.float32) for vn in vnames
+                        }
+        except ImportError:
+            if Dataset is None:
+                return {}
+            with Dataset(str(lbc_nc), "r") as ds:
+                src_str = str(getattr(ds, "source_model", "") or "")
+                fmt_str = str(getattr(ds, "format", "") or "")
+                if expected_src_prefix and src_str and not src_str.upper().startswith(expected_src_prefix.upper()):
+                    return {}
+                is_cmp = (fmt_str == "ECHO_COMPACT_LBC_V1") or ("u_syn" in ds.variables)
+                if bool(compact_lbc) != bool(is_cmp):
+                    return {}
+                ts_arr = np.asarray(ds.variables["time_s"][:], dtype=np.float64)
+                if is_cmp:
+                    nr = int(getattr(ds, "n_rim", n_rim))
+                    if nr < 0 or nr > int(n_rim):
+                        return {}
+                    nxs = int(ds.variables["u_syn"].shape[-1])
+                    nys = int(ds.variables["u_syn"].shape[-2])
+                    nz = int(ds.variables["u_syn"].shape[1])
+                    exp_nxs = len(range(0, preset.nx, max(1, int(stride_syn))))
+                    exp_nys = len(range(0, preset.ny, max(1, int(stride_syn))))
+                    if (nz, nys, nxs) != (int(preset.nz), exp_nys, exp_nxs):
+                        return {}
+                    vnames = [v for v in ("u", "v", "theta", "theta_p", "qv", "pi_p") if f"{v}_syn" in ds.variables]
+                    if not {"u", "v", "theta", "qv"}.issubset(vnames):
+                        return {}
+                    for ti, ts in enumerate(ts_arr):
+                        pk = {"n_rim": nr, "nx_syn": nxs, "ny_syn": nys}
+                        for vn in vnames:
+                            pk[f"{vn}_syn"] = np.asarray(ds.variables[f"{vn}_syn"][ti], dtype=np.float32)
+                            if nr > 0:
+                                for side in ("west", "east", "south", "north"):
+                                    pk[f"{vn}_{side}"] = np.asarray(ds.variables[f"{vn}_{side}"][ti], dtype=np.float32)
+                        out[int(round(float(ts)))] = _conform_compact_lbc_slice_rim(
+                            pk, int(n_rim), int(preset.ny), int(preset.nx)
+                        )
+                else:
+                    if tuple(ds.variables["u"].shape[1:]) != (int(preset.nz), int(preset.ny), int(preset.nx)):
+                        return {}
+                    vnames = [v for v in ("u", "v", "theta", "theta_p", "qv", "pi_p") if v in ds.variables]
+                    if not {"u", "v", "theta", "qv"}.issubset(vnames):
+                        return {}
+                    for ti, ts in enumerate(ts_arr):
+                        out[int(round(float(ts)))] = {
+                            vn: np.asarray(ds.variables[vn][ti], dtype=np.float32) for vn in vnames
+                        }
+    except Exception:
+        return {}
+    return out
+
+
+def rebuild_or_extend_lbc_only(
+    *,
+    preset,
+    coords: dict[str, np.ndarray],
+    driver: str,
+    cycle_utc: datetime,
+    hours: int,
+    lbc_step: int,
+    out_dir: Path,
+    compact_lbc: bool = False,
+    rim_width: int = 24,
+    synoptic_stride: int = 8,
+    geps_member: int = 0,
+) -> Path:
+    """Extend or rebuild echo_lbc.nc for --hours while strictly reusing existing echo_init.nc."""
+    init_nc = out_dir / "echo_init.nc"
+    lbc_nc = out_dir / "echo_lbc.nc"
+    if not init_nc.exists():
+        raise FileNotFoundError(f"--lbc-only requires existing {init_nc}")
+
+    h_topo, f000_ref_prof = _read_init_htopo_and_ref_prof(init_nc)
+    z_s_3d = build_sleve_z_s(coords["zeta_w"], h_topo, preset.z_top)
+    raw_dir = out_dir / "raw_grib"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    src_tag = (
+        "GDPS_15km" if driver == "gdps" else (
+            f"GEPS_MEM{geps_member:02d}" if driver == "geps" else (
+                "GFS_0p25" if driver == "gfs" else driver.upper()
+            )
+        )
+    )
+    src_prefix = "GDPS" if driver == "gdps" else ("GEPS" if driver == "geps" else ("GFS" if driver == "gfs" else driver.upper()))
+    reused_by_ts = _load_compatible_existing_lbc_slices(
+        lbc_nc,
+        preset,
+        compact_lbc=compact_lbc,
+        n_rim=rim_width,
+        stride_syn=synoptic_stride,
+        expected_src_prefix=src_prefix,
+    )
+
+    if driver in ("rdps", "gfs") and (cycle_utc.hour % 6 != 0):
+        lead_offset_h = int(cycle_utc.hour % 6)
+        driver_cycle_utc = (cycle_utc - timedelta(hours=lead_offset_h)).replace(minute=0, second=0, microsecond=0)
+    else:
+        driver_cycle_utc, lead_offset_h = resolve_driver_cycle_offset(driver, cycle_utc)
+
+    lead_hours = compute_lbc_lead_hours(driver, hours, lbc_step)
+    times_s = [float(h * 3600) for h in lead_hours]
+    slices: list[dict[str, Any]] = []
+    n_reused = 0
+    n_fetched = 0
+
+    for h in lead_hours:
+        ts_key = int(h * 3600)
+        if ts_key in reused_by_ts:
+            slices.append(reused_by_ts[ts_key])
+            n_reused += 1
+            continue
+        drv_h = h + lead_offset_h
+        print(
+            f"[echo-prep] [lbc-only] Fetching & regridding {driver.upper()} f{h:03d} "
+            f"(parent {driver_cycle_utc.strftime('%HZ')} f{drv_h:03d})...",
+            flush=True,
+        )
+        if driver in ("gdps", "geps", "rdps"):
+            grib_file = fetch_eccc_multilevel_grib(driver, driver_cycle_utc, drv_h, raw_dir, member=geps_member)
+        elif driver == "gfs":
+            grib_file = fetch_gfs_multilevel_grib(driver_cycle_utc, drv_h, raw_dir)
+        else:
+            if driver == "rap":
+                url = build_rap_grib_url(cycle_utc, h)
+            elif driver == "rrfs":
+                url = build_rrfs_grib_url(cycle_utc, h)
+            elif driver == "hrrr":
+                url = build_hrrr_grib_url(cycle_utc, h)
+            else:
+                raise ValueError(f"Unsupported driver for --lbc-only: {driver}")
+            grib_file = download_file(url, raw_dir / f"{driver}_f{h:03d}.grib2")
+        sl = regrid_grib_to_echo(
+            grib_file,
+            coords["lat"],
+            coords["lon"],
+            coords["zeta_s"],
+            h_topo=h_topo,
+            z_s_3d=z_s_3d,
+            z_top=preset.z_top,
+            ref_prof=f000_ref_prof,
+        )
+        slices.append(
+            extract_compact_lbc_slice(sl, n_rim=rim_width, stride_syn=synoptic_stride)
+            if compact_lbc
+            else sl
+        )
+        n_fetched += 1
+
+    tmp_lbc = out_dir / "echo_lbc.nc.tmp"
+    if compact_lbc:
+        write_echo_compact_lbc(
+            tmp_lbc, preset, times_s, slices,
+            n_rim=rim_width, stride_syn=synoptic_stride, source_model=src_tag,
+        )
+    else:
+        write_echo_lbc(tmp_lbc, preset, times_s, slices)
+    if lbc_nc.is_symlink():
+        lbc_nc.unlink()
+    tmp_lbc.replace(lbc_nc)
+    print(
+        f"[echo-prep] [lbc-only] Wrote {src_tag} LBC ({len(times_s)} slices, 0..{int(times_s[-1] // 3600)}h; "
+        f"reused={n_reused}, fetched={n_fetched}) -> {lbc_nc} (echo_init.nc untouched!)",
+        flush=True,
+    )
+    return lbc_nc
 
 
 def _interp_driver_slice(sl_lo: dict, sl_hi: dict, alpha: float) -> dict:
@@ -432,18 +1294,47 @@ def main() -> int:
     p.add_argument("--hours", type=int, default=6, help="LBC forecast horizon [hours] (use 120 for 5-day GDPS/GEPS)")
     p.add_argument("--lbc-step", type=int, default=3, help="LBC interval [hours]")
     p.add_argument("--compact-lbc", action="store_true", help="Write ECHO compact Rim + Coarse-Synoptic echo_lbc.nc")
-    p.add_argument("--rim-width", type=int, default=4, help="Compact LBC lateral rim width in elements (default 4 = 48 km)")
+    p.add_argument("--rim-width", type=int, default=24, help="Compact LBC lateral rim width in elements (default 24 for davies_width=24 C2 sponge)")
     p.add_argument("--synoptic-stride", type=int, default=8, help="Compact LBC synoptic interior stride (default 8 = ~96 km)")
-    p.add_argument("--fetch-obs", action="store_true", help="Fetch live ECCC SWOB-ML + NDBC buoys + upper-air AMDAR/RAOB")
-    p.add_argument("--fetch-upper-air", action="store_true", help="Fetch live AMDAR aircraft + 00Z/12Z RAOB sondes")
-    p.add_argument("--no-upper-air", action="store_true", help="Skip upper-air AMDAR/RAOB when --fetch-obs is set")
+    p.add_argument("--fetch-obs", action="store_true", help="Fetch live SWOB-ML, METAR, NDBC buoys + 24/7 upper-air (AMDAR/ACARS/VAD/AMV/RAOB)")
+    p.add_argument("--fetch-upper-air", action="store_true", help="Fetch live AMDAR/ACARS aircraft, NEXRAD VAD, GOES AMV, & 00Z/12Z RAOB sondes")
+    p.add_argument("--no-upper-air", action="store_true", help="Skip upper-air obs when --fetch-obs is set")
+    p.add_argument("--no-madis", action="store_true", help="Disable default NOAA public MADIS NetCDF ingestion")
+    p.add_argument("--no-vad", action="store_true", help="Skip NEXRAD Level-III VAD wind profiles")
+    p.add_argument("--no-amv", action="store_true", help="Skip GOES-16/18 Atmospheric Motion Vectors (AMV)")
+    p.add_argument("--no-gpsro", action="store_true", help="Skip UCAR COSMIC-2 / NOAA NESDIS GPS-RO bending-angle profiles")
+    p.add_argument("--no-microwave", action="store_true", help="Skip NOAA JPSS ATMS / GPM GMI microwave brightness temperatures")
+    p.add_argument("--fetch-cloud-obs", action="store_true", help="Emit METAR Ceil / ClrSky rows for HRRR cloud analysis")
+    p.add_argument("--fetch-gps-ipw", action="store_true", help="Fetch GPS-IPW column precipitable water obs into echo_obs.csv")
+    p.add_argument("--fetch-mesonets", action="store_true", help="Fetch high-density Mesonet (OK/NY/WTX/Synoptic/RWIS) obs into echo_obs.csv")
+    p.add_argument("--synoptic-token", default=None, help="Optional Synoptic/MesoWest API token for --fetch-mesonets")
+    p.add_argument("--fetch-goes-abi", action="store_true", help="Fetch GOES-16/18/19 ABI WV/IR radiance obs (C08/C09/C10/C13) into echo_obs.csv")
+    p.add_argument("--stamp-static-v5", default=None, help="Standalone helper: stamp v5 static geo (gvf, forest_frac, urban_frac, lake_depth, soil_type) into an existing echo_init.nc and exit")
+    p.add_argument("--lbc-only", action="store_true", help="Reuse existing echo_init.nc (h_topo & f000 ref_prof) and only extend/rebuild echo_lbc.nc for --hours")
+    p.add_argument("--surface-analysis", dest="surface_analysis", action="store_true", default=True, help="Enable direct W5.3 high-res IMS/SNODAS snow, SMAP soil, and GLSEA/OSTIA lake SST/ice analysis (default ON for real cases)")
+    p.add_argument("--no-surface-analysis", dest="surface_analysis", action="store_false", help="Disable W5.3 high-res IMS/SNODAS/SMAP/GLSEA/OSTIA surface analysis")
+    p.add_argument("--ims-file", default=None, help="Optional local IMS 1 km snow cover file (.nc/.asc/.tif/.npz) for deterministic offline runs")
+    p.add_argument("--snodas-file", default=None, help="Optional local NOHRSC SNODAS 1 km SWE/depth file (.tar/.bil/.nc/.npz) for deterministic offline runs")
+    p.add_argument("--smap-file", default=None, help="Optional local NASA SMAP L4 soil moisture file (.h5/.nc/.npz) for deterministic offline runs")
+    p.add_argument("--glsea-file", default=None, help="Optional local NOAA GLSEA Great Lakes SST/ice file (.nc/.npz) for deterministic offline runs")
+    p.add_argument("--ostia-file", default=None, help="Optional local OSTIA global SST/sea-ice file (.nc/.npz) for deterministic offline runs")
     p.add_argument("--holdout-frac", type=float, default=0.20, help="Fraction of obs stations held out blindly")
-    p.add_argument("--fetch-radar", action="store_true", help="Fetch live NOAA MRMS 3D reflectivity + GOES ABI C13 IR -> fused_radar.nc")
+    p.add_argument("--fetch-radar", action="store_true", help="Fetch live NOAA MRMS 3D reflectivity + GOES ABI C13 IR -> mrms_goes.nc")
     p.add_argument("--fused-radar", "--gridded-da", dest="fused_radar", default=None, help="Optional raw multi-radar 4D analysis NetCDF-4 to normalize for Gridded DA")
-    p.add_argument("--highres-geo", action="store_true", help="Use cached ~1.8 km NOAA ETOPO 2022 DEM + 2 km Natural Earth 10m water mask (falls back to GDPS 15 km if offline)")
+    p.add_argument("--highres-geo", action="store_true", help="Use cached ~1.8 km NOAA ETOPO 2022 DEM + 2 km Natural Earth 10m water mask + high-res SST/ice cascade")
+    p.add_argument("--highres-sst", action="store_true", help="Enable RIOPS -> RTG/OSTIA -> GLSEA high-res SST/ice cascade")
     p.add_argument("--static-geo-dir", default=None, help="Cache directory for ETOPO 2022 DEM & Natural Earth 10m polygons (default: prep/.static_geo)")
     p.add_argument("--out-dir", default="./echo_case", help="Output directory for prepared case files")
     args = p.parse_args()
+    if args.stamp_static_v5:
+        info = stamp_v5_static_geo(args.stamp_static_v5, cache_dir=args.static_geo_dir)
+        print(
+            f"[echo-prep] Stamped v5 static geo ({', '.join(info['variables'])}) -> {info['path']} "
+            f"(gvf_land={info['gvf_mean_land']:.2f}, forest_land={info['forest_mean_land']:.2f}, "
+            f"urban_max={info['urban_max']:.2f}, lake_depth_max={info['lake_depth_max']:.1f} m)",
+            flush=True,
+        )
+        return 0
     if args.synthetic:
         args.driver = "synthetic"
 
@@ -477,12 +1368,42 @@ def main() -> int:
     print(f"[echo-prep] Driver={args.driver} | Cycle={cycle_utc.strftime('%Y-%m-%dT%H:%MZ')} | Horizon={args.hours}h (step={args.lbc_step}h)")
     print(f"[echo-prep] BBox: lat [{bbox[0]:.2f}, {bbox[2]:.2f}], lon [{bbox[1]:.2f}, {bbox[3]:.2f}]")
 
+    if args.lbc_only:
+        rebuild_or_extend_lbc_only(
+            preset=preset,
+            coords=coords,
+            driver=args.driver,
+            cycle_utc=cycle_utc,
+            hours=args.hours,
+            lbc_step=args.lbc_step,
+            out_dir=out_dir,
+            compact_lbc=bool(args.compact_lbc),
+            rim_width=int(args.rim_width),
+            synoptic_stride=int(args.synoptic_stride),
+            geps_member=int(args.geps_member),
+        )
+        return 0
+
     if args.driver == "synthetic":
         if args.synthetic_regime == "north_america_5day":
             fields, times_s, slices = build_synthetic_north_america_case(
                 preset, coords, hours=args.hours, lbc_step_hr=args.lbc_step,
                 member=args.geps_member, cycle_utc=cycle_utc,
             )
+            fields.update(
+                derive_v5_static_geo_fields(
+                    coords["lat"], coords["lon"], fields["land_mask"], fields["h_topo"],
+                    geo=fields, cycle_utc=cycle_utc, cache_dir=args.static_geo_dir,
+                )
+            )
+            if any(getattr(args, k, None) is not None for k in ("ims_file", "snodas_file", "smap_file", "glsea_file", "ostia_file")):
+                apply_highres_surface_analysis(
+                    fields, coords["lat"], coords["lon"], cycle_utc,
+                    ims_file=args.ims_file, snodas_file=args.snodas_file,
+                    smap_file=args.smap_file, glsea_file=args.glsea_file,
+                    ostia_file=args.ostia_file, allow_remote=False,
+                )
+                fields.pop("_smap_valid_mask", None)
             write_echo_init(out_dir / "echo_init.nc", preset, fields)
             if args.compact_lbc:
                 write_echo_compact_lbc(
@@ -496,6 +1417,20 @@ def main() -> int:
                 write_echo_lbc(out_dir / "echo_lbc.nc", preset, times_s, slices)
         else:
             fields = build_synthetic_great_lakes_case(preset, coords, args.synthetic_regime, cycle_utc)
+            fields.update(
+                derive_v5_static_geo_fields(
+                    coords["lat"], coords["lon"], fields["land_mask"], fields["h_topo"],
+                    geo=fields, cycle_utc=cycle_utc, cache_dir=args.static_geo_dir,
+                )
+            )
+            if any(getattr(args, k, None) is not None for k in ("ims_file", "snodas_file", "smap_file", "glsea_file", "ostia_file")):
+                apply_highres_surface_analysis(
+                    fields, coords["lat"], coords["lon"], cycle_utc,
+                    ims_file=args.ims_file, snodas_file=args.snodas_file,
+                    smap_file=args.smap_file, glsea_file=args.glsea_file,
+                    ostia_file=args.ostia_file, allow_remote=False,
+                )
+                fields.pop("_smap_valid_mask", None)
             write_echo_init(out_dir / "echo_init.nc", preset, fields)
             times_s = [float(h * 3600) for h in range(0, args.hours + 1, max(1, args.lbc_step))]
             slices = []
@@ -566,7 +1501,11 @@ def main() -> int:
                 flush=True,
             )
         else:
-            driver_cycle_utc, lead_offset_h = resolve_driver_cycle_offset(args.driver, cycle_utc)
+            if args.driver in ("rdps", "gfs") and (cycle_utc.hour % 6 != 0):
+                lead_offset_h = int(cycle_utc.hour % 6)
+                driver_cycle_utc = (cycle_utc - timedelta(hours=lead_offset_h)).replace(minute=0, second=0, microsecond=0)
+            else:
+                driver_cycle_utc, lead_offset_h = resolve_driver_cycle_offset(args.driver, cycle_utc)
             if lead_offset_h > 0:
                 print(
                     f"[echo-prep] Off-synoptic {args.driver.upper()} cycle {cycle_utc.strftime('%Y-%m-%dT%H:%MZ')} -> "
@@ -581,7 +1520,7 @@ def main() -> int:
         if args.driver in ("gdps", "geps", "rdps", "gfs"):
             try:
                 sfc_grib = (
-                    fetch_gfs_surface_grib(cycle_utc, 0, raw_dir)
+                    fetch_gfs_surface_grib(driver_cycle_utc, lead_offset_h, raw_dir)
                     if args.driver == "gfs"
                     else fetch_eccc_surface_grib(
                         args.driver, driver_cycle_utc, lead_offset_h, raw_dir, member=args.geps_member
@@ -592,6 +1531,7 @@ def main() -> int:
                     sfc_obs = regrid_surface_grib_to_echo(
                         sfc_grib, coords["lat"], coords["lon"], geo["land_mask"],
                         p_sfc=p_est, preserve_land_mask=using_highres_mask,
+                        apply_cold_soil_floor=False,
                     )
                     if "h_topo" in sfc_obs:
                         h_topo_driver = sfc_obs["h_topo"]
@@ -618,6 +1558,9 @@ def main() -> int:
                         # Preserve 1 km snow-free EarthEnv albedo_land so radiation_column.hpp can
                         # dynamically blend live snowpack albedo without coarse 15 km GDPS artifacts.
                         geo["albedo_land"] = bio["albedo_land"]
+                        for v5_k in ("urban_frac", "forest_frac", "lake_depth", "veg_frac"):
+                            if v5_k in bio:
+                                geo[v5_k] = bio[v5_k]
                     elif not using_highres_mask and "albedo_land" in sfc_obs:
                         geo["albedo_land"] = np.where(geo["land_mask"] < 0.5, 0.08, sfc_obs["albedo_land"]).astype(np.float32)
                     if sfc_obs:
@@ -632,9 +1575,10 @@ def main() -> int:
         f000_ref_prof = None
         if sub_bracket is not None:
             _, br_lo, br_hi, br_alpha = sub_bracket
-            dt_cycle_h = float(br_lo) + 3.0 * br_alpha
-            step_h = max(3, int(args.lbc_step))
-            # Fetch bracketing 3-h leads for exact t=0 interpolation, then continue through forecast horizon
+            br_span = float(br_hi - br_lo)
+            dt_cycle_h = float(br_lo) + br_span * br_alpha
+            step_h = max(1 if args.driver in ("rdps", "gfs") else 3, int(args.lbc_step))
+            # Fetch bracketing leads for exact t=0 interpolation, then continue through forecast horizon
             drv_leads = [br_lo, br_hi]
             h_next = br_hi + step_h
             while (h_next - dt_cycle_h) < float(args.hours) + 1.0e-6:
@@ -649,8 +1593,12 @@ def main() -> int:
                     f"parent {driver_cycle_utc.strftime('%HZ')} f{drv_h:03d}...",
                     flush=True,
                 )
-                grib_file = fetch_eccc_multilevel_grib(
-                    args.driver, driver_cycle_utc, drv_h, raw_dir, member=args.geps_member
+                grib_file = (
+                    fetch_gfs_multilevel_grib(driver_cycle_utc, drv_h, raw_dir)
+                    if args.driver == "gfs"
+                    else fetch_eccc_multilevel_grib(
+                        args.driver, driver_cycle_utc, drv_h, raw_dir, member=args.geps_member
+                    )
                 )
                 sl = regrid_grib_to_echo(
                     grib_file,
@@ -682,7 +1630,7 @@ def main() -> int:
                     else sl
                 )
         else:
-            lead_hours = list(range(0, args.hours + 1, max(1, args.lbc_step)))
+            lead_hours = compute_lbc_lead_hours(args.driver, args.hours, args.lbc_step)
             times_s = [float(h * 3600) for h in lead_hours]
             for h in lead_hours:
                 drv_h = h + lead_offset_h
@@ -699,7 +1647,7 @@ def main() -> int:
                         args.driver, driver_cycle_utc, drv_h, raw_dir, member=args.geps_member
                     )
                 elif args.driver == "gfs":
-                    grib_file = fetch_gfs_multilevel_grib(cycle_utc, h, raw_dir)
+                    grib_file = fetch_gfs_multilevel_grib(driver_cycle_utc, drv_h, raw_dir)
                 else:
                     if args.driver == "rap":
                         url = build_rap_grib_url(cycle_utc, h)
@@ -738,55 +1686,47 @@ def main() -> int:
                 )
             )
         )
-        water = geo["land_mask"] < 0.5
-        sst_def = np.clip(301.0 - 0.55 * np.maximum(0.0, coords["lat"] - 22.0), 271.5, 303.0).astype(np.float32)
-        ice_def = np.where(water & (coords["lat"] > 62.0), np.clip((coords["lat"] - 62.0) / 10.0, 0.0, 1.0), 0.0).astype(np.float32)
-        sst_use = sfc_obs.get("sst", sst_def if is_continental else np.full_like(coords["lat"], 278.0, dtype=np.float32))
-        # Patch 1.3 km NOAA GLERL ACSPO GLSEA satellite Great Lakes SST whenever domain overlaps Great Lakes.
-        # Pass existing driver sst_use as fallback_sst_arr so non-Great-Lakes inland lakes inside gl_box
-        # (Lake Nipigon, Lake Simcoe, Lake Nipissing, Lake Abitibi, Finger Lakes) keep their local SST.
-        gl_box = (coords["lat"] >= 41.0) & (coords["lat"] <= 49.5) & (coords["lon"] >= -93.0) & (coords["lon"] <= -75.5)
-        gl_water = water & gl_box
-        if np.any(gl_water):
-            if not is_continental:
-                glsea_res = fetch_glsea_sst(
-                    cycle_utc, coords["lat"], coords["lon"], geo["land_mask"], raw_dir,
-                    fallback_sst_arr=sst_use, return_valid_mask=True,
-                )
-                if glsea_res is not None:
-                    glsea, gl_patched = glsea_res
-                    n_patched = int(np.sum(gl_patched))
-                    if n_patched > 0:
-                        sst_use = glsea
-                        print(f"[echo-prep] Ingested 1.3 km NOAA GLERL ACSPO GLSEA Great Lakes SST ({n_patched:,} water cells, mean={float(np.mean(sst_use[gl_patched])):.2f} K)", flush=True)
-            else:
-                jj_gl, ii_gl = np.where(gl_water)
-                j0g, j1g = int(jj_gl.min()), int(jj_gl.max()) + 1
-                i0g, i1g = int(ii_gl.min()), int(ii_gl.max()) + 1
-                glsea_res = fetch_glsea_sst(
-                    cycle_utc,
-                    coords["lat"][j0g:j1g, i0g:i1g],
-                    coords["lon"][j0g:j1g, i0g:i1g],
-                    geo["land_mask"][j0g:j1g, i0g:i1g],
-                    raw_dir,
-                    fallback_sst_arr=sst_use[j0g:j1g, i0g:i1g],
-                    return_valid_mask=True,
-                )
-                if glsea_res is not None:
-                    glsea_sub, gl_patched_sub = glsea_res
-                    sub_m = gl_water[j0g:j1g, i0g:i1g] & gl_patched_sub
-                    n_patched = int(np.sum(sub_m))
-                    if n_patched > 0:
-                        sst_use = sst_use.copy()
-                        sst_use[j0g:j1g, i0g:i1g] = np.where(sub_m, glsea_sub, sst_use[j0g:j1g, i0g:i1g])
-                        print(f"[echo-prep] Patched 1.3 km NOAA GLERL ACSPO GLSEA SST onto Great Lakes ({n_patched:,} water cells, mean={float(np.mean(sst_use[j0g:j1g, i0g:i1g][sub_m])):.2f} K)", flush=True)
-        ice_use = sfc_obs.get("ice_frac", ice_def if is_continental else np.zeros_like(coords["lat"], dtype=np.float32))
+        water = geo["land_mask"] <= 0.01
+        water_dom = geo["land_mask"] < 0.5
+        water_sst = geo["land_mask"] < 0.99
         # Convert lowest-level potential temperature theta[0] to true sensible 2m air temperature
         # using hydrostatic surface Exner pi_sfc = (p_sfc / p0)^(Rd/cp) (fallback when driver 2m T absent)
         p_sfc_arr = np.clip(s0["p_sfc"].astype(np.float64), 30000.0, 120000.0)
         pi_sfc = (p_sfc_arr / 100000.0) ** (287.05 / 1004.5)
         pi_2m = pi_sfc - (9.80665 / (1004.5 * np.maximum(150.0, s0["theta"][0].astype(np.float64)))) * 2.0
         t2m_air = (s0["theta"][0].astype(np.float64) * pi_2m).astype(np.float32)
+
+        from static_geo import build_marine_water_mask, build_glsea_great_lakes_mask
+        dx_km_init = float(preset.dx) * 1.0e-3
+        marine_init = build_marine_water_mask(
+            geo["land_mask"], geo.get("h_topo"), lat=coords["lat"], lon=coords["lon"], dx_km=dx_km_init
+        )
+        glsea_box_init = build_glsea_great_lakes_mask(
+            coords["lat"], coords["lon"], geo["land_mask"], geo.get("h_topo"), marine_mask=marine_init
+        )
+        inland_non_glsea = water_dom & (~marine_init) & (~glsea_box_init)
+
+        # Elevation-aware fallback SST: ocean uses marine lat profile, inland non-GLSEA lakes use cooled local air/skin >= 273.15 K!
+        sst_marine_def = np.clip(301.0 - 0.55 * np.maximum(0.0, coords["lat"] - 22.0), 271.5, 303.0).astype(np.float32)
+        sst_inland_def = np.clip(np.maximum(273.15, sfc_obs.get("t_skin", t2m_air)), 273.15, 303.0).astype(np.float32)
+        sst_def = np.where(inland_non_glsea, sst_inland_def, sst_marine_def).astype(np.float32)
+        ice_def = np.where(water_dom & (coords["lat"] > 62.0), np.clip((coords["lat"] - 62.0) / 10.0, 0.0, 1.0), 0.0).astype(np.float32)
+        sst_base = sfc_obs.get("sst", sst_def if is_continental else np.full_like(coords["lat"], 278.0, dtype=np.float32))
+        ice_base = sfc_obs.get("ice_frac", ice_def if is_continental else np.zeros_like(coords["lat"], dtype=np.float32))
+        # Multi-source high-res SST & sea-ice cascade (RIOPS 1/12 deg -> NOAA RTG/OSTIA [marine only!] -> GLSEA 1.3 km Great Lakes)
+        if args.highres_sst or args.highres_geo or np.any(water_sst & (coords["lat"] >= 41.0) & (coords["lat"] <= 49.5) & (coords["lon"] >= -93.0) & (coords["lon"] <= -75.5)):
+            sst_use, ice_use, sst_prov = fetch_highres_sst_ice_cascade(
+                cycle_utc, coords["lat"], coords["lon"], geo["land_mask"], raw_dir,
+                sst_base, ice_base, h_topo=geo.get("h_topo"), dx_km=dx_km_init, is_continental=is_continental,
+            )
+            print(
+                f"[echo-prep] SST/Ice cascade ({', '.join(sst_prov['sources'])}): "
+                f"RIOPS={sst_prov['riops_cells']:,}, RTG/OSTIA={sst_prov['rtg_ostia_cells']:,}, "
+                f"GLSEA={sst_prov['glsea_cells']:,}, driver_fallback={sst_prov['driver_fallback_cells']:,}",
+                flush=True,
+            )
+        else:
+            sst_use, ice_use = sst_base, ice_base
         t2m_init = sfc_obs.get("t2m", np.where(water, 0.65 * t2m_air + 0.35 * sst_use, t2m_air).astype(np.float32))
         t_skin_init = sfc_obs.get("t_skin", np.where(water, sst_use, t2m_air).astype(np.float32))
         if "t_skin" in sfc_obs:
@@ -795,11 +1735,19 @@ def main() -> int:
         dt_elev = None
         if using_highres_dem and h_topo_driver is not None:
             dh = geo["h_topo"].astype(np.float64) - h_topo_driver.astype(np.float64)
-            dt_elev = np.where(water, 0.0, np.clip(-0.0065 * dh, -12.0, 12.0)).astype(np.float32)
+            dt_elev_all = np.clip(-0.0065 * dh, -12.0, 12.0).astype(np.float32)
+            dt_elev = np.where(water, 0.0, dt_elev_all).astype(np.float32)
             if "t2m" in sfc_obs:
                 t2m_init = np.clip(t2m_init + dt_elev, 200.0, 340.0).astype(np.float32)
             if "t_skin" in sfc_obs:
                 t_skin_init = np.clip(t_skin_init + dt_elev, 200.0, 340.0).astype(np.float32)
+            if np.any(inland_non_glsea):
+                sst_use = np.where(
+                    inland_non_glsea,
+                    np.clip(sst_use + dt_elev_all, 273.15, 305.0),
+                    sst_use,
+                ).astype(np.float32)
+                t_skin_init = np.where(inland_non_glsea, sst_use, t_skin_init).astype(np.float32)
         z1_agl = np.maximum(5.0, z_s_3d[0] - geo["h_topo"].astype(np.float64))
         z0_eff = np.where(water, 0.0005, np.maximum(1.0e-4, geo["z0_land"].astype(np.float64)))
         u10_fac = np.clip(np.log(10.0 / z0_eff) / np.log(np.maximum(12.0, z1_agl) / z0_eff), 0.5, 1.0).astype(np.float32)
@@ -817,28 +1765,96 @@ def main() -> int:
             "utc_hour": float(cycle_utc.hour + cycle_utc.minute / 60.0),
             "valid_time_utc": cycle_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "source_model": src_tag,
+            "v534_coastal_mask": 1,
+            "v540_grid_z10": 1,
+            "v540_init_repaired": 1,
+            "v541_init_repaired": 1,
         }
-        for opt_k in ("snow_swe", "t_soil", "q_soil"):
+        for opt_k in ("snow_swe", "snow_depth", "t_soil", "q_soil"):
             if opt_k in sfc_obs:
                 fields[opt_k] = sfc_obs[opt_k]
         if dt_elev is not None and "t_soil" in fields:
             fields["t_soil"] = np.clip(fields["t_soil"] + dt_elev[None, :, :], 200.0, 340.0).astype(np.float32)
         if "snow_swe" in fields:
             fields["snow_swe"] = np.where(water, 0.0, fields["snow_swe"]).astype(np.float32)
-        # Over snowpack, top soil thermal slab (layer 0) & skin represent the cold snow-air
-        # interface, not insulated ~0 C sub-snow soil underneath (deeper layers 1..3 keep GDPS
-        # soil temp). On snow-free land (f_sn == 0), strictly preserve GDPS radiative t_skin_init!
-        if "snow_swe" in fields and "t_soil" in fields:
-            f_sn = np.clip(fields["snow_swe"] / 25.0, 0.0, 1.0)
-            t_sn_top = np.minimum(273.15, np.minimum(t_skin_init, t2m_init))
-            t_soil_adj = fields["t_soil"].copy()
-            t_soil_adj[0] = np.where(water, t_soil_adj[0], (1.0 - f_sn) * t_soil_adj[0] + f_sn * t_sn_top).astype(np.float32)
-            fields["t_soil"] = t_soil_adj
-            fields["t_skin"] = np.where(
-                water,
-                sst_use,
-                (1.0 - f_sn) * t_skin_init + f_sn * t_sn_top,
-            ).astype(np.float32)
+        # Preserve the sub-snow ~0 C geothermal soil buffer: only cap warm sub-snow t_soil[0]
+        # (> 273.15 K) down to 273.15 K (never pull sub-snow t_soil[0] down to cold skin/air!).
+        # On snow-free land (f_sn == 0), strictly preserve GDPS radiative t_skin_init & t_soil[0].
+        condition_snow_skin_and_topsoil(fields, water, t_skin_init, t2m_init, sst_use)
+        proj_init = LambertConformalProjection(preset.ref_lat, preset.ref_lon, preset.truelat1, preset.truelat2)
+        fields.update(
+            derive_v5_static_geo_fields(
+                coords["lat"], coords["lon"], fields["land_mask"], fields["h_topo"],
+                geo=fields, cycle_utc=cycle_utc, cache_dir=args.static_geo_dir,
+                proj=proj_init, dx=preset.dx, dy=preset.dy,
+            )
+        )
+        if "q_soil" in fields:
+            fields["q_soil"] = condition_cold_soil_moisture(
+                fields["q_soil"],
+                fields["land_mask"],
+                t_soil=fields.get("t_soil"),
+                snow_swe=fields.get("snow_swe"),
+                soil_type=fields.get("soil_type"),
+                soil_avail=fields.get("soil_avail"),
+                t2m=fields.get("t2m"),
+            )
+        has_local_sfc = any(
+            getattr(args, k, None) is not None
+            for k in ("ims_file", "snodas_file", "smap_file", "glsea_file", "ostia_file")
+        )
+        smap_valid_mask = None
+        smap_cells = 0
+        if args.surface_analysis or has_local_sfc:
+            try:
+                sfc_sum = apply_highres_surface_analysis(
+                    fields,
+                    coords["lat"],
+                    coords["lon"],
+                    cycle_utc,
+                    raw_dir=raw_dir,
+                    ims_file=args.ims_file,
+                    snodas_file=args.snodas_file,
+                    smap_file=args.smap_file,
+                    glsea_file=args.glsea_file,
+                    ostia_file=args.ostia_file,
+                    allow_remote=bool(args.surface_analysis),
+                )
+                smap_valid_mask = fields.pop("_smap_valid_mask", None)
+                snow_s = sfc_sum.get("snow", {})
+                soil_s = sfc_sum.get("soil", {})
+                smap_cells = int(soil_s.get("smap_cells", 0))
+                if smap_cells > 0:
+                    fields["v537_smap_stamped"] = 1
+                wat_s = sfc_sum.get("water", {})
+                print(
+                    f"[echo-prep] W5.3 Surface Analysis: "
+                    f"snow(snodas={snow_s.get('snodas_cells', 0)}, ims_clr={snow_s.get('ims_cleared_cells', 0)}, "
+                    f"ims_add={snow_s.get('ims_added_cells', 0)}) | "
+                    f"soil(smap={smap_cells}) | "
+                    f"water(glsea={wat_s.get('glsea_cells', 0)}, ostia={wat_s.get('ostia_cells', 0)})",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[echo-prep] Warning: W5.3 surface analysis skipped ({exc})", flush=True)
+        # v5.3.9 (#258): Restore ISBA -> USDA PHYS-S7b soil-moisture porosity translation
+        # (w_blend = 0.65 * w_sub) whenever SMAP L4 is absent on ECCC ISBA/GDPS drivers.
+        is_isba_driver = args.driver in ("gdps", "geps", "rdps")
+        if "q_soil" in fields and smap_cells == 0 and is_isba_driver:
+            from fetch_drivers import calibrate_driver_isba_to_usda_soil_moisture
+            fields["q_soil"] = calibrate_driver_isba_to_usda_soil_moisture(
+                fields["q_soil"],
+                fields["land_mask"],
+                soil_type=fields.get("soil_type"),
+                soil_avail=fields.get("soil_avail"),
+                smap_valid_mask=smap_valid_mask,
+            )
+        n_coast_filled = populate_fractional_coastal_land_tiles(fields)
+        if n_coast_filled > 0:
+            print(
+                f"[echo-prep] Populated calibrated land-tile properties on {n_coast_filled:,} fractional coastal pixels (0.01 < lm < 0.5)",
+                flush=True,
+            )
         write_echo_init(out_dir / "echo_init.nc", preset, fields)
         del fields, s0
         if args.compact_lbc:
@@ -850,8 +1866,18 @@ def main() -> int:
             write_echo_lbc(out_dir / "echo_lbc.nc", preset, times_s, slices)
         print(f"[echo-prep] Wrote live {src_tag} init & {len(times_s)}-slice LBC -> {out_dir}")
 
-    if args.fetch_obs or args.fetch_upper_air:
+    # Normalize regional 4D multi-radar analysis BEFORE writing echo_obs.csv so VAD winds
+    # inside valid multi-radar wind coverage can be cleanly excluded (zero double-counting).
+    gridded_da_nc: Path | None = None
+    if args.fused_radar:
+        gridded_da_nc = out_dir / "fused_radar.nc"
+        summary = normalize_fused_radar(args.fused_radar, gridded_da_nc)
+        print(f"[echo-prep] Normalized fused radar -> {gridded_da_nc} ({summary})")
+
+    if args.fetch_obs or args.fetch_upper_air or args.fetch_gps_ipw or args.fetch_mesonets or args.fetch_goes_abi:
         rows = []
+        madis_got_sfc = False
+        madis_got_ua = False
         if args.fetch_obs:
             swob_coords: list[tuple[float, float]] = []
             try:
@@ -861,39 +1887,115 @@ def main() -> int:
                 print(f"[echo-prep] Fetched {len(swob)} QA-passed ECCC SWOB-ML observations (cycle-matched)")
             except Exception as exc:
                 print(f"[echo-prep] Warning: SWOB-ML fetch failed ({exc})")
-            try:
-                metar = fetch_us_metar_obs(bbox, cycle_utc=cycle_utc, existing_coords=swob_coords)
-                rows.extend(metar)
-                print(f"[echo-prep] Fetched {len(metar)} QA-passed US/CA ASOS/METAR observations (deduplicated)")
-            except Exception as exc:
-                print(f"[echo-prep] Warning: US METAR fetch failed ({exc})")
-            try:
-                buoys = fetch_ndbc_buoys(bbox, cycle_utc=cycle_utc)
-                rows.extend(buoys)
-                print(f"[echo-prep] Fetched {len(buoys)} cycle-matched NDBC/GLOS buoy observations")
-            except Exception as exc:
-                print(f"[echo-prep] Warning: NDBC buoy fetch failed ({exc})")
+            if not getattr(args, "no_madis", False):
+                try:
+                    mds = ("metar", "hfmetar", "maritime", "mesonet") if args.no_upper_air else (
+                        "metar", "hfmetar", "maritime", "mesonet", "acars", "raob"
+                    )
+                    madis_rows = fetch_madis_obs(
+                        bbox, cycle_utc, datasets=mds, include_cloud_obs=args.fetch_cloud_obs,
+                    )
+                    if madis_rows:
+                        swob_bins = {
+                            (int(round(lat / 0.02)), int(round(lon / 0.02))) for lat, lon in swob_coords
+                        }
+                        kept_m = [
+                            r for r in madis_rows
+                            if not (
+                                r["type"] in ("T2m", "Q2m", "U10m", "V10m", "Psfc")
+                                and (int(round(r["lat"] / 0.02)), int(round(r["lon"] / 0.02))) in swob_bins
+                            )
+                        ]
+                        rows.extend(kept_m)
+                        madis_got_sfc = any(r["station_id"].startswith("METAR_") for r in kept_m)
+                        madis_got_ua = any(r["station_id"].startswith(("ACARS_", "RAOB_")) for r in kept_m)
+                        print(f"[echo-prep] Fetched {len(kept_m)} NOAA MADIS observations (metar/hfmetar/maritime/mesonet/acars/raob)")
+                except Exception as exc:
+                    print(f"[echo-prep] Warning: MADIS fetch failed ({exc})")
+            if not madis_got_sfc:
+                try:
+                    metar = fetch_us_metar_obs(
+                        bbox, cycle_utc=cycle_utc, existing_coords=swob_coords,
+                        include_cloud_obs=args.fetch_cloud_obs,
+                    )
+                    rows.extend(metar)
+                    print(f"[echo-prep] Fetched {len(metar)} QA-passed US/CA ASOS/METAR observations (deduplicated)")
+                except Exception as exc:
+                    print(f"[echo-prep] Warning: US METAR fetch failed ({exc})")
+                try:
+                    buoys = fetch_ndbc_buoys(bbox, cycle_utc=cycle_utc)
+                    rows.extend(buoys)
+                    print(f"[echo-prep] Fetched {len(buoys)} cycle-matched NDBC/GLOS buoy observations")
+                except Exception as exc:
+                    print(f"[echo-prep] Warning: NDBC buoy fetch failed ({exc})")
         if (args.fetch_upper_air or (args.fetch_obs and not args.no_upper_air)):
-            try:
-                amdar = fetch_amdar_obs(bbox, cycle_utc=cycle_utc)
-                rows.extend(amdar)
-                print(f"[echo-prep] Fetched {len(amdar)} QA-passed AMDAR/PIREP upper-air observations")
-            except Exception as exc:
-                print(f"[echo-prep] Warning: AMDAR fetch failed ({exc})")
-            try:
-                raob = fetch_raob_sondes(bbox, cycle_utc=cycle_utc)
-                rows.extend(raob)
-                if raob:
-                    print(f"[echo-prep] Fetched {len(raob)} synoptic 00Z/12Z RAOB radiosonde observations")
-            except Exception as exc:
-                print(f"[echo-prep] Warning: RAOB fetch failed ({exc})")
+            if not madis_got_ua:
+                try:
+                    amdar = fetch_amdar_obs(bbox, cycle_utc=cycle_utc)
+                    rows.extend(amdar)
+                    print(f"[echo-prep] Fetched {len(amdar)} QA-passed AMDAR/PIREP upper-air observations")
+                except Exception as exc:
+                    print(f"[echo-prep] Warning: AMDAR fetch failed ({exc})")
+                try:
+                    acars = fetch_acars_soundings(bbox, cycle_utc=cycle_utc)
+                    rows.extend(acars)
+                    if acars:
+                        print(f"[echo-prep] Fetched {len(acars)} QA-passed ACARS ascent/descent sounding observations")
+                except Exception as exc:
+                    print(f"[echo-prep] Warning: ACARS fetch failed ({exc})")
+            if not args.no_vad:
+                try:
+                    vad = fetch_nexrad_vad_obs(bbox, cycle_utc=cycle_utc)
+                    rows.extend(vad)
+                    if vad:
+                        print(f"[echo-prep] Fetched {len(vad)} QA-passed NEXRAD Level-III VAD wind observations")
+                except Exception as exc:
+                    print(f"[echo-prep] Warning: NEXRAD VAD fetch failed ({exc})")
+            if not args.no_amv:
+                try:
+                    amv = fetch_goes_amv_obs(bbox, cycle_utc=cycle_utc)
+                    rows.extend(amv)
+                    if amv:
+                        print(f"[echo-prep] Fetched {len(amv)} QA-passed GOES-16/18 AMV wind observations")
+                except Exception as exc:
+                    print(f"[echo-prep] Warning: GOES AMV fetch failed ({exc})")
+            if not madis_got_ua:
+                try:
+                    raob = fetch_raob_sondes(bbox, cycle_utc=cycle_utc)
+                    rows.extend(raob)
+                    if raob:
+                        print(f"[echo-prep] Fetched {len(raob)} synoptic 00Z/12Z RAOB radiosonde observations")
+                except Exception as exc:
+                    print(f"[echo-prep] Warning: RAOB fetch failed ({exc})")
+        rows.extend(
+            collect_wave2_obs(
+                bbox,
+                cycle_utc,
+                fetch_gps_ipw=args.fetch_gps_ipw,
+                fetch_mesonets=args.fetch_mesonets,
+                fetch_goes_abi=args.fetch_goes_abi,
+                synoptic_token=args.synoptic_token,
+            )
+        )
+        if args.fetch_obs or args.fetch_upper_air:
+            rows.extend(
+                collect_wave5_sat_obs(
+                    bbox,
+                    cycle_utc,
+                    fetch_gpsro=not args.no_gpsro,
+                    fetch_microwave=not args.no_microwave,
+                    cache_dir=raw_dir / "sat_obs",
+                )
+            )
+
+        if rows and gridded_da_nc is not None and gridded_da_nc.exists():
+            rows, n_vad_excl = mask_vad_inside_gridded_radar(rows, gridded_da_nc)
+            if n_vad_excl > 0:
+                print(f"[echo-prep] Excluded {n_vad_excl} NEXRAD VAD obs inside 4D multi-radar coverage (no double-counting)")
         if rows:
             n_a, n_h = write_obs_csv(out_dir / "echo_obs.csv", rows, holdout_frac=args.holdout_frac)
             print(f"[echo-prep] Wrote echo_obs.csv ({n_a} assimilated, {n_h} blind holdout)")
 
-    if args.fused_radar:
-        summary = normalize_fused_radar(args.fused_radar, out_dir / "fused_radar.nc")
-        print(f"[echo-prep] Normalized fused radar -> {out_dir / 'fused_radar.nc'} ({summary})")
     if args.fetch_radar:
         mrms_path = out_dir / "mrms_goes.nc"
         try:

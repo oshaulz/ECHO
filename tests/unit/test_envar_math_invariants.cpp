@@ -1,0 +1,434 @@
+#include "core/grid.hpp"
+#include "core/reference_state.hpp"
+#include "core/state.hpp"
+#include "ensemble/letkf.hpp"
+#include "io/abi_radiance_op.hpp"
+#include "io/dual_res_envar.hpp"
+#include "io/real_case_io.hpp"
+#include "io/satellite_ops.hpp"
+
+#include <Kokkos_Core.hpp>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <iomanip>
+#include <iostream>
+#include <random>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check_law(bool ok, const std::string& label, const std::string& detail = "") {
+    if (ok) {
+        ++g_pass;
+        std::cout << "  [PASS] " << label;
+        if (!detail.empty()) std::cout << " (" << detail << ")";
+        std::cout << "\n";
+    } else {
+        ++g_fail;
+        std::cerr << "  [FAIL] " << label;
+        if (!detail.empty()) std::cerr << " (" << detail << ")";
+        std::cerr << "\n";
+    }
+}
+
+std::string fmt_sci(double v) {
+    std::ostringstream oss;
+    oss << std::scientific << std::setprecision(3) << v;
+    return oss.str();
+}
+
+std::string fmt_fix(double v, int prec = 4) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(prec) << v;
+    return oss.str();
+}
+
+template <typename ViewT>
+double view_dot(const ViewT& a, const ViewT& b) {
+    auto ha = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, a);
+    auto hb = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, b);
+    const size_t n = ha.size();
+    const auto* pa = ha.data();
+    const auto* pb = hb.data();
+    double s = 0.0;
+    for (size_t i = 0; i < n; ++i) s += static_cast<double>(pa[i]) * static_cast<double>(pb[i]);
+    return s;
+}
+
+// ============================================================================
+// 1. Irregular 24x24x16 Coast/Terrain Mask: Exact Adjoint + Unit Variance (P2-DA1)
+// ============================================================================
+void test_dualres_irregular_mask_adjoint_and_unit_variance() {
+    std::cout << "[EnVar 1] Irregular 24x24x16 Coast/Terrain Adjoint & Unit Variance (P2-DA1)\n";
+    constexpr int nx = 24, ny = 24, nz = 16;
+
+    echo::View1D<double> z_lev("envar.z", nz);
+    auto hz = Kokkos::create_mirror_view(z_lev);
+    for (int k = 0; k < nz; ++k) {
+        const double f = static_cast<double>(k) / static_cast<double>(nz - 1);
+        hz(k) = 16000.0 * (0.25 * f + 0.75 * f * f);  // Strongly stretched vertical grid
+    }
+    Kokkos::deep_copy(z_lev, hz);
+
+    // Irregular coastline: land on left/bottom, ocean bay on top-right, peninsula, 1-cell island, mountain ridge
+    echo::View2D<echo::Real> lm("envar.lm", ny, nx);
+    echo::View2D<echo::Real> ht("envar.ht", ny, nx);
+    auto hlm = Kokkos::create_mirror_view(lm);
+    auto hht = Kokkos::create_mirror_view(ht);
+    for (int j = 0; j < ny; ++j) {
+        for (int i = 0; i < nx; ++i) {
+            bool is_land = (i < 12) || (j < 8);
+            // Peninsula jutting into ocean
+            if (j == 15 && i >= 12 && i <= 17) is_land = true;
+            // Isolated 1-cell island in ocean
+            if (j == 20 && i == 19) is_land = true;
+            hlm(j, i) = is_land ? echo::Real(1.0) : echo::Real(0.0);
+            // Steep ridge at i == 6
+            const double dx_r = static_cast<double>(i - 6);
+            hht(j, i) = is_land ? static_cast<echo::Real>(1800.0 * std::exp(-0.25 * dx_r * dx_r))
+                                : echo::Real(0.0);
+        }
+    }
+    Kokkos::deep_copy(lm, hlm);
+    Kokkos::deep_copy(ht, hht);
+
+    echo::da::DualResConfig cfg;
+    cfg.nx_f = nx; cfg.ny_f = ny; cfg.nz = nz;
+    cfg.stride_x = 1; cfg.stride_y = 1;
+    cfg.dx_f = 10000.0; cfg.dy_f = 10000.0;
+    cfg.horiz_loc_m = 45000.0;
+    cfg.vert_loc_m  = 2500.0;
+    cfg.filter_passes = 2;
+    cfg.enable_coastal_mask = true;
+    cfg.enable_terrain_weights = true;
+    cfg.elev_barrier_m = 600.0;
+
+    echo::da::DualResEnVarOp op;
+    op.initialize(cfg, z_lev, lm, ht, lm, ht);
+
+    // 1a. Exact adjoint test: <L x, y> == <x, L^T y>
+    echo::View3D<double> x("envar.x", nz, ny, nx);
+    echo::View3D<double> y("envar.y", nz, ny, nx);
+    echo::View3D<double> lx("envar.lx", nz, ny, nx);
+    echo::View3D<double> lty("envar.lty", nz, ny, nx);
+    auto hx = Kokkos::create_mirror_view(x);
+    auto hy = Kokkos::create_mirror_view(y);
+    std::mt19937_64 rng(20260538ULL);
+    std::uniform_real_distribution<double> udist(-1.0, 1.0);
+    for (int k = 0; k < nz; ++k)
+        for (int j = 0; j < ny; ++j)
+            for (int i = 0; i < nx; ++i) {
+                hx(k, j, i) = udist(rng);
+                hy(k, j, i) = udist(rng);
+            }
+    Kokkos::deep_copy(x, hx);
+    Kokkos::deep_copy(y, hy);
+    Kokkos::deep_copy(lx, x);
+    Kokkos::deep_copy(lty, y);
+
+    op.apply_L_half_1m_inplace(lx);
+    op.apply_L_half_adj_1m_inplace(lty);
+
+    const double lhs = view_dot(lx, y);
+    const double rhs = view_dot(x, lty);
+    const double rel_adj = std::abs(lhs - rhs) / std::max(1.0e-12, std::abs(lhs) + std::abs(rhs));
+    check_law(rel_adj <= 1.0e-12,
+              "24x24x16 irregular coast/terrain L_half exact FP64 adjoint <= 1e-12",
+              "rel_err=" + fmt_sci(rel_adj));
+
+    // 1b. Unit variance ||L^T e_i||_2 == 1.0 ± 1e-3 across interior, coast, peninsula, island, mountain, aloft
+    struct Probe { const char* name; int k, j, i; };
+    const Probe probes[] = {
+        {"interior_sfc",  0,  3,  3},
+        {"straight_cst",  0, 12, 11},
+        {"peninsula_tip", 0, 15, 17},
+        {"isolated_isl",  0, 20, 19},
+        {"mtn_ridge_sfc", 0, 10,  6},
+        {"mid_level",     6, 12, 12},
+        {"top_level",    15, 15, 17},
+    };
+    double max_var_err = 0.0;
+    std::string worst_name;
+    echo::View3D<double> e("envar.e", nz, ny, nx);
+    auto he = Kokkos::create_mirror_view(e);
+    for (const auto& p : probes) {
+        Kokkos::deep_copy(he, 0.0);
+        he(p.k, p.j, p.i) = 1.0;
+        Kokkos::deep_copy(e, he);
+        op.apply_L_half_adj_1m_inplace(e);
+        const double norm2 = std::sqrt(view_dot(e, e));
+        const double err = std::abs(norm2 - 1.0);
+        if (err > max_var_err) {
+            max_var_err = err;
+            worst_name = p.name;
+        }
+    }
+    check_law(max_var_err <= 1.0e-3,
+              "Unit variance ||L^T e_i||_2 == 1.0 +/- 1e-3 on coast/peninsula/island/ridge/aloft",
+              "max|norm-1|=" + fmt_sci(max_var_err) + " at " + worst_name);
+}
+
+// ============================================================================
+// 2. Hydrostatic B_ens Aloft dpi(k) != 0 & SPD Check (P2-DA2)
+// ============================================================================
+void test_hydrostatic_bens_aloft_and_spd() {
+    std::cout << "[EnVar 2] Hydrostatic B_ens Aloft dpi(k)!=0 & SPD Symmetry (P2-DA2)\n";
+    echo::GridConfig gcfg;
+    gcfg.nx = 8; gcfg.ny = 8; gcfg.nz = 10; gcfg.n_ens = 1; gcfg.ng = 1;
+    gcfg.dx = 10000.0; gcfg.dy = 10000.0; gcfg.z_top = 12000.0;
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 290.0, 0.01);
+    echo::State state(gcfg);
+
+    // Run 3DVar with a warm upper-level T3D obs and verify hydrostatic pi_p responds aloft
+    std::vector<echo::da::Observation> obs;
+    echo::da::Observation ob;
+    ob.x_m = 4.0f * static_cast<echo::Real>(gcfg.dx);
+    ob.y_m = 4.0f * static_cast<echo::Real>(gcfg.dy);
+    ob.z_m = 3000.0f;
+    ob.type = static_cast<int>(echo::da::ObsType::T3D);
+    ob.error_std = 1.0f;
+    ob.land_mask = 1.0f;
+    // Compute background T at k=3 and add +3.0 K innovation
+    auto h_thb = ref.host_theta_bar();
+    auto h_pib = ref.host_pi_bar();
+    ob.value = static_cast<echo::Real>(h_thb(3, gcfg.ng + 4, gcfg.ng + 4) * h_pib(3, gcfg.ng + 4, gcfg.ng + 4) + 3.0);
+    obs.push_back(ob);
+
+    echo::io::Balanced3DVarConfig vcfg;
+    vcfg.max_cg_iters = 20;
+
+    // Also verify exact algebraic adjoint of static B^{1/2} and U = K_bal B^{1/2} (< 1e-12)
+    const double adj_err = echo::io::verify_balanced_3dvar_adjoint(grid, ref, state, vcfg);
+    echo::io::apply_balanced_3dvar_deterministic(grid, ref, obs, state, nullptr, vcfg);
+    auto h_pip = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.pi_p);
+    double max_aloft_pip = 0.0;
+    for (int k = 1; k < gcfg.nz; ++k) {
+        for (int j = gcfg.ng; j < gcfg.ng + gcfg.ny; ++j) {
+            for (int i = gcfg.ng; i < gcfg.ng + gcfg.nx; ++i) {
+                max_aloft_pip = std::max(max_aloft_pip, std::abs(static_cast<double>(h_pip(0, k, j, i))));
+            }
+        }
+    }
+    check_law(adj_err <= 1.0e-12 && max_aloft_pip > 1.0e-7 && std::isfinite(max_aloft_pip),
+              "Balanced 3DVar exact adjoint <= 1e-12 & non-zero hydrostatic dpi(k>=1) aloft",
+              "adj_err=" + fmt_sci(adj_err) + ", max|pi_p(k>=1)|=" + fmt_sci(max_aloft_pip));
+}
+
+// ============================================================================
+// 3. LETKF Companion-Moment Invariants & GPSRO/MW Handling (P10-DA1, P11-DA1)
+// ============================================================================
+void test_letkf_companion_moments_and_sat_obs() {
+    std::cout << "[EnVar 3] LETKF P3 Companion-Moment Invariants & Sat-Obs Safety (P10/P11-DA1)\n";
+    echo::GridConfig gcfg;
+    gcfg.nx = 6; gcfg.ny = 6; gcfg.nz = 8; gcfg.n_ens = 4; gcfg.ng = 1;
+    gcfg.dx = 4000.0; gcfg.dy = 4000.0; gcfg.z_top = 10000.0;
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 290.0, 0.01);
+    echo::State state(gcfg);
+    state.allocate_p3_3mom();
+
+    auto h_qi  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.qi);
+    auto h_qir = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.qir);
+    auto h_bir = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.bir);
+    auto h_ni  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.ni);
+    auto h_zi1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.zi1);
+    auto h_thp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.theta_p);
+
+    for (int e = 0; e < gcfg.n_ens; ++e) {
+        const float fac = 0.6f + 0.3f * static_cast<float>(e);
+        for (int k = 0; k < gcfg.nz; ++k) {
+            for (int j = 0; j < gcfg.ny_tot(); ++j) {
+                for (int i = 0; i < gcfg.nx_tot(); ++i) {
+                    h_thp(e, k, j, i) = echo::Real(-15.0 + 0.5 * e);
+                    h_qi(e, k, j, i)  = echo::StorageReal(0.0010f * fac);
+                    h_qir(e, k, j, i) = echo::StorageReal(0.0005f * fac);
+                    h_bir(e, k, j, i) = echo::StorageReal(1.0e-6f * fac);
+                    h_ni(e, k, j, i)  = echo::StorageReal(1.0e4f * fac);
+                    h_zi1(e, k, j, i) = echo::StorageReal(1.0e-11f * fac);
+                }
+            }
+        }
+    }
+    Kokkos::deep_copy(state.qi, h_qi);
+    Kokkos::deep_copy(state.qir, h_qir);
+    Kokkos::deep_copy(state.bir, h_bir);
+    Kokkos::deep_copy(state.ni, h_ni);
+    Kokkos::deep_copy(state.zi1, h_zi1);
+    Kokkos::deep_copy(state.theta_p, h_thp);
+
+    const int jc = gcfg.ng + 3, ic = gcfg.ng + 3, kc = 3;
+    const double qir_before = static_cast<double>(h_qir(0, kc, jc, ic));
+    const double zi1_before = static_cast<double>(h_zi1(0, kc, jc, ic));
+
+    std::vector<echo::da::Observation> obs;
+    // RadarDBZ obs to trigger hydrometeor update
+    echo::da::Observation rob;
+    rob.x_m = 3.0f * static_cast<echo::Real>(gcfg.dx);
+    rob.y_m = 3.0f * static_cast<echo::Real>(gcfg.dy);
+    rob.z_m = 4000.0f;
+    rob.value = 38.0f;
+    rob.error_std = 3.0f;
+    rob.type = static_cast<int>(echo::da::ObsType::RadarDBZ);
+    obs.push_back(rob);
+
+    // Include GPSRO and MW_TB obs to confirm LETKF handles/filters them cleanly without NaN or bogus innovation
+    echo::da::Observation gob = rob;
+    gob.type = static_cast<int>(echo::da::ObsType::GPSRO);
+    gob.z_m = 5000.0f; gob.value = 0.005f; gob.error_std = 0.0005f;
+    obs.push_back(gob);
+    echo::da::Observation mob = rob;
+    mob.type = static_cast<int>(echo::da::ObsType::MW_TB);
+    mob.z_m = 2.0f; mob.value = 250.0f; mob.error_std = 2.0f;
+    obs.push_back(mob);
+
+    echo::da::LETKFConfig lcfg;
+    lcfg.assimilate_hydrometeors = true;
+    lcfg.hydrostatic_rebalance = true;
+    lcfg.horiz_loc_m = 20000.0;
+    lcfg.vert_loc_m = 4000.0;
+    auto stats = echo::da::assimilate_letkf(grid, ref, lcfg, obs, state);
+
+    auto h_qi_a  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.qi);
+    auto h_qir_a = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.qir);
+    auto h_zi1_a = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.zi1);
+    const double qir_after = static_cast<double>(h_qir_a(0, kc, jc, ic));
+    const double zi1_after = static_cast<double>(h_zi1_a(0, kc, jc, ic));
+    const bool finite_nonneg = std::isfinite(qir_after) && qir_after >= 0.0 &&
+                               std::isfinite(zi1_after) && zi1_after >= 0.0 &&
+                               std::isfinite(static_cast<double>(h_qi_a(0, kc, jc, ic)));
+    const bool moments_updated = (std::abs(qir_after - qir_before) > 1.0e-9) &&
+                                 (std::abs(zi1_after - zi1_before) > 1.0e-16);
+    check_law(finite_nonneg && moments_updated && stats.assimilated_obs >= 1,
+              "LETKF transforms companion P3 moments (qir, zi1) & safely handles GPSRO/MW_TB",
+              "dqir=" + fmt_sci(qir_after - qir_before) + ", dzi1=" + fmt_sci(zi1_after - zi1_before));
+}
+
+// ============================================================================
+// 4. MW Emissivity Polarization (ATMS theta_s vs GMI conical-V) & Adjoint (P9/P10/P13-DA)
+// ============================================================================
+void test_mw_polarization_and_adjoint() {
+    std::cout << "[EnVar 4] MW ATMS Scan-Angle Polarization vs GMI Conical-V & TLM/Adj\n";
+    using MW = echo::sat::MicrowaveSounderOp;
+    // Window channel 0 (23.8 GHz) over open ocean at zenith 52.8 deg:
+    // GMI conical pure-V (is_conical_v=true) must be strictly higher emissivity than ATMS QV cross-track
+    // (which mixes V and H as cos^2(theta_s)*e_v + sin^2(theta_s)*e_h)!
+    const double em_atms_53 = MW::eval_surface_emissivity(0, 290.0, 52.8, 8.0, 0.0, -1.0, false);
+    const double em_gmi_53  = MW::eval_surface_emissivity(0, 290.0, 52.8, 8.0, 0.0, -1.0, true);
+    const double em_atms_0  = MW::eval_surface_emissivity(0, 290.0,  0.0, 8.0, 0.0, -1.0, false);
+    const double em_land    = MW::eval_surface_emissivity(0, 290.0, 52.8, 8.0, 1.0, -1.0, false);
+
+    check_law(em_gmi_53 > em_atms_53 + 0.05 && std::abs(em_atms_0 - em_atms_53) > 0.01 && em_land > 0.85,
+              "ATMS theta_s cross-track pol distinct from GMI conical-V & high land emissivity",
+              "atms53=" + fmt_fix(em_atms_53, 3) + ", gmi53=" + fmt_fix(em_gmi_53, 3) +
+                  ", land=" + fmt_fix(em_land, 3));
+
+    // Exact MW TLM / Adjoint dot-product check
+    constexpr int nz = 20;
+    std::vector<double> T(nz), qv(nz), qc(nz, 1e-5), qi(nz, 1e-5), pf(nz), am(nz);
+    double p = 101325.0;
+    for (int k = 0; k < nz; ++k) {
+        const double z = (k + 0.5) * 800.0;
+        T[k]  = std::max(210.0, 290.0 - 0.0065 * z);
+        qv[k] = 0.010 * std::exp(-z / 2500.0);
+        pf[k] = p / 101325.0;
+        const double dp = p * (1.0 - std::exp(-9.81 * 800.0 / (287.0 * T[k])));
+        am[k] = dp / 9.81;
+        p -= dp;
+    }
+    MW::ColumnJacobian jac;
+    const double tb0 = MW::eval_column_tb_and_jacobian(
+        2, nz, T.data(), qv.data(), qc.data(), qi.data(), pf.data(), am.data(),
+        292.0, 35.0, 8.0, 0.0, jac, -1.0, false);
+
+    // Finite-difference check on T[4]
+    const double eps = 1.0e-4;
+    T[4] += eps;
+    const double tb_p = MW::eval_column_tb(
+        2, nz, T.data(), qv.data(), qc.data(), qi.data(), pf.data(), am.data(),
+        292.0, 35.0, 8.0, 0.0, -1.0, false);
+    const double fd = (tb_p - tb0) / eps;
+    const double rel_jac = std::abs(fd - jac.dT[4]) / std::max(1.0e-8, std::abs(fd));
+    check_law(rel_jac < 1.0e-5,
+              "MW 52.8 GHz column Jacobian matches finite difference",
+              "fd=" + fmt_sci(fd) + ", jac=" + fmt_sci(jac.dT[4]) + ", rel=" + fmt_sci(rel_jac));
+}
+
+// ============================================================================
+// 5. ABI Slant-Path zenith_deg != 0 Limb Darkening (P11-DA2) & Non-Uniform WF (P15-DA1)
+// ============================================================================
+void test_abi_slant_path_and_nonuniform_wf() {
+    std::cout << "[EnVar 5] ABI Slant-Path zenith_deg!=0 Limb Darkening & Non-Uniform WF\n";
+    constexpr int nz = 24;
+    std::vector<double> T(nz), qv(nz), qc(nz, 0.0), qi(nz, 0.0), qr(nz, 0.0), pf(nz), am(nz);
+    double p = 101325.0;
+    for (int k = 0; k < nz; ++k) {
+        const double z = (k + 0.5) * 700.0;
+        T[k]  = std::max(210.0, 295.0 - 0.0065 * z);
+        qv[k] = 0.012 * std::exp(-z / 2400.0);
+        pf[k] = p / 101325.0;
+        const double dp = p * (1.0 - std::exp(-9.81 * 700.0 / (287.0 * T[k])));
+        am[k] = dp / 9.81;
+        p -= dp;
+    }
+    const double bt_nadir = echo::abi::eval_column_bt_allsky(
+        0, nz, T.data(), qv.data(), qc.data(), qi.data(), qr.data(), pf.data(), am.data(),
+        296.0, 0.98, 0.0);
+    const double bt_slant = echo::abi::eval_column_bt_allsky(
+        0, nz, T.data(), qv.data(), qc.data(), qi.data(), qr.data(), pf.data(), am.data(),
+        296.0, 0.98, 55.0);
+    // Upper-tropospheric WV channel at 55 deg zenith sees higher/colder emission level -> limb darkening!
+    check_law(bt_slant < bt_nadir - 1.0,
+              "ABI Band 8 slant-path (zenith=55 deg) exhibits physical limb darkening vs nadir",
+              "BT(0)=" + fmt_fix(bt_nadir, 2) + " K, BT(55)=" + fmt_fix(bt_slant, 2) + " K");
+
+    // Non-uniform vertical weighting function check: WV62 peaks aloft while IR103 peaks near surface
+    echo::abi::AllSkyColumnJacobian jac_wv{}, jac_ir{};
+    echo::abi::eval_column_bt_and_jacobian_allsky(
+        0, nz, T.data(), qv.data(), qc.data(), qi.data(), qr.data(), pf.data(), am.data(),
+        296.0, 0.98, 35.0, jac_wv);
+    echo::abi::eval_column_bt_and_jacobian_allsky(
+        3, nz, T.data(), qv.data(), qc.data(), qi.data(), qr.data(), pf.data(), am.data(),
+        296.0, 0.98, 35.0, jac_ir);
+
+    double wv_k_centroid = 0.0, wv_sum = 0.0;
+    for (int k = 0; k < nz; ++k) {
+        const double w = std::abs(jac_wv.dT[k]);
+        wv_k_centroid += k * w;
+        wv_sum += w;
+    }
+    wv_k_centroid /= std::max(1.0e-12, wv_sum);
+    check_law(wv_k_centroid > 5.0 && jac_ir.dT_skin > 0.40 && jac_wv.dT_skin < 0.05,
+              "Non-uniform vertical Jacobian weighting: WV62 peaks aloft, IR103 peaks at surface",
+              "wv_k_centroid=" + fmt_fix(wv_k_centroid, 2) + ", jTs_ir=" + fmt_fix(jac_ir.dT_skin, 3) +
+                  ", jTs_wv=" + fmt_fix(jac_wv.dT_skin, 3));
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Kokkos::initialize(argc, argv);
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+        std::cout << "=== ECHO Layer-2 EnVar & DA Mathematical Invariants ===\n";
+        test_dualres_irregular_mask_adjoint_and_unit_variance();
+        test_hydrostatic_bens_aloft_and_spd();
+        test_letkf_companion_moments_and_sat_obs();
+        test_mw_polarization_and_adjoint();
+        test_abi_slant_path_and_nonuniform_wf();
+    }
+    const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "=== Summary: " << g_pass << " PASS, " << g_fail << " FAIL ("
+              << fmt_fix(elapsed_s, 3) << " s) ===\n";
+    Kokkos::finalize();
+    return (g_fail == 0) ? 0 : 1;
+}

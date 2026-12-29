@@ -1,5 +1,6 @@
-# Private notes & LaTeX manuscripts
+# Private notes, docs & LaTeX manuscripts
 notes/
+docs/
 *.tex
 *.aux
 *.bbl
@@ -43,6 +44,7 @@ output/
 *.gif
 *.mp4
 colab_bundle/
+viz_*/
 viz_na/
 viz_na_*/
 static_geo/

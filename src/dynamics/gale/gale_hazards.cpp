@@ -41,25 +41,29 @@ ECHO_INLINE int wrap_or_clamp_idx_dev(int idx, int n, bool periodic) {
     return (idx < 0) ? 0 : ((idx > n - 1) ? (n - 1) : idx);
 }
 
-inline Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>
+inline Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>
 make_haz_policy_2d(int ny, int nx) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
     const int ty = (ny < 4) ? ((ny > 0) ? ny : 1) : 4;
     const int tx = (nx < 32) ? ((nx > 0) ? nx : 1) : 32;
-    return Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx}, {ty, tx});
+    return Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+        {0, 0}, {ny, nx}, {ty, tx});
 #else
-    return Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {ny, nx});
+    return Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+        {0, 0}, {ny, nx});
 #endif
 }
 
-inline Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>
+inline Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>
 make_haz_policy_3d(int nz, int ny, int nx) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
     const int ty = (ny < 4) ? ((ny > 0) ? ny : 1) : 4;
     const int tx = (nx < 32) ? ((nx > 0) ? nx : 1) : 32;
-    return Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, 0, 0}, {nz, ny, nx}, {1, ty, tx});
+    return Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+        {0, 0, 0}, {nz, ny, nx}, {1, ty, tx});
 #else
-    return Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>({0, 0, 0}, {nz, ny, nx});
+    return Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
+        {0, 0, 0}, {nz, ny, nx});
 #endif
 }
 
@@ -114,9 +118,11 @@ ECHO_INLINE void accum_cell_dev(
     const View4D<Real>& theta_p,
     const View4D<Real>& pi_p,
     const View4D<Real>& qv,
-    const View4D<Real>& qc,
-    const View4D<Real>& qr,
-    const View4D<Real>& qi,
+    const View4D<StorageReal>& qc,
+    const View4D<StorageReal>& qr,
+    const View4D<StorageReal>& qi,
+    bool has_2cat,
+    const View4D<StorageReal>& qi2,
     DevSampledState& out) {
     const double uc = 0.5 * (static_cast<double>(u(e, k, gj, gi)) +
                              static_cast<double>(u(e, k, gj, gi + 1)));
@@ -133,9 +139,10 @@ ECHO_INLINE void accum_cell_dev(
     const double p_val  = phys::p0 * Kokkos::pow(pi_tot, phys::cp / phys::Rd);
     const double tv_val = t_val * (1.0 + phys::rv_rd_m1 * qv_val);
     const double rho_val = p_val / (phys::Rd * Kokkos::fmax(100.0, tv_val));
-    const double qc_val = Kokkos::fmax(0.0, static_cast<double>(qc(e, k, gj, gi)));
-    const double qr_val = Kokkos::fmax(0.0, static_cast<double>(qr(e, k, gj, gi)));
-    const double qi_val = Kokkos::fmax(0.0, static_cast<double>(qi(e, k, gj, gi)));
+    const double qc_val = Kokkos::fmax(0.0, static_cast<double>(static_cast<float>(qc(e, k, gj, gi))));
+    const double qr_val = Kokkos::fmax(0.0, static_cast<double>(static_cast<float>(qr(e, k, gj, gi))));
+    const double qi_val = Kokkos::fmax(0.0, static_cast<double>(static_cast<float>(qi(e, k, gj, gi)))) +
+                          (has_2cat ? Kokkos::fmax(0.0, static_cast<double>(static_cast<float>(qi2(e, k, gj, gi)))) : 0.0);
 
     out.u   += wgt * uc;
     out.v   += wgt * vc;
@@ -163,9 +170,11 @@ ECHO_INLINE DevSampledState sample_env_dev(
     const View4D<Real>& theta_p,
     const View4D<Real>& pi_p,
     const View4D<Real>& qv,
-    const View4D<Real>& qc,
-    const View4D<Real>& qr,
-    const View4D<Real>& qi) {
+    const View4D<StorageReal>& qc,
+    const View4D<StorageReal>& qr,
+    const View4D<StorageReal>& qi,
+    bool has_2cat,
+    const View4D<StorageReal>& qi2) {
     const double xw = wrap_or_clamp_dev(x_m, lx, per_x);
     const double yw = wrap_or_clamp_dev(y_m, ly, per_y);
     const double fi = xw / dx - 0.5;
@@ -224,12 +233,12 @@ ECHO_INLINE DevSampledState sample_env_dev(
         }
         if (k0 == k1) {
             accum_cell_dev(e, k0, gj, gi, wt[c],
-                           theta_bar, pi_bar, u, v, w, theta_p, pi_p, qv, qc, qr, qi, out);
+                           theta_bar, pi_bar, u, v, w, theta_p, pi_p, qv, qc, qr, qi, has_2cat, qi2, out);
         } else {
             accum_cell_dev(e, k0, gj, gi, wt[c] * (1.0 - wz),
-                           theta_bar, pi_bar, u, v, w, theta_p, pi_p, qv, qc, qr, qi, out);
+                           theta_bar, pi_bar, u, v, w, theta_p, pi_p, qv, qc, qr, qi, has_2cat, qi2, out);
             accum_cell_dev(e, k1, gj, gi, wt[c] * wz,
-                           theta_bar, pi_bar, u, v, w, theta_p, pi_p, qv, qc, qr, qi, out);
+                           theta_bar, pi_bar, u, v, w, theta_p, pi_p, qv, qc, qr, qi, has_2cat, qi2, out);
         }
     }
     return out;
@@ -249,6 +258,7 @@ void launch_compute_convective_2d(
     const auto z_s     = grid.z_s;
     const auto z_w     = grid.z_w;
     const auto dz_s    = grid.dz_s;
+    const auto msf     = grid.msf;
     const auto rho_bar = ref.rho_bar;
     const View4D<Real> u       = state.u;
     const View4D<Real> v       = state.v;
@@ -284,7 +294,8 @@ void launch_compute_convective_2d(
                                              static_cast<double>(u(ens_idx, k, gjp, gi + 1)));
                     const double us = 0.5 * (static_cast<double>(u(ens_idx, k, gjm, gi)) +
                                              static_cast<double>(u(ens_idx, k, gjm, gi + 1)));
-                    const double zeta = (ve - vw) * inv_2dx - (un - us) * inv_2dy;
+                    const double zeta = static_cast<double>(msf(gj, gi)) *
+                                        ((ve - vw) * inv_2dx - (un - us) * inv_2dy);
                     uh_sum += wc * zeta * static_cast<double>(dz_s(k, gj, gi));
                 }
 
@@ -422,8 +433,8 @@ void launch_find_seed_candidates(
     const View4D<Real> w         = state.w;
     const View4D<Real> theta_p   = state.theta_p;
     const View4D<Real> pi_p      = state.pi_p;
-    const View4D<Real> qc        = state.qc;
-    const View4D<Real> qr        = state.qr;
+    const View4D<StorageReal> qc = state.qc;
+    const View4D<StorageReal> qr = state.qr;
 
     Kokkos::deep_copy(d_count, 0);
     Kokkos::parallel_for(
@@ -437,8 +448,8 @@ void launch_find_seed_candidates(
                                         static_cast<double>(w(ens_idx, k + 1, gj, gi)));
             if (w_val <= seed_w_min_ms) return;
 
-            const double qc_val = Kokkos::fmax(0.0, static_cast<double>(qc(ens_idx, k, gj, gi)));
-            const double qr_val = Kokkos::fmax(0.0, static_cast<double>(qr(ens_idx, k, gj, gi)));
+            const double qc_val = Kokkos::fmax(0.0, static_cast<double>(static_cast<float>(qc(ens_idx, k, gj, gi))));
+            const double qr_val = Kokkos::fmax(0.0, static_cast<double>(static_cast<float>(qr(ens_idx, k, gj, gi))));
             if (qc_val + qr_val <= seed_ql_min_kgkg) return;
 
             const double th_tot = static_cast<double>(theta_bar(k, gj, gi)) +
@@ -493,9 +504,11 @@ void launch_step_hail_rk2(
     const View4D<Real> theta_p   = state.theta_p;
     const View4D<Real> pi_p      = state.pi_p;
     const View4D<Real> qv        = state.qv;
-    const View4D<Real> qc        = state.qc;
-    const View4D<Real> qr        = state.qr;
-    const View4D<Real> qi        = state.qi;
+    const View4D<StorageReal> qc = state.qc;
+    const View4D<StorageReal> qr = state.qr;
+    const View4D<StorageReal> qi = state.qi;
+    const bool has_2cat          = state.has_p3_2cat();
+    const View4D<StorageReal> qi2 = state.qi2;
 
     Kokkos::parallel_for(
         "gale.hail_rk2",
@@ -529,7 +542,7 @@ void launch_step_hail_rk2(
                 // RK2 Stage 1: evaluate at current state (x_n, D_n)
                 const DevSampledState s1 = sample_env_dev(
                     p.x_m, p.y_m, p.z_m, nx, ny, nz, ng, ens_idx, dx, dy, lx, ly, per_x, per_y,
-                    z_s, theta_bar, pi_bar, u, v, w, theta_p, pi_p, qv, qc, qr, qi);
+                    z_s, theta_bar, pi_bar, u, v, w, theta_p, pi_p, qv, qc, qr, qi, has_2cat, qi2);
                 double re1 = 0.0;
                 const double vt1 = hail_phys::hail_terminal_velocity(p.diam_m, s1.rho, s1.T, re1);
                 bool wet1 = false;
@@ -545,7 +558,7 @@ void launch_step_hail_rk2(
                 const DevSampledState s2 = sample_env_dev(
                     x_mid, y_mid, Kokkos::fmax(0.0, z_mid),
                     nx, ny, nz, ng, ens_idx, dx, dy, lx, ly, per_x, per_y,
-                    z_s, theta_bar, pi_bar, u, v, w, theta_p, pi_p, qv, qc, qr, qi);
+                    z_s, theta_bar, pi_bar, u, v, w, theta_p, pi_p, qv, qc, qr, qi, has_2cat, qi2);
                 double re2 = 0.0;
                 const double vt2 = hail_phys::hail_terminal_velocity(d_mid, s2.rho, s2.T, re2);
                 bool wet2 = false;
@@ -578,7 +591,7 @@ void launch_step_hail_rk2(
                         const double y_sfc = wrap_or_clamp_dev(y_old + frac * h_dt * s2.v, ly, per_y);
                         const DevSampledState s_sfc = sample_env_dev(
                             x_sfc, y_sfc, z_ground, nx, ny, nz, ng, ens_idx, dx, dy, lx, ly, per_x, per_y,
-                            z_s, theta_bar, pi_bar, u, v, w, theta_p, pi_p, qv, qc, qr, qi);
+                            z_s, theta_bar, pi_bar, u, v, w, theta_p, pi_p, qv, qc, qr, qi, has_2cat, qi2);
                         double re_sfc = 0.0;
                         const double vt_sfc = hail_phys::hail_terminal_velocity(d_sfc, s_sfc.rho, s_sfc.T, re_sfc);
                         const double ke_j   = hail_phys::oblique_impact_ke_j(d_sfc, vt_sfc, s_sfc.u, s_sfc.v);
@@ -710,6 +723,11 @@ struct HostEnv3D {
         auto h_qc   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qc);
         auto h_qr   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qr);
         auto h_qi   = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qi);
+        const bool has_2cat = state.has_p3_2cat();
+        View4D<StorageReal>::host_mirror_type h_qi2;
+        if (has_2cat) {
+            h_qi2 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qi2);
+        }
 
         const size_t n2 = static_cast<size_t>(ny) * static_cast<size_t>(nx);
         const size_t n3 = static_cast<size_t>(nz) * n2;
@@ -756,7 +774,8 @@ struct HostEnv3D {
                     qv[id]  = qv_val;
                     qc[id]  = std::max(0.0, static_cast<double>(h_qc(e, k, gj, gi)));
                     qr[id]  = std::max(0.0, static_cast<double>(h_qr(e, k, gj, gi)));
-                    qi[id]  = std::max(0.0, static_cast<double>(h_qi(e, k, gj, gi)));
+                    qi[id]  = std::max(0.0, static_cast<double>(h_qi(e, k, gj, gi))) +
+                              (has_2cat ? std::max(0.0, static_cast<double>(static_cast<float>(h_qi2(e, k, gj, gi)))) : 0.0);
                 }
             }
         }

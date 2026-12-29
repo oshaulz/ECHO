@@ -31,6 +31,10 @@ public:
 
     const ModelConfig& config() const { return mcfg_; }
     DycoreWorkspace& workspace() { return ws_; }
+    void configure_spp(const ensemble::SPPConfig& spp_cfg) {
+        mcfg_.enable_spp = spp_cfg.enable_spp;
+        stoch_.configure_spp(grid_.cfg, spp_cfg);
+    }
 
     // Public for NVCC extended __host__ __device__ lambda compatibility
     void init_damping();
@@ -50,7 +54,8 @@ private:
     ModelConfig mcfg_;
     DycoreWorkspace ws_;
     ensemble::StochasticEngine stoch_;
-    double time_since_rad_ = 1.0e9;  // Forces radiation evaluation on step 0 when enabled
+    double time_since_rad_    = 1.0e9;  // Forces radiation evaluation on step 0 when enabled
+    double last_rad_sw_utc_s_ = -1.0;   // Last UTC [s] at which sw_down/sw_net were evaluated/rescaled
 };
 
 }  // namespace echo

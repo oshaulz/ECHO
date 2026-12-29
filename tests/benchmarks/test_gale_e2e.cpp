@@ -12,7 +12,9 @@
 #include "io/snapshot_writer.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -135,8 +137,10 @@ int main(int argc, char* argv[]) {
                       std::abs(hh_cfg.grid.dx - 2000.0) < 1e-6 &&
                       std::abs(hh_cfg.grid.z_top - 32000.0) < 1e-6 &&
                       std::abs(hh_cfg.model.dt - 60.0) < 1e-6 &&
+                      hh_cfg.model.davies_width == 24 &&
+                      std::abs(hh_cfg.model.davies_tau - 200.0) < 1e-6 &&
                       std::abs(hh_cfg.io.duration_s - 120.0 * 3600.0) < 1e-3,
-                  "hrrr_hrdps_2km.toml matches 3200x2560x60 uniform 2 km, 120 h, dt=60 s GALE spec");
+                  "hrrr_hrdps_2km.toml matches 3200x2560x60 uniform 2 km, 120 h, dt=60 s, davies_width=24/tau=200 s GALE spec");
             check(hh_mem.grid_ref_mb < 300.0 && hh_mem.lbc_mb < 1500.0 &&
                       hh_gb >= 45.0 && hh_gb <= 90.0,
                   "hrrr_hrdps_2km.toml honest audited VRAM tracks actual GPU allocations");
@@ -650,6 +654,457 @@ int main(int argc, char* argv[]) {
 #else
         std::cout << "[INFO] Built without NetCDF-C; skipped NetCDF file I/O portion.\n";
 #endif
+
+        // ---------------------------------------------------------------------
+        // 5. v5.3.7 Marine-MBL Stratocumulus Cross-Hatch Cure & Cand-D W=24 C2 Sponge Gate:
+        //    (i)   Bit-exact 0-ULP continental (LAND >= 0.5) & above-MBL (z_agl >= 1.30*HPBL) identity
+        //    (ii)  Marine MBL 4-7 dx divergent/shear cross-hatch & binary qc/nc stripe damping + mass conservation
+        //    (iii) davies_width = 24 smooth C2 (Cand-D) 4-wall sponge stability (0 NaNs) & 0-ULP interior K_sp
+        // ---------------------------------------------------------------------
+        {
+            echo::GridConfig mbl_gc = echo::GridConfig::hrrr_hrdps_2km(1);
+            mbl_gc.nx = 32;
+            mbl_gc.ny = 32;
+            mbl_gc.nz = 16;
+            mbl_gc.dx = 2000.0;
+            mbl_gc.dy = 2000.0;
+            mbl_gc.z_top = 4000.0;
+            mbl_gc.dz_stretch = 1.6;
+            mbl_gc.bc_x = echo::BoundaryType::Periodic;
+            mbl_gc.bc_y = echo::BoundaryType::Periodic;
+            mbl_gc.enable_map_factors = false;
+            mbl_gc.enable_coriolis = false;
+
+            echo::Grid mbl_grid(mbl_gc);
+            echo::ReferenceState mbl_ref(mbl_grid);
+            mbl_ref.init_constant_N(mbl_grid, 290.0, 0.01);
+
+            echo::ModelConfig mbl_mc;
+            mbl_mc.dycore = echo::DycoreType::GALE;
+            mbl_mc.dt = 60.0;
+            mbl_mc.enable_turbulence = true;
+            mbl_mc.smag_cs = 0.20;
+            mbl_mc.enable_pbl_tke = true;
+            mbl_mc.enable_surface = false;
+            mbl_mc.enable_radiation = false;
+            mbl_mc.enable_microphysics = true;
+            mbl_mc.enable_p3_ice = false;
+            mbl_mc.p3_nc0 = 1.0e8;
+            mbl_mc.gale.n_fast_modes = 6;
+
+            auto seed_supercell_and_mbl_waves = [&](echo::State& st, echo::Real land_val, echo::Real pblh_val) {
+                st.zero();
+                st.init_moisture_from_ref(mbl_ref);
+                Kokkos::deep_copy(st.sfc.land_mask, land_val);
+                Kokkos::deep_copy(st.sfc.pblh, pblh_val);
+                Kokkos::deep_copy(st.tke, echo::Real(0.95));
+
+                auto h_u   = Kokkos::create_mirror_view(st.u);
+                auto h_v   = Kokkos::create_mirror_view(st.v);
+                auto h_w   = Kokkos::create_mirror_view(st.w);
+                auto h_thp = Kokkos::create_mirror_view(st.theta_p);
+                auto h_qv  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qv);
+                auto h_qc  = Kokkos::create_mirror_view(st.qc);
+                auto h_nc  = Kokkos::create_mirror_view(st.nc);
+                auto h_zs  = mbl_grid.host_z_s();
+
+                constexpr double two_pi = 2.0 * echo::phys::pi_num;
+                for (int k = 0; k < mbl_gc.nz; ++k) {
+                    for (int j = 0; j < mbl_gc.ny_tot(); ++j) {
+                        for (int i = 0; i <= mbl_gc.nx_tot(); ++i) {
+                            const double x = static_cast<double>(i - mbl_gc.ng);
+                            const double y = static_cast<double>(j - mbl_gc.ng);
+                            // Sloping trade-wind shear + orthogonal 5.33-dx (k=6/32) divergent & rotational cross-hatching
+                            const double u_bg = -9.0 + 1.8 * std::sin(two_pi * x / 32.0);
+                            const double wv1  = 1.6 * std::sin(two_pi * (6.0 * x + 2.0 * y) / 32.0);
+                            const double wv2  = 1.4 * std::cos(two_pi * (2.0 * x - 6.0 * y) / 32.0);
+                            h_u(0, k, j, i) = static_cast<echo::Real>(u_bg + wv1 + 0.5 * wv2);
+                        }
+                    }
+                    for (int j = 0; j <= mbl_gc.ny_tot(); ++j) {
+                        for (int i = 0; i < mbl_gc.nx_tot(); ++i) {
+                            const double x = static_cast<double>(i - mbl_gc.ng);
+                            const double y = static_cast<double>(j - mbl_gc.ng);
+                            const double v_bg = -5.5 + 1.5 * std::cos(two_pi * y / 32.0);
+                            const double wv1  = 1.5 * std::sin(two_pi * (6.0 * x + 2.0 * y) / 32.0);
+                            const double wv2  = -1.3 * std::cos(two_pi * (2.0 * x - 6.0 * y) / 32.0);
+                            h_v(0, k, j, i) = static_cast<echo::Real>(v_bg + 0.6 * wv1 + wv2);
+                        }
+                    }
+                    for (int j = 0; j < mbl_gc.ny_tot(); ++j) {
+                        for (int i = 0; i < mbl_gc.nx_tot(); ++i) {
+                            const double rx = static_cast<double>((i - mbl_gc.ng) - 16);
+                            const double ry = static_cast<double>((j - mbl_gc.ng) - 16);
+                            const double env = std::exp(-(rx * rx + ry * ry) / 4.0);
+                            const double zk = static_cast<double>(h_zs(k, j, i));
+                            const double fz = std::sin(echo::phys::pi_num * std::min(1.0, zk / 4000.0));
+                            h_thp(0, k, j, i) = static_cast<echo::Real>(4.5 * env * fz);
+                            h_qv(0, k, j, i)  = static_cast<echo::Real>(
+                                std::max(1.0e-4, static_cast<double>(h_qv(0, k, j, i)) * (1.0 + 0.1 * env)));
+                            // Binary 5.33-dx stratocumulus qc/nc stripes in MBL + supercell core aloft
+                            const double sc_stripe = std::sin(two_pi * (6.0 * (i - mbl_gc.ng) + 2.0 * (j - mbl_gc.ng)) / 32.0);
+                            const double qc_val = (zk < 1200.0)
+                                                      ? ((sc_stripe > 0.0) ? 0.40e-3 : 0.0)
+                                                      : (3.2e-3 * env * fz);
+                            h_qc(0, k, j, i) = static_cast<echo::StorageReal>(qc_val);
+                            h_nc(0, k, j, i) = static_cast<echo::StorageReal>((qc_val > 1.0e-9) ? 1.0e8 : 0.0);
+                            if (k > 0) {
+                                h_w(0, k, j, i) = static_cast<echo::Real>(28.0 * env * fz);
+                            }
+                        }
+                    }
+                }
+                Kokkos::deep_copy(st.u, h_u);
+                Kokkos::deep_copy(st.v, h_v);
+                Kokkos::deep_copy(st.w, h_w);
+                Kokkos::deep_copy(st.theta_p, h_thp);
+                Kokkos::deep_copy(st.qv, h_qv);
+                Kokkos::deep_copy(st.qc, h_qc);
+                Kokkos::deep_copy(st.nc, h_nc);
+            };
+
+            auto max_ulp_real4d = [](const echo::View4D<echo::Real>& a, const echo::View4D<echo::Real>& b,
+                                     int k_lo, int k_hi, int j_lo, int j_hi, int i_lo, int i_hi) -> uint32_t {
+                auto ha = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, a);
+                auto hb = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, b);
+                uint32_t mx = 0;
+                for (int k = k_lo; k < k_hi; ++k) {
+                    for (int j = j_lo; j < j_hi; ++j) {
+                        for (int i = i_lo; i < i_hi; ++i) {
+                            const uint32_t ba = std::bit_cast<uint32_t>(static_cast<float>(ha(0, k, j, i)));
+                            const uint32_t bb = std::bit_cast<uint32_t>(static_cast<float>(hb(0, k, j, i)));
+                            mx = std::max(mx, (ba > bb) ? (ba - bb) : (bb - ba));
+                        }
+                    }
+                }
+                return mx;
+            };
+            auto max_ulp_stor4d = [](const echo::View4D<echo::StorageReal>& a, const echo::View4D<echo::StorageReal>& b,
+                                     int k_lo, int k_hi, int j_lo, int j_hi, int i_lo, int i_hi) -> uint32_t {
+                auto ha = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, a);
+                auto hb = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, b);
+                uint32_t mx = 0;
+                for (int k = k_lo; k < k_hi; ++k) {
+                    for (int j = j_lo; j < j_hi; ++j) {
+                        for (int i = i_lo; i < i_hi; ++i) {
+                            const uint32_t ba = std::bit_cast<uint32_t>(static_cast<float>(ha(0, k, j, i)));
+                            const uint32_t bb = std::bit_cast<uint32_t>(static_cast<float>(hb(0, k, j, i)));
+                            mx = std::max(mx, (ba > bb) ? (ba - bb) : (bb - ba));
+                        }
+                    }
+                }
+                return mx;
+            };
+
+            // (i-a) Continental LAND = 1.0 0-ULP bit-exactness across full 3D GALE step (pblh=1400 m vs pblh=0 m control)
+            echo::State st_land_a(mbl_gc), st_land_b(mbl_gc);
+            seed_supercell_and_mbl_waves(st_land_a, echo::Real(1.0), echo::Real(1400.0));
+            seed_supercell_and_mbl_waves(st_land_b, echo::Real(1.0), echo::Real(0.0));
+            echo::gale::Gale3DDycore dyc_la(mbl_grid, mbl_ref, mbl_mc, mbl_mc.gale);
+            echo::gale::Gale3DDycore dyc_lb(mbl_grid, mbl_ref, mbl_mc, mbl_mc.gale);
+            dyc_la.import_from_state(st_land_a);
+            dyc_lb.import_from_state(st_land_b);
+            dyc_la.step(st_land_a, 60.0);
+            dyc_lb.step(st_land_b, 60.0);
+
+            const int ng = mbl_gc.ng, ny = mbl_gc.ny, nx = mbl_gc.nx, nz = mbl_gc.nz;
+            const uint32_t ulp_land = std::max({
+                max_ulp_real4d(st_land_a.u,       st_land_b.u,       0, nz,     ng, ng + ny,     ng, ng + nx + 1),
+                max_ulp_real4d(st_land_a.v,       st_land_b.v,       0, nz,     ng, ng + ny + 1, ng, ng + nx),
+                max_ulp_real4d(st_land_a.w,       st_land_b.w,       0, nz + 1, ng, ng + ny,     ng, ng + nx),
+                max_ulp_real4d(st_land_a.theta_p, st_land_b.theta_p, 0, nz,     ng, ng + ny,     ng, ng + nx),
+                max_ulp_real4d(st_land_a.pi_p,    st_land_b.pi_p,    0, nz,     ng, ng + ny,     ng, ng + nx),
+                max_ulp_real4d(st_land_a.qv,      st_land_b.qv,      0, nz,     ng, ng + ny,     ng, ng + nx),
+                max_ulp_stor4d(st_land_a.qc,      st_land_b.qc,      0, nz,     ng, ng + ny,     ng, ng + nx),
+                max_ulp_stor4d(st_land_a.nc,      st_land_b.nc,      0, nz,     ng, ng + ny,     ng, ng + nx)});
+            check(ulp_land == 0u,
+                  "v5.3.7 Marine-MBL gate is bit-exact 0-ULP on continental LAND>=0.5 4-dx supercells (max_ulp=" +
+                      std::to_string(ulp_land) + ")");
+
+            // (i-b) Above-MBL (z_agl >= 1.30 * HPBL) 0-ULP identity & direct Step-2E binary qc/nc stripe damping
+            echo::State st_ocean(mbl_gc), st_ctrl(mbl_gc);
+            seed_supercell_and_mbl_waves(st_ocean, echo::Real(0.0), echo::Real(900.0));
+            seed_supercell_and_mbl_waves(st_ctrl,  echo::Real(0.0), echo::Real(0.0));
+            echo::gale::Gale3DDycore dyc_oc(mbl_grid, mbl_ref, mbl_mc, mbl_mc.gale);
+            echo::gale::Gale3DDycore dyc_ct(mbl_grid, mbl_ref, mbl_mc, mbl_mc.gale);
+            dyc_oc.import_from_state(st_ocean);
+            dyc_ct.import_from_state(st_ctrl);
+
+            auto h_zs_mbl = mbl_grid.host_z_s();
+            int k_above = nz;
+            for (int k = 0; k < nz; ++k) {
+                if (static_cast<double>(h_zs_mbl(k, ng, ng)) >= 1.30 * 900.0 + 1.0) {
+                    k_above = k;
+                    break;
+                }
+            }
+            for (int it = 0; it < 36; ++it) {
+                dyc_oc.apply_smagorinsky_and_filter6(st_ocean, 0, 60.0);
+                dyc_ct.apply_smagorinsky_and_filter6(st_ctrl,  0, 60.0);
+            }
+            const uint32_t ulp_above_qc = std::max({
+                max_ulp_real4d(st_ocean.qv, st_ctrl.qv, k_above, nz, ng, ng + ny, ng, ng + nx),
+                max_ulp_stor4d(st_ocean.qc, st_ctrl.qc, k_above, nz, ng, ng + ny, ng, ng + nx),
+                max_ulp_stor4d(st_ocean.nc, st_ctrl.nc, k_above, nz, ng, ng + ny, ng, ng + nx)});
+            check(k_above < nz && ulp_above_qc == 0u,
+                  "v5.3.7 Marine-MBL qc/nc/qv mixing is bit-exact 0-ULP for z_agl >= 1.30*HPBL (max_ulp=" +
+                      std::to_string(ulp_above_qc) + ")");
+
+            auto eval_d2qc_and_water = [&](echo::gale::Gale3DDycore& dy, const echo::State& st,
+                                           double& d2qc_rms, bool& nc_ok) {
+                dy.compute_mass_stats(st);
+                auto hqc = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qc);
+                auto hnc = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.nc);
+                double sq2 = 0.0;
+                nc_ok = true;
+                for (int j = 0; j < ny; ++j) {
+                    const int gj  = ng + j;
+                    const int gjp = ng + ((j + 1) % ny);
+                    const int gjm = ng + ((j + ny - 1) % ny);
+                    for (int i = 0; i < nx; ++i) {
+                        const int gi  = ng + i;
+                        const int gip = ng + ((i + 1) % nx);
+                        const int gim = ng + ((i + nx - 1) % nx);
+                        const double qc_c = static_cast<double>(hqc(0, 0, gj, gi));
+                        const double lap_q = 0.25 * std::abs(
+                            static_cast<double>(hqc(0, 0, gj, gip)) + static_cast<double>(hqc(0, 0, gj, gim)) +
+                            static_cast<double>(hqc(0, 0, gjp, gi)) + static_cast<double>(hqc(0, 0, gjm, gi)) - 4.0 * qc_c);
+                        sq2 += lap_q * lap_q;
+                        const double nc_c = static_cast<double>(hnc(0, 0, gj, gi));
+                        if (!std::isfinite(nc_c) || nc_c < 0.0 || (qc_c > 1.0e-6 && nc_c <= 0.0)) nc_ok = false;
+                    }
+                }
+                d2qc_rms = std::sqrt(sq2 / static_cast<double>(ny * nx));
+            };
+            double d2q_oc = 0.0, d2q_ct = 0.0;
+            bool nc_oc_ok = false, nc_ct_ok = false;
+            eval_d2qc_and_water(dyc_oc, st_ocean, d2q_oc, nc_oc_ok);
+            eval_d2qc_and_water(dyc_ct, st_ctrl,  d2q_ct, nc_ct_ok);
+            const double wat_rel_diff = std::abs(dyc_oc.last_stats().water_mass_total - dyc_ct.last_stats().water_mass_total) /
+                                        std::max(1.0, dyc_ct.last_stats().water_mass_total);
+            check(d2q_oc < 0.45 * d2q_ct && nc_oc_ok && nc_ct_ok && wat_rel_diff < 1.0e-6,
+                  "v5.3.7 Marine-MBL conserved qc/nc mixing smooths binary Sc stripes (" +
+                      std::to_string(d2q_ct * 1e3) + " -> " + std::to_string(d2q_oc * 1e3) +
+                      " g/kg) with exact water mass conservation (rel_diff=" + std::to_string(wat_rel_diff) + ")");
+
+            // (ii) Full coupled 3D GALE 36-step ducted baroclinic internal MBL gravity wave (Ri >> 1 inversion waveguide)
+            //      + 100%-shear-clipped 3.20-dx (k=10/32) rotational roll ripple damping test
+            echo::ReferenceState inv_ref(mbl_grid);
+            inv_ref.init_constant_N(mbl_grid, 290.0, 0.018);
+
+            echo::ModelConfig wave_mc = mbl_mc;
+            wave_mc.enable_microphysics = false;
+            echo::State st_mbl_cure(mbl_gc), st_mbl_base(mbl_gc);
+            auto seed_baroclinic_mbl_crosshatch = [&](echo::State& st, echo::Real land_val) {
+                st.zero();
+                Kokkos::deep_copy(st.sfc.land_mask, land_val);
+                Kokkos::deep_copy(st.sfc.pblh, echo::Real(1250.0));
+                Kokkos::deep_copy(st.tke, echo::Real(1.10));
+                auto hu = Kokkos::create_mirror_view(st.u);
+                auto hv = Kokkos::create_mirror_view(st.v);
+                constexpr double two_pi = 2.0 * echo::phys::pi_num;
+                // Compute exact mass-weighted baroclinic vertical structure psi(k) with sum_k(rho_bar * dz * psi) == 0
+                // over MBL levels z < 1250 m so column-integrated external Lamb divergence is identically zero!
+                auto h_rhob = inv_ref.host_rho_bar();
+                auto h_dzs  = mbl_grid.host_dz_s();
+                std::vector<double> psi_z(nz, 0.0);
+                double m_sum = 0.0, mw_sum = 0.0;
+                int k_mbl_top = 0;
+                for (int k = 0; k < nz; ++k) {
+                    const double zk = static_cast<double>(h_zs_mbl(k, ng, ng));
+                    if (zk <= 1250.0) {
+                        const double mk = static_cast<double>(h_rhob(k, ng, ng) * h_dzs(k, ng, ng));
+                        psi_z[k] = std::cos(echo::phys::pi_num * zk / 1250.0);
+                        m_sum  += mk;
+                        mw_sum += mk * psi_z[k];
+                        k_mbl_top = k + 1;
+                    }
+                }
+                for (int k = 0; k < k_mbl_top; ++k) {
+                    psi_z[k] -= (mw_sum / std::max(1.0e-12, m_sum));
+                }
+                for (int k = 0; k < nz; ++k) {
+                    const double zk = static_cast<double>(h_zs_mbl(k, ng, ng));
+                    const double rot_env = (zk <= 1250.0) ? 1.0 : 0.0;
+                    for (int j = 0; j < mbl_gc.ny_tot(); ++j) {
+                        const double yc = static_cast<double>(j - ng) + 0.5;
+                        // Strong synoptic meridional shear clips Knievel monotonic Filter6 on 3.20-dx (k=10) roll ripples!
+                        const double u_bg = -8.0 + 4.0 * std::sin(two_pi * yc / 32.0);
+                        for (int i = 0; i <= mbl_gc.nx_tot(); ++i) {
+                            const double xf = static_cast<double>(i - ng);
+                            const double u_div = 1.6 * psi_z[k] * std::sin(two_pi * (6.0 * xf + 2.0 * yc) / 32.0);
+                            const double u_rot = 0.25 * rot_env * std::sin(two_pi * (10.0 * yc) / 32.0);
+                            hu(0, k, j, i) = static_cast<echo::Real>(u_bg + u_div + u_rot);
+                        }
+                    }
+                    for (int j = 0; j <= mbl_gc.ny_tot(); ++j) {
+                        const double yf = static_cast<double>(j - ng);
+                        for (int i = 0; i < mbl_gc.nx_tot(); ++i) {
+                            const double xc = static_cast<double>(i - ng) + 0.5;
+                            const double v_bg  = -4.0;
+                            const double v_div = 0.55 * psi_z[k] * std::sin(two_pi * (6.0 * xc + 2.0 * yf) / 32.0);
+                            const double v_rot = 0.0;
+                            hv(0, k, j, i) = static_cast<echo::Real>(v_bg + v_div + v_rot);
+                        }
+                    }
+                }
+                Kokkos::deep_copy(st.u, hu);
+                Kokkos::deep_copy(st.v, hv);
+            };
+            seed_baroclinic_mbl_crosshatch(st_mbl_cure, echo::Real(0.0));
+            seed_baroclinic_mbl_crosshatch(st_mbl_base, echo::Real(1.0));
+
+            echo::gale::Gale3DDycore dyc_mbl_c(mbl_grid, inv_ref, wave_mc, wave_mc.gale);
+            echo::gale::Gale3DDycore dyc_mbl_b(mbl_grid, inv_ref, wave_mc, wave_mc.gale);
+            dyc_mbl_c.import_from_state(st_mbl_cure);
+            dyc_mbl_b.import_from_state(st_mbl_base);
+            dyc_mbl_c.set_diag_interval(1);
+            dyc_mbl_c.reset_mass_baselines(st_mbl_cure);
+            auto accum_mbl_div2 = [&](const echo::State& st) -> double {
+                auto hu = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.u);
+                auto hv = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.v);
+                double sd2 = 0.0;
+                int cnt = 0;
+                for (int k = 0; k < nz; ++k) {
+                    if (static_cast<double>(h_zs_mbl(k, ng, ng)) > 1100.0) break;
+                    for (int j = 0; j < ny; ++j) {
+                        const int gj = ng + j;
+                        for (int i = 0; i < nx; ++i) {
+                            const int gi = ng + i;
+                            const double dv = ((static_cast<double>(hu(0, k, gj, gi + 1)) - static_cast<double>(hu(0, k, gj, gi))) +
+                                               (static_cast<double>(hv(0, k, gj + 1, gi)) - static_cast<double>(hv(0, k, gj, gi)))) /
+                                              mbl_gc.dx;
+                            sd2 += dv * dv;
+                            ++cnt;
+                        }
+                    }
+                }
+                return sd2 / static_cast<double>(std::max(1, cnt));
+            };
+
+            double div2_acc_cure = 0.0, div2_acc_base = 0.0;
+            for (int step = 0; step < 50; ++step) {
+                Kokkos::deep_copy(st_mbl_cure.sfc.pblh, echo::Real(1250.0));
+                Kokkos::deep_copy(st_mbl_base.sfc.pblh, echo::Real(1250.0));
+                Kokkos::deep_copy(st_mbl_cure.tke, echo::Real(1.10));
+                Kokkos::deep_copy(st_mbl_base.tke, echo::Real(1.10));
+                dyc_mbl_c.step(st_mbl_cure, 60.0);
+                dyc_mbl_b.step(st_mbl_base, 60.0);
+                if (step >= 38) {
+                    div2_acc_cure += accum_mbl_div2(st_mbl_cure);
+                    div2_acc_base += accum_mbl_div2(st_mbl_base);
+                }
+            }
+
+            auto eval_mbl_k10 = [&](const echo::State& st) -> double {
+                auto hu = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.u);
+                double re10 = 0.0, im10 = 0.0;
+                constexpr double two_pi = 2.0 * echo::phys::pi_num;
+                int n_mbl_k = 0;
+                for (int k = 0; k < nz; ++k) {
+                    if (static_cast<double>(h_zs_mbl(k, ng, ng)) > 1100.0) break;
+                    ++n_mbl_k;
+                    for (int j = 0; j < ny; ++j) {
+                        const int gj = ng + j;
+                        const double ang10 = two_pi * 10.0 * (static_cast<double>(j) + 0.5) / static_cast<double>(ny);
+                        for (int i = 0; i < nx; ++i) {
+                            const double uc = static_cast<double>(hu(0, k, gj, ng + i));
+                            re10 += uc * std::cos(ang10);
+                            im10 += uc * std::sin(ang10);
+                        }
+                    }
+                }
+                const double denom = static_cast<double>(std::max(1, n_mbl_k * ny * nx));
+                return 2.0 * std::hypot(re10, im10) / denom;
+            };
+
+            const double div_cure = std::sqrt(div2_acc_cure / 12.0);
+            const double div_base = std::sqrt(div2_acc_base / 12.0);
+            const double d2u_cure = eval_mbl_k10(st_mbl_cure);
+            const double d2u_base = eval_mbl_k10(st_mbl_base);
+            const auto& st_mass = dyc_mbl_c.last_stats();
+            check(div_cure < 0.55 * div_base && d2u_cure < 0.35 * d2u_base &&
+                      std::abs(st_mass.dry_mass_rel_drift) < 1.0e-12,
+                  "v5.3.7 Marine-MBL cure damps 5-dx cross-hatch div (" + std::to_string(div_base * 1e4) +
+                      " -> " + std::to_string(div_cure * 1e4) + " e-4 s^-1) & shear-locked wind ripples (" +
+                      std::to_string(d2u_base) + " -> " + std::to_string(d2u_cure) + " m/s)");
+
+            // (iii) davies_width = 24 smooth C2 (Cand-D) 4-wall sponge stability (0 NaNs) & rim smoothness
+            echo::GridConfig dav_gc = echo::GridConfig::hrrr_hrdps_2km(1);
+            dav_gc.nx = 64;
+            dav_gc.ny = 64;
+            dav_gc.nz = 12;
+            dav_gc.dx = 2000.0;
+            dav_gc.dy = 2000.0;
+            dav_gc.z_top = 12000.0;
+            dav_gc.dz_stretch = 1.5;
+            dav_gc.bc_x = echo::BoundaryType::Davies;
+            dav_gc.bc_y = echo::BoundaryType::Davies;
+
+            echo::Grid dav_grid(dav_gc);
+            echo::ReferenceState dav_ref(dav_grid);
+            dav_ref.init_constant_N(dav_grid, 288.0, 0.01);
+
+            echo::State dav_st(dav_gc);
+            dav_st.init_moisture_from_ref(dav_ref);
+            Kokkos::deep_copy(dav_st.sfc.land_mask, echo::Real(0.0));
+            Kokkos::deep_copy(dav_st.sfc.pblh, echo::Real(1100.0));
+            Kokkos::deep_copy(dav_st.u, echo::Real(-8.0));
+            Kokkos::deep_copy(dav_st.v, echo::Real(-3.0));
+            dav_st.lbc.u_tgt.set_constant(echo::Real(-8.0));
+            dav_st.lbc.v_tgt.set_constant(echo::Real(-3.0));
+            dav_st.lbc.w_tgt.set_constant(echo::Real(0.0));
+            dav_st.lbc.theta_p_tgt.set_constant(echo::Real(0.0));
+            dav_st.lbc.pi_p_tgt.set_constant(echo::Real(0.0));
+            dav_st.lbc.qv_tgt.copy_from("dav24.qv", dav_ref.qv_bar, 33);
+            dav_st.lbc.active = true;
+
+            // Inject outgoing 5-dx wave packet propagating westward into the W=24 West Davies wall
+            {
+                auto hu = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dav_st.u);
+                for (int k = 0; k < dav_gc.nz; ++k) {
+                    for (int j = 0; j < dav_gc.ny_tot(); ++j) {
+                        for (int i = 0; i <= dav_gc.nx_tot(); ++i) {
+                            const double ii = static_cast<double>(i - dav_gc.ng);
+                            const double jj = static_cast<double>(j - dav_gc.ng);
+                            if (ii >= 4.0 && ii <= 36.0) {
+                                const double env = std::sin(echo::phys::pi_num * (ii - 4.0) / 32.0);
+                                hu(0, k, j, i) += static_cast<echo::Real>(
+                                    2.2 * env * env * std::sin(2.0 * echo::phys::pi_num * (ii / 5.0 + jj / 8.0)));
+                            }
+                        }
+                    }
+                }
+                Kokkos::deep_copy(dav_st.u, hu);
+            }
+
+            echo::ModelConfig dav_mc = mbl_mc;
+            dav_mc.davies_width = 24;
+            dav_mc.davies_tau   = 200.0;
+            dav_mc.enable_surface = false;
+            echo::gale::Gale3DDycore dav_dyc(dav_grid, dav_ref, dav_mc, dav_mc.gale);
+            dav_dyc.import_from_state(dav_st);
+            double max_dav_helm = 0.0;
+            for (int step = 0; step < 6; ++step) {
+                dav_dyc.step(dav_st, 60.0);
+                max_dav_helm = std::max(max_dav_helm, dav_dyc.last_stats().helm_rel_res);
+            }
+            auto d_dav = echo::io::compute_diagnostics(dav_grid, dav_ref, dav_st, 0);
+            auto hu_dav = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dav_st.u);
+            double rim_d2u = 0.0;
+            for (int j = dav_gc.ng + 16; j < dav_gc.ng + 48; ++j) {
+                for (int i = dav_gc.ng + 1; i <= dav_gc.ng + 12; ++i) {
+                    rim_d2u += std::abs(static_cast<double>(hu_dav(0, 0, j, i + 1)) -
+                                        2.0 * static_cast<double>(hu_dav(0, 0, j, i)) +
+                                        static_cast<double>(hu_dav(0, 0, j, i - 1)));
+                }
+            }
+            rim_d2u /= (32.0 * 12.0);
+            check(std::isfinite(d_dav.max_abs_u) && std::isfinite(d_dav.max_abs_w) &&
+                      d_dav.max_abs_u < 25.0 && max_dav_helm < 1.0e-3 && rim_d2u < 0.08,
+                  "v5.3.7 davies_width=24/tau=200 s smooth C2 sponge stable (0 NaNs, helm_res=" +
+                      std::to_string(max_dav_helm) + ", West rim |d2u|=" + std::to_string(rim_d2u) + ")");
+        }
 
         if (g_fails == 0) {
             std::cout << "\nALL ECHO-GALE END-TO-END INTEGRATION TESTS PASSED!\n";

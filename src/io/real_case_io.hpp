@@ -5,6 +5,7 @@
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
 #include "core/types.hpp"
+#include "dynamics/gale/gale_types.hpp"
 #include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
 
@@ -26,6 +27,10 @@ namespace echo::gale {
 class Gale3DHelmholtz;
 }  // namespace echo::gale
 
+namespace echo::da {
+class DualResEnVarOp;
+}  // namespace echo::da
+
 namespace echo::io {
 
 // Metadata loaded from echo_init.nc (RDPS / RAP / RRFS + WCPS / GLERL + DEM)
@@ -43,7 +48,7 @@ struct CaseMetadata {
 struct FusedRadarConfig {
     int horiz_stride = 8;            // Thinning stride in radar grid x/y (~16 km superobs)
     int vert_stride = 2;             // Thinning stride in radar vertical z
-    double min_dbz = 18.0;           // Minimum reflectivity [dBZ] to assimilate (excludes clutter)
+    double min_dbz = 12.0;           // Minimum reflectivity [dBZ] to assimilate (excludes clutter)
     double sigma_uv_2plus = 3.0;     // Wind error [m/s] where support_class >= 2
     double sigma_uv_1dir  = 4.5;     // Wind error [m/s] where support_class == 1
     double sigma_w_2plus  = 2.0;     // Vertical velocity error [m/s] where support_class >= 2
@@ -52,7 +57,12 @@ struct FusedRadarConfig {
     bool assimilate_uv    = true;
     bool assimilate_w     = true;
     bool assimilate_dbz   = true;
+    bool assimilate_clear_air_dbz = true;  // Emit sparse 0 dBZ no-precip superobs in radar-covered clear air
+    int  clear_air_dbz_stride     = 16;    // Clear-air no-precip stride (~32 km on 2 km grid)
+    double sigma_clear_air_dbz    = 8.0;   // Clear-air 0 dBZ observation error [dBZ]
     double nudge_weight   = 0.25;    // Spin-up weight in [0, 1] for apply_fused_radar_nudging
+    double stratiform_qv_weight = -1.0; // RAD-DA2: < 0 uses legacy (w_nudge >= 0.75 ? 1.0 : 0.0)
+    double core_qv_weight = -1.0;    // v5.4.3: < 0 defaults to nudge_weight (warm-leg de-stacking sets 0.25)
     double clear_air_z_min_m = 600.0; // Min AGL height [m] for confirmed clear-air qv cap
     double clear_air_qv_cap_rh = 0.85; // Max mixed-phase RH in confirmed clear-air columns aloft
 };
@@ -65,8 +75,8 @@ struct GriddedDAConfig {
     double w_uv_1dir              = 0.08;   // Horizontal wind weight where support_class == 1
     double w_w_2plus              = 0.0;    // Vertical velocity weight where support_class >= 2 (0 = Helmholtz-native w)
     double w_w_1dir               = 0.0;    // Vertical velocity weight where support_class == 1 (0 = off by default)
-    double min_dbz                = 18.0;   // Minimum reflectivity [dBZ] for dual-pol P3 nudging
-    double p3_nudge_weight        = 0.65;   // Dual-pol P3 hydrometeor/moisture blending weight
+    double min_dbz                = 12.0;   // Minimum reflectivity [dBZ] for dual-pol P3 nudging
+    double p3_nudge_weight        = 0.78;   // Dual-pol P3 hydrometeor/moisture blending weight
     double clear_air_z_min_m      = 1500.0; // Min AGL height [m] for confirmed clear-air qv cap (zero PBL touch)
     double clear_air_qv_cap_rh    = 0.85;   // Max mixed-phase RH in confirmed clear-air columns aloft
 
@@ -91,23 +101,34 @@ struct GriddedDAConfig {
     bool   enable_helmholtz_project = true;
     double projection_dt_s          = 60.0; // Projection timescale [s] for Sturm-Liouville solve
     bool   enable_hydrostatic_rebal = true; // Incremental hydrostatic pi_p balance on modified columns
+
+    // CMRA V3.1 guarded two-way prior blend strictly on support_class == 1 single-radar gaps
+    // (keeps multi-radar support_class >= 2 strictly observation-dominated; opt-in via enable_sup1_prior_blend)
+    bool   enable_sup1_prior_blend  = false; // Blend CMRA sup==1 gap winds with ECHO prior
+    double sup1_prior_blend_alpha   = 0.50;  // Fraction of ECHO prior retained on sup==1 in [0, 1]
+    double sup1_max_prior_diff_ms   = 15.0;  // Guardrail innovation threshold [m/s] on sup==1 gaps
 };
 
 // Diagnostics returned by apply_gridded_radar_da
 struct GriddedDAStats {
-    size_t n_uv_cells         = 0;   // ECHO interior scalar cells with non-zero (u, v) support weight
-    size_t n_w_levels         = 0;   // ECHO interior w half-levels with non-zero w support weight
-    size_t n_sup2_cells       = 0;   // ECHO cells with multi-radar support (support_class >= 2)
-    size_t n_sup1_cells       = 0;   // ECHO cells with single-direction support (support_class == 1)
-    size_t n_updraft_cells    = 0;   // ECHO cells receiving updraft-core saturation/buoyancy balance
-    size_t n_wet_cells        = 0;   // ECHO cells receiving dual-pol P3 hydrometeor nudging
-    double max_duv_applied    = 0.0; // Max |du| or |dv| applied [m/s] (before Helmholtz projection)
-    double max_dw_applied     = 0.0; // Max |dw| applied [m/s] (before Helmholtz projection)
-    double max_dtheta_applied = 0.0; // Max updraft theta_p increment [K]
-    double div_norm_before    = 0.0; // Weak continuity divergence norm before Helmholtz projection
-    double div_norm_after     = 0.0; // Weak continuity divergence norm after Helmholtz projection
-    double max_helm_rel_res   = 0.0; // Max relative residual from Sturm-Liouville Helmholtz solve
-    double max_slip_err       = 0.0; // Max terrain-slip residual |w_0 - m u_h . grad h|
+    size_t n_uv_cells              = 0;   // ECHO interior scalar cells with non-zero (u, v) support weight
+    size_t n_w_levels              = 0;   // ECHO interior w half-levels with non-zero w support weight
+    size_t n_sup2_cells            = 0;   // ECHO cells with multi-radar support (support_class >= 2)
+    size_t n_sup1_cells            = 0;   // ECHO cells with single-direction support (support_class == 1)
+    size_t n_sup1_prior_blended    = 0;   // sup==1 cells modulated by guarded two-way prior blend
+    size_t n_sup1_guarded          = 0;   // sup==1 cells damped by |u_cmra - u_echo| > sup1_max_prior_diff_ms
+    size_t n_updraft_cells         = 0;   // ECHO cells receiving updraft-core saturation/buoyancy balance
+    size_t n_zdr_col_updraft_cells = 0;   // Updraft cells corroborated by dual-pol zdr_col_depth
+    size_t n_wet_cells             = 0;   // ECHO cells receiving dual-pol P3 hydrometeor nudging
+    double max_duv_applied         = 0.0; // Max |du| or |dv| applied [m/s] (before Helmholtz projection)
+    double max_duv_sup2            = 0.0; // Max |du| or |dv| on multi-radar support_class >= 2 [m/s]
+    double max_duv_sup1            = 0.0; // Max |du| or |dv| on single-radar support_class == 1 [m/s]
+    double max_dw_applied          = 0.0; // Max |dw| applied [m/s] (before Helmholtz projection)
+    double max_dtheta_applied      = 0.0; // Max updraft theta_p increment [K]
+    double div_norm_before         = 0.0; // Weak continuity divergence norm before Helmholtz projection
+    double div_norm_after          = 0.0; // Weak continuity divergence norm after Helmholtz projection
+    double max_helm_rel_res        = 0.0; // Max relative residual from Sturm-Liouville Helmholtz solve
+    double max_slip_err            = 0.0; // Max terrain-slip residual |w_0 - m u_h . grad h|
 };
 
 // Load echo_init.nc -> builds Grid (with SLEVE terrain), ReferenceState, and initial State
@@ -138,7 +159,7 @@ public:
     LBCStreamer& operator=(const LBCStreamer&) = delete;
 
     // Open echo_lbc.nc and validate dimensions against Grid
-    bool open(const std::string& path, const Grid& grid);
+    bool open(const std::string& path, const Grid& grid, int davies_width = 10);
     void close();
 
     bool is_open() const { return ncid_ >= 0 && !times_s_.empty(); }
@@ -181,6 +202,7 @@ private:
 
     // Optional ECHO_COMPACT_LBC_V1 layout (4 full-res rim strips + coarse synoptic interior)
     bool is_compact_ = false;
+    bool th_is_pert_ = false;  // P2-DA4: true when compact LBC stores theta_p = theta - theta_bar
     int n_rim_ = 0;
     int ny_syn_ = 0;
     int nx_syn_ = 0;
@@ -220,7 +242,237 @@ int apply_surface_obs_oi(const Grid& grid,
                          const std::vector<da::Observation>& obs,
                          State& state);
 
-// Extract LETKF observations (U3D, V3D, W3D, RadarDBZ) from a fused multi-radar CF-1.10 NetCDF-4 file
+// Preprocessing & QC configuration for GOES AMVs (QI >= 80 + height-assignment shear inflation)
+// and high-density Mesonets (station-exposure QC + 10-15 km buddy-check thinning + coastal isolation).
+struct ObsPreprocessConfig {
+    bool   enable_amv_qc           = true;
+    double amv_min_qi              = 80.0;     // Strict GOES AMV Quality Indicator floor [0..100]
+    double amv_thin_dist_m         = 70000.0;  // Horizontal thinning bin [m] (60-100 km; 0 = off)
+    double amv_thin_dz_m           = 1500.0;   // Vertical thinning bin [m]
+    double amv_height_err_m        = 500.0;    // Default AMV height-assignment std [m] (overridden by aux_param > 0)
+    double amv_shear_inflate_scale = 1.0;      // Inflate sigma_o^2 += (scale * |du/dz| * sigma_z)^2
+
+    bool   enable_mesonet_qc       = true;
+    double mesonet_min_exposure    = 60.0;     // Minimum station exposure score [0..100]
+    double mesonet_thin_dist_m     = 12500.0;  // 10-15 km buddy-check thinning cluster radius [m] (0 = off)
+    bool   mesonet_strict_coast    = true;     // Strict coastal land/water mask match (0 cross-coast leak)
+};
+
+struct ObsPreprocessStats {
+    int    n_amv_in           = 0;
+    int    n_amv_qi_rej       = 0;
+    int    n_amv_thinned      = 0;
+    int    n_amv_kept         = 0;
+    double amv_mean_sigma_in  = 0.0;
+    double amv_mean_sigma_out = 0.0;
+
+    int    n_meso_in          = 0;
+    int    n_meso_exp_rej     = 0;
+    int    n_meso_coast_rej   = 0;
+    int    n_meso_buddy_rej   = 0;
+    int    n_meso_thinned     = 0;
+    int    n_meso_kept        = 0;
+};
+
+// Apply GOES AMV QI/shear-inflation/thinning and Mesonet exposure/coastal/buddy-thinning QC.
+// Standard (non-AMV, non-Mesonet) observations are passed through unchanged.
+std::vector<da::Observation> preprocess_and_qc_obs(const Grid& grid,
+                                                   const ReferenceState& ref,
+                                                   const State& state,
+                                                   const std::vector<da::Observation>& raw_obs,
+                                                   const ObsPreprocessConfig& pcfg = ObsPreprocessConfig{},
+                                                   ObsPreprocessStats* stats_out = nullptr);
+
+// Persistent per-channel Online Variational Bias Correction (VarBC) state for GOES-16/18 ABI
+// channels (WV 6.2 / 6.9 / 7.3 um + IR 10.3 um). Jointly updated inside RPCG control vector.
+struct VarBCState {
+    static constexpr int kNumChannels   = 4; // 0=WV62, 1=WV69, 2=WV73, 3=IR103
+    static constexpr int kNumPredictors = 4; // 0=const, 1=PW, 2=airmass_T, 3=sec(zen)-1
+
+    double beta[kNumChannels][kNumPredictors] = {};
+    double bg_std[kNumChannels][kNumPredictors] = {
+        {1.0, 0.5, 0.5, 0.5},
+        {1.0, 0.5, 0.5, 0.5},
+        {1.0, 0.5, 0.5, 0.5},
+        {1.0, 0.5, 0.5, 0.5}
+    };
+    bool enabled = true;
+};
+
+// Save / load persistent Online VarBC bias state as a clean JSON sidecar so GOES ABI
+// bias predictors persist and learn across warm cycles instead of resetting to 0.
+bool save_varbc_state(const std::string& path, const VarBCState& varbc);
+bool load_varbc_state(const std::string& path, VarBCState& varbc);
+
+// Configuration & diagnostics for Deterministic Balanced GPU 3D-Var & Hybrid 3D/4D-EnVar
+// (Gratton-Tshimanga monotone RPCG solver with optional Online VarBC).
+struct Balanced3DVarConfig {
+    int    max_cg_iters      = 80;       // Max RPCG iterations on strictly SPD Hessian (I + M)
+    double cg_rel_tol        = 1.0e-5;   // Relative residual convergence tolerance ||g|| / ||g_0||
+    double syn_horiz_loc_m   = 200000.0; // Synoptic (Psfc / upper-air) horizontal correlation scale L_h [m]
+    double syn_vert_loc_m    = 3000.0;   // Synoptic vertical correlation scale L_z [m] (theta/qv)
+    double syn_vert_loc_wind_m = 1500.0; // Synoptic vertical correlation scale L_z [m] for wind (u/v)
+    double sfc_horiz_loc_m   = 90000.0;  // Surface (T2m/Q2m/U10m/V10m) horizontal correlation scale [m]
+    double sfc_elev_bar_m    = 400.0;    // Surface topographic elevation-barrier scale [m]
+    double bg_sigma_ps_pi    = 4.0e-4;   // Background Exner surface-pressure std (~140 Pa)
+    double bg_sigma_theta_k  = 1.5;      // Background synoptic theta std [K]
+    double bg_sigma_qv       = 0.002;    // Background synoptic qv std [kg/kg]
+    double bg_sigma_uv_unb   = 3.0;      // Background unbalanced horizontal wind std [m/s]
+    double bg_sigma_t2m_k    = 1.8;      // Background T2m std [K] (calibrated for w_sfc_stat=1.0)
+    double bg_sigma_q2m      = 0.00120;  // Warm-ceiling background Q2m std [kg/kg] (modulated by 0.22*qsat(T2m))
+    double bg_sigma_uv10     = 1.60;     // Background U10m/V10m std [m/s] (rebalanced against 3D UA/ABI cycling)
+    double geo_balance_w     = 0.25;     // Damped mesoscale-synoptic geostrophic / thermal-wind coupling weight
+    double f_min_s           = 5.0e-5;   // Minimum |f_eff| Coriolis floor [s^-1]
+    double psfc_max_dz_m     = 300.0;    // Max |z_stn - h_topo| elevation QC for Psfc [m]
+    bool   project_helmholtz = true;     // Apply GALE SLEVE continuity projection when helm != nullptr
+
+    // Hybrid 3DEnVar / 4DEnVar ensemble covariance blending:
+    //   B_hyb = (1 - hybrid_beta) * U_s U_s^T + hybrid_beta * U_e U_e^T
+    double hybrid_beta       = 0.0;      // Ensemble covariance weight in [0, 1] (0.0 = pure static 3D-Var)
+    double ens_horiz_loc_m   = 120000.0; // Ensemble 3D horizontal localization scale L_h [m]
+    double ens_vert_loc_m    = 3500.0;   // Ensemble 3D vertical localization scale L_z [m]
+    double ens_sfc_loc_m     = 50000.0;  // Mask-aware 2D surface ensemble localization scale [m]
+    double ens_infl_factor   = 1.0;      // Optional ensemble perturbation inflation factor
+
+    // GOES ABI radiance spatial-correlation R-inflation, FGAT cycling inflation & Online VarBC
+    double abi_corr_radius_m      = 120000.0; // Spatial error-correlation radius for same-channel ABI pixels [m]
+    double abi_r_inflate_max      = 12.0;     // Cap on spatial-correlation R variance inflation factor
+    double abi_fgat_r_inflate     = 1.8;      // Cycled FGAT leg R variance inflation for serially correlated hourly ABI
+    bool   enable_varbc           = true;     // Jointly augment RPCG control vector with VarBC bias predictors
+    double varbc_cycle_std_scale  = 0.20;     // Cycled FGAT leg VarBC prior std scale (stabilizes hourly random walk)
+    bool   enable_mw_tb           = false;    // v5.4.2: Gate uncalibrated MW_TB assimilation OFF by default until MW VarBC exists
+
+    // v5.3.6/v5.3.7 G-DA1..A3: Decoupled surface & 3D upper-air spatial/FGAT-cycling regularization
+    double sfc_corr_radius_m       = 40000.0; // Spatial error-correlation radius for dense same-type Sfc/Psfc obs [m]
+    double sfc_r_inflate_max       = 2.75;    // Cap on thermo (T2m/Q2m) spatial-correlation R variance inflation
+    double sfc_fgat_r_inflate      = 1.50;    // Cycled FGAT leg R variance inflation for hourly T2m/Q2m
+    double sfc_wind_r_inflate_max  = 1.30;    // Post-superob kinematic/mass (U10m/V10m/Psfc) spatial R inflation cap
+    double sfc_wind_fgat_r_inflate = 1.10;    // Post-superob kinematic/mass (U10m/V10m/Psfc) FGAT R inflation
+    bool   taper_syn_pbl           = true;    // Shallow surface-layer (40..180 m AGL) synoptic dtheta/dqv taper (preserves >=180 m EML cap)
+    double ua_corr_radius_m        = 45000.0; // Horizontal cluster radius for dense 3D UA (ACARS/AMDAR/VAD/AMV) [m]
+    double ua_corr_dz_m            = 750.0;   // Vertical cluster thickness for dense 3D UA [m]
+    double ua_r_inflate_max        = 10.0;    // Cap on 3D UA spatial-cluster R variance inflation factor
+    double ua_fgat_r_inflate       = 2.0;     // Cycled FGAT leg R variance inflation for hourly 3D UA
+    double ua_qv_r_inflate_max     = 4.0;     // DA-UA-QV: Decoupled spatial/vertical R-inflation cap for Qv3D (RAOB/WVSS-II)
+    double ua_qv_fgat_r_inflate    = 1.6;     // DA-UA-QV: Decoupled FGAT R-inflation for Qv3D
+    double fgat_syn_b_scale        = 0.52;    // Cycled FGAT leg 3D synoptic B variance damping (1.0 on cold start)
+    double fgat_sfc_b_scale        = 0.85;    // Cycled FGAT leg 2D surface B variance damping (1.0 on cold start)
+    double fgat_cg_rel_tol         = 0.05;    // WIND-DA4: Morozov discrepancy RPCG tolerance on cycled FGAT legs
+
+    // Automatic AMV / Mesonet QC preprocessing before variational solve
+    bool   enable_amv_meso_qc = true;
+    ObsPreprocessConfig obs_qc_cfg{};
+
+    // W5.4: Terrain- & coastline-aware 3D-Var background correlations (U_s & U_s^T)
+    double var_topo_scale_m   = 350.0;   // Elevation-difference damping scale dz_scale [m] (<= 0 disables)
+    bool   var_coast_block    = true;    // Strict land/water mask blocking (land_mask >= 0.5 vs < 0.5)
+
+    // W5.5: Multiple nonlinear outer loops & ECMWF-style smooth Huber-norm Variational QC (VarQC)
+    int    var_outer_loops    = 2;       // Nonlinear outer loops for re-linearization & IRLS (1 = single pass)
+    bool   varqc_huber        = true;    // Smooth Huber-norm Variational QC via IRLS weights
+    double varqc_huber_c      = 2.5;     // Huber transition cutoff c [sigma]
+    double varqc_gross_sigma  = 9.0;     // Hard gross-error rejection guard [sigma_tot]
+
+    // W5.2: Optional GPU-native Dual-Resolution Flow-Dependent Hybrid B_ens (0 B VRAM when off!)
+    const da::DualResEnVarOp* dual_res_op   = nullptr;
+    double                    dual_res_beta = 0.0; // Dual-res ensemble weight in [0, 1]
+};
+
+struct Balanced3DVarStats {
+    int    n_obs_used          = 0;
+    int    n_obs_rejected      = 0;
+    int    n_psfc_used         = 0;
+    int    n_ua_used           = 0;
+    int    n_sfc_used          = 0;
+    int    n_ipw_used          = 0;
+    int    n_abi_used          = 0;
+    int    n_gpsro_used        = 0;
+    int    n_mw_used           = 0;
+    int    cg_iters            = 0;
+    double cost_initial        = 0.0;   // J(0) = prior variational cost (Huber-norm when varqc_huber=true)
+    double cost_final          = 0.0;   // J(v_a) = posterior variational cost anchored to x_b
+    double cg_rel_res          = 0.0;
+    bool   cost_monotone       = true;
+    double hybrid_beta_eff     = 0.0;   // Effective ensemble weight used (0 if no ensemble available)
+    bool   used_4d_traj        = false; // True when 4DEnVar EnsembleObsTrajectory was active
+    double varbc_bias_const[4] = {0.0, 0.0, 0.0, 0.0}; // Posterior constant bias [K] per ABI channel
+    int    outer_loops_run      = 0;    // Number of nonlinear outer loops executed
+    int    n_huber_downweighted = 0;    // Observations smoothly down-weighted by Huber VarQC (w_i < 1.0)
+    double cost_after_outer1    = 0.0;  // Variational cost J after outer loop 1
+};
+
+// Deterministic Balanced GPU 3D-Var / Hybrid 3DEnVar / 4DEnVar (Gratton-Tshimanga monotone RPCG):
+// Jointly assimilates Psfc, T2m, Q2m, U10m, V10m, U3D, V3D, T3D, Theta3D, Qv3D, GPS-IPW, and
+// All-Sky GOES ABI (WV 6.2/6.9/7.3 um + IR 10.3 um) with optional Online VarBC and hybrid
+// flow-dependent ensemble covariance B_hyb = (1-beta) U_s U_s^T + beta U_e U_e^T.
+int apply_balanced_3dvar_deterministic(const Grid& grid,
+                                       const ReferenceState& ref,
+                                       const std::vector<da::Observation>& obs,
+                                       State& state,
+                                       const gale::Gale3DHelmholtz* helm = nullptr,
+                                       const Balanced3DVarConfig& cfg = Balanced3DVarConfig{},
+                                       Balanced3DVarStats* stats_out = nullptr,
+                                       const gale::GaleView3D<double>* ext_rhs = nullptr,
+                                       const gale::GaleView3D<double>* ext_dphi = nullptr,
+                                       const State* ens_bg = nullptr,
+                                       const da::EnsembleObsTrajectory* traj_4d = nullptr,
+                                       VarBCState* varbc_state = nullptr);
+
+// Algebraic adjoint verification for B^{1/2} and full U = K_bal B^{1/2}:
+// Returns max relative adjoint error across B^{1/2} and K_bal * B^{1/2} (< 1e-12 in FP64).
+double verify_balanced_3dvar_adjoint(const Grid& grid,
+                                     const ReferenceState& ref,
+                                     const State& state,
+                                     const Balanced3DVarConfig& cfg = Balanced3DVarConfig{});
+
+// Comprehensive Wave 2 discrete adjoint & TLM verification diagnostics:
+// Checks static U_s, ensemble U_e, hybrid U_hyb, coastal mask isolation (0.0 leak in U_e),
+// exact H_IPW adjoint, exact H_BT adjoint, and finite-difference TLM accuracy for H_BT.
+struct HybridAdjointCheckResult {
+    double err_B_half      = 0.0;
+    double err_U_static    = 0.0;
+    double err_U_ens       = 0.0;
+    double err_U_hyb       = 0.0;
+    double err_H_ipw       = 0.0;
+    double err_H_bt        = 0.0;
+    double err_H_bt_fd_tlm = 0.0;
+    double coast_leak_U_e  = 0.0;
+};
+
+HybridAdjointCheckResult verify_hybrid_envar_and_obs_adjoints(
+    const Grid& grid,
+    const ReferenceState& ref,
+    const State& state,
+    const Balanced3DVarConfig& cfg = Balanced3DVarConfig{});
+
+// Coastal-safe land soil (layers 0 & 1) and composite skin coupling to lowest-level atmospheric DA
+// increment: applies `weight` (1.0 for direct DA; iau_hann_weight(step, N) for Bloom-Hann IAU) of
+// total increment `dth0_4d(e, 0, j, i)` and shifts composite t_skin strictly by f_land * (t0_new - t0_old)
+// (never overwrites warm-lake/snowy-coast composite t_skin).
+void couple_soil_to_da_increment(const Grid& grid,
+                                 const ReferenceState& ref,
+                                 const View4D<Real>& dth0_4d,
+                                 State& state,
+                                 double weight = 1.0);
+
+// Direct-DA overload (iau_steps == 0): computes dth0 = state.theta_p(e,0,j,i) - bg_thp0(e,j,i)
+// from a compact 3D (ne, ny_tot, nx_tot) pre-DA k=0 snapshot and applies exact coastal coupling.
+void couple_soil_from_bg_thp0(const Grid& grid,
+                              const ReferenceState& ref,
+                              const View3D<Real>& bg_thp0,
+                              State& state,
+                              double weight = 1.0);
+
+// Load 2D GOES-IR brightness temperature [K] and 2D radar-echo protection mask (1 where column-max
+// radar dBZ >= 10 dBZ, with 1D lat/lon gap-fill, 2-cell dilation, and optional fused_radar_path union)
+// onto ECHO interior (ny, nx) for GSD Cloud Analysis (based on NOAA/GSD HRRR; 0 B 3D VRAM).
+bool load_goes_ir_and_echo_mask(const std::string& path,
+                                const Grid& grid,
+                                View2D<float>& goes_ir_bt_out,
+                                View2D<uint8_t>& radar_echo_mask_out,
+                                const std::string& fused_radar_path = "");
+
+// Extract LETKF observations (RadarU3D, RadarV3D, W3D, RadarDBZ) from a fused multi-radar CF-1.10 NetCDF-4 file
 // (multi-radar 4D analyses, PyDDA, SAMURAI, FRACTL, etc.) using support_class-aware error scaling.
 bool load_fused_radar_obs(const std::string& path,
                           const Grid& grid,
@@ -246,7 +498,9 @@ bool apply_gridded_radar_da(const std::string& path,
                             const GriddedDAConfig& gcfg,
                             State& state,
                             const gale::Gale3DHelmholtz* helm = nullptr,
-                            GriddedDAStats* stats_out = nullptr);
+                            GriddedDAStats* stats_out = nullptr,
+                            const gale::GaleView3D<double>* ext_rhs = nullptr,
+                            const gale::GaleView3D<double>* ext_dphi = nullptr);
 
 // Guarded Pre-Forecast Radar Latent Heating IAU (LH-IAU):
 // Pre-cycling ONLY (100% OFF during free forecast -> 0 B alloc, 0 kernels, 0.0 ms/step).
@@ -254,6 +508,7 @@ bool apply_gridded_radar_da(const std::string& path,
 // shields without eroding PBL/T2m/caps, overcooking active updrafts, or violating rho_dry / RH.
 struct LatentHeatingIAUConfig {
     double duration_s    = 900.0;   // Pre-forecast ramp window [s] (hard-capped <= 3600 s)
+    double end_time_s    = -1.0;    // Time separation [s] between start & end radar snapshots (<= 0 => duration_s)
     double max_rate_k_s  = 0.0012;  // Peak diabatic heating rate [K/s] (<= 0.072 K/step @ dt=60s)
     double min_dbz       = 25.0;    // Lower reflectivity gate [dBZ]
     double full_dbz      = 45.0;    // Reflectivity where Q reaches max_rate_k_s [dBZ]
@@ -262,14 +517,47 @@ struct LatentHeatingIAUConfig {
     double z_agl_top0_m  = 11000.0; // Start of upper-troposphere taper [m AGL]
     double z_agl_top1_m  = 14000.0; // Zero upper-troposphere cutoff [m AGL]
     double min_temp_k    = 210.0;   // Tropopause cold guard [K]
-    double w_up_start    = 2.0;     // Start of updraft self-shutdown [m/s]
-    double w_up_zero     = 4.0;     // Full updraft handoff to ECHO/P3 [m/s]
+    double w_up_start    = 1.5;     // Start of updraft self-shutdown [m/s]
+    double w_up_zero     = 3.0;     // Full updraft handoff to ECHO/P3 [m/s]
     double w_dn_zero     = -2.0;    // Full cold-pool downdraft cutoff [m/s]
     double w_dn_start    = -1.0;    // Start of downdraft taper [m/s]
-    double max_cum_dth_k = 1.2;     // Baroclinic-safe cumulative leg warming cap [K]
-    double cum_taper_k   = 0.4;     // Smooth taper width below max_cum_dth_k [K]
+    double max_cum_dth_k = 0.95;    // Baroclinic-safe cumulative leg warming cap [K]
+    double cum_taper_k   = 0.35;    // Smooth taper width below max_cum_dth_k [K]
     double max_rh_cap    = 0.96;    // Companion RH-preserving qv cap (<= 0.96 * qsat_new)
     double tukey_frac    = 0.15;    // 15% cosine ramp-in / 15% cosine ramp-out
+    // Phase 2: Guarded Sub-Cloud Evaporative Cold-Pool Nudging (pre-cycling --lh-iau-radar ONLY)
+    // Disabled by default when Pass A/B already seeds qr so P3 rain evaporation is never double-counted.
+    bool   enable_cold_pool_cooling = false;
+    double cool_min_dbz             = 35.0;   // Heavy rain reflectivity gate [dBZ]
+    double cool_full_dbz            = 50.0;   // Reflectivity for peak evap cooling rate [dBZ]
+    double cool_max_rate_k_s        = 0.0025; // Peak sub-cloud cooling rate [K/s]
+    double cool_min_temp_k          = 274.15; // Strictly below melting level (T > +1 C) [K]
+    double cool_z_agl_max_m         = 2500.0; // Strict sub-cloud ceiling [m AGL]
+    double cool_z_agl_taper_m       = 1800.0; // Start of sub-cloud upper taper [m AGL]
+    double cool_rh_start            = 0.88;   // Subsaturated onset gate (exact 0 for RH >= 0.88)
+    double cool_rh_full             = 0.72;   // Full cooling below this RH
+    double cool_rh_cap              = 0.92;   // Wet-bulb moistening RH ceiling (<= 0.92)
+    double cool_w_up_start          = 1.0;    // Start of updraft protection taper [m/s]
+    double cool_w_up_zero           = 2.0;    // Exact 0 cooling in updrafts (w >= 2.0 m/s)
+    double cool_max_cum_dth_k       = 0.8;    // Cumulative leg cooling cap |Delta theta| <= 0.8 K
+    double cool_cum_taper_k         = 0.25;   // Smooth taper width approaching cool_max_cum_dth_k [K]
+    // ICON-D2 clear-air false-storm suppression (strictly aloft >=1500 m, zero PBL cold-pool creation)
+    bool   enable_clear_air_suppress = true;  // Gently dry false aloft storms where radar confirms <5 dBZ
+    double clear_air_obs_max_dbz     = 5.0;   // Confirmed radar clear-air ceiling [dBZ] (> -900)
+    double clear_air_mod_min_dbz     = 15.0;  // False model storm threshold [dBZ] (v5.4.3: aligned with FSS20(15))
+    double clear_air_z_min_m         = 1500.0;// Strictly aloft [m AGL]
+    double clear_air_target_rh       = 0.85;  // Target drying RH in false storms
+    double clear_air_tau_s           = 600.0; // Exponential drying timescale [s]
+    // v5.3.6: Guarded Cold-Start Stratiform (15..25 dBZ) Shield Maintenance (00-06h 1 mm QPF protection)
+    bool   enable_stratiform_maint   = true;   // Maintain 15..25 dBZ aloft stratiform shields against dry-slot evaporation
+    double strat_min_dbz             = 15.0;   // Lower stratiform reflectivity gate [dBZ] (< min_dbz=25)
+    double strat_rate_scale          = 0.14;   // Max stratiform heating fraction of max_rate_k_s (<= 0.14 * max_rate_k_s)
+    double strat_max_cum_dth_k       = 0.25;   // Strict stratiform cumulative warming ceiling [K] (zero high-CAPE detonation)
+    double strat_w_up_zero           = 1.0;    // Shut off stratiform maintenance when w_c >= 1.0 m/s
+    double strat_z_min_m             = 1500.0; // Strictly aloft [m AGL] (zero PBL/T2m/EML-cap impact)
+    double strat_qv_tau_s            = 1800.0; // Sub-saturated qv maintenance timescale [s] toward RH_target = 0.86..0.93
+    // RAD-DA3: Strictly causal linear ramp-down 1 -> 0 from t0 over [0, duration_s] (HRRR DFI-TTEN)
+    bool   decay_from_t0             = false;
 };
 
 class RadarLatentHeatingIAU {
@@ -282,6 +570,10 @@ public:
               const Grid& grid,
               const LatentHeatingIAUConfig& cfg = LatentHeatingIAUConfig{});
 
+    // Optional end-of-leg 3D radar reflectivity for smooth moving-storm linear interpolation
+    // across a 15-min hand-holding leg (0 B VRAM when not called).
+    bool set_end_reflectivity(const std::string& path, const Grid& grid);
+
     // Apply one guarded LH-IAU step at [sim_time_s, sim_time_s + dt] right before dycore.step().
     // Returns true if heating was active on this step (caller should invalidate dycore halos).
     // Leaves Gale3DDycore::rho_dry_ and momentum/pressure fields untouched and never increases RH.
@@ -292,6 +584,7 @@ public:
                     State& state);
 
     bool is_active() const { return active_; }
+    bool has_end_reflectivity() const { return d_dbz_end_.size() > 0; }
     double duration_s() const { return cfg_.duration_s; }
     int num_echo_cells() const { return n_echo_cells_; }
     const View3D<float>& dbz_view() const { return d_dbz_; }
@@ -301,14 +594,16 @@ private:
     bool active_ = false;
     int n_echo_cells_ = 0;
     LatentHeatingIAUConfig cfg_{};
-    View3D<float> d_dbz_;     // (nz, ny, nx) interior binned radar dBZ (-9999.0f = no coverage)
-    View4D<float> d_cum_dth_; // (n_ens, nz, ny, nx) cumulative leg theta_p warming [K]
+    View3D<float> d_dbz_;     // (nz, ny, nx) start-of-leg binned radar dBZ (-9999.0f = no coverage)
+    View3D<float> d_dbz_end_; // Optional (nz, ny, nx) end-of-leg binned radar dBZ (0 B when unset)
+    View4D<float> d_cum_dth_; // (n_ens, nz, ny, nx) cumulative leg theta_p warming/cooling [K]
 };
 
 // Runtime options for CF-1.10 ForecastWriter (compression, Lustre sync cadence, async queue depth)
 struct ForecastWriterOptions {
     MembersExportMode members_mode = MembersExportMode::All;
     ForecastCompression compress = ForecastCompression::Deflate;
+    OutputProfile out_profile = OutputProfile::Full;
     int sync_interval = 4;        // nc_sync every N frames (0 = sync only on close)
     size_t max_queue_depth = 2;   // Bounded FIFO depth for persistent async writer thread
 };
@@ -355,6 +650,7 @@ public:
                      ensemble::EnsembleDiagnostics& diag);
 
     ForecastCompression active_compression() const { return active_compress_; }
+    OutputProfile active_out_profile() const { return out_profile_; }
 
     void flush();
     void close();
@@ -383,6 +679,7 @@ private:
     int ncid_ = -1;
     MembersExportMode members_mode_ = MembersExportMode::All;
     ForecastCompression active_compress_ = ForecastCompression::Deflate;
+    OutputProfile out_profile_ = OutputProfile::Full;
     int sync_interval_ = 4;
     size_t max_queue_depth_ = 2;
     int time_step_ = 0;
@@ -430,8 +727,10 @@ private:
     int v_u10m_mean_ = -1, v_u10m_spr_ = -1;
     int v_v10m_mean_ = -1, v_v10m_spr_ = -1, v_wspd10m_mean_ = -1;
     int v_u500_mean_ = -1, v_v500_mean_ = -1;
-    int v_pblh_mean_ = -1, v_hfx_mean_ = -1, v_lhfx_mean_ = -1;
+    int v_pblh_mean_ = -1, v_hfx_mean_ = -1, v_lhfx_mean_ = -1, v_sw_down_mean_ = -1, v_t_skin_mean_ = -1;
+    int v_lw_down_mean_ = -1, v_olr_mean_ = -1, v_p_sfc_mean_ = -1, v_mslp_mean_ = -1, v_snow_depth_m_mean_ = -1;
     int v_dbz_mean_ = -1, v_dbz_max_ = -1, v_dbz_1km_mean_ = -1, v_prob_dbz40_ = -1;
+    int v_bt_ir103_mean_ = -1;
     int v_dbz_pmm_ = -1, v_dbz_med_ = -1, v_precip_pmm_ = -1;
     int v_nmep_dbz40_ = -1, v_nmep_dbz35_ = -1, v_nmep_uh75_ = -1, v_nmep_p10_ = -1;
     int v_uh_mean_ = -1, v_uh03_mean_ = -1, v_prob_uh75_ = -1;
@@ -456,5 +755,42 @@ bool save_restart_netcdf(const std::string& path, const Grid& grid, const State&
 bool load_restart_netcdf(const std::string& path, const Grid& grid, State& state,
                          const ReferenceState* ref = nullptr,
                          bool* loaded_sfc_diag = nullptr);
+
+// On-GPU P3-moment-aware simulated GOES ABI Band 13 (10.35 um) all-sky brightness temperature [K]
+// (decoupled from EnVar abi_radiance_op.hpp; out_bt has haloed extent ny_tot x nx_tot).
+void compute_bt_ir103_mean_2d(const Grid& grid, const ReferenceState& ref,
+                              const State& state, View2D<Real>& out_bt);
+
+// On-demand 0-B permanent-VRAM WMO HRRR 2D diagnostic fields (haloed extent ny_tot x nx_tot):
+//   - compute_olr_mean_2d          : 5-band x 2-g correlated-k TOA outgoing longwave flux [W m^-2]
+//   - compute_p_sfc_mean_2d        : exact hydrostatic surface air pressure [Pa]
+//   - compute_mslp_mean_2d         : WMO/HRRR Shuell (1952) / Benjamin-Miller 150 m AGL MSLP [Pa]
+//   - compute_snow_depth_m_mean_2d : physical land snowpack thickness snow_swe / rho_snow [m]
+void compute_olr_mean_2d(const Grid& grid, const ReferenceState& ref,
+                         const State& state, View2D<Real>& out_olr);
+void compute_p_sfc_mean_2d(const Grid& grid, const ReferenceState& ref,
+                           const State& state, View2D<Real>& out_psfc);
+void compute_mslp_mean_2d(const Grid& grid, const ReferenceState& ref,
+                          const State& state, View2D<Real>& out_mslp);
+void compute_snow_depth_m_mean_2d(const Grid& grid, const State& state,
+                                  View2D<Real>& out_snod);
+
+// Ordered causal leg configuration for the in-process Pre-Forecast Boost Period (--boost-manifest).
+struct BoostLegConfig {
+    double      duration_min      = 0.0;   // Leg integration length [min]
+    std::string obs_csv;                   // Optional leg observations CSV (time_s in [0, duration_min*60] for FGAT)
+    std::string mrms_goes;                 // Optional leg-end Pass-A MRMS+GOES NetCDF-4
+    std::string fused_radar;               // Optional leg-end Pass-B GriddedDA multi-radar NetCDF-4
+    std::string lh_iau_radar;              // Optional start-of-leg LH-IAU radar NetCDF-4
+    std::string lh_iau_radar_end;          // Optional end-of-leg LH-IAU radar NetCDF-4
+    double      lh_iau_minutes    = -1.0;  // LH-IAU duration [min] (<0 => min(duration_min, 15))
+    bool        use_fgat          = true;  // Evaluate H(x(t_obs)) along trajectory before leg-end 3D-Var
+};
+
+// Parse JSON boost manifest: {"legs": [{duration_min, obs_csv, mrms_goes, fused_radar, lh_iau_radar, lh_iau_radar_end, lh_iau_minutes, use_fgat}]}
+bool load_boost_manifest(const std::string& path, std::vector<BoostLegConfig>& legs_out);
+
+// Advance CaseMetadata solar clock and ISO-8601 valid_time_utc by delta_s seconds (used at boost -> forecast handoff).
+void advance_case_metadata_time(CaseMetadata& meta, double delta_s);
 
 }  // namespace echo::io

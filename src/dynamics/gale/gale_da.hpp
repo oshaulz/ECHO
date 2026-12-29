@@ -82,7 +82,8 @@ ECHO_INLINE double catmull_rom_1d(double fm1, double f0, double f1, double f2, d
 
 // Monotone clamped Catmull-Rom bicubic interpolation on a 4D device View slice (e, k, ng+j, ng+i)
 // Preserves sharp storm peaks while guaranteeing zero ringing / zero negative undershoots.
-ECHO_INLINE double sample_2d_clamped_cubic(const View4D<Real>& f, int e, int k, int ng,
+template <typename Scalar>
+ECHO_INLINE double sample_2d_clamped_cubic(const View4D<Scalar>& f, int e, int k, int ng,
                                            int nx, int ny, bool per_x, bool per_y,
                                            double fi, double fj) {
     const int i0 = static_cast<int>(Kokkos::floor(fi));
@@ -394,8 +395,11 @@ private:
 // Re-reference theta'_v to local SLEVE z(xi, eta, zeta) over sloped terrain and integrate
 // exact discrete vertical hydrostatic balance for pi_p matching Gale3DDycore's discrete
 // vertical momentum equilibrium (including virtual-temperature and condensate loading).
+// When anchor_surface == true (e.g. after assimilating Psfc obs), anchors at k=0 so
+// barotropic surface-pressure increments survive rebalancing intact.
 void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
-                                   State& state, bool include_condensate_loading = true);
+                                   State& state, bool include_condensate_loading = true,
+                                   bool anchor_surface = false);
 
 struct ContinuityProjectStats {
     double div_norm_before = 0.0;
@@ -404,13 +408,44 @@ struct ContinuityProjectStats {
     double max_slip_err     = 0.0;
 };
 
+// Guarded CMRA V3.1 two-way prior blend strictly on support_class == 1 single-radar gaps:
+//   - Multi-radar support_class >= 2: returns u_cmra UNMODIFIED (100% observation-dominated!).
+//   - Single-radar support_class == 1: smoothly damps gross aliasing/gap spikes exceeding
+//     max_prior_diff_ms and blends (1 - alpha) * u_cmra + alpha * u_echo_prior.
+ECHO_INLINE double cmra_sup1_guarded_prior_blend(double u_cmra,
+                                                 double u_echo_prior,
+                                                 int support_class,
+                                                 double blend_alpha,
+                                                 double max_prior_diff_ms,
+                                                 bool* guarded_out = nullptr) {
+    if (guarded_out != nullptr) *guarded_out = false;
+    if (support_class >= 2) return u_cmra;
+    if (support_class <= 0) return u_echo_prior;
+    const double alpha = Kokkos::max(0.0, Kokkos::min(1.0, blend_alpha));
+    const double diff  = u_cmra - u_echo_prior;
+    const double adiff = Kokkos::abs(diff);
+    const double cap   = Kokkos::max(1.0, max_prior_diff_ms);
+    double guard_w = 1.0;
+    if (adiff > cap) {
+        guard_w = cap / adiff;
+        if (guarded_out != nullptr) *guarded_out = true;
+    }
+    return u_echo_prior + (1.0 - alpha) * guard_w * diff;
+}
+
 // Perform a single GALE 3D Sturm-Liouville Fused-Chebyshev continuity & terrain-slip
 // (w_0 = u_h . grad h, w_top = 0) rebalance projection across all ensemble members.
-ContinuityProjectStats sturm_liouville_continuity_project(const Grid& grid,
-                                                          const ReferenceState& ref,
-                                                          const Gale3DHelmholtz& helm,
-                                                          State& state,
-                                                          double dt_proj = 60.0);
+// Optional ext_rhs / ext_dphi pointers allow callers (e.g. Gale3DDycore) to lend idle
+// (ny, nx, nz) FP64 scratch buffers for 0 B extra VRAM (standalone peak: 2 views = 7.32 GiB
+// on 3200x2560x60 instead of 36.56 GiB).
+ContinuityProjectStats sturm_liouville_continuity_project(
+    const Grid& grid,
+    const ReferenceState& ref,
+    const Gale3DHelmholtz& helm,
+    State& state,
+    double dt_proj = 60.0,
+    const GaleView3D<double>* ext_rhs = nullptr,
+    const GaleView3D<double>* ext_dphi = nullptr);
 
 // =============================================================================
 // 4. Horizontal-SO(2) Balance-Projected Morphing 4D-LETKF (4D-MM-LETKF, Eq. 15)
@@ -474,7 +509,9 @@ public:
                                       const Gale3DHelmholtz& helm,
                                       const MorphLETKFConfig& cfg,
                                       const std::vector<da::Observation>& obs,
-                                      State& state);
+                                      State& state,
+                                      const GaleView3D<double>* ext_rhs = nullptr,
+                                      const GaleView3D<double>* ext_dphi = nullptr);
 
     // Asynchronous multi-time 4D-MM-LETKF:
     //   Uses time_slot_states at slot_times_s to record morphed-space EnsembleObsTrajectory
@@ -486,7 +523,9 @@ public:
                                          const std::vector<da::Observation>& obs,
                                          const std::vector<State>& time_slot_states,
                                          const std::vector<double>& slot_times_s,
-                                         State& analysis_state);
+                                         State& analysis_state,
+                                         const GaleView3D<double>* ext_rhs = nullptr,
+                                         const GaleView3D<double>* ext_dphi = nullptr);
 };
 
 }  // namespace echo::gale
