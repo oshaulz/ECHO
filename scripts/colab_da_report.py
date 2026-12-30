@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""ECHO v5.3.x Boost DA & 03Z Analysis Diagnostic Report (Terminal + PNG).
+"""ECHO v5.4.x Boost DA & Post-Boost Analysis Diagnostic Report (Terminal + PNG).
 
 Safe to run in a Colab terminal right after `[Boost Period] Complete` (even while
-the 18 h free forecast is still running) OR after the full run finishes.
+the free forecast is still running) OR after the full run finishes.
 
 Reads:
-  - echo_v53*_run.log   : per-leg DualRes-EnVar obs counts, J reduction, RadarSpin, CloudDA
+  - echo_v5*_run.log    : per-leg DualRes-EnVar obs counts, J reduction, RadarSpin, CloudDA
   - varbc_final.json    : online GOES ABI VarBC channel bias predictors
-  - obs/obs_hr_*.csv    : spatial obs coverage & 03Z holdout / assimilated station verification
-  - echo_v53*_forecast.nc (optional, locking=False): f000 (03Z) post-boost analysis vs 03Z obs
+  - obs/obs_hr_*.csv    : spatial obs coverage & post-boost holdout / assimilated station verification
+  - echo_v5*_forecast.nc (optional, locking=False): f000 post-boost analysis vs obs
 """
 from __future__ import annotations
 
 import argparse
 import csv
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import re
@@ -259,7 +260,7 @@ def eval_f000_station_fit(nc_path: Path, obs_csv: Path) -> dict | None:
                 continue
             try:
                 t_s = float(r.get("time_s", "0"))
-                if abs(t_s) > 900.0:  # focus on obs within 15 min of 03Z analysis time
+                if abs(t_s) > 900.0:  # focus on obs within 15 min of analysis time
                     continue
                 la = float(r["lat"])
                 lo = float(r["lon"])
@@ -389,7 +390,8 @@ def plot_da_dashboard(
     f000: dict | None,
     out_png: Path,
     *,
-    version_label: str = "v5.3.7",
+    version_label: str = "v5.4.4",
+    cycle_label: str = "03Z",
 ) -> None:
     import matplotlib
     matplotlib.use("Agg")
@@ -397,7 +399,7 @@ def plot_da_dashboard(
     from matplotlib.colors import BoundaryNorm, ListedColormap
 
     fig, axes = plt.subplots(2, 3, figsize=(18.5, 10.5), dpi=150)
-    fig.suptitle(f"ECHO {version_label} Wave 5 Boost DA & 03Z Analysis Diagnostic Dashboard", fontsize=15, fontweight="bold")
+    fig.suptitle(f"ECHO {version_label} Wave 5 Boost DA & {cycle_label} Analysis Diagnostic Dashboard", fontsize=15, fontweight="bold")
 
     # (a) Per-leg assimilated obs stacked bars
     ax = axes[0, 0]
@@ -498,14 +500,14 @@ def plot_da_dashboard(
         ax.set_ylim(17, 60)
         ax.set_xlabel("Longitude (°E)")
         ax.set_ylabel("Latitude (°N)")
-        ax.set_title("(d) Live 03Z Multi-Sensor Observation Coverage", fontweight="bold")
+        ax.set_title(f"(d) Live {cycle_label} Multi-Sensor Observation Coverage", fontweight="bold")
         ax.legend(loc="lower left", fontsize=8, markerscale=1.8)
         ax.grid(alpha=0.25)
     else:
         ax.text(0.5, 0.5, "obs_hr_*.csv not found", ha="center", va="center")
         ax.set_title("(d) Observation Coverage", fontweight="bold")
 
-    # (e) f000 (03Z) Post-Boost Reflectivity OR RadarSpin/CloudDA summary
+    # (e) f000 Post-Boost Reflectivity OR RadarSpin/CloudDA summary
     ax = axes[1, 1]
     if f000 and f000["preview"]["dbz"] is not None:
         nws_colors = [
@@ -521,12 +523,12 @@ def plot_da_dashboard(
             ax.contour(f000["preview"]["land"], levels=[0.5], colors="#1e293b", linewidths=0.5, origin="lower")
         fig.colorbar(im, ax=ax, fraction=0.04, pad=0.02, label="dBZ")
         ax.set_xticks([]); ax.set_yticks([])
-        ax.set_title("(e) f000 (03Z) Post-Boost Composite Reflectivity", fontweight="bold")
+        ax.set_title(f"(e) f000 ({cycle_label}) Post-Boost Composite Reflectivity", fontweight="bold")
     else:
         ax.text(0.5, 0.5, "f000 not flushed to NetCDF yet\n(re-run once f000 writes)", ha="center", va="center")
-        ax.set_title("(e) f000 (03Z) Post-Boost Reflectivity", fontweight="bold")
+        ax.set_title(f"(e) f000 ({cycle_label}) Post-Boost Reflectivity", fontweight="bold")
 
-    # (f) 03Z Analysis Holdout vs Assimilated Station Fit (bar chart) OR T2m map
+    # (f) Post-Boost Analysis Holdout vs Assimilated Station Fit (bar chart) OR T2m map
     ax = axes[1, 2]
     if f000 and f000["stats"]:
         vlist = [v for v in ("T2m", "Q2m", "U10m", "V10m") if v in f000["stats"] and "holdout" in f000["stats"][v]]
@@ -544,13 +546,13 @@ def plot_da_dashboard(
             ax.text(i + w / 2, h_rmse[i] + 0.025 * ymax_f, f"{h_rmse[i]:.2f}\n({hb:+.2f})", ha="center", va="bottom", fontsize=8, fontweight="bold")
         ax.set_xticks(xs)
         ax.set_xticklabels(["T2m (K)", "Q2m (g/kg)", "U10m (m/s)", "V10m (m/s)"][:len(vlist)])
-        ax.set_ylabel("03Z Analysis RMSE")
-        ax.set_title("(f) 03Z Post-Boost Station Fit (Assim vs Blind Holdout)", fontweight="bold")
+        ax.set_ylabel(f"{cycle_label} Analysis RMSE")
+        ax.set_title(f"(f) {cycle_label} Post-Boost Station Fit (Assim vs Blind Holdout)", fontweight="bold")
         ax.legend(fontsize=8.5)
         ax.grid(axis="y", alpha=0.3)
     else:
         ax.text(0.5, 0.5, "f000 station fit pending\n(re-run once f000 flushes)", ha="center", va="center")
-        ax.set_title("(f) 03Z Post-Boost Station Fit", fontweight="bold")
+        ax.set_title(f"(f) {cycle_label} Post-Boost Station Fit", fontweight="bold")
 
     fig.tight_layout(rect=[0, 0, 1, 0.96])
     fig.savefig(out_png, dpi=150)
@@ -563,28 +565,198 @@ def _infer_version_label(run_dir: Path, explicit: str = "") -> str:
     m = re.match(r"v(\d)(\d)(\d+)_", run_dir.name)
     if m:
         return f"v{m.group(1)}.{m.group(2)}.{m.group(3)}"
-    return "v5.3.7"
+    return "v5.4.4"
+
+
+def _format_cycle_label(hour: int, minute: int = 0) -> str:
+    h = int(hour) % 24
+    m = int(minute) % 60
+    return f"{h:02d}Z" if m == 0 else f"{h:02d}{m:02d}Z"
+
+
+def _parse_utc_dt(raw: str) -> datetime | None:
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except Exception:
+        pass
+    for fmt in ("%Y-%m-%d_%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y%m%d%H%M", "%Y%m%d%H"):
+        try:
+            return datetime.strptime(str(raw).strip().rstrip("Zz"), fmt).replace(tzinfo=timezone.utc)
+        except Exception:
+            continue
+    return None
+
+
+def _parse_cycle_label(raw: str) -> str | None:
+    s = str(raw).strip()
+    if not s:
+        return None
+    dt = _parse_utc_dt(s)
+    if dt is not None:
+        return _format_cycle_label(dt.hour, dt.minute)
+    m = re.fullmatch(r"(\d{1,2})(?::?(\d{2}))?\s*[Zz]?", s)
+    if m:
+        hh = int(m.group(1))
+        mm = int(m.group(2)) if m.group(2) is not None else 0
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return _format_cycle_label(hh, mm)
+    return None
+
+
+def _read_nc_init_utc(nc_path: Path | None) -> str | None:
+    if not nc_path or not nc_path.exists():
+        return None
+    attr_keys = ("valid_time_init_utc", "init_utc", "start_utc", "simulation_start_date")
+
+    def _decode_attr(val) -> str:
+        if isinstance(val, bytes):
+            return val.decode("utf-8", errors="ignore").strip()
+        if hasattr(val, "item"):
+            try:
+                val = val.item()
+                if isinstance(val, bytes):
+                    return val.decode("utf-8", errors="ignore").strip()
+            except Exception:
+                pass
+        return str(val).strip()
+
+    try:
+        import h5py
+
+        with h5py.File(nc_path, "r", locking=False) as f:
+            for k in attr_keys:
+                if k in f.attrs:
+                    s = _decode_attr(f.attrs[k])
+                    if s:
+                        return s
+    except Exception:
+        pass
+
+    for loader in ("netCDF4", "scipy"):
+        try:
+            if loader == "netCDF4":
+                import netCDF4 as nc4
+
+                ds_ctx = nc4.Dataset(str(nc_path), "r")
+            else:
+                from scipy.io import netcdf_file
+
+                ds_ctx = netcdf_file(str(nc_path), "r", mmap=False)
+            with ds_ctx as ds:
+                attr_map = getattr(ds, "_attributes", None)
+                for k in attr_keys:
+                    val = None
+                    if isinstance(attr_map, dict) and k in attr_map:
+                        val = attr_map[k]
+                    elif hasattr(ds, k):
+                        val = getattr(ds, k, None)
+                    if val is not None:
+                        s = _decode_attr(val)
+                        if s:
+                            return s
+        except Exception:
+            continue
+
+    try:
+        from export_echo_mp4s import _PureNetCDF3Reader
+
+        pnc = _PureNetCDF3Reader(nc_path)
+        pnc_attrs = getattr(pnc, "attrs", getattr(pnc, "global_attrs", {}))
+        for k in attr_keys:
+            if k in pnc_attrs:
+                s = _decode_attr(pnc_attrs[k])
+                if s:
+                    return s
+    except Exception:
+        pass
+    return None
+
+
+def _infer_cycle_label(
+    run_dir: Path,
+    *,
+    manifest: dict | None = None,
+    nc_path: Path | None = None,
+    obs_csv: Path | None = None,
+    explicit_init_utc: str = "",
+) -> str:
+    """Derive post-boost analysis cycle hour (e.g. '03Z', '06Z') dynamically, falling back to '03Z'."""
+    if explicit_init_utc.strip():
+        lbl = _parse_cycle_label(explicit_init_utc)
+        if lbl:
+            return lbl
+
+    mf = manifest
+    if mf is None:
+        manifest_p = run_dir / "boost_manifest.json"
+        if manifest_p.exists():
+            try:
+                mf = json.loads(manifest_p.read_text(encoding="utf-8"))
+            except Exception:
+                mf = None
+
+    if isinstance(mf, dict):
+        for key in ("free_forecast_start_utc", "analysis_utc", "init_utc"):
+            val = mf.get(key)
+            if val:
+                lbl = _parse_cycle_label(str(val))
+                if lbl:
+                    return lbl
+        start_raw = mf.get("boost_start_utc")
+        legs_mf = mf.get("legs") or []
+        if start_raw and isinstance(legs_mf, list) and legs_mf:
+            start_dt = _parse_utc_dt(str(start_raw))
+            if start_dt is not None:
+                tot_min = sum(float(lg.get("duration_min", 0.0) or 0.0) for lg in legs_mf if isinstance(lg, dict))
+                end_dt = start_dt + timedelta(minutes=tot_min)
+                return _format_cycle_label(end_dt.hour, end_dt.minute)
+        if isinstance(legs_mf, list) and legs_mf:
+            last_obs = str(legs_mf[-1].get("obs_csv", "")) if isinstance(legs_mf[-1], dict) else ""
+            m_obs = re.search(r"(\d{2})(\d{2})z", Path(last_obs).name, re.IGNORECASE)
+            if m_obs:
+                return _format_cycle_label(int(m_obs.group(1)), int(m_obs.group(2)))
+
+    nc_init = _read_nc_init_utc(nc_path)
+    if nc_init:
+        lbl = _parse_cycle_label(nc_init)
+        if lbl:
+            return lbl
+
+    if obs_csv is not None:
+        m_obs = re.search(r"(\d{2})(\d{2})z", obs_csv.name, re.IGNORECASE)
+        if m_obs:
+            return _format_cycle_label(int(m_obs.group(1)), int(m_obs.group(2)))
+
+    return "03Z"
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="ECHO v5.3.x Boost DA & 03Z Analysis Report")
-    ap.add_argument("--run-dir", required=True, help="Run directory containing echo_v53*_run.log, varbc_final.json, obs/, etc.")
-    ap.add_argument("--out-png", default="", help="Optional output PNG path (default: <run-dir>/v537_da_boost_dashboard.png)")
-    ap.add_argument("--drive-dir", default="/content/drive/MyDrive/ECHO/runs_v537", help="Optional Drive dir to copy PNG to if mounted")
-    ap.add_argument("--version-label", default="", help="Optional ECHO version label override (auto-inferred from run-dir, default v5.3.7)")
+    ap = argparse.ArgumentParser(description="ECHO Boost DA & Post-Boost Analysis Report")
+    ap.add_argument("--run-dir", required=True, help="Run directory containing echo_v5*_run.log, varbc_final.json, obs/, etc.")
+    ap.add_argument("--out-png", default="", help="Optional output PNG path (default: <run-dir>/v<ver>_da_boost_dashboard.png)")
+    ap.add_argument("--drive-dir", default="/content/drive/MyDrive/ECHO/runs_v544", help="Optional Drive dir to copy PNG to if mounted")
+    ap.add_argument("--version-label", default="", help="Optional ECHO version label override (auto-inferred from run-dir, default v5.4.4)")
+    ap.add_argument("--init-utc", default="", help="Optional post-boost free-forecast init UTC (e.g. 2026-12-05T06:00:00Z or 06Z)")
     args = ap.parse_args()
 
     run_dir = Path(args.run_dir).resolve()
     ver_lbl = _infer_version_label(run_dir, args.version_label)
-    log_path = _find_first(run_dir, ["echo_v540_run.log", "echo_v5*_run.log", "echo_v537_run.log", "echo_v536_run.log", "echo_v535_run.log", "echo_v534_run.log", "echo_v533_run.log", "echo_v532_run.log", "echo_v53*_run.log", "*run*.log"])
+    log_path = _find_first(run_dir, ["echo_v544_run.log", "echo_v5*_run.log", "echo_v540_run.log", "echo_v537_run.log", "echo_v536_run.log", "echo_v535_run.log", "echo_v534_run.log", "echo_v533_run.log", "echo_v532_run.log", "echo_v53*_run.log", "*run*.log"])
     varbc_path = run_dir / "varbc_final.json"
-    nc_path = _find_first(run_dir, ["echo_v540_forecast.nc", "echo_v5*_forecast.nc", "echo_v537_forecast.nc", "echo_v536_forecast.nc", "echo_v535_forecast.nc", "echo_v534_forecast.nc", "echo_v533_forecast.nc", "echo_v532_forecast.nc", "echo_v53*_forecast.nc", "*_forecast.nc"])
+    nc_path = _find_first(run_dir, ["echo_v544_forecast.nc", "echo_v5*_forecast.nc", "echo_v540_forecast.nc", "echo_v537_forecast.nc", "echo_v536_forecast.nc", "echo_v535_forecast.nc", "echo_v534_forecast.nc", "echo_v533_forecast.nc", "echo_v532_forecast.nc", "echo_v53*_forecast.nc", "*_forecast.nc"])
     obs_csv = None
+    manifest_data: dict | None = None
     manifest_p = run_dir / "boost_manifest.json"
     if manifest_p.exists():
         try:
-            _mf = json.loads(manifest_p.read_text(encoding="utf-8"))
-            _mf_legs = _mf.get("legs") or []
+            manifest_data = json.loads(manifest_p.read_text(encoding="utf-8"))
+            _mf_legs = manifest_data.get("legs") or []
             if _mf_legs:
                 _last_obs = Path(str(_mf_legs[-1].get("obs_csv", "")))
                 if _last_obs.is_file():
@@ -596,6 +768,13 @@ def main() -> int:
     if obs_csv is None and (run_dir / "obs").is_dir():
         _obs_all = sorted((run_dir / "obs").glob("obs_hr_*.csv"))
         obs_csv = _obs_all[-1] if _obs_all else None
+    cycle_lbl = _infer_cycle_label(
+        run_dir,
+        manifest=manifest_data,
+        nc_path=nc_path,
+        obs_csv=obs_csv,
+        explicit_init_utc=args.init_utc,
+    )
 
     legs = parse_run_log(log_path) if log_path else []
     varbc = json.loads(varbc_path.read_text()) if varbc_path.exists() else None
@@ -666,7 +845,7 @@ def main() -> int:
 
     f000 = eval_f000_station_fit(nc_path, obs_csv) if (nc_path and obs_csv) else None
     if f000 and f000["stats"]:
-        print("\n  [03Z Post-Boost Analysis (f000) vs Live Obs (Assimilated 80% vs Blind Holdout 20%)]")
+        print(f"\n  [{cycle_lbl} Post-Boost Analysis (f000) vs Live Obs (Assimilated 80% vs Blind Holdout 20%)]")
         for vname, unit in (("T2m", "K"), ("Q2m", "g/kg"), ("U10m", "m/s"), ("V10m", "m/s")):
             st = f000["stats"].get(vname, {})
             if not st:
@@ -683,15 +862,15 @@ def main() -> int:
                     if k in st
                 ]
                 if reg:
-                    print("       03Z T2m split: " + " | ".join(reg))
+                    print(f"       {cycle_lbl} T2m split: " + " | ".join(reg))
     else:
-        print("\n  [INFO] f000 (03Z) NetCDF not flushed yet — re-run once step 1+ writes to include 03Z station fit & maps.")
+        print(f"\n  [INFO] f000 ({cycle_lbl}) NetCDF not flushed yet — re-run once step 1+ writes to include {cycle_lbl} station fit & maps.")
 
     obs_pts = load_obs_sample(obs_csv) if obs_csv else {}
     ver_tag = ver_lbl.lstrip("v").replace(".", "")
     out_png = Path(args.out_png) if args.out_png else (run_dir / f"v{ver_tag}_da_boost_dashboard.png")
     try:
-        plot_da_dashboard(legs, varbc, obs_pts, f000, out_png, version_label=ver_lbl)
+        plot_da_dashboard(legs, varbc, obs_pts, f000, out_png, version_label=ver_lbl, cycle_label=cycle_lbl)
         print(f"\n[OK] Saved DA dashboard PNG -> {out_png}")
         ddir = Path(args.drive_dir)
         if ddir.parent.is_dir():

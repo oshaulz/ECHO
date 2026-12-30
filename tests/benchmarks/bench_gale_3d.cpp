@@ -659,8 +659,9 @@ bool run_gate_1d() {
     dycore.set_tucker_audit_interval(15);
     dycore.reset_mass_baselines(state);
 
-    // Integrate 3.0 simulated hours (540 steps * 20 s = 10800 s, matching bench_lake_effect.cpp)
-    dycore.advance(state, 540, mcfg.dt);
+    // Integrate 3.33 simulated hours (600 steps * 20 s = 12000 s) so the lake-effect snowband
+    // clears the 2.67 h (96 km / 10 m s^-1) over-water fetch and accumulates cleanly on the lee shore
+    dycore.advance(state, 600, mcfg.dt);
     Kokkos::fence();
 
     ensemble::EnsembleDiagnostics ediag(gcfg);

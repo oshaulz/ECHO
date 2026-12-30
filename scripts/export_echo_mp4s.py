@@ -94,7 +94,21 @@ except Exception:
 #   /Users/oshaulz/mesonet/core/crates/mesonet-core/src/catalog/profiles.rs
 # =============================================================================
 
-_USER_AGENT = "ECHO-v537-VizMP4/1.0 (+https://github.com/oshaulz/ECHO)"
+DEFAULT_VERSION_LABEL = "v5.4.4"
+_USER_AGENT = "ECHO-v544-VizMP4/1.0 (+https://github.com/oshaulz/ECHO)"
+
+
+def _format_echo_version_label(version_label: str | None = DEFAULT_VERSION_LABEL) -> str:
+    """Format a version banner prefix like 'ECHO v5.4.4' without duplicating 'ECHO '."""
+    raw = (version_label or "").strip()
+    if not raw:
+        return f"ECHO {DEFAULT_VERSION_LABEL}"
+    if raw.upper().startswith("ECHO "):
+        rest = raw[5:].strip()
+        return f"ECHO {rest}" if rest else f"ECHO {DEFAULT_VERSION_LABEL}"
+    if raw.upper() == "ECHO":
+        return "ECHO"
+    return f"ECHO {raw}"
 _R_EARTH_ECHO = 6371229.0
 _R_EARTH_RTMA = 6371200.0
 
@@ -2641,6 +2655,7 @@ def render_comparison_frame(
     units: str = "F",
     show_diff: bool = False,
     dpi: int = 150,
+    version_label: str = DEFAULT_VERSION_LABEL,
     # Extra overlays for UH tracks
     echo_bg_dbz: np.ndarray | None = None,
     obs_bg_dbz: np.ndarray | None = None,
@@ -2685,7 +2700,8 @@ def render_comparison_frame(
         "ir13":     f"Simulated GOES Band 13 (10.3 µm Clean IR, °C) — ECHO vs {obs_source_label}",
         "ir13_sim": "Simulated GOES Band 13 (10.3 µm Clean IR, °C)",
     }
-    title_left = f"ECHO v5.3.7 · {var_titles[var_key]}"
+    ver_prefix = _format_echo_version_label(version_label)
+    title_left = f"{ver_prefix} · {var_titles[var_key]}"
     title_right = f"{vg.label}  |  {time_str}"
 
     # Compute horizontal panel bounds first so header text aligns cleanly and never collides
@@ -3058,6 +3074,7 @@ def export_echo_mp4s(
     offline: bool = False,
     step_stride: int = 1,
     save_previews: bool = True,
+    version_label: str = DEFAULT_VERSION_LABEL,
 ) -> dict[str, Any]:
     """Run full ECHO -> RTMA/MRMS/SPC comparison MP4 export pipeline."""
     out_path = Path(out_dir).resolve()
@@ -3069,9 +3086,10 @@ def export_echo_mp4s(
     req_vars = [v.strip().lower() for v in (vars_list or ["t2m", "td2m", "refl", "uh", "ir13", "ir13_sim"]) if v.strip()]
     req_zooms = [z.strip() for z in (zooms_list or ["spc", "full"]) if z.strip()]
     units = "C" if units.strip().upper().startswith("C") else "F"
+    ver_prefix = _format_echo_version_label(version_label)
 
     print("=" * 72, flush=True)
-    print("  ECHO v5.3.7 -> H.264 MP4 Comparison Exporter (RTMA + MRMS + GOES-19 + SPC)", flush=True)
+    print(f"  {ver_prefix} -> H.264 MP4 Comparison Exporter (RTMA + MRMS + GOES-19 + SPC)", flush=True)
     print("=" * 72, flush=True)
 
     with ForecastDataset(forecast_nc) as ds:
@@ -3387,6 +3405,7 @@ def export_echo_mp4s(
                             units=units,
                             show_diff=show_diff,
                             dpi=dpi,
+                            version_label=version_label,
                             echo_bg_dbz=echo_bg_dbz_v,
                             obs_bg_dbz=obs_bg_dbz_v,
                             uh_mode_label=uh_mode_lbl,
@@ -3435,7 +3454,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Export ECHO forecast comparison MP4s vs NOAA RTMA (T2m, Td2m), MRMS (Refl, Rotation Tracks) & GOES-19 (IR Band 13) + SPC.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    ap.add_argument("--forecast-nc", required=True, help="Path to ECHO forecast NetCDF (e.g. echo_v537_forecast.nc)")
+    ap.add_argument("--forecast-nc", required=True, help="Path to ECHO forecast NetCDF (e.g. echo_v544_forecast.nc)")
     ap.add_argument("--out-dir", required=True, help="Output directory for MP4s & preview PNGs")
     ap.add_argument("--cache-dir", default="./.echo_mp4_cache", help="Persistent cache dir for RTMA, MRMS, GOES-19, SPC, and map vectors")
     ap.add_argument("--init-utc", default=None, help="Forecast init UTC ISO8601 (auto-inferred from NetCDF attrs if omitted)")
@@ -3459,6 +3478,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ffmpeg", default=None, help="Explicit path to ffmpeg executable")
     ap.add_argument("--offline", action="store_true", help="Skip live network fetches (use only local cache)")
     ap.add_argument("--no-previews", action="store_true", help="Skip writing key-frame PNG previews alongside MP4s")
+    ap.add_argument(
+        "--version-label",
+        default=DEFAULT_VERSION_LABEL,
+        help="ECHO version label for CLI banner and frame headers (e.g. 'v5.4.4' or 'ECHO v5.4.4')",
+    )
     return ap
 
 
@@ -3484,6 +3508,7 @@ def main(argv: list[str] | None = None) -> int:
         offline=args.offline,
         step_stride=args.step_stride,
         save_previews=not args.no_previews,
+        version_label=args.version_label,
     )
     return 0
 

@@ -1380,7 +1380,12 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
 
     // Calibrated 5-band x 2-term correlated-k LW gas optics matching McClatchey (1972) LBLRTM/ICRCCM
     // clear-sky surface LW_down and TOA OLR within ~±0.3..3 W/m^2 across SAW, MLW, and MLS.
-    constexpr Real lw_gw[2] = {Real(0.60), Real(0.40)};
+    constexpr Real lw_gw[2]       = {Real(0.60), Real(0.40)};
+    // v5.4.4 P1-LW: Band-0 (0-540 cm^-1 rotational H2O) downward stream uses physical Elsasser
+    // diffusivity D_dn_b0 = lw_d_up (1.66, keeping lw_d_dn = 1.95 on Bands 1-4) with downward
+    // quadrature weights {0.42, 0.58} to recover ultra-dry (PWAT < 3.5 mm) clear-sky DLWRF
+    // while keeping upward weights {0.60, 0.40} (0-ULP TOA OLR parity) and exact Kirchhoff closure.
+    constexpr Real lw_gw_dn_b0[2] = {Real(0.42), Real(0.58)};
     constexpr Real lw_kh2o[5][2] = {
         {Real(0.235),  Real(6.00)},
         {Real(0.026),  Real(0.85)},
@@ -1423,6 +1428,8 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
 
         for (int g = 0; g < 2; ++g) {
             const Real wg      = lw_gw[g];
+            const Real wg_dn   = (b == 0) ? lw_gw_dn_b0[g] : wg;
+            const Real d_dn_b  = (b == 0) ? lw_d_up : lw_d_dn;
             const Real kh2o    = lw_kh2o[b][g];
             const Real kco2    = lw_kco2[b][g];
             const Real kcnt_up = lw_kcont[b];
@@ -1458,9 +1465,9 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                         }
                     }
                     Real tr_clr_up = rad_fast_exp(-Kokkos::min(Real(25.0), lw_d_up * tau_g_up));
-                    Real tr_clr_dn = rad_fast_exp(-Kokkos::min(Real(25.0), lw_d_dn * tau_g_dn));
+                    Real tr_clr_dn = rad_fast_exp(-Kokkos::min(Real(25.0), d_dn_b * tau_g_dn));
                     scr.tmp1(k) = tr_clr_up;
-                    Real b_k = wg * planck_band_emission(scr.T_col(k), b);
+                    Real b_k = wg_dn * planck_band_emission(scr.T_col(k), b);
                     f_dn = tr_clr_dn * f_dn + (Real(1.0) - tr_clr_dn) * b_k;
                     scr.f_tot_net(k) += f_dn;
                 }
@@ -1507,7 +1514,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                         }
                     }
                     Real tr_clr_up = rad_fast_exp(-Kokkos::min(Real(25.0), lw_d_up * tau_g_up));
-                    Real tr_clr_dn = rad_fast_exp(-Kokkos::min(Real(25.0), lw_d_dn * tau_g_dn));
+                    Real tr_clr_dn = rad_fast_exp(-Kokkos::min(Real(25.0), d_dn_b * tau_g_dn));
                     scr.tmp1(k) = tr_clr_up;
 
                     Real ck = scr.c_frac(k);
@@ -1522,7 +1529,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                     Real in_cld = p_cc * f_dn_cld + p_0c * f_dn_clr;
                     Real in_clr = (Real(1.0) - p_cc) * f_dn_cld + (Real(1.0) - p_0c) * f_dn_clr;
 
-                    Real b_k = wg * planck_band_emission(scr.T_col(k), b);
+                    Real b_k = wg_dn * planck_band_emission(scr.T_col(k), b);
                     f_dn_clr = tr_clr_dn * in_clr + (Real(1.0) - tr_clr_dn) * (Real(1.0) - ck) * b_k;
                     f_dn_cld = tr_cld_dn * in_cld + (Real(1.0) - tr_cld_dn) * ck * b_k;
                     scr.f_tot_net(k) += (f_dn_clr + f_dn_cld);

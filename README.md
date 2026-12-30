@@ -2,7 +2,14 @@
   <img src="assets/echo-logo.svg" alt="ECHO — Explicit Convection & Hydrodynamics Optimizer" width="480">
 </p>
 
-**ECHO v5.4.3** (*Explicit Convection & Hydrodynamics Optimizer*) is a GPU-native, convection-allowing numerical weather prediction (NWP) and hybrid ensemble-variational data assimilation (DA) system written in C++20 on [Kokkos](https://github.com/kokkos/kokkos). Every dynamical, physical, radiative, and variational/ensemble solver runs end-to-end on device with zero external physics, linear-algebra, or machine-learning library dependencies.
+**ECHO v5.4.4** (*Explicit Convection & Hydrodynamics Optimizer*) is a GPU-native, convection-allowing numerical weather prediction (NWP) and hybrid ensemble-variational data assimilation (DA) system written in C++20 on [Kokkos](https://github.com/kokkos/kokkos). Every dynamical, physical, radiative, and variational/ensemble solver runs end-to-end on device with zero external physics, linear-algebra, or machine-learning library dependencies.
+
+### Highlights in v5.4.4
+
+- **Band-0 Ultra-Dry Rotational H2O Longwave Rebalance:** Restores Band-0 downward Elsasser diffusivity (`d_dn = 1.66`) with rebalanced two-point Gaussian weights (`wg_dn = {0.42, 0.58}`) while preserving Kirchhoff surface reflection and clear-sky OLR, eliminating winter/high-elevation clear-sky downward LW cold deficits under very low precipitable water (`PW < 4 mm`).
+- **4-Layer Clapp-Hornberger Soil Drainage & Saturation-Excess Runoff:** Adds USDA-textured Cosby/Noah-MP gravitational percolation across all four soil layers paired with retention-gated (`0.82 * theta_fc`) saturation-excess runoff and exact machine water-mass conservation, clearing multi-day post-rain surface latent-heat trapping without altering drier-soil regimes.
+- **Moisture- & Daytime-Gated Morning Skin Capacitor:** Couples daytime bare-soil and herbaceous canopy skin heat capacity (`48/30 -> 18 kJ/m^2/K`) to root-zone moisture availability and daytime solar forcing, sharpening morning surface heating transitions while remaining bit-exact overnight and over arid deserts.
+- **Dynamic Cycle-Hour & Version Tooling:** Adds dynamic post-boost cycle-hour derivation (`03Z`, `06Z`, etc.) to `colab_da_report.py` and configurable `--version-label` banners across the MP4 exporter, DA dashboard, HRRR scorer, and [`scripts/echo_v544_colab.ipynb`](scripts/echo_v544_colab.ipynb).
 
 ## Architecture
 
@@ -43,7 +50,7 @@ cmake --preset cuda-lean
 cmake --build --preset cuda-lean -j
 ctest --test-dir build/cuda-lean --output-on-failure
 
-# Offline Python pipeline, DA & verification tests (114 tests)
+# Offline Python pipeline, DA & verification tests (120 tests)
 python3 -m pytest
 ```
 
@@ -60,7 +67,7 @@ python3 prep/echo_prep.py --domain hrrr_hrdps_mini --synthetic --hours 6 --out-d
   --spec-nudge-tau 10800 --out-profile core
 ```
 
-To reproduce the end-to-end Continental North America `2 km` GDPS + `3 h` FGAT Boost forecast, blind HRRR/MRMS scoring, and diagnostic MP4/GRIB2 export on a single 80–96 GB CUDA GPU (or auto-scaled `great_lakes_2km` / `southern_plains_2km` on smaller GPUs), see [`scripts/echo_v543_colab.ipynb`](scripts/echo_v543_colab.ipynb).
+To reproduce the end-to-end Continental North America `2 km` GDPS + `3 h` FGAT Boost forecast, blind HRRR/MRMS scoring, and diagnostic MP4/GRIB2 export on a single 80–96 GB CUDA GPU (or auto-scaled `great_lakes_2km` / `southern_plains_2km` on smaller GPUs), see [`scripts/echo_v544_colab.ipynb`](scripts/echo_v544_colab.ipynb).
 
 ## Repository Layout
 
@@ -71,8 +78,8 @@ To reproduce the end-to-end Continental North America `2 km` GDPS + `3 h` FGAT B
 | `src/io/`, `src/ensemble/` | GPU RPCG 3D-Var, Dual-Res Hybrid 3D/4D-EnVar, all-sky GOES ABI/MW/GPS-RO operators + Online VarBC, CaLDAS, GSD Cloud Analysis, Morphing LETKF, stochastic physics, CF-1.10 NetCDF-4 |
 | `configs/` | Domain `.toml` presets (`2 km` continental & regional, `1 km` cloud-resolving, `6 km` synoptic) |
 | `prep/` | Real-data ingestion (ECCC GDPS/GEPS, NOAA HRRR/MRMS, MADIS/SWOB-ML, GOES ABI, COSMIC-2, IMS/SNODAS/GLSEA), static geography, GRIB2 export, and verification |
-| `scripts/` | CUDA build/benchmark helpers, MP4/diagnostic exporters, and [`echo_v543_colab.ipynb`](scripts/echo_v543_colab.ipynb) |
-| `tests/` | 26 C++ CTest targets (physics invariants, TLM/adjoint checks, dynamical & DA integration) and 114 offline `pytest` unit tests |
+| `scripts/` | CUDA build/benchmark helpers, MP4/diagnostic exporters, and [`echo_v544_colab.ipynb`](scripts/echo_v544_colab.ipynb) |
+| `tests/` | 26 C++ CTest targets (physics invariants, TLM/adjoint checks, dynamical & DA integration) and 120 offline `pytest` unit tests |
 
 ## Citation & License
 
@@ -82,7 +89,7 @@ If you use ECHO in research, please cite the software via [`CITATION.cff`](CITAT
 @software{shaule2026echo,
   author  = {Shaule, Owen},
   title   = {{ECHO: Explicit Convection \& Hydrodynamics Optimizer}},
-  version = {5.4.3},
+  version = {5.4.4},
   year    = {2026},
   url     = {https://github.com/oshaulz/ECHO},
   license = {MIT}

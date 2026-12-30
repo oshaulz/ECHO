@@ -592,7 +592,7 @@ def compute_common_snowfree_mask(
     return nosnow_common, round(f_snow_e, 2), (round(f_snow_h, 2) if f_snow_h is not None else None), round(f_ns_common, 2)
 
 
-def plot_dashboard(scorecard: dict, out_png: Path, *, version_label: str = "v5.3.7") -> None:
+def plot_dashboard(scorecard: dict, out_png: Path, *, version_label: str = "v5.4.4") -> None:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -708,14 +708,14 @@ def plot_dashboard(scorecard: dict, out_png: Path, *, version_label: str = "v5.3
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Score ECHO v5.3.7 forecast head-to-head vs Operational NOAA HRRR + extended blind MADIS/MRMS")
+    ap = argparse.ArgumentParser(description="Score ECHO v5.4.4 forecast head-to-head vs Operational NOAA HRRR + extended blind MADIS/MRMS")
     ap.add_argument("--repo-root", default=".")
     ap.add_argument("--forecast-nc", required=True)
     ap.add_argument("--init-utc", required=True, help="Free forecast start UTC (e.g. 2026-12-05T03:00:00Z)")
     ap.add_argument("--domain", default="hrrr_hrdps_2km")
     ap.add_argument("--leads", default="3,6,9,12,15,18", help="Comma-separated forecast leads in hours (supports >18h extended leads too)")
     ap.add_argument("--extended-leads", default="", help="Optional extra extended leads beyond HRRR 18h limit (e.g. 21,24,27,30,32)")
-    ap.add_argument("--version-label", default="v5.3.7", help="ECHO version label for console & dashboard headers (default: v5.3.7)")
+    ap.add_argument("--version-label", default="v5.4.4", help="ECHO version label for console & dashboard headers (default: v5.4.4)")
     ap.add_argument("--cache-dir", required=True)
     ap.add_argument("--out-json", required=True)
     ap.add_argument("--out-png", required=True)

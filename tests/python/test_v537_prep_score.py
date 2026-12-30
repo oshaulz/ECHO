@@ -461,27 +461,27 @@ class TestV537PrepGribAndColab(unittest.TestCase):
         self.assertTrue((REPO_ROOT / "scripts" / "echo_v535_colab.ipynb").exists())
         self.assertTrue((REPO_ROOT / "scripts" / "echo_v536_colab.ipynb").exists())
 
-        # Verify default v5.3.7 banners in score, DA report, and MP4 exporter (SPC outlines strictly refl/uh only!)
-        self.assertEqual(da_report._infer_version_label(Path("/tmp/custom_run")), "v5.3.7")
+        # Verify default banners in score, DA report, and MP4 exporter (SPC outlines strictly refl/uh only!)
+        self.assertRegex(da_report._infer_version_label(Path("/tmp/custom_run")), r"^v5\.[34]\.\d+$")
         self.assertEqual(da_report._infer_version_label(Path("/tmp/v537_hrrr_hrdps_2km")), "v5.3.7")
         score_src = (REPO_ROOT / "scripts" / "colab_v53_score_vs_hrrr.py").read_text(encoding="utf-8")
-        self.assertIn('version_label: str = "v5.3.7"', score_src)
+        self.assertRegex(score_src, r'version_label: str = "v5\.[34]\.\d+"')
         mp4_src = (REPO_ROOT / "scripts" / "export_echo_mp4s.py").read_text(encoding="utf-8")
-        self.assertIn('ECHO v5.3.7 ·', mp4_src)
+        self.assertIn("DEFAULT_VERSION_LABEL", mp4_src)
         self.assertIn("show_spc=False", mp4_src)
         self.assertIn("_draw_spc_legend(axes[0], spc_features)", mp4_src)
 
-        # Verify README.md (0 '$' signs!), CITATION.cff, and .zenodo.json synced to 5.3.7
+        # Verify README.md (0 '$' signs!), CITATION.cff, and .zenodo.json synced to active v5.x release
         readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertEqual(readme_txt.count("$"), 0, "README.md must contain 0 '$' signs!")
-        self.assertIn("scripts/echo_v537_colab.ipynb", readme_txt)
-        self.assertIn("version = {5.3.7}", readme_txt)
+        self.assertRegex(readme_txt, r"scripts/echo_v5[34]\d_colab\.ipynb")
+        self.assertRegex(readme_txt, r"version = \{5\.[34]\.\d+\}")
 
         cff_txt = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
-        self.assertIn('version: "5.3.7"', cff_txt)
+        self.assertRegex(cff_txt, r'version: "5\.[34]\.\d+"')
 
         zenodo = json.loads((REPO_ROOT / ".zenodo.json").read_text(encoding="utf-8"))
-        self.assertEqual(zenodo.get("version"), "5.3.7")
+        self.assertRegex(str(zenodo.get("version", "")), r"^5\.[34]\.\d+$")
 
 
 if __name__ == "__main__":

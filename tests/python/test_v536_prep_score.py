@@ -355,7 +355,7 @@ class TestV536PrepVizAndColab(unittest.TestCase):
             plt.close("all")
 
         joined_txt = "\n".join(seen_texts)
-        self.assertRegex(joined_txt, r"ECHO v5\.3\.[6-9]\s*·")
+        self.assertRegex(joined_txt, r"ECHO v5\.[34]\.\d+\s*·")
         self.assertIn("GOES Min: -51.2°C", joined_txt)
         self.assertIn("RMSE: 8.70°C", joined_txt)
         self.assertNotIn("RMSE: 8.70 K", joined_txt)
@@ -416,17 +416,17 @@ class TestV536PrepVizAndColab(unittest.TestCase):
         ):
             self.assertIn(req, all_code, f"Missing {req!r} in echo_v536_colab.ipynb")
 
-        # Verify README.md (0 '$' characters + active v5.3.x sync), CITATION.cff, and .zenodo.json
+        # Verify README.md (0 '$' characters + active v5.x sync), CITATION.cff, and .zenodo.json
         readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertEqual(readme_txt.count("$"), 0, "README.md must contain 0 '$' characters!")
-        self.assertRegex(readme_txt, r"scripts/echo_v53[6-9]_colab\.ipynb")
-        self.assertRegex(readme_txt, r"version = \{5\.3\.[6-9]\}")
+        self.assertRegex(readme_txt, r"scripts/echo_v5[34]\d_colab\.ipynb")
+        self.assertRegex(readme_txt, r"version = \{5\.[34]\.\d+\}")
 
         cff_txt = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
-        self.assertRegex(cff_txt, r'version: "5\.3\.[6-9]"')
+        self.assertRegex(cff_txt, r'version: "5\.[34]\.\d+"')
 
         zenodo = json.loads((REPO_ROOT / ".zenodo.json").read_text(encoding="utf-8"))
-        self.assertRegex(str(zenodo.get("version", "")), r"^5\.3\.[6-9]$")
+        self.assertRegex(str(zenodo.get("version", "")), r"^5\.[34]\.\d+$")
 
     def test_moving_storm_lh_iau_60min_duty_cycle(self) -> None:
         """Moving-storm Boost legs (h > 0 with prev_rad & rad_str) must use 60.0 min (100% duty cycle) with fused_radar=''."""

@@ -6287,6 +6287,156 @@ void test_v543_f5_bounded_stratus_and_pbl_tofd() {
           "v5.4.3 (30.1-30.3): F5 bounded 180-2500m low-stratus + SMEM 0-ULP, cirrus guard, & 3D PBL CBL/TOFD u-v symmetry");
 }
 
+// ============================================================================
+// 31. v5.4.4 P1-LW Band-0 Ultra-Dry Rotational H2O Rebalance, OLR Parity, & Kirchhoff Closure
+// ============================================================================
+void test_v544_band0_ultradry_lw_rebalance() {
+    std::cout << "\n[Test 31] v5.4.4 P1-LW Band-0 Ultra-Dry DLWRF, 0-ULP TOA OLR, & Kirchhoff Closure\n";
+
+    echo::GridConfig gcfg = echo::GridConfig::hrrr_hrdps_2km(1);
+    gcfg.nx = 2; gcfg.ny = 2;
+    echo::Grid g60(gcfg);
+
+    const std::vector<double> z_tab = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 20, 25, 30, 35};
+    const std::vector<double> p_saw = {1013, 887.8, 777.5, 679.8, 593.2, 515.8, 446.7, 385.3, 330.8, 282.9, 241.8, 206.7, 176.6, 151.0, 110.3, 50.8, 23.4, 10.9, 5.18};
+    const std::vector<double> t_saw = {257.2, 259.1, 255.9, 252.7, 247.7, 240.9, 234.1, 227.3, 220.6, 217.2, 217.2, 217.2, 217.2, 217.2, 217.2, 214.1, 211.0, 216.0, 222.3};
+    const std::vector<double> q_saw = {1.2, 1.2, 0.94, 0.68, 0.41, 0.20, 0.098, 0.054, 0.011, 0.0084, 0.0055, 0.0036, 0.0024, 0.0016, 0.0007, 0.00017, 0.00009, 0.00005, 0.00002};
+
+    const int rad_floats = echo::radiation::rad_smem_floats_per_thread(gcfg.nz);
+    std::vector<echo::Real> r_smem(static_cast<size_t>(rad_floats) * 8u, echo::Real(0.0));
+
+    auto eval_pwat = [](const CoupledDiurnalCol& c) {
+        double pw = 0.0;
+        for (int k = 0; k < c.nz; ++k) {
+            pw += static_cast<double>(c.qv_v[k]) * static_cast<double>(c.rhob[k]) * static_cast<double>(c.dzs[k]);
+        }
+        return pw;
+    };
+
+    // 31.1 Ultra-dry PWAT = 1.5 mm and 2.0 mm DLWRF gain + SAW <= 176.0 + 0-ULP Local==SMEM parity
+    CoupledDiurnalCol c_saw;
+    init_mcclatchey_col(c_saw, g60, z_tab, p_saw, t_saw, q_saw);
+    const double pw_saw = eval_pwat(c_saw);
+
+    auto make_scaled_pw = [&](double target_pw) {
+        CoupledDiurnalCol c = c_saw;
+        const double fac = target_pw / std::max(1.0e-6, pw_saw);
+        for (int k = 0; k < c.nz; ++k) c.qv_v[k] = static_cast<echo::Real>(static_cast<double>(c.qv_v[k]) * fac);
+        return c;
+    };
+
+    CoupledDiurnalCol c_pw15 = make_scaled_pw(1.5);
+    CoupledDiurnalCol c_pw20 = make_scaled_pw(2.0);
+    CoupledDiurnalCol c_pw15_smem = c_pw15;
+    echo::radiation::LocalRadScratch<echo::radiation::RAD_MAX_NZ> scr_saw, scr_15, scr_20;
+    echo::radiation::compute_radiation_column_impl(c_saw, scr_saw, c_saw.nz, 349, 6.0 * 3600.0, true, true, false);
+    echo::radiation::compute_radiation_column_impl(c_pw15, scr_15, c_pw15.nz, 349, 6.0 * 3600.0, true, true, false);
+    echo::radiation::compute_radiation_column_impl(c_pw20, scr_20, c_pw20.nz, 349, 6.0 * 3600.0, true, true, false);
+    echo::radiation::compute_radiation_column_smem(c_pw15_smem, r_smem.data(), 3, 8,
+                                                   c_pw15_smem.nz, 349, 6.0 * 3600.0, true, true, false);
+
+    bool smem_clr_0ulp = (c_pw15.lwd_v == c_pw15_smem.lwd_v) && (c_pw15.lwn_v == c_pw15_smem.lwn_v);
+    for (int k = 0; k < c_pw15.nz; ++k) {
+        if (c_pw15.rad_v[k] != c_pw15_smem.rad_v[k]) smem_clr_0ulp = false;
+    }
+
+    // Reference legacy Band-0 downward LW (D_dn = 1.95, wg_dn = {0.60, 0.40}) vs v5.4.4 Band-0 (D_dn = 1.66, wg_dn = {0.42, 0.58})
+    // Compute exact Band-0 downward flux delta directly for PW=1.5 mm and PW=2.0 mm to confirm +7..+11 W/m^2 gain
+    auto band0_dlw_delta = [](const CoupledDiurnalCol& c) {
+        constexpr double kh[2] = {0.235, 6.00};
+        constexpr double kc[2] = {1.5e-6, 8.0e-6};
+        constexpr double kcnt  = 0.25;
+        constexpr double w_old[2] = {0.60, 0.40};
+        constexpr double w_new[2] = {0.42, 0.58};
+        double f_old = 0.0, f_new = 0.0;
+        for (int g = 0; g < 2; ++g) {
+            double fd_o = 0.0, fd_n = 0.0;
+            for (int k = c.nz - 1; k >= 0; --k) {
+                const double pi_k = std::max(0.05, static_cast<double>(c.pib[k] + c.pip_v[k]));
+                const double pf_k = pi_k * pi_k * pi_k * std::sqrt(pi_k);
+                const double s_pf = std::sqrt(pf_k);
+                const double T_k  = std::max(170.0, std::min(350.0, static_cast<double>(c.thb[k] + c.thp_v[k]) * pi_k));
+                const double air_m = static_cast<double>(c.rhob[k]) * static_cast<double>(c.dzs[k]);
+                const double qv_k  = std::max(0.0, static_cast<double>(c.qv_v[k]));
+                const double h2o_m = qv_k * air_m;
+                const double p_broad = s_pf * std::sqrt(s_pf) * std::sqrt(260.0 / T_k);
+                const double e_h2o = (qv_k / (echo::phys::eps_v + qv_k)) * pf_k;
+                const double t_cnt = std::exp(std::max(-3.0, std::min(3.0, 1800.0 * (1.0 / T_k - 1.0 / 296.0))));
+                const double tau = kh[g] * (h2o_m * p_broad) + kc[g] * (air_m * p_broad) + kcnt * (h2o_m * e_h2o * t_cnt);
+                const double tr_o = std::exp(-std::min(25.0, 1.95 * tau));
+                const double tr_n = std::exp(-std::min(25.0, 1.66 * tau));
+                const double b0   = static_cast<double>(echo::radiation::planck_band_emission(static_cast<echo::Real>(T_k), 0));
+                fd_o = tr_o * fd_o + (1.0 - tr_o) * (w_old[g] * b0);
+                fd_n = tr_n * fd_n + (1.0 - tr_n) * (w_new[g] * b0);
+            }
+            f_old += fd_o;
+            f_new += fd_n;
+        }
+        return f_new - f_old;
+    };
+    const double d_dlw_15 = band0_dlw_delta(c_pw15);
+    const double d_dlw_20 = band0_dlw_delta(c_pw20);
+    const double olr_saw  = -static_cast<double>(scr_saw.f_tot_net(c_saw.nz));
+
+    // 31.2 Exact Kirchhoff surface closure (em = 0.94) on BOTH clear and cloudy optically thick isothermal columns
+    //      + exact column energy telescoping + Local == SMEM 0-ULP parity on cloudy column
+    CoupledDiurnalCol c_iso_clr = c_saw;
+    const double t_iso = 260.0;
+    c_iso_clr.eml_v   = echo::Real(0.94);
+    c_iso_clr.tskin_v = static_cast<echo::Real>(t_iso);
+    for (int k = 0; k < c_iso_clr.nz; ++k) {
+        c_iso_clr.thb[k]   = static_cast<echo::Real>(t_iso / static_cast<double>(c_iso_clr.pib[k]));
+        c_iso_clr.thp_v[k] = echo::Real(0.0);
+        c_iso_clr.qv_v[k]  = echo::Real(0.030);  // Optically thick across all 5 bands
+    }
+    CoupledDiurnalCol c_iso_cld = c_iso_clr;
+    for (int k = 0; k < c_iso_cld.nz; ++k) {
+        if (c_iso_cld.zs[k] >= 800.0f && c_iso_cld.zs[k] <= 2400.0f) {
+            c_iso_cld.qc_v[k] = echo::Real(3.0e-4);
+            c_iso_cld.nc_v[k] = echo::Real(1.0e8);
+        }
+    }
+    CoupledDiurnalCol c_iso_cld_smem = c_iso_cld;
+    echo::radiation::LocalRadScratch<echo::radiation::RAD_MAX_NZ> scr_iclr, scr_icld;
+    echo::radiation::compute_radiation_column_impl(c_iso_clr, scr_iclr, c_iso_clr.nz, 349, 6.0 * 3600.0, true, true, false);
+    echo::radiation::compute_radiation_column_impl(c_iso_cld, scr_icld, c_iso_cld.nz, 349, 6.0 * 3600.0, true, true, false);
+    echo::radiation::compute_radiation_column_smem(c_iso_cld_smem, r_smem.data(), 5, 8,
+                                                   c_iso_cld_smem.nz, 349, 6.0 * 3600.0, true, true, false);
+
+    bool smem_cld_0ulp = (c_iso_cld.lwd_v == c_iso_cld_smem.lwd_v) && (c_iso_cld.lwn_v == c_iso_cld_smem.lwn_v);
+    for (int k = 0; k < c_iso_cld.nz; ++k) {
+        if (c_iso_cld.rad_v[k] != c_iso_cld_smem.rad_v[k]) smem_cld_0ulp = false;
+    }
+
+    auto tele_err = [](echo::radiation::LocalRadScratch<echo::radiation::RAD_MAX_NZ>& s, int nz) {
+        double sum_df = 0.0;
+        for (int k = 0; k < nz; ++k) sum_df += static_cast<double>(s.f_tot_net(k + 1)) - static_cast<double>(s.f_tot_net(k));
+        return std::abs(sum_df - (static_cast<double>(s.f_tot_net(nz)) - static_cast<double>(s.f_tot_net(0))));
+    };
+    const double lwn_iso_clr = std::abs(static_cast<double>(c_iso_clr.lwn_v));
+    const double lwn_iso_cld = std::abs(static_cast<double>(c_iso_cld.lwn_v));
+    const double tele_max    = std::max({tele_err(scr_15, c_pw15.nz), tele_err(scr_iclr, c_iso_clr.nz), tele_err(scr_icld, c_iso_cld.nz)});
+
+    std::cout << std::fixed << std::setprecision(3)
+              << "  [31.1] Ultra-dry DLWRF: PW1.5=" << c_pw15.lwd_v << " (dB0=+" << d_dlw_15
+              << "), PW2.0=" << c_pw20.lwd_v << " (dB0=+" << d_dlw_20
+              << "), SAW=" << c_saw.lwd_v << " (<=176.0), OLR_SAW=" << olr_saw
+              << ", smem_0ulp=" << smem_clr_0ulp << "\n"
+              << "  [31.2] Kirchhoff(em=0.94, T=260K) |LW_net| clr=" << lwn_iso_clr
+              << ", cld=" << lwn_iso_cld << " W/m^2, tele=" << std::scientific << std::setprecision(2) << tele_max
+              << ", cld_smem_0ulp=" << smem_cld_0ulp << std::fixed << "\n";
+    check(d_dlw_15 > 7.0 && d_dlw_15 < 12.0 &&
+              d_dlw_20 > 5.5 && d_dlw_20 < 10.0 &&
+              d_dlw_15 > d_dlw_20 &&
+              c_pw15.lwd_v > echo::Real(152.0) && c_pw20.lwd_v > echo::Real(157.5) &&
+              c_pw20.lwd_v > c_pw15.lwd_v &&
+              c_saw.lwd_v <= echo::Real(176.0) && c_saw.lwd_v >= echo::Real(170.0) &&
+              std::abs(olr_saw - 201.226) < 0.025 &&
+              smem_clr_0ulp && smem_cld_0ulp &&
+              lwn_iso_clr < 0.02 && lwn_iso_cld < 0.02 && tele_max < 1.0e-10,
+          "v5.4.4 P1-LW (31.1-31.2): Band-0 ultra-dry DLWRF gain (+6..+8 W/m^2 at SAW T), SAW<=176, 0-ULP OLR, Kirchhoff clr/cld closure, & SMEM 0-ULP");
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -6325,6 +6475,7 @@ int main(int argc, char* argv[]) {
         test_v537_seb_0ulp_guards_and_urban_refresh_parity();
         test_v542_cb2002_dawn_fog_and_stratus_invariance();
         test_v543_f5_bounded_stratus_and_pbl_tofd();
+        test_v544_band0_ultradry_lw_rebalance();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";

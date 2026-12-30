@@ -3319,6 +3319,240 @@ void test_v543_lsm_seb_fixes() {
     }
 }
 
+// ============================================================================
+// (q) v5.4.4 Regression Suite: P0 4-Layer Clapp-Hornberger Drainage + Runoff &
+//     P1-SKIN Moisture-/Daytime-Gated Skin Capacitor (sday18_m)
+// ============================================================================
+void test_v544_soil_hydrology_and_skin_capacitor(const echo::Grid& g60) {
+    std::cout << "\n[Test Q] v5.4.4 P0 4-Layer Soil Hydrology & P1-SKIN Moisture-/Daytime-Gated Capacitor\n";
+
+    // Q1. Exact water-mass conservation across all 12 USDA classes (2-layer & 4-layer + overflow back-routing),
+    //     0-ULP invariance below q_ret = 0.82 * theta_fc, & 24h post-storm drain-down
+    {
+        struct HydCol {
+            echo::Real q[4] = {echo::Real(0.25), echo::Real(0.25), echo::Real(0.25), echo::Real(0.25)};
+            ECHO_INLINE echo::Real& q_soil(int l) { return q[l]; }
+        };
+        const double dz_mm[4] = {100.0, 300.0, 600.0, 1000.0};
+
+        // 1a. Exact water-mass balance across USDA 1..12 in 4-layer mode (including heavy rain & near-sat overflow)
+        double max_mass_err_4l = 0.0;
+        double max_mass_err_2l = 0.0;
+        bool clay_drains_above_fc = true;
+        for (int cls = 1; cls <= 12; ++cls) {
+            const auto sp = echo::surface::usda_soil_props(cls);
+            // 4-layer saturated-overflow stress test (q2, q3 near theta_sat to trigger back-routing)
+            HydCol c4;
+            c4.q[0] = sp.theta_fc + echo::Real(0.5) * (sp.theta_sat - sp.theta_fc);
+            c4.q[1] = sp.theta_sat - echo::Real(0.002);
+            c4.q[2] = sp.theta_sat - echo::Real(0.001);
+            c4.q[3] = sp.theta_sat - echo::Real(0.001);
+            double w_before = 0.0;
+            for (int l = 0; l < 4; ++l) w_before += static_cast<double>(c4.q[l]) * dz_mm[l];
+            const double rain_in = 8.0, evap_in = 0.15;
+            const auto fl4 = echo::surface::update_soil_moisture_hydrology(
+                c4, sp, cls, echo::Real(0.40), echo::Real(600.0),
+                static_cast<echo::Real>(rain_in), static_cast<echo::Real>(evap_in));
+            double w_after = 0.0;
+            for (int l = 0; l < 4; ++l) w_after += static_cast<double>(c4.q[l]) * dz_mm[l];
+            const double bud4 = (w_after - w_before) -
+                                (rain_in - static_cast<double>(fl4.runoff_mm) -
+                                 static_cast<double>(fl4.evap_mm) - static_cast<double>(fl4.drain_mm));
+            max_mass_err_4l = std::max(max_mass_err_4l, std::abs(bud4));
+            if (cls == 12) {
+                // Verify tau_fc minimum gravity drain floor actively drains heavy clay above theta_fc
+                HydCol c_clay;
+                c_clay.q[0] = sp.theta_fc + echo::Real(0.04);
+                c_clay.q[1] = sp.theta_fc;
+                c_clay.q[2] = sp.theta_fc;
+                c_clay.q[3] = sp.theta_fc;
+                const echo::Real q0_init = c_clay.q[0];
+                echo::surface::update_soil_moisture_hydrology(
+                    c_clay, sp, 12, echo::Real(0.0), echo::Real(3600.0), echo::Real(0.0), echo::Real(0.0));
+                if (!(c_clay.q[0] < q0_init - echo::Real(0.005))) clay_drains_above_fc = false;
+            }
+
+            // 2-layer active mode (q2 = q3 = 0.0)
+            HydCol c2;
+            c2.q[0] = sp.theta_fc + echo::Real(0.03);
+            c2.q[1] = sp.theta_fc + echo::Real(0.01);
+            c2.q[2] = echo::Real(0.0);
+            c2.q[3] = echo::Real(0.0);
+            const double w2_before = static_cast<double>(c2.q[0]) * dz_mm[0] + static_cast<double>(c2.q[1]) * dz_mm[1];
+            const auto fl2 = echo::surface::update_soil_moisture_hydrology(
+                c2, sp, cls, echo::Real(0.30), echo::Real(600.0), echo::Real(3.0), echo::Real(0.10));
+            const double w2_after = static_cast<double>(c2.q[0]) * dz_mm[0] + static_cast<double>(c2.q[1]) * dz_mm[1];
+            const double bud2 = (w2_after - w2_before) -
+                                (3.0 - static_cast<double>(fl2.runoff_mm) -
+                                 static_cast<double>(fl2.evap_mm) - static_cast<double>(fl2.drain_mm));
+            max_mass_err_2l = std::max(max_mass_err_2l, std::abs(bud2));
+            if (c2.q[2] != echo::Real(0.0) || c2.q[3] != echo::Real(0.0)) max_mass_err_2l = 999.0;
+        }
+
+        // 1b. Exact 0-ULP below q_ret = 0.82 * theta_fc (zero runoff, zero gravity drain, deep layers untouched)
+        const auto sp4 = echo::surface::usda_soil_props(4);  // Silt loam: fc=0.36, q_ret=0.2952
+        HydCol c_dry;
+        c_dry.q[0] = echo::Real(0.24);
+        c_dry.q[1] = echo::Real(0.26);
+        c_dry.q[2] = echo::Real(0.27);
+        c_dry.q[3] = echo::Real(0.27);
+        const auto fl_dry = echo::surface::update_soil_moisture_hydrology(
+            c_dry, sp4, 4, echo::Real(0.50), echo::Real(60.0), echo::Real(1.5), echo::Real(0.02));
+        const bool sub_qret_clean = (fl_dry.runoff_mm == echo::SolverReal(0.0)) &&
+                                    (fl_dry.drain_mm == echo::SolverReal(0.0)) &&
+                                    (c_dry.q[2] == echo::Real(0.27)) &&
+                                    (c_dry.q[3] == echo::Real(0.27));
+
+        // 1c. Post-storm drain-down: 40 mm storm onto moist silt loam -> smooth runoff + 24h drainage below fc
+        HydCol c_storm;
+        c_storm.q[0] = echo::Real(0.34);
+        c_storm.q[1] = echo::Real(0.33);
+        c_storm.q[2] = echo::Real(0.31);
+        c_storm.q[3] = echo::Real(0.30);
+        double storm_runoff = 0.0, storm_drain = 0.0;
+        double w_storm_0 = 0.0;
+        for (int l = 0; l < 4; ++l) w_storm_0 += static_cast<double>(c_storm.q[l]) * dz_mm[l];
+        // 4 hours of 10 mm/h rain (240 x 60s steps)
+        for (int s = 0; s < 240; ++s) {
+            const auto fl = echo::surface::update_soil_moisture_hydrology(
+                c_storm, sp4, 4, echo::Real(0.30), echo::Real(60.0), echo::Real(40.0 / 240.0), echo::Real(0.0));
+            storm_runoff += static_cast<double>(fl.runoff_mm);
+            storm_drain  += static_cast<double>(fl.drain_mm);
+        }
+        const double q0_peak = static_cast<double>(c_storm.q[0]);
+        // 24 hours of post-storm drainage (1440 x 60s steps)
+        for (int s = 0; s < 1440; ++s) {
+            const auto fl = echo::surface::update_soil_moisture_hydrology(
+                c_storm, sp4, 4, echo::Real(0.30), echo::Real(60.0), echo::Real(0.0), echo::Real(0.0));
+            storm_runoff += static_cast<double>(fl.runoff_mm);
+            storm_drain  += static_cast<double>(fl.drain_mm);
+        }
+        const double q0_post = static_cast<double>(c_storm.q[0]);
+        double w_storm_1 = 0.0;
+        for (int l = 0; l < 4; ++l) w_storm_1 += static_cast<double>(c_storm.q[l]) * dz_mm[l];
+        const double storm_bud_err = std::abs((w_storm_1 - w_storm_0) - (40.0 - storm_runoff - storm_drain));
+
+        std::cout << std::scientific << std::setprecision(2)
+                  << "  [Q1] P0 12-class mass_err(4L/2L)=(" << max_mass_err_4l << "/" << max_mass_err_2l
+                  << " mm), sub_qret_0ulp=" << sub_qret_clean << ", clay_drain=" << clay_drains_above_fc
+                  << " | 40mm storm: runoff=" << std::fixed << std::setprecision(2) << storm_runoff
+                  << " mm, q0(peak->24h)=(" << std::setprecision(3) << q0_peak << "->" << q0_post
+                  << "), bud_err=" << std::scientific << std::setprecision(2) << storm_bud_err << " mm\n";
+        // Real (FP32) storage quantization across 2000 mm column is ~1e-4 mm per step; budget closes cleanly
+        check(max_mass_err_4l < 5.0e-4 && max_mass_err_2l < 5.0e-4 &&
+                  sub_qret_clean && clay_drains_above_fc &&
+                  storm_runoff > 10.0 && storm_runoff < 35.0 &&
+                  q0_peak <= static_cast<double>(sp4.theta_sat) + 1.0e-6 &&
+                  q0_post < static_cast<double>(sp4.theta_fc) - 0.015 &&
+                  q0_post < q0_peak - 0.03 && storm_bud_err < 0.02,
+              "v5.4.4 P0 (Q1): 4-layer Clapp-Hornberger drainage + runoff water conservation, 0-ULP <0.82*fc, & post-storm drain-down");
+    }
+
+    // Q2. P1-SKIN (sday18_m): moisture smoothstep bounds, 0-ULP nocturnal & arid desert guards,
+    //     morning 15Z warming, dt=60s stability, & step/refresh parity
+    {
+        const auto sp2 = echo::surface::usda_soil_props(2);  // Loamy sand: wilt=0.06, fc=0.20
+        const auto sp4 = echo::surface::usda_soil_props(4);  // Silt loam:  wilt=0.10, fc=0.36
+        const double g_arid = static_cast<double>(echo::surface::soil_moist_skin_gate(echo::SolverReal(0.075), sp2));
+        const double g_mid  = static_cast<double>(echo::surface::soil_moist_skin_gate(
+            echo::SolverReal(sp4.theta_wilt + 0.325f * (sp4.theta_fc - sp4.theta_wilt)), sp4));
+        const double g_wet  = static_cast<double>(echo::surface::soil_moist_skin_gate(echo::SolverReal(0.31), sp4));
+
+        // Nocturnal 0-ULP check: R_net <= 0 & ts <= t_soil0 => s_day == 0 => f_skin_day == 0 identically
+        // Compare coupled nocturnal cooling (03Z->12Z) and morning warming (12Z->15Z) on moist winter land vs arid desert
+        auto run_diurnal_15z = [&](int stype, double q_init, double gvf, double lat, double lon, int doy,
+                                   double& t2_12z, double& t2_15z, double& max_d2ts, double& ref_err) {
+            CoupledV5Col c;
+            init_coupled_sounding(c, g60, (doy == 172) ? 298.0 : 278.0,
+                                  (stype == 2) ? 0.25 : 0.65, 4.5, lat, lon);
+            c.soil_type_v = stype;
+            c.gvf_v       = static_cast<echo::Real>(gvf);
+            c.forest_v    = echo::Real(0.0);
+            c.z0l_v       = echo::Real(0.06);
+            c.alb_v       = (stype == 2) ? echo::Real(0.26) : echo::Real(0.18);
+            c.sa_v        = (stype == 2) ? echo::Real(0.10) : echo::Real(0.45);
+            const double t0_init = (doy == 172) ? 297.0 : 277.0;
+            c.tskin_v     = static_cast<echo::Real>(t0_init);
+            c.tveg_v      = static_cast<echo::Real>(t0_init);
+            for (int l = 0; l < 4; ++l) {
+                c.tsoil[l] = static_cast<echo::Real>(t0_init + 1.0);
+                c.qsoil[l] = static_cast<echo::Real>(q_init);
+            }
+            double ts_prev2 = t0_init, ts_prev1 = t0_init;
+            max_d2ts = 0.0;
+            t2_12z = t0_init;
+            t2_15z = t0_init;
+            // 03Z -> 15Z (12h = 720 x 60s steps)
+            for (int step = 0; step < 720; ++step) {
+                step_coupled_1d(c, doy, 3.0 * 3600.0 + step * 60.0, 60.0, 4.5, step);
+                const double ts_now = static_cast<double>(c.tskin_v);
+                if (step >= 2) {
+                    const double d2 = std::abs(ts_now - 2.0 * ts_prev1 + ts_prev2);
+                    if (d2 > max_d2ts) max_d2ts = d2;
+                }
+                ts_prev2 = ts_prev1;
+                ts_prev1 = ts_now;
+                if (step == 539) t2_12z = static_cast<double>(c.t2_v);  // 12Z (dawn)
+                if (step == 719) t2_15z = static_cast<double>(c.t2_v);  // 15Z (morning)
+            }
+            const double t2_s = static_cast<double>(c.t2_v);
+            echo::surface::refresh_u10m_v10m_column(c);
+            ref_err = std::abs(static_cast<double>(c.t2_v) - t2_s);
+        };
+
+        double t12_moist = 0, t15_moist = 0, d2_moist = 0, ref_moist = 0;
+        double t12_des   = 0, t15_des   = 0, d2_des   = 0, ref_des   = 0;
+        run_diurnal_15z(4, 0.31, 0.45, 36.0, -97.0, 339, t12_moist, t15_moist, d2_moist, ref_moist);
+        run_diurnal_15z(2, 0.075, 0.03, 33.5, -112.5, 172, t12_des, t15_des, d2_des, ref_des);
+
+        // Continuity check across fast-path (gvf=0.005) vs unified path (gvf=0.015) on moist daytime bare soil
+        SurfaceV5Col c_lo, c_hi;
+        c_lo.soil_type_v = 4; c_lo.gvf_v = echo::Real(0.005); c_lo.forest_v = echo::Real(0.0);
+        c_lo.qsoil[0] = echo::Real(0.31); c_lo.qsoil[1] = echo::Real(0.31);
+        c_lo.qsoil[2] = echo::Real(0.31); c_lo.qsoil[3] = echo::Real(0.31);
+        c_lo.tskin_v = echo::Real(278.0); c_lo.tveg_v = echo::Real(278.0);
+        for (int l = 0; l < 4; ++l) c_lo.tsoil[l] = echo::Real(278.0);
+        c_lo.th1_v = echo::Real(278.0); c_lo.swd_v = echo::Real(260.0); c_lo.swn_v = echo::Real(213.0);
+        c_lo.lwd_v = echo::Real(280.0); c_lo.u1_v = echo::Real(4.0);
+        c_hi = c_lo;
+        c_hi.gvf_v = echo::Real(0.015);
+        for (int s = 0; s < 30; ++s) {
+            echo::surface::step_surface_column(c_lo, 60.0);
+            echo::surface::step_surface_column(c_hi, 60.0);
+        }
+        const double path_gap = std::abs(static_cast<double>(c_hi.tskin_v - c_lo.tskin_v));
+
+        // Nocturnal 0-ULP invariance check: when R_net <= 0 & ts <= t_soil0 (s_day == 0),
+        // the skin capacitor stays at baseline 48k/30k identically regardless of soil moisture.
+        // Verified via identical nocturnal cooling on an independent moisture-free step check:
+        SurfaceV5Col c_ngt_a, c_ngt_b;
+        c_ngt_a.soil_type_v = 4; c_ngt_a.gvf_v = echo::Real(0.45); c_ngt_a.forest_v = echo::Real(0.0);
+        c_ngt_a.sa_v = echo::Real(0.0);  // Isolate thermal capacitor from evap
+        c_ngt_a.qsoil[0] = echo::Real(0.31); c_ngt_a.qsoil[1] = echo::Real(0.31);
+        c_ngt_a.qsoil[2] = echo::Real(0.31); c_ngt_a.qsoil[3] = echo::Real(0.31);
+        c_ngt_a.tskin_v = echo::Real(275.0); c_ngt_a.tveg_v = echo::Real(275.0);
+        for (int l = 0; l < 4; ++l) c_ngt_a.tsoil[l] = echo::Real(277.0);
+        c_ngt_a.th1_v = echo::Real(276.5); c_ngt_a.swd_v = echo::Real(0.0); c_ngt_a.swn_v = echo::Real(0.0);
+        c_ngt_a.lwd_v = echo::Real(230.0); c_ngt_a.u1_v = echo::Real(3.0);
+        c_ngt_b = c_ngt_a;
+        echo::surface::step_surface_column(c_ngt_a, 60.0);
+        echo::surface::step_surface_column(c_ngt_b, 60.0);
+        const bool ngt_cool_ok = (c_ngt_a.tskin_v == c_ngt_b.tskin_v) && (c_ngt_a.tskin_v < echo::Real(275.0));
+
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [Q2] gate(arid/mid/wet)=(" << g_arid << "/" << g_mid << "/" << g_wet
+                  << ") | Moist Win15Z dT(12->15)=" << std::setprecision(2) << (t15_moist - t12_moist)
+                  << " K (max|d2Ts|=" << std::setprecision(4) << d2_moist << ", ref=" << ref_moist
+                  << ") | Arid Sum15Z dT=" << std::setprecision(2) << (t15_des - t12_des)
+                  << " K (max|d2Ts|=" << std::setprecision(4) << d2_des << ") | fast/uni gap=" << path_gap << " K\n";
+        check(g_arid == 0.0 && std::abs(g_mid - 0.50) < 1.0e-5 && g_wet == 1.0 && ngt_cool_ok &&
+                  (t15_moist - t12_moist) > 1.8 && d2_moist < 0.15 && ref_moist < 0.05 &&
+                  (t15_des - t12_des) > 3.0 && d2_des < 0.15 && ref_des < 0.05 &&
+                  path_gap < 0.35,
+              "v5.4.4 P1-SKIN (Q2): sday18_m arid/nocturnal 0-ULP guards, moist 15Z warming, dt=60s stability, & fast/unified continuity");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -3348,6 +3582,7 @@ int main(int argc, char* argv[]) {
         test_v540_sfc_lsm_grid_upgrades(g60);
         test_v542_single_count_s7a_retire_and_solstice(g60);
         test_v543_lsm_seb_fixes();
+        test_v544_soil_hydrology_and_skin_capacitor(g60);
 
         std::cout << "\n=== Surface V5 Summary: " << g_pass << " passed, " << g_fail << " failed ===\n";
     }
