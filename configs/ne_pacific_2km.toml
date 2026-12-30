@@ -1,0 +1,66 @@
+# ECHO (ECHO-GALE) NE Pacific / West Coast Atmospheric River 2 km Configuration
+# Domain: 2048 x 1792 x 60 uniform 2 km LCC (4,096 x 3,584 km, 220.2M cells, z_top = 32 km)
+# Covers Gulf of Alaska, BC/WA/OR/CA/Baja, Western Rockies/Southwest, and ~2,500 km upstream NE Pacific AR moisture fetch.
+# Usage:
+#   ./build/apple-openmp/echo config-check --config configs/ne_pacific_2km.toml
+#   ./build/apple-openmp/echo run --config configs/ne_pacific_2km.toml --init ./echo_case/echo_init.nc --lbc ./echo_case/echo_lbc.nc
+
+[run]
+preset = "ne_pacific_2km"
+n_ens = 1
+hours = 72.0
+out_interval_s = 3600.0
+rng_seed = 424242
+
+[dynamics]
+dycore = "gale"
+dt = 60.0
+n_acoustic = 1
+rayleigh_depth = 6000.0
+rayleigh_tau = 300.0
+davies_width = 24
+davies_tau = 200.0
+enable_spectral_nudging = true
+spectral_nudge_wavelength_m = 2_000_000.0
+spectral_nudge_tau = 10800.0
+
+[gale]
+alpha_si = 0.55
+n_fast_modes = 15
+cheb_local_sweeps = 6
+cheb_outer_iters = 8
+cheb_lmin = 0.48
+cheb_lmax = 1.26
+tucker_eps = 1.0e-2
+rh_guard_thresh = 0.95
+duhamel_window_steps = 18
+duhamel_max_strain = 1.5
+enable_duhamel = true
+enable_qdeim = true
+enable_wet_p3_compaction = true
+enable_cuda_graphs = true
+enable_hazards = false
+
+[physics]
+enable_turbulence = true
+enable_pbl_tke = true
+enable_surface = true
+enable_radiation = true
+rad_dt = 300.0
+enable_microphysics = true
+enable_p3_ice = true
+
+[pulse]
+enabled = false
+mode = "off"
+
+[letkf]
+enabled = true
+iau_steps = 10
+horiz_loc_m = 40000.0
+mask_aware_surface = true
+hydrostatic_rebalance = true
+
+[io]
+out = "echo_ne_pacific_2km.nc"
+save_members = false

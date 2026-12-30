@@ -3359,6 +3359,7 @@ COMPACT_LBC_DOMAINS = (
     "hrrr_hrdps_2km",
     "hrrr_conus_2km",
     "canada_severe_2km",
+    "ne_pacific_2km",
     "canada_2p5km",
 )
 

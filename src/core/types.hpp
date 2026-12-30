@@ -346,6 +346,19 @@ struct GridConfig {
         return cfg;
     }
 
+    // NE Pacific / West Coast Atmospheric River 2 km uniform domain (4,096 x 3,584 km, 220.2M cells, ~2.2x faster than hrrr_hrdps_2km):
+    // Covers Gulf of Alaska, BC/WA/OR/CA/Baja, Rockies/Southwest, and ~2,500 km upstream NE Pacific moisture fetch (24.1-58.7N, 162.9-97.1W).
+    static GridConfig ne_pacific_2km(int ensemble_members = 1) {
+        GridConfig cfg = hrrr_hrdps_2km(ensemble_members);
+        cfg.nx = 2048;
+        cfg.ny = 1792;
+        cfg.ref_lat = 42.5;
+        cfg.ref_lon = -130.0;
+        cfg.truelat1 = 30.0;
+        cfg.truelat2 = 54.0;
+        return cfg;
+    }
+
     ECHO_INLINE int nx_tot() const { return nx + 2 * ng; }
     ECHO_INLINE int ny_tot() const { return ny + 2 * ng; }
 };

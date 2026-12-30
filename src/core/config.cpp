@@ -557,6 +557,22 @@ bool make_preset_config(const std::string& preset_name, RunConfig& out, bool ena
         out.io.out_interval_s = 3600.0;
         out.io.save_members = false;
         out.io.members_mode = MembersExportMode::None;
+    } else if (name == "ne_pacific_2km") {
+        out.grid = GridConfig::ne_pacific_2km(1);
+        out.model.dycore = DycoreType::GALE;
+        out.model.dt = 60.0;
+        out.model.n_acoustic = 1;
+        out.model.rayleigh_depth = 6000.0;
+        out.model.rayleigh_tau = 300.0;
+        out.model.enable_spectral_nudging = true;
+        out.model.spectral_nudge_wavelength_m = 2000000.0;
+        out.model.spectral_nudge_tau = 3600.0;
+        out.model.enable_sppt = false;
+        out.model.enable_skeb = false;
+        out.io.duration_s = 72.0 * 3600.0;
+        out.io.out_interval_s = 3600.0;
+        out.io.save_members = false;
+        out.io.members_mode = MembersExportMode::None;
     } else if (name == "great_lakes_2km") {
         out.grid = GridConfig::great_lakes_2km(16);
         out.model.dycore = DycoreType::GALE;
@@ -693,7 +709,7 @@ bool load_config_string(const std::string& text, RunConfig& cfg, std::string& er
     if (!detected_preset.empty()) {
         if (!make_preset_config(detected_preset, cfg, false)) {
             err = "Unknown preset '" + detected_preset +
-                  "' (valid: hrrr_hrdps_2km, hrrr_conus_2km, canada_severe_2km, great_lakes_2km, north_america_stretched_gl2km, north_america_6to12km, custom)";
+                  "' (valid: hrrr_hrdps_2km, hrrr_conus_2km, canada_severe_2km, ne_pacific_2km, great_lakes_2km, north_america_stretched_gl2km, north_america_6to12km, custom)";
             return false;
         }
     }
