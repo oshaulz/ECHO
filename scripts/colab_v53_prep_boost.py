@@ -3375,6 +3375,7 @@ def run_base_prep(
     cache_dir: Path,
     enable_surface_analysis: bool,
     driver_cache_dir: Path | None = None,
+    fetch_base_obs: bool = True,
 ) -> str:
     init_nc = case_dir / "echo_init.nc"
     lbc_nc = case_dir / "echo_lbc.nc"
@@ -3456,12 +3457,15 @@ def run_base_prep(
             "--hours", str(total_hours),
             "--highres-geo",
             "--highres-sst",
-            "--fetch-obs",
-            "--fetch-cloud-obs",
-            "--fetch-goes-abi",
-            "--fetch-radar",
             "--out-dir", str(case_dir),
         ]
+        if fetch_base_obs:
+            cmd.extend([
+                "--fetch-obs",
+                "--fetch-cloud-obs",
+                "--fetch-goes-abi",
+                "--fetch-radar",
+            ])
         if enable_surface_analysis:
             cmd.append("--surface-analysis")
         else:
@@ -3767,6 +3771,7 @@ def main() -> int:
         cache_dir,
         enable_surface_analysis=not args.no_surface_analysis,
         driver_cache_dir=Path(args.driver_cache_dir).resolve() if args.driver_cache_dir else None,
+        fetch_base_obs=(args.boost_hours <= 0),
     )
 
     coords = build_grid_coords(PRESETS[args.domain])

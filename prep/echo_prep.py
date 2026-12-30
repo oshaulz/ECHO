@@ -2009,9 +2009,9 @@ def main() -> int:
                         rows.extend(kept_m)
                         madis_got_sfc = any(r["station_id"].startswith("METAR_") for r in kept_m)
                         madis_got_ua = any(r["station_id"].startswith(("ACARS_", "RAOB_")) for r in kept_m)
-                        print(f"[echo-prep] Fetched {len(kept_m)} NOAA MADIS observations (metar/hfmetar/maritime/mesonet/acars/raob)")
+                        print(f"[echo-prep] Fetched {len(kept_m)} NOAA MADIS observations (metar/hfmetar/maritime/mesonet/acars/raob)", flush=True)
                 except Exception as exc:
-                    print(f"[echo-prep] Warning: MADIS fetch failed ({exc})")
+                    print(f"[echo-prep] Warning: MADIS fetch failed ({exc})", flush=True)
             if not madis_got_sfc:
                 try:
                     metar = fetch_us_metar_obs(
@@ -2019,54 +2019,54 @@ def main() -> int:
                         include_cloud_obs=args.fetch_cloud_obs,
                     )
                     rows.extend(metar)
-                    print(f"[echo-prep] Fetched {len(metar)} QA-passed US/CA ASOS/METAR observations (deduplicated)")
+                    print(f"[echo-prep] Fetched {len(metar)} QA-passed US/CA ASOS/METAR observations (deduplicated)", flush=True)
                 except Exception as exc:
-                    print(f"[echo-prep] Warning: US METAR fetch failed ({exc})")
+                    print(f"[echo-prep] Warning: US METAR fetch failed ({exc})", flush=True)
                 try:
                     buoys = fetch_ndbc_buoys(bbox, cycle_utc=cycle_utc)
                     rows.extend(buoys)
-                    print(f"[echo-prep] Fetched {len(buoys)} cycle-matched NDBC/GLOS buoy observations")
+                    print(f"[echo-prep] Fetched {len(buoys)} cycle-matched NDBC/GLOS buoy observations", flush=True)
                 except Exception as exc:
-                    print(f"[echo-prep] Warning: NDBC buoy fetch failed ({exc})")
+                    print(f"[echo-prep] Warning: NDBC buoy fetch failed ({exc})", flush=True)
         if (args.fetch_upper_air or (args.fetch_obs and not args.no_upper_air)):
             if not madis_got_ua:
                 try:
                     amdar = fetch_amdar_obs(bbox, cycle_utc=cycle_utc)
                     rows.extend(amdar)
-                    print(f"[echo-prep] Fetched {len(amdar)} QA-passed AMDAR/PIREP upper-air observations")
+                    print(f"[echo-prep] Fetched {len(amdar)} QA-passed AMDAR/PIREP upper-air observations", flush=True)
                 except Exception as exc:
-                    print(f"[echo-prep] Warning: AMDAR fetch failed ({exc})")
+                    print(f"[echo-prep] Warning: AMDAR fetch failed ({exc})", flush=True)
                 try:
                     acars = fetch_acars_soundings(bbox, cycle_utc=cycle_utc)
                     rows.extend(acars)
                     if acars:
-                        print(f"[echo-prep] Fetched {len(acars)} QA-passed ACARS ascent/descent sounding observations")
+                        print(f"[echo-prep] Fetched {len(acars)} QA-passed ACARS ascent/descent sounding observations", flush=True)
                 except Exception as exc:
-                    print(f"[echo-prep] Warning: ACARS fetch failed ({exc})")
+                    print(f"[echo-prep] Warning: ACARS fetch failed ({exc})", flush=True)
             if not args.no_vad:
                 try:
                     vad = fetch_nexrad_vad_obs(bbox, cycle_utc=cycle_utc)
                     rows.extend(vad)
                     if vad:
-                        print(f"[echo-prep] Fetched {len(vad)} QA-passed NEXRAD Level-III VAD wind observations")
+                        print(f"[echo-prep] Fetched {len(vad)} QA-passed NEXRAD Level-III VAD wind observations", flush=True)
                 except Exception as exc:
-                    print(f"[echo-prep] Warning: NEXRAD VAD fetch failed ({exc})")
+                    print(f"[echo-prep] Warning: NEXRAD VAD fetch failed ({exc})", flush=True)
             if not args.no_amv:
                 try:
                     amv = fetch_goes_amv_obs(bbox, cycle_utc=cycle_utc)
                     rows.extend(amv)
                     if amv:
-                        print(f"[echo-prep] Fetched {len(amv)} QA-passed GOES-16/18 AMV wind observations")
+                        print(f"[echo-prep] Fetched {len(amv)} QA-passed GOES-16/18 AMV wind observations", flush=True)
                 except Exception as exc:
-                    print(f"[echo-prep] Warning: GOES AMV fetch failed ({exc})")
+                    print(f"[echo-prep] Warning: GOES AMV fetch failed ({exc})", flush=True)
             if not madis_got_ua:
                 try:
                     raob = fetch_raob_sondes(bbox, cycle_utc=cycle_utc)
                     rows.extend(raob)
                     if raob:
-                        print(f"[echo-prep] Fetched {len(raob)} synoptic 00Z/12Z RAOB radiosonde observations")
+                        print(f"[echo-prep] Fetched {len(raob)} synoptic 00Z/12Z RAOB radiosonde observations", flush=True)
                 except Exception as exc:
-                    print(f"[echo-prep] Warning: RAOB fetch failed ({exc})")
+                    print(f"[echo-prep] Warning: RAOB fetch failed ({exc})", flush=True)
         rows.extend(
             collect_wave2_obs(
                 bbox,
@@ -2091,10 +2091,10 @@ def main() -> int:
         if rows and gridded_da_nc is not None and gridded_da_nc.exists():
             rows, n_vad_excl = mask_vad_inside_gridded_radar(rows, gridded_da_nc)
             if n_vad_excl > 0:
-                print(f"[echo-prep] Excluded {n_vad_excl} NEXRAD VAD obs inside 4D multi-radar coverage (no double-counting)")
+                print(f"[echo-prep] Excluded {n_vad_excl} NEXRAD VAD obs inside 4D multi-radar coverage (no double-counting)", flush=True)
         if rows:
             n_a, n_h = write_obs_csv(out_dir / "echo_obs.csv", rows, holdout_frac=args.holdout_frac)
-            print(f"[echo-prep] Wrote echo_obs.csv ({n_a} assimilated, {n_h} blind holdout)")
+            print(f"[echo-prep] Wrote echo_obs.csv ({n_a} assimilated, {n_h} blind holdout)", flush=True)
 
     if args.fetch_radar:
         mrms_path = out_dir / "mrms_goes.nc"
