@@ -3355,6 +3355,14 @@ def ensure_v53_init_upgraded(
             print(f"[v543-prep] Note: v5.4.3 cached-init repair skipped ({exc})", flush=True)
 
 
+COMPACT_LBC_DOMAINS = (
+    "hrrr_hrdps_2km",
+    "hrrr_conus_2km",
+    "canada_severe_2km",
+    "canada_2p5km",
+)
+
+
 def run_base_prep(
     repo_root: Path,
     domain: str,
@@ -3365,6 +3373,7 @@ def run_base_prep(
     case_dir: Path,
     cache_dir: Path,
     enable_surface_analysis: bool,
+    driver_cache_dir: Path | None = None,
 ) -> str:
     init_nc = case_dir / "echo_init.nc"
     lbc_nc = case_dir / "echo_lbc.nc"
@@ -3418,8 +3427,10 @@ def run_base_prep(
                     "--lbc-only",
                     "--out-dir", str(case_dir),
                 ]
-                if domain == "hrrr_hrdps_2km":
+                if domain in COMPACT_LBC_DOMAINS:
                     cmd.append("--compact-lbc")
+                if driver_cache_dir is not None:
+                    cmd.extend(["--driver-cache-dir", str(driver_cache_dir)])
                 print(f"[v540-prep] Extending LBC only ({drv}): {' '.join(cmd)}", flush=True)
                 rc = subprocess.run(cmd, cwd=str(repo_root)).returncode
                 if rc == 0 and lbc_nc.exists() and is_v540_grid_z10_compatible(lbc_nc):
@@ -3454,8 +3465,10 @@ def run_base_prep(
             cmd.append("--surface-analysis")
         else:
             cmd.append("--no-surface-analysis")
-        if domain == "hrrr_hrdps_2km":
+        if domain in COMPACT_LBC_DOMAINS:
             cmd.append("--compact-lbc")
+        if driver_cache_dir is not None:
+            cmd.extend(["--driver-cache-dir", str(driver_cache_dir)])
 
         print(f"[v53-prep] Running base prep ({drv}): {' '.join(cmd)}", flush=True)
         rc = subprocess.run(cmd, cwd=str(repo_root)).returncode
@@ -3720,6 +3733,7 @@ def main() -> int:
         help="Moving-storm LH-IAU active window in minutes on 60-min Boost legs (default: 60.0 = 100%% duty cycle)",
     )
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--driver-cache-dir", default=None, help="Optional shared cache directory for global raw driver GRIB2 files")
     ap.add_argument("--no-surface-analysis", action="store_true")
     ap.add_argument("--no-w51", action="store_true")
     args = ap.parse_args()
@@ -3751,6 +3765,7 @@ def main() -> int:
         case_dir,
         cache_dir,
         enable_surface_analysis=not args.no_surface_analysis,
+        driver_cache_dir=Path(args.driver_cache_dir).resolve() if args.driver_cache_dir else None,
     )
 
     coords = build_grid_coords(PRESETS[args.domain])

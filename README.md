@@ -50,7 +50,7 @@ cmake --preset cuda-lean
 cmake --build --preset cuda-lean -j
 ctest --test-dir build/cuda-lean --output-on-failure
 
-# Offline Python pipeline, DA & verification tests (120 tests)
+# Offline Python pipeline, DA & verification tests (123 tests)
 python3 -m pytest
 ```
 
@@ -79,7 +79,7 @@ To reproduce the end-to-end Continental North America `2 km` GDPS + `3 h` FGAT B
 | `configs/` | Domain `.toml` presets (`2 km` continental & regional, `1 km` cloud-resolving, `6 km` synoptic) |
 | `prep/` | Real-data ingestion (ECCC GDPS/GEPS, NOAA HRRR/MRMS, MADIS/SWOB-ML, GOES ABI, COSMIC-2, IMS/SNODAS/GLSEA), static geography, GRIB2 export, and verification |
 | `scripts/` | CUDA build/benchmark helpers, MP4/diagnostic exporters, and [`echo_v544_colab.ipynb`](scripts/echo_v544_colab.ipynb) |
-| `tests/` | 26 C++ CTest targets (physics invariants, TLM/adjoint checks, dynamical & DA integration) and 120 offline `pytest` unit tests |
+| `tests/` | 26 C++ CTest targets (physics invariants, TLM/adjoint checks, dynamical & DA integration) and 123 offline `pytest` unit tests |
 
 ## Citation & License
 

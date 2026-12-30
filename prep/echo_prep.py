@@ -11,7 +11,9 @@ Prepares:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -40,6 +42,7 @@ from fetch_drivers import (
     fetch_glsea_sst,
     fetch_highres_sst_ice_cascade,
     latest_valid_cycle,
+    regrid_grib_to_compact_lbc,
     regrid_grib_to_echo,
     regrid_surface_grib_to_echo,
 )
@@ -1146,6 +1149,31 @@ def _load_compatible_existing_lbc_slices(
     return out
 
 
+def _fetch_driver_grib_for_lead(
+    driver: str,
+    driver_cycle_utc: datetime,
+    cycle_utc: datetime,
+    lead_h: int,
+    drv_h: int,
+    driver_raw_dir: Path,
+    geps_member: int = 0,
+) -> Path:
+    """Fetch (or reuse cached) 3D driver GRIB2 file for a single forecast lead."""
+    if driver in ("gdps", "geps", "rdps"):
+        return fetch_eccc_multilevel_grib(driver, driver_cycle_utc, drv_h, driver_raw_dir, member=geps_member)
+    if driver == "gfs":
+        return fetch_gfs_multilevel_grib(driver_cycle_utc, drv_h, driver_raw_dir)
+    if driver == "rap":
+        url = build_rap_grib_url(cycle_utc, lead_h)
+    elif driver == "rrfs":
+        url = build_rrfs_grib_url(cycle_utc, lead_h)
+    elif driver == "hrrr":
+        url = build_hrrr_grib_url(cycle_utc, lead_h)
+    else:
+        raise ValueError(f"Unsupported driver: {driver}")
+    return download_file(url, driver_raw_dir / f"{driver}_f{lead_h:03d}.grib2")
+
+
 def rebuild_or_extend_lbc_only(
     *,
     preset,
@@ -1159,6 +1187,7 @@ def rebuild_or_extend_lbc_only(
     rim_width: int = 24,
     synoptic_stride: int = 8,
     geps_member: int = 0,
+    driver_cache_dir: str | Path | None = None,
 ) -> Path:
     """Extend or rebuild echo_lbc.nc for --hours while strictly reusing existing echo_init.nc."""
     init_nc = out_dir / "echo_init.nc"
@@ -1170,6 +1199,8 @@ def rebuild_or_extend_lbc_only(
     z_s_3d = build_sleve_z_s(coords["zeta_w"], h_topo, preset.z_top)
     raw_dir = out_dir / "raw_grib"
     raw_dir.mkdir(parents=True, exist_ok=True)
+    driver_raw_dir = Path(driver_cache_dir) if driver_cache_dir else raw_dir
+    driver_raw_dir.mkdir(parents=True, exist_ok=True)
 
     src_tag = (
         "GDPS_15km" if driver == "gdps" else (
@@ -1200,48 +1231,70 @@ def rebuild_or_extend_lbc_only(
     n_reused = 0
     n_fetched = 0
 
-    for h in lead_hours:
-        ts_key = int(h * 3600)
-        if ts_key in reused_by_ts:
-            slices.append(reused_by_ts[ts_key])
-            n_reused += 1
-            continue
-        drv_h = h + lead_offset_h
-        print(
-            f"[echo-prep] [lbc-only] Fetching & regridding {driver.upper()} f{h:03d} "
-            f"(parent {driver_cycle_utc.strftime('%HZ')} f{drv_h:03d})...",
-            flush=True,
-        )
-        if driver in ("gdps", "geps", "rdps"):
-            grib_file = fetch_eccc_multilevel_grib(driver, driver_cycle_utc, drv_h, raw_dir, member=geps_member)
-        elif driver == "gfs":
-            grib_file = fetch_gfs_multilevel_grib(driver_cycle_utc, drv_h, raw_dir)
-        else:
-            if driver == "rap":
-                url = build_rap_grib_url(cycle_utc, h)
-            elif driver == "rrfs":
-                url = build_rrfs_grib_url(cycle_utc, h)
-            elif driver == "hrrr":
-                url = build_hrrr_grib_url(cycle_utc, h)
+    to_fetch = [h for h in lead_hours if int(h * 3600) not in reused_by_ts]
+    prefetch_futs: dict[int, Any] = {}
+    prefetch_depth = 2
+
+    with ThreadPoolExecutor(max_workers=prefetch_depth) as dl_ex:
+        for h_pf in to_fetch[:prefetch_depth]:
+            prefetch_futs[h_pf] = dl_ex.submit(
+                _fetch_driver_grib_for_lead,
+                driver, driver_cycle_utc, cycle_utc, h_pf, h_pf + lead_offset_h, driver_raw_dir, geps_member,
+            )
+        next_pf_idx = prefetch_depth
+
+        for h in lead_hours:
+            ts_key = int(h * 3600)
+            if ts_key in reused_by_ts:
+                slices.append(reused_by_ts[ts_key])
+                n_reused += 1
+                continue
+            drv_h = h + lead_offset_h
+            print(
+                f"[echo-prep] [lbc-only] Fetching & regridding {driver.upper()} f{h:03d} "
+                f"(parent {driver_cycle_utc.strftime('%HZ')} f{drv_h:03d})...",
+                flush=True,
+            )
+            grib_file = prefetch_futs.pop(h).result()
+            if next_pf_idx < len(to_fetch):
+                h_pf = to_fetch[next_pf_idx]
+                next_pf_idx += 1
+                prefetch_futs[h_pf] = dl_ex.submit(
+                    _fetch_driver_grib_for_lead,
+                    driver, driver_cycle_utc, cycle_utc, h_pf, h_pf + lead_offset_h, driver_raw_dir, geps_member,
+                )
+            if compact_lbc and f000_ref_prof is not None:
+                slices.append(
+                    regrid_grib_to_compact_lbc(
+                        grib_file,
+                        coords["lat"],
+                        coords["lon"],
+                        coords["zeta_s"],
+                        h_topo=h_topo,
+                        z_s_3d=z_s_3d,
+                        z_top=preset.z_top,
+                        ref_prof=f000_ref_prof,
+                        n_rim=rim_width,
+                        stride_syn=synoptic_stride,
+                    )
+                )
             else:
-                raise ValueError(f"Unsupported driver for --lbc-only: {driver}")
-            grib_file = download_file(url, raw_dir / f"{driver}_f{h:03d}.grib2")
-        sl = regrid_grib_to_echo(
-            grib_file,
-            coords["lat"],
-            coords["lon"],
-            coords["zeta_s"],
-            h_topo=h_topo,
-            z_s_3d=z_s_3d,
-            z_top=preset.z_top,
-            ref_prof=f000_ref_prof,
-        )
-        slices.append(
-            extract_compact_lbc_slice(sl, n_rim=rim_width, stride_syn=synoptic_stride)
-            if compact_lbc
-            else sl
-        )
-        n_fetched += 1
+                sl = regrid_grib_to_echo(
+                    grib_file,
+                    coords["lat"],
+                    coords["lon"],
+                    coords["zeta_s"],
+                    h_topo=h_topo,
+                    z_s_3d=z_s_3d,
+                    z_top=preset.z_top,
+                    ref_prof=f000_ref_prof,
+                )
+                slices.append(
+                    extract_compact_lbc_slice(sl, n_rim=rim_width, stride_syn=synoptic_stride)
+                    if compact_lbc
+                    else sl
+                )
+            n_fetched += 1
 
     tmp_lbc = out_dir / "echo_lbc.nc.tmp"
     if compact_lbc:
@@ -1324,6 +1377,7 @@ def main() -> int:
     p.add_argument("--highres-geo", action="store_true", help="Use cached ~1.8 km NOAA ETOPO 2022 DEM + 2 km Natural Earth 10m water mask + high-res SST/ice cascade")
     p.add_argument("--highres-sst", action="store_true", help="Enable RIOPS -> RTG/OSTIA -> GLSEA high-res SST/ice cascade")
     p.add_argument("--static-geo-dir", default=None, help="Cache directory for ETOPO 2022 DEM & Natural Earth 10m polygons (default: prep/.static_geo)")
+    p.add_argument("--driver-cache-dir", default=os.environ.get("ECHO_DRIVER_CACHE_DIR") or None, help="Optional domain-agnostic cache directory for raw global driver GRIB2 files (e.g. GDPS/GFS)")
     p.add_argument("--out-dir", default="./echo_case", help="Output directory for prepared case files")
     args = p.parse_args()
     if args.stamp_static_v5:
@@ -1381,6 +1435,7 @@ def main() -> int:
             rim_width=int(args.rim_width),
             synoptic_stride=int(args.synoptic_stride),
             geps_member=int(args.geps_member),
+            driver_cache_dir=args.driver_cache_dir,
         )
         return 0
 
@@ -1490,6 +1545,9 @@ def main() -> int:
                 print(f"[echo-prep] Warning: --highres-geo unavailable ({exc}); falling back to driver 15 km geography", flush=True)
 
         raw_dir = out_dir / "raw_grib"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        driver_raw_dir = Path(args.driver_cache_dir) if args.driver_cache_dir else raw_dir
+        driver_raw_dir.mkdir(parents=True, exist_ok=True)
         sub_bracket = resolve_driver_subhourly_bracket(args.driver, cycle_utc)
         if sub_bracket is not None:
             driver_cycle_utc, br_lo, br_hi, br_alpha = sub_bracket
@@ -1520,10 +1578,10 @@ def main() -> int:
         if args.driver in ("gdps", "geps", "rdps", "gfs"):
             try:
                 sfc_grib = (
-                    fetch_gfs_surface_grib(driver_cycle_utc, lead_offset_h, raw_dir)
+                    fetch_gfs_surface_grib(driver_cycle_utc, lead_offset_h, driver_raw_dir)
                     if args.driver == "gfs"
                     else fetch_eccc_surface_grib(
-                        args.driver, driver_cycle_utc, lead_offset_h, raw_dir, member=args.geps_member
+                        args.driver, driver_cycle_utc, lead_offset_h, driver_raw_dir, member=args.geps_member
                     )
                 )
                 if sfc_grib is not None:
@@ -1587,32 +1645,57 @@ def main() -> int:
             if (drv_leads[-1] - dt_cycle_h) < float(args.hours) - 1.0e-6:
                 drv_leads.append(h_next)
             regridded_by_drv: dict[int, dict] = {}
-            for drv_h in drv_leads:
-                print(
-                    f"[echo-prep] Fetching & regridding {args.driver.upper()} "
-                    f"parent {driver_cycle_utc.strftime('%HZ')} f{drv_h:03d}...",
-                    flush=True,
-                )
-                grib_file = (
-                    fetch_gfs_multilevel_grib(driver_cycle_utc, drv_h, raw_dir)
-                    if args.driver == "gfs"
-                    else fetch_eccc_multilevel_grib(
-                        args.driver, driver_cycle_utc, drv_h, raw_dir, member=args.geps_member
+            pf_depth = 2
+            with ThreadPoolExecutor(max_workers=pf_depth) as dl_ex:
+                pf_futs = {
+                    dh: dl_ex.submit(
+                        _fetch_driver_grib_for_lead,
+                        args.driver, driver_cycle_utc, cycle_utc, dh, dh, driver_raw_dir, args.geps_member,
                     )
-                )
-                sl = regrid_grib_to_echo(
-                    grib_file,
-                    coords["lat"],
-                    coords["lon"],
-                    coords["zeta_s"],
-                    h_topo=geo["h_topo"],
-                    z_s_3d=z_s_3d,
-                    z_top=preset.z_top,
-                    ref_prof=f000_ref_prof,
-                )
-                if f000_ref_prof is None and "ref_prof" in sl:
-                    f000_ref_prof = sl["ref_prof"]
-                regridded_by_drv[drv_h] = sl
+                    for dh in drv_leads[:pf_depth]
+                }
+                next_pf = pf_depth
+                for idx_drv, drv_h in enumerate(drv_leads):
+                    print(
+                        f"[echo-prep] Fetching & regridding {args.driver.upper()} "
+                        f"parent {driver_cycle_utc.strftime('%HZ')} f{drv_h:03d}...",
+                        flush=True,
+                    )
+                    grib_file = pf_futs.pop(drv_h).result()
+                    if next_pf < len(drv_leads):
+                        dh_next = drv_leads[next_pf]
+                        next_pf += 1
+                        pf_futs[dh_next] = dl_ex.submit(
+                            _fetch_driver_grib_for_lead,
+                            args.driver, driver_cycle_utc, cycle_utc, dh_next, dh_next, driver_raw_dir, args.geps_member,
+                        )
+                    if idx_drv >= 2 and args.compact_lbc and f000_ref_prof is not None:
+                        sl = regrid_grib_to_compact_lbc(
+                            grib_file,
+                            coords["lat"],
+                            coords["lon"],
+                            coords["zeta_s"],
+                            h_topo=geo["h_topo"],
+                            z_s_3d=z_s_3d,
+                            z_top=preset.z_top,
+                            ref_prof=f000_ref_prof,
+                            n_rim=args.rim_width,
+                            stride_syn=args.synoptic_stride,
+                        )
+                    else:
+                        sl = regrid_grib_to_echo(
+                            grib_file,
+                            coords["lat"],
+                            coords["lon"],
+                            coords["zeta_s"],
+                            h_topo=geo["h_topo"],
+                            z_s_3d=z_s_3d,
+                            z_top=preset.z_top,
+                            ref_prof=f000_ref_prof,
+                        )
+                        if f000_ref_prof is None and "ref_prof" in sl:
+                            f000_ref_prof = sl["ref_prof"]
+                    regridded_by_drv[drv_h] = sl
             s0 = _interp_driver_slice(regridded_by_drv[br_lo], regridded_by_drv[br_hi], br_alpha)
             del regridded_by_drv[br_lo]
             times_s.append(0.0)
@@ -1624,60 +1707,77 @@ def main() -> int:
             for drv_h in drv_leads[1:]:
                 sl = regridded_by_drv.pop(drv_h)
                 times_s.append(float((float(drv_h) - dt_cycle_h) * 3600.0))
-                slices.append(
-                    extract_compact_lbc_slice(sl, n_rim=args.rim_width, stride_syn=args.synoptic_stride)
-                    if args.compact_lbc
-                    else sl
-                )
+                if args.compact_lbc and "u_syn" not in sl:
+                    slices.append(extract_compact_lbc_slice(sl, n_rim=args.rim_width, stride_syn=args.synoptic_stride))
+                else:
+                    slices.append(sl)
         else:
             lead_hours = compute_lbc_lead_hours(args.driver, args.hours, args.lbc_step)
             times_s = [float(h * 3600) for h in lead_hours]
-            for h in lead_hours:
-                drv_h = h + lead_offset_h
-                if lead_offset_h > 0:
-                    print(
-                        f"[echo-prep] Fetching & regridding {args.driver.upper()} f{h:03d} "
-                        f"(parent {driver_cycle_utc.strftime('%HZ')} f{drv_h:03d})...",
-                        flush=True,
+            pf_depth = 2
+            with ThreadPoolExecutor(max_workers=pf_depth) as dl_ex:
+                pf_futs = {
+                    h_pf: dl_ex.submit(
+                        _fetch_driver_grib_for_lead,
+                        args.driver, driver_cycle_utc, cycle_utc, h_pf, h_pf + lead_offset_h, driver_raw_dir, args.geps_member,
                     )
-                else:
-                    print(f"[echo-prep] Fetching & regridding {args.driver.upper()} f{h:03d}...", flush=True)
-                if args.driver in ("gdps", "geps", "rdps"):
-                    grib_file = fetch_eccc_multilevel_grib(
-                        args.driver, driver_cycle_utc, drv_h, raw_dir, member=args.geps_member
-                    )
-                elif args.driver == "gfs":
-                    grib_file = fetch_gfs_multilevel_grib(driver_cycle_utc, drv_h, raw_dir)
-                else:
-                    if args.driver == "rap":
-                        url = build_rap_grib_url(cycle_utc, h)
-                    elif args.driver == "rrfs":
-                        url = build_rrfs_grib_url(cycle_utc, h)
-                    elif args.driver == "hrrr":
-                        url = build_hrrr_grib_url(cycle_utc, h)
+                    for h_pf in lead_hours[:pf_depth]
+                }
+                next_pf = pf_depth
+                for h in lead_hours:
+                    drv_h = h + lead_offset_h
+                    if lead_offset_h > 0:
+                        print(
+                            f"[echo-prep] Fetching & regridding {args.driver.upper()} f{h:03d} "
+                            f"(parent {driver_cycle_utc.strftime('%HZ')} f{drv_h:03d})...",
+                            flush=True,
+                        )
                     else:
-                        raise ValueError(f"Unsupported driver: {args.driver}")
-                    grib_file = download_file(url, raw_dir / f"{args.driver}_f{h:03d}.grib2")
-                sl = regrid_grib_to_echo(
-                    grib_file,
-                    coords["lat"],
-                    coords["lon"],
-                    coords["zeta_s"],
-                    h_topo=geo["h_topo"],
-                    z_s_3d=z_s_3d,
-                    z_top=preset.z_top,
-                    ref_prof=f000_ref_prof,
-                )
-                if f000_ref_prof is None and "ref_prof" in sl:
-                    f000_ref_prof = sl["ref_prof"]
-                if s0 is None:
-                    s0 = sl
-                if args.compact_lbc:
-                    slices.append(extract_compact_lbc_slice(sl, n_rim=args.rim_width, stride_syn=args.synoptic_stride))
-                    if sl is not s0:
-                        del sl
-                else:
-                    slices.append(sl)
+                        print(f"[echo-prep] Fetching & regridding {args.driver.upper()} f{h:03d}...", flush=True)
+                    grib_file = pf_futs.pop(h).result()
+                    if next_pf < len(lead_hours):
+                        h_next = lead_hours[next_pf]
+                        next_pf += 1
+                        pf_futs[h_next] = dl_ex.submit(
+                            _fetch_driver_grib_for_lead,
+                            args.driver, driver_cycle_utc, cycle_utc, h_next, h_next + lead_offset_h, driver_raw_dir, args.geps_member,
+                        )
+                    if s0 is not None and args.compact_lbc and f000_ref_prof is not None:
+                        slices.append(
+                            regrid_grib_to_compact_lbc(
+                                grib_file,
+                                coords["lat"],
+                                coords["lon"],
+                                coords["zeta_s"],
+                                h_topo=geo["h_topo"],
+                                z_s_3d=z_s_3d,
+                                z_top=preset.z_top,
+                                ref_prof=f000_ref_prof,
+                                n_rim=args.rim_width,
+                                stride_syn=args.synoptic_stride,
+                            )
+                        )
+                    else:
+                        sl = regrid_grib_to_echo(
+                            grib_file,
+                            coords["lat"],
+                            coords["lon"],
+                            coords["zeta_s"],
+                            h_topo=geo["h_topo"],
+                            z_s_3d=z_s_3d,
+                            z_top=preset.z_top,
+                            ref_prof=f000_ref_prof,
+                        )
+                        if f000_ref_prof is None and "ref_prof" in sl:
+                            f000_ref_prof = sl["ref_prof"]
+                        if s0 is None:
+                            s0 = sl
+                        if args.compact_lbc:
+                            slices.append(extract_compact_lbc_slice(sl, n_rim=args.rim_width, stride_syn=args.synoptic_stride))
+                            if sl is not s0:
+                                del sl
+                        else:
+                            slices.append(sl)
 
         src_tag = (
             "GDPS_15km" if args.driver == "gdps" else (
