@@ -2496,9 +2496,15 @@ def _parse_goes_key_scan_utc(key: str) -> datetime | None:
         return None
 
 
+_DEAD_S3_BUCKETS: frozenset[str] = frozenset({"noaa-nesdis-ro-pds"})
+
+
 def list_goes_s3_keys(bucket: str, prefix: str, *, timeout: int = 12) -> list[str]:
     """List matching keys in a public NOAA GOES-R AWS S3 bucket (handles ListObjectsV2 pagination)."""
-    bucket_url = f"https://{bucket.strip()}.s3.amazonaws.com"
+    bname = bucket.strip()
+    if bname.lower() in _DEAD_S3_BUCKETS:
+        return []
+    bucket_url = f"https://{bname}.s3.amazonaws.com"
     keys: list[str] = []
     token: str | None = None
     try:
@@ -3071,6 +3077,310 @@ def fetch_gps_ipw_obs(
                 best[sid] = row
         return list(best.values())
     return all_rows
+
+
+def _goes_var_attr(var: Any, name: str, default: Any = None) -> Any:
+    """Read a NetCDF4 or h5py variable attribute safely."""
+    attrs = getattr(var, "attrs", None)
+    if attrs is not None and name in attrs:
+        val = attrs[name]
+        return val.item() if hasattr(val, "item") and np.ndim(val) == 0 else val
+    val = getattr(var, name, default)
+    return val.item() if hasattr(val, "item") and np.ndim(val) == 0 else val
+
+
+def _read_goes_var_scaled(
+    vs: Any,
+    name: str,
+    slc: Any = None,
+    *,
+    apply_scale: bool = True,
+) -> np.ndarray | None:
+    """Read a GOES-R ABI variable from netCDF4, h5py, or dict mocks with scale/offset & fill handling."""
+    if name not in vs:
+        return None
+    var = vs[name]
+    raw = var[:] if slc is None else var[slc]
+    if np.ma.isMaskedArray(raw):
+        return np.asarray(raw.astype(np.float64).filled(np.nan), dtype=np.float64)
+
+    arr_raw = np.asarray(raw)
+    arr = arr_raw.astype(np.float64, copy=True)
+    for fv_name in ("_FillValue", "missing_value"):
+        fv = _goes_var_attr(var, fv_name, None)
+        if fv is not None:
+            try:
+                fvf = float(np.asarray(fv).ravel()[0])
+                if math.isfinite(fvf):
+                    arr[np.isclose(arr, fvf, rtol=0.0, atol=1.0e-6)] = np.nan
+            except Exception:
+                pass
+    if apply_scale and arr_raw.dtype.kind in ("i", "u"):
+        sf = _goes_var_attr(var, "scale_factor", None)
+        ao = _goes_var_attr(var, "add_offset", None)
+        if sf is not None or ao is not None:
+            scale = float(np.asarray(sf).ravel()[0]) if sf is not None else 1.0
+            offset = float(np.asarray(ao).ravel()[0]) if ao is not None else 0.0
+            arr = arr * scale + offset
+    return arr
+
+
+def _thin_goes_tpw_rows(
+    rows: list[dict[str, Any]],
+    thin_deg: float,
+) -> list[dict[str, Any]]:
+    """Thin GOES ABI TPW (IPW) rows to one obs per thin_deg cell, preferring lowest zenith angle."""
+    if not rows or thin_deg <= 0.0:
+        return rows
+    best: dict[tuple[int, int], tuple[float, float, dict[str, Any]]] = {}
+    inv_d = 1.0 / float(thin_deg)
+    for r in rows:
+        bkey = (int(math.floor(float(r["lat"]) * inv_d)), int(math.floor(float(r["lon"]) * inv_d)))
+        zen = float(r.get("aux_param", 0.0))
+        dt_abs = abs(float(r.get("time_s", 0.0)))
+        prev = best.get(bkey)
+        if prev is None or (zen, dt_abs) < (prev[0], prev[1]):
+            best[bkey] = (zen, dt_abs, r)
+    return [item[2] for item in best.values()]
+
+
+def parse_goes_tpw_dataset(
+    ds: Any,
+    bbox: tuple[float, float, float, float],
+    *,
+    satellite: str = "G19",
+    cycle_utc: datetime | None = None,
+    scan_utc: datetime | None = None,
+    thin_deg: float = 0.45,
+    max_zenith_deg: float = 65.0,
+    min_tpw_mm: float = 1.0,
+    max_tpw_mm: float = 90.0,
+    max_age_s: float = 2700.0,
+    pixel_stride: int = 1,
+) -> list[dict[str, Any]]:
+    """Parse an opened GOES-19/18 `ABI-L2-TPWF`/`TPWC` NetCDF-4 dataset into ECHO `IPW` rows.
+
+    Filters strictly to clear-sky good-quality retrievals (`DQF_Overall == 0`, and `DQF_Retrieval == 0`
+    when present), converts geostationary fixed-grid `(x, y)` to `(lat, lon, sat_zenith_deg)`,
+    vectorizes spatial thinning at `thin_deg`, and emits `type="IPW"` in mm (= kg/m^2) matching
+    `src/io/real_case_io.cpp` (`ObsType::IPW`).
+    """
+    vs = ds.variables if hasattr(ds, "variables") else ds
+    tpw_name = "TPW" if "TPW" in vs else ("tpw" if "tpw" in vs else None)
+    if tpw_name is None or "x" not in vs or "y" not in vs:
+        return []
+
+    time_s = 0.0
+    if cycle_utc is not None and scan_utc is not None:
+        time_s = (scan_utc.astimezone(timezone.utc) - cycle_utc.astimezone(timezone.utc)).total_seconds()
+    if abs(time_s) > float(max_age_s):
+        return []
+
+    st = max(1, int(pixel_stride))
+    x_rad = _read_goes_var_scaled(vs, "x", slice(None, None, st), apply_scale=True)
+    y_rad = _read_goes_var_scaled(vs, "y", slice(None, None, st), apply_scale=True)
+    tpw = _read_goes_var_scaled(vs, tpw_name, (slice(None, None, st), slice(None, None, st)), apply_scale=True)
+    if x_rad is None or y_rad is None or tpw is None or tpw.ndim != 2:
+        return []
+
+    # Unit guard: GOES ABI-L2-TPWF is in mm (= kg/m^2); handle cm or m if ever encountered
+    raw_units = _goes_var_attr(vs[tpw_name], "units", "mm")
+    if isinstance(raw_units, (bytes, bytearray, np.bytes_)):
+        units_str = bytes(raw_units).decode("ascii", errors="ignore").strip().lower()
+    else:
+        units_str = str(raw_units or "mm").strip().lower()
+    if "cm" in units_str or "centimeter" in units_str:
+        tpw = tpw * 10.0
+    elif units_str in ("m", "meter", "meters", "metre", "metres"):
+        tpw = tpw * 1000.0
+
+    dqf_name = "DQF_Overall" if "DQF_Overall" in vs else ("DQF" if "DQF" in vs else None)
+    dqf_ok = np.ones(tpw.shape, dtype=bool)
+    if dqf_name is not None:
+        dqf = _read_goes_var_scaled(vs, dqf_name, (slice(None, None, st), slice(None, None, st)), apply_scale=False)
+        if dqf is not None and dqf.shape == tpw.shape:
+            dqf_ok &= np.isfinite(dqf) & (dqf == 0.0)
+    if "DQF_Retrieval" in vs:
+        dqf_r = _read_goes_var_scaled(
+            vs, "DQF_Retrieval", (slice(None, None, st), slice(None, None, st)), apply_scale=False
+        )
+        if dqf_r is not None and dqf_r.shape == tpw.shape:
+            dqf_ok &= np.isfinite(dqf_r) & (dqf_r == 0.0)
+
+    proj_attrs: dict[str, Any] = {}
+    if "goes_imager_projection" in vs:
+        pv = vs["goes_imager_projection"]
+        if hasattr(pv, "ncattrs"):
+            proj_attrs = {a: getattr(pv, a) for a in pv.ncattrs()}
+        elif hasattr(pv, "attrs"):
+            proj_attrs = {a: pv.attrs[a] for a in pv.attrs}
+
+    glat, glon, gzen = _goes_abi_xy_to_latlon_zenith(x_rad, y_rad, proj_attrs)
+    lat_min, lon_min, lat_max, lon_max = bbox
+    mask = (
+        dqf_ok
+        & np.isfinite(glat) & np.isfinite(glon) & np.isfinite(tpw) & np.isfinite(gzen)
+        & (gzen >= 0.0) & (gzen <= float(max_zenith_deg))
+        & (tpw >= float(min_tpw_mm)) & (tpw <= float(max_tpw_mm))
+        & (glat >= lat_min) & (glat <= lat_max)
+        & (glon >= lon_min) & (glon <= lon_max)
+    )
+    if not np.any(mask):
+        return []
+
+    jj, ii = np.nonzero(mask)
+    lats_v = glat[jj, ii]
+    lons_v = glon[jj, ii]
+    tpw_v = tpw[jj, ii]
+    zen_v = gzen[jj, ii]
+
+    if thin_deg > 0.0 and lats_v.size > 1:
+        inv_d = 1.0 / float(thin_deg)
+        lat_bins = np.floor(lats_v * inv_d).astype(np.int64)
+        lon_bins = np.floor(lons_v * inv_d).astype(np.int64)
+        # Prefer lowest satellite zenith angle within each spatial thinning cell
+        order = np.argsort(zen_v, kind="mergesort")
+        cell_keys = (lat_bins[order] << 32) ^ (lon_bins[order] & 0xFFFFFFFF)
+        _, first_idx = np.unique(cell_keys, return_index=True)
+        keep = order[np.sort(first_idx)]
+    else:
+        keep = np.arange(lats_v.size, dtype=np.int64)
+
+    sat_tag = satellite.strip().upper() or "G19"
+    out: list[dict[str, Any]] = []
+    for k in keep.tolist():
+        zen_f = float(zen_v[k])
+        err_mm = round(2.0 + 0.02 * max(0.0, zen_f - 40.0), 3)
+        out.append({
+            "station_id": f"{sat_tag}_TPW_{int(jj[k]) * st:04d}_{int(ii[k]) * st:04d}",
+            "lat": float(lats_v[k]),
+            "lon": float(lons_v[k]),
+            "z_m": 0.0,
+            "type": "IPW",
+            "value": float(tpw_v[k]),
+            "error_std": err_mm,
+            "land_mask": 1.0,
+            "time_s": float(time_s),
+            "quality": 100.0,
+            "aux_param": zen_f,
+        })
+    return out
+
+
+def fetch_goes_tpw_obs(
+    bbox: tuple[float, float, float, float],
+    cycle_utc: datetime | None = None,
+    *,
+    thin_deg: float = 0.45,
+    window_min: int = 30,
+    max_zenith_deg: float = 65.0,
+    min_tpw_mm: float = 1.0,
+    max_tpw_mm: float = 90.0,
+    pixel_stride: int = 1,
+    timeout: int = 15,
+    cache_dir: str | Path | None = None,
+    dataset_cls: Any = None,
+    local_files: list[str | Path] | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch clear-sky GOES-19/18 `ABI-L2-TPWF` Total Precipitable Water obs (`type="IPW"`) from AWS S3.
+
+    Fuses GOES-East (`noaa-goes19`, fallback `noaa-goes16`) and GOES-West (`noaa-goes18`, fallback
+    `noaa-goes17`) Full-Disk 10 km TPW (~1.1 MB/file) with disk caching, strict `DQF_Overall == 0`
+    clear-sky QC, zenith-optimal seam thinning (`thin_deg`, default 0.45 deg), and zero-crash
+    offline fallback returning `[]`.
+    """
+    import tempfile
+
+    target_utc = cycle_utc.astimezone(timezone.utc) if cycle_utc is not None else datetime.now(timezone.utc)
+    max_age_s = float(window_min) * 60.0
+
+    ds_opener = dataset_cls if dataset_cls is not None else _NC4Dataset
+    if ds_opener is None:
+        try:
+            import h5py
+            ds_opener = h5py.File
+        except Exception:
+            ds_opener = None
+
+    def _open_and_parse(nc_path: Path, sat_tag: str, scan_dt: datetime | None) -> list[dict[str, Any]]:
+        if ds_opener is None:
+            return []
+        with ds_opener(str(nc_path), "r") as ds:
+            return parse_goes_tpw_dataset(
+                ds,
+                bbox,
+                satellite=sat_tag,
+                cycle_utc=target_utc,
+                scan_utc=scan_dt,
+                thin_deg=thin_deg,
+                max_zenith_deg=max_zenith_deg,
+                min_tpw_mm=min_tpw_mm,
+                max_tpw_mm=max_tpw_mm,
+                max_age_s=max_age_s,
+                pixel_stride=pixel_stride,
+            )
+
+    rows: list[dict[str, Any]] = []
+    if local_files:
+        for lf in local_files:
+            fpath = Path(lf)
+            try:
+                scan_dt = _parse_goes_key_scan_utc(fpath.name)
+                m_sat = re.search(r"_(G\d{2})_", fpath.name.upper())
+                sat_tag = m_sat.group(1) if m_sat else "G19"
+                rows.extend(_open_and_parse(fpath, sat_tag, scan_dt))
+            except Exception:
+                continue
+        return _thin_goes_tpw_rows(rows, thin_deg) if len(local_files) > 1 else rows
+
+    if ds_opener is None:
+        return []
+
+    tpw_products = select_goes_s3_products("ABI-L2-TPW", bbox)
+    bucket_groups = select_goes_s3_bucket_groups(bbox)
+    n_sats = 0
+    for bgroup in bucket_groups:
+        found = None
+        for prod in tpw_products:
+            try:
+                found = find_closest_goes_s3_object(
+                    prod, bbox, target_utc, window_min=window_min, timeout=timeout, buckets=bgroup
+                )
+            except Exception:
+                found = None
+            if found is not None:
+                break
+        if found is None:
+            continue
+        bucket, key, url, scan_dt = found
+        sat_tag = "G" + bucket.split("goes")[-1] if "goes" in bucket else "G19"
+        tmp_path: Path | None = None
+        try:
+            if cache_dir is not None:
+                cdir = Path(cache_dir)
+                cdir.mkdir(parents=True, exist_ok=True)
+                nc_path = cdir / Path(key).name
+            else:
+                tf = tempfile.NamedTemporaryFile(suffix=".nc", delete=False)
+                tf.close()
+                nc_path = Path(tf.name)
+                tmp_path = nc_path
+            if not (nc_path.exists() and nc_path.stat().st_size > 256):
+                resp = _http_get(url, timeout=timeout)
+                if resp.status_code != 200 or not getattr(resp, "content", b""):
+                    continue
+                nc_path.write_bytes(resp.content)
+            sat_rows = _open_and_parse(nc_path, sat_tag, scan_dt)
+            if sat_rows:
+                rows.extend(sat_rows)
+                n_sats += 1
+        except Exception:
+            continue
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+    return _thin_goes_tpw_rows(rows, thin_deg) if n_sats > 1 else rows
 
 
 # ============================================================================
@@ -3791,6 +4101,84 @@ _MADIS_REL_PATHS: dict[str, str] = {
 }
 _MADIS_GOOD_DD = {"V", "S"}
 _MADIS_EXCLUDED_MESONET_PROVIDERS = ("APRSWXNET", "CWOP")
+_MADIS_BACKYARD_BLOCKLIST = ("APRSWXNET", "CWOP", "PWS", "WUNDERGROUND", "AMBIENT")
+
+# WMO-grade research / state / federal mesonet providers eligible for Q2m and 10 m wind
+# assimilation at finer thinning (verified against live NOAA MADIS LDAD/mesonet namePST).
+_MADIS_WMO_MESONET_PROVIDERS: tuple[str, ...] = (
+    "OK-MESO",
+    "OKMESO",
+    "NYSM",
+    "NYS-MESO",
+    "NYSMESO",
+    "WT-MESO",
+    "WTXM",
+    "WTXMESO",
+    "USCRN",
+    "CRN2",
+    "KYMN",
+    "KYMESO",
+    "KY-MESO",
+    "DEOS",
+    "KSMESO",
+    "KS-MESO",
+    "NJWXNET",
+    "NC-ECONET",
+    "NE-MESO",
+    "NEMESO",
+    "SDSMESO",
+    "SDMESO",
+    "FL-MESO",
+    "FAWN",
+    "COAGMET",
+    "MOCOMAGNET",
+    "WSAGMET",
+    "NDAWN",
+    "IEM",
+    "USOUTHAL",
+    "NONFEDAWOS",
+    "NOS-NWLON",
+    "NOS-PORTS",
+    "NERRS",
+    "ARLFRD",
+    "MQT-MESO",
+    "MQT_MESO",
+)
+
+
+def is_wmo_research_mesonet_provider(
+    provider: str,
+    station_type: str = "",
+    *,
+    allowlist: tuple[str, ...] | set[str] | frozenset[str] | None = None,
+) -> bool:
+    """Return True iff MADIS `dataProvider`/`stationType` matches a WMO-grade research mesonet.
+
+    Backyard / citizen-weather feeds (APRSWXNET, CWOP, PWS) are unconditionally rejected.
+    """
+    p_up = str(provider or "").strip().upper()
+    s_up = str(station_type or "").strip().upper()
+    if not p_up and not s_up:
+        return False
+    for bad in _MADIS_BACKYARD_BLOCKLIST:
+        if bad in p_up or bad in s_up:
+            return False
+
+    raw_list = _MADIS_WMO_MESONET_PROVIDERS if allowlist is None else allowlist
+    norm_tokens = {str(tok).strip().upper().replace("_", "-") for tok in raw_list if str(tok).strip()}
+    for cand in (p_up, s_up):
+        if not cand:
+            continue
+        c_norm = cand.replace("_", "-")
+        if c_norm in norm_tokens:
+            return True
+        # Match MADIS suffixed provider/stationType tokens such as CRN2-AL, NC-ECONET2, OK-MESO2
+        for tok in norm_tokens:
+            if len(tok) >= 4 and c_norm.startswith(tok):
+                rem = c_norm[len(tok):]
+                if rem and (rem[0] in ("-", " ", "_") or rem.isdigit()):
+                    return True
+    return False
 
 
 def build_madis_netcdf_url(
@@ -3866,12 +4254,15 @@ def parse_madis_netcdf_dataset(
     *,
     window_min: int = 30,
     mesonet_thin_deg: float = 0.15,
+    mesonet_wmo_thin_deg: float = 0.08,
     acars_thin_deg: float = 0.35,
     acars_thin_dz_m: float = 600.0,
     exclude_cwop: bool = True,
     include_cloud_obs: bool = False,
     mesonet_include_wind: bool = False,
     mesonet_include_q2m: bool = False,
+    mesonet_allow_wmo_q2m_wind: bool = True,
+    wmo_mesonet_allowlist: tuple[str, ...] | set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Parse an opened NOAA MADIS NetCDF dataset into ECHO 12-col observation dicts."""
     ds_key = dataset.strip().lower()
@@ -4070,6 +4461,7 @@ def parse_madis_netcdf_dataset(
     id_var = "stationId" if "stationId" in vs else ("stationName" if "stationName" in vs else None)
     sids = _madis_decode_str_array(vs[id_var][idxs]) if id_var else [f"{ds_key.upper()}_{i}" for i in idxs]
     provs = _madis_decode_str_array(vs["dataProvider"][idxs]) if "dataProvider" in vs else [""] * len(idxs)
+    stypes = _madis_decode_str_array(vs["stationType"][idxs]) if "stationType" in vs else [""] * len(idxs)
     anem_h = None
     for _ah_key in ("anemometerHeight", "windSensorHeight", "platformAnemometerHeight"):
         anem_h = _madis_float_array(vs, _ah_key, n)
@@ -4085,12 +4477,29 @@ def parse_madis_netcdf_dataset(
     w_err = 1.2 if is_marine else (2.5 if is_meso else 1.5)
     p_err = 60.0 if is_marine else (100.0 if is_meso else 75.0)
 
-    # Deduplicate: per station ID for metar/hfmetar/maritime, and per mesonet_thin_deg bin for mesonet
+    # Deduplicate: per station ID for metar/hfmetar/maritime, and per thinning bin for mesonet
+    # (finer mesonet_wmo_thin_deg bin namespace for WMO-grade research mesonets)
     best_by_key: dict[Any, tuple[float, list[dict[str, Any]]]] = {}
     for pos, i in enumerate(idxs):
         prov = provs[pos].upper()
-        if is_meso and exclude_cwop and any(bad in prov for bad in _MADIS_EXCLUDED_MESONET_PROVIDERS):
+        stype = stypes[pos].upper()
+        if is_meso and exclude_cwop and any(
+            bad in prov or bad in stype for bad in _MADIS_EXCLUDED_MESONET_PROVIDERS
+        ):
             continue
+        is_wmo_meso = (
+            is_meso
+            and mesonet_allow_wmo_q2m_wind
+            and is_wmo_research_mesonet_provider(prov, stype, allowlist=wmo_mesonet_allowlist)
+        )
+        t_err_i = 1.0 if is_wmo_meso else t_err
+        q_err_i = 0.0010 if is_wmo_meso else q_err
+        w_err_i = 1.8 if is_wmo_meso else w_err
+        p_err_i = 85.0 if is_wmo_meso else p_err
+        meso_meta: dict[str, Any] = (
+            {"mesonet_tier": "wmo" if is_wmo_meso else "standard", "provider": prov or stype}
+            if is_meso else {}
+        )
         la, lo, dts = float(lats[i]), float(lons[i]), float(dt_arr[i])
         sid_raw = sids[pos] or f"{i}"
         sid = f"{prefix}{sid_raw}"
@@ -4102,10 +4511,12 @@ def parse_madis_netcdf_dataset(
         n_v = int(t_dd[pos] == "V") + int(d_dd[pos] == "V") + int(ws_dd[pos] == "V")
         score = 1000.0 * n_v - abs(dts)
         if is_meso:
-            key: Any = (
-                int(math.floor(la / max(0.05, mesonet_thin_deg))),
-                int(math.floor(lo / max(0.05, mesonet_thin_deg))),
-            )
+            if is_wmo_meso:
+                thin_step = max(0.03, float(mesonet_wmo_thin_deg))
+                key: Any = ("wmo", int(math.floor(la / thin_step)), int(math.floor(lo / thin_step)))
+            else:
+                thin_step = max(0.05, float(mesonet_thin_deg))
+                key = ("gen", int(math.floor(la / thin_step)), int(math.floor(lo / thin_step)))
         else:
             key = sid
         prev = best_by_key.get(key)
@@ -4120,8 +4531,9 @@ def parse_madis_netcdf_dataset(
                 t_k_val = tk
                 s_rows.append({
                     "station_id": sid, "lat": la, "lon": lo, "z_m": 2.0,
-                    "type": "T2m", "value": tk, "error_std": t_err, "land_mask": lmask,
-                    "time_s": dts, "quality": 100.0 if t_dd[pos] == "V" else 90.0, "aux_param": 0.0,
+                    "type": "T2m", "value": tk, "error_std": t_err_i, "land_mask": lmask,
+                    "time_s": dts, "quality": (95.0 if is_wmo_meso else 100.0) if t_dd[pos] == "V" else (85.0 if is_wmo_meso else 90.0), "aux_param": 0.0,
+                    **meso_meta,
                 })
 
         # True station pressure (Pa) for Psfc + exact qv conversion
@@ -4145,11 +4557,12 @@ def parse_madis_netcdf_dataset(
             if not in_gl:
                 s_rows.append({
                     "station_id": sid, "lat": la, "lon": lo, "z_m": ev,
-                    "type": "Psfc", "value": p_pa, "error_std": p_err, "land_mask": lmask,
-                    "time_s": dts, "quality": 100.0, "aux_param": 0.0,
+                    "type": "Psfc", "value": p_pa, "error_std": p_err_i, "land_mask": lmask,
+                    "time_s": dts, "quality": 95.0 if is_wmo_meso else 100.0, "aux_param": 0.0,
+                    **meso_meta,
                 })
 
-        if dewp is not None and d_dd[pos] in _MADIS_GOOD_DD and (not is_meso or mesonet_include_q2m):
+        if dewp is not None and d_dd[pos] in _MADIS_GOOD_DD and (not is_meso or mesonet_include_q2m or is_wmo_meso):
             tdk = float(dewp[i])
             if math.isfinite(tdk) and 200.0 <= tdk <= 315.0 and (t_k_val is None or tdk <= t_k_val + 0.5):
                 td_use = min(tdk, t_k_val) if t_k_val is not None else tdk
@@ -4158,14 +4571,15 @@ def parse_madis_netcdf_dataset(
                 if 0.0 <= qv <= 0.035:
                     s_rows.append({
                         "station_id": sid, "lat": la, "lon": lo, "z_m": 2.0,
-                        "type": "Q2m", "value": qv, "error_std": q_err, "land_mask": lmask,
-                        "time_s": dts, "quality": 100.0 if d_dd[pos] == "V" else 90.0, "aux_param": 0.0,
+                        "type": "Q2m", "value": qv, "error_std": q_err_i, "land_mask": lmask,
+                        "time_s": dts, "quality": (95.0 if is_wmo_meso else 100.0) if d_dd[pos] == "V" else (85.0 if is_wmo_meso else 90.0), "aux_param": 0.0,
+                        **meso_meta,
                     })
 
-        if wdir is not None and wspd is not None and wd_dd[pos] in _MADIS_GOOD_DD and ws_dd[pos] in _MADIS_GOOD_DD and (not is_meso or mesonet_include_wind):
+        if wdir is not None and wspd is not None and wd_dd[pos] in _MADIS_GOOD_DD and ws_dd[pos] in _MADIS_GOOD_DD and (not is_meso or mesonet_include_wind or is_wmo_meso):
             wd_v, ws_v = float(wdir[i]), float(wspd[i])
             if math.isfinite(ws_v) and 0.0 <= ws_v <= 60.0:
-                w_err_use = w_err
+                w_err_use = w_err_i
                 if is_marine:
                     # Logarithmic anemometer-height reduction to 10 m for NDBC/C-MAN marine buoys & ships
                     sid_tok = sid_raw.strip()
@@ -4189,16 +4603,18 @@ def parse_madis_netcdf_dataset(
                 else:
                     ok_w = False
                 if ok_w:
-                    q_w = 100.0 if ws_dd[pos] == "V" else 90.0
+                    q_w = (95.0 if is_wmo_meso else 100.0) if ws_dd[pos] == "V" else (85.0 if is_wmo_meso else 90.0)
                     s_rows.append({
                         "station_id": sid, "lat": la, "lon": lo, "z_m": 10.0,
                         "type": "U10m", "value": u10, "error_std": w_err_use, "land_mask": lmask,
                         "time_s": dts, "quality": q_w, "aux_param": 0.0,
+                        **meso_meta,
                     })
                     s_rows.append({
                         "station_id": sid, "lat": la, "lon": lo, "z_m": 10.0,
                         "type": "V10m", "value": v10, "error_std": w_err_use, "land_mask": lmask,
                         "time_s": dts, "quality": q_w, "aux_param": 0.0,
+                        **meso_meta,
                     })
 
         if include_cloud_obs and ds_key == "metar" and "skyCover" in vs:
@@ -4251,10 +4667,13 @@ def fetch_madis_obs(
     datasets: tuple[str, ...] = ("metar", "hfmetar", "maritime", "mesonet", "acars", "raob"),
     window_min: int = 30,
     mesonet_thin_deg: float = 0.15,
+    mesonet_wmo_thin_deg: float = 0.08,
     acars_thin_deg: float = 0.35,
     acars_thin_dz_m: float = 600.0,
     exclude_cwop: bool = True,
     include_cloud_obs: bool = True,
+    mesonet_allow_wmo_q2m_wind: bool = True,
+    wmo_mesonet_allowlist: tuple[str, ...] | set[str] | frozenset[str] | None = None,
     cache_dir: str | Path | None = None,
     timeout: int = 30,
     dataset_opener: Any = None,
@@ -4344,10 +4763,13 @@ def fetch_madis_obs(
                             nc_obj, ds_key, bbox, target_utc,
                             window_min=window_min,
                             mesonet_thin_deg=mesonet_thin_deg,
+                            mesonet_wmo_thin_deg=mesonet_wmo_thin_deg,
                             acars_thin_deg=acars_thin_deg,
                             acars_thin_dz_m=acars_thin_dz_m,
                             exclude_cwop=exclude_cwop,
                             include_cloud_obs=include_cloud_obs,
+                            mesonet_allow_wmo_q2m_wind=mesonet_allow_wmo_q2m_wind,
+                            wmo_mesonet_allowlist=wmo_mesonet_allowlist,
                         )
                     )
                 finally:
@@ -4700,12 +5122,16 @@ def fetch_gpsro_obs(
     timeout: int = 15,
     dataset_cls: Any = None,
     max_files: int = 40,
+    allow_ucar_tarball: bool = False,
+    max_ucar_tarball_mb: float = 250.0,
 ) -> list[dict[str, Any]]:
-    """Fetch public UCAR COSMIC-2 / NOAA NESDIS GPS-RO bending-angle profiles (`obs_type = GPSRO`).
+    """Fetch public UCAR COSMIC-2 / NOAA GNSS-RO bending-angle profiles (`obs_type = GPSRO`).
 
-    Supports deterministic offline ingestion via `local_files` (NetCDF `.nc`, `.npz`, or `.json`)
-    and live/archive public NOAA Open Data AWS S3 (`noaa-nesdis-ro-pds`) with graceful zero-crash
-    fallback returning `[]` when offline or date missing.
+    Supports deterministic offline ingestion via `local_files` (NetCDF `.nc`, `.npz`, or `.json`),
+    fast public AWS S3 lookup (`GPSRO_S3_BUCKET`, skipping known-dead buckets immediately), and
+    pre-staged local UCAR CDAAC tarballs. Downloading an uncached monolithic ~1.8 GB UCAR daily
+    tarball is disabled by default (`allow_ucar_tarball=False`) and size-guarded by
+    `max_ucar_tarball_mb` so fast ATMS ingestion is never blocked.
     """
     import tempfile
 
@@ -4767,25 +5193,29 @@ def fetch_gpsro_obs(
         except Exception:
             return []
 
-    # Query public NOAA NESDIS Open Data S3 bucket (`noaa-nesdis-ro-pds`) first, then UCAR CDAAC COSMIC-2
+    # Query public GNSS-RO Open Data S3 bucket first, failing fast on dead buckets
     matched_keys: list[tuple[float, str]] = []
-    try:
-        for prefix in build_gpsro_s3_prefixes(target_utc):
-            for key in list_goes_s3_keys(GPSRO_S3_BUCKET, prefix, timeout=timeout):
-                if not (key.endswith("_nc") or key.endswith(".nc")):
-                    continue
-                kdt = _parse_gpsro_key_utc(key)
-                dt_s = abs((kdt - target_utc).total_seconds()) if kdt is not None else 0.0
-                if dt_s <= max_age_s:
-                    matched_keys.append((dt_s, key))
-            if matched_keys:
-                break
-    except Exception:
-        matched_keys = []
+    ro_bucket = GPSRO_S3_BUCKET.strip()
+    if ro_bucket.lower() in _DEAD_S3_BUCKETS:
+        print(f"[fetch_obs] GPS-RO: skipping retired S3 bucket {ro_bucket!r}", flush=True)
+    else:
+        try:
+            for prefix in build_gpsro_s3_prefixes(target_utc):
+                for key in list_goes_s3_keys(ro_bucket, prefix, timeout=min(timeout, 8)):
+                    if not (key.endswith("_nc") or key.endswith(".nc")):
+                        continue
+                    kdt = _parse_gpsro_key_utc(key)
+                    dt_s = abs((kdt - target_utc).total_seconds()) if kdt is not None else 0.0
+                    if dt_s <= max_age_s:
+                        matched_keys.append((dt_s, key))
+                if matched_keys:
+                    break
+        except Exception:
+            matched_keys = []
 
     matched_keys.sort(key=lambda item: item[0])
     for _, key in matched_keys[:max(1, int(max_files))]:
-        url = f"https://{GPSRO_S3_BUCKET}.s3.amazonaws.com/{key.lstrip('/')}"
+        url = f"https://{ro_bucket}.s3.amazonaws.com/{key.lstrip('/')}"
         tmp_path: Path | None = None
         try:
             if cache_dir is not None:
@@ -4809,7 +5239,8 @@ def fetch_gpsro_obs(
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
 
-    # P10-PREP2: Fallback to UCAR CDAAC COSMIC-2 NRT daily atmPrf tarball even when cache_dir is None
+    # UCAR CDAAC COSMIC-2 NRT daily atmPrf tarball: always reuse pre-staged cache,
+    # and skip multi-GB remote download unless explicitly enabled within max_ucar_tarball_mb.
     if not rows:
         import tarfile
         import urllib.request
@@ -4821,21 +5252,55 @@ def fetch_gpsro_obs(
         tar_path = cdir / f"atmPrf_nrt_{yr}_{doy:03d}.tar.gz"
         ext_dir = cdir / f"atmPrf_nrt_{yr}_{doy:03d}_idx"
         if not (tar_path.exists() and tar_path.stat().st_size > 1_000_000):
-            url = f"{UCAR_COSMIC2_BASE}/nrt/level2/{yr}/{doy:03d}/atmPrf_nrt_{yr}_{doy:03d}.tar.gz"
-            try:
-                req = urllib.request.Request(url, headers=_HTTP_HEADERS)
-                with urllib.request.urlopen(req, timeout=max(30, timeout)) as resp:
-                    if getattr(resp, "status", 200) == 200:
-                        tmp_tar = tar_path.with_suffix(".gz.part")
-                        with open(tmp_tar, "wb") as fout:
-                            while True:
-                                blk = resp.read(1 << 20)
-                                if not blk:
-                                    break
-                                fout.write(blk)
-                        tmp_tar.replace(tar_path)
-            except Exception:
-                tar_path.with_suffix(".gz.part").unlink(missing_ok=True)
+            if not allow_ucar_tarball:
+                print(
+                    f"[fetch_obs] GPS-RO: no S3 keys or cached {tar_path.name}; "
+                    f"skipping monolithic UCAR tarball download (pass allow_ucar_tarball=True to enable)",
+                    flush=True,
+                )
+            else:
+                url = f"{UCAR_COSMIC2_BASE}/nrt/level2/{yr}/{doy:03d}/atmPrf_nrt_{yr}_{doy:03d}.tar.gz"
+                max_bytes = int(float(max_ucar_tarball_mb) * 1024.0 * 1024.0) if max_ucar_tarball_mb > 0 else 0
+                try:
+                    req = urllib.request.Request(url, headers=_HTTP_HEADERS)
+                    with urllib.request.urlopen(req, timeout=max(15, timeout)) as resp:
+                        if getattr(resp, "status", 200) == 200:
+                            cl_hdr = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
+                            if max_bytes > 0 and cl_hdr is not None:
+                                try:
+                                    if int(cl_hdr) > max_bytes:
+                                        print(
+                                            f"[fetch_obs] GPS-RO: skipping oversized UCAR tarball "
+                                            f"({int(cl_hdr) / (1024 * 1024):.0f} MB > {max_ucar_tarball_mb:.0f} MB cap)",
+                                            flush=True,
+                                        )
+                                        return rows
+                                except ValueError:
+                                    pass
+                            tmp_tar = tar_path.with_suffix(".gz.part")
+                            n_written = 0
+                            aborted = False
+                            with open(tmp_tar, "wb") as fout:
+                                while True:
+                                    blk = resp.read(1 << 20)
+                                    if not blk:
+                                        break
+                                    n_written += len(blk)
+                                    if max_bytes > 0 and n_written > max_bytes:
+                                        aborted = True
+                                        break
+                                    fout.write(blk)
+                            if aborted:
+                                tmp_tar.unlink(missing_ok=True)
+                                print(
+                                    f"[fetch_obs] GPS-RO: aborted UCAR tarball download exceeding "
+                                    f"{max_ucar_tarball_mb:.0f} MB cap",
+                                    flush=True,
+                                )
+                            else:
+                                tmp_tar.replace(tar_path)
+                except Exception:
+                    tar_path.with_suffix(".gz.part").unlink(missing_ok=True)
 
         if tar_path.exists() and tar_path.stat().st_size > 1_000_000:
             marker = ext_dir / ".ready"
@@ -5817,12 +6282,21 @@ def fetch_all_obs(
             print(f"[fetch_obs] Warning: Mesonets skipped ({exc})", flush=True)
 
     if include_gps_ipw:
+        got_ipw: list[dict[str, Any]] = []
         try:
-            got = fetch_gps_ipw_obs(bbox, cycle_utc=cyc)
-            rows.extend(got)
-            print(f"[fetch_obs] GPS-IPW: {len(got)} obs", flush=True)
+            got_ipw = fetch_gps_ipw_obs(bbox, cycle_utc=cyc)
+            rows.extend(got_ipw)
+            print(f"[fetch_obs] GPS-IPW: {len(got_ipw)} obs", flush=True)
         except Exception as exc:
             print(f"[fetch_obs] Warning: GPS-IPW skipped ({exc})", flush=True)
+        if not got_ipw:
+            try:
+                got_tpw = fetch_goes_tpw_obs(bbox, cycle_utc=cyc)
+                rows.extend(got_tpw)
+                if got_tpw:
+                    print(f"[fetch_obs] GOES ABI-L2-TPWF (IPW): {len(got_tpw)} obs", flush=True)
+            except Exception as exc:
+                print(f"[fetch_obs] Warning: GOES TPW skipped ({exc})", flush=True)
 
     if include_goes_abi:
         try:

@@ -3601,6 +3601,8 @@ def build_leg_obs(
     *,
     is_init_leg: bool = False,
     enable_w51: bool = True,
+    enable_gpsro: bool | None = None,
+    enable_atms: bool | None = None,
     case_dir: Path | None = None,
 ) -> int:
     if out_csv.exists() and out_csv.stat().st_size > 10_000:
@@ -3617,6 +3619,7 @@ def build_leg_obs(
         fetch_nexrad_vad_obs,
         fetch_goes_abi_radiance_obs,
         fetch_goes_amv_obs,
+        fetch_goes_tpw_obs,
         fetch_gps_ipw_obs,
         fetch_gpsro_obs,
         fetch_microwave_obs,
@@ -3648,7 +3651,9 @@ def build_leg_obs(
     except Exception as exc:
         print(f"  [{name}] SWOB-ML skipped ({exc})", flush=True)
 
-    # 2) NOAA MADIS NetCDF (HRRR/GSI mesonet QC: T2m/Psfc only, exclude non-10m wind & noisy Q2m)
+    # 2) NOAA MADIS NetCDF:
+    #    - WMO-grade research mesonets: T2m/Psfc/Q2m/U10m/V10m at finer 0.08 deg thinning
+    #    - Standard mesonets: T2m/Psfc only at 0.15 deg thinning (CWOP/backyard excluded)
     madis_ds = ("metar", "hfmetar", "maritime", "mesonet", "acars", "raob") if is_init_leg else (
         "hfmetar", "metar", "maritime", "mesonet", "acars"
     )
@@ -3659,6 +3664,8 @@ def build_leg_obs(
             datasets=madis_ds,
             window_min=half_win_min,
             mesonet_thin_deg=0.15,
+            mesonet_wmo_thin_deg=0.08,
+            mesonet_allow_wmo_q2m_wind=True,
             acars_thin_deg=0.35,
             acars_thin_dz_m=600.0,
             exclude_cwop=True,
@@ -3680,25 +3687,44 @@ def build_leg_obs(
             target_time_s=target_dt_s,
         )
         add_bins(buoy_r, seen_sfc, 0.02)
-        meso_r = dedup_surface_against(
-            [r for r in m_rows if r["station_id"].startswith("MESO_") and r["type"] in ("T2m", "Psfc")],
+        meso_wmo_r = dedup_surface_against(
+            [
+                r for r in m_rows
+                if r["station_id"].startswith("MESO_")
+                and r.get("mesonet_tier") == "wmo"
+                and r["type"] in ("T2m", "Psfc", "Q2m", "U10m", "V10m")
+            ],
             seen_sfc,
             0.02,
             target_time_s=target_dt_s,
         )
-        add_bins(meso_r, seen_sfc, 0.02)
+        add_bins(meso_wmo_r, seen_sfc, 0.02)
+        meso_std_r = dedup_surface_against(
+            [
+                r for r in m_rows
+                if r["station_id"].startswith("MESO_")
+                and r.get("mesonet_tier") != "wmo"
+                and r["type"] in ("T2m", "Psfc")
+            ],
+            seen_sfc,
+            0.02,
+            target_time_s=target_dt_s,
+        )
+        add_bins(meso_std_r, seen_sfc, 0.02)
+        meso_r = meso_wmo_r + meso_std_r
         ua_r = [r for r in m_rows if r["station_id"].startswith(("ACARS_", "RAOB_"))]
         for grp in (metar_r, buoy_r, meso_r, ua_r):
             all_rows.extend(grp)
         print(
             f"  [{name}] MADIS: metar={len(metar_r):,}, buoy={len(buoy_r):,}, "
-            f"meso={len(meso_r):,}, acars/raob={len(ua_r):,}",
+            f"meso={len(meso_r):,} (wmo={len(meso_wmo_r):,}), acars/raob={len(ua_r):,}",
             flush=True,
         )
     except Exception as exc:
         print(f"  [{name}] MADIS skipped ({exc})", flush=True)
 
-    # 2b) NOAA MADIS GPS-IPW (ground-based GNSS precipitable water)
+    # 2b) NOAA MADIS GPS-IPW + live AWS S3 GOES-19/18 ABI-L2-TPWF (ObsType::IPW) fallback
+    ipw: list[dict] = []
     try:
         ipw = fetch_gps_ipw_obs(bbox, cycle_utc=t_end, window_min=30, cache_dir=cache_madis)
         if ipw:
@@ -3709,6 +3735,20 @@ def build_leg_obs(
         print(f"  [{name}] GPS-IPW: {len(ipw):,} rows", flush=True)
     except Exception as exc:
         print(f"  [{name}] GPS-IPW skipped ({exc})", flush=True)
+
+    if not ipw:
+        try:
+            goes_tpw = fetch_goes_tpw_obs(
+                bbox, cycle_utc=t_end, thin_deg=0.45, window_min=25, cache_dir=cache_goes
+            )
+            if goes_tpw:
+                dt_shift = (t_end - center).total_seconds()
+                for r in goes_tpw:
+                    r["time_s"] = float(r.get("time_s", 0.0)) + dt_shift
+                all_rows.extend(goes_tpw)
+            print(f"  [{name}] GOES E+W Full-Disk TPW (IPW): {len(goes_tpw):,} rows", flush=True)
+        except Exception as exc:
+            print(f"  [{name}] GOES TPW skipped ({exc})", flush=True)
 
     # 3) NEXRAD WSR-88D 147-site VAD wind profiles
     try:
@@ -3746,8 +3786,10 @@ def build_leg_obs(
     except Exception as exc:
         print(f"  [{name}] GOES AMV skipped ({exc})", flush=True)
 
-    # 5) Wave 5.1 Satellite Sounders: COSMIC-2 GPS-RO + NOAA-20/21/SNPP ATMS Microwave
-    if enable_w51:
+    # 5) Wave 5.1 Satellite Sounders (independently toggleable: GPS-RO vs fast AWS S3 ATMS)
+    run_gpsro = enable_w51 if enable_gpsro is None else bool(enable_gpsro)
+    run_atms = enable_w51 if enable_atms is None else bool(enable_atms)
+    if run_gpsro:
         try:
             gpsro_cache = cache_dir / "gpsro"
             sat_obs_dir = (case_dir if case_dir is not None else (cache_dir.parent / "case")) / "raw_grib" / "sat_obs"
@@ -3768,6 +3810,7 @@ def build_leg_obs(
             print(f"  [{name}] W5.1 GPS-RO: {len(ro):,} rows", flush=True)
         except Exception as exc:
             print(f"  [{name}] W5.1 GPS-RO skipped ({exc})", flush=True)
+    if run_atms:
         try:
             mw = fetch_microwave_obs(
                 bbox,
@@ -3946,7 +3989,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--driver-cache-dir", default=None, help="Optional shared cache directory for global raw driver GRIB2 files")
     ap.add_argument("--no-surface-analysis", action="store_true")
-    ap.add_argument("--no-w51", action="store_true")
+    ap.add_argument(
+        "--no-w51",
+        action="store_true",
+        help="Disable both Wave 5.1 GPS-RO and ATMS microwave sounders (backward-compatible umbrella flag)",
+    )
+    ap.add_argument(
+        "--no-gpsro",
+        action="store_true",
+        help="Disable COSMIC-2 GPS-RO profiles while keeping fast AWS S3 ATMS enabled",
+    )
+    ap.add_argument(
+        "--no-atms",
+        action="store_true",
+        help="Disable NOAA-20/21/SNPP ATMS microwave radiance ingestion",
+    )
     return ap
 
 
@@ -4011,6 +4068,8 @@ def main() -> int:
         obs_csv = obs_dir / f"obs_hr_{tag}.csv"
         rad_nc = rad_dir / f"mrms_{tag}.nc"
 
+        enable_gpsro = (not args.no_w51) and (not args.no_gpsro)
+        enable_atms = (not args.no_w51) and (not args.no_atms)
         build_leg_obs(
             f"leg{h}_{tag}",
             bbox,
@@ -4020,6 +4079,8 @@ def main() -> int:
             cache_dir,
             is_init_leg=(h == 0),
             enable_w51=not args.no_w51,
+            enable_gpsro=enable_gpsro,
+            enable_atms=enable_atms,
             case_dir=case_dir,
         )
 
@@ -4089,6 +4150,8 @@ def main() -> int:
         "driver": used_driver,
         "boost_start_utc": cycle_iso,
         "free_forecast_start_utc": (t0_cycle + timedelta(hours=args.boost_hours)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "lh_iau_subhourly_mode": args.lh_iau_subhourly_mode,
+        "lh_iau_subhourly_step_min": int(args.lh_iau_subhourly_step_min),
         "legs": legs,
     }
     manifest_path = out_dir / "boost_manifest.json"
