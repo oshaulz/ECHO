@@ -577,62 +577,73 @@ def write_echo_init(path: Path, preset, fields: dict, *, dataset_cls=None) -> No
     ds_opener = dataset_cls if dataset_cls is not None else Dataset
     if ds_opener is None:
         raise RuntimeError("netCDF4 package is required to write echo_init.nc")
-    with ds_opener(str(path), "w", format="NETCDF4") as nc:
-        nc.createDimension("z", preset.nz)
-        nc.createDimension("y", preset.ny)
-        nc.createDimension("x", preset.nx)
+    use_atomic = (dataset_cls is None)
+    write_path = path.with_name(f"{path.name}.tmp.{os.getpid()}") if use_atomic else path
+    try:
+        with ds_opener(str(write_path), "w", format="NETCDF4") as nc:
+            nc.createDimension("z", preset.nz)
+            nc.createDimension("y", preset.ny)
+            nc.createDimension("x", preset.nx)
 
-        nc.dx = float(preset.dx)
-        nc.dy = float(preset.dy)
-        nc.z_top = float(preset.z_top)
-        nc.dz_stretch = float(preset.dz_stretch)
-        nc.ref_lat = float(preset.ref_lat)
-        nc.ref_lon = float(preset.ref_lon)
-        nc.truelat1 = float(preset.truelat1)
-        nc.truelat2 = float(preset.truelat2)
-        nc.day_of_year = float(fields["day_of_year"])
-        nc.utc_hour = float(fields["utc_hour"])
-        nc.p_sfc_ref = 100000.0
-        nc.valid_time_utc = str(fields["valid_time_utc"])
-        nc.source_model = str(fields["source_model"])
-        nc.v532_snow_init = 1
-        nc.v536_snow_init = 1
-        nc.v537_init_repaired = 1
-        nc.v538_init_repaired = 1
-        nc.v539_init_repaired = 1
-        nc.v540_grid_z10 = 1
-        nc.v540_init_repaired = 1
-        nc.v541_init_repaired = 1
-        if int(fields.get("v537_smap_stamped", 0)) == 1:
-            nc.v537_smap_stamped = 1
-        if int(fields.get("v534_coastal_mask", 1)) == 1:
-            nc.v534_coastal_mask = 1
-        if int(fields.get("v535_binary_coast", 0)) == 1 and int(fields.get("v534_coastal_mask", 1)) != 1:
-            nc.v535_binary_coast = 1
+            nc.dx = float(preset.dx)
+            nc.dy = float(preset.dy)
+            nc.z_top = float(preset.z_top)
+            nc.dz_stretch = float(preset.dz_stretch)
+            nc.ref_lat = float(preset.ref_lat)
+            nc.ref_lon = float(preset.ref_lon)
+            nc.truelat1 = float(preset.truelat1)
+            nc.truelat2 = float(preset.truelat2)
+            nc.day_of_year = float(fields["day_of_year"])
+            nc.utc_hour = float(fields["utc_hour"])
+            nc.p_sfc_ref = 100000.0
+            nc.valid_time_utc = str(fields["valid_time_utc"])
+            nc.source_model = str(fields["source_model"])
+            nc.v532_snow_init = 1
+            nc.v536_snow_init = 1
+            nc.v537_init_repaired = 1
+            nc.v538_init_repaired = 1
+            nc.v539_init_repaired = 1
+            nc.v540_grid_z10 = 1
+            nc.v540_init_repaired = 1
+            nc.v541_init_repaired = 1
+            if int(fields.get("v537_smap_stamped", 0)) == 1:
+                nc.v537_smap_stamped = 1
+            if int(fields.get("v534_coastal_mask", 1)) == 1:
+                nc.v534_coastal_mask = 1
+            if int(fields.get("v535_binary_coast", 0)) == 1 and int(fields.get("v534_coastal_mask", 1)) != 1:
+                nc.v535_binary_coast = 1
 
-        for v3 in ("u", "v", "theta", "qv", "pi_p", "q_smoke"):
-            if v3 in fields:
-                var = nc.createVariable(v3, "f4", ("z", "y", "x"))
-                var[:] = fields[v3].astype(np.float32)
+            for v3 in ("u", "v", "theta", "qv", "pi_p", "q_smoke"):
+                if v3 in fields:
+                    var = nc.createVariable(v3, "f4", ("z", "y", "x"))
+                    var[:] = fields[v3].astype(np.float32)
 
-        for v2 in (
-            "h_topo", "sigma_h", "land_mask", "sst", "ice_frac", "p_sfc",
-            "z0_land", "albedo_land", "emiss_land", "soil_avail",
-            "slope_x", "slope_y", "sky_view",
-            "gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type",
-            "snow_swe", "snow_depth", "snow_cover", "t_snow0", "t_snow1",
-            "t_lake_ml", "h_ice", "t_skin", "t2m", "q2m", "u10m", "v10m",
-        ):
-            if v2 in fields:
-                var = nc.createVariable(v2, "f4", ("y", "x"))
-                var[:] = fields[v2].astype(np.float32)
+            for v2 in (
+                "h_topo", "sigma_h", "land_mask", "sst", "ice_frac", "p_sfc",
+                "z0_land", "albedo_land", "emiss_land", "soil_avail",
+                "slope_x", "slope_y", "sky_view",
+                "gvf", "forest_frac", "urban_frac", "lake_depth", "soil_type",
+                "snow_swe", "snow_depth", "snow_cover", "t_snow0", "t_snow1",
+                "t_lake_ml", "h_ice", "t_skin", "t2m", "q2m", "u10m", "v10m",
+            ):
+                if v2 in fields:
+                    var = nc.createVariable(v2, "f4", ("y", "x"))
+                    var[:] = fields[v2].astype(np.float32)
 
-        if "t_soil" in fields or "q_soil" in fields:
-            nc.createDimension("soil", 4)
-            for vs in ("t_soil", "q_soil"):
-                if vs in fields:
-                    var = nc.createVariable(vs, "f4", ("soil", "y", "x"))
-                    var[:] = fields[vs].astype(np.float32)
+            if "t_soil" in fields or "q_soil" in fields:
+                nc.createDimension("soil", 4)
+                for vs in ("t_soil", "q_soil"):
+                    if vs in fields:
+                        var = nc.createVariable(vs, "f4", ("soil", "y", "x"))
+                        var[:] = fields[vs].astype(np.float32)
+        if use_atomic:
+            if path.is_symlink():
+                path.unlink()
+            write_path.replace(path)
+    except BaseException:
+        if use_atomic:
+            write_path.unlink(missing_ok=True)
+        raise
 
 
 def stamp_v5_static_geo(
@@ -784,23 +795,34 @@ def collect_wave5_sat_obs(
 def write_echo_lbc(path: Path, preset, times_s: list[float], slices: list[dict[str, np.ndarray]]) -> None:
     if Dataset is None:
         raise RuntimeError("netCDF4 package is required to write echo_lbc.nc")
-    with Dataset(str(path), "w", format="NETCDF4") as nc:
-        nc.createDimension("time", len(times_s))
-        nc.createDimension("z", preset.nz)
-        nc.createDimension("y", preset.ny)
-        nc.createDimension("x", preset.nx)
-        nc.z_top = float(preset.z_top)
-        nc.dz_stretch = float(preset.dz_stretch)
-        nc.v540_grid_z10 = 1
+    tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    try:
+        with Dataset(str(tmp_path), "w", format="NETCDF4") as nc:
+            nc.createDimension("time", len(times_s))
+            nc.createDimension("z", preset.nz)
+            nc.createDimension("y", preset.ny)
+            nc.createDimension("x", preset.nx)
+            nc.z_top = float(preset.z_top)
+            nc.dz_stretch = float(preset.dz_stretch)
+            nc.v540_grid_z10 = 1
 
-        vt = nc.createVariable("time_s", "f8", ("time",))
-        vt[:] = np.asarray(times_s, dtype=np.float64)
+            vt = nc.createVariable("time_s", "f8", ("time",))
+            vt[:] = np.asarray(times_s, dtype=np.float64)
 
-        lbc_vars = ("u", "v", "theta", "qv", "pi_p") if (slices and "pi_p" in slices[0]) else ("u", "v", "theta", "qv")
-        for name in lbc_vars:
-            var = nc.createVariable(name, "f4", ("time", "z", "y", "x"))
-            for ti, sl in enumerate(slices):
-                var[ti] = sl[name].astype(np.float32)
+            lbc_vars = ("u", "v", "theta", "qv", "pi_p") if (slices and all("pi_p" in sl for sl in slices)) else ("u", "v", "theta", "qv")
+            for name in lbc_vars:
+                var = nc.createVariable(name, "f4", ("time", "z", "y", "x"))
+                for ti, sl in enumerate(slices):
+                    arr = np.asarray(sl[name], dtype=np.float32)
+                    if not np.isfinite(arr).all() or float(np.max(np.abs(arr))) >= 1.0e10:
+                        raise ValueError(f"Non-finite or fill value in LBC '{name}' slice {ti}")
+                    var[ti] = arr
+        if path.is_symlink():
+            path.unlink()
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _conform_compact_lbc_slice_rim(
@@ -921,53 +943,65 @@ def write_echo_compact_lbc(
     nxs = int(packed[0]["nx_syn"])
     nys = int(packed[0]["ny_syn"])
 
-    with Dataset(str(path), "w", format="NETCDF4") as nc:
-        nc.createDimension("time", len(times_s))
-        nc.createDimension("z", preset.nz)
-        nc.createDimension("y_e", preset.ny)
-        nc.createDimension("x_e", preset.nx)
-        nc.createDimension("y_syn", nys)
-        nc.createDimension("x_syn", nxs)
-        if nr > 0:
-            nc.createDimension("rim", nr)
-
-        nc.format = "ECHO_COMPACT_LBC_V1"
-        nc.source_model = str(source_model)
-        nc.nx_e = int(preset.nx)
-        nc.ny_e = int(preset.ny)
-        nc.nz = int(preset.nz)
-        nc.n_rim = int(nr)
-        nc.nx_syn = int(nxs)
-        nc.ny_syn = int(nys)
-        nc.dx_e = float(preset.dx)
-        nc.dy_e = float(preset.dy)
-        nc.z_top = float(preset.z_top)
-        nc.dz_stretch = float(preset.dz_stretch)
-        nc.v540_grid_z10 = 1
-
-        vt = nc.createVariable("time_s", "f8", ("time",))
-        vt[:] = np.asarray(times_s, dtype=np.float64)
-
-        compact_vars = ["u", "v", "theta", "qv"]
-        if packed and "theta_p_syn" in packed[0]:
-            compact_vars.append("theta_p")
-            nc.has_theta_p = 1
-        if packed and "pi_p_syn" in packed[0]:
-            compact_vars.append("pi_p")
-        for name in compact_vars:
-            vs = nc.createVariable(f"{name}_syn", "f4", ("time", "z", "y_syn", "x_syn"), zlib=True, complevel=1)
-            for ti, pk in enumerate(packed):
-                vs[ti] = pk[f"{name}_syn"]
+    tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    try:
+        with Dataset(str(tmp_path), "w", format="NETCDF4") as nc:
+            nc.createDimension("time", len(times_s))
+            nc.createDimension("z", preset.nz)
+            nc.createDimension("y_e", preset.ny)
+            nc.createDimension("x_e", preset.nx)
+            nc.createDimension("y_syn", nys)
+            nc.createDimension("x_syn", nxs)
             if nr > 0:
-                vw = nc.createVariable(f"{name}_west", "f4", ("time", "z", "y_e", "rim"), zlib=True, complevel=1)
-                ve = nc.createVariable(f"{name}_east", "f4", ("time", "z", "y_e", "rim"), zlib=True, complevel=1)
-                vs2 = nc.createVariable(f"{name}_south", "f4", ("time", "z", "rim", "x_e"), zlib=True, complevel=1)
-                vn = nc.createVariable(f"{name}_north", "f4", ("time", "z", "rim", "x_e"), zlib=True, complevel=1)
+                nc.createDimension("rim", nr)
+
+            nc.format = "ECHO_COMPACT_LBC_V1"
+            nc.source_model = str(source_model)
+            nc.nx_e = int(preset.nx)
+            nc.ny_e = int(preset.ny)
+            nc.nz = int(preset.nz)
+            nc.n_rim = int(nr)
+            nc.nx_syn = int(nxs)
+            nc.ny_syn = int(nys)
+            nc.dx_e = float(preset.dx)
+            nc.dy_e = float(preset.dy)
+            nc.z_top = float(preset.z_top)
+            nc.dz_stretch = float(preset.dz_stretch)
+            nc.v540_grid_z10 = 1
+
+            vt = nc.createVariable("time_s", "f8", ("time",))
+            vt[:] = np.asarray(times_s, dtype=np.float64)
+
+            compact_vars = ["u", "v", "theta", "qv"]
+            if packed and all("theta_p_syn" in pk for pk in packed):
+                compact_vars.append("theta_p")
+                nc.has_theta_p = 1
+            if packed and all("pi_p_syn" in pk for pk in packed):
+                compact_vars.append("pi_p")
+            for name in compact_vars:
+                vs = nc.createVariable(f"{name}_syn", "f4", ("time", "z", "y_syn", "x_syn"), zlib=True, complevel=1)
                 for ti, pk in enumerate(packed):
-                    vw[ti] = pk[f"{name}_west"]
-                    ve[ti] = pk[f"{name}_east"]
-                    vs2[ti] = pk[f"{name}_south"]
-                    vn[ti] = pk[f"{name}_north"]
+                    arr_s = np.asarray(pk[f"{name}_syn"], dtype=np.float32)
+                    if not np.isfinite(arr_s).all() or float(np.max(np.abs(arr_s))) >= 1.0e10:
+                        raise ValueError(f"Non-finite or fill value in compact LBC '{name}_syn' slice {ti}")
+                    vs[ti] = arr_s
+                if nr > 0:
+                    vw = nc.createVariable(f"{name}_west", "f4", ("time", "z", "y_e", "rim"), zlib=True, complevel=1)
+                    ve = nc.createVariable(f"{name}_east", "f4", ("time", "z", "y_e", "rim"), zlib=True, complevel=1)
+                    vs2 = nc.createVariable(f"{name}_south", "f4", ("time", "z", "rim", "x_e"), zlib=True, complevel=1)
+                    vn = nc.createVariable(f"{name}_north", "f4", ("time", "z", "rim", "x_e"), zlib=True, complevel=1)
+                    for ti, pk in enumerate(packed):
+                        for side, vobj in (("west", vw), ("east", ve), ("south", vs2), ("north", vn)):
+                            arr_r = np.asarray(pk[f"{name}_{side}"], dtype=np.float32)
+                            if not np.isfinite(arr_r).all() or float(np.max(np.abs(arr_r))) >= 1.0e10:
+                                raise ValueError(f"Non-finite or fill value in compact LBC '{name}_{side}' slice {ti}")
+                            vobj[ti] = arr_r
+        if path.is_symlink():
+            path.unlink()
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def resolve_driver_cycle_offset(driver: str, cycle_utc: datetime) -> tuple[datetime, int]:
@@ -1135,14 +1169,26 @@ def _load_compatible_existing_lbc_slices(
                         return {}
                     for ti, ts in enumerate(ts_arr):
                         pk: dict[str, Any] = {"n_rim": nr, "nx_syn": nxs, "ny_syn": nys}
+                        slice_ok = True
                         for vn in vnames:
-                            pk[f"{vn}_syn"] = np.asarray(f[f"{vn}_syn"][ti], dtype=np.float32)
+                            arr_s = np.asarray(f[f"{vn}_syn"][ti], dtype=np.float32)
+                            if not np.isfinite(arr_s).all() or float(np.max(np.abs(arr_s))) >= 1.0e10:
+                                slice_ok = False
+                                break
+                            pk[f"{vn}_syn"] = arr_s
                             if nr > 0:
                                 for side in ("west", "east", "south", "north"):
-                                    pk[f"{vn}_{side}"] = np.asarray(f[f"{vn}_{side}"][ti], dtype=np.float32)
-                        out[int(round(float(ts)))] = _conform_compact_lbc_slice_rim(
-                            pk, int(n_rim), int(preset.ny), int(preset.nx)
-                        )
+                                    arr_r = np.asarray(f[f"{vn}_{side}"][ti], dtype=np.float32)
+                                    if not np.isfinite(arr_r).all() or float(np.max(np.abs(arr_r))) >= 1.0e10:
+                                        slice_ok = False
+                                        break
+                                    pk[f"{vn}_{side}"] = arr_r
+                                if not slice_ok:
+                                    break
+                        if slice_ok:
+                            out[int(round(float(ts)))] = _conform_compact_lbc_slice_rim(
+                                pk, int(n_rim), int(preset.ny), int(preset.nx)
+                            )
                 else:
                     if tuple(f["u"].shape[1:]) != (int(preset.nz), int(preset.ny), int(preset.nx)):
                         return {}
@@ -1150,13 +1196,22 @@ def _load_compatible_existing_lbc_slices(
                     if not {"u", "v", "theta", "qv"}.issubset(vnames):
                         return {}
                     for ti, ts in enumerate(ts_arr):
-                        out[int(round(float(ts)))] = {
-                            vn: np.asarray(f[vn][ti], dtype=np.float32) for vn in vnames
-                        }
+                        sl_ok = True
+                        sl_dict: dict[str, Any] = {}
+                        for vn in vnames:
+                            arr = np.asarray(f[vn][ti], dtype=np.float32)
+                            if not np.isfinite(arr).all() or float(np.max(np.abs(arr))) >= 1.0e10:
+                                sl_ok = False
+                                break
+                            sl_dict[vn] = arr
+                        if sl_ok:
+                            out[int(round(float(ts)))] = sl_dict
         except ImportError:
             if Dataset is None:
                 return {}
             with Dataset(str(lbc_nc), "r") as ds:
+                if hasattr(ds, "set_auto_mask"):
+                    ds.set_auto_mask(False)
                 src_str = str(getattr(ds, "source_model", "") or "")
                 fmt_str = str(getattr(ds, "format", "") or "")
                 if expected_src_prefix and src_str and not src_str.upper().startswith(expected_src_prefix.upper()):
@@ -1181,14 +1236,26 @@ def _load_compatible_existing_lbc_slices(
                         return {}
                     for ti, ts in enumerate(ts_arr):
                         pk = {"n_rim": nr, "nx_syn": nxs, "ny_syn": nys}
+                        slice_ok = True
                         for vn in vnames:
-                            pk[f"{vn}_syn"] = np.asarray(ds.variables[f"{vn}_syn"][ti], dtype=np.float32)
+                            arr_s = np.asarray(ds.variables[f"{vn}_syn"][ti], dtype=np.float32)
+                            if not np.isfinite(arr_s).all() or float(np.max(np.abs(arr_s))) >= 1.0e10:
+                                slice_ok = False
+                                break
+                            pk[f"{vn}_syn"] = arr_s
                             if nr > 0:
                                 for side in ("west", "east", "south", "north"):
-                                    pk[f"{vn}_{side}"] = np.asarray(ds.variables[f"{vn}_{side}"][ti], dtype=np.float32)
-                        out[int(round(float(ts)))] = _conform_compact_lbc_slice_rim(
-                            pk, int(n_rim), int(preset.ny), int(preset.nx)
-                        )
+                                    arr_r = np.asarray(ds.variables[f"{vn}_{side}"][ti], dtype=np.float32)
+                                    if not np.isfinite(arr_r).all() or float(np.max(np.abs(arr_r))) >= 1.0e10:
+                                        slice_ok = False
+                                        break
+                                    pk[f"{vn}_{side}"] = arr_r
+                                if not slice_ok:
+                                    break
+                        if slice_ok:
+                            out[int(round(float(ts)))] = _conform_compact_lbc_slice_rim(
+                                pk, int(n_rim), int(preset.ny), int(preset.nx)
+                            )
                 else:
                     if tuple(ds.variables["u"].shape[1:]) != (int(preset.nz), int(preset.ny), int(preset.nx)):
                         return {}
@@ -1196,9 +1263,16 @@ def _load_compatible_existing_lbc_slices(
                     if not {"u", "v", "theta", "qv"}.issubset(vnames):
                         return {}
                     for ti, ts in enumerate(ts_arr):
-                        out[int(round(float(ts)))] = {
-                            vn: np.asarray(ds.variables[vn][ti], dtype=np.float32) for vn in vnames
-                        }
+                        sl_ok = True
+                        sl_dict = {}
+                        for vn in vnames:
+                            arr = np.asarray(ds.variables[vn][ti], dtype=np.float32)
+                            if not np.isfinite(arr).all() or float(np.max(np.abs(arr))) >= 1.0e10:
+                                sl_ok = False
+                                break
+                            sl_dict[vn] = arr
+                        if sl_ok:
+                            out[int(round(float(ts)))] = sl_dict
     except Exception:
         return {}
     return out

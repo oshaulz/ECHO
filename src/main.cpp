@@ -1205,10 +1205,11 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     //     in-process Boost Period shares the exact same LBC stream aligned with init start time.
     echo::io::LBCStreamer lbc;
     if (!lbc_path.empty()) {
-        if (lbc.open(lbc_path, *grid, mcfg.davies_width)) {
-            lbc.update(0.0, *ref, *state);
-            std::cout << "  LBC Stream: Opened " << lbc_path << " (" << lbc.num_times() << " time levels)\n";
+        if (!lbc.open(lbc_path, *grid, mcfg.davies_width) || !lbc.update(0.0, *ref, *state)) {
+            std::cerr << "[ECHO-GALE] ERROR: Failed to load valid LBC stream from " << lbc_path << "\n";
+            return 1;
         }
+        std::cout << "  LBC Stream: Opened " << lbc_path << " (" << lbc.num_times() << " time levels)\n";
     }
 
     // 6c. Optional In-Process Causal Sub-Hourly Pre-Forecast Boost Period with FGAT (--boost-manifest)
@@ -2788,10 +2789,11 @@ int run_real_case(int argc, char* argv[]) {
     // 6. Open optional time-varying Davies LBC streamer
     echo::io::LBCStreamer lbc;
     if (!lbc_path.empty()) {
-        if (lbc.open(lbc_path, *grid, mcfg.davies_width)) {
-            lbc.update(0.0, *ref, *state);
-            std::cout << "  LBC Stream: Opened " << lbc_path << " (" << lbc.num_times() << " time levels)\n";
+        if (!lbc.open(lbc_path, *grid, mcfg.davies_width) || !lbc.update(0.0, *ref, *state)) {
+            std::cerr << "[ECHO] ERROR: Failed to load valid LBC stream from " << lbc_path << "\n";
+            return 1;
         }
+        std::cout << "  LBC Stream: Opened " << lbc_path << " (" << lbc.num_times() << " time levels)\n";
     }
 
     // 7. Create CF-1.10 ensemble forecast writer & run forecast integration

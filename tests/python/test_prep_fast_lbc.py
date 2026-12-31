@@ -172,3 +172,107 @@ def test_compact_lbc_domains_and_notebook_driver_cache():
     assert "--driver-cache-dir" in src_all
     assert "driver_raw_cache" in src_all
     assert "H100" not in src_all
+
+
+def test_lbc_atomic_write_and_fill_value_guards(tmp_path, monkeypatch):
+    import pickle
+    from types import SimpleNamespace
+    import colab_v53_prep_boost as cpb
+    import echo_prep as ep
+
+    class _FakeVar:
+        def __init__(self, shape):
+            self._arr = np.full(shape, np.float32(9.96921e36), dtype=np.float32)
+            self.shape = shape
+            self.ndim = len(shape)
+
+        def __setitem__(self, key, val):
+            self._arr[key] = val
+
+        def __getitem__(self, key):
+            return self._arr[key]
+
+        def __len__(self):
+            return self._arr.shape[0]
+
+    class _FakeNCFile:
+        def __init__(self, path_str, mode="r", format=None):
+            self._path = Path(path_str)
+            self._mode = mode
+            self.dimensions = {}
+            self.variables = {}
+            self._attrs = {}
+            if mode in ("r", "r+"):
+                data = pickle.loads(self._path.read_bytes())
+                self.dimensions = data["dims"]
+                for k, arr in data["vars"].items():
+                    v = _FakeVar(arr.shape)
+                    v._arr = arr
+                    self.variables[k] = v
+                self._attrs = data["attrs"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            if self._mode in ("w", "r+"):
+                raw_vars = {k: v._arr for k, v in self.variables.items()}
+                self._path.write_bytes(pickle.dumps({"dims": self.dimensions, "vars": raw_vars, "attrs": self._attrs}))
+            return False
+
+        def set_auto_mask(self, flag):
+            pass
+
+        def createDimension(self, name, size):
+            self.dimensions[name] = int(size)
+
+        def createVariable(self, name, dtype, dims, **kwargs):
+            shape = tuple(self.dimensions[d] for d in dims)
+            v = _FakeVar(shape)
+            self.variables[name] = v
+            return v
+
+        def __setattr__(self, name, value):
+            if name in ("_path", "_mode", "dimensions", "variables", "_attrs"):
+                object.__setattr__(self, name, value)
+            else:
+                self._attrs[name] = value
+
+        def __getattr__(self, name):
+            if name in self._attrs:
+                return self._attrs[name]
+            raise AttributeError(name)
+
+    monkeypatch.setattr(ep, "Dataset", _FakeNCFile)
+
+    preset = SimpleNamespace(nx=16, ny=16, nz=4, dx=2000.0, dy=2000.0, z_top=12000.0, dz_stretch=1.5)
+    shape = (preset.nz, preset.ny, preset.nx)
+    sl0 = {
+        "u": np.ones(shape, dtype=np.float32) * 5.0,
+        "v": np.ones(shape, dtype=np.float32) * -3.0,
+        "theta": np.ones(shape, dtype=np.float32) * 290.0,
+        "theta_p": np.ones(shape, dtype=np.float32) * 1.5,
+        "qv": np.ones(shape, dtype=np.float32) * 0.005,
+        "pi_p": np.ones(shape, dtype=np.float32) * 0.001,
+    }
+    good_lbc = tmp_path / "echo_lbc.nc"
+    ep.write_echo_compact_lbc(good_lbc, preset, [0.0, 10800.0], [sl0, sl0], n_rim=4, stride_syn=4, source_model="GFS_0p25")
+    assert good_lbc.exists()
+    assert list(tmp_path.glob("echo_lbc.nc.tmp*")) == []
+    assert cpb.is_lbc_data_valid(good_lbc, dataset_cls=_FakeNCFile)
+
+    # Inject NC_FILL_FLOAT (9.96921e+36) into theta_p_west at t=0: must be rejected!
+    corrupt_lbc = tmp_path / "echo_lbc_corrupt.nc"
+    corrupt_lbc.write_bytes(good_lbc.read_bytes())
+    with _FakeNCFile(str(corrupt_lbc), "r+") as ds:
+        ds.variables["theta_p_west"][0] = np.float32(9.96921e36)
+    assert not cpb.is_lbc_data_valid(corrupt_lbc, dataset_cls=_FakeNCFile)
+
+    # Atomic write failure must leave no half-written target file or leftover .tmp file
+    bad_sl = dict(sl0)
+    bad_sl["theta_p"] = np.full(shape, np.float32(9.96921e36), dtype=np.float32)
+    aborted_lbc = tmp_path / "echo_lbc_aborted.nc"
+    with pytest.raises(ValueError, match="Non-finite or fill value"):
+        ep.write_echo_compact_lbc(aborted_lbc, preset, [0.0], [bad_sl], n_rim=4, stride_syn=4, source_model="GFS_0p25")
+    assert not aborted_lbc.exists()
+    assert list(tmp_path.glob("echo_lbc_aborted.nc.tmp*")) == []

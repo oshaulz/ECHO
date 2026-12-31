@@ -3062,6 +3062,82 @@ def lbc_needs_extension(
     return (not sufficient), n_times, max_h, req_min_times
 
 
+def is_lbc_data_valid(
+    lbc_nc: Path,
+    *,
+    dataset_cls=None,
+) -> bool:
+    """Return True iff `lbc_nc` has finite, non-fill (< 1e10) data across all LBC variables at t=0 and t=-1."""
+    import numpy as np
+
+    def _check_slice(arr) -> bool:
+        a = np.asarray(arr, dtype=np.float32)
+        return a.size > 0 and bool(np.isfinite(a).all()) and float(np.max(np.abs(a))) < 1.0e10
+
+    if dataset_cls is not None:
+        try:
+            with dataset_cls(str(lbc_nc), "r") as ds:
+                if hasattr(ds, "set_auto_mask"):
+                    ds.set_auto_mask(False)
+                if "time_s" not in ds.variables or len(ds.variables["time_s"]) == 0:
+                    return False
+                nt = len(ds.variables["time_s"])
+                t_idxs = (0,) if nt == 1 else (0, nt - 1)
+                found_var = False
+                for vname, var in ds.variables.items():
+                    if vname == "time_s" or getattr(var, "ndim", 0) < 3:
+                        continue
+                    found_var = True
+                    for ti in t_idxs:
+                        if not _check_slice(var[ti]):
+                            return False
+                return found_var
+        except Exception:
+            return False
+
+    if not lbc_nc.exists() or lbc_nc.stat().st_size < 1024:
+        return False
+    try:
+        import h5py
+        with h5py.File(str(lbc_nc), "r", locking=False) as f:
+            if "time_s" not in f or int(f["time_s"].shape[0]) == 0:
+                return False
+            nt = int(f["time_s"].shape[0])
+            t_idxs = (0,) if nt == 1 else (0, nt - 1)
+            found_var = False
+            for vname in f.keys():
+                if vname == "time_s":
+                    continue
+                dset = f[vname]
+                if not isinstance(dset, h5py.Dataset) or len(dset.shape) < 3:
+                    continue
+                found_var = True
+                for ti in t_idxs:
+                    if not _check_slice(dset[ti]):
+                        return False
+            return found_var
+    except Exception:
+        try:
+            import netCDF4 as nc4
+            with nc4.Dataset(str(lbc_nc), "r") as ds:
+                ds.set_auto_mask(False)
+                if "time_s" not in ds.variables or len(ds.variables["time_s"]) == 0:
+                    return False
+                nt = len(ds.variables["time_s"])
+                t_idxs = (0,) if nt == 1 else (0, nt - 1)
+                found_var = False
+                for vname, var in ds.variables.items():
+                    if vname == "time_s" or var.ndim < 3:
+                        continue
+                    found_var = True
+                    for ti in t_idxs:
+                        if not _check_slice(var[ti]):
+                            return False
+                return found_var
+        except Exception:
+            return False
+
+
 def is_v540_grid_z10_compatible(
     nc_path: Path,
     *,
@@ -3409,8 +3485,17 @@ def run_base_prep(
         else:
             ensure_v53_init_upgraded(repo_root, init_nc, domain, cycle_utc, cache_dir, enable_surface_analysis)
             lbc_z10_ok = lbc_nc.exists() and lbc_nc.stat().st_size > 1_000_000 and is_v540_grid_z10_compatible(lbc_nc)
+            lbc_data_ok = lbc_z10_ok and is_lbc_data_valid(lbc_nc)
+            if lbc_z10_ok and not lbc_data_ok:
+                print(
+                    f"[v540-prep] Corrupted/incomplete {lbc_nc.name} detected (contains fill or non-finite values) "
+                    f"-> removing and regenerating fresh {lbc_nc.name} while reusing {init_nc.name}...",
+                    flush=True,
+                )
+                lbc_nc.unlink(missing_ok=True)
+                lbc_z10_ok = False
             needs_ext, cur_n, cur_h, req_n = lbc_needs_extension(lbc_nc, driver, total_hours)
-            if lbc_z10_ok and not needs_ext:
+            if lbc_z10_ok and lbc_data_ok and not needs_ext:
                 print(
                     f"[v540-prep] Reusing v540_grid_z10=1 {init_nc.name} & {lbc_nc.name} in {case_dir} "
                     f"(LBC covers {cur_h:.1f}h / {cur_n} slices >= {total_hours}h)",

@@ -1134,25 +1134,41 @@ struct RawCompactLBC {
     double sy = 0.0, sx = 0.0;
     std::vector<float> syn, west, east, south, north;
 
+    static bool validate_buf(const std::vector<float>& buf, const char* label, int tidx) {
+        for (size_t idx = 0; idx < buf.size(); ++idx) {
+            const float v = buf[idx];
+            if (!std::isfinite(v) || std::fabs(v) >= 1.0e10f) {
+                std::cerr << "[ECHO IO] Corrupted/incomplete LBC variable '" << label
+                          << "' at time slice " << tidx << " (value=" << v
+                          << "; likely truncated NetCDF fill value — rebuild echo_lbc.nc)\n";
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool read(int ncid, int v_syn, int v_west, int v_east, int v_south, int v_north,
-              int tidx, int nz_in, int ny_in, int nx_in, int nys, int nxs, int nrim) {
+              int tidx, int nz_in, int ny_in, int nx_in, int nys, int nxs, int nrim,
+              const char* var_name = "lbc") {
         if (v_syn < 0) return false;
         nz = nz_in; ny = ny_in; nx = nx_in; ny_syn = nys; nx_syn = nxs; n_rim = nrim;
         sy = (ny > 1 && ny_syn > 1) ? static_cast<double>(ny_syn - 1) / static_cast<double>(ny - 1) : 0.0;
         sx = (nx > 1 && nx_syn > 1) ? static_cast<double>(nx_syn - 1) / static_cast<double>(nx - 1) : 0.0;
 
-        auto get4 = [&](int vid, size_t d1, size_t d2, std::vector<float>& buf) -> bool {
+        auto get4 = [&](int vid, size_t d1, size_t d2, std::vector<float>& buf, const char* part) -> bool {
             buf.resize(static_cast<size_t>(nz) * d1 * d2);
             size_t st[4] = {static_cast<size_t>(tidx), 0, 0, 0};
             size_t ct[4] = {1, static_cast<size_t>(nz), d1, d2};
-            return nc_get_vara_float(ncid, vid, st, ct, buf.data()) == NC_NOERR;
+            if (nc_get_vara_float(ncid, vid, st, ct, buf.data()) != NC_NOERR) return false;
+            std::string lbl = std::string(var_name) + "_" + part;
+            return validate_buf(buf, lbl.c_str(), tidx);
         };
-        if (!get4(v_syn, static_cast<size_t>(ny_syn), static_cast<size_t>(nx_syn), syn)) return false;
+        if (!get4(v_syn, static_cast<size_t>(ny_syn), static_cast<size_t>(nx_syn), syn, "syn")) return false;
         if (n_rim > 0) {
-            if (v_west >= 0 && !get4(v_west, static_cast<size_t>(ny), static_cast<size_t>(n_rim), west)) return false;
-            if (v_east >= 0 && !get4(v_east, static_cast<size_t>(ny), static_cast<size_t>(n_rim), east)) return false;
-            if (v_south >= 0 && !get4(v_south, static_cast<size_t>(n_rim), static_cast<size_t>(nx), south)) return false;
-            if (v_north >= 0 && !get4(v_north, static_cast<size_t>(n_rim), static_cast<size_t>(nx), north)) return false;
+            if (v_west >= 0 && !get4(v_west, static_cast<size_t>(ny), static_cast<size_t>(n_rim), west, "west")) return false;
+            if (v_east >= 0 && !get4(v_east, static_cast<size_t>(ny), static_cast<size_t>(n_rim), east, "east")) return false;
+            if (v_south >= 0 && !get4(v_south, static_cast<size_t>(n_rim), static_cast<size_t>(nx), south, "south")) return false;
+            if (v_north >= 0 && !get4(v_north, static_cast<size_t>(n_rim), static_cast<size_t>(nx), north, "north")) return false;
         }
         return true;
     }
@@ -2695,18 +2711,19 @@ bool LBCStreamer::load_slice_to_host_(int tidx, const ReferenceState::HostRefVie
     std::lock_guard<std::recursive_mutex> lk(netcdf_io_mutex());
     if (is_compact_) {
         if (!cu.read(ncid_, cv_u_.syn, cv_u_.west, cv_u_.east, cv_u_.south, cv_u_.north,
-                     tidx, nz, ny, nx, ny_syn_, nx_syn_, n_rim_) ||
+                     tidx, nz, ny, nx, ny_syn_, nx_syn_, n_rim_, "u") ||
             !cv.read(ncid_, cv_v_.syn, cv_v_.west, cv_v_.east, cv_v_.south, cv_v_.north,
-                     tidx, nz, ny, nx, ny_syn_, nx_syn_, n_rim_) ||
+                     tidx, nz, ny, nx, ny_syn_, nx_syn_, n_rim_, "v") ||
             !cth.read(ncid_, cv_th_.syn, cv_th_.west, cv_th_.east, cv_th_.south, cv_th_.north,
-                      tidx, nz, ny, nx, ny_syn_, nx_syn_, n_rim_) ||
+                      tidx, nz, ny, nx, ny_syn_, nx_syn_, n_rim_, th_is_pert_ ? "theta_p" : "theta") ||
             !cqv.read(ncid_, cv_qv_.syn, cv_qv_.west, cv_qv_.east, cv_qv_.south, cv_qv_.north,
-                      tidx, nz, ny, nx, ny_syn_, nx_syn_, n_rim_)) {
+                      tidx, nz, ny, nx, ny_syn_, nx_syn_, n_rim_, "qv")) {
             return false;
         }
         if (cv_pi_.syn >= 0) {
             has_pi = cpi.read(ncid_, cv_pi_.syn, cv_pi_.west, cv_pi_.east, cv_pi_.south, cv_pi_.north,
-                              tidx, nz, ny, nx, ny_syn_, nx_syn_, n_rim_);
+                              tidx, nz, ny, nx, ny_syn_, nx_syn_, n_rim_, "pi_p");
+            if (!has_pi) return false;
         }
     } else {
         size_t n3 = static_cast<size_t>(nz) * ny * nx;
@@ -2722,9 +2739,18 @@ bool LBCStreamer::load_slice_to_host_(int tidx, const ReferenceState::HostRefVie
             nc_get_vara_float(ncid_, v_qv_, start, count, sqv.data()) != NC_NOERR) {
             return false;
         }
+        if (!RawCompactLBC::validate_buf(su, "u", tidx) ||
+            !RawCompactLBC::validate_buf(sv, "v", tidx) ||
+            !RawCompactLBC::validate_buf(sth, "theta", tidx) ||
+            !RawCompactLBC::validate_buf(sqv, "qv", tidx)) {
+            return false;
+        }
         if (v_pi_ >= 0) {
             spi.resize(n3);
             has_pi = (nc_get_vara_float(ncid_, v_pi_, start, count, spi.data()) == NC_NOERR);
+            if (has_pi && !RawCompactLBC::validate_buf(spi, "pi_p", tidx)) {
+                return false;
+            }
         }
     }
     } // unlock netcdf_io_mutex()
