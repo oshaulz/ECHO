@@ -9,6 +9,9 @@ namespace echo::radiation {
 constexpr int RAD_MAX_NZ = 128;
 constexpr Real SIGMA_SB = Real(5.670374419e-8);  // Stefan-Boltzmann constant [W m^-2 K^-4]
 constexpr Real SOLAR_S0 = Real(1361.0);          // Total solar irradiance [W m^-2]
+// Cloud-fraction Exp-Random overlap decorrelation length for 2 km CRM resolution [m]
+// (larger than 50-100 km GCM L_cf ~ 2000 m; condensate overlap uses alpha_i = alpha_cf^2 -> L_i = 2750 m).
+constexpr Real CLOUD_OVERLAP_DECORR_M = Real(5500.0);
 
 // Wave 3.3B calibrated biomass-burning wildfire smoke radiative parameters (Reid et al. 2005 / HRRR-Smoke):
 //   - Mass extinction efficiency at 550 nm: 5.0 m^2/g = 5000 m^2/kg
@@ -109,6 +112,12 @@ ECHO_INLINE Real rad_fast_exp(Real x) {
     if constexpr (sizeof(Real) == sizeof(float)) return __expf(static_cast<float>(x));
 #endif
     return Kokkos::exp(x);
+}
+
+// Shared Exp-Random cloud-fraction overlap decorrelation factor alpha_cf = exp(-dz / L_cf)
+// used identically by both SW total cloud fraction (C_tot) and LW 3-stream Tripleclouds overlap.
+ECHO_INLINE Real cloud_overlap_alpha(Real dz_mid) {
+    return rad_fast_exp(-dz_mid / CLOUD_OVERLAP_DECORR_M);
 }
 
 ECHO_INLINE Real rad_fast_log(Real x) {
@@ -1335,7 +1344,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
         thl_c = thl_p; qt_c = qt_p; thv_c = thv_p;
     }
 
-    // Exponential-Random (Hogan & Illingworth 2000, L_cf = 2000 m) total column cloud fraction C_tot
+    // Exponential-Random (CRM L_cf = 5500 m) total column cloud fraction C_tot
     Real clear_tot = Real(1.0);
     Real c_above = Real(0.0);
     for (int k = nz - 1; k >= 0; --k) {
@@ -1344,7 +1353,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
             Real c_comb = ck;
             if (k + 1 < nz && c_above > Real(0.0)) {
                 const Real dz_mid = Real(0.5) * (col.dz_s(k) + col.dz_s(k + 1));
-                const Real alpha  = rad_fast_exp(-dz_mid / Real(2000.0));
+                const Real alpha  = cloud_overlap_alpha(dz_mid);
                 const Real c_max  = Kokkos::max(c_above, ck);
                 const Real c_rnd  = c_above + ck - c_above * ck;
                 c_comb = alpha * c_max + (Real(1.0) - alpha) * c_rnd;
@@ -1568,7 +1577,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
 
     // 2. Longwave (LW) 5-Band x 2-Term Correlated-k Solver:
     //    - Clear-sky fast path (c_tot <= 1e-6): 0-ULP preserved
-    //    - Cloudy path: 3-stream Tripleclouds with Exp-Random overlap (L_cf=2000m, L_i=1000m)
+    //    - Cloudy path: 3-stream Tripleclouds with Exp-Random overlap (L_cf=5500m, L_i=2750m)
     //      and Cloud-Only Linear-in-tau Planck weighting (ck > 1e-4 only).
     const bool col_is_clear = (c_tot <= Real(1.0e-6));
     for (int k = 0; k < nz; ++k) {
@@ -1593,7 +1602,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
         for (int k = 0; k < nz; ++k) {
             if (k + 1 < nz) {
                 const Real dz_mid = Real(0.5) * (col.dz_s(k) + col.dz_s(k + 1));
-                scr.sw_c(k) = rad_fast_exp(-dz_mid / Real(2000.0));
+                scr.sw_c(k) = cloud_overlap_alpha(dz_mid);
             } else {
                 scr.sw_c(k) = Real(0.0);
             }
@@ -1728,7 +1737,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                 }
             } else {
                 // Cloudy column: 3-stream Tripleclouds (Clear, Thin c1, Thick c2) with conservative
-                // Exp-Random overlap (L_cf = 2000 m, L_i = 1000 m) & cloud-only linear-in-tau (ck > 1e-4).
+                // Exp-Random overlap (L_cf = 5500 m, L_i = 2750 m) & cloud-only linear-in-tau (ck > 1e-4).
                 Real f_dn_clr = Real(0.0);
                 Real f_dn_c1  = Real(0.0);
                 Real f_dn_c2  = Real(0.0);

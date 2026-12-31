@@ -7025,6 +7025,271 @@ void test_sleve_qv_slope_damping_invariants() {
     }
 }
 
+// ============================================================================
+// 34. CRM Cloud Overlap Decorrelation (L_cf = 5500 m) & SBL Diagnostic PBLH Frame Consistency
+// ============================================================================
+void test_crm_cloud_overlap_and_sbl_pblh_diag() {
+    std::cout << "\n[Test 34] CRM Cloud Overlap (L_cf = 5500 m) & SBL Diagnostic PBLH Consistency\n";
+
+    echo::GridConfig gcfg = echo::GridConfig::hrrr_hrdps_2km(1);
+    gcfg.nx = 2; gcfg.ny = 2;
+    echo::Grid g60(gcfg);
+    const double tsoil_w[4] = {275.0, 276.0, 277.0, 278.0};
+
+    // 34.1 CRM Exp-Random cloud overlap decorrelation (L_cf = 5500 m vs GCM 2000 m):
+    //   - Verify shared CLOUD_OVERLAP_DECORR_M == 5500 m and cloud_overlap_alpha(dz) consistency
+    //   - Verify multi-layer broken-cloud column has strictly lower C_tot and nocturnal LW_dn
+    //     than GCM L_cf = 2000 m overlap, while remaining strictly 0-ULP on clear skies + SMEM parity.
+    {
+        CoupledDiurnalCol c_clr;
+        init_winter_sounding(c_clr, g60, 276.0, 0.35, 5.0, 40.0, -85.0,
+                             0.0, 0.15, 0.18, 0.96, 0.35, 0.25, tsoil_w);
+        CoupledDiurnalCol c_clr_smem = c_clr;
+
+        // Multi-layer broken winter cloud deck (z = 500..4500 m, qc = 1.8e-5 -> cf_res = 0.45 per layer)
+        CoupledDiurnalCol c_brk = c_clr;
+        for (int k = 0; k < c_brk.nz; ++k) {
+            const double z = static_cast<double>(c_brk.zs[k]);
+            if (z >= 500.0 && z <= 4500.0) {
+                c_brk.qc_v[k]  = echo::Real(1.8e-5);
+                c_brk.nc_v[k]  = echo::Real(8.0e7);
+                c_brk.tke_v[k] = echo::Real(0.10);
+            }
+        }
+        CoupledDiurnalCol c_brk_smem = c_brk;
+
+        // Run clear & broken-cloud columns at night (06 UTC, mu0 < 0) and midday (18 UTC)
+        echo::radiation::LocalRadScratch<echo::radiation::RAD_MAX_NZ> scr_clr, scr_brk;
+        echo::radiation::compute_radiation_column_impl(c_clr, scr_clr, c_clr.nz, 362, 6.0 * 3600.0, true, true, false);
+        echo::radiation::compute_radiation_column_impl(c_brk, scr_brk, c_brk.nz, 362, 6.0 * 3600.0, true, true, false);
+
+        const int rad_floats = echo::radiation::rad_smem_floats_per_thread(gcfg.nz);
+        std::vector<echo::Real> r_smem(static_cast<size_t>(rad_floats) * 8u, echo::Real(0.0));
+        echo::radiation::compute_radiation_column_smem(c_clr_smem, r_smem.data(), 2, 8,
+                                                       c_clr_smem.nz, 362, 6.0 * 3600.0, true, true, false);
+        echo::radiation::compute_radiation_column_smem(c_brk_smem, r_smem.data(), 5, 8,
+                                                       c_brk_smem.nz, 362, 6.0 * 3600.0, true, true, false);
+
+        bool smem_0ulp = (c_clr.lwd_v == c_clr_smem.lwd_v) && (c_clr.lwn_v == c_clr_smem.lwn_v) &&
+                         (c_brk.lwd_v == c_brk_smem.lwd_v) && (c_brk.lwn_v == c_brk_smem.lwn_v);
+        for (int k = 0; k < c_brk.nz; ++k) {
+            if (c_clr.rad_v[k] != c_clr_smem.rad_v[k] || c_brk.rad_v[k] != c_brk_smem.rad_v[k]) {
+                smem_0ulp = false;
+            }
+        }
+
+        // Verify clear-sky column has exact c_frac == 0 everywhere (0-ULP immunity to L_cf)
+        double max_clr_cf = 0.0;
+        for (int k = 0; k < c_clr.nz; ++k) {
+            max_clr_cf = std::max(max_clr_cf, static_cast<double>(scr_clr.c_frac(k)));
+        }
+
+        // Compare exact Exp-Random C_tot on scr_brk.c_frac(k) at L_cf = 5500 m vs GCM L_cf = 2000 m
+        auto eval_ctot = [&](double l_cf) {
+            double clear_t = 1.0;
+            double c_abv = 0.0;
+            for (int k = c_brk.nz - 1; k >= 0; --k) {
+                const double ck = static_cast<double>(scr_brk.c_frac(k));
+                if (c_abv < 1.0 - 1.0e-5) {
+                    double c_comb = ck;
+                    if (k + 1 < c_brk.nz && c_abv > 0.0) {
+                        const double dz_mid = 0.5 * (static_cast<double>(c_brk.dzs[k]) +
+                                                     static_cast<double>(c_brk.dzs[k + 1]));
+                        const double a = std::exp(-dz_mid / l_cf);
+                        const double c_max = std::max(c_abv, ck);
+                        const double c_rnd = c_abv + ck - c_abv * ck;
+                        c_comb = a * c_max + (1.0 - a) * c_rnd;
+                    }
+                    clear_t *= (1.0 - c_comb) / (1.0 - c_abv);
+                }
+                c_abv = ck;
+            }
+            return std::clamp(1.0 - clear_t, 0.0, 1.0);
+        };
+        const double ctot_2000 = eval_ctot(2000.0);
+        const double ctot_5500 = eval_ctot(5500.0);
+
+        // Verify LW_dn on the broken-cloud deck matches C_tot(5500) rather than inflated C_tot(2000)
+        // by comparing against an overcast (cf=1) reference deck at the same height.
+        CoupledDiurnalCol c_ovc = c_clr;
+        for (int k = 0; k < c_ovc.nz; ++k) {
+            const double z = static_cast<double>(c_ovc.zs[k]);
+            if (z >= 500.0 && z <= 4500.0) {
+                c_ovc.qc_v[k] = echo::Real(4.0e-4);
+                c_ovc.nc_v[k] = echo::Real(1.0e8);
+            }
+        }
+        echo::radiation::compute_radiation_column(c_ovc, c_ovc.nz, 362, 6.0 * 3600.0, true, true, false);
+        const double lw_clr = static_cast<double>(c_clr.lwd_v);
+        const double lw_brk = static_cast<double>(c_brk.lwd_v);
+        const double lw_ovc = static_cast<double>(c_ovc.lwd_v);
+        const double lw_eff_cf = (lw_brk - lw_clr) / std::max(1.0, lw_ovc - lw_clr);
+
+        // Check helper value and SW/LW alpha parity
+        const double alpha_500 = static_cast<double>(echo::radiation::cloud_overlap_alpha(echo::Real(500.0)));
+        const double alpha_exp = std::exp(-500.0 / 5500.0);
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  [34.1] CRM L_cf=" << echo::radiation::CLOUD_OVERLAP_DECORR_M
+                  << " m: alpha(500m)=" << alpha_500 << " (exp=" << alpha_exp
+                  << "), C_tot(2000->5500)=(" << ctot_2000 << "->" << ctot_5500
+                  << "), LW_dn(clr/brk/ovc)=(" << std::setprecision(1) << lw_clr << "/" << lw_brk
+                  << "/" << lw_ovc << " W/m^2, eff_cf=" << std::setprecision(3) << lw_eff_cf
+                  << "), clr_cf=" << max_clr_cf << ", smem_0ulp=" << smem_0ulp << "\n";
+        check(echo::radiation::CLOUD_OVERLAP_DECORR_M == echo::Real(5500.0) &&
+                  std::abs(alpha_500 - alpha_exp) < 1.0e-5 &&
+                  max_clr_cf == 0.0 &&
+                  ctot_2000 > ctot_5500 + 0.08 &&
+                  lw_brk > lw_clr + 15.0 &&
+                  lw_eff_cf < ctot_2000 - 0.04 &&
+                  smem_0ulp,
+              "34.1: CRM L_cf=5500 m curbs multi-layer broken-cloud C_tot/LW_dn inflation vs 2000 m with 0-ULP clear-sky & SMEM parity");
+    }
+
+    // 34.2 Diagnostic-only SBL col.pblh() frame consistency:
+    //   - Spun-up windy nocturnal SBL (U_geo = 12 m/s, HFX = -15 W/m^2, land): removes +40..+120 m
+    //     ground-relative Ri_b overshoot while matching MYNN TKE-decay height and keeping internal
+    //     SBL wind/T/q/TKE/Km/Kh evolution strictly 0-ULP untouched (and CBL wtv0 >= 0 0-ULP untouched).
+    {
+        auto make_sbl_col = [&](double lm_val) {
+            CoupledDiurnalCol c;
+            init_winter_sounding(c, g60, 275.0, 0.55, 12.0, 40.0, -85.0,
+                                 0.0, 0.15, 0.18, 0.96, 0.35, 0.25, tsoil_w);
+            c.lm_v   = static_cast<echo::Real>(lm_val);
+            c.hfx_v  = echo::Real(-15.0);
+            c.lhfx_v = echo::Real(0.0);
+            c.us_v   = echo::Real(0.28);
+            // Realistic winter nocturnal SBL thermal & wind profile with spun-up TKE structure
+            for (int k = 0; k < c.nz; ++k) {
+                const double z = static_cast<double>(c.zs[k]);
+                const double inv_th = 4.5 * (1.0 - std::exp(-z / 260.0));
+                c.thp_v[k] = static_cast<echo::Real>(inv_th);
+                c.u[k]     = static_cast<echo::Real>(12.0 * (1.0 - 0.65 * std::exp(-z / 160.0)));
+                c.v[k]     = echo::Real(0.0);
+                c.tke_v[k] = static_cast<echo::Real>(std::max(0.001, 0.35 * std::exp(-z / 90.0)));
+            }
+            return c;
+        };
+
+        // Spin up SBL for 120 steps (2 hours) with geostrophic momentum balance so TKE reaches
+        // a self-consistent turbulent depth above which e decays to e_floor.
+        CoupledDiurnalCol c_sbl_land = make_sbl_col(1.0);
+        CoupledDiurnalCol c_sbl_wat  = make_sbl_col(0.0);
+        const double f_cor = 9.37e-5;
+        const double dt_s  = 60.0;
+        auto spin_sbl = [&](CoupledDiurnalCol& col, int n_steps) {
+            for (int s = 0; s < n_steps; ++s) {
+                echo::turbulence::step_pbl_scalars_and_tke_column(col, col.nz, dt_s, echo::Real(2000.0), true, true);
+                const double u0 = static_cast<double>(col.u[0]);
+                const double v0 = static_cast<double>(col.v[0]);
+                const double spd0 = std::max(0.5, std::hypot(u0, v0));
+                const double us_v = static_cast<double>(col.us_v);
+                const double cd_s = (us_v * us_v) / (spd0 * spd0);
+                StandaloneMomCol mu{col.rhob, col.km_v, col.dzs, col.dzw, col.u};
+                StandaloneMomCol mv{col.rhob, col.km_v, col.dzs, col.dzw, col.v};
+                echo::turbulence::step_pbl_momentum_column(mu, col.nz, dt_s, 0.0, cd_s * spd0);
+                echo::turbulence::step_pbl_momentum_column(mv, col.nz, dt_s, 0.0, cd_s * spd0);
+                for (int k = 0; k < col.nz; ++k) {
+                    const double uk = static_cast<double>(col.u[k]);
+                    const double vk = static_cast<double>(col.v[k]);
+                    col.u[k] = static_cast<echo::Real>(uk + dt_s * f_cor * vk);
+                    col.v[k] = static_cast<echo::Real>(vk - dt_s * f_cor * (uk - 12.0));
+                }
+            }
+        };
+        spin_sbl(c_sbl_land, 120);
+        spin_sbl(c_sbl_wat,  120);
+
+        // Compute the raw ground-relative Ri_b height (old h_pbl_grnd) on the spun-up profile
+        auto eval_raw_grnd_rib = [&](const CoupledDiurnalCol& col) {
+            const double th0 = static_cast<double>(col.thb[0] + col.thp_v[0]);
+            const double qv0 = std::max(0.0, static_cast<double>(col.qv_v[0]));
+            const double thv0 = th0 * (1.0 + echo::phys::rv_rd_m1 * qv0);
+            double z_prev = std::max(5.0, static_cast<double>(col.zs[0]));
+            double rib_prev = 0.0;
+            double h_g = (col.lm_v >= echo::Real(0.5)) ? 35.0 : 100.0;
+            for (int k = 1; k < col.nz; ++k) {
+                const double z_agl = static_cast<double>(col.zs[k]);
+                if (z_agl > 5000.0) break;
+                const double thk = static_cast<double>(col.thb[k] + col.thp_v[k]);
+                const double qvk = std::max(0.0, static_cast<double>(col.qv_v[k]));
+                const double thvk = thk * (1.0 + echo::phys::rv_rd_m1 * qvk);
+                const double uk = static_cast<double>(col.u[k]);
+                const double vk = static_cast<double>(col.v[k]);
+                const double rib = (echo::phys::g * z_agl / thv0) * (thvk - thv0) / (uk * uk + vk * vk + 1.0);
+                if (rib >= 0.22) {
+                    const double frac = std::clamp((0.22 - rib_prev) / std::max(1.0e-6, rib - rib_prev), 0.0, 1.0);
+                    return std::max(h_g, z_prev + frac * (z_agl - z_prev));
+                }
+                h_g = std::max(h_g, z_agl);
+                rib_prev = rib;
+                z_prev = z_agl;
+            }
+            return h_g;
+        };
+
+        // Run one final diagnostic step on both Local & SMEM scratch and verify 0-ULP parity
+        CoupledDiurnalCol c_sbl_smem = c_sbl_land;
+        const int pbl_floats = echo::turbulence::pbl_scalar_smem_floats_per_thread(gcfg.nz);
+        std::vector<echo::Real> p_smem(static_cast<size_t>(pbl_floats) * 8u, echo::Real(0.0));
+        const double h_grnd_raw = eval_raw_grnd_rib(c_sbl_land);
+        echo::turbulence::step_pbl_scalars_and_tke_column(c_sbl_land, c_sbl_land.nz, dt_s, echo::Real(2000.0), true, true);
+        echo::turbulence::step_pbl_scalars_and_tke_column_smem(
+            c_sbl_smem, p_smem.data(), 3, 8, c_sbl_smem.nz, dt_s, echo::Real(2000.0), true, true);
+        echo::turbulence::step_pbl_scalars_and_tke_column(c_sbl_wat, c_sbl_wat.nz, dt_s, echo::Real(2000.0), true, true);
+
+        const double h_sbl_new = static_cast<double>(c_sbl_land.pblh_v);
+        const double sbl_reduction = h_grnd_raw - h_sbl_new;
+
+        // Verify land vs water SBL prognostic fields (u, v, thp, qv, tke, km) remain 100% 0-ULP identical
+        // and SMEM vs Local is 100% 0-ULP identical including col.pblh()!
+        bool sbl_prog_0ulp = true;
+        bool sbl_smem_0ulp = (c_sbl_land.pblh_v == c_sbl_smem.pblh_v);
+        for (int k = 0; k < c_sbl_land.nz; ++k) {
+            if (c_sbl_land.thp_v[k] != c_sbl_wat.thp_v[k] ||
+                c_sbl_land.qv_v[k]  != c_sbl_wat.qv_v[k]  ||
+                c_sbl_land.tke_v[k] != c_sbl_wat.tke_v[k] ||
+                c_sbl_land.km_v[k]  != c_sbl_wat.km_v[k]  ||
+                c_sbl_land.u[k]     != c_sbl_wat.u[k]     ||
+                c_sbl_land.v[k]     != c_sbl_wat.v[k]) {
+                sbl_prog_0ulp = false;
+            }
+            if (c_sbl_land.thp_v[k] != c_sbl_smem.thp_v[k] ||
+                c_sbl_land.qv_v[k]  != c_sbl_smem.qv_v[k]  ||
+                c_sbl_land.tke_v[k] != c_sbl_smem.tke_v[k] ||
+                c_sbl_land.km_v[k]  != c_sbl_smem.km_v[k]) {
+                sbl_smem_0ulp = false;
+            }
+        }
+
+        // Verify smooth continuity across wtv0 = 0 (no discontinuous jump at wtv0 = 0^-)
+        // and 0-ULP untouched CBL (wtv0 >= 0) col.pblh().
+        CoupledDiurnalCol c_n0   = c_sbl_land; c_n0.hfx_v   = echo::Real(0.0);     c_n0.lhfx_v   = echo::Real(0.0);
+        CoupledDiurnalCol c_nm   = c_sbl_land; c_nm.hfx_v   = echo::Real(-0.002);  c_nm.lhfx_v   = echo::Real(0.0);
+        CoupledDiurnalCol c_cbl1 = c_sbl_land; c_cbl1.hfx_v = echo::Real(120.0);  c_cbl1.lhfx_v = echo::Real(60.0);
+        CoupledDiurnalCol c_cbl2 = c_cbl1;
+        // Alter TKE aloft in c_cbl2 only: CBL col.pblh() MUST remain strictly 0-ULP independent of TKE!
+        for (int k = 1; k < c_cbl2.nz; ++k) c_cbl2.tke_v[k] = echo::Real(0.001);
+        echo::turbulence::step_pbl_scalars_and_tke_column(c_n0,   c_n0.nz,   dt_s, echo::Real(2000.0), true, true);
+        echo::turbulence::step_pbl_scalars_and_tke_column(c_nm,   c_nm.nz,   dt_s, echo::Real(2000.0), true, true);
+        echo::turbulence::step_pbl_scalars_and_tke_column(c_cbl1, c_cbl1.nz, dt_s, echo::Real(2000.0), true, true);
+        echo::turbulence::step_pbl_scalars_and_tke_column(c_cbl2, c_cbl2.nz, dt_s, echo::Real(2000.0), true, true);
+        const double neutral_gap = std::abs(static_cast<double>(c_n0.pblh_v) - static_cast<double>(c_nm.pblh_v));
+        const bool cbl_pblh_0ulp = (c_cbl1.pblh_v == c_cbl2.pblh_v);
+
+        std::cout << std::fixed << std::setprecision(1)
+                  << "  [34.2] SBL(12m/s,-15W/m^2) PBLH: raw_grnd=" << h_grnd_raw
+                  << " m -> MYNN_diag=" << h_sbl_new << " m (delta=-" << sbl_reduction
+                  << " m), neutral_gap=" << std::setprecision(3) << neutral_gap
+                  << " m, cbl_0ulp=" << cbl_pblh_0ulp
+                  << ", sbl_prog_0ulp=" << sbl_prog_0ulp
+                  << ", smem_0ulp=" << sbl_smem_0ulp << "\n";
+        check(sbl_reduction >= 30.0 && h_sbl_new >= 35.0 && h_sbl_new < h_grnd_raw &&
+                  neutral_gap < 2.0 && cbl_pblh_0ulp && sbl_prog_0ulp && sbl_smem_0ulp,
+              "34.2: SBL diagnostic col.pblh() removes frame-mismatch overshoot with smooth wtv0=0 continuity & 0-ULP CBL/prognostic invariance");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -7066,6 +7331,7 @@ int main(int argc, char* argv[]) {
         test_v544_band0_ultradry_lw_rebalance();
         test_tripleclouds_3m_optics_kirchhoff_and_rescaling();
         test_sleve_qv_slope_damping_invariants();
+        test_crm_cloud_overlap_and_sbl_pblh_diag();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";

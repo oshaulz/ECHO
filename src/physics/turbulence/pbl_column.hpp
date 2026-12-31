@@ -818,6 +818,53 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         }
     }
 
+    // Diagnostic-only SBL (wtv0 < 0) PBLH frame-consistency refinement:
+    // Ground-relative Ri_b (h_pbl_grnd) mixes a ground-referenced wind denominator (u^2 + v^2)
+    // with a level-0-referenced buoyancy numerator (thv - thvl0), over-deepening windy nocturnal
+    // SBL diagnostics above the active turbulent layer. Smoothly blend h_pbl_grnd (C^1 as
+    // wtv0 -> 0^-) with the MYNN TKE-decay height (e <= max(0.01, 0.05 * e_max)), capped at
+    // h_pbl_grnd and floored at h_pbl_grnd_min (35 m land / 100 m water). Internal h_pbl and
+    // all wtv0 >= 0 columns remain strictly 0-ULP untouched.
+    if (wtv0 < Real(0.0)) {
+        const Real z_scan_max = Kokkos::min(h_pbl_grnd, Real(300.0));
+        Real e_max = Kokkos::max(Real(0.0), col.tke(0));
+        int k_max  = 0;
+        for (int k = 1; k < nz; ++k) {
+            const Real z_agl = col.z_s(k) - z_sfc;
+            const Real ek    = Kokkos::max(Real(0.0), col.tke(k));
+            if (z_agl > z_scan_max || ek <= Kokkos::max(Real(0.01), Real(0.05) * e_max)) break;
+            if (ek > e_max) {
+                e_max = ek;
+                k_max = k;
+            }
+        }
+        const Real e_crit = Kokkos::max(Real(0.01), Real(0.05) * e_max);
+        Real h_tke = h_pbl_grnd;
+        if (e_max <= e_crit) {
+            h_tke = h_pbl_grnd_min;
+        } else {
+            Real z_p = Kokkos::max(Real(5.0), col.z_s(k_max) - z_sfc);
+            Real e_p = e_max;
+            for (int k = k_max + 1; k < nz; ++k) {
+                const Real z_agl = col.z_s(k) - z_sfc;
+                const Real ek    = Kokkos::max(Real(0.0), col.tke(k));
+                if (ek <= e_crit) {
+                    const Real den  = Kokkos::max(Real(1.0e-6), e_p - ek);
+                    const Real frac = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (e_p - e_crit) / den));
+                    h_tke = Kokkos::max(h_pbl_grnd_min, z_p + frac * (z_agl - z_p));
+                    break;
+                }
+                if (z_agl >= h_pbl_grnd) break;
+                z_p = z_agl;
+                e_p = ek;
+            }
+        }
+        const Real t_sbl = Kokkos::min(Real(1.0), (-wtv0) / Real(2.5e-3));
+        const Real w_sbl = t_sbl * t_sbl * (Real(3.0) - Real(2.0) * t_sbl);
+        const Real h_sbl = h_pbl_grnd + w_sbl * (Kokkos::min(h_pbl_grnd, h_tke) - h_pbl_grnd);
+        col.pblh() = Kokkos::max(h_pbl_grnd_min, h_sbl);
+    }
+
     // Pass 2: Active-column implicit vertical mixing over k = 0..k_top_sc:
     //   - Clear columns (!col_has_qc): mix (theta, qv) directly (zero overhead, bit-identical)
     //   - Cloudy columns (col_has_qc): mix conserved liquid-water variables (theta_l, q_t = qv + qc)
