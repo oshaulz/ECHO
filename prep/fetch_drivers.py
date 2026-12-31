@@ -1484,7 +1484,8 @@ def fetch_gfs_surface_grib(
     """Download GFS 0.25-deg surface/soil/2m/10m GRIB2 subset via AWS S3 .idx byte-range requests.
 
     Non-fatal: returns None if unavailable. Fetches LAND, HGT, PRES, ICEC, TMP (skin + water SST),
-    WEASD, SNOD, top-layer TSOIL/SOILW (0-0.1 m), 2m TMP/SPFH/DPT/RH, and 10m UGRD/VGRD (~8 MB).
+    WEASD, SNOD, SOTYP (STATSGO soil type), 4-layer TSOIL/SOILW (0-0.1, 0.1-0.4, 0.4-1, 1-2 m),
+    2m TMP/SPFH/DPT/RH, and 10m UGRD/VGRD.
     """
     ymd = cycle_utc.strftime("%Y%m%d")
     hh = f"{cycle_utc.hour:02d}"
@@ -1509,11 +1510,15 @@ def fetch_gfs_surface_grib(
         ("TMP", "surface"),
         ("WEASD", "surface"),
         ("SNOD", "surface"),
+        ("SOTYP", "surface"),
         ("TSOIL", "0-0.1 m below ground"),
         ("TSOIL", "0.1-0.4 m below ground"),
         ("TSOIL", "0.4-1 m below ground"),
         ("TSOIL", "1-2 m below ground"),
         ("SOILW", "0-0.1 m below ground"),
+        ("SOILW", "0.1-0.4 m below ground"),
+        ("SOILW", "0.4-1 m below ground"),
+        ("SOILW", "1-2 m below ground"),
         ("TMP", "2 m above ground"),
         ("SPFH", "2 m above ground"),
         ("DPT", "2 m above ground"),
@@ -1556,6 +1561,35 @@ _USDA_SOIL_HYDRAULICS: dict[int, tuple[float, float, float]] = {
     11: (0.20, 0.40, 0.492),  # Silty clay
     12: (0.21, 0.41, 0.482),  # Clay
 }
+
+# Noah / GFS STATSGO 16-class soil type -> ECHO Cosby/USDA 12-class soil texture ID.
+# Classes 1..12 match USDA 1..12 directly; special STATSGO classes map explicitly:
+#   13 (Organic Material) -> 4 (Silt loam)
+#   14 (Water)            -> 0 (water / invalid; coastal land falls back to biome in echo_prep)
+#   15 (Bedrock)          -> 3 (Sandy loam)
+#   16 (Other / Glacier)  -> 4 (Silt loam)
+_STATSGO_TO_USDA_LUT: dict[int, int] = {
+    1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6,
+    7: 7, 8: 8, 9: 9, 10: 10, 11: 11, 12: 12,
+    13: 4,
+    14: 0,
+    15: 3,
+    16: 4,
+}
+
+
+def map_statsgo_soil_type_to_usda(arr: np.ndarray, water: np.ndarray | None = None) -> np.ndarray:
+    """Map raw STATSGO soil type (including non-integer FV3 post values) to USDA 0..12 float32."""
+    raw = np.asarray(arr, dtype=np.float64)
+    in_range = np.isfinite(raw) & (raw >= 0.5) & (raw <= 16.5)
+    rounded = np.rint(np.where(in_range, raw, 0.0)).astype(np.int32)
+    mapped = np.zeros(raw.shape, dtype=np.float32)
+    for src_id, dst_id in _STATSGO_TO_USDA_LUT.items():
+        if dst_id != 0:
+            mapped[rounded == src_id] = np.float32(dst_id)
+    if water is not None:
+        mapped = np.where(water, np.float32(0.0), mapped).astype(np.float32)
+    return mapped
 
 
 def condition_cold_soil_moisture(
@@ -1846,6 +1880,34 @@ def regrid_surface_grib_to_echo(
                 out[missing] = med
         return out
 
+    def _regrid_nearest_2d(da: Any) -> np.ndarray | None:
+        """Exact nearest-neighbor 2D regrid for categorical fields (e.g. GFS SOTYP)."""
+        vals = np.asarray(da.values, dtype=np.float64)
+        while vals.ndim > 2:
+            vals = vals[0]
+        if vals.ndim != 2:
+            return None
+        slat = np.asarray(da["latitude"].values, dtype=np.float64)
+        slon = ((np.asarray(da["longitude"].values, dtype=np.float64) + 180.0) % 360.0) - 180.0
+        if slat.ndim == 1 and slon.ndim == 1:
+            lat_ord, lon_ord, j0, j1, wy, i0, i1, wx = _get_rect_bilinear_plan(slat, slon, q_lat, q_lon)
+            v2 = vals[lat_ord, :][:, lon_ord]
+            jn = np.where(wy >= 0.5, j1, j0)
+            in_ = np.where(wx >= 0.5, i1, i0)
+            return v2[jn, in_]
+        s2_lat, s2_lon = (np.meshgrid(slon, slat)[::-1]) if slat.ndim == 1 else (slat, slon)
+        if s2_lat.shape != vals.shape:
+            return None
+        lat_ref = float(np.median(q_lat))
+        cos_l = max(0.15, float(np.cos(np.deg2rad(lat_ref))))
+        tree = cKDTree(np.column_stack([s2_lat.ravel(), s2_lon.ravel() * cos_l]))
+        _, nn = _kdtree_query(
+            tree,
+            np.column_stack([q_lat.ravel(), q_lon.ravel() * cos_l]),
+            k=1,
+        )
+        return vals.ravel()[nn].reshape(ny, nx)
+
     out: dict[str, np.ndarray] = {}
     raw_land_da = None
     # Pass 0: Extract real driver land-sea mask FIRST (always keep raw_land_da for water-masked SST!)
@@ -1914,6 +1976,14 @@ def regrid_surface_grib_to_echo(
             return _regrid_2d(da_2d)
         return _regrid_2d(_ArrProxy(np.where(land_px, vals, np.nan), da_2d))
 
+    def _norm_soil_depth_m(val: float, is_idx: bool = False) -> float:
+        if not np.isfinite(val) or val < 0.0:
+            return 0.0
+        if is_idx:
+            return val
+        # GRIB2 depthBelowLandLayer may be encoded in cm (10, 40, 100) or m (0.1, 0.4, 1.0)
+        return val * 0.01 if val > 5.0 else val
+
     for ds in ds_list:
         for vname, da in ds.data_vars.items():
             vn = vname.lower()
@@ -1965,17 +2035,13 @@ def regrid_surface_grib_to_echo(
                     if float(np.nanmedian(arr)) < 150.0:
                         arr = arr + 273.15
                     out["t_skin"] = np.clip(arr, 200.0, 340.0).astype(np.float32)
+            elif (sname in ("sotyp", "slt") or vn in ("sotyp", "slt") or "soil type" in gname) and lvl_type in ("surface", ""):
+                arr = _regrid_nearest_2d(da)
+                if arr is not None:
+                    out["soil_type"] = map_statsgo_soil_type_to_usda(arr, water=water)
             elif sname in ("st", "tsoil", "sot") or (("depthbelowland" in lvl_type or "soillayer" in lvl_type) and (sname in ("t", "st", "tsoil", "sot") or "temp" in gname)):
                 # Preserve multi-level GDPS/GFS (depthBelowLandLayer) and ECMWF HTESSEL 4-layer (soilLayer 1..4) soil temperatures
                 is_soil_layer_idx = ("soillayer" in lvl_type) or (sname == "sot")
-                def _norm_soil_depth_m(val: float, is_idx: bool = is_soil_layer_idx) -> float:
-                    if not np.isfinite(val) or val < 0.0:
-                        return 0.0
-                    if is_idx:
-                        return val
-                    # GRIB2 depthBelowLandLayer may be encoded in cm (10, 40, 100) or m (0.1, 0.4, 1.0)
-                    return val * 0.01 if val > 5.0 else val
-
                 soil_dim = next(
                     (dm for dm in getattr(da, "dims", ()) if ("depthbelowland" in str(dm).lower() or "soillayer" in str(dm).lower())),
                     None,
@@ -1990,7 +2056,7 @@ def regrid_surface_grib_to_echo(
                             if float(np.nanmedian(arr_d)) < 150.0:
                                 arr_d = arr_d + 273.15
                             t_d = np.clip(arr_d, 200.0, 340.0).astype(np.float32)
-                            d_m = _norm_soil_depth_m(float(d_coords[idx_d])) if idx_d < len(d_coords) else float(idx_d) * 0.3
+                            d_m = _norm_soil_depth_m(float(d_coords[idx_d]), is_idx=is_soil_layer_idx) if idx_d < len(d_coords) else float(idx_d) * 0.3
                             t_soil_layers.append((d_m, t_d))
                 else:
                     arr = regrid_fn(da)
@@ -1999,9 +2065,11 @@ def regrid_surface_grib_to_echo(
                             arr = arr + 273.15
                         t0 = np.clip(arr, 200.0, 340.0).astype(np.float32)
                         raw_d = lvl_val
+                        if raw_d < 0.0 and soil_dim is not None and soil_dim in da.coords and np.asarray(da.coords[soil_dim].values).size >= 1:
+                            raw_d = float(np.asarray(da.coords[soil_dim].values, dtype=np.float64).ravel()[0])
                         if raw_d < 0.0:
                             raw_d = float(da.attrs.get("GRIB_level", 0.0))
-                        t_soil_layers.append((_norm_soil_depth_m(raw_d), t0))
+                        t_soil_layers.append((_norm_soil_depth_m(raw_d, is_idx=is_soil_layer_idx), t0))
             elif sname in ("soili", "isoil") or ("depthbelowland" in lvl_type and "ice" in gname and "soil" in gname):
                 arr = _regrid_2d(da)
                 if arr is not None:
@@ -2009,7 +2077,7 @@ def regrid_surface_grib_to_echo(
             elif sname in ("swvl1", "soilw", "vsw", "sm") or (("depthbelowland" in lvl_type or "soillayer" in lvl_type) and ("soil" in vn or "water" in gname or "moist" in gname)):
                 # ECMWF HTESSEL vsw spans 4 soil layers (0-7, 7-28, 28-100, 100-289 cm) and includes both
                 # liquid and frozen soil water with organic/peat porosity up to 0.766 m^3/m^3. Keep vsw in
-                # ECHO's physical USDA range [0.02, 0.48] without GDPS ISBA rescaling (pending LSM audit).
+                # ECHO's physical USDA range [0.02, 0.48] without GDPS ISBA rescaling.
                 ecmwf_soil = (sname == "vsw") or ("soillayer" in lvl_type)
                 q_hi = 0.48 if ecmwf_soil else 0.60
                 if ecmwf_soil:
@@ -2026,17 +2094,19 @@ def regrid_surface_grib_to_echo(
                         arr_d = regrid_fn(sub_da)
                         if arr_d is not None:
                             q_d = np.clip(arr_d / 100.0 if float(np.nanmax(arr_d)) > 1.5 else arr_d, 0.02, q_hi).astype(np.float32)
-                            d_key = float(d_coords[idx_d]) if idx_d < len(d_coords) else float(idx_d + 1)
+                            d_raw = float(d_coords[idx_d]) if idx_d < len(d_coords) else (float(idx_d + 1) if ecmwf_soil else float(idx_d) * 0.3)
+                            d_key = _norm_soil_depth_m(d_raw, is_idx=ecmwf_soil)
                             q_soil_layers.append((d_key, q_d))
                 else:
                     arr = regrid_fn(da)
                     if arr is not None:
                         q0 = np.clip(arr / 100.0 if float(np.nanmax(arr)) > 1.5 else arr, 0.02, q_hi).astype(np.float32)
-                        raw_d = lvl_val if lvl_val >= 0.0 else float(da.attrs.get("GRIB_level", 0.0))
-                        if ecmwf_soil:
-                            q_soil_layers.append((raw_d, q0))
-                        else:
-                            out["q_soil"] = np.broadcast_to(q0[None, :, :], (4, ny, nx)).copy()
+                        raw_d = lvl_val
+                        if raw_d < 0.0 and soil_dim is not None and soil_dim in da.coords and np.asarray(da.coords[soil_dim].values).size >= 1:
+                            raw_d = float(np.asarray(da.coords[soil_dim].values, dtype=np.float64).ravel()[0])
+                        if raw_d < 0.0:
+                            raw_d = float(da.attrs.get("GRIB_level", 0.0))
+                        q_soil_layers.append((_norm_soil_depth_m(raw_d, is_idx=ecmwf_soil), q0))
             elif sname in ("2t", "t2m") or (sname == "t" and lvl_type == "heightaboveground" and abs(lvl_val - 2.0) < 0.5):
                 arr = _regrid_2d(da)
                 if arr is not None:
@@ -2157,7 +2227,7 @@ def regrid_surface_grib_to_echo(
                 out.get("land_mask", dst_land_mask),
                 t_soil=out.get("t_soil"),
                 snow_swe=out.get("snow_swe"),
-                soil_type=soil_type,
+                soil_type=soil_type if soil_type is not None else out.get("soil_type"),
                 soil_avail=soil_avail,
                 t2m=out.get("t2m"),
             )

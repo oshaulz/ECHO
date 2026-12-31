@@ -362,21 +362,26 @@ def derive_v5_static_geo_fields(
         ).astype(np.float32)
     gvf = np.where(water, np.float32(0.0), gvf).astype(np.float32)
 
+    # Map physical land surface properties to Cosby (1984) / Noah-MP USDA 12-class soil texture
+    # as fallback for drivers without native soil texture or coastal/missing driver cells:
+    # 2=Loamy sand (arid), 3=Sandy loam (semi-arid/alpine), 4=Silt loam (plains/crops),
+    # 6=Loam (forest/mixed), 8=Silty clay loam (moist/wetland)
+    soil_a = np.asarray(src.get("soil_avail", bio.get("soil_avail", np.full_like(lm, 0.45))), dtype=np.float32)
+    alb = np.asarray(src.get("albedo_land", bio.get("albedo_land", np.full_like(lm, 0.19))), dtype=np.float32)
+    st_fallback = np.full_like(lm, 4.0, dtype=np.float32)  # Default 4 = Silt loam
+    st_fallback = np.where(forest_frac >= 0.45, np.float32(6.0), st_fallback)
+    st_fallback = np.where(soil_a >= 0.68, np.float32(8.0), st_fallback)
+    st_fallback = np.where((soil_a <= 0.26) | (ht >= 2200.0), np.float32(3.0), st_fallback)
+    st_fallback = np.where((soil_a <= 0.14) | (alb >= 0.26), np.float32(2.0), st_fallback)
+
     if "soil_type" in src:
-        soil_type = np.clip(np.rint(np.asarray(src["soil_type"], dtype=np.float32)), 0.0, 12.0).astype(np.float32)
-        soil_type = np.where(water, np.float32(0.0), np.maximum(np.float32(1.0), soil_type)).astype(np.float32)
+        raw_st = np.asarray(src["soil_type"], dtype=np.float32)
+        fin_st = np.isfinite(raw_st)
+        r = np.rint(np.where(fin_st, raw_st, np.float32(0.0))).astype(np.float32)
+        valid_st = fin_st & (r >= np.float32(1.0)) & (r <= np.float32(12.0))
+        soil_type = np.where(water, np.float32(0.0), np.where(valid_st, r, st_fallback)).astype(np.float32)
     else:
-        # Map physical land surface properties to Cosby (1984) / Noah-MP USDA 12-class soil texture:
-        # 2=Loamy sand (arid), 3=Sandy loam (semi-arid/alpine), 4=Silt loam (plains/crops),
-        # 6=Loam (forest/mixed), 8=Silty clay loam (moist/wetland)
-        soil_a = np.asarray(src.get("soil_avail", bio.get("soil_avail", np.full_like(lm, 0.45))), dtype=np.float32)
-        alb = np.asarray(src.get("albedo_land", bio.get("albedo_land", np.full_like(lm, 0.19))), dtype=np.float32)
-        st = np.full_like(lm, 4.0, dtype=np.float32)  # Default 4 = Silt loam
-        st = np.where(forest_frac >= 0.45, np.float32(6.0), st)
-        st = np.where(soil_a >= 0.68, np.float32(8.0), st)
-        st = np.where((soil_a <= 0.26) | (ht >= 2200.0), np.float32(3.0), st)
-        st = np.where((soil_a <= 0.14) | (alb >= 0.26), np.float32(2.0), st)
-        soil_type = np.where(water, np.float32(0.0), st).astype(np.float32)
+        soil_type = np.where(water, np.float32(0.0), st_fallback).astype(np.float32)
 
     return {
         "gvf": gvf,
@@ -1930,7 +1935,7 @@ def main() -> int:
             "v540_init_repaired": 1,
             "v541_init_repaired": 1,
         }
-        for opt_k in ("snow_swe", "snow_depth", "t_soil", "q_soil"):
+        for opt_k in ("snow_swe", "snow_depth", "t_soil", "q_soil", "soil_type"):
             if opt_k in sfc_obs:
                 fields[opt_k] = sfc_obs[opt_k]
         if dt_elev is not None and "t_soil" in fields:
