@@ -454,8 +454,9 @@ ECHO_INLINE float eval_marine_mbl_weight(int e, int k, int j, int i, int ng,
     const int gi = ng + i;
     const float lm = static_cast<float>(s_land(gj, gi));
     if (lm >= 0.5f) return 0.0f;
-    const float hp = static_cast<float>(s_pblh(e, gj, gi));
-    if (!(hp > 0.0f)) return 0.0f;
+    const float raw_hp = static_cast<float>(s_pblh(e, gj, gi));
+    if (!(raw_hp > 0.0f)) return 0.0f;
+    const float hp = Kokkos::max(100.0f, raw_hp);
     const float z_agl = static_cast<float>(g_zs(k, gj, gi) - g_htopo(gj, gi));
     const float z_hi  = 1.30f * hp;
     if (z_agl >= z_hi) return 0.0f;
@@ -12133,7 +12134,7 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                 const float w_mbl = eval_marine_mbl_weight(e, k, j, i, ng, s_land, s_pblh, g_zs, g_htopo);
                 if (w_mbl > 0.0f && has_tke) {
                     const int gj = ng + j, gi = ng + i;
-                    const float hp    = static_cast<float>(s_pblh(e, gj, gi));
+                    const float hp    = Kokkos::max(100.0f, static_cast<float>(s_pblh(e, gj, gi)));
                     const float l_mbl = Kokkos::min(0.35f * dh_min, 0.5f * hp);
                     const float tke_k = Kokkos::max(0.0f, static_cast<float>(s_tke(e, k, gj, gi)));
                     km_extra += (w_mbl * 0.09f * l_mbl * Kokkos::sqrt(tke_k)) * im2_c;

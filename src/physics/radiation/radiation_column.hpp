@@ -854,10 +854,10 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
     Real h_pbl_col = Real(1000.0);
     if constexpr (requires(const RadColumnAccessor& c) { c.pblh(); }) {
         const Real raw_hp = static_cast<Real>(col.pblh());
-        if (Kokkos::isfinite(raw_hp) && raw_hp > Real(50.0)) h_pbl_col = raw_hp;
+        if (Kokkos::isfinite(raw_hp) && raw_hp > Real(10.0)) h_pbl_col = Kokkos::max(Real(100.0), raw_hp);
     } else if constexpr (requires(RadColumnAccessor& c) { c.pblh(); }) {
         const Real raw_hp = static_cast<Real>(col.pblh());
-        if (Kokkos::isfinite(raw_hp) && raw_hp > Real(50.0)) h_pbl_col = raw_hp;
+        if (Kokkos::isfinite(raw_hp) && raw_hp > Real(10.0)) h_pbl_col = Kokkos::max(Real(100.0), raw_hp);
     }
     (void)enable_smoke_rad;
 

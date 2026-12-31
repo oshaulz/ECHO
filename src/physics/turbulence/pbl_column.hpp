@@ -339,8 +339,14 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
     // T2m, and Q2m remain 0-ULP untouched!). Both use linearly interpolated Ri_b = 0.25 with
     // moist-conserved theta_vl inside shallow boundary-layer clouds (z <= 2.5 km, qc <= 1.2 g/kg).
     const Real h_pbl_min = (wtv0 > Real(0.0)) ? Real(50.0) : Real(100.0);
+    Real h_pbl_grnd_min = Real(100.0);
+    if constexpr (has_land_mask) {
+        if (col.land_mask() >= Real(0.5)) {
+            h_pbl_grnd_min = Real(35.0);
+        }
+    }
     Real h_pbl = h_pbl_min;
-    Real h_pbl_grnd = Real(100.0);
+    Real h_pbl_grnd = h_pbl_grnd_min;
     Real u_ref = col.u_col(0);
     Real v_ref = col.v_col(0);
     Real thv_exc = (wtv0 > Real(0.0))
@@ -396,7 +402,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
                 Real denom = Kokkos::max(Real(1.0e-6), rib_grnd - rib_grnd_prev);
                 Real frac  = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (rib_crit_grnd - rib_grnd_prev) / denom));
                 Real z_int = z_prev + frac * (z_agl - z_prev);
-                h_pbl_grnd = Kokkos::max(Real(100.0), z_int);
+                h_pbl_grnd = Kokkos::max(h_pbl_grnd_min, z_int);
                 found_pbl_grnd = true;
             } else {
                 h_pbl_grnd = Kokkos::max(h_pbl_grnd, z_agl);

@@ -234,7 +234,9 @@ ECHO_INLINE SoilHydFlux update_soil_moisture_hydrology(SurfaceColumnAccessor& co
 ECHO_INLINE Real compute_land_beta_evap(Real soil_avail, Real qs0, bool has_qs0,
                                         Real sw_dn_stom, bool apply_sw_gate, Real f_snow,
                                         Real gvf_val, Real theta_wilt, Real theta_fc,
-                                        Real t_gnd_k = Real(288.0)) {
+                                        Real t_gnd_k = Real(288.0),
+                                        Real theta_sat = Real(0.0),
+                                        Real t_soil0_k = Real(288.0)) {
     Real beta_day = soil_avail;
     if (has_qs0 && qs0 > Real(0.0)) {
         const Real q_fac = Kokkos::max(Real(0.70), Kokkos::min(Real(1.25),
@@ -250,22 +252,35 @@ ECHO_INLINE Real compute_land_beta_evap(Real soil_avail, Real qs0, bool has_qs0,
     Real beta_land = beta_veg;
     if (gvf_val >= Real(0.0)) {
         const Real g = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), gvf_val));
+        // Effective field capacity lifts coarse sands (st=1..3) where theta_fc/theta_sat is low,
+        // curbing arid bare-soil over-evaporation while leaving medium/fine soils intact.
+        const Real fc_eff = (theta_sat > Real(0.0))
+                                ? Kokkos::max(theta_fc, Real(0.72) * theta_sat)
+                                : theta_fc;
         const Real bare_wet = (has_qs0 && qs0 > Real(0.0))
-                                  ? Kokkos::max(Real(0.02),
+                                  ? Kokkos::max(Real(0.0),
                                                 Kokkos::min(Real(1.0),
-                                                            (qs0 - theta_wilt) / Kokkos::max(Real(0.05), theta_fc - theta_wilt)))
+                                                            (qs0 - theta_wilt) / Kokkos::max(Real(0.05), fc_eff - theta_wilt)))
                                   : Real(0.5);
-        // v5.4.3 F1a: Hydraulic bare-soil conductance floor 0.60 * bare_wet^1.5 recovers winter
-        // bare-soil Q2m on moist dormant soils without regressing arid/summer deserts (0.00 K,
-        // since 0.60 * bw^1.5 <= bw for all bw). Smoothly cold-gated over [273.15, 275.15] K
-        // so bare soil adjacent to partial snow does not induce freezing fog.
-        const Real beta_ctrl = Kokkos::min(beta_day, bare_wet);
+        // Lee-Pielke (1992) bare-soil moisture curve f_lp = (0.5*(1 - cos(pi*bw)))^2 with
+        // aridity-gated hydraulic floor (f_sa in [0,1] over soil_avail in [0.16, 0.24]) and
+        // external bare-only frozen-topsoil liquid gate f_liq(t_soil0) over [271.15, 273.65] K.
+        const Real s2_lp = Real(0.5) * (Real(1.0) - Kokkos::cos(static_cast<Real>(phys::pi_num) * bare_wet));
+        const Real f_lp  = (has_qs0 && qs0 > Real(0.0))
+                               ? Kokkos::max(Real(0.02), s2_lp * s2_lp)
+                               : Real(0.5);
+        const Real beta_ctrl = Kokkos::min(beta_day, f_lp);
         const Real f_warm_bare = Kokkos::max(
             Real(0.0), Kokkos::min(Real(1.0), (t_gnd_k - static_cast<Real>(phys::T0)) / Real(2.0)));
+        const Real f_sa_bare = Kokkos::max(
+            Real(0.0), Kokkos::min(Real(1.0), (soil_avail - Real(0.16)) / Real(0.08)));
         const Real beta_hyd = (has_qs0 && qs0 > Real(0.0))
-                                  ? (f_warm_bare * Real(0.60) * bare_wet * Kokkos::sqrt(bare_wet))
+                                  ? (f_warm_bare * f_sa_bare * Real(0.53) * f_lp)
                                   : Real(0.0);
-        Real beta_bare = Kokkos::max(beta_ctrl, beta_hyd);
+        const Real u_liq = Kokkos::max(
+            Real(0.0), Kokkos::min(Real(1.0), (t_soil0_k - Real(271.15)) / Real(2.5)));
+        const Real f_liq = Real(0.35) + Real(0.65) * u_liq * u_liq * (Real(3.0) - Real(2.0) * u_liq);
+        Real beta_bare = Kokkos::max(Real(0.02), f_liq * Kokkos::max(beta_ctrl, beta_hyd));
         if (apply_sw_gate && sw_dn_stom < Real(25.0)) {
             // Smooth nocturnal soil-crust damping of bare-soil evaporation (dew qv1 > qs_s stays
             // at 100% potential since compute_most_tile uses min(qv1, qs_s) = qs_s).
@@ -299,9 +314,9 @@ ECHO_INLINE Real canopy_stomatal_moisture_factor(Real qs0, bool has_qs0,
     return Kokkos::max(Real(0.05), Kokkos::min(Real(1.0), sm_norm));
 }
 
-// USDA soil thermal conductivity [W m^-1 K^-1] decoupling frozen/cold-soil k_soil from liquid-only
-// q_soil (ice k=2.2 > liquid water k=0.57) and flooring residual grain-contact saturation so k_soil
-// never collapses 6x to ~0.27 W/m/K over winter or dry land.
+// USDA soil thermal conductivity [W m^-1 K^-1]: decouples moist frozen-soil ice conductivity
+// boost from dry cold bare soil (f_wet = 0 when q_moist <= theta_wilt) while flooring residual
+// grain-contact saturation so k_soil never collapses over winter or dry land.
 ECHO_INLINE SolverReal usda_soil_thermal_k(SolverReal q_moist, Real t_soil0_k,
                                            const UsdaSoilProps& sp) {
     const SolverReal se = Kokkos::max(
@@ -309,7 +324,12 @@ ECHO_INLINE SolverReal usda_soil_thermal_k(SolverReal q_moist, Real t_soil0_k,
         Kokkos::min(SolverReal(1.0),
                     (q_moist - static_cast<SolverReal>(sp.theta_wilt)) /
                         Kokkos::max(SolverReal(0.05), static_cast<SolverReal>(sp.theta_sat - sp.theta_wilt))));
-    const SolverReal f_cold = Kokkos::max(
+    const SolverReal f_wet = Kokkos::max(
+        SolverReal(0.0),
+        Kokkos::min(SolverReal(1.0),
+                    (q_moist - static_cast<SolverReal>(sp.theta_wilt)) /
+                        Kokkos::max(SolverReal(0.05), static_cast<SolverReal>(sp.theta_fc - sp.theta_wilt))));
+    const SolverReal f_cold = f_wet * Kokkos::max(
         SolverReal(0.0),
         Kokkos::min(SolverReal(1.0), (SolverReal(275.0) - static_cast<SolverReal>(t_soil0_k)) / SolverReal(4.0)));
     const SolverReal se_floor = SolverReal(0.18) + f_cold * (SolverReal(0.45) - SolverReal(0.18));
@@ -1421,7 +1441,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             }
             Real beta_eff = compute_land_beta_evap(
                 col.soil_avail(), qs0_val, has_qsoil0, sw_dn_stom, true, f_snow,
-                gvf_val, sp.theta_wilt, sp.theta_fc, ts_l);
+                gvf_val, sp.theta_wilt, sp.theta_fc, ts_l, sp.theta_sat, t_soil0_safe);
             if (beta_dew > Real(0.0)) {
                 beta_eff = beta_dew + (Real(1.0) - beta_dew) * beta_eff;
             }
@@ -1527,7 +1547,11 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
                 const Real m_rs = col.spp_r_skin();
                 if (m_rs != Real(1.0)) r_skin_bare *= static_cast<SolverReal>(m_rs);
             }
-            const SolverReal r_snow  = Kokkos::min(SolverReal(0.5) * d_snow, SolverReal(0.035)) / SolverReal(0.30);
+            const SolverReal k_sn_fast = has_snow_2layer
+                                             ? snow_thermal_conductivity(static_cast<SolverReal>(rho_sn_val))
+                                             : SolverReal(0.30);
+            const SolverReal r_sn_cap  = has_snow_2layer ? SolverReal(0.045) : SolverReal(0.035);
+            const SolverReal r_snow    = Kokkos::min(SolverReal(0.5) * d_snow, r_sn_cap) / k_sn_fast;
             const SolverReal g_skin  = (has_snow_2layer && swe > Real(0.0))
                                            ? ((SolverReal(1.0) - fs_s) / (r_soil0 + r_skin_bare) +
                                               fs_s / (r_soil0 + r_snow))
@@ -1814,7 +1838,8 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
 
             Real beta_gnd = compute_land_beta_evap(
                 col.soil_avail(), qs0_val, has_qsoil0, sw_dn_stom, true, f_snow,
-                use_canopy ? Real(0.0) : gvf_val, sp.theta_wilt, sp.theta_fc, t_gnd_r);
+                use_canopy ? Real(0.0) : gvf_val, sp.theta_wilt, sp.theta_fc, t_gnd_r,
+                sp.theta_sat, t_soil0_safe);
             if (use_urban) {
                 const Real beta_urb_b = compute_urban_beta_base(qs0_val, has_qsoil0, sp.theta_wilt, sp.theta_fc);
                 beta_gnd = (Real(1.0) - f_urb) * beta_gnd + f_urb * beta_urb_b;
@@ -2118,7 +2143,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
                     const SolverReal c_snow_eff = Kokkos::min(SolverReal(6.5e4),
                                                               SolverReal(4.5e4) + SolverReal(250.0) * static_cast<SolverReal>(swe));
                     const SolverReal c_1l = w_gnd_can * ((SolverReal(1.0) - fs_s) * c_bare_eff + fs_s * c_snow_eff);
-                    const SolverReal r_snow_1l = Kokkos::min(SolverReal(0.5) * static_cast<SolverReal>(d_snow_m), SolverReal(0.035)) / SolverReal(0.30);
+                    const SolverReal r_snow_1l = Kokkos::min(SolverReal(0.5) * static_cast<SolverReal>(d_snow_m), SolverReal(0.045)) / k_sn;
                     const SolverReal g_snow_1l = SolverReal(1.0) / (r_soil0 + r_snow_1l);
                     const SolverReal g_1l = (SolverReal(1.0) - fs_s) * g_bare_dn + fs_s * g_snow_1l;
                     c_gnd      = (SolverReal(1.0) - w_2l) * c_1l + w_2l * c_sn0;
@@ -2139,7 +2164,8 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
                 const SolverReal c_snow_eff = Kokkos::min(SolverReal(6.5e4),
                                                           SolverReal(4.5e4) + SolverReal(250.0) * static_cast<SolverReal>(swe));
                 c_gnd = w_gnd_can * ((SolverReal(1.0) - fs_s) * c_bare_eff + fs_s * c_snow_eff);
-                const SolverReal r_snow = Kokkos::min(SolverReal(0.5) * static_cast<SolverReal>(d_snow_m), SolverReal(0.035)) / SolverReal(0.30);
+                const SolverReal k_sn_1l = snow_thermal_conductivity(static_cast<SolverReal>(rho_sn_val));
+                const SolverReal r_snow  = Kokkos::min(SolverReal(0.5) * static_cast<SolverReal>(d_snow_m), SolverReal(0.045)) / k_sn_1l;
                 const SolverReal g_snow_1l = SolverReal(1.0) / (r_soil0 + r_snow);
                 g_gnd_dn = (SolverReal(1.0) - fs_s) * g_bare_dn + fs_s * g_snow_1l;
                 g_sn1_soil = g_gnd_dn;
@@ -2767,7 +2793,8 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
 
         Real beta_gnd = compute_land_beta_evap(
             col.soil_avail(), qs0_val, has_qsoil0, sw_dn_stom, has_sw_any, f_snow,
-            use_canopy ? Real(0.0) : gvf_val, sp.theta_wilt, sp.theta_fc, ts_l);
+            use_canopy ? Real(0.0) : gvf_val, sp.theta_wilt, sp.theta_fc, ts_l,
+            sp.theta_sat, t_soil0_safe_r);
         if (use_urban) {
             const Real beta_urb_b = compute_urban_beta_base(qs0_val, has_qsoil0, sp.theta_wilt, sp.theta_fc);
             beta_gnd = (Real(1.0) - f_urb) * beta_gnd + f_urb * beta_urb_b;

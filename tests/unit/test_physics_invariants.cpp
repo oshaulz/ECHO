@@ -6015,11 +6015,11 @@ void test_v537_seb_0ulp_guards_and_urban_refresh_parity() {
               << ", beta_can(0.25->0.37)=(" << bc_250 << "->" << bc_370
               << ") | Bowen(crop/urb)=(" << std::setprecision(2) << b_crop << "/" << b_urb
               << "), urb_refresh_err=" << std::scientific << std::setprecision(2) << urb_par_err << std::fixed << "\n";
-    // v5.4.2: Retired S7a double-count keeps smooth C^0 sa=0.25 transition & single-counted release;
-    // moisture-aware urban floor keeps Bowen > 1.15 over urban airports with 1:1 refresh parity.
+    // Lee-Pielke bare-soil moisture curve suppresses dry-ish bare-ground fraction (q0=0.175, bw=0.288)
+    // while preserving smooth C^0 sa=0.25 canopy transition, crop < urban Bowen separation, & 1:1 refresh parity.
     check(c0_sa25_jump < 3.0e-3 && bc_370 > bc_250 + echo::Real(0.03) &&
-              b_crop < 1.30 && b_urb > 1.15 && urb_par_err < 1.0e-2,
-          "v5.4.2 PHYS-S7a/S7c (28.1): C^0 West-TX sa=0.25 gate, single-counted Bowen release, & 1:1 urban refresh parity");
+              b_crop < b_urb && b_crop < 2.30 && b_urb > 1.15 && urb_par_err < 1.0e-2,
+          "v5.4.5 PHYS-S7a/S7c (28.1): C^0 West-TX sa=0.25 gate, crop < urban Bowen separation, & 1:1 urban refresh parity");
 }
 
 // ============================================================================
