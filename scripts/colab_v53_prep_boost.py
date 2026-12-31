@@ -3850,19 +3850,26 @@ def make_boost_leg_entry(
     prev_rad: str,
     lh_iau_minutes: float = 60.0,
     lh_iau_radar_waypoints: list[dict] | None = None,
+    *,
+    duration_min: float | None = None,
+    rapid_refresh: bool = False,
 ) -> dict:
     """Build a single Boost manifest leg entry (100% 60-min moving-storm LH-IAU duty cycle by default)."""
-    moving_lh_iau = bool(h > 0 and prev_rad and rad_str)
+    dur = (0.0 if h == 0 else 60.0) if duration_min is None else float(duration_min)
+    moving_lh_iau = bool(dur > 0.0 and prev_rad and rad_str)
+    lh_min_eff = min(float(lh_iau_minutes), dur) if moving_lh_iau else 0.0
     entry: dict = {
-        "duration_min": 0.0 if h == 0 else 60.0,
+        "duration_min": dur,
         "obs_csv": str(obs_csv),
         "mrms_goes": rad_str,
         "fused_radar": "",
         "lh_iau_radar": prev_rad if moving_lh_iau else "",
         "lh_iau_radar_end": rad_str if moving_lh_iau else "",
-        "lh_iau_minutes": float(lh_iau_minutes) if moving_lh_iau else 0.0,
-        "use_fgat": (h > 0),
+        "lh_iau_minutes": float(lh_min_eff),
+        "use_fgat": (dur > 0.0),
     }
+    if rapid_refresh:
+        entry["rapid_refresh"] = True
     if moving_lh_iau and lh_iau_radar_waypoints:
         valid_wps = [
             {"time_min": float(wp["time_min"]), "path": str(wp["path"])}
@@ -3879,18 +3886,131 @@ def is_subhourly_lh_iau_leg(
     boost_hours: int,
     mode: str,
     step_min: int = 15,
+    *,
+    leg_duration_min: int = 60,
+    is_final_hour: bool | None = None,
 ) -> bool:
     """Return True when Boost leg `h` should fetch sub-hourly MRMS-only LH-IAU waypoints."""
     if h <= 0 or boost_hours <= 0:
         return False
-    if step_min <= 0 or step_min >= 60:
+    if step_min <= 0 or step_min >= int(leg_duration_min):
         return False
     mode_norm = str(mode or "off").strip().lower()
     if mode_norm == "all":
         return True
     if mode_norm == "final":
-        return h == boost_hours
+        return bool(is_final_hour) if is_final_hour is not None else (h == boost_hours)
     return False
+
+
+def build_boost_leg_schedule(
+    t0_cycle: datetime,
+    boost_hours: int,
+    *,
+    rapid_refresh_final_hour: bool = False,
+) -> list[dict]:
+    """Build ordered Boost leg schedule; optionally splits the final hour into two 30-min rapid-refresh legs."""
+    n_hrs = max(0, int(boost_hours))
+    schedule: list[dict] = [
+        {
+            "leg_index": 0,
+            "t_start": t0_cycle,
+            "t_end": t0_cycle,
+            "duration_min": 0.0,
+            "is_init_leg": True,
+            "rapid_refresh": False,
+            "is_final_hour": False,
+            "tag": t0_cycle.strftime("%H%Mz"),
+        }
+    ]
+    if n_hrs == 0:
+        return schedule
+
+    for h in range(1, n_hrs + 1):
+        t_hr_start = t0_cycle + timedelta(hours=h - 1)
+        t_hr_end = t0_cycle + timedelta(hours=h)
+        is_last_hr = (h == n_hrs)
+        if rapid_refresh_final_hour and is_last_hr:
+            t_mid = t_hr_start + timedelta(minutes=30)
+            schedule.append({
+                "leg_index": len(schedule),
+                "t_start": t_hr_start,
+                "t_end": t_mid,
+                "duration_min": 30.0,
+                "is_init_leg": False,
+                "rapid_refresh": True,
+                "is_final_hour": True,
+                "tag": t_mid.strftime("%H%Mz"),
+            })
+            schedule.append({
+                "leg_index": len(schedule),
+                "t_start": t_mid,
+                "t_end": t_hr_end,
+                "duration_min": 30.0,
+                "is_init_leg": False,
+                "rapid_refresh": True,
+                "is_final_hour": True,
+                "tag": t_hr_end.strftime("%H%Mz"),
+            })
+        else:
+            schedule.append({
+                "leg_index": len(schedule),
+                "t_start": t_hr_start,
+                "t_end": t_hr_end,
+                "duration_min": 60.0,
+                "is_init_leg": False,
+                "rapid_refresh": False,
+                "is_final_hour": is_last_hr,
+                "tag": t_hr_end.strftime("%H%Mz"),
+            })
+    return schedule
+
+
+def resolve_ecmwf_ens_cycle_and_leads(
+    t0_cycle: datetime,
+    boost_hours: int,
+    leads_arg: str | None = None,
+) -> tuple[datetime, list[int], list[float], int]:
+    """Resolve parent 6-hourly ECMWF IFS ENS cycle, parent lead hours, relative time_s, and base_lead_hr."""
+    cyc = t0_cycle.astimezone(timezone.utc)
+    parent_hh = (cyc.hour // 6) * 6
+    parent_cycle = cyc.replace(hour=parent_hh, minute=0, second=0, microsecond=0)
+    off_h = int(round((cyc - parent_cycle).total_seconds() / 3600.0))
+
+    if leads_arg is not None and str(leads_arg).strip():
+        rel_leads = [int(tok.strip()) for tok in str(leads_arg).split(",") if tok.strip()]
+        if not rel_leads:
+            raise ValueError(f"Invalid --ecmwf-ens-leads specification: {leads_arg!r}")
+    elif int(boost_hours) >= 1:
+        end_rel = max(3, ((int(boost_hours) + 2) // 3) * 3)
+        rel_leads = [0, end_rel]
+    else:
+        rel_leads = [0]
+
+    parent_leads = [off_h + h for h in rel_leads]
+    time_s = [float(h) * 3600.0 for h in rel_leads]
+    return parent_cycle, parent_leads, time_s, off_h
+
+
+def _read_init_htopo_optional(init_nc: Path) -> np.ndarray | None:
+    """Read 2D h_topo from echo_init.nc if available (supports netCDF4 or h5py)."""
+    if not init_nc.exists():
+        return None
+    try:
+        import netCDF4 as nc4  # type: ignore
+        with nc4.Dataset(str(init_nc), "r") as ds:
+            if "h_topo" in ds.variables:
+                return np.asarray(ds.variables["h_topo"][:], dtype=np.float64)
+    except Exception:
+        pass
+    try:
+        import h5py  # type: ignore
+        with h5py.File(str(init_nc), "r") as f:
+            if "h_topo" in f:
+                return np.asarray(f["h_topo"][:], dtype=np.float64)
+    except Exception:
+        pass
+    return None
 
 
 def fetch_subhourly_lh_iau_waypoints(
@@ -3905,24 +4025,26 @@ def fetch_subhourly_lh_iau_waypoints(
     levels_km: tuple[float, ...],
     stride: int,
     step_min: int = 15,
+    leg_duration_min: int = 60,
     timeout: int = 20,
     min_bytes: int = 50_000,
     max_time_diff_s: float = 360.0,
     fetch_fn: object | None = None,
 ) -> list[dict] | None:
-    """Fetch MRMS-only intermediate LH-IAU waypoints (e.g. :15/:30/:45) for a 60-min Boost leg.
+    """Fetch MRMS-only intermediate LH-IAU waypoints (e.g. :15/:30/:45 or :15 for 30-min legs).
 
     Preserves exact `time_min` offsets when individual slots fail or are unavailable, and returns
     None if endpoints are missing or zero intermediate slots succeed (caller falls back to 2-file mode).
     """
-    if not (prev_rad and rad_str) or step_min <= 0 or step_min >= 60:
+    dur_min = int(leg_duration_min)
+    if not (prev_rad and rad_str) or step_min <= 0 or step_min >= dur_min:
         return None
     if fetch_fn is None:
         from ingest_fused_radar import fetch_mrms_goes_fused_radar
         fetch_fn = fetch_mrms_goes_fused_radar
 
     waypoints: list[dict] = [{"time_min": 0.0, "path": str(prev_rad)}]
-    for offset_min in range(int(step_min), 60, int(step_min)):
+    for offset_min in range(int(step_min), dur_min, int(step_min)):
         t_wp = t_leg_start + timedelta(minutes=offset_min)
         wp_tag = t_wp.strftime("%H%Mz")
         wp_nc = rad_dir / f"mrms_{wp_tag}.nc"
@@ -3956,7 +4078,7 @@ def fetch_subhourly_lh_iau_waypoints(
         except Exception as exc:
             print(f"  [{leg_label}] Sub-hourly MRMS (+{offset_min:02d}m) skipped ({exc})", flush=True)
 
-    waypoints.append({"time_min": 60.0, "path": str(rad_str)})
+    waypoints.append({"time_min": float(dur_min), "path": str(rad_str)})
     return waypoints if len(waypoints) >= 3 else None
 
 
@@ -3985,6 +4107,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=15,
         help="Sub-hourly MRMS LH-IAU waypoint interval in minutes (default: 15 -> :15/:30/:45)",
+    )
+    ap.add_argument(
+        "--rapid-refresh-final-hour",
+        action="store_true",
+        default=False,
+        help="Split final boost hour [t_end-60m, t_end] into two 30-min rapid-refresh legs with [0,15,30] min MRMS waypoints",
+    )
+    ap.add_argument(
+        "--ecmwf-ens",
+        action="store_true",
+        default=False,
+        help="Fetch ECMWF IFS ENS (enfo/pf) coarse DualRes-EnVar ensemble into case/echo_ecmwf_ens_coarse.nc",
+    )
+    ap.add_argument(
+        "--ecmwf-ens-members",
+        type=int,
+        default=24,
+        help="Number of ECMWF IFS ENS perturbed members to fetch (default: 24)",
+    )
+    ap.add_argument(
+        "--ecmwf-ens-stride",
+        type=int,
+        default=10,
+        help="Coarse DualRes horizontal stride for ECMWF IFS ENS NetCDF (default: 10 = 20 km on 2 km grid)",
+    )
+    ap.add_argument(
+        "--ecmwf-ens-leads",
+        default=None,
+        help="Optional comma-separated relative lead hours for ECMWF IFS ENS (e.g. '0,3' or '3'; default auto)",
     )
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--driver-cache-dir", default=None, help="Optional shared cache directory for global raw driver GRIB2 files")
@@ -4042,6 +4193,49 @@ def main() -> int:
         fetch_base_obs=(args.boost_hours <= 0),
     )
 
+    ecmwf_ens_meta: dict | None = None
+    if args.ecmwf_ens:
+        ens_nc = case_dir / "echo_ecmwf_ens_coarse.nc"
+        ens_cycle, ens_leads, ens_time_s, ens_base_lead = resolve_ecmwf_ens_cycle_and_leads(
+            t0_cycle, args.boost_hours, args.ecmwf_ens_leads
+        )
+        if ens_nc.exists() and ens_nc.stat().st_size > 1_000_000:
+            print(f"[v53-prep] Reusing cached ECMWF IFS ENS coarse ensemble -> {ens_nc.name}", flush=True)
+            ecmwf_ens_meta = {
+                "path": str(ens_nc),
+                "n_members": int(args.ecmwf_ens_members),
+                "dual_res_stride": int(args.ecmwf_ens_stride),
+                "lead_hours": ens_leads,
+                "time_s": ens_time_s,
+                "cycle_utc": ens_cycle.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+        else:
+            try:
+                from fetch_drivers import fetch_and_build_ecmwf_ens_coarse_nc
+
+                t_ens = time.time()
+                ht_fine = _read_init_htopo_optional(case_dir / "echo_init.nc")
+                ecmwf_ens_meta = fetch_and_build_ecmwf_ens_coarse_nc(
+                    ens_cycle,
+                    ens_leads,
+                    ens_nc,
+                    preset=PRESETS[args.domain],
+                    domain=args.domain,
+                    dual_res_stride=int(args.ecmwf_ens_stride),
+                    n_members=int(args.ecmwf_ens_members),
+                    h_topo_fine=ht_fine,
+                    time_s=ens_time_s,
+                    base_lead_hr=ens_base_lead,
+                )
+                print(
+                    f"[v53-prep] Built ECMWF IFS ENS coarse DualRes ensemble -> {ens_nc.name} "
+                    f"in {time.time() - t_ens:.1f}s (shape={ecmwf_ens_meta['shape']}, "
+                    f"stride={ecmwf_ens_meta['dual_res_stride']}, leads={ecmwf_ens_meta['lead_hours']})",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[v53-prep] Warning: ECMWF IFS ENS fetch skipped ({exc})", flush=True)
+
     coords = build_grid_coords(PRESETS[args.domain])
     bbox = (
         float(coords["lat"].min()),
@@ -4051,33 +4245,45 @@ def main() -> int:
     )
 
     if args.boost_hours <= 0:
-        print(f"[v53-prep] Cold-start case ready in {case_dir} (driver={used_driver})", flush=True)
+        ens_note = f", ecmwf_ens={ecmwf_ens_meta['path']}" if ecmwf_ens_meta else ""
+        print(f"[v53-prep] Cold-start case ready in {case_dir} (driver={used_driver}{ens_note})", flush=True)
         return 0
 
-    # Clean 4-leg hourly sub-hourly-FGAT boost (00Z, 01Z, 02Z, 03Z; 100% 60-min moving-storm LH-IAU duty cycle)
+    # Hourly (or final-hour 30-min rapid-refresh) sub-hourly-FGAT boost
     levels_10 = (0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 7.0, 9.0, 11.0)
     raw_rad = cache_dir / "mrms_raw"
     raw_rad.mkdir(parents=True, exist_ok=True)
 
+    schedule = build_boost_leg_schedule(
+        t0_cycle,
+        args.boost_hours,
+        rapid_refresh_final_hour=bool(args.rapid_refresh_final_hour),
+    )
+
     legs = []
     rad_paths: list[str] = []
-    for h in range(args.boost_hours + 1):
-        t_leg_end = t0_cycle + timedelta(hours=h)
-        t_leg_start = t0_cycle if h == 0 else (t_leg_end - timedelta(hours=1))
-        tag = t_leg_end.strftime("%H%Mz")
+    for leg_spec in schedule:
+        leg_idx = int(leg_spec["leg_index"])
+        t_leg_start: datetime = leg_spec["t_start"]
+        t_leg_end: datetime = leg_spec["t_end"]
+        dur_min = float(leg_spec["duration_min"])
+        is_init = bool(leg_spec["is_init_leg"])
+        is_rr = bool(leg_spec["rapid_refresh"])
+        is_final_hr = bool(leg_spec["is_final_hour"])
+        tag = str(leg_spec["tag"])
         obs_csv = obs_dir / f"obs_hr_{tag}.csv"
         rad_nc = rad_dir / f"mrms_{tag}.nc"
 
         enable_gpsro = (not args.no_w51) and (not args.no_gpsro)
         enable_atms = (not args.no_w51) and (not args.no_atms)
         build_leg_obs(
-            f"leg{h}_{tag}",
+            f"leg{leg_idx}_{tag}",
             bbox,
             t_leg_start,
             t_leg_end,
             obs_csv,
             cache_dir,
-            is_init_leg=(h == 0),
+            is_init_leg=is_init,
             enable_w51=not args.no_w51,
             enable_gpsro=enable_gpsro,
             enable_atms=enable_atms,
@@ -4088,7 +4294,7 @@ def main() -> int:
         stride = 2 if args.domain == "hrrr_hrdps_2km" else 1
         if rad_nc.exists() and rad_nc.stat().st_size > 200_000:
             rad_str = str(rad_nc)
-            print(f"  [leg{h}_{tag}] Reusing cached {rad_nc.name}", flush=True)
+            print(f"  [leg{leg_idx}_{tag}] Reusing cached {rad_nc.name}", flush=True)
         else:
             try:
                 res = fetch_mrms_goes_fused_radar(
@@ -4096,26 +4302,29 @@ def main() -> int:
                 )
                 if rad_nc.exists() and rad_nc.stat().st_size > 200_000:
                     rad_str = str(rad_nc)
-                    print(f"  [leg{h}_{tag}] 10-lvl MRMS+GOES -> {rad_nc.name} ({res})", flush=True)
+                    print(f"  [leg{leg_idx}_{tag}] 10-lvl MRMS+GOES -> {rad_nc.name} ({res})", flush=True)
             except Exception as exc:
-                print(f"  [leg{h}_{tag}] MRMS radar skipped ({exc})", flush=True)
+                print(f"  [leg{leg_idx}_{tag}] MRMS radar skipped ({exc})", flush=True)
         rad_paths.append(rad_str)
 
-        prev_rad = rad_paths[h - 1] if h > 0 else ""
+        prev_rad = rad_paths[leg_idx - 1] if leg_idx > 0 else ""
         lh_waypoints: list[dict] | None = None
         if (
             prev_rad
             and rad_str
+            and dur_min > 0.0
             and float(args.lh_iau_minutes) > 0.0
             and is_subhourly_lh_iau_leg(
-                h,
+                leg_idx,
                 args.boost_hours,
                 args.lh_iau_subhourly_mode,
                 args.lh_iau_subhourly_step_min,
+                leg_duration_min=int(round(dur_min)),
+                is_final_hour=is_final_hr,
             )
         ):
             lh_waypoints = fetch_subhourly_lh_iau_waypoints(
-                f"leg{h}_{tag}",
+                f"leg{leg_idx}_{tag}",
                 t_leg_start,
                 prev_rad,
                 rad_str,
@@ -4125,6 +4334,7 @@ def main() -> int:
                 levels_km=levels_10,
                 stride=stride,
                 step_min=int(args.lh_iau_subhourly_step_min),
+                leg_duration_min=int(round(dur_min)),
                 timeout=20,
                 min_bytes=50_000,
                 max_time_diff_s=360.0,
@@ -4132,12 +4342,14 @@ def main() -> int:
             )
         legs.append(
             make_boost_leg_entry(
-                h,
+                leg_idx,
                 obs_csv,
                 rad_str,
                 prev_rad,
                 lh_iau_minutes=float(args.lh_iau_minutes),
                 lh_iau_radar_waypoints=lh_waypoints,
+                duration_min=dur_min,
+                rapid_refresh=is_rr,
             )
         )
 
@@ -4154,6 +4366,14 @@ def main() -> int:
         "lh_iau_subhourly_step_min": int(args.lh_iau_subhourly_step_min),
         "legs": legs,
     }
+    if args.rapid_refresh_final_hour:
+        manifest["rapid_refresh_final_hour"] = True
+    if ecmwf_ens_meta is not None:
+        manifest["ecmwf_ens_nc"] = ecmwf_ens_meta["path"]
+        manifest["ecmwf_ens_members"] = ecmwf_ens_meta["n_members"]
+        manifest["ecmwf_ens_stride"] = ecmwf_ens_meta["dual_res_stride"]
+        manifest["ecmwf_ens_leads"] = ecmwf_ens_meta["lead_hours"]
+        manifest["ecmwf_ens_time_s"] = ecmwf_ens_meta["time_s"]
     manifest_path = out_dir / "boost_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"[v53-prep] Wrote {len(legs)}-leg manifest -> {manifest_path}", flush=True)
