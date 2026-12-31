@@ -43,15 +43,17 @@ struct CeilObsDev {
 
 struct SoilStatsAccum {
     int n_soil_cols;
+    int n_noct_soil_cols;
     int n_thermal_cols;
     double sum_abs_dw;
-    ECHO_INLINE SoilStatsAccum() : n_soil_cols(0), n_thermal_cols(0), sum_abs_dw(0.0) {}
+    ECHO_INLINE SoilStatsAccum() : n_soil_cols(0), n_noct_soil_cols(0), n_thermal_cols(0), sum_abs_dw(0.0) {}
     KOKKOS_DEFAULTED_FUNCTION SoilStatsAccum(const SoilStatsAccum&) = default;
     KOKKOS_DEFAULTED_FUNCTION SoilStatsAccum& operator=(const SoilStatsAccum&) = default;
     ECHO_INLINE void operator+=(const SoilStatsAccum& o) {
-        n_soil_cols    += o.n_soil_cols;
-        n_thermal_cols += o.n_thermal_cols;
-        sum_abs_dw     += o.sum_abs_dw;
+        n_soil_cols      += o.n_soil_cols;
+        n_noct_soil_cols += o.n_noct_soil_cols;
+        n_thermal_cols   += o.n_thermal_cols;
+        sum_abs_dw       += o.sum_abs_dw;
     }
 };
 
@@ -184,7 +186,12 @@ ECHO_INLINE bool clear_cloud_cell(int e, int k, int gj, int gi, Real qcap, bool 
 
 }  // namespace detail
 
-struct CaldasSoilStats { int n_soil_cols = 0; int n_thermal_cols = 0; double mean_abs_dw = 0.0; };
+struct CaldasSoilStats {
+    int n_soil_cols = 0;
+    int n_noct_soil_cols = 0;
+    int n_thermal_cols = 0;
+    double mean_abs_dw = 0.0;
+};
 struct CloudAnalysisStats { int n_goes_cleared_cols = 0, n_metar_cleared_cols = 0, n_stratus_built_cols = 0; };
 
 // 1. CaLDAS / HRRR Screen-Level (dT2m, dQ2m) -> (q_soil, t_soil, t_skin) Feedback
@@ -218,6 +225,9 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
 
     auto lm = state.sfc.land_mask; auto swe_v = state.sfc.snow_swe; auto sw_dn = state.sfc.sw_down;
     auto stype = state.sfc.soil_type;
+    auto urban_f = state.sfc.urban_frac;
+    const bool has_urban = (urban_f.size() > 0 && static_cast<int>(urban_f.extent(0)) >= ny + 2 * ng &&
+                            static_cast<int>(urban_f.extent(1)) >= nx + 2 * ng);
     auto t2m_v = state.sfc.t2m;    auto q2m_v = state.sfc.q2m;      auto u10_v = state.sfc.u10m;
     auto v10_v = state.sfc.v10m;   auto tskin = state.sfc.t_skin;   auto tsoil = state.sfc.t_soil;
     auto tveg  = state.sfc.t_veg;  auto tsnow0 = state.sfc.t_snow0; auto tsnow1 = state.sfc.t_snow1;
@@ -306,10 +316,11 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
                 }
 
                 // Physical soil moisture gate G_soil in [0, 1]:
-                // Strictly daytime Bowen-ratio mode (swd > 100 W/m^2, v5.4.1 revert of one-sided nocturnal branch).
+                // Daytime Bowen-ratio mode (swd > 100 W/m^2, untouched) + bounded wind-ventilated
+                // Bowen-sign-consistent nocturnal mode (swd <= 100 W/m^2).
                 if (swe >= Real(1.0) || t0_old <= Real(274.15)) continue;
                 if (has_p1h && precip_1h_mm(e, gj, gi) >= Real(0.2)) continue;
-                if (!Kokkos::isfinite(swd) || swd <= Real(100.0)) continue;
+                if (!Kokkos::isfinite(swd)) continue;
 
                 // Clausius-Clapeyron Bowen-ratio dRH2
                 const Real t2  = Kokkos::max(Real(200.0), Kokkos::min(Real(340.0), t2m_v(e, gj, gi)));
@@ -319,40 +330,89 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
                 const Real rh2 = Kokkos::max(Real(0.0), Kokkos::min(Real(1.2), q2 / qs2));
                 const Real drh = Kokkos::max(Real(-0.25), Kokkos::min(Real(0.25), (dq2 / qs2) - rh2 * (lv_rv / (t2 * t2)) * dt2));
 
-                const Real g_sw = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (swd - Real(100.0)) / Real(300.0)));
-                if (g_sw <= Real(1.0e-6)) continue;
+                if (swd > Real(100.0)) {
+                    const Real g_sw = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (swd - Real(100.0)) / Real(300.0)));
+                    if (g_sw <= Real(1.0e-6)) continue;
 
-                Real lwp = Real(0.0);
-                for (int k = 0; k < nz; ++k) {
-                    const Real qcond = Kokkos::max(Real(0.0), static_cast<Real>(qc(e, k, gj, gi))) +
-                                       Kokkos::max(Real(0.0), static_cast<Real>(qi(e, k, gj, gi))) +
-                                       (has_2cat ? Kokkos::max(Real(0.0), static_cast<Real>(qi2(e, k, gj, gi))) : Real(0.0));
-                    if (qcond > Real(1.0e-8)) lwp += rhobar(k, gj, gi) * dz_s(k, gj, gi) * qcond;
+                    Real lwp = Real(0.0);
+                    for (int k = 0; k < nz; ++k) {
+                        const Real qcond = Kokkos::max(Real(0.0), static_cast<Real>(qc(e, k, gj, gi))) +
+                                           Kokkos::max(Real(0.0), static_cast<Real>(qi(e, k, gj, gi))) +
+                                           (has_2cat ? Kokkos::max(Real(0.0), static_cast<Real>(qi2(e, k, gj, gi))) : Real(0.0));
+                        if (qcond > Real(1.0e-8)) lwp += rhobar(k, gj, gi) * dz_s(k, gj, gi) * qcond;
+                    }
+                    const Real g_cld = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), Real(1.0) - lwp / Real(0.10)));
+                    if (g_cld <= Real(1.0e-5)) continue;
+
+                    const Real u10 = u10_v(e, gj, gi), v10 = v10_v(e, gj, gi);
+                    const Real g_ws = Kokkos::max(Real(0.2), Kokkos::min(Real(1.0), Real(1.0) - Kokkos::sqrt(u10 * u10 + v10 * v10) / Real(12.0)));
+                    const Real g_soil = f_land * g_sw * g_cld * g_ws;
+                    if (g_soil <= Real(1.0e-6)) continue;
+
+                    // Bounded root-zone q_soil(0..2) update in [wilt, fc]
+                    const Real dw0 = Kokkos::max(Real(-0.025), Kokkos::min(Real(0.025), g_soil * Real(0.25) * span_loc * drh));
+                    if (Kokkos::abs(dw0) <= Real(1.0e-8)) continue;
+
+                    const Real q0_o = qsoil(e, 0, gj, gi), q1_o = qsoil(e, 1, gj, gi), q2_o = qsoil(e, 2, gj, gi);
+                    qsoil(e, 0, gj, gi) = Kokkos::max(Kokkos::min(q0_o, wilt_loc), Kokkos::min(Kokkos::max(q0_o, fc_loc), q0_o + dw0));
+                    qsoil(e, 1, gj, gi) = Kokkos::max(Kokkos::min(q1_o, wilt_loc), Kokkos::min(Kokkos::max(q1_o, fc_loc), q1_o + Real(0.70) * dw0));
+                    qsoil(e, 2, gj, gi) = Kokkos::max(Kokkos::min(q2_o, wilt_loc), Kokkos::min(Kokkos::max(q2_o, fc_loc), q2_o + Real(0.35) * dw0));
+                    if (e == 0) { lacc.n_soil_cols += 1; lacc.sum_abs_dw += static_cast<double>(Kokkos::abs(dw0)); }
+                } else {
+                    // Bounded wind-ventilated Bowen-sign-consistent nocturnal q_soil update:
+                    // strictly 0.0 on urban/impervious cells, calm winds (< 2.5 m/s),
+                    // same-sign (dT2 * dQ2 >= 0) or tiny innovations, snowpack, frozen soil, or rain.
+                    const Real f_urb = (has_urban && Kokkos::isfinite(urban_f(gj, gi)))
+                                           ? Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), urban_f(gj, gi)))
+                                           : Real(0.0);
+                    if (f_urb >= Real(0.25)) continue;
+
+                    if (!(dt2 * dq2 < Real(0.0)) ||
+                        Kokkos::abs(dt2) < Real(0.25) ||
+                        Kokkos::abs(dq2) < Real(1.0e-4)) {
+                        continue;
+                    }
+
+                    const Real u10 = u10_v(e, gj, gi), v10 = v10_v(e, gj, gi);
+                    const Real wspd10 = Kokkos::sqrt(u10 * u10 + v10 * v10);
+                    if (!Kokkos::isfinite(wspd10) || wspd10 < Real(2.5)) continue;
+                    const Real g_vent = static_cast<Real>(detail::smoothstep01(2.5f, 5.0f, static_cast<float>(wspd10)));
+                    if (g_vent <= Real(1.0e-6)) continue;
+                    const Real g_ws_hi = Kokkos::max(
+                        Real(0.2),
+                        Kokkos::min(Real(1.0), Real(1.0) - Kokkos::max(Real(0.0), wspd10 - Real(8.0)) / Real(8.0)));
+
+                    Real lwp = Real(0.0);
+                    for (int k = 0; k < nz; ++k) {
+                        const Real qcond = Kokkos::max(Real(0.0), static_cast<Real>(qc(e, k, gj, gi))) +
+                                           Kokkos::max(Real(0.0), static_cast<Real>(qi(e, k, gj, gi))) +
+                                           (has_2cat ? Kokkos::max(Real(0.0), static_cast<Real>(qi2(e, k, gj, gi))) : Real(0.0));
+                        if (qcond > Real(1.0e-8)) lwp += rhobar(k, gj, gi) * dz_s(k, gj, gi) * qcond;
+                    }
+                    const Real g_cld = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), Real(1.0) - lwp / Real(0.10)));
+                    if (g_cld <= Real(1.0e-5)) continue;
+
+                    const Real g_noct = f_land * (Real(1.0) - f_urb) * g_vent * g_ws_hi * g_cld * Real(0.35);
+                    if (g_noct <= Real(1.0e-6)) continue;
+
+                    const Real dw0 = Kokkos::max(Real(-0.008), Kokkos::min(Real(0.008), g_noct * Real(0.25) * span_loc * drh));
+                    if (Kokkos::abs(dw0) <= Real(1.0e-8)) continue;
+
+                    const Real q0_o = qsoil(e, 0, gj, gi), q1_o = qsoil(e, 1, gj, gi), q2_o = qsoil(e, 2, gj, gi);
+                    qsoil(e, 0, gj, gi) = Kokkos::max(Kokkos::min(q0_o, wilt_loc), Kokkos::min(Kokkos::max(q0_o, fc_loc), q0_o + dw0));
+                    qsoil(e, 1, gj, gi) = Kokkos::max(Kokkos::min(q1_o, wilt_loc), Kokkos::min(Kokkos::max(q1_o, fc_loc), q1_o + Real(0.70) * dw0));
+                    qsoil(e, 2, gj, gi) = Kokkos::max(Kokkos::min(q2_o, wilt_loc), Kokkos::min(Kokkos::max(q2_o, fc_loc), q2_o + Real(0.35) * dw0));
+                    if (e == 0) { lacc.n_noct_soil_cols += 1; lacc.sum_abs_dw += static_cast<double>(Kokkos::abs(dw0)); }
                 }
-                const Real g_cld = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), Real(1.0) - lwp / Real(0.10)));
-                if (g_cld <= Real(1.0e-5)) continue;
-
-                const Real u10 = u10_v(e, gj, gi), v10 = v10_v(e, gj, gi);
-                const Real g_ws = Kokkos::max(Real(0.2), Kokkos::min(Real(1.0), Real(1.0) - Kokkos::sqrt(u10 * u10 + v10 * v10) / Real(12.0)));
-                const Real g_soil = f_land * g_sw * g_cld * g_ws;
-                if (g_soil <= Real(1.0e-6)) continue;
-
-                // Bounded root-zone q_soil(0..2) update in [wilt, fc]
-                const Real dw0 = Kokkos::max(Real(-0.025), Kokkos::min(Real(0.025), g_soil * Real(0.25) * span_loc * drh));
-                if (Kokkos::abs(dw0) <= Real(1.0e-8)) continue;
-
-                const Real q0_o = qsoil(e, 0, gj, gi), q1_o = qsoil(e, 1, gj, gi), q2_o = qsoil(e, 2, gj, gi);
-                qsoil(e, 0, gj, gi) = Kokkos::max(Kokkos::min(q0_o, wilt_loc), Kokkos::min(Kokkos::max(q0_o, fc_loc), q0_o + dw0));
-                qsoil(e, 1, gj, gi) = Kokkos::max(Kokkos::min(q1_o, wilt_loc), Kokkos::min(Kokkos::max(q1_o, fc_loc), q1_o + Real(0.70) * dw0));
-                qsoil(e, 2, gj, gi) = Kokkos::max(Kokkos::min(q2_o, wilt_loc), Kokkos::min(Kokkos::max(q2_o, fc_loc), q2_o + Real(0.35) * dw0));
-                if (e == 0) { lacc.n_soil_cols += 1; lacc.sum_abs_dw += static_cast<double>(Kokkos::abs(dw0)); }
             }
         },
         acc);
 
-    out.n_soil_cols    = acc.n_soil_cols;
-    out.n_thermal_cols = acc.n_thermal_cols;
-    out.mean_abs_dw    = (acc.n_soil_cols > 0) ? (acc.sum_abs_dw / static_cast<double>(acc.n_soil_cols)) : 0.0;
+    const int n_tot_soil = acc.n_soil_cols + acc.n_noct_soil_cols;
+    out.n_soil_cols      = acc.n_soil_cols;
+    out.n_noct_soil_cols = acc.n_noct_soil_cols;
+    out.n_thermal_cols   = acc.n_thermal_cols;
+    out.mean_abs_dw      = (n_tot_soil > 0) ? (acc.sum_abs_dw / static_cast<double>(n_tot_soil)) : 0.0;
     return out;
 }
 

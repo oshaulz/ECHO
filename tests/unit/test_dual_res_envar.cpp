@@ -10,9 +10,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <string>
@@ -3701,6 +3703,610 @@ void test_da_speed_cache_batched_dualres_and_lmp_rpcg() {
     }
 }
 
+// ============================================================================
+// Test 15: 4D-DualRes-EnVar Streaming Multi-Time NetCDF, Endpoint Interp &
+//          Exact Self-Adjointness (< 1e-12) of apply_B_ens_4d_dual
+// ============================================================================
+void test_4d_dualres_streaming_and_adjoint() {
+    std::cout << "\n[Test 15] 4D-DualRes-EnVar Streaming NetCDF, Endpoint Interp & Coarse Adjoint (< 1e-12)\n";
+
+    // 15a. Stride-10 20 km NA BF16 VRAM budget check (~0.88 GiB/time, < 1.85 GiB for 2-time 4D)
+    {
+        const auto b20 = echo::da::compute_vram_budget_breakdown(320, 256, 60, 24, true);
+        const double two_time_gib = (2.0 * static_cast<double>(b20.pert_3d_bytes + b20.pert_psfc_bytes) +
+                                     static_cast<double>(b20.loc_scratch_bytes + b20.aux_tables_bytes)) /
+                                    (1024.0 * 1024.0 * 1024.0);
+        check_cond(b20.pert_gib() > 0.80 && b20.pert_gib() < 0.95 && two_time_gib < 1.95,
+                   "Stride-10 (320x256x60, M=24, BF16) VRAM ~0.88 GiB/time (< 1.95 GiB for 2-time 4D)",
+                   "1-time_pert=" + fmt_fix(b20.pert_gib(), 3) + " GiB, 2-time_total=" + fmt_fix(two_time_gib, 3) + " GiB");
+    }
+
+    // 15b. Exact mathematical self-adjointness (< 1e-12), unit L_z col_loc_w, aliasing & primal recovery
+    {
+        const int nx_f = 30, ny_f = 24, nz = 8;
+        const int nx_c = 6,  ny_c = 5,  M = 12;
+
+        echo::da::DualResConfig cfg;
+        cfg.nx_f = nx_f; cfg.ny_f = ny_f; cfg.nz = nz;
+        cfg.nx_c = nx_c; cfg.ny_c = ny_c;
+        cfg.dx_f = 4000.0; cfg.dy_f = 4000.0;
+        cfg.horiz_loc_m = 45000.0;
+        cfg.vert_loc_m  = 2800.0;
+        cfg.filter_passes = 2;
+        cfg.infl_factor   = 1.1;
+        cfg.enable_coastal_mask = true;
+        cfg.enable_terrain_weights = true;
+        cfg.elev_barrier_m = 400.0;
+
+        auto z_lvl = make_z_levels(nz);
+        echo::View2D<echo::Real> lmf("t15.lmf", ny_f, nx_f);
+        echo::View2D<echo::Real> htf("t15.htf", ny_f, nx_f);
+        {
+            auto hlm = Kokkos::create_mirror_view(lmf);
+            auto hht = Kokkos::create_mirror_view(htf);
+            for (int j = 0; j < ny_f; ++j) {
+                for (int i = 0; i < nx_f; ++i) {
+                    const bool land = (i >= nx_f / 3);
+                    hlm(j, i) = land ? echo::Real(1.0) : echo::Real(0.0);
+                    hht(j, i) = land ? static_cast<echo::Real>(200.0 + 40.0 * (i - nx_f / 3)) : echo::Real(0.0);
+                }
+            }
+            Kokkos::deep_copy(lmf, hlm);
+            Kokkos::deep_copy(htf, hht);
+        }
+
+        echo::da::DualResEnVarOp op;
+        op.initialize(cfg, z_lvl, lmf, htf);
+
+        // Mode B stepper snapshot -> step -> bind_to_operator -> set_leg_4d_window
+        echo::da::DualResFieldSet bg_c("t15.bgc", nz, ny_c, nx_c);
+        {
+            auto hf = Kokkos::create_mirror_view(bg_c.f3d);
+            auto hp = Kokkos::create_mirror_view(bg_c.psfc);
+            for (int j = 0; j < ny_c; ++j) {
+                for (int i = 0; i < nx_c; ++i) {
+                    hp(j, i) = 0.99 - 0.002 * i + 0.001 * j;
+                    for (int k = 0; k < nz; ++k) {
+                        hf(0, k, j, i) = 290.0 + 2.0 * k + 0.8 * i;
+                        hf(1, k, j, i) = 0.007 * std::exp(-0.25 * k);
+                        hf(2, k, j, i) = 8.0 + 0.5 * k;
+                        hf(3, k, j, i) = -3.0 + 0.3 * j;
+                    }
+                }
+            }
+            Kokkos::deep_copy(bg_c.f3d, hf);
+            Kokkos::deep_copy(bg_c.psfc, hp);
+        }
+        echo::da::CoarseEnsembleStepper stepper;
+        echo::da::CoarseStepperConfig scfg;
+        scfg.n_ens = M;
+        scfg.amp_psfc_std_pa = 2.0e-4;
+        stepper.init_from_coarse_background(op, bg_c, scfg);
+        stepper.bind_to_operator(op);
+        op.snapshot_start_endpoint();
+        stepper.step(1800.0);
+        stepper.bind_to_operator(op);
+        op.set_leg_4d_window(0.0, 1800.0);
+        check_cond(op.has_4d_endpoints(), "Mode B snapshot_start_endpoint + step + set_leg_4d_window sets has_4d_endpoints()");
+
+        // Verify start & end prolongated endpoints differ after advection step
+        echo::View4D<double> ep0("t15.ep0", 5, nz, ny_f, nx_f);
+        echo::View4D<double> ep1("t15.ep1", 5, nz, ny_f, nx_f);
+        op.prolongate_member_endpoint(0, false, ep0);
+        op.prolongate_member_endpoint(0, true,  ep1);
+        double ep_diff = 0.0, pi_aloft_max = 0.0;
+        {
+            auto h0 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ep0);
+            auto h1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ep1);
+            for (int c = 0; c < 5; ++c) {
+                for (int k = 0; k < nz; ++k) {
+                    for (int j = 0; j < ny_f; ++j) {
+                        for (int i = 0; i < nx_f; ++i) {
+                            ep_diff = std::max(ep_diff, std::abs(h1(c, k, j, i) - h0(c, k, j, i)));
+                            if (c == 0 && k > 0) {
+                                pi_aloft_max = std::max(pi_aloft_max, std::abs(h1(c, k, j, i)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        check_cond(ep_diff > 1.0e-5 && pi_aloft_max == 0.0,
+                   "Mode B prolongate_member_endpoint distinguishes t_start vs t_end and keeps pi(k>0)==0",
+                   "max_diff=" + fmt_sci(ep_diff));
+
+        // Build diverse observation set covering T2m/Q2m (<=3), Psfc (11), UA (4,6,10), IPW (16), ABI (17), GPSRO (21), MW_TB (22)
+        const int n_obs = 48;
+        echo::View1D<echo::da::DualRes4DObsMeta> d_meta("t15.meta", n_obs);
+        echo::View2D<double> yb_4d("t15.yb4d", n_obs, M);
+        echo::View2D<double> w_raw("t15.wraw", n_obs, nz);
+        echo::View2D<double> col_loc_w;
+
+        std::mt19937_64 rng(2026123101ULL);
+        PortableNormal nd;
+        const int obs_types[10] = {
+            static_cast<int>(echo::da::ObsType::T2m),
+            static_cast<int>(echo::da::ObsType::Q2m),
+            static_cast<int>(echo::da::ObsType::Psfc),
+            static_cast<int>(echo::da::ObsType::Theta3D),
+            static_cast<int>(echo::da::ObsType::U3D),
+            static_cast<int>(echo::da::ObsType::T3D),
+            static_cast<int>(echo::da::ObsType::IPW),
+            static_cast<int>(echo::da::ObsType::ABI_WV62),
+            static_cast<int>(echo::da::ObsType::GPSRO),
+            static_cast<int>(echo::da::ObsType::MW_TB)
+        };
+        {
+            auto hm = Kokkos::create_mirror_view(d_meta);
+            auto hy = Kokkos::create_mirror_view(yb_4d);
+            auto hw = Kokkos::create_mirror_view(w_raw);
+            for (int i = 0; i < n_obs; ++i) {
+                const int tp = obs_types[i % 10];
+                const int jc0 = i % (ny_c - 1);
+                const int ic0 = (i * 2) % (nx_c - 1);
+                const int k0  = i % (nz - 1);
+                const double wxc = 0.1 + 0.8 * static_cast<double>((i * 7) % 11) / 10.0;
+                const double wyc = 0.1 + 0.8 * static_cast<double>((i * 5) % 11) / 10.0;
+                const double wz  = 0.1 + 0.8 * static_cast<double>((i * 3) % 11) / 10.0;
+                hm(i) = echo::da::DualRes4DObsMeta{tp, jc0, jc0 + 1, ic0, ic0 + 1, k0, k0 + 1, wxc, wyc, wz};
+                for (int m = 0; m < M; ++m) hy(i, m) = nd(rng);
+                const auto etp = static_cast<echo::da::ObsType>(tp);
+                const bool is_col = (etp == echo::da::ObsType::IPW || echo::da::is_col_jac_obs(etp));
+                for (int k = 0; k < nz; ++k) {
+                    const double zf = static_cast<double>(k) - (1.5 + 0.5 * (i % 5));
+                    hw(i, k) = is_col ? std::exp(-0.35 * zf * zf) : 0.0;
+                }
+            }
+            Kokkos::deep_copy(d_meta, hm);
+            Kokkos::deep_copy(yb_4d, hy);
+            Kokkos::deep_copy(w_raw, hw);
+        }
+
+        // Verify compute_col_loc_weights gives exact unit L_z norm (w^T L_z w == 1.0) on column obs & 0 on non-column
+        op.compute_col_loc_weights(w_raw, col_loc_w);
+        double max_clw_norm_err = 0.0;
+        double max_noncol_clw   = 0.0;
+        {
+            auto h_clw = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, col_loc_w);
+            auto hm    = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_meta);
+            echo::View3D<double> probe("t15.probe", nz, ny_c, nx_c);
+            for (int i = 0; i < n_obs; ++i) {
+                const auto etp = static_cast<echo::da::ObsType>(hm(i).type);
+                const bool is_col = (etp == echo::da::ObsType::IPW || echo::da::is_col_jac_obs(etp));
+                if (!is_col) {
+                    for (int k = 0; k < nz; ++k) max_noncol_clw = std::max(max_noncol_clw, std::abs(h_clw(i, k)));
+                } else {
+                    // Check exact ||L_z^{1/2 T} w||^2 == 1.0 using op's own vertical localization!
+                    // Place w along column (jc=0, ic=0) and run scale_1m_z + smooth_1m_z
+                    Kokkos::deep_copy(probe, 0.0);
+                    auto hp = Kokkos::create_mirror_view(probe);
+                    for (int k = 0; k < nz; ++k) hp(k, 0, 0) = h_clw(i, k);
+                    Kokkos::deep_copy(probe, hp);
+                    op.scale_1m_z_inplace_(probe);
+                    op.smooth_1m_z_inplace_(probe);
+                    Kokkos::deep_copy(hp, probe);
+                    double s2 = 0.0;
+                    for (int k = 0; k < nz; ++k) s2 += hp(k, 0, 0) * hp(k, 0, 0);
+                    max_clw_norm_err = std::max(max_clw_norm_err, std::abs(s2 - 1.0));
+                }
+            }
+        }
+        check_cond(max_clw_norm_err < 1.0e-12 && max_noncol_clw == 0.0,
+                   "compute_col_loc_weights achieves exact unit L_z norm (< 1e-12) & 0 on non-column obs",
+                   "norm_err=" + fmt_sci(max_clw_norm_err));
+
+        // Exact self-adjointness <B_4d y1, y2> == <y1, B_4d y2> & SPD <y1, B_4d y1> == scale * ||v_c||^2
+        echo::View1D<double> y1("t15.y1", n_obs), y2("t15.y2", n_obs);
+        echo::View1D<double> By1("t15.By1", n_obs), By2("t15.By2", n_obs), By1_alias("t15.By1a", n_obs);
+        fill_random_view(y1, 15001ULL);
+        fill_random_view(y2, 15002ULL);
+        Kokkos::deep_copy(By1_alias, y1);
+
+        const double test_scale = 0.65;
+        double vn2 = 0.0;
+        echo::View4D<double> dx_primal("t15.dxp", 5, nz, ny_f, nx_f);
+        op.apply_B_ens_4d_dual(n_obs, d_meta, yb_4d, col_loc_w, y1, By1, test_scale, &vn2, &dx_primal);
+        op.apply_B_ens_4d_dual(n_obs, d_meta, yb_4d, col_loc_w, y2, By2, test_scale, nullptr, nullptr);
+        op.apply_B_ens_4d_dual(n_obs, d_meta, yb_4d, col_loc_w, By1_alias, By1_alias, test_scale, nullptr, nullptr);
+
+        const double lhs_sym = view_dot(By1, y2);
+        const double rhs_sym = view_dot(y1, By2);
+        const double sym_err = std::abs(lhs_sym - rhs_sym) / std::max(1.0e-12, std::abs(lhs_sym) + std::abs(rhs_sym));
+        const double quad_y1 = view_dot(y1, By1);
+        const double spd_err = std::abs(quad_y1 - test_scale * vn2) / std::max(1.0e-12, std::abs(quad_y1));
+
+        double max_alias_err = 0.0, max_sfc_out = 0.0;
+        {
+            auto h1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, By1);
+            auto ha = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, By1_alias);
+            auto hm = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_meta);
+            for (int i = 0; i < n_obs; ++i) {
+                max_alias_err = std::max(max_alias_err, std::abs(h1(i) - ha(i)));
+                if (hm(i).type <= 3) max_sfc_out = std::max(max_sfc_out, std::abs(h1(i)));
+            }
+        }
+        check_cond(sym_err < 1.0e-12 && spd_err < 1.0e-12 && quad_y1 > 0.0 &&
+                   max_alias_err < 1.0e-13 && max_sfc_out == 0.0,
+                   "apply_B_ens_4d_dual exact self-adjointness (<1e-12), SPD ||v||^2, alias safety & type<=3 skip",
+                   "sym_err=" + fmt_sci(sym_err) + ", spd_err=" + fmt_sci(spd_err) +
+                   ", alias_err=" + fmt_sci(max_alias_err));
+
+        // Verify primal recovery dx_f5_out matches explicit sum_m prolongate_member_endpoint(m, true) * alpha_m
+        // by verifying <g_f5, dx_primal> == <y1, H_4D (L_c^{1/2} U_e_dual^T(g_f5))>!
+        // Specifically: U_e_dual(t_a)^T(g_f5) produces v_g = L_c^{1/2 T}(x'(t_a) . P^T g_f5),
+        // and apply_B_ens_4d_dual produces v_y = L_c^{1/2 T} H_4D^T y1 -> <g_f5, dx_primal> == scale * <v_g, v_y>!
+        echo::da::DualResFieldSet g_f("t15.gf", nz, ny_f, nx_f);
+        fill_random_view(g_f.f3d, 15003ULL);
+        fill_random_view(g_f.psfc, 15004ULL);
+        echo::da::DualResEnsCtrl v_g("t15.vg", M, nz, ny_c, nx_c);
+        op.apply_U_e_dual_adj(g_f, v_g);
+        // Apply L_c^{1/2} to v_g -> alpha_g = L_c^{1/2} v_g, then compute H_4D(alpha_g) . y1
+        op.apply_L_half_inplace(v_g);
+        double rhs_primal = 0.0;
+        {
+            auto hag  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, v_g.v);
+            auto hm   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, d_meta);
+            auto hyb  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, yb_4d);
+            auto hclw = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, col_loc_w);
+            auto hy1  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, y1);
+            for (int i = 0; i < n_obs; ++i) {
+                const auto ob = hm(i);
+                if (ob.type <= 3) continue;
+                const auto tp = static_cast<echo::da::ObsType>(ob.type);
+                const int jj[2] = {ob.jc0, ob.jc1};
+                const int ii[2] = {ob.ic0, ob.ic1};
+                const double wh[4] = {(1.0 - ob.wyc) * (1.0 - ob.wxc), (1.0 - ob.wyc) * ob.wxc,
+                                      ob.wyc * (1.0 - ob.wxc), ob.wyc * ob.wxc};
+                double y_val = 0.0;
+                for (int m = 0; m < M; ++m) {
+                    double ae = 0.0;
+                    if (tp == echo::da::ObsType::Psfc) {
+                        for (int c = 0; c < 4; ++c) ae += wh[c] * hag(m, 0, jj[c >> 1], ii[c & 1]);
+                    } else if (tp == echo::da::ObsType::IPW || echo::da::is_col_jac_obs(tp)) {
+                        for (int c = 0; c < 4; ++c) {
+                            double col = 0.0;
+                            for (int k = 0; k < nz; ++k) col += hclw(i, k) * hag(m, k, jj[c >> 1], ii[c & 1]);
+                            ae += wh[c] * col;
+                        }
+                    } else {
+                        const int kk[2] = {ob.k0, ob.k1};
+                        const double wza[2] = {1.0 - ob.wz, ob.wz};
+                        for (int kz = 0; kz < 2; ++kz)
+                            for (int c = 0; c < 4; ++c)
+                                ae += wza[kz] * wh[c] * hag(m, kk[kz], jj[c >> 1], ii[c & 1]);
+                    }
+                    y_val += hyb(i, m) * ae;
+                }
+                rhs_primal += test_scale * hy1(i) * y_val;
+            }
+        }
+        double lhs_primal = 0.0;
+        {
+            auto hdx = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_primal);
+            auto hg3 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, g_f.f3d);
+            auto hgp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, g_f.psfc);
+            for (int k = 0; k < nz; ++k) {
+                for (int j = 0; j < ny_f; ++j) {
+                    for (int i = 0; i < nx_f; ++i) {
+                        if (k == 0) lhs_primal += hdx(0, 0, j, i) * hgp(j, i);
+                        lhs_primal += hdx(1, k, j, i) * hg3(0, k, j, i) +
+                                      hdx(2, k, j, i) * hg3(1, k, j, i) +
+                                      hdx(3, k, j, i) * hg3(2, k, j, i) +
+                                      hdx(4, k, j, i) * hg3(3, k, j, i);
+                    }
+                }
+            }
+        }
+        const double primal_err = std::abs(lhs_primal - rhs_primal) /
+                                  std::max(1.0e-12, std::abs(lhs_primal) + std::abs(rhs_primal));
+        check_cond(primal_err < 1.0e-12,
+                   "apply_B_ens_4d_dual primal recovery exact cross-adjoint <g_f, dx_4d> == <y_r, H_4D L_c U_e^T g_f>",
+                   "rel_err=" + fmt_sci(primal_err));
+    }
+
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+    // 15c. Streaming NetCDF round-trip: 4D single-time (with T->theta, Pa->pi, Earth->LCC, stride auto-match, NaN guard)
+    //      + 5D 2-time (time_s=[0, 10800], exact affine leg endpoint interpolation & boundary clamping)
+    {
+        echo::GridConfig gcfg;
+        gcfg.nx = 30; gcfg.ny = 20; gcfg.nz = 6; gcfg.ng = 3; gcfg.n_ens = 1;
+        gcfg.dx = 10000.0; gcfg.dy = 10000.0; gcfg.z_top = 12000.0;
+        gcfg.enable_map_factors = true;
+        gcfg.ref_lat = 42.0; gcfg.ref_lon = -95.0;
+        gcfg.truelat1 = 33.0; gcfg.truelat2 = 45.0;
+        echo::Grid grid(gcfg);
+        echo::ReferenceState ref(grid);
+        ref.init_constant_N(grid, 290.0, 0.01);
+
+        const int nx_c_file = 6, ny_c_file = 4, nz = gcfg.nz, ne_file = 6;
+        const std::string nc4d_path = "/tmp/echo_test_w2_stream_4d.nc";
+        const std::string nc5d_path = "/tmp/echo_test_w2_stream_5d.nc";
+        const std::string ncnan_path = "/tmp/echo_test_w2_stream_nan.nc";
+
+        auto h_pib = ref.host_pi_bar();
+        auto h_lon = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, grid.lon);
+        const double p0_d  = double(echo::phys::p0);
+        const double rd_cp = double(echo::phys::Rd) / double(echo::phys::cp);
+
+        // Synthetic 2-time ensemble data in raw (T [K], qv, Earth u/v, Psfc [Pa])
+        auto make_raw = [&](int t, int m, int k, int jc, int ic,
+                            double& T_out, double& q_out, double& u_out, double& v_out, double& p_out) {
+            const double dm = static_cast<double>(m) - 0.5 * static_cast<double>(ne_file - 1);
+            const double tf = (t == 0) ? 1.0 : 2.2;
+            const double wave = std::sin(0.5 * ic + 0.4 * jc + 0.2 * k + 0.7 * t);
+            const int gj = gcfg.ng + std::min(gcfg.ny - 1, (jc * gcfg.ny) / ny_c_file);
+            const int gi = gcfg.ng + std::min(gcfg.nx - 1, (ic * gcfg.nx) / nx_c_file);
+            const double pi_k = std::max(0.05, static_cast<double>(h_pib(k, gj, gi)));
+            const double th_m = 290.0 + 3.0 * k + tf * (0.8 * dm + 0.4 * dm * wave);
+            T_out = th_m * pi_k;
+            q_out = 0.008 * std::exp(-0.25 * k) + tf * 2.5e-4 * dm * (0.6 + 0.4 * wave);
+            u_out = 6.0 + tf * (1.2 * dm + 0.5 * dm * wave);
+            v_out = -2.0 + tf * (-0.9 * dm + 0.3 * dm * wave);
+            p_out = 101000.0 + tf * (180.0 * dm + 70.0 * dm * std::cos(0.4 * ic - 0.3 * jc + 0.5 * t));
+        };
+
+        // Write 4D single-time NetCDF-4 file
+        {
+            int ncid = -1, de, dz, dy, dx;
+            int vT, vQ, vU, vV, vP;
+            nc_create(nc4d_path.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid);
+            nc_def_dim(ncid, "ens", ne_file, &de);
+            nc_def_dim(ncid, "z",   nz,      &dz);
+            nc_def_dim(ncid, "y",   ny_c_file, &dy);
+            nc_def_dim(ncid, "x",   nx_c_file, &dx);
+            int d4[4] = {de, dz, dy, dx}, d3[3] = {de, dy, dx};
+            nc_def_var(ncid, "T",    NC_FLOAT, 4, d4, &vT);
+            nc_def_var(ncid, "qv",   NC_FLOAT, 4, d4, &vQ);
+            nc_def_var(ncid, "u",    NC_FLOAT, 4, d4, &vU);
+            nc_def_var(ncid, "v",    NC_FLOAT, 4, d4, &vV);
+            nc_def_var(ncid, "psfc", NC_FLOAT, 3, d3, &vP);
+            const char* tv_str = "T";
+            const char* wf_str = "earth";
+            nc_put_att_text(ncid, NC_GLOBAL, "temp_var",   std::strlen(tv_str), tv_str);
+            nc_put_att_text(ncid, NC_GLOBAL, "wind_frame", std::strlen(wf_str), wf_str);
+            nc_enddef(ncid);
+
+            const size_t n4 = static_cast<size_t>(ne_file) * nz * ny_c_file * nx_c_file;
+            const size_t n3 = static_cast<size_t>(ne_file) * ny_c_file * nx_c_file;
+            std::vector<float> aT(n4), aQ(n4), aU(n4), aV(n4), aP(n3);
+            size_t i4 = 0, i3 = 0;
+            for (int m = 0; m < ne_file; ++m) {
+                for (int k = 0; k < nz; ++k) {
+                    for (int jc = 0; jc < ny_c_file; ++jc) {
+                        for (int ic = 0; ic < nx_c_file; ++ic) {
+                            double Tv, Qv, Uv, Vv, Pv;
+                            make_raw(0, m, k, jc, ic, Tv, Qv, Uv, Vv, Pv);
+                            aT[i4] = static_cast<float>(Tv);
+                            aQ[i4] = static_cast<float>(Qv);
+                            aU[i4] = static_cast<float>(Uv);
+                            aV[i4] = static_cast<float>(Vv);
+                            ++i4;
+                            if (k == 0) aP[i3++] = static_cast<float>(Pv);
+                        }
+                    }
+                }
+            }
+            nc_put_var_float(ncid, vT, aT.data());
+            nc_put_var_float(ncid, vQ, aQ.data());
+            nc_put_var_float(ncid, vU, aU.data());
+            nc_put_var_float(ncid, vV, aV.data());
+            nc_put_var_float(ncid, vP, aP.data());
+            nc_close(ncid);
+        }
+
+        // Write 5D 2-time NetCDF-4 file (time_s = [0.0, 10800.0])
+        {
+            int ncid = -1, dt, de, dz, dy, dx;
+            int vT, vQ, vU, vV, vP, vTime;
+            nc_create(nc5d_path.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid);
+            nc_def_dim(ncid, "time", 2,         &dt);
+            nc_def_dim(ncid, "ens",  ne_file,   &de);
+            nc_def_dim(ncid, "z",    nz,        &dz);
+            nc_def_dim(ncid, "y",    ny_c_file, &dy);
+            nc_def_dim(ncid, "x",    nx_c_file, &dx);
+            int d5[5] = {dt, de, dz, dy, dx}, d4[4] = {dt, de, dy, dx}, d1[1] = {dt};
+            nc_def_var(ncid, "T",      NC_FLOAT,  5, d5, &vT);
+            nc_def_var(ncid, "qv",     NC_FLOAT,  5, d5, &vQ);
+            nc_def_var(ncid, "u",      NC_FLOAT,  5, d5, &vU);
+            nc_def_var(ncid, "v",      NC_FLOAT,  5, d5, &vV);
+            nc_def_var(ncid, "psfc",   NC_FLOAT,  4, d4, &vP);
+            nc_def_var(ncid, "time_s", NC_DOUBLE, 1, d1, &vTime);
+            const char* tv_str = "T";
+            const char* wf_str = "earth";
+            nc_put_att_text(ncid, NC_GLOBAL, "temp_var",   std::strlen(tv_str), tv_str);
+            nc_put_att_text(ncid, NC_GLOBAL, "wind_frame", std::strlen(wf_str), wf_str);
+            nc_enddef(ncid);
+
+            const double times[2] = {0.0, 10800.0};
+            nc_put_var_double(ncid, vTime, times);
+
+            const size_t n5 = static_cast<size_t>(2) * ne_file * nz * ny_c_file * nx_c_file;
+            const size_t n4 = static_cast<size_t>(2) * ne_file * ny_c_file * nx_c_file;
+            std::vector<float> aT(n5), aQ(n5), aU(n5), aV(n5), aP(n4);
+            size_t i5 = 0, i4 = 0;
+            for (int t = 0; t < 2; ++t) {
+                for (int m = 0; m < ne_file; ++m) {
+                    for (int k = 0; k < nz; ++k) {
+                        for (int jc = 0; jc < ny_c_file; ++jc) {
+                            for (int ic = 0; ic < nx_c_file; ++ic) {
+                                double Tv, Qv, Uv, Vv, Pv;
+                                make_raw(t, m, k, jc, ic, Tv, Qv, Uv, Vv, Pv);
+                                aT[i5] = static_cast<float>(Tv);
+                                aQ[i5] = static_cast<float>(Qv);
+                                aU[i5] = static_cast<float>(Uv);
+                                aV[i5] = static_cast<float>(Vv);
+                                ++i5;
+                                if (k == 0) aP[i4++] = static_cast<float>(Pv);
+                            }
+                        }
+                    }
+                }
+            }
+            nc_put_var_float(ncid, vT, aT.data());
+            nc_put_var_float(ncid, vQ, aQ.data());
+            nc_put_var_float(ncid, vU, aU.data());
+            nc_put_var_float(ncid, vV, aV.data());
+            nc_put_var_float(ncid, vP, aP.data());
+            nc_close(ncid);
+        }
+
+        // Write corrupted NaN 4D NetCDF file to verify validation rejection
+        {
+            int ncid = -1, de, dz, dy, dx, vT, vQ, vU, vV, vP;
+            nc_create(ncnan_path.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid);
+            nc_def_dim(ncid, "ens", 2, &de);
+            nc_def_dim(ncid, "z",   nz, &dz);
+            nc_def_dim(ncid, "y",   ny_c_file, &dy);
+            nc_def_dim(ncid, "x",   nx_c_file, &dx);
+            int d4[4] = {de, dz, dy, dx}, d3[3] = {de, dy, dx};
+            nc_def_var(ncid, "T",    NC_FLOAT, 4, d4, &vT);
+            nc_def_var(ncid, "qv",   NC_FLOAT, 4, d4, &vQ);
+            nc_def_var(ncid, "u",    NC_FLOAT, 4, d4, &vU);
+            nc_def_var(ncid, "v",    NC_FLOAT, 4, d4, &vV);
+            nc_def_var(ncid, "psfc", NC_FLOAT, 3, d3, &vP);
+            nc_enddef(ncid);
+            std::vector<float> v4(static_cast<size_t>(2) * nz * ny_c_file * nx_c_file, 280.0f);
+            std::vector<float> v3(static_cast<size_t>(2) * ny_c_file * nx_c_file, 100000.0f);
+            v4[17] = std::numeric_limits<float>::quiet_NaN();
+            nc_put_var_float(ncid, vT, v4.data());
+            nc_put_var_float(ncid, vQ, v4.data());
+            nc_put_var_float(ncid, vU, v4.data());
+            nc_put_var_float(ncid, vV, v4.data());
+            nc_put_var_float(ncid, vP, v3.data());
+            nc_close(ncid);
+        }
+
+        // Initialize op with INTENTIONALLY MISMATCHED coarse dims (10x8 vs file 6x4) to test auto-matching!
+        echo::da::DualResConfig cfg;
+        cfg.nx_f = gcfg.nx; cfg.ny_f = gcfg.ny; cfg.nz = nz;
+        cfg.nx_c = 10; cfg.ny_c = 8;
+        cfg.dx_f = gcfg.dx; cfg.dy_f = gcfg.dy;
+        cfg.horiz_loc_m = 40000.0; cfg.vert_loc_m = 2500.0;
+        cfg.infl_factor = 1.0;
+
+        auto z_lvl = make_z_levels(nz);
+        echo::da::DualResEnVarOp op4d;
+        op4d.initialize(cfg, z_lvl);
+
+        std::vector<double> t4_out;
+        const bool ok_4d = op4d.load_ensemble_netcdf_streaming(nc4d_path, grid, ref, /*max_members=*/4, t4_out);
+        const bool ok_nan = op4d.load_ensemble_netcdf_streaming(ncnan_path, grid, ref, 4, t4_out);
+
+        // Verify 4D streaming conversion (T->theta, Pa->pi, Earth->LCC) & centering against reference!
+        double max_4d_err = 0.0;
+        if (ok_4d) {
+            const int ne_used = 4;
+            const double norm_p = 1.0 / std::sqrt(static_cast<double>(ne_used - 1));
+            auto h_xp3 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, op4d.xp_3d());
+            auto h_xpp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, op4d.xp_psfc());
+            for (int k = 0; k < nz; ++k) {
+                for (int jc = 0; jc < ny_c_file; ++jc) {
+                    for (int ic = 0; ic < nx_c_file; ++ic) {
+                        const int gj = gcfg.ng + std::min(gcfg.ny - 1, (jc * gcfg.ny) / ny_c_file);
+                        const int gi = gcfg.ng + std::min(gcfg.nx - 1, (ic * gcfg.nx) / nx_c_file);
+                        const double pi_k = std::max(0.05, static_cast<double>(h_pib(k, gj, gi)));
+                        double th_arr[4], q_arr[4], u_arr[4], v_arr[4], p_arr[4];
+                        double mth = 0.0, mq = 0.0, mu = 0.0, mv = 0.0, mp = 0.0;
+                        for (int m = 0; m < ne_used; ++m) {
+                            double Tv, Qv, Uv, Vv, Pv;
+                            make_raw(0, m, k, jc, ic, Tv, Qv, Uv, Vv, Pv);
+                            // Match exact NC_FLOAT values written to disk
+                            const double T_nc = static_cast<double>(static_cast<float>(Tv));
+                            const double Q_nc = static_cast<double>(static_cast<float>(Qv));
+                            const double U_nc = static_cast<double>(static_cast<float>(Uv));
+                            const double V_nc = static_cast<double>(static_cast<float>(Vv));
+                            const double P_nc = static_cast<double>(static_cast<float>(Pv));
+                            echo::Real ug = echo::Real(0.0), vg = echo::Real(0.0);
+                            grid.proj.earth_to_grid_wind(static_cast<echo::Real>(U_nc), static_cast<echo::Real>(V_nc),
+                                                         static_cast<double>(h_lon(gj, gi)), ug, vg);
+                            th_arr[m] = T_nc / pi_k;
+                            q_arr[m]  = Q_nc;
+                            u_arr[m]  = static_cast<double>(ug);
+                            v_arr[m]  = static_cast<double>(vg);
+                            p_arr[m]  = std::pow(P_nc / p0_d, rd_cp);
+                            mth += th_arr[m]; mq += q_arr[m]; mu += u_arr[m]; mv += v_arr[m]; mp += p_arr[m];
+                        }
+                        mth /= ne_used; mq /= ne_used; mu /= ne_used; mv /= ne_used; mp /= ne_used;
+                        for (int m = 0; m < ne_used; ++m) {
+                            const int b = m * 4;
+                            const double e_th = std::abs(static_cast<double>(static_cast<float>(h_xp3(b + 0, k, jc, ic))) - (th_arr[m] - mth) * norm_p);
+                            const double e_q  = std::abs(static_cast<double>(static_cast<float>(h_xp3(b + 1, k, jc, ic))) - (q_arr[m]  - mq)  * norm_p);
+                            const double e_u  = std::abs(static_cast<double>(static_cast<float>(h_xp3(b + 2, k, jc, ic))) - (u_arr[m]  - mu)  * norm_p);
+                            const double e_v  = std::abs(static_cast<double>(static_cast<float>(h_xp3(b + 3, k, jc, ic))) - (v_arr[m]  - mv)  * norm_p);
+                            max_4d_err = std::max(max_4d_err, std::max(std::max(e_th, e_q), std::max(e_u, e_v)));
+                            if (k == 0) {
+                                const double e_p = std::abs(static_cast<double>(static_cast<float>(h_xpp(m, jc, ic))) - (p_arr[m] - mp) * norm_p);
+                                max_4d_err = std::max(max_4d_err, e_p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const double tol_4d = (sizeof(echo::StorageReal) == 2) ? 2.5e-2 : 1.0e-5;
+        check_cond(ok_4d && !ok_nan &&
+                   op4d.nx_c() == nx_c_file && op4d.ny_c() == ny_c_file && op4d.n_ens() == 4 &&
+                   !op4d.has_4d_endpoints() && max_4d_err < tol_4d,
+                   "Streaming 4D NetCDF: auto-matches coarse dims, max_members=4, T->theta, Pa->pi, Earth->LCC & NaN rejection",
+                   "max_err=" + fmt_sci(max_4d_err));
+
+        // Load 5D 2-time NetCDF-4 file and verify exact affine endpoint interpolation!
+        echo::da::DualResEnVarOp op5d;
+        op5d.initialize(cfg, z_lvl);
+        std::vector<double> t5_out;
+        const bool ok_5d = op5d.load_ensemble_netcdf_streaming(nc5d_path, grid, ref, /*max_members=*/6, t5_out);
+
+        echo::View4D<double> dx_t0("t15.dxt0", 5, nz, gcfg.ny, gcfg.nx);
+        echo::View4D<double> dx_t1("t15.dxt1", 5, nz, gcfg.ny, gcfg.nx);
+        echo::View4D<double> dx_leg_s("t15.dxls", 5, nz, gcfg.ny, gcfg.nx);
+        echo::View4D<double> dx_leg_e("t15.dxle", 5, nz, gcfg.ny, gcfg.nx);
+        echo::View4D<double> dx_clmp_s("t15.dxcs", 5, nz, gcfg.ny, gcfg.nx);
+        echo::View4D<double> dx_clmp_e("t15.dxce", 5, nz, gcfg.ny, gcfg.nx);
+
+        double max_interp_err = 0.0, max_clamp_err = 0.0;
+        if (ok_5d) {
+            op5d.prolongate_member_endpoint(1, false, dx_t0);
+            op5d.prolongate_member_endpoint(1, true,  dx_t1);
+
+            // Leg window [3600, 7200] inside [0, 10800] -> exact (2/3, 1/3) and (1/3, 2/3) affine blends
+            op5d.set_leg_4d_window(3600.0, 7200.0);
+            op5d.prolongate_member_endpoint(1, false, dx_leg_s);
+            op5d.prolongate_member_endpoint(1, true,  dx_leg_e);
+
+            // Out-of-bounds clamping [-600, 14400] -> exact t0 and t1
+            op5d.set_leg_4d_window(-600.0, 14400.0);
+            op5d.prolongate_member_endpoint(1, false, dx_clmp_s);
+            op5d.prolongate_member_endpoint(1, true,  dx_clmp_e);
+
+            auto h0  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_t0);
+            auto h1  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_t1);
+            auto hls = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_leg_s);
+            auto hle = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_leg_e);
+            auto hcs = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_clmp_s);
+            auto hce = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dx_clmp_e);
+            for (size_t idx = 0; idx < h0.size(); ++idx) {
+                const double v0 = h0.data()[idx], v1 = h1.data()[idx];
+                const double exp_s = (2.0 / 3.0) * v0 + (1.0 / 3.0) * v1;
+                const double exp_e = (1.0 / 3.0) * v0 + (2.0 / 3.0) * v1;
+                max_interp_err = std::max(max_interp_err, std::abs(hls.data()[idx] - exp_s));
+                max_interp_err = std::max(max_interp_err, std::abs(hle.data()[idx] - exp_e));
+                max_clamp_err  = std::max(max_clamp_err,  std::abs(hcs.data()[idx] - v0));
+                max_clamp_err  = std::max(max_clamp_err,  std::abs(hce.data()[idx] - v1));
+            }
+        }
+        check_cond(ok_5d && op5d.has_4d_endpoints() &&
+                   t5_out.size() == 2 && t5_out[0] == 0.0 && t5_out[1] == 10800.0 &&
+                   max_interp_err < 1.0e-12 && max_clamp_err < 1.0e-14,
+                   "Streaming 5D 2-time NetCDF: exact affine leg endpoint interpolation (<1e-12) & boundary clamping",
+                   "interp_err=" + fmt_sci(max_interp_err) + ", clamp_err=" + fmt_sci(max_clamp_err));
+
+        std::remove(nc4d_path.c_str());
+        std::remove(nc5d_path.c_str());
+        std::remove(ncnan_path.c_str());
+    }
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -3723,6 +4329,7 @@ int main(int argc, char* argv[]) {
         test_v541_bucket1_da_fixes();
         test_da_balance_khyd_and_stepper_variance();
         test_da_speed_cache_batched_dualres_and_lmp_rpcg();
+        test_4d_dualres_streaming_and_adjoint();
     }
     Kokkos::finalize();
 

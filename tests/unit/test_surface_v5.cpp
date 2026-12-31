@@ -4274,6 +4274,191 @@ void test_bare_soil_resistance_and_nocturnal_skin() {
     }
 }
 
+// ============================================================================
+// (u) 24/7 CaLDAS Bounded Nocturnal q_soil DA & Daytime 0-ULP Parity
+// ============================================================================
+void test_caldas_247_nocturnal_qsoil() {
+    std::cout << "\n[Test U] 24/7 CaLDAS Daytime 0-ULP Parity & Bounded Nocturnal Ventilated Bowen-Sign q_soil DA\n";
+
+    echo::GridConfig cfg;
+    cfg.nx = 2; cfg.ny = 2; cfg.nz = 6; cfg.z_top = 6000.0; cfg.n_ens = 1;
+    echo::Grid grid(cfg);
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 286.0, 0.01);
+
+    const auto make_base = [&](echo::Real swd_val, echo::Real u10_val) {
+        echo::State s(cfg);
+        Kokkos::deep_copy(s.sfc.land_mask,  echo::Real(1.0));
+        Kokkos::deep_copy(s.sfc.urban_frac, echo::Real(0.0));
+        Kokkos::deep_copy(s.sfc.snow_swe,   echo::Real(0.0));
+        Kokkos::deep_copy(s.sfc.sw_down,    swd_val);
+        Kokkos::deep_copy(s.sfc.t_soil,     echo::Real(285.0));
+        Kokkos::deep_copy(s.sfc.q_soil,     echo::Real(0.22));
+        Kokkos::deep_copy(s.sfc.t_skin,     echo::Real(285.0));
+        Kokkos::deep_copy(s.sfc.t2m,        echo::Real(285.0));
+        Kokkos::deep_copy(s.sfc.u10m,       u10_val);
+        Kokkos::deep_copy(s.sfc.v10m,       echo::Real(0.0));
+        Kokkos::deep_copy(s.sfc.soil_type,  4);  // Silt Loam (wilt=0.10, fc=0.36, span=0.26)
+        const echo::Real qs_285 = echo::microphysics::qsat_from_es(
+            echo::microphysics::esat_liquid(echo::Real(285.0)), echo::Real(100000.0));
+        Kokkos::deep_copy(s.sfc.q2m, echo::Real(0.65) * qs_285);
+        return s;
+    };
+
+    echo::View3D<echo::Real> d_t2("u.dt2", 1, cfg.ny, cfg.nx);
+    echo::View3D<echo::Real> d_q2("u.dq2", 1, cfg.ny, cfg.nx);
+    const int gj = cfg.ng, gi = cfg.ng;
+
+    // U1. Daytime (swd = 350 > 100 W/m^2) exact 0-ULP parity with analytical daytime Bowen-ratio formula
+    {
+        echo::State s_day = make_base(echo::Real(350.0), echo::Real(4.0));
+        Kokkos::deep_copy(d_t2, echo::Real(1.5));
+        Kokkos::deep_copy(d_q2, echo::Real(-0.0008));
+        const auto st = echo::io::apply_caldas_soil_moisture_feedback(grid, ref, d_t2, d_q2, s_day);
+        auto h_qs  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_day.sfc.q_soil);
+        auto h_pib = ref.host_pi_bar();
+        const echo::Real t2  = echo::Real(285.0);
+        const echo::Real pi0 = h_pib(0, gj, gi);
+        const echo::Real p0_r = static_cast<echo::Real>(echo::phys::p0);
+        const echo::Real cp_rd = static_cast<echo::Real>(echo::phys::cp / echo::phys::Rd);
+        const echo::Real lv_rv = static_cast<echo::Real>(echo::phys::Lv / echo::phys::Rv);
+        const echo::Real qs_init = echo::microphysics::qsat_from_es(
+            echo::microphysics::esat_liquid(t2), echo::Real(100000.0));
+        const echo::Real q2  = echo::Real(0.65) * qs_init;
+        const echo::Real qs2 = echo::microphysics::qsat_from_es(
+            echo::microphysics::esat_liquid(t2), p0_r * std::pow(pi0, cp_rd));
+        const echo::Real rh2 = q2 / qs2;
+        const echo::Real drh = (echo::Real(-0.0008) / qs2) - rh2 * (lv_rv / (t2 * t2)) * echo::Real(1.5);
+        const echo::Real g_sw = (echo::Real(350.0) - echo::Real(100.0)) / echo::Real(300.0);
+        const echo::Real g_ws = echo::Real(1.0) - echo::Real(4.0) / echo::Real(12.0);
+        const echo::Real span = echo::surface::usda_soil_props(4).theta_fc - echo::surface::usda_soil_props(4).theta_wilt;
+        const echo::Real dw_ref = g_sw * g_ws * echo::Real(0.25) * span * drh;
+        const echo::Real q0_ref = echo::Real(0.22) + dw_ref;
+        const bool exact_0ulp = (std::bit_cast<uint32_t>(static_cast<float>(h_qs(0, 0, gj, gi))) ==
+                                 std::bit_cast<uint32_t>(static_cast<float>(q0_ref)));
+        check(st.n_soil_cols == 4 && st.n_noct_soil_cols == 0 && exact_0ulp,
+              "U1: Daytime (SW=350) CaLDAS q_soil update is exact 0-ULP untouched with n_noct_soil_cols==0");
+    }
+
+    // U2. Nocturnal ventilated (u10=6.0 >= 2.5 m/s) Bowen-sign-consistent drying, moistening & +-0.008 cap
+    {
+        // (a) Warm-dry error (dT2=+2.0, dQ2=-0.0012 -> dT2*dQ2 < 0) -> negative dw0
+        echo::State s_dry = make_base(echo::Real(0.0), echo::Real(6.0));
+        Kokkos::deep_copy(d_t2, echo::Real(2.0));
+        Kokkos::deep_copy(d_q2, echo::Real(-0.0012));
+        const auto st_dry = echo::io::apply_caldas_soil_moisture_feedback(grid, ref, d_t2, d_q2, s_dry);
+        auto h_qdry = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_dry.sfc.q_soil);
+        const double dw_dry0 = static_cast<double>(h_qdry(0, 0, gj, gi)) - 0.22;
+        const double dw_dry1 = static_cast<double>(h_qdry(0, 1, gj, gi)) - 0.22;
+        const double dw_dry2 = static_cast<double>(h_qdry(0, 2, gj, gi)) - 0.22;
+
+        // (b) Cool-moist error (dT2=-2.0, dQ2=+0.0012 -> dT2*dQ2 < 0) -> positive dw0
+        echo::State s_wet = make_base(echo::Real(0.0), echo::Real(6.0));
+        Kokkos::deep_copy(d_t2, echo::Real(-2.0));
+        Kokkos::deep_copy(d_q2, echo::Real(0.0012));
+        const auto st_wet = echo::io::apply_caldas_soil_moisture_feedback(grid, ref, d_t2, d_q2, s_wet);
+        auto h_qwet = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_wet.sfc.q_soil);
+        const double dw_wet0 = static_cast<double>(h_qwet(0, 0, gj, gi)) - 0.22;
+
+        // (c) Extreme anti-correlated innovations on wide-span soil (span=0.45 -> raw |dw|>0.0098)
+        //     strictly saturate the symmetric +-0.008 m^3/m^3 per-leg cap!
+        echo::State s_cap_neg = make_base(echo::Real(0.0), echo::Real(6.0));
+        Kokkos::deep_copy(s_cap_neg.sfc.soil_type, 0);
+        Kokkos::deep_copy(d_t2, echo::Real(7.5));
+        Kokkos::deep_copy(d_q2, echo::Real(-0.0038));
+        (void)echo::io::apply_caldas_soil_moisture_feedback(
+            grid, ref, d_t2, d_q2, s_cap_neg, echo::View3D<echo::Real>{}, echo::Real(0.05), echo::Real(0.50));
+        auto h_qcn = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_cap_neg.sfc.q_soil);
+        const double dw_cap_neg = static_cast<double>(h_qcn(0, 0, gj, gi)) - 0.22;
+
+        echo::State s_cap_pos = make_base(echo::Real(0.0), echo::Real(6.0));
+        Kokkos::deep_copy(s_cap_pos.sfc.soil_type, 0);
+        Kokkos::deep_copy(d_t2, echo::Real(-7.5));
+        Kokkos::deep_copy(d_q2, echo::Real(0.0038));
+        (void)echo::io::apply_caldas_soil_moisture_feedback(
+            grid, ref, d_t2, d_q2, s_cap_pos, echo::View3D<echo::Real>{}, echo::Real(0.05), echo::Real(0.50));
+        auto h_qcp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_cap_pos.sfc.q_soil);
+        const double dw_cap_pos = static_cast<double>(h_qcp(0, 0, gj, gi)) - 0.22;
+
+        std::cout << std::fixed << std::setprecision(5)
+                  << "  [U2] Nocturnal ventilated Bowen q_soil: dry dw0=" << dw_dry0
+                  << " (L1/L0=" << (dw_dry1 / dw_dry0) << ", L2/L0=" << (dw_dry2 / dw_dry0)
+                  << "), wet dw0=" << dw_wet0 << ", cap=(" << dw_cap_neg << ", " << dw_cap_pos << ")\n";
+        check(st_dry.n_soil_cols == 0 && st_dry.n_noct_soil_cols == 4 &&
+                  dw_dry0 < -1.0e-4 && dw_dry0 >= -0.008001 &&
+                  std::abs(dw_dry1 / dw_dry0 - 0.70) < 1.0e-4 &&
+                  std::abs(dw_dry2 / dw_dry0 - 0.35) < 1.0e-4 &&
+                  st_wet.n_soil_cols == 0 && st_wet.n_noct_soil_cols == 4 &&
+                  dw_wet0 > 1.0e-4 && dw_wet0 <= 0.008001 &&
+                  std::abs(dw_cap_neg - (-0.008)) < 1.0e-5 &&
+                  std::abs(dw_cap_pos - 0.008) < 1.0e-5,
+              "U2: Nocturnal ventilated Bowen-sign q_soil updates both signs with (1.0, 0.70, 0.35) taper & exact +-0.008 cap");
+    }
+
+    // U3. All nocturnal safety gates emit exact 0.0 q_soil update:
+    //     calm wind, same-sign (+/+ and -/-), tiny errors, snowpack, frozen soil, rain, urban, water
+    {
+        auto check_zero_gate = [&](const char* label, echo::State s,
+                                   echo::Real dt_v, echo::Real dq_v,
+                                   const echo::View3D<echo::Real>& p1h = echo::View3D<echo::Real>{}) {
+            Kokkos::deep_copy(d_t2, dt_v);
+            Kokkos::deep_copy(d_q2, dq_v);
+            const auto st = echo::io::apply_caldas_soil_moisture_feedback(grid, ref, d_t2, d_q2, s, p1h);
+            auto hq = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s.sfc.q_soil);
+            const bool untouched = (st.n_soil_cols == 0 && st.n_noct_soil_cols == 0 &&
+                                    hq(0, 0, gj, gi) == echo::Real(0.22) &&
+                                    hq(0, 1, gj, gi) == echo::Real(0.22) &&
+                                    hq(0, 2, gj, gi) == echo::Real(0.22));
+            check(untouched, std::string("U3 safety gate (exact 0.0): ") + label);
+        };
+
+        // 1. Calm wind (< 2.5 m/s) & threshold boundary (2.5 m/s)
+        check_zero_gate("calm wind u10=2.0 m/s", make_base(echo::Real(0.0), echo::Real(2.0)), echo::Real(2.0), echo::Real(-0.0012));
+        check_zero_gate("boundary wind u10=2.5 m/s", make_base(echo::Real(0.0), echo::Real(2.5)), echo::Real(2.0), echo::Real(-0.0012));
+
+        // 2. Same-sign T/q errors (+/+ and -/-)
+        check_zero_gate("same-sign (+dT, +dQ)", make_base(echo::Real(0.0), echo::Real(6.0)), echo::Real(2.0), echo::Real(0.0012));
+        check_zero_gate("same-sign (-dT, -dQ)", make_base(echo::Real(0.0), echo::Real(6.0)), echo::Real(-2.0), echo::Real(-0.0012));
+
+        // 3. Sub-threshold tiny errors
+        check_zero_gate("tiny |dT|<0.25 K", make_base(echo::Real(0.0), echo::Real(6.0)), echo::Real(0.15), echo::Real(-0.0012));
+        check_zero_gate("tiny |dQ|<1e-4 kg/kg", make_base(echo::Real(0.0), echo::Real(6.0)), echo::Real(2.0), echo::Real(-5.0e-5));
+
+        // 4. Snowpack (swe >= 1.0)
+        {
+            echo::State s_sn = make_base(echo::Real(0.0), echo::Real(6.0));
+            Kokkos::deep_copy(s_sn.sfc.snow_swe, echo::Real(5.0));
+            check_zero_gate("snowpack swe=5 mm", std::move(s_sn), echo::Real(2.0), echo::Real(-0.0012));
+        }
+
+        // 5. Frozen soil (t_soil <= 274.15 K)
+        {
+            echo::State s_frz = make_base(echo::Real(0.0), echo::Real(6.0));
+            Kokkos::deep_copy(s_frz.sfc.t_soil, echo::Real(273.5));
+            check_zero_gate("frozen soil t_soil=273.5 K", std::move(s_frz), echo::Real(2.0), echo::Real(-0.0012));
+        }
+
+        // 6. Recent precipitation (precip_1h >= 0.2 mm)
+        {
+            echo::View3D<echo::Real> p1h("u.p1h", 1, cfg.ny_tot(), cfg.nx_tot());
+            Kokkos::deep_copy(p1h, echo::Real(0.5));
+            check_zero_gate("rain precip_1h=0.5 mm", make_base(echo::Real(0.0), echo::Real(6.0)), echo::Real(2.0), echo::Real(-0.0012), p1h);
+        }
+
+        // 7. Urban cell (urban_frac >= 0.25) & water cell (land_mask = 0.0)
+        {
+            echo::State s_urb = make_base(echo::Real(0.0), echo::Real(6.0));
+            Kokkos::deep_copy(s_urb.sfc.urban_frac, echo::Real(0.75));
+            check_zero_gate("urban cell urban_frac=0.75", std::move(s_urb), echo::Real(2.0), echo::Real(-0.0012));
+        }
+        {
+            echo::State s_wat = make_base(echo::Real(0.0), echo::Real(6.0));
+            Kokkos::deep_copy(s_wat.sfc.land_mask, echo::Real(0.0));
+            check_zero_gate("water cell land_mask=0.0", std::move(s_wat), echo::Real(2.0), echo::Real(-0.0012));
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -4307,6 +4492,7 @@ int main(int argc, char* argv[]) {
         test_v545_bare_soil_thin_snow_and_pbl_floor(g60);
         test_surface_refresh_z0veg_and_fresnel_albedo();
         test_bare_soil_resistance_and_nocturnal_skin();
+        test_caldas_247_nocturnal_qsoil();
 
         std::cout << "\n=== Surface V5 Summary: " << g_pass << " passed, " << g_fail << " failed ===\n";
     }
