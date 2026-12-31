@@ -82,6 +82,7 @@ struct State {
     LBCState lbc;
 
     double sim_time_s = 0.0;   // Elapsed simulation time [s]
+    uint32_t p3_sed_step = 0u; // Host step counter for BF16 slow-CFL sedimentation QSR (0 B GPU VRAM)
 
     State() = default;
 
@@ -270,6 +271,7 @@ struct State {
 
     void zero() {
         sim_time_s = 0.0;
+        p3_sed_step = 0u;
         Kokkos::deep_copy(u, Real(0.0));
         Kokkos::deep_copy(v, Real(0.0));
         Kokkos::deep_copy(w, Real(0.0));

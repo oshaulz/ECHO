@@ -597,6 +597,232 @@ void test_v543_p3_rain_breakup_and_ze_cap() {
                   ", dBZ(1.401->1.101)=" + fmt_fix(dbz_old, 2) + "->" + fmt_fix(dbz_new, 2));
 }
 
+// ============================================================================
+// 8. P3 Exact Exponential-PSD Rain Evaporation & Cirrus Microphysics Invariants
+// ============================================================================
+void test_p3_rain_evap_integral_and_cirrus_physics() {
+    std::cout << "[Micro/DA 8] P3 Exact Rain Evaporation Integral & Cirrus HW10 / Cold-Agg / Porosity Invariants\n";
+
+    struct SingleCellCol {
+        echo::Real dz_v = echo::Real(1.0e6);
+        echo::Real rhob = echo::Real(1.1), pib = echo::Real(0.97), thb = echo::Real(300.0);
+        echo::Real thp_v = echo::Real(0.0), pip_v = echo::Real(0.0);
+        echo::Real qv_v = echo::Real(0.0), qc_v = echo::Real(0.0), nc_v = echo::Real(0.0);
+        echo::Real qr_v = echo::Real(0.0), nr_v = echo::Real(0.0);
+        echo::Real qi_v = echo::Real(0.0), qir_v = echo::Real(0.0), bir_v = echo::Real(0.0), ni_v = echo::Real(0.0);
+        echo::Real zi1_v = echo::Real(0.0);
+        ECHO_INLINE echo::Real dz_s(int) const { return dz_v; }
+        ECHO_INLINE echo::Real rho_bar(int) const { return rhob; }
+        ECHO_INLINE echo::Real pi_bar(int) const { return pib; }
+        ECHO_INLINE echo::Real th_bar(int) const { return thb; }
+        ECHO_INLINE echo::Real& thp(int) { return thp_v; }
+        ECHO_INLINE echo::Real pip(int) const { return pip_v; }
+        ECHO_INLINE echo::Real& qv(int) { return qv_v; }
+        ECHO_INLINE echo::Real& qc(int) { return qc_v; }
+        ECHO_INLINE echo::Real& nc(int) { return nc_v; }
+        ECHO_INLINE echo::Real& qr(int) { return qr_v; }
+        ECHO_INLINE echo::Real& nr(int) { return nr_v; }
+        ECHO_INLINE echo::Real& qi(int) { return qi_v; }
+        ECHO_INLINE echo::Real& qir(int) { return qir_v; }
+        ECHO_INLINE echo::Real& bir(int) { return bir_v; }
+        ECHO_INLINE echo::Real& ni(int) { return ni_v; }
+        ECHO_INLINE echo::Real get_zi1(int) const { return zi1_v; }
+        ECHO_INLINE void set_zi1(int, echo::Real z) { zi1_v = z; }
+        ECHO_INLINE echo::Real w_half(int) const { return echo::Real(0.0); }
+        ECHO_INLINE echo::Real land_frac() const { return echo::Real(1.0); }
+        ECHO_INLINE void add_precip_rain(echo::Real) {}
+        ECHO_INLINE void add_precip_ice(echo::Real) {}
+    };
+
+    // (a) Exact exponential-PSD rain evaporation integral vs numerical quadrature at Dv_eq = 1.101 mm
+    {
+        SingleCellCol c;
+        const double T_k = 293.0, p_pa = 92000.0;
+        const double pi_c = std::pow(p_pa / echo::phys::p0, echo::phys::Rd / echo::phys::cp);
+        const double rho = p_pa / (echo::phys::Rd * T_k);
+        c.pib = static_cast<echo::Real>(pi_c);
+        c.thb = static_cast<echo::Real>(T_k / pi_c);
+        c.rhob = static_cast<echo::Real>(rho);
+        const double es_l = static_cast<double>(echo::microphysics::p3_esat_liquid(static_cast<echo::Real>(T_k)));
+        const double qs_l = static_cast<double>(echo::microphysics::qsat_from_es(
+            static_cast<echo::Real>(es_l), static_cast<echo::Real>(p_pa)));
+        const double qr0 = 5.0e-4;
+        const double dv_m = 1.101e-3;
+        const double nr0 = qr0 / ((echo::phys::pi_num / 6.0) * echo::phys::rho_w * dv_m * dv_m * dv_m);
+        c.qv_v = static_cast<echo::Real>(0.55 * qs_l);
+        c.qr_v = static_cast<echo::Real>(qr0);
+        c.nr_v = static_cast<echo::Real>(nr0);
+
+        const double dt_s = 1.0;
+        echo::microphysics::step_p3_column(c, 1, dt_s, false, echo::Real(1.0e8), 1);
+        const double dT_model = static_cast<double>(c.thp_v) * pi_c;  // K over 1 s
+
+        // Exact numerical Atlas-Ulbrich exponential-PSD integral:
+        // int_0^inf D * lambda * exp(-lambda * D) * (0.78 + 0.308 * Sc^(1/3) * sqrt(Re(D))) dD
+        const double lam = std::cbrt(6.0) / dv_m;
+        const double dv_diff = 2.11e-5 * std::pow(T_k / echo::phys::T0, 1.94) * (echo::phys::p0 / p_pa);
+        const double ka = 2.43e-2 * (T_k / echo::phys::T0);
+        const double ab_l = (echo::phys::Lv * echo::phys::Lv) / (ka * echo::phys::Rv * T_k * T_k) +
+                            (echo::phys::Rv * T_k) / (dv_diff * es_l);
+        const double sc13 = std::cbrt((1.7e-5 / rho) / dv_diff);
+        const double rho_fac = std::sqrt(1.225 / rho);
+        const int n_q = 4000;
+        const double d_max = 15.0 / lam;
+        const double dd = d_max / n_q;
+        double integ = 0.0;
+        for (int m = 0; m < n_q; ++m) {
+            const double D = (m + 0.5) * dd;
+            const double vt = std::max(0.0, std::min(12.0, (9.65 - 10.3 * std::exp(-600.0 * D)) * rho_fac));
+            const double re = rho * vt * D / 1.7e-5;
+            const double fv = 0.78 + 0.308 * sc13 * std::sqrt(std::max(0.0, re));
+            integ += D * lam * std::exp(-lam * D) * fv * dd;
+        }
+        const double sub_sat = (qs_l - 0.55 * qs_l) / qs_l;
+        const double evap_exact = 2.0 * echo::phys::pi_num * nr0 * integ * sub_sat / ab_l;
+        const double dT_exact = -(echo::phys::Lv / echo::phys::cp) * evap_exact * dt_s;
+        const double rel_err = std::abs(dT_model - dT_exact) / std::max(1.0e-12, std::abs(dT_exact));
+        // Naive unintegrated formula (using Dv & vtr_m directly) over-evaporated by ~2.53x
+        echo::Real d_tmp = 0, vtm_tmp = 0, vtn_tmp = 0;
+        echo::microphysics::compute_rain_fallspeed(
+            static_cast<echo::Real>(qr0), static_cast<echo::Real>(nr0), static_cast<echo::Real>(rho),
+            d_tmp, vtm_tmp, vtn_tmp);
+        const double f_naive = 0.78 + 0.31 * std::sqrt(rho * static_cast<double>(vtm_tmp) * dv_m / 1.7e-5);
+        const double evap_naive = 2.0 * echo::phys::pi_num * nr0 * dv_m * f_naive * sub_sat / ab_l;
+        const double ratio_vs_naive = (evap_exact > 0.0) ? (std::abs(dT_model) / ((echo::phys::Lv / echo::phys::cp) * evap_naive * dt_s)) : 0.0;
+
+        check_law(rel_err < 0.02 && ratio_vs_naive > 0.35 && ratio_vs_naive < 0.45,
+                  "Exact rain evaporation integral matches numerical Atlas-Ulbrich PSD integral (<2%) & cuts old 2.53x bias",
+                  "dT_model=" + fmt_sci(dT_model) + " K/s, dT_exact=" + fmt_sci(dT_exact) +
+                      " K/s, rel_err=" + fmt_fix(rel_err * 100.0, 2) + "%, ratio_vs_old=" + fmt_fix(ratio_vs_naive, 3));
+    }
+
+    // (b) HW10 cirrus fallspeed (<0.1 m/s), 3M strict ordering vt_z > vt_m > vt_n >= 0.001, & 0-ULP snow >= 350 um
+    {
+        const echo::Real rho_cir = echo::Real(0.40);
+        const double d_sol_grid[] = {15e-6, 25e-6, 40e-6, 60e-6, 150e-6, 200e-6, 350e-6, 500e-6, 1000e-6};
+        bool mono_ok = true;
+        bool ord_3m_ok = true;
+        bool zero_ulp_350 = true;
+        echo::Real vt_prev = echo::Real(0.0);
+        echo::Real vt_15 = echo::Real(0.0), vt_40 = echo::Real(0.0);
+
+        const echo::Real rho_fac = echo::microphysics::fast_pow_pos(echo::Real(1.225) / rho_cir, echo::Real(0.54));
+        for (double d_sol : d_sol_grid) {
+            const double m_i = (echo::phys::pi_num / 6.0) * echo::phys::rho_i * d_sol * d_sol * d_sol;
+            const echo::Real qi = echo::Real(2.0e-5);
+            const echo::Real ni = static_cast<echo::Real>(static_cast<double>(qi) / m_i);
+            const echo::Real zi = echo::microphysics::p3_zi_from_moments(qi, ni, echo::Real(100.0), echo::Real(2.0));
+            const auto ip2 = echo::microphysics::compute_p3_ice_props(qi, echo::Real(0.0), echo::Real(0.0), ni, rho_cir);
+            const auto ip3 = echo::microphysics::compute_p3_ice_props_3m(qi, echo::Real(0.0), echo::Real(0.0), ni, zi, rho_cir);
+            if (!(ip2.vt_mass > vt_prev)) mono_ok = false;
+            vt_prev = ip2.vt_mass;
+            if (!(ip3.vt_z > ip3.base.vt_mass && ip3.base.vt_mass > ip3.base.vt_num && ip3.base.vt_num >= echo::Real(0.001))) {
+                ord_3m_ok = false;
+            }
+            if (std::abs(d_sol - 15e-6) < 1e-9) vt_15 = ip2.vt_mass;
+            if (std::abs(d_sol - 40e-6) < 1e-9) vt_40 = ip2.vt_mass;
+            if (d_sol >= 350e-6 - 1e-12) {
+                const echo::Real vt_old = echo::Real(11.72) * echo::microphysics::fast_pow_pos(ip2.d_mean, echo::Real(0.41)) * rho_fac;
+                const echo::Real vt_hw  = echo::microphysics::p3_vt_snow_hw10(ip2.d_mean, ip2.rho_eff, rho_cir, rho_fac);
+                if (vt_hw != vt_old) zero_ulp_350 = false;
+            }
+        }
+        check_law(mono_ok && ord_3m_ok && zero_ulp_350 &&
+                      vt_15 > echo::Real(0.005) && vt_15 < echo::Real(0.015) &&
+                      vt_40 > echo::Real(0.04) && vt_40 < echo::Real(0.08),
+                  "HW10 cirrus fallspeed (<0.1 m/s, monotone), 3M vt_z > vt_m > vt_n >= 0.001, & exact 0-ULP snow >= 350 um",
+                  "vt(15um)=" + fmt_fix(vt_15, 4) + ", vt(40um)=" + fmt_fix(vt_40, 4) +
+                      " m/s, mono=" + std::to_string(mono_ok) + ", 3M_ord=" + std::to_string(ord_3m_ok) +
+                      ", 0ULP_350=" + std::to_string(zero_ulp_350));
+    }
+
+    // (c) -20 C-anchored cold-T aggregation & d_sol-gated porosity sublimation taper
+    {
+        auto run_agg = [](double T_k) {
+            SingleCellCol c;
+            const double pi_c = 0.75;
+            c.pib = static_cast<echo::Real>(pi_c);
+            c.thb = static_cast<echo::Real>(T_k / pi_c);
+            c.rhob = echo::Real(0.55);
+            const double p_pa = static_cast<double>(echo::microphysics::fast_p_from_pi(
+                c.pib, static_cast<echo::Real>(echo::phys::p0)));
+            const double qs_i = static_cast<double>(echo::microphysics::qsat_from_es(
+                echo::microphysics::p3_esat_ice(static_cast<echo::Real>(T_k)), static_cast<echo::Real>(p_pa)));
+            c.qv_v = static_cast<echo::Real>(qs_i);  // exact ice saturation -> zero dep/sub, pure aggregation!
+            c.qi_v = echo::Real(1.0e-4);
+            c.ni_v = echo::Real(2.0e5);
+            echo::microphysics::step_p3_column(c, 1, 60.0, true, echo::Real(1.0e8), 1);
+            return static_cast<double>(2.0e5 - c.ni_v);
+        };
+        const double dn_m15 = run_agg(258.15);  // -15 C (above -20 C anchor)
+        const double dn_m50 = run_agg(223.15);  // -50 C (30 K below -20 C anchor -> ~11x weaker e_agg)
+        // Analytic ratio exp(0.03*35 + 0.08*30) = exp(3.45) = 31.5x vs unanchored exp(1.05) = 2.86x
+        const double agg_ratio = dn_m15 / std::max(1.0e-9, dn_m50);
+
+        auto run_sub_ratio = [](double d_sol_m) {
+            SingleCellCol c;
+            const double T_k = 248.15, pi_c = 0.80, rho = 0.65;
+            c.pib = static_cast<echo::Real>(pi_c);
+            c.thb = static_cast<echo::Real>(T_k / pi_c);
+            c.rhob = static_cast<echo::Real>(rho);
+            const double p_pa = static_cast<double>(echo::microphysics::fast_p_from_pi(
+                c.pib, static_cast<echo::Real>(echo::phys::p0)));
+            const double es_i = static_cast<double>(echo::microphysics::p3_esat_ice(static_cast<echo::Real>(T_k)));
+            const double qs_i = static_cast<double>(echo::microphysics::qsat_from_es(
+                static_cast<echo::Real>(es_i), static_cast<echo::Real>(p_pa)));
+            const double qi0 = 2.0e-5;
+            const double m_i = (echo::phys::pi_num / 6.0) * echo::phys::rho_i * d_sol_m * d_sol_m * d_sol_m;
+            const double ni0 = qi0 / m_i;
+            c.qv_v = static_cast<echo::Real>(0.60 * qs_i);  // RH_i = 60%
+            c.qi_v = static_cast<echo::Real>(qi0);
+            c.ni_v = static_cast<echo::Real>(ni0);
+            echo::microphysics::step_p3_column(c, 1, 1.0, true, echo::Real(1.0e8), 1);
+            const double dqi_sub = qi0 - static_cast<double>(c.qi_v);
+
+            // Compare against pure Maxwell (psd_sub == 1.0, ni_sub == ni0)
+            const auto ip = echo::microphysics::compute_p3_ice_props(
+                static_cast<echo::Real>(qi0), echo::Real(0.0), echo::Real(0.0),
+                static_cast<echo::Real>(ni0), static_cast<echo::Real>(rho));
+            const double dv_d = 2.11e-5 * std::pow(T_k / echo::phys::T0, 1.94) * (echo::phys::p0 / p_pa);
+            const double ka_d = 2.43e-2 * (T_k / echo::phys::T0);
+            const double ab_i = (echo::phys::Ls * echo::phys::Ls) / (ka_d * echo::phys::Rv * T_k * T_k) +
+                                (echo::phys::Rv * T_k) / (dv_d * es_i);
+            const double re_i = rho * static_cast<double>(ip.vt_mass) * static_cast<double>(ip.d_mean) / 1.7e-5;
+            const double fv   = 0.78 + 0.31 * std::sqrt(std::max(0.0, re_i));
+            const double dqi_maxwell = 2.0 * echo::phys::pi_num * ni0 * static_cast<double>(ip.d_mean) * fv * 0.40 / ab_i;
+            return dqi_sub / std::max(1.0e-30, dqi_maxwell);
+        };
+        const double sub_cirrus = run_sub_ratio(50.0e-6);   // <= 100 um -> pure Maxwell (~1.00)
+        const double sub_virga  = run_sub_ratio(400.0e-6);  // >= 250 um -> full 1.80x porosity boost
+
+        // Cold-tropopause nucleation check: 1.10*qs_i still blocked, -70 C with 1e-7 < super_i < 1e-6 nucleates
+        SingleCellCol c_rh110, c_trop_nuc;
+        c_rh110.pib = echo::Real(0.75); c_rh110.thb = echo::Real(258.15) / c_rh110.pib; c_rh110.rhob = echo::Real(0.7);
+        const double p110 = static_cast<double>(echo::microphysics::fast_p_from_pi(c_rh110.pib, static_cast<echo::Real>(echo::phys::p0)));
+        const double qs110 = static_cast<double>(echo::microphysics::qsat_from_es(
+            echo::microphysics::p3_esat_ice(echo::Real(258.15)), static_cast<echo::Real>(p110)));
+        c_rh110.qv_v = static_cast<echo::Real>(1.10 * qs110);
+        echo::microphysics::step_p3_column(c_rh110, 1, 60.0, true, echo::Real(1.0e8), 1);
+
+        const double pi_tr = std::pow(20000.0 / echo::phys::p0, echo::phys::Rd / echo::phys::cp);
+        c_trop_nuc.pib = static_cast<echo::Real>(pi_tr);
+        c_trop_nuc.thb = static_cast<echo::Real>(198.15 / pi_tr);  // -75 C -> qs_i ~ 3.8e-6, super_i(1.20) ~ 7.6e-7 in (1e-7, 1e-6)
+        c_trop_nuc.rhob = echo::Real(0.35);
+        const double qs_tr = static_cast<double>(echo::microphysics::qsat_from_es(
+            echo::microphysics::p3_esat_ice(echo::Real(198.15)), echo::Real(20000.0)));
+        c_trop_nuc.qv_v = static_cast<echo::Real>(1.20 * qs_tr);
+        echo::microphysics::step_p3_column(c_trop_nuc, 1, 60.0, true, echo::Real(1.0e8), 1);
+
+        check_law(agg_ratio > 12.0 &&
+                      std::abs(sub_cirrus - 1.0) < 0.02 && sub_virga > 1.75 &&
+                      c_rh110.qi_v == echo::Real(0.0) && c_trop_nuc.qi_v > echo::Real(1.0e-8),
+                  "-20 C agg anchor, d_sol porosity taper (1.0x cirrus vs >=1.75x snow virga), & 1.15*qs_i + 1e-7 cold-trop gate",
+                  "agg_ratio(-15/-50)=" + fmt_fix(agg_ratio, 1) + "x, sub(50/400um)=(" +
+                      fmt_fix(sub_cirrus, 3) + "/" + fmt_fix(sub_virga, 3) + "), qi(1.10)=" +
+                      fmt_sci(c_rh110.qi_v) + ", qi(-75C,1.20)=" + fmt_sci(c_trop_nuc.qi_v));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -611,6 +837,7 @@ int main(int argc, char** argv) {
         test_v540_p3_3m_snow_cap_and_aggregation();
         test_v542_exact_dry_density_pwat();
         test_v543_p3_rain_breakup_and_ze_cap();
+        test_p3_rain_evap_integral_and_cirrus_physics();
     }
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::cout << "=== Summary: " << g_pass << " PASS, " << g_fail << " FAIL ("

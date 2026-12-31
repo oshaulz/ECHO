@@ -354,6 +354,12 @@ ECHO_INLINE int wrap_or_clamp_3d(int idx, int n, bool per) {
     return (idx < 0) ? 0 : ((idx >= n) ? (n - 1) : idx);
 }
 
+// Symmetric SLEVE terrain-slope horizontal diffusion damping weight for qv (exact 0-ULP 1.0 on flat/ocean faces)
+ECHO_INLINE float sleve_slope_damp_f(float dz_face, float inv_dz_scale2) {
+    if (inv_dz_scale2 <= 0.0f || dz_face == 0.0f) return 1.0f;
+    return Kokkos::exp(-(dz_face * dz_face) * inv_dz_scale2);
+}
+
 template <typename SrcView, typename DstView>
 void diff6_cell_pass_dev(const char* label, const SrcView& src, const DstView& dst,
                          int ny, int nx, int k_lo, int k_hi,
@@ -392,11 +398,11 @@ void diff6_cell_pass_dev(const char* label, const SrcView& src, const DstView& d
 // Exact mass-weighted conservative monotonic 6th-order filter pass on qv (buffer -> State::qv).
 // Symmetric face dry mass M_f = min(M_L, M_R) guarantees exact sum(M*qv) conservation,
 // constant-field preservation, and strict positivity even over steep SLEVE terrain & LCC m != 1.
-template <typename SrcView, typename MassView>
+template <typename SrcView, typename MassView, typename ZsView>
 void diff6_qv_mw_to_state_dev(const char* label, const SrcView& src, const View4D<Real>& s_qv,
-                              const MassView& mass_cell,
+                              const MassView& mass_cell, const ZsView& g_zs,
                               int e, int ny, int nx, int nz, int ng,
-                              bool per_x, bool per_y, Real fac) {
+                              bool per_x, bool per_y, Real fac, float inv_dz_scale2) {
     const Real fac_64 = fac * Real(1.0 / 64.0);
     Kokkos::parallel_for(
         label,
@@ -416,6 +422,7 @@ void diff6_qv_mw_to_state_dev(const char* label, const SrcView& src, const View4
             const int jp3 = wrap_or_clamp_3d(j + 3, ny, per_y);
             const Real c0   = static_cast<Real>(src(j, i, k));
             const Real mc   = static_cast<Real>(mass_cell(j, i, k));
+            const float zc_s = static_cast<float>(g_zs(k, ng + j, ng + i));
             const Real qxm2 = static_cast<Real>(src(j, im2, k));
             const Real qxm1 = static_cast<Real>(src(j, im1, k));
             const Real qxp1 = static_cast<Real>(src(j, ip1, k));
@@ -424,8 +431,12 @@ void diff6_qv_mw_to_state_dev(const char* label, const SrcView& src, const View4
                 qxm2, qxm1, c0, qxp1, qxp2, static_cast<Real>(src(j, ip3, k)));
             const Real fm_x = echo::turbulence::diff_6th_monotonic_flux(
                 static_cast<Real>(src(j, im3, k)), qxm2, qxm1, c0, qxp1, qxp2);
-            const Real mf_e = Kokkos::min(mc, static_cast<Real>(mass_cell(j, ip1, k)));
-            const Real mf_w = Kokkos::min(static_cast<Real>(mass_cell(j, im1, k)), mc);
+            const Real ws_e = static_cast<Real>(sleve_slope_damp_f(
+                static_cast<float>(g_zs(k, ng + j, ng + ip1)) - zc_s, inv_dz_scale2));
+            const Real ws_w = static_cast<Real>(sleve_slope_damp_f(
+                zc_s - static_cast<float>(g_zs(k, ng + j, ng + im1)), inv_dz_scale2));
+            const Real mf_e = ws_e * Kokkos::min(mc, static_cast<Real>(mass_cell(j, ip1, k)));
+            const Real mf_w = ws_w * Kokkos::min(static_cast<Real>(mass_cell(j, im1, k)), mc);
 
             const Real qym2 = static_cast<Real>(src(jm2, i, k));
             const Real qym1 = static_cast<Real>(src(jm1, i, k));
@@ -435,8 +446,12 @@ void diff6_qv_mw_to_state_dev(const char* label, const SrcView& src, const View4
                 qym2, qym1, c0, qyp1, qyp2, static_cast<Real>(src(jp3, i, k)));
             const Real fm_y = echo::turbulence::diff_6th_monotonic_flux(
                 static_cast<Real>(src(jm3, i, k)), qym2, qym1, c0, qyp1, qyp2);
-            const Real mf_n = Kokkos::min(mc, static_cast<Real>(mass_cell(jp1, i, k)));
-            const Real mf_s = Kokkos::min(static_cast<Real>(mass_cell(jm1, i, k)), mc);
+            const Real ws_n = static_cast<Real>(sleve_slope_damp_f(
+                static_cast<float>(g_zs(k, ng + jp1, ng + i)) - zc_s, inv_dz_scale2));
+            const Real ws_s = static_cast<Real>(sleve_slope_damp_f(
+                zc_s - static_cast<float>(g_zs(k, ng + jm1, ng + i)), inv_dz_scale2));
+            const Real mf_n = ws_n * Kokkos::min(mc, static_cast<Real>(mass_cell(jp1, i, k)));
+            const Real mf_s = ws_s * Kokkos::min(static_cast<Real>(mass_cell(jm1, i, k)), mc);
 
             const Real inc = (fac_64 / mc) * ((mf_e * fp_x - mf_w * fm_x) + (mf_n * fp_y - mf_s * fm_y));
             s_qv(e, k, ng + j, ng + i) = Kokkos::max(Real(0.0), c0 + inc);
@@ -1654,19 +1669,19 @@ void diff6_v_1pass_sram_dev(const char* label, const SrcView& src, const GaleVie
 
 // SRAM-fused single-pass exact dry-mass-weighted conservative monotonic Filter6 on qv -> State::qv
 // (32x32 tile gives 100% coalesced GaleLayout reads AND 100% coalesced LayoutRight writes into State::qv!)
-template <typename SrcView, typename MassView>
+template <typename SrcView, typename MassView, typename ZsView>
 void diff6_qv_mw_1pass_sram_dev(const char* label, const SrcView& src, const View4D<Real>& s_qv,
-                                const MassView& mass_cell,
+                                const MassView& mass_cell, const ZsView& g_zs,
                                 int e, int ny, int nx, int nz, int ng,
-                                bool per_x, bool per_y, Real fac) {
+                                bool per_x, bool per_y, Real fac, float inv_dz_scale2) {
     constexpr int T  = 32;
     constexpr int S  = T + 6;   // 38 (3-cell halo for 1 pass)
-    constexpr int M  = T + 2;   // 34 (1-cell halo around 32x32 interior for mf_e/w/n/s)
+    constexpr int M  = T + 2;   // 34 (1-cell halo around 32x32 interior for mf_e/w/n/s and s_zs)
     const int nty = (ny + T - 1) / T;
     const int ntx = (nx + T - 1) / T;
     const Real fac_64 = fac * Real(1.0 / 64.0);
     const size_t shmem = FfslScratchF2D::shmem_size(S, S) +
-                         FfslScratchF2D::shmem_size(M, M) +
+                         2u * FfslScratchF2D::shmem_size(M, M) +
                          FfslScratchF2D::shmem_size(T, T + 1);
     Kokkos::parallel_for(
         label,
@@ -1684,6 +1699,7 @@ void diff6_qv_mw_1pass_sram_dev(const char* label, const SrcView& src, const Vie
 
             FfslScratchF2D s_src(team.team_scratch(0), S, S);
             FfslScratchF2D s_mc (team.team_scratch(0), M, M);
+            FfslScratchF2D s_zs (team.team_scratch(0), M, M);
             FfslScratchF2D s_out(team.team_scratch(0), T, T + 1);
 
             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, S * S), [&](int idx) {
@@ -1699,6 +1715,7 @@ void diff6_qv_mw_1pass_sram_dev(const char* label, const SrcView& src, const Vie
                 const int jg = wrap_or_clamp_3d(j0 + my - 1, ny, per_y);
                 const int ig = wrap_or_clamp_3d(i0 + mx - 1, nx, per_x);
                 s_mc(my, mx) = static_cast<float>(mass_cell(jg, ig, k));
+                s_zs(my, mx) = static_cast<float>(g_zs(k, ng + jg, ng + ig));
             });
             team.team_barrier();
 
@@ -1712,6 +1729,7 @@ void diff6_qv_mw_1pass_sram_dev(const char* label, const SrcView& src, const Vie
                 const int mx = li + 1;
                 const Real c0   = static_cast<Real>(s_src(sy, sx));
                 const Real mc   = static_cast<Real>(s_mc(my, mx));
+                const float zc_s = s_zs(my, mx);
                 const Real qxm2 = static_cast<Real>(s_src(sy, sx - 2));
                 const Real qxm1 = static_cast<Real>(s_src(sy, sx - 1));
                 const Real qxp1 = static_cast<Real>(s_src(sy, sx + 1));
@@ -1720,8 +1738,10 @@ void diff6_qv_mw_1pass_sram_dev(const char* label, const SrcView& src, const Vie
                     qxm2, qxm1, c0, qxp1, qxp2, static_cast<Real>(s_src(sy, sx + 3)));
                 const Real fm_x = echo::turbulence::diff_6th_monotonic_flux(
                     static_cast<Real>(s_src(sy, sx - 3)), qxm2, qxm1, c0, qxp1, qxp2);
-                const Real mf_e = Kokkos::min(mc, static_cast<Real>(s_mc(my, mx + 1)));
-                const Real mf_w = Kokkos::min(static_cast<Real>(s_mc(my, mx - 1)), mc);
+                const Real ws_e = static_cast<Real>(sleve_slope_damp_f(s_zs(my, mx + 1) - zc_s, inv_dz_scale2));
+                const Real ws_w = static_cast<Real>(sleve_slope_damp_f(zc_s - s_zs(my, mx - 1), inv_dz_scale2));
+                const Real mf_e = ws_e * Kokkos::min(mc, static_cast<Real>(s_mc(my, mx + 1)));
+                const Real mf_w = ws_w * Kokkos::min(static_cast<Real>(s_mc(my, mx - 1)), mc);
 
                 const Real qym2 = static_cast<Real>(s_src(sy - 2, sx));
                 const Real qym1 = static_cast<Real>(s_src(sy - 1, sx));
@@ -1731,8 +1751,10 @@ void diff6_qv_mw_1pass_sram_dev(const char* label, const SrcView& src, const Vie
                     qym2, qym1, c0, qyp1, qyp2, static_cast<Real>(s_src(sy + 3, sx)));
                 const Real fm_y = echo::turbulence::diff_6th_monotonic_flux(
                     static_cast<Real>(s_src(sy - 3, sx)), qym2, qym1, c0, qyp1, qyp2);
-                const Real mf_n = Kokkos::min(mc, static_cast<Real>(s_mc(my + 1, mx)));
-                const Real mf_s = Kokkos::min(static_cast<Real>(s_mc(my - 1, mx)), mc);
+                const Real ws_n = static_cast<Real>(sleve_slope_damp_f(s_zs(my + 1, mx) - zc_s, inv_dz_scale2));
+                const Real ws_s = static_cast<Real>(sleve_slope_damp_f(zc_s - s_zs(my - 1, mx), inv_dz_scale2));
+                const Real mf_n = ws_n * Kokkos::min(mc, static_cast<Real>(s_mc(my + 1, mx)));
+                const Real mf_s = ws_s * Kokkos::min(static_cast<Real>(s_mc(my - 1, mx)), mc);
 
                 const Real inc = (fac_64 / mc) * ((mf_e * fp_x - mf_w * fm_x) + (mf_n * fp_y - mf_s * fm_y));
                 s_out(lj, li) = static_cast<float>(Kokkos::max(Real(0.0), c0 + inc));
@@ -11167,6 +11189,9 @@ struct Gale3DP3Column {
     ECHO_INLINE Real dz_s(int k) const    { return v_dz_s(k, j_g, i_g); }
 
     ECHO_INLINE Real land_frac() const { return v_land_mask(j_g, i_g); }
+    ECHO_INLINE uint32_t sed_col_hash() const {
+        return echo::microphysics::p3_hash_col_coords(e, j_g, i_g);
+    }
     ECHO_INLINE Real spp_p3_rime() const { return use_spp ? spp.p3_rime(e, j_g, i_g) : Real(1.0); }
     ECHO_INLINE Real spp_p3_auto() const { return use_spp ? spp.p3_auto(e, j_g, i_g) : Real(1.0); }
     ECHO_INLINE void add_precip_rain(Real dmm) {
@@ -11334,6 +11359,7 @@ void dispatch_gale3d_p3_strips(
     int ne, int nx, int64_t ny64, int64_t n_strips_x64, int64_t nx64, int nz, int ng,
     double dt, bool enable_ice, Real nc0, int n_sub, bool smoke_ccn_fb,
     bool accum_snow, bool has_smoke_dep, bool use_spp, const echo::ensemble::SPPFields& spp_v,
+    uint32_t sed_step,
     const View1D<int>& p3_counts, const View1D<int>& strip_queue, const View1D<uint8_t>& col_flags,
     const View4D<Real>& thp, const View4D<Real>& pip, const View4D<Real>& w, const View4D<Real>& qv,
     const View4D<StorageReal>& qc, const View4D<StorageReal>& nc,
@@ -11387,7 +11413,7 @@ void dispatch_gale3d_p3_strips(
                 uint8_t p3_pb = 0u;
                 echo::microphysics::step_p3_column<Enable2Cat, Enable3Mom, EnableSmoke>(
                     col, nz, dt, enable_ice, nc0, n_sub, smoke_ccn_fb,
-                    (ne == 1) ? &p3_pb : nullptr);
+                    (ne == 1) ? &p3_pb : nullptr, sed_step);
                 if (ne == 1) {
                     // P3-2 register-fused phase bits (eliminates post-P3 global memory view scan):
                     //   step_p3_column out_phase_bits: 1u=liq/rain, 2u=ice1, 4u=ice2, 8u=smoke
@@ -12099,6 +12125,8 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
     const Real fac_uv_lin = (do_diff6 && fac_uv > Real(0))
                                 ? static_cast<Real>(0.08 * (static_cast<double>(fac_uv) / 0.06))
                                 : Real(0);
+    // Symmetric SLEVE slope damping on qv horizontal diffusion only (dz_scale = 200 m; exact 0-ULP on flat terrain)
+    const float inv_dz_slp2_f = 1.0f / (200.0f * 200.0f);
 
     if (do_smag) {
         // Track 3 Exp A: HRRR v4 (km_opt=4) / ICON-D2 2D horizontal Smagorinsky:
@@ -12291,11 +12319,17 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                     const float m_n_f = use_msf ? (0.5f * (mc_msf + m2d(jp, i))) : 1.0f;
                     const float m_s_f = use_msf ? (0.5f * (mc_msf + m2d(jm, i))) : 1.0f;
 
+                    const float zc_s = static_cast<float>(g_zs(k, ng + j, ng + i));
+                    const float ws_e = sleve_slope_damp_f(static_cast<float>(g_zs(k, ng + j, ng + ip)) - zc_s, inv_dz_slp2_f);
+                    const float ws_w = sleve_slope_damp_f(zc_s - static_cast<float>(g_zs(k, ng + j, ng + im)), inv_dz_slp2_f);
+                    const float ws_n = sleve_slope_damp_f(static_cast<float>(g_zs(k, ng + jp, ng + i)) - zc_s, inv_dz_slp2_f);
+                    const float ws_s = sleve_slope_damp_f(zc_s - static_cast<float>(g_zs(k, ng + jm, ng + i)), inv_dz_slp2_f);
+
                     const float mc   = tmp_a(j, i, k);
-                    const float mf_e = Kokkos::min(mc, tmp_a(j, ip, k));
-                    const float mf_w = Kokkos::min(tmp_a(j, im, k), mc);
-                    const float mf_n = Kokkos::min(mc, tmp_a(jp, i, k));
-                    const float mf_s = Kokkos::min(tmp_a(jm, i, k), mc);
+                    const float mf_e = ws_e * Kokkos::min(mc, tmp_a(j, ip, k));
+                    const float mf_w = ws_w * Kokkos::min(tmp_a(j, im, k), mc);
+                    const float mf_n = ws_n * Kokkos::min(mc, tmp_a(jp, i, k));
+                    const float mf_s = ws_s * Kokkos::min(tmp_a(jm, i, k), mc);
 
                     const float qc   = qv_g(j, i, k);
                     const float fx_e = mf_e * (ke * (m_e_f * m_e_f)) * (qv_g(j, ip, k) - qc) * inv_dx2_f;
@@ -12333,7 +12367,7 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
         if (do_diff6) {
             diff6_cell_1pass_sram_dev("gale3d.diff6_thp_1p_sram", tend, thp, ny, nx, 0, nz, per_x, per_y, fac);
             if (has_moist) {
-                diff6_qv_mw_1pass_sram_dev("gale3d.diff6_qv_1p_sram", tmp_b, s_qv, tmp_a, e, ny, nx, nz, ng, per_x, per_y, fac);
+                diff6_qv_mw_1pass_sram_dev("gale3d.diff6_qv_1p_sram", tmp_b, s_qv, tmp_a, g_zs, e, ny, nx, nz, ng, per_x, per_y, fac, inv_dz_slp2_f);
             }
         } else {
             Kokkos::parallel_for(
@@ -12651,7 +12685,7 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                     tmp_a(j, i, k) = Kokkos::max(1.0e-12f, im2 * dzk * static_cast<float>(rdry(e, k, j, i)));
                     tmp_b(j, i, k) = static_cast<float>(s_qv(e, k, gj, gi));
                 });
-            diff6_qv_mw_to_state_dev("gale3d.diff6_qv_nd1", tmp_b, s_qv, tmp_a, e, ny, nx, nz, ng, per_x, per_y, fac);
+            diff6_qv_mw_to_state_dev("gale3d.diff6_qv_nd1", tmp_b, s_qv, tmp_a, g_zs, e, ny, nx, nz, ng, per_x, per_y, fac, inv_dz_slp2_f);
             if (has_qc && s_land.extent(0) > 0 && s_pblh.extent(0) > 0) {
                 Kokkos::parallel_for(
                     "gale3d.stage_qc_wmbl_nd",
@@ -18386,6 +18420,7 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
     // 2M/3M P3 microphysics cadence (<= 30 s per conversion substep; Phase 2 sedimentation runs exact
     // per-column Courant n_sed = ceil(cfl_max) substepping inside step_p3_column!)
     const int n_sub = std::max(1, static_cast<int>(std::ceil(dt / 30.0)));
+    const uint32_t sed_step = ++state.p3_sed_step;
 
     auto thp = state.theta_p;
     auto pip = state.pi_p;
@@ -18596,7 +18631,7 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
                                 uint8_t p3_pb = 0u;
                                 echo::microphysics::step_p3_column_smem<true>(
                                     col, smem_ptr, tid, tsz, nz, dt, enable_ice, nc0, n_sub,
-                                    (ne == 1) ? &p3_pb : nullptr);
+                                    (ne == 1) ? &p3_pb : nullptr, sed_step);
                                 if (ne == 1) {
                                     col_flags(cidx) = static_cast<uint8_t>((p3_pb & static_cast<uint8_t>(7u)) << 1);
                                 }
@@ -18637,7 +18672,7 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
                                 uint8_t p3_pb = 0u;
                                 echo::microphysics::step_p3_column_smem<false>(
                                     col, smem_ptr, tid, tsz, nz, dt, enable_ice, nc0, n_sub,
-                                    (ne == 1) ? &p3_pb : nullptr);
+                                    (ne == 1) ? &p3_pb : nullptr, sed_step);
                                 if (ne == 1) {
                                     col_flags(cidx) = static_cast<uint8_t>((p3_pb & static_cast<uint8_t>(7u)) << 1);
                                 }
@@ -18651,14 +18686,14 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
             const int stride_strips = max_teams;
             const int p3_mode = (enable_2cat ? 1 : 0) | (enable_3mom ? 2 : 0) | (enable_smoke ? 4 : 0);
             switch (p3_mode) {
-                case 0: dispatch_gale3d_p3_strips<false, false, false>("gale3d.p3_persistent_fb", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-                case 1: dispatch_gale3d_p3_strips<true,  false, false>("gale3d.p3_persistent_fb_2cat", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-                case 2: dispatch_gale3d_p3_strips<false, true,  false>("gale3d.p3_persistent_fb_3m", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-                case 3: dispatch_gale3d_p3_strips<true,  true,  false>("gale3d.p3_persistent_fb_2cat_3m", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-                case 4: dispatch_gale3d_p3_strips<false, false, true >("gale3d.p3_persistent_fb_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-                case 5: dispatch_gale3d_p3_strips<true,  false, true >("gale3d.p3_persistent_fb_2cat_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-                case 6: dispatch_gale3d_p3_strips<false, true,  true >("gale3d.p3_persistent_fb_3m_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-                default: dispatch_gale3d_p3_strips<true, true,  true >("gale3d.p3_persistent_fb_2cat_3m_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 0: dispatch_gale3d_p3_strips<false, false, false>("gale3d.p3_persistent_fb", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 1: dispatch_gale3d_p3_strips<true,  false, false>("gale3d.p3_persistent_fb_2cat", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 2: dispatch_gale3d_p3_strips<false, true,  false>("gale3d.p3_persistent_fb_3m", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 3: dispatch_gale3d_p3_strips<true,  true,  false>("gale3d.p3_persistent_fb_2cat_3m", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 4: dispatch_gale3d_p3_strips<false, false, true >("gale3d.p3_persistent_fb_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 5: dispatch_gale3d_p3_strips<true,  false, true >("gale3d.p3_persistent_fb_2cat_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 6: dispatch_gale3d_p3_strips<false, true,  true >("gale3d.p3_persistent_fb_3m_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                default: dispatch_gale3d_p3_strips<true, true,  true >("gale3d.p3_persistent_fb_2cat_3m_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
             }
         }
         if (update_diag) {
@@ -18679,14 +18714,14 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
         const int64_t n_launch = static_cast<int64_t>(n_wet_strips) * 32;
         const int p3_mode = (enable_2cat ? 1 : 0) | (enable_3mom ? 2 : 0) | (enable_smoke ? 4 : 0);
         switch (p3_mode) {
-            case 0: dispatch_gale3d_p3_strips<false, false, false>("gale3d.p3_compacted_launch", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-            case 1: dispatch_gale3d_p3_strips<true,  false, false>("gale3d.p3_compacted_launch_2cat", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-            case 2: dispatch_gale3d_p3_strips<false, true,  false>("gale3d.p3_compacted_launch_3m", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-            case 3: dispatch_gale3d_p3_strips<true,  true,  false>("gale3d.p3_compacted_launch_2cat_3m", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-            case 4: dispatch_gale3d_p3_strips<false, false, true >("gale3d.p3_compacted_launch_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-            case 5: dispatch_gale3d_p3_strips<true,  false, true >("gale3d.p3_compacted_launch_2cat_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-            case 6: dispatch_gale3d_p3_strips<false, true,  true >("gale3d.p3_compacted_launch_3m_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-            default: dispatch_gale3d_p3_strips<true, true,  true >("gale3d.p3_compacted_launch_2cat_3m_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 0: dispatch_gale3d_p3_strips<false, false, false>("gale3d.p3_compacted_launch", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 1: dispatch_gale3d_p3_strips<true,  false, false>("gale3d.p3_compacted_launch_2cat", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 2: dispatch_gale3d_p3_strips<false, true,  false>("gale3d.p3_compacted_launch_3m", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 3: dispatch_gale3d_p3_strips<true,  true,  false>("gale3d.p3_compacted_launch_2cat_3m", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 4: dispatch_gale3d_p3_strips<false, false, true >("gale3d.p3_compacted_launch_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 5: dispatch_gale3d_p3_strips<true,  false, true >("gale3d.p3_compacted_launch_2cat_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 6: dispatch_gale3d_p3_strips<false, true,  true >("gale3d.p3_compacted_launch_3m_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            default: dispatch_gale3d_p3_strips<true, true,  true >("gale3d.p3_compacted_launch_2cat_3m_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
         }
     }
 #endif

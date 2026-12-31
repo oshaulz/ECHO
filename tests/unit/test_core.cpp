@@ -1690,6 +1690,188 @@ void test_v52_p3_skill_p31_stack_and_swath_reset() {
     }
 }
 
+template <typename QT>
+struct SlowCflTestCol {
+    static constexpr int MAXK = 48;
+    int nz = 32;
+    uint32_t col_hash_v = 0x12345678u;
+    echo::Real v_dz[MAXK]{}, v_rhob[MAXK]{}, v_pib[MAXK]{}, v_thb[MAXK]{};
+    echo::Real v_thp[MAXK]{}, v_pip[MAXK]{}, v_w[MAXK + 1]{}, v_qv[MAXK]{};
+    QT v_qc[MAXK]{}, v_nc[MAXK]{}, v_qr[MAXK]{}, v_nr[MAXK]{};
+    QT v_qi[MAXK]{}, v_qir[MAXK]{}, v_bir[MAXK]{}, v_ni[MAXK]{};
+    QT v_zi1[MAXK]{};
+    echo::Real pr_rain = echo::Real(0.0);
+    echo::Real pr_ice  = echo::Real(0.0);
+
+    ECHO_INLINE echo::Real& thp(int k) { return v_thp[k]; }
+    ECHO_INLINE echo::Real  pip(int k) const { return v_pip[k]; }
+    ECHO_INLINE echo::Real  w_half(int k) const { return v_w[k]; }
+    ECHO_INLINE echo::Real& qv(int k) { return v_qv[k]; }
+    ECHO_INLINE QT& qc(int k)  { return v_qc[k]; }
+    ECHO_INLINE QT& nc(int k)  { return v_nc[k]; }
+    ECHO_INLINE QT& qr(int k)  { return v_qr[k]; }
+    ECHO_INLINE QT& nr(int k)  { return v_nr[k]; }
+    ECHO_INLINE QT& qi(int k)  { return v_qi[k]; }
+    ECHO_INLINE QT& qir(int k) { return v_qir[k]; }
+    ECHO_INLINE QT& bir(int k) { return v_bir[k]; }
+    ECHO_INLINE QT& ni(int k)  { return v_ni[k]; }
+    ECHO_INLINE echo::Real get_zi1(int k) const { return static_cast<echo::Real>(v_zi1[k]); }
+    ECHO_INLINE void set_zi1(int k, echo::Real z) { v_zi1[k] = QT(z); }
+    ECHO_INLINE echo::Real th_bar(int k) const { return v_thb[k]; }
+    ECHO_INLINE echo::Real pi_bar(int k) const { return v_pib[k]; }
+    ECHO_INLINE echo::Real rho_bar(int k) const { return v_rhob[k]; }
+    ECHO_INLINE echo::Real dz_s(int k) const { return v_dz[k]; }
+    ECHO_INLINE echo::Real land_frac() const { return echo::Real(0.5); }
+    ECHO_INLINE uint32_t sed_col_hash() const { return col_hash_v; }
+    ECHO_INLINE void add_precip_rain(echo::Real dmm) { pr_rain += dmm; }
+    ECHO_INLINE void add_precip_ice(echo::Real dmm) { pr_ice += dmm; }
+};
+
+void test_p3_bf16_slow_cfl_qsr_parity() {
+    auto init_cirrus = [](auto& col, double qv_scale) {
+        col.nz = 32;
+        const echo::Real T_cir = echo::Real(223.15);  // -50 C
+        const echo::Real pi_c  = echo::Real(0.68);
+        const echo::Real p_c   = echo::microphysics::fast_p_from_pi(pi_c, static_cast<echo::Real>(echo::phys::p0));
+        const echo::Real qs_i  = echo::microphysics::qsat_from_es(echo::microphysics::p3_esat_ice(T_cir), p_c);
+        const double d_sol_m   = 15.0e-6;  // 15 um pristine cirrus -> HW10 vt ~ 0.0084 m/s -> CFL ~ 0.001 at dz=500m, dt=60s
+        const double m_crys    = (echo::phys::pi_num / 6.0) * echo::phys::rho_i * d_sol_m * d_sol_m * d_sol_m;
+        for (int k = 0; k < col.nz; ++k) {
+            col.v_dz[k]   = echo::Real(500.0);
+            col.v_rhob[k] = echo::Real(0.40);
+            col.v_pib[k]  = pi_c;
+            col.v_thb[k]  = T_cir / pi_c;
+            col.v_qv[k]   = static_cast<echo::Real>(qv_scale * static_cast<double>(qs_i));
+            const double w = std::exp(-0.5 * std::pow((k - 22.0) / 2.2, 2.0));
+            if (w > 1.0e-3) {
+                const double qi_k = 3.0e-5 * w;
+                const double ni_k = qi_k / m_crys;
+                col.v_qi[k]  = static_cast<float>(qi_k);
+                col.v_ni[k]  = static_cast<float>(ni_k);
+                col.v_zi1[k] = static_cast<float>(echo::microphysics::p3_zi_from_moments(
+                    static_cast<echo::Real>(qi_k), static_cast<echo::Real>(ni_k),
+                    echo::Real(100.0), echo::Real(2.0)));
+            }
+        }
+    };
+
+    auto col_water = [](const auto& col) {
+        double w = static_cast<double>(col.pr_rain) + static_cast<double>(col.pr_ice);
+        for (int k = 0; k < col.nz; ++k) {
+            const double mk = static_cast<double>(col.v_rhob[k]) * static_cast<double>(col.v_dz[k]);
+            w += mk * (static_cast<double>(col.v_qv[k]) + static_cast<double>(col.v_qc[k]) +
+                       static_cast<double>(col.v_qr[k]) + static_cast<double>(col.v_qi[k]));
+        }
+        return w;
+    };
+
+    auto col_enthalpy = [](const auto& col) {
+        double h = -echo::phys::Lf * static_cast<double>(col.pr_ice);
+        for (int k = 0; k < col.nz; ++k) {
+            const double mk = static_cast<double>(col.v_rhob[k]) * static_cast<double>(col.v_dz[k]);
+            const double T  = static_cast<double>(col.v_thb[k] + col.v_thp[k]) * static_cast<double>(col.v_pib[k]);
+            h += mk * (echo::phys::cp * T + echo::phys::Lv * static_cast<double>(col.v_qv[k]) -
+                       echo::phys::Lf * static_cast<double>(col.v_qi[k]));
+        }
+        return h;
+    };
+
+    // 1. Slow-CFL (CFL ~ 0.001) pure sedimentation parity: FP32 vs BFloat16 (180 x 60 s = 3 h, 3M)
+    SlowCflTestCol<echo::Real> c_fp;
+    SlowCflTestCol<echo::BFloat16> c_bf;
+    init_cirrus(c_fp, 1.0);
+    init_cirrus(c_bf, 1.0);
+    // Align initial FP32 profile to the BF16-quantized initial profile for exact parity measurement
+    for (int k = 0; k < c_fp.nz; ++k) {
+        c_fp.v_qi[k]  = static_cast<echo::Real>(c_bf.v_qi[k]);
+        c_fp.v_ni[k]  = static_cast<echo::Real>(c_bf.v_ni[k]);
+        c_fp.v_zi1[k] = static_cast<echo::Real>(c_bf.v_zi1[k]);
+    }
+    const double w0_bf = col_water(c_bf);
+    const double h0_bf = col_enthalpy(c_bf);
+    double z0_num = 0.0, z0_den = 0.0;
+    for (int k = 0; k < c_fp.nz; ++k) {
+        z0_num += (k * 500.0) * static_cast<double>(c_fp.v_qi[k]);
+        z0_den += static_cast<double>(c_fp.v_qi[k]);
+    }
+    const double z0_c = z0_num / std::max(1.0e-30, z0_den);
+
+    echo::microphysics::NoLocalSedBuf nobuf;
+    int km_fp = -1, km_bf = -1;
+    for (uint32_t step = 1u; step <= 180u; ++step) {
+        echo::microphysics::p3_sediment_ice_column<false, true, false>(
+            c_fp, nobuf, c_fp.nz - 1, km_fp, echo::Real(60.0), echo::SolverReal(60.0), nullptr, step);
+        echo::microphysics::p3_sediment_ice_column<false, true, false>(
+            c_bf, nobuf, c_bf.nz - 1, km_bf, echo::Real(60.0), echo::SolverReal(60.0), nullptr, step);
+    }
+
+    double z_fp_n = 0.0, z_fp_d = 0.0, z_bf_n = 0.0, z_bf_d = 0.0;
+    double l2_num = 0.0, l2_den = 0.0;
+    for (int k = 0; k < c_fp.nz; ++k) {
+        const double qf = static_cast<double>(c_fp.v_qi[k]);
+        const double qb = static_cast<double>(c_bf.v_qi[k]);
+        z_fp_n += (k * 500.0) * qf; z_fp_d += qf;
+        z_bf_n += (k * 500.0) * qb; z_bf_d += qb;
+        l2_num += (qb - qf) * (qb - qf);
+        l2_den += qf * qf;
+    }
+    const double fall_fp = z0_c - (z_fp_n / std::max(1.0e-30, z_fp_d));
+    const double fall_bf = z0_c - (z_bf_n / std::max(1.0e-30, z_bf_d));
+    const double fall_rel_err = std::abs(fall_bf - fall_fp) / std::max(1.0, fall_fp);
+    const double l2_rel_err   = std::sqrt(l2_num / std::max(1.0e-30, l2_den));
+    const double w_err_bf     = std::abs(col_water(c_bf) - w0_bf) / std::max(1.0e-12, w0_bf);
+    const double h_err_bf     = std::abs(col_enthalpy(c_bf) - h0_bf) / std::max(1.0, std::abs(h0_bf));
+
+    std::cout << std::fixed << std::setprecision(2)
+              << "  BF16 slow-CFL QSR (CFL~0.001, 3h): fall_fp=" << fall_fp
+              << " m, fall_bf=" << fall_bf << " m (rel=" << (fall_rel_err * 100.0)
+              << "%), L2=" << (l2_rel_err * 100.0) << "%"
+              << std::scientific << std::setprecision(2)
+              << ", w_err=" << w_err_bf << ", h_err=" << h_err_bf << std::fixed << "\n";
+    check(fall_fp > 50.0 && fall_bf > 50.0 && fall_rel_err < 0.05 && l2_rel_err < 0.02 &&
+              w_err_bf < 1.0e-6 && h_err_bf < 1.0e-6,
+          "BF16 slow-CFL QSR guard (CFL~0.001): no freeze, <5% fall parity & <2% L2 vs FP32, water/enthalpy <1e-6");
+
+    // 2. Bone-dry (qv == 0) slow-CFL stress test + Phase-1 cold-tropopause BF16 truncation guard
+    SlowCflTestCol<echo::BFloat16> c_dry;
+    init_cirrus(c_dry, 0.0);
+    const double w0_dry = col_water(c_dry);
+    int km_dry = -1;
+    for (uint32_t step = 1u; step <= 180u; ++step) {
+        echo::microphysics::p3_sediment_ice_column<false, true, false>(
+            c_dry, nobuf, c_dry.nz - 1, km_dry, echo::Real(60.0), echo::SolverReal(60.0), nullptr, step);
+    }
+    double z_dry_n = 0.0, z_dry_d = 0.0;
+    for (int k = 0; k < c_dry.nz; ++k) {
+        const double qd = static_cast<double>(c_dry.v_qi[k]);
+        z_dry_n += (k * 500.0) * qd; z_dry_d += qd;
+    }
+    const double fall_dry = z0_c - (z_dry_n / std::max(1.0e-30, z_dry_d));
+    const double w_err_dry = std::abs(col_water(c_dry) - w0_dry) / std::max(1.0e-12, w0_dry);
+
+    // Phase-1 cold-tropopause truncation guard: large qi (~3e-3) + tiny qv (~3e-6) so naive BF16
+    // round-up exceeds qv; truncation guard must close water & enthalpy to < 1e-6.
+    SlowCflTestCol<echo::BFloat16> c_trop;
+    c_trop.nz = 4;
+    for (int k = 0; k < 4; ++k) {
+        c_trop.v_dz[k]   = echo::Real(500.0);
+        c_trop.v_rhob[k] = echo::Real(0.25);
+        c_trop.v_pib[k]  = echo::Real(0.60);
+        c_trop.v_thb[k]  = echo::Real(205.0) / echo::Real(0.60);  // -68 C cold tropopause
+        c_trop.v_qv[k]   = echo::Real(3.0e-6);
+    }
+    c_trop.v_qi[2] = echo::BFloat16(3.01e-3f);
+    c_trop.v_ni[2] = echo::BFloat16(1.0e5f);
+    const double w0_trop = col_water(c_trop);
+    const double h0_trop = col_enthalpy(c_trop);
+    echo::microphysics::step_p3_column(c_trop, c_trop.nz, 30.0, true, echo::Real(1.0e8), 1, false, nullptr, 1u);
+    const double w_err_trop = std::abs(col_water(c_trop) - w0_trop) / std::max(1.0e-12, w0_trop);
+    const double h_err_trop = std::abs(col_enthalpy(c_trop) - h0_trop) / std::max(1.0, std::abs(h0_trop));
+
+    check(fall_dry > 50.0 && w_err_dry < 1.0e-6 && w_err_trop < 1.0e-6 && h_err_trop < 1.0e-6,
+          "BF16 bone-dry slow-CFL & cold-tropopause Phase-1 truncation guard: no freeze & water/enthalpy <1e-6");
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1706,6 +1888,7 @@ int main(int argc, char* argv[]) {
         test_w33b_wildfire_smoke_scavenging_and_ccn();
         test_p3_2cat_rimed_core_retention_and_wet_hail_diag();
         test_v52_p3_skill_p31_stack_and_swath_reset();
+        test_p3_bf16_slow_cfl_qsr_parity();
     }
     Kokkos::finalize();
     return (g_failures == 0) ? 0 : 1;

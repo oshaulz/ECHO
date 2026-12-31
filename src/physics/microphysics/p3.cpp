@@ -71,6 +71,7 @@ struct State4DP3Column {
     ECHO_INLINE Real dz_s(int k) const    { return v_dz_s(k, j, i); }
 
     ECHO_INLINE Real land_frac() const { return v_land_mask(j, i); }
+    ECHO_INLINE uint32_t sed_col_hash() const { return p3_hash_col_coords(e, j, i); }
     ECHO_INLINE Real spp_p3_rime() const { return use_spp ? spp.p3_rime(e, j, i) : Real(1.0); }
     ECHO_INLINE Real spp_p3_auto() const { return use_spp ? spp.p3_auto(e, j, i) : Real(1.0); }
     ECHO_INLINE void add_precip_rain(Real dmm) {
@@ -96,6 +97,7 @@ void dispatch_p3_columns(const char* label, int64_t n_active,
                          double dt, bool enable_ice, Real nc0, bool smoke_ccn_fb,
                          bool accum_snow, bool has_smoke_dep,
                          bool use_spp, const ensemble::SPPFields& spp_v,
+                         uint32_t sed_step,
                          View1D<int64_t> active_cols,
                          View4D<Real> thp, View4D<Real> pip, View4D<Real> w, View4D<Real> qv,
                          View4D<StorageReal> qc, View4D<StorageReal> nc,
@@ -135,7 +137,7 @@ void dispatch_p3_columns(const char* label, int64_t n_active,
                 th_bar, pi_bar, rho_bar, dz_s
             };
             step_p3_column<Enable2Cat, Enable3Mom, EnableSmoke>(
-                col, nz, dt, enable_ice, nc0, 1, smoke_ccn_fb);
+                col, nz, dt, enable_ice, nc0, 1, smoke_ccn_fb, nullptr, sed_step);
         });
 }
 
@@ -268,12 +270,14 @@ void step_p3(const Grid& grid, const ReferenceState& ref,
 
     if (n_active == 0) return;
 
+    const uint32_t sed_step = ++state.p3_sed_step;
+
     // Dense 1D launch over active columns (dedicated template instantiations -> 0 extra regs when OFF!)
     const int mode = (enable_2cat ? 4 : 0) | (enable_3mom ? 2 : 0) | (enable_smoke ? 1 : 0);
     auto run_dispatch = [&](auto tag_2c, auto tag_3m, auto tag_sm, const char* lbl) {
         dispatch_p3_columns<decltype(tag_2c)::value, decltype(tag_3m)::value, decltype(tag_sm)::value>(
             lbl, n_active, nx, ny, nz, ng, dt, enable_ice, nc0, smoke_ccn_fb,
-            accum_snow, has_smoke_dep, use_spp, spp_v, active_cols,
+            accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, active_cols,
             thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni,
             qi2, qir2, bir2, ni2, zi1, zi2, q_smoke,
             pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep,

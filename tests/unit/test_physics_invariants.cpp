@@ -6837,6 +6837,169 @@ void test_tripleclouds_3m_optics_kirchhoff_and_rescaling() {
     }
 }
 
+// ============================================================================
+// 33. SLEVE qv-Only Slope-Damped Horizontal Diffusion (dz_scale = 200 m):
+//     Exact Mass Conservation on Steep Mountain & 0-ULP Flat-Terrain Parity
+// ============================================================================
+void test_sleve_qv_slope_damping_invariants() {
+    std::cout << "\n[Test 33] SLEVE qv Slope-Damped Horizontal Diffusion (200 m)\n";
+
+    // (33.1) Steep 2000 m Gaussian mountain (dx=2 km): exact water mass conservation (<1e-6),
+    //        strict qv >= 0 positivity, and strong suppression of spurious ridge moistening
+    {
+        echo::GridConfig gcfg;
+        gcfg.nx = 24; gcfg.ny = 16; gcfg.nz = 20; gcfg.n_ens = 1; gcfg.ng = 3;
+        gcfg.dx = 2000.0; gcfg.dy = 2000.0; gcfg.z_top = 12000.0;
+        gcfg.dz_stretch = 1.5;
+        gcfg.sleve_s1 = 10000.0; gcfg.sleve_s2 = 3000.0;
+        gcfg.bc_x = echo::BoundaryType::Periodic;
+        gcfg.bc_y = echo::BoundaryType::Periodic;
+        echo::Grid grid(gcfg);
+        auto h_topo = Kokkos::create_mirror_view(grid.h_topo);
+        const double xc = 0.5 * gcfg.nx * gcfg.dx;
+        const double yc = 0.5 * gcfg.ny * gcfg.dy;
+        for (int j = 0; j < gcfg.ny_tot(); ++j) {
+            const double y = (j - gcfg.ng + 0.5) * gcfg.dy - yc;
+            for (int i = 0; i < gcfg.nx_tot(); ++i) {
+                const double x = (i - gcfg.ng + 0.5) * gcfg.dx - xc;
+                const double r2 = x * x + y * y;
+                h_topo(j, i) = static_cast<echo::Real>(2000.0 * std::exp(-r2 / (4500.0 * 4500.0)));
+            }
+        }
+        grid.set_terrain(h_topo);
+        echo::ReferenceState ref(grid);
+        ref.init_constant_N(grid, 290.0, 0.01);
+        echo::State st(gcfg);
+        st.zero();
+
+        // Horizontally uniform exponential qv(z) = 12 g/kg * exp(-z / 2200 m) -> steep slope gradient along SLEVE surfaces
+        auto h_zs = grid.host_z_s();
+        auto h_qv = Kokkos::create_mirror_view(st.qv);
+        for (int k = 0; k < gcfg.nz; ++k) {
+            for (int j = 0; j < gcfg.ny_tot(); ++j) {
+                for (int i = 0; i < gcfg.nx_tot(); ++i) {
+                    const double z = std::max(0.0, static_cast<double>(h_zs(k, j, i)));
+                    h_qv(0, k, j, i) = static_cast<echo::Real>(0.012 * std::exp(-z / 2200.0));
+                }
+            }
+        }
+        Kokkos::deep_copy(st.qv, h_qv);
+        echo::gale::hydrostatic_terrain_rebalance(grid, ref, st, true);
+
+        echo::ModelConfig mcfg;
+        mcfg.dycore = echo::DycoreType::GALE;
+        mcfg.dt = 60.0;
+        mcfg.enable_microphysics = true;
+        mcfg.enable_p3_ice = false;
+        mcfg.enable_turbulence = true;
+        mcfg.smag_cs = 0.20;
+        mcfg.k_min = 400.0;
+        mcfg.enable_pbl_tke = true;
+        mcfg.enable_surface = false;
+        mcfg.enable_radiation = false;
+        mcfg.gale.n_fast_modes = 6;
+
+        echo::gale::Gale3DDycore dyc(grid, ref, mcfg, mcfg.gale);
+        dyc.set_diff_6th_factor(0.10);
+        dyc.import_from_state(st);
+        const int j_pk = gcfg.ng + gcfg.ny / 2;
+        const int i_pk = gcfg.ng + gcfg.nx / 2;
+        const double qv_pk0 = static_cast<double>(h_qv(0, 0, j_pk, i_pk));
+        auto h_dz = grid.host_dz_s();
+        auto total_water = [&](const echo::State& s) {
+            auto hq   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s.qv);
+            auto hc   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s.qc);
+            auto hr   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s.qr);
+            auto hrho = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dyc.rho_dry());
+            auto hpr  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s.precip_rain);
+            double sum = 0.0;
+            for (int j = 0; j < gcfg.ny; ++j) {
+                const int gj = gcfg.ng + j;
+                for (int i = 0; i < gcfg.nx; ++i) {
+                    const int gi = gcfg.ng + i;
+                    sum += static_cast<double>(hpr(0, gj, gi));
+                    for (int k = 0; k < gcfg.nz; ++k) {
+                        sum += hrho(0, k, j, i) * static_cast<double>(h_dz(k, gj, gi)) *
+                               (static_cast<double>(hq(0, k, gj, gi)) +
+                                static_cast<double>(hc(0, k, gj, gi)) +
+                                static_cast<double>(hr(0, k, gj, gi)));
+                    }
+                }
+            }
+            return sum;
+        };
+        const double w0 = total_water(st);
+        dyc.advance(st, 15, 60.0);
+
+        auto h_qv1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qv);
+        double min_qv = 1.0e9;
+        for (int k = 0; k < gcfg.nz; ++k)
+            for (int j = gcfg.ng; j < gcfg.ng + gcfg.ny; ++j)
+                for (int i = gcfg.ng; i < gcfg.ng + gcfg.nx; ++i)
+                    min_qv = std::min(min_qv, static_cast<double>(h_qv1(0, k, j, i)));
+        const double dqv_pk_gkg = (static_cast<double>(h_qv1(0, 0, j_pk, i_pk)) - qv_pk0) * 1000.0;
+        const double w1 = total_water(st);
+        const double w_drift = std::abs(w1 - w0) / std::max(1.0e-12, w0);
+        std::cout << std::scientific << std::setprecision(3)
+                  << "  [33.1] 2000 m mtn 15m qv200: dqv_peak=" << std::fixed << std::setprecision(4)
+                  << dqv_pk_gkg << " g/kg, min_qv=" << std::scientific << min_qv
+                  << ", wat_drift=" << w_drift << " (dyc=" << dyc.last_stats().water_rel_drift << ")" << std::fixed << "\n";
+        check(min_qv >= 0.0 && w_drift < 1.0e-5 && std::abs(dqv_pk_gkg) < 0.20,
+              "33.1: SLEVE qv200 slope damping conserves water (<1e-5), keeps qv>=0, & suppresses ridge moistening (<0.20 g/kg)");
+    }
+
+    // (33.2) Flat terrain (h_topo == 0): exact 0-ULP zero horizontal diffusion drift on stratified qv(z)
+    {
+        echo::GridConfig fcfg;
+        fcfg.nx = 12; fcfg.ny = 12; fcfg.nz = 12; fcfg.n_ens = 1; fcfg.ng = 3;
+        fcfg.dx = 2000.0; fcfg.dy = 2000.0; fcfg.z_top = 10000.0;
+        fcfg.bc_x = echo::BoundaryType::Periodic;
+        fcfg.bc_y = echo::BoundaryType::Periodic;
+        echo::Grid fgrid(fcfg);
+        echo::ReferenceState fref(fgrid);
+        fref.init_constant_N(fgrid, 290.0, 0.01);
+        echo::State fst(fcfg);
+        fst.zero();
+        auto h_zs = fgrid.host_z_s();
+        auto h_qv0 = Kokkos::create_mirror_view(fst.qv);
+        for (int k = 0; k < fcfg.nz; ++k) {
+            const echo::Real qk = static_cast<echo::Real>(0.010 * std::exp(-static_cast<double>(h_zs(k, fcfg.ng, fcfg.ng)) / 2500.0));
+            for (int j = 0; j < fcfg.ny_tot(); ++j)
+                for (int i = 0; i < fcfg.nx_tot(); ++i)
+                    h_qv0(0, k, j, i) = qk;
+        }
+        Kokkos::deep_copy(fst.qv, h_qv0);
+        echo::gale::hydrostatic_terrain_rebalance(fgrid, fref, fst, true);
+
+        echo::ModelConfig fmcfg;
+        fmcfg.dycore = echo::DycoreType::GALE;
+        fmcfg.dt = 60.0;
+        fmcfg.enable_microphysics = true;
+        fmcfg.enable_p3_ice = false;
+        fmcfg.enable_turbulence = true;
+        fmcfg.smag_cs = 0.20;
+        fmcfg.k_min = 400.0;
+        fmcfg.enable_pbl_tke = true;
+        fmcfg.enable_surface = false;
+        fmcfg.enable_radiation = false;
+        fmcfg.gale.n_fast_modes = 6;
+
+        echo::gale::Gale3DDycore fdyc(fgrid, fref, fmcfg, fmcfg.gale);
+        fdyc.set_diff_6th_factor(0.10);
+        fdyc.import_from_state(fst);
+        for (int s = 0; s < 5; ++s) fdyc.step(fst, 60.0);
+
+        auto h_qv1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, fst.qv);
+        double max_diff = 0.0;
+        for (int k = 0; k < fcfg.nz; ++k)
+            for (int j = fcfg.ng; j < fcfg.ng + fcfg.ny; ++j)
+                for (int i = fcfg.ng; i < fcfg.ng + fcfg.nx; ++i)
+                    max_diff = std::max(max_diff, std::abs(static_cast<double>(h_qv1(0, k, j, i) - h_qv0(0, k, j, i))));
+        check(max_diff == 0.0,
+              "33.2: SLEVE qv200 slope damping gives exact 0-ULP zero drift on flat resting terrain");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -6877,6 +7040,7 @@ int main(int argc, char* argv[]) {
         test_v543_f5_bounded_stratus_and_pbl_tofd();
         test_v544_band0_ultradry_lw_rebalance();
         test_tripleclouds_3m_optics_kirchhoff_and_rescaling();
+        test_sleve_qv_slope_damping_invariants();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";
