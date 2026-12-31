@@ -1016,28 +1016,54 @@ def resolve_driver_subhourly_bracket(
     return parent_syn, h_lo, h_hi, alpha
 
 
-def compute_lbc_lead_hours(driver: str, hours: int, lbc_step: int) -> list[int]:
+def compute_lbc_lead_hours(driver: str, hours: int, lbc_step: int, lead_offset_h: int = 0) -> list[int]:
     """Compute LBC lead hours covering [0, hours] with >= 2 bracketing slices whenever hours > 0."""
     min_cadence = 3 if driver in ("gdps", "geps", "ecmwf") else 1
     step_h = max(min_cadence, int(lbc_step))
     h_end = max(0, int(hours))
-    if driver == "ecmwf" and h_end > 144:
-        # ECMWF IFS oper cadence: 3-hourly for 0..144h, 6-hourly for 150..240h
-        lead_hours = list(range(0, 144 + 1, step_h))
-        if lead_hours[-1] < 144:
-            lead_hours.append(144)
+    off = max(0, int(lead_offset_h))
+    if driver == "ecmwf" and (h_end + off) > 144:
+        # ECMWF IFS oper cadence: 3-hourly for parent 0..144h, 6-hourly for parent 150..240h
+        lead_hours: list[int] = [0]
         step_hi = max(6, ((step_h + 5) // 6) * 6)
-        h_cur = 144 + step_hi
-        while h_cur <= h_end:
-            lead_hours.append(h_cur)
-            h_cur += step_hi
-        if lead_hours[-1] < h_end:
-            lead_hours.append(lead_hours[-1] + step_hi)
+        while lead_hours[-1] < h_end:
+            cur_drv = lead_hours[-1] + off
+            if cur_drv < 144:
+                nxt_drv = cur_drv + step_h
+                if nxt_drv > 144:
+                    nxt_drv = 144
+            else:
+                nxt_drv = ((cur_drv // 6) * 6) + step_hi
+            lead_hours.append(nxt_drv - off)
         return lead_hours
     lead_hours = list(range(0, h_end + 1, step_h))
     if lead_hours[-1] < h_end:
         lead_hours.append(lead_hours[-1] + step_h)
     return lead_hours
+
+
+def _compute_subhourly_driver_leads(
+    driver: str,
+    br_lo: int,
+    br_hi: int,
+    dt_cycle_h: float,
+    hours: int,
+    lbc_step: int,
+) -> list[int]:
+    """Compute parent driver lead hours for sub-hourly bracketed cycles, honoring ECMWF 6h cadence > 144h."""
+    step_h = max(1 if driver in ("rdps", "gfs") else 3, int(lbc_step))
+    step_hi = max(6, ((step_h + 5) // 6) * 6)
+    drv_leads = [int(br_lo), int(br_hi)]
+    while (drv_leads[-1] - dt_cycle_h) < float(hours) - 1.0e-6:
+        cur_d = drv_leads[-1]
+        if driver == "ecmwf" and cur_d >= 144:
+            h_next = ((cur_d // 6) * 6) + step_hi
+        elif driver == "ecmwf" and cur_d + step_h > 144:
+            h_next = 144
+        else:
+            h_next = cur_d + step_h
+        drv_leads.append(h_next)
+    return drv_leads
 
 
 def _read_init_htopo_and_ref_prof(init_nc: Path) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray]]:
@@ -1261,7 +1287,7 @@ def rebuild_or_extend_lbc_only(
     else:
         driver_cycle_utc, lead_offset_h = resolve_driver_cycle_offset(driver, cycle_utc)
 
-    lead_hours = compute_lbc_lead_hours(driver, hours, lbc_step)
+    lead_hours = compute_lbc_lead_hours(driver, hours, lbc_step, lead_offset_h=lead_offset_h)
     times_s = [float(h * 3600) for h in lead_hours]
     slices: list[dict[str, Any]] = []
     n_reused = 0
@@ -1672,15 +1698,10 @@ def main() -> int:
             _, br_lo, br_hi, br_alpha = sub_bracket
             br_span = float(br_hi - br_lo)
             dt_cycle_h = float(br_lo) + br_span * br_alpha
-            step_h = max(1 if args.driver in ("rdps", "gfs") else 3, int(args.lbc_step))
             # Fetch bracketing leads for exact t=0 interpolation, then continue through forecast horizon
-            drv_leads = [br_lo, br_hi]
-            h_next = br_hi + step_h
-            while (h_next - dt_cycle_h) < float(args.hours) + 1.0e-6:
-                drv_leads.append(h_next)
-                h_next += step_h
-            if (drv_leads[-1] - dt_cycle_h) < float(args.hours) - 1.0e-6:
-                drv_leads.append(h_next)
+            drv_leads = _compute_subhourly_driver_leads(
+                args.driver, br_lo, br_hi, dt_cycle_h, args.hours, args.lbc_step
+            )
             regridded_by_drv: dict[int, dict] = {}
             pf_depth = 2
             with ThreadPoolExecutor(max_workers=pf_depth) as dl_ex:
@@ -1749,7 +1770,7 @@ def main() -> int:
                 else:
                     slices.append(sl)
         else:
-            lead_hours = compute_lbc_lead_hours(args.driver, args.hours, args.lbc_step)
+            lead_hours = compute_lbc_lead_hours(args.driver, args.hours, args.lbc_step, lead_offset_h=lead_offset_h)
             times_s = [float(h * 3600) for h in lead_hours]
             pf_depth = 2
             with ThreadPoolExecutor(max_workers=pf_depth) as dl_ex:

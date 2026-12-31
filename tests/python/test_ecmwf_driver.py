@@ -523,12 +523,30 @@ def test_ecmwf_compact_lbc_0ulp_parity(monkeypatch, tmp_path, height_var):
 
 
 def test_echo_prep_ecmwf_cadence_offsets_brackets_and_colab_wiring():
-    # 1) compute_lbc_lead_hours: 3h up to 144h, 6h above 144h
+    # 1) compute_lbc_lead_hours: 3h up to parent 144h, 6h above parent 144h (synoptic & off-synoptic)
     assert ep.compute_lbc_lead_hours("ecmwf", 18, 3) == [0, 3, 6, 9, 12, 15, 18]
     assert ep.compute_lbc_lead_hours("ecmwf", 20, 1) == [0, 3, 6, 9, 12, 15, 18, 21]
     leads_162 = ep.compute_lbc_lead_hours("ecmwf", 162, 3)
     assert leads_162[-4:] == [144, 150, 156, 162]
     assert 147 not in leads_162
+
+    # Off-synoptic 03Z ECMWF (lead_offset_h=3) past parent 144h must never request odd parent leads (>144h)
+    leads_off_144 = ep.compute_lbc_lead_hours("ecmwf", 144, 3, lead_offset_h=3)
+    parent_off_144 = [h + 3 for h in leads_off_144]
+    assert leads_off_144[-1] >= 144
+    assert all(p % 6 == 0 for p in parent_off_144 if p > 144), parent_off_144[-5:]
+    assert parent_off_144[-3:] == [141, 144, 150]
+
+    leads_off_150 = ep.compute_lbc_lead_hours("ecmwf", 150, 3, lead_offset_h=3)
+    parent_off_150 = [h + 3 for h in leads_off_150]
+    assert leads_off_150[-1] >= 150
+    assert parent_off_150[-3:] == [144, 150, 156]
+
+    # Sub-hourly ECMWF extending past parent 144h must also snap to 6-hourly parent leads
+    sub_leads = ep._compute_subhourly_driver_leads("ecmwf", 0, 3, 1.5, 150, 3)
+    assert (sub_leads[-1] - 1.5) >= 150.0
+    assert all(p % 6 == 0 for p in sub_leads if p > 144), sub_leads[-5:]
+    assert sub_leads[-3:] == [144, 150, 156]
 
     # 2) resolve_driver_cycle_offset: 00/06/12/18Z offset=0; 03/09/15/21Z offset=3; non-3h raises
     for h in (0, 6, 12, 18):
@@ -563,9 +581,13 @@ def test_echo_prep_ecmwf_cadence_offsets_brackets_and_colab_wiring():
         if "is_isba_" in line and "not any(" in line:
             assert '"ECMWF"' in line, f"Missing ECMWF exclusion on line: {line}"
 
-    # 6) scripts/echo_v544_colab.ipynb: DRIVER dropdown includes ecmwf, default remains gdps, zero H100
+    # 6) scripts/echo_v544_colab.ipynb: DRIVER dropdown includes ecmwf, default remains gdps,
+    #    installs eccodeslib + libaec-dev and verifies ecCodes >= 2.36.0 for Cycle 49r1 tables/CCSDS, zero H100
     nb_raw = (REPO_ROOT / "scripts" / "echo_v544_colab.ipynb").read_text(encoding="utf-8")
     nb = json.loads(nb_raw)
     src_all = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
     assert 'DRIVER = "gdps" #@param ["gdps", "gfs", "ecmwf"]' in src_all
+    assert '"eccodeslib"' in src_all
+    assert "libaec-dev" in src_all
+    assert "codes_get_api_version" in src_all
     assert "H100" not in nb_raw and "h100" not in nb_raw.lower()
