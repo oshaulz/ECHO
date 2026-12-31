@@ -3799,9 +3799,9 @@ void test_v545_bare_soil_thin_snow_and_pbl_floor(const echo::Grid& g60) {
             ECHO_INLINE echo::Real ustar() const            { return base.ustar(); }
             ECHO_INLINE echo::Real& thp(int k)              { return base.thp(k); }
             ECHO_INLINE echo::Real& qv(int k)               { return base.qv(k); }
-            ECHO_INLINE echo::StorageReal& qc(int k)        { return base.qc(k); }
-            ECHO_INLINE echo::StorageReal& tke(int k)       { return base.tke(k); }
-            ECHO_INLINE echo::StorageReal& km(int k)        { return base.km(k); }
+            ECHO_INLINE echo::Real& qc(int k)               { return base.qc(k); }
+            ECHO_INLINE echo::Real& tke(int k)              { return base.tke(k); }
+            ECHO_INLINE echo::Real& km(int k)               { return base.km(k); }
             ECHO_INLINE echo::Real& pblh()                  { return base.pblh(); }
         };
         MinimalPblCol c_min{make_sbl_col(1.0)};
@@ -3820,8 +3820,8 @@ void test_v545_bare_soil_thin_snow_and_pbl_floor(const echo::Grid& g60) {
         CoupledV5Col r_38, r_100;
         init_coupled_sounding(r_38, g60, 275.0, 0.92, 3.0, 44.0, -116.0);
         for (int k = 0; k < 10; ++k) {
-            r_38.qc_v[k]  = echo::StorageReal(2.0e-4f);
-            r_38.tke_v[k] = echo::StorageReal(0.15f);
+            r_38.qc_v[k]  = echo::Real(2.0e-4f);
+            r_38.tke_v[k] = echo::Real(0.15f);
         }
         r_100 = r_38;
         r_38.pblh_v  = echo::Real(38.0);
