@@ -850,10 +850,13 @@ def fetch_mrms_goes_fused_radar(
     levels_km: tuple[float, ...] = (1.0, 2.0, 3.0, 5.0),
     stride: int = 2,
     timeout: int = 15,
+    include_goes: bool = True,
+    max_time_diff_s: float = 900.0,
 ) -> dict[str, Any] | None:
-    """Fetch public NOAA MRMS 3D reflectivity + NOAA GOES-19/16/18 Band-13 IR and write ECHO CF-1.10 fused_radar.nc.
+    """Fetch public NOAA MRMS 3D reflectivity + optional NOAA GOES-19/16/18 Band-13 IR into ECHO CF-1.10 NetCDF.
 
     Strictly uses NOAA MRMS (AWS S3 noaa-mrms-pds + mrms.ncep.noaa.gov fallback) and NOAA GOES ABI C13.
+    When `include_goes=False`, writes native MRMS-only coverage without GOES download or bbox padding.
     Completely non-fatal: returns None if unreachable or missing dependencies.
     """
     if requests is None or Dataset is None:
@@ -865,6 +868,7 @@ def fetch_mrms_goes_fused_radar(
     ts_re = re.compile(r"_(\d{8})-(\d{6})\.grib2\.gz$")
     raw_dir = Path(raw_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
+    max_dt_s = max(0.0, float(max_time_diff_s))
 
     def _find_mrms_level(prod_prefix: str) -> tuple[str | None, float]:
         # Primary: NOAA MRMS AWS S3
@@ -876,7 +880,7 @@ def fetch_mrms_goes_fused_radar(
                 continue
             dt = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
             diff = abs((dt - cyc).total_seconds())
-            if diff < best_dt and diff <= 900.0:
+            if diff < best_dt and diff <= max_dt_s:
                 best_dt = diff
                 best_url = f"{MRMS_AWS_BASE}/{k}"
         if best_url is not None:
@@ -892,7 +896,7 @@ def fetch_mrms_goes_fused_radar(
                         continue
                     dt = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
                     diff = abs((dt - cyc).total_seconds())
-                    if diff < best_dt and diff <= 900.0:
+                    if diff < best_dt and diff <= max_dt_s:
                         best_dt = diff
                         best_url = f"{ncep_dir}{fn}"
         except Exception:
@@ -958,51 +962,61 @@ def fetch_mrms_goes_fused_radar(
     z_arr = np.asarray([t[0] for t in fetched], dtype=np.float32)
     mrms_lat = fetched[0][1].astype(np.float64)
     mrms_lon = fetched[0][2].astype(np.float64)
-
-    # P12-DA1: Span the FULL requested model bbox (not cropped to MRMS CONUS!) so dual-sat
-    # GOES-East + GOES-West Full Disk goes_ir_bt covers Canada, Pacific, Baja & Atlantic too!
-    dlat = float(np.median(np.diff(mrms_lat))) if len(mrms_lat) > 1 else 0.02
-    dlon = float(np.median(np.diff(mrms_lon))) if len(mrms_lon) > 1 else 0.02
-    dlat = max(0.005, abs(dlat))
-    dlon = max(0.005, abs(dlon))
-    lat_lo = min(float(lat_min), float(mrms_lat[0]))
-    lat_hi = max(float(lat_max), float(mrms_lat[-1]))
-    lon_lo = min(float(lon_min), float(mrms_lon[0]))
-    lon_hi = max(float(lon_max), float(mrms_lon[-1]))
-    # Anchor grid points to mrms_lat[0]/mrms_lon[0] so MRMS cells map 1:1 with zero resampling!
-    n_south = max(0, int(math.ceil((float(mrms_lat[0]) - lat_lo) / dlat)))
-    n_north = max(0, int(math.ceil((lat_hi - float(mrms_lat[-1])) / dlat)))
-    n_west = max(0, int(math.ceil((float(mrms_lon[0]) - lon_lo) / dlon)))
-    n_east = max(0, int(math.ceil((lon_hi - float(mrms_lon[-1])) / dlon)))
-    lat_parts = []
-    if n_south > 0:
-        lat_parts.append(float(mrms_lat[0]) - dlat * np.arange(n_south, 0, -1, dtype=np.float64))
-    lat_parts.append(mrms_lat)
-    if n_north > 0:
-        lat_parts.append(float(mrms_lat[-1]) + dlat * np.arange(1, n_north + 1, dtype=np.float64))
-    lon_parts = []
-    if n_west > 0:
-        lon_parts.append(float(mrms_lon[0]) - dlon * np.arange(n_west, 0, -1, dtype=np.float64))
-    lon_parts.append(mrms_lon)
-    if n_east > 0:
-        lon_parts.append(float(mrms_lon[-1]) + dlon * np.arange(1, n_east + 1, dtype=np.float64))
-    lat_arr = np.concatenate(lat_parts).astype(np.float32)
-    lon_arr = np.concatenate(lon_parts).astype(np.float32)
-    ny, nx = len(lat_arr), len(lon_arr)
     m_ny, m_nx = len(mrms_lat), len(mrms_lon)
-    refl_3d = np.full((len(z_arr), ny, nx), -9999.0, dtype=np.float32)
-    for k, (_, la, lo, sub) in enumerate(fetched):
-        if sub.shape == (m_ny, m_nx):
-            refl_3d[k, n_south : n_south + m_ny, n_west : n_west + m_nx] = sub
 
-    # Dual-sat NOAA GOES-19/16 + GOES-18 Full Disk Band-13 IR cloud-top brightness temperature [K]
-    goes_bt, goes_sat = _fetch_goes_ir_bt(cyc, bbox, lat_arr, lon_arr, raw_dir, timeout=timeout)
-    # Where MRMS has no coverage (-9999) and GOES C13 detects deep cold convective cloud top (< 235 K),
-    # gently seed upper-level anvil/cloud echo (12 dBZ) at highest level without polluting clear/warm sky.
-    if goes_bt is not None and len(z_arr) > 0:
-        deep_cloud = (goes_bt > 160.0) & (goes_bt < 235.0)
-        no_mrms = np.all(refl_3d < -900.0, axis=0)
-        refl_3d[-1] = np.where(deep_cloud & no_mrms, np.float32(12.0), refl_3d[-1])
+    if include_goes:
+        # P12-DA1: Span the FULL requested model bbox (not cropped to MRMS CONUS!) so dual-sat
+        # GOES-East + GOES-West Full Disk goes_ir_bt covers Canada, Pacific, Baja & Atlantic too!
+        dlat = float(np.median(np.diff(mrms_lat))) if len(mrms_lat) > 1 else 0.02
+        dlon = float(np.median(np.diff(mrms_lon))) if len(mrms_lon) > 1 else 0.02
+        dlat = max(0.005, abs(dlat))
+        dlon = max(0.005, abs(dlon))
+        lat_lo = min(float(lat_min), float(mrms_lat[0]))
+        lat_hi = max(float(lat_max), float(mrms_lat[-1]))
+        lon_lo = min(float(lon_min), float(mrms_lon[0]))
+        lon_hi = max(float(lon_max), float(mrms_lon[-1]))
+        # Anchor grid points to mrms_lat[0]/mrms_lon[0] so MRMS cells map 1:1 with zero resampling!
+        n_south = max(0, int(math.ceil((float(mrms_lat[0]) - lat_lo) / dlat)))
+        n_north = max(0, int(math.ceil((lat_hi - float(mrms_lat[-1])) / dlat)))
+        n_west = max(0, int(math.ceil((float(mrms_lon[0]) - lon_lo) / dlon)))
+        n_east = max(0, int(math.ceil((lon_hi - float(mrms_lon[-1])) / dlon)))
+        lat_parts = []
+        if n_south > 0:
+            lat_parts.append(float(mrms_lat[0]) - dlat * np.arange(n_south, 0, -1, dtype=np.float64))
+        lat_parts.append(mrms_lat)
+        if n_north > 0:
+            lat_parts.append(float(mrms_lat[-1]) + dlat * np.arange(1, n_north + 1, dtype=np.float64))
+        lon_parts = []
+        if n_west > 0:
+            lon_parts.append(float(mrms_lon[0]) - dlon * np.arange(n_west, 0, -1, dtype=np.float64))
+        lon_parts.append(mrms_lon)
+        if n_east > 0:
+            lon_parts.append(float(mrms_lon[-1]) + dlon * np.arange(1, n_east + 1, dtype=np.float64))
+        lat_arr = np.concatenate(lat_parts).astype(np.float32)
+        lon_arr = np.concatenate(lon_parts).astype(np.float32)
+        ny, nx = len(lat_arr), len(lon_arr)
+        refl_3d = np.full((len(z_arr), ny, nx), -9999.0, dtype=np.float32)
+        for k, (_, la, lo, sub) in enumerate(fetched):
+            if sub.shape == (m_ny, m_nx):
+                refl_3d[k, n_south : n_south + m_ny, n_west : n_west + m_nx] = sub
+
+        # Dual-sat NOAA GOES-19/16 + GOES-18 Full Disk Band-13 IR cloud-top brightness temperature [K]
+        goes_bt, goes_sat = _fetch_goes_ir_bt(cyc, bbox, lat_arr, lon_arr, raw_dir, timeout=timeout)
+        # Where MRMS has no coverage (-9999) and GOES C13 detects deep cold convective cloud top (< 235 K),
+        # gently seed upper-level anvil/cloud echo (12 dBZ) at highest level without polluting clear/warm sky.
+        if goes_bt is not None and len(z_arr) > 0:
+            deep_cloud = (goes_bt > 160.0) & (goes_bt < 235.0)
+            no_mrms = np.all(refl_3d < -900.0, axis=0)
+            refl_3d[-1] = np.where(deep_cloud & no_mrms, np.float32(12.0), refl_3d[-1])
+    else:
+        lat_arr = mrms_lat.astype(np.float32)
+        lon_arr = mrms_lon.astype(np.float32)
+        ny, nx = m_ny, m_nx
+        refl_3d = np.full((len(z_arr), ny, nx), -9999.0, dtype=np.float32)
+        for k, (_, la, lo, sub) in enumerate(fetched):
+            if sub.shape == (m_ny, m_nx):
+                refl_3d[k] = sub
+        goes_bt, goes_sat = None, None
 
     dst_path = Path(dst_path)
     dst_path.parent.mkdir(parents=True, exist_ok=True)

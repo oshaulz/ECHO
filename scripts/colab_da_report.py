@@ -58,7 +58,7 @@ def parse_run_log(log_path: Path) -> list[dict]:
         r"VarBC\s*:\s*Saved ABI bias state.*?(?:c0|beta0)=\[\s*([0-9eE.+-]+)\s*,\s*([0-9eE.+-]+)\s*,\s*([0-9eE.+-]+)\s*,\s*([0-9eE.+-]+)\s*\]"
     )
     re_lh = re.compile(
-        r"LH-IAU\s*:\s*Active\s*\(\s*([\d.]+)\s*min,\s*echo_cells=(\d+),\s*moving_end=(ON|OFF)\s*\)"
+        r"LH-IAU\s*:\s*Active\s*\(\s*([\d.]+)\s*min,\s*echo_cells=(\d+),\s*moving_end=(ON|OFF)(?:,\s*waypoints=(\d+))?\s*\)"
     )
     for line in txt.splitlines():
         if "[Boost Period] Complete" in line:
@@ -133,6 +133,8 @@ def parse_run_log(log_path: Path) -> list[dict]:
             cur["lh_iau_min"] = float(m.group(1))
             cur["lh_iau_cells"] = int(m.group(2))
             cur["lh_iau_moving"] = m.group(3)
+            if m.group(4) is not None:
+                cur["lh_iau_waypoints"] = int(m.group(4))
     return legs
 
 
@@ -812,11 +814,11 @@ def main() -> int:
         print("\n  [RadarSpin & GSD Cloud Analysis]")
         for g in legs:
             if "wet_echo" in g:
-                lh_sfx = (
-                    f" | LH-IAU={g['lh_iau_min']:.0f}m({g['lh_iau_cells']:,d},{g['lh_iau_moving']})"
-                    if "lh_iau_min" in g
-                    else ""
-                )
+                if "lh_iau_min" in g:
+                    wp_sfx = f",wp={g['lh_iau_waypoints']}" if "lh_iau_waypoints" in g else ""
+                    lh_sfx = f" | LH-IAU={g['lh_iau_min']:.0f}m({g['lh_iau_cells']:,d},{g['lh_iau_moving']}{wp_sfx})"
+                else:
+                    lh_sfx = ""
                 print(
                     f"  Leg {g['leg']}: wet_echo={g['wet_echo']:,d} | damped={g['damped']:,d} | "
                     f"clear_dried={g['dried_cols']:,d} | GOES_clr={g.get('goes_clr', 0):,d} | "

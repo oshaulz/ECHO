@@ -3689,7 +3689,7 @@ def build_leg_obs(
                 cycle_utc=center,
                 window_min=max(90 if is_init_leg else 45, half_win_min),
                 cache_dir=cache_dir / "atms",
-                max_files=32,
+                max_files=64,
             )
             all_rows.extend(mw)
             print(f"  [{name}] W5.1 ATMS/GMI MW_TB: {len(mw):,} rows", flush=True)
@@ -3721,10 +3721,11 @@ def make_boost_leg_entry(
     rad_str: str,
     prev_rad: str,
     lh_iau_minutes: float = 60.0,
+    lh_iau_radar_waypoints: list[dict] | None = None,
 ) -> dict:
     """Build a single Boost manifest leg entry (100% 60-min moving-storm LH-IAU duty cycle by default)."""
     moving_lh_iau = bool(h > 0 and prev_rad and rad_str)
-    return {
+    entry: dict = {
         "duration_min": 0.0 if h == 0 else 60.0,
         "obs_csv": str(obs_csv),
         "mrms_goes": rad_str,
@@ -3734,9 +3735,104 @@ def make_boost_leg_entry(
         "lh_iau_minutes": float(lh_iau_minutes) if moving_lh_iau else 0.0,
         "use_fgat": (h > 0),
     }
+    if moving_lh_iau and lh_iau_radar_waypoints:
+        valid_wps = [
+            {"time_min": float(wp["time_min"]), "path": str(wp["path"])}
+            for wp in lh_iau_radar_waypoints
+            if isinstance(wp, dict) and wp.get("path")
+        ]
+        if len(valid_wps) >= 3:
+            entry["lh_iau_radar_waypoints"] = valid_wps
+    return entry
 
 
-def main() -> int:
+def is_subhourly_lh_iau_leg(
+    h: int,
+    boost_hours: int,
+    mode: str,
+    step_min: int = 15,
+) -> bool:
+    """Return True when Boost leg `h` should fetch sub-hourly MRMS-only LH-IAU waypoints."""
+    if h <= 0 or boost_hours <= 0:
+        return False
+    if step_min <= 0 or step_min >= 60:
+        return False
+    mode_norm = str(mode or "off").strip().lower()
+    if mode_norm == "all":
+        return True
+    if mode_norm == "final":
+        return h == boost_hours
+    return False
+
+
+def fetch_subhourly_lh_iau_waypoints(
+    leg_label: str,
+    t_leg_start: datetime,
+    prev_rad: str,
+    rad_str: str,
+    bbox: tuple[float, float, float, float],
+    rad_dir: Path,
+    raw_rad: Path,
+    *,
+    levels_km: tuple[float, ...],
+    stride: int,
+    step_min: int = 15,
+    timeout: int = 20,
+    min_bytes: int = 50_000,
+    max_time_diff_s: float = 360.0,
+    fetch_fn: object | None = None,
+) -> list[dict] | None:
+    """Fetch MRMS-only intermediate LH-IAU waypoints (e.g. :15/:30/:45) for a 60-min Boost leg.
+
+    Preserves exact `time_min` offsets when individual slots fail or are unavailable, and returns
+    None if endpoints are missing or zero intermediate slots succeed (caller falls back to 2-file mode).
+    """
+    if not (prev_rad and rad_str) or step_min <= 0 or step_min >= 60:
+        return None
+    if fetch_fn is None:
+        from ingest_fused_radar import fetch_mrms_goes_fused_radar
+        fetch_fn = fetch_mrms_goes_fused_radar
+
+    waypoints: list[dict] = [{"time_min": 0.0, "path": str(prev_rad)}]
+    for offset_min in range(int(step_min), 60, int(step_min)):
+        t_wp = t_leg_start + timedelta(minutes=offset_min)
+        wp_tag = t_wp.strftime("%H%Mz")
+        wp_nc = rad_dir / f"mrms_{wp_tag}.nc"
+        if wp_nc.exists() and wp_nc.stat().st_size > min_bytes:
+            waypoints.append({"time_min": float(offset_min), "path": str(wp_nc)})
+            print(f"  [{leg_label}] Reusing cached sub-hourly waypoint {wp_nc.name}", flush=True)
+            continue
+        try:
+            res = fetch_fn(  # type: ignore[operator]
+                t_wp,
+                bbox,
+                wp_nc,
+                raw_rad,
+                levels_km=levels_km,
+                stride=stride,
+                timeout=timeout,
+                include_goes=False,
+                max_time_diff_s=max_time_diff_s,
+            )
+            if wp_nc.exists() and wp_nc.stat().st_size > min_bytes:
+                waypoints.append({"time_min": float(offset_min), "path": str(wp_nc)})
+                print(
+                    f"  [{leg_label}] 10-lvl MRMS-only (+{offset_min:02d}m) -> {wp_nc.name} ({res})",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"  [{leg_label}] Sub-hourly MRMS (+{offset_min:02d}m) omitted (missing or <= {min_bytes} B)",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"  [{leg_label}] Sub-hourly MRMS (+{offset_min:02d}m) skipped ({exc})", flush=True)
+
+    waypoints.append({"time_min": 60.0, "path": str(rad_str)})
+    return waypoints if len(waypoints) >= 3 else None
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Prepare ECHO v5.3 case + 4-leg 3h FGAT Boost Period")
     ap.add_argument("--repo-root", default=".")
     ap.add_argument("--domain", default="hrrr_hrdps_2km")
@@ -3750,10 +3846,27 @@ def main() -> int:
         default=60.0,
         help="Moving-storm LH-IAU active window in minutes on 60-min Boost legs (default: 60.0 = 100%% duty cycle)",
     )
+    ap.add_argument(
+        "--lh-iau-subhourly-mode",
+        choices=("final", "all", "off"),
+        default="final",
+        help="Sub-hourly MRMS-only LH-IAU waypoint mode: final boost hour ('final'), all moving legs ('all'), or 'off'",
+    )
+    ap.add_argument(
+        "--lh-iau-subhourly-step-min",
+        type=int,
+        default=15,
+        help="Sub-hourly MRMS LH-IAU waypoint interval in minutes (default: 15 -> :15/:30/:45)",
+    )
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--driver-cache-dir", default=None, help="Optional shared cache directory for global raw driver GRIB2 files")
     ap.add_argument("--no-surface-analysis", action="store_true")
     ap.add_argument("--no-w51", action="store_true")
+    return ap
+
+
+def main() -> int:
+    ap = build_arg_parser()
     args = ap.parse_args()
 
     repo_root = Path(args.repo_root).resolve()
@@ -3826,12 +3939,12 @@ def main() -> int:
         )
 
         rad_str = ""
+        stride = 2 if args.domain == "hrrr_hrdps_2km" else 1
         if rad_nc.exists() and rad_nc.stat().st_size > 200_000:
             rad_str = str(rad_nc)
             print(f"  [leg{h}_{tag}] Reusing cached {rad_nc.name}", flush=True)
         else:
             try:
-                stride = 2 if args.domain == "hrrr_hrdps_2km" else 1
                 res = fetch_mrms_goes_fused_radar(
                     t_leg_end, bbox, rad_nc, raw_rad, levels_km=levels_10, stride=stride, timeout=20
                 )
@@ -3843,6 +3956,34 @@ def main() -> int:
         rad_paths.append(rad_str)
 
         prev_rad = rad_paths[h - 1] if h > 0 else ""
+        lh_waypoints: list[dict] | None = None
+        if (
+            prev_rad
+            and rad_str
+            and float(args.lh_iau_minutes) > 0.0
+            and is_subhourly_lh_iau_leg(
+                h,
+                args.boost_hours,
+                args.lh_iau_subhourly_mode,
+                args.lh_iau_subhourly_step_min,
+            )
+        ):
+            lh_waypoints = fetch_subhourly_lh_iau_waypoints(
+                f"leg{h}_{tag}",
+                t_leg_start,
+                prev_rad,
+                rad_str,
+                bbox,
+                rad_dir,
+                raw_rad,
+                levels_km=levels_10,
+                stride=stride,
+                step_min=int(args.lh_iau_subhourly_step_min),
+                timeout=20,
+                min_bytes=50_000,
+                max_time_diff_s=360.0,
+                fetch_fn=fetch_mrms_goes_fused_radar,
+            )
         legs.append(
             make_boost_leg_entry(
                 h,
@@ -3850,6 +3991,7 @@ def main() -> int:
                 rad_str,
                 prev_rad,
                 lh_iau_minutes=float(args.lh_iau_minutes),
+                lh_iau_radar_waypoints=lh_waypoints,
             )
         )
 

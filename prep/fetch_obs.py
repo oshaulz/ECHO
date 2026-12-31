@@ -5134,20 +5134,41 @@ def parse_atms_sdr_dataset(
             if math.isfinite(qfv) and int(qfv) != 0:
                 continue
         la, lo, zv = float(lat[j, i]), float(lon_n[j, i]), float(zen[j, i])
-        lm = float(lmask_arr[j, i]) if (lmask_arr is not None and math.isfinite(float(lmask_arr[j, i]))) else 1.0
-        # v5.4.0: JPSS GATMO LandSeaMask is an 8-bit category enum:
-        #   0=Shallow Ocean, 1=Land, 2=Coast, 3-5=Inland Water, 6=Moderate Ocean, 7=Deep Ocean.
-        # Mark enum ocean categories {0, 6, 7} (or fractional land_mask <= 0.01) as clean ocean;
-        # screen surface-sensitive MW window channels (ch 0,1,2,4) over land/coast/inland-water/sea-ice!
-        lm_is_enum = abs(lm - round(lm)) <= 0.01
-        is_ocean_fov = (lm_is_enum and int(round(lm)) in (0, 6, 7)) or (0.0 <= lm <= 0.01)
+        if lmask_arr is not None and math.isfinite(float(lmask_arr[j, i])):
+            lm = float(lmask_arr[j, i])
+            # JPSS GATMO LandSeaMask (when present) is an 8-bit category enum:
+            #   0=Shallow Ocean, 1=Land, 2=Coast, 3-5=Inland Water, 6=Moderate Ocean, 7=Deep Ocean.
+            # Mark enum ocean categories {0, 6, 7} (or fractional land_mask <= 0.01) as clean ocean;
+            # screen surface-sensitive MW window channels (ch 0,1,2,4) over land/coast/inland-water/sea-ice.
+            lm_is_enum = abs(lm - round(lm)) <= 0.01
+            is_ocean_fov = (lm_is_enum and int(round(lm)) in (0, 6, 7)) or (0.0 <= lm <= 0.01)
+        elif lmask_arr is None:
+            # Live NOAA JPSS GATMO HDF5 granules omit LandSeaMask. Default to ocean (lm_norm=0.0)
+            # unless the spectral land/sea-ice screen fires; C++ eval_mw_obs_gpu hard-screens
+            # ch 0, 1, 2, 4 on the exact 2 km model land_mask / ice_frac / snow_swe grid.
+            is_ocean_fov = True
+        else:
+            is_ocean_fov = False
         is_surface_contaminated = not is_ocean_fov
         lm_norm = 0.0 if is_ocean_fov else 1.0
         if not is_surface_contaminated and abs(la) >= 45.0 and n_ch_avail >= 2:
             tb23_chk = float(bt[j, i, 0])
             tb31_chk = float(bt[j, i, 1])
-            if math.isfinite(tb23_chk) and math.isfinite(tb31_chk) and tb23_chk >= 230.0 and tb31_chk >= 220.0:
-                is_surface_contaminated = True
+            tb89_chk = float(bt[j, i, 15]) if n_ch_avail >= 16 else math.nan
+            if (
+                math.isfinite(tb23_chk)
+                and math.isfinite(tb31_chk)
+                and tb23_chk >= 230.0
+                and tb31_chk >= 220.0
+            ):
+                # Grody/Weng spectral gradient check: warm moist atmospheric rivers exhibit
+                # (Tb89 - Tb31) > +10 K or (Tb23 - Tb31) > +15 K, whereas dry land and
+                # sea ice exhibit flat/negative gradients.
+                grad89_31_flat = (not math.isfinite(tb89_chk)) or ((tb89_chk - tb31_chk) <= 10.0)
+                grad23_31_flat = (tb23_chk - tb31_chk) <= 15.0
+                if grad89_31_flat and grad23_31_flat:
+                    is_surface_contaminated = True
+                    lm_norm = 1.0
         for atms_ch, echo_cid in _ATMS_CH_TO_ECHO.items():
             if is_surface_contaminated and echo_cid in _mw_surface_window_cids:
                 continue
@@ -5278,6 +5299,52 @@ def parse_gmi_l1c_dataset(
     )
 
 
+def _dedup_mw_rows(
+    mw_rows: list[dict[str, Any]],
+    bbox: tuple[float, float, float, float],
+    *,
+    cycle_utc: datetime | None,
+    thin_km: float,
+    max_zenith_deg: float | None,
+    edge_skip: int,
+    max_age_s: float,
+) -> list[dict[str, Any]]:
+    """Cross-granule spatial thinning and deduplication of formatted `MW_TB` rows."""
+    if len(mw_rows) <= 1:
+        return mw_rows
+    dedup_recs: list[dict[str, Any]] = []
+    for r in mw_rows:
+        sid = str(r.get("station_id") or "")
+        parts = sid.split("_", 2)
+        src = str(r.get("source") or "")
+        sensor = parts[0] if len(parts) >= 1 and parts[0] else (src.replace("MW_", "") or "ATMS")
+        sat = parts[1] if len(parts) >= 2 and parts[1] else ("GPM" if sensor == "GMI" else "N20")
+        fov_id = parts[2] if len(parts) >= 3 and parts[2] else ""
+        dedup_recs.append({
+            "sensor": sensor,
+            "satellite": sat,
+            "fov_id": fov_id,
+            "lat": r["lat"],
+            "lon": r["lon"],
+            "channel_id": int(round(float(r["z_m"]))),
+            "tb_k": r["value"],
+            "sigma_tb": r["error_std"],
+            "land_mask": r["land_mask"],
+            "time_s": r["time_s"],
+            "quality": r["quality"],
+            "scan_zenith_deg": r["aux_param"],
+        })
+    return parse_microwave_records(
+        dedup_recs,
+        bbox,
+        cycle_utc=cycle_utc,
+        thin_km=thin_km,
+        max_zenith_deg=max_zenith_deg,
+        edge_skip=edge_skip,
+        max_age_s=max_age_s,
+    )
+
+
 def fetch_microwave_obs(
     bbox: tuple[float, float, float, float],
     cycle_utc: datetime | None = None,
@@ -5292,7 +5359,7 @@ def fetch_microwave_obs(
     cache_dir: str | Path | None = None,
     timeout: int = 20,
     dataset_cls: Any = None,
-    max_files: int = 12,
+    max_files: int = 64,
 ) -> list[dict[str, Any]]:
     """Fetch polar-orbiter microwave brightness temps (NOAA JPSS ATMS / GPM GMI -> `MW_TB`).
 
@@ -5363,6 +5430,16 @@ def fetch_microwave_obs(
                 rows.extend(_parse_local(Path(lf)))
             except Exception:
                 continue
+        if len(local_files) > 1 and rows:
+            rows = _dedup_mw_rows(
+                rows,
+                bbox,
+                cycle_utc=target_utc,
+                thin_km=thin_km,
+                max_zenith_deg=max_zenith_deg,
+                edge_skip=edge_skip,
+                max_age_s=max_age_s,
+            )
         return rows
 
     sensor_set = {s.strip().upper() for s in sensors}
@@ -5396,6 +5473,28 @@ def fetch_microwave_obs(
 
     def _h5_read_fields(fpath: Path, paths: list[str]) -> dict[str, np.ndarray]:
         out: dict[str, np.ndarray] = {}
+
+        def _read_via_ds() -> bool:
+            if ds_opener is None:
+                return False
+            try:
+                with ds_opener(str(fpath), "r") as ds:
+                    for p in paths:
+                        try:
+                            parts = p.strip("/").split("/")
+                            grp = ds
+                            for g in parts[:-1]:
+                                grp = grp.groups[g]
+                            if parts[-1] in grp.variables:
+                                out[p] = np.asarray(grp.variables[parts[-1]][:])
+                        except Exception:
+                            continue
+                return bool(out)
+            except Exception:
+                return False
+
+        if dataset_cls is not None and _read_via_ds():
+            return out
         try:
             import h5py
             with h5py.File(str(fpath), "r") as hf:
@@ -5405,17 +5504,8 @@ def fetch_microwave_obs(
             return out
         except Exception:
             pass
-        if ds_opener is not None:
-            try:
-                with ds_opener(str(fpath), "r") as ds:
-                    for p in paths:
-                        parts = p.strip("/").split("/")
-                        grp = ds
-                        for g in parts[:-1]:
-                            grp = grp.groups[g]
-                        out[p] = np.asarray(grp.variables[parts[-1]][:])
-            except Exception:
-                pass
+        if dataset_cls is None:
+            _read_via_ds()
         return out
 
     def _fetch_cached(bucket: str, key: str) -> Path | None:
@@ -5444,6 +5534,7 @@ def fetch_microwave_obs(
             return None
 
     paired_granules: list[tuple[float, str, str, str, str, datetime]] = []
+    seen_granules: set[tuple[str, str]] = set()
     for sat in satellites:
         sat_tag = sat.strip().upper()
         bucket = _NESDIS_ATMS_BUCKETS.get(sat_tag)
@@ -5470,6 +5561,9 @@ def fetch_microwave_obs(
                 m = _JPSS_KEY_TS_RE.search(gk)
                 if not (m and gk.endswith(".h5")):
                     continue
+                gkey = (bucket, gk)
+                if gkey in seen_granules:
+                    continue
                 ts_tag = f"{m.group(1)}_{m.group(2)}"
                 sk = s_by_ts.get(ts_tag)
                 if not sk:
@@ -5479,15 +5573,16 @@ def fetch_microwave_obs(
                     continue
                 diff = abs((kdt - target_utc).total_seconds())
                 if diff <= max_age_s:
+                    seen_granules.add(gkey)
                     paired_granules.append((diff, sat_short, bucket, gk, sk, kdt))
 
-    paired_granules.sort(key=lambda item: item[0])
-
-    def _process_pair(item: tuple[float, str, str, str, str, datetime]) -> list[dict[str, Any]]:
-        _, sat_short, bucket, gk, sk, kdt = item
+    def _read_gatmo_in_bbox(
+        item: tuple[float, str, str, str, str, datetime],
+    ) -> dict[str, np.ndarray] | None:
+        _, _, bucket, gk, _, _ = item
         gpath = _fetch_cached(bucket, gk)
         if gpath is None:
-            return []
+            return None
         try:
             gdata = _h5_read_fields(
                 gpath,
@@ -5505,7 +5600,7 @@ def fetch_microwave_obs(
         lat_a = gdata.get("All_Data/ATMS-SDR-GEO_All/Latitude")
         lon_a = gdata.get("All_Data/ATMS-SDR-GEO_All/Longitude")
         if lat_a is None or lon_a is None:
-            return []
+            return None
         lat_f = np.asarray(lat_a, dtype=np.float64)
         lon_f = ((np.asarray(lon_a, dtype=np.float64) + 180.0) % 360.0) - 180.0
         good_geo = np.isfinite(lat_f) & np.isfinite(lon_f) & (np.abs(lat_f) <= 90.0)
@@ -5514,6 +5609,72 @@ def fetch_microwave_obs(
             & (lat_f >= lat_min) & (lat_f <= lat_max)
             & (lon_f >= lon_min) & (lon_f <= lon_max)
         ):
+            return None
+        geo_out: dict[str, np.ndarray] = {"Latitude": lat_f, "Longitude": lon_f}
+        zen_a = gdata.get("All_Data/ATMS-SDR-GEO_All/SatelliteZenithAngle")
+        if zen_a is not None:
+            geo_out["SatelliteZenithAngle"] = np.asarray(zen_a, dtype=np.float64)
+        qf_a = gdata.get("All_Data/ATMS-SDR-GEO_All/QF1_ATMSSDRGEO")
+        if qf_a is not None:
+            geo_out["QF1_ATMSSDRGEO"] = np.asarray(qf_a, dtype=np.float64)
+        lsm_a = gdata.get("All_Data/ATMS-SDR-GEO_All/LandSeaMask")
+        if lsm_a is not None:
+            geo_out["LandSeaMask"] = np.asarray(lsm_a, dtype=np.float64)
+        return geo_out
+
+    # Orbit-continuity coarse-to-fine scan: group by satellite sorted by timestamp, probe
+    # 1-in-5 GATMO geolocation granules, then expand to 100% of consecutive granules within
+    # +/- 8 min of any bounding-box hit.
+    by_sat: dict[str, list[tuple[float, str, str, str, str, datetime]]] = {}
+    for item in paired_granules:
+        by_sat.setdefault(item[1], []).append(item)
+
+    probe_step = 5
+    probe_items: list[tuple[float, str, str, str, str, datetime]] = []
+    for sat_items in by_sat.values():
+        sat_items.sort(key=lambda it: it[5])
+        if len(sat_items) <= probe_step:
+            probe_items.extend(sat_items)
+        else:
+            p_idx = list(range(0, len(sat_items), probe_step))
+            if p_idx[-1] != len(sat_items) - 1:
+                p_idx.append(len(sat_items) - 1)
+            probe_items.extend(sat_items[idx] for idx in p_idx)
+
+    prefetched_geo: dict[tuple[str, str], dict[str, np.ndarray]] = {}
+    probed_misses: set[tuple[str, str]] = set()
+    hit_times_by_sat: dict[str, list[datetime]] = {}
+    if probe_items:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for item, ginfo in zip(probe_items, pool.map(_read_gatmo_in_bbox, probe_items)):
+                gkey = (item[2], item[3])
+                if ginfo is not None:
+                    prefetched_geo[gkey] = ginfo
+                    hit_times_by_sat.setdefault(item[1], []).append(item[5])
+                else:
+                    probed_misses.add(gkey)
+
+    expand_window_s = 8.0 * 60.0
+    scan_list: list[tuple[float, str, str, str, str, datetime]] = []
+    for sat_short, sat_items in by_sat.items():
+        hit_dts = hit_times_by_sat.get(sat_short)
+        if not hit_dts:
+            continue
+        for item in sat_items:
+            gkey = (item[2], item[3])
+            if gkey in probed_misses:
+                continue
+            kdt = item[5]
+            if any(abs((kdt - hdt).total_seconds()) <= expand_window_s for hdt in hit_dts):
+                scan_list.append(item)
+    scan_list.sort(key=lambda item: item[0])
+
+    def _process_pair(item: tuple[float, str, str, str, str, datetime]) -> list[dict[str, Any]]:
+        _, sat_short, bucket, gk, sk, kdt = item
+        geo = prefetched_geo.get((bucket, gk))
+        if geo is None:
+            geo = _read_gatmo_in_bbox(item)
+        if geo is None:
             return []
 
         spath = _fetch_cached(bucket, sk)
@@ -5539,20 +5700,8 @@ def fetch_microwave_obs(
             scale, offset = float(fac[0]), float(fac[1])
             bt_f = np.where(bt_raw >= 65528, np.nan, bt_f * scale + offset)
 
-        arrs: dict[str, np.ndarray] = {
-            "Latitude": lat_f,
-            "Longitude": lon_f,
-            "BrightnessTemperature": bt_f,
-        }
-        zen_a = gdata.get("All_Data/ATMS-SDR-GEO_All/SatelliteZenithAngle")
-        if zen_a is not None:
-            arrs["SatelliteZenithAngle"] = np.asarray(zen_a, dtype=np.float64)
-        qf_a = gdata.get("All_Data/ATMS-SDR-GEO_All/QF1_ATMSSDRGEO")
-        if qf_a is not None:
-            arrs["QF1_ATMSSDRGEO"] = np.asarray(qf_a, dtype=np.float64)
-        lsm_a = gdata.get("All_Data/ATMS-SDR-GEO_All/LandSeaMask")
-        if lsm_a is not None:
-            arrs["LandSeaMask"] = np.asarray(lsm_a, dtype=np.float64)
+        arrs: dict[str, np.ndarray] = dict(geo)
+        arrs["BrightnessTemperature"] = bt_f
         return parse_atms_sdr_dataset(
             arrs, bbox, satellite=sat_short, cycle_utc=target_utc, scan_utc=kdt,
             thin_km=thin_km, max_zenith_deg=max_zenith_deg or 50.0, edge_skip=edge_skip,
@@ -5560,13 +5709,6 @@ def fetch_microwave_obs(
 
     cap_hits = max(1, int(max_files))
     hits = 0
-    # v5.4.0: Adaptive stride covers the ENTIRE +/-window_min window uniformly across all satellites
-    # without [:200] truncating valid CONUS overpasses at the outer edges of the time window.
-    if len(paired_granules) > 240:
-        stride = max(1, (len(paired_granules) + 239) // 240)
-        scan_list = paired_granules[::stride]
-    else:
-        scan_list = paired_granules
     if scan_list:
         with ThreadPoolExecutor(max_workers=8) as pool:
             for gran_rows in pool.map(_process_pair, scan_list):
@@ -5575,6 +5717,17 @@ def fetch_microwave_obs(
                     hits += 1
                     if hits >= cap_hits:
                         break
+
+    if rows:
+        rows = _dedup_mw_rows(
+            rows,
+            bbox,
+            cycle_utc=target_utc,
+            thin_km=thin_km,
+            max_zenith_deg=max_zenith_deg,
+            edge_skip=edge_skip,
+            max_age_s=max_age_s,
+        )
 
     return rows
 
