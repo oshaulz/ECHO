@@ -1226,10 +1226,11 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                   << " causal in-process pre-forecast legs from " << t1.boost_manifest_path << "\n";
         dycore.import_from_state(*state);
 
-        // Persist DualRes-EnVar operator & CoarseEnsembleStepper across boost legs so coarse
-        // ensemble perturbations advect forward by leg_dur_s instead of re-initializing each hour.
+        // Persist DualRes-EnVar operator, CoarseEnsembleStepper & static 2D surface norm cache
+        // across boost legs (all freed before free forecast starts -> 0 B extra free-forecast VRAM).
         std::unique_ptr<echo::da::DualResEnVarOp> boost_dual_op;
         std::unique_ptr<echo::da::CoarseEnsembleStepper> boost_dual_stepper;
+        echo::io::StaticSfcVarCache boost_sfc_cache;
 
         for (size_t lidx = 0; lidx < boost_legs.size(); ++lidx) {
             const auto& leg = boost_legs[lidx];
@@ -1379,6 +1380,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                     }
                 }
                 configure_3dvar_from_cli(t1, vcfg, boost_dual_op.get());
+                vcfg.sfc_var_cache = &boost_sfc_cache;
                 const bool cold_varbc_spinup = (!warm_started && !varbc_loaded && lidx <= 3);
                 if (cold_varbc_spinup) {
                     vcfg.varbc_cycle_std_scale = 0.50;
@@ -1474,9 +1476,10 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             dycore.import_from_state(*state);
         }
 
-        // Release boost-period DualRes-EnVar buffers before free forecast (0 B free-forecast VRAM)
+        // Release boost-period DualRes-EnVar & static surface cache buffers before free forecast (0 B free-forecast VRAM)
         boost_dual_op.reset();
         boost_dual_stepper.reset();
+        boost_sfc_cache.reset();
 
         // Seamless Boost -> Free-Forecast handoff: zero forecast QPF accum, reset sim_time_s = 0,
         // keep LBC & solar clock offset aligned with init start time, advance ForecastWriter metadata,

@@ -315,6 +315,39 @@ struct VarBCState {
 bool save_varbc_state(const std::string& path, const VarBCState& varbc);
 bool load_varbc_state(const std::string& path, VarBCState& varbc);
 
+// Persistent static 2D surface covariance & coalesced Thomas factor cache across
+// sequential assimilation legs (call reset() before free forecast for 0 B extra VRAM).
+struct StaticSfcVarCache {
+    bool     valid            = false;
+    int      ny               = 0;
+    int      nx               = 0;
+    int      n_passes         = 0;
+    double   dx               = 0.0;
+    double   dy               = 0.0;
+    double   sfc_horiz_loc_m  = 0.0;
+    double   var_topo_scale_m = 0.0;
+    bool     var_coast_block  = false;
+    uint64_t geom_hash        = 0;
+
+    View2D<double> cx_sfc;
+    View2D<double> cy_sfc;
+    View2D<double> cp_sfc_x;
+    View2D<double> id_sfc_x;
+    View2D<double> cp_sfc_y;
+    View2D<double> id_sfc_y;
+    View2D<double> cx_sfc_T;
+    View2D<double> cp_sfc_x_T;
+    View2D<double> id_sfc_x_T;
+    View2D<double> norm_sfc_2d;
+
+    uint64_t hits   = 0;
+    uint64_t misses = 0;
+
+    void reset() {
+        *this = StaticSfcVarCache{};
+    }
+};
+
 // Configuration & diagnostics for Deterministic Balanced GPU 3D-Var & Hybrid 3D/4D-EnVar
 // (Gratton-Tshimanga monotone RPCG solver with optional Online VarBC).
 struct Balanced3DVarConfig {
@@ -368,7 +401,8 @@ struct Balanced3DVarConfig {
     double ua_qv_fgat_r_inflate    = 1.6;     // DA-UA-QV: Decoupled FGAT R-inflation for Qv3D
     double fgat_syn_b_scale        = 0.52;    // Cycled FGAT leg 3D synoptic B variance damping (1.0 on cold start)
     double fgat_sfc_b_scale        = 0.85;    // Cycled FGAT leg 2D surface B variance damping (1.0 on cold start)
-    double fgat_cg_rel_tol         = 0.05;    // WIND-DA4: Morozov discrepancy RPCG tolerance on cycled FGAT legs
+    double fgat_cg_rel_tol         = 0.005;   // Tightened RPCG convergence tolerance on cycled FGAT legs
+    bool   enable_rpcg_precond     = true;    // Enable exact M(I+M)-reorthogonalized / spectral LMP RPCG
 
     // Automatic AMV / Mesonet QC preprocessing before variational solve
     bool   enable_amv_meso_qc = true;
@@ -387,6 +421,9 @@ struct Balanced3DVarConfig {
     // W5.2: Optional GPU-native Dual-Resolution Flow-Dependent Hybrid B_ens (0 B VRAM when off!)
     const da::DualResEnVarOp* dual_res_op   = nullptr;
     double                    dual_res_beta = 0.0; // Dual-res ensemble weight in [0, 1]
+
+    // Optional caller-owned static 2D surface normalization & Thomas-factor cache across legs
+    StaticSfcVarCache*        sfc_var_cache = nullptr;
 };
 
 struct Balanced3DVarStats {
