@@ -10049,6 +10049,304 @@ int main(int argc, char* argv[]) {
                         check(j6_ok,
                               "(18J-6): bin_radar_dbz_to_echo_grid rejects >1200m vertical gap & LH-IAU clear-air suppression syncs 3M P3 reflectivity");
                     }
+
+                    // ------------------------------------------------------------------
+                    // Test 19A: 2-Pass Multi-Scale Cascade End-to-End (Pass 1 + FGAT Shift + Pass 2 + StaticSfcVarCache)
+                    // ------------------------------------------------------------------
+                    {
+                        echo::GridConfig ccfg;
+                        ccfg.nx = 10; ccfg.ny = 10; ccfg.nz = 28; ccfg.n_ens = 1; ccfg.ng = 1;
+                        ccfg.dx = 4000.0; ccfg.dy = 4000.0; ccfg.z_top = 11200.0;
+                        echo::Grid cgrid(ccfg);
+                        echo::ReferenceState cref(cgrid);
+                        cref.init_constant_N(cgrid, 290.0, 0.01);
+                        echo::State cstate(ccfg);
+                        cstate.sfc.init_defaults(288.0f, 288.0f);
+                        auto h_clm = Kokkos::create_mirror_view(cstate.sfc.land_mask);
+                        Kokkos::deep_copy(h_clm, echo::Real(1.0));
+                        Kokkos::deep_copy(cstate.sfc.land_mask, h_clm);
+
+                        auto h_czs = cgrid.host_z_s();
+                        auto h_cpb = cref.host_pi_bar();
+                        std::vector<echo::da::Observation> cobs;
+                        // 1. Synoptic Psfc obs at exact z_s(0) (Pass 1 ONLY — must be filtered out of Pass 2!)
+                        {
+                            echo::da::Observation op{};
+                            op.x_m = static_cast<echo::Real>(5.5 * ccfg.dx);
+                            op.y_m = static_cast<echo::Real>(5.5 * ccfg.dy);
+                            op.z_m = static_cast<echo::Real>(h_czs(0, ccfg.ng + 5, ccfg.ng + 5));
+                            op.type = static_cast<int>(echo::da::ObsType::Psfc);
+                            const double p0_bg = double(echo::phys::p0) *
+                                std::pow(static_cast<double>(h_cpb(0, ccfg.ng + 5, ccfg.ng + 5)),
+                                         double(echo::phys::cp) / double(echo::phys::Rd));
+                            op.value = static_cast<echo::Real>(p0_bg + 120.0);
+                            op.error_std = 100.0f;
+                            op.land_mask = 1.0f;
+                            cobs.push_back(op);
+                        }
+                        // 2. Surface T2m obs (Pass 1 variance-split + Pass 2 residual)
+                        {
+                            echo::da::Observation ot{};
+                            ot.x_m = static_cast<echo::Real>(4.5 * ccfg.dx);
+                            ot.y_m = static_cast<echo::Real>(4.5 * ccfg.dy);
+                            ot.z_m = 2.0f;
+                            ot.type = static_cast<int>(echo::da::ObsType::T2m);
+                            ot.value = 291.5f;
+                            ot.error_std = 1.0f;
+                            ot.land_mask = 1.0f;
+                            cobs.push_back(ot);
+                        }
+                        // 3. Lower-trop U3D obs (z_agl ~ 1200 m -> Pass 1 + Pass 2)
+                        {
+                            echo::da::Observation ou{};
+                            ou.x_m = static_cast<echo::Real>(4.5 * ccfg.dx);
+                            ou.y_m = static_cast<echo::Real>(4.5 * ccfg.dy);
+                            ou.z_m = static_cast<echo::Real>(h_czs(3, ccfg.ng + 4, ccfg.ng + 4));
+                            ou.type = static_cast<int>(echo::da::ObsType::U3D);
+                            ou.value = 5.0f;
+                            ou.error_std = 1.5f;
+                            ou.land_mask = 1.0f;
+                            cobs.push_back(ou);
+                        }
+                        // 4. Upper-level U3D obs (z_agl > 4500 m, below sponge -> Pass 1 ONLY!)
+                        {
+                            echo::da::Observation ohi{};
+                            ohi.x_m = static_cast<echo::Real>(5.5 * ccfg.dx);
+                            ohi.y_m = static_cast<echo::Real>(5.5 * ccfg.dy);
+                            ohi.z_m = static_cast<echo::Real>(h_czs(16, ccfg.ng + 5, ccfg.ng + 5));
+                            ohi.type = static_cast<int>(echo::da::ObsType::U3D);
+                            ohi.value = 12.0f;
+                            ohi.error_std = 2.0f;
+                            ohi.land_mask = 1.0f;
+                            cobs.push_back(ohi);
+                        }
+                        // 5. High-level AMV obs (excluded from Pass 2 even if lower!)
+                        {
+                            echo::da::Observation oamv{};
+                            oamv.x_m = static_cast<echo::Real>(3.5 * ccfg.dx);
+                            oamv.y_m = static_cast<echo::Real>(3.5 * ccfg.dy);
+                            oamv.z_m = static_cast<echo::Real>(h_czs(4, ccfg.ng + 3, ccfg.ng + 3));
+                            oamv.type = static_cast<int>(echo::da::ObsType::V3D);
+                            oamv.source_class = static_cast<int>(echo::da::ObsSourceClass::GoesAMV);
+                            oamv.value = -3.0f;
+                            oamv.error_std = 2.0f;
+                            oamv.land_mask = 1.0f;
+                            cobs.push_back(oamv);
+                        }
+
+                        echo::io::MultiscaleCascadeConfig mcfg{};
+                        echo::io::Balanced3DVarConfig base_vcfg{};
+                        base_vcfg.enable_amv_meso_qc = false;
+
+                        auto traj_fg = echo::io::evaluate_obs_trajectory_snapshot(cgrid, cref, cstate, cobs);
+                        auto eval_b  = echo::io::evaluate_obs_trajectory_snapshot(cgrid, cref, cstate, traj_fg.obs_host);
+                        auto traj_p1 = traj_fg;
+                        traj_p1.obs_host = echo::io::prepare_pass1_variance_split_obs(
+                            cgrid, cref, cstate, traj_fg.obs_host, base_vcfg, mcfg, /*is_fgat=*/true);
+
+                        echo::io::StaticSfcVarCache cache_p1, cache_p2;
+                        auto vcfg_p1 = echo::io::make_pass1_cascade_config(base_vcfg, mcfg);
+                        vcfg_p1.sfc_var_cache = &cache_p1;
+                        echo::io::Balanced3DVarStats st_p1{};
+                        const int n_p1 = echo::io::apply_balanced_3dvar_deterministic(
+                            cgrid, cref, cobs, cstate, nullptr, vcfg_p1, &st_p1,
+                            nullptr, nullptr, nullptr, &traj_p1, nullptr);
+
+                        auto h_t2_after_p1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cstate.sfc.t2m);
+                        const double t2_p1 = static_cast<double>(h_t2_after_p1(0, ccfg.ng + 4, ccfg.ng + 4));
+
+                        auto eval_a = echo::io::evaluate_obs_trajectory_snapshot(cgrid, cref, cstate, traj_fg.obs_host);
+                        echo::da::EnsembleObsTrajectory traj_p2;
+                        const bool ok_p2_traj = echo::io::build_pass2_shifted_fgat_trajectory(
+                            cgrid, traj_fg, eval_b, eval_a, traj_p2, mcfg);
+
+                        auto vcfg_p2 = echo::io::make_pass2_cascade_config(base_vcfg, mcfg);
+                        vcfg_p2.sfc_var_cache = &cache_p2;
+                        echo::io::Balanced3DVarStats st_p2{};
+                        const int n_p2 = echo::io::apply_balanced_3dvar_deterministic(
+                            cgrid, cref, traj_p2.obs_host, cstate, nullptr, vcfg_p2, &st_p2,
+                            nullptr, nullptr, nullptr, &traj_p2, nullptr);
+                        // Second Pass 2 call verifies StaticSfcVarCache hit on 22 km surface kernel
+                        const int n_p2_2 = echo::io::apply_balanced_3dvar_deterministic(
+                            cgrid, cref, traj_p2.obs_host, cstate, nullptr, vcfg_p2, nullptr,
+                            nullptr, nullptr, nullptr, &traj_p2, nullptr);
+                        auto h_t2_after_p2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, cstate.sfc.t2m);
+                        const double t2_p2 = static_cast<double>(h_t2_after_p2(0, ccfg.ng + 4, ccfg.ng + 4));
+
+                        cache_p1.reset();
+                        cache_p2.reset();
+
+                        const bool ok_19a = (n_p1 == 5 && ok_p2_traj && traj_p2.n_obs == 2 &&
+                                             n_p2 == 2 && n_p2_2 == 2 &&
+                                             st_p2.n_psfc_used == 0 && st_p2.n_sfc_used == 1 && st_p2.n_ua_used == 1 &&
+                                             t2_p1 > 288.5 && t2_p2 > t2_p1 && t2_p2 < 291.5 &&
+                                             !cache_p1.valid && !cache_p2.valid);
+                        check(ok_19a,
+                              "(19A): 2-pass multiscale cascade end-to-end (FGAT shift, Pass 2 filter, stability Lz, cache reset)");
+                    }
+
+                    // ------------------------------------------------------------------
+                    // Test 19B: 30-min rapid_refresh & ecmwf_ens_nc manifest parsing + scaling
+                    // ------------------------------------------------------------------
+                    {
+                        const std::string rr_json = "/tmp/test_echo_rr_manifest.json";
+                        {
+                            std::ofstream ofs(rr_json);
+                            ofs << "{\n"
+                                << "  \"rapid_refresh_final_hour\": true,\n"
+                                << "  \"ecmwf_ens_nc\": \"/data/echo_ecmwf_ens_coarse.nc\",\n"
+                                << "  \"ecmwf_ens_members\": 24,\n"
+                                << "  \"ecmwf_ens_stride\": 10,\n"
+                                << "  \"legs\": [\n"
+                                << "    {\"duration_min\": 60.0, \"obs_csv\": \"obs1.csv\", \"use_fgat\": true},\n"
+                                << "    {\"duration_min\": 30.0, \"obs_csv\": \"obs230.csv\", \"rapid_refresh\": true, \"use_fgat\": true},\n"
+                                << "    {\"duration_min\": 30.0, \"obs_csv\": \"obs300.csv\", \"rapid_refresh\": true, \"use_fgat\": true}\n"
+                                << "  ]\n"
+                                << "}\n";
+                        }
+                        std::vector<echo::io::BoostLegConfig> rr_legs;
+                        echo::io::BoostManifestMeta rr_meta{};
+                        const bool parsed_rr = echo::io::load_boost_manifest(rr_json, rr_legs, &rr_meta);
+                        std::remove(rr_json.c_str());
+
+                        // Also test fallback alias "ecmwf_ens_path" and v1 manifest backward compatibility
+                        const std::string v1_json = "/tmp/test_echo_v1_manifest.json";
+                        {
+                            std::ofstream ofs(v1_json);
+                            ofs << "{\"ecmwf_ens_path\": \"/alt/ens.nc\", \"legs\": [{\"duration_min\": 60.0, \"obs_csv\": \"o.csv\"}]}\n";
+                        }
+                        std::vector<echo::io::BoostLegConfig> v1_legs;
+                        echo::io::BoostManifestMeta v1_meta{};
+                        const bool parsed_v1 = echo::io::load_boost_manifest(v1_json, v1_legs, &v1_meta);
+                        std::remove(v1_json.c_str());
+
+                        const auto sc_std = (rr_legs.size() == 3u)
+                            ? echo::io::compute_rapid_refresh_scale(rr_legs[0]) : echo::io::RapidRefreshScale{};
+                        const auto sc_rr  = (rr_legs.size() == 3u)
+                            ? echo::io::compute_rapid_refresh_scale(rr_legs[1]) : echo::io::RapidRefreshScale{};
+
+                        const bool ok_19b = (parsed_rr && rr_legs.size() == 3u &&
+                                             rr_meta.rapid_refresh_final_hour &&
+                                             rr_meta.ecmwf_ens_path == "/data/echo_ecmwf_ens_coarse.nc" &&
+                                             rr_meta.ecmwf_ens_members == 24 &&
+                                             rr_meta.ecmwf_ens_stride == 10 &&
+                                             !rr_legs[0].rapid_refresh && rr_legs[1].rapid_refresh && rr_legs[2].rapid_refresh &&
+                                             !sc_std.is_rapid_refresh && std::abs(sc_std.lh_iau_dth_scale - 1.0) < 1e-12 &&
+                                             std::abs(sc_std.mrms_interm_weight - 0.55) < 1e-12 &&
+                                             sc_rr.is_rapid_refresh && std::abs(sc_rr.lh_iau_dth_scale - 0.5) < 1e-12 &&
+                                             std::abs(sc_rr.fgat_b_var_scale - std::sqrt(0.5)) < 1e-12 &&
+                                             std::abs(sc_rr.mrms_interm_weight - 0.40) < 1e-12 &&
+                                             parsed_v1 && v1_legs.size() == 1u &&
+                                             !v1_legs[0].rapid_refresh &&
+                                             v1_meta.ecmwf_ens_path == "/alt/ens.nc");
+                        check(ok_19b,
+                              "(19B): 30-min rapid_refresh & ecmwf_ens_nc/ecmwf_ens_path manifest parsing and scaling");
+                    }
+
+                    // ------------------------------------------------------------------
+                    // Test 19C: CloudDA-Before-Pass2 Ordering & Nocturnal CaLDAS Consistency
+                    // ------------------------------------------------------------------
+                    {
+                        echo::GridConfig kcfg;
+                        kcfg.nx = 8; kcfg.ny = 8; kcfg.nz = 16; kcfg.n_ens = 1; kcfg.ng = 1;
+                        kcfg.dx = 4000.0; kcfg.dy = 4000.0; kcfg.z_top = 8000.0;
+                        echo::Grid kgrid(kcfg);
+                        echo::ReferenceState kref(kgrid);
+                        kref.init_constant_N(kgrid, 290.0, 0.01);
+                        echo::State kstate(kcfg);
+                        kstate.sfc.init_defaults(285.0f, 285.0f);
+
+                        // Seed a spurious low-level cloud layer (qc > 0) + ventilated nocturnal winds (u10=6 m/s, swd=0)
+                        auto h_klm  = Kokkos::create_mirror_view(kstate.sfc.land_mask);
+                        auto h_ku10 = Kokkos::create_mirror_view(kstate.sfc.u10m);
+                        auto h_ksw  = Kokkos::create_mirror_view(kstate.sfc.sw_down);
+                        auto h_kt2  = Kokkos::create_mirror_view(kstate.sfc.t2m);
+                        auto h_kq2  = Kokkos::create_mirror_view(kstate.sfc.q2m);
+                        auto h_kqc  = Kokkos::create_mirror_view(kstate.qc);
+                        Kokkos::deep_copy(h_klm, echo::Real(1.0));
+                        Kokkos::deep_copy(h_ku10, echo::Real(6.0));
+                        Kokkos::deep_copy(h_ksw, echo::Real(0.0));
+                        Kokkos::deep_copy(h_kt2, echo::Real(285.0));
+                        Kokkos::deep_copy(h_kq2, echo::Real(0.008));
+                        Kokkos::deep_copy(h_kqc, echo::StorageReal(0.0f));
+                        for (int j = 0; j < kcfg.ny_tot(); ++j)
+                            for (int i = 0; i < kcfg.nx_tot(); ++i)
+                                h_kqc(0, 2, j, i) = echo::StorageReal(0.0008f);
+                        Kokkos::deep_copy(kstate.sfc.land_mask, h_klm);
+                        Kokkos::deep_copy(kstate.sfc.u10m, h_ku10);
+                        Kokkos::deep_copy(kstate.sfc.sw_down, h_ksw);
+                        Kokkos::deep_copy(kstate.sfc.t2m, h_kt2);
+                        Kokkos::deep_copy(kstate.sfc.q2m, h_kq2);
+                        Kokkos::deep_copy(kstate.qc, h_kqc);
+
+                        // Observations: clear-sky ClrSky obs + warmer/drier nocturnal screen obs (dT2 > 0, dQ2 < 0)
+                        std::vector<echo::da::Observation> kobs;
+                        echo::da::Observation o_clr{};
+                        o_clr.x_m = static_cast<echo::Real>(4.5 * kcfg.dx);
+                        o_clr.y_m = static_cast<echo::Real>(4.5 * kcfg.dy);
+                        o_clr.z_m = 0.0f;
+                        o_clr.type = static_cast<int>(echo::da::ObsType::ClrSky);
+                        o_clr.value = 1.0f;
+                        o_clr.error_std = 1.0f;
+                        o_clr.land_mask = 1.0f;
+                        kobs.push_back(o_clr);
+
+                        echo::da::Observation o_t2 = o_clr;
+                        o_t2.type = static_cast<int>(echo::da::ObsType::T2m);
+                        o_t2.value = 288.0f; // +3.0 K
+                        o_t2.error_std = 0.8f;
+                        kobs.push_back(o_t2);
+
+                        echo::da::Observation o_q2 = o_clr;
+                        o_q2.type = static_cast<int>(echo::da::ObsType::Q2m);
+                        o_q2.value = 0.0055f; // -2.5 g/kg (anti-correlated Bowen sign!)
+                        o_q2.error_std = 0.0005f;
+                        kobs.push_back(o_q2);
+
+                        echo::io::MultiscaleCascadeConfig mcfg{};
+                        echo::io::Balanced3DVarConfig base{};
+                        base.enable_amv_meso_qc = false;
+                        // 1. Pass 1
+                        auto p1_cfg = echo::io::make_pass1_cascade_config(base, mcfg);
+                        auto p1_obs = echo::io::prepare_pass1_variance_split_obs(kgrid, kref, kstate, kobs, base, mcfg, false);
+                        echo::io::apply_balanced_3dvar_deterministic(kgrid, kref, p1_obs, kstate, nullptr, p1_cfg);
+                        // 2. CloudDA BEFORE Pass 2: clears spurious cloud
+                        echo::View2D<float> empty_ir;
+                        echo::View2D<uint8_t> empty_echo;
+                        auto cld_st = echo::io::apply_hrrr_cloud_analysis(kgrid, kref, kstate, empty_ir, empty_echo, kobs);
+                        auto h_kqc_post = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, kstate.qc);
+                        const float qc_after_cld = static_cast<float>(h_kqc_post(0, 2, kcfg.ng + 4, kcfg.ng + 4));
+                        // 3. Pass 2 on cleared cloud state -> final T2m/Q2m self-consistent with analyzed cloud!
+                        auto p2_cfg = echo::io::make_pass2_cascade_config(base, mcfg);
+                        auto p2_obs = echo::io::filter_pass2_mesoscale_obs(kgrid, kobs, mcfg);
+                        const int n_p2_k = echo::io::apply_balanced_3dvar_deterministic(kgrid, kref, p2_obs, kstate, nullptr, p2_cfg);
+                        // 4. Single CaLDAS nocturnal check on total (T2m - 285, Q2m - 0.008)
+                        echo::View3D<echo::Real> d_t2("t19c.dt2", 1, kcfg.ny, kcfg.nx);
+                        echo::View3D<echo::Real> d_q2("t19c.dq2", 1, kcfg.ny, kcfg.nx);
+                        auto h_dt2 = Kokkos::create_mirror_view(d_t2);
+                        auto h_dq2 = Kokkos::create_mirror_view(d_q2);
+                        auto h_t2f = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, kstate.sfc.t2m);
+                        auto h_q2f = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, kstate.sfc.q2m);
+                        for (int j = 0; j < kcfg.ny; ++j) {
+                            for (int i = 0; i < kcfg.nx; ++i) {
+                                h_dt2(0, j, i) = h_t2f(0, kcfg.ng + j, kcfg.ng + i) - echo::Real(285.0);
+                                h_dq2(0, j, i) = h_q2f(0, kcfg.ng + j, kcfg.ng + i) - echo::Real(0.008);
+                            }
+                        }
+                        Kokkos::deep_copy(d_t2, h_dt2);
+                        Kokkos::deep_copy(d_q2, h_dq2);
+                        echo::View3D<echo::Real> p1h_zero;
+                        auto cst = echo::io::apply_caldas_soil_moisture_feedback(
+                            kgrid, kref, d_t2, d_q2, kstate, p1h_zero, echo::Real(0.10), echo::Real(0.36), -1, -1.0);
+
+                        const double t2_fin = static_cast<double>(h_t2f(0, kcfg.ng + 4, kcfg.ng + 4));
+                        const double q2_fin = static_cast<double>(h_q2f(0, kcfg.ng + 4, kcfg.ng + 4));
+                        const bool ok_19c = (cld_st.n_metar_cleared_cols > 0 && qc_after_cld < 1.0e-5f &&
+                                             n_p2_k == 2 && t2_fin > 286.5 && q2_fin < 0.0068 &&
+                                             cst.n_noct_soil_cols > 0);
+                        check(ok_19c,
+                              "(19C): CloudDA-before-Pass2 clears spurious cloud prior to Pass 2 & nocturnal CaLDAS updates q_soil");
+                    }
                 }
             }
         }

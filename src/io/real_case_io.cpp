@@ -5124,20 +5124,24 @@ struct VarPhys {
 };
 
 struct VarAux {
-    int nz = 0, ny = 0, nx = 0, ng = 0;
+    int nz = 0, nz_full = 0, ny = 0, nx = 0, ng = 0;
     int ny_s = 0, nx_s = 0, stride_syn = 1;
     int n_passes = 2;
+    bool pass2_meso_mode = false;
+    bool enable_stability_lz = false;
     double dx = 2000.0, dy = 2000.0, dx_s = 2000.0, dy_s = 2000.0;
     double beta_syn_x = 0.0, beta_syn_y = 0.0, beta_sfc_x = 0.0, beta_sfc_y = 0.0;
     double lz2_d = 0.0, lz2_wind_d = 0.0;
     double scale_ps = 1.0, scale_f3[4] = {1.0, 1.0, 1.0, 1.0}, scale_sfc[4] = {1.0, 1.0, 1.0, 1.0};
 
-    View3D<double> a_th, a_qv, h_hyd, c_geo; // (nz, ny_s, nx_s)
-    View3D<double> rho_dz;                   // (nz, ny_s, nx_s) exact rho_bar * dz_s for H_IPW / H_IPW^T
+    View3D<double> a_th, a_qv, h_hyd, c_geo; // (nz, ny_s, nx_s); c_geo skipped in pass2_meso_mode
+    View3D<double> rho_dz;                   // (nz, ny_s, nx_s) exact rho_bar * dz_s for H_IPW / H_IPW^T (skipped in pass2_meso_mode)
     View3D<double> w_m0;                     // (nz, ny_s, nx_s) normalized Helmholtz Mode-0 weight (rho_bar*thv_bar^2*dz_s)/sum
     View1D<double> qv_z_scale;               // (nz) Clausius-Clapeyron qsat(z)/qsat(0) moisture error profile
     View1D<double> norm_syn_z;               // (nz) P2-DA1: exact per-level 1/sqrt(diag(L_z)_k) for th/qv
     View1D<double> norm_syn_z_wind;          // (nz) P2-DA1: exact per-level 1/sqrt(diag(L_z)_k) for u/v
+    View3D<float>  wz_3d;                    // (nz-1, ny_s, nx_s) optional stability-aware vertical conductances (FP32)
+    View3D<float>  norm_z_3d;                // (nz, ny_s, nx_s) optional exact per-node stability-aware diag norm (FP32)
     View1D<int>    is_near_sfc_k;            // (nz) 1 for near-surface levels (z_agl <= 1000 m), 0 aloft
     // W5.4 + v5.3.6: Read-only 2D terrain- & coastline-aware Thomas factors + per-cell 1D marginal norms
     View2D<double> cx_syn, cy_syn;                 // Aloft terrain-damped edge conductances
@@ -5307,28 +5311,66 @@ void compute_q2m_prior_scale_gpu(const Grid& grid, const ReferenceState& ref, co
         });
 }
 
+inline int resolve_syn_stride(const Grid& grid, const Balanced3DVarConfig& cfg) {
+    const int ny = grid.cfg.ny, nx = grid.cfg.nx;
+    int stride = (cfg.syn_stride_override > 0)
+                     ? cfg.syn_stride_override
+                     : ((static_cast<int64_t>(ny) * static_cast<int64_t>(nx) > 1000000LL) ? 4 : 1);
+    if (cfg.syn_stride_override > 0 && (ny < 2 * stride || nx < 2 * stride)) {
+        stride = 1;
+    }
+#if defined(KOKKOS_ENABLE_CUDA)
+    if (cfg.pass2_meso_mode && stride == 2 &&
+        static_cast<int64_t>(ny) * static_cast<int64_t>(nx) > 1000000LL) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            constexpr size_t kMinFreeBytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+            if (free_b < kMinFreeBytes) {
+                stride = 3;
+            }
+        }
+    }
+#endif
+    return std::max(1, stride);
+}
+
+inline int resolve_nz_active(const Grid& grid, const Balanced3DVarConfig& cfg) {
+    const int nz_full = grid.cfg.nz;
+    if (cfg.nz_active <= 0 || cfg.nz_active >= nz_full) return nz_full;
+    return std::max(1, std::min(nz_full, cfg.nz_active));
+}
+
 void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& state,
                    const Balanced3DVarConfig& cfg, VarAux& aux,
                    const View2D<double>* precomputed_q2m_scale = nullptr) {
-    const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
+    const int nz_full = grid.cfg.nz;
+    const int nz = resolve_nz_active(grid, cfg);
+    const int ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
     const int ne = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
-    const int stride = (static_cast<int64_t>(ny) * static_cast<int64_t>(nx) > 1000000LL) ? 4 : 1;
+    const int stride = resolve_syn_stride(grid, cfg);
     const int ny_s = (ny + stride - 1) / stride;
     const int nx_s = (nx + stride - 1) / stride;
 
-    aux.nz = nz; aux.ny = ny; aux.nx = nx; aux.ng = ng;
+    aux.nz = nz; aux.nz_full = nz_full; aux.ny = ny; aux.nx = nx; aux.ng = ng;
     aux.ny_s = ny_s; aux.nx_s = nx_s; aux.stride_syn = stride;
     aux.n_passes = 2;
+    aux.pass2_meso_mode = cfg.pass2_meso_mode;
+    aux.enable_stability_lz = cfg.enable_stability_lz;
     aux.dx = grid.cfg.dx; aux.dy = grid.cfg.dy;
     aux.dx_s = (nx * grid.cfg.dx) / static_cast<double>(nx_s);
     aux.dy_s = (ny * grid.cfg.dy) / static_cast<double>(ny_s);
 
-    aux.a_th   = View3D<double>("var3d.a_th", nz, ny_s, nx_s);
-    aux.a_qv   = View3D<double>("var3d.a_qv", nz, ny_s, nx_s);
-    aux.h_hyd  = View3D<double>("var3d.h_hyd", nz, ny_s, nx_s);
-    aux.c_geo  = View3D<double>("var3d.c_geo", nz, ny_s, nx_s);
-    aux.rho_dz = View3D<double>("var3d.rho_dz", nz, ny_s, nx_s);
-    aux.w_m0   = View3D<double>("var3d.w_m0", nz, ny_s, nx_s);
+    aux.a_th  = View3D<double>("var3d.a_th", nz, ny_s, nx_s);
+    aux.a_qv  = View3D<double>("var3d.a_qv", nz, ny_s, nx_s);
+    aux.h_hyd = View3D<double>("var3d.h_hyd", nz, ny_s, nx_s);
+    if (!cfg.pass2_meso_mode) {
+        aux.c_geo  = View3D<double>("var3d.c_geo", nz, ny_s, nx_s);
+        aux.rho_dz = View3D<double>("var3d.rho_dz", nz, ny_s, nx_s);
+    } else {
+        aux.c_geo  = View3D<double>{};
+        aux.rho_dz = View3D<double>{};
+    }
+    aux.w_m0  = View3D<double>("var3d.w_m0", nz, ny_s, nx_s);
     aux.qv_z_scale = View1D<double>("var3d.qv_z_scale", nz);
     {
         auto h_qz  = Kokkos::create_mirror_view(aux.qv_z_scale);
@@ -5444,21 +5486,23 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
         Kokkos::deep_copy(aux.norm_syn_z_wind, h_nz_w);
     }
 
-    aux.scale_ps     = cfg.bg_sigma_ps_pi;
-    aux.scale_f3[0]  = cfg.bg_sigma_theta_k;
-    aux.scale_f3[1]  = cfg.bg_sigma_qv;
-    aux.scale_f3[2]  = cfg.bg_sigma_uv_unb;
-    aux.scale_f3[3]  = cfg.bg_sigma_uv_unb;
-    aux.scale_sfc[0] = cfg.bg_sigma_t2m_k;
-    aux.scale_sfc[1] = cfg.bg_sigma_q2m;
-    aux.scale_sfc[2] = cfg.bg_sigma_uv10;
-    aux.scale_sfc[3] = cfg.bg_sigma_uv10;
+    const double sc_3d  = std::sqrt(std::max(0.0, cfg.cascade_3d_var_frac));
+    const double sc_sfc = std::sqrt(std::max(0.0, cfg.cascade_sfc_var_frac));
+    aux.scale_ps     = cfg.pass2_meso_mode ? 0.0 : cfg.bg_sigma_ps_pi;
+    aux.scale_f3[0]  = cfg.bg_sigma_theta_k * sc_3d;
+    aux.scale_f3[1]  = cfg.bg_sigma_qv * sc_3d;
+    aux.scale_f3[2]  = cfg.bg_sigma_uv_unb * sc_3d;
+    aux.scale_f3[3]  = cfg.bg_sigma_uv_unb * sc_3d;
+    aux.scale_sfc[0] = cfg.bg_sigma_t2m_k * sc_sfc;
+    aux.scale_sfc[1] = cfg.bg_sigma_q2m * sc_sfc;
+    aux.scale_sfc[2] = cfg.bg_sigma_uv10 * sc_sfc;
+    aux.scale_sfc[3] = cfg.bg_sigma_uv10 * sc_sfc;
 
     const double inv_ne = 1.0 / static_cast<double>(ne);
     const double rv_m1  = double(phys::rv_rd_m1);
     const double g_cp   = double(phys::g) / double(phys::cp);
     const double cp_d   = double(phys::cp);
-    const double geo_w  = cfg.geo_balance_w;
+    const double geo_w  = cfg.pass2_meso_mode ? 0.0 : cfg.geo_balance_w;
     const double f_min  = std::max(1.0e-6, cfg.f_min_s);
     const double z_top_m = std::max(1000.0, grid.cfg.z_top);
     const double z_geo_lo = 0.55 * z_top_m;
@@ -5472,6 +5516,8 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
     auto thp = state.theta_p; auto qv = state.qv;
     auto a_th = aux.a_th; auto a_qv = aux.a_qv; auto h_hyd = aux.h_hyd; auto c_geo = aux.c_geo;
     auto rho_dz = aux.rho_dz; auto w_m0 = aux.w_m0;
+    const bool fill_c_geo = (c_geo.size() > 0);
+    const bool fill_rho_dz = (rho_dz.size() > 0);
     const double gamma_rd = double(phys::gamma) * double(phys::Rd);
 
     Kokkos::parallel_for(
@@ -5506,23 +5552,23 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
                 a_th(k, js, is) = a_th_k;
                 a_qv(k, js, is) = rv_m1 * th_b;
                 const double rdz = static_cast<double>(rhobar(k, gj, gi)) * static_cast<double>(dz_s(k, gj, gi));
-                rho_dz(k, js, is) = rdz;
+                if (fill_rho_dz) rho_dz(k, js, is) = rdz;
                 const double pib_k = Kokkos::max(0.05, static_cast<double>(pibar(k, gj, gi)));
                 const double cs2_k = Kokkos::max(1.0e4, gamma_rd * thvb * pib_k);
                 const double wm_k  = Kokkos::max(0.0, rdz * thvb * thvb / cs2_k);
                 w_m0(k, js, is) = wm_k;
                 w_m0_sum += wm_k;
-                const double z_agl = Kokkos::max(0.0, static_cast<double>(z_s(k, gj, gi)) - z0_w);
-                const double tau_pbl = Kokkos::min(1.0, z_agl / 1000.0);
-                // Smoothly taper geostrophic balance in the upper stratosphere / sponge (z > 0.55*z_top)
-                // so large stratospheric theta_bar (~850 K) never amplifies barotropic dpi into model-top jets.
-                double tau_top = 1.0;
-                if (z_agl > z_geo_lo) {
-                    const double ft = Kokkos::min(1.0, (z_agl - z_geo_lo) / Kokkos::max(1.0, z_geo_hi - z_geo_lo));
-                    const double ct = Kokkos::cos(0.5 * 3.14159265358979323846 * ft);
-                    tau_top = ct * ct;
+                if (fill_c_geo) {
+                    const double z_agl = Kokkos::max(0.0, static_cast<double>(z_s(k, gj, gi)) - z0_w);
+                    const double tau_pbl = Kokkos::min(1.0, z_agl / 1000.0);
+                    double tau_top = 1.0;
+                    if (z_agl > z_geo_lo) {
+                        const double ft = Kokkos::min(1.0, (z_agl - z_geo_lo) / Kokkos::max(1.0, z_geo_hi - z_geo_lo));
+                        const double ct = Kokkos::cos(0.5 * 3.14159265358979323846 * ft);
+                        tau_top = ct * ct;
+                    }
+                    c_geo(k, js, is) = geo_w * tau_lat * tau_slope * tau_pbl * tau_top * (cp_d * thvb / f_eff) * m_val;
                 }
-                c_geo(k, js, is) = geo_w * tau_lat * tau_slope * tau_pbl * tau_top * (cp_d * thvb / f_eff) * m_val;
                 if (k == 0) {
                     h_hyd(0, js, is) = 0.0;
                 } else {
@@ -5538,6 +5584,129 @@ void build_var_aux(const Grid& grid, const ReferenceState& ref, const State& sta
                 w_m0(k, js, is) = valid_wm0 ? (w_m0(k, js, is) * inv_wm0) : inv_wm0;
             }
         });
+
+    // Optional column-specific self-adjoint stability-aware vertical localization L_z(PBLH, Ri_b)
+    // Stores compact FP32 edge conductances wz_3d(nz-1, ny_s, nx_s) & exact per-node diagonal
+    // normalization norm_z_3d(nz, ny_s, nx_s) so <B^{1/2} x, y> == <x, B^{1/2 T} y> to < 1e-14.
+    if (cfg.enable_stability_lz && nz > 1) {
+        aux.wz_3d     = View3D<float>("var3d.wz_3d", nz - 1, ny_s, nx_s);
+        aux.norm_z_3d = View3D<float>("var3d.norm_z_3d", nz, ny_s, nx_s);
+        auto wz3   = aux.wz_3d;
+        auto nz3   = aux.norm_z_3d;
+        auto u_v   = state.u;
+        auto v_v   = state.v;
+        auto pblh  = state.sfc.pblh;
+        const bool has_pblh = (pblh.size() > 0 &&
+                               pblh.extent_int(0) >= ne &&
+                               pblh.extent_int(1) >= ny + 2 * ng &&
+                               pblh.extent_int(2) >= nx + 2 * ng);
+        const double g_acc = double(phys::g);
+        const int np_z = aux.n_passes;
+
+        Kokkos::parallel_for(
+            "var3d.build_stab_lz_edges", make_policy_2d(ny_s, nx_s),
+            KOKKOS_LAMBDA(int js, int is) {
+                const int gj = ng + syn_to_fine_idx(js, ny, ny_s);
+                const int gi = ng + syn_to_fine_idx(is, nx, nx_s);
+                const double z0_w = static_cast<double>(z_w(0, gj, gi));
+                double pblh_sum = 0.0;
+                if (has_pblh) {
+                    for (int e = 0; e < ne; ++e) pblh_sum += static_cast<double>(pblh(e, gj, gi));
+                }
+                const double pblh_raw = has_pblh ? (pblh_sum * inv_ne) : 500.0;
+                const double pblh_col = Kokkos::isfinite(pblh_raw)
+                                            ? Kokkos::max(100.0, Kokkos::min(2500.0, pblh_raw))
+                                            : 500.0;
+
+                double thv_prev = 280.0, u_prev = 0.0, v_prev = 0.0;
+                for (int k = 0; k < nz; ++k) {
+                    double thp_m = 0.0, qv_m = 0.0, u_m = 0.0, v_m = 0.0;
+                    for (int e = 0; e < ne; ++e) {
+                        thp_m += static_cast<double>(thp(e, k, gj, gi));
+                        qv_m  += Kokkos::max(0.0, static_cast<double>(qv(e, k, gj, gi)));
+                        u_m   += 0.5 * static_cast<double>(u_v(e, k, gj, gi) + u_v(e, k, gj, gi + 1));
+                        v_m   += 0.5 * static_cast<double>(v_v(e, k, gj, gi) + v_v(e, k, gj + 1, gi));
+                    }
+                    const double th_k = Kokkos::max(150.0, static_cast<double>(thbar(k, gj, gi)) + thp_m * inv_ne);
+                    const double thv_k = Kokkos::max(150.0, th_k * (1.0 + rv_m1 * (qv_m * inv_ne)));
+                    const double u_k = u_m * inv_ne;
+                    const double v_k = v_m * inv_ne;
+                    if (k > 0) {
+                        const double zk0 = static_cast<double>(z_s(k - 1, gj, gi));
+                        const double zk1 = static_cast<double>(z_s(k, gj, gi));
+                        const double dz_k = Kokkos::max(10.0, Kokkos::abs(zk1 - zk0));
+                        const double z_mid = Kokkos::max(0.0, 0.5 * (zk0 + zk1) - z0_w);
+                        const double thv_mid = Kokkos::max(150.0, 0.5 * (thv_prev + thv_k));
+                        const double dthv = thv_k - thv_prev;
+                        const double du = u_k - u_prev;
+                        const double dv = v_k - v_prev;
+                        const double ri_b = (g_acc / thv_mid) * (dthv * dz_k) / (du * du + dv * dv + 1.0);
+                        const double dthv_dz = dthv / dz_k;
+
+                        double lz_k = 600.0;
+                        if (z_mid <= pblh_col) {
+                            if (ri_b <= 0.05) {
+                                lz_k = Kokkos::max(250.0, Kokkos::min(900.0, 0.45 * pblh_col));
+                            } else {
+                                const double ri_c = Kokkos::max(0.0, Kokkos::min(2.5, ri_b));
+                                lz_k = Kokkos::max(120.0, 600.0 / (1.0 + 4.0 * ri_c));
+                            }
+                        }
+                        double w_edge = (lz_k * lz_k) / (denom_p * dz_k * dz_k);
+                        if (Kokkos::abs(z_mid - pblh_col) < 150.0 || (dthv_dz > 0.008 && ri_b > 0.25)) {
+                            const double ri_pos = Kokkos::max(0.0, ri_b);
+                            const double r_rat  = ri_pos / 0.5;
+                            w_edge *= Kokkos::max(0.02, Kokkos::exp(-(r_rat * r_rat)));
+                        }
+                        wz3(k - 1, js, is) = static_cast<float>(w_edge);
+                    }
+                    thv_prev = thv_k;
+                    u_prev   = u_k;
+                    v_prev   = v_k;
+                }
+            });
+
+        if (nz <= MAX_NZ_VAR) {
+            Kokkos::parallel_for(
+                "var3d.build_stab_lz_norm", make_policy_2d(ny_s, nx_s),
+                KOKKOS_LAMBDA(int js, int is) {
+                    double cp_z[MAX_NZ_VAR];
+                    double id_z[MAX_NZ_VAR];
+                    double vec[MAX_NZ_VAR];
+                    const double w0 = static_cast<double>(wz3(0, js, is));
+                    id_z[0] = 1.0 / (1.0 + w0);
+                    cp_z[0] = -w0 * id_z[0];
+                    for (int k = 1; k < nz; ++k) {
+                        const double wl = static_cast<double>(wz3(k - 1, js, is));
+                        const double wr = (k < nz - 1) ? static_cast<double>(wz3(k, js, is)) : 0.0;
+                        id_z[k] = 1.0 / (1.0 + wl + wr + wl * cp_z[k - 1]);
+                        cp_z[k] = -wr * id_z[k];
+                    }
+                    for (int k0 = 0; k0 < nz; ++k0) {
+                        for (int k = 0; k < nz; ++k) vec[k] = 0.0;
+                        vec[k0] = 1.0;
+                        for (int p = 0; p < np_z; ++p) {
+                            vec[0] *= id_z[0];
+                            for (int k = 1; k < nz; ++k) {
+                                const double wl = static_cast<double>(wz3(k - 1, js, is));
+                                vec[k] = (vec[k] + wl * vec[k - 1]) * id_z[k];
+                            }
+                            for (int k = nz - 2; k >= 0; --k) {
+                                vec[k] -= cp_z[k] * vec[k + 1];
+                            }
+                        }
+                        double s2 = 0.0;
+                        for (int k = 0; k < nz; ++k) s2 += vec[k] * vec[k];
+                        nz3(k0, js, is) = static_cast<float>((s2 > 1.0e-30) ? (1.0 / Kokkos::sqrt(s2)) : 1.0);
+                    }
+                });
+        } else {
+            Kokkos::deep_copy(aux.norm_z_3d, 1.0f);
+        }
+    } else {
+        aux.wz_3d     = View3D<float>{};
+        aux.norm_z_3d = View3D<float>{};
+    }
 
     // W5.4 + v5.3.3 P1-2: Terrain-damped & coastline-blocked symmetric edge conductances.
     // Restrict var_topo_scale damping strictly to near-surface (<= 1 km AGL: cx_syn_sfc + cx_sfc)
@@ -5794,7 +5963,74 @@ void smooth_f3_axis_inplace(const View4D<double>& f3, const VarAux& aux, const G
                 }
             });
     } else {
-        if (nz <= 1 || (aux.lz2_d <= 0.0 && aux.lz2_wind_d <= 0.0)) return;
+        if (nz <= 1) return;
+        if (aux.enable_stability_lz && aux.wz_3d.size() > 0 && aux.norm_z_3d.size() > 0) {
+            auto wz3 = aux.wz_3d;
+            auto nz3 = aux.norm_z_3d;
+            if (adj) {
+                Kokkos::parallel_for(
+                    "var3d.sm3_z_stab_dadj", make_policy_4d({0, 0, 0, 0}, {4, nz, ny_s, nx_s}),
+                    KOKKOS_LAMBDA(int c, int k, int js, int is) {
+                        f3(c, k, js, is) *= static_cast<double>(nz3(k, js, is));
+                    });
+            }
+            if (nz <= MAX_NZ_VAR) {
+                for (int p = 0; p < np; ++p) {
+                    Kokkos::parallel_for(
+                        "var3d.sm3_z_stab", make_policy_3d({0, 0, 0}, {4, ny_s, nx_s}),
+                        KOKKOS_LAMBDA(int c, int js, int is) {
+                            double cp_z[MAX_NZ_VAR];
+                            double wr_prev = static_cast<double>(wz3(0, js, is));
+                            const double a0 = 1.0 + wr_prev;
+                            cp_z[0] = -wr_prev / a0;
+                            f3(c, 0, js, is) /= a0;
+                            for (int k = 1; k < nz; ++k) {
+                                const double wl = wr_prev;
+                                const double wr = (k < nz - 1) ? static_cast<double>(wz3(k, js, is)) : 0.0;
+                                const double inv_d = 1.0 / (1.0 + wl + wr + wl * cp_z[k - 1]);
+                                cp_z[k] = -wr * inv_d;
+                                f3(c, k, js, is) = (f3(c, k, js, is) + wl * f3(c, k - 1, js, is)) * inv_d;
+                                wr_prev = wr;
+                            }
+                            for (int k = nz - 2; k >= 0; --k)
+                                f3(c, k, js, is) -= cp_z[k] * f3(c, k + 1, js, is);
+                        });
+                }
+            } else {
+                View3D<double> cp_z_fb("var3d.cpz_stab_fb", nz, ny_s, nx_s);
+                for (int c = 0; c < 4; ++c) {
+                    for (int p = 0; p < np; ++p) {
+                        Kokkos::parallel_for(
+                            "var3d.sm3_z_stab_fb", make_policy_2d(ny_s, nx_s),
+                            KOKKOS_LAMBDA(int js, int is) {
+                                double wr_prev = static_cast<double>(wz3(0, js, is));
+                                const double a0 = 1.0 + wr_prev;
+                                cp_z_fb(0, js, is) = -wr_prev / a0;
+                                f3(c, 0, js, is) /= a0;
+                                for (int k = 1; k < nz; ++k) {
+                                    const double wl = wr_prev;
+                                    const double wr = (k < nz - 1) ? static_cast<double>(wz3(k, js, is)) : 0.0;
+                                    const double inv_d = 1.0 / (1.0 + wl + wr + wl * cp_z_fb(k - 1, js, is));
+                                    cp_z_fb(k, js, is) = -wr * inv_d;
+                                    f3(c, k, js, is) = (f3(c, k, js, is) + wl * f3(c, k - 1, js, is)) * inv_d;
+                                    wr_prev = wr;
+                                }
+                                for (int k = nz - 2; k >= 0; --k)
+                                    f3(c, k, js, is) -= cp_z_fb(k, js, is) * f3(c, k + 1, js, is);
+                            });
+                    }
+                }
+            }
+            if (!adj) {
+                Kokkos::parallel_for(
+                    "var3d.sm3_z_stab_dfwd", make_policy_4d({0, 0, 0, 0}, {4, nz, ny_s, nx_s}),
+                    KOKKOS_LAMBDA(int c, int k, int js, int is) {
+                        f3(c, k, js, is) *= static_cast<double>(nz3(k, js, is));
+                    });
+            }
+            return;
+        }
+        if (aux.lz2_d <= 0.0 && aux.lz2_wind_d <= 0.0) return;
         const double lz2_th = aux.lz2_d;
         const double lz2_w  = aux.lz2_wind_d;
         auto z_s   = grid.z_s;
@@ -6157,10 +6393,16 @@ void apply_K_bal(const VarAux& aux, const VarCtrl& w, VarPhys& dx) {
             }
         });
 
-    // 2. Damped geostrophic / thermal-wind balanced horizontal winds
+    // 2. Damped geostrophic / thermal-wind balanced horizontal winds (skipped when c_geo absent in pass2_meso_mode)
+    const bool has_c_geo = (c_geo.size() > 0 && c_geo.extent_int(0) >= nz);
     Kokkos::parallel_for(
         "var3d.kbal_geo", make_policy_3d({0, 0, 0}, {nz, ny_s, nx_s}),
         KOKKOS_LAMBDA(int k, int j, int i) {
+            if (!has_c_geo) {
+                d_f3(3, k, j, i) = w_f3(2, k, j, i);
+                d_f3(4, k, j, i) = w_f3(3, k, j, i);
+                return;
+            }
             double dpi_dx = 0.0, dpi_dy = 0.0;
             if (nx_s >= 2) {
                 dpi_dx = (i == 0) ? ((d_f3(0, k, j, 1) - d_f3(0, k, j, 0)) * inv_dx)
@@ -6192,15 +6434,18 @@ void apply_K_bal_adj(const VarAux& aux, VarPhys& g, VarCtrl& w_adj) {
 
     // 1. Copy unbalanced wind adjoints into w_adj.f3(2..3) & alias px, py in-place in g_f3(3..4) (0 B extra VRAM!)
     auto c_geo = aux.c_geo; auto o_f3 = w_adj.f3;
+    const bool has_c_geo = (c_geo.size() > 0 && c_geo.extent_int(0) >= nz);
     Kokkos::parallel_for(
         "var3d.kbal_adj_geo", make_policy_3d({0, 0, 0}, {nz, ny_s, nx_s}),
         KOKKOS_LAMBDA(int k, int j, int i) {
             const double gu = g_f3(3, k, j, i), gv = g_f3(4, k, j, i);
             o_f3(2, k, j, i) = gu;
             o_f3(3, k, j, i) = gv;
-            const double cg = c_geo(k, j, i);
-            g_f3(3, k, j, i) = +cg * gv; // px in-place
-            g_f3(4, k, j, i) = -cg * gu; // py in-place
+            if (has_c_geo) {
+                const double cg = c_geo(k, j, i);
+                g_f3(3, k, j, i) = +cg * gv; // px in-place
+                g_f3(4, k, j, i) = -cg * gu; // py in-place
+            }
         });
 
     // 3. Exact D_x^T(px) + D_y^T(py) + Mode-0-orthogonal top-down hydrostatic adjoint
@@ -6212,14 +6457,14 @@ void apply_K_bal_adj(const VarAux& aux, VarPhys& g, VarCtrl& w_adj) {
             double s_tot = 0.0;
             for (int k = 0; k < nz; ++k) {
                 double dx_t = 0.0, dy_t = 0.0;
-                if (nx_s >= 2) {
+                if (has_c_geo && nx_s >= 2) {
                     if (i >= 1) dx_t += ((i - 1 == 0) ? 1.0 : 0.5) * g_f3(3, k, j, i - 1);
                     if (i == 0) dx_t -= g_f3(3, k, j, 0);
                     else if (i == nx_s - 1) dx_t += g_f3(3, k, j, nx_s - 1);
                     if (i + 1 < nx_s) dx_t += ((i + 1 == nx_s - 1) ? -1.0 : -0.5) * g_f3(3, k, j, i + 1);
                     dx_t *= inv_dx;
                 }
-                if (ny_s >= 2) {
+                if (has_c_geo && ny_s >= 2) {
                     if (j >= 1) dy_t += ((j - 1 == 0) ? 1.0 : 0.5) * g_f3(4, k, j - 1, i);
                     if (j == 0) dy_t -= g_f3(4, k, 0, i);
                     else if (j == ny_s - 1) dy_t += g_f3(4, k, ny_s - 1, i);
@@ -7008,10 +7253,12 @@ double dot_phys(const VarPhys& a, const VarPhys& b) {
 
 // QC-filter observations & compute background H(x_b) + tangent linear coefficients (with explicit bounds check & bilinear z_s)
 void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& state,
-                        const Balanced3DVarConfig& cfg, int ny_s, int nx_s, double dx_s, double dy_s,
+                        const Balanced3DVarConfig& cfg, int nz_act, int ny_s, int nx_s, double dx_s, double dy_s,
                         const View1D<da::Observation>& d_in, int n_in,
                         const View1D<VarObsItem>& d_out, const View1D<int>& d_status) {
-    const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
+    const int nz_full = grid.cfg.nz;
+    const int nz = (nz_act > 0 && nz_act < nz_full) ? nz_act : nz_full;
+    const int ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
     const int ne = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
     const double inv_ne = 1.0 / static_cast<double>(ne);
     const double dx = grid.cfg.dx, dy = grid.cfg.dy;
@@ -7022,6 +7269,7 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
     const double psfc_max_dz = cfg.psfc_max_dz_m;
     const bool coast_block = cfg.var_coast_block;
     const bool enable_mw_tb = cfg.enable_mw_tb;
+    const bool pass2_meso = cfg.pass2_meso_mode;
     const double z_sponge_cap = grid.cfg.z_top - std::max(3000.0, 0.25 * grid.cfg.z_top);
     const double z_ro_max     = z_sponge_cap;
 
@@ -7131,6 +7379,7 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
         const double whf[4] = {(1.0 - wyf) * (1.0 - wxf), (1.0 - wyf) * wxf, wyf * (1.0 - wxf), wyf * wxf};
 
         if (tp == da::ObsType::Psfc) {
+            if (pass2_meso) return;
             const double z_stn = static_cast<double>(o.z_m);
             if (!Kokkos::isfinite(z_stn) || z_stn < -500.0 ||
                 o.value < Real(50000.0) || o.value > Real(110000.0)) { d_status(m) = -1; return; }
@@ -7165,6 +7414,11 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
             double hm = 0.0;
             for (int c = 0; c < 4; ++c) hm += whf[c] * static_cast<double>(z_w(0, jjf[c >> 1], iif[c & 1]));
             if (!Kokkos::isfinite(z_msl) || z_msl < hm - 100.0 || z_msl > z_sponge_cap) return;
+            if (nz < nz_full) {
+                double zk_top = 0.0;
+                for (int c = 0; c < 4; ++c) zk_top += whf[c] * static_cast<double>(z_s(nz - 1, jjf[c >> 1], iif[c & 1]));
+                if (z_msl > zk_top) return;
+            }
 
             // Bilinearly interpolated z_s(k) across all 4 corners (BUG-A1-4)
             int k0 = 0; double wz = 0.0;
@@ -7217,6 +7471,7 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
             if (!Kokkos::isfinite(d) || Kokkos::abs(d) > max_d) { d_status(m) = -1; return; }
             it.innov = d; d_out(m) = it; d_status(m) = 2;
         } else if (tp == da::ObsType::IPW) {
+            if (pass2_meso) return;
             if (!Kokkos::isfinite(o.value) || o.value < Real(0.0) || o.value > Real(120.0)) {
                 d_status(m) = -1; return;
             }
@@ -7235,6 +7490,7 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
             if (!Kokkos::isfinite(d) || Kokkos::abs(d) > 40.0) { d_status(m) = -1; return; }
             it.innov = d; d_out(m) = it; d_status(m) = 4;
         } else if (da::is_abi_obs(tp)) {
+            if (pass2_meso) return;
             if (!Kokkos::isfinite(o.value) || o.value < Real(150.0) || o.value > Real(350.0)) {
                 d_status(m) = -1; return;
             }
@@ -7244,6 +7500,7 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
             d_out(m) = it;
             d_status(m) = 5;
         } else if (tp == da::ObsType::GPSRO) {
+            if (pass2_meso) return;
             const double h_imp = static_cast<double>(o.z_m);
             if (!Kokkos::isfinite(o.value) || o.value <= Real(0.0) || o.value > Real(0.1) ||
                 !Kokkos::isfinite(h_imp) || h_imp < 0.0 || h_imp > z_ro_max) {
@@ -7254,7 +7511,7 @@ void eval_3dvar_obs_gpu(const Grid& grid, const ReferenceState& ref, const State
             d_out(m) = it;
             d_status(m) = 6;
         } else if (tp == da::ObsType::MW_TB) {
-            if (!enable_mw_tb) {
+            if (pass2_meso || !enable_mw_tb) {
                 d_status(m) = 0; return;
             }
             const int mw_ch = static_cast<int>(Kokkos::floor(static_cast<double>(o.z_m) + 0.5));
@@ -8431,6 +8688,10 @@ void apply_staggered_vel_gpu(const Grid& grid, const ReferenceState& ref, const 
                              const View2D<float>& d_inv_u10_fac,
                              int e_limit = -1, bool taper_syn_wind = true, bool coast_block = true) {
     const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
+    const int nz_act = (aux.nz > 0 && aux.nz < nz) ? aux.nz : nz;
+    const bool do_top_taper = (aux.pass2_meso_mode && nz_act < nz);
+    const int k_taper_start = (nz_act > 5) ? (nz_act - 5) : 0;
+    const double inv_taper_span = 1.0 / static_cast<double>(std::max(1, (nz_act - 1) - k_taper_start));
     const int ne = state.n_ens;
     const int ne_apply = (e_limit > 0 && e_limit < ne) ? e_limit : ne;
     const float inv_ne_f = 1.0f / static_cast<float>(std::max(1, ne));
@@ -8521,8 +8782,14 @@ void apply_staggered_vel_gpu(const Grid& grid, const ReferenceState& ref, const 
                         w_face_coast = tc * tc * (3.0 - 2.0 * tc);
                     }
                 }
-                const double dv_syn_k = (has_syn && w_face_coast > 0.0)
-                    ? (w_face_coast * w_syn_pbl * 0.5 *
+                double w_top = (k < nz_act) ? 1.0 : 0.0;
+                if (do_top_taper && k >= k_taper_start && k < nz_act) {
+                    const double ft = Kokkos::max(0.0, Kokkos::min(1.0, static_cast<double>(k - k_taper_start) * inv_taper_span));
+                    const double ct = Kokkos::cos(0.5 * 3.14159265358979323846 * ft);
+                    w_top = ct * ct;
+                }
+                const double dv_syn_k = (has_syn && w_top > 0.0 && w_face_coast > 0.0)
+                    ? (w_top * w_face_coast * w_syn_pbl * 0.5 *
                        (sample_syn_2d_masked(d_f3, syn_comp, k, xm_l, ym_l, ny_s, nx_s, dx_s, dy_s,
                                              lm_syn, lnd_l, z_agl_d, coast_block) +
                         sample_syn_2d_masked(d_f3, syn_comp, k, xm_r, ym_r, ny_s, nx_s, dx_s, dy_s,
@@ -8554,6 +8821,10 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
                                 bool wind_inc_member0_only = false, bool taper_syn_wind = true,
                                 bool coast_block = true, bool taper_syn_pbl = false) {
     const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
+    const int nz_act = (aux.nz > 0 && aux.nz < nz) ? aux.nz : nz;
+    const bool do_top_taper = (aux.pass2_meso_mode && nz_act < nz);
+    const int k_taper_start = (nz_act > 5) ? (nz_act - 5) : 0;
+    const double inv_taper_span = 1.0 / static_cast<double>(std::max(1, (nz_act - 1) - k_taper_start));
     const int ne = state.n_ens;
     const float inv_ne_f = 1.0f / static_cast<float>(std::max(1, ne));
     const int ny_s = aux.ny_s, nx_s = aux.nx_s;
@@ -8782,16 +9053,22 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
                     const double w_syn_tk = 1.0 - cov_t * (1.0 - wsk_t);
                     const double w_syn_qk = 1.0 - cov_q * (1.0 - wsk_q);
                     const double pi_k = Kokkos::max(0.05, static_cast<double>(pibar(k, gj, gi) + pip(e, k, gj, gi)));
-                    const double dth_s = has_syn
-                        ? Kokkos::max(-12.0, Kokkos::min(12.0, w_lbc * w_syn_tk *
+                    double w_top = (k < nz_act) ? 1.0 : 0.0;
+                    if (do_top_taper && k >= k_taper_start && k < nz_act) {
+                        const double ft = Kokkos::max(0.0, Kokkos::min(1.0, static_cast<double>(k - k_taper_start) * inv_taper_span));
+                        const double ct = Kokkos::cos(0.5 * 3.14159265358979323846 * ft);
+                        w_top = ct * ct;
+                    }
+                    const double dth_s = (has_syn && w_top > 0.0)
+                        ? Kokkos::max(-12.0, Kokkos::min(12.0, w_top * w_lbc * w_syn_tk *
                               sample_syn_2d_masked(d_f3, 1, k, xm, ym, ny_s, nx_s, dx_s, dy_s, lm_syn, cell_is_land, z_agl_d, coast_block)))
                         : 0.0;
-                    const double dpi_s = has_syn
-                        ? Kokkos::max(-0.003, Kokkos::min(0.003, w_lbc *
+                    const double dpi_s = (has_syn && w_top > 0.0)
+                        ? Kokkos::max(-0.003, Kokkos::min(0.003, w_top * w_lbc *
                               sample_syn_2d_masked(d_f3, 0, k, xm, ym, ny_s, nx_s, dx_s, dy_s, lm_syn, cell_is_land, z_agl_d, coast_block)))
                         : 0.0;
-                    const double dqv_s = has_syn
-                        ? Kokkos::max(-0.006, Kokkos::min(0.006, w_lbc * w_syn_qk *
+                    const double dqv_s = (has_syn && w_top > 0.0)
+                        ? Kokkos::max(-0.006, Kokkos::min(0.006, w_top * w_lbc * w_syn_qk *
                               sample_syn_2d_masked(d_f3, 2, k, xm, ym, ny_s, nx_s, dx_s, dy_s, lm_syn, cell_is_land, z_agl_d, coast_block)))
                         : 0.0;
                     const double dth_k = dth_s + pbl_wt * dt_pbl / pi_k;
@@ -8818,6 +9095,13 @@ void apply_3dvar_increments_gpu(const Grid& grid, const ReferenceState& ref, con
     apply_staggered_vel_gpu<1>(grid, ref, aux, dx, has_syn, has_sfc, state, d_inv_u10_fac, vel_e_lim, taper_syn_wind, coast_block);
 }
 
+struct DualRes4DRpcgCtx {
+    bool active = false;
+    View1D<da::DualRes4DObsMeta> d_meta;
+    View2D<double> yb_4d;
+    View2D<double> col_loc_w;
+};
+
 inline void apply_M_rpcg(int n_obs,
                          const View1D<VarObsItem>& d_obs,
                          const VarAux& aux,
@@ -8837,7 +9121,8 @@ inline void apply_M_rpcg(int n_obs,
                          const View1D<double>& y_part,
                          VarCtrl& w_tmp,
                          VarEnsCtrl* ve_tmp,
-                         VarPhys& dx_tmp) {
+                         VarPhys& dx_tmp,
+                         const DualRes4DRpcgCtx* dual4d = nullptr) {
     Kokkos::parallel_for("var3d.rinv_in", n_obs, KOKKOS_LAMBDA(int m) {
         y_r(m) = d_obs(m).inv_sig * in_v(m);
         y_acc(m) = 0.0;
@@ -8847,7 +9132,10 @@ inline void apply_M_rpcg(int n_obs,
     const bool do_ens      = (beta_ens > 1.0e-12 && eaux != nullptr && eaux->ne >= 2 && ve_tmp != nullptr);
     const bool do_ens3d    = (do_ens && !eaux->has_4d);
     const bool do_ens4d    = (do_ens && eaux->has_4d);
-    const bool do_dual_res = (beta_dual > 1.0e-12 && dual_res_op != nullptr &&
+    const bool do_dual_4d  = (beta_dual > 1.0e-12 && dual_res_op != nullptr &&
+                              dual_res_op->is_initialized() && dual_res_op->n_ens() >= 2 &&
+                              dual4d != nullptr && dual4d->active);
+    const bool do_dual_res = (!do_dual_4d && beta_dual > 1.0e-12 && dual_res_op != nullptr &&
                               dual_res_op->is_initialized() && dual_res_op->n_ens() >= 2 &&
                               g_dual_f5.size() > 0);
     // v5.3.7 A2: DualRes zeroes dx_tmp.sfc, so preserve full/FGAT-scaled static B_sfc variance w_sfc_stat_in
@@ -8855,7 +9143,7 @@ inline void apply_M_rpcg(int n_obs,
     const double w_sfc_stat = do_ens ? w_stat : w_sfc_stat_in;
     const bool do_sfc_stat  = (w_sfc_stat > 1.0e-12);
 
-    // 1. Shared H^T(y_r) and SINGLE combined apply_H for static U_s, Dual-Res B_ens_dual, and 3DEnVar U_e
+    // 1. Shared H^T(y_r) and SINGLE combined apply_H for static U_s, 3D Dual-Res B_ens_dual, and 3DEnVar U_e
     if (do_stat || do_sfc_stat || do_ens3d || do_dual_res) {
         apply_H_adj(n_obs, d_obs, aux, y_r, dx_tmp);
         if (do_dual_res) {
@@ -8921,6 +9209,16 @@ inline void apply_M_rpcg(int n_obs,
         });
     }
 
+    // 2b. True 4D-DualRes-EnVar coarse obs-space operator beta_dual * (H_4D_dual L_c^{1/2})(H_4D_dual L_c^{1/2})^T y_r
+    if (do_dual_4d) {
+        dual_res_op->apply_B_ens_4d_dual(
+            n_obs, dual4d->d_meta, dual4d->yb_4d, dual4d->col_loc_w,
+            y_r, y_part, beta_dual, nullptr, nullptr);
+        Kokkos::parallel_for("var3d.acc_dual4d", n_obs, KOKKOS_LAMBDA(int m) {
+            y_acc(m) += y_part(m);
+        });
+    }
+
     // 3. Joint Online VarBC covariance P * B_beta * P^T y_r (exact SPD augmentation)
     if (vbc.active) {
         add_varbc_term(n_obs, d_obs, vbc, y_r, y_acc);
@@ -8962,20 +9260,25 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
     if (work_obs.empty()) return 0;
 
     const auto t0 = std::chrono::steady_clock::now();
-    const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx;
-    const int stride = (static_cast<int64_t>(ny) * static_cast<int64_t>(nx) > 1000000LL) ? 4 : 1;
+    const int nz_full = grid.cfg.nz;
+    const int nz = det3dvar::resolve_nz_active(grid, cfg);
+    const int ny = grid.cfg.ny, nx = grid.cfg.nx;
+    const int stride = det3dvar::resolve_syn_stride(grid, cfg);
     const int ny_s = (ny + stride - 1) / stride, nx_s = (nx + stride - 1) / stride;
     const double dx_s = (nx * grid.cfg.dx) / static_cast<double>(nx_s);
     const double dy_s = (ny * grid.cfg.dy) / static_cast<double>(ny_s);
 
-    const bool do_dual_res = (cfg.dual_res_op != nullptr &&
+    const bool do_dual_res = (!cfg.pass2_meso_mode &&
+                              cfg.dual_res_op != nullptr &&
                               cfg.dual_res_beta > 1.0e-12 &&
                               cfg.dual_res_op->is_initialized() &&
                               cfg.dual_res_op->n_ens() >= 2 &&
                               cfg.dual_res_op->nz() == nz &&
                               cfg.dual_res_op->ny_f() == ny_s &&
                               cfg.dual_res_op->nx_f() == nx_s);
-    double beta_ens_eff  = (ne_cov >= 2) ? std::max(0.0, std::min(1.0, cfg.hybrid_beta)) : 0.0;
+    const bool do_dual_res_4d = (do_dual_res && has_fgat_traj && cfg.enable_dual_res_4d &&
+                                 cfg.dual_res_op->has_4d_endpoints());
+    double beta_ens_eff  = (!cfg.pass2_meso_mode && ne_cov >= 2) ? std::max(0.0, std::min(1.0, cfg.hybrid_beta)) : 0.0;
     double beta_dual_eff = do_dual_res ? std::max(0.0, std::min(1.0, cfg.dual_res_beta)) : 0.0;
     if (beta_ens_eff + beta_dual_eff > 1.0) {
         const double inv_sum = 1.0 / (beta_ens_eff + beta_dual_eff);
@@ -8984,7 +9287,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
     }
     const double w_stat_eff = std::max(0.0, 1.0 - beta_ens_eff - beta_dual_eff);
     const double beta_eff   = beta_ens_eff + beta_dual_eff;
-    const bool do_varbc   = cfg.enable_varbc && (varbc_state == nullptr || varbc_state->enabled);
+    const bool do_varbc   = (!cfg.pass2_meso_mode) && cfg.enable_varbc && (varbc_state == nullptr || varbc_state->enabled);
     VarBCState local_varbc{};
     VarBCState& vbc_ref = (varbc_state != nullptr) ? *varbc_state : local_varbc;
 
@@ -9050,7 +9353,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
 
         View1D<det3dvar::VarObsItem> d_out("var3d.ev", n_in);
         View1D<int> d_st("var3d.st", n_in);
-        det3dvar::eval_3dvar_obs_gpu(grid, ref, state, cfg, ny_s, nx_s, dx_s, dy_s, d_in, n_in, d_out, d_st);
+        det3dvar::eval_3dvar_obs_gpu(grid, ref, state, cfg, nz, ny_s, nx_s, dx_s, dy_s, d_in, n_in, d_out, d_st);
         auto h_st = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, d_st);
 
         // Evaluate all-sky GOES ABI, GPS-RO, and all-sky MW radiances in dedicated zero-stack GPU kernels
@@ -9158,23 +9461,25 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                     }
                 }
 
-                double sb = cfg.bg_sigma_theta_k;
+                const double sc_sfc_qc = std::sqrt(std::max(0.0, cfg.cascade_sfc_var_frac));
+                const double sc_3d_qc  = std::sqrt(std::max(0.0, cfg.cascade_3d_var_frac));
+                double sb = cfg.bg_sigma_theta_k * sc_3d_qc;
                 if (tp == da::ObsType::T2m) {
-                    sb = cfg.bg_sigma_t2m_k;
+                    sb = cfg.bg_sigma_t2m_k * sc_sfc_qc;
                 } else if (tp == da::ObsType::Q2m) {
                     const int jq = std::max(0, std::min(ny - 1, h_out(m).j0));
                     const int iq = std::max(0, std::min(nx - 1, h_out(m).i0));
-                    sb = cfg.bg_sigma_q2m * h_q2m_scale_pre(jq, iq);
+                    sb = cfg.bg_sigma_q2m * h_q2m_scale_pre(jq, iq) * sc_sfc_qc;
                 } else if (tp == da::ObsType::U10m || tp == da::ObsType::V10m) {
-                    sb = cfg.bg_sigma_uv10;
+                    sb = cfg.bg_sigma_uv10 * sc_sfc_qc;
                 } else if (tp == da::ObsType::Psfc) {
                     const double dpdpi_avg = 0.25 * (h_out(m).c_pi[0] + h_out(m).c_pi[1] +
                                                      h_out(m).c_pi[2] + h_out(m).c_pi[3]);
                     sb = cfg.bg_sigma_ps_pi * std::max(1.0e4, std::abs(dpdpi_avg));
                 } else if (tp == da::ObsType::Qv3D) {
-                    sb = cfg.bg_sigma_qv;
+                    sb = cfg.bg_sigma_qv * sc_3d_qc;
                 } else if (tp == da::ObsType::U3D || tp == da::ObsType::V3D) {
-                    sb = std::hypot(cfg.bg_sigma_uv_unb, 8.0);
+                    sb = std::hypot(cfg.bg_sigma_uv_unb * sc_3d_qc, 8.0 * sc_3d_qc);
                 } else if (tp == da::ObsType::IPW) {
                     sb = 4.0;
                 } else if (da::is_abi_obs(tp)) {
@@ -9883,6 +10188,8 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         det3dvar::VarAux aux;
         det3dvar::build_var_aux(grid, ref, state, cfg, aux, &d_q2m_scale_pre);
         d_q2m_scale_pre = View2D<double>{};
+        aux_meta.nz   = aux.nz;   aux_meta.nz_full = aux.nz_full;
+        aux_meta.pass2_meso_mode = aux.pass2_meso_mode;
         aux_meta.ny_s = aux.ny_s; aux_meta.nx_s = aux.nx_s;
         aux_meta.dx   = aux.dx;   aux_meta.dy   = aux.dy;
         aux_meta.dx_s = aux.dx_s; aux_meta.dy_s = aux.dy_s;
@@ -10247,6 +10554,126 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         Kokkos::deep_copy(dx_tmp.f3, 0.0);
         Kokkos::deep_copy(dx_tmp.sfc, 0.0);
 
+        // True 4D-DualRes-EnVar coarse obs-space context (0 B VRAM when inactive!)
+        det3dvar::DualRes4DRpcgCtx dual4d_ctx{};
+        View1D<double> d_dual4d_tau;
+        auto populate_dual4d_yb = [&]() {
+            if (!dual4d_ctx.active || dual_ptr == nullptr) return;
+            const int n_ens_d = dual_ptr->n_ens();
+            Kokkos::deep_copy(dx_tmp.sfc, 0.0);
+            auto yb4 = dual4d_ctx.yb_4d;
+            auto dtau = d_dual4d_tau;
+            for (int dm = 0; dm < n_ens_d; ++dm) {
+                dual_ptr->prolongate_member_endpoint(dm, /*end_slot=*/false, dx_tmp.f3);
+                det3dvar::apply_K_hyd_f5_inplace(aux, dx_tmp.f3);
+                det3dvar::apply_H(n_obs, d_obs, aux, dx_tmp, y_part);
+                dual_ptr->prolongate_member_endpoint(dm, /*end_slot=*/true, dx_tmp.f3);
+                det3dvar::apply_K_hyd_f5_inplace(aux, dx_tmp.f3);
+                det3dvar::apply_H(n_obs, d_obs, aux, dx_tmp, y_acc);
+                Kokkos::parallel_for("var3d.fill_yb_dual4d", n_obs, KOKKOS_LAMBDA(int i) {
+                    if (d_obs(i).type <= 3) {
+                        yb4(i, dm) = 0.0;
+                    } else {
+                        const double tau = dtau(i);
+                        yb4(i, dm) = (1.0 - tau) * y_part(i) + tau * y_acc(i);
+                    }
+                });
+            }
+            Kokkos::deep_copy(dx_tmp.f3, 0.0);
+            Kokkos::deep_copy(dx_tmp.sfc, 0.0);
+        };
+        if (do_dual_res_4d && dual_ptr != nullptr) {
+            const int n_ens_d = dual_ptr->n_ens();
+            const int ny_c = dual_ptr->ny_c();
+            const int nx_c = dual_ptr->nx_c();
+            const double dx_c = (nx * grid.cfg.dx) / static_cast<double>(std::max(1, nx_c));
+            const double dy_c = (ny * grid.cfg.dy) / static_cast<double>(std::max(1, ny_c));
+
+            dual4d_ctx.d_meta = View1D<da::DualRes4DObsMeta>("var3d.d4d_meta", n_obs);
+            dual4d_ctx.yb_4d  = View2D<double>("var3d.d4d_yb", n_obs, n_ens_d);
+            d_dual4d_tau      = View1D<double>("var3d.d4d_tau", n_obs);
+
+            double min_ot = 1.0e30, max_ot = -1.0e30;
+            bool any_neg_ot = false;
+            for (int m = 0; m < n_obs; ++m) {
+                const double ot = static_cast<double>(obs_raw_used[static_cast<size_t>(m)].time_s);
+                if (std::isfinite(ot)) {
+                    min_ot = std::min(min_ot, ot);
+                    max_ot = std::max(max_ot, ot);
+                    if (ot < -1.0e-3) any_neg_ot = true;
+                }
+            }
+            const double leg_dur = (cfg.leg_duration_s > 1.0e-6)
+                                       ? cfg.leg_duration_s
+                                       : ((max_ot > min_ot + 1.0e-6) ? (max_ot - min_ot) : 0.0);
+
+            auto h_meta = Kokkos::create_mirror_view(dual4d_ctx.d_meta);
+            auto h_tau  = Kokkos::create_mirror_view(d_dual4d_tau);
+            for (int m = 0; m < n_obs; ++m) {
+                const auto& ob_it = obs_used[static_cast<size_t>(m)];
+                const auto& ob_rw = obs_raw_used[static_cast<size_t>(m)];
+                const double ox = static_cast<double>(ob_rw.x_m);
+                const double oy = static_cast<double>(ob_rw.y_m);
+                const double fic = ox / dx_c - 0.5;
+                const double fjc = (ny_c > 1) ? (oy / dy_c - 0.5) : 0.0;
+                const int ic0 = std::max(0, std::min(nx_c - 1, static_cast<int>(std::floor(fic))));
+                const int ic1 = std::min(nx_c - 1, ic0 + 1);
+                const double wxc = std::max(0.0, std::min(1.0, fic - static_cast<double>(ic0)));
+                const int jc0 = std::max(0, std::min(ny_c - 1, static_cast<int>(std::floor(fjc))));
+                const int jc1 = std::min(ny_c - 1, jc0 + 1);
+                const double wyc = (ny_c > 1) ? std::max(0.0, std::min(1.0, fjc - static_cast<double>(jc0))) : 0.0;
+
+                da::DualRes4DObsMeta dm{};
+                dm.type = ob_it.type;
+                dm.jc0 = jc0; dm.jc1 = jc1; dm.ic0 = ic0; dm.ic1 = ic1;
+                dm.k0 = ob_it.k0; dm.k1 = ob_it.k1;
+                dm.wxc = wxc; dm.wyc = wyc; dm.wz = ob_it.wz;
+                h_meta(m) = dm;
+
+                double tau = 1.0;
+                const double ot = static_cast<double>(ob_rw.time_s);
+                if (leg_dur > 1.0e-6 && std::isfinite(ot)) {
+                    const double t_rel = any_neg_ot ? (ot + leg_dur) : ot;
+                    tau = std::max(0.0, std::min(1.0, t_rel / leg_dur));
+                }
+                h_tau(m) = tau;
+            }
+            Kokkos::deep_copy(dual4d_ctx.d_meta, h_meta);
+            Kokkos::deep_copy(d_dual4d_tau, h_tau);
+
+            if (n_ipw > 0 || n_coljac > 0) {
+                View2D<double> w_raw("var3d.d4d_wraw", n_obs, nz);
+                Kokkos::deep_copy(w_raw, 0.0);
+                auto jpi = aux.abi_j_pi; auto jth = aux.abi_j_th; auto jqv = aux.abi_j_qv;
+                auto rdz = aux.rho_dz;
+                const bool has_cj = (n_coljac > 0 && jth.extent_int(0) >= n_coljac);
+                const bool has_rdz = (rdz.size() > 0);
+                const double s_ps = cfg.bg_sigma_ps_pi;
+                const double s_th = cfg.bg_sigma_theta_k;
+                const double s_qv = cfg.bg_sigma_qv;
+                Kokkos::parallel_for("var3d.d4d_wraw_fill", n_obs, KOKKOS_LAMBDA(int m) {
+                    const det3dvar::VarObsItem ob = d_obs(m);
+                    const auto tp = static_cast<da::ObsType>(ob.type);
+                    if (da::is_col_jac_obs(tp) && has_cj && ob.abi_idx >= 0) {
+                        const int a = ob.abi_idx;
+                        for (int k = 0; k < nz; ++k) {
+                            w_raw(m, k) = Kokkos::abs(jpi(a, k)) * s_ps +
+                                          Kokkos::abs(jth(a, k)) * s_th +
+                                          Kokkos::abs(jqv(a, k)) * s_qv;
+                        }
+                    } else if (tp == da::ObsType::IPW && has_rdz) {
+                        for (int k = 0; k < nz; ++k) {
+                            w_raw(m, k) = Kokkos::max(0.0, rdz(k, ob.j0, ob.i0));
+                        }
+                    }
+                });
+                dual_ptr->compute_col_loc_weights(w_raw, dual4d_ctx.col_loc_w);
+            }
+            dual4d_ctx.active = true;
+            populate_dual4d_yb();
+        }
+        const det3dvar::DualRes4DRpcgCtx* dual4d_ptr = dual4d_ctx.active ? &dual4d_ctx : nullptr;
+
         // Initial prior cost J(0) (exact Huber norm when varqc_huber=true, quadratic when false)
         Kokkos::parallel_reduce("var3d.init_cost", n_obs, KOKKOS_LAMBDA(int m, double& lc) {
             const double dm = d_obs(m).innov;
@@ -10344,6 +10771,9 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                 if (n_mw > 0) {
                     det3dvar::re_eval_accepted_mw_gpu(grid, ref, state, dx_tmp, d_obs_raw, d_mw_acc_idx, n_mw,
                                                       d_obs, aux.abi_j_pi, aux.abi_j_th, aux.abi_j_qv);
+                }
+                if (dual4d_ctx.active && (n_abi > 0 || n_gpsro > 0 || n_mw > 0)) {
+                    populate_dual4d_yb();
                 }
                 if (vbc_active) {
                     auto h_vc = Kokkos::create_mirror_view(d_vbc_cur);
@@ -10479,7 +10909,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                 });
                 det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, w_sfc_stat, beta_ens_rpcg,
                                        dual_ptr, beta_dual_rpcg, g_dual_f5, vbc_op, grid,
-                                       lam, z_vec, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
+                                       lam, z_vec, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp, dual4d_ptr);
                 double q_warm = 0.0;
                 Kokkos::parallel_reduce("var3d.q_warm", n_obs, KOKKOS_LAMBDA(int m, double& lq) {
                     const double zm = z_vec(m);
@@ -10501,7 +10931,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             if (b_norm > 1.0e-30) {
                 det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, w_sfc_stat, beta_ens_rpcg,
                                        dual_ptr, beta_dual_rpcg, g_dual_f5, vbc_op, grid,
-                                       r, rh, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
+                                       r, rh, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp, dual4d_ptr);
 
                 // Zero-MatVec exact spectral subspace deflation across unchanged-M outer loops
                 if (m_unchanged && n_bas > 0) {
@@ -10590,13 +11020,13 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                              !std::isfinite(rho_p) || rho_p <= 0.0) && !just_refreshed) {
                             det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, w_sfc_stat, beta_ens_rpcg,
                                                    dual_ptr, beta_dual_rpcg, g_dual_f5, vbc_op, grid,
-                                                   lam, z_vec, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
+                                                   lam, z_vec, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp, dual4d_ptr);
                             Kokkos::parallel_for("var3d.rpcg_fb_r", n_obs, KOKKOS_LAMBDA(int m) {
                                 r(m) = b_vec(m) - lam(m) - z_vec(m);
                             });
                             det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, w_sfc_stat, beta_ens_rpcg,
                                                    dual_ptr, beta_dual_rpcg, g_dual_f5, vbc_op, grid,
-                                                   r, rh, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
+                                                   r, rh, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp, dual4d_ptr);
                             Kokkos::deep_copy(p, r);
                             Kokkos::deep_copy(ph, rh);
                             n_bas = 0;
@@ -10621,7 +11051,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
 
                         det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, w_sfc_stat, beta_ens_rpcg,
                                                dual_ptr, beta_dual_rpcg, g_dual_f5, vbc_op, grid,
-                                               ph, z_vec, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
+                                               ph, z_vec, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp, dual4d_ptr);
 
                         if (use_lmp && n_bas < lmp_cap) {
                             const int slot = n_bas;
@@ -10655,13 +11085,13 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                         if (!std::isfinite(rho_new) || rho_new <= 0.0 || need_periodic_refresh) {
                             det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, w_sfc_stat, beta_ens_rpcg,
                                                    dual_ptr, beta_dual_rpcg, g_dual_f5, vbc_op, grid,
-                                                   lam, z_vec, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
+                                                   lam, z_vec, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp, dual4d_ptr);
                             Kokkos::parallel_for("var3d.rpcg_re_r", n_obs, KOKKOS_LAMBDA(int m) {
                                 r(m) = b_vec(m) - lam(m) - z_vec(m);
                             });
                             det3dvar::apply_M_rpcg(n_obs, d_obs, aux, eaux_ptr, w_stat, w_sfc_stat, beta_ens_rpcg,
                                                    dual_ptr, beta_dual_rpcg, g_dual_f5, vbc_op, grid,
-                                                   r, rh, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp);
+                                                   r, rh, y_r, y_acc, y_part, w_tmp, ve_tmp.get(), dx_tmp, dual4d_ptr);
                             rho_new = 0.0;
                             Kokkos::parallel_reduce("var3d.rpcg_re_rho", n_obs, KOKKOS_LAMBDA(int m, double& lr) {
                                 lr += r(m) * rh(m);
@@ -10704,9 +11134,12 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             Kokkos::deep_copy(dx_tmp.f3, 0.0);
             Kokkos::deep_copy(dx_tmp.sfc, 0.0);
 
-            if (do_stat || do_sfc_stat || do_ens3d || (dual_ptr != nullptr)) {
+            const bool do_dual3d_rec = (dual_ptr != nullptr && !dual4d_ctx.active);
+            const bool do_dual4d_rec = (dual_ptr != nullptr && dual4d_ctx.active);
+
+            if (do_stat || do_sfc_stat || do_ens3d || do_dual3d_rec) {
                 det3dvar::apply_H_adj(n_obs, d_obs, aux, y_r, dx_tmp);
-                if (dual_ptr != nullptr) {
+                if (do_dual3d_rec) {
                     Kokkos::deep_copy(g_dual_f5, dx_tmp.f3);
                     det3dvar::apply_K_hyd_f5_adj_inplace(aux, g_dual_f5);
                 }
@@ -10722,10 +11155,10 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                 }
             }
 
-            // P2-DA2: Run DualRes FIRST with accumulate=false -> K_hyd -> stash in g_dual_f5 (0 B extra VRAM!)
+            // P2-DA2: Run 3D DualRes FIRST with accumulate=false -> K_hyd -> stash in g_dual_f5 (0 B extra VRAM!)
             // so static B's already-hydrostatic pi is NEVER double-integrated.
             bool dx_has_content = false;
-            if (dual_ptr != nullptr) {
+            if (do_dual3d_rec) {
                 double vn2_dual = 0.0;
                 dual_ptr->apply_B_ens_dual_packed5(g_dual_f5, dx_tmp.f3, beta_dual_rpcg,
                                                    /*accumulate=*/false, &vn2_dual);
@@ -10740,7 +11173,6 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             }
             if (do_stat || do_sfc_stat) {
                 det3dvar::apply_K_bal(aux, w_tmp, dx_tmp);
-                // #211 fix: match apply_M_rpcg's std::abs(... - 1.0) > 1e-12 check identically
                 if (std::abs(w_stat - 1.0) > 1.0e-12) {
                     auto df3 = dx_tmp.f3;
                     Kokkos::parallel_for("var3d.sc_dx3",
@@ -10753,7 +11185,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                         make_policy_3d({0, 0, 0}, {4, ny, nx}),
                         KOKKOS_LAMBDA(int c, int j, int i) { dsfc(c, j, i) *= w_sfc_stat; });
                 }
-                if (dual_ptr != nullptr) {
+                if (do_dual3d_rec) {
                     auto df3 = dx_tmp.f3;
                     Kokkos::parallel_for("var3d.add_dual_f3",
                         make_policy_4d({0, 0, 0, 0}, {5, nz, ny_s, nx_s}),
@@ -10768,6 +11200,28 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             }
             if (dx_has_content) {
                 det3dvar::apply_H(n_obs, d_obs, aux, dx_tmp, y_acc);
+            }
+            if (do_dual4d_rec) {
+                // Single hoisted prolongation at primal recovery ONLY -> exact 4D obs-space prediction + t_a state increment
+                double vn2_dual4d = 0.0;
+                dual_ptr->apply_B_ens_4d_dual(
+                    n_obs, dual4d_ctx.d_meta, dual4d_ctx.yb_4d, dual4d_ctx.col_loc_w,
+                    y_r, y_part, beta_dual_rpcg, &vn2_dual4d, &g_dual_f5);
+                v_norm2 += beta_dual_rpcg * vn2_dual4d;
+                Kokkos::parallel_for("var3d.rec_dual4d_y", n_obs, KOKKOS_LAMBDA(int m) {
+                    y_acc(m) += y_part(m);
+                });
+                det3dvar::apply_K_hyd_f5_inplace(aux, g_dual_f5);
+                if (dx_has_content) {
+                    auto df3 = dx_tmp.f3;
+                    Kokkos::parallel_for("var3d.add_dual4d_f3",
+                        make_policy_4d({0, 0, 0, 0}, {5, nz, ny_s, nx_s}),
+                        KOKKOS_LAMBDA(int c, int k, int j, int i) { df3(c, k, j, i) += g_dual_f5(c, k, j, i); });
+                } else {
+                    Kokkos::deep_copy(dx_tmp.f3, g_dual_f5);
+                    Kokkos::deep_copy(dx_tmp.sfc, 0.0);
+                    dx_has_content = true;
+                }
             }
             if (do_ens4d) {
                 det3dvar::apply_H4D_U_ens_adj(n_obs, d_obs, eaux, grid, y_r, *ve_tmp);
@@ -10885,11 +11339,11 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             const int ny_t = grid.cfg.ny_tot();
             const int nx_t = grid.cfg.nx_tot();
             h_u_bg0 = HostView3D<Real>(
-                Kokkos::view_alloc(Kokkos::WithoutInitializing, "var3d.h_u_bg0"), nz, ny_t, nx_t + 1);
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "var3d.h_u_bg0"), nz_full, ny_t, nx_t + 1);
             h_v_bg0 = HostView3D<Real>(
-                Kokkos::view_alloc(Kokkos::WithoutInitializing, "var3d.h_v_bg0"), nz, ny_t + 1, nx_t);
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "var3d.h_v_bg0"), nz_full, ny_t + 1, nx_t);
             h_w_bg0 = HostView3D<Real>(
-                Kokkos::view_alloc(Kokkos::WithoutInitializing, "var3d.h_w_bg0"), nz + 1, ny_t, nx_t);
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "var3d.h_w_bg0"), nz_full + 1, ny_t, nx_t);
             auto su0 = Kokkos::subview(state.u, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
             auto sv0 = Kokkos::subview(state.v, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
             auto sw0 = Kokkos::subview(state.w, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
@@ -11070,7 +11524,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             {
                 View2D<Real> d_slab(
                     Kokkos::view_alloc(Kokkos::WithoutInitializing, "var3d.u_bg_slab"), ny_t, nx_t + 1);
-                for (int k = 0; k < nz; ++k) {
+                for (int k = 0; k < nz_full; ++k) {
                     auto h_k = Kokkos::subview(h_u_bg0, k, Kokkos::ALL, Kokkos::ALL);
                     Kokkos::deep_copy(d_slab, h_k);
                     Kokkos::parallel_for(
@@ -11087,7 +11541,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             {
                 View2D<Real> d_slab(
                     Kokkos::view_alloc(Kokkos::WithoutInitializing, "var3d.v_bg_slab"), ny_t + 1, nx_t);
-                for (int k = 0; k < nz; ++k) {
+                for (int k = 0; k < nz_full; ++k) {
                     auto h_k = Kokkos::subview(h_v_bg0, k, Kokkos::ALL, Kokkos::ALL);
                     Kokkos::deep_copy(d_slab, h_k);
                     Kokkos::parallel_for(
@@ -11104,7 +11558,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             {
                 View2D<Real> d_slab(
                     Kokkos::view_alloc(Kokkos::WithoutInitializing, "var3d.w_bg_slab"), ny_t, nx_t);
-                for (int k = 0; k < nz; ++k) {
+                for (int k = 0; k < nz_full; ++k) {
                     auto h_k = Kokkos::subview(h_w_bg0, k, Kokkos::ALL, Kokkos::ALL);
                     Kokkos::deep_copy(d_slab, h_k);
                     Kokkos::parallel_for(
@@ -11118,7 +11572,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                 Kokkos::parallel_for(
                     "var3d.zero_proj_w_top", det3dvar::make_policy_2d(ny_t, nx_t),
                     KOKKOS_LAMBDA(int j, int i) {
-                        for (int e = 0; e < ne_s; ++e) s_w(e, nz, j, i) = Real(0.0);
+                        for (int e = 0; e < ne_s; ++e) s_w(e, nz_full, j, i) = Real(0.0);
                     });
                 Kokkos::fence();
             }
@@ -11152,13 +11606,21 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
         stats_out->outer_loops_run      = outer_loops_run;
         stats_out->n_huber_downweighted = n_huber_dw;
         stats_out->cost_after_outer1    = cost_after_outer1;
+        stats_out->used_dual_res_4d     = do_dual_res_4d;
         for (int c = 0; c < VarBCState::kNumChannels; ++c) {
             stats_out->varbc_bias_const[c] = vbc_ref.beta[c][0];
         }
     }
 
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::cout << (beta_eff > 0.0 ? (use_4d ? "[4DEnVar-GPU] " : (do_dual_res ? "[DualRes-EnVar-GPU] " : "[3DEnVar-GPU] ")) : "[3DVar-GPU] ")
+    const char* tag_prefix = cfg.pass2_meso_mode
+        ? "[MesoPass2-GPU] "
+        : (beta_eff > 0.0
+               ? (use_4d ? "[4DEnVar-GPU] "
+                         : (do_dual_res_4d ? "[4D-DualRes-EnVar-GPU] "
+                                           : (do_dual_res ? "[DualRes-EnVar-GPU] " : "[3DEnVar-GPU] ")))
+               : "[3DVar-GPU] ");
+    std::cout << tag_prefix
               << "Assimilated " << n_obs << " obs (Psfc=" << n_psfc
               << ", UA=" << n_ua << ", Sfc=" << n_sfc << ", IPW=" << n_ipw
               << ", ABI=" << n_abi << ", GPSRO=" << n_gpsro << ", MW=" << n_mw
@@ -11171,6 +11633,281 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
               << ") | J: " << std::fixed << std::setprecision(2)
               << cost_init << " -> " << cost_final << "\n";
     return n_obs;
+}
+
+namespace {
+
+inline bool is_pass2_mesoscale_obs_item(const da::Observation& ob,
+                                        const Grid& grid,
+                                        const Grid::HostMetricView& h_zw,
+                                        double max_z_agl_m) {
+    const auto tp = static_cast<da::ObsType>(ob.type);
+    if (tp == da::ObsType::T2m || tp == da::ObsType::Q2m ||
+        tp == da::ObsType::U10m || tp == da::ObsType::V10m) {
+        return true;
+    }
+    if (tp == da::ObsType::U3D || tp == da::ObsType::V3D ||
+        tp == da::ObsType::T3D || tp == da::ObsType::Theta3D ||
+        tp == da::ObsType::Qv3D) {
+        if (ob.source_class == static_cast<int>(da::ObsSourceClass::GoesAMV)) {
+            return false;
+        }
+        const int nx = grid.cfg.nx, ny = grid.cfg.ny, ng = grid.cfg.ng;
+        const int ix = std::max(0, std::min(nx - 1, static_cast<int>(std::floor(static_cast<double>(ob.x_m) / std::max(1.0, grid.cfg.dx)))));
+        const int iy = (ny > 1)
+                           ? std::max(0, std::min(ny - 1, static_cast<int>(std::floor(static_cast<double>(ob.y_m) / std::max(1.0, grid.cfg.dy)))))
+                           : 0;
+        const double z_sfc = static_cast<double>(h_zw(0, ng + iy, ng + ix));
+        const double z_agl = static_cast<double>(ob.z_m) - z_sfc;
+        return std::isfinite(z_agl) && (z_agl <= max_z_agl_m);
+    }
+    return false;
+}
+
+}  // namespace
+
+Balanced3DVarConfig make_pass1_cascade_config(const Balanced3DVarConfig& base_cfg,
+                                              const MultiscaleCascadeConfig& mcfg) {
+    Balanced3DVarConfig p1 = base_cfg;
+    p1.pass2_meso_mode      = false;
+    p1.enable_stability_lz  = false;
+    p1.cascade_sfc_var_frac = std::max(0.05, std::min(1.0, mcfg.sfc_var_frac_p1));
+    p1.cascade_3d_var_frac  = std::max(0.05, std::min(1.0, mcfg.trop3d_var_frac_p1));
+    return p1;
+}
+
+Balanced3DVarConfig make_pass2_cascade_config(const Balanced3DVarConfig& base_cfg,
+                                              const MultiscaleCascadeConfig& mcfg) {
+    Balanced3DVarConfig p2 = base_cfg;
+    p2.pass2_meso_mode      = true;
+    p2.syn_stride_override  = std::max(1, mcfg.pass2_stride);
+    p2.nz_active            = std::max(1, mcfg.pass2_nz_active);
+    p2.enable_stability_lz  = true;
+    p2.bg_sigma_ps_pi       = 0.0;
+    p2.geo_balance_w        = 0.0;
+    p2.dual_res_op          = nullptr;
+    p2.dual_res_beta        = 0.0;
+    p2.enable_dual_res_4d   = false;
+    p2.hybrid_beta          = 0.0;
+    p2.enable_varbc         = false;
+    p2.enable_mw_tb         = false;
+    p2.sfc_corr_radius_m    = mcfg.pass2_sfc_corr_rad_m;
+    p2.ua_corr_radius_m     = mcfg.pass2_ua_corr_rad_m;
+    p2.sfc_horiz_loc_m      = mcfg.pass2_sfc_horiz_loc_m;
+    p2.var_topo_scale_m     = mcfg.pass2_elev_barrier_m;
+    p2.sfc_elev_bar_m       = mcfg.pass2_elev_barrier_m;
+    p2.syn_horiz_loc_m      = mcfg.pass2_syn_horiz_loc_m;
+    p2.var_coast_block      = true;
+    p2.var_outer_loops      = std::max(1, mcfg.pass2_outer_loops);
+    p2.cg_rel_tol           = mcfg.pass2_cg_rel_tol;
+    p2.fgat_cg_rel_tol      = std::max(p2.fgat_cg_rel_tol, mcfg.pass2_cg_rel_tol);
+    p2.max_cg_iters         = std::max(1, mcfg.pass2_max_cg_iters);
+    p2.cascade_sfc_var_frac = std::max(0.05, std::min(1.0, mcfg.sfc_var_frac_p2));
+    p2.cascade_3d_var_frac  = std::max(0.05, std::min(1.0, mcfg.trop3d_var_frac_p2));
+    p2.sfc_var_cache        = nullptr; // Caller binds Pass-2 StaticSfcVarCache
+    return p2;
+}
+
+std::vector<da::Observation> prepare_pass1_variance_split_obs(
+    const Grid& grid,
+    const ReferenceState& ref,
+    const State& state,
+    const std::vector<da::Observation>& obs,
+    const Balanced3DVarConfig& base_cfg,
+    const MultiscaleCascadeConfig& mcfg,
+    bool is_fgat) {
+
+    std::vector<da::Observation> out = obs;
+    if (out.empty()) return out;
+
+    const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
+    auto h_zw  = grid.host_z_w();
+    auto h_zs  = grid.host_z_s();
+    auto h_thb = ref.host_theta_bar();
+    auto h_pib = ref.host_pi_bar();
+
+    // Compute exact spatially varying Q2m prior scale & vertical qv_z_scale matching build_var_aux
+    View2D<double> d_q2s;
+    det3dvar::compute_q2m_prior_scale_gpu(grid, ref, state, base_cfg.bg_sigma_q2m, d_q2s);
+    auto h_q2s = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, d_q2s);
+
+    std::vector<double> qv_z_sc(static_cast<size_t>(nz), 1.0);
+    {
+        const int jc = ng + ny / 2, ic = ng + nx / 2;
+        const double cp_rd_q = double(phys::cp) / double(phys::Rd);
+        const double p0_q = double(phys::p0);
+        auto ref_qsat = [&](int k) {
+            const double pi_k = std::max(0.05, static_cast<double>(h_pib(k, jc, ic)));
+            const double T_k  = std::max(180.0, static_cast<double>(h_thb(k, jc, ic)) * pi_k);
+            const double p_k  = p0_q * std::pow(pi_k, cp_rd_q);
+            const double es   = 610.94 * std::exp(17.625 * (T_k - 273.15) / std::max(30.0, T_k - 30.11));
+            return std::max(1.0e-6, 0.622 * es / std::max(100.0, p_k - es));
+        };
+        const double qs0 = ref_qsat(0);
+        double prev_qz = 1.0;
+        for (int k = 0; k < nz; ++k) {
+            const double capped = std::min(prev_qz, std::min(1.0, ref_qsat(k) / std::max(1.0e-6, qs0)));
+            qv_z_sc[static_cast<size_t>(k)] = std::max(0.003, capped);
+            prev_qz = capped;
+        }
+    }
+
+    const double fgat_sfc_b = (is_fgat && base_cfg.fgat_sfc_b_scale > 0.0) ? base_cfg.fgat_sfc_b_scale : 1.0;
+    const double fgat_3d_b  = (is_fgat && base_cfg.fgat_syn_b_scale > 0.0) ? base_cfg.fgat_syn_b_scale : 1.0;
+    const double f2_sfc     = std::max(0.0, mcfg.sfc_var_frac_p2) * fgat_sfc_b;
+    const double f2_3d      = std::max(0.0, mcfg.trop3d_var_frac_p2) * fgat_3d_b;
+
+    for (auto& ob : out) {
+        if (!is_pass2_mesoscale_obs_item(ob, grid, h_zw, mcfg.pass2_max_z_agl_m)) continue;
+        const auto tp = static_cast<da::ObsType>(ob.type);
+        const int ix = std::max(0, std::min(nx - 1, static_cast<int>(std::floor(static_cast<double>(ob.x_m) / std::max(1.0, grid.cfg.dx)))));
+        const int iy = (ny > 1)
+                           ? std::max(0, std::min(ny - 1, static_cast<int>(std::floor(static_cast<double>(ob.y_m) / std::max(1.0, grid.cfg.dy)))))
+                           : 0;
+        double var_b2 = 0.0;
+        if (tp == da::ObsType::T2m) {
+            var_b2 = f2_sfc * base_cfg.bg_sigma_t2m_k * base_cfg.bg_sigma_t2m_k;
+        } else if (tp == da::ObsType::Q2m) {
+            const double sq = base_cfg.bg_sigma_q2m * h_q2s(iy, ix);
+            var_b2 = f2_sfc * sq * sq;
+        } else if (tp == da::ObsType::U10m || tp == da::ObsType::V10m) {
+            var_b2 = f2_sfc * base_cfg.bg_sigma_uv10 * base_cfg.bg_sigma_uv10;
+        } else {
+            const int gj = ng + iy, gi = ng + ix;
+            const double z_msl = static_cast<double>(ob.z_m);
+            int k_near = 0;
+            for (int k = 0; k < nz - 1; ++k) {
+                if (z_msl >= static_cast<double>(h_zs(k, gj, gi))) k_near = k;
+            }
+            if (tp == da::ObsType::Theta3D) {
+                var_b2 = f2_3d * base_cfg.bg_sigma_theta_k * base_cfg.bg_sigma_theta_k;
+            } else if (tp == da::ObsType::T3D) {
+                const double pi_k = std::max(0.05, static_cast<double>(h_pib(k_near, gj, gi)));
+                const double st = base_cfg.bg_sigma_theta_k * pi_k;
+                var_b2 = f2_3d * st * st;
+            } else if (tp == da::ObsType::Qv3D) {
+                const double sq = base_cfg.bg_sigma_qv * qv_z_sc[static_cast<size_t>(k_near)];
+                var_b2 = f2_3d * sq * sq;
+            } else if (tp == da::ObsType::U3D || tp == da::ObsType::V3D) {
+                var_b2 = f2_3d * base_cfg.bg_sigma_uv_unb * base_cfg.bg_sigma_uv_unb;
+            }
+        }
+        if (var_b2 > 0.0) {
+            const double sig_o = std::max(1.0e-6, static_cast<double>(ob.error_std));
+            ob.error_std = static_cast<Real>(std::sqrt(sig_o * sig_o + var_b2));
+        }
+    }
+    return out;
+}
+
+std::vector<da::Observation> filter_pass2_mesoscale_obs(
+    const Grid& grid,
+    const std::vector<da::Observation>& obs,
+    const MultiscaleCascadeConfig& mcfg) {
+
+    std::vector<da::Observation> out;
+    if (obs.empty()) return out;
+    out.reserve(obs.size());
+    auto h_zw = grid.host_z_w();
+    for (const auto& ob : obs) {
+        if (is_pass2_mesoscale_obs_item(ob, grid, h_zw, mcfg.pass2_max_z_agl_m)) {
+            out.push_back(ob);
+        }
+    }
+    return out;
+}
+
+da::EnsembleObsTrajectory evaluate_obs_trajectory_snapshot(
+    const Grid& grid,
+    const ReferenceState& ref,
+    const State& state,
+    const std::vector<da::Observation>& obs) {
+
+    da::EnsembleObsTrajectory snap(obs, std::max(1, state.n_ens));
+    if (snap.n_obs > 0) {
+        (void)da::record_obs_slot(grid, ref, state, 0.0, 1.0e12, snap);
+    }
+    return snap;
+}
+
+bool build_pass2_shifted_fgat_trajectory(
+    const Grid& grid,
+    const da::EnsembleObsTrajectory& traj_p1,
+    const da::EnsembleObsTrajectory& eval_before_p1,
+    const da::EnsembleObsTrajectory& eval_after_p1,
+    da::EnsembleObsTrajectory& traj_p2_out,
+    const MultiscaleCascadeConfig& mcfg) {
+
+    traj_p2_out = da::EnsembleObsTrajectory{};
+    if (traj_p1.n_obs <= 0 || traj_p1.n_ens <= 0) return false;
+    if (eval_before_p1.n_obs != traj_p1.n_obs || eval_after_p1.n_obs != traj_p1.n_obs ||
+        eval_before_p1.n_ens != traj_p1.n_ens || eval_after_p1.n_ens != traj_p1.n_ens) {
+        return false;
+    }
+
+    auto h_zw = grid.host_z_w();
+    std::vector<int> keep_idx;
+    std::vector<da::Observation> p2_obs;
+    keep_idx.reserve(static_cast<size_t>(traj_p1.n_obs));
+    p2_obs.reserve(static_cast<size_t>(traj_p1.n_obs));
+    for (int m = 0; m < traj_p1.n_obs; ++m) {
+        const auto& ob = traj_p1.obs_host[static_cast<size_t>(m)];
+        if (is_pass2_mesoscale_obs_item(ob, grid, h_zw, mcfg.pass2_max_z_agl_m)) {
+            keep_idx.push_back(m);
+            p2_obs.push_back(ob);
+        }
+    }
+    if (p2_obs.empty()) return false;
+
+    const int n_p2 = static_cast<int>(p2_obs.size());
+    const int ne   = traj_p1.n_ens;
+    traj_p2_out = da::EnsembleObsTrajectory(p2_obs, ne);
+
+    View1D<int> d_keep("var3d.p2_keep", n_p2);
+    auto h_keep = Kokkos::create_mirror_view(d_keep);
+    for (int i = 0; i < n_p2; ++i) h_keep(i) = keep_idx[static_cast<size_t>(i)];
+    Kokkos::deep_copy(d_keep, h_keep);
+
+    auto rec_src = traj_p1.recorded;
+    auto yb_src  = traj_p1.yb_vals;
+    auto yb_b    = eval_before_p1.yb_vals;
+    auto rec_b   = eval_before_p1.recorded;
+    auto yb_a    = eval_after_p1.yb_vals;
+    auto rec_a   = eval_after_p1.recorded;
+    auto rec_dst = traj_p2_out.recorded;
+    auto yb_dst  = traj_p2_out.yb_vals;
+
+    Kokkos::parallel_for("var3d.shift_fgat_p2", n_p2, KOKKOS_LAMBDA(int i) {
+        const int src = d_keep(i);
+        const int r_ok = rec_src(src);
+        rec_dst(i) = r_ok;
+        const bool shift_ok = (r_ok != 0 && rec_b(src) != 0 && rec_a(src) != 0);
+        for (int e = 0; e < ne; ++e) {
+            const Real base_v = yb_src(src, e);
+            if (shift_ok) {
+                const Real dh = yb_a(src, e) - yb_b(src, e);
+                yb_dst(i, e) = Kokkos::isfinite(dh) ? (base_v + dh) : base_v;
+            } else {
+                yb_dst(i, e) = base_v;
+            }
+        }
+    });
+    return true;
+}
+
+RapidRefreshScale compute_rapid_refresh_scale(const BoostLegConfig& leg) {
+    RapidRefreshScale sc{};
+    const bool is_rr = leg.rapid_refresh || (leg.duration_min > 0.0 && leg.duration_min <= 35.0);
+    sc.is_rapid_refresh = is_rr;
+    if (is_rr) {
+        const double frac = (leg.duration_min > 0.0)
+                                ? std::max(0.1, std::min(1.0, leg.duration_min / 60.0))
+                                : 0.5;
+        sc.lh_iau_dth_scale   = frac;
+        sc.fgat_b_var_scale   = std::sqrt(frac);
+        sc.mrms_interm_weight = 0.40;
+    }
+    return sc;
 }
 
 double verify_balanced_3dvar_adjoint(const Grid& grid,
@@ -17071,8 +17808,11 @@ bool load_restart_netcdf(const std::string& path, const Grid& grid, State& state
 #endif
 }
 
-bool load_boost_manifest(const std::string& path, std::vector<BoostLegConfig>& legs_out) {
+bool load_boost_manifest(const std::string& path,
+                         std::vector<BoostLegConfig>& legs_out,
+                         BoostManifestMeta* meta_out) {
     legs_out.clear();
+    if (meta_out != nullptr) *meta_out = BoostManifestMeta{};
     if (path.empty()) return false;
     std::ifstream ifs(path);
     if (!ifs.is_open()) {
@@ -17142,146 +17882,205 @@ bool load_boost_manifest(const std::string& path, std::vector<BoostLegConfig>& l
             }
         }
     };
+    auto parse_opt_str = [&](size_t& p, std::string& dst) -> bool {
+        skip_ws(p);
+        if (p < text.size() && text.compare(p, 4, "null") == 0) {
+            p += 4;
+            dst.clear();
+            return true;
+        }
+        return parse_json_string(p, dst);
+    };
+    auto parse_number = [&](size_t& p, double& dst) -> bool {
+        skip_ws(p);
+        if (p < text.size() && text.compare(p, 4, "null") == 0) {
+            p += 4;
+            return true;
+        }
+        char* endp = nullptr;
+        const double val = std::strtod(text.c_str() + p, &endp);
+        if (endp == text.c_str() + p || !std::isfinite(val)) return false;
+        p = static_cast<size_t>(endp - text.c_str());
+        dst = val;
+        return true;
+    };
+    auto parse_bool = [&](size_t& p, bool& dst) -> bool {
+        skip_ws(p);
+        if (p < text.size() && text.compare(p, 4, "true") == 0) {
+            dst = true;
+            p += 4;
+            return true;
+        }
+        if (p < text.size() && text.compare(p, 5, "false") == 0) {
+            dst = false;
+            p += 5;
+            return true;
+        }
+        if (p < text.size() && text.compare(p, 4, "null") == 0) {
+            p += 4;
+            return true;
+        }
+        return false;
+    };
 
-    const size_t legs_key = text.find("\"legs\"");
-    if (legs_key == std::string::npos) {
-        std::cerr << "[ECHO IO] Boost manifest missing \"legs\" array: " << path << "\n";
+    size_t p = 0;
+    skip_ws(p);
+    if (p >= text.size() || text[p] != '{') {
+        std::cerr << "[ECHO IO] Boost manifest must be a JSON object: " << path << "\n";
         return false;
     }
-    size_t p = legs_key + 6;
-    skip_ws(p);
-    if (p >= text.size() || text[p] != ':') return false;
     ++p;
-    skip_ws(p);
-    if (p >= text.size() || text[p] != '[') return false;
-    ++p;
+    bool found_legs = false;
+    BoostManifestMeta local_meta{};
 
     while (p < text.size()) {
         skip_ws(p);
-        if (p >= text.size() || text[p] == ']') break;
+        if (p >= text.size() || text[p] == '}') {
+            if (p < text.size()) ++p;
+            break;
+        }
         if (text[p] == ',') { ++p; continue; }
-        if (text[p] != '{') return false;
+
+        std::string top_key;
+        if (!parse_json_string(p, top_key)) return false;
+        skip_ws(p);
+        if (p >= text.size() || text[p] != ':') return false;
         ++p;
+        skip_ws(p);
 
-        BoostLegConfig leg;
-        while (p < text.size()) {
-            skip_ws(p);
-            if (p >= text.size() || text[p] == '}') {
-                if (p < text.size()) ++p;
-                break;
+        if (top_key == "rapid_refresh_final_hour") {
+            if (!parse_bool(p, local_meta.rapid_refresh_final_hour)) return false;
+        } else if (top_key == "ecmwf_ens_nc" || top_key == "ecmwf_ens_path") {
+            std::string ens_p;
+            if (!parse_opt_str(p, ens_p)) return false;
+            if (!ens_p.empty() || local_meta.ecmwf_ens_path.empty()) {
+                local_meta.ecmwf_ens_path = std::move(ens_p);
             }
-            if (text[p] == ',') { ++p; continue; }
-
-            std::string key;
-            if (!parse_json_string(p, key)) return false;
-            skip_ws(p);
-            if (p >= text.size() || text[p] != ':') return false;
+        } else if (top_key == "ecmwf_ens_members") {
+            double v = 0.0;
+            if (!parse_number(p, v)) return false;
+            local_meta.ecmwf_ens_members = static_cast<int>(std::llround(v));
+        } else if (top_key == "ecmwf_ens_stride") {
+            double v = 0.0;
+            if (!parse_number(p, v)) return false;
+            local_meta.ecmwf_ens_stride = static_cast<int>(std::llround(v));
+        } else if (top_key == "legs") {
+            found_legs = true;
+            if (p >= text.size() || text[p] != '[') return false;
             ++p;
-            skip_ws(p);
-
-            auto parse_opt_str = [&](std::string& dst) -> bool {
-                if (p < text.size() && text.compare(p, 4, "null") == 0) {
-                    p += 4;
-                    dst.clear();
-                    return true;
+            while (p < text.size()) {
+                skip_ws(p);
+                if (p >= text.size() || text[p] == ']') {
+                    if (p < text.size()) ++p;
+                    break;
                 }
-                return parse_json_string(p, dst);
-            };
-            auto parse_number = [&](double& dst) -> bool {
-                if (p < text.size() && text.compare(p, 4, "null") == 0) {
-                    p += 4;
-                    return true;
-                }
-                char* endp = nullptr;
-                const double val = std::strtod(text.c_str() + p, &endp);
-                if (endp == text.c_str() + p || !std::isfinite(val)) return false;
-                p = static_cast<size_t>(endp - text.c_str());
-                dst = val;
-                return true;
-            };
+                if (text[p] == ',') { ++p; continue; }
+                if (text[p] != '{') return false;
+                ++p;
 
-            if (key == "duration_min") {
-                if (!parse_number(leg.duration_min)) return false;
-            } else if (key == "lh_iau_minutes") {
-                if (!parse_number(leg.lh_iau_minutes)) return false;
-            } else if (key == "obs_csv") {
-                if (!parse_opt_str(leg.obs_csv)) return false;
-            } else if (key == "mrms_goes") {
-                if (!parse_opt_str(leg.mrms_goes)) return false;
-            } else if (key == "fused_radar") {
-                if (!parse_opt_str(leg.fused_radar)) return false;
-            } else if (key == "lh_iau_radar") {
-                if (!parse_opt_str(leg.lh_iau_radar)) return false;
-            } else if (key == "lh_iau_radar_end") {
-                if (!parse_opt_str(leg.lh_iau_radar_end)) return false;
-            } else if (key == "lh_iau_radar_waypoints") {
-                leg.lh_iau_radar_waypoints.clear();
-                if (p < text.size() && text.compare(p, 4, "null") == 0) {
-                    p += 4;
-                } else if (p < text.size() && text[p] == '[') {
+                BoostLegConfig leg;
+                while (p < text.size()) {
+                    skip_ws(p);
+                    if (p >= text.size() || text[p] == '}') {
+                        if (p < text.size()) ++p;
+                        break;
+                    }
+                    if (text[p] == ',') { ++p; continue; }
+
+                    std::string key;
+                    if (!parse_json_string(p, key)) return false;
+                    skip_ws(p);
+                    if (p >= text.size() || text[p] != ':') return false;
                     ++p;
-                    while (p < text.size()) {
-                        skip_ws(p);
-                        if (p >= text.size() || text[p] == ']') {
-                            if (p < text.size()) ++p;
-                            break;
-                        }
-                        if (text[p] == ',') { ++p; continue; }
-                        if (text[p] == '"') {
-                            BoostLegConfig::RadarWaypoint wp;
-                            wp.time_min = -1.0;
-                            if (!parse_json_string(p, wp.path)) return false;
-                            if (!wp.path.empty()) leg.lh_iau_radar_waypoints.push_back(std::move(wp));
-                        } else if (text[p] == '{') {
+                    skip_ws(p);
+
+                    if (key == "duration_min") {
+                        if (!parse_number(p, leg.duration_min)) return false;
+                    } else if (key == "lh_iau_minutes") {
+                        if (!parse_number(p, leg.lh_iau_minutes)) return false;
+                    } else if (key == "obs_csv") {
+                        if (!parse_opt_str(p, leg.obs_csv)) return false;
+                    } else if (key == "mrms_goes") {
+                        if (!parse_opt_str(p, leg.mrms_goes)) return false;
+                    } else if (key == "fused_radar") {
+                        if (!parse_opt_str(p, leg.fused_radar)) return false;
+                    } else if (key == "lh_iau_radar") {
+                        if (!parse_opt_str(p, leg.lh_iau_radar)) return false;
+                    } else if (key == "lh_iau_radar_end") {
+                        if (!parse_opt_str(p, leg.lh_iau_radar_end)) return false;
+                    } else if (key == "ecmwf_ens_nc" || key == "ecmwf_ens_path") {
+                        if (!parse_opt_str(p, leg.ecmwf_ens_path)) return false;
+                    } else if (key == "rapid_refresh") {
+                        if (!parse_bool(p, leg.rapid_refresh)) return false;
+                    } else if (key == "lh_iau_radar_waypoints") {
+                        leg.lh_iau_radar_waypoints.clear();
+                        if (p < text.size() && text.compare(p, 4, "null") == 0) {
+                            p += 4;
+                        } else if (p < text.size() && text[p] == '[') {
                             ++p;
-                            BoostLegConfig::RadarWaypoint wp;
                             while (p < text.size()) {
                                 skip_ws(p);
-                                if (p >= text.size() || text[p] == '}') {
+                                if (p >= text.size() || text[p] == ']') {
                                     if (p < text.size()) ++p;
                                     break;
                                 }
                                 if (text[p] == ',') { ++p; continue; }
-                                std::string wkey;
-                                if (!parse_json_string(p, wkey)) return false;
-                                skip_ws(p);
-                                if (p >= text.size() || text[p] != ':') return false;
-                                ++p;
-                                skip_ws(p);
-                                if (wkey == "time_min") {
-                                    if (!parse_number(wp.time_min)) return false;
-                                } else if (wkey == "path") {
-                                    if (!parse_opt_str(wp.path)) return false;
+                                if (text[p] == '"') {
+                                    BoostLegConfig::RadarWaypoint wp;
+                                    wp.time_min = -1.0;
+                                    if (!parse_json_string(p, wp.path)) return false;
+                                    if (!wp.path.empty()) leg.lh_iau_radar_waypoints.push_back(std::move(wp));
+                                } else if (text[p] == '{') {
+                                    ++p;
+                                    BoostLegConfig::RadarWaypoint wp;
+                                    while (p < text.size()) {
+                                        skip_ws(p);
+                                        if (p >= text.size() || text[p] == '}') {
+                                            if (p < text.size()) ++p;
+                                            break;
+                                        }
+                                        if (text[p] == ',') { ++p; continue; }
+                                        std::string wkey;
+                                        if (!parse_json_string(p, wkey)) return false;
+                                        skip_ws(p);
+                                        if (p >= text.size() || text[p] != ':') return false;
+                                        ++p;
+                                        skip_ws(p);
+                                        if (wkey == "time_min") {
+                                            if (!parse_number(p, wp.time_min)) return false;
+                                        } else if (wkey == "path") {
+                                            if (!parse_opt_str(p, wp.path)) return false;
+                                        } else {
+                                            skip_json_value(p);
+                                        }
+                                    }
+                                    if (!wp.path.empty()) leg.lh_iau_radar_waypoints.push_back(std::move(wp));
                                 } else {
-                                    skip_json_value(p);
+                                    return false;
                                 }
                             }
-                            if (!wp.path.empty()) leg.lh_iau_radar_waypoints.push_back(std::move(wp));
                         } else {
                             return false;
                         }
+                    } else if (key == "use_fgat") {
+                        if (!parse_bool(p, leg.use_fgat)) return false;
+                    } else {
+                        skip_json_value(p);
                     }
-                } else {
-                    return false;
                 }
-            } else if (key == "use_fgat") {
-                if (text.compare(p, 4, "true") == 0) {
-                    leg.use_fgat = true;
-                    p += 4;
-                } else if (text.compare(p, 5, "false") == 0) {
-                    leg.use_fgat = false;
-                    p += 5;
-                } else {
-                    return false;
-                }
-            } else {
-                skip_json_value(p);
+                if (leg.duration_min < 0.0) leg.duration_min = 0.0;
+                legs_out.push_back(std::move(leg));
             }
+        } else {
+            skip_json_value(p);
         }
-        if (leg.duration_min < 0.0) leg.duration_min = 0.0;
-        legs_out.push_back(std::move(leg));
     }
 
+    if (!found_legs) {
+        std::cerr << "[ECHO IO] Boost manifest missing \"legs\" array: " << path << "\n";
+        return false;
+    }
+    if (meta_out != nullptr) *meta_out = std::move(local_meta);
     return !legs_out.empty();
 }
 

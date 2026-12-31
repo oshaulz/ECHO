@@ -422,6 +422,18 @@ struct Balanced3DVarConfig {
     const da::DualResEnVarOp* dual_res_op   = nullptr;
     double                    dual_res_beta = 0.0; // Dual-res ensemble weight in [0, 1]
 
+    // True 4D-DualRes-EnVar (coarse-grid multi-time obs-space covariance on FGAT legs)
+    bool   enable_dual_res_4d   = false;
+    double leg_duration_s       = 0.0;
+
+    // 2-Pass Multi-Scale Cascade controls (all default to legacy 1-pass 0-ULP behavior)
+    int    syn_stride_override  = 0;     // 0 = legacy auto (4 for >1M cells, else 1); >0 forces stride (e.g. 2 = 4 km)
+    int    nz_active            = 0;     // 0 = full grid.cfg.nz; >0 clamps active 3D levels to [1, nz] (e.g. 25)
+    bool   enable_stability_lz  = false; // Column-specific self-adjoint stability-aware L_z(PBLH, Ri_b)
+    bool   pass2_meso_mode      = false; // Mesoscale Pass 2: skip Psfc/geo/DualRes/VarBC, cosine top taper
+    double cascade_sfc_var_frac = 1.0;   // Variance-splitting factor alpha_sfc in (0, 1] (sigma_b *= sqrt(alpha))
+    double cascade_3d_var_frac  = 1.0;   // Variance-splitting factor alpha_3d in (0, 1] (sigma_b *= sqrt(alpha))
+
     // Optional caller-owned static 2D surface normalization & Thomas-factor cache across legs
     StaticSfcVarCache*        sfc_var_cache = nullptr;
 };
@@ -447,7 +459,71 @@ struct Balanced3DVarStats {
     int    outer_loops_run      = 0;    // Number of nonlinear outer loops executed
     int    n_huber_downweighted = 0;    // Observations smoothly down-weighted by Huber VarQC (w_i < 1.0)
     double cost_after_outer1    = 0.0;  // Variational cost J after outer loop 1
+    bool   used_dual_res_4d     = false; // True when 4D-DualRes-EnVar coarse obs-space op ran
 };
+
+// Configuration for 2-Pass Multi-Scale Cascade (HRRR/RTMA-style variance-split synoptic + mesoscale DA)
+struct MultiscaleCascadeConfig {
+    double sfc_var_frac_p1       = 0.65;    // Pass 1 synoptic surface variance fraction f_1
+    double sfc_var_frac_p2       = 0.35;    // Pass 2 mesoscale surface variance fraction f_2 (= 1 - f_1)
+    double trop3d_var_frac_p1    = 0.75;    // Pass 1 lower-trop 3D variance fraction f_1
+    double trop3d_var_frac_p2    = 0.25;    // Pass 2 lower-trop 3D variance fraction f_2 (= 1 - f_1)
+    double pass2_max_z_agl_m     = 4500.0;  // Max AGL height [m] for Pass 2 3D obs (VAD/ACARS/RAOB)
+    int    pass2_stride          = 2;       // Pass 2 3D horizontal stride (2 => 4 km on 2 km grid)
+    int    pass2_nz_active       = 25;      // Pass 2 active vertical levels (k=0..24, z <= ~4.72 km)
+    double pass2_sfc_horiz_loc_m = 22000.0; // Pass 2 native 2 km surface L_h [m]
+    double pass2_syn_horiz_loc_m = 32000.0; // Pass 2 4 km lower-trop 3D L_h [m]
+    double pass2_elev_barrier_m  = 180.0;   // Pass 2 surface/PBL elevation barrier scale [m]
+    double pass2_sfc_corr_rad_m  = 12000.0; // Pass 2 surface obs spatial correlation radius [m]
+    double pass2_ua_corr_rad_m   = 20000.0; // Pass 2 lower-trop 3D obs spatial correlation radius [m]
+    int    pass2_outer_loops     = 1;       // Pass 2 outer loops
+    int    pass2_max_cg_iters    = 45;      // Pass 2 max RPCG iterations
+    double pass2_cg_rel_tol      = 0.01;    // Pass 2 RPCG relative tolerance
+};
+
+// Build variance-split Pass 1 and Pass 2 Balanced3DVarConfig from a base config
+Balanced3DVarConfig make_pass1_cascade_config(
+    const Balanced3DVarConfig& base_cfg,
+    const MultiscaleCascadeConfig& mcfg = MultiscaleCascadeConfig{});
+Balanced3DVarConfig make_pass2_cascade_config(
+    const Balanced3DVarConfig& base_cfg,
+    const MultiscaleCascadeConfig& mcfg = MultiscaleCascadeConfig{});
+
+// Inflate Pass-1 observation errors by unresolved Pass-2 prior variance (sigma_{o,1}^2 = sigma_o^2 + sigma_{b2}^2)
+// for Pass-2-eligible obs (T2m/Q2m/U10m/V10m and lower-trop U3D/V3D/T3D/Theta3D/Qv3D with z_agl <= pass2_max_z_agl_m)
+// so Pass 1 + Pass 2 is mathematically free of obs-error double-counting.
+std::vector<da::Observation> prepare_pass1_variance_split_obs(
+    const Grid& grid,
+    const ReferenceState& ref,
+    const State& state,
+    const std::vector<da::Observation>& obs,
+    const Balanced3DVarConfig& base_cfg,
+    const MultiscaleCascadeConfig& mcfg = MultiscaleCascadeConfig{},
+    bool is_fgat = false);
+
+// Filter observations strictly to Pass 2 mesoscale subset (T2m/Q2m/U10m/V10m + lower-trop 3D obs <= pass2_max_z_agl_m;
+// excludes Psfc, ABI, MW_TB, GPSRO, IPW, AMV, and upper-level obs > pass2_max_z_agl_m).
+std::vector<da::Observation> filter_pass2_mesoscale_obs(
+    const Grid& grid,
+    const std::vector<da::Observation>& obs,
+    const MultiscaleCascadeConfig& mcfg = MultiscaleCascadeConfig{});
+
+// Build Pass-2 FGAT trajectory by filtering Pass-2-eligible obs from `traj_p1` (preserving original obs errors)
+// and shifting `yb_vals` by exact end-of-leg Pass-1 increment `dH^(1) = H(x^(1)(t_a)) - H(x^b(t_a))`.
+bool build_pass2_shifted_fgat_trajectory(
+    const Grid& grid,
+    const da::EnsembleObsTrajectory& traj_p1,
+    const da::EnsembleObsTrajectory& eval_before_p1,
+    const da::EnsembleObsTrajectory& eval_after_p1,
+    da::EnsembleObsTrajectory& traj_p2_out,
+    const MultiscaleCascadeConfig& mcfg = MultiscaleCascadeConfig{});
+
+// Evaluate H(state) for all observations in `obs` into an EnsembleObsTrajectory snapshot (for FGAT shift).
+da::EnsembleObsTrajectory evaluate_obs_trajectory_snapshot(
+    const Grid& grid,
+    const ReferenceState& ref,
+    const State& state,
+    const std::vector<da::Observation>& obs);
 
 // Deterministic Balanced GPU 3D-Var / Hybrid 3DEnVar / 4DEnVar (Gratton-Tshimanga monotone RPCG):
 // Jointly assimilates Psfc, T2m, Q2m, U10m, V10m, U3D, V3D, T3D, Theta3D, Qv3D, GPS-IPW, and
@@ -856,10 +932,32 @@ struct BoostLegConfig {
     std::vector<RadarWaypoint> lh_iau_radar_waypoints; // Optional sub-hourly LH-IAU radar waypoints
     double      lh_iau_minutes    = -1.0;  // LH-IAU duration [min] (<0 => min(duration_min, 15))
     bool        use_fgat          = true;  // Evaluate H(x(t_obs)) along trajectory before leg-end 3D-Var
+    bool        rapid_refresh     = false; // True for sub-hourly rapid-refresh legs (e.g., 30-min 02:30Z/03:00Z)
+    std::string ecmwf_ens_path;            // Optional per-leg coarse ensemble NetCDF override
 };
 
-// Parse JSON boost manifest: {"legs": [{duration_min, obs_csv, mrms_goes, fused_radar, lh_iau_radar, lh_iau_radar_end, lh_iau_minutes, use_fgat}]}
-bool load_boost_manifest(const std::string& path, std::vector<BoostLegConfig>& legs_out);
+// Optional top-level metadata parsed from boost_manifest.json (100% backward-compatible with v1 manifests)
+struct BoostManifestMeta {
+    bool        rapid_refresh_final_hour = false;
+    std::string ecmwf_ens_path;            // Parsed from "ecmwf_ens_nc" or "ecmwf_ens_path"
+    int         ecmwf_ens_members        = 0;
+    int         ecmwf_ens_stride         = 0;
+};
+
+// Scaling parameters for sub-hourly rapid-refresh legs (rapid_refresh || duration_min <= 35 min)
+struct RapidRefreshScale {
+    bool   is_rapid_refresh   = false;
+    double lh_iau_dth_scale   = 1.0;   // min(1.0, duration_min / 60.0)
+    double fgat_b_var_scale   = 1.0;   // sqrt(min(1.0, duration_min / 60.0))
+    double mrms_interm_weight = 0.55;  // 0.40 on rapid-refresh intermediate leg, 0.55 standard
+};
+
+RapidRefreshScale compute_rapid_refresh_scale(const BoostLegConfig& leg);
+
+// Parse JSON boost manifest: {"legs": [{duration_min, obs_csv, mrms_goes, fused_radar, lh_iau_radar, lh_iau_radar_end, lh_iau_minutes, use_fgat, rapid_refresh}], "ecmwf_ens_nc": ...}
+bool load_boost_manifest(const std::string& path,
+                         std::vector<BoostLegConfig>& legs_out,
+                         BoostManifestMeta* meta_out = nullptr);
 
 // Advance CaseMetadata solar clock and ISO-8601 valid_time_utc by delta_s seconds (used at boost -> forecast handoff).
 void advance_case_metadata_time(CaseMetadata& meta, double delta_s);

@@ -267,18 +267,25 @@ struct Tier1CLIOptions {
     std::string boost_manifest_path;
 
     // W5.2 Dual-Resolution Flow-Dependent Hybrid EnVar (0 B VRAM when off!)
-    bool        enable_dual_res_envar = false;
-    double      dual_res_beta         = 0.5;
-    int         dual_res_stride       = 5;
-    int         dual_res_members      = 24;
+    bool        enable_dual_res_envar     = false;
+    bool        enable_dual_res_4d        = true;
+    double      dual_res_beta             = 0.5;
+    int         dual_res_stride           = 5;
+    int         dual_res_members          = 24;
+    bool        dual_res_stride_explicit  = false;
+    bool        dual_res_members_explicit = false;
     std::string dual_res_geps_path;
 
+    // 2-Pass Multi-Scale Cascade (opt-in; default false keeps legacy 1-pass 0-ULP intact)
+    bool        enable_multiscale_da      = false;
+    bool        cloud_before_pass2        = true;
+
     // W5.4 / W5.5 Terrain/Coast B & Multi-Outer-Loop Huber VarQC
-    double      var_topo_scale_m      = 350.0;
-    bool        var_coast_block       = true;
-    int         var_outer_loops       = 2;
-    bool        varqc_huber           = true;
-    double      varqc_huber_c         = 2.5;
+    double      var_topo_scale_m          = 350.0;
+    bool        var_coast_block           = true;
+    int         var_outer_loops           = 2;
+    bool        varqc_huber               = true;
+    double      varqc_huber_c             = 2.5;
 };
 
 void configure_3dvar_from_cli(const Tier1CLIOptions& t1,
@@ -293,8 +300,9 @@ void configure_3dvar_from_cli(const Tier1CLIOptions& t1,
     vcfg.varqc_huber      = t1.varqc_huber;
     vcfg.varqc_huber_c    = t1.varqc_huber_c;
     if (t1.enable_dual_res_envar && dual_res_op != nullptr && t1.dual_res_beta > 0.0) {
-        vcfg.dual_res_op   = dual_res_op;
-        vcfg.dual_res_beta = t1.dual_res_beta;
+        vcfg.dual_res_op        = dual_res_op;
+        vcfg.dual_res_beta      = t1.dual_res_beta;
+        vcfg.enable_dual_res_4d = t1.enable_dual_res_4d;
     }
 }
 
@@ -369,66 +377,77 @@ void init_optional_dual_res_envar(const echo::Grid& grid,
     op->initialize(dcfg, z_lev, lm_s, ht_s);
 
     bool loaded_geps = false;
+    int loaded_nt = 1;
     if (!t1.dual_res_geps_path.empty()) {
-        echo::da::CoarseEnsembleMembers geps_mem;
-        if (echo::da::CoarseEnsembleStepper::load_geps_ensemble_netcdf(
-                t1.dual_res_geps_path, n_mem, nz, ny_c, nx_c, geps_mem)) {
-            // Convert GEPS surface pressure from Pascals (> 1000 Pa) to dimensionless Exner pi
-            // so xp_psfc_ matches VarPhys::f3(0, 0, ...) Exner units in apply_B_ens_dual_packed5!
-            auto g_ps = geps_mem.psfc;
-            const int g_ne = g_ps.extent_int(0);
-            double max_ps = 0.0;
-            Kokkos::parallel_reduce(
-                "main.dualres_geps_psmax",
-                echo::make_policy_3d({0, 0, 0}, {g_ne, ny_c, nx_c}),
-                KOKKOS_LAMBDA(int m, int jc, int ic, double& lmax) {
-                    const double v = static_cast<double>(g_ps(m, jc, ic));
-                    if (v > lmax) lmax = v;
-                },
-                Kokkos::Max<double>(max_ps));
-            if (max_ps > 1000.0) {
-                const double p0_d  = double(echo::phys::p0);
-                const double rd_cp = double(echo::phys::Rd) / double(echo::phys::cp);
-                Kokkos::parallel_for(
-                    "main.dualres_geps_ps2pi",
-                    echo::make_policy_3d({0, 0, 0}, {g_ne, ny_c, nx_c}),
-                    KOKKOS_LAMBDA(int m, int jc, int ic) {
-                        const double ps_pa = Kokkos::max(1000.0, static_cast<double>(g_ps(m, jc, ic)));
-                        g_ps(m, jc, ic) = static_cast<echo::Real>(Kokkos::pow(ps_pa / p0_d, rd_cp));
-                    });
-            }
-            // P13-DA2: Convert GEPS sensible temperature T [K] -> potential temperature theta = T / pi_bar
-            // and rotate Earth-relative (u, v) -> LCC grid-relative before build_perturbations.
-            {
-                auto g_T = geps_mem.T;
-                auto g_u = geps_mem.u;
-                auto g_v = geps_mem.v;
-                auto pib = ref.pi_bar;
-                auto lon_v = grid.lon;
-                const auto proj = grid.proj;
-                const bool rot_lcc = grid.cfg.enable_map_factors;
-                Kokkos::parallel_for(
-                    "main.dualres_geps_t2th_rot",
-                    echo::make_policy_4d({0, 0, 0, 0}, {g_ne, nz, ny_c, nx_c}),
-                    KOKKOS_LAMBDA(int m, int k, int jc, int ic) {
-                        const int gj = ng + Kokkos::min(ny - 1, (jc * ny) / ny_c);
-                        const int gi = ng + Kokkos::min(nx - 1, (ic * nx) / nx_c);
-                        const double pi_k = Kokkos::max(0.05, static_cast<double>(pib(k, gj, gi)));
-                        g_T(m, k, jc, ic) = static_cast<echo::Real>(static_cast<double>(g_T(m, k, jc, ic)) / pi_k);
-                        if (rot_lcc) {
-                            echo::Real ug = echo::Real(0.0), vg = echo::Real(0.0);
-                            proj.earth_to_grid_wind(g_u(m, k, jc, ic), g_v(m, k, jc, ic),
-                                                    static_cast<double>(lon_v(gj, gi)), ug, vg);
-                            g_u(m, k, jc, ic) = ug;
-                            g_v(m, k, jc, ic) = vg;
-                        }
-                    });
-            }
-            op->build_perturbations(geps_mem);
+        std::vector<double> ens_times_s;
+        if (op->load_ensemble_netcdf_streaming(t1.dual_res_geps_path, grid, ref, n_mem, ens_times_s)) {
             loaded_geps = true;
+            loaded_nt = std::max(1, static_cast<int>(ens_times_s.size()));
+            std::cout << "  DualResNC : Streamed '" << t1.dual_res_geps_path << "' ("
+                      << op->nx_c() << "x" << op->ny_c() << "x" << nz
+                      << ", M=" << op->n_ens() << ", nt=" << loaded_nt
+                      << ", 4D=" << (op->has_4d_endpoints() ? "READY" : "3D") << ")\n";
         } else {
-            std::cerr << "[DualRes-EnVar] Warning: could not load GEPS file '" << t1.dual_res_geps_path
-                      << "'; falling back to CoarseEnsembleStepper background perturbations.\n";
+            echo::da::CoarseEnsembleMembers geps_mem;
+            if (echo::da::CoarseEnsembleStepper::load_geps_ensemble_netcdf(
+                    t1.dual_res_geps_path, n_mem, nz, ny_c, nx_c, geps_mem)) {
+                // Convert GEPS surface pressure from Pascals (> 1000 Pa) to dimensionless Exner pi
+                // so xp_psfc_ matches VarPhys::f3(0, 0, ...) Exner units in apply_B_ens_dual_packed5!
+                auto g_ps = geps_mem.psfc;
+                const int g_ne = g_ps.extent_int(0);
+                double max_ps = 0.0;
+                Kokkos::parallel_reduce(
+                    "main.dualres_geps_psmax",
+                    echo::make_policy_3d({0, 0, 0}, {g_ne, ny_c, nx_c}),
+                    KOKKOS_LAMBDA(int m, int jc, int ic, double& lmax) {
+                        const double v = static_cast<double>(g_ps(m, jc, ic));
+                        if (v > lmax) lmax = v;
+                    },
+                    Kokkos::Max<double>(max_ps));
+                if (max_ps > 1000.0) {
+                    const double p0_d  = double(echo::phys::p0);
+                    const double rd_cp = double(echo::phys::Rd) / double(echo::phys::cp);
+                    Kokkos::parallel_for(
+                        "main.dualres_geps_ps2pi",
+                        echo::make_policy_3d({0, 0, 0}, {g_ne, ny_c, nx_c}),
+                        KOKKOS_LAMBDA(int m, int jc, int ic) {
+                            const double ps_pa = Kokkos::max(1000.0, static_cast<double>(g_ps(m, jc, ic)));
+                            g_ps(m, jc, ic) = static_cast<echo::Real>(Kokkos::pow(ps_pa / p0_d, rd_cp));
+                        });
+                }
+                // P13-DA2: Convert GEPS sensible temperature T [K] -> potential temperature theta = T / pi_bar
+                // and rotate Earth-relative (u, v) -> LCC grid-relative before build_perturbations.
+                {
+                    auto g_T = geps_mem.T;
+                    auto g_u = geps_mem.u;
+                    auto g_v = geps_mem.v;
+                    auto pib = ref.pi_bar;
+                    auto lon_v = grid.lon;
+                    const auto proj = grid.proj;
+                    const bool rot_lcc = grid.cfg.enable_map_factors;
+                    Kokkos::parallel_for(
+                        "main.dualres_geps_t2th_rot",
+                        echo::make_policy_4d({0, 0, 0, 0}, {g_ne, nz, ny_c, nx_c}),
+                        KOKKOS_LAMBDA(int m, int k, int jc, int ic) {
+                            const int gj = ng + Kokkos::min(ny - 1, (jc * ny) / ny_c);
+                            const int gi = ng + Kokkos::min(nx - 1, (ic * nx) / nx_c);
+                            const double pi_k = Kokkos::max(0.05, static_cast<double>(pib(k, gj, gi)));
+                            g_T(m, k, jc, ic) = static_cast<echo::Real>(static_cast<double>(g_T(m, k, jc, ic)) / pi_k);
+                            if (rot_lcc) {
+                                echo::Real ug = echo::Real(0.0), vg = echo::Real(0.0);
+                                proj.earth_to_grid_wind(g_u(m, k, jc, ic), g_v(m, k, jc, ic),
+                                                        static_cast<double>(lon_v(gj, gi)), ug, vg);
+                                g_u(m, k, jc, ic) = ug;
+                                g_v(m, k, jc, ic) = vg;
+                            }
+                        });
+                }
+                op->build_perturbations(geps_mem);
+                loaded_geps = true;
+            } else {
+                std::cerr << "[DualRes-EnVar] Warning: could not load ensemble file '" << t1.dual_res_geps_path
+                          << "'; falling back to CoarseEnsembleStepper background perturbations.\n";
+            }
         }
     }
     if (!loaded_geps) {
@@ -465,12 +484,13 @@ void init_optional_dual_res_envar(const echo::Grid& grid,
             stepper_out = std::move(stepper);
         }
     }
-    const auto vram = echo::da::compute_vram_budget_breakdown(
-        nx_c, ny_c, nz, op->n_ens(), sizeof(echo::StorageReal) == 2);
-    std::cout << "  DualRes   : Active (" << nx_c << "x" << ny_c << "x" << nz
+    const double vram_gib = static_cast<double>(op->allocated_vram_bytes()) / (1024.0 * 1024.0 * 1024.0);
+    std::cout << "  DualRes   : Active (" << op->nx_c() << "x" << op->ny_c() << "x" << nz
               << " -> " << nx_s << "x" << ny_s << ", M=" << op->n_ens()
+              << ", nt=" << loaded_nt
               << ", beta=" << std::fixed << std::setprecision(2) << t1.dual_res_beta
-              << ", VRAM=" << std::setprecision(3) << vram.total_gib() << " GiB)\n";
+              << ", 4D=" << (t1.enable_dual_res_4d ? "ON" : "OFF")
+              << ", VRAM=" << std::setprecision(3) << vram_gib << " GiB)\n";
     op_out = std::move(op);
 }
 
@@ -748,11 +768,16 @@ void print_usage() {
               << "  --spec-nudge-tau <S>  Spectral nudging relaxation timescale [s] (default: 3600; enables nudging)\n"
               << "  --spec-nudge-per-member  Nudge each ensemble member individually instead of ensemble-mean-only\n"
               << "  --hybrid-envar <beta> Hybrid 3D/4D-EnVar ensemble covariance weight beta in [0, 1]\n"
-              << "  --dual-res-envar      Enable W5.2 Dual-Resolution 10-12km->2km Hybrid EnVar (0 B VRAM when off)\n"
+              << "  --dual-res-envar      Enable W5.2 Dual-Resolution 10-20km->2km Hybrid EnVar (0 B VRAM when off)\n"
               << "  --dual-res-beta <B>   Dual-Res ensemble covariance weight beta in [0, 1] (default: 0.5)\n"
-              << "  --dual-res-stride <S> Dual-Res coarse stride 5 (10 km) or 6 (12 km) (default: 5)\n"
+              << "  --dual-res-stride <S> Dual-Res coarse stride 5..10 (default: 5; auto-matched from NetCDF)\n"
               << "  --dual-res-members <N> Dual-Res coarse ensemble member count (default: 24)\n"
-              << "  --dual-res-geps <f>   Optional GEPS coarse ensemble NetCDF-4 for Dual-Res EnVar\n"
+              << "  --dual-res-ens-nc <f> Coarse ECMWF ENS / GEPS NetCDF-4 for streaming 3D/4D DualRes-EnVar\n"
+              << "  --dual-res-geps <f>   Alias for --dual-res-ens-nc\n"
+              << "  --dual-res-4d / --no-dual-res-4d  Toggle true 4D-DualRes-EnVar on FGAT legs (default: ON)\n"
+              << "  --multiscale-da       Enable 2-Pass Multi-Scale Cascade (Pass 1 synoptic + Pass 2 mesoscale)\n"
+              << "  --multiscale-cascade  Alias for --multiscale-da\n"
+              << "  --cloud-before-pass2 / --no-cloud-before-pass2  Run CloudDA before Pass 2 when cascade ON (default: ON)\n"
               << "  --var-topo-scale <m>  W5.4 3D-Var terrain-difference correlation scale [m] (default: 300; <=0 off)\n"
               << "  --no-var-coast-block  Disable W5.4 strict land/water coastline blocking in 3D-Var\n"
               << "  --var-outer-loops <N> W5.5 3D-Var nonlinear outer loops (default: 2)\n"
@@ -1218,31 +1243,68 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     std::string boost_last_mrms_goes;
     if (!t1.boost_manifest_path.empty()) {
         std::vector<echo::io::BoostLegConfig> boost_legs;
-        if (!echo::io::load_boost_manifest(t1.boost_manifest_path, boost_legs)) {
+        echo::io::BoostManifestMeta boost_meta{};
+        if (!echo::io::load_boost_manifest(t1.boost_manifest_path, boost_legs, &boost_meta)) {
             std::cerr << "[ECHO] Failed to load boost manifest: " << t1.boost_manifest_path << "\n";
             return 1;
         }
+        Tier1CLIOptions boost_t1 = t1;
+        if (boost_t1.dual_res_geps_path.empty() && !boost_meta.ecmwf_ens_path.empty()) {
+            boost_t1.dual_res_geps_path = boost_meta.ecmwf_ens_path;
+            if (!boost_t1.dual_res_stride_explicit && boost_meta.ecmwf_ens_stride >= 2) {
+                boost_t1.dual_res_stride = boost_meta.ecmwf_ens_stride;
+            }
+            if (!boost_t1.dual_res_members_explicit && boost_meta.ecmwf_ens_members >= 2) {
+                boost_t1.dual_res_members = boost_meta.ecmwf_ens_members;
+            }
+        }
         std::cout << "\n[Boost Period] Running " << boost_legs.size()
-                  << " causal in-process pre-forecast legs from " << t1.boost_manifest_path << "\n";
+                  << " causal in-process pre-forecast legs from " << t1.boost_manifest_path;
+        if (boost_t1.enable_multiscale_da) {
+            std::cout << " [2-Pass Multiscale Cascade"
+                      << (boost_t1.cloud_before_pass2 ? " + CloudDA-before-Pass2" : "") << "]";
+        }
+        std::cout << "\n";
         dycore.import_from_state(*state);
 
-        // Persist DualRes-EnVar operator, CoarseEnsembleStepper & static 2D surface norm cache
+        // Persist DualRes-EnVar operator, CoarseEnsembleStepper & static 2D surface norm caches
         // across boost legs (all freed before free forecast starts -> 0 B extra free-forecast VRAM).
         std::unique_ptr<echo::da::DualResEnVarOp> boost_dual_op;
         std::unique_ptr<echo::da::CoarseEnsembleStepper> boost_dual_stepper;
         echo::io::StaticSfcVarCache boost_sfc_cache;
+        echo::io::StaticSfcVarCache boost_sfc_cache_p2;
+        const echo::io::MultiscaleCascadeConfig cascade_cfg{};
 
         for (size_t lidx = 0; lidx < boost_legs.size(); ++lidx) {
             const auto& leg = boost_legs[lidx];
+            const auto rr = echo::io::compute_rapid_refresh_scale(leg);
             const double leg_dur_s = std::max(0.0, leg.duration_min * 60.0);
             const int leg_steps = std::max(0, static_cast<int>(std::llround(leg_dur_s / dt)));
+            const double leg_start_t_s = state->sim_time_s;
             std::cout << "  [Boost Leg " << (lidx + 1) << "/" << boost_legs.size()
                       << "] duration=" << std::fixed << std::setprecision(1) << leg.duration_min
                       << " min (" << leg_steps << " steps), fgat=" << (leg.use_fgat ? "ON" : "OFF");
+            if (rr.is_rapid_refresh) std::cout << ", rapid_refresh=ON";
             if (!leg.obs_csv.empty()) std::cout << ", obs=" << leg.obs_csv;
             if (!leg.mrms_goes.empty()) std::cout << ", mrms=" << leg.mrms_goes;
             if (!leg.lh_iau_radar.empty()) std::cout << ", lh_iau=" << leg.lh_iau_radar;
             std::cout << "\n" << std::flush;
+
+            // Ensure DualRes operator is ready BEFORE leg integration so Mode B can snapshot t_start
+            Tier1CLIOptions leg_t1 = boost_t1;
+            if (!leg.ecmwf_ens_path.empty()) {
+                leg_t1.dual_res_geps_path = leg.ecmwf_ens_path;
+            }
+            if (leg_t1.enable_dual_res_envar && leg_t1.dual_res_beta > 1.0e-12) {
+                const bool need_fine_refresh =
+                    (boost_dual_op && !boost_dual_stepper && leg_t1.dual_res_geps_path.empty());
+                if (!boost_dual_op || need_fine_refresh) {
+                    init_optional_dual_res_envar(*grid, *ref, *state, leg_t1, boost_dual_op, boost_dual_stepper);
+                }
+                if (boost_dual_stepper && boost_dual_op && leg_dur_s > 0.0) {
+                    boost_dual_op->snapshot_start_endpoint();
+                }
+            }
 
             std::vector<echo::da::Observation> leg_obs;
             echo::da::EnsembleObsTrajectory fgat_traj;
@@ -1291,6 +1353,9 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                     lh_cfg.strat_qv_cold_only      = true;
                     lh_cfg.max_cum_dth_k           = 0.65;
                 }
+                if (rr.is_rapid_refresh) {
+                    lh_cfg.max_cum_dth_k *= rr.lh_iau_dth_scale;
+                }
                 bool loaded_end = false;
                 bool lh_ok = false;
                 if (has_leg_waypoints) {
@@ -1325,6 +1390,9 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                               << (leg_lh_iau.duration_s() / 60.0) << " min, echo_cells="
                               << leg_lh_iau.num_echo_cells() << ", moving_end="
                               << (loaded_end ? "ON" : "OFF");
+                    if (rr.is_rapid_refresh) {
+                        std::cout << ", dth_cap=" << std::setprecision(3) << lh_cfg.max_cum_dth_k << " K";
+                    }
                     if (leg_lh_iau.num_waypoints() >= 3u) {
                         std::cout << ", waypoints=" << leg_lh_iau.num_waypoints();
                     }
@@ -1353,15 +1421,67 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 }
             }
             leg_lh_iau = echo::io::RadarLatentHeatingIAU{};  // Release LH-IAU buffers before leg-end DA
+            const double leg_end_t_s = state->sim_time_s;
 
-            // Refresh steering winds & advance persistent CoarseEnsembleStepper perturbations across boost legs
+            // Refresh steering winds, advance CoarseEnsembleStepper & configure 4D-DualRes leg window
             if (boost_dual_stepper && boost_dual_op && leg_dur_s > 0.0) {
                 boost_dual_stepper->refresh_bg_winds(*grid, *state);
                 boost_dual_stepper->step(leg_dur_s);
                 boost_dual_stepper->bind_to_operator(*boost_dual_op);
             }
+            if (boost_dual_op) {
+                boost_dual_op->set_leg_4d_window(leg_start_t_s, leg_end_t_s);
+            }
 
-            // Leg-end balanced 3D-Var with exact FGAT innovations (updates VarBC in memory!)
+            // Helper lambda for Pass-A MRMS + Pass-B GriddedDA + CloudDA (reused in both legacy & cascade ordering)
+            auto run_leg_radar_and_cloud_da = [&]() {
+                const bool leg_has_rad_or_cld = (!leg.mrms_goes.empty() || !leg.fused_radar.empty() ||
+                                                 enable_cloud_analysis || has_cloud_obs(leg_obs));
+                PreRadarScreenSnap leg_pr_snap;
+                if (leg_has_rad_or_cld && mcfg.enable_surface) {
+                    leg_pr_snap = snapshot_pre_radar_screen(*state);
+                }
+                bool leg_rad_mod = false;
+                if (!leg.mrms_goes.empty()) {
+                    echo::io::FusedRadarConfig mcfg_rad;
+                    const bool is_warm_leg = (warm_started || lidx > 0);
+                    mcfg_rad.nudge_weight =
+                        (!is_warm_leg) ? 0.85
+                                       : ((lidx + 1 < boost_legs.size()) ? rr.mrms_interm_weight : 0.52);
+                    if (is_warm_leg) {
+                        mcfg_rad.stratiform_qv_weight = 0.0;
+                        mcfg_rad.core_qv_weight       = 0.25;
+                    }
+                    mcfg_rad.clear_air_z_min_m   = 800.0;
+                    mcfg_rad.clear_air_qv_cap_rh = 0.85;
+                    if (echo::io::apply_fused_radar_nudging(leg.mrms_goes, *grid, *ref, mcfg_rad, *state)) {
+                        leg_rad_mod = true;
+                    }
+                }
+                if (!leg.fused_radar.empty()) {
+                    echo::io::GriddedDAConfig gda_cfg;
+                    gda_cfg.projection_dt_s         = dt;
+                    gda_cfg.enable_sup1_prior_blend = leg_t1.cmra_sup1_blend;
+                    echo::io::GriddedDAStats gda_st;
+                    if (echo::io::apply_gridded_radar_da(
+                            leg.fused_radar, *grid, *ref, gda_cfg, *state, &dycore.helmholtz(), &gda_st,
+                            &dycore.scratch_rhs(), &dycore.scratch_dphi())) {
+                        leg_rad_mod = true;
+                    }
+                }
+                if (run_cloud_analysis_if_enabled(*grid, *ref, leg.mrms_goes, leg.fused_radar, leg_obs,
+                                                  enable_cloud_analysis, *state)) {
+                    leg_rad_mod = true;
+                }
+                if (leg_rad_mod && mcfg.enable_surface) {
+                    sync_surface_preserving_untouched(*grid, *ref, mcfg, leg_pr_snap, *state);
+                }
+            };
+
+            const bool run_cascade_leg = (leg_t1.enable_multiscale_da && !leg_obs.empty());
+            const bool cloud_before_p2_leg = (run_cascade_leg && leg_t1.cloud_before_pass2);
+
+            // Leg-end balanced 3D-Var / 4D-DualRes-EnVar (1-pass legacy OR 2-Pass Multi-Scale Cascade)
             if (!leg_obs.empty()) {
                 const bool use_fgat_now = (leg.use_fgat && fgat_traj.n_obs > 0 && fgat_traj.count_recorded() > 0);
                 echo::View3D<echo::Real> b_t2m, b_q2m, b_thp0;
@@ -1371,16 +1491,14 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                     b_sfc_snap = snapshot_soil0_skin(*state);
                     b_thp0 = snapshot_k0_thp(*state);
                 }
+
                 echo::io::Balanced3DVarConfig vcfg{};
-                if (t1.enable_dual_res_envar && t1.dual_res_beta > 1.0e-12) {
-                    const bool need_fine_refresh =
-                        (boost_dual_op && !boost_dual_stepper && t1.dual_res_geps_path.empty());
-                    if (!boost_dual_op || need_fine_refresh) {
-                        init_optional_dual_res_envar(*grid, *ref, *state, t1, boost_dual_op, boost_dual_stepper);
-                    }
+                configure_3dvar_from_cli(leg_t1, vcfg, boost_dual_op.get());
+                vcfg.leg_duration_s = leg_dur_s;
+                if (rr.is_rapid_refresh) {
+                    vcfg.fgat_syn_b_scale *= rr.fgat_b_var_scale;
+                    vcfg.fgat_sfc_b_scale *= rr.fgat_b_var_scale;
                 }
-                configure_3dvar_from_cli(t1, vcfg, boost_dual_op.get());
-                vcfg.sfc_var_cache = &boost_sfc_cache;
                 const bool cold_varbc_spinup = (!warm_started && !varbc_loaded && lidx <= 3);
                 if (cold_varbc_spinup) {
                     vcfg.varbc_cycle_std_scale = 0.50;
@@ -1392,11 +1510,86 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                     }
                 }
                 const echo::State* ens_bg_ptr = (n_ens >= 2 && vcfg.hybrid_beta > 0.0) ? state.get() : nullptr;
-                echo::io::Balanced3DVarStats vstats{};
-                const int n_ass = echo::io::apply_balanced_3dvar_deterministic(
-                    *grid, *ref, leg_obs, *state, &dycore.helmholtz(), vcfg, &vstats,
-                    &dycore.scratch_rhs(), &dycore.scratch_dphi(),
-                    ens_bg_ptr, use_fgat_now ? &fgat_traj : nullptr, &varbc_state);
+
+                int n_ass_tot = 0;
+                if (!run_cascade_leg) {
+                    // Legacy 1-pass ordering (0-ULP preserved when --multiscale-da is OFF)
+                    vcfg.sfc_var_cache = &boost_sfc_cache;
+                    echo::io::Balanced3DVarStats vstats{};
+                    n_ass_tot = echo::io::apply_balanced_3dvar_deterministic(
+                        *grid, *ref, leg_obs, *state, &dycore.helmholtz(), vcfg, &vstats,
+                        &dycore.scratch_rhs(), &dycore.scratch_dphi(),
+                        ens_bg_ptr, use_fgat_now ? &fgat_traj : nullptr, &varbc_state);
+                    if (n_ass_tot > 0 && (vstats.n_abi_used > 0 || vstats.n_mw_used > 0) && leg_t1.enable_varbc) {
+                        varbc_updated = true;
+                        save_varbc_now("boost-leg");
+                    }
+                } else {
+                    // 2-Pass Multi-Scale Cascade:
+                    //   Pass 1 (synoptic + ABI/ATMS/UA/IPW + 4D-DualRes-EnVar, variance-split)
+                    //   -> optional Pass-A/B + CloudDA BEFORE Pass 2 (cloud-consistent screen state)
+                    //   -> Pass 2 (native 2 km sfc + 4 km lower-trop PBL with stability-aware L_z)
+                    echo::io::Balanced3DVarConfig vcfg_p1 = echo::io::make_pass1_cascade_config(vcfg, cascade_cfg);
+                    vcfg_p1.sfc_var_cache = &boost_sfc_cache;
+
+                    echo::da::EnsembleObsTrajectory eval_before_p1;
+                    echo::da::EnsembleObsTrajectory fgat_traj_p1;
+                    std::vector<echo::da::Observation> p1_obs;
+                    if (use_fgat_now) {
+                        eval_before_p1 = echo::io::evaluate_obs_trajectory_snapshot(*grid, *ref, *state, fgat_traj.obs_host);
+                        fgat_traj_p1 = fgat_traj;
+                        fgat_traj_p1.obs_host = echo::io::prepare_pass1_variance_split_obs(
+                            *grid, *ref, *state, fgat_traj.obs_host, vcfg, cascade_cfg, /*is_fgat=*/true);
+                    } else {
+                        p1_obs = echo::io::prepare_pass1_variance_split_obs(
+                            *grid, *ref, *state, leg_obs, vcfg, cascade_cfg, /*is_fgat=*/false);
+                    }
+
+                    echo::io::Balanced3DVarStats vstats_p1{};
+                    const int n_ass_p1 = echo::io::apply_balanced_3dvar_deterministic(
+                        *grid, *ref, use_fgat_now ? leg_obs : p1_obs, *state, &dycore.helmholtz(),
+                        vcfg_p1, &vstats_p1, &dycore.scratch_rhs(), &dycore.scratch_dphi(),
+                        ens_bg_ptr, use_fgat_now ? &fgat_traj_p1 : nullptr, &varbc_state);
+                    n_ass_tot += n_ass_p1;
+                    if (n_ass_p1 > 0 && (vstats_p1.n_abi_used > 0 || vstats_p1.n_mw_used > 0) && leg_t1.enable_varbc) {
+                        varbc_updated = true;
+                        save_varbc_now("boost-leg");
+                    }
+                    fgat_traj_p1 = echo::da::EnsembleObsTrajectory{};
+
+                    // CloudDA-Before-Pass2: run Pass-A MRMS + Pass-B GriddedDA + CloudDA BEFORE Pass 2
+                    // so Pass 2 T2m/Q2m is 100% self-consistent with analyzed cloud radiative state!
+                    if (cloud_before_p2_leg) {
+                        run_leg_radar_and_cloud_da();
+                    }
+
+                    echo::io::Balanced3DVarConfig vcfg_p2 = echo::io::make_pass2_cascade_config(vcfg, cascade_cfg);
+                    vcfg_p2.sfc_var_cache = &boost_sfc_cache_p2;
+                    echo::io::Balanced3DVarStats vstats_p2{};
+                    int n_ass_p2 = 0;
+                    if (use_fgat_now) {
+                        auto eval_after_p1 = echo::io::evaluate_obs_trajectory_snapshot(*grid, *ref, *state, fgat_traj.obs_host);
+                        echo::da::EnsembleObsTrajectory fgat_traj_p2;
+                        if (echo::io::build_pass2_shifted_fgat_trajectory(
+                                *grid, fgat_traj, eval_before_p1, eval_after_p1, fgat_traj_p2, cascade_cfg) &&
+                            fgat_traj_p2.count_recorded() > 0) {
+                            n_ass_p2 = echo::io::apply_balanced_3dvar_deterministic(
+                                *grid, *ref, fgat_traj_p2.obs_host, *state, &dycore.helmholtz(),
+                                vcfg_p2, &vstats_p2, &dycore.scratch_rhs(), &dycore.scratch_dphi(),
+                                nullptr, &fgat_traj_p2, nullptr);
+                        }
+                    } else {
+                        auto p2_obs = echo::io::filter_pass2_mesoscale_obs(*grid, leg_obs, cascade_cfg);
+                        if (!p2_obs.empty()) {
+                            n_ass_p2 = echo::io::apply_balanced_3dvar_deterministic(
+                                *grid, *ref, p2_obs, *state, &dycore.helmholtz(),
+                                vcfg_p2, &vstats_p2, &dycore.scratch_rhs(), &dycore.scratch_dphi(),
+                                nullptr, nullptr, nullptr);
+                        }
+                    }
+                    n_ass_tot += n_ass_p2;
+                }
+
                 if (cold_varbc_spinup) {
                     for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
                         varbc_state.bg_std[c][0] = 1.0;
@@ -1405,73 +1598,30 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                         varbc_state.bg_std[c][3] = 0.5;
                     }
                 }
-                if (n_ass > 0) {
-                    if ((vstats.n_abi_used > 0 || vstats.n_mw_used > 0) && t1.enable_varbc) {
-                        varbc_updated = true;
-                        save_varbc_now("boost-leg");
+                if (n_ass_tot > 0 && mcfg.enable_surface) {
+                    restore_soil0_skin(b_sfc_snap, *state);
+                    if (enable_caldas_soil_da) {
+                        echo::View3D<echo::Real> d_t2, d_q2;
+                        compute_screen_inc(*grid, b_t2m, b_q2m, *state, d_t2, d_q2);
+                        const double cur_utc_hr = (mcfg.start_utc_seconds + state->sim_time_s) / 3600.0;
+                        auto leg_p1h = compute_precip_delta_mm(*state, leg_p0_mm);
+                        auto cst = echo::io::apply_caldas_soil_moisture_feedback(
+                            *grid, *ref, d_t2, d_q2, *state, leg_p1h,
+                            echo::Real(0.10), echo::Real(0.36), mcfg.start_day_of_year, cur_utc_hr);
+                        std::cout << "    CaLDAS  : Updated " << cst.n_thermal_cols
+                                  << " thermal cols, " << cst.n_soil_cols << " q_soil cols"
+                                  << " (noct=" << cst.n_noct_soil_cols << ")\n";
+                    } else {
+                        echo::io::couple_soil_from_bg_thp0(*grid, *ref, b_thp0, *state, 1.0);
                     }
-                    if (mcfg.enable_surface) {
-                        restore_soil0_skin(b_sfc_snap, *state);
-                        if (enable_caldas_soil_da) {
-                            echo::View3D<echo::Real> d_t2, d_q2;
-                            compute_screen_inc(*grid, b_t2m, b_q2m, *state, d_t2, d_q2);
-                            const double cur_utc_hr = (mcfg.start_utc_seconds + state->sim_time_s) / 3600.0;
-                            auto leg_p1h = compute_precip_delta_mm(*state, leg_p0_mm);
-                            auto cst = echo::io::apply_caldas_soil_moisture_feedback(
-                                *grid, *ref, d_t2, d_q2, *state, leg_p1h,
-                                echo::Real(0.10), echo::Real(0.36), mcfg.start_day_of_year, cur_utc_hr);
-                            std::cout << "    CaLDAS  : Updated " << cst.n_thermal_cols
-                                      << " thermal cols, " << cst.n_soil_cols << " q_soil cols\n";
-                        } else {
-                            echo::io::couple_soil_from_bg_thp0(*grid, *ref, b_thp0, *state, 1.0);
-                        }
-                        sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
-                    }
+                    sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
                 }
             }
             fgat_traj = echo::da::EnsembleObsTrajectory{};
 
-            // Leg-end Pass-A/B radar + CloudDA (preserving 3D-Var t2m/q2m on untouched columns)
-            const bool leg_has_rad_or_cld = (!leg.mrms_goes.empty() || !leg.fused_radar.empty() ||
-                                             enable_cloud_analysis || has_cloud_obs(leg_obs));
-            PreRadarScreenSnap leg_pr_snap;
-            if (leg_has_rad_or_cld && mcfg.enable_surface) {
-                leg_pr_snap = snapshot_pre_radar_screen(*state);
-            }
-            bool leg_rad_mod = false;
-            if (!leg.mrms_goes.empty()) {
-                echo::io::FusedRadarConfig mcfg_rad;
-                const bool is_warm_leg = (warm_started || lidx > 0);
-                mcfg_rad.nudge_weight =
-                    (!is_warm_leg) ? 0.85
-                                   : ((lidx + 1 < boost_legs.size()) ? 0.55 : 0.52);
-                if (is_warm_leg) {
-                    mcfg_rad.stratiform_qv_weight = 0.0;
-                    mcfg_rad.core_qv_weight       = 0.25;
-                }
-                mcfg_rad.clear_air_z_min_m   = 800.0;
-                mcfg_rad.clear_air_qv_cap_rh = 0.85;
-                if (echo::io::apply_fused_radar_nudging(leg.mrms_goes, *grid, *ref, mcfg_rad, *state)) {
-                    leg_rad_mod = true;
-                }
-            }
-            if (!leg.fused_radar.empty()) {
-                echo::io::GriddedDAConfig gda_cfg;
-                gda_cfg.projection_dt_s         = dt;
-                gda_cfg.enable_sup1_prior_blend = t1.cmra_sup1_blend;
-                echo::io::GriddedDAStats gda_st;
-                if (echo::io::apply_gridded_radar_da(
-                        leg.fused_radar, *grid, *ref, gda_cfg, *state, &dycore.helmholtz(), &gda_st,
-                        &dycore.scratch_rhs(), &dycore.scratch_dphi())) {
-                    leg_rad_mod = true;
-                }
-            }
-            if (run_cloud_analysis_if_enabled(*grid, *ref, leg.mrms_goes, leg.fused_radar, leg_obs,
-                                              enable_cloud_analysis, *state)) {
-                leg_rad_mod = true;
-            }
-            if (leg_rad_mod && mcfg.enable_surface) {
-                sync_surface_preserving_untouched(*grid, *ref, mcfg, leg_pr_snap, *state);
+            // Legacy ordering (or cascade with --no-cloud-before-pass2): Pass-A/B radar + CloudDA after 3D-Var
+            if (!cloud_before_p2_leg) {
+                run_leg_radar_and_cloud_da();
             }
             dycore.import_from_state(*state);
         }
@@ -1480,6 +1630,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         boost_dual_op.reset();
         boost_dual_stepper.reset();
         boost_sfc_cache.reset();
+        boost_sfc_cache_p2.reset();
 
         // Seamless Boost -> Free-Forecast handoff: zero forecast QPF accum, reset sim_time_s = 0,
         // keep LBC & solar clock offset aligned with init start time, advance ForecastWriter metadata,
@@ -1540,10 +1691,31 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             }
             const echo::State* ens_bg_ptr = (n_ens >= 2 && vcfg.hybrid_beta > 0.0) ? state.get() : nullptr;
             echo::io::Balanced3DVarStats vstats{};
-            const int n_assimilated = echo::io::apply_balanced_3dvar_deterministic(
-                *grid, *ref, all_obs, *state, &dycore.helmholtz(), vcfg, &vstats,
-                &dycore.scratch_rhs(), &dycore.scratch_dphi(),
-                ens_bg_ptr, nullptr, &varbc_state);
+            int n_assimilated = 0;
+            if (!t1.enable_multiscale_da) {
+                n_assimilated = echo::io::apply_balanced_3dvar_deterministic(
+                    *grid, *ref, all_obs, *state, &dycore.helmholtz(), vcfg, &vstats,
+                    &dycore.scratch_rhs(), &dycore.scratch_dphi(),
+                    ens_bg_ptr, nullptr, &varbc_state);
+            } else {
+                const echo::io::MultiscaleCascadeConfig cascade_cfg{};
+                auto vcfg_p1 = echo::io::make_pass1_cascade_config(vcfg, cascade_cfg);
+                auto p1_obs  = echo::io::prepare_pass1_variance_split_obs(
+                    *grid, *ref, *state, all_obs, vcfg, cascade_cfg, /*is_fgat=*/false);
+                n_assimilated = echo::io::apply_balanced_3dvar_deterministic(
+                    *grid, *ref, p1_obs, *state, &dycore.helmholtz(), vcfg_p1, &vstats,
+                    &dycore.scratch_rhs(), &dycore.scratch_dphi(),
+                    ens_bg_ptr, nullptr, &varbc_state);
+                auto p2_obs = echo::io::filter_pass2_mesoscale_obs(*grid, all_obs, cascade_cfg);
+                if (!p2_obs.empty()) {
+                    auto vcfg_p2 = echo::io::make_pass2_cascade_config(vcfg, cascade_cfg);
+                    echo::io::Balanced3DVarStats vstats_p2{};
+                    n_assimilated += echo::io::apply_balanced_3dvar_deterministic(
+                        *grid, *ref, p2_obs, *state, &dycore.helmholtz(), vcfg_p2, &vstats_p2,
+                        &dycore.scratch_rhs(), &dycore.scratch_dphi(),
+                        nullptr, nullptr, nullptr);
+                }
+            }
             if (cold_varbc_spinup) {
                 for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
                     varbc_state.bg_std[c][0] = 1.0;
@@ -1575,7 +1747,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                             echo::Real(0.10), echo::Real(0.36), mcfg.start_day_of_year, cur_utc_hr);
                         std::cout << "  CaLDAS    : Updated " << cst.n_thermal_cols
                                   << " thermal cols, " << cst.n_soil_cols
-                                  << " q_soil cols (mean|dw|=" << std::scientific << std::setprecision(2)
+                                  << " q_soil cols (noct=" << cst.n_noct_soil_cols
+                                  << ", mean|dw|=" << std::scientific << std::setprecision(2)
                                   << cst.mean_abs_dw << std::fixed << ")\n";
                     } else {
                         echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0, *state, 1.0);
@@ -1600,7 +1773,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                         echo::Real(0.10), echo::Real(0.36), mcfg.start_day_of_year, cur_utc_hr);
                     std::cout << "  CaLDAS    : Updated " << cst.n_thermal_cols
                               << " thermal cols, " << cst.n_soil_cols
-                              << " q_soil cols (mean|dw|=" << std::scientific << std::setprecision(2)
+                              << " q_soil cols (noct=" << cst.n_noct_soil_cols
+                              << ", mean|dw|=" << std::scientific << std::setprecision(2)
                               << cst.mean_abs_dw << std::fixed << ")\n";
                 }
                 sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
@@ -1794,7 +1968,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                     echo::Real(0.10), echo::Real(0.36), mcfg.start_day_of_year, cur_utc_hr);
                 std::cout << "  CaLDAS    : Updated " << cst.n_thermal_cols
                           << " thermal cols, " << cst.n_soil_cols
-                          << " q_soil cols (mean|dw|=" << std::scientific << std::setprecision(2)
+                          << " q_soil cols (noct=" << cst.n_noct_soil_cols
+                          << ", mean|dw|=" << std::scientific << std::setprecision(2)
                           << cst.mean_abs_dw << std::fixed << ")\n";
             } else {
                 echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0, *state, 1.0);
@@ -2307,14 +2482,32 @@ int run_real_case(int argc, char* argv[]) {
             }
             else if (arg == "--dual-res-stride") {
                 t1_opts.dual_res_stride = std::max(2, std::min(16, std::stoi(next_val(arg))));
+                t1_opts.dual_res_stride_explicit = true;
             }
             else if (arg == "--dual-res-members") {
                 t1_opts.dual_res_members = std::max(2, std::min(64, std::stoi(next_val(arg))));
+                t1_opts.dual_res_members_explicit = true;
             }
-            else if (arg == "--dual-res-geps") {
+            else if (arg == "--dual-res-ens-nc" || arg == "--dual-res-geps") {
                 t1_opts.dual_res_geps_path = next_val(arg);
                 t1_opts.enable_dual_res_envar = true;
                 t1_opts.force_det_3dvar = true;
+            }
+            else if (arg == "--dual-res-4d") {
+                t1_opts.enable_dual_res_4d = true;
+            }
+            else if (arg == "--no-dual-res-4d") {
+                t1_opts.enable_dual_res_4d = false;
+            }
+            else if (arg == "--multiscale-da" || arg == "--multiscale-cascade") {
+                t1_opts.enable_multiscale_da = true;
+                t1_opts.force_det_3dvar = true;
+            }
+            else if (arg == "--cloud-before-pass2") {
+                t1_opts.cloud_before_pass2 = true;
+            }
+            else if (arg == "--no-cloud-before-pass2") {
+                t1_opts.cloud_before_pass2 = false;
             }
             else if (arg == "--var-topo-scale") {
                 t1_opts.var_topo_scale_m = std::stod(next_val(arg));

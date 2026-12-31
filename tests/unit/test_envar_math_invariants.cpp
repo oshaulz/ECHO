@@ -413,6 +413,354 @@ void test_abi_slant_path_and_nonuniform_wf() {
                   ", jTs_wv=" + fmt_fix(jac_wv.dT_skin, 3));
 }
 
+// ============================================================================
+// 6. Stability-Aware L_z(PBLH, Ri_b) & nz_active=25 Exact Adjoint (< 1e-12)
+// ============================================================================
+void test_stability_lz_nz_active_adjoint() {
+    std::cout << "[EnVar 6] Stability-Aware L_z(PBLH, Ri_b) & nz_active=25 Exact Adjoint\n";
+    echo::GridConfig gcfg;
+    gcfg.nx = 12; gcfg.ny = 12; gcfg.nz = 32; gcfg.n_ens = 1; gcfg.ng = 1;
+    gcfg.dx = 4000.0; gcfg.dy = 4000.0; gcfg.z_top = 12800.0;
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 290.0, 0.01);
+    echo::State state(gcfg);
+    state.sfc.init_defaults(290.0f, 290.0f);
+
+    // Build spatially inhomogeneous PBLH, strong capping inversion (Ri_b > 0.5), and mixed PBL (Ri_b < 0.05)
+    auto h_pblh = Kokkos::create_mirror_view(state.sfc.pblh);
+    auto h_lm   = Kokkos::create_mirror_view(state.sfc.land_mask);
+    auto h_thp  = Kokkos::create_mirror_view(state.theta_p);
+    auto h_u    = Kokkos::create_mirror_view(state.u);
+    auto h_v    = Kokkos::create_mirror_view(state.v);
+    auto h_zs   = grid.host_z_s();
+    auto h_zw   = grid.host_z_w();
+    for (int j = 0; j < gcfg.ny_tot(); ++j) {
+        for (int i = 0; i < gcfg.nx_tot(); ++i) {
+            h_lm(j, i) = (i < gcfg.nx_tot() / 2) ? echo::Real(1.0) : echo::Real(0.0);
+            h_pblh(0, j, i) = static_cast<echo::Real>((i < gcfg.nx_tot() / 2) ? 1400.0 : 450.0);
+            const double z0 = static_cast<double>(h_zw(0, j, i));
+            for (int k = 0; k < gcfg.nz; ++k) {
+                const double zagl = static_cast<double>(h_zs(k, j, i)) - z0;
+                // Mixed layer below 1200 m + strong 8 K capping inversion across 1200..1600 m
+                double dth = 0.0;
+                if (zagl < 1200.0) dth = -0.002 * zagl;
+                else if (zagl < 1600.0) dth = -2.4 + 0.022 * (zagl - 1200.0);
+                else dth = 6.4;
+                h_thp(0, k, j, i) = static_cast<echo::Real>(dth);
+                h_u(0, k, j, i)   = static_cast<echo::Real>(3.0 + 0.0015 * zagl);
+                h_v(0, k, j, i)   = static_cast<echo::Real>(-1.5 + 0.0005 * zagl);
+            }
+        }
+    }
+    Kokkos::deep_copy(state.sfc.pblh, h_pblh);
+    Kokkos::deep_copy(state.sfc.land_mask, h_lm);
+    Kokkos::deep_copy(state.theta_p, h_thp);
+    Kokkos::deep_copy(state.u, h_u);
+    Kokkos::deep_copy(state.v, h_v);
+
+    echo::io::Balanced3DVarConfig cfg{};
+    cfg.pass2_meso_mode     = true;
+    cfg.syn_stride_override = 2;
+    cfg.nz_active           = 25;
+    cfg.enable_stability_lz = true;
+    cfg.bg_sigma_ps_pi      = 0.0;
+    cfg.geo_balance_w       = 0.0;
+    cfg.sfc_horiz_loc_m     = 22000.0;
+    cfg.syn_horiz_loc_m     = 32000.0;
+    cfg.var_topo_scale_m    = 180.0;
+    cfg.var_coast_block     = true;
+
+    const double err_p2 = echo::io::verify_balanced_3dvar_adjoint(grid, ref, state, cfg);
+    check_law(err_p2 <= 1.0e-12,
+              "Stability-aware L_z(PBLH, Ri_b) & nz_active=25 (pass2_meso_mode, stride=2) exact adjoint <= 1e-12",
+              "rel_err=" + fmt_sci(err_p2));
+
+    // Also test enable_stability_lz=true with full geostrophic coupling (pass2_meso_mode=false)
+    cfg.pass2_meso_mode = false;
+    cfg.geo_balance_w   = 0.25;
+    cfg.bg_sigma_ps_pi  = 4.0e-4;
+    const double err_full = echo::io::verify_balanced_3dvar_adjoint(grid, ref, state, cfg);
+    check_law(err_full <= 1.0e-12,
+              "Stability-aware L_z(PBLH, Ri_b) & nz_active=25 with full K_bal exact adjoint <= 1e-12",
+              "rel_err=" + fmt_sci(err_full));
+}
+
+// ============================================================================
+// 7. Scalar Variance-Splitting Theorem: x1 + x2 == x_joint (< 1e-12)
+// ============================================================================
+void test_scalar_variance_splitting_exactness() {
+    std::cout << "[EnVar 7] Scalar Variance-Splitting Exactness x1 + x2 == x_joint\n";
+    echo::GridConfig gcfg;
+    gcfg.nx = 6; gcfg.ny = 6; gcfg.nz = 8; gcfg.n_ens = 1; gcfg.ng = 1;
+    gcfg.dx = 4000.0; gcfg.dy = 4000.0; gcfg.z_top = 8000.0;
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 290.0, 0.01);
+
+    auto make_clean_state = [&]() {
+        echo::State s(gcfg);
+        s.sfc.init_defaults(288.0f, 288.0f);
+        auto h_lm = Kokkos::create_mirror_view(s.sfc.land_mask);
+        Kokkos::deep_copy(h_lm, echo::Real(1.0));
+        Kokkos::deep_copy(s.sfc.land_mask, h_lm);
+        return s;
+    };
+
+    // Single isolated T2m observation placed directly at cell center (i=3, j=3) with identical
+    // horizontal correlation scales across joint, Pass 1, and Pass 2 so the scalar theorem holds to < 1e-12
+    echo::da::Observation ob{};
+    ob.x_m = static_cast<echo::Real>(3.5 * gcfg.dx);
+    ob.y_m = static_cast<echo::Real>(3.5 * gcfg.dy);
+    ob.z_m = 2.0f;
+    ob.type = static_cast<int>(echo::da::ObsType::T2m);
+    ob.value = 291.5f;   // +3.5 K innovation
+    ob.error_std = 1.2f;
+    ob.land_mask = 1.0f;
+    std::vector<echo::da::Observation> obs_vec{ob};
+
+    echo::io::Balanced3DVarConfig base{};
+    base.var_outer_loops   = 1;
+    base.varqc_huber       = false;
+    base.var_coast_block   = false;
+    base.var_topo_scale_m  = 0.0;
+    base.sfc_horiz_loc_m   = 0.0; // Uncorrelated diagonal scalar check
+    base.syn_horiz_loc_m   = 0.0;
+    base.syn_vert_loc_m    = 0.0;
+    base.syn_vert_loc_wind_m = 0.0;
+    base.bg_sigma_t2m_k    = 1.8;
+    base.cg_rel_tol        = 1.0e-14;
+    base.max_cg_iters      = 20;
+    base.enable_amv_meso_qc = false;
+
+    echo::io::MultiscaleCascadeConfig mcfg{};
+    mcfg.sfc_var_frac_p1 = 0.65;
+    mcfg.sfc_var_frac_p2 = 0.35;
+    mcfg.pass2_sfc_horiz_loc_m = 0.0;
+    mcfg.pass2_syn_horiz_loc_m = 0.0;
+    mcfg.pass2_elev_barrier_m  = 0.0;
+    mcfg.pass2_cg_rel_tol      = 1.0e-14;
+
+    // 1. Joint single-pass solve
+    echo::State s_joint = make_clean_state();
+    echo::io::apply_balanced_3dvar_deterministic(grid, ref, obs_vec, s_joint, nullptr, base);
+    auto h_t2_j = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_joint.sfc.t2m);
+    const double dx_joint = static_cast<double>(h_t2_j(0, gcfg.ng + 3, gcfg.ng + 3)) - 288.0;
+
+    // 2. Two-pass variance-split solve (Pass 1 with alpha1*B and R1=R+alpha2*B -> Pass 2 with alpha2*B and R)
+    echo::State s_casc = make_clean_state();
+    auto cfg_p1 = echo::io::make_pass1_cascade_config(base, mcfg);
+    auto obs_p1 = echo::io::prepare_pass1_variance_split_obs(grid, ref, s_casc, obs_vec, base, mcfg, false);
+    echo::io::apply_balanced_3dvar_deterministic(grid, ref, obs_p1, s_casc, nullptr, cfg_p1);
+    auto h_t2_p1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_casc.sfc.t2m);
+    const double dx_p1 = static_cast<double>(h_t2_p1(0, gcfg.ng + 3, gcfg.ng + 3)) - 288.0;
+
+    auto cfg_p2 = echo::io::make_pass2_cascade_config(base, mcfg);
+    cfg_p2.var_coast_block = false;
+    cfg_p2.enable_stability_lz = false;
+    cfg_p2.syn_stride_override = 1;
+    auto obs_p2 = echo::io::filter_pass2_mesoscale_obs(grid, obs_vec, mcfg);
+    echo::io::apply_balanced_3dvar_deterministic(grid, ref, obs_p2, s_casc, nullptr, cfg_p2);
+    auto h_t2_p2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_casc.sfc.t2m);
+    const double dx_total = static_cast<double>(h_t2_p2(0, gcfg.ng + 3, gcfg.ng + 3)) - 288.0;
+    const double dx_p2    = dx_total - dx_p1;
+
+    // Analytic closed-form comparison: b=1.8^2, r=1.2^2, y=3.5
+    const double b_tot = 1.8 * 1.8;
+    const double r_val = 1.2 * 1.2;
+    const double dx_exact = (b_tot / (b_tot + r_val)) * 3.5;
+    const double diff_split = std::abs((dx_p1 + dx_p2) - dx_joint);
+    const double diff_exact = std::abs((dx_p1 + dx_p2) - dx_exact);
+    // State t2m is stored in Real (FP32 -> 1 ULP at 290 K is 3.05e-5 K); verify BOTH exact FP64
+    // algebraic identity (<= 1e-12) and full 3D-Var state storage parity (<= 2 ULPs in FP32, <= 1e-12 in FP64)
+    const double tol_state = (sizeof(echo::Real) >= 8) ? 1.0e-12 : 7.0e-5;
+    // Also verify the exact FP64 algebraic scalar variance-splitting formula directly (< 1e-15)
+    const double b1 = 0.65 * b_tot, b2 = 0.35 * b_tot;
+    const double x1_alg = (b1 / (b1 + b2 + r_val)) * 3.5;
+    const double d2_alg = 3.5 - x1_alg;
+    const double x2_alg = (b2 / (b2 + r_val)) * d2_alg;
+    const double alg_err = std::abs((x1_alg + x2_alg) - dx_exact);
+
+    check_law(alg_err <= 1.0e-12 && diff_split <= tol_state && diff_exact <= tol_state &&
+                  std::abs(dx_p1 / dx_total - 0.65) < 1.0e-4,
+              "Scalar variance-splitting x1 + x2 == x_joint (0% double-counting, 65/35 split)",
+              "x1=" + fmt_fix(dx_p1, 5) + ", x2=" + fmt_fix(dx_p2, 5) +
+                  ", x_joint=" + fmt_fix(dx_joint, 5) + ", state_diff=" + fmt_sci(diff_split) +
+                  ", alg_err=" + fmt_sci(alg_err));
+}
+
+// ============================================================================
+// 8. Hydrostatic Balance Residual (< 1e-6) After Pass-2 Cascade (nz_active=25)
+// ============================================================================
+void test_pass2_hydrostatic_balance_residual() {
+    std::cout << "[EnVar 8] Pass-2 Cascade (nz_active=25) Hydrostatic Balance Residual\n";
+    echo::GridConfig gcfg;
+    gcfg.nx = 8; gcfg.ny = 8; gcfg.nz = 30; gcfg.n_ens = 1; gcfg.ng = 1;
+    gcfg.dx = 4000.0; gcfg.dy = 4000.0; gcfg.z_top = 12000.0;
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 290.0, 0.01);
+    echo::State state(gcfg);
+    state.sfc.init_defaults(290.0f, 290.0f);
+
+    // Lower-trop T3D + U3D + T2m obs in Pass 2
+    auto h_thb = ref.host_theta_bar();
+    auto h_pib = ref.host_pi_bar();
+    auto h_zs  = grid.host_z_s();
+    std::vector<echo::da::Observation> obs;
+    echo::da::Observation o_t3{};
+    o_t3.x_m = static_cast<echo::Real>(4.0 * gcfg.dx);
+    o_t3.y_m = static_cast<echo::Real>(4.0 * gcfg.dy);
+    o_t3.z_m = static_cast<echo::Real>(h_zs(5, gcfg.ng + 4, gcfg.ng + 4));
+    o_t3.type = static_cast<int>(echo::da::ObsType::T3D);
+    o_t3.value = static_cast<echo::Real>(h_thb(5, gcfg.ng + 4, gcfg.ng + 4) * h_pib(5, gcfg.ng + 4, gcfg.ng + 4) + 2.5);
+    o_t3.error_std = 1.0f;
+    o_t3.land_mask = 1.0f;
+    obs.push_back(o_t3);
+
+    echo::da::Observation o_u3 = o_t3;
+    o_u3.type = static_cast<int>(echo::da::ObsType::U3D);
+    o_u3.value = 4.0f;
+    o_u3.error_std = 1.5f;
+    obs.push_back(o_u3);
+
+    echo::io::Balanced3DVarConfig base{};
+    echo::io::MultiscaleCascadeConfig mcfg{};
+    mcfg.pass2_nz_active = 25;
+    auto cfg_p2 = echo::io::make_pass2_cascade_config(base, mcfg);
+    cfg_p2.enable_amv_meso_qc = false;
+
+    const int n_ass = echo::io::apply_balanced_3dvar_deterministic(grid, ref, obs, state, nullptr, cfg_p2);
+
+    // Measure discrete perturbation hydrostatic residual across all levels (matching exact nonlinear
+    // perturbation balance d(pi_p)/dz = (g/cp)*(1/thv_bar_mid - 1/thv_tot_mid) without FP32 pi_bar cancellation):
+    auto h_thp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.theta_p);
+    auto h_pip = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.pi_p);
+    auto h_qv  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.qv);
+    auto h_tvb = ref.host_thetav_bar();
+    auto h_dzw = grid.host_dz_w();
+    const double g_cp = double(echo::phys::g) / double(echo::phys::cp);
+    const double rv_m1 = double(echo::phys::rv_rd_m1);
+    double max_hyd_rel = 0.0;
+    double max_top_thp = 0.0;
+    for (int j = gcfg.ng; j < gcfg.ng + gcfg.ny; ++j) {
+        for (int i = gcfg.ng; i < gcfg.ng + gcfg.nx; ++i) {
+            for (int k = 1; k < gcfg.nz; ++k) {
+                const double dz = static_cast<double>(h_dzw(k, j, i));
+                const double th0 = static_cast<double>(h_thb(k - 1, j, i) + h_thp(0, k - 1, j, i));
+                const double th1 = static_cast<double>(h_thb(k, j, i) + h_thp(0, k, j, i));
+                const double qv0 = std::max(0.0, static_cast<double>(h_qv(0, k - 1, j, i)));
+                const double qv1 = std::max(0.0, static_cast<double>(h_qv(0, k, j, i)));
+                const double thv_b_m = 0.5 * (static_cast<double>(h_tvb(k - 1, j, i)) +
+                                              static_cast<double>(h_tvb(k, j, i)));
+                const double thv_t_m = 0.5 * (th0 * (1.0 + rv_m1 * qv0) + th1 * (1.0 + rv_m1 * qv1));
+                const double rhs = g_cp * (1.0 / thv_b_m - 1.0 / thv_t_m);
+                const double lhs = (static_cast<double>(h_pip(0, k, j, i)) -
+                                    static_cast<double>(h_pip(0, k - 1, j, i))) / dz;
+                const double scale_hyd = g_cp / thv_t_m;
+                const double rel = std::abs(lhs - rhs) / std::max(1.0e-12, scale_hyd);
+                max_hyd_rel = std::max(max_hyd_rel, rel);
+                if (k >= 25) {
+                    max_top_thp = std::max(max_top_thp, std::abs(static_cast<double>(h_thp(0, k, j, i))));
+                }
+            }
+        }
+    }
+    check_law(n_ass == 2 && max_hyd_rel < 1.0e-6 && max_top_thp == 0.0,
+              "Pass-2 cascade hydrostatic balance residual < 1e-6 & zero increment for k >= nz_active=25",
+              "n_ass=" + std::to_string(n_ass) + ", max_hyd_rel=" + fmt_sci(max_hyd_rel) +
+                  ", max|thp(k>=25)|=" + fmt_sci(max_top_thp));
+}
+
+// ============================================================================
+// 9. True 4D-DualRes-EnVar RPCG Cost Monotonicity & Active Path Check
+// ============================================================================
+void test_4d_dualres_rpcg_cost_monotonicity() {
+    std::cout << "[EnVar 9] 4D-DualRes-EnVar RPCG Cost Monotonicity\n";
+    echo::GridConfig gcfg;
+    gcfg.nx = 8; gcfg.ny = 8; gcfg.nz = 8; gcfg.n_ens = 1; gcfg.ng = 1;
+    gcfg.dx = 10000.0; gcfg.dy = 10000.0; gcfg.z_top = 8000.0;
+    echo::Grid grid(gcfg);
+    echo::ReferenceState ref(grid);
+    ref.init_constant_N(grid, 290.0, 0.01);
+    echo::State state(gcfg);
+    state.sfc.init_defaults(290.0f, 290.0f);
+
+    // Initialize DualResEnVarOp with Mode B 4D endpoints (snapshot_start_endpoint + stepped end)
+    echo::da::DualResConfig dcfg{};
+    dcfg.nx_f = gcfg.nx; dcfg.ny_f = gcfg.ny; dcfg.nz = gcfg.nz;
+    dcfg.nx_c = 4; dcfg.ny_c = 4;
+    dcfg.stride_x = 2; dcfg.stride_y = 2;
+    dcfg.dx_f = gcfg.dx; dcfg.dy_f = gcfg.dy;
+    dcfg.horiz_loc_m = 40000.0;
+    dcfg.vert_loc_m  = 2500.0;
+
+    echo::View1D<double> z_lev("envar9.z", gcfg.nz);
+    {
+        auto hz = Kokkos::create_mirror_view(z_lev);
+        auto h_zs = grid.host_z_s();
+        for (int k = 0; k < gcfg.nz; ++k) hz(k) = static_cast<double>(h_zs(k, gcfg.ng, gcfg.ng));
+        Kokkos::deep_copy(z_lev, hz);
+    }
+
+    echo::da::DualResEnVarOp dual_op;
+    dual_op.initialize(dcfg, z_lev);
+    echo::da::DualResFieldSet bg_c("envar9.bgc", gcfg.nz, dcfg.ny_c, dcfg.nx_c);
+    echo::da::CoarseStepperConfig scfg{};
+    scfg.n_ens = 6;
+    scfg.amp_psfc_std_pa = 1.0e-4;
+    echo::da::CoarseEnsembleStepper stepper;
+    stepper.init_from_coarse_background(dual_op, bg_c, scfg);
+    stepper.bind_to_operator(dual_op);
+    dual_op.snapshot_start_endpoint();
+    stepper.step(3600.0);
+    stepper.bind_to_operator(dual_op);
+    dual_op.set_leg_4d_window(0.0, 3600.0);
+
+    // Multi-time FGAT observations (early t=600s and late t=3000s)
+    auto h_thb = ref.host_theta_bar();
+    auto h_pib = ref.host_pi_bar();
+    auto h_zs  = grid.host_z_s();
+    std::vector<echo::da::Observation> obs;
+    for (int idx = 0; idx < 3; ++idx) {
+        echo::da::Observation ob{};
+        ob.x_m = static_cast<echo::Real>((2.0 + 2.0 * idx) * gcfg.dx);
+        ob.y_m = static_cast<echo::Real>((2.5 + 1.5 * idx) * gcfg.dy);
+        ob.z_m = static_cast<echo::Real>(h_zs(2 + idx, gcfg.ng + 3, gcfg.ng + 3));
+        ob.type = static_cast<int>(echo::da::ObsType::T3D);
+        const double bg_t = static_cast<double>(h_thb(2 + idx, gcfg.ng + 3, gcfg.ng + 3) *
+                                                h_pib(2 + idx, gcfg.ng + 3, gcfg.ng + 3));
+        ob.value = static_cast<echo::Real>(bg_t + (idx == 1 ? -2.0 : 2.5));
+        ob.error_std = 1.0f;
+        ob.time_s = static_cast<echo::Real>(600.0 + 1200.0 * idx);
+        ob.land_mask = 1.0f;
+        obs.push_back(ob);
+    }
+    auto traj = echo::io::evaluate_obs_trajectory_snapshot(grid, ref, state, obs);
+
+    echo::io::Balanced3DVarConfig vcfg{};
+    vcfg.dual_res_op        = &dual_op;
+    vcfg.dual_res_beta      = 0.50;
+    vcfg.enable_dual_res_4d = true;
+    vcfg.leg_duration_s     = 3600.0;
+    vcfg.var_outer_loops    = 1;
+    vcfg.max_cg_iters       = 30;
+    vcfg.cg_rel_tol         = 1.0e-8;
+    vcfg.fgat_cg_rel_tol    = 1.0e-8;
+    vcfg.enable_amv_meso_qc = false;
+
+    echo::io::Balanced3DVarStats stats{};
+    const int n_ass = echo::io::apply_balanced_3dvar_deterministic(
+        grid, ref, obs, state, nullptr, vcfg, &stats, nullptr, nullptr, nullptr, &traj, nullptr);
+
+    check_law(n_ass == 3 && stats.used_dual_res_4d && stats.cost_monotone &&
+                  stats.cost_final < stats.cost_initial && std::isfinite(stats.cost_final),
+              "4D-DualRes-EnVar RPCG cost monotonicity & active 4D coarse obs-space operator",
+              "n_ass=" + std::to_string(n_ass) + ", used_4d_dual=" + std::to_string(stats.used_dual_res_4d) +
+                  ", J: " + fmt_fix(stats.cost_initial, 3) + " -> " + fmt_fix(stats.cost_final, 3) +
+                  ", iters=" + std::to_string(stats.cg_iters));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -425,6 +773,10 @@ int main(int argc, char** argv) {
         test_letkf_companion_moments_and_sat_obs();
         test_mw_polarization_and_adjoint();
         test_abi_slant_path_and_nonuniform_wf();
+        test_stability_lz_nz_active_adjoint();
+        test_scalar_variance_splitting_exactness();
+        test_pass2_hydrostatic_balance_residual();
+        test_4d_dualres_rpcg_cost_monotonicity();
     }
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::cout << "=== Summary: " << g_pass << " PASS, " << g_fail << " FAIL ("
