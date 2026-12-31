@@ -1125,8 +1125,10 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                                                  : (!restart_out_path.empty() ? (restart_out_path + ".varbc.json") : ""));
     echo::io::VarBCState varbc_state{};
     varbc_state.enabled = t1.enable_varbc;
+    bool varbc_loaded = false;
     bool varbc_updated = false;
     if (t1.enable_varbc && !eff_varbc_in.empty() && echo::io::load_varbc_state(eff_varbc_in, varbc_state)) {
+        varbc_loaded = true;
         varbc_state.enabled = t1.enable_varbc;
         std::cout << "  VarBC     : Loaded persistent ABI bias state from " << eff_varbc_in
                   << " (c0=[" << std::fixed << std::setprecision(2)
@@ -1224,11 +1226,16 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                                            : std::min(leg.duration_min, default_lh_min);
                 lh_cfg.duration_s = std::max(0.0, std::min(60.0, req_min)) * 60.0;
                 lh_cfg.end_time_s = leg_dur_s;
-                // v5.4.3 warm-leg de-stacking: on warm Legs 3-4 (or warm-started cycles), disable
-                // stratiform maintenance and trim cumulative convective warming cap 0.95 -> 0.65 K.
+                // Warm-leg de-stacking: on warm Legs 3-4 (or warm-started cycles), keep moisture-only
+                // sub-freezing stratiform maintenance (0 K stratiform warming, tau=3600 s, T < 0 C only)
+                // and trim cumulative convective warming cap 0.95 -> 0.65 K.
                 if (warm_started || lidx >= 2) {
-                    lh_cfg.enable_stratiform_maint = false;
-                    lh_cfg.max_cum_dth_k = 0.65;
+                    lh_cfg.enable_stratiform_maint = true;
+                    lh_cfg.strat_rate_scale        = 0.0;
+                    lh_cfg.strat_max_cum_dth_k     = 0.0;
+                    lh_cfg.strat_qv_tau_s          = 3600.0;
+                    lh_cfg.strat_qv_cold_only      = true;
+                    lh_cfg.max_cum_dth_k           = 0.65;
                 }
                 if (leg_lh_iau.init(leg.lh_iau_radar, *grid, lh_cfg)) {
                     bool loaded_end = false;
@@ -1286,12 +1293,30 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                     }
                 }
                 configure_3dvar_from_cli(t1, vcfg, boost_dual_op.get());
+                const bool cold_varbc_spinup = (!warm_started && !varbc_loaded && lidx <= 3);
+                if (cold_varbc_spinup) {
+                    vcfg.varbc_cycle_std_scale = 0.50;
+                    for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
+                        varbc_state.bg_std[c][0] = 3.5;
+                        varbc_state.bg_std[c][1] = 1.0;
+                        varbc_state.bg_std[c][2] = 1.0;
+                        varbc_state.bg_std[c][3] = 1.0;
+                    }
+                }
                 const echo::State* ens_bg_ptr = (n_ens >= 2 && vcfg.hybrid_beta > 0.0) ? state.get() : nullptr;
                 echo::io::Balanced3DVarStats vstats{};
                 const int n_ass = echo::io::apply_balanced_3dvar_deterministic(
                     *grid, *ref, leg_obs, *state, &dycore.helmholtz(), vcfg, &vstats,
                     &dycore.scratch_rhs(), &dycore.scratch_dphi(),
                     ens_bg_ptr, use_fgat_now ? &fgat_traj : nullptr, &varbc_state);
+                if (cold_varbc_spinup) {
+                    for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
+                        varbc_state.bg_std[c][0] = 1.0;
+                        varbc_state.bg_std[c][1] = 0.5;
+                        varbc_state.bg_std[c][2] = 0.5;
+                        varbc_state.bg_std[c][3] = 0.5;
+                    }
+                }
                 if (n_ass > 0) {
                     if (vstats.n_abi_used > 0 && t1.enable_varbc) {
                         varbc_updated = true;
@@ -1412,12 +1437,30 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             std::unique_ptr<echo::da::CoarseEnsembleStepper> cold_dual_stepper;
             init_optional_dual_res_envar(*grid, *ref, *state, t1, cold_dual_op, cold_dual_stepper);
             configure_3dvar_from_cli(t1, vcfg, cold_dual_op.get());
+            const bool cold_varbc_spinup = (!warm_started && !varbc_loaded);
+            if (cold_varbc_spinup) {
+                vcfg.varbc_cycle_std_scale = 0.50;
+                for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
+                    varbc_state.bg_std[c][0] = 3.5;
+                    varbc_state.bg_std[c][1] = 1.0;
+                    varbc_state.bg_std[c][2] = 1.0;
+                    varbc_state.bg_std[c][3] = 1.0;
+                }
+            }
             const echo::State* ens_bg_ptr = (n_ens >= 2 && vcfg.hybrid_beta > 0.0) ? state.get() : nullptr;
             echo::io::Balanced3DVarStats vstats{};
             const int n_assimilated = echo::io::apply_balanced_3dvar_deterministic(
                 *grid, *ref, all_obs, *state, &dycore.helmholtz(), vcfg, &vstats,
                 &dycore.scratch_rhs(), &dycore.scratch_dphi(),
                 ens_bg_ptr, nullptr, &varbc_state);
+            if (cold_varbc_spinup) {
+                for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
+                    varbc_state.bg_std[c][0] = 1.0;
+                    varbc_state.bg_std[c][1] = 0.5;
+                    varbc_state.bg_std[c][2] = 0.5;
+                    varbc_state.bg_std[c][3] = 0.5;
+                }
+            }
             cold_dual_op.reset();
             cold_dual_stepper.reset();
             if (n_assimilated > 0) {

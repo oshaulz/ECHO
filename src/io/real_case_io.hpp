@@ -556,6 +556,7 @@ struct LatentHeatingIAUConfig {
     double strat_w_up_zero           = 1.0;    // Shut off stratiform maintenance when w_c >= 1.0 m/s
     double strat_z_min_m             = 1500.0; // Strictly aloft [m AGL] (zero PBL/T2m/EML-cap impact)
     double strat_qv_tau_s            = 1800.0; // Sub-saturated qv maintenance timescale [s] toward RH_target = 0.86..0.93
+    bool   strat_qv_cold_only        = false;  // Restrict stratiform qv maintenance to sub-freezing (T < 0 C) levels only
     // RAD-DA3: Strictly causal linear ramp-down 1 -> 0 from t0 over [0, duration_s] (HRRR DFI-TTEN)
     bool   decay_from_t0             = false;
 };

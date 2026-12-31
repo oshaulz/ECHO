@@ -7048,6 +7048,7 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
                       int n_abi_cand,
                       const VarBCState& vbc_bg,
                       bool do_varbc,
+                      bool has_fgat_traj,
                       const View1D<VarObsItem>& d_out,
                       const View1D<int>& d_status,
                       const View2D<double>& d_jpi,
@@ -7060,6 +7061,7 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
             vbc_beta.b[c][p] = vbc_bg.beta[c][p];
         }
     }
+    const bool b13_sym_guard = (!do_varbc) || has_fgat_traj || (std::abs(vbc_bg.beta[3][0]) > 1.0e-6);
     const int nz = grid.cfg.nz, ny = grid.cfg.ny, nx = grid.cfg.nx, ng = grid.cfg.ng;
     const int ne = std::max(1, std::min(grid.cfg.n_ens, state.n_ens));
     const double inv_ne = 1.0 / static_cast<double>(ne);
@@ -7171,8 +7173,8 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
 
         const double t_mid = (t_mid_w > 1.0e-6) ? (t_mid_sum / t_mid_w) : 255.0;
         it.abi_pred[0] = 1.0;
-        it.abi_pred[1] = (pw_col - 20.0) / 20.0;
-        it.abi_pred[2] = (t_mid - 255.0) / 15.0;
+        it.abi_pred[1] = (ch == 3) ? 0.0 : ((pw_col - 20.0) / 20.0);
+        it.abi_pred[2] = (ch == 3) ? 0.0 : ((t_mid - 255.0) / 15.0);
         it.abi_pred[3] = abi::zenith_deg_to_secant(zen_deg) - 1.0;
 
         double bias_bg = 0.0;
@@ -7205,14 +7207,17 @@ void eval_abi_obs_gpu(const Grid& grid, const ReferenceState& ref, const State& 
         const bool zero_tskin_sens = (ch < 3) || (fl > 0.01) || (d_bc < -2.0);
         // Land surface-window guard (ch == 3, fl > 0.01, dT_skin_k > 0.20 with c_tskin == 0):
         //   - Unmodeled translucent cirrus over warm land is strictly cold (d_bc < -2 K);
-        //   - When VarBC is disabled (!do_varbc), also guard warm land skin departures (d_bc > +2 K),
-        //     while keeping positive clear-sky departures un-inflated when do_varbc is active so cold-start
-        //     Online VarBC spin-up remains unbiased across all 4 ABI channels.
+        //   - Apply strict symmetric |d_bc| > 2 K guard whenever VarBC is disabled, FGAT cycling is
+        //     active, or IR103 VarBC bias has already spun up; on cold-start Leg 1 with beta=0,
+        //     guard extreme warm bare-soil spikes (d_bc > +6 K, C^0 continuous) while keeping
+        //     clear-sky cold-start Online VarBC spin-up unbiased across synoptic thermal waves.
+        const double b13_pos_thr = b13_sym_guard ? 2.0 : 6.0;
         const bool land_win_guard = (ch == 3 && fl > 0.01 && dT_skin_k > 0.20 &&
-                                     (d_bc < -2.0 || (!do_varbc && d_bc > 2.0)));
+                                     (d_bc < -2.0 || d_bc > b13_pos_thr));
         // Geer & Bauer (2011) symmetric cloud-error inflation + land window guard
-        const double c_sym  = 0.5 * (c_obs + c_bg);
-        const double c_lnd  = land_win_guard ? (8.5 * (Kokkos::abs(d_bc) - 2.0)) : 0.0;
+        const double c_sym     = 0.5 * (c_obs + c_bg);
+        const double d_lnd_exc = (d_bc < -2.0) ? (-2.0 - d_bc) : Kokkos::max(0.0, d_bc - b13_pos_thr);
+        const double c_lnd     = land_win_guard ? (8.5 * d_lnd_exc) : 0.0;
         const double sig_ef = Kokkos::sqrt(sig0 * sig0 + c_sym * c_sym + c_lnd * c_lnd);
         it.inv_sig     = 1.0 / sig_ef;
         it.inv_r       = 1.0 / (sig_ef * sig_ef);
@@ -7781,8 +7786,8 @@ void re_eval_accepted_abi_gpu(const Grid& grid, const ReferenceState& ref, const
         const double t_mid = (t_mid_w > 1.0e-6) ? (t_mid_sum / t_mid_w) : 255.0;
         it.c_tskin     = had_tskin_sens ? (dT_skin_k * (0.8 * fl)) : 0.0;
         it.abi_pred[0] = 1.0;
-        it.abi_pred[1] = (pw_col - 20.0) / 20.0;
-        it.abi_pred[2] = (t_mid - 255.0) / 15.0;
+        it.abi_pred[1] = (ch == 3) ? 0.0 : ((pw_col - 20.0) / 20.0);
+        it.abi_pred[2] = (ch == 3) ? 0.0 : ((t_mid - 255.0) / 15.0);
         it.abi_pred[3] = abi::zenith_deg_to_secant(zen_deg) - 1.0;
         it.innov       = bt_obs - bt_cur;
         d_obs(m)       = it;
@@ -8667,7 +8672,7 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             abi_jth_cand = View2D<double>("var3d.abijth_c", n_abi_cand, nz);
             abi_jqv_cand = View2D<double>("var3d.abijqv_c", n_abi_cand, nz);
             det3dvar::eval_abi_obs_gpu(grid, ref, state, d_in, d_abi_idx, n_abi_cand,
-                                       vbc_ref, do_varbc, d_out, d_st,
+                                       vbc_ref, do_varbc, has_fgat_traj, d_out, d_st,
                                        abi_jpi_cand, abi_jth_cand, abi_jqv_cand);
         }
         const int n_ro_cand = static_cast<int>(ro_orig_list.size());
@@ -9428,12 +9433,12 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
     double cost_init = 0.0, cost_after_outer1 = 0.0, cost_final = 0.0, rel_res = 0.0;
     bool monotone = true;
 
-    // Single-member background velocity snapshot (0 B when do_helm_inc == false) so
-    // Helmholtz continuity projection acts STRICTLY on the DA wind increment (du, dv, dw),
-    // never recoiling across the background PBL Ekman/synoptic flow.
-    // Auditor Tip #247: allocate u_bg0/v_bg0/w_bg0 AFTER aux/w_tmp/eaux/RPCG buffers destruct
-    // so H100 gains +2.5 GiB transient safety cushion before Helmholtz projection!
-    View3D<Real> u_bg0, v_bg0, w_bg0;
+    // Single-member background velocity snapshot in Host RAM (0 B VRAM when do_helm_inc == false,
+    // and only a single 2D k-slab in VRAM during post-projection restore) so Helmholtz continuity
+    // projection acts STRICTLY on the DA wind increment (du, dv, dw) without recoiling across the
+    // background PBL Ekman/synoptic flow.
+    // Dedicated HostView3D<Real> allocations guarantee non-aliasing separate buffers on both CUDA and OpenMP.
+    HostView3D<Real> h_u_bg0, h_v_bg0, h_w_bg0;
     det3dvar::VarPhys dx_final;
     det3dvar::VarAux aux_meta{};
 
@@ -10218,15 +10223,20 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
 
     {
         if (do_helm_inc) {
-            u_bg0 = View3D<Real>("var3d.u_bg0", nz, grid.cfg.ny_tot(), grid.cfg.nx_tot() + 1);
-            v_bg0 = View3D<Real>("var3d.v_bg0", nz, grid.cfg.ny_tot() + 1, grid.cfg.nx_tot());
-            w_bg0 = View3D<Real>("var3d.w_bg0", nz + 1, grid.cfg.ny_tot(), grid.cfg.nx_tot());
+            const int ny_t = grid.cfg.ny_tot();
+            const int nx_t = grid.cfg.nx_tot();
+            h_u_bg0 = HostView3D<Real>(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "var3d.h_u_bg0"), nz, ny_t, nx_t + 1);
+            h_v_bg0 = HostView3D<Real>(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "var3d.h_v_bg0"), nz, ny_t + 1, nx_t);
+            h_w_bg0 = HostView3D<Real>(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "var3d.h_w_bg0"), nz + 1, ny_t, nx_t);
             auto su0 = Kokkos::subview(state.u, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
             auto sv0 = Kokkos::subview(state.v, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
             auto sw0 = Kokkos::subview(state.w, 0, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
-            Kokkos::deep_copy(u_bg0, su0);
-            Kokkos::deep_copy(v_bg0, sv0);
-            Kokkos::deep_copy(w_bg0, sw0);
+            Kokkos::deep_copy(h_u_bg0, su0);
+            Kokkos::deep_copy(h_v_bg0, sv0);
+            Kokkos::deep_copy(h_w_bg0, sw0);
             Kokkos::deep_copy(su0, Real(0.0));
             Kokkos::deep_copy(sv0, Real(0.0));
             Kokkos::deep_copy(sw0, Real(0.0));
@@ -10327,31 +10337,62 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
             auto s_u = state.u;
             auto s_v = state.v;
             auto s_w = state.w;
-            Kokkos::parallel_for(
-                "var3d.add_proj_u", make_policy_3d({0, 0, 0}, {nz, ny_t, nx_t + 1}),
-                KOKKOS_LAMBDA(int k, int j, int i) {
-                    const Real du = s_u(0, k, j, i);
-                    s_u(0, k, j, i) = u_bg0(k, j, i) + du;
-                    for (int e = 1; e < ne_s; ++e) s_u(e, k, j, i) += du;
-                });
-            Kokkos::parallel_for(
-                "var3d.add_proj_v", make_policy_3d({0, 0, 0}, {nz, ny_t + 1, nx_t}),
-                KOKKOS_LAMBDA(int k, int j, int i) {
-                    const Real dv = s_v(0, k, j, i);
-                    s_v(0, k, j, i) = v_bg0(k, j, i) + dv;
-                    for (int e = 1; e < ne_s; ++e) s_v(e, k, j, i) += dv;
-                });
-            Kokkos::parallel_for(
-                "var3d.add_proj_w", make_policy_3d({0, 0, 0}, {nz + 1, ny_t, nx_t}),
-                KOKKOS_LAMBDA(int k, int j, int i) {
-                    const Real dw = s_w(0, k, j, i);
-                    if (k == nz) {
+            {
+                View2D<Real> d_slab(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "var3d.u_bg_slab"), ny_t, nx_t + 1);
+                for (int k = 0; k < nz; ++k) {
+                    auto h_k = Kokkos::subview(h_u_bg0, k, Kokkos::ALL, Kokkos::ALL);
+                    Kokkos::deep_copy(d_slab, h_k);
+                    Kokkos::parallel_for(
+                        "var3d.add_proj_u", det3dvar::make_policy_2d(ny_t, nx_t + 1),
+                        KOKKOS_LAMBDA(int j, int i) {
+                            const Real du = s_u(0, k, j, i);
+                            s_u(0, k, j, i) = d_slab(j, i) + du;
+                            for (int e = 1; e < ne_s; ++e) s_u(e, k, j, i) += du;
+                        });
+                }
+                Kokkos::fence();
+            }
+            h_u_bg0 = HostView3D<Real>{};
+            {
+                View2D<Real> d_slab(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "var3d.v_bg_slab"), ny_t + 1, nx_t);
+                for (int k = 0; k < nz; ++k) {
+                    auto h_k = Kokkos::subview(h_v_bg0, k, Kokkos::ALL, Kokkos::ALL);
+                    Kokkos::deep_copy(d_slab, h_k);
+                    Kokkos::parallel_for(
+                        "var3d.add_proj_v", det3dvar::make_policy_2d(ny_t + 1, nx_t),
+                        KOKKOS_LAMBDA(int j, int i) {
+                            const Real dv = s_v(0, k, j, i);
+                            s_v(0, k, j, i) = d_slab(j, i) + dv;
+                            for (int e = 1; e < ne_s; ++e) s_v(e, k, j, i) += dv;
+                        });
+                }
+                Kokkos::fence();
+            }
+            h_v_bg0 = HostView3D<Real>{};
+            {
+                View2D<Real> d_slab(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "var3d.w_bg_slab"), ny_t, nx_t);
+                for (int k = 0; k < nz; ++k) {
+                    auto h_k = Kokkos::subview(h_w_bg0, k, Kokkos::ALL, Kokkos::ALL);
+                    Kokkos::deep_copy(d_slab, h_k);
+                    Kokkos::parallel_for(
+                        "var3d.add_proj_w", det3dvar::make_policy_2d(ny_t, nx_t),
+                        KOKKOS_LAMBDA(int j, int i) {
+                            const Real dw = s_w(0, k, j, i);
+                            s_w(0, k, j, i) = d_slab(j, i) + dw;
+                            for (int e = 1; e < ne_s; ++e) s_w(e, k, j, i) += dw;
+                        });
+                }
+                Kokkos::parallel_for(
+                    "var3d.zero_proj_w_top", det3dvar::make_policy_2d(ny_t, nx_t),
+                    KOKKOS_LAMBDA(int j, int i) {
                         for (int e = 0; e < ne_s; ++e) s_w(e, nz, j, i) = Real(0.0);
-                    } else {
-                        s_w(0, k, j, i) = w_bg0(k, j, i) + dw;
-                        for (int e = 1; e < ne_s; ++e) s_w(e, k, j, i) += dw;
-                    }
-                });
+                    });
+                Kokkos::fence();
+            }
+            h_w_bg0 = HostView3D<Real>{};
         }
     } else {
         da::hydrostatic_rebalance(grid, ref, state, /*anchor_surface=*/(n_psfc > 0));
@@ -13826,8 +13867,9 @@ void lh_iau_apply_kernel_gpu(const Grid& grid,
     const double strat_rate_sc_d   = std::max(0.0, std::min(0.5, cfg.strat_rate_scale));
     const double strat_max_cum_d   = std::max(0.0, cfg.strat_max_cum_dth_k);
     const double strat_w_up_zero_d = std::max(0.1, cfg.strat_w_up_zero);
-    const double strat_z_min_d     = std::max(z_min_d, cfg.strat_z_min_m);
-    const double strat_qv_relax_d  = 1.0 - std::exp(-dt_eff_d / std::max(1.0, cfg.strat_qv_tau_s));
+    const double strat_z_min_d        = std::max(z_min_d, cfg.strat_z_min_m);
+    const double strat_qv_relax_d     = 1.0 - std::exp(-dt_eff_d / std::max(1.0, cfg.strat_qv_tau_s));
+    const bool   strat_qv_cold_only_b = cfg.strat_qv_cold_only;
 
     const double cp_d          = double(phys::cp);
     const double lv_d          = double(phys::Lv);
@@ -14057,17 +14099,19 @@ void lh_iau_apply_kernel_gpu(const Grid& grid,
                 }
 
                 // Gentle phase-aware sub-saturated qv maintenance toward RH_target = 0.86 + 0.07*smoothstep(15,25)
-                const double T_post_st =
-                    (static_cast<double>(thb(k, jg, ig)) + static_cast<double>(thp_cur_r)) * pi_tot;
-                const double p_pa_st   = p0_d * Kokkos::pow(pi_tot, cp_rd_d);
-                const double qsat_st   = calc_qsat_eff_dev(T_post_st, p_pa_st);
-                const double qv_cur    = Kokkos::max(0.0, static_cast<double>(qv(e, k, jg, ig)));
-                const double qv_tgt_st = (0.86 + 0.07 * s_st) * qsat_st;
-                if (qsat_st > 1.0e-9 && qv_cur < qv_tgt_st) {
-                    const double w_q_st  = f_t_d * f_z_st * f_w_st * strat_qv_relax_d;
-                    const double qv_next = Kokkos::min(qv_tgt_st, qv_cur + w_q_st * (qv_tgt_st - qv_cur));
-                    if (qv_next > qv_cur) {
-                        qv(e, k, jg, ig) = static_cast<Real>(qv_next);
+                if (!strat_qv_cold_only_b || T_old < t0_d) {
+                    const double T_post_st =
+                        (static_cast<double>(thb(k, jg, ig)) + static_cast<double>(thp_cur_r)) * pi_tot;
+                    const double p_pa_st   = p0_d * Kokkos::pow(pi_tot, cp_rd_d);
+                    const double qsat_st   = calc_qsat_eff_dev(T_post_st, p_pa_st);
+                    const double qv_cur    = Kokkos::max(0.0, static_cast<double>(qv(e, k, jg, ig)));
+                    const double qv_tgt_st = (0.86 + 0.07 * s_st) * qsat_st;
+                    if (qsat_st > 1.0e-9 && qv_cur < qv_tgt_st) {
+                        const double w_q_st  = f_t_d * f_z_st * f_w_st * strat_qv_relax_d;
+                        const double qv_next = Kokkos::min(qv_tgt_st, qv_cur + w_q_st * (qv_tgt_st - qv_cur));
+                        if (qv_next > qv_cur) {
+                            qv(e, k, jg, ig) = static_cast<Real>(qv_next);
+                        }
                     }
                 }
                 return;

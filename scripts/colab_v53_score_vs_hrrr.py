@@ -984,6 +984,13 @@ def main() -> int:
             madis_rows = fetch_madis_obs(bbox_conus, vutc, datasets=("metar", "maritime"), window_min=20, cache_dir=cache_dir / "madis")
         except Exception:
             pass
+        us_madis_missing = (len(madis_rows) == 0)
+        if us_madis_missing:
+            print(
+                f"  [WARN] f{l:03d} ({vutc.strftime('%HZ')}): 0 US MADIS stations fetched "
+                f"(Canada-only SWOB rows={len(swob_rows)}; surface verification is not CONUS-representative)",
+                flush=True,
+            )
         # P14-PREP1: Deduplicate MADIS vs SWOB co-located Canadian stations (0.02 deg bin) + (station_id, type)
         swob_bins = {
             (int(round(float(r["lat"]) / 0.02)), int(round(float(r["lon"]) / 0.02)), str(r["type"]))
@@ -1006,7 +1013,11 @@ def main() -> int:
             continue
         k = f"f{l:03d}"
         has_hrrr_lead = l in hrrr_data
-        scorecard["surface"][k] = {"valid_utc": vutc.strftime("%HZ"), "echo_only": (not has_hrrr_lead)}
+        scorecard["surface"][k] = {
+            "valid_utc": vutc.strftime("%HZ"),
+            "echo_only": (not has_hrrr_lead),
+            "us_madis_missing": us_madis_missing,
+        }
         idx_e = lead_to_idx[l]
         e_fields = {
             "T2m": f["t2m_mean"][idx_e].astype(np.float32),
