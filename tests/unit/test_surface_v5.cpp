@@ -3919,6 +3919,122 @@ void test_v545_bare_soil_thin_snow_and_pbl_floor(const echo::Grid& g60) {
     }
 }
 
+// ============================================================================
+// (s) Surface Refresh Parity (em_g_r & spp_z0), Non-Forest z0_veg, & Fresnel Ocean Albedo
+// ============================================================================
+void test_surface_refresh_z0veg_and_fresnel_albedo() {
+    std::cout << "\n[Test S] Refresh em_g_r & spp_z0 Parity, Herbaceous z0_veg, & Briegleb Fresnel Ocean Albedo\n";
+
+    struct SppSurfaceV5Col : SurfaceV5Col {
+        echo::Real spp_z0_v = echo::Real(1.0);
+        ECHO_INLINE echo::Real spp_z0() const { return spp_z0_v; }
+    };
+
+    // S1. refresh_u10m_v10m_column matches step_surface_column(dt=0) on vegetated desert (em=0.92),
+    //     vegetated snow (f_snow=0.8), and active SPP roughness multiplier (spp_z0=1.45).
+    {
+        auto check_refresh_parity = [](echo::Real eml, echo::Real swe, echo::Real spp_z0, echo::Real gvf, echo::Real forf) {
+            SppSurfaceV5Col c;
+            c.eml_v = eml;
+            c.swe_v = swe;
+            c.spp_z0_v = spp_z0;
+            c.gvf_v = gvf;
+            c.forest_v = forf;
+            c.soil_type_v = 4;
+            c.z0l_v = echo::Real(0.08);
+            c.u1_v = echo::Real(6.0);
+            c.th1_v = echo::Real(282.0);
+            c.qv1_v = echo::Real(0.004);
+            c.swd_v = echo::Real(420.0);
+            c.swn_v = echo::Real(320.0);
+            c.lwd_v = echo::Real(280.0);
+            c.tskin_v = echo::Real(286.0);
+            c.tveg_v  = echo::Real(283.0);
+            for (int l = 0; l < 4; ++l) c.tsoil[l] = echo::Real(282.0);
+            if (swe > echo::Real(0.0)) {
+                c.th1_v = echo::Real(268.0);
+                c.tskin_v = echo::Real(266.0);
+                c.tveg_v = echo::Real(269.0);
+                c.tsnow0_v = echo::Real(265.0);
+                c.tsnow1_v = echo::Real(268.0);
+                c.rhosn_v = echo::Real(200.0);
+                for (int l = 0; l < 4; ++l) c.tsoil[l] = echo::Real(271.0);
+            }
+            for (int s = 0; s < 10; ++s) echo::surface::step_surface_column(c, 60.0);
+            echo::surface::step_surface_column(c, 0.0);
+            const echo::Real t2_step  = c.t2_v;
+            const echo::Real u10_step = c.u10_v;
+            echo::surface::refresh_u10m_v10m_column(c);
+            return std::pair<double, double>{
+                std::abs(static_cast<double>(c.t2_v - t2_step)),
+                std::abs(static_cast<double>(c.u10_v - u10_step))};
+        };
+        const auto [dt2_des, du10_des] = check_refresh_parity(echo::Real(0.92), echo::Real(0.0),  echo::Real(1.45), echo::Real(0.50), echo::Real(0.0));
+        const auto [dt2_snw, du10_snw] = check_refresh_parity(echo::Real(0.94), echo::Real(16.0), echo::Real(1.35), echo::Real(0.65), echo::Real(0.50));
+        std::cout << std::scientific << std::setprecision(2)
+                  << "  [S1] Refresh parity: desert(em=0.92,spp=1.45) dT2=" << dt2_des << " K, dU10=" << du10_des
+                  << " | veg-snow(em=0.94,spp=1.35) dT2=" << dt2_snw << " K, dU10=" << du10_snw << std::fixed << "\n";
+        check(dt2_des < 5.0e-3 && du10_des < 1.0e-3 && dt2_snw < 5.0e-3 && du10_snw < 1.0e-3,
+              "S1: refresh_u10m_v10m_column matches step_surface_column(dt=0) on emiss_land/f_snow_em & spp_z0");
+    }
+
+    // S2. Non-forest herbaceous tiles honor z0_land < 0.05 m while forest_val >= 0.2 stays 0-ULP unchanged
+    {
+        auto run_grass = [](echo::Real z0_in, echo::Real forest_in) {
+            SurfaceV5Col c;
+            c.gvf_v = echo::Real(0.55);
+            c.forest_v = forest_in;
+            c.soil_type_v = 4;
+            c.z0l_v = z0_in;
+            c.u1_v = echo::Real(8.0);
+            c.th1_v = echo::Real(288.0);
+            c.qv1_v = echo::Real(0.006);
+            c.swd_v = echo::Real(400.0);
+            c.swn_v = echo::Real(320.0);
+            c.lwd_v = echo::Real(310.0);
+            c.tskin_v = echo::Real(290.0);
+            c.tveg_v  = echo::Real(290.0);
+            for (int l = 0; l < 4; ++l) c.tsoil[l] = echo::Real(288.0);
+            echo::surface::step_surface_column(c, 60.0);
+            return c;
+        };
+        const SurfaceV5Col c_smooth = run_grass(echo::Real(0.02), echo::Real(0.0));
+        const SurfaceV5Col c_floor  = run_grass(echo::Real(0.05), echo::Real(0.0));
+        const SurfaceV5Col c_for_lo = run_grass(echo::Real(0.02), echo::Real(0.25));
+        const SurfaceV5Col c_for_hi = run_grass(echo::Real(0.05), echo::Real(0.25));
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [S2] Non-forest z0_veg: u*(z0=0.02)=" << c_smooth.us_v << " vs u*(z0=0.05)=" << c_floor.us_v
+                  << " | forest(0.25) u*=(" << c_for_lo.us_v << "/" << c_for_hi.us_v << ")\n";
+        check(c_smooth.us_v < c_floor.us_v - echo::Real(0.02) &&
+                  c_smooth.u10_v > c_floor.u10_v + echo::Real(0.10) &&
+                  c_for_lo.us_v > c_floor.us_v && c_for_hi.us_v > c_floor.us_v,
+              "S2: Non-forest herbaceous tiles honor true z0_land < 0.05 m while forest tiles preserve canopy z0");
+    }
+
+    // S3. Briegleb Fresnel ocean_albedo_direct & compute_surface_albedo backward-compat mu0 sentinel
+    {
+        const double a_def  = static_cast<double>(echo::surface::compute_surface_albedo(
+            echo::Real(0.0), echo::Real(0.0), echo::Real(1.0), echo::Real(0.18), echo::Real(0.0)));
+        const double a_hi   = static_cast<double>(echo::surface::compute_surface_albedo(
+            echo::Real(0.0), echo::Real(0.0), echo::Real(1.0), echo::Real(0.18), echo::Real(0.0),
+            echo::Real(-1.0), echo::Real(0.0), echo::Real(0.0), echo::Real(-1.0), echo::Real(240.0), echo::Real(0.90)));
+        const double a_lo   = static_cast<double>(echo::surface::compute_surface_albedo(
+            echo::Real(0.0), echo::Real(0.0), echo::Real(1.0), echo::Real(0.18), echo::Real(0.0),
+            echo::Real(-1.0), echo::Real(0.0), echo::Real(0.0), echo::Real(-1.0), echo::Real(240.0), echo::Real(0.15)));
+        const echo::Real a_lnd_def = echo::surface::compute_surface_albedo(
+            echo::Real(1.0), echo::Real(0.0), echo::Real(0.0), echo::Real(0.22), echo::Real(30.0),
+            echo::Real(2.0), echo::Real(0.4), echo::Real(0.0), echo::Real(0.5), echo::Real(200.0));
+        const echo::Real a_lnd_mu  = echo::surface::compute_surface_albedo(
+            echo::Real(1.0), echo::Real(0.0), echo::Real(0.0), echo::Real(0.22), echo::Real(30.0),
+            echo::Real(2.0), echo::Real(0.4), echo::Real(0.0), echo::Real(0.5), echo::Real(200.0), echo::Real(0.90));
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [S3] Ocean albedo: default=" << a_def << ", mu0=0.90 -> " << a_hi
+                  << ", mu0=0.15 -> " << a_lo << ", land_0ulp=" << (a_lnd_def == a_lnd_mu) << "\n";
+        check(std::abs(a_def - 0.07) < 1.0e-6 && a_hi < 0.045 && a_lo > 0.14 && a_lnd_def == a_lnd_mu,
+              "S3: Briegleb Fresnel ocean albedo preserves 0.07 default sentinel and 0-ULP land/snow invariance");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -3950,6 +4066,7 @@ int main(int argc, char* argv[]) {
         test_v543_lsm_seb_fixes();
         test_v544_soil_hydrology_and_skin_capacitor(g60);
         test_v545_bare_soil_thin_snow_and_pbl_floor(g60);
+        test_surface_refresh_z0veg_and_fresnel_albedo();
 
         std::cout << "\n=== Surface V5 Summary: " << g_pass << " passed, " << g_fail << " failed ===\n";
     }

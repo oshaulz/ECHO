@@ -479,6 +479,14 @@ ECHO_INLINE Real nocturnal_ctopo_stress_factor(Real ctopo, Real hfx) {
     return Real(1.0) + f_sbl * (ctopo - Real(1.0));
 }
 
+// Briegleb et al. (1986) Fresnel direct-beam ocean surface albedo as a function of cos(SZA).
+ECHO_INLINE Real ocean_albedo_direct(Real mu0) {
+    const Real mc = Kokkos::max(Real(0.08), Kokkos::min(Real(1.0), mu0));
+    const Real alb = Real(0.026) / (Kokkos::pow(mc, Real(1.7)) + Real(0.065)) +
+                     Real(0.15) * (mc - Real(0.10)) * (mc - Real(0.50)) * (mc - Real(1.00));
+    return Kokkos::max(Real(0.02), Kokkos::min(Real(0.45), alb));
+}
+
 // v5.3.8 NCH-R4: Unified broadband surface albedo & emissivity shared identically across
 // radiation (CGridRadColumn, Gale3DRadColumnDev, rad_qdeim_project) and surface_column.hpp.
 ECHO_INLINE Real compute_surface_albedo(Real f_land, Real f_ice, Real f_wat,
@@ -487,7 +495,8 @@ ECHO_INLINE Real compute_surface_albedo(Real f_land, Real f_ice, Real f_wat,
                                         Real forest_frac = Real(0.0),
                                         Real urban_frac = Real(0.0),
                                         Real gvf_val = Real(-1.0),
-                                        Real rho_snow = Real(240.0)) {
+                                        Real rho_snow = Real(240.0),
+                                        Real mu0 = Real(-1.0)) {
     const Real fl = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), f_land));
     const Real fi = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), f_ice));
     const Real fw = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), f_wat));
@@ -533,7 +542,10 @@ ECHO_INLINE Real compute_surface_albedo(Real f_land, Real f_ice, Real f_wat,
         const Real alb_snow = (Real(1.0) - f_snow) * alb_base + f_snow * Kokkos::max(alb_base, alb_sn_target);
         alb_l = alb_base + w_bare * (alb_snow - alb_base);
     }
-    return fl * alb_l + fi * Real(0.65) + fw * Real(0.07);
+    const Real alb_wat = (mu0 > Real(0.01))
+                             ? (Real(0.78) * ocean_albedo_direct(mu0) + Real(0.22) * Real(0.06))
+                             : Real(0.07);
+    return fl * alb_l + fi * Real(0.65) + fw * alb_wat;
 }
 
 ECHO_INLINE Real compute_surface_emissivity(Real f_land, Real f_ice, Real f_wat,
@@ -1855,9 +1867,13 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             Real beta_veg_can = Real(0.04);
             Real z1_veg = z1;
             if (use_canopy) {
-                // Tall forest canopy uses full z1 (exact pi_2m parity) with Chen-Zhang bluff-body z0h
+                // Tall forest canopy uses full z1 (exact pi_2m parity) with Chen-Zhang bluff-body z0h.
+                // Smoothly taper the 0.05 m canopy roughness floor to 0 as forest_val -> 0 so
+                // non-forest herbaceous/grassland tiles honor their true z0_land (0-ULP for forest_val >= 0.2).
                 z1_veg = z1;
-                Real z0_veg = Kokkos::max(col.z0_land(), Real(0.05) + Real(0.85) * forest_val);
+                Real z0_veg = Kokkos::max(
+                    col.z0_land(),
+                    Real(0.05) * Kokkos::min(Real(1.0), forest_val * Real(5.0)) + Real(0.85) * forest_val);
                 if constexpr (has_spp_z0) {
                     const Real m_z0 = col.spp_z0();
                     if (m_z0 != Real(1.0)) z0_veg = Kokkos::max(Real(1.0e-4), z0_veg * m_z0);
@@ -2593,6 +2609,8 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
     };
     constexpr bool has_ctopo_drag = requires(const SurfaceColumnAccessor& c) { c.ctopo_drag(Real(1.0), Real(1.0)); };
     constexpr bool has_w_dew_r    = requires(const SurfaceColumnAccessor& c) { c.w_dew(); };
+    constexpr bool has_emiss_r    = requires(const SurfaceColumnAccessor& c) { c.emiss_land(); };
+    constexpr bool has_spp_z0     = requires(const SurfaceColumnAccessor& c) { c.spp_z0(); };
 
     const Real dz0_safe = Kokkos::max(Real(5.0), col.dz0());
     const Real z1       = Real(0.5) * dz0_safe;
@@ -2715,8 +2733,13 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
 
         const bool use_v5_z0sn = (gvf_val >= Real(0.0) || (soil_cls >= 1 && soil_cls <= 12) ||
                                   use_canopy || use_urban || (has_t_snow0 && swe >= snow_2layer_min_swe()));
-        const Real z0_snow = compute_z0_snow(col.z0_land(), forest_val, use_v5_z0sn);
-        Real z0_eff = (Real(1.0) - f_snow) * col.z0_land() + f_snow * z0_snow;
+        Real z0_land_eff = col.z0_land();
+        if constexpr (has_spp_z0) {
+            const Real m_z0 = col.spp_z0();
+            if (m_z0 != Real(1.0)) z0_land_eff = Kokkos::max(Real(1.0e-4), z0_land_eff * m_z0);
+        }
+        const Real z0_snow = compute_z0_snow(z0_land_eff, forest_val, use_v5_z0sn);
+        Real z0_eff = (Real(1.0) - f_snow) * z0_land_eff + f_snow * z0_snow;
         if (use_urban) {
             z0_eff = Kokkos::max(z0_eff, (Real(1.0) - f_urb) * z0_eff + f_urb * Real(0.40));
         }
@@ -2756,7 +2779,17 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
                 const Real raw_tv = col.t_veg();
                 if (Kokkos::isfinite(raw_tv) && raw_tv > Real(150.0) && raw_tv < Real(360.0)) {
                     constexpr SolverReal em_v_r = SolverReal(0.97);
-                    const SolverReal em_g_r = SolverReal(0.96);
+                    Real em_land_v_r = Real(0.96);
+                    if constexpr (has_emiss_r) {
+                        const Real raw_em = col.emiss_land();
+                        if (Kokkos::isfinite(raw_em) && raw_em > Real(0.5) && raw_em <= Real(1.0)) {
+                            em_land_v_r = raw_em;
+                        }
+                    }
+                    const Real f_snow_em_r = Kokkos::max(Real(0.0), (f_snow - Real(0.2)) / Real(0.8));
+                    const Real em_land_eff_r =
+                        em_land_v_r + f_snow_em_r * Kokkos::max(Real(0.0), Real(0.985) - em_land_v_r);
+                    const SolverReal em_g_r = static_cast<SolverReal>(em_land_eff_r);
                     const SolverReal fc_r = static_cast<SolverReal>(f_can);
                     const SolverReal svf_f_r = SolverReal(1.0) - SolverReal(0.22) * static_cast<SolverReal>(forest_val);
                     const SolverReal svf_u_r = use_urban ? (SolverReal(1.0) - SolverReal(0.10) * static_cast<SolverReal>(f_urb)) : SolverReal(1.0);
@@ -2814,7 +2847,13 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
                 const Real raw_tv = col.t_veg();
                 if (Kokkos::isfinite(raw_tv) && raw_tv > Real(150.0) && raw_tv < Real(360.0)) tv = raw_tv;
                 const Real z1_veg = z1;
-                const Real z0_veg = Kokkos::max(col.z0_land(), Real(0.05) + Real(0.85) * forest_val);
+                Real z0_veg = Kokkos::max(
+                    col.z0_land(),
+                    Real(0.05) * Kokkos::min(Real(1.0), forest_val * Real(5.0)) + Real(0.85) * forest_val);
+                if constexpr (has_spp_z0) {
+                    const Real m_z0 = col.spp_z0();
+                    if (m_z0 != Real(1.0)) z0_veg = Kokkos::max(Real(1.0e-4), z0_veg * m_z0);
+                }
                 const Real z0h_veg = compute_land_z0h(z0_veg, Real(0.0), us_prev, true, forest_val);
                 Real beta_veg_can = compute_canopy_beta_evap(
                     col.soil_avail(), qs0_val, has_qsoil0, sw_dn_stom, has_sw_any,

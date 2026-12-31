@@ -1355,6 +1355,8 @@ ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf
                 if (dq_i != Real(0.0)) {
                     if (col.qv(k) + dq_i >= Real(0.0)) {
                         col.qv(k) += dq_i;
+                        const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
+                        col.thp(k) -= (static_cast<Real>(phys::Ls) / (static_cast<Real>(phys::cp) * pi_k)) * dq_i;
                     } else {
                         const SolverReal dm_i = static_cast<SolverReal>(buf.mass(k)) * static_cast<SolverReal>(dq_i);
                         if (precip_ice_acc + dm_i >= SolverReal(0.0)) precip_ice_acc += dm_i;
@@ -1552,6 +1554,8 @@ ECHO_INLINE void p3_sediment_rain_column(ColumnAccessor& col, SedBufAccessor& bu
                 if (dq_r != Real(0.0)) {
                     if (col.qv(k) + dq_r >= Real(0.0)) {
                         col.qv(k) += dq_r;
+                        const Real pi_k = Kokkos::max(Real(0.05), col.pi_bar(k) + col.pip(k));
+                        col.thp(k) -= (lv_r / (cp_r * pi_k)) * dq_r;
                     } else {
                         const SolverReal dm_r = static_cast<SolverReal>(buf.mass(k)) * static_cast<SolverReal>(dq_r);
                         if (precip_rain_acc + dm_r >= SolverReal(0.0)) precip_rain_acc += dm_r;

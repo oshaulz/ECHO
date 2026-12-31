@@ -4861,7 +4861,7 @@ void test_v532_rad_two_stream_fu96_and_pblh_diag() {
                   << " B (rec_ts=" << rec_ts << "), smem_0ulp=" << smem_exact
                   << ", night_sw0=" << night_zero_sw << std::fixed << "\n";
         check(max_dt < 1.0e-12 && max_dr < 1.0e-12 && max_cons_drift < 1.0e-12 &&
-                  max_ref_err < 1.0e-4 && floats_60 == 14 * 60 + 3 &&
+                  max_ref_err < 1.0e-4 && floats_60 == 16 * 60 + 3 &&
                   bytes_ts8 <= 49152u && rec_ts >= 8 && smem_exact && night_zero_sw,
               "v5.3.2 P0-1 (23.1): Exact 2-stream SW 1-slab==10-slab invariance, conservative flux, <=48KB smem, & 0-ULP night");
     }
@@ -5112,7 +5112,7 @@ void test_v533_rad_aerosol_fu96_and_subgrid_pbl() {
                   << " B (floats=" << floats_60 << ", 0ulp=" << smem_0ulp << ")\n";
         check(dsw_sl > 7.0 && dsw_sl < 20.0 &&
                   rockies_ratio > 0.42 && rockies_ratio < 0.62 &&
-                  night_0ulp && floats_60 == 14 * 60 + 3 && bytes_ts8 <= 49152u && smem_0ulp,
+                  night_0ulp && floats_60 == 16 * 60 + 3 && bytes_ts8 <= 49152u && smem_0ulp,
               "v5.3.3 P0-R1 (24.1): Background SW aerosol (0.08/0.03, pf^2 pressure scaling), 0-ULP night, & 0 extra SMEM");
     }
 
@@ -5405,7 +5405,7 @@ void test_v534_edmf_cu_option_e_and_lwdn() {
                   << std::fixed << ", smem_0ulp=" << smem_exact << "\n";
         check(mono_non_inc && max_step_jump < 45.0 && jump_2e5 < 3.0 &&
                   sub_bridge_2e5 > 5.0 && dsw_ge4e5 < 1.0e-4 &&
-                  floats_60 == 14 * 60 + 3 && smem_exact && c_mix.swd_v > echo::Real(40.0),
+                  floats_60 == 16 * 60 + 3 && smem_exact && c_mix.swd_v > echo::Real(40.0),
               "v5.3.4 P0-R1/R2 (25.1): sub_wt=4e-5 eliminates qc=2e-5 SW cliff, preserves >=4e-5 zero double-counting & SMEM parity");
     }
 
@@ -5908,7 +5908,7 @@ void test_v536_eml_lid_seal_and_low_sun_3d_cloud_sw() {
                   << ", smem_0ulp=" << rad_smem_0ulp << "\n";
         check(dsw_dawn_pblh > 0.10 && sv_sh.sigma_s < sv_dp.sigma_s &&
                   c_str.swd_v > echo::Real(110.0) &&
-                  inv_0ulp && rad_floats == 14 * 60 + 3 && rad_smem_0ulp,
+                  inv_0ulp && rad_floats == 16 * 60 + 3 && rad_smem_0ulp,
               "v5.3.6 PHYS-R1 (27.2): Low-sun 3D cloud SW & shallow-CBL pblh sigma_s lift morning SW with 0-ULP stable/SMEM guards");
     }
 }
@@ -6437,6 +6437,406 @@ void test_v544_band0_ultradry_lw_rebalance() {
           "v5.4.4 P1-LW (31.1-31.2): Band-0 ultra-dry DLWRF gain (+6..+8 W/m^2 at SAW T), SAW<=176, 0-ULP OLR, Kirchhoff clr/cld closure, & SMEM 0-ULP");
 }
 
+// ============================================================================
+// 32. Tripleclouds, Exp-Random, 3M P3/Cat-2/Rain Optics, Fresnel Ocean,
+//     Valley Kirchhoff svf, rescale_sw_zenith Sunrise/Twilight, & SmemP3SedBuf Closure
+// ============================================================================
+struct FullP3RadCol : CoupledDiurnalCol {
+    ColVec<echo::Real> qr_v, nr_v, qi2_v, qir2_v, bir2_v, ni2_v, zi1_v, zi2_v;
+
+    FullP3RadCol() = default;
+    explicit FullP3RadCol(const CoupledDiurnalCol& base)
+        : CoupledDiurnalCol(base),
+          qr_v(base.nz, echo::Real(0.0)), nr_v(base.nz, echo::Real(0.0)),
+          qi2_v(base.nz, echo::Real(0.0)), qir2_v(base.nz, echo::Real(0.0)),
+          bir2_v(base.nz, echo::Real(0.0)), ni2_v(base.nz, echo::Real(0.0)),
+          zi1_v(base.nz, echo::Real(0.0)), zi2_v(base.nz, echo::Real(0.0)) {}
+
+    [[maybe_unused]] ECHO_INLINE echo::Real qr(int k) const   { return qr_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real nr(int k) const   { return nr_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real qi2(int k) const  { return qi2_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real qir2(int k) const { return qir2_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real bir2(int k) const { return bir2_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real ni2(int k) const  { return ni2_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real zi1(int k) const  { return zi1_v[k]; }
+    [[maybe_unused]] ECHO_INLINE echo::Real zi2(int k) const  { return zi2_v[k]; }
+};
+
+void test_tripleclouds_3m_optics_kirchhoff_and_rescaling() {
+    std::cout << "\n[Test 32] Tripleclouds, Exp-Random, 3M Optics, Fresnel Ocean, Valley Kirchhoff, & Rescaling\n";
+
+    echo::GridConfig gcfg = echo::GridConfig::hrrr_hrdps_2km(1);
+    gcfg.nx = 2; gcfg.ny = 2;
+    echo::Grid g60(gcfg);
+    const double tsoil_d[4] = {285.0, 285.0, 285.0, 285.0};
+
+    CoupledDiurnalCol c_base;
+    init_winter_sounding(c_base, g60, 285.0, 0.35, 5.0, 35.0, -97.0,
+                         0.0, 0.15, 0.18, 0.96, 0.35, 0.25, tsoil_d);
+
+    const int rad_floats = echo::radiation::rad_smem_floats_per_thread(gcfg.nz);
+    const size_t rad_bytes_ts8 = echo::radiation::rad_smem_team_bytes(gcfg.nz, 8) + 256u;
+    std::vector<echo::Real> r_smem(static_cast<size_t>(rad_floats) * 8u, echo::Real(0.0));
+
+    // 32.1 3M P3 mu_i dispersion (mu=0 vs 2 vs 8), Cat-2 graupel, Rain qr/nr, & SMEM 0-ULP
+    auto run_anvil_mu = [&](echo::Real mu_target) {
+        FullP3RadCol col(c_base);
+        for (int k = 0; k < col.nz; ++k) {
+            if (col.zs[k] >= 7000.0f && col.zs[k] <= 10500.0f) {
+                col.qi_v[k] = echo::Real(3.0e-4);
+                col.ni_v[k] = echo::Real(4.0e5);
+                col.zi1_v[k] = echo::microphysics::p3_zi_from_moments(
+                    col.qi_v[k], col.ni_v[k], echo::Real(100.0), mu_target);
+            }
+        }
+        echo::radiation::compute_radiation_column(col, col.nz, 339, 18.0 * 3600.0, true, true);
+        return col;
+    };
+    const FullP3RadCol c_mu0 = run_anvil_mu(echo::Real(0.0));
+    const FullP3RadCol c_mu2 = run_anvil_mu(echo::Real(2.0));
+    const FullP3RadCol c_mu8 = run_anvil_mu(echo::Real(8.0));
+
+    FullP3RadCol c_rain_cat2(c_base);
+    for (int k = 0; k < c_rain_cat2.nz; ++k) {
+        if (c_rain_cat2.zs[k] >= 600.0f && c_rain_cat2.zs[k] <= 2400.0f) {
+            c_rain_cat2.qr_v[k] = echo::Real(8.0e-4);
+            c_rain_cat2.nr_v[k] = echo::Real(1.5e3);
+        }
+        if (c_rain_cat2.zs[k] >= 3500.0f && c_rain_cat2.zs[k] <= 6500.0f) {
+            c_rain_cat2.qi2_v[k]  = echo::Real(6.0e-4);
+            c_rain_cat2.qir2_v[k] = echo::Real(5.0e-4);
+            c_rain_cat2.bir2_v[k] = echo::Real(5.0e-4 / 500.0);
+            c_rain_cat2.ni2_v[k]  = echo::Real(2.0e3);
+            c_rain_cat2.zi2_v[k]  = echo::microphysics::p3_zi_from_moments(
+                c_rain_cat2.qi2_v[k], c_rain_cat2.ni2_v[k], echo::Real(433.0), echo::Real(1.0));
+        }
+    }
+    FullP3RadCol c_rc_smem = c_rain_cat2;
+    FullP3RadCol c_clr_ref(c_base);
+    echo::radiation::compute_radiation_column(c_clr_ref, c_clr_ref.nz, 339, 18.0 * 3600.0, true, true);
+    echo::radiation::compute_radiation_column(c_rain_cat2, c_rain_cat2.nz, 339, 18.0 * 3600.0, true, true);
+    echo::radiation::compute_radiation_column_smem(c_rc_smem, r_smem.data(), 4, 8,
+                                                   c_rc_smem.nz, 339, 18.0 * 3600.0, true, true);
+    bool rc_smem_0ulp = (c_rain_cat2.swd_v == c_rc_smem.swd_v) && (c_rain_cat2.swn_v == c_rc_smem.swn_v) &&
+                        (c_rain_cat2.lwd_v == c_rc_smem.lwd_v) && (c_rain_cat2.lwn_v == c_rc_smem.lwn_v);
+    for (int k = 0; k < c_rain_cat2.nz; ++k) {
+        if (c_rain_cat2.rad_v[k] != c_rc_smem.rad_v[k]) rc_smem_0ulp = false;
+    }
+
+    // Subgrid cold cirrus (qi==0, T<227 K where fi_cold==1.0, RH_i>100%) classified with ice SW optics
+    CoupledDiurnalCol c_sub_cir = c_base;
+    int k_cir_chk = -1;
+    for (int k = 0; k < c_sub_cir.nz; ++k) {
+        const double tk = c_sub_cir.T_at(k);
+        if (tk < 227.0 && tk > 212.0) {
+            const double pk = echo::phys::p0 * std::pow(static_cast<double>(c_sub_cir.pib[k]),
+                                                        echo::phys::cp / echo::phys::Rd);
+            const double tc = tk - 273.15;
+            const double esi = 611.2 * std::exp(21.875 * tc / std::max(30.0, tk - 7.66));
+            const double qsi = echo::phys::eps_v * esi / std::max(100.0, pk - esi);
+            c_sub_cir.qv_v[k]  = static_cast<echo::Real>(1.05 * qsi);
+            c_sub_cir.tke_v[k] = echo::Real(0.08);
+            if (k_cir_chk < 0) k_cir_chk = k;
+        }
+    }
+    echo::radiation::LocalRadScratch<echo::radiation::RAD_MAX_NZ> scr_cir;
+    echo::radiation::compute_radiation_column_impl(c_sub_cir, scr_cir, c_sub_cir.nz, 339, 18.0 * 3600.0, true, true, false);
+    const bool sub_cir_active = (k_cir_chk >= 0) && (scr_cir.c_frac(k_cir_chk) > echo::Real(0.05));
+
+    std::cout << std::fixed << std::setprecision(2)
+              << "  [32.1] 3M Anvil SW_dn(mu=0/2/8)=(" << c_mu0.swd_v << "/" << c_mu2.swd_v << "/" << c_mu8.swd_v
+              << " W/m^2), Cat2+Rain SW=" << c_rain_cat2.swd_v << " (clr=" << c_clr_ref.swd_v
+              << "), DLW=" << c_rain_cat2.lwd_v << " (clr=" << c_clr_ref.lwd_v
+              << "), sub_cir_cf=" << (k_cir_chk >= 0 ? static_cast<double>(scr_cir.c_frac(k_cir_chk)) : 0.0)
+              << ", smem=" << rad_bytes_ts8 << " B, smem_0ulp=" << rc_smem_0ulp << "\n";
+    check(c_mu0.swd_v > c_mu2.swd_v + echo::Real(20.0) &&
+              c_mu2.swd_v > c_mu8.swd_v + echo::Real(10.0) &&
+              c_rain_cat2.swd_v < c_clr_ref.swd_v - echo::Real(100.0) &&
+              c_rain_cat2.lwd_v > c_clr_ref.lwd_v + echo::Real(20.0) &&
+              sub_cir_active && c_sub_cir.swd_v < c_clr_ref.swd_v &&
+              rad_floats == 16 * 60 + 3 && rad_bytes_ts8 <= 49152u && rc_smem_0ulp,
+          "32.1: 3M P3 mu_i dispersion, Cat-2/Rain cloud optics, subgrid cirrus, <=48KB SMEM & 0-ULP parity");
+
+    // 32.2 Fresnel ocean direct/diffuse albedo split & valley sky_view Kirchhoff LW closure
+    CoupledDiurnalCol c_ocn_hi = c_base;
+    c_ocn_hi.lm_v = echo::Real(0.0); c_ocn_hi.ice_v = echo::Real(0.0);
+    c_ocn_hi.lat_v = echo::Real(28.0); c_ocn_hi.lon_v = echo::Real(-90.0);
+    CoupledDiurnalCol c_ocn_lo = c_ocn_hi;
+    echo::radiation::compute_radiation_column(c_ocn_hi, c_ocn_hi.nz, 172, 18.0 * 3600.0, true, true);
+    echo::radiation::compute_radiation_column(c_ocn_lo, c_ocn_lo.nz, 339, 13.8 * 3600.0, true, true);
+    const double alb_ocn_hi = 1.0 - static_cast<double>(c_ocn_hi.swn_v) / std::max(1.0, static_cast<double>(c_ocn_hi.swd_v));
+    const double alb_ocn_lo = 1.0 - static_cast<double>(c_ocn_lo.swn_v) / std::max(1.0, static_cast<double>(c_ocn_lo.swd_v));
+
+    CoupledDiurnalCol c_val = c_base;
+    c_val.svf_v = echo::Real(0.65);
+    c_val.eml_v = echo::Real(0.90);
+    c_val.tskin_v = echo::Real(280.0);
+    echo::radiation::compute_radiation_column(c_val, c_val.nz, 339, 6.0 * 3600.0, true, true);
+    const double b_val = static_cast<double>(echo::radiation::SIGMA_SB) * std::pow(280.0, 4);
+    const double lwn_kirch_exp = 0.90 * (static_cast<double>(c_val.lwd_v) - b_val);
+    const double lwn_kirch_err = std::abs(static_cast<double>(c_val.lwn_v) - lwn_kirch_exp);
+
+    std::cout << std::fixed << std::setprecision(4)
+              << "  [32.2] Fresnel ocean eff_alb(high/low sun)=(" << alb_ocn_hi << "/" << alb_ocn_lo
+              << ") | Valley Kirchhoff(svf=0.65,em=0.90) |err|=" << std::scientific << lwn_kirch_err
+              << " W/m^2" << std::fixed << "\n";
+    check(alb_ocn_hi < 0.045 && alb_ocn_lo > 0.12 && alb_ocn_lo > alb_ocn_hi + 0.08 &&
+              lwn_kirch_err < 1.0e-3,
+          "32.2: Briegleb Fresnel ocean albedo SZA response & exact valley sky_view Kirchhoff LW closure");
+
+    // 32.3 rescale_sw_zenith sunrise non-zero-lock, twilight exact telescoping, & sunset clean zeroing
+    {
+        echo::GridConfig rcfg;
+        rcfg.nx = 2; rcfg.ny = 2; rcfg.nz = 16; rcfg.n_ens = 1; rcfg.ng = 1;
+        rcfg.dx = 2000.0; rcfg.dy = 2000.0; rcfg.z_top = 12000.0;
+        echo::Grid rgrid(rcfg);
+        echo::ModelConfig rmcfg;
+        rmcfg.enable_radiation = true;
+        rmcfg.start_day_of_year = 339;
+        rmcfg.rad_dt = 300.0;
+        Kokkos::deep_copy(rgrid.lat, echo::Real(35.0));
+        Kokkos::deep_copy(rgrid.lon, echo::Real(-97.0));
+        echo::State rst(rcfg);
+        rst.zero();
+
+        // Find exact Dec 5 sunrise UTC where mu(t_rad = t0+240s) > 0.0105 while mu(t0) <= -0.0005
+        double t_rise = -1.0;
+        for (int s = 0; s < 5400; s += 5) {
+            const double t_cand = 13.0 * 3600.0 + static_cast<double>(s);
+            const echo::Real mu0_cand = echo::radiation::cosine_solar_zenith(echo::Real(35.0), echo::Real(-97.0), 339, t_cand);
+            const echo::Real mu1_cand = echo::radiation::cosine_solar_zenith(echo::Real(35.0), echo::Real(-97.0), 339, t_cand + 240.0);
+            if (mu0_cand <= echo::Real(-0.0005) && mu1_cand > echo::Real(0.0105)) {
+                t_rise = t_cand;
+                break;
+            }
+        }
+        const double t_rad = t_rise + 240.0;
+        const double mu_rad = static_cast<double>(echo::radiation::cosine_solar_zenith(echo::Real(35.0), echo::Real(-97.0), 339, t_rad));
+        const double sw_init = 20.0;
+        Kokkos::deep_copy(rst.sfc.sw_down, static_cast<echo::Real>(sw_init));
+        Kokkos::deep_copy(rst.sfc.sw_net,  static_cast<echo::Real>(0.8 * sw_init));
+
+        // Step 0 backward to pre-sunrise (mu <= 0), then forward 18 x 60 s through twilight crossing mu=0.05
+        echo::radiation::rescale_sw_zenith(rgrid, rmcfg, rst, t_rad, t_rise);
+        double t_prev = t_rise;
+        for (int step = 1; step <= 18; ++step) {
+            const double t_cur = t_rise + 60.0 * static_cast<double>(step);
+            echo::radiation::rescale_sw_zenith(rgrid, rmcfg, rst, t_prev, t_cur);
+            t_prev = t_cur;
+        }
+        auto h_swd = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, rst.sfc.sw_down);
+        const double sw_after_rise = static_cast<double>(h_swd(0, rcfg.ng, rcfg.ng));
+        const double mu_final = static_cast<double>(echo::radiation::cosine_solar_zenith(echo::Real(35.0), echo::Real(-97.0), 339, t_prev));
+        const double sw_exact = sw_init * (mu_final / mu_rad);
+        const double rel_tele_err = std::abs(sw_after_rise - sw_exact) / std::max(1.0e-6, sw_exact);
+
+        // Sunset test: find afternoon UTC where mu crosses 0 downward and verify clean zeroing
+        double t_set = 23.0 * 3600.0;
+        for (int s = 0; s < 7200; s += 15) {
+            const double t_cand = 22.0 * 3600.0 + static_cast<double>(s);
+            const echo::Real mu_a = echo::radiation::cosine_solar_zenith(echo::Real(35.0), echo::Real(-97.0), 339, t_cand);
+            const echo::Real mu_b = echo::radiation::cosine_solar_zenith(echo::Real(35.0), echo::Real(-97.0), 339, t_cand + 180.0);
+            if (mu_a > echo::Real(0.005) && mu_b <= echo::Real(-0.002)) {
+                t_set = t_cand;
+                break;
+            }
+        }
+        Kokkos::deep_copy(rst.sfc.sw_down, echo::Real(15.0));
+        Kokkos::deep_copy(rst.sfc.sw_net,  echo::Real(12.0));
+        echo::radiation::rescale_sw_zenith(rgrid, rmcfg, rst, t_set, t_set + 180.0);
+        auto h_swd_set = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, rst.sfc.sw_down);
+        auto h_swn_set = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, rst.sfc.sw_net);
+        const bool sunset_zero = (h_swd_set(0, rcfg.ng, rcfg.ng) == echo::Real(0.0)) &&
+                                 (h_swn_set(0, rcfg.ng, rcfg.ng) == echo::Real(0.0));
+
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [32.3] rescale_sw_zenith sunrise->twilight(mu=" << mu_final << "): SW=" << sw_after_rise
+                  << " vs exact=" << sw_exact << " (rel_err=" << std::scientific << rel_tele_err
+                  << "), sunset_zero=" << sunset_zero << std::fixed << "\n";
+        check(sw_after_rise > 10.0 && mu_final > 0.05 && rel_tele_err < 1.0e-4 && sunset_zero,
+              "32.3: rescale_sw_zenith eliminates sunrise zero-lock & twilight drift while zeroing sunset cleanly");
+    }
+
+    // 32.4 SmemP3SedBuf moist-enthalpy closure under StorageReal quantization (n_sed > 1)
+    {
+        struct SedTestCol {
+            int nz = 8;
+            echo::StorageReal qi_v[8]{}, qir_v[8]{}, bir_v[8]{}, ni_v[8]{};
+            echo::StorageReal qr_v[8]{}, nr_v[8]{}, qc_v[8]{};
+            echo::Real qv_v[8]{}, thp_v[8]{}, pip_v[8]{}, pib_v[8]{}, rhob_v[8]{}, dzs_v[8]{};
+            echo::Real pr_rain = echo::Real(0.0), pr_ice = echo::Real(0.0);
+
+            ECHO_INLINE echo::StorageReal& qi(int k)  { return qi_v[k]; }
+            ECHO_INLINE echo::StorageReal& qir(int k) { return qir_v[k]; }
+            ECHO_INLINE echo::StorageReal& bir(int k) { return bir_v[k]; }
+            ECHO_INLINE echo::StorageReal& ni(int k)  { return ni_v[k]; }
+            ECHO_INLINE echo::StorageReal& qr(int k)  { return qr_v[k]; }
+            ECHO_INLINE echo::StorageReal& nr(int k)  { return nr_v[k]; }
+            ECHO_INLINE echo::StorageReal& qc(int k)  { return qc_v[k]; }
+            ECHO_INLINE echo::Real& qv(int k)         { return qv_v[k]; }
+            ECHO_INLINE echo::Real& thp(int k)        { return thp_v[k]; }
+            ECHO_INLINE echo::Real  pip(int k) const  { return pip_v[k]; }
+            ECHO_INLINE echo::Real  pi_bar(int k) const { return pib_v[k]; }
+            ECHO_INLINE echo::Real  rho_bar(int k) const { return rhob_v[k]; }
+            ECHO_INLINE echo::Real  dz_s(int k) const { return dzs_v[k]; }
+            ECHO_INLINE echo::Real  get_qi2(int) const { return echo::Real(0.0); }
+            ECHO_INLINE echo::Real  get_qir2(int) const { return echo::Real(0.0); }
+            ECHO_INLINE echo::Real  get_bir2(int) const { return echo::Real(0.0); }
+            ECHO_INLINE echo::Real  get_ni2(int) const { return echo::Real(0.0); }
+            ECHO_INLINE void set_ice2(int, echo::Real, echo::Real, echo::Real, echo::Real) {}
+            ECHO_INLINE void add_precip_rain(echo::Real d) { pr_rain += d; }
+            ECHO_INLINE void add_precip_ice(echo::Real d)  { pr_ice += d; }
+        };
+        SedTestCol scol;
+        for (int k = 0; k < scol.nz; ++k) {
+            scol.dzs_v[k] = echo::Real(40.0);
+            scol.rhob_v[k] = echo::Real(1.0);
+            scol.pib_v[k] = echo::Real(0.95);
+            scol.qv_v[k]  = echo::Real(0.005);
+            scol.thp_v[k] = echo::Real(0.0);
+            if (k >= 2 && k <= 6) {
+                scol.qi_v[k] = echo::StorageReal(2.5e-3f);
+                scol.qir_v[k] = echo::StorageReal(2.0e-3f);
+                scol.bir_v[k] = echo::StorageReal(2.0e-3f / 500.0f);
+                scol.ni_v[k] = echo::StorageReal(5.0e3f);
+                scol.qr_v[k] = echo::StorageReal(2.5e-3f);
+                scol.nr_v[k] = echo::StorageReal(1.0e3f);
+            }
+        }
+        auto total_moist_enthalpy = [&](const SedTestCol& c) {
+            double H = 0.0;
+            for (int k = 0; k < c.nz; ++k) {
+                const double m = static_cast<double>(c.rhob_v[k] * c.dzs_v[k]);
+                const double pi_k = static_cast<double>(c.pib_v[k] + c.pip_v[k]);
+                H += m * (echo::phys::cp * static_cast<double>(c.thp_v[k]) * pi_k +
+                          echo::phys::Lv * static_cast<double>(c.qv_v[k]) -
+                          echo::phys::Lf * static_cast<double>(c.qi_v[k]));
+            }
+            H -= echo::phys::Lf * static_cast<double>(c.pr_ice);
+            return H;
+        };
+        const double H0 = total_moist_enthalpy(scol);
+        std::vector<echo::Real> sbuf(static_cast<size_t>(6 * echo::microphysics::P3_SED_BUF), echo::Real(0.0));
+        echo::microphysics::SmemP3SedBuf buf{sbuf.data(), 0, 1};
+        int k_ml = -1;
+        bool any_i = false, any_l = false;
+        echo::microphysics::p3_sediment_ice_column<false, false, false>(
+            scol, buf, 6, k_ml, echo::Real(60.0), echo::SolverReal(60.0), &any_i);
+        echo::microphysics::p3_sediment_rain_column<false, false>(
+            scol, buf, 6, k_ml, echo::Real(60.0), echo::SolverReal(60.0), false, &any_l);
+        const double H1 = total_moist_enthalpy(scol);
+        const double dH_rel = std::abs(H1 - H0) / std::max(1.0, std::abs(H0));
+        std::cout << std::scientific << std::setprecision(2)
+                  << "  [32.4] SmemP3SedBuf moist enthalpy closure: |dH|/|H0|=" << dH_rel << std::fixed << "\n";
+        check(dH_rel < 1.0e-5,
+              "32.4: SmemP3SedBuf sedimentation preserves First-Law moist enthalpy under StorageReal quantization");
+    }
+
+    // 32.5 RAD-2 2x2 gate catches flat snow/forest boundary (forest_frac 0.85 -> 0.0 at SWE=30 mm)
+    {
+        echo::GridConfig qcfg;
+        qcfg.nx = 4; qcfg.ny = 4; qcfg.nz = 24; qcfg.n_ens = 1; qcfg.ng = 1;
+        qcfg.dx = 2000.0; qcfg.dy = 2000.0; qcfg.z_top = 18000.0; qcfg.dz_stretch = 1.5;
+        qcfg.bc_x = echo::BoundaryType::Periodic; qcfg.bc_y = echo::BoundaryType::Periodic;
+        echo::Grid qgrid(qcfg);
+        Kokkos::deep_copy(qgrid.lat, echo::Real(45.0));
+        Kokkos::deep_copy(qgrid.lon, echo::Real(-93.0));
+        echo::ReferenceState qref(qgrid);
+        qref.init_constant_N(qgrid, 268.0, 0.01);
+        echo::ModelConfig qmc;
+        qmc.enable_radiation = true;
+        qmc.enable_microphysics = true;
+        qmc.enable_p3_ice = true;
+        qmc.enable_surface = false;
+        qmc.enable_pbl_tke = false;
+        qmc.start_day_of_year = 339;
+        qmc.start_utc_seconds = 18.0 * 3600.0;
+        qmc.rad_dt = 300.0;
+        qmc.gale.n_fast_modes = 4;
+        echo::State qst(qcfg);
+        qst.zero();
+        Kokkos::deep_copy(qst.sfc.land_mask, echo::Real(1.0));
+        Kokkos::deep_copy(qst.sfc.albedo_land, echo::Real(0.18));
+        Kokkos::deep_copy(qst.sfc.emiss_land, echo::Real(0.96));
+        Kokkos::deep_copy(qst.sfc.snow_swe, echo::Real(30.0));
+        Kokkos::deep_copy(qst.sfc.snow_age_days, echo::Real(0.5));
+        Kokkos::deep_copy(qst.sfc.rho_snow, echo::Real(150.0));
+        Kokkos::deep_copy(qst.sfc.t_skin, echo::Real(266.0));
+        Kokkos::deep_copy(qst.sfc.sky_view, echo::Real(1.0));
+        // Sharp forest/meadow contrast inside quad (0,0): (ng,ng) forest=0.85 vs (ng,ng+1) meadow=0.0
+        auto h_for = Kokkos::create_mirror_view(qst.sfc.forest_frac);
+        auto h_gvf = Kokkos::create_mirror_view(qst.sfc.gvf);
+        Kokkos::deep_copy(h_for, echo::Real(0.0));
+        Kokkos::deep_copy(h_gvf, echo::Real(0.0));
+        h_for(qcfg.ng, qcfg.ng) = echo::Real(0.85);
+        h_gvf(qcfg.ng, qcfg.ng) = echo::Real(0.85);
+        Kokkos::deep_copy(qst.sfc.forest_frac, h_for);
+        Kokkos::deep_copy(qst.sfc.gvf, h_gvf);
+
+        echo::gale::Gale3DDycore qdyc(qgrid, qref, qmc, qmc.gale);
+        qdyc.import_from_state(qst);
+        qdyc.step(qst, 60.0);
+        auto h_swn_g = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, qst.sfc.sw_net);
+        auto h_swd_g = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, qst.sfc.sw_down);
+        const double swn_for  = static_cast<double>(h_swn_g(0, qcfg.ng, qcfg.ng));
+        const double swn_mead = static_cast<double>(h_swn_g(0, qcfg.ng, qcfg.ng + 1));
+        const double swd_for  = static_cast<double>(h_swd_g(0, qcfg.ng, qcfg.ng));
+        const double swd_mead = static_cast<double>(h_swd_g(0, qcfg.ng, qcfg.ng + 1));
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [32.5] RAD-2 forest/snow edge: SW_dn(for/mead)=(" << swd_for << "/" << swd_mead
+                  << "), SW_net(for/mead)=(" << swn_for << "/" << swn_mead << " W/m^2)\n";
+        // Bright snow meadow has higher multiple-reflection SW_dn (> +5 W/m^2 vs smeared 0.0) and much lower SW_net than dark boreal forest
+        check(swd_mead > swd_for + 5.0 && swn_for > swn_mead + 150.0,
+              "32.5: RAD-2 2x2 gate resolves flat snow/forest boundary without smearing multiple-reflection SW_dn");
+    }
+
+    // 32.6 effective_rad_dt exact solar_ephemeris EoT check (Nov 4 DOY=308 sunrise at 40N, -75W)
+    {
+        echo::GridConfig ecfg;
+        ecfg.nx = 4; ecfg.ny = 4; ecfg.nz = 16; ecfg.n_ens = 1; ecfg.ng = 1;
+        ecfg.dx = 2000.0; ecfg.dy = 2000.0; ecfg.z_top = 12000.0;
+        echo::Grid egrid(ecfg);
+        Kokkos::deep_copy(egrid.lat, echo::Real(40.0));
+        Kokkos::deep_copy(egrid.lon, echo::Real(-75.0));
+        echo::ReferenceState eref(egrid);
+        eref.init_constant_N(egrid, 280.0, 0.01);
+        echo::ModelConfig emc;
+        emc.enable_radiation = true;
+        emc.enable_microphysics = false;
+        emc.enable_surface = false;
+        emc.enable_pbl_tke = false;
+        emc.start_day_of_year = 308;
+        // 11:36:30 UTC: midpoint +150s = 11:39:00 UTC has exact mu ~ +0.010 (> 0.01, sun UP!),
+        // whereas old no-EoT approximation gave mu_approx ~ -0.054 (<= -0.02, erroneously holding 600s night cadence).
+        emc.start_utc_seconds = 11.0 * 3600.0 + 36.5 * 60.0;
+        emc.rad_dt = 300.0;
+        emc.gale.n_fast_modes = 4;
+        echo::State est(ecfg);
+        est.zero();
+        Kokkos::deep_copy(est.sfc.land_mask, echo::Real(1.0));
+        Kokkos::deep_copy(est.sfc.albedo_land, echo::Real(0.18));
+        Kokkos::deep_copy(est.sfc.emiss_land, echo::Real(0.96));
+        Kokkos::deep_copy(est.sfc.t_skin, echo::Real(278.0));
+        Kokkos::deep_copy(est.sfc.sky_view, echo::Real(1.0));
+        echo::gale::Gale3DDycore edyc(egrid, eref, emc, emc.gale);
+        edyc.import_from_state(est);
+        // Step 0 initializes radiation at t=0 (utc_mid = 11:39Z); advance 300 s -> must re-evaluate at t=300 s!
+        edyc.step(est, 60.0);
+        auto h_swd0 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, est.sfc.sw_down);
+        const double swd_t0 = static_cast<double>(h_swd0(0, ecfg.ng, ecfg.ng));
+        for (int s = 1; s <= 5; ++s) edyc.step(est, 60.0);
+        auto h_swd5 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, est.sfc.sw_down);
+        const double swd_t5 = static_cast<double>(h_swd5(0, ecfg.ng, ecfg.ng));
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [32.6] Nov 4 DOY=308 sunrise (EoT=+16.4 min): SW_dn(t=0)=" << swd_t0
+                  << ", SW_dn(t=300s)=" << swd_t5 << " W/m^2\n";
+        // At t=0 (11:36:30Z, mid 11:39Z) sun is just below mu=0.01 -> swd_t0==0; at t=300s (mid 11:44Z)
+        // exact solar_ephemeris EoT keeps 300s cadence so radiation updates to >10 W/m^2 instead of holding 600s!
+        check(swd_t0 == 0.0 && swd_t5 > 5.0,
+              "32.6: effective_rad_dt uses exact solar_ephemeris EoT and updates at 300s cadence across Nov 4 sunrise");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -6476,6 +6876,7 @@ int main(int argc, char* argv[]) {
         test_v542_cb2002_dawn_fog_and_stratus_invariance();
         test_v543_f5_bounded_stratus_and_pbl_tofd();
         test_v544_band0_ultradry_lw_rebalance();
+        test_tripleclouds_3m_optics_kirchhoff_and_rescaling();
         std::cout << "\n============================================================\n";
         std::cout << "  Summary: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
         std::cout << "============================================================\n";

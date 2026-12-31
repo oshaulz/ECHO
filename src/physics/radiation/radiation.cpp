@@ -8,13 +8,16 @@ namespace {
 struct CGridRadColumn {
     int e, j, i;
     bool has_2cat;
+    bool has_3mom;
+    bool has_3mom_c2;
     bool has_smoke;
     bool use_snow_age;
     Real h1_c, h2_c;
     View4D<Real> v_thp, v_pip, v_qv;
-    View4D<StorageReal> v_qc, v_nc, v_qi, v_qir, v_bir, v_ni;
+    View4D<StorageReal> v_qc, v_nc, v_qr, v_nr, v_qi, v_qir, v_bir, v_ni;
     View4D<Real> v_tke;
-    View4D<StorageReal> v_qi2;
+    View4D<StorageReal> v_qi2, v_qir2, v_bir2, v_ni2;
+    View4D<StorageReal> v_zi1, v_zi2;
     View4D<StorageReal> v_q_smoke;
     View4D<StorageReal> v_rad;
     ReferenceState::RefView v_th_bar, v_pi_bar, v_rho_bar;
@@ -53,11 +56,18 @@ struct CGridRadColumn {
     ECHO_INLINE Real qv(int k) const  { return v_qv(e, k, j, i); }
     ECHO_INLINE Real qc(int k) const  { return static_cast<Real>(v_qc(e, k, j, i)); }
     ECHO_INLINE Real nc(int k) const  { return static_cast<Real>(v_nc(e, k, j, i)); }
+    ECHO_INLINE Real qr(int k) const  { return static_cast<Real>(v_qr(e, k, j, i)); }
+    ECHO_INLINE Real nr(int k) const  { return static_cast<Real>(v_nr(e, k, j, i)); }
     ECHO_INLINE Real qi(int k) const  { return static_cast<Real>(v_qi(e, k, j, i)); }
     ECHO_INLINE Real qir(int k) const { return static_cast<Real>(v_qir(e, k, j, i)); }
     ECHO_INLINE Real bir(int k) const { return static_cast<Real>(v_bir(e, k, j, i)); }
     ECHO_INLINE Real ni(int k) const  { return static_cast<Real>(v_ni(e, k, j, i)); }
-    ECHO_INLINE Real qi2(int k) const { return has_2cat ? static_cast<Real>(v_qi2(e, k, j, i)) : Real(0.0); }
+    ECHO_INLINE Real qi2(int k) const  { return has_2cat ? static_cast<Real>(v_qi2(e, k, j, i)) : Real(0.0); }
+    ECHO_INLINE Real qir2(int k) const { return has_2cat ? static_cast<Real>(v_qir2(e, k, j, i)) : Real(0.0); }
+    ECHO_INLINE Real bir2(int k) const { return has_2cat ? static_cast<Real>(v_bir2(e, k, j, i)) : Real(0.0); }
+    ECHO_INLINE Real ni2(int k) const  { return has_2cat ? static_cast<Real>(v_ni2(e, k, j, i)) : Real(0.0); }
+    ECHO_INLINE Real zi1(int k) const  { return has_3mom ? static_cast<Real>(v_zi1(e, k, j, i)) : Real(0.0); }
+    ECHO_INLINE Real zi2(int k) const  { return has_3mom_c2 ? static_cast<Real>(v_zi2(e, k, j, i)) : Real(0.0); }
     ECHO_INLINE Real q_smoke(int k) const { return has_smoke ? static_cast<Real>(v_q_smoke(e, k, j, i)) : Real(0.0); }
     ECHO_INLINE Real tke(int k) const { return v_tke(e, k, j, i); }
 
@@ -92,26 +102,35 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
     // v5.3.8 NCH-R2: Evaluate solar geometry at midpoint of rad_dt hold window (+0.5*rad_dt).
     const double utc_now = mcfg.start_utc_seconds + sim_time_s +
                            ((mcfg.rad_dt > 0.0) ? (0.5 * mcfg.rad_dt) : 0.0);
-    const bool has_moist = mcfg.enable_microphysics;
-    const bool has_ice = mcfg.enable_microphysics && mcfg.enable_p3_ice;
-    const bool has_2cat = has_ice && mcfg.enable_p3_2cat_ice && state.has_p3_2cat();
-    const bool has_smoke = enable_smoke_rad && (q_smoke_ptr != nullptr) && (q_smoke_ptr->size() > 0);
+    const bool has_moist   = mcfg.enable_microphysics;
+    const bool has_ice     = mcfg.enable_microphysics && mcfg.enable_p3_ice;
+    const bool has_2cat    = has_ice && mcfg.enable_p3_2cat_ice && state.has_p3_2cat();
+    const bool has_3mom    = has_ice && mcfg.enable_p3_3mom_ice && state.has_p3_3mom();
+    const bool has_3mom_c2 = has_2cat && has_3mom && state.has_p3_3mom_cat2();
+    const bool has_smoke   = enable_smoke_rad && (q_smoke_ptr != nullptr) && (q_smoke_ptr->size() > 0);
     // v5.3.8 NCH-R4: Unconditionally align snow age albedo with surface_layer.cpp.
     const bool use_snow_age = true;
     View4D<StorageReal> q_smoke_v = has_smoke ? *q_smoke_ptr : View4D<StorageReal>{};
 
-    auto thp = state.theta_p;
-    auto pip = state.pi_p;
-    auto qv  = state.qv;
-    auto qc  = state.qc;
-    auto nc  = state.nc;
-    auto qi  = state.qi;
-    auto qir = state.qir;
-    auto bir = state.bir;
-    auto ni  = state.ni;
-    auto qi2 = state.qi2;
-    auto tke = state.tke;
-    auto rad = state.rad_dth_dt;
+    auto thp  = state.theta_p;
+    auto pip  = state.pi_p;
+    auto qv   = state.qv;
+    auto qc   = state.qc;
+    auto nc   = state.nc;
+    auto qr   = state.qr;
+    auto nr   = state.nr;
+    auto qi   = state.qi;
+    auto qir  = state.qir;
+    auto bir  = state.bir;
+    auto ni   = state.ni;
+    auto qi2  = state.qi2;
+    auto qir2 = state.qir2;
+    auto bir2 = state.bir2;
+    auto ni2  = state.ni2;
+    auto zi1  = state.zi1;
+    auto zi2  = state.zi2;
+    auto tke  = state.tke;
+    auto rad  = state.rad_dth_dt;
 
     auto th_bar  = ref.theta_bar;
     auto pi_bar  = ref.pi_bar;
@@ -149,8 +168,8 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
             make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
             KOKKOS_LAMBDA(int e, int j, int i) {
                 CGridRadColumn col{
-                    e, j, i, has_2cat, has_smoke, use_snow_age, h1(j, i), h2(j, i),
-                    thp, pip, qv, qc, nc, qi, qir, bir, ni, tke, qi2, q_smoke_v, rad,
+                    e, j, i, has_2cat, has_3mom, has_3mom_c2, has_smoke, use_snow_age, h1(j, i), h2(j, i),
+                    thp, pip, qv, qc, nc, qr, nr, qi, qir, bir, ni, tke, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke_v, rad,
                     th_bar, pi_bar, rho_bar, z_s, dz_s,
                     lat, lon, land_mask, ice_frac, alb_land, em_land,
                     slope_x, slope_y, sky_view, forest_f, urban_f, gvf,
@@ -164,8 +183,8 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
             make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
             KOKKOS_LAMBDA(int e, int j, int i) {
                 CGridRadColumn col{
-                    e, j, i, has_2cat, has_smoke, use_snow_age, h1(j, i), h2(j, i),
-                    thp, pip, qv, qc, nc, qi, qir, bir, ni, tke, qi2, q_smoke_v, rad,
+                    e, j, i, has_2cat, has_3mom, has_3mom_c2, has_smoke, use_snow_age, h1(j, i), h2(j, i),
+                    thp, pip, qv, qc, nc, qr, nr, qi, qir, bir, ni, tke, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke_v, rad,
                     th_bar, pi_bar, rho_bar, z_s, dz_s,
                     lat, lon, land_mask, ice_frac, alb_land, em_land,
                     slope_x, slope_y, sky_view, forest_f, urban_f, gvf,
@@ -223,11 +242,17 @@ void rescale_sw_zenith(const Grid& grid, const ModelConfig& mcfg,
                 Real se0, sn0, mu_prev, se1, sn1, mu_cur;
                 solar_unit_vector_enu(lat(j, i), lon(j, i), doy, prev_utc_s, se0, sn0, mu_prev);
                 solar_unit_vector_enu(lat(j, i), lon(j, i), doy, cur_utc_s,  se1, sn1, mu_cur);
-                if (mu_cur <= Real(0.0)) {
+                // Exact astronomical sunrise vs sunset direction from East solar component (d(mu)/dt = omega*cos(lat)*s_e).
+                // Pre-sunrise guard prevents zero-locking a newly active midpoint window before mu_cur crosses 0,
+                // while sunset (se1 <= 0) and deep night (mu_cur <= -0.05) still zero cleanly.
+                const bool pre_sunrise = (se1 > Real(0.0)) && (mu_cur > Real(-0.05));
+                if (mu_cur <= Real(0.0) && !pre_sunrise) {
                     sw_down(e, j, i) = Real(0.0);
                     sw_net(e, j, i)  = Real(0.0);
-                } else if (mu_prev > Real(0.05)) {
-                    const Real scale = Kokkos::max(Real(0.0), Kokkos::min(Real(2.0), mu_cur / mu_prev));
+                } else if (mu_prev > Real(0.002) || pre_sunrise) {
+                    const Real mu_p = Kokkos::max(Real(0.002), mu_prev);
+                    const Real mu_c = Kokkos::max(Real(0.002), mu_cur);
+                    const Real scale = Kokkos::max(Real(0.0), Kokkos::min(Real(10.0), mu_c / mu_p));
                     sw_down(e, j, i) = swd * scale;
                     sw_net(e, j, i)  = sw_net(e, j, i) * scale;
                 }
