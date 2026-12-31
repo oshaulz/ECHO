@@ -194,11 +194,13 @@ ECHO_INLINE double eval_obs_ipw_at(int e, int jj, int ii, int nz,
     return ipw;
 }
 
-// All-sky GOES-16/18 ABI brightness temperature H_BT(x) [K] via ECHO native correlated-k RT
-struct LetkfAbiFetcher {
+// All-sky GOES-18/19 ABI brightness temperature H_BT(x) [K] via ECHO native correlated-k RT:
+// Single bilinear column fetcher (5-field incl. qr, 0 B stack arrays) eliminating cloud-edge
+// Jensen mismatch vs eval_abi_obs_gpu and providing 4x faster FGAT ABI evaluation.
+struct LetkfAbiBilinearFetcher {
     int e;
-    int jj;
-    int ii;
+    int gj0, gj1, gi0, gi1;
+    double w00, w10, w01, w11;
     double cp_rd;
     ReferenceState::RefView th_bar;
     ReferenceState::RefView pi_bar;
@@ -209,49 +211,76 @@ struct LetkfAbiFetcher {
     View4D<Real> qv;
     View4D<StorageReal> qc;
     View4D<StorageReal> qi;
+    View4D<StorageReal> qr;
     bool has_2cat;
     View4D<StorageReal> qi2;
 
     ECHO_INLINE void operator()(int k, double& Tk, double& qvk, double& qck,
-                                double& qik, double& pfk, double& amk) const {
-        const double pi_k = Kokkos::max(0.05, static_cast<double>(pi_bar(k, jj, ii) + pip(e, k, jj, ii)));
-        Tk  = static_cast<double>(th_bar(k, jj, ii) + thp(e, k, jj, ii)) * pi_k;
-        qvk = Kokkos::max(0.0, static_cast<double>(qv(e, k, jj, ii)));
-        qck = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qc(e, k, jj, ii))));
-        double qi_tot = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi(e, k, jj, ii))));
-        if (has_2cat) qi_tot += Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi2(e, k, jj, ii))));
-        qik = qi_tot;
-        pfk = Kokkos::pow(pi_k, cp_rd);
-        amk = static_cast<double>(rho_bar(k, jj, ii)) * static_cast<double>(dz_s(k, jj, ii));
+                                double& qik, double& qrk, double& pfk, double& amk) const {
+        const int jj[2] = {gj0, gj1};
+        const int ii[2] = {gi0, gi1};
+        const double wh[4] = {w00, w10, w01, w11};
+        double th_m = 0.0, pi_m = 0.0, qv_m = 0.0, qc_m = 0.0, qi_m = 0.0, qr_m = 0.0, am_m = 0.0;
+        for (int c = 0; c < 4; ++c) {
+            const int gj = jj[c >> 1], gi = ii[c & 1];
+            const double w = wh[c];
+            th_m += w * static_cast<double>(th_bar(k, gj, gi) + thp(e, k, gj, gi));
+            pi_m += w * Kokkos::max(0.05, static_cast<double>(pi_bar(k, gj, gi) + pip(e, k, gj, gi)));
+            qv_m += w * Kokkos::max(0.0, static_cast<double>(qv(e, k, gj, gi)));
+            qc_m += w * Kokkos::max(0.0, static_cast<double>(static_cast<float>(qc(e, k, gj, gi))));
+            double qi_c = Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi(e, k, gj, gi))));
+            if (has_2cat) qi_c += Kokkos::max(0.0, static_cast<double>(static_cast<float>(qi2(e, k, gj, gi))));
+            qi_m += w * qi_c;
+            qr_m += w * Kokkos::max(0.0, static_cast<double>(static_cast<float>(qr(e, k, gj, gi))));
+            am_m += w * (static_cast<double>(rho_bar(k, gj, gi)) * static_cast<double>(dz_s(k, gj, gi)));
+        }
+        Tk  = th_m * pi_m;
+        qvk = qv_m;
+        qck = qc_m;
+        qik = qi_m;
+        qrk = qr_m;
+        pfk = Kokkos::pow(pi_m, cp_rd);
+        amk = am_m;
     }
 };
 
-ECHO_INLINE double eval_obs_abi_at(int ch, int e, int jj, int ii, int nz, double zen_deg,
-                                   const ReferenceState::RefView& th_bar,
-                                   const ReferenceState::RefView& pi_bar,
-                                   const ReferenceState::RefView& rho_bar,
-                                   const Grid::MetricView& dz_s,
-                                   const View4D<Real>& thp,
-                                   const View4D<Real>& pip,
-                                   const View4D<Real>& qv,
-                                   const View4D<StorageReal>& qc,
-                                   const View4D<StorageReal>& qi,
-                                   bool has_2cat,
-                                   const View4D<StorageReal>& qi2,
-                                   const View3D<Real>& t_skin,
-                                   const View2D<Real>& land_mask,
-                                   const View3D<Real>& snow_swe,
-                                   const View2D<Real>& emiss_land) {
+ECHO_INLINE double eval_obs_abi_bilinear(int ch, int e,
+                                         int gj0, int gj1, int gi0, int gi1,
+                                         double wx, double wy,
+                                         int gj_s, int gi_s,
+                                         int nz, double zen_deg,
+                                         const ReferenceState::RefView& th_bar,
+                                         const ReferenceState::RefView& pi_bar,
+                                         const ReferenceState::RefView& rho_bar,
+                                         const Grid::MetricView& dz_s,
+                                         const View4D<Real>& thp,
+                                         const View4D<Real>& pip,
+                                         const View4D<Real>& qv,
+                                         const View4D<StorageReal>& qc,
+                                         const View4D<StorageReal>& qi,
+                                         const View4D<StorageReal>& qr,
+                                         bool has_2cat,
+                                         const View4D<StorageReal>& qi2,
+                                         const View3D<Real>& t_skin,
+                                         const View2D<Real>& land_mask,
+                                         const View3D<Real>& snow_swe,
+                                         const View2D<Real>& emiss_land) {
     const double cp_rd = double(phys::cp) / double(phys::Rd);
-    const LetkfAbiFetcher fetch{e, jj, ii, cp_rd, th_bar, pi_bar, rho_bar, dz_s,
-                                thp, pip, qv, qc, qi, has_2cat, qi2};
-    const double fl = Kokkos::max(0.0, Kokkos::min(1.0, static_cast<double>(land_mask(jj, ii))));
-    const double fs = Kokkos::min(1.0, Kokkos::max(0.0, static_cast<double>(snow_swe(e, jj, ii))) / 25.0);
-    const double em_l = static_cast<double>(emiss_land(jj, ii)) +
-                        Kokkos::max(0.0, (fs - 0.2) / 0.8) * Kokkos::max(0.0, 0.985 - static_cast<double>(emiss_land(jj, ii)));
-    const double em_sfc = fl * em_l + (1.0 - fl) * 0.985;
-    const double ts = static_cast<double>(t_skin(e, jj, ii));
-    return abi::eval_column_bt_stream(ch, nz, fetch, ts, em_sfc, zen_deg);
+    const double w00 = (1.0 - wy) * (1.0 - wx);
+    const double w10 = (1.0 - wy) * wx;
+    const double w01 = wy * (1.0 - wx);
+    const double w11 = wy * wx;
+    const LetkfAbiBilinearFetcher fetch{e, gj0, gj1, gi0, gi1, w00, w10, w01, w11, cp_rd,
+                                        th_bar, pi_bar, rho_bar, dz_s,
+                                        thp, pip, qv, qc, qi, qr, has_2cat, qi2};
+    const double fl = Kokkos::max(0.0, Kokkos::min(1.0, static_cast<double>(land_mask(gj_s, gi_s))));
+    const double fs = Kokkos::min(1.0, Kokkos::max(0.0, static_cast<double>(snow_swe(e, gj_s, gi_s))) / 25.0);
+    const double em_l = static_cast<double>(emiss_land(gj_s, gi_s)) +
+                        Kokkos::max(0.0, (fs - 0.2) / 0.8) * Kokkos::max(0.0, 0.985 - static_cast<double>(emiss_land(gj_s, gi_s)));
+    const double em_oc = abi::ocean_ir103_emissivity(zen_deg);
+    const double em_sfc = fl * em_l + (1.0 - fl) * em_oc;
+    const double ts = static_cast<double>(t_skin(e, gj_s, gi_s));
+    return abi::eval_column_bt_allsky_stream(ch, nz, fetch, ts, em_sfc, zen_deg);
 }
 
 ECHO_INLINE Real eval_obs_cell_3d(ObsType otype, int e, int k, int jj, int ii,
@@ -524,12 +553,12 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
                                       static_cast<int>(Kokkos::floor(obs.y_m / static_cast<Real>(gcfg.dy)))))
                                 : 0;
             int best_d2 = 999999, bi = -1, bj = -1;
-            const int dj_lo = (gcfg.ny > 1) ? -2 : 0;
-            const int dj_hi = (gcfg.ny > 1) ? 2 : 0;
+            const int dj_lo = (gcfg.ny > 1) ? -3 : 0;
+            const int dj_hi = (gcfg.ny > 1) ? 3 : 0;
             for (int dj = dj_lo; dj <= dj_hi; ++dj) {
                 const int nj = j_s + dj;
                 if (nj < 0 || nj >= gcfg.ny) continue;
-                for (int di = -2; di <= 2; ++di) {
+                for (int di = -3; di <= 3; ++di) {
                     const int ni = i_s + di;
                     if (ni < 0 || ni >= gcfg.nx) continue;
                     if ((static_cast<double>(land_mask(gcfg.ng + nj, gcfg.ng + ni)) >= 0.5) == o_land) {
@@ -577,18 +606,18 @@ ECHO_INLINE Real eval_obs_operator(const Observation& obs, int e,
     if (is_abi_obs(otype)) {
         const int ch = abi_channel_index(otype);
         const double zen = static_cast<double>(obs.aux_param);
-        const double b00 = eval_obs_abi_at(ch, e, gj0, gi0, gcfg.nz, zen, th_bar, pi_bar, rho_bar, dz_s,
-                                           thp, pip, qv, qc, qi, has_2cat, qi2, t_skin, land_mask, snow_swe, emiss_land);
-        const double b10 = eval_obs_abi_at(ch, e, gj0, gi1, gcfg.nz, zen, th_bar, pi_bar, rho_bar, dz_s,
-                                           thp, pip, qv, qc, qi, has_2cat, qi2, t_skin, land_mask, snow_swe, emiss_land);
-        const double b01 = eval_obs_abi_at(ch, e, gj1, gi0, gcfg.nz, zen, th_bar, pi_bar, rho_bar, dz_s,
-                                           thp, pip, qv, qc, qi, has_2cat, qi2, t_skin, land_mask, snow_swe, emiss_land);
-        const double b11 = eval_obs_abi_at(ch, e, gj1, gi1, gcfg.nz, zen, th_bar, pi_bar, rho_bar, dz_s,
-                                           thp, pip, qv, qc, qi, has_2cat, qi2, t_skin, land_mask, snow_swe, emiss_land);
+        const int i_s = Kokkos::max(0, Kokkos::min(gcfg.nx - 1,
+                            static_cast<int>(Kokkos::floor(static_cast<double>(obs.x_m) / gcfg.dx))));
+        const int j_s = (gcfg.ny > 1)
+                            ? Kokkos::max(0, Kokkos::min(gcfg.ny - 1,
+                                  static_cast<int>(Kokkos::floor(static_cast<double>(obs.y_m) / gcfg.dy))))
+                            : 0;
         const double wx_d = static_cast<double>(wx);
         const double wy_d = static_cast<double>(wy);
-        return static_cast<Real>((1.0 - wy_d) * ((1.0 - wx_d) * b00 + wx_d * b10) +
-                                 wy_d * ((1.0 - wx_d) * b01 + wx_d * b11));
+        return static_cast<Real>(eval_obs_abi_bilinear(
+            ch, e, gj0, gj1, gi0, gi1, wx_d, wy_d, gcfg.ng + j_s, gcfg.ng + i_s,
+            gcfg.nz, zen, th_bar, pi_bar, rho_bar, dz_s,
+            thp, pip, qv, qc, qi, qr, has_2cat, qi2, t_skin, land_mask, snow_swe, emiss_land));
     }
 
     // 3D observation: match upper-air RAOB/AMDAR and fused 3D radar obs (U3D/V3D/W3D/RadarDBZ/RadarU3D/RadarV3D)

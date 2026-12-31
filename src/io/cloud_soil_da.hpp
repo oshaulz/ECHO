@@ -11,6 +11,7 @@
 #include "ensemble/letkf.hpp"
 #include "io/radar_p3_inverse.hpp"
 #include "physics/microphysics/p3.hpp"
+#include "physics/radiation/radiation_column.hpp"
 #include "physics/surface/surface_column.hpp"
 #include <cmath>
 #include <cstdint>
@@ -42,13 +43,15 @@ struct CeilObsDev {
 
 struct SoilStatsAccum {
     int n_soil_cols;
+    int n_thermal_cols;
     double sum_abs_dw;
-    ECHO_INLINE SoilStatsAccum() : n_soil_cols(0), sum_abs_dw(0.0) {}
+    ECHO_INLINE SoilStatsAccum() : n_soil_cols(0), n_thermal_cols(0), sum_abs_dw(0.0) {}
     KOKKOS_DEFAULTED_FUNCTION SoilStatsAccum(const SoilStatsAccum&) = default;
     KOKKOS_DEFAULTED_FUNCTION SoilStatsAccum& operator=(const SoilStatsAccum&) = default;
     ECHO_INLINE void operator+=(const SoilStatsAccum& o) {
-        n_soil_cols += o.n_soil_cols;
-        sum_abs_dw  += o.sum_abs_dw;
+        n_soil_cols    += o.n_soil_cols;
+        n_thermal_cols += o.n_thermal_cols;
+        sum_abs_dw     += o.sum_abs_dw;
     }
 };
 
@@ -99,7 +102,7 @@ ECHO_INLINE void scale_p3_moment_cell(const V4S& view, int e, int k, int gj, int
     }
     const float cur = static_cast<float>(view(e, k, gj, gi));
     const float nxt = keep * cur;
-    view(e, k, gj, gi) = StorageReal((Kokkos::isfinite(nxt) && nxt > 1.0e-15f) ? nxt : 0.0f);
+    view(e, k, gj, gi) = StorageReal((Kokkos::isfinite(nxt) && nxt > 1.0e-35f) ? nxt : 0.0f);
 }
 
 // Moment-preserving proportional condensate & moisture attenuation: scales mass, number, rime,
@@ -181,7 +184,7 @@ ECHO_INLINE bool clear_cloud_cell(int e, int k, int gj, int gi, Real qcap, bool 
 
 }  // namespace detail
 
-struct CaldasSoilStats { int n_soil_cols = 0; double mean_abs_dw = 0.0; };
+struct CaldasSoilStats { int n_soil_cols = 0; int n_thermal_cols = 0; double mean_abs_dw = 0.0; };
 struct CloudAnalysisStats { int n_goes_cleared_cols = 0, n_metar_cleared_cols = 0, n_stratus_built_cols = 0; };
 
 // 1. CaLDAS / HRRR Screen-Level (dT2m, dQ2m) -> (q_soil, t_soil, t_skin) Feedback
@@ -249,22 +252,16 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
                 const Real swe = swe_v(e, gj, gi), t0_old = tsoil(e, 0, gj, gi);
                 Real swd = sw_dn(e, gj, gi);
                 if ((!Kokkos::isfinite(swd) || swd <= Real(1.0e-6)) && has_solar_fallback) {
-                    // Analytical clear-sky SW_dn fallback at cold-start t=0 before radiation has run
-                    // (uses identical solar astronomy as radiation_column.hpp:cosine_solar_zenith).
-                    constexpr double deg2rad = phys::pi_num / 180.0;
-                    const double utc_sec  = utc_hour * 3600.0;
-                    const double d_yr     = static_cast<double>(day_of_year) + utc_sec / 86400.0;
-                    const double decl     = 23.44 * deg2rad * Kokkos::sin(2.0 * phys::pi_num * (d_yr - 81.0) / 365.0);
-                    double utc_hr_mod     = Kokkos::fmod(utc_hour, 24.0);
-                    if (utc_hr_mod < 0.0) utc_hr_mod += 24.0;
-                    const double lst_hr   = utc_hr_mod + static_cast<double>(lon_v(gj, gi)) / 15.0;
-                    const double hour_ang = (lst_hr - 12.0) * (phys::pi_num / 12.0);
-                    const double phi      = static_cast<double>(lat_v(gj, gi)) * deg2rad;
-                    const double mu0      = Kokkos::sin(phi) * Kokkos::sin(decl) +
-                                            Kokkos::cos(phi) * Kokkos::cos(decl) * Kokkos::cos(hour_ang);
+                    // Exact Spencer (1971) / WMO solar ephemeris clear-sky SW_dn fallback at cold-start t=0
+                    // (matches radiation_column.hpp:solar_ephemeris including equation of time & eccentricity).
+                    const double utc_sec = utc_hour * 3600.0;
+                    double decl = 0.0, eot_hr = 0.0, ecc = 1.0;
+                    radiation::solar_ephemeris(day_of_year, utc_sec, decl, eot_hr, ecc);
+                    const double mu0 = static_cast<double>(
+                        radiation::cosine_solar_zenith(lat_v(gj, gi), lon_v(gj, gi), day_of_year, utc_sec));
                     if (mu0 > 0.0) {
                         const double trans = Kokkos::min(0.82, 0.78 * Kokkos::exp(-0.14 / Kokkos::max(0.10, mu0)));
-                        swd = static_cast<Real>(1361.0 * mu0 * trans);
+                        swd = static_cast<Real>(1361.0 * ecc * mu0 * trans);
                     } else {
                         swd = Real(0.0);
                     }
@@ -305,6 +302,7 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
                     if (tveg(e, gj, gi) > Real(150.0)) {
                         tveg(e, gj, gi) = Kokkos::max(Real(200.0), Kokkos::min(Real(340.0), tveg(e, gj, gi) + d_ts_l));
                     }
+                    if (e == 0) lacc.n_thermal_cols += 1;
                 }
 
                 // Physical soil moisture gate G_soil in [0, 1]:
@@ -352,8 +350,9 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
         },
         acc);
 
-    out.n_soil_cols = acc.n_soil_cols;
-    out.mean_abs_dw = (acc.n_soil_cols > 0) ? (acc.sum_abs_dw / static_cast<double>(acc.n_soil_cols)) : 0.0;
+    out.n_soil_cols    = acc.n_soil_cols;
+    out.n_thermal_cols = acc.n_thermal_cols;
+    out.mean_abs_dw    = (acc.n_soil_cols > 0) ? (acc.sum_abs_dw / static_cast<double>(acc.n_soil_cols)) : 0.0;
     return out;
 }
 

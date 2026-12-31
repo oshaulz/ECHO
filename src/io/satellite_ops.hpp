@@ -631,6 +631,8 @@ struct MwChannelSpec {
     double c_t_liq;         // Liquid water T-dependence coeff: exp(c_t_liq * (300/T - 1))
     double k_ice_abs;       // Frozen hydrometeor mass absorption coeff [m^2 kg^-1]
     double k_ice_sca_eff;   // Frozen hydrometeor effective backscatter coeff [m^2 kg^-1]
+    double k_rain_abs;      // Rain hydrometeor mass absorption coeff [m^2 kg^-1]
+    double k_rain_sca_eff;  // Rain hydrometeor effective backscatter coeff [m^2 kg^-1]
     double em_land_default; // Default land surface microwave emissivity
     double gb_sig_clr;      // Geer-Bauer (2011) clear-sky obs error std [K]
     double gb_sig_cld;      // Geer-Bauer (2011) overcast/precip obs error std [K]
@@ -648,7 +650,7 @@ struct MicrowaveSounderOp {
             return MwChannelSpec{
                 23.8, true,
                 2.9e-6, 7.5e-3, 1.0, 0.04,
-                0.11, 3.5, 0.002, 0.008,
+                0.11, 3.5, 0.002, 0.008, 0.14, 0.004,
                 0.93, 1.5, 12.0, 2.0, 35.0};
         }
         if (ch == 1) {
@@ -656,7 +658,7 @@ struct MicrowaveSounderOp {
             return MwChannelSpec{
                 31.4, true,
                 4.9e-6, 2.2e-3, 1.0, 0.08,
-                0.19, 3.5, 0.004, 0.018,
+                0.19, 3.5, 0.004, 0.018, 0.28, 0.015,
                 0.94, 1.8, 18.0, 2.0, 45.0};
         }
         if (ch == 2) {
@@ -664,7 +666,7 @@ struct MicrowaveSounderOp {
             return MwChannelSpec{
                 52.8, false,
                 2.14e-4, 3.0e-3, 1.0, 0.22,
-                0.48, 3.2, 0.012, 0.075,
+                0.48, 3.2, 0.012, 0.075, 0.62, 0.070,
                 0.94, 0.5, 4.0, 1.0, 15.0};
         }
         if (ch == 3) {
@@ -672,7 +674,7 @@ struct MicrowaveSounderOp {
             return MwChannelSpec{
                 53.6, false,
                 7.38e-4, 3.0e-3, 1.0, 0.23,
-                0.50, 3.2, 0.013, 0.085,
+                0.50, 3.2, 0.013, 0.085, 0.64, 0.075,
                 0.94, 0.35, 2.5, 0.5, 10.0};
         }
         if (ch == 4) {
@@ -680,14 +682,14 @@ struct MicrowaveSounderOp {
             return MwChannelSpec{
                 89.0, true,
                 1.07e-5, 9.5e-3, 1.0, 0.70,
-                1.15, 2.8, 0.035, 0.38,
+                1.15, 2.8, 0.035, 0.38, 1.10, 0.300,
                 0.94, 2.0, 25.0, 2.5, 50.0};
         }
         // Ch 5: 183.31 +/- 3 GHz upper-tropospheric WV & deep convective ice (ATMS-20 / MHS-4 / GMI-12)
         return MwChannelSpec{
             183.31, false,
             4.9e-6, 0.55, 0.5, 2.80,
-            2.60, 2.0, 0.080, 0.95,
+            2.60, 2.0, 0.080, 0.95, 1.40, 0.550,
             0.95, 1.8, 22.0, 2.0, 45.0};
     }
 
@@ -828,18 +830,19 @@ struct MicrowaveSounderOp {
             ch, T_skin, zenith_deg, wind10_ms, land_mask, em_land_override, dem_unused, is_conical_v);
     }
 
-    // Register-only single-layer microwave optics (forward only, 0 array storage)
-    ECHO_INLINE static void eval_layer_optics(const MwChannelSpec& sp, double sec_th,
-                                              double T_raw, double qv_raw,
-                                              double qc_raw, double qi_raw,
-                                              double pf_raw, double am_raw,
-                                              double& Tk_out, double& tr_out,
-                                              double& em_out, double& re_out) {
+    // Register-only single-layer 5-field all-sky microwave optics incl. rain (forward only, 0 array storage)
+    ECHO_INLINE static void eval_layer_optics_allsky(const MwChannelSpec& sp, double sec_th,
+                                                     double T_raw, double qv_raw,
+                                                     double qc_raw, double qi_raw, double qr_raw,
+                                                     double pf_raw, double am_raw,
+                                                     double& Tk_out, double& tr_out,
+                                                     double& em_out, double& re_out) {
         const double eps_v = double(phys::eps_v);
         const double Tk    = Kokkos::max(160.0, Kokkos::min(350.0, T_raw));
         const double qvk   = Kokkos::max(0.0, qv_raw);
         const double qck   = Kokkos::max(0.0, qc_raw);
         const double qik   = Kokkos::max(0.0, qi_raw);
+        const double qrk   = Kokkos::max(0.0, qr_raw);
         const double pfk   = Kokkos::max(1.0e-5, pf_raw);
         const double am    = Kokkos::max(0.0, am_raw);
 
@@ -858,10 +861,13 @@ struct MicrowaveSounderOp {
         const double tau_liq  = sp.k_liq0 * Kokkos::exp(xl) * qck * am;
         const double tau_iabs = sp.k_ice_abs * qik * am;
         const double tau_isca = sp.k_ice_sca_eff * qik * am;
+        const double tau_rabs = sp.k_rain_abs * qrk * am;
+        const double tau_rsca = sp.k_rain_sca_eff * qrk * am;
+        const double tau_sca  = tau_isca + tau_rsca;
 
-        const double tau_raw  = sec_th * (tau_o2 + tau_wv + tau_liq + tau_iabs + tau_isca);
+        const double tau_raw  = sec_th * (tau_o2 + tau_wv + tau_liq + tau_iabs + tau_rabs + tau_sca);
         const double tau      = Kokkos::min(40.0, Kokkos::max(0.0, tau_raw));
-        const double omega    = (sec_th * tau_isca) / (tau_raw + 1.0e-12);
+        const double omega    = (sec_th * tau_sca) / (tau_raw + 1.0e-12);
 
         const double tr = Kokkos::exp(-tau);
         Tk_out = Tk;
@@ -870,7 +876,18 @@ struct MicrowaveSounderOp {
         re_out = omega * (1.0 - tr);
     }
 
-    // Register-only single-layer microwave optics + exact analytical scalar derivatives
+    // Backward-compatible 4-field single-layer microwave optics (qr = 0, exact 0-ULP identity)
+    ECHO_INLINE static void eval_layer_optics(const MwChannelSpec& sp, double sec_th,
+                                              double T_raw, double qv_raw,
+                                              double qc_raw, double qi_raw,
+                                              double pf_raw, double am_raw,
+                                              double& Tk_out, double& tr_out,
+                                              double& em_out, double& re_out) {
+        eval_layer_optics_allsky(sp, sec_th, T_raw, qv_raw, qc_raw, qi_raw, 0.0,
+                                 pf_raw, am_raw, Tk_out, tr_out, em_out, re_out);
+    }
+
+    // Register-only single-layer microwave optics + exact analytical scalar derivatives (incl. qr)
     struct LayerOpticsDeriv {
         double Tk;
         double dTk_dT;
@@ -882,26 +899,30 @@ struct MicrowaveSounderOp {
         double dtau_dqv;
         double dtau_dqc;
         double dtau_dqi;
+        double dtau_dqr;
         double domega_dT;
         double domega_dqv;
         double domega_dqc;
         double domega_dqi;
+        double domega_dqr;
     };
 
-    ECHO_INLINE static void eval_layer_optics_deriv(const MwChannelSpec& sp, double sec_th,
-                                                    double T_raw, double qv_raw,
-                                                    double qc_raw, double qi_raw,
-                                                    double pf_raw, double am_raw,
-                                                    LayerOpticsDeriv& out) {
+    ECHO_INLINE static void eval_layer_optics_allsky_deriv(const MwChannelSpec& sp, double sec_th,
+                                                           double T_raw, double qv_raw,
+                                                           double qc_raw, double qi_raw, double qr_raw,
+                                                           double pf_raw, double am_raw,
+                                                           LayerOpticsDeriv& out) {
         const double eps_v  = double(phys::eps_v);
         const double Tk     = Kokkos::max(160.0, Kokkos::min(350.0, T_raw));
         const double dT_act = (T_raw > 160.0 && T_raw < 350.0) ? 1.0 : 0.0;
         const double qvk    = Kokkos::max(0.0, qv_raw);
         const double qck    = Kokkos::max(0.0, qc_raw);
         const double qik    = Kokkos::max(0.0, qi_raw);
+        const double qrk    = Kokkos::max(0.0, qr_raw);
         const double dqv_a  = (qv_raw > 0.0) ? 1.0 : 0.0;
         const double dqc_a  = (qc_raw > 0.0) ? 1.0 : 0.0;
         const double dqi_a  = (qi_raw > 0.0) ? 1.0 : 0.0;
+        const double dqr_a  = (qr_raw > 0.0) ? 1.0 : 0.0;
         const double pfk    = Kokkos::max(1.0e-5, pf_raw);
         const double am     = Kokkos::max(0.0, am_raw);
 
@@ -937,20 +958,25 @@ struct MicrowaveSounderOp {
 
         const double tau_iabs  = sp.k_ice_abs * qik * am;
         const double tau_isca  = sp.k_ice_sca_eff * qik * am;
+        const double tau_rabs  = sp.k_rain_abs * qrk * am;
+        const double tau_rsca  = sp.k_rain_sca_eff * qrk * am;
+        const double tau_sca   = tau_isca + tau_rsca;
 
-        const double tau_raw   = sec_th * (tau_o2 + tau_wv + tau_liq + tau_iabs + tau_isca);
+        const double tau_raw   = sec_th * (tau_o2 + tau_wv + tau_liq + tau_iabs + tau_rabs + tau_sca);
         const double tau       = Kokkos::min(40.0, Kokkos::max(0.0, tau_raw));
         const double tau_act   = (tau_raw > 0.0 && tau_raw < 40.0) ? 1.0 : 0.0;
 
         const double den_w     = tau_raw + 1.0e-12;
         const double inv_dw    = 1.0 / den_w;
-        const double omega     = (sec_th * tau_isca) * inv_dw;
+        const double omega     = (sec_th * tau_sca) * inv_dw;
 
         const double dt_raw_dT  = sec_th * (dtauo2_dT + dtauwv_dT + dtaul_dT) * dT_act;
         const double dt_raw_dqv = sec_th * dtauwv_dq * dqv_a;
         const double dt_raw_dqc = sec_th * dtaul_dqc * dqc_a;
         const double dt_raw_dqi = sec_th * ((sp.k_ice_abs + sp.k_ice_sca_eff) * am) * dqi_a;
+        const double dt_raw_dqr = sec_th * ((sp.k_rain_abs + sp.k_rain_sca_eff) * am) * dqr_a;
         const double ds_raw_dqi = sec_th * (sp.k_ice_sca_eff * am) * dqi_a;
+        const double ds_raw_dqr = sec_th * (sp.k_rain_sca_eff * am) * dqr_a;
 
         const double tr = Kokkos::exp(-tau);
         out.Tk         = Tk;
@@ -964,25 +990,37 @@ struct MicrowaveSounderOp {
         out.dtau_dqv   = tau_act * dt_raw_dqv;
         out.dtau_dqc   = tau_act * dt_raw_dqc;
         out.dtau_dqi   = tau_act * dt_raw_dqi;
+        out.dtau_dqr   = tau_act * dt_raw_dqr;
 
         out.domega_dT  = (-omega * dt_raw_dT) * inv_dw;
         out.domega_dqv = (-omega * dt_raw_dqv) * inv_dw;
         out.domega_dqc = (-omega * dt_raw_dqc) * inv_dw;
         out.domega_dqi = (ds_raw_dqi - omega * dt_raw_dqi) * inv_dw;
+        out.domega_dqr = (ds_raw_dqr - omega * dt_raw_dqr) * inv_dw;
     }
 
-    // Zero-stack streaming forward all-sky microwave brightness temperature Tb [K] (0 B stack arrays!)
-    // Fetcher signature: fetch(int k, double& Tk, double& qvk, double& qck, double& qik, double& pfk, double& amk)
-    template <typename Fetcher>
-    ECHO_INLINE static double eval_column_tb_stream(int ch,
-                                                    int nz,
-                                                    const Fetcher& fetch,
-                                                    double T_skin,
-                                                    double zenith_deg,
-                                                    double wind10_ms,
-                                                    double land_mask,
-                                                    double em_land_override = -1.0,
-                                                    bool is_conical_v = false) {
+    // Backward-compatible 4-field derivative helper (qr = 0)
+    ECHO_INLINE static void eval_layer_optics_deriv(const MwChannelSpec& sp, double sec_th,
+                                                    double T_raw, double qv_raw,
+                                                    double qc_raw, double qi_raw,
+                                                    double pf_raw, double am_raw,
+                                                    LayerOpticsDeriv& out) {
+        eval_layer_optics_allsky_deriv(sp, sec_th, T_raw, qv_raw, qc_raw, qi_raw, 0.0,
+                                       pf_raw, am_raw, out);
+    }
+
+    // Zero-stack streaming 5-field all-sky forward microwave Tb [K] (incl. qr, 0 B stack arrays!)
+    // Fetcher signature: fetch(int k, double& Tk, double& qvk, double& qck, double& qik, double& qrk, double& pfk, double& amk)
+    template <typename FetcherAllSky>
+    ECHO_INLINE static double eval_column_tb_allsky_stream(int ch,
+                                                           int nz,
+                                                           const FetcherAllSky& fetch,
+                                                           double T_skin,
+                                                           double zenith_deg,
+                                                           double wind10_ms,
+                                                           double land_mask,
+                                                           double em_land_override = -1.0,
+                                                           bool is_conical_v = false) {
         if (nz <= 0) return 250.0;
         const MwChannelSpec sp = get_channel_spec(ch);
         const double sec_th    = zenith_deg_to_secant(zenith_deg);
@@ -992,39 +1030,38 @@ struct MicrowaveSounderOp {
 
         double tb_dn = kSpaceTempK;
         for (int k = nz - 1; k >= 0; --k) {
-            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, pfk = 0.0, amk = 0.0;
-            fetch(k, Tk, qvk, qck, qik, pfk, amk);
+            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, qrk = 0.0, pfk = 0.0, amk = 0.0;
+            fetch(k, Tk, qvk, qck, qik, qrk, pfk, amk);
             double Te = 0.0, trk = 0.0, emk = 0.0, rek = 0.0;
-            eval_layer_optics(sp, sec_th, Tk, qvk, qck, qik, pfk, amk, Te, trk, emk, rek);
+            eval_layer_optics_allsky(sp, sec_th, Tk, qvk, qck, qik, qrk, pfk, amk, Te, trk, emk, rek);
             tb_dn = trk * tb_dn + emk * Te + rek * kSpaceTempK;
         }
 
         double tb_up = em_sfc * ts + (1.0 - em_sfc) * tb_dn;
         for (int k = 0; k < nz; ++k) {
-            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, pfk = 0.0, amk = 0.0;
-            fetch(k, Tk, qvk, qck, qik, pfk, amk);
+            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, qrk = 0.0, pfk = 0.0, amk = 0.0;
+            fetch(k, Tk, qvk, qck, qik, qrk, pfk, amk);
             double Te = 0.0, trk = 0.0, emk = 0.0, rek = 0.0;
-            eval_layer_optics(sp, sec_th, Tk, qvk, qck, qik, pfk, amk, Te, trk, emk, rek);
+            eval_layer_optics_allsky(sp, sec_th, Tk, qvk, qck, qik, qrk, pfk, amk, Te, trk, emk, rek);
             tb_up = trk * tb_up + emk * Te + rek * kSpaceTempK;
         }
         return tb_up;
     }
 
-    // Zero-stack streaming forward Tb + exact reverse-mode AD Jacobian (0 B per-level stack arrays!)
-    // Accumulates exact (dT, dqv, dqc, dqi) into `jac_out` (caller zero-initializes) and sets `dT_skin_out`.
-    template <typename Fetcher, typename BufAcc, typename JacWriter>
-    ECHO_INLINE static double eval_column_tb_and_jacobian_stream(int ch,
-                                                                 int nz,
-                                                                 const Fetcher& fetch,
-                                                                 double T_skin,
-                                                                 double zenith_deg,
-                                                                 double wind10_ms,
-                                                                 double land_mask,
-                                                                 const BufAcc& buf,
-                                                                 const JacWriter& jac_out,
-                                                                 double& dT_skin_out,
-                                                                 double em_land_override = -1.0,
-                                                                 bool is_conical_v = false) {
+    // Zero-stack streaming 5-field all-sky forward Tb + exact reverse-mode AD Jacobian (incl. qr!)
+    template <typename FetcherAllSky, typename BufAcc, typename JacWriterAllSky>
+    ECHO_INLINE static double eval_column_tb_and_jacobian_allsky_stream(int ch,
+                                                                        int nz,
+                                                                        const FetcherAllSky& fetch,
+                                                                        double T_skin,
+                                                                        double zenith_deg,
+                                                                        double wind10_ms,
+                                                                        double land_mask,
+                                                                        const BufAcc& buf,
+                                                                        const JacWriterAllSky& jac_out,
+                                                                        double& dT_skin_out,
+                                                                        double em_land_override = -1.0,
+                                                                        bool is_conical_v = false) {
         dT_skin_out = 0.0;
         if (nz <= 0) return 250.0;
         const MwChannelSpec sp = get_channel_spec(ch);
@@ -1038,10 +1075,10 @@ struct MicrowaveSounderOp {
         // Forward downwelling pass (storing input tb_dn per layer)
         double tb_dn = kSpaceTempK;
         for (int k = nz - 1; k >= 0; --k) {
-            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, pfk = 0.0, amk = 0.0;
-            fetch(k, Tk, qvk, qck, qik, pfk, amk);
+            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, qrk = 0.0, pfk = 0.0, amk = 0.0;
+            fetch(k, Tk, qvk, qck, qik, qrk, pfk, amk);
             double Te = 0.0, trk = 0.0, emk = 0.0, rek = 0.0;
-            eval_layer_optics(sp, sec_th, Tk, qvk, qck, qik, pfk, amk, Te, trk, emk, rek);
+            eval_layer_optics_allsky(sp, sec_th, Tk, qvk, qck, qik, qrk, pfk, amk, Te, trk, emk, rek);
             buf.set_dn(k, tb_dn);
             tb_dn = trk * tb_dn + emk * Te + rek * kSpaceTempK;
         }
@@ -1050,23 +1087,22 @@ struct MicrowaveSounderOp {
         // Forward upwelling pass (storing input tb_up per layer)
         double tb_up = em_sfc * ts + (1.0 - em_sfc) * tb_dn_sfc;
         for (int k = 0; k < nz; ++k) {
-            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, pfk = 0.0, amk = 0.0;
-            fetch(k, Tk, qvk, qck, qik, pfk, amk);
+            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, qrk = 0.0, pfk = 0.0, amk = 0.0;
+            fetch(k, Tk, qvk, qck, qik, qrk, pfk, amk);
             double Te = 0.0, trk = 0.0, emk = 0.0, rek = 0.0;
-            eval_layer_optics(sp, sec_th, Tk, qvk, qck, qik, pfk, amk, Te, trk, emk, rek);
+            eval_layer_optics_allsky(sp, sec_th, Tk, qvk, qck, qik, qrk, pfk, amk, Te, trk, emk, rek);
             buf.set_up(k, tb_up);
             tb_up = trk * tb_up + emk * Te + rek * kSpaceTempK;
         }
         const double tb_toa = tb_up;
 
         // Reverse upwelling pass (nz-1 down to 0)
-        // Forward step: tb_out = tr * tb_in + (1 - tr) * ((1 - omega) * Te + omega * T_space)
         double adj_up = 1.0;
         for (int k = nz - 1; k >= 0; --k) {
-            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, pfk = 0.0, amk = 0.0;
-            fetch(k, Tk, qvk, qck, qik, pfk, amk);
+            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, qrk = 0.0, pfk = 0.0, amk = 0.0;
+            fetch(k, Tk, qvk, qck, qik, qrk, pfk, amk);
             LayerOpticsDeriv ld{};
-            eval_layer_optics_deriv(sp, sec_th, Tk, qvk, qck, qik, pfk, amk, ld);
+            eval_layer_optics_allsky_deriv(sp, sec_th, Tk, qvk, qck, qik, qrk, pfk, amk, ld);
             const double src_k     = (1.0 - ld.omega) * ld.Tk + ld.omega * kSpaceTempK;
             const double adj_Te    = ld.em * adj_up;
             const double adj_tr    = (buf.get_up(k) - src_k) * adj_up;
@@ -1076,7 +1112,8 @@ struct MicrowaveSounderOp {
                         ld.dTk_dT * adj_Te + ld.dtau_dT * adj_tau + ld.domega_dT * adj_omega,
                         ld.dtau_dqv * adj_tau + ld.domega_dqv * adj_omega,
                         ld.dtau_dqc * adj_tau + ld.domega_dqc * adj_omega,
-                        ld.dtau_dqi * adj_tau + ld.domega_dqi * adj_omega);
+                        ld.dtau_dqi * adj_tau + ld.domega_dqi * adj_omega,
+                        ld.dtau_dqr * adj_tau + ld.domega_dqr * adj_omega);
             adj_up = ld.tr * adj_up;
         }
 
@@ -1086,10 +1123,10 @@ struct MicrowaveSounderOp {
 
         // Reverse downwelling pass (0 up to nz-1)
         for (int k = 0; k < nz; ++k) {
-            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, pfk = 0.0, amk = 0.0;
-            fetch(k, Tk, qvk, qck, qik, pfk, amk);
+            double Tk = 0.0, qvk = 0.0, qck = 0.0, qik = 0.0, qrk = 0.0, pfk = 0.0, amk = 0.0;
+            fetch(k, Tk, qvk, qck, qik, qrk, pfk, amk);
             LayerOpticsDeriv ld{};
-            eval_layer_optics_deriv(sp, sec_th, Tk, qvk, qck, qik, pfk, amk, ld);
+            eval_layer_optics_allsky_deriv(sp, sec_th, Tk, qvk, qck, qik, qrk, pfk, amk, ld);
             const double src_k     = (1.0 - ld.omega) * ld.Tk + ld.omega * kSpaceTempK;
             const double adj_Te    = ld.em * adj_dn;
             const double adj_tr    = (buf.get_dn(k) - src_k) * adj_dn;
@@ -1099,19 +1136,85 @@ struct MicrowaveSounderOp {
                         ld.dTk_dT * adj_Te + ld.dtau_dT * adj_tau + ld.domega_dT * adj_omega,
                         ld.dtau_dqv * adj_tau + ld.domega_dqv * adj_omega,
                         ld.dtau_dqc * adj_tau + ld.domega_dqc * adj_omega,
-                        ld.dtau_dqi * adj_tau + ld.domega_dqi * adj_omega);
+                        ld.dtau_dqi * adj_tau + ld.domega_dqi * adj_omega,
+                        ld.dtau_dqr * adj_tau + ld.domega_dqr * adj_omega);
             adj_dn = ld.tr * adj_dn;
         }
 
         return tb_toa;
     }
 
-    // Standalone/host Jacobian container and pointer-backed wrappers
+    // Backward-compatible 4-field streaming adapters (qr = 0, 0 B stack arrays)
+    template <typename Fetcher4>
+    struct ZeroRainFetcherAdapter {
+        const Fetcher4& inner;
+        ECHO_INLINE void operator()(int k, double& Tk, double& qvk, double& qck,
+                                    double& qik, double& qrk, double& pfk, double& amk) const {
+            inner(k, Tk, qvk, qck, qik, pfk, amk);
+            qrk = 0.0;
+        }
+    };
+
+    template <typename JacWriter4>
+    struct DropRainJacAdapter {
+        const JacWriter4& inner;
+        ECHO_INLINE void add(int k, double dT, double dqv, double dqc, double dqi, double /*dqr*/) const {
+            inner.add(k, dT, dqv, dqc, dqi);
+        }
+    };
+
+    // Zero-stack streaming forward all-sky microwave brightness temperature Tb [K] (4-field wrapper, qr = 0)
+    template <typename Fetcher>
+    ECHO_INLINE static double eval_column_tb_stream(int ch,
+                                                    int nz,
+                                                    const Fetcher& fetch,
+                                                    double T_skin,
+                                                    double zenith_deg,
+                                                    double wind10_ms,
+                                                    double land_mask,
+                                                    double em_land_override = -1.0,
+                                                    bool is_conical_v = false) {
+        const ZeroRainFetcherAdapter<Fetcher> adapter{fetch};
+        return eval_column_tb_allsky_stream(
+            ch, nz, adapter, T_skin, zenith_deg, wind10_ms, land_mask, em_land_override, is_conical_v);
+    }
+
+    // Zero-stack streaming forward Tb + exact reverse-mode AD Jacobian (4-field wrapper, qr = 0)
+    template <typename Fetcher, typename BufAcc, typename JacWriter>
+    ECHO_INLINE static double eval_column_tb_and_jacobian_stream(int ch,
+                                                                 int nz,
+                                                                 const Fetcher& fetch,
+                                                                 double T_skin,
+                                                                 double zenith_deg,
+                                                                 double wind10_ms,
+                                                                 double land_mask,
+                                                                 const BufAcc& buf,
+                                                                 const JacWriter& jac_out,
+                                                                 double& dT_skin_out,
+                                                                 double em_land_override = -1.0,
+                                                                 bool is_conical_v = false) {
+        const ZeroRainFetcherAdapter<Fetcher> f_adapter{fetch};
+        const DropRainJacAdapter<JacWriter> j_adapter{jac_out};
+        return eval_column_tb_and_jacobian_allsky_stream(
+            ch, nz, f_adapter, T_skin, zenith_deg, wind10_ms, land_mask,
+            buf, j_adapter, dT_skin_out, em_land_override, is_conical_v);
+    }
+
+    // Standalone/host Jacobian containers and pointer-backed wrappers (4-field & 5-field all-sky)
     struct ColumnJacobian {
         double dT[kMaxLevels];
         double dqv[kMaxLevels];
         double dqc[kMaxLevels];
         double dqi[kMaxLevels];
+        double dT_skin;
+    };
+
+    struct AllSkyColumnJacobian {
+        double dT[kMaxLevels];
+        double dqv[kMaxLevels];
+        double dqc[kMaxLevels];
+        double dqi[kMaxLevels];
+        double dqr[kMaxLevels];
         double dT_skin;
     };
 
@@ -1129,6 +1232,27 @@ struct MicrowaveSounderOp {
             qvk = qv_col[k];
             qck = qc_col[k];
             qik = qi_col[k];
+            pfk = pf_col[k];
+            amk = air_m_col[k];
+        }
+    };
+
+    struct PtrAllSkyColumnFetcher {
+        const double* T_col;
+        const double* qv_col;
+        const double* qc_col;
+        const double* qi_col;
+        const double* qr_col;
+        const double* pf_col;
+        const double* air_m_col;
+
+        ECHO_INLINE void operator()(int k, double& Tk, double& qvk, double& qck,
+                                    double& qik, double& qrk, double& pfk, double& amk) const {
+            Tk  = T_col[k];
+            qvk = qv_col[k];
+            qck = qc_col[k];
+            qik = qi_col[k];
+            qrk = (qr_col != nullptr) ? qr_col[k] : 0.0;
             pfk = pf_col[k];
             amk = air_m_col[k];
         }
@@ -1153,6 +1277,17 @@ struct MicrowaveSounderOp {
         }
     };
 
+    struct AllSkyColumnJacobianWriter {
+        AllSkyColumnJacobian* jac;
+        ECHO_INLINE void add(int k, double dT, double dqv, double dqc, double dqi, double dqr) const {
+            jac->dT[k]  += dT;
+            jac->dqv[k] += dqv;
+            jac->dqc[k] += dqc;
+            jac->dqi[k] += dqi;
+            jac->dqr[k] += dqr;
+        }
+    };
+
     ECHO_INLINE static double eval_column_tb(int ch,
                                              int nz,
                                              const double* T_col,
@@ -1170,6 +1305,27 @@ struct MicrowaveSounderOp {
         if (nz <= 0 || nz > kMaxLevels) return 250.0;
         const PtrColumnFetcher fetch{T_col, qv_col, qc_col, qi_col, pf_col, air_m_col};
         return eval_column_tb_stream(
+            ch, nz, fetch, T_skin, zenith_deg, wind10_ms, land_mask, em_land_override, is_conical_v);
+    }
+
+    ECHO_INLINE static double eval_column_tb_allsky(int ch,
+                                                    int nz,
+                                                    const double* T_col,
+                                                    const double* qv_col,
+                                                    const double* qc_col,
+                                                    const double* qi_col,
+                                                    const double* qr_col,
+                                                    const double* pf_col,
+                                                    const double* air_m_col,
+                                                    double T_skin,
+                                                    double zenith_deg,
+                                                    double wind10_ms,
+                                                    double land_mask,
+                                                    double em_land_override = -1.0,
+                                                    bool is_conical_v = false) {
+        if (nz <= 0 || nz > kMaxLevels) return 250.0;
+        const PtrAllSkyColumnFetcher fetch{T_col, qv_col, qc_col, qi_col, qr_col, pf_col, air_m_col};
+        return eval_column_tb_allsky_stream(
             ch, nz, fetch, T_skin, zenith_deg, wind10_ms, land_mask, em_land_override, is_conical_v);
     }
 
@@ -1207,6 +1363,42 @@ struct MicrowaveSounderOp {
             buf, writer, jac.dT_skin, em_land_override, is_conical_v);
     }
 
+    // Host/standalone 5-field all-sky convenience wrapper (incl. qr)
+    inline static double eval_column_tb_and_jacobian_allsky(int ch,
+                                                            int nz,
+                                                            const double* T_col,
+                                                            const double* qv_col,
+                                                            const double* qc_col,
+                                                            const double* qi_col,
+                                                            const double* qr_col,
+                                                            const double* pf_col,
+                                                            const double* air_m_col,
+                                                            double T_skin,
+                                                            double zenith_deg,
+                                                            double wind10_ms,
+                                                            double land_mask,
+                                                            AllSkyColumnJacobian& jac,
+                                                            double em_land_override = -1.0,
+                                                            bool is_conical_v = false) {
+        jac.dT_skin = 0.0;
+        if (nz <= 0 || nz > kMaxLevels) return 250.0;
+        for (int k = 0; k < nz; ++k) {
+            jac.dT[k]  = 0.0;
+            jac.dqv[k] = 0.0;
+            jac.dqc[k] = 0.0;
+            jac.dqi[k] = 0.0;
+            jac.dqr[k] = 0.0;
+        }
+        double buf_dn[kMaxLevels];
+        double buf_up[kMaxLevels];
+        const PtrAllSkyColumnFetcher fetch{T_col, qv_col, qc_col, qi_col, qr_col, pf_col, air_m_col};
+        const PtrRadBuf buf{buf_dn, buf_up};
+        const AllSkyColumnJacobianWriter writer{&jac};
+        return eval_column_tb_and_jacobian_allsky_stream(
+            ch, nz, fetch, T_skin, zenith_deg, wind10_ms, land_mask,
+            buf, writer, jac.dT_skin, em_land_override, is_conical_v);
+    }
+
     ECHO_INLINE static double eval_column_tlm(int nz,
                                               const ColumnJacobian& jac,
                                               const double* dT,
@@ -1218,6 +1410,23 @@ struct MicrowaveSounderOp {
         for (int k = 0; k < nz; ++k) {
             dtb += jac.dT[k] * dT[k] + jac.dqv[k] * dqv[k] +
                    jac.dqc[k] * dqc[k] + jac.dqi[k] * dqi[k];
+        }
+        return dtb;
+    }
+
+    ECHO_INLINE static double eval_column_tlm_allsky(int nz,
+                                                     const AllSkyColumnJacobian& jac,
+                                                     const double* dT,
+                                                     const double* dqv,
+                                                     const double* dqc,
+                                                     const double* dqi,
+                                                     const double* dqr,
+                                                     double dT_skin) {
+        double dtb = jac.dT_skin * dT_skin;
+        for (int k = 0; k < nz; ++k) {
+            dtb += jac.dT[k] * dT[k] + jac.dqv[k] * dqv[k] +
+                   jac.dqc[k] * dqc[k] + jac.dqi[k] * dqi[k] +
+                   ((dqr != nullptr) ? (jac.dqr[k] * dqr[k]) : 0.0);
         }
         return dtb;
     }
@@ -1236,6 +1445,25 @@ struct MicrowaveSounderOp {
             adj_qv[k] += jac.dqv[k] * y_adj;
             adj_qc[k] += jac.dqc[k] * y_adj;
             adj_qi[k] += jac.dqi[k] * y_adj;
+        }
+    }
+
+    ECHO_INLINE static void eval_column_adj_allsky(int nz,
+                                                   const AllSkyColumnJacobian& jac,
+                                                   double y_adj,
+                                                   double* adj_T,
+                                                   double* adj_qv,
+                                                   double* adj_qc,
+                                                   double* adj_qi,
+                                                   double* adj_qr,
+                                                   double& adj_T_skin) {
+        adj_T_skin += jac.dT_skin * y_adj;
+        for (int k = 0; k < nz; ++k) {
+            adj_T[k]  += jac.dT[k] * y_adj;
+            adj_qv[k] += jac.dqv[k] * y_adj;
+            adj_qc[k] += jac.dqc[k] * y_adj;
+            adj_qi[k] += jac.dqi[k] * y_adj;
+            if (adj_qr != nullptr) adj_qr[k] += jac.dqr[k] * y_adj;
         }
     }
 };

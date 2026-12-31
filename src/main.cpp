@@ -258,6 +258,7 @@ struct Tier1CLIOptions {
     bool        enable_cloud_analysis = false;
     double      hybrid_envar_beta     = 0.0;
     bool        enable_varbc          = true;
+    bool        enable_mw_tb          = false;
     std::string varbc_file_path;
     std::string varbc_in_path;
     std::string varbc_out_path;
@@ -285,6 +286,7 @@ void configure_3dvar_from_cli(const Tier1CLIOptions& t1,
                               const echo::da::DualResEnVarOp* dual_res_op = nullptr) {
     vcfg.hybrid_beta      = t1.hybrid_envar_beta;
     vcfg.enable_varbc     = t1.enable_varbc;
+    vcfg.enable_mw_tb     = t1.enable_mw_tb;
     vcfg.var_topo_scale_m = t1.var_topo_scale_m;
     vcfg.var_coast_block  = t1.var_coast_block;
     vcfg.var_outer_loops  = t1.var_outer_loops;
@@ -644,6 +646,54 @@ void compute_screen_inc(const echo::Grid& grid,
         });
 }
 
+echo::View3D<echo::Real> compute_total_precip_mm(const echo::State& state) {
+    if (state.precip_rain.size() == 0 && state.precip_ice.size() == 0) {
+        return echo::View3D<echo::Real>{};
+    }
+    const int ne = state.n_ens, nyt = state.ny_tot, nxt = state.nx_tot;
+    echo::View3D<echo::Real> ptot("main.precip_tot_mm", ne, nyt, nxt);
+    const bool has_r = (state.precip_rain.size() > 0);
+    const bool has_i = (state.precip_ice.size() > 0);
+    auto pr = state.precip_rain;
+    auto pi = state.precip_ice;
+    Kokkos::parallel_for(
+        "main.total_precip_mm",
+        echo::make_policy_3d({0, 0, 0}, {ne, nyt, nxt}),
+        KOKKOS_LAMBDA(int e, int j, int i) {
+            echo::Real v = echo::Real(0.0);
+            if (has_r) v += Kokkos::max(echo::Real(0.0), pr(e, j, i));
+            if (has_i) v += Kokkos::max(echo::Real(0.0), pi(e, j, i));
+            ptot(e, j, i) = v;
+        });
+    return ptot;
+}
+
+echo::View3D<echo::Real> compute_precip_delta_mm(const echo::State& state,
+                                                 const echo::View3D<echo::Real>& p0) {
+    if (state.precip_rain.size() == 0 && state.precip_ice.size() == 0) {
+        return echo::View3D<echo::Real>{};
+    }
+    const int ne = state.n_ens, nyt = state.ny_tot, nxt = state.nx_tot;
+    const bool has_p0 = (p0.size() > 0 && p0.extent_int(0) == ne &&
+                         p0.extent_int(1) == nyt && p0.extent_int(2) == nxt);
+    echo::View3D<echo::Real> dp("main.precip_delta_mm", ne, nyt, nxt);
+    const bool has_r = (state.precip_rain.size() > 0);
+    const bool has_i = (state.precip_ice.size() > 0);
+    auto pr = state.precip_rain;
+    auto pi = state.precip_ice;
+    Kokkos::parallel_for(
+        "main.precip_delta_mm",
+        echo::make_policy_3d({0, 0, 0}, {ne, nyt, nxt}),
+        KOKKOS_LAMBDA(int e, int j, int i) {
+            echo::Real v = echo::Real(0.0);
+            if (has_r) v += Kokkos::max(echo::Real(0.0), pr(e, j, i));
+            if (has_i) v += Kokkos::max(echo::Real(0.0), pi(e, j, i));
+            const echo::Real base = has_p0 ? p0(e, j, i) : echo::Real(0.0);
+            dp(e, j, i) = Kokkos::max(echo::Real(0.0), v - base);
+        });
+    return dp;
+}
+
 bool run_cloud_analysis_if_enabled(const echo::Grid& grid,
                                    const echo::ReferenceState& ref,
                                    const std::string& mrms_goes_path,
@@ -708,7 +758,8 @@ void print_usage() {
               << "  --var-outer-loops <N> W5.5 3D-Var nonlinear outer loops (default: 2)\n"
               << "  --no-varqc-huber      Disable W5.5 smooth Huber-norm Variational QC (VarQC)\n"
               << "  --varqc-huber-c <c>   W5.5 Huber VarQC transition cutoff [sigma] (default: 2.5)\n"
-              << "  --varbc / --no-varbc  Toggle Online GOES ABI Variational Bias Correction (VarBC, default: ON)\n"
+              << "  --varbc / --no-varbc  Toggle Online GOES ABI/MW Variational Bias Correction (VarBC, default: ON)\n"
+              << "  --enable-mw-tb / --no-mw-tb  Toggle All-Sky Microwave Tb radiance DA (default: OFF)\n"
               << "  --varbc-file <path>   Load & persist VarBC JSON coefficients across cycles (read + write)\n"
               << "  --varbc-in <path>     Load initial VarBC JSON coefficients (defaults to <restart-in>.varbc.json)\n"
               << "  --varbc-out <path>    Save updated VarBC JSON coefficients (defaults to <restart-out>.varbc.json)\n"
@@ -1217,9 +1268,10 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             }
 
             echo::io::RadarLatentHeatingIAU leg_lh_iau;
-            if (!leg.lh_iau_radar.empty() && leg_steps > 0) {
+            const bool has_leg_waypoints = !leg.lh_iau_radar_waypoints.empty();
+            if ((!leg.lh_iau_radar.empty() || has_leg_waypoints) && leg_steps > 0) {
                 echo::io::LatentHeatingIAUConfig lh_cfg;
-                const bool has_moving_end = !leg.lh_iau_radar_end.empty();
+                const bool has_moving_end = !leg.lh_iau_radar_end.empty() || (leg.lh_iau_radar_waypoints.size() >= 2u);
                 const double default_lh_min = has_moving_end ? 60.0 : 15.0;
                 const double req_min = (leg.lh_iau_minutes >= 0.0)
                                            ? leg.lh_iau_minutes
@@ -1237,18 +1289,50 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                     lh_cfg.strat_qv_cold_only      = true;
                     lh_cfg.max_cum_dth_k           = 0.65;
                 }
-                if (leg_lh_iau.init(leg.lh_iau_radar, *grid, lh_cfg)) {
-                    bool loaded_end = false;
-                    if (has_moving_end) {
-                        loaded_end = leg_lh_iau.set_end_reflectivity(leg.lh_iau_radar_end, *grid);
+                bool loaded_end = false;
+                bool lh_ok = false;
+                if (has_leg_waypoints) {
+                    std::vector<std::pair<double, std::string>> wp_s;
+                    wp_s.reserve(leg.lh_iau_radar_waypoints.size());
+                    const size_t n_wp = leg.lh_iau_radar_waypoints.size();
+                    for (size_t wi = 0; wi < n_wp; ++wi) {
+                        const auto& wp = leg.lh_iau_radar_waypoints[wi];
+                        if (wp.path.empty()) continue;
+                        const double t_s = (wp.time_min >= 0.0)
+                                               ? (wp.time_min * 60.0)
+                                               : ((n_wp > 1u)
+                                                      ? (leg_dur_s * static_cast<double>(wi) / static_cast<double>(n_wp - 1u))
+                                                      : 0.0);
+                        wp_s.emplace_back(t_s, wp.path);
                     }
-                    if (leg_lh_iau.is_active()) {
-                        std::cout << "    LH-IAU  : Active (" << std::fixed << std::setprecision(1)
-                                  << (leg_lh_iau.duration_s() / 60.0) << " min, echo_cells="
-                                  << leg_lh_iau.num_echo_cells() << ", moving_end="
-                                  << (loaded_end ? "ON" : "OFF") << ")\n";
+                    if (!wp_s.empty() && leg_lh_iau.init_waypoints(wp_s, *grid, lh_cfg)) {
+                        lh_ok = true;
+                        loaded_end = leg_lh_iau.has_end_reflectivity();
                     }
                 }
+                if (!lh_ok && !leg.lh_iau_radar.empty()) {
+                    if (leg_lh_iau.init(leg.lh_iau_radar, *grid, lh_cfg)) {
+                        lh_ok = true;
+                        if (!leg.lh_iau_radar_end.empty()) {
+                            loaded_end = leg_lh_iau.set_end_reflectivity(leg.lh_iau_radar_end, *grid);
+                        }
+                    }
+                }
+                if (lh_ok && leg_lh_iau.is_active()) {
+                    std::cout << "    LH-IAU  : Active (" << std::fixed << std::setprecision(1)
+                              << (leg_lh_iau.duration_s() / 60.0) << " min, echo_cells="
+                              << leg_lh_iau.num_echo_cells() << ", moving_end="
+                              << (loaded_end ? "ON" : "OFF");
+                    if (leg_lh_iau.num_waypoints() >= 3u) {
+                        std::cout << ", waypoints=" << leg_lh_iau.num_waypoints();
+                    }
+                    std::cout << ")\n";
+                }
+            }
+
+            echo::View3D<echo::Real> leg_p0_mm;
+            if (enable_caldas_soil_da && mcfg.enable_surface && leg_steps > 0 && !leg.obs_csv.empty()) {
+                leg_p0_mm = compute_total_precip_mm(*state);
             }
 
             for (int s = 1; s <= leg_steps; ++s) {
@@ -1268,8 +1352,9 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             }
             leg_lh_iau = echo::io::RadarLatentHeatingIAU{};  // Release LH-IAU buffers before leg-end DA
 
-            // Advance persistent CoarseEnsembleStepper perturbations by leg_dur_s across boost legs
+            // Refresh steering winds & advance persistent CoarseEnsembleStepper perturbations across boost legs
             if (boost_dual_stepper && boost_dual_op && leg_dur_s > 0.0) {
+                boost_dual_stepper->refresh_bg_winds(*grid, *state);
                 boost_dual_stepper->step(leg_dur_s);
                 boost_dual_stepper->bind_to_operator(*boost_dual_op);
             }
@@ -1318,7 +1403,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                     }
                 }
                 if (n_ass > 0) {
-                    if (vstats.n_abi_used > 0 && t1.enable_varbc) {
+                    if ((vstats.n_abi_used > 0 || vstats.n_mw_used > 0) && t1.enable_varbc) {
                         varbc_updated = true;
                         save_varbc_now("boost-leg");
                     }
@@ -1328,10 +1413,12 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                             echo::View3D<echo::Real> d_t2, d_q2;
                             compute_screen_inc(*grid, b_t2m, b_q2m, *state, d_t2, d_q2);
                             const double cur_utc_hr = (mcfg.start_utc_seconds + state->sim_time_s) / 3600.0;
+                            auto leg_p1h = compute_precip_delta_mm(*state, leg_p0_mm);
                             auto cst = echo::io::apply_caldas_soil_moisture_feedback(
-                                *grid, *ref, d_t2, d_q2, *state, echo::View3D<echo::Real>{},
+                                *grid, *ref, d_t2, d_q2, *state, leg_p1h,
                                 echo::Real(0.10), echo::Real(0.36), mcfg.start_day_of_year, cur_utc_hr);
-                            std::cout << "    CaLDAS  : Updated " << cst.n_soil_cols << " soil cols\n";
+                            std::cout << "    CaLDAS  : Updated " << cst.n_thermal_cols
+                                      << " thermal cols, " << cst.n_soil_cols << " q_soil cols\n";
                         } else {
                             echo::io::couple_soil_from_bg_thp0(*grid, *ref, b_thp0, *state, 1.0);
                         }
@@ -1464,7 +1551,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             cold_dual_op.reset();
             cold_dual_stepper.reset();
             if (n_assimilated > 0) {
-                if (vstats.n_abi_used > 0 && t1.enable_varbc) varbc_updated = true;
+                if ((vstats.n_abi_used > 0 || vstats.n_mw_used > 0) && t1.enable_varbc) varbc_updated = true;
                 save_varbc_now("post-3DVar");
                 if (mcfg.enable_surface) restore_soil0_skin(bg_sfc_snap, *state);
                 if (arm_3dvar_iau) {
@@ -1478,11 +1565,13 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                     if (enable_caldas_soil_da) {
                         compute_screen_inc(*grid, bg_t2m, bg_q2m, *state, caldas_dt2m, caldas_dq2m);
                         const double cur_utc_hr = (mcfg.start_utc_seconds + state->sim_time_s + boost_offset_s) / 3600.0;
+                        auto cur_p1h = compute_total_precip_mm(*state);
                         auto cst = echo::io::apply_caldas_soil_moisture_feedback(
-                            *grid, *ref, caldas_dt2m, caldas_dq2m, *state, echo::View3D<echo::Real>{},
+                            *grid, *ref, caldas_dt2m, caldas_dq2m, *state, cur_p1h,
                             echo::Real(0.10), echo::Real(0.36), mcfg.start_day_of_year, cur_utc_hr);
-                        std::cout << "  CaLDAS    : Updated " << cst.n_soil_cols
-                                  << " soil cols (mean|dw|=" << std::scientific << std::setprecision(2)
+                        std::cout << "  CaLDAS    : Updated " << cst.n_thermal_cols
+                                  << " thermal cols, " << cst.n_soil_cols
+                                  << " q_soil cols (mean|dw|=" << std::scientific << std::setprecision(2)
                                   << cst.mean_abs_dw << std::fixed << ")\n";
                     } else {
                         echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0, *state, 1.0);
@@ -1501,11 +1590,13 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                     restore_soil0_skin(bg_sfc_snap, *state);
                     compute_screen_inc(*grid, bg_t2m, bg_q2m, *state, caldas_dt2m, caldas_dq2m);
                     const double cur_utc_hr = (mcfg.start_utc_seconds + state->sim_time_s + boost_offset_s) / 3600.0;
+                    auto cur_p1h = compute_total_precip_mm(*state);
                     auto cst = echo::io::apply_caldas_soil_moisture_feedback(
-                        *grid, *ref, caldas_dt2m, caldas_dq2m, *state, echo::View3D<echo::Real>{},
+                        *grid, *ref, caldas_dt2m, caldas_dq2m, *state, cur_p1h,
                         echo::Real(0.10), echo::Real(0.36), mcfg.start_day_of_year, cur_utc_hr);
-                    std::cout << "  CaLDAS    : Updated " << cst.n_soil_cols
-                              << " soil cols (mean|dw|=" << std::scientific << std::setprecision(2)
+                    std::cout << "  CaLDAS    : Updated " << cst.n_thermal_cols
+                              << " thermal cols, " << cst.n_soil_cols
+                              << " q_soil cols (mean|dw|=" << std::scientific << std::setprecision(2)
                               << cst.mean_abs_dw << std::fixed << ")\n";
                 }
                 sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
@@ -1596,7 +1687,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             if (hybrid_obs_used > 0) {
                 has_hybrid_mean = true;
                 hybrid_psfc_used = vstats.n_psfc_used;
-                if (vstats.n_abi_used > 0 && t1.enable_varbc) varbc_updated = true;
+                if ((vstats.n_abi_used > 0 || vstats.n_mw_used > 0) && t1.enable_varbc) varbc_updated = true;
                 save_varbc_now("post-HybridEnVar");
                 envar_mean = snapshot_ensemble_mean(*state, mcfg.enable_surface);
                 if (mcfg.enable_surface) restore_soil0_skin(bg_sfc_snap, *state);
@@ -1693,11 +1784,13 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             if (enable_caldas_soil_da) {
                 compute_screen_inc(*grid, bg_t2m, bg_q2m, *state, caldas_dt2m, caldas_dq2m);
                 const double cur_utc_hr = (mcfg.start_utc_seconds + state->sim_time_s + boost_offset_s) / 3600.0;
+                auto cur_p1h = compute_total_precip_mm(*state);
                 auto cst = echo::io::apply_caldas_soil_moisture_feedback(
-                    *grid, *ref, caldas_dt2m, caldas_dq2m, *state, echo::View3D<echo::Real>{},
+                    *grid, *ref, caldas_dt2m, caldas_dq2m, *state, cur_p1h,
                     echo::Real(0.10), echo::Real(0.36), mcfg.start_day_of_year, cur_utc_hr);
-                std::cout << "  CaLDAS    : Updated " << cst.n_soil_cols
-                          << " soil cols (mean|dw|=" << std::scientific << std::setprecision(2)
+                std::cout << "  CaLDAS    : Updated " << cst.n_thermal_cols
+                          << " thermal cols, " << cst.n_soil_cols
+                          << " q_soil cols (mean|dw|=" << std::scientific << std::setprecision(2)
                           << cst.mean_abs_dw << std::fixed << ")\n";
             } else {
                 echo::io::couple_soil_from_bg_thp0(*grid, *ref, bg_thp0, *state, 1.0);
@@ -1870,8 +1963,9 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                     echo::io::couple_soil_to_da_increment(*grid, *ref, iau_inc.dtheta_p, *state, w_iau);
                 } else if (step == std::min(iau_steps, total_steps)) {
                     const double cur_utc_hr = (mcfg.start_utc_seconds + state->sim_time_s + boost_offset_s) / 3600.0;
+                    auto cur_p1h = compute_total_precip_mm(*state);
                     echo::io::apply_caldas_soil_moisture_feedback(
-                        *grid, *ref, caldas_dt2m, caldas_dq2m, *state, echo::View3D<echo::Real>{},
+                        *grid, *ref, caldas_dt2m, caldas_dq2m, *state, cur_p1h,
                         echo::Real(0.10), echo::Real(0.36), mcfg.start_day_of_year, cur_utc_hr);
                     caldas_dt2m = echo::View3D<echo::Real>{};
                     caldas_dq2m = echo::View3D<echo::Real>{};
@@ -1998,7 +2092,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             if (n_4de > 0) {
                 has_4denvar_mean = true;
                 psfc_4denvar = vstats_4d.n_psfc_used;
-                if (vstats_4d.n_abi_used > 0 && t1.enable_varbc) varbc_updated = true;
+                if ((vstats_4d.n_abi_used > 0 || vstats_4d.n_mw_used > 0) && t1.enable_varbc) varbc_updated = true;
                 envar4d_mean = snapshot_ensemble_mean(*state, mcfg.enable_surface);
                 if (mcfg.enable_surface) restore_soil0_skin(bg_sfc_4d, *state);
                 Kokkos::deep_copy(state->qv, prior4d_qv);
@@ -2235,6 +2329,8 @@ int run_real_case(int argc, char* argv[]) {
             }
             else if (arg == "--varbc")            t1_opts.enable_varbc = true;
             else if (arg == "--no-varbc")         t1_opts.enable_varbc = false;
+            else if (arg == "--enable-mw-tb")     t1_opts.enable_mw_tb = true;
+            else if (arg == "--no-mw-tb")         t1_opts.enable_mw_tb = false;
             else if (arg == "--varbc-file")       t1_opts.varbc_file_path = next_val(arg);
             else if (arg == "--varbc-in")         t1_opts.varbc_in_path = next_val(arg);
             else if (arg == "--varbc-out")        t1_opts.varbc_out_path = next_val(arg);
@@ -2510,7 +2606,7 @@ int run_real_case(int argc, char* argv[]) {
             rk3_dual_op.reset();
             rk3_dual_stepper.reset();
             if (n_assimilated > 0) {
-                if (vstats.n_abi_used > 0 && t1_opts.enable_varbc) varbc_updated = true;
+                if ((vstats.n_abi_used > 0 || vstats.n_mw_used > 0) && t1_opts.enable_varbc) varbc_updated = true;
                 if (!eff_varbc_out.empty() && t1_opts.enable_varbc &&
                     (varbc_updated || !t1_opts.varbc_file_path.empty() || !t1_opts.varbc_out_path.empty())) {
                     (void)echo::io::save_varbc_state(eff_varbc_out, varbc_state);

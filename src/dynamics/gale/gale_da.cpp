@@ -2572,7 +2572,8 @@ void HorizontalMorphField::apply_to_member(const Grid& grid, const ReferenceStat
 // =============================================================================
 void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
                                    State& state, bool include_condensate_loading,
-                                   bool anchor_surface) {
+                                   bool anchor_surface,
+                                   bool preserve_mode0) {
     const int ne = std::min(grid.cfg.n_ens, state.n_ens);
     const int nz = grid.cfg.nz;
     const int ny = grid.cfg.ny;
@@ -2589,8 +2590,11 @@ void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
     auto qi2     = state.qi2;
     auto th_bar  = ref.theta_bar;
     auto thv_bar = ref.thetav_bar;
+    auto pi_bar  = ref.pi_bar;
+    auto rho_bar = ref.rho_bar;
     auto qv_bar  = ref.qv_bar;
     auto z_s     = grid.z_s;
+    auto dz_s    = grid.dz_s;
 
     Kokkos::parallel_for(
         "gale.hydrostatic_terrain_rebalance",
@@ -2618,11 +2622,36 @@ void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
 
             // Exact discrete match to Gale3DDycore's nonlinear hydrostatic buoyancy (Formulation B / V2):
             //   thv_bar_w * cp * dpi/dz = g * ((thvp_w - thv_bar_w * qcond_w) / (thv_bar_w + thvp_w)).
-            // When anchor_surface == true (Psfc observations assimilated), integrate bottom-up
-            // from pi0_old so barotropic surface-pressure increments survive rebalancing intact;
-            // otherwise integrate strictly top-down from pitop_old (zero free-tropospheric
-            // pressure domes for PBL thermal increments).
-            if (anchor_surface) {
+            if (preserve_mode0) {
+                pi_col[0] = 0.0;
+                for (int k = 1; k < nz; ++k) {
+                    const double dzm    = static_cast<double>(z_s(k, j, i) - z_s(k - 1, j, i));
+                    const double thvm   = 0.5 * (static_cast<double>(thv_bar(k - 1, j, i)) +
+                                                 static_cast<double>(thv_bar(k, j, i)));
+                    const double thvpw  = 0.5 * (thvp[k - 1] + thvp[k]);
+                    const double qcw    = 0.5 * (qcond[k - 1] + qcond[k]);
+                    const double th_ref = Kokkos::max(100.0, thvm);
+                    const double th_tot = Kokkos::max(100.0, thvm + thvpw);
+                    const double dpi_dz = (double(phys::g) / (double(phys::cp) * th_ref)) * ((thvpw - th_ref * qcw) / th_tot);
+                    pi_col[k] = pi_col[k - 1] + dpi_dz * dzm;
+                }
+                double w_sum = 0.0, diff_sum = 0.0;
+                for (int k = 0; k < nz; ++k) {
+                    const double thvb = Kokkos::max(150.0, static_cast<double>(thv_bar(k, j, i)));
+                    const double pib  = Kokkos::max(0.05, static_cast<double>(pi_bar(k, j, i)));
+                    const double cs2  = Kokkos::max(1.0e4, double(phys::gamma) * double(phys::Rd) * thvb * pib);
+                    const double wk   = Kokkos::max(0.0, static_cast<double>(rho_bar(k, j, i)) *
+                                                    static_cast<double>(dz_s(k, j, i)) * thvb * thvb / cs2);
+                    w_sum    += wk;
+                    diff_sum += wk * (static_cast<double>(pip(e, k, j, i)) - pi_col[k]);
+                }
+                const double shift = (w_sum > 1.0e-30)
+                                         ? (diff_sum / w_sum)
+                                         : (static_cast<double>(pip(e, 0, j, i)) - pi_col[0]);
+                for (int k = 0; k < nz; ++k) {
+                    pi_col[k] += shift;
+                }
+            } else if (anchor_surface) {
                 pi_col[0] = static_cast<double>(pip(e, 0, j, i));
                 for (int k = 1; k < nz; ++k) {
                     const double dzm    = static_cast<double>(z_s(k, j, i) - z_s(k - 1, j, i));

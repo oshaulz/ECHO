@@ -1091,7 +1091,7 @@ void test_part6_wet_hail_dielectric_and_varbc() {
                    "), 3M=" + std::to_string(dbz_3m) + " (err=" + std::to_string(err_3m) + ")");
     }
 
-    // 6E. Unified atomic VarBC JSON persistence (save_varbc_state / load_varbc_state)
+    // 6E. Unified atomic VarBC JSON persistence (save_varbc_state / load_varbc_state, ABI + MW channels)
     {
         echo::io::VarBCState st_in{};
         st_in.enabled = true;
@@ -1099,6 +1099,12 @@ void test_part6_wet_hail_dielectric_and_varbc() {
             for (int p = 0; p < echo::io::VarBCState::kNumPredictors; ++p) {
                 st_in.beta[c][p]   = -0.87654321098765 + 0.41 * c - 0.13 * p;
                 st_in.bg_std[c][p] = 0.35 + 0.25 * c + 0.05 * p;
+            }
+        }
+        for (int c = 0; c < echo::io::VarBCState::kNumMwChannels; ++c) {
+            for (int p = 0; p < echo::io::VarBCState::kNumPredictors; ++p) {
+                st_in.mw_beta[c][p]   = 1.23456789012345 - 0.27 * c + 0.19 * p;
+                st_in.mw_bg_std[c][p] = 0.45 + 0.20 * c + 0.07 * p;
             }
         }
         const std::string vpath = "/tmp/echo_v5_int_varbc.json";
@@ -1116,8 +1122,14 @@ void test_part6_wet_hail_dielectric_and_varbc() {
                 max_err = std::max(max_err, std::abs(st_out.bg_std[c][p] - st_in.bg_std[c][p]));
             }
         }
+        for (int c = 0; c < echo::io::VarBCState::kNumMwChannels; ++c) {
+            for (int p = 0; p < echo::io::VarBCState::kNumPredictors; ++p) {
+                max_err = std::max(max_err, std::abs(st_out.mw_beta[c][p] - st_in.mw_beta[c][p]));
+                max_err = std::max(max_err, std::abs(st_out.mw_bg_std[c][p] - st_in.mw_bg_std[c][p]));
+            }
+        }
         check_cond(ok_s && ok_l && tmp_gone && st_out.enabled && max_err < 1.0e-14,
-                   "Atomic VarBC JSON persistence (%.17g FP64 round-trip & clean tmp rename)",
+                   "Atomic VarBC JSON persistence (%.17g FP64 round-trip for ABI+MW & clean tmp rename)",
                    "max_err=" + std::to_string(max_err));
     }
 }

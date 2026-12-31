@@ -283,10 +283,12 @@ std::vector<da::Observation> preprocess_and_qc_obs(const Grid& grid,
                                                    const ObsPreprocessConfig& pcfg = ObsPreprocessConfig{},
                                                    ObsPreprocessStats* stats_out = nullptr);
 
-// Persistent per-channel Online Variational Bias Correction (VarBC) state for GOES-16/18 ABI
-// channels (WV 6.2 / 6.9 / 7.3 um + IR 10.3 um). Jointly updated inside RPCG control vector.
+// Persistent per-channel Online Variational Bias Correction (VarBC) state for GOES-16/18/19 ABI
+// channels (WV 6.2 / 6.9 / 7.3 um + IR 10.3 um) and optional 6-channel MW sounder/imager radiances
+// (ATMS / MHS / GMI). Jointly updated inside the RPCG control vector.
 struct VarBCState {
-    static constexpr int kNumChannels   = 4; // 0=WV62, 1=WV69, 2=WV73, 3=IR103
+    static constexpr int kNumChannels   = 4; // 0=WV62, 1=WV69, 2=WV73, 3=IR103 (preserved for v1 compat)
+    static constexpr int kNumMwChannels = 6; // 0=23.8, 1=31.4, 2=50.3, 3=52.8, 4=89.0, 5=183.3+/-3 GHz
     static constexpr int kNumPredictors = 4; // 0=const, 1=PW, 2=airmass_T, 3=sec(zen)-1
 
     double beta[kNumChannels][kNumPredictors] = {};
@@ -295,6 +297,15 @@ struct VarBCState {
         {1.0, 0.5, 0.5, 0.5},
         {1.0, 0.5, 0.5, 0.5},
         {1.0, 0.5, 0.5, 0.5}
+    };
+    double mw_beta[kNumMwChannels][kNumPredictors] = {};
+    double mw_bg_std[kNumMwChannels][kNumPredictors] = {
+        {1.5, 0.5, 0.5, 0.75},
+        {1.5, 0.5, 0.5, 0.75},
+        {1.5, 0.5, 0.5, 0.75},
+        {1.5, 0.5, 0.5, 0.75},
+        {1.5, 0.5, 0.5, 0.75},
+        {1.5, 0.5, 0.5, 0.75}
     };
     bool enabled = true;
 };
@@ -575,6 +586,13 @@ public:
     // across a 15-min hand-holding leg (0 B VRAM when not called).
     bool set_end_reflectivity(const std::string& path, const Grid& grid);
 
+    // Sub-hourly multi-waypoint 3D radar reflectivity streaming (e.g. 15-min MRMS over a 60-min leg).
+    // Holds at most 2 slices (d_dbz_, d_dbz_end_) on GPU (0 B extra VRAM vs 2-file mode) and swaps
+    // in-place across waypoint boundaries with graceful bridging if an intermediate file is unreadable.
+    bool init_waypoints(const std::vector<std::pair<double, std::string>>& waypoints_s,
+                        const Grid& grid,
+                        const LatentHeatingIAUConfig& cfg = LatentHeatingIAUConfig{});
+
     // Apply one guarded LH-IAU step at [sim_time_s, sim_time_s + dt] right before dycore.step().
     // Returns true if heating was active on this step (caller should invalidate dycore halos).
     // Leaves Gale3DDycore::rho_dry_ and momentum/pressure fields untouched and never increases RH.
@@ -588,16 +606,25 @@ public:
     bool has_end_reflectivity() const { return d_dbz_end_.size() > 0; }
     double duration_s() const { return cfg_.duration_s; }
     int num_echo_cells() const { return n_echo_cells_; }
+    size_t num_waypoints() const { return waypoints_.size(); }
+    int num_waypoint_swaps() const { return n_swaps_; }
+    size_t current_prev_waypoint() const { return wp_prev_idx_; }
+    size_t current_next_waypoint() const { return wp_next_idx_; }
     const View3D<float>& dbz_view() const { return d_dbz_; }
+    const View3D<float>& dbz_end_view() const { return d_dbz_end_; }
     const View4D<float>& cum_dth_view() const { return d_cum_dth_; }
 
 private:
     bool active_ = false;
     int n_echo_cells_ = 0;
     LatentHeatingIAUConfig cfg_{};
-    View3D<float> d_dbz_;     // (nz, ny, nx) start-of-leg binned radar dBZ (-9999.0f = no coverage)
-    View3D<float> d_dbz_end_; // Optional (nz, ny, nx) end-of-leg binned radar dBZ (0 B when unset)
+    View3D<float> d_dbz_;     // (nz, ny, nx) start-of-bracket binned radar dBZ (-9999.0f = no coverage)
+    View3D<float> d_dbz_end_; // Optional (nz, ny, nx) end-of-bracket binned radar dBZ (0 B when unset)
     View4D<float> d_cum_dth_; // (n_ens, nz, ny, nx) cumulative leg theta_p warming/cooling [K]
+    std::vector<std::pair<double, std::string>> waypoints_; // Host-only sorted (time_s, path)
+    size_t wp_prev_idx_ = 0;
+    size_t wp_next_idx_ = 0;
+    int n_swaps_ = 0;
 };
 
 // Runtime options for CF-1.10 ForecastWriter (compression, Lustre sync cadence, async queue depth)
@@ -778,12 +805,18 @@ void compute_snow_depth_m_mean_2d(const Grid& grid, const State& state,
 
 // Ordered causal leg configuration for the in-process Pre-Forecast Boost Period (--boost-manifest).
 struct BoostLegConfig {
+    struct RadarWaypoint {
+        double      time_min = -1.0;       // Offset from leg start [min] (<0 => uniform spacing across leg)
+        std::string path;                  // 3D radar NetCDF-4 path
+    };
+
     double      duration_min      = 0.0;   // Leg integration length [min]
     std::string obs_csv;                   // Optional leg observations CSV (time_s in [0, duration_min*60] for FGAT)
     std::string mrms_goes;                 // Optional leg-end Pass-A MRMS+GOES NetCDF-4
     std::string fused_radar;               // Optional leg-end Pass-B GriddedDA multi-radar NetCDF-4
     std::string lh_iau_radar;              // Optional start-of-leg LH-IAU radar NetCDF-4
     std::string lh_iau_radar_end;          // Optional end-of-leg LH-IAU radar NetCDF-4
+    std::vector<RadarWaypoint> lh_iau_radar_waypoints; // Optional sub-hourly LH-IAU radar waypoints
     double      lh_iau_minutes    = -1.0;  // LH-IAU duration [min] (<0 => min(duration_min, 15))
     bool        use_fgat          = true;  // Evaluate H(x(t_obs)) along trajectory before leg-end 3D-Var
 };

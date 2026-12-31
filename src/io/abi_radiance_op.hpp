@@ -52,11 +52,15 @@ struct ChannelSpec {
     double ssa_ice;      // Ice cloud backscattering LW single-scattering albedo
     double ssa_rain;     // Rain backscattering LW single-scattering albedo
     double tau_c_scale;  // Smooth partial-to-full cloud effective-extinction scale
+    double fk1;          // NOAA GOES-18/19 L1b polychromatic Planck constant fk1 [mW m^-2 sr^-1 cm]
+    double fk2;          // NOAA GOES-18/19 L1b polychromatic Planck constant fk2 [K]
+    double bc1;          // NOAA GOES-18/19 L1b bandpass correction offset bc1 [K]
+    double bc2;          // NOAA GOES-18/19 L1b bandpass correction slope bc2 [dimensionless]
 };
 
 ECHO_INLINE ChannelSpec get_channel_spec(int ch) {
     // Channel parameters aligned with ECHO radiation_column.hpp LW correlated-k optics
-    // and GOES-16/18 ABI Band 8, 9, 10, 13 spectral response weighting functions.
+    // and GOES-18/19 ABI Band 8, 9, 10, 13 operational L1b spectral response constants.
     if (ch == 0) {
         // ABI Band 8: 6.19 um upper-tropospheric WV (peaks ~300-400 hPa)
         return ChannelSpec{
@@ -71,7 +75,11 @@ ECHO_INLINE ChannelSpec get_channel_spec(int ch) {
             0.02,
             0.09,
             0.05,
-            0.50};
+            0.50,
+            50397.5,
+            2327.13,
+            1.70287,
+            0.996335};
     }
     if (ch == 1) {
         // ABI Band 9: 6.95 um mid-tropospheric WV (peaks ~450-550 hPa)
@@ -87,7 +95,11 @@ ECHO_INLINE ChannelSpec get_channel_spec(int ch) {
             0.02,
             0.08,
             0.05,
-            0.50};
+            0.50,
+            35643.5,
+            2073.37,
+            0.30429,
+            0.999275};
     }
     if (ch == 2) {
         // ABI Band 10: 7.34 um lower-mid tropospheric WV (peaks ~600-750 hPa)
@@ -103,7 +115,11 @@ ECHO_INLINE ChannelSpec get_channel_spec(int ch) {
             0.02,
             0.07,
             0.04,
-            0.50};
+            0.50,
+            30152.6,
+            1960.92,
+            0.05544,
+            0.999860};
     }
     // ABI Band 13: 10.35 um clean IR window (surface + all-sky cloud top)
     return ChannelSpec{
@@ -118,10 +134,14 @@ ECHO_INLINE ChannelSpec get_channel_spec(int ch) {
         0.02,
         0.11,
         0.05,
-        0.50};
+        0.50,
+        10839.4,
+        1394.29,
+        0.07603,
+        0.999745};
 }
 
-// Monochromatic Planck radiance B_nu(T) and exact derivative dB_nu/dT
+// Monochromatic Planck radiance B_nu(T) and exact derivative dB_nu/dT (legacy helper)
 ECHO_INLINE double planck_radiance(double nu, double T, double& dB_dT) {
     const double nu3  = nu * nu * nu;
     const double c1n3 = kPlanckC1 * nu3;
@@ -134,7 +154,7 @@ ECHO_INLINE double planck_radiance(double nu, double T, double& dB_dT) {
     return B;
 }
 
-// Exact inverse Planck brightness temperature T_B(I) and derivative dT_B/dI
+// Exact inverse monochromatic Planck brightness temperature T_B(I) and derivative dT_B/dI (legacy helper)
 ECHO_INLINE double inv_planck_bt(double nu, double rad, double& dTB_dI) {
     const double nu3  = nu * nu * nu;
     const double c1n3 = kPlanckC1 * nu3;
@@ -146,11 +166,67 @@ ECHO_INLINE double inv_planck_bt(double nu, double rad, double& dTB_dI) {
     return tb;
 }
 
+// NOAA GOES-18/19 polychromatic Planck radiance B_ch(T) and exact analytical derivative dB_ch/dT
+ECHO_INLINE double planck_radiance_poly(const ChannelSpec& sp, double T, double& dB_dT) {
+    const double teff = Kokkos::max(1.0, sp.bc1 + sp.bc2 * T);
+    const double x    = sp.fk2 / teff;
+    const double ex   = Kokkos::exp(x);
+    const double den  = ex - 1.0;
+    const double B    = sp.fk1 / den;
+    dB_dT = sp.bc2 * B * (x / teff) * (ex / den);
+    return B;
+}
+
+// Exact inverse NOAA GOES-18/19 polychromatic brightness temperature T_B(I) and derivative dT_B/dI
+ECHO_INLINE double inv_planck_bt_poly(const ChannelSpec& sp, double rad, double& dTB_dI) {
+    const double I    = Kokkos::max(1.0e-12, rad);
+    const double lg   = Kokkos::log(1.0 + sp.fk1 / I);
+    const double teff = sp.fk2 / lg;
+    const double tb   = (teff - sp.bc1) / sp.bc2;
+    dTB_dI = (teff * teff / (sp.bc2 * sp.fk2)) * (sp.fk1 / (I * (I + sp.fk1)));
+    return tb;
+}
+
 // Convert zenith angle [deg] to slant-path secant factor sec(theta) in [1.0, 2.9238]
 ECHO_INLINE double zenith_deg_to_secant(double zenith_deg) {
     const double deg_clamped = Kokkos::max(0.0, Kokkos::min(70.0, zenith_deg));
     const double rad = deg_clamped * (3.14159265358979323846 / 180.0);
     return 1.0 / Kokkos::max(0.342, Kokkos::cos(rad));
+}
+
+// Exact unpolarized complex Fresnel 10.35 um seawater emissivity (Masuda et al. 1988, smooth ocean;
+// refractive index N = n - i*k with n = 1.195, k = 0.051 at 10.35 um).
+ECHO_INLINE double ocean_ir103_emissivity(double zenith_deg) {
+    const double deg = Kokkos::max(0.0, Kokkos::min(70.0, zenith_deg));
+    const double rad = deg * (3.14159265358979323846 / 180.0);
+    const double ct  = Kokkos::cos(rad);
+    const double st  = Kokkos::sin(rad);
+    const double st2 = st * st;
+
+    const double n_sw  = 1.195;
+    const double k_sw  = 0.051;
+    const double eps_r = n_sw * n_sw - k_sw * k_sw;
+    const double eps_i = 2.0 * n_sw * k_sw;
+
+    // Complex sqrt((eps_r - sin^2(theta)) - i*eps_i) = a - i*b
+    const double u = eps_r - st2;
+    const double v = eps_i;
+    const double r = Kokkos::sqrt(u * u + v * v);
+    const double a = Kokkos::sqrt(Kokkos::max(1.0e-15, 0.5 * (r + u)));
+    const double b = Kokkos::sqrt(Kokkos::max(0.0, 0.5 * (r - u)));
+
+    const double rs_num = (ct - a) * (ct - a) + b * b;
+    const double rs_den = (ct + a) * (ct + a) + b * b;
+    const double rs     = rs_num / Kokkos::max(1.0e-15, rs_den);
+
+    const double ec_r   = eps_r * ct;
+    const double ec_i   = eps_i * ct;
+    const double rp_num = (ec_r - a) * (ec_r - a) + (ec_i - b) * (ec_i - b);
+    const double rp_den = (ec_r + a) * (ec_r + a) + (ec_i + b) * (ec_i + b);
+    const double rp     = rp_num / Kokkos::max(1.0e-15, rp_den);
+
+    const double em = 1.0 - 0.5 * (rs + rp);
+    return Kokkos::max(0.5, Kokkos::min(1.0, em));
 }
 
 // Geer & Bauer (2011) symmetric all-sky ABI observation error inflation [K]
@@ -187,7 +263,7 @@ ECHO_INLINE void eval_layer_optics_allsky(const ChannelSpec& sp, int g, double s
     const double am    = Kokkos::max(0.0, am_raw);
 
     double dB_unused = 0.0;
-    B_out = planck_radiance(sp.nu_cm1, Tk, dB_unused);
+    B_out = planck_radiance_poly(sp, Tk, dB_unused);
 
     const double p_broad = pfk * Kokkos::sqrt(260.0 / Tk);
     const double u_h2o   = qvk * am;
@@ -268,7 +344,7 @@ ECHO_INLINE void eval_layer_optics_allsky_deriv(const ChannelSpec& sp, int g, do
     const double am     = Kokkos::max(0.0, am_raw);
 
     double dB = 0.0;
-    out.B     = planck_radiance(sp.nu_cm1, Tk, dB);
+    out.B     = planck_radiance_poly(sp, Tk, dB);
     out.dB_dT = dB * dTe_dT;
 
     const double pb     = pfk * Kokkos::sqrt(260.0 / Tk);
@@ -370,7 +446,7 @@ ECHO_INLINE double eval_column_bt_allsky_stream(int ch,
     const double em      = Kokkos::max(0.5, Kokkos::min(1.0, em_sfc));
     const double ts      = Kokkos::max(170.0, Kokkos::min(360.0, T_skin));
     double dBs_unused    = 0.0;
-    const double B_sfc   = planck_radiance(sp.nu_cm1, ts, dBs_unused);
+    const double B_sfc   = planck_radiance_poly(sp, ts, dBs_unused);
 
     double rad_toa = 0.0;
     for (int g = 0; g < 2; ++g) {
@@ -394,7 +470,7 @@ ECHO_INLINE double eval_column_bt_allsky_stream(int ch,
     }
 
     double dTB_unused = 0.0;
-    return inv_planck_bt(sp.nu_cm1, rad_toa, dTB_unused);
+    return inv_planck_bt_poly(sp, rad_toa, dTB_unused);
 }
 
 template <typename FetcherAllSky, typename BufAcc, typename JacWriterAllSky>
@@ -415,7 +491,7 @@ ECHO_INLINE double eval_column_bt_and_jacobian_allsky_stream(int ch,
     const double ts      = Kokkos::max(170.0, Kokkos::min(360.0, T_skin));
     const double dts_ds  = (T_skin > 170.0 && T_skin < 360.0) ? 1.0 : 0.0;
     double dBs_dTs       = 0.0;
-    const double B_sfc   = planck_radiance(sp.nu_cm1, ts, dBs_dTs);
+    const double B_sfc   = planck_radiance_poly(sp, ts, dBs_dTs);
 
     // Pass 1: exact TOA radiance & inverse-Planck derivative (0 scratch needed)
     double rad_toa = 0.0;
@@ -440,7 +516,7 @@ ECHO_INLINE double eval_column_bt_and_jacobian_allsky_stream(int ch,
     }
 
     double dTB_dI = 0.0;
-    const double bt = inv_planck_bt(sp.nu_cm1, rad_toa, dTB_dI);
+    const double bt = inv_planck_bt_poly(sp, rad_toa, dTB_dI);
 
     // Pass 2: exact reverse-mode AD one g-point at a time (only 1D dn & up radiance buffers!)
     for (int g = 0; g < 2; ++g) {

@@ -41,7 +41,8 @@ enum class ObsSourceClass : int {
     GpsIPW    = 3,  // GNSS / SuomiNet GPS-IPW column precipitable water
     GoesABI   = 4,  // GOES-16/18 ABI all-sky infrared / water-vapor radiances
     GpsRO     = 5,  // COSMIC-2 / NESDIS GNSS Radio Occultation bending angles
-    MwSounder = 6   // JPSS ATMS / MetOp MHS / GPM GMI all-sky microwave radiances
+    MwSounder = 6,  // JPSS ATMS / MetOp MHS cross-track all-sky microwave sounders
+    MwConical = 7   // GPM GMI conical-scanning all-sky microwave imager (pure-V pol)
 };
 
 ECHO_INLINE bool is_abi_obs(ObsType t) {
