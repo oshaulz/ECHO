@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import re
@@ -94,6 +95,8 @@ RAP_AWS_BASE = "https://noaa-rap-pds.s3.amazonaws.com"
 RRFS_AWS_BASE = "https://noaa-rrfs-pds.s3.amazonaws.com"
 HRRR_AWS_BASE = "https://noaa-hrrr-bdp-pds.s3.amazonaws.com"
 GFS_AWS_BASE = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
+ECMWF_AWS_BASE = "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com"
+ECMWF_CDN_BASE = "https://data.ecmwf.int/forecasts"
 GLSEA_ERDDAP_BASE = "https://apps.glerl.noaa.gov/erddap/griddap/GLSEA_ACSPO_GCS.nc"
 # Verified actual_range of GLSEA_ACSPO_GCS on apps.glerl.noaa.gov:
 # latitude: [38.874987, 50.605975], longitude: [-92.419951, -75.881640]
@@ -124,6 +127,11 @@ GFS_PRESSURE_LEVELS_HPA = [
     1000, 975, 950, 925, 900, 850, 800, 750, 700, 650,
     600, 550, 500, 450, 400, 350, 300, 250, 200, 150,
     100, 70, 50, 30, 20, 10,
+]
+
+# ECMWF IFS 0.25-deg Open Data isobaric levels up to 10 hPa (~32 km)
+ECMWF_PRESSURE_LEVELS_HPA = [
+    1000, 925, 850, 700, 600, 500, 400, 300, 250, 200, 150, 100, 50, 10,
 ]
 
 _REGRID_CACHE_MAX = 4
@@ -575,12 +583,55 @@ def build_gfs_grib_url(cycle_utc: datetime, lead_hr: int) -> str:
     return f"{GFS_AWS_BASE}/gfs.{ymd}/{hh}/atmos/gfs.t{hh}z.pgrb2.0p25.f{fff}"
 
 
+def ecmwf_stream_for_cycle(cycle_utc: datetime) -> str:
+    """Return ECMWF IFS 0.25-deg Open Data stream name ('oper' for 00Z/12Z, 'scda' for 06Z/18Z)."""
+    return "oper" if (cycle_utc.hour % 12 == 0) else "scda"
+
+
+def build_ecmwf_grib_url(
+    cycle_utc: datetime,
+    lead_hr: int,
+    *,
+    base_url: str = ECMWF_AWS_BASE,
+    stream: str | None = None,
+    ext: str = "grib2",
+) -> str:
+    """Construct ECMWF IFS 0.25-deg Open Data GRIB2 or .index URL (AWS S3 or data.ecmwf.int)."""
+    ymd = cycle_utc.strftime("%Y%m%d")
+    hh = f"{cycle_utc.hour:02d}"
+    st = stream if stream is not None else ecmwf_stream_for_cycle(cycle_utc)
+    return (
+        f"{base_url.rstrip('/')}/{ymd}/{hh}z/ifs/0p25/{st}/"
+        f"{ymd}{hh}0000-{int(lead_hr)}h-{st}-fc.{ext}"
+    )
+
+
+def _ecmwf_candidate_grib_urls(cycle_utc: datetime, lead_hr: int) -> list[tuple[str, str]]:
+    """Return ordered (stream, grib2_url) candidates: AWS S3 primary, data.ecmwf.int mirror.
+
+    For 06Z/18Z cycles, tries 'scda' first (historical archive) and falls back to 'oper'
+    (modern IFS cycle layout where 06Z/18Z migrated under 'oper').
+    """
+    primary_stream = ecmwf_stream_for_cycle(cycle_utc)
+    streams = [primary_stream] if primary_stream == "oper" else ["scda", "oper"]
+    out: list[tuple[str, str]] = []
+    for st in streams:
+        out.append((st, build_ecmwf_grib_url(cycle_utc, lead_hr, base_url=ECMWF_AWS_BASE, stream=st, ext="grib2")))
+        out.append((st, build_ecmwf_grib_url(cycle_utc, lead_hr, base_url=ECMWF_CDN_BASE, stream=st, ext="grib2")))
+    return out
+
+
 def latest_valid_cycle(driver: str, now_utc: datetime | None = None, hours: int = 0) -> datetime:
     """Return the latest published synoptic/hourly cycle UTC for a given NWP driver."""
     now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     if driver in ("gdps", "geps"):
         ref = now - timedelta(hours=5)
         hh = (ref.hour // 12) * 12
+        return ref.replace(hour=hh, minute=0, second=0, microsecond=0)
+    if driver == "ecmwf":
+        ref = now - timedelta(hours=7)
+        step = 12 if hours > 90 else 6
+        hh = (ref.hour // step) * step
         return ref.replace(hour=hh, minute=0, second=0, microsecond=0)
     if driver == "gfs":
         ref = now - timedelta(hours=5)
@@ -980,18 +1031,21 @@ def _http_fetch_bytes(
     timeout: int = 60,
     retries: int = 3,
     session: Any = None,
+    backoff_base: float = 0.75,
 ) -> bytes:
-    """Fetch raw bytes (full object or HTTP Range slice) with retry/backoff and urllib fallback."""
+    """Fetch raw bytes (full object or HTTP Range slice) with exponential backoff on 503/429/5xx."""
     headers = {"User-Agent": "ECHO-NWP/1.0 (+https://github.com/echo-nwp)"}
     if byte_range is not None:
         b0, b1 = byte_range
         headers["Range"] = f"bytes={b0}-{b1}" if b1 is not None else f"bytes={b0}-"
 
+    non_retryable = (400, 403, 404, 410)
+    sess = session if session is not None else _get_http_session()
     last_err: Exception | None = None
-    for attempt in range(retries):
+    for attempt in range(max(1, int(retries))):
         try:
             if requests is not None:
-                getter = session.get if session is not None else requests.get
+                getter = sess.get if sess is not None else requests.get
                 with getter(url, headers=headers, timeout=timeout) as r:
                     if r.status_code not in (200, 206):
                         r.raise_for_status()
@@ -1008,10 +1062,272 @@ def _http_fetch_bytes(
                 return resp.read()
         except Exception as exc:
             last_err = exc
+            status_code: int | None = None
+            if isinstance(exc, urllib.error.HTTPError):
+                status_code = int(exc.code)
+            else:
+                resp_obj = getattr(exc, "response", None)
+                if resp_obj is not None and getattr(resp_obj, "status_code", None) is not None:
+                    status_code = int(resp_obj.status_code)
+            if status_code in non_retryable:
+                raise
             if attempt + 1 < retries:
-                time.sleep(1.0 * (attempt + 1))
+                delay = min(8.0, float(backoff_base) * (2 ** attempt))
+                if delay > 0.0:
+                    time.sleep(delay)
     assert last_err is not None
     raise last_err
+
+
+def _parse_ecmwf_index(idx_text: str) -> list[dict[str, Any]]:
+    """Parse an ECMWF Open Data JSON-lines .index inventory into byte-range message descriptors."""
+    records: list[dict[str, Any]] = []
+    for line in idx_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict) or "_offset" not in obj or "_length" not in obj:
+            continue
+        try:
+            offset = int(obj["_offset"])
+            length = int(obj["_length"])
+        except (TypeError, ValueError):
+            continue
+        if offset < 0 or length <= 0:
+            continue
+        lvl_raw = obj.get("levelist")
+        records.append({
+            "offset": offset,
+            "length": length,
+            "end": offset + length - 1,
+            "param": str(obj.get("param", "")).strip(),
+            "levtype": str(obj.get("levtype", "")).strip(),
+            "levelist": "" if lvl_raw is None else str(lvl_raw).strip(),
+            "step": str(obj.get("step", "")).strip(),
+            "stream": str(obj.get("stream", "")).strip(),
+        })
+    records.sort(key=lambda r: r["offset"])
+    return records
+
+
+def _fetch_ecmwf_index_with_failover(
+    cycle_utc: datetime,
+    lead_hr: int,
+    *,
+    timeout: int = 30,
+    retries: int = 4,
+    backoff_base: float = 0.75,
+) -> tuple[str, list[str], list[dict[str, Any]]]:
+    """Fetch ECMWF .index from AWS S3 with exponential backoff and automatic data.ecmwf.int failover.
+
+    Returns `(active_grib_url, same_stream_fallback_grib_urls, parsed_entries)`.
+    """
+    candidates = _ecmwf_candidate_grib_urls(cycle_utc, lead_hr)
+    errors: list[str] = []
+    for idx_c, (st, grib_url) in enumerate(candidates):
+        idx_url = grib_url[:-6] + ".index" if grib_url.endswith(".grib2") else (grib_url + ".index")
+        try:
+            raw = _http_fetch_bytes(
+                idx_url, timeout=timeout, retries=retries, backoff_base=backoff_base
+            )
+            entries = _parse_ecmwf_index(raw.decode("utf-8", errors="replace"))
+            if entries:
+                fallbacks = [u for st2, u in candidates[idx_c + 1 :] if st2 == st]
+                return grib_url, fallbacks, entries
+            errors.append(f"{idx_url}: empty index")
+        except Exception as exc:
+            errors.append(f"{idx_url}: {exc}")
+    raise RuntimeError(
+        f"Failed to fetch ECMWF IFS 0.25-deg .index for {cycle_utc.isoformat()} f{lead_hr:03d}: "
+        + "; ".join(errors)
+    )
+
+
+def _download_ecmwf_index_subset(
+    grib_url: str,
+    fallback_urls: Sequence[str],
+    dst_path: Path,
+    records: list[dict[str, Any]],
+    *,
+    timeout: int = 60,
+    max_workers: int = 8,
+    retries: int = 4,
+    backoff_base: float = 0.75,
+) -> Path:
+    """Download selected ECMWF .index GRIB2 records via coalesced parallel HTTP Range requests with CDN failover."""
+    spans = _coalesce_contiguous_ranges(records)
+    if not spans:
+        raise RuntimeError(f"No matching ECMWF GRIB2 records selected for {grib_url}")
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    urls_ordered = [grib_url, *fallback_urls]
+    sess = _get_http_session()
+
+    def _dl_span(sp: tuple[int, int | None]) -> bytes:
+        b0, b1 = sp
+        expected_len = (b1 - b0 + 1) if b1 is not None else None
+        last_err: Exception | None = None
+        for u in urls_ordered:
+            try:
+                blob = _http_fetch_bytes(
+                    u, byte_range=sp, timeout=timeout, retries=retries,
+                    session=sess, backoff_base=backoff_base,
+                )
+                if expected_len is not None and len(blob) != expected_len:
+                    raise RuntimeError(
+                        f"Range length mismatch for {u} bytes={b0}-{b1}: got {len(blob)}, expected {expected_len}"
+                    )
+                return blob
+            except Exception as exc:
+                last_err = exc
+        assert last_err is not None
+        raise last_err
+
+    chunks: list[bytes] = []
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(spans)))) as ex:
+        for blob in ex.map(_dl_span, spans):
+            chunks.append(blob)
+
+    tmp = dst_path.with_suffix(".grib2.tmp")
+    with open(tmp, "wb") as fout:
+        for blob in chunks:
+            fout.write(blob)
+    tmp.replace(dst_path)
+    return dst_path
+
+
+def fetch_ecmwf_multilevel_grib(
+    cycle_utc: datetime,
+    lead_hr: int,
+    raw_dir: Path,
+    timeout: int = 60,
+    *,
+    retries: int = 4,
+    backoff_base: float = 0.75,
+) -> Path:
+    """Download ECMWF IFS 0.25-deg 3D isobaric GRIB2 subset via AWS S3 / data.ecmwf.int .index byte-ranges.
+
+    Selects t, u, v, gh (falling back to z on any level missing gh), and q (falling back to r on
+    any level missing q) across ECMWF_PRESSURE_LEVELS_HPA (1000..10 hPa, 14 levels).
+    """
+    ymd = cycle_utc.strftime("%Y%m%d")
+    hh = f"{cycle_utc.hour:02d}"
+    dst_path = raw_dir / f"ecmwf_3d_{ymd}{hh}_f{lead_hr:03d}.grib2"
+    if dst_path.exists() and dst_path.stat().st_size > 16384:
+        return dst_path
+
+    grib_url, fallback_urls, entries = _fetch_ecmwf_index_with_failover(
+        cycle_utc, lead_hr, timeout=min(30, timeout), retries=retries, backoff_base=backoff_base
+    )
+    wanted_lvls = {str(hpa) for hpa in ECMWF_PRESSURE_LEVELS_HPA}
+    selected: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    q_lvls: set[str] = set()
+    r_by_lvl: dict[str, dict[str, Any]] = {}
+    gh_lvls: set[str] = set()
+    z_by_lvl: dict[str, dict[str, Any]] = {}
+
+    for rec in entries:
+        if rec["levtype"] != "pl":
+            continue
+        lvl = rec["levelist"]
+        if lvl not in wanted_lvls:
+            continue
+        param = rec["param"]
+        key = (param, lvl)
+        if key in seen_keys:
+            continue
+        if param in ("t", "u", "v", "gh", "q"):
+            selected.append(rec)
+            seen_keys.add(key)
+            if param == "q":
+                q_lvls.add(lvl)
+            elif param == "gh":
+                gh_lvls.add(lvl)
+        elif param == "r":
+            r_by_lvl[lvl] = rec
+        elif param == "z":
+            z_by_lvl[lvl] = rec
+
+    for lvl, rec in r_by_lvl.items():
+        if lvl not in q_lvls:
+            selected.append(rec)
+    for lvl, rec in z_by_lvl.items():
+        if lvl not in gh_lvls:
+            selected.append(rec)
+
+    n_tmp = sum(1 for r in selected if r["param"] == "t")
+    if n_tmp < 5:
+        raise RuntimeError(
+            f"ECMWF 3D .index selection for {cycle_utc.isoformat()} f{lead_hr:03d} found only {n_tmp} temperature levels"
+        )
+    return _download_ecmwf_index_subset(
+        grib_url, fallback_urls, dst_path, selected,
+        timeout=timeout, retries=retries, backoff_base=backoff_base,
+    )
+
+
+def fetch_ecmwf_surface_grib(
+    cycle_utc: datetime,
+    lead_hr: int,
+    raw_dir: Path,
+    timeout: int = 60,
+    *,
+    retries: int = 4,
+    backoff_base: float = 0.75,
+) -> Path | None:
+    """Download ECMWF IFS 0.25-deg surface & 4-layer soil GRIB2 subset via .index byte-range requests.
+
+    Non-fatal: returns None if unavailable. Fetches sfc (2t, 2d, 10u, 10v, msl, sp, skt, z, lsm,
+    sd, rsn, sithick) and 4-layer sol (sot, vsw for levels 1..4) (~7.7 MB). Excludes snow albedo
+    (asn) so it never collides with snow-free land albedo.
+    """
+    ymd = cycle_utc.strftime("%Y%m%d")
+    hh = f"{cycle_utc.hour:02d}"
+    dst_path = raw_dir / f"ecmwf_sfc_{ymd}{hh}_f{lead_hr:03d}.grib2"
+    if dst_path.exists() and dst_path.stat().st_size > 4096:
+        return dst_path
+
+    try:
+        grib_url, fallback_urls, entries = _fetch_ecmwf_index_with_failover(
+            cycle_utc, lead_hr, timeout=min(30, timeout), retries=retries, backoff_base=backoff_base
+        )
+    except Exception:
+        return None
+
+    wanted_sfc = {"2t", "2d", "10u", "10v", "msl", "sp", "skt", "z", "lsm", "sd", "rsn", "sithick"}
+    wanted_sol_lvls = {"1", "2", "3", "4"}
+    selected: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+
+    for rec in entries:
+        lt = rec["levtype"]
+        param = rec["param"]
+        lvl = rec["levelist"]
+        if lt == "sfc" and param in wanted_sfc:
+            key = (lt, param, "")
+            if key not in seen_keys:
+                selected.append(rec)
+                seen_keys.add(key)
+        elif lt == "sol" and param in ("sot", "vsw") and lvl in wanted_sol_lvls:
+            key = (lt, param, lvl)
+            if key not in seen_keys:
+                selected.append(rec)
+                seen_keys.add(key)
+
+    if not selected:
+        return None
+    try:
+        return _download_ecmwf_index_subset(
+            grib_url, fallback_urls, dst_path, selected,
+            timeout=timeout, retries=retries, backoff_base=backoff_base,
+        )
+    except Exception:
+        return None
 
 
 def _parse_gfs_idx(idx_text: str) -> list[dict[str, Any]]:
@@ -1554,14 +1870,49 @@ def regrid_surface_grib_to_echo(
     raw_sst_da = None
     raw_tskin_da = None
     raw_ice_da = None
+    raw_sithick_da = None
+    raw_rsn_arr = None
     raw_u10_da = None
     raw_v10_da = None
     raw_ws10_da = None
     raw_wd10_da = None
     q_soil_ice_arr = None
     t_soil_layers: list[tuple[float, np.ndarray]] = []
+    q_soil_layers: list[tuple[float, np.ndarray]] = []
+    is_ecmwf_vsw = False
     dpt2_arr = None
     rh2_arr = None
+
+    class _ArrProxy:
+        def __init__(self, a, ref_da):
+            self.values = a
+            self._ref = ref_da
+        def __getitem__(self, k):
+            return self._ref[k]
+
+    raw_land_2d: np.ndarray | None = None
+    if raw_land_da is not None:
+        lr = np.asarray(raw_land_da.values, dtype=np.float64)
+        while lr.ndim > 2:
+            lr = lr[0]
+        if lr.ndim == 2:
+            if np.any(np.isfinite(lr)) and float(np.nanmax(lr)) > 1.5:
+                lr = lr * 0.01
+            raw_land_2d = lr
+
+    def _regrid_land_masked_2d(da_2d: Any) -> np.ndarray | None:
+        """Mask ocean pixels (lsm < 0.5) to NaN before bilinear regrid so ocean soil sentinels never bleed onto coastlines."""
+        if raw_land_2d is None:
+            return _regrid_2d(da_2d)
+        vals = np.asarray(da_2d.values, dtype=np.float64)
+        while vals.ndim > 2:
+            vals = vals[0]
+        if vals.ndim != 2 or vals.shape != raw_land_2d.shape:
+            return _regrid_2d(da_2d)
+        land_px = np.isfinite(raw_land_2d) & (raw_land_2d >= 0.5)
+        if not np.any(land_px):
+            return _regrid_2d(da_2d)
+        return _regrid_2d(_ArrProxy(np.where(land_px, vals, np.nan), da_2d))
 
     for ds in ds_list:
         for vname, da in ds.data_vars.items():
@@ -1575,11 +1926,15 @@ def regrid_surface_grib_to_echo(
 
             if sname in ("lsm", "land", "sftlf") or ("land" in gname and ("mask" in gname or "cover" in gname or "proportion" in gname)):
                 continue
+            elif sname == "rsn" or vn == "rsn" or "snow density" in gname:
+                arr = _regrid_2d(da)
+                if arr is not None:
+                    raw_rsn_arr = np.clip(arr, 50.0, 600.0).astype(np.float32)
             elif sname in ("sdwe", "weasd", "sd", "sde", "snod") or vn in ("sdwe", "weasd", "sd", "sde", "snod") or "snow depth" in gname or "snow water" in gname:
                 arr = _regrid_2d(da)
                 if arr is not None:
                     # Convert snow depth [m] -> SWE [mm = kg/m^2] (~200 kg/m^3 snow density)
-                    # or m of water equivalent -> kg/m^2 (*1000)
+                    # or m of water equivalent -> kg/m^2 (*1000, e.g. ECMWF IFS sd)
                     if "water equivalent" in units and units.startswith("m"):
                         swe = np.clip(arr * 1000.0, 0.0, 2000.0)
                         out["snow_swe"] = np.where(water, 0.0, swe).astype(np.float32)
@@ -1591,11 +1946,13 @@ def regrid_surface_grib_to_echo(
                         out.setdefault("snow_swe", np.where(water, 0.0, swe).astype(np.float32))
                     else:
                         out["snow_swe"] = np.where(water, 0.0, np.clip(arr, 0.0, 2000.0)).astype(np.float32)
+            elif sname in ("sithick",) or vn == "sithick" or "sea ice thickness" in gname:
+                raw_sithick_da = da
             elif sname in ("ci", "siconc", "icec", "sice") or vn in ("ci", "siconc", "icec", "sice") or ("ice" in gname and ("cover" in gname or "fraction" in gname or "conc" in gname)):
                 raw_ice_da = da
             elif sname in ("sst", "wtmp", "swt") or vn in ("sst", "wtmp", "swt") or ("water temp" in gname or "sea surface temp" in gname):
                 raw_sst_da = da
-            elif sname in ("al", "albdo", "fal") or "albedo" in gname:
+            elif sname in ("al", "albdo", "fal") or ("albedo" in gname and "snow" not in gname and sname != "asn"):
                 arr = _regrid_2d(da)
                 if arr is not None:
                     if float(np.nanmax(arr)) > 1.5:
@@ -1608,23 +1965,27 @@ def regrid_surface_grib_to_echo(
                     if float(np.nanmedian(arr)) < 150.0:
                         arr = arr + 273.15
                     out["t_skin"] = np.clip(arr, 200.0, 340.0).astype(np.float32)
-            elif sname in ("st", "tsoil") or ("depthbelowland" in lvl_type and (sname in ("t", "st", "tsoil") or "temp" in gname)):
-                # v5.4.2 (#338): Preserve multi-level GDPS/GFS soil temperatures (0-10cm, 10-40cm / 10-200cm, etc.)
-                def _norm_soil_depth_m(val: float) -> float:
+            elif sname in ("st", "tsoil", "sot") or (("depthbelowland" in lvl_type or "soillayer" in lvl_type) and (sname in ("t", "st", "tsoil", "sot") or "temp" in gname)):
+                # Preserve multi-level GDPS/GFS (depthBelowLandLayer) and ECMWF HTESSEL 4-layer (soilLayer 1..4) soil temperatures
+                is_soil_layer_idx = ("soillayer" in lvl_type) or (sname == "sot")
+                def _norm_soil_depth_m(val: float, is_idx: bool = is_soil_layer_idx) -> float:
                     if not np.isfinite(val) or val < 0.0:
                         return 0.0
+                    if is_idx:
+                        return val
                     # GRIB2 depthBelowLandLayer may be encoded in cm (10, 40, 100) or m (0.1, 0.4, 1.0)
                     return val * 0.01 if val > 5.0 else val
 
                 soil_dim = next(
-                    (dm for dm in getattr(da, "dims", ()) if "depthbelowland" in str(dm).lower()),
+                    (dm for dm in getattr(da, "dims", ()) if ("depthbelowland" in str(dm).lower() or "soillayer" in str(dm).lower())),
                     None,
                 )
+                regrid_fn = _regrid_land_masked_2d if is_soil_layer_idx else _regrid_2d
                 if soil_dim is not None and da.sizes.get(soil_dim, 0) > 1:
                     d_coords = np.asarray(da.coords[soil_dim].values, dtype=np.float64)
                     for idx_d in range(int(da.sizes[soil_dim])):
                         sub_da = da.isel({soil_dim: idx_d})
-                        arr_d = _regrid_2d(sub_da)
+                        arr_d = regrid_fn(sub_da)
                         if arr_d is not None:
                             if float(np.nanmedian(arr_d)) < 150.0:
                                 arr_d = arr_d + 273.15
@@ -1632,7 +1993,7 @@ def regrid_surface_grib_to_echo(
                             d_m = _norm_soil_depth_m(float(d_coords[idx_d])) if idx_d < len(d_coords) else float(idx_d) * 0.3
                             t_soil_layers.append((d_m, t_d))
                 else:
-                    arr = _regrid_2d(da)
+                    arr = regrid_fn(da)
                     if arr is not None:
                         if float(np.nanmedian(arr)) < 150.0:
                             arr = arr + 273.15
@@ -1645,11 +2006,37 @@ def regrid_surface_grib_to_echo(
                 arr = _regrid_2d(da)
                 if arr is not None:
                     q_soil_ice_arr = np.clip(arr / 100.0 if float(np.nanmax(arr)) > 1.5 else arr, 0.0, 0.60).astype(np.float32)
-            elif sname in ("swvl1", "soilw", "vsw", "sm") or ("depthbelowland" in lvl_type and ("soil" in vn or "water" in gname or "moist" in gname)):
-                arr = _regrid_2d(da)
-                if arr is not None:
-                    q0 = np.clip(arr / 100.0 if float(np.nanmax(arr)) > 1.5 else arr, 0.02, 0.60).astype(np.float32)
-                    out["q_soil"] = np.broadcast_to(q0[None, :, :], (4, ny, nx)).copy()
+            elif sname in ("swvl1", "soilw", "vsw", "sm") or (("depthbelowland" in lvl_type or "soillayer" in lvl_type) and ("soil" in vn or "water" in gname or "moist" in gname)):
+                # ECMWF HTESSEL vsw spans 4 soil layers (0-7, 7-28, 28-100, 100-289 cm) and includes both
+                # liquid and frozen soil water with organic/peat porosity up to 0.766 m^3/m^3. Keep vsw in
+                # ECHO's physical USDA range [0.02, 0.48] without GDPS ISBA rescaling (pending LSM audit).
+                ecmwf_soil = (sname == "vsw") or ("soillayer" in lvl_type)
+                q_hi = 0.48 if ecmwf_soil else 0.60
+                if ecmwf_soil:
+                    is_ecmwf_vsw = True
+                soil_dim = next(
+                    (dm for dm in getattr(da, "dims", ()) if ("depthbelowland" in str(dm).lower() or "soillayer" in str(dm).lower())),
+                    None,
+                )
+                regrid_fn = _regrid_land_masked_2d if ecmwf_soil else _regrid_2d
+                if soil_dim is not None and da.sizes.get(soil_dim, 0) > 1:
+                    d_coords = np.asarray(da.coords[soil_dim].values, dtype=np.float64)
+                    for idx_d in range(int(da.sizes[soil_dim])):
+                        sub_da = da.isel({soil_dim: idx_d})
+                        arr_d = regrid_fn(sub_da)
+                        if arr_d is not None:
+                            q_d = np.clip(arr_d / 100.0 if float(np.nanmax(arr_d)) > 1.5 else arr_d, 0.02, q_hi).astype(np.float32)
+                            d_key = float(d_coords[idx_d]) if idx_d < len(d_coords) else float(idx_d + 1)
+                            q_soil_layers.append((d_key, q_d))
+                else:
+                    arr = regrid_fn(da)
+                    if arr is not None:
+                        q0 = np.clip(arr / 100.0 if float(np.nanmax(arr)) > 1.5 else arr, 0.02, q_hi).astype(np.float32)
+                        raw_d = lvl_val if lvl_val >= 0.0 else float(da.attrs.get("GRIB_level", 0.0))
+                        if ecmwf_soil:
+                            q_soil_layers.append((raw_d, q0))
+                        else:
+                            out["q_soil"] = np.broadcast_to(q0[None, :, :], (4, ny, nx)).copy()
             elif sname in ("2t", "t2m") or (sname == "t" and lvl_type == "heightaboveground" and abs(lvl_val - 2.0) < 0.5):
                 arr = _regrid_2d(da)
                 if arr is not None:
@@ -1679,9 +2066,19 @@ def regrid_surface_grib_to_echo(
             elif (sname in ("orog", "gh", "hgt", "z") or "geopotential" in gname or "orography" in gname) and lvl_type == "surface":
                 arr = _regrid_2d(da)
                 if arr is not None:
-                    if "s**-2" in units or "s-2" in units or float(np.nanmax(arr)) > 9500.0:
+                    u_norm = units.replace(" ", "")
+                    if "s**-2" in u_norm or "s-2" in u_norm or "/s2" in u_norm or "/s^2" in u_norm or float(np.nanmax(arr)) > 9500.0:
                         arr = arr / 9.80665
                     out["h_topo"] = np.where(water, 0.0, np.clip(arr, 0.0, 6500.0)).astype(np.float32)
+
+    # Derive physical snow depth [m] = SWE [kg/m^2] / snow_density [kg/m^3] when driver supplies rsn + SWE (ECMWF IFS)
+    if "snow_swe" in out and "snow_depth" not in out and raw_rsn_arr is not None:
+        snod_from_rsn = np.where(
+            water | (out["snow_swe"] <= np.float32(0.0)),
+            np.float32(0.0),
+            np.clip(out["snow_swe"] / np.clip(raw_rsn_arr, 50.0, 600.0), 0.0, 10.0),
+        ).astype(np.float32)
+        out["snow_depth"] = snod_from_rsn
 
     # Assemble 4-layer ECHO t_soil from collected shallow + deep soil temperature layers (#338)
     if t_soil_layers:
@@ -1706,7 +2103,7 @@ def regrid_surface_grib_to_echo(
             t_4[3] = t_dp
             out["t_soil"] = t_4
         elif len(uniq_ts) >= 4:
-            # Full 4-layer driver (e.g. GFS 0-0.1, 0.1-0.4, 0.4-1.0, 1.0-2.0 m): direct 1-to-1 map
+            # Full 4-layer driver (e.g. GFS 0-0.1, 0.1-0.4, 0.4-1.0, 1.0-2.0 m or ECMWF HTESSEL 1..4): direct 1-to-1 map
             t_4 = np.empty((4, ny, nx), dtype=np.float32)
             for s_idx in range(4):
                 t_4[s_idx] = uniq_ts[s_idx][1]
@@ -1720,11 +2117,41 @@ def regrid_surface_grib_to_echo(
             t_4[3] = uniq_ts[2][1]
             out["t_soil"] = t_4
 
+    # Assemble 4-layer ECHO q_soil when multi-layer soil moisture (e.g. ECMWF HTESSEL vsw 1..4) is present
+    if q_soil_layers:
+        q_soil_layers.sort(key=lambda item: item[0])
+        uniq_qs: list[tuple[float, np.ndarray]] = []
+        for dm, q_arr in q_soil_layers:
+            if not uniq_qs or abs(dm - uniq_qs[-1][0]) >= 0.02:
+                uniq_qs.append((dm, q_arr))
+        if len(uniq_qs) == 1:
+            out["q_soil"] = np.broadcast_to(uniq_qs[0][1][None, :, :], (4, ny, nx)).copy()
+        elif len(uniq_qs) == 2:
+            q_sh, q_dp = uniq_qs[0][1], uniq_qs[1][1]
+            q_4 = np.empty((4, ny, nx), dtype=np.float32)
+            q_4[0] = q_sh
+            q_4[1] = (np.float32(0.35) * q_sh + np.float32(0.65) * q_dp).astype(np.float32)
+            q_4[2] = (np.float32(0.10) * q_sh + np.float32(0.90) * q_dp).astype(np.float32)
+            q_4[3] = q_dp
+            out["q_soil"] = q_4
+        elif len(uniq_qs) >= 4:
+            q_4 = np.empty((4, ny, nx), dtype=np.float32)
+            for s_idx in range(4):
+                q_4[s_idx] = uniq_qs[s_idx][1]
+            out["q_soil"] = q_4
+        else:
+            q_4 = np.empty((4, ny, nx), dtype=np.float32)
+            q_4[0] = uniq_qs[0][1]
+            q_4[1] = uniq_qs[1][1]
+            q_4[2] = (np.float32(0.45) * uniq_qs[1][1] + np.float32(0.55) * uniq_qs[2][1]).astype(np.float32)
+            q_4[3] = uniq_qs[2][1]
+            out["q_soil"] = q_4
+
     # Combine liquid + frozen soil water if ISOIL was present, then guard against GDPS liquid-only frozen soil collapse
     if "q_soil" in out:
         if q_soil_ice_arr is not None:
             out["q_soil"] = np.clip(out["q_soil"] + q_soil_ice_arr[None, :, :], 0.02, 0.60).astype(np.float32)
-        if apply_cold_soil_floor:
+        if apply_cold_soil_floor and not is_ecmwf_vsw:
             out["q_soil"] = condition_cold_soil_moisture(
                 out["q_soil"],
                 out.get("land_mask", dst_land_mask),
@@ -1751,12 +2178,6 @@ def regrid_surface_grib_to_echo(
     # P8-PREP1: 10m Earth-relative winds — prefer Cartesian 10u/10v (rotated to Earth-relative if
     # uvRelativeToGrid==1), or convert native (ws, wd) to Cartesian (u, v) BEFORE regridding so
     # scalar interpolation never averages WDIR across the 360/0 North seam!
-    class _ArrProxy:
-        def __init__(self, a, ref_da):
-            self.values = a
-            self._ref = ref_da
-        def __getitem__(self, k):
-            return self._ref[k]
 
     if raw_u10_da is not None and raw_v10_da is not None:
         u_vals = np.asarray(raw_u10_da.values, dtype=np.float64)
@@ -1793,8 +2214,22 @@ def regrid_surface_grib_to_echo(
                 out["v10m"] = v_rg.astype(np.float32)
 
     # Coastline-preserving water-only interpolation for SST & sea/lake ice cover.
-    # For drivers without a separate WTMP field (e.g. GFS 0.25-deg), derive ocean/lake SST cleanly
-    # from native TMP:surface masked strictly to water pixels (LAND < 0.5) so land never contaminates coastlines.
+    # For drivers without a separate WTMP field (e.g. GFS 0.25-deg, ECMWF IFS), derive ocean/lake SST
+    # cleanly from native TMP/SKT:surface masked strictly to water pixels (LAND < 0.5) so land never
+    # contaminates coastlines. When sea-ice concentration (ci/icec) is absent but sea-ice thickness
+    # (sithick, e.g. ECMWF IFS 0p25) is present, derive ice fraction via linear ramp over 0..0.15 m.
+    if raw_ice_da is None and raw_sithick_da is not None:
+        sith_vals = np.asarray(raw_sithick_da.values, dtype=np.float64)
+        while sith_vals.ndim > 2:
+            sith_vals = sith_vals[0]
+        if sith_vals.ndim == 2:
+            ice_from_thick = np.where(
+                np.isfinite(sith_vals) & (sith_vals > 0.0),
+                np.clip(sith_vals / 0.15, 0.0, 1.0),
+                0.0,
+            )
+            raw_ice_da = _ArrProxy(ice_from_thick, raw_sithick_da)
+
     use_tskin_as_sst = (raw_sst_da is None and raw_tskin_da is not None and raw_land_da is not None)
     if raw_sst_da is not None or use_tskin_as_sst or raw_ice_da is not None:
         sst_src_da = raw_sst_da if raw_sst_da is not None else (raw_tskin_da if use_tskin_as_sst else None)

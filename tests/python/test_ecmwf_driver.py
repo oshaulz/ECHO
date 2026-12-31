@@ -1,0 +1,571 @@
+"""Offline unit tests for ECMWF IFS 0.25-deg Open Data driver support."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import urllib.error
+import numpy as np
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "prep"))
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import colab_v53_prep_boost as cpb
+import echo_prep as ep
+import fetch_drivers as fd
+from grid import build_sleve_z_s
+
+
+class _FakeDataArray:
+    """Minimal xarray.DataArray stand-in supporting 2D and 3D soilLayer/isobaric indexing."""
+
+    def __init__(
+        self,
+        values: np.ndarray,
+        coords: dict[str, "_FakeDataArray"] | None = None,
+        attrs: dict | None = None,
+        dims: tuple[str, ...] = (),
+    ):
+        self.values = np.asarray(values)
+        self.coords = coords or {}
+        self.attrs = attrs or {}
+        self.dims = dims
+        self.sizes = {d: self.values.shape[i] for i, d in enumerate(dims)}
+
+    def __getitem__(self, key: str) -> "_FakeDataArray":
+        return self.coords[key]
+
+    def isel(self, indexers: dict[str, int]) -> "_FakeDataArray":
+        sl: list = [slice(None)] * self.values.ndim
+        new_dims: list[str] = []
+        new_coords = dict(self.coords)
+        for i, d in enumerate(self.dims):
+            if d in indexers:
+                sl[i] = indexers[d]
+                if d in new_coords:
+                    new_coords[d] = _FakeDataArray(np.asarray(new_coords[d].values[indexers[d]]))
+            else:
+                new_dims.append(d)
+        return _FakeDataArray(
+            self.values[tuple(sl)],
+            coords=new_coords,
+            attrs=dict(self.attrs),
+            dims=tuple(new_dims),
+        )
+
+
+class _FakeDataset:
+    def __init__(self, data_vars: dict[str, _FakeDataArray], coords: dict[str, _FakeDataArray]):
+        self.data_vars = data_vars
+        self.coords = coords
+
+    def __contains__(self, key: str) -> bool:
+        return key in self.data_vars or key in self.coords
+
+    def __getitem__(self, key: str) -> _FakeDataArray:
+        if key in self.data_vars:
+            return self.data_vars[key]
+        return self.coords[key]
+
+    def close(self) -> None:
+        pass
+
+
+def _make_sample_ecmwf_index_lines(stream: str = "oper") -> str:
+    entries = []
+    off = 0
+    # 14 pressure levels for t, u, v, gh, q (plus r and z as fallbacks on select levels)
+    for lvl in fd.ECMWF_PRESSURE_LEVELS_HPA:
+        for param in ("t", "u", "v", "gh", "q", "w"):
+            length = 200
+            entries.append({
+                "domain": "g", "date": "20261228", "time": "0000", "stream": stream,
+                "type": "fc", "levtype": "pl", "levelist": str(lvl), "step": "0",
+                "param": param, "_offset": off, "_length": length,
+            })
+            off += length
+    # Surface fields (including asn which must be excluded by fetch_ecmwf_surface_grib)
+    for param in ("2t", "2d", "10u", "10v", "msl", "sp", "skt", "z", "lsm", "sd", "rsn", "sithick", "asn", "tp"):
+        length = 150
+        entries.append({
+            "domain": "g", "date": "20261228", "time": "0000", "stream": stream,
+            "type": "fc", "levtype": "sfc", "step": "0",
+            "param": param, "_offset": off, "_length": length,
+        })
+        off += length
+    # 4-layer soil temperature and volumetric soil water
+    for lvl in ("1", "2", "3", "4"):
+        for param in ("sot", "vsw"):
+            length = 120
+            entries.append({
+                "domain": "g", "date": "20261228", "time": "0000", "stream": stream,
+                "type": "fc", "levtype": "sol", "levelist": lvl, "step": "0",
+                "param": param, "_offset": off, "_length": length,
+            })
+            off += length
+    return "\n".join(json.dumps(e) for e in entries) + "\n"
+
+
+def test_ecmwf_stream_and_url_builders():
+    dt00 = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+    dt06 = datetime(2026, 12, 28, 6, 0, tzinfo=timezone.utc)
+    dt12 = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
+    dt18 = datetime(2026, 12, 28, 18, 0, tzinfo=timezone.utc)
+
+    assert fd.ecmwf_stream_for_cycle(dt00) == "oper"
+    assert fd.ecmwf_stream_for_cycle(dt12) == "oper"
+    assert fd.ecmwf_stream_for_cycle(dt06) == "scda"
+    assert fd.ecmwf_stream_for_cycle(dt18) == "scda"
+
+    assert fd.build_ecmwf_grib_url(dt00, 3) == (
+        "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/"
+        "20261228/00z/ifs/0p25/oper/20261228000000-3h-oper-fc.grib2"
+    )
+    assert fd.build_ecmwf_grib_url(dt00, 3, base_url=fd.ECMWF_CDN_BASE, ext="index") == (
+        "https://data.ecmwf.int/forecasts/"
+        "20261228/00z/ifs/0p25/oper/20261228000000-3h-oper-fc.index"
+    )
+    assert fd.build_ecmwf_grib_url(dt06, 12) == (
+        "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/"
+        "20261228/06z/ifs/0p25/scda/20261228060000-12h-scda-fc.grib2"
+    )
+
+    # Candidate ordering: 00Z tries S3 then CDN for oper; 06Z tries scda (S3, CDN) then oper (S3, CDN)
+    cands_00 = fd._ecmwf_candidate_grib_urls(dt00, 6)
+    assert [st for st, _ in cands_00] == ["oper", "oper"]
+    assert "amazonaws.com" in cands_00[0][1] and "data.ecmwf.int" in cands_00[1][1]
+
+    cands_06 = fd._ecmwf_candidate_grib_urls(dt06, 6)
+    assert [st for st, _ in cands_06] == ["scda", "scda", "oper", "oper"]
+    assert "amazonaws.com" in cands_06[0][1] and "data.ecmwf.int" in cands_06[1][1]
+    assert "amazonaws.com" in cands_06[2][1] and "data.ecmwf.int" in cands_06[3][1]
+
+
+def test_parse_ecmwf_index_and_coalesce():
+    txt = "\n".join([
+        "",
+        "not valid json",
+        json.dumps({"param": "t", "levtype": "pl", "levelist": "500", "_offset": 500, "_length": 100}),
+        json.dumps({"param": "bad", "_offset": 100, "_length": 0}),
+        json.dumps({"param": "z", "levtype": "sfc", "_offset": 0, "_length": 250}),
+        json.dumps({"param": "sp", "levtype": "sfc", "_offset": 250, "_length": 250}),
+    ])
+    recs = fd._parse_ecmwf_index(txt)
+    assert len(recs) == 3
+    assert [(r["param"], r["offset"], r["end"]) for r in recs] == [
+        ("z", 0, 249),
+        ("sp", 250, 499),
+        ("t", 500, 599),
+    ]
+    # All three are strictly contiguous -> coalesce into a single HTTP Range span
+    assert fd._coalesce_contiguous_ranges(recs) == [(0, 599)]
+    # Dropping the middle message splits into two disjoint ranges
+    assert fd._coalesce_contiguous_ranges([recs[0], recs[2]]) == [(0, 249), (500, 599)]
+
+
+def test_ecmwf_503_retry_and_cdn_failover(monkeypatch, tmp_path):
+    idx_txt = _make_sample_ecmwf_index_lines("oper")
+    recs = fd._parse_ecmwf_index(idx_txt)
+    total_size = max(r["end"] for r in recs) + 1
+    fake_grib_blob = bytes((i % 251) for i in range(total_size))
+
+    calls: list[tuple[str, tuple[int, int | None] | None]] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(fd.time, "sleep", lambda dt: sleeps.append(dt))
+
+    # Scenario A: S3 returns 503 SlowDown twice then succeeds on 3rd attempt (urllib path)
+    monkeypatch.setattr(fd, "requests", None)
+    s3_attempts = {"idx": 0}
+
+    class _FakeResp:
+        def __init__(self, status: int, data: bytes):
+            self.status = status
+            self._data = data
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _urlopen_retry(req, timeout=60, context=None):
+        url = req.full_url
+        rng_hdr = req.headers.get("Range")
+        calls.append((url, rng_hdr))
+        if url.endswith(".index"):
+            s3_attempts["idx"] += 1
+            if s3_attempts["idx"] <= 2:
+                raise urllib.error.HTTPError(url, 503, "SlowDown", {}, None)
+            return _FakeResp(200, idx_txt.encode("utf-8"))
+        b0, b1 = map(int, rng_hdr.split("=")[1].split("-"))
+        return _FakeResp(206, fake_grib_blob[b0 : b1 + 1])
+
+    monkeypatch.setattr(fd.urllib.request, "urlopen", _urlopen_retry)
+    dt00 = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+    p3d = fd.fetch_ecmwf_multilevel_grib(dt00, 0, tmp_path, retries=4, backoff_base=0.5)
+    assert p3d.exists()
+    assert s3_attempts["idx"] == 3
+    # Exponential backoff: 0.5s then 1.0s
+    assert sleeps == [0.5, 1.0]
+    # 14 levels * 5 vars (t, u, v, gh, q) * 200 bytes = 14,000 bytes (w excluded!)
+    assert p3d.stat().st_size == 14 * 5 * 200
+
+    # Scenario B: S3 persistently 503 -> automatic failover to data.ecmwf.int for surface+soil!
+    sleeps.clear()
+    cdn_hits: list[str] = []
+
+    def _urlopen_failover(req, timeout=60, context=None):
+        url = req.full_url
+        if "amazonaws.com" in url:
+            raise urllib.error.HTTPError(url, 503, "SlowDown", {}, None)
+        cdn_hits.append(url)
+        if url.endswith(".index"):
+            return _FakeResp(200, idx_txt.encode("utf-8"))
+        rng_hdr = req.headers.get("Range")
+        b0, b1 = map(int, rng_hdr.split("=")[1].split("-"))
+        return _FakeResp(206, fake_grib_blob[b0 : b1 + 1])
+
+    monkeypatch.setattr(fd.urllib.request, "urlopen", _urlopen_failover)
+    psfc = fd.fetch_ecmwf_surface_grib(dt00, 0, tmp_path, retries=3, backoff_base=0.25)
+    assert psfc is not None and psfc.exists()
+    assert any("data.ecmwf.int" in u for u in cdn_hits)
+    # S3 retried twice (0.25s, 0.5s) before failing over cleanly to CDN
+    assert sleeps == [0.25, 0.5]
+    # 12 sfc vars (asn & tp excluded!) * 150 B + 8 sol vars (4 sot + 4 vsw) * 120 B = 2760 B
+    assert psfc.stat().st_size == 12 * 150 + 8 * 120
+
+    # Scenario C: 06Z scda returns 404 (no sleep!) and falls back immediately to 06Z oper
+    sleeps.clear()
+    seen_06: list[str] = []
+    idx_06_oper = _make_sample_ecmwf_index_lines("oper")
+
+    def _urlopen_06_fallback(req, timeout=60, context=None):
+        url = req.full_url
+        seen_06.append(url)
+        if "/scda/" in url:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        if url.endswith(".index"):
+            return _FakeResp(200, idx_06_oper.encode("utf-8"))
+        rng_hdr = req.headers.get("Range")
+        b0, b1 = map(int, rng_hdr.split("=")[1].split("-"))
+        return _FakeResp(206, fake_grib_blob[b0 : b1 + 1])
+
+    monkeypatch.setattr(fd.urllib.request, "urlopen", _urlopen_06_fallback)
+    dt06 = datetime(2026, 12, 28, 6, 0, tzinfo=timezone.utc)
+    p06 = fd.fetch_ecmwf_multilevel_grib(dt06, 3, tmp_path, retries=3, backoff_base=1.0)
+    assert p06.exists()
+    assert sleeps == [], "HTTP 404 must fail over immediately without sleeping"
+    assert any("/scda/" in u for u in seen_06)
+    assert any("/oper/" in u and "amazonaws.com" in u for u in seen_06)
+
+
+def test_ecmwf_multilevel_r_and_z_fallbacks(monkeypatch, tmp_path):
+    """When gh or q is absent on a pressure level, fall back to z and r on that level."""
+    recs_json = []
+    off = 0
+    for lvl in fd.ECMWF_PRESSURE_LEVELS_HPA[:6]:
+        # Omit gh on 500 hPa (supply z); omit q on 850 hPa (supply r)
+        params = ["t", "u", "v"]
+        params.append("z" if lvl == 500 else "gh")
+        params.append("r" if lvl == 850 else "q")
+        for p in params:
+            recs_json.append(json.dumps({
+                "levtype": "pl", "levelist": str(lvl), "param": p, "_offset": off, "_length": 100,
+            }))
+            off += 100
+    idx_bytes = ("\n".join(recs_json) + "\n").encode("utf-8")
+    grib_blob = b"X" * off
+
+    def _fake_fetch(url, byte_range=None, **kw):
+        if url.endswith(".index"):
+            return idx_bytes
+        b0, b1 = byte_range
+        return grib_blob[b0 : b1 + 1]
+
+    monkeypatch.setattr(fd, "_http_fetch_bytes", _fake_fetch)
+    dt = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+    out = fd.fetch_ecmwf_multilevel_grib(dt, 6, tmp_path)
+    assert out.exists() and out.stat().st_size == 6 * 5 * 100
+
+
+def test_ecmwf_surface_decoding_units_soil_snow_orog_seaice(monkeypatch, tmp_path):
+    """Verify ECMWF sfc + 4-layer sol decoding: OROG z/g, sd*1000+rsn, 4-layer sot/vsw [0.02,0.48], asn ignored, sithick."""
+    # Source ECMWF-like grid: N->S lat [60..20], lon [-130..-70]
+    src_lat = np.linspace(60.0, 20.0, 41)
+    src_lon = np.linspace(-130.0, -70.0, 61)
+    lat2, lon2 = np.meshgrid(src_lat, src_lon, indexing="ij")
+
+    # West half (lon < -105) is ocean (lsm=0), East half (lon >= -105) is land (lsm=1)
+    lsm = np.where(lon2 >= -105.0, 1.0, 0.0)
+    # Surface geopotential z [m^2/s^2] -> OROG = z / 9.80665 = 1500 m on land
+    z_sfc = np.where(lsm >= 0.5, 1500.0 * 9.80665, 0.0)
+    # Snow water equivalent sd [m of water equivalent]: 0.08 m -> 80 kg/m^2 on northern land (lat > 42)
+    sd_mwe = np.where((lsm >= 0.5) & (lat2 > 42.0), 0.08, 0.0)
+    # Snow density rsn [kg/m^3]: 250 kg/m^3 -> snow_depth = 80 / 250 = 0.32 m
+    rsn = np.full_like(lat2, 250.0)
+    # Snow albedo asn (0.85) — must NOT overwrite albedo_land!
+    asn = np.full_like(lat2, 0.85)
+    # Skin temp: 279 K open ocean, 260 K Arctic sea-ice (lat > 52 ocean), 268 K land
+    skt = np.where(lsm >= 0.5, 268.0, np.where(lat2 > 52.0, 260.0, 279.0))
+    # Sea ice thickness sithick [m]: 0.6 m on lat > 52 ocean, 0 on open ocean, NaN on land
+    sithick = np.where(lsm >= 0.5, np.nan, np.where(lat2 > 52.0, 0.6, 0.0))
+
+    # 4-layer soil temp (sot) & volumetric soil water (vsw) on soilLayer=[1,2,3,4]
+    # Deliberately set ocean vsw=0.0 and ocean sot=295 K, plus high organic peat vsw=0.766 on a strip
+    # to verify coastal masking & [0.02, 0.48] clipping!
+    soil_lvls = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+    sot = np.empty((4, src_lat.size, src_lon.size), dtype=np.float64)
+    vsw = np.empty((4, src_lat.size, src_lon.size), dtype=np.float64)
+    sot_land_vals = [269.0, 272.0, 276.0, 281.0]
+    vsw_land_vals = [0.24, 0.29, 0.33, 0.38]
+    for k in range(4):
+        sot[k] = np.where(lsm >= 0.5, sot_land_vals[k], 295.0)
+        vsw_k = np.where(lsm >= 0.5, vsw_land_vals[k], 0.0)
+        # Organic peat patch with HTESSEL porosity 0.766 -> must clip cleanly to 0.48
+        vsw_k = np.where((lsm >= 0.5) & (lon2 > -85.0), 0.766, vsw_k)
+        # Arid dry patch 0.005 -> must clip cleanly to 0.02
+        vsw_k = np.where((lsm >= 0.5) & (lat2 < 30.0) & (lon2 <= -85.0), 0.005, vsw_k)
+        vsw[k] = vsw_k
+
+    t2m = np.full_like(lat2, 271.0)
+    d2m = np.full_like(lat2, 267.0)
+    u10 = np.full_like(lat2, 6.5)
+    v10 = np.full_like(lat2, -3.2)
+
+    c_2d = {"latitude": _FakeDataArray(src_lat), "longitude": _FakeDataArray(src_lon)}
+    c_sol = {**c_2d, "soilLayer": _FakeDataArray(soil_lvls)}
+
+    ds_sfc = _FakeDataset(
+        {
+            "lsm": _FakeDataArray(lsm, c_2d, {"GRIB_shortName": "lsm", "GRIB_name": "Land-sea mask", "GRIB_typeOfLevel": "surface", "units": "(0 - 1)"}, ("latitude", "longitude")),
+            "z": _FakeDataArray(z_sfc, c_2d, {"GRIB_shortName": "z", "GRIB_name": "Geopotential", "GRIB_typeOfLevel": "surface", "units": "m**2 s**-2"}, ("latitude", "longitude")),
+            "sd": _FakeDataArray(sd_mwe, c_2d, {"GRIB_shortName": "sd", "GRIB_name": "Snow depth", "GRIB_typeOfLevel": "surface", "units": "m of water equivalent"}, ("latitude", "longitude")),
+            "rsn": _FakeDataArray(rsn, c_2d, {"GRIB_shortName": "rsn", "GRIB_name": "Snow density", "GRIB_typeOfLevel": "surface", "units": "kg m**-3"}, ("latitude", "longitude")),
+            "asn": _FakeDataArray(asn, c_2d, {"GRIB_shortName": "asn", "GRIB_name": "Snow albedo", "GRIB_typeOfLevel": "surface", "units": "(0 - 1)"}, ("latitude", "longitude")),
+            "skt": _FakeDataArray(skt, c_2d, {"GRIB_shortName": "skt", "GRIB_name": "Skin temperature", "GRIB_typeOfLevel": "surface", "units": "K"}, ("latitude", "longitude")),
+            "sithick": _FakeDataArray(sithick, c_2d, {"GRIB_shortName": "sithick", "GRIB_name": "Sea ice thickness", "GRIB_typeOfLevel": "surface", "units": "m"}, ("latitude", "longitude")),
+        },
+        c_2d,
+    )
+    ds_sol = _FakeDataset(
+        {
+            "sot": _FakeDataArray(sot, c_sol, {"GRIB_shortName": "sot", "GRIB_name": "Soil temperature", "GRIB_typeOfLevel": "soilLayer", "units": "K"}, ("soilLayer", "latitude", "longitude")),
+            "vsw": _FakeDataArray(vsw, c_sol, {"GRIB_shortName": "vsw", "GRIB_name": "Volumetric soil moisture", "GRIB_typeOfLevel": "soilLayer", "units": "m**3 m**-3"}, ("soilLayer", "latitude", "longitude")),
+        },
+        c_sol,
+    )
+    ds_2m = _FakeDataset(
+        {
+            "t2m": _FakeDataArray(t2m, c_2d, {"GRIB_shortName": "2t", "GRIB_name": "2 metre temperature", "GRIB_typeOfLevel": "heightAboveGround", "units": "K"}, ("latitude", "longitude")),
+            "d2m": _FakeDataArray(d2m, c_2d, {"GRIB_shortName": "2d", "GRIB_name": "2 metre dewpoint temperature", "GRIB_typeOfLevel": "heightAboveGround", "units": "K"}, ("latitude", "longitude")),
+            "u10": _FakeDataArray(u10, c_2d, {"GRIB_shortName": "10u", "GRIB_name": "10 metre U wind component", "GRIB_typeOfLevel": "heightAboveGround", "units": "m s**-1", "GRIB_uvRelativeToGrid": 0}, ("latitude", "longitude")),
+            "v10": _FakeDataArray(v10, c_2d, {"GRIB_shortName": "10v", "GRIB_name": "10 metre V wind component", "GRIB_typeOfLevel": "heightAboveGround", "units": "m s**-1", "GRIB_uvRelativeToGrid": 0}, ("latitude", "longitude")),
+        },
+        c_2d,
+    )
+
+    monkeypatch.setitem(sys.modules, "cfgrib", SimpleNamespace(open_datasets=lambda *a, **kw: [ds_sfc, ds_sol, ds_2m]))
+    monkeypatch.setattr(fd, "xr", SimpleNamespace())
+    # Pure-NumPy k-NN inside coastline_preserving_lake_interp works when cKDTree is None;
+    # regrid_surface_grib_to_echo checks `if xr is None or cKDTree is None`, so test with a lightweight sentinel
+    # only if scipy is unavailable.
+    if fd.cKDTree is None:
+        # Provide minimal KDTree backed by exact NumPy Euclidean distance for offline test environments without scipy
+        class _MiniKDTree:
+            def __init__(self, pts):
+                self._pts = np.asarray(pts, dtype=np.float64)
+
+            def query(self, q, k=1, **kw):
+                q_arr = np.asarray(q, dtype=np.float64)
+                d2 = np.sum((q_arr[:, None, :] - self._pts[None, :, :]) ** 2, axis=-1)
+                if k == 1:
+                    idx = np.argmin(d2, axis=-1)
+                    return np.sqrt(d2[np.arange(len(q_arr)), idx]), idx
+                idx = np.argsort(d2, axis=-1)[:, :k]
+                d = np.sqrt(d2[np.arange(len(q_arr))[:, None], idx])
+                return d, idx
+
+        monkeypatch.setattr(fd, "cKDTree", _MiniKDTree)
+
+    dst_lat_1d = np.linspace(26.0, 56.0, 16)
+    dst_lon_1d = np.linspace(-120.0, -76.0, 20)
+    dst_lat, dst_lon = np.meshgrid(dst_lat_1d, dst_lon_1d, indexing="ij")
+    dst_lm = np.where(dst_lon >= -105.0, 1.0, 0.0).astype(np.float32)
+
+    dummy_grib = tmp_path / "ecmwf_sfc.grib2"
+    dummy_grib.write_bytes(b"GRIB")
+    out = fd.regrid_surface_grib_to_echo(
+        dummy_grib, dst_lat, dst_lon, dst_lm, preserve_land_mask=True, apply_cold_soil_floor=True
+    )
+
+    # 1) asn snow albedo must NOT overwrite albedo_land
+    assert "albedo_land" not in out
+
+    # 2) OROG: z / 9.80665 == 1500 m on interior land, 0 on water
+    interior_land = dst_lon >= -103.0
+    water = dst_lm < 0.5
+    assert np.allclose(out["h_topo"][interior_land], 1500.0, atol=1.0)
+    assert np.all(out["h_topo"][water] == 0.0)
+
+    # 3) SWE = sd * 1000 == 80 kg/m^2, snow_depth = SWE / rsn == 0.32 m on snowy land, 0 on water
+    snow_land = (dst_lon >= -103.0) & (dst_lat >= 44.0)
+    assert np.allclose(out["snow_swe"][snow_land], 80.0, atol=1.0)
+    assert np.allclose(out["snow_depth"][snow_land], 0.32, atol=0.01)
+    assert np.all(out["snow_swe"][water] == 0.0)
+    assert np.all(out["snow_depth"][water] == 0.0)
+
+    # 4) 4-layer soil temperature (sot): exact 4 distinct layers, zero ocean 295 K bleed onto coastal land!
+    assert out["t_soil"].shape == (4, 16, 20)
+    for k, expected_t in enumerate(sot_land_vals):
+        assert np.allclose(out["t_soil"][k][dst_lm >= 0.5], expected_t, atol=0.1), f"layer {k}"
+
+    # 5) 4-layer volumetric soil water (vsw): clipped cleanly to [0.02, 0.48], zero ocean 0.0 bleed,
+    #    zero GDPS ISBA rescaling, and zero cold-soil floor mutation on arid dry patch!
+    assert out["q_soil"].shape == (4, 16, 20)
+    assert float(out["q_soil"].min()) >= 0.02 - 1e-6
+    assert float(out["q_soil"].max()) <= 0.48 + 1e-6
+    mid_land = (dst_lon >= -103.0) & (dst_lon <= -87.0) & (dst_lat >= 32.0)
+    for k, expected_q in enumerate(vsw_land_vals):
+        assert np.allclose(out["q_soil"][k][mid_land], expected_q, atol=1e-4), f"q_soil layer {k}"
+    peat_land = dst_lon >= -83.0
+    assert np.allclose(out["q_soil"][:, peat_land], 0.48, atol=1e-5)
+    arid_land = (dst_lon >= -103.0) & (dst_lon <= -87.0) & (dst_lat <= 28.0)
+    assert np.allclose(out["q_soil"][:, arid_land], 0.02, atol=1e-5)
+
+    # 6) Sea ice derived from sithick + pack-ice SST clamped to 271.35 K (open ocean stays 279 K)
+    ice_ocean = water & (dst_lat >= 54.0)
+    open_ocean = water & (dst_lat <= 48.0)
+    assert np.allclose(out["ice_frac"][ice_ocean], 1.0, atol=0.05)
+    assert np.allclose(out["ice_frac"][open_ocean], 0.0, atol=0.05)
+    assert np.allclose(out["sst"][ice_ocean], 271.35, atol=0.5)
+    assert np.allclose(out["sst"][open_ocean], 279.0, atol=0.5)
+
+    # 7) 2m T, 2m q derived from 2d, and 10m winds
+    assert np.allclose(out["t2m"], 271.0, atol=0.1)
+    assert float(out["q2m"].min()) > 0.001 and float(out["q2m"].max()) < 0.005
+    assert np.allclose(out["u10m"], 6.5, atol=0.1)
+    assert np.allclose(out["v10m"], -3.2, atol=0.1)
+
+
+@pytest.mark.parametrize("height_var", ["gh", "z"])
+def test_ecmwf_compact_lbc_0ulp_parity(monkeypatch, tmp_path, height_var):
+    """Verify exact 0-ULP parity between compact-direct and full->extract LBC on ECMWF 14-level grid."""
+    src_lat = np.linspace(90.0, -90.0, 91)  # ECMWF N->S
+    src_lon = np.linspace(-180.0, 178.0, 180)  # ECMWF -180..179.75
+    p_hpa = np.array(fd.ECMWF_PRESSURE_LEVELS_HPA, dtype=np.float64)
+    nlev = len(p_hpa)
+    lat2, lon2 = np.meshgrid(src_lat, src_lon, indexing="ij")
+    z_base = 44330.0 * (1.0 - (p_hpa / 1013.25) ** 0.190295)
+
+    gh = z_base[:, None, None] + 110.0 * np.cos(np.deg2rad(lat2))[None, :, :] * np.sin(np.deg2rad(lon2))[None, :, :]
+    t = (288.0 - 0.0062 * np.minimum(z_base, 11000.0))[:, None, None] - 0.30 * np.abs(lat2 - 15.0)[None, :, :]
+    u = 6.0 + 0.0014 * z_base[:, None, None] + 5.0 * np.sin(np.deg2rad(2.0 * lat2))[None, :, :]
+    v = -3.0 + 2.5 * np.cos(np.deg2rad(lon2))[None, :, :] * np.ones((nlev, 1, 1))
+    q = np.clip(
+        0.012 * np.exp(-z_base[:, None, None] / 2900.0) * (1.0 + 0.12 * np.cos(np.deg2rad(lat2))[None, :, :]),
+        1e-7, 0.025,
+    )
+
+    coords = {
+        "latitude": _FakeDataArray(src_lat),
+        "longitude": _FakeDataArray(src_lon),
+        "isobaricInhPa": _FakeDataArray(p_hpa),
+    }
+    data_vars = {
+        height_var: _FakeDataArray(gh * 9.80665 if height_var == "z" else gh),
+        "t": _FakeDataArray(t),
+        "u": _FakeDataArray(u, attrs={"GRIB_uvRelativeToGrid": 0}),
+        "v": _FakeDataArray(v, attrs={"GRIB_uvRelativeToGrid": 0}),
+        "q": _FakeDataArray(q),
+    }
+    fake_ds = _FakeDataset(data_vars, coords)
+    monkeypatch.setitem(sys.modules, "cfgrib", SimpleNamespace(open_datasets=lambda *a, **kw: [fake_ds]))
+    monkeypatch.setattr(fd, "xr", SimpleNamespace())
+    monkeypatch.setattr(fd, "cKDTree", object())
+    monkeypatch.setattr(fd, "RegularGridInterpolator", object())
+
+    ny, nx, nz = 48, 64, 24
+    dst_lat = np.linspace(28.0, 52.0, ny)[:, None] * np.ones((1, nx))
+    dst_lon = np.ones((ny, 1)) * np.linspace(-135.0, -100.0, nx)[None, :]
+    z_top = 32000.0
+    zeta_w = np.linspace(0.0, z_top, nz + 1)
+    zeta_s = 0.5 * (zeta_w[:-1] + zeta_w[1:])
+    h_topo = 2200.0 * np.exp(-((dst_lat - 40.0) ** 2 + (dst_lon + 112.0) ** 2) / 14.0)
+    z_s_3d = build_sleve_z_s(zeta_w, h_topo, z_top)
+
+    dummy_grib = tmp_path / f"ecmwf_3d_{height_var}.grib2"
+    dummy_grib.write_bytes(b"GRIB")
+
+    full_s0 = fd.regrid_grib_to_echo(
+        dummy_grib, dst_lat, dst_lon, zeta_s, h_topo=h_topo, z_s_3d=z_s_3d, z_top=z_top
+    )
+    ref_prof = full_s0["ref_prof"]
+    ref_compact = fd.extract_compact_lbc_slice(full_s0, n_rim=12, stride_syn=8)
+    fast_compact = fd.regrid_grib_to_compact_lbc(
+        dummy_grib, dst_lat, dst_lon, zeta_s,
+        h_topo=h_topo, z_s_3d=z_s_3d, z_top=z_top, ref_prof=ref_prof, n_rim=12, stride_syn=8,
+    )
+
+    assert set(fast_compact.keys()) == set(ref_compact.keys())
+    for k in ref_compact:
+        if isinstance(ref_compact[k], np.ndarray):
+            assert np.array_equal(fast_compact[k], ref_compact[k]), f"0-ULP mismatch on {k}"
+        else:
+            assert int(fast_compact[k]) == int(ref_compact[k])
+
+
+def test_echo_prep_ecmwf_cadence_offsets_brackets_and_colab_wiring():
+    # 1) compute_lbc_lead_hours: 3h up to 144h, 6h above 144h
+    assert ep.compute_lbc_lead_hours("ecmwf", 18, 3) == [0, 3, 6, 9, 12, 15, 18]
+    assert ep.compute_lbc_lead_hours("ecmwf", 20, 1) == [0, 3, 6, 9, 12, 15, 18, 21]
+    leads_162 = ep.compute_lbc_lead_hours("ecmwf", 162, 3)
+    assert leads_162[-4:] == [144, 150, 156, 162]
+    assert 147 not in leads_162
+
+    # 2) resolve_driver_cycle_offset: 00/06/12/18Z offset=0; 03/09/15/21Z offset=3; non-3h raises
+    for h in (0, 6, 12, 18):
+        dt = datetime(2026, 12, 28, h, 0, tzinfo=timezone.utc)
+        assert ep.resolve_driver_cycle_offset("ecmwf", dt) == (dt, 0)
+    dt09 = datetime(2026, 12, 28, 9, 0, tzinfo=timezone.utc)
+    assert ep.resolve_driver_cycle_offset("ecmwf", dt09) == (datetime(2026, 12, 28, 6, 0, tzinfo=timezone.utc), 3)
+    with pytest.raises(ValueError):
+        ep.resolve_driver_cycle_offset("ecmwf", datetime(2026, 12, 28, 7, 0, tzinfo=timezone.utc))
+
+    # 3) resolve_driver_subhourly_bracket
+    assert ep.resolve_driver_subhourly_bracket("ecmwf", datetime(2026, 12, 28, 6, 0, tzinfo=timezone.utc)) is None
+    assert ep.resolve_driver_subhourly_bracket("ecmwf", datetime(2026, 12, 28, 9, 0, tzinfo=timezone.utc)) is None
+    par, lo, hi, alpha = ep.resolve_driver_subhourly_bracket("ecmwf", datetime(2026, 12, 28, 1, 30, tzinfo=timezone.utc))
+    assert par == datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+    assert (lo, hi) == (0, 3) and abs(alpha - 0.5) < 1e-9
+    par2, lo2, hi2, alpha2 = ep.resolve_driver_subhourly_bracket("ecmwf", datetime(2026, 12, 28, 7, 0, tzinfo=timezone.utc))
+    assert par2 == datetime(2026, 12, 28, 6, 0, tzinfo=timezone.utc)
+    assert (lo2, hi2) == (0, 3) and abs(alpha2 - (1.0 / 3.0)) < 1e-9
+
+    # 4) latest_valid_cycle
+    now = datetime(2026, 12, 28, 14, 30, tzinfo=timezone.utc)
+    assert fd.latest_valid_cycle("ecmwf", now_utc=now, hours=48) == datetime(2026, 12, 28, 6, 0, tzinfo=timezone.utc)
+    assert fd.latest_valid_cycle("ecmwf", now_utc=now, hours=120) == datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+
+    # 5) colab_v53_prep_boost: ISBA rescaling disabled for ECMWF_IFS_0p25 & ecmwf->gfs fallback wired
+    src_cpb = (REPO_ROOT / "scripts" / "colab_v53_prep_boost.py").read_text(encoding="utf-8")
+    assert '"ECMWF"' in src_cpb
+    assert 'if driver in ("gdps", "ecmwf"):' in src_cpb
+    # Every ISBA exclusion tuple in colab_v53_prep_boost.py must exclude ECMWF
+    for line in src_cpb.splitlines():
+        if "is_isba_" in line and "not any(" in line:
+            assert '"ECMWF"' in line, f"Missing ECMWF exclusion on line: {line}"
+
+    # 6) scripts/echo_v544_colab.ipynb: DRIVER dropdown includes ecmwf, default remains gdps, zero H100
+    nb_raw = (REPO_ROOT / "scripts" / "echo_v544_colab.ipynb").read_text(encoding="utf-8")
+    nb = json.loads(nb_raw)
+    src_all = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
+    assert 'DRIVER = "gdps" #@param ["gdps", "gfs", "ecmwf"]' in src_all
+    assert "H100" not in nb_raw and "h100" not in nb_raw.lower()

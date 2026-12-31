@@ -1066,7 +1066,7 @@ def repair_v537_cached_init(
         has_smap_attr = int(getattr(ds, "v537_smap_stamped", 0)) == 1
         already_s7b = int(getattr(ds, "v539_qsoil_s7b_applied", 0)) == 1
         src_model_str = str(getattr(ds, "source_model", "") or "").upper()
-        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5"))
+        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5", "ECMWF", "IFS"))
         if (
             "q_soil" in ds.variables
             and "soil_avail" in ds.variables
@@ -1548,7 +1548,7 @@ def repair_v539_cached_init(
         has_smap = int(getattr(ds, "v537_smap_stamped", 0)) == 1
         already_s7b = int(getattr(ds, "v539_qsoil_s7b_applied", 0)) == 1
         src_model_str = str(getattr(ds, "source_model", "") or "").upper()
-        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5"))
+        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5", "ECMWF", "IFS"))
         # Re-apply S7b on v538_init_repaired==1 files (inverted by v5.3.8) or pre-v5.3.7 files
         needs_s7b = (was_v538 or (not was_v537)) and (not already_s7b)
         if (
@@ -1829,7 +1829,7 @@ def repair_v541_cached_init(
         has_smap = int(getattr(ds, "v537_smap_stamped", 0)) == 1
         was_v540 = int(getattr(ds, "v540_init_repaired", 0)) == 1
         src_model_str = str(getattr(ds, "source_model", "") or "").upper()
-        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5"))
+        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5", "ECMWF", "IFS"))
         if (not has_smap) and is_isba_drv and "q_soil" in ds.variables:
             q_old = np.asarray(ds.variables["q_soil"][:], dtype=np.float32)
             st_arr = np.asarray(ds.variables["soil_type"][:], dtype=np.float32) if "soil_type" in ds.variables else None
@@ -2120,7 +2120,7 @@ def repair_v542_cached_init(
         has_smap = int(getattr(ds, "v537_smap_stamped", 0)) == 1
         already_qv_r = int(getattr(ds, "v542_qv_mixing_ratio", 0)) == 1
         src_model_str = str(getattr(ds, "source_model", "") or "").upper()
-        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5"))
+        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5", "ECMWF", "IFS"))
 
         preset_fallback = PRESETS.get(domain, PRESETS["hrrr_hrdps_2km"])
         dx_m = float(getattr(ds, "dx", preset_fallback.dx))
@@ -2504,7 +2504,7 @@ def _finalize_fresh_v542_init(
         land = lm >= np.float32(0.5)
         has_smap = int(getattr(ds, "v537_smap_stamped", 0)) == 1
         src_model_str = str(getattr(ds, "source_model", "") or "").upper()
-        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5"))
+        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5", "ECMWF", "IFS"))
         has_lc = any(
             (base / fname).exists()
             for base in (cdir, _repo_root / "static_geo")
@@ -2677,7 +2677,7 @@ def repair_v543_cached_init(
 
         has_smap = int(getattr(ds, "v537_smap_stamped", 0)) == 1
         src_model_str = str(getattr(ds, "source_model", "") or "").upper()
-        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5"))
+        is_isba_drv = not any(tok in src_model_str for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5", "ECMWF", "IFS"))
 
         preset_fallback = PRESETS.get(domain, PRESETS["hrrr_hrdps_2km"])
         dx_m = float(getattr(ds, "dx", preset_fallback.dx))
@@ -3038,11 +3038,24 @@ def lbc_needs_extension(
     Returns `(needs_extension, current_n_times, current_max_hours, required_min_times)`.
     """
     n_times, max_h = inspect_lbc_coverage(lbc_nc, dataset_cls=dataset_cls)
-    min_cadence = 3 if driver in ("gdps", "geps") else 1
+    min_cadence = 3 if driver in ("gdps", "geps", "ecmwf") else 1
     step_h = max(min_cadence, int(lbc_step))
-    req_leads = list(range(0, max(0, int(total_hours)) + 1, step_h))
-    if req_leads[-1] < int(total_hours):
-        req_leads.append(req_leads[-1] + step_h)
+    h_end = max(0, int(total_hours))
+    if driver == "ecmwf" and h_end > 144:
+        req_leads = list(range(0, 144 + 1, step_h))
+        if req_leads[-1] < 144:
+            req_leads.append(144)
+        step_hi = max(6, ((step_h + 5) // 6) * 6)
+        h_cur = 144 + step_hi
+        while h_cur <= h_end:
+            req_leads.append(h_cur)
+            h_cur += step_hi
+        if req_leads[-1] < h_end:
+            req_leads.append(req_leads[-1] + step_hi)
+    else:
+        req_leads = list(range(0, h_end + 1, step_h))
+        if req_leads[-1] < int(total_hours):
+            req_leads.append(req_leads[-1] + step_h)
     req_min_times = len(req_leads)
     # Must cover at least total_hours AND have at least the cadence slice count (or hourly >= total_hours+1)
     sufficient = (n_times >= req_min_times) and (max_h + 1.0e-6 >= float(total_hours))
@@ -3198,7 +3211,7 @@ def ensure_v53_init_upgraded(
                 # v5.3.9 (#258): Restore ISBA -> USDA PHYS-S7b soil-moisture porosity translation
                 # whenever SMAP L4 is absent on ECCC ISBA/GDPS drivers.
                 src_model_up = str(getattr(ds, "source_model", "") or "").upper()
-                is_isba_up = not any(tok in src_model_up for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5"))
+                is_isba_up = not any(tok in src_model_up for tok in ("GFS", "HRRR", "RAP", "RRFS", "ERA5", "ECMWF", "IFS"))
                 if (
                     smap_cells_up == 0
                     and is_isba_up
@@ -3380,7 +3393,7 @@ def run_base_prep(
     init_nc = case_dir / "echo_init.nc"
     lbc_nc = case_dir / "echo_lbc.nc"
     drivers_to_try = [driver]
-    if driver == "gdps":
+    if driver in ("gdps", "ecmwf"):
         drivers_to_try.append("gfs")
 
     if init_nc.exists() and init_nc.stat().st_size > 1_000_000:

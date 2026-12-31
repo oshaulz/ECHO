@@ -37,6 +37,8 @@ from fetch_drivers import (
     extract_compact_lbc_slice,
     fetch_eccc_multilevel_grib,
     fetch_eccc_surface_grib,
+    fetch_ecmwf_multilevel_grib,
+    fetch_ecmwf_surface_grib,
     fetch_gfs_multilevel_grib,
     fetch_gfs_surface_grib,
     fetch_glsea_sst,
@@ -964,7 +966,7 @@ def write_echo_compact_lbc(
 
 
 def resolve_driver_cycle_offset(driver: str, cycle_utc: datetime) -> tuple[datetime, int]:
-    """Map off-synoptic GDPS/GEPS cycle times (e.g. 21Z) to the parent 00Z/12Z cycle + lead offset.
+    """Map off-synoptic GDPS/GEPS/ECMWF cycle times (e.g. 21Z) to the parent synoptic cycle + lead offset.
 
     Returns `(driver_cycle_utc, lead_offset_h)`. For synoptic cycles or other drivers,
     returns `(cycle_utc, 0)`.
@@ -978,23 +980,32 @@ def resolve_driver_cycle_offset(driver: str, cycle_utc: datetime) -> tuple[datet
             )
         driver_cycle = cycle_utc - timedelta(hours=lead_offset_h)
         return driver_cycle, lead_offset_h
+    if driver == "ecmwf" and (cycle_utc.hour % 6 != 0):
+        lead_offset_h = int(cycle_utc.hour % 6)
+        if lead_offset_h % 3 != 0:
+            raise ValueError(
+                f"Off-synoptic ECMWF cycle {cycle_utc.strftime('%Y-%m-%dT%H:%MZ')} "
+                f"has offset +{lead_offset_h}h which is not a multiple of the 3 h ECMWF cadence"
+            )
+        driver_cycle = cycle_utc - timedelta(hours=lead_offset_h)
+        return driver_cycle, lead_offset_h
     return cycle_utc, 0
 
 
 def resolve_driver_subhourly_bracket(
     driver: str, cycle_utc: datetime
 ) -> tuple[datetime, int, int, float] | None:
-    """Resolve off-cadence/sub-hourly GDPS/GEPS/RDPS/GFS cycles (e.g. 19:00Z GDPS, 20:30Z) to bracketing leads.
+    """Resolve off-cadence/sub-hourly GDPS/GEPS/RDPS/GFS/ECMWF cycles (e.g. 19:00Z, 20:30Z) to bracketing leads.
 
     Returns `(parent_synoptic_utc, h_lo, h_hi, alpha)` where `alpha in (0, 1)` linearly blends
     `h_lo` and `h_hi` from `parent_synoptic_utc`, or `None` when exact driver-cadence handling applies.
     """
-    if driver not in ("gdps", "geps", "rdps", "gfs"):
+    if driver not in ("gdps", "geps", "rdps", "gfs", "ecmwf"):
         return None
     step_h = 1 if driver in ("rdps", "gfs") else 3
     if cycle_utc.minute == 0 and cycle_utc.second == 0 and (cycle_utc.hour % step_h == 0):
         return None
-    cadence_h = 6 if driver in ("rdps", "gfs") else 12
+    cadence_h = 6 if driver in ("rdps", "gfs", "ecmwf") else 12
     parent_syn = cycle_utc.replace(
         hour=(cycle_utc.hour // cadence_h) * cadence_h, minute=0, second=0, microsecond=0
     )
@@ -1007,9 +1018,22 @@ def resolve_driver_subhourly_bracket(
 
 def compute_lbc_lead_hours(driver: str, hours: int, lbc_step: int) -> list[int]:
     """Compute LBC lead hours covering [0, hours] with >= 2 bracketing slices whenever hours > 0."""
-    min_cadence = 3 if driver in ("gdps", "geps") else 1
+    min_cadence = 3 if driver in ("gdps", "geps", "ecmwf") else 1
     step_h = max(min_cadence, int(lbc_step))
     h_end = max(0, int(hours))
+    if driver == "ecmwf" and h_end > 144:
+        # ECMWF IFS oper cadence: 3-hourly for 0..144h, 6-hourly for 150..240h
+        lead_hours = list(range(0, 144 + 1, step_h))
+        if lead_hours[-1] < 144:
+            lead_hours.append(144)
+        step_hi = max(6, ((step_h + 5) // 6) * 6)
+        h_cur = 144 + step_hi
+        while h_cur <= h_end:
+            lead_hours.append(h_cur)
+            h_cur += step_hi
+        if lead_hours[-1] < h_end:
+            lead_hours.append(lead_hours[-1] + step_hi)
+        return lead_hours
     lead_hours = list(range(0, h_end + 1, step_h))
     if lead_hours[-1] < h_end:
         lead_hours.append(lead_hours[-1] + step_h)
@@ -1163,6 +1187,8 @@ def _fetch_driver_grib_for_lead(
         return fetch_eccc_multilevel_grib(driver, driver_cycle_utc, drv_h, driver_raw_dir, member=geps_member)
     if driver == "gfs":
         return fetch_gfs_multilevel_grib(driver_cycle_utc, drv_h, driver_raw_dir)
+    if driver == "ecmwf":
+        return fetch_ecmwf_multilevel_grib(driver_cycle_utc, drv_h, driver_raw_dir)
     if driver == "rap":
         url = build_rap_grib_url(cycle_utc, lead_h)
     elif driver == "rrfs":
@@ -1205,11 +1231,21 @@ def rebuild_or_extend_lbc_only(
     src_tag = (
         "GDPS_15km" if driver == "gdps" else (
             f"GEPS_MEM{geps_member:02d}" if driver == "geps" else (
-                "GFS_0p25" if driver == "gfs" else driver.upper()
+                "GFS_0p25" if driver == "gfs" else (
+                    "ECMWF_IFS_0p25" if driver == "ecmwf" else driver.upper()
+                )
             )
         )
     )
-    src_prefix = "GDPS" if driver == "gdps" else ("GEPS" if driver == "geps" else ("GFS" if driver == "gfs" else driver.upper()))
+    src_prefix = (
+        "GDPS" if driver == "gdps" else (
+            "GEPS" if driver == "geps" else (
+                "GFS" if driver == "gfs" else (
+                    "ECMWF" if driver == "ecmwf" else driver.upper()
+                )
+            )
+        )
+    )
     reused_by_ts = _load_compatible_existing_lbc_slices(
         lbc_nc,
         preset,
@@ -1339,7 +1375,7 @@ def _interp_driver_slice(sl_lo: dict, sl_hi: dict, alpha: float) -> dict:
 def main() -> int:
     p = argparse.ArgumentParser(description="ECHO real-case data preparation pipeline (echo-prep)")
     p.add_argument("--preset", "--domain", dest="preset", choices=sorted(PRESETS.keys()), default="great_lakes_2km")
-    p.add_argument("--driver", choices=["gdps", "geps", "rdps", "gfs", "rap", "rrfs", "hrrr", "synthetic"], default="gdps")
+    p.add_argument("--driver", choices=["gdps", "geps", "rdps", "gfs", "ecmwf", "rap", "rrfs", "hrrr", "synthetic"], default="gdps")
     p.add_argument("--synthetic", action="store_true", help="Shorthand for --driver synthetic")
     p.add_argument("--synthetic-regime", choices=["auto", "lake_effect", "derecho", "north_america_5day"], default="auto")
     p.add_argument("--geps-member", type=int, default=0, help="GEPS ensemble member index (0=control, 1..20=perturbed)")
@@ -1377,7 +1413,7 @@ def main() -> int:
     p.add_argument("--highres-geo", action="store_true", help="Use cached ~1.8 km NOAA ETOPO 2022 DEM + 2 km Natural Earth 10m water mask + high-res SST/ice cascade")
     p.add_argument("--highres-sst", action="store_true", help="Enable RIOPS -> RTG/OSTIA -> GLSEA high-res SST/ice cascade")
     p.add_argument("--static-geo-dir", default=None, help="Cache directory for ETOPO 2022 DEM & Natural Earth 10m polygons (default: prep/.static_geo)")
-    p.add_argument("--driver-cache-dir", default=os.environ.get("ECHO_DRIVER_CACHE_DIR") or None, help="Optional domain-agnostic cache directory for raw global driver GRIB2 files (e.g. GDPS/GFS)")
+    p.add_argument("--driver-cache-dir", default=os.environ.get("ECHO_DRIVER_CACHE_DIR") or None, help="Optional domain-agnostic cache directory for raw global driver GRIB2 files (e.g. GDPS/GFS/ECMWF)")
     p.add_argument("--out-dir", default="./echo_case", help="Output directory for prepared case files")
     args = p.parse_args()
     if args.stamp_static_v5:
@@ -1575,15 +1611,16 @@ def main() -> int:
         # BEFORE building 3D SLEVE z_s_3d so real terrain feeds consistently into every vertical interpolation!
         sfc_obs: dict[str, np.ndarray] = {}
         h_topo_driver: np.ndarray | None = None
-        if args.driver in ("gdps", "geps", "rdps", "gfs"):
+        if args.driver in ("gdps", "geps", "rdps", "gfs", "ecmwf"):
             try:
-                sfc_grib = (
-                    fetch_gfs_surface_grib(driver_cycle_utc, lead_offset_h, driver_raw_dir)
-                    if args.driver == "gfs"
-                    else fetch_eccc_surface_grib(
+                if args.driver == "gfs":
+                    sfc_grib = fetch_gfs_surface_grib(driver_cycle_utc, lead_offset_h, driver_raw_dir)
+                elif args.driver == "ecmwf":
+                    sfc_grib = fetch_ecmwf_surface_grib(driver_cycle_utc, lead_offset_h, driver_raw_dir)
+                else:
+                    sfc_grib = fetch_eccc_surface_grib(
                         args.driver, driver_cycle_utc, lead_offset_h, driver_raw_dir, member=args.geps_member
                     )
-                )
                 if sfc_grib is not None:
                     p_est = (101325.0 * (1.0 - 2.25577e-5 * np.clip(geo["h_topo"].astype(np.float64), 0.0, 6500.0)) ** 5.25588).astype(np.float32)
                     sfc_obs = regrid_surface_grib_to_echo(
@@ -1782,7 +1819,9 @@ def main() -> int:
         src_tag = (
             "GDPS_15km" if args.driver == "gdps" else (
                 f"GEPS_MEM{args.geps_member:02d}" if args.driver == "geps" else (
-                    "GFS_0p25" if args.driver == "gfs" else args.driver.upper()
+                    "GFS_0p25" if args.driver == "gfs" else (
+                        "ECMWF_IFS_0p25" if args.driver == "ecmwf" else args.driver.upper()
+                    )
                 )
             )
         )
@@ -1889,7 +1928,7 @@ def main() -> int:
                 proj=proj_init, dx=preset.dx, dy=preset.dy,
             )
         )
-        if "q_soil" in fields:
+        if "q_soil" in fields and args.driver != "ecmwf":
             fields["q_soil"] = condition_cold_soil_moisture(
                 fields["q_soil"],
                 fields["land_mask"],
