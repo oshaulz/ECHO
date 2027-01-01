@@ -42,7 +42,7 @@ def parse_run_log(log_path: Path) -> list[dict]:
     re_leg = re.compile(r"\[Boost Leg (\d+)/(\d+)\]\s+duration=([\d.]+)\s+min.*fgat=(ON|OFF)")
     re_csv = re.compile(r"Obs CSV\s*:\s*Loaded\s+(\d+)\s+obs\s+\((\d+)\s+holdout skipped\)")
     re_da = re.compile(
-        r"\[(?:DualRes-EnVar-GPU|EnVar-GPU|3DVar-GPU|3DVar|EnVar)[^\]]*\]\s+Assimilated\s+(\d+)\s+obs\s+"
+        r"\[(?:4D-DualRes-EnVar-GPU|DualRes-EnVar-GPU|EnVar-GPU|3DVar-GPU|3DVar|EnVar)[^\]]*\]\s+Assimilated\s+(\d+)\s+obs\s+"
         r"\(Psfc=(\d+),\s*UA=(\d+),\s*Sfc=(\d+),\s*IPW=(\d+),\s*ABI=(\d+),\s*GPSRO=(\d+),\s*MW=(\d+),\s*"
         r"QC_rej=(\d+),\s*Huber_dw=(\d+)\)\s+in\s+([\d.]+)\s*s.*?"
         r"RPCG iters=(\d+)\s+\(rel_res=([0-9eE.+-]+)\)\s*\|\s*J:\s*([\d.]+)\s*->\s*([\d.]+)"
@@ -58,7 +58,7 @@ def parse_run_log(log_path: Path) -> list[dict]:
         r"VarBC\s*:\s*Saved ABI bias state.*?(?:c0|beta0)=\[\s*([0-9eE.+-]+)\s*,\s*([0-9eE.+-]+)\s*,\s*([0-9eE.+-]+)\s*,\s*([0-9eE.+-]+)\s*\]"
     )
     re_lh = re.compile(
-        r"LH-IAU\s*:\s*Active\s*\(\s*([\d.]+)\s*min,\s*echo_cells=(\d+),\s*moving_end=(ON|OFF)(?:,\s*waypoints=(\d+))?\s*\)"
+        r"LH-IAU\s*:\s*Active\s*\(\s*([\d.]+)\s*min,\s*echo_cells=(\d+),\s*moving_end=(ON|OFF)(?:,\s*dth_cap=[^,)]+)?(?:,\s*waypoints=(\d+))?\s*\)"
     )
     for line in txt.splitlines():
         if "[Boost Period] Complete" in line:
@@ -498,8 +498,18 @@ def plot_da_dashboard(
                 lo, la = obs_pts[k]
                 c, s, a = style[k]
                 ax.scatter(lo, la, c=c, s=s, alpha=a, label=k, rasterized=True)
-        ax.set_xlim(-132, -45)
-        ax.set_ylim(17, 60)
+        all_lo = [lo for lo, _ in obs_pts.values() if len(lo)]
+        all_la = [la for _, la in obs_pts.values() if len(la)]
+        if all_lo and all_la:
+            lo_min = float(min(np.min(a) for a in all_lo))
+            lo_max = float(max(np.max(a) for a in all_lo))
+            la_min = float(min(np.min(a) for a in all_la))
+            la_max = float(max(np.max(a) for a in all_la))
+            ax.set_xlim(lo_min - 2.0, lo_max + 2.0)
+            ax.set_ylim(la_min - 1.5, la_max + 1.5)
+        else:
+            ax.set_xlim(-132, -45)
+            ax.set_ylim(17, 60)
         ax.set_xlabel("Longitude (°E)")
         ax.set_ylabel("Latitude (°N)")
         ax.set_title(f"(d) Live {cycle_label} Multi-Sensor Observation Coverage", fontweight="bold")
