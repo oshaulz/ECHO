@@ -1,4 +1,4 @@
-#include "dynamics/gale/gale_2d.hpp"
+#include "dynamics/ffsl/ffsl_2d.hpp"
 #include "physics/microphysics/p3.hpp"
 #include "physics/microphysics/p3_column.hpp"
 
@@ -7,7 +7,7 @@
 #include <limits>
 #include <random>
 
-namespace echo::gale {
+namespace echo::ffsl {
 
 namespace {
 
@@ -269,8 +269,8 @@ void ffsl_sweep_z_bounded(int nz, double dt,
     }
 }
 
-// Column accessor binding Gale2DState column i directly to ECHO's shared ECHO_INLINE step_p3_column
-struct Gale2DP3Column {
+// Column accessor binding Ffsl2DState column i directly to ECHO's shared ECHO_INLINE step_p3_column
+struct Ffsl2DP3Column {
     int nz;
     int col_offset;
     int w_offset;
@@ -324,12 +324,12 @@ struct Gale2DP3Column {
 }  // namespace
 
 // =============================================================================
-// Gale2DHelmholtz Implementation
+// Ffsl2DHelmholtz Implementation
 // =============================================================================
-void Gale2DHelmholtz::init_isa_mountain(int nx_in, int nz_in, double dx_in, double z_top,
+void Ffsl2DHelmholtz::init_isa_mountain(int nx_in, int nz_in, double dx_in, double z_top,
                                         double dt_in, double s1,
                                         const std::vector<double>& h_topo,
-                                        const GaleSettings& cfg_in) {
+                                        const FfslSettings& cfg_in) {
     std::vector<double> zh, zs, dz;
     VerticalEigenspace flat_eig;
     flat_eig.build_isa_1976(nz_in, z_top, cfg_in.alpha_si, dt_in, &zh, &zs, &dz);
@@ -389,7 +389,7 @@ void Gale2DHelmholtz::init_isa_mountain(int nx_in, int nz_in, double dx_in, doub
                      dz, flat_vp, flat_cs2, flat_wv, cfg_in);
 }
 
-void Gale2DHelmholtz::init_from_2d_ref(int nx_in, int nz_in, double dx_in, double dt_in,
+void Ffsl2DHelmholtz::init_from_2d_ref(int nx_in, int nz_in, double dx_in, double dt_in,
                                        const std::vector<double>& z_s_in,
                                        const std::vector<double>& dz_s_in,
                                        const std::vector<double>& varpi_in,
@@ -400,7 +400,7 @@ void Gale2DHelmholtz::init_from_2d_ref(int nx_in, int nz_in, double dx_in, doubl
                                        const std::vector<double>& flat_varpi,
                                        const std::vector<double>& flat_cs2,
                                        const std::vector<double>& flat_wv_face,
-                                       const GaleSettings& cfg_in) {
+                                       const FfslSettings& cfg_in) {
     nx = nx_in;
     nz = nz_in;
     dx = dx_in;
@@ -469,7 +469,7 @@ void Gale2DHelmholtz::init_from_2d_ref(int nx_in, int nz_in, double dx_in, doubl
     }
 }
 
-void Gale2DHelmholtz::apply_grad_z(const double* u, double* gz) const {
+void Ffsl2DHelmholtz::apply_grad_z(const double* u, double* gz) const {
     for (int i = 0; i < nx; ++i) {
         const int base = i * nz;
         gz[base] = (u[base + 1] - u[base]) * inv_dz_c[static_cast<size_t>(base)];
@@ -480,7 +480,7 @@ void Gale2DHelmholtz::apply_grad_z(const double* u, double* gz) const {
     }
 }
 
-void Gale2DHelmholtz::apply_grad_z_adj(const double* f, double* out) const {
+void Ffsl2DHelmholtz::apply_grad_z_adj(const double* f, double* out) const {
     for (int i = 0; i < nx; ++i) {
         const int base = i * nz;
         const double f0 = f[base] * inv_dz_c[static_cast<size_t>(base)];
@@ -497,7 +497,7 @@ void Gale2DHelmholtz::apply_grad_z_adj(const double* f, double* out) const {
     }
 }
 
-void Gale2DHelmholtz::apply_H(const double* u, double* out) const {
+void Ffsl2DHelmholtz::apply_H(const double* u, double* out) const {
     const size_t n2d = static_cast<size_t>(nx) * static_cast<size_t>(nz);
     std::vector<double> gz(n2d, 0.0);
     std::vector<double> fx(n2d, 0.0);
@@ -546,7 +546,7 @@ void Gale2DHelmholtz::apply_H(const double* u, double* out) const {
     apply_grad_z_adj(zf.data(), out);
 }
 
-void Gale2DHelmholtz::apply_weak_div(const double* fx, const double* fz, double* out) const {
+void Ffsl2DHelmholtz::apply_weak_div(const double* fx, const double* fz, double* out) const {
     const size_t n2d = static_cast<size_t>(nx) * static_cast<size_t>(nz);
     std::vector<double> zf(n2d, 0.0);
     const double inv_dx = 1.0 / dx;
@@ -571,7 +571,7 @@ void Gale2DHelmholtz::apply_weak_div(const double* fx, const double* fz, double*
     apply_grad_z_adj(zf.data(), out);
 }
 
-void Gale2DHelmholtz::apply_P_inv(const double* v, double* out, bool fp16_local) const {
+void Ffsl2DHelmholtz::apply_P_inv(const double* v, double* out, bool fp16_local) const {
     const size_t n2d = static_cast<size_t>(nx) * static_cast<size_t>(nz);
     std::vector<double> W(n2d, 0.0);
     std::vector<double> r_hat(n2d, 0.0);  // mode-major [m * nx + i] for contiguous 1D horizontal solves!
@@ -656,7 +656,7 @@ void Gale2DHelmholtz::apply_P_inv(const double* v, double* out, bool fp16_local)
     }
 }
 
-double Gale2DHelmholtz::solve_fused_chebyshev(const double* rhs, double* x_out,
+double Ffsl2DHelmholtz::solve_fused_chebyshev(const double* rhs, double* x_out,
                                               int n_iters,
                                               bool fp16_local,
                                               bool quantize_fp32_x,
@@ -732,7 +732,7 @@ double Gale2DHelmholtz::solve_fused_chebyshev(const double* rhs, double* x_out,
     return norm2_vec(n, tmp.data()) / n0;
 }
 
-double Gale2DHelmholtz::solve_pcg_fp64(const double* rhs, double* x_out,
+double Ffsl2DHelmholtz::solve_pcg_fp64(const double* rhs, double* x_out,
                                        int max_iters, double rel_tol,
                                        bool fp16_local,
                                        std::vector<double>* res_hist) const {
@@ -784,7 +784,7 @@ double Gale2DHelmholtz::solve_pcg_fp64(const double* rhs, double* x_out,
     return norm2_vec(n, q.data()) / n0;
 }
 
-void Gale2DHelmholtz::estimate_preconditioned_spectrum(double& lmin_out, double& lmax_out,
+void Ffsl2DHelmholtz::estimate_preconditioned_spectrum(double& lmin_out, double& lmax_out,
                                                        int lanczos_steps,
                                                        bool fp16_local) const {
     const int n = nx * nz;
@@ -866,7 +866,7 @@ void Gale2DHelmholtz::estimate_preconditioned_spectrum(double& lmin_out, double&
     lmax_out = *std::max_element(evals.begin(), evals.end());
 }
 
-double Gale2DHelmholtz::symmetry_error() const {
+double Ffsl2DHelmholtz::symmetry_error() const {
     const int n = nx * nz;
     std::mt19937_64 rng(99ULL);
     std::normal_distribution<double> nd(0.0, 1.0);
@@ -885,9 +885,9 @@ double Gale2DHelmholtz::symmetry_error() const {
 }
 
 // =============================================================================
-// Gale2DState Implementation
+// Ffsl2DState Implementation
 // =============================================================================
-void Gale2DState::allocate(int nx_in, int nz_in) {
+void Ffsl2DState::allocate(int nx_in, int nz_in) {
     nx = nx_in;
     nz = nz_in;
     const size_t n2d = static_cast<size_t>(nx) * static_cast<size_t>(nz);
@@ -914,9 +914,9 @@ void Gale2DState::allocate(int nx_in, int nz_in) {
 }
 
 // =============================================================================
-// Gale2DDycore Implementation
+// Ffsl2DDycore Implementation
 // =============================================================================
-Gale2DDycore::Gale2DDycore(const Gale2DConfig& config) : cfg(config) {
+Ffsl2DDycore::Ffsl2DDycore(const Ffsl2DConfig& config) : cfg(config) {
     const int nx = cfg.nx;
     const int nz = cfg.nz;
 
@@ -926,7 +926,7 @@ Gale2DDycore::Gale2DDycore(const Gale2DConfig& config) : cfg(config) {
 
     for (int k = 0; k <= nz; ++k) {
         const double s = static_cast<double>(k) / static_cast<double>(nz);
-        zeta_w[static_cast<size_t>(k)] = cfg.use_gale_stretch
+        zeta_w[static_cast<size_t>(k)] = cfg.use_ffsl_stretch
                                              ? (cfg.z_top * (0.45 * s + 0.55 * s * s))
                                              : (cfg.z_top * s);
     }
@@ -942,7 +942,7 @@ Gale2DDycore::Gale2DDycore(const Gale2DConfig& config) : cfg(config) {
     init_reference_constant_N(300.0, 0.01, phys::p0);
 }
 
-void Gale2DDycore::set_terrain(const std::vector<double>& h_in) {
+void Ffsl2DDycore::set_terrain(const std::vector<double>& h_in) {
     h_topo = h_in;
     // 6-pass 1D periodic binomial filter decomposes h into smooth h1 and residual h2 (SLEVE)
     h_topo1 = h_topo;
@@ -963,7 +963,7 @@ void Gale2DDycore::set_terrain(const std::vector<double>& h_in) {
     rebuild_geometry();
 }
 
-void Gale2DDycore::rebuild_geometry() {
+void Ffsl2DDycore::rebuild_geometry() {
     const int nx = cfg.nx;
     const int nz = cfg.nz;
     const size_t n2d = static_cast<size_t>(nx) * static_cast<size_t>(nz);
@@ -1012,7 +1012,7 @@ void Gale2DDycore::rebuild_geometry() {
     }
 }
 
-void Gale2DDycore::init_reference_from_profile(const std::function<double(double)>& theta_prof,
+void Ffsl2DDycore::init_reference_from_profile(const std::function<double(double)>& theta_prof,
                                                const std::function<double(double)>& qv_prof,
                                                double p_sfc) {
     const int nx = cfg.nx;
@@ -1121,7 +1121,7 @@ void Gale2DDycore::init_reference_from_profile(const std::function<double(double
     rebuild_helmholtz();
 }
 
-void Gale2DDycore::init_reference_constant_N(double theta0, double N, double p_sfc) {
+void Ffsl2DDycore::init_reference_constant_N(double theta0, double N, double p_sfc) {
     const double N2_g = (N * N) / phys::g;
     init_reference_from_profile(
         [theta0, N2_g](double z) { return theta0 * std::exp(N2_g * z); },
@@ -1129,14 +1129,14 @@ void Gale2DDycore::init_reference_constant_N(double theta0, double N, double p_s
         p_sfc);
 }
 
-void Gale2DDycore::init_reference_isentropic(double theta0, double p_sfc) {
+void Ffsl2DDycore::init_reference_isentropic(double theta0, double p_sfc) {
     init_reference_from_profile(
         [theta0](double) { return theta0; },
         [](double) { return 0.0; },
         p_sfc);
 }
 
-void Gale2DDycore::rebuild_helmholtz() {
+void Ffsl2DDycore::rebuild_helmholtz() {
     const int nx = cfg.nx;
     const int nz = cfg.nz;
     const size_t n2d = static_cast<size_t>(nx) * static_cast<size_t>(nz);
@@ -1199,7 +1199,7 @@ void Gale2DDycore::rebuild_helmholtz() {
     }
 }
 
-void Gale2DDycore::init_state_rest(Gale2DState& st) const {
+void Ffsl2DDycore::init_state_rest(Ffsl2DState& st) const {
     st.allocate(cfg.nx, cfg.nz);
     st.rho = rho_bar;
     for (size_t idx = 0; idx < qv_bar.size(); ++idx) {
@@ -1207,7 +1207,7 @@ void Gale2DDycore::init_state_rest(Gale2DState& st) const {
     }
 }
 
-void Gale2DDycore::apply_diffusion(Gale2DState& st,
+void Ffsl2DDycore::apply_diffusion(Ffsl2DState& st,
                                    std::vector<double>& u_adv,
                                    std::vector<double>& w_adv,
                                    std::vector<double>& thp_adv) const {
@@ -1328,7 +1328,7 @@ void Gale2DDycore::apply_diffusion(Gale2DState& st,
     }
 }
 
-void Gale2DDycore::step_microphysics(Gale2DState& st) const {
+void Ffsl2DDycore::step_microphysics(Ffsl2DState& st) const {
     if (!cfg.enable_microphysics) return;
     const int nx = cfg.nx;
     const int nz = cfg.nz;
@@ -1343,7 +1343,7 @@ void Gale2DDycore::step_microphysics(Gale2DState& st) const {
         }
         std::vector<Real> thp_before = thp_col;
 
-        Gale2DP3Column col{
+        Ffsl2DP3Column col{
             nz, base, i * (nz + 1), i, lf,
             thp_col.data(), st.pip.data(), st.w.data(),
             st.qv.data(), st.qc.data(), st.nc.data(),
@@ -1361,7 +1361,7 @@ void Gale2DDycore::step_microphysics(Gale2DState& st) const {
     }
 }
 
-void Gale2DDycore::step(Gale2DState& st) {
+void Ffsl2DDycore::step(Ffsl2DState& st) {
     const int nx = cfg.nx;
     const int nz = cfg.nz;
     const size_t n2d = static_cast<size_t>(nx) * static_cast<size_t>(nz);
@@ -1877,14 +1877,14 @@ void Gale2DDycore::step(Gale2DState& st) {
     step_microphysics(st);
 }
 
-void Gale2DDycore::advance(Gale2DState& st, int n_steps) {
+void Ffsl2DDycore::advance(Ffsl2DState& st, int n_steps) {
     for (int s = 0; s < n_steps; ++s) {
         step(st);
     }
 }
 
-Gale2DDiagnostics Gale2DDycore::compute_diagnostics(const Gale2DState& st) const {
-    Gale2DDiagnostics d;
+Ffsl2DDiagnostics Ffsl2DDycore::compute_diagnostics(const Ffsl2DState& st) const {
+    Ffsl2DDiagnostics d;
     d.min_theta_p = std::numeric_limits<double>::max();
     d.max_theta_p = std::numeric_limits<double>::lowest();
     d.min_q_all   = std::numeric_limits<double>::max();
@@ -1931,4 +1931,4 @@ Gale2DDiagnostics Gale2DDycore::compute_diagnostics(const Gale2DState& st) const
     return d;
 }
 
-}  // namespace echo::gale
+}  // namespace echo::ffsl

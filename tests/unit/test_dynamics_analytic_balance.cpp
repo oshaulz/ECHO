@@ -2,9 +2,9 @@
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
 #include "dynamics/dycore.hpp"
-#include "dynamics/gale/gale_3d.hpp"
-#include "dynamics/gale/gale_da.hpp"
-#include "dynamics/gale/gale_hazards.hpp"
+#include "dynamics/ffsl/ffsl_3d.hpp"
+#include "dynamics/ffsl/ffsl_da.hpp"
+#include "dynamics/ffsl/ffsl_hazards.hpp"
 
 #include <Kokkos_Core.hpp>
 #include <algorithm>
@@ -141,7 +141,7 @@ void test_curved_lcc_geodesic_curvature() {
     Kokkos::deep_copy(state.v, echo::Real(0.0));
 
     echo::ModelConfig mcfg;
-    mcfg.dycore = echo::DycoreType::GALE;
+    mcfg.dycore = echo::DycoreType::FFSL;
     mcfg.enable_microphysics = false;
     mcfg.enable_surface = false;
     mcfg.enable_radiation = false;
@@ -150,7 +150,7 @@ void test_curved_lcc_geodesic_curvature() {
     mcfg.dt = 2.0;
 
     const double dt = 2.0;
-    echo::gale::Gale3DDycore dycore(grid, ref, mcfg);
+    echo::ffsl::Ffsl3DDycore dycore(grid, ref, mcfg);
     dycore.step(state, dt);
 
     auto h_v = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.v);
@@ -209,14 +209,14 @@ void test_hail_tracker_dt_stride_invariance() {
     Kokkos::deep_copy(state.qv, h_qv);
     Kokkos::deep_copy(state.theta_p, h_thp);
 
-    echo::gale::HailTrackerConfig hcfg;
+    echo::ffsl::HailTrackerConfig hcfg;
     hcfg.embryos_per_cell = 1;
     hcfg.max_sub_dt_s = 5.0;
 
-    echo::gale::GaleHailTracker t_fine(hcfg);
-    echo::gale::GaleHailTracker t_stride(hcfg);
-    echo::gale::SparseHazardCanvas500m c_fine(gcfg.nx, gcfg.ny, gcfg.dx, gcfg.dy);
-    echo::gale::SparseHazardCanvas500m c_stride(gcfg.nx, gcfg.ny, gcfg.dx, gcfg.dy);
+    echo::ffsl::FfslHailTracker t_fine(hcfg);
+    echo::ffsl::FfslHailTracker t_stride(hcfg);
+    echo::ffsl::SparseHazardCanvas500m c_fine(gcfg.nx, gcfg.ny, gcfg.dx, gcfg.dy);
+    echo::ffsl::SparseHazardCanvas500m c_stride(gcfg.nx, gcfg.ny, gcfg.dx, gcfg.dy);
 
     t_fine.seed_embryos(grid, ref, state, 0);
     t_stride.seed_embryos(grid, ref, state, 0);
@@ -234,16 +234,16 @@ void test_hail_tracker_dt_stride_invariance() {
     const size_t n_stride = t_stride.active_count();
 
     check_law(n_fine > 0 && n_fine == n_stride && d_rel < 1.0e-3,
-              "GaleHailTracker 6x5s vs 1x30s strided step produces identical hail growth",
+              "FfslHailTracker 6x5s vs 1x30s strided step produces identical hail growth",
               "d_fine=" + fmt_fix(d_fine, 3) + " mm, d_stride=" + fmt_fix(d_stride, 3) +
                   " mm, rel=" + fmt_sci(d_rel));
 }
 
 // ============================================================================
-// 4. v5.4.2 GALE3D Spectral-Nudging Exner Coupling & EOS Mass Conservation
+// 4. v5.4.2 FFSL3D Spectral-Nudging Exner Coupling & EOS Mass Conservation
 // ============================================================================
-void test_v542_gale3d_spectral_nudging_mass_conservation() {
-    std::cout << "[Dyn 4] v5.4.2 GALE3D Spectral-Nudging Diabatic Exner Coupling & Mass Conservation\n";
+void test_v542_ffsl3d_spectral_nudging_mass_conservation() {
+    std::cout << "[Dyn 4] v5.4.2 FFSL3D Spectral-Nudging Diabatic Exner Coupling & Mass Conservation\n";
     echo::GridConfig gcfg;
     gcfg.nx = 12; gcfg.ny = 12; gcfg.nz = 32; gcfg.n_ens = 1; gcfg.ng = 3;
     gcfg.dx = 10000.0; gcfg.dy = 10000.0; gcfg.z_top = 32000.0;
@@ -344,9 +344,9 @@ void test_v542_gale3d_spectral_nudging_mass_conservation() {
     mcfg.spectral_nudge_tau          = 1800.0;
     mcfg.spectral_nudge_wavelength_m = 40000.0;
 
-    echo::GaleSettings gcfg_dyn;
+    echo::FfslSettings gcfg_dyn;
     gcfg_dyn.n_fast_modes = std::min(gcfg.nz, 12);
-    echo::gale::Gale3DDycore dycore(grid, ref, mcfg, gcfg_dyn);
+    echo::ffsl::Ffsl3DDycore dycore(grid, ref, mcfg, gcfg_dyn);
     dycore.import_from_state(state);
     for (int s = 0; s < 30; ++s) {
         dycore.step(state, 60.0);
@@ -361,7 +361,7 @@ void test_v542_gale3d_spectral_nudging_mass_conservation() {
     // Without Exner coupling, +1.2 K nudged warming destroys >0.25% EOS mass & drops Psfc by ~-2.8 hPa!
     // With v5.4.2 spectral-nudging Exner coupling, mass drift is < 0.03% and |dp0| < 0.35 hPa.
     check_law(dth_mid > 0.8 && std::abs(dm_pct) < 0.03 && std::abs(dp0_hpa) < 0.35,
-              "v5.4.2 dry GALE3D spectral nudging couples into dphi_diab_ with negligible mass/pressure drift",
+              "v5.4.2 dry FFSL3D spectral nudging couples into dphi_diab_ with negligible mass/pressure drift",
               "dth_mid=" + fmt_fix(dth_mid, 3) + " K, dm=" + fmt_fix(dm_pct, 4) +
                   "%, dp0=" + fmt_fix(dp0_hpa, 3) + " hPa");
 }
@@ -404,7 +404,7 @@ void test_v543_exact_nonlinear_hydrostatic_pgf_and_stability() {
         mcfg.enable_microphysics = false;
         mcfg.enable_p3_ice       = false;
 
-        echo::GaleSettings gs;
+        echo::FfslSettings gs;
         gs.alpha_si = alpha_si;
         gs.cheb_outer_iters = 8;
         gs.n_fast_modes = 10;
@@ -521,7 +521,7 @@ void test_v543_exact_nonlinear_hydrostatic_pgf_and_stability() {
 
         const double psfc_0 = eval_psfc_hpa();
         const double p500_0 = eval_p500_hpa();
-        echo::gale::hydrostatic_terrain_rebalance(grid, ref, state, false, /*anchor_surface=*/true);
+        echo::ffsl::hydrostatic_terrain_rebalance(grid, ref, state, false, /*anchor_surface=*/true);
         rebal_dp500_hpa = eval_p500_hpa() - p500_0;
 
         if (w_seed != 0.0) {
@@ -535,7 +535,7 @@ void test_v543_exact_nonlinear_hydrostatic_pgf_and_stability() {
             Kokkos::deep_copy(state.w, h_w);
         }
 
-        echo::gale::Gale3DDycore dycore(grid, ref, mcfg, gs);
+        echo::ffsl::Ffsl3DDycore dycore(grid, ref, mcfg, gs);
         dycore.reset_mass_baselines(state);
         all_finite = true;
         max_w = 0.0;
@@ -595,7 +595,7 @@ int main(int argc, char** argv) {
         test_resting_hydrostatic_over_sleve_mountain();
         test_curved_lcc_geodesic_curvature();
         test_hail_tracker_dt_stride_invariance();
-        test_v542_gale3d_spectral_nudging_mass_conservation();
+        test_v542_ffsl3d_spectral_nudging_mass_conservation();
         test_v543_exact_nonlinear_hydrostatic_pgf_and_stability();
     }
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

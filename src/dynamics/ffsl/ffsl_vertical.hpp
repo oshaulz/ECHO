@@ -1,17 +1,17 @@
 #pragma once
 
 #include "core/types.hpp"
-#include "dynamics/gale/gale_types.hpp"
+#include "dynamics/ffsl/ffsl_types.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <numeric>
 #include <vector>
 
-namespace echo::gale {
+namespace echo::ffsl {
 
 // =============================================================================
-// 1. ISA 1976 Reference Column Helper (Matches GALE_ARCHITECTURE Section 2.1)
+// 1. ISA 1976 Reference Column Helper (Matches FFSL_ARCHITECTURE Section 2.1)
 // =============================================================================
 inline void eval_isa_1976_props(double z, double z_top, double alpha_si, double dt,
                                 double& varpi, double& cs2, double& Dw,
@@ -551,14 +551,14 @@ struct VerticalEigenspace {
     }
 
     void sync_to_device() {
-        d_kappa2  = View1D<double>("gale.kappa2", nz);
-        d_lambda  = View1D<double>("gale.lambda", nz);
-        d_c_eff   = View1D<double>("gale.c_eff", nz);
-        d_Dh      = View1D<double>("gale.Dh", nz);
-        d_LF_diag = View1D<double>("gale.LF_diag", nz);
-        d_LF_sub  = View1D<double>("gale.LF_sub", std::max(1, nz - 1));
-        d_Ez      = View2D<double>("gale.Ez", nz, nz);
-        d_Qz      = View2D<double>("gale.Qz", nz, nz);
+        d_kappa2  = View1D<double>("ffsl.kappa2", nz);
+        d_lambda  = View1D<double>("ffsl.lambda", nz);
+        d_c_eff   = View1D<double>("ffsl.c_eff", nz);
+        d_Dh      = View1D<double>("ffsl.Dh", nz);
+        d_LF_diag = View1D<double>("ffsl.LF_diag", nz);
+        d_LF_sub  = View1D<double>("ffsl.LF_sub", std::max(1, nz - 1));
+        d_Ez      = View2D<double>("ffsl.Ez", nz, nz);
+        d_Qz      = View2D<double>("ffsl.Qz", nz, nz);
 
         auto h_k2  = Kokkos::create_mirror_view(d_kappa2);
         auto h_lam = Kokkos::create_mirror_view(d_lambda);
@@ -636,4 +636,4 @@ struct VerticalEigenspace {
     }
 };
 
-}  // namespace echo::gale
+}  // namespace echo::ffsl

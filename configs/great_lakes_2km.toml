@@ -1,4 +1,4 @@
-# Operational Greater Great Lakes 2 km Ensemble Configuration (ECHO-GALE default)
+# Operational Greater Great Lakes 2 km Ensemble Configuration (ECHO FFSL default)
 # Usage:
 #   ./build/apple-openmp/echo config-check --config configs/great_lakes_2km.toml
 #   ./build/apple-openmp/echo run --config configs/great_lakes_2km.toml --init ./echo_case/echo_init.nc
@@ -11,13 +11,13 @@ out_interval_s = 900.0
 rng_seed = 424242
 
 [dynamics]
-dycore = "gale"
+dycore = "ffsl"
 dt = 60.0
 n_acoustic = 1
 davies_width = 10
 davies_tau = 180.0
 
-[gale]
+[ffsl]
 alpha_si = 0.55
 n_fast_modes = 15
 cheb_local_sweeps = 6

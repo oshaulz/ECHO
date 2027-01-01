@@ -103,7 +103,7 @@ bool load_config_string(const std::string& text, RunConfig& cfg, std::string& er
 // Load RunConfig from a .toml / .cfg file on disk.
 bool load_config_file(const std::string& path, RunConfig& cfg, std::string& err);
 
-// Apply a single CLI override of the form "section.key=value" (e.g. "gale.enable_hazards=true", "run.hours=12").
+// Apply a single CLI override of the form "section.key=value" (e.g. "ffsl.enable_hazards=true", "run.hours=12").
 bool apply_config_override(RunConfig& cfg, const std::string& expr, std::string& err);
 
 // Validate physical and numerical configuration invariants.

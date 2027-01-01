@@ -319,7 +319,7 @@ ECHO_INLINE IceProps3M compute_p3_ice_props_3m(Real qi, Real qir, Real bir, Real
 }
 
 // Layer-1 compile-time C++20 seam contract for production P3 column accessors
-// (applied via static_assert on State4DP3Column & Gale3DP3Column; standalone unit-test mocks stay unbroken).
+// (applied via static_assert on State4DP3Column & Ffsl3DP3Column; standalone unit-test mocks stay unbroken).
 template <typename Col>
 concept P3ColumnAccessor = requires(Col& c, const Col& cc, int k, Real r) {
     { c.thp(k) } -> std::convertible_to<Real&>;

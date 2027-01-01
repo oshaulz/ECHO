@@ -5,7 +5,7 @@
 #include "io/radar_p3_inverse.hpp"
 #include "io/satellite_ops.hpp"
 #include "dynamics/boundary.hpp"
-#include "dynamics/gale/gale_da.hpp"
+#include "dynamics/ffsl/ffsl_da.hpp"
 #include "physics/microphysics/p3_column.hpp"
 #include "physics/radiation/radiation_column.hpp"
 #include "physics/surface/surface_column.hpp"
@@ -4617,7 +4617,7 @@ int apply_surface_obs_oi(const Grid& grid,
 //   U = K_bal * B^{1/2} (exact self-adjoint implicit Thomas smoother + linear
 //   hydrostatic / damped geostrophic-thermal-wind / variational surface balance).
 //   Peak VRAM on 3200x2560x60 (stride_syn=4, pure FP64): ~3.7 GiB, freed before
-//   GALE SLEVE continuity projection.
+//   FFSL SLEVE continuity projection.
 // ============================================================================
 namespace det3dvar {
 
@@ -9235,11 +9235,11 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                                        const ReferenceState& ref,
                                        const std::vector<da::Observation>& obs,
                                        State& state,
-                                       const gale::Gale3DHelmholtz* helm,
+                                       const ffsl::Ffsl3DHelmholtz* helm,
                                        const Balanced3DVarConfig& cfg,
                                        Balanced3DVarStats* stats_out,
-                                       const gale::GaleView3D<double>* ext_rhs,
-                                       const gale::GaleView3D<double>* ext_dphi,
+                                       const ffsl::FfslView3D<double>* ext_rhs,
+                                       const ffsl::FfslView3D<double>* ext_dphi,
                                        const State* ens_bg,
                                        const da::EnsembleObsTrajectory* traj_4d,
                                        VarBCState* varbc_state) {
@@ -11506,14 +11506,14 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
     // Enforce exact discrete vertical hydrostatic balance while preserving Helmholtz Mode-0 column mass
     // (100% survival of Psfc Mode-0 increments without converting PBL thermal/taper mismatches into aloft domes).
     if (helm != nullptr) {
-        gale::hydrostatic_terrain_rebalance(
+        ffsl::hydrostatic_terrain_rebalance(
             grid, ref, state, true, /*anchor_surface=*/(n_psfc > 0), /*preserve_mode0=*/true);
         if (do_helm_inc) {
             const double dt_proj = (helm->dt > 0.0) ? helm->dt : 60.0;
             Grid grid_m1 = grid;
             grid_m1.cfg.n_ens = 1;
             // Project ONLY the DA wind increment (du, dv, 0) stored in member 0!
-            gale::sturm_liouville_continuity_project(grid_m1, ref, *helm, state, dt_proj, ext_rhs, ext_dphi);
+            ffsl::sturm_liouville_continuity_project(grid_m1, ref, *helm, state, dt_proj, ext_rhs, ext_dphi);
 
             const int ne_s = state.n_ens;
             const int ny_t = grid.cfg.ny_tot();
@@ -13957,10 +13957,10 @@ bool apply_gridded_radar_da(const std::string& path,
                             const ReferenceState& ref,
                             const GriddedDAConfig& gcfg,
                             State& state,
-                            const gale::Gale3DHelmholtz* helm,
+                            const ffsl::Ffsl3DHelmholtz* helm,
                             GriddedDAStats* stats_out,
-                            const gale::GaleView3D<double>* ext_rhs,
-                            const gale::GaleView3D<double>* ext_dphi) {
+                            const ffsl::FfslView3D<double>* ext_rhs,
+                            const ffsl::FfslView3D<double>* ext_dphi) {
     GriddedDAStats st{};
     if (stats_out) *stats_out = st;
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
@@ -14565,7 +14565,7 @@ bool apply_gridded_radar_da(const std::string& path,
                         double ua_eff = ua;
                         if (sup_face == 1 && do_sup1_blend) {
                             bool was_guarded = false;
-                            ua_eff = gale::cmra_sup1_guarded_prior_blend(
+                            ua_eff = ffsl::cmra_sup1_guarded_prior_blend(
                                 ua, u_bg, sup_face, sup1_alpha, sup1_guard, &was_guarded);
                             ++st.n_sup1_prior_blended;
                             if (was_guarded) ++st.n_sup1_guarded;
@@ -14630,7 +14630,7 @@ bool apply_gridded_radar_da(const std::string& path,
                         double va_eff = va;
                         if (sup_face == 1 && do_sup1_blend) {
                             bool was_guarded = false;
-                            va_eff = gale::cmra_sup1_guarded_prior_blend(
+                            va_eff = ffsl::cmra_sup1_guarded_prior_blend(
                                 va, v_bg, sup_face, sup1_alpha, sup1_guard, &was_guarded);
                             ++st.n_sup1_prior_blended;
                             if (was_guarded) ++st.n_sup1_guarded;
@@ -14703,7 +14703,7 @@ bool apply_gridded_radar_da(const std::string& path,
 
             Grid grid_m1 = grid;
             grid_m1.cfg.n_ens = 1;
-            auto pst = gale::sturm_liouville_continuity_project(
+            auto pst = ffsl::sturm_liouville_continuity_project(
                 grid_m1, ref, *helm, state, gcfg.projection_dt_s, ext_rhs, ext_dphi);
             st.div_norm_before  = pst.div_norm_before;
             st.div_norm_after   = pst.div_norm_after;
@@ -15347,7 +15347,7 @@ namespace {
 //            sinusoidal convective profile (>=40 dBZ) & strictly above-0 C stratiform profile (<38 dBZ).
 //   Phase 2 (Sub-cloud <2500 m AGL, T>274.15 K, >=35 dBZ, RH<0.88, w<=2 m/s): exact First-Law
 //            constant-enthalpy wet-bulb cooling (cp*dT + Lv*dqv = 0, |dth|<=2.5 K, RH<=0.92).
-// Leaves Gale3DDycore::rho_dry_ and momentum/pressure fields untouched.
+// Leaves Ffsl3DDycore::rho_dry_ and momentum/pressure fields untouched.
 void lh_iau_apply_kernel_gpu(const Grid& grid,
                              const ReferenceState& ref,
                              const View3D<float>& d_dbz,

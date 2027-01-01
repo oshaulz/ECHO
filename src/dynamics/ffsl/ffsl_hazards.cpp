@@ -1,4 +1,4 @@
-#include "dynamics/gale/gale_hazards.hpp"
+#include "dynamics/ffsl/ffsl_hazards.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -7,7 +7,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace echo::gale {
+namespace echo::ffsl {
 
 static_assert(std::is_trivial_v<detail::HailSeedCandidate> &&
                   std::is_standard_layout_v<detail::HailSeedCandidate>,
@@ -265,7 +265,7 @@ void launch_compute_convective_2d(
     const View4D<Real> w       = state.w;
 
     Kokkos::parallel_for(
-        "gale.haz.convective_2d",
+        "ffsl.haz.convective_2d",
         make_haz_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             const int gj  = ng + j;
@@ -323,7 +323,7 @@ int launch_scan_active_tiles(
     const int n_tiles = nty * ntx;
     int active_count = 0;
     Kokkos::parallel_reduce(
-        "gale.haz.scan_tiles",
+        "ffsl.haz.scan_tiles",
         Kokkos::RangePolicy<ExecSpace>(0, n_tiles),
         KOKKOS_LAMBDA(int tid, int& lcount) {
             const int ty = tid / ntx;
@@ -358,7 +358,7 @@ void launch_interp_active_tiles(
     const View2D<float>& d_tile_uh, const View2D<float>& d_tile_of) {
     const int total_pts = chunk_n * HazardTile500m::SUB_N2;
     Kokkos::parallel_for(
-        "gale.haz.interp_active_tiles",
+        "ffsl.haz.interp_active_tiles",
         Kokkos::RangePolicy<ExecSpace>(0, total_pts),
         KOKKOS_LAMBDA(int idx) {
             const int m    = idx / HazardTile500m::SUB_N2;
@@ -438,7 +438,7 @@ void launch_find_seed_candidates(
 
     Kokkos::deep_copy(d_count, 0);
     Kokkos::parallel_for(
-        "gale.hail.find_seeds",
+        "ffsl.hail.find_seeds",
         make_haz_policy_3d(nz, ny, nx),
         KOKKOS_LAMBDA(int k, int j, int i) {
             const int gj = ng + j;
@@ -511,7 +511,7 @@ void launch_step_hail_rk2(
     const View4D<StorageReal> qi2 = state.qi2;
 
     Kokkos::parallel_for(
-        "gale.hail_rk2",
+        "ffsl.hail_rk2",
         Kokkos::RangePolicy<ExecSpace>(0, np),
         KOKKOS_LAMBDA(int idx) {
             detail::HailStepOutput out;
@@ -1115,12 +1115,12 @@ void SparseHazardCanvas500m::update_convective_swaths(const Grid& grid, const Re
     // Lazily allocate reusable 2D device views & compact tile-activity mask (ZERO 3D host copies!)
     if (static_cast<int>(d_uh_2d_.extent(0)) != ny_ ||
         static_cast<int>(d_uh_2d_.extent(1)) != nx_) {
-        d_uh_2d_ = View2D<float>("gale.haz.uh_2d", ny_, nx_);
-        d_of_2d_ = View2D<float>("gale.haz.of_2d", ny_, nx_);
+        d_uh_2d_ = View2D<float>("ffsl.haz.uh_2d", ny_, nx_);
+        d_of_2d_ = View2D<float>("ffsl.haz.of_2d", ny_, nx_);
     }
     const int n_tiles = nty_ * ntx_;
     if (static_cast<int>(d_tile_active_.extent(0)) != n_tiles) {
-        d_tile_active_ = View1D<uint8_t>("gale.haz.tile_active", n_tiles);
+        d_tile_active_ = View1D<uint8_t>("ffsl.haz.tile_active", n_tiles);
         h_tile_active_ = Kokkos::create_mirror_view(d_tile_active_);
     }
 
@@ -1149,11 +1149,11 @@ void SparseHazardCanvas500m::update_convective_swaths(const Grid& grid, const Re
         const int chunk_n = std::min(MAX_CHUNK, n_active - offset);
         if (static_cast<int>(d_active_ids_.extent(0)) < chunk_n) {
             const int new_cap = std::min(MAX_CHUNK, std::max(chunk_n, std::max(16, static_cast<int>(d_active_ids_.extent(0)) * 2)));
-            d_active_ids_ = View1D<int>("gale.haz.active_ids", new_cap);
+            d_active_ids_ = View1D<int>("ffsl.haz.active_ids", new_cap);
             h_active_ids_ = Kokkos::create_mirror_view(d_active_ids_);
-            d_tile_uh_    = View2D<float>("gale.haz.tile_uh", new_cap, HazardTile500m::SUB_N2);
+            d_tile_uh_    = View2D<float>("ffsl.haz.tile_uh", new_cap, HazardTile500m::SUB_N2);
             h_tile_uh_    = Kokkos::create_mirror_view(d_tile_uh_);
-            d_tile_of_    = View2D<float>("gale.haz.tile_of", new_cap, HazardTile500m::SUB_N2);
+            d_tile_of_    = View2D<float>("ffsl.haz.tile_of", new_cap, HazardTile500m::SUB_N2);
             h_tile_of_    = Kokkos::create_mirror_view(d_tile_of_);
         }
 
@@ -1284,11 +1284,11 @@ HazardCanvasMemoryReport SparseHazardCanvas500m::memory_report() const {
 }
 
 // =============================================================================
-// 2. GaleHailTracker Implementation
+// 2. FfslHailTracker Implementation
 // =============================================================================
-GaleHailTracker::GaleHailTracker(const HailTrackerConfig& cfg) : cfg_(cfg) {}
+FfslHailTracker::FfslHailTracker(const HailTrackerConfig& cfg) : cfg_(cfg) {}
 
-void GaleHailTracker::clear() {
+void FfslHailTracker::clear() {
     particles_.clear();
     fallen_.clear();
     seed_counter_      = 0;
@@ -1299,7 +1299,7 @@ void GaleHailTracker::clear() {
     max_sfc_diam_mm_   = 0.0;
 }
 
-void GaleHailTracker::add_embryo(double x_m, double y_m, double z_m, double diam_mm) {
+void FfslHailTracker::add_embryo(double x_m, double y_m, double z_m, double diam_mm) {
     if (particles_.size() >= cfg_.max_particles) return;
     HailParticle p;
     p.x_m        = x_m;
@@ -1317,7 +1317,7 @@ void GaleHailTracker::add_embryo(double x_m, double y_m, double z_m, double diam
     max_aloft_diam_mm_ = std::max(max_aloft_diam_mm_, diam_mm);
 }
 
-size_t GaleHailTracker::seed_embryos(const Grid& grid, const ReferenceState& ref,
+size_t FfslHailTracker::seed_embryos(const Grid& grid, const ReferenceState& ref,
                                      const State& state, int ens_idx) {
     if (particles_.size() >= cfg_.max_particles) return 0;
     const int nx = grid.cfg.nx;
@@ -1333,12 +1333,12 @@ size_t GaleHailTracker::seed_embryos(const Grid& grid, const ReferenceState& ref
     if (max_cells_needed <= 0) return 0;
 
     if (d_seed_count_.extent(0) != 1) {
-        d_seed_count_ = View1D<int>("gale.hail.seed_count", 1);
+        d_seed_count_ = View1D<int>("ffsl.hail.seed_count", 1);
         h_seed_count_ = Kokkos::create_mirror_view(d_seed_count_);
     }
     const int init_cap = std::min(4096, max_cells_needed);
     if (static_cast<int>(d_seed_cands_.extent(0)) < init_cap) {
-        d_seed_cands_ = View1D<detail::HailSeedCandidate>("gale.hail.seed_cands", init_cap);
+        d_seed_cands_ = View1D<detail::HailSeedCandidate>("ffsl.hail.seed_cands", init_cap);
         h_seed_cands_ = Kokkos::create_mirror_view(d_seed_cands_);
     }
 
@@ -1356,7 +1356,7 @@ size_t GaleHailTracker::seed_embryos(const Grid& grid, const ReferenceState& ref
     // Grow compact candidate buffer once if active storm exceeds initial 4096-cell capacity
     if (total_found > cap && cap < max_cells_needed) {
         const int new_cap = std::min(total_found, max_cells_needed);
-        d_seed_cands_ = View1D<detail::HailSeedCandidate>("gale.hail.seed_cands", new_cap);
+        d_seed_cands_ = View1D<detail::HailSeedCandidate>("ffsl.hail.seed_cands", new_cap);
         h_seed_cands_ = Kokkos::create_mirror_view(d_seed_cands_);
         cap = new_cap;
         launch_find_seed_candidates(
@@ -1432,7 +1432,7 @@ size_t GaleHailTracker::seed_embryos(const Grid& grid, const ReferenceState& ref
     return newly_seeded;
 }
 
-size_t GaleHailTracker::step(const Grid& grid, const ReferenceState& ref, const State& state,
+size_t FfslHailTracker::step(const Grid& grid, const ReferenceState& ref, const State& state,
                              double dt, SparseHazardCanvas500m& canvas, int ens_idx) {
     if (particles_.empty() || dt <= 0.0) return 0;
 
@@ -1454,9 +1454,9 @@ size_t GaleHailTracker::step(const Grid& grid, const ReferenceState& ref, const 
     const int np_i  = static_cast<int>(np);
     if (d_particles_.extent(0) < np) {
         const size_t new_cap = std::max(np, std::max<size_t>(256u, d_particles_.extent(0) * 2u));
-        d_particles_ = View1D<detail::HailParticleDev>("gale.hail.particles", new_cap);
+        d_particles_ = View1D<detail::HailParticleDev>("ffsl.hail.particles", new_cap);
         h_particles_ = Kokkos::create_mirror_view(d_particles_);
-        d_step_out_  = View1D<detail::HailStepOutput>("gale.hail.step_out", new_cap);
+        d_step_out_  = View1D<detail::HailStepOutput>("ffsl.hail.step_out", new_cap);
         h_step_out_  = Kokkos::create_mirror_view(d_step_out_);
     }
 
@@ -1545,7 +1545,7 @@ size_t GaleHailTracker::step(const Grid& grid, const ReferenceState& ref, const 
     return step_fallen;
 }
 
-size_t GaleHailTracker::active_count() const {
+size_t FfslHailTracker::active_count() const {
     size_t c = 0;
     for (const auto& p : particles_) {
         if (p.active) ++c;
@@ -1664,11 +1664,11 @@ void compute_streamwise_ingestion_0_1km(const Grid& grid, const ReferenceState& 
     }
 }
 
-void GaleVorticityBudget::clear() {
+void FfslVorticityBudget::clear() {
     parcels_.clear();
 }
 
-void GaleVorticityBudget::seed_parcels(const std::vector<std::array<double, 3>>& xyz_list,
+void FfslVorticityBudget::seed_parcels(const std::vector<std::array<double, 3>>& xyz_list,
                                        const Grid& grid, const ReferenceState& ref,
                                        const State& state, double u_storm, double v_storm,
                                        int ens_idx) {
@@ -1727,7 +1727,7 @@ void GaleVorticityBudget::seed_parcels(const std::vector<std::array<double, 3>>&
     }
 }
 
-void GaleVorticityBudget::seed_box(const Grid& grid, const ReferenceState& ref, const State& state,
+void FfslVorticityBudget::seed_box(const Grid& grid, const ReferenceState& ref, const State& state,
                                    double x_min_m, double x_max_m,
                                    double y_min_m, double y_max_m,
                                    double z_min_m, double z_max_m,
@@ -1751,7 +1751,7 @@ void GaleVorticityBudget::seed_box(const Grid& grid, const ReferenceState& ref, 
     seed_parcels(pts, grid, ref, state, u_storm, v_storm, ens_idx);
 }
 
-void GaleVorticityBudget::step(const Grid& grid, const ReferenceState& ref, const ModelConfig& mcfg,
+void FfslVorticityBudget::step(const Grid& grid, const ReferenceState& ref, const ModelConfig& mcfg,
                                const State& state, double dt,
                                double u_storm, double v_storm, int ens_idx) {
     if (parcels_.empty() || dt <= 0.0) return;
@@ -1960,7 +1960,7 @@ void GaleVorticityBudget::step(const Grid& grid, const ReferenceState& ref, cons
     const double h_dt = dt / static_cast<double>(n_sub);
 
     Kokkos::parallel_for(
-        "gale.vort_budget_rk2",
+        "ffsl.vort_budget_rk2",
         Kokkos::RangePolicy<HostExecSpace>(0, static_cast<int>(parcels_.size())),
         [&](int idx) {
             VorticityParcel& vp = parcels_[static_cast<size_t>(idx)];
@@ -2046,4 +2046,4 @@ void GaleVorticityBudget::step(const Grid& grid, const ReferenceState& ref, cons
         });
 }
 
-}  // namespace echo::gale
+}  // namespace echo::ffsl

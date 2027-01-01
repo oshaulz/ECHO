@@ -129,8 +129,9 @@ bool parse_dycore_type(const std::string& raw, DycoreType& out) {
         out = DycoreType::RK3Hevi;
         return true;
     }
-    if (v == "gale" || v == "echo" || v == "echo_gale" || v == "echo-gale" || v == "1") {
-        out = DycoreType::GALE;
+    if (v == "ffsl" || v == "echo" || v == "echo_ffsl" || v == "echo-ffsl" || v == "1" ||
+        v == "gale" || v == "echo_gale" || v == "echo-gale") {
+        out = DycoreType::FFSL;
         return true;
     }
     return false;
@@ -212,7 +213,7 @@ bool apply_entry(RunConfig& cfg, const std::string& section_in,
         if (key == "truelat1")            return parse_double(val_raw, cfg.grid.truelat1) || fail_val("number");
         if (key == "truelat2")            return parse_double(val_raw, cfg.grid.truelat2) || fail_val("number");
     } else if (sec == "dynamics") {
-        if (key == "dycore")                      return parse_dycore_type(val_raw, cfg.model.dycore) || fail_val("dycore (gale|rk3_hevi)");
+        if (key == "dycore")                      return parse_dycore_type(val_raw, cfg.model.dycore) || fail_val("dycore (ffsl|rk3_hevi)");
         if (key == "dt")                          return parse_double(val_raw, cfg.model.dt) || fail_val("number");
         if (key == "n_acoustic")                  return parse_int(val_raw, cfg.model.n_acoustic) || fail_val("integer");
         if (key == "div_damp_alpha")              return parse_double(val_raw, cfg.model.div_damp_alpha) || fail_val("number");
@@ -237,8 +238,8 @@ bool apply_entry(RunConfig& cfg, const std::string& section_in,
             cfg.model.spec_nudge_ens_mean_only = !pm;
             return true;
         }
-    } else if (sec == "gale") {
-        auto& g = cfg.model.gale;
+    } else if (sec == "ffsl" || sec == "gale") {
+        auto& g = cfg.model.ffsl;
         if (key == "alpha_si")                 return parse_double(val_raw, g.alpha_si) || fail_val("number");
         if (key == "n_fast_modes")             return parse_int(val_raw, g.n_fast_modes) || fail_val("integer");
         if (key == "cheb_local_sweeps")        return parse_int(val_raw, g.cheb_local_sweeps) || fail_val("integer");
@@ -397,9 +398,9 @@ const char* to_string(BoundaryType bc) {
 const char* to_string(DycoreType dy) {
     switch (dy) {
         case DycoreType::RK3Hevi: return "rk3_hevi";
-        case DycoreType::GALE:    return "gale";
+        case DycoreType::FFSL:    return "ffsl";
     }
-    return "gale";
+    return "ffsl";
 }
 
 const char* to_string(MembersExportMode mode) {
@@ -444,7 +445,7 @@ bool make_preset_config(const std::string& preset_name, RunConfig& out) {
 
     if (name == "hrrr_hrdps_2km") {
         out.grid = GridConfig::hrrr_hrdps_2km(1);
-        out.model.dycore = DycoreType::GALE;
+        out.model.dycore = DycoreType::FFSL;
         out.model.dt = 60.0;
         out.model.n_acoustic = 1;
         out.model.rayleigh_depth = 6000.0;
@@ -460,7 +461,7 @@ bool make_preset_config(const std::string& preset_name, RunConfig& out) {
         out.io.members_mode = MembersExportMode::None;
     } else if (name == "hrrr_conus_2km") {
         out.grid = GridConfig::hrrr_conus_2km(1);
-        out.model.dycore = DycoreType::GALE;
+        out.model.dycore = DycoreType::FFSL;
         out.model.dt = 60.0;
         out.model.n_acoustic = 1;
         out.model.rayleigh_depth = 6000.0;
@@ -476,7 +477,7 @@ bool make_preset_config(const std::string& preset_name, RunConfig& out) {
         out.io.members_mode = MembersExportMode::None;
     } else if (name == "canada_severe_2km") {
         out.grid = GridConfig::canada_severe_2km(1);
-        out.model.dycore = DycoreType::GALE;
+        out.model.dycore = DycoreType::FFSL;
         out.model.dt = 60.0;
         out.model.n_acoustic = 1;
         out.model.rayleigh_depth = 6000.0;
@@ -492,7 +493,7 @@ bool make_preset_config(const std::string& preset_name, RunConfig& out) {
         out.io.members_mode = MembersExportMode::None;
     } else if (name == "ne_pacific_2km") {
         out.grid = GridConfig::ne_pacific_2km(1);
-        out.model.dycore = DycoreType::GALE;
+        out.model.dycore = DycoreType::FFSL;
         out.model.dt = 60.0;
         out.model.n_acoustic = 1;
         out.model.rayleigh_depth = 6000.0;
@@ -508,7 +509,7 @@ bool make_preset_config(const std::string& preset_name, RunConfig& out) {
         out.io.members_mode = MembersExportMode::None;
     } else if (name == "great_lakes_2km") {
         out.grid = GridConfig::great_lakes_2km(16);
-        out.model.dycore = DycoreType::GALE;
+        out.model.dycore = DycoreType::FFSL;
         out.model.dt = 60.0;
         out.model.n_acoustic = 1;
         out.model.enable_sppt = true;
@@ -545,7 +546,7 @@ bool make_preset_config(const std::string& preset_name, RunConfig& out) {
         out.grid.ref_lon = -95.0;
         out.grid.truelat1 = 30.0;
         out.grid.truelat2 = 42.0;
-        out.model.dycore = DycoreType::GALE;
+        out.model.dycore = DycoreType::FFSL;
         out.model.dt = 30.0;
         out.model.n_acoustic = 1;
         out.model.enable_sppt = false;
@@ -566,10 +567,10 @@ bool make_preset_config(const std::string& preset_name, RunConfig& out) {
         out.grid.ref_lon = -79.8;
         out.grid.truelat1 = 41.5;
         out.grid.truelat2 = 46.0;
-        out.model.dycore = DycoreType::GALE;
+        out.model.dycore = DycoreType::FFSL;
         out.model.dt = 60.0;
         out.model.n_acoustic = 1;
-        out.model.gale.ab2_max_vram_gib = 1.0;
+        out.model.ffsl.ab2_max_vram_gib = 1.0;
         out.model.enable_p3_2cat_ice = false;
         out.model.enable_sppt = true;
         out.model.enable_skeb = true;
@@ -581,7 +582,7 @@ bool make_preset_config(const std::string& preset_name, RunConfig& out) {
         out.io.out_profile = OutputProfile::Core;
     } else if (name == "custom") {
         out.grid = GridConfig{};
-        out.model.dycore = DycoreType::GALE;
+        out.model.dycore = DycoreType::FFSL;
         out.model.dt = 60.0;
         out.model.n_acoustic = 1;
     } else {
@@ -753,40 +754,40 @@ bool validate_config(const RunConfig& cfg, std::vector<std::string>& warnings, s
         return false;
     }
 
-    // ECHO-GALE dynamical core validation
-    if (cfg.model.dycore == DycoreType::GALE) {
-        const auto& g = cfg.model.gale;
+    // ECHO semi-implicit FFSL dynamical core validation
+    if (cfg.model.dycore == DycoreType::FFSL) {
+        const auto& g = cfg.model.ffsl;
         if (g.alpha_si < 0.5 || g.alpha_si > 1.0) {
-            err = "gale.alpha_si must be in [0.5, 1.0]";
+            err = "ffsl.alpha_si must be in [0.5, 1.0]";
             return false;
         }
         if (g.n_fast_modes < 1 || g.n_fast_modes > cfg.grid.nz) {
-            err = "gale.n_fast_modes must be in [1, grid.nz]";
+            err = "ffsl.n_fast_modes must be in [1, grid.nz]";
             return false;
         }
         if (g.cheb_local_sweeps < 1 || g.cheb_outer_iters < 1) {
-            err = "gale.cheb_local_sweeps and gale.cheb_outer_iters must be >= 1";
+            err = "ffsl.cheb_local_sweeps and ffsl.cheb_outer_iters must be >= 1";
             return false;
         }
         if (g.cheb_lmin <= 0.0 || g.cheb_lmax <= g.cheb_lmin) {
-            err = "gale.cheb_lmin must be > 0 and strictly less than gale.cheb_lmax";
+            err = "ffsl.cheb_lmin must be > 0 and strictly less than ffsl.cheb_lmax";
             return false;
         }
         if (g.tucker_eps <= 0.0 || g.tucker_eps >= 1.0) {
-            err = "gale.tucker_eps must be in (0, 1)";
+            err = "ffsl.tucker_eps must be in (0, 1)";
             return false;
         }
         if (g.rh_guard_thresh <= 0.0 || g.rh_guard_thresh > 1.0) {
-            err = "gale.rh_guard_thresh must be in (0, 1]";
+            err = "ffsl.rh_guard_thresh must be in (0, 1]";
             return false;
         }
         if (g.duhamel_window_steps < 1 || g.duhamel_max_strain <= 0.0) {
-            err = "gale.duhamel_window_steps must be >= 1 and gale.duhamel_max_strain > 0";
+            err = "ffsl.duhamel_window_steps must be >= 1 and ffsl.duhamel_max_strain > 0";
             return false;
         }
         if (cfg.grid.enable_horiz_stretch) {
             warnings.push_back(
-                "grid.enable_horiz_stretch is true with dycore='gale'; ECHO-GALE operates on uniform LCC grids.");
+                "grid.enable_horiz_stretch is true with dycore='ffsl'; ECHO FFSL operates on uniform LCC grids.");
         }
     }
 
@@ -850,7 +851,7 @@ std::string serialize_config_toml(const RunConfig& cfg) {
        << "truelat2 = " << std::setprecision(4) << cfg.grid.truelat2 << "\n\n";
 
     os << "[dynamics]\n"
-       << "dycore = \"" << to_string(cfg.model.dycore) << "\"   # gale | rk3_hevi\n"
+       << "dycore = \"" << to_string(cfg.model.dycore) << "\"   # ffsl | rk3_hevi\n"
        << "dt = " << std::setprecision(2) << cfg.model.dt << "\n"
        << "n_acoustic = " << cfg.model.n_acoustic << "\n"
        << "div_damp_alpha = " << std::setprecision(4) << cfg.model.div_damp_alpha << "\n"
@@ -863,8 +864,8 @@ std::string serialize_config_toml(const RunConfig& cfg) {
        << "spectral_nudge_wavelength_m = " << std::setprecision(1) << cfg.model.spectral_nudge_wavelength_m << "\n"
        << "spectral_nudge_tau = " << std::setprecision(1) << cfg.model.spectral_nudge_tau << "\n\n";
 
-    const auto& g = cfg.model.gale;
-    os << "[gale]\n"
+    const auto& g = cfg.model.ffsl;
+    os << "[ffsl]\n"
        << "alpha_si = " << std::setprecision(3) << g.alpha_si << "\n"
        << "n_fast_modes = " << g.n_fast_modes << "\n"
        << "cheb_local_sweeps = " << g.cheb_local_sweeps << "\n"
@@ -1009,24 +1010,24 @@ ConfigMemoryEstimate estimate_config_memory_mb(const RunConfig& cfg) {
 
     // 4. Dycore + Solver device workspace
     double dycore_b = 0.0;
-    if (cfg.model.dycore == DycoreType::GALE) {
-        const int n_fast = std::max(1, std::min(cfg.grid.nz, cfg.model.gale.n_fast_modes));
-        // Gale3DDycore: rho_dry_(FP64, per-member) + pre-physics snapshots (n_ens>1) + shared 1-member scratch (36 B/cell)
-        const double gale_rho_b   = ne * c_int1 * b_f64;
-        const double gale_pre_b   = (cfg.grid.n_ens > 1)
+    if (cfg.model.dycore == DycoreType::FFSL) {
+        const int n_fast = std::max(1, std::min(cfg.grid.nz, cfg.model.ffsl.n_fast_modes));
+        // Ffsl3DDycore: rho_dry_(FP64, per-member) + pre-physics snapshots (n_ens>1) + shared 1-member scratch (36 B/cell)
+        const double ffsl_rho_b   = ne * c_int1 * b_f64;
+        const double ffsl_pre_b   = (cfg.grid.n_ens > 1)
                                         ? (1.0 + (cfg.model.enable_microphysics ? 1.0 : 0.0)) * ne * c_tot1 * b_real
                                         : 0.0;
-        const double gale_scr_b   = c_int1 * (5.0 * b_real + 2.0 * b_f64);
-        // Gale3DHelmholtz (shared across members): 2 FP32 vertical metric arrays (wv, wv_g2; z_s/wm/wxf/wyf are 0-VRAM SLEVE functors!) + 3 FP32 outer Cheb scratch + FP32 2D MG
+        const double ffsl_scr_b   = c_int1 * (5.0 * b_real + 2.0 * b_f64);
+        // Ffsl3DHelmholtz (shared across members): 2 FP32 vertical metric arrays (wv, wv_g2; z_s/wm/wxf/wyf are 0-VRAM SLEVE functors!) + 3 FP32 outer Cheb scratch + FP32 2D MG
         const double helm_3d_b    = c_int1 * (2.0 * b_f32 + 3.0 * b_f32);
         const double helm_mg2d_b  = cols_1 * static_cast<double>(n_fast) * (8.0 / 3.0) * b_f32;
         double hazard_500m_b = 0.0;
-        if (cfg.model.gale.enable_hazards) {
+        if (cfg.model.ffsl.enable_hazards) {
             const double nt_x = std::ceil(nx / 16.0);
             const double nt_y = std::ceil(ny / 16.0);
             hazard_500m_b = ne * nt_x * nt_y * 0.08 * 65536.0;
         }
-        dycore_b = gale_rho_b + gale_pre_b + gale_scr_b + helm_3d_b + helm_mg2d_b + hazard_500m_b;
+        dycore_b = ffsl_rho_b + ffsl_pre_b + ffsl_scr_b + helm_3d_b + helm_mg2d_b + hazard_500m_b;
     } else {
         // RK3-HEVI DycoreWorkspace: per-member (6+3 Real + 6 StorageReal) + shared static HEVI LU (5 Real + 7 SolverReal)
         dycore_b = ne * c_tot1 * (9.0 * b_real + 6.0 * b_stor) + c_tot1 * (5.0 * b_real + 7.0 * b_solv);

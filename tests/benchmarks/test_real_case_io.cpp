@@ -2,9 +2,9 @@
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
 #include "dynamics/dycore.hpp"
-#include "dynamics/gale/gale_3d.hpp"
-#include "dynamics/gale/gale_da.hpp"
-#include "dynamics/gale/gale_helmholtz_3d.hpp"
+#include "dynamics/ffsl/ffsl_3d.hpp"
+#include "dynamics/ffsl/ffsl_da.hpp"
+#include "dynamics/ffsl/ffsl_helmholtz_3d.hpp"
 #include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
 #include "ensemble/stochastic.hpp"
@@ -436,7 +436,7 @@ int main(int argc, char* argv[]) {
                   "SurfaceOI 1500m elevation barrier blocked valley-to-peak bleed");
         }
 
-        // 8. Wave 2 Skill Proofs: MRMS MSL, Surface-Relative GOES, Coastal SurfaceOI, Restart Ref Parity, GALE-DA MSL
+        // 8. Wave 2 Skill Proofs: MRMS MSL, Surface-Relative GOES, Coastal SurfaceOI, Restart Ref Parity, FFSL-DA MSL
         // 8A. MRMS 3D MSL height matching over h_topo = 2000 m (skip underground z < z_sfc + 50 m)
         {
             echo::GridConfig mcfg_g = cfg;
@@ -768,7 +768,7 @@ int main(int argc, char* argv[]) {
             std::remove(rst_ref_nc.c_str());
         }
 
-        // 8E. gale_da vs letkf MSL forward-operator parity over h_topo = 1500 m (Theta3D/T3D/U3D/V3D/Qv3D/RadarDBZ)
+        // 8E. ffsl_da vs letkf MSL forward-operator parity over h_topo = 1500 m (Theta3D/T3D/U3D/V3D/Qv3D/RadarDBZ)
         {
             echo::GridConfig dcfg = cfg;
             dcfg.nx = 12; dcfg.ny = 12; dcfg.nz = 20; dcfg.n_ens = 4;
@@ -824,18 +824,18 @@ int main(int argc, char* argv[]) {
                 d_obs[m].value = h_yb(static_cast<int>(m), 0);
             }
 
-            echo::gale::Gale3DHelmholtz helm;
-            echo::gale::MorphLETKFConfig mcfg_da;
+            echo::ffsl::Ffsl3DHelmholtz helm;
+            echo::ffsl::MorphLETKFConfig mcfg_da;
             mcfg_da.max_shift_m = 0.0;
             mcfg_da.refine_iters = 0;
             mcfg_da.enable_continuity_projection = false;
             mcfg_da.enable_hydrostatic_rebalance = false;
-            auto mstats = echo::gale::GaleMorphingLETKF::assimilate(dg, dr, helm, mcfg_da, d_obs, ds);
+            auto mstats = echo::ffsl::FfslMorphingLETKF::assimilate(dg, dr, helm, mcfg_da, d_obs, ds);
             std::cout << std::scientific << std::setprecision(3)
-                      << "  [8E] gale_da vs letkf MSL parity (h_topo=1500 m, 6 3D obs incl RadarDBZ): prior_rmse="
+                      << "  [8E] ffsl_da vs letkf MSL parity (h_topo=1500 m, 6 3D obs incl RadarDBZ): prior_rmse="
                       << mstats.prior_obs_rmse << "\n" << std::fixed;
             check(std::isfinite(mstats.prior_obs_rmse) && mstats.prior_obs_rmse < 1.0e-2,
-                  "Wave 2 (8E): gale_da and letkf 3D/RadarDBZ forward operators agree in MSL over 1500 m terrain");
+                  "Wave 2 (8E): ffsl_da and letkf 3D/RadarDBZ forward operators agree in MSL over 1500 m terrain");
         }
 
         // ---------------------------------------------------------------------
@@ -1422,10 +1422,10 @@ int main(int argc, char* argv[]) {
             }
 
             echo::ModelConfig hmcfg;
-            hmcfg.dycore = echo::DycoreType::GALE;
+            hmcfg.dycore = echo::DycoreType::FFSL;
             hmcfg.dt = 60.0;
-            hmcfg.gale.n_fast_modes = 8;
-            echo::gale::Gale3DDycore hdyc(hg, hr, hmcfg, hmcfg.gale);
+            hmcfg.ffsl.n_fast_modes = 8;
+            echo::ffsl::Ffsl3DDycore hdyc(hg, hr, hmcfg, hmcfg.ffsl);
 
             auto compute_dry_mass = [&]() -> double {
                 auto h_rhob = hr.host_rho_bar();
@@ -1524,7 +1524,7 @@ int main(int argc, char* argv[]) {
             Kokkos::deep_copy(es.v, echo::Real(1.0));
             echo::ensemble::StochasticEngine::add_ic_perturbations(
                 eg, es, echo::Real(0.8), echo::Real(1.5), echo::Real(0.0006), 20260717ULL, 5);
-            echo::gale::hydrostatic_terrain_rebalance(eg, er, es, true);
+            echo::ffsl::hydrostatic_terrain_rebalance(eg, er, es, true);
 
             const std::string ens_nc = "/tmp/echo_gridded_da_9d.nc";
             {
@@ -1619,10 +1619,10 @@ int main(int argc, char* argv[]) {
             snapshot_field(es.qv, ecfg.nz, ecfg.ny, ecfg.nx, qv_mn0, qv_p0);
 
             echo::ModelConfig emcfg;
-            emcfg.dycore = echo::DycoreType::GALE;
+            emcfg.dycore = echo::DycoreType::FFSL;
             emcfg.dt = 60.0;
-            emcfg.gale.n_fast_modes = 8;
-            echo::gale::Gale3DDycore edyc(eg, er, emcfg, emcfg.gale);
+            emcfg.ffsl.n_fast_modes = 8;
+            echo::ffsl::Ffsl3DDycore edyc(eg, er, emcfg, emcfg.ffsl);
 
             echo::io::GriddedDAConfig egcfg;
             egcfg.enable_helmholtz_project = true;
@@ -2432,17 +2432,17 @@ int main(int argc, char* argv[]) {
             Kokkos::deep_copy(ls.w, h_w);
 
             echo::ModelConfig mcfg_lh;
-            mcfg_lh.dycore = echo::DycoreType::GALE;
+            mcfg_lh.dycore = echo::DycoreType::FFSL;
             mcfg_lh.enable_microphysics = false;
             mcfg_lh.enable_pbl_tke = false;
             mcfg_lh.enable_surface = false;
             mcfg_lh.enable_radiation = false;
             mcfg_lh.enable_sppt = false;
             mcfg_lh.enable_skeb = false;
-            echo::GaleSettings gcfg_lh;
+            echo::FfslSettings gcfg_lh;
             gcfg_lh.enable_hazards = false;
             gcfg_lh.n_fast_modes = std::min(lcfg.nz, 8);
-            echo::gale::Gale3DDycore dyc_lh(lg, lr, mcfg_lh, gcfg_lh);
+            echo::ffsl::Ffsl3DDycore dyc_lh(lg, lr, mcfg_lh, gcfg_lh);
             dyc_lh.import_from_state(ls);
             auto h_rho_pre = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dyc_lh.rho_dry());
 
@@ -2563,7 +2563,7 @@ int main(int argc, char* argv[]) {
                             max_pip_diff = std::max(max_pip_diff,
                                 std::abs(static_cast<double>(h_pip_after(e, k, j, i))));
                 }
-            // Verify one coupled GALE step after LH-IAU preserves exact dry mass conservation
+            // Verify one coupled FFSL step after LH-IAU preserves exact dry mass conservation
             dyc_lh.invalidate_halos();
             dyc_lh.step(ls, 60.0);
             const double dry_mass_drift = std::abs(dyc_lh.last_stats().dry_mass_rel_drift);
@@ -2915,7 +2915,7 @@ int main(int argc, char* argv[]) {
             // 12D. Audit Pass 1 Regression Suite (BUG-DA-1, BUG-DA-2, BUG-IO-1, BUG-IO-2)
             {
                 // 12D-1 (BUG-DA-1): Barotropic Psfc increment survives hydrostatic_rebalance=true
-                //        and gale::hydrostatic_terrain_rebalance(..., anchor_surface=true) on 20 km domain
+                //        and ffsl::hydrostatic_terrain_rebalance(..., anchor_surface=true) on 20 km domain
                 echo::GridConfig bcfg = cfg;
                 bcfg.nx = 8; bcfg.ny = 8; bcfg.nz = 20; bcfg.n_ens = 8;
                 bcfg.dx = 4000.0; bcfg.dy = 4000.0; bcfg.z_top = 20000.0;
@@ -2965,26 +2965,26 @@ int main(int argc, char* argv[]) {
                 for (int e = 0; e < bcfg.n_ens; ++e) pi0_mean_post += static_cast<double>(h_pip_post(e, 0, jcb, icb));
                 pi0_mean_post /= bcfg.n_ens;
 
-                // Also verify gale::hydrostatic_terrain_rebalance(..., anchor_surface=true) preserves pi0
-                echo::gale::hydrostatic_terrain_rebalance(bg, br, bs, true, true);
-                auto h_pip_gale = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bs.pi_p);
-                double pi0_mean_gale = 0.0;
-                for (int e = 0; e < bcfg.n_ens; ++e) pi0_mean_gale += static_cast<double>(h_pip_gale(e, 0, jcb, icb));
-                pi0_mean_gale /= bcfg.n_ens;
+                // Also verify ffsl::hydrostatic_terrain_rebalance(..., anchor_surface=true) preserves pi0
+                echo::ffsl::hydrostatic_terrain_rebalance(bg, br, bs, true, true);
+                auto h_pip_ffsl = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, bs.pi_p);
+                double pi0_mean_ffsl = 0.0;
+                for (int e = 0; e < bcfg.n_ens; ++e) pi0_mean_ffsl += static_cast<double>(h_pip_ffsl(e, 0, jcb, icb));
+                pi0_mean_ffsl /= bcfg.n_ens;
 
                 std::cout << std::fixed << std::setprecision(4)
                           << "  [12D-1] BUG-DA-1 Barotropic Psfc (rebal=true, z_top=20km): psfc_cnt="
                           << st_b.assimilated_psfc << " | RMSE " << std::setprecision(2)
                           << st_b.prior_rmse << "->" << st_b.posterior_rmse
                           << " Pa | pi0=" << std::setprecision(6) << pi0_mean_post
-                          << " (gale=" << pi0_mean_gale << ", truth=-0.000500)\n";
+                          << " (ffsl=" << pi0_mean_ffsl << ", truth=-0.000500)\n";
                 check(st_b.assimilated_psfc == 1 && st_b.posterior_rmse < 0.25 * st_b.prior_rmse &&
                           std::abs(pi0_mean_post - (-0.0005)) < 3.0e-4 &&
-                          std::abs(pi0_mean_gale - pi0_mean_post) < 1.0e-6,
-                      "Audit Pass 1 (12D-1): Barotropic Psfc increment survives hydrostatic_rebalance=true & gale_da");
+                          std::abs(pi0_mean_ffsl - pi0_mean_post) < 1.0e-6,
+                      "Audit Pass 1 (12D-1): Barotropic Psfc increment survives hydrostatic_rebalance=true & ffsl_da");
 
-                // 12D-2 (BUG-DA-2): Cold-anvil T_k ~ 223 K RadarDBZ parity across diagnostics, letkf, & gale_da
-                // 12D-3 (BUG-IO-1): W3D MSL coordinate parity over 1500 m terrain across letkf & gale_da
+                // 12D-2 (BUG-DA-2): Cold-anvil T_k ~ 223 K RadarDBZ parity across diagnostics, letkf, & ffsl_da
+                // 12D-3 (BUG-IO-1): W3D MSL coordinate parity over 1500 m terrain across letkf & ffsl_da
                 echo::GridConfig mcfg_t = cfg;
                 mcfg_t.nx = 8; mcfg_t.ny = 8; mcfg_t.nz = 16; mcfg_t.n_ens = 2;
                 mcfg_t.dx = 2000.0; mcfg_t.dy = 2000.0; mcfg_t.z_top = 15000.0;
@@ -3069,30 +3069,30 @@ int main(int argc, char* argv[]) {
                     }
                 }
 
-                // Verify gale_da MemberObsCache agrees bit-for-bit with letkf for BOTH RadarDBZ(T_k) & W3D(MSL)
+                // Verify ffsl_da MemberObsCache agrees bit-for-bit with letkf for BOTH RadarDBZ(T_k) & W3D(MSL)
                 parity_obs[0].value = static_cast<echo::Real>(dbz_letkf);
                 parity_obs[1].value = static_cast<echo::Real>(w3d_letkf);
-                echo::gale::Gale3DHelmholtz helm_p;
-                echo::gale::MorphLETKFConfig mc_p;
+                echo::ffsl::Ffsl3DHelmholtz helm_p;
+                echo::ffsl::MorphLETKFConfig mc_p;
                 mc_p.max_shift_m = 0.0;
                 mc_p.refine_iters = 0;
                 mc_p.enable_continuity_projection = false;
                 mc_p.enable_hydrostatic_rebalance = false;
-                auto mst_p = echo::gale::GaleMorphingLETKF::assimilate(mg, mr, helm_p, mc_p, parity_obs, ms);
+                auto mst_p = echo::ffsl::FfslMorphingLETKF::assimilate(mg, mr, helm_p, mc_p, parity_obs, ms);
 
                 std::cout << std::fixed << std::setprecision(3)
                           << "  [12D-2] BUG-DA-2 Cold-Anvil dBZ(223K): letkf=" << dbz_letkf
                           << " diag=" << dbz_diag_cold << " (7-arg=" << dbz_diag_warm
-                          << ", shift=" << (dbz_letkf - dbz_diag_warm) << " dB) | gale_da_rmse="
+                          << ", shift=" << (dbz_letkf - dbz_diag_warm) << " dB) | ffsl_da_rmse="
                           << std::scientific << mst_p.prior_obs_rmse << std::fixed << "\n"
                           << "  [12D-3] BUG-IO-1 W3D MSL (h_topo=1500m, z=4500m MSL): letkf=" << w3d_letkf
                           << " exact=" << w3d_msl_exact << " m/s\n";
                 check(std::abs(dbz_letkf - dbz_diag_cold) < 1.0e-2 &&
                           (dbz_diag_warm - dbz_letkf) > 8.0 &&
                           mst_p.prior_obs_rmse < 1.0e-2,
-                      "Audit Pass 1 (12D-2): Cold-anvil RadarDBZ(T_k) matches diagnostics in letkf & gale_da");
+                      "Audit Pass 1 (12D-2): Cold-anvil RadarDBZ(T_k) matches diagnostics in letkf & ffsl_da");
                 check(std::abs(w3d_letkf - w3d_msl_exact) < 1.0e-3 && mst_p.prior_obs_rmse < 1.0e-2,
-                      "Audit Pass 1 (12D-3): W3D uses MSL over 1500 m terrain identically in letkf & gale_da");
+                      "Audit Pass 1 (12D-3): W3D uses MSL over 1500 m terrain identically in letkf & ffsl_da");
 
                 // 12D-4 (BUG-IO-2): load_obs_csv preserves below-sea-level Psfc elevation (e.g. -69 m)
                 const std::string bsl_csv = "/tmp/echo_test_bsl_psfc.csv";
@@ -3373,10 +3373,10 @@ int main(int argc, char* argv[]) {
                 eval_front_rmse(fs_bg, ps_pre, th_pre, v_pre);
 
                 echo::ModelConfig fmcfg;
-                fmcfg.dycore = echo::DycoreType::GALE;
+                fmcfg.dycore = echo::DycoreType::FFSL;
                 fmcfg.dt = 60.0;
-                fmcfg.gale.n_fast_modes = std::min(fcfg.nz, 8);
-                echo::gale::Gale3DDycore fdyc(fg, fr, fmcfg, fmcfg.gale);
+                fmcfg.ffsl.n_fast_modes = std::min(fcfg.nz, 8);
+                echo::ffsl::Ffsl3DDycore fdyc(fg, fr, fmcfg, fmcfg.ffsl);
 
                 echo::io::Balanced3DVarConfig vcfg_f;
                 vcfg_f.max_cg_iters    = 80;
@@ -3697,17 +3697,17 @@ int main(int argc, char* argv[]) {
                 Kokkos::deep_copy(ls.w, h_w);
 
                 echo::ModelConfig mcfg_cp;
-                mcfg_cp.dycore = echo::DycoreType::GALE;
+                mcfg_cp.dycore = echo::DycoreType::FFSL;
                 mcfg_cp.enable_microphysics = false;
                 mcfg_cp.enable_pbl_tke = false;
                 mcfg_cp.enable_surface = false;
                 mcfg_cp.enable_radiation = false;
                 mcfg_cp.enable_sppt = false;
                 mcfg_cp.enable_skeb = false;
-                echo::GaleSettings gcfg_cp;
+                echo::FfslSettings gcfg_cp;
                 gcfg_cp.enable_hazards = false;
                 gcfg_cp.n_fast_modes = std::min(lcfg.nz, 8);
-                echo::gale::Gale3DDycore dyc_cp(lg, lr, mcfg_cp, gcfg_cp);
+                echo::ffsl::Ffsl3DDycore dyc_cp(lg, lr, mcfg_cp, gcfg_cp);
                 dyc_cp.import_from_state(ls);
                 auto h_rho0 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, dyc_cp.rho_dry());
 
@@ -3894,11 +3894,11 @@ int main(int argc, char* argv[]) {
                 echo::ReferenceState pr(pg);
                 pr.init_constant_N(pg, 290.0, 0.01);
                 echo::ModelConfig pmcfg;
-                pmcfg.dycore = echo::DycoreType::GALE;
+                pmcfg.dycore = echo::DycoreType::FFSL;
                 pmcfg.dt = 60.0;
                 pmcfg.enable_microphysics = true;
-                pmcfg.gale.n_fast_modes = 8;
-                echo::gale::Gale3DDycore pdyc(pg, pr, pmcfg, pmcfg.gale);
+                pmcfg.ffsl.n_fast_modes = 8;
+                echo::ffsl::Ffsl3DDycore pdyc(pg, pr, pmcfg, pmcfg.ffsl);
 
                 echo::State ps_std(pcfg), ps_ext(pcfg);
                 ps_std.init_moisture_from_ref(pr);
@@ -3929,8 +3929,8 @@ int main(int argc, char* argv[]) {
                 Kokkos::deep_copy(ps_ext.pi_p, ps_std.pi_p);
                 Kokkos::deep_copy(ps_ext.qv, ps_std.qv);
 
-                echo::gale::sturm_liouville_continuity_project(pg, pr, pdyc.helmholtz(), ps_std, 60.0);
-                echo::gale::sturm_liouville_continuity_project(
+                echo::ffsl::sturm_liouville_continuity_project(pg, pr, pdyc.helmholtz(), ps_std, 60.0);
+                echo::ffsl::sturm_liouville_continuity_project(
                     pg, pr, pdyc.helmholtz(), ps_ext, 60.0, &pdyc.scratch_rhs(), &pdyc.scratch_dphi());
 
                 auto hu1 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ps_std.u);
@@ -3964,7 +3964,7 @@ int main(int argc, char* argv[]) {
                     Kokkos::deep_copy(ps_jet.u, echo::Real(60.0));
                     Kokkos::deep_copy(ps_jet.v, echo::Real(30.0));
                     Kokkos::deep_copy(ps_jet.w, echo::Real(0.0));
-                    auto pst_jet = echo::gale::sturm_liouville_continuity_project(
+                    auto pst_jet = echo::ffsl::sturm_liouville_continuity_project(
                         pg, pr, pdyc.helmholtz(), ps_jet, 60.0, &pdyc.scratch_rhs(), &pdyc.scratch_dphi());
                     auto huj = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ps_jet.u);
                     auto hvj = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, ps_jet.v);
@@ -4112,11 +4112,11 @@ int main(int argc, char* argv[]) {
                 echo::ReferenceState br(bg);
                 br.init_constant_N(bg, 290.0, 0.01);
                 echo::ModelConfig bmcfg;
-                bmcfg.dycore = echo::DycoreType::GALE;
+                bmcfg.dycore = echo::DycoreType::FFSL;
                 bmcfg.dt = 60.0;
                 bmcfg.enable_microphysics = true;
-                bmcfg.gale.n_fast_modes = 8;
-                echo::gale::Gale3DDycore bdyc(bg, br, bmcfg, bmcfg.gale);
+                bmcfg.ffsl.n_fast_modes = 8;
+                echo::ffsl::Ffsl3DDycore bdyc(bg, br, bmcfg, bmcfg.ffsl);
 
                 echo::State bs(bcfg);
                 bs.init_moisture_from_ref(br);
@@ -5712,8 +5712,8 @@ int main(int argc, char* argv[]) {
                     }
                     echo::ReferenceState rref(rgrid);
                     rref.init_constant_N(rgrid, 290.0, 0.01);
-                    echo::gale::Gale3DHelmholtz rhelm;
-                    echo::gale::GaleSettings rset;
+                    echo::ffsl::Ffsl3DHelmholtz rhelm;
+                    echo::ffsl::FfslSettings rset;
                     rset.cheb_outer_iters = 10;
                     rhelm.init_from_echo_grid(rgrid, rref, 180.0, 0.0, 0.0, rset);
 
@@ -6312,10 +6312,10 @@ int main(int argc, char* argv[]) {
                         nc_close(ncid);
                     }
                     echo::ModelConfig mcfg15;
-                    mcfg15.dycore = echo::DycoreType::GALE;
+                    mcfg15.dycore = echo::DycoreType::FFSL;
                     mcfg15.dt = 60.0;
-                    mcfg15.gale.n_fast_modes = 8;
-                    echo::gale::Gale3DDycore dyc15(gg15, gr15, mcfg15, mcfg15.gale);
+                    mcfg15.ffsl.n_fast_modes = 8;
+                    echo::ffsl::Ffsl3DDycore dyc15(gg15, gr15, mcfg15, mcfg15.ffsl);
                     echo::io::GriddedDAConfig gda_cfg15;
                     gda_cfg15.enable_helmholtz_project = true;
                     echo::io::GriddedDAStats gst15{};
@@ -6377,10 +6377,10 @@ int main(int argc, char* argv[]) {
                          static_cast<int>(echo::da::ObsType::U3D), echo::Real(0.0)}
                     };
                     echo::ModelConfig vmcfg;
-                    vmcfg.dycore = echo::DycoreType::GALE;
+                    vmcfg.dycore = echo::DycoreType::FFSL;
                     vmcfg.dt = 60.0;
-                    vmcfg.gale.n_fast_modes = 8;
-                    echo::gale::Gale3DDycore vdyc(vg, vr, vmcfg, vmcfg.gale);
+                    vmcfg.ffsl.n_fast_modes = 8;
+                    echo::ffsl::Ffsl3DDycore vdyc(vg, vr, vmcfg, vmcfg.ffsl);
                     const int n_llj = echo::io::apply_balanced_3dvar_deterministic(
                         vg, vr, llj_obs, vs, &vdyc.helmholtz(), vcfg15);
                     auto h_uv  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, vs.u);
@@ -9037,8 +9037,8 @@ int main(int argc, char* argv[]) {
                         hr1.init_constant_N(hg1, 290.0, 0.01);
                         hr2.init_constant_N(hg2, 290.0, 0.01);
 
-                        echo::gale::Gale3DHelmholtz hhelm1, hhelm2;
-                        echo::gale::GaleSettings hset;
+                        echo::ffsl::Ffsl3DHelmholtz hhelm1, hhelm2;
+                        echo::ffsl::FfslSettings hset;
                         hset.cheb_outer_iters = 8;
                         hhelm1.init_from_echo_grid(hg1, hr1, 30.0, 0.0, 0.0, hset);
                         hhelm2.init_from_echo_grid(hg2, hr2, 30.0, 0.0, 0.0, hset);

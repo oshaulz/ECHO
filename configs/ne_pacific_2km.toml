@@ -1,4 +1,4 @@
-# ECHO (ECHO-GALE) NE Pacific / West Coast Atmospheric River 2 km Configuration
+# ECHO (FFSL) NE Pacific / West Coast Atmospheric River 2 km Configuration
 # Domain: 2048 x 1792 x 60 uniform 2 km LCC (4,096 x 3,584 km, 220.2M cells, z_top = 32 km)
 # Covers Gulf of Alaska, BC/WA/OR/CA/Baja, Western Rockies/Southwest, and ~2,500 km upstream NE Pacific AR moisture fetch.
 # Usage:
@@ -13,7 +13,7 @@ out_interval_s = 3600.0
 rng_seed = 424242
 
 [dynamics]
-dycore = "gale"
+dycore = "ffsl"
 dt = 60.0
 n_acoustic = 1
 rayleigh_depth = 6000.0
@@ -24,7 +24,7 @@ enable_spectral_nudging = true
 spectral_nudge_wavelength_m = 2_000_000.0
 spectral_nudge_tau = 10800.0
 
-[gale]
+[ffsl]
 alpha_si = 0.55
 n_fast_modes = 15
 cheb_local_sweeps = 6

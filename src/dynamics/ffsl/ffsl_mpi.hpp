@@ -3,22 +3,22 @@
 #include "core/mpi_halo.hpp"
 #include "core/state.hpp"
 #include "core/types.hpp"
-#include "dynamics/gale/gale_types.hpp"
+#include "dynamics/ffsl/ffsl_types.hpp"
 
 #include <algorithm>
 #include <vector>
 
-namespace echo::gale {
+namespace echo::ffsl {
 
-// Lightweight 2D tile-aligned MPI halo exchange wrapper for ECHO-GALE.
+// Lightweight 2D tile-aligned MPI halo exchange wrapper for ECHO FFSL.
 // Wraps echo::mpi::DomainDecomp for:
 //   1. 4D batched State halo exchanges (dynamics + P3 hydrometeors)
 //   2. 2D fast-mode multigrid plane halo exchanges (for global Yukawa modes m < n_fast_modes)
 //   3. Global reductions (conservation audits & diagnostics)
 // Compiles cleanly with zero MPI dependency when ECHO_ENABLE_MPI=0 (1x1 local rank no-op).
-class GaleMpiHalo {
+class FfslMpiHalo {
 public:
-    GaleMpiHalo() = default;
+    FfslMpiHalo() = default;
 
     // Initialize 2D Cartesian decomposition from global GridConfig -> returns local subdomain GridConfig.
     GridConfig init(const GridConfig& global_cfg, int px_req = 0, int py_req = 0, bool gpu_aware = true) {
@@ -53,7 +53,7 @@ public:
                 static_cast<int>(u_tmp_.extent(1)) != state.nz ||
                 static_cast<int>(u_tmp_.extent(2)) != state.ny_tot ||
                 static_cast<int>(u_tmp_.extent(3)) != state.nx_tot) {
-                u_tmp_ = View4D<Real>("gale_mpi.u_tmp", state.n_ens, state.nz, state.ny_tot, state.nx_tot);
+                u_tmp_ = View4D<Real>("ffsl_mpi.u_tmp", state.n_ens, state.nz, state.ny_tot, state.nx_tot);
             }
             Kokkos::deep_copy(ExecSpace(), u_tmp_, u_sub);
             decomp_.exchange_halos_4d(u_tmp_, width);
@@ -68,7 +68,7 @@ public:
                 static_cast<int>(v_tmp_.extent(1)) != state.nz ||
                 static_cast<int>(v_tmp_.extent(2)) != state.ny_tot ||
                 static_cast<int>(v_tmp_.extent(3)) != state.nx_tot) {
-                v_tmp_ = View4D<Real>("gale_mpi.v_tmp", state.n_ens, state.nz, state.ny_tot, state.nx_tot);
+                v_tmp_ = View4D<Real>("ffsl_mpi.v_tmp", state.n_ens, state.nz, state.ny_tot, state.nx_tot);
             }
             Kokkos::deep_copy(ExecSpace(), v_tmp_, v_sub);
             decomp_.exchange_halos_4d(v_tmp_, width);
@@ -142,7 +142,7 @@ public:
             // Pack into a 4D (1, 1, ny_pad, nx_pad) view compatible with DomainDecomp when h == local_cfg_.ng
             // or fall back to physical edge fills on boundary ranks.
             if (h == local_cfg_.ng && nx_loc == local_cfg_.nx && ny_loc == local_cfg_.ny) {
-                View4D<Real> tmp("gale_mpi.mg2d", 1, 1, ny_pad, nx_pad);
+                View4D<Real> tmp("ffsl_mpi.mg2d", 1, 1, ny_pad, nx_pad);
                 auto h_tmp = Kokkos::create_mirror_view(tmp);
                 for (int j = 0; j < ny_pad; ++j) {
                     for (int i = 0; i < nx_pad; ++i) {
@@ -221,4 +221,4 @@ private:
     mutable View4D<Real> v_tmp_;
 };
 
-}  // namespace echo::gale
+}  // namespace echo::ffsl

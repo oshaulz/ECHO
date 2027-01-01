@@ -1,14 +1,14 @@
 #pragma once
 
 #include "core/types.hpp"
-#include "dynamics/gale/gale_types.hpp"
+#include "dynamics/ffsl/ffsl_types.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <functional>
 #include <vector>
 
-namespace echo::gale {
+namespace echo::ffsl {
 
 // =============================================================================
 // 1. Coalesced Catmull-Rom Bicubic Pullback Kernels (2D Periodic & 3D-Ready)
@@ -498,4 +498,4 @@ inline void step_cubic_sl_2d(std::vector<double>& q, int nx, int ny,
     q.swap(q_next);
 }
 
-}  // namespace echo::gale
+}  // namespace echo::ffsl

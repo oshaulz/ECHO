@@ -2,11 +2,11 @@
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
 #include "core/types.hpp"
-#include "dynamics/gale/gale_3d.hpp"
-#include "dynamics/gale/gale_helmholtz_3d.hpp"
-#include "dynamics/gale/gale_qdeim.hpp"
-#include "dynamics/gale/gale_tucker.hpp"
-#include "dynamics/gale/gale_types.hpp"
+#include "dynamics/ffsl/ffsl_3d.hpp"
+#include "dynamics/ffsl/ffsl_helmholtz_3d.hpp"
+#include "dynamics/ffsl/ffsl_qdeim.hpp"
+#include "dynamics/ffsl/ffsl_tucker.hpp"
+#include "dynamics/ffsl/ffsl_types.hpp"
 #include "ensemble/diagnostics.hpp"
 #include "io/snapshot_writer.hpp"
 #include "physics/microphysics/p3.hpp"
@@ -23,7 +23,7 @@
 namespace {
 
 using namespace echo;
-using namespace echo::gale;
+using namespace echo::ffsl;
 
 // =============================================================================
 // Gate 1A: 3-Slab Lossless Integer-Shift Tucker + Pinned-Constant Q-DEIM
@@ -300,11 +300,11 @@ bool run_gate_1b() {
     mcfg.enable_turbulence = false;
     mcfg.enable_microphysics = false;
 
-    GaleSettings gs;
+    FfslSettings gs;
     gs.cheb_outer_iters = 8;
 
     State state(gcfg);
-    Gale3DDycore dycore(grid, ref, mcfg, gs);
+    Ffsl3DDycore dycore(grid, ref, mcfg, gs);
     dycore.set_diff_6th_factor(0.0);
     dycore.reset_mass_baselines(state);
 
@@ -397,7 +397,7 @@ bool run_gate_1c() {
     mcfg.enable_p3_ice = true;
     mcfg.p3_nc0 = 1.0e8;
 
-    GaleSettings gs;
+    FfslSettings gs;
     gs.cheb_outer_iters = 6;
     gs.n_fast_modes = 10;
 
@@ -465,7 +465,7 @@ bool run_gate_1c() {
     auto h_cape0 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, ediag.cape);
     const double init_cape = static_cast<double>(h_cape0(0, gcfg.ng + gcfg.ny / 2, gcfg.ng + gcfg.nx / 2));
 
-    Gale3DDycore dycore(grid, ref, mcfg, gs);
+    Ffsl3DDycore dycore(grid, ref, mcfg, gs);
     dycore.set_tucker_audit_interval(30);
     dycore.reset_mass_baselines(state);
 
@@ -614,7 +614,7 @@ bool run_gate_1d() {
     mcfg.enable_p3_ice = true;
     mcfg.p3_nc0 = 1.0e8;
 
-    GaleSettings gs;
+    FfslSettings gs;
     gs.cheb_outer_iters = 6;
     gs.n_fast_modes = 10;
     gs.enable_qdeim = true;
@@ -655,7 +655,7 @@ bool run_gate_1d() {
     state.lbc.u_tgt.set_constant(10.0f);
     state.lbc.qv_tgt.copy_from("lbc.qv", ref.qv_bar);
 
-    Gale3DDycore dycore(grid, ref, mcfg, gs);
+    Ffsl3DDycore dycore(grid, ref, mcfg, gs);
     dycore.set_tucker_audit_interval(15);
     dycore.reset_mass_baselines(state);
 
@@ -781,7 +781,7 @@ bool run_gate_1e() {
     mcfg.enable_p3_ice = true;
     mcfg.p3_nc0 = 1.0e8;
 
-    GaleSettings gs;
+    FfslSettings gs;
     gs.cheb_outer_iters = 8;
     gs.n_fast_modes = 10;
 
@@ -799,7 +799,7 @@ bool run_gate_1e() {
     state.lbc.pi_p_tgt.set_constant(0.0f);
     state.lbc.qv_tgt.copy_from("lbc.qv", ref.qv_bar);
 
-    Gale3DDycore dycore(grid, ref, mcfg, gs);
+    Ffsl3DDycore dycore(grid, ref, mcfg, gs);
     dycore.reset_mass_baselines(state);
 
     // Integrate 15 simulated minutes (15 steps * 60 s = 900 s)
@@ -898,10 +898,10 @@ bool run_gate_1e() {
     fstate.lbc.pi_p_tgt.copy_from_host("lbc.pip", hf_ptgt);
     fstate.lbc.qv_tgt.copy_from("lbc.qv", fref.qv_bar);
 
-    GaleSettings fgs = gs;
+    FfslSettings fgs = gs;
     fgs.cheb_outer_iters = 5;  // Match operational config (mg_vcycles = 1, 5 outer Cheb iters)
 
-    Gale3DDycore fdycore(fgrid, fref, mcfg, fgs);
+    Ffsl3DDycore fdycore(fgrid, fref, mcfg, fgs);
     fdycore.reset_mass_baselines(fstate);
     fdycore.advance(fstate, 30, mcfg.dt);  // 30 min at dt = 60 s across 20 K front!
     Kokkos::fence();
@@ -985,7 +985,7 @@ bool run_gate_1f() {
     mcfg.enable_p3_ice = true;
     mcfg.p3_nc0 = 1.0e8;
 
-    GaleSettings gs;
+    FfslSettings gs;
     gs.cheb_outer_iters = 6;
     gs.n_fast_modes = 10;
 
@@ -1069,11 +1069,11 @@ bool run_gate_1f() {
     //         dry/tracer mass conservation, strict scalar boundedness, and positive density!
     State state_adv(gcfg);
     seed_divergent_state(state_adv);
-    Gale3DDycore dycore_adv(grid, ref, mcfg, gs);
+    Ffsl3DDycore dycore_adv(grid, ref, mcfg, gs);
     dycore_adv.reset_mass_baselines(state_adv);
 
     const double area = gcfg.dx * gcfg.dy;
-    auto compute_qi_mass = [&](const State& st, const Gale3DDycore& dc,
+    auto compute_qi_mass = [&](const State& st, const Ffsl3DDycore& dc,
                                double& min_qi, double& max_qi,
                                double& min_qr, double& max_qr,
                                double& min_rho, bool& all_fin) {
@@ -1133,7 +1133,7 @@ bool run_gate_1f() {
     // Part 2: Full coupled 10-step run (dt = 60 s) WITH 2M P3 microphysics + Smag + Filter6
     State state_p3(gcfg);
     seed_divergent_state(state_p3);
-    Gale3DDycore dycore_p3(grid, ref, mcfg, gs);
+    Ffsl3DDycore dycore_p3(grid, ref, mcfg, gs);
     dycore_p3.reset_mass_baselines(state_p3);
     dycore_p3.advance(state_p3, 10, mcfg.dt);
     Kokkos::fence();
@@ -1191,7 +1191,7 @@ bool run_gate_1f() {
 
     ModelConfig smcfg = mcfg;
     smcfg.enable_microphysics = false;
-    GaleSettings sgs = gs;
+    FfslSettings sgs = gs;
     sgs.alpha_si = 0.55;
     sgs.cheb_outer_iters = 5;
     sgs.n_fast_modes = 15;
@@ -1240,7 +1240,7 @@ bool run_gate_1f() {
         Kokkos::deep_copy(sstate.u, hs_u);
         Kokkos::deep_copy(sstate.w, hs_w);
     }
-    Gale3DDycore sdycore(sgrid, sref, smcfg, sgs);
+    Ffsl3DDycore sdycore(sgrid, sref, smcfg, sgs);
     sdycore.reset_mass_baselines(sstate);
     sdycore.advance(sstate, 60, smcfg.dt);
     Kokkos::fence();
@@ -1286,7 +1286,7 @@ bool run_gate_1f() {
         Kokkos::deep_copy(jstate.u, hj_u);
         Kokkos::deep_copy(jstate.w, hj_w);
     }
-    Gale3DDycore jdycore(sgrid, sref, jcfg, sgs);
+    Ffsl3DDycore jdycore(sgrid, sref, jcfg, sgs);
     jdycore.set_diff_6th_factor(0.0);
     jdycore.reset_mass_baselines(jstate);
     jdycore.advance(jstate, 60, jcfg.dt);
@@ -1330,7 +1330,7 @@ bool run_gate_1f() {
     mmcfg.smag_cs = 0.21;
     mmcfg.enable_microphysics = true;
     mmcfg.enable_p3_ice = false;
-    GaleSettings mgs;
+    FfslSettings mgs;
     mgs.cheb_outer_iters = 8;
     mgs.n_fast_modes = 8;
 
@@ -1355,7 +1355,7 @@ bool run_gate_1f() {
         }
         Kokkos::deep_copy(mstate.theta_p, hm_thp);
     }
-    Gale3DDycore mdycore(mgrid, mref, mmcfg, mgs);
+    Ffsl3DDycore mdycore(mgrid, mref, mmcfg, mgs);
     mdycore.import_from_state(mstate);
     mdycore.advance(mstate, 10, mmcfg.dt);
     Kokkos::fence();
@@ -1428,7 +1428,7 @@ bool run_gate_1f() {
     cmcfg.enable_microphysics = true;
     cmcfg.enable_p3_ice = true;
     cmcfg.p3_nc0 = 1.0e8;
-    GaleSettings cgs;
+    FfslSettings cgs;
     cgs.cheb_outer_iters = 8;
     cgs.n_fast_modes = 8;
 
@@ -1461,7 +1461,7 @@ bool run_gate_1f() {
         Kokkos::deep_copy(cstate.qir, h_qir);
         Kokkos::deep_copy(cstate.bir, h_bir);
     }
-    Gale3DDycore cdycore(cgrid, cref, cmcfg, cgs);
+    Ffsl3DDycore cdycore(cgrid, cref, cmcfg, cgs);
     cdycore.import_from_state(cstate);
     double peak_qr_cliff = 0.0;
     double peak_qi_cliff = 0.0;
@@ -1520,7 +1520,7 @@ bool run_gate_1f() {
     dmcfg.enable_turbulence = true;
     dmcfg.smag_cs = 0.21;
 
-    GaleSettings dgs;
+    FfslSettings dgs;
     dgs.cheb_outer_iters = 8;
     dgs.n_fast_modes = 8;
 
@@ -1562,7 +1562,7 @@ bool run_gate_1f() {
         dstate.lbc.qv_tgt.copy_from("p7.lbc_qv", dref.qv_bar, 12);
     }
 
-    Gale3DDycore ddycore(dgrid, dref, dmcfg, dgs);
+    Ffsl3DDycore ddycore(dgrid, dref, dmcfg, dgs);
     ddycore.import_from_state(dstate);
     ddycore.advance(dstate, 20, dmcfg.dt);
     Kokkos::fence();
@@ -1694,7 +1694,7 @@ bool run_gate_1f() {
     //        < 1e-12 dry mass conservation, and zero rho_dry/rho_eos drift at k=0!
     //   (8B) 100 K/km Extreme Super-Inversion (60x60s, 60 levels, 45 m/s jet, 0.05 m/s 4*dx w seed):
     //        proves unconditional A-stability far beyond the legacy 45 K/km floor!
-    //   (8C) Convective tropospheric dwk check: gale_shb_n2_floor == 0 and dwk_conv in [1.05, 1.15] (vs 1.92)!
+    //   (8C) Convective tropospheric dwk check: ffsl_shb_n2_floor == 0 and dwk_conv in [1.05, 1.15] (vs 1.92)!
     GridConfig b8cfg;
     b8cfg.nx = 24;
     b8cfg.ny = 16;
@@ -1731,7 +1731,7 @@ bool run_gate_1f() {
     b8mcfg.smag_cs = 0.25;
     b8mcfg.enable_microphysics = false;
 
-    GaleSettings b8gs;
+    FfslSettings b8gs;
     b8gs.alpha_si = 0.55;
     b8gs.cheb_outer_iters = 8;
     b8gs.n_fast_modes = 10;
@@ -1770,7 +1770,7 @@ bool run_gate_1f() {
         Kokkos::deep_copy(b8state.theta_p, h8_thp);
         Kokkos::deep_copy(b8state.pi_p, h8_pip);
     }
-    Gale3DDycore b8dycore(b8grid, b8ref, b8mcfg, b8gs);
+    Ffsl3DDycore b8dycore(b8grid, b8ref, b8mcfg, b8gs);
     b8dycore.import_from_state(b8state);
     b8dycore.advance(b8state, 30, b8mcfg.dt);
     Kokkos::fence();
@@ -1848,14 +1848,14 @@ bool run_gate_1f() {
         Kokkos::deep_copy(s100_state.u, hs_u);
         Kokkos::deep_copy(s100_state.w, hs_w);
     }
-    Gale3DDycore s100_dycore(sgrid, sref, smcfg, sgs);
+    Ffsl3DDycore s100_dycore(sgrid, sref, smcfg, sgs);
     s100_dycore.reset_mass_baselines(s100_state);
     s100_dycore.advance(s100_state, 150, smcfg.dt);
     Kokkos::fence();
     auto s100_diag = echo::io::compute_diagnostics(sgrid, sref, s100_state, 0);
 
     // (8C) Verify zero SHB floor & physical convective tropospheric dwk in [1.05, 1.15] (vs 1.92)
-    const double n2_fl_60 = gale_shb_n2_floor(60.0, 0.55);
+    const double n2_fl_60 = ffsl_shb_n2_floor(60.0, 0.55);
     const double adt_conv = 0.55 * 60.0;
     const double n2_conv  = (phys::g / 290.0) * 3.2e-3;
     const double dwk_conv = 1.0 + adt_conv * adt_conv * std::max(n2_fl_60, n2_conv);
@@ -1930,7 +1930,7 @@ bool run_gate_1f() {
     r9mcfg.smag_cs = 0.25;
     r9mcfg.enable_microphysics = false;
 
-    GaleSettings r9gs;
+    FfslSettings r9gs;
     r9gs.alpha_si = 0.55;
     r9gs.cheb_outer_iters = 8;
     r9gs.n_fast_modes = 15;
@@ -1978,7 +1978,7 @@ bool run_gate_1f() {
         Kokkos::deep_copy(r9state.u, h9_u);
     }
 
-    Gale3DDycore r9dycore(r9grid, r9ref, r9mcfg, r9gs);
+    Ffsl3DDycore r9dycore(r9grid, r9ref, r9mcfg, r9gs);
     r9dycore.set_diag_interval(1);
     r9dycore.import_from_state(r9state);
     const double r9_lmin = r9dycore.helmholtz().cheb_lmin;
@@ -2013,8 +2013,8 @@ bool run_gate_1f() {
     bool ok_part10 = false;
     {
         const auto& h9 = r9dycore.helmholtz();
-        GaleView3D<double> rhs10("p10.rhs", r9cfg.ny, r9cfg.nx, r9cfg.nz);
-        GaleView3D<double> x10("p10.x", r9cfg.ny, r9cfg.nx, r9cfg.nz);
+        FfslView3D<double> rhs10("p10.rhs", r9cfg.ny, r9cfg.nx, r9cfg.nz);
+        FfslView3D<double> x10("p10.x", r9cfg.ny, r9cfg.nx, r9cfg.nz);
         auto hr10 = Kokkos::create_mirror_view(rhs10);
         for (int j = 0; j < r9cfg.ny; ++j)
             for (int i = 0; i < r9cfg.nx; ++i)
@@ -2059,12 +2059,12 @@ bool run_gate_1f() {
             ReferenceState ref11(g11);
             ref11.init_from_profile(g11, b8_th_ref, [](double z) { return 0.002 * std::exp(-z / 2000.0); });
 
-            GaleSettings gs11;
+            FfslSettings gs11;
             gs11.alpha_si = 0.55;
             gs11.cheb_outer_iters = 8;
             gs11.n_fast_modes = 15;
             gs11.cheb_local_sweeps = 6;
-            Gale3DHelmholtz h11;
+            Ffsl3DHelmholtz h11;
             h11.init_from_echo_grid(g11, ref11, 60.0, 6000.0, 300.0, gs11);
 
             double lmin11 = 0.0, lmax11 = 0.0;
@@ -2073,8 +2073,8 @@ bool run_gate_1f() {
             h11.cheb_lmin = std::max(0.05, lmin11 - pad11);
             h11.cheb_lmax = lmax11 + pad11;
 
-            GaleView3D<double> rhs11("p11.rhs", mcfg11.ny, mcfg11.nx, mcfg11.nz);
-            GaleView3D<double> x11("p11.x", mcfg11.ny, mcfg11.nx, mcfg11.nz);
+            FfslView3D<double> rhs11("p11.rhs", mcfg11.ny, mcfg11.nx, mcfg11.nz);
+            FfslView3D<double> x11("p11.x", mcfg11.ny, mcfg11.nx, mcfg11.nz);
             auto hr11 = Kokkos::create_mirror_view(rhs11);
             for (int j = 0; j < mcfg11.ny; ++j)
                 for (int i = 0; i < mcfg11.nx; ++i)
@@ -2157,7 +2157,7 @@ bool run_gate_1f() {
         d12mcfg.smag_cs = 0.20;
         d12mcfg.enable_microphysics = false;
 
-        GaleSettings d12gs;
+        FfslSettings d12gs;
         d12gs.alpha_si = 0.55;
         d12gs.cheb_outer_iters = 8;
         d12gs.n_fast_modes = 12;
@@ -2219,7 +2219,7 @@ bool run_gate_1f() {
             d12state.lbc.qv_tgt.copy_from("p12.lbc_qv", d12ref.qv_bar, 12);
         }
 
-        Gale3DDycore d12dycore(d12grid, d12ref, d12mcfg, d12gs);
+        Ffsl3DDycore d12dycore(d12grid, d12ref, d12mcfg, d12gs);
         d12dycore.set_diag_interval(30);
         d12dycore.import_from_state(d12state);
         d12dycore.advance(d12state, 150, d12mcfg.dt);
@@ -2270,7 +2270,7 @@ bool run_gate_1f() {
             mc13.enable_surface = false;
             mc13.enable_radiation = false;
 
-            GaleSettings gs13;
+            FfslSettings gs13;
             gs13.alpha_si = 0.55;
             gs13.cheb_outer_iters = 8;
             gs13.n_fast_modes = 10;
@@ -2306,7 +2306,7 @@ bool run_gate_1f() {
                 Kokkos::deep_copy(st13.theta_p, h_thp);
                 Kokkos::deep_copy(st13.qv, h_qv);
             }
-            Gale3DDycore dyc13(g13, ref13, mc13, gs13);
+            Ffsl3DDycore dyc13(g13, ref13, mc13, gs13);
             dyc13.set_diag_interval(1);
             dyc13.import_from_state(st13);
             dyc13.advance(st13, 5, mc13.dt);
@@ -2420,7 +2420,7 @@ bool run_gate_1f() {
             mc14.rayleigh_tau = 0.0;
             mc14.enable_turbulence = false;
             mc14.enable_microphysics = false;
-            GaleSettings gs14;
+            FfslSettings gs14;
             gs14.alpha_si = 0.50;
             gs14.cheb_outer_iters = 8;
             gs14.n_fast_modes = 4;
@@ -2429,7 +2429,7 @@ bool run_gate_1f() {
 
             State st(c14);
             init_cyclone(st);
-            Gale3DDycore dyc(g14, ref14, mc14, gs14);
+            Ffsl3DDycore dyc(g14, ref14, mc14, gs14);
             dyc.set_diff_6th_factor(0.0);
             dyc.set_diag_interval(1000);
             dyc.import_from_state(st);
@@ -2497,7 +2497,7 @@ bool run_gate_1f() {
     }
 
     // -------------------------------------------------------------------------
-    // Part 15: Phase C1b — 2-Category P3 Ice Full Gale3DDycore Wiring Gate
+    // Part 15: Phase C1b — 2-Category P3 Ice Full Ffsl3DDycore Wiring Gate
     //   Verifies:
     //   (a) enable_p3_2cat_ice=false -> 0 B VRAM (!has_p3_2cat()), bit2=0, 0-ULP bit-identity
     //   (b) Bimodal 3D FFSL + P3 coexistence: upper-level Cat-1 unrimed cirrus (8-10 km) +
@@ -2600,7 +2600,7 @@ bool run_gate_1f() {
             mc.enable_p3_2cat_ice = use_2cat;
             return mc;
         };
-        GaleSettings gs15;
+        FfslSettings gs15;
         gs15.cheb_outer_iters = 8;
         gs15.n_fast_modes = 4;
 
@@ -2609,8 +2609,8 @@ bool run_gate_1f() {
         State st_off_a(c15, mc15_off), st_off_b(c15, mc15_off);
         init_bimodal(st_off_a, false);
         init_bimodal(st_off_b, false);
-        Gale3DDycore dyc_off_a(g15, ref15, mc15_off, gs15);
-        Gale3DDycore dyc_off_b(g15, ref15, mc15_off, gs15);
+        Ffsl3DDycore dyc_off_a(g15, ref15, mc15_off, gs15);
+        Ffsl3DDycore dyc_off_b(g15, ref15, mc15_off, gs15);
         dyc_off_a.set_diag_interval(100);
         dyc_off_b.set_diag_interval(100);
         dyc_off_a.import_from_state(st_off_a);
@@ -2666,7 +2666,7 @@ bool run_gate_1f() {
         const auto [w2_0, z2_0, x2_0, m2_0] = calc_cm(st_on.qi2);
         (void)w2_0; (void)m2_0;
 
-        Gale3DDycore dyc_on(g15, ref15, mc15_on, gs15);
+        Ffsl3DDycore dyc_on(g15, ref15, mc15_on, gs15);
         dyc_on.set_diag_interval(1);
         dyc_on.import_from_state(st_on);
         dyc_on.advance(st_on, 4, 60.0);
@@ -2720,7 +2720,7 @@ bool run_gate_1f() {
         const auto [wz1_0, zz1_0, xz1_0, mz1_0] = calc_cm(st_3m.zi1);
         const auto [wz2_0, zz2_0, xz2_0, mz2_0] = calc_cm(st_3m.zi2);
         (void)wz1_0; (void)zz1_0; (void)mz1_0; (void)wz2_0; (void)zz2_0; (void)mz2_0;
-        Gale3DDycore dyc_3m(g15, ref15, mc15_3m, gs15);
+        Ffsl3DDycore dyc_3m(g15, ref15, mc15_3m, gs15);
         dyc_3m.set_diag_interval(1);
         dyc_3m.import_from_state(st_3m);
         dyc_3m.advance(st_3m, 4, 60.0);
@@ -2756,7 +2756,7 @@ bool run_gate_1f() {
         }
         const auto [wsm_0, zsm_0, xsm_0, msm_0] = calc_cm(st_smk.q_smoke);
         (void)zsm_0; (void)msm_0;
-        Gale3DDycore dyc_smk(g15, ref15, mc15_smk, gs15);
+        Ffsl3DDycore dyc_smk(g15, ref15, mc15_smk, gs15);
         dyc_smk.set_diag_interval(1);
         dyc_smk.import_from_state(st_smk);
         dyc_smk.advance(st_smk, 4, 60.0);
@@ -2837,7 +2837,7 @@ bool run_gate_1f() {
             Kokkos::deep_copy(st_dust.zi1, h_zi1);
             Kokkos::deep_copy(st_dust.zi2, h_zi2);
         }
-        Gale3DDycore dyc_dust(g15, ref15, mc15_3m, gs15);
+        Ffsl3DDycore dyc_dust(g15, ref15, mc15_3m, gs15);
         dyc_dust.set_diag_interval(1);
         dyc_dust.import_from_state(st_dust);
         dyc_dust.reset_mass_baselines(st_dust);
@@ -2869,7 +2869,7 @@ bool run_gate_1f() {
                     ok_15c_3m && ok_15d_smk && ok_15e_dust &&
                     (dd15 < 1.0e-12);
         std::cout << std::fixed << std::setprecision(1)
-                  << "  Part 15 Phase-C1b 2-Cat P3 Gale3D (240s): z_ci1=" << z1_f << "m, z_hail2=" << z2_0 << "->" << z2_f
+                  << "  Part 15 Phase-C1b 2-Cat P3 Ffsl3D (240s): z_ci1=" << z1_f << "m, z_hail2=" << z2_0 << "->" << z2_f
                   << "m, dx_hail2=" << (x2_f - x2_0) << "m, sfc_p=" << std::setprecision(3) << max_sfc_p
                   << "mm, mask(00/11)=" << h_qcm_on(0, 0) << "/" << h_qcm_on(1, 1)
                   << ", 3m_dx=" << std::setprecision(0) << (xz1_f - xz1_0)
@@ -3007,10 +3007,10 @@ bool run_gate_1f() {
             mc.enable_microphysics = true;
             mc.enable_p3_ice = true;
             mc.enable_p3_2cat_ice = true;
-            mc.gale.alpha_si = 0.55;
-            mc.gale.cheb_outer_iters = 8;
-            mc.gale.n_fast_modes = 15;
-            mc.gale.enable_ab2_traj = true;
+            mc.ffsl.alpha_si = 0.55;
+            mc.ffsl.cheb_outer_iters = 8;
+            mc.ffsl.n_fast_modes = 15;
+            mc.ffsl.enable_ab2_traj = true;
             return mc;
         };
 
@@ -3141,7 +3141,7 @@ bool run_gate_1f() {
                 Kokkos::deep_copy(st16a.bir2, h_bir2);
                 Kokkos::deep_copy(st16a.ni2, h_ni2);
             }
-            Gale3DDycore dyc16a(g16a, ref16a, mc16a, mc16a.gale);
+            Ffsl3DDycore dyc16a(g16a, ref16a, mc16a, mc16a.ffsl);
             dyc16a.set_diag_interval(5);
             dyc16a.import_from_state(st16a);
             dyc16a.advance(st16a, 20, mc16a.dt);
@@ -3308,7 +3308,7 @@ bool run_gate_1f() {
                 st16b.lbc.pi_p_tgt.copy_from_host("p16b.lbc_pip", h_piplbc, 12);
                 st16b.lbc.qv_tgt.copy_from("p16b.lbc_qv", ref16b.qv_bar, 12);
             }
-            Gale3DDycore dyc16b(g16b, ref16b, mc16b, mc16b.gale);
+            Ffsl3DDycore dyc16b(g16b, ref16b, mc16b, mc16b.ffsl);
             dyc16b.set_diag_interval(26);
             dyc16b.import_from_state(st16b);
             dyc16b.advance(st16b, 130, mc16b.dt);
@@ -3401,7 +3401,7 @@ bool run_gate_1f() {
             mc17b.enable_turbulence = false;
             mc17b.enable_microphysics = true;
             mc17b.enable_p3_ice = false;
-            GaleSettings gs17b;
+            FfslSettings gs17b;
             gs17b.cheb_outer_iters = 6;
             gs17b.n_fast_modes = 4;
             State st17b(c17b);
@@ -3419,7 +3419,7 @@ bool run_gate_1f() {
                 }
                 Kokkos::deep_copy(st17b.nc, h_nc);
             }
-            Gale3DDycore dyc17b(g17b, r17b, mc17b, gs17b);
+            Ffsl3DDycore dyc17b(g17b, r17b, mc17b, gs17b);
             dyc17b.set_diag_interval(1);
             dyc17b.import_from_state(st17b);
             dyc17b.advance(st17b, 2, 60.0);
@@ -3451,7 +3451,7 @@ bool run_gate_1f() {
             mc17c.enable_microphysics = true;
             mc17c.enable_p3_ice = true;
             mc17c.enable_p3_2cat_ice = true;
-            GaleSettings gs17c;
+            FfslSettings gs17c;
             gs17c.cheb_outer_iters = 6;
             gs17c.n_fast_modes = 4;
             State st17c(c17c, mc17c);
@@ -3464,7 +3464,7 @@ bool run_gate_1f() {
             st17c.lbc.pi_p_tgt.set_constant(Real(0.0));
             st17c.lbc.qv_tgt.copy_from("p17c.lbc_qv", r17c.qv_bar, 6);
 
-            Gale3DDycore dyc17c(g17c, r17c, mc17c, gs17c);
+            Ffsl3DDycore dyc17c(g17c, r17c, mc17c, gs17c);
             dyc17c.import_from_state(st17c);
             // Inject NaN strictly on the i=0 rim hydrometeors (step 0 has u=v=w=0 so dynamics won't spread them)
             const StorageReal qnan_s = StorageReal(std::numeric_limits<float>::quiet_NaN());
@@ -3517,7 +3517,7 @@ bool run_gate_1f() {
         mc18.spectral_nudge_tau = 10800.0;
         mc18.enable_microphysics = false;
         mc18.enable_turbulence = false;
-        GaleSettings gs18;
+        FfslSettings gs18;
         gs18.cheb_outer_iters = 6;
         gs18.n_fast_modes = 4;
 
@@ -3619,7 +3619,7 @@ bool run_gate_1f() {
         auto h_th_pbl0 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, st18_ref.theta_p);
 
         State st18_10800 = make_seeded_state();
-        Gale3DDycore dyc18(g18, r18, mc18, gs18);
+        Ffsl3DDycore dyc18(g18, r18, mc18, gs18);
         dyc18.set_spec_nudge_tau_s(10800.0);
         dyc18.set_spec_nudge_per_member_lbc(false);
         dyc18.apply_spectral_nudging(st18_10800, 600.0);
@@ -3701,7 +3701,7 @@ bool run_gate_1f() {
         mc19.enable_p3_ice = true;
         mc19.enable_p3_2cat_ice = true;
         mc19.enable_turbulence = true;
-        GaleSettings gs19;
+        FfslSettings gs19;
         gs19.cheb_outer_iters = 6;
         gs19.n_fast_modes = 4;
 
@@ -3754,7 +3754,7 @@ bool run_gate_1f() {
         // 19a. Single-rank global DCT-II reference
         State st19_glob(c19, mc19);
         fill_domain(st19_glob, c19, 0, 0);
-        Gale3DDycore dyc19_glob(g19, r19, mc19, gs19);
+        Ffsl3DDycore dyc19_glob(g19, r19, mc19, gs19);
         dyc19_glob.apply_spectral_nudging(st19_glob, 600.0);
         Kokkos::fence();
 
@@ -3784,7 +3784,7 @@ bool run_gate_1f() {
                                        [](double z) { return 0.008 * std::exp(-z / 2500.0); });
                 State stloc(cloc, mc19);
                 fill_domain(stloc, cloc, is0, js0);
-                Gale3DDycore dycloc(gloc, rloc, mc19, gs19);
+                Ffsl3DDycore dycloc(gloc, rloc, mc19, gs19);
                 dycloc.set_global_dct_domain(Gnx, Gny, is0, js0);
                 dycloc.apply_spectral_nudging(stloc, 600.0);
                 Kokkos::fence();
@@ -3815,8 +3815,8 @@ bool run_gate_1f() {
         }
         const double dct_rel_err = max_abs_diff / std::max(1.0e-30, max_ref_mag);
 
-        // 19c. W4.3 GaleMpiHalo API + BF16/StorageReal/km/tke/2-cat P3 + allreduce_sum_array check
-        GaleMpiHalo mpi_h;
+        // 19c. W4.3 FfslMpiHalo API + BF16/StorageReal/km/tke/2-cat P3 + allreduce_sum_array check
+        FfslMpiHalo mpi_h;
         const GridConfig loc_cfg = mpi_h.init(c19);
         State st_mpi(loc_cfg, mc19);
         Kokkos::deep_copy(st_mpi.qc, StorageReal(1.25e-3f));
@@ -3892,10 +3892,10 @@ bool run_gate_1f() {
         mc20.enable_microphysics = true;
         mc20.enable_p3_ice = true;
         mc20.enable_p3_2cat_ice = true;
-        mc20.gale.alpha_si = 0.55;
-        mc20.gale.cheb_outer_iters = 8;
-        mc20.gale.n_fast_modes = 12;
-        mc20.gale.enable_ab2_traj = true;
+        mc20.ffsl.alpha_si = 0.55;
+        mc20.ffsl.cheb_outer_iters = 8;
+        mc20.ffsl.n_fast_modes = 12;
+        mc20.ffsl.enable_ab2_traj = true;
 
         State st20(c20, mc20);
         st20.init_moisture_from_ref(r20);
@@ -3937,7 +3937,7 @@ bool run_gate_1f() {
             Kokkos::deep_copy(st20.nc, h_nc);
         }
 
-        Gale3DDycore dyc20(g20, r20, mc20, mc20.gale);
+        Ffsl3DDycore dyc20(g20, r20, mc20, mc20.ffsl);
         dyc20.set_diag_interval(1);
         dyc20.import_from_state(st20);
         double max_helm20 = 0.0;
@@ -4010,7 +4010,7 @@ int main(int argc, char* argv[]) {
     {
         const auto t_start = std::chrono::steady_clock::now();
         std::cout << "=====================================================================\n";
-        std::cout << "  ECHO-GALE Gate 1 3D Crucible Verification Suite (bench_gale_3d)\n";
+        std::cout << "  ECHO FFSL Gate 1 3D Crucible Verification Suite (bench_ffsl_3d)\n";
         std::cout << "=====================================================================\n";
 
         const bool ok_a = run_gate_1a();
@@ -4027,7 +4027,7 @@ int main(int argc, char* argv[]) {
         std::cout << std::fixed << std::setprecision(2)
                   << "Total Gate 1 suite wall time: " << total_s << " s\n";
         if (ok_a && ok_b && ok_c && ok_d && ok_e && ok_f) {
-            std::cout << "[ALL PASS] ECHO-GALE Gate 1 (1A-1F) passed all verification criteria!\n";
+            std::cout << "[ALL PASS] ECHO FFSL Gate 1 (1A-1F) passed all verification criteria!\n";
         } else {
             std::cerr << "[FAIL] One or more Gate 1 checks failed ("
                       << "1A=" << ok_a << " 1B=" << ok_b << " 1C=" << ok_c

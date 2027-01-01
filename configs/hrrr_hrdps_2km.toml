@@ -1,4 +1,4 @@
-# ECHO (ECHO-GALE) Continental HRRR + HRDPS Unified 2 km Configuration
+# ECHO (FFSL) Continental HRRR + HRDPS Unified 2 km Configuration
 # Domain: 3200 x 2560 x 60 uniform 2 km LCC (6,400 x 5,120 km, 491.52M cells, z_top = 32 km)
 # Lean VRAM architecture: 0-B/cell SLEVE Grid + 1D L1-cached Ref + Compact rim/synoptic LBC
 # Usage:
@@ -13,7 +13,7 @@ out_interval_s = 900.0
 rng_seed = 424242
 
 [dynamics]
-dycore = "gale"
+dycore = "ffsl"
 dt = 60.0
 n_acoustic = 1
 rayleigh_depth = 6000.0
@@ -24,7 +24,7 @@ enable_spectral_nudging = true
 spectral_nudge_wavelength_m = 2_000_000.0
 spectral_nudge_tau = 10800.0
 
-[gale]
+[ffsl]
 alpha_si = 0.55
 n_fast_modes = 15
 cheb_local_sweeps = 6

@@ -1,5 +1,5 @@
-#include "dynamics/gale/gale_3d.hpp"
-#include "dynamics/gale/gale_da.hpp"
+#include "dynamics/ffsl/ffsl_3d.hpp"
+#include "dynamics/ffsl/ffsl_da.hpp"
 #include "io/dual_res_envar.hpp"
 #include "io/cloud_soil_da.hpp"
 #include "io/real_case_io.hpp"
@@ -2874,10 +2874,10 @@ void test_da_balance_khyd_and_stepper_variance() {
         o_ps.type = static_cast<int>(echo::da::ObsType::Psfc);
 
         echo::ModelConfig hmcfg{};
-        hmcfg.dycore = echo::DycoreType::GALE;
+        hmcfg.dycore = echo::DycoreType::FFSL;
         hmcfg.dt = 60.0;
-        hmcfg.gale.n_fast_modes = std::min(gcfg.nz, 6);
-        echo::gale::Gale3DDycore hdyc(grid, ref, hmcfg, hmcfg.gale);
+        hmcfg.ffsl.n_fast_modes = std::min(gcfg.nz, 6);
+        echo::ffsl::Ffsl3DDycore hdyc(grid, ref, hmcfg, hmcfg.ffsl);
 
         echo::io::Balanced3DVarConfig vcfg_b{};
         vcfg_b.project_helmholtz = false;
@@ -3005,7 +3005,7 @@ void test_da_balance_khyd_and_stepper_variance() {
             }
             Kokkos::deep_copy(s.theta_p, h_thp);
             Kokkos::deep_copy(s.qc, h_qc);
-            echo::gale::hydrostatic_terrain_rebalance(grid, ref, s, true, /*anchor_surface=*/true, /*preserve_mode0=*/false);
+            echo::ffsl::hydrostatic_terrain_rebalance(grid, ref, s, true, /*anchor_surface=*/true, /*preserve_mode0=*/false);
             return s;
         };
 
@@ -3084,7 +3084,7 @@ void test_da_balance_khyd_and_stepper_variance() {
         }
         const int gjc = gcfg.ng + gcfg.ny / 2, gic = gcfg.ng + gcfg.nx / 2;
         const double m0_baro_pre = calc_m0(st_baro, gjc, gic);
-        echo::gale::hydrostatic_terrain_rebalance(grid, ref, st_baro, true, /*anchor_surface=*/true, /*preserve_mode0=*/true);
+        echo::ffsl::hydrostatic_terrain_rebalance(grid, ref, st_baro, true, /*anchor_surface=*/true, /*preserve_mode0=*/true);
         const double m0_baro_post = calc_m0(st_baro, gjc, gic);
         const double hyd_res_baro = max_hyd_resid(st_baro);
         auto hp_base = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_base.pi_p);
@@ -3109,8 +3109,8 @@ void test_da_balance_khyd_and_stepper_variance() {
             Kokkos::deep_copy(st_an.theta_p, ht);
         }
         const double m0_pbl_pre = calc_m0(st_m0, gjc, gic);
-        echo::gale::hydrostatic_terrain_rebalance(grid, ref, st_m0, true, /*anchor_surface=*/true, /*preserve_mode0=*/true);
-        echo::gale::hydrostatic_terrain_rebalance(grid, ref, st_an, true, /*anchor_surface=*/true, /*preserve_mode0=*/false);
+        echo::ffsl::hydrostatic_terrain_rebalance(grid, ref, st_m0, true, /*anchor_surface=*/true, /*preserve_mode0=*/true);
+        echo::ffsl::hydrostatic_terrain_rebalance(grid, ref, st_an, true, /*anchor_surface=*/true, /*preserve_mode0=*/false);
         const double m0_pbl_post = calc_m0(st_m0, gjc, gic);
         const double hyd_res_pbl = max_hyd_resid(st_m0);
 

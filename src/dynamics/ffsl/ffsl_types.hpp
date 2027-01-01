@@ -5,88 +5,88 @@
 #include <cstdint>
 #include <cstring>
 
-namespace echo::gale {
+namespace echo::ffsl {
 
-// Canonical ECHO-GALE tile, padded-shear, Chebyshev halo, and vertical slab constants
+// Canonical ECHO FFSL tile, padded-shear, Chebyshev halo, and vertical slab constants
 inline constexpr int TILE_N    = 16;   // Axis-aligned 16x16 physical FV square tile
 inline constexpr int PAD_N     = 32;   // Padded 16x32 lossless integer-shear tile extent
 inline constexpr int HALO_CHEB = 6;    // 6-cell halo for 6-sweep fused-SRAM local Chebyshev
 inline constexpr int N_SLABS   = 3;    // 3 dynamically decoupled vertical slabs (PBL, trop, strat)
 inline constexpr int MAX_NZ    = 128;  // Static register-buffer ceiling for on-the-fly column Cholesky
-inline constexpr int FFSL_TRANS_TILE = 32;  // 32x32 SRAM transpose tile for dual-coalesced LayoutRight <-> GaleLayout
+inline constexpr int FFSL_TRANS_TILE = 32;  // 32x32 SRAM transpose tile for dual-coalesced LayoutRight <-> FfslLayout
 inline constexpr int FFSL_TRANS_PAD  = 33;  // +1 padding eliminates 32-way CUDA shared-memory bank conflicts
 
 // Canonical runtime configuration (defined in core/types.hpp to avoid circular includes)
-using ::echo::GaleSettings;
+using ::echo::FfslSettings;
 
-// Warp-coalesced 3D view layout for GALE's (ny, nx, nz) column arrays:
+// Warp-coalesced 3D view layout for FFSL's (ny, nx, nz) column arrays:
 //   - On GPU (CUDA/HIP/SYCL): LayoutLeft places dim 0 (j) at stride-1 so adjacent threads in
 //     (ny, nx) column/tridiagonal kernels & (ny, nx, nz) 3D kernels achieve 100% 128-byte
 //     coalesced HBM3 access (vs strided LayoutRight across nz).
 //   - On CPU (OpenMP/Serial): LayoutRight keeps dim 2 (k) at stride-1 in L1 cache.
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
-using GaleLayout = Kokkos::LayoutLeft;
-using GalePolicy2D = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Left, Kokkos::Iterate::Left>>;
-using GalePolicy3D = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3, Kokkos::Iterate::Left, Kokkos::Iterate::Left>>;
+using FfslLayout = Kokkos::LayoutLeft;
+using FfslPolicy2D = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Left, Kokkos::Iterate::Left>>;
+using FfslPolicy3D = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3, Kokkos::Iterate::Left, Kokkos::Iterate::Left>>;
 #else
-using GaleLayout = Kokkos::LayoutRight;
-using GalePolicy2D = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>;
-using GalePolicy3D = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>;
+using FfslLayout = Kokkos::LayoutRight;
+using FfslPolicy2D = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>;
+using FfslPolicy3D = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3>>;
 #endif
 
 template <typename T = Real>
-using GaleView3D = Kokkos::View<T***, GaleLayout, MemSpace>;
+using FfslView3D = Kokkos::View<T***, FfslLayout, MemSpace>;
 
-inline GalePolicy2D make_gale_policy_2d(int ny, int nx) {
+inline FfslPolicy2D make_ffsl_policy_2d(int ny, int nx) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
-    return GalePolicy2D({0, 0}, {ny, nx}, {32, 4});
+    return FfslPolicy2D({0, 0}, {ny, nx}, {32, 4});
 #else
-    return GalePolicy2D({0, 0}, {ny, nx});
+    return FfslPolicy2D({0, 0}, {ny, nx});
 #endif
 }
 
-inline GalePolicy3D make_gale_policy_3d(int ny, int nx, int nz, int k0 = 0) {
+inline FfslPolicy3D make_ffsl_policy_3d(int ny, int nx, int nz, int k0 = 0) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
-    return GalePolicy3D({0, 0, k0}, {ny, nx, nz}, {32, 4, 1});
+    return FfslPolicy3D({0, 0, k0}, {ny, nx, nz}, {32, 4, 1});
 #else
-    return GalePolicy3D({0, 0, k0}, {ny, nx, nz});
+    return FfslPolicy3D({0, 0, k0}, {ny, nx, nz});
 #endif
 }
 
-inline GalePolicy3D make_gale_policy_3d_range(int j0, int j1, int i0, int i1, int k0, int k1) {
+inline FfslPolicy3D make_ffsl_policy_3d_range(int j0, int j1, int i0, int i1, int k0, int k1) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
-    return GalePolicy3D({j0, i0, k0}, {j1, i1, k1}, {32, 4, 1});
+    return FfslPolicy3D({j0, i0, k0}, {j1, i1, k1}, {32, 4, 1});
 #else
-    return GalePolicy3D({j0, i0, k0}, {j1, i1, k1});
+    return FfslPolicy3D({j0, i0, k0}, {j1, i1, k1});
 #endif
 }
 
 // Dual-coalesced {8, 16} policies for kernels touching BOTH i-stride-1 State/Grid/Ref/rho_dry
-// views AND j-stride-1 GaleView3D views: every 8x16 block hits exact 32-byte HBM3 sectors
+// views AND j-stride-1 FfslView3D views: every 8x16 block hits exact 32-byte HBM3 sectors
 // in both directions simultaneously via H100's shared L1 cache!
-using GaleMixedPolicy2D = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>;
-using GaleMixedPolicy3D = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>;
+using FfslMixedPolicy2D = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>;
+using FfslMixedPolicy3D = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<3, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>;
 
-inline GaleMixedPolicy2D make_gale_mixed_policy_2d(int ny, int nx) {
+inline FfslMixedPolicy2D make_ffsl_mixed_policy_2d(int ny, int nx) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
-    return GaleMixedPolicy2D({0, 0}, {ny, nx}, {8, 16});
+    return FfslMixedPolicy2D({0, 0}, {ny, nx}, {8, 16});
 #else
-    return GaleMixedPolicy2D({0, 0}, {ny, nx});
+    return FfslMixedPolicy2D({0, 0}, {ny, nx});
 #endif
 }
 
-inline GaleMixedPolicy3D make_gale_mixed_policy_3d(int ny, int nx, int nz, int k0 = 0) {
+inline FfslMixedPolicy3D make_ffsl_mixed_policy_3d(int ny, int nx, int nz, int k0 = 0) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
-    return GaleMixedPolicy3D({0, 0, k0}, {ny, nx, nz}, {8, 16, 1});
+    return FfslMixedPolicy3D({0, 0, k0}, {ny, nx, nz}, {8, 16, 1});
 #else
-    return GaleMixedPolicy3D({0, 0, k0}, {ny, nx, nz});
+    return FfslMixedPolicy3D({0, 0, k0}, {ny, nx, nz});
 #endif
 }
 
 // TeamPolicy for bank-free 32x33 SRAM transpose kernels bridging i-stride-1 LayoutRight (State/rdry)
-// and j-stride-1 GaleLayout views with 100% 128-byte coalesced HBM3 access in BOTH directions.
+// and j-stride-1 FfslLayout views with 100% 128-byte coalesced HBM3 access in BOTH directions.
 // Note: uses Kokkos::AUTO on CPU OpenMP/Serial even under ECHO_FORCE_GPU_LAYOUT!
-inline Kokkos::TeamPolicy<ExecSpace> make_gale_trans_team_policy(int n_teams, size_t scratch_bytes) {
+inline Kokkos::TeamPolicy<ExecSpace> make_ffsl_trans_team_policy(int n_teams, size_t scratch_bytes) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
     Kokkos::TeamPolicy<ExecSpace> policy(n_teams, 256);
 #else
@@ -188,6 +188,6 @@ struct Float16 {
         return Kokkos::bit_cast<float>(out);
     }
 };
-static_assert(sizeof(Float16) == 2, "echo::gale::Float16 must be exactly 2 bytes");
+static_assert(sizeof(Float16) == 2, "echo::ffsl::Float16 must be exactly 2 bytes");
 
-}  // namespace echo::gale
+}  // namespace echo::ffsl

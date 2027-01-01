@@ -1,4 +1,4 @@
-# Operational Southern Plains 2 km Ensemble Configuration (ECHO-GALE default)
+# Operational Southern Plains 2 km Ensemble Configuration (ECHO FFSL default)
 # Domain: 640 x 512 x 60 uniform 2 km LCC (1,280 x 1,024 km, z_top = 32 km)
 # Usage:
 #   ./build/apple-openmp/echo config-check --config configs/southern_plains_2km.toml
@@ -29,7 +29,7 @@ truelat1 = 30.0
 truelat2 = 42.0
 
 [dynamics]
-dycore = "gale"
+dycore = "ffsl"
 dt = 60.0
 n_acoustic = 1
 rayleigh_depth = 6000.0
@@ -37,7 +37,7 @@ rayleigh_tau = 300.0
 davies_width = 10
 davies_tau = 180.0
 
-[gale]
+[ffsl]
 alpha_si = 0.55
 n_fast_modes = 15
 cheb_local_sweeps = 6

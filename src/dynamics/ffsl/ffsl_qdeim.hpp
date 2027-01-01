@@ -1,6 +1,6 @@
 #pragma once
 
-#include "dynamics/gale/gale_tucker.hpp"
+#include "dynamics/ffsl/ffsl_tucker.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -9,10 +9,10 @@
 #include <numeric>
 #include <vector>
 
-namespace echo::gale {
+namespace echo::ffsl {
 
 // =============================================================================
-// Pinned-Constant Physical-Square Oversampled Q-DEIM (GALE_ARCHITECTURE Sec. 2.2)
+// Pinned-Constant Physical-Square Oversampled Q-DEIM (FFSL_ARCHITECTURE Sec. 2.2)
 //   1. Evaluates integer-unsheared slab spatial basis onto the 256 physical cell
 //      centers of Omega_e = [0,15]^2.
 //   2. Explicitly pins e_0 = 1 / sqrt(256) as column 0 (deflating 1 before SVD
@@ -427,4 +427,4 @@ inline QDeimOperator build_pinned_qdeim_from_tucker(const TuckerGroupData& grp,
     return build_pinned_qdeim(256, n_cand, M_cand.data(), r_max, n_oversample, sv_rel_tol);
 }
 
-}  // namespace echo::gale
+}  // namespace echo::ffsl

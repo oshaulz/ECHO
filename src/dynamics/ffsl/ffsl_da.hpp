@@ -4,17 +4,17 @@
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
 #include "core/types.hpp"
-#include "dynamics/gale/gale_helmholtz_3d.hpp"
+#include "dynamics/ffsl/ffsl_helmholtz_3d.hpp"
 #include "ensemble/letkf.hpp"
 
 #include <cmath>
 #include <vector>
 
-namespace echo::gale {
+namespace echo::ffsl {
 
 // =============================================================================
 // 1. Exact ECHO_INLINE Horizontal-SO(2) Polar Decomposition & Velocity Morphing
-//    (GALE Section 2.4, Eq. 15)
+//    (FFSL Section 2.4, Eq. 15)
 //      R_h = (D_h phi_h) (D_h phi_h^T D_h phi_h)^{-1/2} in SO(2)
 //      u_tilde_h(x) = R_h(x) u_h(phi^{-1}(x)),  w_tilde(x) = w(phi^{-1}(x))
 // =============================================================================
@@ -389,11 +389,11 @@ private:
 
 // =============================================================================
 // 3. Post-DA Hydrostatic Terrain-Reference Re-Balancing &
-//    GALE 3D Sturm-Liouville Continuity & Terrain-Slip Rebalance Projection
+//    FFSL 3D Sturm-Liouville Continuity & Terrain-Slip Rebalance Projection
 // =============================================================================
 
 // Re-reference theta'_v to local SLEVE z(xi, eta, zeta) over sloped terrain and integrate
-// exact discrete vertical hydrostatic balance for pi_p matching Gale3DDycore's discrete
+// exact discrete vertical hydrostatic balance for pi_p matching Ffsl3DDycore's discrete
 // vertical momentum equilibrium (including virtual-temperature and condensate loading).
 // When preserve_mode0 == true (post-3D-Var balance), preserves each column's exact Helmholtz
 // Mode-0 mass projection sum_k w_m0(k)*pi_p(k) so barotropic Psfc increments survive 100%
@@ -437,19 +437,19 @@ ECHO_INLINE double cmra_sup1_guarded_prior_blend(double u_cmra,
     return u_echo_prior + (1.0 - alpha) * guard_w * diff;
 }
 
-// Perform a single GALE 3D Sturm-Liouville Fused-Chebyshev continuity & terrain-slip
+// Perform a single FFSL 3D Sturm-Liouville Fused-Chebyshev continuity & terrain-slip
 // (w_0 = u_h . grad h, w_top = 0) rebalance projection across all ensemble members.
-// Optional ext_rhs / ext_dphi pointers allow callers (e.g. Gale3DDycore) to lend idle
+// Optional ext_rhs / ext_dphi pointers allow callers (e.g. Ffsl3DDycore) to lend idle
 // (ny, nx, nz) FP64 scratch buffers for 0 B extra VRAM (standalone peak: 2 views = 7.32 GiB
 // on 3200x2560x60 instead of 36.56 GiB).
 ContinuityProjectStats sturm_liouville_continuity_project(
     const Grid& grid,
     const ReferenceState& ref,
-    const Gale3DHelmholtz& helm,
+    const Ffsl3DHelmholtz& helm,
     State& state,
     double dt_proj = 60.0,
-    const GaleView3D<double>* ext_rhs = nullptr,
-    const GaleView3D<double>* ext_dphi = nullptr);
+    const FfslView3D<double>* ext_rhs = nullptr,
+    const FfslView3D<double>* ext_dphi = nullptr);
 
 // =============================================================================
 // 4. Horizontal-SO(2) Balance-Projected Morphing 4D-LETKF (4D-MM-LETKF, Eq. 15)
@@ -492,7 +492,7 @@ struct MorphLETKFStats {
     std::vector<double> member_shift_y_m;
 };
 
-class GaleMorphingLETKF {
+class FfslMorphingLETKF {
 public:
     // Estimate smooth horizontal displacement diffeomorphism phi_m aligning member e
     // to the provided observations (radar dBZ, 3D winds/thermo, and surface obs).
@@ -507,29 +507,29 @@ public:
     //   2. Morph ensemble into observation-aligned frame via horizontal-SO(2) rotation
     //   3. Run ECHO's native echo::da::assimilate_letkf in morphed space
     //   4. Apply posterior consensus/spread residual morph via horizontal-SO(2) rotation
-    //   5. Apply hydrostatic terrain-reference rebalance + GALE 3D Sturm-Liouville
+    //   5. Apply hydrostatic terrain-reference rebalance + FFSL 3D Sturm-Liouville
     //      Fused-Chebyshev continuity & terrain-slip projection
     static MorphLETKFStats assimilate(const Grid& grid, const ReferenceState& ref,
-                                      const Gale3DHelmholtz& helm,
+                                      const Ffsl3DHelmholtz& helm,
                                       const MorphLETKFConfig& cfg,
                                       const std::vector<da::Observation>& obs,
                                       State& state,
-                                      const GaleView3D<double>* ext_rhs = nullptr,
-                                      const GaleView3D<double>* ext_dphi = nullptr);
+                                      const FfslView3D<double>* ext_rhs = nullptr,
+                                      const FfslView3D<double>* ext_dphi = nullptr);
 
     // Asynchronous multi-time 4D-MM-LETKF:
     //   Uses time_slot_states at slot_times_s to record morphed-space EnsembleObsTrajectory
     //   via echo::da::record_obs_slot and calls echo::da::assimilate_4d_letkf in morphed space,
     //   updating analysis_state with consensus morph + hydrostatic & continuity rebalancing.
     static MorphLETKFStats assimilate_4d(const Grid& grid, const ReferenceState& ref,
-                                         const Gale3DHelmholtz& helm,
+                                         const Ffsl3DHelmholtz& helm,
                                          const MorphLETKFConfig& cfg,
                                          const std::vector<da::Observation>& obs,
                                          const std::vector<State>& time_slot_states,
                                          const std::vector<double>& slot_times_s,
                                          State& analysis_state,
-                                         const GaleView3D<double>* ext_rhs = nullptr,
-                                         const GaleView3D<double>* ext_dphi = nullptr);
+                                         const FfslView3D<double>* ext_rhs = nullptr,
+                                         const FfslView3D<double>* ext_dphi = nullptr);
 };
 
-}  // namespace echo::gale
+}  // namespace echo::ffsl

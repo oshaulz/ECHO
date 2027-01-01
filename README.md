@@ -13,7 +13,7 @@
 
 ## Architecture
 
-- **Dynamical Core (`ECHO-GALE` & `RK3-HEVI`):** Semi-implicit non-hydrostatic finite-volume core (`dt = 60 s` at `2 km`, zero acoustic substeps) with 4th-order `CS08-PPM` flux-form semi-Lagrangian transport, mixed-precision `BF16/FP32/FP64` 3D SLEVE Helmholtz solver, CUDA Graphs, and 2D GPU-aware MPI, alongside a baseline compressible `RK3-HEVI` WENO5-Z core.
+- **Dynamical Core (`FFSL` & `RK3-HEVI`):** Semi-implicit non-hydrostatic finite-volume core (`dt = 60 s` at `2 km`, zero acoustic substeps) with 4th-order `CS08-PPM` flux-form semi-Lagrangian transport, mixed-precision `BF16/FP32/FP64` 3D SLEVE Helmholtz solver, CUDA Graphs, and 2D GPU-aware MPI, alongside a baseline compressible `RK3-HEVI` WENO5-Z core.
 - **Column Physics:** 2-category, 3-moment P3 microphysics (`qi`, `ni`, `zi`, `qir`, `bir` plus opt-in interactive wildfire smoke), MYNN-EDMF 1.5-order prognostic-TKE planetary boundary layer with subgrid cloud PDF and Beljaars TOFD/orographic gravity-wave drag, two-stream correlated-k shortwave/longwave radiation, and a coupled multi-tile surface, 4-layer soil, 2-layer snowpack, 2-source canopy, interactive 1D lake (`FLake`), and urban canopy scheme.
 - **Data Assimilation & Ensembles:** GPU RPCG Balanced 3D-Var, Dual-Resolution (`10–12 km → 2 km`) Hybrid 3D/4D-EnVar with in-process causal sub-hourly FGAT Boost cycling, all-sky GOES-19/18 ABI infrared radiances with Online VarBC, all-sky microwave and COSMIC-2 GPS-RO operators, CaLDAS screen-level soil DA, HRRR-based GSD Cloud Analysis, 3-moment radar spin-up, and horizontal SO(2) Morphing 3D/4D-LETKF with stochastic physics (`SPPT`, `SKEB`, `SPP`).
 - **Portability & I/O:** Single-source C++20/Kokkos execution across NVIDIA CUDA (`cuda-release`, `cuda-lean` BF16, `cuda-mpi`), AMD ROCm/HIP, SYCL, and multi-core OpenMP; compressed CF-1.10 NetCDF-4 (`full` and `core` profiles) and HRRR/UPP-compatible GRIB2 export.
@@ -73,7 +73,7 @@ To reproduce the end-to-end Continental North America `2 km` GDPS + `3 h` FGAT B
 
 | Path | Description |
 | :--- | :--- |
-| `src/core/`, `src/dynamics/` | Grid, LCC/SLEVE geometry, `BF16/FP32` prognostic state, `ECHO-GALE` semi-implicit FFSL/Helmholtz & `RK3-HEVI` dynamical cores, 2D GPU-aware MPI |
+| `src/core/`, `src/dynamics/` | Grid, LCC/SLEVE geometry, `BF16/FP32` prognostic state, semi-implicit `FFSL`/Helmholtz & `RK3-HEVI` dynamical cores, 2D GPU-aware MPI |
 | `src/physics/` | Single-source device 3-moment P3 microphysics + wildfire smoke, MYNN-EDMF PBL + OGWD, correlated-k SW/LW radiation, and multi-tile land/snow/canopy/FLake/urban surface |
 | `src/io/`, `src/ensemble/` | GPU RPCG 3D-Var, Dual-Res Hybrid 3D/4D-EnVar, all-sky GOES ABI/MW/GPS-RO operators + Online VarBC, CaLDAS, GSD Cloud Analysis, Morphing LETKF, stochastic physics, CF-1.10 NetCDF-4 |
 | `configs/` | Domain `.toml` presets (`2 km` continental & regional, `1 km` cloud-resolving, `6 km` synoptic) |

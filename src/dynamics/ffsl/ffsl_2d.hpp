@@ -1,17 +1,17 @@
 #pragma once
 
 #include "core/types.hpp"
-#include "dynamics/gale/gale_types.hpp"
-#include "dynamics/gale/gale_vertical.hpp"
+#include "dynamics/ffsl/ffsl_types.hpp"
+#include "dynamics/ffsl/ffsl_vertical.hpp"
 
 #include <functional>
 #include <vector>
 
-namespace echo::gale {
+namespace echo::ffsl {
 
 // =============================================================================
 // 1. Exact-Adjoint SPD Weak-Form 2D SLEVE Helmholtz Operator & Solvers
-//    Matches GALE_ARCHITECTURE Section 2.1 (Eq. 2, Eq. 5, Fig. 1):
+//    Matches FFSL_ARCHITECTURE Section 2.1 (Eq. 2, Eq. 5, Fig. 1):
 //      - Exact-adjoint SPD H_SLEVE with non-orthogonal terrain metric cross-terms
 //      - On-the-fly |G|^2-augmented Cholesky-congruence preconditioner P_SLEVE^{-1}
 //        (zero 3D L_S storage; 15 fast modes solved exactly + 45 local modes via
@@ -19,13 +19,13 @@ namespace echo::gale {
 //      - Zero-Allreduce Fused Preconditioned Chebyshev outer solver (only x_k, x_{k-1}, b)
 //      - Reference exact FP64 PCG solver + H-inner-product Lanczos spectrum estimator
 // =============================================================================
-class Gale2DHelmholtz {
+class Ffsl2DHelmholtz {
 public:
     int nx = 0;
     int nz = 0;
     double dx = 2000.0;
     double dt = 60.0;
-    GaleSettings settings;
+    FfslSettings settings;
     VerticalEigenspace eig;
 
     // 2D SLEVE geometry & weak-form operator weights (column-contiguous [i * nz + k])
@@ -47,7 +47,7 @@ public:
     void init_isa_mountain(int nx_in, int nz_in, double dx_in, double z_top,
                            double dt_in, double s1,
                            const std::vector<double>& h_topo,
-                           const GaleSettings& cfg = GaleSettings{});
+                           const FfslSettings& cfg = FfslSettings{});
 
     // Build from arbitrary 2D SLEVE geometry and 2D thermodynamic reference arrays
     // (column-contiguous [i * nz + k] for cell arrays, [i * (nz-1) + k] for face arrays)
@@ -62,7 +62,7 @@ public:
                           const std::vector<double>& flat_varpi,
                           const std::vector<double>& flat_cs2,
                           const std::vector<double>& flat_wv_face,
-                          const GaleSettings& cfg = GaleSettings{});
+                          const FfslSettings& cfg = FfslSettings{});
 
     // Centered physical vertical gradient gz(u) and its exact discrete adjoint gz^T(f)
     void apply_grad_z(const double* u, double* gz) const;
@@ -104,18 +104,18 @@ public:
 };
 
 // =============================================================================
-// 2. 2D x-z Non-Hydrostatic Compressible ECHO-GALE Crucible Dycore
+// 2. 2D x-z Non-Hydrostatic Compressible ECHO FFSL Crucible Dycore
 //    - Charney-Phillips staggered levels over SLEVE terrain
-//    - Semi-implicit off-centered Crank-Nicolson coupled to Gale2DHelmholtz
+//    - Semi-implicit off-centered Crank-Nicolson coupled to Ffsl2DHelmholtz
 //    - Conservative 2D Strang-split FFSL transport for dry mass, momentum, & tracers
 //    - Direct coupling to ECHO's shared ECHO_INLINE echo::microphysics::step_p3_column
 // =============================================================================
-struct Gale2DConfig {
+struct Ffsl2DConfig {
     int    nx = 128;
     int    nz = 60;
     double dx = 2000.0;
     double z_top = 32000.0;
-    bool   use_gale_stretch = true;   // z_top * (0.45*s + 0.55*s^2); false => uniform dz
+    bool   use_ffsl_stretch = true;   // z_top * (0.45*s + 0.55*s^2); false => uniform dz
     double sleve_s1 = 10000.0;
     double sleve_s2 = 3500.0;
     double dt = 60.0;
@@ -138,10 +138,10 @@ struct Gale2DConfig {
     bool   use_pcg_reference   = false;  // false => zero-Allreduce Fused Chebyshev
     bool   fp16_local_modes    = true;
     bool   auto_spectral_bounds = true;  // Pre-estimate [lmin, lmax] once at init via Lanczos
-    GaleSettings settings;
+    FfslSettings settings;
 };
 
-struct Gale2DState {
+struct Ffsl2DState {
     int nx = 0;
     int nz = 0;
 
@@ -170,7 +170,7 @@ struct Gale2DState {
     void allocate(int nx_in, int nz_in);
 };
 
-struct Gale2DDiagnostics {
+struct Ffsl2DDiagnostics {
     double max_abs_u       = 0.0;
     double max_abs_w       = 0.0;
     double max_w           = 0.0;
@@ -188,9 +188,9 @@ struct Gale2DDiagnostics {
     int    last_helm_iters   = 0;
 };
 
-class Gale2DDycore {
+class Ffsl2DDycore {
 public:
-    Gale2DConfig cfg;
+    Ffsl2DConfig cfg;
 
     // 1D computational zeta levels
     std::vector<double> zeta_w;    // [nz + 1]
@@ -221,13 +221,13 @@ public:
     std::vector<double> thv_w;       // [nx * (nz - 1)] theta_v_bar at interior w-levels
     std::vector<double> rhot_w;      // [nx * (nz - 1)] rho_bar * theta_v_bar at interior w-levels
 
-    Gale2DHelmholtz helm;
+    Ffsl2DHelmholtz helm;
 
     double last_helm_rel_res = 0.0;
     double max_helm_rel_res  = 0.0;
     int    last_helm_iters   = 0;
 
-    explicit Gale2DDycore(const Gale2DConfig& config);
+    explicit Ffsl2DDycore(const Ffsl2DConfig& config);
 
     // Set 1D terrain h(x) [nx] and rebuild SLEVE 2D metrics
     void set_terrain(const std::vector<double>& h_in);
@@ -240,25 +240,25 @@ public:
     void init_reference_isentropic(double theta0 = 300.0, double p_sfc = phys::p0);
 
     // Initialize state at rest matching the current reference state
-    void init_state_rest(Gale2DState& st) const;
+    void init_state_rest(Ffsl2DState& st) const;
 
-    // Advance by one full semi-implicit ECHO-GALE step (dynamics + conservative FFSL + P3)
-    void step(Gale2DState& st);
+    // Advance by one full semi-implicit ECHO FFSL step (dynamics + conservative FFSL + P3)
+    void step(Ffsl2DState& st);
 
     // Advance by n_steps
-    void advance(Gale2DState& st, int n_steps);
+    void advance(Ffsl2DState& st, int n_steps);
 
     // Compute conservation and physical diagnostics
-    Gale2DDiagnostics compute_diagnostics(const Gale2DState& st) const;
+    Ffsl2DDiagnostics compute_diagnostics(const Ffsl2DState& st) const;
 
 private:
     void rebuild_geometry();
     void rebuild_helmholtz();
-    void apply_diffusion(Gale2DState& st,
+    void apply_diffusion(Ffsl2DState& st,
                          std::vector<double>& u_adv,
                          std::vector<double>& w_adv,
                          std::vector<double>& thp_adv) const;
-    void step_microphysics(Gale2DState& st) const;
+    void step_microphysics(Ffsl2DState& st) const;
 };
 
-}  // namespace echo::gale
+}  // namespace echo::ffsl

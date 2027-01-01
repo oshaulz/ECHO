@@ -81,10 +81,10 @@ add_library(echo_core STATIC
     src/core/mpi_halo.cpp
     src/core/reference_state.cpp
     src/dynamics/dycore.cpp
-    src/dynamics/gale/gale_2d.cpp
-    src/dynamics/gale/gale_3d.cpp
-    src/dynamics/gale/gale_hazards.cpp
-    src/dynamics/gale/gale_da.cpp
+    src/dynamics/ffsl/ffsl_2d.cpp
+    src/dynamics/ffsl/ffsl_3d.cpp
+    src/dynamics/ffsl/ffsl_hazards.cpp
+    src/dynamics/ffsl/ffsl_da.cpp
     src/physics/microphysics/p3.cpp
     src/physics/turbulence/smagorinsky.cpp
     src/physics/turbulence/pbl_tke.cpp
@@ -297,28 +297,28 @@ if(ECHO_BUILD_TESTS)
     echo_add_test_warnings(bench_advanced)
     add_test(NAME benchmark_advanced_features COMMAND bench_advanced)
 
-    add_executable(bench_gale_2d tests/benchmarks/bench_gale_2d.cpp)
-    target_link_libraries(bench_gale_2d PRIVATE echo_core)
-    echo_add_test_warnings(bench_gale_2d)
-    add_test(NAME benchmark_gale_2d_crucible COMMAND bench_gale_2d)
+    add_executable(bench_ffsl_2d tests/benchmarks/bench_ffsl_2d.cpp)
+    target_link_libraries(bench_ffsl_2d PRIVATE echo_core)
+    echo_add_test_warnings(bench_ffsl_2d)
+    add_test(NAME benchmark_ffsl_2d_crucible COMMAND bench_ffsl_2d)
 
-    add_executable(bench_gale_3d tests/benchmarks/bench_gale_3d.cpp)
-    target_link_libraries(bench_gale_3d PRIVATE echo_core)
-    echo_add_test_warnings(bench_gale_3d)
-    add_test(NAME benchmark_gale_3d_crucible COMMAND bench_gale_3d)
+    add_executable(bench_ffsl_3d tests/benchmarks/bench_ffsl_3d.cpp)
+    target_link_libraries(bench_ffsl_3d PRIVATE echo_core)
+    echo_add_test_warnings(bench_ffsl_3d)
+    add_test(NAME benchmark_ffsl_3d_crucible COMMAND bench_ffsl_3d)
 
-    add_executable(bench_gale_gate2 tests/benchmarks/bench_gale_gate2.cpp)
-    target_link_libraries(bench_gale_gate2 PRIVATE echo_core)
-    echo_add_test_warnings(bench_gale_gate2)
-    add_test(NAME benchmark_gale_gate2_hazards_da COMMAND bench_gale_gate2)
+    add_executable(bench_ffsl_gate2 tests/benchmarks/bench_ffsl_gate2.cpp)
+    target_link_libraries(bench_ffsl_gate2 PRIVATE echo_core)
+    echo_add_test_warnings(bench_ffsl_gate2)
+    add_test(NAME benchmark_ffsl_gate2_hazards_da COMMAND bench_ffsl_gate2)
 
-    add_executable(test_gale_e2e tests/benchmarks/test_gale_e2e.cpp)
-    target_link_libraries(test_gale_e2e PRIVATE echo_core)
-    echo_add_test_warnings(test_gale_e2e)
-    add_test(NAME integration_gale_e2e COMMAND test_gale_e2e WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_executable(test_ffsl_e2e tests/benchmarks/test_ffsl_e2e.cpp)
+    target_link_libraries(test_ffsl_e2e PRIVATE echo_core)
+    echo_add_test_warnings(test_ffsl_e2e)
+    add_test(NAME integration_ffsl_e2e COMMAND test_ffsl_e2e WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
-    add_executable(bench_gale_parity tests/benchmarks/bench_gale_parity.cpp)
-    target_link_libraries(bench_gale_parity PRIVATE echo_core)
-    echo_add_test_warnings(bench_gale_parity)
-    add_test(NAME benchmark_gale_parity COMMAND bench_gale_parity)
+    add_executable(bench_ffsl_parity tests/benchmarks/bench_ffsl_parity.cpp)
+    target_link_libraries(bench_ffsl_parity PRIVATE echo_core)
+    echo_add_test_warnings(bench_ffsl_parity)
+    add_test(NAME benchmark_ffsl_parity COMMAND bench_ffsl_parity)
 endif()

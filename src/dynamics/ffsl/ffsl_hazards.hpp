@@ -4,7 +4,7 @@
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
 #include "core/types.hpp"
-#include "dynamics/gale/gale_types.hpp"
+#include "dynamics/ffsl/ffsl_types.hpp"
 
 #include <array>
 #include <cmath>
@@ -13,10 +13,10 @@
 #include <unordered_map>
 #include <vector>
 
-namespace echo::gale {
+namespace echo::ffsl {
 
 // =============================================================================
-// 1. Sparse 500 m Active-Storm Hazard Canvas (GALE Section 2.4 & Table 2)
+// 1. Sparse 500 m Active-Storm Hazard Canvas (FFSL Section 2.4 & Table 2)
 //    Keyed by active 2 km tile ID (ty * ntx + tx). Each allocated tile holds a
 //    64 x 64 (500 m sub-grid of a 16 x 16 2 km tile) block of 4 FP32 fields:
 //      1. Max surface hail diameter D_sfc [mm]
@@ -299,7 +299,7 @@ ECHO_INLINE double oblique_impact_ke_j(double D, double vt_sfc, double u_sfc, do
 }  // namespace hail_phys
 
 // =============================================================================
-// 3. One-Way Diagnostic 3D P3 Hail Trajectory Tracker (GaleHailTracker)
+// 3. One-Way Diagnostic 3D P3 Hail Trajectory Tracker (FfslHailTracker)
 // =============================================================================
 struct HailTrackerConfig {
     double seed_w_min_ms      = 4.0;      // Min updraft w [m/s] for embryo seeding
@@ -382,9 +382,9 @@ struct HailStepOutput {
 
 }  // namespace detail
 
-class GaleHailTracker {
+class FfslHailTracker {
 public:
-    explicit GaleHailTracker(const HailTrackerConfig& cfg = HailTrackerConfig{});
+    explicit FfslHailTracker(const HailTrackerConfig& cfg = HailTrackerConfig{});
 
     void clear();
 
@@ -436,7 +436,7 @@ private:
 
 // =============================================================================
 // 4. Diagnostic 2D Okubo-Weiss Swirling Strength & Resolved-Velocity
-//    Cumulative Flux-Form Lagrangian Vorticity Budgets (GALE Eq. 14)
+//    Cumulative Flux-Form Lagrangian Vorticity Budgets (FFSL Eq. 14)
 // =============================================================================
 
 // Exact signed 2D Okubo-Weiss swirling strength:
@@ -501,9 +501,9 @@ struct VorticityParcel {
     uint8_t active                  = 1;
 };
 
-class GaleVorticityBudget {
+class FfslVorticityBudget {
 public:
-    GaleVorticityBudget() = default;
+    FfslVorticityBudget() = default;
 
     void clear();
 
@@ -536,4 +536,4 @@ private:
     std::vector<VorticityParcel> parcels_;
 };
 
-}  // namespace echo::gale
+}  // namespace echo::ffsl

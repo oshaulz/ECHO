@@ -1,8 +1,8 @@
 #pragma once
 
 #include "core/types.hpp"
-#include "dynamics/gale/gale_types.hpp"
-#include "dynamics/gale/gale_vertical.hpp"
+#include "dynamics/ffsl/ffsl_types.hpp"
+#include "dynamics/ffsl/ffsl_vertical.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -12,10 +12,10 @@
 #include <numeric>
 #include <vector>
 
-namespace echo::gale {
+namespace echo::ffsl {
 
 // =============================================================================
-// 1. Slab Partitioning & Variable Group Constants (GALE_ARCHITECTURE Sec. 2.2)
+// 1. Slab Partitioning & Variable Group Constants (FFSL_ARCHITECTURE Sec. 2.2)
 // =============================================================================
 inline constexpr int N_GROUP_A = 7;  // FP32 dynamics: rho', rho*u, rho*v, rho*w, rho*th', rho*qv, rho*tke
 inline constexpr int N_GROUP_B = 8;  // BF16 P3 hydrometeors: rho*qc, nc, qr, nr, qi, qir, bir, ni
@@ -244,7 +244,7 @@ inline void svd_thin(int m, int n, const double* A,
 
 // =============================================================================
 // 3. Structure Tensor & Exact Lossless Integer-Pixel Padded Shear Bijection
-//    Matches GALE_ARCHITECTURE Section 2.2 (Eqs. 5-6)
+//    Matches FFSL_ARCHITECTURE Section 2.2 (Eqs. 5-6)
 // =============================================================================
 struct ShearGeometry {
     double Txx        = 0.0;
@@ -486,7 +486,7 @@ struct TuckerGroupData {
     }
 };
 
-struct GaleSlabTile {
+struct FfslSlabTile {
     int           k_start = 0;
     int           nz_s    = 0;
     SlabRegime    regime  = SlabRegime::Calm;
@@ -499,7 +499,7 @@ struct GaleSlabTile {
     TuckerGroupData group_b;  // 8 BF16 P3 hydrometeors (unallocated on dry slabs)
 };
 
-struct GaleCompressionStats {
+struct FfslCompressionStats {
     int    n_slabs_total      = 0;
     int    n_slabs_calm       = 0;
     int    n_slabs_front      = 0;
@@ -1103,4 +1103,4 @@ inline ShearRankMetrics analyze_2d_integer_shear_rank(Reader2DFn&& reader_2d) {
     return out;
 }
 
-}  // namespace echo::gale
+}  // namespace echo::ffsl

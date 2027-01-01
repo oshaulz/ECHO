@@ -1931,7 +1931,7 @@ ECHO_INLINE void compute_radiation_column_smem(RadColumnAccessor& col, Real* sme
     compute_radiation_column_impl(col, scr, nz, doy, utc_now, has_moist, has_ice, enable_smoke_rad);
 }
 
-// Deprecated no-op kept briefly for cross-bucket link safety while Gale3D switches to rescale_sw_zenith.
+// Deprecated no-op kept briefly for cross-bucket link safety while Ffsl3D switches to rescale_sw_zenith.
 inline void set_last_rad_sw_utc(double) {}
 
 }  // namespace echo::radiation

@@ -3,10 +3,10 @@
 #include "core/state.hpp"
 #include "core/types.hpp"
 #include "dynamics/boundary.hpp"
-#include "dynamics/gale/gale_3d.hpp"
-#include "dynamics/gale/gale_da.hpp"
-#include "dynamics/gale/gale_hazards.hpp"
-#include "dynamics/gale/gale_helmholtz_3d.hpp"
+#include "dynamics/ffsl/ffsl_3d.hpp"
+#include "dynamics/ffsl/ffsl_da.hpp"
+#include "dynamics/ffsl/ffsl_hazards.hpp"
+#include "dynamics/ffsl/ffsl_helmholtz_3d.hpp"
 #include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
 #include "io/snapshot_writer.hpp"
@@ -23,7 +23,7 @@
 namespace {
 
 using namespace echo;
-using namespace echo::gale;
+using namespace echo::ffsl;
 
 // Exact Weisman & Klemp (1982) supercell sounding profiles
 double wk_theta_prof(double z) {
@@ -97,7 +97,7 @@ bool run_gate_2a() {
         0.010, 253.15, 50000.0, 0.68, 0.001, 0.0015, 0.0005, 0.0, is_wet_low);
 
     // -------------------------------------------------------------------------
-    // 2. Live 3D Weisman-Klemp Supercell in Gale3DDycore + One-Way P3 Hail
+    // 2. Live 3D Weisman-Klemp Supercell in Ffsl3DDycore + One-Way P3 Hail
     //    Tracker + Sparse 500 m Canvas (48x48x24 = 96x96 km = 3x3 = 9 tiles)
     // -------------------------------------------------------------------------
     GridConfig gcfg;
@@ -205,11 +205,11 @@ bool run_gate_2a() {
     mcfg.enable_p3_ice = true;
     mcfg.p3_nc0 = 2.5e8;
 
-    GaleSettings gs;
+    FfslSettings gs;
     gs.cheb_outer_iters = 6;
     gs.n_fast_modes = 10;
 
-    Gale3DDycore dycore(grid, ref, mcfg, gs);
+    Ffsl3DDycore dycore(grid, ref, mcfg, gs);
     dycore.set_tucker_audit_interval(120);
     dycore.reset_mass_baselines(state);
 
@@ -220,9 +220,9 @@ bool run_gate_2a() {
     hcfg.embryo_d_max_mm  = 8.0;
     hcfg.embryos_per_cell = 4;
     hcfg.max_sub_dt_s     = 5.0;
-    GaleHailTracker tracker(hcfg);
+    FfslHailTracker tracker(hcfg);
 
-    // Evolve live 3D GALE supercell for 42 simulated minutes (100 steps x 25 s = 2500 s),
+    // Evolve live 3D FFSL supercell for 42 simulated minutes (100 steps x 25 s = 2500 s),
     // seeding embryos during growth/maturity and tracking full fallout onto 500 m canvas!
     // Record instantaneous mid-level updraft core (up_x, up_y) when each stone lands for
     // exact storm-relative hail size sorting verification!
@@ -453,10 +453,10 @@ bool run_gate_2b() {
     mcfg.smag_cs = 0.21;
     mcfg.enable_microphysics = false;
 
-    GaleSettings gs;
+    FfslSettings gs;
     gs.cheb_outer_iters = 6;
 
-    Gale3DDycore dycore(grid, ref, mcfg, gs);
+    Ffsl3DDycore dycore(grid, ref, mcfg, gs);
     dycore.import_from_state(state);
 
     // Storm motion vector (right-moving supercell)
@@ -470,7 +470,7 @@ bool run_gate_2b() {
     const double max_oms_0_1 = *std::max_element(oms_0_1.begin(), oms_0_1.end());
 
     // Seed forward-flank inflow parcels traversing the cold-pool baroclinic zone into the updraft
-    GaleVorticityBudget vbud;
+    FfslVorticityBudget vbud;
     vbud.seed_box(grid, ref, state,
                   xc - 4000.0, xc + 14000.0,
                   yc - 4000.0, yc + 8000.0,
@@ -806,7 +806,7 @@ bool run_gate_2c() {
         Kokkos::deep_copy(st.sfc.v10m, hv10);
     };
 
-    // Build Gale3DDycore & Helmholtz operator for dt = 60 s over the sloped SLEVE ridge
+    // Build Ffsl3DDycore & Helmholtz operator for dt = 60 s over the sloped SLEVE ridge
     ModelConfig mcfg;
     mcfg.dt = 60.0;
     mcfg.rayleigh_depth = 3500.0;
@@ -815,10 +815,10 @@ bool run_gate_2c() {
     mcfg.smag_cs = 0.21;
     mcfg.enable_microphysics = false;  // Keep dry+moist-vapor dynamics clean for shock audit at dt=60s
 
-    GaleSettings gs;
+    FfslSettings gs;
     gs.cheb_outer_iters = 8;
 
-    Gale3DDycore dycore(grid, ref, mcfg, gs);
+    Ffsl3DDycore dycore(grid, ref, mcfg, gs);
 
     // 1. Truth ("Nature Run"): storm at (40 km, 38 km), amp = 1.0
     GridConfig truth_cfg = cfg;
@@ -1053,7 +1053,7 @@ bool run_gate_2c() {
     const auto euler_stats = da::assimilate_letkf(grid, ref, lcfg, obs, prior_euler);
     const auto met_euler   = eval_against_truth(prior_euler);
 
-    // 4B. GALE Horizontal-SO(2) Hydrostatic-Rebalanced 4D-MM-LETKF (multi-time 4D trajectory!)
+    // 4B. FFSL Horizontal-SO(2) Hydrostatic-Rebalanced 4D-MM-LETKF (multi-time 4D trajectory!)
     //     Save prior for 2-slot asynchronous 4D-MM-LETKF (t = 0 s and t = 60 s) calling
     //     echo::da::record_obs_slot + echo::da::assimilate_4d_letkf in morphed space!
     MorphLETKFConfig mda_cfg;
@@ -1100,11 +1100,11 @@ bool run_gate_2c() {
     clone_state(prior_morph, slot_states[1]);
     const std::vector<double> slot_times = {0.0, 60.0};
 
-    const auto morph_stats = GaleMorphingLETKF::assimilate_4d(
+    const auto morph_stats = FfslMorphingLETKF::assimilate_4d(
         grid, ref, dycore.helmholtz(), mda_cfg, obs_4d, slot_states, slot_times, prior_morph);
     const auto met_morph = eval_against_truth(prior_morph);
 
-    // 5. Launch post-DA ensemble forecast at dt = 60 s in Gale3DDycore over sloped SLEVE terrain!
+    // 5. Launch post-DA ensemble forecast at dt = 60 s in Ffsl3DDycore over sloped SLEVE terrain!
     //    Verify zero acoustic shock & exact conservation.
     dycore.import_from_state(prior_morph);
     double max_post_w = 0.0;
@@ -1143,7 +1143,7 @@ bool run_gate_2c() {
               << " -> " << morph_stats.proj_stats.div_norm_after
               << " (slip err=" << morph_stats.proj_stats.max_slip_err << " m/s)\n"
               << std::fixed << std::setprecision(2)
-              << "  Post-DA 5x60s Gale3D forecast: max|w|=" << max_post_w
+              << "  Post-DA 5x60s Ffsl3D forecast: max|w|=" << max_post_w
               << " m/s, max helm res=" << std::scientific << std::setprecision(2) << max_post_res
               << ", mass drift=" << post_mass_drift << "\n";
 
@@ -1175,7 +1175,7 @@ int main(int argc, char* argv[]) {
     {
         const auto t0 = std::chrono::steady_clock::now();
         std::cout << "=======================================================================\n";
-        std::cout << "  ECHO-GALE Gate 2 Crucible: P3 Hail, Vorticity Budgets & 4D-MM-LETKF\n";
+        std::cout << "  ECHO FFSL Gate 2 Crucible: P3 Hail, Vorticity Budgets & 4D-MM-LETKF\n";
         std::cout << "=======================================================================\n";
 
         const bool ok_2a = run_gate_2a();

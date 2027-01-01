@@ -136,14 +136,14 @@ RADAR_21Z_ARGS+=(--gridded-da "${CASE_21Z}/fused_radar.nc")
 if [ "$RUN_CTRL" = "1" ]; then
     echo ""
     echo "[Run A] Control ${N_ENS}-member ensemble -> ${CTRL_NC}"
-    ECHO_GALE_PROFILE=1 "$ECHO_BIN" "${COMMON_21Z_ARGS[@]}" --out "$CTRL_NC" 2>&1 | tee "${OUT_ROOT}/run_a_ctrl.log"
+    ECHO_FFSL_PROFILE=1 "$ECHO_BIN" "${COMMON_21Z_ARGS[@]}" --out "$CTRL_NC" 2>&1 | tee "${OUT_ROOT}/run_a_ctrl.log"
 fi
 
 # 3. Run B: 21:00Z Cold-Start Gridded DA (--mrms-goes Pass A + --gridded-da Pass B)
 if [ "$RUN_COLD_GDA" = "1" ]; then
     echo ""
     echo "[Run B] Cold-Start Gridded DA ${N_ENS}-member ensemble -> ${GDA_COLD_NC}"
-    ECHO_GALE_PROFILE=1 "$ECHO_BIN" "${COMMON_21Z_ARGS[@]}" "${RADAR_21Z_ARGS[@]}" --out "$GDA_COLD_NC" \
+    ECHO_FFSL_PROFILE=1 "$ECHO_BIN" "${COMMON_21Z_ARGS[@]}" "${RADAR_21Z_ARGS[@]}" --out "$GDA_COLD_NC" \
         2>&1 | tee "${OUT_ROOT}/run_b_gda_cold.log"
 fi
 
@@ -196,7 +196,7 @@ if [ "$RUN_CYCLED_GDA" = "1" ]; then
 
     echo ""
     echo "[Run C / Cycle 1] Cold-start spin-up ${CYCLE_M30} -> ${CYCLE_M15} (15 min)..."
-    ECHO_GALE_PROFILE=1 "$ECHO_BIN" "${SPINUP_2030_ARGS[@]}" 2>&1 | tee "${OUT_ROOT}/run_c_spinup_2030z.log"
+    ECHO_FFSL_PROFILE=1 "$ECHO_BIN" "${SPINUP_2030_ARGS[@]}" 2>&1 | tee "${OUT_ROOT}/run_c_spinup_2030z.log"
 
     SPINUP_2045_ARGS=(
         run
@@ -216,11 +216,11 @@ if [ "$RUN_CYCLED_GDA" = "1" ]; then
 
     echo ""
     echo "[Run C / Cycle 2] Warm-cycle spin-up ${CYCLE_M15} -> ${CYCLE} (15 min)..."
-    ECHO_GALE_PROFILE=1 "$ECHO_BIN" "${SPINUP_2045_ARGS[@]}" 2>&1 | tee "${OUT_ROOT}/run_c_spinup_2045z.log"
+    ECHO_FFSL_PROFILE=1 "$ECHO_BIN" "${SPINUP_2045_ARGS[@]}" 2>&1 | tee "${OUT_ROOT}/run_c_spinup_2045z.log"
 
     echo ""
     echo "[Run C / Forecast] Warm-cycled 21:00Z + MM-LETKF + MRMS/GOES + Gridded DA -> ${GDA_CYCLED_NC}"
-    ECHO_GALE_PROFILE=1 "$ECHO_BIN" \
+    ECHO_FFSL_PROFILE=1 "$ECHO_BIN" \
         "${COMMON_21Z_ARGS[@]}" \
         --restart-in "${RESTART_DIR}/restart_2100z.nc" \
         "${RADAR_21Z_ARGS[@]}" \

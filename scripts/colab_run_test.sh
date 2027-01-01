@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Turnkey real-data prep, Drive archival/reuse, GPU ECHO-GALE forecast (ECHO_GALE_PROFILE=1),
+# Turnkey real-data prep, Drive archival/reuse, GPU ECHO FFSL forecast (ECHO_FFSL_PROFILE=1),
 # head-to-head verification (obs + HRRR + MRMS), and 15-min H.264 MP4 export.
 #
 # Configurable environment variables:
@@ -267,9 +267,9 @@ if [ "$PREP_ONLY" = "1" ]; then
     exit 0
 fi
 
-# ── Step B: GPU Forecast Integration with ECHO_GALE_PROFILE=1 ────────────────
+# ── Step B: GPU Forecast Integration with ECHO_FFSL_PROFILE=1 ────────────────
 echo ""
-echo "[Step B] Running GPU ECHO-GALE forecast (${HOURS} h, output every ${OUT_INTERVAL_S} s)..."
+echo "[Step B] Running GPU ECHO FFSL forecast (${HOURS} h, output every ${OUT_INTERVAL_S} s)..."
 RUN_ARGS=(
     run
     --config "$CONFIG_FILE"
@@ -312,7 +312,7 @@ if command -v nvidia-smi >/dev/null 2>&1; then
 fi
 
 T0_S=$(date +%s)
-ECHO_GALE_PROFILE=1 "$ECHO_BIN" "${RUN_ARGS[@]}" 2>&1 | tee "${RUN_DIR}/forecast.log"
+ECHO_FFSL_PROFILE=1 "$ECHO_BIN" "${RUN_ARGS[@]}" 2>&1 | tee "${RUN_DIR}/forecast.log"
 T1_S=$(date +%s)
 WALL_S=$((T1_S - T0_S))
 
@@ -417,8 +417,8 @@ echo "[Step D] Writing consolidated scorecard -> ${SCORECARD}"
     echo "--- Init, Offline Static Geo, Great Lakes SST & Obs Audit ---"
     cat "${RUN_DIR}/init_audit.txt" 2>/dev/null || true
     echo ""
-    echo "--- Forecast Performance & ECHO_GALE_PROFILE Summary ---"
-    grep -E "Completed ECHO-GALE|ms/step|MCUPS|GALE_PROFILE|PROFILE|Step[0-9]|Helm|PBL|P3|Rad|Surface" "${RUN_DIR}/forecast.log" | tail -n 35 || true
+    echo "--- Forecast Performance & ECHO_FFSL_PROFILE Summary ---"
+    grep -E "Completed ECHO FFSL|ms/step|MCUPS|FFSL_PROFILE|PROFILE|Step[0-9]|Helm|PBL|P3|Rad|Surface" "${RUN_DIR}/forecast.log" | tail -n 35 || true
     echo ""
     echo "--- Surface Verification (verify.py f000) ---"
     cat "${RUN_DIR}/verify_f000.log" 2>/dev/null | tail -n 45 || true

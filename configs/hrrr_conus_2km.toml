@@ -1,4 +1,4 @@
-# ECHO (ECHO-GALE) HRRR-Sized CONUS 2 km Configuration
+# ECHO (FFSL) HRRR-Sized CONUS 2 km Configuration
 # Domain: 2688 x 1600 x 60 uniform 2 km LCC (5,376 x 3,200 km, 258.05M cells, z_top = 32 km)
 # Usage:
 #   ./build/apple-openmp/echo config-check --config configs/hrrr_conus_2km.toml
@@ -12,7 +12,7 @@ out_interval_s = 3600.0
 rng_seed = 424242
 
 [dynamics]
-dycore = "gale"
+dycore = "ffsl"
 dt = 60.0
 n_acoustic = 1
 rayleigh_depth = 6000.0
@@ -23,7 +23,7 @@ enable_spectral_nudging = true
 spectral_nudge_wavelength_m = 2_000_000.0
 spectral_nudge_tau = 10800.0
 
-[gale]
+[ffsl]
 alpha_si = 0.55
 n_fast_modes = 15
 cheb_local_sweeps = 6

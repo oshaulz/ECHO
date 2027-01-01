@@ -4,21 +4,21 @@
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
 #include "core/types.hpp"
-#include "dynamics/gale/gale_duhamel.hpp"
-#include "dynamics/gale/gale_helmholtz_3d.hpp"
-#include "dynamics/gale/gale_mpi.hpp"
-#include "dynamics/gale/gale_qdeim.hpp"
-#include "dynamics/gale/gale_tucker.hpp"
-#include "dynamics/gale/gale_types.hpp"
+#include "dynamics/ffsl/ffsl_duhamel.hpp"
+#include "dynamics/ffsl/ffsl_helmholtz_3d.hpp"
+#include "dynamics/ffsl/ffsl_mpi.hpp"
+#include "dynamics/ffsl/ffsl_qdeim.hpp"
+#include "dynamics/ffsl/ffsl_tucker.hpp"
+#include "dynamics/ffsl/ffsl_types.hpp"
 #include "ensemble/stochastic.hpp"
 
 #include <memory>
 #include <vector>
 
-namespace echo::gale {
+namespace echo::ffsl {
 
-// Per-step diagnostic & compression audit metrics returned by Gale3DDycore
-struct GaleStepStats {
+// Per-step diagnostic & compression audit metrics returned by Ffsl3DDycore
+struct FfslStepStats {
     double helm_rel_res       = 0.0;
     double max_helm_rel_res   = 0.0;
     int    helm_iters         = 0;
@@ -42,10 +42,10 @@ struct GaleStepStats {
     double water_rel_drift    = 0.0;
     double step_wall_ms       = 0.0;
 
-    GaleCompressionStats comp_stats;
+    FfslCompressionStats comp_stats;
 };
 
-// Complete 3D Non-Hydrostatic ECHO-GALE Dynamical Core (Gate 1)
+// Complete 3D Non-Hydrostatic ECHO FFSL Dynamical Core (Gate 1)
 //   - Interoperates natively with ECHO's Grid, ReferenceState, ModelConfig, SurfaceState, and State
 //   - Ensemble-ready (n_ens >= 1)
 //   - Uniform timestep dt = 15-60 s with zero acoustic substeps (off-centered Crank-Nicolson +
@@ -55,10 +55,10 @@ struct GaleStepStats {
 //   - Decoupled 2D horizontal Smagorinsky (WRF km_opt=4) + 6th-order monotonic filter
 //   - Full 4-physics coupling: 100% 2 km MOST surface + MYNN/EDMF TKE PBL + Q-DEIM clear-sky
 //     Delta-Eddington radiation + persistent-thread wet-cell stream-compacted 2M P3 + diabatic d(pi')
-class Gale3DDycore {
+class Ffsl3DDycore {
 public:
-    Gale3DDycore(const Grid& grid, const ReferenceState& ref,
-                 const ModelConfig& mcfg, const GaleSettings& gcfg = GaleSettings{});
+    Ffsl3DDycore(const Grid& grid, const ReferenceState& ref,
+                 const ModelConfig& mcfg, const FfslSettings& gcfg = FfslSettings{});
 
     // Optional solver / filtering / MPI controls
     void set_use_pcg_reference(bool use_pcg) { use_pcg_reference_ = use_pcg; }
@@ -67,7 +67,7 @@ public:
     void set_tucker_audit_interval(int steps) { tucker_audit_interval_ = std::max(1, steps); }
     void set_diag_interval(int steps) { diag_interval_ = std::max(1, steps); }
     void set_sfc_diag_interval(int steps) { sfc_diag_interval_ = std::max(1, steps); }
-    void set_mpi_halo(const GaleMpiHalo* mpi) {
+    void set_mpi_halo(const FfslMpiHalo* mpi) {
         mpi_halo_   = mpi;
         dct_cap_mx_ = 0;
         dct_cap_my_ = 0;
@@ -128,20 +128,20 @@ public:
                                  double lambda_lo_m = 600.0e3,
                                  double lambda_hi_m = 1200.0e3);
 
-    // Advance one full semi-implicit ECHO-GALE step (dynamics + transport + 4-physics + diabatic d(pi'))
+    // Advance one full semi-implicit ECHO FFSL step (dynamics + transport + 4-physics + diabatic d(pi'))
     void step(State& state, double dt_override = -1.0);
 
     // Advance n_steps timesteps
     void advance(State& state, int n_steps, double dt_override = -1.0);
 
     // Run 3-slab Tucker compression + RH>95% / flux-variance guard + Q-DEIM basis audit
-    GaleCompressionStats run_tucker_qdeim_audit(const State& state, int ens_idx = 0);
+    FfslCompressionStats run_tucker_qdeim_audit(const State& state, int ens_idx = 0);
 
-    const GaleStepStats&      last_stats()      const { return stats_; }
-    const Gale3DHelmholtz&    helmholtz()       const { return helm_; }
+    const FfslStepStats&      last_stats()      const { return stats_; }
+    const Ffsl3DHelmholtz&    helmholtz()       const { return helm_; }
     const View4D<double>&     rho_dry()         const { return rho_dry_; }
-    const GaleView3D<double>& scratch_rhs()     const { return rhs_; }
-    const GaleView3D<double>& scratch_dphi()    const { return dphi_; }
+    const FfslView3D<double>& scratch_rhs()     const { return rhs_; }
+    const FfslView3D<double>& scratch_dphi()    const { return dphi_; }
     const View2D<uint64_t>&   qcond_tile_mask() const { return qcond_tile_mask_; }
     bool                      qcond_mask_valid() const { return qcond_mask_valid_; }
     const View4D<double>&     last_dct_coeff()   const { return d_nudge_coeff_; }
@@ -170,8 +170,8 @@ private:
     const Grid&           grid_;
     const ReferenceState& ref_;
     ModelConfig           mcfg_;
-    GaleSettings          gcfg_;
-    Gale3DHelmholtz       helm_;
+    FfslSettings          gcfg_;
+    Ffsl3DHelmholtz       helm_;
 
     double cached_dt_          = -1.0;
     bool   use_pcg_reference_  = false;
@@ -199,12 +199,12 @@ private:
     // (3D reference/metric fields read directly from ref_ and grid_ -> 0 B/cell duplication!)
     View2D<double>      davies_wt_;      // (ny, nx)
     View2D<double>      coriolis_;       // (ny, nx)
-    GaleView2D<float>   m_2d_;           // (ny, nx) coalesced FP32 map-scale factor m(j,i) (0 sqrt/div in FFSL!)
-    GaleView2D<uint8_t> flat_col_mask_;  // (ny, nx) static 2D terrain-slope bitmask for exact flat-terrain skips
+    FfslView2D<float>   m_2d_;           // (ny, nx) coalesced FP32 map-scale factor m(j,i) (0 sqrt/div in FFSL!)
+    FfslView2D<uint8_t> flat_col_mask_;  // (ny, nx) static 2D terrain-slope bitmask for exact flat-terrain skips
 
     // Preallocated 2D boundary velocity staging planes (eliminates per-step cudaMalloc/cudaFree!)
-    GaleView2D<float>   u_n_east_;       // (ny, nz)
-    GaleView2D<float>   v_n_north_;      // (nx, nz)
+    FfslView2D<float>   u_n_east_;       // (ny, nz)
+    FfslView2D<float>   v_n_north_;      // (nx, nz)
 
     // Preallocated 16x16 active-tile uint64_t k-bitmasks for bit-exact 3x3 hydrometeor & qcond skipping
     View2D<uint64_t>    hydro_mask1_;    // (nt_y, nt_x) raw active k-bits after Z1 (scalar 1)
@@ -322,16 +322,16 @@ private:
     // Conservative dry air density (n_ens, nz, ny, nx) in FP64 (i-stride-1 matching State) for < 1e-13 conservation
     View4D<double> rho_dry_;
 
-    // Lean preallocated per-member dynamics scratch (5 GaleView3D<Real> + 2 GaleView3D<double> = 36 B/cell,
+    // Lean preallocated per-member dynamics scratch (5 FfslView3D<Real> + 2 FfslView3D<double> = 36 B/cell,
     // warp-coalesced LayoutLeft on GPU / L1-contiguous LayoutRight on CPU; stages aggressively aliased +
     // FFSL borrows idle helm_.s_xkm1/s_tmp/s_gz during non-Helmholtz phases!)
-    GaleView3D<Real>   u_adv_;    // (ny, nx + 1, nz): u_adv -> u_dag -> u_mid
-    GaleView3D<Real>   v_adv_;    // (ny + 1, nx, nz): v_adv -> v_dag -> v_mid
-    GaleView3D<Real>   w_buf_;    // (ny, nx, nz + 1): omega_n -> w_adv -> w_dag -> om_mid
-    GaleView3D<Real>   thp_buf_;  // (ny, nx, nz): thp_adv -> thp_dag (also pre-physics thp when n_ens == 1)
-    GaleView3D<Real>   phi_adv_;  // (ny, nx, nz): phi_adv (also pre-physics qv when n_ens == 1)
-    GaleView3D<double> rhs_;      // (ny, nx, nz): Helmholtz RHS (also FFSL/Smag/grad_z scratch)
-    GaleView3D<double> dphi_;     // (ny, nx, nz): Helmholtz solution (also FFSL/Smag/grad_z scratch)
+    FfslView3D<Real>   u_adv_;    // (ny, nx + 1, nz): u_adv -> u_dag -> u_mid
+    FfslView3D<Real>   v_adv_;    // (ny + 1, nx, nz): v_adv -> v_dag -> v_mid
+    FfslView3D<Real>   w_buf_;    // (ny, nx, nz + 1): omega_n -> w_adv -> w_dag -> om_mid
+    FfslView3D<Real>   thp_buf_;  // (ny, nx, nz): thp_adv -> thp_dag (also pre-physics thp when n_ens == 1)
+    FfslView3D<Real>   phi_adv_;  // (ny, nx, nz): phi_adv (also pre-physics qv when n_ens == 1)
+    FfslView3D<double> rhs_;      // (ny, nx, nz): Helmholtz RHS (also FFSL/Smag/grad_z scratch)
+    FfslView3D<double> dphi_;     // (ny, nx, nz): Helmholtz solution (also FFSL/Smag/grad_z scratch)
 
     // Pre-physics snapshots for exact diabatic Exner pressure expansion & SPPT
     // (allocated only when n_ens > 1; for n_ens == 1, thp_buf_ & phi_adv_ hold the pre-physics snapshots!)
@@ -403,9 +403,9 @@ private:
 
     // Optional ensemble stochastic physics (SPPT / SKEB) and MPI halo exchange
     std::unique_ptr<echo::ensemble::StochasticEngine> stoch_;
-    const GaleMpiHalo* mpi_halo_ = nullptr;
+    const FfslMpiHalo* mpi_halo_ = nullptr;
 
-    GaleStepStats stats_;
+    FfslStepStats stats_;
 };
 
-}  // namespace echo::gale
+}  // namespace echo::ffsl

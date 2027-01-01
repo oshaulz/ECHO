@@ -514,7 +514,7 @@ ECHO_INLINE Real ocean_albedo_direct(Real mu0) {
 }
 
 // v5.3.8 NCH-R4: Unified broadband surface albedo & emissivity shared identically across
-// radiation (CGridRadColumn, Gale3DRadColumnDev, rad_qdeim_project) and surface_column.hpp.
+// radiation (CGridRadColumn, Ffsl3DRadColumnDev, rad_qdeim_project) and surface_column.hpp.
 ECHO_INLINE Real compute_surface_albedo(Real f_land, Real f_ice, Real f_wat,
                                         Real alb_land_base, Real swe,
                                         Real snow_age_days = Real(-1.0),

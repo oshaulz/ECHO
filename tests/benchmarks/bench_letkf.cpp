@@ -3,8 +3,8 @@
 #include "core/state.hpp"
 #include "dynamics/dycore.hpp"
 #include "dynamics/boundary.hpp"
-#include "dynamics/gale/gale_da.hpp"
-#include "dynamics/gale/gale_helmholtz_3d.hpp"
+#include "dynamics/ffsl/ffsl_da.hpp"
+#include "dynamics/ffsl/ffsl_helmholtz_3d.hpp"
 #include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
 #include "ensemble/stochastic.hpp"
@@ -310,8 +310,8 @@ int main(int argc, char* argv[]) {
             echo::ReferenceState mref(mgrid);
             mref.init_constant_N(mgrid, 290.0, 0.01);
 
-            echo::gale::Gale3DHelmholtz mhelm;
-            echo::gale::GaleSettings hset;
+            echo::ffsl::Ffsl3DHelmholtz mhelm;
+            echo::ffsl::FfslSettings hset;
             hset.cheb_outer_iters = 10;
             mhelm.init_from_echo_grid(mgrid, mref, 180.0, 0.0, 0.0, hset);
 
@@ -395,7 +395,7 @@ int main(int argc, char* argv[]) {
             Kokkos::deep_copy(truth_st.sfc.land_mask, echo::Real(1.0));
             const double x_true_m = 44000.0;
             seed_band(truth_st, 0, x_true_m, 1.0, 3200.0);
-            echo::gale::hydrostatic_terrain_rebalance(tgrid, tref, truth_st);
+            echo::ffsl::hydrostatic_terrain_rebalance(tgrid, tref, truth_st);
 
             // Compute truth 2D column-max dBZ and k=2 dBZ/u/v/T2m for scoring & synthetic obs
             auto compute_colmax_dbz_mean = [&](const echo::State& st, std::vector<double>& dbz_2d) {
@@ -453,7 +453,7 @@ int main(int argc, char* argv[]) {
                 const double bow_e = 2400.0 + 1200.0 * std::cos(1.3 * (e + 1));
                 seed_band(ens_prior, e, x_e, amp_e, bow_e);
             }
-            echo::gale::hydrostatic_terrain_rebalance(mgrid, mref, ens_prior);
+            echo::ffsl::hydrostatic_terrain_rebalance(mgrid, mref, ens_prior);
             echo::bc::fill_dynamics_halos(ens_prior, mgrid_cfg);
             echo::bc::fill_moisture_halos(ens_prior, mgrid_cfg);
 
@@ -543,7 +543,7 @@ int main(int argc, char* argv[]) {
             };
             const double dry_mass_before = compute_dry_mass_proxy(ens_prior);
 
-            echo::gale::MorphLETKFConfig mcfg_da;
+            echo::ffsl::MorphLETKFConfig mcfg_da;
             mcfg_da.letkf_cfg.horiz_loc_m = 16000.0;
             mcfg_da.letkf_cfg.vert_loc_m  = 3500.0;
             mcfg_da.letkf_cfg.mult_inflation = 1.05;
@@ -563,7 +563,7 @@ int main(int argc, char* argv[]) {
             // (A) Standard LETKF
             echo::da::assimilate_letkf(mgrid, mref, mcfg_da.letkf_cfg, sq_obs, st_std);
             // (B) Horizontal-SO(2) Morphing LETKF + SLEVE Continuity Projection
-            auto mstats = echo::gale::GaleMorphingLETKF::assimilate(mgrid, mref, mhelm, mcfg_da, sq_obs, st_morph);
+            auto mstats = echo::ffsl::FfslMorphingLETKF::assimilate(mgrid, mref, mhelm, mcfg_da, sq_obs, st_morph);
 
             // Compute quantitative scoring metrics: Position error [km], 2D dBZ RMSE, FSS (>=25 dBZ, r=2 cells), NaN check, dry mass drift
             auto score_band = [&](const echo::State& st, double& pos_err_km, double& dbz_rmse, double& fss25, bool& all_finite) {

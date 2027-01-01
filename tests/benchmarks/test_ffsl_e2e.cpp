@@ -2,10 +2,10 @@
 #include "core/grid.hpp"
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
-#include "dynamics/gale/gale_3d.hpp"
-#include "dynamics/gale/gale_da.hpp"
-#include "dynamics/gale/gale_hazards.hpp"
-#include "dynamics/gale/gale_mpi.hpp"
+#include "dynamics/ffsl/ffsl_3d.hpp"
+#include "dynamics/ffsl/ffsl_da.hpp"
+#include "dynamics/ffsl/ffsl_hazards.hpp"
+#include "dynamics/ffsl/ffsl_mpi.hpp"
 #include "ensemble/diagnostics.hpp"
 #include "ensemble/stochastic.hpp"
 #include "io/real_case_io.hpp"
@@ -52,7 +52,7 @@ std::string find_configs_dir() {
 }
 
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
-bool write_gale_e2e_lbc(const std::string& path, const echo::Grid& grid, const echo::ReferenceState& ref) {
+bool write_ffsl_e2e_lbc(const std::string& path, const echo::Grid& grid, const echo::ReferenceState& ref) {
     const int nt = 3;
     const int nz = grid.cfg.nz;
     const int ny = grid.cfg.ny;
@@ -110,7 +110,7 @@ bool write_gale_e2e_lbc(const std::string& path, const echo::Grid& grid, const e
 int main(int argc, char* argv[]) {
     Kokkos::initialize(argc, argv);
     {
-        std::cout << "=== ECHO (ECHO-GALE) Step 6 End-to-End Operational Integration Gate ===\n";
+        std::cout << "=== ECHO (FFSL) Step 6 End-to-End Operational Integration Gate ===\n";
 
         // ---------------------------------------------------------------------
         // 1. Validate Operational Presets & Audited VRAM Estimates
@@ -132,7 +132,7 @@ int main(int argc, char* argv[]) {
                       << " GiB, lbc=" << hh_mem.lbc_mb / 1024.0 << " GiB)\n";
 
             check(hh_ok, "configs/hrrr_hrdps_2km.toml loads & validates (" + err + ")");
-            check(hh_cfg.model.dycore == echo::DycoreType::GALE &&
+            check(hh_cfg.model.dycore == echo::DycoreType::FFSL &&
                       hh_cfg.grid.nx == 3200 && hh_cfg.grid.ny == 2560 && hh_cfg.grid.nz == 60 &&
                       std::abs(hh_cfg.grid.dx - 2000.0) < 1e-6 &&
                       std::abs(hh_cfg.grid.z_top - 32000.0) < 1e-6 &&
@@ -140,7 +140,7 @@ int main(int argc, char* argv[]) {
                       hh_cfg.model.davies_width == 24 &&
                       std::abs(hh_cfg.model.davies_tau - 200.0) < 1e-6 &&
                       std::abs(hh_cfg.io.duration_s - 120.0 * 3600.0) < 1e-3,
-                  "hrrr_hrdps_2km.toml matches 3200x2560x60 uniform 2 km, 120 h, dt=60 s, davies_width=24/tau=200 s GALE spec");
+                  "hrrr_hrdps_2km.toml matches 3200x2560x60 uniform 2 km, 120 h, dt=60 s, davies_width=24/tau=200 s FFSL spec");
             check(hh_mem.grid_ref_mb < 300.0 && hh_mem.lbc_mb < 1500.0 &&
                       hh_gb >= 45.0 && hh_gb <= 90.0,
                   "hrrr_hrdps_2km.toml honest audited VRAM tracks actual GPU allocations");
@@ -149,9 +149,9 @@ int main(int argc, char* argv[]) {
             warns.clear();
             const bool gl_ok = echo::load_config_file(cfg_dir + "/great_lakes_2km.toml", gl_cfg, err) &&
                                echo::validate_config(gl_cfg, warns, err);
-            check(gl_ok && gl_cfg.model.dycore == echo::DycoreType::GALE &&
+            check(gl_ok && gl_cfg.model.dycore == echo::DycoreType::FFSL &&
                       std::abs(gl_cfg.model.dt - 60.0) < 1e-6,
-                  "configs/great_lakes_2km.toml loads & validates with ECHO-GALE (dt=60 s)");
+                  "configs/great_lakes_2km.toml loads & validates with ECHO FFSL (dt=60 s)");
 
             echo::RunConfig sp_cfg;
             warns.clear();
@@ -161,7 +161,7 @@ int main(int argc, char* argv[]) {
             const double sp_gb = sp_mem.total_mb / 1024.0;
             std::cout << "  southern_plains_2km.toml audited VRAM (n_ens=" << sp_cfg.grid.n_ens
                       << ") = " << std::fixed << std::setprecision(2) << sp_gb << " GiB\n";
-            check(sp_ok && sp_cfg.model.dycore == echo::DycoreType::GALE &&
+            check(sp_ok && sp_cfg.model.dycore == echo::DycoreType::FFSL &&
                       sp_cfg.grid.nx == 640 && sp_cfg.grid.ny == 512 && sp_cfg.grid.nz == 60 &&
                       sp_cfg.grid.n_ens == 16 &&
                       std::abs(sp_cfg.grid.dx - 2000.0) < 1e-6 &&
@@ -172,20 +172,20 @@ int main(int argc, char* argv[]) {
                       std::abs(sp_cfg.grid.truelat1 - 30.0) < 1e-6 &&
                       std::abs(sp_cfg.grid.truelat2 - 42.0) < 1e-6 &&
                       std::abs(sp_cfg.model.dt - 60.0) < 1e-6 &&
-                      sp_cfg.model.gale.cheb_outer_iters == 8 &&
+                      sp_cfg.model.ffsl.cheb_outer_iters == 8 &&
                       sp_gb < 75.0,
-                  "configs/southern_plains_2km.toml validates (640x512x60, n_ens=16, cheb_outer=8, GALE dt=60 s, fits 1x H100)");
+                  "configs/southern_plains_2km.toml validates (640x512x60, n_ens=16, cheb_outer=8, FFSL dt=60 s, fits 1x H100)");
         }
 
         // ---------------------------------------------------------------------
-        // 2. Verify Lightweight GaleMpiHalo Wrapper (Single-Rank + 2D Fast-Mode Halo)
+        // 2. Verify Lightweight FfslMpiHalo Wrapper (Single-Rank + 2D Fast-Mode Halo)
         // ---------------------------------------------------------------------
         {
-            echo::gale::GaleMpiHalo mpi_halo;
+            echo::ffsl::FfslMpiHalo mpi_halo;
             auto local_cfg = mpi_halo.init(echo::GridConfig::great_lakes_2km(1));
             check(mpi_halo.rank() == 0 && mpi_halo.size() == 1 && mpi_halo.is_tile_aligned() &&
                       local_cfg.nx == 720 && local_cfg.ny == 480,
-                  "GaleMpiHalo initializes cleanly with tile alignment check");
+                  "FfslMpiHalo initializes cleanly with tile alignment check");
 
             std::vector<double> plane(static_cast<size_t>(10 * 10), 0.0);
             for (int j = 0; j < 8; ++j) {
@@ -196,22 +196,22 @@ int main(int argc, char* argv[]) {
             mpi_halo.exchange_fast_mode_2d(plane, 8, 8, 1, true, false);
             // West ghost (j=1, i=0) should wrap to east interior (j=1, i=8) = 8.0; south ghost (j=0, i=1) Neumann = 1.0
             check(std::abs(plane[1 * 10 + 0] - 8.0) < 1e-12 && std::abs(plane[0 * 10 + 1] - 1.0) < 1e-12,
-                  "GaleMpiHalo 2D fast-mode periodic-X / Neumann-Y halo fill exact");
+                  "FfslMpiHalo 2D fast-mode periodic-X / Neumann-Y halo fill exact");
         }
 
         // ---------------------------------------------------------------------
-        // 3. Full 4-Member Operational ECHO-GALE Pipeline:
-        //    write init/LBC/obs -> load_init_netcdf -> GaleMorphingLETKF ->
-        //    Gale3DDycore + LBCStreamer + Spectral Nudging + SPPT/SKEB +
-        //    GaleHailTracker + SparseHazardCanvas500m + ForecastWriter ->
+        // 3. Full 4-Member Operational ECHO FFSL Pipeline:
+        //    write init/LBC/obs -> load_init_netcdf -> FfslMorphingLETKF ->
+        //    Ffsl3DDycore + LBCStreamer + Spectral Nudging + SPPT/SKEB +
+        //    FfslHailTracker + SparseHazardCanvas500m + ForecastWriter ->
         //    save_restart_netcdf -> load_restart_netcdf warm-cycling match!
         // ---------------------------------------------------------------------
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
-        const std::string init_nc    = "/tmp/echo_gale_e2e_init.nc";
-        const std::string lbc_nc     = "/tmp/echo_gale_e2e_lbc.nc";
-        const std::string obs_csv    = "/tmp/echo_gale_e2e_obs.csv";
-        const std::string fcst_nc    = "/tmp/echo_gale_e2e_forecast.nc";
-        const std::string restart_nc = "/tmp/echo_gale_e2e_restart.nc";
+        const std::string init_nc    = "/tmp/echo_ffsl_e2e_init.nc";
+        const std::string lbc_nc     = "/tmp/echo_ffsl_e2e_lbc.nc";
+        const std::string obs_csv    = "/tmp/echo_ffsl_e2e_obs.csv";
+        const std::string fcst_nc    = "/tmp/echo_ffsl_e2e_forecast.nc";
+        const std::string restart_nc = "/tmp/echo_ffsl_e2e_restart.nc";
 
         echo::GridConfig cfg = echo::GridConfig::hrrr_hrdps_2km(1);
         cfg.nx = 32;
@@ -259,7 +259,7 @@ int main(int argc, char* argv[]) {
         meta_w.day_of_year = 185.0;
         meta_w.utc_hour = 18.0;
         meta_w.valid_time_utc = "2026-07-04T18:00:00Z";
-        meta_w.source_model = "TEST_GALE_E2E";
+        meta_w.source_model = "TEST_FFSL_E2E";
 
         check(echo::io::write_init_netcdf(init_nc, meta_w, g0, r0, s0, 0),
               "Wrote operational echo_init.nc");
@@ -277,11 +277,11 @@ int main(int argc, char* argv[]) {
         // Balanced IC perturbations
         echo::ensemble::StochasticEngine::add_ic_perturbations(
             *grid, *state, echo::Real(0.6), echo::Real(1.0), echo::Real(0.0005), 20260704ULL, 6);
-        echo::gale::hydrostatic_terrain_rebalance(*grid, *ref, *state, true);
+        echo::ffsl::hydrostatic_terrain_rebalance(*grid, *ref, *state, true);
 
-        // Configure ECHO-GALE 3D dycore with 4-physics, SPPT/SKEB, Davies LBC, and spectral nudging
+        // Configure ECHO FFSL 3D dycore with 4-physics, SPPT/SKEB, Davies LBC, and spectral nudging
         echo::ModelConfig mcfg;
-        mcfg.dycore = echo::DycoreType::GALE;
+        mcfg.dycore = echo::DycoreType::FFSL;
         mcfg.dt = 60.0;
         mcfg.enable_turbulence = true;
         mcfg.enable_pbl_tke = true;
@@ -297,10 +297,10 @@ int main(int argc, char* argv[]) {
         mcfg.spectral_nudge_tau = 3600.0;
         mcfg.start_day_of_year = 185;
         mcfg.start_utc_seconds = 18.0 * 3600.0;
-        mcfg.gale.n_fast_modes = 8;
-        mcfg.gale.enable_hazards = true;
+        mcfg.ffsl.n_fast_modes = 8;
+        mcfg.ffsl.enable_hazards = true;
 
-        echo::gale::Gale3DDycore dycore(*grid, *ref, mcfg, mcfg.gale);
+        echo::ffsl::Ffsl3DDycore dycore(*grid, *ref, mcfg, mcfg.ffsl);
         dycore.import_from_state(*state);
 
         // Write & ingest observations CSV (SWOB + buoy + blind holdout)
@@ -325,7 +325,7 @@ int main(int argc, char* argv[]) {
               "load_obs_csv loaded 6 paired/scalar obs, skipped 1 unpaired wind, excluded 1 blind holdout");
 
         // Horizontal-SO(2) 4D-MM-LETKF + hydrostatic rebalance + Sturm-Liouville continuity projection
-        echo::gale::MorphLETKFConfig mda_cfg;
+        echo::ffsl::MorphLETKFConfig mda_cfg;
         mda_cfg.letkf_cfg.horiz_loc_m = 25000.0;
         mda_cfg.letkf_cfg.vert_loc_m  = 4000.0;
         mda_cfg.max_shift_m           = 6000.0;
@@ -335,24 +335,24 @@ int main(int argc, char* argv[]) {
         mda_cfg.enable_continuity_projection = true;
         mda_cfg.projection_dt_s       = 60.0;
 
-        auto mstats = echo::gale::GaleMorphingLETKF::assimilate(
+        auto mstats = echo::ffsl::FfslMorphingLETKF::assimilate(
             *grid, *ref, dycore.helmholtz(), mda_cfg, obs, *state);
         dycore.import_from_state(*state);
 
         check(mstats.letkf_stats.assimilated_obs > 0 &&
                   mstats.min_jacobian_det > 0.25 &&
                   mstats.max_so2_ortho_err < 1.0e-12,
-              "GaleMorphingLETKF assimilated obs with det(J)>0.25 and exact SO(2) orthogonality");
+              "FfslMorphingLETKF assimilated obs with det(J)>0.25 and exact SO(2) orthogonality");
 
         // Open LBCStreamer for Davies LBC + spectral nudging
-        check(write_gale_e2e_lbc(lbc_nc, *grid, *ref), "Wrote 3-time echo_lbc.nc");
+        check(write_ffsl_e2e_lbc(lbc_nc, *grid, *ref), "Wrote 3-time echo_lbc.nc");
         echo::io::LBCStreamer lbc;
         check(lbc.open(lbc_nc, *grid) && lbc.num_times() == 3, "LBCStreamer opened 3 time levels");
         check(lbc.update(0.0, *ref, *state) && state->lbc.active, "LBCStreamer activated state.lbc");
 
         // Initialize 500 m sparse hazard canvas, P3 hail tracker, and CF-1.10 ForecastWriter
-        echo::gale::GaleHailTracker hail_tracker;
-        echo::gale::SparseHazardCanvas500m hazard_canvas(
+        echo::ffsl::FfslHailTracker hail_tracker;
+        echo::ffsl::SparseHazardCanvas500m hazard_canvas(
             grid->cfg.nx, grid->cfg.ny, grid->cfg.dx, grid->cfg.dy, false, false);
         // Seed one diagnostic hailstone embryo in the supercooled layer to verify trajectory + 500 m deposition
         hail_tracker.add_embryo(32000.0, 32000.0, 3200.0, 12.0);
@@ -364,7 +364,7 @@ int main(int argc, char* argv[]) {
         check(writer.append_step(0.0, *grid, *ref, *state, ens_diag),
               "ForecastWriter appended t=0 s");
 
-        // Run 4 operational ECHO-GALE steps (dt = 60 s -> 240 s)
+        // Run 4 operational ECHO FFSL steps (dt = 60 s -> 240 s)
         double max_helm_res = 0.0;
         for (int step = 1; step <= 4; ++step) {
             lbc.update(state->sim_time_s, *ref, *state);
@@ -387,9 +387,9 @@ int main(int argc, char* argv[]) {
         check(std::isfinite(d_end.max_abs_w) && std::isfinite(d_end.max_abs_u) &&
                   d_end.max_abs_w < 50.0 && max_helm_res < 1.0e-3 &&
                   std::abs(state->sim_time_s - 240.0) < 1e-6,
-              "4-step (240 s) ECHO-GALE operational forecast finite, bounded & converged");
+              "4-step (240 s) ECHO FFSL operational forecast finite, bounded & converged");
         check(hail_tracker.total_fallen() > 0 || hail_tracker.active_count() > 0 || hail_tracker.total_melted() > 0,
-              "GaleHailTracker stepped trajectories alongside SparseHazardCanvas500m");
+              "FfslHailTracker stepped trajectories alongside SparseHazardCanvas500m");
 
         // Verify CF-1.10 NetCDF-4 forecast file has 3 time steps
         {
@@ -446,8 +446,8 @@ int main(int argc, char* argv[]) {
         echo::ModelConfig mcfg_det = mcfg;
         mcfg_det.enable_sppt = false;
         mcfg_det.enable_skeb = false;
-        echo::gale::Gale3DDycore dycore_a(*grid, *ref, mcfg_det, mcfg_det.gale);
-        echo::gale::Gale3DDycore dycore_b(*grid, *ref, mcfg_det, mcfg_det.gale);
+        echo::ffsl::Ffsl3DDycore dycore_a(*grid, *ref, mcfg_det, mcfg_det.ffsl);
+        echo::ffsl::Ffsl3DDycore dycore_b(*grid, *ref, mcfg_det, mcfg_det.ffsl);
         dycore_a.import_from_state(*state);
         dycore_b.import_from_state(state_warm);
         lbc.update(state->sim_time_s, *ref, *state);
@@ -470,7 +470,7 @@ int main(int argc, char* argv[]) {
             }
         }
         check(max_warm_step_diff < 1.0e-4,
-              "Warm-cycled ECHO-GALE continuation matches un-restarted forecast (max_diff=" +
+              "Warm-cycled ECHO FFSL continuation matches un-restarted forecast (max_diff=" +
                   std::to_string(max_warm_step_diff) + ")");
 
         lbc.close();
@@ -481,12 +481,12 @@ int main(int argc, char* argv[]) {
         std::remove(restart_nc.c_str());
 
         // ---------------------------------------------------------------------
-        // 4. Operational Gridded DA Multi-Step ECHO-GALE Forecast Stability
+        // 4. Operational Gridded DA Multi-Step ECHO FFSL Forecast Stability
         //    Tests both n_ens=1 (deterministic) and n_ens=4 (ensemble + RadarDBZ-only
-        //    MM-LETKF) over steep terrain with 4 consecutive GALE steps (dt=60 s).
+        //    MM-LETKF) over steep terrain with 4 consecutive FFSL steps (dt=60 s).
         // ---------------------------------------------------------------------
         {
-            const std::string gda_e2e_nc = "/tmp/echo_gale_e2e_gridded_da.nc";
+            const std::string gda_e2e_nc = "/tmp/echo_ffsl_e2e_gridded_da.nc";
             echo::GridConfig gcfg2 = echo::GridConfig::hrrr_hrdps_2km(1);
             gcfg2.nx = 24; gcfg2.ny = 24; gcfg2.nz = 20;
             gcfg2.dx = 2000.0; gcfg2.dy = 2000.0; gcfg2.z_top = 16000.0;
@@ -581,7 +581,7 @@ int main(int argc, char* argv[]) {
                 if (n_ens_case >= 2) {
                     echo::ensemble::StochasticEngine::add_ic_perturbations(
                         gg, ss, echo::Real(0.5), echo::Real(1.0), echo::Real(0.0004), 20260718ULL, 5);
-                    echo::gale::hydrostatic_terrain_rebalance(gg, rr, ss, true);
+                    echo::ffsl::hydrostatic_terrain_rebalance(gg, rr, ss, true);
                     // Seed realistic per-member rain spread in the storm core for RadarDBZ MM-LETKF
                     auto h_qr = Kokkos::create_mirror_view(ss.qr);
                     auto h_nr = Kokkos::create_mirror_view(ss.nr);
@@ -604,7 +604,7 @@ int main(int argc, char* argv[]) {
                 mc.enable_sppt = false;
                 mc.enable_skeb = false;
                 mc.enable_spectral_nudging = false;
-                echo::gale::Gale3DDycore dyc(gg, rr, mc, mc.gale);
+                echo::ffsl::Ffsl3DDycore dyc(gg, rr, mc, mc.ffsl);
 
                 echo::io::GriddedDAConfig gda_c;
                 gda_c.projection_dt_s = mc.dt;
@@ -629,7 +629,7 @@ int main(int argc, char* argv[]) {
                     std::vector<echo::da::Observation> dbz_obs;
                     check(echo::io::load_fused_radar_obs(gda_e2e_nc, gg, rcfg_e2e, dbz_obs) && !dbz_obs.empty(),
                           "Gridded DA E2E (n_ens=4): extracted RadarDBZ-only superobs for MM-LETKF");
-                    auto ms_e2e = echo::gale::GaleMorphingLETKF::assimilate(
+                    auto ms_e2e = echo::ffsl::FfslMorphingLETKF::assimilate(
                         gg, rr, dyc.helmholtz(), mda_cfg, dbz_obs, ss);
                     dyc.invalidate_halos();
                     dyc.import_from_state(ss);
@@ -647,7 +647,7 @@ int main(int argc, char* argv[]) {
                           d_gda.max_abs_w < 50.0 && max_hres < 1.0e-3 &&
                           std::abs(ss.sim_time_s - 240.0) < 1e-6,
                       "Gridded DA E2E (n_ens=" + std::to_string(n_ens_case) +
-                          "): 4-step (240 s) GALE forecast finite, bounded & converged");
+                          "): 4-step (240 s) FFSL forecast finite, bounded & converged");
             }
             std::remove(gda_e2e_nc.c_str());
         }
@@ -680,7 +680,7 @@ int main(int argc, char* argv[]) {
             mbl_ref.init_constant_N(mbl_grid, 290.0, 0.01);
 
             echo::ModelConfig mbl_mc;
-            mbl_mc.dycore = echo::DycoreType::GALE;
+            mbl_mc.dycore = echo::DycoreType::FFSL;
             mbl_mc.dt = 60.0;
             mbl_mc.enable_turbulence = true;
             mbl_mc.smag_cs = 0.20;
@@ -690,7 +690,7 @@ int main(int argc, char* argv[]) {
             mbl_mc.enable_microphysics = true;
             mbl_mc.enable_p3_ice = false;
             mbl_mc.p3_nc0 = 1.0e8;
-            mbl_mc.gale.n_fast_modes = 6;
+            mbl_mc.ffsl.n_fast_modes = 6;
 
             auto seed_supercell_and_mbl_waves = [&](echo::State& st, echo::Real land_val, echo::Real pblh_val) {
                 st.zero();
@@ -796,12 +796,12 @@ int main(int argc, char* argv[]) {
                 return mx;
             };
 
-            // (i-a) Continental LAND = 1.0 0-ULP bit-exactness across full 3D GALE step (pblh=1400 m vs pblh=0 m control)
+            // (i-a) Continental LAND = 1.0 0-ULP bit-exactness across full 3D FFSL step (pblh=1400 m vs pblh=0 m control)
             echo::State st_land_a(mbl_gc), st_land_b(mbl_gc);
             seed_supercell_and_mbl_waves(st_land_a, echo::Real(1.0), echo::Real(1400.0));
             seed_supercell_and_mbl_waves(st_land_b, echo::Real(1.0), echo::Real(0.0));
-            echo::gale::Gale3DDycore dyc_la(mbl_grid, mbl_ref, mbl_mc, mbl_mc.gale);
-            echo::gale::Gale3DDycore dyc_lb(mbl_grid, mbl_ref, mbl_mc, mbl_mc.gale);
+            echo::ffsl::Ffsl3DDycore dyc_la(mbl_grid, mbl_ref, mbl_mc, mbl_mc.ffsl);
+            echo::ffsl::Ffsl3DDycore dyc_lb(mbl_grid, mbl_ref, mbl_mc, mbl_mc.ffsl);
             dyc_la.import_from_state(st_land_a);
             dyc_lb.import_from_state(st_land_b);
             dyc_la.step(st_land_a, 60.0);
@@ -825,8 +825,8 @@ int main(int argc, char* argv[]) {
             echo::State st_ocean(mbl_gc), st_ctrl(mbl_gc);
             seed_supercell_and_mbl_waves(st_ocean, echo::Real(0.0), echo::Real(900.0));
             seed_supercell_and_mbl_waves(st_ctrl,  echo::Real(0.0), echo::Real(0.0));
-            echo::gale::Gale3DDycore dyc_oc(mbl_grid, mbl_ref, mbl_mc, mbl_mc.gale);
-            echo::gale::Gale3DDycore dyc_ct(mbl_grid, mbl_ref, mbl_mc, mbl_mc.gale);
+            echo::ffsl::Ffsl3DDycore dyc_oc(mbl_grid, mbl_ref, mbl_mc, mbl_mc.ffsl);
+            echo::ffsl::Ffsl3DDycore dyc_ct(mbl_grid, mbl_ref, mbl_mc, mbl_mc.ffsl);
             dyc_oc.import_from_state(st_ocean);
             dyc_ct.import_from_state(st_ctrl);
 
@@ -850,7 +850,7 @@ int main(int argc, char* argv[]) {
                   "v5.3.7 Marine-MBL qc/nc/qv mixing is bit-exact 0-ULP for z_agl >= 1.30*HPBL (max_ulp=" +
                       std::to_string(ulp_above_qc) + ")");
 
-            auto eval_d2qc_and_water = [&](echo::gale::Gale3DDycore& dy, const echo::State& st,
+            auto eval_d2qc_and_water = [&](echo::ffsl::Ffsl3DDycore& dy, const echo::State& st,
                                            double& d2qc_rms, bool& nc_ok) {
                 dy.compute_mass_stats(st);
                 auto hqc = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qc);
@@ -887,7 +887,7 @@ int main(int argc, char* argv[]) {
                       std::to_string(d2q_ct * 1e3) + " -> " + std::to_string(d2q_oc * 1e3) +
                       " g/kg) with exact water mass conservation (rel_diff=" + std::to_string(wat_rel_diff) + ")");
 
-            // (ii) Full coupled 3D GALE 36-step ducted baroclinic internal MBL gravity wave (Ri >> 1 inversion waveguide)
+            // (ii) Full coupled 3D FFSL 36-step ducted baroclinic internal MBL gravity wave (Ri >> 1 inversion waveguide)
             //      + 100%-shear-clipped 3.20-dx (k=10/32) rotational roll ripple damping test
             echo::ReferenceState inv_ref(mbl_grid);
             inv_ref.init_constant_N(mbl_grid, 290.0, 0.018);
@@ -954,8 +954,8 @@ int main(int argc, char* argv[]) {
             seed_baroclinic_mbl_crosshatch(st_mbl_cure, echo::Real(0.0));
             seed_baroclinic_mbl_crosshatch(st_mbl_base, echo::Real(1.0));
 
-            echo::gale::Gale3DDycore dyc_mbl_c(mbl_grid, inv_ref, wave_mc, wave_mc.gale);
-            echo::gale::Gale3DDycore dyc_mbl_b(mbl_grid, inv_ref, wave_mc, wave_mc.gale);
+            echo::ffsl::Ffsl3DDycore dyc_mbl_c(mbl_grid, inv_ref, wave_mc, wave_mc.ffsl);
+            echo::ffsl::Ffsl3DDycore dyc_mbl_b(mbl_grid, inv_ref, wave_mc, wave_mc.ffsl);
             dyc_mbl_c.import_from_state(st_mbl_cure);
             dyc_mbl_b.import_from_state(st_mbl_base);
             dyc_mbl_c.set_diag_interval(1);
@@ -1082,7 +1082,7 @@ int main(int argc, char* argv[]) {
             dav_mc.davies_width = 24;
             dav_mc.davies_tau   = 200.0;
             dav_mc.enable_surface = false;
-            echo::gale::Gale3DDycore dav_dyc(dav_grid, dav_ref, dav_mc, dav_mc.gale);
+            echo::ffsl::Ffsl3DDycore dav_dyc(dav_grid, dav_ref, dav_mc, dav_mc.ffsl);
             dav_dyc.import_from_state(dav_st);
             double max_dav_helm = 0.0;
             for (int step = 0; step < 6; ++step) {
@@ -1107,9 +1107,9 @@ int main(int argc, char* argv[]) {
         }
 
         if (g_fails == 0) {
-            std::cout << "\nALL ECHO-GALE END-TO-END INTEGRATION TESTS PASSED!\n";
+            std::cout << "\nALL ECHO FFSL END-TO-END INTEGRATION TESTS PASSED!\n";
         } else {
-            std::cerr << "\n" << g_fails << " ECHO-GALE E2E TEST(S) FAILED!\n";
+            std::cerr << "\n" << g_fails << " ECHO FFSL E2E TEST(S) FAILED!\n";
         }
     }
     Kokkos::finalize();

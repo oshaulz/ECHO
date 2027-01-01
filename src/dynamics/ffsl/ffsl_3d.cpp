@@ -1,5 +1,5 @@
-#include "dynamics/gale/gale_3d.hpp"
-#include "dynamics/gale/gale_da.hpp"
+#include "dynamics/ffsl/ffsl_3d.hpp"
+#include "dynamics/ffsl/ffsl_da.hpp"
 #include "dynamics/boundary.hpp"
 #include "physics/microphysics/p3.hpp"
 #include "physics/microphysics/p3_column.hpp"
@@ -18,7 +18,7 @@
 #include <limits>
 #include <vector>
 
-namespace echo::gale {
+namespace echo::ffsl {
 
 namespace {
 
@@ -62,7 +62,7 @@ inline void dct2_project_x_global(
     const View2D<double>& Cx, const View3D<double>& tmp_y,
     const View4D<double>& coeff) {
     Kokkos::parallel_for(
-        "gale3d.dct2_x",
+        "ffsl3d.dct2_x",
         make_policy_3d({k_start, 0, 0}, {nz, nmy, nmx}),
         KOKKOS_LAMBDA(int k, int my, int mx) {
             const double h_k = dct2_cosine_weight(mx, my, inv_2lx, inv_2ly, k_lo, k_hi);
@@ -83,7 +83,7 @@ inline void dct2_project_x_global(
 }
 
 inline void dct2_allreduce_coeffs_mpi(
-    const GaleMpiHalo* mpi_halo, int nfields, int k_start, int nz, int nmy, int nmx,
+    const FfslMpiHalo* mpi_halo, int nfields, int k_start, int nz, int nmy, int nmx,
     const View4D<double>& coeff) {
     if (mpi_halo == nullptr || !mpi_halo->is_distributed()) return;
     const int nkz = nz - k_start;
@@ -125,7 +125,7 @@ inline void dct2_reconstruct_x_all(
     for (int field = 0; field < nfields; ++field) {
         if (field == 1) {
             Kokkos::parallel_for(
-                "gale3d.idct2_xu",
+                "ffsl3d.idct2_xu",
                 make_policy_3d({k_start, 0, 0}, {nz, nmy, nx + 1}),
                 KOKKOS_LAMBDA(int k, int my, int i) {
                     double s = 0.0;
@@ -134,7 +134,7 @@ inline void dct2_reconstruct_x_all(
                 });
         } else {
             Kokkos::parallel_for(
-                "gale3d.idct2_x",
+                "ffsl3d.idct2_x",
                 make_policy_3d({k_start, 0, 0}, {nz, nmy, nx}),
                 KOKKOS_LAMBDA(int k, int my, int i) {
                     double s = 0.0;
@@ -161,7 +161,7 @@ inline bool report_first_nan_4d(const char* phase, const char* fname, int step_i
     int64_t min_idx = std::numeric_limits<int64_t>::max();
     const int64_t ny64 = ny, nx64 = nx;
     Kokkos::parallel_reduce(
-        "gale3d.check_nan_4d",
+        "ffsl3d.check_nan_4d",
         make_policy_3d({0, 0, 0}, {nz, ny, nx}),
         KOKKOS_LAMBDA(int k, int j, int i, int64_t& lmin) {
             const double v = static_cast<double>(f(e, k, ng + j, ng + i));
@@ -195,8 +195,8 @@ inline bool report_first_nan_3d(const char* phase, const char* fname, int step_i
     int64_t min_idx = std::numeric_limits<int64_t>::max();
     const int64_t ny64 = ny, nx64 = nx;
     Kokkos::parallel_reduce(
-        "gale3d.check_nan_3d",
-        make_gale_policy_3d(ny, nx, nz),
+        "ffsl3d.check_nan_3d",
+        make_ffsl_policy_3d(ny, nx, nz),
         KOKKOS_LAMBDA(int j, int i, int k, int64_t& lmin) {
             const double v = static_cast<double>(f(j, i, k));
             if (!Kokkos::isfinite(v)) {
@@ -229,8 +229,8 @@ inline bool report_first_nan_2d(const char* phase, const char* fname, int step_i
     int64_t min_idx = std::numeric_limits<int64_t>::max();
     const int64_t nx64 = nx;
     Kokkos::parallel_reduce(
-        "gale3d.check_nan_2d",
-        make_gale_mixed_policy_2d(ny, nx),
+        "ffsl3d.check_nan_2d",
+        make_ffsl_mixed_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i, int64_t& lmin) {
             const double v = static_cast<double>(f(e, ng + j, ng + i));
             if (!Kokkos::isfinite(v)) {
@@ -255,9 +255,9 @@ inline bool report_first_nan_2d(const char* phase, const char* fname, int step_i
     return false;
 }
 
-// Lightweight env-var-gated (ECHO_GALE_PROFILE=1) per-phase GPU timer.
-// Zero Kokkos::fence() or clock calls when ECHO_GALE_PROFILE != "1".
-struct GalePhaseProfiler {
+// Lightweight env-var-gated (ECHO_FFSL_PROFILE=1) per-phase GPU timer.
+// Zero Kokkos::fence() or clock calls when ECHO_FFSL_PROFILE != "1".
+struct FfslPhaseProfiler {
     bool enabled = false;
     int  n_steps = 0;
     double ms_halo       = 0.0;
@@ -278,12 +278,13 @@ struct GalePhaseProfiler {
     double ms_diag       = 0.0;
     double ms_total      = 0.0;
 
-    GalePhaseProfiler() {
-        const char* env = std::getenv("ECHO_GALE_PROFILE");
+    FfslPhaseProfiler() {
+        const char* env = std::getenv("ECHO_FFSL_PROFILE");
+        if (env == nullptr) env = std::getenv("ECHO_GALE_PROFILE");  // legacy alias
         enabled = (env != nullptr && env[0] == '1');
     }
 
-    ~GalePhaseProfiler() {
+    ~FfslPhaseProfiler() {
         if (enabled && n_steps > 0) {
             print_summary("final");
         }
@@ -294,7 +295,7 @@ struct GalePhaseProfiler {
         const double tot = ms_total * inv;
         auto pct = [&](double v) { return (tot > 0.0) ? (100.0 * v * inv / tot) : 0.0; };
         std::printf(
-            "\n[ECHO_GALE_PROFILE] (%s, %d steps, avg ms/step, total=%.2f ms/step)\n"
+            "\n[ECHO_FFSL_PROFILE] (%s, %d steps, avg ms/step, total=%.2f ms/step)\n"
             "  Step1_Omega  : %7.2f ms (%5.1f%%)\n"
             "  Step2_FFSL   : %7.2f ms (%5.1f%%)\n"
             "  Smag_Filter6 : %7.2f ms (%5.1f%%)\n"
@@ -332,8 +333,8 @@ struct GalePhaseProfiler {
     }
 };
 
-inline GalePhaseProfiler& gale_profiler() {
-    static GalePhaseProfiler prof;
+inline FfslPhaseProfiler& ffsl_profiler() {
+    static FfslPhaseProfiler prof;
     return prof;
 }
 
@@ -367,7 +368,7 @@ void diff6_cell_pass_dev(const char* label, const SrcView& src, const DstView& d
     using DstT = typename DstView::non_const_value_type;
     Kokkos::parallel_for(
         label,
-        make_gale_policy_3d(ny, nx, k_hi, k_lo),
+        make_ffsl_policy_3d(ny, nx, k_hi, k_lo),
         KOKKOS_LAMBDA(int j, int i, int k) {
             const int im3 = wrap_or_clamp_3d(i - 3, nx, per_x);
             const int im2 = wrap_or_clamp_3d(i - 2, nx, per_x);
@@ -406,7 +407,7 @@ void diff6_qv_mw_to_state_dev(const char* label, const SrcView& src, const View4
     const Real fac_64 = fac * Real(1.0 / 64.0);
     Kokkos::parallel_for(
         label,
-        make_gale_mixed_policy_3d(ny, nx, nz),
+        make_ffsl_mixed_policy_3d(ny, nx, nz),
         KOKKOS_LAMBDA(int j, int i, int k) {
             const int im3 = wrap_or_clamp_3d(i - 3, nx, per_x);
             const int im2 = wrap_or_clamp_3d(i - 2, nx, per_x);
@@ -496,7 +497,7 @@ ECHO_INLINE Real diff_6th_linear_2d(Real qxm3, Real qxm2, Real qxm1, Real q0,
 }
 
 template <typename TendView, typename ZsView>
-void apply_diff6_u_faces(const GaleView3D<Real>& u, const TendView& df,
+void apply_diff6_u_faces(const FfslView3D<Real>& u, const TendView& df,
                          int ny, int nx, int k_lo, int k_hi,
                          bool per_x, bool per_y, Real fac,
                          int e, int ng, Real fac_lin_mbl,
@@ -505,8 +506,8 @@ void apply_diff6_u_faces(const GaleView3D<Real>& u, const TendView& df,
     using TendT = typename TendView::non_const_value_type;
     const int n_faces_x = per_x ? nx : (nx + 1);
     Kokkos::parallel_for(
-        "gale3d.diff6_u",
-        make_gale_policy_3d(ny, nx, k_hi, k_lo),
+        "ffsl3d.diff6_u",
+        make_ffsl_policy_3d(ny, nx, k_hi, k_lo),
         KOKKOS_LAMBDA(int j, int i, int k) {
             if (!per_x && i == 0) {
                 df(j, i, k) = TendT(0);
@@ -546,8 +547,8 @@ void apply_diff6_u_faces(const GaleView3D<Real>& u, const TendView& df,
             df(j, i, k) = static_cast<TendT>(inc);
         });
     Kokkos::parallel_for(
-        "gale3d.diff6_u_apply",
-        make_gale_policy_3d(ny, nx + 1, k_hi, k_lo),
+        "ffsl3d.diff6_u_apply",
+        make_ffsl_policy_3d(ny, nx + 1, k_hi, k_lo),
         KOKKOS_LAMBDA(int j, int i, int k) {
             if (i < nx) {
                 u(j, i, k) = static_cast<Real>(u(j, i, k) + static_cast<Real>(df(j, i, k)));
@@ -558,7 +559,7 @@ void apply_diff6_u_faces(const GaleView3D<Real>& u, const TendView& df,
 }
 
 template <typename TendView, typename ZsView>
-void apply_diff6_v_faces(const GaleView3D<Real>& v, const TendView& df,
+void apply_diff6_v_faces(const FfslView3D<Real>& v, const TendView& df,
                          int ny, int nx, int k_lo, int k_hi,
                          bool per_x, bool per_y, Real fac,
                          int e, int ng, Real fac_lin_mbl,
@@ -567,8 +568,8 @@ void apply_diff6_v_faces(const GaleView3D<Real>& v, const TendView& df,
     using TendT = typename TendView::non_const_value_type;
     const int n_faces_y = per_y ? ny : (ny + 1);
     Kokkos::parallel_for(
-        "gale3d.diff6_v",
-        make_gale_policy_3d(ny, nx, k_hi, k_lo),
+        "ffsl3d.diff6_v",
+        make_ffsl_policy_3d(ny, nx, k_hi, k_lo),
         KOKKOS_LAMBDA(int j, int i, int k) {
             if (!per_y && j == 0) {
                 df(j, i, k) = TendT(0);
@@ -608,8 +609,8 @@ void apply_diff6_v_faces(const GaleView3D<Real>& v, const TendView& df,
             df(j, i, k) = static_cast<TendT>(inc);
         });
     Kokkos::parallel_for(
-        "gale3d.diff6_v_apply",
-        make_gale_policy_3d(ny + 1, nx, k_hi, k_lo),
+        "ffsl3d.diff6_v_apply",
+        make_ffsl_policy_3d(ny + 1, nx, k_hi, k_lo),
         KOKKOS_LAMBDA(int j, int i, int k) {
             if (j < ny) {
                 v(j, i, k) = static_cast<Real>(v(j, i, k) + static_cast<Real>(df(j, i, k)));
@@ -687,33 +688,33 @@ ECHO_INLINE double compute_dthdz_hoisted(const ReferenceState::RefView& r_thb, c
 
 // Exact cell-center and face-centered LCC map-scale factor m from precomputed coalesced m_2d
 // (0 sqrt / 0 div across all 22 X/Y FFSL sweeps — eliminates 21.6B FP64 1/sqrt calls per step!)
-ECHO_INLINE double msf_cell(const GaleView2D<float>& m_2d, bool use_msf, int j, int i) {
+ECHO_INLINE double msf_cell(const FfslView2D<float>& m_2d, bool use_msf, int j, int i) {
     return use_msf ? static_cast<double>(m_2d(j, i)) : 1.0;
 }
 
-ECHO_INLINE double msf_face_x(const GaleView2D<float>& m_2d, bool use_msf, int j, int i_l, int i_r) {
+ECHO_INLINE double msf_face_x(const FfslView2D<float>& m_2d, bool use_msf, int j, int i_l, int i_r) {
     if (!use_msf) return 1.0;
     return 0.5 * (static_cast<double>(m_2d(j, i_l)) + static_cast<double>(m_2d(j, i_r)));
 }
 
-ECHO_INLINE double msf_face_y(const GaleView2D<float>& m_2d, bool use_msf, int j_s, int j_n, int i) {
+ECHO_INLINE double msf_face_y(const FfslView2D<float>& m_2d, bool use_msf, int j_s, int j_n, int i) {
     if (!use_msf) return 1.0;
     return 0.5 * (static_cast<double>(m_2d(j_s, i)) + static_cast<double>(m_2d(j_n, i)));
 }
 
-ECHO_INLINE float msf_face_x_f32(const GaleView2D<float>& m_2d, bool use_msf, int j, int i_l, int i_r) {
+ECHO_INLINE float msf_face_x_f32(const FfslView2D<float>& m_2d, bool use_msf, int j, int i_l, int i_r) {
     if (!use_msf) return 1.0f;
     return 0.5f * (m_2d(j, i_l) + m_2d(j, i_r));
 }
 
-ECHO_INLINE float msf_face_y_f32(const GaleView2D<float>& m_2d, bool use_msf, int j_s, int j_n, int i) {
+ECHO_INLINE float msf_face_y_f32(const FfslView2D<float>& m_2d, bool use_msf, int j_s, int j_n, int i) {
     if (!use_msf) return 1.0f;
     return 0.5f * (m_2d(j_s, i) + m_2d(j_n, i));
 }
 
 // Conformal LCC map-scale gradients (dm/dx, dm/dy) at staggered u-face (j, i+1/2) & v-face (j+1/2, i)
 // for P2-DYN1 horizontal momentum curvature terms: +v*(u*dm/dy - v*dm/dx), -u*(u*dm/dy - v*dm/dx).
-ECHO_INLINE void msf_grad_face_x(const GaleView2D<float>& m_2d, bool use_msf,
+ECHO_INLINE void msf_grad_face_x(const FfslView2D<float>& m_2d, bool use_msf,
                                  int j, int i, int ip, int ny, bool per_y,
                                  double inv_dx, double inv_dy,
                                  double& dm_dx, double& dm_dy) {
@@ -728,7 +729,7 @@ ECHO_INLINE void msf_grad_face_x(const GaleView2D<float>& m_2d, bool use_msf,
     dm_dy = (m_hi - m_lo) * (inv_dy / span);
 }
 
-ECHO_INLINE void msf_grad_face_y(const GaleView2D<float>& m_2d, bool use_msf,
+ECHO_INLINE void msf_grad_face_y(const FfslView2D<float>& m_2d, bool use_msf,
                                  int j, int jp, int i, int nx, bool per_x,
                                  double inv_dx, double inv_dy,
                                  double& dm_dx, double& dm_dy) {
@@ -1441,7 +1442,7 @@ void diff6_cell_1pass_sram_dev(const char* label, const SrcView& src, const DstV
     const size_t shmem = FfslScratchF2D::shmem_size(SY, SX);
     Kokkos::parallel_for(
         label,
-        make_gale_trans_team_policy(n_k * nty * ntx, shmem),
+        make_ffsl_trans_team_policy(n_k * nty * ntx, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             const int rank = team.league_rank();
             const int tx   = rank % ntx;
@@ -1488,7 +1489,7 @@ void diff6_cell_1pass_sram_dev(const char* label, const SrcView& src, const DstV
 }
 
 template <typename SrcView, typename ZsView>
-void diff6_u_1pass_sram_dev(const char* label, const SrcView& src, const GaleView3D<Real>& u_dst,
+void diff6_u_1pass_sram_dev(const char* label, const SrcView& src, const FfslView3D<Real>& u_dst,
                             int ny, int nx, int nz,
                             bool per_x, bool per_y, Real fac_uv,
                             int e, int ng, Real fac_uv_lin,
@@ -1504,7 +1505,7 @@ void diff6_u_1pass_sram_dev(const char* label, const SrcView& src, const GaleVie
     const size_t shmem = FfslScratchF2D::shmem_size(SY, SX);
     Kokkos::parallel_for(
         label,
-        make_gale_trans_team_policy(nz * nty * ntx, shmem),
+        make_ffsl_trans_team_policy(nz * nty * ntx, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             const int rank = team.league_rank();
             const int tx   = rank % ntx;
@@ -1578,7 +1579,7 @@ void diff6_u_1pass_sram_dev(const char* label, const SrcView& src, const GaleVie
 }
 
 template <typename SrcView, typename ZsView>
-void diff6_v_1pass_sram_dev(const char* label, const SrcView& src, const GaleView3D<Real>& v_dst,
+void diff6_v_1pass_sram_dev(const char* label, const SrcView& src, const FfslView3D<Real>& v_dst,
                             int ny, int nx, int nz,
                             bool per_x, bool per_y, Real fac_uv,
                             int e, int ng, Real fac_uv_lin,
@@ -1594,7 +1595,7 @@ void diff6_v_1pass_sram_dev(const char* label, const SrcView& src, const GaleVie
     const size_t shmem = FfslScratchF2D::shmem_size(SY, SX);
     Kokkos::parallel_for(
         label,
-        make_gale_trans_team_policy(nz * nty * ntx, shmem),
+        make_ffsl_trans_team_policy(nz * nty * ntx, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             const int rank = team.league_rank();
             const int tx   = rank % ntx;
@@ -1668,7 +1669,7 @@ void diff6_v_1pass_sram_dev(const char* label, const SrcView& src, const GaleVie
 }
 
 // SRAM-fused single-pass exact dry-mass-weighted conservative monotonic Filter6 on qv -> State::qv
-// (32x32 tile gives 100% coalesced GaleLayout reads AND 100% coalesced LayoutRight writes into State::qv!)
+// (32x32 tile gives 100% coalesced FfslLayout reads AND 100% coalesced LayoutRight writes into State::qv!)
 template <typename SrcView, typename MassView, typename ZsView>
 void diff6_qv_mw_1pass_sram_dev(const char* label, const SrcView& src, const View4D<Real>& s_qv,
                                 const MassView& mass_cell, const ZsView& g_zs,
@@ -1685,7 +1686,7 @@ void diff6_qv_mw_1pass_sram_dev(const char* label, const SrcView& src, const Vie
                          FfslScratchF2D::shmem_size(T, T + 1);
     Kokkos::parallel_for(
         label,
-        make_gale_trans_team_policy(nz * nty * ntx, shmem),
+        make_ffsl_trans_team_policy(nz * nty * ntx, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             const int rank = team.league_rank();
             const int tx   = rank % ntx;
@@ -1804,7 +1805,7 @@ void diff6_qc_mw_1pass_sram_dev(const char* label,
 #endif
     Kokkos::parallel_for(
         label,
-        make_gale_trans_team_policy(nz * nty * ntx, shmem),
+        make_ffsl_trans_team_policy(nz * nty * ntx, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             const int rank = team.league_rank();
             const int tx   = rank % ntx;
@@ -2013,11 +2014,11 @@ ECHO_INLINE bool compute_monotone_z_disp(int nz, double dt, const DzT* dz, const
     return true;
 }
 
-// Zero-VRAM coalesced SLEVE dz accessor (uses GaleView2D<float> h1_2d/h2_2d -> 100% j-stride-1 coalesced,
+// Zero-VRAM coalesced SLEVE dz accessor (uses FfslView2D<float> h1_2d/h2_2d -> 100% j-stride-1 coalesced,
 // bit-for-bit identical Real FMA rounding to Grid::dz_s so dry mass conserves to ~1e-16!)
 struct DzGridAccessor {
     View1D<Real>      dzeta_s, db1_s, db2_s;
-    GaleView2D<float> h1_2d, h2_2d;
+    FfslView2D<float> h1_2d, h2_2d;
     ECHO_INLINE double operator()(int j, int i, int k) const {
         return eval_col(h1_2d(j, i), h2_2d(j, i), k);
     }
@@ -2054,7 +2055,7 @@ struct DzStaggerVAccessor {
 // Zero-VRAM analytic staggered w-level dz accessor (eliminates 3D dz_st in Step 2D and frees helm_.s_gz!)
 struct DzStaggerWAccessor {
     View1D<Real>      dzeta_w, db1_w, db2_w;
-    GaleView2D<float> h1_2d, h2_2d;
+    FfslView2D<float> h1_2d, h2_2d;
     ECHO_INLINE float eval_f32(int j, int i, int k) const {
         return eval_col_f32(h1_2d(j, i), h2_2d(j, i), k);
     }
@@ -2064,9 +2065,9 @@ struct DzStaggerWAccessor {
 };
 
 struct VelViewXSplitAccessor {
-    GaleView3DUnmanaged<float> u_int;
-    GaleView2D<float> u_east;
-    GaleView2D<float> m_2d;
+    FfslView3DUnmanaged<float> u_int;
+    FfslView2D<float> u_east;
+    FfslView2D<float> m_2d;
     int nx_full;
     bool per_x, use_msf;
     ECHO_INLINE float eval_f32(int j, int i, int k) const {
@@ -2081,9 +2082,9 @@ struct VelViewXSplitAccessor {
 };
 
 struct VelViewYSplitAccessor {
-    GaleView3DUnmanaged<float> v_int;
-    GaleView2D<float> v_north;
-    GaleView2D<float> m_2d;
+    FfslView3DUnmanaged<float> v_int;
+    FfslView2D<float> v_north;
+    FfslView2D<float> m_2d;
     int ny_full;
     bool per_y, use_msf;
     ECHO_INLINE float eval_f32(int j, int i, int k) const {
@@ -2098,8 +2099,8 @@ struct VelViewYSplitAccessor {
 };
 
 struct VelViewXAccessor {
-    GaleView3D<Real> u;
-    GaleView2D<float> m_2d;
+    FfslView3D<Real> u;
+    FfslView2D<float> m_2d;
     int nx_full;
     bool per_x, use_msf;
     ECHO_INLINE double operator()(int j, int i, int k) const {
@@ -2119,8 +2120,8 @@ struct VelViewXAccessor {
 };
 
 struct VelViewYAccessor {
-    GaleView3D<Real> v;
-    GaleView2D<float> m_2d;
+    FfslView3D<Real> v;
+    FfslView2D<float> m_2d;
     int ny_full;
     bool per_y, use_msf;
     ECHO_INLINE double operator()(int j, int i, int k) const {
@@ -3512,7 +3513,7 @@ ECHO_INLINE void ffsl_z_face_2s_nonneg_fp64(int k_face, int nz, double dv,
 // FFSL-7: Zero-host-sync persistent PAV projection on om using device-side atomic queue
 // (d_dyn_flags(cnt_slot) holds violated column count; 3 us early-exit when 0, 100% exact when >0, CUDA Graph safe!)
 void limit_om_z_pav_persistent_dev(int ny, int nx, int nz, double dt_half,
-                                   DzGridAccessor dz, const GaleView3D<Real>& om,
+                                   DzGridAccessor dz, const FfslView3D<Real>& om,
                                    const View1D<int>& d_dyn_flags, int cnt_slot,
                                    const View1D<int>& col_queue) {
     if (dt_half <= 0.0 || nz <= 1) return;
@@ -3520,7 +3521,7 @@ void limit_om_z_pav_persistent_dev(int ny, int nx, int nz, double dt_half,
     const int n_thr  = std::min(n_cols, 8192);
     const double inv_dt_half = 1.0 / dt_half;
     Kokkos::parallel_for(
-        "gale3d.ffsl_limit_om_z_pav_persistent",
+        "ffsl3d.ffsl_limit_om_z_pav_persistent",
         Kokkos::RangePolicy<ExecSpace>(0, n_thr),
         KOKKOS_LAMBDA(int tid) {
             const int n_bad = d_dyn_flags(cnt_slot);
@@ -3547,16 +3548,16 @@ void limit_om_z_pav_persistent_dev(int ny, int nx, int nz, double dt_half,
 
 template <typename RhoOutView, typename RhoOutF32View>
 void ffsl_sweep_z_rho_from_rdry_dev(int e, int ny_s, int nx_s, int nz_s, double dt_z,
-                                    bool use_msf, const GaleView2D<float>& inv_m2_f,
-                                    DzGridAccessor dz, const GaleView3D<Real>& om,
+                                    bool use_msf, const FfslView2D<float>& inv_m2_f,
+                                    DzGridAccessor dz, const FfslView3D<Real>& om,
                                     const View4D<double>& rdry,
                                     const RhoOutView& rho_out,
                                     const RhoOutF32View& rho_out_f32,
                                     bool write_f32_copy = false) {
     using OutT = typename RhoOutView::non_const_value_type;
     Kokkos::parallel_for(
-        "gale3d.ffsl_z_rho_in",
-        make_gale_mixed_policy_2d(ny_s, nx_s),
+        "ffsl3d.ffsl_z_rho_in",
+        make_ffsl_mixed_policy_2d(ny_s, nx_s),
         KOKKOS_LAMBDA(int j, int i) {
             const float h1c = dz.h1_2d(j, i), h2c = dz.h2_2d(j, i);
             const double im2 = use_msf ? static_cast<double>(inv_m2_f(j, i)) : 1.0;
@@ -3584,10 +3585,10 @@ void ffsl_sweep_z_rho_from_rdry_dev(int e, int ny_s, int nx_s, int nz_s, double 
 // Uses 32x33 bank-free SRAM transpose on GPU layout + zero-sync device flag d_dyn_flags(4)!
 void ffsl_sweep_z_rho_to_rdry_and_check_eos_dev(int e, int ny_s, int nx_s, int nz_s, int ng, double dt_z,
                                                 bool use_msf, bool has_moist,
-                                                const GaleView2D<float>& inv_m2_f,
+                                                const FfslView2D<float>& inv_m2_f,
                                                 DzGridAccessor dz, const HelmZsView& h_zs,
-                                                const GaleView3D<Real>& om,
-                                                const GaleView3D<double>& rho_in,
+                                                const FfslView3D<Real>& om,
+                                                const FfslView3D<double>& rho_in,
                                                 const View4D<double>& rdry,
                                                 const ReferenceState::RefView& r_thb,
                                                 const ReferenceState::RefView& r_pib,
@@ -3603,8 +3604,8 @@ void ffsl_sweep_z_rho_to_rdry_and_check_eos_dev(int e, int ny_s, int nx_s, int n
     const int n_teams = nty * ntx;
     const size_t shmem = FfslScratchD2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_PAD);
     Kokkos::parallel_for(
-        "gale3d.ffsl_z_rho_out_eos_sram",
-        make_gale_trans_team_policy(n_teams, shmem),
+        "ffsl3d.ffsl_z_rho_out_eos_sram",
+        make_ffsl_trans_team_policy(n_teams, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             constexpr int T = FFSL_TRANS_TILE;
             const int tx = team.league_rank() % ntx;
@@ -3617,12 +3618,12 @@ void ffsl_sweep_z_rho_to_rdry_and_check_eos_dev(int e, int ny_s, int nx_s, int n
             // Track per-thread state across the 4 columns owned by each tid in j-stride-1 (lj = tid & 31)
             // and 4 columns owned by each tid in i-stride-1 (li = tid & 31) for EOS check!
             // Using flat TeamThreadRange(256) with 4 columns/thread:
-            //   - GaleLayout compute runs with lj = tid & 31, li = (tid >> 5) + r*8
+            //   - FfslLayout compute runs with lj = tid & 31, li = (tid >> 5) + r*8
             //   - LayoutRight write + EOS check runs with li = tid & 31, lj = (tid >> 5) + r*8
             double fr_prev_arr[4] = {0.0, 0.0, 0.0, 0.0};
             uint8_t bad_arr[4]    = {0u, 0u, 0u, 0u};
 
-            // Pre-hoist 2D column data for the 4 GaleLayout columns and 4 LayoutRight columns
+            // Pre-hoist 2D column data for the 4 FfslLayout columns and 4 LayoutRight columns
             float h1_g[4], h2_g[4], h1_r[4], h2_r[4];
             double m2_g[4];
             const int tid0 = team.team_rank();
@@ -3754,8 +3755,8 @@ void ffsl_sweep_z_rho_to_rdry_and_check_eos_dev(int e, int ny_s, int nx_s, int n
         });
 #else
     Kokkos::parallel_for(
-        "gale3d.ffsl_z_rho_out_eos",
-        make_gale_mixed_policy_2d(ny_s, nx_s),
+        "ffsl3d.ffsl_z_rho_out_eos",
+        make_ffsl_mixed_policy_2d(ny_s, nx_s),
         KOKKOS_LAMBDA(int j, int i) {
             const int gj = ng + j, gi = ng + i;
             const float h1c = dz.h1_2d(j, i), h2c = dz.h2_2d(j, i);
@@ -3797,11 +3798,11 @@ void limit_uv_from_flags_zero_sync_dev(int ny, int nx, int nz,
                                        double dx, double dy, double dt,
                                        bool per_x, bool per_y, bool use_msf,
                                        const View1D<int>& d_dyn_flags, int flag_slot,
-                                       const GaleView2D<float>& m_2d,
-                                       const GaleView3D<Real>& u_v,
-                                       const GaleView3D<Real>& v_v,
-                                       const GaleView3D<double>& tmp_a,
-                                       const GaleView3D<double>& tmp_b,
+                                       const FfslView2D<float>& m_2d,
+                                       const FfslView3D<Real>& u_v,
+                                       const FfslView3D<Real>& v_v,
+                                       const FfslView3D<double>& tmp_a,
+                                       const FfslView3D<double>& tmp_b,
                                        const View1D<uint8_t>& col_flags,
                                        const View1D<int>& col_queue) {
     if (dt <= 0.0) return;
@@ -3815,11 +3816,11 @@ void limit_uv_from_flags_zero_sync_dev(int ny, int nx, int nz,
     const double dy_inv_dt = dy / dt;
 
     Kokkos::parallel_for(
-        "gale3d.cfl_zero_x_cnt",
+        "ffsl3d.cfl_zero_x_cnt",
         Kokkos::RangePolicy<ExecSpace>(0, 1),
         KOKKOS_LAMBDA(int) { d_dyn_flags(5) = 0; });
     Kokkos::parallel_for(
-        "gale3d.cfl_compact_x_dev",
+        "ffsl3d.cfl_compact_x_dev",
         Kokkos::RangePolicy<ExecSpace>(0, n_col_thr),
         KOKKOS_LAMBDA(int tid) {
             if ((d_dyn_flags(flag_slot) & 1) == 0) return;
@@ -3846,7 +3847,7 @@ void limit_uv_from_flags_zero_sync_dev(int ny, int nx, int nz,
     {
         const VelViewXAccessor u_acc{u_v, m_2d, nx, per_x, use_msf};
         Kokkos::parallel_for(
-            "gale3d.ffsl_limit_u_x_pers",
+            "ffsl3d.ffsl_limit_u_x_pers",
             Kokkos::RangePolicy<ExecSpace, int64_t>(0, n_wthr),
             KOKKOS_LAMBDA(int64_t tid0) {
                 const int n_xact = d_dyn_flags(5);
@@ -3870,7 +3871,7 @@ void limit_uv_from_flags_zero_sync_dev(int ny, int nx, int nz,
                 }
             });
         Kokkos::parallel_for(
-            "gale3d.ffsl_limit_u_x_wb_pers",
+            "ffsl3d.ffsl_limit_u_x_wb_pers",
             Kokkos::RangePolicy<ExecSpace, int64_t>(0, n_wthr),
             KOKKOS_LAMBDA(int64_t tid0) {
                 const int n_xact = d_dyn_flags(5);
@@ -3894,11 +3895,11 @@ void limit_uv_from_flags_zero_sync_dev(int ny, int nx, int nz,
     }
 
     Kokkos::parallel_for(
-        "gale3d.cfl_zero_y_cnt",
+        "ffsl3d.cfl_zero_y_cnt",
         Kokkos::RangePolicy<ExecSpace>(0, 1),
         KOKKOS_LAMBDA(int) { d_dyn_flags(6) = 0; });
     Kokkos::parallel_for(
-        "gale3d.cfl_compact_y_dev",
+        "ffsl3d.cfl_compact_y_dev",
         Kokkos::RangePolicy<ExecSpace>(0, n_col_thr),
         KOKKOS_LAMBDA(int tid) {
             if ((d_dyn_flags(flag_slot) & 2) == 0) return;
@@ -3925,7 +3926,7 @@ void limit_uv_from_flags_zero_sync_dev(int ny, int nx, int nz,
     {
         const VelViewYAccessor v_acc{v_v, m_2d, ny, per_y, use_msf};
         Kokkos::parallel_for(
-            "gale3d.ffsl_limit_v_y_pers",
+            "ffsl3d.ffsl_limit_v_y_pers",
             Kokkos::RangePolicy<ExecSpace, int64_t>(0, n_wthr),
             KOKKOS_LAMBDA(int64_t tid0) {
                 const int n_yact = d_dyn_flags(6);
@@ -3949,7 +3950,7 @@ void limit_uv_from_flags_zero_sync_dev(int ny, int nx, int nz,
                 }
             });
         Kokkos::parallel_for(
-            "gale3d.ffsl_limit_v_y_wb_pers",
+            "ffsl3d.ffsl_limit_v_y_wb_pers",
             Kokkos::RangePolicy<ExecSpace, int64_t>(0, n_wthr),
             KOKKOS_LAMBDA(int64_t tid0) {
                 const int n_yact = d_dyn_flags(6);
@@ -3976,11 +3977,11 @@ void limit_uv_from_flags_zero_sync_dev(int ny, int nx, int nz,
 void limit_uv_monotone_sparse_dev(int ny, int nx, int nz,
                                   double dx, double dy, double dt,
                                   bool per_x, bool per_y, bool use_msf,
-                                  const GaleView2D<float>& m_2d,
-                                  const GaleView3D<Real>& u_v,
-                                  const GaleView3D<Real>& v_v,
-                                  const GaleView3D<double>& tmp_a,
-                                  const GaleView3D<double>& tmp_b,
+                                  const FfslView2D<float>& m_2d,
+                                  const FfslView3D<Real>& u_v,
+                                  const FfslView3D<Real>& v_v,
+                                  const FfslView3D<double>& tmp_a,
+                                  const FfslView3D<double>& tmp_b,
                                   const View1D<uint8_t>& col_flags,
                                   const View1D<int>& col_queue,
                                   const View1D<int>& d_dyn_flags) {
@@ -3990,7 +3991,7 @@ void limit_uv_monotone_sparse_dev(int ny, int nx, int nz,
     const double dt_inv_dy = dt / dy;
 
     Kokkos::parallel_for(
-        "gale3d.cfl_flags_zero",
+        "ffsl3d.cfl_flags_zero",
         Kokkos::RangePolicy<ExecSpace>(0, n_cols),
         KOKKOS_LAMBDA(int c) {
             col_flags(c) = static_cast<uint8_t>(0u);
@@ -3998,8 +3999,8 @@ void limit_uv_monotone_sparse_dev(int ny, int nx, int nz,
         });
 
     Kokkos::parallel_for(
-        "gale3d.check_cfl_view_sparse",
-        make_gale_policy_3d(ny, nx, nz),
+        "ffsl3d.check_cfl_view_sparse",
+        make_ffsl_policy_3d(ny, nx, nz),
         KOKKOS_LAMBDA(int j, int i, int k) {
             const int il = (i == 0) ? (per_x ? (nx - 1) : 0) : (i - 1);
             const int ir = (i + 1 >= nx) ? (per_x ? 0 : (nx - 1)) : (i + 1);
@@ -4097,13 +4098,13 @@ void stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
                                       const View4D<Real>& s_thp,
                                       const ReferenceState::RefView& r_thb,
                                       const HelmZsView& z_s,
-                                      const GaleView2D<float>& h1_2d,
-                                      const GaleView2D<float>& h2_2d,
-                                      const GaleView2D<uint8_t>& fmask,
+                                      const FfslView2D<float>& h1_2d,
+                                      const FfslView2D<float>& h2_2d,
+                                      const FfslView2D<uint8_t>& fmask,
                                       const Ab2ColScaleView& col_scale,
-                                      const GaleView2D<float>& m_2d,
+                                      const FfslView2D<float>& m_2d,
                                       const View4D<Real>& s_u, const View4D<Real>& s_v,
-                                      const GaleView3D<Real>& u_a, const GaleView3D<Real>& v_a,
+                                      const FfslView3D<Real>& u_a, const FfslView3D<Real>& v_a,
                                       const View1D<uint8_t>& col_flags,
                                       const View1D<int>& d_dyn_flags) {
     const int n_cols = ny * nx;
@@ -4119,7 +4120,7 @@ void stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
         const float inv_dy_f = static_cast<float>(1.0 / dy);
         const float g_dt2_f  = static_cast<float>(phys::g * dt * dt);
         Kokkos::parallel_for(
-            "gale3d.ab2_col_scale",
+            "ffsl3d.ab2_col_scale",
             Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>({0, 0}, {ny, nx}),
             KOKKOS_LAMBDA(int j, int i) {
                 float sc = 1.0f;
@@ -4176,7 +4177,7 @@ void stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
     }
 
     Kokkos::parallel_for(
-        "gale3d.cfl_flags_zero_s2",
+        "ffsl3d.cfl_flags_zero_s2",
         Kokkos::RangePolicy<ExecSpace>(0, n_cols),
         KOKKOS_LAMBDA(int c) {
             col_flags(c) = static_cast<uint8_t>(0u);
@@ -4200,8 +4201,8 @@ void stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
     {
         const size_t shmem_u = FfslScratchF2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_TILE + 3);
         Kokkos::parallel_for(
-            "gale3d.stage_s2_u_cfl_sram",
-            make_gale_trans_team_policy(n_teams, shmem_u),
+            "ffsl3d.stage_s2_u_cfl_sram",
+            make_ffsl_trans_team_policy(n_teams, shmem_u),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                 constexpr int T = FFSL_TRANS_TILE;
                 const int rank = team.league_rank();
@@ -4282,8 +4283,8 @@ void stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
     {
         const size_t shmem_v = FfslScratchF2D::shmem_size(FFSL_TRANS_TILE + 1, FFSL_TRANS_PAD);
         Kokkos::parallel_for(
-            "gale3d.stage_s2_v_cfl_sram",
-            make_gale_trans_team_policy(n_teams, shmem_v),
+            "ffsl3d.stage_s2_v_cfl_sram",
+            make_ffsl_trans_team_policy(n_teams, shmem_v),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                 constexpr int T = FFSL_TRANS_TILE;
                 const int rank = team.league_rank();
@@ -4362,7 +4363,7 @@ void stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
     }
     if (do_save && use_ab2) {
         Kokkos::parallel_for(
-            "gale3d.save_ab2_prev_uv",
+            "ffsl3d.save_ab2_prev_uv",
             make_policy_3d({0, 0, 0}, {nz, ny, nx}),
             KOKKOS_LAMBDA(int k, int j, int i) {
                 const int gj = ng + j, gi = ng + i;
@@ -4374,7 +4375,7 @@ void stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
     }
 #else
     Kokkos::parallel_for(
-        "gale3d.stage_s2_uv_cfl",
+        "ffsl3d.stage_s2_uv_cfl",
         make_policy_3d({0, 0, 0}, {nz, ny, nx}),
         KOKKOS_LAMBDA(int k, int j, int i) {
             const Real u_w = static_cast<Real>(eval_ab2_u_face(s_u, u_prev_post, col_scale, ab2_p, k, j, i));
@@ -4418,7 +4419,7 @@ void stage_step2_uv_and_check_cfl_dev(int e, int ny, int nx, int nz, int ng,
         });
     if (do_save) {
         Kokkos::parallel_for(
-            "gale3d.save_ab2_prev_uv",
+            "ffsl3d.save_ab2_prev_uv",
             make_policy_3d({0, 0, 0}, {nz, ny, nx}),
             KOKKOS_LAMBDA(int k, int j, int i) {
                 const int gj = ng + j, gi = ng + i;
@@ -4441,8 +4442,8 @@ void ffsl_sweep_x_rho_dev(int ny_s, int nx_s, int nz_s, int nx_full, int ny_full
     const double dt_inv_dx = dt / dx;
     const int n_bx = (nx_s + FFSL_X_SX - 1) / FFSL_X_SX;
     Kokkos::parallel_for(
-        "gale3d.ffsl_x_rho",
-        make_gale_policy_3d(ny_s, n_bx, nz_s),
+        "ffsl3d.ffsl_x_rho",
+        make_ffsl_policy_3d(ny_s, n_bx, nz_s),
         KOKKOS_LAMBDA(int j, int bx, int k) {
             constexpr int sx = FFSL_X_SX;
             const int i0 = bx * sx;
@@ -4475,7 +4476,7 @@ void ffsl_sweep_y_rho_dev(int ny_s, int nx_s, int nz_s, int nx_full, int ny_full
     const int n_teams   = n_by * n_col_grp;
     const size_t shmem  = FfslScratchD2D::shmem_size(FFSL_Y_NW, FFSL_Y_SY + 1);
     Kokkos::parallel_for(
-        "gale3d.ffsl_y_rho",
+        "ffsl3d.ffsl_y_rho",
         make_ffsl_y_team_policy(n_teams, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             constexpr int nw = FFSL_Y_NW;
@@ -4522,7 +4523,7 @@ void ffsl_sweep_y_rho_dev(int ny_s, int nx_s, int nz_s, int nx_full, int ny_full
 template <typename DzAcc, typename RhoInView, typename QInView, typename RhoOutView, typename QOutView>
 void ffsl_sweep_z_1s_f32_dev(int ny_s, int nx_s, int nz_s, int nx_full, int ny_full,
                              double dt_z, bool is_nonneg, VelMode om_mode,
-                             DzAcc dz, const GaleView3D<Real>& om,
+                             DzAcc dz, const FfslView3D<Real>& om,
                              const RhoInView& rho_in, const QInView& q_in,
                              const RhoOutView& rho_out, const QOutView& q_out,
                              bool write_rho = true) {
@@ -4530,8 +4531,8 @@ void ffsl_sweep_z_1s_f32_dev(int ny_s, int nx_s, int nz_s, int nx_full, int ny_f
     using QOutT   = typename QOutView::non_const_value_type;
     const float dt_zf = static_cast<float>(dt_z);
     Kokkos::parallel_for(
-        "gale3d.ffsl_z_1s_f32",
-        make_gale_policy_2d(ny_s, nx_s),
+        "ffsl3d.ffsl_z_1s_f32",
+        make_ffsl_policy_2d(ny_s, nx_s),
         KOKKOS_LAMBDA(int j, int i) {
             const int ip = (i + 1 == nx_full) ? 0 : (i + 1);
             const int jp = (j + 1 == ny_full) ? 0 : (j + 1);
@@ -4578,16 +4579,16 @@ void ffsl_sweep_z_1s_f32_dev(int ny_s, int nx_s, int nz_s, int nx_full, int ny_f
 template <typename DzAcc, typename RhoInView, typename QInView, typename UnIntView, typename LbcView>
 void ffsl_sweep_z_1s_f32_wb_u_dev(int e, int ny, int n_u, int nx, int nz, int ng,
                                   double dt_z, bool per_x, bool has_dav_x,
-                                  DzAcc dz, const GaleView3D<Real>& om,
+                                  DzAcc dz, const FfslView3D<Real>& om,
                                   const RhoInView& rho_in, const QInView& q_in,
                                   const View4D<Real>& s_u, const LbcView& lbc_u,
-                                  const GaleView3D<Real>& u_a,
+                                  const FfslView3D<Real>& u_a,
                                   const UnIntView& u_n_int,
-                                  const GaleView2D<float>& u_n_east) {
+                                  const FfslView2D<float>& u_n_east) {
     const float dt_zf = static_cast<float>(dt_z);
     Kokkos::parallel_for(
-        "gale3d.ffsl_2b_z2_wb",
-        make_gale_policy_2d(ny, n_u),
+        "ffsl3d.ffsl_2b_z2_wb",
+        make_ffsl_policy_2d(ny, n_u),
         KOKKOS_LAMBDA(int j, int i) {
             const int ip = (i + 1 == nx) ? 0 : (i + 1);
             auto get_dz = [&](int k) { return dz.eval_f32(j, i, k); };
@@ -4644,16 +4645,16 @@ void ffsl_sweep_z_1s_f32_wb_u_dev(int e, int ny, int n_u, int nx, int nz, int ng
 template <typename DzAcc, typename RhoInView, typename QInView, typename VnIntView, typename LbcView>
 void ffsl_sweep_z_1s_f32_wb_v_dev(int e, int n_v, int ny, int nx, int nz, int ng,
                                   double dt_z, bool per_y, bool has_dav_y,
-                                  DzAcc dz, const GaleView3D<Real>& om,
+                                  DzAcc dz, const FfslView3D<Real>& om,
                                   const RhoInView& rho_in, const QInView& q_in,
                                   const View4D<Real>& s_v, const LbcView& lbc_v,
-                                  const GaleView3D<Real>& v_a,
+                                  const FfslView3D<Real>& v_a,
                                   const VnIntView& v_n_int,
-                                  const GaleView2D<float>& v_n_north) {
+                                  const FfslView2D<float>& v_n_north) {
     const float dt_zf = static_cast<float>(dt_z);
     Kokkos::parallel_for(
-        "gale3d.ffsl_2c_z2_wb",
-        make_gale_policy_2d(n_v, nx),
+        "ffsl3d.ffsl_2c_z2_wb",
+        make_ffsl_policy_2d(n_v, nx),
         KOKKOS_LAMBDA(int j, int i) {
             const int jp = (j + 1 == ny) ? 0 : (j + 1);
             auto get_dz = [&](int k) { return dz.eval_f32(j, i, k); };
@@ -4710,12 +4711,12 @@ void ffsl_sweep_z_1s_f32_wb_v_dev(int e, int n_v, int ny, int nx, int nz, int ng
 // Zero RAW hazard: iteration k reads om(k+1), om(k+2) BEFORE overwriting w_b(k+1); iteration k+1 never reads k+1 again!
 template <typename DzAcc, typename RhoInView, typename QInView>
 void ffsl_sweep_z_1s_f32_wb_w_dev(int ny, int nx, int nwi, double dt_z,
-                                  DzAcc dz, const GaleView3D<Real>& w_b,
+                                  DzAcc dz, const FfslView3D<Real>& w_b,
                                   const RhoInView& rho_in, const QInView& q_in) {
     const float dt_zf = static_cast<float>(dt_z);
     Kokkos::parallel_for(
-        "gale3d.ffsl_2d_z2_wb",
-        make_gale_policy_2d(ny, nx),
+        "ffsl3d.ffsl_2d_z2_wb",
+        make_ffsl_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             auto get_dz = [&](int k) { return dz.eval_f32(j, i, k); };
             auto get_r  = [&](int k) { return static_cast<float>(rho_in(j, i, k)); };
@@ -4756,8 +4757,8 @@ void ffsl_sweep_x_1s_f32_dev(int ny_s, int nx_s, int nz_s, int nx_full, int ny_f
     const float dt_inv_dx = static_cast<float>(dt / dx);
     const int n_bx = (nx_s + FFSL_X_SX - 1) / FFSL_X_SX;
     Kokkos::parallel_for(
-        "gale3d.ffsl_x_1s_f32",
-        make_gale_policy_3d(ny_s, n_bx, nz_s),
+        "ffsl3d.ffsl_x_1s_f32",
+        make_ffsl_policy_3d(ny_s, n_bx, nz_s),
         KOKKOS_LAMBDA(int j, int bx, int k) {
             constexpr int sx = FFSL_X_SX;
             const int i0 = bx * sx;
@@ -4850,7 +4851,7 @@ void ffsl_sweep_y_1s_f32_dev(int ny_s, int nx_s, int nz_s, int nx_full, int ny_f
     const int n_teams   = n_by * n_col_grp;
     const size_t shmem  = 2 * FfslScratchF2D::shmem_size(FFSL_Y_NW, FFSL_Y_SY + 1);
     Kokkos::parallel_for(
-        "gale3d.ffsl_y_1s_f32",
+        "ffsl3d.ffsl_y_1s_f32",
         make_ffsl_y_team_policy(n_teams, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             constexpr int nw = FFSL_Y_NW;
@@ -4920,8 +4921,8 @@ void ffsl_sweep_x_1s_dev(int ny_s, int nx_s, int nz_s, int nx_full, int ny_full,
     const double dt_inv_dx = dt / dx;
     const int n_bx = (nx_s + FFSL_X_SX - 1) / FFSL_X_SX;
     Kokkos::parallel_for(
-        "gale3d.ffsl_x_1s",
-        make_gale_policy_3d(ny_s, n_bx, nz_s),
+        "ffsl3d.ffsl_x_1s",
+        make_ffsl_policy_3d(ny_s, n_bx, nz_s),
         KOKKOS_LAMBDA(int j, int bx, int k) {
             constexpr int sx = FFSL_X_SX;
             const int i0 = bx * sx;
@@ -4970,7 +4971,7 @@ void ffsl_sweep_y_1s_dev(int ny_s, int nx_s, int nz_s, int nx_full, int ny_full,
     const int n_teams   = n_by * n_col_grp;
     const size_t shmem  = 2 * FfslScratchD2D::shmem_size(FFSL_Y_NW, FFSL_Y_SY + 1);
     Kokkos::parallel_for(
-        "gale3d.ffsl_y_1s",
+        "ffsl3d.ffsl_y_1s",
         make_ffsl_y_team_policy(n_teams, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             constexpr int nw = FFSL_Y_NW;
@@ -5037,8 +5038,8 @@ void ffsl_2a_x_dev(int ny, int nx, int nz, double dt_inv_dx, bool per_x,
     using RhoOutT = typename RhoViewT::non_const_value_type;
     const int n_bx = (nx + FFSL_X_SX - 1) / FFSL_X_SX;
     Kokkos::parallel_for(
-        "gale3d.ffsl_2a_x",
-        make_gale_policy_3d(ny, n_bx, nz),
+        "ffsl3d.ffsl_2a_x",
+        make_ffsl_policy_3d(ny, n_bx, nz),
         KOKKOS_LAMBDA(int j, int bx, int k) {
             constexpr int sx = FFSL_X_SX;
             const int i0 = bx * sx;
@@ -5140,7 +5141,7 @@ void ffsl_2a_y_dev(int ny, int nx, int nz, double dt_inv_dy, bool per_y,
     const size_t shmem  = 2 * FfslScratchD2D::shmem_size(FFSL_Y_NW, FFSL_Y_SY + 1) +
                           FfslScratchF2D::shmem_size(FFSL_Y_NW, FFSL_Y_SY + 1);
     Kokkos::parallel_for(
-        "gale3d.ffsl_2a_y",
+        "ffsl3d.ffsl_2a_y",
         make_ffsl_y_team_policy(n_teams, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             constexpr int nw = FFSL_Y_NW;
@@ -5209,18 +5210,18 @@ template <typename VelXAcc, typename VelYAcc, typename RhoViewT, typename QBufVi
 void advect_2a_thp_phi_fused_dev(int e, int ny, int nx, int nz,
                                  double dx, double dy, double dt,
                                  bool per_x, bool per_y, bool xy_first,
-                                 bool use_msf, const GaleView2D<float>& inv_m2_f,
+                                 bool use_msf, const FfslView2D<float>& inv_m2_f,
                                  DzGridAccessor dz,
                                  VelXAcc u_vel, VelYAcc v_vel,
-                                 const GaleView3D<Real>& om_n,
+                                 const FfslView3D<Real>& om_n,
                                  const View4D<double>& rdry,
                                  const RhoViewT& rho_1,
                                  const RhoViewT& rho_2,
                                  const RhoViewT& rho_3,
                                  const QBufView& q1_a, const QBufView& q1_b,
                                  const QBufView& q2_a, const QBufView& q2_b,
-                                 const GaleView3D<Real>& thp_in, const GaleView3D<Real>& phi_in,
-                                 const GaleView3D<Real>& thp_out, const GaleView3D<Real>& phi_out) {
+                                 const FfslView3D<Real>& thp_in, const FfslView3D<Real>& phi_in,
+                                 const FfslView3D<Real>& thp_out, const FfslView3D<Real>& phi_out) {
     using RhoOutT = typename RhoViewT::non_const_value_type;
     const double dt_half   = 0.5 * dt;
     const double dt_inv_dx = dt / dx;
@@ -5228,7 +5229,7 @@ void advect_2a_thp_phi_fused_dev(int e, int ny, int nx, int nz,
 
     // Pass 1: Z(dt/2) from (rdry, thp*, phi*) -> (rho_1, q1_a, q2_a)
     // Perf #1 (FFSL-2): Bank-free 4-slice 16x17 FP64 SRAM ring (8.5 KB, 256 threads = 1 col/thread ->
-    // 4-8 blocks/SM on SM90, 4x fewer registers, 0 spills, full 128-B coalescing on FP64 rdry & GaleLayout)!
+    // 4-8 blocks/SM on SM90, 4x fewer registers, 0 spills, full 128-B coalescing on FP64 rdry & FfslLayout)!
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
     {
         using FfslScratchD3D = Kokkos::View<double***, Kokkos::LayoutRight, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
@@ -5240,8 +5241,8 @@ void advect_2a_thp_phi_fused_dev(int e, int ny, int nx, int nz,
         const size_t shmem_2az1_max = static_cast<size_t>(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
         const bool use_sram_2az1 = (shmem_2az1_req + 768u <= shmem_2az1_max);
         Kokkos::parallel_for(
-            "gale3d.ffsl_2a_z1_sram",
-            make_gale_trans_team_policy(nty * ntx, use_sram_2az1 ? shmem_2az1_req : 0u),
+            "ffsl3d.ffsl_2a_z1_sram",
+            make_ffsl_trans_team_policy(nty * ntx, use_sram_2az1 ? shmem_2az1_req : 0u),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                 constexpr int T    = TILE_N;
                 constexpr int TPAD = TILE_N + 1;
@@ -5253,7 +5254,7 @@ void advect_2a_thp_phi_fused_dev(int e, int ny, int nx, int nz,
                 if (use_sram_2az1 && team.team_size() == T * T) {
                     FfslScratchD3D s_r(team.team_scratch(0), 4, T, TPAD);
                     const int tid0 = team.team_rank();
-                    // Consumer (GaleLayout, stride-1 in j) vs Producer (LayoutRight rdry, stride-1 in i)
+                    // Consumer (FfslLayout, stride-1 in j) vs Producer (LayoutRight rdry, stride-1 in i)
                     const int lj_g = tid0 & 15;
                     const int li_g = tid0 >> 4;
                     const int li_r = tid0 & 15;
@@ -5345,8 +5346,8 @@ void advect_2a_thp_phi_fused_dev(int e, int ny, int nx, int nz,
     }
 #else
     Kokkos::parallel_for(
-        "gale3d.ffsl_2a_z1",
-        make_gale_mixed_policy_2d(ny, nx),
+        "ffsl3d.ffsl_2a_z1",
+        make_ffsl_mixed_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             const float h1c  = dz.h1_2d(j, i), h2c = dz.h2_2d(j, i);
             const double im2 = use_msf ? static_cast<double>(inv_m2_f(j, i)) : 1.0;
@@ -5386,8 +5387,8 @@ void advect_2a_thp_phi_fused_dev(int e, int ny, int nx, int nz,
 
     // Pass 4: Z(dt/2) from (rho_3, q1_a, q2_a) -> (thp_out, phi_out) (ZERO stack arrays!)
     Kokkos::parallel_for(
-        "gale3d.ffsl_2a_z2",
-        make_gale_policy_2d(ny, nx),
+        "ffsl3d.ffsl_2a_z2",
+        make_ffsl_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             const float h1c = dz.h1_2d(j, i), h2c = dz.h2_2d(j, i);
             auto get_dz = [&](int k) { return dz.eval_col(h1c, h2c, k); };
@@ -5418,20 +5419,20 @@ void advect_2a_thp_phi_fused_dev(int e, int ny, int nx, int nz,
 // FFSL-3: Free-function Step 6 X sweep: exact FP64 rho + 2 FP32 nonneg tracers (tke, qv), 4-elem sliding window!
 void ffsl_s6_rho2s_x_dev(int ny, int nx, int nz, double dt_inv_dx, bool per_x,
                          DzGridAccessor dz, VelViewXAccessor u_mid,
-                         const GaleView3D<double>& rho_in, const GaleView3D<double>& rho_out,
-                         const GaleView3D<Real>& a1, const GaleView3D<Real>& b1,
-                         const GaleView3D<float>& a2, const GaleView3D<float>& b2) {
+                         const FfslView3D<double>& rho_in, const FfslView3D<double>& rho_out,
+                         const FfslView3D<Real>& a1, const FfslView3D<Real>& b1,
+                         const FfslView3D<float>& a2, const FfslView3D<float>& b2) {
     const int n_bx = (nx + FFSL_X_SX - 1) / FFSL_X_SX;
     Kokkos::parallel_for(
-        "gale3d.ffsl_s6_rho2s_x",
-        make_gale_policy_3d(ny, n_bx, nz),
+        "ffsl3d.ffsl_s6_rho2s_x",
+        make_ffsl_policy_3d(ny, n_bx, nz),
         KOKKOS_LAMBDA(int j, int bx, int k) {
             constexpr int sx = FFSL_X_SX;
             const int i0 = bx * sx;
             const int i1 = Kokkos::min(nx, i0 + sx);
-            const LineMassX<GaleView3D<double>, DzGridAccessor> get_m{rho_in, dz, j, k};
-            const LineValX_f32<GaleView3D<Real>>                get_q1{a1, j, k};
-            const LineValX_f32<GaleView3D<float>>               get_q2{a2, j, k};
+            const LineMassX<FfslView3D<double>, DzGridAccessor> get_m{rho_in, dz, j, k};
+            const LineValX_f32<FfslView3D<Real>>                get_q1{a1, j, k};
+            const LineValX_f32<FfslView3D<float>>               get_q2{a2, j, k};
 
             const double cfl0 = clamp_ffsl_cfl(ffsl_vel_x(u_mid, j, i0, k, nx, ny, per_x, VelMode::Cell) * dt_inv_dx);
             double fr_prev = 0.0;
@@ -5522,9 +5523,9 @@ void ffsl_s6_rho2s_x_dev(int ny, int nx, int nz, double dt_inv_dx, bool per_x,
 // FFSL-3: Free-function Step 6 Y sweep: exact FP64 rho + 2 FP32 nonneg tracers (33% less SMEM!)
 void ffsl_s6_rho2s_y_dev(int ny, int nx, int nz, double dt_inv_dy, bool per_y,
                          DzGridAccessor dz, VelViewYAccessor v_mid,
-                         const GaleView3D<double>& rho_in, const GaleView3D<double>& rho_out,
-                         const GaleView3D<Real>& a1, const GaleView3D<Real>& b1,
-                         const GaleView3D<float>& a2, const GaleView3D<float>& b2) {
+                         const FfslView3D<double>& rho_in, const FfslView3D<double>& rho_out,
+                         const FfslView3D<Real>& a1, const FfslView3D<Real>& b1,
+                         const FfslView3D<float>& a2, const FfslView3D<float>& b2) {
     const int n_by      = (ny + FFSL_Y_SY - 1) / FFSL_Y_SY;
     const int n_cols    = nx * nz;
     const int n_col_grp = (n_cols + FFSL_Y_NW - 1) / FFSL_Y_NW;
@@ -5532,7 +5533,7 @@ void ffsl_s6_rho2s_y_dev(int ny, int nx, int nz, double dt_inv_dy, bool per_y,
     const size_t shmem  = FfslScratchD2D::shmem_size(FFSL_Y_NW, FFSL_Y_SY + 1) +
                           2 * FfslScratchF2D::shmem_size(FFSL_Y_NW, FFSL_Y_SY + 1);
     Kokkos::parallel_for(
-        "gale3d.ffsl_s6_rho2s_y",
+        "ffsl3d.ffsl_s6_rho2s_y",
         make_ffsl_y_team_policy(n_teams, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             constexpr int nw = FFSL_Y_NW;
@@ -5553,9 +5554,9 @@ void ffsl_s6_rho2s_y_dev(int ny, int nx, int nz, double dt_inv_dy, bool per_y,
                 if (col >= n_cols) return;
                 const int i = col % nx;
                 const int k = col / nx;
-                const LineMassY<GaleView3D<double>, DzGridAccessor> get_m{rho_in, dz, i, k};
-                const LineValY_f32<GaleView3D<Real>>                get_q1{a1, i, k};
-                const LineValY_f32<GaleView3D<float>>               get_q2{a2, i, k};
+                const LineMassY<FfslView3D<double>, DzGridAccessor> get_m{rho_in, dz, i, k};
+                const LineValY_f32<FfslView3D<Real>>                get_q1{a1, i, k};
+                const LineValY_f32<FfslView3D<float>>               get_q2{a2, i, k};
                 for (int t = lane; t <= j_cnt; t += 32) {
                     const int jf = j0 + t;
                     const double cfl = clamp_ffsl_cfl(ffsl_vel_y(v_mid, jf, i, k, nx, ny, per_y, VelMode::Cell) * dt_inv_dy);
@@ -5602,19 +5603,19 @@ void advect_step6_rho_and_2scalars_xy_dev(int e, int ny, int nx, int nz, int ng,
                                           double dx, double dy, double dt,
                                           bool per_x, bool per_y, bool xy_first,
                                           bool use_msf, bool save_rho0f,
-                                          const GaleView2D<float>& inv_m2_f,
+                                          const FfslView2D<float>& inv_m2_f,
                                           DzGridAccessor dz,
                                           VelViewXAccessor u_mid,
                                           VelViewYAccessor v_mid,
-                                          const GaleView3D<Real>& om_mid,
+                                          const FfslView3D<Real>& om_mid,
                                           const View4D<double>& rdry,
                                           const RightView3DUnmanaged<float>& rho_0f,
-                                          const GaleView3D<double>& rho_1d,
-                                          const GaleView3D<float>&  rho_1f,
-                                          const GaleView3D<double>& rho_2d,
-                                          const GaleView3D<double>& rho_3d,
-                                          const GaleView3D<Real>&  q1_a, const GaleView3D<Real>&  q1_b,
-                                          const GaleView3D<float>& q2_a, const GaleView3D<float>& q2_b,
+                                          const FfslView3D<double>& rho_1d,
+                                          const FfslView3D<float>&  rho_1f,
+                                          const FfslView3D<double>& rho_2d,
+                                          const FfslView3D<double>& rho_3d,
+                                          const FfslView3D<Real>&  q1_a, const FfslView3D<Real>&  q1_b,
+                                          const FfslView3D<float>& q2_a, const FfslView3D<float>& q2_b,
                                           const View4D<Real>& q1_state, const View4D<Real>& q2_state) {
     const double dt_half   = 0.5 * dt;
     const double dt_inv_dx = dt / dx;
@@ -5628,8 +5629,8 @@ void advect_step6_rho_and_2scalars_xy_dev(int e, int ny, int nx, int nz, int ng,
         const size_t shmem_z1 = FfslScratchD2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_PAD) +
                                 3 * FfslScratchF2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_PAD);
         Kokkos::parallel_for(
-            "gale3d.ffsl_s6_rho2s_z1_sram",
-            make_gale_trans_team_policy(nty * ntx, shmem_z1),
+            "ffsl3d.ffsl_s6_rho2s_z1_sram",
+            make_ffsl_trans_team_policy(nty * ntx, shmem_z1),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                 constexpr int T = FFSL_TRANS_TILE;
                 const int tx = team.league_rank() % ntx;
@@ -5778,8 +5779,8 @@ void advect_step6_rho_and_2scalars_xy_dev(int e, int ny, int nx, int nz, int ng,
     }
 #else
     Kokkos::parallel_for(
-        "gale3d.ffsl_s6_rho2s_z1",
-        make_gale_mixed_policy_2d(ny, nx),
+        "ffsl3d.ffsl_s6_rho2s_z1",
+        make_ffsl_mixed_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             const int gj = ng + j, gi = ng + i;
             const float h1c  = dz.h1_2d(j, i), h2c = dz.h2_2d(j, i);
@@ -5835,15 +5836,15 @@ void advect_step6_rho_and_2scalars_xy_dev(int e, int ny, int nx, int nz, int ng,
 void ffsl_sweep_z2_rho_2s_eos_sram_dev(int e, int ny, int nx, int nz, int ng, double dt_z,
                                        bool use_msf, bool save_rho3f,
                                        double floor1, double floor2,
-                                       const GaleView2D<float>& inv_m2_f,
-                                       const GaleView2D<uint8_t>& fmask,
+                                       const FfslView2D<float>& inv_m2_f,
+                                       const FfslView2D<uint8_t>& fmask,
                                        const FlatColLut& flut,
                                        DzGridAccessor dz, const HelmZsView& h_zs,
-                                       const GaleView3D<Real>& om_mid,
-                                       const GaleView3D<double>& rho_3d,
-                                       const GaleView3D<Real>& rho_3f,
-                                       const GaleView3D<Real>& q1_a,
-                                       const GaleView3D<float>& q2_a,
+                                       const FfslView3D<Real>& om_mid,
+                                       const FfslView3D<double>& rho_3d,
+                                       const FfslView3D<Real>& rho_3f,
+                                       const FfslView3D<Real>& q1_a,
+                                       const FfslView3D<float>& q2_a,
                                        const View4D<double>& rdry,
                                        const View4D<Real>& q1_state,
                                        const View4D<Real>& q2_state,
@@ -5861,8 +5862,8 @@ void ffsl_sweep_z2_rho_2s_eos_sram_dev(int e, int ny, int nx, int nz, int ng, do
     const size_t shmem = FfslScratchD2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_PAD) +
                          2 * FfslScratchF2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_PAD);
     Kokkos::parallel_for(
-        "gale3d.ffsl_s6_z2_rho2s_eos_sram",
-        make_gale_trans_team_policy(nty * ntx, shmem),
+        "ffsl3d.ffsl_s6_z2_rho2s_eos_sram",
+        make_ffsl_trans_team_policy(nty * ntx, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             constexpr int T = FFSL_TRANS_TILE;
             const int tx = team.league_rank() % ntx;
@@ -6047,8 +6048,8 @@ void ffsl_sweep_z2_rho_2s_eos_sram_dev(int e, int ny, int nx, int nz, int ng, do
         });
 #else
     Kokkos::parallel_for(
-        "gale3d.ffsl_s6_z2_rho2s_eos",
-        make_gale_mixed_policy_2d(ny, nx),
+        "ffsl3d.ffsl_s6_z2_rho2s_eos",
+        make_ffsl_mixed_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             const int gj = ng + j, gi = ng + i;
             const float h1c  = dz.h1_2d(j, i), h2c = dz.h2_2d(j, i);
@@ -6107,18 +6108,18 @@ void ffsl_sweep_z2_rho_2s_eos_sram_dev(int e, int ny, int nx, int nz, int ng, do
 template <typename QBufView>
 void ffsl_s6_rho1s_x_dev(int ny, int nx, int nz, double dt_inv_dx, bool per_x,
                          DzGridAccessor dz, VelViewXAccessor u_mid,
-                         const GaleView3D<double>& rho_in, const GaleView3D<double>& rho_out,
+                         const FfslView3D<double>& rho_in, const FfslView3D<double>& rho_out,
                          const QBufView& a, const QBufView& b) {
     using QBufT = typename QBufView::non_const_value_type;
     const int n_bx = (nx + FFSL_X_SX - 1) / FFSL_X_SX;
     Kokkos::parallel_for(
-        "gale3d.ffsl_s6_rho1s_x",
-        make_gale_policy_3d(ny, n_bx, nz),
+        "ffsl3d.ffsl_s6_rho1s_x",
+        make_ffsl_policy_3d(ny, n_bx, nz),
         KOKKOS_LAMBDA(int j, int bx, int k) {
             constexpr int sx = FFSL_X_SX;
             const int i0 = bx * sx;
             const int i1 = Kokkos::min(nx, i0 + sx);
-            const LineMassX<GaleView3D<double>, DzGridAccessor> get_m{rho_in, dz, j, k};
+            const LineMassX<FfslView3D<double>, DzGridAccessor> get_m{rho_in, dz, j, k};
             const LineValX_f32<QBufView>                        get_q{a, j, k};
 
             const double cfl0 = clamp_ffsl_cfl(ffsl_vel_x(u_mid, j, i0, k, nx, ny, per_x, VelMode::Cell) * dt_inv_dx);
@@ -6194,7 +6195,7 @@ void ffsl_s6_rho1s_x_dev(int ny, int nx, int nz, double dt_inv_dx, bool per_x,
 template <typename QBufView>
 void ffsl_s6_rho1s_y_dev(int ny, int nx, int nz, double dt_inv_dy, bool per_y,
                          DzGridAccessor dz, VelViewYAccessor v_mid,
-                         const GaleView3D<double>& rho_in, const GaleView3D<double>& rho_out,
+                         const FfslView3D<double>& rho_in, const FfslView3D<double>& rho_out,
                          const QBufView& a, const QBufView& b) {
     using QBufT = typename QBufView::non_const_value_type;
     const int n_by      = (ny + FFSL_Y_SY - 1) / FFSL_Y_SY;
@@ -6204,7 +6205,7 @@ void ffsl_s6_rho1s_y_dev(int ny, int nx, int nz, double dt_inv_dy, bool per_y,
     const size_t shmem  = FfslScratchD2D::shmem_size(FFSL_Y_NW, FFSL_Y_SY + 1) +
                           FfslScratchF2D::shmem_size(FFSL_Y_NW, FFSL_Y_SY + 1);
     Kokkos::parallel_for(
-        "gale3d.ffsl_s6_rho1s_y",
+        "ffsl3d.ffsl_s6_rho1s_y",
         make_ffsl_y_team_policy(n_teams, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             constexpr int nw = FFSL_Y_NW;
@@ -6224,7 +6225,7 @@ void ffsl_s6_rho1s_y_dev(int ny, int nx, int nz, double dt_inv_dy, bool per_y,
                 if (col >= n_cols) return;
                 const int i = col % nx;
                 const int k = col / nx;
-                const LineMassY<GaleView3D<double>, DzGridAccessor> get_m{rho_in, dz, i, k};
+                const LineMassY<FfslView3D<double>, DzGridAccessor> get_m{rho_in, dz, i, k};
                 const LineValY_f32<QBufView>                        get_q{a, i, k};
                 for (int t = lane; t <= j_cnt; t += 32) {
                     const int jf = j0 + t;
@@ -6267,17 +6268,17 @@ void advect_step6_rho_and_1scalar_xy_dev(int e, int ny, int nx, int nz, int ng,
                                          double dx, double dy, double dt,
                                          bool per_x, bool per_y, bool xy_first,
                                          bool use_msf, bool save_rho0f,
-                                         const GaleView2D<float>& inv_m2_f,
+                                         const FfslView2D<float>& inv_m2_f,
                                          DzGridAccessor dz,
                                          VelViewXAccessor u_mid,
                                          VelViewYAccessor v_mid,
-                                         const GaleView3D<Real>& om_mid,
+                                         const FfslView3D<Real>& om_mid,
                                          const View4D<double>& rdry,
                                          const RightView3DUnmanaged<float>& rho_0f,
-                                         const GaleView3D<double>& rho_1d,
-                                         const GaleView3D<float>&  rho_1f,
-                                         const GaleView3D<double>& rho_2d,
-                                         const GaleView3D<double>& rho_3d,
+                                         const FfslView3D<double>& rho_1d,
+                                         const FfslView3D<float>&  rho_1f,
+                                         const FfslView3D<double>& rho_2d,
+                                         const FfslView3D<double>& rho_3d,
                                          const QBufView& q_a,
                                          const QBufView& q_b,
                                          const View4D<Real>& q_state) {
@@ -6293,8 +6294,8 @@ void advect_step6_rho_and_1scalar_xy_dev(int e, int ny, int nx, int nz, int ng,
         const size_t shmem_z1 = FfslScratchD2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_PAD) +
                                 2 * FfslScratchF2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_PAD);
         Kokkos::parallel_for(
-            "gale3d.ffsl_s6_rho1s_z1_sram",
-            make_gale_trans_team_policy(nty * ntx, shmem_z1),
+            "ffsl3d.ffsl_s6_rho1s_z1_sram",
+            make_ffsl_trans_team_policy(nty * ntx, shmem_z1),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                 constexpr int T = FFSL_TRANS_TILE;
                 const int tx = team.league_rank() % ntx;
@@ -6426,8 +6427,8 @@ void advect_step6_rho_and_1scalar_xy_dev(int e, int ny, int nx, int nz, int ng,
     }
 #else
     Kokkos::parallel_for(
-        "gale3d.ffsl_s6_rho1s_z1",
-        make_gale_mixed_policy_2d(ny, nx),
+        "ffsl3d.ffsl_s6_rho1s_z1",
+        make_ffsl_mixed_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             const int gj = ng + j, gi = ng + i;
             const float h1c  = dz.h1_2d(j, i), h2c = dz.h2_2d(j, i);
@@ -6479,13 +6480,13 @@ template <typename QBufView>
 void ffsl_sweep_z2_rho_1s_eos_sram_dev(int e, int ny, int nx, int nz, int ng, double dt_z,
                                        bool use_msf, bool q_is_qv, bool save_rho3f,
                                        double floor_val,
-                                       const GaleView2D<float>& inv_m2_f,
-                                       const GaleView2D<uint8_t>& fmask,
+                                       const FfslView2D<float>& inv_m2_f,
+                                       const FfslView2D<uint8_t>& fmask,
                                        const FlatColLut& flut,
                                        DzGridAccessor dz, const HelmZsView& h_zs,
-                                       const GaleView3D<Real>& om_mid,
-                                       const GaleView3D<double>& rho_3d,
-                                       const GaleView3D<Real>& rho_3f,
+                                       const FfslView3D<Real>& om_mid,
+                                       const FfslView3D<double>& rho_3d,
+                                       const FfslView3D<Real>& rho_3f,
                                        const QBufView& q_a,
                                        const View4D<double>& rdry,
                                        const View4D<Real>& q_state,
@@ -6503,8 +6504,8 @@ void ffsl_sweep_z2_rho_1s_eos_sram_dev(int e, int ny, int nx, int nz, int ng, do
     const size_t shmem = FfslScratchD2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_PAD) +
                          FfslScratchF2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_PAD);
     Kokkos::parallel_for(
-        "gale3d.ffsl_s6_z2_rho1s_eos_sram",
-        make_gale_trans_team_policy(nty * ntx, shmem),
+        "ffsl3d.ffsl_s6_z2_rho1s_eos_sram",
+        make_ffsl_trans_team_policy(nty * ntx, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             constexpr int T = FFSL_TRANS_TILE;
             const int tx = team.league_rank() % ntx;
@@ -6672,8 +6673,8 @@ void ffsl_sweep_z2_rho_1s_eos_sram_dev(int e, int ny, int nx, int nz, int ng, do
         });
 #else
     Kokkos::parallel_for(
-        "gale3d.ffsl_s6_z2_rho1s_eos",
-        make_gale_mixed_policy_2d(ny, nx),
+        "ffsl3d.ffsl_s6_z2_rho1s_eos",
+        make_ffsl_mixed_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             const int gj = ng + j, gi = ng + i;
             const float h1c  = dz.h1_2d(j, i), h2c = dz.h2_2d(j, i);
@@ -6773,17 +6774,17 @@ struct LineValY_StateMasked_f32 {
     }
 };
 
-// Coalesced 32x33 SRAM transpose: GaleLayout FP64 rho_2d -> LayoutRight FP32 rho_2f (aliased in freed rhs_!)
+// Coalesced 32x33 SRAM transpose: FfslLayout FP64 rho_2d -> LayoutRight FP32 rho_2f (aliased in freed rhs_!)
 void transpose_rho2d_to_rho2f_right_dev(int ny, int nx, int nz,
-                                        const GaleView3D<double>& rho_2d,
+                                        const FfslView3D<double>& rho_2d,
                                         const RightView3DUnmanaged<float>& rho_2f) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
     const int ntx = (nx + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
     const int nty = (ny + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
     const size_t shmem = FfslScratchF2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_PAD);
     Kokkos::parallel_for(
-        "gale3d.transpose_rho2d_to_f32_right",
-        make_gale_trans_team_policy(nz * nty * ntx, shmem),
+        "ffsl3d.transpose_rho2d_to_f32_right",
+        make_ffsl_trans_team_policy(nz * nty * ntx, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             constexpr int T = FFSL_TRANS_TILE;
             const int rank = team.league_rank();
@@ -6814,7 +6815,7 @@ void transpose_rho2d_to_rho2f_right_dev(int ny, int nx, int nz,
         });
 #else
     Kokkos::parallel_for(
-        "gale3d.transpose_rho2d_to_f32_right",
+        "ffsl3d.transpose_rho2d_to_f32_right",
         make_policy_3d({0, 0, 0}, {nz, ny, nx}),
         KOKKOS_LAMBDA(int k, int j, int i) {
             rho_2f(k, j, i) = static_cast<float>(rho_2d(j, i, k));
@@ -6836,8 +6837,8 @@ void dilate_hydro_masks_4_1d_dev(int nt_y, int nt_x, int ny, int nx,
     const bool all_or = per_dir && (nt_dir <= 2 * rad + 1);
 
     Kokkos::parallel_for(
-        "gale3d.ffsl_hydro_dilate_4_1d",
-        make_gale_policy_2d(nt_y, nt_x),
+        "ffsl3d.ffsl_hydro_dilate_4_1d",
+        make_ffsl_policy_2d(nt_y, nt_x),
         KOKKOS_LAMBDA(int ty, int tx) {
             uint64_t m0 = 0ULL, m1 = 0ULL, m2 = 0ULL, m3 = 0ULL;
             if (along_x) {
@@ -7620,14 +7621,14 @@ void quantize_warp_bf16_conservative(int tid, bool ok, float v, float m, float e
 }
 #endif
 
-// FFSL-1 Pass 2 (xy_first=true): 16x16 active-tile 4-scalar X sweep (GaleLayout b0..b3 -> LayoutRight state)
+// FFSL-1 Pass 2 (xy_first=true): 16x16 active-tile 4-scalar X sweep (FfslLayout b0..b3 -> LayoutRight state)
 template <typename B0View, typename B1View, typename B2View, typename B3View, typename QView>
 void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                    int nt_y, int nt_x, double dx, double dt, bool per_x,
-                                   bool use_msf, const GaleView2D<float>& im2f,
+                                   bool use_msf, const FfslView2D<float>& im2f,
                                    const View4D<double>& rdry,
                                    DzGridAccessor dz, VelViewXAccessor u_vel,
-                                   const GaleView3D<float>& rho_in,
+                                   const FfslView3D<float>& rho_in,
                                    const View2D<uint64_t>& in_m0,  const View2D<uint64_t>& in_m1,
                                    const View2D<uint64_t>& in_m2,  const View2D<uint64_t>& in_m3,
                                    const View2D<uint64_t>& out_m0, const View2D<uint64_t>& out_m1,
@@ -7647,8 +7648,8 @@ void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
     const float dt_inv_dx = static_cast<float>(dt / dx);
     const int n_teams     = nz * nt_y * nt_x;
     Kokkos::parallel_for(
-        "gale3d.ffsl_x_4s_g2s_tiled",
-        make_gale_trans_team_policy(n_teams, shmem),
+        "ffsl3d.ffsl_x_4s_g2s_tiled",
+        make_ffsl_trans_team_policy(n_teams, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             const int rank = team.league_rank();
             const int tx   = rank % nt_x;
@@ -7688,7 +7689,7 @@ void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                     const int fli = (f_pass == 0) ? li : icnt;
                     if ((f_pass == 0 && ok) || (f_pass == 1 && lj < jcnt)) {
                         const int j = j0 + lj, i = i0 + fli;
-                        const LineMassX_f32<GaleView3D<float>, DzGridAccessor> get_m{rho_in, dz, j, k};
+                        const LineMassX_f32<FfslView3D<float>, DzGridAccessor> get_m{rho_in, dz, j, k};
                         const LineValX_Masked_f32<B0View> get_q0{b0, in_m0, kbit, j, ty, k};
                         const LineValX_Masked_f32<B1View> get_q1{b1, in_m1, kbit, j, ty, k};
                         const LineValX_Masked_f32<B2View> get_q2{b2, in_m2, kbit, j, ty, k};
@@ -7837,7 +7838,7 @@ void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                     const int lj = idx >> 4, li = idx & 15;
                     if (lj >= jcnt || li >= icnt) return;
                     const int j = j0 + lj, i = i0 + li;
-                    const LineMassX_f32<GaleView3D<float>, DzGridAccessor> get_m{rho_in, dz, j, k};
+                    const LineMassX_f32<FfslView3D<float>, DzGridAccessor> get_m{rho_in, dz, j, k};
                     const LineValX_Masked_f32<B0View> get_q0{b0, in_m0, kbit, j, ty, k};
                     const LineValX_Masked_f32<B1View> get_q1{b1, in_m1, kbit, j, ty, k};
                     const LineValX_Masked_f32<B2View> get_q2{b2, in_m2, kbit, j, ty, k};
@@ -7973,7 +7974,7 @@ void ffsl_sweep_x_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
         });
 }
 
-// FFSL-1 Pass 3 (xy_first=false): 16x16 active-tile 4-scalar X sweep (LayoutRight state -> GaleLayout b0..b3)
+// FFSL-1 Pass 3 (xy_first=false): 16x16 active-tile 4-scalar X sweep (LayoutRight state -> FfslLayout b0..b3)
 template <typename B0View, typename B1View, typename B2View, typename B3View, typename QView>
 void ffsl_sweep_x_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                    int nt_y, int nt_x, double dx, double dt, bool per_x,
@@ -7994,8 +7995,8 @@ void ffsl_sweep_x_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
     const int n_teams     = nz * nt_y * nt_x;
     const size_t shmem    = 5 * FfslScratchF2D::shmem_size(TILE_N, TILE_N + 1);
     Kokkos::parallel_for(
-        "gale3d.ffsl_x_4s_s2g_tiled",
-        make_gale_trans_team_policy(n_teams, shmem),
+        "ffsl3d.ffsl_x_4s_s2g_tiled",
+        make_ffsl_trans_team_policy(n_teams, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             const int rank = team.league_rank();
             const int tx   = rank % nt_x;
@@ -8152,14 +8153,14 @@ void ffsl_sweep_x_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
         });
 }
 
-// FFSL-1 Pass 2 (xy_first=false): 16x16 active-tile 4-scalar Y sweep (GaleLayout b0..b3 -> LayoutRight state)
+// FFSL-1 Pass 2 (xy_first=false): 16x16 active-tile 4-scalar Y sweep (FfslLayout b0..b3 -> LayoutRight state)
 template <typename B0View, typename B1View, typename B2View, typename B3View, typename QView>
 void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                    int nt_y, int nt_x, double dy, double dt, bool per_y,
-                                   bool use_msf, const GaleView2D<float>& im2f,
+                                   bool use_msf, const FfslView2D<float>& im2f,
                                    const View4D<double>& rdry,
                                    DzGridAccessor dz, VelViewYAccessor v_vel,
-                                   const GaleView3D<float>& rho_in,
+                                   const FfslView3D<float>& rho_in,
                                    const View2D<uint64_t>& in_m0,  const View2D<uint64_t>& in_m1,
                                    const View2D<uint64_t>& in_m2,  const View2D<uint64_t>& in_m3,
                                    const View2D<uint64_t>& out_m0, const View2D<uint64_t>& out_m1,
@@ -8179,8 +8180,8 @@ void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
     const float dt_inv_dy = static_cast<float>(dt / dy);
     const int n_teams     = nz * nt_y * nt_x;
     Kokkos::parallel_for(
-        "gale3d.ffsl_y_4s_g2s_tiled",
-        make_gale_trans_team_policy(n_teams, shmem),
+        "ffsl3d.ffsl_y_4s_g2s_tiled",
+        make_ffsl_trans_team_policy(n_teams, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             const int rank = team.league_rank();
             const int tx   = rank % nt_x;
@@ -8221,7 +8222,7 @@ void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                     const int fli = (f_pass == 0) ? li : lj;
                     if ((f_pass == 0 && ok) || (f_pass == 1 && fli < icnt)) {
                         const int j = j0 + flj, i = i0 + fli;
-                        const LineMassY_f32<GaleView3D<float>, DzGridAccessor> get_m{rho_in, dz, i, k};
+                        const LineMassY_f32<FfslView3D<float>, DzGridAccessor> get_m{rho_in, dz, i, k};
                         const LineValY_Masked_f32<B0View> get_q0{b0, in_m0, kbit, i, tx, k};
                         const LineValY_Masked_f32<B1View> get_q1{b1, in_m1, kbit, i, tx, k};
                         const LineValY_Masked_f32<B2View> get_q2{b2, in_m2, kbit, i, tx, k};
@@ -8370,7 +8371,7 @@ void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
                     const int lj = idx >> 4, li = idx & 15;
                     if (lj >= jcnt || li >= icnt) return;
                     const int j = j0 + lj, i = i0 + li;
-                    const LineMassY_f32<GaleView3D<float>, DzGridAccessor> get_m{rho_in, dz, i, k};
+                    const LineMassY_f32<FfslView3D<float>, DzGridAccessor> get_m{rho_in, dz, i, k};
                     const LineValY_Masked_f32<B0View> get_q0{b0, in_m0, kbit, i, tx, k};
                     const LineValY_Masked_f32<B1View> get_q1{b1, in_m1, kbit, i, tx, k};
                     const LineValY_Masked_f32<B2View> get_q2{b2, in_m2, kbit, i, tx, k};
@@ -8506,7 +8507,7 @@ void ffsl_sweep_y_4s_g2s_tiled_dev(int e, int ny, int nx, int nz, int ng,
         });
 }
 
-// FFSL-1 Pass 3 (xy_first=true): 16x16 active-tile 4-scalar Y sweep (LayoutRight state -> GaleLayout b0..b3)
+// FFSL-1 Pass 3 (xy_first=true): 16x16 active-tile 4-scalar Y sweep (LayoutRight state -> FfslLayout b0..b3)
 template <typename B0View, typename B1View, typename B2View, typename B3View, typename QView>
 void ffsl_sweep_y_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                    int nt_y, int nt_x, double dy, double dt, bool per_y,
@@ -8527,8 +8528,8 @@ void ffsl_sweep_y_4s_s2g_tiled_dev(int e, int ny, int nx, int nz, int ng,
     const int n_teams     = nz * nt_y * nt_x;
     const size_t shmem    = 5 * FfslScratchF2D::shmem_size(TILE_N + 1, TILE_N + 1);
     Kokkos::parallel_for(
-        "gale3d.ffsl_y_4s_s2g_tiled",
-        make_gale_trans_team_policy(n_teams, shmem),
+        "ffsl3d.ffsl_y_4s_s2g_tiled",
+        make_ffsl_trans_team_policy(n_teams, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             const int rank = team.league_rank();
             const int tx   = rank % nt_x;
@@ -8691,18 +8692,18 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                  int nt_y, int nt_x,
                                  double dx, double dy, double dt,
                                  bool per_x, bool per_y, bool xy_first,
-                                 bool use_msf, const GaleView2D<float>& im2f,
+                                 bool use_msf, const FfslView2D<float>& im2f,
                                  const View4D<double>& rdry,
                                  bool use_qcond_skip, const View2D<uint64_t>& qcond_mask,
                                  uint64_t qcond_phase_bit,
                                  DzGridAccessor dz,
                                  VelViewXAccessor u_mid,
                                  VelViewYAccessor v_mid,
-                                 const GaleView3D<Real>& om_mid,
+                                 const FfslView3D<Real>& om_mid,
                                  const RightView3DUnmanaged<float>& rho_0f,
-                                 const GaleView3D<float>&           rho_1f,
+                                 const FfslView3D<float>&           rho_1f,
                                  const RightView3DUnmanaged<float>& rho_2f,
-                                 const GaleView3D<Real>&            rho_3f,
+                                 const FfslView3D<Real>&            rho_3f,
                                  const B0View& b0, const B1View& b1, const B2View& b2, const B3View& b3,
                                  const QView& q0_state, const QView& q1_state,
                                  const QView& q2_state, const QView& q3_state,
@@ -8729,8 +8730,8 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                 5 * FfslScratchF2D::shmem_size(TILE_N, TILE_N + 1) +
                                 FfslScratchU8_1D::shmem_size(TILE_N * TILE_N);
         Kokkos::parallel_for(
-            "gale3d.ffsl_hydro_4s_z1_tiled",
-            make_gale_trans_team_policy(n_tiles, shmem_z1),
+            "ffsl3d.ffsl_hydro_4s_z1_tiled",
+            make_ffsl_trans_team_policy(n_tiles, shmem_z1),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                 const int rank = team.league_rank();
                 const int tx   = rank % nt_x;
@@ -9167,8 +9168,8 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
         const size_t shmem_z2 = 4 * FfslScratchF2D::shmem_size(TILE_N, TILE_N + 1);
 #endif
         Kokkos::parallel_for(
-            "gale3d.ffsl_hydro_4s_z2_tiled",
-            make_gale_trans_team_policy(n_tiles, shmem_z2),
+            "ffsl3d.ffsl_hydro_4s_z2_tiled",
+            make_ffsl_trans_team_policy(n_tiles, shmem_z2),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                 const int rank = team.league_rank();
                 const int tx   = rank % nt_x;
@@ -9778,8 +9779,8 @@ void advect_hydro_quad_tiled_dev(int e, int ny, int nx, int nz, int ng,
 
     int any_act = 0;
     Kokkos::parallel_reduce(
-        "gale3d.ffsl_hydro_dilate_1d",
-        make_gale_policy_2d(nt_y, nt_x),
+        "ffsl3d.ffsl_hydro_dilate_1d",
+        make_ffsl_policy_2d(nt_y, nt_x),
         KOKKOS_LAMBDA(int ty, int tx, int& lact) {
             uint64_t m1 = 0ULL, m2 = 0ULL;
             if (along_x) {
@@ -9838,13 +9839,13 @@ void ffsl_sweep_x_2s_tiled_dev(int ny_s, int nx_s, int nz_s,
                                const RhoViewT& rho_in,
                                const View2D<uint64_t>& in_mask1,  const View2D<uint64_t>& in_mask2,
                                const View2D<uint64_t>& out_mask1, const View2D<uint64_t>& out_mask2,
-                               const GaleView3D<Real>& q1_in,  const GaleView3D<Real>& q1_out,
-                               const GaleView3D<float>& q2_in, const GaleView3D<float>& q2_out) {
+                               const FfslView3D<Real>& q1_in,  const FfslView3D<Real>& q1_out,
+                               const FfslView3D<float>& q2_in, const FfslView3D<float>& q2_out) {
     const float dt_inv_dx = static_cast<float>(dt / dx);
     const int n_bx = (nx_s + FFSL_X_SX - 1) / FFSL_X_SX;
     Kokkos::parallel_for(
-        "gale3d.ffsl_x_2s_tiled",
-        make_gale_policy_3d(ny_s, n_bx, nz_s),
+        "ffsl3d.ffsl_x_2s_tiled",
+        make_ffsl_policy_3d(ny_s, n_bx, nz_s),
         KOKKOS_LAMBDA(int j, int bx, int k) {
             constexpr int sx = FFSL_X_SX;
             const int i0 = bx * sx;
@@ -9857,8 +9858,8 @@ void ffsl_sweep_x_2s_tiled_dev(int ny_s, int nx_s, int nz_s,
 
             const int i1 = Kokkos::min(nx_s, i0 + sx);
             const LineMassX_f32<RhoViewT, DzAcc>          get_m{rho_in, dz, j, k};
-            const LineValX_Masked_f32<GaleView3D<Real>>   get_q1{q1_in, in_mask1, kbit, j, ty, k};
-            const LineValX_Masked_f32<GaleView3D<float>>  get_q2{q2_in, in_mask2, kbit, j, ty, k};
+            const LineValX_Masked_f32<FfslView3D<Real>>   get_q1{q1_in, in_mask1, kbit, j, ty, k};
+            const LineValX_Masked_f32<FfslView3D<float>>  get_q2{q2_in, in_mask2, kbit, j, ty, k};
 
             const float cfl0 = clamp_ffsl_cfl_f32(ffsl_vel_x_f32(u_vel, j, i0, k, nx_s, ny_s, per_x, VelMode::Cell) * dt_inv_dx);
             float fr_prev = 0.0f, fq1_prev = 0.0f, fq2_prev = 0.0f;
@@ -9897,8 +9898,8 @@ void ffsl_sweep_y_2s_tiled_dev(int ny_s, int nx_s, int nz_s, int nt_y,
                                const RhoViewT& rho_in,
                                const View2D<uint64_t>& in_mask1,  const View2D<uint64_t>& in_mask2,
                                const View2D<uint64_t>& out_mask1, const View2D<uint64_t>& out_mask2,
-                               const GaleView3D<Real>& q1_in,  const GaleView3D<Real>& q1_out,
-                               const GaleView3D<float>& q2_in, const GaleView3D<float>& q2_out) {
+                               const FfslView3D<Real>& q1_in,  const FfslView3D<Real>& q1_out,
+                               const FfslView3D<float>& q2_in, const FfslView3D<float>& q2_out) {
     const float dt_inv_dy = static_cast<float>(dt / dy);
     const int n_by      = (ny_s + FFSL_Y_SY - 1) / FFSL_Y_SY;
     const int n_cols    = nx_s * nz_s;
@@ -9906,7 +9907,7 @@ void ffsl_sweep_y_2s_tiled_dev(int ny_s, int nx_s, int nz_s, int nt_y,
     const int n_teams   = n_by * n_col_grp;
     const size_t shmem  = 3 * FfslScratchF2D::shmem_size(FFSL_Y_NW, FFSL_Y_SY + 1);
     Kokkos::parallel_for(
-        "gale3d.ffsl_y_2s_tiled",
+        "ffsl3d.ffsl_y_2s_tiled",
         make_ffsl_y_team_policy(n_teams, shmem),
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
             constexpr int nw = FFSL_Y_NW;
@@ -9939,8 +9940,8 @@ void ffsl_sweep_y_2s_tiled_dev(int ny_s, int nx_s, int nz_s, int nt_y,
                 if (slab_u == 0ULL) return;
 
                 const LineMassY_f32<RhoViewT, DzAcc>          get_m{rho_in, dz, i, k};
-                const LineValY_Masked_f32<GaleView3D<Real>>   get_q1{q1_in, in_mask1, kbit, i, tx, k};
-                const LineValY_Masked_f32<GaleView3D<float>>  get_q2{q2_in, in_mask2, kbit, i, tx, k};
+                const LineValY_Masked_f32<FfslView3D<Real>>   get_q1{q1_in, in_mask1, kbit, i, tx, k};
+                const LineValY_Masked_f32<FfslView3D<float>>  get_q2{q2_in, in_mask2, kbit, i, tx, k};
                 for (int t = lane; t <= j_cnt; t += 32) {
                     const int jf = j0 + t;
                     bool fa1 = false, fa2 = false;
@@ -10017,13 +10018,13 @@ void advect_hydro_pair_tiled_dev(int e, int ny, int nx, int nz, int ng,
                                  DzGridAccessor dz,
                                  VelViewXAccessor u_mid,
                                  VelViewYAccessor v_mid,
-                                 const GaleView3D<Real>& om_mid,
+                                 const FfslView3D<Real>& om_mid,
                                  const View4D<double>& rdry,
                                  const Rho1View& rho_1,
                                  const Rho2View& rho_2,
                                  const Rho3View& rho_3,
-                                 const GaleView3D<Real>& q1_a,   const GaleView3D<Real>& q1_b,
-                                 const GaleView3D<float>& q2_a,  const GaleView3D<float>& q2_b,
+                                 const FfslView3D<Real>& q1_a,   const FfslView3D<Real>& q1_b,
+                                 const FfslView3D<float>& q2_a,  const FfslView3D<float>& q2_b,
                                  const View4D<Real>& q1_state,   const View4D<Real>& q2_state,
                                  const View2D<uint64_t>& mask1,  const View2D<uint64_t>& mask2,
                                  const View2D<uint64_t>& p2_1,   const View2D<uint64_t>& p2_2,
@@ -10039,8 +10040,8 @@ void advect_hydro_pair_tiled_dev(int e, int ny, int nx, int nz, int ng,
         const size_t shmem_z1 = FfslScratchU8_1D::shmem_size(TILE_N * TILE_N) +
                                 2 * FfslScratchU64_1D::shmem_size(TILE_N * TILE_N);
         Kokkos::parallel_for(
-            "gale3d.ffsl_hydro_z1_tiled",
-            make_gale_trans_team_policy(n_tiles, shmem_z1),
+            "ffsl3d.ffsl_hydro_z1_tiled",
+            make_ffsl_trans_team_policy(n_tiles, shmem_z1),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                 const int rank = team.league_rank();
                 const int tx   = rank % nt_x;
@@ -10219,8 +10220,8 @@ void advect_hydro_pair_tiled_dev(int e, int ny, int nx, int nz, int ng,
     {
         const size_t shmem_z2 = 2 * FfslScratchF2D::shmem_size(TILE_N, TILE_N + 1);
         Kokkos::parallel_for(
-            "gale3d.ffsl_hydro_z2_tiled",
-            make_gale_trans_team_policy(n_tiles, shmem_z2),
+            "ffsl3d.ffsl_hydro_z2_tiled",
+            make_ffsl_trans_team_policy(n_tiles, shmem_z2),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                 const int rank = team.league_rank();
                 const int tx   = rank % nt_x;
@@ -10241,7 +10242,7 @@ void advect_hydro_pair_tiled_dev(int e, int ny, int nx, int nz, int ng,
 
                 if (team.team_size() == TILE_N * TILE_N) {
                     const int tid0 = team.team_rank();
-                    // GaleLayout compute: lj_g = tid0 & 15, li_g = tid0 >> 4
+                    // FfslLayout compute: lj_g = tid0 & 15, li_g = tid0 >> 4
                     const int lj_g = tid0 & 15;
                     const int li_g = tid0 >> 4;
                     const int jg   = j0 + lj_g;
@@ -10367,14 +10368,14 @@ template <typename QView>
 void repair_apply_x_5tracers_sparse_dev(int e, int ny, int nx, int nz, int ng, int n_act,
                                         bool per_x, bool use_msf,
                                         DzGridAccessor dz,
-                                        const GaleView2D<float>& inv_m2_f,
+                                        const FfslView2D<float>& inv_m2_f,
                                         const View4D<double>& rdry,
-                                        const GaleView3D<double>& flux_buf,
-                                        const GaleView3D<Real>& q_tmp0,
-                                        const GaleView3D<Real>& q_tmp1,
-                                        const GaleView3D<float>& q_tmp2,
-                                        const GaleView3D<float>& q_tmp3,
-                                        const GaleView3D<float>& q_tmp4,
+                                        const FfslView3D<double>& flux_buf,
+                                        const FfslView3D<Real>& q_tmp0,
+                                        const FfslView3D<Real>& q_tmp1,
+                                        const FfslView3D<float>& q_tmp2,
+                                        const FfslView3D<float>& q_tmp3,
+                                        const FfslView3D<float>& q_tmp4,
                                         const View1D<int>& col_queue,
                                         int n_tr,
                                         const QView& v0, double fl0,
@@ -10385,7 +10386,7 @@ void repair_apply_x_5tracers_sparse_dev(int e, int ny, int nx, int nz, int ng, i
     using QS = typename QView::non_const_value_type;
     (void)ny;
     Kokkos::parallel_for(
-        "gale3d.rho_rep_x_5q_sparse",
+        "ffsl3d.rho_rep_x_5q_sparse",
         Kokkos::RangePolicy<ExecSpace>(0, n_act),
         KOKKOS_LAMBDA(int idx) {
             const int c   = col_queue(idx);
@@ -10416,7 +10417,7 @@ void repair_apply_x_5tracers_sparse_dev(int e, int ny, int nx, int nz, int ng, i
             }
         });
     Kokkos::parallel_for(
-        "gale3d.rho_rep_x_5q_wb_sparse",
+        "ffsl3d.rho_rep_x_5q_wb_sparse",
         Kokkos::RangePolicy<ExecSpace>(0, n_act),
         KOKKOS_LAMBDA(int idx) {
             const int c = col_queue(idx);
@@ -10441,14 +10442,14 @@ template <typename QView>
 void repair_apply_y_5tracers_sparse_dev(int e, int ny, int nx, int nz, int ng, int n_act,
                                         bool per_y, bool use_msf,
                                         DzGridAccessor dz,
-                                        const GaleView2D<float>& inv_m2_f,
+                                        const FfslView2D<float>& inv_m2_f,
                                         const View4D<double>& rdry,
-                                        const GaleView3D<double>& flux_buf,
-                                        const GaleView3D<Real>& q_tmp0,
-                                        const GaleView3D<Real>& q_tmp1,
-                                        const GaleView3D<float>& q_tmp2,
-                                        const GaleView3D<float>& q_tmp3,
-                                        const GaleView3D<float>& q_tmp4,
+                                        const FfslView3D<double>& flux_buf,
+                                        const FfslView3D<Real>& q_tmp0,
+                                        const FfslView3D<Real>& q_tmp1,
+                                        const FfslView3D<float>& q_tmp2,
+                                        const FfslView3D<float>& q_tmp3,
+                                        const FfslView3D<float>& q_tmp4,
                                         const View1D<int>& col_queue,
                                         int n_tr,
                                         const QView& v0, double fl0,
@@ -10458,7 +10459,7 @@ void repair_apply_y_5tracers_sparse_dev(int e, int ny, int nx, int nz, int ng, i
                                         const QView& v4, double fl4) {
     using QS = typename QView::non_const_value_type;
     Kokkos::parallel_for(
-        "gale3d.rho_rep_y_5q_sparse",
+        "ffsl3d.rho_rep_y_5q_sparse",
         Kokkos::RangePolicy<ExecSpace>(0, n_act),
         KOKKOS_LAMBDA(int idx) {
             const int c   = col_queue(idx);
@@ -10489,7 +10490,7 @@ void repair_apply_y_5tracers_sparse_dev(int e, int ny, int nx, int nz, int ng, i
             }
         });
     Kokkos::parallel_for(
-        "gale3d.rho_rep_y_5q_wb_sparse",
+        "ffsl3d.rho_rep_y_5q_wb_sparse",
         Kokkos::RangePolicy<ExecSpace>(0, n_act),
         KOKKOS_LAMBDA(int idx) {
             const int c = col_queue(idx);
@@ -10532,7 +10533,7 @@ ECHO_INLINE void repair_z_tracer_col(const QView& qv_view, int e, int nz, int gj
 
 [[maybe_unused]] void repair_snap_sparse_mass_dev(int e, int nx, int nz, int ng, int n_act,
                                  bool use_msf, DzGridAccessor dz,
-                                 const GaleView2D<float>& inv_m2_f,
+                                 const FfslView2D<float>& inv_m2_f,
                                  const View4D<double>& rdry,
                                  const View1D<int>& col_queue,
                                  const View4D<StorageReal>& qv_s,
@@ -10540,7 +10541,7 @@ ECHO_INLINE void repair_z_tracer_col(const QView& qv_view, int e, int nz, int gj
     double m_sum = 0.0;
     float  vm    = 0.0f;
     Kokkos::parallel_reduce(
-        "gale3d.rho_rep_bf16_snap",
+        "ffsl3d.rho_rep_bf16_snap",
         Kokkos::RangePolicy<ExecSpace>(0, n_act),
         KOKKOS_LAMBDA(int idx, double& lm, float& lvm) {
             const int c  = col_queue(idx);
@@ -10564,7 +10565,7 @@ ECHO_INLINE void repair_z_tracer_col(const QView& qv_view, int e, int nz, int gj
 
 [[maybe_unused]] void repair_project_sparse_mass_dev(int e, int nx, int nz, int ng, int n_act,
                                     bool use_msf, DzGridAccessor dz,
-                                    const GaleView2D<float>& inv_m2_f,
+                                    const FfslView2D<float>& inv_m2_f,
                                     const View4D<double>& rdry,
                                     const View1D<int>& col_queue,
                                     const View4D<StorageReal>& qv_s,
@@ -10583,7 +10584,7 @@ ECHO_INLINE void repair_z_tracer_col(const QView& qv_view, int e, int nz, int gj
         const double scale = Kokkos::fmin(2.0, Kokkos::fmax(0.5, m_target / m_now));
         double m_next = 0.0;
         Kokkos::parallel_reduce(
-            "gale3d.rho_rep_bf16_scale",
+            "ffsl3d.rho_rep_bf16_scale",
             Kokkos::RangePolicy<ExecSpace>(0, n_act),
             KOKKOS_LAMBDA(int idx, double& lm) {
                 const int c  = col_queue(idx);
@@ -10618,7 +10619,7 @@ ECHO_INLINE void repair_z_tracer_col(const QView& qv_view, int e, int nz, int gj
         const double err_cur = err;
         MinLocType best{1.0e30f, -1};
         Kokkos::parallel_reduce(
-            "gale3d.rho_rep_bf16_minloc",
+            "ffsl3d.rho_rep_bf16_minloc",
             Kokkos::RangePolicy<ExecSpace>(0, n_act),
             KOKKOS_LAMBDA(int idx, MinLocType& lbest) {
                 const int c  = col_queue(idx);
@@ -10650,7 +10651,7 @@ ECHO_INLINE void repair_z_tracer_col(const QView& qv_view, int e, int nz, int gj
         const float bval = best.val;
         double dm_applied = 0.0;
         Kokkos::parallel_reduce(
-            "gale3d.rho_rep_bf16_polish1",
+            "ffsl3d.rho_rep_bf16_polish1",
             Kokkos::RangePolicy<ExecSpace>(0, 1),
             KOKKOS_LAMBDA(int, double& ldm) {
                 const int c  = col_queue(bidx);
@@ -10684,19 +10685,19 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
                                     bool has_moist, bool has_ice, bool has_2cat, bool has_tke,
                                     bool has_3mom, bool has_3mom_c2, bool has_smoke,
                                     DzGridAccessor dz,
-                                    const GaleView2D<float>& inv_m2_f,
+                                    const FfslView2D<float>& inv_m2_f,
                                     const ReferenceState::RefView& r_thb,
                                     const ReferenceState::RefView& r_pib,
                                     const ReferenceState::RefView& r_qvb,
                                     State& state,
                                     const View4D<double>& rdry,
-                                    const GaleView3D<double>& rho_eos_buf,
-                                    const GaleView3D<double>& flux_buf,
-                                    const GaleView3D<Real>& q_tmp0,
-                                    const GaleView3D<Real>& q_tmp1,
-                                    const GaleView3D<float>& q_tmp2,
-                                    const GaleView3D<float>& q_tmp3,
-                                    const GaleView3D<float>& q_tmp4,
+                                    const FfslView3D<double>& rho_eos_buf,
+                                    const FfslView3D<double>& flux_buf,
+                                    const FfslView3D<Real>& q_tmp0,
+                                    const FfslView3D<Real>& q_tmp1,
+                                    const FfslView3D<float>& q_tmp2,
+                                    const FfslView3D<float>& q_tmp3,
+                                    const FfslView3D<float>& q_tmp4,
                                     const View1D<uint8_t>& col_flags,
                                     const View1D<int>& col_queue) {
     constexpr double eta_face_lo = 0.70;
@@ -10712,8 +10713,8 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
 
     // Dilate violating columns (pre-flagged in col_flags by Z2+EOS) by R = max_passes using dead rho_eos_buf(:,:,0)
     Kokkos::parallel_for(
-        "gale3d.rho_eos_dilate",
-        make_gale_mixed_policy_2d(ny, nx),
+        "ffsl3d.rho_eos_dilate",
+        make_ffsl_mixed_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             int hit = 0;
             const int rj_lo = per_y ? -max_passes : -Kokkos::min(int(max_passes), j);
@@ -10742,10 +10743,10 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
             rho_eos_buf(j, i, 0) = static_cast<double>(hit);
         });
 
-    // Coalesced scan matching GaleLayout (j-stride-1 on GPU, i-stride-1 on CPU) storing row-major lin = j*nx+i!
+    // Coalesced scan matching FfslLayout (j-stride-1 on GPU, i-stride-1 on CPU) storing row-major lin = j*nx+i!
     int n_act = 0;
     Kokkos::parallel_scan(
-        "gale3d.rho_eos_compact",
+        "ffsl3d.rho_eos_compact",
         Kokkos::RangePolicy<ExecSpace>(0, n_cols),
         KOKKOS_LAMBDA(int c, int& running, bool final_pass) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
@@ -10787,7 +10788,7 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
     // Cache ideal-gas EOS target density ONLY on the N_act active columns and detect non-finite state!
     int has_nonfinite = 0;
     Kokkos::parallel_reduce(
-        "gale3d.fill_rho_eos_sparse",
+        "ffsl3d.fill_rho_eos_sparse",
         Kokkos::RangePolicy<ExecSpace>(0, n_act),
         KOKKOS_LAMBDA(int idx, int& lnf) {
             const int c  = col_queue(idx);
@@ -10809,7 +10810,7 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
         },
         Kokkos::BOr<int>(has_nonfinite));
     if (has_nonfinite > 0 && n_act > (n_cols / 2)) {
-        std::cerr << "[GALE-ERR] Non-finite state detected across " << n_act << "/" << n_cols
+        std::cerr << "[FFSL-ERR] Non-finite state detected across " << n_act << "/" << n_cols
                   << " EOS-repair columns (>50% domain); aborting global 4-pass repair.\n";
         return;
     }
@@ -10837,7 +10838,7 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
         if (nz > 1) {
             int any_fz = 0;
             Kokkos::parallel_reduce(
-                "gale3d.rho_rep_z_sparse",
+                "ffsl3d.rho_rep_z_sparse",
                 Kokkos::RangePolicy<ExecSpace>(0, n_act),
                 KOKKOS_LAMBDA(int idx, int& lnz) {
                     const int c  = col_queue(idx);
@@ -10929,7 +10930,7 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
         if (nx > 1) {
             int any_fx = 0;
             Kokkos::parallel_reduce(
-                "gale3d.rho_rep_x_flux_sparse",
+                "ffsl3d.rho_rep_x_flux_sparse",
                 Kokkos::RangePolicy<ExecSpace>(0, n_act),
                 KOKKOS_LAMBDA(int idx, int& lnz) {
                     const int c  = col_queue(idx);
@@ -10995,7 +10996,7 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
                     repair_apply_x_5tracers_sparse_dev(e, ny, nx, nz, ng, n_act, per_x, use_msf, dz, inv_m2_f, rdry, flux_buf, q_tmp0, q_tmp1, q_tmp2, q_tmp3, q_tmp4, col_queue, 1, s_qsmk, 0.0, s_qsmk, 0.0, s_qsmk, 0.0, s_qsmk, 0.0, s_qsmk, 0.0);
                 }
                 Kokkos::parallel_for(
-                    "gale3d.rho_rep_x_rdry_sparse",
+                    "ffsl3d.rho_rep_x_rdry_sparse",
                     Kokkos::RangePolicy<ExecSpace>(0, n_act),
                     KOKKOS_LAMBDA(int idx) {
                         const int c  = col_queue(idx);
@@ -11020,7 +11021,7 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
         if (ny > 1) {
             int any_fy = 0;
             Kokkos::parallel_reduce(
-                "gale3d.rho_rep_y_flux_sparse",
+                "ffsl3d.rho_rep_y_flux_sparse",
                 Kokkos::RangePolicy<ExecSpace>(0, n_act),
                 KOKKOS_LAMBDA(int idx, int& lnz) {
                     const int c  = col_queue(idx);
@@ -11086,7 +11087,7 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
                     repair_apply_y_5tracers_sparse_dev(e, ny, nx, nz, ng, n_act, per_y, use_msf, dz, inv_m2_f, rdry, flux_buf, q_tmp0, q_tmp1, q_tmp2, q_tmp3, q_tmp4, col_queue, 1, s_qsmk, 0.0, s_qsmk, 0.0, s_qsmk, 0.0, s_qsmk, 0.0, s_qsmk, 0.0);
                 }
                 Kokkos::parallel_for(
-                    "gale3d.rho_rep_y_rdry_sparse",
+                    "ffsl3d.rho_rep_y_rdry_sparse",
                     Kokkos::RangePolicy<ExecSpace>(0, n_act),
                     KOKKOS_LAMBDA(int idx) {
                         const int c  = col_queue(idx);
@@ -11124,8 +11125,8 @@ void repair_rho_dry_and_tracers_dev(int e, int ny, int nx, int nz, int ng,
     }
 }
 
-// Column accessor binding ECHO State + Gale3D conservative rho_dry to shared ECHO_INLINE step_p3_column
-struct Gale3DP3Column {
+// Column accessor binding ECHO State + Ffsl3D conservative rho_dry to shared ECHO_INLINE step_p3_column
+struct Ffsl3DP3Column {
     int e, j_loc, i_loc, j_g, i_g;
     bool accum_snow;
     bool has_smoke_dep;
@@ -11208,8 +11209,8 @@ struct Gale3DP3Column {
     }
 };
 
-static_assert(echo::microphysics::P3ColumnAccessor<Gale3DP3Column>,
-              "Gale3DP3Column must satisfy Layer-1 P3ColumnAccessor contract");
+static_assert(echo::microphysics::P3ColumnAccessor<Ffsl3DP3Column>,
+              "Ffsl3DP3Column must satisfy Layer-1 P3ColumnAccessor contract");
 
 // Exact 2 km surface albedo/emissivity & clear-sky 3D topographic solar slope/sky-view helpers
 // shared by RAD-2 smooth-clear-sky 2x2 radiation interpolation and Q-DEIM projection
@@ -11241,7 +11242,7 @@ ECHO_INLINE Real rad2_clear_topo_sw_fac(Real slx_raw, Real sly_raw, Real svf_raw
 }
 
 // 100% Device-Resident column accessor for full & Q-DEIM radiation via shared ECHO_INLINE compute_radiation_column
-struct Gale3DRadColumnDev {
+struct Ffsl3DRadColumnDev {
     int e, j_g, i_g;
     int samp_idx;  // -1 => direct write to State views; >= 0 => write to Q-DEIM sample buffers
     bool has_2cat;
@@ -11332,7 +11333,7 @@ struct Gale3DRadColumnDev {
     }
 };
 
-// Layer-1 compile-time C++20 seam contract on Gale3DRadColumnDev (prevents silent NCH-R1/NCH-R4 drops)
+// Layer-1 compile-time C++20 seam contract on Ffsl3DRadColumnDev (prevents silent NCH-R1/NCH-R4 drops)
 template <typename Col>
 concept ProductionRadColumnAccessor = requires(Col& c, const Col& cc, int k, Real r) {
     { cc.pblh() } -> std::convertible_to<Real>;
@@ -11350,11 +11351,11 @@ concept ProductionRadColumnAccessor = requires(Col& c, const Col& cc, int k, Rea
     { c.set_sfc_fluxes(r, r, r, r) };
     { c.set_rad_tend(k, r) };
 };
-static_assert(ProductionRadColumnAccessor<Gale3DRadColumnDev>,
-              "Gale3DRadColumnDev must satisfy Layer-1 ProductionRadColumnAccessor contract");
+static_assert(ProductionRadColumnAccessor<Ffsl3DRadColumnDev>,
+              "Ffsl3DRadColumnDev must satisfy Layer-1 ProductionRadColumnAccessor contract");
 
 template <bool Enable2Cat, bool Enable3Mom, bool EnableSmoke>
-void dispatch_gale3d_p3_strips(
+void dispatch_ffsl3d_p3_strips(
     const char* label, int64_t n_launch, int stride_strips, bool persistent_gpu,
     int ne, int nx, int64_t ny64, int64_t n_strips_x64, int64_t nx64, int nz, int ng,
     double dt, bool enable_ice, Real nc0, int n_sub, bool smoke_ccn_fb,
@@ -11400,7 +11401,7 @@ void dispatch_gale3d_p3_strips(
                 if ((col_flags(cidx) & static_cast<uint8_t>(1u)) == 0u) continue;
                 const int gj = ng + j_loc;
                 const int gi = ng + i_loc;
-                Gale3DP3Column col{
+                Ffsl3DP3Column col{
                     e, j_loc, i_loc, gj, gi, accum_snow, has_smoke_dep, use_spp, spp_v,
                     thp, pip, w,
                     qv, qc, nc, qr, nr, qi, qir, bir, ni,
@@ -11417,7 +11418,7 @@ void dispatch_gale3d_p3_strips(
                 if (ne == 1) {
                     // P3-2 register-fused phase bits (eliminates post-P3 global memory view scan):
                     //   step_p3_column out_phase_bits: 1u=liq/rain, 2u=ice1, 4u=ice2, 8u=smoke
-                    //   Gale3D col_flags / qcond_mask: 2u=liq/rain, 4u=ice1, 8u=ice2 (bit 1u & smoke cleared)
+                    //   Ffsl3D col_flags / qcond_mask: 2u=liq/rain, 4u=ice1, 8u=ice2 (bit 1u & smoke cleared)
                     col_flags(cidx) = static_cast<uint8_t>((p3_pb & static_cast<uint8_t>(7u)) << 1);
                 }
             }
@@ -11427,10 +11428,10 @@ void dispatch_gale3d_p3_strips(
 }  // namespace
 
 // =============================================================================
-// Gale3DDycore Implementation
+// Ffsl3DDycore Implementation
 // =============================================================================
-Gale3DDycore::Gale3DDycore(const Grid& grid, const ReferenceState& ref,
-                           const ModelConfig& mcfg, const GaleSettings& gcfg)
+Ffsl3DDycore::Ffsl3DDycore(const Grid& grid, const ReferenceState& ref,
+                           const ModelConfig& mcfg, const FfslSettings& gcfg)
     : grid_(grid), ref_(ref), mcfg_(mcfg), gcfg_(gcfg),
       spec_nudge_tau_s_((mcfg.spec_nudge_tau_s > Real(0.0) &&
                          std::abs(static_cast<double>(mcfg.spec_nudge_tau_s) - 3600.0) > 1.0e-6)
@@ -11441,7 +11442,7 @@ Gale3DDycore::Gale3DDycore(const Grid& grid, const ReferenceState& ref,
     init_metrics_and_workspace(mcfg_.dt);
 }
 
-void Gale3DDycore::configure_spp(const echo::ensemble::SPPConfig& spp_cfg) {
+void Ffsl3DDycore::configure_spp(const echo::ensemble::SPPConfig& spp_cfg) {
     mcfg_.enable_spp = spp_cfg.enable_spp;
     if (grid_.cfg.n_ens <= 1) return;
     if (spp_cfg.enable_spp) {
@@ -11455,40 +11456,40 @@ void Gale3DDycore::configure_spp(const echo::ensemble::SPPConfig& spp_cfg) {
     }
 }
 
-void Gale3DDycore::init_metrics_and_workspace(double dt_init) {
+void Ffsl3DDycore::init_metrics_and_workspace(double dt_init) {
     const int ne = grid_.cfg.n_ens;
     const int nx = grid_.cfg.nx;
     const int ny = grid_.cfg.ny;
     const int nz = grid_.cfg.nz;
     const int ng = grid_.cfg.ng;
 
-    davies_wt_ = View2D<double>("gale3d.davies_wt", ny, nx);
-    coriolis_  = View2D<double>("gale3d.coriolis", ny, nx);
+    davies_wt_ = View2D<double>("ffsl3d.davies_wt", ny, nx);
+    coriolis_  = View2D<double>("ffsl3d.coriolis", ny, nx);
 
     // Coalesced i-stride-1 (ne, nz, ny, nx) matching State/Grid/Ref!
-    rho_dry_ = View4D<double>("gale3d.rho_dry", ne, nz, ny, nx);
+    rho_dry_ = View4D<double>("ffsl3d.rho_dry", ne, nz, ny, nx);
 
     // Allocate rhs_ and dphi_ first so rebuild_for_dt()'s Lanczos spectrum check runs BEFORE
     // allocating the 5 FP32 advection scratch views (eliminates any init VRAM spike on 491.5M cells!)
-    rhs_     = GaleView3D<double>("gale3d.rhs", ny, nx, nz);
-    dphi_    = GaleView3D<double>("gale3d.dphi", ny, nx, nz);
+    rhs_     = FfslView3D<double>("ffsl3d.rhs", ny, nx, nz);
+    dphi_    = FfslView3D<double>("ffsl3d.dphi", ny, nx, nz);
 
     rebuild_for_dt(dt_init);
 
-    // Lean dynamics scratch: 5 GaleView3D<Real> + 2 GaleView3D<double> = 36 B/cell
-    u_adv_   = GaleView3D<Real>("gale3d.u_adv", ny, nx + 1, nz);
-    v_adv_   = GaleView3D<Real>("gale3d.v_adv", ny + 1, nx, nz);
-    w_buf_   = GaleView3D<Real>("gale3d.w_buf", ny, nx, nz + 1);
-    thp_buf_ = GaleView3D<Real>("gale3d.thp_buf", ny, nx, nz);
-    phi_adv_ = GaleView3D<Real>("gale3d.phi_adv", ny, nx, nz);
+    // Lean dynamics scratch: 5 FfslView3D<Real> + 2 FfslView3D<double> = 36 B/cell
+    u_adv_   = FfslView3D<Real>("ffsl3d.u_adv", ny, nx + 1, nz);
+    v_adv_   = FfslView3D<Real>("ffsl3d.v_adv", ny + 1, nx, nz);
+    w_buf_   = FfslView3D<Real>("ffsl3d.w_buf", ny, nx, nz + 1);
+    thp_buf_ = FfslView3D<Real>("ffsl3d.thp_buf", ny, nx, nz);
+    phi_adv_ = FfslView3D<Real>("ffsl3d.phi_adv", ny, nx, nz);
 
     // Preallocate 2D boundary velocity staging planes (eliminates per-step cudaMalloc/cudaFree!)
-    u_n_east_  = GaleView2D<float>("gale3d.u_n_east", ny, nz);
-    v_n_north_ = GaleView2D<float>("gale3d.v_n_north", nx, nz);
+    u_n_east_  = FfslView2D<float>("ffsl3d.u_n_east", ny, nz);
+    v_n_north_ = FfslView2D<float>("ffsl3d.v_n_north", nx, nz);
 
     // Precompute coalesced FP32 map-scale factor m(j,i) and static 2D flat-terrain bitmask
-    m_2d_          = GaleView2D<float>("gale3d.m_2d", ny, nx);
-    flat_col_mask_ = GaleView2D<uint8_t>("gale3d.flat_col_mask", ny, nx);
+    m_2d_          = FfslView2D<float>("ffsl3d.m_2d", ny, nx);
+    flat_col_mask_ = FfslView2D<uint8_t>("ffsl3d.flat_col_mask", ny, nx);
     {
         auto m2d      = m_2d_;
         auto fmask    = flat_col_mask_;
@@ -11504,8 +11505,8 @@ void Gale3DDycore::init_metrics_and_workspace(double dt_init) {
         const bool per_y   = (grid_.cfg.bc_y == BoundaryType::Periodic);
         const bool ana_zs  = helm_.z_s.use_analytic;
         Kokkos::parallel_for(
-            "gale3d.init_m2d_and_flat_mask",
-            make_gale_policy_2d(ny, nx),
+            "ffsl3d.init_m2d_and_flat_mask",
+            make_ffsl_policy_2d(ny, nx),
             KOKKOS_LAMBDA(int j, int i) {
                 m2d(j, i) = use_msf
                                 ? static_cast<float>(1.0 / Kokkos::sqrt(static_cast<double>(im2f(j, i))))
@@ -11565,12 +11566,12 @@ void Gale3DDycore::init_metrics_and_workspace(double dt_init) {
         const bool cap_allows = (gcfg_.ab2_max_vram_gib < 0.0) || (ab2_req_gib <= gcfg_.ab2_max_vram_gib);
         ab2_enabled_ = gcfg_.enable_ab2_traj && cap_allows && (ne > 0) && (nz > 0) && (ny > 0) && (nx > 0);
         if (ab2_enabled_) {
-            u_prev_post_ = View4D<StorageReal>("gale3d.u_prev_post", ne, nz, ny, nx + 1);
-            v_prev_post_ = View4D<StorageReal>("gale3d.v_prev_post", ne, nz, ny + 1, nx);
+            u_prev_post_ = View4D<StorageReal>("ffsl3d.u_prev_post", ne, nz, ny, nx + 1);
+            v_prev_post_ = View4D<StorageReal>("ffsl3d.v_prev_post", ne, nz, ny + 1, nx);
         }
     }
 
-    d_dyn_flags_ = View1D<int>("gale3d.d_dyn_flags", 8);
+    d_dyn_flags_ = View1D<int>("ffsl3d.d_dyn_flags", 8);
     h_dyn_flags_ = Kokkos::create_mirror_view(d_dyn_flags_);
     Kokkos::deep_copy(d_dyn_flags_, 0);
     reset_dyn_cuda_graphs();
@@ -11582,7 +11583,7 @@ void Gale3DDycore::init_metrics_and_workspace(double dt_init) {
         double lat_min = 90.0, lat_max = -90.0;
         double lon_min = 360.0, lon_max = -360.0;
         Kokkos::parallel_reduce(
-            "gale3d.latlon_bounds",
+            "ffsl3d.latlon_bounds",
             Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>({0, 0}, {ny, nx}),
             KOKKOS_LAMBDA(int j, int i, double& lmin_la, double& lmax_la, double& lmin_lo, double& lmax_lo) {
                 const double la = static_cast<double>(g_lat(ng + j, ng + i));
@@ -11612,13 +11613,13 @@ void Gale3DDycore::init_metrics_and_workspace(double dt_init) {
                               mcfg_.enable_spectral_nudging;
     const bool has_sppt     = mcfg_.enable_sppt && (ne > 1);
     if (ne > 1 && (has_diabatic || has_sppt)) {
-        thp_pre_ = View4D<Real>("gale3d.thp_pre", ne, nz, grid_.cfg.ny_tot(), grid_.cfg.nx_tot());
+        thp_pre_ = View4D<Real>("ffsl3d.thp_pre", ne, nz, grid_.cfg.ny_tot(), grid_.cfg.nx_tot());
         if (mcfg_.enable_microphysics || has_sppt) {
-            qv_pre_ = View4D<Real>("gale3d.qv_pre", ne, nz, grid_.cfg.ny_tot(), grid_.cfg.nx_tot());
+            qv_pre_ = View4D<Real>("ffsl3d.qv_pre", ne, nz, grid_.cfg.ny_tot(), grid_.cfg.nx_tot());
         }
     }
     if (has_diabatic || mcfg_.enable_smoke_tracer) {
-        dphi_diab_ = View4D<Real>("gale3d.dphi_diab", ne, nz, ny, nx);
+        dphi_diab_ = View4D<Real>("ffsl3d.dphi_diab", ne, nz, ny, nx);
     }
 
     // Always allocate sparse column & 32-col warp-coherent strip scratch (P3-A/C, sparse CFL, EOS repair)
@@ -11626,15 +11627,15 @@ void Gale3DDycore::init_metrics_and_workspace(double dt_init) {
         const size_t n_cols = static_cast<size_t>(ne) * static_cast<size_t>(ny) * static_cast<size_t>(nx);
         const size_t n_strips_x = static_cast<size_t>((nx + 31) / 32);
         const size_t n_strips = static_cast<size_t>(ne) * static_cast<size_t>(ny) * n_strips_x;
-        wet_col_flags_   = View1D<uint8_t>("gale3d.wet_col_flags", std::max<size_t>(1u, n_cols));
-        wet_col_queue_   = View1D<int>("gale3d.wet_col_queue", std::max<size_t>(1u, n_cols));
-        wet_strip_flags_ = View1D<uint8_t>("gale3d.wet_strip_flags", std::max<size_t>(1u, n_strips));
-        wet_strip_queue_ = View1D<int>("gale3d.wet_strip_queue", std::max<size_t>(1u, n_strips));
-        d_p3_counts_     = View1D<int>("gale3d.d_p3_counts", 2);
+        wet_col_flags_   = View1D<uint8_t>("ffsl3d.wet_col_flags", std::max<size_t>(1u, n_cols));
+        wet_col_queue_   = View1D<int>("ffsl3d.wet_col_queue", std::max<size_t>(1u, n_cols));
+        wet_strip_flags_ = View1D<uint8_t>("ffsl3d.wet_strip_flags", std::max<size_t>(1u, n_strips));
+        wet_strip_queue_ = View1D<int>("ffsl3d.wet_strip_queue", std::max<size_t>(1u, n_strips));
+        d_p3_counts_     = View1D<int>("ffsl3d.d_p3_counts", 2);
         h_p3_counts_     = Kokkos::create_mirror_view(d_p3_counts_);
         Kokkos::deep_copy(d_p3_counts_, 0);
         const size_t n_rad_quads = static_cast<size_t>(ne) * static_cast<size_t>(ny / 2) * static_cast<size_t>(nx / 2);
-        rad_quad_smooth_ = View1D<uint8_t>("gale3d.rad_quad_smooth", std::max<size_t>(1u, n_rad_quads));
+        rad_quad_smooth_ = View1D<uint8_t>("ffsl3d.rad_quad_smooth", std::max<size_t>(1u, n_rad_quads));
         Kokkos::deep_copy(rad_quad_smooth_, static_cast<uint8_t>(0u));
     }
 
@@ -11685,7 +11686,7 @@ void Gale3DDycore::init_metrics_and_workspace(double dt_init) {
         auto rd     = rho_dry_;
         auto r_rhob = ref_.rho_bar;
         Kokkos::parallel_for(
-            "gale3d.init_rho_dry",
+            "ffsl3d.init_rho_dry",
             make_policy_4d({0, 0, 0, 0}, {ne, nz, ny, nx}),
             KOKKOS_LAMBDA(int e, int k, int j, int i) {
                 rd(e, k, j, i) = static_cast<double>(r_rhob(k, ng + j, ng + i));
@@ -11695,27 +11696,27 @@ void Gale3DDycore::init_metrics_and_workspace(double dt_init) {
     nt_x_ = (nx + TILE_N - 1) / TILE_N;
     nt_y_ = (ny + TILE_N - 1) / TILE_N;
     const size_t n_tiles = static_cast<size_t>(nt_y_) * static_cast<size_t>(nt_x_);
-    hydro_mask1_     = View2D<uint64_t>("gale3d.hydro_mask1", nt_y_, nt_x_);
-    hydro_mask2_     = View2D<uint64_t>("gale3d.hydro_mask2", nt_y_, nt_x_);
-    hydro_mask3_     = View2D<uint64_t>("gale3d.hydro_mask3", nt_y_, nt_x_);
-    hydro_mask4_     = View2D<uint64_t>("gale3d.hydro_mask4", nt_y_, nt_x_);
-    hydro_p2_1_      = View2D<uint64_t>("gale3d.hydro_p2_1", nt_y_, nt_x_);
-    hydro_p2_2_      = View2D<uint64_t>("gale3d.hydro_p2_2", nt_y_, nt_x_);
-    hydro_p2_3_      = View2D<uint64_t>("gale3d.hydro_p2_3", nt_y_, nt_x_);
-    hydro_p2_4_      = View2D<uint64_t>("gale3d.hydro_p2_4", nt_y_, nt_x_);
-    hydro_dil1_      = View2D<uint64_t>("gale3d.hydro_dil1", nt_y_, nt_x_);
-    hydro_dil2_      = View2D<uint64_t>("gale3d.hydro_dil2", nt_y_, nt_x_);
-    hydro_dil3_      = View2D<uint64_t>("gale3d.hydro_dil3", nt_y_, nt_x_);
-    hydro_dil4_      = View2D<uint64_t>("gale3d.hydro_dil4", nt_y_, nt_x_);
-    qcond_tile_mask_ = View2D<uint64_t>("gale3d.qcond_tile_mask", nt_y_, nt_x_);
+    hydro_mask1_     = View2D<uint64_t>("ffsl3d.hydro_mask1", nt_y_, nt_x_);
+    hydro_mask2_     = View2D<uint64_t>("ffsl3d.hydro_mask2", nt_y_, nt_x_);
+    hydro_mask3_     = View2D<uint64_t>("ffsl3d.hydro_mask3", nt_y_, nt_x_);
+    hydro_mask4_     = View2D<uint64_t>("ffsl3d.hydro_mask4", nt_y_, nt_x_);
+    hydro_p2_1_      = View2D<uint64_t>("ffsl3d.hydro_p2_1", nt_y_, nt_x_);
+    hydro_p2_2_      = View2D<uint64_t>("ffsl3d.hydro_p2_2", nt_y_, nt_x_);
+    hydro_p2_3_      = View2D<uint64_t>("ffsl3d.hydro_p2_3", nt_y_, nt_x_);
+    hydro_p2_4_      = View2D<uint64_t>("ffsl3d.hydro_p2_4", nt_y_, nt_x_);
+    hydro_dil1_      = View2D<uint64_t>("ffsl3d.hydro_dil1", nt_y_, nt_x_);
+    hydro_dil2_      = View2D<uint64_t>("ffsl3d.hydro_dil2", nt_y_, nt_x_);
+    hydro_dil3_      = View2D<uint64_t>("ffsl3d.hydro_dil3", nt_y_, nt_x_);
+    hydro_dil4_      = View2D<uint64_t>("ffsl3d.hydro_dil4", nt_y_, nt_x_);
+    qcond_tile_mask_ = View2D<uint64_t>("ffsl3d.qcond_tile_mask", nt_y_, nt_x_);
     Kokkos::deep_copy(qcond_tile_mask_, ~uint64_t(0));
     tile_is_clear_.assign(n_tiles, 0u);
     tile_qdeim_.resize(n_tiles);
 
-    d_tile_is_clear_  = View1D<uint8_t>("gale3d.d_tile_is_clear", n_tiles);
-    d_qdeim_tile_ns_  = View1D<int>("gale3d.d_qdeim_tile_ns", n_tiles);
-    d_qdeim_tile_off_ = View1D<int>("gale3d.d_qdeim_tile_off", n_tiles);
-    d_qdeim_proj_off_ = View1D<int>("gale3d.d_qdeim_proj_off", n_tiles);
+    d_tile_is_clear_  = View1D<uint8_t>("ffsl3d.d_tile_is_clear", n_tiles);
+    d_qdeim_tile_ns_  = View1D<int>("ffsl3d.d_qdeim_tile_ns", n_tiles);
+    d_qdeim_tile_off_ = View1D<int>("ffsl3d.d_qdeim_tile_off", n_tiles);
+    d_qdeim_proj_off_ = View1D<int>("ffsl3d.d_qdeim_proj_off", n_tiles);
     Kokkos::deep_copy(d_tile_is_clear_, static_cast<uint8_t>(0u));
     Kokkos::deep_copy(d_qdeim_tile_ns_, 0);
     Kokkos::deep_copy(d_qdeim_tile_off_, 0);
@@ -11725,12 +11726,12 @@ void Gale3DDycore::init_metrics_and_workspace(double dt_init) {
 
     // Cache computational zeta_s profile (upper bound on SLEVE z_agl for h >= 0) for fast spectral nudging gating
     z_center_host_.resize(static_cast<size_t>(nz));
-    d_z_center_ = View1D<double>("gale3d.d_z_center", nz);
+    d_z_center_ = View1D<double>("ffsl3d.d_z_center", nz);
     {
         auto g_zetas = grid_.zeta_s;
         auto d_zc    = d_z_center_;
         Kokkos::parallel_for(
-            "gale3d.extract_z_center",
+            "ffsl3d.extract_z_center",
             Kokkos::RangePolicy<ExecSpace>(0, nz),
             KOKKOS_LAMBDA(int k) {
                 d_zc(k) = static_cast<double>(g_zetas(k));
@@ -11765,11 +11766,11 @@ void Gale3DDycore::init_metrics_and_workspace(double dt_init) {
     }
 }
 
-void Gale3DDycore::reset_dyn_cuda_graphs() {
+void Ffsl3DDycore::reset_dyn_cuda_graphs() {
     if (dyn_graph_cache_) dyn_graph_cache_->reset();
 }
 
-void Gale3DDycore::rebuild_for_dt(double dt_new) {
+void Ffsl3DDycore::rebuild_for_dt(double dt_new) {
     if (std::abs(dt_new - cached_dt_) < 1.0e-12) return;
     cached_dt_ = dt_new;
     reset_dyn_cuda_graphs();
@@ -11796,18 +11797,18 @@ void Gale3DDycore::rebuild_for_dt(double dt_new) {
     flat_lut_valid_ = helm_.z_s.use_analytic && (nz > 0);
     if (flat_lut_valid_) {
         if (static_cast<int>(flat_z_s_.extent(0)) != nz) {
-            flat_z_s_      = View1D<float>("gale3d.flat_z_s", nz);
-            flat_dz_s_     = View1D<float>("gale3d.flat_dz_s", nz);
-            flat_thb_      = View1D<float>("gale3d.flat_thb", nz);
-            flat_thvb_     = View1D<float>("gale3d.flat_thvb", nz);
-            flat_qvb_      = View1D<float>("gale3d.flat_qvb", nz);
-            flat_rhob_     = View1D<float>("gale3d.flat_rhob", nz);
-            flat_dthdz_    = View1D<float>("gale3d.flat_dthdz", nz);
-            flat_dz_span_  = View1D<float>("gale3d.flat_dz_span", nz);
-            flat_dzm_      = View1D<float>("gale3d.flat_dzm", nz);
-            flat_thvm_     = View1D<float>("gale3d.flat_thvm", nz);
-            flat_rw_       = View1D<float>("gale3d.flat_rw", nz);
-            flat_dwk_      = View1D<float>("gale3d.flat_dwk", nz);
+            flat_z_s_      = View1D<float>("ffsl3d.flat_z_s", nz);
+            flat_dz_s_     = View1D<float>("ffsl3d.flat_dz_s", nz);
+            flat_thb_      = View1D<float>("ffsl3d.flat_thb", nz);
+            flat_thvb_     = View1D<float>("ffsl3d.flat_thvb", nz);
+            flat_qvb_      = View1D<float>("ffsl3d.flat_qvb", nz);
+            flat_rhob_     = View1D<float>("ffsl3d.flat_rhob", nz);
+            flat_dthdz_    = View1D<float>("ffsl3d.flat_dthdz", nz);
+            flat_dz_span_  = View1D<float>("ffsl3d.flat_dz_span", nz);
+            flat_dzm_      = View1D<float>("ffsl3d.flat_dzm", nz);
+            flat_thvm_     = View1D<float>("ffsl3d.flat_thvm", nz);
+            flat_rw_       = View1D<float>("ffsl3d.flat_rw", nz);
+            flat_dwk_      = View1D<float>("ffsl3d.flat_dwk", nz);
         }
         auto f_zs    = flat_z_s_;
         auto f_dzs   = flat_dz_s_;
@@ -11829,12 +11830,12 @@ void Gale3DDycore::rebuild_for_dt(double dt_new) {
         const DzGridAccessor dz_grid{grid_.dzeta_s, grid_.db1_s, grid_.db2_s, helm_.h1_2d, helm_.h2_2d};
         const double alpha    = gcfg_.alpha_si;
         const double adt      = alpha * dt_new;
-        const double n2_floor = gale_shb_n2_floor(dt_new, alpha);
+        const double n2_floor = ffsl_shb_n2_floor(dt_new, alpha);
         const double ray_depth = mcfg_.rayleigh_depth;
         const double ray_z0    = grid_.cfg.z_top - ray_depth;
         const double ray_amp   = (ray_depth > 0.0 && mcfg_.rayleigh_tau > 0.0) ? (1.0 / mcfg_.rayleigh_tau) : 0.0;
         Kokkos::parallel_for(
-            "gale3d.build_flat_lut",
+            "ffsl3d.build_flat_lut",
             Kokkos::RangePolicy<ExecSpace>(0, nz),
             KOKKOS_LAMBDA(int k) {
                 const Real zk = h_zs.eval_col(0.0f, 0.0f, k);
@@ -11878,7 +11879,7 @@ void Gale3DDycore::rebuild_for_dt(double dt_new) {
     }
 }
 
-void Gale3DDycore::import_from_state(const State& state) {
+void Ffsl3DDycore::import_from_state(const State& state) {
     const int ne = grid_.cfg.n_ens;
     const int ny = grid_.cfg.ny;
     const int nx = grid_.cfg.nx;
@@ -11893,7 +11894,7 @@ void Gale3DDycore::import_from_state(const State& state) {
     auto s_pip  = state.pi_p;
     auto s_qv   = state.qv;
     Kokkos::parallel_for(
-        "gale3d.import_rho",
+        "ffsl3d.import_rho",
         make_policy_4d({0, 0, 0, 0}, {ne, nz, ny, nx}),
         KOKKOS_LAMBDA(int e, int k, int j, int i) {
             const int gj = ng + j;
@@ -11916,7 +11917,7 @@ void Gale3DDycore::import_from_state(const State& state) {
     invalidate_halos();
 }
 
-void Gale3DDycore::sync_rho_dry_after_iau(State& state) {
+void Ffsl3DDycore::sync_rho_dry_after_iau(State& state) {
     const int ne = grid_.cfg.n_ens;
     const int ny = grid_.cfg.ny;
     const int nx = grid_.cfg.nx;
@@ -11943,7 +11944,7 @@ void Gale3DDycore::sync_rho_dry_after_iau(State& state) {
     // Strictly NO dphi_diab_ injection (IAU applies balanced dpi_p; TRAP-DA-1) and preserves
     // initial mass baselines intact.
     Kokkos::parallel_for(
-        "gale3d.sync_rho_after_iau",
+        "ffsl3d.sync_rho_after_iau",
         make_policy_4d({0, 0, 0, 0}, {ne, nz, ny, nx}),
         KOKKOS_LAMBDA(int e, int k, int j, int i) {
             const int gj = ng + j;
@@ -11971,14 +11972,14 @@ void Gale3DDycore::sync_rho_dry_after_iau(State& state) {
     invalidate_halos();
 }
 
-void Gale3DDycore::export_to_state(State& state) const {
+void Ffsl3DDycore::export_to_state(State& state) const {
     bc::fill_dynamics_halos(state, grid_.cfg);
     if (mcfg_.enable_microphysics) {
         bc::fill_scalar_halos(state.qv, grid_.cfg);
     }
 }
 
-void Gale3DDycore::reset_mass_baselines(const State& state) {
+void Ffsl3DDycore::reset_mass_baselines(const State& state) {
     compute_mass_stats(state);
     init_dry_mass_   = stats_.dry_mass_total;
     init_water_mass_ = stats_.water_mass_total + stats_.precip_mass_total;
@@ -11988,7 +11989,7 @@ void Gale3DDycore::reset_mass_baselines(const State& state) {
     invalidate_halos();
 }
 
-void Gale3DDycore::compute_mass_stats(const State& state) {
+void Ffsl3DDycore::compute_mass_stats(const State& state) {
     const int nx = grid_.cfg.nx;
     const int ny = grid_.cfg.ny;
     const int nz = grid_.cfg.nz;
@@ -12012,7 +12013,7 @@ void Gale3DDycore::compute_mass_stats(const State& state) {
     double dry_m = 0.0;
     double wat_m = 0.0;
     Kokkos::parallel_reduce(
-        "gale3d.mass_reduce",
+        "ffsl3d.mass_reduce",
         make_policy_3d({0, 0, 0}, {nz, ny, nx}),
         KOKKOS_LAMBDA(int k, int j, int i, double& ldry, double& lwat) {
             const int gj = ng + j;
@@ -12035,8 +12036,8 @@ void Gale3DDycore::compute_mass_stats(const State& state) {
     double pr_m = 0.0;
     if (has_moist) {
         Kokkos::parallel_reduce(
-            "gale3d.precip_reduce",
-            make_gale_mixed_policy_2d(ny, nx),
+            "ffsl3d.precip_reduce",
+            make_ffsl_mixed_policy_2d(ny, nx),
             KOKKOS_LAMBDA(int j, int i, double& lpr) {
                 const double im2 = use_msf ? static_cast<double>(im2f(j, i)) : 1.0;
                 lpr += area * im2 * (static_cast<double>(pr(0, ng + j, ng + i)) +
@@ -12057,7 +12058,7 @@ void Gale3DDycore::compute_mass_stats(const State& state) {
     }
 }
 
-void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt) {
+void Ffsl3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt) {
     const int nx = grid_.cfg.nx;
     const int ny = grid_.cfg.ny;
     const int nz = grid_.cfg.nz;
@@ -12091,11 +12092,11 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
     const size_t n_cells = static_cast<size_t>(ny) * static_cast<size_t>(nx) * static_cast<size_t>(nz);
     float* rhs_f_ptr  = reinterpret_cast<float*>(rhs_.data());
     float* dphi_f_ptr = reinterpret_cast<float*>(dphi_.data());
-    GaleView3DUnmanaged<float> km(rhs_f_ptr, ny, nx, nz);
-    GaleView3DUnmanaged<float> tmp_a(rhs_f_ptr + n_cells, ny, nx, nz);   // cell dry mass M_cell for conservative qv/qc
-    GaleView3DUnmanaged<float> tend(dphi_f_ptr, ny, nx, nz);
-    GaleView3DUnmanaged<float> tmp_b(dphi_f_ptr + n_cells, ny, nx, nz);  // fused second tendency / Filter6 scratch
-    auto qv_g    = helm_.s_xkm1;  // idle FP32 GaleLayout view holding staged qv/qc for fused Smag!
+    FfslView3DUnmanaged<float> km(rhs_f_ptr, ny, nx, nz);
+    FfslView3DUnmanaged<float> tmp_a(rhs_f_ptr + n_cells, ny, nx, nz);   // cell dry mass M_cell for conservative qv/qc
+    FfslView3DUnmanaged<float> tend(dphi_f_ptr, ny, nx, nz);
+    FfslView3DUnmanaged<float> tmp_b(dphi_f_ptr + n_cells, ny, nx, nz);  // fused second tendency / Filter6 scratch
+    auto qv_g    = helm_.s_xkm1;  // idle FP32 FfslLayout view holding staged qv/qc for fused Smag!
     auto g_dz    = grid_.dz_s;
     auto g_zs    = grid_.z_s;
     auto g_htopo = grid_.h_topo;
@@ -12147,8 +12148,8 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
         const float k_cap_vf      = 0.12f / dt_eff_f;
 
         Kokkos::parallel_for(
-            "gale3d.smag2d_visc",
-            make_gale_policy_3d(ny, nx, nz),
+            "ffsl3d.smag2d_visc",
+            make_ffsl_policy_3d(ny, nx, nz),
             KOKKOS_LAMBDA(int j, int i, int k) {
                 const int im = per_x ? ((i == 0) ? (nx - 1) : (i - 1)) : ((i > 0) ? (i - 1) : 0);
                 const int ip = per_x ? ((i == nx - 1) ? 0 : (i + 1))   : ((i < nx - 1) ? (i + 1) : (nx - 1));
@@ -12214,8 +12215,8 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
             const int nty = (ny + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
             const size_t shmem_st = 2u * FfslScratchF2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_PAD);
             Kokkos::parallel_for(
-                "gale3d.stage_qv_mass_sram",
-                make_gale_trans_team_policy(nz * nty * ntx, shmem_st),
+                "ffsl3d.stage_qv_mass_sram",
+                make_ffsl_trans_team_policy(nz * nty * ntx, shmem_st),
                 KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                     constexpr int T = FFSL_TRANS_TILE;
                     const int rank = team.league_rank();
@@ -12253,8 +12254,8 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                 });
 #else
             Kokkos::parallel_for(
-                "gale3d.stage_qv_mass",
-                make_gale_mixed_policy_3d(ny, nx, nz),
+                "ffsl3d.stage_qv_mass",
+                make_ffsl_mixed_policy_3d(ny, nx, nz),
                 KOKKOS_LAMBDA(int j, int i, int k) {
                     const int gj = ng + j, gi = ng + i;
                     const float im2 = use_msf ? im2f(j, i) : 1.0f;
@@ -12267,8 +12268,8 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
 
         // 1. FFSL-5: Fused (theta', qv) Smagorinsky sharing 5-pt km loads -> SRAM 2-subpass Filter6!
         Kokkos::parallel_for(
-            "gale3d.smag_tend_thp_qv",
-            make_gale_policy_3d(ny, nx, nz),
+            "ffsl3d.smag_tend_thp_qv",
+            make_ffsl_policy_3d(ny, nx, nz),
             KOKKOS_LAMBDA(int j, int i, int k) {
                 const int im = per_x ? ((i == 0) ? (nx - 1) : (i - 1)) : ((i > 0) ? (i - 1) : 0);
                 const int ip = per_x ? ((i == nx - 1) ? 0 : (i + 1))   : ((i < nx - 1) ? (i + 1) : (nx - 1));
@@ -12365,14 +12366,14 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                 }
             });
         if (do_diff6) {
-            diff6_cell_1pass_sram_dev("gale3d.diff6_thp_1p_sram", tend, thp, ny, nx, 0, nz, per_x, per_y, fac);
+            diff6_cell_1pass_sram_dev("ffsl3d.diff6_thp_1p_sram", tend, thp, ny, nx, 0, nz, per_x, per_y, fac);
             if (has_moist) {
-                diff6_qv_mw_1pass_sram_dev("gale3d.diff6_qv_1p_sram", tmp_b, s_qv, tmp_a, g_zs, e, ny, nx, nz, ng, per_x, per_y, fac, inv_dz_slp2_f);
+                diff6_qv_mw_1pass_sram_dev("ffsl3d.diff6_qv_1p_sram", tmp_b, s_qv, tmp_a, g_zs, e, ny, nx, nz, ng, per_x, per_y, fac, inv_dz_slp2_f);
             }
         } else {
             Kokkos::parallel_for(
-                "gale3d.smag_apply_thp",
-                make_gale_policy_3d(ny, nx, nz),
+                "ffsl3d.smag_apply_thp",
+                make_ffsl_policy_3d(ny, nx, nz),
                 KOKKOS_LAMBDA(int j, int i, int k) {
                     thp(j, i, k) = static_cast<Real>(static_cast<float>(thp(j, i, k)) + dt_f * tend(j, i, k));
                 });
@@ -12383,15 +12384,15 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
         //     with 0 B extra VRAM and strict 0-ULP no-write on LAND >= 0.5 and z_agl >= 1.30 * HPBL!
         if (has_qc && s_land.extent(0) > 0 && s_pblh.extent(0) > 0) {
             Kokkos::parallel_for(
-                "gale3d.stage_qc_wmbl",
-                make_gale_mixed_policy_3d(ny, nx, nz),
+                "ffsl3d.stage_qc_wmbl",
+                make_ffsl_mixed_policy_3d(ny, nx, nz),
                 KOKKOS_LAMBDA(int j, int i, int k) {
                     qv_g(j, i, k) = Kokkos::max(0.0f, static_cast<float>(s_qc(e, k, ng + j, ng + i)));
                     tend(j, i, k) = eval_marine_mbl_weight(e, k, j, i, ng, s_land, s_pblh, g_zs, g_htopo);
                 });
             Kokkos::parallel_for(
-                "gale3d.smag_tend_qc_mbl",
-                make_gale_policy_3d(ny, nx, nz),
+                "ffsl3d.smag_tend_qc_mbl",
+                make_ffsl_policy_3d(ny, nx, nz),
                 KOKKOS_LAMBDA(int j, int i, int k) {
                     const float wm_c = tend(j, i, k);
                     const float qc0  = qv_g(j, i, k);
@@ -12480,7 +12481,7 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                 });
             if (do_diff6) {
                 diff6_qc_mw_1pass_sram_dev(
-                    "gale3d.diff6_qc_1p_sram", tmp_b, qv_g, tend, tmp_a,
+                    "ffsl3d.diff6_qc_1p_sram", tmp_b, qv_g, tend, tmp_a,
                     s_qc, s_nc, s_qv, thp, s_pip, v_pib, qcm_v, update_qcm, has_nc, nc0_f,
                     e, ny, nx, nz, ng, per_x, per_y, fac);
             }
@@ -12488,8 +12489,8 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
 
         // 2. FFSL-5: Fused (u, v) Conservative Face-Averaged Km Flux Smag (+ Marine-MBL Irrotational C-Grid Div Damping) -> SRAM Filter6!
         Kokkos::parallel_for(
-            "gale3d.smag_tend_uv",
-            make_gale_policy_3d(ny, nx, nz),
+            "ffsl3d.smag_tend_uv",
+            make_ffsl_policy_3d(ny, nx, nz),
             KOKKOS_LAMBDA(int j, int i, int k) {
                 const int im = per_x ? ((i == 0) ? (nx - 1) : (i - 1)) : ((i > 0) ? (i - 1) : 0);
                 const int ip = per_x ? ((i == nx - 1) ? 0 : (i + 1))   : ((i < nx - 1) ? (i + 1) : (nx - 1));
@@ -12594,14 +12595,14 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                 }
             });
         if (do_diff6) {
-            diff6_u_1pass_sram_dev("gale3d.diff6_u_1p_sram", tend,  u, ny, nx, nz, per_x, per_y, fac_uv,
+            diff6_u_1pass_sram_dev("ffsl3d.diff6_u_1p_sram", tend,  u, ny, nx, nz, per_x, per_y, fac_uv,
                                    e, ng, fac_uv_lin, s_land, s_pblh, g_zs, g_htopo);
-            diff6_v_1pass_sram_dev("gale3d.diff6_v_1p_sram", tmp_b, v, ny, nx, nz, per_x, per_y, fac_uv,
+            diff6_v_1pass_sram_dev("ffsl3d.diff6_v_1p_sram", tmp_b, v, ny, nx, nz, per_x, per_y, fac_uv,
                                    e, ng, fac_uv_lin, s_land, s_pblh, g_zs, g_htopo);
         } else {
             Kokkos::parallel_for(
-                "gale3d.smag_apply_u",
-                make_gale_policy_3d(ny, nx + 1, nz),
+                "ffsl3d.smag_apply_u",
+                make_ffsl_policy_3d(ny, nx + 1, nz),
                 KOKKOS_LAMBDA(int j, int i, int k) {
                     if (i < nx) {
                         u(j, i, k) = static_cast<Real>(static_cast<float>(u(j, i, k)) + dt_f * tend(j, i, k));
@@ -12610,8 +12611,8 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                     }
                 });
             Kokkos::parallel_for(
-                "gale3d.smag_apply_v",
-                make_gale_policy_3d(ny + 1, nx, nz),
+                "ffsl3d.smag_apply_v",
+                make_ffsl_policy_3d(ny + 1, nx, nz),
                 KOKKOS_LAMBDA(int j, int i, int k) {
                     if (j < ny) {
                         v(j, i, k) = static_cast<Real>(static_cast<float>(v(j, i, k)) + dt_f * tmp_b(j, i, k));
@@ -12623,8 +12624,8 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
 
         // 3. w Conservative Face-Averaged Km Flux Smag (+ SRAM 2-subpass monotonic Diff6; k = 1..nz-1)
         Kokkos::parallel_for(
-            "gale3d.smag_tend_w",
-            make_gale_policy_3d(ny, nx, nz, 1),
+            "ffsl3d.smag_tend_w",
+            make_ffsl_policy_3d(ny, nx, nz, 1),
             KOKKOS_LAMBDA(int j, int i, int k) {
                 const int im = per_x ? ((i == 0) ? (nx - 1) : (i - 1)) : ((i > 0) ? (i - 1) : 0);
                 const int ip = per_x ? ((i == nx - 1) ? 0 : (i + 1))   : ((i < nx - 1) ? (i + 1) : (nx - 1));
@@ -12645,28 +12646,28 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                 tend(j, i, k) = do_diff6 ? (wc + dt_f * t) : t;
             });
         if (do_diff6) {
-            diff6_cell_1pass_sram_dev("gale3d.diff6_w_1p_sram", tend, w, ny, nx, 1, nz, per_x, per_y, fac);
+            diff6_cell_1pass_sram_dev("ffsl3d.diff6_w_1p_sram", tend, w, ny, nx, 1, nz, per_x, per_y, fac);
         } else {
             Kokkos::parallel_for(
-                "gale3d.smag_apply_w",
-                make_gale_policy_3d(ny, nx, nz, 1),
+                "ffsl3d.smag_apply_w",
+                make_ffsl_policy_3d(ny, nx, nz, 1),
                 KOKKOS_LAMBDA(int j, int i, int k) {
                     w(j, i, k) = static_cast<Real>(static_cast<float>(w(j, i, k)) + dt_f * tend(j, i, k));
                 });
         }
     } else if (do_diff6) {
         // Standalone single-pass 6th-order monotonic filter when Smagorinsky is disabled
-        diff6_cell_pass_dev("gale3d.diff6_thp_s1", thp, tmp_b, ny, nx, 0, nz, per_x, per_y, fac);
+        diff6_cell_pass_dev("ffsl3d.diff6_thp_s1", thp, tmp_b, ny, nx, 0, nz, per_x, per_y, fac);
         Kokkos::parallel_for(
-            "gale3d.diff6_thp_wb",
-            make_gale_policy_3d(ny, nx, nz),
+            "ffsl3d.diff6_thp_wb",
+            make_ffsl_policy_3d(ny, nx, nz),
             KOKKOS_LAMBDA(int j, int i, int k) {
                 thp(j, i, k) = static_cast<Real>(tmp_b(j, i, k));
             });
-        diff6_cell_pass_dev("gale3d.diff6_w_s1", w, tmp_b, ny, nx, 1, nz, per_x, per_y, fac);
+        diff6_cell_pass_dev("ffsl3d.diff6_w_s1", w, tmp_b, ny, nx, 1, nz, per_x, per_y, fac);
         Kokkos::parallel_for(
-            "gale3d.diff6_w_wb",
-            make_gale_policy_3d(ny, nx, nz, 1),
+            "ffsl3d.diff6_w_wb",
+            make_ffsl_policy_3d(ny, nx, nz, 1),
             KOKKOS_LAMBDA(int j, int i, int k) {
                 w(j, i, k) = static_cast<Real>(tmp_b(j, i, k));
             });
@@ -12676,8 +12677,8 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                             e, ng, fac_uv_lin, s_land, s_pblh, g_zs, g_htopo);
         if (has_moist) {
             Kokkos::parallel_for(
-                "gale3d.stage_qv_mass_nd",
-                make_gale_mixed_policy_3d(ny, nx, nz),
+                "ffsl3d.stage_qv_mass_nd",
+                make_ffsl_mixed_policy_3d(ny, nx, nz),
                 KOKKOS_LAMBDA(int j, int i, int k) {
                     const int gj = ng + j, gi = ng + i;
                     const float im2 = use_msf ? im2f(j, i) : 1.0f;
@@ -12685,11 +12686,11 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                     tmp_a(j, i, k) = Kokkos::max(1.0e-12f, im2 * dzk * static_cast<float>(rdry(e, k, j, i)));
                     tmp_b(j, i, k) = static_cast<float>(s_qv(e, k, gj, gi));
                 });
-            diff6_qv_mw_to_state_dev("gale3d.diff6_qv_nd1", tmp_b, s_qv, tmp_a, g_zs, e, ny, nx, nz, ng, per_x, per_y, fac, inv_dz_slp2_f);
+            diff6_qv_mw_to_state_dev("ffsl3d.diff6_qv_nd1", tmp_b, s_qv, tmp_a, g_zs, e, ny, nx, nz, ng, per_x, per_y, fac, inv_dz_slp2_f);
             if (has_qc && s_land.extent(0) > 0 && s_pblh.extent(0) > 0) {
                 Kokkos::parallel_for(
-                    "gale3d.stage_qc_wmbl_nd",
-                    make_gale_mixed_policy_3d(ny, nx, nz),
+                    "ffsl3d.stage_qc_wmbl_nd",
+                    make_ffsl_mixed_policy_3d(ny, nx, nz),
                     KOKKOS_LAMBDA(int j, int i, int k) {
                         const float qco = Kokkos::max(0.0f, static_cast<float>(s_qc(e, k, ng + j, ng + i)));
                         qv_g(j, i, k)  = qco;
@@ -12697,7 +12698,7 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
                         tend(j, i, k)  = eval_marine_mbl_weight(e, k, j, i, ng, s_land, s_pblh, g_zs, g_htopo);
                     });
                 diff6_qc_mw_1pass_sram_dev(
-                    "gale3d.diff6_qc_nd1_sram", tmp_b, qv_g, tend, tmp_a,
+                    "ffsl3d.diff6_qc_nd1_sram", tmp_b, qv_g, tend, tmp_a,
                     s_qc, s_nc, s_qv, thp, s_pip, v_pib, qcm_v, update_qcm, has_nc, nc0_f,
                     e, ny, nx, nz, ng, per_x, per_y, fac);
             }
@@ -12705,14 +12706,15 @@ void Gale3DDycore::apply_smagorinsky_and_filter6(State& state, int e, double dt)
     }
 }
 
-void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool compute_res, double ab2_gamma) {
+void Ffsl3DDycore::step_member_dynamics(State& state, int e, double dt, bool compute_res, double ab2_gamma) {
 #if defined(KOKKOS_ENABLE_CUDA)
     static const bool dyn_graph_enabled = []() {
-        const char* env = std::getenv("ECHO_GALE_NO_DYN_GRAPH");
+        const char* env = std::getenv("ECHO_FFSL_NO_DYN_GRAPH");
+        if (env == nullptr) env = std::getenv("ECHO_GALE_NO_DYN_GRAPH");  // legacy alias
         return !(env && env[0] == '1');
     }();
     const bool chk_nan = check_nan_enabled();
-    const bool prof_on = gale_profiler().enabled;
+    const bool prof_on = ffsl_profiler().enabled;
     const bool xy_first = ((step_counter_ & 1) == 0);
     const bool helm_warm_ok = (!gcfg_.helm_warm_start) || (grid_.cfg.n_ens > 1) || helm_.helm_warm_ready();
     const bool can_graph = dyn_graph_enabled && dyn_graph_cache_ && !dyn_graph_cache_->disabled &&
@@ -12869,7 +12871,7 @@ void Gale3DDycore::step_member_dynamics(State& state, int e, double dt, bool com
     step_member_dynamics_body(state, e, dt, compute_res, ab2_gamma, /*defer_eos_repair=*/false);
 }
 
-void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, bool compute_res, double ab2_gamma, bool defer_eos_repair) {
+void Ffsl3DDycore::step_member_dynamics_body(State& state, int e, double dt, bool compute_res, double ab2_gamma, bool defer_eos_repair) {
     const int nx = grid_.cfg.nx;
     const int ny = grid_.cfg.ny;
     const int nz = grid_.cfg.nz;
@@ -12880,7 +12882,7 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
     const double alpha    = gcfg_.alpha_si;
     const double beta     = 1.0 - alpha;
     const double adt      = alpha * dt;
-    const double n2_floor = gale_shb_n2_floor(dt, alpha);
+    const double n2_floor = ffsl_shb_n2_floor(dt, alpha);
     const double inv_dx = 1.0 / grid_.cfg.dx;
     const double inv_dy = 1.0 / grid_.cfg.dy;
     const double ray_depth = mcfg_.rayleigh_depth;
@@ -12934,7 +12936,7 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
     const DzGridAccessor dz_grid{grid_.dzeta_s, grid_.db1_s, grid_.db2_s, h1_2d, h2_2d};
     const bool use_qcond_mask = mcfg_.enable_microphysics && qcond_mask_valid_ && (grid_.cfg.n_ens == 1);
 
-    auto& prof = gale_profiler();
+    auto& prof = ffsl_profiler();
     const bool prof_on = prof.enabled;
     std::chrono::steady_clock::time_point t_lap;
     if (prof_on) {
@@ -12980,8 +12982,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
         const int nty = (ny + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
         const size_t shmem_om = FfslScratchF2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_PAD);
         Kokkos::parallel_for(
-            "gale3d.compute_omega_n_sram",
-            make_gale_trans_team_policy(nty * ntx, shmem_om),
+            "ffsl3d.compute_omega_n_sram",
+            make_ffsl_trans_team_policy(nty * ntx, shmem_om),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                 constexpr int T = FFSL_TRANS_TILE;
                 const int tx = team.league_rank() % ntx;
@@ -13161,8 +13163,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
     }
 #else
     Kokkos::parallel_for(
-        "gale3d.compute_omega_n",
-        make_gale_mixed_policy_2d(ny, nx),
+        "ffsl3d.compute_omega_n",
+        make_ffsl_mixed_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             const int gj = ng + j;
             const int gi = ng + i;
@@ -13266,10 +13268,10 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
         const size_t n_cells = static_cast<size_t>(ny) * static_cast<size_t>(nx) * static_cast<size_t>(nz);
         float* rhs_f_ptr  = reinterpret_cast<float*>(rhs_.data());
         float* dphi_f_ptr = reinterpret_cast<float*>(dphi_.data());
-        GaleView3DUnmanaged<float> q1_a(rhs_f_ptr, ny, nx, nz);
-        GaleView3DUnmanaged<float> q1_b(rhs_f_ptr + n_cells, ny, nx, nz);
-        GaleView3DUnmanaged<float> q2_a(dphi_f_ptr, ny, nx, nz);
-        GaleView3DUnmanaged<float> q2_b(dphi_f_ptr + n_cells, ny, nx, nz);
+        FfslView3DUnmanaged<float> q1_a(rhs_f_ptr, ny, nx, nz);
+        FfslView3DUnmanaged<float> q1_b(rhs_f_ptr + n_cells, ny, nx, nz);
+        FfslView3DUnmanaged<float> q2_a(dphi_f_ptr, ny, nx, nz);
+        FfslView3DUnmanaged<float> q2_b(dphi_f_ptr + n_cells, ny, nx, nz);
         auto qa = q1_a;
         auto qb = q1_b;
 
@@ -13298,7 +13300,7 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
         const double inv_a2dt = 1.0 / (alpha * alpha * dt);
 
         // 2A. Exact Robert (1981) / ENDGame 2-time-level SISL departure-point explicit beta-terms
-        //     (FFSL-2: bank-free 32x33 SRAM transpose on GPU/GPU-layout so ALL 4D State & GaleLayout views are coalesced!)
+        //     (FFSL-2: bank-free 32x33 SRAM transpose on GPU/GPU-layout so ALL 4D State & FfslLayout views are coalesced!)
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
         {
             const int ntx = (nx + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
@@ -13311,8 +13313,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
             const size_t shmem_2a_max = static_cast<size_t>(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
             const bool use_sram_2a = (shmem_2a_req + 768u <= shmem_2a_max);
             Kokkos::parallel_for(
-                "gale3d.step2a_prep_sisl_sram",
-                make_gale_trans_team_policy(nty * ntx, use_sram_2a ? shmem_2a_req : 0u),
+                "ffsl3d.step2a_prep_sisl_sram",
+                make_ffsl_trans_team_policy(nty * ntx, use_sram_2a ? shmem_2a_req : 0u),
                 KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                     constexpr int T = FFSL_TRANS_TILE;
                     const int tx   = team.league_rank() % ntx;
@@ -13386,7 +13388,7 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                             }
                             team.team_barrier();
 
-                            // Coalesced j-stride-1 compute & writeback into GaleLayout thp_b / phi_a
+                            // Coalesced j-stride-1 compute & writeback into FfslLayout thp_b / phi_a
                             for (int r = 0; r < 4; ++r) {
                                 const int li_g = li_base + r * 8;
                                 if (lj_g < jcnt && li_g < icnt) {
@@ -13639,8 +13641,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
         }
 #else
         Kokkos::parallel_for(
-            "gale3d.step2a_prep_sisl",
-            make_gale_mixed_policy_2d(ny, nx),
+            "ffsl3d.step2a_prep_sisl",
+            make_ffsl_mixed_policy_2d(ny, nx),
             KOKKOS_LAMBDA(int j, int i) {
                 const int im = (i == 0) ? (nx - 1) : (i - 1);
                 const int ip = (i + 1 == nx) ? 0 : (i + 1);
@@ -13796,8 +13798,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                 FfslScratchF3D::shmem_size(3, FFSL_TRANS_TILE, FFSL_TRANS_PAD) +
                 FfslScratchI1D::shmem_size(1);
             Kokkos::parallel_for(
-                "gale3d.grad_z_phin_shared_sram",
-                make_gale_trans_team_policy(nty * ntx, shmem_gz),
+                "ffsl3d.grad_z_phin_shared_sram",
+                make_ffsl_trans_team_policy(nty * ntx, shmem_gz),
                 KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                     constexpr int T = FFSL_TRANS_TILE;
                     const int tx   = team.league_rank() % ntx;
@@ -13882,8 +13884,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
         }
 #else
         Kokkos::parallel_for(
-            "gale3d.grad_z_phin_shared",
-            make_gale_mixed_policy_2d(ny, nx),
+            "ffsl3d.grad_z_phin_shared",
+            make_ffsl_mixed_policy_2d(ny, nx),
             KOKKOS_LAMBDA(int j, int i) {
                 if ((fmask(j, i) & FLAT_NEEDS_GZ) == 0u) return;
                 const int gj = ng + j, gi = ng + i;
@@ -13895,8 +13897,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
 #endif
 
         // Preallocated coalesced monotone u^n & v^n split views (0 per-step cudaMalloc/cudaFree!)
-        GaleView3DUnmanaged<float> u_n_int(dphi_f_ptr, ny, nx, nz);
-        GaleView3DUnmanaged<float> v_n_int(dphi_f_ptr + n_cells, ny, nx, nz);
+        FfslView3DUnmanaged<float> u_n_int(dphi_f_ptr, ny, nx, nz);
+        FfslView3DUnmanaged<float> v_n_int(dphi_f_ptr + n_cells, ny, nx, nz);
         auto u_n_east  = u_n_east_;
         auto v_n_north = v_n_north_;
         const VelViewXSplitAccessor u_n_acc{u_n_int, u_n_east, m2d, nx, per_x, use_msf};
@@ -13926,8 +13928,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                     const size_t shmem_2b_max = static_cast<size_t>(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
                     const bool use_sram_2b = (shmem_2b_req + 768u <= shmem_2b_max);
                     Kokkos::parallel_for(
-                        "gale3d.ffsl_2b_setup_z1_sram",
-                        make_gale_trans_team_policy(nty * ntx, use_sram_2b ? shmem_2b_req : 0u),
+                        "ffsl3d.ffsl_2b_setup_z1_sram",
+                        make_ffsl_trans_team_policy(nty * ntx, use_sram_2b ? shmem_2b_req : 0u),
                         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                             constexpr int T    = TILE_N;
                             constexpr int TPAD = TILE_N + 1;
@@ -14145,8 +14147,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                 }
 #else
                 Kokkos::parallel_for(
-                    "gale3d.ffsl_2b_setup_z1",
-                    make_gale_mixed_policy_2d(ny, n_u),
+                    "ffsl3d.ffsl_2b_setup_z1",
+                    make_ffsl_mixed_policy_2d(ny, n_u),
                     KOKKOS_LAMBDA(int j, int i) {
                         const int ip  = (i + 1) % nx;
                         const int gj  = ng + j, gi = ng + i, gip = ng + ip;
@@ -14224,8 +14226,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
 #endif
             } else {
                 Kokkos::parallel_for(
-                    "gale3d.ffsl_2b_setup",
-                    make_gale_mixed_policy_2d(ny, n_u),
+                    "ffsl3d.ffsl_2b_setup",
+                    make_ffsl_mixed_policy_2d(ny, n_u),
                     KOKKOS_LAMBDA(int j, int i) {
                         const int ip  = (i + 1) % nx;
                         const int gj  = ng + j, gi = ng + i, gip = ng + ip;
@@ -14287,8 +14289,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                          dz_stu_acc, w_b, rb, qb, s_u, lbc_u, u_a, u_n_int, u_n_east);
         } else {
             Kokkos::parallel_for(
-                "gale3d.save_un_2b_copy",
-                make_gale_policy_3d(ny, nx + 1, nz),
+                "ffsl3d.save_un_2b_copy",
+                make_ffsl_policy_3d(ny, nx + 1, nz),
                 KOKKOS_LAMBDA(int j, int i, int k) {
                     const float u_prev = static_cast<float>(u_a(j, i, k));
                     if (i < nx) u_n_int(j, i, k) = u_prev;
@@ -14319,8 +14321,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                     const size_t shmem_2c_max = static_cast<size_t>(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
                     const bool use_sram_2c = (shmem_2c_req + 768u <= shmem_2c_max);
                     Kokkos::parallel_for(
-                        "gale3d.ffsl_2c_setup_z1_sram",
-                        make_gale_trans_team_policy(nty * ntx, use_sram_2c ? shmem_2c_req : 0u),
+                        "ffsl3d.ffsl_2c_setup_z1_sram",
+                        make_ffsl_trans_team_policy(nty * ntx, use_sram_2c ? shmem_2c_req : 0u),
                         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                             constexpr int T    = TILE_N;
                             constexpr int TPAD = TILE_N + 1;
@@ -14538,8 +14540,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                 }
 #else
                 Kokkos::parallel_for(
-                    "gale3d.ffsl_2c_setup_z1",
-                    make_gale_mixed_policy_2d(n_v, nx),
+                    "ffsl3d.ffsl_2c_setup_z1",
+                    make_ffsl_mixed_policy_2d(n_v, nx),
                     KOKKOS_LAMBDA(int j, int i) {
                         const int jp  = (j + 1) % ny;
                         const int gj  = ng + j, gjp = ng + jp, gi = ng + i;
@@ -14617,8 +14619,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
 #endif
             } else {
                 Kokkos::parallel_for(
-                    "gale3d.ffsl_2c_setup",
-                    make_gale_mixed_policy_2d(n_v, nx),
+                    "ffsl3d.ffsl_2c_setup",
+                    make_ffsl_mixed_policy_2d(n_v, nx),
                     KOKKOS_LAMBDA(int j, int i) {
                         const int jp  = (j + 1) % ny;
                         const int gj  = ng + j, gjp = ng + jp, gi = ng + i;
@@ -14680,8 +14682,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                                          dz_stv_acc, w_b, rb, qb, s_v, lbc_v, v_a, v_n_int, v_n_north);
         } else {
             Kokkos::parallel_for(
-                "gale3d.save_vn_2c_copy",
-                make_gale_policy_3d(ny + 1, nx, nz),
+                "ffsl3d.save_vn_2c_copy",
+                make_ffsl_policy_3d(ny + 1, nx, nz),
                 KOKKOS_LAMBDA(int j, int i, int k) {
                     const float v_prev = static_cast<float>(v_a(j, i, k));
                     if (j < ny) v_n_int(j, i, k) = v_prev;
@@ -14712,8 +14714,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                     const size_t shmem_2d_max = static_cast<size_t>(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
                     const bool use_sram_2d = (shmem_2d_req + 768u <= shmem_2d_max);
                     Kokkos::parallel_for(
-                        "gale3d.ffsl_2d_setup_z1_sram",
-                        make_gale_trans_team_policy(nty * ntx, use_sram_2d ? shmem_2d_req : 0u),
+                        "ffsl3d.ffsl_2d_setup_z1_sram",
+                        make_ffsl_trans_team_policy(nty * ntx, use_sram_2d ? shmem_2d_req : 0u),
                         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                             constexpr int T    = TILE_N;
                             constexpr int TPAD = TILE_N + 1;
@@ -14958,8 +14960,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                 }
 #else
                 Kokkos::parallel_for(
-                    "gale3d.ffsl_2d_setup_z1",
-                    make_gale_mixed_policy_2d(ny, nx),
+                    "ffsl3d.ffsl_2d_setup_z1",
+                    make_ffsl_mixed_policy_2d(ny, nx),
                     KOKKOS_LAMBDA(int j, int i) {
                         const int gj = ng + j, gi = ng + i;
                         const double im2_c = use_msf ? static_cast<double>(im2f(j, i)) : 1.0;
@@ -15032,8 +15034,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
 #endif
             } else {
                 Kokkos::parallel_for(
-                    "gale3d.ffsl_2d_setup",
-                    make_gale_mixed_policy_2d(ny, nx),
+                    "ffsl3d.ffsl_2d_setup",
+                    make_ffsl_mixed_policy_2d(ny, nx),
                     KOKKOS_LAMBDA(int j, int i) {
                         const int gj = ng + j, gi = ng + i;
                         const double im2_c = use_msf ? static_cast<double>(im2f(j, i)) : 1.0;
@@ -15146,14 +15148,15 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
     //      Zero [4]-element carry arrays -> ~35 regs/thread, 0 local-memory spills, 75-100% SM90 occupancy!
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL) || defined(ECHO_FORCE_GPU_LAYOUT)
     {
+        const bool need_uv_sram = has_cor || use_msf;
         const int ntx = (nx + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
         const int nty = (ny + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
         const size_t shmem_33a =
             FfslScratchF2D::shmem_size(FFSL_TRANS_TILE + 1, FFSL_TRANS_PAD + 1) +
-            (has_cor ? 2u * FfslScratchF2D::shmem_size(FFSL_TRANS_TILE + 1, FFSL_TRANS_PAD + 1) : 0u);
+            (need_uv_sram ? 2u * FfslScratchF2D::shmem_size(FFSL_TRANS_TILE + 1, FFSL_TRANS_PAD + 1) : 0u);
         Kokkos::parallel_for(
-            "gale3d.provisional_uv_sram",
-            make_gale_trans_team_policy(nz * nty * ntx, shmem_33a),
+            "ffsl3d.provisional_uv_sram",
+            make_ffsl_trans_team_policy(nz * nty * ntx, shmem_33a),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                 constexpr int T = FFSL_TRANS_TILE;
                 const int rank = team.league_rank();
@@ -15168,7 +15171,7 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
 
                 FfslScratchF2D s_pip_t(team.team_scratch(0), T + 1, FFSL_TRANS_PAD + 1);
                 FfslScratchF2D s_u_t, s_v_t;
-                if (has_cor) {
+                if (need_uv_sram) {
                     s_u_t = FfslScratchF2D(team.team_scratch(0), T + 1, FFSL_TRANS_PAD + 1);
                     s_v_t = FfslScratchF2D(team.team_scratch(0), T + 1, FFSL_TRANS_PAD + 1);
                 }
@@ -15185,7 +15188,7 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                     const int gj = ng + j_cell;
                     const int gi = ng + i_cell;
                     s_pip_t(lj, li) = static_cast<float>(s_pip(e, k, gj, gi));
-                    if (has_cor) {
+                    if (need_uv_sram) {
                         const int gi_u = ng + ((li < icnt) ? (i0 + li) : (i0 + icnt));
                         const int gj_v = ng + ((lj < jcnt) ? (j0 + lj) : (j0 + jcnt));
                         s_u_t(lj, li) = static_cast<float>(s_u(e, k, gj, gi_u));
@@ -15194,7 +15197,7 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
                 });
                 team.team_barrier();
 
-                // Coalesced j-stride-1 compute & writeback into GaleLayout u_a / v_a!
+                // Coalesced j-stride-1 compute & writeback into FfslLayout u_a / v_a!
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, T * T), [&](int idx) {
                     const int lj = idx & 31;
                     const int li = idx >> 5;
@@ -15287,8 +15290,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
         const size_t shmem_33b =
             (3u + (has_moist ? 3u : 0u)) * FfslScratchF2D::shmem_size(TILE_N, TILE_N + 1);
         Kokkos::parallel_for(
-            "gale3d.provisional_w_thp_sram",
-            make_gale_trans_team_policy(nty16 * ntx16, shmem_33b),
+            "ffsl3d.provisional_w_thp_sram",
+            make_ffsl_trans_team_policy(nty16 * ntx16, shmem_33b),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                 const int tx   = team.league_rank() % ntx16;
                 const int ty   = team.league_rank() / ntx16;
@@ -15616,8 +15619,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
     }
 #else
     Kokkos::parallel_for(
-        "gale3d.provisional_uv_inplace",
-        make_gale_mixed_policy_2d(ny, nx),
+        "ffsl3d.provisional_uv_inplace",
+        make_ffsl_mixed_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             const int ip = (i + 1 == nx) ? 0 : (i + 1);
             const int jp = (j + 1 == ny) ? 0 : (j + 1);
@@ -15705,8 +15708,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
         });
     if (nz > 1) {
         Kokkos::parallel_for(
-            "gale3d.provisional_w_thp_inplace",
-            make_gale_mixed_policy_2d(ny, nx),
+            "ffsl3d.provisional_w_thp_inplace",
+            make_ffsl_mixed_policy_2d(ny, nx),
             KOKKOS_LAMBDA(int j, int i) {
                 const int gj = ng + j, gi = ng + i;
                 const uint8_t fm   = fmask(j, i);
@@ -15848,8 +15851,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
         const int nty16 = (ny + TILE_N - 1) / TILE_N;
         const size_t shmem_34 = FfslScratchD2D::shmem_size(TILE_N, TILE_N + 1);
         Kokkos::parallel_for(
-            "gale3d.fused_weak_div_rhs_sram",
-            make_gale_trans_team_policy(nty16 * ntx16, shmem_34),
+            "ffsl3d.fused_weak_div_rhs_sram",
+            make_ffsl_trans_team_policy(nty16 * ntx16, shmem_34),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                 const int tx   = team.league_rank() % ntx16;
                 const int ty   = team.league_rank() / ntx16;
@@ -16087,8 +16090,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
     }
 #else
     Kokkos::parallel_for(
-        "gale3d.fused_weak_div_rhs",
-        make_gale_mixed_policy_2d(ny, nx),
+        "ffsl3d.fused_weak_div_rhs",
+        make_ffsl_mixed_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             const int im = (i == 0) ? (nx - 1) : (i - 1);
             const int ip = (i + 1 == nx) ? 0 : (i + 1);
@@ -16245,9 +16248,9 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
     } else {
         // Alias dead dphi_diab_ slice as ext_r32 (-1.83 GiB NA VRAM, zero lifetime overlap:
         // dphi_diab_ was consumed in Step 2A and is dead until Step 6 rho_0f!).
-        GaleView3D<float> ext_r32;
+        FfslView3D<float> ext_r32;
         if (dphi_diab_.size() > 0 && sizeof(Real) == sizeof(float)) {
-            ext_r32 = GaleView3D<float>(
+            ext_r32 = FfslView3D<float>(
                 reinterpret_cast<float*>(dphi_diab_.data() + static_cast<size_t>(e) * nz * ny * nx),
                 ny, nx, nz);
         }
@@ -16261,7 +16264,7 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
             stats_.max_helm_rel_res = std::max(stats_.max_helm_rel_res, rel_res);
         } else {
             stats_.max_helm_rel_res = rel_res;
-            std::cerr << "[GALE-ERR] Non-finite Helmholtz residual at step=" << (step_counter_ + 1)
+            std::cerr << "[FFSL-ERR] Non-finite Helmholtz residual at step=" << (step_counter_ + 1)
                       << " ens=" << e << " (rel_res=" << rel_res << ")\n";
         }
     }
@@ -16289,8 +16292,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
         const int nty = (ny + FFSL_TRANS_TILE - 1) / FFSL_TRANS_TILE;
         const size_t shmem_5a = 3u * FfslScratchF2D::shmem_size(FFSL_TRANS_TILE, FFSL_TRANS_PAD);
         Kokkos::parallel_for(
-            "gale3d.backsub_uv_pi_sram",
-            make_gale_trans_team_policy(nz * nty * ntx, shmem_5a),
+            "ffsl3d.backsub_uv_pi_sram",
+            make_ffsl_trans_team_policy(nz * nty * ntx, shmem_5a),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                 constexpr int T = FFSL_TRANS_TILE;
                 const int rank = team.league_rank();
@@ -16392,8 +16395,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
     }
 #else
     Kokkos::parallel_for(
-        "gale3d.backsub_uv_pi",
-        make_gale_mixed_policy_2d(ny, nx),
+        "ffsl3d.backsub_uv_pi",
+        make_ffsl_mixed_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             const int ip = (i + 1 == nx) ? 0 : (i + 1);
             const int jp = (j + 1 == ny) ? 0 : (j + 1);
@@ -16454,8 +16457,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
     // Enforce periodic / open boundary faces for u and v, record boundary u_mid / v_mid,
     // and zero the 1-word device om_viol flag (0 extra kernel launch!)
     Kokkos::parallel_for(
-        "gale3d.uv_bdry_faces",
-        make_gale_policy_2d(ny, nz),
+        "ffsl3d.uv_bdry_faces",
+        make_ffsl_policy_2d(ny, nz),
         KOKKOS_LAMBDA(int j, int k) {
             if (j == 0 && k == 0) d_dyn5(2) = 0;
             const int gj = ng + j;
@@ -16477,7 +16480,7 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
             }
         });
     Kokkos::parallel_for(
-        "gale3d.v_bdry_faces",
+        "ffsl3d.v_bdry_faces",
         Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>({0, 0}, {nx, nz}),
         KOKKOS_LAMBDA(int i, int k) {
             const int gi = ng + i;
@@ -16508,8 +16511,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
         const int nty16 = (ny + TILE_N - 1) / TILE_N;
         const size_t shmem_5b = 3u * FfslScratchF2D::shmem_size(TILE_N, TILE_N + 1);
         Kokkos::parallel_for(
-            "gale3d.backsub_w_thp_sram",
-            make_gale_trans_team_policy(nty16 * ntx16, shmem_5b),
+            "ffsl3d.backsub_w_thp_sram",
+            make_ffsl_trans_team_policy(nty16 * ntx16, shmem_5b),
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                 const int tx   = team.league_rank() % ntx16;
                 const int ty   = team.league_rank() / ntx16;
@@ -16834,8 +16837,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
     }
 #else
     Kokkos::parallel_for(
-        "gale3d.backsub_w_thp",
-        make_gale_mixed_policy_2d(ny, nx),
+        "ffsl3d.backsub_w_thp",
+        make_ffsl_mixed_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             const int gj = ng + j;
             const int gi = ng + i;
@@ -17074,7 +17077,7 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
         } else {
             if (can_save_rho0f) {
                 Kokkos::parallel_for(
-                    "gale3d.save_rho0f_dry_smoke",
+                    "ffsl3d.save_rho0f_dry_smoke",
                     make_policy_3d({0, 0, 0}, {nz, ny, nx}),
                     KOKKOS_LAMBDA(int k, int j, int i) {
                         rho_0f(k, j, i) = static_cast<float>(rdry(e, k, j, i));
@@ -17090,8 +17093,8 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
             }
             if (has_smoke) {
                 Kokkos::parallel_for(
-                    "gale3d.save_rho3f_dry_smoke",
-                    make_gale_policy_3d(ny, nx, nz),
+                    "ffsl3d.save_rho3f_dry_smoke",
+                    make_ffsl_policy_3d(ny, nx, nz),
                     KOKKOS_LAMBDA(int j, int i, int k) {
                         phi_a(j, i, k) = static_cast<Real>(rho_3d(j, i, k));
                     });
@@ -17112,11 +17115,11 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
 
         // FFSL-1: Zero-VRAM 4-Scalar Batched 16x16xK Active-Tile Hydrometeor & Optional v5 Tracer Transport!
         // rhs_ (rho_3d) is now 100% free -> transpose rho_2d -> FP32 LayoutRight rho_2f in rhs_,
-        // freeing dphi_ as 4th GaleLayout FP32 scratch buffer hb1!
+        // freeing dphi_ as 4th FfslLayout FP32 scratch buffer hb1!
         if (has_moist || has_smoke) {
             RightView3DUnmanaged<float> rho_2f(reinterpret_cast<float*>(rhs_.data()), nz, ny, nx);
             transpose_rho2d_to_rho2f_right_dev(ny, nx, nz, rho_2d, rho_2f);
-            GaleView3DUnmanaged<float> hb1(reinterpret_cast<float*>(dphi_.data()), ny, nx, nz);
+            FfslView3DUnmanaged<float> hb1(reinterpret_cast<float*>(dphi_.data()), ny, nx, nz);
 
             if (has_moist) {
                 advect_hydro_quad_tiled_dev(
@@ -17244,7 +17247,7 @@ void Gale3DDycore::step_member_dynamics_body(State& state, int e, double dt, boo
     prof.ms_step6_ffsl += prof_lap_ms(prof_on, t_lap);
 }
 
-GaleCompressionStats Gale3DDycore::run_tucker_qdeim_audit(const State& state, int ens_idx) {
+FfslCompressionStats Ffsl3DDycore::run_tucker_qdeim_audit(const State& state, int ens_idx) {
     const int nx = grid_.cfg.nx;
     const int ny = grid_.cfg.ny;
     const int nz = grid_.cfg.nz;
@@ -17278,7 +17281,7 @@ GaleCompressionStats Gale3DDycore::run_tucker_qdeim_audit(const State& state, in
     auto h_land = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.land_mask);
     auto h_topo = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, grid_.h_topo);
 
-    GaleCompressionStats cstats;
+    FfslCompressionStats cstats;
     double weighted_active_cols = 0.0;
     double weighted_total_cols  = 0.0;
 
@@ -17530,7 +17533,7 @@ GaleCompressionStats Gale3DDycore::run_tucker_qdeim_audit(const State& state, in
     return cstats;
 }
 
-void Gale3DDycore::sync_qdeim_to_device() {
+void Ffsl3DDycore::sync_qdeim_to_device() {
     const int nx = grid_.cfg.nx;
     const int ny = grid_.cfg.ny;
     const int nz = grid_.cfg.nz;
@@ -17582,13 +17585,13 @@ void Gale3DDycore::sync_qdeim_to_device() {
     if (tot_samp <= 0) return;
 
     if (static_cast<int>(d_qdeim_samp_j_.extent(0)) != tot_samp) {
-        d_qdeim_samp_j_   = View1D<int>("gale3d.qdeim_sj", tot_samp);
-        d_qdeim_samp_i_   = View1D<int>("gale3d.qdeim_si", tot_samp);
-        d_qdeim_rad_samp_ = View2D<double>("gale3d.qdeim_rad_samp", tot_samp, nz);
-        d_qdeim_sfc_samp_ = View2D<double>("gale3d.qdeim_sfc_samp", tot_samp, 4);
+        d_qdeim_samp_j_   = View1D<int>("ffsl3d.qdeim_sj", tot_samp);
+        d_qdeim_samp_i_   = View1D<int>("ffsl3d.qdeim_si", tot_samp);
+        d_qdeim_rad_samp_ = View2D<double>("ffsl3d.qdeim_rad_samp", tot_samp, nz);
+        d_qdeim_sfc_samp_ = View2D<double>("ffsl3d.qdeim_sfc_samp", tot_samp, 4);
     }
     if (d_qdeim_proj_.extent(0) != tot_proj) {
-        d_qdeim_proj_ = View1D<double>("gale3d.qdeim_proj", tot_proj);
+        d_qdeim_proj_ = View1D<double>("ffsl3d.qdeim_proj", tot_proj);
     }
 
     auto h_sj = Kokkos::create_mirror_view(d_qdeim_samp_j_);
@@ -17620,7 +17623,7 @@ void Gale3DDycore::sync_qdeim_to_device() {
     (void)n_tiles;
 }
 
-double Gale3DDycore::effective_rad_dt(double sim_time_s) const {
+double Ffsl3DDycore::effective_rad_dt(double sim_time_s) const {
     if (!rad_initialized_ || !has_latlon_bounds_ || mcfg_.rad_dt >= 600.0) {
         return mcfg_.rad_dt;
     }
@@ -17662,7 +17665,7 @@ double Gale3DDycore::effective_rad_dt(double sim_time_s) const {
     return (max_mu0 <= -0.02) ? 600.0 : mcfg_.rad_dt;
 }
 
-void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
+void Ffsl3DDycore::step_qdeim_radiation(State& state, double dt) {
     if (!mcfg_.enable_radiation) return;
 
     const double eff_rad_dt = effective_rad_dt(state.sim_time_s);
@@ -17769,7 +17772,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
         if (use_rad2) {
             constexpr Real p0_r = static_cast<Real>(phys::p0);
             Kokkos::parallel_for(
-                "gale3d.rad_gate_2x2",
+                "ffsl3d.rad_gate_2x2",
                 make_policy_3d({0, 0, 0}, {ne, nq_y, nq_x}),
                 KOKKOS_LAMBDA(int e, int qj, int qi) {
                     const int j0 = 2 * qj;
@@ -17965,7 +17968,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
             const size_t rad_smem_bytes = echo::radiation::rad_smem_team_bytes(nz, rad_ts);
             auto rad_policy = echo::radiation::make_rad_smem_team_policy(n_teams, nz, rad_ts);
             Kokkos::parallel_for(
-                "gale3d.rad_full_cols_smem",
+                "ffsl3d.rad_full_cols_smem",
                 rad_policy,
                 KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                     Real* smem_ptr = static_cast<Real*>(team.team_scratch(0).get_shmem(rad_smem_bytes));
@@ -17992,7 +17995,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                             const int t_idx = (j / TILE_N) * nt_x + (i / TILE_N);
                             if (d_clr(t_idx) != 0u) continue;
                         }
-                        Gale3DRadColumnDev col{
+                        Ffsl3DRadColumnDev col{
                             e, ng + j, ng + i, -1, has_2cat, has_3mom, has_3mom_c2, has_smoke_rad, use_snow_age,
                             v_thp, v_pip, v_qv, v_qc, v_nc, v_qr, v_nr, v_qi, v_qir, v_bir, v_ni, v_tke,
                             v_qi2, v_qir2, v_bir2, v_ni2, v_zi1, v_zi2, v_qsmk,
@@ -18011,7 +18014,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             Kokkos::RangePolicy<ExecSpace, int64_t, Kokkos::LaunchBounds<128, 4>> rad_pol(0, n_total_rad);
             Kokkos::parallel_for(
-                "gale3d.rad_full_cols_64_phased",
+                "ffsl3d.rad_full_cols_64_phased",
                 rad_pol,
                 KOKKOS_LAMBDA(int64_t idx) {
                     const int phase    = static_cast<int>(idx / n_per_phase);
@@ -18031,7 +18034,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         const int t_idx = (j / TILE_N) * nt_x + (i / TILE_N);
                         if (d_clr(t_idx) != 0u) return;
                     }
-                    Gale3DRadColumnDev col{
+                    Ffsl3DRadColumnDev col{
                         e, ng + j, ng + i, -1, has_2cat, has_3mom, has_3mom_c2, has_smoke_rad, use_snow_age,
                         v_thp, v_pip, v_qv, v_qc, v_nc, v_qr, v_nr, v_qi, v_qir, v_bir, v_ni, v_tke,
                         v_qi2, v_qir2, v_bir2, v_ni2, v_zi1, v_zi2, v_qsmk,
@@ -18044,7 +18047,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                 });
 #else
             Kokkos::parallel_for(
-                "gale3d.rad_full_cols_64",
+                "ffsl3d.rad_full_cols_64",
                 make_policy_3d({0, 0, 0}, {ne, ny, nx}),
                 KOKKOS_LAMBDA(int e, int j, int i) {
                     if (use_rad2 && (((j & 1) != 0) || ((i & 1) != 0)) && j < ny2 && i < nx2) {
@@ -18055,7 +18058,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         const int t_idx = (j / TILE_N) * nt_x + (i / TILE_N);
                         if (d_clr(t_idx) != 0u) return;
                     }
-                    Gale3DRadColumnDev col{
+                    Ffsl3DRadColumnDev col{
                         e, ng + j, ng + i, -1, has_2cat, has_3mom, has_3mom_c2, has_smoke_rad, use_snow_age,
                         v_thp, v_pip, v_qv, v_qc, v_nc, v_qr, v_nr, v_qi, v_qir, v_bir, v_ni, v_tke,
                         v_qi2, v_qir2, v_bir2, v_ni2, v_zi1, v_zi2, v_qsmk,
@@ -18069,7 +18072,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
 #endif
         } else {
             Kokkos::parallel_for(
-                "gale3d.rad_full_cols",
+                "ffsl3d.rad_full_cols",
                 make_policy_3d({0, 0, 0}, {ne, ny, nx}),
                 KOKKOS_LAMBDA(int e, int j, int i) {
                     if (use_rad2 && (((j & 1) != 0) || ((i & 1) != 0)) && j < ny2 && i < nx2) {
@@ -18080,7 +18083,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                         const int t_idx = (j / TILE_N) * nt_x + (i / TILE_N);
                         if (d_clr(t_idx) != 0u) return;
                     }
-                    Gale3DRadColumnDev col{
+                    Ffsl3DRadColumnDev col{
                         e, ng + j, ng + i, -1, has_2cat, has_3mom, has_3mom_c2, has_smoke_rad, use_snow_age,
                         v_thp, v_pip, v_qv, v_qc, v_nc, v_qr, v_nr, v_qi, v_qir, v_bir, v_ni, v_tke,
                         v_qi2, v_qir2, v_bir2, v_ni2, v_zi1, v_zi2, v_qsmk,
@@ -18099,7 +18102,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
         // lw_net, and 3D topographic slope/sky_view (strictly 0.0 diff on non-smooth quads!).
         if (use_rad2) {
             Kokkos::parallel_for(
-                "gale3d.rad_interp_2x2",
+                "ffsl3d.rad_interp_2x2",
                 make_policy_3d({0, 0, 0}, {ne, nq_y, nq_x}),
                 KOKKOS_LAMBDA(int e, int qj, int qi) {
                     const int qidx = (e * nq_y + qj) * nq_x + qi;
@@ -18240,7 +18243,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                 const size_t qrad_smem_bytes = echo::radiation::rad_smem_team_bytes(nz, rad_ts);
                 auto qrad_policy = echo::radiation::make_rad_smem_team_policy(n_qteams, nz, rad_ts);
                 Kokkos::parallel_for(
-                    "gale3d.rad_qdeim_samples_smem",
+                    "ffsl3d.rad_qdeim_samples_smem",
                     qrad_policy,
                     KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                         Real* smem_ptr = static_cast<Real*>(team.team_scratch(0).get_shmem(qrad_smem_bytes));
@@ -18252,7 +18255,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                             if (q >= n_qsamp) break;
                             const int gj = ng + d_sj(q);
                             const int gi = ng + d_si(q);
-                            Gale3DRadColumnDev col{
+                            Ffsl3DRadColumnDev col{
                                 0, gj, gi, q, has_2cat, has_3mom, has_3mom_c2, has_smoke_rad, use_snow_age,
                                 v_thp, v_pip, v_qv, v_qc, v_nc, v_qr, v_nr, v_qi, v_qir, v_bir, v_ni, v_tke,
                                 v_qi2, v_qir2, v_bir2, v_ni2, v_zi1, v_zi2, v_qsmk,
@@ -18269,12 +18272,12 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
 #endif
             if (nz <= 64) {
                 Kokkos::parallel_for(
-                    "gale3d.rad_qdeim_samples_64",
+                    "ffsl3d.rad_qdeim_samples_64",
                     Kokkos::RangePolicy<ExecSpace>(0, n_qsamp),
                     KOKKOS_LAMBDA(int q) {
                         const int gj = ng + d_sj(q);
                         const int gi = ng + d_si(q);
-                        Gale3DRadColumnDev col{
+                        Ffsl3DRadColumnDev col{
                             0, gj, gi, q, has_2cat, has_3mom, has_3mom_c2, has_smoke_rad, use_snow_age,
                             v_thp, v_pip, v_qv, v_qc, v_nc, v_qr, v_nr, v_qi, v_qir, v_bir, v_ni, v_tke,
                             v_qi2, v_qir2, v_bir2, v_ni2, v_zi1, v_zi2, v_qsmk,
@@ -18287,12 +18290,12 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
                     });
             } else {
                 Kokkos::parallel_for(
-                    "gale3d.rad_qdeim_samples",
+                    "ffsl3d.rad_qdeim_samples",
                     Kokkos::RangePolicy<ExecSpace>(0, n_qsamp),
                     KOKKOS_LAMBDA(int q) {
                         const int gj = ng + d_sj(q);
                         const int gi = ng + d_si(q);
-                        Gale3DRadColumnDev col{
+                        Ffsl3DRadColumnDev col{
                             0, gj, gi, q, has_2cat, has_3mom, has_3mom_c2, has_smoke_rad, use_snow_age,
                             v_thp, v_pip, v_qv, v_qc, v_nc, v_qr, v_nr, v_qi, v_qir, v_bir, v_ni, v_tke,
                             v_qi2, v_qir2, v_bir2, v_ni2, v_zi1, v_zi2, v_qsmk,
@@ -18307,7 +18310,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
             }
 
             Kokkos::parallel_for(
-                "gale3d.rad_qdeim_project",
+                "ffsl3d.rad_qdeim_project",
                 Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>({0, 0}, {ny, nx}),
                 KOKKOS_LAMBDA(int j, int i) {
                     const int t_idx = (j / TILE_N) * nt_x + (i / TILE_N);
@@ -18384,7 +18387,7 @@ void Gale3DDycore::step_qdeim_radiation(State& state, double dt) {
     }
 }
 
-void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_diag,
+void Ffsl3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_diag,
                                          const echo::ensemble::SPPFields* spp) {
     if (!mcfg_.enable_microphysics) {
         stats_.wet_p3_cell_frac = 0.0;
@@ -18471,7 +18474,7 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
     auto h2_2d      = helm_.h2_2d;
 
     Kokkos::parallel_for(
-        "gale3d.p3_mark_wet_cols",
+        "ffsl3d.p3_mark_wet_cols",
         make_policy_3d({0, 0, 0}, {ne, ny, nx}),
         KOKKOS_LAMBDA(int e, int j_loc, int i_loc) {
             const int gj = ng + j_loc;
@@ -18554,12 +18557,12 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
     auto p3_counts   = d_p3_counts_;
 
     Kokkos::parallel_for(
-        "gale3d.p3_zero_counts",
+        "ffsl3d.p3_zero_counts",
         Kokkos::RangePolicy<ExecSpace>(0, 2),
         KOKKOS_LAMBDA(int idx) { p3_counts(idx) = 0; });
 
     Kokkos::parallel_for(
-        "gale3d.p3_compact_wet_strips_dev",
+        "ffsl3d.p3_compact_wet_strips_dev",
         Kokkos::RangePolicy<ExecSpace, int64_t>(0, n_strips),
         KOKKOS_LAMBDA(int64_t sidx) {
             const int sx    = static_cast<int>(sidx % n_strips_x64);
@@ -18599,7 +18602,7 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
 
             if (enable_2cat) {
                 Kokkos::parallel_for(
-                    "gale3d.p3_smem_persistent_2cat", p3_tpol,
+                    "ffsl3d.p3_smem_persistent_2cat", p3_tpol,
                     KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                         const int n_ws = p3_counts(0);
                         if (team.league_rank() >= n_ws) return;
@@ -18618,7 +18621,7 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
                                 if ((col_flags(cidx) & static_cast<uint8_t>(1u)) == 0u) continue;
                                 const int gj = ng + j_loc;
                                 const int gi = ng + i_loc;
-                                Gale3DP3Column col{
+                                Ffsl3DP3Column col{
                                     e, j_loc, i_loc, gj, gi, accum_snow, false, false, spp_v,
                                     thp, pip, w,
                                     qv, qc, nc, qr, nr, qi, qir, bir, ni,
@@ -18640,7 +18643,7 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
                     });
             } else {
                 Kokkos::parallel_for(
-                    "gale3d.p3_smem_persistent", p3_tpol,
+                    "ffsl3d.p3_smem_persistent", p3_tpol,
                     KOKKOS_LAMBDA(const Kokkos::TeamPolicy<ExecSpace>::member_type& team) {
                         const int n_ws = p3_counts(0);
                         if (team.league_rank() >= n_ws) return;
@@ -18659,7 +18662,7 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
                                 if ((col_flags(cidx) & static_cast<uint8_t>(1u)) == 0u) continue;
                                 const int gj = ng + j_loc;
                                 const int gi = ng + i_loc;
-                                Gale3DP3Column col{
+                                Ffsl3DP3Column col{
                                     e, j_loc, i_loc, gj, gi, accum_snow, false, false, spp_v,
                                     thp, pip, w,
                                     qv, qc, nc, qr, nr, qi, qir, bir, ni,
@@ -18686,14 +18689,14 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
             const int stride_strips = max_teams;
             const int p3_mode = (enable_2cat ? 1 : 0) | (enable_3mom ? 2 : 0) | (enable_smoke ? 4 : 0);
             switch (p3_mode) {
-                case 0: dispatch_gale3d_p3_strips<false, false, false>("gale3d.p3_persistent_fb", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-                case 1: dispatch_gale3d_p3_strips<true,  false, false>("gale3d.p3_persistent_fb_2cat", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-                case 2: dispatch_gale3d_p3_strips<false, true,  false>("gale3d.p3_persistent_fb_3m", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-                case 3: dispatch_gale3d_p3_strips<true,  true,  false>("gale3d.p3_persistent_fb_2cat_3m", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-                case 4: dispatch_gale3d_p3_strips<false, false, true >("gale3d.p3_persistent_fb_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-                case 5: dispatch_gale3d_p3_strips<true,  false, true >("gale3d.p3_persistent_fb_2cat_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-                case 6: dispatch_gale3d_p3_strips<false, true,  true >("gale3d.p3_persistent_fb_3m_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-                default: dispatch_gale3d_p3_strips<true, true,  true >("gale3d.p3_persistent_fb_2cat_3m_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 0: dispatch_ffsl3d_p3_strips<false, false, false>("ffsl3d.p3_persistent_fb", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 1: dispatch_ffsl3d_p3_strips<true,  false, false>("ffsl3d.p3_persistent_fb_2cat", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 2: dispatch_ffsl3d_p3_strips<false, true,  false>("ffsl3d.p3_persistent_fb_3m", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 3: dispatch_ffsl3d_p3_strips<true,  true,  false>("ffsl3d.p3_persistent_fb_2cat_3m", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 4: dispatch_ffsl3d_p3_strips<false, false, true >("ffsl3d.p3_persistent_fb_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 5: dispatch_ffsl3d_p3_strips<true,  false, true >("ffsl3d.p3_persistent_fb_2cat_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                case 6: dispatch_ffsl3d_p3_strips<false, true,  true >("ffsl3d.p3_persistent_fb_3m_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+                default: dispatch_ffsl3d_p3_strips<true, true,  true >("ffsl3d.p3_persistent_fb_2cat_3m_smk", n_launch, stride_strips, true, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
             }
         }
         if (update_diag) {
@@ -18714,14 +18717,14 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
         const int64_t n_launch = static_cast<int64_t>(n_wet_strips) * 32;
         const int p3_mode = (enable_2cat ? 1 : 0) | (enable_3mom ? 2 : 0) | (enable_smoke ? 4 : 0);
         switch (p3_mode) {
-            case 0: dispatch_gale3d_p3_strips<false, false, false>("gale3d.p3_compacted_launch", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-            case 1: dispatch_gale3d_p3_strips<true,  false, false>("gale3d.p3_compacted_launch_2cat", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-            case 2: dispatch_gale3d_p3_strips<false, true,  false>("gale3d.p3_compacted_launch_3m", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-            case 3: dispatch_gale3d_p3_strips<true,  true,  false>("gale3d.p3_compacted_launch_2cat_3m", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-            case 4: dispatch_gale3d_p3_strips<false, false, true >("gale3d.p3_compacted_launch_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-            case 5: dispatch_gale3d_p3_strips<true,  false, true >("gale3d.p3_compacted_launch_2cat_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-            case 6: dispatch_gale3d_p3_strips<false, true,  true >("gale3d.p3_compacted_launch_3m_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
-            default: dispatch_gale3d_p3_strips<true, true,  true >("gale3d.p3_compacted_launch_2cat_3m_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 0: dispatch_ffsl3d_p3_strips<false, false, false>("ffsl3d.p3_compacted_launch", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 1: dispatch_ffsl3d_p3_strips<true,  false, false>("ffsl3d.p3_compacted_launch_2cat", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 2: dispatch_ffsl3d_p3_strips<false, true,  false>("ffsl3d.p3_compacted_launch_3m", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 3: dispatch_ffsl3d_p3_strips<true,  true,  false>("ffsl3d.p3_compacted_launch_2cat_3m", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 4: dispatch_ffsl3d_p3_strips<false, false, true >("ffsl3d.p3_compacted_launch_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 5: dispatch_ffsl3d_p3_strips<true,  false, true >("ffsl3d.p3_compacted_launch_2cat_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            case 6: dispatch_ffsl3d_p3_strips<false, true,  true >("ffsl3d.p3_compacted_launch_3m_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
+            default: dispatch_ffsl3d_p3_strips<true, true,  true >("ffsl3d.p3_compacted_launch_2cat_3m_smk", n_launch, n_wet_strips, false, ne, nx, ny64, n_strips_x64, nx64, nz, ng, dt, enable_ice, nc0, n_sub, smoke_ccn_fb, accum_snow, has_smoke_dep, use_spp, spp_v, sed_step, p3_counts, strip_queue, col_flags, thp, pip, w, qv, qc, nc, qr, nr, qi, qir, bir, ni, qi2, qir2, bir2, ni2, zi1, zi2, q_smoke, pr_rain, pr_ice, step_pr_rain, step_pr_ice, smoke_wet_dep, smoke_dry_dep, land_mask, th_bar, pi_bar, dz_s, rdry); break;
         }
     }
 #endif
@@ -18732,8 +18735,8 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
         auto qcm = qcond_tile_mask_;
         const uint8_t full_mask = enable_2cat ? static_cast<uint8_t>(14u) : static_cast<uint8_t>(6u);
         Kokkos::parallel_for(
-            "gale3d.p3_build_qcond_mask",
-            make_gale_policy_2d(nt_y_, nt_x_),
+            "ffsl3d.p3_build_qcond_mask",
+            make_ffsl_policy_2d(nt_y_, nt_x_),
             KOKKOS_LAMBDA(int ty, int tx) {
                 const int j0 = ty * TILE_N;
                 const int i0 = tx * TILE_N;
@@ -18755,7 +18758,7 @@ void Gale3DDycore::step_wet_compacted_p3(State& state, double dt, bool update_di
     }
 }
 
-void Gale3DDycore::apply_diabatic_exner_coupling(State& state) {
+void Ffsl3DDycore::apply_diabatic_exner_coupling(State& state) {
     if (dphi_diab_.size() == 0) return;
     const int ne = grid_.cfg.n_ens;
     const int nz = grid_.cfg.nz;
@@ -18782,7 +18785,7 @@ void Gale3DDycore::apply_diabatic_exner_coupling(State& state) {
         RightView3DUnmanaged<Real> th_pre1(thp_buf_.data(), nz, ny, nx);
         RightView3DUnmanaged<Real> qv_pre1(phi_adv_.data(), nz, ny, nx);
         Kokkos::parallel_for(
-            "gale3d.diabatic_exner_coupling_1",
+            "ffsl3d.diabatic_exner_coupling_1",
             make_policy_3d({0, 0, 0}, {nz, ny, nx}),
             KOKKOS_LAMBDA(int k, int j, int i) {
                 const int gj = ng + j;
@@ -18807,7 +18810,7 @@ void Gale3DDycore::apply_diabatic_exner_coupling(State& state) {
         auto th_pre = thp_pre_;
         auto qv_pre = qv_pre_;
         Kokkos::parallel_for(
-            "gale3d.diabatic_exner_coupling",
+            "ffsl3d.diabatic_exner_coupling",
             make_policy_4d({0, 0, 0, 0}, {ne, nz, ny, nx}),
             KOKKOS_LAMBDA(int e, int k, int j, int i) {
                 const int gj = ng + j;
@@ -18832,7 +18835,7 @@ void Gale3DDycore::apply_diabatic_exner_coupling(State& state) {
     dphi_diab_pending_ = true;
 }
 
-void Gale3DDycore::apply_davies_lbc(State& state, double dt) {
+void Ffsl3DDycore::apply_davies_lbc(State& state, double dt) {
     const bool active = state.lbc.active &&
                         (grid_.cfg.bc_x == BoundaryType::Davies || grid_.cfg.bc_y == BoundaryType::Davies) &&
                         (mcfg_.davies_tau > 0.0);
@@ -18903,8 +18906,8 @@ void Gale3DDycore::apply_davies_lbc(State& state, double dt) {
     const int ny_lo = use_dy ? std::max(wy, ny - wy) : ny;
 
     const char* strip_labels[4] = {
-        "gale3d.davies_west", "gale3d.davies_east",
-        "gale3d.davies_south", "gale3d.davies_north"
+        "ffsl3d.davies_west", "ffsl3d.davies_east",
+        "ffsl3d.davies_south", "ffsl3d.davies_north"
     };
     const int strip_j0[4] = {0,     0,     0,  ny_lo};
     const int strip_j1[4] = {ny,    ny,    wy, ny};
@@ -19089,7 +19092,7 @@ void Gale3DDycore::apply_davies_lbc(State& state, double dt) {
     }
 }
 
-void Gale3DDycore::ensure_dct2_tables(int req_nmx, int req_nmy, int req_nfields) {
+void Ffsl3DDycore::ensure_dct2_tables(int req_nmx, int req_nmy, int req_nfields) {
     const int nx = grid_.cfg.nx;
     const int ny = grid_.cfg.ny;
     const int nz = grid_.cfg.nz;
@@ -19119,8 +19122,8 @@ void Gale3DDycore::ensure_dct2_tables(int req_nmx, int req_nmy, int req_nfields)
     const bool per_y = (grid_.cfg.bc_y == BoundaryType::Periodic);
 
     if (domain_changed || cap_mx != dct_cap_mx_ || d_nudge_cx_.size() == 0 || d_nudge_cx_u_.size() == 0) {
-        d_nudge_cx_   = View2D<double>("gale3d.nudge_cx", cap_mx, nx);
-        d_nudge_cx_u_ = View2D<double>("gale3d.nudge_cx_u", cap_mx, nx + 1);
+        d_nudge_cx_   = View2D<double>("ffsl3d.nudge_cx", cap_mx, nx);
+        d_nudge_cx_u_ = View2D<double>("ffsl3d.nudge_cx_u", cap_mx, nx + 1);
         auto h_cx   = Kokkos::create_mirror_view(d_nudge_cx_);
         auto h_cx_u = Kokkos::create_mirror_view(d_nudge_cx_u_);
         for (int mx = 0; mx < cap_mx; ++mx) {
@@ -19141,8 +19144,8 @@ void Gale3DDycore::ensure_dct2_tables(int req_nmx, int req_nmy, int req_nfields)
         ExecSpace().fence();
     }
     if (domain_changed || cap_my != dct_cap_my_ || d_nudge_cy_.size() == 0 || d_nudge_cy_v_.size() == 0) {
-        d_nudge_cy_   = View2D<double>("gale3d.nudge_cy", cap_my, ny);
-        d_nudge_cy_v_ = View2D<double>("gale3d.nudge_cy_v", cap_my, ny + 1);
+        d_nudge_cy_   = View2D<double>("ffsl3d.nudge_cy", cap_my, ny);
+        d_nudge_cy_v_ = View2D<double>("ffsl3d.nudge_cy_v", cap_my, ny + 1);
         auto h_cy   = Kokkos::create_mirror_view(d_nudge_cy_);
         auto h_cy_v = Kokkos::create_mirror_view(d_nudge_cy_v_);
         for (int my = 0; my < cap_my; ++my) {
@@ -19163,16 +19166,16 @@ void Gale3DDycore::ensure_dct2_tables(int req_nmx, int req_nmy, int req_nfields)
         ExecSpace().fence();
     }
     if (cap_my != dct_cap_my_ || d_nudge_tmp_y_.size() == 0) {
-        d_nudge_tmp_y_ = View3D<double>("gale3d.nudge_tmp_y", nz, cap_my, nx);
+        d_nudge_tmp_y_ = View3D<double>("ffsl3d.nudge_tmp_y", nz, cap_my, nx);
     }
     if (cap_mx != dct_cap_mx_ || cap_my != dct_cap_my_ || cap_nf != dct_cap_fields_ || d_nudge_coeff_.size() == 0) {
-        d_nudge_coeff_ = View4D<double>("gale3d.nudge_coeff", cap_nf, nz, cap_my, cap_mx);
+        d_nudge_coeff_ = View4D<double>("ffsl3d.nudge_coeff", cap_nf, nz, cap_my, cap_mx);
     }
     if (cap_my != dct_cap_my_ || cap_nf != dct_cap_fields_ || d_nudge_row_x_.size() == 0) {
-        d_nudge_row_x_ = View4D<float>("gale3d.nudge_row_x", cap_nf, nz, cap_my, nx);
+        d_nudge_row_x_ = View4D<float>("ffsl3d.nudge_row_x", cap_nf, nz, cap_my, nx);
     }
     if (cap_my != dct_cap_my_ || d_nudge_row_u_.size() == 0) {
-        d_nudge_row_u_ = View3D<float>("gale3d.nudge_row_u", nz, cap_my, nx + 1);
+        d_nudge_row_u_ = View3D<float>("ffsl3d.nudge_row_u", nz, cap_my, nx + 1);
     }
     dct_cap_mx_     = cap_mx;
     dct_cap_my_     = cap_my;
@@ -19183,7 +19186,7 @@ void Gale3DDycore::ensure_dct2_tables(int req_nmx, int req_nmy, int req_nfields)
     dct_cached_js0_ = js0;
 }
 
-void Gale3DDycore::apply_spectral_nudging(State& state, double dt) {
+void Ffsl3DDycore::apply_spectral_nudging(State& state, double dt) {
     const double tau_s = (spec_nudge_tau_s_ > 0.0) ? spec_nudge_tau_s_ : mcfg_.spectral_nudge_tau;
     if (!mcfg_.enable_spectral_nudging || !state.lbc.active ||
         tau_s <= 0.0 || mcfg_.spectral_nudge_wavelength_m <= 0.0) {
@@ -19269,7 +19272,7 @@ void Gale3DDycore::apply_spectral_nudging(State& state, double dt) {
         for (int field = 0; field < 3; ++field) {
             if (nsx_loc > 0 && nsy_loc > 0) {
                 Kokkos::parallel_for(
-                    "gale3d.nudge_dct_y",
+                    "ffsl3d.nudge_dct_y",
                     make_policy_3d({k_start, 0, 0}, {nz, nmy, nsx_loc}),
                     KOKKOS_LAMBDA(int k, int my, int is_l) {
                         const int is_g = is_beg + is_l;
@@ -19340,7 +19343,7 @@ void Gale3DDycore::apply_spectral_nudging(State& state, double dt) {
         // AUX-P8c + W2.4: Fused Pass 4 for (thp, u, v) starting at k_start (> 1400 m) with FP32 sinf!
         // Shares g_zs, g_htopo, and Cy/Cy_v loads across all 3 fields & all ensemble members!
         Kokkos::parallel_for(
-            "gale3d.nudge_apply_fused",
+            "ffsl3d.nudge_apply_fused",
             make_policy_3d({k_start, 0, 0}, {nz, ny + 1, nx + 1}),
             KOKKOS_LAMBDA(int k, int j, int i) {
                 const bool in_j = (j < ny);
@@ -19414,7 +19417,7 @@ void Gale3DDycore::apply_spectral_nudging(State& state, double dt) {
     }
 }
 
-void Gale3DDycore::apply_large_scale_blend(State& state, const State& parent,
+void Ffsl3DDycore::apply_large_scale_blend(State& state, const State& parent,
                                            double alpha_blend,
                                            double lambda_lo_m,
                                            double lambda_hi_m) {
@@ -19499,7 +19502,7 @@ void Gale3DDycore::apply_large_scale_blend(State& state, const State& parent,
     for (int field = 0; field < nfields; ++field) {
         if (nsx_loc > 0 && nsy_loc > 0) {
             Kokkos::parallel_for(
-                "gale3d.blend_dct_y",
+                "ffsl3d.blend_dct_y",
                 make_policy_3d({k_start, 0, 0}, {nz, nmy, nsx_loc}),
                 KOKKOS_LAMBDA(int k, int my, int is_l) {
                     const int is_g = is_beg + is_l;
@@ -19556,7 +19559,7 @@ void Gale3DDycore::apply_large_scale_blend(State& state, const State& parent,
     // Apply identical mean-preserving large-scale increment to all ensemble members e = 0..ne-1
     // with vertical PBL protection W_z = 0 (z_agl <= 1.5 km) -> sin^2 -> 1.0 (z_agl >= 3.0 km)
     Kokkos::parallel_for(
-        "gale3d.blend_apply_fused",
+        "ffsl3d.blend_apply_fused",
         make_policy_3d({k_start, 0, 0}, {nz, ny + 1, nx + 1}),
         KOKKOS_LAMBDA(int k, int j, int i) {
             const bool in_j = (j < ny);
@@ -19645,12 +19648,12 @@ void Gale3DDycore::apply_large_scale_blend(State& state, const State& parent,
     if (has_moist) bc::fill_scalar_halos(state.qv, grid_.cfg);
 }
 
-void Gale3DDycore::step(State& state, double dt_override) {
+void Ffsl3DDycore::step(State& state, double dt_override) {
     step_impl(state, dt_override, false);
 }
 
-void Gale3DDycore::step_impl(State& state, double dt_override, bool force_diag) {
-    auto& prof = gale_profiler();
+void Ffsl3DDycore::step_impl(State& state, double dt_override, bool force_diag) {
+    auto& prof = ffsl_profiler();
     const bool prof_on = prof.enabled;
     if (prof_on) Kokkos::fence();
     const auto t0 = std::chrono::steady_clock::now();
@@ -19804,7 +19807,7 @@ void Gale3DDycore::step_impl(State& state, double dt_override, bool force_diag) 
             RightView3DUnmanaged<Real> th_pre1(thp_buf_.data(), nz, ny, nx);
             RightView3DUnmanaged<Real> qv_pre1(phi_adv_.data(), nz, ny, nx);
             Kokkos::parallel_for(
-                "gale3d.save_pre_phys_1",
+                "ffsl3d.save_pre_phys_1",
                 make_policy_3d({0, 0, 0}, {nz, ny, nx}),
                 KOKKOS_LAMBDA(int k, int j, int i) {
                     const int gj = ng + j, gi = ng + i;
@@ -20007,10 +20010,10 @@ void Gale3DDycore::step_impl(State& state, double dt_override, bool force_diag) 
     }
 }
 
-void Gale3DDycore::advance(State& state, int n_steps, double dt_override) {
+void Ffsl3DDycore::advance(State& state, int n_steps, double dt_override) {
     for (int s = 0; s < n_steps; ++s) {
         step_impl(state, dt_override, s == n_steps - 1);
     }
 }
 
-}  // namespace echo::gale
+}  // namespace echo::ffsl

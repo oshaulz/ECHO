@@ -2119,7 +2119,7 @@ def write_status_json(
     *,
     cycle_utc: datetime,
     exported_items: Sequence[dict[str, Any]],
-    model: str = "ECHO-GALE-2km",
+    model: str = "ECHO-2km",
     domain: str = "conus_na_2km",
     bucket_url: str | None = None,
     status: str = "complete",

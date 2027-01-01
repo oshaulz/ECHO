@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Turnkey NVIDIA CUDA build, verification, compute-sanitizer, and roofline harness for ECHO (ECHO-GALE).
+# Turnkey NVIDIA CUDA build, verification, compute-sanitizer, and roofline harness for ECHO (FFSL).
 # Works out of the box on Google Colab (T4 / L4 / A100 / H100), NVIDIA H100 MIG,
 # and Linux CUDA workstations.
 #
 # Usage:
-#   bash scripts/build_and_bench_cuda.sh              # Default: cuda-release (ECHO-GALE + FP64 solver)
+#   bash scripts/build_and_bench_cuda.sh              # Default: cuda-release (ECHO FFSL + FP64 solver)
 #   bash scripts/build_and_bench_cuda.sh cuda-lean    # Lean BF16 storage + CUDA Graphs
 #   bash scripts/build_and_bench_cuda.sh cuda-mpi     # Multi-GPU CUDA + GPU-Aware MPI
 set -euo pipefail
@@ -14,7 +14,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 echo "====================================================================="
-echo "  ECHO (ECHO-GALE) CUDA Build, Gate Suite & Roofline Harness (${PRESET})"
+echo "  ECHO (FFSL) CUDA Build, Gate Suite & Roofline Harness (${PRESET})"
 echo "====================================================================="
 
 # 1. Detect GPU and map to exact Kokkos architecture flag
@@ -75,14 +75,14 @@ echo "Auditing ECHO presets & continental hrrr_hrdps_2km.toml VRAM budget..."
 # 6. Run live CUDA smoke test (wrapped in compute-sanitizer if available)
 echo ""
 if command -v compute-sanitizer >/dev/null 2>&1; then
-    echo "Running CUDA compute-sanitizer --tool memcheck on ECHO-GALE smoke test..."
+    echo "Running CUDA compute-sanitizer --tool memcheck on ECHO FFSL smoke test..."
     compute-sanitizer --tool memcheck --error-exitcode 1 "./build/${PRESET}/echo" smoke
 else
-    echo "compute-sanitizer not found; running ECHO-GALE smoke test directly..."
+    echo "compute-sanitizer not found; running ECHO FFSL smoke test directly..."
     "./build/${PRESET}/echo" smoke
 fi
 
-# 7. Run all 17 CTest gates (incl. bench_gale_2d, bench_gale_3d, bench_gale_gate2, test_gale_e2e)
+# 7. Run all 17 CTest gates (incl. bench_ffsl_2d, bench_ffsl_3d, bench_ffsl_gate2, test_ffsl_e2e)
 echo ""
 echo "Running full 17-test ECHO verification suite on ${GPU_NAME}..."
 ctest --test-dir "build/${PRESET}" --output-on-failure
@@ -93,4 +93,4 @@ echo "Running GPU Batched Ensemble Throughput Benchmark..."
 "./build/${PRESET}/bench_perf"
 
 echo ""
-echo "Done! ECHO (ECHO-GALE) executable ready at: build/${PRESET}/echo"
+echo "Done! ECHO (FFSL) executable ready at: build/${PRESET}/echo"

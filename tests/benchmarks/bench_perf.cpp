@@ -2,7 +2,7 @@
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
 #include "dynamics/dycore.hpp"
-#include "dynamics/gale/gale_3d.hpp"
+#include "dynamics/ffsl/ffsl_3d.hpp"
 
 #include <chrono>
 #include <iomanip>
@@ -67,7 +67,7 @@ int main(int argc, char* argv[]) {
                       << " | agg_speed=" << std::setprecision(1) << sim_speed << "x real-time\n";
         }
 
-        std::cout << "\n--- ECHO-GALE (Semi-Implicit FFSL + Fused Chebyshev, dt=60 s, 0 acoustic substeps) ---\n";
+        std::cout << "\n--- ECHO FFSL (Semi-Implicit FFSL + Fused Chebyshev, dt=60 s, 0 acoustic substeps) ---\n";
         for (int n_ens : ens_sizes) {
             echo::GridConfig cfg;
             cfg.nx = 64;
@@ -83,7 +83,7 @@ int main(int argc, char* argv[]) {
             ref.init_constant_N(grid, 300.0, 0.01);
 
             echo::ModelConfig mcfg;
-            mcfg.dycore = echo::DycoreType::GALE;
+            mcfg.dycore = echo::DycoreType::FFSL;
             mcfg.dt = 60.0;
             mcfg.enable_turbulence = true;
             mcfg.enable_microphysics = true;
@@ -91,7 +91,7 @@ int main(int argc, char* argv[]) {
 
             echo::State state(cfg);
             state.init_moisture_from_ref(ref);
-            echo::gale::Gale3DDycore dycore(grid, ref, mcfg, mcfg.gale);
+            echo::ffsl::Ffsl3DDycore dycore(grid, ref, mcfg, mcfg.ffsl);
             dycore.set_diag_interval(100);
 
             // Warmup step
@@ -110,7 +110,7 @@ int main(int argc, char* argv[]) {
             double ms_per_step = (secs / n_steps) * 1000.0;
             double sim_speed = (n_steps * mcfg.dt * n_ens) / secs;
 
-            std::cout << "  [ECHO-GALE dt=60s] n_ens=" << std::setw(2) << n_ens
+            std::cout << "  [ECHO FFSL dt=60s] n_ens=" << std::setw(2) << n_ens
                       << " | state=" << std::fixed << std::setprecision(1) << std::setw(6) << state.memory_mb() << " MB"
                       << " | " << std::setprecision(1) << std::setw(7) << ms_per_step << " ms/step"
                       << " | " << std::setprecision(2) << std::setw(6) << mcups << " MCUPS"

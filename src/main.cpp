@@ -4,9 +4,9 @@
 #include "core/state.hpp"
 #include "dynamics/boundary.hpp"
 #include "dynamics/dycore.hpp"
-#include "dynamics/gale/gale_3d.hpp"
-#include "dynamics/gale/gale_da.hpp"
-#include "dynamics/gale/gale_hazards.hpp"
+#include "dynamics/ffsl/ffsl_3d.hpp"
+#include "dynamics/ffsl/ffsl_da.hpp"
+#include "dynamics/ffsl/ffsl_hazards.hpp"
 #include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
 #include "ensemble/stochastic.hpp"
@@ -739,7 +739,7 @@ bool run_cloud_analysis_if_enabled(const echo::Grid& grid,
 
 void print_usage() {
     std::cout << "\nUsage:\n"
-              << "  echo smoke [--rk3]                     Run 4-member ECHO (GALE) smoke test (--rk3 for RK3-HEVI)\n"
+              << "  echo smoke [--rk3]                     Run 4-member ECHO (FFSL) smoke test (--rk3 for RK3-HEVI)\n"
               << "  echo info                              Print operational domain presets (incl. hrrr_hrdps_2km)\n"
               << "  echo config-init [options]             Generate a commented .toml config file\n"
               << "  echo config-check --config <file>      Validate a .toml config & print summary\n"
@@ -753,8 +753,8 @@ void print_usage() {
               << "  --set <sec.key=val>   Apply inline override (repeatable)\n"
               << "\nOptions for 'echo run' (CLI flags override --config values):\n"
               << "  --config <file.toml>  Load full run configuration from TOML/INI file\n"
-              << "  --dycore <name>       Dynamical core: gale (default) | rk3_hevi (reference baseline)\n"
-              << "  --set <sec.key=val>   Inline config override, e.g. --set gale.enable_hazards=true (repeatable)\n"
+              << "  --dycore <name>       Dynamical core: ffsl (default) | rk3_hevi (reference baseline)\n"
+              << "  --set <sec.key=val>   Inline config override, e.g. --set ffsl.enable_hazards=true (repeatable)\n"
               << "  --p3-2cat-ice         Enable Stage-B 2-category P3 ice (rimed graupel/hail + unrimed snow/cirrus)\n"
               << "  --p3-3mom-ice         Enable W3.3A 3-moment P3 ice reflectivity zi1/zi2 (dynamic shape mu_i)\n"
               << "  --smoke-aod           Enable W3.3B wildfire smoke tracer q_smoke (alias: --smoke-tracer)\n"
@@ -810,7 +810,7 @@ void print_usage() {
               << "  --n-ens <N>           Ensemble member count (default: 16; 1 = deterministic)\n"
               << "  --hours <H>           Forecast duration in hours (default: 6.0)\n"
               << "  --minutes <M>         Forecast duration in minutes (overrides --hours)\n"
-              << "  --dt <sec>            Macro-timestep [s] (default: 60.0 GALE; 10.0 RK3-HEVI)\n"
+              << "  --dt <sec>            Macro-timestep [s] (default: 60.0 FFSL; 10.0 RK3-HEVI)\n"
               << "  --out-interval <sec>  Forecast output cadence [s] (default: 1800)\n"
               << "  --iau-steps <N>       IAU ramp steps after warm-cycle LETKF analysis (default: 10)\n"
               << "  --horiz-loc <m>       LETKF horizontal localization half-width [m] (default: 40000)\n"
@@ -833,16 +833,16 @@ void print_config_summary(const echo::RunConfig& rcfg, const std::vector<std::st
               << (rcfg.grid.enable_horiz_stretch ? ", C^2 stretched" : ", uniform") << ")\n"
               << "  Dynamics  : dycore=" << echo::to_string(rcfg.model.dycore)
               << ", dt=" << std::setprecision(1) << rcfg.model.dt << " s";
-    if (rcfg.model.dycore == echo::DycoreType::GALE) {
+    if (rcfg.model.dycore == echo::DycoreType::FFSL) {
         std::cout << ", 0 acoustic substeps";
     } else {
         std::cout << ", n_acoustic=" << rcfg.model.n_acoustic;
     }
     std::cout << ", spectral_nudging=" << (rcfg.model.enable_spectral_nudging ? "ON" : "OFF") << "\n";
 
-    if (rcfg.model.dycore == echo::DycoreType::GALE) {
-        const auto& g = rcfg.model.gale;
-        std::cout << "  ECHO-GALE : alpha_si=" << std::setprecision(2) << g.alpha_si
+    if (rcfg.model.dycore == echo::DycoreType::FFSL) {
+        const auto& g = rcfg.model.ffsl;
+        std::cout << "  FFSL Core : alpha_si=" << std::setprecision(2) << g.alpha_si
                   << ", n_fast=" << g.n_fast_modes
                   << ", cheb=" << g.cheb_outer_iters << "x" << g.cheb_local_sweeps
                   << ", duhamel=" << (g.enable_duhamel ? "ON" : "OFF")
@@ -984,7 +984,7 @@ bool should_use_det_3dvar(const std::vector<echo::da::Observation>& obs, bool fo
     return false;
 }
 
-int run_real_case_gale(const echo::RunConfig& rcfg,
+int run_real_case_ffsl(const echo::RunConfig& rcfg,
                        const Tier1CLIOptions& t1 = Tier1CLIOptions{}) {
     const std::string& lh_iau_radar_path     = t1.lh_iau_radar_path;
     const std::string& lh_iau_radar_end_path = t1.lh_iau_radar_end_path;
@@ -1038,7 +1038,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         state->allocate_smoke_dep();
     }
 
-    std::cout << "\n[ECHO-GALE Run] Loaded " << init_path << " (" << meta.source_model << ", valid "
+    std::cout << "\n[ECHO FFSL Run] Loaded " << init_path << " (" << meta.source_model << ", valid "
               << meta.valid_time_utc << ")\n";
     std::cout << "  Grid      : " << grid->cfg.nx << " x " << grid->cfg.ny << " x " << grid->cfg.nz
               << " (dx=" << std::fixed << std::setprecision(0) << grid->cfg.dx
@@ -1090,9 +1090,9 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         }
     }
 
-    // 3. Finalize operational ModelConfig & GaleSettings from RunConfig + init metadata
+    // 3. Finalize operational ModelConfig & FfslSettings from RunConfig + init metadata
     echo::ModelConfig mcfg = rcfg.model;
-    mcfg.dycore = echo::DycoreType::GALE;
+    mcfg.dycore = echo::DycoreType::FFSL;
     mcfg.start_day_of_year = static_cast<int>(std::lround(meta.day_of_year));
     mcfg.start_utc_seconds = meta.utc_hour * 3600.0;
     mcfg.enable_sppt = rcfg.model.enable_sppt && (n_ens > 1);
@@ -1100,14 +1100,14 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     mcfg.enable_spp  = (rcfg.model.enable_spp || rcfg.spp.enabled) && (n_ens > 1);
 
     // Clamp n_fast_modes cleanly if the loaded init file has fewer vertical levels than preset
-    echo::GaleSettings gcfg = mcfg.gale;
+    echo::FfslSettings gcfg = mcfg.ffsl;
     gcfg.n_fast_modes = std::max(1, std::min(grid->cfg.nz, gcfg.n_fast_modes));
 
     // 4. Balanced zero-mean IC perturbations for cold-started ensembles
     if (n_ens > 1 && !warm_started) {
         echo::ensemble::StochasticEngine::add_ic_perturbations(
             *grid, *state, echo::Real(0.8), echo::Real(1.2), echo::Real(0.0005), seed, 8, ref.get());
-        echo::gale::hydrostatic_terrain_rebalance(*grid, *ref, *state, true);
+        echo::ffsl::hydrostatic_terrain_rebalance(*grid, *ref, *state, true);
         sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/true);
         std::cout << "  Ensemble  : Generated " << n_ens << " hydrostatically balanced IC members\n";
     } else if (!warm_started || !restart_has_sfc_diag) {
@@ -1128,8 +1128,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                       << " (" << holdout_skipped << " blind holdout stations excluded)\n";
         }
     }
-    // 6. Initialize ECHO-GALE 3D semi-implicit dynamical core (with SPPT/SKEB/SPP & 3D SLEVE Helmholtz)
-    echo::gale::Gale3DDycore dycore(*grid, *ref, mcfg, gcfg);
+    // 6. Initialize ECHO 3D semi-implicit FFSL dynamical core (with SPPT/SKEB/SPP & 3D SLEVE Helmholtz)
+    echo::ffsl::Ffsl3DDycore dycore(*grid, *ref, mcfg, gcfg);
     if (mcfg.enable_spp && n_ens > 1) {
         echo::ensemble::SPPConfig spp_cfg{};
         spp_cfg.enable_spp     = true;
@@ -1202,7 +1202,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     echo::io::LBCStreamer lbc;
     if (!lbc_path.empty()) {
         if (!lbc.open(lbc_path, *grid, mcfg.davies_width) || !lbc.update(0.0, *ref, *state)) {
-            std::cerr << "[ECHO-GALE] ERROR: Failed to load valid LBC stream from " << lbc_path << "\n";
+            std::cerr << "[ECHO FFSL] ERROR: Failed to load valid LBC stream from " << lbc_path << "\n";
             return 1;
         }
         std::cout << "  LBC Stream: Opened " << lbc_path << " (" << lbc.num_times() << " time levels)\n";
@@ -1854,7 +1854,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         int letkf_psfc_used   = 0;
         double morph_shift_m  = 0.0;
         if (enable_letkf && n_ens >= 2 && !letkf_obs.empty()) {
-            echo::gale::MorphLETKFConfig mda_cfg;
+            echo::ffsl::MorphLETKFConfig mda_cfg;
             mda_cfg.letkf_cfg.horiz_loc_m           = rcfg.letkf.horiz_loc_m;
             mda_cfg.letkf_cfg.vert_loc_m            = rcfg.letkf.vert_loc_m;
             mda_cfg.letkf_cfg.mult_inflation        = rcfg.letkf.mult_inflation;
@@ -1879,7 +1879,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
             }
 
             auto t_da0 = std::chrono::steady_clock::now();
-            auto mstats = echo::gale::GaleMorphingLETKF::assimilate(
+            auto mstats = echo::ffsl::FfslMorphingLETKF::assimilate(
                 *grid, *ref, dycore.helmholtz(), mda_cfg, letkf_obs, *state,
                 &dycore.scratch_rhs(), &dycore.scratch_dphi());
             Kokkos::fence();
@@ -1902,10 +1902,10 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 recenter_ensemble_to_mean(envar_mean, *state, /*include_w=*/(morph_shift_m <= 100.0), mcfg.enable_surface);
                 envar_mean = EnsembleMeanSnapshot{};
                 if (rcfg.letkf.hydrostatic_rebalance) {
-                    echo::gale::hydrostatic_terrain_rebalance(
+                    echo::ffsl::hydrostatic_terrain_rebalance(
                         *grid, *ref, *state, true, /*anchor_surface=*/(hybrid_psfc_used > 0 || letkf_psfc_used > 0));
                 }
-                echo::gale::sturm_liouville_continuity_project(
+                echo::ffsl::sturm_liouville_continuity_project(
                     *grid, *ref, dycore.helmholtz(), *state, dt,
                     &dycore.scratch_rhs(), &dycore.scratch_dphi());
                 echo::bc::fill_dynamics_halos(*state, grid->cfg);
@@ -2070,8 +2070,8 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
         // so boost-window spin-up transients never lock free-forecast swath_w_up_max / swath_hail_mm_max.
         echo::ensemble::reset_hazard_swaths(ens_diag);
     }
-    echo::gale::GaleHailTracker hail_tracker;
-    echo::gale::SparseHazardCanvas500m hazard_canvas;
+    echo::ffsl::FfslHailTracker hail_tracker;
+    echo::ffsl::SparseHazardCanvas500m hazard_canvas;
     if (gcfg.enable_hazards) {
         hazard_canvas.init(grid->cfg.nx, grid->cfg.ny, grid->cfg.dx, grid->cfg.dy,
                            grid->cfg.bc_x == echo::BoundaryType::Periodic,
@@ -2097,7 +2097,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
     const int out_stride   = std::max(1, static_cast<int>(std::llround(out_interval_s / dt)));
     const int swath_stride = std::max(1, static_cast<int>(std::llround(300.0 / dt)));
     dycore.set_diag_interval(out_stride);
-    std::cout << "\nIntegrating " << total_steps << " ECHO-GALE semi-implicit steps ("
+    std::cout << "\nIntegrating " << total_steps << " ECHO semi-implicit FFSL steps ("
               << std::setprecision(2) << duration_s / 3600.0 << " h, dt=" << dt
               << " s, output every " << out_interval_s << " s)...\n" << std::flush;
 
@@ -2281,11 +2281,11 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                 sync_surface_ic_diagnostics(*grid, *ref, mcfg, *state, /*perturb_soil=*/false);
             }
             if (rcfg.letkf.hydrostatic_rebalance) {
-                echo::gale::hydrostatic_terrain_rebalance(
+                echo::ffsl::hydrostatic_terrain_rebalance(
                     *grid, *ref, *state, true,
                     /*anchor_surface=*/(st4d.assimilated_psfc > 0 || psfc_4denvar > 0));
             }
-            echo::gale::sturm_liouville_continuity_project(
+            echo::ffsl::sturm_liouville_continuity_project(
                 *grid, *ref, dycore.helmholtz(), *state, dt,
                 &dycore.scratch_rhs(), &dycore.scratch_dphi());
             dycore.sync_rho_dry_after_iau(*state);
@@ -2324,7 +2324,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
                        ? (static_cast<double>(grid->cfg.n_ens) * grid->cfg.nx * grid->cfg.ny *
                           grid->cfg.nz * total_steps / (run_s * 1.0e6))
                        : 0.0;
-    std::cout << "\nCompleted ECHO-GALE forecast in " << std::setprecision(2) << run_s
+    std::cout << "\nCompleted ECHO FFSL forecast in " << std::setprecision(2) << run_s
               << " s (" << mcups << " MCUPS) -> " << out_path << "\n";
     return 0;
 }
@@ -2367,6 +2367,9 @@ int run_real_case(int argc, char* argv[]) {
         };
         try {
             if (arg == "--config")            { (void)next_val(arg); }
+            else if (arg == "--ffsl" || arg == "--gale") {
+                rcfg.model.dycore = echo::DycoreType::FFSL;
+            }
             else if (arg == "--dycore") {
                 std::string dv = next_val(arg);
                 if (missing_val) return 1;
@@ -2605,8 +2608,8 @@ int run_real_case(int argc, char* argv[]) {
         std::cout << "[ECHO] Warning: " << w << "\n";
     }
 
-    if (rcfg.model.dycore == echo::DycoreType::GALE) {
-        return run_real_case_gale(rcfg, t1_opts);
+    if (rcfg.model.dycore == echo::DycoreType::FFSL) {
+        return run_real_case_ffsl(rcfg, t1_opts);
     }
 
     const std::string& lh_iau_radar_path     = t1_opts.lh_iau_radar_path;
@@ -3077,7 +3080,7 @@ int main(int argc, char* argv[]) {
     int exit_code = 0;
     {
         std::cout << "====================================================================\n";
-        std::cout << "  ECHO — Explicit Convection & Hydrodynamics Optimizer (ECHO-GALE)\n";
+        std::cout << "  ECHO — Explicit Convection & Hydrodynamics Optimizer\n";
         std::cout << "====================================================================\n";
         std::cout << "Execution Space : " << echo::ExecSpace::name() << "\n";
         std::cout << "Concurrency     : " << echo::ExecSpace().concurrency() << "\n";
@@ -3134,7 +3137,7 @@ int main(int argc, char* argv[]) {
             proj.xy_to_latlon(-0.5 * gl.nx * gl.dx, -0.5 * gl.ny * gl.dy, sw_lat, sw_lon, sw_m, sw_f);
             proj.xy_to_latlon(+0.5 * gl.nx * gl.dx, +0.5 * gl.ny * gl.dy, ne_lat, ne_lon, ne_m, ne_f);
 
-            std::cout << "\nDefault Dycore  : ECHO-GALE (semi-implicit FFSL + Fused Chebyshev 3D SLEVE, dt=60 s)\n";
+            std::cout << "\nDefault Dycore  : ECHO FFSL (semi-implicit FFSL + Fused Chebyshev 3D SLEVE, dt=60 s)\n";
             std::cout << "Baseline Dycore : RK3-HEVI  (Wicker-Skamarock RK3 + WENO5-Z + HEVI, --dycore rk3_hevi)\n";
             std::cout << "\nOperational Presets (configs/*.toml | echo config-init --preset <name>):\n";
             std::cout << "  1. hrrr_hrdps_2km                : " << hh.nx << " x " << hh.ny << " x " << hh.nz
@@ -3142,7 +3145,7 @@ int main(int argc, char* argv[]) {
                       << hh_est.total_mb / 1024.0 << " GB VRAM, SW " << std::setprecision(2)
                       << hh_sw_lat << "N/" << hh_sw_lon << "E -> NE " << hh_ne_lat << "N/" << hh_ne_lon << "E)\n";
             std::cout << "  2. great_lakes_2km               : " << gl.nx << " x " << gl.ny << " x " << gl.nz
-                      << " (dx=2 km, ECHO-GALE default, SW " << std::fixed << std::setprecision(2)
+                      << " (dx=2 km, ECHO FFSL default, SW " << std::fixed << std::setprecision(2)
                       << sw_lat << "N/" << sw_lon << "E -> NE " << ne_lat << "N/" << ne_lon << "E)\n";
             auto na6 = echo::GridConfig::north_america_6to12km(1);
             std::cout << "  3. north_america_6to12km         : " << na6.nx << " x " << na6.ny << " x " << na6.nz
@@ -3157,6 +3160,8 @@ int main(int argc, char* argv[]) {
                     std::string flag = argv[a];
                     if (flag == "--rk3" || flag == "--rk3-hevi" || flag == "--rk3_hevi") {
                         use_rk3 = true;
+                    } else if (flag == "--ffsl" || flag == "--gale") {
+                        use_rk3 = false;
                     }
                 }
 
@@ -3213,18 +3218,18 @@ int main(int argc, char* argv[]) {
                     ref.init_constant_N(grid, 300.0, 0.01);
 
                     echo::ModelConfig mcfg;
-                    mcfg.dycore = echo::DycoreType::GALE;
+                    mcfg.dycore = echo::DycoreType::FFSL;
                     mcfg.dt = 60.0;
                     mcfg.enable_microphysics = true;
                     mcfg.enable_p3_ice = true;
-                    mcfg.gale.n_fast_modes = 10;
+                    mcfg.ffsl.n_fast_modes = 10;
 
                     echo::State state(cfg);
                     state.init_moisture_from_ref(ref);
-                    echo::gale::Gale3DDycore dycore(grid, ref, mcfg, mcfg.gale);
+                    echo::ffsl::Ffsl3DDycore dycore(grid, ref, mcfg, mcfg.ffsl);
                     dycore.import_from_state(state);
 
-                    std::cout << "\nRunning 4-member ECHO-GALE smoke test (" << cfg.nx << "x" << cfg.ny
+                    std::cout << "\nRunning 4-member ECHO FFSL smoke test (" << cfg.nx << "x" << cfg.ny
                               << "x" << cfg.nz << ", dt=60 s, state=" << std::setprecision(1)
                               << state.memory_mb() << " MB)...\n";
 
@@ -3236,7 +3241,7 @@ int main(int argc, char* argv[]) {
                     auto diag = echo::io::compute_diagnostics(grid, ref, state, 0);
                     const auto& gst = dycore.last_stats();
 
-                    std::cout << "Completed 4 ECHO-GALE steps (240 s) in " << std::setprecision(3) << secs
+                    std::cout << "Completed 4 ECHO FFSL steps (240 s) in " << std::setprecision(3) << secs
                               << " s | max|w|=" << std::scientific << diag.max_abs_w
                               << " m/s | helm_res=" << gst.helm_rel_res
                               << " | dry_mass_drift=" << gst.dry_mass_rel_drift << "\n";

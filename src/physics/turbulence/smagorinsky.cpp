@@ -50,7 +50,7 @@ void add_smagorinsky_tendencies(const Grid& grid, const ReferenceState& ref,
         if (const_visc) {
             Kokkos::deep_copy(km, StorageReal(k_min));
         } else {
-            const Real cs2_2d = cs2;  // Honor configured mcfg.smag_cs (parity with gale_3d.cpp)
+            const Real cs2_2d = cs2;  // Honor configured mcfg.smag_cs (parity with ffsl_3d.cpp)
             Kokkos::parallel_for(
                 "turb.smag_eddy_visc",
                 make_policy_4d({0, 0, ng, ng}, {ne, nz, ng + ny, ng + nx}),

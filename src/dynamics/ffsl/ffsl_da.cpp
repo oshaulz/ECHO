@@ -1,4 +1,4 @@
-#include "dynamics/gale/gale_da.hpp"
+#include "dynamics/ffsl/ffsl_da.hpp"
 
 #include "dynamics/boundary.hpp"
 #include "ensemble/diagnostics.hpp"
@@ -11,7 +11,7 @@
 #include <limits>
 #include <vector>
 
-namespace echo::gale {
+namespace echo::ffsl {
 
 namespace {
 
@@ -916,7 +916,7 @@ void pull_scalar_4d_from_map_2d(const View4D<Scalar>& src_f, int e_src,
                                 int nx, int ny, int nz, int ng,
                                 bool per_x, bool per_y, bool nonneg) {
     Kokkos::parallel_for(
-        "gale.morph2d_scalar",
+        "ffsl.morph2d_scalar",
         make_policy_3d({0, 0, 0}, {nz, ny, nx}),
         KOKKOS_LAMBDA(int k, int j, int i) {
             double val = sample_2d_clamped_cubic(
@@ -935,7 +935,7 @@ void pull_qv_4d_from_map_2d(const View4D<Real>& src_qv, int e_src,
                             bool per_x, bool per_y) {
     const bool has_qref = (r_qvb.n_tab > 0);
     Kokkos::parallel_for(
-        "gale.morph2d_qv",
+        "ffsl.morph2d_qv",
         make_policy_3d({0, 0, 0}, {nz, ny, nx}),
         KOKKOS_LAMBDA(int k, int j, int i) {
             const double fi = fi_c(j, i);
@@ -971,10 +971,10 @@ void apply_morph_2d_gpu(const Grid& grid, const ReferenceState& ref,
     const int n_v = per_y ? ny : (ny + 1);
 
     // Precompute cell-center 2D inverse map (reused by Pass 1 scalars, Pass 4 w, Pass 5 surface!)
-    View2D<double> fi_c("gale.morph.fi_c", ny, nx);
-    View2D<double> fj_c("gale.morph.fj_c", ny, nx);
+    View2D<double> fi_c("ffsl.morph.fi_c", ny, nx);
+    View2D<double> fj_c("ffsl.morph.fj_c", ny, nx);
     Kokkos::parallel_for(
-        "gale.morph2d_inv_c",
+        "ffsl.morph2d_inv_c",
         make_policy_2d_da(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             const double y_c = (static_cast<double>(j) + 0.5) * dy;
@@ -1022,12 +1022,12 @@ void apply_morph_2d_gpu(const Grid& grid, const ReferenceState& ref,
 
     // 2. Staggered u-faces with exact horizontal-SO(2) polar rotation R_h(x_u)
     {
-        View2D<double> xs_u("gale.morph.xs_u", ny, nx + 1);
-        View2D<double> ys_u("gale.morph.ys_u", ny, nx + 1);
-        View2D<double> cu_u("gale.morph.cu_u", ny, nx + 1);
-        View2D<double> su_u("gale.morph.su_u", ny, nx + 1);
+        View2D<double> xs_u("ffsl.morph.xs_u", ny, nx + 1);
+        View2D<double> ys_u("ffsl.morph.ys_u", ny, nx + 1);
+        View2D<double> cu_u("ffsl.morph.cu_u", ny, nx + 1);
+        View2D<double> su_u("ffsl.morph.su_u", ny, nx + 1);
         Kokkos::parallel_for(
-            "gale.morph2d_inv_u",
+            "ffsl.morph2d_inv_u",
             make_policy_2d_da(ny, nx + 1),
             KOKKOS_LAMBDA(int j, int i) {
                 const double y_u = (static_cast<double>(j) + 0.5) * dy;
@@ -1044,7 +1044,7 @@ void apply_morph_2d_gpu(const Grid& grid, const ReferenceState& ref,
             });
 
         Kokkos::parallel_for(
-            "gale.morph2d_u",
+            "ffsl.morph2d_u",
             make_policy_3d({0, 0, 0}, {nz, ny, nx + 1}),
             KOKKOS_LAMBDA(int k, int j, int i) {
                 const double xs = xs_u(j, i);
@@ -1063,12 +1063,12 @@ void apply_morph_2d_gpu(const Grid& grid, const ReferenceState& ref,
 
     // 3. Staggered v-faces with exact horizontal-SO(2) polar rotation R_h(x_v)
     {
-        View2D<double> xs_v("gale.morph.xs_v", ny + 1, nx);
-        View2D<double> ys_v("gale.morph.ys_v", ny + 1, nx);
-        View2D<double> cv_v("gale.morph.cv_v", ny + 1, nx);
-        View2D<double> sv_v("gale.morph.sv_v", ny + 1, nx);
+        View2D<double> xs_v("ffsl.morph.xs_v", ny + 1, nx);
+        View2D<double> ys_v("ffsl.morph.ys_v", ny + 1, nx);
+        View2D<double> cv_v("ffsl.morph.cv_v", ny + 1, nx);
+        View2D<double> sv_v("ffsl.morph.sv_v", ny + 1, nx);
         Kokkos::parallel_for(
-            "gale.morph2d_inv_v",
+            "ffsl.morph2d_inv_v",
             make_policy_2d_da(ny + 1, nx),
             KOKKOS_LAMBDA(int j, int i) {
                 const double y_v = static_cast<double>(j) * dy;
@@ -1085,7 +1085,7 @@ void apply_morph_2d_gpu(const Grid& grid, const ReferenceState& ref,
             });
 
         Kokkos::parallel_for(
-            "gale.morph2d_v",
+            "ffsl.morph2d_v",
             make_policy_3d({0, 0, 0}, {nz, ny + 1, nx}),
             KOKKOS_LAMBDA(int k, int j, int i) {
                 const double xs = xs_v(j, i);
@@ -1107,7 +1107,7 @@ void apply_morph_2d_gpu(const Grid& grid, const ReferenceState& ref,
         auto s_w = src.w;
         auto d_w = dst.w;
         Kokkos::parallel_for(
-            "gale.morph2d_w",
+            "ffsl.morph2d_w",
             make_policy_3d({0, 0, 0}, {nz + 1, ny, nx}),
             KOKKOS_LAMBDA(int kw, int j, int i) {
                 if (kw == nz) {
@@ -1136,7 +1136,7 @@ void apply_morph_2d_gpu(const Grid& grid, const ReferenceState& ref,
         const bool has_tref = (r_thb.n_tab > 0 && r_pib.n_tab > 0);
         const bool has_qref = (r_qvb.n_tab > 0);
         Kokkos::parallel_for(
-            "gale.morph2d_sfc",
+            "ffsl.morph2d_sfc",
             make_policy_2d_da(ny, nx),
             KOKKOS_LAMBDA(int j, int i) {
                 const double y_c = (static_cast<double>(j) + 0.5) * dy;
@@ -1203,7 +1203,7 @@ void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
         auto r_qvb = ref.qv_bar;
         const bool has_qref = (r_qvb.n_tab > 0);
         Kokkos::parallel_for(
-            "gale.morph3d_scalars_a",
+            "ffsl.morph3d_scalars_a",
             make_policy_3d({0, 0, 0}, {nz, ny, nx}),
             KOKKOS_LAMBDA(int k, int j, int i) {
                 const double y_c = (static_cast<double>(j) + 0.5) * dy;
@@ -1238,7 +1238,7 @@ void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
         auto s_bir = src.bir; auto d_bir = dst.bir;
         auto s_ni  = src.ni;  auto d_ni  = dst.ni;
         Kokkos::parallel_for(
-            "gale.morph3d_scalars_b",
+            "ffsl.morph3d_scalars_b",
             make_policy_3d({0, 0, 0}, {nz, ny, nx}),
             KOKKOS_LAMBDA(int k, int j, int i) {
                 const double y_c = (static_cast<double>(j) + 0.5) * dy;
@@ -1265,7 +1265,7 @@ void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
         auto s_bir2 = src.bir2; auto d_bir2 = dst.bir2;
         auto s_ni2  = src.ni2;  auto d_ni2  = dst.ni2;
         Kokkos::parallel_for(
-            "gale.morph3d_scalars_2cat",
+            "ffsl.morph3d_scalars_2cat",
             make_policy_3d({0, 0, 0}, {nz, ny, nx}),
             KOKKOS_LAMBDA(int k, int j, int i) {
                 const double y_c = (static_cast<double>(j) + 0.5) * dy;
@@ -1287,7 +1287,7 @@ void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
     if (src.has_p3_3mom() && dst.has_p3_3mom()) {
         auto s_zi1 = src.zi1; auto d_zi1 = dst.zi1;
         Kokkos::parallel_for(
-            "gale.morph3d_zi1",
+            "ffsl.morph3d_zi1",
             make_policy_3d({0, 0, 0}, {nz, ny, nx}),
             KOKKOS_LAMBDA(int k, int j, int i) {
                 const double y_c = (static_cast<double>(j) + 0.5) * dy;
@@ -1303,7 +1303,7 @@ void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
     if (src.has_p3_3mom_cat2() && dst.has_p3_3mom_cat2()) {
         auto s_zi2 = src.zi2; auto d_zi2 = dst.zi2;
         Kokkos::parallel_for(
-            "gale.morph3d_zi2",
+            "ffsl.morph3d_zi2",
             make_policy_3d({0, 0, 0}, {nz, ny, nx}),
             KOKKOS_LAMBDA(int k, int j, int i) {
                 const double y_c = (static_cast<double>(j) + 0.5) * dy;
@@ -1319,7 +1319,7 @@ void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
     if (src.has_smoke() && dst.has_smoke()) {
         auto s_smk = src.q_smoke; auto d_smk = dst.q_smoke;
         Kokkos::parallel_for(
-            "gale.morph3d_smoke",
+            "ffsl.morph3d_smoke",
             make_policy_3d({0, 0, 0}, {nz, ny, nx}),
             KOKKOS_LAMBDA(int k, int j, int i) {
                 const double y_c = (static_cast<double>(j) + 0.5) * dy;
@@ -1340,7 +1340,7 @@ void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
 
     // 2. Staggered u-faces with exact horizontal-SO(2) polar rotation R_h(x_u)
     Kokkos::parallel_for(
-        "gale.morph3d_u",
+        "ffsl.morph3d_u",
         make_policy_3d({0, 0, 0}, {nz, ny, nx + 1}),
         KOKKOS_LAMBDA(int k, int j, int i) {
             const double y_u = (static_cast<double>(j) + 0.5) * dy;
@@ -1363,7 +1363,7 @@ void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
 
     // 3. Staggered v-faces with exact horizontal-SO(2) polar rotation R_h(x_v)
     Kokkos::parallel_for(
-        "gale.morph3d_v",
+        "ffsl.morph3d_v",
         make_policy_3d({0, 0, 0}, {nz, ny + 1, nx}),
         KOKKOS_LAMBDA(int k, int j, int i) {
             const double y_v = static_cast<double>(j) * dy;
@@ -1389,7 +1389,7 @@ void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
         auto s_w = src.w;
         auto d_w = dst.w;
         Kokkos::parallel_for(
-            "gale.morph3d_w",
+            "ffsl.morph3d_w",
             make_policy_3d({0, 0, 0}, {nz + 1, ny, nx}),
             KOKKOS_LAMBDA(int kw, int j, int i) {
                 if (kw == nz) {
@@ -1424,7 +1424,7 @@ void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
         const bool has_tref = (r_thb.n_tab > 0 && r_pib.n_tab > 0);
         const bool has_qref = (r_qvb.n_tab > 0);
         Kokkos::parallel_for(
-            "gale.morph3d_sfc",
+            "ffsl.morph3d_sfc",
             make_policy_2d_da(ny, nx),
             KOKKOS_LAMBDA(int j, int i) {
                 const double y_c = (static_cast<double>(j) + 0.5) * dy;
@@ -1554,7 +1554,7 @@ ECHO_INLINE double eval_ipw_cell_m0(int jj, int ii, int nz,
     return pw;
 }
 
-struct GaleAbiFetcherM0 {
+struct FfslAbiFetcherM0 {
     int jj;
     int ii;
     double cp_rd;
@@ -1596,7 +1596,7 @@ ECHO_INLINE double eval_abi_cell_m0(int ch, int jj, int ii, int nz, double zen_d
                                     const View3D<Real>& t_skin, const View2D<Real>& land_mask,
                                     const View3D<Real>& snow_swe, const View2D<Real>& emiss_land) {
     const double cp_rd = double(phys::cp) / double(phys::Rd);
-    const GaleAbiFetcherM0 fetch{jj, ii, cp_rd, th_bar, pi_bar, rho_bar, dz_s,
+    const FfslAbiFetcherM0 fetch{jj, ii, cp_rd, th_bar, pi_bar, rho_bar, dz_s,
                                  thp, pip, qv, qc, qi, has_2cat, qi2};
     const double fl = Kokkos::max(0.0, Kokkos::min(1.0, static_cast<double>(land_mask(jj, ii))));
     const double fs = Kokkos::min(1.0, Kokkos::max(0.0, static_cast<double>(snow_swe(0, jj, ii))) / 25.0);
@@ -1785,7 +1785,7 @@ void record_single_member_obs_slot(const Grid& grid, const ReferenceState& ref,
     auto emiss_land = member_tmp.sfc.emiss_land;
 
     Kokkos::parallel_for(
-        "gale_da.record_slot_member", n_obs,
+        "ffsl_da.record_slot_member", n_obs,
         KOKKOS_LAMBDA(int m) {
             if (recorded(m) != 0) return;
             da::Observation ob = obs_dev(m);
@@ -1812,11 +1812,11 @@ void compute_continuity_weak_div(int e, int nx, int ny, int nz, int ng,
                                  const ReferenceState::RefView& r_thvb, const ReferenceState::RefView& r_rhob,
                                  const Grid::MetricView& g_zs, const ZsView& zs,
                                  const WxfView& wxf, const WyfView& wyf, const WvView& wv,
-                                 const View2D<double>& h_im2, const GaleView2D<float>& inv_m2_f,
-                                 const GaleView3D<double>& div_out) {
+                                 const View2D<double>& h_im2, const FfslView2D<float>& inv_m2_f,
+                                 const FfslView3D<double>& div_out) {
     Kokkos::parallel_for(
-        "gale_da.fused_weak_div",
-        make_gale_policy_2d(ny, nx),
+        "ffsl_da.fused_weak_div",
+        make_ffsl_policy_2d(ny, nx),
         KOKKOS_LAMBDA(int j, int i) {
             const int im = (i == 0) ? (nx - 1) : (i - 1);
             const int ip = (i + 1 == nx) ? 0 : (i + 1);
@@ -2508,8 +2508,8 @@ void HorizontalMorphField::apply_to_member(const Grid& grid, const ReferenceStat
 
     if (uniform_k_) {
         // Upload tiny 2D (ny, nx) morph field once (60x less memory & PCIe than 3D!)
-        View2D<double> d_dx("gale.morph.dx2d", ny, nx);
-        View2D<double> d_dy("gale.morph.dy2d", ny, nx);
+        View2D<double> d_dx("ffsl.morph.dx2d", ny, nx);
+        View2D<double> d_dy("ffsl.morph.dy2d", ny, nx);
         {
             auto h_dx = Kokkos::create_mirror_view(d_dx);
             auto h_dy = Kokkos::create_mirror_view(d_dy);
@@ -2532,8 +2532,8 @@ void HorizontalMorphField::apply_to_member(const Grid& grid, const ReferenceStat
         apply_morph_2d_gpu(grid, ref, d_dx, d_dy, src, e_src, dst, e_dst);
     } else {
         // Upload full 3D (nz, ny, nx) morph field for k-varying diffeomorphisms
-        View3D<double> d_dx("gale.morph.dx3d", nz, ny, nx);
-        View3D<double> d_dy("gale.morph.dy3d", nz, ny, nx);
+        View3D<double> d_dx("ffsl.morph.dx3d", nz, ny, nx);
+        View3D<double> d_dy("ffsl.morph.dy3d", nz, ny, nx);
         {
             auto h_dx = Kokkos::create_mirror_view(d_dx);
             auto h_dy = Kokkos::create_mirror_view(d_dy);
@@ -2597,7 +2597,7 @@ void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
     auto dz_s    = grid.dz_s;
 
     Kokkos::parallel_for(
-        "gale.hydrostatic_terrain_rebalance",
+        "ffsl.hydrostatic_terrain_rebalance",
         make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
         KOKKOS_LAMBDA(int e, int j, int i) {
             double pi_col[MAX_NZ];
@@ -2620,7 +2620,7 @@ void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
                                : 0.0;
             }
 
-            // Exact discrete match to Gale3DDycore's nonlinear hydrostatic buoyancy (Formulation B / V2):
+            // Exact discrete match to Ffsl3DDycore's nonlinear hydrostatic buoyancy (Formulation B / V2):
             //   thv_bar_w * cp * dpi/dz = g * ((thvp_w - thv_bar_w * qcond_w) / (thv_bar_w + thvp_w)).
             if (preserve_mode0) {
                 pi_col[0] = 0.0;
@@ -2688,16 +2688,16 @@ void hydrostatic_terrain_rebalance(const Grid& grid, const ReferenceState& ref,
 }
 
 // =============================================================================
-// 3. GALE 3D Sturm-Liouville Fused-Chebyshev Continuity & Terrain-Slip Projection
+// 3. FFSL 3D Sturm-Liouville Fused-Chebyshev Continuity & Terrain-Slip Projection
 // =============================================================================
 ContinuityProjectStats sturm_liouville_continuity_project(
     const Grid& grid,
     const ReferenceState& ref,
-    const Gale3DHelmholtz& helm,
+    const Ffsl3DHelmholtz& helm,
     State& state,
     double dt_proj,
-    const GaleView3D<double>* ext_rhs,
-    const GaleView3D<double>* ext_dphi) {
+    const FfslView3D<double>* ext_rhs,
+    const FfslView3D<double>* ext_dphi) {
     ContinuityProjectStats st{};
     const int ne = std::min(grid.cfg.n_ens, state.n_ens);
     const int nx = grid.cfg.nx;
@@ -2722,8 +2722,8 @@ ContinuityProjectStats sturm_liouville_continuity_project(
                               (ext_dphi->extent_int(1) == nx) &&
                               (ext_dphi->extent_int(2) == nz) &&
                               (!use_ext_rhs || ext_dphi->data() != ext_rhs->data());
-    GaleView3D<double> rhs  = use_ext_rhs  ? *ext_rhs  : GaleView3D<double>("gale_da.rhs",  ny, nx, nz);
-    GaleView3D<double> dphi = use_ext_dphi ? *ext_dphi : GaleView3D<double>("gale_da.dphi", ny, nx, nz);
+    FfslView3D<double> rhs  = use_ext_rhs  ? *ext_rhs  : FfslView3D<double>("ffsl_da.rhs",  ny, nx, nz);
+    FfslView3D<double> dphi = use_ext_dphi ? *ext_dphi : FfslView3D<double>("ffsl_da.dphi", ny, nx, nz);
 
     auto r_thvb = ref.thetav_bar;
     auto r_rhob = ref.rho_bar;
@@ -2749,8 +2749,8 @@ ContinuityProjectStats sturm_liouville_continuity_project(
     for (int e = 0; e < ne; ++e) {
         // 1. Enforce exact terrain-slip bottom BC and rigid-lid top BC before divergence eval
         Kokkos::parallel_for(
-            "gale_da.init_slip_bc",
-            make_gale_mixed_policy_2d(ny, nx),
+            "ffsl_da.init_slip_bc",
+            make_ffsl_mixed_policy_2d(ny, nx),
             KOKKOS_LAMBDA(int j, int i) {
                 const int gj = ng + j;
                 const int gi = ng + i;
@@ -2774,8 +2774,8 @@ ContinuityProjectStats sturm_liouville_continuity_project(
         //    H_SLEVE * dphi = -(1 / (alpha * dt_proj)) * div(F)
         const double inv_adt = 1.0 / adt;
         Kokkos::parallel_for(
-            "gale_da.proj_rhs",
-            make_gale_policy_3d(ny, nx, nz),
+            "ffsl_da.proj_rhs",
+            make_ffsl_policy_3d(ny, nx, nz),
             KOKKOS_LAMBDA(int j, int i, int k) {
                 rhs(j, i, k) *= -inv_adt;
             });
@@ -2788,8 +2788,8 @@ ContinuityProjectStats sturm_liouville_continuity_project(
         helm.apply_grad_z(dphi, gz);
 
         Kokkos::parallel_for(
-            "gale_da.proj_uv",
-            make_gale_mixed_policy_2d(ny, nx),
+            "ffsl_da.proj_uv",
+            make_ffsl_mixed_policy_2d(ny, nx),
             KOKKOS_LAMBDA(int j, int i) {
                 const int ip = (i + 1 == nx) ? 0 : (i + 1);
                 const int jp = (j + 1 == ny) ? 0 : (j + 1);
@@ -2839,7 +2839,7 @@ ContinuityProjectStats sturm_liouville_continuity_project(
 
         // Periodic face wrap for u and v before bottom kinematic w_0
         Kokkos::parallel_for(
-            "gale_da.proj_u_face",
+            "ffsl_da.proj_u_face",
             make_policy_2d_da(ny, nz),
             KOKKOS_LAMBDA(int j, int k) {
                 const int gj = ng + j;
@@ -2850,7 +2850,7 @@ ContinuityProjectStats sturm_liouville_continuity_project(
                 }
             });
         Kokkos::parallel_for(
-            "gale_da.proj_v_face",
+            "ffsl_da.proj_v_face",
             make_policy_2d_da(nx, nz),
             KOKKOS_LAMBDA(int i, int k) {
                 const int gi = ng + i;
@@ -2862,8 +2862,8 @@ ContinuityProjectStats sturm_liouville_continuity_project(
             });
 
         Kokkos::parallel_for(
-            "gale_da.proj_w",
-            make_gale_policy_2d(ny, nx),
+            "ffsl_da.proj_w",
+            make_ffsl_policy_2d(ny, nx),
             KOKKOS_LAMBDA(int j, int i) {
                 const int gj = ng + j;
                 const int gi = ng + i;
@@ -2901,7 +2901,7 @@ ContinuityProjectStats sturm_liouville_continuity_project(
 
         double slip_e = 0.0;
         Kokkos::parallel_reduce(
-            "gale_da.check_slip",
+            "ffsl_da.check_slip",
             make_policy_2d_da(ny, nx),
             KOKKOS_LAMBDA(int j, int i, double& lmax) {
                 const int gj = ng + j;
@@ -2928,7 +2928,7 @@ ContinuityProjectStats sturm_liouville_continuity_project(
 }
 
 // =============================================================================
-// 4. GaleMorphingLETKF Implementation (4D-MM-LETKF, Eq. 15)
+// 4. FfslMorphingLETKF Implementation (4D-MM-LETKF, Eq. 15)
 // =============================================================================
 namespace {
 
@@ -3023,7 +3023,7 @@ void apply_posterior_residual_morphs(const Grid& grid, const ReferenceState& ref
 
 }  // namespace
 
-void GaleMorphingLETKF::estimate_member_morph(const Grid& grid, const ReferenceState& ref,
+void FfslMorphingLETKF::estimate_member_morph(const Grid& grid, const ReferenceState& ref,
                                               const State& state, int e,
                                               const std::vector<da::Observation>& obs,
                                               const MorphLETKFConfig& cfg,
@@ -3040,13 +3040,13 @@ void GaleMorphingLETKF::estimate_member_morph(const Grid& grid, const ReferenceS
     estimate_member_morph_from_cache(grid.cfg, cache, obs, cfg, morph_out);
 }
 
-MorphLETKFStats GaleMorphingLETKF::assimilate(const Grid& grid, const ReferenceState& ref,
-                                              const Gale3DHelmholtz& helm,
+MorphLETKFStats FfslMorphingLETKF::assimilate(const Grid& grid, const ReferenceState& ref,
+                                              const Ffsl3DHelmholtz& helm,
                                               const MorphLETKFConfig& cfg,
                                               const std::vector<da::Observation>& obs,
                                               State& state,
-                                              const GaleView3D<double>* ext_rhs,
-                                              const GaleView3D<double>* ext_dphi) {
+                                              const FfslView3D<double>* ext_rhs,
+                                              const FfslView3D<double>* ext_dphi) {
     MorphLETKFStats stats{};
     const int ne = grid.cfg.n_ens;
     if (obs.empty() || ne < 2) return stats;
@@ -3129,7 +3129,7 @@ MorphLETKFStats GaleMorphingLETKF::assimilate(const Grid& grid, const ReferenceS
         apply_posterior_residual_morphs(grid, ref, morphs, cfg, member_tmp, state, stats);
     }
 
-    // 5. Hydrostatic terrain-reference re-balancing + GALE 3D Sturm-Liouville continuity projection
+    // 5. Hydrostatic terrain-reference re-balancing + FFSL 3D Sturm-Liouville continuity projection
     if (cfg.enable_hydrostatic_rebalance) {
         hydrostatic_terrain_rebalance(grid, ref, state, true,
                                       /*anchor_surface=*/(stats.letkf_stats.assimilated_psfc > 0));
@@ -3144,15 +3144,15 @@ MorphLETKFStats GaleMorphingLETKF::assimilate(const Grid& grid, const ReferenceS
     return stats;
 }
 
-MorphLETKFStats GaleMorphingLETKF::assimilate_4d(const Grid& grid, const ReferenceState& ref,
-                                                 const Gale3DHelmholtz& helm,
+MorphLETKFStats FfslMorphingLETKF::assimilate_4d(const Grid& grid, const ReferenceState& ref,
+                                                 const Ffsl3DHelmholtz& helm,
                                                  const MorphLETKFConfig& cfg,
                                                  const std::vector<da::Observation>& obs,
                                                  const std::vector<State>& time_slot_states,
                                                  const std::vector<double>& slot_times_s,
                                                  State& analysis_state,
-                                                 const GaleView3D<double>* ext_rhs,
-                                                 const GaleView3D<double>* ext_dphi) {
+                                                 const FfslView3D<double>* ext_rhs,
+                                                 const FfslView3D<double>* ext_dphi) {
     if (time_slot_states.empty() || time_slot_states.size() != slot_times_s.size()) {
         return assimilate(grid, ref, helm, cfg, obs, analysis_state, ext_rhs, ext_dphi);
     }
@@ -3280,4 +3280,4 @@ MorphLETKFStats GaleMorphingLETKF::assimilate_4d(const Grid& grid, const Referen
     return stats;
 }
 
-}  // namespace echo::gale
+}  // namespace echo::ffsl

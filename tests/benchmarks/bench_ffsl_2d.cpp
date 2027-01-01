@@ -1,8 +1,8 @@
 #include "core/types.hpp"
-#include "dynamics/gale/gale_2d.hpp"
-#include "dynamics/gale/gale_duhamel.hpp"
-#include "dynamics/gale/gale_types.hpp"
-#include "dynamics/gale/gale_vertical.hpp"
+#include "dynamics/ffsl/ffsl_2d.hpp"
+#include "dynamics/ffsl/ffsl_duhamel.hpp"
+#include "dynamics/ffsl/ffsl_types.hpp"
+#include "dynamics/ffsl/ffsl_vertical.hpp"
 #include "physics/microphysics/p3.hpp"
 
 #include <algorithm>
@@ -15,7 +15,7 @@
 namespace {
 
 using namespace echo;
-using namespace echo::gale;
+using namespace echo::ffsl;
 
 // =============================================================================
 // Gate 0A: Vertical Eigenspace & 22.4 deg 4,000 m SLEVE Fused Chebyshev
@@ -44,7 +44,7 @@ bool run_gate_0a() {
         max_slope_deg = std::max(max_slope_deg, std::atan(sl) * 180.0 / phys::pi_num);
     }
 
-    GaleSettings gs;
+    FfslSettings gs;
     gs.alpha_si = 0.55;
     gs.n_fast_modes = 15;
     gs.cheb_local_sweeps = 6;
@@ -52,7 +52,7 @@ bool run_gate_0a() {
     gs.cheb_lmin = 0.48;
     gs.cheb_lmax = 1.26;
 
-    Gale2DHelmholtz helm;
+    Ffsl2DHelmholtz helm;
     helm.init_isa_mountain(nx, nz, dx, z_top, dt, s1, h_topo, gs);
 
     const double orth_err = helm.eig.orthogonality_error();
@@ -149,12 +149,12 @@ bool run_gate_0a() {
 bool run_gate_0b() {
     std::cout << "\n=== Gate 0B: Resting Steep Schar SLEVE Mountain (30 steps, dt=60s) ===\n";
 
-    Gale2DConfig cfg;
+    Ffsl2DConfig cfg;
     cfg.nx = 96;
     cfg.nz = 60;
     cfg.dx = 1000.0;
     cfg.z_top = 32000.0;
-    cfg.use_gale_stretch = true;
+    cfg.use_ffsl_stretch = true;
     cfg.sleve_s1 = 12000.0;
     cfg.sleve_s2 = 3500.0;
     cfg.dt = 60.0;
@@ -163,7 +163,7 @@ bool run_gate_0b() {
     cfg.k_diff = 0.0;
     cfg.enable_microphysics = false;
 
-    Gale2DDycore dycore(cfg);
+    Ffsl2DDycore dycore(cfg);
 
     // Steep Schar mountain: h(x) = 2500 * exp(-(x/5000)^2) * cos^2(pi*x/4000)
     std::vector<double> h_topo(static_cast<size_t>(cfg.nx));
@@ -176,7 +176,7 @@ bool run_gate_0b() {
     dycore.set_terrain(h_topo);
     dycore.init_reference_constant_N(300.0, 0.01);
 
-    Gale2DState st;
+    Ffsl2DState st;
     dycore.init_state_rest(st);
     const auto d0 = dycore.compute_diagnostics(st);
 
@@ -200,12 +200,12 @@ bool run_gate_0b() {
 bool run_gate_0c() {
     std::cout << "\n=== Gate 0C: Moving Steep Mountain Wave (U0=10 m/s, dt=30s) ===\n";
 
-    Gale2DConfig cfg;
+    Ffsl2DConfig cfg;
     cfg.nx = 128;
     cfg.nz = 60;
     cfg.dx = 2000.0;
     cfg.z_top = 32000.0;
-    cfg.use_gale_stretch = true;
+    cfg.use_ffsl_stretch = true;
     cfg.sleve_s1 = 10000.0;
     cfg.sleve_s2 = 3500.0;
     cfg.dt = 30.0;
@@ -226,11 +226,11 @@ bool run_gate_0c() {
     }
 
     // Run zero-Allreduce Fused Chebyshev dycore
-    Gale2DDycore dycore_cheb(cfg);
+    Ffsl2DDycore dycore_cheb(cfg);
     dycore_cheb.set_terrain(h_topo);
     dycore_cheb.init_reference_constant_N(300.0, 0.01);
 
-    Gale2DState st_cheb;
+    Ffsl2DState st_cheb;
     dycore_cheb.init_state_rest(st_cheb);
 
     // Initialize balanced terrain-following flow U0 = 10 m/s, w = U0 * G_{x,w}
@@ -246,13 +246,13 @@ bool run_gate_0c() {
     }
 
     // Reference exact FP64 PCG dycore run for head-to-head accuracy verification
-    Gale2DConfig cfg_pcg = cfg;
+    Ffsl2DConfig cfg_pcg = cfg;
     cfg_pcg.use_pcg_reference = true;
     cfg_pcg.fp16_local_modes = false;
-    Gale2DDycore dycore_pcg(cfg_pcg);
+    Ffsl2DDycore dycore_pcg(cfg_pcg);
     dycore_pcg.set_terrain(h_topo);
     dycore_pcg.init_reference_constant_N(300.0, 0.01);
-    Gale2DState st_pcg = st_cheb;
+    Ffsl2DState st_pcg = st_cheb;
 
     const auto d0 = dycore_cheb.compute_diagnostics(st_cheb);
     const int n_steps = 40;  // 1200 s = 20 min
@@ -373,7 +373,7 @@ bool run_gate_0d() {
         step_cubic_sl_2d(q_sl, N, N, L, L, static_cast<double>(step) * dt, dt, vel, source_nl);
     }
 
-    // 3. GALE 2-map 4km Duhamel + fine dq_S + donor-capped tile-local FV Priestley
+    // 3. FFSL 2-map 4km Duhamel + fine dq_S + donor-capped tile-local FV Priestley
     Duhamel2DConfig dcfg;
     dcfg.nx = N;
     dcfg.ny = N;
@@ -391,7 +391,7 @@ bool run_gate_0d() {
     for (int step = 0; step < nsteps; ++step) {
         duh.step(static_cast<double>(step) * dt, dt, vel, source_nl);
     }
-    const std::vector<double> q_gale = duh.reconstruct_and_restore();
+    const std::vector<double> q_ffsl = duh.reconstruct_and_restore();
 
     auto compute_max_grad = [&](const std::vector<double>& f) {
         double gmax = 0.0;
@@ -411,50 +411,50 @@ bool run_gate_0d() {
         return gmax;
     };
 
-    double mse_sl = 0.0, mse_gale = 0.0;
-    double min_q_gale = q_gale[0];
+    double mse_sl = 0.0, mse_ffsl = 0.0;
+    double min_q_ffsl = q_ffsl[0];
     for (size_t idx = 0; idx < q_exact.size(); ++idx) {
         const double d_sl = q_sl[idx] - q_exact[idx];
-        const double d_ga = q_gale[idx] - q_exact[idx];
+        const double d_ga = q_ffsl[idx] - q_exact[idx];
         mse_sl   += d_sl * d_sl;
-        mse_gale += d_ga * d_ga;
-        min_q_gale = std::min(min_q_gale, q_gale[idx]);
+        mse_ffsl += d_ga * d_ga;
+        min_q_ffsl = std::min(min_q_ffsl, q_ffsl[idx]);
     }
     const double rmse_sl   = std::sqrt(mse_sl / static_cast<double>(q_exact.size()));
-    const double rmse_gale = std::sqrt(mse_gale / static_cast<double>(q_exact.size()));
-    const double rmse_ratio = rmse_sl / std::max(1.0e-18, rmse_gale);
+    const double rmse_ffsl = std::sqrt(mse_ffsl / static_cast<double>(q_exact.size()));
+    const double rmse_ratio = rmse_sl / std::max(1.0e-18, rmse_ffsl);
 
     const double grad_ex   = compute_max_grad(q_exact);
     const double grad_sl   = compute_max_grad(q_sl);
-    const double grad_gale = compute_max_grad(q_gale);
-    const double peak_grad_pct = 100.0 * grad_gale / grad_ex;
-    const double max_tile_err  = duh.max_tile_conservation_error(q_gale);
+    const double grad_ffsl = compute_max_grad(q_ffsl);
+    const double peak_grad_pct = 100.0 * grad_ffsl / grad_ex;
+    const double max_tile_err  = duh.max_tile_conservation_error(q_ffsl);
 
     std::cout << std::fixed << std::setprecision(4)
-              << "  RMSE (SL vs GALE)            : " << rmse_sl << " vs " << rmse_gale
+              << "  RMSE (SL vs FFSL)            : " << rmse_sl << " vs " << rmse_ffsl
               << " (" << std::setprecision(2) << rmse_ratio << "x lower!)\n"
-              << "  Peak gradient (SL vs GALE)   : " << std::setprecision(1)
+              << "  Peak gradient (SL vs FFSL)   : " << std::setprecision(1)
               << 100.0 * grad_sl / grad_ex << "% vs " << peak_grad_pct << "%\n"
               << std::scientific << std::setprecision(3)
-              << "  min(q_gale)                  : " << min_q_gale << "\n"
+              << "  min(q_ffsl)                  : " << min_q_ffsl << "\n"
               << "  Max tile-local FV residual   : " << max_tile_err << "\n";
 
     const bool duh_ok = (rmse_ratio >= 3.0) &&
                         (peak_grad_pct > 95.0) &&
-                        (min_q_gale >= 0.0) &&
+                        (min_q_ffsl >= 0.0) &&
                         (max_tile_err < 1.0e-12);
 
     // -------------------------------------------------------------------------
-    // Gate 0D-2: Straka et al. (1993) Cold Density Current in 2D GALE Dycore
+    // Gate 0D-2: Straka et al. (1993) Cold Density Current in 2D FFSL Dycore
     // -------------------------------------------------------------------------
-    std::cout << "\n=== Gate 0D-2: Straka Density Current in 2D GALE Dycore (t=900s) ===\n";
+    std::cout << "\n=== Gate 0D-2: Straka Density Current in 2D FFSL Dycore (t=900s) ===\n";
 
-    Gale2DConfig scfg;
+    Ffsl2DConfig scfg;
     scfg.nx = 256;
     scfg.nz = 32;
     scfg.dx = 200.0;
     scfg.z_top = 6400.0;
-    scfg.use_gale_stretch = false;
+    scfg.use_ffsl_stretch = false;
     scfg.dt = 3.0;          // 3x larger timestep than RK3-HEVI!
     scfg.rayleigh_depth = 0.0;
     scfg.k_diff = 75.0;     // Exact Straka constant viscosity K = 75 m^2/s
@@ -463,10 +463,10 @@ bool run_gate_0d() {
     scfg.fp16_local_modes = false;
     scfg.settings.cheb_outer_iters = 6;
 
-    Gale2DDycore straka(scfg);
+    Ffsl2DDycore straka(scfg);
     straka.init_reference_isentropic(300.0);
 
-    Gale2DState sst;
+    Ffsl2DState sst;
     straka.init_state_rest(sst);
 
     // Initialize Straka -15 K cold bubble centered at (x=0, z=3000 m)
@@ -529,12 +529,12 @@ bool run_gate_0d() {
 bool run_gate_0e() {
     std::cout << "\n=== Gate 0E: Moist Convective Thermal + Shared 2M P3 (t=900s) ===\n";
 
-    Gale2DConfig mcfg;
+    Ffsl2DConfig mcfg;
     mcfg.nx = 80;
     mcfg.nz = 48;
     mcfg.dx = 500.0;
     mcfg.z_top = 14400.0;
-    mcfg.use_gale_stretch = false;
+    mcfg.use_ffsl_stretch = false;
     mcfg.dt = 5.0;  // 2.5x larger timestep than RK3-HEVI
     mcfg.rayleigh_depth = 2500.0;
     mcfg.rayleigh_amp = 1.0 / 180.0;
@@ -547,7 +547,7 @@ bool run_gate_0e() {
     mcfg.fp16_local_modes = true;
     mcfg.settings.cheb_outer_iters = 6;
 
-    Gale2DDycore moist(mcfg);
+    Ffsl2DDycore moist(mcfg);
     moist.init_reference_from_profile(
         [](double z) {
             if (z < 12000.0) return 298.0 + 0.0032 * z;
@@ -557,7 +557,7 @@ bool run_gate_0e() {
             return 0.0145 * std::exp(-z / 2800.0);
         });
 
-    Gale2DState mst;
+    Ffsl2DState mst;
     moist.init_state_rest(mst);
 
     // Warm moist thermal bubble matching bench_moist_bubble.cpp
@@ -635,7 +635,7 @@ int main(int argc, char* argv[]) {
     Kokkos::initialize(argc, argv);
     {
         std::cout << "=====================================================================\n";
-        std::cout << "  ECHO-GALE Gate 0 Crucible Verification Suite (bench_gale_2d)\n";
+        std::cout << "  ECHO FFSL Gate 0 Crucible Verification Suite (bench_ffsl_2d)\n";
         std::cout << "=====================================================================\n";
 
         const bool ok_a = run_gate_0a();
@@ -646,7 +646,7 @@ int main(int argc, char* argv[]) {
 
         std::cout << "\n---------------------------------------------------------------------\n";
         if (ok_a && ok_b && ok_c && ok_d && ok_e) {
-            std::cout << "[ALL PASS] ECHO-GALE Gate 0 (0A-0E) passed all verification criteria!\n";
+            std::cout << "[ALL PASS] ECHO FFSL Gate 0 (0A-0E) passed all verification criteria!\n";
         } else {
             std::cerr << "[FAIL] One or more Gate 0 checks failed ("
                       << "0A=" << ok_a << " 0B=" << ok_b << " 0C=" << ok_c

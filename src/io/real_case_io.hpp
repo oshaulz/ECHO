@@ -5,7 +5,7 @@
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
 #include "core/types.hpp"
-#include "dynamics/gale/gale_types.hpp"
+#include "dynamics/ffsl/ffsl_types.hpp"
 #include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
 
@@ -23,9 +23,9 @@
 #include <cuda_runtime.h>
 #endif
 
-namespace echo::gale {
-class Gale3DHelmholtz;
-}  // namespace echo::gale
+namespace echo::ffsl {
+class Ffsl3DHelmholtz;
+}  // namespace echo::ffsl
 
 namespace echo::da {
 class DualResEnVarOp;
@@ -368,7 +368,7 @@ struct Balanced3DVarConfig {
     double geo_balance_w     = 0.25;     // Damped mesoscale-synoptic geostrophic / thermal-wind coupling weight
     double f_min_s           = 5.0e-5;   // Minimum |f_eff| Coriolis floor [s^-1]
     double psfc_max_dz_m     = 300.0;    // Max |z_stn - h_topo| elevation QC for Psfc [m]
-    bool   project_helmholtz = true;     // Apply GALE SLEVE continuity projection when helm != nullptr
+    bool   project_helmholtz = true;     // Apply FFSL SLEVE continuity projection when helm != nullptr
 
     // Hybrid 3DEnVar / 4DEnVar ensemble covariance blending:
     //   B_hyb = (1 - hybrid_beta) * U_s U_s^T + hybrid_beta * U_e U_e^T
@@ -533,11 +533,11 @@ int apply_balanced_3dvar_deterministic(const Grid& grid,
                                        const ReferenceState& ref,
                                        const std::vector<da::Observation>& obs,
                                        State& state,
-                                       const gale::Gale3DHelmholtz* helm = nullptr,
+                                       const ffsl::Ffsl3DHelmholtz* helm = nullptr,
                                        const Balanced3DVarConfig& cfg = Balanced3DVarConfig{},
                                        Balanced3DVarStats* stats_out = nullptr,
-                                       const gale::GaleView3D<double>* ext_rhs = nullptr,
-                                       const gale::GaleView3D<double>* ext_dphi = nullptr,
+                                       const ffsl::FfslView3D<double>* ext_rhs = nullptr,
+                                       const ffsl::FfslView3D<double>* ext_dphi = nullptr,
                                        const State* ens_bg = nullptr,
                                        const da::EnsembleObsTrajectory* traj_4d = nullptr,
                                        VarBCState* varbc_state = nullptr);
@@ -614,17 +614,17 @@ bool apply_fused_radar_nudging(const std::string& path,
 
 // Full 3D Gridded DA: assimilates multi-radar 4D gridded (u, v, w) winds + optional dual-pol P3
 // hydrometeors + updraft-core thermodynamic balance into deterministic (n_ens == 1) and ensemble
-// (n_ens >= 2, exact spread-preserving mean increment) ECHO states. When helm != nullptr (GALE),
+// (n_ens >= 2, exact spread-preserving mean increment) ECHO states. When helm != nullptr (FFSL),
 // applies a SLEVE Sturm-Liouville Helmholtz continuity projection to prevent acoustic/gravity shocks.
 bool apply_gridded_radar_da(const std::string& path,
                             const Grid& grid,
                             const ReferenceState& ref,
                             const GriddedDAConfig& gcfg,
                             State& state,
-                            const gale::Gale3DHelmholtz* helm = nullptr,
+                            const ffsl::Ffsl3DHelmholtz* helm = nullptr,
                             GriddedDAStats* stats_out = nullptr,
-                            const gale::GaleView3D<double>* ext_rhs = nullptr,
-                            const gale::GaleView3D<double>* ext_dphi = nullptr);
+                            const ffsl::FfslView3D<double>* ext_rhs = nullptr,
+                            const ffsl::FfslView3D<double>* ext_dphi = nullptr);
 
 // Guarded Pre-Forecast Radar Latent Heating IAU (LH-IAU):
 // Pre-cycling ONLY (100% OFF during free forecast -> 0 B alloc, 0 kernels, 0.0 ms/step).
@@ -708,7 +708,7 @@ public:
 
     // Apply one guarded LH-IAU step at [sim_time_s, sim_time_s + dt] right before dycore.step().
     // Returns true if heating was active on this step (caller should invalidate dycore halos).
-    // Leaves Gale3DDycore::rho_dry_ and momentum/pressure fields untouched and never increases RH.
+    // Leaves Ffsl3DDycore::rho_dry_ and momentum/pressure fields untouched and never increases RH.
     bool apply_step(double sim_time_s,
                     double dt,
                     const Grid& grid,

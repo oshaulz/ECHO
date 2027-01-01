@@ -296,7 +296,7 @@ struct GridConfig {
 
     // Continental HRRR + HRDPS unified 2 km uniform domain (6,400 x 5,120 km, 491.52M cells):
     // Unites CONUS (HRRR) and Canada (HRDPS) on one uniform 2 km LCC grid up to z_top = 32 km,
-    // fitting cleanly on a single 24 GB GPU (~14.4 GB VRAM) with ECHO-GALE.
+    // fitting cleanly on a single 24 GB GPU (~14.4 GB VRAM) with ECHO FFSL.
     static GridConfig hrrr_hrdps_2km(int ensemble_members = 1) {
         GridConfig cfg;
         cfg.nx = 3200;
@@ -363,8 +363,8 @@ struct GridConfig {
     ECHO_INLINE int ny_tot() const { return ny + 2 * ng; }
 };
 
-// Runtime configuration for the ECHO-GALE dynamical core (default ECHO backend)
-struct GaleSettings {
+// Runtime configuration for the ECHO semi-implicit FFSL dynamical core (default ECHO backend)
+struct FfslSettings {
     double alpha_si                 = 0.55;  // Semi-implicit Crank-Nicolson off-centering parameter
     int    n_fast_modes             = 15;    // Global fast vertical normal modes (m = 0 .. n_fast_modes - 1)
     int    cheb_local_sweeps        = 6;     // Optimal local Chebyshev sweeps for m >= n_fast_modes
@@ -390,21 +390,21 @@ struct GaleSettings {
 // Selectable dynamical core backend
 enum class DycoreType : int {
     RK3Hevi = 0,  // Wicker-Skamarock RK3 + WENO5-Z + HEVI (reference baseline)
-    GALE    = 1   // ECHO-GALE: Semi-Implicit FFSL + Fused Chebyshev 3D SLEVE Helmholtz + Tucker/Q-DEIM
+    FFSL    = 1   // ECHO FFSL: Semi-Implicit FFSL + Fused Chebyshev 3D SLEVE Helmholtz + Tucker/Q-DEIM
 };
 
 // Runtime dynamics & physics configuration
 struct ModelConfig {
-    DycoreType dycore = DycoreType::GALE;
-    double dt = 10.0;                // Macro-timestep [s] (60 s ECHO-GALE; 10-12 s RK3-HEVI)
-    int n_acoustic = 6;              // Acoustic sub-steps per full RK3 step (unused by GALE)
+    DycoreType dycore = DycoreType::FFSL;
+    double dt = 10.0;                // Macro-timestep [s] (60 s ECHO FFSL; 10-12 s RK3-HEVI)
+    int n_acoustic = 6;              // Acoustic sub-steps per full RK3 step (unused by FFSL)
     double div_damp_alpha = 0.08;    // 3D acoustic divergence damping coefficient
     double hevi_beta = 0.1;          // Vertical implicit off-centering (0 = CN, 0.1 = slightly implicit)
     double rayleigh_depth = 5000.0;  // Upper-lid Klemp implicit Rayleigh sponge thickness [m]
     double rayleigh_tau = 300.0;     // Upper-lid Rayleigh damping timescale [s] (0 = disabled)
 
-    // ECHO-GALE dynamical core & solver settings
-    GaleSettings gale;
+    // ECHO semi-implicit FFSL dynamical core & solver settings
+    FfslSettings ffsl;
 
     // Lateral Davies relaxation sponge (active when bc == Davies)
     int davies_width = 10;

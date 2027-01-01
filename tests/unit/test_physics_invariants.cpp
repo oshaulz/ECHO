@@ -2,8 +2,8 @@
 #include "core/map_projection.hpp"
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
-#include "dynamics/gale/gale_3d.hpp"
-#include "dynamics/gale/gale_da.hpp"
+#include "dynamics/ffsl/ffsl_3d.hpp"
+#include "dynamics/ffsl/ffsl_da.hpp"
 #include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
 #include "ensemble/stochastic.hpp"
@@ -1680,7 +1680,7 @@ void test_tier1_convective_and_nocturnal_fixes() {
                     for (int i = 0; i < scfg.nx_tot(); ++i)
                         h_thh(e, k, j, i) = echo::Real(2.0);
         Kokkos::deep_copy(s_hyd.theta_p, h_thh);
-        echo::gale::hydrostatic_terrain_rebalance(sg, sr, s_hyd, true);
+        echo::ffsl::hydrostatic_terrain_rebalance(sg, sr, s_hyd, true);
         auto h_pih = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_hyd.pi_p);
         double pi_top = static_cast<double>(h_pih(0, scfg.nz - 1, scfg.ng + 10, scfg.ng + 10));
         double pi_sfc = static_cast<double>(h_pih(0, 0, scfg.ng + 10, scfg.ng + 10));
@@ -1688,7 +1688,7 @@ void test_tier1_convective_and_nocturnal_fixes() {
               "Track 1 (10.1): top-down hydrostatic_terrain_rebalance gives 0 Pa top dome & hydrostatic low at sfc");
     }
 
-    // 10.2 Track 2: GALE horizontal Smagorinsky Kh + monotonic Filter6 lateral mixing & conservation on qv
+    // 10.2 Track 2: FFSL horizontal Smagorinsky Kh + monotonic Filter6 lateral mixing & conservation on qv
     {
         echo::GridConfig qcfg;
         qcfg.nx = 16; qcfg.ny = 16; qcfg.nz = 10;
@@ -1729,15 +1729,15 @@ void test_tier1_convective_and_nocturnal_fixes() {
         };
         const double vmass0 = calc_water_mass();
         echo::ModelConfig qmcfg;
-        qmcfg.dycore = echo::DycoreType::GALE;
+        qmcfg.dycore = echo::DycoreType::FFSL;
         qmcfg.dt = 60.0;
         qmcfg.enable_turbulence = true;
         qmcfg.enable_microphysics = true;  // Enables moist tracer advection/Smag/Filter6 while staying subsaturated
         qmcfg.enable_surface = false;
         qmcfg.enable_pbl_tke = false;
         qmcfg.enable_radiation = false;
-        qmcfg.gale.n_fast_modes = 6;
-        echo::gale::Gale3DDycore qdyc(qg, qr, qmcfg, qmcfg.gale);
+        qmcfg.ffsl.n_fast_modes = 6;
+        echo::ffsl::Ffsl3DDycore qdyc(qg, qr, qmcfg, qmcfg.ffsl);
         qdyc.import_from_state(qs);
         for (int s = 0; s < 3; ++s) qdyc.step(qs, 60.0);
         const double vmass1 = calc_water_mass();
@@ -1746,11 +1746,11 @@ void test_tier1_convective_and_nocturnal_fixes() {
         double qv_nbr  = static_cast<double>(h_qv1(0, 3, ng + 7, ng + 6));
         double vdrift  = std::abs(vmass1 - vmass0) / std::max(vmass0, 1.0e-12);
         std::cout << std::fixed << std::setprecision(5)
-                  << "  [10.2] GALE qv mixing: core 0.00400 -> " << qv_core
+                  << "  [10.2] FFSL qv mixing: core 0.00400 -> " << qv_core
                   << ", neighbor 0.00100 -> " << qv_nbr
                   << ", vapor_mass_drift=" << std::scientific << std::setprecision(2) << vdrift << "\n" << std::fixed;
         check(qv_core < 0.0036 && qv_nbr > 0.00105 && vdrift < 1.0e-4,
-              "Track 2 (10.2): GALE lateral Smag+Filter6 entrains 2dx qv plumes & conserves vapor mass");
+              "Track 2 (10.2): FFSL lateral Smag+Filter6 entrains 2dx qv plumes & conserves vapor mass");
     }
 
     // 10.3 Track 3: Nocturnal stomatal closure, nocturnal Ri TKE decay, & moist N_m^2 / in-cloud Kh cap
@@ -6752,7 +6752,7 @@ void test_tripleclouds_3m_optics_kirchhoff_and_rescaling() {
         qmc.start_day_of_year = 339;
         qmc.start_utc_seconds = 18.0 * 3600.0;
         qmc.rad_dt = 300.0;
-        qmc.gale.n_fast_modes = 4;
+        qmc.ffsl.n_fast_modes = 4;
         echo::State qst(qcfg);
         qst.zero();
         Kokkos::deep_copy(qst.sfc.land_mask, echo::Real(1.0));
@@ -6773,7 +6773,7 @@ void test_tripleclouds_3m_optics_kirchhoff_and_rescaling() {
         Kokkos::deep_copy(qst.sfc.forest_frac, h_for);
         Kokkos::deep_copy(qst.sfc.gvf, h_gvf);
 
-        echo::gale::Gale3DDycore qdyc(qgrid, qref, qmc, qmc.gale);
+        echo::ffsl::Ffsl3DDycore qdyc(qgrid, qref, qmc, qmc.ffsl);
         qdyc.import_from_state(qst);
         qdyc.step(qst, 60.0);
         auto h_swn_g = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, qst.sfc.sw_net);
@@ -6810,7 +6810,7 @@ void test_tripleclouds_3m_optics_kirchhoff_and_rescaling() {
         // whereas old no-EoT approximation gave mu_approx ~ -0.054 (<= -0.02, erroneously holding 600s night cadence).
         emc.start_utc_seconds = 11.0 * 3600.0 + 36.5 * 60.0;
         emc.rad_dt = 300.0;
-        emc.gale.n_fast_modes = 4;
+        emc.ffsl.n_fast_modes = 4;
         echo::State est(ecfg);
         est.zero();
         Kokkos::deep_copy(est.sfc.land_mask, echo::Real(1.0));
@@ -6818,7 +6818,7 @@ void test_tripleclouds_3m_optics_kirchhoff_and_rescaling() {
         Kokkos::deep_copy(est.sfc.emiss_land, echo::Real(0.96));
         Kokkos::deep_copy(est.sfc.t_skin, echo::Real(278.0));
         Kokkos::deep_copy(est.sfc.sky_view, echo::Real(1.0));
-        echo::gale::Gale3DDycore edyc(egrid, eref, emc, emc.gale);
+        echo::ffsl::Ffsl3DDycore edyc(egrid, eref, emc, emc.ffsl);
         edyc.import_from_state(est);
         // Step 0 initializes radiation at t=0 (utc_mid = 11:39Z); advance 300 s -> must re-evaluate at t=300 s!
         edyc.step(est, 60.0);
@@ -6884,10 +6884,10 @@ void test_sleve_qv_slope_damping_invariants() {
             }
         }
         Kokkos::deep_copy(st.qv, h_qv);
-        echo::gale::hydrostatic_terrain_rebalance(grid, ref, st, true);
+        echo::ffsl::hydrostatic_terrain_rebalance(grid, ref, st, true);
 
         echo::ModelConfig mcfg;
-        mcfg.dycore = echo::DycoreType::GALE;
+        mcfg.dycore = echo::DycoreType::FFSL;
         mcfg.dt = 60.0;
         mcfg.enable_microphysics = true;
         mcfg.enable_p3_ice = false;
@@ -6897,9 +6897,9 @@ void test_sleve_qv_slope_damping_invariants() {
         mcfg.enable_pbl_tke = true;
         mcfg.enable_surface = false;
         mcfg.enable_radiation = false;
-        mcfg.gale.n_fast_modes = 6;
+        mcfg.ffsl.n_fast_modes = 6;
 
-        echo::gale::Gale3DDycore dyc(grid, ref, mcfg, mcfg.gale);
+        echo::ffsl::Ffsl3DDycore dyc(grid, ref, mcfg, mcfg.ffsl);
         dyc.set_diff_6th_factor(0.10);
         dyc.import_from_state(st);
         const int j_pk = gcfg.ng + gcfg.ny / 2;
@@ -6970,10 +6970,10 @@ void test_sleve_qv_slope_damping_invariants() {
                     h_qv0(0, k, j, i) = qk;
         }
         Kokkos::deep_copy(fst.qv, h_qv0);
-        echo::gale::hydrostatic_terrain_rebalance(fgrid, fref, fst, true);
+        echo::ffsl::hydrostatic_terrain_rebalance(fgrid, fref, fst, true);
 
         echo::ModelConfig fmcfg;
-        fmcfg.dycore = echo::DycoreType::GALE;
+        fmcfg.dycore = echo::DycoreType::FFSL;
         fmcfg.dt = 60.0;
         fmcfg.enable_microphysics = true;
         fmcfg.enable_p3_ice = false;
@@ -6983,9 +6983,9 @@ void test_sleve_qv_slope_damping_invariants() {
         fmcfg.enable_pbl_tke = true;
         fmcfg.enable_surface = false;
         fmcfg.enable_radiation = false;
-        fmcfg.gale.n_fast_modes = 6;
+        fmcfg.ffsl.n_fast_modes = 6;
 
-        echo::gale::Gale3DDycore fdyc(fgrid, fref, fmcfg, fmcfg.gale);
+        echo::ffsl::Ffsl3DDycore fdyc(fgrid, fref, fmcfg, fmcfg.ffsl);
         fdyc.set_diff_6th_factor(0.10);
         fdyc.import_from_state(fst);
 

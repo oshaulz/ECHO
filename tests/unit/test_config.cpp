@@ -21,12 +21,12 @@ void check(bool cond, const std::string& msg) {
 
 void test_defaults_and_presets() {
     echo::ModelConfig default_mc;
-    check(default_mc.dycore == echo::DycoreType::GALE,
-          "ModelConfig defaults to DycoreType::GALE (ECHO-GALE)");
+    check(default_mc.dycore == echo::DycoreType::FFSL,
+          "ModelConfig defaults to DycoreType::FFSL (ECHO semi-implicit FFSL)");
 
     echo::RunConfig hh;
     check(echo::make_preset_config("hrrr_hrdps_2km", hh), "make_preset hrrr_hrdps_2km");
-    check(hh.model.dycore == echo::DycoreType::GALE &&
+    check(hh.model.dycore == echo::DycoreType::FFSL &&
               hh.grid.nx == 3200 && hh.grid.ny == 2560 && hh.grid.nz == 60 &&
               std::abs(hh.grid.dx - 2000.0) < 1e-6 &&
               std::abs(hh.grid.z_top - 32000.0) < 1e-6 &&
@@ -43,8 +43,8 @@ void test_defaults_and_presets() {
 
     echo::RunConfig gl;
     check(echo::make_preset_config("great_lakes_2km", gl), "make_preset great_lakes_2km");
-    check(gl.model.dycore == echo::DycoreType::GALE && std::abs(gl.model.dt - 60.0) < 1e-6,
-          "great_lakes_2km preset uses ECHO-GALE with dt=60 s");
+    check(gl.model.dycore == echo::DycoreType::FFSL && std::abs(gl.model.dt - 60.0) < 1e-6,
+          "great_lakes_2km preset uses ECHO FFSL with dt=60 s");
     auto gl_mem = echo::estimate_config_memory_mb(gl);
     check(gl_mem.total_mb == gl_mem.grid_state_mb && gl_mem.total_mb > 0.0,
           "great_lakes_2km memory estimate equals audited grid+state+dycore total");
@@ -124,18 +124,18 @@ void test_parse_overrides_and_roundtrip() {
     std::vector<std::string> warnings;
     check(echo::validate_config(cfg2, warnings, err), "Validated roundtripped config (" + err + ")");
 
-    // [gale] TOML parsing, alias support ("echo", "echo_gale", "gale"), and full round-trip
-    const std::string gale_toml = R"(
+    // [ffsl] TOML parsing, alias support ("ffsl", "echo", "echo_ffsl", legacy "gale"/"echo_gale"), and full round-trip
+    const std::string ffsl_toml = R"(
         [run]
         preset = "hrrr_hrdps_2km"
         n_ens = 2
         hours = 48.0
 
         [dynamics]
-        dycore = "echo_gale"
+        dycore = "ffsl"
         dt = 45.0
 
-        [gale]
+        [ffsl]
         alpha_si = 0.58
         n_fast_modes = 16
         cheb_local_sweeps = 7
@@ -152,31 +152,59 @@ void test_parse_overrides_and_roundtrip() {
         enable_cuda_graphs = false
         enable_hazards = true
     )";
-    echo::RunConfig gcfg;
-    check(echo::load_config_string(gale_toml, gcfg, err), "Parse [gale] TOML (" + err + ")");
-    check(gcfg.model.dycore == echo::DycoreType::GALE &&
-              std::abs(gcfg.model.gale.alpha_si - 0.58) < 1e-6 &&
-              gcfg.model.gale.n_fast_modes == 16 &&
-              gcfg.model.gale.cheb_local_sweeps == 7 &&
-              gcfg.model.gale.cheb_outer_iters == 9 &&
-              !gcfg.model.gale.enable_qdeim && !gcfg.model.gale.enable_cuda_graphs &&
-              gcfg.model.gale.enable_hazards,
-          "[gale] settings parsed accurately");
-    check(echo::apply_config_override(gcfg, "dynamics.dycore=echo", err) &&
-              gcfg.model.dycore == echo::DycoreType::GALE,
-          "dynamics.dycore='echo' alias maps to DycoreType::GALE");
-    std::string gser = echo::serialize_config_toml(gcfg);
-    echo::RunConfig gcfg2;
-    check(echo::load_config_string(gser, gcfg2, err), "Roundtrip re-parse [gale] TOML (" + err + ")");
-    check(gcfg2.model.dycore == echo::DycoreType::GALE &&
-              std::abs(gcfg2.model.gale.alpha_si - gcfg.model.gale.alpha_si) < 1e-6 &&
-              gcfg2.model.gale.n_fast_modes == gcfg.model.gale.n_fast_modes &&
-              gcfg2.model.gale.cheb_local_sweeps == gcfg.model.gale.cheb_local_sweeps &&
-              gcfg2.model.gale.cheb_outer_iters == gcfg.model.gale.cheb_outer_iters &&
-              gcfg2.model.gale.duhamel_window_steps == gcfg.model.gale.duhamel_window_steps &&
-              gcfg2.model.gale.enable_qdeim == gcfg.model.gale.enable_qdeim &&
-              gcfg2.model.gale.enable_hazards == gcfg.model.gale.enable_hazards,
-          "[gale] TOML roundtrips identically");
+    echo::RunConfig fcfg;
+    check(echo::load_config_string(ffsl_toml, fcfg, err), "Parse [ffsl] TOML (" + err + ")");
+    check(fcfg.model.dycore == echo::DycoreType::FFSL &&
+              std::abs(fcfg.model.ffsl.alpha_si - 0.58) < 1e-6 &&
+              fcfg.model.ffsl.n_fast_modes == 16 &&
+              fcfg.model.ffsl.cheb_local_sweeps == 7 &&
+              fcfg.model.ffsl.cheb_outer_iters == 9 &&
+              !fcfg.model.ffsl.enable_qdeim && !fcfg.model.ffsl.enable_cuda_graphs &&
+              fcfg.model.ffsl.enable_hazards,
+          "[ffsl] settings parsed accurately");
+    check(echo::apply_config_override(fcfg, "dynamics.dycore=echo", err) &&
+              fcfg.model.dycore == echo::DycoreType::FFSL,
+          "dynamics.dycore='echo' alias maps to DycoreType::FFSL");
+    std::string fser = echo::serialize_config_toml(fcfg);
+    check(fser.find("[ffsl]") != std::string::npos && fser.find("dycore = \"ffsl\"") != std::string::npos,
+          "Serialized TOML emits canonical [ffsl] section and dycore='ffsl'");
+    echo::RunConfig fcfg2;
+    check(echo::load_config_string(fser, fcfg2, err), "Roundtrip re-parse [ffsl] TOML (" + err + ")");
+    check(fcfg2.model.dycore == echo::DycoreType::FFSL &&
+              std::abs(fcfg2.model.ffsl.alpha_si - fcfg.model.ffsl.alpha_si) < 1e-6 &&
+              fcfg2.model.ffsl.n_fast_modes == fcfg.model.ffsl.n_fast_modes &&
+              fcfg2.model.ffsl.cheb_local_sweeps == fcfg.model.ffsl.cheb_local_sweeps &&
+              fcfg2.model.ffsl.cheb_outer_iters == fcfg.model.ffsl.cheb_outer_iters &&
+              fcfg2.model.ffsl.duhamel_window_steps == fcfg.model.ffsl.duhamel_window_steps &&
+              fcfg2.model.ffsl.enable_qdeim == fcfg.model.ffsl.enable_qdeim &&
+              fcfg2.model.ffsl.enable_hazards == fcfg.model.ffsl.enable_hazards,
+          "[ffsl] TOML roundtrips identically");
+
+    // Backwards-compatible legacy [gale] / dycore='gale' / --set gale.* alias support
+    const std::string legacy_alias_toml = R"(
+        [run]
+        preset = "hrrr_hrdps_2km"
+        n_ens = 2
+
+        [dynamics]
+        dycore = "echo_gale"
+
+        [gale]
+        alpha_si = 0.60
+        n_fast_modes = 14
+        enable_hazards = true
+    )";
+    echo::RunConfig lcfg;
+    check(echo::load_config_string(legacy_alias_toml, lcfg, err) &&
+              lcfg.model.dycore == echo::DycoreType::FFSL &&
+              std::abs(lcfg.model.ffsl.alpha_si - 0.60) < 1e-6 &&
+              lcfg.model.ffsl.n_fast_modes == 14 &&
+              lcfg.model.ffsl.enable_hazards,
+          "Legacy [gale] section and dycore='echo_gale' silently alias to [ffsl]/DycoreType::FFSL");
+    check(echo::apply_config_override(lcfg, "dynamics.dycore=gale", err) &&
+              echo::apply_config_override(lcfg, "gale.enable_hazards=false", err) &&
+              lcfg.model.dycore == echo::DycoreType::FFSL && !lcfg.model.ffsl.enable_hazards,
+          "Legacy dynamics.dycore='gale' and gale.* CLI overrides silently alias to ffsl");
 }
 
 void test_validation_and_error_reporting() {
@@ -195,12 +223,12 @@ void test_validation_and_error_reporting() {
     check(!echo::validate_config(cfg, warnings, err),
           "Rejects non-positive dynamics.dt (" + err + ")");
 
-    // Invalid gale.cheb_lmin >= gale.cheb_lmax must fail validation
+    // Invalid ffsl.cheb_lmin >= ffsl.cheb_lmax must fail validation
     echo::make_preset_config("great_lakes_2km", cfg);
-    cfg.model.gale.cheb_lmin = 1.5;
-    cfg.model.gale.cheb_lmax = 1.2;
+    cfg.model.ffsl.cheb_lmin = 1.5;
+    cfg.model.ffsl.cheb_lmax = 1.2;
     check(!echo::validate_config(cfg, warnings, err),
-          "Rejects gale.cheb_lmin >= gale.cheb_lmax (" + err + ")");
+          "Rejects ffsl.cheb_lmin >= ffsl.cheb_lmax (" + err + ")");
 
     // Advisory warning when stochastic physics enabled with n_ens=1
     echo::make_preset_config("great_lakes_2km", cfg);
@@ -225,14 +253,14 @@ void test_bundled_preset_files() {
     if (cfg_dir.empty()) return;
 
     const std::vector<std::pair<std::string, echo::DycoreType>> files = {
-        {"hrrr_hrdps_2km.toml", echo::DycoreType::GALE},
-        {"hrrr_conus_2km.toml", echo::DycoreType::GALE},
-        {"ne_pacific_2km.toml", echo::DycoreType::GALE},
-        {"canada_severe_2km.toml", echo::DycoreType::GALE},
-        {"great_lakes_2km.toml", echo::DycoreType::GALE},
-        {"southern_plains_2km.toml", echo::DycoreType::GALE},
-        {"southern_ontario_2km_mig.toml", echo::DycoreType::GALE},
-        {"regional_1km.toml", echo::DycoreType::GALE},
+        {"hrrr_hrdps_2km.toml", echo::DycoreType::FFSL},
+        {"hrrr_conus_2km.toml", echo::DycoreType::FFSL},
+        {"ne_pacific_2km.toml", echo::DycoreType::FFSL},
+        {"canada_severe_2km.toml", echo::DycoreType::FFSL},
+        {"great_lakes_2km.toml", echo::DycoreType::FFSL},
+        {"southern_plains_2km.toml", echo::DycoreType::FFSL},
+        {"southern_ontario_2km_mig.toml", echo::DycoreType::FFSL},
+        {"regional_1km.toml", echo::DycoreType::FFSL},
         {"north_america_6km.toml", echo::DycoreType::RK3Hevi},
     };
     for (const auto& [fname, expect_dycore] : files) {

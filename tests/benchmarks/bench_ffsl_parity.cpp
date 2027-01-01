@@ -2,7 +2,7 @@
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
 #include "core/types.hpp"
-#include "dynamics/gale/gale_3d.hpp"
+#include "dynamics/ffsl/ffsl_3d.hpp"
 #include "ensemble/diagnostics.hpp"
 
 #include <algorithm>
@@ -20,7 +20,7 @@
 namespace {
 
 using namespace echo;
-using namespace echo::gale;
+using namespace echo::ffsl;
 
 constexpr uint32_t kRefMagic   = 0x45434850u;  // "ECHP"
 constexpr uint32_t kRefVersion = 1u;
@@ -206,7 +206,7 @@ std::vector<float> pack_interior_3d(const View3D<Real>& view, int ny_out, int nx
 }
 
 CaseSnapshot capture_snapshot(const std::string& name, const GridConfig& cfg,
-                              const State& state, const GaleStepStats& stats,
+                              const State& state, const FfslStepStats& stats,
                               double ms_per_step, double mcups) {
     CaseSnapshot s;
     s.name = name;
@@ -404,7 +404,7 @@ bool run_multiregime_case(const std::string& label, bool is_daytime,
     ref.init_from_profile(grid, th_profile, qv_profile);
 
     ModelConfig mcfg;
-    mcfg.dycore                     = DycoreType::GALE;
+    mcfg.dycore                     = DycoreType::FFSL;
     mcfg.dt                         = 60.0;
     mcfg.rayleigh_depth             = 6000.0;
     mcfg.rayleigh_tau               = 300.0;
@@ -425,7 +425,7 @@ bool run_multiregime_case(const std::string& label, bool is_daytime,
     mcfg.enable_p3_ice              = true;
     mcfg.p3_nc0                     = 1.0e8;
 
-    GaleSettings gs;
+    FfslSettings gs;
     gs.alpha_si                 = 0.55;
     gs.n_fast_modes             = 15;
     gs.cheb_local_sweeps        = 6;
@@ -435,7 +435,7 @@ bool run_multiregime_case(const std::string& label, bool is_daytime,
     gs.enable_duhamel           = false;
     gs.enable_qdeim             = false;  // 100% exact 2 km radiation columns (matches continental path)
     gs.enable_wet_p3_compaction = true;
-    mcfg.gale                   = gs;
+    mcfg.ffsl                   = gs;
 
     State state(gcfg);
     state.init_moisture_from_ref(ref);
@@ -622,7 +622,7 @@ bool run_multiregime_case(const std::string& label, bool is_daytime,
     state.lbc.pi_p_tgt.set_constant(0.0f);
     state.lbc.qv_tgt.copy_from("parity.lbc.qv", ref.qv_bar);
 
-    Gale3DDycore dycore(grid, ref, mcfg, gs);
+    Ffsl3DDycore dycore(grid, ref, mcfg, gs);
     dycore.set_tucker_audit_interval(1000);
     dycore.set_diag_interval(1);
     dycore.reset_mass_baselines(state);
@@ -737,7 +737,7 @@ bool run_closed_conservation_case(int n_steps, CaseSnapshot& out_snap) {
     ref.init_from_profile(grid, th_profile, [](double z) { return 0.005 * std::exp(-z / 2500.0); });
 
     ModelConfig mcfg;
-    mcfg.dycore               = DycoreType::GALE;
+    mcfg.dycore               = DycoreType::FFSL;
     mcfg.dt                   = 60.0;
     mcfg.rayleigh_depth       = 6000.0;
     mcfg.rayleigh_tau         = 300.0;
@@ -750,7 +750,7 @@ bool run_closed_conservation_case(int n_steps, CaseSnapshot& out_snap) {
     mcfg.enable_p3_ice        = true;
     mcfg.p3_nc0               = 1.0e8;
 
-    GaleSettings gs;
+    FfslSettings gs;
     gs.alpha_si                 = 0.55;
     gs.n_fast_modes             = 15;
     gs.cheb_local_sweeps        = 6;
@@ -760,7 +760,7 @@ bool run_closed_conservation_case(int n_steps, CaseSnapshot& out_snap) {
     gs.enable_duhamel           = false;
     gs.enable_qdeim             = false;
     gs.enable_wet_p3_compaction = true;
-    mcfg.gale                   = gs;
+    mcfg.ffsl                   = gs;
 
     State state(gcfg);
     state.init_moisture_from_ref(ref);
@@ -825,7 +825,7 @@ bool run_closed_conservation_case(int n_steps, CaseSnapshot& out_snap) {
     Kokkos::deep_copy(state.bir,     h_bir);
     Kokkos::deep_copy(state.ni,      h_ni);
 
-    Gale3DDycore dycore(grid, ref, mcfg, gs);
+    Ffsl3DDycore dycore(grid, ref, mcfg, gs);
     dycore.set_tucker_audit_interval(1000);
     dycore.set_diag_interval(1);
     dycore.reset_mass_baselines(state);
@@ -965,7 +965,7 @@ int main(int argc, char* argv[]) {
     bool all_ok = true;
     {
         std::cout << "=====================================================================\n"
-                  << "  ECHO-GALE Multi-Regime 3D Optimization Parity & Speedup Benchmark\n"
+                  << "  ECHO FFSL Multi-Regime 3D Optimization Parity & Speedup Benchmark\n"
                   << "  Execution Space: " << echo::ExecSpace::name()
                   << " (concurrency=" << echo::ExecSpace().concurrency() << ")\n"
                   << "=====================================================================\n";
@@ -1000,8 +1000,8 @@ int main(int argc, char* argv[]) {
         }
 
         std::cout << "\n=====================================================================\n"
-                  << (all_ok ? "  [PASS] ECHO-GALE Optimization Parity Benchmark PASSED!\n"
-                             : "  [FAIL] ECHO-GALE Optimization Parity Benchmark FAILED!\n")
+                  << (all_ok ? "  [PASS] ECHO FFSL Optimization Parity Benchmark PASSED!\n"
+                             : "  [FAIL] ECHO FFSL Optimization Parity Benchmark FAILED!\n")
                   << "=====================================================================\n";
     }
     Kokkos::finalize();

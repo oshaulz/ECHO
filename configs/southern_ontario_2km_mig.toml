@@ -30,7 +30,7 @@ truelat1 = 41.5
 truelat2 = 46.0
 
 [dynamics]
-dycore = "gale"
+dycore = "ffsl"
 dt = 60.0
 n_acoustic = 1
 rayleigh_depth = 5000.0
@@ -38,7 +38,7 @@ rayleigh_tau = 300.0
 davies_width = 10
 davies_tau = 180.0
 
-[gale]
+[ffsl]
 alpha_si = 0.55
 n_fast_modes = 15
 cheb_local_sweeps = 6

@@ -4,7 +4,7 @@
 #include "core/state.hpp"
 #include "core/types.hpp"
 #include "dynamics/boundary.hpp"
-#include "dynamics/gale/gale_3d.hpp"
+#include "dynamics/ffsl/ffsl_3d.hpp"
 #include "ensemble/diagnostics.hpp"
 #include "ensemble/letkf.hpp"
 #include "ensemble/stochastic.hpp"
@@ -199,7 +199,7 @@ void init_basic_atmos(const echo::Grid& grid, const echo::ReferenceState& ref, e
 // Part 1 & Part 4: Full v5 Physics + 3M P3 + Smoke + Surface v5 + Restart & IO-3
 // ============================================================================
 void test_part1_and_part4_full_v5_and_io() {
-    std::cout << "\n[Part 1] Integrated 3D GALE + Full v5 Physics (3M P3 + Smoke + W3.1/W3.2/W3.4)...\n";
+    std::cout << "\n[Part 1] Integrated 3D FFSL + Full v5 Physics (3M P3 + Smoke + W3.1/W3.2/W3.4)...\n";
 
     const int nx = 16, ny = 16, nz = 24;
     echo::GridConfig gcfg = make_test_grid_cfg(nx, ny, nz, 1, /*davies=*/false);
@@ -208,7 +208,7 @@ void test_part1_and_part4_full_v5_and_io() {
     init_moist_base_state(grid, ref);
 
     echo::ModelConfig mcfg;
-    mcfg.dycore               = echo::DycoreType::GALE;
+    mcfg.dycore               = echo::DycoreType::FFSL;
     mcfg.dt                   = 60.0;
     mcfg.enable_turbulence    = true;
     mcfg.enable_pbl_tke       = true;
@@ -378,14 +378,14 @@ void test_part1_and_part4_full_v5_and_io() {
     Kokkos::deep_copy(state_nosmk.sfc.land_mask, state.sfc.land_mask);
     Kokkos::deep_copy(state_nosmk.sfc.t_skin, state.sfc.t_skin);
 
-    echo::GaleSettings gcfg_dyn;
+    echo::FfslSettings gcfg_dyn;
     gcfg_dyn.n_fast_modes = std::min(nz, 12);
-    echo::gale::Gale3DDycore dycore(grid, ref, mcfg, gcfg_dyn);
+    echo::ffsl::Ffsl3DDycore dycore(grid, ref, mcfg, gcfg_dyn);
     dycore.set_diag_interval(1);
     dycore.import_from_state(state);
 
     // Measure initial SW radiative dimming under clear-sky column (j=12, i=13) with vs without smoke
-    echo::gale::Gale3DDycore dycore_nosmk(grid, ref, mcfg_nosmk, gcfg_dyn);
+    echo::ffsl::Ffsl3DDycore dycore_nosmk(grid, ref, mcfg_nosmk, gcfg_dyn);
     dycore_nosmk.import_from_state(state_nosmk);
     dycore_nosmk.step_qdeim_radiation(state_nosmk, 0.0);
     dycore.step_qdeim_radiation(state, 0.0);
@@ -395,11 +395,11 @@ void test_part1_and_part4_full_v5_and_io() {
         const double sw_s = static_cast<double>(h_sw_smk(0, ng + 12, ng + 13));
         const double sw_c = static_cast<double>(h_sw_clr(0, ng + 12, ng + 13));
         check_cond(sw_c > 200.0 && sw_s < sw_c - 10.0,
-                   "W3.3B smoke Delta-Eddington SW dimming in GALE radiation",
+                   "W3.3B smoke Delta-Eddington SW dimming in FFSL radiation",
                    "SW_clean=" + std::to_string(sw_c) + " W/m2, SW_smoke=" + std::to_string(sw_s) + " W/m2");
     }
 
-    // Part 1A: Closed-atmosphere 3D GALE + PBL + Radiation + 2-cat 3M P3 + Smoke (exact dry & water conservation!)
+    // Part 1A: Closed-atmosphere 3D FFSL + PBL + Radiation + 2-cat 3M P3 + Smoke (exact dry & water conservation!)
     {
         echo::ModelConfig mcfg_closed = mcfg;
         mcfg_closed.enable_surface = false;
@@ -430,7 +430,7 @@ void test_part1_and_part4_full_v5_and_io() {
         Kokkos::deep_copy(state_closed.sfc.land_mask, state.sfc.land_mask);
         Kokkos::deep_copy(state_closed.sfc.t_skin, state.sfc.t_skin);
 
-        echo::gale::Gale3DDycore dyc_closed(grid, ref, mcfg_closed, gcfg_dyn);
+        echo::ffsl::Ffsl3DDycore dyc_closed(grid, ref, mcfg_closed, gcfg_dyn);
         dyc_closed.set_diag_interval(1);
         dyc_closed.import_from_state(state_closed);
         double max_h_c = 0.0;
@@ -679,7 +679,7 @@ void test_part2_spp_and_spectral_nudging() {
     init_moist_base_state(grid, ref);
 
     echo::ModelConfig mcfg;
-    mcfg.dycore                     = echo::DycoreType::GALE;
+    mcfg.dycore                     = echo::DycoreType::FFSL;
     mcfg.dt                         = 60.0;
     mcfg.enable_turbulence          = true;
     mcfg.enable_pbl_tke             = true;
@@ -742,16 +742,16 @@ void test_part2_spp_and_spectral_nudging() {
     set_lbc_const(state.lbc.pi_p_tgt,    echo::Real(0.0));
     set_lbc_const(state.lbc.qv_tgt,      echo::Real(0.005));
 
-    echo::GaleSettings gcfg_dyn;
+    echo::FfslSettings gcfg_dyn;
     gcfg_dyn.n_fast_modes = std::min(nz, 12);
-    echo::gale::Gale3DDycore dycore(grid, ref, mcfg, gcfg_dyn);
+    echo::ffsl::Ffsl3DDycore dycore(grid, ref, mcfg, gcfg_dyn);
     echo::ensemble::SPPConfig spp_cfg{};
     spp_cfg.enable_spp = true;
     dycore.configure_spp(spp_cfg);
     dycore.import_from_state(state);
 
     check_cond(!dycore.spec_nudge_per_member_lbc() && std::abs(dycore.spec_nudge_tau_s() - 1800.0) < 1.0e-6,
-               "W2.4 spectral nudging config wired into Gale3DDycore (ens_mean_only, tau=1800s)");
+               "W2.4 spectral nudging config wired into Ffsl3DDycore (ens_mean_only, tau=1800s)");
 
     double max_helm = 0.0;
     for (int s = 0; s < 4; ++s) {
@@ -858,10 +858,10 @@ void test_part3_hybrid_envar_ipw_abi_varbc() {
     }
 
     echo::ModelConfig mcfg;
-    mcfg.dycore = echo::DycoreType::GALE;
-    echo::GaleSettings gcfg_dyn;
+    mcfg.dycore = echo::DycoreType::FFSL;
+    echo::FfslSettings gcfg_dyn;
     gcfg_dyn.n_fast_modes = std::min(nz, 12);
-    echo::gale::Gale3DDycore dycore(grid, ref, mcfg, gcfg_dyn);
+    echo::ffsl::Ffsl3DDycore dycore(grid, ref, mcfg, gcfg_dyn);
 
     echo::io::Balanced3DVarConfig vcfg;
     vcfg.hybrid_beta  = 0.5;
@@ -901,7 +901,7 @@ void test_part5_zero_ulp_default_off() {
     init_moist_base_state(grid, ref);
 
     echo::ModelConfig mcfg;
-    mcfg.dycore               = echo::DycoreType::GALE;
+    mcfg.dycore               = echo::DycoreType::FFSL;
     mcfg.dt                   = 60.0;
     mcfg.enable_turbulence    = true;
     mcfg.enable_pbl_tke       = true;
@@ -929,10 +929,10 @@ void test_part5_zero_ulp_default_off() {
                !state_a.has_smoke() && !state_a.has_smoke_dep(),
                "Zero optional v5 tracer VRAM allocated when toggles are OFF");
 
-    echo::GaleSettings gcfg_dyn;
+    echo::FfslSettings gcfg_dyn;
     gcfg_dyn.n_fast_modes = std::min(nz, 12);
-    echo::gale::Gale3DDycore dycore_a(grid, ref, mcfg, gcfg_dyn);
-    echo::gale::Gale3DDycore dycore_b(grid, ref, mcfg, gcfg_dyn);
+    echo::ffsl::Ffsl3DDycore dycore_a(grid, ref, mcfg, gcfg_dyn);
+    echo::ffsl::Ffsl3DDycore dycore_b(grid, ref, mcfg, gcfg_dyn);
     echo::ensemble::SPPConfig spp_off{};
     spp_off.enable_spp = false;
     dycore_b.configure_spp(spp_off);
@@ -976,7 +976,7 @@ void test_part5_zero_ulp_default_off() {
 
     check_cond(exact_dyn && exact_phys &&
                !state_a.has_p3_3mom() && !state_a.has_smoke(),
-               "Exact 0-ULP default-off bit-identity across GALE + surface + PBL + P3");
+               "Exact 0-ULP default-off bit-identity across FFSL + surface + PBL + P3");
 }
 
 // ============================================================================
@@ -1135,15 +1135,15 @@ void test_part6_wet_hail_dielectric_and_varbc() {
 }
 
 // ============================================================================
-// Part 7: v5.2 Cross-Track Seams (Register-Fused P3 out_phase_bits <-> Gale3D
+// Part 7: v5.2 Cross-Track Seams (Register-Fused P3 out_phase_bits <-> Ffsl3D
 //         col_flags/qcond_tile_mask_ Bit Mapping & reset_hazard_swaths)
 // ============================================================================
 void test_part7_v52_cross_track_seams() {
-    std::cout << "\n[Part 7] v5.2 Cross-Track Seams (P3 out_phase_bits -> Gale3D & reset_hazard_swaths)...\n";
+    std::cout << "\n[Part 7] v5.2 Cross-Track Seams (P3 out_phase_bits -> Ffsl3D & reset_hazard_swaths)...\n";
 
-    // 7A. Direct unit check of step_p3_column out_phase_bits -> Gale3D col_flags bit mapping
+    // 7A. Direct unit check of step_p3_column out_phase_bits -> Ffsl3D col_flags bit mapping
     //     p3_column: 1u=liq/rain, 2u=ice1, 4u=ice2, 8u=smoke
-    //     gale_3d:   ((p3_pb & 7u) << 1) -> 2u=liq/rain, 4u=ice1, 8u=ice2 (bit 1u & smoke cleared)
+    //     ffsl_3d:   ((p3_pb & 7u) << 1) -> 2u=liq/rain, 4u=ice1, 8u=ice2 (bit 1u & smoke cleared)
     {
         static constexpr int kMiniNz = 16;
         struct MiniCol {
@@ -1212,11 +1212,11 @@ void test_part7_v52_cross_track_seams() {
             ECHO_INLINE void add_smoke_dry_dep(echo::SolverReal d) { sdd += d; }
         };
 
-        auto map_to_gale = [](uint8_t p3_pb) -> uint8_t {
+        auto map_to_ffsl = [](uint8_t p3_pb) -> uint8_t {
             return static_cast<uint8_t>((p3_pb & static_cast<uint8_t>(7u)) << 1);
         };
 
-        // Case 1: Warm rain only (T=285K) -> p3_pb == 1u, gale col_flags == 2u
+        // Case 1: Warm rain only (T=285K) -> p3_pb == 1u, ffsl col_flags == 2u
         MiniCol c_liq;
         c_liq.init_iso(285.0);
         c_liq.qv_a[6] = echo::Real(0.012);
@@ -1225,7 +1225,7 @@ void test_part7_v52_cross_track_seams() {
         uint8_t pb_liq = 0u;
         echo::microphysics::step_p3_column<true, true, true>(c_liq, kMiniNz, 10.0, true, echo::Real(1.0e8), 1, false, &pb_liq);
 
-        // Case 2: Cold Cat-1 cirrus only (T=248K) -> p3_pb == 2u, gale col_flags == 4u
+        // Case 2: Cold Cat-1 cirrus only (T=248K) -> p3_pb == 2u, ffsl col_flags == 4u
         MiniCol c_i1;
         c_i1.init_iso(248.0);
         c_i1.qv_a[10]  = echo::Real(5.0e-4);
@@ -1235,7 +1235,7 @@ void test_part7_v52_cross_track_seams() {
         uint8_t pb_i1 = 0u;
         echo::microphysics::step_p3_column<true, true, true>(c_i1, kMiniNz, 10.0, true, echo::Real(1.0e8), 1, false, &pb_i1);
 
-        // Case 3: Cold Cat-2 hail only (T=255K) -> p3_pb == 4u, gale col_flags == 8u
+        // Case 3: Cold Cat-2 hail only (T=255K) -> p3_pb == 4u, ffsl col_flags == 8u
         MiniCol c_i2;
         c_i2.init_iso(255.0);
         c_i2.qv_a[8]   = echo::Real(6.0e-4);
@@ -1247,23 +1247,23 @@ void test_part7_v52_cross_track_seams() {
         uint8_t pb_i2 = 0u;
         echo::microphysics::step_p3_column<true, true, true>(c_i2, kMiniNz, 10.0, true, echo::Real(1.0e8), 1, false, &pb_i2);
 
-        // Case 4: Smoke-only in dry air -> p3_pb == 8u, gale col_flags == 0u (smoke must NOT set hydro bits)
+        // Case 4: Smoke-only in dry air -> p3_pb == 8u, ffsl col_flags == 0u (smoke must NOT set hydro bits)
         MiniCol c_smk;
         c_smk.init_iso(280.0);
         c_smk.qs_a[4] = echo::Real(5.0e-5);
         uint8_t pb_smk = 0u;
         echo::microphysics::step_p3_column<true, true, true>(c_smk, kMiniNz, 10.0, true, echo::Real(1.0e8), 1, false, &pb_smk);
 
-        check_cond(pb_liq == 1u && map_to_gale(pb_liq) == 2u &&
-                   pb_i1 == 2u  && map_to_gale(pb_i1) == 4u &&
-                   pb_i2 == 4u  && map_to_gale(pb_i2) == 8u &&
-                   pb_smk == 8u && map_to_gale(pb_smk) == 0u,
-                   "step_p3_column out_phase_bits (1u/2u/4u/8u) maps cleanly to Gale3D col_flags (2u/4u/8u/0u)",
+        check_cond(pb_liq == 1u && map_to_ffsl(pb_liq) == 2u &&
+                   pb_i1 == 2u  && map_to_ffsl(pb_i1) == 4u &&
+                   pb_i2 == 4u  && map_to_ffsl(pb_i2) == 8u &&
+                   pb_smk == 8u && map_to_ffsl(pb_smk) == 0u,
+                   "step_p3_column out_phase_bits (1u/2u/4u/8u) maps cleanly to Ffsl3D col_flags (2u/4u/8u/0u)",
                    "pb=[liq=" + std::to_string(pb_liq) + ",i1=" + std::to_string(pb_i1) +
                    ",i2=" + std::to_string(pb_i2) + ",smk=" + std::to_string(pb_smk) + "]");
     }
 
-    // 7B. End-to-end Gale3DDycore register-fused phase bits -> qcond_tile_mask_ verification
+    // 7B. End-to-end Ffsl3DDycore register-fused phase bits -> qcond_tile_mask_ verification
     {
         const int nx = 32, ny = 32, nz = 20;
         echo::GridConfig gcfg = make_test_grid_cfg(nx, ny, nz, 1, /*davies=*/false);
@@ -1272,7 +1272,7 @@ void test_part7_v52_cross_track_seams() {
         init_moist_base_state(grid, ref);
 
         echo::ModelConfig mcfg;
-        mcfg.dycore              = echo::DycoreType::GALE;
+        mcfg.dycore              = echo::DycoreType::FFSL;
         mcfg.dt                  = 60.0;
         mcfg.enable_microphysics = true;
         mcfg.enable_p3_ice       = true;
@@ -1336,9 +1336,9 @@ void test_part7_v52_cross_track_seams() {
             Kokkos::deep_copy(state.zi2, h_zi2);
             Kokkos::deep_copy(state.q_smoke, h_smk);
         }
-        echo::GaleSettings gs{};
+        echo::FfslSettings gs{};
         gs.n_fast_modes = std::min(nz, 12);
-        echo::gale::Gale3DDycore dyc(grid, ref, mcfg, gs);
+        echo::ffsl::Ffsl3DDycore dyc(grid, ref, mcfg, gs);
         dyc.import_from_state(state);
         dyc.step_wet_compacted_p3(state, 30.0, false, nullptr);
         Kokkos::fence();
@@ -1348,7 +1348,7 @@ void test_part7_v52_cross_track_seams() {
                    h_qcm(0, 1) == 6ULL &&
                    h_qcm(1, 0) == 0ULL &&
                    h_qcm(1, 1) == 0ULL,
-                   "Gale3D register-fused out_phase_bits populates exact qcond_tile_mask_ (liq=1, ice1+2=6, dry/smk=0)",
+                   "Ffsl3D register-fused out_phase_bits populates exact qcond_tile_mask_ (liq=1, ice1+2=6, dry/smk=0)",
                    "qcm=[(0,0)=" + std::to_string(h_qcm(0, 0)) + ",(0,1)=" + std::to_string(h_qcm(0, 1)) +
                    ",(1,0)=" + std::to_string(h_qcm(1, 0)) + ",(1,1)=" + std::to_string(h_qcm(1, 1)) + "]");
     }
@@ -1834,7 +1834,7 @@ void test_part8_v53_wave5_seams() {
     }
 #endif
 
-    // 8D. Daytime snow_age_days() radiation seam (CGridRadColumn + Gale3DRadColumnDev + rad2_eval_sfc_props)
+    // 8D. Daytime snow_age_days() radiation seam (CGridRadColumn + Ffsl3DRadColumnDev + rad2_eval_sfc_props)
     {
         const int nx = 8, ny = 8, nz = 16;
         echo::GridConfig gcfg = make_test_grid_cfg(nx, ny, nz, 1, /*davies=*/false);
@@ -1842,7 +1842,7 @@ void test_part8_v53_wave5_seams() {
         echo::ReferenceState ref(grid);
         init_moist_base_state(grid, ref);
 
-        auto run_rad_pair = [&](bool use_gale, bool enable_v5, double age_days,
+        auto run_rad_pair = [&](bool use_ffsl, bool enable_v5, double age_days,
                                 double& sw_dn_out, double& sw_net_out) {
             echo::State st(gcfg);
             init_basic_atmos(grid, ref, st, 3.0, 0.0);
@@ -1861,12 +1861,12 @@ void test_part8_v53_wave5_seams() {
             mcfg.start_day_of_year   = 339;          // Dec 5
             mcfg.start_utc_seconds   = 18.0 * 3600.0; // Noon CONUS
 
-            if (!use_gale) {
+            if (!use_ffsl) {
                 echo::radiation::compute_radiation(grid, ref, mcfg, st, 0.0);
             } else {
-                echo::GaleSettings gs{};
+                echo::FfslSettings gs{};
                 gs.enable_qdeim = false;
-                echo::gale::Gale3DDycore dyc(grid, ref, mcfg, gs);
+                echo::ffsl::Ffsl3DDycore dyc(grid, ref, mcfg, gs);
                 dyc.import_from_state(st);
                 dyc.step(st, 60.0);
             }
@@ -1898,15 +1898,15 @@ void test_part8_v53_wave5_seams() {
         const double alb_g_fresh = 1.0 - g_net_v5_f / std::max(1.0, g_dn_v5_f);
         const double alb_g_aged  = 1.0 - g_net_v5_a / std::max(1.0, g_dn_v5_a);
 
-        // v5.3.8 NCH-R4: snow_age_days() is unconditionally active in CGrid & Gale3D (matches surface_layer.cpp)
+        // v5.3.8 NCH-R4: snow_age_days() is unconditionally active in CGrid & Ffsl3D (matches surface_layer.cpp)
         check_cond(c_dn_v5_f > 200.0 && g_dn_v5_f > 200.0 &&
                    c_net_off_f == c_net_v5_f && c_net_off_a == c_net_v5_a &&
                    g_net_off_f == g_net_v5_f && g_net_off_a == g_net_v5_a &&
                    std::abs(alb_c_fresh - 0.82) < 0.01 && std::abs(alb_c_aged - 0.552) < 0.01 &&
                    std::abs(alb_g_fresh - 0.82) < 0.01 && std::abs(alb_g_aged - 0.552) < 0.01,
-                   "snow_age_days() radiation seam active in CGrid & Gale3D (incl. RAD-2) with NCH-R4 unified parity",
+                   "snow_age_days() radiation seam active in CGrid & Ffsl3D (incl. RAD-2) with NCH-R4 unified parity",
                    "CGrid alb=" + std::to_string(alb_c_fresh) + "/" + std::to_string(alb_c_aged) +
-                   ", Gale3D alb=" + std::to_string(alb_g_fresh) + "/" + std::to_string(alb_g_aged));
+                   ", Ffsl3D alb=" + std::to_string(alb_g_fresh) + "/" + std::to_string(alb_g_aged));
     }
 
     // 8E. v5.3.2 P0-5c Cold-Start Sub-Snow Recovery (order-safe ts1_eff, permafrost preservation, 0-ULP warm-start parity)

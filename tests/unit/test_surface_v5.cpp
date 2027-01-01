@@ -1,7 +1,7 @@
 #include "core/grid.hpp"
 #include "core/reference_state.hpp"
 #include "core/state.hpp"
-#include "dynamics/gale/gale_3d.hpp"
+#include "dynamics/ffsl/ffsl_3d.hpp"
 #include "io/cloud_soil_da.hpp"
 #include "physics/radiation/radiation_column.hpp"
 #include "physics/surface/surface_column.hpp"
@@ -3757,7 +3757,7 @@ void test_v545_bare_soil_thin_snow_and_pbl_floor(const echo::Grid& g60) {
               "v5.4.5 (R2): Thin-snow C^0 continuity across f_can=0.01 & SWE=19.2/40 mm + wetness-gated usda_soil_thermal_k");
     }
 
-    // R3. Land-only 35 m vs water/minimal 100 m h_pbl_grnd floor + radiation_column & gale_3d pblh guards
+    // R3. Land-only 35 m vs water/minimal 100 m h_pbl_grnd floor + radiation_column & ffsl_3d pblh guards
     {
         auto make_sbl_col = [&](double lm_val) {
             CoupledV5Col c;
@@ -3833,7 +3833,7 @@ void test_v545_bare_soil_thin_snow_and_pbl_floor(const echo::Grid& g60) {
             if (r_38.rad_v[k] != r_100.rad_v[k]) rad_0ulp = false;
         }
 
-        // gale_3d.cpp eval_marine_mbl_weight guard: pblh=38 m == pblh=100 m (0-ULP), while pblh=0 stays bypassed
+        // ffsl_3d.cpp eval_marine_mbl_weight guard: pblh=38 m == pblh=100 m (0-ULP), while pblh=0 stays bypassed
         echo::GridConfig mgc;
         mgc.nx = 8; mgc.ny = 8; mgc.nz = 20; mgc.ng = 3;
         mgc.dx = 2000.0; mgc.dy = 2000.0; mgc.z_top = 12000.0; mgc.dz_stretch = 1.6;
@@ -3841,7 +3841,7 @@ void test_v545_bare_soil_thin_snow_and_pbl_floor(const echo::Grid& g60) {
         echo::ReferenceState mref(mgrid);
         mref.init_constant_N(mgrid, 290.0, 0.01);
         echo::ModelConfig mmc;
-        mmc.dycore = echo::DycoreType::GALE;
+        mmc.dycore = echo::DycoreType::FFSL;
         mmc.dt = 20.0;
         mmc.enable_turbulence = true;
         mmc.smag_cs = 0.20;
@@ -3850,9 +3850,9 @@ void test_v545_bare_soil_thin_snow_and_pbl_floor(const echo::Grid& g60) {
         mmc.enable_radiation = false;
         mmc.enable_microphysics = true;
         mmc.enable_p3_ice = false;
-        mmc.gale.n_fast_modes = 6;
+        mmc.ffsl.n_fast_modes = 6;
 
-        auto run_gale_mbl = [&](echo::Real pblh_val) {
+        auto run_ffsl_mbl = [&](echo::Real pblh_val) {
             echo::State st(mgc);
             st.zero();
             st.init_moisture_from_ref(mref);
@@ -3874,22 +3874,22 @@ void test_v545_bare_soil_thin_snow_and_pbl_floor(const echo::Grid& g60) {
             }
             Kokkos::deep_copy(st.qc, h_qc);
             Kokkos::deep_copy(st.u, h_u);
-            echo::gale::Gale3DDycore dyc(mgrid, mref, mmc, mmc.gale);
+            echo::ffsl::Ffsl3DDycore dyc(mgrid, mref, mmc, mmc.ffsl);
             dyc.import_from_state(st);
             dyc.step(st, 20.0);
             return st;
         };
-        const echo::State g_38  = run_gale_mbl(echo::Real(38.0));
-        const echo::State g_100 = run_gale_mbl(echo::Real(100.0));
-        const echo::State g_0   = run_gale_mbl(echo::Real(0.0));
+        const echo::State g_38  = run_ffsl_mbl(echo::Real(38.0));
+        const echo::State g_100 = run_ffsl_mbl(echo::Real(100.0));
+        const echo::State g_0   = run_ffsl_mbl(echo::Real(0.0));
         auto h_u38  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, g_38.u);
         auto h_u100 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, g_100.u);
         auto h_u0   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, g_0.u);
         auto h_q38  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, g_38.qc);
         auto h_q100 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, g_100.qc);
         auto h_q0   = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, g_0.qc);
-        bool gale_38_100_0ulp = true;
-        double gale_0_diff = 0.0;
+        bool ffsl_38_100_0ulp = true;
+        double ffsl_0_diff = 0.0;
         for (int k = 0; k < mgc.nz; ++k) {
             for (int j = mgc.ng; j < mgc.ng + mgc.ny; ++j) {
                 for (int i = mgc.ng; i < mgc.ng + mgc.nx; ++i) {
@@ -3897,9 +3897,9 @@ void test_v545_bare_soil_thin_snow_and_pbl_floor(const echo::Grid& g60) {
                         std::bit_cast<uint32_t>(static_cast<float>(h_u100(0, k, j, i))) ||
                         std::bit_cast<uint32_t>(static_cast<float>(h_q38(0, k, j, i))) !=
                         std::bit_cast<uint32_t>(static_cast<float>(h_q100(0, k, j, i)))) {
-                        gale_38_100_0ulp = false;
+                        ffsl_38_100_0ulp = false;
                     }
-                    gale_0_diff = std::max(gale_0_diff,
+                    ffsl_0_diff = std::max(ffsl_0_diff,
                         std::abs(static_cast<double>(h_u100(0, k, j, i)) - static_cast<double>(h_u0(0, k, j, i))) +
                         std::abs(static_cast<double>(h_q100(0, k, j, i)) - static_cast<double>(h_q0(0, k, j, i))));
                 }
@@ -3910,12 +3910,12 @@ void test_v545_bare_soil_thin_snow_and_pbl_floor(const echo::Grid& g60) {
                   << "  [R3] SBL PBLH(land/water/min)=(" << c_land.pblh_v << "/" << c_wat.pblh_v
                   << "/" << c_min.base.pblh_v << " m), sbl_mix_0ulp=" << sbl_mix_0ulp
                   << " | rad(38vs100)_0ulp=" << rad_0ulp
-                  << " | gale(38vs100)_0ulp=" << gale_38_100_0ulp
-                  << ", gale(0vs100)_diff=" << std::scientific << std::setprecision(2) << gale_0_diff << std::fixed << "\n";
+                  << " | ffsl(38vs100)_0ulp=" << ffsl_38_100_0ulp
+                  << ", ffsl(0vs100)_diff=" << std::scientific << std::setprecision(2) << ffsl_0_diff << std::fixed << "\n";
         check(c_land.pblh_v >= echo::Real(35.0) && c_land.pblh_v < echo::Real(65.0) &&
                   c_wat.pblh_v == echo::Real(100.0) && c_min.base.pblh_v == echo::Real(100.0) &&
-                  sbl_mix_0ulp && rad_0ulp && gale_38_100_0ulp && gale_0_diff > 1.0e-6,
-              "v5.4.5 (R3): Land-only 35 m vs water/minimal 100 m PBLH floor & 0-ULP radiation/GALE MBL pblh guards");
+                  sbl_mix_0ulp && rad_0ulp && ffsl_38_100_0ulp && ffsl_0_diff > 1.0e-6,
+              "v5.4.5 (R3): Land-only 35 m vs water/minimal 100 m PBLH floor & 0-ULP radiation/FFSL MBL pblh guards");
     }
 }
 
