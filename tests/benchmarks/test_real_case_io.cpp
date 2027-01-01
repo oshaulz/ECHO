@@ -8719,6 +8719,84 @@ int main(int argc, char* argv[]) {
                                   qv_ratio > 0.40 && qv_ratio < 0.50,
                               "v5.4.3 (18H-2): Warm-leg core_qv_weight=0.25 scales qv increment & seed_updraft_qc gates on q_bg < 0.5*(qr_tgt+qi_tgt)");
 
+                        // (18H-3) Sub-anvil frontal cloud preservation: lightly rimed cold ice (T=235 K, fr=0.25)
+                        // and mid-level frontal cloud ice (T=260 K, -13 C) over MRMS clear air (-99 dBZ) with
+                        // cold GOES IR (225 K) are derimed & capped <= 12 dBZ rather than zeroed (no circular
+                        // NEXRAD cutout in IR13), while melting-zone ice (T=271 K) is still stripped.
+                        {
+                            echo::State s_ir = make_s3_state();
+                            auto h_qi_i  = Kokkos::create_mirror_view(s_ir.qi);
+                            auto h_qir_i = Kokkos::create_mirror_view(s_ir.qir);
+                            auto h_bir_i = Kokkos::create_mirror_view(s_ir.bir);
+                            auto h_ni_i  = Kokkos::create_mirror_view(s_ir.ni);
+                            auto h_thp_i = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_ir.theta_p);
+                            Kokkos::deep_copy(h_qi_i,  echo::StorageReal(0.0f));
+                            Kokkos::deep_copy(h_qir_i, echo::StorageReal(0.0f));
+                            Kokkos::deep_copy(h_bir_i, echo::StorageReal(0.0f));
+                            Kokkos::deep_copy(h_ni_i,  echo::StorageReal(0.0f));
+
+                            const int k_melt = 3; // T = 271 K (melting zone >= 268.15 K)
+                            const int k_mid  = 5; // T = 260 K (-13 C mid-level frontal cloud)
+                            const int k_cold = 7; // T = 235 K (lightly rimed frontal anvil)
+                            for (int j = 0; j < scfg.ny; ++j) {
+                                const int gj = scfg.ng + j;
+                                const int gi = scfg.ng + 2; // Col 2: MRMS=-99 dBZ, GOES BT=225 K
+                                auto set_T = [&](int k, double T_tgt) {
+                                    const double pk = static_cast<double>(h_pb_s(k, gj, scfg.ng));
+                                    h_thp_i(0, k, gj, gi) = static_cast<echo::Real>(T_tgt / pk - static_cast<double>(h_tb_s(k, gj, scfg.ng)));
+                                };
+                                set_T(k_melt, 271.0);
+                                set_T(k_mid,  260.0);
+                                set_T(k_cold, 235.0);
+                                // Non-precipitating mid-level frontal cloud (0.12 g/kg, fr=0.20 -> < 12 dBZ unrimed)
+                                h_qi_i(0, k_mid, gj, gi)  = echo::StorageReal(1.2e-4f);
+                                h_qir_i(0, k_mid, gj, gi) = echo::StorageReal(2.4e-5f);
+                                h_bir_i(0, k_mid, gj, gi) = echo::StorageReal(2.4e-5f / 400.0f);
+                                h_ni_i(0, k_mid, gj, gi)  = echo::StorageReal(1.0e5f);
+                                // Lightly rimed cold frontal anvil (0.18 g/kg, fr=0.25)
+                                h_qi_i(0, k_cold, gj, gi)  = echo::StorageReal(1.8e-4f);
+                                h_qir_i(0, k_cold, gj, gi) = echo::StorageReal(4.5e-5f);
+                                h_bir_i(0, k_cold, gj, gi) = echo::StorageReal(4.5e-5f / 400.0f);
+                                h_ni_i(0, k_cold, gj, gi)  = echo::StorageReal(1.5e5f);
+                                // Melting-zone precipitating ice (0.20 g/kg at T=271 K -> must still be cleared!)
+                                h_qi_i(0, k_melt, gj, gi)  = echo::StorageReal(2.0e-4f);
+                                h_ni_i(0, k_melt, gj, gi)  = echo::StorageReal(2.0e4f);
+                            }
+                            Kokkos::deep_copy(s_ir.theta_p, h_thp_i);
+                            Kokkos::deep_copy(s_ir.qi,  h_qi_i);
+                            Kokkos::deep_copy(s_ir.qir, h_qir_i);
+                            Kokkos::deep_copy(s_ir.bir, h_bir_i);
+                            Kokkos::deep_copy(s_ir.ni,  h_ni_i);
+
+                            const bool ok_ir = echo::io::apply_fused_radar_nudging(s3_nc, sg, sr, fc_25, s_ir);
+                            auto h_qi_out  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_ir.qi);
+                            auto h_qir_out = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_ir.qir);
+                            auto h_bir_out = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_ir.bir);
+                            auto h_ni_out  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, s_ir.ni);
+                            const int gi2 = scfg.ng + 2;
+                            const double qi_melt_o = static_cast<double>(static_cast<float>(h_qi_out(0, k_melt, gjc, gi2)));
+                            const double qi_mid_o  = static_cast<double>(static_cast<float>(h_qi_out(0, k_mid,  gjc, gi2)));
+                            const double qir_mid_o = static_cast<double>(static_cast<float>(h_qir_out(0, k_mid, gjc, gi2)));
+                            const double qi_cld_o  = static_cast<double>(static_cast<float>(h_qi_out(0, k_cold, gjc, gi2)));
+                            const double qir_cld_o = static_cast<double>(static_cast<float>(h_qir_out(0, k_cold, gjc, gi2)));
+                            const double bir_cld_o = static_cast<double>(static_cast<float>(h_bir_out(0, k_cold, gjc, gi2)));
+                            const double ni_cld_o  = static_cast<double>(static_cast<float>(h_ni_out(0, k_cold, gjc, gi2)));
+                            const double pi_cld = static_cast<double>(h_pb_s(k_cold, gjc, scfg.ng));
+                            const double rho_cld = double(echo::phys::p0) * std::pow(pi_cld, double(echo::phys::cp) / double(echo::phys::Rd)) /
+                                                   (double(echo::phys::Rd) * 235.0);
+                            const double dbz_cld = static_cast<double>(echo::ensemble::compute_p3_reflectivity_dbz(
+                                static_cast<echo::Real>(rho_cld), echo::Real(0.0), echo::Real(0.0),
+                                static_cast<echo::Real>(qi_cld_o), static_cast<echo::Real>(qir_cld_o),
+                                static_cast<echo::Real>(bir_cld_o), static_cast<echo::Real>(ni_cld_o),
+                                echo::Real(235.0)));
+                            check(ok_ir &&
+                                      qi_melt_o <= 1.0e-9 &&
+                                      qi_mid_o > 8.0e-5 && qir_mid_o <= 1.0e-9 &&
+                                      qi_cld_o > 1.2e-4 && qir_cld_o <= 1.0e-9 &&
+                                      dbz_cld <= 13.0,
+                                  "RadarSpin sub-anvil (18H-3): preserves mid/upper rimed frontal cloud ice (derimed, <=12 dBZ) without NEXRAD IR cutout while clearing T>=268 K ice");
+                        }
+
                         // Verify LH-IAU default clear_air_mod_min_dbz == 15.0 suppresses a 19 dBZ false storm over 0 dBZ clear air
                         echo::io::LatentHeatingIAUConfig lh_def_cfg{};
                         echo::State s_lh = make_s3_state();
