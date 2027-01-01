@@ -87,7 +87,6 @@ struct RunConfig {
 
 // Enum string helpers
 const char* to_string(BoundaryType bc);
-const char* to_string(PulseMode mode);
 const char* to_string(DycoreType dy);
 const char* to_string(MembersExportMode mode);
 const char* to_string(ForecastCompression comp);
@@ -95,8 +94,7 @@ const char* to_string(OutputProfile prof);
 
 // Create a ready-to-run configuration from a named preset:
 //   "hrrr_hrdps_2km", "great_lakes_2km", "north_america_stretched_gl2km", "north_america_6to12km", "custom"
-bool make_preset_config(const std::string& preset_name, RunConfig& out,
-                        bool enable_pulse = false);
+bool make_preset_config(const std::string& preset_name, RunConfig& out);
 
 // Parse TOML-subset / INI text into RunConfig (preset is applied first, then explicit overrides).
 // Returns false and populates err with line number on syntax or unknown-key errors.
@@ -105,10 +103,10 @@ bool load_config_string(const std::string& text, RunConfig& cfg, std::string& er
 // Load RunConfig from a .toml / .cfg file on disk.
 bool load_config_file(const std::string& path, RunConfig& cfg, std::string& err);
 
-// Apply a single CLI override of the form "section.key=value" (e.g. "pulse.enabled=true", "run.hours=12").
+// Apply a single CLI override of the form "section.key=value" (e.g. "gale.enable_hazards=true", "run.hours=12").
 bool apply_config_override(RunConfig& cfg, const std::string& expr, std::string& err);
 
-// Validate physical, numerical, and PULSE configuration invariants.
+// Validate physical and numerical configuration invariants.
 // Fatal misconfigurations return false with err; non-fatal advisories are appended to warnings.
 bool validate_config(const RunConfig& cfg, std::vector<std::string>& warnings, std::string& err);
 
@@ -118,14 +116,13 @@ std::string serialize_config_toml(const RunConfig& cfg);
 // Write serialized TOML to disk.
 bool write_config_file(const std::string& path, const RunConfig& cfg, std::string& err);
 
-// Audited device VRAM estimate [MB] (State + Grid/Ref + Compact LBC + Dycore + optional PULSE)
+// Audited device VRAM estimate [MB] (State + Grid/Ref + Compact LBC + Dycore)
 struct ConfigMemoryEstimate {
     double state_mb       = 0.0;
     double grid_ref_mb    = 0.0;
     double lbc_mb         = 0.0;
     double dycore_mb      = 0.0;
     double grid_state_mb  = 0.0;  // state_mb + grid_ref_mb + lbc_mb + dycore_mb
-    double pulse_pools_mb = 0.0;
     double total_mb       = 0.0;
     double bytes_per_cell = 0.0;  // total bytes / (n_ens * nx * ny * nz)
 };

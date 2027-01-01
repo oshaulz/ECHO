@@ -123,23 +123,6 @@ bool parse_boundary(const std::string& raw, BoundaryType& out) {
     return false;
 }
 
-bool parse_pulse_mode(const std::string& raw, PulseMode& out) {
-    std::string v = to_lower(unquote(raw));
-    if (v == "off" || v == "none" || v == "0") {
-        out = PulseMode::Off;
-        return true;
-    }
-    if (v == "pulse" || v == "hardened_pulse" || v == "hardened" || v == "1") {
-        out = PulseMode::HardenedPulse;
-        return true;
-    }
-    if (v == "hybrid_amr" || v == "hybrid_amr_pulse_b" || v == "hybrid" || v == "2") {
-        out = PulseMode::HybridAmrPulseB;
-        return true;
-    }
-    return false;
-}
-
 bool parse_dycore_type(const std::string& raw, DycoreType& out) {
     std::string v = to_lower(unquote(raw));
     if (v == "rk3_hevi" || v == "rk3" || v == "hevi" || v == "0") {
@@ -293,47 +276,6 @@ bool apply_entry(RunConfig& cfg, const std::string& section_in,
         if (key == "enable_smoke_tracer" || key == "enable_smoke_aod") return parse_bool(val_raw, cfg.model.enable_smoke_tracer) || fail_val("bool");
         if (key == "smoke_rad_feedback" || key == "enable_smoke_rad")  return parse_bool(val_raw, cfg.model.smoke_rad_feedback) || fail_val("bool");
         if (key == "smoke_ccn_feedback" || key == "enable_smoke_ccn")  return parse_bool(val_raw, cfg.model.smoke_ccn_feedback) || fail_val("bool");
-    } else if (sec == "pulse") {
-        auto& p = cfg.model.pulse;
-        if (key == "enabled") {
-            if (!parse_bool(val_raw, p.enabled)) return fail_val("bool");
-            if (p.enabled && p.mode == PulseMode::Off) p.mode = PulseMode::HardenedPulse;
-            if (!p.enabled) p.mode = PulseMode::Off;
-            return true;
-        }
-        if (key == "mode") {
-            if (!parse_pulse_mode(val_raw, p.mode)) {
-                return fail_val("pulse mode (off|pulse|hybrid_amr)");
-            }
-            p.enabled = (p.mode != PulseMode::Off);
-            if (p.mode == PulseMode::HybridAmrPulseB) {
-                p.enable_plumes = false;
-                p.enable_super_particles = true;
-            }
-            return true;
-        }
-        if (key == "enable_plumes")              return parse_bool(val_raw, p.enable_plumes) || fail_val("bool");
-        if (key == "enable_super_particles")     return parse_bool(val_raw, p.enable_super_particles) || fail_val("bool");
-        if (key == "enable_surface_swath_2km")   return parse_bool(val_raw, p.enable_surface_swath_2km) || fail_val("bool");
-        if (key == "enable_lake_fetch_plumes")   return parse_bool(val_raw, p.enable_lake_fetch_plumes) || fail_val("bool");
-        if (key == "enable_cold_pool_wake")      return parse_bool(val_raw, p.enable_cold_pool_wake) || fail_val("bool");
-        if (key == "enable_dynamic_suction")     return parse_bool(val_raw, p.enable_dynamic_suction) || fail_val("bool");
-        if (key == "enable_plume_merging")       return parse_bool(val_raw, p.enable_plume_merging) || fail_val("bool");
-        if (key == "enable_anvil_radiation")     return parse_bool(val_raw, p.enable_anvil_radiation) || fail_val("bool");
-        if (key == "enable_post_da_sync")        return parse_bool(val_raw, p.enable_post_da_sync) || fail_val("bool");
-        if (key == "sub_dt")                     return parse_double(val_raw, p.sub_dt) || fail_val("number");
-        if (key == "plumes_per_member")          return parse_int(val_raw, p.plumes_per_member) || fail_val("integer");
-        if (key == "super_particles_per_member") return parse_int(val_raw, p.super_particles_per_member) || fail_val("integer");
-        if (key == "overflow_merge_frac")        return parse_double(val_raw, p.overflow_merge_frac) || fail_val("number");
-        if (key == "sort_interval_steps")        return parse_int(val_raw, p.sort_interval_steps) || fail_val("integer");
-        if (key == "spatial_hash_dx_m")          return parse_double(val_raw, p.spatial_hash_dx_m) || fail_val("number");
-        if (key == "spatial_hash_dz_m")          return parse_double(val_raw, p.spatial_hash_dz_m) || fail_val("number");
-        if (key == "entrainment_coeff")          return parse_double(val_raw, p.entrainment_coeff) || fail_val("number");
-        if (key == "virtual_mass_gamma")         return parse_double(val_raw, p.virtual_mass_gamma) || fail_val("number");
-        if (key == "drag_coeff")                 return parse_double(val_raw, p.drag_coeff) || fail_val("number");
-        if (key == "dx_explicit_m")              return parse_double(val_raw, p.dx_explicit_m) || fail_val("number");
-        if (key == "dx_param_m")                 return parse_double(val_raw, p.dx_param_m) || fail_val("number");
-        if (key == "stochastic_spawn")           return parse_bool(val_raw, p.stochastic_spawn) || fail_val("bool");
     } else if (sec == "ensemble") {
         if (key == "enable_sppt")        return parse_bool(val_raw, cfg.model.enable_sppt) || fail_val("bool");
         if (key == "sppt_stddev")        return parse_double(val_raw, cfg.model.sppt_stddev) || fail_val("number");
@@ -452,15 +394,6 @@ const char* to_string(BoundaryType bc) {
     return "periodic";
 }
 
-const char* to_string(PulseMode mode) {
-    switch (mode) {
-        case PulseMode::Off:             return "off";
-        case PulseMode::HardenedPulse:   return "pulse";
-        case PulseMode::HybridAmrPulseB: return "hybrid_amr";
-    }
-    return "off";
-}
-
 const char* to_string(DycoreType dy) {
     switch (dy) {
         case DycoreType::RK3Hevi: return "rk3_hevi";
@@ -495,7 +428,7 @@ const char* to_string(OutputProfile prof) {
     return "full";
 }
 
-bool make_preset_config(const std::string& preset_name, RunConfig& out, bool enable_pulse) {
+bool make_preset_config(const std::string& preset_name, RunConfig& out) {
     const std::string name = to_lower(trim(preset_name));
     out = RunConfig{};
     out.preset = name;
@@ -655,12 +588,6 @@ bool make_preset_config(const std::string& preset_name, RunConfig& out, bool ena
         return false;
     }
 
-    // ECHO-PULSE is strictly optional (disabled unless requested)
-    out.model.pulse = PulseConfig{};
-    if (enable_pulse) {
-        out.model.pulse.enabled = true;
-        out.model.pulse.mode = PulseMode::HardenedPulse;
-    }
     return true;
 }
 
@@ -707,7 +634,7 @@ bool load_config_string(const std::string& text, RunConfig& cfg, std::string& er
 
     // Pass 1: seed defaults from preset if provided in config
     if (!detected_preset.empty()) {
-        if (!make_preset_config(detected_preset, cfg, false)) {
+        if (!make_preset_config(detected_preset, cfg)) {
             err = "Unknown preset '" + detected_preset +
                   "' (valid: hrrr_hrdps_2km, hrrr_conus_2km, canada_severe_2km, ne_pacific_2km, great_lakes_2km, north_america_stretched_gl2km, north_america_6to12km, custom)";
             return false;
@@ -755,7 +682,7 @@ bool apply_config_override(RunConfig& cfg, const std::string& expr, std::string&
 
     if ((sec.empty() || to_lower(sec) == "run") && to_lower(key) == "preset") {
         std::string p = to_lower(unquote(val));
-        if (!make_preset_config(p, cfg, cfg.model.pulse.enabled)) {
+        if (!make_preset_config(p, cfg)) {
             err = "Unknown preset '" + p + "'";
             return false;
         }
@@ -860,53 +787,6 @@ bool validate_config(const RunConfig& cfg, std::vector<std::string>& warnings, s
         if (cfg.grid.enable_horiz_stretch) {
             warnings.push_back(
                 "grid.enable_horiz_stretch is true with dycore='gale'; ECHO-GALE operates on uniform LCC grids.");
-        }
-    }
-
-    // Optional ECHO-PULSE validation (strictly skipped when disabled)
-    const auto& p = cfg.model.pulse;
-    if (p.enabled) {
-        if (p.mode == PulseMode::Off) {
-            err = "pulse.enabled is true but pulse.mode is 'off' (use 'pulse' or 'hybrid_amr')";
-            return false;
-        }
-        if (p.sub_dt <= 0.0 || p.sub_dt > cfg.model.dt) {
-            err = "pulse.sub_dt must satisfy 0 < pulse.sub_dt <= dynamics.dt";
-            return false;
-        }
-        if (p.plumes_per_member < 0 || p.super_particles_per_member < 0) {
-            err = "pulse pool capacities per member must be >= 0";
-            return false;
-        }
-        if (p.overflow_merge_frac <= 0.1 || p.overflow_merge_frac > 1.0) {
-            err = "pulse.overflow_merge_frac must be in (0.1, 1.0]";
-            return false;
-        }
-        if (p.sort_interval_steps < 1) {
-            err = "pulse.sort_interval_steps must be >= 1";
-            return false;
-        }
-        if (p.spatial_hash_dx_m <= 0.0 || p.spatial_hash_dz_m <= 0.0) {
-            err = "pulse.spatial_hash_dx_m and spatial_hash_dz_m must be > 0";
-            return false;
-        }
-        if (p.dx_explicit_m <= 0.0 || p.dx_explicit_m >= p.dx_param_m) {
-            err = "pulse.dx_explicit_m must be > 0 and strictly less than pulse.dx_param_m";
-            return false;
-        }
-        if (p.entrainment_coeff < 0.0 || p.virtual_mass_gamma < 0.0 || p.drag_coeff < 0.0) {
-            err = "pulse entrainment_coeff, virtual_mass_gamma, and drag_coeff must be >= 0";
-            return false;
-        }
-        if (cfg.grid.dx <= 2000.0 && p.enable_plumes) {
-            warnings.push_back(
-                "pulse.enable_plumes is active on a <=2 km grid; Arakawa-Wu scale-awareness will "
-                "heavily attenuate Species A plumes (consider mode='hybrid_amr' or Species B only).");
-        }
-        if (!cfg.model.enable_microphysics) {
-            warnings.push_back(
-                "pulse.enabled is true while physics.enable_microphysics is false; "
-                "P3 background cloud/stratiform coupling will be inactive.");
         }
     }
 
@@ -1018,34 +898,6 @@ std::string serialize_config_toml(const RunConfig& cfg) {
        << "enable_p3_2cat_ice = " << bstr(cfg.model.enable_p3_2cat_ice) << "\n"
        << "p3_nc0 = " << std::scientific << std::setprecision(3) << cfg.model.p3_nc0 << "\n\n"
        << std::fixed;
-
-    const auto& p = cfg.model.pulse;
-    os << "# Optional ECHO-PULSE meshless Lagrangian sub-grid engine (off by default)\n"
-       << "[pulse]\n"
-       << "enabled = " << bstr(p.enabled) << "\n"
-       << "mode = \"" << to_string(p.mode) << "\"   # off | pulse | hybrid_amr\n"
-       << "enable_plumes = " << bstr(p.enable_plumes) << "\n"
-       << "enable_super_particles = " << bstr(p.enable_super_particles) << "\n"
-       << "enable_surface_swath_2km = " << bstr(p.enable_surface_swath_2km) << "\n"
-       << "enable_lake_fetch_plumes = " << bstr(p.enable_lake_fetch_plumes) << "\n"
-       << "enable_cold_pool_wake = " << bstr(p.enable_cold_pool_wake) << "\n"
-       << "enable_dynamic_suction = " << bstr(p.enable_dynamic_suction) << "\n"
-       << "enable_plume_merging = " << bstr(p.enable_plume_merging) << "\n"
-       << "enable_anvil_radiation = " << bstr(p.enable_anvil_radiation) << "\n"
-       << "enable_post_da_sync = " << bstr(p.enable_post_da_sync) << "\n"
-       << "sub_dt = " << std::setprecision(2) << p.sub_dt << "\n"
-       << "plumes_per_member = " << p.plumes_per_member << "\n"
-       << "super_particles_per_member = " << p.super_particles_per_member << "\n"
-       << "overflow_merge_frac = " << std::setprecision(2) << p.overflow_merge_frac << "\n"
-       << "sort_interval_steps = " << p.sort_interval_steps << "\n"
-       << "spatial_hash_dx_m = " << std::setprecision(1) << p.spatial_hash_dx_m << "\n"
-       << "spatial_hash_dz_m = " << std::setprecision(1) << p.spatial_hash_dz_m << "\n"
-       << "entrainment_coeff = " << std::setprecision(3) << p.entrainment_coeff << "\n"
-       << "virtual_mass_gamma = " << std::setprecision(3) << p.virtual_mass_gamma << "\n"
-       << "drag_coeff = " << std::setprecision(3) << p.drag_coeff << "\n"
-       << "dx_explicit_m = " << std::setprecision(1) << p.dx_explicit_m << "\n"
-       << "dx_param_m = " << std::setprecision(1) << p.dx_param_m << "\n"
-       << "stochastic_spawn = " << bstr(p.stochastic_spawn) << "\n\n";
 
     os << "[ensemble]\n"
        << "enable_sppt = " << bstr(cfg.model.enable_sppt) << "\n"
@@ -1185,29 +1037,7 @@ ConfigMemoryEstimate estimate_config_memory_mb(const RunConfig& cfg) {
     est.lbc_mb        = lbc_b / bytes_per_mb;
     est.dycore_mb     = dycore_b / bytes_per_mb;
     est.grid_state_mb = est.state_mb + est.grid_ref_mb + est.lbc_mb + est.dycore_mb;
-
-    if (cfg.model.pulse.enabled) {
-        const auto& p = cfg.model.pulse;
-        double pulse_bytes = 0.0;
-        if (p.enable_plumes) {
-            pulse_bytes += ne * p.plumes_per_member * 64.0;
-        }
-        if (p.enable_super_particles) {
-            pulse_bytes += ne * p.super_particles_per_member * 48.0;
-        }
-        if (p.enable_surface_swath_2km) {
-            double core_nx_2km = (nx * cfg.grid.core_frac_x * cfg.grid.dx) / 2000.0;
-            double core_ny_2km = (ny * cfg.grid.core_frac_y * cfg.grid.dy) / 2000.0;
-            if (!cfg.grid.enable_horiz_stretch) {
-                core_nx_2km = (nx * cfg.grid.dx) / 2000.0;
-                core_ny_2km = (ny * cfg.grid.dy) / 2000.0;
-            }
-            pulse_bytes += ne * core_nx_2km * core_ny_2km * 16.0;
-        }
-        est.pulse_pools_mb = pulse_bytes / bytes_per_mb;
-    }
-
-    est.total_mb = est.grid_state_mb + est.pulse_pools_mb;
+    est.total_mb = est.grid_state_mb;
     const double total_cells = ne * c_int1;
     est.bytes_per_cell = (total_cells > 0.0) ? ((est.total_mb * bytes_per_mb) / total_cells) : 0.0;
     return est;

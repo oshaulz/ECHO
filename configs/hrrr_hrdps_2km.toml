@@ -50,11 +50,6 @@ rad_dt = 300.0
 enable_microphysics = true
 enable_p3_ice = true
 
-# Optional ECHO-PULSE (off on explicit 2 km uniform continental grids)
-[pulse]
-enabled = false
-mode = "off"
-
 [letkf]
 enabled = true
 iau_steps = 10

@@ -890,8 +890,8 @@ void test_w41_pmm_nmep_and_prob_metrics() {
     RunConfig r1km, mig_cfg;
     std::string cfg_err;
     std::vector<std::string> cfg_warn;
-    const bool p1_ok = make_preset_config("regional_1km", r1km, false) && validate_config(r1km, cfg_warn, cfg_err);
-    const bool p2_ok = make_preset_config("southern_ontario_2km_mig", mig_cfg, false) && validate_config(mig_cfg, cfg_warn, cfg_err);
+    const bool p1_ok = make_preset_config("regional_1km", r1km) && validate_config(r1km, cfg_warn, cfg_err);
+    const bool p2_ok = make_preset_config("southern_ontario_2km_mig", mig_cfg) && validate_config(mig_cfg, cfg_warn, cfg_err);
     const bool ov_ok = apply_config_override(r1km, "io.out_profile=core", cfg_err) &&
                        r1km.io.out_profile == OutputProfile::Core;
     RunConfig r1km_rt;

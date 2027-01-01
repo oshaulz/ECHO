@@ -38,11 +38,6 @@ enable_radiation = true
 enable_microphysics = true
 enable_p3_ice = true
 
-# Optional ECHO-PULSE (disabled by default on explicit 2 km grids)
-[pulse]
-enabled = false
-mode = "off"
-
 [letkf]
 enabled = true
 iau_steps = 10

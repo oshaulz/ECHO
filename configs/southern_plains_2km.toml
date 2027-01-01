@@ -67,11 +67,6 @@ enable_sppt = true
 enable_skeb = true
 enable_spp = true
 
-# Optional ECHO-PULSE (disabled by default on explicit 2 km grids)
-[pulse]
-enabled = false
-mode = "off"
-
 [letkf]
 enabled = true
 iau_steps = 10

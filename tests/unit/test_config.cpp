@@ -25,7 +25,7 @@ void test_defaults_and_presets() {
           "ModelConfig defaults to DycoreType::GALE (ECHO-GALE)");
 
     echo::RunConfig hh;
-    check(echo::make_preset_config("hrrr_hrdps_2km", hh, false), "make_preset hrrr_hrdps_2km");
+    check(echo::make_preset_config("hrrr_hrdps_2km", hh), "make_preset hrrr_hrdps_2km");
     check(hh.model.dycore == echo::DycoreType::GALE &&
               hh.grid.nx == 3200 && hh.grid.ny == 2560 && hh.grid.nz == 60 &&
               std::abs(hh.grid.dx - 2000.0) < 1e-6 &&
@@ -42,16 +42,15 @@ void test_defaults_and_presets() {
               std::to_string(hh_mem.grid_ref_mb) + " MiB, lbc=" + std::to_string(hh_mem.lbc_mb) + " MiB)");
 
     echo::RunConfig gl;
-    check(echo::make_preset_config("great_lakes_2km", gl, false), "make_preset great_lakes_2km");
+    check(echo::make_preset_config("great_lakes_2km", gl), "make_preset great_lakes_2km");
     check(gl.model.dycore == echo::DycoreType::GALE && std::abs(gl.model.dt - 60.0) < 1e-6,
           "great_lakes_2km preset uses ECHO-GALE with dt=60 s");
-    check(!gl.model.pulse.enabled && gl.model.pulse.mode == echo::PulseMode::Off,
-          "ECHO-PULSE is disabled by default on great_lakes_2km");
     auto gl_mem = echo::estimate_config_memory_mb(gl);
-    check(gl_mem.pulse_pools_mb == 0.0, "Zero PULSE memory allocated when disabled");
+    check(gl_mem.total_mb == gl_mem.grid_state_mb && gl_mem.total_mb > 0.0,
+          "great_lakes_2km memory estimate equals audited grid+state+dycore total");
 
     echo::RunConfig na;
-    check(echo::make_preset_config("north_america_6to12km", na, false), "make_preset north_america_6to12km");
+    check(echo::make_preset_config("north_america_6to12km", na), "make_preset north_america_6to12km");
     check(na.model.dycore == echo::DycoreType::RK3Hevi, "north_america_6to12km uses RK3-HEVI reference dycore");
     check(na.grid.nx == 1320 && na.grid.ny == 1140 && na.grid.nz == 60,
           "North America preset dimensions match 1320x1140x60");
@@ -60,20 +59,11 @@ void test_defaults_and_presets() {
           "North America preset uses 6->12 km C^2 stretching");
     check(std::abs(na.model.dt - 36.0) < 1e-6 && na.model.enable_spectral_nudging,
           "North America preset defaults to dt=36s + spectral nudging");
-    check(!na.model.pulse.enabled, "North America preset keeps PULSE off unless explicitly enabled");
-
-    echo::RunConfig na_p;
-    check(echo::make_preset_config("north_america_6to12km", na_p, true), "make_preset north_america + pulse");
-    check(na_p.model.pulse.enabled && na_p.model.pulse.mode == echo::PulseMode::HardenedPulse,
-          "North America with enable_pulse=true activates HardenedPulse");
-    auto na_p_mem = echo::estimate_config_memory_mb(na_p);
-    check(na_p_mem.pulse_pools_mb > 50.0 && na_p_mem.pulse_pools_mb < 300.0,
-          "Single-member North America PULSE memory estimate is compact (~125 MB)");
 }
 
 void test_parse_overrides_and_roundtrip() {
     const std::string toml = R"(
-        # Sample North America + ECHO-PULSE config with comments & underscores
+        # Sample North America config with comments & underscores
         [run]
         preset = "north_america_6to12km"
         n_ens = 8
@@ -84,16 +74,6 @@ void test_parse_overrides_and_roundtrip() {
         dt = 30.0 # slightly tighter step
         enable_spectral_nudging = true
         spectral_nudge_wavelength_m = 2_500_000.0
-
-        [pulse]
-        enabled = true
-        mode = "pulse"
-        sub_dt = 5.0
-        plumes_per_member = 200_000
-        super_particles_per_member = 750_000
-        entrainment_coeff = 0.22
-        enable_cold_pool_wake = true
-        enable_post_da_sync = true
 
         [letkf]
         iau_steps = 12
@@ -115,38 +95,29 @@ void test_parse_overrides_and_roundtrip() {
     check(std::abs(cfg.model.dt - 30.0) < 1e-6, "dynamics.dt parsed with inline comment");
     check(std::abs(cfg.model.spectral_nudge_wavelength_m - 2500000.0) < 1e-3,
           "Numeric underscore literal parsed");
-    check(cfg.model.pulse.enabled && cfg.model.pulse.mode == echo::PulseMode::HardenedPulse,
-          "PULSE enabled in pulse mode");
-    check(cfg.model.pulse.plumes_per_member == 200000 &&
-              cfg.model.pulse.super_particles_per_member == 750000,
-          "Per-member PULSE pool capacities parsed");
     check(cfg.letkf.iau_steps == 12 && cfg.letkf.weight_stride_xy == 4, "LETKF section parsed");
     check(cfg.io.init_path == "case/echo_init.nc" && !cfg.io.save_members, "IO section parsed");
 
     // Inline CLI overrides
-    check(echo::apply_config_override(cfg, "pulse.mode=hybrid_amr", err),
-          "Inline override pulse.mode=hybrid_amr");
-    check(cfg.model.pulse.mode == echo::PulseMode::HybridAmrPulseB &&
-              !cfg.model.pulse.enable_plumes && cfg.model.pulse.enable_super_particles,
-          "hybrid_amr mode disables Species A plumes and keeps Species B super-particles");
+    check(echo::apply_config_override(cfg, "dynamics.dt=24.0", err),
+          "Inline override dynamics.dt=24.0");
+    check(std::abs(cfg.model.dt - 24.0) < 1e-6,
+          "Inline override updates dynamics.dt");
 
-    check(echo::apply_config_override(cfg, "pulse.enabled=false", err),
-          "Inline override pulse.enabled=false");
-    check(!cfg.model.pulse.enabled && cfg.model.pulse.mode == echo::PulseMode::Off,
-          "Disabling PULSE cleanly resets mode to Off");
+    check(echo::apply_config_override(cfg, "run.n_ens=4", err),
+          "Inline override run.n_ens=4");
+    check(cfg.grid.n_ens == 4,
+          "Inline override updates run.n_ens");
 
-    // Re-enable and test serialize -> parse roundtrip
-    check(echo::apply_config_override(cfg, "pulse.enabled=true", err), "Re-enable PULSE");
+    // Serialize -> parse roundtrip
     std::string serialized = echo::serialize_config_toml(cfg);
     echo::RunConfig cfg2;
     check(echo::load_config_string(serialized, cfg2, err),
           "Roundtrip re-parse serialized TOML (" + err + ")");
     check(cfg2.grid.nx == cfg.grid.nx && cfg2.grid.n_ens == cfg.grid.n_ens &&
               std::abs(cfg2.model.dt - cfg.model.dt) < 1e-6 &&
-              cfg2.model.pulse.enabled == cfg.model.pulse.enabled &&
-              cfg2.model.pulse.mode == cfg.model.pulse.mode &&
-              cfg2.model.pulse.plumes_per_member == cfg.model.pulse.plumes_per_member &&
-              std::abs(cfg2.model.pulse.entrainment_coeff - cfg.model.pulse.entrainment_coeff) < 1e-6 &&
+              std::abs(cfg2.model.spectral_nudge_wavelength_m - cfg.model.spectral_nudge_wavelength_m) < 1e-3 &&
+              cfg2.letkf.iau_steps == cfg.letkf.iau_steps &&
               cfg2.io.out_path == cfg.io.out_path,
           "Serialized TOML roundtrips identically");
 
@@ -214,29 +185,30 @@ void test_validation_and_error_reporting() {
     std::vector<std::string> warnings;
 
     // Unknown key must fail with line number
-    bool ok = echo::load_config_string("[pulse]\nnonexistent_knob = 42\n", cfg, err);
+    bool ok = echo::load_config_string("[dynamics]\nnonexistent_knob = 42\n", cfg, err);
     check(!ok && err.find("Line 2") != std::string::npos,
           "Unknown key fails fast with line number (" + err + ")");
 
-    // Invalid pulse.sub_dt > dynamics.dt must fail validation
-    echo::make_preset_config("north_america_6to12km", cfg, true);
-    cfg.model.dt = 10.0;
-    cfg.model.pulse.sub_dt = 15.0;
+    // Invalid dynamics.dt <= 0 must fail validation
+    echo::make_preset_config("north_america_6to12km", cfg);
+    cfg.model.dt = -5.0;
     check(!echo::validate_config(cfg, warnings, err),
-          "Rejects pulse.sub_dt > dynamics.dt (" + err + ")");
+          "Rejects non-positive dynamics.dt (" + err + ")");
 
-    // Invalid dx_explicit_m >= dx_param_m must fail validation
-    echo::make_preset_config("north_america_6to12km", cfg, true);
-    cfg.model.pulse.dx_explicit_m = 15000.0;
-    cfg.model.pulse.dx_param_m = 12000.0;
+    // Invalid gale.cheb_lmin >= gale.cheb_lmax must fail validation
+    echo::make_preset_config("great_lakes_2km", cfg);
+    cfg.model.gale.cheb_lmin = 1.5;
+    cfg.model.gale.cheb_lmax = 1.2;
     check(!echo::validate_config(cfg, warnings, err),
-          "Rejects dx_explicit_m >= dx_param_m (" + err + ")");
+          "Rejects gale.cheb_lmin >= gale.cheb_lmax (" + err + ")");
 
-    // Advisory warning when Species A plumes enabled on <=2 km grid
-    echo::make_preset_config("great_lakes_2km", cfg, true);
+    // Advisory warning when stochastic physics enabled with n_ens=1
+    echo::make_preset_config("great_lakes_2km", cfg);
+    cfg.grid.n_ens = 1;
+    cfg.model.enable_sppt = true;
     warnings.clear();
     check(echo::validate_config(cfg, warnings, err) && !warnings.empty(),
-          "Emits scale-awareness advisory when Species A plumes enabled on 2 km grid");
+          "Emits advisory when stochastic physics enabled with n_ens=1");
 }
 
 void test_bundled_preset_files() {
@@ -244,7 +216,7 @@ void test_bundled_preset_files() {
     std::vector<std::string> roots = {"configs", "../configs", "../../configs"};
     std::string cfg_dir;
     for (const auto& r : roots) {
-        if (std::filesystem::exists(r + "/north_america_pulse.toml")) {
+        if (std::filesystem::exists(r + "/north_america_6km.toml")) {
             cfg_dir = r;
             break;
         }
@@ -252,23 +224,26 @@ void test_bundled_preset_files() {
     check(!cfg_dir.empty(), "Located bundled configs/ directory");
     if (cfg_dir.empty()) return;
 
-    const std::vector<std::tuple<std::string, bool, echo::DycoreType>> files = {
-        {"hrrr_hrdps_2km.toml", false, echo::DycoreType::GALE},
-        {"great_lakes_2km.toml", false, echo::DycoreType::GALE},
-        {"north_america_6km.toml", false, echo::DycoreType::RK3Hevi},
-        {"north_america_pulse.toml", true, echo::DycoreType::RK3Hevi},
+    const std::vector<std::pair<std::string, echo::DycoreType>> files = {
+        {"hrrr_hrdps_2km.toml", echo::DycoreType::GALE},
+        {"hrrr_conus_2km.toml", echo::DycoreType::GALE},
+        {"ne_pacific_2km.toml", echo::DycoreType::GALE},
+        {"canada_severe_2km.toml", echo::DycoreType::GALE},
+        {"great_lakes_2km.toml", echo::DycoreType::GALE},
+        {"southern_plains_2km.toml", echo::DycoreType::GALE},
+        {"southern_ontario_2km_mig.toml", echo::DycoreType::GALE},
+        {"regional_1km.toml", echo::DycoreType::GALE},
+        {"north_america_6km.toml", echo::DycoreType::RK3Hevi},
     };
-    for (const auto& [fname, expect_pulse, expect_dycore] : files) {
+    for (const auto& [fname, expect_dycore] : files) {
         echo::RunConfig cfg;
         std::string err;
         std::vector<std::string> warnings;
         bool loaded = echo::load_config_file(cfg_dir + "/" + fname, cfg, err);
         bool valid = loaded && echo::validate_config(cfg, warnings, err);
-        check(loaded && valid && cfg.model.pulse.enabled == expect_pulse &&
-                  cfg.model.dycore == expect_dycore,
+        check(loaded && valid && cfg.model.dycore == expect_dycore,
               "Bundled config " + fname + " loads, validates, dycore=" +
-                  echo::to_string(expect_dycore) + ", pulse=" +
-                  (expect_pulse ? "ON" : "OFF"));
+                  echo::to_string(expect_dycore));
     }
 }
 

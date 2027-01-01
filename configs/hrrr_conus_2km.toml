@@ -49,10 +49,6 @@ rad_dt = 300.0
 enable_microphysics = true
 enable_p3_ice = true
 
-[pulse]
-enabled = false
-mode = "off"
-
 [letkf]
 enabled = true
 iau_steps = 10

@@ -66,10 +66,6 @@ enable_sppt = false
 enable_skeb = false
 enable_spp = false
 
-[pulse]
-enabled = false
-mode = "off"
-
 [letkf]
 enabled = true
 iau_steps = 10

@@ -747,8 +747,6 @@ void print_usage() {
               << "\nOptions for 'echo config-init':\n"
               << "  --preset <name>       hrrr_hrdps_2km | great_lakes_2km | north_america_stretched_gl2km |\n"
               << "                        north_america_6to12km | custom\n"
-              << "  --pulse               Enable optional ECHO-PULSE (Path A: plumes + super-particles)\n"
-              << "  --hybrid-amr          Enable optional ECHO-PULSE (Path B: sparse AMR + super-particles)\n"
               << "  --out <file.toml>     Output path (prints to stdout if omitted)\n"
               << "\nOptions for 'echo config-check':\n"
               << "  --config <file.toml>  Path to ECHO TOML/INI config file\n"
@@ -757,7 +755,6 @@ void print_usage() {
               << "  --config <file.toml>  Load full run configuration from TOML/INI file\n"
               << "  --dycore <name>       Dynamical core: gale (default) | rk3_hevi (reference baseline)\n"
               << "  --set <sec.key=val>   Inline config override, e.g. --set gale.enable_hazards=true (repeatable)\n"
-              << "  --pulse / --no-pulse  Quick toggle for optional ECHO-PULSE sub-grid physics\n"
               << "  --p3-2cat-ice         Enable Stage-B 2-category P3 ice (rimed graupel/hail + unrimed snow/cirrus)\n"
               << "  --p3-3mom-ice         Enable W3.3A 3-moment P3 ice reflectivity zi1/zi2 (dynamic shape mu_i)\n"
               << "  --smoke-aod           Enable W3.3B wildfire smoke tracer q_smoke (alias: --smoke-tracer)\n"
@@ -868,17 +865,6 @@ void print_config_summary(const echo::RunConfig& rcfg, const std::vector<std::st
               << ", spp=" << ((rcfg.model.enable_spp || rcfg.spp.enabled) ? "ON" : "OFF")
               << ", out_profile=" << echo::to_string(rcfg.io.out_profile) << "\n";
 
-    if (rcfg.model.pulse.enabled) {
-        const auto& p = rcfg.model.pulse;
-        std::cout << "  PULSE     : ON (mode=" << echo::to_string(p.mode)
-                  << ", plumes=" << (p.enable_plumes ? "ON" : "OFF")
-                  << ", super_particles=" << (p.enable_super_particles ? "ON" : "OFF")
-                  << ", swath_2km=" << (p.enable_surface_swath_2km ? "ON" : "OFF")
-                  << ", sub_dt=" << std::setprecision(1) << p.sub_dt << " s)\n";
-    } else {
-        std::cout << "  PULSE     : OFF (optional; enable via [pulse] enabled=true or --pulse)\n";
-    }
-
     std::cout << "  LETKF/IAU : " << (rcfg.letkf.enabled ? "ON" : "OFF")
               << " (iau_steps=" << rcfg.letkf.iau_steps
               << ", horiz_loc=" << std::setprecision(0) << rcfg.letkf.horiz_loc_m << " m)\n"
@@ -889,8 +875,7 @@ void print_config_summary(const echo::RunConfig& rcfg, const std::vector<std::st
               << " B/cell: state=" << std::setprecision(1) << est.state_mb / 1024.0
               << ", grid+ref=" << est.grid_ref_mb / 1024.0
               << ", lbc=" << est.lbc_mb / 1024.0
-              << ", dycore=" << est.dycore_mb / 1024.0
-              << ", pulse=" << est.pulse_pools_mb / 1024.0 << " GiB)\n";
+              << ", dycore=" << est.dycore_mb / 1024.0 << " GiB)\n";
 
     for (const auto& w : warnings) {
         std::cout << "  [WARN] " << w << "\n";
@@ -900,8 +885,6 @@ void print_config_summary(const echo::RunConfig& rcfg, const std::vector<std::st
 int run_config_init(int argc, char* argv[]) {
     std::string preset = "great_lakes_2km";
     std::string out_path;
-    bool enable_pulse = false;
-    bool hybrid_amr = false;
 
     for (int a = 2; a < argc; ++a) {
         std::string arg = argv[a];
@@ -909,11 +892,6 @@ int run_config_init(int argc, char* argv[]) {
             preset = argv[++a];
         } else if (arg == "--out" && a + 1 < argc) {
             out_path = argv[++a];
-        } else if (arg == "--pulse") {
-            enable_pulse = true;
-        } else if (arg == "--hybrid-amr") {
-            enable_pulse = true;
-            hybrid_amr = true;
         } else if (arg == "--help" || arg == "-h") {
             print_usage();
             return 0;
@@ -924,15 +902,9 @@ int run_config_init(int argc, char* argv[]) {
     }
 
     echo::RunConfig cfg;
-    if (!echo::make_preset_config(preset, cfg, enable_pulse)) {
+    if (!echo::make_preset_config(preset, cfg)) {
         std::cerr << "[ECHO] Unknown preset '" << preset << "'.\n";
         return 1;
-    }
-    if (hybrid_amr) {
-        cfg.model.pulse.enabled = true;
-        cfg.model.pulse.mode = echo::PulseMode::HybridAmrPulseB;
-        cfg.model.pulse.enable_plumes = false;
-        cfg.model.pulse.enable_super_particles = true;
     }
 
     if (out_path.empty()) {
@@ -945,8 +917,7 @@ int run_config_init(int argc, char* argv[]) {
         std::cerr << "[ECHO] " << err << "\n";
         return 1;
     }
-    std::cout << "\n[ECHO] Wrote config preset '" << preset << "' (pulse="
-              << echo::to_string(cfg.model.pulse.mode) << ") -> " << out_path << "\n";
+    std::cout << "\n[ECHO] Wrote config preset '" << preset << "' -> " << out_path << "\n";
     return 0;
 }
 
@@ -975,7 +946,7 @@ int run_config_check(int argc, char* argv[]) {
     }
 
     echo::RunConfig cfg;
-    echo::make_preset_config("great_lakes_2km", cfg, false);
+    echo::make_preset_config("great_lakes_2km", cfg);
     std::string err;
     if (!echo::load_config_file(config_path, cfg, err)) {
         std::cerr << "[ECHO] Config parse error: " << err << "\n";
@@ -2360,7 +2331,7 @@ int run_real_case_gale(const echo::RunConfig& rcfg,
 
 int run_real_case(int argc, char* argv[]) {
     echo::RunConfig rcfg;
-    echo::make_preset_config("great_lakes_2km", rcfg, false);
+    echo::make_preset_config("great_lakes_2km", rcfg);
     bool explicit_stoch_override = false;
     bool cli_stoch_val = true;
     Tier1CLIOptions t1_opts;
@@ -2417,16 +2388,6 @@ int run_real_case(int argc, char* argv[]) {
                     std::cerr << "[ECHO] " << err << "\n";
                     return 1;
                 }
-            }
-            else if (arg == "--pulse") {
-                rcfg.model.pulse.enabled = true;
-                if (rcfg.model.pulse.mode == echo::PulseMode::Off) {
-                    rcfg.model.pulse.mode = echo::PulseMode::HardenedPulse;
-                }
-            }
-            else if (arg == "--no-pulse") {
-                rcfg.model.pulse.enabled = false;
-                rcfg.model.pulse.mode = echo::PulseMode::Off;
             }
             else if (arg == "--p3-2cat-ice") {
                 rcfg.model.enable_p3_2cat_ice = true;
@@ -2704,10 +2665,6 @@ int run_real_case(int argc, char* argv[]) {
     std::cout << "  Grid      : " << grid->cfg.nx << " x " << grid->cfg.ny << " x " << grid->cfg.nz
               << " (dx=" << grid->cfg.dx << " m, n_ens=" << grid->cfg.n_ens
               << ", state=" << std::fixed << std::setprecision(1) << state->memory_mb() << " MB)\n";
-    if (rcfg.model.pulse.enabled) {
-        std::cout << "  PULSE     : ON (mode=" << echo::to_string(rcfg.model.pulse.mode)
-                  << ", sub_dt=" << rcfg.model.pulse.sub_dt << " s)\n";
-    }
 
     // Optional warm-cycling restart
     bool warm_started = false;
@@ -3167,7 +3124,7 @@ int main(int argc, char* argv[]) {
             hh_proj.xy_to_latlon(-0.5 * hh.nx * hh.dx, -0.5 * hh.ny * hh.dy, hh_sw_lat, hh_sw_lon, hh_sw_m, hh_sw_f);
             hh_proj.xy_to_latlon(+0.5 * hh.nx * hh.dx, +0.5 * hh.ny * hh.dy, hh_ne_lat, hh_ne_lon, hh_ne_m, hh_ne_f);
             echo::RunConfig hh_rcfg;
-            echo::make_preset_config("hrrr_hrdps_2km", hh_rcfg, false);
+            echo::make_preset_config("hrrr_hrdps_2km", hh_rcfg);
             auto hh_est = echo::estimate_config_memory_mb(hh_rcfg);
 
             auto gl = echo::GridConfig::great_lakes_2km(16);
@@ -3189,7 +3146,7 @@ int main(int argc, char* argv[]) {
                       << sw_lat << "N/" << sw_lon << "E -> NE " << ne_lat << "N/" << ne_lon << "E)\n";
             auto na6 = echo::GridConfig::north_america_6to12km(1);
             std::cout << "  3. north_america_6to12km         : " << na6.nx << " x " << na6.ny << " x " << na6.nz
-                      << " (6->12 km C^2 stretch, RK3-HEVI baseline, optional ECHO-PULSE/AMR)\n";
+                      << " (6->12 km C^2 stretch, RK3-HEVI baseline)\n";
             auto na = echo::GridConfig::north_america_stretched_gl2km(16);
             std::cout << "  4. north_america_stretched_gl2km : " << na.nx << " x " << na.ny << " x " << na.nz
                       << " (2->7 km C^2 stretch, RK3-HEVI baseline)\n";

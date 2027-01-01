@@ -78,10 +78,6 @@ spp_sigma_p3_rime = 0.28
 spp_sigma_p3_auto = 0.30
 spp_log_cap = 0.336472
 
-[pulse]
-enabled = false
-mode = "off"
-
 [letkf]
 enabled = true
 iau_steps = 10

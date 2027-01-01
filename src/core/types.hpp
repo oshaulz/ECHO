@@ -363,47 +363,6 @@ struct GridConfig {
     ECHO_INLINE int ny_tot() const { return ny + 2 * ng; }
 };
 
-// Optional ECHO-PULSE (Plume & Updraft Lagrangian Super-particle Engine) mode
-enum class PulseMode : int {
-    Off             = 0,  // Disabled (zero memory, zero runtime overhead)
-    HardenedPulse   = 1,  // Path A: 6-12 km host + Species A plumes + Species B P3 super-particles
-    HybridAmrPulseB = 2   // Path B: Dynamic sparse 2 km AMR patches + Species B P3 super-particles only
-};
-
-// Optional ECHO-PULSE configuration (disabled by default; strictly FP32 accumulators)
-struct PulseConfig {
-    bool enabled = false;
-    PulseMode mode = PulseMode::Off;
-
-    // Species & physics feature toggles
-    bool enable_plumes = true;              // Species A: 3D buoyant convective/lake plumes
-    bool enable_super_particles = true;     // Species B: 3D P3 rain/snow/graupel/hail super-particles
-    bool enable_surface_swath_2km = true;   // 2 km 2D FP32 surface rain/snow/hail/UH swath canvas
-    bool enable_lake_fetch_plumes = true;   // Sub-grid 1 km Great Lakes water/ice fetch spawning
-    bool enable_cold_pool_wake = true;      // Sub-grid cold-pool wake parameterization
-    bool enable_dynamic_suction = true;     // Rotunno-Klemp dynamic suction + Magnus drift
-    bool enable_plume_merging = true;       // Conservative proximity plume merging
-    bool enable_anvil_radiation = true;     // Detrained qc/qi anvil fraction fed into radiation
-    bool enable_post_da_sync = true;        // Post-4D-LETKF gridded multi-radar particle reconciliation across IAU
-
-    // Sub-stepping, pool sizing (scaled per ensemble member), and GPU tuning
-    double sub_dt = 6.0;                    // Lagrangian particle substep [s]
-    int plumes_per_member = 250000;         // Soft per-member Species A capacity (64 B/plume)
-    int super_particles_per_member = 1000000; // Soft per-member Species B capacity (48 B/particle)
-    double overflow_merge_frac = 0.85;      // Trigger conservation-safe merge/evict at pool watermark
-    int sort_interval_steps = 5;            // Radix sort (ens, cell, phase) & parallel_scan cadence
-    double spatial_hash_dx_m = 2000.0;      // Sparse 3D A<->B hash brick horizontal width [m]
-    double spatial_hash_dz_m = 500.0;       // Sparse 3D A<->B hash brick vertical height [m]
-
-    // Plume dynamics & Arakawa-Wu scale-awareness parameters
-    double entrainment_coeff = 0.20;        // Fractional entrainment c_eps (eps = c_eps / R_p)
-    double virtual_mass_gamma = 0.50;       // Virtual mass coefficient gamma_v
-    double drag_coeff = 0.25;               // Aerodynamic form drag C_d
-    double dx_explicit_m = 1500.0;          // Resolution floor where plumes ramp off [m]
-    double dx_param_m = 12000.0;            // Resolution ceiling where plumes carry full flux [m]
-    bool stochastic_spawn = true;           // Per-member RNG jitter for ensemble spread
-};
-
 // Runtime configuration for the ECHO-GALE dynamical core (default ECHO backend)
 struct GaleSettings {
     double alpha_si                 = 0.55;  // Semi-implicit Crank-Nicolson off-centering parameter
@@ -483,9 +442,6 @@ struct ModelConfig {
     bool enable_smoke_tracer = false; // Prognostic wildfire smoke mass mixing ratio q_smoke [kg kg^-1]
     bool smoke_rad_feedback  = false; // Couple q_smoke into SW/LW Delta-Eddington radiation
     bool smoke_ccn_feedback  = false; // Bounded concave Twomey CCN boost (<= 1.5e9 kg^-1) in P3 warm rain
-
-    // Optional ECHO-PULSE meshless sub-grid physics (disabled by default)
-    PulseConfig pulse;
 
     // Ensemble stochastic physics (SPPT / SKEB / SPP)
     bool enable_sppt = false;
