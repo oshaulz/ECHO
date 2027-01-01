@@ -260,7 +260,7 @@ def test_ecmwf_503_retry_and_cdn_failover(monkeypatch, tmp_path):
 
     monkeypatch.setattr(fd.urllib.request, "urlopen", _urlopen_06_fallback)
     dt06 = datetime(2026, 12, 28, 6, 0, tzinfo=timezone.utc)
-    p06 = fd.fetch_ecmwf_multilevel_grib(dt06, 3, tmp_path, retries=3, backoff_base=1.0)
+    p06 = fd.fetch_ecmwf_multilevel_grib(dt06, 3, tmp_path, ecmwf_res="0p25", retries=3, backoff_base=1.0)
     assert p06.exists()
     assert sleeps == [], "HTTP 404 must fail over immediately without sleeping"
     assert any("/scda/" in u for u in seen_06)
@@ -591,3 +591,290 @@ def test_echo_prep_ecmwf_cadence_offsets_brackets_and_colab_wiring():
     assert "libaec-dev" in src_all
     assert "codes_get_api_version" in src_all
     assert "H100" not in nb_raw and "h100" not in nb_raw.lower()
+
+
+def _make_sample_ecmwf_0p1_split_indices(stream: str = "oper") -> tuple[str, str]:
+    """Build realistic 0p1 split -pl.index and -sfc.index JSON-lines inventories."""
+    pl_entries = []
+    pl_off = 0
+    for lvl in fd.ECMWF_PRESSURE_LEVELS_HPA:
+        for param in ("t", "u", "v", "gh", "q", "w", "d", "vo"):
+            length = 220
+            pl_entries.append({
+                "domain": "g", "date": "20261231", "time": "0600", "stream": stream,
+                "type": "fc", "levtype": "pl", "levelist": str(lvl), "step": "0",
+                "param": param, "_offset": pl_off, "_length": length,
+            })
+            pl_off += length
+
+    sfc_entries = []
+    sfc_off = 0
+    for param in ("2t", "2d", "10u", "10v", "msl", "sp", "skt", "z", "lsm", "sd", "rsn", "sithick", "asn", "tp"):
+        length = 160
+        sfc_entries.append({
+            "domain": "g", "date": "20261231", "time": "0600", "stream": stream,
+            "type": "fc", "levtype": "sfc", "step": "0",
+            "param": param, "_offset": sfc_off, "_length": length,
+        })
+        sfc_off += length
+    for lvl in ("1", "2", "3", "4"):
+        for param in ("sot", "vsw"):
+            length = 130
+            sfc_entries.append({
+                "domain": "g", "date": "20261231", "time": "0600", "stream": stream,
+                "type": "fc", "levtype": "sol", "levelist": lvl, "step": "0",
+                "param": param, "_offset": sfc_off, "_length": length,
+            })
+            sfc_off += length
+
+    return (
+        "\n".join(json.dumps(e) for e in pl_entries) + "\n",
+        "\n".join(json.dumps(e) for e in sfc_entries) + "\n",
+    )
+
+
+def test_ecmwf_0p1_urls_split_pl_sfc_merge_and_404_fallback(monkeypatch, tmp_path):
+    """Verify 0p1 split -pl/-sfc URLs, byte-range merge, atomic write, and automatic 0p1->0p25 fallback on 404."""
+    dt00 = datetime(2026, 12, 31, 0, 0, tzinfo=timezone.utc)
+    dt06 = datetime(2026, 12, 31, 6, 0, tzinfo=timezone.utc)
+
+    # 1) 0p1 URLs use stream 'oper' for BOTH 00Z and 06Z, with -pl/-sfc suffixes
+    assert fd.build_ecmwf_grib_url(dt06, 0, resolution="0p1", subset="pl") == (
+        "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/"
+        "20261231/06z/ifs/0p1/oper/20261231060000-0h-oper-fc-pl.grib2"
+    )
+    assert fd.build_ecmwf_grib_url(dt06, 0, base_url=fd.ECMWF_CDN_BASE, resolution="0p1", subset="sfc", ext="index") == (
+        "https://data.ecmwf.int/forecasts/"
+        "20261231/06z/ifs/0p1/oper/20261231060000-0h-oper-fc-sfc.index"
+    )
+    cands_00_pl = fd._ecmwf_candidate_grib_urls(dt00, 3, resolution="0p1", subset="pl")
+    assert [st for st, _ in cands_00_pl] == ["oper", "oper"]
+    assert all("/ifs/0p1/oper/" in u and u.endswith("-oper-fc-pl.grib2") for _, u in cands_00_pl)
+    cands_06_sfc = fd._ecmwf_candidate_grib_urls(dt06, 0, resolution="0p1", subset="sfc")
+    assert [st for st, _ in cands_06_sfc] == ["oper", "oper", "scda", "scda"]
+    assert all("/ifs/0p1/" in u and u.endswith("-fc-sfc.grib2") for _, u in cands_06_sfc)
+
+    pl_idx_txt, sfc_idx_txt = _make_sample_ecmwf_0p1_split_indices("oper")
+    pl_recs = fd._parse_ecmwf_index(pl_idx_txt)
+    sfc_recs = fd._parse_ecmwf_index(sfc_idx_txt)
+    pl_blob = bytes((65 + (i % 26)) for i in range(max(r["end"] for r in pl_recs) + 1))
+    sfc_blob = bytes((97 + (i % 26)) for i in range(max(r["end"] for r in sfc_recs) + 1))
+
+    comb_idx_txt = _make_sample_ecmwf_index_lines("oper")
+    comb_recs = fd._parse_ecmwf_index(comb_idx_txt)
+    comb_blob = bytes((48 + (i % 10)) for i in range(max(r["end"] for r in comb_recs) + 1))
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(fd.time, "sleep", lambda dt: sleeps.append(dt))
+
+    # 2) Live-style 0p1 split fetch: unified fetch_ecmwf_grib merges -pl + -sfc byte-ranges atomically
+    seen_0p1: list[str] = []
+
+    def _fake_fetch_0p1(url, byte_range=None, **kw):
+        seen_0p1.append(url)
+        if "/0p1/" in url and "-pl." in url:
+            if url.endswith(".index"):
+                return pl_idx_txt.encode("utf-8")
+            b0, b1 = byte_range
+            return pl_blob[b0 : b1 + 1]
+        if "/0p1/" in url and "-sfc." in url:
+            if url.endswith(".index"):
+                return sfc_idx_txt.encode("utf-8")
+            b0, b1 = byte_range
+            return sfc_blob[b0 : b1 + 1]
+        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(fd, "_http_fetch_bytes", _fake_fetch_0p1)
+    d_0p1 = tmp_path / "case_0p1"
+    merged_0p1 = fd.fetch_ecmwf_grib(dt06, 0, d_0p1, ecmwf_res="auto", retries=2, backoff_base=0.1)
+    assert merged_0p1.exists()
+    assert "0p1" in merged_0p1.name
+    assert not list(d_0p1.glob("*.tmp.*")), "Atomic write must not leave .tmp.<pid> files"
+    # Expected size: (14 levels * 5 pl params * 220 B) + (12 sfc * 160 B + 8 sol * 130 B)
+    expected_pl_len = 14 * 5 * 220
+    expected_sfc_len = 12 * 160 + 8 * 130
+    assert merged_0p1.stat().st_size == expected_pl_len + expected_sfc_len
+    assert any("/0p1/oper/" in u and "-pl." in u for u in seen_0p1)
+    assert any("/0p1/oper/" in u and "-sfc." in u for u in seen_0p1)
+
+    # Also verify split fetch_ecmwf_multilevel_grib + fetch_ecmwf_surface_grib independently
+    p3d_0p1 = fd.fetch_ecmwf_multilevel_grib(dt06, 0, d_0p1, ecmwf_res="auto", retries=2, backoff_base=0.1)
+    psfc_0p1 = fd.fetch_ecmwf_surface_grib(dt06, 0, d_0p1, ecmwf_res="auto", retries=2, backoff_base=0.1)
+    assert p3d_0p1.exists() and "0p1" in p3d_0p1.name and p3d_0p1.stat().st_size == expected_pl_len
+    assert psfc_0p1 is not None and psfc_0p1.exists() and "0p1" in psfc_0p1.name and psfc_0p1.stat().st_size == expected_sfc_len
+    assert merged_0p1.read_bytes() == p3d_0p1.read_bytes() + psfc_0p1.read_bytes()
+
+    # 3) Automatic 0p1 -> 0p25 fallback when 0p1 returns HTTP 404 (e.g. older cycles), with ZERO sleep!
+    sleeps.clear()
+    seen_fb: list[str] = []
+
+    def _fake_fetch_404_0p1(url, byte_range=None, **kw):
+        seen_fb.append(url)
+        if "/0p1/" in url or "/scda/" in url:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        if url.endswith(".index"):
+            return comb_idx_txt.encode("utf-8")
+        b0, b1 = byte_range
+        return comb_blob[b0 : b1 + 1]
+
+    monkeypatch.setattr(fd, "_http_fetch_bytes", _fake_fetch_404_0p1)
+    d_fb = tmp_path / "case_fb"
+    p3d_fb = fd.fetch_ecmwf_multilevel_grib(dt06, 3, d_fb, ecmwf_res="auto", retries=3, backoff_base=0.5)
+    psfc_fb = fd.fetch_ecmwf_surface_grib(dt06, 3, d_fb, ecmwf_res="auto", retries=3, backoff_base=0.5)
+    merged_fb = fd.fetch_ecmwf_grib(dt06, 3, d_fb, ecmwf_res="auto", retries=3, backoff_base=0.5)
+    assert sleeps == [], "404 fallback from 0p1 -> 0p25 must not sleep"
+    assert p3d_fb.exists() and "0p1" not in p3d_fb.name and p3d_fb.stat().st_size == 14 * 5 * 200
+    assert psfc_fb is not None and psfc_fb.exists() and "0p1" not in psfc_fb.name
+    assert psfc_fb.stat().st_size == 12 * 150 + 8 * 120
+    assert merged_fb.exists() and "0p25" in merged_fb.name
+    assert merged_fb.stat().st_size == 14 * 5 * 200 + 12 * 150 + 8 * 120
+    assert any("/ifs/0p1/" in u for u in seen_fb)
+    assert any("/ifs/0p25/" in u for u in seen_fb)
+
+
+def test_ecmwf_0p1_1801x3600_bbox_crop_decode_3d_and_surface(monkeypatch, tmp_path):
+    """Verify fast low-RAM bbox-cropped 3D & surface decode on full 0.1-deg (1801x3600) ECMWF grid."""
+    src_lat = np.round(np.linspace(90.0, -90.0, 1801), 4)
+    src_lon = np.round(np.linspace(-180.0, 179.9, 3600), 4)
+    p_hpa = np.array(fd.ECMWF_PRESSURE_LEVELS_HPA, dtype=np.float64)
+    z_base = 44330.0 * (1.0 - (p_hpa / 101325.0) ** 0.190295)
+
+    # Lazy 3D DataArray stand-in (14 x 1801 x 3600) proving level-by-level decode never loads all 14 global levels at once
+    class _Lazy0p1IsoArray:
+        def __init__(self, fn_level):
+            self._fn = fn_level
+            self.dims = ("isobaricInhPa", "latitude", "longitude")
+            self.sizes = {"isobaricInhPa": len(p_hpa), "latitude": 1801, "longitude": 3600}
+            self.attrs = {"GRIB_uvRelativeToGrid": 0}
+            self.coords = {
+                "isobaricInhPa": _FakeDataArray(p_hpa),
+                "latitude": _FakeDataArray(src_lat),
+                "longitude": _FakeDataArray(src_lon),
+            }
+            self.isel_calls = 0
+
+        @property
+        def values(self):
+            raise AssertionError("Should decode level-by-level via .isel() and crop immediately instead of materializing global 3D!")
+
+        def isel(self, indexers: dict[str, int]):
+            self.isel_calls += 1
+            k = int(indexers["isobaricInhPa"])
+            return _FakeDataArray(
+                self._fn(k),
+                coords={"latitude": self.coords["latitude"], "longitude": self.coords["longitude"]},
+                attrs=self.attrs,
+                dims=("latitude", "longitude"),
+            )
+
+    lat_col = src_lat[:, None].astype(np.float32)
+    lon_row = src_lon[None, :].astype(np.float32)
+
+    da_gh = _Lazy0p1IsoArray(lambda k: (np.float32(z_base[k]) + np.float32(2.0) * lat_col + np.float32(0.0) * lon_row))
+    da_t = _Lazy0p1IsoArray(lambda k: (np.float32(288.0 - 0.006 * min(z_base[k], 11000.0)) - np.float32(0.25) * np.abs(lat_col - 40.0) + np.float32(0.0) * lon_row))
+    da_u = _Lazy0p1IsoArray(lambda k: (np.float32(5.0 + 0.0012 * z_base[k]) + np.float32(0.05) * lat_col + np.float32(0.0) * lon_row))
+    da_v = _Lazy0p1IsoArray(lambda k: (np.float32(-2.0) + np.float32(0.02) * lon_row + np.float32(0.0) * lat_col))
+    da_q = _Lazy0p1IsoArray(lambda k: np.full((1801, 3600), np.float32(max(1e-6, 0.011 * np.exp(-z_base[k] / 2800.0))), dtype=np.float32))
+
+    coords_3d = {
+        "latitude": _FakeDataArray(src_lat),
+        "longitude": _FakeDataArray(src_lon),
+        "isobaricInhPa": _FakeDataArray(p_hpa),
+    }
+    fake_ds_3d = _FakeDataset({"gh": da_gh, "t": da_t, "u": da_u, "v": da_v, "q": da_q}, coords_3d)
+
+    monkeypatch.setitem(sys.modules, "cfgrib", SimpleNamespace(open_datasets=lambda *a, **kw: [fake_ds_3d]))
+    monkeypatch.setattr(fd, "xr", SimpleNamespace())
+    monkeypatch.setattr(fd, "cKDTree", object())
+    monkeypatch.setattr(fd, "RegularGridInterpolator", object())
+
+    ny, nx, nz = 20, 24, 16
+    dst_lat = np.linspace(38.0, 46.0, ny)[:, None] * np.ones((1, nx))
+    dst_lon = np.ones((ny, 1)) * np.linspace(-92.0, -78.0, nx)[None, :]
+    z_top = 32000.0
+    zeta_w = np.linspace(0.0, z_top, nz + 1)
+    zeta_s = 0.5 * (zeta_w[:-1] + zeta_w[1:])
+    h_topo = np.full((ny, nx), 250.0, dtype=np.float64)
+    z_s_3d = build_sleve_z_s(zeta_w, h_topo, z_top)
+
+    dummy_3d = tmp_path / "ecmwf_0p1_3d.grib2"
+    dummy_3d.write_bytes(b"GRIB")
+    out_3d = fd.regrid_grib_to_echo(
+        dummy_3d, dst_lat, dst_lon, zeta_s, h_topo=h_topo, z_s_3d=z_s_3d, z_top=z_top
+    )
+    assert da_t.isel_calls == len(p_hpa)
+    assert out_3d["u"].shape == (nz, ny, nx)
+    assert all(np.all(np.isfinite(out_3d[k])) for k in ("u", "v", "theta", "qv", "pi_p", "p_sfc"))
+
+    # Surface + 4-layer soil on full 0.1-deg (1801x3600) grid
+    lsm_0p1 = np.where(lon_row >= -86.0, np.float32(1.0), np.float32(0.0)) + np.zeros_like(lat_col)
+    skt_0p1 = np.where(lsm_0p1 >= 0.5, np.float32(270.0), np.float32(280.0))
+    t2m_0p1 = np.full((1801, 3600), np.float32(272.5), dtype=np.float32)
+    soil_lvls = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+
+    class _Lazy0p1SoilArray:
+        def __init__(self, vals_per_layer):
+            self._vals = vals_per_layer
+            self.dims = ("soilLayer", "latitude", "longitude")
+            self.sizes = {"soilLayer": 4, "latitude": 1801, "longitude": 3600}
+            self.coords = {
+                "soilLayer": _FakeDataArray(soil_lvls),
+                "latitude": _FakeDataArray(src_lat),
+                "longitude": _FakeDataArray(src_lon),
+            }
+            self.attrs = {}
+
+        def isel(self, indexers: dict[str, int]):
+            k = int(indexers["soilLayer"])
+            arr = np.where(lsm_0p1 >= 0.5, np.float32(self._vals[k]), np.float32(0.0))
+            return _FakeDataArray(arr, coords={"latitude": self.coords["latitude"], "longitude": self.coords["longitude"]}, attrs=self.attrs, dims=("latitude", "longitude"))
+
+    da_sot = _Lazy0p1SoilArray([268.0, 271.0, 275.0, 279.0])
+    da_sot.attrs = {"GRIB_shortName": "sot", "GRIB_name": "Soil temperature", "GRIB_typeOfLevel": "soilLayer", "units": "K"}
+    da_vsw = _Lazy0p1SoilArray([0.22, 0.27, 0.31, 0.35])
+    da_vsw.attrs = {"GRIB_shortName": "vsw", "GRIB_name": "Volumetric soil moisture", "GRIB_typeOfLevel": "soilLayer", "units": "m**3 m**-3"}
+
+    c_2d = {"latitude": _FakeDataArray(src_lat), "longitude": _FakeDataArray(src_lon)}
+    ds_sfc = _FakeDataset(
+        {
+            "lsm": _FakeDataArray(lsm_0p1, c_2d, {"GRIB_shortName": "lsm", "GRIB_name": "Land-sea mask", "GRIB_typeOfLevel": "surface"}, ("latitude", "longitude")),
+            "skt": _FakeDataArray(skt_0p1, c_2d, {"GRIB_shortName": "skt", "GRIB_name": "Skin temperature", "GRIB_typeOfLevel": "surface", "units": "K"}, ("latitude", "longitude")),
+            "t2m": _FakeDataArray(t2m_0p1, c_2d, {"GRIB_shortName": "2t", "GRIB_name": "2 metre temperature", "GRIB_typeOfLevel": "heightAboveGround", "units": "K"}, ("latitude", "longitude")),
+        },
+        c_2d,
+    )
+    ds_sol = _FakeDataset({"sot": da_sot, "vsw": da_vsw}, {**c_2d, "soilLayer": _FakeDataArray(soil_lvls)})
+
+    monkeypatch.setitem(sys.modules, "cfgrib", SimpleNamespace(open_datasets=lambda *a, **kw: [ds_sfc, ds_sol]))
+
+    class _MiniKDTree:
+        def __init__(self, pts):
+            self._pts = np.asarray(pts, dtype=np.float64)
+
+        def query(self, q, k=1, **kw):
+            q_arr = np.asarray(q, dtype=np.float64)
+            d2 = np.sum((q_arr[:, None, :] - self._pts[None, :, :]) ** 2, axis=-1)
+            if k == 1:
+                idx = np.argmin(d2, axis=-1)
+                return np.sqrt(d2[np.arange(len(q_arr)), idx]), idx
+            idx = np.argsort(d2, axis=-1)[:, :k]
+            d = np.sqrt(d2[np.arange(len(q_arr))[:, None], idx])
+            return d, idx
+
+    if fd.cKDTree is None or not callable(fd.cKDTree):
+        monkeypatch.setattr(fd, "cKDTree", _MiniKDTree)
+
+    dst_lm = np.where(dst_lon >= -86.0, 1.0, 0.0).astype(np.float32)
+    dummy_sfc = tmp_path / "ecmwf_0p1_sfc.grib2"
+    dummy_sfc.write_bytes(b"GRIB")
+    out_sfc = fd.regrid_surface_grib_to_echo(
+        dummy_sfc, dst_lat, dst_lon, dst_lm, preserve_land_mask=True, apply_cold_soil_floor=True
+    )
+    assert out_sfc["t_soil"].shape == (4, ny, nx)
+    assert out_sfc["q_soil"].shape == (4, ny, nx)
+    land = dst_lm >= 0.5
+    for k, (exp_t, exp_q) in enumerate(zip([268.0, 271.0, 275.0, 279.0], [0.22, 0.27, 0.31, 0.35])):
+        assert np.allclose(out_sfc["t_soil"][k][land], exp_t, atol=0.1)
+        assert np.allclose(out_sfc["q_soil"][k][land], exp_q, atol=1e-4)
+    assert np.allclose(out_sfc["sst"][dst_lm < 0.5], 280.0, atol=0.2)
+    assert np.allclose(out_sfc["t2m"], 272.5, atol=0.1)

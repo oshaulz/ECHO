@@ -595,29 +595,58 @@ def build_ecmwf_grib_url(
     base_url: str = ECMWF_AWS_BASE,
     stream: str | None = None,
     ext: str = "grib2",
+    resolution: str = "0p25",
+    subset: str | None = None,
 ) -> str:
-    """Construct ECMWF IFS 0.25-deg Open Data GRIB2 or .index URL (AWS S3 or data.ecmwf.int)."""
+    """Construct ECMWF IFS (0p25 or 0p1) Open Data GRIB2 or .index URL (AWS S3 or data.ecmwf.int)."""
+    res = str(resolution).strip().lower()
+    if res not in ("0p25", "0p1"):
+        raise ValueError(f"Unsupported ECMWF resolution: {resolution!r} (expected '0p25' or '0p1')")
     ymd = cycle_utc.strftime("%Y%m%d")
     hh = f"{cycle_utc.hour:02d}"
-    st = stream if stream is not None else ecmwf_stream_for_cycle(cycle_utc)
+    if stream is not None:
+        st = stream
+    elif res == "0p1":
+        # Both 00Z/12Z and 06Z/18Z publish under stream 'oper' at 0p1
+        st = "oper"
+    else:
+        st = ecmwf_stream_for_cycle(cycle_utc)
+    sub_tag = f"-{subset.strip().lower()}" if subset else ""
     return (
-        f"{base_url.rstrip('/')}/{ymd}/{hh}z/ifs/0p25/{st}/"
-        f"{ymd}{hh}0000-{int(lead_hr)}h-{st}-fc.{ext}"
+        f"{base_url.rstrip('/')}/{ymd}/{hh}z/ifs/{res}/{st}/"
+        f"{ymd}{hh}0000-{int(lead_hr)}h-{st}-fc{sub_tag}.{ext}"
     )
 
 
-def _ecmwf_candidate_grib_urls(cycle_utc: datetime, lead_hr: int) -> list[tuple[str, str]]:
+def _ecmwf_candidate_grib_urls(
+    cycle_utc: datetime,
+    lead_hr: int,
+    *,
+    resolution: str = "0p25",
+    subset: str | None = None,
+) -> list[tuple[str, str]]:
     """Return ordered (stream, grib2_url) candidates: AWS S3 primary, data.ecmwf.int mirror.
 
-    For 06Z/18Z cycles, tries 'scda' first (historical archive) and falls back to 'oper'
-    (modern IFS cycle layout where 06Z/18Z migrated under 'oper').
+    At 0p1, tries 'oper' first for all cycles (00/06/12/18Z) with 'scda' fallback on 06/18Z.
+    At 0p25, tries 'oper' for 00/12Z; for 06/18Z tries 'scda' first (historical archive) and
+    falls back to 'oper' (modern IFS cycle layout).
     """
+    res = str(resolution).strip().lower()
     primary_stream = ecmwf_stream_for_cycle(cycle_utc)
-    streams = [primary_stream] if primary_stream == "oper" else ["scda", "oper"]
+    if res == "0p1":
+        streams = ["oper"] if primary_stream == "oper" else ["oper", "scda"]
+    else:
+        streams = [primary_stream] if primary_stream == "oper" else ["scda", "oper"]
     out: list[tuple[str, str]] = []
     for st in streams:
-        out.append((st, build_ecmwf_grib_url(cycle_utc, lead_hr, base_url=ECMWF_AWS_BASE, stream=st, ext="grib2")))
-        out.append((st, build_ecmwf_grib_url(cycle_utc, lead_hr, base_url=ECMWF_CDN_BASE, stream=st, ext="grib2")))
+        out.append((st, build_ecmwf_grib_url(
+            cycle_utc, lead_hr, base_url=ECMWF_AWS_BASE, stream=st, ext="grib2",
+            resolution=res, subset=subset,
+        )))
+        out.append((st, build_ecmwf_grib_url(
+            cycle_utc, lead_hr, base_url=ECMWF_CDN_BASE, stream=st, ext="grib2",
+            resolution=res, subset=subset,
+        )))
     return out
 
 
@@ -1121,6 +1150,8 @@ def _fetch_ecmwf_index_with_failover(
     cycle_utc: datetime,
     lead_hr: int,
     *,
+    resolution: str = "0p25",
+    subset: str | None = None,
     timeout: int = 30,
     retries: int = 4,
     backoff_base: float = 0.75,
@@ -1129,7 +1160,9 @@ def _fetch_ecmwf_index_with_failover(
 
     Returns `(active_grib_url, same_stream_fallback_grib_urls, parsed_entries)`.
     """
-    candidates = _ecmwf_candidate_grib_urls(cycle_utc, lead_hr)
+    candidates = _ecmwf_candidate_grib_urls(
+        cycle_utc, lead_hr, resolution=resolution, subset=subset
+    )
     errors: list[str] = []
     for idx_c, (st, grib_url) in enumerate(candidates):
         idx_url = grib_url[:-6] + ".index" if grib_url.endswith(".grib2") else (grib_url + ".index")
@@ -1144,29 +1177,28 @@ def _fetch_ecmwf_index_with_failover(
             errors.append(f"{idx_url}: empty index")
         except Exception as exc:
             errors.append(f"{idx_url}: {exc}")
+    res_label = f"{resolution}" + (f"/{subset}" if subset else "")
     raise RuntimeError(
-        f"Failed to fetch ECMWF IFS 0.25-deg .index for {cycle_utc.isoformat()} f{lead_hr:03d}: "
+        f"Failed to fetch ECMWF IFS {res_label} .index for {cycle_utc.isoformat()} f{lead_hr:03d}: "
         + "; ".join(errors)
     )
 
 
-def _download_ecmwf_index_subset(
+def _fetch_ecmwf_index_subset_bytes(
     grib_url: str,
     fallback_urls: Sequence[str],
-    dst_path: Path,
     records: list[dict[str, Any]],
     *,
     timeout: int = 60,
     max_workers: int = 8,
     retries: int = 4,
     backoff_base: float = 0.75,
-) -> Path:
+) -> bytes:
     """Download selected ECMWF .index GRIB2 records via coalesced parallel HTTP Range requests with CDN failover."""
     spans = _coalesce_contiguous_ranges(records)
     if not spans:
         raise RuntimeError(f"No matching ECMWF GRIB2 records selected for {grib_url}")
 
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
     urls_ordered = [grib_url, *fallback_urls]
     sess = _get_http_session()
 
@@ -1194,38 +1226,44 @@ def _download_ecmwf_index_subset(
     with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(spans)))) as ex:
         for blob in ex.map(_dl_span, spans):
             chunks.append(blob)
-
-    tmp = dst_path.with_suffix(".grib2.tmp")
-    with open(tmp, "wb") as fout:
-        for blob in chunks:
-            fout.write(blob)
-    tmp.replace(dst_path)
-    return dst_path
+    return b"".join(chunks)
 
 
-def fetch_ecmwf_multilevel_grib(
-    cycle_utc: datetime,
-    lead_hr: int,
-    raw_dir: Path,
-    timeout: int = 60,
+def _download_ecmwf_index_subset(
+    grib_url: str,
+    fallback_urls: Sequence[str],
+    dst_path: Path,
+    records: list[dict[str, Any]],
     *,
+    timeout: int = 60,
+    max_workers: int = 8,
     retries: int = 4,
     backoff_base: float = 0.75,
 ) -> Path:
-    """Download ECMWF IFS 0.25-deg 3D isobaric GRIB2 subset via AWS S3 / data.ecmwf.int .index byte-ranges.
-
-    Selects t, u, v, gh (falling back to z on any level missing gh), and q (falling back to r on
-    any level missing q) across ECMWF_PRESSURE_LEVELS_HPA (1000..10 hPa, 14 levels).
-    """
-    ymd = cycle_utc.strftime("%Y%m%d")
-    hh = f"{cycle_utc.hour:02d}"
-    dst_path = raw_dir / f"ecmwf_3d_{ymd}{hh}_f{lead_hr:03d}.grib2"
-    if dst_path.exists() and dst_path.stat().st_size > 16384:
-        return dst_path
-
-    grib_url, fallback_urls, entries = _fetch_ecmwf_index_with_failover(
-        cycle_utc, lead_hr, timeout=min(30, timeout), retries=retries, backoff_base=backoff_base
+    """Download selected ECMWF .index GRIB2 records atomically (.tmp.<pid> + replace) with CDN failover."""
+    data = _fetch_ecmwf_index_subset_bytes(
+        grib_url, fallback_urls, records,
+        timeout=timeout, max_workers=max_workers, retries=retries, backoff_base=backoff_base,
     )
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst_path.with_name(f"{dst_path.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "wb") as fout:
+            fout.write(data)
+        tmp.replace(dst_path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    return dst_path
+
+
+def _select_ecmwf_pl_records(
+    entries: Sequence[dict[str, Any]],
+    *,
+    cycle_utc: datetime | None = None,
+    lead_hr: int = 0,
+) -> list[dict[str, Any]]:
+    """Select 3D isobaric records (t, u, v, gh/z, q/r) across ECMWF_PRESSURE_LEVELS_HPA."""
     wanted_lvls = {str(hpa) for hpa in ECMWF_PRESSURE_LEVELS_HPA}
     selected: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
@@ -1265,43 +1303,15 @@ def fetch_ecmwf_multilevel_grib(
 
     n_tmp = sum(1 for r in selected if r["param"] == "t")
     if n_tmp < 5:
+        cyc_s = cycle_utc.isoformat() if cycle_utc is not None else "unknown"
         raise RuntimeError(
-            f"ECMWF 3D .index selection for {cycle_utc.isoformat()} f{lead_hr:03d} found only {n_tmp} temperature levels"
+            f"ECMWF 3D .index selection for {cyc_s} f{lead_hr:03d} found only {n_tmp} temperature levels"
         )
-    return _download_ecmwf_index_subset(
-        grib_url, fallback_urls, dst_path, selected,
-        timeout=timeout, retries=retries, backoff_base=backoff_base,
-    )
+    return selected
 
 
-def fetch_ecmwf_surface_grib(
-    cycle_utc: datetime,
-    lead_hr: int,
-    raw_dir: Path,
-    timeout: int = 60,
-    *,
-    retries: int = 4,
-    backoff_base: float = 0.75,
-) -> Path | None:
-    """Download ECMWF IFS 0.25-deg surface & 4-layer soil GRIB2 subset via .index byte-range requests.
-
-    Non-fatal: returns None if unavailable. Fetches sfc (2t, 2d, 10u, 10v, msl, sp, skt, z, lsm,
-    sd, rsn, sithick) and 4-layer sol (sot, vsw for levels 1..4) (~7.7 MB). Excludes snow albedo
-    (asn) so it never collides with snow-free land albedo.
-    """
-    ymd = cycle_utc.strftime("%Y%m%d")
-    hh = f"{cycle_utc.hour:02d}"
-    dst_path = raw_dir / f"ecmwf_sfc_{ymd}{hh}_f{lead_hr:03d}.grib2"
-    if dst_path.exists() and dst_path.stat().st_size > 4096:
-        return dst_path
-
-    try:
-        grib_url, fallback_urls, entries = _fetch_ecmwf_index_with_failover(
-            cycle_utc, lead_hr, timeout=min(30, timeout), retries=retries, backoff_base=backoff_base
-        )
-    except Exception:
-        return None
-
+def _select_ecmwf_sfc_records(entries: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Select surface & 4-layer soil records (excluding asn/tp) from an ECMWF .index inventory."""
     wanted_sfc = {"2t", "2d", "10u", "10v", "msl", "sp", "skt", "z", "lsm", "sd", "rsn", "sithick"}
     wanted_sol_lvls = {"1", "2", "3", "4"}
     selected: list[dict[str, Any]] = []
@@ -1321,16 +1331,229 @@ def fetch_ecmwf_surface_grib(
             if key not in seen_keys:
                 selected.append(rec)
                 seen_keys.add(key)
+    return selected
 
-    if not selected:
-        return None
+
+def fetch_ecmwf_multilevel_grib(
+    cycle_utc: datetime,
+    lead_hr: int,
+    raw_dir: Path,
+    timeout: int = 60,
+    *,
+    ecmwf_res: str = "auto",
+    retries: int = 4,
+    backoff_base: float = 0.75,
+) -> Path:
+    """Download ECMWF IFS (0p1 preferred with automatic 0p25 fallback) 3D isobaric GRIB2 subset.
+
+    Selects t, u, v, gh (falling back to z on any level missing gh), and q (falling back to r on
+    any level missing q) across ECMWF_PRESSURE_LEVELS_HPA (1000..10 hPa, 14 levels).
+    When `ecmwf_res="auto"` (default), tries the 0.1 deg split `-pl` file first (AWS S3 primary +
+    data.ecmwf.int failover) and seamlessly falls back to the 0.25 deg combined file if 0p1 is unavailable.
+    """
+    res_mode = str(ecmwf_res).strip().lower()
+    if res_mode not in ("auto", "0p1", "0p25"):
+        raise ValueError(f"Unsupported ecmwf_res: {ecmwf_res!r} (expected 'auto', '0p1', or '0p25')")
+
+    ymd = cycle_utc.strftime("%Y%m%d")
+    hh = f"{cycle_utc.hour:02d}"
+    path_0p1 = raw_dir / f"ecmwf_0p1_3d_{ymd}{hh}_f{lead_hr:03d}.grib2"
+    path_0p25 = raw_dir / f"ecmwf_3d_{ymd}{hh}_f{lead_hr:03d}.grib2"
+
+    if res_mode in ("auto", "0p1") and path_0p1.exists() and path_0p1.stat().st_size > 16384:
+        return path_0p1
+    if res_mode == "0p25" and path_0p25.exists() and path_0p25.stat().st_size > 16384:
+        return path_0p25
+
+    plan: list[tuple[str, str | None, Path]] = []
+    if res_mode in ("auto", "0p1"):
+        plan.append(("0p1", "pl", path_0p1))
+    if res_mode in ("auto", "0p25"):
+        plan.append(("0p25", None, path_0p25))
+
+    last_err: Exception | None = None
+    for res, subset, dst_path in plan:
+        if dst_path.exists() and dst_path.stat().st_size > 16384:
+            return dst_path
+        try:
+            grib_url, fallback_urls, entries = _fetch_ecmwf_index_with_failover(
+                cycle_utc, lead_hr, resolution=res, subset=subset,
+                timeout=min(30, timeout), retries=retries, backoff_base=backoff_base,
+            )
+            selected = _select_ecmwf_pl_records(entries, cycle_utc=cycle_utc, lead_hr=lead_hr)
+            return _download_ecmwf_index_subset(
+                grib_url, fallback_urls, dst_path, selected,
+                timeout=timeout, retries=retries, backoff_base=backoff_base,
+            )
+        except Exception as exc:
+            last_err = exc
+            if res == "0p1" and res_mode == "auto":
+                print(
+                    f"[echo-prep] Note: ECMWF 0p1 pl unavailable for {cycle_utc.strftime('%Y-%m-%dT%HZ')} "
+                    f"f{lead_hr:03d} ({exc}); falling back to 0p25",
+                    flush=True,
+                )
+                continue
+            raise
+    assert last_err is not None
+    raise last_err
+
+
+def fetch_ecmwf_surface_grib(
+    cycle_utc: datetime,
+    lead_hr: int,
+    raw_dir: Path,
+    timeout: int = 60,
+    *,
+    ecmwf_res: str = "auto",
+    retries: int = 4,
+    backoff_base: float = 0.75,
+) -> Path | None:
+    """Download ECMWF IFS (0p1 preferred with automatic 0p25 fallback) surface & 4-layer soil GRIB2 subset.
+
+    Non-fatal: returns None if unavailable. Fetches sfc (2t, 2d, 10u, 10v, msl, sp, skt, z, lsm,
+    sd, rsn, sithick) and 4-layer sol (sot, vsw for levels 1..4). Excludes snow albedo (asn) so it
+    never collides with snow-free land albedo.
+    """
+    res_mode = str(ecmwf_res).strip().lower()
+    if res_mode not in ("auto", "0p1", "0p25"):
+        raise ValueError(f"Unsupported ecmwf_res: {ecmwf_res!r} (expected 'auto', '0p1', or '0p25')")
+
+    ymd = cycle_utc.strftime("%Y%m%d")
+    hh = f"{cycle_utc.hour:02d}"
+    path_0p1 = raw_dir / f"ecmwf_0p1_sfc_{ymd}{hh}_f{lead_hr:03d}.grib2"
+    path_0p25 = raw_dir / f"ecmwf_sfc_{ymd}{hh}_f{lead_hr:03d}.grib2"
+
+    if res_mode in ("auto", "0p1") and path_0p1.exists() and path_0p1.stat().st_size > 4096:
+        return path_0p1
+    if res_mode == "0p25" and path_0p25.exists() and path_0p25.stat().st_size > 4096:
+        return path_0p25
+
+    plan: list[tuple[str, str | None, Path]] = []
+    if res_mode in ("auto", "0p1"):
+        plan.append(("0p1", "sfc", path_0p1))
+    if res_mode in ("auto", "0p25"):
+        plan.append(("0p25", None, path_0p25))
+
+    for res, subset, dst_path in plan:
+        if dst_path.exists() and dst_path.stat().st_size > 4096:
+            return dst_path
+        try:
+            grib_url, fallback_urls, entries = _fetch_ecmwf_index_with_failover(
+                cycle_utc, lead_hr, resolution=res, subset=subset,
+                timeout=min(30, timeout), retries=retries, backoff_base=backoff_base,
+            )
+            selected = _select_ecmwf_sfc_records(entries)
+            if not selected:
+                continue
+            return _download_ecmwf_index_subset(
+                grib_url, fallback_urls, dst_path, selected,
+                timeout=timeout, retries=retries, backoff_base=backoff_base,
+            )
+        except Exception:
+            continue
+    return None
+
+
+def fetch_ecmwf_grib(
+    cycle_utc: datetime,
+    lead_hr: int,
+    raw_dir: Path,
+    timeout: int = 60,
+    *,
+    ecmwf_res: str = "auto",
+    include_surface: bool = True,
+    retries: int = 4,
+    backoff_base: float = 0.75,
+) -> Path:
+    """Download & merge ECMWF IFS 3D pressure-level + surface/soil GRIB2 subset into one cached file.
+
+    When `ecmwf_res="auto"` (default), prefers 0.1 deg split `-pl` + `-sfc` files (AWS S3 primary +
+    data.ecmwf.int failover), byte-range fetching ONLY the required records from each file and
+    merging them atomically (`.tmp.<pid>` + `replace()`) into a single local `.grib2` file.
+    Seamlessly falls back to the 0.25 deg combined file when 0p1 is unavailable (e.g. HTTP 404).
+    """
+    res_mode = str(ecmwf_res).strip().lower()
+    if res_mode not in ("auto", "0p1", "0p25"):
+        raise ValueError(f"Unsupported ecmwf_res: {ecmwf_res!r} (expected 'auto', '0p1', or '0p25')")
+
+    ymd = cycle_utc.strftime("%Y%m%d")
+    hh = f"{cycle_utc.hour:02d}"
+    tag_sfc = "" if include_surface else "_pl"
+    path_0p1 = raw_dir / f"ecmwf_0p1{tag_sfc}_{ymd}{hh}_f{lead_hr:03d}.grib2"
+    path_0p25 = raw_dir / f"ecmwf_0p25{tag_sfc}_{ymd}{hh}_f{lead_hr:03d}.grib2"
+
+    if res_mode in ("auto", "0p1") and path_0p1.exists() and path_0p1.stat().st_size > 16384:
+        return path_0p1
+    if res_mode == "0p25" and path_0p25.exists() and path_0p25.stat().st_size > 16384:
+        return path_0p25
+
+    def _write_atomic(dst: Path, blob: bytes) -> Path:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f"{dst.name}.tmp.{os.getpid()}")
+        try:
+            with open(tmp, "wb") as fout:
+                fout.write(blob)
+            tmp.replace(dst)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        return dst
+
+    last_err: Exception | None = None
+    if res_mode in ("auto", "0p1"):
+        try:
+            pl_url, pl_fb, pl_entries = _fetch_ecmwf_index_with_failover(
+                cycle_utc, lead_hr, resolution="0p1", subset="pl",
+                timeout=min(30, timeout), retries=retries, backoff_base=backoff_base,
+            )
+            pl_sel = _select_ecmwf_pl_records(pl_entries, cycle_utc=cycle_utc, lead_hr=lead_hr)
+            sfc_blob = b""
+            if include_surface:
+                sfc_url, sfc_fb, sfc_entries = _fetch_ecmwf_index_with_failover(
+                    cycle_utc, lead_hr, resolution="0p1", subset="sfc",
+                    timeout=min(30, timeout), retries=retries, backoff_base=backoff_base,
+                )
+                sfc_sel = _select_ecmwf_sfc_records(sfc_entries)
+                if not sfc_sel:
+                    raise RuntimeError(f"No matching 0p1 surface/soil records found in {sfc_url}")
+                sfc_blob = _fetch_ecmwf_index_subset_bytes(
+                    sfc_url, sfc_fb, sfc_sel,
+                    timeout=timeout, retries=retries, backoff_base=backoff_base,
+                )
+            pl_blob = _fetch_ecmwf_index_subset_bytes(
+                pl_url, pl_fb, pl_sel,
+                timeout=timeout, retries=retries, backoff_base=backoff_base,
+            )
+            return _write_atomic(path_0p1, pl_blob + sfc_blob)
+        except Exception as exc:
+            last_err = exc
+            if res_mode == "0p1":
+                raise
+            print(
+                f"[echo-prep] Note: ECMWF 0p1 unavailable for {cycle_utc.strftime('%Y-%m-%dT%HZ')} "
+                f"f{lead_hr:03d} ({exc}); falling back to 0p25",
+                flush=True,
+            )
+
+    if path_0p25.exists() and path_0p25.stat().st_size > 16384:
+        return path_0p25
     try:
+        grib_url, fallback_urls, entries = _fetch_ecmwf_index_with_failover(
+            cycle_utc, lead_hr, resolution="0p25", subset=None,
+            timeout=min(30, timeout), retries=retries, backoff_base=backoff_base,
+        )
+        selected = _select_ecmwf_pl_records(entries, cycle_utc=cycle_utc, lead_hr=lead_hr)
+        if include_surface:
+            selected = selected + _select_ecmwf_sfc_records(entries)
         return _download_ecmwf_index_subset(
-            grib_url, fallback_urls, dst_path, selected,
+            grib_url, fallback_urls, path_0p25, selected,
             timeout=timeout, retries=retries, backoff_base=backoff_base,
         )
-    except Exception:
-        return None
+    except Exception as exc:
+        if last_err is not None:
+            raise RuntimeError(f"ECMWF 0p1 and 0p25 fetch failed: 0p1=({last_err}); 0p25=({exc})") from exc
+        raise
 
 
 def _parse_gfs_idx(idx_text: str) -> list[dict[str, Any]]:
@@ -1808,17 +2031,18 @@ def regrid_surface_grib_to_echo(
     q_lon = dst_lon.astype(np.float64)
 
     def _regrid_2d(da: Any) -> np.ndarray | None:
-        """P12-PREP1: Valid-only masked bilinear/IDW regrid (never fills ocean NaNs with global land median)."""
-        vals = np.asarray(da.values, dtype=np.float64)
-        while vals.ndim > 2:
-            vals = vals[0]
-        if vals.ndim != 2:
+        """P12-PREP1: Valid-only masked bilinear/IDW regrid with immediate bbox crop for 0.1-deg grids."""
+        raw_v = np.asarray(da.values)
+        while raw_v.ndim > 2:
+            raw_v = raw_v[0]
+        if raw_v.ndim != 2:
             return None
         slat = np.asarray(da["latitude"].values, dtype=np.float64)
         slon = ((np.asarray(da["longitude"].values, dtype=np.float64) + 180.0) % 360.0) - 180.0
         if slat.ndim == 1 and slon.ndim == 1:
             lat_ord, lon_ord, j0, j1, wy, i0, i1, wx = _get_rect_bilinear_plan(slat, slon, q_lat, q_lon)
-            v2 = vals[lat_ord, :][:, lon_ord]
+            # Crop to destination bbox BEFORE casting to float64 (saves >12x RAM on global 0p1 1801x3600 grids)
+            v2 = np.asarray(raw_v[lat_ord, :][:, lon_ord], dtype=np.float64)
             if np.all(np.isfinite(v2)):
                 return (
                     (1.0 - wy) * ((1.0 - wx) * v2[j0, i0] + wx * v2[j0, i1])
@@ -1861,6 +2085,7 @@ def regrid_surface_grib_to_echo(
                     med = float(np.nanmedian(v2)) if np.any(fin) else 0.0
                     out[missing] = med
             return out
+        vals = np.asarray(raw_v, dtype=np.float64)
         s2_lat, s2_lon = (np.meshgrid(slon, slat)[::-1]) if slat.ndim == 1 else (slat, slon)
         nn, w, _ = _get_kdtree_idw_plan(s2_lat, s2_lon, q_lat, q_lon)
         flat = vals.ravel()
@@ -1968,23 +2193,39 @@ def regrid_surface_grib_to_echo(
 
     raw_land_2d: np.ndarray | None = None
     if raw_land_da is not None:
-        lr = np.asarray(raw_land_da.values, dtype=np.float64)
+        lr = np.asarray(raw_land_da.values, dtype=np.float32)
         while lr.ndim > 2:
             lr = lr[0]
         if lr.ndim == 2:
             if np.any(np.isfinite(lr)) and float(np.nanmax(lr)) > 1.5:
-                lr = lr * 0.01
+                lr = (lr * np.float32(0.01)).astype(np.float32)
             raw_land_2d = lr
 
     def _regrid_land_masked_2d(da_2d: Any) -> np.ndarray | None:
-        """Mask ocean pixels (lsm < 0.5) to NaN before bilinear regrid so ocean soil sentinels never bleed onto coastlines."""
+        """Mask ocean pixels (lsm < 0.5) to NaN on cropped bbox before bilinear regrid."""
         if raw_land_2d is None:
             return _regrid_2d(da_2d)
-        vals = np.asarray(da_2d.values, dtype=np.float64)
-        while vals.ndim > 2:
-            vals = vals[0]
-        if vals.ndim != 2 or vals.shape != raw_land_2d.shape:
+        raw_v = np.asarray(da_2d.values)
+        while raw_v.ndim > 2:
+            raw_v = raw_v[0]
+        if raw_v.ndim != 2 or raw_v.shape != raw_land_2d.shape:
             return _regrid_2d(da_2d)
+        slat = np.asarray(da_2d["latitude"].values, dtype=np.float64)
+        slon = ((np.asarray(da_2d["longitude"].values, dtype=np.float64) + 180.0) % 360.0) - 180.0
+        if slat.ndim == 1 and slon.ndim == 1:
+            lat_ord, lon_ord, _, _, _, _, _, _ = _get_rect_bilinear_plan(slat, slon, q_lat, q_lon)
+            sub_land = raw_land_2d[lat_ord, :][:, lon_ord]
+            land_px = np.isfinite(sub_land) & (sub_land >= 0.5)
+            if not np.any(land_px):
+                return _regrid_2d(da_2d)
+            sub_v = np.asarray(raw_v[lat_ord, :][:, lon_ord], dtype=np.float64)
+            sub_masked = np.where(land_px, sub_v, np.nan)
+            sub_coords = {
+                "latitude": type("_C", (), {"values": slat[lat_ord]})(),
+                "longitude": type("_C", (), {"values": slon[lon_ord]})(),
+            }
+            return _regrid_2d(_ArrProxy(sub_masked, sub_coords))
+        vals = np.asarray(raw_v, dtype=np.float64)
         land_px = np.isfinite(raw_land_2d) & (raw_land_2d >= 0.5)
         if not np.any(land_px):
             return _regrid_2d(da_2d)
@@ -2320,18 +2561,39 @@ def regrid_surface_grib_to_echo(
         ref_da = sst_src_da if sst_src_da is not None else raw_ice_da
         slat = np.asarray(ref_da["latitude"].values, dtype=np.float64)
         slon = ((np.asarray(ref_da["longitude"].values, dtype=np.float64) + 180.0) % 360.0) - 180.0
-        s2_lat, s2_lon = (np.meshgrid(slon, slat)[::-1]) if slat.ndim == 1 else (slat, slon)
+        # For rectilinear global grids (e.g. 0.1-deg 1801x3600), crop 1D lat/lon to dst bbox + 2 deg margin
+        # BEFORE materializing 2D meshgrids and float64 SST/land/ice arrays!
+        crop_j: np.ndarray | None = None
+        crop_i: np.ndarray | None = None
+        if slat.ndim == 1 and slon.ndim == 1:
+            j_in = np.where((slat >= float(np.min(q_lat)) - 2.0) & (slat <= float(np.max(q_lat)) + 2.0))[0]
+            i_in = np.where((slon >= float(np.min(q_lon)) - 2.0) & (slon <= float(np.max(q_lon)) + 2.0))[0]
+            if j_in.size > 0 and i_in.size > 0:
+                crop_j = j_in
+                crop_i = i_in
+                slat_c = slat[crop_j]
+                slon_c = slon[crop_i]
+                s2_lat, s2_lon = np.meshgrid(slon_c, slat_c)[::-1]
+            else:
+                s2_lat, s2_lon = np.meshgrid(slon, slat)[::-1]
+        else:
+            s2_lat, s2_lon = slat, slon
+
+        def _extract_cropped_2d(da_obj: Any) -> np.ndarray:
+            arr_raw = np.asarray(da_obj.values)
+            while arr_raw.ndim > 2:
+                arr_raw = arr_raw[0]
+            if crop_j is not None and crop_i is not None and arr_raw.shape == (slat.size, slon.size):
+                return np.asarray(arr_raw[crop_j, :][:, crop_i], dtype=np.float64)
+            return np.asarray(arr_raw, dtype=np.float64)
+
         has_sst = False
         if sst_src_da is not None:
-            sst_raw = np.asarray(sst_src_da.values, dtype=np.float64)
-            while sst_raw.ndim > 2:
-                sst_raw = sst_raw[0]
+            sst_raw = _extract_cropped_2d(sst_src_da)
             if np.any(np.isfinite(sst_raw)) and float(np.nanmedian(sst_raw)) < 150.0:
                 sst_raw = sst_raw + 273.15
             if raw_land_da is not None:
-                land_raw = np.asarray(raw_land_da.values, dtype=np.float64)
-                while land_raw.ndim > 2:
-                    land_raw = land_raw[0]
+                land_raw = _extract_cropped_2d(raw_land_da)
                 if land_raw.shape == sst_raw.shape:
                     if np.any(np.isfinite(land_raw)) and float(np.nanmax(land_raw)) > 1.5:
                         land_raw = land_raw * 0.01
@@ -2346,9 +2608,7 @@ def regrid_surface_grib_to_echo(
         else:
             sst_raw = np.full(s2_lat.shape, 277.0, dtype=np.float64)
         if raw_ice_da is not None:
-            ice_raw = np.asarray(raw_ice_da.values, dtype=np.float64)
-            while ice_raw.ndim > 2:
-                ice_raw = ice_raw[0]
+            ice_raw = _extract_cropped_2d(raw_ice_da)
             if np.any(np.isfinite(ice_raw)) and float(np.nanmax(ice_raw)) > 1.5:
                 ice_raw = ice_raw * 0.01
             ice_raw = np.clip(ice_raw, 0.0, 1.0)
@@ -2361,17 +2621,16 @@ def regrid_surface_grib_to_echo(
             # never drops pack-ice pixels or pulls warm southern SST into frozen Arctic/Hudson Bay!
             if raw_ice_da is not None and ice_raw.shape == s2_lat.shape:
                 sst_raw = np.where((ice_raw > 0.1) & ((~np.isfinite(sst_raw)) | (sst_raw < 271.35)), 271.35, sst_raw)
-            # Crop global GDPS/GFS grid to destination bbox + 2 deg margin before KDTree
-            in_box = (
-                (s2_lat >= float(np.min(q_lat)) - 2.0) & (s2_lat <= float(np.max(q_lat)) + 2.0) &
-                (s2_lon >= float(np.min(q_lon)) - 2.0) & (s2_lon <= float(np.max(q_lon)) + 2.0)
-            )
-            if np.any(in_box):
-                sst_sub = np.where(in_box, sst_raw, np.nan)
-                ice_sub = ice_raw if ice_raw.shape == s2_lat.shape else np.zeros_like(s2_lat)
+            # Crop curvilinear grids (or uncropped rectilinear) to destination bbox + 2 deg margin before KDTree
+            if crop_j is None:
+                in_box = (
+                    (s2_lat >= float(np.min(q_lat)) - 2.0) & (s2_lat <= float(np.max(q_lat)) + 2.0) &
+                    (s2_lon >= float(np.min(q_lon)) - 2.0) & (s2_lon <= float(np.max(q_lon)) + 2.0)
+                )
+                sst_sub = np.where(in_box, sst_raw, np.nan) if np.any(in_box) else sst_raw
             else:
                 sst_sub = sst_raw
-                ice_sub = ice_raw if ice_raw.shape == s2_lat.shape else np.zeros_like(s2_lat)
+            ice_sub = ice_raw if ice_raw.shape == s2_lat.shape else np.zeros_like(s2_lat)
             sst_i, ice_i = coastline_preserving_lake_interp(
                 s2_lat, s2_lon, sst_sub, ice_sub, dst_lat, dst_lon, dst_land_mask,
                 fallback_sst_k=277.5, local_tskin_k=out.get("t_skin"), max_water_dist_deg=0.50,
@@ -3087,13 +3346,69 @@ def regrid_grib_to_echo(
                 return d
         return None
 
+    rect_plan = (
+        _get_rect_bilinear_plan(src_lat_raw, src_lon_raw, dst_lat, dst_lon)
+        if is_rectilinear
+        else None
+    )
+
     def _extract_3d(var_name: str, default_val: float = 0.0) -> np.ndarray | None:
         d = _find_var_ds(var_name)
         if d is None:
             return None
         da = d[var_name]
-        # Align variable onto reference pressure levels (handling subset levels cleanly)
+        # Align variable onto reference pressure levels; for rectilinear grids (e.g. 0.1-deg 1801x3600),
+        # crop EVERY pressure level to destination bbox (lat_ord, lon_ord) immediately so peak RAM stays tiny!
         v_p = np.atleast_1d(np.asarray(d["isobaricInhPa"].values, dtype=np.float64))
+        da_dims = getattr(da, "dims", ())
+        p_dim = "isobaricInhPa" if ("isobaricInhPa" in da_dims) else None
+
+        if rect_plan is not None:
+            lat_ord_s, lon_ord_s = rect_plan[0], rect_plan[1]
+            nlat_s, nlon_s = int(lat_ord_s.size), int(lon_ord_s.size)
+
+            def _read_cropped_level(idx_src: int, fallback_arr: np.ndarray | None) -> np.ndarray:
+                if p_dim is not None:
+                    sl2d = np.asarray(da.isel({p_dim: idx_src}).values)
+                else:
+                    assert fallback_arr is not None
+                    sl2d = fallback_arr[idx_src]
+                while sl2d.ndim > 2:
+                    sl2d = sl2d[0]
+                return np.asarray(sl2d[lat_ord_s, :][:, lon_ord_s], dtype=np.float64)
+
+            fb_arr: np.ndarray | None = None
+            if p_dim is None:
+                fb_arr = np.asarray(da.values)
+                if fb_arr.ndim == 2:
+                    fb_arr = fb_arr[None, :, :]
+                n_src_lev = int(fb_arr.shape[0])
+            else:
+                n_src_lev = int(da.sizes["isobaricInhPa"]) if hasattr(da, "sizes") else int(v_p.size)
+
+            if n_src_lev == nlev and np.allclose(v_p, p_hpa):
+                out = np.empty((nlev, nlat_s, nlon_s), dtype=np.float64)
+                for l_dst, idx_src in enumerate(order):
+                    out[l_dst] = _read_cropped_level(int(idx_src), fb_arr)
+            else:
+                out = np.full((nlev, nlat_s, nlon_s), np.nan, dtype=np.float64)
+                for idx_src, pv in enumerate(v_p):
+                    if idx_src >= n_src_lev:
+                        break
+                    matches = np.where(np.isclose(p_hpa_sorted, pv, atol=0.5))[0]
+                    if len(matches) > 0:
+                        out[matches[0]] = _read_cropped_level(idx_src, fb_arr)
+                for l in range(nlev):
+                    if not np.all(np.isfinite(out[l])):
+                        finite_mask = np.isfinite(out[l])
+                        if l > 0 and np.all(np.isfinite(out[l - 1])):
+                            out[l] = np.where(finite_mask, out[l], out[l - 1] * (0.2 if var_name in ("q", "r") else 1.0))
+                        else:
+                            nxt = next((k for k in range(l + 1, nlev) if np.all(np.isfinite(out[k]))), None)
+                            fill_arr = out[nxt] if nxt is not None else default_val
+                            out[l] = np.where(finite_mask, out[l], fill_arr)
+            return np.where(np.isfinite(out), out, default_val)
+
         vals = np.asarray(da.values, dtype=np.float64)
         if vals.ndim == 2:
             vals = vals[None, :, :]
@@ -3118,16 +3433,14 @@ def regrid_grib_to_echo(
         return np.where(np.isfinite(out), out, default_val)
 
     if is_rectilinear:
-        lat_ord, lon_ord, j0, j1, wy, i0, i1, wx = _get_rect_bilinear_plan(
-            src_lat_raw, src_lon_raw, dst_lat, dst_lon
-        )
+        assert rect_plan is not None
+        lat_ord, lon_ord, j0, j1, wy, i0, i1, wx = rect_plan
 
-        def _sample_raw(raw_full: np.ndarray) -> np.ndarray:
-            raw = raw_full[:, lat_ord, :][:, :, lon_ord]
-            v00 = raw[:, j0, i0]
-            v01 = raw[:, j0, i1]
-            v10 = raw[:, j1, i0]
-            v11 = raw[:, j1, i1]
+        def _sample_raw(raw_cropped: np.ndarray) -> np.ndarray:
+            v00 = raw_cropped[:, j0, i0]
+            v01 = raw_cropped[:, j0, i1]
+            v10 = raw_cropped[:, j1, i0]
+            v11 = raw_cropped[:, j1, i1]
             out_arr = (
                 (1.0 - wy) * ((1.0 - wx) * v00 + wx * v01)
                 + wy * ((1.0 - wx) * v10 + wx * v11)
@@ -3135,10 +3448,10 @@ def regrid_grib_to_echo(
             return out_arr.astype(np.float32)
 
         def _sample(var_name: str, default_val: float = 0.0) -> np.ndarray:
-            raw_full = _extract_3d(var_name, default_val)
-            if raw_full is None:
+            raw_cropped = _extract_3d(var_name, default_val)
+            if raw_cropped is None:
                 return np.full((nlev, ny, nx), default_val, dtype=np.float32)
-            return _sample_raw(raw_full)
+            return _sample_raw(raw_cropped)
     else:
         if src_lat_raw.ndim == 1:
             src_lon_2d, src_lat_2d = np.meshgrid(src_lon_raw, src_lat_raw)
@@ -3948,25 +4261,44 @@ def build_ecmwf_ens_grib_url(
     *,
     base_url: str = ECMWF_AWS_BASE,
     ext: str = "grib2",
+    resolution: str = "0p25",
+    subset: str | None = None,
 ) -> str:
-    """Construct ECMWF IFS ENS 0.25-deg Open Data (enfo) GRIB2 or .index URL.
+    """Construct ECMWF IFS ENS (0p25 or 0p1) Open Data (enfo) GRIB2 or .index URL.
 
-    All four 6-hourly cycles (00/06/12/18Z) use stream 'enfo' and product tag '-enfo-ef'.
+    All four 6-hourly cycles (00/06/12/18Z) use stream 'enfo' and product tag '-enfo-ef'
+    (with '-pl'/'-sfc' subset suffix for 0p1 split files).
     """
+    res = str(resolution).strip().lower()
+    if res not in ("0p25", "0p1"):
+        raise ValueError(f"Unsupported ECMWF ENS resolution: {resolution!r} (expected '0p25' or '0p1')")
     cyc = cycle_utc.astimezone(timezone.utc)
     ymd = cyc.strftime("%Y%m%d")
     hh = f"{cyc.hour:02d}"
+    sub_tag = f"-{subset.strip().lower()}" if subset else ""
     return (
-        f"{base_url.rstrip('/')}/{ymd}/{hh}z/ifs/0p25/enfo/"
-        f"{ymd}{hh}0000-{int(lead_hr)}h-enfo-ef.{ext}"
+        f"{base_url.rstrip('/')}/{ymd}/{hh}z/ifs/{res}/enfo/"
+        f"{ymd}{hh}0000-{int(lead_hr)}h-enfo-ef{sub_tag}.{ext}"
     )
 
 
-def _ecmwf_ens_candidate_grib_urls(cycle_utc: datetime, lead_hr: int) -> list[str]:
+def _ecmwf_ens_candidate_grib_urls(
+    cycle_utc: datetime,
+    lead_hr: int,
+    *,
+    resolution: str = "0p25",
+    subset: str | None = None,
+) -> list[str]:
     """Return ordered ECMWF IFS ENS GRIB2 URL candidates: AWS S3 primary, data.ecmwf.int mirror."""
     return [
-        build_ecmwf_ens_grib_url(cycle_utc, lead_hr, base_url=ECMWF_AWS_BASE, ext="grib2"),
-        build_ecmwf_ens_grib_url(cycle_utc, lead_hr, base_url=ECMWF_CDN_BASE, ext="grib2"),
+        build_ecmwf_ens_grib_url(
+            cycle_utc, lead_hr, base_url=ECMWF_AWS_BASE, ext="grib2",
+            resolution=resolution, subset=subset,
+        ),
+        build_ecmwf_ens_grib_url(
+            cycle_utc, lead_hr, base_url=ECMWF_CDN_BASE, ext="grib2",
+            resolution=resolution, subset=subset,
+        ),
     ]
 
 
@@ -3974,12 +4306,16 @@ def _fetch_ecmwf_ens_index_with_failover(
     cycle_utc: datetime,
     lead_hr: int,
     *,
+    resolution: str = "0p25",
+    subset: str | None = None,
     timeout: int = 30,
     retries: int = 4,
     backoff_base: float = 0.75,
 ) -> tuple[str, list[str], list[dict[str, Any]]]:
     """Fetch ECMWF IFS ENS .index from AWS S3 primary with automatic data.ecmwf.int failover."""
-    candidates = _ecmwf_ens_candidate_grib_urls(cycle_utc, lead_hr)
+    candidates = _ecmwf_ens_candidate_grib_urls(
+        cycle_utc, lead_hr, resolution=resolution, subset=subset
+    )
     errors: list[str] = []
     for idx_c, grib_url in enumerate(candidates):
         idx_url = grib_url[:-6] + ".index" if grib_url.endswith(".grib2") else (grib_url + ".index")
@@ -3993,8 +4329,9 @@ def _fetch_ecmwf_ens_index_with_failover(
             errors.append(f"{idx_url}: empty index")
         except Exception as exc:
             errors.append(f"{idx_url}: {exc}")
+    res_label = f"{resolution}" + (f"/{subset}" if subset else "")
     raise RuntimeError(
-        f"Failed to fetch ECMWF IFS ENS .index for {cycle_utc.isoformat()} f{lead_hr:03d}: "
+        f"Failed to fetch ECMWF IFS ENS ({res_label}) .index for {cycle_utc.isoformat()} f{lead_hr:03d}: "
         + "; ".join(errors)
     )
 
@@ -4004,16 +4341,19 @@ def select_ecmwf_ens_index_records(
     *,
     n_members: int = 24,
     pressure_levels_hpa: Sequence[int] = ECMWF_PRESSURE_LEVELS_HPA,
+    levtypes: Sequence[str] = ("pl", "sfc"),
 ) -> list[dict[str, Any]]:
     """Select perturbed ECMWF IFS ENS (type=='pf', member 1..n_members) pl & sfc index records.
 
     Selects 14 isobaric levels of (t, q, u, v, gh) — with per-(member, level) fallbacks z->gh
     and r->q if absent — plus 5 surface/near-surface fields (sp, 2t, 2d, 10u, 10v), yielding
-    75 messages/member (1,800 messages/lead for n_members=24).
+    75 messages/member (1,800 messages/lead for n_members=24). Set `levtypes` to `("pl",)` or
+    `("sfc",)` when selecting from split 0p1 `-pl`/`-sfc` index files.
     """
     n_mem = int(n_members)
     if n_mem < 1:
         raise ValueError(f"n_members must be >= 1, got {n_members}")
+    allowed_lt = {str(lt).strip().lower() for lt in levtypes}
     wanted_lvls = {str(int(hpa)) for hpa in pressure_levels_hpa}
     wanted_pl = set(ECMWF_ENS_PL_VARS)
     wanted_sfc = set(ECMWF_ENS_SFC_VARS)
@@ -4039,6 +4379,8 @@ def select_ecmwf_ens_index_records(
             continue
 
         lt = rec.get("levtype", "")
+        if lt not in allowed_lt:
+            continue
         param = rec.get("param", "")
         lvl = rec.get("levelist", "")
 
@@ -4183,15 +4525,20 @@ def _decode_ecmwf_ens_grib_message(
                 lon_1d = lon_first + (-di if i_neg else di) * np.arange(ni, dtype=np.float64)
 
             vals = np.asarray(_eccodes.codes_get_values(gid), dtype=np.float64).reshape(nj, ni)
+            miss_v: float | None = None
             try:
                 if int(_eccodes.codes_get(gid, "bitmapPresent")) != 0:
                     miss_v = float(_eccodes.codes_get(gid, "missingValue"))
-                    vals = np.where(vals == miss_v, np.nan, vals)
             except Exception:
                 pass
         finally:
             _eccodes.codes_release(gid)
-        return _crop_latlon_grid_to_bbox(lat_1d, lon_1d, vals, bbox, bbox_pad_deg=bbox_pad_deg)
+        lat_sub, lon_sub, vals_sub = _crop_latlon_grid_to_bbox(
+            lat_1d, lon_1d, vals, bbox, bbox_pad_deg=bbox_pad_deg
+        )
+        if miss_v is not None:
+            vals_sub = np.where(vals_sub == miss_v, np.nan, vals_sub)
+        return lat_sub, lon_sub, vals_sub
 
     try:
         import pygrib as _pygrib  # type: ignore
@@ -4871,6 +5218,7 @@ def fetch_and_build_ecmwf_ens_coarse_nc(
     domain: str = "hrrr_hrdps_2km",
     dual_res_stride: int = 10,
     n_members: int = 24,
+    ens_res: str = "0p25",
     h_topo_fine: np.ndarray | None = None,
     h_topo_c: np.ndarray | None = None,
     lat_c: np.ndarray | None = None,
@@ -4890,13 +5238,19 @@ def fetch_and_build_ecmwf_ens_coarse_nc(
 ) -> dict[str, Any]:
     """Fetch ECMWF IFS ENS (enfo/pf) via parallel HTTP Range requests and write coarse DualRes NetCDF-4.
 
-    Downloads selected 24 perturbed members (14 pressure levels of t, q, u, v, gh + 5 sfc vars
+    Supports `ens_res="0p25"` (default, fast ~0.83 GB/lead combined file) and `ens_res="0p1"`
+    (0.1 deg split `-pl` + `-sfc` files with automatic fallback to `0p25` if 0p1 is unavailable).
+    Downloads selected perturbed members (14 pressure levels of t, q, u, v, gh + 5 sfc vars
     sp, 2t, 2d, 10u, 10v) with AWS S3 primary and data.ecmwf.int failover, decodes in memory
-    via eccodes.codes_new_from_message (no cfgrib hypercube collisions), crops to domain bbox,
-    regrids horizontally onto coarse DualRes LCC grid, vertically interpolates with subterranean
-    masking + 2m/10m PBL anchoring onto coarse SLEVE z_s_c, and atomically writes NetCDF-4.
+    via eccodes.codes_new_from_message (no cfgrib hypercube collisions), crops immediately to
+    domain bbox, regrids horizontally onto coarse DualRes LCC grid, vertically interpolates with
+    subterranean masking + 2m/10m PBL anchoring onto coarse SLEVE z_s_c, and atomically writes NetCDF-4.
     """
     from grid import PRESETS
+
+    res_req = str(ens_res).strip().lower()
+    if res_req not in ("0p25", "0p1"):
+        raise ValueError(f"Unsupported ens_res: {ens_res!r} (expected '0p25' or '0p1')")
 
     leads = [int(h) for h in lead_hours]
     if not leads:
@@ -4955,22 +5309,72 @@ def fetch_and_build_ecmwf_ens_coarse_nc(
     ps_all = np.empty((nt, n_mem, ny_c, nx_c), dtype=np.float32)
 
     sess = _get_http_session()
+    used_res_per_lead: list[str] = []
 
     for t_idx, lh in enumerate(leads):
-        grib_url, fallback_urls, entries = _fetch_ecmwf_ens_index_with_failover(
-            cyc, lh, timeout=min(30, timeout), retries=retries, backoff_base=backoff_base
-        )
-        selected = select_ecmwf_ens_index_records(
-            entries, n_members=n_mem, pressure_levels_hpa=p_levels
-        )
-        if not selected:
-            raise RuntimeError(
-                f"No matching ECMWF IFS ENS pf records found in .index for {cyc.isoformat()} f{lh:03d}"
+        # Each task item pairs ordered failover URLs for that file with one coalesced byte-range span
+        span_tasks: list[tuple[list[str], tuple[int, int], list[dict[str, Any]]]] = []
+        lead_res = res_req
+
+        if res_req == "0p1":
+            try:
+                pl_url, pl_fb, pl_entries = _fetch_ecmwf_ens_index_with_failover(
+                    cyc, lh, resolution="0p1", subset="pl",
+                    timeout=min(30, timeout), retries=retries, backoff_base=backoff_base,
+                )
+                sfc_url, sfc_fb, sfc_entries = _fetch_ecmwf_ens_index_with_failover(
+                    cyc, lh, resolution="0p1", subset="sfc",
+                    timeout=min(30, timeout), retries=retries, backoff_base=backoff_base,
+                )
+                pl_sel = select_ecmwf_ens_index_records(
+                    pl_entries, n_members=n_mem, pressure_levels_hpa=p_levels, levtypes=("pl",),
+                )
+                sfc_sel = select_ecmwf_ens_index_records(
+                    sfc_entries, n_members=n_mem, pressure_levels_hpa=p_levels, levtypes=("sfc",),
+                )
+                if not pl_sel or not sfc_sel:
+                    raise RuntimeError(
+                        f"Incomplete ECMWF IFS ENS 0p1 .index records for {cyc.isoformat()} f{lh:03d} "
+                        f"(pl={len(pl_sel)}, sfc={len(sfc_sel)})"
+                    )
+                pl_urls = [pl_url, *pl_fb]
+                sfc_urls = [sfc_url, *sfc_fb]
+                for sp, recs in _group_ecmwf_records_into_spans(
+                    pl_sel, max_gap_bytes=max_gap_bytes, max_span_bytes=max_span_bytes
+                ):
+                    span_tasks.append((pl_urls, sp, recs))
+                for sp, recs in _group_ecmwf_records_into_spans(
+                    sfc_sel, max_gap_bytes=max_gap_bytes, max_span_bytes=max_span_bytes
+                ):
+                    span_tasks.append((sfc_urls, sp, recs))
+                lead_res = "0p1"
+            except Exception as exc:
+                print(
+                    f"[echo-prep] Note: ECMWF IFS ENS 0p1 unavailable for {cyc.strftime('%Y-%m-%dT%HZ')} "
+                    f"f{lh:03d} ({exc}); falling back to 0p25",
+                    flush=True,
+                )
+                lead_res = "0p25"
+
+        if lead_res == "0p25":
+            grib_url, fallback_urls, entries = _fetch_ecmwf_ens_index_with_failover(
+                cyc, lh, resolution="0p25", subset=None,
+                timeout=min(30, timeout), retries=retries, backoff_base=backoff_base,
             )
-        span_groups = _group_ecmwf_records_into_spans(
-            selected, max_gap_bytes=max_gap_bytes, max_span_bytes=max_span_bytes
-        )
-        urls_ordered = [grib_url, *fallback_urls]
+            selected = select_ecmwf_ens_index_records(
+                entries, n_members=n_mem, pressure_levels_hpa=p_levels
+            )
+            if not selected:
+                raise RuntimeError(
+                    f"No matching ECMWF IFS ENS pf records found in .index for {cyc.isoformat()} f{lh:03d}"
+                )
+            urls_0p25 = [grib_url, *fallback_urls]
+            for sp, recs in _group_ecmwf_records_into_spans(
+                selected, max_gap_bytes=max_gap_bytes, max_span_bytes=max_span_bytes
+            ):
+                span_tasks.append((urls_0p25, sp, recs))
+
+        used_res_per_lead.append(lead_res)
 
         # Per-lead coarse-grid staging buffers across all members (compact: ~50-550 MB)
         pl_t = np.full((n_mem, nlev, ny_c, nx_c), np.nan, dtype=np.float32)
@@ -4988,9 +5392,9 @@ def fetch_and_build_ecmwf_ens_coarse_nc(
         sfc_10v = np.full((n_mem, ny_c, nx_c), np.nan, dtype=np.float32)
 
         def _fetch_and_decode_span(
-            item: tuple[tuple[int, int], list[dict[str, Any]]]
+            item: tuple[list[str], tuple[int, int], list[dict[str, Any]]]
         ) -> list[tuple[int, str, str, str, np.ndarray]]:
-            (b0, b1), recs_in_span = item
+            urls_ordered, (b0, b1), recs_in_span = item
             expected_len = b1 - b0 + 1
             blob: bytes | None = None
             last_err: Exception | None = None
@@ -5033,9 +5437,9 @@ def fetch_and_build_ecmwf_ens_coarse_nc(
                 ))
             return decoded_items
 
-        workers = max(1, min(int(max_workers), len(span_groups)))
+        workers = max(1, min(int(max_workers), len(span_tasks)))
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            for batch in ex.map(_fetch_and_decode_span, span_groups):
+            for batch in ex.map(_fetch_and_decode_span, span_tasks):
                 for m_idx, lt, param, lvl, arr2d in batch:
                     if lt == "pl":
                         l_idx = lvl_to_idx.get(lvl)
@@ -5144,6 +5548,7 @@ def fetch_and_build_ecmwf_ens_coarse_nc(
             v_all[t_idx, m_idx] = m_out["v"]
             ps_all[t_idx, m_idx] = m_out["psfc"]
 
+    used_res = "0p1" if (used_res_per_lead and all(r == "0p1" for r in used_res_per_lead)) else "0p25"
     out_path = write_coarse_ensemble_netcdf(
         dst_path,
         T=T_all,
@@ -5155,7 +5560,7 @@ def fetch_and_build_ecmwf_ens_coarse_nc(
         dual_res_stride=c_stride,
         cycle_utc=cyc,
         domain=domain,
-        source="ECMWF_IFS_ENS_0p25",
+        source=f"ECMWF_IFS_ENS_{used_res}",
         squeeze_single_time=squeeze_single_time,
         dataset_cls=dataset_cls,
     )
@@ -5164,6 +5569,7 @@ def fetch_and_build_ecmwf_ens_coarse_nc(
         "shape": [int(nt), int(n_mem), int(nz), int(ny_c), int(nx_c)],
         "n_members": int(n_mem),
         "dual_res_stride": int(c_stride),
+        "ecmwf_ens_res": used_res,
         "lead_hours": leads,
         "time_s": time_s_list,
         "cycle_utc": cyc.strftime("%Y-%m-%dT%H:%M:%SZ"),

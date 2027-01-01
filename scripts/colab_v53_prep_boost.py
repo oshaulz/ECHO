@@ -4137,6 +4137,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional comma-separated relative lead hours for ECMWF IFS ENS (e.g. '0,3' or '3'; default auto)",
     )
+    ap.add_argument(
+        "--ecmwf-ens-res",
+        choices=("0p25", "0p1"),
+        default="0p25",
+        help="ECMWF IFS ENS resolution: '0p25' (default, fast ~0.83 GB/lead) or '0p1' (0.1 deg split pl/sfc with 0p25 fallback)",
+    )
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--driver-cache-dir", default=None, help="Optional shared cache directory for global raw driver GRIB2 files")
     ap.add_argument("--no-surface-analysis", action="store_true")
@@ -4205,6 +4211,7 @@ def main() -> int:
                 "path": str(ens_nc),
                 "n_members": int(args.ecmwf_ens_members),
                 "dual_res_stride": int(args.ecmwf_ens_stride),
+                "ecmwf_ens_res": str(args.ecmwf_ens_res),
                 "lead_hours": ens_leads,
                 "time_s": ens_time_s,
                 "cycle_utc": ens_cycle.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -4223,12 +4230,14 @@ def main() -> int:
                     domain=args.domain,
                     dual_res_stride=int(args.ecmwf_ens_stride),
                     n_members=int(args.ecmwf_ens_members),
+                    ens_res=str(args.ecmwf_ens_res),
                     h_topo_fine=ht_fine,
                     time_s=ens_time_s,
                     base_lead_hr=ens_base_lead,
                 )
                 print(
-                    f"[v53-prep] Built ECMWF IFS ENS coarse DualRes ensemble -> {ens_nc.name} "
+                    f"[v53-prep] Built ECMWF IFS ENS ({ecmwf_ens_meta.get('ecmwf_ens_res', args.ecmwf_ens_res)}) "
+                    f"coarse DualRes ensemble -> {ens_nc.name} "
                     f"in {time.time() - t_ens:.1f}s (shape={ecmwf_ens_meta['shape']}, "
                     f"stride={ecmwf_ens_meta['dual_res_stride']}, leads={ecmwf_ens_meta['lead_hours']})",
                     flush=True,
@@ -4372,6 +4381,7 @@ def main() -> int:
         manifest["ecmwf_ens_nc"] = ecmwf_ens_meta["path"]
         manifest["ecmwf_ens_members"] = ecmwf_ens_meta["n_members"]
         manifest["ecmwf_ens_stride"] = ecmwf_ens_meta["dual_res_stride"]
+        manifest["ecmwf_ens_res"] = ecmwf_ens_meta.get("ecmwf_ens_res", str(args.ecmwf_ens_res))
         manifest["ecmwf_ens_leads"] = ecmwf_ens_meta["lead_hours"]
         manifest["ecmwf_ens_time_s"] = ecmwf_ens_meta["time_s"]
     manifest_path = out_dir / "boost_manifest.json"

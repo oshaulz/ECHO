@@ -1286,6 +1286,7 @@ def _fetch_driver_grib_for_lead(
     drv_h: int,
     driver_raw_dir: Path,
     geps_member: int = 0,
+    ecmwf_res: str = "auto",
 ) -> Path:
     """Fetch (or reuse cached) 3D driver GRIB2 file for a single forecast lead."""
     if driver in ("gdps", "geps", "rdps"):
@@ -1293,7 +1294,7 @@ def _fetch_driver_grib_for_lead(
     if driver == "gfs":
         return fetch_gfs_multilevel_grib(driver_cycle_utc, drv_h, driver_raw_dir)
     if driver == "ecmwf":
-        return fetch_ecmwf_multilevel_grib(driver_cycle_utc, drv_h, driver_raw_dir)
+        return fetch_ecmwf_multilevel_grib(driver_cycle_utc, drv_h, driver_raw_dir, ecmwf_res=ecmwf_res)
     if driver == "rap":
         url = build_rap_grib_url(cycle_utc, lead_h)
     elif driver == "rrfs":
@@ -1319,6 +1320,7 @@ def rebuild_or_extend_lbc_only(
     synoptic_stride: int = 8,
     geps_member: int = 0,
     driver_cache_dir: str | Path | None = None,
+    ecmwf_res: str = "auto",
 ) -> Path:
     """Extend or rebuild echo_lbc.nc for --hours while strictly reusing existing echo_init.nc."""
     init_nc = out_dir / "echo_init.nc"
@@ -1376,11 +1378,12 @@ def rebuild_or_extend_lbc_only(
     prefetch_futs: dict[int, Any] = {}
     prefetch_depth = 2
 
+    used_ecmwf_0p1 = False
     with ThreadPoolExecutor(max_workers=prefetch_depth) as dl_ex:
         for h_pf in to_fetch[:prefetch_depth]:
             prefetch_futs[h_pf] = dl_ex.submit(
                 _fetch_driver_grib_for_lead,
-                driver, driver_cycle_utc, cycle_utc, h_pf, h_pf + lead_offset_h, driver_raw_dir, geps_member,
+                driver, driver_cycle_utc, cycle_utc, h_pf, h_pf + lead_offset_h, driver_raw_dir, geps_member, ecmwf_res,
             )
         next_pf_idx = prefetch_depth
 
@@ -1397,12 +1400,14 @@ def rebuild_or_extend_lbc_only(
                 flush=True,
             )
             grib_file = prefetch_futs.pop(h).result()
+            if driver == "ecmwf" and "0p1" in grib_file.name:
+                used_ecmwf_0p1 = True
             if next_pf_idx < len(to_fetch):
                 h_pf = to_fetch[next_pf_idx]
                 next_pf_idx += 1
                 prefetch_futs[h_pf] = dl_ex.submit(
                     _fetch_driver_grib_for_lead,
-                    driver, driver_cycle_utc, cycle_utc, h_pf, h_pf + lead_offset_h, driver_raw_dir, geps_member,
+                    driver, driver_cycle_utc, cycle_utc, h_pf, h_pf + lead_offset_h, driver_raw_dir, geps_member, ecmwf_res,
                 )
             if compact_lbc and f000_ref_prof is not None:
                 slices.append(
@@ -1437,6 +1442,8 @@ def rebuild_or_extend_lbc_only(
                 )
             n_fetched += 1
 
+    if driver == "ecmwf" and used_ecmwf_0p1:
+        src_tag = "ECMWF_IFS_0p1"
     tmp_lbc = out_dir / "echo_lbc.nc.tmp"
     if compact_lbc:
         write_echo_compact_lbc(
@@ -1481,6 +1488,7 @@ def main() -> int:
     p = argparse.ArgumentParser(description="ECHO real-case data preparation pipeline (echo-prep)")
     p.add_argument("--preset", "--domain", dest="preset", choices=sorted(PRESETS.keys()), default="great_lakes_2km")
     p.add_argument("--driver", choices=["gdps", "geps", "rdps", "gfs", "ecmwf", "rap", "rrfs", "hrrr", "synthetic"], default="gdps")
+    p.add_argument("--ecmwf-res", choices=["auto", "0p1", "0p25"], default="auto", help="ECMWF IFS deterministic resolution preference (default: auto = 0p1 with 0p25 fallback)")
     p.add_argument("--synthetic", action="store_true", help="Shorthand for --driver synthetic")
     p.add_argument("--synthetic-regime", choices=["auto", "lake_effect", "derecho", "north_america_5day"], default="auto")
     p.add_argument("--geps-member", type=int, default=0, help="GEPS ensemble member index (0=control, 1..20=perturbed)")
@@ -1577,6 +1585,7 @@ def main() -> int:
             synoptic_stride=int(args.synoptic_stride),
             geps_member=int(args.geps_member),
             driver_cache_dir=args.driver_cache_dir,
+            ecmwf_res=str(args.ecmwf_res),
         )
         return 0
 
@@ -1721,7 +1730,9 @@ def main() -> int:
                 if args.driver == "gfs":
                     sfc_grib = fetch_gfs_surface_grib(driver_cycle_utc, lead_offset_h, driver_raw_dir)
                 elif args.driver == "ecmwf":
-                    sfc_grib = fetch_ecmwf_surface_grib(driver_cycle_utc, lead_offset_h, driver_raw_dir)
+                    sfc_grib = fetch_ecmwf_surface_grib(
+                        driver_cycle_utc, lead_offset_h, driver_raw_dir, ecmwf_res=str(args.ecmwf_res)
+                    )
                 else:
                     sfc_grib = fetch_eccc_surface_grib(
                         args.driver, driver_cycle_utc, lead_offset_h, driver_raw_dir, member=args.geps_member
@@ -1783,11 +1794,12 @@ def main() -> int:
             )
             regridded_by_drv: dict[int, dict] = {}
             pf_depth = 2
+            used_ecmwf_0p1 = False
             with ThreadPoolExecutor(max_workers=pf_depth) as dl_ex:
                 pf_futs = {
                     dh: dl_ex.submit(
                         _fetch_driver_grib_for_lead,
-                        args.driver, driver_cycle_utc, cycle_utc, dh, dh, driver_raw_dir, args.geps_member,
+                        args.driver, driver_cycle_utc, cycle_utc, dh, dh, driver_raw_dir, args.geps_member, str(args.ecmwf_res),
                     )
                     for dh in drv_leads[:pf_depth]
                 }
@@ -1799,12 +1811,14 @@ def main() -> int:
                         flush=True,
                     )
                     grib_file = pf_futs.pop(drv_h).result()
+                    if args.driver == "ecmwf" and "0p1" in grib_file.name:
+                        used_ecmwf_0p1 = True
                     if next_pf < len(drv_leads):
                         dh_next = drv_leads[next_pf]
                         next_pf += 1
                         pf_futs[dh_next] = dl_ex.submit(
                             _fetch_driver_grib_for_lead,
-                            args.driver, driver_cycle_utc, cycle_utc, dh_next, dh_next, driver_raw_dir, args.geps_member,
+                            args.driver, driver_cycle_utc, cycle_utc, dh_next, dh_next, driver_raw_dir, args.geps_member, str(args.ecmwf_res),
                         )
                     if idx_drv >= 2 and args.compact_lbc and f000_ref_prof is not None:
                         sl = regrid_grib_to_compact_lbc(
@@ -1852,11 +1866,12 @@ def main() -> int:
             lead_hours = compute_lbc_lead_hours(args.driver, args.hours, args.lbc_step, lead_offset_h=lead_offset_h)
             times_s = [float(h * 3600) for h in lead_hours]
             pf_depth = 2
+            used_ecmwf_0p1 = False
             with ThreadPoolExecutor(max_workers=pf_depth) as dl_ex:
                 pf_futs = {
                     h_pf: dl_ex.submit(
                         _fetch_driver_grib_for_lead,
-                        args.driver, driver_cycle_utc, cycle_utc, h_pf, h_pf + lead_offset_h, driver_raw_dir, args.geps_member,
+                        args.driver, driver_cycle_utc, cycle_utc, h_pf, h_pf + lead_offset_h, driver_raw_dir, args.geps_member, str(args.ecmwf_res),
                     )
                     for h_pf in lead_hours[:pf_depth]
                 }
@@ -1872,12 +1887,14 @@ def main() -> int:
                     else:
                         print(f"[echo-prep] Fetching & regridding {args.driver.upper()} f{h:03d}...", flush=True)
                     grib_file = pf_futs.pop(h).result()
+                    if args.driver == "ecmwf" and "0p1" in grib_file.name:
+                        used_ecmwf_0p1 = True
                     if next_pf < len(lead_hours):
                         h_next = lead_hours[next_pf]
                         next_pf += 1
                         pf_futs[h_next] = dl_ex.submit(
                             _fetch_driver_grib_for_lead,
-                            args.driver, driver_cycle_utc, cycle_utc, h_next, h_next + lead_offset_h, driver_raw_dir, args.geps_member,
+                            args.driver, driver_cycle_utc, cycle_utc, h_next, h_next + lead_offset_h, driver_raw_dir, args.geps_member, str(args.ecmwf_res),
                         )
                     if s0 is not None and args.compact_lbc and f000_ref_prof is not None:
                         slices.append(
@@ -1920,7 +1937,7 @@ def main() -> int:
             "GDPS_15km" if args.driver == "gdps" else (
                 f"GEPS_MEM{args.geps_member:02d}" if args.driver == "geps" else (
                     "GFS_0p25" if args.driver == "gfs" else (
-                        "ECMWF_IFS_0p25" if args.driver == "ecmwf" else args.driver.upper()
+                        ("ECMWF_IFS_0p1" if used_ecmwf_0p1 else "ECMWF_IFS_0p25") if args.driver == "ecmwf" else args.driver.upper()
                     )
                 )
             )

@@ -760,4 +760,173 @@ def test_rapid_refresh_final_hour_5leg_manifest_and_0_15_30_waypoints(monkeypatc
     assert "ecmwf_ens_nc" not in mf_std
     assert len(mf_std["legs"]) == 4
     assert [l["duration_min"] for l in mf_std["legs"]] == [0.0, 60.0, 60.0, 60.0]
+    assert mf_std["legs"][3]["lh_iau_radar_waypoints"] is not None
     assert [w["time_min"] for w in mf_std["legs"][3]["lh_iau_radar_waypoints"]] == [0.0, 15.0, 30.0, 45.0, 60.0]
+
+
+def test_ecmwf_ens_0p1_split_fetch_fallback_and_cli_wiring(monkeypatch, tmp_path):
+    """Verify --ecmwf-ens-res 0p1 split -pl/-sfc fetch, 0p1->0p25 fallback on 404, and CLI/notebook wiring."""
+    # 1) 0p1 split URLs across all 4 cycles (00/06/12/18Z)
+    for hh in (0, 6, 12, 18):
+        dt = datetime(2026, 12, 31, hh, 0, tzinfo=timezone.utc)
+        assert fd.build_ecmwf_ens_grib_url(dt, 3, resolution="0p1", subset="pl") == (
+            f"https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/"
+            f"20261231/{hh:02d}z/ifs/0p1/enfo/20261231{hh:02d}0000-3h-enfo-ef-pl.grib2"
+        )
+        assert fd.build_ecmwf_ens_grib_url(dt, 3, base_url=fd.ECMWF_CDN_BASE, resolution="0p1", subset="sfc", ext="index") == (
+            f"https://data.ecmwf.int/forecasts/"
+            f"20261231/{hh:02d}z/ifs/0p1/enfo/20261231{hh:02d}0000-3h-enfo-ef-sfc.index"
+        )
+
+    # 2) Build synthetic split 0p1 (-pl + -sfc) and combined 0p25 blobs for 3 members
+    mini = GridPreset(
+        name="ens_0p1_mini", nx=40, ny=30, nz=10,
+        dx=20000.0, dy=20000.0, z_top=32000.0, dz_stretch=2.0,
+        ref_lat=42.0, ref_lon=-100.0, truelat1=35.0, truelat2=50.0,
+    )
+    n_mem = 3
+    src_lat = np.linspace(28.0, 56.0, 29)
+    src_lon = np.linspace(-120.0, -80.0, 41)
+    p_levels = list(fd.ECMWF_PRESSURE_LEVELS_HPA)
+    param_to_id = {"t": 1, "q": 2, "u": 3, "v": 4, "gh": 5, "sp": 6, "2t": 7, "2d": 8, "10u": 9, "10v": 10}
+    id_to_param = {v: k for k, v in param_to_id.items()}
+
+    pl_lines, pl_parts, pl_off = [], [], 0
+    sfc_lines, sfc_parts, sfc_off = [], [], 0
+    comb_lines, comb_parts, comb_off = [], [], 0
+    for mbr in range(1, n_mem + 1):
+        for lvl in p_levels:
+            for p in ("t", "q", "u", "v", "gh"):
+                msg = struct.pack("<iiii", 0, mbr, param_to_id[p], int(lvl))
+                pl_lines.append(json.dumps({
+                    "stream": "enfo", "type": "pf", "number": str(mbr), "levtype": "pl",
+                    "levelist": str(lvl), "param": p, "_offset": pl_off, "_length": len(msg),
+                }))
+                pl_parts.append(msg)
+                pl_off += len(msg)
+                comb_lines.append(json.dumps({
+                    "stream": "enfo", "type": "pf", "number": str(mbr), "levtype": "pl",
+                    "levelist": str(lvl), "param": p, "_offset": comb_off, "_length": len(msg),
+                }))
+                comb_parts.append(msg)
+                comb_off += len(msg)
+        for p in ("sp", "2t", "2d", "10u", "10v"):
+            msg = struct.pack("<iiii", 0, mbr, param_to_id[p], 0)
+            sfc_lines.append(json.dumps({
+                "stream": "enfo", "type": "pf", "number": str(mbr), "levtype": "sfc",
+                "param": p, "_offset": sfc_off, "_length": len(msg),
+            }))
+            sfc_parts.append(msg)
+            sfc_off += len(msg)
+            comb_lines.append(json.dumps({
+                "stream": "enfo", "type": "pf", "number": str(mbr), "levtype": "sfc",
+                "param": p, "_offset": comb_off, "_length": len(msg),
+            }))
+            comb_parts.append(msg)
+            comb_off += len(msg)
+
+    pl_idx_b, pl_grib_b = ("\n".join(pl_lines) + "\n").encode("utf-8"), b"".join(pl_parts)
+    sfc_idx_b, sfc_grib_b = ("\n".join(sfc_lines) + "\n").encode("utf-8"), b"".join(sfc_parts)
+    comb_idx_b, comb_grib_b = ("\n".join(comb_lines) + "\n").encode("utf-8"), b"".join(comb_parts)
+
+    def _fake_decoder(msg_bytes: bytes, *, bbox=None, bbox_pad_deg=1.0):
+        _, mbr, pid, lvl = struct.unpack("<iiii", msg_bytes)
+        p = id_to_param[pid]
+        la2, lo2 = np.meshgrid(src_lat, src_lon, indexing="ij")
+        m_shift = 0.7 * (mbr - 2.0)
+        if p == "gh":
+            z_std = 44330.0 * (1.0 - ((lvl * 100.0) / 101325.0) ** 0.190295)
+            vals = np.full_like(la2, z_std + 12.0 * m_shift)
+        elif p == "t":
+            z_std = 44330.0 * (1.0 - ((lvl * 100.0) / 101325.0) ** 0.190295)
+            vals = np.where(z_std <= 11000.0, 285.0 - 0.0062 * z_std, 217.5) + 0.5 * m_shift + 0.0 * la2
+        elif p == "q":
+            z_std = 44330.0 * (1.0 - ((lvl * 100.0) / 101325.0) ** 0.190295)
+            vals = np.full_like(la2, np.clip(0.009 * np.exp(-z_std / 2800.0), 1e-6, 0.025))
+        elif p == "u":
+            vals = 7.0 + m_shift + 0.0 * la2
+        elif p == "v":
+            vals = -1.5 + 0.5 * m_shift + 0.0 * la2
+        elif p == "sp":
+            vals = 96500.0 + 200.0 * m_shift + 0.0 * la2
+        elif p == "2t":
+            vals = 281.0 + 0.4 * m_shift + 0.0 * la2
+        elif p == "2d":
+            vals = 276.0 + 0.3 * m_shift + 0.0 * la2
+        elif p == "10u":
+            vals = 4.0 + 0.6 * m_shift + 0.0 * la2
+        elif p == "10v":
+            vals = -1.0 + 0.4 * m_shift + 0.0 * la2
+        else:
+            raise AssertionError(p)
+        return fd._crop_latlon_grid_to_bbox(src_lat, src_lon, vals, bbox, bbox_pad_deg=bbox_pad_deg)
+
+    # (a) 0p1 split fetch succeeds across -pl and -sfc
+    hits_0p1: list[str] = []
+
+    def _fake_http_0p1(url, byte_range=None, **kw):
+        hits_0p1.append(url)
+        if "/0p1/enfo/" in url and "-pl." in url:
+            if url.endswith(".index"):
+                return pl_idx_b
+            b0, b1 = byte_range
+            return pl_grib_b[b0 : b1 + 1]
+        if "/0p1/enfo/" in url and "-sfc." in url:
+            if url.endswith(".index"):
+                return sfc_idx_b
+            b0, b1 = byte_range
+            return sfc_grib_b[b0 : b1 + 1]
+        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(fd, "_http_fetch_bytes", _fake_http_0p1)
+    cyc = datetime(2026, 12, 31, 6, 0, tzinfo=timezone.utc)
+    out_0p1 = tmp_path / "ens_0p1.nc"
+    meta_0p1 = fd.fetch_and_build_ecmwf_ens_coarse_nc(
+        cyc, [0], out_0p1, preset=mini, domain="ens_0p1_mini",
+        dual_res_stride=10, n_members=n_mem, ens_res="0p1",
+        max_workers=4, retries=1, backoff_base=0.0, decode_msg_fn=_fake_decoder,
+    )
+    assert meta_0p1["ecmwf_ens_res"] == "0p1"
+    assert any("-enfo-ef-pl." in u for u in hits_0p1)
+    assert any("-enfo-ef-sfc." in u for u in hits_0p1)
+    rd_0p1 = _read_netcdf4_for_test(out_0p1)
+    assert rd_0p1["attrs"]["source"] == "ECMWF_IFS_ENS_0p1"
+    assert rd_0p1["dims"] == {"time": 1, "ens": 3, "z": 10, "y": 3, "x": 4}
+
+    # (b) 0p1 returns 404 -> automatic fallback to 0p25 combined file!
+    hits_fb: list[str] = []
+
+    def _fake_http_0p1_404(url, byte_range=None, **kw):
+        hits_fb.append(url)
+        if "/0p1/" in url:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        if url.endswith(".index"):
+            return comb_idx_b
+        b0, b1 = byte_range
+        return comb_grib_b[b0 : b1 + 1]
+
+    monkeypatch.setattr(fd, "_http_fetch_bytes", _fake_http_0p1_404)
+    out_fb = tmp_path / "ens_fb.nc"
+    meta_fb = fd.fetch_and_build_ecmwf_ens_coarse_nc(
+        cyc, [0], out_fb, preset=mini, domain="ens_0p1_mini",
+        dual_res_stride=10, n_members=n_mem, ens_res="0p1",
+        max_workers=4, retries=1, backoff_base=0.0, decode_msg_fn=_fake_decoder,
+    )
+    assert meta_fb["ecmwf_ens_res"] == "0p25"
+    assert any("/0p1/enfo/" in u for u in hits_fb)
+    assert any("/0p25/enfo/" in u for u in hits_fb)
+    rd_fb = _read_netcdf4_for_test(out_fb)
+    assert rd_fb["attrs"]["source"] == "ECMWF_IFS_ENS_0p25"
+
+    # (c) CLI default is 0p25, accepts 0p1, and notebook exposes ECMWF_ENS_RES toggle
+    ap = cpb.build_arg_parser()
+    assert ap.parse_args(["--cycle", "2026-12-31T00:00:00Z", "--out-dir", str(tmp_path)]).ecmwf_ens_res == "0p25"
+    assert ap.parse_args([
+        "--cycle", "2026-12-31T00:00:00Z", "--out-dir", str(tmp_path), "--ecmwf-ens", "--ecmwf-ens-res", "0p1"
+    ]).ecmwf_ens_res == "0p1"
+
+    nb_src = "\n".join("".join(c.get("source", [])) for c in json.loads(
+        (REPO_ROOT / "scripts" / "echo_v544_colab.ipynb").read_text(encoding="utf-8")
+    )["cells"])
+    assert 'ECMWF_ENS_RES = "0p25" #@param ["0p25", "0p1"]' in nb_src
+    assert '"--ecmwf-ens-res"' in nb_src
