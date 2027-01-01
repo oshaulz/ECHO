@@ -97,6 +97,7 @@ RAP_AWS_BASE = "https://noaa-rap-pds.s3.amazonaws.com"
 RRFS_AWS_BASE = "https://noaa-rrfs-pds.s3.amazonaws.com"
 HRRR_AWS_BASE = "https://noaa-hrrr-bdp-pds.s3.amazonaws.com"
 GFS_AWS_BASE = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
+ECMWF_GCS_BASE = "https://storage.googleapis.com/ecmwf-open-data"
 ECMWF_AWS_BASE = "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com"
 ECMWF_CDN_BASE = "https://data.ecmwf.int/forecasts"
 GLSEA_ERDDAP_BASE = "https://apps.glerl.noaa.gov/erddap/griddap/GLSEA_ACSPO_GCS.nc"
@@ -627,7 +628,7 @@ def _ecmwf_candidate_grib_urls(
     resolution: str = "0p25",
     subset: str | None = None,
 ) -> list[tuple[str, str]]:
-    """Return ordered (stream, grib2_url) candidates: AWS S3 primary, data.ecmwf.int mirror.
+    """Return ordered (stream, grib2_url) candidates: GCS primary, AWS S3 & data.ecmwf.int mirrors.
 
     At 0p1, tries 'oper' first for all cycles (00/06/12/18Z) with 'scda' fallback on 06/18Z.
     At 0p25, tries 'oper' for 00/12Z; for 06/18Z tries 'scda' first (historical archive) and
@@ -641,14 +642,11 @@ def _ecmwf_candidate_grib_urls(
         streams = [primary_stream] if primary_stream == "oper" else ["scda", "oper"]
     out: list[tuple[str, str]] = []
     for st in streams:
-        out.append((st, build_ecmwf_grib_url(
-            cycle_utc, lead_hr, base_url=ECMWF_AWS_BASE, stream=st, ext="grib2",
-            resolution=res, subset=subset,
-        )))
-        out.append((st, build_ecmwf_grib_url(
-            cycle_utc, lead_hr, base_url=ECMWF_CDN_BASE, stream=st, ext="grib2",
-            resolution=res, subset=subset,
-        )))
+        for base in (ECMWF_GCS_BASE, ECMWF_AWS_BASE, ECMWF_CDN_BASE):
+            out.append((st, build_ecmwf_grib_url(
+                cycle_utc, lead_hr, base_url=base, stream=st, ext="grib2",
+                resolution=res, subset=subset,
+            )))
     return out
 
 
@@ -1367,8 +1365,8 @@ def fetch_ecmwf_multilevel_grib(
 
     Selects t, u, v, gh (falling back to z on any level missing gh), and q (falling back to r on
     any level missing q) across ECMWF_PRESSURE_LEVELS_HPA (1000..10 hPa, 14 levels).
-    When `ecmwf_res="auto"` (default), tries the 0.1 deg split `-pl` file first (AWS S3 primary +
-    data.ecmwf.int failover) and seamlessly falls back to the 0.25 deg combined file if 0p1 is unavailable.
+    When `ecmwf_res="auto"` (default), tries the 0.1 deg split `-pl` file first (GCS primary with
+    AWS S3 + data.ecmwf.int failover) and seamlessly falls back to the 0.25 deg combined file if 0p1 is unavailable.
     """
     res_mode = str(ecmwf_res).strip().lower()
     if res_mode not in ("auto", "0p1", "0p25"):
@@ -4308,16 +4306,13 @@ def _ecmwf_ens_candidate_grib_urls(
     resolution: str = "0p25",
     subset: str | None = None,
 ) -> list[str]:
-    """Return ordered ECMWF IFS ENS GRIB2 URL candidates: AWS S3 primary, data.ecmwf.int mirror."""
+    """Return ordered ECMWF IFS ENS GRIB2 URL candidates: GCS primary, AWS S3 & data.ecmwf.int mirrors."""
     return [
         build_ecmwf_ens_grib_url(
-            cycle_utc, lead_hr, base_url=ECMWF_AWS_BASE, ext="grib2",
+            cycle_utc, lead_hr, base_url=base, ext="grib2",
             resolution=resolution, subset=subset,
-        ),
-        build_ecmwf_ens_grib_url(
-            cycle_utc, lead_hr, base_url=ECMWF_CDN_BASE, ext="grib2",
-            resolution=resolution, subset=subset,
-        ),
+        )
+        for base in (ECMWF_GCS_BASE, ECMWF_AWS_BASE, ECMWF_CDN_BASE)
     ]
 
 
@@ -4331,7 +4326,7 @@ def _fetch_ecmwf_ens_index_with_failover(
     retries: int = 4,
     backoff_base: float = 0.75,
 ) -> tuple[str, list[str], list[dict[str, Any]]]:
-    """Fetch ECMWF IFS ENS .index from AWS S3 primary with automatic data.ecmwf.int failover."""
+    """Fetch ECMWF IFS ENS .index from GCS primary with automatic AWS S3 & data.ecmwf.int failover."""
     candidates = _ecmwf_ens_candidate_grib_urls(
         cycle_utc, lead_hr, resolution=resolution, subset=subset
     )

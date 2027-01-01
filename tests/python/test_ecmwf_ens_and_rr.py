@@ -147,7 +147,12 @@ def test_ecmwf_ens_urls_index_parsing_selection_and_gap_coalescing():
             f"20261231/{hh:02d}z/ifs/0p25/enfo/20261231{hh:02d}0000-3h-enfo-ef.index"
         )
         cands = fd._ecmwf_ens_candidate_grib_urls(dt, 3)
-        assert len(cands) == 2 and "amazonaws.com" in cands[0] and "data.ecmwf.int" in cands[1]
+        assert (
+            len(cands) == 3
+            and "storage.googleapis.com" in cands[0]
+            and "amazonaws.com" in cands[1]
+            and "data.ecmwf.int" in cands[2]
+        )
 
     # 2) Build synthetic .index with cf (control) + pf members 1..30 + unused vars (d, vo, w, tp)
     lines = []
@@ -516,8 +521,8 @@ def test_end_to_end_ecmwf_ens_fetch_build_with_failover_and_2_leads(monkeypatch,
 
     def _fake_http_fetch(url, byte_range=None, **kw):
         lh = 3 if "-3h-" in url else 0
-        # Force AWS S3 failure on lead 3 to exercise automatic data.ecmwf.int failover!
-        if lh == 3 and "amazonaws.com" in url:
+        # Force GCS + AWS S3 failure on lead 3 to exercise 3-tier failover to data.ecmwf.int!
+        if lh == 3 and ("storage.googleapis.com" in url or "amazonaws.com" in url):
             raise urllib.error.HTTPError(url, 503, "SlowDown", {}, None)
         if "data.ecmwf.int" in url:
             cdn_failover_hits.append(url)

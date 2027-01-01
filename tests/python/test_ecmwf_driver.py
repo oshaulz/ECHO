@@ -135,15 +135,27 @@ def test_ecmwf_stream_and_url_builders():
         "20261228/06z/ifs/0p25/scda/20261228060000-12h-scda-fc.grib2"
     )
 
-    # Candidate ordering: 00Z tries S3 then CDN for oper; 06Z tries scda (S3, CDN) then oper (S3, CDN)
+    # Candidate ordering: 00Z tries GCS -> S3 -> CDN for oper; 06Z tries scda (GCS, S3, CDN) then oper (GCS, S3, CDN)
     cands_00 = fd._ecmwf_candidate_grib_urls(dt00, 6)
-    assert [st for st, _ in cands_00] == ["oper", "oper"]
-    assert "amazonaws.com" in cands_00[0][1] and "data.ecmwf.int" in cands_00[1][1]
+    assert [st for st, _ in cands_00] == ["oper", "oper", "oper"]
+    assert (
+        "storage.googleapis.com" in cands_00[0][1]
+        and "amazonaws.com" in cands_00[1][1]
+        and "data.ecmwf.int" in cands_00[2][1]
+    )
 
     cands_06 = fd._ecmwf_candidate_grib_urls(dt06, 6)
-    assert [st for st, _ in cands_06] == ["scda", "scda", "oper", "oper"]
-    assert "amazonaws.com" in cands_06[0][1] and "data.ecmwf.int" in cands_06[1][1]
-    assert "amazonaws.com" in cands_06[2][1] and "data.ecmwf.int" in cands_06[3][1]
+    assert [st for st, _ in cands_06] == ["scda", "scda", "scda", "oper", "oper", "oper"]
+    assert (
+        "storage.googleapis.com" in cands_06[0][1]
+        and "amazonaws.com" in cands_06[1][1]
+        and "data.ecmwf.int" in cands_06[2][1]
+    )
+    assert (
+        "storage.googleapis.com" in cands_06[3][1]
+        and "amazonaws.com" in cands_06[4][1]
+        and "data.ecmwf.int" in cands_06[5][1]
+    )
 
 
 def test_parse_ecmwf_index_and_coalesce():
@@ -218,13 +230,13 @@ def test_ecmwf_503_retry_and_cdn_failover(monkeypatch, tmp_path):
     # 14 levels * 5 vars (t, u, v, gh, q) * 200 bytes = 14,000 bytes (w excluded!)
     assert p3d.stat().st_size == 14 * 5 * 200
 
-    # Scenario B: S3 persistently 503 -> automatic failover to data.ecmwf.int for surface+soil!
+    # Scenario B: GCS & S3 persistently 503 -> automatic 3-tier failover to data.ecmwf.int for surface+soil!
     sleeps.clear()
     cdn_hits: list[str] = []
 
     def _urlopen_failover(req, timeout=60, context=None):
         url = req.full_url
-        if "amazonaws.com" in url:
+        if "storage.googleapis.com" in url or "amazonaws.com" in url:
             raise urllib.error.HTTPError(url, 503, "SlowDown", {}, None)
         cdn_hits.append(url)
         if url.endswith(".index"):
@@ -237,8 +249,8 @@ def test_ecmwf_503_retry_and_cdn_failover(monkeypatch, tmp_path):
     psfc = fd.fetch_ecmwf_surface_grib(dt00, 0, tmp_path, retries=3, backoff_base=0.25)
     assert psfc is not None and psfc.exists()
     assert any("data.ecmwf.int" in u for u in cdn_hits)
-    # S3 retried twice (0.25s, 0.5s) before failing over cleanly to CDN
-    assert sleeps == [0.25, 0.5]
+    # GCS retried twice (0.25s, 0.5s), then AWS S3 retried twice (0.25s, 0.5s) before failing over to CDN
+    assert sleeps == [0.25, 0.5, 0.25, 0.5]
     # 12 sfc vars (asn & tp excluded!) * 150 B + 8 sol vars (4 sot + 4 vsw) * 120 B = 2760 B
     assert psfc.stat().st_size == 12 * 150 + 8 * 120
 
@@ -264,7 +276,7 @@ def test_ecmwf_503_retry_and_cdn_failover(monkeypatch, tmp_path):
     assert p06.exists()
     assert sleeps == [], "HTTP 404 must fail over immediately without sleeping"
     assert any("/scda/" in u for u in seen_06)
-    assert any("/oper/" in u and "amazonaws.com" in u for u in seen_06)
+    assert any("/oper/" in u and "storage.googleapis.com" in u for u in seen_06)
 
 
 def test_ecmwf_multilevel_r_and_z_fallbacks(monkeypatch, tmp_path):
@@ -648,10 +660,10 @@ def test_ecmwf_0p1_urls_split_pl_sfc_merge_and_404_fallback(monkeypatch, tmp_pat
         "20261231/06z/ifs/0p1/oper/20261231060000-0h-oper-fc-sfc.index"
     )
     cands_00_pl = fd._ecmwf_candidate_grib_urls(dt00, 3, resolution="0p1", subset="pl")
-    assert [st for st, _ in cands_00_pl] == ["oper", "oper"]
+    assert [st for st, _ in cands_00_pl] == ["oper", "oper", "oper"]
     assert all("/ifs/0p1/oper/" in u and u.endswith("-oper-fc-pl.grib2") for _, u in cands_00_pl)
     cands_06_sfc = fd._ecmwf_candidate_grib_urls(dt06, 0, resolution="0p1", subset="sfc")
-    assert [st for st, _ in cands_06_sfc] == ["oper", "oper", "scda", "scda"]
+    assert [st for st, _ in cands_06_sfc] == ["oper", "oper", "oper", "scda", "scda", "scda"]
     assert all("/ifs/0p1/" in u and u.endswith("-fc-sfc.grib2") for _, u in cands_06_sfc)
 
     pl_idx_txt, sfc_idx_txt = _make_sample_ecmwf_0p1_split_indices("oper")
