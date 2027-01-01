@@ -33,6 +33,8 @@ except ImportError:
 _HTTP_SESSION_LOCK = threading.Lock()
 _HTTP_SESSION: Any = None
 _ORIG_REQUESTS_GET: Any = getattr(requests, "get", None) if requests is not None else None
+# Global concurrency cap for ECMWF AWS S3 open-data bucket to avoid 503 SlowDown throttling
+_ECMWF_S3_SEMAPHORE = threading.Semaphore(4)
 
 
 def _get_http_session() -> Any:
@@ -1069,39 +1071,56 @@ def _http_fetch_bytes(
         headers["Range"] = f"bytes={b0}-{b1}" if b1 is not None else f"bytes={b0}-"
 
     non_retryable = (400, 403, 404, 410)
+    is_ecmwf_s3 = "ecmwf-forecasts.s3." in url
+    max_attempts = max(1, int(retries))
     sess = session if session is not None else _get_http_session()
     last_err: Exception | None = None
-    for attempt in range(max(1, int(retries))):
+    for attempt in range(max_attempts):
         try:
-            if requests is not None:
-                getter = sess.get if sess is not None else requests.get
-                with getter(url, headers=headers, timeout=timeout) as r:
-                    if r.status_code not in (200, 206):
-                        r.raise_for_status()
-                    return r.content
-            req = urllib.request.Request(url, headers=headers)
-            ctx = (
-                ssl.create_default_context(cafile=certifi.where())
-                if certifi is not None
-                else ssl.create_default_context()
-            )
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-                if resp.status not in (200, 206):
-                    raise RuntimeError(f"HTTP {resp.status} for {url}")
-                return resp.read()
+            if is_ecmwf_s3:
+                _ECMWF_S3_SEMAPHORE.acquire()
+            try:
+                if requests is not None:
+                    getter = sess.get if sess is not None else requests.get
+                    with getter(url, headers=headers, timeout=timeout) as r:
+                        if r.status_code not in (200, 206):
+                            r.raise_for_status()
+                        return r.content
+                req = urllib.request.Request(url, headers=headers)
+                ctx = (
+                    ssl.create_default_context(cafile=certifi.where())
+                    if certifi is not None
+                    else ssl.create_default_context()
+                )
+                with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                    if resp.status not in (200, 206):
+                        raise RuntimeError(f"HTTP {resp.status} for {url}")
+                    return resp.read()
+            finally:
+                if is_ecmwf_s3:
+                    _ECMWF_S3_SEMAPHORE.release()
         except Exception as exc:
             last_err = exc
             status_code: int | None = None
+            retry_after: float | None = None
             if isinstance(exc, urllib.error.HTTPError):
                 status_code = int(exc.code)
             else:
                 resp_obj = getattr(exc, "response", None)
                 if resp_obj is not None and getattr(resp_obj, "status_code", None) is not None:
                     status_code = int(resp_obj.status_code)
+                    ra_hdr = getattr(resp_obj, "headers", {}).get("Retry-After")
+                    if ra_hdr is not None:
+                        try:
+                            retry_after = float(ra_hdr)
+                        except ValueError:
+                            retry_after = None
             if status_code in non_retryable:
                 raise
-            if attempt + 1 < retries:
-                delay = min(8.0, float(backoff_base) * (2 ** attempt))
+            if attempt + 1 < max_attempts:
+                delay = min(15.0, float(backoff_base) * (2 ** attempt))
+                if retry_after is not None and retry_after > 0.0:
+                    delay = max(delay, min(20.0, retry_after))
                 if delay > 0.0:
                     time.sleep(delay)
     assert last_err is not None
@@ -1153,7 +1172,7 @@ def _fetch_ecmwf_index_with_failover(
     resolution: str = "0p25",
     subset: str | None = None,
     timeout: int = 30,
-    retries: int = 4,
+    retries: int = 6,
     backoff_base: float = 0.75,
 ) -> tuple[str, list[str], list[dict[str, Any]]]:
     """Fetch ECMWF .index from AWS S3 with exponential backoff and automatic data.ecmwf.int failover.
@@ -1190,8 +1209,8 @@ def _fetch_ecmwf_index_subset_bytes(
     records: list[dict[str, Any]],
     *,
     timeout: int = 60,
-    max_workers: int = 8,
-    retries: int = 4,
+    max_workers: int = 4,
+    retries: int = 6,
     backoff_base: float = 0.75,
 ) -> bytes:
     """Download selected ECMWF .index GRIB2 records via coalesced parallel HTTP Range requests with CDN failover."""
@@ -1236,8 +1255,8 @@ def _download_ecmwf_index_subset(
     records: list[dict[str, Any]],
     *,
     timeout: int = 60,
-    max_workers: int = 8,
-    retries: int = 4,
+    max_workers: int = 4,
+    retries: int = 6,
     backoff_base: float = 0.75,
 ) -> Path:
     """Download selected ECMWF .index GRIB2 records atomically (.tmp.<pid> + replace) with CDN failover."""
