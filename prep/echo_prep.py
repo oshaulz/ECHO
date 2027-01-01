@@ -528,6 +528,65 @@ def populate_fractional_coastal_land_tiles(
     return n_updated
 
 
+def anchor_low_level_qv_to_q2m(
+    qv: np.ndarray,
+    theta: np.ndarray,
+    p_sfc: np.ndarray,
+    z_s_3d: np.ndarray,
+    h_topo: np.ndarray,
+    q2m: np.ndarray,
+    *,
+    scale_m: float = 250.0,
+    top_m: float = 600.0,
+    max_rh: float = 0.98,
+) -> np.ndarray:
+    """Smoothly anchor lowest-level qv (z_agl < top_m) to driver 2 m specific humidity q2m.
+
+    Coarse isobaric pressure-level spacing near the surface (e.g., ECMWF 1000/925/850/700 hPa)
+    can leave qv[0..5] ~0.2-0.3 g/kg drier than driver 2m dewpoint over complex terrain.
+    Blends qv toward min(q2m, max_rh * qsat(T_k, p_k)) using a C0-smooth taper
+    w(z) = exp(-z / scale_m) * max(0, 1 - z / top_m), leaving z_agl >= top_m untouched.
+    """
+    out = np.asarray(qv, dtype=np.float32).copy()
+    q2 = np.asarray(q2m, dtype=np.float64)
+    valid = np.isfinite(q2) & (q2 > 1.0e-6) & (q2 < 0.05)
+    if not np.any(valid):
+        return out
+    ht = np.asarray(h_topo, dtype=np.float64)
+    ps = np.clip(np.asarray(p_sfc, dtype=np.float64), 30000.0, 120000.0)
+    pi_sfc = (ps / 100000.0) ** (287.05 / 1004.5)
+    g_cp = 9.80665 / 1004.5
+    cp_rd = 1004.5 / 287.05
+
+    for k in range(out.shape[0]):
+        z_agl = np.maximum(0.0, np.asarray(z_s_3d[k], dtype=np.float64) - ht)
+        if float(np.min(z_agl)) >= top_m:
+            break
+        w = np.where(
+            valid & (z_agl < top_m),
+            np.exp(-z_agl / scale_m) * np.clip(1.0 - z_agl / top_m, 0.0, 1.0),
+            0.0,
+        )
+        if not np.any(w > 0.0):
+            continue
+        th_k = np.maximum(150.0, np.asarray(theta[k], dtype=np.float64))
+        pi_k = np.maximum(0.2, pi_sfc - g_cp * z_agl / th_k)
+        p_k = 100000.0 * (pi_k ** cp_rd)
+        T_k = th_k * pi_k
+        # Bolton saturation vapor pressure over water/ice blended cleanly at T0
+        tc = T_k - 273.15
+        es = np.where(
+            tc >= 0.0,
+            611.2 * np.exp(17.67 * tc / (tc + 243.5)),
+            611.2 * np.exp(22.46 * tc / (tc + 272.62)),
+        )
+        qsat_k = 0.62198 * es / np.maximum(1000.0, p_k - 0.378 * es)
+        q_tgt = np.maximum(0.0, np.minimum(np.clip(q2, 1.0e-6, 0.05), max_rh * qsat_k))
+        qv_k = np.asarray(out[k], dtype=np.float64)
+        out[k] = np.where(w > 0.0, (1.0 - w) * qv_k + w * q_tgt, qv_k).astype(np.float32)
+    return out
+
+
 def condition_snow_skin_and_topsoil(
     fields: dict[str, Any],
     water: np.ndarray,
@@ -2007,9 +2066,17 @@ def main() -> int:
         z1_agl = np.maximum(5.0, z_s_3d[0] - geo["h_topo"].astype(np.float64))
         z0_eff = np.where(water, 0.0005, np.maximum(1.0e-4, geo["z0_land"].astype(np.float64)))
         u10_fac = np.clip(np.log(10.0 / z0_eff) / np.log(np.maximum(12.0, z1_agl) / z0_eff), 0.5, 1.0).astype(np.float32)
+        qv_init = (
+            anchor_low_level_qv_to_q2m(
+                s0["qv"], s0["theta"], p_sfc_arr, z_s_3d, geo["h_topo"], sfc_obs["q2m"]
+            )
+            if ("q2m" in sfc_obs and "qv" in s0 and "theta" in s0)
+            else s0.get("qv")
+        )
         fields = {
             **geo,
             **s0,
+            **({"qv": qv_init} if qv_init is not None else {}),
             "sst": sst_use,
             "ice_frac": ice_use,
             "t_skin": t_skin_init,

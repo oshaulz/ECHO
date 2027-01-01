@@ -3603,6 +3603,7 @@ def build_leg_obs(
     enable_w51: bool = True,
     enable_gpsro: bool | None = None,
     enable_atms: bool | None = None,
+    enable_goes_tpw: bool = False,
     case_dir: Path | None = None,
 ) -> int:
     if out_csv.exists() and out_csv.stat().st_size > 10_000:
@@ -3736,7 +3737,7 @@ def build_leg_obs(
     except Exception as exc:
         print(f"  [{name}] GPS-IPW skipped ({exc})", flush=True)
 
-    if not ipw:
+    if enable_goes_tpw and not ipw:
         try:
             goes_tpw = fetch_goes_tpw_obs(
                 bbox, cycle_utc=t_end, thin_deg=0.45, window_min=25, cache_dir=cache_goes
@@ -4161,6 +4162,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable NOAA-20/21/SNPP ATMS microwave radiance ingestion",
     )
+    ap.add_argument(
+        "--enable-goes-tpw",
+        action="store_true",
+        default=False,
+        help="Opt-in GOES ABI-L2-TPWF clear-sky IPW retrieval fallback when GPS-IPW is empty (default: off to avoid un-VarBC'd dry bias & double-counting with VarBC ABI WV radiances)",
+    )
     return ap
 
 
@@ -4296,6 +4303,7 @@ def main() -> int:
             enable_w51=not args.no_w51,
             enable_gpsro=enable_gpsro,
             enable_atms=enable_atms,
+            enable_goes_tpw=bool(args.enable_goes_tpw),
             case_dir=case_dir,
         )
 

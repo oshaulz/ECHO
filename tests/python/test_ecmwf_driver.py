@@ -890,3 +890,34 @@ def test_ecmwf_0p1_1801x3600_bbox_crop_decode_3d_and_surface(monkeypatch, tmp_pa
         assert np.allclose(out_sfc["q_soil"][k][land], exp_q, atol=1e-4)
     assert np.allclose(out_sfc["sst"][dst_lm < 0.5], 280.0, atol=0.2)
     assert np.allclose(out_sfc["t2m"], 272.5, atol=0.1)
+
+
+def test_anchor_low_level_qv_to_q2m():
+    """Verify near-surface qv->q2m anchor heals ECMWF coarse-isobaric drop without supersaturating or touching aloft."""
+    import echo_prep as ep
+
+    z_agl_1d = np.array([10.0, 90.0, 230.0, 500.0, 700.0, 1500.0], dtype=np.float64)
+    nz, ny, nx = len(z_agl_1d), 2, 2
+    h_topo = np.array([[500.0, 2000.0], [0.0, 1200.0]], dtype=np.float32)
+    z_s_3d = h_topo[None, :, :] + z_agl_1d[:, None, None]
+    p_sfc = np.array([[95000.0, 79000.0], [101000.0, 87500.0]], dtype=np.float32)
+    # Cell (0,0): typical winter Western land (T~276 K, qv0=2.99 g/kg, q2m=3.20 g/kg, qsat~4.9 g/kg)
+    # Cell (0,1): cold mountain cell (T~260 K, qsat~1.5 g/kg, q2m=3.20 g/kg -> must clamp <= 0.98*qsat!)
+    theta = np.full((nz, ny, nx), 282.0, dtype=np.float32)
+    theta[:, 0, 1] = 278.0  # at 790 hPa -> T ~ 260 K (qsat ~ 1.5 g/kg)
+    qv = np.full((nz, ny, nx), 2.95e-3, dtype=np.float32)
+    qv[0] = 2.99e-3
+    qv[2] = 2.82e-3
+    qv[4:] = 2.50e-3
+    q2m = np.full((ny, nx), 3.20e-3, dtype=np.float32)
+
+    out = ep.anchor_low_level_qv_to_q2m(qv, theta, p_sfc, z_s_3d, h_topo, q2m)
+    # 1) Cell (0,0): heals 2.99 -> ~3.19 g/kg at 10 m, 2.95 -> ~3.10 at 90 m, 2.82 -> ~2.91 at 230 m
+    assert out[0, 0, 0] > 3.17e-3 and out[0, 0, 0] <= 3.20e-3
+    assert out[1, 0, 0] > 3.08e-3 and out[1, 0, 0] < out[0, 0, 0]
+    assert out[2, 0, 0] > 2.89e-3 and out[2, 0, 0] < out[1, 0, 0]
+    # 2) Strictly untouched for z_agl >= 600 m (k=4 at 700 m, k=5 at 1500 m)
+    np.testing.assert_allclose(out[4:], qv[4:], rtol=0.0, atol=0.0)
+    # 3) Cold mountain cell (0,1): clamped to <= 0.98 * qsat (~1.5 g/kg), never supersaturated!
+    assert out[0, 0, 1] < 2.0e-3
+

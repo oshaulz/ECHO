@@ -409,6 +409,22 @@ class TestObsUnlock(unittest.TestCase):
         }]
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
+            # Default (enable_goes_tpw=False): skips un-VarBC'd GOES TPW fallback when GPS-IPW is empty
+            out_csv_def = td_p / "obs_leg1_def.csv"
+            with contextlib.redirect_stdout(io.StringIO()), \
+                 mock.patch.object(fetch_obs, "fetch_eccc_swob", return_value=[]), \
+                 mock.patch.object(fetch_obs, "fetch_madis_obs", return_value=[]), \
+                 mock.patch.object(fetch_obs, "fetch_gps_ipw_obs", return_value=[]), \
+                 mock.patch.object(fetch_obs, "fetch_goes_tpw_obs", return_value=fake_tpw) as m_tpw_def, \
+                 mock.patch.object(fetch_obs, "fetch_nexrad_vad_obs", return_value=[]), \
+                 mock.patch.object(fetch_obs, "fetch_goes_abi_radiance_obs", return_value=[]), \
+                 mock.patch.object(fetch_obs, "fetch_goes_amv_obs", return_value=[]):
+                prep_boost.build_leg_obs(
+                    "leg1_0100z", bbox, t0, t1, out_csv_def, td_p / "cache", is_init_leg=False, enable_w51=False
+                )
+            self.assertEqual(m_tpw_def.call_count, 0)
+
+            # Opt-in (enable_goes_tpw=True): falls back to GOES TPW when MADIS GPS-IPW is empty
             out_csv = td_p / "obs_leg1.csv"
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf), \
@@ -420,14 +436,15 @@ class TestObsUnlock(unittest.TestCase):
                  mock.patch.object(fetch_obs, "fetch_goes_abi_radiance_obs", return_value=[]), \
                  mock.patch.object(fetch_obs, "fetch_goes_amv_obs", return_value=[]):
                 prep_boost.build_leg_obs(
-                    "leg1_0100z", bbox, t0, t1, out_csv, td_p / "cache", is_init_leg=False, enable_w51=False
+                    "leg1_0100z", bbox, t0, t1, out_csv, td_p / "cache",
+                    is_init_leg=False, enable_w51=False, enable_goes_tpw=True,
                 )
             self.assertEqual(m_tpw.call_count, 1)
             self.assertIn("GPS-IPW: 0 rows", buf.getvalue())
             self.assertIn("GOES E+W Full-Disk TPW (IPW): 1 rows", buf.getvalue())
             self.assertIn(",IPW,21.4,", out_csv.read_text(encoding="utf-8"))
 
-            # When MADIS GPS-IPW succeeds, GOES TPW fallback is skipped
+            # When MADIS GPS-IPW succeeds, GOES TPW fallback is skipped even with enable_goes_tpw=True
             fake_gps = [{
                 "station_id": "GPS_LMNO", "lat": 36.6, "lon": -97.5, "z_m": 310.0,
                 "type": "PWAT", "value": 24.5, "error_std": 1.5, "land_mask": 1.0,
@@ -443,7 +460,8 @@ class TestObsUnlock(unittest.TestCase):
                  mock.patch.object(fetch_obs, "fetch_goes_abi_radiance_obs", return_value=[]), \
                  mock.patch.object(fetch_obs, "fetch_goes_amv_obs", return_value=[]):
                 prep_boost.build_leg_obs(
-                    "leg1_0100z", bbox, t0, t1, out_csv2, td_p / "cache", is_init_leg=False, enable_w51=False
+                    "leg1_0100z", bbox, t0, t1, out_csv2, td_p / "cache",
+                    is_init_leg=False, enable_w51=False, enable_goes_tpw=True,
                 )
             self.assertEqual(m_tpw2.call_count, 0)
 
