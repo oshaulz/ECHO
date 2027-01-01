@@ -13731,12 +13731,13 @@ bool apply_fused_radar_nudging(const std::string& path,
                         } else if (qi_v > radar_p3::kQTiny) {
                             // Cold GOES cloud confirmed: strip excess rime (graupel reflectivity) and cap
                             // unrimed cloud ice to 12 dBZ without punching circular NEXRAD holes in IR13.
-                            if (qir_v > 0.0) {
+                            // Preserve existing cirrus ni (never crash high-ni cirrus to snow kN0Snow=4e6).
+                            if (qir_v > 0.05 * qi_v) {
                                 const double keep_r = 1.0 - w_down_halo;
                                 qir_v = std::max(0.0, qir_v * keep_r);
                                 bir_v = std::max(0.0, bir_v * keep_r);
                                 const double fr_new = std::max(0.0, std::min(1.0, qir_v / qi_v));
-                                ni_v = radar_p3::diagnose_p3_ni(qi_v, rho_a, fr_new);
+                                ni_v = std::max(ni_v, radar_p3::diagnose_p3_ni(qi_v, rho_a, fr_new));
                                 if (has_3mom) zi1_v = radar_p3::diagnose_p3_zi(qi_v, qir_v, bir_v, ni_v, fr_new);
                             }
                             if (dbz_mod > 14.0) {
@@ -13854,13 +13855,14 @@ bool apply_fused_radar_nudging(const std::string& path,
                     if (z_agl > z_clear_top) break;
                     const double pi_a = std::max(0.2, static_cast<double>(h_pibar(k, gj, gi)));
                     const bool below_high_beam = (z_beam_floor > 1500.0 && z_agl < z_beam_floor);
+                    // Respect far-range / terrain radar horizon for BOTH warm rain and snow:
+                    // an overshooting NEXRAD beam at 5-7 km MSL cannot observe low-level maritime
+                    // frontal rain (0-3 km) any more than it can observe low-level snow.
+                    if (below_high_beam) continue;
                     for (int e = 0; e < ne; ++e) {
                         const double T_k = static_cast<double>(h_thbar(k, gj, gi) + h_thp(e, k, gj, gi)) * pi_a;
-                        // v5.4.1: Always clear sub-anvil warm rain (qr/nr) on MRMS == -99 dBZ;
-                        // restrict z_beam_floor skip strictly to sub-freezing snow (T_k < 273.15 && z_beam_floor > 1500 m).
                         h_qr(e, k, gj, gi) = StorageReal(0.0f);
                         h_nr(e, k, gj, gi) = StorageReal(0.0f);
-                        if (below_high_beam && T_k < 273.15) continue;
                         const double qi1_v  = static_cast<double>(static_cast<float>(h_qi(e, k, gj, gi)));
                         const double qir1_v = static_cast<double>(static_cast<float>(h_qir(e, k, gj, gi)));
                         if (qi1_v > radar_p3::kQTiny && T_k >= 268.15) {
@@ -13872,20 +13874,20 @@ bool apply_fused_radar_nudging(const std::string& path,
                             if (has_3mom) h_zi1(e, k, gj, gi) = StorageReal(0.0f);
                         } else if (qi1_v > radar_p3::kQTiny) {
                             // Confirmed cold GOES frontal/anvil cloud over MRMS clear air (T < -5 C):
-                            // derime precipitating graupel (qir -> 0) and cap unrimed cloud ice to 12 dBZ
-                            // equiv instead of zeroing qi on T >= -20 C or qir > 10% qi (eliminates sharp
-                            // circular NEXRAD range-ring cutouts in simulated GOES IR13 while keeping Z <= 12 dBZ).
+                            // derime precipitating graupel (qir > 5% qi -> 0) and cap unrimed cloud ice
+                            // to 12 dBZ equiv while preserving existing cirrus ni (optical depth & fallspeed).
                             const double p_pa = phys::p0 * std::pow(pi_a, phys::cp / phys::Rd);
                             const double rho_a = std::max(0.05, p_pa / (phys::Rd * std::max(180.0, T_k)));
                             double qi_cap = 0.0, ni_cap = 0.0;
                             radar_p3::invert_dbz_to_p3_ice(12.0, rho_a, 0.0, qi_cap, ni_cap, 300.0, T_k, 0.0);
-                            const bool needs_derime = (qir1_v > 0.0);
+                            const bool needs_derime = (qir1_v > 0.05 * qi1_v);
                             const bool needs_cap    = (qi1_v > qi_cap);
                             if (needs_derime || needs_cap) {
                                 double q1  = qi1_v;
                                 double qr1 = 0.0;
                                 double b1  = 0.0;
-                                double n1  = radar_p3::diagnose_p3_ni(q1, rho_a, 0.0);
+                                const double ni1_old = static_cast<double>(static_cast<float>(h_ni(e, k, gj, gi)));
+                                double n1  = std::max(ni1_old, radar_p3::diagnose_p3_ni(q1, rho_a, 0.0));
                                 double z1  = has_3mom ? radar_p3::diagnose_p3_zi(q1, qr1, b1, n1, 0.0) : 0.0;
                                 if (needs_cap) {
                                     radar_p3::damp_p3_ice(q1, qr1, b1, n1, z1, qi_cap, 1.0, rho_a, has_3mom);
@@ -14828,6 +14830,8 @@ bool apply_gridded_radar_da(const std::string& path,
         const double w_down_d = 0.5;
         const double inv_ne = 1.0 / static_cast<double>(std::max(1, ne));
         bool any_thermo_changed = false;
+        auto h_tskin = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.t_skin);
+        std::vector<double> col_zmin_agl(static_cast<size_t>(ny) * nx, 1.0e9);
 
         // 5a. Dual-pol aware exact P3 forward-inverse Z-q mapping (1-cat / 2-cat / 3M parity) +
         //     gentle two-sided damping (w_down = 0.5) when dbz_mod > dbz_obs + 10 dBZ + aloft core qv & qc seeding
@@ -14837,6 +14841,7 @@ bool apply_gridded_radar_da(const std::string& path,
                     const int gj = j + ng;
                     for (int i = 0; i < nx; ++i) {
                         const int gi = i + ng;
+                        const size_t cid = static_cast<size_t>(j) * nx + i;
                         const size_t eid = (static_cast<size_t>(k) * ny + j) * nx + i;
                         const float zdbz = e_dbz[eid];
                         const float zdbz_raw = e_dbz_raw[eid];
@@ -14848,6 +14853,9 @@ bool apply_gridded_radar_da(const std::string& path,
                         const double pi_a  = std::max(0.2, static_cast<double>(h_pibar(k, gj, gi)));
                         const double p_pa  = phys::p0 * std::pow(pi_a, phys::cp / phys::Rd);
                         const double z_agl = static_cast<double>(h_zs(k, gj, gi) - h_zw(0, gj, gi));
+                        if (is_mrms_cell && z_agl < col_zmin_agl[cid]) {
+                            col_zmin_agl[cid] = z_agl;
+                        }
 
                         if (is_wet) {
                             ++st.n_wet_cells;
@@ -15092,11 +15100,31 @@ bool apply_gridded_radar_da(const std::string& path,
                                                   static_cast<Real>(T_k)));
                                 }
                                 if (dbz_mod <= dbz_obs_eff + 10.0) continue;
+                                const float ts_cell = static_cast<float>(h_tskin(0, gj, gi));
+                                const float bt_thr_cell = (std::isfinite(ts_cell) && ts_cell > 180.0f && ts_cell < 340.0f)
+                                                              ? (ts_cell - 9.0f) : 260.0f;
+                                const bool goes_warm_clr = goes_ok &&
+                                    (col_goes_bt[cid] > 160.0f && col_goes_bt[cid] < 340.0f) &&
+                                    (col_goes_bt[cid] >= bt_thr_cell);
                                 radar_p3::damp_p3_rain(qr_v, nr_v, 0.0, w_down_d, rho_a);
-                                if (T_k >= 253.15 || qir_v > 0.10 * qi_v) {
+                                if (goes_warm_clr || T_k >= 268.15) {
                                     radar_p3::damp_p3_ice(qi_v, qir_v, bir_v, ni_v, zi1_v, 0.0, w_down_d, rho_a, has_3mom);
+                                } else if (qi_v > radar_p3::kQTiny) {
+                                    if (qir_v > 0.05 * qi_v) {
+                                        const double keep_r = 1.0 - w_down_d;
+                                        qir_v = std::max(0.0, qir_v * keep_r);
+                                        bir_v = std::max(0.0, bir_v * keep_r);
+                                        const double fr_new = std::max(0.0, std::min(1.0, qir_v / qi_v));
+                                        ni_v = std::max(ni_v, radar_p3::diagnose_p3_ni(qi_v, rho_a, fr_new));
+                                        if (has_3mom) zi1_v = radar_p3::diagnose_p3_zi(qi_v, qir_v, bir_v, ni_v, fr_new);
+                                    }
+                                    double qi_cap = 0.0, ni_cap = 0.0;
+                                    radar_p3::invert_dbz_to_p3_ice(12.0, rho_a, 0.0, qi_cap, ni_cap, 300.0, T_k, 0.0);
+                                    if (qi_v > qi_cap) {
+                                        radar_p3::damp_p3_ice(qi_v, qir_v, bir_v, ni_v, zi1_v, qi_cap, w_down_d, rho_a, has_3mom);
+                                    }
                                 }
-                                if (has_2cat && (T_k >= 253.15 || qir2_v > 0.05 * qi2_v)) {
+                                if (has_2cat && (goes_warm_clr || T_k >= 263.15 || qir2_v > 0.15 * qi2_v)) {
                                     radar_p3::damp_p3_ice(qi2_v, qir2_v, bir2_v, ni2_v, zi2_v, 0.0, w_down_d, rho_a, has_3mom_cat2);
                                 }
                                 any_moisture_changed = true;
@@ -15122,7 +15150,6 @@ bool apply_gridded_radar_da(const std::string& path,
 
             // Clear-air drying & sub-anvil precipitation removal when MRMS confirms clear air (-150 < dbz <= -50)
             if (goes_ok) {
-                auto h_tskin = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.t_skin);
                 const double z_clear_top = (z_rad_max > 500.0) ? (z_rad_max + 2000.0) : 12000.0;
                 const double z_clear_min = std::max(0.0, gcfg.clear_air_z_min_m);
                 const double rh_clear_cap = std::max(0.5, std::min(1.0, gcfg.clear_air_qv_cap_rh));
@@ -15137,11 +15164,15 @@ bool apply_gridded_radar_da(const std::string& path,
                                                     ? (ts_col - 10.0f) : 260.0f;
                         if (col_goes_bt[cid] <= 160.0f || col_goes_bt[cid] >= 340.0f) continue;
                         const bool warm_clear = (col_goes_bt[cid] >= bt_thresh);
+                        const double z_beam_floor = (col_zmin_agl[cid] < 1.0e8)
+                                                        ? std::max(0.0, col_zmin_agl[cid] - 250.0)
+                                                        : 0.0;
                         any_moisture_changed = true;
                         const double h_topo = static_cast<double>(h_zw(0, gj, gi));
                         for (int k = 0; k < nz; ++k) {
                             const double z_agl = static_cast<double>(h_zs(k, gj, gi)) - h_topo;
                             if (z_agl > z_clear_top) break;
+                            if (!warm_clear && z_beam_floor > 1500.0 && z_agl < z_beam_floor) continue;
                             const double pi_a = std::max(0.2, static_cast<double>(h_pibar(k, gj, gi)));
                             const double p_pa = phys::p0 * std::pow(pi_a, phys::cp / phys::Rd);
                             for (int e = 0; e < ne; ++e) {
@@ -15164,27 +15195,65 @@ bool apply_gridded_radar_da(const std::string& path,
                                         if (h_qv(e, k, gj, gi) > q_cap) h_qv(e, k, gj, gi) = q_cap;
                                     }
                                 } else {
-                                    // Cold GOES cirrus over MRMS clear air: remove sub-anvil precip, keep high cirrus & qc/qv
+                                    // Cold GOES cirrus over MRMS clear air: remove sub-anvil precip, preserve cold cloud ice & cirrus ni
                                     h_qr(e, k, gj, gi) = StorageReal(0.0f);
                                     h_nr(e, k, gj, gi) = StorageReal(0.0f);
                                     const double qi1_v  = static_cast<double>(static_cast<float>(h_qi(e, k, gj, gi)));
                                     const double qir1_v = static_cast<double>(static_cast<float>(h_qir(e, k, gj, gi)));
-                                    if (qi1_v > radar_p3::kQTiny && (T_k >= 253.15 || qir1_v > 0.10 * qi1_v)) {
+                                    if (qi1_v > radar_p3::kQTiny && T_k >= 268.15) {
                                         h_qi(e, k, gj, gi)  = StorageReal(0.0f);
                                         h_qir(e, k, gj, gi) = StorageReal(0.0f);
                                         h_bir(e, k, gj, gi) = StorageReal(0.0f);
                                         h_ni(e, k, gj, gi)  = StorageReal(0.0f);
                                         if (has_3mom) h_zi1(e, k, gj, gi) = StorageReal(0.0f);
+                                    } else if (qi1_v > radar_p3::kQTiny) {
+                                        const double rho_a = std::max(0.05, p_pa / (phys::Rd * std::max(180.0, T_k)));
+                                        double qi_cap = 0.0, ni_cap = 0.0;
+                                        radar_p3::invert_dbz_to_p3_ice(12.0, rho_a, 0.0, qi_cap, ni_cap, 300.0, T_k, 0.0);
+                                        const bool needs_derime = (qir1_v > 0.05 * qi1_v);
+                                        const bool needs_cap    = (qi1_v > qi_cap);
+                                        if (needs_derime || needs_cap) {
+                                            double q1  = qi1_v;
+                                            double qr1 = 0.0;
+                                            double b1  = 0.0;
+                                            const double ni1_old = static_cast<double>(static_cast<float>(h_ni(e, k, gj, gi)));
+                                            double n1  = std::max(ni1_old, radar_p3::diagnose_p3_ni(q1, rho_a, 0.0));
+                                            double z1  = has_3mom ? radar_p3::diagnose_p3_zi(q1, qr1, b1, n1, 0.0) : 0.0;
+                                            if (needs_cap) {
+                                                radar_p3::damp_p3_ice(q1, qr1, b1, n1, z1, qi_cap, 1.0, rho_a, has_3mom);
+                                            }
+                                            h_qi(e, k, gj, gi)  = StorageReal(static_cast<Real>(q1));
+                                            h_qir(e, k, gj, gi) = StorageReal(static_cast<Real>(qr1));
+                                            h_bir(e, k, gj, gi) = StorageReal(static_cast<Real>(b1));
+                                            h_ni(e, k, gj, gi)  = StorageReal(static_cast<Real>(n1));
+                                            if (has_3mom) h_zi1(e, k, gj, gi) = StorageReal(static_cast<Real>(z1));
+                                        }
                                     }
                                     if (has_2cat) {
                                         const double qi2_v  = static_cast<double>(static_cast<float>(h_qi2(e, k, gj, gi)));
                                         const double qir2_v = static_cast<double>(static_cast<float>(h_qir2(e, k, gj, gi)));
-                                        if (qi2_v > radar_p3::kQTiny && (T_k >= 253.15 || qir2_v > 0.05 * qi2_v)) {
+                                        if (qi2_v > radar_p3::kQTiny && (T_k >= 263.15 || qir2_v > 0.15 * qi2_v)) {
                                             h_qi2(e, k, gj, gi)  = StorageReal(0.0f);
                                             h_qir2(e, k, gj, gi) = StorageReal(0.0f);
                                             h_bir2(e, k, gj, gi) = StorageReal(0.0f);
                                             h_ni2(e, k, gj, gi)  = StorageReal(0.0f);
                                             if (has_3mom_cat2) h_zi2(e, k, gj, gi) = StorageReal(0.0f);
+                                        } else if (qi2_v > radar_p3::kQTiny) {
+                                            const double rho_a = std::max(0.05, p_pa / (phys::Rd * std::max(180.0, T_k)));
+                                            double qi_cap2 = 0.0, ni_cap2 = 0.0;
+                                            radar_p3::invert_dbz_to_p3_ice(12.0, rho_a, 0.0, qi_cap2, ni_cap2, 300.0, T_k, 0.0);
+                                            if (qi2_v > qi_cap2) {
+                                                double q2 = qi2_v, qr2 = qir2_v;
+                                                double b2 = static_cast<double>(static_cast<float>(h_bir2(e, k, gj, gi)));
+                                                double n2 = static_cast<double>(static_cast<float>(h_ni2(e, k, gj, gi)));
+                                                double z2 = has_3mom_cat2 ? static_cast<double>(static_cast<float>(h_zi2(e, k, gj, gi))) : 0.0;
+                                                radar_p3::damp_p3_ice(q2, qr2, b2, n2, z2, qi_cap2, 1.0, rho_a, has_3mom_cat2);
+                                                h_qi2(e, k, gj, gi)  = StorageReal(static_cast<Real>(q2));
+                                                h_qir2(e, k, gj, gi) = StorageReal(static_cast<Real>(qr2));
+                                                h_bir2(e, k, gj, gi) = StorageReal(static_cast<Real>(b2));
+                                                h_ni2(e, k, gj, gi)  = StorageReal(static_cast<Real>(n2));
+                                                if (has_3mom_cat2) h_zi2(e, k, gj, gi) = StorageReal(static_cast<Real>(z2));
+                                            }
                                         }
                                     }
                                 }
@@ -15561,7 +15630,11 @@ void lh_iau_apply_kernel_gpu(const Grid& grid,
                                 : ensemble::compute_p3_reflectivity_dbz(
                                       rho_k, qr_k, nr_k, qi_k, qir_k, bir_k, ni_k, T_r));
                     }
-                    if (dbz_mod >= clr_mod_min_d) {
+                    // Guard cold upper-level stratiform/cirrus shields (T < -15 C) inside far-range
+                    // NEXRAD disks from continuous 85% RH drying: require >= 25 dBZ for cold convective
+                    // cores while keeping clr_mod_min_d (15 dBZ) for warm/mixed-phase false storms.
+                    const double clr_thresh_eff = (T_old < 258.15) ? Kokkos::max(clr_mod_min_d, 25.0) : clr_mod_min_d;
+                    if (dbz_mod >= clr_thresh_eff) {
                         const double p_pa = p0_d * Kokkos::pow(pi_tot, cp_rd_d);
                         const double qv_tgt = clr_tgt_rh_d * calc_qsat_eff_dev(T_old, p_pa);
                         const double qv_old = Kokkos::max(0.0, static_cast<double>(qv(e, k, jg, ig)));

@@ -349,6 +349,11 @@ class TestMrms15LhIau(unittest.TestCase):
             ds_on = _FakeNC4Dataset.written[str(dst_with_goes)]
             self.assertIn("goes_ir_bt", ds_on.variables)
             self.assertEqual(ds_on.source_radar_analysis, "NOAA_MRMS_3D+GOES19")
+            # Outside MRMS coverage (padded corners where goes_bt=220 K < 235 K), reflectivity must
+            # stay -9999.0 (no synthetic 12 dBZ GOES ice sheet creating circular NEXRAD range rings)
+            refl_on = np.asarray(ds_on.variables["reflectivity"].data)
+            self.assertEqual(float(refl_on[-1, 0, 0]), -9999.0)
+            self.assertEqual(res_on["echo_voxels_10dbz"], 9)
 
         # (3) Stale S3 keys (> 360 s from :15, e.g. only :00 and :30 exist, dt=900 s) rejected when max_time_diff_s=360.0,
         #     and NCEP fallback with dt=720 s is also rejected at 360 s, whereas default 900 s accepts :00

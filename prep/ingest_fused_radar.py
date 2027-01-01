@@ -1000,14 +1000,11 @@ def fetch_mrms_goes_fused_radar(
             if sub.shape == (m_ny, m_nx):
                 refl_3d[k, n_south : n_south + m_ny, n_west : n_west + m_nx] = sub
 
-        # Dual-sat NOAA GOES-19/16 + GOES-18 Full Disk Band-13 IR cloud-top brightness temperature [K]
+        # Dual-sat NOAA GOES-19/16 + GOES-18 Full Disk Band-13 IR cloud-top brightness temperature [K].
+        # Store goes_ir_bt for uniform all-domain CloudDA and RadarSpin IR gates, while leaving
+        # reflectivity honestly at -9999.0 outside MRMS coverage (never synthesizing a 12 dBZ
+        # ice sheet strictly outside NEXRAD range rings, which stamped circular artifacts in IR13/dBZ).
         goes_bt, goes_sat = _fetch_goes_ir_bt(cyc, bbox, lat_arr, lon_arr, raw_dir, timeout=timeout)
-        # Where MRMS has no coverage (-9999) and GOES C13 detects deep cold convective cloud top (< 235 K),
-        # gently seed upper-level anvil/cloud echo (12 dBZ) at highest level without polluting clear/warm sky.
-        if goes_bt is not None and len(z_arr) > 0:
-            deep_cloud = (goes_bt > 160.0) & (goes_bt < 235.0)
-            no_mrms = np.all(refl_3d < -900.0, axis=0)
-            refl_3d[-1] = np.where(deep_cloud & no_mrms, np.float32(12.0), refl_3d[-1])
     else:
         lat_arr = mrms_lat.astype(np.float32)
         lon_arr = mrms_lon.astype(np.float32)

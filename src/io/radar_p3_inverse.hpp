@@ -271,10 +271,13 @@ ECHO_INLINE void damp_p3_ice(double& qi, double& qir, double& bir, double& ni, d
     }
     const double ratio = qi_new / qi_old;
     const double fr = Kokkos::max(0.0, Kokkos::min(1.0, qir / qi_old));
+    // Preserve high-ni cirrus crystal size/optics when scaling mass down (larger ni gives smaller d_ge
+    // and strictly <= reflectivity Ze ~ qi^2/ni), floored at Marshall-Palmer snow diagnose_p3_ni.
+    const double ni_scaled = (ni > 0.0) ? (ni * ratio) : 0.0;
     qi  = qi_new;
     qir = Kokkos::min(qi_new, Kokkos::max(0.0, qir * ratio));
     bir = Kokkos::max(0.0, bir * ratio);
-    ni  = diagnose_p3_ni(qi_new, rho, fr);
+    ni  = Kokkos::max(ni_scaled, diagnose_p3_ni(qi_new, rho, fr));
     if (has_3mom) zi = diagnose_p3_zi(qi, qir, bir, ni, fr);
 }
 
