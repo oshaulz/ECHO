@@ -2078,8 +2078,9 @@ void test_v532_et_snow_c0_z0h_parity(const echo::Grid& g60) {
                             true, echo::Real(0.0), echo::Real(-1.0), sp.theta_wilt, sp.theta_fc) - echo::Real(0.02));
         const double hot_sun_taper_err = std::abs(static_cast<double>(c_hot - c_hot_stom));
 
-        // Snow-intercepted canopy sublimation: sunlit f_snow=1 lifts frozen canopy beta_veg from ~0.02 -> 0.30,
-        // while night (sw=0) remains exact 0-ULP identical to f_snow=0!
+        // Reservoir-less canopy snow-sublimation floor removed: frozen sunlit snow-forest
+        // stays at physical cuticular floor (0.02) rather than pumping unphysical beta=0.30,
+        // and night (sw=0) remains exact 0-ULP identical to f_snow=0!
         const echo::Real c_sn_day  = echo::surface::compute_canopy_beta_evap(
             echo::Real(0.40), echo::Real(0.28), true, echo::Real(240.0), true,
             echo::Real(266.0), sp.theta_wilt, sp.theta_fc, echo::Real(1.0));
@@ -2154,15 +2155,15 @@ void test_v532_et_snow_c0_z0h_parity(const echo::Grid& g60) {
                   << ") | RoughBare parity=(" << rb_dt2 << "/" << rb_dq2 << "/" << rb_du10
                   << "), z0h floor Ch " << std::setprecision(5) << tf_zil.ch << "->" << tf_flr.ch
                   << " (Ts-T2 -" << std::setprecision(2) << flr_ts_t2_drop << " K)\n";
-        // v5.4.2: Retired in-model canopy cool-sun wet-film boost (c_cool == c_hot == c_hot_stom),
-        // while preserving snow-intercepted canopy sublimation (0.30), z0h floor, & step/refresh parity!
+        // Single-counted canopy stomatal ET, reservoir-less snow-sublimation floor removed (0.02 on frozen canopy),
+        // z0h floor, & exact step/refresh parity!
         check(std::abs(static_cast<double>(c_cool - c_hot)) < 1.0e-6 && hot_sun_taper_err < 1.0e-6 &&
-                  std::abs(static_cast<double>(c_sn_day) - 0.30) < 1.0e-5 && sn_can_ngt_diff == 0.0 &&
+                  std::abs(static_cast<double>(c_sn_day) - 0.02) < 1.0e-5 && sn_can_ngt_diff == 0.0 &&
                   c_sn_for.lhfx_v > 5.0f &&
                   snfor_dt2 < 0.05 && snfor_dq2 < 0.05 && snfor_du10 < 0.02 &&
                   rb_dt2 < 0.05 && rb_dq2 < 0.05 && rb_du10 < 0.02 &&
                   z0h_floored > 4.0 * z0h_zil_raw && tf_flr.ch > tf_zil.ch * 1.15f && flr_ts_t2_drop > 0.25,
-              "v5.4.2 (J4): Single-counted canopy stomatal ET (no cool-sun wet-film boost), snow-sublimation release, z0h floor, & refresh parity");
+              "v5.4.2 (J4): Single-counted canopy stomatal ET, no reservoir-less 0.30 snow floor, z0h floor, & refresh parity");
     }
 }
 
@@ -3148,15 +3149,15 @@ void test_v542_single_count_s7a_retire_and_solstice(const echo::Grid& g60) {
                 }
             }
         }
-        // Snow-intercepted canopy sublimation still preserved (0.30 at sw=240, f_snow=1)
+        // Reservoir-less canopy snow-sublimation floor removed: frozen canopy (266 K) stays at physical 0.02
         const echo::Real c_sn = echo::surface::compute_canopy_beta_evap(
             echo::Real(0.40), echo::Real(0.28), true, echo::Real(240.0), true,
             echo::Real(266.0), sp4.theta_wilt, sp4.theta_fc, echo::Real(1.0));
         std::cout << "  [O1] Single-count exactness: bare_exact=" << bare_exact
                   << ", can_exact=" << can_exact << ", snow_subl_beta=" << std::fixed << std::setprecision(3)
                   << c_sn << "\n";
-        check(bare_exact && can_exact && std::abs(static_cast<double>(c_sn) - 0.30) < 1.0e-5,
-              "v5.4.2 (O1): compute_land_beta_evap & compute_canopy_beta_evap are strictly single-counted with snow sublimation intact");
+        check(bare_exact && can_exact && std::abs(static_cast<double>(c_sn) - 0.02) < 1.0e-5,
+              "v5.4.2 (O1): compute_land_beta_evap & compute_canopy_beta_evap are strictly single-counted without reservoir-less 0.30 snow floor");
     }
 
     // O2. DOY=172 Summer Solstice coupled 1D sanity across 5 CONUS biomes (single-count S7b soil moisture)
@@ -4459,6 +4460,289 @@ void test_caldas_247_nocturnal_qsoil() {
     }
 }
 
+// ============================================================================
+// (v) Canopy Stomatal Resistance r_c + Jarvis VPD, Snow-Forest Floor Removal,
+//     Closed Warm Snow-Forest Water Budget, 0-ULP Invariance, & 1:1 Refresh Parity
+// ============================================================================
+void test_canopy_stomatal_resistance_and_snow_forest_budget() {
+    std::cout << "\n[Test V] Canopy Stomatal Resistance r_c, Snow-Forest Water Budget Closure, 0-ULP Guards & Parity\n";
+
+    // V1. Direct unit check of canopy_stomatal_resistance + Jarvis VPD closure & selectivity
+    {
+        const echo::Real p_west = echo::Real(86000.0);
+        const echo::Real p_east = echo::Real(100000.0);
+        auto q_from_rh = [](double t_k, double p_pa, double rh) {
+            return static_cast<echo::Real>(rh) * echo::microphysics::qsat_from_es(
+                echo::microphysics::esat_liquid(static_cast<echo::Real>(t_k)), static_cast<echo::Real>(p_pa));
+        };
+        const double rc_west_con = static_cast<double>(echo::surface::canopy_stomatal_resistance(
+            echo::Real(279.0), echo::Real(277.0), q_from_rh(277.0, 86000.0, 0.38), p_west,
+            echo::Real(0.55), echo::Real(0.70), echo::Real(0.70), false));
+        const double rc_sierra   = static_cast<double>(echo::surface::canopy_stomatal_resistance(
+            echo::Real(289.0), echo::Real(286.0), q_from_rh(286.0, 81000.0, 0.31), echo::Real(81000.0),
+            echo::Real(0.58), echo::Real(0.68), echo::Real(0.68), false));
+        const double rc_shrub    = static_cast<double>(echo::surface::canopy_stomatal_resistance(
+            echo::Real(291.0), echo::Real(287.0), q_from_rh(287.0, 90000.0, 0.28), echo::Real(90000.0),
+            echo::Real(0.22), echo::Real(0.00), echo::Real(0.22), false));
+        const double rc_east_hi  = static_cast<double>(echo::surface::canopy_stomatal_resistance(
+            echo::Real(280.0), echo::Real(278.0), q_from_rh(278.0, 100000.0, 0.78), p_east,
+            echo::Real(0.20), echo::Real(0.65), echo::Real(0.36), false));
+        const double rc_sentinel = static_cast<double>(echo::surface::canopy_stomatal_resistance(
+            echo::Real(286.0), echo::Real(286.0), q_from_rh(286.0, 86000.0, 0.25), p_west,
+            echo::Real(-1.0), echo::Real(0.70), echo::Real(0.70), false));
+        // Monotonic VPD closure: drier air yields strictly larger r_c
+        const double rc_rh45 = static_cast<double>(echo::surface::canopy_stomatal_resistance(
+            echo::Real(282.0), echo::Real(282.0), q_from_rh(282.0, 86000.0, 0.45), p_west,
+            echo::Real(0.55), echo::Real(0.70), echo::Real(0.70), false));
+        const double rc_rh30 = static_cast<double>(echo::surface::canopy_stomatal_resistance(
+            echo::Real(282.0), echo::Real(282.0), q_from_rh(282.0, 86000.0, 0.30), p_west,
+            echo::Real(0.55), echo::Real(0.70), echo::Real(0.70), false));
+
+        // Coupled column selectivity: West conifer, Sierra Madre, Desert shrub suppressed while East high-RH untouched
+        auto run_regime = [&](int st, double q0, double gvf, double ffor, double sa, double rh,
+                              double t_air, double swd, double lwd, double z0l, double u1, double p_hpa) {
+            SurfaceV5Col c;
+            c.dz0_v = echo::Real(30.0);
+            c.soil_type_v = st;
+            c.gvf_v       = static_cast<echo::Real>(gvf);
+            c.forest_v    = static_cast<echo::Real>(ffor);
+            c.sa_v        = static_cast<echo::Real>(sa);
+            c.z0l_v       = static_cast<echo::Real>(z0l);
+            c.u1_v        = static_cast<echo::Real>(u1);
+            const double p_pa = p_hpa * 100.0;
+            const double pi1  = std::pow(p_pa / 100000.0, echo::phys::Rd / echo::phys::cp);
+            c.pi1_v  = static_cast<echo::Real>(pi1);
+            c.rho1_v = static_cast<echo::Real>(p_pa / (echo::phys::Rd * t_air));
+            c.th1_v  = static_cast<echo::Real>(t_air / pi1);
+            c.qv1_v  = q_from_rh(t_air, p_pa, rh);
+            c.swd_v  = static_cast<echo::Real>(swd);
+            c.swn_v  = static_cast<echo::Real>(swd * 0.84);
+            c.lwd_v  = static_cast<echo::Real>(lwd);
+            for (int l = 0; l < 4; ++l) {
+                c.qsoil[l] = static_cast<echo::Real>(q0);
+                c.tsoil[l] = static_cast<echo::Real>(t_air);
+            }
+            c.tskin_v = static_cast<echo::Real>(t_air);
+            c.tveg_v  = static_cast<echo::Real>(t_air);
+            for (int s = 0; s < 120; ++s) echo::surface::step_surface_column(c, 60.0);
+            return c;
+        };
+        auto c_wcon   = run_regime(3, 0.24, 0.55, 0.70, 0.35, 0.42, 277.0, 290.0, 250.0, 0.65, 3.8,  860.0);
+        auto c_sierra = run_regime(6, 0.24, 0.58, 0.68, 0.38, 0.31, 286.0, 480.0, 270.0, 0.65, 4.2,  810.0);
+        auto c_shrub  = run_regime(3, 0.18, 0.22, 0.00, 0.26, 0.28, 287.0, 520.0, 270.0, 0.10, 4.8,  900.0);
+        auto c_east   = run_regime(4, 0.34, 0.16, 0.65, 0.42, 0.78, 278.0, 210.0, 295.0, 0.55, 4.0, 1000.0);
+
+        std::cout << std::fixed << std::setprecision(1)
+                  << "  [V1] r_c(WCon/Sierra/Shrub/EastHi/Sent)=(" << rc_west_con << "/" << rc_sierra
+                  << "/" << rc_shrub << "/" << rc_east_hi << "/" << rc_sentinel
+                  << " s/m) | Col LE: WCon=" << c_wcon.lhfx_v << ", Sierra=" << c_sierra.lhfx_v
+                  << ", Shrub=" << c_shrub.lhfx_v << ", EastHi=" << c_east.lhfx_v << " W/m^2\n";
+        check(rc_west_con > 150.0 && rc_sierra > 300.0 && rc_shrub > 400.0 &&
+                  rc_east_hi == 0.0 && rc_sentinel == 0.0 && rc_rh30 > 2.0 * rc_rh45 &&
+                  c_wcon.lhfx_v > 35.0f && c_wcon.lhfx_v < 65.0f && c_wcon.hfx_v > c_wcon.lhfx_v &&
+                  c_sierra.lhfx_v > 75.0f && c_sierra.lhfx_v < 115.0f && c_sierra.hfx_v > c_sierra.lhfx_v &&
+                  c_shrub.lhfx_v > 25.0f && c_shrub.lhfx_v < 45.0f &&
+                  c_east.lhfx_v > 70.0f && c_east.lhfx_v < 85.0f,
+              "V1: Series canopy r_c & Jarvis VPD suppress West conifer/Sierra Madre/desert shrub while keeping East high-RH 0-ULP intact");
+    }
+
+    // V2. Closed water budget on warm sunlit snow-forest (f_snow >= 0.5 && t_veg > T0):
+    //     (a) unfrozen deep root zone (t_soil(0)<=T0, t_soil(1)>T0) debits q_soil(1) with exact mass conservation
+    //     (b) completely frozen root zone (t_soil(0,1)<=T0) shuts off canopy transpiration (0 phantom moisture!)
+    //     (c) wilting-point root zone shuts off canopy transpiration with zero water creation
+    {
+        auto make_snow_forest = [](double t_s0, double t_s1, double q0, double q1) {
+            SurfaceV5Col c;
+            c.dz0_v = echo::Real(30.0);
+            c.soil_type_v = 3;
+            c.gvf_v    = echo::Real(0.55);
+            c.forest_v = echo::Real(0.70);
+            c.sa_v     = echo::Real(0.36);
+            c.z0l_v    = echo::Real(0.65);
+            c.u1_v     = echo::Real(3.8);
+            c.swe_v    = echo::Real(65.0);
+            c.tsnow0_v = echo::Real(271.5);
+            c.tsnow1_v = echo::Real(272.0);
+            c.rhosn_v  = echo::Real(240.0);
+            c.snage_v  = echo::Real(3.5);
+            const double p_pa = 84000.0;
+            const double pi1  = std::pow(p_pa / 100000.0, echo::phys::Rd / echo::phys::cp);
+            c.pi1_v  = static_cast<echo::Real>(pi1);
+            c.rho1_v = static_cast<echo::Real>(p_pa / (echo::phys::Rd * 275.0));
+            c.th1_v  = static_cast<echo::Real>(275.0 / pi1);
+            const echo::Real qs_a = echo::microphysics::qsat_from_es(
+                echo::microphysics::esat_liquid(echo::Real(275.0)), static_cast<echo::Real>(p_pa));
+            c.qv1_v   = echo::Real(0.45) * qs_a;
+            c.swd_v   = echo::Real(320.0);
+            c.swn_v   = echo::Real(260.0);
+            c.lwd_v   = echo::Real(240.0);
+            c.tsoil[0] = static_cast<echo::Real>(t_s0);
+            c.tsoil[1] = static_cast<echo::Real>(t_s1);
+            c.tsoil[2] = static_cast<echo::Real>(t_s1 + 0.5);
+            c.tsoil[3] = static_cast<echo::Real>(t_s1 + 1.0);
+            c.qsoil[0] = static_cast<echo::Real>(q0);
+            c.qsoil[1] = static_cast<echo::Real>(q1);
+            c.qsoil[2] = static_cast<echo::Real>(q1);
+            c.qsoil[3] = static_cast<echo::Real>(q1);
+            c.tskin_v  = echo::Real(271.5);
+            c.tveg_v   = echo::Real(275.5);  // Sunlit conifer above T0!
+            return c;
+        };
+
+        // (a) Unfrozen layer-1 root zone under frozen topsoil: exact water balance
+        auto c_unfrz = make_snow_forest(272.2, 274.8, 0.26, 0.26);
+        const double m_tot_0 = static_cast<double>(c_unfrz.swe_v + c_unfrz.snliq_v) +
+                               100.0 * static_cast<double>(c_unfrz.qsoil[0]) +
+                               300.0 * static_cast<double>(c_unfrz.qsoil[1]);
+        double cum_atm_mm = 0.0;
+        for (int s = 0; s < 60; ++s) {
+            c_unfrz.last_snow_subl = 0.0;
+            const double q1_pre = static_cast<double>(c_unfrz.qsoil[1]);
+            echo::surface::step_surface_column(c_unfrz, 60.0);
+            const double dq1_step = (q1_pre - static_cast<double>(c_unfrz.qsoil[1])) * 300.0;
+            cum_atm_mm += c_unfrz.last_snow_subl + dq1_step;
+        }
+        const double m_tot_1 = static_cast<double>(c_unfrz.swe_v + c_unfrz.snliq_v) +
+                               c_unfrz.cum_snow_runoff +
+                               100.0 * static_cast<double>(c_unfrz.qsoil[0]) +
+                               300.0 * static_cast<double>(c_unfrz.qsoil[1]);
+        const double dq1_unfrz = (0.26 - static_cast<double>(c_unfrz.qsoil[1])) * 300.0;
+        const double mass_err_unfrz = std::abs((m_tot_0 - m_tot_1) - cum_atm_mm);
+
+        // (b) Completely frozen soil (t_soil0=271 K, t_soil1=272 K): ZERO canopy transpiration & exact SWE budget!
+        auto c_frz = make_snow_forest(271.0, 272.0, 0.26, 0.26);
+        const double swe_frz_0 = static_cast<double>(c_frz.swe_v);
+        double cum_lhfx_frz_mm = 0.0;
+        for (int s = 0; s < 60; ++s) {
+            echo::surface::step_surface_column(c_frz, 60.0);
+            // When canopy transpiration is strictly 0, ALL lhfx_land comes from snow ground sublimation (Ls)!
+            cum_lhfx_frz_mm += std::max(0.0, static_cast<double>(c_frz.lhfx_v)) * 60.0 / echo::phys::Ls;
+        }
+        const double dswe_frz = swe_frz_0 - static_cast<double>(c_frz.swe_v + c_frz.snliq_v) - c_frz.cum_snow_runoff;
+        const double frz_phantom_err = std::abs(dswe_frz - cum_lhfx_frz_mm);
+
+        // (c) Unfrozen soil at wilting point (q=0.07 <= theta_wilt=0.08): ZERO canopy transpiration!
+        auto c_wilt = make_snow_forest(274.5, 275.0, 0.07, 0.07);
+        const double swe_wilt_0 = static_cast<double>(c_wilt.swe_v);
+        double cum_lhfx_wilt_mm = 0.0;
+        for (int s = 0; s < 60; ++s) {
+            echo::surface::step_surface_column(c_wilt, 60.0);
+            cum_lhfx_wilt_mm += std::max(0.0, static_cast<double>(c_wilt.lhfx_v)) * 60.0 / echo::phys::Ls;
+        }
+        const double dswe_wilt = swe_wilt_0 - static_cast<double>(c_wilt.swe_v + c_wilt.snliq_v) - c_wilt.cum_snow_runoff;
+        const double wilt_phantom_err = std::abs(dswe_wilt - cum_lhfx_wilt_mm);
+
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [V2] Warm snow-forest budget: unfrz(Tveg=" << std::setprecision(2) << c_unfrz.tveg_v
+                  << " K, dq1=" << std::setprecision(4) << dq1_unfrz << " mm, mass_err="
+                  << std::scientific << std::setprecision(1) << mass_err_unfrz
+                  << " mm) | frz(Tveg=" << std::fixed << std::setprecision(2) << c_frz.tveg_v
+                  << " K, LE=" << std::setprecision(1) << c_frz.lhfx_v << " vs unfrz " << c_unfrz.lhfx_v
+                  << " W/m^2, phantom_err=" << std::scientific << std::setprecision(1) << frz_phantom_err
+                  << " mm) | wilt(q1=" << std::fixed << std::setprecision(3) << c_wilt.qsoil[1]
+                  << ", phantom_err=" << std::scientific << std::setprecision(1) << wilt_phantom_err << " mm)\n";
+        check(c_unfrz.tveg_v > echo::Real(273.5) && dq1_unfrz > 0.005 && mass_err_unfrz < 1.0e-4 &&
+                  c_frz.tveg_v > echo::Real(273.5) && c_frz.lhfx_v < c_unfrz.lhfx_v - 5.0f &&
+                  c_frz.qsoil[0] == echo::Real(0.26) && c_frz.qsoil[1] == echo::Real(0.26) &&
+                  frz_phantom_err < 1.0e-4 &&
+                  c_wilt.qsoil[0] == echo::Real(0.07) && c_wilt.qsoil[1] == echo::Real(0.07) &&
+                  wilt_phantom_err < 1.0e-4,
+              "V2: Warm sunlit snow-forest closes water budget via unfrozen root-zone debit & eliminates phantom moisture over frozen/wilted soil");
+    }
+
+    // V3. 0-ULP invariance (dew condensation, wet canopy, water/ice, bare soil) & 1:1 step(dt=0) <-> refresh parity
+    {
+        // (a) Dew condensation (qv1 > qs_sfc): exact 0-ULP invariance to r_c
+        const auto tf_dew_0 = echo::surface::compute_most_tile(
+            echo::Real(15.0), echo::Real(4.0), echo::Real(282.0), echo::Real(283.2), echo::Real(0.012),
+            echo::Real(1.20), echo::Real(100000.0), echo::Real(1.0),
+            echo::Real(280.0), echo::Real(0.65), echo::Real(0.05), echo::Real(0.35), false,
+            echo::Real(0.0), echo::Real(0.0), echo::Real(1.0), echo::Real(1.0), echo::Real(0.35));
+        const auto tf_dew_rc = echo::surface::compute_most_tile(
+            echo::Real(15.0), echo::Real(4.0), echo::Real(282.0), echo::Real(283.2), echo::Real(0.012),
+            echo::Real(1.20), echo::Real(100000.0), echo::Real(1.0),
+            echo::Real(280.0), echo::Real(0.65), echo::Real(0.05), echo::Real(0.35), false,
+            echo::Real(0.0), echo::Real(350.0), echo::Real(1.0), echo::Real(1.0), echo::Real(0.35));
+        const bool dew_0ulp = (tf_dew_0.lhfx == tf_dew_rc.lhfx) &&
+                              (tf_dew_0.q2 == tf_dew_rc.q2) &&
+                              (tf_dew_0.beta_eff == tf_dew_rc.beta_eff);
+
+        // (b) Fully wet canopy (beta_dew=1 -> f_dry=0): exact 0-ULP invariance to r_c
+        const auto tf_wet_0 = echo::surface::compute_most_tile(
+            echo::Real(15.0), echo::Real(4.0), echo::Real(285.0), echo::Real(285.5), echo::Real(0.003),
+            echo::Real(1.20), echo::Real(100000.0), echo::Real(1.0),
+            echo::Real(286.0), echo::Real(0.65), echo::Real(0.05), echo::Real(1.0), false,
+            echo::Real(0.0), echo::Real(0.0), echo::Real(0.0), echo::Real(1.0), echo::Real(0.35));
+        const auto tf_wet_rc = echo::surface::compute_most_tile(
+            echo::Real(15.0), echo::Real(4.0), echo::Real(285.0), echo::Real(285.5), echo::Real(0.003),
+            echo::Real(1.20), echo::Real(100000.0), echo::Real(1.0),
+            echo::Real(286.0), echo::Real(0.65), echo::Real(0.05), echo::Real(1.0), false,
+            echo::Real(0.0), echo::Real(350.0), echo::Real(0.0), echo::Real(1.0), echo::Real(0.35));
+        const bool wet_0ulp = (tf_wet_0.lhfx == tf_wet_rc.lhfx) &&
+                              (tf_wet_0.q2 == tf_wet_rc.q2) &&
+                              (tf_wet_0.beta_eff == tf_wet_rc.beta_eff);
+
+        // (c) Exact 1:1 step_surface_column(dt=0) <-> refresh_u10m_v10m_column parity across 6 regimes
+        struct ParityCase {
+            int st; double q0, gvf, ffor, sa, rh, t_air, swd, z0l, swe, ts0, ts1;
+        };
+        const ParityCase pcases[6] = {
+            {3, 0.24, 0.55, 0.70, 0.35, 0.42, 277.0, 290.0, 0.65,  0.0, 276.5, 277.5}, // West conifer
+            {6, 0.24, 0.58, 0.68, 0.38, 0.31, 286.0, 480.0, 0.65,  0.0, 285.0, 286.0}, // Sierra Madre
+            {3, 0.26, 0.55, 0.70, 0.36, 0.45, 275.0, 320.0, 0.65, 65.0, 272.2, 274.8}, // Warm snow-forest unfrozen
+            {3, 0.26, 0.55, 0.70, 0.36, 0.45, 275.0, 320.0, 0.65, 65.0, 271.0, 272.0}, // Warm snow-forest frozen
+            {3, 0.18, 0.22, 0.00, 0.26, 0.28, 287.0, 520.0, 0.10,  0.0, 286.0, 286.5}, // Desert shrub
+            {4, 0.34, 0.16, 0.65, 0.42, 0.78, 278.0, 210.0, 0.55,  0.0, 278.0, 279.0}, // East humid deciduous
+        };
+        double max_dt2 = 0.0, max_dq2 = 0.0, max_du10 = 0.0;
+        for (const auto& pc : pcases) {
+            SurfaceV5Col c;
+            c.dz0_v = echo::Real(30.0);
+            c.soil_type_v = pc.st;
+            c.gvf_v       = static_cast<echo::Real>(pc.gvf);
+            c.forest_v    = static_cast<echo::Real>(pc.ffor);
+            c.sa_v        = static_cast<echo::Real>(pc.sa);
+            c.z0l_v       = static_cast<echo::Real>(pc.z0l);
+            c.u1_v        = echo::Real(4.2);
+            c.swe_v       = static_cast<echo::Real>(pc.swe);
+            if (pc.swe > 0.0) {
+                c.tsnow0_v = echo::Real(271.5); c.tsnow1_v = echo::Real(272.0);
+                c.rhosn_v  = echo::Real(240.0); c.snage_v  = echo::Real(3.5);
+            }
+            c.th1_v = static_cast<echo::Real>(pc.t_air);
+            const echo::Real qs_a = echo::microphysics::qsat_from_es(
+                echo::microphysics::esat_liquid(static_cast<echo::Real>(pc.t_air)), echo::Real(100000.0));
+            c.qv1_v = static_cast<echo::Real>(pc.rh) * qs_a;
+            c.swd_v = static_cast<echo::Real>(pc.swd);
+            c.swn_v = static_cast<echo::Real>(pc.swd * 0.84);
+            c.lwd_v = echo::Real(265.0);
+            c.tsoil[0] = static_cast<echo::Real>(pc.ts0);
+            c.tsoil[1] = static_cast<echo::Real>(pc.ts1);
+            c.tsoil[2] = static_cast<echo::Real>(pc.ts1 + 0.5);
+            c.tsoil[3] = static_cast<echo::Real>(pc.ts1 + 1.0);
+            for (int l = 0; l < 4; ++l) c.qsoil[l] = static_cast<echo::Real>(pc.q0);
+            c.tskin_v = static_cast<echo::Real>(pc.swe > 0.0 ? 271.5 : pc.t_air);
+            c.tveg_v  = static_cast<echo::Real>(pc.t_air + 1.0);
+            for (int s = 0; s < 30; ++s) echo::surface::step_surface_column(c, 60.0);
+            echo::surface::step_surface_column(c, 0.0);
+            const double t2_s  = static_cast<double>(c.t2_v);
+            const double q2_s  = static_cast<double>(c.q2_v) * 1000.0;
+            const double u10_s = static_cast<double>(c.u10_v);
+            echo::surface::refresh_u10m_v10m_column(c);
+            max_dt2  = std::max(max_dt2,  std::abs(static_cast<double>(c.t2_v) - t2_s));
+            max_dq2  = std::max(max_dq2,  std::abs(static_cast<double>(c.q2_v) * 1000.0 - q2_s));
+            max_du10 = std::max(max_du10, std::abs(static_cast<double>(c.u10_v) - u10_s));
+        }
+
+        std::cout << std::scientific << std::setprecision(1)
+                  << "  [V3] 0-ULP guards: dew=" << dew_0ulp << ", wet_canopy=" << wet_0ulp
+                  << " | 6-regime refresh parity: max|dT2|=" << max_dt2
+                  << " K, max|dQ2|=" << max_dq2 << " g/kg, max|dU10|=" << max_du10 << " m/s\n" << std::fixed;
+        check(dew_0ulp && wet_0ulp && max_dt2 < 1.0e-3 && max_dq2 < 1.0e-3 && max_du10 < 1.0e-3,
+              "V3: Dew condensation & wet-canopy 0-ULP invariance plus exact 1:1 step(dt=0) <-> refresh parity across all 6 regimes");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -4493,6 +4777,7 @@ int main(int argc, char* argv[]) {
         test_surface_refresh_z0veg_and_fresnel_albedo();
         test_bare_soil_resistance_and_nocturnal_skin();
         test_caldas_247_nocturnal_qsoil();
+        test_canopy_stomatal_resistance_and_snow_forest_budget();
 
         std::cout << "\n=== Surface V5 Summary: " << g_pass << " passed, " << g_fail << " failed ===\n";
     }

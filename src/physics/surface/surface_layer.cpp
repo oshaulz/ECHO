@@ -75,6 +75,7 @@ struct CGridSurfaceColumn {
     ECHO_INLINE Real lake_depth() const  { return v_lake_depth(j, i); }
     ECHO_INLINE int  soil_type() const   { return v_soil_type(j, i); }
     ECHO_INLINE Real q_soil0() const     { return v_q_soil(e, 0, j, i); }
+    ECHO_INLINE Real q_soil(int l) const { return v_q_soil(e, l, j, i); }
     ECHO_INLINE Real& q_soil(int l)      { return v_q_soil(e, l, j, i); }
     ECHO_INLINE Real sst() const         { return v_sst(j, i); }
     ECHO_INLINE Real ice_frac() const    { return v_ice_frac(j, i); }
@@ -143,6 +144,7 @@ struct CGridSurfaceRefreshColumn {
     ECHO_INLINE Real lake_depth() const  { return v_lake_depth(j, i); }
     ECHO_INLINE int  soil_type() const   { return v_soil_type(j, i); }
     ECHO_INLINE Real q_soil0() const     { return v_q_soil(e, 0, j, i); }
+    ECHO_INLINE Real q_soil(int l) const { return v_q_soil(e, l, j, i); }
     ECHO_INLINE Real sst() const         { return v_sst(j, i); }
     ECHO_INLINE Real ice_frac() const    { return v_ice_frac(j, i); }
     ECHO_INLINE Real snow_swe() const    { return v_snow_swe(e, j, i); }

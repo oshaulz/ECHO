@@ -352,7 +352,7 @@ struct ForecastAbiIr103Context {
                                       double ts_k, double em_sfc, double zen_deg) const {
         const double kNu13   = 966.18;
         const double kCont13 = 0.76;
-        const double kLcfM   = 2000.0;
+        const double kLcfM   = static_cast<double>(radiation::CLOUD_OVERLAP_DECORR_M);
         const double eps_v   = double(phys::eps_v);
         const double k_h2o[2] = {0.0012, 0.012};
         const double k_dry[2] = {1.0e-6, 6.0e-6};
