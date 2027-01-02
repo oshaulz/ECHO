@@ -788,7 +788,8 @@ public:
                      const Grid& grid,
                      const ReferenceState& ref,
                      const State& state,
-                     ensemble::EnsembleDiagnostics& diag);
+                     ensemble::EnsembleDiagnostics& diag,
+                     bool skip_diag_compute = false);
 
     ForecastCompression active_compression() const { return active_compress_; }
     OutputProfile active_out_profile() const { return out_profile_; }

@@ -8940,6 +8940,74 @@ int main(int argc, char* argv[]) {
                               "v5.4.3 (18H-3): LH-IAU dries 19 dBZ warm storm & 28 dBZ cold core over clear air while protecting 19 dBZ cold stratiform cloud (T<258 K)");
                     }
 
+                    // (18H-4) OutputProfile::Subhourly 15-min lean 6-var NetCDF-4 writer (n_ens=2 exercises ens guard too)
+                    {
+                        const std::string sh_nc = "/tmp/echo_test_subhourly_15m.nc";
+                        echo::GridConfig shcfg;
+                        shcfg.nx = 6; shcfg.ny = 6; shcfg.nz = 8; shcfg.ng = 3; shcfg.n_ens = 2;
+                        shcfg.dx = 2000.0; shcfg.dy = 2000.0; shcfg.z_top = 8000.0;
+                        echo::Grid shg(shcfg);
+                        echo::ReferenceState shr(shg);
+                        shr.init_constant_N(shg, 288.0, 0.01);
+                        echo::State shs(shcfg);
+                        shs.init_moisture_from_ref(shr);
+                        shs.sfc.init_defaults(288.0f, 288.0f);
+                        Kokkos::deep_copy(shs.sfc.t2m, echo::Real(287.5));
+                        Kokkos::deep_copy(shs.sfc.q2m, echo::Real(0.0085));
+                        Kokkos::deep_copy(shs.sfc.u10m, echo::Real(9.0));
+                        Kokkos::deep_copy(shs.sfc.v10m, echo::Real(-4.0));
+                        echo::ensemble::EnsembleDiagnostics shd(shcfg);
+                        echo::io::CaseMetadata sh_meta{};
+                        sh_meta.valid_time_utc = "2026-12-28T03:00:00Z";
+                        sh_meta.source_model   = "ECMWF_IFS_0p1";
+
+                        echo::io::ForecastWriter sh_writer;
+                        echo::io::ForecastWriterOptions sh_opts{};
+                        sh_opts.out_profile   = echo::OutputProfile::Subhourly;
+                        sh_opts.members_mode  = echo::MembersExportMode::None;
+                        sh_opts.compress      = echo::ForecastCompression::Deflate;
+                        sh_opts.sync_interval = 1;
+                        const bool ok_sh = sh_writer.create(sh_nc, sh_meta, shg, shs, sh_opts) &&
+                                           sh_writer.append_step(0.0, shg, shr, shs, shd) &&
+                                           sh_writer.append_step(900.0, shg, shr, shs, shd) &&
+                                           sh_writer.append_step(1800.0, shg, shr, shs, shd);
+                        sh_writer.close();
+
+                        int ncid = -1;
+                        bool vars_ok = false;
+                        size_t nt_read = 0;
+                        double t_vals[3] = {-1.0, -1.0, -1.0};
+                        float gust0 = -1.0f, pwat0 = -1.0f, psfc0 = -1.0f;
+                        if (ok_sh && nc_open(sh_nc.c_str(), NC_NOWRITE, &ncid) == NC_NOERR) {
+                            int tid = -1;
+                            nc_inq_dimid(ncid, "time", &tid);
+                            nc_inq_dimlen(ncid, tid, &nt_read);
+                            int vid = -1;
+                            auto has_var = [&](const char* nm) { return nc_inq_varid(ncid, nm, &vid) == NC_NOERR; };
+                            vars_ok = has_var("t2m_mean") && has_var("q2m_mean") && has_var("p_sfc_mean") &&
+                                      has_var("dbz_comp_mean") && has_var("pwat_mm_mean") && has_var("gust_10m_mean") &&
+                                      !has_var("bt_ir103_mean") && !has_var("uh_2_5_mean") && !has_var("olr_mean") &&
+                                      !has_var("u500_mean");
+                            if (nt_read == 3 && nc_inq_varid(ncid, "time_s", &vid) == NC_NOERR) {
+                                nc_get_var_double(ncid, vid, t_vals);
+                            }
+                            const size_t st0[3] = {0, 2, 2}, ct0[3] = {1, 1, 1};
+                            if (nc_inq_varid(ncid, "gust_10m_mean", &vid) == NC_NOERR) nc_get_vara_float(ncid, vid, st0, ct0, &gust0);
+                            if (nc_inq_varid(ncid, "pwat_mm_mean", &vid) == NC_NOERR)  nc_get_vara_float(ncid, vid, st0, ct0, &pwat0);
+                            if (nc_inq_varid(ncid, "p_sfc_mean", &vid) == NC_NOERR)    nc_get_vara_float(ncid, vid, st0, ct0, &psfc0);
+                            nc_close(ncid);
+                        }
+                        std::remove(sh_nc.c_str());
+                        check(ok_sh && vars_ok && nt_read == 3 &&
+                                  std::abs(t_vals[0] - 0.0) < 1e-6 &&
+                                  std::abs(t_vals[1] - 900.0) < 1e-6 &&
+                                  std::abs(t_vals[2] - 1800.0) < 1e-6 &&
+                                  std::isfinite(gust0) && gust0 >= 0.0f &&
+                                  std::isfinite(pwat0) && pwat0 >= 0.0f &&
+                                  std::isfinite(psfc0) && psfc0 > 50000.0f,
+                              "(18H-4): OutputProfile::Subhourly writes 6 lean 15-min fields (t2m,q2m,p_sfc,dbz_comp,pwat,gust_10m) and omits hourly-only vars");
+                    }
+
                     // ---------------------------------------------------------
                     // (18I-1) Cold-only stratiform LH-IAU (strat_qv_cold_only)
                     // ---------------------------------------------------------

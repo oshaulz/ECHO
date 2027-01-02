@@ -321,6 +321,34 @@ CMAP_MESONET_IR = _build_cmap_from_value_stops("mesonet_ir", MESONET_IR_DOMAIN_K
 CMAP_MESONET_DIFF_T = _build_cmap_from_rel_stops("mesonet_rdbu_rev", MESONET_RDBU_REV_STOPS_REL)
 CMAP_MESONET_DIFF_TD = _build_cmap_from_rel_stops("mesonet_puor", MESONET_PUOR_STOPS_REL)
 
+# Meteorological PWAT (0..60 mm) & Instantaneous 10 m Surface Wind Gust (0..75 mph / 0..35 m/s) colormaps
+MESONET_PWAT_DOMAIN_MM: tuple[float, float] = (0.0, 60.0)
+MESONET_PWAT_STOPS_MM: list[tuple[float, tuple[int, int, int]]] = [
+    (0.0,  (242, 238, 228)),
+    (8.0,  (212, 224, 198)),
+    (16.0, (148, 206, 184)),
+    (24.0, (64,  176, 196)),
+    (34.0, (32,  118, 196)),
+    (44.0, (62,  64,  178)),
+    (52.0, (132, 46,  166)),
+    (60.0, (214, 52,  148)),
+]
+CMAP_MESONET_PWAT = _build_cmap_from_value_stops("mesonet_pwat", MESONET_PWAT_DOMAIN_MM, MESONET_PWAT_STOPS_MM)
+
+MESONET_GUST_DOMAIN_MPH: tuple[float, float] = (0.0, 75.0)
+MESONET_GUST_STOPS_MPH: list[tuple[float, tuple[int, int, int]]] = [
+    (0.0,  (241, 245, 249)),
+    (12.0, (186, 214, 238)),
+    (22.0, (96,  178, 204)),
+    (30.0, (74,  196, 126)),
+    (38.0, (238, 216, 62)),
+    (46.0, (246, 146, 36)),
+    (58.0, (220, 38,  38)),
+    (68.0, (172, 24,  122)),
+    (75.0, (236, 72,  214)),
+]
+CMAP_MESONET_GUST = _build_cmap_from_value_stops("mesonet_gust", MESONET_GUST_DOMAIN_MPH, MESONET_GUST_STOPS_MPH)
+
 
 # =============================================================================
 # Thermodynamic Physics & Verification Metrics (Zero SciPy Dependency)
@@ -2665,8 +2693,8 @@ def render_comparison_frame(
     uh_alpha_hi: float = 35.0,
     spc_reports_cum: list[dict[str, Any]] | None = None,
 ) -> np.ndarray:
-    """Render one publication-grade frame (1 panel for ir13_sim, 2 panels default, or 3 with --show-diff) -> uint8 RGB."""
-    if var_key == "ir13_sim":
+    """Render one publication-grade frame (1 panel for ir13_sim/pwat/gust, 2 panels default, or 3 with --show-diff) -> uint8 RGB."""
+    if var_key in ("ir13_sim", "pwat", "gust"):
         n_panels = 1
     elif show_diff and var_key in ("t2m", "td2m", "ir13"):
         n_panels = 3
@@ -2692,10 +2720,13 @@ def render_comparison_frame(
     time_str = f"Valid {valid_utc.strftime('%Y-%m-%d %H:%MZ')}  ({lead_str})" if valid_utc is not None else lead_str
 
     u_sym = "°F" if units.upper() == "F" else "°C"
+    gust_u = "mph" if units.upper() == "F" else "m/s"
     var_titles = {
         "t2m":      f"2 m Temperature ({u_sym}) — ECHO vs NOAA {obs_source_label}",
         "td2m":     f"2 m Dewpoint ({u_sym}) — ECHO vs NOAA {obs_source_label}",
         "refl":     "Composite Reflectivity (dBZ) — ECHO vs NOAA MRMS",
+        "pwat":     "Precipitable Water (mm)",
+        "gust":     f"Instantaneous 10 m Surface Wind Gusts ({gust_u})",
         "uh":       "Updraft Helicity Swath vs NOAA MRMS Mid-Level Rotation Track + SPC Reports",
         "ir13":     f"Simulated GOES Band 13 (10.3 µm Clean IR, °C) — ECHO vs {obs_source_label}",
         "ir13_sim": "Simulated GOES Band 13 (10.3 µm Clean IR, °C)",
@@ -3045,6 +3076,55 @@ def render_comparison_frame(
         cb.set_label(cb_label, fontsize=8.8, color="#1e293b", labelpad=3)
         cb.ax.tick_params(labelsize=8.0, colors="#334155")
 
+    elif var_key == "pwat":
+        pw_bg = "#eef2f6"
+        cmap_main = CMAP_MESONET_PWAT.with_extremes(bad=pw_bg)
+        vmin, vmax = MESONET_PWAT_DOMAIN_MM
+        ticks = [0, 5, 10, 15, 20, 25, 30, 40, 50, 60]
+        cb_label = "Total Column Precipitable Water (mm)"
+
+        _draw_base_map(axes[0], vg, map_layers, spc_features, land_mask_view, bg_color=pw_bg, show_spc=False)
+        axes[0].imshow(echo_field, origin="lower", extent=extent, cmap=cmap_main, vmin=vmin, vmax=vmax, interpolation="bilinear", zorder=2)
+        emax = float(np.nanmax(echo_field)) if np.any(np.isfinite(echo_field)) else float("nan")
+        axes[0].set_title("ECHO Forecast — Precipitable Water (PWAT)", fontsize=10.5, fontweight="bold", color="#0f172a", pad=5)
+        if np.isfinite(emax):
+            _draw_badge(axes[0], f"Max PWAT: {emax:.1f} mm", loc="upper right")
+
+        cax = fig.add_axes([0.12, 0.068, 0.76, 0.024])
+        sm = plt.cm.ScalarMappable(norm=Normalize(vmin=vmin, vmax=vmax), cmap=cmap_main)
+        sm.set_array([])
+        cb = fig.colorbar(sm, cax=cax, orientation="horizontal", ticks=ticks)
+        cb.set_label(cb_label, fontsize=8.8, color="#1e293b", labelpad=3)
+        cb.ax.tick_params(labelsize=8.0, colors="#334155")
+
+    elif var_key == "gust":
+        g_bg = "#eef2f6"
+        cmap_main = CMAP_MESONET_GUST.with_extremes(bad=g_bg)
+        if units.upper() == "F":
+            vmin, vmax = MESONET_GUST_DOMAIN_MPH
+            ticks = [0, 10, 20, 30, 40, 50, 58, 70]
+            cb_label = "Instantaneous 10 m Surface Wind Gust (mph; 58 mph = NWS Severe)"
+            g_sym = "mph"
+        else:
+            vmin, vmax = (0.0, 35.0)
+            ticks = [0, 5, 10, 15, 20, 26, 30, 35]
+            cb_label = "Instantaneous 10 m Surface Wind Gust (m/s; 26 m/s = Severe)"
+            g_sym = "m/s"
+
+        _draw_base_map(axes[0], vg, map_layers, spc_features, land_mask_view, bg_color=g_bg, show_spc=False)
+        axes[0].imshow(echo_field, origin="lower", extent=extent, cmap=cmap_main, vmin=vmin, vmax=vmax, interpolation="bilinear", zorder=2)
+        emax = float(np.nanmax(echo_field)) if np.any(np.isfinite(echo_field)) else float("nan")
+        axes[0].set_title(f"ECHO Forecast — Instantaneous 10 m Surface Wind Gusts ({g_sym})", fontsize=10.5, fontweight="bold", color="#0f172a", pad=5)
+        if np.isfinite(emax):
+            _draw_badge(axes[0], f"Peak Gust: {emax:.1f} {g_sym}", loc="upper right")
+
+        cax = fig.add_axes([0.12, 0.068, 0.76, 0.024])
+        sm = plt.cm.ScalarMappable(norm=Normalize(vmin=vmin, vmax=vmax), cmap=cmap_main)
+        sm.set_array([])
+        cb = fig.colorbar(sm, cax=cax, orientation="horizontal", ticks=ticks)
+        cb.set_label(cb_label, fontsize=8.8, color="#1e293b", labelpad=3)
+        cb.ax.tick_params(labelsize=8.0, colors="#334155")
+
     rgb = _fig_to_rgb(fig)
     plt.close(fig)
     return rgb
@@ -3059,12 +3139,14 @@ def export_echo_mp4s(
     forecast_nc: str | Path,
     out_dir: str | Path,
     cache_dir: str | Path,
+    subhourly_nc: str | Path | None = None,
     init_utc: str | datetime | None = None,
     vars_list: list[str] | None = None,
     zooms_list: list[str] | None = None,
     units: str = "F",
     show_diff: bool = False,
     fps: float = 2.0,
+    subhourly_fps: float | None = None,
     dpi: int = 150,
     crf: int = 18,
     max_workers: int = 6,
@@ -3076,374 +3158,539 @@ def export_echo_mp4s(
     save_previews: bool = True,
     version_label: str = DEFAULT_VERSION_LABEL,
 ) -> dict[str, Any]:
-    """Run full ECHO -> RTMA/MRMS/SPC comparison MP4 export pipeline."""
+    """Run full ECHO -> RTMA/MRMS/SPC comparison MP4 export pipeline (with optional 15-min subhourly stream)."""
     out_path = Path(out_dir).resolve()
     out_path.mkdir(parents=True, exist_ok=True)
     cache_path = Path(cache_dir).resolve()
     cache_path.mkdir(parents=True, exist_ok=True)
     repo_root = Path(__file__).resolve().parent.parent
 
-    req_vars = [v.strip().lower() for v in (vars_list or ["t2m", "td2m", "refl", "uh", "ir13", "ir13_sim"]) if v.strip()]
+    req_vars = [v.strip().lower() for v in (vars_list or ["t2m", "td2m", "refl", "pwat", "gust", "uh", "ir13", "ir13_sim"]) if v.strip()]
     req_zooms = [z.strip() for z in (zooms_list or ["spc", "full"]) if z.strip()]
     units = "C" if units.strip().upper().startswith("C") else "F"
     ver_prefix = _format_echo_version_label(version_label)
+
+    # Resolve optional 15-min subhourly NetCDF ('auto' checks sibling *_subhourly.nc next to forecast_nc)
+    sh_path: Path | None = None
+    if subhourly_nc is not None and str(subhourly_nc).strip().lower() not in ("", "none", "off"):
+        if str(subhourly_nc).strip().lower() == "auto":
+            fc_p = Path(forecast_nc)
+            cand = fc_p.with_name(fc_p.name.replace("_forecast.nc", "_subhourly.nc"))
+            if cand != fc_p and cand.exists():
+                sh_path = cand
+            elif (fc_p.parent / "echo_v544_subhourly.nc").exists():
+                sh_path = fc_p.parent / "echo_v544_subhourly.nc"
+        else:
+            cand = Path(subhourly_nc)
+            if cand.exists():
+                sh_path = cand
 
     print("=" * 72, flush=True)
     print(f"  {ver_prefix} -> H.264 MP4 Comparison Exporter (RTMA + MRMS + GOES-19 + SPC)", flush=True)
     print("=" * 72, flush=True)
 
+    SUBHOURLY_ELIGIBLE = {"t2m", "td2m", "refl", "pwat", "gust"}
+    sh_ds_ctx = ForecastDataset(sh_path) if sh_path is not None else None
     with ForecastDataset(forecast_nc) as ds:
-        lat = ds.read_array("lat")
-        lon = ds.read_array("lon")
-        lon = np.where(lon > 180.0, lon - 360.0, lon).astype(np.float32)
-        h_topo = ds.read_array("h_topo") if ds.has_var("h_topo") else None
-        land_mask = ds.read_array("land_mask") if ds.has_var("land_mask") else None
-        times_s = ds.read_times_s()
-        ny, nx = lat.shape
+        sh_ds = sh_ds_ctx.__enter__() if sh_ds_ctx is not None else None
+        try:
+            lat = ds.read_array("lat")
+            lon = ds.read_array("lon")
+            lon = np.where(lon > 180.0, lon - 360.0, lon).astype(np.float32)
+            h_topo = ds.read_array("h_topo") if ds.has_var("h_topo") else None
+            land_mask = ds.read_array("land_mask") if ds.has_var("land_mask") else None
+            times_s = ds.read_times_s()
+            ny, nx = lat.shape
 
-        if isinstance(init_utc, datetime):
-            init_dt: datetime | None = init_utc.astimezone(timezone.utc)
-        elif isinstance(init_utc, str) and init_utc.strip():
-            init_dt = parse_utc(init_utc)
-        else:
-            init_dt = ds.infer_init_utc()
-
-        t_indices = list(range(0, len(times_s), max(1, int(step_stride))))
-        valid_times = [init_dt + timedelta(seconds=float(times_s[ti])) for ti in t_indices] if init_dt is not None else []
-        drive_target = resolve_drive_dir(drive_dir, init_dt)
-
-        # Resolve ECHO forecast variable names
-        v_t2m = ds.find_var(("t2m_mean", "t2m", "T2M", "tmp2m"))
-        v_td2m = ds.find_var(("td2m_mean", "td2m", "dpt2m_mean", "dpt2m"))
-        v_q2m = ds.find_var(("q2m_mean", "q2m", "Q2M", "spfh2m"))
-        v_psfc = ds.find_var(("psfc_mean", "p_sfc_mean", "p_sfc", "psfc", "PSFC"))
-        v_refl = ds.find_var(("dbz_comp_mean", "dbz_comp_pmm", "dbz_comp_max", "dbz_comp", "refl_comp", "refc"))
-        v_uh = ds.find_var(("swath_uh_2_5_max", "uh_2_5_mean", "uh_max", "uh_2_5km", "uh_2_5", "uh", "mxuphl_2_5km"))
-        v_wmax = ds.find_var(("swath_w_up_max", "w_max", "w_up_max"))
-        v_ir13 = ds.find_var(("bt_ir103_mean", "bt_ir103", "bt_ir13_mean", "bt_ir13", "ir13_bt_mean", "abi_c13_bt"))
-
-        p0_ref = float(ds.global_attrs.get("p_sfc_ref", 101325.0))
-        psfc_topo = estimate_psfc_pa_from_topo(h_topo, (ny, nx), p0_pa=p0_ref)
-        q2m_units = ds.var_units(v_q2m) if v_q2m else ""
-
-        print(f"  Forecast NC : {forecast_nc} ({ds._backend}, {ny}x{nx}, {len(t_indices)} frames)", flush=True)
-        print(f"  Init UTC    : {init_dt.strftime('%Y-%m-%dT%H:%M:%SZ') if init_dt else 'Unknown (relative lead only)'}", flush=True)
-        print(f"  Variables   : t2m={v_t2m}, td2m={v_td2m or f'Bolton({v_q2m})'}, refl={v_refl}, uh={v_uh or v_wmax or 'refl>=40dBZ'}, ir13={v_ir13 or 'missing (skip)'}", flush=True)
-        print(f"  Requested   : vars={req_vars}  zooms={req_zooms}  units={units}  fps={fps}  dpi={dpi}", flush=True)
-        print(f"  Drive Sync  : {drive_target if drive_target else 'disabled'}", flush=True)
-
-        # 1. Fetch SPC Day 1 Outlook & Storm Reports (once, shared across all zooms/videos)
-        spc_features: list[dict[str, Any]] = []
-        spc_reports: list[dict[str, Any]] = []
-        spc_date: datetime | None = None
-        if spc_date_override:
-            spc_date = datetime.strptime(spc_date_override.strip(), "%Y%m%d").replace(hour=12, tzinfo=timezone.utc)
-        elif valid_times:
-            spc_date = infer_spc_convective_date(valid_times)
-
-        if spc_date is not None:
-            if not offline:
-                print(f"\n[1/4] Fetching SPC Day 1 Outlook & Storm Reports for {spc_date.strftime('%Y-%m-%d')}...", flush=True)
-                gj = fetch_spc_day1_outlook(spc_date, cache_path)
-                spc_features = parse_spc_outlook_features(gj)
-                spc_reports = fetch_spc_storm_reports(spc_date, cache_path)
+            if isinstance(init_utc, datetime):
+                init_dt: datetime | None = init_utc.astimezone(timezone.utc)
+            elif isinstance(init_utc, str) and init_utc.strip():
+                init_dt = parse_utc(init_utc)
             else:
-                # Offline mode still reads any pre-cached SPC files cleanly
-                cached_gj = cache_path / "spc" / f"day1otlk_{spc_date.strftime('%Y%m%d')}_cat.geojson"
-                if cached_gj.exists():
-                    try:
-                        spc_features = parse_spc_outlook_features(json.loads(cached_gj.read_text(encoding="utf-8")))
-                    except Exception:
-                        pass
-                cached_rpts = cache_path / "spc" / f"{spc_date.strftime('%y%m%d')}_rpts_filtered.csv"
-                if cached_rpts.exists():
-                    try:
-                        spc_reports = parse_spc_reports_csv(cached_rpts.read_text(encoding="utf-8", errors="ignore"), spc_date)
-                    except Exception:
-                        pass
-            if spc_features or spc_reports:
+                init_dt = ds.infer_init_utc()
+
+            t_indices = list(range(0, len(times_s), max(1, int(step_stride))))
+            valid_times = [init_dt + timedelta(seconds=float(times_s[ti])) for ti in t_indices] if init_dt is not None else []
+            drive_target = resolve_drive_dir(drive_dir, init_dt)
+
+            sh_times_s = sh_ds.read_times_s() if sh_ds is not None else np.array([], dtype=np.float64)
+            sh_t_indices = list(range(0, len(sh_times_s), max(1, int(step_stride)))) if sh_ds is not None else []
+            sh_valid_times = (
+                [init_dt + timedelta(seconds=float(sh_times_s[ti])) for ti in sh_t_indices]
+                if (sh_ds is not None and init_dt is not None)
+                else []
+            )
+            # Auto-scale subhourly playback FPS to keep the same forecast-hours/sec pace as hourly videos
+            if subhourly_fps is not None:
+                eff_sh_fps = float(subhourly_fps)
+            elif len(times_s) >= 2 and len(sh_times_s) >= 2:
+                hr_dt = max(1.0, float(times_s[1] - times_s[0]))
+                sh_dt = max(1.0, float(sh_times_s[1] - sh_times_s[0]))
+                ratio = max(1.0, round(hr_dt / sh_dt))
+                eff_sh_fps = min(10.0, float(fps) * ratio)
+            else:
+                eff_sh_fps = float(fps)
+
+            # Resolve ECHO forecast variable names (hourly + optional subhourly)
+            def _resolve_vars(dso: ForecastDataset) -> dict[str, str | None]:
+                return {
+                    "t2m":  dso.find_var(("t2m_mean", "t2m", "T2M", "tmp2m")),
+                    "td2m": dso.find_var(("td2m_mean", "td2m", "dpt2m_mean", "dpt2m")),
+                    "q2m":  dso.find_var(("q2m_mean", "q2m", "Q2M", "spfh2m")),
+                    "psfc": dso.find_var(("psfc_mean", "p_sfc_mean", "p_sfc", "psfc", "PSFC")),
+                    "refl": dso.find_var(("dbz_comp_mean", "dbz_comp_pmm", "dbz_comp_max", "dbz_comp", "refl_comp", "refc")),
+                    "pwat": dso.find_var(("pwat_mm_mean", "pwat_mean", "pwat", "PWAT")),
+                    "gust": dso.find_var(("gust_10m_mean", "gust_mean", "gust_10m", "GUST")),
+                    "uh":   dso.find_var(("swath_uh_2_5_max", "uh_2_5_mean", "uh_max", "uh_2_5km", "uh_2_5", "uh", "mxuphl_2_5km")),
+                    "wmax": dso.find_var(("swath_w_up_max", "w_max", "w_up_max")),
+                    "ir13": dso.find_var(("bt_ir103_mean", "bt_ir103", "bt_ir13_mean", "bt_ir13", "ir13_bt_mean", "abi_c13_bt")),
+                }
+
+            hr_vars = _resolve_vars(ds)
+            sh_vars = _resolve_vars(sh_ds) if sh_ds is not None else {}
+
+            def _has_vkey(vmap: dict[str, str | None], vkey: str) -> bool:
+                if vkey == "t2m":
+                    return vmap.get("t2m") is not None
+                if vkey == "td2m":
+                    return (vmap.get("td2m") is not None) or (vmap.get("q2m") is not None)
+                if vkey == "refl":
+                    return vmap.get("refl") is not None
+                if vkey == "pwat":
+                    return vmap.get("pwat") is not None
+                if vkey == "gust":
+                    return vmap.get("gust") is not None
+                if vkey == "uh":
+                    return (vmap.get("uh") is not None) or (vmap.get("wmax") is not None) or (vmap.get("refl") is not None)
+                if vkey in ("ir13", "ir13_sim"):
+                    return vmap.get("ir13") is not None
+                return False
+
+            def _use_subhourly(vkey: str) -> bool:
+                return (
+                    sh_ds is not None
+                    and len(sh_t_indices) > 0
+                    and (vkey in SUBHOURLY_ELIGIBLE)
+                    and _has_vkey(sh_vars, vkey)
+                )
+
+            v_t2m = hr_vars["t2m"]
+            v_td2m = hr_vars["td2m"]
+            v_q2m = hr_vars["q2m"]
+            v_refl = hr_vars["refl"]
+            v_uh = hr_vars["uh"]
+            v_wmax = hr_vars["wmax"]
+            v_ir13 = hr_vars["ir13"]
+
+            p0_ref = float(ds.global_attrs.get("p_sfc_ref", 101325.0))
+            psfc_topo = estimate_psfc_pa_from_topo(h_topo, (ny, nx), p0_pa=p0_ref)
+            q2m_units_hr = ds.var_units(v_q2m) if v_q2m else ""
+            q2m_units_sh = sh_ds.var_units(sh_vars["q2m"]) if (sh_ds is not None and sh_vars.get("q2m")) else ""
+
+            print(f"  Forecast NC : {forecast_nc} ({ds._backend}, {ny}x{nx}, {len(t_indices)} frames @ {fps:g} fps)", flush=True)
+            if sh_ds is not None:
+                print(f"  Subhourly NC: {sh_path} ({sh_ds._backend}, {len(sh_t_indices)} frames @ {eff_sh_fps:g} fps)", flush=True)
+            print(f"  Init UTC    : {init_dt.strftime('%Y-%m-%dT%H:%M:%SZ') if init_dt else 'Unknown (relative lead only)'}", flush=True)
+            print(
+                f"  Variables   : t2m={v_t2m}, td2m={v_td2m or f'Bolton({v_q2m})'}, refl={v_refl}, "
+                f"pwat={sh_vars.get('pwat') or hr_vars['pwat']}, gust={sh_vars.get('gust') or hr_vars['gust']}, "
+                f"uh={v_uh or v_wmax or 'refl>=40dBZ'}, ir13={v_ir13 or 'missing (skip)'}",
+                flush=True,
+            )
+            print(f"  Requested   : vars={req_vars}  zooms={req_zooms}  units={units}  fps={fps}  dpi={dpi}", flush=True)
+            print(f"  Drive Sync  : {drive_target if drive_target else 'disabled'}", flush=True)
+
+            # 1. Fetch SPC Day 1 Outlook & Storm Reports (once, shared across all zooms/videos)
+            spc_features: list[dict[str, Any]] = []
+            spc_reports: list[dict[str, Any]] = []
+            spc_date: datetime | None = None
+            if spc_date_override:
+                spc_date = datetime.strptime(spc_date_override.strip(), "%Y%m%d").replace(hour=12, tzinfo=timezone.utc)
+            elif valid_times:
+                spc_date = infer_spc_convective_date(valid_times)
+
+            if spc_date is not None:
+                if not offline:
+                    print(f"\n[1/4] Fetching SPC Day 1 Outlook & Storm Reports for {spc_date.strftime('%Y-%m-%d')}...", flush=True)
+                    gj = fetch_spc_day1_outlook(spc_date, cache_path)
+                    spc_features = parse_spc_outlook_features(gj)
+                    spc_reports = fetch_spc_storm_reports(spc_date, cache_path)
+                else:
+                    # Offline mode still reads any pre-cached SPC files cleanly
+                    cached_gj = cache_path / "spc" / f"day1otlk_{spc_date.strftime('%Y%m%d')}_cat.geojson"
+                    if cached_gj.exists():
+                        try:
+                            spc_features = parse_spc_outlook_features(json.loads(cached_gj.read_text(encoding="utf-8")))
+                        except Exception:
+                            pass
+                    cached_rpts = cache_path / "spc" / f"{spc_date.strftime('%y%m%d')}_rpts_filtered.csv"
+                    if cached_rpts.exists():
+                        try:
+                            spc_reports = parse_spc_reports_csv(cached_rpts.read_text(encoding="utf-8", errors="ignore"), spc_date)
+                        except Exception:
+                            pass
+                if spc_features or spc_reports:
+                    print(
+                        f"  SPC Outlook: {len(spc_features)} risk polygons ({[f['label'] for f in spc_features]}) | "
+                        f"Reports: {len(spc_reports)} total",
+                        flush=True,
+                    )
+
+            # 2. Compute peak convective activity 2D field (for --zooms auto or SPC fallback)
+            activity_2d: np.ndarray | None = None
+            if any(z.lower() in ("auto", "spc") for z in req_zooms) and (v_refl is not None or v_uh is not None):
+                act_var = v_refl if v_refl is not None else v_uh
+                assert act_var is not None
+                act = np.full((ny, nx), -1.0e9, dtype=np.float32)
+                for ti in t_indices:
+                    sl = ds.read_array(act_var, t_idx=ti)
+                    act = np.fmax(act, np.where(np.isfinite(sl), sl, -1.0e9))
+                activity_2d = np.where(act > -1.0e8, act, np.nan)
+
+            # 3. Build ViewGrids + Clipped Map Layers for every requested zoom (shared across all vars)
+            views: list[tuple[ViewGrid, list[tuple[list[np.ndarray], str, float, int]], np.ndarray | None]] = []
+            for zspec in req_zooms:
+                ztag, zlbl, zbbox = resolve_zoom_spec(zspec, lat, lon, spc_features, activity_2d)
+                vg = ViewGrid(ztag, zlbl, zbbox, lat, lon, ds.global_attrs)
+                mlayers = load_map_layers_for_bbox(zbbox, cache_path, repo_root, allow_network=(not offline))
+                lm_view = vg.map_echo(land_mask) if land_mask is not None else None
+                views.append((vg, mlayers, lm_view))
                 print(
-                    f"  SPC Outlook: {len(spc_features)} risk polygons ({[f['label'] for f in spc_features]}) | "
-                    f"Reports: {len(spc_reports)} total",
+                    f"  Zoom [{ztag:5s}]: {zlbl} -> lon[{zbbox[0]:.2f}, {zbbox[1]:.2f}] lat[{zbbox[2]:.2f}, {zbbox[3]:.2f}] "
+                    f"({vg.nx}x{vg.ny} px, ~{vg.grid_km:.1f} km/px, {sum(len(l[0]) for l in mlayers)} map segs)",
                     flush=True,
                 )
 
-        # 2. Compute peak convective activity 2D field (for --zooms auto or SPC fallback)
-        activity_2d: np.ndarray | None = None
-        if any(z.lower() in ("auto", "spc") for z in req_zooms) and (v_refl is not None or v_uh is not None):
-            act_var = v_refl if v_refl is not None else v_uh
-            assert act_var is not None
-            act = np.full((ny, nx), -1.0e9, dtype=np.float32)
-            for ti in t_indices:
-                sl = ds.read_array(act_var, t_idx=ti)
-                act = np.fmax(act, np.where(np.isfinite(sl), sl, -1.0e9))
-            activity_2d = np.where(act > -1.0e8, act, np.nan)
+            # 4. Pre-fetch live RTMA (top-of-hour), MRMS (supports 15-min subhourly!) & GOES-19 Band 13 in parallel
+            need_rtma_t = "t2m" in req_vars
+            need_rtma_td = "td2m" in req_vars
+            need_mrms_refl = ("refl" in req_vars) or ("uh" in req_vars)
+            need_mrms_rot = "uh" in req_vars
+            need_goes_ir13 = ("ir13" in req_vars) and (v_ir13 is not None)
+            prefer_goes_radf = any((vg.lat1 > 50.5 or vg.lon0 < -128.0) for vg, _, _ in views)
 
-        # 3. Build ViewGrids + Clipped Map Layers for every requested zoom (shared across all 4 vars)
-        views: list[tuple[ViewGrid, list[tuple[list[np.ndarray], str, float, int]], np.ndarray | None]] = []
-        for zspec in req_zooms:
-            ztag, zlbl, zbbox = resolve_zoom_spec(zspec, lat, lon, spc_features, activity_2d)
-            vg = ViewGrid(ztag, zlbl, zbbox, lat, lon, ds.global_attrs)
-            mlayers = load_map_layers_for_bbox(zbbox, cache_path, repo_root, allow_network=(not offline))
-            lm_view = vg.map_echo(land_mask) if land_mask is not None else None
-            views.append((vg, mlayers, lm_view))
-            print(
-                f"  Zoom [{ztag:5s}]: {zlbl} -> lon[{zbbox[0]:.2f}, {zbbox[1]:.2f}] lat[{zbbox[2]:.2f}, {zbbox[3]:.2f}] "
-                f"({vg.nx}x{vg.ny} px, ~{vg.grid_km:.1f} km/px, {sum(len(l[0]) for l in mlayers)} map segs)",
-                flush=True,
-            )
+            rtma_by_dt: dict[datetime, dict[str, Any] | None] = {}
+            mrms_refl_by_dt: dict[datetime, tuple[np.ndarray, np.ndarray, np.ndarray, str] | None] = {}
+            mrms_rot_by_dt: dict[datetime, tuple[np.ndarray, np.ndarray, np.ndarray, str] | None] = {}
+            goes_ir13_by_dt: dict[datetime, dict[str, Any] | None] = {}
 
-        # 4. Pre-fetch live RTMA, MRMS & GOES-19 Band 13 observations in parallel (shared across ALL zooms!)
-        need_rtma_t = "t2m" in req_vars
-        need_rtma_td = "td2m" in req_vars
-        need_mrms_refl = ("refl" in req_vars) or ("uh" in req_vars)
-        need_mrms_rot = "uh" in req_vars
-        need_goes_ir13 = ("ir13" in req_vars) and (v_ir13 is not None)
-        prefer_goes_radf = any((vg.lat1 > 50.5 or vg.lon0 < -128.0) for vg, _, _ in views)
+            rtma_dts: set[datetime] = set()
+            mrms_refl_dts: set[datetime] = set()
+            mrms_rot_dts: set[datetime] = set()
+            goes_dts: set[datetime] = set()
+            if valid_times:
+                if need_rtma_t or need_rtma_td:
+                    if need_rtma_t:
+                        for vdt in (sh_valid_times if _use_subhourly("t2m") else valid_times):
+                            rtma_dts.add(vdt.replace(minute=0, second=0, microsecond=0))
+                    if need_rtma_td:
+                        for vdt in (sh_valid_times if _use_subhourly("td2m") else valid_times):
+                            rtma_dts.add(vdt.replace(minute=0, second=0, microsecond=0))
+                if need_mrms_refl:
+                    if "refl" in req_vars:
+                        for vdt in (sh_valid_times if _use_subhourly("refl") else valid_times):
+                            mrms_refl_dts.add(vdt)
+                    if "uh" in req_vars:
+                        for vdt in valid_times:
+                            mrms_refl_dts.add(vdt)
+                if need_mrms_rot:
+                    for vdt in valid_times:
+                        mrms_rot_dts.add(vdt)
+                if need_goes_ir13:
+                    for vdt in valid_times:
+                        goes_dts.add(vdt)
 
-        rtma_by_ti: dict[int, dict[str, Any] | None] = {}
-        mrms_refl_by_ti: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, str] | None] = {}
-        mrms_rot_by_ti: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, str] | None] = {}
-        goes_ir13_by_ti: dict[int, dict[str, Any] | None] = {}
+            all_obs_dts = sorted(rtma_dts | mrms_refl_dts | mrms_rot_dts | goes_dts)
+            if not offline and all_obs_dts:
+                print(
+                    f"\n[2/4] Downloading & caching NOAA obs in parallel "
+                    f"(RTMA={len(rtma_dts)}, MRMS_REFC={len(mrms_refl_dts)}, MRMS_ROT={len(mrms_rot_dts)}, "
+                    f"GOES={len(goes_dts)}, workers={max_workers})...",
+                    flush=True,
+                )
 
-        need_any_obs = need_rtma_t or need_rtma_td or need_mrms_refl or need_mrms_rot or need_goes_ir13
-        if not offline and valid_times and need_any_obs:
-            print(f"\n[2/4] Downloading & caching NOAA obs in parallel ({len(t_indices)} frames, workers={max_workers})...", flush=True)
+                def _fetch_dt(vdt: datetime) -> tuple[datetime, Any, Any, Any, Any]:
+                    r_res = fetch_rtma_t2m_td2m(vdt, cache_path, need_t2m=need_rtma_t, need_td2m=need_rtma_td) if (vdt in rtma_dts) else None
+                    m_ref = fetch_mrms_product(vdt, ("MergedReflectivityQCComposite_00.50",), cache_path) if (vdt in mrms_refl_dts) else None
+                    m_rot = fetch_mrms_product(
+                        vdt,
+                        ("RotationTrackML60min_00.50", "RotationTrack60min_00.50", "MergedAzShear_3-6kmAGL_00.50"),
+                        cache_path,
+                    ) if (vdt in mrms_rot_dts) else None
+                    g_ir = fetch_goes_ir13(vdt, cache_path, prefer_full_disk=prefer_goes_radf) if (vdt in goes_dts) else None
+                    return vdt, r_res, m_ref, m_rot, g_ir
 
-            def _fetch_step(pair: tuple[int, datetime]) -> tuple[int, Any, Any, Any, Any]:
-                ti, vdt = pair
-                r_res = fetch_rtma_t2m_td2m(vdt, cache_path, need_t2m=need_rtma_t, need_td2m=need_rtma_td) if (need_rtma_t or need_rtma_td) else None
-                m_ref = fetch_mrms_product(vdt, ("MergedReflectivityQCComposite_00.50",), cache_path) if need_mrms_refl else None
-                m_rot = fetch_mrms_product(
-                    vdt,
-                    ("RotationTrackML60min_00.50", "RotationTrack60min_00.50", "MergedAzShear_3-6kmAGL_00.50"),
-                    cache_path,
-                ) if need_mrms_rot else None
-                g_ir = fetch_goes_ir13(vdt, cache_path, prefer_full_disk=prefer_goes_radf) if need_goes_ir13 else None
-                return ti, r_res, m_ref, m_rot, g_ir
+                with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
+                    for vdt, r_res, m_ref, m_rot, g_ir in pool.map(_fetch_dt, all_obs_dts):
+                        if vdt in rtma_dts:
+                            rtma_by_dt[vdt] = r_res
+                        if vdt in mrms_refl_dts:
+                            mrms_refl_by_dt[vdt] = m_ref
+                        if vdt in mrms_rot_dts:
+                            mrms_rot_by_dt[vdt] = m_rot
+                        if vdt in goes_dts:
+                            goes_ir13_by_dt[vdt] = g_ir
 
-            with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
-                for ti, r_res, m_ref, m_rot, g_ir in pool.map(_fetch_step, zip(t_indices, valid_times)):
-                    rtma_by_ti[ti] = r_res
-                    mrms_refl_by_ti[ti] = m_ref
-                    mrms_rot_by_ti[ti] = m_rot
-                    goes_ir13_by_ti[ti] = g_ir
+                print(
+                    f"  Fetched: RTMA={sum(1 for v in rtma_by_dt.values() if v)}/{len(rtma_dts)}, "
+                    f"MRMS_REFC={sum(1 for v in mrms_refl_by_dt.values() if v)}/{len(mrms_refl_dts)}, "
+                    f"MRMS_ROT={sum(1 for v in mrms_rot_by_dt.values() if v)}/{len(mrms_rot_dts)}, "
+                    f"GOES_IR13={sum(1 for v in goes_ir13_by_dt.values() if v)}/{len(goes_dts)}",
+                    flush=True,
+                )
 
-            print(
-                f"  Fetched: RTMA={sum(1 for v in rtma_by_ti.values() if v)}/{len(t_indices)}, "
-                f"MRMS_REFC={sum(1 for v in mrms_refl_by_ti.values() if v)}/{len(t_indices)}, "
-                f"MRMS_ROT={sum(1 for v in mrms_rot_by_ti.values() if v)}/{len(t_indices)}, "
-                f"GOES_IR13={sum(1 for v in goes_ir13_by_ti.values() if v)}/{len(t_indices)}",
-                flush=True,
-            )
+            # 5. Pre-read ECHO 2D fields into view space & render each video
+            print(f"\n[3/4] Rendering & encoding H.264 MP4s (crf={crf}, fps={fps}, subhourly_fps={eff_sh_fps:g}, dpi={dpi})...", flush=True)
+            outputs: list[dict[str, Any]] = []
 
-        # 5. Pre-read ECHO 2D fields into view space & render each video
-        print(f"\n[3/4] Rendering & encoding H.264 MP4s (crf={crf}, fps={fps}, dpi={dpi})...", flush=True)
-        outputs: list[dict[str, Any]] = []
+            var_obs_tag = {
+                "t2m": "rtma",
+                "td2m": "rtma",
+                "refl": "mrms",
+                "pwat": "sim",
+                "gust": "sim",
+                "uh": "mrms",
+                "ir13": "goes-19",
+                "ir13_sim": "sim",
+            }
+            var_file_stem = {
+                "t2m": "t2m_vs_rtma",
+                "td2m": "td2m_vs_rtma",
+                "refl": "refl_vs_mrms",
+                "pwat": "pwat_sim",
+                "gust": "gust_sim",
+                "uh": "uh_tracks_vs_mrms",
+                "ir13": "ir13_vs_goes",
+                "ir13_sim": "ir13_sim",
+            }
 
-        var_obs_tag = {"t2m": "rtma", "td2m": "rtma", "refl": "mrms", "uh": "mrms", "ir13": "goes-19", "ir13_sim": "sim"}
-        var_file_stem = {
-            "t2m": "t2m_vs_rtma",
-            "td2m": "td2m_vs_rtma",
-            "refl": "refl_vs_mrms",
-            "uh": "uh_tracks_vs_mrms",
-            "ir13": "ir13_vs_goes",
-            "ir13_sim": "ir13_sim",
-        }
+            for vkey in req_vars:
+                if vkey not in var_file_stem:
+                    print(f"  [skip] Unknown variable key: {vkey!r}", flush=True)
+                    continue
+                use_sh = _use_subhourly(vkey)
+                cur_ds = sh_ds if use_sh else ds
+                assert cur_ds is not None
+                cur_vars = sh_vars if use_sh else hr_vars
+                cur_times_s = sh_times_s if use_sh else times_s
+                cur_t_indices = sh_t_indices if use_sh else t_indices
+                cur_valid_times = sh_valid_times if use_sh else valid_times
+                cur_fps = eff_sh_fps if use_sh else float(fps)
+                cur_q2m_units = q2m_units_sh if use_sh else q2m_units_hr
 
-        for vkey in req_vars:
-            if vkey not in var_file_stem:
-                print(f"  [skip] Unknown variable key: {vkey!r}", flush=True)
-                continue
-            if vkey == "t2m" and v_t2m is None:
-                print("  [skip] No t2m variable found in NetCDF.", flush=True)
-                continue
-            if vkey == "td2m" and (v_td2m is None and v_q2m is None):
-                print("  [skip] Neither td2m nor q2m found in NetCDF.", flush=True)
-                continue
-            if vkey == "refl" and v_refl is None:
-                print("  [skip] No composite reflectivity variable found in NetCDF.", flush=True)
-                continue
-            if vkey == "uh" and (v_uh is None and v_wmax is None and v_refl is None):
-                print("  [skip] No UH, w_max, or reflectivity variable found for UH tracks.", flush=True)
-                continue
-            if vkey in ("ir13", "ir13_sim") and v_ir13 is None:
-                print(f"  [skip] No bt_ir103_mean (GOES Band 13) variable found in NetCDF — skipping {var_file_stem[vkey]} video.", flush=True)
-                continue
+                if not _has_vkey(cur_vars, vkey):
+                    print(f"  [skip] Required variable for {vkey!r} not found in NetCDF.", flush=True)
+                    continue
 
-            for vg, mlayers, lm_view in views:
-                mp4_name = f"{var_file_stem[vkey]}_{vg.tag}.mp4"
-                mp4_path = out_path / mp4_name
-                print(f"  -> Generating {mp4_name} ({len(t_indices)} frames)...", flush=True)
+                cv_t2m = cur_vars["t2m"]
+                cv_td2m = cur_vars["td2m"]
+                cv_q2m = cur_vars["q2m"]
+                cv_psfc = cur_vars["psfc"]
+                cv_refl = cur_vars["refl"]
+                cv_pwat = cur_vars["pwat"]
+                cv_gust = cur_vars["gust"]
+                cv_uh = cur_vars["uh"]
+                cv_wmax = cur_vars["wmax"]
+                cv_ir13 = cur_vars["ir13"]
 
-                running_echo_uh: np.ndarray | None = None
-                running_mrms_rot: np.ndarray | None = None
-                preview_rgb: np.ndarray | None = None
-                peak_metric = -1.0e9
+                for vg, mlayers, lm_view in views:
+                    mp4_name = f"{var_file_stem[vkey]}_{vg.tag}.mp4"
+                    mp4_path = out_path / mp4_name
+                    cadence_tag = "15m subhourly" if use_sh else "hourly"
+                    print(f"  -> Generating {mp4_name} ({len(cur_t_indices)} frames @ {cur_fps:g} fps, {cadence_tag})...", flush=True)
 
-                # Configure UH display mode & graceful degradation
-                if v_uh is not None:
-                    uh_mode_lbl = "2-5 km UH Swath (m²/s²)"
-                    uh_vmax, uh_alo, uh_ahi = 250.0, 15.0, 35.0
-                elif v_wmax is not None:
-                    uh_mode_lbl = "Max Updraft w Swath (m/s)"
-                    uh_vmax, uh_alo, uh_ahi = 35.0, 5.0, 12.0
-                else:
-                    uh_mode_lbl = "≥40 dBZ Core Swath (dBZ)"
-                    uh_vmax, uh_alo, uh_ahi = 75.0, 40.0, 48.0
+                    running_echo_uh: np.ndarray | None = None
+                    running_mrms_rot: np.ndarray | None = None
+                    preview_rgb: np.ndarray | None = None
+                    peak_metric = -1.0e9
 
-                with H264PipeWriter(mp4_path, fps=fps, crf=crf, ffmpeg_exe=ffmpeg_exe) as writer:
-                    for frame_i, ti in enumerate(t_indices):
-                        vdt = valid_times[frame_i] if valid_times else None
-                        lead_s = float(times_s[ti])
-                        echo_bg_dbz_v: np.ndarray | None = None
-                        obs_bg_dbz_v: np.ndarray | None = None
-                        obs_v: np.ndarray | None = None
-                        obs_src_lbl = var_obs_tag[vkey].upper()
-
-                        if vkey == "t2m":
-                            assert v_t2m is not None
-                            t_raw = ds.read_array(v_t2m, t_idx=ti)
-                            # Auto-detect K vs C
-                            med_t = float(np.nanmedian(t_raw)) if np.any(np.isfinite(t_raw)) else 280.0
-                            t_disp = k_to_unit(t_raw, units) if med_t > 150.0 else c_to_unit(t_raw, units)
-                            echo_v = vg.map_echo(t_disp)
-                            rt = rtma_by_ti.get(ti)
-                            if rt and "t2m_k" in rt and "grid" in rt:
-                                obs_src_lbl = rt.get("source", "RTMA")
-                                obs_k = sample_rtma_to_latlon(rt["grid"], rt["t2m_k"], vg.lat_2d, vg.lon_2d)
-                                obs_v = k_to_unit(obs_k, units)
-
-                        elif vkey == "td2m":
-                            if v_td2m is not None:
-                                td_raw = ds.read_array(v_td2m, t_idx=ti)
-                                med_td = float(np.nanmedian(td_raw)) if np.any(np.isfinite(td_raw)) else 275.0
-                                td_disp = k_to_unit(td_raw, units) if med_td > 150.0 else c_to_unit(td_raw, units)
-                            else:
-                                assert v_q2m is not None
-                                q_raw = ds.read_array(v_q2m, t_idx=ti)
-                                p_raw = ds.read_array(v_psfc, t_idx=ti) if v_psfc is not None else psfc_topo
-                                t_raw = ds.read_array(v_t2m, t_idx=ti) if v_t2m is not None else None
-                                td_k = compute_td2m_bolton_k(q_raw, p_raw, t2m_k=t_raw, q_units=q2m_units)
-                                td_disp = k_to_unit(td_k, units)
-                            echo_v = vg.map_echo(td_disp)
-                            rt = rtma_by_ti.get(ti)
-                            if rt and "td2m_k" in rt and "grid" in rt:
-                                obs_src_lbl = rt.get("source", "RTMA")
-                                obs_k = sample_rtma_to_latlon(rt["grid"], rt["td2m_k"], vg.lat_2d, vg.lon_2d)
-                                obs_v = k_to_unit(obs_k, units)
-
-                        elif vkey == "refl":
-                            assert v_refl is not None
-                            r_raw = ds.read_array(v_refl, t_idx=ti)
-                            echo_v = vg.map_echo(r_raw, method="max")
-                            mr = mrms_refl_by_ti.get(ti)
-                            if mr is not None:
-                                obs_v = sample_regular_latlon(mr[0], mr[1], mr[2], vg.lat_2d, vg.lon_2d, pool_max_radius=1)
-
-                        elif vkey in ("ir13", "ir13_sim"):
-                            assert v_ir13 is not None
-                            ir_raw = ds.read_array(v_ir13, t_idx=ti)
-                            med_ir = float(np.nanmedian(ir_raw)) if np.any(np.isfinite(ir_raw)) else 260.0
-                            ir_c = (ir_raw - np.float32(273.15)) if med_ir > 150.0 else ir_raw.astype(np.float32)
-                            echo_v = vg.map_echo(ir_c)
-                            if vkey == "ir13":
-                                gd = goes_ir13_by_ti.get(ti)
-                                if gd is not None:
-                                    obs_src_lbl = f"{gd.get('source', 'GOES-19')} ({gd.get('product', 'RadC')})"
-                                    obs_k = sample_goes_abi_to_latlon(gd, vg.lat_2d, vg.lon_2d)
-                                    obs_v = (obs_k - np.float32(273.15)).astype(np.float32)
-
-                        else:  # vkey == "uh"
-                            if v_refl is not None:
-                                echo_bg_dbz_v = vg.map_echo(ds.read_array(v_refl, t_idx=ti), method="max")
-                            if v_uh is not None:
-                                uh_raw = np.maximum(0.0, ds.read_array(v_uh, t_idx=ti))
-                                uh_v = vg.map_echo(uh_raw, method="max")
-                            elif v_wmax is not None:
-                                w_raw = np.maximum(0.0, ds.read_array(v_wmax, t_idx=ti))
-                                uh_v = vg.map_echo(w_raw, method="max")
-                            else:
-                                assert echo_bg_dbz_v is not None
-                                uh_v = np.where(echo_bg_dbz_v >= 40.0, echo_bg_dbz_v, 0.0).astype(np.float32)
-
-                            running_echo_uh = uh_v.copy() if running_echo_uh is None else np.fmax(running_echo_uh, uh_v)
-                            echo_v = running_echo_uh
-
-                            mr_bg = mrms_refl_by_ti.get(ti)
-                            if mr_bg is not None:
-                                obs_bg_dbz_v = sample_regular_latlon(mr_bg[0], mr_bg[1], mr_bg[2], vg.lat_2d, vg.lon_2d, pool_max_radius=1)
-                            mr_rot = mrms_rot_by_ti.get(ti)
-                            if mr_rot is not None:
-                                # 0.5 km MRMS RotationTrackML60min -> max-pool radius 2 (~2.5 km) so narrow tracks never alias
-                                rot_raw = sample_regular_latlon(mr_rot[0], mr_rot[1], mr_rot[2], vg.lat_2d, vg.lon_2d, pool_max_radius=2)
-                                # Normalize units: if values are in s^-1 (<0.5), convert to 10^-3 s^-1
-                                fpos = rot_raw[np.isfinite(rot_raw) & (rot_raw > 0.0)]
-                                if fpos.size > 0 and float(np.percentile(fpos, 99)) < 0.2:
-                                    rot_raw = rot_raw * np.float32(1000.0)
-                                running_mrms_rot = rot_raw.copy() if running_mrms_rot is None else np.fmax(running_mrms_rot, rot_raw)
-                                obs_src_lbl = "Mid-Level Rotation Track" if "ML" in mr_rot[3] else "Rotation Track"
-                            obs_v = running_mrms_rot
-
-                        cum_reports = (
-                            [r for r in spc_reports if r["utc"] <= vdt]
-                            if (vkey == "uh" and vdt is not None and spc_reports)
-                            else None
-                        )
-
-                        rgb = render_comparison_frame(
-                            var_key=vkey,
-                            vg=vg,
-                            map_layers=mlayers,
-                            spc_features=spc_features,
-                            land_mask_view=lm_view,
-                            echo_field=echo_v,
-                            obs_field=obs_v,
-                            obs_source_label=obs_src_lbl,
-                            lead_sec=lead_s,
-                            valid_utc=vdt,
-                            units=units,
-                            show_diff=show_diff,
-                            dpi=dpi,
-                            version_label=version_label,
-                            echo_bg_dbz=echo_bg_dbz_v,
-                            obs_bg_dbz=obs_bg_dbz_v,
-                            uh_mode_label=uh_mode_lbl,
-                            uh_vmax=uh_vmax,
-                            uh_alpha_lo=uh_alo,
-                            uh_alpha_hi=uh_ahi,
-                            spc_reports_cum=cum_reports,
-                        )
-                        writer.write_rgb(rgb)
-
-                        # Track best preview frame (peak reflectivity/UH or final/mid frame)
-                        score = float(np.nanmax(echo_v)) if (vkey in ("refl", "uh") and np.any(np.isfinite(echo_v))) else float(frame_i)
-                        if preview_rgb is None or score >= peak_metric:
-                            peak_metric = score
-                            preview_rgb = rgb
-
-                sz_mb = mp4_path.stat().st_size / 1.0e6 if mp4_path.exists() else 0.0
-                print(f"     [OK] {mp4_path} ({sz_mb:.2f} MB, {len(t_indices)} frames)", flush=True)
-                drive_mp4 = copy_to_drive_immediately(mp4_path, drive_target)
-
-                preview_path: Path | None = None
-                if save_previews and preview_rgb is not None:
-                    preview_path = mp4_path.with_suffix(".png")
-                    if _PILImage is not None:
-                        _PILImage.fromarray(preview_rgb).save(preview_path)
+                    # Configure UH display mode & graceful degradation
+                    if cv_uh is not None:
+                        uh_mode_lbl = "2-5 km UH Swath (m²/s²)"
+                        uh_vmax, uh_alo, uh_ahi = 250.0, 15.0, 35.0
+                    elif cv_wmax is not None:
+                        uh_mode_lbl = "Max Updraft w Swath (m/s)"
+                        uh_vmax, uh_alo, uh_ahi = 35.0, 5.0, 12.0
                     else:
-                        plt.imsave(str(preview_path), preview_rgb)
-                    copy_to_drive_immediately(preview_path, drive_target)
+                        uh_mode_lbl = "≥40 dBZ Core Swath (dBZ)"
+                        uh_vmax, uh_alo, uh_ahi = 75.0, 40.0, 48.0
 
-                outputs.append({
-                    "var": vkey,
-                    "zoom": vg.tag,
-                    "mp4": str(mp4_path),
-                    "size_mb": round(sz_mb, 3),
-                    "frames": len(t_indices),
-                    "preview_png": str(preview_path) if preview_path else None,
-                    "drive_mp4": str(drive_mp4) if drive_mp4 else None,
-                })
+                    with H264PipeWriter(mp4_path, fps=cur_fps, crf=crf, ffmpeg_exe=ffmpeg_exe) as writer:
+                        for frame_i, ti in enumerate(cur_t_indices):
+                            vdt = cur_valid_times[frame_i] if cur_valid_times else None
+                            lead_s = float(cur_times_s[ti])
+                            echo_bg_dbz_v: np.ndarray | None = None
+                            obs_bg_dbz_v: np.ndarray | None = None
+                            obs_v: np.ndarray | None = None
+                            obs_src_lbl = var_obs_tag[vkey].upper()
+
+                            if vkey == "t2m":
+                                assert cv_t2m is not None
+                                t_raw = cur_ds.read_array(cv_t2m, t_idx=ti)
+                                med_t = float(np.nanmedian(t_raw)) if np.any(np.isfinite(t_raw)) else 280.0
+                                t_disp = k_to_unit(t_raw, units) if med_t > 150.0 else c_to_unit(t_raw, units)
+                                echo_v = vg.map_echo(t_disp)
+                                rt_dt = vdt.replace(minute=0, second=0, microsecond=0) if vdt is not None else None
+                                rt = rtma_by_dt.get(rt_dt) if rt_dt is not None else None
+                                if rt and "t2m_k" in rt and "grid" in rt:
+                                    base_src = rt.get("source", "RTMA")
+                                    obs_src_lbl = (
+                                        f"{base_src} {rt_dt.strftime('%HZ')}"
+                                        if (vdt is not None and vdt.minute != 0)
+                                        else base_src
+                                    )
+                                    obs_k = sample_rtma_to_latlon(rt["grid"], rt["t2m_k"], vg.lat_2d, vg.lon_2d)
+                                    obs_v = k_to_unit(obs_k, units)
+
+                            elif vkey == "td2m":
+                                if cv_td2m is not None:
+                                    td_raw = cur_ds.read_array(cv_td2m, t_idx=ti)
+                                    med_td = float(np.nanmedian(td_raw)) if np.any(np.isfinite(td_raw)) else 275.0
+                                    td_disp = k_to_unit(td_raw, units) if med_td > 150.0 else c_to_unit(td_raw, units)
+                                else:
+                                    assert cv_q2m is not None
+                                    q_raw = cur_ds.read_array(cv_q2m, t_idx=ti)
+                                    p_raw = cur_ds.read_array(cv_psfc, t_idx=ti) if cv_psfc is not None else psfc_topo
+                                    t_raw = cur_ds.read_array(cv_t2m, t_idx=ti) if cv_t2m is not None else None
+                                    td_k = compute_td2m_bolton_k(q_raw, p_raw, t2m_k=t_raw, q_units=cur_q2m_units)
+                                    td_disp = k_to_unit(td_k, units)
+                                echo_v = vg.map_echo(td_disp)
+                                rt_dt = vdt.replace(minute=0, second=0, microsecond=0) if vdt is not None else None
+                                rt = rtma_by_dt.get(rt_dt) if rt_dt is not None else None
+                                if rt and "td2m_k" in rt and "grid" in rt:
+                                    base_src = rt.get("source", "RTMA")
+                                    obs_src_lbl = (
+                                        f"{base_src} {rt_dt.strftime('%HZ')}"
+                                        if (vdt is not None and vdt.minute != 0)
+                                        else base_src
+                                    )
+                                    obs_k = sample_rtma_to_latlon(rt["grid"], rt["td2m_k"], vg.lat_2d, vg.lon_2d)
+                                    obs_v = k_to_unit(obs_k, units)
+
+                            elif vkey == "refl":
+                                assert cv_refl is not None
+                                r_raw = cur_ds.read_array(cv_refl, t_idx=ti)
+                                echo_v = vg.map_echo(r_raw, method="max")
+                                mr = mrms_refl_by_dt.get(vdt) if vdt is not None else None
+                                if mr is not None:
+                                    obs_v = sample_regular_latlon(mr[0], mr[1], mr[2], vg.lat_2d, vg.lon_2d, pool_max_radius=1)
+
+                            elif vkey == "pwat":
+                                assert cv_pwat is not None
+                                pw_raw = np.maximum(0.0, cur_ds.read_array(cv_pwat, t_idx=ti))
+                                echo_v = vg.map_echo(pw_raw)
+
+                            elif vkey == "gust":
+                                assert cv_gust is not None
+                                g_raw = np.maximum(0.0, cur_ds.read_array(cv_gust, t_idx=ti))
+                                g_disp = (g_raw * np.float32(2.2369363)) if units.upper() == "F" else g_raw
+                                echo_v = vg.map_echo(g_disp, method="max")
+
+                            elif vkey in ("ir13", "ir13_sim"):
+                                assert cv_ir13 is not None
+                                ir_raw = cur_ds.read_array(cv_ir13, t_idx=ti)
+                                med_ir = float(np.nanmedian(ir_raw)) if np.any(np.isfinite(ir_raw)) else 260.0
+                                ir_c = (ir_raw - np.float32(273.15)) if med_ir > 150.0 else ir_raw.astype(np.float32)
+                                echo_v = vg.map_echo(ir_c)
+                                if vkey == "ir13":
+                                    gd = goes_ir13_by_dt.get(vdt) if vdt is not None else None
+                                    if gd is not None:
+                                        obs_src_lbl = f"{gd.get('source', 'GOES-19')} ({gd.get('product', 'RadC')})"
+                                        obs_k = sample_goes_abi_to_latlon(gd, vg.lat_2d, vg.lon_2d)
+                                        obs_v = (obs_k - np.float32(273.15)).astype(np.float32)
+
+                            else:  # vkey == "uh"
+                                if cv_refl is not None:
+                                    echo_bg_dbz_v = vg.map_echo(cur_ds.read_array(cv_refl, t_idx=ti), method="max")
+                                if cv_uh is not None:
+                                    uh_raw = np.maximum(0.0, cur_ds.read_array(cv_uh, t_idx=ti))
+                                    uh_v = vg.map_echo(uh_raw, method="max")
+                                elif cv_wmax is not None:
+                                    w_raw = np.maximum(0.0, cur_ds.read_array(cv_wmax, t_idx=ti))
+                                    uh_v = vg.map_echo(w_raw, method="max")
+                                else:
+                                    assert echo_bg_dbz_v is not None
+                                    uh_v = np.where(echo_bg_dbz_v >= 40.0, echo_bg_dbz_v, 0.0).astype(np.float32)
+
+                                running_echo_uh = uh_v.copy() if running_echo_uh is None else np.fmax(running_echo_uh, uh_v)
+                                echo_v = running_echo_uh
+
+                                mr_bg = mrms_refl_by_dt.get(vdt) if vdt is not None else None
+                                if mr_bg is not None:
+                                    obs_bg_dbz_v = sample_regular_latlon(mr_bg[0], mr_bg[1], mr_bg[2], vg.lat_2d, vg.lon_2d, pool_max_radius=1)
+                                mr_rot = mrms_rot_by_dt.get(vdt) if vdt is not None else None
+                                if mr_rot is not None:
+                                    rot_raw = sample_regular_latlon(mr_rot[0], mr_rot[1], mr_rot[2], vg.lat_2d, vg.lon_2d, pool_max_radius=2)
+                                    fpos = rot_raw[np.isfinite(rot_raw) & (rot_raw > 0.0)]
+                                    if fpos.size > 0 and float(np.percentile(fpos, 99)) < 0.2:
+                                        rot_raw = rot_raw * np.float32(1000.0)
+                                    running_mrms_rot = rot_raw.copy() if running_mrms_rot is None else np.fmax(running_mrms_rot, rot_raw)
+                                    obs_src_lbl = "Mid-Level Rotation Track" if "ML" in mr_rot[3] else "Rotation Track"
+                                obs_v = running_mrms_rot
+
+                            cum_reports = (
+                                [r for r in spc_reports if r["utc"] <= vdt]
+                                if (vkey == "uh" and vdt is not None and spc_reports)
+                                else None
+                            )
+
+                            rgb = render_comparison_frame(
+                                var_key=vkey,
+                                vg=vg,
+                                map_layers=mlayers,
+                                spc_features=spc_features,
+                                land_mask_view=lm_view,
+                                echo_field=echo_v,
+                                obs_field=obs_v,
+                                obs_source_label=obs_src_lbl,
+                                lead_sec=lead_s,
+                                valid_utc=vdt,
+                                units=units,
+                                show_diff=show_diff,
+                                dpi=dpi,
+                                version_label=version_label,
+                                echo_bg_dbz=echo_bg_dbz_v,
+                                obs_bg_dbz=obs_bg_dbz_v,
+                                uh_mode_label=uh_mode_lbl,
+                                uh_vmax=uh_vmax,
+                                uh_alpha_lo=uh_alo,
+                                uh_alpha_hi=uh_ahi,
+                                spc_reports_cum=cum_reports,
+                            )
+                            writer.write_rgb(rgb)
+
+                            score = float(np.nanmax(echo_v)) if (vkey in ("refl", "uh", "gust", "pwat") and np.any(np.isfinite(echo_v))) else float(frame_i)
+                            if preview_rgb is None or score >= peak_metric:
+                                peak_metric = score
+                                preview_rgb = rgb
+
+                    sz_mb = mp4_path.stat().st_size / 1.0e6 if mp4_path.exists() else 0.0
+                    print(f"     [OK] {mp4_path} ({sz_mb:.2f} MB, {len(cur_t_indices)} frames)", flush=True)
+                    drive_mp4 = copy_to_drive_immediately(mp4_path, drive_target)
+
+                    preview_path: Path | None = None
+                    if save_previews and preview_rgb is not None:
+                        preview_path = mp4_path.with_suffix(".png")
+                        if _PILImage is not None:
+                            _PILImage.fromarray(preview_rgb).save(preview_path)
+                        else:
+                            plt.imsave(str(preview_path), preview_rgb)
+                        copy_to_drive_immediately(preview_path, drive_target)
+
+                    outputs.append({
+                        "var": vkey,
+                        "zoom": vg.tag,
+                        "mp4": str(mp4_path),
+                        "size_mb": round(sz_mb, 3),
+                        "frames": len(cur_t_indices),
+                        "fps": cur_fps,
+                        "subhourly": use_sh,
+                        "preview_png": str(preview_path) if preview_path else None,
+                        "drive_mp4": str(drive_mp4) if drive_mp4 else None,
+                    })
+        finally:
+            if sh_ds_ctx is not None:
+                sh_ds_ctx.__exit__(None, None, None)
 
     print(f"\n[4/4] Finished! Exported {len(outputs)} MP4 video(s) -> {out_path}", flush=True)
     return {"out_dir": str(out_path), "drive_dir": str(drive_target) if drive_target else None, "videos": outputs}
@@ -3454,18 +3701,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Export ECHO forecast comparison MP4s vs NOAA RTMA (T2m, Td2m), MRMS (Refl, Rotation Tracks) & GOES-19 (IR Band 13) + SPC.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    ap.add_argument("--forecast-nc", required=True, help="Path to ECHO forecast NetCDF (e.g. echo_v544_forecast.nc)")
+    ap.add_argument("--forecast-nc", required=True, help="Path to ECHO hourly forecast NetCDF (e.g. echo_v544_forecast.nc)")
+    ap.add_argument("--subhourly-nc", default="auto", help="Optional 15-min subhourly NetCDF ('auto' checks sibling *_subhourly.nc, explicit path, or 'none')")
     ap.add_argument("--out-dir", required=True, help="Output directory for MP4s & preview PNGs")
     ap.add_argument("--cache-dir", default="./.echo_mp4_cache", help="Persistent cache dir for RTMA, MRMS, GOES-19, SPC, and map vectors")
     ap.add_argument("--init-utc", default=None, help="Forecast init UTC ISO8601 (auto-inferred from NetCDF attrs if omitted)")
-    ap.add_argument("--vars", default="t2m,td2m,refl,uh,ir13,ir13_sim", help="Comma-separated subset of videos: t2m,td2m,refl,uh,ir13,ir13_sim")
+    ap.add_argument("--vars", default="t2m,td2m,refl,pwat,gust,uh,ir13,ir13_sim", help="Comma-separated subset of videos: t2m,td2m,refl,pwat,gust,uh,ir13,ir13_sim")
     ap.add_argument(
         "--zooms", "--zoom", dest="zooms", default="spc,full",
         help="Comma-separated zoom regions sharing cached obs: spc, full, conus, auto, or bbox:lon0,lon1,lat0,lat1",
     )
-    ap.add_argument("--units", default="F", choices=["F", "C", "f", "c"], help="Temperature/Dewpoint display units")
+    ap.add_argument("--units", default="F", choices=["F", "C", "f", "c"], help="Temperature/Dewpoint/Gust display units (F=°F/mph, C=°C/m/s)")
     ap.add_argument("--show-diff", action="store_true", help="Add 3rd panel (ECHO - Obs difference) to T2m, Td2m & IR13 videos")
-    ap.add_argument("--fps", type=float, default=2.0, help="MP4 playback frames per second")
+    ap.add_argument("--fps", type=float, default=2.0, help="Hourly MP4 playback frames per second")
+    ap.add_argument("--subhourly-fps", type=float, default=None, help="Optional explicit FPS for 15-min subhourly MP4s (default: auto-scaled from --fps)")
     ap.add_argument("--dpi", type=int, default=150, help="Frame rasterization DPI (150 ~= 1080p)")
     ap.add_argument("--crf", type=int, default=18, help="FFmpeg H.264 CRF quality (lower = higher quality)")
     ap.add_argument("--step-stride", type=int, default=1, help="Frame stride across NetCDF time axis (1 = all steps)")
@@ -3491,6 +3740,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     export_echo_mp4s(
         forecast_nc=args.forecast_nc,
+        subhourly_nc=args.subhourly_nc,
         out_dir=args.out_dir,
         cache_dir=args.cache_dir,
         init_utc=args.init_utc,
@@ -3499,6 +3749,7 @@ def main(argv: list[str] | None = None) -> int:
         units=args.units,
         show_diff=args.show_diff,
         fps=args.fps,
+        subhourly_fps=args.subhourly_fps,
         dpi=args.dpi,
         crf=args.crf,
         max_workers=args.workers,

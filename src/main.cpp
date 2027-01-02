@@ -787,7 +787,7 @@ void print_usage() {
               << "  --varbc-out <path>    Save updated VarBC JSON coefficients (defaults to <restart-out>.varbc.json)\n"
               << "  --morphing-letkf / --no-morphing-letkf  Toggle Horizontal-SO(2) Morphing LETKF (default: ON)\n"
               << "  --cmra-sup1-blend     Enable CMRA V3.1 guarded two-way prior blend on support_class==1 gaps\n"
-              << "  --out-profile <mode>  ForecastWriter output profile: full (default, ~56 vars) | core (~15 vars)\n"
+              << "  --out-profile <mode>  ForecastWriter output profile: full (default, ~56 vars) | core (~15 vars) | subhourly (6 vars)\n"
               << "  --init <file>         Input echo_init.nc (GDPS/RDPS/RAP/RRFS + WCPS/GLERL + DEM)\n"
               << "  --lbc <file>          Time-varying echo_lbc.nc for Davies boundary sponge & spectral nudging\n"
               << "  --obs <file>          SWOB-ML / buoy / sonde observations CSV\n"
@@ -807,6 +807,8 @@ void print_usage() {
               << "  --restart-in <file>   Warm-start ensemble state from previous cycle restart\n"
               << "  --restart-out <file>  Save ensemble restart state at end of run (15-min/1h cycling)\n"
               << "  --out <file>          Output CF-1.10 NetCDF-4 ensemble forecast (default: echo_forecast.nc)\n"
+              << "  --subhourly-out <f>   Optional lean 6-var 2D subhourly NetCDF-4 (refl, t2m, q2m, p_sfc, pwat, gust)\n"
+              << "  --subhourly-interval <sec>  Subhourly output cadence [s] (default: 900 = 15 min)\n"
               << "  --n-ens <N>           Ensemble member count (default: 16; 1 = deterministic)\n"
               << "  --hours <H>           Forecast duration in hours (default: 6.0)\n"
               << "  --minutes <M>         Forecast duration in minutes (overrides --hours)\n"
@@ -2093,6 +2095,26 @@ int run_real_case_ffsl(const echo::RunConfig& rcfg,
         writer.append_step(0.0, *grid, *ref, *state, ens_diag);
     }
 
+    echo::io::ForecastWriter subhourly_writer;
+    bool has_subhourly = false;
+    const double subhourly_interval_s = std::max(dt, rcfg.io.subhourly_interval_s);
+    const int subhourly_stride = std::max(1, static_cast<int>(std::llround(subhourly_interval_s / dt)));
+    if (!rcfg.io.subhourly_out_path.empty()) {
+        echo::io::ForecastWriterOptions sh_opts;
+        sh_opts.members_mode  = echo::MembersExportMode::None;
+        sh_opts.compress      = rcfg.io.compress;
+        sh_opts.out_profile   = echo::OutputProfile::Subhourly;
+        sh_opts.sync_interval = rcfg.io.sync_interval;
+        has_subhourly = subhourly_writer.create(rcfg.io.subhourly_out_path, meta, *grid, *state, sh_opts);
+        if (has_subhourly) {
+            std::cout << "  Subhourly : " << rcfg.io.subhourly_out_path
+                      << " (profile=subhourly, every " << std::setprecision(0) << std::fixed
+                      << subhourly_interval_s << " s, compress=" << echo::to_string(subhourly_writer.active_compression())
+                      << ")\n";
+            subhourly_writer.append_step(0.0, *grid, *ref, *state, ens_diag, /*skip_diag_compute=*/has_writer);
+        }
+    }
+
     const int total_steps  = static_cast<int>(std::llround(duration_s / dt));
     const int out_stride   = std::max(1, static_cast<int>(std::llround(out_interval_s / dt)));
     const int swath_stride = std::max(1, static_cast<int>(std::llround(300.0 / dt)));
@@ -2159,6 +2181,7 @@ int run_real_case_ffsl(const echo::RunConfig& rcfg,
         }
 
         const bool is_out_step = (step % out_stride == 0 || step == total_steps);
+        const bool is_subhourly_step = has_subhourly && (step % subhourly_stride == 0 || step == total_steps);
         const auto t_now = std::chrono::steady_clock::now();
         const double since_log_s = std::chrono::duration<double>(t_now - t_last_log).count();
         const bool is_heartbeat = (step == 1 || since_log_s >= 5.0);
@@ -2166,6 +2189,9 @@ int run_real_case_ffsl(const echo::RunConfig& rcfg,
         if (is_out_step) {
             if (has_writer) {
                 writer.append_step(state->sim_time_s, *grid, *ref, *state, ens_diag);
+            }
+            if (is_subhourly_step) {
+                subhourly_writer.append_step(state->sim_time_s, *grid, *ref, *state, ens_diag, /*skip_diag_compute=*/has_writer);
             }
             auto d0 = echo::io::compute_diagnostics(*grid, *ref, *state, 0);
             const auto& gst = dycore.last_stats();
@@ -2187,7 +2213,11 @@ int run_real_case_ffsl(const echo::RunConfig& rcfg,
             }
             std::cout << "\n" << std::flush;
             t_last_log = std::chrono::steady_clock::now();
-        } else if (is_heartbeat) {
+        } else {
+            if (is_subhourly_step) {
+                subhourly_writer.append_step(state->sim_time_s, *grid, *ref, *state, ens_diag);
+            }
+            if (is_heartbeat) {
             const auto& gst = dycore.last_stats();
             const double elapsed_s = std::chrono::duration<double>(t_now - t_run0).count();
             const double avg_ms = (elapsed_s * 1000.0) / static_cast<double>(step);
@@ -2198,11 +2228,13 @@ int run_real_case_ffsl(const echo::RunConfig& rcfg,
                       << std::fixed << " | step=" << std::setprecision(0) << gst.step_wall_ms
                       << " ms (avg " << avg_ms << " ms/step, ETA " << eta_s << " s)\n" << std::flush;
             t_last_log = t_now;
+            }
         }
     }
     Kokkos::fence();
     double run_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_run0).count();
     writer.close();
+    if (has_subhourly) subhourly_writer.close();
 
     if (obs_4d_traj.n_obs > 0 && obs_4d_traj.count_recorded() > 0) {
         echo::View3D<echo::Real> bg_thp0_4d;
@@ -2506,8 +2538,10 @@ int run_real_case(int argc, char* argv[]) {
                     rcfg.io.out_profile = echo::OutputProfile::Core;
                 } else if (pv == "full") {
                     rcfg.io.out_profile = echo::OutputProfile::Full;
+                } else if (pv == "subhourly") {
+                    rcfg.io.out_profile = echo::OutputProfile::Subhourly;
                 } else {
-                    std::cerr << "[ECHO] Invalid --out-profile '" << pv << "' (expected: full | core)\n";
+                    std::cerr << "[ECHO] Invalid --out-profile '" << pv << "' (expected: full | core | subhourly)\n";
                     return 1;
                 }
             }
@@ -2529,6 +2563,8 @@ int run_real_case(int argc, char* argv[]) {
             else if (arg == "--restart-in")   rcfg.io.restart_in_path = next_val(arg);
             else if (arg == "--restart-out")  rcfg.io.restart_out_path = next_val(arg);
             else if (arg == "--out")          rcfg.io.out_path = next_val(arg);
+            else if (arg == "--subhourly-out") rcfg.io.subhourly_out_path = next_val(arg);
+            else if (arg == "--subhourly-interval") rcfg.io.subhourly_interval_s = std::max(1.0, std::stod(next_val(arg)));
             else if (arg == "--n-ens")        rcfg.grid.n_ens = std::max(1, std::stoi(next_val(arg)));
             else if (arg == "--hours")        rcfg.io.duration_s = std::max(0.0, std::stod(next_val(arg)) * 3600.0);
             else if (arg == "--minutes")      rcfg.io.duration_s = std::max(0.0, std::stod(next_val(arg)) * 60.0);
@@ -2982,6 +3018,26 @@ int run_real_case(int argc, char* argv[]) {
         writer.append_step(0.0, *grid, *ref, *state, ens_diag);
     }
 
+    echo::io::ForecastWriter subhourly_writer;
+    bool has_subhourly = false;
+    const double subhourly_interval_s = std::max(dt, rcfg.io.subhourly_interval_s);
+    const int subhourly_stride = std::max(1, static_cast<int>(std::llround(subhourly_interval_s / dt)));
+    if (!rcfg.io.subhourly_out_path.empty()) {
+        echo::io::ForecastWriterOptions sh_opts;
+        sh_opts.members_mode  = echo::MembersExportMode::None;
+        sh_opts.compress      = rcfg.io.compress;
+        sh_opts.out_profile   = echo::OutputProfile::Subhourly;
+        sh_opts.sync_interval = rcfg.io.sync_interval;
+        has_subhourly = subhourly_writer.create(rcfg.io.subhourly_out_path, meta, *grid, *state, sh_opts);
+        if (has_subhourly) {
+            std::cout << "  Subhourly : " << rcfg.io.subhourly_out_path
+                      << " (profile=subhourly, every " << std::setprecision(0) << std::fixed
+                      << subhourly_interval_s << " s, compress=" << echo::to_string(subhourly_writer.active_compression())
+                      << ")\n";
+            subhourly_writer.append_step(0.0, *grid, *ref, *state, ens_diag, /*skip_diag_compute=*/has_writer);
+        }
+    }
+
     const int total_steps = static_cast<int>(std::llround(duration_s / dt));
     const int out_stride = std::max(1, static_cast<int>(std::llround(out_interval_s / dt)));
     const int swath_stride = std::max(1, static_cast<int>(std::llround(60.0 / dt)));  // Track swaths every 60 s
@@ -3014,9 +3070,14 @@ int run_real_case(int argc, char* argv[]) {
             echo::ensemble::update_hazard_swaths(*grid, *ref, *state, ens_diag);
         }
 
-        if (step % out_stride == 0 || step == total_steps) {
+        const bool is_out_rk3 = (step % out_stride == 0 || step == total_steps);
+        const bool is_sh_rk3 = has_subhourly && (step % subhourly_stride == 0 || step == total_steps);
+        if (is_out_rk3) {
             if (has_writer) {
                 writer.append_step(state->sim_time_s, *grid, *ref, *state, ens_diag);
+            }
+            if (is_sh_rk3) {
+                subhourly_writer.append_step(state->sim_time_s, *grid, *ref, *state, ens_diag, /*skip_diag_compute=*/has_writer);
             }
             auto d0 = echo::io::compute_diagnostics(*grid, *ref, *state, 0);
             std::cout << "  [t=" << std::setw(6) << std::fixed << std::setprecision(0) << state->sim_time_s
@@ -3024,11 +3085,14 @@ int run_real_case(int argc, char* argv[]) {
                       << " m/s | max|u|=" << d0.max_abs_u
                       << " m/s | max_qr=" << std::setprecision(2) << d0.max_qr * 1000.0
                       << " g/kg | max_qi=" << d0.max_qi * 1000.0 << " g/kg\n";
+        } else if (is_sh_rk3) {
+            subhourly_writer.append_step(state->sim_time_s, *grid, *ref, *state, ens_diag);
         }
     }
     Kokkos::fence();
     double run_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_run0).count();
     writer.close();
+    if (has_subhourly) subhourly_writer.close();
 
     if (obs_4d_traj.n_obs > 0 && obs_4d_traj.count_recorded() > 0) {
         echo::da::LETKFConfig lcfg_4d;

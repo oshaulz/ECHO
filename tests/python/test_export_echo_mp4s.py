@@ -749,6 +749,73 @@ class TestExportEchoMP4s(unittest.TestCase):
             mod.fetch_spc_day1_outlook = orig_spc_otlk  # type: ignore[assignment]
             mod.fetch_spc_storm_reports = orig_spc_rpts  # type: ignore[assignment]
 
+    def test_dual_cadence_15min_subhourly_and_hourly_mp4s(self) -> None:
+        """15-min subhourly NetCDF drives refl/t2m/td2m/pwat/gust at 4x cadence while ir13_sim stays hourly."""
+        ffmpeg_exe = mod.find_ffmpeg_exe()
+        if ffmpeg_exe is None:
+            self.skipTest("ffmpeg not installed on host")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            hr_nc = make_synthetic_forecast_nc(td / "echo_v544_forecast.nc", nt=2, ny=20, nx=28, include_ir13=True)
+            sh_nc = td / "echo_v544_subhourly.nc"
+            ny, nx, nt_sh = 20, 28, 5  # 0, 900, 1800, 2700, 3600 s (15-min cadence)
+            lat1d = np.linspace(29.0, 38.0, ny, dtype=np.float32)
+            lon1d = np.linspace(-103.0, -90.0, nx, dtype=np.float32)
+            lon2d, lat2d = np.meshgrid(lon1d, lat1d)
+            write_synthetic_nc3(
+                sh_nc,
+                dims={"time": nt_sh, "y": ny, "x": nx},
+                variables={
+                    "time_s": (("time",), np.arange(nt_sh, dtype=np.float64) * 900.0, {"units": "seconds since init"}),
+                    "lat": (("y", "x"), lat2d, {"units": "degrees_north"}),
+                    "lon": (("y", "x"), lon2d, {"units": "degrees_east"}),
+                    "t2m_mean": (("time", "y", "x"), np.full((nt_sh, ny, nx), 285.0, dtype=np.float32), {"units": "K"}),
+                    "q2m_mean": (("time", "y", "x"), np.full((nt_sh, ny, nx), 0.0075, dtype=np.float32), {"units": "kg kg-1"}),
+                    "p_sfc_mean": (("time", "y", "x"), np.full((nt_sh, ny, nx), 98000.0, dtype=np.float32), {"units": "Pa"}),
+                    "dbz_comp_mean": (("time", "y", "x"), np.full((nt_sh, ny, nx), 32.0, dtype=np.float32), {"units": "dBZ"}),
+                    "pwat_mm_mean": (("time", "y", "x"), np.full((nt_sh, ny, nx), 24.5, dtype=np.float32), {"units": "mm"}),
+                    "gust_10m_mean": (("time", "y", "x"), np.full((nt_sh, ny, nx), 18.0, dtype=np.float32), {"units": "m s-1"}),
+                },
+                global_attrs={"Conventions": "CF-1.10", "valid_time_init_utc": "2026-12-28T03:00:00Z"},
+            )
+
+            out_dir = td / "out"
+            res = mod.export_echo_mp4s(
+                forecast_nc=hr_nc,
+                subhourly_nc="auto",
+                out_dir=out_dir,
+                cache_dir=td / "cache",
+                vars_list=["t2m", "td2m", "refl", "pwat", "gust", "ir13_sim"],
+                zooms_list=["full"],
+                fps=2.0,
+                dpi=72,
+                crf=23,
+                drive_dir="none",
+                offline=True,
+                save_previews=False,
+            )
+            by_var = {v["var"]: v for v in res["videos"]}
+            self.assertEqual(set(by_var.keys()), {"t2m", "td2m", "refl", "pwat", "gust", "ir13_sim"})
+            for k in ("t2m", "td2m", "refl", "pwat", "gust"):
+                self.assertEqual(by_var[k]["frames"], 5, f"{k} must render 5 15-min frames")
+                self.assertTrue(by_var[k]["subhourly"])
+                self.assertAlmostEqual(by_var[k]["fps"], 8.0, places=3)
+            self.assertEqual(by_var["ir13_sim"]["frames"], 2, "ir13_sim must stay at hourly cadence")
+            self.assertFalse(by_var["ir13_sim"]["subhourly"])
+            self.assertAlmostEqual(by_var["ir13_sim"]["fps"], 2.0, places=3)
+            for fn in ("pwat_sim_full.mp4", "gust_sim_full.mp4", "refl_vs_mrms_full.mp4"):
+                mp4_p = out_dir / fn
+                self.assertTrue(mp4_p.exists())
+                raw = mp4_p.read_bytes()
+                self.assertEqual(raw[4:8], b"ftyp")
+                self.assertIn(b"avc1", raw)
+                chk = subprocess.run(
+                    [str(ffmpeg_exe), "-v", "error", "-i", str(mp4_p), "-f", "null", "-"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(chk.returncode, 0, f"ffmpeg decode failed for {fn}: {chk.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

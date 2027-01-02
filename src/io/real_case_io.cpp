@@ -16532,8 +16532,21 @@ bool ForecastWriter::create(const std::string& path,
         put_text_att(ncid_, vid, "units", units);
     };
 
+    const bool subhourly_prof = (out_profile_ == OutputProfile::Subhourly);
     const bool full_prof = (out_profile_ == OutputProfile::Full);
 
+    if (subhourly_prof) {
+        // High-frequency 15-min lean 2D stream (NOAA HRRR wrfsubhf-style):
+        // composite reflectivity, 2m temperature, 2m humidity + surface pressure (exact Bolton Td2m),
+        // precipitable water, and instantaneous 10m surface wind gusts.
+        def3("t2m_mean", "K", v_t2m_mean_);
+        def3("q2m_mean", "kg kg-1", v_q2m_mean_);
+        def3("p_sfc_mean", "Pa", v_p_sfc_mean_);
+        put_text_att(ncid_, v_p_sfc_mean_, "standard_name", "surface_air_pressure");
+        def3("dbz_comp_mean", "dBZ", v_dbz_mean_);
+        def3("pwat_mm_mean", "mm", v_pwat_mean_);
+        def3("gust_10m_mean", "m s-1", v_gust_mean_);
+    } else {
     // Core ~15 operational forecast fields (written in BOTH OutputProfile::Core and OutputProfile::Full)
     def3("t2m_mean", "K", v_t2m_mean_);
     def3("t2m_spread", "K", v_t2m_spr_);
@@ -16642,6 +16655,7 @@ bool ForecastWriter::create(const std::string& path,
         def4("member_dbz_comp", "dBZ", v_mem_dbz_);
         def4("member_precip_total", "mm", v_mem_precip_);
     }
+    }
 
     put_text_att(ncid_, NC_GLOBAL, "Conventions", "CF-1.10");
     put_text_att(ncid_, NC_GLOBAL, "title", "ECHO Ensemble Non-Hydrostatic Forecast");
@@ -16680,17 +16694,19 @@ bool ForecastWriter::create(const std::string& path,
     stream_dir_.clear();
     stream_htopo_.clear();
     stream_stride_ = (ny >= 256 && nx >= 256) ? 4 : 1;
-    if (const char* sdir = std::getenv("ECHO_STREAM_DIR"); sdir != nullptr && sdir[0] != '\0') {
-        stream_dir_ = sdir;
-        std::error_code ec;
-        std::filesystem::create_directories(stream_dir_, ec);
-        const int ny_s = ny / stream_stride_;
-        const int nx_s = nx / stream_stride_;
-        stream_htopo_.resize(static_cast<size_t>(ny_s) * nx_s);
-        for (int js = 0; js < ny_s; ++js) {
-            for (int is = 0; is < nx_s; ++is) {
-                float v = static_cast<float>(h_ht(js * stream_stride_ + ng, is * stream_stride_ + ng));
-                stream_htopo_[static_cast<size_t>(js) * nx_s + is] = std::isfinite(v) ? v : -999.0f;
+    if (!subhourly_prof) {
+        if (const char* sdir = std::getenv("ECHO_STREAM_DIR"); sdir != nullptr && sdir[0] != '\0') {
+            stream_dir_ = sdir;
+            std::error_code ec;
+            std::filesystem::create_directories(stream_dir_, ec);
+            const int ny_s = ny / stream_stride_;
+            const int nx_s = nx / stream_stride_;
+            stream_htopo_.resize(static_cast<size_t>(ny_s) * nx_s);
+            for (int js = 0; js < ny_s; ++js) {
+                for (int is = 0; is < nx_s; ++is) {
+                    float v = static_cast<float>(h_ht(js * stream_stride_ + ng, is * stream_stride_ + ng));
+                    stream_htopo_[static_cast<size_t>(js) * nx_s + is] = std::isfinite(v) ? v : -999.0f;
+                }
             }
         }
     }
@@ -16698,11 +16714,13 @@ bool ForecastWriter::create(const std::string& path,
     tmp_mean_       = View2D<Real>("fw.mean", cfg_.ny_tot(), cfg_.nx_tot());
     tmp_spread_     = View2D<Real>("fw.spread", cfg_.ny_tot(), cfg_.nx_tot());
     tmp_prob_       = View2D<Real>("fw.prob", cfg_.ny_tot(), cfg_.nx_tot());
-    if (cfg_.enable_map_factors) {
-        tmp_u_hold_ = View2D<Real>("fw.u_hold", cfg_.ny_tot(), cfg_.nx_tot());
+    if (!subhourly_prof) {
+        if (cfg_.enable_map_factors) {
+            tmp_u_hold_ = View2D<Real>("fw.u_hold", cfg_.ny_tot(), cfg_.nx_tot());
+        }
+        tmp_wspd_       = View3D<Real>("fw.wspd", ne, cfg_.ny_tot(), cfg_.nx_tot());
+        tmp_precip_tot_ = View3D<Real>("fw.ptot", ne, cfg_.ny_tot(), cfg_.nx_tot());
     }
-    tmp_wspd_       = View3D<Real>("fw.wspd", ne, cfg_.ny_tot(), cfg_.nx_tot());
-    tmp_precip_tot_ = View3D<Real>("fw.ptot", ne, cfg_.ny_tot(), cfg_.nx_tot());
     for (int s = 0; s < STAGE_RING_N; ++s) {
         stage_d2d_ring_[s] = StageDev2D("fw.stage_d2d." + std::to_string(s), ny, nx);
         if constexpr (!std::is_same_v<MemSpace, StageHostMemSpace>) {
@@ -16741,7 +16759,8 @@ bool ForecastWriter::append_step(double sim_time_s,
                                  const Grid& grid,
                                  const ReferenceState& ref,
                                  const State& state,
-                                 ensemble::EnsembleDiagnostics& diag) {
+                                 ensemble::EnsembleDiagnostics& diag,
+                                 bool skip_diag_compute) {
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
     if (ncid_ < 0) return false;
     const int ne = cfg_.n_ens;
@@ -16750,24 +16769,32 @@ bool ForecastWriter::append_step(double sim_time_s,
     const int ng = cfg_.ng;
     const size_t n2 = static_cast<size_t>(ny) * static_cast<size_t>(nx);
 
-    ensemble::compute_convective_diagnostics(grid, ref, state, diag);
+    if (!skip_diag_compute) {
+        ensemble::compute_convective_diagnostics(grid, ref, state, diag);
+    }
 
-    auto u10 = state.sfc.u10m;
-    auto v10 = state.sfc.v10m;
-    auto pr  = state.precip_rain;
-    auto pi  = state.precip_ice;
-    auto wspd = tmp_wspd_;
-    auto ptot = tmp_precip_tot_;
+    const bool need_derived_2d = (v_wspd10m_mean_ >= 0 || v_precip_mean_ >= 0 ||
+                                  v_precip_spr_ >= 0 || v_prob_p10_ >= 0 ||
+                                  v_precip_pmm_ >= 0 || v_nmep_p10_ >= 0 ||
+                                  v_mem_wspd10m_ >= 0 || v_mem_precip_ >= 0);
+    if (need_derived_2d) {
+        auto u10 = state.sfc.u10m;
+        auto v10 = state.sfc.v10m;
+        auto pr  = state.precip_rain;
+        auto pi  = state.precip_ice;
+        auto wspd = tmp_wspd_;
+        auto ptot = tmp_precip_tot_;
 
-    Kokkos::parallel_for(
-        "fw.derived_2d",
-        make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
-        KOKKOS_LAMBDA(int e, int j, int i) {
-            Real u_v = u10(e, j, i);
-            Real v_v = v10(e, j, i);
-            wspd(e, j, i) = Kokkos::sqrt(u_v * u_v + v_v * v_v);
-            ptot(e, j, i) = pr(e, j, i) + pi(e, j, i);
-        });
+        Kokkos::parallel_for(
+            "fw.derived_2d",
+            make_policy_3d({0, ng, ng}, {ne, ng + ny, ng + nx}),
+            KOKKOS_LAMBDA(int e, int j, int i) {
+                Real u_v = u10(e, j, i);
+                Real v_v = v10(e, j, i);
+                wspd(e, j, i) = Kokkos::sqrt(u_v * u_v + v_v * v_v);
+                ptot(e, j, i) = pr(e, j, i) + pi(e, j, i);
+            });
+    }
 
     PendingWriteJob job;
     job.t_idx = static_cast<size_t>(time_step_);
@@ -16870,6 +16897,7 @@ bool ForecastWriter::append_step(double sim_time_s,
 
     stats_and_write(state.sfc.t2m,      Real(273.15), v_t2m_mean_, v_t2m_spr_, -1);
     stats_and_write(state.sfc.q2m,      Real(0.01),   v_q2m_mean_, v_q2m_spr_, -1);
+    if (v_u10m_mean_ >= 0 || v_u10m_spr_ >= 0 || v_v10m_mean_ >= 0 || v_v10m_spr_ >= 0) {
     if (cfg_.enable_map_factors) {
         // P13-VER1: Rotate each ensemble member (u10m, v10m) from LCC grid-relative to CF-1.10
         // Earth-relative (East/North) BEFORE computing both ensemble mean AND ensemble spread.
@@ -16923,6 +16951,7 @@ bool ForecastWriter::append_step(double sim_time_s,
     } else {
         stats_and_write(state.sfc.u10m, Real(0.0), v_u10m_mean_, v_u10m_spr_, -1);
         stats_and_write(state.sfc.v10m, Real(0.0), v_v10m_mean_, v_v10m_spr_, -1);
+    }
     }
     stats_and_write(tmp_wspd_,          Real(15.0),   v_wspd10m_mean_, -1, -1);
     // 500 hPa jet ensemble-mean wind (explicitly -999.0f wherever p_sfc < 500 hPa; rotated on GPU under LCC)
@@ -17047,18 +17076,20 @@ bool ForecastWriter::append_step(double sim_time_s,
         }
     };
 
-    const bool need_ens_prod = (ne >= 2);
+    const bool need_dbz_ens  = (ne >= 2) && (v_dbz_pmm_ >= 0 || v_dbz_med_ >= 0 || v_nmep_dbz40_ >= 0 || v_nmep_dbz35_ >= 0);
+    const bool need_prp_ens  = (ne >= 2) && (v_precip_pmm_ >= 0 || v_nmep_p10_ >= 0);
+    const bool need_uh_ens   = (ne >= 2) && (v_nmep_uh75_ >= 0);
     const bool want_mem_dbz  = (v_mem_dbz_ >= 0);
     const bool want_mem_prp  = (v_mem_precip_ >= 0);
-    if (need_ens_prod || want_mem_dbz) {
+    if (need_dbz_ens || want_mem_dbz) {
         copy_3d_interior(diag.dbz_comp, -30.0f, job.mem_dbz);
         job.write_mem_dbz = want_mem_dbz;
     }
-    if (need_ens_prod || want_mem_prp) {
+    if (need_prp_ens || want_mem_prp) {
         copy_3d_interior(tmp_precip_tot_, 0.0f, job.mem_precip);
         job.write_mem_precip = want_mem_prp;
     }
-    if (need_ens_prod) {
+    if (need_uh_ens) {
         copy_3d_interior(diag.uh_2_5, 0.0f, job.mem_uh25);
     }
     if (members_mode_ == MembersExportMode::All) {

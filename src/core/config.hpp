@@ -36,10 +36,11 @@ enum class ForecastCompression : int {
     Zstd    = 2   // Shuffle + Zstd level 1 (filter 32015, 4-8x faster; graceful fallback to deflate)
 };
 
-// Output variable profile for CF-1.10 ForecastWriter (IO-3: ~15 core vs ~56 full vars)
+// Output variable profile for CF-1.10 ForecastWriter (IO-3: ~15 core vs ~56 full vs 6 subhourly vars)
 enum class OutputProfile : int {
-    Full = 0,  // All ~56 operational diagnostic & severe/winter hazard variables (default)
-    Core = 1   // Lean ~15 core forecast variables (~3.5x smaller NetCDF-4)
+    Full      = 0,  // All ~56 operational diagnostic & severe/winter hazard variables (default)
+    Core      = 1,  // Lean ~15 core forecast variables (~3.5x smaller NetCDF-4)
+    Subhourly = 2   // High-frequency 6-var 2D stream (refl, t2m, q2m, p_sfc, pwat, gust_10m)
 };
 
 // Plain runtime settings for Stochastically Perturbed Parameterizations (W4.2 SPP)
@@ -64,6 +65,7 @@ struct IORunSettings {
     std::string restart_in_path;
     std::string restart_out_path;
     std::string out_path = "echo_forecast.nc";
+    std::string subhourly_out_path;  // Optional 15-min lean 2D NetCDF-4 output stream
 
     bool radar_nudge = false;
     bool save_members = true;
@@ -73,6 +75,7 @@ struct IORunSettings {
     int sync_interval = 4;  // nc_sync cadence in output frames (0 = sync only on close)
     double duration_s = 6.0 * 3600.0;
     double out_interval_s = 1800.0;
+    double subhourly_interval_s = 900.0;  // Subhourly cadence [s] (default: 900 s = 15 min)
 };
 
 // Unified lightweight configuration for an ECHO forecast / cycling run

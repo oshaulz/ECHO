@@ -370,7 +370,21 @@ bool apply_entry(RunConfig& cfg, const std::string& section_in,
                 cfg.io.out_profile = OutputProfile::Core;
                 return true;
             }
-            return fail_val("out_profile (full | core)");
+            if (pv == "subhourly") {
+                cfg.io.out_profile = OutputProfile::Subhourly;
+                return true;
+            }
+            return fail_val("out_profile (full | core | subhourly)");
+        }
+        if (key == "subhourly_out") {
+            cfg.io.subhourly_out_path = unquote(val_raw);
+            return true;
+        }
+        if (key == "subhourly_interval_s") {
+            double sv = 900.0;
+            if (!parse_double(val_raw, sv) || sv <= 0.0) return fail_val("positive subhourly_interval_s");
+            cfg.io.subhourly_interval_s = sv;
+            return true;
         }
         if (key == "sync_interval") {
             int si = 4;
@@ -423,8 +437,9 @@ const char* to_string(ForecastCompression comp) {
 
 const char* to_string(OutputProfile prof) {
     switch (prof) {
-        case OutputProfile::Full: return "full";
-        case OutputProfile::Core: return "core";
+        case OutputProfile::Full:      return "full";
+        case OutputProfile::Core:      return "core";
+        case OutputProfile::Subhourly: return "subhourly";
     }
     return "full";
 }
