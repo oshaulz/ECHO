@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ECHO Strictly Offline Rolling 30-60 Day EMOS & Quantile-Mapping Calibrator (Wave 4.2).
+"""ECHO Strictly Offline Rolling 30-60 Day EMOS & Quantile-Mapping Calibrator.
 
 Keeps ECHO's C++20/Kokkos prognostic core 100% pure physics while providing optional,
 strictly offline statistical post-processing for sub-2 km station micro-siting:
@@ -619,7 +619,7 @@ def run_self_test() -> int:
     dry_zero_val = float(qm_dry.calibrate(np.array([0.0]))[0])
 
     print("====================================================================")
-    print("  ECHO Wave 4.2 Offline Rolling EMOS / Quantile-Mapping Self-Test")
+    print("  ECHO Offline Rolling EMOS / Quantile-Mapping Self-Test")
     print("====================================================================")
     print(
         f"  T2m EMOS      : Fair CRPS {raw_t['fair_crps']:.3f} -> {cal_t['fair_crps']:.3f} K | "

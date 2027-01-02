@@ -9,7 +9,7 @@
 #include <iomanip>
 #include <iostream>
 
-// Benchmark 3: Moist Convective Thermal with Custom P3 Mixed-Phase Microphysics
+// Benchmark 3: Moist Convective Thermal with Custom P3 Mixed-crophysics
 // Verifies explicit moist convective updraft dynamics, latent heat release, cloud formation,
 // warm-rain autoconversion/accretion, P3 mixed-phase ice/rime generation aloft, and
 // global water mass conservation.

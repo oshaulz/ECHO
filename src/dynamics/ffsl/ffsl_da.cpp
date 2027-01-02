@@ -97,7 +97,7 @@ struct MemberObsCache {
     std::vector<double> psfc_thv1; // (ny * nx) k=0 virtual potential temperature
     std::vector<double> psfc_z0;   // (ny * nx) k=0 MSL height z_s(0)
     std::vector<double> ipw_mm;    // (ny * nx) column-integrated precipitable water [mm]
-    // P11-DA2: Per-column ABI profile cache for exact slant-path zenith evaluation at ob.aux_param
+    // Per-column ABI profile cache for exact slant-path zenith evaluation at ob.aux_param
     int abi_n_eff = 0;
     std::vector<double> abi_T, abi_qv, abi_qc, abi_qi, abi_pf, abi_am; // (ny * nx * abi_n_eff), contiguous per column
     std::vector<double> abi_ts, abi_em_sfc;                            // (ny * nx)
@@ -715,7 +715,7 @@ void aggregate_obs_rmse_and_spread(const std::vector<da::Observation>& obs,
 // Filter observations used by Horizontal-SO(2) morph alignment:
 //   - Drops zero-spread (var_b <= 1e-10) and gross-outlier (|innov| > qc_sigma * sqrt(var_b + sigma_o^2)) obs.
 //   - For RadarDBZ, checks global ensemble reflectivity spread across the RadarDBZ set so genuine
-//     displaced storms (e.g., warm-cycling / Gate 2C) stay active while cold-start zero-spread
+// displaced storms (e.g., warm-cycling) stay active while cold-start zero-spread
 //     RadarDBZ obs are completely skipped (preventing morph distortion).
 std::vector<da::Observation> filter_morph_obs(const std::vector<da::Observation>& obs,
                                               int ne,
@@ -751,7 +751,7 @@ std::vector<da::Observation> filter_morph_obs(const std::vector<da::Observation>
     for (size_t oi = 0; oi < obs.size(); ++oi) {
         const auto& ob = obs[oi];
         const auto obt = static_cast<da::ObsType>(ob.type);
-        // P10-DA1: Skip unsupported GPSRO / MW_TB / cloud-only obs in morph filter
+        // Skip unsupported GPSRO / MW_TB / cloud-only obs in morph filter
         if (obt == da::ObsType::Ceil || obt == da::ObsType::ClrSky ||
             da::is_gpsro_obs(obt) || da::is_mw_obs(obt)) continue;
         const double var_b = vars[oi];
@@ -838,7 +838,7 @@ void copy_morphed_member_fields(const State& src, int e_src, State& dst, int e_d
         cp4s(src.bir2, dst.bir2);
         cp4s(src.ni2, dst.ni2);
     }
-    // P11-DA3: Copy 3M P3 zi1/zi2 and wildfire smoke q_smoke when allocated
+    // Copy 3M P3 zi1/zi2 and wildfire smoke q_smoke when allocated
     if (src.has_p3_3mom() && dst.has_p3_3mom()) {
         cp4s(src.zi1, dst.zi1);
     }
@@ -1003,7 +1003,7 @@ void apply_morph_2d_gpu(const Grid& grid, const ReferenceState& ref,
         pull_scalar_4d_from_map_2d(src.bir2, e_src, dst.bir2, e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
         pull_scalar_4d_from_map_2d(src.ni2,  e_src, dst.ni2,  e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
     }
-    // P11-DA3: Morph 3M P3 zi1/zi2 and wildfire smoke q_smoke when allocated
+    // Morph 3M P3 zi1/zi2 and wildfire smoke q_smoke when allocated
     if (src.has_p3_3mom() && dst.has_p3_3mom()) {
         pull_scalar_4d_from_map_2d(src.zi1, e_src, dst.zi1, e_dst, fi_c, fj_c, nx, ny, nz, ng, per_x, per_y, true);
     }
@@ -1283,7 +1283,7 @@ void apply_morph_3d_gpu(const Grid& grid, const ReferenceState& ref,
                 d_ni2(e_dst, k, gj, gi)  = cast_morphed_scalar<StorageReal>(Kokkos::max(0.0, sample_2d_clamped_cubic(s_ni2,  e_src, k, ng, nx, ny, per_x, per_y, fi, fj)));
             });
     }
-    // P11-DA3: 3D morph of zi1, zi2, q_smoke when allocated
+    // 3D morph of zi1, zi2, q_smoke when allocated
     if (src.has_p3_3mom() && dst.has_p3_3mom()) {
         auto s_zi1 = src.zi1; auto d_zi1 = dst.zi1;
         Kokkos::parallel_for(
@@ -1935,7 +1935,7 @@ void estimate_member_morph_from_cache(const GridConfig& gcfg,
     const double h_delta = cfg.huber_delta_sigma;
     const double inv_nobs = 1.0 / static_cast<double>(obs.size());
 
-    // Stage 1: Multi-resolution global coarse translation search (avoids local minima at 8-15 km!)
+    // Multi-resolution global coarse translation search (avoids local minima at 8-15 km!)
     auto eval_uniform_shift_cost = [&](double sx, double sy) -> double {
         double cost = 0.0;
         for (const auto& ob : obs) {
@@ -1990,7 +1990,7 @@ void estimate_member_morph_from_cache(const GridConfig& gcfg,
         }
     }
 
-    // Stage 2: Smooth coarse control-grid local displacement refinement with smoothness + Jacobian barrier
+    // Smooth coarse control-grid local displacement refinement with smoothness + Jacobian barrier
     const int cnx = std::max(2, cfg.control_nx);
     const int cny = std::max(2, cfg.control_ny);
     const double cdx = lx / static_cast<double>(cnx);

@@ -30,16 +30,16 @@ ECHO_INLINE Real qsat_from_es(Real es, Real p) {
 }
 
 // Custom GPU-native Morrison & Milbrandt (2015) / Milbrandt et al. (2021) P3 Microphysics kernel:
-//  - Single or 2-category ice with 4 predicted moments (qi, qir, bir, ni) + optional W3.3A
+// Single or 2-category ice with 4 predicted moments (qi, qir, bir, ni) + optional
 //    3-moment 6th-moment reflectivity (zi1, zi2 [m^6 kg^-1]) predicting dynamic Gamma shape mu_i
 //  - 2-moment rain (qr, nr) + 2-moment Twomey cloud water (qc, nc) + vapor (qv)
-//  - Optional W3.3B wildfire smoke wet scavenging (in-cloud + below-cloud rain/snow washout),
+// Optional wildfire smoke wet scavenging (in-cloud + below-cloud rain/snow washout),
 //    surface dry deposition, and bounded concave Twomey CCN coupling (<= 1.5e9 kg^-1)
 //  - Exact cloud saturation adjustment, Khairoutdinov-Kogan warm rain, Cooper/Bigg nucleation,
 //    Wegener-Bergeron-Findeisen deposition, Cober-List riming, Hallett-Mossop rime splintering,
 //    rain-ice collection, ice aggregation, melting, and unconditionally stable mass-conserving
 //    implicit top-down sedimentation.
-//  - Optional W4.2 SPP multipliers (spp_p3_rime, spp_p3_auto) apply with 0-ULP identity when spp == nullptr
+// Optional SPP multipliers (spp_p3_rime, spp_p3_auto) apply with 0-ULP identity when spp == nullptr
 void step_p3(const Grid& grid, const ReferenceState& ref,
              const ModelConfig& mcfg, State& state, double dt,
              const ensemble::SPPFields* spp = nullptr);

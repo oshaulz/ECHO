@@ -18,7 +18,7 @@
 #include <iostream>
 #include <vector>
 
-// Phase 2 Benchmark C: Custom Kokkos 16-Member Ensemble LETKF Twin Experiment
+// Benchmark C: Custom Kokkos 16-Member Ensemble LETKF Twin Experiment
 // Verifies:
 //  1. 2-stream SW/LW radiation diurnal & cloud-shading physics
 //  2. Gross-error QC rejects bad SWOB outlier sensor
@@ -291,7 +291,7 @@ int main(int argc, char* argv[]) {
         }
 
         // =====================================================================
-        // Part 3 (W2.3): Displaced Narrow Squall-Line / LES Snowband A/B Benchmark
+        // Part 3: Displaced Narrow Squall-Line / LES Snowband A/B Benchmark
         //   Horizontal-SO(2) Morphing LETKF vs Standard Eulerian LETKF
         // =====================================================================
         {

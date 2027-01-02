@@ -29,7 +29,7 @@ import wofs_cycle
 
 class TestPipelineContracts(unittest.TestCase):
     # ------------------------------------------------------------------
-    # 1. WMO GRIB2: flags==0x30, LaD==Latin1, HAIL==(0,1,31) (P3/P4-OUT1)
+    # 1. WMO GRIB2: flags==0x30, LaD==Latin1, HAIL==(0,1,31) (P3)
     # ------------------------------------------------------------------
     def test_wmo_grib2_lcc_flags_lad_and_hail_code(self) -> None:
         cycle = datetime(2026, 5, 18, 12, 0, tzinfo=timezone.utc)
@@ -80,7 +80,7 @@ class TestPipelineContracts(unittest.TestCase):
             self.assertAlmostEqual(lad_deg, 38.5, places=3)
 
     # ------------------------------------------------------------------
-    # 2. Sub-hourly 900s/1800s exact-hour selection (P17-OUT1, P17-VER1)
+    # 2. Sub-hourly 900s/1800s exact-hour selection
     # ------------------------------------------------------------------
     def test_subhourly_exact_hour_selection_contracts(self) -> None:
         # Check export_grib2.py & colab_v53_score_vs_hrrr.py enforce exact-hour proximity (<= 30 s)
@@ -97,7 +97,7 @@ class TestPipelineContracts(unittest.TestCase):
         )
 
     # ------------------------------------------------------------------
-    # 3. HRRR LCC wind rotation & MRMS -99 dBZ clear-air preservation (P3/P9-VER1)
+    # 3. HRRR LCC wind rotation & MRMS -99 dBZ clear-air preservation (P3)
     # ------------------------------------------------------------------
     def test_hrrr_wind_rotation_and_mrms_clear_air_preservation(self) -> None:
         score_src = (SCRIPTS_DIR / "colab_v53_score_vs_hrrr.py").read_text(encoding="utf-8")
@@ -115,7 +115,7 @@ class TestPipelineContracts(unittest.TestCase):
         self.assertIn("-900", score_src)
 
     # ------------------------------------------------------------------
-    # 4. WGS-84 Ellipsoidal Polar Stereo for IMS 1 km Snow (P9-SFC1)
+    # 4. WGS-84 Ellipsoidal Polar Stereo for IMS 1 km Snow
     # ------------------------------------------------------------------
     def test_ims_wgs84_ellipsoidal_polar_stereo(self) -> None:
         # At 60N, -80W (standard parallel & central meridian), x==0 and y must match WGS-84 ellipsoid
@@ -152,7 +152,7 @@ class TestPipelineContracts(unittest.TestCase):
         )
 
     # ------------------------------------------------------------------
-    # 5. Cartesian WDIR across 360/0 (P8-PREP1)
+    # 5. Cartesian WDIR across 360/0
     # ------------------------------------------------------------------
     def test_cartesian_wdir_across_360_0(self) -> None:
         src = (PREP_DIR / "fetch_drivers.py").read_text(encoding="utf-8")
@@ -166,7 +166,7 @@ class TestPipelineContracts(unittest.TestCase):
         self.assertTrue(wdir_mean < 1.0 or wdir_mean > 359.0)
 
     # ------------------------------------------------------------------
-    # 6. Masked Coastal Soil Regrid (P12-PREP1)
+    # 6. Masked Coastal Soil Regrid
     # ------------------------------------------------------------------
     def test_masked_coastal_soil_regrid_no_ocean_bleed(self) -> None:
         # 4x4 lat/lon grid where ocean cells are NaN and land cells are 0.30
@@ -184,7 +184,7 @@ class TestPipelineContracts(unittest.TestCase):
         self.assertAlmostEqual(float(out[0, 0]), 0.30, places=3)
 
     # ------------------------------------------------------------------
-    # 7. GFS Pack-Ice Preservation (P12-PREP2)
+    # 7. GFS Pack-Ice Preservation
     # ------------------------------------------------------------------
     def test_gfs_pack_ice_preservation_contract(self) -> None:
         src = (PREP_DIR / "fetch_drivers.py").read_text(encoding="utf-8")
@@ -195,7 +195,7 @@ class TestPipelineContracts(unittest.TestCase):
         )
 
     # ------------------------------------------------------------------
-    # 8. OK Mesonet WSPD mph -> m/s (P10-PREP1)
+    # 8. OK Mesonet WSPD mph -> m/s
     # ------------------------------------------------------------------
     def test_okm_current_csv_mph_to_ms(self) -> None:
         csv_text = (
@@ -214,7 +214,7 @@ class TestPipelineContracts(unittest.TestCase):
             self.fail(f"Expected wspd_ms or wspd_mph in parsed OKM record: {rec}")
 
     # ------------------------------------------------------------------
-    # 9. Deterministic Surface-Only Holdouts & MADIS/SWOB Dedup (P14-DA1/PREP1)
+    # 9. Deterministic Surface-Only Holdouts & MADIS/SWOB Dedup (PREP1)
     # ------------------------------------------------------------------
     def test_deterministic_surface_only_holdouts(self) -> None:
         rows = []
@@ -248,7 +248,7 @@ class TestPipelineContracts(unittest.TestCase):
             self.assertNotIn("T3D", hold_types, "Upper-air T3D obs must never be held out")
 
     # ------------------------------------------------------------------
-    # 10. HDF5 / NetCDF Magic-Byte Cache Guard (P13-PREP1)
+    # 10. HDF5 / NetCDF Magic-Byte Cache Guard
     # ------------------------------------------------------------------
     def test_hdf5_magic_byte_cache_guard(self) -> None:
         self.assertTrue(fetch_surface_analysis._has_valid_hdf5_netcdf_magic(b"\x89HDF\r\n\x1a\n" + b"\x00" * 16))
@@ -257,7 +257,7 @@ class TestPipelineContracts(unittest.TestCase):
         self.assertFalse(fetch_surface_analysis._has_valid_hdf5_netcdf_magic(b""))
 
     # ------------------------------------------------------------------
-    # 11. WoFS ForecastWriter Schema Parity (P11-PIPE1)
+    # 11. WoFS ForecastWriter Schema Parity
     # ------------------------------------------------------------------
     def test_wofs_forecast_writer_schema_parity(self) -> None:
         wofs_src = (PREP_DIR / "wofs_cycle.py").read_text(encoding="utf-8")
@@ -266,7 +266,7 @@ class TestPipelineContracts(unittest.TestCase):
         self.assertIn("uh_2_5", wofs_src)
 
     # ------------------------------------------------------------------
-    # 12. Colab v5.3.8 & v5.3.9 Notebooks: Valid JSON, 0 "H100" Mentions & Smart Cache Reuse
+    # 12. Historical Colab Notebooks: Valid JSON, 0 "H100" Mentions & Smart Cache Reuse
     # ------------------------------------------------------------------
     def test_colab_v538_notebook_zero_h100_and_valid_json(self) -> None:
         nb_path = SCRIPTS_DIR / "echo_v538_colab.ipynb"

@@ -325,7 +325,7 @@ class TestExportGrib2Suite(unittest.TestCase):
             )
 
             # 3. Round-trip decode EVERY message and verify values + WMO metadata + LCC grid
-            # v5.4.2 (#339): ECHO q2m_mean is internal mixing ratio r -> exported SPFH is q = r / (1 + r),
+            # ECHO q2m_mean is internal mixing ratio r -> exported SPFH is q = r / (1 + r),
             # and derived DPT/RH use is_mixing_ratio=True (ZERO double-conversion!).
             expected_spfh = grib.mixing_ratio_to_spfh_kgkg(fields["q2m_mean"])
             expected_dpt = grib.compute_td2m_bolton_k(
@@ -457,7 +457,7 @@ class TestExportGrib2Suite(unittest.TestCase):
             valid = np.isfinite(t2m_masked)
             np.testing.assert_allclose(dec_t["values"][valid], t2m_masked[valid], atol=1.0e-3)
             # Sub-arctic SPFH span is 0.0018 kg/kg -> 16-bit quantization error must be < 1e-7 kg/kg!
-            # v5.4.2 (#339): q_winter is ECHO mixing ratio r -> exported WMO SPFH is r / (1 + r).
+            # q_winter is ECHO mixing ratio r -> exported WMO SPFH is r / (1 + r).
             np.testing.assert_allclose(dec_q["values"], q_winter / (1.0 + q_winter), atol=1.0e-7)
 
     def test_live_h5py_locking_false_streaming_leads_and_drive_sync(self) -> None:
@@ -841,7 +841,7 @@ class TestExportGrib2Suite(unittest.TestCase):
             self.assertEqual(dec_asnow["fcst_str"], "0-6 hour acc fcst")
             np.testing.assert_allclose(dec_asnow["values"], fields["snow_accum_cm_mean"] * 0.01, atol=1.0e-4)
 
-            # Bolton DPT must use p_sfc_mean = 78000 Pa (not 101325 Pa!) and is_mixing_ratio=True (#339)
+            # Bolton DPT must use p_sfc_mean = 78000 Pa (not 101325 Pa!) and is_mixing_ratio=True
             dpt_expected = grib.compute_td2m_bolton_k(
                 fields["q2m_mean"], fields["p_sfc_mean"], t2m_k=fields["t2m_mean"], is_mixing_ratio=True
             )

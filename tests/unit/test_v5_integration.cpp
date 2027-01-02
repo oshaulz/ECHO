@@ -238,7 +238,7 @@ void test_part1_and_part4_full_v5_and_io() {
     const int nyt = gcfg.ny_tot();
     const int nxt = gcfg.nx_tot();
 
-    // Populate heterogeneous W3.1/W3.4 surface quadrants:
+    // Populate heterogeneous surface quadrants:
     //   Q0 (j<8, i<8): Boreal forest + 2-layer snowpack (forest_frac=0.8, snow_swe=40, gvf=0.75)
     //   Q1 (j<8, i>=8): Urban SLUCM-lite (urban_frac=0.75, gvf=0.25)
     //   Q2 (j>=8, i<8): Inland lake FLake-lite (land_mask=0, lake_depth=25m)
@@ -450,7 +450,7 @@ void test_part1_and_part4_full_v5_and_io() {
                    "max_helm=" + std::to_string(max_h_c));
     }
 
-    // Part 1B: Full 4-physics coupled integration (including W3.1/W3.4 surface snow/canopy/FLake/urban)
+    // Part 1B: Full 4-physics coupled integration (including surface snow/canopy/FLake/urban)
     double max_helm = 0.0;
     for (int step = 0; step < 6; ++step) {
         dycore.step(state, 60.0);
@@ -524,7 +524,7 @@ void test_part1_and_part4_full_v5_and_io() {
                    "max_zi1=" + std::to_string(max_z1) + ", max_zi2=" + std::to_string(max_z2));
     }
 
-    // Check W3.1/W3.4 2-layer snow, 2-source canopy, FLake-lite, Urban states active
+    // Check 2-layer snow, 2-source canopy, FLake-lite, Urban states active
     {
         auto h_tsn0  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_snow0);
         auto h_tveg  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, state.sfc.t_veg);
@@ -540,7 +540,7 @@ void test_part1_and_part4_full_v5_and_io() {
                    ", lake_t_ml=" + std::to_string(tlk) + ", t_urban=" + std::to_string(turb));
     }
 
-    // Part 4: Restart NetCDF round-trip + init NetCDF W3.1/W3.4 round-trip + IO-3 Core vs Full
+    // Part 4: Restart NetCDF round-trip + init NetCDF round-trip + IO-3 Core vs Full
     std::cout << "\n[Part 4] Restart Round-Trip (v5 tracers + W3.1/W3.4) & IO-3 Core vs Full...\n";
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
     const std::string rst_path  = "/tmp/echo_v5_int_restart.nc";
@@ -568,7 +568,7 @@ void test_part1_and_part4_full_v5_and_io() {
                "Exact restart round-trip (u, zi1, zi2, q_smoke, smoke_dep, t_snow0, t_veg, lake_t_ml)",
                "max_diff_smk=" + std::to_string(diff_smk) + ", max_diff_tsn0=" + std::to_string(diff_tsn0));
 
-    // Static init NetCDF round-trip for W3.1/W3.4 fields
+    // Static init NetCDF round-trip for snow, canopy, lake, and urban fields
     echo::io::CaseMetadata meta;
     meta.grid_cfg = gcfg;
     meta.day_of_year = 180.0;
@@ -667,7 +667,7 @@ void test_part1_and_part4_full_v5_and_io() {
 }
 
 // ============================================================================
-// Part 2: W4.2 GPU SPP Ensemble Spread + W2.4 Ensemble-Safe Spectral Nudging
+// Part 2: GPU SPP Ensemble Spread + Ensemble-Safe Spectral Nudging
 // ============================================================================
 void test_part2_spp_and_spectral_nudging() {
     std::cout << "\n[Part 2] Multi-Member GPU SPP Spread + W2.4 Ensemble-Safe Spectral Nudging...\n";
@@ -812,7 +812,7 @@ void test_part2_spp_and_spectral_nudging() {
 }
 
 // ============================================================================
-// Part 3: W2.1/W2.2 Hybrid EnVar + GPS-IPW + GOES ABI + Online VarBC
+// Part 3: Hybrid EnVar + GPS-IPW + GOES ABI + Online VarBC
 // ============================================================================
 void test_part3_hybrid_envar_ipw_abi_varbc() {
     std::cout << "\n[Part 3] W2.1/W2.2 Hybrid EnVar + GPS-IPW + GOES ABI + Online VarBC...\n";
@@ -1052,7 +1052,7 @@ void test_part6_wet_hail_dielectric_and_varbc() {
         // Also check dry rimed ice (Cat-2, fr=0.85, T=263.15 K, q_liq=0.0) in both 2M & 3M
         double dbz_2m_gr = 0.0, dbz_3m_gr = 0.0;
         eval_round_trip(45.0, 0.85, 750.0, 263.15, 0.0, dbz_2m_gr, dbz_3m_gr);
-        // v5.4.0: Both 2M and 3M apply physical (1 - fr)-weighted d_snow_cap on dry unrimed snow;
+        // Both 2M and 3M apply physical (1 - fr)-weighted d_snow_cap on dry unrimed snow;
         // verify exact 3M-to-2M parity (<= 0.5 dB) plus 0-dB wet-growth immunity & rimed graupel round-trip.
         const double err_3m_snow = std::abs(dbz_3m_dry - dbz_2m_dry);
         const double err_2m_gr   = std::abs(dbz_2m_gr - 45.0);
@@ -1135,7 +1135,7 @@ void test_part6_wet_hail_dielectric_and_varbc() {
 }
 
 // ============================================================================
-// Part 7: v5.2 Cross-Track Seams (Register-Fused P3 out_phase_bits <-> Ffsl3D
+// Part 7: Cross-Track Seams (Register-Fused P3 out_phase_bits <-> Ffsl3D
 //         col_flags/qcond_tile_mask_ Bit Mapping & reset_hazard_swaths)
 // ============================================================================
 void test_part7_v52_cross_track_seams() {
@@ -1396,7 +1396,7 @@ void test_part7_v52_cross_track_seams() {
 void test_part8_v53_wave5_seams() {
     std::cout << "\n[Part 8] v5.3 Wave 5 Cross-Track E2E Integration Seams (W5.1 / W5.2 / W5.3 / snow_age_days)\n";
 
-    // 8A. W5.1 GPSRO + MW_TB 12-col CSV -> ObsType -> GPU Balanced 3D-Var (2 outer loops) & <1e-12 adjoint
+    // 8A. GPSRO + MW_TB 12-col CSV -> ObsType -> GPU Balanced 3D-Var (2 outer loops) & <1e-12 adjoint
     {
         const int nx = 16, ny = 16, nz = 24;
         echo::GridConfig gcfg = make_test_grid_cfg(nx, ny, nz, 1, /*davies=*/false);
@@ -1529,7 +1529,7 @@ void test_part8_v53_wave5_seams() {
                    ", J=" + std::to_string(vstats.cost_initial) + "->" + std::to_string(vstats.cost_final));
     }
 
-    // 8B. W5.2 DualResEnVarOp wired into Balanced3DVar via apply_B_ens_dual_packed5 (exact SPD & RMSE win)
+    // 8B. DualResEnVarOp wired into Balanced3DVar via apply_B_ens_dual_packed5 (exact SPD & RMSE win)
     {
         const int nx = 20, ny = 20, nz = 12, n_ens_c = 12;
         echo::GridConfig gcfg = make_test_grid_cfg(nx, ny, nz, n_ens_c, /*davies=*/false);
@@ -1714,7 +1714,7 @@ void test_part8_v53_wave5_seams() {
                    std::to_string(rmse_u_stat) + " -> " + std::to_string(rmse_u_dual) + " m/s");
     }
 
-    // 8C. W5.3 Optional echo_init.nc snow/lake 2D fields loading + graceful cold-start fallback
+    // 8C. Optional echo_init.nc snow/lake 2D fields loading + graceful cold-start fallback
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
     {
         const int nx = 8, ny = 8, nz = 10;
@@ -1745,7 +1745,7 @@ void test_part8_v53_wave5_seams() {
         const bool w_ok = echo::io::write_init_netcdf(nc_base, meta, grid, ref, st) &&
                           echo::io::write_init_netcdf(nc_w53,  meta, grid, ref, st);
 
-        // Append the 6 optional W5.3 2D variables to nc_w53
+        // Append the 6 optional 2D variables to nc_w53
         bool app_ok = false;
         if (w_ok) {
             int ncid = -1;
@@ -1871,7 +1871,7 @@ void test_part8_v53_wave5_seams() {
                 dyc.step(st, 60.0);
             }
             Kokkos::fence();
-            const int j_chk = gcfg.ng + 3, i_chk = gcfg.ng + 3; // Non-anchor RAD-2 corner (odd, odd)
+            const int j_chk = gcfg.ng + 3, i_chk = gcfg.ng + 3; // Non-anchor corner (odd, odd)
             auto h_swd = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.sfc.sw_down);
             auto h_swn = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.sfc.sw_net);
             sw_dn_out  = static_cast<double>(h_swd(0, j_chk, i_chk));
@@ -1898,7 +1898,7 @@ void test_part8_v53_wave5_seams() {
         const double alb_g_fresh = 1.0 - g_net_v5_f / std::max(1.0, g_dn_v5_f);
         const double alb_g_aged  = 1.0 - g_net_v5_a / std::max(1.0, g_dn_v5_a);
 
-        // v5.3.8 NCH-R4: snow_age_days() is unconditionally active in CGrid & Ffsl3D (matches surface_layer.cpp)
+        // snow_age_days is unconditionally active in CGrid & Ffsl3D (matches surface_layer.cpp)
         check_cond(c_dn_v5_f > 200.0 && g_dn_v5_f > 200.0 &&
                    c_net_off_f == c_net_v5_f && c_net_off_a == c_net_v5_a &&
                    g_net_off_f == g_net_v5_f && g_net_off_a == g_net_v5_a &&
@@ -1909,7 +1909,7 @@ void test_part8_v53_wave5_seams() {
                    ", Ffsl3D alb=" + std::to_string(alb_g_fresh) + "/" + std::to_string(alb_g_aged));
     }
 
-    // 8E. v5.3.2 P0-5c Cold-Start Sub-Snow Recovery (order-safe ts1_eff, permafrost preservation, 0-ULP warm-start parity)
+    // 8E. Cold-Start Sub-Snow Recovery (order-safe ts1_eff, permafrost preservation, 0-ULP warm-start parity)
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
     {
         const int nx = 8, ny = 6, nz = 8;
@@ -2054,7 +2054,7 @@ void test_part8_v53_wave5_seams() {
                    "v5.3.2 P0-5c order-safe cold-start sub-snow recovery, permafrost preservation & 0-ULP warm-start parity");
     }
 
-    // 8E. v5.3.3 Integrated DA Seam: Negative-time_s FGAT + Coastal Snap + GPS-RO 24 km Cap + Shallow-Snow 3D-Var
+    // 8E. Integrated DA Seam: Negative-time_s FGAT + Coastal Snap + GPS-RO 24 km Cap + Shallow-Snow 3D-Var
     {
         echo::GridConfig gcfg = make_test_grid_cfg(14, 10, 20, 1, /*davies=*/false);
         gcfg.dx = 4000.0; gcfg.dy = 4000.0; gcfg.z_top = 32000.0;

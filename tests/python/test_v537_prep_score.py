@@ -343,7 +343,7 @@ class TestV537PrepGribAndColab(unittest.TestCase):
         ice_frac = np.zeros((ny, nx), dtype=np.float32)
         h_ice = np.zeros((ny, nx), dtype=np.float32)
 
-        # Soil & urban test fields (v5.4.0: arid q_soil=0.07 <= 0.08 stays 0-ULP; moist block calibrated with w_blend=0.35)
+        # Soil & urban test fields (arid q_soil=0.07 <= 0.08 stays 0-ULP; moist block calibrated with w_blend=0.35)
         soil_avail = np.full((ny, nx), 0.20, dtype=np.float32)
         soil_avail[12:16, 16:20] = 0.45
         soil_type = np.full((ny, nx), 4.0, dtype=np.float32)
@@ -457,7 +457,7 @@ class TestV537PrepGribAndColab(unittest.TestCase):
         ):
             self.assertIn(req, all_code, f"Missing {req!r} in echo_v537_colab.ipynb")
 
-        # Verify v5.3.5 and v5.3.6 notebooks remain untouched on disk
+        # Verify earlier archived Colab notebooks remain untouched on disk
         self.assertTrue((REPO_ROOT / "scripts" / "echo_v535_colab.ipynb").exists())
         self.assertTrue((REPO_ROOT / "scripts" / "echo_v536_colab.ipynb").exists())
 

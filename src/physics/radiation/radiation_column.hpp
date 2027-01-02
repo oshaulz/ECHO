@@ -13,7 +13,7 @@ constexpr Real SOLAR_S0 = Real(1361.0);          // Total solar irradiance [W m^
 // (larger than 50-100 km GCM L_cf ~ 2000 m; condensate overlap uses alpha_i = alpha_cf^2 -> L_i = 2750 m).
 constexpr Real CLOUD_OVERLAP_DECORR_M = Real(5500.0);
 
-// Wave 3.3B calibrated biomass-burning wildfire smoke radiative parameters (Reid et al. 2005 / HRRR-Smoke):
+// B calibrated biomass-burning wildfire smoke radiative parameters (Reid et al. 2005 / HRRR-Smoke):
 //   - Mass extinction efficiency at 550 nm: 5.0 m^2/g = 5000 m^2/kg
 //   - Single-scattering albedo (SW): omega_0 = 0.91 (produces both surface dimming & elevated plume heating)
 //   - Asymmetry parameter (SW): g = 0.66
@@ -958,7 +958,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
     }
     (void)enable_smoke_rad;
 
-    // Optional W3.3B wildfire smoke column AOD pre-pass with exact proportional cap (AOD_550 <= 4.0).
+    // Optional wildfire smoke column AOD pre-pass with exact proportional cap (AOD_550 <= 4.0).
     // Fast-skips completely with 0-ULP bit-exact parity when enable_smoke_rad == false or q_smoke == 0!
     Real smoke_cap_scale = Real(1.0);
     bool col_has_smoke   = false;
@@ -1029,7 +1029,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
     Real t_sw_tot_col = Real(0.0);
     Real t_sw_ice_col = Real(0.0);
 
-    // Sliding 3-register vertical window (z_agl, theta_l, q_t, theta_v) for W3.2 unified
+    // Sliding 3-register vertical window (z_agl, theta_l, q_t, theta_v) for unified
     // turbulence-driven subgrid variance sigma_s (0 extra SMEM arrays, 100% register-resident!).
     Real z_accum = Real(0.0);
     Real z_c     = Real(0.5) * col.dz_s(0);
@@ -1216,7 +1216,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
                                 ? Kokkos::min(Real(0.50), qr_k / Real(5.0e-4))
                                 : Real(0.0);
         Real cf = Kokkos::max(cf_res, cf_r);
-        // Wave 3.2 + v5.3.4 P0-R2: Universal turbulence-driven subgrid scalar variance closure
+        // Universal turbulence-driven subgrid scalar variance closure
         // (MYNN-EDMF v4 / SHOC-lite) shared identically with pbl_column.hpp, feeding exact
         // saturation-deficit variance sigma_s into the C^0-continuous Chaboureau-Bechtold (2002)
         // cloud PDF. Align sub_wt denominator to 4e-5 (matching cf_res = min(1, q_cond / 4e-5))
@@ -1239,8 +1239,8 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
             //   - In active/well-mixed cold BL layers (f_stab high, T < 269.15 K): WBF mixed-phase glaciation
             //   - In strong calm surface inversions (f_stab << 1): stays liquid-saturated (suppresses fake ice-fog!)
             //   - In cold upper troposphere (T < 248.15 K): homogeneous/deposition ice nucleation
-            // v5.4.3 F5: Bounded elevated low-stratus retention strictly within 180 m <= z_c <= 2500 m:
-            // restores RAD-1 (h_pbl_floor -> 450 m, overcast cf lift, chi_ovc) inside the low-stratus
+            // Bounded elevated low-stratus retention strictly within 180 m <= z_c <= 2500 m:
+            // restores (h_pbl_floor -> 450 m, overcast cf lift, chi_ovc) inside the low-stratus
             // band while keeping 0-ULP dawn-fog guard (z_c <= 180 m) AND 0-ULP clear-sky/cirrus guard (z_c >= 2500 m).
             const bool has_res_cond = (q_cond > Real(1.0e-6));
             const Real qs_l = qsat_liquid(T_k, p_k);
@@ -1634,7 +1634,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
     // Calibrated 5-band x 2-term correlated-k LW gas optics matching McClatchey (1972) LBLRTM/ICRCCM
     // clear-sky surface LW_down and TOA OLR within ~±0.3..3 W/m^2 across SAW, MLW, and MLS.
     constexpr Real lw_gw[2]       = {Real(0.60), Real(0.40)};
-    // v5.4.4 P1-LW: Band-0 (0-540 cm^-1 rotational H2O) downward stream uses physical Elsasser
+    // Band-0 (0-540 cm^-1 rotational H2O) downward stream uses physical Elsasser
     // diffusivity D_dn_b0 = lw_d_up (1.66, keeping lw_d_dn = 1.95 on Bands 1-4) with downward
     // quadrature weights {0.42, 0.58} to recover ultra-dry (PWAT < 3.5 mm) clear-sky DLWRF
     // while keeping upward weights {0.60, 0.40} (0-ULP TOA OLR parity) and exact Kirchhoff closure.
@@ -1654,7 +1654,7 @@ ECHO_INLINE void compute_radiation_column_impl(RadColumnAccessor& col, RadScratc
         {Real(2.5e-5), Real(2.5e-4)}
     };
     constexpr Real lw_kcont[5]    = {Real(0.25), Real(0.12), Real(0.76), Real(0.04), Real(0.0)};
-    // v5.3.4 P0-R3: Mild downward-stream clear-sky LW_dn calibration (D_dn = 1.95, kct2_dn = 0.58)
+    // Mild downward-stream clear-sky LW_dn calibration (D_dn = 1.95, kct2_dn = 0.58)
     // improves high-elevation dry clear-sky LW_dn (+7..+8 W/m^2) while keeping the upward LW sweep
     // (D_up = 1.66, lw_kcont[2] = 0.76) 100% exact baseline -> 0.000 W/m^2 TOA OLR shift and
     // machine-exact column energy conservation with zero extra SMEM arrays!
@@ -1919,7 +1919,7 @@ ECHO_INLINE void compute_radiation_column(RadColumnAccessor& col, int nz,
     compute_radiation_column_impl(col, scr, nz, doy, utc_now, has_moist, has_ice, enable_smoke_rad);
 }
 
-// TeamPolicy / GPU shared-memory entry point (RAD-1: 0 B thread-local spill, 0 bank conflicts when stride % 32 == 0;
+// TeamPolicy / GPU shared-memory entry point (0 B thread-local spill, 0 bank conflicts when stride % 32 == 0;
 // caller provides stride * rad_smem_floats_per_thread(nz) floats of warp-strided shared memory).
 template <typename RadColumnAccessor>
 ECHO_INLINE void compute_radiation_column_smem(RadColumnAccessor& col, Real* smem_base, int tid, int stride,

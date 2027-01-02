@@ -63,7 +63,7 @@ double view_dot(const ViewT& a, const ViewT& b) {
 }
 
 // ============================================================================
-// 1. Irregular 24x24x16 Coast/Terrain Mask: Exact Adjoint + Unit Variance (P2-DA1)
+// 1. Irregular 24x24x16 Coast/Terrain Mask: Exact Adjoint + Unit Variance
 // ============================================================================
 void test_dualres_irregular_mask_adjoint_and_unit_variance() {
     std::cout << "[EnVar 1] Irregular 24x24x16 Coast/Terrain Adjoint & Unit Variance (P2-DA1)\n";
@@ -176,7 +176,7 @@ void test_dualres_irregular_mask_adjoint_and_unit_variance() {
 }
 
 // ============================================================================
-// 2. Hydrostatic B_ens Aloft dpi(k) != 0 & SPD Check (P2-DA2)
+// 2. Hydrostatic B_ens Aloft dpi(k) != 0 & SPD Check
 // ============================================================================
 void test_hydrostatic_bens_aloft_and_spd() {
     std::cout << "[EnVar 2] Hydrostatic B_ens Aloft dpi(k)!=0 & SPD Symmetry (P2-DA2)\n";
@@ -224,7 +224,7 @@ void test_hydrostatic_bens_aloft_and_spd() {
 }
 
 // ============================================================================
-// 3. LETKF Companion-Moment Invariants & GPSRO/MW Handling (P10-DA1, P11-DA1)
+// 3. LETKF Companion-Moment Invariants & GPSRO/MW Handling
 // ============================================================================
 void test_letkf_companion_moments_and_sat_obs() {
     std::cout << "[EnVar 3] LETKF P3 Companion-Moment Invariants & Sat-Obs Safety (P10/P11-DA1)\n";
@@ -314,7 +314,7 @@ void test_letkf_companion_moments_and_sat_obs() {
 }
 
 // ============================================================================
-// 4. MW Emissivity Polarization (ATMS theta_s vs GMI conical-V) & Adjoint (P9/P10/P13-DA)
+// 4. MW Emissivity Polarization (ATMS theta_s vs GMI conical-V) & Adjoint
 // ============================================================================
 void test_mw_polarization_and_adjoint() {
     std::cout << "[EnVar 4] MW ATMS Scan-Angle Polarization vs GMI Conical-V & TLM/Adj\n";
@@ -364,7 +364,7 @@ void test_mw_polarization_and_adjoint() {
 }
 
 // ============================================================================
-// 5. ABI Slant-Path zenith_deg != 0 Limb Darkening (P11-DA2) & Non-Uniform WF (P15-DA1)
+// 5. ABI Slant-Path zenith_deg != 0 Limb Darkening & Non-Uniform WF
 // ============================================================================
 void test_abi_slant_path_and_nonuniform_wf() {
     std::cout << "[EnVar 5] ABI Slant-Path zenith_deg!=0 Limb Darkening & Non-Uniform WF\n";

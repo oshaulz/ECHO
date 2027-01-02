@@ -6,26 +6,10 @@
 
 namespace echo::sat {
 
-// =============================================================================
-// Wave 5.1 Native GPU Satellite Sounder Observation Operators (Header-Only)
-//   Zero external CRTM / RTTOV / JEDI / ROPP dependencies.
-//   Pure C++20 / Kokkos `ECHO_INLINE` GPU-native operators with ZERO large
-//   stack arrays in device/streaming kernels (`0 B` local-memory spill!).
-//
-// Operators:
-//   1. GPSROOperator      : Smith-Weintraub refractivity + 1D Healy-Thepaut (2006)
-//                           log-linear Abel-transform bending angle forward,
-//                           exact TLM, exact discrete adjoint (d_alpha -> dT, dqv, dP),
-//                           and tropospheric-multipath observation error model sigma_ro(z).
-//   2. MicrowaveSounderOp : Polar-orbiter all-sky microwave sounder/imager RT
-//                           (ATMS / MHS / GMI 6-channel GPU table: 23.8, 31.4, 52.8,
-//                            53.6, 89.0, 183.3+/-3 GHz), ocean Fresnel/FASTEM-lite
-//                           wind & zenith emissivity vs land emissivity, O2 + H2O +
-//                           Liebe/Rayleigh CLW + frozen hydrometeor scattering,
-//                           Geer-Bauer (2011) symmetric all-sky obs error, and
-//                           exact zero-stack streaming TLM + discrete adjoint
-//                           (dTb -> dT, dqv, dqc, dqi, dTskin).
-// =============================================================================
+// GPU-native satellite sounder observation operators (forward, TLM, discrete adjoint):
+//   - GPSROOperator      : Smith-Weintraub refractivity + 1D Abel bending angle
+//   - MicrowaveSounderOp : 6-channel all-sky microwave RT (ATMS / MHS / GMI)
+// Streaming variants avoid per-level device stack arrays to prevent local-memory spill.
 
 constexpr int kMaxLevels = 128;
 
@@ -717,9 +701,9 @@ struct MicrowaveSounderOp {
 
     // Physically grounded ocean Fresnel / FASTEM-lite wind & zenith emissivity blended with land.
     // Also computes exact analytical derivative d(em_sfc)/d(T_skin) via seawater Debye permittivity.
-    // P10-DA2: Cross-track scanners (ATMS/MHS) mix ocean V/H polarization by mechanical scan angle
+    // Cross-track scanners (ATMS/MHS) mix ocean V/H polarization by mechanical scan angle
     // theta_s = arcsin((R_e / (R_e + H_orb)) * sin(theta_e)), not Earth zenith theta_e.
-    // P9-DA1: Conical scanners (GPM GMI) use pure vertical polarization (pv = 1.0) when is_conical_v == true.
+    // Conical scanners (GPM GMI) use pure vertical polarization (pv = 1.0) when is_conical_v == true.
     ECHO_INLINE static double eval_surface_emissivity_deriv(int ch,
                                                             double T_skin,
                                                             double zenith_deg,
@@ -800,7 +784,7 @@ struct MicrowaveSounderOp {
         const double de_rgh_h  = 0.0025 * w10 * (1.0 + 0.005 * f) * ct;
         const double de_rgh_v  = 0.0008 * w10 * (1.0 - 0.5 * st2);
 
-        // Polarization mixing: conical pure-V (GMI, P9-DA1) vs cross-track mechanical scan angle theta_s (ATMS/MHS, P10-DA2)
+        // Polarization mixing: conical pure-V (GMI) vs cross-track mechanical scan angle theta_s (ATMS/MHS)
         constexpr double kOrbAltM = 824000.0;  // Nominal JPSS/NOAA-20/Suomi-NPP orbital altitude [m]
         constexpr double kReRatio = phys::R_earth / (phys::R_earth + kOrbAltM);
         const double sin_s     = Kokkos::min(1.0, kReRatio * st);

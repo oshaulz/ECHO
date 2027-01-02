@@ -43,7 +43,7 @@ public:
     double cheb_lmax = 1.26;
     int    m_split   = 15;
 
-    // Build exact 60-level ISA 1976 + 2D SLEVE mountain test operator (Gate 0A)
+    // Build exact 60-level ISA 1976 + 2D SLEVE mountain test operator
     void init_isa_mountain(int nx_in, int nz_in, double dx_in, double z_top,
                            double dt_in, double s1,
                            const std::vector<double>& h_topo,

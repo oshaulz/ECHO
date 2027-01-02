@@ -6,7 +6,7 @@ namespace echo::surface {
 
 namespace {
 
-// v5.3.8 WIND-TOPO3: Jimenez & Dudhia (2012, JAMC 51, 300-316) valley-aware momentum drag factor
+// Jimenez & Dudhia (2012, JAMC 51, 300-316) valley-aware momentum drag factor
 // (1.000 on exposed crests/ridges & flat terrain/ramps; 1.3..2.5 in sheltered valleys).
 ECHO_INLINE Real eval_jimenez_ctopo(int j, int i, int ny_tot, int nx_tot,
                                     const View2D<Real>& v_sigma_h,

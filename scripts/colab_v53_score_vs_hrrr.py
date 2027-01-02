@@ -110,7 +110,7 @@ def fetch_mrms_field(dt_utc: datetime, product: str, cache_dir: Path) -> tuple[n
         lo2 -= 360.0
     lats = np.linspace(la1, la2, nj, dtype=np.float32)
     lons = np.linspace(lo1, lo2, ni, dtype=np.float32)
-    # P9-VER1: Keep MRMS -99.0 dBZ radar-confirmed clear air valid; mask only < -900 (no coverage).
+    # Keep MRMS -99.0 dBZ radar-confirmed clear air valid; mask only < -900 (no coverage).
     vals = np.where((vals < -900.0) | ~np.isfinite(vals), np.nan, vals)
     return lats, lons, vals
 
@@ -263,7 +263,7 @@ def _read_grib2_sfc_vars(dst: Path) -> dict[str, np.ndarray] | None:
                 pass
             finally:
                 eccodes.codes_release(gid)
-    # P3-VER1: Rotate HRRR/RRFS grid-relative 10u/10v to Earth-relative (u_E, v_N) before scoring
+    # Rotate HRRR/RRFS grid-relative 10u/10v to Earth-relative (u_E, v_N) before scoring
     # against Earth-relative MADIS/SWOB obs!
     if uv_grid_rel and "u10m" in out and "v10m" in out and "lat" in out and "lon" in out:
         prep_dir = str(Path(__file__).resolve().parent.parent / "prep")
@@ -840,7 +840,7 @@ def main() -> int:
     else:
         times_s = np.arange(f["t2m_mean"].shape[0], dtype=np.float64) * 3600.0
     times_s = times_s - times_s[0]
-    # P17-VER1: Select exact-hour indices minimizing |times_s[i] - h*3600| within <= 30 s tolerance
+    # Select exact-hour indices minimizing |times_s[i] - h*3600| within <= 30 s tolerance
     # so default 900s/1800s sub-hourly NetCDFs never overwrite exact-hour leads with lagged frames!
     _best_lead: dict[int, tuple[float, int]] = {}
     for i, t in enumerate(times_s):
@@ -1126,7 +1126,7 @@ def main() -> int:
                 f"(Canada-only SWOB rows={len(swob_rows)}; surface verification is not CONUS-representative)",
                 flush=True,
             )
-        # P14-PREP1: Deduplicate MADIS vs SWOB co-located Canadian stations (0.02 deg bin) + (station_id, type)
+        # Deduplicate MADIS vs SWOB co-located Canadian stations (0.02 deg bin) + (station_id, type)
         swob_bins = {
             (int(round(float(r["lat"]) / 0.02)), int(round(float(r["lon"]) / 0.02)), str(r["type"]))
             for r in swob_rows
@@ -1314,7 +1314,7 @@ def main() -> int:
                         )
                     print(f"       water_split (>9km/<=9km/METAR): {w_str}", flush=True)
 
-    # 4) CONUS Diurnal Surface Energy Balance & PBL Diagnostic Table (v5.3.2 Hourly SEB vs HRRR Zarr)
+    # 4) CONUS Diurnal Surface Energy Balance & PBL Diagnostic Table (Hourly SEB vs HRRR Zarr)
     if "hfx_mean" in f and "lhfx_mean" in f and "pblh_mean" in f:
         print("\n=== 4. CONUS DIURNAL FLUX, RADIATION & PBLH DIAGNOSTICS (ECHO vs HRRR) ===", flush=True)
         has_swd = "sw_down_mean" in f

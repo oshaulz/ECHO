@@ -401,7 +401,7 @@ def plot_da_dashboard(
     from matplotlib.colors import BoundaryNorm, ListedColormap
 
     fig, axes = plt.subplots(2, 3, figsize=(18.5, 10.5), dpi=150)
-    fig.suptitle(f"ECHO {version_label} Wave 5 Boost DA & {cycle_label} Analysis Diagnostic Dashboard", fontsize=15, fontweight="bold")
+    fig.suptitle(f"ECHO {version_label} Boost DA & {cycle_label} Analysis Diagnostic Dashboard", fontsize=15, fontweight="bold")
 
     # (a) Per-leg assimilated obs stacked bars
     ax = axes[0, 0]
@@ -459,7 +459,7 @@ def plot_da_dashboard(
         ax.legend(fontsize=8.5)
         ax.grid(axis="y", alpha=0.3)
 
-    # (c) Online VarBC constant bias comparison (v5.3.2 vs current)
+    # (c) Online VarBC constant bias comparison (baseline vs current)
     ax = axes[0, 2]
     if varbc and "beta" in varbc:
         chs = ["B08\n6.2µm", "B09\n6.9µm", "B10\n7.3µm", "B13\n10.3µm"]

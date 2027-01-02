@@ -107,7 +107,7 @@ void test_prognostic_nc_twomey() {
     Kokkos::deep_copy(state.nc, h_nc);
     Kokkos::deep_copy(state.w, h_w);
 
-    // Step 1: Twomey updraft activation on condensation
+    // Twomey updraft activation on condensation
     microphysics::step_p3(grid, ref, mcfg, state, 10.0);
 
     auto h_nc1 = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.nc);
@@ -130,7 +130,7 @@ void test_prognostic_nc_twomey() {
     check(nc_lnd > 1.8 * nc_wat && nc_wat > 1.0e7,
           "Continental land activates >1.8x more cloud droplets than clean lake (v5.2 Twomey CCN)");
 
-    // Step 2: Twomey First Indirect Radiative Effect (equal stratocumulus LWP ~ 60 g/m^2 and equal
+    // Twomey First Indirect Radiative Effect (equal stratocumulus LWP ~ 60 g/m^2 and equal
     // surface albedo so cloud-surface multiple-reflection differences don't mask the Twomey signal:
     // higher nc -> smaller r_eff -> higher SW optical depth -> lower surface SW_down!)
     auto h_qc_eq = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.qc);
@@ -142,7 +142,7 @@ void test_prognostic_nc_twomey() {
     Kokkos::deep_copy(state.sfc.land_mask, Real(0.0));  // Equal surface albedo to isolate pure Twomey effect
 
     radiation::compute_radiation(grid, ref, mcfg, state, 0.0);
-    Kokkos::deep_copy(state.sfc.land_mask, h_lm);       // Restore land/lake mask for Step 3 (Albrecht)
+    Kokkos::deep_copy(state.sfc.land_mask, h_lm);       // Restore land/lake mask for Albrecht test
 
     auto h_sw = Kokkos::create_mirror_view_and_copy(HostMemSpace{}, state.sfc.sw_down);
     double sw_wat = static_cast<double>(h_sw(0, j0, i_wat));
@@ -152,7 +152,7 @@ void test_prognostic_nc_twomey() {
     check(sw_lnd < sw_wat - 15.0,
           "Twomey first indirect effect: higher nc reduces r_eff and lowers surface SW_down (>15 W/m^2)");
 
-    // Step 3: Albrecht Warm-Rain Suppression (higher nc -> slower KK autoconversion -> less qr!)
+    // Albrecht Warm-Rain Suppression (higher nc -> slower KK autoconversion -> less qr!)
     for (int k = 2; k <= 4; ++k) {
         h_qc_eq(0, k, j0, i_wat) = Real(0.0018);
         h_qc_eq(0, k, j0, i_lnd) = Real(0.0018);
@@ -445,7 +445,7 @@ void test_4d_letkf_and_desroziers() {
 }
 
 // ============================================================================
-// 4. Wave 4.2 Stochastically Perturbed Parameterizations (SPP)
+// 4. Stochastically Perturbed Parameterizations (SPP)
 // ============================================================================
 void test_spp_stochastic_parameters() {
     std::cout << "\n[Test 4] W4.2 Stochastically Perturbed Parameterizations (SPP)\n";
@@ -654,7 +654,7 @@ void test_spp_stochastic_parameters() {
 }
 
 // ============================================================================
-// 5. Wave 4.1 Ebert PMM, NMEP Hazard Suite, Fair CRPS, Spread-Skill & BSS + Config IO-3
+// 5. Ebert PMM, NMEP Hazard Suite, Fair CRPS, Spread-Skill & BSS + Config IO-3
 // ============================================================================
 void test_w41_pmm_nmep_and_prob_metrics() {
     std::cout << "\n[Test 5] W4.1 Ebert PMM, NMEP Hazard Suite, Fair CRPS / Spread-Skill / BSS & IO-3 Config\n";
@@ -735,7 +735,7 @@ void test_w41_pmm_nmep_and_prob_metrics() {
     check(sparse_rel_err < 1.0e-6 && sparse_others_zero,
           "Ebert PMM (conserve_mass=true) preserves exact mass on sparse isolated cell (<ne/2 hits)");
 
-    // 5B. Full Wave 4.1 NMEP 7-hazard suite bounds [0, 1] & threshold monotonicity
+    // 5B. Full NMEP 7-hazard suite bounds [0, 1] & threshold monotonicity
     std::vector<float> uh_mem(static_cast<size_t>(ne) * n2, 0.0f);
     std::vector<float> hail_mem(static_cast<size_t>(ne) * n2, 0.0f);
     std::vector<float> gust_mem(static_cast<size_t>(ne) * n2, 8.0f);

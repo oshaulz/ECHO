@@ -6,25 +6,9 @@
 
 namespace echo::abi {
 
-// =============================================================================
-// Native GPU Correlated-k GOES-16/18 ABI All-Sky Radiance Forward + TLM/Adjoint
-//   Zero RTTOV / CRTM dependencies; shares ECHO's correlated-k LW gas optics
-//   (pressure-broadened H2O absorption + H2O self-continuum + dry-air CO2/CH4)
-//   upgraded with continuous partial-to-full cloud hydrometeor (qc, qi, qr)
-//   effective-extinction weighting & cloud-top LW scattering (Chou et al. 1999
-//   / delta-scaled two-stream emissivity + cold-sky backscatter).
-//
-// Supported GOES-16/18 ABI Channels:
-//   0: Band 8  (WV 6.19 um, nu = 1615.51 cm^-1) - upper-tropospheric water vapor
-//   1: Band 9  (WV 6.95 um, nu = 1438.85 cm^-1) - mid-tropospheric water vapor
-//   2: Band 10 (WV 7.34 um, nu = 1362.40 cm^-1) - lower-mid tropospheric water vapor
-//   3: Band 13 (IR 10.35 um, nu = 966.18 cm^-1) - clean IR window / cloud top / T_skin
-//
-// CUDA/SM90 Stack Hygiene:
-//   All `*_stream` forward and Jacobian/adjoint functions use ZERO per-level
-//   stack arrays (`0 B` local-memory spill!), streaming layers via lightweight
-//   `ECHO_INLINE` functors and caller-supplied 1D scratch views.
-// =============================================================================
+// GPU-native correlated-k GOES ABI all-sky radiance forward, TLM, and adjoint.
+// Channels: 0=WV 6.19 um (B8), 1=WV 6.95 um (B9), 2=WV 7.34 um (B10), 3=IR 10.35 um (B13).
+// Streaming entry points use caller-supplied scratch to avoid device stack spills.
 
 constexpr int kNumChannels = 4;
 constexpr int kMaxLevels   = 128;

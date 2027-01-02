@@ -60,25 +60,25 @@ _NE_MIRRORS = (
 _EARTHENV_SEASONAL_CLASSES: tuple[tuple[int, float, float, float, float, float, float, float, float, float, float], ...] = (
     (1,  1.00,  0.95,  0.55, 0.50, 0.975, 0.975, 0.12, 0.13,  0.90, 0.88),  # Evergreen Needleleaf (Boreal)
     (2,  1.10,  1.05,  0.65, 0.62, 0.980, 0.980, 0.13, 0.13,  0.92, 0.90),  # Evergreen Broadleaf
-    (3,  0.90,  0.45,  0.60, 0.40, 0.975, 0.955, 0.14, 0.155, 0.88, 0.25),  # Deciduous Broadleaf (v5.4.2 #338: 0.20->0.155)
-    (4,  0.90,  0.65,  0.58, 0.45, 0.975, 0.965, 0.14, 0.145, 0.88, 0.55),  # Mixed Trees (v5.4.2 #338: 0.17->0.145)
+    (3,  0.90,  0.45,  0.60, 0.40, 0.975, 0.955, 0.14, 0.155, 0.88, 0.25),  # Deciduous Broadleaf (0.20->0.155)
+    (4,  0.90,  0.65,  0.58, 0.45, 0.975, 0.965, 0.14, 0.145, 0.88, 0.55),  # Mixed Trees (0.17->0.145)
     (5,  0.20,  0.08,  0.30, 0.18, 0.960, 0.945, 0.18, 0.22,  0.65, 0.20),  # Shrubs (untouched: 0.22)
-    (6,  0.10,  0.055, 0.45, 0.22, 0.965, 0.945, 0.18, 0.200, 0.78, 0.18),  # Herbaceous / Grasslands (v5.4.2 #338: alb 0.23->0.200; v5.4.3 #369 F2: z0_win 0.025->0.055)
-    (7,  0.18,  0.060, 0.55, 0.25, 0.970, 0.945, 0.17, 0.180, 0.85, 0.12),  # Cultivated / Crops (v5.4.2 #338: alb 0.22->0.180; v5.4.3 #369 F2: z0_win 0.030->0.060)
+    (6,  0.10,  0.055, 0.45, 0.22, 0.965, 0.945, 0.18, 0.200, 0.78, 0.18),  # Herbaceous / Grasslands (alb 0.23->0.200; z0_win 0.025->0.055)
+    (7,  0.18,  0.060, 0.55, 0.25, 0.970, 0.945, 0.17, 0.180, 0.85, 0.12),  # Cultivated / Crops (alb 0.22->0.180; z0_win 0.030->0.060)
     (8,  0.15,  0.050, 0.85, 0.75, 0.980, 0.970, 0.14, 0.17,  0.75, 0.20),  # Regularly Flooded / Wetlands
     (9,  0.85,  0.85,  0.18, 0.18, 0.950, 0.950, 0.16, 0.16,  0.15, 0.10),  # Urban / Built-up (invariant)
     (10, 0.005, 0.005, 0.50, 0.50, 0.975, 0.975, 0.72, 0.75,  0.00, 0.00),  # Permanent Snow / Ice (invariant)
     (11, 0.015, 0.015, 0.10, 0.10, 0.935, 0.935, 0.28, 0.28,  0.03, 0.02),  # Barren / Desert / Rock (untouched: 0.28)
 )
 
-# Per-class winter albedo deltas (v5.4.2 #338) applied at runtime when loading pre-baked v2 na_landcover_1km.npz
+# Per-class winter albedo deltas applied at runtime when loading pre-baked v2 na_landcover_1km.npz
 # (only Deciduous=3, Mixed=4, Grass=6, Crop=7; Shrub=5 and Barren=11 are 0.0 untouched!)
 _V542_WINTER_ALBEDO_DELTA_LUT: np.ndarray = np.array(
     [0.0, 0.0, 0.0, -0.045, -0.025, 0.0, -0.030, -0.040, 0.0, 0.0, 0.0, 0.0],
     dtype=np.float32,
 )
 
-# Per-class winter ln(z0_win) deltas (v5.4.3 #369 F2) applied at runtime when loading pre-baked v2/v3 na_landcover_1km.npz
+# Per-class winter ln(z0_win) deltas applied at runtime when loading pre-baked v2/v3 na_landcover_1km.npz
 # (ONLY Grass=6: 0.025->0.055 m and Crop=7: 0.030->0.060 m; all other biomes & DOY=172 summer z0_sum untouched!)
 _V543_WINTER_LZ0_DELTA_LUT: np.ndarray = np.array(
     [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, math.log(0.055 / 0.025), math.log(0.060 / 0.030), 0.0, 0.0, 0.0, 0.0],
@@ -96,8 +96,8 @@ def seasonal_greenness(
 
     Peaks mid-July (DOY 196) in Northern Hemisphere, trough mid-January (DOY 15).
     Stays evergreen (~0.88..1.0) in humid frost-free tropics (|lat| <= 19 deg), transitioning smoothly
-    to full temperate winter dormancy (0.0..1.0) poleward of 32 deg (SEB-1b).
-    When `soil_sum` is supplied (v5.4.2 #338), the subtropical evergreen boost (|lat| < 32 deg)
+    to full temperate winter dormancy (0.0..1.0) poleward of 32 deg.
+    When `soil_sum` is supplied, the subtropical evergreen boost (|lat| < 32 deg)
     is gated by biome humidity `f_hum = clip((soil_sum - 0.45) / 0.15, 0, 1)` so arid subtropical
     shrublands/deserts (e.g. Chihuahuan Desert / MEX_STX, soil_sum <= 0.45) remain winter-dormant
     while humid tropical forests stay evergreen and temperate/boreal (|lat| >= 32 deg) are 0-ULP untouched.
@@ -268,7 +268,7 @@ def _box_mean_2d(arr: np.ndarray, half_w: int = 2) -> np.ndarray:
 
 
 def _local_terrain_std(z_raw: np.ndarray, half_w: int = 2) -> np.ndarray:
-    """Compute plane-detrended local subgrid terrain std sigma_h [m] over (2*half_w+1)^2 window (P6-SFC1 / WIND-TOPO3).
+    """Compute plane-detrended local subgrid terrain std sigma_h [m] over (2*half_w+1)^2 window.
 
     Removes the resolved local best-fit plane so tilted linear ramps (including borders) have
     exact sigma_h == 0.0 m, isolating genuine subgrid roughness / valley-ridge variability.
@@ -373,9 +373,8 @@ def rasterize_ne_land_mask(
 ) -> np.ndarray:
     """Rasterize Natural Earth 10m land + lakes polygons directly onto ECHO's LCC grid (<0.5 s on 3200x2560).
 
-    Default `oversample=1` (v5.4.2 #338) produces crisp strictly binary `{0.0, 1.0}` coastal masks,
-    recovering +559..+707 K^2 coastal MSE on piers, coastal METARs, and fractional-land airports vs
-    `oversample=4`. Pass `oversample > 1` only when explicitly requesting sub-pixel coastal fractions.
+    Default `oversample=1` produces crisp strictly binary `{0.0, 1.0}` coastal masks.
+    Pass `oversample > 1` only when explicitly requesting sub-pixel coastal fractions.
     """
     if Image is None or ImageDraw is None:
         raise RuntimeError("Pillow (PIL) required for fast high-res land_mask polygon rasterization")
@@ -1232,7 +1231,7 @@ def estimate_lake_depth_2d(
     land_mask: np.ndarray,
     h_topo: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Estimate physical 2D inland lake column depth [m] for W3.4 FLake-lite thermal column.
+    """Estimate physical 2D inland lake column depth [m] for FLake-lite thermal column.
 
     Returns strictly 0.0 m on ALL land cells (land_mask >= 0.5) AND ALL ocean water components
     connected to the domain boundary (keeping fixed-SST ocean strictly untouched by FLake-lite),
@@ -1323,7 +1322,7 @@ def classify_na_biome_surface_params(
     Fallback (ZERO lat/lon rectangles!): smooth continuous physical derivation from live GDPS Albedo_Sfc
     + snowpack canopy-masking + ETOPO alpine treeline + Natural Earth 10m urban polygons.
     """
-    # v5.4.0: populate land-tile properties on ALL cells with fractional land_mask > 0.01;
+    # populate land-tile properties on ALL cells with fractional land_mask > 0.01;
     # open-water pixels (<= 0.01) stay untouched with ocean defaults.
     water = np.asarray(land_mask, dtype=np.float32) <= np.float32(0.01)
     cdir = Path(cache_dir) if cache_dir is not None else (Path(__file__).resolve().parent / ".static_geo")
@@ -1340,7 +1339,7 @@ def classify_na_biome_surface_params(
             so_w = _sample_reg_2d(la_lc, lo_lc, lc["soil_win_u8"], lat, lon) / np.float32(250.0)
             soil_avail_sum = so_s
 
-            # v5.4.2 (#338): Gate subtropical evergreen phenology (|lat| < 32 deg) by biome humidity
+            # Gate subtropical evergreen phenology (|lat| < 32 deg) by biome humidity
             # f_hum = clip((so_s - 0.45) / 0.15, 0, 1) so arid subtropical shrub/deserts stay winter-dormant.
             g = seasonal_greenness(lat, cycle_utc, soil_sum=so_s)
 
@@ -1361,13 +1360,13 @@ def classify_na_biome_surface_params(
 
             lz0_s = _sample_reg_2d(la_lc, lo_lc, lc["z0_sum_u8"], lat, lon) * np.float32(6.5 / 255.0) - np.float32(6.0)
             lz0_w = _sample_reg_2d(la_lc, lo_lc, lc["z0_win_u8"], lat, lon) * np.float32(6.5 / 255.0) - np.float32(6.0)
-            # v5.4.3 (#369 F2): Raise winter snow-free roughness ONLY on Grass=6 (0.025->0.055 m) & Crop=7 (0.030->0.060 m)
+            # Raise winter snow-free roughness only on Grass=6 (0.025->0.055 m) & Crop=7 (0.030->0.060 m)
             # on pre-baked v2/v3 .npz files while keeping DOY=172 Summer Solstice z0_sum untouched!
             if (not has_v543_z0_baked) and dom_nn is not None:
                 lz0_w = np.minimum(lz0_s, lz0_w + _V543_WINTER_LZ0_DELTA_LUT[dom_nn]).astype(np.float32)
             z0_veg = np.exp((np.float32(1.0) - g) * lz0_w + g * lz0_s).astype(np.float32)
 
-            # v5.4.2 (#338): Revert so_w_mod -> so_w on Shrub/Grass/Barren (so_s <= 0.45 -> f_hum = 0),
+            # Revert so_w_mod -> so_w on Shrub/Grass/Barren (so_s <= 0.45 -> f_hum = 0),
             # while keeping moderated winter conductance on humid forests/wetlands (f_hum -> 1) and
             # preserving DOY=172 Summer Solstice (g -> 1 -> so_s).
             f_hum = np.clip((so_s - np.float32(0.45)) / np.float32(0.15), np.float32(0.0), np.float32(1.0)).astype(np.float32)
@@ -1380,7 +1379,7 @@ def classify_na_biome_surface_params(
 
             al_s = _sample_reg_2d(la_lc, lo_lc, lc["alb_sum_u8"], lat, lon) / np.float32(250.0)
             al_w = _sample_reg_2d(la_lc, lo_lc, lc["alb_win_u8"], lat, lon) / np.float32(250.0)
-            # v5.4.2 (#338): Apply biome-targeted winter albedo adjustment on pre-baked v2 .npz files
+            # Apply biome-targeted winter albedo adjustment on pre-baked v2 .npz files
             # (ONLY Deciduous=3, Mixed=4, Grass=6, Crop=7; Shrub=5 & Barren=11 untouched, DOY=172 preserved).
             if (not has_v542_alb_baked) and dom_nn is not None:
                 al_w = np.maximum(al_s, al_w + _V542_WINTER_ALBEDO_DELTA_LUT[dom_nn]).astype(np.float32)
@@ -1402,7 +1401,7 @@ def classify_na_biome_surface_params(
             albedo = _sample_reg_2d(lc["lat"], lc["lon"], lc["albedo"], lat, lon)
         if snow_swe is not None:
             # Physical winter snow-burial smoothing on low vegetation (prairies/crops/tundra) while tall trees poke through!
-            # v5.4.3 (#369 F3): Sync snowpack fractional cover swe / 40.0 with surface_column.hpp & pbl_tke.cpp.
+            # Sync snowpack fractional cover swe / 40.0 with surface_column.hpp & pbl_tke.cpp.
             f_snow = np.clip(snow_swe.astype(np.float32) / np.float32(40.0), 0.0, 1.0)
             f_open = np.clip((0.35 - z0_veg) / 0.25, 0.0, 1.0)
             w_sn = f_snow * f_open
@@ -1436,7 +1435,7 @@ def classify_na_biome_surface_params(
         emiss  = np.clip(0.960 + 0.015 * f_canopy - 0.025 * f_arid, 0.935, 0.980).astype(np.float32)
         albedo = np.clip(0.19 - 0.05 * f_canopy + 0.05 * f_barren + 0.09 * f_arid, 0.12, 0.30).astype(np.float32)
 
-    # PHYS-S7c: Preserve pre-urban natural tree-canopy roughness z0_veg_nat BEFORE applying
+    # Preserve pre-urban natural tree-canopy roughness z0_veg_nat BEFORE applying
     # aerodynamic building roughness z0 = 0.85 m so grassland/cropland airports & cities
     # never acquire fake boreal-forest transpiration canopy!
     z0_veg_nat = z0_veg.copy()
@@ -1447,7 +1446,7 @@ def classify_na_biome_surface_params(
             + u9 * np.float32(math.log(0.10))
         ).astype(np.float32)
 
-    # Wave 3.1 / 3.4 2D static fields: urban_frac [0,1], forest_frac [0,1], lake_depth [m]
+    # 2D static fields: urban_frac [0,1], forest_frac [0,1], lake_depth [m]
     urb_raw: np.ndarray | None = None
     if urban_mask is not None:
         urb_raw = np.clip(np.asarray(urban_mask, dtype=np.float32), 0.0, 1.0)
@@ -1456,7 +1455,7 @@ def classify_na_biome_surface_params(
     if urb_raw is not None:
         urban_frac = np.where(water, np.float32(0.0), _smooth_121(urb_raw, passes=1)).astype(np.float32)
         urban_frac = np.clip(urban_frac, 0.0, 1.0).astype(np.float32)
-        # v5.4.3 (#369 F1b): Cap urban_frac <= 0.35 over grass-sited airport runway & non-core
+        # Cap urban_frac <= 0.35 over grass-sited airport runway & non-core
         # suburban complexes so METAR airports are not over-dried as impervious urban tiles,
         # while preserving dense downtown urban cores (>= 0.75 EarthEnv or >= 0.95 NE core).
         if earthenv_urban is not None:
@@ -1479,12 +1478,12 @@ def classify_na_biome_surface_params(
     if urban_mask is not None:
         is_urb = (urban_mask > 0.5) & (~water)
         z0_veg = np.where(is_urb, np.maximum(z0_veg, 0.85), z0_veg)
-        # v5.4.3 (#369 F1b): Do NOT degrade soil_a = (1 - u)*soil_a + u*0.18 here; urban impervious
+        # Do not degrade soil_a = (1 - u)*soil_a + u*0.18 here; urban impervious
         # soil evaporation reduction is single-counted cleanly in surface_column.hpp!
         emiss  = np.where(is_urb, 0.950, emiss)
         albedo = np.where(is_urb, 0.16, albedo)
 
-    # P6-SFC1: Keep z0_land = z0_veg (do NOT bake +0.002*sigma_h into z0_land;
+    # Keep z0_land = z0_veg (do NOT bake +0.002*sigma_h into z0_land;
     # Beljaars TOFD + Lott-Miller OGWD + Jimenez-Dudhia ctopo handle orographic form drag
     # without inflating alpine C_H / z0_snow!).
     _ = sigma_h

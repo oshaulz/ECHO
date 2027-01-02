@@ -109,7 +109,7 @@ ECHO_INLINE void scale_p3_moment_cell(const V4S& view, int e, int k, int gj, int
 
 // Moment-preserving proportional condensate & moisture attenuation: scales mass, number, rime,
 // and 3M 6th-moment Zi identically by (1 - alpha_clr) so mean particle mass q/n, rime density qir/bir,
-// and Gamma shape mu_i are invariant (P3-DA1).
+// and Gamma shape mu_i are invariant.
 template <typename V4, typename V4S>
 ECHO_INLINE bool atten_cloud_cell(int e, int k, int gj, int gi, Real alpha_clr, Real qcap,
                                   bool cap_qv, bool clear_rain, bool has_2cat,
@@ -279,13 +279,13 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback_impl(
 
                 // Multi-layer T_soil(0..2), 2-layer snowpack (t_snow0, t_snow1),
                 // exact coastal f_land-scaled t_skin, and uncapped protruding canopy t_veg.
-                // v5.3.5 DA-R4: Preserve 0.95 skin/snowpack coupling (<= 273.15 K melting cap) & full soil
+                // Preserve 0.95 skin/snowpack coupling (<= 273.15 K melting cap) & full soil
                 // weights over snow (has_snow), while restoring 0.75 skin/veg coupling on snow-free land
                 // and damping nocturnal (swd <= 50 W/m^2) snow-free soil accumulation across cycled legs.
                 if (Kokkos::abs(dt2) >= Real(1.0e-7)) {
                     const bool has_snow = (swe > Real(1.0));
                     const bool is_daytime = (Kokkos::isfinite(swd) && swd > Real(50.0));
-                    // SNOW-1 (NCH-A2): Fractional-snow melting cap matching load_init_netcdf:2015
+                    // Fractional-snow melting cap matching load_init_netcdf
                     // so thin marginal snowpacks do not freeze warm bare-soil fractions to 273.15 K.
                     const Real f_sn = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), swe / Real(25.0)));
                     const Real t_snow_cap = (f_sn >= Real(0.999)) ? t0_r : (t0_r + (Real(1.0) - f_sn) * Real(66.85));
@@ -440,9 +440,9 @@ inline CaldasSoilStats apply_caldas_soil_moisture_feedback(
 }
 
 // 2. GSD Cloud Analysis (based on NOAA/GSD HRRR; Benjamin et al., 2016) — All-NA GOES-IR + METAR Ceilometer Clearing & Stratus Building
-//    Step 1: GOES-IR above-top & inversion-safe full clearing (ensemble-mean T_skin, zero MRMS-cov handcuff).
-//    Step 2: METAR Ceil (14) / ClrSky (15) clearing below min(3658 m, z_ceil) EVEN under high cirrus +
-//            non-precipitating stratus building at exact 1.00 * qsat (TRAP-DA-3); protects radar echoes & theta_p.
+// GOES-IR above-top & inversion-safe full clearing (ensemble-mean T_skin, zero MRMS-cov handcuff).
+// METAR Ceil (14) / ClrSky (15) clearing below min(3658 m, z_ceil) EVEN under high cirrus +
+// non-precipitating stratus building at exact 1.00 * qsat; protects radar echoes & theta_p.
 inline CloudAnalysisStats apply_hrrr_cloud_analysis(
     const Grid& grid, const ReferenceState& ref, State& state,
     const View2D<float>& goes_ir_bt = View2D<float>{},
@@ -511,9 +511,9 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
             const Real z_sfc = z_w(0, gj, gi);
 
             // 0. METAR Ceil/ClrSky horizontal analysis
-            //    Rule B2 clearing uses compact-support 5th-order Gaspari-Cohn (c = 40.0 km, exact 0 at r >= 80 km)
-            //    with 400 m terrain barrier (smooth C^2 mesoscale clearing between sparse METAR stations without hard cutoffs!);
-            //    Rule B3 shallow-stratus building uses compact-support 5th-order Gaspari-Cohn (c = 25.0 km, exact 0 at r >= 50 km).
+            //    Cloud clearing uses compact-support 5th-order Gaspari-Cohn (c = 40.0 km, exact 0 at r >= 80 km)
+            //    with a 400 m terrain barrier (smooth C^2 mesoscale clearing between sparse METAR stations);
+            //    shallow-stratus building uses compact-support 5th-order Gaspari-Cohn (c = 25.0 km, exact 0 at r >= 50 km).
             float w_tot = 0.0f, w_ovc = 0.0f, w_cb_sum = 0.0f;
             float w_tot_gc = 0.0f, w_clr_gc = 0.0f, w_ovc_gc = 0.0f, w_cb_gc = 0.0f;
             float w_peak_clr = 0.0f, w_peak_ovc = 0.0f;
@@ -566,7 +566,7 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                     }
                 }
             }
-            // v5.3.6: Continuous low-cloud OVC shield weight in [0, 1] (eliminates binary ~40 km cookie-cutter
+            // Continuous low-cloud OVC shield weight in [0, 1] (eliminates binary ~40 km cookie-cutter
             // dark holes around isolated CLR stations like KRUE/KPAH inside regional OVC stratus decks).
             const float ovc_wt   = (w_tot > 1.0e-5f) ? (w_ovc / w_tot) : 0.0f;
             const Real  z_cb_obs = (w_ovc > 1.0e-4f) ? static_cast<Real>(w_cb_sum / w_ovc) : Real(-1.0);
@@ -674,7 +674,7 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
             if (goes_cleared) lacc.n_goes_cleared += 1;
             if (!has_metar_any) return;
 
-            // 2a. Rule B2: Smooth Gaspari-Cohn radial taper + moment-preserving proportional clearing of false
+            // 2a. Smooth Gaspari-Cohn radial taper + moment-preserving proportional clearing of false
             //     low clouds below z_cap EVEN under high cirrus, with WV-continuum- & nocturnal-inversion-safe
             //     GOES-IR ceiling guard (cold anvil bt < 245 K, plus 245-275 K low/mid stratus bt < t_ref_ir - 8.5 K)
             //     so 12,000 ft-limited ASOS CLR reports never erode cold mid/upper or 03Z nocturnal feeder cloud decks.
@@ -719,7 +719,7 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
             }
             if (metar_cleared) lacc.n_metar_cleared += 1;
 
-            // 2b. Rule B3: Capped shallow non-precipitating stratus building
+            // 2b. Capped shallow non-precipitating stratus building
             //     Strictly limited to z_cb_obs <= 1200 m, thickness <= 400 m, r_cut <= 40 km, RH = 0.95,
             //     and DISABLED on convectively unstable / well-mixed warm-sector columns
             //     (CAPE > 200 J/kg or theta(1.5 km) - theta(sfc) < 3 K).
@@ -810,7 +810,7 @@ inline CloudAnalysisStats apply_hrrr_cloud_analysis(
                             const Real pi_k   = Kokkos::max(Real(0.2), pibar(k, gj, gi) + pip(e, k, gj, gi));
                             const Real T_k    = (thbar(k, gj, gi) + thp(e, k, gj, gi)) * pi_k;
                             const Real qs_k   = detail::cloud_qsat_at(T_k, pi_k, p0_r, cp_rd);
-                            // NCH-A1: Exact 1.00 * qsat equilibrium so Step-1 P3 does not evaporate built stratus.
+                            // Exact 1.00 * qsat equilibrium so initial P3 step does not evaporate built stratus.
                             const Real q_tgt  = Real(1.00) * qs_k;
                             if (qv(e, k, gj, gi) < q_tgt) {
                                 qv(e, k, gj, gi) = qv(e, k, gj, gi) + a_b3 * (q_tgt - qv(e, k, gj, gi));

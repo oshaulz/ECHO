@@ -92,7 +92,7 @@ public:
                 decomp_.exchange_halos_4d(state.bir2, width);
                 decomp_.exchange_halos_4d(state.ni2, width);
             }
-            // Optional W3.3 3-moment P3 reflectivity (zi1, zi2) & wildfire smoke hooks
+            // Optional 3-moment P3 reflectivity (zi1, zi2) & wildfire smoke hooks
             exchange_optional_state_halos(state, include_microphysics, width);
         } else {
             exchange_optional_state_halos(state, false, width);
@@ -106,7 +106,7 @@ public:
         decomp_.exchange_halos_4d(field, width);
     }
 
-    // Dependent-template C++20 hooks for optional W3.3 3-moment P3 (zi1, zi2) & wildfire smoke (q_smoke)
+    // Dependent-template C++20 hooks for optional 3-moment P3 (zi1, zi2) & wildfire smoke (q_smoke)
     // (compiles with zero warnings today and auto-activates when those fields exist on State!)
     template <typename StateT>
     void exchange_optional_state_halos(StateT& state, bool include_microphysics, int width) const {

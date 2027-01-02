@@ -36,14 +36,14 @@ enum class ForecastCompression : int {
     Zstd    = 2   // Shuffle + Zstd level 1 (filter 32015, 4-8x faster; graceful fallback to deflate)
 };
 
-// Output variable profile for CF-1.10 ForecastWriter (IO-3: ~15 core vs ~56 full vs 6 subhourly vars)
+// Output variable profile for CF-1.10 ForecastWriter (~15 core vs ~56 full vs 6 subhourly vars)
 enum class OutputProfile : int {
     Full      = 0,  // All ~56 operational diagnostic & severe/winter hazard variables (default)
     Core      = 1,  // Lean ~15 core forecast variables (~3.5x smaller NetCDF-4)
     Subhourly = 2   // High-frequency 6-var 2D stream (refl, t2m, q2m, p_sfc, pwat, gust_10m)
 };
 
-// Plain runtime settings for Stochastically Perturbed Parameterizations (W4.2 SPP)
+// Plain runtime settings for Stochastically Perturbed Parameterizations (SPP)
 struct SPPRunSettings {
     bool enabled = false;
     double tau_s = 3600.0;

@@ -54,7 +54,7 @@ class TestObsAndCycling(unittest.TestCase):
         self.assertAlmostEqual(v_hi["value"], 20.0, places=3)
         self.assertAlmostEqual(v_hi["time_s"], 300.0, places=1)
 
-        # BUG-A2-2 regression: missing/unparseable timestamp bucket must NEVER beat a valid VAD profile
+        # regression: missing/unparseable timestamp bucket must NEVER beat a valid VAD profile
         mixed_payload = [
             {"valid": "", "alt_m": 1500.0, "wdir_deg": 90.0, "wspd_ms": 99.0, "rms_ms": 1.0},
             {"valid": "bad-ts", "alt_m": 1500.0, "wdir_deg": 90.0, "wspd_ms": 88.0, "rms_ms": 1.0},
@@ -123,7 +123,7 @@ class TestObsAndCycling(unittest.TestCase):
         self.assertAlmostEqual(t_first["time_s"], -900.0, places=1)
         self.assertAlmostEqual(t_first["value"], 285.15, places=2)
 
-        # BUG-A2-3 regression: stratospheric ICAO inverse p(z) above 11 km must match _pressure_hpa_to_msl_m
+        # regression: stratospheric ICAO inverse p(z) above 11 km must match _pressure_hpa_to_msl_m
         for p_ref in (850.0, 500.0, 226.3206, 150.0, 100.0):
             z_ref = fetch_obs._pressure_hpa_to_msl_m(p_ref)
             self.assertAlmostEqual(fetch_obs._msl_m_to_pressure_hpa(z_ref), p_ref, places=3)
@@ -340,7 +340,7 @@ class TestObsAndCycling(unittest.TestCase):
             self.assertIn("--hours", fcst["echo_cmd"])
             self.assertIsNone(fcst["restart_out"])
 
-            # BUG-A2-1 regression: --use-obs-4d must NEVER pass the same file to --obs and --obs-4d,
+            # regression: --use-obs-4d must NEVER pass the same file to --obs and --obs-4d,
             # and must omit --obs on the subsequent stage whose t=0 obs were assimilated by previous --obs-4d!
             plan_4d = run_rapid_cycle.build_rapid_cycle_plan(
                 target_cycle=datetime(2026, 12, 5, 21, 0, tzinfo=timezone.utc),
@@ -394,7 +394,7 @@ class TestObsAndCycling(unittest.TestCase):
                 self.assertNotIn("--obs-4d", st["echo_cmd"])
 
     def test_pass1_audit_regressions_gdps_lbc_wofs_and_glm_nan(self) -> None:
-        # BUG-PY-1: Whole-hour non-3-hourly GDPS/GEPS cycles (19:00Z, 20:00Z) must bracket cleanly
+        # Whole-hour non-3-hourly GDPS/GEPS cycles (19:00Z, 20:00Z) must bracket cleanly
         br19 = echo_prep.resolve_driver_subhourly_bracket("gdps", datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc))
         self.assertIsNotNone(br19)
         assert br19 is not None
@@ -412,14 +412,14 @@ class TestObsAndCycling(unittest.TestCase):
         self.assertIsNone(echo_prep.resolve_driver_subhourly_bracket("gdps", datetime(2026, 12, 5, 21, 0, tzinfo=timezone.utc)))
         self.assertIsNone(echo_prep.resolve_driver_subhourly_bracket("rdps", datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc)))
 
-        # BUG-PY-2: 1-hour legs with --lbc-step 3 must ALWAYS emit >= 2 bracketing LBC slices
+        # 1-hour legs with --lbc-step 3 must ALWAYS emit >= 2 bracketing LBC slices
         self.assertEqual(echo_prep.compute_lbc_lead_hours("gdps", 1, 3), [0, 3])
         self.assertEqual(echo_prep.compute_lbc_lead_hours("rdps", 1, 3), [0, 3])
         self.assertEqual(echo_prep.compute_lbc_lead_hours("gdps", 1, 1), [0, 3])
         self.assertEqual(echo_prep.compute_lbc_lead_hours("gdps", 6, 3), [0, 3, 6])
         self.assertEqual(echo_prep.compute_lbc_lead_hours("gdps", 7, 3), [0, 3, 6, 9])
 
-        # BUG-PY-3: wofs_cycle.py must emit valid echo run flags (--members-mode all, --lbc)
+        # wofs_cycle.py must emit valid echo run flags (members-mode all, --lbc)
         import io
         import contextlib
         import wofs_cycle

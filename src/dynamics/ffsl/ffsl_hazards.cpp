@@ -539,7 +539,7 @@ void launch_step_hail_rk2(
             uint32_t local_wet   = 0u;
 
             for (int sub = 0; sub < n_sub && p.active; ++sub) {
-                // RK2 Stage 1: evaluate at current state (x_n, D_n)
+                // RK2 evaluate at current state (x_n, D_n)
                 const DevSampledState s1 = sample_env_dev(
                     p.x_m, p.y_m, p.z_m, nx, ny, nz, ng, ens_idx, dx, dy, lx, ly, per_x, per_y,
                     z_s, theta_bar, pi_bar, u, v, w, theta_p, pi_p, qv, qc, qr, qi, has_2cat, qi2);
@@ -554,7 +554,7 @@ void launch_step_hail_rk2(
                 const double z_mid = Kokkos::fmin(z_lid, p.z_m + 0.5 * h_dt * (s1.w - vt1));
                 const double d_mid = Kokkos::fmax(d_min_m * 0.5, p.diam_m + 0.5 * h_dt * dD1);
 
-                // RK2 Stage 2: evaluate at midpoint (x_mid, D_mid)
+                // RK2 evaluate at midpoint (x_mid, D_mid)
                 const DevSampledState s2 = sample_env_dev(
                     x_mid, y_mid, Kokkos::fmax(0.0, z_mid),
                     nx, ny, nz, ng, ens_idx, dx, dy, lx, ly, per_x, per_y,

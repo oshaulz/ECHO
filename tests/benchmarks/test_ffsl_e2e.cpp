@@ -656,7 +656,7 @@ int main(int argc, char* argv[]) {
 #endif
 
         // ---------------------------------------------------------------------
-        // 5. v5.3.7 Marine-MBL Stratocumulus Cross-Hatch Cure & Cand-D W=24 C2 Sponge Gate:
+        // 5. Marine-MBL Stratocumulus Cross-Hatch Cure & Cand-D W=24 C2 Sponge Gate:
         //    (i)   Bit-exact 0-ULP continental (LAND >= 0.5) & above-MBL (z_agl >= 1.30*HPBL) identity
         //    (ii)  Marine MBL 4-7 dx divergent/shear cross-hatch & binary qc/nc stripe damping + mass conservation
         //    (iii) davies_width = 24 smooth C2 (Cand-D) 4-wall sponge stability (0 NaNs) & 0-ULP interior K_sp

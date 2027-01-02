@@ -21,7 +21,7 @@ ECHO_INLINE Real moist_uh_gate_smoothstep(Real q_cond_col_max) {
     return t * t * (Real(3.0) - Real(2.0) * t);
 }
 
-// Shared P3 rime density, prognostic hail sizing (2M or W3.3A 3M) & McCaul (2009) lightning flux accumulator
+// Shared P3 rime density, prognostic hail sizing (2M or 3M) & McCaul (2009) lightning flux accumulator
 ECHO_INLINE void accum_p3_ice_hazards(Real qi_k, Real qir_k, Real bir_k, Real ni_k,
                                       Real rho_k, Real dzk, Real zk, Real T_k, Real wk,
                                       Real& rho_eff_weighted, Real& qi_weight_sum,
@@ -311,7 +311,7 @@ void compute_convective_diagnostics_impl(const Grid& grid, const ReferenceState&
                 if (zk <= Real(2500.0) && -wk > max_low_dn) max_low_dn = -wk;
                 if (zk <= z_tke_cap && tke(e, k, j, i) > max_low_tke) max_low_tke = tke(e, k, j, i);
 
-                // 1. Composite & 1 km AGL P3 Reflectivity (2M or W3.3A 3M + wet-hail dielectric)
+                // 1. Composite & 1 km AGL P3 Reflectivity (2M or 3M + wet-hail dielectric)
                 Real qc_k  = Kokkos::max(Real(0.0), static_cast<Real>(qc(e, k, j, i)));
                 Real qr_k  = Kokkos::max(Real(0.0), static_cast<Real>(qr(e, k, j, i)));
                 Real qi_k  = Kokkos::max(Real(0.0), static_cast<Real>(qi(e, k, j, i)));

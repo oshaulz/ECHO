@@ -1,4 +1,4 @@
-# Wave 4.3 Regional 1.0 km Explicit Storm-Scale Configuration (ECHO FFSL)
+# Regional 1.0 km Explicit Storm-Scale Configuration (ECHO FFSL)
 # Domain: 640 x 512 x 60 uniform 1.0 km LCC (640 x 512 km, z_top = 32 km, dt = 30 s)
 # Designed for explicit supercell mesovortices, shallow cumulus, and sharp lake-shore/urban microclimates.
 # Usage:

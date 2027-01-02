@@ -61,8 +61,8 @@ struct FusedRadarConfig {
     int  clear_air_dbz_stride     = 16;    // Clear-air no-precip stride (~32 km on 2 km grid)
     double sigma_clear_air_dbz    = 8.0;   // Clear-air 0 dBZ observation error [dBZ]
     double nudge_weight   = 0.25;    // Spin-up weight in [0, 1] for apply_fused_radar_nudging
-    double stratiform_qv_weight = -1.0; // RAD-DA2: < 0 uses legacy (w_nudge >= 0.75 ? 1.0 : 0.0)
-    double core_qv_weight = -1.0;    // v5.4.3: < 0 defaults to nudge_weight (warm-leg de-stacking sets 0.25)
+    double stratiform_qv_weight = -1.0; // < 0 uses legacy (w_nudge >= 0.75 ? 1.0: 0.0)
+    double core_qv_weight = -1.0;    // < 0 defaults to nudge_weight (warm-leg de-stacking sets 0.25)
     double clear_air_z_min_m = 600.0; // Min AGL height [m] for confirmed clear-air qv cap
     double clear_air_qv_cap_rh = 0.85; // Max mixed-phase RH in confirmed clear-air columns aloft
 };
@@ -202,7 +202,7 @@ private:
 
     // Optional ECHO_COMPACT_LBC_V1 layout (4 full-res rim strips + coarse synoptic interior)
     bool is_compact_ = false;
-    bool th_is_pert_ = false;  // P2-DA4: true when compact LBC stores theta_p = theta - theta_bar
+    bool th_is_pert_ = false;  // true when compact LBC stores theta_p = theta - theta_bar
     int n_rim_ = 0;
     int ny_syn_ = 0;
     int nx_syn_ = 0;
@@ -414,9 +414,9 @@ struct Balanced3DVarConfig {
     double abi_fgat_r_inflate     = 1.8;      // Cycled FGAT leg R variance inflation for serially correlated hourly ABI
     bool   enable_varbc           = true;     // Jointly augment RPCG control vector with VarBC bias predictors
     double varbc_cycle_std_scale  = 0.20;     // Cycled FGAT leg VarBC prior std scale (stabilizes hourly random walk)
-    bool   enable_mw_tb           = false;    // v5.4.2: Gate uncalibrated MW_TB assimilation OFF by default until MW VarBC exists
+    bool   enable_mw_tb           = false;    // Gate uncalibrated MW_TB assimilation OFF by default until MW VarBC exists
 
-    // v5.3.6/v5.3.7 G-DA1..A3: Decoupled surface & 3D upper-air spatial/FGAT-cycling regularization
+    // Decoupled surface & 3D upper-air spatial/FGAT-cycling regularization
     double sfc_corr_radius_m       = 40000.0; // Spatial error-correlation radius for dense same-type Sfc/Psfc obs [m]
     double sfc_r_inflate_max       = 2.75;    // Cap on thermo (T2m/Q2m) spatial-correlation R variance inflation
     double sfc_fgat_r_inflate      = 1.50;    // Cycled FGAT leg R variance inflation for hourly T2m/Q2m
@@ -438,17 +438,17 @@ struct Balanced3DVarConfig {
     bool   enable_amv_meso_qc = true;
     ObsPreprocessConfig obs_qc_cfg{};
 
-    // W5.4: Terrain- & coastline-aware 3D-Var background correlations (U_s & U_s^T)
+    // Terrain- & coastline-aware 3D-Var background correlations (U_s & U_s^T)
     double var_topo_scale_m   = 350.0;   // Elevation-difference damping scale dz_scale [m] (<= 0 disables)
     bool   var_coast_block    = true;    // Strict land/water mask blocking (land_mask >= 0.5 vs < 0.5)
 
-    // W5.5: Multiple nonlinear outer loops & ECMWF-style smooth Huber-norm Variational QC (VarQC)
+    // Multiple nonlinear outer loops & ECMWF-style smooth Huber-norm Variational QC (VarQC)
     int    var_outer_loops    = 2;       // Nonlinear outer loops for re-linearization & IRLS (1 = single pass)
     bool   varqc_huber        = true;    // Smooth Huber-norm Variational QC via IRLS weights
     double varqc_huber_c      = 2.5;     // Huber transition cutoff c [sigma]
     double varqc_gross_sigma  = 9.0;     // Hard gross-error rejection guard [sigma_tot]
 
-    // W5.2: Optional GPU-native Dual-Resolution Flow-Dependent Hybrid B_ens (0 B VRAM when off!)
+    // Optional GPU-native Dual-Resolution Flow-Dependent Hybrid B_ens (0 B VRAM when off!)
     const da::DualResEnVarOp* dual_res_op   = nullptr;
     double                    dual_res_beta = 0.0; // Dual-res ensemble weight in [0, 1]
 
@@ -579,7 +579,7 @@ double verify_balanced_3dvar_adjoint(const Grid& grid,
                                      const State& state,
                                      const Balanced3DVarConfig& cfg = Balanced3DVarConfig{});
 
-// Comprehensive Wave 2 discrete adjoint & TLM verification diagnostics:
+// Comprehensive discrete adjoint & TLM verification diagnostics:
 // Checks static U_s, ensemble U_e, hybrid U_hyb, coastal mask isolation (0.0 leak in U_e),
 // exact H_IPW adjoint, exact H_BT adjoint, and finite-difference TLM accuracy for H_BT.
 struct HybridAdjointCheckResult {
@@ -679,7 +679,7 @@ struct LatentHeatingIAUConfig {
     double cum_taper_k   = 0.35;    // Smooth taper width below max_cum_dth_k [K]
     double max_rh_cap    = 0.96;    // Companion RH-preserving qv cap (<= 0.96 * qsat_new)
     double tukey_frac    = 0.15;    // 15% cosine ramp-in / 15% cosine ramp-out
-    // Phase 2: Guarded Sub-Cloud Evaporative Cold-Pool Nudging (pre-cycling --lh-iau-radar ONLY)
+    // Guarded Sub-Cloud Evaporative Cold-Pool Nudging (pre-cycling --lh-iau-radar ONLY)
     // Disabled by default when Pass A/B already seeds qr so P3 rain evaporation is never double-counted.
     bool   enable_cold_pool_cooling = false;
     double cool_min_dbz             = 35.0;   // Heavy rain reflectivity gate [dBZ]
@@ -698,11 +698,11 @@ struct LatentHeatingIAUConfig {
     // ICON-D2 clear-air false-storm suppression (strictly aloft >=1500 m, zero PBL cold-pool creation)
     bool   enable_clear_air_suppress = true;  // Gently dry false aloft storms where radar confirms <5 dBZ
     double clear_air_obs_max_dbz     = 5.0;   // Confirmed radar clear-air ceiling [dBZ] (> -900)
-    double clear_air_mod_min_dbz     = 15.0;  // False model storm threshold [dBZ] (v5.4.3: aligned with FSS20(15))
+    double clear_air_mod_min_dbz     = 15.0;  // False model storm threshold [dBZ] (aligned with FSS20(15))
     double clear_air_z_min_m         = 1500.0;// Strictly aloft [m AGL]
     double clear_air_target_rh       = 0.85;  // Target drying RH in false storms
     double clear_air_tau_s           = 600.0; // Exponential drying timescale [s]
-    // v5.3.6: Guarded Cold-Start Stratiform (15..25 dBZ) Shield Maintenance (00-06h 1 mm QPF protection)
+    // Guarded Cold-Start Stratiform (15..25 dBZ) Shield Maintenance (00-06h 1 mm QPF protection)
     bool   enable_stratiform_maint   = true;   // Maintain 15..25 dBZ aloft stratiform shields against dry-slot evaporation
     double strat_min_dbz             = 15.0;   // Lower stratiform reflectivity gate [dBZ] (< min_dbz=25)
     double strat_rate_scale          = 0.14;   // Max stratiform heating fraction of max_rate_k_s (<= 0.14 * max_rate_k_s)
@@ -711,7 +711,7 @@ struct LatentHeatingIAUConfig {
     double strat_z_min_m             = 1500.0; // Strictly aloft [m AGL] (zero PBL/T2m/EML-cap impact)
     double strat_qv_tau_s            = 1800.0; // Sub-saturated qv maintenance timescale [s] toward RH_target = 0.86..0.93
     bool   strat_qv_cold_only        = false;  // Restrict stratiform qv maintenance to sub-freezing (T < 0 C) levels only
-    // RAD-DA3: Strictly causal linear ramp-down 1 -> 0 from t0 over [0, duration_s] (HRRR DFI-TTEN)
+    // Strictly causal linear ramp-down 1 -> 0 from t0 over [0, duration_s] (HRRR DFI-TTEN)
     bool   decay_from_t0             = false;
 };
 

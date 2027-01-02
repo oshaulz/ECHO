@@ -45,7 +45,7 @@ struct FfslStepStats {
     FfslCompressionStats comp_stats;
 };
 
-// Complete 3D Non-Hydrostatic ECHO FFSL Dynamical Core (Gate 1)
+// Complete 3D Non-Hydrostatic ECHO FFSL Dynamical Core
 //   - Interoperates natively with ECHO's Grid, ReferenceState, ModelConfig, SurfaceState, and State
 //   - Ensemble-ready (n_ens >= 1)
 //   - Uniform timestep dt = 15-60 s with zero acoustic substeps (off-centered Crank-Nicolson +
@@ -72,7 +72,7 @@ public:
         dct_cap_mx_ = 0;
         dct_cap_my_ = 0;
     }
-    // W2.4: Spectral nudging relaxation timescale [s] (supports 3600 s vs 10800-21600 s 4-day calibration),
+    // Spectral nudging relaxation timescale [s] (supports 3600 s vs 10800-21600 s 4-day calibration),
     // per-member LBC mode toggle (default false = ensemble-mean nudging preserving 100% member spread!),
     // and optional explicit global DCT-II domain coordinates for multi-GPU / tile-sum verification.
     void   set_spec_nudge_tau_s(double tau_s) {
@@ -99,7 +99,7 @@ public:
     // Synchronize dry density and initial mass baselines from an ECHO State
     void import_from_state(const State& state);
     // Resync conservative rho_dry_ to EOS + enforce bottom terrain-slip w(0)=w_kin(u,v) after an
-    // IAU increment step without resetting mass baselines or injecting dphi_diab_ (TRAP-DA-1).
+    // IAU increment step without resetting mass baselines or injecting dphi_diab_.
     void sync_rho_dry_after_iau(State& state);
     void export_to_state(State& state) const;
     void reset_mass_baselines(const State& state);
@@ -154,6 +154,9 @@ public:
     void rebuild_for_dt(double dt_new);
     void step_member_dynamics(State& state, int e, double dt, bool compute_res = true, double ab2_gamma = 0.0);
     void step_member_dynamics_body(State& state, int e, double dt, bool compute_res, double ab2_gamma, bool defer_eos_repair);
+    void step_member_advect_core(State& state, int e, double dt, double ab2_gamma);
+    void step_member_implicit_solve(State& state, int e, double dt, bool compute_res);
+    void step_member_transport_tracers(State& state, int e, double dt, bool defer_eos_repair);
     void reset_dyn_cuda_graphs();
     void apply_smagorinsky_and_filter6(State& state, int e, double dt);
     void step_wet_compacted_p3(State& state, double dt, bool update_diag = true,
@@ -182,7 +185,7 @@ private:
     int    sfc_diag_interval_  = 5;
     int    step_counter_       = 0;
 
-    // Radiation subcycling (RAD-3 nocturnal cadence bounds) & baseline mass tracking
+    // Radiation subcycling (nocturnal cadence bounds) & baseline mass tracking
     bool   rad_initialized_    = false;
     double last_rad_time_s_    = -1.0e30;
     double last_rad_sw_utc_s_  = -1.0;
@@ -219,7 +222,7 @@ private:
     View2D<uint64_t>    hydro_dil2_;     // (nt_y, nt_x) 3x3 dilated active k-bits for Pass 3/Z2 (scalar 2)
     View2D<uint64_t>    hydro_dil3_;     // (nt_y, nt_x) 3x3 dilated active k-bits for Pass 3/Z2 (scalar 3)
     View2D<uint64_t>    hydro_dil4_;     // (nt_y, nt_x) 3x3 dilated active k-bits for Pass 3/Z2 (scalar 4)
-    View2D<uint64_t>    qcond_tile_mask_;// (nt_y, nt_x) 3-bit phase mask (bit0=liq, bit1=ice1, bit2=ice2) for Step 2D/3.3/6
+    View2D<uint64_t>    qcond_tile_mask_;// (nt_y, nt_x) 3-bit phase mask (bit0=liq, bit1=ice1, bit2=ice2) for advection/RHS/transport
     bool                qcond_mask_valid_ = false;
 
     // Precomputed 1D flat-column (h1==h2==0) reference/Rayleigh LUTs (< 4 KB, L1-resident; 0 sin() on flat cols!)
@@ -237,13 +240,13 @@ private:
     View1D<float>       flat_dwk_;
     bool                flat_lut_valid_ = false;
 
-    // 8-word device flag bank eliminating mid-step blocking host syncs in Steps 1..6 (FFSL-7):
+    // 8-word device flag bank eliminating mid-step blocking host syncs in dynamics stages:
     //   [0]=s1a_uv_viol, [1]=s1b_om_cnt, [2]=s5b_om_cnt, [3]=s6_uv_viol,
     //   [4]=s6_eos_viol, [5]=uv_lim_cnt_x, [6]=uv_lim_cnt_y, [7]=reserved
     View1D<int>                      d_dyn_flags_;
     Kokkos::View<int*, HostMemSpace> h_dyn_flags_;
 
-    // FFSL-7: Alternating 2-slot CUDA Graph cache for steady-state Steps 1..6 (xy_first = false / true)
+    // Alternating 2-slot CUDA Graph cache for steady-state dynamics stages (xy_first = false / true)
     struct DynCudaGraphCache {
 #if defined(KOKKOS_ENABLE_CUDA)
         struct Slot {
@@ -339,11 +342,11 @@ private:
     View4D<Real> qv_pre_;
 
     // Deferred diabatic thermal expansion dphi_diab = cp*(Rd/cv)*(pi/thv)*dthv [m^2 s^-2 K^-1]
-    // projected cleanly inside Step 3.4 Helmholtz RHS (eliminates end-of-step isochoric acoustic shocks!)
+    // projected cleanly inside the Helmholtz RHS (eliminates end-of-step isochoric acoustic shocks!)
     View4D<Real> dphi_diab_;
     bool         dphi_diab_pending_ = false;
 
-    // Persistent-thread wet-column & 32-col warp-coherent strip compaction queues for 2M P3 (P3-C zero-sync)
+    // Persistent-thread wet-column & 32-col warp-coherent strip compaction queues for 2M P3 (zero-sync)
     View1D<uint8_t>                  wet_col_flags_;
     View1D<int>                      wet_col_queue_;
     View1D<uint8_t>                  wet_strip_flags_;
@@ -351,7 +354,7 @@ private:
     View1D<int>                      d_p3_counts_;     // [0] = n_wet_strips, [1] = n_wet_cols (device-side atomic)
     Kokkos::View<int*, HostMemSpace> h_p3_counts_;
 
-    // GPU-native 2x2 smooth-clear-sky radiation gate mask (RAD-2: ne * (ny/2) * (nx/2))
+    // GPU-native 2x2 smooth-clear-sky radiation gate mask (ne * (ny/2) * (nx/2))
     View1D<uint8_t>                  rad_quad_smooth_;
 
     // Per-tile (nt_y * nt_x) cached Q-DEIM operators & clear-sky flags for radiation
@@ -373,7 +376,7 @@ private:
     int             total_qdeim_samples_ = 0;
     int             total_qdeim_tiles_   = 0;
 
-    // Device-resident spectral nudging DCT-II tables & cached center z-profile (W2.4 global MPI + ensemble-safe)
+    // Device-resident spectral nudging DCT-II tables & cached center z-profile (global MPI + ensemble-safe)
     double              spec_nudge_tau_s_          = 3600.0;
     bool                spec_nudge_per_member_lbc_ = false;
     int                 dct_global_nx_             = 0;

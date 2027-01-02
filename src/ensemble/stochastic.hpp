@@ -26,7 +26,7 @@ ECHO_INLINE Real hash_gaussian(uint64_t seed, uint64_t a, uint64_t b, uint64_t c
                              Kokkos::cos(2.0 * phys::pi_num * u2));
 }
 
-// Configuration for Stochastically Perturbed Parameterizations (SPP, W4.2):
+// Configuration for Stochastically Perturbed Parameterizations (SPP):
 // Bounded log-normal multipliers exp(clamp(sigma * xi, -log_cap, +log_cap)) driven by
 // independent smooth 2D AR(1) fields per parameter & ensemble member.
 struct SPPConfig {

@@ -872,7 +872,7 @@ void Dycore::compute_slow_tendencies(State& state, int stage_idx) {
             });
     }
 
-    // 5. Add subgrid turbulence / diffusion tendencies (recompute eddy viscosity ONLY on Stage 0!)
+    // 5. Add subgrid turbulence / diffusion tendencies (recompute eddy viscosity on the first RK3 stage only)
     if (mcfg_.enable_turbulence) {
         turbulence::add_smagorinsky_tendencies(grid_, ref_, mcfg_, state, ws_, stage_idx == 0);
     }
@@ -900,7 +900,7 @@ void Dycore::acoustic_substeps(State& state, double dt_stage, int n_sub, int sta
     auto inv_dy_s = grid_.inv_dy_s;
     auto inv_dy_v = grid_.inv_dy_v;
 
-    // Start acoustic sub-stepping from time-level n state (skip redundant copy on Stage 0!)
+    // Start acoustic sub-stepping from time-level n state (skip redundant copy on the first RK3 stage)
     if (stage_idx > 0) {
         ExecSpace exec;
         Kokkos::deep_copy(exec, state.u, ws_.u_n);
@@ -1280,13 +1280,13 @@ void Dycore::advect_hydrometeors_stage3(State& state, double dt) {
     const Real dt_r = static_cast<Real>(dt);
     const bool has_y = (grid_.cfg.ny > 1);
 
-    // Refresh contravariant omega from final Stage-3 winds
+    // Refresh contravariant omega from final winds
     bc::fill_u_halos(state.u, grid_.cfg);
     if (has_y) bc::fill_v_halos(state.v, grid_.cfg);
     bc::fill_scalar_halos(state.w, grid_.cfg);
     compute_contravariant_omega(state);
 
-    // Zero-copy Stage-3-only positive-definite advection with dry-stencil early exit!
+    // Zero-copy final-stage positive-definite advection with dry-stencil early exit!
     // Cuts hydrometeor advection traffic by ~10x (skips WENO5-Z on clear-sky cells & runs once per step).
     if (mcfg_.enable_microphysics) {
         advect_hydrometeor_field(grid_, ws_, state.u, state.v, state.qc, dt_r, "dycore.s3_qc");
@@ -1400,22 +1400,22 @@ void Dycore::run_rk3_core(State& state, double dt) {
     const int ns1 = std::max(1, ns3 / 3);
     const int ns2 = std::max(1, ns3 / 2);
 
-    // Stage 0: dt / 3
+    // dt / 3
     compute_slow_tendencies(state, 0);
     acoustic_substeps(state, dt / 3.0, ns1, 0);
     advance_qv_stage(state, dt / 3.0);
 
-    // Stage 1: dt / 2
+    // dt / 2
     compute_slow_tendencies(state, 1);
     acoustic_substeps(state, dt / 2.0, ns2, 1);
     advance_qv_stage(state, dt / 2.0);
 
-    // Stage 2: dt
+    // dt
     compute_slow_tendencies(state, 2);
     acoustic_substeps(state, dt, ns3, 2);
     advance_qv_stage(state, dt);
 
-    // Stage-3-only positive-definite hydrometeor advection with dry-stencil early exit!
+    // Final-stage positive-definite hydrometeor advection with dry-stencil early exit!
     advect_hydrometeors_stage3(state, dt);
 }
 
@@ -1485,7 +1485,7 @@ void Dycore::step(State& state, double dt) {
         stoch_.apply_skeb(grid_, mcfg_, state, dt);
     }
 
-    // 5B. Diabatic Exner expansion coupling: d(pi') = (Rd/cv) * ((pi_bar + pi') / theta_v) * d(theta_v)
+    // 6. Diabatic Exner expansion coupling: d(pi') = (Rd/cv) * ((pi_bar + pi') / theta_v) * d(theta_v)
     //     Eliminates silent constant-pressure diabatic heating shocks on the next acoustic step.
     if (has_diabatic) {
         const int ne = grid_.cfg.n_ens;

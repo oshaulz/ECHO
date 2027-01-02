@@ -382,9 +382,9 @@ struct FfslSettings {
     bool   enable_hazards           = false;
     bool   enable_ab2_traj          = true;  // 2nd-order AB2 horizontal trajectories (1.5*u^n - 0.5*u^{n-1}) using post-physics winds
     double ab2_max_vram_gib         = 4.0;   // Auto-gate: disable AB2 history if FP32 (u+v) exceeds cap [GiB] (<0 unlimited, 0 disables)
-    bool   helm_warm_start          = true;  // HELM-P6: damped BF16 dphi_prev warm-start across consecutive steps
-    float  helm_warm_damp           = 0.8f;  // HELM-P6: damping factor alpha in x_0 = alpha * dphi_prev
-    int    cheb_outer_iters_warm    = 6;     // HELM-P6: warm-started outer Chebyshev iterations (cold uses cheb_outer_iters)
+    bool   helm_warm_start          = true;  // Damped BF16 dphi_prev warm-start across consecutive steps
+    float  helm_warm_damp           = 0.8f;  // Warm-start damping factor alpha in x_0 = alpha * dphi_prev
+    int    cheb_outer_iters_warm    = 6;     // Warm-started outer Chebyshev iterations (cold uses cheb_outer_iters)
 };
 
 // Selectable dynamical core backend
@@ -414,8 +414,8 @@ struct ModelConfig {
     bool enable_spectral_nudging = false;
     double spectral_nudge_wavelength_m = 2000000.0; // Low-pass wavelength cutoff [m]
     double spectral_nudge_tau = 3600.0;             // Relaxation timescale [s]
-    Real spec_nudge_tau_s = Real(3600.0);           // W2.4 calibrated 4-day spectral nudging timescale [s]
-    bool spec_nudge_ens_mean_only = true;           // W2.4 ensemble-safe nudging (nudge mean only to preserve spread)
+    Real spec_nudge_tau_s = Real(3600.0);           // calibrated 4-day spectral nudging timescale [s]
+    bool spec_nudge_ens_mean_only = true;           // ensemble-safe nudging (nudge mean only to preserve spread)
 
     // Physics switches
     bool enable_turbulence = true;
@@ -426,7 +426,7 @@ struct ModelConfig {
 
     bool enable_pbl_tke = false;     // Scale-aware 1.5-order TKE PBL + nonlocal implicit vertical mixing
     bool enable_surface = false;     // Revised MOST surface layer + Great Lakes water/ice tiling + 4-layer soil/snow
-    bool enable_surface_v5 = false;  // W3.1/W3.4 2-layer snowpack + 2-source canopy + FLake-lite + Urban Canopy
+    bool enable_surface_v5 = false;  // 2-layer snowpack + 2-source canopy + FLake-lite + Urban Canopy
     bool enable_radiation = false;   // Custom 2-stream multi-band SW/LW radiation with P3 cloud optics
     double rad_dt = 300.0;           // Radiation update cadence [s] (default 5 min)
     int start_day_of_year = 15;      // Day of year [1..366] for solar zenith calculation
@@ -434,11 +434,11 @@ struct ModelConfig {
 
     bool enable_microphysics = false;
     bool enable_p3_ice = true;       // Enable P3 mixed-phase ice/rime physics (false = warm-rain only)
-    bool enable_p3_2cat_ice = false; // Stage-B 2-category P3 ice (Cat 1 snow/anvil + Cat 2 graupel/hail; 0 B VRAM when OFF)
-    bool enable_p3_3mom_ice = false; // W3.3A 3-moment P3 ice (prognostic 6th-moment Zi -> dynamic mu_i; 0 B VRAM when OFF)
+    bool enable_p3_2cat_ice = false; // 2-category P3 ice (Cat 1 snow/anvil + Cat 2 graupel/hail; 0 B VRAM when OFF)
+    bool enable_p3_3mom_ice = false; // 3-moment P3 ice (prognostic 6th-moment Zi -> dynamic mu_i; 0 B VRAM when OFF)
     double p3_nc0 = 1.0e8;           // Prescribed cloud droplet concentration [kg^-1] (continental ~1e8)
 
-    // W3.3B opt-in 1-tracer wildfire smoke (0 B VRAM & 0-ULP identity when OFF)
+    // opt-in 1-tracer wildfire smoke (0 B VRAM & 0-ULP identity when OFF)
     bool enable_smoke_tracer = false; // Prognostic wildfire smoke mass mixing ratio q_smoke [kg kg^-1]
     bool smoke_rad_feedback  = false; // Couple q_smoke into SW/LW Delta-Eddington radiation
     bool smoke_ccn_feedback  = false; // Bounded concave Twomey CCN boost (<= 1.5e9 kg^-1) in P3 warm rain
@@ -449,7 +449,7 @@ struct ModelConfig {
     double sppt_tau = 3600.0;        // Temporal AR(1) decorrelation timescale [s]
     bool enable_skeb = false;
     double skeb_amp = 0.002;         // SKEB kinetic energy backscatter amplitude [m s^-2]
-    bool enable_spp = false;         // W4.2 Stochastically Perturbed Parameterizations (bounded log-normal; 0 B when OFF)
+    bool enable_spp = false;         // Stochastically Perturbed Parameterizations (bounded log-normal; 0 B when OFF)
     uint64_t rng_seed = 424242ULL;
 };
 

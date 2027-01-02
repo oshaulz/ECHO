@@ -99,7 +99,7 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
     const int ng = grid.cfg.ng;
 
     const int doy = mcfg.start_day_of_year;
-    // v5.3.8 NCH-R2: Evaluate solar geometry at midpoint of rad_dt hold window (+0.5*rad_dt).
+    // Evaluate solar geometry at midpoint of rad_dt hold window (+0.5*rad_dt).
     const double utc_now = mcfg.start_utc_seconds + sim_time_s +
                            ((mcfg.rad_dt > 0.0) ? (0.5 * mcfg.rad_dt) : 0.0);
     const bool has_moist   = mcfg.enable_microphysics;
@@ -108,7 +108,7 @@ void compute_radiation(const Grid& grid, const ReferenceState& ref,
     const bool has_3mom    = has_ice && mcfg.enable_p3_3mom_ice && state.has_p3_3mom();
     const bool has_3mom_c2 = has_2cat && has_3mom && state.has_p3_3mom_cat2();
     const bool has_smoke   = enable_smoke_rad && (q_smoke_ptr != nullptr) && (q_smoke_ptr->size() > 0);
-    // v5.3.8 NCH-R4: Unconditionally align snow age albedo with surface_layer.cpp.
+    // Unconditionally align snow age albedo with surface_layer.cpp.
     const bool use_snow_age = true;
     View4D<StorageReal> q_smoke_v = has_smoke ? *q_smoke_ptr : View4D<StorageReal>{};
 

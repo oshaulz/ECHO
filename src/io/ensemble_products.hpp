@@ -612,7 +612,7 @@ inline void compute_nmep_40km(const float* members_ne_ny_nx,
     }
 }
 
-// Standard Wave 4.1 severe & winter hazard NMEP exceedance thresholds
+// Standard severe & winter hazard NMEP exceedance thresholds
 struct W41HazardThresholds {
     static constexpr float kUH75     = 75.0f;   // 2-5 km Updraft Helicity >= 75 m^2 s^-2
     static constexpr float kUH150    = 150.0f;  // 2-5 km Updraft Helicity >= 150 m^2 s^-2
@@ -623,7 +623,7 @@ struct W41HazardThresholds {
     static constexpr float kSnow15cm = 15.0f;   // P3 snowfall accumulation >= 15 cm (~6 in)
 };
 
-// Container for Wave 4.1 full neighborhood hazard probability outputs (all bounded in [0, 1])
+// Container for full neighborhood hazard probability outputs (all bounded in [0, 1])
 struct NMEPHazardSuite {
     std::vector<float> prob_uh_75;
     std::vector<float> prob_uh_150;
@@ -634,7 +634,7 @@ struct NMEPHazardSuite {
     std::vector<float> prob_snow_15cm;
 };
 
-// Compute all 7 Wave 4.1 NMEP hazard probability fields for whichever member arrays are non-null
+// Compute all 7 NMEP hazard probability fields for whichever member arrays are non-null
 inline NMEPHazardSuite compute_w41_hazard_nmep_suite(const float* uh_members,
                                                      const float* hail_mm_members,
                                                      const float* gust_ms_members,

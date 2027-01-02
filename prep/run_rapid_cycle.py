@@ -294,7 +294,7 @@ def build_rapid_cycle_plan(
         prev_restart = restart_out
         prev_assimilated_end_via_4d = (obs_4d_file is not None)
 
-    # Phase 1: Cold start + hourly self-cycling (T_start -> T_handhold_start)
+    # Cold start + hourly self-cycling (T_start -> T_handhold_start)
     cur = t_start
     hr_idx = 0
     while cur < t_handhold_start:
@@ -313,7 +313,7 @@ def build_rapid_cycle_plan(
         cur += timedelta(minutes=step_min)
         hr_idx += 1
 
-    # Phase 2: HRRR-style 60-min (4 x 15 min) hand-holding spin-up (T-60 -> T-0)
+    # HRRR-style 60-min (4 x 15 min) hand-holding spin-up (T-60 -> T-0)
     hh_idx = 1
     while cur < t0:
         raw_gda = _resolve_stage_gridded_da(cur, False, gridded_da, gridded_da_dir)
@@ -330,7 +330,7 @@ def build_rapid_cycle_plan(
         cur += timedelta(minutes=handhold_step_min)
         hh_idx += 1
 
-    # Phase 3: Clean free forecast at T-0 (strictly NO --lh-iau-radar)
+    # Clean free forecast at T-0 (strictly NO --lh-iau-radar)
     raw_gda_t0 = _resolve_stage_gridded_da(t0, True, gridded_da, gridded_da_dir)
     _add_stage(
         "free_forecast",

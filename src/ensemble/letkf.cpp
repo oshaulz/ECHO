@@ -684,7 +684,7 @@ ECHO_INLINE bool is_cloud_only_obs(ObsType obt) {
     return obt == ObsType::Ceil || obt == ObsType::ClrSky;
 }
 
-// P10-DA1: Filter unsupported satellite obs types (GPSRO/MW_TB) from LETKF so they never
+// Filter unsupported satellite obs types (GPSRO/MW_TB) from LETKF so they never
 // fall through to H=0 and corrupt Desroziers inflation / chi^2 / RTPS.
 ECHO_INLINE bool is_letkf_unsupported_obs(ObsType obt) {
     return is_cloud_only_obs(obt) || is_gpsro_obs(obt) || is_mw_obs(obt);
@@ -950,7 +950,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
             if (h_rec(m) != 0) active_orig_idx.push_back(m);
         }
     } else {
-        // P14-PREP1 (DA-R1): Deduplicate / superob co-located identical-type obs (within 500 m
+        // Deduplicate / superob co-located identical-type obs (within 500 m
         // horiz & 20 m vert) so duplicate METAR/HFMETAR/SWOB records never collapse LETKF spread.
         struct SuperobAccum {
             Observation ob{};
@@ -1676,7 +1676,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                     letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, w, k, j, i, false);
                 }
                 if (upd_hydro) {
-                    // P11-DA1: Transform all companion P3 moments with identical (w_bar, Wa) weights
+                    // Transform all companion P3 moments with identical (w_bar, Wa) weights
                     // and enforce post-update P3 invariants so DSDs/rime/3M shape stay consistent.
                     letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qc,  k, j, i, true);
                     letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, nc,  k, j, i, true);
@@ -1919,7 +1919,7 @@ LETKFStats assimilate_letkf_impl(const Grid& grid, const ReferenceState& ref,
                 letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, w, k, j, i, false);
             }
             if (upd_hydro) {
-                // P11-DA1: Transform all companion P3 moments with identical (w_bar, Wa) weights
+                // Transform all companion P3 moments with identical (w_bar, Wa) weights
                 // and enforce post-update P3 invariants so DSDs/rime/3M shape stay consistent.
                 letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, qc,  k, j, i, true);
                 letkf_update_var_at(team, ne, w_bar, C, tmp1, tmp2, rtps_a, nc,  k, j, i, true);

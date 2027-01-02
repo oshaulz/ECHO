@@ -18,7 +18,7 @@ using namespace echo;
 using namespace echo::ffsl;
 
 // =============================================================================
-// Gate 0A: Vertical Eigenspace & 22.4 deg 4,000 m SLEVE Fused Chebyshev
+// Vertical Eigenspace & 22.4 deg 4,000 m SLEVE Fused Chebyshev
 // =============================================================================
 bool run_gate_0a() {
     std::cout << "\n=== Gate 0A: Sturm-Liouville Eigenspace & 22.4 deg 4,000 m |G|^2-SLEVE ===\n";
@@ -144,7 +144,7 @@ bool run_gate_0a() {
 }
 
 // =============================================================================
-// Gate 0B: Resting Schar Steep Mountain Hydrostatic Balance (30 steps @ dt=60s)
+// Resting Schar Steep Mountain Hydrostatic Balance (30 steps @ dt=60s)
 // =============================================================================
 bool run_gate_0b() {
     std::cout << "\n=== Gate 0B: Resting Steep Schar SLEVE Mountain (30 steps, dt=60s) ===\n";
@@ -195,7 +195,7 @@ bool run_gate_0b() {
 }
 
 // =============================================================================
-// Gate 0C: Moving Steep Mountain Wave (U0=10 m/s over steep SLEVE mountain)
+// Moving Steep Mountain Wave (U0=10 m/s over steep SLEVE mountain)
 // =============================================================================
 bool run_gate_0c() {
     std::cout << "\n=== Gate 0C: Moving Steep Mountain Wave (U0=10 m/s, dt=30s) ===\n";
@@ -288,7 +288,7 @@ bool run_gate_0c() {
 }
 
 // =============================================================================
-// Gate 0D: 2D Forced Duhamel Frontogenesis + Straka Cold Density Current
+// 2D Forced Duhamel Frontogenesis + Straka Cold Density Current
 // =============================================================================
 bool run_gate_0d() {
     std::cout << "\n=== Gate 0D-1: 2D Forced Duhamel Frontogenesis (2-Map 4km vs Fine Cubic SL) ===\n";
@@ -445,7 +445,7 @@ bool run_gate_0d() {
                         (max_tile_err < 1.0e-12);
 
     // -------------------------------------------------------------------------
-    // Gate 0D-2: Straka et al. (1993) Cold Density Current in 2D FFSL Dycore
+    // Straka et al. (1993) Cold Density Current in 2D FFSL Dycore
     // -------------------------------------------------------------------------
     std::cout << "\n=== Gate 0D-2: Straka Density Current in 2D FFSL Dycore (t=900s) ===\n";
 
@@ -524,7 +524,7 @@ bool run_gate_0d() {
 }
 
 // =============================================================================
-// Gate 0E: Moist Bryan-Fritsch Thermal + Shared 2M P3 (step_p3_column)
+// Moist Bryan-Fritsch Thermal + Shared 2M P3 (step_p3_column)
 // =============================================================================
 bool run_gate_0e() {
     std::cout << "\n=== Gate 0E: Moist Convective Thermal + Shared 2M P3 (t=900s) ===\n";

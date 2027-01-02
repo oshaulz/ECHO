@@ -149,7 +149,7 @@ void DomainDecomp::exchange_halos_4d_typed(View4D<Scalar>& field, int width) con
     const int w  = std::max(1, std::min(ng, width));
     const MPI_Datatype mpi_real = (sizeof(Real) == 8) ? MPI_DOUBLE : MPI_FLOAT;
 
-    // Phase 1: West / East exchange (packs contiguous strips of width w along x; lossless FP32 wire for BF16!)
+    // West / East exchange (packs contiguous strips of width w along x; lossless FP32 wire for BF16!)
     if (px_ > 1) {
         const size_t count_x_sz = static_cast<size_t>(ne) * static_cast<size_t>(nz) *
                                   static_cast<size_t>(ny) * static_cast<size_t>(w);
@@ -214,7 +214,7 @@ void DomainDecomp::exchange_halos_4d_typed(View4D<Scalar>& field, int width) con
             });
     }
 
-    // Phase 2: South / North exchange (includes corners already populated by W/E exchange!)
+    // South / North exchange (includes corners already populated by W/E exchange!)
     if (py_ > 1) {
         const size_t count_y_sz = static_cast<size_t>(ne) * static_cast<size_t>(nz) *
                                   static_cast<size_t>(w) * static_cast<size_t>(nx_tot);

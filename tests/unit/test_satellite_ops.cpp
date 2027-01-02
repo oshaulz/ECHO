@@ -947,7 +947,7 @@ void test_allsky_abi() {
 }
 
 // =============================================================================
-// Test 4: ECHO v5.3.4 Simulated GOES Band 13 (bt_ir103_mean) NetCDF Round-Trip & Land IR103 Guard
+// Test 4: ECHO Simulated GOES Band 13 (bt_ir103_mean) NetCDF Round-Trip & Land IR103 Guard
 // =============================================================================
 void test_bt_ir103_netcdf_and_land_guard() {
     std::cout << "\n=== [4] Simulated GOES Band 13 (bt_ir103_mean) & Land IR103 Guard ===\n";
@@ -1068,7 +1068,7 @@ void test_bt_ir103_netcdf_and_land_guard() {
                " K, anvil=" + fix_str(bt_cld_mean, 1) + " K");
 #endif
 
-    // v5.3.5 DA-R5 + P3 Band 13 + SAT-G1:
+    // P3 Band 13 + SAT-G1:
     // (a) Surface-dominated land ABI_IR103 (dT_skin_k > 0.20) zeros c_tskin AND damps atmospheric continuum
     //     Jacobian + inflates cold thin-cirrus departures (preventing synoptic PBL corruption while keeping VarBC active!),
     //     whereas marine ABI_IR103 (fl == 0.0) retains full clear-sky atmospheric sensitivity.
@@ -1394,7 +1394,7 @@ void test_v536_varbc_qc_and_max_random_ir103() {
                    fix_str(std::abs(vbc_cyc.beta[1][0]) / std::max(1.0e-12, std::abs(vbc_cold.beta[1][0])), 3));
     }
 
-    // (c) v5.3.6 G-DA5: RH_ice=88% produces 0.0 K warm-sector purple veil, and 2-stream Maximum-Random Overlap
+    // (c) RH_ice=88% produces 0.0 K warm-sector purple veil, and 2-stream Maximum-Random Overlap
     //     keeps 6-layer contiguous thin cirrus (qi=2e-5 kg/kg, cf=0.40) semi-transparent (> 262 K instead of -33 C!)
     {
         echo::GridConfig mcfg;
@@ -1475,7 +1475,7 @@ void test_v536_varbc_qc_and_max_random_ir103() {
                    " K, BT_6lvl_cirrus=" + fix_str(vci, 2) + " K");
     }
 
-    // (d) v5.3.6 GSD Cloud Analysis Continuous Feathering (KRUE/KPAH Cookie-Cutter Elimination):
+    // (d) GSD Cloud Analysis Continuous Feathering (KRUE/KPAH Cookie-Cutter Elimination):
     //     1) Isolated CLR METAR inside regional OVC stratus deck + warm GOES full_clear feathers qc(r) & BT13(r)
     //        monotonically over ~55 km with max |dBT/dr|*dx < 1.5 K/cell (vs >10 K/cell binary cliff previously);
     //     2) Isolated OVC METAR in clear stable air builds Gaspari-Cohn tapered stratus smoothly to 0 at r = 50 km.
@@ -1520,7 +1520,7 @@ void test_v536_varbc_qc_and_max_random_ir103() {
         // Case 1: Isolated CLR at i=0 (x=1 km, KRUE) + surrounding OVC Ceil=700 m at x=95 km + warm GOES full_clear (284.5 K)
         echo::State st_hole = make_krue_state(true);
         echo::View2D<float> gbt("v536.krue_gbt", kcfg.ny, kcfg.nx);
-        Kokkos::deep_copy(gbt, 284.5f); // >= t_skin - 6 K -> triggers Step 1 full_clear everywhere!
+        Kokkos::deep_copy(gbt, 284.5f); // >= t_skin - 6 K -> triggers full_clear everywhere!
 
         echo::da::Observation ob_clr{};
         ob_clr.x_m = static_cast<echo::Real>(0.5 * kcfg.dx);
@@ -1647,7 +1647,7 @@ void test_v537_rule_b2_stratus_guard_and_moist_uh() {
             return qc_max;
         };
         const double qc_wv_5p5 = run_wv_case(289.5f, 295.0); // bt = ts_mean - 5.5 K
-        const double qc_wv_6p8 = run_wv_case(288.2f, 295.0); // bt = ts_mean - 6.8 K (Step 1 full_clear off; pure Rule B2)
+        const double qc_wv_6p8 = run_wv_case(288.2f, 295.0); // bt = ts_mean - 6.8 K (full_clear off; pure Rule B2)
         // Nocturnal surface radiative inversion: cold t_skin = 268 K under warm 294 K air aloft (t_ref_ir = min(ts, t_max_low) = 268 K)
         const double qc_inv_safe = run_wv_case(264.0f, 268.0); // bt = 264 K >= 268 - 8.5 K -> no false stratus trigger!
 
@@ -1707,7 +1707,7 @@ void test_v537_rule_b2_stratus_guard_and_moist_uh() {
                    ", scud=" + sci_str(qc_scud_after));
     }
 
-    // (b) Rule B2 c_gc_b2 = 40 km & w_peak_clr^2 radial footprint (exact 4-leg GC5 r_50 = 31.1 km vs 49.0 km in v5.3.6; exact 0 at r >= 80 km):
+    // (b) Rule B2 c_gc_b2 = 40 km & w_peak_clr^2 radial footprint (exact 4-leg GC5 r_50 = 31.1 km vs 49.0 km in; exact 0 at r >= 80 km):
     {
         echo::GridConfig rcfg;
         rcfg.nx = 50; rcfg.ny = 3; rcfg.nz = 16; rcfg.ng = 3; rcfg.n_ens = 1;

@@ -13,7 +13,7 @@ ECHO_INLINE Real pbl_qsat_liquid(Real T_k, Real p_pa) {
     return static_cast<Real>(phys::eps_v) * es / Kokkos::max(Real(100.0), p_pa - es);
 }
 
-// Unified Wave 3.2 (MYNN-EDMF v4 / SHOC-lite) turbulence-driven subgrid scalar variance diagnostics.
+// Unified (MYNN-EDMF v4 / SHOC-lite) turbulence-driven subgrid scalar variance diagnostics.
 // Shared identically between PBL EDMF-M and Correlated-k Radiation so both use the exact same
 // saturation-deficit standard deviation sigma_s and C^0-continuous Chaboureau-Bechtold (2002) PDF.
 struct SubgridVarianceDiag {
@@ -111,9 +111,9 @@ ECHO_INLINE void cb2002_cloud_pdf(Real q1, Real& cf_out, Real& ql_norm_out,
     const Real cf_at_edge = Real(0.5) + Real(0.36) * Real(-1.2854911);
     const Real inv_norm   = Real(1.0) / (Real(1.0) - cf_at_edge);
     const Real cf_raw     = (Real(0.5) + Real(0.36) * Kokkos::atan(Real(1.55) * q1) - cf_at_edge) * inv_norm;
-    // v5.4.2: Revert v5.4.0 RAD-1's 0.85 -> 0.95 cf_ceil lift strictly for subgrid-only layers
+    // Keep 0.85 cf_ceil strictly for subgrid-only layers
     // (q_cond <= 1e-6, allow_overcast_lift == false) to suppress qc==0 dawn-fog over-blocking,
-    // while preserving 0-ULP overcast stratus ceiling for resolved clouds (q_cond > 1e-6).
+    // while preserving the overcast stratus ceiling for resolved clouds (q_cond > 1e-6).
     const Real cf_ceil    = allow_overcast_lift
                                 ? (Real(0.85) +
                                    Real(0.10) * Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (q1 - Real(0.5)) / Real(1.0))))
@@ -334,9 +334,9 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
     Real wtv0 = wt0 + rv_m1 * Kokkos::max(Real(140.0), th0) * wq0;
 
     // Diagnose internal PBL height h_pbl (level-0-relative shear; feeds l_inf, kh_cbl, EDMF,
-    // gamma_c/q, sigma_s 100% unchanged) AND ground-relative diagnostic h_pbl_grnd (v5.3.2 P1-1
-    // Option 1b: u(k)^2 + v(k)^2 + 1.0 + w_boost2, feeding col.pblh() diagnostic ONLY so winds,
-    // T2m, and Q2m remain 0-ULP untouched!). Both use linearly interpolated Ri_b = 0.25 with
+    // gamma_c/q, sigma_s unchanged) and ground-relative diagnostic h_pbl_grnd
+    // (u(k)^2 + v(k)^2 + 1.0 + w_boost2, feeding col.pblh() diagnostic only so winds,
+    // T2m, and Q2m remain untouched). Both use linearly interpolated Ri_b = 0.25 with
     // moist-conserved theta_vl inside shallow boundary-layer clouds (z <= 2.5 km, qc <= 1.2 g/kg).
     const Real h_pbl_min = (wtv0 > Real(0.0)) ? Real(50.0) : Real(100.0);
     Real h_pbl_grnd_min = Real(100.0);
@@ -431,9 +431,8 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
                        ? (p_nl * Kokkos::min(Real(5.0e-6), Real(6.8) * wq0 / (Kokkos::max(Real(0.5), ws_mix) * h_pbl)))
                        : Real(0.0);
 
-    // v5.4.0 WIND-PBL1: Galilean-invariant continental CBL momentum mixing (0-ULP on water / Test 12.2,
-    // 0-ULP nocturnal SBL, and 0-ULP on Galilean-shifted Test 23.3). Removes smooth-plains cd_sqrt > 0.052
-    // starvation so daytime land CBL momentum mixes cleanly to k=0 with physical Pr_t ~ 0.80.
+    // Galilean-invariant continental CBL momentum mixing (inactive over open water and nocturnal SBL).
+    // Ensures daytime land CBL momentum mixes cleanly to k=0 with physical Pr_t ~ 0.80.
     Real f_rough = Real(1.0);
     if constexpr (has_land_mask) {
         f_rough = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), col.land_mask()));
@@ -568,7 +567,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         Real e_old  = Kokkos::max(e_floor, col.tke(k));
         Real sqrt_e = Kokkos::sqrt(e_old);
 
-        // v5.4.0 WIND-SBL2: Momentum buoyancy frequency n2_mom (leaves scalar n2/Kh 0-ULP untouched):
+        // Momentum buoyancy frequency n2_mom (leaves scalar n2/Kh untouched):
         //   - At k==0 in nocturnal SBL (wtv0 < 0): include 0->z1 MOST surface-inversion N^2 parity,
         //     smoothly tapered under strong shear / warm advection (u* > 0.25 m/s) so nocturnal fronts
         //     propagate cleanly without stalling while preserving calm-night SBL decoupling (0-ULP u*<=0.25).
@@ -587,7 +586,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         const Real om_sig_k = in_cbl_k ? (Real(1.0) - z_agl / h_pbl) : Real(0.0);
 
         // Blackadar + buoyancy + gray-zone scale-aware master mixing length (MYNN l_T ~= 0.08 * h_pbl)
-        // v5.4.1: Calibrate SBL k=0 mixing length & surface buoyancy destruction for z_1 = 10 m
+        // Calibrate SBL k=0 mixing length & surface buoyancy destruction for z_1 = 10 m
         // (dz_0 = 20 m): keep z_1 = 10 m for MOST & vertical grid, while flooring SBL k=0
         // effective height at 16 m so nocturnal cooling is not trapped in a 20 m slab.
         const Real z_sbl_k0 = (k == 0 && has_sfc && wtv0 < Real(0.0))
@@ -695,8 +694,8 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         Real kh_upd = Kokkos::max(kh_min, Kokkos::min(kh_cap, c_k * l_mix * Kokkos::sqrt(e_new) * fh_s));
 
         // Scale-aware convective CBL K-profile for scalars inside z < h_PBL using pure buoyant w*
-        // (never shear u*), plus roughness-coupled continental CBL momentum km_cbl (WIND-PBL1;
-        // 0-ULP on marine/water columns via f_rough == 0).
+        // (never shear u*), plus roughness-coupled continental CBL momentum km_cbl
+        // (inactive on marine/water columns via f_rough == 0).
         if (in_cbl_k) {
             Real sigma  = z_agl / h_pbl;
             Real om_sig = Real(1.0) - sigma;
@@ -877,7 +876,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
                                  ? (Real(1.0) / h_pbl)
                                  : Real(0.0);
     Real eps_ent = do_edmf ? (Real(0.8) / h_pbl) : Real(0.0);
-    // v5.3.4 P0-P1: Siebesma (2003) BOMEX shallow-Cu entrainment floor (2.5e-3 m^-1)
+    // Siebesma (2003) BOMEX shallow-Cu entrainment floor (2.5e-3 m^-1)
     Real eps_cu  = do_edmf_cu ? Kokkos::max(Real(0.8) / h_pbl, Real(2.5e-3)) : Real(0.0);
     if constexpr (has_spp_edmf) {
         const Real m_ent = col.spp_edmf_ent();
@@ -944,7 +943,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
             Real kh_t     = (wtv0 != Real(0.0))
                                 ? ((Real(2.0) * kh_k * kh_next) / Kokkos::max(Real(1.0e-6), kh_k + kh_next))
                                 : (Real(0.5) * (kh_k + kh_next));
-            // v5.4.1 PBL-1: Bounded Tennekes/YSU buoyancy + mechanical shear CBL-top inversion entrainment
+            // Bounded Tennekes/YSU buoyancy + mechanical shear CBL-top inversion entrainment
             // strictly at the capping-inversion interface (z_s(k) <= h_pbl < z_s(k+1)) when wtv0 > 0 && wt0 > 0,
             // gated OFF for cloud/near-saturated tops (RH > 0.92 or qc > 1e-5 kg/kg) to stop low-cloud burn-off,
             // with smooth convective-onset shear ramp min(1, wt0/0.03), strong-inversion shear damping,
@@ -1001,7 +1000,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
                 const Real qc_next_raw  = (has_moist && col_has_qc) ? Kokkos::max(Real(0.0), static_cast<Real>(col.qc(k + 1))) : Real(0.0);
                 const Real thv_env_next = th_next_raw * (Real(1.0) + rv_m1 * qv_next_raw - qc_next_raw);
 
-                // v5.3.6 PHYS-P1b: Buoyancy-sorting static-stability lateral entrainment boost above h_pbl
+                // Buoyancy-sorting static-stability lateral entrainment boost above h_pbl
                 // when dthv_env/dz exceeds +5.5 K/km (strong EML capping lids), keeping BOMEX trade-Cu
                 // (~2.5 K/km) and uncapped convective initiation 0-ULP untouched.
                 Real eps_cu_eff = eps_cu;
@@ -1048,7 +1047,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
                         const Real f_res = Kokkos::max(
                             Real(0.0), Kokkos::min(Real(1.0), Real(1.0) - qc_next_raw / Real(2.0e-4)));
                         const Real w_cu  = Kokkos::min(Real(2.0), Kokkos::sqrt(w2_up));
-                        // v5.3.4 P0-P1: Physical Siebesma/Neggers shallow-Cu area (a_cu=0.005)
+                        // Physical Siebesma/Neggers shallow-Cu area (a_cu=0.005)
                         // with exponential cloud-layer detrainment decay (400 m e-folding above 0.85*h_pbl).
                         // Preserves 0-ULP on Km/winds, nocturnal SBL (wtv0<=0), dry CBL (ql_up==0),
                         // and resolved deep convection (qc >= 2e-4 -> f_res == 0).
@@ -1221,7 +1220,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
         }
     }
 
-    // Pass 2c (v5.3.8 P12-PHYS1): Optional zero-cost PBL Kh vertical mixing for wildfire smoke tracer
+    // Pass 2c: Optional zero-cost PBL Kh vertical mixing for wildfire smoke tracer
     // (0 HBM3 reads when has_smoke == false; reuses scr.c_p / scr.d_th with exact mass conservation).
     if constexpr (has_smoke_acc) {
         bool col_do_smoke = true;
@@ -1281,7 +1280,7 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column(PBLColumnAccessor& col, int nz,
                                          apply_rad_tend, k_mom_top_out);
 }
 
-// TeamPolicy / GPU shared-memory entry point (PBL-4: 0 B thread-local spill, 0 bank conflicts)
+// TeamPolicy / GPU shared-memory entry point (0 B thread-local spill, 0 bank conflicts)
 template <typename PBLColumnAccessor>
 ECHO_INLINE void step_pbl_scalars_and_tke_column_smem(PBLColumnAccessor& col, Real* smem_base,
                                                       int tid, int stride, int nz, double dt,
@@ -1344,7 +1343,7 @@ ECHO_INLINE void step_pbl_momentum_column_impl(MomColumnAccessor& col, MomScratc
         if (k < k_top) {
             Real rho_next = static_cast<Real>(col.rho(k + 1));
             Real km_next  = static_cast<Real>(col.km(k + 1));
-            // v5.4.3 F4b: Pure Patankar harmonic interface momentum diffusivity across all SBL/neutral
+            // Pure Patankar harmonic interface momentum diffusivity across all SBL/neutral
             // columns (0-ULP nocturnal SBL preservation) and k >= 1; at k = 0 -> 1 strictly in unstable
             // CBL (wtv0 > 0), use arithmetic mean 0.5*(km_0 + km_1) to relieve the k=0 momentum bottleneck.
             Real km_t = (Real(2.0) * km_k * km_next) / Kokkos::max(Real(1.0e-6), km_k + km_next);

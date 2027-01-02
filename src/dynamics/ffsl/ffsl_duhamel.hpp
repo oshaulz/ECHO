@@ -471,7 +471,7 @@ struct Duhamel2DTransport {
     }
 };
 
-// Standard fine-grid cubic semi-Lagrangian single step (reference comparison for Gate 0D)
+// Standard fine-grid cubic semi-Lagrangian single step (reference comparison)
 template <typename VelFn, typename SrcFn>
 inline void step_cubic_sl_2d(std::vector<double>& q, int nx, int ny,
                              double lx, double ly, double t_start, double dt,

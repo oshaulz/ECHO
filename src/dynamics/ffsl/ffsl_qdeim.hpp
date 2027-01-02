@@ -11,18 +11,9 @@
 
 namespace echo::ffsl {
 
-// =============================================================================
-// Pinned-Constant Physical-Square Oversampled Q-DEIM (FFSL_ARCHITECTURE Sec. 2.2)
-//   1. Evaluates integer-unsheared slab spatial basis onto the 256 physical cell
-//      centers of Omega_e = [0,15]^2.
-//   2. Explicitly pins e_0 = 1 / sqrt(256) as column 0 (deflating 1 before SVD
-//      orthonormalization into B_{Omega_e} in R^{256 x r_eff}).
-//   3. Runs exact Householder column-pivoted QR on B_{Omega_e}^T (Drmac & Gugercin 2016)
-//      + greedy singular-value oversampling (Peherstorfer-Drmac-Gugercin) to
-//      select p = min(256, r_eff + n_oversample) columns.
-//   4. Computes oblique projection Pi = B_{Omega_e} (P^T B_{Omega_e})^+ and verifies
-//      bounded kappa(P^T B_{Omega_e}) and exact constant-mode weights |sum w_q - 256| < 1e-12.
-// =============================================================================
+// Pinned-constant oversampled Q-DEIM operator on 16x16 horizontal tiles.
+// Pins the constant mode e_0 = 1/sqrt(256) before pivoted QR selection and
+// builds the oblique projection Pi = B (P^T B)^+ for clear-sky radiation.
 struct QDeimOperator {
     int n_cells      = 256;
     int r_eff        = 1;
@@ -161,7 +152,7 @@ inline QDeimOperator build_pinned_qdeim(int n_cells, int n_cand, const double* M
 
     const double inv_sqrt_n = 1.0 / std::sqrt(static_cast<double>(n_cells));
 
-    // Step 1: Deflate constant vector e_0 = 1 / sqrt(N) from all candidate columns
+    // Deflate constant vector e_0 = 1 / sqrt(N) from all candidate columns
     std::vector<double> M_perp;
     int r_keep = 0;
     std::vector<double> U_p, S_p, Vt_p;
@@ -191,7 +182,7 @@ inline QDeimOperator build_pinned_qdeim(int n_cells, int n_cand, const double* M
         }
     }
 
-    // Step 2: Assemble orthonormal B_{Omega_e} = [e_0, u_0, ..., u_{r_keep-1}] with 2-pass MGS
+    // Assemble orthonormal B_{Omega_e} = [e_0, u_0,..., u_{r_keep-1}] with 2-pass MGS
     op.r_eff = 1 + r_keep;
     op.B_omega.assign(static_cast<size_t>(n_cells) * static_cast<size_t>(op.r_eff), 0.0);
     for (int i = 0; i < n_cells; ++i) {
@@ -260,7 +251,7 @@ inline QDeimOperator build_pinned_qdeim(int n_cells, int n_cand, const double* M
     }
     op.basis_orth_err = orth_err;
 
-    // Step 3: Exact Householder Column-Pivoted QR on B^T (r_eff x n_cells)
+    // Exact Householder Column-Pivoted QR on B^T (r_eff x n_cells)
     std::vector<double> Bt(static_cast<size_t>(op.r_eff) * static_cast<size_t>(n_cells));
     for (int i = 0; i < n_cells; ++i) {
         for (int c = 0; c < op.r_eff; ++c) {
@@ -273,7 +264,7 @@ inline QDeimOperator build_pinned_qdeim(int n_cells, int n_cand, const double* M
     std::vector<uint8_t> used(static_cast<size_t>(n_cells), 0u);
     for (int idx : sel) used[static_cast<size_t>(idx)] = 1u;
 
-    // Step 4: Greedy Singular-Value Oversampling (Peherstorfer-Drmac-Gugercin)
+    // Helmholtz solve: Greedy Singular-Value Oversampling (Peherstorfer-Drmac-Gugercin)
     const int target_samples = std::min(n_cells, op.r_eff + std::max(0, n_oversample));
     while (static_cast<int>(sel.size()) < target_samples) {
         const int p_cur = static_cast<int>(sel.size());
@@ -331,7 +322,7 @@ inline QDeimOperator build_pinned_qdeim(int n_cells, int n_cand, const double* M
         op.sample_j[static_cast<size_t>(q)] = sel[static_cast<size_t>(q)] / TILE_N;
     }
 
-    // Step 5: Compute A = P^T B_{Omega_e} (n_samples x r_eff), Moore-Penrose A^+, Pi = B * A^+
+    // Compute A = P^T B_{Omega_e} (n_samples x r_eff), Moore-Penrose A^+, Pi = B * A^+
     std::vector<double> A(static_cast<size_t>(op.n_samples) * static_cast<size_t>(op.r_eff));
     for (int q = 0; q < op.n_samples; ++q) {
         const double* brow = op.B_omega.data() + static_cast<size_t>(sel[static_cast<size_t>(q)]) * op.r_eff;

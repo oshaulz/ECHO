@@ -9,7 +9,7 @@
 #include <iomanip>
 #include <iostream>
 
-// Phase 2 Benchmark A: Idealized Great Lakes Lake-Effect Snow Band (2 km resolution)
+// Benchmark A: Idealized Great Lakes Lake-Effect Snow Band (2 km resolution)
 // Tests full coupled physics stack:
 //   - Revised MOST surface layer + warm open Great Lake (SST = +6 C) vs cold snow-covered land (-11 C)
 //   - Scale-aware 1.5-order TKE PBL with nonlocal convective mixing

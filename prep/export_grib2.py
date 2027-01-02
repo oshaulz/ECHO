@@ -355,7 +355,7 @@ def compute_rh2m_bolton_pct(
     """Derive 2 m relative humidity [%] (0..100) consistent with Bolton (1980) saturation vapor pressure.
 
     Pass `is_mixing_ratio=True` when `q2m` is ECHO's internal water-vapor mixing ratio r so `w = r`
-    is used directly without double-converting via `r / (1 - r)` (#339).
+    is used directly without double-converting via `r / (1 - r)`.
     """
     t_k, q_kg, p_hpa = np.broadcast_arrays(
         np.asarray(t2m_k, dtype=np.float64),
@@ -472,7 +472,7 @@ def _build_grib2_section3_lcc(
         int(ny),                                    # Ny
         _encode_signed_u32(int(round(lat1_deg * 1e6))),
         int(round(lon1_pos * 1e6)) & 0xFFFFFFFF,
-        48,                                         # Resolution & component flags (0x30: Di/DjGiven=1, Earth-relative u/v=0; P3-OUT1)
+        48,                                         # Resolution & component flags (0x30: Di/DjGiven=1, Earth-relative u/v=0)
         _encode_signed_u32(int(round(lad_deg * 1e6))),
         int(round(lov_pos * 1e6)) & 0xFFFFFFFF,
         int(round(dx_m * 1e3)) & 0xFFFFFFFF,        # Dx [mm]
@@ -1681,7 +1681,7 @@ class _ForecastNetCDFStream:
         lov_deg = float(ga.get("lov_deg", ga.get("ref_lon", ga.get("stand_lon", ga.get("cen_lon", lov_default)))))
         latin1_deg = float(ga.get("latin1_deg", ga.get("truelat1", ga.get("ref_lat", ga.get("cen_lat", lad_default)))))
         latin2_deg = float(ga.get("latin2_deg", ga.get("truelat2", latin1_deg)))
-        # P3-OUT1: WMO GDT 3.30 requires m(LaD) == 1.0 where Dx/Dy are defined, so LaD = Latin1
+        # WMO GDT 3.30 requires m(LaD) == 1.0 where Dx/Dy are defined, so LaD = Latin1
         # (unless explicitly provided via lad_deg), never ref_lat between secant parallels!
         lad_deg = float(ga.get("lad_deg", latin1_deg))
         dx_m = float(ga.get("dx_m", ga.get("dx", est_dx_m if est_dx_m is not None else 2000.0)))
@@ -1891,7 +1891,7 @@ def export_fields_to_grib2(
         direct = _get_2d(spec.nc_candidates)
         if direct is not None:
             if spec.short_name == "SPFH":
-                # v5.4.2 (#339): ECHO internal q2m is mixing ratio r -> export WMO SPFH q = r / (1 + r)
+                # ECHO internal q2m is mixing ratio r -> export WMO SPFH q = r / (1 + r)
                 return mixing_ratio_to_spfh_kgkg(direct)
             if spec.short_name in ("PRES", "PRMSL"):
                 return normalize_pressure_pa(direct)
@@ -1979,7 +1979,7 @@ def export_netcdf_to_grib2(
         )
 
         hh = f"{cyc.hour:02d}"
-        # P17-OUT1: Map each integer lead_hr to the single t_idx minimizing
+        # Map each integer lead_hr to the single t_idx minimizing
         # |times_s[t_idx] - base_s - lead_hr * 3600| within <= 30 s tolerance so sub-hourly
         # NetCDFs (900 s / 1800 s) never overwrite exact-hour GRIB2s with lagged frames.
         best_by_lead: dict[int, tuple[float, int]] = {}
@@ -2038,7 +2038,7 @@ def export_netcdf_to_grib2(
                 arr, units = _read_cand_2d(spec.nc_candidates, cache_thermo=is_thermo_base)
                 if arr is not None:
                     if spec.short_name == "SPFH":
-                        # v5.4.2 (#339): ECHO internal q2m is mixing ratio r -> export WMO SPFH q = r / (1 + r)
+                        # ECHO internal q2m is mixing ratio r -> export WMO SPFH q = r / (1 + r)
                         return mixing_ratio_to_spfh_kgkg(arr, q_units=units)
                     if spec.short_name in ("PRES", "PRMSL"):
                         return normalize_pressure_pa(arr)

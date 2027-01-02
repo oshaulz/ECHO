@@ -148,7 +148,7 @@ Grid::Grid(const GridConfig& config)
         const double eta1    = 1.0 / static_cast<double>(nz);
         const double dz_unif = cfg.z_top * eta1;
         const double dz_pow  = cfg.z_top * std::pow(eta1, stretch);
-        // v5.4.0: High-resolution near-surface stretching (dz_0 = 20.0 m, z_1 = 10.0 m at
+        // High-resolution near-surface stretching (dz_0 = 20.0 m, z_1 = 10.0 m at
         // nz=60, z_top=32 km, dz_stretch=2.2) so k=0 resolves the 10 m anemometer level directly.
         double dz_floor = (cfg.z_top >= 12000.0)
                               ? std::max(18.0, std::min(25.0, 0.0375 * dz_unif))

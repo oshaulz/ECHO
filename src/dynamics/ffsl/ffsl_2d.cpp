@@ -577,7 +577,7 @@ void Ffsl2DHelmholtz::apply_P_inv(const double* v, double* out, bool fp16_local)
     std::vector<double> r_hat(n2d, 0.0);  // mode-major [m * nx + i] for contiguous 1D horizontal solves!
     std::vector<double> u_hat(n2d, 0.0);
 
-    // Step 1: On-the-fly |G|^2-augmented forward congruence W = L_F * L_S^{-1} * v (zero L_S storage!)
+    // On-the-fly |G|^2-augmented forward congruence W = L_F * L_S^{-1} * v (zero L_S storage!)
     const double* lfd = eig.LF_diag.data();
     const double* lfs = (nz > 1) ? eig.LF_sub.data() : nullptr;
     for (int i = 0; i < nx; ++i) {
@@ -588,7 +588,7 @@ void Ffsl2DHelmholtz::apply_P_inv(const double* v, double* out, bool fp16_local)
                             W.data() + static_cast<size_t>(i) * nz);
     }
 
-    // Step 2: Forward vertical normal-mode projection r_hat(m, i) = sum_k W(i, k) * Ez(k, m)
+    // Forward vertical normal-mode projection r_hat(m, i) = sum_k W(i, k) * Ez(k, m)
     const double* Ez = eig.Ez.data();
     for (int i = 0; i < nx; ++i) {
         const double* wi = W.data() + static_cast<size_t>(i) * nz;
@@ -617,7 +617,7 @@ void Ffsl2DHelmholtz::apply_P_inv(const double* v, double* out, bool fp16_local)
         }
     }
 
-    // Step 3A: Exact O(nx) cyclic tridiagonal solve on global fast modes m = 0 .. m_split - 1
+    // Exact O(nx) cyclic tridiagonal solve on global fast modes m = 0.. m_split - 1
     std::vector<double> buf1(static_cast<size_t>(nx));
     std::vector<double> buf2(static_cast<size_t>(nx));
     std::vector<double> buf3(static_cast<size_t>(nx));
@@ -628,7 +628,7 @@ void Ffsl2DHelmholtz::apply_P_inv(const double* v, double* out, bool fp16_local)
                                  buf1.data(), buf2.data(), buf3.data());
     }
 
-    // Step 3B: Optimal fixed-sweep Chebyshev on strictly local modes m = m_split .. nz - 1
+    // Optimal fixed-sweep Chebyshev on strictly local modes m = m_split.. nz - 1
     for (int m = m_split; m < nz; ++m) {
         cheb_local_1d_periodic(nx, eig.kappa2[static_cast<size_t>(m)], dx,
                                settings.cheb_local_sweeps,
@@ -637,7 +637,7 @@ void Ffsl2DHelmholtz::apply_P_inv(const double* v, double* out, bool fp16_local)
                                buf1.data(), buf2.data());
     }
 
-    // Step 4: Inverse vertical projection U(i, k) = sum_m Ez(k, m) * u_hat(m, i)
+    // Helmholtz solve: Inverse vertical projection U(i, k) = sum_m Ez(k, m) * u_hat(m, i)
     //         followed immediately by on-the-fly backward congruence out = L_S^{-T} * L_F^T * U
     double u_col[MAX_NZ];
     for (int i = 0; i < nx; ++i) {
@@ -1374,7 +1374,7 @@ void Ffsl2DDycore::step(Ffsl2DState& st) {
     const double inv_dx = 1.0 / cfg.dx;
 
     // -------------------------------------------------------------------------
-    // Step 1: Contravariant vertical velocity Omega^n = w^n - u_w^n * G_{x,w}
+    // Contravariant vertical velocity Omega^n = w^n - u_w^n * G_{x,w}
     //         (with Omega_0 = Omega_nz = 0 identically by kinematic BCs)
     // -------------------------------------------------------------------------
     std::vector<double> omega_n(nw, 0.0);
@@ -1402,7 +1402,7 @@ void Ffsl2DDycore::step(Ffsl2DState& st) {
     for (size_t idx = 0; idx < n2d; ++idx) phi_n[idx] = phys::cp * st.pip[idx];
 
     // -------------------------------------------------------------------------
-    // Step 2: Explicit 2D Strang-split conservative FFSL advection of
+    // Explicit 2D Strang-split conservative FFSL advection of
     //         (thp, phi, u, w) + optional explicit diffusion
     // -------------------------------------------------------------------------
     std::vector<double> thp_adv = thp_n;
@@ -1587,7 +1587,7 @@ void Ffsl2DDycore::step(Ffsl2DState& st) {
     apply_diffusion(st, u_adv, w_adv, thp_adv);
 
     // -------------------------------------------------------------------------
-    // Step 3: Semi-Implicit Off-Centered Crank-Nicolson Provisional Fields &
+    // Semi-Implicit Off-Centered Crank-Nicolson Provisional Fields &
     //         Exact-Adjoint Weak-Form SLEVE Helmholtz RHS Assembly
     // -------------------------------------------------------------------------
     std::vector<double> gz_phin(n2d, 0.0);
@@ -1686,7 +1686,7 @@ void Ffsl2DDycore::step(Ffsl2DState& st) {
     }
 
     // -------------------------------------------------------------------------
-    // Step 4: Solve H_SLEVE * dphi = rhs via Zero-Allreduce Fused Chebyshev
+    // Helmholtz solve: Solve H_SLEVE * dphi = rhs via Zero-Allreduce Fused Chebyshev
     //         (or exact FP64 PCG reference)
     // -------------------------------------------------------------------------
     std::vector<double> dphi(n2d, 0.0);
@@ -1703,7 +1703,7 @@ void Ffsl2DDycore::step(Ffsl2DState& st) {
     max_helm_rel_res = std::max(max_helm_rel_res, last_helm_rel_res);
 
     // -------------------------------------------------------------------------
-    // Step 5: Exact Semi-Implicit Back-Substitution for (pi', u, w, theta')
+    // Exact Semi-Implicit Back-Substitution for (pi', u, w, theta')
     // -------------------------------------------------------------------------
     std::vector<double> gz_dphi(n2d, 0.0);
     helm.apply_grad_z(dphi.data(), gz_dphi.data());
@@ -1750,7 +1750,7 @@ void Ffsl2DDycore::step(Ffsl2DState& st) {
     }
 
     // -------------------------------------------------------------------------
-    // Step 6: Conservative 2D Strang-Split FFSL Transport of Dry Air Density rho
+    // Conservative 2D Strang-Split FFSL Transport of Dry Air Density rho
     //         and All Moisture / P3 Species using Time-Centered Velocity u^{n+1/2}
     //         (Guarantees < 1e-12 dry mass conservation & min q_x >= 0 strictly!)
     // -------------------------------------------------------------------------
@@ -1872,7 +1872,7 @@ void Ffsl2DDycore::step(Ffsl2DState& st) {
     }
 
     // -------------------------------------------------------------------------
-    // Step 7: Shared 2M P3 Microphysics (echo::microphysics::step_p3_column)
+    // Microphysics: Shared 2M P3 Microphysics (echo:microphysics:step_p3_column)
     // -------------------------------------------------------------------------
     step_microphysics(st);
 }

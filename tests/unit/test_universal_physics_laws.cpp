@@ -425,7 +425,7 @@ void test_p3_to_surface_precip_conservation() {
 }
 
 // ============================================================================
-// 4. Canopy Snow Sublimation & C1 4L Soil Freeze-Thaw Conservation (P2-SFC2)
+// 4. Canopy Snow Sublimation & C1 4L Soil Freeze-Thaw Conservation
 // ============================================================================
 void test_canopy_subl_and_soil_freeze_thaw() {
     std::cout << "[Law 4] Canopy Snow Sublimation & C1 4L Soil Freeze-Thaw Conservation\n";
@@ -479,7 +479,7 @@ void test_canopy_subl_and_soil_freeze_thaw() {
 }
 
 // ============================================================================
-// 5. Anderson Snow Compaction g-Scaling (P8-SFC1)
+// 5. Anderson Snow Compaction g-Scaling
 // ============================================================================
 void test_anderson_snow_compaction() {
     std::cout << "[Law 5] Anderson (1976) Snow Compaction g-Scaling (14-day 120mm pack)\n";
@@ -582,7 +582,7 @@ void test_p3_enthalpy_closure() {
 }
 
 // ============================================================================
-// 7. Frozen-Lake h_ice Preservation (P7-SFC1)
+// 7. Frozen-Lake h_ice Preservation
 // ============================================================================
 void test_frozen_lake_hice_preservation() {
     std::cout << "[Law 7] Frozen-Lake h_ice Preservation from ice_frac (P7-SFC1)\n";
@@ -603,7 +603,7 @@ void test_frozen_lake_hice_preservation() {
 }
 
 // ============================================================================
-// 8. Alpine z0_snow Slope Independence (P6-SFC1)
+// 8. Alpine z0_snow Slope Independence
 // ============================================================================
 void test_alpine_z0_snow_independence() {
     std::cout << "[Law 8] Open Alpine Deep-Snow z0_snow Independence from Bare z0_land (P6-SFC1)\n";
@@ -631,7 +631,7 @@ void test_alpine_z0_snow_independence() {
 }
 
 // ============================================================================
-// 9. PBL Kh Smoke Vertical Mixing & Conservation (P12-PHYS1)
+// 9. PBL Kh Smoke Vertical Mixing & Conservation
 // ============================================================================
 void test_pbl_smoke_mixing() {
     std::cout << "[Law 9] PBL Kh Smoke Vertical Mixing & Mass Conservation (P12-PHYS1)\n";
@@ -685,12 +685,12 @@ void test_galilean_f_rough_water_invariance() {
 }
 
 // ============================================================================
-// 11. v5.4.0 Nocturnal SBL LLJ Coupling & Warm-Front Un-Stalling
+// 11. Nocturnal SBL LLJ Coupling & Warm-Front Un-Stalling
 // ============================================================================
 void test_v540_sbl_llj_coupling_and_taper() {
     std::cout << "[Law 11] v5.4.0 Nocturnal SBL LLJ Coupling & Warm-Front Un-Stalling\n";
 
-    // 11a. v5.4.3 F4b: Unstable-only (wtv0 > 0) arithmetic Km_t(k=0->1) boosts daytime CBL momentum
+    // 11a. F4b: Unstable-only (wtv0 > 0) arithmetic Km_t(k=0->1) boosts daytime CBL momentum
     //      mixing while keeping nocturnal SBL & neutral (wtv0 <= 0) exact 0-ULP Patankar harmonic!
     struct LawMomCol {
         std::vector<echo::Real> rho_v, km_v, dzs_v, dzw_v, vel_v;
@@ -761,7 +761,7 @@ void test_v540_sbl_llj_coupling_and_taper() {
               "km0_calm=" + fmt_fix(static_cast<double>(calm_sbl.km_v[0]), 3) +
                   ", km0_windy=" + fmt_fix(static_cast<double>(windy_sbl.km_v[0]), 3));
 
-    // 11c. v5.4.1 SBL k=0 calibration for z_1 = 10 m: keeps Kh(0) >= 0.06 m^2/s when z_1 < 16 m
+    // 11c. SBL k=0 calibration for z_1 = 10 m: keeps Kh(0) >= 0.06 m^2/s when z_1 < 16 m
     //      so nocturnal clear-sky cooling is not trapped in a 20 m slab.
     LawPBLCol z10_sbl = calm_sbl;
     z10_sbl.zs_m[0] = echo::Real(10.0);
@@ -777,12 +777,12 @@ void test_v540_sbl_llj_coupling_and_taper() {
 }
 
 // ============================================================================
-// 12. v5.4.0 Low-Cloud Protection, Sunrise Entrainment & Daytime CBL Momentum
+// 12. Low-Cloud Protection, Sunrise Entrainment & Daytime CBL Momentum
 // ============================================================================
 void test_v540_low_cloud_and_cbl_momentum() {
     std::cout << "[Law 12] v5.4.0 Low-Cloud Protection, Sunrise Entrainment & Daytime CBL Momentum\n";
 
-    // 12a. v5.4.2 cb2002_cloud_pdf ceiling: reverted to 0.85 for subgrid-only layers (q_cond <= 1e-6,
+    // 12a. cb2002_cloud_pdf ceiling: reverted to 0.85 for subgrid-only layers (q_cond <= 1e-6,
     //      default allow_overcast_lift=false) while preserving 0.85 -> 0.95 lift for resolved clouds (q_cond > 1e-6)
     echo::Real cf_05 = 0, ql_05 = 0, cf_20_sub = 0, ql_20_sub = 0, cf_20_res = 0, ql_20_res = 0;
     echo::Real cf_edge = 0, ql_edge = 0;

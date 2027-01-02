@@ -142,7 +142,7 @@ class TestV536PrepVizAndColab(unittest.TestCase):
         np.testing.assert_allclose(fields["snow_swe"][3, :2], 0.0, atol=1e-5)
         np.testing.assert_allclose(fields["t_skin"][3, :2], 275.0, atol=1e-5)
 
-        # Row 3 Cols 2..3 (~snodas_valid, cold t2m=269.5): v5.4.3 (#367) tightened 1.5 kg/m^2 & F3 cover=1.5/40.0
+        # Row 3 Cols 2..3 (~snodas_valid, cold t2m=269.5): tightened 1.5 kg/m^2 & snow cover=1.5/40.0
         self.assertEqual(info["ims_added_cells"], 2)
         np.testing.assert_allclose(fields["snow_swe"][3, 2:4], 1.5, atol=1e-5)
         np.testing.assert_allclose(fields["snow_depth"][3, 2:4], 1.5 / 250.0, atol=1e-5)
@@ -161,7 +161,7 @@ class TestV536PrepVizAndColab(unittest.TestCase):
         lm = np.ones((ny, nx), dtype=np.float32)
         lm[:, 3] = 0.0  # Col 3 is water
 
-        # Simulate pre-v5.3.6 cached Drive echo_init.nc:
+        # Simulate legacy cached Drive echo_init.nc:
         #   Row 0 (36 N, inside SNODAS=0.0): clobbered by old IMS to (10.0, 0.04, 1.0) with t2m=276 K, t_skin clamped to 273.15 K
         #   Row 1 (39 N, genuine deep snowpack): (55.0, 0.22, 1.0) -> MUST stay 0-ULP untouched!
         #   Row 2 (46 N, outside SNODAS, warm t2m=275.0 K): old IMS (10.0, 0.04, 1.0) -> cleared to 0.0 & warm t_skin restored!
@@ -250,7 +250,7 @@ class TestV536PrepVizAndColab(unittest.TestCase):
 
     def test_dashboards_and_mp4_polish_invariants(self) -> None:
         """Verify Q2m legend fix, DA panel (f) >=1.18x ylim headroom + VarBC log parse, IR13 °C/GOES Min badge & SPC rank order."""
-        # 1) Score dashboard source must NOT contain stale 'ECHO v5.3.4 Q2m RMSE'
+        # 1) Score dashboard source must NOT contain stale hardcoded Q2m RMSE version label
         score_src = (REPO_ROOT / "scripts" / "colab_v53_score_vs_hrrr.py").read_text(encoding="utf-8")
         self.assertNotIn("v5.3.4 Q2m", score_src)
         self.assertIn("ECHO {version_label} Q2m RMSE", score_src)
@@ -323,7 +323,7 @@ class TestV536PrepVizAndColab(unittest.TestCase):
         self.assertEqual([lbls6[0], lbls6[2], lbls6[4]], ["SPC TSTM", "SPC MRGL", "SPC SLGT"])
         self.assertEqual([lbls6[1], lbls6[3], lbls6[5]], ["SPC ENH", "SPC MDT", "SPC HIGH"])
 
-        # Check rendered IR13 text badges use °C + GOES Min: and ECHO v5.3.6 header
+        # Check rendered IR13 text badges use °C + GOES Min: and ECHO version header
         import matplotlib.pyplot as plt
         seen_texts: list[str] = []
         orig_f2r = mp4_mod._fig_to_rgb

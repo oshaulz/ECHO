@@ -392,9 +392,9 @@ def blend_cmra_with_echo_prior(
     *,
     single_radar_prior_weight: float = 0.35,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
-    """Guarded two-way W2.3 prior handoff between ECHO 6-15 min forecast prior and CMRA V3.1.
+    """Guarded two-way prior handoff between ECHO 6-15 min forecast prior and CMRA V3.1.
 
-    Strict W2.3 invariance contract:
+    Strict invariance contract:
       - support_class >= 2 (multi-Doppler core): 100% observation-dominated (0.0 prior weight, bit-exact!)
       - support_class == 1 (single-radar gap):   blends ECHO wind prior U_bg with weight w in [0, 1]
       - support_class == 0 (no radar support):   preserved as FILL_VALUE (-9999.0)
@@ -562,7 +562,7 @@ def _fetch_one_goes_sat_ir_bt(
     lat_min, lon_min, lat_max, lon_max = bbox
     ts_re = re.compile(r"_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})")
     best_url, best_sat, best_prod, best_dt = None, "", "", 1.0e9
-    # P12-DA1: Always prefer Full Disk ABI-L2-CMIPF so Canada, Alaska, Pacific, Baja & Atlantic are covered!
+    # Always prefer Full Disk ABI-L2-CMIPF so Canada, Alaska, Pacific, Baja & Atlantic are covered!
     for prod in ("ABI-L2-CMIPF", "ABI-L2-CMIPC"):
         prefix = f"{prod}/{cyc.strftime('%Y')}/{cyc.timetuple().tm_yday:03d}/{cyc.strftime('%H')}/OR_{prod}-"
         for sat in sat_candidates:
@@ -639,7 +639,7 @@ def _fetch_goes_ir_bt(
     raw_dir: Path,
     timeout: int = 15,
 ) -> tuple[np.ndarray | None, str]:
-    """P12-DA1: Fetch & fuse dual-sat GOES-East (19/16) + GOES-West (18) Full Disk Band-13 IR BT [K]."""
+    """Fetch & fuse dual-sat GOES-East (19/16) + GOES-West (18) Full Disk Band-13 IR BT [K]."""
     if requests is None or Dataset is None:
         return None, ""
     cyc = cycle_utc.astimezone(timezone.utc)
@@ -965,7 +965,7 @@ def fetch_mrms_goes_fused_radar(
     m_ny, m_nx = len(mrms_lat), len(mrms_lon)
 
     if include_goes:
-        # P12-DA1: Span the FULL requested model bbox (not cropped to MRMS CONUS!) so dual-sat
+        # Span the FULL requested model bbox (not cropped to MRMS CONUS!) so dual-sat
         # GOES-East + GOES-West Full Disk goes_ir_bt covers Canada, Pacific, Baja & Atlantic too!
         dlat = float(np.median(np.diff(mrms_lat))) if len(mrms_lat) > 1 else 0.02
         dlon = float(np.median(np.diff(mrms_lon))) if len(mrms_lon) > 1 else 0.02

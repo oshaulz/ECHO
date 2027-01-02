@@ -109,7 +109,7 @@ struct IceProps {
     Real vt_num;   // Number-weighted terminal fall speed [m s^-1]
 };
 
-// W3.3A: 3-Moment P3 ice bulk properties derived from (qi, qir, bir, ni, zi)
+// 3-Moment P3 ice bulk properties derived from (qi, qir, bir, ni, zi)
 // (Milbrandt et al. 2021, JAS): dynamic Gamma shape parameter mu_i in [0, 12]
 // and exact analytical moment-weighted fall speeds vt_z >= vt_mass >= vt_num.
 struct IceProps3M {
@@ -244,7 +244,7 @@ ECHO_INLINE IceProps compute_p3_ice_props(Real qi, Real qir, Real bir, Real ni, 
     return p;
 }
 
-// W3.3A: 3-Moment P3 ice bulk properties with dynamic mu_i inverted from (qi, ni, zi) and
+// 3-Moment P3 ice bulk properties with dynamic mu_i inverted from (qi, ni, zi) and
 // exact analytical Gamma moment-weighted fall speeds (Milbrandt et al. 2021, JAS):
 //   vt_n / vt_m = (mu+3)(mu+2)(mu+1) / ((mu+3+bv)(mu+2+bv)(mu+1+bv))  < 1
 //   vt_z / vt_m = (mu+6+bv)(mu+5+bv)(mu+4+bv) / ((mu+6)(mu+5)(mu+4))  > 1
@@ -363,7 +363,7 @@ ECHO_INLINE double p3_ice_rime_boost(double fr, double rho_r, double rho_eff,
     return (1.0 - f_wet) * rime_boost_dry + f_wet * k_wet;
 }
 
-// W3.3A: 3-Moment Rayleigh radar reflectivity factor Ze_ice [mm^6 m^-3] using prognostic Zi [m^6 kg^-1]
+// 3-Moment Rayleigh radar reflectivity factor Ze_ice [mm^6 m^-3] using prognostic Zi [m^6 kg^-1]
 // and dynamic mu_i (Milbrandt et al. 2021). Matches diagnostics.hpp wet-hail dielectric rime_boost.
 ECHO_INLINE double compute_p3_ice_ze_3mom_mm6_m3(Real rho, Real qi, Real qir, Real bir,
                                                  Real ni, Real zi,
@@ -379,7 +379,7 @@ ECHO_INLINE double compute_p3_ice_ze_3mom_mm6_m3(Real rho, Real qi, Real qir, Re
     double zi_use = (zi > Real(0.0))
                         ? Kokkos::max((4896.0 / 2730.0) * n_d6, Kokkos::min(20.0 * n_d6, static_cast<double>(zi)))
                         : (static_cast<double>(ip3.G_mu) * n_d6);
-    // v5.4.0: Apply (1 - fr)-weighted melted-equivalent d_snow_cap conserving qi (matching 2M
+    // Apply (1 - fr)-weighted melted-equivalent d_snow_cap conserving qi (matching 2M
     // diagnostics.hpp:171-172 for unrimed snow while leaving convective graupel/hail fr -> 1 untouched).
     const double iwc_g = Kokkos::max(1.0e-6, static_cast<double>(rho) * static_cast<double>(qi) * 1000.0);
     const double d_snow_cap = Kokkos::max(0.10e-3, Kokkos::min(0.95e-3, 0.72e-3 * Kokkos::pow(iwc_g, 0.22)));
@@ -398,7 +398,7 @@ ECHO_INLINE double compute_p3_ice_ze_3mom_mm6_m3(Real rho, Real qi, Real qir, Re
     return rime_boost * t_fac * static_cast<double>(rho) * zi_use * (rho_ratio * rho_ratio) * 1.0e18;
 }
 
-// W3.3A: 3-Moment maximum hail diameter diagnosis d_hail_max [mm] using dynamic Gamma (mu_i, lam_i)
+// 3-Moment maximum hail diameter diagnosis d_hail_max [mm] using dynamic Gamma (mu_i, lam_i)
 // inverted from prognostic Zi (Milbrandt & Yau 2006 / Milbrandt et al. 2021):
 // Upper-tail diameter where cumulative hail concentration N(D >= d_max) = N_crit (1e-3 m^-3).
 ECHO_INLINE Real compute_p3_hail_diam_3mom_mm(Real rho, Real qi, Real qir, Real bir, Real ni, Real zi) {
@@ -427,7 +427,7 @@ ECHO_INLINE Real compute_p3_hail_diam_3mom_mm(Real rho, Real qi, Real qir, Real 
     return Kokkos::max(Real(0.0), Kokkos::min(Real(120.0), d_mm));
 }
 
-// W3.3B: Decoupled, concave hard-capped Twomey wildfire smoke CCN concentration [kg^-1]:
+// Decoupled, concave hard-capped Twomey wildfire smoke CCN concentration [kg^-1]:
 //   n_ccn_eff = min(1.5e9, nc0 + alpha * q_smoke^beta),  alpha = 2.0e12, beta = 0.5
 // Strictly returns nc0 bit-identically when q_smoke <= 0; hard-capped at 1.5e9 kg^-1 to prevent
 // runaway droplet locking in dense wildfire plumes.
@@ -468,7 +468,7 @@ ECHO_INLINE void p3_ice_sanitize(Real& qi_k, Real& qir_k, Real& bir_k, Real& ni_
     }
 }
 
-// W3.3A: 3-Moment ice sanitization enforcing Gamma PSD realizability mu_i in [0, 12]
+// 3-Moment ice sanitization enforcing Gamma PSD realizability mu_i in [0, 12]
 // (G(12) * M3^2/M0 <= Zi <= G(0) * M3^2/M0) and initializing Zi cleanly if cold-started at 0.
 // Uses scaled FP32 cbrtf fast path (FP64 fallback only for extreme trace exponents).
 template <bool IsCat2 = false>
@@ -512,7 +512,7 @@ ECHO_INLINE void p3_ice_sanitize_3m(Real& qi_k, Real& qir_k, Real& bir_k, Real& 
     }
 }
 
-// Stage-A bimodal ni-dilution guard (Milbrandt & Morrison 2016, JAS Part III):
+// bimodal ni-dilution guard (Milbrandt & Morrison 2016, JAS Part III):
 // active ONLY once genuine rimed graupel/hail mass occupies the single ice category
 // (qir > 0.1 g/kg, smooth ramp to 0.5 g/kg), so initial storm glaciation, winter snow,
 // and stratiform clouds (fr ~ 0 or qir <= 0.1 g/kg) stay 100% untouched while mature
@@ -585,7 +585,7 @@ ECHO_INLINE Real fast_p_from_pi(Real pi_tot, Real p0_r) {
 }
 
 // Warp-strided shared-memory or zero-stack sedimentation buffer accessors for
-// step_p3_column_impl (P3-1: default path uses a unified inline buffer-free direct-column
+// step_p3_column_impl (default path uses a unified inline buffer-free direct-column
 // sedimentation sweep -> 0 B local sed arrays AND 100% SROA on ColumnAccessor!).
 constexpr int P3_SED_BUF = 64;
 constexpr int P3_SED_SMEM_FLOATS_PER_THREAD = 6 * P3_SED_BUF;
@@ -625,7 +625,7 @@ struct SmemP3SedBuf {
 
 // Shared sub-zero (T < T0) P3 ice microphysics step for Cat 1 (IsCat2=false) or Cat 2 (IsCat2=true):
 // vapor deposition/porosity-sublimation, Macklin+Schumann-Ludlam qc riming + Hallett-Mossop
-// (C1-TRAP-2: Cat-2 HM splinters split dq_hm directly from newly-rimed qc -> Cat 1),
+// (C1-Cat-2 HM splinters split dq_hm directly from newly-rimed qc -> Cat 1),
 // qr collection, and (Cat 1 only) aggregation + (1-cat only) MP-2.2 cirrus sweep.
 // When Enable3Mom == true, prognostically evolves 6th-moment zi_k (and zi1_hm for Cat-2 HM splinters).
 template <bool Enable2Cat, bool IsCat2, bool Enable3Mom>
@@ -765,7 +765,7 @@ ECHO_INLINE void p3_ice_subzero_step_impl(Real& T, Real& th_tot, Real pi_tot, Re
         }
 
         if constexpr (Enable2Cat && IsCat2) {
-            // C1-TRAP-2 / GUARD C1-2: split Hallett-Mossop secondary-ice seed mass directly from
+            // C1-/ GUARD C1-2: split Hallett-Mossop secondary-ice seed mass directly from
             // newly-rimed qc (dq_hm -> Cat 1; dq_rim - dq_hm -> Cat 2) so qir2 <= qi2, bir2 bounds,
             // and Delta(qc + qi1 + qi2) == 0 hold by construction.
             Real dq_hm = Real(0.0);
@@ -883,7 +883,7 @@ ECHO_INLINE void p3_ice_subzero_step_impl(Real& T, Real& th_tot, Real pi_tot, Re
                              ip.d_mean * ip.d_mean * Real(0.2) * ip.vt_mass;
                 ni_k = Kokkos::max(ni_floor, ni_k / (Real(1.0) + agg_c * ni_k * dt_r));
                 if constexpr (Enable3Mom) {
-                    // v5.4.0: Conserve Gamma shape parameter mu_i under snow aggregation (exponent 1.15 -> 1.00)
+                    // Conserve Gamma shape parameter mu_i under snow aggregation (exponent 1.15 -> 1.00)
                     // so self-collection does not spuriously broaden PSD toward mu -> 0 (+5.2 dB Ze blowup).
                     if (ni_k > Real(0.0) && ni_pre_agg > ni_k) {
                         zi_k *= (ni_pre_agg / ni_k);
@@ -1081,7 +1081,7 @@ ECHO_INLINE void p3_ice_melt_wetbulb(Real& T, Real& th_tot, Real pi_tot, Real p_
 }
 
 // Exact zero-heat, mass/rime/volume-conserving Cat-1 -> Cat-2 rimed-core promotion
-// (C1-TRAP-1 size gate + GUARD C1-3 dt-invariant exponential rate, tau = 60 s).
+// (C1-size gate + GUARD C1-3 dt-invariant exponential rate, tau = 60 s).
 // Thresholds (d_mean >= 1.2 mm, fr1 >= 0.70, rho_r1 >= 400 kg/m^3) ensure Cat-2 represents
 // true dense rimed graupel/hail rather than inheriting 10^4 kg^-1 small-crystal ni1;
 // called BEFORE Cooper/Bigg-qc nucleation in step_p3_column_impl so rimed cores separate cleanly.
@@ -1121,8 +1121,8 @@ ECHO_INLINE void p3_ice_promote_cat1_to_cat2_impl(Real rho, Real dt_r,
     }
 }
 
-// Exact zero-heat, mass/rime/volume-conserving Stage-B inter-category transfers
-// (Milbrandt & Morrison 2016, JAS Part III, §2c-d) with C1-TRAP-1 anti-dilution & GUARD C1-3 dt invariance.
+// Exact zero-heat, mass/rime/volume-conserving inter-category transfers
+// (Milbrandt & Morrison 2016, JAS Part III, §2c-d) with C1-anti-dilution & GUARD C1-3 dt invariance.
 template <bool Enable3Mom = false, bool RunPromotion = true>
 ECHO_INLINE void p3_ice_intercategory_transfers_impl(Real T, Real rho, Real dt_r,
                                                      Real& qi1, Real& qir1, Real& bir1, Real& ni1,
@@ -1314,7 +1314,7 @@ ECHO_INLINE void p3_sediment_ice_cell(Real qi_k, Real qir_k, Real bir_k, Real ni
     }
 }
 
-// Shared column-local implicit ice sedimentation sweep (P3-1: unified inline buffer-free
+// Shared column-local implicit ice sedimentation sweep (unified inline buffer-free
 // direct-column sweep keeps 0 B of local sed buffers AND 100% SROA on ColumnAccessor,
 // while preserving SmemP3SedBuf support for step_p3_column_smem).
 template <bool IsCat2, bool Enable3Mom = false, bool EnableSmoke = false,
@@ -1677,7 +1677,7 @@ ECHO_INLINE void p3_sediment_ice_column(ColumnAccessor& col, SedBufAccessor& buf
     col.add_precip_ice(static_cast<Real>(precip_ice_acc));
 }
 
-// Shared column-local implicit rain sedimentation sweep (P3-1: unified inline buffer-free
+// Shared column-local implicit rain sedimentation sweep (unified inline buffer-free
 // direct-column sweep keeps 0 B of local sed buffers AND 100% SROA on ColumnAccessor,
 // while preserving SmemP3SedBuf support for step_p3_column_smem).
 template <bool Enable3Mom = false, bool EnableSmoke = false,
@@ -1975,7 +1975,7 @@ ECHO_INLINE void p3_sediment_rain_column(ColumnAccessor& col, SedBufAccessor& bu
     col.add_precip_rain(static_cast<Real>(precip_rain_acc));
 }
 
-// W3.3B: Physical wildfire smoke wet scavenging (in-cloud nucleation + below-cloud rain/snow
+// Physical wildfire smoke wet scavenging (in-cloud nucleation + below-cloud rain/snow
 // collection washout proportional to precipitation rate) and surface dry deposition.
 // Preserves strict non-negativity (q_smoke >= 0) and exact column smoke mass balance
 // (air_new + wet_dep + dry_dep == air_old) in both FP32 and BFloat16 storage.
@@ -2109,7 +2109,7 @@ ECHO_INLINE void p3_smoke_scav_and_dry_dep(ColumnAccessor& col, SedBufAccessor& 
     if (dry_dep_acc > SolverReal(0.0)) col.add_smoke_dry_dep(dry_dep_acc);
 }
 
-// Shared Phase-2 sedimentation driver (rain + Cat-1 ice + Cat-2 ice + optional smoke washout).
+// Shared sedimentation driver (rain + Cat-1 ice + Cat-2 ice + optional smoke washout).
 template <bool Enable2Cat, bool Enable3Mom, bool EnableSmoke,
           typename ColumnAccessor, typename SedBufAccessor>
 ECHO_INLINE void p3_phase2_sedimentation(ColumnAccessor& col, SedBufAccessor& buf,
@@ -2158,7 +2158,7 @@ ECHO_INLINE void p3_phase2_sedimentation(ColumnAccessor& col, SedBufAccessor& bu
         }
     }
 
-    // 2D. W3.3B Wildfire Smoke Wet Scavenging & Surface Dry Deposition
+    // 2D. Wildfire Smoke Wet Scavenging & Surface Dry Deposition
     if constexpr (EnableSmoke) {
         p3_smoke_scav_and_dry_dep<Enable2Cat, true>(
             col, buf, nz, dt_r, f_land, enable_ice, out_any_smoke_gt);
@@ -2176,14 +2176,14 @@ ECHO_INLINE void p3_phase2_sedimentation(ColumnAccessor& col, SedBufAccessor& bu
 //   Real th_bar(int k) const; Real pi_bar(int k) const; Real rho_bar(int k) const; Real dz_s(int k) const;
 //   Real land_frac() const;
 //   void add_precip_rain(Real dmm);  void add_precip_ice(Real dmm);
-// Optional Stage-B 2-cat ColumnAccessor methods (required ONLY when Enable2Cat == true):
+// Optional 2-cat ColumnAccessor methods (required ONLY when Enable2Cat == true):
 //   Real get_qi2(int k) const;  Real get_qir2(int k) const;
 //   Real get_bir2(int k) const; Real get_ni2(int k) const;
 //   void set_ice2(int k, Real qi2_v, Real qir2_v, Real bir2_v, Real ni2_v);
-// Optional W3.3A 3-moment ColumnAccessor methods (required ONLY when Enable3Mom == true):
+// Optional 3-moment ColumnAccessor methods (required ONLY when Enable3Mom == true):
 //   Real get_zi1(int k) const;  void set_zi1(int k, Real zi1_v);
 //   Real get_zi2(int k) const;  void set_zi2(int k, Real zi2_v);  // only if Enable2Cat && Enable3Mom
-// Optional W3.3B wildfire smoke ColumnAccessor methods (required ONLY when EnableSmoke == true):
+// Optional wildfire smoke ColumnAccessor methods (required ONLY when EnableSmoke == true):
 //   Real get_q_smoke(int k) const;  void set_q_smoke(int k, Real qs_v);
 //   void add_smoke_wet_dep(SolverReal dkg_m2);  void add_smoke_dry_dep(SolverReal dkg_m2);
 template <bool Enable2Cat = false, bool Enable3Mom = false, bool EnableSmoke = false,
@@ -2216,10 +2216,10 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
         spp_auto_m = col.spp_p3_auto();
     }
 
-    // P3-C: Calm stratiform n_sub=1 fast path — keep full n_substeps (>=2) whenever convective
+    // Calm stratiform n_sub=1 fast path — keep full n_substeps (>=2) whenever convective
     // updrafts/downdrafts (|w| >= 1 m/s), heavy cloud water (qc >= 0.5 g/kg), or active
     // precipitation (qr + qi [+ qi2] > 0.1 g/kg) are present; calm stratiform/cirrus columns
-    // run 1 Phase-1 pass while Phase-2 sedimentation still substeps via exact per-column CFL.
+    // run 1 pass while sedimentation still substeps via exact per-column CFL.
     int nsub = (n_substeps > 1) ? n_substeps : 1;
     if (nsub > 1) {
         bool need_substep = false;
@@ -2270,7 +2270,7 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
         bool any_qc_gt      = false;
         bool any_qc_pos     = false;
 
-        // Phase 1: Local thermodynamic & microphysical conversions across active levels [0, k_scan_max]
+        // Local thermodynamic & microphysical conversions across active levels [0, k_scan_max]
         for (int k = 0; k <= k_scan_max; ++k) {
             Real qv_k  = Kokkos::max(Real(0.0), col.qv(k));
             Real qc_k  = Kokkos::max(Real(0.0), static_cast<Real>(col.qc(k)));
@@ -2282,7 +2282,7 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
             }
 
             // Ultra-fast dry-stratosphere skip BEFORE computing p_tot / T / esat_liquid / esat_ice
-            // C1-TRAP-3: always include qi2_k so a pure falling Cat-2 hail shaft in dry air is never skipped!
+            // C1-always include qi2_k so a pure falling Cat-2 hail shaft in dry air is never skipped!
             const bool any_cond = (qc_k > q_tiny) || (qr_k > q_tiny) || (qi_k > q_tiny) || (qi2_k > q_tiny);
             if (!any_cond && qv_k <= Real(1.0e-6)) {
                 continue;
@@ -2387,7 +2387,7 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
             // 1A. Warm-Rain Processes (Khairoutdinov & Kogan 2000)
             if (qc_k > q_tiny) {
                 Real nc_cm3 = Kokkos::max(Real(10.0), Kokkos::min(Real(2000.0), nc_k * rho * Real(1.0e-6)));
-                // v5.4.1: Smooth C1 Hermite cloud-water autoconversion onset taper over
+                // Smooth C1 Hermite cloud-water autoconversion onset taper over
                 // [0.5e-4, 2.0e-4] kg/kg (Berry/Kessler collision-coalescence threshold):
                 // stops trace moist-PBL/stratus qc from precipitating into spurious warm rain
                 // while keeping convective/deep clouds (qc >= 2e-4) 0-ULP identical to KK2000.
@@ -2419,7 +2419,7 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
             if (qr_k > q_tiny) {
                 Real d_r = Real(0.0), vtm = Real(0.0), vtn = Real(0.0);
                 compute_rain_fallspeed(qr_k, nr_k, rho, d_r, vtm, vtn);
-                // v5.4.3 (#367): Collisional breakup onset on mean-volume diameter Dv = 0.80 mm
+                // Collisional breakup onset on mean-volume diameter Dv = 0.80 mm
                 // (equilibrium Dv_eq = 0.80 + ln(2)/2300 = 1.101 mm, matching WRF-P3 / Morrison 2012 / Seifert 2008).
                 Real ec = (d_r < Real(0.80e-3))
                               ? Real(1.0)
@@ -2431,7 +2431,7 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
                 nr_k = Kokkos::max(qr_k / Real(6.5e-5), Kokkos::min(qr_k / Real(2.0e-11), nr_new));
             }
 
-            // 1B. P3 Cold / Mixed-Phase Ice & Rime Processes (1-cat bit-identical when Enable2Cat=false)
+            // 1B. P3 Cold / Mixed-e & Rime Processes (1-cat bit-identical when Enable2Cat=false)
             if (enable_ice) {
                 // Pre-nucleation Cat-1 -> Cat-2 rimed-core promotion so already-rimed graupel/hail
                 // separates cleanly into Cat-2 BEFORE Cooper / Bigg-qc / homogeneous freezing can
@@ -2892,9 +2892,9 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
         if (k_top_ice2 > k_top_max) k_top_max = k_top_ice2;
         k_scan_max = (k_top_active > k_top_max) ? k_top_active : k_top_max;
 
-        // Phase 2: Exactly Mass-Conserving Top-Down Implicit Sedimentation with
+        // Exactly Mass-Conserving Top-Down Implicit Sedimentation with
         //          Decoupled Split (n_sed_rain, n_sed_ice, n_sed_ice2) Courant Substepping &
-        //          P3-1 Zero-Stack n_sed == 1 Fast Path (n_sed > 1 in ECHO_NOINLINE helpers)
+        // Zero-Stack n_sed == 1 Fast Path (n_sed > 1 in ECHO_NOINLINE helpers)
         if (!col_has_rain && !col_has_ice && !col_has_ice2) {
             if (record_pb) {
                 pb_liq = any_liq_phase1;
@@ -2945,7 +2945,7 @@ ECHO_INLINE void step_p3_column_impl(ColumnAccessor& col, SedBufAccessor& buf,
     }
 }
 
-// Backward-compatible default entry point (P3-1 zero-stack buffer-free sedimentation sweep ->
+// Backward-compatible default entry point (zero-stack buffer-free sedimentation sweep ->
 // 0 B local sed arrays and 100% ColumnAccessor SROA on SM90; lean 512 B smoke flux buffer
 // allocated inline ONLY when EnableSmoke == true).
 // Optional out_phase_bits records post-P3 active phases in registers:

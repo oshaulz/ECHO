@@ -38,19 +38,19 @@ struct State {
     View4D<StorageReal> bir;      // P3 rime ice volume mixing ratio [m^3 kg^-1]
     View4D<StorageReal> ni;       // P3 total ice number concentration [kg^-1]
 
-    // Optional Stage-B 2nd P3 ice category (dense graupel/hail); 0 B VRAM unless enable_p3_2cat_ice == true
+    // Optional 2nd P3 ice category (dense graupel/hail); 0 B VRAM unless enable_p3_2cat_ice == true
     View4D<StorageReal> qi2;   // Cat-2 total ice mass mixing ratio [kg kg^-1]
     View4D<StorageReal> qir2;  // Cat-2 rime ice mass mixing ratio [kg kg^-1]
     View4D<StorageReal> bir2;  // Cat-2 rime ice volume mixing ratio [m^3 kg^-1]
     View4D<StorageReal> ni2;   // Cat-2 total ice number concentration [kg^-1]
 
-    // Optional W3.3A 3-moment P3 6th-moment ice reflectivity mixing ratio (Milbrandt et al. 2021, JAS):
+    // Optional 3-moment P3 6th-moment ice reflectivity mixing ratio (Milbrandt et al. 2021, JAS):
     // Exact SI units [m^6 kg^-1]: Z_i = (1 / rho_air) * integral_0^inf D^6 N(D) dD (spans ~1e-29..1e-5 m^6 kg^-1,
     // comfortably inside echo::BFloat16's 1e-38..3.4e38 exponent range). 0 B VRAM unless allocate_p3_3mom() called.
     View4D<StorageReal> zi1;   // Cat-1 6th-moment ice reflectivity mixing ratio [m^6 kg^-1]
     View4D<StorageReal> zi2;   // Cat-2 6th-moment ice reflectivity mixing ratio [m^6 kg^-1] (allocated only with 2-cat)
 
-    // Optional W3.3B 1-tracer wildfire smoke mass mixing ratio [kg kg^-1]; 0 B VRAM unless allocate_smoke() called
+    // Optional 1-tracer wildfire smoke mass mixing ratio [kg kg^-1]; 0 B VRAM unless allocate_smoke called
     View4D<StorageReal> q_smoke;
 
     // Optional lazy 2D cumulative smoke deposition diagnostics [kg m^-2]; 0 B VRAM unless allocate_smoke_dep() called
@@ -131,7 +131,7 @@ struct State {
         }
     }
 
-    // Idempotent lazy allocation of Stage-B 2nd P3 ice category (0 B VRAM when never called)
+    // Idempotent lazy allocation of 2nd P3 ice category (0 B VRAM when never called)
     void enable_p3_2cat_storage() {
         if (n_ens <= 0 || nz <= 0 || ny_tot <= 0 || nx_tot <= 0) return;
         if (qi2.size() == 0) {
@@ -152,7 +152,7 @@ struct State {
 
     bool has_p3_2cat() const { return qi2.size() > 0; }
 
-    // Idempotent lazy allocation of W3.3A 3-moment P3 6th-moment ice reflectivity zi1 (and zi2 if 2-cat active).
+    // Idempotent lazy allocation of 3-moment P3 6th-moment ice reflectivity zi1 (and zi2 if 2-cat active).
     // 0 B VRAM when never called; +1 StorageReal/cell (1-cat) or +2 StorageReal/cell (2-cat).
     void allocate_p3_3mom() {
         if (n_ens <= 0 || nz <= 0 || ny_tot <= 0 || nx_tot <= 0) return;
@@ -169,7 +169,7 @@ struct State {
     bool has_p3_3mom() const { return zi1.size() > 0; }
     bool has_p3_3mom_cat2() const { return zi2.size() > 0; }
 
-    // Idempotent lazy allocation of W3.3B 1-tracer wildfire smoke mass mixing ratio q_smoke [kg kg^-1].
+    // Idempotent lazy allocation of 1-tracer wildfire smoke mass mixing ratio q_smoke [kg kg^-1].
     // 0 B VRAM when never called; +1 StorageReal/cell (+2 B/cell in BF16, +4 B/cell in FP32).
     void allocate_smoke() {
         if (q_smoke.size() > 0 || n_ens <= 0 || nz <= 0 || ny_tot <= 0 || nx_tot <= 0) return;
@@ -356,7 +356,7 @@ struct State {
 };
 
 // Reusable RK3 tendencies, pre-factored static HEVI LU tables, and acoustic scratch buffers
-// (allocated once at startup; zero per-step malloc and 14 fewer 4D hydrometeor buffers via Stage-3 fusion!)
+// (allocated once at startup; zero per-step malloc and 14 fewer 4D hydrometeor buffers via fusion!)
 struct DycoreWorkspace {
     // Saved time-level n state for Wicker-Skamarock RK3 (dynamics + buoyancy-coupled qv only)
     View4D<Real> u_n, v_n, w_n, theta_n, pi_n, qv_n;
@@ -364,7 +364,7 @@ struct DycoreWorkspace {
     // Slow tendencies R_* computed at RK3 star state (BF16-capable StorageReal halves tendency VRAM & BW!)
     View4D<StorageReal> ru, rv, rw, rtheta, rpi, rqv;
 
-    // Reusable 1-field scratch for Stage-3-only fused hydrometeor advection (replaces 14 4D arrays!)
+    // Reusable 1-field scratch for final RK3-stage fused hydrometeor advection (replaces 14 4D arrays!)
     View4D<Real> hydro_tmp;
 
     // Acoustic scratch: contravariant vertical velocity Omega and divergence-damped pi_dag

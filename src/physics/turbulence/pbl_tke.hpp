@@ -18,7 +18,7 @@ namespace echo::turbulence {
 //  - Unconditionally stable per-column implicit tridiagonal vertical mixing of theta_p, qv, qc, u, v
 //    directly coupled to SurfaceState fluxes (hfx, lhfx, taux, tauy)
 //  - Optional apply_rad_tend fuses cached radiative heating rad_dth_dt into the theta_p writeback
-//  - Optional W4.2 SPP multiplier (spp_edmf_ent) applies with 0-ULP identity when spp == nullptr
+// Optional SPP multiplier (spp_edmf_ent) applies with 0-ULP identity when spp == nullptr
 void step_pbl_tke(const Grid& grid, const ReferenceState& ref,
                   const ModelConfig& mcfg, State& state, double dt,
                   bool apply_rad_tend = false,

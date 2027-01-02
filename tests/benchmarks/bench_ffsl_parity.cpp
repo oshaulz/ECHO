@@ -877,7 +877,7 @@ bool compare_case_parity(const CaseSnapshot& cur, const CaseSnapshot& ref, bool 
               << "  Speed: " << ref.ms_per_step << " -> " << cur.ms_per_step
               << " ms/step (" << speedup << "x)\n";
 
-    // Strict Phase A exact-equivalence gates (default) vs Phase B controlled-approx gates
+    // Strict exact-equivalence gates (default) vs controlled-approx gates
     const double tol_vel_r  = phase_b_mode ? 5.0e-2 : 5.0e-4;
     const double tol_vel_m  = phase_b_mode ? 2.5e-1 : 5.0e-3;
     const double tol_t_r    = phase_b_mode ? 5.0e-2 : 1.0e-3;

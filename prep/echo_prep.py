@@ -287,7 +287,7 @@ def derive_v5_static_geo_fields(
     """
     src = dict(geo) if geo else {}
     lm = np.asarray(land_mask, dtype=np.float32)
-    # v5.4.0: populate land-tile properties on all cells with land_mask > 0.01
+    # populate land-tile properties on all cells with land_mask > 0.01
     # while preserving lake_depth topological separation on water-dominant cells (lm < 0.5).
     water = lm <= np.float32(0.01)
     water_lake = lm < np.float32(0.5)
@@ -605,7 +605,7 @@ def condition_snow_skin_and_topsoil(
     if "snow_swe" not in fields or "t_soil" not in fields:
         return
     land = ~water
-    # v5.4.3 (#369 F3): Sync snowpack fractional cover swe / 40.0 with surface_column.hpp & pbl_tke.cpp.
+    # Sync snowpack fractional cover swe / 40.0 with surface_column.hpp & pbl_tke.cpp.
     f_sn = np.clip(np.asarray(fields["snow_swe"], dtype=np.float32) / np.float32(40.0), 0.0, 1.0)
     t_soil_adj = np.asarray(fields["t_soil"], dtype=np.float32).copy()
     ts0 = t_soil_adj[0]
@@ -795,7 +795,7 @@ def collect_wave2_obs(
     fetch_goes_abi: bool = False,
     synoptic_token: str | None = None,
 ) -> list[dict]:
-    """Collect optional Wave 2 high-impact observations (GPS-IPW, Mesonets/RWIS, GOES ABI radiances)."""
+    """Collect optional high-impact observations (GPS-IPW, Mesonets/RWIS, GOES ABI radiances)."""
     rows: list[dict] = []
     if fetch_gps_ipw:
         try:
@@ -834,7 +834,7 @@ def collect_wave5_sat_obs(
     microwave_files: list[str | Path] | None = None,
     cache_dir: str | Path | None = None,
 ) -> list[dict]:
-    """Collect Wave 5.1 public satellite sounder observations (COSMIC-2/NESDIS GPS-RO + JPSS ATMS / GPM GMI)."""
+    """Collect public satellite sounder observations (COSMIC-2/NESDIS GPS-RO + JPSS ATMS / GPM GMI)."""
     rows: list[dict] = []
     if fetch_gpsro:
         try:
@@ -1576,8 +1576,8 @@ def main() -> int:
     p.add_argument("--fetch-goes-abi", action="store_true", help="Fetch GOES-16/18/19 ABI WV/IR radiance obs (C08/C09/C10/C13) into echo_obs.csv")
     p.add_argument("--stamp-static-v5", default=None, help="Standalone helper: stamp v5 static geo (gvf, forest_frac, urban_frac, lake_depth, soil_type) into an existing echo_init.nc and exit")
     p.add_argument("--lbc-only", action="store_true", help="Reuse existing echo_init.nc (h_topo & f000 ref_prof) and only extend/rebuild echo_lbc.nc for --hours")
-    p.add_argument("--surface-analysis", dest="surface_analysis", action="store_true", default=True, help="Enable direct W5.3 high-res IMS/SNODAS snow, SMAP soil, and GLSEA/OSTIA lake SST/ice analysis (default ON for real cases)")
-    p.add_argument("--no-surface-analysis", dest="surface_analysis", action="store_false", help="Disable W5.3 high-res IMS/SNODAS/SMAP/GLSEA/OSTIA surface analysis")
+    p.add_argument("--surface-analysis", dest="surface_analysis", action="store_true", default=True, help="Enable direct high-res IMS/SNODAS snow, SMAP soil, and GLSEA/OSTIA lake SST/ice analysis (default ON for real cases)")
+    p.add_argument("--no-surface-analysis", dest="surface_analysis", action="store_false", help="Disable high-res IMS/SNODAS/SMAP/GLSEA/OSTIA surface analysis")
     p.add_argument("--ims-file", default=None, help="Optional local IMS 1 km snow cover file (.nc/.asc/.tif/.npz) for deterministic offline runs")
     p.add_argument("--snodas-file", default=None, help="Optional local NOHRSC SNODAS 1 km SWE/depth file (.tar/.bil/.nc/.npz) for deterministic offline runs")
     p.add_argument("--smap-file", default=None, help="Optional local NASA SMAP L4 soil moisture file (.h5/.nc/.npz) for deterministic offline runs")
@@ -2157,7 +2157,7 @@ def main() -> int:
                     fields["v537_smap_stamped"] = 1
                 wat_s = sfc_sum.get("water", {})
                 print(
-                    f"[echo-prep] W5.3 Surface Analysis: "
+                    f"[echo-prep] Surface Analysis: "
                     f"snow(snodas={snow_s.get('snodas_cells', 0)}, ims_clr={snow_s.get('ims_cleared_cells', 0)}, "
                     f"ims_add={snow_s.get('ims_added_cells', 0)}) | "
                     f"soil(smap={smap_cells}) | "
@@ -2165,8 +2165,8 @@ def main() -> int:
                     flush=True,
                 )
             except Exception as exc:
-                print(f"[echo-prep] Warning: W5.3 surface analysis skipped ({exc})", flush=True)
-        # v5.3.9 (#258): Restore ISBA -> USDA PHYS-S7b soil-moisture porosity translation
+                print(f"[echo-prep] Warning: surface analysis skipped ({exc})", flush=True)
+        # Restore ISBA -> USDA soil-moisture porosity translation
         # (w_blend = 0.65 * w_sub) whenever SMAP L4 is absent on ECCC ISBA/GDPS drivers.
         is_isba_driver = args.driver in ("gdps", "geps", "rdps")
         if "q_soil" in fields and smap_cells == 0 and is_isba_driver:

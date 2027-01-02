@@ -50,11 +50,11 @@ class TestV544ScriptsAndNotebook(unittest.TestCase):
         ])
         self.assertEqual(args_custom.version_label, "ECHO v5.4.9")
 
-        # Verify no hardcoded v5.3.7 strings remain in export_echo_mp4s.py
+        # Verify no stale hardcoded version strings remain in export_echo_mp4s.py
         mp4_src = (REPO_ROOT / "scripts" / "export_echo_mp4s.py").read_text(encoding="utf-8")
         self.assertNotIn("v5.3.7", mp4_src)
 
-        # Render single frame with default v5.4.4 and with already-prefixed 'ECHO v5.4.9'
+        # Render single frame with default version label and with an already-prefixed label
         import matplotlib.pyplot as plt
 
         lat2, lon2 = np.meshgrid(
@@ -227,7 +227,7 @@ class TestV544ScriptsAndNotebook(unittest.TestCase):
             self.assertTrue(out_png.exists())
 
         joined = "\n".join(captured)
-        self.assertIn("ECHO v5.4.4 Wave 5 Boost DA & 06Z Analysis Diagnostic Dashboard", joined)
+        self.assertIn("ECHO v5.4.4 Boost DA & 06Z Analysis Diagnostic Dashboard", joined)
         self.assertIn("Live 06Z Multi-Sensor Observation Coverage", joined)
         self.assertIn("f000 (06Z) Post-Boost Composite Reflectivity", joined)
         self.assertIn("06Z Analysis RMSE", joined)
@@ -746,7 +746,7 @@ class TestV544ScriptsAndNotebook(unittest.TestCase):
         ):
             self.assertIn(tok, joined_src, f"Missing expected v5.4.4 contract token {tok!r} in {nb_path}")
 
-        # Verify --version-label v5.4.4 is passed to all 3 reporting/export scripts
+        # Verify --version-label is passed to all 3 reporting/export scripts
         self.assertEqual(joined_src.count('"--version-label", "v5.4.4"'), 3)
 
         # Ensure no stale v543 runtime config/output paths leaked into v544 notebook

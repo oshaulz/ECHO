@@ -321,7 +321,7 @@ void test_bf16_and_sleve_analytic() {
 void test_w33_config_state_memory_and_bit_exact() {
     std::cout << "--- W3.3A/B: Config Defaults, 0-B VRAM, Exact memory_bytes(), & 0-ULP Bit Identity ---\n";
 
-    // 1. Verify backward-compatible Wave 2/3/4 defaults in ModelConfig
+    // 1. Verify backward-compatible defaults in ModelConfig
     echo::ModelConfig def_cfg;
     const bool defaults_ok =
         !def_cfg.enable_p3_3mom_ice &&
@@ -565,7 +565,7 @@ void test_w33a_p3_3mom_size_sorting_and_conservation() {
         Kokkos::deep_copy(st.ni, h_ni);
         Kokkos::deep_copy(st.zi1, h_zi1);
 
-        // Step 3 x 20 s = 60 s so the gravitational size-sorted leading edge sweeps cleanly into k < 28
+        // 3 steps x 20 s = 60 s so the gravitational size-sorted leading edge sweeps cleanly into k < 28
         for (int s = 0; s < 3; ++s) {
             echo::microphysics::step_p3(grid, ref, mcfg, st, 20.0);
         }
@@ -1531,7 +1531,7 @@ void test_v52_p3_skill_p31_stack_and_swath_reset() {
         check(all_pb_ok, "v5.2 (c): step_p3_column out_phase_bits exactly matches post-P3 >1e-10 active phases (1u|2u|4u|8u)");
     }
 
-    // (d) P3-1 ECHO_NOINLINE n_sed > 1 sedimentation: exact water conservation, 0-ULP parity vs SMEM,
+    // (d) ECHO_NOINLINE n_sed > 1 sedimentation: exact water conservation, 0-ULP parity vs SMEM,
     //     and consistency with single-substep (n_sed == 1) limit!
     {
         auto make_high_cfl_col = []() {
@@ -1832,7 +1832,7 @@ void test_p3_bf16_slow_cfl_qsr_parity() {
               w_err_bf < 1.0e-6 && h_err_bf < 1.0e-6,
           "BF16 slow-CFL QSR guard (CFL~0.001): no freeze, <5% fall parity & <2% L2 vs FP32, water/enthalpy <1e-6");
 
-    // 2. Bone-dry (qv == 0) slow-CFL stress test + Phase-1 cold-tropopause BF16 truncation guard
+    // 2. Bone-dry (qv == 0) slow-CFL stress test + cold-tropopause BF16 truncation guard
     SlowCflTestCol<echo::BFloat16> c_dry;
     init_cirrus(c_dry, 0.0);
     const double w0_dry = col_water(c_dry);
@@ -1849,7 +1849,7 @@ void test_p3_bf16_slow_cfl_qsr_parity() {
     const double fall_dry = z0_c - (z_dry_n / std::max(1.0e-30, z_dry_d));
     const double w_err_dry = std::abs(col_water(c_dry) - w0_dry) / std::max(1.0e-12, w0_dry);
 
-    // Phase-1 cold-tropopause truncation guard: large qi (~3e-3) + tiny qv (~3e-6) so naive BF16
+    // cold-tropopause truncation guard: large qi (~3e-3) + tiny qv (~3e-6) so naive BF16
     // round-up exceeds qv; truncation guard must close water & enthalpy to < 1e-6.
     SlowCflTestCol<echo::BFloat16> c_trop;
     c_trop.nz = 4;

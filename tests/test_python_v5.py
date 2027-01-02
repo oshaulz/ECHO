@@ -35,7 +35,7 @@ from test_gridded_da_ingest import _FakeNCDataset
 
 class TestPythonV5Pipeline(unittest.TestCase):
     # ========================================================================
-    # 1. Wave 2.2: Mesonets (Exposure QC + Buddy Check), GOES ABI Radiances,
+    # 1. Mesonets (Exposure QC + Buddy Check), GOES ABI Radiances,
     #    GPS-IPW & GOES AMV -> echo_obs.csv
     # ========================================================================
     def test_mesonet_exposure_qc_buddy_check_and_thinning(self) -> None:
@@ -133,7 +133,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
             self.assertAlmostEqual(float(amv_u["quality"]), 88.0, places=2)
 
     # ========================================================================
-    # 2. Wave 4.1 GEPS Multi-Member LBC Pairing + WoFS NMEP + W3.3B Smoke
+    # 2. GEPS Multi-Member LBC Pairing + WoFS NMEP + Smoke
     # ========================================================================
     def test_geps_multimember_lbc_pairing_and_wofs_nmep(self) -> None:
         cyc = datetime(2026, 5, 18, 0, 0, tzinfo=timezone.utc)
@@ -157,7 +157,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
             self.assertEqual(len(calls), 8)
             self.assertEqual({c[2] for c in calls}, {0, 1, 2, 3})
 
-            # WoFS pairing & full W4.1 NMEP thresholds
+            # WoFS pairing & full NMEP thresholds
             lbc_dir = Path(td) / "lbcs"
             lbc_dir.mkdir()
             for e in range(4):
@@ -219,7 +219,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
         self.assertGreater(mass_aloft_fire, 5.0 * max(1.0e-12, mass_aloft_aged))
 
     # ========================================================================
-    # 3. Wave 3.1 / 3.4: static_geo urban_frac, forest_frac, lake_depth
+    # 3. static_geo urban_frac, forest_frac, lake_depth
     # ========================================================================
     def test_static_geo_urban_forest_and_lake_depth(self) -> None:
         ny, nx = 24, 32
@@ -260,7 +260,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
         self.assertGreater(float(np.max(ld[16:23, 2:12])), 3.0 * float(np.max(ld[1:5, 18:28])))
 
     # ========================================================================
-    # 4. Wave 2.3: Continuous 24/7 Cycling + Obs Fallback + Health JSON
+    # 4. Continuous 24/7 Cycling + Obs Fallback + Health JSON
     #    & CMRA V3.1 Support Class / ZDR Column / Guarded Prior Handoff
     # ========================================================================
     def test_continuous_cycling_obs_fallback_and_health_json(self) -> None:
@@ -352,7 +352,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
                 self.assertEqual(getattr(ds, "prior_guard_policy"), "support_class==1_only;sup>=2_obs_dominated")
 
     # ========================================================================
-    # 5. Wave 4.2: Offline Rolling 30-60 Day EMOS / Quantile-Mapping Calibrator
+    # 5. Offline Rolling 30-60 Day EMOS / Quantile-Mapping Calibrator
     # ========================================================================
     def test_offline_emos_and_quantile_mapping_calibrator(self) -> None:
         # Built-in self-test verifies T2m Gaussian EMOS, Wind10m Truncated-Normal EMOS, and QPF QM
@@ -518,7 +518,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
             self.assertTrue(all(d["dry_run"] for d in dry_res))
 
     # ========================================================================
-    # 7. Tier 2.1: write_echo_init v5 static geo + stamp_v5_static_geo helper
+    # 7. write_echo_init v5 static geo + stamp_v5_static_geo helper
     # ========================================================================
     def test_echo_prep_write_echo_init_v5_static_geo_and_stamp_helper(self) -> None:
         cyc = datetime(2026, 12, 5, 21, 0, tzinfo=timezone.utc)
@@ -617,7 +617,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
                     self.assertEqual(ds.variables[k][:].shape, (ny, nx))
 
     # ========================================================================
-    # 8. Tier 2.2: echo_prep Wave-2 obs wiring (rows.extend(ipw) + mesonet + ABI)
+    # 8. echo_prep Wave-2 obs wiring (rows.extend(ipw) + mesonet + ABI)
     # ========================================================================
     def test_echo_prep_wave2_obs_wiring_ipw_mesonets_and_abi(self) -> None:
         cyc = datetime(2026, 12, 5, 21, 0, tzinfo=timezone.utc)
@@ -648,7 +648,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
         self.assertEqual({r["type"] for r in rows_partial}, {"PWAT", "ABI_WV62"})
 
     # ========================================================================
-    # 9. Tier 2.2: AWS S3 GOES-16/18/19 ABI-L2-CMIPC & ABI-L2-DMWC fetchers
+    # 9. AWS S3 GOES-16/18/19 ABI-L2-CMIPC & ABI-L2-DMWC fetchers
     # ========================================================================
     def test_goes_s3_url_builders_listing_and_abi_cmi_dmw_decode(self) -> None:
         cyc = datetime(2026, 12, 5, 21, 0, tzinfo=timezone.utc)
@@ -771,7 +771,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
             self.assertEqual(len(amv_fb), 2)
 
     # ========================================================================
-    # 10. Tier 2.3: run_rapid_cycle.py v5 CLI flags assembly
+    # 10. run_rapid_cycle.py v5 CLI flags assembly
     # ========================================================================
     def test_rapid_cycle_v5_cli_flags_assembly(self) -> None:
         import subprocess
@@ -848,7 +848,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
             self.assertIn("--cmra-sup1-blend", fcst["echo_cmd"])
 
     # ========================================================================
-    # 11. Tier 2.2: ABI/IPW CSV type parity with C++ load_obs_csv
+    # 11. ABI/IPW CSV type parity with C++ load_obs_csv
     # ========================================================================
     def test_abi_and_ipw_csv_type_parity_with_cpp_parser(self) -> None:
         cyc = datetime(2026, 12, 5, 21, 0, tzinfo=timezone.utc)
@@ -871,7 +871,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
         self.assertEqual({r["type"] for r in ipw_rows}, {"PWAT"})
 
     # ========================================================================
-    # 12. v5.2 Council Fixes: Historical Mesonet Gate, OKM F->C, IEM "valid",
+    # 12. Fixes: Historical Mesonet Gate, OKM F->C, IEM "valid",
     #     12-col CSV, METAR/SWOB Psfc, Ocean lake_depth=0, Urban Stamp,
     #     GDPS Cold Soil Moisture Floor, and --boost-manifest Schema
     # ========================================================================
@@ -1094,7 +1094,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
         self.assertTrue(np.all(ld[8:13, 8:15] > 2.0))        # Enclosed inland lake > 2 m
         self.assertGreater(float(np.max(ld[20:28, 3:14])), 50.0)
 
-        # P6-SFC1: z0_land = z0_veg (no +0.002 * sigma_h baked into z0_land; TOFD/OGWD/ctopo handle form drag)
+        # z0_land = z0_veg (no +0.002 * sigma_h baked into z0_land; TOFD/OGWD/ctopo handle form drag)
         sigma_0 = np.zeros((ny, nx), dtype=np.float32)
         sigma_hi = np.full((ny, nx), 200.0, dtype=np.float32)
         with tempfile.TemporaryDirectory() as td:
@@ -1236,8 +1236,8 @@ class TestPythonV5Pipeline(unittest.TestCase):
             self.assertEqual(legs[-1]["end_utc"], "2026-12-05T00:00:00Z")
 
     # ========================================================================
-    # 7. Wave 5.3 — Direct High-Res Surface Analysis (IMS/SNODAS, SMAP, GLSEA/OSTIA)
-    #    & Wave 5.1 — Public Satellite Sounder Fetchers (GPS-RO, ATMS/GMI)
+    # 7. Direct High-Res Surface Analysis (IMS/SNODAS, SMAP, GLSEA/OSTIA)
+    # Public Satellite Sounder Fetchers (GPS-RO, ATMS/GMI)
     # ========================================================================
     def test_w53_ims_snodas_snow_edge_sharpening_and_thermal_cap(self) -> None:
         import gzip
@@ -1497,7 +1497,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
             self.assertEqual(off_sum["water"]["water_stamped_cells"], 0)
             self.assertTrue(np.all(fields_off["sst"] == 277.0))
 
-            # Verify echo_prep.write_echo_init writes all W5.3 surface fields cleanly
+            # Verify echo_prep.write_echo_init writes all surface fields cleanly
             preset = echo_grid.GridPreset(
                 name="tiny_w53", nx=nx, ny=ny, nz=4,
                 dx=2000.0, dy=2000.0, z_top=18000.0, dz_stretch=1.5,
@@ -1667,7 +1667,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
         }
         gmi_swath_rows = fetch_obs.parse_gmi_l1c_dataset(gmi_swath, bbox, satellite="GPM", cycle_utc=cyc, thin_km=50.0)
         self.assertGreater(len(gmi_swath_rows), 0)
-        # P9-DA1: GMI ch 5 -> 0 (23.8 GHz), None -> 1 (no 31.4 GHz), ch 8 -> 4 (89 GHz), S2/Tc[:,:,2] -> 5 (183.3 GHz)
+        # GMI ch 5 -> 0 (23.8 GHz), None -> 1 (no 31.4 GHz), ch 8 -> 4 (89 GHz), S2/Tc[:,:,2] -> 5 (183.3 GHz)
         self.assertEqual(sorted({int(r["z_m"]) for r in gmi_swath_rows}), [0, 4, 5])
 
         with tempfile.TemporaryDirectory() as td:
@@ -1751,9 +1751,8 @@ class TestPythonV5Pipeline(unittest.TestCase):
                 self.assertIn(flag, proc.stdout, f"Missing CLI flag {flag} in {script.name}")
 
     # ========================================================================
-    # 13. ECHO v5.3.2 Regressions: P0-5a (echo_prep sub-snow t_soil[0]),
-    #     P0-5b (fetch_surface_analysis symmetric t_sn0), and P1-3 cached
-    #     echo_init.nc v532_snow_init heal in colab_v53_prep_boost.py
+    # 13. ECHO Snow-Init Regressions: sub-snow t_soil[0] cap,
+    #     symmetric t_snow0 guard, and cached echo_init.nc snow repair in colab_v53_prep_boost.py
     # ========================================================================
     def test_v532_p05a_echo_prep_subsnow_tsoil_cap_only(self) -> None:
         ny, nx = 2, 4
@@ -1944,7 +1943,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
         import colab_v53_prep_boost
         import colab_da_report
 
-        # 1) SEB-1b: seasonal_greenness (19..32 N) & exact < 2e-6 bisection inverse of legacy v5.3.7 S7b
+        # 1) SEB-1b: seasonal_greenness (19..32 N) & exact < 2e-6 bisection inverse of legacy S7b
         cyc_dec = datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)
         g_33n = float(static_geo.seasonal_greenness(np.array([33.0], dtype=np.float32), cyc_dec)[0])
         self.assertLess(g_33n, 0.20)
@@ -1955,7 +1954,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
         sa = np.full((16, 16), 0.45, dtype=np.float32)
         sa[:, :4] = 0.15  # arid
         st = np.full((16, 16), 4.0, dtype=np.float32)
-        # Forward legacy v5.3.7 S7b (w_blend=0.65 * clip((sa-0.25)/0.16, 0, 1)) for bisection-inverse check
+        # Forward legacy S7b (w_blend=0.65 * clip((sa-0.25)/0.16, 0, 1)) for bisection-inverse check
         w_sub_7 = np.clip((sa - np.float32(0.25)) / np.float32(0.16), np.float32(0.0), np.float32(1.0))
         w_b7 = np.float32(0.65) * w_sub_7
         s_isba_7 = np.clip((q_raw - np.float32(0.06)) / np.float32(0.16), np.float32(0.0), np.float32(1.0))
@@ -1964,13 +1963,13 @@ class TestPythonV5Pipeline(unittest.TestCase):
         q_inv = colab_v53_prep_boost.invert_v537_qsoil_calibration(q_cal_v537, lm, soil_type=st, soil_avail=sa)
         self.assertLess(float(np.max(np.abs(q_inv - q_raw))), 2.0e-6)
 
-        # 2) P6-SFC1 / WIND-TOPO3: plane-detrended 5x5 sigma_h == 0.0 on tilted 2% ramp (incl. borders)
+        # 2) / WIND-TOPO3: plane-detrended 5x5 sigma_h == 0.0 on tilted 2% ramp (incl. borders)
         yy, xx = np.mgrid[0:20, 0:20]
         ramp = (500.0 + 40.0 * xx + 30.0 * yy).astype(np.float32)
         sig_ramp = static_geo._local_terrain_std(ramp, half_w=2)
         self.assertLess(float(np.max(sig_ramp)), 1.0e-5)
 
-        # 3) P2-DA4: compact LBC default n_rim=24 and theta_p_syn preservation
+        # 3) compact LBC default n_rim=24 and theta_p_syn preservation
         sl = {
             "u": np.zeros((4, 30, 30), dtype=np.float32),
             "v": np.zeros((4, 30, 30), dtype=np.float32),
@@ -1982,13 +1981,13 @@ class TestPythonV5Pipeline(unittest.TestCase):
         self.assertEqual(int(pk["n_rim"]), 24)
         self.assertIn("theta_p_syn", pk)
 
-        # 4) P9-SFC1: WGS-84 ellipsoidal IMS Polar Stereo differs by ~12.45 km vs spherical at Lake Ontario
+        # 4) WGS-84 ellipsoidal IMS Polar Stereo differs by ~12.45 km vs spherical at Lake Ontario
         x_ell, y_ell = fetch_surface_analysis.latlon_to_ims_polar_stereo(np.array([43.25]), np.array([-80.0]))
         x_sph, y_sph = fetch_surface_analysis.latlon_to_ims_polar_stereo(np.array([43.25]), np.array([-80.0]), radius_m=6371200.0)
         shift_km = abs(float(y_ell[0] - y_sph[0])) / 1000.0
         self.assertTrue(11.5 <= shift_km <= 13.5)
 
-        # 5) P12-PREP2: GFS pack-ice <= 265 K preserved in coastline_preserving_lake_interp
+        # 5) GFS pack-ice <= 265 K preserved in coastline_preserving_lake_interp
         slat = np.broadcast_to(np.linspace(58.0, 62.0, 5)[:, None], (5, 5))
         slon = np.broadcast_to(np.linspace(-86.0, -82.0, 5)[None, :], (5, 5))
         sst_pack = np.full((5, 5), 248.0, dtype=np.float64)
@@ -1999,7 +1998,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
         self.assertTrue(np.allclose(ice_o, 1.0, atol=1e-4))
         self.assertTrue(np.allclose(sst_o, 271.35, atol=1e-2))
 
-        # 6) P10-PREP1, P10-PREP2, NCH-A3c, P14-DA1, P13-PREP1
+        # 6),, NCH-A3c,,
         okm_csv = "STID,LAT,LON,ELEV,TAIR,TDEW,WSPD,WDIR,PRES\nNRMN,35.24,-97.48,362,77,60,20,180,1004\n"
         okm_recs = fetch_obs.parse_okm_current_csv(okm_csv)
         self.assertIn("wspd_mph", okm_recs[0])
@@ -2023,13 +2022,13 @@ class TestPythonV5Pipeline(unittest.TestCase):
                 parsed_obs = list(csv.DictReader(fh))
             raob_held = [r for r in parsed_obs if r["station_id"].startswith("RAOB_") and r["holdout"] == "1"]
             self.assertEqual(len(raob_held), 0)
-            # P13-PREP1: reject HTML masquerading as .h5
+            # reject HTML masquerading as.h5
             bad_h5 = Path(td) / "bad.h5"
             with mock.patch.object(fetch_surface_analysis, "_download_bytes", return_value=b"<!DOCTYPE html>" + b"x" * 200):
                 self.assertIsNone(fetch_surface_analysis._download_to_cache("https://example.com/a.h5", bad_h5))
             self.assertFalse(bad_h5.exists())
 
-        # 7) P3-OUT1, P4-OUT1, P17-OUT1 in export_grib2.py
+        # 7),, in export_grib2.py
         hail_spec = [s for s in export_grib2.HRRR_UPP_SPECS if s.short_name == "HAIL"][0]
         self.assertEqual((hail_spec.discipline, hail_spec.category, hail_spec.parameter), (0, 1, 31))
         sec3 = export_grib2._build_grib2_section3_lcc(10, 10, latin1_deg=35.0, latin2_deg=57.0, lad_deg=35.0)
@@ -2084,7 +2083,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as td:
-            # (1) Cached v5.3.8 GDPS/ISBA init (v538_init_repaired=1, non-SMAP) -> restores PHYS-S7b
+            # (1) Cached GDPS/ISBA init (v538_init_repaired=1, non-SMAP) -> restores ISBA->USDA soil moisture
             #     while keeping gvf, sigma_h, z0_land, deep-lake sst, and h_ice 0-ULP bit-for-bit!
             p_v538 = Path(td) / "v538_gdps_init.nc"
             with _FakeNCDataset(str(p_v538), "w") as ds:
@@ -2114,7 +2113,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
                 # Arid (col 0) and water (cols 4..5) strictly 0-ULP untouched
                 self.assertTrue(np.array_equal(q_out[:, :, 0], q_raw[:, :, 0]))
                 self.assertTrue(np.array_equal(q_out[:, :, 4:], q_raw[:, :, 4:]))
-                # v5.3.8 wins strictly 0-ULP untouched
+                # Existing static fields remain strictly 0-ULP untouched
                 self.assertTrue(np.array_equal(ds.variables["gvf"][:], gvf_ref))
                 self.assertTrue(np.array_equal(ds.variables["sigma_h"][:], sig_ref))
                 self.assertTrue(np.array_equal(ds.variables["z0_land"][:], z0_ref))
@@ -2126,7 +2125,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
             self.assertTrue(rep2["already_repaired"])
             self.assertEqual(rep2["qsoil_calibrated_cells"], 0)
 
-            # (2) SMAP-stamped or GFS cached v5.3.8 init -> q_soil strictly 0-ULP untouched
+            # (2) SMAP-stamped or GFS cached init -> q_soil strictly 0-ULP untouched
             for fname, src_m, smap_f in (
                 ("v538_smap_init.nc", "GDPS_15km", 1),
                 ("v538_gfs_init.nc", "GFS_0p25", 0),
@@ -2152,7 +2151,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
                     self.assertEqual(int(getattr(ds, "v539_init_repaired", 0)), 1)
                     self.assertTrue(np.array_equal(ds.variables["q_soil"][:], q_raw))
 
-            # (3) Cached v5.3.7 init running repair_v538_cached_init -> does NOT invert q_soil,
+            # (3) Cached init running repair_v538_cached_init -> does NOT invert q_soil,
             #     stamps v539_init_repaired=1 so subsequent repair_v539_cached_init never double-calibrates!
             p_v537 = Path(td) / "v537_gdps_init.nc"
             with _FakeNCDataset(str(p_v537), "w") as ds:
@@ -2172,7 +2171,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
             with _FakeNCDataset(str(p_v537), "r") as ds:
                 self.assertTrue(np.array_equal(ds.variables["q_soil"][:], q_expected))
 
-        # (4) prep/echo_prep.py restores PHYS-S7b when smap_cells == 0 on ISBA drivers
+        # (4) prep/echo_prep.py restores when smap_cells == 0 on ISBA drivers
         prep_src = (REPO_ROOT / "prep" / "echo_prep.py").read_text(encoding="utf-8")
         self.assertIn("calibrate_driver_isba_to_usda_soil_moisture", prep_src)
         self.assertIn("smap_cells == 0", prep_src)
@@ -2301,14 +2300,14 @@ class TestPythonV5Pipeline(unittest.TestCase):
             res_win = static_geo.classify_na_biome_surface_params(
                 la2, lo2, lm2, ht2, urban_mask=um2, cache_dir=cdir, cycle_utc=cyc
             )
-            # v5.4.2 (#338): Reverted so_w_mod -> so_w on Grass (dom_class=6, so_s=0.45 <= 0.45):
+            # Reverted so_w_mod -> so_w on Grass (dom_class=6, so_s=0.45 <= 0.45):
             # soil_avail = (1 - g)*0.22 + g*0.45 ~= 0.245 in December (NOT inflated so_w_mod ~0.35!).
             self.assertGreater(float(res_win["soil_avail"][0, 0]), 0.22)
             self.assertLess(float(res_win["soil_avail"][0, 0]), 0.28)
             # Airport/grassland urban patch capped <= 0.55!
             self.assertLessEqual(float(np.max(res_win["urban_frac"])), 0.55 + 1e-6)
 
-        # (5) v5.4.2 single-count ISBA->USDA S7b (w_blend=0.70, so_sum aridity 0.30..0.46 * ISBA wetness 0.12..0.20)
+        # (5) single-count ISBA->USDA S7b (w_blend=0.70, so_sum aridity 0.30..0.46 * ISBA wetness 0.12..0.20)
         lm_s = np.ones((2, 3), dtype=np.float32)
         lm_s[0, 2] = 0.0  # water
         st_s = np.full((2, 3), 4.0, dtype=np.float32)
@@ -2350,7 +2349,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
             self.assertFalse(colab_v53_prep_boost.is_v540_grid_z10_compatible(p_old, dataset_cls=_FakeNCDataset))
             self.assertTrue(colab_v53_prep_boost.is_v540_grid_z10_compatible(p_new, dataset_cls=_FakeNCDataset))
 
-        # (8) Verifier #300 regression checks: bytes .units + fill value in GPS-IPW,
+        # (8) Regression checks: bytes.units + fill value in GPS-IPW,
         #     Lake Ontario buoy (ev=74.7 m MSL) NOT reduced, reduce_marine_wind_to_10m(10.0, None),
         #     and fractional coastal land_mask=0.25 populated without water sentinels
         fake_gps_bytes = {
@@ -2469,7 +2468,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
             st = np.full((ny, nx), 4.0, dtype=np.float32)
             sa = np.array([[1.0, 0.45, 0.20, 0.45], [1.0, 0.45, 0.20, 0.45]], dtype=np.float32)
             q_raw = np.full((4, ny, nx), 0.18, dtype=np.float32)
-            # Simulate v5.4.0's un-gated w_blend=0.35 S7b (wetness gate 0.08..0.18) stored in cached v540 init
+            # Simulate legacy un-gated w_blend=0.35 ISBA->USDA calibration stored in cached v540 init
             w_wet_540 = np.clip((q_raw - np.float32(0.08)) / np.float32(0.10), 0.0, 1.0)
             s_isba_540 = np.clip((q_raw - np.float32(0.06)) / np.float32(0.16), 0.0, 1.0)
             q_usda_540 = np.float32(0.10) + s_isba_540 * np.float32(0.26)
@@ -2504,7 +2503,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
             np.testing.assert_allclose(sst_after[0, 1:3], 297.0, atol=1e-4)
             np.testing.assert_allclose(sst_after[1, 1:3], 296.0, atol=1e-4)
             np.testing.assert_allclose(sst_after[:, 3], 277.5, atol=1e-4)
-            # q_soil matches exact single-count v5.4.1 S7b (no double-calibration, col 2 sa=0.20 reverted to q_raw=0.18!)
+            # q_soil matches exact single-count S7b (no double-calibration, col 2 sa=0.20 reverted to q_raw=0.18!)
             np.testing.assert_allclose(q_after, q_expected_v541, atol=1e-5)
             # Second call is 100% idempotent
             rep2 = colab_v53_prep_boost.repair_v541_cached_init(
@@ -2532,10 +2531,10 @@ class TestPythonV5Pipeline(unittest.TestCase):
             lat_1d = np.array([27.0, 40.0], dtype=np.float32)
             lon_1d = np.array([-100.0, -96.0, -92.0, -88.0, -84.0, -80.0], dtype=np.float32)
             cls_ids = [3, 4, 5, 6, 7, 11]
-            # Old pre-baked v2 winter albedos from before v5.4.2
+            # Legacy pre-baked v2 winter albedos prior to biome adjustment
             old_alb_w = {3: 0.20, 4: 0.17, 5: 0.22, 6: 0.23, 7: 0.22, 11: 0.28}
             lut_by_id = {row[0]: row for row in static_geo._EARTHENV_SEASONAL_CLASSES}
-            # Verify _EARTHENV_SEASONAL_CLASSES itself has exact v5.4.2 values
+            # Verify _EARTHENV_SEASONAL_CLASSES has expected winter albedo values
             self.assertAlmostEqual(lut_by_id[3][8], 0.155, places=6)
             self.assertAlmostEqual(lut_by_id[4][8], 0.145, places=6)
             self.assertAlmostEqual(lut_by_id[5][8], 0.220, places=6)  # Shrub untouched
@@ -2738,7 +2737,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
                 self.assertEqual(set(np.unique(lm_a).tolist()), {0.0, 1.0})
                 np.testing.assert_allclose(sst_a[0, 1], 297.0, atol=1e-4)
                 np.testing.assert_allclose(sst_a[1, 1], 296.0, atol=1e-4)
-                # q_soil matches exact single-count v5.4.2 S7b on land (col 2 arid sa=0.25 -> raw 0.20; col 3 humid sa=0.55 -> w_blend=0.70!)
+                # q_soil matches exact single-count S7b on land (col 2 arid sa=0.25 -> raw 0.20; col 3 humid sa=0.55 -> w_blend=0.70!)
                 lm_bin = (lm_old >= np.float32(0.5)).astype(np.float32)
                 q_raw_clean = q_raw.copy()
                 q_raw_clean[:, :, 1] = 0.0
@@ -2760,7 +2759,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
                     np.testing.assert_array_equal(np.asarray(ds.variables["q2m"][:], dtype=np.float32), q2_a)
                     np.testing.assert_array_equal(np.asarray(ds.variables["qv"][:], dtype=np.float32), qv_a)
 
-        # (4) Regression check (#348 verifier): newly-water cell flipping from lm_old >= 0.5 (e.g. 0.5625)
+        # (4) Regression check: newly-water cell flipping from lm_old >= 0.5 (e.g. 0.5625)
         #     to lm_new = 0.0 under oversample=1 with non-277.5 K land-bleed SST (290 K) MUST get NN open-water SST,
         #     and _finalize_fresh_v542_init works via dataset_cls/h5py fallback and stamps v541_init_repaired=1!
         with tempfile.TemporaryDirectory() as td:
@@ -2930,7 +2929,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
         # f_sn = 20 / 40 = 0.5 -> t_soil[0] = 0.5*277.15 + 0.5*273.15 = 275.15 K (NOT 273.95 K from /25!)
         self.assertAlmostEqual(float(f_ep["t_soil"][0, 0, 0]), 275.15, places=3)
 
-        # (3) #367 IMS fallback (prep/fetch_surface_analysis.py): 1.5 mm + stricter warm-margin check
+        # (3) IMS fallback (prep/fetch_surface_analysis.py): 1.5 mm + stricter warm-margin check
         ny_i, nx_i = 2, 4
         lat_i = np.array([[51.0] * nx_i, [51.0] * nx_i], dtype=np.float32)  # Outside SNODAS
         lon_i = np.array([[-105.0, -104.0, -103.0, -102.0]] * ny_i, dtype=np.float32)
@@ -3022,8 +3021,8 @@ class TestPythonV5Pipeline(unittest.TestCase):
                 uf_c = np.array([[0.0, 0.55, 0.85, 0.0, 0.0]] * ny, dtype=np.float32)
                 sa_nat = np.array([[1.0, 0.45, 0.45, 0.55, 0.55]] * ny, dtype=np.float32)
                 sa_deg = sa_nat.copy()
-                sa_deg[:, 1] = (1.0 - 0.55) * 0.45 + 0.55 * 0.18  # v5.4.0-v5.4.2 double-degraded airport = 0.3015
-                sa_deg[:, 2] = (1.0 - 0.85) * 0.45 + 0.85 * 0.18  # v5.4.0-v5.4.2 double-degraded downtown = 0.2205
+                sa_deg[:, 1] = (1.0 - 0.55) * 0.45 + 0.55 * 0.18  # double-degraded airport = 0.3015
+                sa_deg[:, 2] = (1.0 - 0.85) * 0.45 + 0.85 * 0.18  # double-degraded downtown = 0.2205
                 st_c = np.full((ny, nx), 4.0, dtype=np.float32)
                 q_raw = np.full((4, ny, nx), 0.20, dtype=np.float32)
                 q_raw[:, :, 0] = 0.0
@@ -3111,7 +3110,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
                 np.testing.assert_allclose(uf_a[:, 2], 0.85, atol=1e-6)
                 # Urban double-penalty restored cleanly back to 0.45!
                 np.testing.assert_allclose(sa_a[:, 1:3], 0.45, atol=1e-4)
-                # q_soil matches exact single-count v5.4.2/v5.4.3 S7b with restored sa_nat (ZERO double-calibration!)
+                # q_soil matches exact single-count ISBA->USDA calibration with restored sa_nat (no double-calibration!)
                 q_exp = fetch_drivers.calibrate_driver_isba_to_usda_soil_moisture(
                     q_raw, lm_c, soil_type=st_c, soil_avail=sa_nat, w_blend_max=0.70
                 )
@@ -3143,7 +3142,7 @@ class TestPythonV5Pipeline(unittest.TestCase):
                     np.testing.assert_array_equal(np.asarray(ds.variables["snow_swe"][:], dtype=np.float32), swe_a)
                     np.testing.assert_array_equal(np.asarray(ds.variables["snow_cover"][:], dtype=np.float32), cov_a)
 
-        # (5) Verifier #378 regressions: _H5CompatDataset decodes bytes valid_time_utc (DOY=339 winter, NOT DOY=172!),
+        # (5) Regression checks: _H5CompatDataset decodes bytes valid_time_utc (DOY=339 winter, NOT DOY=172!),
         #     and local prep/.ne50m_cache dir is passed directly to rasterize_ne_urban_mask (0 network downloads!).
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)

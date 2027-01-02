@@ -49,7 +49,7 @@ double wk_qv_prof(double z) {
 }
 
 // =============================================================================
-// Gate 2A: 3D P3 Hail Trajectories (Eq. 13) & Sparse 500 m Size Sorting
+// 3D P3 Hail Trajectories (Eq. 13) & Sparse 500 m Size Sorting
 // =============================================================================
 bool run_gate_2a() {
     std::cout << "\n=== Gate 2A: 3D P3 Hail Trajectories (Eq. 13) & Sparse 500 m Size Sorting ===\n";
@@ -337,7 +337,7 @@ bool run_gate_2a() {
 }
 
 // =============================================================================
-// Gate 2B: Okubo-Weiss lambda_ci & Flux-Form Resolved Vorticity Budgets (Eq. 14)
+// Okubo-Weiss lambda_ci & Flux-Form Resolved Vorticity Budgets (Eq. 14)
 // =============================================================================
 bool run_gate_2b() {
     std::cout << "\n=== Gate 2B: Okubo-Weiss lambda_ci & Flux-Form Resolved Vorticity Budgets (Eq. 14) ===\n";
@@ -545,7 +545,7 @@ bool run_gate_2b() {
 }
 
 // =============================================================================
-// Gate 2C: Horizontal-SO(2) Polar Rotation & Hydrostatic-Rebalanced 4D-MM-LETKF
+// Horizontal-SO(2) Polar Rotation & Hydrostatic-Rebalanced 4D-MM-LETKF
 // =============================================================================
 bool run_gate_2c() {
     std::cout << "\n=== Gate 2C: Horizontal-SO(2) Polar Rotation & 4D-MM-LETKF Twin Experiment ===\n";

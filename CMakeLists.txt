@@ -83,6 +83,13 @@ add_library(echo_core STATIC
     src/dynamics/dycore.cpp
     src/dynamics/ffsl/ffsl_2d.cpp
     src/dynamics/ffsl/ffsl_3d.cpp
+    src/dynamics/ffsl/ffsl_3d_setup.cpp
+    src/dynamics/ffsl/ffsl_3d_diffusion.cpp
+    src/dynamics/ffsl/ffsl_3d_advection.cpp
+    src/dynamics/ffsl/ffsl_3d_implicit.cpp
+    src/dynamics/ffsl/ffsl_3d_physics.cpp
+    src/dynamics/ffsl/ffsl_3d_boundaries.cpp
+    src/dynamics/ffsl/ffsl_helmholtz_3d.cpp
     src/dynamics/ffsl/ffsl_hazards.cpp
     src/dynamics/ffsl/ffsl_da.cpp
     src/physics/microphysics/p3.cpp
@@ -95,6 +102,16 @@ add_library(echo_core STATIC
     src/ensemble/letkf.cpp
     src/io/snapshot_writer.cpp
     src/io/real_case_io.cpp
+    src/io/lbc_streamer.cpp
+    src/io/forecast_writer.cpp
+    src/io/obs_io_and_oi.cpp
+    src/io/var3d_background.cpp
+    src/io/var3d_obs_ops.cpp
+    src/io/var3d_solver.cpp
+    src/io/radar_da.cpp
+    src/io/radar_lh_iau.cpp
+    src/io/dual_res_envar.cpp
+    src/io/coarse_ensemble_stepper.cpp
 )
 
 target_include_directories(echo_core
@@ -174,7 +191,12 @@ endif()
 # ---------------------------------------------------------------------------
 # ECHO CLI Executable
 # ---------------------------------------------------------------------------
-add_executable(echo src/main.cpp)
+add_executable(echo
+    src/main.cpp
+    src/cli/real_case_helpers.cpp
+    src/cli/run_real_case_ffsl.cpp
+    src/cli/run_real_case_rk3.cpp
+)
 target_link_libraries(echo PRIVATE echo_core)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(echo PRIVATE ${ECHO_WARNING_FLAGS})
@@ -202,12 +224,19 @@ if(ECHO_BUILD_TESTS)
     echo_add_test_warnings(test_config)
     add_test(NAME unit_config COMMAND test_config WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
-    add_executable(test_physics_invariants tests/unit/test_physics_invariants.cpp)
+    add_executable(test_physics_invariants
+        tests/unit/test_physics_invariants.cpp
+        tests/unit/test_physics_pbl_micro.cpp
+        tests/unit/test_physics_rad_clouds.cpp
+    )
     target_link_libraries(test_physics_invariants PRIVATE echo_core)
     echo_add_test_warnings(test_physics_invariants)
     add_test(NAME unit_physics_invariants COMMAND test_physics_invariants)
 
-    add_executable(test_surface_v5 tests/unit/test_surface_v5.cpp)
+    add_executable(test_surface_v5
+        tests/unit/test_surface_v5.cpp
+        tests/unit/test_surface_v5_extended.cpp
+    )
     target_link_libraries(test_surface_v5 PRIVATE echo_core)
     echo_add_test_warnings(test_surface_v5)
     add_test(NAME unit_surface_v5 COMMAND test_surface_v5)
@@ -222,7 +251,10 @@ if(ECHO_BUILD_TESTS)
     echo_add_test_warnings(test_satellite_ops)
     add_test(NAME unit_satellite_ops COMMAND test_satellite_ops)
 
-    add_executable(test_dual_res_envar tests/unit/test_dual_res_envar.cpp)
+    add_executable(test_dual_res_envar
+        tests/unit/test_dual_res_envar.cpp
+        tests/unit/test_dual_res_envar_extended.cpp
+    )
     target_link_libraries(test_dual_res_envar PRIVATE echo_core)
     echo_add_test_warnings(test_dual_res_envar)
     add_test(NAME unit_dual_res_envar COMMAND test_dual_res_envar)
@@ -282,7 +314,12 @@ if(ECHO_BUILD_TESTS)
     echo_add_test_warnings(bench_letkf)
     add_test(NAME benchmark_letkf_twin_experiment COMMAND bench_letkf)
 
-    add_executable(test_real_case_io tests/benchmarks/test_real_case_io.cpp)
+    add_executable(test_real_case_io
+        tests/benchmarks/test_real_case_io.cpp
+        tests/benchmarks/test_real_case_io_var3d.cpp
+        tests/benchmarks/test_real_case_io_radar_varbc.cpp
+        tests/benchmarks/test_real_case_io_multiscale.cpp
+    )
     target_link_libraries(test_real_case_io PRIVATE echo_core)
     echo_add_test_warnings(test_real_case_io)
     add_test(NAME integration_real_case_io COMMAND test_real_case_io)
@@ -302,7 +339,10 @@ if(ECHO_BUILD_TESTS)
     echo_add_test_warnings(bench_ffsl_2d)
     add_test(NAME benchmark_ffsl_2d_crucible COMMAND bench_ffsl_2d)
 
-    add_executable(bench_ffsl_3d tests/benchmarks/bench_ffsl_3d.cpp)
+    add_executable(bench_ffsl_3d
+        tests/benchmarks/bench_ffsl_3d.cpp
+        tests/benchmarks/bench_ffsl_3d_stress.cpp
+    )
     target_link_libraries(bench_ffsl_3d PRIVATE echo_core)
     echo_add_test_warnings(bench_ffsl_3d)
     add_test(NAME benchmark_ffsl_3d_crucible COMMAND bench_ffsl_3d)

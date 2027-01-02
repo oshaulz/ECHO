@@ -47,7 +47,7 @@ std::string fmt_fix(double v, int prec = 4) {
 }
 
 // ============================================================================
-// 1. Resting Hydrostatic Atmosphere Over Steep SLEVE Mountain (P12-DYN1)
+// 1. Resting Hydrostatic Atmosphere Over Steep SLEVE Mountain
 // ============================================================================
 void test_resting_hydrostatic_over_sleve_mountain() {
     std::cout << "[Dyn 1] Resting Hydrostatic Atmosphere Over Steep SLEVE Mountain (RK3-HEVI)\n";
@@ -108,7 +108,7 @@ void test_resting_hydrostatic_over_sleve_mountain() {
 }
 
 // ============================================================================
-// 2. Curved-LCC Geodesic Curvature Acceleration (P2-DYN1)
+// 2. Curved-LCC Geodesic Curvature Acceleration
 // ============================================================================
 void test_curved_lcc_geodesic_curvature() {
     std::cout << "[Dyn 2] Curved-LCC Conformal Geodesic Curvature Acceleration (P2-DYN1)\n";
@@ -167,7 +167,7 @@ void test_curved_lcc_geodesic_curvature() {
 }
 
 // ============================================================================
-// 3. Lagrangian Hail Tracker dt-Stride Invariance (P11-HAZ1)
+// 3. Lagrangian Hail Tracker dt-Stride Invariance
 // ============================================================================
 void test_hail_tracker_dt_stride_invariance() {
     std::cout << "[Dyn 3] Lagrangian Hail Tracker dt-Stride Invariance (P11-HAZ1)\n";
@@ -240,7 +240,7 @@ void test_hail_tracker_dt_stride_invariance() {
 }
 
 // ============================================================================
-// 4. v5.4.2 FFSL3D Spectral-Nudging Exner Coupling & EOS Mass Conservation
+// 4. FFSL3D Spectral-Nudging Exner Coupling & EOS Mass Conservation
 // ============================================================================
 void test_v542_ffsl3d_spectral_nudging_mass_conservation() {
     std::cout << "[Dyn 4] v5.4.2 FFSL3D Spectral-Nudging Diabatic Exner Coupling & Mass Conservation\n";
@@ -359,7 +359,7 @@ void test_v542_ffsl3d_spectral_nudging_mass_conservation() {
     const double dth_mid = thm1 - thm0;
 
     // Without Exner coupling, +1.2 K nudged warming destroys >0.25% EOS mass & drops Psfc by ~-2.8 hPa!
-    // With v5.4.2 spectral-nudging Exner coupling, mass drift is < 0.03% and |dp0| < 0.35 hPa.
+    // With spectral-nudging Exner coupling, mass drift is < 0.03% and |dp0| < 0.35 hPa.
     check_law(dth_mid > 0.8 && std::abs(dm_pct) < 0.03 && std::abs(dp0_hpa) < 0.35,
               "v5.4.2 dry FFSL3D spectral nudging couples into dphi_diab_ with negligible mass/pressure drift",
               "dth_mid=" + fmt_fix(dth_mid, 3) + " K, dm=" + fmt_fix(dm_pct, 4) +
@@ -367,7 +367,7 @@ void test_v542_ffsl3d_spectral_nudging_mass_conservation() {
 }
 
 // ============================================================================
-// 5. v5.4.3 Exact Nonlinear Hydrostatic Buoyancy (Formulation B / V2):
+// 5. Exact Nonlinear Hydrostatic Buoyancy (Formulation B / V2):
 //    0-Drift on +20 K & -15 K Airmasses + Unconditional Stability at alpha=0.50/0.55
 // ============================================================================
 void test_v543_exact_nonlinear_hydrostatic_pgf_and_stability() {

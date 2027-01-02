@@ -54,7 +54,7 @@ std::string fmt_fix(double v, int prec = 4) {
 }
 
 // ============================================================================
-// 1. 3M P3 atten_cloud_cell(keep): Preserves mu_i & Exact 10*log10(keep) dBZ (P3-DA1)
+// 1. 3M P3 atten_cloud_cell(keep): Preserves mu_i & Exact 10*log10(keep) dBZ
 // ============================================================================
 void test_atten_cloud_cell_3m_invariants() {
     std::cout << "[Micro/DA 1] 3M P3 atten_cloud_cell(keep) Preserves mu_i & Exact 10*log10(keep) dBZ\n";
@@ -140,7 +140,7 @@ void test_atten_cloud_cell_3m_invariants() {
 }
 
 // ============================================================================
-// 2. 3-Way rime_boost Parity: p3_column.hpp == diagnostics.hpp == radar_p3_inverse.hpp (P3-B1)
+// 2. 3-Way rime_boost Parity: p3_column.hpp == diagnostics.hpp == radar_p3_inverse.hpp
 // ============================================================================
 void test_three_way_rime_boost_parity() {
     std::cout << "[Micro/DA 2] 3-Way rime_boost Parity (p3_column == diagnostics == radar_p3_inverse)\n";
@@ -169,7 +169,7 @@ void test_three_way_rime_boost_parity() {
 }
 
 // ============================================================================
-// 3. Radar Forward-Inverse Round-Trip & LH-IAU Linear-Z 50/50 Blend (P2-DA5, RAD-DA2)
+// 3. Radar Forward-Inverse Round-Trip & LH-IAU Linear-Z 50/50 Blend
 // ============================================================================
 void test_radar_roundtrip_and_linear_z_blend() {
     std::cout << "[Micro/DA 3] Radar Forward-Inverse Round-Trip & LH-IAU Linear-Z 50/50 Blend\n";
@@ -199,7 +199,7 @@ void test_radar_roundtrip_and_linear_z_blend() {
 }
 
 // ============================================================================
-// 4. Bourgouin T_sfc > T0 => FRZR == 0, Stability-Gated GUST, Physical SLR (P4/P7/P8-DIAG1)
+// 4. Bourgouin T_sfc > T0 => FRZR == 0, Stability-Gated GUST, Physical SLR
 // ============================================================================
 void test_diagnostics_frzr_gust_slr() {
     std::cout << "[Micro/DA 4] Diagnostics: T_sfc>T0 => FRZR==0, Stability-Gated GUST, Physical SLR\n";
@@ -328,7 +328,7 @@ void test_diagnostics_frzr_gust_slr() {
 }
 
 // ============================================================================
-// 5. v5.4.0 3M P3 Snow d_snow_cap Parity, Hail Invariance & Aggregation mu_i Conservation
+// 5. 3M P3 Snow d_snow_cap Parity, Hail Invariance & Aggregation mu_i Conservation
 // ============================================================================
 void test_v540_p3_3m_snow_cap_and_aggregation() {
     std::cout << "[Micro/DA 5] v5.4.0 3M P3 Snow d_snow_cap Parity, Hail Invariance & Aggregation mu_i\n";
@@ -403,7 +403,7 @@ void test_v540_p3_3m_snow_cap_and_aggregation() {
               "ni=" + fmt_sci(ni_before) + "->" + fmt_sci(static_cast<double>(ni)) +
                   ", G=" + fmt_fix(g_before, 3) + "->" + fmt_fix(g_after, 3));
 
-    // 5d. v5.4.1 low-qc warm-rain autoconversion onset taper over [0.5e-4, 2.0e-4] kg/kg:
+    // 5d. low-qc warm-rain autoconversion onset taper over [0.5e-4, 2.0e-4] kg/kg:
     //     trace stratus qc (0.4e-4) produces 0 rain, mid qc (1.25e-4) is 50%-tapered,
     //     convective qc (3.0e-4) retains full KK2000 autoconversion.
     struct WarmAutoCol {
@@ -455,7 +455,7 @@ void test_v540_p3_3m_snow_cap_and_aggregation() {
 }
 
 // ============================================================================
-// 6. v5.4.2 Exact Dry-Density PWAT Diagnostic (Eliminates rho_bar Airmass Bias)
+// 6. Exact Dry-Density PWAT Diagnostic (Eliminates rho_bar Airmass Bias)
 // ============================================================================
 void test_v542_exact_dry_density_pwat() {
     std::cout << "[Micro/DA 6] v5.4.2 Exact Dry-Density PWAT Diagnostic (Zero rho_bar Airmass Bias)\n";
@@ -519,7 +519,7 @@ void test_v542_exact_dry_density_pwat() {
 }
 
 // ============================================================================
-// 7. v5.4.3 P3 Raindrop Breakup Onset (0.80 mm -> Dv_eq ~ 1.101 mm) & 2.5 mm Ze Cap
+// 7. P3 Raindrop Breakup Onset (0.80 mm -> Dv_eq ~ 1.101 mm) & 2.5 mm Ze Cap
 // ============================================================================
 void test_v543_p3_rain_breakup_and_ze_cap() {
     std::cout << "[Micro/DA 7] v5.4.3 P3 Raindrop Breakup Equilibrium (Dv_eq ~ 1.101 mm) & 2.5 mm Ze Cap\n";
@@ -851,7 +851,7 @@ void test_rad_da4_cold_snow_parity_and_subcloud_clearing() {
     }
 
 #if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
-    // 9B. RAD-DA4 3M cold-snow parity (T < -10 C stays <= 1.25x direct inversion, preserving warm/rimed cores)
+    // 9B. 3M cold-snow parity (T < -10 C stays <= 1.25x direct inversion, preserving warm/rimed cores)
     //     & warm sub-cloud false-rain clearing (z_agl >= 800 m attenuates qc & caps qv<=0.92*qsat, PBL untouched)
     {
         echo::GridConfig gcfg{};
@@ -1007,7 +1007,7 @@ void test_rad_da4_cold_snow_parity_and_subcloud_clearing() {
                   "z>=800m(qc=" + fmt_fix(qc_w_out * 1e4, 2) + "e-4,RH=" + fmt_fix(rh_w_out, 3) +
                       ") vs PBL(qc=" + fmt_fix(qc_p_out * 1e4, 2) + "e-4,RH=" + fmt_fix(rh_p_out, 3) + ")");
 
-        // 9C. Direct apply_gridded_radar_da verification (RAD-DA4 cold-snow parity + warm sub-cloud clearing)
+        // 9C. Direct apply_gridded_radar_da verification (cold-snow parity + warm sub-cloud clearing)
         auto h_g_qi  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_grid.qi);
         auto h_g_qi2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_grid.qi2);
         auto h_g_qr  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_grid.qr);

@@ -189,7 +189,7 @@ ECHO_INLINE double compute_p3_rain_ze_mm6_m3(Real rho, Real qr, Real nr) {
     double nr_eff = Kokkos::max(1.0, static_cast<double>(nr));
     double m_r = static_cast<double>(qr) / nr_eff;
     double d_r = Kokkos::cbrt(6.0 * m_r / (phys::pi_num * phys::rho_w));
-    // v5.4.3 (#367): Cap mean-volume raindrop diameter at 2.5 mm (collisional breakup limit) conserving qr
+    // Cap mean-volume raindrop diameter at 2.5 mm (collisional breakup limit) conserving qr
     if (d_r > 2.5e-3) {
         d_r = 2.5e-3;
         nr_eff = static_cast<double>(qr) / ((phys::pi_num / 6.0) * phys::rho_w * (d_r * d_r * d_r));

@@ -1,4 +1,4 @@
-"""Direct high-resolution surface analysis (W5.3) for ECHO 2 km real-case preparation.
+"""Direct high-resolution surface analysis for ECHO 2 km real-case preparation.
 
 Implements resilient real-data fetchers, pure-NumPy native-grid regridding (optional SciPy/
 netCDF4/h5py/requests acceleration), and physically consistent stamping onto ECHO's 2 km grid:
@@ -104,7 +104,7 @@ SNODAS_UNMASKED_URL = (
     "https://noaadata.apps.nsidc.org/NOAA/G02158/unmasked/{year}/{month:02d}_{mon_abbr}/"
     "SNODAS_unmasked_{ymd}.tar"
 )
-# P13-PREP1: Updated SMAP L4 Version 8 (SPL4SMGP.008) URLs (retired Vv7031/SPL4SMGP.007 removed)
+# Updated SMAP L4 Version 8 (SPL4SMGP.008) URLs (retired Vv7031/SPL4SMGP.007 removed)
 SMAP_L4_URLS: tuple[str, ...] = (
     "https://data.nsidc.earthdatacloud.nasa.gov/nsidc-cumulus-prod-protected/SMAP/SPL4SMGP/008/"
     "{year}.{month:02d}.{day:02d}/SMAP_L4_SM_gph_{ymd}T{hh:02d}3000_Vv8010_001.h5",
@@ -180,7 +180,7 @@ _HDF5_NETCDF_MAGIC: tuple[bytes, ...] = (
 
 
 def _has_valid_hdf5_netcdf_magic(data: bytes) -> bool:
-    """P13-PREP1: Reject HTTP 200 HTML/XML auth redirects masquerading as .h5/.nc4 files."""
+    """Reject HTTP 200 HTML/XML auth redirects masquerading as .h5/.nc4 files."""
     if len(data) < 8:
         return False
     return any(data.startswith(sig) for sig in _HDF5_NETCDF_MAGIC)
@@ -329,7 +329,7 @@ def latlon_to_ims_polar_stereo(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Project (lat, lon) [deg] to official ellipsoidal NSIDC/IMS North Polar Stereographic (x, y) [m].
 
-    P9-SFC1: Exact Snyder (1987) ellipsoidal Polar Stereographic (WGS-84 / NSIDC G02156 1 km IMS
+    Exact Snyder (1987) ellipsoidal Polar Stereographic (WGS-84 / NSIDC G02156 1 km IMS
     a=6378137.0 m, b=6356257.0 m, lat_ts=60 N, lon_0=-80 W), eliminating the 10.2-12.9 km southward
     bias caused by spherical projection. Passing explicit `radius_m` selects spherical mode.
     """
@@ -1042,7 +1042,7 @@ def stamp_ims_snodas_snow(
     n_ims_warm_skipped = 0
     sources: list[str] = []
 
-    # Step 1: Stamp 1 km NOHRSC SNODAS SWE & Snow Depth directly onto land pixels
+    # Stamp 1 km NOHRSC SNODAS SWE & Snow Depth directly onto land pixels
     if snodas_data is not None:
         s_lat = snodas_data["lat"]
         s_lon = snodas_data["lon"]
@@ -1085,7 +1085,7 @@ def stamp_ims_snodas_snow(
             n_snodas = int(np.sum(snodas_valid))
             sources.append(str(snodas_data.get("source", "SNODAS_1km")))
 
-    # Step 2: Stamp 1 km IMS snow cover mask (sharpens coarse 15 km GDPS snow edges!)
+    # Stamp 1 km IMS snow cover mask (sharpens coarse 15 km GDPS snow edges)
     if ims_data is not None:
         if "ims_code" in ims_data and ims_data["ims_code"] is not None:
             raw_code = np.asarray(ims_data["ims_code"], dtype=np.float32)
@@ -1130,7 +1130,7 @@ def stamp_ims_snodas_snow(
 
             # IMS snow-covered land: sharpen snow edge ONLY where SNODAS is unavailable (~snodas_valid)
             # and never overwrite valid 0..9.9 kg/m^2 SNODAS pixels or warm (> 0 C) marginal cells.
-            # v5.4.3 (#367): Tighten non-SNODAS IMS fallback 3.5 -> 1.5 mm with stricter warm-margin check
+            # Tighten non-SNODAS IMS fallback 3.5 -> 1.5 mm with stricter warm-margin check
             # (ims_max_temp_k=273.15 K, warm topsoil > +1 C, unfrozen root-zone > +2 C) so Canadian/border
             # thin false-snow init is trimmed without touching real SNODAS or cold deep snowpack!
             has_thermo_state = ("t2m" in fields) or ("t_soil" in fields) or (ims_fallback_swe_kgm2 is not None)
@@ -1143,7 +1143,7 @@ def stamp_ims_snodas_snow(
                     t_soil_top = t_soil_arr[0] if t_soil_arr.ndim == 3 else t_soil_arr
                     warm_margin = warm_margin | ((t_soil_top > np.float32(274.15)) & (t_air_chk > np.float32(_T0_MELT - 0.5)))
                     if t_soil_arr.ndim == 3 and t_soil_arr.shape[0] > 1:
-                        # SNOW-1 / v5.4.3 (#367): Unfrozen 10-40 cm root-zone soil (> +2 C) guards against
+                        # Unfrozen 10-40 cm root-zone soil (> +2 C) guards against
                         # nocturnal valley drainage t2m < 273.15 K stamping fake SNOW_EXTRA onto warm valley floors.
                         warm_margin = warm_margin | ((swe_cur < np.float32(0.5)) & (t_soil_arr[1] > np.float32(275.15)))
                 fb_swe = np.float32(1.5 if ims_fallback_swe_kgm2 is None else ims_fallback_swe_kgm2)
@@ -1178,7 +1178,7 @@ def stamp_ims_snodas_snow(
     fields["snow_depth"] = depth_cur
     fields["snow_cover"] = cover_cur
 
-    # Step 3: Physically consistent snowpack thermal state (t_snow0, t_snow1, t_skin <= 273.15 K on deep snowpack)
+    # Physically consistent snowpack thermal state (t_snow0, t_snow1, t_skin <= 273.15 K on deep snowpack)
     t_skin_prior = np.asarray(
         fields.get("t_skin", fields.get("t2m", np.full(shape, _T0_MELT, dtype=np.float32))),
         dtype=np.float32,
@@ -1707,19 +1707,19 @@ def stamp_glsea_ostia_water(
         stamped_water |= v_any
         return int(np.sum(v_any))
 
-    # Tier 1: Global OSTIA / MUR ocean SST & sea-ice (STRICTLY marine_water & <= ~15 km = 0.135 deg!)
+    # Global OSTIA / MUR ocean SST & sea-ice (STRICTLY marine_water & <= ~15 km = 0.135 deg!)
     if ostia_data is not None:
         n_ostia = _apply_water_source(ostia_data, max_dist=0.135, eligible_water=marine_water)
         if n_ostia > 0:
             sources.append(str(ostia_data.get("source", "OSTIA")))
 
-    # Tier 2: High-res 1.3 km NOAA GLSEA Great Lakes SST & Ice override
+    # High-res 1.3 km NOAA GLSEA Great Lakes SST & Ice override
     if glsea_data is not None:
         n_glsea = _apply_water_source(glsea_data, max_dist=0.08, eligible_water=water)
         if n_glsea > 0:
             sources.append(str(glsea_data.get("source", "GLSEA")))
 
-    # P7-SFC1: Diagnose h_ice from ice_frac across ALL water & (~explicit_h_ice) — NOT only
+    # Diagnose h_ice from ice_frac across ALL water & (~explicit_h_ice) — NOT only
     # stamped_water — so frozen non-GLSEA Arctic/Canadian inland lakes preserve their ice_frac -> h_ice
     # instead of being wiped to 0.0 m open water!
     if np.any(water):
@@ -1776,7 +1776,7 @@ def stamp_glsea_ostia_water(
 
 
 # =============================================================================
-# Unified W5.3 Surface Analysis Orchestrator
+# Unified Surface Analysis Orchestrator
 # =============================================================================
 
 def apply_highres_surface_analysis(
@@ -1795,7 +1795,7 @@ def apply_highres_surface_analysis(
     timeout: int = 20,
     dataset_cls: Any = None,
 ) -> dict[str, Any]:
-    """Run all W5.3 high-resolution surface analyses (IMS/SNODAS, SMAP, GLSEA/OSTIA) safely.
+    """Run all high-resolution surface analyses (IMS/SNODAS, SMAP, GLSEA/OSTIA) safely.
 
     Every remote/local source is individually guarded: if offline or unavailable, the
     corresponding GDPS/driver prior field is preserved cleanly with zero hard crashes.

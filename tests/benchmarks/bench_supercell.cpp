@@ -11,9 +11,9 @@
 #include <iomanip>
 #include <iostream>
 
-// Phase 2 Benchmark B: 3D Weisman-Klemp Idealized Supercell at 2 km Resolution
+// Benchmark B: 3D Weisman-Klemp Idealized Supercell at 2 km Resolution
 // Tests 3D explicit deep convection, directional wind-shear tilting into rotating mesocyclones
-// (2-5 km Updraft Helicity), P3 mixed-phase rain/graupel/ice production (2M vs W3.3A 3M),
+// (2-5 km Updraft Helicity), P3 mixed-phase rain/graupel/ice production (2M vs 3M),
 // and on-GPU composite dBZ & hail-size diagnosis.
 namespace {
 
@@ -259,7 +259,7 @@ int main(int argc, char* argv[]) {
         const bool dbz_ok  = (m2.peak_dbz > 40.0 && m3.peak_dbz_3m > 55.0 && std::isfinite(m3.peak_dbz_3m));
         const bool uh_ok   = (m2.peak_uh > 20.0 && m3.peak_uh > 20.0);
         const bool ice_ok  = (m2.peak_qi > 1.0e-3 && m3.peak_qi > 1.0e-3);
-        // v5.4.3 (#367): Exact P3 rain breakup onset (0.80 mm -> Dv_eq=1.101 mm) trims 30-min WK
+        // Exact P3 rain breakup onset (0.80 mm -> Dv_eq=1.101 mm) trims 30-min WK
         // 3M peak hail slightly (~18.2 -> ~17.92-17.98 mm); keep >= 17.0 mm / <= 120.0 mm physical gate.
         const bool m3_ok   = (m3.max_mu_hail > m3.min_mu_hail + 0.5 &&
                               m3.peak_hail_3m_mm >= 17.0 && m3.peak_hail_3m_mm <= 120.0 &&

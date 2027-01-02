@@ -89,7 +89,7 @@ class TestV535PrepVizAndColab(unittest.TestCase):
             (cdir / "ne_10m_land.geojson").write_text(json.dumps(land_gj) + (" " * 4200), encoding="utf-8")
             (cdir / "ne_10m_lakes.geojson").write_text(json.dumps(lakes_gj) + (" " * 4200), encoding="utf-8")
 
-            # v5.4.2 (#338) default oversample=1 produces crisp strictly binary {0.0, 1.0};
+            # default oversample=1 produces crisp strictly binary {0.0, 1.0};
             # explicit oversample=4 still produces exact dyadic k/16 coastal fractions when requested.
             lm_bin = static_geo.rasterize_ne_land_mask(proj, nx, ny, dx, dy, cdir)
             self.assertEqual(lm_bin.shape, (ny, nx))
@@ -122,7 +122,7 @@ class TestV535PrepVizAndColab(unittest.TestCase):
         lm_v533 = np.zeros((ny, nx), dtype=np.float32)
         lm_v533[5:11, 5:11] = 1.0
 
-        # Simulate v5.3.4 4x4 fractional mask including:
+        # Simulate 4x4 fractional mask including:
         #   - newly fractional shoreline water (row 4: 0.25, row 11: 0.375)
         #   - PIL-quantization 0->1 shift (row 3, col 7: lm_v533=0.0, lm_v534=0.5625)
         #   - PIL-quantization 1->0 shift (row 5, col 5: lm_v533=1.0, lm_v534=0.3125)
@@ -162,7 +162,7 @@ class TestV535PrepVizAndColab(unittest.TestCase):
             "q_soil": np.where(lm_v533[None, :, :] >= 0.5, 0.26, 0.0).repeat(4, axis=0).astype(np.float32),
         }
 
-        # 1. Clean untouched pre-v5.3.4 archive -> O(1) 0-ULP fast skip (zero array writes!)
+        # 1. Clean untouched binary-coast archive -> O(1) 0-ULP fast skip (zero array writes!)
         k_clean = "/virtual/echo_init_clean_v533.nc"
         _FakeNCDataset.store[k_clean] = {
             "attrs": {"dx": 2000.0, "dy": 2000.0, "ref_lat": 35.0, "ref_lon": -95.0, "truelat1": 30.0, "truelat2": 40.0},
@@ -179,7 +179,7 @@ class TestV535PrepVizAndColab(unittest.TestCase):
         for k, v in orig.items():
             np.testing.assert_array_equal(_FakeNCDataset.store[k_clean]["variables"][k][:], v)
 
-        # 2. Upgrade via v5.3.4 then repair via v5.3.5 -> exact bit-for-bit restoration!
+        # 2. Upgrade coastal mask then repair back to binary -> exact bit-for-bit restoration!
         k_upg = "/virtual/echo_init_upgraded_v534.nc"
         _FakeNCDataset.store[k_upg] = {
             "attrs": {"dx": 2000.0, "dy": 2000.0, "ref_lat": 35.0, "ref_lon": -95.0, "truelat1": 30.0, "truelat2": 40.0},
@@ -218,10 +218,10 @@ class TestV535PrepVizAndColab(unittest.TestCase):
         self.assertTrue(rep2["already_binary"])
         np.testing.assert_array_equal(vs["land_mask"][:], lm_v533)
 
-        # 4. From-scratch v5.3.4 file with reverse-direction PIL shift (lm_4x == 0.0 where lm_1x == 1.0)
+        # 4. From-scratch fractional-coast file with reverse-direction PIL shift (lm_4x == 0.0 where lm_1x == 1.0)
         k_scratch = "/virtual/echo_init_scratch_v534.nc"
         lm_scratch = lm_v533.copy()
-        lm_scratch[5, 5] = 0.0  # Was ocean sentinel in from-scratch v5.3.4, becomes land 1.0 in binary lm_v533
+        lm_scratch[5, 5] = 0.0  # Was ocean sentinel in fractional file, becomes land 1.0 in binary lm_v533
         scratch_vars = {k: _FakeNCVar(v) for k, v in orig.items()}
         scratch_vars["land_mask"] = _FakeNCVar(lm_scratch)
         scratch_vars["z0_land"][5, 5] = 0.001

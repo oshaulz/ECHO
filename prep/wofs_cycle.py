@@ -246,7 +246,7 @@ def stack_time_lagged_ensemble(
             return None
         return init_ep + t_arr
 
-    # P11-PIPE1: Determine target valid_time from the latest forecast at `time_index`
+    # Determine target valid_time from the latest forecast at `time_index`
     target_valid_ep: Optional[float] = None
     if forecast_paths:
         with nc.Dataset(forecast_paths[-1], "r") as ds_ref:
@@ -282,7 +282,7 @@ def stack_time_lagged_ensemble(
                     if float(diffs[best_i]) > 180.0:
                         continue
                     t_use = best_i
-            # P11-PIPE1: Exact ForecastWriter variable names first (with legacy aliases as fallback)
+            # Exact ForecastWriter variable names first (with legacy aliases as fallback)
             _collect(ds, ("member_precip_total", "precip_members", "precip_total_mean", "precip_pmm", "precip_mean"), "precip", t_use)
             _collect(ds, ("member_dbz_comp", "swath_dbz_comp_max", "dbz_members", "dbz_comp_max_swath", "dbz_comp_mean"), "dbz", t_use)
             _collect(ds, ("swath_uh_2_5_max", "uh_2_5_max_swath", "uh_max_swath", "uh_2_5_mean"), "uh", t_use)
@@ -434,7 +434,7 @@ def run_wofs_cycling(
         out_fcst = str(c_dir / "echo_forecast.nc")
         next_restart = str(c_dir / "echo_restart.nc")
 
-        # P11-PIPE1: Separate 6-min DA-advance step (writing exact T+cycle_minutes restart)
+        # Separate 6-min DA-advance step (writing exact T+cycle_minutes restart)
         # from the 3-hour free forecast so restarts never jump +174 min/cycle!
         da_cmd = [
             echo_bin,
