@@ -340,7 +340,225 @@ class TestV544ScriptsAndNotebook(unittest.TestCase):
             self.assertTrue(out_png.exists())
         joined = "\n".join(captured)
         self.assertIn("ECHO v5.4.4", joined)
+        self.assertIn("Operational NOAA HRRR & Blind Obs", joined)
+        self.assertNotIn("RRFS", joined)
         self.assertNotIn("v5.3.7", joined)
+
+    def test_colab_v53_score_rrfs_subset_grib_decode_and_3way_dashboard(self) -> None:
+        """Verify operational NOAA RRFS .idx URL/range fetch, maxref/WMO 0/16/5 GRIB decode, and 3-way dashboard."""
+        import matplotlib.pyplot as plt
+
+        # 1) Verify download_rrfs_subset URL, .idx pattern match (including WMO REFC & 0-3h APCP), and byte slicing
+        sample_idx = "\n".join([
+            "1:0:d=2026122803:REFC:entire atmosphere (considered as a single layer):3 hour fcst:",
+            "10:100:d=2026122803:GUST:surface:3 hour fcst:",
+            "74:200:d=2026122803:TMP:2 m above ground:3 hour fcst:",
+            "75:300:d=2026122803:SPFH:2 m above ground:3 hour fcst:",
+            "88:400:d=2026122803:UGRD:10 m above ground:3 hour fcst:",
+            "89:500:d=2026122803:VGRD:10 m above ground:3 hour fcst:",
+            "97:600:d=2026122803:APCP:surface:2-3 hour acc fcst:",
+            "98:700:d=2026122803:APCP:surface:0-3 hour acc fcst:",
+            "140:800:d=2026122803:CAPE:surface:3 hour fcst:",
+            "141:900:d=2026122803:PRES:surface:3 hour fcst:",
+        ])
+        seen_urls: list[str] = []
+        seen_ranges: list[str] = []
+
+        class _FakeResp:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            def read(self) -> bytes:
+                return self._payload
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *exc) -> None:
+                return None
+
+        def _fake_urlopen(req, timeout=30):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            seen_urls.append(url)
+            if url.endswith(".idx"):
+                return _FakeResp(sample_idx.encode("utf-8"))
+            rng = req.get_header("Range") if hasattr(req, "get_header") else ""
+            seen_ranges.append(rng)
+            return _FakeResp(b"GRIB" + b"\x00" * 1600)
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                out_p = score_mod.download_rrfs_subset(
+                    datetime(2026, 12, 28, 3, 0, tzinfo=timezone.utc), 3, Path(td)
+                )
+            self.assertIsNotNone(out_p)
+            assert out_p is not None
+            self.assertTrue(out_p.exists())
+            self.assertIn(
+                "https://noaa-rrfs-ops-pds.s3.amazonaws.com/rrfs.20261228/03/rrfs.t03z.2dfld.3km.f003.conus.grib2.idx",
+                seen_urls[0],
+            )
+            # Must fetch all 8 wanted fields (skipping 2-3h APCP and PRES)
+            self.assertEqual(len(seen_ranges), 8)
+            self.assertIn("bytes=0-99", seen_ranges)
+            self.assertIn("bytes=700-799", seen_ranges)
+            self.assertNotIn("bytes=600-699", seen_ranges)
+
+        # 2) Verify _read_grib2_sfc_vars decodes RRFS WMO REFC (shortName='maxref' and unknown disc=0/cat=16/num=5)
+        for refc_sn, extra_codes in (
+            ("maxref", {}),
+            ("unknown", {"discipline": 0, "parameterCategory": 16, "parameterNumber": 5}),
+        ):
+            msgs = [
+                {
+                    "shortName": refc_sn,
+                    "typeOfLevel": "entireAtmosphere",
+                    "level": 0,
+                    "stepType": "instant",
+                    "Ni": 2,
+                    "Nj": 2,
+                    "latitudes": np.array([40.0, 40.0, 41.0, 41.0]),
+                    "longitudes": np.array([260.0, 261.0, 260.0, 261.0]),
+                    "values": np.array([10.0, 25.0, 35.0, 45.0]),
+                    **extra_codes,
+                },
+                {
+                    "shortName": "2t",
+                    "typeOfLevel": "heightAboveGround",
+                    "level": 2,
+                    "stepType": "instant",
+                    "Ni": 2,
+                    "Nj": 2,
+                    "values": np.full(4, 275.0),
+                },
+                {
+                    "shortName": "tp",
+                    "typeOfLevel": "surface",
+                    "level": 0,
+                    "stepType": "accum",
+                    "stepRange": "0-3",
+                    "Ni": 2,
+                    "Nj": 2,
+                    "values": np.full(4, 2.5),
+                },
+            ]
+            idx_iter = iter(range(len(msgs)))
+
+            class _FakeEccodes:
+                @staticmethod
+                def codes_grib_new_from_file(_f):
+                    return next(idx_iter, None)
+
+                @staticmethod
+                def codes_get(gid, key):
+                    if key not in msgs[gid]:
+                        raise KeyError(key)
+                    return msgs[gid][key]
+
+                @staticmethod
+                def codes_get_array(gid, key):
+                    return msgs[gid][key]
+
+                @staticmethod
+                def codes_get_values(gid):
+                    return msgs[gid]["values"]
+
+                @staticmethod
+                def codes_release(_gid):
+                    pass
+
+            with tempfile.TemporaryDirectory() as td:
+                dummy_grib = Path(td) / "dummy_rrfs.grib2.sub"
+                dummy_grib.write_bytes(b"GRIB")
+                with mock.patch.dict(sys.modules, {"eccodes": _FakeEccodes}):
+                    parsed = score_mod._read_grib2_sfc_vars(dummy_grib)
+            self.assertIsNotNone(parsed)
+            assert parsed is not None
+            self.assertIn("refc", parsed)
+            self.assertEqual(parsed["refc"].shape, (2, 2))
+            self.assertAlmostEqual(float(parsed["refc"][1, 1]), 45.0, places=4)
+            self.assertAlmostEqual(float(parsed["tp"][0, 0]), 2.5, places=4)
+            self.assertAlmostEqual(float(parsed["lon"][0, 0]), -100.0, places=4)
+
+        # 3) Verify 3-way ECHO vs HRRR vs RRFS dashboard renders cleanly with RRFS titles & legends
+        captured: list[str] = []
+        orig_savefig = plt.Figure.savefig
+
+        def _spy_savefig(self_fig, *args, **kwargs):
+            for t in self_fig.texts:
+                captured.append(t.get_text())
+            for ax in self_fig.axes:
+                captured.append(ax.get_title())
+                leg = ax.get_legend()
+                if leg:
+                    for lt in leg.get_texts():
+                        captured.append(lt.get_text())
+            return orig_savefig(self_fig, *args, **kwargs)
+
+        sc_3way = {
+            "meta": {
+                "domain": "ne_pacific_2km",
+                "init_utc": "2026-12-28T03:00:00Z",
+                "hrrr_leads": [3, 6],
+                "rrfs_leads": [3, 6],
+            },
+            "radar": {
+                "f003": {
+                    "valid_utc": "06Z",
+                    "echo": {"fss40_35": 0.25, "fss20_15": 0.65},
+                    "hrrr": {"fss40_35": 0.20, "fss20_15": 0.60},
+                    "rrfs": {"fss40_35": 0.22, "fss20_15": 0.62},
+                },
+                "f006": {
+                    "valid_utc": "09Z",
+                    "echo": {"fss40_35": 0.35, "fss20_15": 0.70},
+                    "hrrr": {"fss40_35": 0.25, "fss20_15": 0.63},
+                    "rrfs": {"fss40_35": 0.28, "fss20_15": 0.66},
+                },
+            },
+            "qpf": {
+                "00-06h": {
+                    "echo": {"fss20_1mm": 0.75, "fss20_5mm": 0.62},
+                    "hrrr": {"fss20_1mm": 0.70, "fss20_5mm": 0.55},
+                    "rrfs": {"fss20_1mm": 0.72, "fss20_5mm": 0.58},
+                }
+            },
+            "surface": {
+                "f003": {
+                    "valid_utc": "06Z",
+                    "T2m": {"echo": {"rmse": 2.1}, "hrrr": {"rmse": 2.3}, "rrfs": {"rmse": 2.2}},
+                    "Q2m": {"echo": {"rmse": 0.55}, "hrrr": {"rmse": 0.61}, "rrfs": {"rmse": 0.58}},
+                    "U10m": {"echo": {"rmse": 2.1}, "hrrr": {"rmse": 2.25}, "rrfs": {"rmse": 2.20}},
+                    "V10m": {"echo": {"rmse": 2.2}, "hrrr": {"rmse": 2.43}, "rrfs": {"rmse": 2.35}},
+                },
+                "f006": {
+                    "valid_utc": "09Z",
+                    "T2m": {"echo": {"rmse": 2.4}, "hrrr": {"rmse": 2.7}, "rrfs": {"rmse": 2.6}},
+                    "Q2m": {"echo": {"rmse": 0.65}, "hrrr": {"rmse": 0.68}, "rrfs": {"rmse": 0.67}},
+                    "U10m": {"echo": {"rmse": 2.3}, "hrrr": {"rmse": 2.55}, "rrfs": {"rmse": 2.45}},
+                    "V10m": {"echo": {"rmse": 2.1}, "hrrr": {"rmse": 2.45}, "rrfs": {"rmse": 2.38}},
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out_png = Path(td) / "score_3way.png"
+            with mock.patch.object(plt.Figure, "savefig", _spy_savefig):
+                score_mod.plot_dashboard(sc_3way, out_png)
+            self.assertTrue(out_png.exists())
+            self.assertGreater(out_png.stat().st_size, 20_000)
+
+        joined = "\n".join(captured)
+        self.assertIn("Operational NOAA HRRR & RRFS & Blind Obs", joined)
+        self.assertIn("NOAA RRFS (3 km)", joined)
+        self.assertIn("RRFS FSS20(15)", joined)
+        self.assertIn("RRFS ≥1 mm", joined)
+        self.assertIn("RRFS ≥5 mm", joined)
+        self.assertIn("RRFS T2m RMSE", joined)
+        self.assertIn("RRFS Q2m RMSE", joined)
+        self.assertIn("RRFS U10m", joined)
+        self.assertIn("RRFS V10m", joined)
+        score_src = (REPO_ROOT / "scripts" / "colab_v53_score_vs_hrrr.py").read_text(encoding="utf-8")
+        self.assertIn('"--no-rrfs"', score_src)
 
     def test_echo_v544_colab_notebook_json_ast_and_invariants(self) -> None:
         """Validate scripts/echo_v544_colab.ipynb JSON, AST/undefined names, 0 H100, v540 cache reuse & CLI wiring."""

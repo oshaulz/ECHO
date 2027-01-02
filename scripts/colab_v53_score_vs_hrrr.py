@@ -115,13 +115,16 @@ def fetch_mrms_field(dt_utc: datetime, product: str, cache_dir: Path) -> tuple[n
     return lats, lons, vals
 
 
-def download_hrrr_subset(init_utc: datetime, lead_h: int, cache_dir: Path, timeout: int = 30) -> Path | None:
-    """Download only the 8 needed HRRR surface fields via .idx HTTP Range requests (~8 MB vs 157 MB!)."""
-    ymd = init_utc.strftime("%Y%m%d")
-    hh = init_utc.strftime("%H")
-    fn = f"hrrr.t{hh}z.wrfsfcf{lead_h:02d}.grib2"
-    base_url = f"https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.{ymd}/conus/{fn}"
-    dst = cache_dir / "hrrr" / f"{ymd}_{fn}.sub"
+def _download_idx_subset(
+    base_url: str,
+    dst: Path,
+    lead_h: int,
+    *,
+    full_dst: Path | None = None,
+    label: str = "HRRR",
+    timeout: int = 30,
+) -> Path | None:
+    """Download the 8 needed surface GRIB2 fields via .idx HTTP Range requests (~8 MB vs 157+ MB)."""
     if dst.exists() and dst.stat().st_size > 10_000:
         return dst
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -136,7 +139,7 @@ def download_hrrr_subset(init_utc: datetime, lead_h: int, cache_dir: Path, timeo
         if not entries:
             raise RuntimeError("Empty .idx")
         want_patterns = (
-            ":REFC:entire atmosphere:",
+            ":REFC:entire atmosphere",
             ":TMP:2 m above ground:",
             ":SPFH:2 m above ground:",
             ":UGRD:10 m above ground:",
@@ -164,20 +167,38 @@ def download_hrrr_subset(init_utc: datetime, lead_h: int, cache_dir: Path, timeo
             tmp.replace(dst)
             return dst
     except Exception as exc:
-        print(f"[v53-score] Note: HRRR .idx range fetch fallback for {fn} ({exc})", flush=True)
+        print(f"[v53-score] Note: {label} .idx range fetch fallback for {dst.name} ({exc})", flush=True)
 
-    full_dst = cache_dir / "hrrr" / f"{ymd}_{fn}"
-    if download_file(base_url, full_dst, timeout=90):
+    if full_dst is not None and download_file(base_url, full_dst, timeout=90):
         return full_dst
     return None
 
 
-def read_hrrr_vars(init_utc: datetime, lead_h: int, cache_dir: Path) -> dict[str, np.ndarray] | None:
+def download_hrrr_subset(init_utc: datetime, lead_h: int, cache_dir: Path, timeout: int = 30) -> Path | None:
+    """Download only the 8 needed HRRR surface fields via .idx HTTP Range requests (~8 MB vs 157 MB!)."""
+    ymd = init_utc.strftime("%Y%m%d")
+    hh = init_utc.strftime("%H")
+    fn = f"hrrr.t{hh}z.wrfsfcf{lead_h:02d}.grib2"
+    base_url = f"https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.{ymd}/conus/{fn}"
+    dst = cache_dir / "hrrr" / f"{ymd}_{fn}.sub"
+    full_dst = cache_dir / "hrrr" / f"{ymd}_{fn}"
+    return _download_idx_subset(base_url, dst, lead_h, full_dst=full_dst, label="HRRR", timeout=timeout)
+
+
+def download_rrfs_subset(init_utc: datetime, lead_h: int, cache_dir: Path, timeout: int = 30) -> Path | None:
+    """Download the 8 needed operational NOAA RRFS 3 km CONUS surface fields via .idx Range requests."""
+    ymd = init_utc.strftime("%Y%m%d")
+    hh = init_utc.strftime("%H")
+    fn = f"rrfs.t{hh}z.2dfld.3km.f{lead_h:03d}.conus.grib2"
+    base_url = f"https://noaa-rrfs-ops-pds.s3.amazonaws.com/rrfs.{ymd}/{hh}/{fn}"
+    dst = cache_dir / "rrfs" / f"{ymd}_{fn}.sub"
+    # Skip full 300+ MB fallback for RRFS: if .idx isn't present, RRFS isn't available for this date/lead.
+    return _download_idx_subset(base_url, dst, lead_h, full_dst=None, label="RRFS", timeout=timeout)
+
+
+def _read_grib2_sfc_vars(dst: Path) -> dict[str, np.ndarray] | None:
     import eccodes
 
-    dst = download_hrrr_subset(init_utc, lead_h, cache_dir)
-    if dst is None:
-        return None
     out: dict[str, np.ndarray] = {}
     uv_grid_rel = False
     with open(dst, "rb") as f:
@@ -196,7 +217,21 @@ def read_hrrr_vars(init_utc: datetime, lead_h: int, cache_dir: Path) -> dict[str
                     out["lat"] = eccodes.codes_get_array(gid, "latitudes").reshape(nj, ni).astype(np.float32)
                     lo = eccodes.codes_get_array(gid, "longitudes").reshape(nj, ni).astype(np.float32)
                     out["lon"] = np.where(lo > 180.0, lo - 360.0, lo)
-                if sn == "refc" or (sn == "unknown" and "atmosphere" in str(tol).lower()):
+                is_refc = (
+                    sn in ("refc", "maxref")
+                    or (sn == "unknown" and "atmosphere" in str(tol).lower())
+                )
+                if not is_refc:
+                    try:
+                        if (
+                            int(eccodes.codes_get(gid, "discipline")) == 0
+                            and int(eccodes.codes_get(gid, "parameterCategory")) == 16
+                            and int(eccodes.codes_get(gid, "parameterNumber")) in (5, 196)
+                        ):
+                            is_refc = True
+                    except Exception:
+                        pass
+                if is_refc:
                     out["refc"] = eccodes.codes_get_values(gid).reshape(nj, ni).astype(np.float32)
                 elif sn == "2t" and tol == "heightAboveGround" and lvl == 2:
                     out["t2m"] = eccodes.codes_get_values(gid).reshape(nj, ni).astype(np.float32)
@@ -228,7 +263,7 @@ def read_hrrr_vars(init_utc: datetime, lead_h: int, cache_dir: Path) -> dict[str
                 pass
             finally:
                 eccodes.codes_release(gid)
-    # P3-VER1: Rotate HRRR LCC grid-relative 10u/10v to Earth-relative (u_E, v_N) before scoring
+    # P3-VER1: Rotate HRRR/RRFS grid-relative 10u/10v to Earth-relative (u_E, v_N) before scoring
     # against Earth-relative MADIS/SWOB obs!
     if uv_grid_rel and "u10m" in out and "v10m" in out and "lat" in out and "lon" in out:
         prep_dir = str(Path(__file__).resolve().parent.parent / "prep")
@@ -244,6 +279,16 @@ def read_hrrr_vars(init_utc: datetime, lead_h: int, cache_dir: Path) -> dict[str
         out["u10m"] = u_e.astype(np.float32)
         out["v10m"] = v_n.astype(np.float32)
     return out if "lat" in out else None
+
+
+def read_hrrr_vars(init_utc: datetime, lead_h: int, cache_dir: Path) -> dict[str, np.ndarray] | None:
+    dst = download_hrrr_subset(init_utc, lead_h, cache_dir)
+    return _read_grib2_sfc_vars(dst) if dst is not None else None
+
+
+def read_rrfs_vars(init_utc: datetime, lead_h: int, cache_dir: Path) -> dict[str, np.ndarray] | None:
+    dst = download_rrfs_subset(init_utc, lead_h, cache_dir)
+    return _read_grib2_sfc_vars(dst) if dst is not None else None
 
 
 def _fetch_zarr_array_slice(
@@ -609,12 +654,19 @@ def plot_dashboard(scorecard: dict, out_png: Path, *, version_label: str = "v5.4
     if not leads:
         return
     x = np.arange(len(leads))
-    w = 0.34
     lbls = [f"{l}\n({scorecard['surface'][l]['valid_utc']})" for l in leads]
+    has_rrfs = bool(scorecard.get("meta", {}).get("rrfs_leads")) or any(
+        scorecard["radar"][k].get("rrfs") is not None for k in scorecard.get("radar", {})
+    ) or any(
+        any(isinstance(v, dict) and v.get("rrfs") is not None for v in scorecard["surface"][k].values())
+        for k in scorecard.get("surface", {})
+    )
+    w = 0.25 if has_rrfs else 0.34
 
     fig, axes = plt.subplots(2, 3, figsize=(18.5, 10.4), dpi=160)
+    vs_lbl = "Operational NOAA HRRR & RRFS" if has_rrfs else "Operational NOAA HRRR"
     fig.suptitle(
-        f"ECHO {version_label} ({scorecard['meta']['domain']}, {scorecard['meta']['init_utc']}) vs. Operational NOAA HRRR & Blind Obs",
+        f"ECHO {version_label} ({scorecard['meta']['domain']}, {scorecard['meta']['init_utc']}) vs. {vs_lbl} & Blind Obs",
         fontsize=13.5, fontweight="bold", y=0.985, color="#0f172a",
     )
 
@@ -624,13 +676,19 @@ def plot_dashboard(scorecard: dict, out_png: Path, *, version_label: str = "v5.4
     if rleads:
         xr = np.arange(len(rleads))
         ev = [scorecard["radar"][l]["echo"]["fss40_35"] for l in rleads]
-        ax.bar(xr - w / 2, ev, w, color="#2563eb", label=f"ECHO {version_label} (2 km)")
         h_idx = [i for i, l in enumerate(rleads) if scorecard["radar"][l].get("hrrr") is not None]
-        if h_idx:
-            hv = [scorecard["radar"][rleads[i]]["hrrr"]["fss40_35"] for i in h_idx]
-            ax.bar(np.asarray(h_idx) + w / 2, hv, w, color="#94a3b8", label="NOAA HRRR (3 km)")
+        r_idx = [i for i, l in enumerate(rleads) if scorecard["radar"][l].get("rrfs") is not None]
+        if has_rrfs and r_idx:
+            ax.bar(xr - w, ev, w, color="#2563eb", label=f"ECHO {version_label} (2 km)")
+            if h_idx:
+                ax.bar(np.asarray(h_idx), [scorecard["radar"][rleads[i]]["hrrr"]["fss40_35"] for i in h_idx], w, color="#94a3b8", label="NOAA HRRR (3 km)")
+            ax.bar(np.asarray(r_idx) + w, [scorecard["radar"][rleads[i]]["rrfs"]["fss40_35"] for i in r_idx], w, color="#f97316", label="NOAA RRFS (3 km)")
+        else:
+            ax.bar(xr - w / 2, ev, w, color="#2563eb", label=f"ECHO {version_label} (2 km)")
+            if h_idx:
+                ax.bar(np.asarray(h_idx) + w / 2, [scorecard["radar"][rleads[i]]["hrrr"]["fss40_35"] for i in h_idx], w, color="#94a3b8", label="NOAA HRRR (3 km)")
         ax.set_xticks(xr); ax.set_xticklabels([f"{l}\n({scorecard['radar'][l]['valid_utc']})" for l in rleads], fontsize=8.0)
-        ax.legend(fontsize=8.5)
+        ax.legend(fontsize=8.2)
     ax.set_ylabel("FSS40 (≥35 dBZ)")
     ax.set_title("(a) Heavy Radar (≥35 dBZ) FSS40 vs MRMS")
     ax.grid(axis="y", alpha=0.25)
@@ -643,8 +701,11 @@ def plot_dashboard(scorecard: dict, out_png: Path, *, version_label: str = "v5.4
         h_idx = [i for i, l in enumerate(rleads) if scorecard["radar"][l].get("hrrr") is not None]
         if h_idx:
             ax.plot(h_idx, [scorecard["radar"][rleads[i]]["hrrr"]["fss20_15"] for i in h_idx], "s--", color="#64748b", lw=2.0, label="HRRR FSS20(15)")
+        r_idx = [i for i, l in enumerate(rleads) if scorecard["radar"][l].get("rrfs") is not None]
+        if r_idx:
+            ax.plot(r_idx, [scorecard["radar"][rleads[i]]["rrfs"]["fss20_15"] for i in r_idx], "^:", color="#f97316", lw=2.1, label="RRFS FSS20(15)")
         ax.set_xticks(xr); ax.set_xticklabels([f"{l}\n({scorecard['radar'][l]['valid_utc']})" for l in rleads], fontsize=8.0)
-        ax.legend(fontsize=8.5)
+        ax.legend(fontsize=8.2)
     ax.set_ylabel("FSS20 (≥15 dBZ)")
     ax.set_title("(b) Radar Shield FSS20 (≥15 dBZ) vs MRMS")
     ax.grid(alpha=0.25)
@@ -654,52 +715,80 @@ def plot_dashboard(scorecard: dict, out_png: Path, *, version_label: str = "v5.4
     qkeys = list(scorecard["qpf"].keys())
     if qkeys:
         xq = np.arange(len(qkeys))
-        wq = 0.19
-        ax.bar(xq - 1.5 * wq, [scorecard["qpf"][k]["echo"]["fss20_1mm"] for k in qkeys], wq, color="#2563eb", label="ECHO ≥1 mm")
         qh_idx = [i for i, k in enumerate(qkeys) if scorecard["qpf"][k].get("hrrr") is not None]
-        if qh_idx:
-            ax.bar(np.asarray(qh_idx) - 0.5 * wq, [scorecard["qpf"][qkeys[i]]["hrrr"]["fss20_1mm"] for i in qh_idx], wq, color="#93c5fd", label="HRRR ≥1 mm")
-        ax.bar(xq + 0.5 * wq, [scorecard["qpf"][k]["echo"]["fss20_5mm"] for k in qkeys], wq, color="#0d9488", label="ECHO ≥5 mm")
-        if qh_idx:
-            ax.bar(np.asarray(qh_idx) + 1.5 * wq, [scorecard["qpf"][qkeys[i]]["hrrr"]["fss20_5mm"] for i in qh_idx], wq, color="#99f6e4", label="HRRR ≥5 mm")
+        qr_idx = [i for i, k in enumerate(qkeys) if scorecard["qpf"][k].get("rrfs") is not None]
+        if has_rrfs and qr_idx:
+            wq = 0.13
+            ax.bar(xq - 2.5 * wq, [scorecard["qpf"][k]["echo"]["fss20_1mm"] for k in qkeys], wq, color="#2563eb", label="ECHO ≥1 mm")
+            if qh_idx:
+                ax.bar(np.asarray(qh_idx) - 1.5 * wq, [scorecard["qpf"][qkeys[i]]["hrrr"]["fss20_1mm"] for i in qh_idx], wq, color="#93c5fd", label="HRRR ≥1 mm")
+            ax.bar(np.asarray(qr_idx) - 0.5 * wq, [scorecard["qpf"][qkeys[i]]["rrfs"]["fss20_1mm"] for i in qr_idx], wq, color="#fdba74", label="RRFS ≥1 mm")
+            ax.bar(xq + 0.5 * wq, [scorecard["qpf"][k]["echo"]["fss20_5mm"] for k in qkeys], wq, color="#0d9488", label="ECHO ≥5 mm")
+            if qh_idx:
+                ax.bar(np.asarray(qh_idx) + 1.5 * wq, [scorecard["qpf"][qkeys[i]]["hrrr"]["fss20_5mm"] for i in qh_idx], wq, color="#99f6e4", label="HRRR ≥5 mm")
+            ax.bar(np.asarray(qr_idx) + 2.5 * wq, [scorecard["qpf"][qkeys[i]]["rrfs"]["fss20_5mm"] for i in qr_idx], wq, color="#ea580c", label="RRFS ≥5 mm")
+            ax.legend(fontsize=7.2, ncol=2)
+        else:
+            wq = 0.19
+            ax.bar(xq - 1.5 * wq, [scorecard["qpf"][k]["echo"]["fss20_1mm"] for k in qkeys], wq, color="#2563eb", label="ECHO ≥1 mm")
+            if qh_idx:
+                ax.bar(np.asarray(qh_idx) - 0.5 * wq, [scorecard["qpf"][qkeys[i]]["hrrr"]["fss20_1mm"] for i in qh_idx], wq, color="#93c5fd", label="HRRR ≥1 mm")
+            ax.bar(xq + 0.5 * wq, [scorecard["qpf"][k]["echo"]["fss20_5mm"] for k in qkeys], wq, color="#0d9488", label="ECHO ≥5 mm")
+            if qh_idx:
+                ax.bar(np.asarray(qh_idx) + 1.5 * wq, [scorecard["qpf"][qkeys[i]]["hrrr"]["fss20_5mm"] for i in qh_idx], wq, color="#99f6e4", label="HRRR ≥5 mm")
+            ax.legend(fontsize=8.0, ncol=2)
         ax.set_xticks(xq); ax.set_xticklabels(qkeys, fontsize=8.0)
-        ax.legend(fontsize=8.0, ncol=2)
     ax.set_ylabel("QPF FSS20")
     ax.set_title("(c) Precipitation QPF vs MRMS QPE")
     ax.grid(axis="y", alpha=0.25)
 
-    def _plot_sfc_pair(ax_i, vname: str, color_e: str, color_h: str, lbl_e: str, lbl_h: str, marker_e: str = "o-", marker_h: str = "s--") -> None:
+    def _plot_sfc_trio(
+        ax_i,
+        vname: str,
+        color_e: str,
+        color_h: str,
+        color_r: str,
+        lbl_e: str,
+        lbl_h: str,
+        lbl_r: str,
+        marker_e: str = "o-",
+        marker_h: str = "s--",
+        marker_r: str = "^:",
+    ) -> None:
         e_idx = [i for i, l in enumerate(leads) if vname in scorecard["surface"][l] and scorecard["surface"][l][vname].get("echo") is not None]
         h_idx = [i for i, l in enumerate(leads) if vname in scorecard["surface"][l] and scorecard["surface"][l][vname].get("hrrr") is not None]
+        r_idx = [i for i, l in enumerate(leads) if vname in scorecard["surface"][l] and scorecard["surface"][l][vname].get("rrfs") is not None]
         if e_idx:
             ax_i.plot(e_idx, [scorecard["surface"][leads[i]][vname]["echo"]["rmse"] for i in e_idx], marker_e, color=color_e, lw=2.3, label=lbl_e)
         if h_idx:
             ax_i.plot(h_idx, [scorecard["surface"][leads[i]][vname]["hrrr"]["rmse"] for i in h_idx], marker_h, color=color_h, lw=2.0, label=lbl_h)
+        if r_idx:
+            ax_i.plot(r_idx, [scorecard["surface"][leads[i]][vname]["rrfs"]["rmse"] for i in r_idx], marker_r, color=color_r, lw=2.1, label=lbl_r)
 
     # (d) T2m RMSE
     ax = axes[1, 0]
-    _plot_sfc_pair(ax, "T2m", "#2563eb", "#0f172a", f"ECHO {version_label} T2m RMSE", "HRRR T2m RMSE")
+    _plot_sfc_trio(ax, "T2m", "#2563eb", "#0f172a", "#f97316", f"ECHO {version_label} T2m RMSE", "HRRR T2m RMSE", "RRFS T2m RMSE")
     ax.set_xticks(x); ax.set_xticklabels(lbls, fontsize=8.0)
     ax.set_ylabel("Blind T2m RMSE (K)")
-    ax.set_title("(d) Blind Surface T2m RMSE (f003–f018 vs HRRR + Extended)")
-    ax.legend(fontsize=8.5); ax.grid(alpha=0.25)
+    ax.set_title(f"(d) Blind Surface T2m RMSE ({'vs HRRR & RRFS' if has_rrfs else 'f003–f018 vs HRRR + Extended'})")
+    ax.legend(fontsize=8.2); ax.grid(alpha=0.25)
 
     # (e) Q2m RMSE
     ax = axes[1, 1]
-    _plot_sfc_pair(ax, "Q2m", "#059669", "#0f172a", f"ECHO {version_label} Q2m RMSE", "HRRR Q2m RMSE")
+    _plot_sfc_trio(ax, "Q2m", "#059669", "#0f172a", "#f97316", f"ECHO {version_label} Q2m RMSE", "HRRR Q2m RMSE", "RRFS Q2m RMSE")
     ax.set_xticks(x); ax.set_xticklabels(lbls, fontsize=8.0)
     ax.set_ylabel("Blind Q2m RMSE (g/kg)")
     ax.set_title("(e) Blind Surface Q2m RMSE")
-    ax.legend(fontsize=8.5); ax.grid(alpha=0.25)
+    ax.legend(fontsize=8.2); ax.grid(alpha=0.25)
 
     # (f) 10 m Winds RMSE
     ax = axes[1, 2]
-    _plot_sfc_pair(ax, "U10m", "#2563eb", "#93c5fd", "ECHO U10m", "HRRR U10m", "o-", "o--")
-    _plot_sfc_pair(ax, "V10m", "#7c3aed", "#c4b5fd", "ECHO V10m", "HRRR V10m", "s-", "s--")
+    _plot_sfc_trio(ax, "U10m", "#2563eb", "#93c5fd", "#f97316", "ECHO U10m", "HRRR U10m", "RRFS U10m", "o-", "o--", "^:")
+    _plot_sfc_trio(ax, "V10m", "#7c3aed", "#c4b5fd", "#dc2626", "ECHO V10m", "HRRR V10m", "RRFS V10m", "s-", "s--", "v:")
     ax.set_xticks(x); ax.set_xticklabels(lbls, fontsize=8.0)
     ax.set_ylabel("10 m Wind RMSE (m/s)")
     ax.set_title("(f) Blind 10 m Wind RMSE (U10m & V10m)")
-    ax.legend(fontsize=8.0, ncol=2); ax.grid(alpha=0.25)
+    ax.legend(fontsize=7.6, ncol=2); ax.grid(alpha=0.25)
 
     fig.tight_layout(rect=[0, 0, 1, 0.955])
     fig.savefig(out_png, dpi=160)
@@ -716,6 +805,7 @@ def main() -> int:
     ap.add_argument("--leads", default="3,6,9,12,15,18", help="Comma-separated forecast leads in hours (supports >18h extended leads too)")
     ap.add_argument("--extended-leads", default="", help="Optional extra extended leads beyond HRRR 18h limit (e.g. 21,24,27,30,32)")
     ap.add_argument("--version-label", default="v5.4.4", help="ECHO version label for console & dashboard headers (default: v5.4.4)")
+    ap.add_argument("--no-rrfs", action="store_true", help="Skip operational NOAA RRFS 3 km comparison (score vs HRRR only)")
     ap.add_argument("--cache-dir", required=True)
     ap.add_argument("--out-json", required=True)
     ap.add_argument("--out-png", required=True)
@@ -798,27 +888,37 @@ def main() -> int:
         dx_km = max(0.5, dlat_km)
     dist_to_land_km = (distance_transform_edt(land < 0.5) * dx_km).astype(np.float32)
 
-    # Fetch HRRR for requested leads within HRRR's forecast horizon (off-synoptic t03z stops at f18;
-    # synoptic 00/06/12/18Z run to f48). Extended leads beyond HRRR's limit are scored ECHO-only vs live MADIS/MRMS!
+    # Fetch HRRR & operational RRFS for requested leads within their forecast horizons (off-synoptic t03z
+    # stops at f18; synoptic 00/06/12/18Z run to f48 HRRR / f60 RRFS).
     hrrr_max_lead = 48 if (init_utc.hour % 6 == 0) else 18
+    rrfs_max_lead = 60 if (init_utc.hour % 6 == 0) else 18
     hrrr_data: dict[int, dict[str, np.ndarray]] = {}
+    rrfs_data: dict[int, dict[str, np.ndarray]] = {}
     for l in leads:
-        if l > hrrr_max_lead:
-            continue
-        hd = read_hrrr_vars(init_utc, l, cache_dir)
-        if hd is not None:
-            hrrr_data[l] = hd
-            print(f"[v53-score] Loaded HRRR {init_utc.strftime('t%Hz')} f{l:02d}", flush=True)
+        if l <= hrrr_max_lead:
+            hd = read_hrrr_vars(init_utc, l, cache_dir)
+            if hd is not None:
+                hrrr_data[l] = hd
+                print(f"[v53-score] Loaded HRRR {init_utc.strftime('t%Hz')} f{l:02d}", flush=True)
+        if (not args.no_rrfs) and l <= rrfs_max_lead:
+            try:
+                rd = read_rrfs_vars(init_utc, l, cache_dir)
+            except Exception as exc:
+                print(f"[v53-score] Note: RRFS {init_utc.strftime('t%Hz')} f{l:02d} unavailable ({exc})", flush=True)
+                rd = None
+            if rd is not None:
+                rrfs_data[l] = rd
+                print(f"[v53-score] Loaded RRFS {init_utc.strftime('t%Hz')} f{l:02d}", flush=True)
 
-    ext_only_leads = [l for l in leads if l not in hrrr_data]
+    ext_only_leads = [l for l in leads if (l not in hrrr_data and l not in rrfs_data)]
     if ext_only_leads:
         print(
-            f"[v53-score] Extended ECHO-only leads (beyond HRRR {init_utc.strftime('t%Hz')} f{hrrr_max_lead:02d}): "
+            f"[v53-score] Extended ECHO-only leads (beyond HRRR/RRFS {init_utc.strftime('t%Hz')}): "
             f"{[f'f{l:03d}' for l in ext_only_leads]} -> scoring vs live blind MADIS/SWOB & MRMS",
             flush=True,
         )
 
-    # Sub-box of ECHO inside CONUS HRRR bounds for fast radar/QPF regridding
+    # Sub-box of ECHO inside CONUS HRRR/RRFS bounds for fast radar/QPF regridding
     in_hrrr_box = (lat >= 23.0) & (lat <= 50.0) & (lon >= -126.0) & (lon <= -66.0)
     ys, xs = np.where(in_hrrr_box)
     y0b, y1b = int(ys.min()), int(ys.max()) + 1
@@ -840,6 +940,17 @@ def main() -> int:
     else:
         print("[v53-score] Warning: No HRRR files available; running ECHO-only verification over CONUS box.", flush=True)
         common_mask = in_hrrr_box[y0b:y1b, x0b:x1b]
+
+    r_tree = None
+    idx_r: np.ndarray | None = None
+    if rrfs_data:
+        ref_r = next(iter(rrfs_data.values()))
+        r_lat, r_lon = ref_r["lat"], ref_r["lon"]
+        r_tree = cKDTree(ll_to_xyz(r_lat.ravel(), r_lon.ravel()))
+        d_r, idx_r = r_tree.query(ll_to_xyz(lat_b.ravel(), lon_b.ravel()))
+        idx_r = idx_r.reshape(lat_b.shape)
+        if not hrrr_data:
+            common_mask = (d_r.reshape(lat_b.shape) < 0.0012)
     print(f"[v53-score] Common CONUS verification box: {lat_b.shape[0]}x{lat_b.shape[1]} ({int(common_mask.sum()):,} cells)", flush=True)
 
     scorecard = {
@@ -849,6 +960,7 @@ def main() -> int:
             "common_cells": int(common_mask.sum()),
             "leads": leads,
             "hrrr_leads": sorted(hrrr_data.keys()),
+            "rrfs_leads": sorted(rrfs_data.keys()),
             "extended_echo_only_leads": ext_only_leads,
         },
         "radar": {},
@@ -856,7 +968,7 @@ def main() -> int:
         "surface": {},
     }
 
-    # 1) Composite Reflectivity vs MRMS (f003-f018 head-to-head vs HRRR + f021-f032 ECHO-only vs MRMS)
+    # 1) Composite Reflectivity vs MRMS (head-to-head vs HRRR & RRFS + extended ECHO-only vs MRMS)
     print("\n=== 1. COMPOSITE REFLECTIVITY vs NOAA MRMS ===", flush=True)
     for l in leads:
         vutc = init_utc + timedelta(hours=l)
@@ -869,33 +981,41 @@ def main() -> int:
         e35_20, ef35, _ = fss_and_fbi(echo_b, obs_b, 35.0, 5, common_mask)
         e35_40, _, _ = fss_and_fbi(echo_b, obs_b, 35.0, 10, common_mask)
         k = f"f{l:03d}"
+        h_rec = None
         if l in hrrr_data and "refc" in hrrr_data[l] and idx_h is not None:
             hrrr_b = hrrr_data[l]["refc"].ravel()[idx_h]
             h15, hf15, _ = fss_and_fbi(hrrr_b, obs_b, 15.0, 5, common_mask)
             h35_20, hf35, _ = fss_and_fbi(hrrr_b, obs_b, 35.0, 5, common_mask)
             h35_40, _, _ = fss_and_fbi(hrrr_b, obs_b, 35.0, 10, common_mask)
-            scorecard["radar"][k] = {
-                "valid_utc": vutc.strftime("%HZ"),
-                "echo": {"fss20_15": round(e15, 4), "fbi15": round(ef15, 2), "fss20_35": round(e35_20, 4), "fss40_35": round(e35_40, 4), "fbi35": round(ef35, 2)},
-                "hrrr": {"fss20_15": round(h15, 4), "fbi15": round(hf15, 2), "fss20_35": round(h35_20, 4), "fss40_35": round(h35_40, 4), "fbi35": round(hf35, 2)},
-            }
-            print(
-                f"  {k} ({vutc.strftime('%HZ')}) | FSS20(15): ECHO {e15:.4f} vs HRRR {h15:.4f} | "
-                f"FSS40(35): ECHO {e35_40:.4f} (FBI {ef35:.2f}) vs HRRR {h35_40:.4f} (FBI {hf35:.2f})",
-                flush=True,
-            )
-        else:
-            scorecard["radar"][k] = {
-                "valid_utc": vutc.strftime("%HZ"),
-                "echo": {"fss20_15": round(e15, 4), "fbi15": round(ef15, 2), "fss20_35": round(e35_20, 4), "fss40_35": round(e35_40, 4), "fbi35": round(ef35, 2)},
-                "hrrr": None,
-                "echo_only": True,
-            }
-            print(
-                f"  {k} ({vutc.strftime('%HZ')}) | FSS20(15): ECHO {e15:.4f} vs HRRR   N/A  | "
-                f"FSS40(35): ECHO {e35_40:.4f} (FBI {ef35:.2f}) vs HRRR   N/A   [ECHO-only extended]",
-                flush=True,
-            )
+            h_rec = {"fss20_15": round(h15, 4), "fbi15": round(hf15, 2), "fss20_35": round(h35_20, 4), "fss40_35": round(h35_40, 4), "fbi35": round(hf35, 2)}
+        r_rec = None
+        if l in rrfs_data and "refc" in rrfs_data[l] and idx_r is not None:
+            rrfs_b = rrfs_data[l]["refc"].ravel()[idx_r]
+            r15, rf15, _ = fss_and_fbi(rrfs_b, obs_b, 15.0, 5, common_mask)
+            r35_20, rf35, _ = fss_and_fbi(rrfs_b, obs_b, 35.0, 5, common_mask)
+            r35_40, _, _ = fss_and_fbi(rrfs_b, obs_b, 35.0, 10, common_mask)
+            r_rec = {"fss20_15": round(r15, 4), "fbi15": round(rf15, 2), "fss20_35": round(r35_20, 4), "fss40_35": round(r35_40, 4), "fbi35": round(rf35, 2)}
+
+        rec_rad: dict[str, Any] = {
+            "valid_utc": vutc.strftime("%HZ"),
+            "echo": {"fss20_15": round(e15, 4), "fbi15": round(ef15, 2), "fss20_35": round(e35_20, 4), "fss40_35": round(e35_40, 4), "fbi35": round(ef35, 2)},
+            "hrrr": h_rec,
+            "rrfs": r_rec,
+        }
+        if h_rec is None and r_rec is None:
+            rec_rad["echo_only"] = True
+        scorecard["radar"][k] = rec_rad
+
+        h15_s = f"{h_rec['fss20_15']:.4f}" if h_rec else "  N/A "
+        h40_s = f"{h_rec['fss40_35']:.4f} (FBI {h_rec['fbi35']:.2f})" if h_rec else "  N/A  "
+        r15_s = f" vs RRFS {r_rec['fss20_15']:.4f}" if r_rec else ""
+        r40_s = f" vs RRFS {r_rec['fss40_35']:.4f} (FBI {r_rec['fbi35']:.2f})" if r_rec else ""
+        ext_s = " [ECHO-only extended]" if (h_rec is None and r_rec is None) else ""
+        print(
+            f"  {k} ({vutc.strftime('%HZ')}) | FSS20(15): ECHO {e15:.4f} vs HRRR {h15_s}{r15_s} | "
+            f"FSS40(35): ECHO {e35_40:.4f} (FBI {ef35:.2f}) vs HRRR {h40_s}{r40_s}{ext_s}",
+            flush=True,
+        )
 
     # 2) QPF vs MRMS MultiSensor QPE (00-06h, 06-12h, 12-18h, 00-18h + extended windows >18h)
     print("\n=== 2. CONUS QPF vs NOAA MRMS QPE ===", flush=True)
@@ -943,34 +1063,49 @@ def main() -> int:
             and w1 in hrrr_data and "tp" in hrrr_data[w1]
             and (w0 == 0 or (w0 in hrrr_data and "tp" in hrrr_data[w0]))
         )
+        has_rrfs_q = (
+            idx_r is not None
+            and w1 in rrfs_data and "tp" in rrfs_data[w1]
+            and (w0 == 0 or (w0 in rrfs_data and "tp" in rrfs_data[w0]))
+        )
+        h_qrec = None
         if has_hrrr_q:
             h_acc = hrrr_data[w1]["tp"].ravel()[idx_h] - (hrrr_data[w0]["tp"].ravel()[idx_h] if w0 > 0 else 0.0)
             h1, hf1, he1 = fss_and_fbi(h_acc, obs_acc, 1.0, 5, valid_q)
             h5, hf5, he5 = fss_and_fbi(h_acc, obs_acc, 5.0, 5, valid_q)
             h10, _, _ = fss_and_fbi(h_acc, obs_acc, 10.0, 5, valid_q)
-            scorecard["qpf"][wk] = {
-                "echo": {"fss20_1mm": round(e1, 4), "ets1": round(ee1, 3), "fbi1": round(ef1, 2), "fss20_5mm": round(e5, 4), "ets5": round(ee5, 3), "fbi5": round(ef5, 2), "fss20_10mm": round(e10, 4)},
-                "hrrr": {"fss20_1mm": round(h1, 4), "ets1": round(he1, 3), "fbi1": round(hf1, 2), "fss20_5mm": round(h5, 4), "ets5": round(he5, 3), "fbi5": round(hf5, 2), "fss20_10mm": round(h10, 4)},
-            }
-            print(
-                f"  {wk} | 1mm FSS20: ECHO {e1:.4f} vs HRRR {h1:.4f} | "
-                f"5mm FSS20: ECHO {e5:.4f} (FBI {ef5:.2f}) vs HRRR {h5:.4f} (FBI {hf5:.2f})",
-                flush=True,
-            )
-        else:
-            scorecard["qpf"][wk] = {
-                "echo": {"fss20_1mm": round(e1, 4), "ets1": round(ee1, 3), "fbi1": round(ef1, 2), "fss20_5mm": round(e5, 4), "ets5": round(ee5, 3), "fbi5": round(ef5, 2), "fss20_10mm": round(e10, 4)},
-                "hrrr": None,
-                "echo_only": True,
-            }
-            print(
-                f"  {wk} | 1mm FSS20: ECHO {e1:.4f} vs HRRR   N/A  | "
-                f"5mm FSS20: ECHO {e5:.4f} (FBI {ef5:.2f}) vs HRRR   N/A   [ECHO-only extended]",
-                flush=True,
-            )
+            h_qrec = {"fss20_1mm": round(h1, 4), "ets1": round(he1, 3), "fbi1": round(hf1, 2), "fss20_5mm": round(h5, 4), "ets5": round(he5, 3), "fbi5": round(hf5, 2), "fss20_10mm": round(h10, 4)}
+        r_qrec = None
+        if has_rrfs_q:
+            r_acc = rrfs_data[w1]["tp"].ravel()[idx_r] - (rrfs_data[w0]["tp"].ravel()[idx_r] if w0 > 0 else 0.0)
+            r1, rf1, re1 = fss_and_fbi(r_acc, obs_acc, 1.0, 5, valid_q)
+            r5, rf5, re5 = fss_and_fbi(r_acc, obs_acc, 5.0, 5, valid_q)
+            r10, _, _ = fss_and_fbi(r_acc, obs_acc, 10.0, 5, valid_q)
+            r_qrec = {"fss20_1mm": round(r1, 4), "ets1": round(re1, 3), "fbi1": round(rf1, 2), "fss20_5mm": round(r5, 4), "ets5": round(re5, 3), "fbi5": round(rf5, 2), "fss20_10mm": round(r10, 4)}
 
-    # 3) Blind Surface METAR/SWOB/Buoy Verification (head-to-head vs HRRR + extended ECHO-only vs MADIS/SWOB)
-    print(f"\n=== 3. BLIND SURFACE VERIFICATION (ECHO {args.version_label} vs HRRR + Extended MADIS/SWOB) ===", flush=True)
+        rec_qpf: dict[str, Any] = {
+            "echo": {"fss20_1mm": round(e1, 4), "ets1": round(ee1, 3), "fbi1": round(ef1, 2), "fss20_5mm": round(e5, 4), "ets5": round(ee5, 3), "fbi5": round(ef5, 2), "fss20_10mm": round(e10, 4)},
+            "hrrr": h_qrec,
+            "rrfs": r_qrec,
+        }
+        if h_qrec is None and r_qrec is None:
+            rec_qpf["echo_only"] = True
+        scorecard["qpf"][wk] = rec_qpf
+
+        h1_s = f"{h_qrec['fss20_1mm']:.4f}" if h_qrec else "  N/A "
+        h5_s = f"{h_qrec['fss20_5mm']:.4f} (FBI {h_qrec['fbi5']:.2f})" if h_qrec else "  N/A  "
+        r1_s = f" vs RRFS {r_qrec['fss20_1mm']:.4f}" if r_qrec else ""
+        r5_s = f" vs RRFS {r_qrec['fss20_5mm']:.4f} (FBI {r_qrec['fbi5']:.2f})" if r_qrec else ""
+        ext_s = " [ECHO-only extended]" if (h_qrec is None and r_qrec is None) else ""
+        print(
+            f"  {wk} | 1mm FSS20: ECHO {e1:.4f} vs HRRR {h1_s}{r1_s} | "
+            f"5mm FSS20: ECHO {e5:.4f} (FBI {ef5:.2f}) vs HRRR {h5_s}{r5_s}{ext_s}",
+            flush=True,
+        )
+
+    # 3) Blind Surface METAR/SWOB/Buoy Verification (head-to-head vs HRRR & RRFS + extended ECHO-only vs MADIS/SWOB)
+    vs_sfc_hdr = "HRRR & RRFS" if rrfs_data else "HRRR"
+    print(f"\n=== 3. BLIND SURFACE VERIFICATION (ECHO {args.version_label} vs {vs_sfc_hdr} + Extended MADIS/SWOB) ===", flush=True)
     bbox_conus = (float(lat_b.min()), float(lon_b.min()), float(lat_b.max()), float(lon_b.max()))
     for l in leads:
         vutc = init_utc + timedelta(hours=l)
@@ -1013,9 +1148,10 @@ def main() -> int:
             continue
         k = f"f{l:03d}"
         has_hrrr_lead = l in hrrr_data
+        has_rrfs_lead = l in rrfs_data
         scorecard["surface"][k] = {
             "valid_utc": vutc.strftime("%HZ"),
-            "echo_only": (not has_hrrr_lead),
+            "echo_only": (not has_hrrr_lead and not has_rrfs_lead),
             "us_madis_missing": us_madis_missing,
         }
         idx_e = lead_to_idx[l]
@@ -1031,7 +1167,13 @@ def main() -> int:
             "U10m": hrrr_data[l].get("u10m") if has_hrrr_lead else None,
             "V10m": hrrr_data[l].get("v10m") if has_hrrr_lead else None,
         }
-        hdr_sfx = "" if has_hrrr_lead else " [ECHO-only extended vs live MADIS/SWOB]"
+        r_fields = {
+            "T2m": rrfs_data[l].get("t2m") if has_rrfs_lead else None,
+            "Q2m": rrfs_data[l].get("q2m") if has_rrfs_lead else None,
+            "U10m": rrfs_data[l].get("u10m") if has_rrfs_lead else None,
+            "V10m": rrfs_data[l].get("v10m") if has_rrfs_lead else None,
+        }
+        hdr_sfx = "" if (has_hrrr_lead or has_rrfs_lead) else " [ECHO-only extended vs live MADIS/SWOB]"
         print(f"--- {k} (valid {vutc.strftime('%HZ')}){hdr_sfx} ---", flush=True)
         for vname in ("T2m", "Q2m", "U10m", "V10m"):
             vr = [r for r in rows if r["type"] == vname and np.isfinite(r["value"])]
@@ -1056,34 +1198,63 @@ def main() -> int:
                 if h_tree is not None:
                     dh, _ = h_tree.query(ll_to_xyz(la, lo))
                     ok &= (dh < 0.0012)
+
+            rv = None
+            ok_r = None
+            if r_fields[vname] is not None and r_tree is not None:
+                dr, ir = r_tree.query(ll_to_xyz(la, lo))
+                rv = r_fields[vname].ravel()[ir]
+                if hv is None and h_tree is None:
+                    ok &= (dr < 0.0012)
+                ok_r = ok & (dr < 0.0012) & np.isfinite(rv) & (np.abs(rv - ov) < lim)
             if ok.sum() < 20:
                 continue
             de = ev[ok] - ov[ok]
             e_rmse, e_bias = float(np.sqrt(np.mean(de ** 2))), float(np.mean(de))
+            r_rec_v = None
+            if rv is not None and ok_r is not None and ok_r.sum() >= 20:
+                dr_err = rv[ok_r] - ov[ok_r]
+                r_rmse, r_bias = float(np.sqrt(np.mean(dr_err ** 2))), float(np.mean(dr_err))
+                r_rec_v = {"rmse": round(r_rmse, 3), "bias": round(r_bias, 3)}
             if hv is not None:
                 dh_err = hv[ok] - ov[ok]
                 h_rmse, h_bias = float(np.sqrt(np.mean(dh_err ** 2))), float(np.mean(dh_err))
-                scorecard["surface"][k][vname] = {
+                v_entry: dict[str, Any] = {
                     "n": int(ok.sum()),
                     "echo": {"rmse": round(e_rmse, 3), "bias": round(e_bias, 3)},
                     "hrrr": {"rmse": round(h_rmse, 3), "bias": round(h_bias, 3)},
                     "delta_rmse": round(e_rmse - h_rmse, 3),
                 }
-                tag = "ECHO WIN!" if e_rmse < h_rmse else "HRRR"
+                if r_rec_v is not None:
+                    v_entry["rrfs"] = r_rec_v
+                    v_entry["delta_rmse_rrfs"] = round(e_rmse - r_rec_v["rmse"], 3)
+                scorecard["surface"][k][vname] = v_entry
+                rrfs_str = f" vs RRFS {r_rec_v['rmse']:.3f} ({r_rec_v['bias']:+.3f})" if r_rec_v is not None else ""
+                if r_rec_v is not None:
+                    best_m = min(("ECHO", e_rmse), ("HRRR", h_rmse), ("RRFS", r_rec_v["rmse"]), key=lambda t: t[1])[0]
+                    tag = "ECHO WIN!" if best_m == "ECHO" else best_m
+                else:
+                    tag = "ECHO WIN!" if e_rmse < h_rmse else "HRRR"
                 print(
-                    f"  {vname:4s} (n={int(ok.sum()):4d}) | ECHO {e_rmse:.3f} ({e_bias:+.3f}) vs HRRR {h_rmse:.3f} ({h_bias:+.3f}) | {e_rmse - h_rmse:+.3f} ({tag})",
+                    f"  {vname:4s} (n={int(ok.sum()):4d}) | ECHO {e_rmse:.3f} ({e_bias:+.3f}) vs HRRR {h_rmse:.3f} ({h_bias:+.3f}){rrfs_str} | dH={e_rmse - h_rmse:+.3f} ({tag})",
                     flush=True,
                 )
             else:
-                scorecard["surface"][k][vname] = {
+                v_entry = {
                     "n": int(ok.sum()),
                     "echo": {"rmse": round(e_rmse, 3), "bias": round(e_bias, 3)},
                     "hrrr": None,
                     "delta_rmse": None,
-                    "echo_only": True,
                 }
+                if r_rec_v is not None:
+                    v_entry["rrfs"] = r_rec_v
+                    v_entry["delta_rmse_rrfs"] = round(e_rmse - r_rec_v["rmse"], 3)
+                else:
+                    v_entry["echo_only"] = True
+                scorecard["surface"][k][vname] = v_entry
+                rrfs_str = f" vs RRFS {r_rec_v['rmse']:.3f} ({r_rec_v['bias']:+.3f})" if r_rec_v is not None else " | [ECHO-only extended]"
                 print(
-                    f"  {vname:4s} (n={int(ok.sum()):4d}) | ECHO {e_rmse:.3f} ({e_bias:+.3f}) vs HRRR   N/A (   N/A) | [ECHO-only extended]",
+                    f"  {vname:4s} (n={int(ok.sum()):4d}) | ECHO {e_rmse:.3f} ({e_bias:+.3f}) vs HRRR   N/A (   N/A){rrfs_str}",
                     flush=True,
                 )
             if vname == "T2m":

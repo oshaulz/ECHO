@@ -139,6 +139,7 @@ class TestScoreMadisMissingWarning(unittest.TestCase):
                 mock.patch.dict(sys.modules, mod_patches),
                 mock.patch.object(sys, "argv", argv),
                 mock.patch.object(score_mod, "read_hrrr_vars", return_value=None),
+                mock.patch.object(score_mod, "read_rrfs_vars", return_value=None),
                 mock.patch.object(score_mod, "fetch_mrms_field", return_value=None),
                 mock.patch.object(score_mod, "plot_dashboard", return_value=None),
                 contextlib.redirect_stdout(buf),
