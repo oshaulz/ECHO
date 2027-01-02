@@ -1333,12 +1333,7 @@ def main() -> int:
         c_c = c_land & (lon_s >= -105.0) & (lon_s < -90.0)
         c_w = c_land & (lon_s < -105.0)
 
-        h_in_conus = (
-            (h_lat >= 25.0) & (h_lat <= 49.0) & (h_lon >= -124.0) & (h_lon <= -68.0)
-            if (h_lat is not None and h_lon is not None)
-            else None
-        )
-        # Map HRRR grid onto ECHO subsampled CONUS grid once for Simpson-free [NOSNOW_COMMON] intersection
+        # Map HRRR grid onto ECHO subsampled CONUS grid once for domain-clipped SEB & [NOSNOW_COMMON] intersection
         idx_hs: np.ndarray | None = None
         in_h_s: np.ndarray | None = None
         if h_tree is not None:
@@ -1436,64 +1431,64 @@ def main() -> int:
                 flush=True,
             )
 
+            c_land_cmp = (c_land & in_h_s) if in_h_s is not None else c_land
+            c_e_cmp = c_land_cmp & (lon_s >= -90.0)
+            c_c_cmp = c_land_cmp & (lon_s >= -105.0) & (lon_s < -90.0)
+            c_w_cmp = c_land_cmp & (lon_s < -105.0)
+            c_snow_cmp = c_land_cmp & (swe_s >= np.float32(1.0))
+            c_nosnow_cmp = c_land_cmp & (swe_s < np.float32(1.0))
             e_reg = {
-                "all_land": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_land),
-                "east": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_e),
-                "cent": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_c),
-                "west": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_w),
-                "snow": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_snow),
-                "nosnow": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_nosnow),
+                "all_land": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_land_cmp),
+                "east": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_e_cmp),
+                "cent": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_c_cmp),
+                "west": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_w_cmp),
+                "snow": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_snow_cmp),
+                "nosnow": _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_nosnow_cmp),
             }
             h_reg: dict[str, dict[str, float | None]] = {}
             hs = hrrr_seb_by_lead.get(l)
-            f_snow_e_pct = round(100.0 * float(np.sum(c_snow)) / max(1, int(np.sum(c_land))), 2)
+            f_snow_e_pct = round(100.0 * float(np.sum(c_snow_cmp)) / max(1, int(np.sum(c_land_cmp))), 2)
             f_snow_h_pct: float | None = None
             f_ns_common_pct: float | None = None
-            if hs is not None and h_in_conus is not None and h_lat is not None and h_lon is not None:
+            if hs is not None and h_lat is not None and h_lon is not None and idx_hs is not None and in_h_s is not None:
                 hlm = hs.get("land")
-                if hlm is not None and hlm.shape == h_lat.shape:
-                    h_land = h_in_conus & (hlm >= np.float32(0.5))
-                else:
-                    h_land = h_in_conus
-                h_e = h_land & (h_lon >= -90.0)
-                h_c = h_land & (h_lon >= -105.0) & (h_lon < -90.0)
-                h_w = h_land & (h_lon < -105.0)
                 hswe = hs.get("swe")
-                h_snow = h_land & (hswe >= np.float32(1.0)) if hswe is not None else np.zeros_like(h_land)
-                h_nosnow = h_land & (hswe < np.float32(1.0)) if hswe is not None else h_land
                 ht2k = hs.get("t2m")
                 ht2c = (ht2k - np.float32(273.15)) if ht2k is not None else None
                 hts_t2 = (hs["t_skin"] - ht2k) if ("t_skin" in hs and ht2k is not None) else None
 
-                # Intersected [NOSNOW_COMMON] mask on identical ECHO subsampled CONUS pixels (zero Simpson's Paradox!)
-                h_land_on_e = (_sample_hrrr_on_s(hlm) >= np.float32(0.5)) if (hlm is not None and hlm.shape == h_lat.shape and idx_hs is not None) else None
+                # Clip HRRR SEB & snow footprint to the overlapping ECHO+HRRR CONUS domain so regional
+                # domains (e.g. ne_pacific_2km, southern_plains_2km) never average out-of-domain states.
+                in_conus_common = in_conus_e & in_h_s
+                h_land_on_e = (_sample_hrrr_on_s(hlm) >= np.float32(0.5)) if (hlm is not None and hlm.shape == h_lat.shape) else None
                 h_swe_on_e = _sample_hrrr_on_s(hswe)
-                c_ns_common, f_snow_e_pct, _, f_ns_common_pct = compute_common_snowfree_mask(
-                    c_land, swe_s, h_land_on_e, h_swe_on_e, in_common_domain=in_h_s,
-                )
-                f_snow_h_pct = (
-                    round(100.0 * float(np.sum(h_snow)) / max(1, int(np.sum(h_land))), 2)
-                    if hswe is not None
-                    else None
+                h_land_s = in_conus_common & (h_land_on_e if h_land_on_e is not None else True)
+                h_e_s = h_land_s & (lon_s >= -90.0)
+                h_c_s = h_land_s & (lon_s >= -105.0) & (lon_s < -90.0)
+                h_w_s = h_land_s & (lon_s < -105.0)
+                h_snow_s = h_land_s & (h_swe_on_e >= np.float32(1.0)) if h_swe_on_e is not None else np.zeros_like(h_land_s)
+                h_nosnow_s = h_land_s & (h_swe_on_e < np.float32(1.0)) if h_swe_on_e is not None else h_land_s
+
+                c_ns_common, f_snow_e_pct, f_snow_h_pct, f_ns_common_pct = compute_common_snowfree_mask(
+                    c_land_cmp, swe_s, h_land_on_e, h_swe_on_e, in_common_domain=in_conus_common,
                 )
                 e_reg["nosnow_common"] = _seb_stats(swd, hfx, lhfx, pblh, t2c, q2g, ts_t2, c_ns_common)
+
+                h_dswrf_s = _sample_hrrr_on_s(hs.get("dswrf"))
+                h_hfx_s = _sample_hrrr_on_s(hs.get("hfx"))
+                h_lhfx_s = _sample_hrrr_on_s(hs.get("lhfx"))
+                h_pblh_s = _sample_hrrr_on_s(hs.get("pblh"))
+                h_t2c_s = _sample_hrrr_on_s(ht2c)
+                h_q2m_s = _sample_hrrr_on_s(hs.get("q2m"))
+                h_ts_t2_s = _sample_hrrr_on_s(hts_t2)
                 h_reg = {
-                    "all_land": _seb_stats(hs.get("dswrf"), hs.get("hfx"), hs.get("lhfx"), hs.get("pblh"), ht2c, hs.get("q2m"), hts_t2, h_land),
-                    "east": _seb_stats(hs.get("dswrf"), hs.get("hfx"), hs.get("lhfx"), hs.get("pblh"), ht2c, hs.get("q2m"), hts_t2, h_e),
-                    "cent": _seb_stats(hs.get("dswrf"), hs.get("hfx"), hs.get("lhfx"), hs.get("pblh"), ht2c, hs.get("q2m"), hts_t2, h_c),
-                    "west": _seb_stats(hs.get("dswrf"), hs.get("hfx"), hs.get("lhfx"), hs.get("pblh"), ht2c, hs.get("q2m"), hts_t2, h_w),
-                    "snow": _seb_stats(hs.get("dswrf"), hs.get("hfx"), hs.get("lhfx"), hs.get("pblh"), ht2c, hs.get("q2m"), hts_t2, h_snow),
-                    "nosnow": _seb_stats(hs.get("dswrf"), hs.get("hfx"), hs.get("lhfx"), hs.get("pblh"), ht2c, hs.get("q2m"), hts_t2, h_nosnow),
-                    "nosnow_common": _seb_stats(
-                        _sample_hrrr_on_s(hs.get("dswrf")),
-                        _sample_hrrr_on_s(hs.get("hfx")),
-                        _sample_hrrr_on_s(hs.get("lhfx")),
-                        _sample_hrrr_on_s(hs.get("pblh")),
-                        _sample_hrrr_on_s(ht2c),
-                        _sample_hrrr_on_s(hs.get("q2m")),
-                        _sample_hrrr_on_s(hts_t2),
-                        c_ns_common,
-                    ),
+                    "all_land": _seb_stats(h_dswrf_s, h_hfx_s, h_lhfx_s, h_pblh_s, h_t2c_s, h_q2m_s, h_ts_t2_s, h_land_s),
+                    "east": _seb_stats(h_dswrf_s, h_hfx_s, h_lhfx_s, h_pblh_s, h_t2c_s, h_q2m_s, h_ts_t2_s, h_e_s),
+                    "cent": _seb_stats(h_dswrf_s, h_hfx_s, h_lhfx_s, h_pblh_s, h_t2c_s, h_q2m_s, h_ts_t2_s, h_c_s),
+                    "west": _seb_stats(h_dswrf_s, h_hfx_s, h_lhfx_s, h_pblh_s, h_t2c_s, h_q2m_s, h_ts_t2_s, h_w_s),
+                    "snow": _seb_stats(h_dswrf_s, h_hfx_s, h_lhfx_s, h_pblh_s, h_t2c_s, h_q2m_s, h_ts_t2_s, h_snow_s),
+                    "nosnow": _seb_stats(h_dswrf_s, h_hfx_s, h_lhfx_s, h_pblh_s, h_t2c_s, h_q2m_s, h_ts_t2_s, h_nosnow_s),
+                    "nosnow_common": _seb_stats(h_dswrf_s, h_hfx_s, h_lhfx_s, h_pblh_s, h_t2c_s, h_q2m_s, h_ts_t2_s, c_ns_common),
                 }
             else:
                 e_reg["nosnow_common"] = e_reg["nosnow"]

@@ -560,6 +560,151 @@ class TestV544ScriptsAndNotebook(unittest.TestCase):
         score_src = (REPO_ROOT / "scripts" / "colab_v53_score_vs_hrrr.py").read_text(encoding="utf-8")
         self.assertIn('"--no-rrfs"', score_src)
 
+    def test_colab_v53_score_seb_clips_hrrr_to_echo_domain(self) -> None:
+        """Verify Section 4B HRRR snow footprint and SEB averages clip to the overlapping ECHO CONUS domain."""
+        import types
+
+        # Build a West-only ECHO domain (lon -120..-108) where 50% of land is snow-covered,
+        # and a full-CONUS HRRR grid (lon -120..-72) that matches ECHO in the West (50% snow, T2m=-5 C)
+        # but is completely snow-free & warm (+15 C) in the East (outside ECHO).
+        ny_e, nx_e = 16, 16
+        lat_e, lon_e = np.meshgrid(
+            np.linspace(34.0, 46.0, ny_e, dtype=np.float32),
+            np.linspace(-120.0, -108.0, nx_e, dtype=np.float32),
+            indexing="ij",
+        )
+        e_swe = np.where(lat_e >= 40.0, 20.0, 0.0).astype(np.float32)
+
+        ny_h, nx_h = 16, 64
+        lat_h, lon_h = np.meshgrid(
+            np.linspace(34.0, 46.0, ny_h, dtype=np.float32),
+            np.linspace(-120.0, -72.0, nx_h, dtype=np.float32),
+            indexing="ij",
+        )
+        h_swe = np.where((lon_h <= -107.5) & (lat_h >= 40.0), 20.0, 0.0).astype(np.float32)
+        h_t2k = np.where(lon_h <= -107.5, 268.15, 288.15).astype(np.float32)
+        h_dswrf = np.where(lon_h <= -107.5, 100.0, 400.0).astype(np.float32)
+
+        class _FakeH5File:
+            def __init__(self) -> None:
+                self.attrs = {"dx": 2000.0}
+                self._d = {
+                    "lat": lat_e,
+                    "lon": lon_e,
+                    "land_mask": np.ones((ny_e, nx_e), dtype=np.float32),
+                    "time_s": np.array([0.0, 3 * 3600.0], dtype=np.float64),
+                    "t2m_mean": np.full((2, ny_e, nx_e), 268.15, dtype=np.float32),
+                    "q2m_mean": np.full((2, ny_e, nx_e), 0.002, dtype=np.float32),
+                    "u10m_mean": np.zeros((2, ny_e, nx_e), dtype=np.float32),
+                    "v10m_mean": np.zeros((2, ny_e, nx_e), dtype=np.float32),
+                    "dbz_comp_mean": np.zeros((2, ny_e, nx_e), dtype=np.float32),
+                    "hfx_mean": np.full((2, ny_e, nx_e), -20.0, dtype=np.float32),
+                    "lhfx_mean": np.full((2, ny_e, nx_e), 5.0, dtype=np.float32),
+                    "pblh_mean": np.full((2, ny_e, nx_e), 200.0, dtype=np.float32),
+                    "sw_down_mean": np.full((2, ny_e, nx_e), 100.0, dtype=np.float32),
+                    "t_skin_mean": np.full((2, ny_e, nx_e), 266.15, dtype=np.float32),
+                    "snow_swe_mean": np.stack([e_swe, e_swe], axis=0),
+                }
+
+            def __contains__(self, k: str) -> bool:
+                return k in self._d
+
+            def __getitem__(self, k: str):
+                return self._d[k]
+
+            def close(self) -> None:
+                pass
+
+        class _FakeKDTree:
+            def __init__(self, pts: np.ndarray) -> None:
+                self._pts = np.asarray(pts, dtype=np.float64)
+
+            def query(self, q: np.ndarray):
+                q = np.asarray(q, dtype=np.float64)
+                d2 = np.sum((q[:, None, :] - self._pts[None, :, :]) ** 2, axis=2)
+                idx = np.argmin(d2, axis=1)
+                dist = np.sqrt(d2[np.arange(len(q)), idx])
+                return dist, idx
+
+        fake_h5py = types.ModuleType("h5py")
+        fake_h5py.File = lambda *a, **kw: _FakeH5File()  # type: ignore[attr-defined]
+        fake_scipy = types.ModuleType("scipy")
+        fake_ndimage = types.ModuleType("scipy.ndimage")
+        fake_ndimage.distance_transform_edt = lambda m: np.zeros_like(m, dtype=np.float32)  # type: ignore[attr-defined]
+        fake_spatial = types.ModuleType("scipy.spatial")
+        fake_spatial.cKDTree = _FakeKDTree  # type: ignore[attr-defined]
+        fake_scipy.ndimage = fake_ndimage  # type: ignore[attr-defined]
+        fake_scipy.spatial = fake_spatial  # type: ignore[attr-defined]
+        fake_fetch_obs = types.ModuleType("fetch_obs")
+        fake_fetch_obs.fetch_eccc_swob = lambda *a, **kw: []  # type: ignore[attr-defined]
+        fake_fetch_obs.fetch_madis_obs = lambda *a, **kw: []  # type: ignore[attr-defined]
+
+        hrrr_sfc = {
+            "lat": lat_h,
+            "lon": lon_h,
+            "refc": np.zeros((ny_h, nx_h), dtype=np.float32),
+            "t2m": h_t2k,
+            "q2m": np.full((ny_h, nx_h), 2.0, dtype=np.float32),
+            "u10m": np.zeros((ny_h, nx_h), dtype=np.float32),
+            "v10m": np.zeros((ny_h, nx_h), dtype=np.float32),
+            "tp": np.zeros((ny_h, nx_h), dtype=np.float32),
+        }
+        hrrr_seb = {
+            "land": np.ones((ny_h, nx_h), dtype=np.float32),
+            "swe": h_swe,
+            "t2m": h_t2k,
+            "t_skin": h_t2k - np.float32(2.0),
+            "dswrf": h_dswrf,
+            "hfx": np.full((ny_h, nx_h), -20.0, dtype=np.float32),
+            "lhfx": np.full((ny_h, nx_h), 5.0, dtype=np.float32),
+            "pblh": np.full((ny_h, nx_h), 200.0, dtype=np.float32),
+            "q2m": np.full((ny_h, nx_h), 2.0, dtype=np.float32),
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_json = root / "sc.json"
+            argv = [
+                "colab_v53_score_vs_hrrr.py",
+                "--repo-root", str(REPO_ROOT),
+                "--forecast-nc", str(root / "dummy.nc"),
+                "--init-utc", "2026-12-28T03:00:00Z",
+                "--domain", "ne_pacific_2km",
+                "--leads", "3",
+                "--no-rrfs",
+                "--cache-dir", str(root / "cache"),
+                "--out-json", str(out_json),
+                "--out-png", str(root / "dash.png"),
+            ]
+            mod_patches = {
+                "h5py": fake_h5py,
+                "scipy": fake_scipy,
+                "scipy.ndimage": fake_ndimage,
+                "scipy.spatial": fake_spatial,
+                "fetch_obs": fake_fetch_obs,
+            }
+            with (
+                mock.patch.dict(sys.modules, mod_patches),
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(score_mod, "read_hrrr_vars", return_value=hrrr_sfc),
+                mock.patch.object(score_mod, "fetch_hrrr_seb_hour", return_value=hrrr_seb),
+                mock.patch.object(score_mod, "fetch_mrms_field", return_value=None),
+                mock.patch.object(score_mod, "plot_dashboard", return_value=None),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = score_mod.main()
+            self.assertEqual(rc, 0)
+            sc = json.loads(out_json.read_text(encoding="utf-8"))
+            seb = sc["seb_vs_hrrr"]["f003"]
+            # Without domain clipping, HRRR full-CONUS f_snow would be ~12.5% and T2m ~+10 C!
+            # With domain clipping to ECHO's West domain, both models match identically (50%, -5.0 C, 100 W/m2).
+            self.assertAlmostEqual(seb["f_snow_echo_pct"], 50.0, places=1)
+            self.assertAlmostEqual(seb["f_snow_hrrr_pct"], 50.0, places=1)
+            self.assertAlmostEqual(seb["f_nosnow_common_pct"], 50.0, places=1)
+            self.assertAlmostEqual(seb["hrrr"]["all_land"]["t2m_c"], -5.0, places=2)
+            self.assertAlmostEqual(seb["hrrr"]["all_land"]["sw_dn"], 100.0, places=1)
+            self.assertIsNone(seb["hrrr"]["east"]["t2m_c"])
+
     def test_echo_v544_colab_notebook_json_ast_and_invariants(self) -> None:
         """Validate scripts/echo_v544_colab.ipynb JSON, AST/undefined names, 0 H100, v540 cache reuse & CLI wiring."""
         nb_path = REPO_ROOT / "scripts" / "echo_v544_colab.ipynb"
