@@ -112,6 +112,7 @@ add_library(echo_core STATIC
     src/io/radar_lh_iau.cpp
     src/io/dual_res_envar.cpp
     src/io/coarse_ensemble_stepper.cpp
+    src/io/cloud_soil_da.cpp
 )
 
 target_include_directories(echo_core

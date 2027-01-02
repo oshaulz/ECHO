@@ -422,132 +422,17 @@ public:
                           const FfslSettings& cfg_in = FfslSettings{});
 
     // Centered vertical gradient gz(u)
-    template <typename GzView>
-    void apply_grad_z(const FfslView3D<double>& u, const GzView& gz) const {
-        const int ny_l = ny, nx_l = nx, nz_l = nz;
-        using GzT = typename GzView::non_const_value_type;
-        auto v_zs = z_s;
-        Kokkos::parallel_for(
-            "ffsl3d.grad_z",
-            make_ffsl_policy_2d(ny_l, nx_l),
-            KOKKOS_LAMBDA(int j, int i) {
-                if (nz_l <= 1) {
-                    gz(j, i, 0) = GzT(0);
-                    return;
-                }
-                gz(j, i, 0) = static_cast<GzT>((u(j, i, 1) - u(j, i, 0)) * helm_inv_dz_c(v_zs, j, i, 0, nz_l));
-                for (int k = 1; k < nz_l - 1; ++k) {
-                    gz(j, i, k) = static_cast<GzT>((u(j, i, k + 1) - u(j, i, k - 1)) * helm_inv_dz_c(v_zs, j, i, k, nz_l));
-                }
-                gz(j, i, nz_l - 1) = static_cast<GzT>((u(j, i, nz_l - 1) - u(j, i, nz_l - 2)) * helm_inv_dz_c(v_zs, j, i, nz_l - 1, nz_l));
-            });
-    }
+    void apply_grad_z(const FfslView3D<double>& u, const FfslView3D<float>& gz) const;
+    void apply_grad_z(const FfslView3D<double>& u, const FfslView3D<double>& gz) const;
 
     // Exact discrete adjoint gz^T(f) added into out
     void apply_grad_z_adj(const FfslView3D<double>& f, const FfslView3D<double>& out) const;
 
     // Exact-adjoint SPD weak-form 3D SLEVE Helmholtz operator: out = H_SLEVE * u
-    // Fused 2-pass register-resident implementation (computes zx/zy inline from z_s!)
-    template <typename GzView>
     void apply_H_with_gz(const FfslView3D<double>& u, const FfslView3D<double>& out,
-                         const GzView& gz) const {
-        const int ny_l = ny, nx_l = nx, nz_l = nz;
-        const bool per_x = periodic_x;
-        const bool per_y = periodic_y;
-        const double inv_dx = 1.0 / dx;
-        const double inv_dy = 1.0 / dy;
-
-        auto v_zs  = z_s;
-        auto v_wm  = wm;
-        auto v_wv  = wv;
-        auto v_wxf = wxf;
-        auto v_wyf = wyf;
-
-        // Pass 1: Centered vertical gradient gz(u)
-        apply_grad_z(u, gz);
-
-        // Pass 2: Fused inline horizontal fluxes + divergence + mass + vertical elliptic + grad_z_adj
-        Kokkos::parallel_for(
-            "ffsl3d.H_fused",
-            make_ffsl_policy_2d(ny_l, nx_l),
-            KOKKOS_LAMBDA(int j, int i) {
-                const int im = (i == 0) ? (nx_l - 1) : (i - 1);
-                const int ip = (i + 1 == nx_l) ? 0 : (i + 1);
-                const int jm = (j == 0) ? (ny_l - 1) : (j - 1);
-                const int jp = (j + 1 == ny_l) ? 0 : (j + 1);
-                const bool has_e = per_x || (i < nx_l - 1);
-                const bool has_w = per_x || (i > 0);
-                const bool has_n = per_y || (j < ny_l - 1);
-                const bool has_s = per_y || (j > 0);
-
-                double val_prev = 0.0;
-                double f_prev   = 0.0;
-                double fv_prev  = 0.0;
-
-                for (int k = 0; k < nz_l; ++k) {
-                    const double u_c  = u(j, i, k);
-                    const double z_c  = static_cast<double>(v_zs(j, i, k));
-                    const double gz_c = static_cast<double>(gz(j, i, k));
-
-                    double fx_e = 0.0, fx_w = 0.0, fy_n = 0.0, fy_s = 0.0;
-                    double zx_e = 0.0, zx_w = 0.0, zy_n = 0.0, zy_s = 0.0;
-
-                    if (has_e) {
-                        zx_e = (static_cast<double>(v_zs(j, ip, k)) - z_c) * inv_dx;
-                        const double du_dx = (u(j, ip, k) - u_c) * inv_dx -
-                                             zx_e * 0.5 * (gz_c + static_cast<double>(gz(j, ip, k)));
-                        fx_e = static_cast<double>(v_wxf(j, i, k)) * du_dx;
-                    }
-                    if (has_w) {
-                        zx_w = (z_c - static_cast<double>(v_zs(j, im, k))) * inv_dx;
-                        const double du_dx = (u_c - u(j, im, k)) * inv_dx -
-                                             zx_w * 0.5 * (static_cast<double>(gz(j, im, k)) + gz_c);
-                        fx_w = static_cast<double>(v_wxf(j, im, k)) * du_dx;
-                    }
-                    if (has_n) {
-                        zy_n = (static_cast<double>(v_zs(jp, i, k)) - z_c) * inv_dy;
-                        const double du_dy = (u(jp, i, k) - u_c) * inv_dy -
-                                             zy_n * 0.5 * (gz_c + static_cast<double>(gz(jp, i, k)));
-                        fy_n = static_cast<double>(v_wyf(j, i, k)) * du_dy;
-                    }
-                    if (has_s) {
-                        zy_s = (z_c - static_cast<double>(v_zs(jm, i, k))) * inv_dy;
-                        const double du_dy = (u_c - u(jm, i, k)) * inv_dy -
-                                             zy_s * 0.5 * (static_cast<double>(gz(jm, i, k)) + gz_c);
-                        fy_s = static_cast<double>(v_wyf(jm, i, k)) * du_dy;
-                    }
-
-                    const double base_k = static_cast<double>(v_wm(j, i, k)) * u_c +
-                                          (fx_w - fx_e) * inv_dx +
-                                          (fy_s - fy_n) * inv_dy;
-
-                    if (nz_l <= 1) {
-                        out(j, i, 0) = base_k;
-                        return;
-                    }
-
-                    const double zf_k   = -0.5 * (zx_e * fx_e + zx_w * fx_w + zy_n * fy_n + zy_s * fy_s);
-                    const double fk     = zf_k * helm_inv_dz_c(v_zs, j, i, k, nz_l);
-                    const double fv_cur = (k < nz_l - 1)
-                                              ? (static_cast<double>(v_wv(j, i, k)) * (u(j, i, k + 1) - u_c))
-                                              : 0.0;
-
-                    double val_k = base_k + fv_prev - fv_cur;
-                    if (k == 0) {
-                        val_k -= fk;
-                    } else {
-                        out(j, i, k - 1) = val_prev - fk;
-                        val_k += f_prev;
-                        if (k == nz_l - 1) {
-                            out(j, i, k) = val_k + fk;
-                        }
-                    }
-                    val_prev = val_k;
-                    f_prev   = fk;
-                    fv_prev  = fv_cur;
-                }
-            });
-    }
+                         const FfslView3D<float>& gz) const;
+    void apply_H_with_gz(const FfslView3D<double>& u, const FfslView3D<double>& out,
+                         const FfslView3D<double>& gz) const;
 
     void apply_H(const FfslView3D<double>& u, const FfslView3D<double>& out) const {
         FfslView3D<double> gz_d("ffsl3d.apply_H_gz_d", ny, nx, nz);
@@ -2421,156 +2306,12 @@ public:
     }
 
     // Single-pass fused ||rhs - H_SLEVE * u||_2 using precomputed gz = grad_z(u)
-    // (eliminates apply_grad_z, tmp write, zx_xf/zy_yf reads, cheb_final_res, and norm3d!)
-    template <typename GzView>
     double compute_H_res_norm_fused(const FfslView3D<double>& rhs,
                                     const FfslView3D<double>& u,
-                                    const GzView& gz) const {
-        const int ny_l = ny, nx_l = nx, nz_l = nz;
-        const bool per_x = periodic_x;
-        const bool per_y = periodic_y;
-        const double inv_dx = 1.0 / dx;
-        const double inv_dy = 1.0 / dy;
-
-        auto v_zs  = z_s;
-        auto v_wm  = wm;
-        auto v_wv  = wv;
-        auto v_wxf = wxf;
-        auto v_wyf = wyf;
-
-        double sum_sq = 0.0;
-        Kokkos::parallel_reduce(
-            "ffsl3d.H_final_res_norm",
-            make_ffsl_policy_2d(ny_l, nx_l),
-            KOKKOS_LAMBDA(int j, int i, double& lsum) {
-                const int im = (i == 0) ? (nx_l - 1) : (i - 1);
-                const int ip = (i + 1 == nx_l) ? 0 : (i + 1);
-                const int jm = (j == 0) ? (ny_l - 1) : (j - 1);
-                const int jp = (j + 1 == ny_l) ? 0 : (j + 1);
-                const bool has_e = per_x || (i < nx_l - 1);
-                const bool has_w = per_x || (i > 0);
-                const bool has_n = per_y || (j < ny_l - 1);
-                const bool has_s = per_y || (j > 0);
-
-                const bool ana = v_zs.use_analytic;
-                const float h1_c = ana ? v_zs.h1_2d(j, i) : 0.0f;
-                const float h2_c = ana ? v_zs.h2_2d(j, i) : 0.0f;
-                const float h1_e = (ana && has_e) ? v_zs.h1_2d(j, ip) : h1_c;
-                const float h2_e = (ana && has_e) ? v_zs.h2_2d(j, ip) : h2_c;
-                const float h1_w = (ana && has_w) ? v_zs.h1_2d(j, im) : h1_c;
-                const float h2_w = (ana && has_w) ? v_zs.h2_2d(j, im) : h2_c;
-                const float h1_n = (ana && has_n) ? v_zs.h1_2d(jp, i) : h1_c;
-                const float h2_n = (ana && has_n) ? v_zs.h2_2d(jp, i) : h2_c;
-                const float h1_s = (ana && has_s) ? v_zs.h1_2d(jm, i) : h1_c;
-                const float h2_s = (ana && has_s) ? v_zs.h2_2d(jm, i) : h2_c;
-                const bool flat_e = ana && (h1_e == h1_c) && (h2_e == h2_c);
-                const bool flat_w = ana && (h1_w == h1_c) && (h2_w == h2_c);
-                const bool flat_n = ana && (h1_n == h1_c) && (h2_n == h2_c);
-                const bool flat_s = ana && (h1_s == h1_c) && (h2_s == h2_c);
-                const bool any_slope = (!ana) || (!flat_e && has_e) || (!flat_w && has_w) ||
-                                       (!flat_n && has_n) || (!flat_s && has_s);
-
-                double val_prev = 0.0;
-                double f_prev   = 0.0;
-                double fv_prev  = 0.0;
-
-                double z_prev = 0.0;
-                double z_cur  = static_cast<double>(ana ? v_zs.eval_col(h1_c, h2_c, 0) : v_zs.fallback(j, i, 0));
-                double z_next = (nz_l > 1) ? static_cast<double>(ana ? v_zs.eval_col(h1_c, h2_c, 1) : v_zs.fallback(j, i, 1)) : z_cur;
-                double u_cur  = u(j, i, 0);
-                double u_next = (nz_l > 1) ? u(j, i, 1) : 0.0;
-
-                for (int k = 0; k < nz_l; ++k) {
-                    const double u_c  = u_cur;
-                    const double gz_c = any_slope ? static_cast<double>(gz(j, i, k)) : 0.0;
-
-                    double fx_e = 0.0, fx_w = 0.0, fy_n = 0.0, fy_s = 0.0;
-                    double zx_e = 0.0, zx_w = 0.0, zy_n = 0.0, zy_s = 0.0;
-
-                    if (has_e) {
-                        double du_dx = (u(j, ip, k) - u_c) * inv_dx;
-                        if (!flat_e) {
-                            zx_e = (static_cast<double>(v_zs(j, ip, k)) - z_cur) * inv_dx;
-                            du_dx -= zx_e * 0.5 * (gz_c + static_cast<double>(gz(j, ip, k)));
-                        }
-                        fx_e = static_cast<double>(v_wxf(j, i, k)) * du_dx;
-                    }
-                    if (has_w) {
-                        double du_dx = (u_c - u(j, im, k)) * inv_dx;
-                        if (!flat_w) {
-                            zx_w = (z_cur - static_cast<double>(v_zs(j, im, k))) * inv_dx;
-                            du_dx -= zx_w * 0.5 * (static_cast<double>(gz(j, im, k)) + gz_c);
-                        }
-                        fx_w = static_cast<double>(v_wxf(j, im, k)) * du_dx;
-                    }
-                    if (has_n) {
-                        double du_dy = (u(jp, i, k) - u_c) * inv_dy;
-                        if (!flat_n) {
-                            zy_n = (static_cast<double>(v_zs(jp, i, k)) - z_cur) * inv_dy;
-                            du_dy -= zy_n * 0.5 * (gz_c + static_cast<double>(gz(jp, i, k)));
-                        }
-                        fy_n = static_cast<double>(v_wyf(j, i, k)) * du_dy;
-                    }
-                    if (has_s) {
-                        double du_dy = (u_c - u(jm, i, k)) * inv_dy;
-                        if (!flat_s) {
-                            zy_s = (z_cur - static_cast<double>(v_zs(jm, i, k))) * inv_dy;
-                            du_dy -= zy_s * 0.5 * (static_cast<double>(gz(jm, i, k)) + gz_c);
-                        }
-                        fy_s = static_cast<double>(v_wyf(jm, i, k)) * du_dy;
-                    }
-
-                    const double base_k = static_cast<double>(v_wm(j, i, k)) * u_c +
-                                          (fx_w - fx_e) * inv_dx +
-                                          (fy_s - fy_n) * inv_dy;
-
-                    if (nz_l <= 1) {
-                        const double r0 = rhs(j, i, 0) - base_k;
-                        lsum += r0 * r0;
-                        return;
-                    }
-
-                    double fk = 0.0;
-                    if (any_slope) {
-                        const double inv_dzc = (k == 0)
-                                                   ? (1.0 / (z_next - z_cur))
-                                                   : ((k == nz_l - 1) ? (1.0 / (z_cur - z_prev))
-                                                                      : (1.0 / (z_next - z_prev)));
-                        const double zf_k = -0.5 * (zx_e * fx_e + zx_w * fx_w + zy_n * fy_n + zy_s * fy_s);
-                        fk = zf_k * inv_dzc;
-                    }
-                    const double fv_cur = (k < nz_l - 1)
-                                              ? (static_cast<double>(v_wv(j, i, k)) * (u_next - u_c))
-                                              : 0.0;
-
-                    double val_k = base_k + fv_prev - fv_cur;
-                    if (k == 0) {
-                        val_k -= fk;
-                    } else {
-                        const double r_prev = rhs(j, i, k - 1) - (val_prev - fk);
-                        lsum += r_prev * r_prev;
-                        val_k += f_prev;
-                        if (k == nz_l - 1) {
-                            const double r_last = rhs(j, i, k) - (val_k + fk);
-                            lsum += r_last * r_last;
-                        }
-                    }
-
-                    val_prev = val_k;
-                    f_prev   = fk;
-                    fv_prev  = fv_cur;
-
-                    z_prev = z_cur;
-                    z_cur  = z_next;
-                    if (k + 2 < nz_l) z_next = static_cast<double>(v_zs(j, i, k + 2));
-                    u_cur = u_next;
-                    if (k + 2 < nz_l) u_next = u(j, i, k + 2);
-                }
-            },
-            sum_sq);
-        if (!std::isfinite(sum_sq)) return std::numeric_limits<double>::quiet_NaN();
-        return std::sqrt(sum_sq > 0.0 ? sum_sq : 0.0);
-    }
+                                    const FfslView3D<float>& gz) const;
+    double compute_H_res_norm_fused(const FfslView3D<double>& rhs,
+                                    const FfslView3D<double>& u,
+                                    const FfslView3D<double>& gz) const;
 
     // Zero-VRAM BF16 aliasing of BOTH loc_rhs (start of s_tmp) and loc_u (END of s_tmp):
     //   - During local Chebyshev: loc_rhs [0, N*n_loc) and loc_u [2*N*nz - N*n_loc, 2*N*nz) never overlap!
@@ -2602,18 +2343,7 @@ public:
                      bool fp16_local = true, bool use_bf16_wmma = true) const;
 
     // Helper dot product and L2 norm on FfslView3D<double>
-    double dot3d(const FfslView3D<double>& a, const FfslView3D<double>& b) const {
-        const int ny_l = ny, nx_l = nx, nz_l = nz;
-        double sum = 0.0;
-        Kokkos::parallel_reduce(
-            "ffsl3d.dot",
-            make_ffsl_policy_3d(ny_l, nx_l, nz_l),
-            KOKKOS_LAMBDA(int j, int i, int k, double& lsum) {
-                lsum += a(j, i, k) * b(j, i, k);
-            },
-            sum);
-        return sum;
-    }
+    double dot3d(const FfslView3D<double>& a, const FfslView3D<double>& b) const;
 
     double norm3d(const FfslView3D<double>& a) const {
         const double s = dot3d(a, a);

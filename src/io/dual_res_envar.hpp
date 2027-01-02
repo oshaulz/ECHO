@@ -370,27 +370,7 @@ struct DualResFieldSet {
     int nx() const { return f3d.extent_int(3); }
 };
 
-inline double dot_field_set(const DualResFieldSet& a, const DualResFieldSet& b) {
-    const int nz = a.nz(), ny = a.ny(), nx = a.nx();
-    auto af = a.f3d; auto bf = b.f3d;
-    auto ap = a.psfc; auto bp = b.psfc;
-    double s3 = 0.0, s2 = 0.0;
-    Kokkos::parallel_reduce(
-        "dualres.dot_f3d",
-        make_policy_4d({0, 0, 0, 0}, {kNumVars3D, nz, ny, nx}),
-        KOKKOS_LAMBDA(int c, int k, int j, int i, double& acc) {
-            acc += af(c, k, j, i) * bf(c, k, j, i);
-        },
-        s3);
-    Kokkos::parallel_reduce(
-        "dualres.dot_psfc",
-        detail::make_dualres_policy_2d(ny, nx),
-        KOKKOS_LAMBDA(int j, int i, double& acc) {
-            acc += ap(j, i) * bp(j, i);
-        },
-        s2);
-    return s3 + s2;
-}
+double dot_field_set(const DualResFieldSet& a, const DualResFieldSet& b);
 
 // Coarse-grid ensemble control vector v_ens(n_ens, nz, ny_c, nx_c)
 struct DualResEnsCtrl {
@@ -412,18 +392,7 @@ struct DualResEnsCtrl {
     int nx_c()  const { return v.extent_int(3); }
 };
 
-inline double dot_ens_ctrl(const DualResEnsCtrl& a, const DualResEnsCtrl& b) {
-    auto av = a.v; auto bv = b.v;
-    double s = 0.0;
-    Kokkos::parallel_reduce(
-        "dualres.dot_ctrl",
-        make_policy_4d({0, 0, 0, 0}, {a.n_ens(), a.nz(), a.ny_c(), a.nx_c()}),
-        KOKKOS_LAMBDA(int m, int k, int j, int i, double& acc) {
-            acc += av(m, k, j, i) * bv(m, k, j, i);
-        },
-        s);
-    return s;
-}
+double dot_ens_ctrl(const DualResEnsCtrl& a, const DualResEnsCtrl& b);
 
 // Raw coarse-grid ensemble member container (input to build_perturbations or stepper)
 struct CoarseEnsembleMembers {

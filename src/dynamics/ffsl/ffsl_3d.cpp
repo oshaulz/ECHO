@@ -7,6 +7,140 @@
 
 namespace echo::ffsl {
 
+namespace detail {
+namespace {
+
+template <typename View4DT>
+bool report_first_nan_4d_impl(const char* phase, const char* fname, int step_idx,
+                              int e, int n_ens, int nz, int ny, int nx, int ng, const View4DT& f) {
+    if (f.size() == 0 || nz <= 0 || ny <= 0 || nx <= 0) return false;
+    int64_t min_idx = std::numeric_limits<int64_t>::max();
+    const int64_t ny64 = ny, nx64 = nx;
+    Kokkos::parallel_reduce(
+        "ffsl3d.check_nan_4d",
+        make_policy_3d({0, 0, 0}, {nz, ny, nx}),
+        KOKKOS_LAMBDA(int k, int j, int i, int64_t& lmin) {
+            const double v = static_cast<double>(f(e, k, ng + j, ng + i));
+            if (!Kokkos::isfinite(v)) {
+                const int64_t lin = (static_cast<int64_t>(k) * ny64 + j) * nx64 + i;
+                if (lin < lmin) lmin = lin;
+            }
+        },
+        Kokkos::Min<int64_t>(min_idx));
+    if (min_idx < std::numeric_limits<int64_t>::max()) {
+        const int i = static_cast<int>(min_idx % nx64);
+        const int j = static_cast<int>((min_idx / nx64) % ny64);
+        const int k = static_cast<int>(min_idx / (nx64 * ny64));
+        if (n_ens > 1) {
+            std::printf("[ECHO_CHECK_NAN] step=%d e=%d phase=%s field=%s first(k=%d,j=%d,i=%d)\n",
+                        step_idx, e, phase, fname, k, j, i);
+        } else {
+            std::printf("[ECHO_CHECK_NAN] step=%d phase=%s field=%s first(k=%d,j=%d,i=%d)\n",
+                        step_idx, phase, fname, k, j, i);
+        }
+        std::fflush(stdout);
+        return true;
+    }
+    return false;
+}
+
+template <typename View3DT>
+bool report_first_nan_3d_impl(const char* phase, const char* fname, int step_idx,
+                              int e, int n_ens, int ny, int nx, int nz, const View3DT& f) {
+    if (f.size() == 0 || ny <= 0 || nx <= 0 || nz <= 0) return false;
+    int64_t min_idx = std::numeric_limits<int64_t>::max();
+    const int64_t ny64 = ny, nx64 = nx;
+    Kokkos::parallel_reduce(
+        "ffsl3d.check_nan_3d",
+        make_ffsl_policy_3d(ny, nx, nz),
+        KOKKOS_LAMBDA(int j, int i, int k, int64_t& lmin) {
+            const double v = static_cast<double>(f(j, i, k));
+            if (!Kokkos::isfinite(v)) {
+                const int64_t lin = (static_cast<int64_t>(k) * ny64 + j) * nx64 + i;
+                if (lin < lmin) lmin = lin;
+            }
+        },
+        Kokkos::Min<int64_t>(min_idx));
+    if (min_idx < std::numeric_limits<int64_t>::max()) {
+        const int i = static_cast<int>(min_idx % nx64);
+        const int j = static_cast<int>((min_idx / nx64) % ny64);
+        const int k = static_cast<int>(min_idx / (nx64 * ny64));
+        if (n_ens > 1) {
+            std::printf("[ECHO_CHECK_NAN] step=%d e=%d phase=%s field=%s first(k=%d,j=%d,i=%d)\n",
+                        step_idx, e, phase, fname, k, j, i);
+        } else {
+            std::printf("[ECHO_CHECK_NAN] step=%d phase=%s field=%s first(k=%d,j=%d,i=%d)\n",
+                        step_idx, phase, fname, k, j, i);
+        }
+        std::fflush(stdout);
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+bool report_first_nan_4d(const char* phase, const char* fname, int step_idx,
+                         int e, int n_ens, int nz, int ny, int nx, int ng, const View4D<Real>& f) {
+    return report_first_nan_4d_impl(phase, fname, step_idx, e, n_ens, nz, ny, nx, ng, f);
+}
+
+bool report_first_nan_4d(const char* phase, const char* fname, int step_idx,
+                         int e, int n_ens, int nz, int ny, int nx, int ng, const View4D<double>& f) {
+    return report_first_nan_4d_impl(phase, fname, step_idx, e, n_ens, nz, ny, nx, ng, f);
+}
+
+#if defined(ECHO_USE_BF16_STORAGE) && (ECHO_USE_BF16_STORAGE == 1)
+bool report_first_nan_4d(const char* phase, const char* fname, int step_idx,
+                         int e, int n_ens, int nz, int ny, int nx, int ng, const View4D<StorageReal>& f) {
+    return report_first_nan_4d_impl(phase, fname, step_idx, e, n_ens, nz, ny, nx, ng, f);
+}
+#endif
+
+bool report_first_nan_3d(const char* phase, const char* fname, int step_idx,
+                         int e, int n_ens, int ny, int nx, int nz, const FfslView3D<Real>& f) {
+    return report_first_nan_3d_impl(phase, fname, step_idx, e, n_ens, ny, nx, nz, f);
+}
+
+bool report_first_nan_3d(const char* phase, const char* fname, int step_idx,
+                         int e, int n_ens, int ny, int nx, int nz, const FfslView3D<double>& f) {
+    return report_first_nan_3d_impl(phase, fname, step_idx, e, n_ens, ny, nx, nz, f);
+}
+
+bool report_first_nan_2d(const char* phase, const char* fname, int step_idx,
+                         int e, int n_ens, int ny, int nx, int ng, const View3D<Real>& f) {
+    if (f.size() == 0 || ny <= 0 || nx <= 0) return false;
+    int64_t min_idx = std::numeric_limits<int64_t>::max();
+    const int64_t nx64 = nx;
+    Kokkos::parallel_reduce(
+        "ffsl3d.check_nan_2d",
+        make_ffsl_mixed_policy_2d(ny, nx),
+        KOKKOS_LAMBDA(int j, int i, int64_t& lmin) {
+            const double v = static_cast<double>(f(e, ng + j, ng + i));
+            if (!Kokkos::isfinite(v)) {
+                const int64_t lin = static_cast<int64_t>(j) * nx64 + i;
+                if (lin < lmin) lmin = lin;
+            }
+        },
+        Kokkos::Min<int64_t>(min_idx));
+    if (min_idx < std::numeric_limits<int64_t>::max()) {
+        const int i = static_cast<int>(min_idx % nx64);
+        const int j = static_cast<int>(min_idx / nx64);
+        if (n_ens > 1) {
+            std::printf("[ECHO_CHECK_NAN] step=%d e=%d phase=%s field=%s first(k=0,j=%d,i=%d)\n",
+                        step_idx, e, phase, fname, j, i);
+        } else {
+            std::printf("[ECHO_CHECK_NAN] step=%d phase=%s field=%s first(k=0,j=%d,i=%d)\n",
+                        step_idx, phase, fname, j, i);
+        }
+        std::fflush(stdout);
+        return true;
+    }
+    return false;
+}
+
+}  // namespace detail
+
 using namespace detail;
 
 void Ffsl3DDycore::step(State& state, double dt_override) {
