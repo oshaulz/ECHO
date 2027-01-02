@@ -2015,6 +2015,72 @@ def calibrate_driver_isba_to_usda_soil_moisture(
     return q_out
 
 
+def calibrate_driver_htessel_to_usda_soil_moisture(
+    q_soil: np.ndarray,
+    land_mask: np.ndarray,
+    *,
+    soil_type: np.ndarray | None = None,
+    smap_valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Translate ECMWF H-TESSEL volumetric soil moisture to USDA soil-texture porosity via relative wetness.
+
+    ECMWF H-TESSEL medium soil uses (theta_pwp=0.151, theta_cap=0.347, theta_sat=0.439), so dry
+    desert moisture near H-TESSEL wilting point (0.16..0.19) saturates coarse USDA sand/sandy-loam
+    field capacity (0.16..0.25) if mapped raw. Piecewise-linearly maps relative wetness from
+    H-TESSEL hydraulics onto each cell's USDA (theta_wilt, theta_fc, theta_sat) while leaving
+    water cells and valid SMAP L4 retrievals strictly untouched.
+    """
+    q_arr = np.asarray(q_soil, dtype=np.float32)
+    q_out = q_arr.copy()
+
+    is_3d = q_arr.ndim == 3
+    q2 = q_out[0] if is_3d else q_out
+    land = np.asarray(land_mask, dtype=np.float32) > np.float32(0.01)
+    active = land.copy()
+    if smap_valid_mask is not None:
+        active = active & (~np.asarray(smap_valid_mask, dtype=bool))
+    if not np.any(active):
+        return q_out
+
+    theta_wilt = np.full(q2.shape, 0.10, dtype=np.float32)
+    theta_fc = np.full(q2.shape, 0.36, dtype=np.float32)
+    theta_sat = np.full(q2.shape, 0.485, dtype=np.float32)
+    if soil_type is not None:
+        st_int = np.rint(np.asarray(soil_type, dtype=np.float32)).astype(np.int32)
+        for cid, (tw, tfc, tsat) in _USDA_SOIL_HYDRAULICS.items():
+            m = st_int == cid
+            if np.any(m):
+                theta_wilt[m] = np.float32(tw)
+                theta_fc[m] = np.float32(tfc)
+                theta_sat[m] = np.float32(tsat)
+
+    ht_wilt = np.float32(0.151)
+    ht_fc = np.float32(0.347)
+    ht_sat = np.float32(0.439)
+    ht_span = np.float32(ht_fc - ht_wilt)
+    ht_sup = np.float32(ht_sat - ht_fc)
+    span_fc = (theta_fc - theta_wilt).astype(np.float32)
+    span_sup = (theta_sat - theta_fc).astype(np.float32)
+
+    def _map_layer(layer: np.ndarray) -> np.ndarray:
+        q_pos = np.maximum(np.float32(0.0), layer)
+        q_sub = theta_wilt * (q_pos / ht_wilt)
+        s_mid = np.clip((q_pos - ht_wilt) / ht_span, np.float32(0.0), np.float32(1.0))
+        q_mid = theta_wilt + s_mid * span_fc
+        s_hi = np.clip((q_pos - ht_fc) / ht_sup, np.float32(0.0), np.float32(1.0))
+        q_hi = theta_fc + s_hi * span_sup
+        q_usda = np.where(q_pos <= ht_wilt, q_sub, np.where(q_pos <= ht_fc, q_mid, q_hi))
+        q_usda = np.clip(q_usda, np.float32(0.02), theta_sat).astype(np.float32)
+        return np.where(active & np.isfinite(layer) & (layer > np.float32(0.0)), q_usda, layer).astype(np.float32)
+
+    if is_3d:
+        for k in range(q_out.shape[0]):
+            q_out[k] = _map_layer(q_out[k])
+    else:
+        q_out = _map_layer(q_out)
+    return q_out
+
+
 def regrid_surface_grib_to_echo(
     grib_path: str | Path,
     dst_lat: np.ndarray,

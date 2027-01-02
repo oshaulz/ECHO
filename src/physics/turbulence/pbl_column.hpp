@@ -938,11 +938,10 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
             Real rho_next = col.rho_bar(k + 1);
             Real kh_next  = scr.kh_col(k + 1);
             Real rho_t    = Real(0.5) * (rho_k + rho_next);
-            // Patankar (1980) harmonic interface diffusivity for unstable BLs (wtv0 > 0) prevents
-            // sharp capping inversions (high Kh below, laminar Kh above) from being breached by
-            // arithmetic averaging while remaining ~identical inside smooth mixed layers and keeping
-            // nocturnal stable BLs (wtv0 <= 0) 0-ULP bit-identical!
-            Real kh_t     = (wtv0 > Real(0.0))
+            // Patankar (1980) harmonic interface diffusivity for unstable (wtv0 > 0) and stable
+            // (wtv0 < 0) BLs prevents sharp capping and nocturnal inversions from leaking heat/moisture,
+            // while matching Pass 2b identically for exact zero-flux neutral columns (wtv0 == 0).
+            Real kh_t     = (wtv0 != Real(0.0))
                                 ? ((Real(2.0) * kh_k * kh_next) / Kokkos::max(Real(1.0e-6), kh_k + kh_next))
                                 : (Real(0.5) * (kh_k + kh_next));
             // v5.4.1 PBL-1: Bounded Tennekes/YSU buoyancy + mechanical shear CBL-top inversion entrainment
@@ -1160,15 +1159,11 @@ ECHO_INLINE void step_pbl_scalars_and_tke_column_impl(PBLColumnAccessor& col, Sc
             if (k < k_top_qc) {
                 Real rho_next = col.rho_bar(k + 1);
                 Real kh_next  = scr.kh_col(k + 1);
-                // v5.3.3 P0-R2: Match Pass 2 Patankar (1980) harmonic kh_t for unstable BLs (wtv0 > 0)
-                // so qc/nc do not leak across sharp stratus caps while keeping nocturnal SBLs (wtv0 <= 0)
-                // exact 0-ULP bit-identical!
-                Real g_t = (wtv0 > Real(0.0))
-                               ? ((Real(0.5) * (rho_k + rho_next)) *
-                                  ((Real(2.0) * kh_k * kh_next) / Kokkos::max(Real(1.0e-6), kh_k + kh_next)) /
-                                  Kokkos::max(Real(1.0), col.dz_w(k + 1)))
-                               : (Real(0.25) * (rho_k + rho_next) * (kh_k + kh_next) /
-                                  Kokkos::max(Real(1.0), col.dz_w(k + 1)));
+                // Match Pass 2 Patankar (1980) harmonic kh_t identically across all stability regimes.
+                const Real kh_t = (wtv0 != Real(0.0))
+                                      ? ((Real(2.0) * kh_k * kh_next) / Kokkos::max(Real(1.0e-6), kh_k + kh_next))
+                                      : (Real(0.5) * (kh_k + kh_next));
+                Real g_t = Real(0.5) * (rho_k + rho_next) * kh_t / Kokkos::max(Real(1.0), col.dz_w(k + 1));
                 c_k_mat = -dt_r * g_t * inv_cap;
                 g_prev  = g_t;
                 rho_k   = rho_next;

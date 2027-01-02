@@ -2061,6 +2061,381 @@ void test_poly_planck_masuda_and_mw_allsky_qr() {
     }
 }
 
+void test_varbc_mw_bias_recovery_and_cold_abi_deferral() {
+    std::cout << "\n=== [8] MW VarBC +18 K Bias Recovery, ATMS k_o2 / Terrain Screen & Cold-Start ABI VarBC ===\n";
+    using MW = echo::sat::MicrowaveSounderOp;
+
+    // 8A. US Standard Atmosphere ATMS-5 (ch=2) & ATMS-6 (ch=3) k_o2 calibration check
+    {
+        const int nz = 60;
+        const double z_top = 32000.0, stretch = 2.0;
+        std::vector<double> zw(nz + 1), T(nz), qv(nz), qc(nz, 0.0), qi(nz, 0.0), qr(nz, 0.0),
+                            P_pa(nz), pf(nz), am(nz), dz_m(nz);
+        for (int k = 0; k <= nz; ++k) {
+            const double eta = static_cast<double>(k) / static_cast<double>(nz);
+            zw[k] = z_top * (eta + (stretch - 1.0) * eta * eta) / stretch;
+        }
+        double P = 101325.0;
+        for (int k = 0; k < nz; ++k) {
+            const double zc = 0.5 * (zw[k] + zw[k + 1]);
+            const double dz = zw[k + 1] - zw[k];
+            const double Tk = (zc < 11000.0) ? (288.15 - 0.0065 * zc)
+                            : (zc < 20000.0) ? 216.65
+                                             : (216.65 + 0.001 * (zc - 20000.0));
+            const double Pm = P * std::exp(-echo::phys::g * (0.5 * dz) / (echo::phys::Rd * Tk));
+            P *= std::exp(-echo::phys::g * dz / (echo::phys::Rd * Tk));
+            dz_m[k] = dz;
+            P_pa[k] = Pm;
+            pf[k]   = Pm / 100000.0;
+            T[k]    = Tk;
+            qv[k]   = (zc < 12000.0) ? (0.008 * std::exp(-zc / 2500.0)) : 3.0e-6;
+            am[k]   = (Pm / (echo::phys::Rd * Tk)) * dz;
+        }
+        auto nadir_tau_and_wf = [&](int ch, double& tau_out, double& wf_p_hpa_out) {
+            const auto sp = MW::get_channel_spec(ch);
+            std::vector<double> taus(nz, 0.0);
+            tau_out = 0.0;
+            for (int k = 0; k < nz; ++k) {
+                double Te = 0.0, tr = 0.0, em = 0.0, re = 0.0;
+                MW::eval_layer_optics_allsky(sp, 1.0, T[k], qv[k], 0.0, 0.0, 0.0, pf[k], am[k], Te, tr, em, re);
+                taus[k] = -std::log(std::max(1.0e-18, tr));
+                tau_out += taus[k];
+            }
+            double acc = 0.0, max_wf = -1.0;
+            int kp = 0;
+            for (int k = nz - 1; k >= 0; --k) {
+                const double tr_abv = std::exp(-acc);
+                acc += taus[k];
+                const double dlnp = echo::phys::g * dz_m[k] / (echo::phys::Rd * T[k]);
+                const double wf = tr_abv * (1.0 - std::exp(-taus[k])) / dlnp;
+                if (wf > max_wf) {
+                    max_wf = wf;
+                    kp = k;
+                }
+            }
+            wf_p_hpa_out = P_pa[kp] / 100.0;
+        };
+        double tau2 = 0.0, wf2 = 0.0, tau3 = 0.0, wf3 = 0.0;
+        nadir_tau_and_wf(2, tau2, wf2);
+        nadir_tau_and_wf(3, tau3, wf3);
+        const double tb3_oc = MW::eval_column_tb_allsky(
+            3, nz, T.data(), qv.data(), qc.data(), qi.data(), qr.data(), pf.data(), am.data(), 288.15, 0.0, 6.0, 0.0);
+        check_cond(tau2 >= 0.95 && tau2 <= 1.25 &&
+                   tau3 >= 2.05 && tau3 <= 2.50 &&
+                   wf3 >= 580.0 && wf3 <= 680.0 &&
+                   tb3_oc >= 247.0 && tb3_oc <= 253.0,
+                   "ATMS-5/ATMS-6 k_o2 US Std Atm calibration (tau, wf_peak & nadir Tb)",
+                   "ch2_tau=" + fix_str(tau2, 2) + ", ch3_tau=" + fix_str(tau3, 2) +
+                   ", ch3_wf_pk=" + fix_str(wf3, 1) + " hPa, ch3_Tb=" + fix_str(tb3_oc, 2) + " K");
+    }
+
+    // 8B. Constant +18 K MW bias recovery under Geer-Bauer inflation (vbc_w=1.0) & exact adjoint (<1e-13)
+    {
+        echo::GridConfig mcfg{};
+        mcfg.nx = 12; mcfg.ny = 12; mcfg.nz = 16; mcfg.ng = 3; mcfg.n_ens = 1;
+        mcfg.dx = 8000.0; mcfg.dy = 8000.0; mcfg.z_top = 18000.0;
+        echo::Grid mgrid(mcfg);
+        echo::ReferenceState mref(mgrid);
+        mref.init_from_profile(
+            mgrid,
+            [](double z) { return 288.0 + 0.004 * z; },
+            [](double z) { return 0.007 * std::exp(-z / 2400.0) + 1.0e-5; },
+            echo::phys::p0);
+        echo::State mst(mcfg);
+        mst.init_moisture_from_ref(mref);
+        mst.sfc.init_defaults(288.0f, 288.0f);
+        Kokkos::deep_copy(mst.sfc.land_mask, echo::Real(0.0));
+        Kokkos::deep_copy(mst.sfc.t_skin, echo::Real(288.0));
+        Kokkos::deep_copy(mst.sfc.u10m, echo::Real(6.0));
+        Kokkos::deep_copy(mst.sfc.v10m, echo::Real(0.0));
+        // Add cloud liquid water so Geer-Bauer inflates sig_ef well above clear-sky gb_sig_clr (0.35 K)
+        {
+            auto h_qc = Kokkos::create_mirror_view(mst.qc);
+            auto h_zs = mgrid.host_z_s();
+            for (int k = 0; k < mcfg.nz; ++k) {
+                for (int j = 0; j < mcfg.ny_tot(); ++j) {
+                    for (int i = 0; i < mcfg.nx_tot(); ++i) {
+                        const double z = static_cast<double>(h_zs(k, j, i));
+                        if (z >= 1500.0 && z <= 4500.0) h_qc(0, k, j, i) = echo::StorageReal(6.0e-4f);
+                    }
+                }
+            }
+            Kokkos::deep_copy(mst.qc, h_qc);
+        }
+
+        // Compute background Tb for ch=3 at center column
+        auto h_tb = mref.host_theta_bar(); auto h_pb = mref.host_pi_bar();
+        auto h_rb = mref.host_rho_bar();   auto h_dz = mgrid.host_dz_s();
+        auto h_qv = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, mst.qv);
+        auto h_qc = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, mst.qc);
+        const int gj0 = mcfg.ng + 5, gi0 = mcfg.ng + 5;
+        const double cp_rd = double(echo::phys::cp) / double(echo::phys::Rd);
+        std::vector<double> T(mcfg.nz), qv(mcfg.nz), qc(mcfg.nz), qi(mcfg.nz, 0.0), qr(mcfg.nz, 0.0),
+                            pf(mcfg.nz), am(mcfg.nz);
+        for (int k = 0; k < mcfg.nz; ++k) {
+            const double pk = static_cast<double>(h_pb(k, gj0, gi0));
+            T[k]  = static_cast<double>(h_tb(k, gj0, gi0)) * pk;
+            qv[k] = static_cast<double>(h_qv(0, k, gj0, gi0));
+            qc[k] = static_cast<double>(static_cast<float>(h_qc(0, k, gj0, gi0)));
+            pf[k] = std::pow(pk, cp_rd);
+            am[k] = static_cast<double>(h_rb(k, gj0, gi0)) * static_cast<double>(h_dz(k, gj0, gi0));
+        }
+        const double tb_bg_ch3 = MW::eval_column_tb_allsky(
+            3, mcfg.nz, T.data(), qv.data(), qc.data(), qi.data(), qr.data(), pf.data(), am.data(),
+            288.0, 20.0, 6.0, 0.0);
+        const double tb_clr_ch3 = MW::eval_column_tb_allsky(
+            3, mcfg.nz, T.data(), qv.data(), qi.data(), qi.data(), qr.data(), pf.data(), am.data(),
+            288.0, 20.0, 6.0, 0.0);
+        const double gb_sig_inf = MW::geer_bauer_obs_error(3, tb_bg_ch3 + 18.0, tb_bg_ch3, tb_clr_ch3);
+
+        std::vector<echo::da::Observation> obs_b18;
+        for (int j = 2; j <= 9; ++j) {
+            for (int i = 2; i <= 9; ++i) {
+                echo::da::Observation o{};
+                o.x_m = static_cast<echo::Real>((i + 0.5) * mcfg.dx);
+                o.y_m = static_cast<echo::Real>((j + 0.5) * mcfg.dy);
+                o.z_m = echo::Real(3.0);
+                o.value = static_cast<echo::Real>(tb_bg_ch3 + 18.0);
+                o.error_std = echo::Real(0.5);
+                o.land_mask = echo::Real(0.0);
+                o.aux_param = echo::Real(20.0);
+                o.type = static_cast<int>(echo::da::ObsType::MW_TB);
+                obs_b18.push_back(o);
+            }
+        }
+        echo::io::Balanced3DVarConfig vc{};
+        vc.project_helmholtz = false;
+        vc.enable_mw_tb      = true;
+        vc.enable_varbc      = true;
+        vc.var_outer_loops   = 2;
+        vc.varqc_huber       = false;
+        vc.syn_horiz_loc_m   = 6000.0;
+        vc.bg_sigma_theta_k  = 0.5;
+        echo::io::VarBCState vbc{};
+        vbc.enabled = true;
+        vbc.mw_bg_std[3][0] = 20.0;
+        vbc.mw_bg_std[3][1] = 0.0;
+        vbc.mw_bg_std[3][2] = 0.0;
+        vbc.mw_bg_std[3][3] = 0.0;
+        echo::io::Balanced3DVarStats vst{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(
+            mgrid, mref, obs_b18, mst, nullptr, vc, &vst, nullptr, nullptr, nullptr, nullptr, &vbc);
+        const double adj_err = echo::io::verify_balanced_3dvar_adjoint(mgrid, mref, mst, vc);
+        check_cond(vst.n_mw_used == static_cast<int>(obs_b18.size()) &&
+                   gb_sig_inf > 1.5 &&
+                   std::abs(vbc.mw_beta[3][0] - 18.0) < 0.2 &&
+                   vst.cost_monotone && adj_err < 1.0e-13,
+                   "MW VarBC recovers +18 K bias within <0.2 K under Geer-Bauer inflation & adjoint <1e-13",
+                   "gb_sig=" + fix_str(gb_sig_inf, 2) + " K, beta0=" + fix_str(vbc.mw_beta[3][0], 3) +
+                   " K, adj=" + sci_str(adj_err));
+    }
+
+    // 8C. ATMS-6 (ch==3) terrain (>1500 m), snow (>5 mm), and sea-ice (>0.02) screen vs ocean/lowland pass
+    {
+        echo::GridConfig scfg{};
+        scfg.nx = 8; scfg.ny = 8; scfg.nz = 16; scfg.ng = 3; scfg.n_ens = 1;
+        scfg.dx = 8000.0; scfg.dy = 8000.0; scfg.z_top = 18000.0;
+        auto run_ch3_case = [&](double h_topo_m, double land_f, double swe_mm, double ice_f) {
+            echo::Grid sg(scfg);
+            {
+                auto h_ht = Kokkos::create_mirror_view(sg.h_topo);
+                for (int j = 0; j < scfg.ny_tot(); ++j)
+                    for (int i = 0; i < scfg.nx_tot(); ++i)
+                        h_ht(j, i) = static_cast<echo::Real>(h_topo_m);
+                Kokkos::deep_copy(sg.h_topo, h_ht);
+            }
+            echo::ReferenceState sr(sg);
+            sr.init_constant_N(sg, 285.0, 0.01);
+            echo::State ss(scfg);
+            ss.init_moisture_from_ref(sr);
+            ss.sfc.init_defaults(285.0f, 285.0f);
+            Kokkos::deep_copy(ss.sfc.land_mask, static_cast<echo::Real>(land_f));
+            Kokkos::deep_copy(ss.sfc.snow_swe,  static_cast<echo::Real>(swe_mm));
+            Kokkos::deep_copy(ss.sfc.ice_frac,  static_cast<echo::Real>(ice_f));
+            Kokkos::deep_copy(ss.sfc.t_skin, echo::Real(285.0));
+
+            echo::da::Observation o{};
+            o.x_m = static_cast<echo::Real>(4.5 * scfg.dx);
+            o.y_m = static_cast<echo::Real>(4.5 * scfg.dy);
+            o.z_m = echo::Real(3.0);
+            o.value = echo::Real(250.0);
+            o.error_std = echo::Real(0.5);
+            o.land_mask = static_cast<echo::Real>(land_f);
+            o.aux_param = echo::Real(15.0);
+            o.type = static_cast<int>(echo::da::ObsType::MW_TB);
+            echo::io::Balanced3DVarConfig vc{};
+            vc.project_helmholtz = false;
+            vc.enable_mw_tb      = true;
+            vc.enable_varbc      = false;
+            echo::io::Balanced3DVarStats st{};
+            (void)echo::io::apply_balanced_3dvar_deterministic(sg, sr, {o}, ss, nullptr, vc, &st);
+            return st.n_mw_used;
+        };
+        const int n_ocn  = run_ch3_case(0.0,    0.0, 0.0,  0.0);
+        const int n_low  = run_ch3_case(600.0,  1.0, 0.0,  0.0);
+        const int n_mtn  = run_ch3_case(2100.0, 1.0, 0.0,  0.0);
+        const int n_snow = run_ch3_case(400.0,  1.0, 12.0, 0.0);
+        const int n_ice  = run_ch3_case(0.0,    0.0, 0.0,  0.15);
+        check_cond(n_ocn == 1 && n_low == 1 && n_mtn == 0 && n_snow == 0 && n_ice == 0,
+                   "ATMS-6 (ch==3) screen rejects mountain (>1500m), snow (>5mm), & sea ice (>0.02) while passing ocean/lowland",
+                   "ocn=" + std::to_string(n_ocn) + ", low=" + std::to_string(n_low) +
+                   ", mtn=" + std::to_string(n_mtn) + ", snow=" + std::to_string(n_snow) +
+                   ", ice=" + std::to_string(n_ice));
+    }
+
+    // 8D. Cold-start cloud-free Leg 1 ABI VarBC deferral + tighter -3 K cloud-free cold-cloud QC
+    {
+        echo::GridConfig acfg{};
+        acfg.nx = 8; acfg.ny = 8; acfg.nz = 16; acfg.ng = 3; acfg.n_ens = 1;
+        acfg.dx = 10000.0; acfg.dy = 10000.0; acfg.z_top = 14000.0;
+        echo::Grid agrid(acfg);
+        echo::ReferenceState aref(agrid);
+        aref.init_from_profile(
+            agrid,
+            [](double z) { return 288.0 + 0.004 * z; },
+            [](double z) { return 0.006 * std::exp(-z / 2000.0) + 1.0e-5; },
+            echo::phys::p0);
+        echo::State st_clr(acfg);
+        st_clr.init_moisture_from_ref(aref);
+        st_clr.sfc.init_defaults(288.0f, 288.0f);
+        Kokkos::deep_copy(st_clr.sfc.land_mask, echo::Real(0.0));
+        Kokkos::deep_copy(st_clr.sfc.t_skin, echo::Real(288.0));
+
+        // Cloudy state (qc=3e-4 kg/kg over 2-4 km -> lwp_iwp > 0.5 kg/m^2)
+        echo::State st_cld(acfg);
+        st_cld.init_moisture_from_ref(aref);
+        st_cld.sfc.init_defaults(288.0f, 288.0f);
+        Kokkos::deep_copy(st_cld.sfc.land_mask, echo::Real(0.0));
+        Kokkos::deep_copy(st_cld.sfc.t_skin, echo::Real(288.0));
+        {
+            auto h_qc = Kokkos::create_mirror_view(st_cld.qc);
+            auto h_zs = agrid.host_z_s();
+            for (int k = 0; k < acfg.nz; ++k)
+                for (int j = 0; j < acfg.ny_tot(); ++j)
+                    for (int i = 0; i < acfg.nx_tot(); ++i)
+                        if (static_cast<double>(h_zs(k, j, i)) >= 2000.0 && static_cast<double>(h_zs(k, j, i)) <= 4500.0)
+                            h_qc(0, k, j, i) = echo::StorageReal(3.0e-4f);
+            Kokkos::deep_copy(st_cld.qc, h_qc);
+        }
+
+        const double cf_clr = echo::io::compute_domain_cloud_fraction(agrid, aref, st_clr);
+        const double cf_cld = echo::io::compute_domain_cloud_fraction(agrid, aref, st_cld);
+
+        // Compute background B09 BT on clear vs cloudy columns
+        auto eval_b09 = [&](const echo::State& st) {
+            auto h_tb = aref.host_theta_bar(); auto h_pb = aref.host_pi_bar();
+            auto h_rb = aref.host_rho_bar();   auto h_dz = agrid.host_dz_s();
+            auto h_qv = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qv);
+            auto h_qc = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qc);
+            const int gj = acfg.ng + 4, gi = acfg.ng + 4;
+            const double cp_rd = double(echo::phys::cp) / double(echo::phys::Rd);
+            std::vector<double> T(acfg.nz), qv(acfg.nz), qc(acfg.nz), qi(acfg.nz, 0.0), pf(acfg.nz), am(acfg.nz);
+            for (int k = 0; k < acfg.nz; ++k) {
+                const double pk = static_cast<double>(h_pb(k, gj, gi));
+                T[k]  = static_cast<double>(h_tb(k, gj, gi)) * pk;
+                qv[k] = static_cast<double>(h_qv(0, k, gj, gi));
+                qc[k] = static_cast<double>(static_cast<float>(h_qc(0, k, gj, gi)));
+                pf[k] = std::pow(pk, cp_rd);
+                am[k] = static_cast<double>(h_rb(k, gj, gi)) * static_cast<double>(h_dz(k, gj, gi));
+            }
+            return echo::abi::eval_column_bt(1, acfg.nz, T.data(), qv.data(), qc.data(), qi.data(),
+                                             pf.data(), am.data(), 288.0, 0.985, 20.0);
+        };
+        const double bt_clr = eval_b09(st_clr);
+        const double bt_cld = eval_b09(st_cld);
+
+        auto make_b09_obs = [&](double val) {
+            echo::da::Observation o{};
+            o.x_m = static_cast<echo::Real>(4.5 * acfg.dx);
+            o.y_m = static_cast<echo::Real>(4.5 * acfg.dy);
+            o.value = static_cast<echo::Real>(val);
+            o.error_std = echo::Real(1.2);
+            o.land_mask = echo::Real(0.0);
+            o.aux_param = echo::Real(20.0);
+            o.type = static_cast<int>(echo::da::ObsType::ABI_WV69);
+            o.source_class = static_cast<int>(echo::da::ObsSourceClass::GoesABI);
+            return o;
+        };
+
+        // (i) Cold-cloud QC (-5 K) rejected on cloud-free column, accepted on genuine cloudy column
+        echo::io::Balanced3DVarConfig vc_qc{};
+        vc_qc.project_helmholtz = false;
+        vc_qc.enable_varbc = true;
+        vc_qc.enable_amv_meso_qc = false;
+        echo::io::VarBCState vbc_qc1{}, vbc_qc2{};
+        echo::io::Balanced3DVarStats st_qc_clr{}, st_qc_cld{};
+        echo::State s_qc_clr = st_clr;
+        echo::State s_qc_cld = st_cld;
+        (void)echo::io::apply_balanced_3dvar_deterministic(
+            agrid, aref, {make_b09_obs(bt_clr - 5.0)}, s_qc_clr, nullptr, vc_qc, &st_qc_clr,
+            nullptr, nullptr, nullptr, nullptr, &vbc_qc1);
+        (void)echo::io::apply_balanced_3dvar_deterministic(
+            agrid, aref, {make_b09_obs(bt_cld - 5.0)}, s_qc_cld, nullptr, vc_qc, &st_qc_cld,
+            nullptr, nullptr, nullptr, nullptr, &vbc_qc2);
+
+        // (ii) Leg 1 cloud-free cold-start deferral leaves beta0 == 0 while widening mw_bg_std (3.5 K, scale=1.0);
+        //      Leg 2 cloudy first active ABI leg after MW started on Leg 1 gets ABI 3.5 K & MW 1.75 K (no double-widening);
+        //      Leg 2 reverse (ABI started, MW first) gets ABI 1.75 K & MW 3.5 K;
+        //      Leg 3 (both started) steps both to 0.50 * 3.5 = 1.75 K!
+        echo::io::VarBCState vbc_leg{};
+        echo::io::Balanced3DVarConfig vc_l1{};
+        vc_l1.project_helmholtz = false;
+        vc_l1.enable_varbc = true;
+        vc_l1.enable_amv_meso_qc = false;
+        const auto d_l1 = echo::io::configure_cold_varbc_spinup(
+            /*warm=*/false, /*loaded=*/false, /*lidx=*/0, /*dur_min=*/0.0, cf_clr,
+            /*abi_started=*/false, /*mw_started=*/false, vbc_leg, vc_l1);
+        const bool l1_mw_widened = (std::abs(vbc_leg.mw_bg_std[3][0] - 3.5) < 1.0e-12 &&
+                                    std::abs(d_l1.cycle_std_scale - 1.0) < 1.0e-12);
+        echo::State s_l1 = st_clr;
+        echo::io::Balanced3DVarStats st_l1{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(
+            agrid, aref, {make_b09_obs(bt_clr - 2.2)}, s_l1, nullptr, vc_l1, &st_l1,
+            nullptr, nullptr, nullptr, nullptr, &vbc_leg);
+        const double beta0_after_l1 = vbc_leg.beta[1][0];
+        echo::io::restore_default_varbc_bg_std(vbc_leg);
+        const bool restored_ok = (std::abs(vbc_leg.bg_std[1][0] - 1.0) < 1.0e-12 &&
+                                  std::abs(vbc_leg.mw_bg_std[3][0] - 1.5) < 1.0e-12);
+
+        echo::io::Balanced3DVarConfig vc_l2 = vc_l1;
+        const auto d_l2 = echo::io::configure_cold_varbc_spinup(
+            /*warm=*/false, /*loaded=*/false, /*lidx=*/1, /*dur_min=*/60.0, cf_cld,
+            /*abi_started=*/false, /*mw_started=*/true, vbc_leg, vc_l2);
+        const double l2_abi_eff = vbc_leg.bg_std[1][0] * d_l2.cycle_std_scale;
+        const double l2_mw_eff  = vbc_leg.mw_bg_std[3][0] * d_l2.cycle_std_scale;
+
+        echo::io::Balanced3DVarConfig vc_l2_rev = vc_l1;
+        const auto d_l2_rev = echo::io::configure_cold_varbc_spinup(
+            /*warm=*/false, /*loaded=*/false, /*lidx=*/1, /*dur_min=*/60.0, cf_cld,
+            /*abi_started=*/true, /*mw_started=*/false, vbc_leg, vc_l2_rev);
+        const double l2r_abi_eff = vbc_leg.bg_std[1][0] * d_l2_rev.cycle_std_scale;
+        const double l2r_mw_eff  = vbc_leg.mw_bg_std[3][0] * d_l2_rev.cycle_std_scale;
+
+        echo::io::Balanced3DVarConfig vc_l3 = vc_l1;
+        const auto d_l3 = echo::io::configure_cold_varbc_spinup(
+            /*warm=*/false, /*loaded=*/false, /*lidx=*/2, /*dur_min=*/60.0, cf_cld,
+            /*abi_started=*/true, /*mw_started=*/true, vbc_leg, vc_l3);
+        const double l3_abi_eff = vbc_leg.bg_std[1][0] * d_l3.cycle_std_scale;
+        const double l3_mw_eff  = vbc_leg.mw_bg_std[3][0] * d_l3.cycle_std_scale;
+
+        check_cond(cf_clr < 0.01 && cf_cld > 0.99 &&
+                   st_qc_clr.n_abi_used == 0 && st_qc_cld.n_abi_used == 1 &&
+                   d_l1.active && d_l1.defer_abi && l1_mw_widened && restored_ok &&
+                   std::abs(beta0_after_l1) < 1.0e-12 &&
+                   !d_l2.defer_abi && std::abs(d_l2.cycle_std_scale - 1.0) < 1.0e-12 &&
+                   std::abs(l2_abi_eff - 3.5) < 1.0e-12 && std::abs(l2_mw_eff - 1.75) < 1.0e-12 &&
+                   std::abs(l2r_abi_eff - 1.75) < 1.0e-12 && std::abs(l2r_mw_eff - 3.5) < 1.0e-12 &&
+                   std::abs(d_l3.cycle_std_scale - 0.50) < 1.0e-12 &&
+                   std::abs(l3_abi_eff - 1.75) < 1.0e-12 && std::abs(l3_mw_eff - 1.75) < 1.0e-12,
+                   "Cold-start cloud-free Leg 1 ABI VarBC deferral, -3 K cold-cloud QC, & independent ABI/MW spin-up scaling",
+                   "cf(clr/cld)=" + fix_str(cf_clr, 2) + "/" + fix_str(cf_cld, 2) +
+                   ", qc_used(clr/cld)=" + std::to_string(st_qc_clr.n_abi_used) + "/" + std::to_string(st_qc_cld.n_abi_used) +
+                   ", beta0_L1=" + fix_str(beta0_after_l1, 5) + " K, eff(L2_abi/mw)=" +
+                   fix_str(l2_abi_eff, 2) + "/" + fix_str(l2_mw_eff, 2) +
+                   ", eff(L3_abi/mw)=" + fix_str(l3_abi_eff, 2) + "/" + fix_str(l3_mw_eff, 2));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2074,6 +2449,7 @@ int main(int argc, char** argv) {
         test_v536_varbc_qc_and_max_random_ir103();
         test_v537_rule_b2_stratus_guard_and_moist_uh();
         test_poly_planck_masuda_and_mw_allsky_qr();
+        test_varbc_mw_bias_recovery_and_cold_abi_deferral();
 
         std::cout << "\n========================================\n"
                   << "Summary: " << g_pass << " passed, " << g_fail << " failed\n"

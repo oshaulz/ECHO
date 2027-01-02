@@ -536,8 +536,8 @@ def anchor_low_level_qv_to_q2m(
     h_topo: np.ndarray,
     q2m: np.ndarray,
     *,
-    scale_m: float = 250.0,
-    top_m: float = 600.0,
+    scale_m: float = 480.0,
+    top_m: float = 1100.0,
     max_rh: float = 0.98,
 ) -> np.ndarray:
     """Smoothly anchor lowest-level qv (z_agl < top_m) to driver 2 m specific humidity q2m.
@@ -667,6 +667,10 @@ def write_echo_init(path: Path, preset, fields: dict, *, dataset_cls=None) -> No
             nc.v541_init_repaired = 1
             if int(fields.get("v537_smap_stamped", 0)) == 1:
                 nc.v537_smap_stamped = 1
+            if int(fields.get("echo_qv_anchored_deep", 0)) == 1:
+                nc.echo_qv_anchored_deep = 1
+            if int(fields.get("echo_htessel_qsoil_calibrated", 0)) == 1:
+                nc.echo_htessel_qsoil_calibrated = 1
             if int(fields.get("v534_coastal_mask", 1)) == 1:
                 nc.v534_coastal_mask = 1
             if int(fields.get("v535_binary_coast", 0)) == 1 and int(fields.get("v534_coastal_mask", 1)) != 1:
@@ -2066,17 +2070,19 @@ def main() -> int:
         z1_agl = np.maximum(5.0, z_s_3d[0] - geo["h_topo"].astype(np.float64))
         z0_eff = np.where(water, 0.0005, np.maximum(1.0e-4, geo["z0_land"].astype(np.float64)))
         u10_fac = np.clip(np.log(10.0 / z0_eff) / np.log(np.maximum(12.0, z1_agl) / z0_eff), 0.5, 1.0).astype(np.float32)
+        qv_anchored = bool("q2m" in sfc_obs and "qv" in s0 and "theta" in s0)
         qv_init = (
             anchor_low_level_qv_to_q2m(
                 s0["qv"], s0["theta"], p_sfc_arr, z_s_3d, geo["h_topo"], sfc_obs["q2m"]
             )
-            if ("q2m" in sfc_obs and "qv" in s0 and "theta" in s0)
+            if qv_anchored
             else s0.get("qv")
         )
         fields = {
             **geo,
             **s0,
             **({"qv": qv_init} if qv_init is not None else {}),
+            **({"echo_qv_anchored_deep": 1} if qv_anchored else {}),
             "sst": sst_use,
             "ice_frac": ice_use,
             "t_skin": t_skin_init,
@@ -2172,6 +2178,15 @@ def main() -> int:
                 soil_avail=fields.get("soil_avail"),
                 smap_valid_mask=smap_valid_mask,
             )
+        if "q_soil" in fields and smap_cells == 0 and args.driver == "ecmwf":
+            from fetch_drivers import calibrate_driver_htessel_to_usda_soil_moisture
+            fields["q_soil"] = calibrate_driver_htessel_to_usda_soil_moisture(
+                fields["q_soil"],
+                fields["land_mask"],
+                soil_type=fields.get("soil_type"),
+                smap_valid_mask=smap_valid_mask,
+            )
+            fields["echo_htessel_qsoil_calibrated"] = 1
         n_coast_filled = populate_fractional_coastal_land_tiles(fields)
         if n_coast_filled > 0:
             print(

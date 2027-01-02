@@ -427,9 +427,7 @@ ECHO_INLINE Real canopy_stomatal_temp_factor(Real t_veg_k) {
 }
 
 // Shared 2-source canopy evapotranspiration beta (synced 1:1 between step_surface_column and
-// refresh_u10m_v10m_column): cloudy diffuse Jarvis response (sw * 1.35) + seasonal green-crown
-// fraction f_green. Reservoir-less canopy snow-sublimation flooring is removed so sunlit
-// snow-covered conifers never pump artificial beta >= 0.30 without an interception store.
+// refresh_u10m_v10m_column) with realistic Jarvis PAR opening and seasonal green-crown fraction.
 ECHO_INLINE Real compute_canopy_beta_evap(Real soil_avail, Real qs0, bool has_qs0,
                                           Real sw_dn_stom, bool apply_sw_gate,
                                           Real t_veg_k, Real theta_wilt, Real theta_fc,
@@ -438,8 +436,11 @@ ECHO_INLINE Real compute_canopy_beta_evap(Real soil_avail, Real qs0, bool has_qs
                                           Real forest_val = Real(0.0)) {
     (void)f_snow;
     const Real f_sm_stom = canopy_stomatal_moisture_factor(qs0, has_qs0, theta_wilt, theta_fc);
+    const Real sw_can = (gvf_val < Real(0.0) && forest_val <= Real(1.0e-4))
+                            ? (sw_dn_stom * Real(1.35))
+                            : sw_dn_stom;
     const Real beta_sw = compute_land_beta_evap(
-        soil_avail, qs0, has_qs0, sw_dn_stom * Real(1.35), apply_sw_gate, Real(0.0),
+        soil_avail, qs0, has_qs0, sw_can, apply_sw_gate, Real(0.0),
         Real(-1.0), theta_wilt, theta_fc);
     const Real f_t_stom = canopy_stomatal_temp_factor(t_veg_k);
     // Seasonal green-crown fraction f_green (1.0 on crops/grasses & summer/evergreen forests;
@@ -471,20 +472,17 @@ ECHO_INLINE Real canopy_snow_root_factor(Real t_soil0_k, Real t_soil1_k) {
     return u * u * (Real(3.0) - Real(2.0) * u);
 }
 
-// Physical Jarvis-Stewart / Monteith dry-air bulk canopy stomatal resistance r_c [s m^-1],
+// Physical Jarvis-Stewart / Monteith bulk canopy stomatal resistance r_c [s m^-1],
 // applied in series with aerodynamic resistance r_a = 1 / (C_h * U) inside compute_most_tile:
 //   beta_PM = r_a / (r_a + r_c) = 1 / (1 + C_h * U * r_c)
 // on the dry canopy fraction (1 - beta_dew), leaving dew condensation (qv1 >= qs_sfc) and
-// wet canopy (beta_dew) exact 0-ULP untouched.
-// Evaluates ambient RH_air & VPD_air at air temperature T_air = th1 * pi1 (Noah LSM / IFS
-// convention, avoiding runaway T_veg -> esat(T_veg) positive feedback) with a C^1-smooth
-// hydraulic stomatal-closure onset below RH_open = 0.58 (Monteith 1995 / Oren et al. 1999):
-// humid air (RH >= 0.58) remains 0-ULP untouched while dry West conifers, Sierra Madre forests,
-// snow-covered conifers, and arid desert shrubs close stomata smoothly with VPD and 1/LAI.
-// Returns 0.0 for legacy sentinel gvf_val < 0 (exact 0-ULP invariance).
+// wet canopy (beta_dew) untouched. Combines a physical non-zero baseline minimum stomatal
+// resistance (conifers vs herbaceous) modulated by Jarvis temperature and PAR factors with
+// dry-air VPD closure below RH_open = 0.58. Returns 0.0 for legacy sentinel gvf_val < 0.
 ECHO_INLINE Real canopy_stomatal_resistance(Real t_veg_k, Real t_air_k, Real qv1, Real p1,
                                             Real gvf_val, Real forest_val, Real f_can,
-                                            bool is_ice_or_snow) {
+                                            bool is_ice_or_snow,
+                                            Real sw_dn = Real(-1.0)) {
     if (gvf_val < Real(0.0) || f_can <= Real(1.0e-4)) return Real(0.0);
     const bool eff_ice = is_ice_or_snow && (t_air_k <= static_cast<Real>(phys::T0));
     const Real es_air  = eff_ice ? microphysics::esat_ice(t_air_k) : microphysics::esat_liquid(t_air_k);
@@ -494,29 +492,41 @@ ECHO_INLINE Real canopy_stomatal_resistance(Real t_veg_k, Real t_air_k, Real qv1
                              : Real(0.0);
     const Real rh_air  = Kokkos::max(Real(0.05), Kokkos::min(Real(1.0), e_air / Kokkos::max(Real(1.0), es_air)));
     const Real d_rh    = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.58) - rh_air) / Real(0.35)));
-    if (d_rh <= Real(0.0)) return Real(0.0);
     const Real s_dry   = d_rh * d_rh * (Real(3.0) - Real(2.0) * d_rh);
 
     const Real f_for = Kokkos::max(Real(0.0), Kokkos::min(Real(0.95), forest_val));
     const Real g_pos = Kokkos::max(Real(0.0), Kokkos::min(Real(0.95), gvf_val));
     const Real w_for = Kokkos::min(Real(1.0), f_for / Kokkos::max(Real(1.0e-4), f_can));
-    // Single-count winter deciduous leaf-off: f_green in compute_canopy_beta_evap already scales
-    // bare-branch fraction when g_pos < f_for, so forest crown LAI uses max(g_pos, f_for) while
-    // non-forest herbaceous/desert shrub LAI tracks g_pos directly.
     const Real g_eff   = Kokkos::max(g_pos, f_for);
     const Real lai_eff = Kokkos::max(Real(0.45), Kokkos::min(Real(3.85), Real(0.45) + Real(3.4) * g_eff));
-    // Noah LSM vegetation-class minimum resistance scaling: sparse xerophytic desert shrubs
-    // (g_pos <= 0.25) have high stomatal resistance (320 s/m), lush mesic crops/grasslands
-    // (g_pos >= 0.50) stay low (50 s/m), and dry-air evergreen conifers close strongly (680 s/m).
     const Real u_shrub = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (Real(0.50) - g_pos) / Real(0.25)));
     const Real f_shrub = u_shrub * u_shrub * (Real(3.0) - Real(2.0) * u_shrub);
-    const Real rs_herb = Real(50.0) + f_shrub * (Real(320.0) - Real(50.0));
-    const Real rs_dry  = rs_herb * (Real(1.0) - w_for) + Real(750.0) * w_for;
     const Real dt_opt  = Real(298.0) - t_veg_k;
     const Real f_t     = Kokkos::max(Real(0.35), Real(1.0) - Real(0.0012) * dt_opt * dt_opt);
+
+    // Physical minimum stomatal resistance (lush crop/grass 25 s/m, sparse shrub 120 s/m,
+    // forest 82 s/m) modulated by Jarvis PAR opening (R_gl = 80 W/m^2 herbaceous, 205 W/m^2
+    // forest) so overcast winter conifers close stomata while bright clear-sky vegetation
+    // remains responsive.
+    const Real rs_herb_min = Real(25.0) + f_shrub * (Real(120.0) - Real(25.0));
+    const Real rs_base     = rs_herb_min * (Real(1.0) - w_for) + Real(82.0) * w_for;
+    Real f_par = Real(1.0);
+    if (sw_dn >= Real(0.0)) {
+        const Real r_gl = Real(80.0) * (Real(1.0) - w_for) + Real(205.0) * w_for;
+        const Real sw_r = Kokkos::max(Real(0.0), sw_dn) / r_gl;
+        const Real sw_p = sw_r * sw_r;
+        f_par = (Real(0.05) + sw_p) / (Real(1.0) + sw_p);
+    }
+    const Real r_c_base = (rs_base / lai_eff) / (f_t * f_par);
+
+    if (d_rh <= Real(0.0)) return r_c_base;
+
+    const Real rs_herb = Real(50.0) + f_shrub * (Real(320.0) - Real(50.0));
+    const Real rs_dry  = rs_herb * (Real(1.0) - w_for) + Real(750.0) * w_for;
     const Real vpd_kpa = Kokkos::max(Real(0.0), es_air - e_air) * Real(1.0e-3);
     const Real inv_fvpd = Real(1.0) + Real(0.80) * vpd_kpa;
-    return (rs_dry / lai_eff) * s_dry * inv_fvpd / f_t;
+    const Real r_c_dry = (rs_dry / lai_eff) * s_dry * inv_fvpd / f_t;
+    return Kokkos::max(r_c_base, r_c_dry);
 }
 
 // v5.3.8 P3-SFC1: Phase-safe saturation vapor pressure enforcing liquid phase for T > T0 = 273.15 K
@@ -676,11 +686,11 @@ ECHO_INLINE Real land_thermal_z0_in(Real z0_m, Real f_snow) {
     return (Real(1.0) - f_snow) * Kokkos::min(Real(0.35), z0_m) + f_snow * Kokkos::min(Real(0.03), z0_m);
 }
 
-// v5.4.1: Chen & Zhang (2009, GRL 36, L10406) roughness-dependent thermal roughness z0h
-// with open-snow thermal z0h_in capped at 0.005 m (decoupled from aerodynamic z0m_snow = 0.015 m
-// to keep v5.4.0's land_snow T2m win while stopping snow wind overshoots).
+// Roughness-dependent thermal roughness z0h (Chen & Zhang 2009) with decoupled open-snow
+// thermal cap (0.005 m) and urban bluff-body scaling (c_zil_urb = 0.13, z0h/z0m ~ 1e-3..1e-2).
 ECHO_INLINE Real compute_land_z0h(Real z0_m, Real f_snow, Real ustar_aero,
-                                  bool use_chen_zhang = true, Real forest_val = Real(0.0)) {
+                                  bool use_chen_zhang = true, Real forest_val = Real(0.0),
+                                  Real urban_frac = Real(0.0)) {
     constexpr Real nu_air = Real(1.5e-5);
     const Real f_for = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), forest_val));
     Real z0_h_in = land_thermal_z0_in(z0_m, f_snow);
@@ -694,24 +704,41 @@ ECHO_INLINE Real compute_land_z0h(Real z0_m, Real f_snow, Real ustar_aero,
         const Real z0h_zil = z0_h_in * Kokkos::exp(-Real(0.4) * Real(0.1) * Kokkos::sqrt(re_star));
         return Kokkos::max(Real(1.0e-5), z0h_zil);
     }
-    // v5.4.3 F2: Hybrid Chen-Zhang/MYNN thermal roughness with c_zil in [0.05, 0.10] and
-    // physical molecular floor (1e-5 m), dropping the artificial 0.25*z0_h_in forest floor
-    // so winter forest Ra_2m rises +19% while keeping DOY=172 Summer Forest within +0.19 K.
     const Real h_can = z0_m / Real(0.07);
-    const Real c_zil = Kokkos::max(Real(0.05), Kokkos::min(Real(0.10), Kokkos::pow(Real(10.0), Real(-0.4) * h_can)));
+    const Real c_zil_nat = Kokkos::max(Real(0.05), Kokkos::min(Real(0.10), Kokkos::pow(Real(10.0), Real(-0.4) * h_can)));
+    const Real f_sn_c    = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), f_snow));
+    const Real fu_eff    = (Real(1.0) - f_sn_c) * Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), urban_frac));
+    const Real c_zil     = (Real(1.0) - fu_eff) * c_zil_nat + fu_eff * Real(0.13);
     const Real z0h_cz = z0_h_in * Kokkos::exp(-Real(0.4) * c_zil * Kokkos::sqrt(re_star));
     return Kokkos::max(Real(1.0e-5), Kokkos::min(z0_m, z0h_cz));
 }
 
-// v5.4.0: Moisture-aware urban/airport impervious-plus-infield evaporation floor:
-// stays at 0.06 in arid deserts while rising to >= 0.15 when surrounding soil is moist (#277 P6).
-ECHO_INLINE Real compute_urban_beta_base(Real qs0, bool has_qs0, Real theta_wilt, Real theta_fc) {
-    if (!has_qs0 || qs0 <= Real(0.0)) return Real(0.06);
-    const Real bare_wet_u = Kokkos::max(
-        Real(0.0),
-        Kokkos::min(Real(1.0), (qs0 - theta_wilt) / Kokkos::max(Real(0.05), theta_fc - theta_wilt)));
-    const Real w_moist = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (bare_wet_u - Real(0.20)) / Real(0.30)));
-    return Real(0.06) + Real(0.09) * w_moist;
+// Urban tile evaporation factor: moisture-aware infield baseline gated by impervious cover
+// fraction (when urban_frac >= 0) and damped nocturnally (sw_dn < 25 W/m^2).
+ECHO_INLINE Real compute_urban_beta_base(Real qs0, bool has_qs0, Real theta_wilt, Real theta_fc,
+                                         Real urban_frac = Real(-1.0),
+                                         Real sw_dn = Real(-1.0),
+                                         bool apply_sw_gate = false) {
+    Real beta_base = Real(0.06);
+    if (has_qs0 && qs0 > Real(0.0)) {
+        const Real bare_wet_u = Kokkos::max(
+            Real(0.0),
+            Kokkos::min(Real(1.0), (qs0 - theta_wilt) / Kokkos::max(Real(0.05), theta_fc - theta_wilt)));
+        const Real w_moist = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), (bare_wet_u - Real(0.20)) / Real(0.30)));
+        beta_base = Real(0.06) + Real(0.09) * w_moist;
+    }
+    if (urban_frac >= Real(0.0)) {
+        const Real fu    = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), urban_frac));
+        // Synced 1:1 with urban impervious runoff fraction f_imp = 0.80 * f_urb.
+        const Real f_imp = Real(0.80) * fu;
+        beta_base = Real(0.01) + (Real(1.0) - f_imp) * Kokkos::max(Real(0.0), beta_base - Real(0.01));
+    }
+    if (apply_sw_gate && sw_dn >= Real(0.0) && sw_dn < Real(25.0)) {
+        const Real f_day_u = Kokkos::max(Real(0.0), Kokkos::min(Real(1.0), sw_dn / Real(25.0)));
+        const Real b_night = Kokkos::min(beta_base, Real(0.01));
+        beta_base = b_night + f_day_u * (beta_base - b_night);
+    }
+    return beta_base;
 }
 
 // v5.4.0: Prognostic dew/canopy wetness reservoir capacity [mm] (0.5 mm natural land, 0.2 mm urban).
@@ -1970,7 +1997,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             if (use_urban) {
                 z0_gnd = Kokkos::max(z0_gnd, (Real(1.0) - f_urb) * z0_gnd + f_urb * Real(0.40));
             }
-            const Real z0h_gnd = compute_land_z0h(z0_gnd, f_snow, us_prev, true, Real(0.0));
+            const Real z0h_gnd = compute_land_z0h(z0_gnd, f_snow, us_prev, true, Real(0.0), use_urban ? f_urb : Real(0.0));
 
             const Real beta_gnd_nat = compute_land_beta_evap(
                 col.soil_avail(), qs0_val, has_qsoil0, sw_dn_stom, true, f_snow,
@@ -1978,7 +2005,8 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
                 sp.theta_sat, t_soil0_safe);
             Real beta_gnd = beta_gnd_nat;
             if (use_urban) {
-                const Real beta_urb_b = compute_urban_beta_base(qs0_val, has_qsoil0, sp.theta_wilt, sp.theta_fc);
+                const Real beta_urb_b = compute_urban_beta_base(
+                    qs0_val, has_qsoil0, sp.theta_wilt, sp.theta_fc, f_urb, sw_dn_stom, true);
                 beta_gnd = (Real(1.0) - f_urb) * beta_gnd + f_urb * beta_urb_b;
             }
             if (beta_dew > Real(0.0)) {
@@ -2055,7 +2083,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
                                    : beta_veg_dry;
                 const Real f_dry_veg = Real(1.0) - beta_dew;
                 const Real r_c_veg = (f_dry_veg > Real(0.0) && beta_veg_dry > Real(0.0))
-                                         ? canopy_stomatal_resistance(t_veg_r, t_air_safe, qv1, p1, gvf_val, forest_val, f_can, gnd_is_snow)
+                                         ? canopy_stomatal_resistance(t_veg_r, t_air_safe, qv1, p1, gvf_val, forest_val, f_can, gnd_is_snow, sw_dn_stom)
                                          : Real(0.0);
                 tf_veg = compute_most_tile(z1_veg, u1_spd, th1, thv1, qv1, rho1, p1, pi1_v,
                                            t_veg_r, z0_veg, z0h_veg, beta_veg_can, gnd_is_snow, dt_over_dz,
@@ -2321,7 +2349,7 @@ ECHO_INLINE void step_surface_column(SurfaceColumnAccessor& col, double dt,
             SolverReal r_skin_bare = use_urban
                                                ? ((SolverReal(1.0) - static_cast<SolverReal>(f_urb)) * r_skin_nat +
                                                   static_cast<SolverReal>(f_urb) *
-                                                      (SolverReal(0.0015) + SolverReal(0.020) * s_day))
+                                                      (SolverReal(0.036) + SolverReal(0.030) * s_day))
                                                : r_skin_nat;
             if constexpr (has_spp_r_skin) {
                 const Real m_rs = col.spp_r_skin();
@@ -2937,7 +2965,12 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
         if constexpr (has_sw_any) {
             if constexpr (has_sw_down) {
                 const Real raw_swd = col.sw_down();
-                if (Kokkos::isfinite(raw_swd)) sw_dn_stom = Kokkos::max(Real(0.0), raw_swd);
+                if (Kokkos::isfinite(raw_swd) && raw_swd > Real(0.0)) {
+                    sw_dn_stom = raw_swd;
+                } else if constexpr (has_sw_net) {
+                    const Real raw_swn = col.sw_net();
+                    if (Kokkos::isfinite(raw_swn)) sw_dn_stom = Kokkos::max(Real(0.0), raw_swn * Real(1.25));
+                }
             } else {
                 const Real raw_swn = col.sw_net();
                 if (Kokkos::isfinite(raw_swn)) sw_dn_stom = Kokkos::max(Real(0.0), raw_swn * Real(1.25));
@@ -2960,7 +2993,9 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
         if (use_urban) {
             z0_eff = Kokkos::max(z0_eff, (Real(1.0) - f_urb) * z0_eff + f_urb * Real(0.40));
         }
-        const Real z0h_eff = compute_land_z0h(z0_eff, f_snow, us_prev, use_v5_z0sn, use_canopy ? Real(0.0) : forest_val);
+        const Real z0h_eff = compute_land_z0h(
+            z0_eff, f_snow, us_prev, use_v5_z0sn, use_canopy ? Real(0.0) : forest_val,
+            use_urban ? f_urb : Real(0.0));
 
         const Real t_air_safe_r = Kokkos::max(Real(180.0), Kokkos::min(Real(350.0), th1 * pi1_v));
         const Real t_soil0_raw_r = col.t_soil(0);
@@ -3047,7 +3082,8 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
             sp.theta_sat, t_soil0_safe_r);
         Real beta_gnd = beta_gnd_nat_r;
         if (use_urban) {
-            const Real beta_urb_b = compute_urban_beta_base(qs0_val, has_qsoil0, sp.theta_wilt, sp.theta_fc);
+            const Real beta_urb_b = compute_urban_beta_base(
+                qs0_val, has_qsoil0, sp.theta_wilt, sp.theta_fc, f_urb, sw_dn_stom, has_sw_any);
             beta_gnd = (Real(1.0) - f_urb) * beta_gnd + f_urb * beta_urb_b;
         }
         if (beta_dew_r > Real(0.0)) {
@@ -3126,7 +3162,8 @@ ECHO_INLINE void refresh_u10m_v10m_column(SurfaceColumnAccessor& col) {
                                               : beta_veg_dry;
                 const Real f_dry_veg_r = Real(1.0) - beta_dew_r;
                 const Real r_c_veg_r = (f_dry_veg_r > Real(0.0) && beta_veg_dry > Real(0.0))
-                                           ? canopy_stomatal_resistance(tv, t_air_safe_r, qv1, p1, gvf_val, forest_val, f_can, gnd_is_snow_r)
+                                           ? canopy_stomatal_resistance(tv, t_air_safe_r, qv1, p1, gvf_val, forest_val, f_can, gnd_is_snow_r,
+                                                                        has_sw_any ? sw_dn_stom : Real(-1.0))
                                            : Real(0.0);
                 const TileFlux tf_veg = compute_most_tile(z1_veg, u1_spd, th1, thv1, qv1, rho1, p1, pi1_v,
                                                           tv, z0_veg, z0h_veg, beta_veg_can, gnd_is_snow_r,

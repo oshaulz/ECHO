@@ -665,7 +665,7 @@ struct MicrowaveSounderOp {
             // Ch 2: 52.8 GHz lower-tropospheric O2 temperature sounding (ATMS-5)
             return MwChannelSpec{
                 52.8, false,
-                2.14e-4, 3.0e-3, 1.0, 0.22,
+                1.45e-4, 3.0e-3, 1.0, 0.22,
                 0.48, 3.2, 0.012, 0.075, 0.62, 0.070,
                 0.94, 0.5, 4.0, 1.0, 15.0};
         }
@@ -673,7 +673,7 @@ struct MicrowaveSounderOp {
             // Ch 3: 53.6 GHz mid-tropospheric O2 temperature sounding (ATMS-6)
             return MwChannelSpec{
                 53.6, false,
-                7.38e-4, 3.0e-3, 1.0, 0.23,
+                3.20e-4, 3.0e-3, 1.0, 0.23,
                 0.50, 3.2, 0.013, 0.085, 0.64, 0.075,
                 0.94, 0.35, 2.5, 0.5, 10.0};
         }

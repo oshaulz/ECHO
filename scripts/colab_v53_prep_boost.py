@@ -2573,12 +2573,82 @@ def repair_v543_cached_init(
       (d) Stamps `v541_init_repaired = 1`, `v542_init_repaired = 1`, `v543_init_repaired = 1`.
     """
     import numpy as np
-    from fetch_drivers import calibrate_driver_isba_to_usda_soil_moisture
-    from grid import LambertConformalProjection, PRESETS
+    from echo_prep import anchor_low_level_qv_to_q2m
+    from fetch_drivers import (
+        calibrate_driver_htessel_to_usda_soil_moisture,
+        calibrate_driver_isba_to_usda_soil_moisture,
+    )
+    from grid import LambertConformalProjection, PRESETS, build_sleve_z_s, build_zeta_w
     from static_geo import classify_na_biome_surface_params, rasterize_ne_urban_mask
 
     _repo_root = Path(__file__).resolve().parent.parent
     cdir = static_geo_dir if static_geo_dir is not None else (_repo_root / "prep" / ".static_geo")
+
+    def _apply_moisture_and_htessel_parity(ds_obj) -> tuple[int, int]:
+        n_qv_anc = 0
+        n_ht_cal = 0
+        preset_fb = PRESETS.get(domain, PRESETS["hrrr_hrdps_2km"])
+        if int(getattr(ds_obj, "echo_qv_anchored_deep", 0)) != 1:
+            req_qv = ("qv", "theta", "p_sfc", "h_topo", "q2m")
+            if all(k in ds_obj.variables for k in req_qv):
+                qv_var = ds_obj.variables["qv"]
+                th_var = ds_obj.variables["theta"]
+                qv_shape = getattr(qv_var, "shape", None)
+                th_shape = getattr(th_var, "shape", None)
+                if qv_shape is not None and th_shape is not None:
+                    nz_v = int(qv_shape[0]) if len(qv_shape) == 3 and tuple(th_shape) == tuple(qv_shape) else 0
+                else:
+                    qv_full = np.asarray(qv_var[:], dtype=np.float32)
+                    th_full = np.asarray(th_var[:], dtype=np.float32)
+                    nz_v = int(qv_full.shape[0]) if (qv_full.ndim == 3 and th_full.shape == qv_full.shape) else 0
+                if nz_v > 0:
+                    ps_arr = np.asarray(ds_obj.variables["p_sfc"][:], dtype=np.float32)
+                    ht_arr = np.asarray(ds_obj.variables["h_topo"][:], dtype=np.float32)
+                    q2_arr = np.asarray(ds_obj.variables["q2m"][:], dtype=np.float32)
+                    z_top_v = float(getattr(ds_obj, "z_top", preset_fb.z_top))
+                    dz_str_v = float(getattr(ds_obj, "dz_stretch", preset_fb.dz_stretch))
+                    zeta_w_v = build_zeta_w(nz_v, z_top_v, dz_str_v)
+                    # Exact SLEVE lower bound on z_agl(k) slices only levels that can fall below top_m=1100 m.
+                    b1_w = np.sinh((z_top_v - zeta_w_v) / 12000.0) / np.sinh(z_top_v / 12000.0)
+                    b2_w = np.sinh((z_top_v - zeta_w_v) / 3500.0) / np.sinh(z_top_v / 3500.0)
+                    zeta_s_v = 0.5 * (zeta_w_v[:-1] + zeta_w_v[1:])
+                    b1_s = 0.5 * (b1_w[:-1] + b1_w[1:])
+                    b2_s = 0.5 * (b2_w[:-1] + b2_w[1:])
+                    h_max_v = max(0.0, float(np.nanmax(ht_arr))) if ht_arr.size else 0.0
+                    h_neg_v = max(0.0, -float(np.nanmin(ht_arr))) if ht_arr.size else 0.0
+                    z_agl_lb = zeta_s_v - h_max_v * (1.0 - b2_s) - h_neg_v * np.maximum(0.0, b1_s - b2_s)
+                    below_top = np.nonzero(z_agl_lb < 1100.0)[0]
+                    k_lim = int(below_top[-1]) + 1 if below_top.size > 0 else 1
+                    qv_sub = np.asarray(qv_var[:k_lim], dtype=np.float32) if qv_shape is not None else qv_full[:k_lim]
+                    th_sub = np.asarray(th_var[:k_lim], dtype=np.float32) if th_shape is not None else th_full[:k_lim]
+                    z_s_sub = build_sleve_z_s(zeta_w_v[: k_lim + 1], ht_arr, z_top_v)
+                    qv_new = anchor_low_level_qv_to_q2m(qv_sub, th_sub, ps_arr, z_s_sub, ht_arr, q2_arr)
+                    diff_qv = np.any(np.abs(qv_new - qv_sub) > np.float32(1.0e-7), axis=0)
+                    if np.any(diff_qv):
+                        n_qv_anc = int(np.sum(diff_qv))
+                        qv_var[:k_lim] = qv_new
+            ds_obj.echo_qv_anchored_deep = np.int32(1)
+        if int(getattr(ds_obj, "echo_htessel_qsoil_calibrated", 0)) != 1:
+            has_sm = int(getattr(ds_obj, "v537_smap_stamped", 0)) == 1
+            src_s = str(getattr(ds_obj, "source_model", "") or "").upper()
+            is_ec = ("ECMWF" in src_s) or ("IFS" in src_s)
+            if is_ec and (not has_sm) and ("q_soil" in ds_obj.variables) and ("land_mask" in ds_obj.variables):
+                lm_v = np.asarray(ds_obj.variables["land_mask"][:], dtype=np.float32)
+                q_old_v = np.asarray(ds_obj.variables["q_soil"][:], dtype=np.float32)
+                st_v = np.asarray(ds_obj.variables["soil_type"][:], dtype=np.float32) if "soil_type" in ds_obj.variables else None
+                q_ht = calibrate_driver_htessel_to_usda_soil_moisture(
+                    q_old_v, lm_v, soil_type=st_v, smap_valid_mask=smap_valid_mask
+                )
+                diff_ht = (
+                    np.any(np.abs(q_ht - q_old_v) > np.float32(1.0e-7), axis=0)
+                    if q_ht.ndim == 3
+                    else (np.abs(q_ht - q_old_v) > np.float32(1.0e-7))
+                )
+                if np.any(diff_ht):
+                    n_ht_cal = int(np.sum(diff_ht))
+                    ds_obj.variables["q_soil"][:] = q_ht
+            ds_obj.echo_htessel_qsoil_calibrated = np.int32(1)
+        return n_qv_anc, n_ht_cal
 
     if dataset_cls is None:
         try:
@@ -2620,9 +2690,12 @@ def repair_v543_cached_init(
     else:
         ds_opener = dataset_cls
 
-    # O(1) fast skip if already repaired; otherwise ensure v5.4.2 upgrade is present first
+    # O(1) fast skip if already fully repaired; upgrade cached v543 inits idempotently if needed
     with ds_opener(str(init_nc), "r+") as ds:
-        if int(getattr(ds, "v543_init_repaired", 0)) == 1:
+        has_v543 = int(getattr(ds, "v543_init_repaired", 0)) == 1
+        has_qv_a = int(getattr(ds, "echo_qv_anchored_deep", 0)) == 1
+        has_ht_c = int(getattr(ds, "echo_htessel_qsoil_calibrated", 0)) == 1
+        if has_v543 and has_qv_a and has_ht_c:
             return {
                 "already_repaired": True,
                 "ims_warm_trimmed_cells": 0,
@@ -2630,6 +2703,20 @@ def repair_v543_cached_init(
                 "static_geo_refreshed": False,
                 "urban_capped_cells": 0,
                 "qsoil_recalibrated_cells": 0,
+                "qv_anchored_cells": 0,
+                "htessel_qsoil_cells": 0,
+            }
+        if has_v543:
+            n_qv_anc, n_ht_cal = _apply_moisture_and_htessel_parity(ds)
+            return {
+                "already_repaired": False,
+                "ims_warm_trimmed_cells": 0,
+                "snow_cover_synced_cells": 0,
+                "static_geo_refreshed": False,
+                "urban_capped_cells": 0,
+                "qsoil_recalibrated_cells": 0,
+                "qv_anchored_cells": n_qv_anc,
+                "htessel_qsoil_cells": n_ht_cal,
             }
         has_v542 = int(getattr(ds, "v542_init_repaired", 0)) == 1
 
@@ -2645,19 +2732,24 @@ def repair_v543_cached_init(
 
     with ds_opener(str(init_nc), "r+") as ds:
         if int(getattr(ds, "v543_init_repaired", 0)) == 1:
+            n_qv_anc, n_ht_cal = _apply_moisture_and_htessel_parity(ds)
             return {
-                "already_repaired": True,
+                "already_repaired": (n_qv_anc == 0 and n_ht_cal == 0),
                 "ims_warm_trimmed_cells": 0,
                 "snow_cover_synced_cells": 0,
                 "static_geo_refreshed": False,
                 "urban_capped_cells": 0,
                 "qsoil_recalibrated_cells": 0,
+                "qv_anchored_cells": n_qv_anc,
+                "htessel_qsoil_cells": n_ht_cal,
             }
 
         if "land_mask" not in ds.variables:
             ds.v541_init_repaired = np.int32(1)
             ds.v542_init_repaired = np.int32(1)
             ds.v543_init_repaired = np.int32(1)
+            ds.echo_qv_anchored_deep = np.int32(1)
+            ds.echo_htessel_qsoil_calibrated = np.int32(1)
             return {
                 "already_repaired": True,
                 "ims_warm_trimmed_cells": 0,
@@ -2665,6 +2757,8 @@ def repair_v543_cached_init(
                 "static_geo_refreshed": False,
                 "urban_capped_cells": 0,
                 "qsoil_recalibrated_cells": 0,
+                "qv_anchored_cells": 0,
+                "htessel_qsoil_cells": 0,
             }
 
         lm = np.asarray(ds.variables["land_mask"][:], dtype=np.float32).copy()
@@ -2916,6 +3010,7 @@ def repair_v543_cached_init(
                         n_qsoil_recal = int(np.sum(diff_q))
                         ds.variables["q_soil"][:] = q_new
 
+        n_qv_anc, n_ht_cal = _apply_moisture_and_htessel_parity(ds)
         ds.v541_init_repaired = np.int32(1)
         ds.v542_init_repaired = np.int32(1)
         ds.v543_init_repaired = np.int32(1)
@@ -2927,6 +3022,8 @@ def repair_v543_cached_init(
         "static_geo_refreshed": static_geo_refreshed,
         "urban_capped_cells": n_urb_capped,
         "qsoil_recalibrated_cells": n_qsoil_recal,
+        "qv_anchored_cells": n_qv_anc,
+        "htessel_qsoil_cells": n_ht_cal,
     }
 
 
@@ -2992,6 +3089,8 @@ def _finalize_fresh_v543_init(
         ds.v541_init_repaired = np.int32(1)
         ds.v542_init_repaired = np.int32(1)
         ds.v543_init_repaired = np.int32(1)
+        ds.echo_qv_anchored_deep = np.int32(1)
+        ds.echo_htessel_qsoil_calibrated = np.int32(1)
 
 
 def inspect_lbc_coverage(lbc_nc: Path, *, dataset_cls=None) -> tuple[int, float]:

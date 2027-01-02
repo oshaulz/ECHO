@@ -4307,6 +4307,293 @@ void test_4d_dualres_streaming_and_adjoint() {
 #endif
 }
 
+void test_nocturnal_hq_decoupling_and_pbl_qcap() {
+    std::cout << "\n[Test 16] Nocturnal Residual-Layer h_q_eff Decoupling & Lower-PBL qcap_rh = 0.97\n";
+    echo::GridConfig cfg{};
+    cfg.nx = 18; cfg.ny = 18; cfg.nz = 20; cfg.ng = 3; cfg.n_ens = 1;
+    cfg.dx = 4000.0; cfg.dy = 4000.0; cfg.z_top = 4000.0; cfg.dz_stretch = 1.6;
+    echo::Grid grid(cfg);
+    echo::ReferenceState ref(grid);
+    // Strong nocturnal radiative thermal inversion (+8 K over 0..250 m -> f_rl = 0),
+    // neutral residual layer aloft (250..1200 m), and subsidence lid above 1200 m.
+    ref.init_from_profile(
+        grid,
+        [](double z) {
+            if (z < 250.0) return 278.0 + (8.0 / 250.0) * z;
+            if (z < 1200.0) return 286.0 + 0.002 * (z - 250.0);
+            return 287.9 + 0.014 * (z - 1200.0);
+        },
+        [](double z) { return 0.0035 * std::exp(-z / 2500.0); },
+        echo::phys::p0);
+
+    auto h_zs = grid.host_z_s();
+    auto h_tb = ref.host_theta_bar();
+    auto h_pb = ref.host_pi_bar();
+    const int gj = cfg.ng + 9, gi = cfg.ng + 9;
+
+    // 16A. Decoupled nocturnal h_q_eff projects Q2m deeper (~420 m) than shallow radiative h_t_eff (~240 m)
+    {
+        echo::State st(cfg);
+        st.init_moisture_from_ref(ref);
+        st.sfc.init_defaults(278.0f, 278.0f);
+        Kokkos::deep_copy(st.sfc.land_mask, echo::Real(1.0));
+        Kokkos::deep_copy(st.sfc.pblh, echo::Real(120.0));
+        Kokkos::deep_copy(st.sfc.t2m, echo::Real(278.0));
+        Kokkos::deep_copy(st.sfc.q2m, echo::Real(0.0035));
+
+        echo::da::Observation o_t{}, o_q{};
+        o_t.x_m = static_cast<echo::Real>(9.5 * cfg.dx);
+        o_t.y_m = static_cast<echo::Real>(9.5 * cfg.dy);
+        o_t.z_m = echo::Real(2.0);
+        o_t.value = echo::Real(280.5);
+        o_t.error_std = echo::Real(0.5);
+        o_t.land_mask = echo::Real(1.0);
+        o_t.type = static_cast<int>(echo::da::ObsType::T2m);
+
+        o_q = o_t;
+        o_q.value = echo::Real(0.0046);
+        o_q.error_std = echo::Real(0.0003);
+        o_q.type = static_cast<int>(echo::da::ObsType::Q2m);
+
+        echo::io::Balanced3DVarConfig vc{};
+        vc.project_helmholtz = false;
+        vc.enable_amv_meso_qc = false;
+        vc.var_outer_loops = 1;
+        vc.varqc_huber = false;
+        echo::io::Balanced3DVarStats vst{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {o_t, o_q}, st, nullptr, vc, &vst);
+
+        auto h_thp = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.theta_p);
+        auto h_qv  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qv);
+        int k_mid = 1;
+        for (int k = 1; k < cfg.nz; ++k) {
+            if (static_cast<double>(h_zs(k, gj, gi)) >= 300.0) { k_mid = k; break; }
+        }
+        const double dt_0   = static_cast<double>(h_thp(0, 0, gj, gi)) * static_cast<double>(h_pb(0, gj, gi));
+        const double dt_mid = static_cast<double>(h_thp(0, k_mid, gj, gi)) * static_cast<double>(h_pb(k_mid, gj, gi));
+        const double z_0    = static_cast<double>(h_zs(0, gj, gi));
+        const double z_mid  = static_cast<double>(h_zs(k_mid, gj, gi));
+        const double dq_0   = static_cast<double>(h_qv(0, 0, gj, gi)) - 0.0035 * std::exp(-z_0 / 2500.0);
+        const double dq_mid = static_cast<double>(h_qv(0, k_mid, gj, gi)) - 0.0035 * std::exp(-z_mid / 2500.0);
+        const double r_t = dt_mid / std::max(1.0e-6, dt_0);
+        const double r_q = dq_mid / std::max(1.0e-7, dq_0);
+        check_cond(vst.n_sfc_used == 2 && dt_0 > 0.5 && dq_0 > 4.0e-4 && r_q > r_t + 0.20 && r_q > 0.40,
+                   "Nocturnal h_q_eff decoupled from shallow radiative h_t_eff (deeper residual-layer moisture)",
+                   "z_mid=" + fmt_fix(z_mid, 0) + " m, r_T=" + fmt_fix(r_t, 3) + ", r_Q=" + fmt_fix(r_q, 3));
+    }
+
+    // 16B. Humid valley qcap_rh = 0.97 for k >= 1 within z_agl < 400 m (and 0.94 aloft >= 400 m)
+    {
+        echo::State st(cfg);
+        st.init_moisture_from_ref(ref);
+        st.sfc.init_defaults(282.0f, 282.0f);
+        Kokkos::deep_copy(st.sfc.land_mask, echo::Real(1.0));
+        Kokkos::deep_copy(st.sfc.pblh, echo::Real(600.0));
+        Kokkos::deep_copy(st.sfc.t2m, echo::Real(282.0));
+        const double cp_rd = double(echo::phys::cp) / double(echo::phys::Rd);
+        auto qsat_at = [&](int k) {
+            const double pk = static_cast<double>(h_pb(k, gj, gi));
+            const double Tk = static_cast<double>(h_tb(k, gj, gi)) * pk;
+            const double tc = Tk - 273.15;
+            const double p_pa = echo::phys::p0 * std::pow(pk, cp_rd);
+            const double es = 611.2 * std::exp(17.67 * tc / std::max(30.0, tc + 243.5));
+            return double(echo::phys::eps_v) * es / std::max(100.0, p_pa - es);
+        };
+        int k_lo = 1, k_hi = 1;
+        for (int k = 1; k < cfg.nz; ++k) {
+            const double z = static_cast<double>(h_zs(k, gj, gi));
+            if (z >= 150.0 && z < 380.0) k_lo = k;
+            if (z >= 450.0 && z < 750.0 && k_hi == 1) k_hi = k;
+        }
+        {
+            auto h_qv = Kokkos::create_mirror_view(st.qv);
+            for (int k = 0; k < cfg.nz; ++k) {
+                const double q_bg = 0.88 * qsat_at(k);
+                for (int j = 0; j < cfg.ny_tot(); ++j)
+                    for (int i = 0; i < cfg.nx_tot(); ++i)
+                        h_qv(0, k, j, i) = static_cast<echo::Real>(q_bg);
+            }
+            Kokkos::deep_copy(st.qv, h_qv);
+        }
+        const double q2_bg = 0.88 * qsat_at(0);
+        Kokkos::deep_copy(st.sfc.q2m, static_cast<echo::Real>(q2_bg));
+
+        echo::da::Observation o_q{};
+        o_q.x_m = static_cast<echo::Real>(9.5 * cfg.dx);
+        o_q.y_m = static_cast<echo::Real>(9.5 * cfg.dy);
+        o_q.z_m = echo::Real(2.0);
+        o_q.value = static_cast<echo::Real>(1.25 * qsat_at(0));
+        o_q.error_std = echo::Real(0.00010);
+        o_q.land_mask = echo::Real(1.0);
+        o_q.type = static_cast<int>(echo::da::ObsType::Q2m);
+
+        echo::io::Balanced3DVarConfig vc{};
+        vc.project_helmholtz = false;
+        vc.enable_amv_meso_qc = false;
+        vc.var_outer_loops = 1;
+        vc.varqc_huber = false;
+        echo::io::Balanced3DVarStats vst{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref, {o_q}, st, nullptr, vc, &vst);
+
+        auto h_qv_out = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qv);
+        const double rh_lo = static_cast<double>(h_qv_out(0, k_lo, gj, gi)) / qsat_at(k_lo);
+        const double rh_hi = static_cast<double>(h_qv_out(0, k_hi, gj, gi)) / qsat_at(k_hi);
+        check_cond(vst.n_sfc_used == 1 && rh_lo > 0.955 && rh_lo <= 0.972 && rh_hi <= 0.942,
+                   "Lower-PBL (k>=1, z<400m) DA qcap_rh raised to 0.97 while z>=400m remains capped at 0.94",
+                   "RH(z=" + fmt_fix(static_cast<double>(h_zs(k_lo, gj, gi)), 0) + "m)=" + fmt_fix(rh_lo, 3) +
+                   ", RH(z=" + fmt_fix(static_cast<double>(h_zs(k_hi, gj, gi)), 0) + "m)=" + fmt_fix(rh_hi, 3));
+    }
+
+    // 16C. Elevated marine inversion lid (~250 m over well-mixed surface layer) still blocks moisture aloft
+    {
+        echo::ReferenceState ref_mar(grid);
+        ref_mar.init_from_profile(
+            grid,
+            [](double z) {
+                if (z < 180.0) return 284.0;
+                if (z < 300.0) return 284.0 + (8.0 / 120.0) * (z - 180.0);
+                return 292.0 + 0.004 * (z - 300.0);
+            },
+            [](double z) { return 0.0060 * std::exp(-z / 2500.0); },
+            echo::phys::p0);
+        echo::State st(cfg);
+        st.init_moisture_from_ref(ref_mar);
+        st.sfc.init_defaults(284.0f, 284.0f);
+        Kokkos::deep_copy(st.sfc.land_mask, echo::Real(1.0));
+        Kokkos::deep_copy(st.sfc.pblh, echo::Real(200.0));
+        Kokkos::deep_copy(st.sfc.t2m, echo::Real(284.0));
+        Kokkos::deep_copy(st.sfc.q2m, echo::Real(0.0060));
+
+        echo::da::Observation o_q{};
+        o_q.x_m = static_cast<echo::Real>(9.5 * cfg.dx);
+        o_q.y_m = static_cast<echo::Real>(9.5 * cfg.dy);
+        o_q.z_m = echo::Real(2.0);
+        o_q.value = echo::Real(0.0074);
+        o_q.error_std = echo::Real(0.0003);
+        o_q.land_mask = echo::Real(1.0);
+        o_q.type = static_cast<int>(echo::da::ObsType::Q2m);
+
+        echo::io::Balanced3DVarConfig vc{};
+        vc.project_helmholtz = false;
+        vc.enable_amv_meso_qc = false;
+        vc.var_outer_loops = 1;
+        vc.varqc_huber = false;
+        echo::io::Balanced3DVarStats vst{};
+        (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref_mar, {o_q}, st, nullptr, vc, &vst);
+
+        auto h_qv_o = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qv);
+        int k_above = 1;
+        for (int k = 1; k < cfg.nz; ++k) {
+            if (static_cast<double>(h_zs(k, gj, gi)) >= 350.0) { k_above = k; break; }
+        }
+        const double z_0 = static_cast<double>(h_zs(0, gj, gi));
+        const double z_a = static_cast<double>(h_zs(k_above, gj, gi));
+        const double dq_0 = static_cast<double>(h_qv_o(0, 0, gj, gi)) - 0.0060 * std::exp(-z_0 / 2500.0);
+        const double dq_a = static_cast<double>(h_qv_o(0, k_above, gj, gi)) - 0.0060 * std::exp(-z_a / 2500.0);
+        check_cond(vst.n_sfc_used == 1 && dq_0 > 5.0e-4 && std::abs(dq_a) < 1.0e-6,
+                   "Elevated capping inversion above well-mixed layer still blocks Q2m moisture above z_lid",
+                   "dq0=" + fmt_fix(dq_0 * 1e3, 3) + " g/kg, dq(" + fmt_fix(z_a, 0) + "m)=" + fmt_sci(dq_a));
+    }
+
+    // 16D. Smooth C1 z_lid_q transition across th_150-th_0 = 1.9 -> 2.1 K (no step cliff) &
+    //      ocean (land_mask=0) retains shallow marine h_q_eff without land-only 420 m inflation.
+    {
+        auto run_rq_at_370 = [&](double dth_150, double lm_val) {
+            echo::ReferenceState ref_t(grid);
+            ref_t.init_from_profile(
+                grid,
+                [=](double z) {
+                    if (z < 150.0) return 280.0 + (dth_150 / 150.0) * z;
+                    if (z < 260.0) return 280.0 + dth_150 + (3.2 / 110.0) * (z - 150.0);
+                    return 280.0 + dth_150 + 3.2 + 0.002 * (z - 260.0);
+                },
+                [](double z) { return 0.0050 * std::exp(-z / 2500.0); },
+                echo::phys::p0);
+            echo::State st(cfg);
+            st.init_moisture_from_ref(ref_t);
+            st.sfc.init_defaults(280.0f, 280.0f);
+            Kokkos::deep_copy(st.sfc.land_mask, static_cast<echo::Real>(lm_val));
+            Kokkos::deep_copy(st.sfc.pblh, echo::Real(120.0));
+            Kokkos::deep_copy(st.sfc.t2m, echo::Real(280.0));
+            Kokkos::deep_copy(st.sfc.q2m, echo::Real(0.0050));
+
+            echo::da::Observation o_q{};
+            o_q.x_m = static_cast<echo::Real>(9.5 * cfg.dx);
+            o_q.y_m = static_cast<echo::Real>(9.5 * cfg.dy);
+            o_q.z_m = echo::Real(2.0);
+            o_q.value = echo::Real(0.0062);
+            o_q.error_std = echo::Real(0.0003);
+            o_q.land_mask = static_cast<echo::Real>(lm_val);
+            o_q.type = static_cast<int>(echo::da::ObsType::Q2m);
+
+            echo::io::Balanced3DVarConfig vc{};
+            vc.project_helmholtz = false;
+            vc.enable_amv_meso_qc = false;
+            vc.var_outer_loops = 1;
+            vc.varqc_huber = false;
+            (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref_t, {o_q}, st, nullptr, vc);
+            auto h_qv_o = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qv);
+            int k_mid = 1;
+            for (int k = 1; k < cfg.nz; ++k) {
+                if (static_cast<double>(h_zs(k, gj, gi)) >= 300.0) { k_mid = k; break; }
+            }
+            const double z0 = static_cast<double>(h_zs(0, gj, gi));
+            const double zm = static_cast<double>(h_zs(k_mid, gj, gi));
+            const double dq0 = static_cast<double>(h_qv_o(0, 0, gj, gi)) - 0.0050 * std::exp(-z0 / 2500.0);
+            const double dqm = static_cast<double>(h_qv_o(0, k_mid, gj, gi)) - 0.0050 * std::exp(-zm / 2500.0);
+            return dqm / std::max(1.0e-7, dq0);
+        };
+        const double rq_19 = run_rq_at_370(1.9, 1.0);
+        const double rq_21 = run_rq_at_370(2.1, 1.0);
+        // Ocean shallow stable layer (no hard lid, mild stratification) vs land counterpart
+        auto run_no_lid_rq = [&](double lm_val) {
+            echo::ReferenceState ref_s(grid);
+            ref_s.init_from_profile(
+                grid,
+                [](double z) { return 280.0 + 0.006 * z; },
+                [](double z) { return 0.0050 * std::exp(-z / 2500.0); },
+                echo::phys::p0);
+            echo::State st(cfg);
+            st.init_moisture_from_ref(ref_s);
+            st.sfc.init_defaults(280.0f, 280.0f);
+            Kokkos::deep_copy(st.sfc.land_mask, static_cast<echo::Real>(lm_val));
+            Kokkos::deep_copy(st.sfc.pblh, echo::Real(120.0));
+            Kokkos::deep_copy(st.sfc.t2m, echo::Real(280.0));
+            Kokkos::deep_copy(st.sfc.q2m, echo::Real(0.0050));
+            echo::da::Observation o_q{};
+            o_q.x_m = static_cast<echo::Real>(9.5 * cfg.dx);
+            o_q.y_m = static_cast<echo::Real>(9.5 * cfg.dy);
+            o_q.z_m = echo::Real(2.0);
+            o_q.value = echo::Real(0.0062);
+            o_q.error_std = echo::Real(0.0003);
+            o_q.land_mask = static_cast<echo::Real>(lm_val);
+            o_q.type = static_cast<int>(echo::da::ObsType::Q2m);
+            echo::io::Balanced3DVarConfig vc{};
+            vc.project_helmholtz = false;
+            vc.enable_amv_meso_qc = false;
+            vc.var_outer_loops = 1;
+            vc.varqc_huber = false;
+            (void)echo::io::apply_balanced_3dvar_deterministic(grid, ref_s, {o_q}, st, nullptr, vc);
+            auto h_qv_o = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qv);
+            int k_mid = 1;
+            for (int k = 1; k < cfg.nz; ++k) {
+                if (static_cast<double>(h_zs(k, gj, gi)) >= 300.0) { k_mid = k; break; }
+            }
+            const double z0 = static_cast<double>(h_zs(0, gj, gi));
+            const double zm = static_cast<double>(h_zs(k_mid, gj, gi));
+            const double dq0 = static_cast<double>(h_qv_o(0, 0, gj, gi)) - 0.0050 * std::exp(-z0 / 2500.0);
+            const double dqm = static_cast<double>(h_qv_o(0, k_mid, gj, gi)) - 0.0050 * std::exp(-zm / 2500.0);
+            return dqm / std::max(1.0e-7, dq0);
+        };
+        const double rq_ocn  = run_no_lid_rq(0.0);
+        const double rq_land = run_no_lid_rq(1.0);
+        check_cond(rq_21 >= rq_19 && (rq_21 - rq_19) < 0.15 && rq_ocn < rq_land - 0.15,
+                   "Smooth C1 z_lid_q transition across 2 K inversion & ocean retains shallow marine h_q_eff",
+                   "r_Q(1.9/2.1K)=" + fmt_fix(rq_19, 3) + "/" + fmt_fix(rq_21, 3) +
+                   ", r_Q(ocean/land)=" + fmt_fix(rq_ocn, 3) + "/" + fmt_fix(rq_land, 3));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -4330,6 +4617,7 @@ int main(int argc, char* argv[]) {
         test_da_balance_khyd_and_stepper_variance();
         test_da_speed_cache_batched_dualres_and_lmp_rpcg();
         test_4d_dualres_streaming_and_adjoint();
+        test_nocturnal_hq_decoupling_and_pbl_qcap();
     }
     Kokkos::finalize();
 

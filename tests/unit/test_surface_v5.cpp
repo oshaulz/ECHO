@@ -4538,12 +4538,13 @@ void test_canopy_stomatal_resistance_and_snow_forest_budget() {
                   << " s/m) | Col LE: WCon=" << c_wcon.lhfx_v << ", Sierra=" << c_sierra.lhfx_v
                   << ", Shrub=" << c_shrub.lhfx_v << ", EastHi=" << c_east.lhfx_v << " W/m^2\n";
         check(rc_west_con > 150.0 && rc_sierra > 300.0 && rc_shrub > 400.0 &&
-                  rc_east_hi == 0.0 && rc_sentinel == 0.0 && rc_rh30 > 2.0 * rc_rh45 &&
+                  rc_east_hi > 20.0 && rc_east_hi < rc_west_con &&
+                  rc_sentinel == 0.0 && rc_rh30 > 2.0 * rc_rh45 &&
                   c_wcon.lhfx_v > 35.0f && c_wcon.lhfx_v < 65.0f && c_wcon.hfx_v > c_wcon.lhfx_v &&
                   c_sierra.lhfx_v > 75.0f && c_sierra.lhfx_v < 115.0f && c_sierra.hfx_v > c_sierra.lhfx_v &&
                   c_shrub.lhfx_v > 25.0f && c_shrub.lhfx_v < 45.0f &&
                   c_east.lhfx_v > 70.0f && c_east.lhfx_v < 85.0f,
-              "V1: Series canopy r_c & Jarvis VPD suppress West conifer/Sierra Madre/desert shrub while keeping East high-RH 0-ULP intact");
+              "V1: Series canopy r_c & Jarvis VPD suppress West conifer/Sierra Madre/desert shrub with physical baseline r_c_min at humid RH");
     }
 
     // V2. Closed water budget on warm sunlit snow-forest (f_snow >= 0.5 && t_veg > T0):
@@ -4743,6 +4744,298 @@ void test_canopy_stomatal_resistance_and_snow_forest_budget() {
     }
 }
 
+void test_overcast_conifer_and_urban_bluff_body_fixes() {
+    std::cout << "\n[Test W] Overcast Conifer Stomatal Baseline, Urban Bluff-Body z0h & Nocturnal Urban LE\n";
+
+    auto q_from_rh = [](double t_k, double p_pa, double rh) {
+        return static_cast<echo::Real>(rh) * echo::microphysics::qsat_from_es(
+            echo::microphysics::esat_liquid(static_cast<echo::Real>(t_k)), static_cast<echo::Real>(p_pa));
+    };
+
+    // W1. Winter overcast PNW evergreen conifer forest: non-zero baseline r_c + realistic PAR
+    //     keeps overcast LE in ~20..50 W/m^2 instead of ~130-142 W/m^2, while clear summer
+    //     midday grassland/crop (SW = 800 W/m^2) maintains full ET.
+    {
+        SurfaceV5Col c_pnw;
+        c_pnw.dz0_v = echo::Real(20.0);
+        c_pnw.soil_type_v = 4;
+        c_pnw.gvf_v       = echo::Real(0.78);
+        c_pnw.forest_v    = echo::Real(0.85);
+        c_pnw.sa_v        = echo::Real(0.55);
+        c_pnw.z0l_v       = echo::Real(0.85);
+        c_pnw.u1_v        = echo::Real(5.5);
+        c_pnw.th1_v       = echo::Real(280.0);
+        c_pnw.qv1_v       = q_from_rh(280.0, 100000.0, 0.78);
+        c_pnw.swd_v       = echo::Real(95.0);
+        c_pnw.swn_v       = echo::Real(82.0);
+        c_pnw.lwd_v       = echo::Real(320.0);
+        c_pnw.tskin_v     = echo::Real(280.0);
+        c_pnw.tveg_v      = echo::Real(280.0);
+        for (int l = 0; l < 4; ++l) {
+            c_pnw.tsoil[l] = echo::Real(279.5);
+            c_pnw.qsoil[l] = echo::Real(0.36);
+        }
+        for (int s = 0; s < 120; ++s) echo::surface::step_surface_column(c_pnw, 60.0);
+
+        SurfaceV5Col c_crop_sum;
+        c_crop_sum.dz0_v = echo::Real(20.0);
+        c_crop_sum.soil_type_v = 4;
+        c_crop_sum.gvf_v       = echo::Real(0.78);
+        c_crop_sum.forest_v    = echo::Real(0.00);
+        c_crop_sum.sa_v        = echo::Real(0.52);
+        c_crop_sum.z0l_v       = echo::Real(0.06);
+        c_crop_sum.u1_v        = echo::Real(4.5);
+        c_crop_sum.th1_v       = echo::Real(300.0);
+        c_crop_sum.qv1_v       = q_from_rh(300.0, 100000.0, 0.58);
+        c_crop_sum.swd_v       = echo::Real(800.0);
+        c_crop_sum.swn_v       = echo::Real(656.0);
+        c_crop_sum.lwd_v       = echo::Real(375.0);
+        c_crop_sum.tskin_v     = echo::Real(301.0);
+        c_crop_sum.tveg_v      = echo::Real(301.0);
+        for (int l = 0; l < 4; ++l) {
+            c_crop_sum.tsoil[l] = echo::Real(299.0);
+            c_crop_sum.qsoil[l] = echo::Real(0.31);
+        }
+        for (int s = 0; s < 120; ++s) echo::surface::step_surface_column(c_crop_sum, 60.0);
+
+        const double rc_pnw_ovc = static_cast<double>(echo::surface::canopy_stomatal_resistance(
+            echo::Real(280.0), echo::Real(280.0), c_pnw.qv1_v, echo::Real(100000.0),
+            echo::Real(0.78), echo::Real(0.85), echo::Real(0.85), false, echo::Real(95.0)));
+        const double rc_crop_800 = static_cast<double>(echo::surface::canopy_stomatal_resistance(
+            echo::Real(300.0), echo::Real(300.0), c_crop_sum.qv1_v, echo::Real(100000.0),
+            echo::Real(0.78), echo::Real(0.00), echo::Real(0.78), false, echo::Real(800.0)));
+
+        std::cout << std::fixed << std::setprecision(1)
+                  << "  [W1] PNW overcast conifer: r_c=" << rc_pnw_ovc << " s/m, HFX=" << c_pnw.hfx_v
+                  << ", LHFX=" << c_pnw.lhfx_v << " W/m^2 | Summer crop (SW=800): r_c=" << rc_crop_800
+                  << " s/m, HFX=" << c_crop_sum.hfx_v << ", LHFX=" << c_crop_sum.lhfx_v << " W/m^2\n";
+        check(rc_pnw_ovc > 100.0 && c_pnw.lhfx_v > 15.0f && c_pnw.lhfx_v < 52.0f &&
+                  rc_crop_800 > 5.0 && rc_crop_800 < 25.0 && c_crop_sum.lhfx_v > 380.0f,
+              "W1: Winter overcast PNW conifer LE drops to realistic 15-52 W/m^2 while summer SW=800 crop ET stays >380 W/m^2");
+    }
+
+    // W2. Urban bluff-body z0h (z0h/z0m ~ 1e-3..1e-2), midnight urban LE near zero,
+    //     daytime urban airport HFX/LE balance, & 1:1 step/refresh parity.
+    {
+        const double z0h_nat = static_cast<double>(echo::surface::compute_land_z0h(
+            echo::Real(0.40), echo::Real(0.0), echo::Real(0.35), true, echo::Real(0.0), echo::Real(0.0)));
+        const double z0h_urb = static_cast<double>(echo::surface::compute_land_z0h(
+            echo::Real(0.40), echo::Real(0.0), echo::Real(0.35), true, echo::Real(0.0), echo::Real(1.0)));
+        const double z0h_ratio = z0h_urb / 0.40;
+
+        // Midnight moist urban column (SW=0, RH=78%, T=280 K, urban=0.80)
+        SurfaceV5Col c_urb_mid;
+        c_urb_mid.dz0_v = echo::Real(20.0);
+        c_urb_mid.urban_v = echo::Real(0.80);
+        c_urb_mid.gvf_v   = echo::Real(0.25);
+        c_urb_mid.forest_v = echo::Real(0.0);
+        c_urb_mid.soil_type_v = 4;
+        c_urb_mid.sa_v    = echo::Real(0.45);
+        c_urb_mid.z0l_v   = echo::Real(0.40);
+        c_urb_mid.u1_v    = echo::Real(4.5);
+        c_urb_mid.th1_v   = echo::Real(280.0);
+        c_urb_mid.qv1_v   = q_from_rh(280.0, 100000.0, 0.78);
+        c_urb_mid.swd_v   = echo::Real(0.0);
+        c_urb_mid.swn_v   = echo::Real(0.0);
+        c_urb_mid.lwd_v   = echo::Real(305.0);
+        c_urb_mid.tskin_v = echo::Real(281.0);
+        c_urb_mid.tveg_v  = echo::Real(280.5);
+        for (int l = 0; l < 4; ++l) {
+            c_urb_mid.tsoil[l] = echo::Real(281.0);
+            c_urb_mid.qsoil[l] = echo::Real(0.34);
+        }
+        for (int s = 0; s < 120; ++s) echo::surface::step_surface_column(c_urb_mid, 60.0);
+        echo::surface::step_surface_column(c_urb_mid, 0.0);
+        const double mid_t2_s = static_cast<double>(c_urb_mid.t2_v);
+        const double mid_q2_s = static_cast<double>(c_urb_mid.q2_v) * 1000.0;
+        echo::surface::refresh_u10m_v10m_column(c_urb_mid);
+        const double mid_par = std::abs(static_cast<double>(c_urb_mid.t2_v) - mid_t2_s) +
+                               std::abs(static_cast<double>(c_urb_mid.q2_v) * 1000.0 - mid_q2_s);
+
+        // Daytime winter urban airport (SW=220 W/m^2, T=280 K, RH=72%, urban=0.65)
+        SurfaceV5Col c_air_day = c_urb_mid;
+        c_air_day.urban_v = echo::Real(0.65);
+        c_air_day.qv1_v   = q_from_rh(280.0, 100000.0, 0.72);
+        c_air_day.swd_v   = echo::Real(220.0);
+        c_air_day.swn_v   = echo::Real(189.0);
+        c_air_day.lwd_v   = echo::Real(295.0);
+        for (int s = 0; s < 120; ++s) echo::surface::step_surface_column(c_air_day, 60.0);
+
+        // Verify Sakaguchi-Zeng topsoil diffusion stays active on the pervious urban fraction
+        // (dry topsoil q0=0.14 suppresses airport LE vs moist q0=0.34).
+        SurfaceV5Col c_air_dry = c_air_day;
+        c_air_dry.tskin_v = echo::Real(281.0);
+        c_air_dry.tveg_v  = echo::Real(280.5);
+        for (int l = 0; l < 4; ++l) {
+            c_air_dry.tsoil[l] = echo::Real(281.0);
+            c_air_dry.qsoil[l] = echo::Real(0.14);
+        }
+        for (int s = 0; s < 120; ++s) echo::surface::step_surface_column(c_air_dry, 60.0);
+
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [W2] z0h(nat/urb)=(" << z0h_nat << "/" << z0h_urb << " m, urb z0h/z0m=" << z0h_ratio
+                  << ") | Midnight urban(0.80) LE=" << std::setprecision(2) << c_urb_mid.lhfx_v
+                  << " W/m^2 (par=" << std::setprecision(4) << mid_par
+                  << ") | Daytime airport(0.65) HFX=" << std::setprecision(1) << c_air_day.hfx_v
+                  << ", LHFX(moist/dry)=(" << c_air_day.lhfx_v << "/" << c_air_dry.lhfx_v << ") W/m^2\n";
+        check(z0h_urb < 0.20 * z0h_nat && z0h_ratio >= 1.0e-3 && z0h_ratio <= 2.0e-2 &&
+                  c_urb_mid.lhfx_v >= -5.0f && c_urb_mid.lhfx_v < 8.0f && mid_par < 5.0e-3 &&
+                  c_air_day.hfx_v > 1.3f * c_air_day.lhfx_v && c_air_day.lhfx_v < 55.0f &&
+                  c_air_dry.lhfx_v < 0.5f * c_air_day.lhfx_v,
+              "W2: Urban bluff-body z0h (z0h/z0m ~ 1e-3..2e-2), near-zero midnight urban LE, balanced daytime airport H/LE, active pervious topsoil diffusion & refresh parity");
+    }
+
+    // W3. Edge-regime stress test (twilight, cold sub-freezing conifer, suburban mixed wet/dry,
+    //     summer heatwave crop, sw_down==0/sw_net>0 parity, & no-SW accessor refresh guard).
+    {
+        auto run_and_check_parity = [&](SurfaceV5Col col) {
+            for (int s = 0; s < 60; ++s) echo::surface::step_surface_column(col, 60.0);
+            echo::surface::step_surface_column(col, 0.0);
+            const double t2_s = static_cast<double>(col.t2_v);
+            const double q2_s = static_cast<double>(col.q2_v) * 1000.0;
+            echo::surface::refresh_u10m_v10m_column(col);
+            const double par = std::abs(static_cast<double>(col.t2_v) - t2_s) +
+                               std::abs(static_cast<double>(col.q2_v) * 1000.0 - q2_s);
+            return std::tuple<SurfaceV5Col, double>(col, par);
+        };
+
+        // Twilight overcast conifer (SW=25 W/m^2)
+        SurfaceV5Col c_twi;
+        c_twi.dz0_v = echo::Real(20.0);
+        c_twi.gvf_v = echo::Real(0.80);
+        c_twi.forest_v = echo::Real(0.80);
+        c_twi.soil_type_v = 4;
+        c_twi.sa_v = echo::Real(0.65);
+        c_twi.z0l_v = echo::Real(0.85);
+        c_twi.u1_v = echo::Real(4.0);
+        c_twi.th1_v = echo::Real(279.0);
+        c_twi.qv1_v = q_from_rh(279.0, 100000.0, 0.85);
+        c_twi.swd_v = echo::Real(25.0);
+        c_twi.swn_v = echo::Real(21.5);
+        c_twi.lwd_v = echo::Real(320.0);
+        c_twi.tskin_v = echo::Real(279.0);
+        c_twi.tveg_v = echo::Real(279.0);
+        for (int l = 0; l < 4; ++l) { c_twi.tsoil[l] = echo::Real(279.0); c_twi.qsoil[l] = echo::Real(0.36); }
+        auto [r_twi, par_twi] = run_and_check_parity(c_twi);
+
+        // Cold sub-freezing conifer (T=268 K, SW=220 W/m^2)
+        SurfaceV5Col c_cold = c_twi;
+        c_cold.th1_v = echo::Real(268.0);
+        c_cold.qv1_v = q_from_rh(268.0, 100000.0, 0.78);
+        c_cold.swd_v = echo::Real(220.0);
+        c_cold.swn_v = echo::Real(189.0);
+        c_cold.lwd_v = echo::Real(255.0);
+        c_cold.tskin_v = echo::Real(268.0);
+        c_cold.tveg_v = echo::Real(268.0);
+        for (int l = 0; l < 4; ++l) c_cold.tsoil[l] = echo::Real(269.0);
+        auto [r_cold, par_cold] = run_and_check_parity(c_cold);
+
+        // Suburban mixed tile (urban=0.35, wet vs dry soil)
+        SurfaceV5Col c_sub_w = c_twi;
+        c_sub_w.forest_v = echo::Real(0.0);
+        c_sub_w.gvf_v = echo::Real(0.45);
+        c_sub_w.urban_v = echo::Real(0.35);
+        c_sub_w.z0l_v = echo::Real(0.25);
+        c_sub_w.swd_v = echo::Real(320.0);
+        c_sub_w.swn_v = echo::Real(272.0);
+        c_sub_w.lwd_v = echo::Real(300.0);
+        c_sub_w.th1_v = echo::Real(284.0);
+        c_sub_w.qv1_v = q_from_rh(284.0, 100000.0, 0.65);
+        c_sub_w.tskin_v = echo::Real(285.0);
+        c_sub_w.tveg_v = echo::Real(285.0);
+        for (int l = 0; l < 4; ++l) { c_sub_w.tsoil[l] = echo::Real(284.0); c_sub_w.qsoil[l] = echo::Real(0.35); }
+        SurfaceV5Col c_sub_d = c_sub_w;
+        for (int l = 0; l < 4; ++l) c_sub_d.qsoil[l] = echo::Real(0.12);
+        auto [r_sub_w, par_sub_w] = run_and_check_parity(c_sub_w);
+        auto [r_sub_d, par_sub_d] = run_and_check_parity(c_sub_d);
+
+        // Summer heatwave crop (T=310 K, RH=20%, SW=950 W/m^2) + sw_down==0/sw_net>0 parity check
+        SurfaceV5Col c_hw = c_sub_w;
+        c_hw.urban_v = echo::Real(0.0);
+        c_hw.gvf_v = echo::Real(0.80);
+        c_hw.z0l_v = echo::Real(0.08);
+        c_hw.th1_v = echo::Real(310.0);
+        c_hw.qv1_v = q_from_rh(310.0, 100000.0, 0.20);
+        c_hw.swd_v = echo::Real(950.0);
+        c_hw.swn_v = echo::Real(760.0);
+        c_hw.lwd_v = echo::Real(395.0);
+        c_hw.tskin_v = echo::Real(311.0);
+        c_hw.tveg_v = echo::Real(310.0);
+        for (int l = 0; l < 4; ++l) { c_hw.tsoil[l] = echo::Real(306.0); c_hw.qsoil[l] = echo::Real(0.28); }
+        auto [r_hw, par_hw] = run_and_check_parity(c_hw);
+
+        // Verify sw_down==0 with sw_net>0 matches step(dt=0) <-> refresh 1:1
+        SurfaceV5Col c_swn_only = r_hw;
+        c_swn_only.swd_v = echo::Real(0.0);
+        echo::surface::step_surface_column(c_swn_only, 0.0);
+        const double q2_swn_step = static_cast<double>(c_swn_only.q2_v) * 1000.0;
+        echo::surface::refresh_u10m_v10m_column(c_swn_only);
+        const double par_swn_only = std::abs(static_cast<double>(c_swn_only.q2_v) * 1000.0 - q2_swn_step);
+
+        // Verify accessor without sw_down/sw_net does NOT apply spurious nocturnal f_par=0.05 in refresh
+        struct NoSwCanopyCol {
+            SurfaceV5Col base;
+            echo::Real dz0() const { return base.dz0_v; }
+            echo::Real u1() const { return base.u1_v; }
+            echo::Real v1() const { return base.v1_v; }
+            echo::Real pi1() const { return base.pi1_v; }
+            echo::Real rho1() const { return base.rho1_v; }
+            echo::Real th1() const { return base.th1_v; }
+            echo::Real qv1() const { return base.qv1_v; }
+            echo::Real land_mask() const { return base.lm_v; }
+            echo::Real z0_land() const { return base.z0l_v; }
+            echo::Real soil_avail() const { return base.sa_v; }
+            echo::Real sst() const { return base.sst_v; }
+            echo::Real ice_frac() const { return base.ice_v; }
+            echo::Real snow_swe() const { return base.swe_v; }
+            echo::Real t_ice() const { return base.tice_v; }
+            echo::Real t_skin() const { return base.tskin_v; }
+            echo::Real t_soil(int l) const { return base.tsoil[l]; }
+            echo::Real q_soil0() const { return base.qsoil[0]; }
+            echo::Real gvf() const { return base.gvf_v; }
+            echo::Real forest_frac() const { return base.forest_v; }
+            int soil_type() const { return base.soil_type_v; }
+            echo::Real t_veg() const { return base.tveg_v; }
+            echo::Real ustar() const { return base.us_v; }
+            echo::Real& u10m() { return base.u10_v; }
+            echo::Real& v10m() { return base.v10_v; }
+            echo::Real& t2m() { return base.t2_v; }
+            echo::Real& q2m() { return base.q2_v; }
+        };
+        SurfaceV5Col c_ref_open = c_twi;
+        c_ref_open.swd_v = echo::Real(1200.0);  // f_par ~ 0.97 (open stomata)
+        c_ref_open.swn_v = echo::Real(1000.0);
+        c_ref_open.tskin_v = echo::Real(286.0);
+        c_ref_open.tveg_v = echo::Real(286.0);
+        c_ref_open.th1_v = echo::Real(284.0);
+        c_ref_open.qv1_v = q_from_rh(284.0, 100000.0, 0.70);
+        c_ref_open.us_v = echo::Real(0.45);
+        NoSwCanopyCol c_nosw{c_ref_open};
+        SurfaceV5Col c_dark = c_ref_open;
+        c_dark.swd_v = echo::Real(0.0);
+        c_dark.swn_v = echo::Real(0.0);
+        echo::surface::refresh_u10m_v10m_column(c_ref_open);
+        echo::surface::refresh_u10m_v10m_column(c_nosw);
+        echo::surface::refresh_u10m_v10m_column(c_dark);
+
+        const double max_par = std::max({par_twi, par_cold, par_sub_w, par_sub_d, par_hw, par_swn_only});
+        std::cout << std::fixed << std::setprecision(1)
+                  << "  [W3] Edge LE: twi=" << r_twi.lhfx_v << ", cold=" << r_cold.lhfx_v
+                  << ", sub(w/d)=(" << r_sub_w.lhfx_v << "/" << r_sub_d.lhfx_v
+                  << "), hw_crop=" << r_hw.lhfx_v << " W/m^2 | max_par=" << std::setprecision(4) << max_par
+                  << " | q2(open/nosw/dark)=(" << std::setprecision(3) << c_ref_open.q2_v * 1000.0
+                  << "/" << c_nosw.base.q2_v * 1000.0 << "/" << c_dark.q2_v * 1000.0 << ") g/kg\n";
+        check(std::isfinite(r_twi.lhfx_v) && r_twi.lhfx_v >= -5.0f && r_twi.lhfx_v < 25.0f &&
+                  std::isfinite(r_cold.lhfx_v) && r_cold.lhfx_v < 25.0f &&
+                  r_sub_d.lhfx_v < 0.70f * r_sub_w.lhfx_v &&
+                  std::isfinite(r_hw.lhfx_v) && r_hw.lhfx_v > 120.0f && r_hw.lhfx_v < 650.0f &&
+                  max_par < 5.0e-3 &&
+                  c_nosw.base.q2_v > c_dark.q2_v &&
+                  std::abs(c_nosw.base.q2_v - c_ref_open.q2_v) < 0.25f * std::abs(c_ref_open.q2_v - c_dark.q2_v),
+              "W3: Edge regimes (twilight, cold conifer, suburban wet/dry, heatwave crop), sw_net fallback parity, & no-SW refresh guard");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -4778,6 +5071,7 @@ int main(int argc, char* argv[]) {
         test_bare_soil_resistance_and_nocturnal_skin();
         test_caldas_247_nocturnal_qsoil();
         test_canopy_stomatal_resistance_and_snow_forest_budget();
+        test_overcast_conifer_and_urban_bluff_body_fixes();
 
         std::cout << "\n=== Surface V5 Summary: " << g_pass << " passed, " << g_fail << " failed ===\n";
     }

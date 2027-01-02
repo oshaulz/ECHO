@@ -1247,6 +1247,8 @@ int run_real_case_ffsl(const echo::RunConfig& rcfg,
         echo::io::StaticSfcVarCache boost_sfc_cache;
         echo::io::StaticSfcVarCache boost_sfc_cache_p2;
         const echo::io::MultiscaleCascadeConfig cascade_cfg{};
+        bool abi_varbc_started = (warm_started || varbc_loaded);
+        bool mw_varbc_started  = (warm_started || varbc_loaded);
 
         for (size_t lidx = 0; lidx < boost_legs.size(); ++lidx) {
             const auto& leg = boost_legs[lidx];
@@ -1472,15 +1474,17 @@ int run_real_case_ffsl(const echo::RunConfig& rcfg,
                     vcfg.fgat_syn_b_scale *= rr.fgat_b_var_scale;
                     vcfg.fgat_sfc_b_scale *= rr.fgat_b_var_scale;
                 }
-                const bool cold_varbc_spinup = (!warm_started && !varbc_loaded && lidx <= 3);
-                if (cold_varbc_spinup) {
-                    vcfg.varbc_cycle_std_scale = 0.50;
-                    for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
-                        varbc_state.bg_std[c][0] = 3.5;
-                        varbc_state.bg_std[c][1] = 1.0;
-                        varbc_state.bg_std[c][2] = 1.0;
-                        varbc_state.bg_std[c][3] = 1.0;
-                    }
+                const double leg_cloud_frac =
+                    (!warm_started && !varbc_loaded && lidx == 0 && leg.duration_min <= 0.0)
+                        ? echo::io::compute_domain_cloud_fraction(*grid, *ref, *state)
+                        : 1.0;
+                const auto vbc_spin = echo::io::configure_cold_varbc_spinup(
+                    warm_started, varbc_loaded, lidx, leg.duration_min, leg_cloud_frac,
+                    abi_varbc_started, mw_varbc_started, varbc_state, vcfg);
+                if (vbc_spin.defer_abi) {
+                    std::cout << "    VarBC   : Deferred cold-start ABI spin-up on cloud-free Leg 1 "
+                              << "(cloud_frac=" << std::fixed << std::setprecision(2)
+                              << (100.0 * leg_cloud_frac) << "%)\n";
                 }
                 const echo::State* ens_bg_ptr = (n_ens >= 2 && vcfg.hybrid_beta > 0.0) ? state.get() : nullptr;
 
@@ -1493,7 +1497,11 @@ int run_real_case_ffsl(const echo::RunConfig& rcfg,
                         *grid, *ref, leg_obs, *state, &dycore.helmholtz(), vcfg, &vstats,
                         &dycore.scratch_rhs(), &dycore.scratch_dphi(),
                         ens_bg_ptr, use_fgat_now ? &fgat_traj : nullptr, &varbc_state);
-                    if (n_ass_tot > 0 && (vstats.n_abi_used > 0 || vstats.n_mw_used > 0) && leg_t1.enable_varbc) {
+                    if (vbc_spin.active) echo::io::restore_default_varbc_bg_std(varbc_state);
+                    if (!vbc_spin.defer_abi && vstats.n_abi_used > 0) abi_varbc_started = true;
+                    if (vstats.n_mw_used > 0) mw_varbc_started = true;
+                    const bool any_vbc_active = ((!vbc_spin.defer_abi && vstats.n_abi_used > 0) || vstats.n_mw_used > 0);
+                    if (n_ass_tot > 0 && any_vbc_active && leg_t1.enable_varbc) {
                         varbc_updated = true;
                         save_varbc_now("boost-leg");
                     }
@@ -1524,7 +1532,11 @@ int run_real_case_ffsl(const echo::RunConfig& rcfg,
                         vcfg_p1, &vstats_p1, &dycore.scratch_rhs(), &dycore.scratch_dphi(),
                         ens_bg_ptr, use_fgat_now ? &fgat_traj_p1 : nullptr, &varbc_state);
                     n_ass_tot += n_ass_p1;
-                    if (n_ass_p1 > 0 && (vstats_p1.n_abi_used > 0 || vstats_p1.n_mw_used > 0) && leg_t1.enable_varbc) {
+                    if (vbc_spin.active) echo::io::restore_default_varbc_bg_std(varbc_state);
+                    if (!vbc_spin.defer_abi && vstats_p1.n_abi_used > 0) abi_varbc_started = true;
+                    if (vstats_p1.n_mw_used > 0) mw_varbc_started = true;
+                    const bool any_vbc_active = ((!vbc_spin.defer_abi && vstats_p1.n_abi_used > 0) || vstats_p1.n_mw_used > 0);
+                    if (n_ass_p1 > 0 && any_vbc_active && leg_t1.enable_varbc) {
                         varbc_updated = true;
                         save_varbc_now("boost-leg");
                     }
@@ -1563,14 +1575,6 @@ int run_real_case_ffsl(const echo::RunConfig& rcfg,
                     n_ass_tot += n_ass_p2;
                 }
 
-                if (cold_varbc_spinup) {
-                    for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
-                        varbc_state.bg_std[c][0] = 1.0;
-                        varbc_state.bg_std[c][1] = 0.5;
-                        varbc_state.bg_std[c][2] = 0.5;
-                        varbc_state.bg_std[c][3] = 0.5;
-                    }
-                }
                 if (n_ass_tot > 0 && mcfg.enable_surface) {
                     restore_soil0_skin(b_sfc_snap, *state);
                     if (enable_caldas_soil_da) {
@@ -1652,15 +1656,19 @@ int run_real_case_ffsl(const echo::RunConfig& rcfg,
             std::unique_ptr<echo::da::CoarseEnsembleStepper> cold_dual_stepper;
             init_optional_dual_res_envar(*grid, *ref, *state, t1, cold_dual_op, cold_dual_stepper);
             configure_3dvar_from_cli(t1, vcfg, cold_dual_op.get());
-            const bool cold_varbc_spinup = (!warm_started && !varbc_loaded);
-            if (cold_varbc_spinup) {
-                vcfg.varbc_cycle_std_scale = 0.50;
-                for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
-                    varbc_state.bg_std[c][0] = 3.5;
-                    varbc_state.bg_std[c][1] = 1.0;
-                    varbc_state.bg_std[c][2] = 1.0;
-                    varbc_state.bg_std[c][3] = 1.0;
-                }
+            const double cold_cloud_frac =
+                (!warm_started && !varbc_loaded)
+                    ? echo::io::compute_domain_cloud_fraction(*grid, *ref, *state)
+                    : 1.0;
+            const auto cold_vbc_spin = echo::io::configure_cold_varbc_spinup(
+                warm_started, varbc_loaded, /*lidx=*/0, /*leg_duration_min=*/0.0, cold_cloud_frac,
+                /*abi_varbc_started=*/(warm_started || varbc_loaded),
+                /*mw_varbc_started=*/(warm_started || varbc_loaded),
+                varbc_state, vcfg);
+            if (cold_vbc_spin.defer_abi) {
+                std::cout << "  VarBC     : Deferred cold-start ABI spin-up on cloud-free init "
+                          << "(cloud_frac=" << std::fixed << std::setprecision(2)
+                          << (100.0 * cold_cloud_frac) << "%)\n";
             }
             const echo::State* ens_bg_ptr = (n_ens >= 2 && vcfg.hybrid_beta > 0.0) ? state.get() : nullptr;
             echo::io::Balanced3DVarStats vstats{};
@@ -1689,18 +1697,14 @@ int run_real_case_ffsl(const echo::RunConfig& rcfg,
                         nullptr, nullptr, nullptr);
                 }
             }
-            if (cold_varbc_spinup) {
-                for (int c = 0; c < echo::io::VarBCState::kNumChannels; ++c) {
-                    varbc_state.bg_std[c][0] = 1.0;
-                    varbc_state.bg_std[c][1] = 0.5;
-                    varbc_state.bg_std[c][2] = 0.5;
-                    varbc_state.bg_std[c][3] = 0.5;
-                }
+            if (cold_vbc_spin.active) {
+                echo::io::restore_default_varbc_bg_std(varbc_state);
             }
             cold_dual_op.reset();
             cold_dual_stepper.reset();
             if (n_assimilated > 0) {
-                if ((vstats.n_abi_used > 0 || vstats.n_mw_used > 0) && t1.enable_varbc) varbc_updated = true;
+                const bool any_vbc_active = ((!cold_vbc_spin.defer_abi && vstats.n_abi_used > 0) || vstats.n_mw_used > 0);
+                if (any_vbc_active && t1.enable_varbc) varbc_updated = true;
                 save_varbc_now("post-3DVar");
                 if (mcfg.enable_surface) restore_soil0_skin(bg_sfc_snap, *state);
                 if (arm_3dvar_iau) {

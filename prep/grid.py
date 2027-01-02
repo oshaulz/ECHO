@@ -165,6 +165,27 @@ def build_sleve_z_s(
     return 0.5 * (z_w[:-1] + z_w[1:])
 
 
+def build_zeta_w(nz: int, z_top: float, dz_stretch: float) -> np.ndarray:
+    """Return 1D controlled-dz_min stretched half-level coordinates zeta_w [m] (length nz + 1)."""
+    eta_w = np.arange(nz + 1, dtype=np.float64) / float(nz)
+    stretch = max(1.0, float(dz_stretch))
+    if stretch > 1.01 and nz > 1:
+        eta1 = 1.0 / float(nz)
+        dz_unif = float(z_top) * eta1
+        dz_pow = float(z_top) * (eta1 ** stretch)
+        dz_floor = (
+            max(18.0, min(25.0, 0.0375 * dz_unif))
+            if z_top >= 12000.0
+            else min(25.0, 0.0375 * dz_unif)
+        )
+        dz_floor = min(dz_floor, dz_unif)
+        blend_a = 1.0
+        if dz_pow < dz_floor and dz_unif > dz_pow + 1.0e-12:
+            blend_a = max(0.0, min(1.0, (dz_unif - dz_floor) / (dz_unif - dz_pow)))
+        return float(z_top) * ((1.0 - blend_a) * eta_w + blend_a * (eta_w ** stretch))
+    return float(z_top) * (eta_w ** stretch)
+
+
 def build_grid_coords(preset: GridPreset) -> dict[str, np.ndarray]:
     """Return 2D interior (lat, lon) and 1D controlled-dz_min stretched vertical levels zeta_s [m]."""
     proj = LambertConformalProjection(
@@ -175,24 +196,7 @@ def build_grid_coords(preset: GridPreset) -> dict[str, np.ndarray]:
     xx, yy = np.meshgrid(xc, yc)
     lat, lon = proj.xy_to_latlon(xx, yy)
 
-    eta_w = np.arange(preset.nz + 1, dtype=np.float64) / float(preset.nz)
-    stretch = max(1.0, float(preset.dz_stretch))
-    if stretch > 1.01 and preset.nz > 1:
-        eta1 = 1.0 / float(preset.nz)
-        dz_unif = float(preset.z_top) * eta1
-        dz_pow = float(preset.z_top) * (eta1 ** stretch)
-        dz_floor = (
-            max(18.0, min(25.0, 0.0375 * dz_unif))
-            if preset.z_top >= 12000.0
-            else min(25.0, 0.0375 * dz_unif)
-        )
-        dz_floor = min(dz_floor, dz_unif)
-        blend_a = 1.0
-        if dz_pow < dz_floor and dz_unif > dz_pow + 1.0e-12:
-            blend_a = max(0.0, min(1.0, (dz_unif - dz_floor) / (dz_unif - dz_pow)))
-        zeta_w = preset.z_top * ((1.0 - blend_a) * eta_w + blend_a * (eta_w ** stretch))
-    else:
-        zeta_w = preset.z_top * (eta_w ** stretch)
+    zeta_w = build_zeta_w(preset.nz, preset.z_top, preset.dz_stretch)
     zeta_s = 0.5 * (zeta_w[:-1] + zeta_w[1:])
 
     return {

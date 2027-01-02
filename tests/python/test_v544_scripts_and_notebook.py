@@ -840,6 +840,60 @@ class TestV544ScriptsAndNotebook(unittest.TestCase):
         zenodo = json.loads((REPO_ROOT / ".zenodo.json").read_text(encoding="utf-8"))
         self.assertEqual(zenodo.get("version"), "5.4.4")
 
+    def test_colab_da_report_panel_a_includes_mw_and_notebook_flush(self) -> None:
+        """Verify colab_da_report.py panel (a) stacks MW so bar height sums to total assimilated obs, and v5.4.4 notebook flushes logs with zero H100 strings."""
+        import matplotlib.pyplot as plt
+
+        legs = [
+            {
+                "leg": 1, "total_legs": 3, "dur_min": 0.0, "fgat": "OFF",
+                "assimilated": 15000, "Psfc": 1000, "UA": 1500, "Sfc": 4000,
+                "IPW": 500, "ABI": 5000, "GPSRO": 200, "MW": 2800,
+                "QC_rej": 600, "Huber_dw": 120, "da_s": 8.0, "rpcg_iters": 24,
+                "rel_res": 4.2e-3, "J0": 25000.0, "J1": 11000.0,
+            },
+            {
+                "leg": 2, "total_legs": 3, "dur_min": 60.0, "fgat": "ON",
+                "assimilated": 12000, "Psfc": 1000, "UA": 1500, "Sfc": 4000,
+                "IPW": 500, "ABI": 4800, "GPSRO": 200, "MW": 0,
+                "QC_rej": 400, "Huber_dw": 90, "da_s": 7.5, "rpcg_iters": 20,
+                "rel_res": 3.8e-3, "J0": 18000.0, "J1": 9000.0,
+            },
+        ]
+        captured_axes = []
+        orig_savefig = plt.Figure.savefig
+
+        def _spy_savefig(fig, *args, **kwargs):
+            captured_axes.append(fig.axes[0])
+            return orig_savefig(fig, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_png = Path(td) / "da_mw_panel.png"
+            with mock.patch.object(plt.Figure, "savefig", _spy_savefig):
+                da_report.plot_da_dashboard(
+                    legs=legs, varbc=None, obs_pts={}, f000=None,
+                    out_png=out_png, version_label="v5.4.4", cycle_label="03Z",
+                )
+            self.assertTrue(out_png.exists() and out_png.stat().st_size > 1000)
+
+        ax0 = captured_axes[0]
+        handles, labels = ax0.get_legend_handles_labels()
+        self.assertIn("MW", labels)
+        self.assertIn("IPW", labels)
+        # Sum stacked bar heights at Leg 1 (x=0) and Leg 2 (x=1)
+        leg1_sum = 0.0
+        leg2_sum = 0.0
+        for cont in ax0.containers:
+            if len(cont.patches) == 2:
+                leg1_sum += cont.patches[0].get_height()
+                leg2_sum += cont.patches[1].get_height()
+        self.assertAlmostEqual(leg1_sum, 15.0, places=3)
+        self.assertAlmostEqual(leg2_sum, 12.0, places=3)
+
+        nb_txt = (REPO_ROOT / "scripts" / "echo_v544_colab.ipynb").read_text(encoding="utf-8")
+        self.assertNotIn("H100", nb_txt)
+        self.assertIn("lf.flush()", nb_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

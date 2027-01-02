@@ -912,12 +912,243 @@ def test_anchor_low_level_qv_to_q2m():
     q2m = np.full((ny, nx), 3.20e-3, dtype=np.float32)
 
     out = ep.anchor_low_level_qv_to_q2m(qv, theta, p_sfc, z_s_3d, h_topo, q2m)
-    # 1) Cell (0,0): heals 2.99 -> ~3.19 g/kg at 10 m, 2.95 -> ~3.10 at 90 m, 2.82 -> ~2.91 at 230 m
+    # 1) Cell (0,0): heals 2.99 -> ~3.19 g/kg at 10 m, 2.95 -> ~3.14 at 90 m, 2.82 -> ~3.01 at 230 m,
+    #    and smoothly blends residual-layer moisture up to default top_m = 1100 m (k=4 at 700 m)
     assert out[0, 0, 0] > 3.17e-3 and out[0, 0, 0] <= 3.20e-3
     assert out[1, 0, 0] > 3.08e-3 and out[1, 0, 0] < out[0, 0, 0]
-    assert out[2, 0, 0] > 2.89e-3 and out[2, 0, 0] < out[1, 0, 0]
-    # 2) Strictly untouched for z_agl >= 600 m (k=4 at 700 m, k=5 at 1500 m)
-    np.testing.assert_allclose(out[4:], qv[4:], rtol=0.0, atol=0.0)
+    assert out[2, 0, 0] > 2.92e-3 and out[2, 0, 0] < out[1, 0, 0]
+    assert out[4, 0, 0] > qv[4, 0, 0] and out[4, 0, 0] < out[3, 0, 0]
+    # 2) Strictly untouched above default top_m = 1100 m (k=5 at 1500 m)
+    np.testing.assert_allclose(out[5:], qv[5:], rtol=0.0, atol=0.0)
+    #    And explicit top_m = 600 m leaves k=4 (700 m) strictly untouched
+    out_600 = ep.anchor_low_level_qv_to_q2m(qv, theta, p_sfc, z_s_3d, h_topo, q2m, scale_m=250.0, top_m=600.0)
+    np.testing.assert_allclose(out_600[4:], qv[4:], rtol=0.0, atol=0.0)
     # 3) Cold mountain cell (0,1): clamped to <= 0.98 * qsat (~1.5 g/kg), never supersaturated!
     assert out[0, 0, 1] < 2.0e-3
+
+
+def test_htessel_to_usda_soil_moisture_translation():
+    """Verify ECMWF H-TESSEL -> USDA relative-wetness mapping dries arid SW sand/sandy-loam while keeping wet soils & water/SMAP intact."""
+    import fetch_drivers as fd
+
+    # Columns: [0]=water, [1]=arid desert sandy loam (st=3), [2]=arid desert sand (st=1),
+    #          [3]=wet PNW sandy loam (st=3), [4]=wet silt loam (st=4), [5]=SMAP-stamped desert (st=3),
+    #          [6]=fractional coastal desert sandy loam (lm=0.25, st=3), [7]=zero-sentinel land cell
+    lm = np.array([[0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.25, 1.0]], dtype=np.float32)
+    st = np.array([[4.0, 3.0, 1.0, 3.0, 4.0, 3.0, 3.0, 3.0]], dtype=np.float32)
+    smap_mask = np.array([[False, False, False, False, False, True, False, False]], dtype=bool)
+    q_raw = np.broadcast_to(
+        np.array([[[0.25, 0.18, 0.17, 0.36, 0.35, 0.18, 0.18, 0.0]]], dtype=np.float32), (4, 1, 8)
+    ).copy()
+
+    q_cal = fd.calibrate_driver_htessel_to_usda_soil_moisture(
+        q_raw, lm, soil_type=st, smap_valid_mask=smap_mask
+    )
+    # Water, SMAP-valid, and zero-sentinel pixels are exact 0-ULP untouched
+    np.testing.assert_array_equal(q_cal[:, 0, 0], q_raw[:, 0, 0])
+    np.testing.assert_array_equal(q_cal[:, 0, 5], q_raw[:, 0, 5])
+    np.testing.assert_array_equal(q_cal[:, 0, 7], q_raw[:, 0, 7])
+    # Fractional coastal desert sandy loam (0.01 < lm < 0.5) matches full land translation
+    np.testing.assert_array_equal(q_cal[:, 0, 6], q_cal[:, 0, 1])
+    # Arid desert sandy loam (0.18 in H-TESSEL ~ 15% available water) drops near USDA wilting point (~0.105 << 0.25 fc)
+    assert 0.09 < float(q_cal[0, 0, 1]) < 0.12
+    # Arid desert sand (0.17 in H-TESSEL ~ 10% available water) drops near USDA sand wilting point (~0.052 << 0.16 fc)
+    assert 0.04 < float(q_cal[0, 0, 2]) < 0.07
+    # Genuinely wet PNW sandy loam (0.36 > H-TESSEL fc 0.347) stays above USDA fc (0.25)
+    assert float(q_cal[0, 0, 3]) > 0.26
+    # Genuinely wet silt loam (0.35) stays wet (~0.36)
+    assert 0.34 < float(q_cal[0, 0, 4]) < 0.38
+
+
+def test_repair_v543_cached_ecmwf_init_moisture_anchor_and_htessel_idempotent(tmp_path):
+    """Verify repair_v543_cached_init upgrades an already-v543-repaired cached ECMWF init with deepened qv->q2m anchoring & H-TESSEL soil translation idempotently."""
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import colab_v53_prep_boost as boost
+
+    class _Var:
+        def __init__(self, arr):
+            self._arr = np.asarray(arr, dtype=np.float32)
+
+        def __getitem__(self, sl):
+            return self._arr[sl]
+
+        def __setitem__(self, sl, val):
+            self._arr[sl] = np.asarray(val, dtype=np.float32)
+
+    store = {}
+
+    class _DS:
+        def __init__(self, path, mode="r"):
+            self._p = str(path)
+            if self._p not in store:
+                store[self._p] = {"attrs": {}, "vars": {}}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        @property
+        def variables(self):
+            return store[self._p]["vars"]
+
+        def __getattr__(self, name):
+            if name.startswith("_"):
+                return super().__getattribute__(name)
+            attrs = store[self._p]["attrs"]
+            if name in attrs:
+                return attrs[name]
+            raise AttributeError(name)
+
+        def __setattr__(self, name, val):
+            if name.startswith("_"):
+                super().__setattr__(name, val)
+            else:
+                store[self._p]["attrs"][name] = val
+
+    init_p = tmp_path / "cached_ecmwf_init.nc"
+    nz, ny, nx = 60, 2, 2
+    with _DS(init_p, "w") as ds:
+        ds.source_model = "ECMWF-IFS"
+        ds.z_top = np.float32(32000.0)
+        ds.dz_stretch = np.float32(2.2)
+        ds.v541_init_repaired = np.int32(1)
+        ds.v542_init_repaired = np.int32(1)
+        ds.v543_init_repaired = np.int32(1)
+        ds.variables["land_mask"] = _Var(np.array([[1.0, 1.0], [0.0, 1.0]], dtype=np.float32))
+        ds.variables["h_topo"] = _Var(np.array([[200.0, 400.0], [0.0, 300.0]], dtype=np.float32))
+        ds.variables["p_sfc"] = _Var(np.array([[98500.0, 96000.0], [101200.0, 97500.0]], dtype=np.float32))
+        ds.variables["theta"] = _Var(np.full((nz, ny, nx), 284.0, dtype=np.float32))
+        ds.variables["qv"] = _Var(np.full((nz, ny, nx), 2.8e-3, dtype=np.float32))
+        ds.variables["q2m"] = _Var(np.full((ny, nx), 3.6e-3, dtype=np.float32))
+        ds.variables["soil_type"] = _Var(np.array([[3.0, 3.0], [4.0, 4.0]], dtype=np.float32))
+        ds.variables["q_soil"] = _Var(
+            np.broadcast_to(np.array([[[0.18, 0.36], [0.25, 0.35]]], dtype=np.float32), (4, ny, nx)).copy()
+        )
+
+    rep1 = boost.repair_v543_cached_init(init_p, static_geo_dir=tmp_path / "no_geo", dataset_cls=_DS)
+    assert not rep1["already_repaired"]
+    assert rep1["qv_anchored_cells"] == 4
+    assert rep1["htessel_qsoil_cells"] == 3  # 3 land cells, 1 water cell untouched
+
+    with _DS(init_p, "r") as ds:
+        assert int(getattr(ds, "echo_qv_anchored_deep", 0)) == 1
+        assert int(getattr(ds, "echo_htessel_qsoil_calibrated", 0)) == 1
+        qv_1 = ds.variables["qv"][:].copy()
+        qs_1 = ds.variables["q_soil"][:].copy()
+    assert float(qv_1[0, 0, 0]) > 3.4e-3
+    assert abs(float(qv_1[-1, 0, 0]) - 2.8e-3) < 1e-7  # aloft untouched
+    assert 0.09 < float(qs_1[0, 0, 0]) < 0.12  # arid SW sandy loam translated
+    assert float(qs_1[0, 0, 1]) > 0.26         # wet sandy loam preserved
+    assert float(qs_1[0, 1, 0]) == 0.25        # water untouched
+
+    # Second call is exact 0-ULP idempotent
+    rep2 = boost.repair_v543_cached_init(init_p, static_geo_dir=tmp_path / "no_geo", dataset_cls=_DS)
+    assert rep2["already_repaired"]
+    with _DS(init_p, "r") as ds:
+        np.testing.assert_array_equal(ds.variables["qv"][:], qv_1)
+        np.testing.assert_array_equal(ds.variables["q_soil"][:], qs_1)
+
+
+def test_repair_v543_cached_init_driver_guards_and_sliced_mountain_parity(tmp_path):
+    """Verify H-TESSEL soil translation never touches GDPS/missing-driver/SMAP inits, and level-sliced repair matches full-3D 0-ULP over 4 km mountains."""
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import colab_v53_prep_boost as boost
+    from grid import build_sleve_z_s, build_zeta_w
+
+    class _ShapedVar:
+        def __init__(self, arr):
+            self._arr = np.asarray(arr, dtype=np.float32)
+
+        @property
+        def shape(self):
+            return self._arr.shape
+
+        def __getitem__(self, sl):
+            return self._arr[sl]
+
+        def __setitem__(self, sl, val):
+            self._arr[sl] = np.asarray(val, dtype=np.float32)
+
+    store = {}
+
+    class _DS:
+        def __init__(self, path, mode="r"):
+            self._p = str(path)
+            if self._p not in store:
+                store[self._p] = {"attrs": {}, "vars": {}}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        @property
+        def variables(self):
+            return store[self._p]["vars"]
+
+        def __getattr__(self, name):
+            if name.startswith("_"):
+                return super().__getattribute__(name)
+            attrs = store[self._p]["attrs"]
+            if name in attrs:
+                return attrs[name]
+            raise AttributeError(name)
+
+        def __setattr__(self, name, val):
+            if name.startswith("_"):
+                super().__setattr__(name, val)
+            else:
+                store[self._p]["attrs"][name] = val
+
+    nz, ny, nx = 60, 2, 2
+    ht_mtn = np.array([[4200.0, 2800.0], [-85.0, 0.0]], dtype=np.float32)
+    ps_mtn = np.array([[60000.0, 72000.0], [102000.0, 101200.0]], dtype=np.float32)
+    th_mtn = np.full((nz, ny, nx), 290.0, dtype=np.float32)
+    qv_mtn = np.full((nz, ny, nx), 2.2e-3, dtype=np.float32)
+    q2_mtn = np.full((ny, nx), 3.1e-3, dtype=np.float32)
+    qs_raw = np.full((4, ny, nx), 0.18, dtype=np.float32)
+
+    # 1) Missing driver, GDPS, and SMAP-stamped ECMWF must NEVER alter q_soil via H-TESSEL mapping
+    for tag, src_val, smap_flag in (
+        ("missing", None, 0),
+        ("gdps", "GDPS_10.0.0", 0),
+        ("ecmwf_smap", "ECMWF-IFS", 1),
+    ):
+        p = tmp_path / f"init_{tag}.nc"
+        with _DS(p, "w") as ds:
+            if src_val is not None:
+                ds.source_model = src_val
+            if smap_flag:
+                ds.v537_smap_stamped = np.int32(1)
+            ds.z_top = np.float32(32000.0)
+            ds.dz_stretch = np.float32(2.2)
+            ds.v541_init_repaired = np.int32(1)
+            ds.v542_init_repaired = np.int32(1)
+            ds.v543_init_repaired = np.int32(1)
+            ds.variables["land_mask"] = _ShapedVar(np.ones((ny, nx), dtype=np.float32))
+            ds.variables["h_topo"] = _ShapedVar(ht_mtn.copy())
+            ds.variables["p_sfc"] = _ShapedVar(ps_mtn.copy())
+            ds.variables["theta"] = _ShapedVar(th_mtn.copy())
+            ds.variables["qv"] = _ShapedVar(qv_mtn.copy())
+            ds.variables["q2m"] = _ShapedVar(q2_mtn.copy())
+            ds.variables["soil_type"] = _ShapedVar(np.full((ny, nx), 3.0, dtype=np.float32))
+            ds.variables["q_soil"] = _ShapedVar(qs_raw.copy())
+
+        rep = boost.repair_v543_cached_init(p, static_geo_dir=tmp_path / "no_geo", dataset_cls=_DS)
+        assert rep["htessel_qsoil_cells"] == 0
+        with _DS(p, "r") as ds:
+            np.testing.assert_array_equal(ds.variables["q_soil"][:], qs_raw)
+            if tag == "ecmwf_smap":
+                # Verify level-sliced anchoring matches full-3D anchor_low_level_qv_to_q2m 0-ULP on 4.2 km mountains + -85 m basin
+                zeta_w = build_zeta_w(nz, float(ds.z_top), float(ds.dz_stretch))
+                z_s_full = build_sleve_z_s(zeta_w, ht_mtn, float(ds.z_top))
+                qv_ref = ep.anchor_low_level_qv_to_q2m(qv_mtn, th_mtn, ps_mtn, z_s_full, ht_mtn, q2_mtn)
+                np.testing.assert_array_equal(ds.variables["qv"][:], qv_ref)
 

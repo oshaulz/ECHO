@@ -315,6 +315,36 @@ struct VarBCState {
 bool save_varbc_state(const std::string& path, const VarBCState& varbc);
 bool load_varbc_state(const std::string& path, VarBCState& varbc);
 
+struct Balanced3DVarConfig;
+
+// Compute interior domain fraction with column hydrometeor path >= lwp_iwp_thresh_kgm2 [kg m^-2].
+double compute_domain_cloud_fraction(const Grid& grid,
+                                     const ReferenceState& ref,
+                                     const State& state,
+                                     double lwp_iwp_thresh_kgm2 = 1.0e-4);
+
+struct ColdVarBCSpinupDecision {
+    bool   active          = false;
+    bool   defer_abi       = false;
+    double cycle_std_scale = 0.50;
+};
+
+// Configure cold-start ABI & MW VarBC prior std; defers ABI bias spin-up on a cloud-free
+// zero-duration Leg 1 (< 1% domain cloud fraction) and retains full spin-up scale on each
+// instrument's first VarBC-active leg while tightening already-spun-up instruments to 0.5x.
+ColdVarBCSpinupDecision configure_cold_varbc_spinup(bool warm_started,
+                                                    bool varbc_loaded,
+                                                    size_t lidx,
+                                                    double leg_duration_min,
+                                                    double domain_cloud_frac,
+                                                    bool abi_varbc_started,
+                                                    bool mw_varbc_started,
+                                                    VarBCState& varbc_state,
+                                                    Balanced3DVarConfig& vcfg);
+
+// Restore steady-state ABI & MW VarBC background predictor standard deviations.
+void restore_default_varbc_bg_std(VarBCState& varbc_state);
+
 // Persistent static 2D surface covariance & coalesced Thomas factor cache across
 // sequential assimilation legs (call reset() before free forecast for 0 B extra VRAM).
 struct StaticSfcVarCache {

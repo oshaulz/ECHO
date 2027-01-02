@@ -415,6 +415,8 @@ def plot_da_dashboard(
             ("UA", "#f59e0b"),
             ("Psfc", "#6366f1"),
             ("GPSRO", "#ec4899"),
+            ("MW", "#8b5cf6"),
+            ("IPW", "#14b8a6"),
         ]
         bottom = np.zeros(len(done_legs))
         for k, col in comps:

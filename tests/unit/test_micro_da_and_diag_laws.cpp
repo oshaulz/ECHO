@@ -4,16 +4,23 @@
 #include "ensemble/diagnostics.hpp"
 #include "io/cloud_soil_da.hpp"
 #include "io/radar_p3_inverse.hpp"
+#include "io/real_case_io.hpp"
 #include "physics/microphysics/p3_column.hpp"
 
 #include <Kokkos_Core.hpp>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <vector>
+
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+#include <netcdf.h>
+#endif
 
 namespace {
 
@@ -823,6 +830,207 @@ void test_p3_rain_evap_integral_and_cirrus_physics() {
     }
 }
 
+void test_rad_da4_cold_snow_parity_and_subcloud_clearing() {
+    std::cout << "\n[Test 9] RAD-DA4 3M Cold-Snow Parity & Warm Sub-Cloud False-Rain Clearing\n";
+
+    // 9A. Confirm 3M diagnostic cold-anvil attenuation exp(0.15 * dT_anvil) remains intact in p3_column.hpp
+    {
+        const echo::Real rho = echo::Real(0.75);
+        const echo::Real qi  = echo::Real(2.0e-4);
+        const echo::Real ni  = echo::Real(echo::radar_p3::diagnose_p3_ni(2.0e-4, 0.75, 0.0));
+        const echo::Real zi  = echo::Real(echo::radar_p3::diagnose_p3_zi(2.0e-4, 0.0, 0.0, static_cast<double>(ni), 0.0));
+        const double ze_m10 = echo::microphysics::compute_p3_ice_ze_3mom_mm6_m3(
+            rho, qi, echo::Real(0.0), echo::Real(0.0), ni, zi, echo::Real(263.15), echo::Real(0.0));
+        const double ze_m23 = echo::microphysics::compute_p3_ice_ze_3mom_mm6_m3(
+            rho, qi, echo::Real(0.0), echo::Real(0.0), ni, zi, echo::Real(250.0), echo::Real(0.0));
+        const double ratio_anvil = ze_m23 / std::max(1.0e-12, ze_m10);
+        const double exp_ratio = std::exp(0.15 * (250.0 - 263.15));
+        check_law(std::abs(ratio_anvil - exp_ratio) < 1.0e-5,
+                  "p3_column.hpp retains exp(0.15 * dT_anvil) 3M cold-anvil reflectivity attenuation",
+                  "ze(-23C)/ze(-10C)=" + fmt_fix(ratio_anvil, 4) + " (exp " + fmt_fix(exp_ratio, 4) + ")");
+    }
+
+#if defined(ECHO_HAS_NETCDF) && (ECHO_HAS_NETCDF == 1)
+    // 9B. RAD-DA4 3M cold-snow parity (T < -10 C stays <= 1.25x direct inversion, preserving warm/rimed cores)
+    //     & warm sub-cloud false-rain clearing (z_agl >= 800 m attenuates qc & caps qv<=0.92*qsat, PBL untouched)
+    {
+        echo::GridConfig gcfg{};
+        gcfg.nx = 8; gcfg.ny = 6; gcfg.nz = 16; gcfg.ng = 3; gcfg.n_ens = 1;
+        gcfg.dx = 4000.0; gcfg.dy = 4000.0; gcfg.z_top = 12000.0;
+        echo::Grid grid(gcfg);
+        echo::ReferenceState ref(grid);
+        ref.init_from_profile(
+            grid,
+            [](double z) { return 288.0 + 0.0032 * z; },
+            [](double z) { return 0.008 * std::exp(-z / 3000.0); },
+            echo::phys::p0);
+
+        auto h_zs = grid.host_z_s();
+        auto h_tb = ref.host_theta_bar();
+        auto h_pb = ref.host_pi_bar();
+        auto h_rb = ref.host_rho_bar();
+        const int ng = gcfg.ng;
+
+        int k_pbl = 0, k_warm = 2, k_rimed = 6, k_cold = 10;
+        for (int k = 0; k < gcfg.nz; ++k) {
+            const double z = static_cast<double>(h_zs(k, ng, ng));
+            const double T = static_cast<double>(h_tb(k, ng, ng) * h_pb(k, ng, ng));
+            if (z < 650.0 && T >= 274.0) k_pbl = k;
+            if (z >= 1000.0 && z <= 2200.0 && T >= 270.0) k_warm = k;
+            if (T >= 264.0 && T <= 269.0) k_rimed = k;
+            if (T >= 246.0 && T <= 253.0) k_cold = k;
+        }
+
+        const std::string nc_path = "/tmp/echo_test_rad_da4_subcloud.nc";
+        {
+            int ncid = -1, dz, dy, dx, vz, vla, vlo, vdbz, vbt;
+            nc_create(nc_path.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid);
+            nc_def_dim(ncid, "z", gcfg.nz, &dz);
+            nc_def_dim(ncid, "y", gcfg.ny, &dy);
+            nc_def_dim(ncid, "x", gcfg.nx, &dx);
+            int d2[2] = {dy, dx}, d3[3] = {dz, dy, dx};
+            nc_def_var(ncid, "z", NC_FLOAT, 1, &dz, &vz);
+            nc_def_var(ncid, "lat", NC_FLOAT, 2, d2, &vla);
+            nc_def_var(ncid, "lon", NC_FLOAT, 2, d2, &vlo);
+            nc_def_var(ncid, "reflectivity", NC_FLOAT, 3, d3, &vdbz);
+            nc_def_var(ncid, "goes_ir_bt", NC_FLOAT, 2, d2, &vbt);
+            nc_enddef(ncid);
+
+            std::vector<float> zv(gcfg.nz), la(gcfg.ny * gcfg.nx), lo(gcfg.ny * gcfg.nx);
+            std::vector<float> bt(gcfg.ny * gcfg.nx, 286.0f);
+            std::vector<float> db(gcfg.nz * gcfg.ny * gcfg.nx, -9999.0f);
+            for (int k = 0; k < gcfg.nz; ++k) zv[k] = static_cast<float>(h_zs(k, ng, ng));
+            auto h_lat = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, grid.lat);
+            auto h_lon = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, grid.lon);
+            for (int j = 0; j < gcfg.ny; ++j)
+                for (int i = 0; i < gcfg.nx; ++i) {
+                    la[j * gcfg.nx + i] = static_cast<float>(h_lat(ng + j, ng + i));
+                    lo[j * gcfg.nx + i] = static_cast<float>(h_lon(ng + j, ng + i));
+                }
+            db[(k_cold * gcfg.ny + 2) * gcfg.nx + 2] = 25.0f;
+            db[(k_rimed * gcfg.ny + 2) * gcfg.nx + 3] = 52.0f;
+            for (int k = 0; k < gcfg.nz; ++k) db[(k * gcfg.ny + 2) * gcfg.nx + 4] = -99.0f;
+            bt[2 * gcfg.nx + 4] = 220.0f;
+
+            nc_put_var_float(ncid, vz, zv.data());
+            nc_put_var_float(ncid, vla, la.data());
+            nc_put_var_float(ncid, vlo, lo.data());
+            nc_put_var_float(ncid, vdbz, db.data());
+            nc_put_var_float(ncid, vbt, bt.data());
+            nc_close(ncid);
+        }
+
+        echo::State st(gcfg);
+        st.enable_p3_2cat_storage();
+        st.allocate_p3_3mom();
+        st.init_moisture_from_ref(ref);
+        st.sfc.init_defaults(286.0f, 286.0f);
+        const double cp_rd = double(echo::phys::cp) / double(echo::phys::Rd);
+        auto qsat_at = [&](int k) {
+            const double pk = static_cast<double>(h_pb(k, ng + 2, ng + 4));
+            const double Tk = static_cast<double>(h_tb(k, ng + 2, ng + 4)) * pk;
+            const double tc = Tk - 273.15;
+            const double p_pa = echo::phys::p0 * std::pow(pk, cp_rd);
+            const double es = 611.2 * std::exp(17.67 * tc / std::max(30.0, tc + 243.5));
+            return double(echo::phys::eps_v) * es / std::max(100.0, p_pa - es);
+        };
+        const double qs_pbl  = qsat_at(k_pbl);
+        const double qs_warm = qsat_at(k_warm);
+        {
+            auto h_qr = Kokkos::create_mirror_view(st.qr);
+            auto h_nr = Kokkos::create_mirror_view(st.nr);
+            auto h_qc = Kokkos::create_mirror_view(st.qc);
+            auto h_nc = Kokkos::create_mirror_view(st.nc);
+            auto h_qv = Kokkos::create_mirror_view(st.qv);
+            for (int kk : {k_pbl, k_warm}) {
+                h_qr(0, kk, ng + 2, ng + 4) = echo::StorageReal(2.5e-4f);
+                h_nr(0, kk, ng + 2, ng + 4) = echo::StorageReal(1.0e3f);
+                h_qc(0, kk, ng + 2, ng + 4) = echo::StorageReal(4.0e-4f);
+                h_nc(0, kk, ng + 2, ng + 4) = echo::StorageReal(1.0e8f);
+            }
+            h_qv(0, k_pbl,  ng + 2, ng + 4) = static_cast<echo::Real>(0.99 * qs_pbl);
+            h_qv(0, k_warm, ng + 2, ng + 4) = static_cast<echo::Real>(0.99 * qs_warm);
+            Kokkos::deep_copy(st.qr, h_qr); Kokkos::deep_copy(st.nr, h_nr);
+            Kokkos::deep_copy(st.qc, h_qc); Kokkos::deep_copy(st.nc, h_nc);
+            Kokkos::deep_copy(st.qv, h_qv);
+        }
+
+        // Prepare identical state clone for direct apply_gridded_radar_da verification (Test 9C)
+        echo::State st_grid(gcfg);
+        st_grid.enable_p3_2cat_storage();
+        st_grid.allocate_p3_3mom();
+        st_grid.init_moisture_from_ref(ref);
+        st_grid.sfc.init_defaults(286.0f, 286.0f);
+        Kokkos::deep_copy(st_grid.qr, st.qr); Kokkos::deep_copy(st_grid.nr, st.nr);
+        Kokkos::deep_copy(st_grid.qc, st.qc); Kokkos::deep_copy(st_grid.nc, st.nc);
+        Kokkos::deep_copy(st_grid.qv, st.qv);
+
+        echo::io::FusedRadarConfig rcfg{};
+        rcfg.nudge_weight = 1.0;
+        rcfg.clear_air_z_min_m = 800.0;
+        const bool ok_rad = echo::io::apply_fused_radar_nudging(nc_path, grid, ref, rcfg, st);
+
+        echo::io::GriddedDAConfig gda_cfg{};
+        gda_cfg.p3_nudge_weight = 1.0;
+        gda_cfg.clear_air_z_min_m = 800.0;
+        const bool ok_gda = echo::io::apply_gridded_radar_da(nc_path, grid, ref, gda_cfg, st_grid);
+        std::remove(nc_path.c_str());
+
+        auto h_qi_o  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qi);
+        auto h_qi2_o = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qi2);
+        auto h_qr_o  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qr);
+        auto h_qc_o  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qc);
+        auto h_qv_o  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st.qv);
+
+        const double rho_c = static_cast<double>(h_rb(k_cold, ng + 2, ng + 2));
+        const double T_c   = static_cast<double>(h_tb(k_cold, ng + 2, ng + 2) * h_pb(k_cold, ng + 2, ng + 2));
+        double qi_2m = 0.0, ni_2m = 0.0;
+        echo::radar_p3::invert_dbz_to_p3_ice(25.0, rho_c, 0.0, qi_2m, ni_2m, 300.0, T_c, 0.0);
+        const double qi_cold_out = static_cast<double>(static_cast<float>(h_qi_o(0, k_cold, ng + 2, ng + 2)));
+        const double qi_ratio = qi_cold_out / std::max(1.0e-10, qi_2m);
+        const double qi2_rimed = static_cast<double>(static_cast<float>(h_qi2_o(0, k_rimed, ng + 2, ng + 3)));
+
+        const double qr_w_out = static_cast<double>(static_cast<float>(h_qr_o(0, k_warm, ng + 2, ng + 4)));
+        const double qc_w_out = static_cast<double>(static_cast<float>(h_qc_o(0, k_warm, ng + 2, ng + 4)));
+        const double rh_w_out = static_cast<double>(h_qv_o(0, k_warm, ng + 2, ng + 4)) / qs_warm;
+        const double qr_p_out = static_cast<double>(static_cast<float>(h_qr_o(0, k_pbl,  ng + 2, ng + 4)));
+        const double qc_p_out = static_cast<double>(static_cast<float>(h_qc_o(0, k_pbl,  ng + 2, ng + 4)));
+        const double rh_p_out = static_cast<double>(h_qv_o(0, k_pbl,  ng + 2, ng + 4)) / qs_pbl;
+
+        check_law(ok_rad && qi_cold_out > 0.8 * qi_2m && qi_ratio <= 1.26 && qi2_rimed > 5.0e-4,
+                  "RAD-DA4 3M cold-snow parity caps T<-10C mass <=1.25x while preserving warm/rimed cores",
+                  "T_c=" + fmt_fix(T_c, 1) + "K, qi_3m/qi_2m=" + fmt_fix(qi_ratio, 3) +
+                      ", qi2_rimed=" + fmt_fix(qi2_rimed * 1000.0, 2) + " g/kg");
+        check_law(qr_w_out == 0.0 && qc_w_out < 2.0e-4 && qc_w_out > 1.0e-4 && rh_w_out <= 0.925 &&
+                      qr_p_out == 0.0 && qc_p_out > 3.5e-4 && rh_p_out > 0.98,
+                  "Warm sub-cloud false-rain clearing attenuates qc & caps qv<=0.92*qsat for z>=800m while leaving PBL untouched",
+                  "z>=800m(qc=" + fmt_fix(qc_w_out * 1e4, 2) + "e-4,RH=" + fmt_fix(rh_w_out, 3) +
+                      ") vs PBL(qc=" + fmt_fix(qc_p_out * 1e4, 2) + "e-4,RH=" + fmt_fix(rh_p_out, 3) + ")");
+
+        // 9C. Direct apply_gridded_radar_da verification (RAD-DA4 cold-snow parity + warm sub-cloud clearing)
+        auto h_g_qi  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_grid.qi);
+        auto h_g_qi2 = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_grid.qi2);
+        auto h_g_qr  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_grid.qr);
+        auto h_g_qc  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_grid.qc);
+        auto h_g_qv  = Kokkos::create_mirror_view_and_copy(echo::HostMemSpace{}, st_grid.qv);
+        const double g_qi_ratio = static_cast<double>(static_cast<float>(h_g_qi(0, k_cold, ng + 2, ng + 2))) /
+                                  std::max(1.0e-10, qi_2m);
+        const double g_qi2_rim  = static_cast<double>(static_cast<float>(h_g_qi2(0, k_rimed, ng + 2, ng + 3)));
+        const double g_qr_w     = static_cast<double>(static_cast<float>(h_g_qr(0, k_warm, ng + 2, ng + 4)));
+        const double g_qc_w     = static_cast<double>(static_cast<float>(h_g_qc(0, k_warm, ng + 2, ng + 4)));
+        const double g_rh_w     = static_cast<double>(h_g_qv(0, k_warm, ng + 2, ng + 4)) / qs_warm;
+        const double g_qc_p     = static_cast<double>(static_cast<float>(h_g_qc(0, k_pbl,  ng + 2, ng + 4)));
+        const double g_rh_p     = static_cast<double>(h_g_qv(0, k_pbl,  ng + 2, ng + 4)) / qs_pbl;
+        check_law(ok_gda && g_qi_ratio > 0.8 && g_qi_ratio <= 1.26 && g_qi2_rim > 5.0e-4 &&
+                      g_qr_w == 0.0 && g_qc_w < 2.0e-4 && g_qc_w > 1.0e-4 && g_rh_w <= 0.925 &&
+                      g_qc_p > 3.5e-4 && g_rh_p > 0.98,
+                  "apply_gridded_radar_da matches RAD-DA4 3M cold-snow parity & warm sub-cloud false-rain clearing",
+                  "qi_3m/qi_2m=" + fmt_fix(g_qi_ratio, 3) + ", z>=800m(qc=" + fmt_fix(g_qc_w * 1e4, 2) +
+                      "e-4,RH=" + fmt_fix(g_rh_w, 3) + ") vs PBL(RH=" + fmt_fix(g_rh_p, 3) + ")");
+    }
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -838,6 +1046,7 @@ int main(int argc, char** argv) {
         test_v542_exact_dry_density_pwat();
         test_v543_p3_rain_breakup_and_ze_cap();
         test_p3_rain_evap_integral_and_cirrus_physics();
+        test_rad_da4_cold_snow_parity_and_subcloud_clearing();
     }
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::cout << "=== Summary: " << g_pass << " PASS, " << g_fail << " FAIL ("
